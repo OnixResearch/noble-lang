@@ -23,10 +23,10 @@ use serde::Serialize;
 
 use crate::store_world_superopt::collect_written_slot_set;
 use crate::vc_cert_solver::{
-    lift_fast_vc_bundle_to_lean4, solve_bv_congruence, solve_lia_farkas, solve_loop_inv_induct,
-    solve_slice_disjoint_frame, BvCongruenceProblem, LiaFarkasProblem, LiftedLeanProof,
-    LoopInvInductProblem, OwnedVcProofCert, SliceDisjointFrameProblem, SynthesizedFastVcBundle,
-    VcSolveOutcome,
+    bv_add_low_bits_fact, lift_fast_vc_bundle_to_lean4, solve_bv_congruence, solve_lia_farkas,
+    solve_loop_inv_induct, solve_slice_disjoint_frame, BvCongruenceProblem, LiaFarkasProblem,
+    LiftedLeanProof, LoopInvInductProblem, OwnedVcProofCert, SliceDisjointFrameProblem,
+    SynthesizedFastVcBundle, VcSolveOutcome,
 };
 
 /// Schema identifier for untrusted synthesized loop-hint bundles.
@@ -237,15 +237,27 @@ fn rhs_const_or_mask(rhs: &str, defs: &BTreeMap<String, PreDef>) -> PreDef {
     if let Some(ops_raw) = t.strip_prefix("i64.and ") {
         let ops: Vec<&str> = ops_raw.split(',').map(str::trim).collect();
         if ops.len() == 2 {
-            if let Some(PreDef::Const(m)) = defs.get(ops[1]) {
-                return PreDef::BitAndMask(*m);
-            }
-            if let Some(PreDef::Const(m)) = defs.get(ops[0]) {
-                return PreDef::BitAndMask(*m);
+            if let Some(m) = [ops[1], ops[0]]
+                .into_iter()
+                .find_map(|o| match defs.get(o) {
+                    Some(PreDef::Const(m)) => Some(*m),
+                    _ => None,
+                })
+            {
+                return PreDef::BitAndMask(m);
             }
         }
     }
     PreDef::Other
+}
+
+fn pre_def_closed_under_mask(def: Option<&PreDef>, mask: u64) -> bool {
+    match def {
+        Some(PreDef::Const(c)) => (c & mask) == *c,
+        Some(PreDef::BitAndMask(m)) => (m & mask) == *m,
+        Some(PreDef::LoadU8) => (0xff & mask) == 0xff,
+        _ => false,
+    }
 }
 
 fn infer_mask_closed_for_var(
@@ -264,13 +276,7 @@ fn infer_mask_closed_for_var(
         }
     }
     for mask in candidates {
-        let init_ok = match defs.get(var) {
-            Some(PreDef::Const(c)) => (c & mask) == *c,
-            Some(PreDef::BitAndMask(m)) => (m & mask) == *m,
-            Some(PreDef::LoadU8) => (0xff & mask) == 0xff,
-            _ => false,
-        };
-        if !init_ok {
+        if !pre_def_closed_under_mask(defs.get(var), mask) {
             continue;
         }
         let all_steps_ok = in_loop_rhs.iter().all(|rhs| {
@@ -297,17 +303,7 @@ fn infer_mask_closed_for_var(
             {
                 let ops: Vec<&str> = ops_raw.split(',').map(str::trim).collect();
                 if ops.len() == 2 {
-                    let closed = |op: &str| -> bool {
-                        if op == var {
-                            return true;
-                        }
-                        match defs.get(op) {
-                            Some(PreDef::Const(c)) => (c & mask) == *c,
-                            Some(PreDef::BitAndMask(m)) => (m & mask) == *m,
-                            Some(PreDef::LoadU8) => (0xff & mask) == 0xff,
-                            _ => false,
-                        }
-                    };
+                    let closed = |op: &str| op == var || pre_def_closed_under_mask(defs.get(op), mask);
                     return closed(ops[0]) && closed(ops[1]);
                 }
             }
@@ -808,6 +804,67 @@ struct ParsedRequiresContract {
     param_bounds: BTreeMap<usize, (Option<u64>, Option<u64>)>,
 }
 
+fn ensure_synth(
+    cond: bool,
+    code: &'static str,
+    msg: impl FnOnce() -> String,
+) -> Result<(), VcGenSynthError> {
+    if !cond {
+        return Err(VcGenSynthError::new(code, msg()));
+    }
+    Ok(())
+}
+
+fn require_tok_len(
+    tokens: &[&str],
+    expected: usize,
+    line_no: usize,
+    syntax: &str,
+    clause: &str,
+) -> Result<(), VcGenSynthError> {
+    ensure_synth(tokens.len() == expected, "E_SYNTH_PARSE_REQUIRES", || {
+        format!("line {line_no}: expected `{syntax}`, got `{clause}`")
+    })
+}
+
+fn parse_slice_window_tokens(
+    line_no: usize,
+    base_tok: &str,
+    len_tok: &str,
+    clause: &str,
+) -> Result<SliceWindow, VcGenSynthError> {
+    let base_str = base_tok.strip_prefix("base=").ok_or_else(|| {
+        VcGenSynthError::new(
+            "E_SYNTH_PARSE_REQUIRES",
+            format!("line {line_no}: expected `base=<u64>` in `{clause}`"),
+        )
+    })?;
+    let len_str = len_tok.strip_prefix("len=").ok_or_else(|| {
+        VcGenSynthError::new(
+            "E_SYNTH_PARSE_REQUIRES",
+            format!("line {line_no}: expected `len=<u64>` in `{clause}`"),
+        )
+    })?;
+    let base = parse_u64_lit(base_str).ok_or_else(|| {
+        VcGenSynthError::new(
+            "E_SYNTH_PARSE_REQUIRES",
+            format!("line {line_no}: invalid u64 base `{base_str}`"),
+        )
+    })?;
+    let len = parse_u64_lit(len_str).ok_or_else(|| {
+        VcGenSynthError::new(
+            "E_SYNTH_PARSE_REQUIRES",
+            format!("line {line_no}: invalid u64 len `{len_str}`"),
+        )
+    })?;
+    Ok(SliceWindow { base, len })
+}
+
+fn check_i64_bound(val: u64, msg: impl FnOnce() -> String) -> Result<i128, VcGenSynthError> {
+    ensure_synth(val <= i64::MAX as u64, "E_SYNTH_LOOP_BOUND_OVERFLOW", msg)?;
+    Ok(i128::from(val))
+}
+
 fn intersect_param_bound(
     map: &mut BTreeMap<usize, (Option<u64>, Option<u64>)>,
     slot: usize,
@@ -822,12 +879,9 @@ fn intersect_param_bound(
         entry.1 = Some(entry.1.map_or(hi, |cur| cur.min(hi)));
     }
     if let (Some(lo), Some(hi)) = (entry.0, entry.1) {
-        if lo > hi {
-            return Err(VcGenSynthError::new(
-                "E_SYNTH_INCONSISTENT_REQUIRES",
-                format!("contradictory bounds for parameter slot {slot}: lo={lo} > hi={hi}"),
-            ));
-        }
+        ensure_synth(lo <= hi, "E_SYNTH_INCONSISTENT_REQUIRES", || {
+            format!("contradictory bounds for parameter slot {slot}: lo={lo} > hi={hi}")
+        })?;
     }
     Ok(())
 }
@@ -901,133 +955,81 @@ fn parse_requires_and_params(
     let mut contract = ParsedRequiresContract::default();
     for (line_no, clause) in raw_requires {
         let tokens: Vec<&str> = clause.split_whitespace().collect();
-        if tokens.is_empty() {
-            return Err(VcGenSynthError::new(
-                "E_SYNTH_PARSE_REQUIRES",
-                format!("line {line_no}: empty `@requires` clause"),
-            ));
-        }
+        ensure_synth(!tokens.is_empty(), "E_SYNTH_PARSE_REQUIRES", || {
+            format!("line {line_no}: empty `@requires` clause")
+        })?;
         match tokens[0] {
             "slice" => {
-                if tokens.len() != 4 {
-                    return Err(VcGenSynthError::new(
-                        "E_SYNTH_PARSE_REQUIRES",
-                        format!(
-                            "line {line_no}: expected `@requires slice <%buf> base=<u64> len=<u64>`, got `{clause}`"
-                        ),
-                    ));
-                }
+                require_tok_len(
+                    &tokens,
+                    4,
+                    line_no,
+                    "@requires slice <%buf> base=<u64> len=<u64>",
+                    &clause,
+                )?;
                 let &slot = param_slots.get(tokens[1]).ok_or_else(|| {
                     VcGenSynthError::new(
                         "E_SYNTH_PARSE_REQUIRES",
                         format!("line {line_no}: unknown slice parameter `{}`", tokens[1]),
                     )
                 })?;
-                if !buf_param_slots.contains(&slot) {
-                    return Err(VcGenSynthError::new(
-                        "E_SYNTH_PARSE_REQUIRES",
+                ensure_synth(
+                    buf_param_slots.contains(&slot),
+                    "E_SYNTH_PARSE_REQUIRES",
+                    || {
                         format!(
                             "line {line_no}: `@requires slice` parameter `{}` is not a buffer parameter",
                             tokens[1]
-                        ),
-                    ));
-                }
-                let base_str = tokens[2].strip_prefix("base=").ok_or_else(|| {
-                    VcGenSynthError::new(
-                        "E_SYNTH_PARSE_REQUIRES",
-                        format!("line {line_no}: expected `base=<u64>` in `{clause}`"),
-                    )
-                })?;
-                let len_str = tokens[3].strip_prefix("len=").ok_or_else(|| {
-                    VcGenSynthError::new(
-                        "E_SYNTH_PARSE_REQUIRES",
-                        format!("line {line_no}: expected `len=<u64>` in `{clause}`"),
-                    )
-                })?;
-                let base = parse_u64_lit(base_str).ok_or_else(|| {
-                    VcGenSynthError::new(
-                        "E_SYNTH_PARSE_REQUIRES",
-                        format!("line {line_no}: invalid u64 base `{base_str}`"),
-                    )
-                })?;
-                let len = parse_u64_lit(len_str).ok_or_else(|| {
-                    VcGenSynthError::new(
-                        "E_SYNTH_PARSE_REQUIRES",
-                        format!("line {line_no}: invalid u64 len `{len_str}`"),
-                    )
-                })?;
-                if contract
-                    .slice_windows
-                    .insert(slot, SliceWindow { base, len })
-                    .is_some()
-                {
-                    return Err(VcGenSynthError::new(
-                        "E_SYNTH_PARSE_REQUIRES",
+                        )
+                    },
+                )?;
+                let window = parse_slice_window_tokens(line_no, tokens[2], tokens[3], &clause)?;
+                ensure_synth(
+                    contract.slice_windows.insert(slot, window).is_none(),
+                    "E_SYNTH_PARSE_REQUIRES",
+                    || {
                         format!(
                             "line {line_no}: duplicate `@requires slice` for `{}`",
                             tokens[1]
-                        ),
-                    ));
-                }
+                        )
+                    },
+                )?;
             }
             "sub_write" => {
-                if tokens.len() != 3 {
-                    return Err(VcGenSynthError::new(
-                        "E_SYNTH_PARSE_REQUIRES",
-                        format!(
-                            "line {line_no}: expected `@requires sub_write base=<u64> len=<u64>`, got `{clause}`"
-                        ),
-                    ));
-                }
-                let base_str = tokens[1].strip_prefix("base=").ok_or_else(|| {
-                    VcGenSynthError::new(
-                        "E_SYNTH_PARSE_REQUIRES",
-                        format!("line {line_no}: expected `base=<u64>` in `{clause}`"),
-                    )
-                })?;
-                let len_str = tokens[2].strip_prefix("len=").ok_or_else(|| {
-                    VcGenSynthError::new(
-                        "E_SYNTH_PARSE_REQUIRES",
-                        format!("line {line_no}: expected `len=<u64>` in `{clause}`"),
-                    )
-                })?;
-                let base = parse_u64_lit(base_str).ok_or_else(|| {
-                    VcGenSynthError::new(
-                        "E_SYNTH_PARSE_REQUIRES",
-                        format!("line {line_no}: invalid u64 base `{base_str}`"),
-                    )
-                })?;
-                let len = parse_u64_lit(len_str).ok_or_else(|| {
-                    VcGenSynthError::new(
-                        "E_SYNTH_PARSE_REQUIRES",
-                        format!("line {line_no}: invalid u64 len `{len_str}`"),
-                    )
-                })?;
-                contract.explicit_sub_writes.push(SliceWindow { base, len });
+                require_tok_len(
+                    &tokens,
+                    3,
+                    line_no,
+                    "@requires sub_write base=<u64> len=<u64>",
+                    &clause,
+                )?;
+                contract.explicit_sub_writes.push(parse_slice_window_tokens(
+                    line_no, tokens[1], tokens[2], &clause,
+                )?);
             }
             var_tok if var_tok.starts_with('%') => {
-                if tokens.len() != 3 {
-                    return Err(VcGenSynthError::new(
-                        "E_SYNTH_PARSE_REQUIRES",
-                        format!(
-                            "line {line_no}: expected `@requires <%param> (<=|>=|==) <u64>`, got `{clause}`"
-                        ),
-                    ));
-                }
+                require_tok_len(
+                    &tokens,
+                    3,
+                    line_no,
+                    "@requires <%param> (<=|>=|==) <u64>",
+                    &clause,
+                )?;
                 let &slot = param_slots.get(var_tok).ok_or_else(|| {
                     VcGenSynthError::new(
                         "E_SYNTH_PARSE_REQUIRES",
                         format!("line {line_no}: unknown parameter `{var_tok}` in `@requires`"),
                     )
                 })?;
-                if buf_param_slots.contains(&slot) {
-                    return Err(VcGenSynthError::new(
-                        "E_SYNTH_PARSE_REQUIRES",
+                ensure_synth(
+                    !buf_param_slots.contains(&slot),
+                    "E_SYNTH_PARSE_REQUIRES",
+                    || {
                         format!(
                             "line {line_no}: scalar bound on buffer parameter `{var_tok}` is invalid"
-                        ),
-                    ));
-                }
+                        )
+                    },
+                )?;
                 let bound_val = parse_u64_lit(tokens[2]).ok_or_else(|| {
                     VcGenSynthError::new(
                         "E_SYNTH_PARSE_REQUIRES",
@@ -1151,25 +1153,7 @@ fn bv_transfer_binop(
                 val: fl.val >> sh,
             })
         }
-        ScalarBinOp::Add => {
-            let both = fl.mask & fr.mask;
-            let low_bits = if both == u64::MAX {
-                64u8
-            } else {
-                both.trailing_ones() as u8
-            };
-            let lm = if low_bits == 0 {
-                0u64
-            } else if low_bits >= 64 {
-                u64::MAX
-            } else {
-                (1u64 << (low_bits as u64)).wrapping_sub(1u64)
-            };
-            Some(BvMaskFact {
-                mask: lm,
-                val: fl.val.wrapping_add(fr.val) & lm,
-            })
-        }
+        ScalarBinOp::Add => Some(bv_add_low_bits_fact(fl, fr).1),
         ScalarBinOp::Sub
         | ScalarBinOp::Mul
         | ScalarBinOp::Eq
@@ -1178,6 +1162,25 @@ fn bv_transfer_binop(
         | ScalarBinOp::Ule
         | ScalarBinOp::Slt
         | ScalarBinOp::Sle => None,
+    }
+}
+
+fn sync_bv_const(consts: &mut BTreeMap<usize, u64>, slot: usize, fact: BvMaskFact) {
+    if fact.mask == u64::MAX {
+        consts.insert(slot, fact.val);
+    } else {
+        consts.remove(&slot);
+    }
+}
+
+fn apply_bv_facts(
+    facts: &mut BTreeMap<usize, BvMaskFact>,
+    consts: &mut BTreeMap<usize, u64>,
+    updates: impl IntoIterator<Item = (usize, BvMaskFact)>,
+) {
+    for (slot, fact) in updates {
+        facts.insert(slot, fact);
+        sync_bv_const(consts, slot, fact);
     }
 }
 
@@ -1224,11 +1227,7 @@ fn abstract_eval_bv_stmt(
             let rhs_c = consts.get(rhs).copied();
             let f = bv_transfer_binop(*op, fl, fr, rhs_c).unwrap_or(BvMaskFact { mask: 0, val: 0 });
             facts.insert(*dst, f);
-            if f.mask == u64::MAX {
-                consts.insert(*dst, f.val);
-            } else {
-                consts.remove(dst);
-            }
+            sync_bv_const(consts, *dst, f);
         }
         StoreWorldStmt::Load { width, dst, .. } => {
             facts.insert(*dst, bv_fact_for_load(*width));
@@ -1244,14 +1243,7 @@ fn abstract_eval_bv_stmt(
             iter_slot, body, ..
         } => {
             let inv = compute_loop_bv_fixed_point(*iter_slot, body, facts, consts);
-            for (slot, fact) in inv {
-                facts.insert(slot, fact);
-                if fact.mask == u64::MAX {
-                    consts.insert(slot, fact.val);
-                } else {
-                    consts.remove(&slot);
-                }
-            }
+            apply_bv_facts(facts, consts, inv);
         }
         StoreWorldStmt::IfNz {
             then_body,
@@ -1278,11 +1270,7 @@ fn abstract_eval_bv_stmt(
                     .unwrap_or(BvMaskFact { mask: 0, val: 0 });
                 let joined = bv_fact_join(ft, fe);
                 facts.insert(k, joined);
-                if joined.mask == u64::MAX {
-                    consts.insert(k, joined.val);
-                } else {
-                    consts.remove(&k);
-                }
+                sync_bv_const(consts, k, joined);
             }
         }
         StoreWorldStmt::BreakIf { .. } => {}
@@ -1323,14 +1311,11 @@ fn compute_loop_bv_fixed_point(
     for _round in 0..66 {
         let mut cur_facts = entry_facts.clone();
         let mut cur_consts = entry_consts.clone();
-        for (&s, &f) in &inv {
-            cur_facts.insert(s, f);
-            if f.mask == u64::MAX {
-                cur_consts.insert(s, f.val);
-            } else {
-                cur_consts.remove(&s);
-            }
-        }
+        apply_bv_facts(
+            &mut cur_facts,
+            &mut cur_consts,
+            inv.iter().map(|(&s, &f)| (s, f)),
+        );
         abstract_eval_bv_stmt(body, &mut cur_facts, &mut cur_consts);
 
         let mut changed = false;
@@ -1395,11 +1380,7 @@ impl AstBvDagBuilder {
         self.hyps.push(BvCongHyp { var_idx, fact });
         let id = self.push_expr(BvCongExpr::Var { var_idx }, fact)?;
         self.slot_to_expr.insert(slot, id);
-        if fact.mask == u64::MAX {
-            self.const_vals.insert(slot, fact.val);
-        } else {
-            self.const_vals.remove(&slot);
-        }
+        sync_bv_const(&mut self.const_vals, slot, fact);
         Ok(id)
     }
 
@@ -1456,23 +1437,19 @@ impl AstBvDagBuilder {
         let fl = self.facts[l as usize];
         let fr = self.facts[r as usize];
         let rhs_const = self.const_vals.get(&rhs).copied();
-        let Some(fact) = bv_transfer_binop(op, fl, fr, rhs_const) else {
-            let id = self.alloc_slot_var(dst, BvMaskFact { mask: 0, val: 0 })?;
-            return Ok((id, BvMaskFact { mask: 0, val: 0 }));
-        };
         let expr = match op {
-            ScalarBinOp::Band => BvCongExpr::BitAnd { lhs: l, rhs: r },
-            ScalarBinOp::Bor => BvCongExpr::BitOr { lhs: l, rhs: r },
-            ScalarBinOp::Bxor => BvCongExpr::BitXor { lhs: l, rhs: r },
-            ScalarBinOp::Shl => BvCongExpr::ShlConst {
+            ScalarBinOp::Band => Some(BvCongExpr::BitAnd { lhs: l, rhs: r }),
+            ScalarBinOp::Bor => Some(BvCongExpr::BitOr { lhs: l, rhs: r }),
+            ScalarBinOp::Bxor => Some(BvCongExpr::BitXor { lhs: l, rhs: r }),
+            ScalarBinOp::Shl => Some(BvCongExpr::ShlConst {
                 arg: l,
                 shift: rhs_const.unwrap_or(0) as u8,
-            },
-            ScalarBinOp::Shr => BvCongExpr::ShrConst {
+            }),
+            ScalarBinOp::Shr => Some(BvCongExpr::ShrConst {
                 arg: l,
                 shift: rhs_const.unwrap_or(0) as u8,
-            },
-            ScalarBinOp::Add => BvCongExpr::AddWrap { lhs: l, rhs: r },
+            }),
+            ScalarBinOp::Add => Some(BvCongExpr::AddWrap { lhs: l, rhs: r }),
             ScalarBinOp::Sub
             | ScalarBinOp::Mul
             | ScalarBinOp::Eq
@@ -1480,18 +1457,16 @@ impl AstBvDagBuilder {
             | ScalarBinOp::Ult
             | ScalarBinOp::Ule
             | ScalarBinOp::Slt
-            | ScalarBinOp::Sle => {
-                let id = self.alloc_slot_var(dst, BvMaskFact { mask: 0, val: 0 })?;
-                return Ok((id, BvMaskFact { mask: 0, val: 0 }));
-            }
+            | ScalarBinOp::Sle => None,
+        };
+        let (Some(fact), Some(expr)) = (bv_transfer_binop(op, fl, fr, rhs_const), expr) else {
+            let unknown = BvMaskFact { mask: 0, val: 0 };
+            let id = self.alloc_slot_var(dst, unknown)?;
+            return Ok((id, unknown));
         };
         let id = self.push_expr(expr, fact)?;
         self.slot_to_expr.insert(dst, id);
-        if fact.mask == u64::MAX {
-            self.const_vals.insert(dst, fact.val);
-        } else {
-            self.const_vals.remove(&dst);
-        }
+        sync_bv_const(&mut self.const_vals, dst, fact);
         Ok((id, fact))
     }
 }
@@ -1540,34 +1515,20 @@ fn push_bound_constraints(
     };
     match bound {
         LoopCountBound::ExactConst(n) => {
-            let n_i128 = i128::from(n);
-            if n > i64::MAX as u64 {
-                return Err(VcGenSynthError::new(
-                    "E_SYNTH_LOOP_BOUND_OVERFLOW",
-                    format!("loop constant bound {n} exceeds i64::MAX"),
-                ));
-            }
+            let n_i128 =
+                check_i64_bound(n, || format!("loop constant bound {n} exceeds i64::MAX"))?;
             add_row(coeffs, rhs, 1, n_i128);
             add_row(coeffs, rhs, -1, -n_i128);
         }
         LoopCountBound::ParamBounds { lo, hi } => {
-            if let Some(hi_v) = hi {
-                if hi_v > i64::MAX as u64 {
-                    return Err(VcGenSynthError::new(
-                        "E_SYNTH_LOOP_BOUND_OVERFLOW",
-                        format!("loop parameter upper bound {hi_v} exceeds i64::MAX"),
-                    ));
+            for (opt_v, sign, label) in [
+                (hi, 1i64, "loop parameter upper bound"),
+                (lo, -1i64, "loop parameter lower bound"),
+            ] {
+                if let Some(v) = opt_v {
+                    let v_i128 = check_i64_bound(v, || format!("{label} {v} exceeds i64::MAX"))?;
+                    add_row(coeffs, rhs, sign, i128::from(sign) * v_i128);
                 }
-                add_row(coeffs, rhs, 1, i128::from(hi_v));
-            }
-            if let Some(lo_v) = lo {
-                if lo_v > i64::MAX as u64 {
-                    return Err(VcGenSynthError::new(
-                        "E_SYNTH_LOOP_BOUND_OVERFLOW",
-                        format!("loop parameter lower bound {lo_v} exceeds i64::MAX"),
-                    ));
-                }
-                add_row(coeffs, rhs, -1, -i128::from(lo_v));
             }
         }
         LoopCountBound::Symbolic => {}
@@ -1725,12 +1686,11 @@ impl<'a> AstFastVcExtractor<'a> {
         idx_slot: usize,
         width_bytes: usize,
     ) -> Result<(), VcGenSynthError> {
-        if !self.buf_param_slots.contains(&base_slot) {
-            return Err(VcGenSynthError::new(
-                "E_SYNTH_INVALID_BUFFER_BASE",
-                format!("memory access base slot {base_slot} is not a declared buffer parameter"),
-            ));
-        }
+        ensure_synth(
+            self.buf_param_slots.contains(&base_slot),
+            "E_SYNTH_INVALID_BUFFER_BASE",
+            || format!("memory access base slot {base_slot} is not a declared buffer parameter"),
+        )?;
         let width_i128 = i128::try_from(width_bytes).map_err(|_| {
             VcGenSynthError::new("E_SYNTH_ARITH_OVERFLOW", "width conversion overflow")
         })?;
@@ -1749,12 +1709,9 @@ impl<'a> AstFastVcExtractor<'a> {
 
         let bounds_prob = match aff {
             SlotAffine::LoopIterPlusConst { loop_depth, offset } => {
-                if offset < 0 {
-                    return Err(VcGenSynthError::new(
-                        "E_SYNTH_NEGATIVE_SLICE_OFFSET",
-                        format!("{access_kind} uses negative affine offset {offset}"),
-                    ));
-                }
+                ensure_synth(offset >= 0, "E_SYNTH_NEGATIVE_SLICE_OFFSET", || {
+                    format!("{access_kind} uses negative affine offset {offset}")
+                })?;
                 let ctx = self.active_loops[loop_depth];
                 let total_end_offset = offset.checked_add(width_i128).ok_or_else(|| {
                     VcGenSynthError::new("E_SYNTH_ARITH_OVERFLOW", "offset + width overflow")
@@ -1783,12 +1740,12 @@ impl<'a> AstFastVcExtractor<'a> {
                 }
 
                 if let (Some(n), Some(cap)) = (concrete_count, concrete_cap) {
-                    if n > i64::MAX as u64 || cap > i64::MAX as u64 {
-                        return Err(VcGenSynthError::new(
-                            "E_SYNTH_LOOP_BOUND_OVERFLOW",
-                            "concrete bound or buffer cap exceeds i64::MAX",
-                        ));
-                    }
+                    let n_i128 = check_i64_bound(n, || {
+                        "concrete bound or buffer cap exceeds i64::MAX".to_string()
+                    })?;
+                    let cap_i128 = check_i64_bound(cap, || {
+                        "concrete bound or buffer cap exceeds i64::MAX".to_string()
+                    })?;
                     // Concrete AST-extracted bounds VC:
                     // vars [i, count, cap]: i < count ∧ count <= n ∧ cap == CAP ==> i + offset + width <= cap
                     LiaFarkasProblem {
@@ -1804,7 +1761,7 @@ impl<'a> AstFastVcExtractor<'a> {
                             0, 0, 1, // cap <= CAP
                             0, 0, -1, // -cap <= -CAP
                         ],
-                        hyp_rhs: vec![-1, i128::from(n), i128::from(cap), -i128::from(cap)],
+                        hyp_rhs: vec![-1, n_i128, cap_i128, -cap_i128],
                         goal_coeffs: vec![1, 0, -1],
                         goal_rhs: -total_end_offset,
                     }
@@ -1829,12 +1786,9 @@ impl<'a> AstFastVcExtractor<'a> {
                 }
             }
             SlotAffine::Const(c) => {
-                if c < 0 {
-                    return Err(VcGenSynthError::new(
-                        "E_SYNTH_NEGATIVE_SLICE_OFFSET",
-                        format!("{access_kind} uses negative constant index {c}"),
-                    ));
-                }
+                ensure_synth(c >= 0, "E_SYNTH_NEGATIVE_SLICE_OFFSET", || {
+                    format!("{access_kind} uses negative constant index {c}")
+                })?;
                 let Some(cap) = self.concrete_buf_cap(base_slot, is_store) else {
                     return Err(VcGenSynthError::new(
                         "E_SYNTH_UNBOUNDED_MEM_INDEX",
@@ -1843,12 +1797,8 @@ impl<'a> AstFastVcExtractor<'a> {
                         ),
                     ));
                 };
-                if cap > i64::MAX as u64 {
-                    return Err(VcGenSynthError::new(
-                        "E_SYNTH_LOOP_BOUND_OVERFLOW",
-                        "buffer capacity exceeds i64::MAX",
-                    ));
-                }
+                let cap_i128 =
+                    check_i64_bound(cap, || "buffer capacity exceeds i64::MAX".to_string())?;
                 if is_store {
                     if let Ok(c_u64) = u64::try_from(c) {
                         self.derived_sub_writes_by_buf
@@ -1868,7 +1818,7 @@ impl<'a> AstFastVcExtractor<'a> {
                         0, 1, // cap <= CAP
                         0, -1, // -cap <= -CAP
                     ],
-                    hyp_rhs: vec![c, -c, i128::from(cap), -i128::from(cap)],
+                    hyp_rhs: vec![c, -c, cap_i128, -cap_i128],
                     goal_coeffs: vec![1, -1],
                     goal_rhs: -width_i128,
                 }
@@ -1923,6 +1873,27 @@ impl<'a> AstFastVcExtractor<'a> {
                 Err(VcGenSynthError::new("E_SYNTH_BV_UNKNOWN", reason))
             }
         }
+    }
+
+    fn require_ram_access(rc: MemRegionClass, kind: &str) -> Result<(), VcGenSynthError> {
+        match rc {
+            MemRegionClass::Ram => Ok(()),
+            MemRegionClass::MmioVolatile => Err(VcGenSynthError::new(
+                "E_SYNTH_UNSUPPORTED_MMIO",
+                format!("volatile MMIO {kind} are not supported by Fast-VC synthesis"),
+            )),
+        }
+    }
+
+    fn rebind_loop_inv_slots(
+        &mut self,
+        inv_facts: &BTreeMap<usize, BvMaskFact>,
+    ) -> Result<(), VcGenSynthError> {
+        for (&s, &inv_f) in inv_facts {
+            let _ = self.bv_dag.alloc_slot_var(s, inv_f)?;
+            self.affine_vals.remove(&s);
+        }
+        Ok(())
     }
 
     fn walk_stmt(&mut self, stmt: &StoreWorldStmt) -> Result<(), VcGenSynthError> {
@@ -1992,15 +1963,7 @@ impl<'a> AstFastVcExtractor<'a> {
                 base,
                 idx,
             } => {
-                match rc {
-                    MemRegionClass::Ram => {}
-                    MemRegionClass::MmioVolatile => {
-                        return Err(VcGenSynthError::new(
-                            "E_SYNTH_UNSUPPORTED_MMIO",
-                            "volatile MMIO loads are not supported by Fast-VC synthesis",
-                        ));
-                    }
-                }
+                Self::require_ram_access(*rc, "loads")?;
                 self.discharge_mem_access_bound(false, *base, *idx, width.byte_len())?;
                 let _ = self.bv_dag.record_load(*dst, *width)?;
                 self.affine_vals.remove(dst);
@@ -2013,15 +1976,7 @@ impl<'a> AstFastVcExtractor<'a> {
                 idx,
                 val,
             } => {
-                match rc {
-                    MemRegionClass::Ram => {}
-                    MemRegionClass::MmioVolatile => {
-                        return Err(VcGenSynthError::new(
-                            "E_SYNTH_UNSUPPORTED_MMIO",
-                            "volatile MMIO stores are not supported by Fast-VC synthesis",
-                        ));
-                    }
-                }
+                Self::require_ram_access(*rc, "stores")?;
                 self.written_buf_slots.insert(*base);
                 self.discharge_mem_access_bound(true, *base, *idx, width.byte_len())?;
                 if let Some(&eid) = self.bv_dag.slot_to_expr.get(val) {
@@ -2088,10 +2043,7 @@ impl<'a> AstFastVcExtractor<'a> {
                 );
 
                 // Enter loop body strictly under loop-invariant hypotheses for mutated slots.
-                for (&s, &inv_f) in &inv_facts {
-                    let _ = self.bv_dag.alloc_slot_var(s, inv_f)?;
-                    self.affine_vals.remove(&s);
-                }
+                self.rebind_loop_inv_slots(&inv_facts)?;
                 let loop_depth = self.active_loops.len();
                 self.active_loops.push(ActiveLoopCtx {
                     loop_idx,
@@ -2132,10 +2084,7 @@ impl<'a> AstFastVcExtractor<'a> {
 
                 // On loop exit: rebind EVERY mutated slot (and iterator) to fresh loop-invariant
                 // Var nodes so post-loop blocks NEVER see 1-iteration unrolled body expressions!
-                for (&s, &inv_f) in &inv_facts {
-                    let _ = self.bv_dag.alloc_slot_var(s, inv_f)?;
-                    self.affine_vals.remove(&s);
-                }
+                self.rebind_loop_inv_slots(&inv_facts)?;
                 Ok(())
             }
             StoreWorldStmt::Pair(a, b) => {
@@ -2151,6 +2100,39 @@ impl<'a> AstFastVcExtractor<'a> {
                 "E_SYNTH_UNSUPPORTED_STMT",
                 "unsupported StoreWorld statement construct (branch/break_if/call/big-endian) in Fast-VC AST extractor",
             )),
+        }
+    }
+}
+
+fn push_derived_sub_writes(
+    out: &mut Vec<SliceWindow>,
+    write_base: u64,
+    spans: &[(u64, u64)],
+    overflow_msg: &str,
+) -> Result<(), VcGenSynthError> {
+    for &(off, len) in spans {
+        let base = write_base
+            .checked_add(off)
+            .ok_or_else(|| VcGenSynthError::new("E_SYNTH_SLICE_FRAME_FAILED", overflow_msg))?;
+        out.push(SliceWindow { base, len });
+    }
+    Ok(())
+}
+
+fn discharge_slice_frame(
+    entries: &mut Vec<(String, OwnedVcProofCert)>,
+    frame_prob: SliceDisjointFrameProblem,
+) -> Result<(), VcGenSynthError> {
+    match solve_slice_disjoint_frame(&frame_prob) {
+        VcSolveOutcome::Certified { cert, .. } => {
+            entries.push((frame_prob.name, cert));
+            Ok(())
+        }
+        VcSolveOutcome::Counterexample { detail, .. } => {
+            Err(VcGenSynthError::new("E_SYNTH_SLICE_FRAME_FAILED", detail))
+        }
+        VcSolveOutcome::Unknown { reason, .. } => {
+            Err(VcGenSynthError::new("E_SYNTH_SLICE_FRAME_UNKNOWN", reason))
         }
     }
 }
@@ -2234,15 +2216,12 @@ pub fn synthesize_and_prove_nssa_fastvc_bundle(
             let mut derived = Vec::new();
             for (&w_slot, spans) in &derived_sub_writes_by_buf {
                 if written_buf_slots.contains(&w_slot) {
-                    for &(off, len) in spans {
-                        let base = cfg.write_slice.base.checked_add(off).ok_or_else(|| {
-                            VcGenSynthError::new(
-                                "E_SYNTH_SLICE_FRAME_FAILED",
-                                "sub-write base + offset overflow",
-                            )
-                        })?;
-                        derived.push(SliceWindow { base, len });
-                    }
+                    push_derived_sub_writes(
+                        &mut derived,
+                        cfg.write_slice.base,
+                        spans,
+                        "sub-write base + offset overflow",
+                    )?;
                 }
             }
             if derived.is_empty() {
@@ -2253,23 +2232,15 @@ pub fn synthesize_and_prove_nssa_fastvc_bundle(
         } else {
             cfg.sub_writes.clone()
         };
-        let frame_prob = SliceDisjointFrameProblem {
-            name: format!("{fn_name}_slice_disjoint_frame"),
-            write_slice: cfg.write_slice,
-            frame_slice: cfg.frame_slice,
-            sub_writes,
-        };
-        match solve_slice_disjoint_frame(&frame_prob) {
-            VcSolveOutcome::Certified { cert, .. } => {
-                entries.push((frame_prob.name, cert));
-            }
-            VcSolveOutcome::Counterexample { detail, .. } => {
-                return Err(VcGenSynthError::new("E_SYNTH_SLICE_FRAME_FAILED", detail));
-            }
-            VcSolveOutcome::Unknown { reason, .. } => {
-                return Err(VcGenSynthError::new("E_SYNTH_SLICE_FRAME_UNKNOWN", reason));
-            }
-        }
+        discharge_slice_frame(
+            &mut entries,
+            SliceDisjointFrameProblem {
+                name: format!("{fn_name}_slice_disjoint_frame"),
+                write_slice: cfg.write_slice,
+                frame_slice: cfg.frame_slice,
+                sub_writes,
+            },
+        )?;
     } else if !requires_contract.slice_windows.is_empty() {
         let mut frame_idx = 0usize;
         for (&write_slot, &write_slice) in &requires_contract.slice_windows {
@@ -2280,15 +2251,12 @@ pub fn synthesize_and_prove_nssa_fastvc_bundle(
                 requires_contract.explicit_sub_writes.clone()
             } else if let Some(spans) = derived_sub_writes_by_buf.get(&write_slot) {
                 let mut subs = Vec::with_capacity(spans.len());
-                for &(off, len) in spans {
-                    let base = write_slice.base.checked_add(off).ok_or_else(|| {
-                        VcGenSynthError::new(
-                            "E_SYNTH_SLICE_FRAME_FAILED",
-                            "derived sub-write base + offset overflow",
-                        )
-                    })?;
-                    subs.push(SliceWindow { base, len });
-                }
+                push_derived_sub_writes(
+                    &mut subs,
+                    write_slice.base,
+                    spans,
+                    "derived sub-write base + offset overflow",
+                )?;
                 if subs.is_empty() {
                     vec![write_slice]
                 } else {
@@ -2308,17 +2276,7 @@ pub fn synthesize_and_prove_nssa_fastvc_bundle(
                     sub_writes: sub_writes.clone(),
                 };
                 frame_idx = frame_idx.saturating_add(1);
-                match solve_slice_disjoint_frame(&frame_prob) {
-                    VcSolveOutcome::Certified { cert, .. } => {
-                        entries.push((frame_prob.name, cert));
-                    }
-                    VcSolveOutcome::Counterexample { detail, .. } => {
-                        return Err(VcGenSynthError::new("E_SYNTH_SLICE_FRAME_FAILED", detail));
-                    }
-                    VcSolveOutcome::Unknown { reason, .. } => {
-                        return Err(VcGenSynthError::new("E_SYNTH_SLICE_FRAME_UNKNOWN", reason));
-                    }
-                }
+                discharge_slice_frame(&mut entries, frame_prob)?;
             }
         }
     }

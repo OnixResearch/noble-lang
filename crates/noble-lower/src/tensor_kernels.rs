@@ -155,17 +155,24 @@ pub const fn unpack_int4_nibble(nibble: u8) -> i8 {
     (masked ^ 8) - 8
 }
 
+fn check_signed_range(
+    val: i16,
+    lo: i16,
+    hi: i16,
+    make_err: impl FnOnce() -> TensorKernelError,
+) -> Result<(), TensorKernelError> {
+    if !(lo..=hi).contains(&val) {
+        return Err(make_err());
+    }
+    Ok(())
+}
+
 /// Pack two signed `int4` weights (`lo`, `hi` each in `-8..=7`) into a single byte.
 pub fn pack_int4_pair(lo: i8, hi: i8) -> Result<u8, TensorKernelError> {
-    if !(-8..=7).contains(&lo) {
-        return Err(TensorKernelError::InvalidOperand(format!(
-            "low int4 weight {lo} outside [-8, 7]"
-        )));
-    }
-    if !(-8..=7).contains(&hi) {
-        return Err(TensorKernelError::InvalidOperand(format!(
-            "high int4 weight {hi} outside [-8, 7]"
-        )));
+    for (label, val) in [("low", lo), ("high", hi)] {
+        check_signed_range(i16::from(val), -8, 7, || {
+            TensorKernelError::InvalidOperand(format!("{label} int4 weight {val} outside [-8, 7]"))
+        })?;
     }
     let lo_nib = (lo as u8) & 0x0F;
     let hi_nib = (hi as u8) & 0x0F;
@@ -348,15 +355,20 @@ fn encode_vex_0f38_66_256_reg_reg(
     out.push(modrm);
 }
 
+fn reject_rsp_sib_index(idx: Gpr) -> Result<(), X86ExtEncodeError> {
+    if idx == Gpr::Rsp {
+        return Err(X86ExtEncodeError::Base(X86EncodeError::InvalidSibIndexRsp));
+    }
+    Ok(())
+}
+
 fn encode_sib_base_idx(
     out: &mut Vec<u8>,
     reg_low3: u8,
     base: Gpr,
     idx: Gpr,
 ) -> Result<(), X86ExtEncodeError> {
-    if idx == Gpr::Rsp {
-        return Err(X86ExtEncodeError::Base(X86EncodeError::InvalidSibIndexRsp));
-    }
+    reject_rsp_sib_index(idx)?;
     let base_low3 = base.low3() & 7;
     let idx_low3 = idx.low3() & 7;
     let needs_disp8 = base_low3 == 5; // rbp / r13 requires mod=01 disp8=0
@@ -376,9 +388,7 @@ impl TypedX86Inst for TensorAvx2Inst {
         match *self {
             Self::Avx2(inst) => inst.encode(out),
             Self::VpmovsxbwLoadIdx { dst, base, idx } => {
-                if idx == Gpr::Rsp {
-                    return Err(X86ExtEncodeError::Base(X86EncodeError::InvalidSibIndexRsp));
-                }
+                reject_rsp_sib_index(idx)?;
                 let dst_enc = dst as u8;
                 let r_inv = if dst_enc >= 8 { 0x00 } else { 0x80 };
                 let x_inv = if idx.is_ext() { 0x00 } else { 0x40 };
@@ -474,9 +484,7 @@ impl TypedX86Inst for TensorAvx2Inst {
                 Ok(())
             }
             Self::MovsxI8LoadIdx { dst, base, idx } => {
-                if idx == Gpr::Rsp {
-                    return Err(X86ExtEncodeError::Base(X86EncodeError::InvalidSibIndexRsp));
-                }
+                reject_rsp_sib_index(idx)?;
                 let rex = 0x48
                     | if dst.is_ext() { 0x04 } else { 0 }
                     | if idx.is_ext() { 0x02 } else { 0 }
@@ -612,7 +620,7 @@ fn try_decode_tensor_avx2_ext(bytes: &[u8]) -> Option<(TensorAvx2Inst, usize)> {
         if pp == 1 && (modrm & 0xC0) == 0xC0 {
             let reg_enc = r_ext | ((modrm >> 3) & 7);
             let rm_enc = modrm & 7;
-            if let Some(decoded) = decode_vex_0f_66_reg_reg(
+            return decode_vex_0f_66_reg_reg(
                 bytes,
                 4,
                 op,
@@ -622,9 +630,7 @@ fn try_decode_tensor_avx2_ext(bytes: &[u8]) -> Option<(TensorAvx2Inst, usize)> {
                 vvvv_reg,
                 rm_enc,
                 l_bit,
-            ) {
-                return Some(decoded);
-            }
+            );
         }
     }
 
@@ -684,12 +690,15 @@ fn try_decode_tensor_avx2_ext(bytes: &[u8]) -> Option<(TensorAvx2Inst, usize)> {
                     let src = Xmm::from_enc(b_ext | (modrm & 7)).ok()?;
                     return Some((TensorAvx2Inst::VpmovsxbwReg { dst, src }, 5));
                 }
-                if let Some((reg_enc, base, idx, end)) =
-                    decode_sib_base_idx(bytes, 4, r_ext, x_ext, b_ext)
-                {
-                    let dst = Ymm::from_enc(reg_enc).ok()?;
-                    return Some((TensorAvx2Inst::VpmovsxbwLoadIdx { dst, base, idx }, end));
-                }
+                return decode_sib_load_inst(
+                    bytes,
+                    4,
+                    r_ext,
+                    x_ext,
+                    b_ext,
+                    Ymm::from_enc,
+                    |dst, base, idx| TensorAvx2Inst::VpmovsxbwLoadIdx { dst, base, idx },
+                );
             }
             if op == 0x25 && vvvv_reg == 0 && (b1 & 0x40) != 0 && (modrm & 0xC0) == 0xC0 {
                 let dst = Ymm::from_enc(r_ext | ((modrm >> 3) & 7)).ok()?;
@@ -724,14 +733,32 @@ fn try_decode_tensor_avx2_ext(bytes: &[u8]) -> Option<(TensorAvx2Inst, usize)> {
         let r_ext = if (rex & 0x04) != 0 { 8 } else { 0 };
         let x_ext = if (rex & 0x02) != 0 { 8 } else { 0 };
         let b_ext = if (rex & 0x01) != 0 { 8 } else { 0 };
-        if let Some((reg_enc, base, idx, end)) = decode_sib_base_idx(bytes, 3, r_ext, x_ext, b_ext)
-        {
-            let dst = Gpr::from_enc(reg_enc).ok()?;
-            return Some((TensorAvx2Inst::MovsxI8LoadIdx { dst, base, idx }, end));
-        }
+        return decode_sib_load_inst(
+            bytes,
+            3,
+            r_ext,
+            x_ext,
+            b_ext,
+            Gpr::from_enc,
+            |dst, base, idx| TensorAvx2Inst::MovsxI8LoadIdx { dst, base, idx },
+        );
     }
 
     None
+}
+
+fn decode_sib_load_inst<R, E>(
+    bytes: &[u8],
+    modrm_off: usize,
+    r_ext: u8,
+    x_ext: u8,
+    b_ext: u8,
+    reg_from_enc: impl FnOnce(u8) -> Result<R, E>,
+    build: impl FnOnce(R, Gpr, Gpr) -> TensorAvx2Inst,
+) -> Option<(TensorAvx2Inst, usize)> {
+    let (reg_enc, base, idx, end) = decode_sib_base_idx(bytes, modrm_off, r_ext, x_ext, b_ext)?;
+    let dst = reg_from_enc(reg_enc).ok()?;
+    Some((build(dst, base, idx), end))
 }
 
 /// Bidirectional single-instruction decoder for [`TensorAvx2Inst`].
@@ -1156,16 +1183,7 @@ pub fn emit_avx2_int8_dot_kernel() -> Result<Avx2DotArtifact, TensorKernelError>
     for inst in &decoded {
         inst.encode(&mut reencoded)?;
     }
-    if reencoded != text_bytes {
-        return Err(TensorKernelError::RoundtripMismatch {
-            target: "x86_64-avx2",
-            detail: format!(
-                "re-encoded {} B != original {} B",
-                reencoded.len(),
-                text_bytes.len()
-            ),
-        });
-    }
+    check_roundtrip_bytes("x86_64-avx2", &text_bytes, &reencoded)?;
 
     let text_blake3 = blake3::hash(&text_bytes).to_hex().to_string();
     Ok(Avx2DotArtifact {
@@ -1177,6 +1195,38 @@ pub fn emit_avx2_int8_dot_kernel() -> Result<Avx2DotArtifact, TensorKernelError>
         inst_count: decoded.len(),
         text_blake3,
     })
+}
+
+fn check_roundtrip_bytes(
+    target: &'static str,
+    original: &[u8],
+    reencoded: &[u8],
+) -> Result<(), TensorKernelError> {
+    if reencoded != original {
+        return Err(TensorKernelError::RoundtripMismatch {
+            target,
+            detail: format!(
+                "re-encoded {} B != original {} B",
+                reencoded.len(),
+                original.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn bytes_to_le_u32_words(
+    bytes: &[u8],
+    min_bytes: usize,
+    make_err: impl FnOnce(usize) -> TensorKernelError,
+) -> Result<Vec<u32>, TensorKernelError> {
+    if bytes.len() < min_bytes || bytes.len() % 4 != 0 {
+        return Err(make_err(bytes.len()));
+    }
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect())
 }
 
 // ============================================================================
@@ -1222,48 +1272,51 @@ pub enum VReg128 {
 }
 
 impl VReg128 {
+    const ALL: [Self; 32] = [
+        Self::V0,
+        Self::V1,
+        Self::V2,
+        Self::V3,
+        Self::V4,
+        Self::V5,
+        Self::V6,
+        Self::V7,
+        Self::V8,
+        Self::V9,
+        Self::V10,
+        Self::V11,
+        Self::V12,
+        Self::V13,
+        Self::V14,
+        Self::V15,
+        Self::V16,
+        Self::V17,
+        Self::V18,
+        Self::V19,
+        Self::V20,
+        Self::V21,
+        Self::V22,
+        Self::V23,
+        Self::V24,
+        Self::V25,
+        Self::V26,
+        Self::V27,
+        Self::V28,
+        Self::V29,
+        Self::V30,
+        Self::V31,
+    ];
+
     pub const fn enc(self) -> u32 {
         self as u32
     }
 
     pub fn from_enc(enc: u32) -> Result<Self, TensorKernelError> {
-        match enc {
-            0 => Ok(Self::V0),
-            1 => Ok(Self::V1),
-            2 => Ok(Self::V2),
-            3 => Ok(Self::V3),
-            4 => Ok(Self::V4),
-            5 => Ok(Self::V5),
-            6 => Ok(Self::V6),
-            7 => Ok(Self::V7),
-            8 => Ok(Self::V8),
-            9 => Ok(Self::V9),
-            10 => Ok(Self::V10),
-            11 => Ok(Self::V11),
-            12 => Ok(Self::V12),
-            13 => Ok(Self::V13),
-            14 => Ok(Self::V14),
-            15 => Ok(Self::V15),
-            16 => Ok(Self::V16),
-            17 => Ok(Self::V17),
-            18 => Ok(Self::V18),
-            19 => Ok(Self::V19),
-            20 => Ok(Self::V20),
-            21 => Ok(Self::V21),
-            22 => Ok(Self::V22),
-            23 => Ok(Self::V23),
-            24 => Ok(Self::V24),
-            25 => Ok(Self::V25),
-            26 => Ok(Self::V26),
-            27 => Ok(Self::V27),
-            28 => Ok(Self::V28),
-            29 => Ok(Self::V29),
-            30 => Ok(Self::V30),
-            31 => Ok(Self::V31),
-            other => Err(TensorKernelError::InvalidOperand(format!(
-                "invalid NEON vector register encoding {other}"
-            ))),
-        }
+        Self::ALL.get(enc as usize).copied().ok_or_else(|| {
+            TensorKernelError::InvalidOperand(format!(
+                "invalid NEON vector register encoding {enc}"
+            ))
+        })
     }
 }
 
@@ -1318,8 +1371,13 @@ pub fn encode_tensor_a64_word(inst: TensorA64Inst) -> Result<u32, TensorKernelEr
         TensorA64Inst::A64(base) => {
             encode_a64_word(&base).map_err(|e| TensorKernelError::A64Encode(format!("{e:?}")))
         }
-        TensorA64Inst::NeonSdot4s { vd, vn, vm } => {
-            Ok(0x4E80_9400 | (vm.enc() << 16) | (vn.enc() << 5) | vd.enc())
+        TensorA64Inst::NeonSdot4s { vd, vn, vm } | TensorA64Inst::NeonAdd2d { vd, vn, vm } => {
+            let base = if matches!(inst, TensorA64Inst::NeonSdot4s { .. }) {
+                0x4E80_9400
+            } else {
+                0x4EE0_8400
+            };
+            Ok(base | (vm.enc() << 16) | (vn.enc() << 5) | vd.enc())
         }
         TensorA64Inst::NeonLdrQImm {
             vt,
@@ -1337,19 +1395,16 @@ pub fn encode_tensor_a64_word(inst: TensorA64Inst) -> Result<u32, TensorKernelEr
                 | vt.enc())
         }
         TensorA64Inst::NeonLdrQPost { vt, base, simm9 } => {
-            if !(-256..=255).contains(&simm9) {
-                return Err(TensorKernelError::A64Encode(format!(
+            check_signed_range(simm9, -256, 255, || {
+                TensorKernelError::A64Encode(format!(
                     "NeonLdrQPost simm9={simm9} outside [-256, 255]"
-                )));
-            }
+                ))
+            })?;
             let imm9 = (simm9 as u32) & 0x1FF;
             Ok(0x3CC0_0400 | (imm9 << 12) | (u32::from(base.enc()) << 5) | vt.enc())
         }
         TensorA64Inst::NeonMoviZero4s { vd } => Ok(0x4F00_0400 | vd.enc()),
         TensorA64Inst::NeonSaddlp2d { vd, vn } => Ok(0x4EA0_2800 | (vn.enc() << 5) | vd.enc()),
-        TensorA64Inst::NeonAdd2d { vd, vn, vm } => {
-            Ok(0x4EE0_8400 | (vm.enc() << 16) | (vn.enc() << 5) | vd.enc())
-        }
         TensorA64Inst::NeonAddpD { vd, vn } => Ok(0x5EF1_B800 | (vn.enc() << 5) | vd.enc()),
         TensorA64Inst::NeonFmovXFromD { xd, vn } => {
             Ok(0x9E66_0000 | (vn.enc() << 5) | u32::from(xd.enc()))
@@ -1368,13 +1423,24 @@ pub fn decode_tensor_a64_word(word: u32) -> Result<TensorA64Inst, TensorKernelEr
         A64Reg::from_enc(((word >> shift) & 0x1F) as u8)
             .map_err(|e| TensorKernelError::A64Decode(format!("{e:?}")))
     };
-    // sdot Vd.4s, Vn.16b, Vm.16b
-    if (word & 0xFFE0_FC00) == 0x4E80_9400 {
-        return Ok(TensorA64Inst::NeonSdot4s {
-            vd: vreg(0)?,
-            vn: vreg(5)?,
-            vm: vreg(16)?,
-        });
+    // 3-vector NEON ops: sdot Vd.4s, Vn.16b, Vm.16b | add Vd.2d, Vn.2d, Vm.2d
+    match word & 0xFFE0_FC00 {
+        0x4E80_9400 | 0x4EE0_8400 => {
+            let (vd, vn, vm) = (vreg(0)?, vreg(5)?, vreg(16)?);
+            return Ok(if (word & 0xFFE0_FC00) == 0x4E80_9400 {
+                TensorA64Inst::NeonSdot4s { vd, vn, vm }
+            } else {
+                TensorA64Inst::NeonAdd2d { vd, vn, vm }
+            });
+        }
+        0x38A0_6800 => {
+            return Ok(TensorA64Inst::LdrsbReg {
+                xt: areg(0)?,
+                base: areg(5)?,
+                idx: areg(16)?,
+            });
+        }
+        _ => {}
     }
     // ldr Qt, [Xn, #imm12*16]
     if (word & 0xFFC0_0000) == 0x3DC0_0000 {
@@ -1402,42 +1468,23 @@ pub fn decode_tensor_a64_word(word: u32) -> Result<TensorA64Inst, TensorKernelEr
     if (word & 0xFFFF_FFE0) == 0x4F00_0400 {
         return Ok(TensorA64Inst::NeonMoviZero4s { vd: vreg(0)? });
     }
-    // saddlp Vd.2d, Vn.4s
-    if (word & 0xFFFF_FC00) == 0x4EA0_2800 {
-        return Ok(TensorA64Inst::NeonSaddlp2d {
-            vd: vreg(0)?,
-            vn: vreg(5)?,
-        });
-    }
-    // add Vd.2d, Vn.2d, Vm.2d
-    if (word & 0xFFE0_FC00) == 0x4EE0_8400 {
-        return Ok(TensorA64Inst::NeonAdd2d {
-            vd: vreg(0)?,
-            vn: vreg(5)?,
-            vm: vreg(16)?,
-        });
-    }
-    // addp Dd, Vn.2d
-    if (word & 0xFFFF_FC00) == 0x5EF1_B800 {
-        return Ok(TensorA64Inst::NeonAddpD {
-            vd: vreg(0)?,
-            vn: vreg(5)?,
-        });
-    }
-    // fmov Xd, Dn
-    if (word & 0xFFFF_FC00) == 0x9E66_0000 {
-        return Ok(TensorA64Inst::NeonFmovXFromD {
-            xd: areg(0)?,
-            vn: vreg(5)?,
-        });
-    }
-    // ldrsb Xt, [Xn, Xm]
-    if (word & 0xFFE0_FC00) == 0x38A0_6800 {
-        return Ok(TensorA64Inst::LdrsbReg {
-            xt: areg(0)?,
-            base: areg(5)?,
-            idx: areg(16)?,
-        });
+    // 2-register NEON ops: saddlp Vd.2d, Vn.4s | addp Dd, Vn.2d | fmov Xd, Dn
+    match word & 0xFFFF_FC00 {
+        0x4EA0_2800 | 0x5EF1_B800 => {
+            let (vd, vn) = (vreg(0)?, vreg(5)?);
+            return Ok(if (word & 0xFFFF_FC00) == 0x4EA0_2800 {
+                TensorA64Inst::NeonSaddlp2d { vd, vn }
+            } else {
+                TensorA64Inst::NeonAddpD { vd, vn }
+            });
+        }
+        0x9E66_0000 => {
+            return Ok(TensorA64Inst::NeonFmovXFromD {
+                xd: areg(0)?,
+                vn: vreg(5)?,
+            });
+        }
+        _ => {}
     }
     decode_a64_word(word)
         .map(TensorA64Inst::A64)
@@ -1446,18 +1493,12 @@ pub fn decode_tensor_a64_word(word: u32) -> Result<TensorA64Inst, TensorKernelEr
 
 /// Decode a little-endian AArch64 NEON DotProd byte stream.
 pub fn decode_stream_tensor_a64(bytes: &[u8]) -> Result<Vec<TensorA64Inst>, TensorKernelError> {
-    if bytes.len() % 4 != 0 {
-        return Err(TensorKernelError::A64Decode(format!(
-            "AArch64 byte stream length {} is not a multiple of 4",
-            bytes.len()
-        )));
-    }
-    let mut out = Vec::with_capacity(bytes.len() / 4);
-    for chunk in bytes.chunks_exact(4) {
-        let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        out.push(decode_tensor_a64_word(word)?);
-    }
-    Ok(out)
+    let words = bytes_to_le_u32_words(bytes, 0, |len| {
+        TensorKernelError::A64Decode(format!(
+            "AArch64 byte stream length {len} is not a multiple of 4"
+        ))
+    })?;
+    words.into_iter().map(decode_tensor_a64_word).collect()
 }
 
 /// Minimal deterministic label-patching assembler for [`TensorA64Inst`].
@@ -1470,8 +1511,11 @@ enum A64AsmItem {
     Label(u32),
     B(u32),
     BCond(A64Cond, u32),
-    Cbz(A64Reg, u32),
-    Cbnz(A64Reg, u32),
+    CompareZero {
+        nonzero: bool,
+        rt: A64Reg,
+        target: u32,
+    },
 }
 
 impl TensorA64Asm {
@@ -1499,12 +1543,12 @@ impl TensorA64Asm {
         self.items.push(A64AsmItem::BCond(cond, target));
     }
 
-    fn cbz(&mut self, rt: A64Reg, target: u32) {
-        self.items.push(A64AsmItem::Cbz(rt, target));
-    }
-
-    fn cbnz(&mut self, rt: A64Reg, target: u32) {
-        self.items.push(A64AsmItem::Cbnz(rt, target));
+    fn cbz_if(&mut self, nonzero: bool, rt: A64Reg, target: u32) {
+        self.items.push(A64AsmItem::CompareZero {
+            nonzero,
+            rt,
+            target,
+        });
     }
 
     fn assemble(self) -> Result<Vec<u8>, TensorKernelError> {
@@ -1541,14 +1585,18 @@ impl TensorA64Asm {
                     cond,
                     byte_offset: resolve_offset(target, cur)?,
                 }),
-                A64AsmItem::Cbz(rt, target) => TensorA64Inst::A64(A64Inst::Cbz {
+                A64AsmItem::CompareZero {
+                    nonzero,
                     rt,
-                    byte_offset: resolve_offset(target, cur)?,
-                }),
-                A64AsmItem::Cbnz(rt, target) => TensorA64Inst::A64(A64Inst::Cbnz {
-                    rt,
-                    byte_offset: resolve_offset(target, cur)?,
-                }),
+                    target,
+                } => {
+                    let byte_offset = resolve_offset(target, cur)?;
+                    TensorA64Inst::A64(if nonzero {
+                        A64Inst::Cbnz { rt, byte_offset }
+                    } else {
+                        A64Inst::Cbz { rt, byte_offset }
+                    })
+                }
             };
             let word = encode_tensor_a64_word(inst)?;
             bytes.extend_from_slice(&word.to_le_bytes());
@@ -1596,7 +1644,7 @@ pub fn emit_aarch64_neon_sdot_kernel() -> Result<NeonSdotArtifact, TensorKernelE
     const L_DONE_STORE: u32 = 14;
 
     // 1. Null-output guard: cbz x3, L_ERR_NULL
-    asm.cbz(A64Reg::X3, L_ERR_NULL);
+    asm.cbz_if(false, A64Reg::X3, L_ERR_NULL);
 
     // 2. Length guard: x4 = 1 << 60 (movz x4, #0x1000, lsl #48); cmp x2, x4; b.hs L_ERR_COUNT
     asm.a64(A64Inst::Movz {
@@ -1612,78 +1660,49 @@ pub fn emit_aarch64_neon_sdot_kernel() -> Result<NeonSdotArtifact, TensorKernelE
     asm.b_cond(A64Cond::Hs, L_ERR_COUNT);
 
     // 3. Zero-count fast path
-    asm.cbz(A64Reg::X2, L_ZERO_COUNT);
+    asm.cbz_if(false, A64Reg::X2, L_ZERO_COUNT);
 
     // 4. Null-input guards
-    asm.cbz(A64Reg::X0, L_ERR_NULL);
-    asm.cbz(A64Reg::X1, L_ERR_NULL);
+    asm.cbz_if(false, A64Reg::X0, L_ERR_NULL);
+    asm.cbz_if(false, A64Reg::X1, L_ERR_NULL);
 
-    // 5. Non-aliasing guard: [out, out+8) vs [a, a+count)
-    asm.a64(A64Inst::SubsReg {
-        rd: A64Reg::SpZr,
-        rn: A64Reg::X3,
-        rm: A64Reg::X0,
-    });
-    asm.b_cond(A64Cond::Lo, L_CHECK_A_GT);
-    asm.a64(A64Inst::SubReg {
-        rd: A64Reg::X5,
-        rn: A64Reg::X3,
-        rm: A64Reg::X0,
-    });
-    asm.a64(A64Inst::SubsReg {
-        rd: A64Reg::SpZr,
-        rn: A64Reg::X5,
-        rm: A64Reg::X2,
-    });
-    asm.b_cond(A64Cond::Lo, L_ERR_ALIAS);
-    asm.b(L_CHECK_B_ALIAS);
+    // 5-6. Non-aliasing guards: [out, out+8) vs [a, a+count) and [b, b+count)
+    let emit_alias_guard = |asm: &mut TensorA64Asm, ptr: A64Reg, gt_lbl: u32, next_lbl: u32| {
+        asm.a64(A64Inst::SubsReg {
+            rd: A64Reg::SpZr,
+            rn: A64Reg::X3,
+            rm: ptr,
+        });
+        asm.b_cond(A64Cond::Lo, gt_lbl);
+        asm.a64(A64Inst::SubReg {
+            rd: A64Reg::X5,
+            rn: A64Reg::X3,
+            rm: ptr,
+        });
+        asm.a64(A64Inst::SubsReg {
+            rd: A64Reg::SpZr,
+            rn: A64Reg::X5,
+            rm: A64Reg::X2,
+        });
+        asm.b_cond(A64Cond::Lo, L_ERR_ALIAS);
+        asm.b(next_lbl);
 
-    asm.label(L_CHECK_A_GT);
-    asm.a64(A64Inst::SubReg {
-        rd: A64Reg::X5,
-        rn: A64Reg::X0,
-        rm: A64Reg::X3,
-    });
-    asm.a64(A64Inst::SubsImm {
-        rd: A64Reg::SpZr,
-        rn: A64Reg::X5,
-        imm12: 8,
-    });
-    asm.b_cond(A64Cond::Lo, L_ERR_ALIAS);
-
-    // 6. Non-aliasing guard: [out, out+8) vs [b, b+count)
+        asm.label(gt_lbl);
+        asm.a64(A64Inst::SubReg {
+            rd: A64Reg::X5,
+            rn: ptr,
+            rm: A64Reg::X3,
+        });
+        asm.a64(A64Inst::SubsImm {
+            rd: A64Reg::SpZr,
+            rn: A64Reg::X5,
+            imm12: 8,
+        });
+        asm.b_cond(A64Cond::Lo, L_ERR_ALIAS);
+    };
+    emit_alias_guard(&mut asm, A64Reg::X0, L_CHECK_A_GT, L_CHECK_B_ALIAS);
     asm.label(L_CHECK_B_ALIAS);
-    asm.a64(A64Inst::SubsReg {
-        rd: A64Reg::SpZr,
-        rn: A64Reg::X3,
-        rm: A64Reg::X1,
-    });
-    asm.b_cond(A64Cond::Lo, L_CHECK_B_GT);
-    asm.a64(A64Inst::SubReg {
-        rd: A64Reg::X5,
-        rn: A64Reg::X3,
-        rm: A64Reg::X1,
-    });
-    asm.a64(A64Inst::SubsReg {
-        rd: A64Reg::SpZr,
-        rn: A64Reg::X5,
-        rm: A64Reg::X2,
-    });
-    asm.b_cond(A64Cond::Lo, L_ERR_ALIAS);
-    asm.b(L_ALIAS_OK);
-
-    asm.label(L_CHECK_B_GT);
-    asm.a64(A64Inst::SubReg {
-        rd: A64Reg::X5,
-        rn: A64Reg::X1,
-        rm: A64Reg::X3,
-    });
-    asm.a64(A64Inst::SubsImm {
-        rd: A64Reg::SpZr,
-        rn: A64Reg::X5,
-        imm12: 8,
-    });
-    asm.b_cond(A64Cond::Lo, L_ERR_ALIAS);
+    emit_alias_guard(&mut asm, A64Reg::X1, L_CHECK_B_GT, L_ALIAS_OK);
 
     // 7. Guards passed: x8 = scalar i64 acc (0), x9 = remaining count
     asm.label(L_ALIAS_OK);
@@ -1786,7 +1805,7 @@ pub fn emit_aarch64_neon_sdot_kernel() -> Result<NeonSdotArtifact, TensorKernelE
         vn: VReg128::V4,
         vm: VReg128::V3,
     });
-    asm.cbnz(A64Reg::X6, L_OUTER_CHUNK);
+    asm.cbz_if(true, A64Reg::X6, L_OUTER_CHUNK);
 
     // Horizontal pairwise reduce v4.2d -> d4 -> x8
     asm.push(TensorA64Inst::NeonAddpD {
@@ -1800,7 +1819,7 @@ pub fn emit_aarch64_neon_sdot_kernel() -> Result<NeonSdotArtifact, TensorKernelE
 
     // 8. Scalar tail (x9 = remaining bytes 0..15; x0, x1 already point at tail start)
     asm.label(L_SCALAR_TAIL);
-    asm.cbz(A64Reg::X9, L_DONE_STORE);
+    asm.cbz_if(false, A64Reg::X9, L_DONE_STORE);
     asm.a64(A64Inst::Movz {
         rd: A64Reg::X5,
         imm16: 0,
@@ -1840,56 +1859,30 @@ pub fn emit_aarch64_neon_sdot_kernel() -> Result<NeonSdotArtifact, TensorKernelE
     });
     asm.b_cond(A64Cond::Lo, L_SCALAR_LOOP);
 
-    // 9. Store *out = x8, return 0
-    asm.label(L_DONE_STORE);
-    asm.a64(A64Inst::StrU64 {
-        rt: A64Reg::X8,
-        rn: A64Reg::X3,
-        byte_offset: 0,
-    });
-    asm.a64(A64Inst::Movz {
-        rd: A64Reg::X0,
-        imm16: 0,
-        hw: 0,
-    });
-    asm.a64(A64Inst::Ret { rn: A64Reg::LR });
-
-    asm.label(L_ZERO_COUNT);
-    asm.a64(A64Inst::StrU64 {
-        rt: A64Reg::SpZr,
-        rn: A64Reg::X3,
-        byte_offset: 0,
-    });
-    asm.a64(A64Inst::Movz {
-        rd: A64Reg::X0,
-        imm16: 0,
-        hw: 0,
-    });
-    asm.a64(A64Inst::Ret { rn: A64Reg::LR });
-
-    asm.label(L_ERR_COUNT);
-    asm.a64(A64Inst::Movn {
-        rd: A64Reg::X0,
-        imm16: 0,
-        hw: 0,
-    }); // -1
-    asm.a64(A64Inst::Ret { rn: A64Reg::LR });
-
-    asm.label(L_ERR_NULL);
-    asm.a64(A64Inst::Movn {
-        rd: A64Reg::X0,
-        imm16: 1,
-        hw: 0,
-    }); // -2
-    asm.a64(A64Inst::Ret { rn: A64Reg::LR });
-
-    asm.label(L_ERR_ALIAS);
-    asm.a64(A64Inst::Movn {
-        rd: A64Reg::X0,
-        imm16: 2,
-        hw: 0,
-    }); // -3
-    asm.a64(A64Inst::Ret { rn: A64Reg::LR });
+    // 9. Store *out = x8 (or 0 on zero-count), return 0; plus error returns (-1, -2, -3)
+    for (lbl, rt) in [(L_DONE_STORE, A64Reg::X8), (L_ZERO_COUNT, A64Reg::SpZr)] {
+        asm.label(lbl);
+        asm.a64(A64Inst::StrU64 {
+            rt,
+            rn: A64Reg::X3,
+            byte_offset: 0,
+        });
+        asm.a64(A64Inst::Movz {
+            rd: A64Reg::X0,
+            imm16: 0,
+            hw: 0,
+        });
+        asm.a64(A64Inst::Ret { rn: A64Reg::LR });
+    }
+    for (lbl, imm16) in [(L_ERR_COUNT, 0), (L_ERR_NULL, 1), (L_ERR_ALIAS, 2)] {
+        asm.label(lbl);
+        asm.a64(A64Inst::Movn {
+            rd: A64Reg::X0,
+            imm16,
+            hw: 0,
+        });
+        asm.a64(A64Inst::Ret { rn: A64Reg::LR });
+    }
 
     let text_bytes = asm.assemble()?;
     let decoded = decode_stream_tensor_a64(&text_bytes)?;
@@ -1898,16 +1891,7 @@ pub fn emit_aarch64_neon_sdot_kernel() -> Result<NeonSdotArtifact, TensorKernelE
         let word = encode_tensor_a64_word(inst)?;
         reencoded.extend_from_slice(&word.to_le_bytes());
     }
-    if reencoded != text_bytes {
-        return Err(TensorKernelError::RoundtripMismatch {
-            target: "aarch64-neon-dotprod",
-            detail: format!(
-                "re-encoded {} B != original {} B",
-                reencoded.len(),
-                text_bytes.len()
-            ),
-        });
-    }
+    check_roundtrip_bytes("aarch64-neon-dotprod", &text_bytes, &reencoded)?;
 
     let text_blake3 = blake3::hash(&text_bytes).to_hex().to_string();
     Ok(NeonSdotArtifact {
@@ -2467,6 +2451,12 @@ pub fn validate_ptx80_module(artifact: &PtxKernelArtifact) -> Result<(), TensorK
         ));
     }
     let src = &artifact.ptx_source;
+    let ensure_ptx = |ok: bool, msg: String| -> Result<(), TensorKernelError> {
+        if !ok {
+            return Err(TensorKernelError::PtxValidation(msg));
+        }
+        Ok(())
+    };
     for required in [
         ".version 8.0",
         ".target sm_",
@@ -2476,11 +2466,10 @@ pub fn validate_ptx80_module(artifact: &PtxKernelArtifact) -> Result<(), TensorK
         "shfl.sync.down.b32",
         "ret;",
     ] {
-        if !src.contains(required) {
-            return Err(TensorKernelError::PtxValidation(format!(
-                "missing required PTX 8.0 directive/opcode `{required}`"
-            )));
-        }
+        ensure_ptx(
+            src.contains(required),
+            format!("missing required PTX 8.0 directive/opcode `{required}`"),
+        )?;
     }
     let mut brace_depth: i32 = 0;
     let mut saw_open_brace = false;
@@ -2492,20 +2481,18 @@ pub fn validate_ptx80_module(artifact: &PtxKernelArtifact) -> Result<(), TensorK
             }
             '}' => {
                 brace_depth -= 1;
-                if brace_depth < 0 {
-                    return Err(TensorKernelError::PtxValidation(
-                        "unbalanced closing brace in PTX module".into(),
-                    ));
-                }
+                ensure_ptx(
+                    brace_depth >= 0,
+                    "unbalanced closing brace in PTX module".into(),
+                )?;
             }
             _ => {}
         }
     }
-    if !saw_open_brace || brace_depth != 0 {
-        return Err(TensorKernelError::PtxValidation(format!(
-            "unbalanced braces in PTX module (final depth={brace_depth})"
-        )));
-    }
+    ensure_ptx(
+        saw_open_brace && brace_depth == 0,
+        format!("unbalanced braces in PTX module (final depth={brace_depth})"),
+    )?;
     // Verify every branch target label exists in the module.
     let mut defined_labels: BTreeSet<&str> = BTreeSet::new();
     let mut used_labels: Vec<&str> = Vec::new();
@@ -2523,19 +2510,16 @@ pub fn validate_ptx80_module(artifact: &PtxKernelArtifact) -> Result<(), TensorK
         }
     }
     for target in used_labels {
-        if !defined_labels.contains(target) {
-            return Err(TensorKernelError::PtxValidation(format!(
-                "undefined PTX branch target `{target}`"
-            )));
-        }
+        ensure_ptx(
+            defined_labels.contains(target),
+            format!("undefined PTX branch target `{target}`"),
+        )?;
     }
     let recomputed = blake3::hash(src.as_bytes()).to_hex().to_string();
-    if artifact.ptx_blake3 != recomputed {
-        return Err(TensorKernelError::PtxValidation(
-            "PTX BLAKE3 digest mismatch".into(),
-        ));
-    }
-    Ok(())
+    ensure_ptx(
+        artifact.ptx_blake3 == recomputed,
+        "PTX BLAKE3 digest mismatch".into(),
+    )
 }
 
 // ============================================================================
@@ -2770,6 +2754,13 @@ fn encode_spv_string_words(s: &str) -> Vec<u32> {
         .collect()
 }
 
+fn push_spv_inst_prefix(out: &mut Vec<u32>, opcode: u16, prefix: &[u32], tail: &[u32]) {
+    let mut ops = Vec::with_capacity(prefix.len() + tail.len());
+    ops.extend_from_slice(prefix);
+    ops.extend_from_slice(tail);
+    push_spv_inst(out, opcode, &ops);
+}
+
 impl SpirvInst {
     fn encode_words(&self, out: &mut Vec<u32>) {
         match self {
@@ -2794,30 +2785,23 @@ impl SpirvInst {
                 entry_id,
                 mode,
                 literals,
-            } => {
-                let mut ops = vec![*entry_id, *mode];
-                ops.extend_from_slice(literals);
-                push_spv_inst(out, SPV_OP_EXECUTION_MODE, &ops);
-            }
+            } => push_spv_inst_prefix(out, SPV_OP_EXECUTION_MODE, &[*entry_id, *mode], literals),
             Self::OpDecorate {
                 target,
                 decoration,
                 literals,
-            } => {
-                let mut ops = vec![*target, *decoration];
-                ops.extend_from_slice(literals);
-                push_spv_inst(out, SPV_OP_DECORATE, &ops);
-            }
+            } => push_spv_inst_prefix(out, SPV_OP_DECORATE, &[*target, *decoration], literals),
             Self::OpMemberDecorate {
                 struct_type,
                 member,
                 decoration,
                 literals,
-            } => {
-                let mut ops = vec![*struct_type, *member, *decoration];
-                ops.extend_from_slice(literals);
-                push_spv_inst(out, SPV_OP_MEMBER_DECORATE, &ops);
-            }
+            } => push_spv_inst_prefix(
+                out,
+                SPV_OP_MEMBER_DECORATE,
+                &[*struct_type, *member, *decoration],
+                literals,
+            ),
             Self::OpTypeVoid { result_id } => push_spv_inst(out, SPV_OP_TYPE_VOID, &[*result_id]),
             Self::OpTypeBool { result_id } => push_spv_inst(out, SPV_OP_TYPE_BOOL, &[*result_id]),
             Self::OpTypeInt {
@@ -2841,11 +2825,7 @@ impl SpirvInst {
             Self::OpTypeStruct {
                 result_id,
                 member_types,
-            } => {
-                let mut ops = vec![*result_id];
-                ops.extend_from_slice(member_types);
-                push_spv_inst(out, SPV_OP_TYPE_STRUCT, &ops);
-            }
+            } => push_spv_inst_prefix(out, SPV_OP_TYPE_STRUCT, &[*result_id], member_types),
             Self::OpTypePointer {
                 result_id,
                 storage_class,
@@ -2859,11 +2839,12 @@ impl SpirvInst {
                 result_id,
                 return_type,
                 param_types,
-            } => {
-                let mut ops = vec![*result_id, *return_type];
-                ops.extend_from_slice(param_types);
-                push_spv_inst(out, SPV_OP_TYPE_FUNCTION, &ops);
-            }
+            } => push_spv_inst_prefix(
+                out,
+                SPV_OP_TYPE_FUNCTION,
+                &[*result_id, *return_type],
+                param_types,
+            ),
             Self::OpConstantU32 {
                 result_type,
                 result_id,
@@ -3476,6 +3457,17 @@ pub(crate) fn build_spirv15_module_artifact(
     }
 }
 
+fn spirv_pos_err(
+    pos: Option<usize>,
+    with_pos: impl FnOnce(usize) -> String,
+    no_pos: impl FnOnce() -> String,
+) -> TensorKernelError {
+    TensorKernelError::SpirvValidation(match pos {
+        Some(p) => with_pos(p),
+        None => no_pos(),
+    })
+}
+
 pub(crate) fn validate_spirv_result_id(
     defined_ids: &mut BTreeSet<u32>,
     res_id: u32,
@@ -3483,34 +3475,29 @@ pub(crate) fn validate_spirv_result_id(
     pos: Option<usize>,
 ) -> Result<(), TensorKernelError> {
     if res_id == 0 || res_id >= id_bound {
-        let msg = match pos {
-            Some(p) => format!("result ID {res_id} out of bound (1..{id_bound}) at word {p}"),
-            None => format!("SSA result ID {res_id} out of bound 1..{id_bound}"),
-        };
-        return Err(TensorKernelError::SpirvValidation(msg));
+        return Err(spirv_pos_err(
+            pos,
+            |p| format!("result ID {res_id} out of bound (1..{id_bound}) at word {p}"),
+            || format!("SSA result ID {res_id} out of bound 1..{id_bound}"),
+        ));
     }
     if !defined_ids.insert(res_id) {
-        let msg = match pos {
-            Some(p) => format!("duplicate SPIR-V SSA result ID {res_id} at word {p}"),
-            None => format!("duplicate SSA result ID {res_id}"),
-        };
-        return Err(TensorKernelError::SpirvValidation(msg));
+        return Err(spirv_pos_err(
+            pos,
+            |p| format!("duplicate SPIR-V SSA result ID {res_id} at word {p}"),
+            || format!("duplicate SSA result ID {res_id}"),
+        ));
     }
     Ok(())
 }
 
 /// Fail-closed structural decoder and validator for binary SPIR-V 1.5 compute modules.
 pub fn validate_spirv15_binary(bytes: &[u8]) -> Result<SpirvValidationReport, TensorKernelError> {
-    if bytes.len() < 20 || bytes.len() % 4 != 0 {
-        return Err(TensorKernelError::SpirvValidation(format!(
-            "invalid SPIR-V byte length {} (must be >= 20 and multiple of 4)",
-            bytes.len()
-        )));
-    }
-    let words: Vec<u32> = bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
+    let words = bytes_to_le_u32_words(bytes, 20, |len| {
+        TensorKernelError::SpirvValidation(format!(
+            "invalid SPIR-V byte length {len} (must be >= 20 and multiple of 4)"
+        ))
+    })?;
     let magic = words[0];
     let version_word = words[1];
     let id_bound = words[3];
@@ -3598,22 +3585,17 @@ pub fn validate_spirv15_binary(bytes: &[u8]) -> Result<SpirvValidationReport, Te
             | SPV_OP_TYPE_FUNCTION
             | SPV_OP_CONSTANT
             | SPV_OP_VARIABLE => 6,
-            SPV_OP_FUNCTION => {
-                if in_function {
-                    return Err(TensorKernelError::SpirvValidation(
-                        "nested OpFunction not permitted".into(),
-                    ));
+            SPV_OP_FUNCTION | SPV_OP_FUNCTION_END => {
+                let entering = opcode == SPV_OP_FUNCTION;
+                if in_function == entering {
+                    let msg = if entering {
+                        "nested OpFunction not permitted"
+                    } else {
+                        "OpFunctionEnd outside function"
+                    };
+                    return Err(TensorKernelError::SpirvValidation(msg.into()));
                 }
-                in_function = true;
-                7
-            }
-            SPV_OP_FUNCTION_END => {
-                if !in_function {
-                    return Err(TensorKernelError::SpirvValidation(
-                        "OpFunctionEnd outside function".into(),
-                    ));
-                }
-                in_function = false;
+                in_function = entering;
                 7
             }
             SPV_OP_LOOP_MERGE => {

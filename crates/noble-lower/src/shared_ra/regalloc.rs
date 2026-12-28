@@ -21,7 +21,7 @@ use crate::store_world_locations::{
 };
 
 use super::kit::{EmittedLoopOffset, PhysReg, RegFileSpec};
-use super::liveness::LivenessInfo;
+use super::liveness::{LiveInterval, LivenessInfo};
 use super::mir::{MirFunc, MirInst, MirTerminator, VReg};
 use super::spill::{
     build_vreg_region_dp_rows, plan_spill_frame, solve_vreg_region_spill_dp,
@@ -136,34 +136,14 @@ pub fn allocate_registers(
     for (cur_start, cur_end, cur_vreg) in unhandled {
         let cur_iv = &liveness.intervals[&cur_vreg];
 
-        // 1. Expire old active intervals, and move intervals entering a lifetime hole to `inactive`.
-        let mut next_active = Vec::with_capacity(active.len());
-        for entry in active.drain(..) {
-            if entry.end <= cur_start {
-                continue;
-            }
-            let e_iv = &liveness.intervals[&entry.vreg];
-            if e_iv.covers(cur_start) {
-                next_active.push(entry);
-            } else {
-                inactive.push(entry);
-            }
-        }
+        // 1. Expire old active/inactive intervals and partition by coverage at `cur_start`.
+        let (mut next_active, moved_to_inactive) =
+            partition_live_entries(active.drain(..), cur_start, &liveness.intervals);
+        let (reactivated, mut next_inactive) =
+            partition_live_entries(inactive.drain(..), cur_start, &liveness.intervals);
+        next_active.extend(reactivated);
+        next_inactive.extend(moved_to_inactive);
         active = next_active;
-
-        // 2. Expire old inactive intervals, and reactivate intervals whose hole ended at `cur_start`.
-        let mut next_inactive = Vec::with_capacity(inactive.len());
-        for entry in inactive.drain(..) {
-            if entry.end <= cur_start {
-                continue;
-            }
-            let e_iv = &liveness.intervals[&entry.vreg];
-            if e_iv.covers(cur_start) {
-                active.push(entry);
-            } else {
-                next_inactive.push(entry);
-            }
-        }
         inactive = next_inactive;
 
         // 3. Build candidate register list:
@@ -353,40 +333,70 @@ pub fn verify_allocation_soundness(
     }
 
     for (reg, vregs) in &by_reg {
-        for i in 0..vregs.len() {
-            for j in (i + 1)..vregs.len() {
-                let iv_a = &liveness.intervals[&vregs[i]];
-                let iv_b = &liveness.intervals[&vregs[j]];
-                if iv_a.overlaps(iv_b) {
-                    return Err(SharedRaError::AllocVerificationFailed {
-                        detail: format!(
-                            "overlapping vregs {} and {} both assigned physical register {}",
-                            vregs[i], vregs[j], reg.name
-                        ),
-                    });
-                }
-            }
-        }
+        verify_non_overlapping_group(
+            vregs,
+            &liveness.intervals,
+            format_args!("physical register {}", reg.name),
+        )?;
     }
 
     for (off, vregs) in &by_spill {
-        for i in 0..vregs.len() {
-            for j in (i + 1)..vregs.len() {
-                let iv_a = &liveness.intervals[&vregs[i]];
-                let iv_b = &liveness.intervals[&vregs[j]];
-                if iv_a.overlaps(iv_b) {
-                    return Err(SharedRaError::AllocVerificationFailed {
-                        detail: format!(
-                            "overlapping vregs {} and {} both assigned spill offset {off}",
-                            vregs[i], vregs[j]
-                        ),
-                    });
-                }
-            }
-        }
+        verify_non_overlapping_group(
+            vregs,
+            &liveness.intervals,
+            format_args!("spill offset {off}"),
+        )?;
     }
 
     Ok(())
+}
+
+fn partition_live_entries(
+    entries: impl Iterator<Item = ActiveEntry>,
+    cur_start: u32,
+    intervals: &BTreeMap<VReg, LiveInterval>,
+) -> (Vec<ActiveEntry>, Vec<ActiveEntry>) {
+    let mut covered = Vec::new();
+    let mut uncovered = Vec::new();
+    for entry in entries {
+        if entry.end <= cur_start {
+            continue;
+        }
+        if intervals[&entry.vreg].covers(cur_start) {
+            covered.push(entry);
+        } else {
+            uncovered.push(entry);
+        }
+    }
+    (covered, uncovered)
+}
+
+fn verify_non_overlapping_group(
+    vregs: &[VReg],
+    intervals: &BTreeMap<VReg, LiveInterval>,
+    location: std::fmt::Arguments<'_>,
+) -> Result<(), SharedRaError> {
+    for i in 0..vregs.len() {
+        for j in (i + 1)..vregs.len() {
+            if intervals[&vregs[i]].overlaps(&intervals[&vregs[j]]) {
+                return Err(SharedRaError::AllocVerificationFailed {
+                    detail: format!(
+                        "overlapping vregs {} and {} both assigned {location}",
+                        vregs[i], vregs[j]
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn empty_region_reg_map(region_tree: &RegionTree) -> BTreeMap<RegionId, BTreeSet<PhysReg>> {
+    region_tree
+        .nodes
+        .iter()
+        .map(|node| (node.id, BTreeSet::new()))
+        .collect()
 }
 
 /// Build a canonical `noble-store-world-locations/v2` [`LocationReport`] from `shared_ra`
@@ -514,11 +524,8 @@ pub fn allocate_registers_with_region_dp(
 
     // Build per-region register occupancy (mapping `(region, reg) -> occupying vregs`)
     // from whole-interval linear-scan assignments.
-    let mut region_busy_regs: BTreeMap<RegionId, BTreeSet<PhysReg>> = BTreeMap::new();
+    let mut region_busy_regs = empty_region_reg_map(&region_tree);
     let mut region_reg_owners: BTreeMap<(RegionId, PhysReg), Vec<VReg>> = BTreeMap::new();
-    for node in &region_tree.nodes {
-        region_busy_regs.insert(node.id, BTreeSet::new());
-    }
     for (&vreg, &loc) in &alloc.assignments {
         let AssignedLoc::Reg(reg) = loc else {
             continue;
@@ -657,21 +664,26 @@ pub fn allocate_registers_with_region_dp(
                     {
                         continue;
                     }
-                    let cold_boundary = cold_row.ins_cost.saturating_add(if cold_row.is_live_out_at_exit {
-                        cold_row.outs_cost
-                    } else {
-                        0
-                    });
+                    let cold_boundary =
+                        cold_row
+                            .ins_cost
+                            .saturating_add(if cold_row.is_live_out_at_exit {
+                                cold_row.outs_cost
+                            } else {
+                                0
+                            });
                     let hot_boundary = (if hot_row.is_live_in_at_entry {
                         hot_row.ins_cost
                     } else {
                         0
                     })
-                    .saturating_add(if hot_row.is_live_out_at_exit && hot_row.is_written_below {
-                        hot_row.outs_cost
-                    } else {
-                        0
-                    });
+                    .saturating_add(
+                        if hot_row.is_live_out_at_exit && hot_row.is_written_below {
+                            hot_row.outs_cost
+                        } else {
+                            0
+                        },
+                    );
                     let combined_boundary = cold_boundary.saturating_add(hot_boundary);
                     if combined_boundary < hot_row.uses_cost {
                         let net_saving = hot_row.uses_cost.saturating_sub(combined_boundary);
@@ -690,10 +702,7 @@ pub fn allocate_registers_with_region_dp(
                 }
                 region_reg_owners.remove(&(evict_rid, evict_reg));
 
-                let mut cold_busy: BTreeMap<RegionId, BTreeSet<PhysReg>> = BTreeMap::new();
-                for n in &region_tree.nodes {
-                    cold_busy.insert(n.id, BTreeSet::new());
-                }
+                let mut cold_busy = empty_region_reg_map(&region_tree);
                 if let Some(s) = cold_busy.get_mut(&evict_rid) {
                     s.insert(evict_reg);
                 }

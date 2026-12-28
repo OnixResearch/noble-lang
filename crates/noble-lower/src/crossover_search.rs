@@ -318,38 +318,47 @@ struct ExprNode {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct HeapEntry {
+struct MinHeapEntry<T> {
     cost: f64,
     seq: u64,
-    node_id: usize,
+    tie: usize,
+    payload: T,
 }
 
-impl PartialEq for HeapEntry {
+impl<T> MinHeapEntry<T> {
+    fn cmp_asc(&self, other: &Self) -> std::cmp::Ordering {
+        self.cost
+            .total_cmp(&other.cost)
+            .then_with(|| self.seq.cmp(&other.seq))
+            .then_with(|| self.tie.cmp(&other.tie))
+    }
+}
+
+impl<T> PartialEq for MinHeapEntry<T> {
     fn eq(&self, other: &Self) -> bool {
         self.cost.to_bits() == other.cost.to_bits()
             && self.seq == other.seq
-            && self.node_id == other.node_id
+            && self.tie == other.tie
     }
 }
 
-impl Eq for HeapEntry {}
+impl<T> Eq for MinHeapEntry<T> {}
 
-impl Ord for HeapEntry {
+impl<T> Ord for MinHeapEntry<T> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         // Min-heap by cost, with deterministic FIFO tie-breaking by sequence number.
-        other
-            .cost
-            .total_cmp(&self.cost)
-            .then_with(|| other.seq.cmp(&self.seq))
-            .then_with(|| other.node_id.cmp(&self.node_id))
+        other.cmp_asc(self)
     }
 }
 
-impl PartialOrd for HeapEntry {
+impl<T> PartialOrd for MinHeapEntry<T> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
+
+type HeapEntry = MinHeapEntry<()>;
+type CursorEntry = MinHeapEntry<CursorKind>;
 
 #[derive(Clone, Copy, Debug)]
 enum CursorKind {
@@ -376,36 +385,6 @@ enum CursorKind {
         fi: usize,
         max_fi_excl: usize,
     },
-}
-
-#[derive(Clone, Copy, Debug)]
-struct CursorEntry {
-    cost: f64,
-    seq: u64,
-    kind: CursorKind,
-}
-
-impl PartialEq for CursorEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.cost.to_bits() == other.cost.to_bits() && self.seq == other.seq
-    }
-}
-
-impl Eq for CursorEntry {}
-
-impl Ord for CursorEntry {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        other
-            .cost
-            .total_cmp(&self.cost)
-            .then_with(|| other.seq.cmp(&self.seq))
-    }
-}
-
-impl PartialOrd for CursorEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
 }
 
 fn clamp_prior_cost(v: f64) -> f64 {
@@ -513,6 +492,12 @@ impl<'a> SsaDagEmitter<'a> {
         }
     }
 
+    fn emit_tmp(&mut self, rhs: std::fmt::Arguments<'_>) -> String {
+        let dst = self.fresh_tmp();
+        self.lines.push(format!("  {dst} = {rhs}"));
+        dst
+    }
+
     fn emit_node(&mut self, node_id: usize) -> String {
         if let Some(existing) = self.emitted.get(&node_id) {
             return existing.clone();
@@ -522,30 +507,23 @@ impl<'a> SsaDagEmitter<'a> {
             ExprKind::Const(c) => c.to_string(),
             ExprKind::Unary { op, arg } => {
                 let a = self.emit_node(arg);
-                let dst = self.fresh_tmp();
-                self.lines.push(format!("  {dst} = {} {a}", op.name()));
-                dst
+                self.emit_tmp(format_args!("{} {a}", op.name()))
             }
             ExprKind::Binary { op, lhs, rhs } => {
-                let l = self.emit_node(lhs);
-                let r = self.emit_node(rhs);
-                let dst = self.fresh_tmp();
-                self.lines.push(format!("  {dst} = {} {l}, {r}", op.name()));
-                dst
+                let (l, r) = (self.emit_node(lhs), self.emit_node(rhs));
+                self.emit_tmp(format_args!("{} {l}, {r}", op.name()))
             }
             ExprKind::If {
                 cond,
                 then_br,
                 else_br,
             } => {
-                let c = self.emit_node(cond);
-                let t = self.emit_node(then_br);
-                let e = self.emit_node(else_br);
-                let dst = self.fresh_tmp();
-                self.lines.push(format!(
-                    "  {dst} = if {c} {{ yield {t} }} else {{ yield {e} }}"
-                ));
-                dst
+                let (c, t, e) = (
+                    self.emit_node(cond),
+                    self.emit_node(then_br),
+                    self.emit_node(else_br),
+                );
+                self.emit_tmp(format_args!("if {c} {{ yield {t} }} else {{ yield {e} }}"))
             }
         };
         self.emitted.insert(node_id, repr.clone());
@@ -624,54 +602,60 @@ impl<'a> SearchEngine<'a> {
         }
         let seq = self.next_cursor_seq;
         self.next_cursor_seq += 1;
-        self.cursor_heap.push(CursorEntry { cost, seq, kind });
+        self.cursor_heap.push(CursorEntry {
+            cost,
+            seq,
+            tie: 0,
+            payload: kind,
+        });
         if self.cursor_heap.len() >= self.max_heap {
-            self.compact_cursor_heap();
+            Self::compact_min_heap(
+                &mut self.cursor_heap,
+                self.max_heap,
+                &mut self.heap_cost_cutoff,
+            );
         }
     }
 
-    fn compact_min_heap<T: Ord>(
-        heap: &mut BinaryHeap<T>,
+    fn compact_min_heap<T>(
+        heap: &mut BinaryHeap<MinHeapEntry<T>>,
         max_heap: usize,
         cutoff: &mut f64,
-        cost_of: impl Fn(&T) -> f64,
-        cmp_asc: impl Fn(&T, &T) -> std::cmp::Ordering,
     ) {
         let keep = (max_heap / 2).max(1);
-        let mut entries: Vec<T> = heap.drain().collect();
+        let mut entries: Vec<MinHeapEntry<T>> = heap.drain().collect();
         if entries.len() > keep {
-            entries.select_nth_unstable_by(keep, cmp_asc);
+            entries.select_nth_unstable_by(keep, MinHeapEntry::cmp_asc);
             entries.truncate(keep);
-            if let Some(max_kept) = entries.iter().map(cost_of).reduce(f64::max) {
+            if let Some(max_kept) = entries.iter().map(|e| e.cost).reduce(f64::max) {
                 *cutoff = (*cutoff).min(max_kept);
             }
         }
         *heap = BinaryHeap::from(entries);
     }
 
-    fn compact_node_heap(&mut self) {
-        Self::compact_min_heap(
-            &mut self.node_heap,
-            self.max_heap,
-            &mut self.heap_cost_cutoff,
-            |e| e.cost,
-            |a, b| {
-                a.cost
-                    .total_cmp(&b.cost)
-                    .then_with(|| a.seq.cmp(&b.seq))
-                    .then_with(|| a.node_id.cmp(&b.node_id))
-            },
-        );
+    fn finish_if_done(&self, win: Option<usize>) -> Option<CrossoverSearchResult> {
+        if win.is_some() || self.timed_out {
+            Some(self.build_result(win, false))
+        } else {
+            None
+        }
     }
 
-    fn compact_cursor_heap(&mut self) {
-        Self::compact_min_heap(
-            &mut self.cursor_heap,
-            self.max_heap,
-            &mut self.heap_cost_cutoff,
-            |e| e.cost,
-            |a, b| a.cost.total_cmp(&b.cost).then_with(|| a.seq.cmp(&b.seq)),
-        );
+    fn try_ordered_pair(
+        &mut self,
+        a: usize,
+        b: usize,
+        try_reversed: bool,
+        mut submit: impl FnMut(&mut Self, usize, usize) -> Option<usize>,
+    ) -> Option<usize> {
+        if let Some(win) = submit(self, a, b) {
+            return Some(win);
+        }
+        if self.timed_out || !try_reversed {
+            return None;
+        }
+        submit(self, b, a)
     }
 
     #[inline]
@@ -811,9 +795,18 @@ impl<'a> SearchEngine<'a> {
         });
         let seq = self.next_seq;
         self.next_seq += 1;
-        self.node_heap.push(HeapEntry { cost, seq, node_id });
+        self.node_heap.push(HeapEntry {
+            cost,
+            seq,
+            tie: node_id,
+            payload: (),
+        });
         if self.node_heap.len() >= self.max_heap {
-            self.compact_node_heap();
+            Self::compact_min_heap(
+                &mut self.node_heap,
+                self.max_heap,
+                &mut self.heap_cost_cutoff,
+            );
         }
         None
     }
@@ -908,7 +901,7 @@ impl<'a> SearchEngine<'a> {
     /// Executes the single cheapest expansion cursor and advances it to its next bank index.
     /// Returns `Some(win_id)` immediately if a candidate matches `expected_outputs`.
     fn step_cursor(&mut self, entry: CursorEntry) -> Option<usize> {
-        match entry.kind {
+        match entry.payload {
             CursorKind::Unary { e_id, op_idx } => {
                 let (uop, op_cost) = self.unary_ops[op_idx];
                 let (e_depth, e_cost, e_ast_size) = self.node_metrics(e_id);
@@ -964,38 +957,27 @@ impl<'a> SearchEngine<'a> {
                     let child_cost = e_cost + other_cost + op_cost;
                     let child_ast_size = e_ast_size + other_ast_size + 1;
 
-                    // (e, other)
-                    if let Some(win) = self.eval_and_submit_binary(
-                        bop,
+                    // (e, other) and (other, e) for non-commutative ops when other != e
+                    if let Some(win) = self.try_ordered_pair(
                         e_id,
                         other_id,
-                        child_ast_size,
-                        child_depth,
-                        child_cost,
-                        is_bool,
+                        !is_comm && other_id != e_id,
+                        |s, lhs, rhs| {
+                            s.eval_and_submit_binary(
+                                bop,
+                                lhs,
+                                rhs,
+                                child_ast_size,
+                                child_depth,
+                                child_cost,
+                                is_bool,
+                            )
+                        },
                     ) {
                         return Some(win);
                     }
                     if self.timed_out {
                         return None;
-                    }
-
-                    // (other, e) for non-commutative ops when other != e
-                    if !is_comm && other_id != e_id {
-                        if let Some(win) = self.eval_and_submit_binary(
-                            bop,
-                            other_id,
-                            e_id,
-                            child_ast_size,
-                            child_depth,
-                            child_cost,
-                            is_bool,
-                        ) {
-                            return Some(win);
-                        }
-                        if self.timed_out {
-                            return None;
-                        }
                     }
                 }
 
@@ -1107,33 +1089,25 @@ impl<'a> SearchEngine<'a> {
             let child_cost = c_cost + fixed_cost + other_cost + icost;
             let child_ast_size = c_ast_size + fixed_ast_size + other_ast_size + 1;
 
-            if let Some(win) = self.eval_and_submit_if(
-                c_id,
+            if let Some(win) = self.try_ordered_pair(
                 fixed_id,
                 other_id,
-                child_ast_size,
-                child_depth,
-                child_cost,
+                matches!(mode, IfCursorMode::BothOrders),
+                |s, then_br, else_br| {
+                    s.eval_and_submit_if(
+                        c_id,
+                        then_br,
+                        else_br,
+                        child_ast_size,
+                        child_depth,
+                        child_cost,
+                    )
+                },
             ) {
                 return Some(win);
             }
             if self.timed_out {
                 return None;
-            }
-            if matches!(mode, IfCursorMode::BothOrders) {
-                if let Some(win) = self.eval_and_submit_if(
-                    c_id,
-                    other_id,
-                    fixed_id,
-                    child_ast_size,
-                    child_depth,
-                    child_cost,
-                ) {
-                    return Some(win);
-                }
-                if self.timed_out {
-                    return None;
-                }
             }
         }
 
@@ -1287,11 +1261,9 @@ pub fn run_crossover_search(req: &CrossoverSearchRequest) -> Result<CrossoverSea
 
     for (cost, _, kind, eval_vec) in seeds {
         engine.scratch_eval.copy_from_slice(&eval_vec);
-        if let Some(win_id) = engine.submit_scratch_candidate(kind, 1, 0, cost, false) {
-            return Ok(engine.build_result(Some(win_id), false));
-        }
-        if engine.timed_out {
-            return Ok(engine.build_result(None, false));
+        let win = engine.submit_scratch_candidate(kind, 1, 0, cost, false);
+        if let Some(res) = engine.finish_if_done(win) {
+            return Ok(res);
         }
     }
 
@@ -1319,15 +1291,13 @@ pub fn run_crossover_search(req: &CrossoverSearchRequest) -> Result<CrossoverSea
 
         if run_cursor {
             let cursor = engine.cursor_heap.pop().unwrap();
-            if let Some(win_id) = engine.step_cursor(cursor) {
-                return Ok(engine.build_result(Some(win_id), false));
-            }
-            if engine.timed_out {
-                return Ok(engine.build_result(None, false));
+            let win = engine.step_cursor(cursor);
+            if let Some(res) = engine.finish_if_done(win) {
+                return Ok(res);
             }
         } else {
             let entry = engine.node_heap.pop().unwrap();
-            let e_id = entry.node_id;
+            let e_id = entry.tie;
             // Skip stale heap entries superseded by a cheaper derivation or already expanded.
             if let Some(&best) = engine
                 .oe_best_cost

@@ -84,26 +84,58 @@ impl Default for Val {
 }
 
 impl Val {
+    fn expect_err(expected: &str) -> TensorKernelError {
+        eval_err(&format!("expected {expected} register value"))
+    }
+
     fn as_bool(self) -> Result<bool, TensorKernelError> {
         match self {
             Self::Bool(b) => Ok(b),
-            _ => Err(eval_err("expected bool register value")),
+            _ => Err(Self::expect_err("bool")),
         }
     }
 
     fn as_u32(self) -> Result<u32, TensorKernelError> {
         match self {
             Self::U32(v) => Ok(v),
-            _ => Err(eval_err("expected u32 register value")),
+            _ => Err(Self::expect_err("u32")),
         }
     }
 
     fn as_f32(self) -> Result<f32, TensorKernelError> {
         match self {
             Self::F32(v) => Ok(v),
-            _ => Err(eval_err("expected f32 register value")),
+            _ => Err(Self::expect_err("f32")),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EvalBinOp {
+    U32(U32BinOp),
+    U32Cmp(U32CmpOp),
+    F32(F32BinOp),
+    F32Cmp(F32CmpOp),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum F32TernaryOp {
+    Fma,
+    Clamp,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ScalarCastOp {
+    U32ToF32,
+    F32ToU32,
+    U32BitcastF32,
+    F32BitcastU32,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ShuffleXorTy {
+    F32,
+    U32,
 }
 
 #[derive(Clone, Debug)]
@@ -128,45 +160,23 @@ enum EvalOp {
         dst: usize,
         slot: usize,
     },
-    BufLoad {
+    MemLoad {
         dst: usize,
-        binding: usize,
+        is_wg: bool,
+        slot: usize,
         ty: GpuType,
         idx: usize,
     },
-    BufStore {
-        binding: usize,
-        ty: GpuType,
-        idx: usize,
-        val: usize,
-    },
-    WgLoad {
-        dst: usize,
-        wg_idx: usize,
-        ty: GpuType,
-        idx: usize,
-    },
-    WgStore {
-        wg_idx: usize,
+    MemStore {
+        is_wg: bool,
+        slot: usize,
         ty: GpuType,
         idx: usize,
         val: usize,
     },
-    U32Bin {
+    Bin {
         dst: usize,
-        op: U32BinOp,
-        lhs: usize,
-        rhs: usize,
-    },
-    U32Cmp {
-        dst: usize,
-        op: U32CmpOp,
-        lhs: usize,
-        rhs: usize,
-    },
-    F32Bin {
-        dst: usize,
-        op: F32BinOp,
+        op: EvalBinOp,
         lhs: usize,
         rhs: usize,
     },
@@ -175,38 +185,16 @@ enum EvalOp {
         op: F32UnaryOp,
         val: usize,
     },
-    F32Cmp {
+    F32Ternary {
         dst: usize,
-        op: F32CmpOp,
-        lhs: usize,
-        rhs: usize,
-    },
-    F32Fma {
-        dst: usize,
+        op: F32TernaryOp,
         a: usize,
         b: usize,
         c: usize,
     },
-    F32Clamp {
+    Cast {
         dst: usize,
-        x: usize,
-        lo: usize,
-        hi: usize,
-    },
-    U32ToF32 {
-        dst: usize,
-        src: usize,
-    },
-    F32ToU32 {
-        dst: usize,
-        src: usize,
-    },
-    U32BitcastF32 {
-        dst: usize,
-        src: usize,
-    },
-    F32BitcastU32 {
-        dst: usize,
+        op: ScalarCastOp,
         src: usize,
     },
     Select {
@@ -220,17 +208,10 @@ enum EvalOp {
         vec: usize,
         index: usize,
     },
-    Vec2Make {
+    VecMake {
         dst: usize,
-        a: usize,
-        b: usize,
-    },
-    Vec4Make {
-        dst: usize,
-        a: usize,
-        b: usize,
-        c: usize,
-        d: usize,
+        lanes: [usize; 4],
+        is_vec4: bool,
     },
     Move {
         dst: usize,
@@ -254,15 +235,11 @@ enum EvalOp {
         dst: usize,
         src: usize,
     },
-    SubgroupShuffleXorF32 {
+    SubgroupShuffleXor {
         dst: usize,
         src: usize,
         mask: usize,
-    },
-    SubgroupShuffleXorU32 {
-        dst: usize,
-        src: usize,
-        mask: usize,
+        ty: ShuffleXorTy,
     },
     Halt,
 }
@@ -303,25 +280,9 @@ impl Lowerer {
                     self.lower_expr(d, expr)?;
                 }
                 GpuStmt::BufStore { buf, idx, val } => {
-                    let (binding, ty) = self.lookup_mem(&self.buf_map, buf, "buffer")?;
-                    let (idx_r, val_r) = self.get_reg_pair(idx, val)?;
-                    self.ops.push(EvalOp::BufStore {
-                        binding,
-                        ty,
-                        idx: idx_r,
-                        val: val_r,
-                    });
+                    self.lower_mem_store(false, buf, idx, val)?
                 }
-                GpuStmt::WgStore { arr, idx, val } => {
-                    let (wg_idx, ty) = self.lookup_mem(&self.wg_map, arr, "wg array")?;
-                    let (idx_r, val_r) = self.get_reg_pair(idx, val)?;
-                    self.ops.push(EvalOp::WgStore {
-                        wg_idx,
-                        ty,
-                        idx: idx_r,
-                        val: val_r,
-                    });
-                }
+                GpuStmt::WgStore { arr, idx, val } => self.lower_mem_store(true, arr, idx, val)?,
                 GpuStmt::BarrierWg => self.ops.push(EvalOp::BarrierWg),
                 GpuStmt::If {
                     cond,
@@ -420,46 +381,33 @@ impl Lowerer {
                 slot: *slot as usize,
             },
             GpuExpr::BufLoad { buf, idx } => {
-                let (binding, ty) = self.lookup_mem(&self.buf_map, buf, "buffer")?;
-                EvalOp::BufLoad {
+                let (slot, ty) = self.lookup_mem(&self.buf_map, buf, "buffer")?;
+                EvalOp::MemLoad {
                     dst,
-                    binding,
+                    is_wg: false,
+                    slot,
                     ty,
                     idx: self.get_reg(idx)?,
                 }
             }
             GpuExpr::WgLoad { arr, idx } => {
-                let (wg_idx, ty) = self.lookup_mem(&self.wg_map, arr, "wg array")?;
-                EvalOp::WgLoad {
+                let (slot, ty) = self.lookup_mem(&self.wg_map, arr, "wg array")?;
+                EvalOp::MemLoad {
                     dst,
-                    wg_idx,
+                    is_wg: true,
+                    slot,
                     ty,
                     idx: self.get_reg(idx)?,
                 }
             }
             GpuExpr::U32Bin { op, lhs, rhs } => {
-                self.lower_bin(lhs, rhs, |lhs, rhs| EvalOp::U32Bin {
-                    dst,
-                    op: *op,
-                    lhs,
-                    rhs,
-                })?
+                self.lower_bin(dst, EvalBinOp::U32(*op), lhs, rhs)?
             }
             GpuExpr::U32Cmp { op, lhs, rhs } => {
-                self.lower_bin(lhs, rhs, |lhs, rhs| EvalOp::U32Cmp {
-                    dst,
-                    op: *op,
-                    lhs,
-                    rhs,
-                })?
+                self.lower_bin(dst, EvalBinOp::U32Cmp(*op), lhs, rhs)?
             }
             GpuExpr::F32Bin { op, lhs, rhs } => {
-                self.lower_bin(lhs, rhs, |lhs, rhs| EvalOp::F32Bin {
-                    dst,
-                    op: *op,
-                    lhs,
-                    rhs,
-                })?
+                self.lower_bin(dst, EvalBinOp::F32(*op), lhs, rhs)?
             }
             GpuExpr::F32Unary { op, val } => EvalOp::F32Unary {
                 dst,
@@ -467,39 +415,40 @@ impl Lowerer {
                 val: self.get_reg(val)?,
             },
             GpuExpr::F32Cmp { op, lhs, rhs } => {
-                self.lower_bin(lhs, rhs, |lhs, rhs| EvalOp::F32Cmp {
-                    dst,
-                    op: *op,
-                    lhs,
-                    rhs,
-                })?
+                self.lower_bin(dst, EvalBinOp::F32Cmp(*op), lhs, rhs)?
             }
-            GpuExpr::F32Fma { a, b, c } => EvalOp::F32Fma {
+            GpuExpr::F32Fma { a, b, c } => EvalOp::F32Ternary {
                 dst,
+                op: F32TernaryOp::Fma,
                 a: self.get_reg(a)?,
                 b: self.get_reg(b)?,
                 c: self.get_reg(c)?,
             },
-            GpuExpr::F32Clamp { x, lo, hi } => EvalOp::F32Clamp {
+            GpuExpr::F32Clamp { x, lo, hi } => EvalOp::F32Ternary {
                 dst,
-                x: self.get_reg(x)?,
-                lo: self.get_reg(lo)?,
-                hi: self.get_reg(hi)?,
+                op: F32TernaryOp::Clamp,
+                a: self.get_reg(x)?,
+                b: self.get_reg(lo)?,
+                c: self.get_reg(hi)?,
             },
-            GpuExpr::U32ToF32(v) => EvalOp::U32ToF32 {
+            GpuExpr::U32ToF32(v) => EvalOp::Cast {
                 dst,
+                op: ScalarCastOp::U32ToF32,
                 src: self.get_reg(v)?,
             },
-            GpuExpr::F32ToU32(v) => EvalOp::F32ToU32 {
+            GpuExpr::F32ToU32(v) => EvalOp::Cast {
                 dst,
+                op: ScalarCastOp::F32ToU32,
                 src: self.get_reg(v)?,
             },
-            GpuExpr::U32BitcastF32(v) => EvalOp::U32BitcastF32 {
+            GpuExpr::U32BitcastF32(v) => EvalOp::Cast {
                 dst,
+                op: ScalarCastOp::U32BitcastF32,
                 src: self.get_reg(v)?,
             },
-            GpuExpr::F32BitcastU32(v) => EvalOp::F32BitcastU32 {
+            GpuExpr::F32BitcastU32(v) => EvalOp::Cast {
                 dst,
+                op: ScalarCastOp::F32BitcastU32,
                 src: self.get_reg(v)?,
             },
             GpuExpr::Select { cond, t_val, f_val } => EvalOp::Select {
@@ -513,34 +462,62 @@ impl Lowerer {
                 vec: self.get_reg(vec)?,
                 index: *index as usize,
             },
-            GpuExpr::Vec2Make(a, b) => EvalOp::Vec2Make {
+            GpuExpr::Vec2Make(a, b) => EvalOp::VecMake {
                 dst,
-                a: self.get_reg(a)?,
-                b: self.get_reg(b)?,
+                lanes: [self.get_reg(a)?, self.get_reg(b)?, 0, 0],
+                is_vec4: false,
             },
-            GpuExpr::Vec4Make(a, b, c, d) => EvalOp::Vec4Make {
+            GpuExpr::Vec4Make(a, b, c, d) => EvalOp::VecMake {
                 dst,
-                a: self.get_reg(a)?,
-                b: self.get_reg(b)?,
-                c: self.get_reg(c)?,
-                d: self.get_reg(d)?,
+                lanes: [
+                    self.get_reg(a)?,
+                    self.get_reg(b)?,
+                    self.get_reg(c)?,
+                    self.get_reg(d)?,
+                ],
+                is_vec4: true,
             },
             GpuExpr::SubgroupAddF32(v) => EvalOp::SubgroupAddF32 {
                 dst,
                 src: self.get_reg(v)?,
             },
-            GpuExpr::SubgroupShuffleXorF32 { val, mask } => EvalOp::SubgroupShuffleXorF32 {
+            GpuExpr::SubgroupShuffleXorF32 { val, mask } => EvalOp::SubgroupShuffleXor {
                 dst,
                 src: self.get_reg(val)?,
                 mask: self.get_reg(mask)?,
+                ty: ShuffleXorTy::F32,
             },
-            GpuExpr::SubgroupShuffleXorU32 { val, mask } => EvalOp::SubgroupShuffleXorU32 {
+            GpuExpr::SubgroupShuffleXorU32 { val, mask } => EvalOp::SubgroupShuffleXor {
                 dst,
                 src: self.get_reg(val)?,
                 mask: self.get_reg(mask)?,
+                ty: ShuffleXorTy::U32,
             },
         };
         self.ops.push(op);
+        Ok(())
+    }
+
+    fn lower_mem_store(
+        &mut self,
+        is_wg: bool,
+        name: &str,
+        idx: &str,
+        val: &str,
+    ) -> Result<(), TensorKernelError> {
+        let (slot, ty) = if is_wg {
+            self.lookup_mem(&self.wg_map, name, "wg array")?
+        } else {
+            self.lookup_mem(&self.buf_map, name, "buffer")?
+        };
+        let (idx_r, val_r) = self.get_reg_pair(idx, val)?;
+        self.ops.push(EvalOp::MemStore {
+            is_wg,
+            slot,
+            ty,
+            idx: idx_r,
+            val: val_r,
+        });
         Ok(())
     }
 
@@ -561,12 +538,18 @@ impl Lowerer {
 
     fn lower_bin(
         &self,
+        dst: usize,
+        op: EvalBinOp,
         lhs: &str,
         rhs: &str,
-        build: impl FnOnce(usize, usize) -> EvalOp,
     ) -> Result<EvalOp, TensorKernelError> {
         let (l, r) = self.get_reg_pair(lhs, rhs)?;
-        Ok(build(l, r))
+        Ok(EvalOp::Bin {
+            dst,
+            op,
+            lhs: l,
+            rhs: r,
+        })
     }
 }
 
@@ -678,8 +661,7 @@ pub fn eval_nssa_gpu(
                                     th.status = ThreadStatus::AtBarrier(th.pc);
                                 }
                                 EvalOp::SubgroupAddF32 { .. }
-                                | EvalOp::SubgroupShuffleXorF32 { .. }
-                                | EvalOp::SubgroupShuffleXorU32 { .. } => {
+                                | EvalOp::SubgroupShuffleXor { .. } => {
                                     th.status = ThreadStatus::AtSubgroup(th.pc);
                                 }
                                 EvalOp::ConstU32 { dst, val } => {
@@ -713,80 +695,40 @@ pub fn eval_nssa_gpu(
                                     th.regs[dst] = Val::F32(f32::from_bits(push_consts[slot]));
                                     th.pc += 1;
                                 }
-                                EvalOp::BufLoad {
+                                EvalOp::MemLoad {
                                     dst,
-                                    binding,
+                                    is_wg,
+                                    slot,
                                     ty,
                                     idx,
                                 } => {
                                     let i = th.regs[idx].as_u32()? as usize;
-                                    th.regs[dst] = read_val(&buffers[binding].0, ty, i, "buf")?;
+                                    let (bytes, kind) = if is_wg {
+                                        (wg_mem[slot].as_slice(), "wg")
+                                    } else {
+                                        (buffers[slot].0.as_slice(), "buf")
+                                    };
+                                    th.regs[dst] = read_val(bytes, ty, i, kind)?;
                                     th.pc += 1;
                                 }
-                                EvalOp::BufStore {
-                                    binding,
+                                EvalOp::MemStore {
+                                    is_wg,
+                                    slot,
                                     ty,
                                     idx,
                                     val,
                                 } => {
                                     let i = th.regs[idx].as_u32()? as usize;
-                                    write_val(&mut buffers[binding].0, ty, i, th.regs[val], "buf")?;
-                                    th.pc += 1;
-                                }
-                                EvalOp::WgLoad {
-                                    dst,
-                                    wg_idx,
-                                    ty,
-                                    idx,
-                                } => {
-                                    let i = th.regs[idx].as_u32()? as usize;
-                                    th.regs[dst] = read_val(&wg_mem[wg_idx], ty, i, "wg")?;
-                                    th.pc += 1;
-                                }
-                                EvalOp::WgStore {
-                                    wg_idx,
-                                    ty,
-                                    idx,
-                                    val,
-                                } => {
-                                    let i = th.regs[idx].as_u32()? as usize;
-                                    write_val(&mut wg_mem[wg_idx], ty, i, th.regs[val], "wg")?;
-                                    th.pc += 1;
-                                }
-                                EvalOp::U32Bin { dst, op, lhs, rhs } => {
-                                    let a = th.regs[lhs].as_u32()?;
-                                    let b = th.regs[rhs].as_u32()?;
-                                    let r = match op {
-                                        U32BinOp::Add => a.wrapping_add(b),
-                                        U32BinOp::Sub => a.wrapping_sub(b),
-                                        U32BinOp::Mul => a.wrapping_mul(b),
-                                        U32BinOp::And => a & b,
-                                        U32BinOp::Or => a | b,
-                                        U32BinOp::Xor => a ^ b,
-                                        U32BinOp::Shl => a.wrapping_shl(b),
-                                        U32BinOp::Shr => a.wrapping_shr(b),
+                                    let (bytes, kind) = if is_wg {
+                                        (wg_mem[slot].as_mut_slice(), "wg")
+                                    } else {
+                                        (buffers[slot].0.as_mut_slice(), "buf")
                                     };
-                                    th.regs[dst] = Val::U32(r);
+                                    write_val(bytes, ty, i, th.regs[val], kind)?;
                                     th.pc += 1;
                                 }
-                                EvalOp::U32Cmp { dst, op, lhs, rhs } => {
-                                    let a = th.regs[lhs].as_u32()?;
-                                    let b = th.regs[rhs].as_u32()?;
-                                    th.regs[dst] = Val::Bool(eval_u32_cmp(op, a, b));
-                                    th.pc += 1;
-                                }
-                                EvalOp::F32Bin { dst, op, lhs, rhs } => {
-                                    let a = th.regs[lhs].as_f32()?;
-                                    let b = th.regs[rhs].as_f32()?;
-                                    let r = match op {
-                                        F32BinOp::Add => a + b,
-                                        F32BinOp::Sub => a - b,
-                                        F32BinOp::Mul => a * b,
-                                        F32BinOp::Div => a / b,
-                                        F32BinOp::Min => a.min(b),
-                                        F32BinOp::Max => a.max(b),
-                                    };
-                                    th.regs[dst] = Val::F32(r);
+                                EvalOp::Bin { dst, op, lhs, rhs } => {
+                                    th.regs[dst] = eval_bin_op(op, th.regs[lhs], th.regs[rhs])?;
                                     th.pc += 1;
                                 }
                                 EvalOp::F32Unary { dst, op, val } => {
@@ -803,44 +745,29 @@ pub fn eval_nssa_gpu(
                                     th.regs[dst] = Val::F32(r);
                                     th.pc += 1;
                                 }
-                                EvalOp::F32Cmp { dst, op, lhs, rhs } => {
-                                    let a = th.regs[lhs].as_f32()?;
-                                    let b = th.regs[rhs].as_f32()?;
-                                    let r = match op {
-                                        F32CmpOp::Ogt => a > b,
-                                        F32CmpOp::Olt => a < b,
-                                    };
-                                    th.regs[dst] = Val::Bool(r);
-                                    th.pc += 1;
-                                }
-                                EvalOp::F32Fma { dst, a, b, c } => {
+                                EvalOp::F32Ternary { dst, op, a, b, c } => {
                                     let (fa, fb, fc) = read_f32_triple(&th.regs, a, b, c)?;
-                                    th.regs[dst] = Val::F32(fa.mul_add(fb, fc));
+                                    let r = match op {
+                                        F32TernaryOp::Fma => fa.mul_add(fb, fc),
+                                        F32TernaryOp::Clamp => fa.max(fb).min(fc),
+                                    };
+                                    th.regs[dst] = Val::F32(r);
                                     th.pc += 1;
                                 }
-                                EvalOp::F32Clamp { dst, x, lo, hi } => {
-                                    let (fx, flo, fhi) = read_f32_triple(&th.regs, x, lo, hi)?;
-                                    th.regs[dst] = Val::F32(fx.max(flo).min(fhi));
-                                    th.pc += 1;
-                                }
-                                EvalOp::U32ToF32 { dst, src } => {
-                                    let v = th.regs[src].as_u32()?;
-                                    th.regs[dst] = Val::F32(v as f32);
-                                    th.pc += 1;
-                                }
-                                EvalOp::F32ToU32 { dst, src } => {
-                                    let v = th.regs[src].as_f32()?;
-                                    th.regs[dst] = Val::U32(v.max(0.0) as u32);
-                                    th.pc += 1;
-                                }
-                                EvalOp::U32BitcastF32 { dst, src } => {
-                                    let v = th.regs[src].as_u32()?;
-                                    th.regs[dst] = Val::F32(f32::from_bits(v));
-                                    th.pc += 1;
-                                }
-                                EvalOp::F32BitcastU32 { dst, src } => {
-                                    let v = th.regs[src].as_f32()?;
-                                    th.regs[dst] = Val::U32(v.to_bits());
+                                EvalOp::Cast { dst, op, src } => {
+                                    let v = th.regs[src];
+                                    th.regs[dst] = match op {
+                                        ScalarCastOp::U32ToF32 => Val::F32(v.as_u32()? as f32),
+                                        ScalarCastOp::F32ToU32 => {
+                                            Val::U32(v.as_f32()?.max(0.0) as u32)
+                                        }
+                                        ScalarCastOp::U32BitcastF32 => {
+                                            Val::F32(f32::from_bits(v.as_u32()?))
+                                        }
+                                        ScalarCastOp::F32BitcastU32 => {
+                                            Val::U32(v.as_f32()?.to_bits())
+                                        }
+                                    };
                                     th.pc += 1;
                                 }
                                 EvalOp::Select {
@@ -863,18 +790,23 @@ pub fn eval_nssa_gpu(
                                     };
                                     th.pc += 1;
                                 }
-                                EvalOp::Vec2Make { dst, a, b } => {
-                                    th.regs[dst] =
-                                        Val::Vec2([th.regs[a].as_f32()?, th.regs[b].as_f32()?]);
-                                    th.pc += 1;
-                                }
-                                EvalOp::Vec4Make { dst, a, b, c, d } => {
-                                    th.regs[dst] = Val::Vec4([
-                                        th.regs[a].as_f32()?,
-                                        th.regs[b].as_f32()?,
-                                        th.regs[c].as_f32()?,
-                                        th.regs[d].as_f32()?,
-                                    ]);
+                                EvalOp::VecMake {
+                                    dst,
+                                    lanes,
+                                    is_vec4,
+                                } => {
+                                    let a = th.regs[lanes[0]].as_f32()?;
+                                    let b = th.regs[lanes[1]].as_f32()?;
+                                    th.regs[dst] = if is_vec4 {
+                                        Val::Vec4([
+                                            a,
+                                            b,
+                                            th.regs[lanes[2]].as_f32()?,
+                                            th.regs[lanes[3]].as_f32()?,
+                                        ])
+                                    } else {
+                                        Val::Vec2([a, b])
+                                    };
                                     th.pc += 1;
                                 }
                                 EvalOp::Move { dst, src } => {
@@ -947,26 +879,22 @@ pub fn eval_nssa_gpu(
                                     }
                                 }
                             }
-                            EvalOp::SubgroupShuffleXorF32 { dst, src, mask } => {
+                            EvalOp::SubgroupShuffleXor { dst, src, mask, ty } => {
+                                let label = match ty {
+                                    ShuffleXorTy::F32 => "subgroup.shuffle_xor",
+                                    ShuffleXorTy::U32 => "subgroup.shuffle_xor.u32",
+                                };
                                 eval_subgroup_shuffle_xor(
                                     &mut threads[start..end],
                                     sg_pc,
                                     dst,
                                     src,
                                     mask,
-                                    "subgroup.shuffle_xor",
-                                    |v| Ok(Val::F32(v.as_f32()?)),
-                                )?;
-                            }
-                            EvalOp::SubgroupShuffleXorU32 { dst, src, mask } => {
-                                eval_subgroup_shuffle_xor(
-                                    &mut threads[start..end],
-                                    sg_pc,
-                                    dst,
-                                    src,
-                                    mask,
-                                    "subgroup.shuffle_xor.u32",
-                                    |v| Ok(Val::U32(v.as_u32()?)),
+                                    label,
+                                    |v| match ty {
+                                        ShuffleXorTy::F32 => Ok(Val::F32(v.as_f32()?)),
+                                        ShuffleXorTy::U32 => Ok(Val::U32(v.as_u32()?)),
+                                    },
                                 )?;
                             }
                             _ => return Err(eval_err("internal subgroup dispatch mismatch")),
@@ -1004,6 +932,46 @@ pub fn eval_nssa_gpu(
         }
     }
     Ok(())
+}
+
+fn eval_bin_op(op: EvalBinOp, lhs: Val, rhs: Val) -> Result<Val, TensorKernelError> {
+    match op {
+        EvalBinOp::U32(op) => {
+            let (a, b) = (lhs.as_u32()?, rhs.as_u32()?);
+            let r = match op {
+                U32BinOp::Add => a.wrapping_add(b),
+                U32BinOp::Sub => a.wrapping_sub(b),
+                U32BinOp::Mul => a.wrapping_mul(b),
+                U32BinOp::And => a & b,
+                U32BinOp::Or => a | b,
+                U32BinOp::Xor => a ^ b,
+                U32BinOp::Shl => a.wrapping_shl(b),
+                U32BinOp::Shr => a.wrapping_shr(b),
+            };
+            Ok(Val::U32(r))
+        }
+        EvalBinOp::U32Cmp(op) => Ok(Val::Bool(eval_u32_cmp(op, lhs.as_u32()?, rhs.as_u32()?))),
+        EvalBinOp::F32(op) => {
+            let (a, b) = (lhs.as_f32()?, rhs.as_f32()?);
+            let r = match op {
+                F32BinOp::Add => a + b,
+                F32BinOp::Sub => a - b,
+                F32BinOp::Mul => a * b,
+                F32BinOp::Div => a / b,
+                F32BinOp::Min => a.min(b),
+                F32BinOp::Max => a.max(b),
+            };
+            Ok(Val::F32(r))
+        }
+        EvalBinOp::F32Cmp(op) => {
+            let (a, b) = (lhs.as_f32()?, rhs.as_f32()?);
+            let r = match op {
+                F32CmpOp::Ogt => a > b,
+                F32CmpOp::Olt => a < b,
+            };
+            Ok(Val::Bool(r))
+        }
+    }
 }
 
 fn eval_u32_cmp(op: U32CmpOp, a: u32, b: u32) -> bool {

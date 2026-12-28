@@ -998,12 +998,8 @@ pub fn solve_farkas_lia(prob: &FarkasLiaProblem) -> VcSolveOutcome {
                 }
             }
         }
-        if check_lia_counterexample(prob, &cex) {
-            return VcSolveOutcome::Counterexample {
-                assignment: cex,
-                detail: "0-hypothesis linear goal falsified".to_string(),
-                solve_us: t0.elapsed().as_micros(),
-            };
+        if let Some(outcome) = try_lia_cex(prob, cex, "0-hypothesis linear goal falsified", t0) {
+            return outcome;
         }
         return unknown_outcome("failed to construct 0-hyp counterexample", t0);
     }
@@ -1083,11 +1079,7 @@ pub fn solve_farkas_lia(prob: &FarkasLiaProblem) -> VcSolveOutcome {
         // The slack reduced costs `tab[m][n + k]` directly give `y_k = tab[m][n + k] >= 0`
         // with `y^T A >= 0` and `y^T b = w* < 0`!
         if tab[m][rhs_col].is_neg() {
-            let mut ys = Vec::with_capacity(m);
-            for k in 0..m {
-                ys.push(tab[m][n + k]);
-            }
-            if let Some((mult, _scale)) = rationalize_multipliers(&ys) {
+            if let Some((mult, _scale)) = rationalize_multipliers(&tab[m][n..n + m]) {
                 return certify_farkas_outcome(
                     prob,
                     mult,
@@ -1198,19 +1190,16 @@ pub fn solve_farkas_lia(prob: &FarkasLiaProblem) -> VcSolveOutcome {
                 .zip(step_u64.iter())
                 .map(|(&b, &d)| b.saturating_add(d.saturating_mul(mult_t)))
                 .collect();
-            if check_lia_counterexample(prob, &cand) {
-                return VcSolveOutcome::Counterexample {
-                    assignment: cand,
-                    detail: "primal LP unbounded along goal direction".to_string(),
-                    solve_us: t0.elapsed().as_micros(),
-                };
+            if let Some(outcome) =
+                try_lia_cex(prob, cand, "primal LP unbounded along goal direction", t0)
+            {
+                return outcome;
             }
         }
-        return VcSolveOutcome::Unknown {
-            reason: "LP unbounded but integral u64 ray sample did not satisfy hypotheses"
-                .to_string(),
-            solve_us: t0.elapsed().as_micros(),
-        };
+        return unknown_outcome(
+            "LP unbounded but integral u64 ray sample did not satisfy hypotheses",
+            t0,
+        );
     }
 
     // Case B: Optimal value `z* = tab[m][rhs_col] <= goal_rhs` -> Farkas Certificate!
@@ -1220,11 +1209,7 @@ pub fn solve_farkas_lia(prob: &FarkasLiaProblem) -> VcSolveOutcome {
         z_star.cmp_rat(goal_rat),
         Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
     ) {
-        let mut ys = Vec::with_capacity(m);
-        for k in 0..m {
-            ys.push(tab[m][n + k]);
-        }
-        if let Some((mult, scale)) = rationalize_multipliers(&ys) {
+        if let Some((mult, scale)) = rationalize_multipliers(&tab[m][n..n + m]) {
             return certify_farkas_outcome(
                 prob,
                 mult,
@@ -1240,15 +1225,16 @@ pub fn solve_farkas_lia(prob: &FarkasLiaProblem) -> VcSolveOutcome {
         .iter()
         .map(|r| (r.num / r.den).max(0).min(u64::MAX as i128) as u64)
         .collect();
-    if check_lia_counterexample(prob, &cand_floor) {
-        return VcSolveOutcome::Counterexample {
-            assignment: cand_floor,
-            detail: format!(
-                "optimal objective {}/{} exceeds goal rhs {}",
-                z_star.num, z_star.den, prob.goal_rhs
-            ),
-            solve_us: t0.elapsed().as_micros(),
-        };
+    if let Some(outcome) = try_lia_cex(
+        prob,
+        cand_floor,
+        format!(
+            "optimal objective {}/{} exceeds goal rhs {}",
+            z_star.num, z_star.den, prob.goal_rhs
+        ),
+        t0,
+    ) {
+        return outcome;
     }
     let cand_ceil: Vec<u64> = x_rat
         .iter()
@@ -1259,17 +1245,32 @@ pub fn solve_farkas_lia(prob: &FarkasLiaProblem) -> VcSolveOutcome {
             c.max(0).min(u64::MAX as i128) as u64
         })
         .collect();
-    if check_lia_counterexample(prob, &cand_ceil) {
-        return VcSolveOutcome::Counterexample {
-            assignment: cand_ceil,
-            detail: format!("rounded optimal vertex exceeds goal rhs {}", prob.goal_rhs),
-            solve_us: t0.elapsed().as_micros(),
-        };
+    if let Some(outcome) = try_lia_cex(
+        prob,
+        cand_ceil,
+        format!("rounded optimal vertex exceeds goal rhs {}", prob.goal_rhs),
+        t0,
+    ) {
+        return outcome;
     }
 
-    VcSolveOutcome::Unknown {
-        reason: "fractional LP optimum without integral counterexample".to_string(),
-        solve_us: t0.elapsed().as_micros(),
+    unknown_outcome("fractional LP optimum without integral counterexample", t0)
+}
+
+fn try_lia_cex(
+    prob: &FarkasLiaProblem,
+    cand: Vec<u64>,
+    detail: impl Into<String>,
+    t0: Instant,
+) -> Option<VcSolveOutcome> {
+    if check_lia_counterexample(prob, &cand) {
+        Some(VcSolveOutcome::Counterexample {
+            assignment: cand,
+            detail: detail.into(),
+            solve_us: t0.elapsed().as_micros(),
+        })
+    } else {
+        None
     }
 }
 
@@ -1372,9 +1373,19 @@ impl CcProofForest {
         steps: &mut Vec<CcProofStep>,
         memo: &mut BTreeMap<(u16, u16), u16>,
     ) -> Option<u16> {
-        if let Some(&idx) = memo.get(&(a, b)) {
-            return Some(idx);
-        }
+        memo.get(&(a, b))
+            .copied()
+            .or_else(|| self.explain_uncached(terms, a, b, steps, memo))
+    }
+
+    fn explain_uncached(
+        &self,
+        terms: &[CcTerm],
+        a: u16,
+        b: u16,
+        steps: &mut Vec<CcProofStep>,
+        memo: &mut BTreeMap<(u16, u16), u16>,
+    ) -> Option<u16> {
         if a == b {
             let idx = steps.len() as u16;
             steps.push(CcProofStep {
@@ -1583,10 +1594,7 @@ pub fn solve_congruence_closure(prob: &CcProblem) -> VcSolveOutcome {
     let t0 = Instant::now();
     let n = prob.terms.len();
     if n == 0 || (prob.goal_lhs as usize) >= n || (prob.goal_rhs as usize) >= n {
-        return VcSolveOutcome::Unknown {
-            reason: "empty terms or out-of-range goal".to_string(),
-            solve_us: t0.elapsed().as_micros(),
-        };
+        return unknown_outcome("empty terms or out-of-range goal", t0);
     }
 
     let mut forest = CcProofForest::new(n);
@@ -1613,44 +1621,33 @@ pub fn solve_congruence_closure(prob: &CcProblem) -> VcSolveOutcome {
         }
     }
     for (tid, &t) in prob.terms.iter().enumerate() {
-        match t {
-            CcTerm::Unary { op, arg } => {
-                if let CcTerm::Const { value } = prob.terms[arg as usize] {
-                    if let Some(ev) = cc_eval_unary_const(op, value) {
-                        if let Some(&ctid) = const_by_val.get(&ev) {
-                            forest.merge(
-                                tid as u16,
-                                ctid,
-                                ProofEdgeReason::EvalConst {
-                                    lhs: tid as u16,
-                                    rhs: ctid,
-                                    forward: true,
-                                },
-                            );
-                        }
-                    }
-                }
-            }
+        let folded = match t {
+            CcTerm::Unary { op, arg } => match prob.terms[arg as usize] {
+                CcTerm::Const { value } => cc_eval_unary_const(op, value),
+                _ => None,
+            },
             CcTerm::Binary { op, lhs, rhs } => {
-                if let (CcTerm::Const { value: lv }, CcTerm::Const { value: rv }) =
-                    (prob.terms[lhs as usize], prob.terms[rhs as usize])
-                {
-                    if let Some(ev) = cc_eval_binary_const(op, lv, rv) {
-                        if let Some(&ctid) = const_by_val.get(&ev) {
-                            forest.merge(
-                                tid as u16,
-                                ctid,
-                                ProofEdgeReason::EvalConst {
-                                    lhs: tid as u16,
-                                    rhs: ctid,
-                                    forward: true,
-                                },
-                            );
-                        }
+                match (prob.terms[lhs as usize], prob.terms[rhs as usize]) {
+                    (CcTerm::Const { value: lv }, CcTerm::Const { value: rv }) => {
+                        cc_eval_binary_const(op, lv, rv)
                     }
+                    _ => None,
                 }
             }
-            CcTerm::Var { .. } | CcTerm::Const { .. } => {}
+            CcTerm::Var { .. } | CcTerm::Const { .. } => None,
+        };
+        if let Some(ev) = folded {
+            if let Some(&ctid) = const_by_val.get(&ev) {
+                forest.merge(
+                    tid as u16,
+                    ctid,
+                    ProofEdgeReason::EvalConst {
+                        lhs: tid as u16,
+                        rhs: ctid,
+                        forward: true,
+                    },
+                );
+            }
         }
     }
 
@@ -1695,20 +1692,14 @@ pub fn solve_congruence_closure(prob: &CcProblem) -> VcSolveOutcome {
                 if forest.find(i as u16) == forest.find(j as u16) {
                     continue;
                 }
-                match (prob.terms[i], prob.terms[j]) {
+                let reason = match (prob.terms[i], prob.terms[j]) {
                     (CcTerm::Unary { op: op1, arg: a1 }, CcTerm::Unary { op: op2, arg: a2 })
                         if op1 == op2 && forest.find(a1) == forest.find(a2) =>
                     {
-                        if forest.merge(
-                            i as u16,
-                            j as u16,
-                            ProofEdgeReason::CongUnary {
-                                lhs: i as u16,
-                                rhs: j as u16,
-                            },
-                        ) {
-                            changed = true;
-                        }
+                        Some(ProofEdgeReason::CongUnary {
+                            lhs: i as u16,
+                            rhs: j as u16,
+                        })
                     }
                     (
                         CcTerm::Binary {
@@ -1725,18 +1716,17 @@ pub fn solve_congruence_closure(prob: &CcProblem) -> VcSolveOutcome {
                         && forest.find(l1) == forest.find(l2)
                         && forest.find(r1) == forest.find(r2) =>
                     {
-                        if forest.merge(
-                            i as u16,
-                            j as u16,
-                            ProofEdgeReason::CongBinary {
-                                lhs: i as u16,
-                                rhs: j as u16,
-                            },
-                        ) {
-                            changed = true;
-                        }
+                        Some(ProofEdgeReason::CongBinary {
+                            lhs: i as u16,
+                            rhs: j as u16,
+                        })
                     }
-                    _ => {}
+                    _ => None,
+                };
+                if let Some(reason) = reason {
+                    if forest.merge(i as u16, j as u16, reason) {
+                        changed = true;
+                    }
                 }
             }
         }
@@ -1922,13 +1912,69 @@ fn range_implies_concrete(strong: RangeFact, weak: RangeFact) -> bool {
         && (weak.must_one & strong.must_one) == weak.must_one
 }
 
+fn push_unique_if(out: &mut Vec<u64>, v: u64, ok: bool) {
+    if ok && !out.contains(&v) {
+        out.push(v);
+    }
+}
+
+fn record_derived_step<F: Copy, R, S>(
+    steps: &mut Vec<S>,
+    derived: &mut [Option<(F, u16)>],
+    eid: usize,
+    entry: Option<(F, R)>,
+    make_step: impl FnOnce(u16, F, R) -> S,
+) {
+    if let Some((fact, rule)) = entry {
+        let step_idx = steps.len() as u16;
+        steps.push(make_step(eid as u16, fact, rule));
+        derived[eid] = Some((fact, step_idx));
+    }
+}
+
+fn search_fact_domain_cex_or_unknown<H, F: Copy>(
+    num_vars: u16,
+    default_domain: &[u64],
+    hyps: &[H],
+    hyp_var_fact: impl Fn(&H) -> (u16, F),
+    candidates_for: impl Fn(F) -> Vec<u64>,
+    val_satisfies: impl Fn(u64, F) -> bool,
+    eval_goal: impl Fn(&[u64]) -> u64,
+    goal_fact: F,
+    cex_detail: &str,
+    unknown_detail: &str,
+    t0: Instant,
+) -> VcSolveOutcome {
+    let nv = num_vars as usize;
+    let mut domains: Vec<Vec<u64>> = vec![default_domain.to_vec(); nv];
+    for h in hyps {
+        let (var_idx, fact) = hyp_var_fact(h);
+        if (var_idx as usize) < nv {
+            let cands = candidates_for(fact);
+            if !cands.is_empty() {
+                domains[var_idx as usize] = cands;
+            }
+        }
+    }
+    match search_domain_counterexample(&domains, 4096, |env| {
+        let hyps_ok = hyps.iter().all(|h| {
+            let (var_idx, fact) = hyp_var_fact(h);
+            (var_idx as usize) < env.len() && val_satisfies(env[var_idx as usize], fact)
+        });
+        hyps_ok && !val_satisfies(eval_goal(env), goal_fact)
+    }) {
+        Some(assignment) => VcSolveOutcome::Counterexample {
+            assignment,
+            detail: cex_detail.to_string(),
+            solve_us: t0.elapsed().as_micros(),
+        },
+        None => unknown_outcome(unknown_detail, t0),
+    }
+}
+
 fn candidate_values_for_fact(f: RangeFact) -> Vec<u64> {
     let mut out = Vec::new();
-    let mut push_valid = |v: u64| {
-        if val_satisfies_range_concrete(v, f) && !out.contains(&v) {
-            out.push(v);
-        }
-    };
+    let mut push_valid = |v: u64| push_unique_if(&mut out, v, val_satisfies_range_concrete(v, f));
     push_valid(f.lo);
     push_valid(f.hi);
     push_valid((f.lo | f.must_one) & !f.must_zero);
@@ -1952,10 +1998,7 @@ pub fn solve_interval_bitmask(prob: &IntervalBitmaskProblem) -> VcSolveOutcome {
     let t0 = Instant::now();
     let n = prob.exprs.len();
     if n == 0 || (prob.goal_expr_id as usize) >= n {
-        return VcSolveOutcome::Unknown {
-            reason: "empty exprs or invalid goal_expr_id".to_string(),
-            solve_us: t0.elapsed().as_micros(),
-        };
+        return unknown_outcome("empty exprs or invalid goal_expr_id", t0);
     }
 
     let mut steps: Vec<RangeProofStep> = Vec::with_capacity(n + 1);
@@ -2141,15 +2184,17 @@ pub fn solve_interval_bitmask(prob: &IntervalBitmaskProblem) -> VcSolveOutcome {
             }
         };
 
-        if let Some((fact, rule)) = entry {
-            let step_idx = steps.len() as u16;
-            steps.push(RangeProofStep {
-                expr_id: eid as u16,
+        record_derived_step(
+            &mut steps,
+            &mut derived,
+            eid,
+            entry,
+            |expr_id, fact, rule| RangeProofStep {
+                expr_id,
                 fact,
                 rule,
-            });
-            derived[eid] = Some((fact, step_idx));
-        }
+            },
+        );
     }
 
     if let Some((goal_derived, g_step)) = derived[prob.goal_expr_id as usize] {
@@ -2175,36 +2220,16 @@ pub fn solve_interval_bitmask(prob: &IntervalBitmaskProblem) -> VcSolveOutcome {
     }
 
     // Search corner assignments for a concrete counterexample
-    let nv = prob.num_vars as usize;
-    let mut domains: Vec<Vec<u64>> = vec![vec![0, 1, 7, 8, 63, 255, u64::MAX]; nv];
-    for h in &prob.hyps {
-        if (h.var_idx as usize) < nv {
-            let cands = candidate_values_for_fact(h.fact);
-            if !cands.is_empty() {
-                domains[h.var_idx as usize] = cands;
-            }
-        }
-    }
-    let found_cex = search_domain_counterexample(&domains, 4096, |env| {
-        let hyps_ok = prob.hyps.iter().all(|h| {
-            (h.var_idx as usize) < env.len()
-                && val_satisfies_range_concrete(env[h.var_idx as usize], h.fact)
-        });
-        hyps_ok
-            && !val_satisfies_range_concrete(
-                eval_range_expr_concrete(&prob.exprs, env, prob.goal_expr_id as usize),
-                prob.goal_fact,
-            )
-    });
-    if let Some(cex) = found_cex {
-        return VcSolveOutcome::Counterexample {
-            assignment: cex,
-            detail: "corner evaluation violates goal interval/bitmask fact".to_string(),
-            solve_us: t0.elapsed().as_micros(),
-        };
-    }
-
-    unknown_outcome(
+    search_fact_domain_cex_or_unknown(
+        prob.num_vars,
+        &[0, 1, 7, 8, 63, 255, u64::MAX],
+        &prob.hyps,
+        |h| (h.var_idx, h.fact),
+        candidate_values_for_fact,
+        val_satisfies_range_concrete,
+        |env| eval_range_expr_concrete(&prob.exprs, env, prob.goal_expr_id as usize),
+        prob.goal_fact,
+        "corner evaluation violates goal interval/bitmask fact",
         "abstract interval/bitmask fact does not entail goal and no corner counterexample found",
         t0,
     )
@@ -2391,13 +2416,34 @@ fn eval_bv_expr_concrete(exprs: &[BvCongExpr], env: &[u64], eid: usize) -> u64 {
     }
 }
 
+pub(crate) fn bv_add_low_bits_fact(fl: BvMaskFact, fr: BvMaskFact) -> (u8, BvMaskFact) {
+    let both = fl.mask & fr.mask;
+    let low_bits = if both == u64::MAX {
+        64u8
+    } else {
+        both.trailing_ones() as u8
+    };
+    let lm = if low_bits == 0 {
+        0u64
+    } else if low_bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << (low_bits as u64)).wrapping_sub(1u64)
+    };
+    (
+        low_bits,
+        BvMaskFact {
+            mask: lm,
+            val: fl.val.wrapping_add(fr.val) & lm,
+        },
+    )
+}
+
 fn candidate_values_for_bv_fact(f: BvMaskFact) -> Vec<u64> {
     let mut out = Vec::new();
     let mut push_valid = |raw: u64| {
         let v = (raw & !f.mask) | (f.val & f.mask);
-        if bv_val_satisfies_mask_concrete(v, f) && !out.contains(&v) {
-            out.push(v);
-        }
+        push_unique_if(&mut out, v, bv_val_satisfies_mask_concrete(v, f));
     };
     for seed in [
         0u64,
@@ -2529,24 +2575,9 @@ pub fn solve_bv_congruence(prob: &BvCongruenceProblem) -> VcSolveOutcome {
                 if let (Some((fl, ls)), Some((fr, rs))) =
                     (derived[lhs as usize], derived[rhs as usize])
                 {
-                    let both = fl.mask & fr.mask;
-                    let low_bits = if both == u64::MAX {
-                        64u8
-                    } else {
-                        both.trailing_ones() as u8
-                    };
-                    let lm = if low_bits == 0 {
-                        0u64
-                    } else if low_bits >= 64 {
-                        u64::MAX
-                    } else {
-                        (1u64 << (low_bits as u64)).wrapping_sub(1u64)
-                    };
+                    let (low_bits, fact) = bv_add_low_bits_fact(fl, fr);
                     Some((
-                        BvMaskFact {
-                            mask: lm,
-                            val: fl.val.wrapping_add(fr.val) & lm,
-                        },
+                        fact,
                         BvCongRule::AddLowBitsRule {
                             lhs_step: ls,
                             rhs_step: rs,
@@ -2559,15 +2590,17 @@ pub fn solve_bv_congruence(prob: &BvCongruenceProblem) -> VcSolveOutcome {
             }
         };
 
-        if let Some((fact, rule)) = entry {
-            let step_idx = steps.len() as u16;
-            steps.push(BvCongStep {
-                expr_id: eid as u16,
+        record_derived_step(
+            &mut steps,
+            &mut derived,
+            eid,
+            entry,
+            |expr_id, fact, rule| BvCongStep {
+                expr_id,
                 fact,
                 rule,
-            });
-            derived[eid] = Some((fact, step_idx));
-        }
+            },
+        );
     }
 
     if let Some((goal_derived, g_step)) = derived[prob.goal_expr_id as usize] {
@@ -2599,36 +2632,19 @@ pub fn solve_bv_congruence(prob: &BvCongruenceProblem) -> VcSolveOutcome {
     }
 
     // Search concrete assignments for a counterexample
-    let nv = prob.num_vars as usize;
-    let mut domains: Vec<Vec<u64>> = vec![vec![0, 1, 7, 8, 0x55, 0xff, u64::MAX]; nv];
-    for h in &prob.hyps {
-        if (h.var_idx as usize) < nv {
-            let cands = candidate_values_for_bv_fact(h.fact);
-            if !cands.is_empty() {
-                domains[h.var_idx as usize] = cands;
-            }
-        }
-    }
-    let found_cex = search_domain_counterexample(&domains, 4096, |env| {
-        let hyps_ok = prob.hyps.iter().all(|h| {
-            (h.var_idx as usize) < env.len()
-                && bv_val_satisfies_mask_concrete(env[h.var_idx as usize], h.fact)
-        });
-        hyps_ok
-            && !bv_val_satisfies_mask_concrete(
-                eval_bv_expr_concrete(&prob.exprs, env, prob.goal_expr_id as usize),
-                prob.goal_fact,
-            )
-    });
-    if let Some(cex) = found_cex {
-        return VcSolveOutcome::Counterexample {
-            assignment: cex,
-            detail: "concrete bitvector assignment violates goal mask congruence".to_string(),
-            solve_us: t0.elapsed().as_micros(),
-        };
-    }
-
-    unknown_outcome("abstract bitvector mask fact does not entail goal", t0)
+    search_fact_domain_cex_or_unknown(
+        prob.num_vars,
+        &[0, 1, 7, 8, 0x55, 0xff, u64::MAX],
+        &prob.hyps,
+        |h| (h.var_idx, h.fact),
+        candidate_values_for_bv_fact,
+        bv_val_satisfies_mask_concrete,
+        |env| eval_bv_expr_concrete(&prob.exprs, env, prob.goal_expr_id as usize),
+        prob.goal_fact,
+        "concrete bitvector assignment violates goal mask congruence",
+        "abstract bitvector mask fact does not entail goal",
+        t0,
+    )
 }
 
 // ============================================================================
@@ -2745,18 +2761,17 @@ fn solve_loop_sub_lia(
     }
 }
 
-/// Certifying inductive loop-invariant solver: automatically discharges Base, Preservation,
-/// Fuel Non-Negativity, Strict Fuel Decrease, and Exit via `solve_lia_farkas`, then verifies
-/// the assembled [`OwnedLoopInvInductCert`] via Verus-verified `verify_loop_inv_induct_cert`.
-pub fn solve_loop_inv_induct(prob: &LoopInvInductProblem) -> VcSolveOutcome {
-    let t0 = Instant::now();
+fn solve_loop_inv_induct_inner(
+    prob: &LoopInvInductProblem,
+    t0: Instant,
+) -> Result<OwnedLoopInvInductCert, VcSolveOutcome> {
     let n = prob.num_vars;
     let m_inv = prob.inv_rhs.len();
     if n == 0 || m_inv == 0 {
-        return unknown_outcome(
+        return Err(unknown_outcome(
             "empty loop variables or invariant in LoopInvInductProblem",
             t0,
-        );
+        ));
     }
 
     // 1. Base case sub-certificates: Pre(s) ==> Inv_r(s)
@@ -2771,15 +2786,12 @@ pub fn solve_loop_inv_induct(prob: &LoopInvInductProblem) -> VcSolveOutcome {
             goal_coeffs: prob.inv_coeffs[r * n..(r + 1) * n].to_vec(),
             goal_rhs: prob.inv_rhs[r],
         };
-        match solve_loop_sub_lia(
+        base_certs.push(solve_loop_sub_lia(
             &sub,
             &format!("loop base invariant row {r}"),
             "loop base",
             t0,
-        ) {
-            Ok(c) => base_certs.push(c),
-            Err(outcome) => return outcome,
-        }
+        )?);
     }
 
     // 2. Preservation sub-certificates: Inv(s) ∧ Guard(s) ∧ Step(s, s') ==> Inv_r(s')
@@ -2797,15 +2809,12 @@ pub fn solve_loop_inv_induct(prob: &LoopInvInductProblem) -> VcSolveOutcome {
             goal_coeffs: goal_c,
             goal_rhs: prob.inv_rhs[r],
         };
-        match solve_loop_sub_lia(
+        step_certs.push(solve_loop_sub_lia(
             &sub,
             &format!("loop preservation row {r}"),
             "loop preservation",
             t0,
-        ) {
-            Ok(c) => step_certs.push(c),
-            Err(outcome) => return outcome,
-        }
+        )?);
     }
 
     // 3. Fuel non-negativity: Inv(s) ∧ Guard(s) ==> -variant . s <= variant_const
@@ -2816,7 +2825,7 @@ pub fn solve_loop_inv_induct(prob: &LoopInvInductProblem) -> VcSolveOutcome {
     let mut neg_v = Vec::with_capacity(n);
     for &vc in &prob.variant_coeffs {
         let Some(nv) = vc.checked_neg() else {
-            return unknown_outcome("variant coefficient overflow", t0);
+            return Err(unknown_outcome("variant coefficient overflow", t0));
         };
         neg_v.push(nv);
     }
@@ -2829,15 +2838,12 @@ pub fn solve_loop_inv_induct(prob: &LoopInvInductProblem) -> VcSolveOutcome {
         goal_coeffs: neg_v.clone(),
         goal_rhs: prob.variant_const,
     };
-    let variant_nonneg_cert = match solve_loop_sub_lia(
+    let variant_nonneg_cert = solve_loop_sub_lia(
         &vn_prob,
         "loop fuel non-negativity",
         "fuel non-negativity",
         t0,
-    ) {
-        Ok(c) => c,
-        Err(outcome) => return outcome,
-    };
+    )?;
 
     // 4. Fuel strict decrease: Inv(s) ∧ Guard(s) ∧ Step(s, s') ==> V(s') - V(s) <= -1
     let mut diff_v = neg_v;
@@ -2852,10 +2858,7 @@ pub fn solve_loop_inv_induct(prob: &LoopInvInductProblem) -> VcSolveOutcome {
         goal_rhs: -1,
     };
     let variant_decrease_cert =
-        match solve_loop_sub_lia(&vd_prob, "loop fuel decrease", "fuel decrease", t0) {
-            Ok(c) => c,
-            Err(outcome) => return outcome,
-        };
+        solve_loop_sub_lia(&vd_prob, "loop fuel decrease", "fuel decrease", t0)?;
 
     // 5. Exit implication: Inv(s) ∧ NotGuard(s) ==> Post(s)
     let mut ing_c = prob.inv_coeffs.clone();
@@ -2871,13 +2874,9 @@ pub fn solve_loop_inv_induct(prob: &LoopInvInductProblem) -> VcSolveOutcome {
         goal_coeffs: prob.post_coeffs.clone(),
         goal_rhs: prob.post_rhs,
     };
-    let exit_cert = match solve_loop_sub_lia(&exit_prob, "loop exit postcondition", "loop exit", t0)
-    {
-        Ok(c) => c,
-        Err(outcome) => return outcome,
-    };
+    let exit_cert = solve_loop_sub_lia(&exit_prob, "loop exit postcondition", "loop exit", t0)?;
 
-    let owned = OwnedLoopInvInductCert {
+    Ok(OwnedLoopInvInductCert {
         num_vars: prob.num_vars,
         domain: prob.domain,
         pre_coeffs: prob.pre_coeffs.clone(),
@@ -2899,9 +2898,20 @@ pub fn solve_loop_inv_induct(prob: &LoopInvInductProblem) -> VcSolveOutcome {
         variant_nonneg_cert,
         variant_decrease_cert,
         exit_cert,
-    };
-    let cert = OwnedVcProofCert::LoopInvInduct(owned);
-    certify_with_verus_outcome(cert, "LoopInvInduct", t0)
+    })
+}
+
+/// Certifying inductive loop-invariant solver: automatically discharges Base, Preservation,
+/// Fuel Non-Negativity, Strict Fuel Decrease, and Exit via `solve_lia_farkas`, then verifies
+/// the assembled [`OwnedLoopInvInductCert`] via Verus-verified `verify_loop_inv_induct_cert`.
+pub fn solve_loop_inv_induct(prob: &LoopInvInductProblem) -> VcSolveOutcome {
+    let t0 = Instant::now();
+    match solve_loop_inv_induct_inner(prob, t0) {
+        Ok(owned) => {
+            certify_with_verus_outcome(OwnedVcProofCert::LoopInvInduct(owned), "LoopInvInduct", t0)
+        }
+        Err(outcome) => outcome,
+    }
 }
 
 // ============================================================================

@@ -309,6 +309,26 @@ pub struct GpuFeatureSet {
     pub uses_push_const: bool,
 }
 
+trait NamedDecl {
+    fn decl_name(&self) -> &str;
+}
+
+impl NamedDecl for BufferDecl {
+    fn decl_name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl NamedDecl for WorkgroupDecl {
+    fn decl_name(&self) -> &str {
+        &self.name
+    }
+}
+
+fn find_named<'a, T: NamedDecl>(items: &'a [T], name: &str) -> Option<&'a T> {
+    items.iter().find(|item| item.decl_name() == name)
+}
+
 impl NssaGpuProgram {
     /// Collect all statically used GPU capabilities/builtins in this kernel.
     pub fn features(&self) -> GpuFeatureSet {
@@ -319,12 +339,12 @@ impl NssaGpuProgram {
 
     /// Look up a declared storage buffer by name.
     pub fn buffer(&self, name: &str) -> Option<&BufferDecl> {
-        self.buffers.iter().find(|b| b.name == name)
+        find_named(&self.buffers, name)
     }
 
     /// Look up a declared workgroup array by name.
     pub fn workgroup(&self, name: &str) -> Option<&WorkgroupDecl> {
-        self.workgroups.iter().find(|w| w.name == name)
+        find_named(&self.workgroups, name)
     }
 }
 
@@ -637,40 +657,33 @@ impl Parser {
         }
     }
 
+    fn expect_str_tok(
+        &mut self,
+        expected: StrTokKind,
+    ) -> Result<(String, usize), TensorKernelError> {
+        let label = match expected {
+            StrTokKind::Ident => "identifier",
+            StrTokKind::Var => "'%var'",
+            StrTokKind::AtIdent => "'@name'",
+        };
+        self.expect_tok(label, |tok| match (expected, tok) {
+            (StrTokKind::Ident, Tok::Ident(s))
+            | (StrTokKind::Var, Tok::Var(s))
+            | (StrTokKind::AtIdent, Tok::AtIdent(s)) => Ok(s),
+            (_, other) => Err(Err(other)),
+        })
+    }
+
     fn expect_ident(&mut self) -> Result<(String, usize), TensorKernelError> {
-        let st = self.next()?;
-        if let Tok::Ident(s) = st.tok {
-            Ok((s, st.line))
-        } else {
-            Err(parse_err(
-                st.line,
-                &format!("expected identifier, found {:?}", st.tok),
-            ))
-        }
+        self.expect_str_tok(StrTokKind::Ident)
     }
 
     fn expect_var(&mut self) -> Result<(String, usize), TensorKernelError> {
-        let st = self.next()?;
-        if let Tok::Var(s) = st.tok {
-            Ok((s, st.line))
-        } else {
-            Err(parse_err(
-                st.line,
-                &format!("expected '%var', found {:?}", st.tok),
-            ))
-        }
+        self.expect_str_tok(StrTokKind::Var)
     }
 
     fn expect_at_ident(&mut self) -> Result<(String, usize), TensorKernelError> {
-        let st = self.next()?;
-        if let Tok::AtIdent(s) = st.tok {
-            Ok((s, st.line))
-        } else {
-            Err(parse_err(
-                st.line,
-                &format!("expected '@name', found {:?}", st.tok),
-            ))
-        }
+        self.expect_str_tok(StrTokKind::AtIdent)
     }
 
     fn expect_keyword(&mut self, expected: &str, msg_label: &str) -> Result<(), TensorKernelError> {
@@ -815,13 +828,21 @@ impl Parser {
                 Some(Tok::Ident(_)) => {
                     let (kw, line) = self.expect_ident()?;
                     match kw.as_str() {
-                        "buf.store" => {
-                            let (buf, idx, val) = self.parse_indexed_store()?;
-                            stmts.push(GpuStmt::BufStore { buf, idx, val });
-                        }
-                        "wg.store" => {
-                            let (arr, idx, val) = self.parse_indexed_store()?;
-                            stmts.push(GpuStmt::WgStore { arr, idx, val });
+                        "buf.store" | "wg.store" => {
+                            let (base, idx, val) = self.parse_indexed_store()?;
+                            stmts.push(if kw == "buf.store" {
+                                GpuStmt::BufStore {
+                                    buf: base,
+                                    idx,
+                                    val,
+                                }
+                            } else {
+                                GpuStmt::WgStore {
+                                    arr: base,
+                                    idx,
+                                    val,
+                                }
+                            });
                         }
                         "gpu.barrier.wg" => {
                             stmts.push(GpuStmt::BarrierWg);
@@ -853,31 +874,17 @@ impl Parser {
                             });
                         }
                         "for" => {
-                            self.expect(&Tok::LParen)?;
-                            let mut phis = Vec::new();
-                            if !matches!(self.peek_tok(), Some(Tok::RParen)) {
-                                loop {
-                                    let (pname, _) = self.expect_var()?;
-                                    self.expect(&Tok::Colon)?;
-                                    let (ty_s, ty_line) = self.expect_ident()?;
-                                    let ty = GpuType::parse(&ty_s).ok_or_else(|| {
-                                        parse_err(ty_line, &format!("unknown phi type '{ty_s}'"))
-                                    })?;
-                                    self.expect(&Tok::Eq)?;
-                                    let (init, _) = self.expect_var()?;
-                                    phis.push(LoopPhi {
-                                        name: pname,
-                                        ty,
-                                        init,
-                                    });
-                                    if matches!(self.peek_tok(), Some(Tok::Comma)) {
-                                        let _ = self.next()?;
-                                    } else {
-                                        break;
-                                    }
-                                }
-                            }
-                            self.expect(&Tok::RParen)?;
+                            let phis = self.parse_paren_list(|p| {
+                                let (name, _) = p.expect_var()?;
+                                p.expect(&Tok::Colon)?;
+                                let (ty_s, ty_line) = p.expect_ident()?;
+                                let ty = GpuType::parse(&ty_s).ok_or_else(|| {
+                                    parse_err(ty_line, &format!("unknown phi type '{ty_s}'"))
+                                })?;
+                                p.expect(&Tok::Eq)?;
+                                let (init, _) = p.expect_var()?;
+                                Ok(LoopPhi { name, ty, init })
+                            })?;
                             self.expect_keyword("bounded", "'bounded' in for header")?;
                             let (cmp_s, cmp_line) = self.expect_ident()?;
                             let op = parse_u32_cmp(&cmp_s).ok_or_else(|| {
@@ -892,20 +899,7 @@ impl Parser {
                             let body = self.parse_block_stmts(true)?;
                             self.skip_newlines();
                             self.expect_keyword("next", "'next (...)' at end of bounded for")?;
-                            self.expect(&Tok::LParen)?;
-                            let mut next_vals = Vec::new();
-                            if !matches!(self.peek_tok(), Some(Tok::RParen)) {
-                                loop {
-                                    let (nv, _) = self.expect_var()?;
-                                    next_vals.push(nv);
-                                    if matches!(self.peek_tok(), Some(Tok::Comma)) {
-                                        let _ = self.next()?;
-                                    } else {
-                                        break;
-                                    }
-                                }
-                            }
-                            self.expect(&Tok::RParen)?;
+                            let next_vals = self.parse_paren_list(|p| Ok(p.expect_var()?.0))?;
                             self.skip_newlines();
                             self.expect(&Tok::RBrace)?;
                             stmts.push(GpuStmt::Loop {
@@ -970,56 +964,132 @@ impl Parser {
                 let (arr, idx) = self.parse_indexed_var()?;
                 Ok(GpuExpr::WgLoad { arr, idx })
             }
-            "u32.add" => self.parse_u32_bin(U32BinOp::Add),
-            "u32.sub" => self.parse_u32_bin(U32BinOp::Sub),
-            "u32.mul" => self.parse_u32_bin(U32BinOp::Mul),
-            "u32.and" => self.parse_u32_bin(U32BinOp::And),
-            "u32.or" => self.parse_u32_bin(U32BinOp::Or),
-            "u32.xor" => self.parse_u32_bin(U32BinOp::Xor),
-            "u32.shl" => self.parse_u32_bin(U32BinOp::Shl),
-            "u32.shr" => self.parse_u32_bin(U32BinOp::Shr),
-            "u32.eq" => self.parse_u32_cmp_expr(U32CmpOp::Eq),
-            "u32.ne" => self.parse_u32_cmp_expr(U32CmpOp::Ne),
-            "u32.ult" => self.parse_u32_cmp_expr(U32CmpOp::Ult),
-            "u32.ule" => self.parse_u32_cmp_expr(U32CmpOp::Ule),
-            "u32.ugt" => self.parse_u32_cmp_expr(U32CmpOp::Ugt),
-            "u32.uge" => self.parse_u32_cmp_expr(U32CmpOp::Uge),
-            "f32.add" => self.parse_f32_bin(F32BinOp::Add),
-            "f32.sub" => self.parse_f32_bin(F32BinOp::Sub),
-            "f32.mul" => self.parse_f32_bin(F32BinOp::Mul),
-            "f32.div" => self.parse_f32_bin(F32BinOp::Div),
-            "f32.min" => self.parse_f32_bin(F32BinOp::Min),
-            "f32.max" => self.parse_f32_bin(F32BinOp::Max),
-            "f32.neg" => Ok(GpuExpr::F32Unary {
-                op: F32UnaryOp::Neg,
-                val: self.expect_var()?.0,
+            "u32.add" => self.parse_bin(|lhs, rhs| GpuExpr::U32Bin {
+                op: U32BinOp::Add,
+                lhs,
+                rhs,
             }),
-            "f32.exp" => Ok(GpuExpr::F32Unary {
-                op: F32UnaryOp::Exp,
-                val: self.expect_var()?.0,
+            "u32.sub" => self.parse_bin(|lhs, rhs| GpuExpr::U32Bin {
+                op: U32BinOp::Sub,
+                lhs,
+                rhs,
             }),
-            "f32.log" => Ok(GpuExpr::F32Unary {
-                op: F32UnaryOp::Log,
-                val: self.expect_var()?.0,
+            "u32.mul" => self.parse_bin(|lhs, rhs| GpuExpr::U32Bin {
+                op: U32BinOp::Mul,
+                lhs,
+                rhs,
             }),
-            "f32.rsqrt" => Ok(GpuExpr::F32Unary {
-                op: F32UnaryOp::Rsqrt,
-                val: self.expect_var()?.0,
+            "u32.and" => self.parse_bin(|lhs, rhs| GpuExpr::U32Bin {
+                op: U32BinOp::And,
+                lhs,
+                rhs,
             }),
-            "f32.cos" => Ok(GpuExpr::F32Unary {
-                op: F32UnaryOp::Cos,
-                val: self.expect_var()?.0,
+            "u32.or" => self.parse_bin(|lhs, rhs| GpuExpr::U32Bin {
+                op: U32BinOp::Or,
+                lhs,
+                rhs,
             }),
-            "f32.sin" => Ok(GpuExpr::F32Unary {
-                op: F32UnaryOp::Sin,
-                val: self.expect_var()?.0,
+            "u32.xor" => self.parse_bin(|lhs, rhs| GpuExpr::U32Bin {
+                op: U32BinOp::Xor,
+                lhs,
+                rhs,
             }),
-            "f32.round" => Ok(GpuExpr::F32Unary {
-                op: F32UnaryOp::Round,
-                val: self.expect_var()?.0,
+            "u32.shl" => self.parse_bin(|lhs, rhs| GpuExpr::U32Bin {
+                op: U32BinOp::Shl,
+                lhs,
+                rhs,
             }),
-            "f32.ogt" => self.parse_f32_cmp_expr(F32CmpOp::Ogt),
-            "f32.olt" => self.parse_f32_cmp_expr(F32CmpOp::Olt),
+            "u32.shr" => self.parse_bin(|lhs, rhs| GpuExpr::U32Bin {
+                op: U32BinOp::Shr,
+                lhs,
+                rhs,
+            }),
+            "u32.eq" => self.parse_bin(|lhs, rhs| GpuExpr::U32Cmp {
+                op: U32CmpOp::Eq,
+                lhs,
+                rhs,
+            }),
+            "u32.ne" => self.parse_bin(|lhs, rhs| GpuExpr::U32Cmp {
+                op: U32CmpOp::Ne,
+                lhs,
+                rhs,
+            }),
+            "u32.ult" => self.parse_bin(|lhs, rhs| GpuExpr::U32Cmp {
+                op: U32CmpOp::Ult,
+                lhs,
+                rhs,
+            }),
+            "u32.ule" => self.parse_bin(|lhs, rhs| GpuExpr::U32Cmp {
+                op: U32CmpOp::Ule,
+                lhs,
+                rhs,
+            }),
+            "u32.ugt" => self.parse_bin(|lhs, rhs| GpuExpr::U32Cmp {
+                op: U32CmpOp::Ugt,
+                lhs,
+                rhs,
+            }),
+            "u32.uge" => self.parse_bin(|lhs, rhs| GpuExpr::U32Cmp {
+                op: U32CmpOp::Uge,
+                lhs,
+                rhs,
+            }),
+            "f32.add" => self.parse_bin(|lhs, rhs| GpuExpr::F32Bin {
+                op: F32BinOp::Add,
+                lhs,
+                rhs,
+            }),
+            "f32.sub" => self.parse_bin(|lhs, rhs| GpuExpr::F32Bin {
+                op: F32BinOp::Sub,
+                lhs,
+                rhs,
+            }),
+            "f32.mul" => self.parse_bin(|lhs, rhs| GpuExpr::F32Bin {
+                op: F32BinOp::Mul,
+                lhs,
+                rhs,
+            }),
+            "f32.div" => self.parse_bin(|lhs, rhs| GpuExpr::F32Bin {
+                op: F32BinOp::Div,
+                lhs,
+                rhs,
+            }),
+            "f32.min" => self.parse_bin(|lhs, rhs| GpuExpr::F32Bin {
+                op: F32BinOp::Min,
+                lhs,
+                rhs,
+            }),
+            "f32.max" => self.parse_bin(|lhs, rhs| GpuExpr::F32Bin {
+                op: F32BinOp::Max,
+                lhs,
+                rhs,
+            }),
+            "f32.neg" | "f32.exp" | "f32.log" | "f32.rsqrt" | "f32.cos" | "f32.sin"
+            | "f32.round" => {
+                let op = match op.as_str() {
+                    "f32.neg" => F32UnaryOp::Neg,
+                    "f32.exp" => F32UnaryOp::Exp,
+                    "f32.log" => F32UnaryOp::Log,
+                    "f32.rsqrt" => F32UnaryOp::Rsqrt,
+                    "f32.cos" => F32UnaryOp::Cos,
+                    "f32.sin" => F32UnaryOp::Sin,
+                    _ => F32UnaryOp::Round,
+                };
+                Ok(GpuExpr::F32Unary {
+                    op,
+                    val: self.expect_var()?.0,
+                })
+            }
+            "f32.ogt" => self.parse_bin(|lhs, rhs| GpuExpr::F32Cmp {
+                op: F32CmpOp::Ogt,
+                lhs,
+                rhs,
+            }),
+            "f32.olt" => self.parse_bin(|lhs, rhs| GpuExpr::F32Cmp {
+                op: F32CmpOp::Olt,
+                lhs,
+                rhs,
+            }),
             "f32.fma" => {
                 let (a, b, c) = self.parse_var_triple()?;
                 Ok(GpuExpr::F32Fma { a, b, c })
@@ -1053,13 +1123,13 @@ impl Parser {
                 Ok(GpuExpr::Vec4Make(a, b, c, d))
             }
             "subgroup.add.f32" => Ok(GpuExpr::SubgroupAddF32(self.expect_var()?.0)),
-            "subgroup.shuffle_xor.f32" => {
+            "subgroup.shuffle_xor.f32" | "subgroup.shuffle_xor.u32" => {
                 let (val, mask) = self.parse_var_pair()?;
-                Ok(GpuExpr::SubgroupShuffleXorF32 { val, mask })
-            }
-            "subgroup.shuffle_xor.u32" => {
-                let (val, mask) = self.parse_var_pair()?;
-                Ok(GpuExpr::SubgroupShuffleXorU32 { val, mask })
+                Ok(if op == "subgroup.shuffle_xor.f32" {
+                    GpuExpr::SubgroupShuffleXorF32 { val, mask }
+                } else {
+                    GpuExpr::SubgroupShuffleXorU32 { val, mask }
+                })
             }
             other => Err(parse_err(
                 line,
@@ -1068,53 +1138,64 @@ impl Parser {
         }
     }
 
+    fn parse_paren_list<T>(
+        &mut self,
+        mut parse_item: impl FnMut(&mut Self) -> Result<T, TensorKernelError>,
+    ) -> Result<Vec<T>, TensorKernelError> {
+        self.expect(&Tok::LParen)?;
+        let mut items = Vec::new();
+        if !matches!(self.peek_tok(), Some(Tok::RParen)) {
+            loop {
+                items.push(parse_item(self)?);
+                if matches!(self.peek_tok(), Some(Tok::Comma)) {
+                    let _ = self.next()?;
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect(&Tok::RParen)?;
+        Ok(items)
+    }
+
     fn parse_indexed_var(&mut self) -> Result<(String, String), TensorKernelError> {
-        let (base, _) = self.expect_var()?;
+        let base = self.expect_var()?.0;
         self.expect(&Tok::LBracket)?;
-        let (idx, _) = self.expect_var()?;
+        let idx = self.expect_var()?.0;
         self.expect(&Tok::RBracket)?;
         Ok((base, idx))
     }
 
-    fn parse_indexed_store(&mut self) -> Result<(String, String, String), TensorKernelError> {
-        let (base, idx) = self.parse_indexed_var()?;
+    fn parse_var_pair(&mut self) -> Result<(String, String), TensorKernelError> {
+        let lhs = self.expect_var()?.0;
         self.expect(&Tok::Comma)?;
-        let (val, _) = self.expect_var()?;
-        Ok((base, idx, val))
+        Ok((lhs, self.expect_var()?.0))
     }
 
-    fn parse_var_pair(&mut self) -> Result<(String, String), TensorKernelError> {
-        let (lhs, _) = self.expect_var()?;
+    fn append_comma_var(
+        &mut self,
+        (a, b): (String, String),
+    ) -> Result<(String, String, String), TensorKernelError> {
         self.expect(&Tok::Comma)?;
-        let (rhs, _) = self.expect_var()?;
-        Ok((lhs, rhs))
+        Ok((a, b, self.expect_var()?.0))
+    }
+
+    fn parse_indexed_store(&mut self) -> Result<(String, String, String), TensorKernelError> {
+        let indexed = self.parse_indexed_var()?;
+        self.append_comma_var(indexed)
     }
 
     fn parse_var_triple(&mut self) -> Result<(String, String, String), TensorKernelError> {
-        let (a, b) = self.parse_var_pair()?;
-        self.expect(&Tok::Comma)?;
-        let (c, _) = self.expect_var()?;
-        Ok((a, b, c))
+        let pair = self.parse_var_pair()?;
+        self.append_comma_var(pair)
     }
 
-    fn parse_u32_bin(&mut self, op: U32BinOp) -> Result<GpuExpr, TensorKernelError> {
+    fn parse_bin(
+        &mut self,
+        build: impl FnOnce(String, String) -> GpuExpr,
+    ) -> Result<GpuExpr, TensorKernelError> {
         let (lhs, rhs) = self.parse_var_pair()?;
-        Ok(GpuExpr::U32Bin { op, lhs, rhs })
-    }
-
-    fn parse_u32_cmp_expr(&mut self, op: U32CmpOp) -> Result<GpuExpr, TensorKernelError> {
-        let (lhs, rhs) = self.parse_var_pair()?;
-        Ok(GpuExpr::U32Cmp { op, lhs, rhs })
-    }
-
-    fn parse_f32_bin(&mut self, op: F32BinOp) -> Result<GpuExpr, TensorKernelError> {
-        let (lhs, rhs) = self.parse_var_pair()?;
-        Ok(GpuExpr::F32Bin { op, lhs, rhs })
-    }
-
-    fn parse_f32_cmp_expr(&mut self, op: F32CmpOp) -> Result<GpuExpr, TensorKernelError> {
-        let (lhs, rhs) = self.parse_var_pair()?;
-        Ok(GpuExpr::F32Cmp { op, lhs, rhs })
+        Ok(build(lhs, rhs))
     }
 }
 
@@ -1269,26 +1350,28 @@ impl<'a> VerifyCtx<'a> {
             GpuExpr::WgLoad { arr, idx } => {
                 self.verify_indexed_load(scope, &self.wg_types, "workgroup array", arr, idx)
             }
-            GpuExpr::U32Bin { lhs, rhs, .. } => {
-                self.require_all_ty(scope, &[lhs, rhs], GpuType::U32, GpuType::U32)
-            }
-            GpuExpr::U32Cmp { lhs, rhs, .. } => {
-                self.require_all_ty(scope, &[lhs, rhs], GpuType::U32, GpuType::Bool)
-            }
-            GpuExpr::F32Bin { lhs, rhs, .. } => {
-                self.require_all_ty(scope, &[lhs, rhs], GpuType::F32, GpuType::F32)
+            GpuExpr::U32Bin { lhs, rhs, .. }
+            | GpuExpr::SubgroupShuffleXorU32 {
+                val: lhs,
+                mask: rhs,
+            } => self.require_all_ty(scope, &[lhs, rhs], GpuType::U32, GpuType::U32),
+            GpuExpr::U32Cmp { lhs, rhs, .. }
+            | GpuExpr::F32Bin { lhs, rhs, .. }
+            | GpuExpr::F32Cmp { lhs, rhs, .. }
+            | GpuExpr::Vec2Make(lhs, rhs) => {
+                let (arg_ty, ret_ty) = match expr {
+                    GpuExpr::U32Cmp { .. } => (GpuType::U32, GpuType::Bool),
+                    GpuExpr::F32Bin { .. } => (GpuType::F32, GpuType::F32),
+                    GpuExpr::F32Cmp { .. } => (GpuType::F32, GpuType::Bool),
+                    _ => (GpuType::F32, GpuType::Vec2),
+                };
+                self.require_all_ty(scope, &[lhs, rhs], arg_ty, ret_ty)
             }
             GpuExpr::F32Unary { val, .. } | GpuExpr::SubgroupAddF32(val) => {
                 self.require_all_ty(scope, &[val], GpuType::F32, GpuType::F32)
             }
-            GpuExpr::F32Cmp { lhs, rhs, .. } => {
-                self.require_all_ty(scope, &[lhs, rhs], GpuType::F32, GpuType::Bool)
-            }
-            GpuExpr::F32Fma { a, b, c } => {
+            GpuExpr::F32Fma { a, b, c } | GpuExpr::F32Clamp { x: a, lo: b, hi: c } => {
                 self.require_all_ty(scope, &[a, b, c], GpuType::F32, GpuType::F32)
-            }
-            GpuExpr::F32Clamp { x, lo, hi } => {
-                self.require_all_ty(scope, &[x, lo, hi], GpuType::F32, GpuType::F32)
             }
             GpuExpr::U32ToF32(v) | GpuExpr::U32BitcastF32(v) => {
                 self.require_all_ty(scope, &[v], GpuType::U32, GpuType::F32)
@@ -1324,18 +1407,12 @@ impl<'a> VerifyCtx<'a> {
                 }
                 Ok(elem)
             }
-            GpuExpr::Vec2Make(a, b) => {
-                self.require_all_ty(scope, &[a, b], GpuType::F32, GpuType::Vec2)
-            }
             GpuExpr::Vec4Make(a, b, c, d) => {
                 self.require_all_ty(scope, &[a, b, c, d], GpuType::F32, GpuType::Vec4)
             }
             GpuExpr::SubgroupShuffleXorF32 { val, mask } => {
                 self.require_ty(scope, val, GpuType::F32)?;
                 self.require_all_ty(scope, &[mask], GpuType::U32, GpuType::F32)
-            }
-            GpuExpr::SubgroupShuffleXorU32 { val, mask } => {
-                self.require_all_ty(scope, &[val, mask], GpuType::U32, GpuType::U32)
             }
         }
     }
@@ -1352,19 +1429,18 @@ impl<'a> VerifyCtx<'a> {
                     self.define(scope, dst, ty)?;
                 }
                 GpuStmt::BufStore { buf, idx, val } => {
-                    self.require_ty(scope, idx, GpuType::U32)?;
-                    let ety = self
-                        .buf_types
-                        .get(buf.as_str())
-                        .copied()
-                        .ok_or_else(|| verify_err(&format!("undeclared buffer '%{buf}'")))?;
+                    let ety =
+                        self.verify_indexed_load(scope, &self.buf_types, "buffer", buf, idx)?;
                     self.require_ty(scope, val, ety)?;
                 }
                 GpuStmt::WgStore { arr, idx, val } => {
-                    self.require_ty(scope, idx, GpuType::U32)?;
-                    let ety = self.wg_types.get(arr.as_str()).copied().ok_or_else(|| {
-                        verify_err(&format!("undeclared workgroup array '%{arr}'"))
-                    })?;
+                    let ety = self.verify_indexed_load(
+                        scope,
+                        &self.wg_types,
+                        "workgroup array",
+                        arr,
+                        idx,
+                    )?;
                     self.require_ty(scope, val, ety)?;
                 }
                 GpuStmt::BarrierWg => {}
@@ -1421,6 +1497,25 @@ impl<'a> VerifyCtx<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum StrTokKind {
+    Ident,
+    Var,
+    AtIdent,
+}
+
+fn insert_unique_decl<'a>(
+    map: &mut BTreeMap<&'a str, GpuType>,
+    name: &'a str,
+    ty: GpuType,
+    kind: &str,
+) -> Result<(), TensorKernelError> {
+    if map.insert(name, ty).is_some() {
+        return Err(verify_err(&format!("duplicate {kind} '%{name}'")));
+    }
+    Ok(())
+}
+
 fn verify_program(prog: &mut NssaGpuProgram) -> Result<(), TensorKernelError> {
     if prog.name.is_empty() {
         return Err(verify_err("kernel name must be non-empty"));
@@ -1454,9 +1549,7 @@ fn verify_program(prog: &mut NssaGpuProgram) -> Result<(), TensorKernelError> {
                 b.binding
             )));
         }
-        if buf_types.insert(b.name.as_str(), b.elem_ty).is_some() {
-            return Err(verify_err(&format!("duplicate buffer name '%{}'", b.name)));
-        }
+        insert_unique_decl(&mut buf_types, b.name.as_str(), b.elem_ty, "buffer name")?;
     }
 
     let mut wg_types = BTreeMap::new();
@@ -1473,12 +1566,7 @@ fn verify_program(prog: &mut NssaGpuProgram) -> Result<(), TensorKernelError> {
                 w.name, w.len
             )));
         }
-        if wg_types.insert(w.name.as_str(), w.elem_ty).is_some() {
-            return Err(verify_err(&format!(
-                "duplicate workgroup array '%{}'",
-                w.name
-            )));
-        }
+        insert_unique_decl(&mut wg_types, w.name.as_str(), w.elem_ty, "workgroup array")?;
     }
 
     let mut ctx = VerifyCtx {
