@@ -26,6 +26,7 @@ pub mod bao_stream;
 pub mod core;
 pub mod flat_dag_store;
 pub mod mantle_compat;
+pub mod merkle_world;
 pub mod nsto_dag_linker;
 pub mod nsto_subtype_edges;
 pub mod ouroboros_store;
@@ -56,6 +57,18 @@ pub use proof_commit_store::{
     MAX_STORED_LEANEXPORT_CHUNKS,
 };
 
+pub use merkle_world::{
+    check_dep_cut_unaffected, commit_world_root, decode_nmd1_any, decode_nmd1_node,
+    diff_hamt_roots, encode_nmd1_node, equiv_edge_key, hamt_collect_reachable, hamt_get,
+    hamt_insert, hamt_remove, index_flat_dag_subgraphs, insert_pareto_candidate, load_world_root,
+    lookup_equiv_edge, lookup_subgraph_proof, pareto_dominates, pareto_frontier_key,
+    reconcile_world_from_peer, record_equiv_edge, resolve_pareto_optimal, world_collect_reachable,
+    world_node_identity, EquivEdgeReceipt, EquivEdgeRecord, MerkleDiffPlan, MerkleHamtIndex,
+    ParetoCandidate, ParetoCandidateInput, ParetoCandidateReceipt, ParetoFrontierTable,
+    ReconcileReceipt, SubgraphIndexReceipt, WorldNodeKind, WorldRootCommitInput, WorldRootSnapshot,
+    MAX_HAMT_DEPTH, NMD1_MAGIC,
+};
+
 #[cfg(feature = "std")]
 pub mod fleet_ca_store;
 #[cfg(feature = "std")]
@@ -64,3 +77,5 @@ pub mod fs_slot;
 pub mod local_disk;
 #[cfg(feature = "std")]
 pub mod mantle_adapter;
+#[cfg(feature = "std")]
+pub use local_disk::{AtomicWorldRootRef, ShardedDiskBlobStore};

@@ -33,7 +33,8 @@ use crate::fs_slot::{
 };
 use crate::storage_port::{
     check_bundle_max_bytes, verify_blob_digest, verify_frozen_contract_unchanged,
-    verify_slot_commit_digest_check, ContractStoreEntry, SlotStoragePort, StoreError,
+    verify_slot_commit_digest_check, ContractStoreEntry, InMemorySlotStorage, SlotStoragePort,
+    StoreError,
 };
 
 /// Hard capacity cap on persisted blobs in `DiskBlobStore`.
@@ -376,21 +377,8 @@ impl DiskBlobStore {
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, CoreError> {
         verify_existing_dir_no_symlinks(&self.blobs_dir)?;
-        let capped = max_bytes.min(MAX_BUNDLE_BYTES);
         let path = self.blob_path(hash);
-        let Some(bytes) = read_regular_file_nofollow_if_present(&path, capped)
-            .map_err(|e| map_read_err(&path, e))?
-        else {
-            return Ok(None);
-        };
-        let actual = BundleHash::of_bytes(&bytes);
-        if &actual != hash {
-            return Err(CoreError::BundleHashMismatch {
-                expected: hash.to_hex(),
-                actual: actual.to_hex(),
-            });
-        }
-        Ok(Some(bytes))
+        read_verified_blob_at(&path, hash, max_bytes)
     }
 
     fn count_blobs(&self) -> Result<usize, CoreError> {
@@ -1121,34 +1109,14 @@ impl SlotStoragePort for LocalOfflineStore {
         expected_digest: &Blake3Hex32,
         bytes: &[u8],
     ) -> Result<(), StoreError> {
-        check_bundle_max_bytes(bytes)?;
-        verify_blob_digest(expected_digest, bytes)?;
-        let stored = self.blobs.put_blob(bytes)?;
-        if stored.as_digest() != expected_digest {
-            return Err(StoreError::BlobDigestMismatch {
-                expected: expected_digest.clone(),
-                actual: stored.as_digest().clone(),
-            });
-        }
-        Ok(())
+        slot_put_blob_verified(&self.blobs, expected_digest, bytes)
     }
 
     fn get_blob(&self, digest: &Blake3Hex32) -> Result<Option<Vec<u8>>, StoreError> {
-        let hash = BundleHash::from_digest(digest.clone());
-        match self.blobs.get_blob_if_present(&hash, MAX_BUNDLE_BYTES) {
-            Ok(Some(bytes)) => {
-                verify_blob_digest(digest, &bytes)?;
-                Ok(Some(bytes))
-            }
-            Ok(None) => Ok(None),
-            Err(CoreError::BundleHashMismatch { expected, actual }) => {
-                Err(StoreError::BlobDigestMismatch {
-                    expected: Blake3Hex32::parse_hex(&expected)?,
-                    actual: Blake3Hex32::parse_hex(&actual)?,
-                })
-            }
-            Err(err) => Err(err.into()),
-        }
+        slot_get_blob_with(
+            |hash| self.blobs.get_blob_if_present(hash, MAX_BUNDLE_BYTES),
+            digest,
+        )
     }
 
     fn read_active_slot(&self, abi_id: &AbiId) -> Result<Option<VerifiedImplSlot>, StoreError> {
@@ -1362,12 +1330,7 @@ pub fn gc_unreferenced_blobs(
         if is_pinned {
             retained_blobs = retained_blobs.saturating_add(1);
         } else {
-            let file_len = meta.len();
-            fs::remove_file(&path).map_err(|e| {
-                CoreError::Transport(format!("delete orphan blob `{}`: {e}", path.display()))
-            })?;
-            deleted_blobs = deleted_blobs.saturating_add(1);
-            reclaimed_bytes = reclaimed_bytes.saturating_add(file_len);
+            remove_orphan_blob_file(&path, meta.len(), &mut deleted_blobs, &mut reclaimed_bytes)?;
         }
     }
 
@@ -1377,4 +1340,436 @@ pub fn gc_unreferenced_blobs(
         stale_tmps_deleted,
         reclaimed_bytes,
     })
+}
+
+// ---------------------------------------------------------------------------
+// 2-Level Sharded CAS Blob Store (`ShardedDiskBlobStore`) & MVCC Pointer (`AtomicWorldRootRef`)
+// ---------------------------------------------------------------------------
+
+/// Canonical MVCC world root pointer filename under `<root>/world_root.hex`.
+pub const WORLD_ROOT_FILENAME: &str = "world_root.hex";
+
+/// Maximum size in bytes of `<root>/world_root.hex` (64 hex chars + optional newline).
+const MAX_WORLD_ROOT_REF_BYTES: usize = 128;
+
+fn read_verified_blob_at(
+    path: &Path,
+    hash: &BundleHash,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, CoreError> {
+    let capped = max_bytes.min(MAX_BUNDLE_BYTES);
+    let Some(bytes) =
+        read_regular_file_nofollow_if_present(path, capped).map_err(|e| map_read_err(path, e))?
+    else {
+        return Ok(None);
+    };
+    let actual = BundleHash::of_bytes(&bytes);
+    if &actual != hash {
+        return Err(CoreError::BundleHashMismatch {
+            expected: hash.to_hex(),
+            actual: actual.to_hex(),
+        });
+    }
+    Ok(Some(bytes))
+}
+
+fn remove_orphan_blob_file(
+    path: &Path,
+    file_len: u64,
+    deleted: &mut usize,
+    reclaimed: &mut u64,
+) -> Result<(), CoreError> {
+    fs::remove_file(path).map_err(|e| {
+        CoreError::Transport(format!("delete orphan blob `{}`: {e}", path.display()))
+    })?;
+    *deleted = deleted.saturating_add(1);
+    *reclaimed = reclaimed.saturating_add(file_len);
+    Ok(())
+}
+
+fn slot_put_blob_verified<B: BlobStorePort>(
+    store: &B,
+    expected_digest: &Blake3Hex32,
+    bytes: &[u8],
+) -> Result<(), StoreError> {
+    check_bundle_max_bytes(bytes)?;
+    verify_blob_digest(expected_digest, bytes)?;
+    let stored = store.put_blob(bytes)?;
+    if stored.as_digest() != expected_digest {
+        return Err(StoreError::BlobDigestMismatch {
+            expected: expected_digest.clone(),
+            actual: stored.as_digest().clone(),
+        });
+    }
+    Ok(())
+}
+
+fn slot_get_blob_with(
+    fetch: impl FnOnce(&BundleHash) -> Result<Option<Vec<u8>>, CoreError>,
+    digest: &Blake3Hex32,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    let hash = BundleHash::from_digest(digest.clone());
+    match fetch(&hash) {
+        Ok(Some(bytes)) => {
+            verify_blob_digest(digest, &bytes)?;
+            Ok(Some(bytes))
+        }
+        Ok(None) => Ok(None),
+        Err(CoreError::BundleHashMismatch { expected, actual }) => {
+            Err(StoreError::BlobDigestMismatch {
+                expected: Blake3Hex32::parse_hex(&expected)?,
+                actual: Blake3Hex32::parse_hex(&actual)?,
+            })
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn verify_optional_shard_dir_no_symlink(dir: &Path) -> Result<bool, CoreError> {
+    match fs::symlink_metadata(dir) {
+        Ok(_) => {
+            verify_existing_dir_no_symlinks(dir)?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(CoreError::Transport(format!(
+            "stat blob shard dir `{}`: {e}",
+            dir.display()
+        ))),
+    }
+}
+
+/// 2-level sharded CAS blob store under `<root>/blobs/<ab>/<cd>/<64-hex>.blob` with transparent
+/// read fallback to legacy flat `<root>/blobs/<64-hex>.blob`.
+///
+/// Enforces `O_NOFOLLOW`, atomic `create_new(true)` + fsync + rename writes, and full BLAKE3
+/// digest verification on every read. Implements both [`BlobStorePort`] and [`SlotStoragePort`]
+/// so it plugs directly into `noble_store_core::merkle_world`.
+#[derive(Debug, Clone)]
+pub struct ShardedDiskBlobStore {
+    flat: DiskBlobStore,
+    slot_mem: InMemorySlotStorage,
+}
+
+impl ShardedDiskBlobStore {
+    /// Open or initialize a sharded blobs directory with full symlink-hostile validation.
+    pub fn open(blobs_dir: PathBuf) -> Result<Self, CoreError> {
+        Ok(Self {
+            flat: DiskBlobStore::open(blobs_dir)?,
+            slot_mem: InMemorySlotStorage::new(),
+        })
+    }
+
+    /// Open an already-initialized blobs directory strictly read-only (no mkdirs).
+    pub fn open_existing(blobs_dir: PathBuf) -> Result<Self, CoreError> {
+        Ok(Self {
+            flat: DiskBlobStore::open_existing(blobs_dir)?,
+            slot_mem: InMemorySlotStorage::new(),
+        })
+    }
+
+    pub fn blobs_dir(&self) -> &Path {
+        self.flat.blobs_dir()
+    }
+
+    /// Return the 2-level sharded path `<blobs_dir>/<ab>/<cd>/<64-hex>.blob`.
+    pub fn sharded_blob_path(&self, hash: &BundleHash) -> PathBuf {
+        let hex = hash.to_hex();
+        self.flat
+            .blobs_dir()
+            .join(&hex[0..2])
+            .join(&hex[2..4])
+            .join(format!("{hex}.blob"))
+    }
+
+    /// Return the legacy flat fallback path `<blobs_dir>/<64-hex>.blob`.
+    pub fn flat_blob_path(&self, hash: &BundleHash) -> PathBuf {
+        self.flat.blob_path(hash)
+    }
+
+    /// Check whether `hash` exists in either the sharded or legacy flat location (symlink-hostile).
+    pub fn contains_blob(&self, hash: &BundleHash) -> Result<bool, CoreError> {
+        verify_existing_dir_no_symlinks(self.flat.blobs_dir())?;
+        let hex = hash.to_hex();
+        let shard_l1 = self.flat.blobs_dir().join(&hex[0..2]);
+        if verify_optional_shard_dir_no_symlink(&shard_l1)? {
+            let shard_l2 = shard_l1.join(&hex[2..4]);
+            if verify_optional_shard_dir_no_symlink(&shard_l2)? {
+                let sharded = shard_l2.join(format!("{hex}.blob"));
+                if let Ok(meta) = fs::symlink_metadata(&sharded) {
+                    reject_if_symlink(&meta, &sharded, "at sharded blob path")?;
+                    if meta.is_file() {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        self.flat.contains_blob(hash)
+    }
+
+    /// Read and BLAKE3-verify a blob from `<ab>/<cd>/<hex>.blob`, falling back to `<hex>.blob`.
+    pub fn get_blob_if_present(
+        &self,
+        hash: &BundleHash,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        verify_existing_dir_no_symlinks(self.flat.blobs_dir())?;
+        let hex = hash.to_hex();
+        let shard_l1 = self.flat.blobs_dir().join(&hex[0..2]);
+        if verify_optional_shard_dir_no_symlink(&shard_l1)? {
+            let shard_l2 = shard_l1.join(&hex[2..4]);
+            if verify_optional_shard_dir_no_symlink(&shard_l2)? {
+                let sharded = shard_l2.join(format!("{hex}.blob"));
+                if let Some(bytes) = read_verified_blob_at(&sharded, hash, max_bytes)? {
+                    return Ok(Some(bytes));
+                }
+            }
+        }
+        self.flat.get_blob_if_present(hash, max_bytes)
+    }
+
+    /// Sweep unreferenced blobs across both 2-level sharded and flat layouts against a
+    /// Merkle-reachable digest set computed by `world_collect_reachable` / `hamt_collect_reachable`.
+    pub fn gc_unreachable_blobs(
+        &self,
+        reachable: &BTreeSet<Blake3Hex32>,
+    ) -> Result<GcReport, CoreError> {
+        let root = self.flat.blobs_dir();
+        verify_existing_dir_no_symlinks(root)?;
+        let mut retained = 0usize;
+        let mut deleted = 0usize;
+        let mut stale_tmps = 0usize;
+        let mut reclaimed = 0u64;
+
+        let mut dirs_to_sweep: Vec<PathBuf> = vec![root.to_path_buf()];
+        let top_entries = fs::read_dir(root)
+            .map_err(|e| CoreError::Transport(format!("read_dir `{}`: {e}", root.display())))?;
+        for entry_res in top_entries {
+            let entry = entry_res.map_err(|e| {
+                CoreError::Transport(format!("read_dir entry `{}`: {e}", root.display()))
+            })?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| CoreError::Transport(format!("lstat `{}`: {e}", path.display())))?;
+            reject_if_symlink(&meta, &path, "in sharded blobs root")?;
+            if meta.is_dir() {
+                let l2_entries = fs::read_dir(&path).map_err(|e| {
+                    CoreError::Transport(format!("read_dir `{}`: {e}", path.display()))
+                })?;
+                for l2_res in l2_entries {
+                    let l2 = l2_res.map_err(|e| {
+                        CoreError::Transport(format!("read_dir entry `{}`: {e}", path.display()))
+                    })?;
+                    let l2_path = l2.path();
+                    let l2_meta = fs::symlink_metadata(&l2_path).map_err(|e| {
+                        CoreError::Transport(format!("lstat `{}`: {e}", l2_path.display()))
+                    })?;
+                    reject_if_symlink(&l2_meta, &l2_path, "in sharded blobs l1")?;
+                    if l2_meta.is_dir() {
+                        dirs_to_sweep.push(l2_path);
+                    }
+                }
+            }
+        }
+
+        for dir in dirs_to_sweep {
+            let (tmps, tmp_bytes) = sweep_stale_tmps_in_dir(&dir)?;
+            stale_tmps = stale_tmps.saturating_add(tmps);
+            reclaimed = reclaimed.saturating_add(tmp_bytes);
+
+            let entries = fs::read_dir(&dir)
+                .map_err(|e| CoreError::Transport(format!("read_dir `{}`: {e}", dir.display())))?;
+            for entry_res in entries {
+                let entry = entry_res.map_err(|e| {
+                    CoreError::Transport(format!("read_dir entry `{}`: {e}", dir.display()))
+                })?;
+                let path = entry.path();
+                let meta = fs::symlink_metadata(&path).map_err(|e| {
+                    CoreError::Transport(format!("lstat `{}`: {e}", path.display()))
+                })?;
+                reject_if_symlink(&meta, &path, "during sharded GC")?;
+                if !meta.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    continue;
+                }
+                if let Some(hex_str) = name.strip_suffix(".blob") {
+                    let digest = Blake3Hex32::parse_hex(hex_str)?;
+                    if reachable.contains(&digest) {
+                        retained = retained.saturating_add(1);
+                    } else {
+                        remove_orphan_blob_file(&path, meta.len(), &mut deleted, &mut reclaimed)?;
+                    }
+                }
+            }
+        }
+
+        Ok(GcReport {
+            retained_blobs: retained,
+            deleted_blobs: deleted,
+            stale_tmps_deleted: stale_tmps,
+            reclaimed_bytes: reclaimed,
+        })
+    }
+}
+
+impl BlobStorePort for ShardedDiskBlobStore {
+    fn put_blob(&self, bytes: &[u8]) -> Result<BundleHash, CoreError> {
+        check_core_bundle_max_bytes(bytes.len())?;
+        verify_existing_dir_no_symlinks(self.flat.blobs_dir())?;
+        let hash = BundleHash::of_bytes(bytes);
+        let hex = hash.to_hex();
+        let shard_l1 = ensure_hardened_dir(&self.flat.blobs_dir().join(&hex[0..2]))?;
+        let shard_l2 = ensure_hardened_dir(&shard_l1.join(&hex[2..4]))?;
+        let dest = shard_l2.join(format!("{hex}.blob"));
+        reject_symlink_dest(&dest)?;
+
+        if let Some(existing) = read_regular_file_nofollow_if_present(&dest, MAX_BUNDLE_BYTES)
+            .map_err(|e| map_read_err(&dest, e))?
+        {
+            if BundleHash::of_bytes(&existing) == hash {
+                return Ok(hash);
+            }
+        }
+
+        let seq = next_atomic_write_seq();
+        let tmp_path = shard_l2.join(format!(".{hex}.blob.tmp.{}.{seq}", std::process::id()));
+        atomic_write_via_nofollow_temp(&tmp_path, &dest, bytes).map_err(CoreError::Transport)?;
+        Ok(hash)
+    }
+
+    fn get_blob(&self, hash: &BundleHash, max_bytes: usize) -> Result<Vec<u8>, CoreError> {
+        self.get_blob_if_present(hash, max_bytes)?.ok_or_else(|| {
+            CoreError::Transport(format!(
+                "blob `{}` not found in sharded or flat store",
+                hash.to_hex()
+            ))
+        })
+    }
+}
+
+impl SlotStoragePort for ShardedDiskBlobStore {
+    fn put_contract(&mut self, entry: &ContractStoreEntry) -> Result<(), StoreError> {
+        self.slot_mem.put_contract(entry)
+    }
+
+    fn get_contract(
+        &self,
+        contract_id: &ContractId,
+    ) -> Result<Option<ContractStoreEntry>, StoreError> {
+        self.slot_mem.get_contract(contract_id)
+    }
+
+    fn put_blob_verified(
+        &mut self,
+        expected_digest: &Blake3Hex32,
+        bytes: &[u8],
+    ) -> Result<(), StoreError> {
+        slot_put_blob_verified(self, expected_digest, bytes)
+    }
+
+    fn get_blob(&self, digest: &Blake3Hex32) -> Result<Option<Vec<u8>>, StoreError> {
+        slot_get_blob_with(
+            |hash| self.get_blob_if_present(hash, MAX_BUNDLE_BYTES),
+            digest,
+        )
+    }
+
+    fn read_active_slot(&self, abi_id: &AbiId) -> Result<Option<VerifiedImplSlot>, StoreError> {
+        self.slot_mem.read_active_slot(abi_id)
+    }
+
+    fn commit_slot_atomic(&mut self, slot: VerifiedImplSlot) -> Result<(), StoreError> {
+        self.slot_mem.commit_slot_atomic(slot)
+    }
+}
+
+/// Crash-safe MVCC atomic pointer file `<root>/world_root.hex`.
+///
+/// Snapshot publication and instant MVCC rollback both reduce to swapping a single 64-char
+/// lowercase hex BLAKE3 root digest via `O_NOFOLLOW` temp file + fsync + atomic rename.
+#[derive(Debug, Clone)]
+pub struct AtomicWorldRootRef {
+    root_dir: PathBuf,
+    root_file_path: PathBuf,
+}
+
+impl AtomicWorldRootRef {
+    fn from_verified_dir(root_dir: PathBuf) -> Result<Self, CoreError> {
+        let root_file_path = root_dir.join(WORLD_ROOT_FILENAME);
+        reject_symlink_dest(&root_file_path)?;
+        Ok(Self {
+            root_dir,
+            root_file_path,
+        })
+    }
+
+    /// Open or initialize `<root>/world_root.hex` in a symlink-free root directory.
+    pub fn open(root_dir: PathBuf) -> Result<Self, CoreError> {
+        Self::from_verified_dir(ensure_hardened_dir(&root_dir)?)
+    }
+
+    /// Open an already-initialized root directory strictly read-only (no mkdirs).
+    pub fn open_existing(root_dir: PathBuf) -> Result<Self, CoreError> {
+        let resolved = resolve_out_dir_path(&root_dir)?;
+        verify_existing_dir_no_symlinks(&resolved)?;
+        Self::from_verified_dir(resolved)
+    }
+
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.root_file_path
+    }
+
+    /// Read the current committed `WorldRootSnapshot` digest fail-closed via `O_NOFOLLOW`.
+    pub fn read_current(&self) -> Result<Option<Blake3Hex32>, CoreError> {
+        verify_existing_dir_no_symlinks(&self.root_dir)?;
+        let Some(raw) =
+            read_regular_file_nofollow_if_present(&self.root_file_path, MAX_WORLD_ROOT_REF_BYTES)
+                .map_err(|e| map_read_err(&self.root_file_path, e))?
+        else {
+            return Ok(None);
+        };
+        let text = std::str::from_utf8(&raw).map_err(|e| {
+            CoreError::InvalidDigest(format!(
+                "corrupt non-UTF-8 world_root.hex `{}`: {e}",
+                self.root_file_path.display()
+            ))
+        })?;
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        let digest = Blake3Hex32::parse_hex(trimmed)?;
+        Ok(Some(digest))
+    }
+
+    /// Atomically replace `<root>/world_root.hex` with `new_root`.
+    pub fn swap_atomic(&self, new_root: &Blake3Hex32) -> Result<(), CoreError> {
+        verify_existing_dir_no_symlinks(&self.root_dir)?;
+        reject_symlink_dest(&self.root_file_path)?;
+        let payload = format!("{}\n", new_root.to_hex());
+        write_file_atomic_nofollow(&self.root_file_path, payload.as_bytes())
+    }
+
+    /// Compare-and-swap `<root>/world_root.hex` iff current matches `expected_current`.
+    pub fn compare_and_swap(
+        &self,
+        expected_current: Option<&Blake3Hex32>,
+        new_root: &Blake3Hex32,
+    ) -> Result<bool, CoreError> {
+        let cur = self.read_current()?;
+        if cur.as_ref() != expected_current {
+            return Ok(false);
+        }
+        self.swap_atomic(new_root)?;
+        Ok(true)
+    }
+
+    /// Instant MVCC rollback: atomically point `<root>/world_root.hex` back to `target_root`.
+    pub fn rollback_to(&self, target_root: &Blake3Hex32) -> Result<(), CoreError> {
+        self.swap_atomic(target_root)
+    }
 }

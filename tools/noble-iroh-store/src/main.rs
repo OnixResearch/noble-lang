@@ -79,7 +79,10 @@ fn print_usage() {
            resolve-spec         Resolve a caller identity (--data-dir, --spec-id, --contract-id, --abi-id, optional repeatable --peer) against local DiskStore + live Iroh QUIC peers and monotonically hot-swap the strictly best verified impl into --slot-dir (default <data-dir>/spec_slots) with zero caller hash churn\n\
            export-store-bridge  Export verified committed slots from --data-dir into a static noble-content-store/v1 mirror under --out-dir (recomputing every BLAKE3 digest fail-closed)\n\
            ouroboros-bootstrap  Populate a content-addressed Noble Store dir (--store-dir <DIR> [--repo-root <DIR>]) with the 14-node Self-Hosted Ouroboros Store DAG, run Gen-1 -> Gen-2 v_blake3 zero-reproof hot-swap (468 -> 370 steps), and write deterministic JSON receipt\n\
-           ouroboros-verify     Fail-closed audit of a deployed Ouroboros Store dir (--store-dir <DIR>) re-verifying all .npkg v3 CAS blobs, DAG Merkle root, cross-ISA manifest, and 4-way fixed-point receipt\n\n\
+           ouroboros-verify     Fail-closed audit of a deployed Ouroboros Store dir (--store-dir <DIR>) re-verifying all .npkg v3 CAS blobs, DAG Merkle root, cross-ISA manifest, and 4-way fixed-point receipt\n\
+           world-commit         Commit a monotonic NMD1 Merkle-HAMT WorldRootSnapshot (optionally indexing --nfd1 subgraphs or MVCC --rollback-to) in --store-dir\n\
+           world-pareto         Insert/resolve Pareto frontier candidates (--spec-id, --isa) or record E-graph equiv edges (--equiv-rhs) in --store-dir\n\
+           world-reconcile      Merkle subtree set-reconciliation from --remote-store-dir into --local-store-dir transferring ONLY missing verified blobs\n\n\
          Verification Modes (--verify-mode):\n\
            npkg         (DEFAULT) `noble-witness-check verify-npkg --require-replayed`\n\
            option-b     `noble-witness-check verify-option-b-export --nonvacuous-theorem ... --live-replay` (consumer-owned certification)\n",
@@ -3229,6 +3232,414 @@ fn cmd_ouroboros_verify(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_world_commit(args: &[String]) -> Result<(), String> {
+    use noble_store_core::core::Blake3Hex32;
+    use noble_store_core::local_disk::{AtomicWorldRootRef, ShardedDiskBlobStore};
+    use noble_store_core::merkle_world::{
+        commit_world_root, index_flat_dag_subgraphs, load_world_root, WorldRootCommitInput,
+    };
+    use noble_verify_ext::flat_ssa_dag::FlatDagArena;
+
+    let store_dir = PathBuf::from(req_flag(args, "--store-dir")?);
+    let mut store =
+        ShardedDiskBlobStore::open(store_dir.join("blobs")).map_err(|e| e.to_string())?;
+    let root_ref = AtomicWorldRootRef::open(store_dir.clone()).map_err(|e| e.to_string())?;
+
+    if let Some(rollback_hex) = opt_flag(args, "--rollback-to") {
+        let target = Blake3Hex32::parse_hex(&rollback_hex).map_err(|e| e.to_string())?;
+        let snap = load_world_root(&store, &target).map_err(|e| e.to_string())?;
+        root_ref.rollback_to(&target).map_err(|e| e.to_string())?;
+        let out = serde_json::json!({
+            "status": "world_rolled_back",
+            "store_dir": store_dir.display().to_string(),
+            "world_root_blake3": snap.world_root_blake3().to_hex(),
+            "generation": snap.generation(),
+            "parent_world_root": snap.parent_world_root().map(Blake3Hex32::to_hex),
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    let current_snap = match root_ref.read_current().map_err(|e| e.to_string())? {
+        Some(hash) => Some(load_world_root(&store, &hash).map_err(|e| e.to_string())?),
+        None => None,
+    };
+
+    let mut spec_root = current_snap
+        .as_ref()
+        .and_then(|s| s.spec_subgraph_root().cloned());
+    let pareto_root = current_snap
+        .as_ref()
+        .and_then(|s| s.pareto_egraph_root().cloned());
+    let equiv_root = current_snap
+        .as_ref()
+        .and_then(|s| s.equiv_edges_root().cloned());
+    let vein_blob = match opt_flag(args, "--vein-promotions-blob") {
+        Some(hex) => Some(Blake3Hex32::parse_hex(&hex).map_err(|e| e.to_string())?),
+        None => current_snap
+            .as_ref()
+            .and_then(|s| s.vein_promotions_blob().cloned()),
+    };
+
+    let mut newly_indexed = 0usize;
+    let mut reused = 0usize;
+    let mut nfd1_blob_hex: Option<String> = None;
+
+    if let Some(nfd1_path) = opt_flag(args, "--nfd1") {
+        let raw = fs::read(&nfd1_path).map_err(|e| format!("read --nfd1 `{nfd1_path}`: {e}"))?;
+        let arena = FlatDagArena::decode_nfd1(&raw).map_err(|e| e.to_string())?;
+        let proof_blob = match opt_flag(args, "--proof-blob") {
+            Some(hex) => Blake3Hex32::parse_hex(&hex).map_err(|e| e.to_string())?,
+            None => Blake3Hex32::of_bytes(&raw),
+        };
+        let idx_receipt =
+            index_flat_dag_subgraphs(&mut store, spec_root.as_ref(), &arena, &proof_blob)
+                .map_err(|e| e.to_string())?;
+        spec_root = Some(idx_receipt.new_hamt_root().clone());
+        newly_indexed = idx_receipt.newly_indexed_subgraphs();
+        reused = idx_receipt.reused_subgraphs();
+        nfd1_blob_hex = Some(idx_receipt.nfd1_blob_blake3().to_hex());
+    }
+
+    let input = match &current_snap {
+        Some(parent) => {
+            WorldRootCommitInput::next_from(parent, spec_root, pareto_root, equiv_root, vein_blob)
+                .map_err(|e| e.to_string())?
+        }
+        None => WorldRootCommitInput::genesis(spec_root, pareto_root, equiv_root, vein_blob),
+    };
+    let next_snap = commit_world_root(&mut store, input).map_err(|e| e.to_string())?;
+    root_ref
+        .swap_atomic(next_snap.world_root_blake3())
+        .map_err(|e| e.to_string())?;
+
+    let out = serde_json::json!({
+        "status": "world_committed",
+        "store_dir": store_dir.display().to_string(),
+        "world_root_blake3": next_snap.world_root_blake3().to_hex(),
+        "generation": next_snap.generation(),
+        "parent_world_root": next_snap.parent_world_root().map(Blake3Hex32::to_hex),
+        "spec_subgraph_root": next_snap.spec_subgraph_root().map(Blake3Hex32::to_hex),
+        "pareto_egraph_root": next_snap.pareto_egraph_root().map(Blake3Hex32::to_hex),
+        "equiv_edges_root": next_snap.equiv_edges_root().map(Blake3Hex32::to_hex),
+        "nfd1_blob_blake3": nfd1_blob_hex,
+        "newly_indexed_subgraphs": newly_indexed,
+        "reused_subgraphs": reused,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn cmd_world_pareto(args: &[String]) -> Result<(), String> {
+    use noble_store_core::core::Blake3Hex32;
+    use noble_store_core::local_disk::{AtomicWorldRootRef, ShardedDiskBlobStore};
+    use noble_store_core::merkle_world::{
+        commit_world_root, insert_pareto_candidate, load_world_root, record_equiv_edge,
+        resolve_pareto_optimal, ParetoCandidate, ParetoCandidateInput, WorldRootCommitInput,
+    };
+
+    let store_dir = PathBuf::from(req_flag(args, "--store-dir")?);
+    let spec_id =
+        Blake3Hex32::parse_hex(&req_flag(args, "--spec-id")?).map_err(|e| e.to_string())?;
+    let mut store =
+        ShardedDiskBlobStore::open(store_dir.join("blobs")).map_err(|e| e.to_string())?;
+    let root_ref = AtomicWorldRootRef::open(store_dir.clone()).map_err(|e| e.to_string())?;
+    let current_snap = match root_ref.read_current().map_err(|e| e.to_string())? {
+        Some(hash) => Some(load_world_root(&store, &hash).map_err(|e| e.to_string())?),
+        None => None,
+    };
+
+    if args.iter().any(|a| a == "--resolve") {
+        let isa_tag = req_flag(args, "--isa")?;
+        let max_stack: u64 = opt_flag(args, "--max-stack-bytes")
+            .unwrap_or_else(|| u64::MAX.to_string())
+            .parse()
+            .map_err(|e| format!("invalid --max-stack-bytes: {e}"))?;
+        let min_ct: u8 = opt_flag(args, "--min-ct-level")
+            .unwrap_or_else(|| "0".to_string())
+            .parse()
+            .map_err(|e| format!("invalid --min-ct-level: {e}"))?;
+        let pareto_root = current_snap
+            .as_ref()
+            .and_then(|s| s.pareto_egraph_root().cloned());
+        let resolved = resolve_pareto_optimal(
+            &store,
+            pareto_root.as_ref(),
+            &spec_id,
+            &isa_tag,
+            max_stack,
+            min_ct,
+        )
+        .map_err(|e| e.to_string())?;
+        let out = match resolved {
+            Some(cand) => serde_json::json!({
+                "status": "pareto_resolved",
+                "found": true,
+                "spec_id": cand.spec_id().to_hex(),
+                "isa_tag": cand.isa_tag(),
+                "npkg_blob_blake3": cand.npkg_blob_blake3().to_hex(),
+                "proof_blob_blake3": cand.proof_blob_blake3().to_hex(),
+                "step_bound": cand.step_bound(),
+                "stack_bytes": cand.stack_bytes(),
+                "code_bytes": cand.code_bytes(),
+                "ct_level": cand.ct_level(),
+                "dep_cut_mask": cand.dep_cut_mask(),
+            }),
+            None => serde_json::json!({
+                "status": "pareto_resolved",
+                "found": false,
+                "spec_id": spec_id.to_hex(),
+                "isa_tag": isa_tag,
+            }),
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    if let Some(rhs_hex) = opt_flag(args, "--equiv-rhs") {
+        let rhs_spec = Blake3Hex32::parse_hex(&rhs_hex).map_err(|e| e.to_string())?;
+        let proof_blob = Blake3Hex32::parse_hex(&req_flag(args, "--proof-blake3")?)
+            .map_err(|e| e.to_string())?;
+        let dep_cut_mask: u64 = opt_flag(args, "--dep-cut-mask")
+            .unwrap_or_else(|| "0".to_string())
+            .parse()
+            .map_err(|e| format!("invalid --dep-cut-mask: {e}"))?;
+        let cur_equiv = current_snap
+            .as_ref()
+            .and_then(|s| s.equiv_edges_root().cloned());
+        let edge_rec = record_equiv_edge(
+            &mut store,
+            cur_equiv.as_ref(),
+            &spec_id,
+            &rhs_spec,
+            &proof_blob,
+            dep_cut_mask,
+        )
+        .map_err(|e| e.to_string())?;
+        let spec_root = current_snap
+            .as_ref()
+            .and_then(|s| s.spec_subgraph_root().cloned());
+        let pareto_root = current_snap
+            .as_ref()
+            .and_then(|s| s.pareto_egraph_root().cloned());
+        let vein_blob = current_snap
+            .as_ref()
+            .and_then(|s| s.vein_promotions_blob().cloned());
+        let input = match &current_snap {
+            Some(parent) => WorldRootCommitInput::next_from(
+                parent,
+                spec_root,
+                pareto_root,
+                Some(edge_rec.new_equiv_root().clone()),
+                vein_blob,
+            )
+            .map_err(|e| e.to_string())?,
+            None => WorldRootCommitInput::genesis(
+                spec_root,
+                pareto_root,
+                Some(edge_rec.new_equiv_root().clone()),
+                vein_blob,
+            ),
+        };
+        let next_snap = commit_world_root(&mut store, input).map_err(|e| e.to_string())?;
+        root_ref
+            .swap_atomic(next_snap.world_root_blake3())
+            .map_err(|e| e.to_string())?;
+        let out = serde_json::json!({
+            "status": "equiv_edge_recorded",
+            "world_root_blake3": next_snap.world_root_blake3().to_hex(),
+            "generation": next_snap.generation(),
+            "edge_blob_blake3": edge_rec.edge_blob_blake3().to_hex(),
+            "dep_cut_mask": edge_rec.dep_cut_mask(),
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    let isa_tag = req_flag(args, "--isa")?;
+    let npkg_blob_blake3 =
+        Blake3Hex32::parse_hex(&req_flag(args, "--npkg-blake3")?).map_err(|e| e.to_string())?;
+    let proof_blob_blake3 =
+        Blake3Hex32::parse_hex(&req_flag(args, "--proof-blake3")?).map_err(|e| e.to_string())?;
+    let step_bound: u64 = req_flag(args, "--step-bound")?
+        .parse()
+        .map_err(|e| format!("invalid --step-bound: {e}"))?;
+    let stack_bytes: u64 = req_flag(args, "--stack-bytes")?
+        .parse()
+        .map_err(|e| format!("invalid --stack-bytes: {e}"))?;
+    let code_bytes: u64 = req_flag(args, "--code-bytes")?
+        .parse()
+        .map_err(|e| format!("invalid --code-bytes: {e}"))?;
+    let ct_level: u8 = opt_flag(args, "--ct-level")
+        .unwrap_or_else(|| "0".to_string())
+        .parse()
+        .map_err(|e| format!("invalid --ct-level: {e}"))?;
+    let dep_cut_mask: u64 = opt_flag(args, "--dep-cut-mask")
+        .unwrap_or_else(|| "0".to_string())
+        .parse()
+        .map_err(|e| format!("invalid --dep-cut-mask: {e}"))?;
+
+    let cand = ParetoCandidate::validated(ParetoCandidateInput {
+        spec_id,
+        isa_tag,
+        npkg_blob_blake3,
+        proof_blob_blake3,
+        step_bound,
+        stack_bytes,
+        code_bytes,
+        ct_level,
+        dep_cut_mask,
+    })
+    .map_err(|e| e.to_string())?;
+
+    let cur_pareto = current_snap
+        .as_ref()
+        .and_then(|s| s.pareto_egraph_root().cloned());
+    let p_receipt = insert_pareto_candidate(&mut store, cur_pareto.as_ref(), cand)
+        .map_err(|e| e.to_string())?;
+
+    let spec_root = current_snap
+        .as_ref()
+        .and_then(|s| s.spec_subgraph_root().cloned());
+    let equiv_root = current_snap
+        .as_ref()
+        .and_then(|s| s.equiv_edges_root().cloned());
+    let vein_blob = current_snap
+        .as_ref()
+        .and_then(|s| s.vein_promotions_blob().cloned());
+    let input = match &current_snap {
+        Some(parent) => WorldRootCommitInput::next_from(
+            parent,
+            spec_root,
+            Some(p_receipt.new_pareto_root().clone()),
+            equiv_root,
+            vein_blob,
+        )
+        .map_err(|e| e.to_string())?,
+        None => WorldRootCommitInput::genesis(
+            spec_root,
+            Some(p_receipt.new_pareto_root().clone()),
+            equiv_root,
+            vein_blob,
+        ),
+    };
+    let next_snap = commit_world_root(&mut store, input).map_err(|e| e.to_string())?;
+    root_ref
+        .swap_atomic(next_snap.world_root_blake3())
+        .map_err(|e| e.to_string())?;
+
+    let out = serde_json::json!({
+        "status": "pareto_candidate_processed",
+        "world_root_blake3": next_snap.world_root_blake3().to_hex(),
+        "generation": next_snap.generation(),
+        "admitted_to_frontier": p_receipt.admitted_to_frontier(),
+        "evicted_dominated_count": p_receipt.evicted_dominated_count(),
+        "frontier_len": p_receipt.frontier_len(),
+        "pareto_egraph_root": p_receipt.new_pareto_root().to_hex(),
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn cmd_world_reconcile(args: &[String]) -> Result<(), String> {
+    use noble_store_core::core::Blake3Hex32;
+    use noble_store_core::local_disk::{AtomicWorldRootRef, ShardedDiskBlobStore};
+    use noble_store_core::merkle_world::{
+        diff_hamt_roots, load_world_root, reconcile_world_from_peer,
+    };
+
+    let local_dir = PathBuf::from(req_flag(args, "--local-store-dir")?);
+    let remote_dir = PathBuf::from(req_flag(args, "--remote-store-dir")?);
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+
+    let mut local_store =
+        ShardedDiskBlobStore::open(local_dir.join("blobs")).map_err(|e| e.to_string())?;
+    let local_ref = AtomicWorldRootRef::open(local_dir.clone()).map_err(|e| e.to_string())?;
+    let remote_store =
+        ShardedDiskBlobStore::open_existing(remote_dir.join("blobs")).map_err(|e| e.to_string())?;
+    let remote_ref = AtomicWorldRootRef::open_existing(remote_dir).map_err(|e| e.to_string())?;
+
+    let local_root = local_ref.read_current().map_err(|e| e.to_string())?;
+    let remote_root = match opt_flag(args, "--remote-root") {
+        Some(hex) => Blake3Hex32::parse_hex(&hex).map_err(|e| e.to_string())?,
+        None => remote_ref
+            .read_current()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "remote store has no committed world_root.hex".to_string())?,
+    };
+
+    if dry_run {
+        let remote_snap =
+            load_world_root(&remote_store, &remote_root).map_err(|e| e.to_string())?;
+        let local_snap = match &local_root {
+            Some(lr) => Some(load_world_root(&local_store, lr).map_err(|e| e.to_string())?),
+            None => None,
+        };
+        let plan = diff_hamt_roots(
+            &local_store,
+            local_snap.as_ref().and_then(|s| s.pareto_egraph_root()),
+            &remote_store,
+            remote_snap.pareto_egraph_root(),
+        )
+        .map_err(|e| e.to_string())?;
+        let out = serde_json::json!({
+            "status": "world_reconcile_dry_run",
+            "local_world_root": local_root.as_ref().map(Blake3Hex32::to_hex),
+            "remote_world_root": remote_root.to_hex(),
+            "pareto_missing_blobs": plan.missing_blobs.len(),
+            "pareto_nodes_visited": plan.nodes_visited,
+            "pareto_subtrees_skipped": plan.subtrees_skipped,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    let receipt = reconcile_world_from_peer(
+        &mut local_store,
+        local_root.as_ref(),
+        &remote_store,
+        &remote_root,
+    )
+    .map_err(|e| e.to_string())?;
+    local_ref
+        .swap_atomic(receipt.new_world_root())
+        .map_err(|e| e.to_string())?;
+
+    let out = serde_json::json!({
+        "status": "world_reconciled",
+        "local_store_dir": local_dir.display().to_string(),
+        "new_world_root": receipt.new_world_root().to_hex(),
+        "new_generation": receipt.new_generation(),
+        "blobs_transferred": receipt.blobs_transferred(),
+        "bytes_transferred": receipt.bytes_transferred(),
+        "nodes_visited": receipt.nodes_visited(),
+        "subtrees_skipped": receipt.subtrees_skipped(),
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -3264,6 +3675,9 @@ async fn main() {
         "export-store-bridge" => cmd_export_store_bridge(rest),
         "ouroboros-bootstrap" => cmd_ouroboros_bootstrap(rest),
         "ouroboros-verify" => cmd_ouroboros_verify(rest),
+        "world-commit" => cmd_world_commit(rest),
+        "world-pareto" => cmd_world_pareto(rest),
+        "world-reconcile" => cmd_world_reconcile(rest),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
