@@ -1,0 +1,42 @@
+= Lattice `692bb20f` Upgrade, Live 12-Node Self-RSI DAG Run & Type-Level `NpkgV3Admitted` Pareto Binding (`334` `compile_fail` / `177` Tripwires)
+:scope: noble
+:status: verified
+:date: 2026-12-28
+:milestone: lattice-692bb20f-live-rsi-and-admitted-pareto-334
+
+== 1. Summary & Architectural Outcome
+
+Upgraded local `lattice` to latest `OnixResearch/lattice` (`692bb20f`, `+21,932` LOC: canonical `contracts/workflow.ncl`, `json_eq`, concurrent ready siblings, `MergePolicy::Settled`, hardened resume, native staged-blob `lattice pre-commit`), validated **11/11** Noble workflow DAGs under `lattice import --check`, executed the full 12-node `workflows/noble-self-dogfood-100x-rsi.ncl` DAG live end-to-end against upgraded `vein` `78a0dd3`, and shifted proof-carrying `.npkg` v3 admission (`NpkgV3Admitted`) directly into `merkle_world.rs`'s Pareto frontier type system — raising Gate 17/22 floors monotonically to **`334` `compile_fail` proofs** (`+7`) and **`177` type tripwires** (`+4`) with zero unclaimed headroom.
+
+* **Type-Level `NpkgV3Admitted` Pareto Binding (`25e5de77`):**
+  * Eliminated raw-hash `ParetoCandidate::validated` (made private, `compile_fail,E0624`) and `ParetoCandidateInput`, replacing them with `ParetoCandidateMetrics` so `spec_id`, `npkg_blob_blake3`, and `proof_blob_blake3` are derived strictly from verified `.npkg` v3 containers.
+  * Added sealed `AdmittedParetoCandidate` (private field, constructible ONLY via `AdmittedParetoCandidate::from_npkg_v3_admitted(&NpkgV3Admitted<'_>, npkg_bytes, metrics)` after Verus `verify_npkg_v3_structural_bytes` + full digest/slice equality checks against `admitted.view().structure()`).
+  * Required `AdmittedParetoCandidate` in `insert_pareto_candidate` and `ParetoFrontierTable::insert_candidate` (`compile_fail,E0308` rejects `&NpkgV3CodeBound`, `&NpkgV3IntegrityAdmitted`, `&StoreCasNode`, and raw `ParetoCandidate`).
+  * Segregated offline structural ingestion onto explicit `from_store_cas_node_unadmitted` / `insert_pareto_candidate_unadmitted`, encoded `ParetoAdmissionTier` (`StructuralUnadmitted = 0` vs `ProofAdmitted = 1`) as a 5th "higher is better" Pareto dominance coordinate so `StructuralUnadmitted` can never dominate a `ProofAdmitted` incumbent and is never returned by `resolve_pareto_optimal`.
+  * Zero new Gate 17 mint sites (`mint_authority_sites = 2` unchanged).
+* **Lattice `692bb20f` Compatibility & Live End-to-End 12-Node Self-RSI Run (`0c597ecb`):**
+  * Fixed Python `}}` expression delimiter collision in `workflows/noble-rtl-equiv.ncl` (`11/11` workflows now pass `lattice import --check`).
+  * Hardened `resolve_bin` / `resolve_tool_bin` in `workflows/noble-self-dogfood-100x-rsi.ncl` to pick the newest executable (`-nt`), preventing stale `release/` binaries from shadowing freshly built `debug/` binaries.
+  * Live `lattice run noble-self-dogfood-100x-rsi --allow-local-effects --output json` succeeded end-to-end (**`11/11` active nodes, `0` failures, `7m44s`**): `dogfood-gate` (`ok: true`), `fastvc-prefilter` (`passed_count: 12`), `pareto-lowering` (`promoted_count: 10`), `native-npkg-v3-dogfood` D1..D8 (`all_passed: true`, `53` kernels / `58` DAG nodes), `execd-pku-pareto-eval` (`all_passed: true`), `self-rsi-campaign` (`all_stages_passed: true`), `vein 78a0dd3 --ca-store` + `noble store reflect --commit-world-root`, `index-nfd1` (`generation: 2`, `reused_subgraphs: 36`), `world-status` (`generation: 2`, `reachable_blobs: 1,867`, `vein_promotions_blob` preserved), and `autonomous-rsi-loop`.
+
+== 2. Verification Matrix
+
+[cols="2,3",options="header"]
+|===
+| Gate / Suite | Verified Result
+
+| `lattice` (`692bb20f`) `import --check` across `workflows/*.ncl` | **11/11 PASS** (`noble-self-dogfood-100x-rsi`, `noble-rtl-equiv`, and all 9 other DAGs).
+| Live `lattice run noble-self-dogfood-100x-rsi --allow-local-effects` | **PASS** (`status: succeeded`, `11/11` active nodes, `0` failures, `7m44s`, `reachable_blobs = 1,867`).
+| `noble-store-core` (`--no-default-features`, unit/E2E, doc) + `world_quic_bao_sync_e2e` | **PASS** (`#![no_std]` clean, `69/69` unit/E2E incl. `17/17` `merkle_world_100x_e2e`, `29/29` doctests, `4/4` QUIC+Bao E2E).
+| `cargo xtask check-tools-wiring` + `check-tcb-hygiene` + `ratchet-scorecard` | **PASS** (`9/9` tools-wiring, `23/23` hygiene, `25/25` monotonic vs `origin/main`, `compile_fail = 334`, `type_tripwires = 177`, `0` stray `.olean`s).
+|===
+
+== 3. Subtractive Hardening Scorecard & Upstream Friction
+
+* **Choke point collapsed:** Raw-hash `ParetoCandidate::validated` collapsed onto `AdmittedParetoCandidate::from_npkg_v3_admitted(&NpkgV3Admitted, ...)` with explicit `*_unadmitted` segregation never resolved by `resolve_pareto_optimal`.
+* **Invariant shifted left:** Proof-carrying `.npkg` v3 admission (`NpkgV3Admitted`), Verus container digest/slice identity, and non-dominance of unadmitted candidates enforced at compile time and wire decoding.
+* **Ratchet locked:** `compile_fail_proofs_min: 327 -> 334`, `type_tripwires_min: 173 -> 177` (`docs/ratchet-ledger.json` + Gate 17 `MINTS`, zero unclaimed headroom).
+* **Net TCB diff:** `0` unverified Rust TCB LOC (`noble-pcc` = `0`, `unverified_tcb_prod_loc` = `0`, `audited_os_syscall_shell_prod_loc` = `957 <= 957`, `max_code_line = 159 <= 160`, `line_packing = 0`).
+* **Next highest-leverage target:** Adopt Lattice `692bb20f`'s canonical `contracts/workflow.ncl` / `json_eq` / `MergePolicy::Settled` primitives in `workflows/lib/common.ncl` and add live multi-peer `NMD1` Pareto sync + `NpkgV3Admitted` hot-swap to `workflows/noble-self-dogfood-100x-rsi.ncl`.
+
+Upstream Friction: OnixResearch/kiln: local fleet cluster quorum=false (503 fleet_cluster_not_leader)
