@@ -10,10 +10,13 @@
 //!   `execution_admitted = false`).
 //! - ZERO `Deserialize` on lowered artifacts/witnesses, ZERO Lean tactics.
 
+use noble_ssa::nssa_call_ir::CalleeRegistry;
+use noble_ssa::nssa_store_world_ir::{parse_store_world_ssa, StoreWorldSsaProgram};
 use serde::Serialize;
 
 use super::facts::ElisionReport;
 use super::mir::{MirFunc, MirInst, RegClass, VReg};
+use super::parallel_copy::{CopyLoc, ResolvedMove};
 use super::regalloc::RegAllocResult;
 use super::SharedRaError;
 
@@ -45,28 +48,24 @@ pub struct PhysReg {
 }
 
 impl PhysReg {
-    pub const fn gpr(encoding: u8, name: &'static str) -> Self {
+    const fn new(class: RegClass, encoding: u8, name: &'static str) -> Self {
         Self {
-            class: RegClass::Gpr,
+            class,
             encoding,
             name,
         }
+    }
+
+    pub const fn gpr(encoding: u8, name: &'static str) -> Self {
+        Self::new(RegClass::Gpr, encoding, name)
     }
 
     pub const fn fp_simd(encoding: u8, name: &'static str) -> Self {
-        Self {
-            class: RegClass::FpSimd,
-            encoding,
-            name,
-        }
+        Self::new(RegClass::FpSimd, encoding, name)
     }
 
     pub const fn flags(encoding: u8, name: &'static str) -> Self {
-        Self {
-            class: RegClass::Flags,
-            encoding,
-            name,
-        }
+        Self::new(RegClass::Flags, encoding, name)
     }
 }
 
@@ -126,35 +125,37 @@ impl RegFileSpec {
                 ),
             });
         }
-        for &r in &self.caller_saved_pool {
-            if self.callee_saved_pool.contains(&r) {
-                return Err(SharedRaError::InvalidKit {
-                    detail: format!(
-                        "kit {} register {} appears in both caller_saved and callee_saved pools",
-                        self.isa.as_str(),
-                        r.name
-                    ),
-                });
-            }
-            if self.scratch_regs.contains(&r) {
-                return Err(SharedRaError::InvalidKit {
-                    detail: format!(
-                        "kit {} register {} appears in both caller_saved and scratch_regs",
-                        self.isa.as_str(),
-                        r.name
-                    ),
-                });
-            }
-        }
-        for &r in &self.callee_saved_pool {
-            if self.scratch_regs.contains(&r) {
-                return Err(SharedRaError::InvalidKit {
-                    detail: format!(
-                        "kit {} register {} appears in both callee_saved and scratch_regs",
-                        self.isa.as_str(),
-                        r.name
-                    ),
-                });
+        let pairs: [(&[PhysReg], &str, &[PhysReg], &str); 3] = [
+            (
+                &self.caller_saved_pool,
+                "caller_saved",
+                &self.callee_saved_pool,
+                "callee_saved pools",
+            ),
+            (
+                &self.caller_saved_pool,
+                "caller_saved",
+                &self.scratch_regs,
+                "scratch_regs",
+            ),
+            (
+                &self.callee_saved_pool,
+                "callee_saved",
+                &self.scratch_regs,
+                "scratch_regs",
+            ),
+        ];
+        for (lhs, lhs_name, rhs, rhs_name) in pairs {
+            for &r in lhs {
+                if rhs.contains(&r) {
+                    return Err(SharedRaError::InvalidKit {
+                        detail: format!(
+                            "kit {} register {} appears in both {lhs_name} and {rhs_name}",
+                            self.isa.as_str(),
+                            r.name
+                        ),
+                    });
+                }
             }
         }
         Ok(())
@@ -163,6 +164,61 @@ impl RegFileSpec {
     pub fn is_callee_saved(&self, reg: PhysReg) -> bool {
         self.callee_saved_pool.contains(&reg)
     }
+}
+
+pub(crate) fn decode_phys_reg<R, E: std::fmt::Display>(
+    isa: TargetIsa,
+    label: &str,
+    r: PhysReg,
+    decode: impl FnOnce(u8) -> Result<R, E>,
+) -> Result<R, SharedRaError> {
+    decode(r.encoding).map_err(|e| SharedRaError::EncodeFailed {
+        isa,
+        detail: format!("invalid {label} encoding {}: {e}", r.encoding),
+    })
+}
+
+pub(crate) fn call_fixed_reg_constraints(
+    args: &[VReg],
+    dst: VReg,
+    arg_regs: &[PhysReg],
+    ret_reg: PhysReg,
+) -> Vec<FixedRegRequirement> {
+    let mut reqs: Vec<FixedRegRequirement> = args
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &arg)| {
+            arg_regs.get(i).map(|&required_reg| FixedRegRequirement {
+                vreg: arg,
+                role: FixedRegOperandRole::CallArg(i as u8),
+                required_reg,
+            })
+        })
+        .collect();
+    reqs.push(FixedRegRequirement {
+        vreg: dst,
+        role: FixedRegOperandRole::CallRet,
+        required_reg: ret_reg,
+    });
+    reqs
+}
+
+pub(crate) fn apply_resolved_moves(
+    moves: Vec<ResolvedMove>,
+    mut emit_move: impl FnMut(CopyLoc, CopyLoc) -> Result<(), SharedRaError>,
+) -> Result<(), SharedRaError> {
+    moves
+        .into_iter()
+        .try_for_each(|ResolvedMove::Copy { dst, src }| emit_move(dst, src))
+}
+
+pub(crate) fn parse_builtin_store_world_ssa(
+    source: &str,
+) -> Result<StoreWorldSsaProgram, SharedRaError> {
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    parse_store_world_ssa(source, &reg).map_err(|e| SharedRaError::ParseFailed {
+        detail: format!("{}: {}", e.code, e.message),
+    })
 }
 
 /// Emitted byte offsets of one structured loop (for `locations/v2` construction).

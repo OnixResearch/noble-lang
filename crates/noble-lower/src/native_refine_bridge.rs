@@ -1151,23 +1151,17 @@ fn decode_hex_32(hex: &str) -> Result<[u8; 32], String> {
             hex.len()
         ));
     }
+    if !hex.is_ascii() {
+        return Err("non-ASCII byte in hex BLAKE3 digest".to_string());
+    }
     let mut out = [0u8; 32];
-    let raw = hex.as_bytes();
-    for i in 0..32 {
-        let hi = hex_nibble(raw[2 * i])?;
-        let lo = hex_nibble(raw[2 * i + 1])?;
-        out[i] = (hi << 4) | lo;
+    for (slot, chunk) in out.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+        let pair = std::str::from_utf8(chunk)
+            .map_err(|_| "invalid UTF-8 in hex BLAKE3 digest".to_string())?;
+        *slot =
+            u8::from_str_radix(pair, 16).map_err(|_| format!("invalid hex byte pair `{pair}`"))?;
     }
     Ok(out)
-}
-
-fn hex_nibble(b: u8) -> Result<u8, String> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(format!("invalid hex byte 0x{b:02x}")),
-    }
 }
 
 fn branch_target_offset(next_pc: usize, inst: &SuperoptTypedInst) -> Option<usize> {
@@ -1471,10 +1465,7 @@ impl CfgWitnessPhysReg {
     ];
 
     pub const fn is_callee_saved(self) -> bool {
-        matches!(
-            self,
-            Self::Rbx | Self::R12 | Self::R13 | Self::R14 | Self::R15
-        )
+        matches!(self.tag_u8(), 3 | 10..=13)
     }
 
     pub const fn tag_u8(self) -> u8 {
@@ -1497,22 +1488,11 @@ impl CfgWitnessPhysReg {
     }
 
     pub const fn name(self) -> &'static str {
-        match self {
-            Self::Rax => "rax",
-            Self::Rcx => "rcx",
-            Self::Rdx => "rdx",
-            Self::Rbx => "rbx",
-            Self::Rsi => "rsi",
-            Self::Rdi => "rdi",
-            Self::R8 => "r8",
-            Self::R9 => "r9",
-            Self::R10 => "r10",
-            Self::R11 => "r11",
-            Self::R12 => "r12",
-            Self::R13 => "r13",
-            Self::R14 => "r14",
-            Self::R15 => "r15",
-        }
+        const NAMES: [&str; 14] = [
+            "rax", "rcx", "rdx", "rbx", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
+            "r14", "r15",
+        ];
+        NAMES[self.tag_u8() as usize]
     }
 }
 
@@ -1831,11 +1811,14 @@ pub fn compute_cfg_regalloc_witness_blake3(
                 CfgWitnessTgtOp::MovImm { dst, imm } => {
                     hash_tags_bytes(&mut hasher, &[21, dst.tag_u8()], &imm.to_le_bytes())
                 }
-                CfgWitnessTgtOp::Spill { slot, src } => {
-                    hash_tags_u32s(&mut hasher, &[22, src.tag_u8()], &[*slot])
-                }
-                CfgWitnessTgtOp::Reload { dst, slot } => {
-                    hash_tags_u32s(&mut hasher, &[23, dst.tag_u8()], &[*slot])
+                CfgWitnessTgtOp::Spill { slot, src }
+                | CfgWitnessTgtOp::Reload { dst: src, slot } => {
+                    let tag = if matches!(op, CfgWitnessTgtOp::Spill { .. }) {
+                        22
+                    } else {
+                        23
+                    };
+                    hash_tags_u32s(&mut hasher, &[tag, src.tag_u8()], &[*slot])
                 }
                 CfgWitnessTgtOp::BinOp {
                     bin_op,

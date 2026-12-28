@@ -307,17 +307,18 @@ enum Alu32Op {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 enum CmpOp {
-    Eq,
-    Ne,
-    Ult,
-    Ule,
-    Ugt,
-    Uge,
-    Slt,
-    Sle,
-    Sgt,
-    Sge,
+    Eq = 0,
+    Ne = 1,
+    Ult = 2,
+    Ule = 3,
+    Ugt = 4,
+    Uge = 5,
+    Slt = 6,
+    Sle = 7,
+    Sgt = 8,
+    Sge = 9,
 }
 
 impl CmpOp {
@@ -340,33 +341,28 @@ impl CmpOp {
         }
     }
 
-    fn invert(self) -> Self {
-        match self {
-            Self::Eq => Self::Ne,
-            Self::Ne => Self::Eq,
-            Self::Ult => Self::Uge,
-            Self::Ule => Self::Ugt,
-            Self::Ugt => Self::Ule,
-            Self::Uge => Self::Ult,
-            Self::Slt => Self::Sge,
-            Self::Sle => Self::Sgt,
-            Self::Sgt => Self::Sle,
-            Self::Sge => Self::Slt,
-        }
+    const fn transforms(self) -> (Self, Self) {
+        const TABLE: [(CmpOp, CmpOp); 10] = [
+            (CmpOp::Ne, CmpOp::Eq),
+            (CmpOp::Eq, CmpOp::Ne),
+            (CmpOp::Uge, CmpOp::Ugt),
+            (CmpOp::Ugt, CmpOp::Uge),
+            (CmpOp::Ule, CmpOp::Ult),
+            (CmpOp::Ult, CmpOp::Ule),
+            (CmpOp::Sge, CmpOp::Sgt),
+            (CmpOp::Sgt, CmpOp::Sge),
+            (CmpOp::Sle, CmpOp::Slt),
+            (CmpOp::Slt, CmpOp::Sle),
+        ];
+        TABLE[self as usize]
     }
 
-    fn flip_operands(self) -> Self {
-        match self {
-            Self::Eq | Self::Ne => self,
-            Self::Ult => Self::Ugt,
-            Self::Ule => Self::Uge,
-            Self::Ugt => Self::Ult,
-            Self::Uge => Self::Ule,
-            Self::Slt => Self::Sgt,
-            Self::Sle => Self::Sge,
-            Self::Sgt => Self::Slt,
-            Self::Sge => Self::Sle,
-        }
+    const fn invert(self) -> Self {
+        self.transforms().0
+    }
+
+    const fn flip_operands(self) -> Self {
+        self.transforms().1
     }
 
     fn jcc_code(self) -> Jcc {
@@ -690,12 +686,46 @@ fn stmts_any_outside_inner_loop(stmts: &[FastStmt], pred: fn(&FastStmt) -> bool)
     false
 }
 
+fn stmts_have_control_kind(stmts: &[FastStmt], want_break: bool) -> bool {
+    let pred: fn(&FastStmt) -> bool = if want_break {
+        |s| matches!(s, FastStmt::BreakIf { .. })
+    } else {
+        |s| matches!(s, FastStmt::ForLoop { .. })
+    };
+    stmts_any_outside_inner_loop(stmts, pred)
+}
+
 fn has_top_level_break(stmts: &[FastStmt]) -> bool {
-    stmts_any_outside_inner_loop(stmts, |s| matches!(s, FastStmt::BreakIf { .. }))
+    stmts_have_control_kind(stmts, true)
 }
 
 fn has_any_loop(stmts: &[FastStmt]) -> bool {
-    stmts_any_outside_inner_loop(stmts, |s| matches!(s, FastStmt::ForLoop { .. }))
+    stmts_have_control_kind(stmts, false)
+}
+
+fn bump_slot_counts(counts: &mut BTreeMap<usize, usize>, slots: &[usize]) {
+    for &s in slots {
+        *counts.entry(s).or_insert(0) += 1;
+    }
+}
+
+fn bump_slot_ver(ver: &mut BTreeMap<usize, usize>, slot: usize) -> usize {
+    let e = ver.entry(slot).or_insert(0);
+    *e = e.saturating_add(1);
+    *e
+}
+
+fn map_if_nz_branches(
+    cond: CondExpr,
+    then_body: Vec<FastStmt>,
+    else_body: Vec<FastStmt>,
+    mut map_branch: impl FnMut(Vec<FastStmt>) -> Vec<FastStmt>,
+) -> FastStmt {
+    FastStmt::IfNz {
+        cond,
+        then_body: map_branch(then_body),
+        else_body: map_branch(else_body),
+    }
 }
 
 fn collect_modified_slots(stmts: &[FastStmt], out: &mut BTreeSet<usize>) {
@@ -1273,10 +1303,7 @@ fn propagate_and_fold(stmts: Vec<FastStmt>, env: &mut PropEnv, ctx: &mut OptCtx)
                 out.push(FastStmt::SetConst { dst, imm });
             }
             FastStmt::Copy { dst, src } => {
-                let r = env.resolve_copy(src);
-                if r != src {
-                    ctx.stats.copies_propagated = ctx.stats.copies_propagated.saturating_add(1);
-                }
+                let r = resolve_copy_counted(env, src, ctx);
                 if let Some(&imm) = env.consts.get(&r) {
                     if fits_i32(imm).is_some() || imm <= 0xffff_ffff {
                         env.set_const(dst, imm);
@@ -1285,10 +1312,7 @@ fn propagate_and_fold(stmts: Vec<FastStmt>, env: &mut PropEnv, ctx: &mut OptCtx)
                         continue;
                     }
                 }
-                if dst != r {
-                    env.set_copy(dst, r);
-                    out.push(FastStmt::Copy { dst, src: r });
-                }
+                push_copy_if_diff(dst, r, env, &mut out);
             }
             FastStmt::BitNot { dst, src } => {
                 let r = env.resolve_copy(src);
@@ -1333,11 +1357,7 @@ fn propagate_and_fold(stmts: Vec<FastStmt>, env: &mut PropEnv, ctx: &mut OptCtx)
                     ctx.stats.constants_folded = ctx.stats.constants_folded.saturating_add(1);
                 } else {
                     env.invalidate(dst);
-                    out.push(if is_32 {
-                        FastStmt::Ror32 { dst, src: r, imm }
-                    } else {
-                        FastStmt::Ror64 { dst, src: r, imm }
-                    });
+                    out.push(make_ror_stmt(is_32, dst, r, imm));
                 }
             }
             FastStmt::Alu32 { op, dst, lhs, rhs } => {
@@ -1474,10 +1494,7 @@ fn propagate_and_fold(stmts: Vec<FastStmt>, env: &mut PropEnv, ctx: &mut OptCtx)
                             continue;
                         }
                         ScalarBinOp::Band | ScalarBinOp::Bor => {
-                            if dst != a {
-                                env.set_copy(dst, a);
-                                out.push(FastStmt::Copy { dst, src: a });
-                            }
+                            push_copy_if_diff(dst, a, env, &mut out);
                             continue;
                         }
                         _ => {}
@@ -1525,10 +1542,7 @@ fn propagate_and_fold(stmts: Vec<FastStmt>, env: &mut PropEnv, ctx: &mut OptCtx)
                 });
             }
             FastStmt::BinOpImm { op, dst, lhs, imm } => {
-                let a = env.resolve_copy(lhs);
-                if a != lhs {
-                    ctx.stats.copies_propagated = ctx.stats.copies_propagated.saturating_add(1);
-                }
+                let a = resolve_copy_counted(env, lhs, ctx);
                 if let Some(&va) = env.consts.get(&a) {
                     let res = op.eval(va, imm);
                     env.set_const(dst, res);
@@ -1757,6 +1771,21 @@ fn simplify_binop_imm(
     }
 }
 
+fn resolve_copy_counted(env: &PropEnv, slot: usize, ctx: &mut OptCtx) -> usize {
+    let resolved = env.resolve_copy(slot);
+    if resolved != slot {
+        ctx.stats.copies_propagated = ctx.stats.copies_propagated.saturating_add(1);
+    }
+    resolved
+}
+
+fn push_copy_if_diff(dst: usize, src: usize, env: &mut PropEnv, out: &mut Vec<FastStmt>) {
+    if dst != src {
+        env.set_copy(dst, src);
+        out.push(FastStmt::Copy { dst, src });
+    }
+}
+
 /// Count how many times each slot is read in a straight-line slice (conservatively counting
 /// nested control flow uses as >= 2 so we never fold across control-flow boundaries unsafely).
 fn count_local_uses(stmts: &[FastStmt]) -> BTreeMap<usize, usize> {
@@ -1765,9 +1794,7 @@ fn count_local_uses(stmts: &[FastStmt]) -> BTreeMap<usize, usize> {
     for s in stmts {
         tmp.clear();
         collect_stmt_uses(s, &mut tmp);
-        for u in &tmp {
-            *counts.entry(*u).or_insert(0) += 1;
-        }
+        bump_slot_counts(&mut counts, &tmp);
         match s {
             FastStmt::IfNz {
                 then_body,
@@ -1963,11 +1990,7 @@ fn recognize_idioms(
     let mut defs: BTreeMap<usize, DefInfo> = BTreeMap::new();
     let mut def_ver: BTreeMap<usize, usize> = BTreeMap::new();
     let mut op_ver: BTreeMap<usize, (usize, usize)> = BTreeMap::new(); // slot -> (lhs_ver, rhs_ver)
-    let bump_ver = |slot: usize, ver: &mut BTreeMap<usize, usize>| -> usize {
-        let e = ver.entry(slot).or_insert(0);
-        *e = e.saturating_add(1);
-        *e
-    };
+    let bump_ver = |slot: usize, ver: &mut BTreeMap<usize, usize>| bump_slot_ver(ver, slot);
     let get_ver = |slot: usize, ver: &BTreeMap<usize, usize>| -> usize {
         ver.get(&slot).copied().unwrap_or(0)
     };
@@ -2093,16 +2116,8 @@ fn recognize_idioms(
             FastStmt::SetConst { dst, imm } => {
                 defs.remove(&dst);
                 consts.insert(dst, imm);
-                if imm <= 0xffff_ffff {
-                    is_u32.insert(dst);
-                } else {
-                    is_u32.remove(&dst);
-                }
-                if imm <= 1 {
-                    is_bool.insert(dst);
-                } else {
-                    is_bool.remove(&dst);
-                }
+                set_flag(&mut is_u32, dst, imm <= 0xffff_ffff);
+                set_flag(&mut is_bool, dst, imm <= 1);
                 bump_ver(dst, &mut def_ver);
                 work.push(FastStmt::SetConst { dst, imm });
             }
@@ -2274,15 +2289,17 @@ fn recognize_idioms(
                                 if let Some((x_src, kr)) = rot {
                                     ctx.stats.ror32_fusions =
                                         ctx.stats.ror32_fusions.saturating_add(1);
-                                    defs.remove(&dst);
-                                    consts.remove(&dst);
-                                    is_u32.insert(dst);
-                                    bump_ver(dst, &mut def_ver);
-                                    work.push(FastStmt::Ror32 {
+                                    record_ror_fusion(
+                                        &mut defs,
+                                        &mut consts,
+                                        &mut is_u32,
+                                        &mut def_ver,
+                                        &mut work,
                                         dst,
-                                        src: x_src,
-                                        imm: kr,
-                                    });
+                                        x_src,
+                                        kr,
+                                        true,
+                                    );
                                     continue;
                                 }
                             }
@@ -2731,15 +2748,17 @@ fn recognize_idioms(
                     };
                     if let Some((x_src, kr)) = rot64 {
                         ctx.stats.ror64_fusions = ctx.stats.ror64_fusions.saturating_add(1);
-                        defs.remove(&dst);
-                        consts.remove(&dst);
-                        is_u32.remove(&dst);
-                        bump_ver(dst, &mut def_ver);
-                        work.push(FastStmt::Ror64 {
+                        record_ror_fusion(
+                            &mut defs,
+                            &mut consts,
+                            &mut is_u32,
+                            &mut def_ver,
+                            &mut work,
                             dst,
-                            src: x_src,
-                            imm: kr,
-                        });
+                            x_src,
+                            kr,
+                            false,
+                        );
                         continue;
                     }
                 }
@@ -2816,14 +2835,13 @@ fn recognize_idioms(
                 let rv = get_ver(rhs, &def_ver);
                 consts.remove(&dst);
                 match op {
-                    ScalarBinOp::Add => {
-                        defs.insert(dst, DefInfo::AddReg { lhs, rhs });
-                        op_ver.insert(dst, (lv, rv));
-                        is_u32.remove(&dst);
-                        is_bool.remove(&dst);
-                    }
-                    ScalarBinOp::Sub => {
-                        defs.insert(dst, DefInfo::SubReg { lhs, rhs });
+                    ScalarBinOp::Add | ScalarBinOp::Sub => {
+                        let def_info = if op == ScalarBinOp::Add {
+                            DefInfo::AddReg { lhs, rhs }
+                        } else {
+                            DefInfo::SubReg { lhs, rhs }
+                        };
+                        defs.insert(dst, def_info);
                         op_ver.insert(dst, (lv, rv));
                         is_u32.remove(&dst);
                         is_bool.remove(&dst);
@@ -2892,6 +2910,32 @@ fn recognize_idioms(
     work
 }
 
+fn make_ror_stmt(is_32: bool, dst: usize, src: usize, imm: u8) -> FastStmt {
+    if is_32 {
+        FastStmt::Ror32 { dst, src, imm }
+    } else {
+        FastStmt::Ror64 { dst, src, imm }
+    }
+}
+
+fn record_ror_fusion<T>(
+    defs: &mut BTreeMap<usize, T>,
+    consts: &mut BTreeMap<usize, u64>,
+    is_u32: &mut BTreeSet<usize>,
+    def_ver: &mut BTreeMap<usize, usize>,
+    work: &mut Vec<FastStmt>,
+    dst: usize,
+    src: usize,
+    imm: u8,
+    is_32: bool,
+) {
+    defs.remove(&dst);
+    consts.remove(&dst);
+    set_flag(is_u32, dst, is_32);
+    bump_slot_ver(def_ver, dst);
+    work.push(make_ror_stmt(is_32, dst, src, imm));
+}
+
 /// Pass 2.4: General Loop-Invariant Code Motion (LICM) + Associative Reassociation!
 ///
 /// Soundness invariants:
@@ -2929,11 +2973,9 @@ fn licm_pass(
                 then_body,
                 else_body,
             } => {
-                out.push(FastStmt::IfNz {
-                    cond,
-                    then_body: licm_pass(then_body, la, break_live, ctx),
-                    else_body: licm_pass(else_body, la, break_live, ctx),
-                });
+                out.push(map_if_nz_branches(cond, then_body, else_body, |b| {
+                    licm_pass(b, la, break_live, ctx)
+                }));
             }
             FastStmt::ForLoop {
                 count_slot,
@@ -3172,9 +3214,7 @@ fn count_writes_recursive(stmts: &[FastStmt], counts: &mut BTreeMap<usize, usize
     for s in stmts {
         defs.clear();
         collect_stmt_defs(s, &mut defs);
-        for d in &defs {
-            *counts.entry(*d).or_insert(0) += 1;
-        }
+        bump_slot_counts(counts, &defs);
         match s {
             FastStmt::IfNz {
                 then_body,
@@ -3353,8 +3393,7 @@ fn fuse_branches(
 
     let get_v = |s: usize, v: &BTreeMap<usize, usize>| v.get(&s).copied().unwrap_or(0);
     let bump_v = |s: usize, v: &mut BTreeMap<usize, usize>| {
-        let e = v.entry(s).or_insert(0);
-        *e = e.saturating_add(1);
+        let _ = bump_slot_ver(v, s);
     };
 
     let resolve_cond = |slot: usize,
@@ -3369,18 +3408,18 @@ fn fuse_branches(
                 if lv != get_v(lhs, ver) || rv != get_v(rhs, ver) {
                     return None;
                 }
-                // Check if `lhs` is constant 0 (e.g., `0 <= x` signed -> `SignNonNeg(x)`!)
-                if let Some(CondDef::Const(0)) = cdefs.get(&lhs) {
-                    match op {
-                        CmpOp::Sle => return Some(CondExpr::SignNonNeg(rhs)),
-                        CmpOp::Sgt => return Some(CondExpr::SignNeg(rhs)),
-                        _ => {}
-                    }
-                }
-                if let Some(CondDef::Const(0)) = cdefs.get(&rhs) {
-                    match op {
-                        CmpOp::Sge => return Some(CondExpr::SignNonNeg(lhs)),
-                        CmpOp::Slt => return Some(CondExpr::SignNeg(lhs)),
+                // Check if either side is constant 0 (`0 <= x` -> `x >= 0` -> `SignNonNeg(x)`)!
+                let zero_cmp = if matches!(cdefs.get(&lhs), Some(CondDef::Const(0))) {
+                    Some((rhs, op.flip_operands()))
+                } else if matches!(cdefs.get(&rhs), Some(CondDef::Const(0))) {
+                    Some((lhs, op))
+                } else {
+                    None
+                };
+                if let Some((var, eff_op)) = zero_cmp {
+                    match eff_op {
+                        CmpOp::Sge => return Some(CondExpr::SignNonNeg(var)),
+                        CmpOp::Slt => return Some(CondExpr::SignNeg(var)),
                         _ => {}
                     }
                 }
@@ -3757,11 +3796,9 @@ fn normalize_loops(
                 then_body,
                 else_body,
             } => {
-                out.push(FastStmt::IfNz {
-                    cond,
-                    then_body: normalize_loops(then_body, after_i, break_live, ctx),
-                    else_body: normalize_loops(else_body, after_i, break_live, ctx),
-                });
+                out.push(map_if_nz_branches(cond, then_body, else_body, |b| {
+                    normalize_loops(b, after_i, break_live, ctx)
+                }));
             }
             FastStmt::ForLoop {
                 count_slot,
@@ -4281,10 +4318,8 @@ fn recognize_swar_scan(
     let mut pre_mods = BTreeSet::new();
     collect_modified_slots(pre, &mut pre_mods);
     // Skipping 4 no-match iterations is sound iff nothing defined in `pre` is live at loop head or exit.
-    for &d in &pre_mods {
-        if loop_head_live.contains(&d) || after_loop_live.contains(&d) {
-            return None;
-        }
+    if any_slot_live(&pre_mods, loop_head_live, after_loop_live) {
+        return None;
     }
 
     let mut bounds_guard: Option<AutoVecGuard> = None;
@@ -4313,10 +4348,14 @@ fn recognize_swar_scan(
         }
         match &pre[idx] {
             FastStmt::BreakIf { cond } => {
-                if !cond_is_loop_invariant(cond, &pre_mods, p_slot, iter_slot, countdown_slot) {
-                    return None;
-                }
-                pre_breaks.push(*cond);
+                push_invariant_pre_break(
+                    cond,
+                    &pre_mods,
+                    p_slot,
+                    iter_slot,
+                    countdown_slot,
+                    &mut pre_breaks,
+                )?;
             }
             FastStmt::Load {
                 width: LoadWidth::U64,
@@ -4384,9 +4423,7 @@ fn recognize_swar_scan(
                 {
                     and_7f.insert(*dst, *rhs);
                 } else if let (Some(a), Some(b)) = (zero_mask.get(lhs), zero_mask.get(rhs)) {
-                    let mut comb = a.clone();
-                    comb.extend(b.iter().cloned());
-                    zero_mask.insert(*dst, comb);
+                    zero_mask.insert(*dst, concat_scan_streams(a, b));
                 } else {
                     return None;
                 }
@@ -4416,22 +4453,14 @@ fn recognize_swar_scan(
                 } else if add_7f.get(rhs) == Some(lhs) {
                     let st = xor_stream.get(lhs)?.clone();
                     or_hi.insert(*dst, vec![st]);
-                } else if let (Some(a), Some(b)) = (or_hi_lo7.get(lhs), or_hi_lo7.get(rhs)) {
-                    let mut comb = a.clone();
-                    comb.extend(b.iter().cloned());
-                    or_hi_lo7.insert(*dst, comb);
-                } else if let (Some(a), Some(b)) = (or_hi_lo7.get(lhs), or_hi.get(rhs)) {
-                    let mut comb = a.clone();
-                    comb.extend(b.iter().cloned());
-                    or_hi_lo7.insert(*dst, comb);
-                } else if let (Some(a), Some(b)) = (or_hi.get(lhs), or_hi_lo7.get(rhs)) {
-                    let mut comb = a.clone();
-                    comb.extend(b.iter().cloned());
-                    or_hi_lo7.insert(*dst, comb);
+                } else if let Some((a, b)) = or_hi_lo7
+                    .get(lhs)
+                    .zip(or_hi_lo7.get(rhs).or_else(|| or_hi.get(rhs)))
+                    .or_else(|| or_hi.get(lhs).zip(or_hi_lo7.get(rhs)))
+                {
+                    or_hi_lo7.insert(*dst, concat_scan_streams(a, b));
                 } else if let (Some(a), Some(b)) = (or_hi.get(lhs), or_hi.get(rhs)) {
-                    let mut comb = a.clone();
-                    comb.extend(b.iter().cloned());
-                    or_hi.insert(*dst, comb);
+                    or_hi.insert(*dst, concat_scan_streams(a, b));
                 } else if loop_facts.const_vals.get(rhs) == Some(&LO7) {
                     let st = or_hi.get(lhs).or_else(|| or_hi_lo7.get(lhs))?.clone();
                     or_hi_lo7.insert(*dst, st);
@@ -4459,6 +4488,49 @@ fn recognize_swar_scan(
     }
 
     let streams = zero_mask.get(&z_slot)?.clone();
+    finalize_byte_scan_plan(
+        p_slot,
+        8,
+        pre_breaks,
+        bounds_guard,
+        streams,
+        entry_pre,
+        fn_mods,
+    )
+}
+
+fn any_slot_live(slots: &BTreeSet<usize>, a: &BTreeSet<usize>, b: &BTreeSet<usize>) -> bool {
+    slots.iter().any(|d| a.contains(d) || b.contains(d))
+}
+
+fn concat_scan_streams(a: &[AutoVecScanStream], b: &[AutoVecScanStream]) -> Vec<AutoVecScanStream> {
+    let mut comb = Vec::with_capacity(a.len() + b.len());
+    comb.extend_from_slice(a);
+    comb.extend_from_slice(b);
+    comb
+}
+
+fn push_invariant_pre_break(
+    cond: &CondExpr,
+    forbidden: &BTreeSet<usize>,
+    cursor_slot: usize,
+    iter_slot: usize,
+    countdown_slot: Option<usize>,
+    pre_breaks: &mut Vec<CondExpr>,
+) -> Option<()> {
+    cond_is_loop_invariant(cond, forbidden, cursor_slot, iter_slot, countdown_slot)
+        .then(|| pre_breaks.push(*cond))
+}
+
+fn finalize_byte_scan_plan(
+    cursor_slot: usize,
+    stride: u8,
+    pre_breaks: Vec<CondExpr>,
+    mut bounds_guard: Option<AutoVecGuard>,
+    streams: Vec<AutoVecScanStream>,
+    entry_pre: &StoreWorldEntryPre,
+    fn_mods: &BTreeSet<usize>,
+) -> Option<AutoVecPlan> {
     if streams.is_empty() || streams.len() > 2 || streams.iter().any(|s| s.disp < 0) {
         return None;
     }
@@ -4468,8 +4540,8 @@ fn recognize_swar_scan(
     // Fail closed: refuse speculative 32B/64B AVX2 over-reads without a proven buffer-length guard!
     bounds_guard.as_ref()?;
     Some(AutoVecPlan::ByteScan {
-        cursor_slot: p_slot,
-        stride: 8,
+        cursor_slot,
+        stride,
         pre_breaks,
         bounds_guard,
         streams,
@@ -4679,16 +4751,14 @@ fn recognize_byte_scan(
                         matched_streams = Some(st);
                         matched_pred_slot = pslot;
                     } else {
-                        if !cond_is_loop_invariant(
+                        push_invariant_pre_break(
                             cond,
                             &nomatch_defs,
                             cursor_slot,
                             iter_slot,
                             countdown_slot,
-                        ) {
-                            return None;
-                        }
-                        pre_breaks.push(*cond);
+                            &mut pre_breaks,
+                        )?;
                     }
                 } else {
                     // Trailing break after match `IfNz`: either `break_if %match_pred` (false when no match)
@@ -4707,16 +4777,14 @@ fn recognize_byte_scan(
                             .is_some_and(|(st2, _)| Some(&st2) == matched_streams.as_ref()),
                     };
                     if !is_same_match_pred {
-                        if !cond_is_loop_invariant(
+                        push_invariant_pre_break(
                             cond,
                             &nomatch_defs,
                             cursor_slot,
                             iter_slot,
                             countdown_slot,
-                        ) {
-                            return None;
-                        }
-                        pre_breaks.push(*cond);
+                            &mut pre_breaks,
+                        )?;
                     }
                 }
             }
@@ -4725,27 +4793,19 @@ fn recognize_byte_scan(
         idx += 1;
     }
 
-    for &d in &nomatch_defs {
-        if loop_head_live.contains(&d) || after_loop_live.contains(&d) {
-            return None;
-        }
-    }
-    let streams = matched_streams?;
-    if streams.is_empty() || streams.len() > 2 || streams.iter().any(|s| s.disp < 0) {
+    if any_slot_live(&nomatch_defs, loop_head_live, after_loop_live) {
         return None;
     }
-    if bounds_guard.is_none() {
-        bounds_guard = synthesize_entry_pre_guard(&streams, entry_pre, fn_mods);
-    }
-    // Fail closed: refuse speculative 32B/64B AVX2 over-reads without a proven buffer-length guard!
-    bounds_guard.as_ref()?;
-    Some(AutoVecPlan::ByteScan {
+    let streams = matched_streams?;
+    finalize_byte_scan_plan(
         cursor_slot,
-        stride: 1,
+        1,
         pre_breaks,
         bounds_guard,
         streams,
-    })
+        entry_pre,
+        fn_mods,
+    )
 }
 
 fn analyze_autovec_loops(
@@ -5329,25 +5389,27 @@ impl InterferenceBuilder {
                     self.add_def_interference(*dst, la, Some(*src));
                     self.add_affinity(*dst, *src, w.saturating_mul(4));
                 }
-                FastStmt::BinOp { op, dst, lhs, rhs } => {
-                    self.add_def_interference(*dst, la, None);
-                    // Prefer reusing dying operand in 2-operand x86 ALU ops!
-                    self.add_dying_affinity(*dst, *lhs, la, w);
-                    if is_commutative(*op) {
-                        self.add_dying_affinity(*dst, *rhs, la, w);
-                    }
-                }
-                FastStmt::BinOpImm { dst, lhs, .. }
-                | FastStmt::BitNot { dst, src: lhs }
-                | FastStmt::Alu32Mem { dst, lhs, .. } => {
-                    self.add_def_interference(*dst, la, None);
-                    self.add_dying_affinity(*dst, *lhs, la, w);
-                }
-                FastStmt::Alu32 { op, dst, lhs, rhs } => {
-                    self.add_def_interference(*dst, la, None);
-                    self.add_dying_affinity(*dst, *lhs, la, w);
-                    if !matches!(op, Alu32Op::Sub) {
-                        self.add_dying_affinity(*dst, *rhs, la, w);
+                FastStmt::BinOp { .. }
+                | FastStmt::BinOpImm { .. }
+                | FastStmt::BitNot { .. }
+                | FastStmt::Alu32Mem { .. }
+                | FastStmt::Alu32 { .. } => {
+                    let (dst, lhs, rhs_opt) = match *s {
+                        FastStmt::BinOp { op, dst, lhs, rhs } => {
+                            (dst, lhs, is_commutative(op).then_some(rhs))
+                        }
+                        FastStmt::Alu32 { op, dst, lhs, rhs } => {
+                            (dst, lhs, (!matches!(op, Alu32Op::Sub)).then_some(rhs))
+                        }
+                        FastStmt::BinOpImm { dst, lhs, .. }
+                        | FastStmt::BitNot { dst, src: lhs }
+                        | FastStmt::Alu32Mem { dst, lhs, .. } => (dst, lhs, None),
+                        _ => unreachable!(),
+                    };
+                    self.add_def_interference(dst, la, None);
+                    self.add_dying_affinity(dst, lhs, la, w);
+                    if let Some(rhs) = rhs_opt {
+                        self.add_dying_affinity(dst, rhs, la, w);
                     }
                 }
                 FastStmt::AddCarry {
@@ -5614,7 +5676,7 @@ fn collect_belady_backup_slots(
                 let run_in = compute_live_in(run, run_out, break_live);
                 let mut insert_reg_homes = |slots: &[usize]| {
                     for &s in slots {
-                        if matches!(homes.get(&s), Some(Home::Reg(_))) {
+                        if is_reg_home(homes, s) {
                             out.insert(s);
                         }
                     }
@@ -5630,6 +5692,10 @@ fn collect_belady_backup_slots(
             }
         }
     }
+}
+
+fn is_reg_home(homes: &BTreeMap<usize, Home>, slot: usize) -> bool {
+    matches!(homes.get(&slot), Some(Home::Reg(_)))
 }
 
 fn build_regalloc_plan(
@@ -5761,7 +5827,7 @@ fn build_regalloc_plan(
             &mut reg_slots_needing_backup,
         );
         for slot in reg_slots_needing_backup {
-            if matches!(homes.get(&slot), Some(Home::Reg(_))) {
+            if is_reg_home(&homes, slot) {
                 belady_spill_slots.insert(slot, next_stack_off);
                 next_stack_off = next_stack_off.saturating_add(8);
             }
@@ -5850,7 +5916,7 @@ enum AsmItem {
     Align16,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct PeepX86InsnRec {
     opcode: u16,
     width: u8,
@@ -5864,13 +5930,25 @@ struct PeepX86InsnRec {
 
 impl PeepX86InsnRec {
     const fn simple(opcode: u16, width: u8, dst: u8, src1: u8, imm: u64) -> Self {
+        Self::with_mem(opcode, width, dst, src1, 0, 0, imm)
+    }
+
+    const fn with_mem(
+        opcode: u16,
+        width: u8,
+        dst: u8,
+        src1: u8,
+        src2: u8,
+        scale: u8,
+        imm: u64,
+    ) -> Self {
         Self {
             opcode,
             width,
             dst,
             src1,
-            src2: 0,
-            scale: 0,
+            src2,
+            scale,
             pad: 0,
             imm,
         }
@@ -6144,11 +6222,7 @@ impl X64Asm {
     }
 
     fn alu_r32_r32(&mut self, opcode: u8, dst: Reg, src: Reg) {
-        let mut b = Vec::with_capacity(3);
-        Self::push_rex_if_needed(&mut b, false, src.hi(), false, dst.hi(), false);
-        b.push(opcode);
-        b.push(0xC0 | (src.low3() << 3) | dst.low3());
-        self.emit(b);
+        self.emit_r32_r32_op(&[opcode], src, dst);
     }
 
     /// `op dst32, dword ptr [mem]` (opcode: 0x03 add, 0x2B sub, 0x23 and, 0x0B or, 0x33 xor)
@@ -6627,16 +6701,6 @@ impl X64Asm {
         );
     }
 
-    /// BMI2 `shlx dst64, src64, cnt64` (`VEX.LZ.66.0F38.W1 F7 /r`, reg=dst, vvvv=cnt, rm=src).
-    fn shlx_r64(&mut self, dst: Reg, src: Reg, cnt: Reg) {
-        self.vex_bmi2_shift_r64(0b01, dst, src, cnt);
-    }
-
-    /// BMI2 `shrx dst64, src64, cnt64` (`VEX.LZ.F2.0F38.W1 F7 /r`, reg=dst, vvvv=cnt, rm=src).
-    fn shrx_r64(&mut self, dst: Reg, src: Reg, cnt: Reg) {
-        self.vex_bmi2_shift_r64(0b11, dst, src, cnt);
-    }
-
     // ------------------------------------------------------------------------
     // AVX2 256-bit VEX + Helper Encodings (used by structural auto-vectorization)
     // ------------------------------------------------------------------------
@@ -6663,29 +6727,21 @@ impl X64Asm {
         self.emit(vec![0xC5, 0xF8, 0x77]);
     }
 
-    /// `vmovq xmm, r64` (`VEX.128.66.0F.W1 6E /r`).
-    fn vmovq_xmm_r64(&mut self, xmm: u8, gpr: Reg) {
-        self.vex_rrr(0b00001, true, false, 0b01, 0, 0x6E, xmm, gpr.enc(), None);
+    /// `vmovq xmm, r64` (`to_gpr = false`) or `vmovq r64, xmm` (`to_gpr = true`).
+    fn vmovq_xmm_gpr(&mut self, to_gpr: bool, xmm: u8, gpr: Reg) {
+        let opc = if to_gpr { 0x7E } else { 0x6E };
+        self.vex_rrr(0b00001, true, false, 0b01, 0, opc, xmm, gpr.enc(), None);
     }
 
-    /// `vmovq r64, xmm` (`VEX.128.66.0F.W1 7E /r`).
-    fn vmovq_r64_xmm(&mut self, gpr: Reg, xmm: u8) {
-        self.vex_rrr(0b00001, true, false, 0b01, 0, 0x7E, xmm, gpr.enc(), None);
-    }
-
-    /// `vmovq xmm, m64` (`VEX.128.F3.0F.WIG 7E /r`).
-    fn vmovq_xmm_mem(&mut self, xmm: u8, mem: MemAddr) {
-        self.vex_0f_mem(false, 0b10, 0x7E, xmm, mem);
+    /// `vmovq xmm, m64` (`is_ymm = false`) or `vmovdqu ymm, m256` (`is_ymm = true`).
+    fn vex_load_mem(&mut self, is_ymm: bool, dst: u8, mem: MemAddr) {
+        let opc = if is_ymm { 0x6F } else { 0x7E };
+        self.vex_0f_mem(is_ymm, 0b10, opc, dst, mem);
     }
 
     /// `vpbroadcastb ymm_dst, xmm_src` (`VEX.256.66.0F38.W0 78 /r`).
     fn vpbroadcastb_ymm_xmm(&mut self, dst: u8, src: u8) {
         self.vex_rrr(0b00010, false, true, 0b01, 0, 0x78, dst, src, None);
-    }
-
-    /// `vmovdqu ymm_dst, m256` (`VEX.256.F3.0F.WIG 6F /r`).
-    fn vmovdqu_ymm_mem(&mut self, dst: u8, mem: MemAddr) {
-        self.vex_0f_mem(true, 0b10, 0x6F, dst, mem);
     }
 
     fn vex_alu_rrr(&mut self, op: Avx2RrrOp, is_ymm: bool, dst: u8, src1: u8, src2: u8) {
@@ -6827,6 +6883,9 @@ impl X64Asm {
         let mut is_short = vec![true; self.items.len()];
         let mut label_off = vec![0usize; self.next_label];
 
+        const fn align16_advance(pc: usize) -> usize {
+            pc.saturating_add((16 - (pc & 15)) & 15)
+        }
         for _ in 0..32 {
             let mut pc = 0usize;
             for (idx, item) in self.items.iter().enumerate() {
@@ -6835,10 +6894,7 @@ impl X64Asm {
                     AsmItem::Label(l) => label_off[*l] = pc,
                     AsmItem::Jmp(_) => pc = pc.saturating_add(if is_short[idx] { 2 } else { 5 }),
                     AsmItem::Jcc(_, _) => pc = pc.saturating_add(if is_short[idx] { 2 } else { 6 }),
-                    AsmItem::Align16 => {
-                        let pad = (16 - (pc & 15)) & 15;
-                        pc = pc.saturating_add(pad);
-                    }
+                    AsmItem::Align16 => pc = align16_advance(pc),
                 }
             }
 
@@ -6848,10 +6904,7 @@ impl X64Asm {
                 match item {
                     AsmItem::Bytes(b) => pc = pc.saturating_add(b.len()),
                     AsmItem::Label(_) => {}
-                    AsmItem::Align16 => {
-                        let pad = (16 - (pc & 15)) & 15;
-                        pc = pc.saturating_add(pad);
-                    }
+                    AsmItem::Align16 => pc = align16_advance(pc),
                     AsmItem::Jmp(target) | AsmItem::Jcc(_, target) => {
                         let long_len = if matches!(item, AsmItem::Jmp(_)) {
                             5
@@ -7133,9 +7186,7 @@ impl BeladyCache {
                     Some(s) => s == dst || !live_after.contains(&s),
                 };
                 if usable {
-                    if let Some(old_r) = self.slot_reg.remove(&dst) {
-                        self.reg_slot[old_r.enc() as usize] = None;
-                    }
+                    self.detach_slot(dst);
                     if let Some(old_s) = self.reg_slot[pr.enc() as usize].take() {
                         self.slot_reg.remove(&old_s);
                         self.dirty.remove(&old_s);
@@ -7148,15 +7199,19 @@ impl BeladyCache {
             }
         }
         // Otherwise pick a victim (preferring dst's canonical home reg if free/dead)
-        if let Some(old_r) = self.slot_reg.remove(&dst) {
-            self.reg_slot[old_r.enc() as usize] = None;
-        }
+        self.detach_slot(dst);
         let r = self.pick_victim(pinned, next_use, live_after, plan.alloc_pool());
         self.evict_reg(r, plan, asm, stats, live_after)?;
         self.slot_reg.insert(dst, r);
         self.reg_slot[r.enc() as usize] = Some(dst);
         self.dirty.insert(dst);
         Ok(r)
+    }
+
+    fn detach_slot(&mut self, slot: usize) {
+        if let Some(old_r) = self.slot_reg.remove(&slot) {
+            self.reg_slot[old_r.enc() as usize] = None;
+        }
     }
 
     /// Synchronize all `live_out` slots back to their canonical `Home::Reg` / `Home::Stack`!
@@ -7266,11 +7321,7 @@ impl<'a> Codegen<'a> {
             }
             CondExpr::CmpImm { op, lhs, imm } => {
                 let r = get_r(lhs, &[], &mut cache_opt, &mut self.asm, self.stats)?;
-                if imm == 0 && matches!(op, CmpOp::Eq | CmpOp::Ne) {
-                    self.asm.test_r64_r64(r, r);
-                } else {
-                    self.asm.alu_r64_imm(7, r, imm);
-                }
+                self.emit_cmp_r64_imm32(r, imm, matches!(op, CmpOp::Eq | CmpOp::Ne));
                 let cc = if jump_if_true {
                     op.jcc_code()
                 } else {
@@ -7427,9 +7478,7 @@ impl<'a> Codegen<'a> {
                                 .chain(used_in_loop.iter())
                                 .chain(mods_in_loop.iter())
                             {
-                                if let Some(Home::Reg(r)) = self.plan.homes.get(&s).copied() {
-                                    busy_regs[r.enc() as usize] = true;
-                                }
+                                self.mark_home_reg(s, &mut busy_regs);
                             }
                             let free_regs: Vec<Reg> = self
                                 .plan
@@ -7632,10 +7681,48 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    fn mark_home_reg(&self, slot: usize, flags: &mut [bool; 16]) {
+        if let Some(Home::Reg(r)) = self.plan.homes.get(&slot).copied() {
+            flags[r.enc() as usize] = true;
+        }
+    }
+
+    fn emit_cmp_r64_imm32(&mut self, reg: Reg, imm: i32, is_eq_ne: bool) {
+        if imm == 0 && is_eq_ne {
+            self.asm.test_r64_r64(reg, reg);
+        } else {
+            self.asm.alu_r64_imm(7, reg, imm);
+        }
+    }
+
+    fn resolve_cursor_reg(cursor_home: Option<Home>, borrowed: &[Reg], fallback_idx: usize) -> Reg {
+        match cursor_home {
+            Some(Home::Reg(r)) => r,
+            _ => borrowed[fallback_idx],
+        }
+    }
+
+    fn sync_cursor_stack(&mut self, cursor_home: Option<Home>, r_p: Reg, is_store: bool) {
+        if let Some(Home::Stack(off)) = cursor_home {
+            if is_store {
+                self.asm.store_stack(off, r_p);
+            } else {
+                self.asm.load_stack(r_p, off);
+            }
+        }
+    }
+
+    fn transfer_borrowed_xmm(&mut self, borrowed: &[Reg], xmm_base: u8, restore: bool) {
+        for (i, &reg) in borrowed.iter().enumerate() {
+            self.asm.vmovq_xmm_gpr(restore, xmm_base + i as u8, reg);
+        }
+    }
+
     fn load_home_to_xmm(&mut self, xmm: u8, slot: usize) {
         match self.plan.homes.get(&slot).copied() {
-            Some(Home::Reg(r)) => self.asm.vmovq_xmm_r64(xmm, r),
-            Some(Home::Stack(off)) => self.asm.vmovq_xmm_mem(
+            Some(Home::Reg(r)) => self.asm.vmovq_xmm_gpr(false, xmm, r),
+            Some(Home::Stack(off)) => self.asm.vex_load_mem(
+                false,
                 xmm,
                 MemAddr::BaseDisp {
                     base: Reg::Rsp,
@@ -7644,7 +7731,7 @@ impl<'a> Codegen<'a> {
             ),
             None => {
                 self.asm.mov_r64_imm64(SCRATCH, 0);
-                self.asm.vmovq_xmm_r64(xmm, SCRATCH);
+                self.asm.vmovq_xmm_gpr(false, xmm, SCRATCH);
             }
         }
     }
@@ -7662,9 +7749,7 @@ impl<'a> Codegen<'a> {
         ];
         let mut excl = [false; 16];
         for &s in exclude_slots {
-            if let Some(Home::Reg(r)) = self.plan.homes.get(&s).copied() {
-                excl[r.enc() as usize] = true;
-            }
+            self.mark_home_reg(s, &mut excl);
         }
         CALLER_POOL
             .iter()
@@ -7753,10 +7838,7 @@ impl<'a> Codegen<'a> {
         } else {
             None
         };
-        let r_p = match cursor_home {
-            Some(Home::Reg(r)) => r,
-            _ => borrowed[next_b],
-        };
+        let r_p = Self::resolve_cursor_reg(cursor_home, &borrowed, next_b);
 
         // Read Phase: stash all read-only inputs into xmm0..xmm10 BEFORE saving/overwriting borrowed GPRs!
         self.emit_broadcast_scan_target(0, &streams[0].target);
@@ -7778,9 +7860,7 @@ impl<'a> Codegen<'a> {
         }
 
         // Save Phase: save borrowed GPRs into xmm11..xmm15
-        for (i, &reg) in borrowed.iter().enumerate() {
-            self.asm.vmovq_xmm_r64(11 + i as u8, reg);
-        }
+        self.transfer_borrowed_xmm(&borrowed, 11, false);
 
         let avx_restore = self.asm.new_label();
         let avx_loop64 = self.asm.new_label();
@@ -7789,13 +7869,11 @@ impl<'a> Codegen<'a> {
         let avx_hit32 = self.asm.new_label();
         let avx_update = self.asm.new_label();
 
-        if let Some(Home::Stack(off)) = cursor_home {
-            self.asm.load_stack(r_p, off);
-        }
+        self.sync_cursor_stack(cursor_home, r_p, false);
         self.asm.mov_r64_r64(r_p_start, r_p);
 
         // Compute `k_iter` into `r_chunks`
-        self.asm.vmovq_r64_xmm(r_chunks, 10);
+        self.asm.vmovq_xmm_gpr(true, 10, r_chunks);
         if countdown_slot.is_none() {
             if iter_slot == cursor_slot {
                 self.asm.sub_r64_r64(r_chunks, r_p);
@@ -7808,9 +7886,9 @@ impl<'a> Codegen<'a> {
 
         // Apply bounds guard, subtracting both `guard_add` and `max_disp` so every 32B/64B
         // vector load `[base + p + disp .. base + p + disp + 32)` stays strictly `< len`!
-        self.asm.vmovq_r64_xmm(SCRATCH, 8); // len
+        self.asm.vmovq_xmm_gpr(true, 8, SCRATCH); // len
         if g.add_slot.is_some() {
-            self.asm.vmovq_r64_xmm(r_b1, 9);
+            self.asm.vmovq_xmm_gpr(true, 9, r_b1);
             if guard_tail_imm != 0 {
                 if let Ok(imm32) = i32::try_from(guard_tail_imm) {
                     self.asm.add_r64_imm(r_b1, imm32);
@@ -7819,7 +7897,7 @@ impl<'a> Codegen<'a> {
                     self.asm.mov_r64_imm64(SCRATCH, guard_tail_imm);
                     self.asm.add_r64_r64(r_b1, SCRATCH);
                     self.asm.jcc(Jcc::B, avx_restore);
-                    self.asm.vmovq_r64_xmm(SCRATCH, 8); // reload len
+                    self.asm.vmovq_xmm_gpr(true, 8, SCRATCH); // reload len
                 }
             }
         } else {
@@ -7842,9 +7920,9 @@ impl<'a> Codegen<'a> {
         self.asm.jcc(Jcc::E, avx_restore);
 
         // Load stream base pointers
-        self.asm.vmovq_r64_xmm(r_b1, 6);
+        self.asm.vmovq_xmm_gpr(true, 6, r_b1);
         if let Some(rb2) = r_b2 {
-            self.asm.vmovq_r64_xmm(rb2, 7);
+            self.asm.vmovq_xmm_gpr(true, 7, rb2);
         }
         let d0 = streams[0].disp;
         let d1 = if two_streams { streams[1].disp } else { 0 };
@@ -7854,7 +7932,8 @@ impl<'a> Codegen<'a> {
         self.asm.jcc(Jcc::B, avx_tail32);
         self.asm.align16();
         self.asm.bind(avx_loop64);
-        self.asm.vmovdqu_ymm_mem(
+        self.asm.vex_load_mem(
+            true,
             2,
             MemAddr::BaseIdxDisp {
                 base: r_b1,
@@ -7863,7 +7942,8 @@ impl<'a> Codegen<'a> {
                 disp: d0,
             },
         );
-        self.asm.vmovdqu_ymm_mem(
+        self.asm.vex_load_mem(
+            true,
             3,
             MemAddr::BaseIdxDisp {
                 base: r_b1,
@@ -7874,9 +7954,7 @@ impl<'a> Codegen<'a> {
         );
         self.asm.vex_alu_rrr(Avx2RrrOp::Pcmpeqb, true, 2, 2, 0);
         self.asm.vex_alu_rrr(Avx2RrrOp::Pcmpeqb, true, 3, 3, 0);
-        if let Some(rb2) = r_b2 {
-            self.emit_avx2_scan_second_stream_chunks(rb2, r_p, &[(4, 2, d1), (5, 3, d1 + 32)]);
-        }
+        self.emit_avx2_scan_second_stream_opt(r_b2, r_p, &[(4, 2, d1), (5, 3, d1 + 32)]);
         self.asm.vex_alu_rrr(Avx2RrrOp::Por, true, 4, 2, 3);
         self.asm.vpmovmskb_r32_ymm(SCRATCH, 4);
         self.asm.test_r32_r32(SCRATCH, SCRATCH);
@@ -7890,7 +7968,8 @@ impl<'a> Codegen<'a> {
         self.asm.bind(avx_tail32);
         self.asm.test_r64_r64(r_chunks, r_chunks);
         self.asm.jcc(Jcc::E, avx_update);
-        self.asm.vmovdqu_ymm_mem(
+        self.asm.vex_load_mem(
+            true,
             2,
             MemAddr::BaseIdxDisp {
                 base: r_b1,
@@ -7900,9 +7979,7 @@ impl<'a> Codegen<'a> {
             },
         );
         self.asm.vex_alu_rrr(Avx2RrrOp::Pcmpeqb, true, 2, 2, 0);
-        if let Some(rb2) = r_b2 {
-            self.emit_avx2_scan_second_stream_chunks(rb2, r_p, &[(4, 2, d1)]);
-        }
+        self.emit_avx2_scan_second_stream_opt(r_b2, r_p, &[(4, 2, d1)]);
         self.asm.vpmovmskb_r32_ymm(SCRATCH, 2);
         self.asm.test_r32_r32(SCRATCH, SCRATCH);
         self.asm.jcc(Jcc::Ne, avx_hit32);
@@ -7931,16 +8008,12 @@ impl<'a> Codegen<'a> {
         if stride == 8 {
             self.asm.shr_r64_imm(SCRATCH, 3);
         }
-        if let Some(Home::Stack(off)) = cursor_home {
-            self.asm.store_stack(off, r_p);
-        }
+        self.sync_cursor_stack(cursor_home, r_p, true);
         self.emit_autovec_advance_counters(countdown_slot, iter_slot, cursor_slot, r_chunks);
 
         // Restore borrowed GPRs + `vzeroupper`
         self.asm.bind(avx_restore);
-        for (i, &reg) in borrowed.iter().enumerate() {
-            self.asm.vmovq_r64_xmm(reg, 11 + i as u8);
-        }
+        self.transfer_borrowed_xmm(&borrowed, 11, true);
         self.asm.vzeroupper();
 
         // If AVX2 skipped all remaining iterations, jump directly to `exit_l`!
@@ -7988,27 +8061,20 @@ impl<'a> Codegen<'a> {
         }
         let r_base = borrowed[0];
         let r_chunks = borrowed[1];
-        let r_p = match cursor_home {
-            Some(Home::Reg(r)) => r,
-            _ => borrowed[2],
-        };
+        let r_p = Self::resolve_cursor_reg(cursor_home, &borrowed, 2);
 
         // Read Phase
         self.load_home_to_xmm(6, base);
         self.load_home_to_xmm(7, cnt_slot);
 
         // Save Phase
-        for (i, &reg) in borrowed.iter().enumerate() {
-            self.asm.vmovq_xmm_r64(12 + i as u8, reg);
-        }
+        self.transfer_borrowed_xmm(&borrowed, 12, false);
 
-        if let Some(Home::Stack(off)) = cursor_home {
-            self.asm.load_stack(r_p, off);
-        }
-        self.asm.vmovq_r64_xmm(r_base, 6);
-        self.asm.vmovq_r64_xmm(r_chunks, 7);
+        self.sync_cursor_stack(cursor_home, r_p, false);
+        self.asm.vmovq_xmm_gpr(true, 6, r_base);
+        self.asm.vmovq_xmm_gpr(true, 7, r_chunks);
         self.asm.shr_r64_imm(r_chunks, 5); // >= 1
-        self.asm.vmovq_xmm_r64(8, r_chunks); // save chunk count for counter update
+        self.asm.vmovq_xmm_gpr(false, 8, r_chunks); // save chunk count for counter update
 
         let add_op = if is_u32 {
             Avx2RrrOp::Paddd
@@ -8027,7 +8093,8 @@ impl<'a> Codegen<'a> {
         self.asm.jcc(Jcc::B, sum32);
         self.asm.align16();
         self.asm.bind(sum64);
-        self.asm.vmovdqu_ymm_mem(
+        self.asm.vex_load_mem(
+            true,
             3,
             MemAddr::BaseIdxDisp {
                 base: r_base,
@@ -8036,7 +8103,8 @@ impl<'a> Codegen<'a> {
                 disp,
             },
         );
-        self.asm.vmovdqu_ymm_mem(
+        self.asm.vex_load_mem(
+            true,
             4,
             MemAddr::BaseIdxDisp {
                 base: r_base,
@@ -8059,7 +8127,8 @@ impl<'a> Codegen<'a> {
         self.asm.bind(sum32);
         self.asm.test_r64_r64(r_chunks, r_chunks);
         self.asm.jcc(Jcc::E, sum_reduce);
-        self.asm.vmovdqu_ymm_mem(
+        self.asm.vex_load_mem(
+            true,
             3,
             MemAddr::BaseIdxDisp {
                 base: r_base,
@@ -8078,7 +8147,7 @@ impl<'a> Codegen<'a> {
         self.asm.vex_alu_rrr(add_op, false, 1, 1, 2);
         self.asm.vpsrldq_xmm(2, 1, 8);
         self.asm.vex_alu_rrr(add_op, false, 1, 1, 2);
-        self.asm.vmovq_r64_xmm(SCRATCH, 1);
+        self.asm.vmovq_xmm_gpr(true, 1, SCRATCH);
         if shift_imm > 0 {
             self.asm.shl_r64_imm(SCRATCH, shift_imm);
         }
@@ -8100,17 +8169,13 @@ impl<'a> Codegen<'a> {
             None => {}
         }
 
-        if let Some(Home::Stack(off)) = cursor_home {
-            self.asm.store_stack(off, r_p);
-        }
-        self.asm.vmovq_r64_xmm(SCRATCH, 8);
+        self.sync_cursor_stack(cursor_home, r_p, true);
+        self.asm.vmovq_xmm_gpr(true, 8, SCRATCH);
         self.asm.shl_r64_imm(SCRATCH, 5); // skipped_bytes
         self.emit_autovec_advance_counters(countdown_slot, iter_slot, cursor_slot, r_chunks);
 
         // Restore borrowed GPRs + `vzeroupper`
-        for (i, &reg) in borrowed.iter().enumerate() {
-            self.asm.vmovq_r64_xmm(reg, 12 + i as u8);
-        }
+        self.transfer_borrowed_xmm(&borrowed, 12, true);
         self.asm.vzeroupper();
 
         // If AVX2 consumed all iterations, jump directly to `exit_l`
@@ -8173,51 +8238,43 @@ impl<'a> Codegen<'a> {
         jcc: Jcc,
         target_label: usize,
     ) {
-        match (
-            self.plan.homes.get(&iter_slot).copied(),
-            self.plan.homes.get(&count_slot).copied(),
-        ) {
-            (Some(Home::Reg(ir)), Some(Home::Reg(cr))) => {
+        let Some(iter_home) = self.plan.homes.get(&iter_slot).copied() else {
+            return;
+        };
+        let Some(count_home) = self.plan.homes.get(&count_slot).copied() else {
+            return;
+        };
+        let iter_reg = match iter_home {
+            Home::Reg(ir) => {
                 if inc_iter {
                     self.asm.inc_r64(ir);
                 }
-                self.asm.cmp_r64_r64(ir, cr);
-                self.asm.jcc(jcc, target_label);
+                ir
             }
-            (Some(Home::Reg(ir)), Some(Home::Stack(coff))) => {
+            Home::Stack(ioff) => {
+                self.asm.load_stack(SCRATCH, ioff);
                 if inc_iter {
-                    self.asm.inc_r64(ir);
+                    self.asm.inc_r64(SCRATCH);
+                    self.asm.store_stack(ioff, SCRATCH);
                 }
+                SCRATCH
+            }
+        };
+        match count_home {
+            Home::Reg(cr) => self.asm.cmp_r64_r64(iter_reg, cr),
+            Home::Stack(coff) if iter_reg != SCRATCH => {
                 self.asm.load_stack(SCRATCH, coff);
-                self.asm.cmp_r64_r64(ir, SCRATCH);
-                self.asm.jcc(jcc, target_label);
+                self.asm.cmp_r64_r64(iter_reg, SCRATCH);
             }
-            (Some(Home::Stack(ioff)), Some(Home::Reg(cr))) => {
-                self.asm.load_stack(SCRATCH, ioff);
-                if inc_iter {
-                    self.asm.inc_r64(SCRATCH);
-                    self.asm.store_stack(ioff, SCRATCH);
-                }
-                self.asm.cmp_r64_r64(SCRATCH, cr);
-                self.asm.jcc(jcc, target_label);
-            }
-            (Some(Home::Stack(ioff)), Some(Home::Stack(coff))) => {
-                self.asm.load_stack(SCRATCH, ioff);
-                if inc_iter {
-                    self.asm.inc_r64(SCRATCH);
-                    self.asm.store_stack(ioff, SCRATCH);
-                }
-                self.asm.cmp_r64_mem(
-                    SCRATCH,
-                    MemAddr::BaseDisp {
-                        base: Reg::Rsp,
-                        disp: coff as i32,
-                    },
-                );
-                self.asm.jcc(jcc, target_label);
-            }
-            _ => {}
+            Home::Stack(coff) => self.asm.cmp_r64_mem(
+                SCRATCH,
+                MemAddr::BaseDisp {
+                    base: Reg::Rsp,
+                    disp: coff as i32,
+                },
+            ),
         }
+        self.asm.jcc(jcc, target_label);
     }
 
     fn emit_comm_r64_r64(&mut self, dst: Reg, lhs: Reg, rhs: Reg, op: fn(&mut X64Asm, Reg, Reg)) {
@@ -8236,20 +8293,24 @@ impl<'a> Codegen<'a> {
             AutoVecTarget::SlotByte(s) => self.load_home_to_xmm(ymm, s),
             AutoVecTarget::ConstByte(b) => {
                 self.asm.mov_r64_imm64(SCRATCH, u64::from(b));
-                self.asm.vmovq_xmm_r64(ymm, SCRATCH);
+                self.asm.vmovq_xmm_gpr(false, ymm, SCRATCH);
             }
         }
         self.asm.vpbroadcastb_ymm_xmm(ymm, ymm);
     }
 
-    fn emit_avx2_scan_second_stream_chunks(
+    fn emit_avx2_scan_second_stream_opt(
         &mut self,
-        base: Reg,
+        base_opt: Option<Reg>,
         idx: Reg,
         chunks: &[(u8, u8, i32)],
     ) {
+        let Some(base) = base_opt else {
+            return;
+        };
         for &(tmp_ymm, _, disp) in chunks {
-            self.asm.vmovdqu_ymm_mem(
+            self.asm.vex_load_mem(
+                true,
                 tmp_ymm,
                 MemAddr::BaseIdxDisp {
                     base,
@@ -8638,39 +8699,28 @@ impl<'a> Codegen<'a> {
                         let d = defs[0];
                         let reusable = |u: usize| u == d || !la.contains(&u);
                         // Prefer reusing `d`'s own register or a dying operand for 2-op ALU!
+                        let pick_bin_pref = |lhs: usize, rhs: usize, comm: bool| {
+                            if reusable(lhs) {
+                                Some(op_regs[&lhs])
+                            } else if comm && reusable(rhs) {
+                                Some(op_regs[&rhs])
+                            } else {
+                                None
+                            }
+                        };
                         let pref = match other {
                             FastStmt::BinOp { op, lhs, rhs, .. } => {
-                                if reusable(*lhs) {
-                                    Some(op_regs[lhs])
-                                } else if is_commutative(*op) && reusable(*rhs) {
-                                    Some(op_regs[rhs])
-                                } else {
-                                    None
-                                }
+                                pick_bin_pref(*lhs, *rhs, is_commutative(*op))
                             }
                             FastStmt::Alu32 { op, lhs, rhs, .. } => {
-                                if reusable(*lhs) {
-                                    Some(op_regs[lhs])
-                                } else if !matches!(op, Alu32Op::Sub) && reusable(*rhs) {
-                                    Some(op_regs[rhs])
-                                } else {
-                                    None
-                                }
+                                pick_bin_pref(*lhs, *rhs, !matches!(op, Alu32Op::Sub))
                             }
                             FastStmt::BinOpImm { lhs, .. } | FastStmt::BitNot { src: lhs, .. } => {
-                                if reusable(*lhs) {
-                                    Some(op_regs[lhs])
-                                } else {
-                                    None
-                                }
+                                reusable(*lhs).then(|| op_regs[lhs])
                             }
-                            FastStmt::Alu32Mem { lhs, base, .. } => {
-                                if reusable(*lhs) && op_regs[lhs] != op_regs[base] {
-                                    Some(op_regs[lhs])
-                                } else {
-                                    None
-                                }
-                            }
+                            FastStmt::Alu32Mem { lhs, base, .. } => (reusable(*lhs)
+                                && op_regs[lhs] != op_regs[base])
+                                .then(|| op_regs[lhs]),
                             _ => None,
                         };
                         let mut write_pin: Vec<Reg> = pinned
@@ -8769,16 +8819,14 @@ impl<'a> Codegen<'a> {
                     self.asm.andn_r64(dr, op_regs[not_lhs], op_regs[rhs]);
                 }
             }
-            FastStmt::Ror32 { src, imm, .. } => {
+            FastStmt::Ror32 { src, imm, .. } | FastStmt::Ror64 { src, imm, .. } => {
                 if let Some(dr) = dst_r {
-                    self.asm
-                        .emit_rorx_bmi2(RorxWidth::W32, dr, op_regs[src], *imm);
-                }
-            }
-            FastStmt::Ror64 { src, imm, .. } => {
-                if let Some(dr) = dst_r {
-                    self.asm
-                        .emit_rorx_bmi2(RorxWidth::W64, dr, op_regs[src], *imm);
+                    let width = if matches!(stmt, FastStmt::Ror32 { .. }) {
+                        RorxWidth::W32
+                    } else {
+                        RorxWidth::W64
+                    };
+                    self.asm.emit_rorx_bmi2(width, dr, op_regs[src], *imm);
                 }
             }
             FastStmt::Alu32 { op, lhs, rhs, .. } => {
@@ -8918,11 +8966,9 @@ impl<'a> Codegen<'a> {
                         ScalarBinOp::Bxor => {
                             self.emit_comm_r64_r64(dr, lr, rr, X64Asm::xor_r64_r64);
                         }
-                        ScalarBinOp::Shl => {
-                            self.asm.shlx_r64(dr, lr, rr);
-                        }
-                        ScalarBinOp::Shr => {
-                            self.asm.shrx_r64(dr, lr, rr);
+                        ScalarBinOp::Shl | ScalarBinOp::Shr => {
+                            let pp = if *op == ScalarBinOp::Shl { 0b01 } else { 0b11 };
+                            self.asm.vex_bmi2_shift_r64(pp, dr, lr, rr);
                         }
                         ScalarBinOp::Eq
                         | ScalarBinOp::Ne
@@ -8931,11 +8977,7 @@ impl<'a> Codegen<'a> {
                         | ScalarBinOp::Slt
                         | ScalarBinOp::Sle => {
                             self.asm.cmp_r64_r64(lr, rr);
-                            let cc = match CmpOp::from_scalar(*op) {
-                                Some(c) => c.jcc_code(),
-                                None => Jcc::E,
-                            };
-                            self.asm.setcc_zext(cc, dr);
+                            self.asm.setcc_zext(scalar_cmp_jcc(*op), dr);
                         }
                     }
                 }
@@ -8996,20 +9038,16 @@ impl<'a> Codegen<'a> {
                         | ScalarBinOp::Slt
                         | ScalarBinOp::Sle => {
                             if let Some(i32v) = fits_i32(*imm) {
-                                if i32v == 0 && matches!(op, ScalarBinOp::Eq | ScalarBinOp::Ne) {
-                                    self.asm.test_r64_r64(lr, lr);
-                                } else {
-                                    self.asm.alu_r64_imm(7, lr, i32v);
-                                }
+                                self.emit_cmp_r64_imm32(
+                                    lr,
+                                    i32v,
+                                    matches!(op, ScalarBinOp::Eq | ScalarBinOp::Ne),
+                                );
                             } else {
                                 self.asm.mov_r64_imm64(SCRATCH, *imm);
                                 self.asm.cmp_r64_r64(lr, SCRATCH);
                             }
-                            let cc = match CmpOp::from_scalar(*op) {
-                                Some(c) => c.jcc_code(),
-                                None => Jcc::E,
-                            };
-                            self.asm.setcc_zext(cc, dr);
+                            self.asm.setcc_zext(scalar_cmp_jcc(*op), dr);
                         }
                     }
                 }
@@ -9056,6 +9094,10 @@ impl<'a> Codegen<'a> {
             | FastStmt::BreakIf { .. } => {}
         }
     }
+}
+
+fn scalar_cmp_jcc(op: ScalarBinOp) -> Jcc {
+    CmpOp::from_scalar(op).map_or(Jcc::E, CmpOp::jcc_code)
 }
 
 fn resolve_mem_addr(
@@ -9376,20 +9418,32 @@ const TV_CFG_CALLEE_SAVED: [u16; 5] = [3, 10, 11, 12, 13];
 const TV_CFG_ABI_ARGS: [u16; 6] = [5, 4, 2, 1, 6, 7];
 const TV_CFG_SCRATCH: u16 = 9; // R11
 
-fn tv_put_bytes<const N: usize>(buf: &mut [u8], off: usize, bytes: [u8; N]) {
-    buf[off..off + N].copy_from_slice(&bytes);
+struct TvBufCursor<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
 }
 
-fn tv_put_u16(buf: &mut [u8], off: usize, v: u16) {
-    tv_put_bytes(buf, off, v.to_le_bytes());
-}
+impl<'a> TvBufCursor<'a> {
+    fn at(buf: &'a mut [u8], pos: usize) -> Self {
+        Self { buf, pos }
+    }
 
-fn tv_put_u32(buf: &mut [u8], off: usize, v: u32) {
-    tv_put_bytes(buf, off, v.to_le_bytes());
-}
+    fn write_bytes<const N: usize>(&mut self, bytes: [u8; N]) {
+        self.buf[self.pos..self.pos + N].copy_from_slice(&bytes);
+        self.pos += N;
+    }
 
-fn tv_put_u64(buf: &mut [u8], off: usize, v: u64) {
-    tv_put_bytes(buf, off, v.to_le_bytes());
+    fn write_u16(&mut self, v: u16) {
+        self.write_bytes(v.to_le_bytes());
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.write_bytes(v.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.write_bytes(v.to_le_bytes());
+    }
 }
 
 fn tv_cfg_reg_id(r: Reg) -> Option<u16> {
@@ -9679,20 +9733,27 @@ impl TvCfgBuilder {
         });
     }
 
-    fn emit_spill(&mut self, slot: u16, src_reg: u16) {
-        let val = self.abs_env[usize::from(src_reg)];
+    fn emit_stack_transfer(&mut self, is_reload: bool, reg: u16, slot: u16) {
+        let slot_idx = 14 + usize::from(slot);
+        let reg_idx = usize::from(reg);
+        let (src_idx, dst_idx, op_kind, a, b) = if is_reload {
+            (slot_idx, reg_idx, 3u16, reg, slot)
+        } else {
+            (reg_idx, slot_idx, 2u16, slot, reg)
+        };
+        let val = self.abs_env[src_idx];
         debug_assert!(val.0 != 0 && slot < 32);
-        self.abs_env[14 + usize::from(slot)] = val;
+        self.abs_env[dst_idx] = val;
         self.max_used_slots = self.max_used_slots.max(slot + 1);
-        self.push_simple_tgt_op(2, slot, src_reg);
+        self.push_simple_tgt_op(op_kind, a, b);
+    }
+
+    fn emit_spill(&mut self, slot: u16, src_reg: u16) {
+        self.emit_stack_transfer(false, src_reg, slot);
     }
 
     fn emit_reload(&mut self, dst_reg: u16, slot: u16) {
-        let val = self.abs_env[14 + usize::from(slot)];
-        debug_assert!(val.0 != 0 && slot < 32);
-        self.abs_env[usize::from(dst_reg)] = val;
-        self.max_used_slots = self.max_used_slots.max(slot + 1);
-        self.push_simple_tgt_op(3, dst_reg, slot);
+        self.emit_stack_transfer(true, dst_reg, slot);
     }
 
     fn emit_pure_mov(&mut self, dst: u16, src: u16) {
@@ -9823,17 +9884,17 @@ impl TvCfgBuilder {
 
     fn ensure_var_in_reg(&mut self, slot: usize, exclude: Option<u16>) -> u16 {
         let v = slot as u64;
-        // 1. Prefer its home register if it already holds `srcVar(slot)`.
-        if let Some(TvCfgLoc::Reg(hr)) = self.slot_loc.get(&slot).copied() {
-            if self.abs_env[usize::from(hr)] == (1, v) {
-                return hr;
-            }
-        }
-        // 2. Any register currently holding `srcVar(slot)`.
-        for r in 0..14u16 {
-            if self.abs_env[usize::from(r)] == (1, v) {
-                return r;
-            }
+        // 1. Prefer its home register if it already holds `srcVar(slot)`, else any register.
+        let home_reg = match self.slot_loc.get(&slot).copied() {
+            Some(TvCfgLoc::Reg(hr)) => Some(hr),
+            _ => None,
+        };
+        if let Some(r) = home_reg
+            .into_iter()
+            .chain(0..14u16)
+            .find(|&r| self.abs_env[usize::from(r)] == (1, v))
+        {
+            return r;
         }
         // 3. Reload from any stack slot holding `srcVar(slot)`.
         for sl in 0..32u16 {
@@ -10161,74 +10222,80 @@ impl TvCfgBuilder {
 
         let peak_stack_bytes = u64::from(self.max_used_slots) * 8;
         let mut buf = vec![0u8; FAST_TV_WITNESS_BYTES];
-        tv_put_u64(&mut buf, 0, TV_CFG_MAGIC);
-        tv_put_u64(&mut buf, 8, self.arity as u64);
-        tv_put_u64(&mut buf, 16, 0); // src_entry
-        tv_put_u64(&mut buf, 24, 0); // tgt_entry
-        tv_put_u64(&mut buf, 32, self.src_blocks.len() as u64);
-        tv_put_u64(&mut buf, 40, self.tgt_blocks.len() as u64);
-        tv_put_u64(&mut buf, 48, peak_stack_bytes);
         let counts = (self.src_ops.len() as u64)
             | ((self.tgt_ops.len() as u64) << 16)
             | ((self.entry_eqs.len() as u64) << 32);
-        tv_put_u64(&mut buf, 56, counts);
-
+        {
+            let mut w = TvBufCursor::at(&mut buf, 0);
+            for word in [
+                TV_CFG_MAGIC,
+                self.arity as u64,
+                0,
+                0,
+                self.src_blocks.len() as u64,
+                self.tgt_blocks.len() as u64,
+                peak_stack_bytes,
+                counts,
+            ] {
+                w.write_u64(word);
+            }
+        }
         for (i, sb) in self.src_blocks.iter().enumerate() {
-            let b = 64 + i * 32;
-            tv_put_u32(&mut buf, b, sb.ops_start);
-            tv_put_u32(&mut buf, b + 4, sb.ops_len);
-            tv_put_u16(&mut buf, b + 8, sb.term_kind);
-            tv_put_u16(&mut buf, b + 10, sb.cmp_op);
-            tv_put_u32(&mut buf, b + 12, sb.lhs_or_ret);
-            tv_put_u32(&mut buf, b + 16, sb.rhs);
-            tv_put_u32(&mut buf, b + 20, sb.then_or_jmp);
-            tv_put_u32(&mut buf, b + 24, sb.else_blk);
-            tv_put_u32(&mut buf, b + 28, 0);
+            let mut w = TvBufCursor::at(&mut buf, 64 + i * 32);
+            w.write_u32(sb.ops_start);
+            w.write_u32(sb.ops_len);
+            w.write_u16(sb.term_kind);
+            w.write_u16(sb.cmp_op);
+            w.write_u32(sb.lhs_or_ret);
+            w.write_u32(sb.rhs);
+            w.write_u32(sb.then_or_jmp);
+            w.write_u32(sb.else_blk);
+            w.write_u32(0);
         }
         for (i, tb) in self.tgt_blocks.iter().enumerate() {
-            let b = 1088 + i * 32;
-            tv_put_u32(&mut buf, b, tb.ops_start);
-            tv_put_u32(&mut buf, b + 4, tb.ops_len);
-            tv_put_u16(&mut buf, b + 8, tb.term_kind);
-            tv_put_u16(&mut buf, b + 10, tb.cmp_op);
-            tv_put_u16(&mut buf, b + 12, tb.lhs_reg);
-            tv_put_u16(&mut buf, b + 14, tb.rhs_reg);
-            tv_put_u32(&mut buf, b + 16, tb.then_or_jmp);
-            tv_put_u32(&mut buf, b + 20, tb.else_blk);
-            tv_put_u16(&mut buf, b + 24, tb.origin_kind);
-            tv_put_u16(&mut buf, b + 26, tb.origin_src);
-            tv_put_u32(&mut buf, b + 28, tb.origin_rank);
+            let mut w = TvBufCursor::at(&mut buf, 1088 + i * 32);
+            w.write_u32(tb.ops_start);
+            w.write_u32(tb.ops_len);
+            w.write_u16(tb.term_kind);
+            w.write_u16(tb.cmp_op);
+            w.write_u16(tb.lhs_reg);
+            w.write_u16(tb.rhs_reg);
+            w.write_u32(tb.then_or_jmp);
+            w.write_u32(tb.else_blk);
+            w.write_u16(tb.origin_kind);
+            w.write_u16(tb.origin_src);
+            w.write_u32(tb.origin_rank);
         }
         for (i, &(st, ln)) in self.entry_spans.iter().enumerate() {
-            let b = 2112 + i * 8;
-            tv_put_u32(&mut buf, b, st);
-            tv_put_u32(&mut buf, b + 4, ln);
+            let mut w = TvBufCursor::at(&mut buf, 2112 + i * 8);
+            w.write_u32(st);
+            w.write_u32(ln);
         }
         for (i, op) in self.src_ops.iter().enumerate() {
-            let b = 2368 + i * 24;
-            tv_put_u16(&mut buf, b, op.kind);
-            tv_put_u16(&mut buf, b + 2, op.bin_op);
-            tv_put_u32(&mut buf, b + 4, op.dst);
-            tv_put_u32(&mut buf, b + 8, op.lhs);
-            tv_put_u32(&mut buf, b + 12, op.rhs);
-            tv_put_u64(&mut buf, b + 16, op.imm);
+            let mut w = TvBufCursor::at(&mut buf, 2368 + i * 24);
+            w.write_u16(op.kind);
+            w.write_u16(op.bin_op);
+            w.write_u32(op.dst);
+            w.write_u32(op.lhs);
+            w.write_u32(op.rhs);
+            w.write_u64(op.imm);
         }
         for (i, op) in self.tgt_ops.iter().enumerate() {
-            let b = 8512 + i * 24;
-            tv_put_u16(&mut buf, b, op.kind);
-            tv_put_u16(&mut buf, b + 2, op.bin_op);
-            tv_put_u16(&mut buf, b + 4, op.dst_or_slot);
-            tv_put_u16(&mut buf, b + 6, op.src1);
-            tv_put_u16(&mut buf, b + 8, op.src2_or_dst2);
-            tv_put_u16(&mut buf, b + 10, op.par_src2);
-            tv_put_u32(&mut buf, b + 12, 0);
-            tv_put_u64(&mut buf, b + 16, op.imm);
+            let mut w = TvBufCursor::at(&mut buf, 8512 + i * 24);
+            w.write_u16(op.kind);
+            w.write_u16(op.bin_op);
+            w.write_u16(op.dst_or_slot);
+            w.write_u16(op.src1);
+            w.write_u16(op.src2_or_dst2);
+            w.write_u16(op.par_src2);
+            w.write_u32(0);
+            w.write_u64(op.imm);
         }
         for (i, eq) in self.entry_eqs.iter().enumerate() {
-            let b = 20_800 + i * 16;
-            tv_put_u32(&mut buf, b, eq.loc_id);
-            tv_put_u32(&mut buf, b + 4, eq.val_tag);
-            tv_put_u64(&mut buf, b + 8, eq.val_data);
+            let mut w = TvBufCursor::at(&mut buf, 20_800 + i * 16);
+            w.write_u32(eq.loc_id);
+            w.write_u32(eq.val_tag);
+            w.write_u64(eq.val_data);
         }
 
         let witness = FastTvWitness {
@@ -10270,49 +10337,45 @@ impl TvCfgBuilder {
 
 impl PeepX86InsnRec {
     fn encode_into(&self, buf: &mut [u8], off: usize) {
-        tv_put_u16(buf, off, self.opcode);
-        tv_put_bytes(
-            buf,
-            off + 2,
-            [
-                self.width, self.dst, self.src1, self.src2, self.scale, self.pad,
-            ],
-        );
-        tv_put_u64(buf, off + 8, self.imm);
+        let mut w = TvBufCursor::at(buf, off);
+        w.write_u16(self.opcode);
+        w.write_bytes([
+            self.width, self.dst, self.src1, self.src2, self.scale, self.pad,
+        ]);
+        w.write_u64(self.imm);
     }
 }
 
 impl PeepRuleRec {
     fn encode_into(&self, buf: &mut [u8], rb: usize) {
-        tv_put_u16(buf, rb, self.rule_kind);
-        tv_put_u16(buf, rb + 2, self.subform);
-        tv_put_u16(buf, rb + 4, self.live_out_regs);
-        tv_put_bytes(
-            buf,
-            rb + 6,
-            [
+        {
+            let mut w = TvBufCursor::at(buf, rb);
+            w.write_u16(self.rule_kind);
+            w.write_u16(self.subform);
+            w.write_u16(self.live_out_regs);
+            w.write_bytes([
                 self.flags_live_out,
                 self.before.len() as u8,
                 u8::from(self.after.is_some()),
-            ],
-        );
+            ]);
+        }
         for (i, ins) in self.before.iter().enumerate() {
             ins.encode_into(buf, rb + 16 + i * 16);
         }
         if let Some(a) = self.after {
             a.encode_into(buf, rb + 96);
         }
-        tv_put_u64(buf, rb + 112, self.rule_isa_req);
+        TvBufCursor::at(buf, rb + 112).write_u64(self.rule_isa_req);
     }
 }
 
 fn encode_peep_batch_buf(host_isa_features: u64, rules: &[PeepRuleRec]) -> FastTvWitness {
     let mut buf = vec![0u8; FAST_TV_WITNESS_BYTES];
-    for (slot, val) in [TV_PEEP_MAGIC, rules.len() as u64, host_isa_features, 0]
-        .into_iter()
-        .enumerate()
     {
-        tv_put_u64(&mut buf, slot * 8, val);
+        let mut w = TvBufCursor::at(&mut buf, 0);
+        for val in [TV_PEEP_MAGIC, rules.len() as u64, host_isa_features, 0] {
+            w.write_u64(val);
+        }
     }
     for (idx, r) in rules.iter().enumerate() {
         r.encode_into(&mut buf, 32 + idx * 120);
@@ -10333,29 +10396,24 @@ pub fn encode_autovec_tv_batch(
 ) -> FastTvWitness {
     let clamped_len = records.len().min(TV_AUTOVEC_MAX_RECORDS_PER_BATCH);
     let mut buf = vec![0u8; FAST_TV_WITNESS_BYTES];
-    tv_put_u64(&mut buf, 0, TV_AUTOVEC_MAGIC);
-    tv_put_u64(&mut buf, 8, TV_AUTOVEC_VERSION);
-    tv_put_u64(&mut buf, 16, clamped_len as u64);
-    tv_put_u64(&mut buf, 24, host_isa_features);
-    tv_put_u64(&mut buf, 32, 0);
-    tv_put_u64(&mut buf, 40, 0);
-    tv_put_u64(&mut buf, 48, 0);
-    tv_put_u64(&mut buf, 56, 0);
+    {
+        let mut w = TvBufCursor::at(&mut buf, 0);
+        for word in [
+            TV_AUTOVEC_MAGIC,
+            TV_AUTOVEC_VERSION,
+            clamped_len as u64,
+            host_isa_features,
+            0,
+            0,
+            0,
+            0,
+        ] {
+            w.write_u64(word);
+        }
+    }
 
     for (idx, r) in records.iter().take(clamped_len).enumerate() {
         let rb = TV_AUTOVEC_HEADER_BYTES + idx * TV_AUTOVEC_RECORD_BYTES;
-        tv_put_u64(&mut buf, rb, r.kind);
-        tv_put_u64(&mut buf, rb + 8, r.stride);
-        tv_put_u64(&mut buf, rb + 16, r.lane_width);
-        tv_put_u64(&mut buf, rb + 24, r.opcode);
-        tv_put_u64(&mut buf, rb + 32, r.monoid_op);
-        tv_put_u64(&mut buf, rb + 40, r.monoid_identity);
-        tv_put_u64(&mut buf, rb + 48, r.monoid_assoc_flag);
-        tv_put_u64(&mut buf, rb + 56, r.loop_carried_dep_flags);
-        tv_put_u64(&mut buf, rb + 64, r.unsafe_cf_flags);
-        tv_put_u64(&mut buf, rb + 72, r.tail_bound);
-        tv_put_u64(&mut buf, rb + 80, r.in_buf_id);
-        tv_put_u64(&mut buf, rb + 88, r.out_buf_id);
         let packed_meta = u64::from(r.stream_count)
             | (u64::from(r.swar_step) << 8)
             | (u64::from(r.has_scalar_tail) << 16)
@@ -10364,11 +10422,28 @@ pub fn encode_autovec_tv_batch(
             | (u64::from(r.disjoint_flag) << 40)
             | (u64::from(r.store_count) << 48)
             | (u64::from(r.pre_break_count) << 56);
-        tv_put_u64(&mut buf, rb + 96, packed_meta);
-        tv_put_u64(&mut buf, rb + 104, r.record_isa_req);
         let slots_packed = u64::from(r.cursor_slot) | (u64::from(r.acc_slot) << 32);
-        tv_put_u64(&mut buf, rb + 112, slots_packed);
-        tv_put_u64(&mut buf, rb + 120, 0);
+        let mut w = TvBufCursor::at(&mut buf, rb);
+        for word in [
+            r.kind,
+            r.stride,
+            r.lane_width,
+            r.opcode,
+            r.monoid_op,
+            r.monoid_identity,
+            r.monoid_assoc_flag,
+            r.loop_carried_dep_flags,
+            r.unsafe_cf_flags,
+            r.tail_bound,
+            r.in_buf_id,
+            r.out_buf_id,
+            packed_meta,
+            r.record_isa_req,
+            slots_packed,
+            0,
+        ] {
+            w.write_u64(word);
+        }
     }
 
     let active_len = TV_AUTOVEC_HEADER_BYTES + clamped_len * TV_AUTOVEC_RECORD_BYTES;
@@ -10628,6 +10703,5 @@ pub fn compile_store_world_ssa_fast(
     src: &str,
     registry: &CalleeRegistry,
 ) -> Result<FastCompiledArtifact, CallError> {
-    let prog = parse_store_world_ssa(src, registry)?;
-    compile_store_world_fast(&prog)
+    parse_store_world_ssa(src, registry).and_then(|prog| compile_store_world_fast(&prog))
 }

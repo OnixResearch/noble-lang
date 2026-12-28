@@ -199,10 +199,10 @@ impl MslCompiler {
                     ));
                 }
                 GpuStmt::BufStore { buf, idx, val } => {
-                    self.push_line(&format!("b_{buf}[{}] = {};", msl_var(idx), msl_var(val)));
+                    self.emit_indexed_store("b", buf, idx, val);
                 }
                 GpuStmt::WgStore { arr, idx, val } => {
-                    self.push_line(&format!("wg_{arr}[{}] = {};", msl_var(idx), msl_var(val)));
+                    self.emit_indexed_store("wg", arr, idx, val);
                 }
                 GpuStmt::BarrierWg => {
                     self.push_line("threadgroup_barrier(mem_flags::mem_threadgroup);");
@@ -242,7 +242,7 @@ impl MslCompiler {
                             msl_var(&phi.init)
                         ));
                     }
-                    let cmp = msl_u32_cmp(cond.op);
+                    let cmp = msl_infix_sym(MslInfixOp::U32Cmp(cond.op));
                     self.push_line(&format!(
                         "for (; {} {} {}; ) {{",
                         msl_var(&cond.lhs),
@@ -269,6 +269,14 @@ impl MslCompiler {
         Ok(())
     }
 
+    fn emit_indexed_store(&mut self, prefix: &str, name: &str, idx: &str, val: &str) {
+        self.push_line(&format!(
+            "{prefix}_{name}[{}] = {};",
+            msl_var(idx),
+            msl_var(val)
+        ));
+    }
+
     fn lower_expr(&self, expr: &GpuExpr) -> String {
         match expr {
             GpuExpr::ConstU32(w) => format!("{w}u"),
@@ -289,20 +297,12 @@ impl MslCompiler {
             GpuExpr::BufLoad { buf, idx } => format!("b_{buf}[{}]", msl_var(idx)),
             GpuExpr::WgLoad { arr, idx } => format!("wg_{arr}[{}]", msl_var(idx)),
             GpuExpr::U32Bin { op, lhs, rhs } => {
-                let sym = match op {
-                    U32BinOp::Add => "+",
-                    U32BinOp::Sub => "-",
-                    U32BinOp::Mul => "*",
-                    U32BinOp::And => "&",
-                    U32BinOp::Or => "|",
-                    U32BinOp::Xor => "^",
-                    U32BinOp::Shl => "<<",
-                    U32BinOp::Shr => ">>",
-                };
+                let sym = msl_infix_sym(MslInfixOp::U32Bin(*op));
                 format!("({} {sym} {})", msl_var(lhs), msl_var(rhs))
             }
             GpuExpr::U32Cmp { op, lhs, rhs } => {
-                format!("({} {} {})", msl_var(lhs), msl_u32_cmp(*op), msl_var(rhs))
+                let sym = msl_infix_sym(MslInfixOp::U32Cmp(*op));
+                format!("({} {sym} {})", msl_var(lhs), msl_var(rhs))
             }
             GpuExpr::F32Bin { op, lhs, rhs } => match op {
                 F32BinOp::Add => format!("({} + {})", msl_var(lhs), msl_var(rhs)),
@@ -378,15 +378,33 @@ impl MslCompiler {
     }
 }
 
-fn msl_u32_cmp(op: U32CmpOp) -> &'static str {
+enum MslInfixOp {
+    U32Bin(U32BinOp),
+    U32Cmp(U32CmpOp),
+}
+
+fn msl_infix_sym(op: MslInfixOp) -> &'static str {
     match op {
-        U32CmpOp::Eq => "==",
-        U32CmpOp::Ne => "!=",
-        U32CmpOp::Ult => "<",
-        U32CmpOp::Ule => "<=",
-        U32CmpOp::Ugt => ">",
-        U32CmpOp::Uge => ">=",
+        MslInfixOp::U32Bin(U32BinOp::Add) => "+",
+        MslInfixOp::U32Bin(U32BinOp::Sub) => "-",
+        MslInfixOp::U32Bin(U32BinOp::Mul) => "*",
+        MslInfixOp::U32Bin(U32BinOp::And) => "&",
+        MslInfixOp::U32Bin(U32BinOp::Or) => "|",
+        MslInfixOp::U32Bin(U32BinOp::Xor) => "^",
+        MslInfixOp::U32Bin(U32BinOp::Shl) => "<<",
+        MslInfixOp::U32Bin(U32BinOp::Shr) => ">>",
+        MslInfixOp::U32Cmp(U32CmpOp::Eq) => "==",
+        MslInfixOp::U32Cmp(U32CmpOp::Ne) => "!=",
+        MslInfixOp::U32Cmp(U32CmpOp::Ult) => "<",
+        MslInfixOp::U32Cmp(U32CmpOp::Ule) => "<=",
+        MslInfixOp::U32Cmp(U32CmpOp::Ugt) => ">",
+        MslInfixOp::U32Cmp(U32CmpOp::Uge) => ">=",
     }
+}
+
+fn ensure_msl(cond: bool, msg: impl FnOnce() -> String) -> Result<(), TensorKernelError> {
+    cond.then_some(())
+        .ok_or_else(|| TensorKernelError::SpirvValidation(msg()))
 }
 
 /// Fail-closed structural verifier for an admitted Apple Metal 3.1 MSL compute slice.
@@ -397,30 +415,23 @@ pub fn verify_msl31_slice_structure(
     expected_storage_buffers: u32,
     msl_bytes: &[u8],
 ) -> Result<(), TensorKernelError> {
-    if msl_bytes.is_empty() || msl_bytes.len() > 2 * 1024 * 1024 {
-        return Err(TensorKernelError::SpirvValidation(format!(
-            "MSL slice size invalid ({} B)",
-            msl_bytes.len()
-        )));
-    }
-    if msl_bytes.contains(&0) || !msl_bytes.is_ascii() {
-        return Err(TensorKernelError::SpirvValidation(
-            "MSL slice must be pure ASCII with zero NUL bytes".into(),
-        ));
-    }
+    ensure_msl(
+        !msl_bytes.is_empty() && msl_bytes.len() <= 2 * 1024 * 1024,
+        || format!("MSL slice size invalid ({} B)", msl_bytes.len()),
+    )?;
+    ensure_msl(!msl_bytes.contains(&0) && msl_bytes.is_ascii(), || {
+        "MSL slice must be pure ASCII with zero NUL bytes".to_string()
+    })?;
     let src = std::str::from_utf8(msl_bytes)
         .map_err(|e| TensorKernelError::SpirvValidation(format!("MSL invalid utf8: {e}")))?;
-    if !src.contains("#include <metal_stdlib>") || !src.contains("using namespace metal;") {
-        return Err(TensorKernelError::SpirvValidation(
-            "MSL slice missing #include <metal_stdlib> or using namespace metal;".into(),
-        ));
-    }
+    ensure_msl(
+        src.contains("#include <metal_stdlib>") && src.contains("using namespace metal;"),
+        || "MSL slice missing #include <metal_stdlib> or using namespace metal;".to_string(),
+    )?;
     let sig = format!("kernel void {expected_entry}(");
-    if !src.contains(&sig) {
-        return Err(TensorKernelError::SpirvValidation(format!(
-            "MSL slice missing expected entry signature `{sig}`"
-        )));
-    }
+    ensure_msl(src.contains(&sig), || {
+        format!("MSL slice missing expected entry signature `{sig}`")
+    })?;
     for forbidden in [
         "#include \"",
         "#import",
@@ -429,52 +440,33 @@ pub fn verify_msl31_slice_structure(
         "system(",
         "popen(",
     ] {
-        if src.contains(forbidden) {
-            return Err(TensorKernelError::SpirvValidation(format!(
-                "MSL slice contains forbidden token `{forbidden}`"
-            )));
-        }
+        ensure_msl(!src.contains(forbidden), || {
+            format!("MSL slice contains forbidden token `{forbidden}`")
+        })?;
     }
     // Check storage buffers 0..expected_storage_buffers plus push-constant buffer at expected_storage_buffers
     for idx in 0..=expected_storage_buffers {
         let needle = format!("[[buffer({idx})]]");
-        if !src.contains(&needle) {
-            return Err(TensorKernelError::SpirvValidation(format!(
-                "MSL slice `{expected_entry}` missing `{needle}`"
-            )));
-        }
+        ensure_msl(src.contains(&needle), || {
+            format!("MSL slice `{expected_entry}` missing `{needle}`")
+        })?;
     }
-    let mut brace_depth = 0i32;
-    let mut paren_depth = 0i32;
-    for b in msl_bytes {
-        match *b {
-            b'{' => brace_depth += 1,
-            b'}' => {
-                brace_depth -= 1;
-                if brace_depth < 0 {
-                    return Err(TensorKernelError::SpirvValidation(
-                        "MSL unbalanced `}`".into(),
-                    ));
-                }
-            }
-            b'(' => paren_depth += 1,
-            b')' => {
-                paren_depth -= 1;
-                if paren_depth < 0 {
-                    return Err(TensorKernelError::SpirvValidation(
-                        "MSL unbalanced `)`".into(),
-                    ));
-                }
+    let mut depths = [0i32; 2];
+    for &b in msl_bytes {
+        match b {
+            b'{' => depths[0] += 1,
+            b'(' => depths[1] += 1,
+            b'}' | b')' => {
+                let (slot, tok) = if b == b'}' { (0, '}') } else { (1, ')') };
+                depths[slot] -= 1;
+                ensure_msl(depths[slot] >= 0, || format!("MSL unbalanced `{tok}`"))?;
             }
             _ => {}
         }
     }
-    if brace_depth != 0 || paren_depth != 0 {
-        return Err(TensorKernelError::SpirvValidation(
-            "MSL unbalanced braces or parentheses".into(),
-        ));
-    }
-    Ok(())
+    ensure_msl(depths == [0, 0], || {
+        "MSL unbalanced braces or parentheses".to_string()
+    })
 }
 
 struct MslQ4GemmSpec {
@@ -917,11 +909,9 @@ pub fn pack_apple_metal_universal_nfat_v3(
             art.buffer_count,
             Some(b3),
         )?;
-        if extracted.as_bytes() != payload {
-            return Err(TensorKernelError::SpirvValidation(
-                "Apple Metal NFAT v3 round-trip mismatch".into(),
-            ));
-        }
+        ensure_msl(extracted.as_bytes() == payload, || {
+            "Apple Metal NFAT v3 round-trip mismatch".to_string()
+        })?;
         metas.push(AppleMetalNfatSliceMeta {
             arch_id: *metal_arch_id,
             spirv_arch_id: *spirv_arch_id,

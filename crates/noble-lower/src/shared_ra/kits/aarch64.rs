@@ -19,14 +19,14 @@ use std::collections::BTreeMap;
 use noble_isa_lap::aarch64_typed::{
     decode_stream, encode_stream, A64BarrierOpt, A64Cond, A64Inst, A64PairMode, A64Reg,
 };
-use noble_ssa::nssa_call_ir::CalleeRegistry;
-use noble_ssa::nssa_store_world_ir::{parse_store_world_ssa, StoreWorldSsaProgram};
+use noble_ssa::nssa_store_world_ir::StoreWorldSsaProgram;
 use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 use serde::Serialize;
 
 use crate::shared_ra::facts::{apply_fact_elisions, ElisionReport, FactEnvironment};
 use crate::shared_ra::kit::{
-    FixedRegOperandRole, FixedRegRequirement, LoweredMachineCode, PhysReg, RegFileSpec,
+    apply_resolved_moves, call_fixed_reg_constraints, decode_phys_reg,
+    parse_builtin_store_world_ssa, FixedRegRequirement, LoweredMachineCode, PhysReg, RegFileSpec,
     TargetBackendKit, TargetIsa,
 };
 use crate::shared_ra::liveness::analyze_liveness;
@@ -135,10 +135,7 @@ const fn phys_from_a64(r: A64Reg) -> PhysReg {
 }
 
 fn a64_from_phys(r: PhysReg) -> Result<A64Reg, SharedRaError> {
-    A64Reg::from_enc(r.encoding).map_err(|e| SharedRaError::EncodeFailed {
-        isa: TargetIsa::Aarch64,
-        detail: format!("invalid AArch64 register encoding {}: {e}", r.encoding),
-    })
+    decode_phys_reg(TargetIsa::Aarch64, "AArch64 register", r, A64Reg::from_enc)
 }
 
 #[derive(Clone, Debug)]
@@ -441,9 +438,34 @@ fn emit_a64_resolved_moves(
     asm: &mut A64AsmBuilder,
     moves: Vec<ResolvedMove>,
 ) -> Result<(), SharedRaError> {
-    moves
-        .into_iter()
-        .try_for_each(|ResolvedMove::Copy { dst, src }| emit_a64_copy_move(asm, dst, src))
+    apply_resolved_moves(moves, |dst, src| emit_a64_copy_move(asm, dst, src))
+}
+
+fn emit_a64_sp_adjust(asm: &mut A64AsmBuilder, is_sub: bool, frame_bytes: usize) {
+    if frame_bytes == 0 {
+        return;
+    }
+    let imm12 = frame_bytes as u16;
+    let inst = if is_sub {
+        A64Inst::SubImm {
+            rd: A64Reg::SP,
+            rn: A64Reg::SP,
+            imm12,
+        }
+    } else {
+        A64Inst::AddImm {
+            rd: A64Reg::SP,
+            rn: A64Reg::SP,
+            imm12,
+        }
+    };
+    asm.push(inst);
+}
+
+fn emit_a64_mmio_dmb(asm: &mut A64AsmBuilder, region: MirMemRegion, opt: A64BarrierOpt) {
+    if region == MirMemRegion::MmioVolatile {
+        asm.push(A64Inst::Dmb(opt));
+    }
 }
 
 fn emit_a64_branch_if_not_fallthrough(
@@ -462,17 +484,16 @@ fn emit_a64_const_to_loc(
     imm: u64,
     dloc: AssignedLoc,
 ) -> Result<(), SharedRaError> {
-    match dloc {
-        AssignedLoc::Reg(p) => {
-            emit_a64_mov_imm64(asm, a64_from_phys(p)?, imm);
-            Ok(())
-        }
-        AssignedLoc::Spill(off) => {
-            emit_a64_mov_imm64(asm, SCRATCH_A, imm);
-            emit_a64_store_loc(asm, SCRATCH_A, AssignedLoc::Spill(off))
-        }
-        AssignedLoc::Const(_) | AssignedLoc::Dead => Ok(()),
+    let target = match dloc {
+        AssignedLoc::Reg(p) => a64_from_phys(p)?,
+        AssignedLoc::Spill(_) => SCRATCH_A,
+        AssignedLoc::Const(_) | AssignedLoc::Dead => return Ok(()),
+    };
+    emit_a64_mov_imm64(asm, target, imm);
+    if let AssignedLoc::Spill(off) = dloc {
+        emit_a64_sp_u64(asm, true, target, off as usize, 32_760)?;
     }
+    Ok(())
 }
 
 fn emit_a64_call_arg_moves(
@@ -683,31 +704,16 @@ impl TargetBackendKit for Aarch64BackendKit {
                 args,
             } => {
                 let arg_regs = [
-                    A64Reg::X0,
-                    A64Reg::X1,
-                    A64Reg::X2,
-                    A64Reg::X3,
-                    A64Reg::X4,
-                    A64Reg::X5,
-                    A64Reg::X6,
-                    A64Reg::X7,
+                    phys_from_a64(A64Reg::X0),
+                    phys_from_a64(A64Reg::X1),
+                    phys_from_a64(A64Reg::X2),
+                    phys_from_a64(A64Reg::X3),
+                    phys_from_a64(A64Reg::X4),
+                    phys_from_a64(A64Reg::X5),
+                    phys_from_a64(A64Reg::X6),
+                    phys_from_a64(A64Reg::X7),
                 ];
-                let mut reqs = Vec::with_capacity(args.len() + 1);
-                for (i, &arg) in args.iter().enumerate() {
-                    if let Some(&r) = arg_regs.get(i) {
-                        reqs.push(FixedRegRequirement {
-                            vreg: arg,
-                            role: FixedRegOperandRole::CallArg(i as u8),
-                            required_reg: phys_from_a64(r),
-                        });
-                    }
-                }
-                reqs.push(FixedRegRequirement {
-                    vreg: *dst,
-                    role: FixedRegOperandRole::CallRet,
-                    required_reg: phys_from_a64(A64Reg::X0),
-                });
-                reqs
+                call_fixed_reg_constraints(args, *dst, &arg_regs, phys_from_a64(A64Reg::X0))
             }
             _ => Vec::new(),
         }
@@ -807,13 +813,7 @@ impl Aarch64BackendKit {
         let epilogue_label = asm.new_label();
 
         // --- Prologue ---
-        if alloc.frame.frame_bytes > 0 {
-            asm.push(A64Inst::SubImm {
-                rd: A64Reg::SP,
-                rn: A64Reg::SP,
-                imm12: alloc.frame.frame_bytes as u16,
-            });
-        }
+        emit_a64_sp_adjust(&mut asm, true, alloc.frame.frame_bytes);
         let spill_aligned = alloc.frame.raw_spill_bytes.div_ceil(16) * 16;
         let fp_save_off = emit_a64_callee_saved_pairs(
             &mut asm,
@@ -946,13 +946,7 @@ impl Aarch64BackendKit {
             spill_aligned,
             false,
         )?;
-        if alloc.frame.frame_bytes > 0 {
-            asm.push(A64Inst::AddImm {
-                rd: A64Reg::SP,
-                rn: A64Reg::SP,
-                imm12: alloc.frame.frame_bytes as u16,
-            });
-        }
+        emit_a64_sp_adjust(&mut asm, false, alloc.frame.frame_bytes);
         asm.push(A64Inst::Ret { rn: A64Reg::LR });
 
         // Compute deterministic 16-byte aligned placement offsets for linked callees.
@@ -1239,9 +1233,7 @@ impl Aarch64BackendKit {
                         SCRATCH_B
                     }
                 };
-                if *region == MirMemRegion::MmioVolatile {
-                    asm.push(A64Inst::Dmb(A64BarrierOpt::Ld));
-                }
+                emit_a64_mmio_dmb(asm, *region, A64BarrierOpt::Ld);
                 emit_a64_store_loc(asm, result_reg, dloc)
             }
             MirInst::Store {
@@ -1260,9 +1252,7 @@ impl Aarch64BackendKit {
                     rn: SCRATCH_A,
                     rm: SCRATCH_B,
                 });
-                if *region == MirMemRegion::MmioVolatile {
-                    asm.push(A64Inst::Dmb(A64BarrierOpt::St));
-                }
+                emit_a64_mmio_dmb(asm, *region, A64BarrierOpt::St);
                 match endian {
                     MirEndian::Little => match width {
                         MirWidth::U8 => asm.push(A64Inst::StrU8 {
@@ -1311,9 +1301,7 @@ impl Aarch64BackendKit {
                         }
                     }
                 }
-                if *region == MirMemRegion::MmioVolatile {
-                    asm.push(A64Inst::Dmb(A64BarrierOpt::Sy));
-                }
+                emit_a64_mmio_dmb(asm, *region, A64BarrierOpt::Sy);
                 Ok(())
             }
             MirInst::BoundsCheck {
@@ -1454,9 +1442,6 @@ pub fn compile_store_world_ssa_to_aarch64_ra(
     source: &str,
     policy: RegAllocPolicy,
 ) -> Result<Aarch64StoreWorldArtifact, SharedRaError> {
-    let reg = CalleeRegistry::with_builtin_proved_kernels();
-    let prog = parse_store_world_ssa(source, &reg).map_err(|e| SharedRaError::ParseFailed {
-        detail: format!("{}: {}", e.code, e.message),
-    })?;
+    let prog = parse_builtin_store_world_ssa(source)?;
     compile_store_world_to_aarch64(&prog, policy)
 }

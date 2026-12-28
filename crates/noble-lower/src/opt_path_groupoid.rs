@@ -103,14 +103,18 @@ pub enum OptStepKind {
 }
 
 impl OptStepKind {
-    pub const fn as_str(self) -> &'static str {
+    const fn descriptor(self) -> (u8, &'static str) {
         match self {
-            Self::PeepholeRewrite => "peephole_rewrite",
-            Self::RegAllocHeuristic => "regalloc_heuristic",
-            Self::AutoVecPattern => "autovec_pattern",
-            Self::NstoDagLinkSchedule => "nsto_dag_link_schedule",
-            Self::RepTransform => "rep_transform",
+            Self::PeepholeRewrite => (1, "peephole_rewrite"),
+            Self::RegAllocHeuristic => (2, "regalloc_heuristic"),
+            Self::AutoVecPattern => (3, "autovec_pattern"),
+            Self::NstoDagLinkSchedule => (4, "nsto_dag_link_schedule"),
+            Self::RepTransform => (5, "rep_transform"),
         }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        self.descriptor().1
     }
 
     pub const fn from_pass_family(family: CompilerPassFamily) -> Self {
@@ -123,13 +127,7 @@ impl OptStepKind {
     }
 
     const fn tag_byte(self) -> u8 {
-        match self {
-            Self::PeepholeRewrite => 1,
-            Self::RegAllocHeuristic => 2,
-            Self::AutoVecPattern => 3,
-            Self::NstoDagLinkSchedule => 4,
-            Self::RepTransform => 5,
-        }
+        self.descriptor().0
     }
 }
 
@@ -297,13 +295,12 @@ impl OptNodeId {
 }
 
 fn verify_digest_eq(context: &str, stored: &str, expected: &str) -> Result<(), OptPathError> {
-    if stored != expected {
-        return Err(OptPathError::new(
+    (stored == expected).then_some(()).ok_or_else(|| {
+        OptPathError::new(
             E_OPT_PATH_DIGEST_MISMATCH,
             format!("{context}: stored={stored}, computed={expected}"),
-        ));
-    }
-    Ok(())
+        )
+    })
 }
 
 fn ensure_same_spec(src: &OptNodeId, dst: &OptNodeId, context: &str) -> Result<(), OptPathError> {
@@ -1273,10 +1270,7 @@ impl HomotopyPathArchive {
 // 5. Exhaustive Domain-Separated BLAKE3 Digests (ZERO `..` Wildcards)
 // ============================================================================
 
-fn hash_len_str(h: &mut blake3::Hasher, s: &str) {
-    h.update(&(s.len() as u64).to_le_bytes());
-    h.update(s.as_bytes());
-}
+use crate::native_refine_bridge::hash_lp_str as hash_len_str;
 
 fn hash_path_cost(h: &mut blake3::Hasher, cost: PathCost) {
     let PathCost {

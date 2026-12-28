@@ -164,17 +164,24 @@ fn require_empty_bounded_lengths(
     Ok(())
 }
 
+fn ensure_pcc(
+    cond: bool,
+    code: &'static str,
+    detail: impl FnOnce() -> String,
+) -> Result<(), PccElfError> {
+    cond.then_some(())
+        .ok_or_else(|| PccElfError::new(code, detail()))
+}
+
 fn forbid_unbounded_loop_spec(
     note: &NoblePccMemProofNote,
     scope_name: &str,
 ) -> Result<(), PccElfError> {
-    if note.unbounded_loop_spec.is_some() {
-        return Err(PccElfError::new(
-            "E_PCC_INVALID_CARRIER_SYNTAX",
-            format!("proof_scope.{scope_name} note cannot carry unbounded_loop_spec"),
-        ));
-    }
-    Ok(())
+    ensure_pcc(
+        note.unbounded_loop_spec.is_none(),
+        "E_PCC_INVALID_CARRIER_SYNTAX",
+        || format!("proof_scope.{scope_name} note cannot carry unbounded_loop_spec"),
+    )
 }
 
 fn validate_mem_bounded_lengths(
@@ -351,8 +358,7 @@ pub fn validate_mem_proof_note_carrier(note: &NoblePccMemProofNote) -> Result<()
 }
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
-    let s = bytes.get(off..off.checked_add(2)?)?;
-    Some(u16::from_le_bytes([s[0], s[1]]))
+    read_le_array::<2>(bytes, off).map(u16::from_le_bytes)
 }
 
 fn read_le_array<const N: usize>(bytes: &[u8], off: usize) -> Option<[u8; N]> {
@@ -373,21 +379,26 @@ fn align_up(n: usize, align: usize) -> Option<usize> {
 }
 
 fn read_cstr(table: &[u8], off: usize) -> Option<&str> {
-    let tail = table.get(off..)?;
-    let nul = tail.iter().position(|&b| b == 0)?;
-    std::str::from_utf8(&tail[..nul]).ok()
+    std::ffi::CStr::from_bytes_until_nul(table.get(off..)?)
+        .ok()?
+        .to_str()
+        .ok()
 }
 
 pub fn encode_mem_pcc_note_payload(note: &NoblePccMemProofNote) -> Result<Vec<u8>, PccElfError> {
-    if note.schema != PCC_MEM_PROOF_SCHEMA && note.schema != PCC_MEM_PROOF_SCHEMA_V3 {
-        return Err(PccElfError::new(
-            "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
+    ensure_pcc(
+        matches!(
+            note.schema.as_str(),
+            PCC_MEM_PROOF_SCHEMA | PCC_MEM_PROOF_SCHEMA_V3
+        ),
+        "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
+        || {
             format!(
                 "refusing to encode unsupported memory note schema `{}` (expected `{PCC_MEM_PROOF_SCHEMA}` or `{PCC_MEM_PROOF_SCHEMA_V3}`)",
                 note.schema
-            ),
-        ));
-    }
+            )
+        },
+    )?;
     validate_mem_proof_note_carrier(note)?;
     let json = serde_json::to_string(note).map_err(|e| {
         PccElfError::new(
@@ -520,14 +531,11 @@ pub fn parse_mem_pcc_note_payload(note_bytes: &[u8]) -> Result<NoblePccMemProofN
         }
 
         if n_type == PCC_NOTE_TYPE_PROOF && name_bytes == expected_owner {
-            if found_note.is_some() {
-                return Err(PccElfError::new(
-                    "E_PCC_DUPLICATE_PROOF_NOTE",
-                    format!(
-                        "duplicate ELF note with owner \"{PCC_NOTE_OWNER}\\0\" and type 0x{PCC_NOTE_TYPE_PROOF:08x} found in {PCC_NOTE_SECTION}"
-                    ),
-                ));
-            }
+            ensure_pcc(found_note.is_none(), "E_PCC_DUPLICATE_PROOF_NOTE", || {
+                format!(
+                    "duplicate ELF note with owner \"{PCC_NOTE_OWNER}\\0\" and type 0x{PCC_NOTE_TYPE_PROOF:08x} found in {PCC_NOTE_SECTION}"
+                )
+            })?;
             let mut end = desc_bytes.len();
             while end > 0 && desc_bytes[end - 1] == 0 {
                 end -= 1;
@@ -660,13 +668,14 @@ fn parse_elf64_sections_minimal(
     }
     let shoff = usize::try_from(shoff_u64)
         .map_err(|_| PccElfError::new("E_PCC_NOT_ELF64", "e_shoff overflows usize"))?;
-    let shnum: usize = if shnum_raw == 0 {
-        let sh0_size = read_u64_le(bytes, shoff.saturating_add(32))
-            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated shdr[0]"))?;
-        usize::try_from(sh0_size)
-            .map_err(|_| PccElfError::new("E_PCC_NOT_ELF64", "extended shnum overflow"))?
-    } else {
-        usize::from(shnum_raw)
+    let shnum: usize = match shnum_raw {
+        0 => read_u64_le(bytes, shoff.saturating_add(32))
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated shdr[0]"))
+            .and_then(|sz| {
+                usize::try_from(sz)
+                    .map_err(|_| PccElfError::new("E_PCC_NOT_ELF64", "extended shnum overflow"))
+            })?,
+        n => usize::from(n),
     };
     let shstrndx: usize = if shstrndx_raw == SHN_XINDEX {
         read_u32_le(bytes, shoff.saturating_add(40))
@@ -749,12 +758,9 @@ pub fn read_mem_pcc_note_from_elf(elf_bytes: &[u8]) -> Result<NoblePccMemProofNo
         .iter()
         .filter(|s| s.name == PCC_NOTE_SECTION)
         .collect();
-    if matches.is_empty() {
-        return Err(PccElfError::new(
-            "E_PCC_NOTE_MISSING",
-            format!("ELF64 `{PCC_NOTE_SECTION}` section not found"),
-        ));
-    }
+    ensure_pcc(!matches.is_empty(), "E_PCC_NOTE_MISSING", || {
+        format!("ELF64 `{PCC_NOTE_SECTION}` section not found")
+    })?;
     if matches.len() > 1 {
         return Err(PccElfError::new(
             "E_PCC_INVALID_NOTE",

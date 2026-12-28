@@ -497,7 +497,10 @@ impl RegionDpCost {
 
     fn add_assign(&mut self, other: Self) {
         self.held = self.held.saturating_add(other.held).min(DP_COST_NEVER);
-        self.spilled = self.spilled.saturating_add(other.spilled).min(DP_COST_NEVER);
+        self.spilled = self
+            .spilled
+            .saturating_add(other.spilled)
+            .min(DP_COST_NEVER);
     }
 }
 
@@ -540,7 +543,10 @@ impl RegionDpRow {
         } else {
             stores.saturating_add(below.held).min(DP_COST_NEVER)
         };
-        let spilled = self.uses_cost.saturating_add(below.spilled).min(DP_COST_NEVER);
+        let spilled = self
+            .uses_cost
+            .saturating_add(below.spilled)
+            .min(DP_COST_NEVER);
         RegionDpCost { held, spilled }
     }
 
@@ -640,11 +646,19 @@ pub fn build_vreg_region_dp_rows(
         let mut uses_cost = 0u64;
         let mut writes_cost = 0u64;
         let mut is_written_here = false;
+        let record_write = |freq: u64, is_written: &mut bool, uses: &mut u64, writes: &mut u64| {
+            *is_written = true;
+            *uses = uses.saturating_add(freq);
+            *writes = writes.saturating_add(freq);
+        };
 
         if node.id == RegionId::OUTERMOST && func.entry_vregs.contains(&vreg) {
-            is_written_here = true;
-            uses_cost = uses_cost.saturating_add(REGION_ENTRY_FREQUENCY);
-            writes_cost = writes_cost.saturating_add(REGION_ENTRY_FREQUENCY);
+            record_write(
+                REGION_ENTRY_FREQUENCY,
+                &mut is_written_here,
+                &mut uses_cost,
+                &mut writes_cost,
+            );
         }
 
         for &bid in &node.owned_blocks {
@@ -655,80 +669,55 @@ pub fn build_vreg_region_dp_rows(
                 .copied()
                 .unwrap_or(node.frequency);
             if blk.params.contains(&vreg) {
-                is_written_here = true;
-                uses_cost = uses_cost.saturating_add(freq);
-                writes_cost = writes_cost.saturating_add(freq);
+                record_write(freq, &mut is_written_here, &mut uses_cost, &mut writes_cost);
             }
             for inst in &blk.insts {
                 uses_buf.clear();
                 inst.uses(&mut uses_buf);
-                for &u in &uses_buf {
-                    if u == vreg {
-                        uses_cost = uses_cost.saturating_add(freq);
-                    }
-                }
+                let hits = uses_buf.iter().filter(|&&u| u == vreg).count() as u64;
+                uses_cost = uses_cost.saturating_add(freq.saturating_mul(hits));
                 if inst.def() == Some(vreg) {
-                    is_written_here = true;
-                    uses_cost = uses_cost.saturating_add(freq);
-                    writes_cost = writes_cost.saturating_add(freq);
+                    record_write(freq, &mut is_written_here, &mut uses_cost, &mut writes_cost);
                 }
             }
             uses_buf.clear();
             blk.terminator.uses(&mut uses_buf);
-            for &u in &uses_buf {
-                if u == vreg {
-                    uses_cost = uses_cost.saturating_add(freq);
-                }
-            }
+            let term_hits = uses_buf.iter().filter(|&&u| u == vreg).count() as u64;
+            uses_cost = uses_cost.saturating_add(freq.saturating_mul(term_hits));
         }
 
         // Compute entry/exit boundary transition costs using the *outer* (parent) block frequency
         // so hoisting a reload or sinking a spill across a loop boundary pays outer frequency once
         // rather than inner-loop frequency on every iteration.
-        let mut ins_cost = 0u64;
-        let mut is_live_in_at_entry = false;
         let mut touches_secret_branch = false;
-        for &(pred, succ) in &node.entry_edges {
-            if secret_branches.is_some_and(|sb| sb.contains(&pred) || sb.contains(&succ)) {
-                touches_secret_branch = true;
-            }
-            let live_on_edge = liveness
-                .live_in
-                .get(&succ)
-                .is_some_and(|s| s.contains(&vreg))
-                && !func.blocks[succ.index()].params.contains(&vreg);
-            if live_on_edge {
-                is_live_in_at_entry = true;
-                let pred_freq = region_tree
-                    .block_frequency
-                    .get(&pred)
-                    .copied()
-                    .unwrap_or(REGION_ENTRY_FREQUENCY);
-                ins_cost = ins_cost.saturating_add(pred_freq);
-            }
-        }
-
-        let mut outs_cost = 0u64;
-        let mut is_live_out_at_exit = false;
-        for &(pred, succ) in &node.exit_edges {
-            if secret_branches.is_some_and(|sb| sb.contains(&pred) || sb.contains(&succ)) {
-                touches_secret_branch = true;
-            }
-            let live_on_edge = liveness
-                .live_in
-                .get(&succ)
-                .is_some_and(|s| s.contains(&vreg))
-                && !func.blocks[succ.index()].params.contains(&vreg);
-            if live_on_edge {
-                is_live_out_at_exit = true;
-                let succ_freq = region_tree
-                    .block_frequency
-                    .get(&succ)
-                    .copied()
-                    .unwrap_or(REGION_ENTRY_FREQUENCY);
-                outs_cost = outs_cost.saturating_add(succ_freq);
-            }
-        }
+        let mut scan_boundary =
+            |edges: &[(BlockId, BlockId)], use_pred_freq: bool| -> (u64, bool) {
+                let mut cost = 0u64;
+                let mut is_live = false;
+                for &(pred, succ) in edges {
+                    if secret_branches.is_some_and(|sb| sb.contains(&pred) || sb.contains(&succ)) {
+                        touches_secret_branch = true;
+                    }
+                    let live_on_edge = liveness
+                        .live_in
+                        .get(&succ)
+                        .is_some_and(|s| s.contains(&vreg))
+                        && !func.blocks[succ.index()].params.contains(&vreg);
+                    if live_on_edge {
+                        is_live = true;
+                        let freq_block = if use_pred_freq { pred } else { succ };
+                        let edge_freq = region_tree
+                            .block_frequency
+                            .get(&freq_block)
+                            .copied()
+                            .unwrap_or(REGION_ENTRY_FREQUENCY);
+                        cost = cost.saturating_add(edge_freq);
+                    }
+                }
+                (cost, is_live)
+            };
+        let (ins_cost, is_live_in_at_entry) = scan_boundary(&node.entry_edges, true);
+        let (outs_cost, is_live_out_at_exit) = scan_boundary(&node.exit_edges, false);
 
         // Check whether a call occurs inside this region's owned blocks while `vreg` is live across it.
         let mut region_has_vreg_call = false;
@@ -737,9 +726,10 @@ pub fn build_vreg_region_dp_rows(
                 for &cp in &liveness.call_points {
                     if span.start <= cp
                         && cp < span.end
-                        && liveness.intervals.get(&vreg).is_some_and(|iv| {
-                            iv.covers(cp) && iv.covers(cp.saturating_add(1))
-                        })
+                        && liveness
+                            .intervals
+                            .get(&vreg)
+                            .is_some_and(|iv| iv.covers(cp) && iv.covers(cp.saturating_add(1)))
                     {
                         region_has_vreg_call = true;
                         break;
@@ -981,9 +971,7 @@ pub fn solve_vreg_region_spill_dp(
         if let Some(parent) = row.parent {
             match write_mode {
                 SpillWriteMode::LazyExitStore => rows[parent.index()].below_lazy.add_assign(part),
-                SpillWriteMode::WriteThrough => {
-                    rows[parent.index()].below_through.add_assign(part)
-                }
+                SpillWriteMode::WriteThrough => rows[parent.index()].below_through.add_assign(part),
             }
         }
     }
@@ -1013,6 +1001,27 @@ pub fn solve_vreg_region_spill_dp(
             .unwrap_or(RegionPlacement::InSpillSlot);
         let c = row.cost(reg_bit, write_mode);
 
+        let mut push_boundary = |kind: SplitBoundaryActionKind, edge_cost: u64| {
+            boundary_actions.push(SplitBoundaryAction {
+                region: row.region,
+                kind,
+                reg: chosen_reg,
+                spill_offset: spill_off,
+                edge_cost,
+            });
+            match kind {
+                SplitBoundaryActionKind::SpillAtRegionEntry
+                | SplitBoundaryActionKind::SpillAtRegionExit => {
+                    sunk_spills = sunk_spills.saturating_add(1);
+                }
+                SplitBoundaryActionKind::ReloadAtRegionEntry
+                | SplitBoundaryActionKind::ReloadAtRegionExit => {
+                    hoisted_reloads = hoisted_reloads.saturating_add(1);
+                }
+                SplitBoundaryActionKind::WriteThroughStore => {}
+            }
+        };
+
         let child_place = match parent_place {
             RegionPlacement::HeldInReg(_) => {
                 let stay_held = c.held;
@@ -1021,24 +1030,10 @@ pub fn solve_vreg_region_spill_dp(
                     RegionPlacement::HeldInReg(chosen_reg)
                 } else {
                     if row.is_live_in_at_entry && write_mode == SpillWriteMode::LazyExitStore {
-                        boundary_actions.push(SplitBoundaryAction {
-                            region: row.region,
-                            kind: SplitBoundaryActionKind::SpillAtRegionEntry,
-                            reg: chosen_reg,
-                            spill_offset: spill_off,
-                            edge_cost: row.ins_cost,
-                        });
-                        sunk_spills = sunk_spills.saturating_add(1);
+                        push_boundary(SplitBoundaryActionKind::SpillAtRegionEntry, row.ins_cost);
                     }
                     if row.is_live_out_at_exit {
-                        boundary_actions.push(SplitBoundaryAction {
-                            region: row.region,
-                            kind: SplitBoundaryActionKind::ReloadAtRegionExit,
-                            reg: chosen_reg,
-                            spill_offset: spill_off,
-                            edge_cost: row.outs_cost,
-                        });
-                        hoisted_reloads = hoisted_reloads.saturating_add(1);
+                        push_boundary(SplitBoundaryActionKind::ReloadAtRegionExit, row.outs_cost);
                     }
                     RegionPlacement::InSpillSlot
                 }
@@ -1048,27 +1043,13 @@ pub fn solve_vreg_region_spill_dp(
                 let hold_child = row.if_held_below_spilled(c, write_mode);
                 if hold_child < stay_spilled && hold_child < DP_COST_NEVER {
                     if row.is_live_in_at_entry {
-                        boundary_actions.push(SplitBoundaryAction {
-                            region: row.region,
-                            kind: SplitBoundaryActionKind::ReloadAtRegionEntry,
-                            reg: chosen_reg,
-                            spill_offset: spill_off,
-                            edge_cost: row.ins_cost,
-                        });
-                        hoisted_reloads = hoisted_reloads.saturating_add(1);
+                        push_boundary(SplitBoundaryActionKind::ReloadAtRegionEntry, row.ins_cost);
                     }
                     if row.is_live_out_at_exit
                         && row.is_written_below
                         && write_mode == SpillWriteMode::LazyExitStore
                     {
-                        boundary_actions.push(SplitBoundaryAction {
-                            region: row.region,
-                            kind: SplitBoundaryActionKind::SpillAtRegionExit,
-                            reg: chosen_reg,
-                            spill_offset: spill_off,
-                            edge_cost: row.outs_cost,
-                        });
-                        sunk_spills = sunk_spills.saturating_add(1);
+                        push_boundary(SplitBoundaryActionKind::SpillAtRegionExit, row.outs_cost);
                     }
                     RegionPlacement::HeldInReg(chosen_reg)
                 } else {
@@ -1081,13 +1062,7 @@ pub fn solve_vreg_region_spill_dp(
             && matches!(child_place, RegionPlacement::HeldInReg(_))
             && row.writes_cost > 0
         {
-            boundary_actions.push(SplitBoundaryAction {
-                region: row.region,
-                kind: SplitBoundaryActionKind::WriteThroughStore,
-                reg: chosen_reg,
-                spill_offset: spill_off,
-                edge_cost: row.writes_cost,
-            });
+            push_boundary(SplitBoundaryActionKind::WriteThroughStore, row.writes_cost);
         }
         region_placements.insert(row.region, child_place);
     }
@@ -1235,9 +1210,13 @@ pub fn verify_split_plan_definite_assignment_and_ct(
             }
             for action in &plan.boundary_actions {
                 let node = &region_tree.nodes[action.region.index()];
-                let hits_secret = node.entry_edges.iter().chain(node.exit_edges.iter()).any(
-                    |(p, s)| secret_branch_blocks.contains(p) || secret_branch_blocks.contains(s),
-                );
+                let hits_secret =
+                    node.entry_edges
+                        .iter()
+                        .chain(node.exit_edges.iter())
+                        .any(|(p, s)| {
+                            secret_branch_blocks.contains(p) || secret_branch_blocks.contains(s)
+                        });
                 if hits_secret {
                     return Err(SharedRaError::AllocVerificationFailed {
                         detail: format!(
@@ -1370,43 +1349,38 @@ pub fn verify_split_plan_definite_assignment_and_ct(
                     }
                 };
                 let out_init = in_init || block_writes_slot(bid);
-                if slot_in.get(&bid) != Some(&in_init) {
-                    slot_in.insert(bid, in_init);
-                    changed = true;
-                }
-                if slot_out.get(&bid) != Some(&out_init) {
-                    slot_out.insert(bid, out_init);
-                    changed = true;
+                for (map, val) in [(&mut slot_in, in_init), (&mut slot_out, out_init)] {
+                    if map.get(&bid) != Some(&val) {
+                        map.insert(bid, val);
+                        changed = true;
+                    }
                 }
             }
         }
 
         // Now verify EVERY reload action observes `slot_init == true` on EVERY incoming edge!
-        for &rid in &entry_reloads {
-            let node = &region_tree.nodes[rid.index()];
-            for &(pred, _succ) in &node.entry_edges {
-                let pred_init = slot_out.get(&pred).copied().unwrap_or(false);
-                if !pred_init {
-                    return Err(SharedRaError::AllocVerificationFailed {
-                        detail: format!(
-                            "definite-assignment violation (arbitrary stackMem0): ReloadAtRegionEntry for {vreg} on edge {} -> region {} reads uninitialized spill slot",
-                            pred, rid.0
-                        ),
-                    });
-                }
-            }
-        }
-        for &rid in &exit_reloads {
-            let node = &region_tree.nodes[rid.index()];
-            for &(pred, _succ) in &node.exit_edges {
-                let pred_init = slot_out.get(&pred).copied().unwrap_or(false);
-                if !pred_init {
-                    return Err(SharedRaError::AllocVerificationFailed {
-                        detail: format!(
-                            "definite-assignment violation (arbitrary stackMem0): ReloadAtRegionExit for {vreg} on edge {} -> exit of region {} reads uninitialized spill slot",
-                            pred, rid.0
-                        ),
-                    });
+        for (reloads, is_exit) in [(&entry_reloads, false), (&exit_reloads, true)] {
+            let (kind_label, region_label) = if is_exit {
+                ("ReloadAtRegionExit", "exit of region")
+            } else {
+                ("ReloadAtRegionEntry", "region")
+            };
+            for &rid in reloads {
+                let node = &region_tree.nodes[rid.index()];
+                let edges = if is_exit {
+                    &node.exit_edges
+                } else {
+                    &node.entry_edges
+                };
+                for &(pred, _succ) in edges {
+                    if !slot_out.get(&pred).copied().unwrap_or(false) {
+                        return Err(SharedRaError::AllocVerificationFailed {
+                            detail: format!(
+                                "definite-assignment violation (arbitrary stackMem0): {kind_label} for {vreg} on edge {} -> {region_label} {} reads uninitialized spill slot",
+                                pred, rid.0
+                            ),
+                        });
+                    }
                 }
             }
         }

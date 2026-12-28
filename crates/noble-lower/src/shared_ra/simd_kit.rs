@@ -16,15 +16,23 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use noble_isa_lap::x86_typed::{
     decode_one_avx2, AluOp, Avx2TypedInst, BranchRelaxPolicy, CondCode, DispKind, Gpr, LabelId,
-    MemWidth, RegAllocInst, ShiftOp, SpillDisp, SubWidth, SuperoptTypedInst, TypedAsmProgram,
-    TypedX86Inst, X86ExtEncodeError, Ymm,
+    MemWidth, RegAllocInst, ShiftOp, SubWidth, SuperoptTypedInst, TypedAsmProgram, TypedX86Inst,
+    X86ExtEncodeError, Ymm,
 };
 use noble_ssa::nssa_call_ir::IsaRequirement;
 use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 use serde::Serialize;
 
 use super::facts::FactEnvironment;
-use super::kit::{LoweredMachineCode, PhysReg, RegFileSpec, TargetBackendKit, TargetIsa};
+use super::kit::{LoweredMachineCode, RegFileSpec, TargetBackendKit, TargetIsa};
+use super::kits::x86_64::{
+    alu_op_and_commutative, build_entry_arg_moves, cmp_cc_swapped, count_vreg_defs_and_uses,
+    emit_bswap, emit_cmp_locs_maybe_swap, emit_cond_branch_edges, emit_edge_parallel_copies,
+    emit_jmp_if_not_fallthrough, emit_load_loc, emit_mov_imm, emit_resolved_moves,
+    emit_stack_adjust, emit_store_loc, find_fused_tail_cmp, gpr_from_phys, invert_cc,
+    materialize_loc, phys_from_gpr, target_reg_or_scratch, try_emit_alu_const_imm_opt_inc,
+    try_emit_ram_load_disp, try_emit_ram_store_disp, CondBranchEmit,
+};
 use super::kits::X86_64BackendKit;
 use super::liveness::analyze_liveness;
 use super::mir::{
@@ -32,9 +40,8 @@ use super::mir::{
     MirMemRegion, MirTerminator, MirUnaryOp, MirWidth, RegClass, VReg, MAX_MIR_BLOCKS,
     MAX_MIR_VREGS,
 };
-use super::parallel_copy::{resolve_parallel_copies, CopyLoc, ParallelMove, ResolvedMove};
-use super::regalloc::{allocate_registers, AssignedLoc, RegAllocPolicy, RegAllocResult};
-use super::spill::MAX_SHARED_RA_FRAME_BYTES;
+use super::parallel_copy::resolve_parallel_copies;
+use super::regalloc::{allocate_registers, AssignedLoc, RegAllocPolicy};
 use super::superopt::{compute_mir_blake3, superoptimize_mir, SuperoptRewriteWitness};
 use super::{compile_mir_with_kit, SharedRaError};
 
@@ -93,6 +100,12 @@ impl SimdKitInst {
 
     pub const fn vzeroupper() -> Self {
         Self::superopt(SuperoptTypedInst::Vzeroupper)
+    }
+}
+
+impl From<RegAllocInst> for SimdKitInst {
+    fn from(inst: RegAllocInst) -> Self {
+        Self::base(inst)
     }
 }
 
@@ -538,37 +551,25 @@ fn emit_scalar_lane_op(asm: &mut TypedAsmProgram<SimdKitInst>, op: VectorLaneOp,
     }
 }
 
-fn ext_target_gpr(dloc: AssignedLoc) -> Result<Gpr, SharedRaError> {
-    match dloc {
-        AssignedLoc::Reg(p) => ext_gpr_from_phys(p),
-        _ => Ok(EXT_SCRATCH_A),
-    }
-}
-
 fn ext_try_emit_imul_const(
     asm: &mut TypedAsmProgram<SimdKitInst>,
     target: Gpr,
     dloc: AssignedLoc,
     src_loc: AssignedLoc,
     const_loc: AssignedLoc,
-    materialize: &impl Fn(
-        &mut TypedAsmProgram<SimdKitInst>,
-        AssignedLoc,
-        Gpr,
-    ) -> Result<Gpr, SharedRaError>,
 ) -> Result<bool, SharedRaError> {
     let AssignedLoc::Const(c) = const_loc else {
         return Ok(false);
     };
     let inst = if let Ok(imm8) = i8::try_from(c as i64) {
-        let src = materialize(asm, src_loc, EXT_SCRATCH_A)?;
+        let src = materialize_loc(asm, src_loc, EXT_SCRATCH_A)?;
         SuperoptTypedInst::ImulRRI8 {
             dst: target,
             src,
             imm8,
         }
     } else if let Ok(imm32) = i32::try_from(c as i64) {
-        let src = materialize(asm, src_loc, EXT_SCRATCH_A)?;
+        let src = materialize_loc(asm, src_loc, EXT_SCRATCH_A)?;
         SuperoptTypedInst::ImulRRI32 {
             dst: target,
             src,
@@ -578,22 +579,8 @@ fn ext_try_emit_imul_const(
         return Ok(false);
     };
     asm.push(SimdKitInst::superopt(inst));
-    ext_emit_store_loc(asm, target, dloc)?;
+    emit_store_loc(asm, target, dloc)?;
     Ok(true)
-}
-
-fn ext_emit_spill_op(
-    asm: &mut TypedAsmProgram<SimdKitInst>,
-    op_label: &str,
-    off: u32,
-    res: Result<RegAllocInst, crate::x86_typed::X86EncodeError>,
-) -> Result<(), SharedRaError> {
-    let inst = res.map_err(|e| SharedRaError::EncodeFailed {
-        isa: TargetIsa::X86_64,
-        detail: format!("{op_label} spill offset {off}: {e}"),
-    })?;
-    asm.push(SimdKitInst::base(inst));
-    Ok(())
 }
 
 fn ext_try_emit_lea_disp(
@@ -605,7 +592,7 @@ fn ext_try_emit_lea_disp(
     let (AssignedLoc::Reg(rp), AssignedLoc::Const(c)) = (reg_loc, const_loc) else {
         return Ok(false);
     };
-    let base = ext_gpr_from_phys(rp)?;
+    let base = gpr_from_phys(rp)?;
     if dr != base {
         if let Ok(disp) = i32::try_from(c as i64) {
             asm.push(SimdKitInst::superopt(SuperoptTypedInst::LeaDisp {
@@ -619,9 +606,33 @@ fn ext_try_emit_lea_disp(
     Ok(false)
 }
 
-fn bump_vreg_counts(counts: &mut BTreeMap<VReg, usize>, vregs: &[VReg]) {
-    for &v in vregs {
-        *counts.entry(v).or_insert(0) += 1;
+fn is_single_block_loop(lp: &MirLoopMeta) -> bool {
+    lp.body_blocks.len() == 1
+        && lp.body_entry_block == lp.latch_block
+        && lp.body_blocks.contains(&lp.body_entry_block)
+}
+
+fn is_empty_jump_to(term: &MirTerminator, target: BlockId) -> bool {
+    matches!(term, MirTerminator::Jump(edge) if edge.target == target && edge.args.is_empty())
+}
+
+fn update_or_remove<K: Ord, V>(map: &mut BTreeMap<K, V>, key: K, value: Option<V>) {
+    match value {
+        Some(v) => {
+            map.insert(key, v);
+        }
+        None => {
+            map.remove(&key);
+        }
+    }
+}
+
+fn sub_width_for_mir(width: MirWidth) -> Option<SubWidth> {
+    match width {
+        MirWidth::U8 => Some(SubWidth::U8),
+        MirWidth::U16 => Some(SubWidth::U16),
+        MirWidth::U32 => Some(SubWidth::U32),
+        MirWidth::U64 => None,
     }
 }
 
@@ -639,10 +650,7 @@ pub fn detect_vectorizable_u64_loop(func: &MirFunc) -> Option<DetectedVectorLoop
     }
     let lp = &func.loops[0];
     // Single-block body (no inner branches/early breaks) with exact 4-block reachable CFG.
-    if lp.body_blocks.len() != 1
-        || lp.body_entry_block != lp.latch_block
-        || !lp.body_blocks.contains(&lp.body_entry_block)
-    {
+    if !is_single_block_loop(lp) {
         return None;
     }
     let entry_id = BlockId::ENTRY;
@@ -689,9 +697,8 @@ pub fn detect_vectorizable_u64_loop(func: &MirFunc) -> Option<DetectedVectorLoop
     //    - Only `Nop` or pure `Const` instructions (ZERO Store/Load/BoundsCheck/Call/BinOp/UnaryOp/Copy).
     //    - Zero mutation of entry arguments.
     //    - Final definition of `lp.iter_vreg` in `bb0` MUST be `Const 0`.
-    match &entry_blk.terminator {
-        MirTerminator::Jump(edge) if edge.target == hdr_id && edge.args.is_empty() => {}
-        _ => return None,
+    if !is_empty_jump_to(&entry_blk.terminator, hdr_id) {
+        return None;
     }
     let mut bb0_consts: BTreeMap<VReg, u64> = BTreeMap::new();
     let mut iter_init: Option<u64> = None;
@@ -803,9 +810,8 @@ pub fn detect_vectorizable_u64_loop(func: &MirFunc) -> Option<DetectedVectorLoop
     //    - Zero in-body mutation of ANY entry argument (`count`, `dst`, `src_a`, `src_b`).
     //    - Strict sequential ordering: `off = iter * 8` (or `iter << 3`) BEFORE `iter = iter + 1`,
     //      all `Load`s BEFORE the single `Store`, and exact `iter = iter + 1` once.
-    match &body_blk.terminator {
-        MirTerminator::Jump(edge) if edge.target == hdr_id && edge.args.is_empty() => {}
-        _ => return None,
+    if !is_empty_jump_to(&body_blk.terminator, hdr_id) {
+        return None;
     }
 
     // Any vreg mutated in `body_blk` cannot carry a cross-iteration `bb0` constant value!
@@ -923,11 +929,7 @@ pub fn detect_vectorizable_u64_loop(func: &MirFunc) -> Option<DetectedVectorLoop
                         }),
                         _ => None,
                     };
-                    if let Some(lv) = next_val {
-                        lane_vals.insert(dst, lv);
-                    } else {
-                        lane_vals.remove(&dst);
-                    }
+                    update_or_remove(&mut lane_vals, dst, next_val);
                 }
             }
             MirInst::UnaryOp { op, dst, src } => {
@@ -944,11 +946,7 @@ pub fn detect_vectorizable_u64_loop(func: &MirFunc) -> Option<DetectedVectorLoop
                     ) => Some(VectorLaneVal::BswapLane { a_arg }),
                     _ => None,
                 };
-                if let Some(lv) = next_val {
-                    lane_vals.insert(dst, lv);
-                } else {
-                    lane_vals.remove(&dst);
-                }
+                update_or_remove(&mut lane_vals, dst, next_val);
             }
             MirInst::Load {
                 region: MirMemRegion::Ram,
@@ -1315,29 +1313,26 @@ pub fn emit_vectorized_u64_loop_avx2(
     }));
     asm.jcc(CondCode::Uge, tail_loop_lbl);
 
+    asm.push(SimdKitInst::vmovdqu_load_idx(Ymm::Ymm0, Gpr::R9, Gpr::Rcx));
     match detected.op {
-        VectorLaneOp::AddU64 => {
-            asm.push(SimdKitInst::vmovdqu_load_idx(Ymm::Ymm0, Gpr::R9, Gpr::Rcx));
+        VectorLaneOp::AddU64 | VectorLaneOp::XorU64 => {
             asm.push(SimdKitInst::vmovdqu_load_idx(Ymm::Ymm1, Gpr::R10, Gpr::Rcx));
-            asm.push(SimdKitInst::Vpaddq {
-                dst: Ymm::Ymm2,
-                src1: Ymm::Ymm0,
-                src2: Ymm::Ymm1,
-            });
-            asm.push(SimdKitInst::vmovdqu_store_idx(Gpr::R8, Gpr::Rcx, Ymm::Ymm2));
-        }
-        VectorLaneOp::XorU64 => {
-            asm.push(SimdKitInst::vmovdqu_load_idx(Ymm::Ymm0, Gpr::R9, Gpr::Rcx));
-            asm.push(SimdKitInst::vmovdqu_load_idx(Ymm::Ymm1, Gpr::R10, Gpr::Rcx));
-            asm.push(SimdKitInst::vpxor(Ymm::Ymm2, Ymm::Ymm0, Ymm::Ymm1));
-            asm.push(SimdKitInst::vmovdqu_store_idx(Gpr::R8, Gpr::Rcx, Ymm::Ymm2));
+            let op_inst = match detected.op {
+                VectorLaneOp::AddU64 => SimdKitInst::Vpaddq {
+                    dst: Ymm::Ymm2,
+                    src1: Ymm::Ymm0,
+                    src2: Ymm::Ymm1,
+                },
+                VectorLaneOp::XorU64 => SimdKitInst::vpxor(Ymm::Ymm2, Ymm::Ymm0, Ymm::Ymm1),
+                VectorLaneOp::Bswap64Pshufb => unreachable!(),
+            };
+            asm.push(op_inst);
         }
         VectorLaneOp::Bswap64Pshufb => {
-            asm.push(SimdKitInst::vmovdqu_load_idx(Ymm::Ymm0, Gpr::R9, Gpr::Rcx));
             asm.push(SimdKitInst::vpshufb(Ymm::Ymm2, Ymm::Ymm0, Ymm::Ymm3));
-            asm.push(SimdKitInst::vmovdqu_store_idx(Gpr::R8, Gpr::Rcx, Ymm::Ymm2));
         }
     }
+    asm.push(SimdKitInst::vmovdqu_store_idx(Gpr::R8, Gpr::Rcx, Ymm::Ymm2));
     asm.push(SimdKitInst::base(RegAllocInst::AluRI8 {
         op: AluOp::Add,
         dst: Gpr::Rcx,
@@ -1536,202 +1531,6 @@ const EXT_SCRATCH_A: Gpr = Gpr::Rax;
 const EXT_SCRATCH_B: Gpr = Gpr::Rcx;
 const EXT_SCRATCH_C: Gpr = Gpr::Rdx;
 
-fn ext_gpr_from_phys(r: PhysReg) -> Result<Gpr, SharedRaError> {
-    Gpr::from_enc(r.encoding).map_err(|e| SharedRaError::EncodeFailed {
-        isa: TargetIsa::X86_64,
-        detail: format!("invalid x86-64 GPR encoding {}: {e}", r.encoding),
-    })
-}
-
-fn ext_emit_mov_imm(asm: &mut TypedAsmProgram<SimdKitInst>, dst: Gpr, imm: u64) {
-    if imm == 0 {
-        asm.push(SimdKitInst::base(RegAllocInst::XorSelf32 { dst }));
-    } else if let Ok(imm32) = u32::try_from(imm) {
-        asm.push(SimdKitInst::base(RegAllocInst::MovImm32Z {
-            dst,
-            imm: imm32,
-        }));
-    } else if let Ok(simm32) = i32::try_from(imm as i64) {
-        asm.push(SimdKitInst::base(RegAllocInst::MovImm32S {
-            dst,
-            imm: simm32,
-        }));
-    } else {
-        asm.push(SimdKitInst::base(RegAllocInst::MovImm64 { dst, imm }));
-    }
-}
-
-fn ext_emit_load_loc(
-    asm: &mut TypedAsmProgram<SimdKitInst>,
-    dst: Gpr,
-    loc: AssignedLoc,
-) -> Result<(), SharedRaError> {
-    match loc {
-        AssignedLoc::Reg(p) => {
-            let src = ext_gpr_from_phys(p)?;
-            if dst != src {
-                asm.push(SimdKitInst::base(RegAllocInst::MovRR { dst, src }));
-            }
-            Ok(())
-        }
-        AssignedLoc::Spill(off) => ext_emit_spill_op(
-            asm,
-            "load",
-            off,
-            RegAllocInst::load_spill_for_offset(dst, off),
-        ),
-        AssignedLoc::Const(val) => {
-            ext_emit_mov_imm(asm, dst, val);
-            Ok(())
-        }
-        AssignedLoc::Dead => {
-            asm.push(SimdKitInst::base(RegAllocInst::XorSelf32 { dst }));
-            Ok(())
-        }
-    }
-}
-
-fn ext_emit_store_loc(
-    asm: &mut TypedAsmProgram<SimdKitInst>,
-    src: Gpr,
-    loc: AssignedLoc,
-) -> Result<(), SharedRaError> {
-    match loc {
-        AssignedLoc::Reg(p) => {
-            let dst = ext_gpr_from_phys(p)?;
-            if dst != src {
-                asm.push(SimdKitInst::base(RegAllocInst::MovRR { dst, src }));
-            }
-            Ok(())
-        }
-        AssignedLoc::Spill(off) => ext_emit_spill_op(
-            asm,
-            "store",
-            off,
-            RegAllocInst::store_spill_for_offset(off, src),
-        ),
-        AssignedLoc::Const(_) | AssignedLoc::Dead => Ok(()),
-    }
-}
-
-fn ext_emit_copy_move(
-    asm: &mut TypedAsmProgram<SimdKitInst>,
-    dst: CopyLoc,
-    src: CopyLoc,
-) -> Result<(), SharedRaError> {
-    if dst == src {
-        return Ok(());
-    }
-    match (dst, src) {
-        (CopyLoc::Reg(d), CopyLoc::Reg(s)) => {
-            let gd = ext_gpr_from_phys(d)?;
-            let gs = ext_gpr_from_phys(s)?;
-            if gd != gs {
-                asm.push(SimdKitInst::base(RegAllocInst::MovRR { dst: gd, src: gs }));
-            }
-            Ok(())
-        }
-        (CopyLoc::Reg(d), CopyLoc::Spill(off)) => {
-            ext_emit_load_loc(asm, ext_gpr_from_phys(d)?, AssignedLoc::Spill(off))
-        }
-        (CopyLoc::Reg(d), CopyLoc::Const(val)) => {
-            ext_emit_mov_imm(asm, ext_gpr_from_phys(d)?, val);
-            Ok(())
-        }
-        (CopyLoc::Spill(off), CopyLoc::Reg(s)) => {
-            ext_emit_store_loc(asm, ext_gpr_from_phys(s)?, AssignedLoc::Spill(off))
-        }
-        (CopyLoc::Spill(dst_off), CopyLoc::Spill(src_off)) => {
-            ext_emit_load_loc(asm, EXT_SCRATCH_C, AssignedLoc::Spill(src_off))?;
-            ext_emit_store_loc(asm, EXT_SCRATCH_C, AssignedLoc::Spill(dst_off))
-        }
-        (CopyLoc::Spill(dst_off), CopyLoc::Const(val)) => {
-            ext_emit_mov_imm(asm, EXT_SCRATCH_C, val);
-            ext_emit_store_loc(asm, EXT_SCRATCH_C, AssignedLoc::Spill(dst_off))
-        }
-        (CopyLoc::Const(_), _) => Err(SharedRaError::ParallelCopyInvalid {
-            code: "E_LOWRA_PARCOPY_CONST_DST",
-            detail: "cannot emit move into constant location".to_string(),
-        }),
-    }
-}
-
-fn ext_emit_edge_copies(
-    asm: &mut TypedAsmProgram<SimdKitInst>,
-    func: &MirFunc,
-    alloc: &RegAllocResult,
-    edge: &BlockArgEdge,
-) -> Result<(), SharedRaError> {
-    let target_blk = &func.blocks[edge.target.index()];
-    if target_blk.params.is_empty() {
-        return Ok(());
-    }
-    let mut moves = Vec::with_capacity(target_blk.params.len());
-    for (&param, &arg) in target_blk.params.iter().zip(edge.args.iter()) {
-        let dst_loc = alloc
-            .assignments
-            .get(&param)
-            .copied()
-            .unwrap_or(AssignedLoc::Dead);
-        let src_loc = alloc
-            .assignments
-            .get(&arg)
-            .copied()
-            .unwrap_or(AssignedLoc::Dead);
-        let dst = match dst_loc {
-            AssignedLoc::Reg(p) => CopyLoc::Reg(p),
-            AssignedLoc::Spill(off) => CopyLoc::Spill(off),
-            AssignedLoc::Const(_) | AssignedLoc::Dead => continue,
-        };
-        let src = match src_loc {
-            AssignedLoc::Reg(p) => CopyLoc::Reg(p),
-            AssignedLoc::Spill(off) => CopyLoc::Spill(off),
-            AssignedLoc::Const(c) => CopyLoc::Const(c),
-            AssignedLoc::Dead => CopyLoc::Const(0),
-        };
-        moves.push(ParallelMove { dst, src });
-    }
-    let resolved = resolve_parallel_copies(
-        &moves,
-        PhysReg::gpr(EXT_SCRATCH_A.enc(), EXT_SCRATCH_A.name()),
-    )?;
-    for step in resolved {
-        match step {
-            ResolvedMove::Copy { dst, src } => ext_emit_copy_move(asm, dst, src)?,
-        }
-    }
-    Ok(())
-}
-
-fn ext_emit_stack_adjust(
-    asm: &mut TypedAsmProgram<SimdKitInst>,
-    op: AluOp,
-    bytes: usize,
-) -> Result<(), SharedRaError> {
-    if bytes == 0 {
-        return Ok(());
-    }
-    if let Ok(imm8) = i8::try_from(bytes) {
-        asm.push(SimdKitInst::base(RegAllocInst::AluRI8 {
-            op,
-            dst: Gpr::Rsp,
-            imm8,
-        }));
-    } else if let Ok(imm32) = i32::try_from(bytes) {
-        asm.push(SimdKitInst::base(RegAllocInst::AluRI32 {
-            op,
-            dst: Gpr::Rsp,
-            imm32,
-        }));
-    } else {
-        return Err(SharedRaError::FrameTooLarge {
-            frame_bytes: bytes,
-            max_bytes: MAX_SHARED_RA_FRAME_BYTES,
-        });
-    }
-    Ok(())
-}
-
 /// Compile a `MirFunc` through `superoptimize_mir` + `shared_ra` + compact x86-64 extended-scalar
 /// lowering using native hardware `imul r64, r64, imm32/imm8`, `rol r64, imm8/cl`, `bswap64`/`bswap32`,
 /// and `neg r64` (`SimdKitInst`).
@@ -1766,9 +1565,7 @@ pub fn compile_mir_extended_scalar_superopt(
     let epilogue_label = asm.new_label();
 
     for &p in &alloc.frame.callee_saved_regs {
-        asm.push(SimdKitInst::base(RegAllocInst::PushReg(ext_gpr_from_phys(
-            p,
-        )?)));
+        asm.push(SimdKitInst::base(RegAllocInst::PushReg(gpr_from_phys(p)?)));
     }
     if alloc.frame.uses_frame_pointer {
         asm.push(SimdKitInst::base(RegAllocInst::PushReg(Gpr::Rbp)));
@@ -1777,34 +1574,11 @@ pub fn compile_mir_extended_scalar_superopt(
             src: Gpr::Rsp,
         }));
     }
-    ext_emit_stack_adjust(&mut asm, AluOp::Sub, alloc.frame.frame_bytes)?;
+    emit_stack_adjust(&mut asm, AluOp::Sub, alloc.frame.frame_bytes)?;
 
-    let mut entry_moves = Vec::with_capacity(opt_mir.entry_vregs.len());
-    for (idx, &vreg) in opt_mir.entry_vregs.iter().enumerate() {
-        let dst_loc = alloc
-            .assignments
-            .get(&vreg)
-            .copied()
-            .unwrap_or(AssignedLoc::Dead);
-        let dst = match dst_loc {
-            AssignedLoc::Reg(p) => CopyLoc::Reg(p),
-            AssignedLoc::Spill(off) => CopyLoc::Spill(off),
-            AssignedLoc::Const(_) | AssignedLoc::Dead => continue,
-        };
-        entry_moves.push(ParallelMove {
-            dst,
-            src: CopyLoc::Reg(reg_file.arg_regs[idx]),
-        });
-    }
-    let resolved_entry = resolve_parallel_copies(
-        &entry_moves,
-        PhysReg::gpr(EXT_SCRATCH_A.enc(), EXT_SCRATCH_A.name()),
-    )?;
-    for step in resolved_entry {
-        match step {
-            ResolvedMove::Copy { dst, src } => ext_emit_copy_move(&mut asm, dst, src)?,
-        }
-    }
+    let entry_moves = build_entry_arg_moves(&opt_mir, &alloc, &reg_file.arg_regs);
+    let resolved_entry = resolve_parallel_copies(&entry_moves, phys_from_gpr(EXT_SCRATCH_A))?;
+    emit_resolved_moves(&mut asm, resolved_entry)?;
 
     let loc_of = |v: VReg| -> AssignedLoc {
         alloc
@@ -1815,185 +1589,14 @@ pub fn compile_mir_extended_scalar_superopt(
     };
 
     // Count per-VReg defs and uses to safely fuse single-def/single-use block-tail `Cmp + CondBranch`.
-    let mut vreg_defs: BTreeMap<VReg, usize> = BTreeMap::new();
-    let mut vreg_uses: BTreeMap<VReg, usize> = BTreeMap::new();
-    bump_vreg_counts(&mut vreg_defs, &opt_mir.entry_vregs);
-    *vreg_uses.entry(opt_mir.ret_vreg).or_insert(0) += 1;
-    let mut scratch_uses = Vec::new();
-    for blk in &opt_mir.blocks {
-        bump_vreg_counts(&mut vreg_defs, &blk.params);
-        for inst in &blk.insts {
-            if let Some(d) = inst.def() {
-                *vreg_defs.entry(d).or_insert(0) += 1;
-            }
-            scratch_uses.clear();
-            inst.uses(&mut scratch_uses);
-            bump_vreg_counts(&mut vreg_uses, &scratch_uses);
-        }
-        scratch_uses.clear();
-        blk.terminator.uses(&mut scratch_uses);
-        bump_vreg_counts(&mut vreg_uses, &scratch_uses);
-    }
-
-    let ext_materialize = |asm: &mut TypedAsmProgram<SimdKitInst>,
-                           loc: AssignedLoc,
-                           scratch: Gpr|
-     -> Result<Gpr, SharedRaError> {
-        match loc {
-            AssignedLoc::Reg(p) => ext_gpr_from_phys(p),
-            other => {
-                ext_emit_load_loc(asm, scratch, other)?;
-                Ok(scratch)
-            }
-        }
-    };
-
-    let ext_emit_alu_ri =
-        |asm: &mut TypedAsmProgram<SimdKitInst>, op: AluOp, dst: Gpr, imm: i32| {
-            if op == AluOp::Add && imm == 1 {
-                asm.push(SimdKitInst::base(RegAllocInst::IncReg(dst)));
-            } else if let Ok(i8v) = i8::try_from(imm) {
-                asm.push(SimdKitInst::base(RegAllocInst::AluRI8 {
-                    op,
-                    dst,
-                    imm8: i8v,
-                }));
-            } else {
-                asm.push(SimdKitInst::base(RegAllocInst::AluRI32 {
-                    op,
-                    dst,
-                    imm32: imm,
-                }));
-            }
-        };
-
-    let ext_emit_cmp_maybe_swap = |asm: &mut TypedAsmProgram<SimdKitInst>,
-                                   lloc: AssignedLoc,
-                                   rloc: AssignedLoc|
-     -> Result<bool, SharedRaError> {
-        let emit_cmp_ri = |asm: &mut TypedAsmProgram<SimdKitInst>, lhs: Gpr, imm: i32| {
-            if let Ok(imm8) = i8::try_from(imm) {
-                asm.push(SimdKitInst::base(RegAllocInst::CmpRI8 { lhs, imm8 }));
-            } else {
-                asm.push(SimdKitInst::base(RegAllocInst::CmpRI32 { lhs, imm32: imm }));
-            }
-        };
-        let emit_cmp_spill = |asm: &mut TypedAsmProgram<SimdKitInst>,
-                              off: u32,
-                              imm: i32|
-         -> Result<(), SharedRaError> {
-            let disp = SpillDisp::from_offset(off).map_err(|e| SharedRaError::EncodeFailed {
-                isa: TargetIsa::X86_64,
-                detail: format!("cmp spill offset {off}: {e}"),
-            })?;
-            if let Ok(imm8) = i8::try_from(imm) {
-                asm.push(SimdKitInst::base(RegAllocInst::CmpSpillImm8 { disp, imm8 }));
-            } else {
-                asm.push(SimdKitInst::base(RegAllocInst::CmpSpillImm32 {
-                    disp,
-                    imm32: imm,
-                }));
-            }
-            Ok(())
-        };
-        match (lloc, rloc) {
-            (AssignedLoc::Spill(off), AssignedLoc::Const(c)) if i32::try_from(c as i64).is_ok() => {
-                emit_cmp_spill(asm, off, (c as i64) as i32)?;
-                Ok(false)
-            }
-            (AssignedLoc::Reg(lp), AssignedLoc::Const(c)) if i32::try_from(c as i64).is_ok() => {
-                emit_cmp_ri(asm, ext_gpr_from_phys(lp)?, (c as i64) as i32);
-                Ok(false)
-            }
-            (AssignedLoc::Const(c), AssignedLoc::Spill(off)) if i32::try_from(c as i64).is_ok() => {
-                emit_cmp_spill(asm, off, (c as i64) as i32)?;
-                Ok(true)
-            }
-            (AssignedLoc::Const(c), AssignedLoc::Reg(rp)) if i32::try_from(c as i64).is_ok() => {
-                emit_cmp_ri(asm, ext_gpr_from_phys(rp)?, (c as i64) as i32);
-                Ok(true)
-            }
-            _ => {
-                let lr = ext_materialize(asm, lloc, EXT_SCRATCH_A)?;
-                match rloc {
-                    AssignedLoc::Const(c) if i32::try_from(c as i64).is_ok() => {
-                        emit_cmp_ri(asm, lr, (c as i64) as i32);
-                    }
-                    _ => {
-                        let rr = ext_materialize(asm, rloc, EXT_SCRATCH_B)?;
-                        asm.push(SimdKitInst::base(RegAllocInst::CmpRR { lhs: lr, rhs: rr }));
-                    }
-                }
-                Ok(false)
-            }
-        }
-    };
-
-    let ext_cmp_cc = |op: MirBinOp, swapped: bool| -> CondCode {
-        match (op, swapped) {
-            (MirBinOp::Eq, _) => CondCode::Eq,
-            (MirBinOp::Ne, _) => CondCode::Ne,
-            (MirBinOp::Ult, false) => CondCode::Ult,
-            (MirBinOp::Ult, true) => CondCode::Ugt,
-            (MirBinOp::Ule, false) => CondCode::Ule,
-            (MirBinOp::Ule, true) => CondCode::Uge,
-            (MirBinOp::Slt, false) => CondCode::Slt,
-            (MirBinOp::Slt, true) => CondCode::Sgt,
-            (MirBinOp::Sle, false) => CondCode::Sle,
-            (MirBinOp::Sle, true) => CondCode::Sge,
-            _ => unreachable!(),
-        }
-    };
-    let ext_invert_cc = |cc: CondCode| -> CondCode {
-        match cc {
-            CondCode::Eq => CondCode::Ne,
-            CondCode::Ne => CondCode::Eq,
-            CondCode::Ult => CondCode::Uge,
-            CondCode::Uge => CondCode::Ult,
-            CondCode::Ule => CondCode::Ugt,
-            CondCode::Ugt => CondCode::Ule,
-            CondCode::Slt => CondCode::Sge,
-            CondCode::Sge => CondCode::Slt,
-            CondCode::Sle => CondCode::Sgt,
-            CondCode::Sgt => CondCode::Sle,
-        }
-    };
+    let (vreg_defs, vreg_uses) = count_vreg_defs_and_uses(&opt_mir);
 
     for (pos_idx, &bid) in emit_order.iter().enumerate() {
         let blk = &opt_mir.blocks[bid.index()];
         let next_block = emit_order.get(pos_idx + 1).copied();
         asm.bind_label(block_labels[&bid]);
 
-        let fused_tail_cmp: Option<(usize, MirBinOp, VReg, VReg)> = match &blk.terminator {
-            MirTerminator::CondBranch { cond, .. }
-                if vreg_defs.get(cond).copied().unwrap_or(0) == 1
-                    && vreg_uses.get(cond).copied().unwrap_or(0) == 1 =>
-            {
-                blk.insts
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find(|(_, inst)| !matches!(inst, MirInst::Nop))
-                    .and_then(|(idx, inst)| match *inst {
-                        MirInst::BinOp { op, dst, lhs, rhs }
-                            if dst == *cond
-                                && matches!(
-                                    op,
-                                    MirBinOp::Eq
-                                        | MirBinOp::Ne
-                                        | MirBinOp::Ult
-                                        | MirBinOp::Ule
-                                        | MirBinOp::Slt
-                                        | MirBinOp::Sle
-                                ) =>
-                        {
-                            Some((idx, op, lhs, rhs))
-                        }
-                        _ => None,
-                    })
-            }
-            _ => None,
-        };
+        let fused_tail_cmp = find_fused_tail_cmp(blk, &vreg_defs, &vreg_uses);
         let skip_idx = fused_tail_cmp.map(|(i, _, _, _)| i);
 
         for (inst_idx, inst) in blk.insts.iter().enumerate() {
@@ -2003,10 +1606,10 @@ pub fn compile_mir_extended_scalar_superopt(
             match inst {
                 MirInst::Nop => {}
                 MirInst::Const { dst, imm } => match loc_of(*dst) {
-                    AssignedLoc::Reg(p) => ext_emit_mov_imm(&mut asm, ext_gpr_from_phys(p)?, *imm),
+                    AssignedLoc::Reg(p) => emit_mov_imm(&mut asm, gpr_from_phys(p)?, *imm),
                     AssignedLoc::Spill(off) => {
-                        ext_emit_mov_imm(&mut asm, EXT_SCRATCH_A, *imm);
-                        ext_emit_store_loc(&mut asm, EXT_SCRATCH_A, AssignedLoc::Spill(off))?;
+                        emit_mov_imm(&mut asm, EXT_SCRATCH_A, *imm);
+                        emit_store_loc(&mut asm, EXT_SCRATCH_A, AssignedLoc::Spill(off))?;
                     }
                     AssignedLoc::Const(_) | AssignedLoc::Dead => {}
                 },
@@ -2017,22 +1620,16 @@ pub fn compile_mir_extended_scalar_superopt(
                         continue;
                     }
                     match dloc {
-                        AssignedLoc::Reg(p) => {
-                            ext_emit_load_loc(&mut asm, ext_gpr_from_phys(p)?, sloc)?
-                        }
+                        AssignedLoc::Reg(p) => emit_load_loc(&mut asm, gpr_from_phys(p)?, sloc)?,
                         AssignedLoc::Spill(off) => match sloc {
-                            AssignedLoc::Reg(sp) => ext_emit_store_loc(
+                            AssignedLoc::Reg(sp) => emit_store_loc(
                                 &mut asm,
-                                ext_gpr_from_phys(sp)?,
+                                gpr_from_phys(sp)?,
                                 AssignedLoc::Spill(off),
                             )?,
                             other => {
-                                ext_emit_load_loc(&mut asm, EXT_SCRATCH_A, other)?;
-                                ext_emit_store_loc(
-                                    &mut asm,
-                                    EXT_SCRATCH_A,
-                                    AssignedLoc::Spill(off),
-                                )?;
+                                emit_load_loc(&mut asm, EXT_SCRATCH_A, other)?;
+                                emit_store_loc(&mut asm, EXT_SCRATCH_A, AssignedLoc::Spill(off))?;
                             }
                         },
                         AssignedLoc::Const(_) | AssignedLoc::Dead => {}
@@ -2043,8 +1640,8 @@ pub fn compile_mir_extended_scalar_superopt(
                     if matches!(dloc, AssignedLoc::Dead | AssignedLoc::Const(_)) {
                         continue;
                     }
-                    let target = ext_target_gpr(dloc)?;
-                    ext_emit_load_loc(&mut asm, target, loc_of(*src))?;
+                    let target = target_reg_or_scratch(dloc)?;
+                    emit_load_loc(&mut asm, target, loc_of(*src))?;
                     match op {
                         MirUnaryOp::Neg => {
                             asm.push(SimdKitInst::superopt(SuperoptTypedInst::Neg64(target)));
@@ -2063,7 +1660,7 @@ pub fn compile_mir_extended_scalar_superopt(
                             asm.push(SimdKitInst::base(RegAllocInst::Bswap64Reg(target)));
                         }
                     }
-                    ext_emit_store_loc(&mut asm, target, dloc)?;
+                    emit_store_loc(&mut asm, target, dloc)?;
                 }
                 MirInst::BinOp { op, dst, lhs, rhs } => {
                     let dloc = loc_of(*dst);
@@ -2074,36 +1671,24 @@ pub fn compile_mir_extended_scalar_superopt(
                     let rloc = loc_of(*rhs);
                     match op {
                         MirBinOp::Mul => {
-                            let target = ext_target_gpr(dloc)?;
-                            if ext_try_emit_imul_const(
-                                &mut asm,
-                                target,
-                                dloc,
-                                lloc,
-                                rloc,
-                                &ext_materialize,
-                            )? || ext_try_emit_imul_const(
-                                &mut asm,
-                                target,
-                                dloc,
-                                rloc,
-                                lloc,
-                                &ext_materialize,
-                            )? {
+                            let target = target_reg_or_scratch(dloc)?;
+                            if ext_try_emit_imul_const(&mut asm, target, dloc, lloc, rloc)?
+                                || ext_try_emit_imul_const(&mut asm, target, dloc, rloc, lloc)?
+                            {
                                 continue;
                             }
                             if let AssignedLoc::Reg(dp) = dloc {
-                                let dr = ext_gpr_from_phys(dp)?;
+                                let dr = gpr_from_phys(dp)?;
                                 if rloc != AssignedLoc::Reg(dp) {
-                                    ext_emit_load_loc(&mut asm, dr, lloc)?;
-                                    let rr = ext_materialize(&mut asm, rloc, EXT_SCRATCH_B)?;
+                                    emit_load_loc(&mut asm, dr, lloc)?;
+                                    let rr = materialize_loc(&mut asm, rloc, EXT_SCRATCH_B)?;
                                     asm.push(SimdKitInst::base(RegAllocInst::ImulRR {
                                         dst: dr,
                                         src: rr,
                                     }));
                                     continue;
                                 } else if lloc != AssignedLoc::Reg(dp) {
-                                    let lr = ext_materialize(&mut asm, lloc, EXT_SCRATCH_A)?;
+                                    let lr = materialize_loc(&mut asm, lloc, EXT_SCRATCH_A)?;
                                     asm.push(SimdKitInst::base(RegAllocInst::ImulRR {
                                         dst: dr,
                                         src: lr,
@@ -2117,19 +1702,19 @@ pub fn compile_mir_extended_scalar_superopt(
                                     continue;
                                 }
                             }
-                            ext_emit_load_loc(&mut asm, EXT_SCRATCH_A, lloc)?;
-                            let rr = ext_materialize(&mut asm, rloc, EXT_SCRATCH_B)?;
+                            emit_load_loc(&mut asm, EXT_SCRATCH_A, lloc)?;
+                            let rr = materialize_loc(&mut asm, rloc, EXT_SCRATCH_B)?;
                             asm.push(SimdKitInst::base(RegAllocInst::ImulRR {
                                 dst: EXT_SCRATCH_A,
                                 src: rr,
                             }));
-                            ext_emit_store_loc(&mut asm, EXT_SCRATCH_A, dloc)?;
+                            emit_store_loc(&mut asm, EXT_SCRATCH_A, dloc)?;
                         }
                         MirBinOp::Rol => {
-                            let target = ext_target_gpr(dloc)?;
+                            let target = target_reg_or_scratch(dloc)?;
                             match rloc {
                                 AssignedLoc::Const(c) => {
-                                    ext_emit_load_loc(&mut asm, target, lloc)?;
+                                    emit_load_loc(&mut asm, target, lloc)?;
                                     let k = (c & 63) as u8;
                                     if k == 1 {
                                         asm.push(SimdKitInst::superopt(
@@ -2149,14 +1734,14 @@ pub fn compile_mir_extended_scalar_superopt(
                                     }
                                 }
                                 other => {
-                                    ext_emit_load_loc(&mut asm, Gpr::Rcx, other)?;
-                                    ext_emit_load_loc(&mut asm, target, lloc)?;
+                                    emit_load_loc(&mut asm, Gpr::Rcx, other)?;
+                                    emit_load_loc(&mut asm, target, lloc)?;
                                     asm.push(SimdKitInst::superopt(SuperoptTypedInst::Rol64Cl(
                                         target,
                                     )));
                                 }
                             }
-                            ext_emit_store_loc(&mut asm, target, dloc)?;
+                            emit_store_loc(&mut asm, target, dloc)?;
                         }
                         MirBinOp::Add
                         | MirBinOp::Sub
@@ -2166,7 +1751,7 @@ pub fn compile_mir_extended_scalar_superopt(
                             // 3-operand `lea` fusion for non-destructive `Add`!
                             if *op == MirBinOp::Add {
                                 if let AssignedLoc::Reg(dp) = dloc {
-                                    let dr = ext_gpr_from_phys(dp)?;
+                                    let dr = gpr_from_phys(dp)?;
                                     if ext_try_emit_lea_disp(&mut asm, dr, lloc, rloc)?
                                         || ext_try_emit_lea_disp(&mut asm, dr, rloc, lloc)?
                                     {
@@ -2175,8 +1760,8 @@ pub fn compile_mir_extended_scalar_superopt(
                                     if let (AssignedLoc::Reg(lp), AssignedLoc::Reg(rp)) =
                                         (lloc, rloc)
                                     {
-                                        let lr = ext_gpr_from_phys(lp)?;
-                                        let rr = ext_gpr_from_phys(rp)?;
+                                        let lr = gpr_from_phys(lp)?;
+                                        let rr = gpr_from_phys(rp)?;
                                         if dr != lr && dr != rr {
                                             asm.push(SimdKitInst::superopt(
                                                 SuperoptTypedInst::LeaIdxDisp {
@@ -2191,40 +1776,25 @@ pub fn compile_mir_extended_scalar_superopt(
                                     }
                                 }
                             }
-                            let (alu, commutative) = match op {
-                                MirBinOp::Add => (AluOp::Add, true),
-                                MirBinOp::Sub => (AluOp::Sub, false),
-                                MirBinOp::Band => (AluOp::Band, true),
-                                MirBinOp::Bor => (AluOp::Bor, true),
-                                MirBinOp::Bxor => (AluOp::Bxor, true),
-                                _ => unreachable!(),
-                            };
+                            let (alu, commutative) = alu_op_and_commutative(*op);
                             if let AssignedLoc::Reg(dp) = dloc {
-                                let dr = ext_gpr_from_phys(dp)?;
-                                if let AssignedLoc::Const(c) = rloc {
-                                    if let Ok(imm32) = i32::try_from(c as i64) {
-                                        ext_emit_load_loc(&mut asm, dr, lloc)?;
-                                        if imm32 != 0 || *op == MirBinOp::Band {
-                                            ext_emit_alu_ri(&mut asm, alu, dr, imm32);
-                                        }
-                                        continue;
-                                    }
+                                let dr = gpr_from_phys(dp)?;
+                                if try_emit_alu_const_imm_opt_inc(
+                                    &mut asm, *op, alu, dr, lloc, rloc, true,
+                                )? {
+                                    continue;
                                 }
-                                if commutative {
-                                    if let AssignedLoc::Const(c) = lloc {
-                                        if let Ok(imm32) = i32::try_from(c as i64) {
-                                            ext_emit_load_loc(&mut asm, dr, rloc)?;
-                                            if imm32 != 0 || *op == MirBinOp::Band {
-                                                ext_emit_alu_ri(&mut asm, alu, dr, imm32);
-                                            }
-                                            continue;
-                                        }
-                                    }
+                                if commutative
+                                    && try_emit_alu_const_imm_opt_inc(
+                                        &mut asm, *op, alu, dr, rloc, lloc, true,
+                                    )?
+                                {
+                                    continue;
                                 }
                                 if let AssignedLoc::Reg(rp) = rloc {
-                                    let rr = ext_gpr_from_phys(rp)?;
+                                    let rr = gpr_from_phys(rp)?;
                                     if dr != rr {
-                                        ext_emit_load_loc(&mut asm, dr, lloc)?;
+                                        emit_load_loc(&mut asm, dr, lloc)?;
                                         asm.push(SimdKitInst::base(RegAllocInst::AluRR {
                                             op: alu,
                                             dst: dr,
@@ -2232,7 +1802,7 @@ pub fn compile_mir_extended_scalar_superopt(
                                         }));
                                         continue;
                                     } else if commutative {
-                                        let lr = ext_materialize(&mut asm, lloc, EXT_SCRATCH_A)?;
+                                        let lr = materialize_loc(&mut asm, lloc, EXT_SCRATCH_A)?;
                                         asm.push(SimdKitInst::base(RegAllocInst::AluRR {
                                             op: alu,
                                             dst: dr,
@@ -2242,7 +1812,7 @@ pub fn compile_mir_extended_scalar_superopt(
                                     }
                                 }
                                 if lloc == AssignedLoc::Reg(dp) {
-                                    let rr = ext_materialize(&mut asm, rloc, EXT_SCRATCH_B)?;
+                                    let rr = materialize_loc(&mut asm, rloc, EXT_SCRATCH_B)?;
                                     asm.push(SimdKitInst::base(RegAllocInst::AluRR {
                                         op: alu,
                                         dst: dr,
@@ -2251,36 +1821,40 @@ pub fn compile_mir_extended_scalar_superopt(
                                     continue;
                                 }
                             }
-                            if commutative {
-                                if let AssignedLoc::Const(c) = lloc {
-                                    if let Ok(imm32) = i32::try_from(c as i64) {
-                                        ext_emit_load_loc(&mut asm, EXT_SCRATCH_A, rloc)?;
-                                        if imm32 != 0 || *op == MirBinOp::Band {
-                                            ext_emit_alu_ri(&mut asm, alu, EXT_SCRATCH_A, imm32);
-                                        }
-                                        ext_emit_store_loc(&mut asm, EXT_SCRATCH_A, dloc)?;
-                                        continue;
-                                    }
-                                }
+                            if commutative
+                                && try_emit_alu_const_imm_opt_inc(
+                                    &mut asm,
+                                    *op,
+                                    alu,
+                                    EXT_SCRATCH_A,
+                                    rloc,
+                                    lloc,
+                                    true,
+                                )?
+                            {
+                                emit_store_loc(&mut asm, EXT_SCRATCH_A, dloc)?;
+                                continue;
                             }
-                            ext_emit_load_loc(&mut asm, EXT_SCRATCH_A, lloc)?;
-                            match rloc {
-                                AssignedLoc::Const(c) if i32::try_from(c as i64).is_ok() => {
-                                    let imm32 = (c as i64) as i32;
-                                    if imm32 != 0 || *op == MirBinOp::Band {
-                                        ext_emit_alu_ri(&mut asm, alu, EXT_SCRATCH_A, imm32);
-                                    }
-                                }
-                                other => {
-                                    let rr = ext_materialize(&mut asm, other, EXT_SCRATCH_B)?;
-                                    asm.push(SimdKitInst::base(RegAllocInst::AluRR {
-                                        op: alu,
-                                        dst: EXT_SCRATCH_A,
-                                        src: rr,
-                                    }));
-                                }
+                            if try_emit_alu_const_imm_opt_inc(
+                                &mut asm,
+                                *op,
+                                alu,
+                                EXT_SCRATCH_A,
+                                lloc,
+                                rloc,
+                                true,
+                            )? {
+                                emit_store_loc(&mut asm, EXT_SCRATCH_A, dloc)?;
+                                continue;
                             }
-                            ext_emit_store_loc(&mut asm, EXT_SCRATCH_A, dloc)?;
+                            emit_load_loc(&mut asm, EXT_SCRATCH_A, lloc)?;
+                            let rr = materialize_loc(&mut asm, rloc, EXT_SCRATCH_B)?;
+                            asm.push(SimdKitInst::base(RegAllocInst::AluRR {
+                                op: alu,
+                                dst: EXT_SCRATCH_A,
+                                src: rr,
+                            }));
+                            emit_store_loc(&mut asm, EXT_SCRATCH_A, dloc)?;
                         }
                         MirBinOp::Shl | MirBinOp::Shr => {
                             let sop = if *op == MirBinOp::Shl {
@@ -2288,7 +1862,7 @@ pub fn compile_mir_extended_scalar_superopt(
                             } else {
                                 ShiftOp::Shr
                             };
-                            let target = ext_target_gpr(dloc)?;
+                            let target = target_reg_or_scratch(dloc)?;
                             match rloc {
                                 AssignedLoc::Const(c) => {
                                     let shamt = (c & 63) as u8;
@@ -2296,8 +1870,8 @@ pub fn compile_mir_extended_scalar_superopt(
                                         if let (AssignedLoc::Reg(dp), AssignedLoc::Reg(lp)) =
                                             (dloc, lloc)
                                         {
-                                            let dr = ext_gpr_from_phys(dp)?;
-                                            let lr = ext_gpr_from_phys(lp)?;
+                                            let dr = gpr_from_phys(dp)?;
+                                            let lr = gpr_from_phys(lp)?;
                                             if dr != lr {
                                                 asm.push(SimdKitInst::superopt(
                                                     SuperoptTypedInst::LeaIdxDisp {
@@ -2311,7 +1885,7 @@ pub fn compile_mir_extended_scalar_superopt(
                                             }
                                         }
                                     }
-                                    ext_emit_load_loc(&mut asm, target, lloc)?;
+                                    emit_load_loc(&mut asm, target, lloc)?;
                                     if shamt == 1 {
                                         asm.push(SimdKitInst::base(RegAllocInst::ShiftOne {
                                             op: sop,
@@ -2326,15 +1900,15 @@ pub fn compile_mir_extended_scalar_superopt(
                                     }
                                 }
                                 other => {
-                                    ext_emit_load_loc(&mut asm, Gpr::Rcx, other)?;
-                                    ext_emit_load_loc(&mut asm, target, lloc)?;
+                                    emit_load_loc(&mut asm, Gpr::Rcx, other)?;
+                                    emit_load_loc(&mut asm, target, lloc)?;
                                     asm.push(SimdKitInst::base(RegAllocInst::ShiftCl {
                                         op: sop,
                                         dst: target,
                                     }));
                                 }
                             }
-                            ext_emit_store_loc(&mut asm, target, dloc)?;
+                            emit_store_loc(&mut asm, target, dloc)?;
                         }
                         MirBinOp::Eq
                         | MirBinOp::Ne
@@ -2342,12 +1916,12 @@ pub fn compile_mir_extended_scalar_superopt(
                         | MirBinOp::Ule
                         | MirBinOp::Slt
                         | MirBinOp::Sle => {
-                            let swapped = ext_emit_cmp_maybe_swap(&mut asm, lloc, rloc)?;
-                            let cc = ext_cmp_cc(*op, swapped);
-                            let target = ext_target_gpr(dloc)?;
+                            let swapped = emit_cmp_locs_maybe_swap(&mut asm, lloc, rloc)?;
+                            let cc = cmp_cc_swapped(*op, swapped);
+                            let target = target_reg_or_scratch(dloc)?;
                             asm.push(SimdKitInst::base(RegAllocInst::SetccAl(cc)));
                             asm.push(SimdKitInst::base(RegAllocInst::MovzxAl { dst: target }));
-                            ext_emit_store_loc(&mut asm, target, dloc)?;
+                            emit_store_loc(&mut asm, target, dloc)?;
                         }
                         MirBinOp::Udiv | MirBinOp::Urem => {
                             return Err(SharedRaError::UnsupportedOp {
@@ -2374,85 +1948,32 @@ pub fn compile_mir_extended_scalar_superopt(
                     if matches!(dloc, AssignedLoc::Dead | AssignedLoc::Const(_)) {
                         continue;
                     }
-                    let target = ext_target_gpr(dloc)?;
-                    let br = ext_materialize(&mut asm, loc_of(*base), EXT_SCRATCH_C)?;
+                    let target = target_reg_or_scratch(dloc)?;
+                    let br = materialize_loc(&mut asm, loc_of(*base), EXT_SCRATCH_C)?;
                     let idx_loc = loc_of(*idx);
-                    if let AssignedLoc::Const(c) = idx_loc {
-                        if let Ok(disp) = i32::try_from(c as i64) {
-                            let mw = match width {
-                                MirWidth::U8 => MemWidth::U8,
-                                MirWidth::U16 => MemWidth::U16,
-                                MirWidth::U32 => MemWidth::U32,
-                                MirWidth::U64 => MemWidth::U64,
-                            };
-                            asm.push(SimdKitInst::base(RegAllocInst::LoadMemDisp {
-                                width: mw,
-                                dst: target,
-                                base: br,
-                                disp: DispKind::shortest_for_base(br, disp),
-                            }));
-                            if *endian == MirEndian::Big {
-                                match width {
-                                    MirWidth::U8 => {}
-                                    MirWidth::U16 => asm
-                                        .push(SimdKitInst::base(RegAllocInst::Bswap16Reg(target))),
-                                    MirWidth::U32 => asm
-                                        .push(SimdKitInst::base(RegAllocInst::Bswap32Reg(target))),
-                                    MirWidth::U64 => asm
-                                        .push(SimdKitInst::base(RegAllocInst::Bswap64Reg(target))),
-                                }
-                            }
-                            ext_emit_store_loc(&mut asm, target, dloc)?;
-                            continue;
-                        }
+                    if try_emit_ram_load_disp(&mut asm, *width, *endian, target, br, idx_loc, dloc)?
+                    {
+                        continue;
                     }
-                    let ir = ext_materialize(&mut asm, idx_loc, EXT_SCRATCH_B)?;
-                    match width {
-                        MirWidth::U8 => {
-                            asm.push(SimdKitInst::base(RegAllocInst::LoadMemIdxSubCompact {
-                                width: SubWidth::U8,
-                                dst: target,
-                                base: br,
-                                idx: ir,
-                            }))
-                        }
-                        MirWidth::U16 => {
-                            asm.push(SimdKitInst::base(RegAllocInst::LoadMemIdxSubCompact {
-                                width: SubWidth::U16,
-                                dst: target,
-                                base: br,
-                                idx: ir,
-                            }))
-                        }
-                        MirWidth::U32 => {
-                            asm.push(SimdKitInst::base(RegAllocInst::LoadMemIdxSubCompact {
-                                width: SubWidth::U32,
-                                dst: target,
-                                base: br,
-                                idx: ir,
-                            }))
-                        }
-                        MirWidth::U64 => asm.push(SimdKitInst::base(RegAllocInst::LoadMemIdx {
+                    let ir = materialize_loc(&mut asm, idx_loc, EXT_SCRATCH_B)?;
+                    let load_inst = match sub_width_for_mir(*width) {
+                        Some(sub) => RegAllocInst::LoadMemIdxSubCompact {
+                            width: sub,
                             dst: target,
                             base: br,
                             idx: ir,
-                        })),
-                    }
+                        },
+                        None => RegAllocInst::LoadMemIdx {
+                            dst: target,
+                            base: br,
+                            idx: ir,
+                        },
+                    };
+                    asm.push(SimdKitInst::base(load_inst));
                     if *endian == MirEndian::Big {
-                        match width {
-                            MirWidth::U8 => {}
-                            MirWidth::U16 => {
-                                asm.push(SimdKitInst::base(RegAllocInst::Bswap16Reg(target)))
-                            }
-                            MirWidth::U32 => {
-                                asm.push(SimdKitInst::base(RegAllocInst::Bswap32Reg(target)))
-                            }
-                            MirWidth::U64 => {
-                                asm.push(SimdKitInst::base(RegAllocInst::Bswap64Reg(target)))
-                            }
-                        }
+                        emit_bswap(&mut asm, *width, target);
                     }
-                    ext_emit_store_loc(&mut asm, target, dloc)?;
+                    emit_store_loc(&mut asm, target, dloc)?;
                 }
                 MirInst::Store {
                     region: MirMemRegion::Ram,
@@ -2462,75 +1983,33 @@ pub fn compile_mir_extended_scalar_superopt(
                     idx,
                     val,
                 } => {
-                    let br = ext_materialize(&mut asm, loc_of(*base), EXT_SCRATCH_C)?;
+                    let br = materialize_loc(&mut asm, loc_of(*base), EXT_SCRATCH_C)?;
                     let vr = if *endian == MirEndian::Big && *width != MirWidth::U8 {
-                        ext_emit_load_loc(&mut asm, EXT_SCRATCH_A, loc_of(*val))?;
-                        match width {
-                            MirWidth::U8 => {}
-                            MirWidth::U16 => {
-                                asm.push(SimdKitInst::base(RegAllocInst::Bswap16Reg(EXT_SCRATCH_A)))
-                            }
-                            MirWidth::U32 => {
-                                asm.push(SimdKitInst::base(RegAllocInst::Bswap32Reg(EXT_SCRATCH_A)))
-                            }
-                            MirWidth::U64 => {
-                                asm.push(SimdKitInst::base(RegAllocInst::Bswap64Reg(EXT_SCRATCH_A)))
-                            }
-                        }
+                        emit_load_loc(&mut asm, EXT_SCRATCH_A, loc_of(*val))?;
+                        emit_bswap(&mut asm, *width, EXT_SCRATCH_A);
                         EXT_SCRATCH_A
                     } else {
-                        ext_materialize(&mut asm, loc_of(*val), EXT_SCRATCH_A)?
+                        materialize_loc(&mut asm, loc_of(*val), EXT_SCRATCH_A)?
                     };
                     let idx_loc = loc_of(*idx);
-                    if let AssignedLoc::Const(c) = idx_loc {
-                        if let Ok(disp) = i32::try_from(c as i64) {
-                            let mw = match width {
-                                MirWidth::U8 => MemWidth::U8,
-                                MirWidth::U16 => MemWidth::U16,
-                                MirWidth::U32 => MemWidth::U32,
-                                MirWidth::U64 => MemWidth::U64,
-                            };
-                            asm.push(SimdKitInst::base(RegAllocInst::StoreMemDisp {
-                                width: mw,
-                                base: br,
-                                disp: DispKind::shortest_for_base(br, disp),
-                                src: vr,
-                            }));
-                            continue;
-                        }
+                    if try_emit_ram_store_disp(&mut asm, *width, br, vr, idx_loc) {
+                        continue;
                     }
-                    let ir = ext_materialize(&mut asm, idx_loc, EXT_SCRATCH_B)?;
-                    match width {
-                        MirWidth::U8 => {
-                            asm.push(SimdKitInst::base(RegAllocInst::StoreMemIdxSubCompact {
-                                width: SubWidth::U8,
-                                base: br,
-                                idx: ir,
-                                src: vr,
-                            }))
-                        }
-                        MirWidth::U16 => {
-                            asm.push(SimdKitInst::base(RegAllocInst::StoreMemIdxSubCompact {
-                                width: SubWidth::U16,
-                                base: br,
-                                idx: ir,
-                                src: vr,
-                            }))
-                        }
-                        MirWidth::U32 => {
-                            asm.push(SimdKitInst::base(RegAllocInst::StoreMemIdxSubCompact {
-                                width: SubWidth::U32,
-                                base: br,
-                                idx: ir,
-                                src: vr,
-                            }))
-                        }
-                        MirWidth::U64 => asm.push(SimdKitInst::base(RegAllocInst::StoreMemIdx {
+                    let ir = materialize_loc(&mut asm, idx_loc, EXT_SCRATCH_B)?;
+                    let store_inst = match sub_width_for_mir(*width) {
+                        Some(sub) => RegAllocInst::StoreMemIdxSubCompact {
+                            width: sub,
                             base: br,
                             idx: ir,
                             src: vr,
-                        })),
-                    }
+                        },
+                        None => RegAllocInst::StoreMemIdx {
+                            base: br,
+                            idx: ir,
+                            src: vr,
+                        },
+                    };
+                    asm.push(SimdKitInst::base(store_inst));
                 }
                 MirInst::BoundsCheck {
                     value,
@@ -2539,14 +2018,14 @@ pub fn compile_mir_extended_scalar_superopt(
                     site_id: _,
                 } => {
                     let swapped =
-                        ext_emit_cmp_maybe_swap(&mut asm, loc_of(*value), loc_of(*limit))?;
+                        emit_cmp_locs_maybe_swap(&mut asm, loc_of(*value), loc_of(*limit))?;
                     let ok_lbl = asm.new_label();
                     let cmp_op = if *inclusive {
                         MirBinOp::Ule
                     } else {
                         MirBinOp::Ult
                     };
-                    asm.jcc(ext_cmp_cc(cmp_op, swapped), ok_lbl);
+                    asm.jcc(cmp_cc_swapped(cmp_op, swapped), ok_lbl);
                     asm.push(SimdKitInst::base(RegAllocInst::Int3));
                     asm.bind_label(ok_lbl);
                 }
@@ -2561,10 +2040,8 @@ pub fn compile_mir_extended_scalar_superopt(
 
         match &blk.terminator {
             MirTerminator::Jump(edge) => {
-                ext_emit_edge_copies(&mut asm, &opt_mir, &alloc, edge)?;
-                if next_block != Some(edge.target) {
-                    asm.jmp(block_labels[&edge.target]);
-                }
+                emit_edge_parallel_copies(&mut asm, &opt_mir, &alloc, edge)?;
+                emit_jmp_if_not_fallthrough(&mut asm, next_block, edge.target, &block_labels);
             }
             MirTerminator::CondBranch {
                 cond,
@@ -2572,48 +2049,37 @@ pub fn compile_mir_extended_scalar_superopt(
                 else_edge,
             } => {
                 let (cc_true, cc_false) = if let Some((_, cmp_op, lhs, rhs)) = fused_tail_cmp {
-                    let swapped = ext_emit_cmp_maybe_swap(&mut asm, loc_of(lhs), loc_of(rhs))?;
-                    let t = ext_cmp_cc(cmp_op, swapped);
-                    (t, ext_invert_cc(t))
+                    let swapped = emit_cmp_locs_maybe_swap(&mut asm, loc_of(lhs), loc_of(rhs))?;
+                    let t = cmp_cc_swapped(cmp_op, swapped);
+                    (t, invert_cc(t))
                 } else {
                     match loc_of(*cond) {
                         AssignedLoc::Reg(p) => {
-                            asm.push(SimdKitInst::base(RegAllocInst::TestSelf(
-                                ext_gpr_from_phys(p)?,
-                            )));
+                            asm.push(SimdKitInst::base(RegAllocInst::TestSelf(gpr_from_phys(p)?)));
                         }
                         other => {
-                            ext_emit_load_loc(&mut asm, EXT_SCRATCH_A, other)?;
+                            emit_load_loc(&mut asm, EXT_SCRATCH_A, other)?;
                             asm.push(SimdKitInst::base(RegAllocInst::TestSelf(EXT_SCRATCH_A)));
                         }
                     }
                     (CondCode::Ne, CondCode::Eq)
                 };
-                let then_has = !opt_mir.blocks[then_edge.target.index()].params.is_empty();
-                let else_has = !opt_mir.blocks[else_edge.target.index()].params.is_empty();
-                if !then_has && !else_has {
-                    if next_block == Some(then_edge.target) {
-                        asm.jcc(cc_false, block_labels[&else_edge.target]);
-                    } else if next_block == Some(else_edge.target) {
-                        asm.jcc(cc_true, block_labels[&then_edge.target]);
-                    } else {
-                        asm.jcc(cc_true, block_labels[&then_edge.target]);
-                        asm.jmp(block_labels[&else_edge.target]);
-                    }
-                } else {
-                    let else_tramp = asm.new_label();
-                    asm.jcc(cc_false, else_tramp);
-                    ext_emit_edge_copies(&mut asm, &opt_mir, &alloc, then_edge)?;
-                    asm.jmp(block_labels[&then_edge.target]);
-                    asm.bind_label(else_tramp);
-                    ext_emit_edge_copies(&mut asm, &opt_mir, &alloc, else_edge)?;
-                    if next_block != Some(else_edge.target) {
-                        asm.jmp(block_labels[&else_edge.target]);
-                    }
-                }
+                emit_cond_branch_edges(
+                    &mut asm,
+                    &opt_mir,
+                    &alloc,
+                    CondBranchEmit {
+                        then_edge,
+                        else_edge,
+                        cc_true,
+                        cc_false,
+                        next_block,
+                    },
+                    &block_labels,
+                )?;
             }
             MirTerminator::Return { value } => {
-                ext_emit_load_loc(&mut asm, Gpr::Rax, loc_of(*value))?;
+                emit_load_loc(&mut asm, Gpr::Rax, loc_of(*value))?;
                 if next_block.is_some() {
                     asm.jmp(epilogue_label);
                 }
@@ -2625,14 +2091,12 @@ pub fn compile_mir_extended_scalar_superopt(
     }
 
     asm.bind_label(epilogue_label);
-    ext_emit_stack_adjust(&mut asm, AluOp::Add, alloc.frame.frame_bytes)?;
+    emit_stack_adjust(&mut asm, AluOp::Add, alloc.frame.frame_bytes)?;
     if alloc.frame.uses_frame_pointer {
         asm.push(SimdKitInst::base(RegAllocInst::PopReg(Gpr::Rbp)));
     }
     for &p in alloc.frame.callee_saved_regs.iter().rev() {
-        asm.push(SimdKitInst::base(RegAllocInst::PopReg(ext_gpr_from_phys(
-            p,
-        )?)));
+        asm.push(SimdKitInst::base(RegAllocInst::PopReg(gpr_from_phys(p)?)));
     }
     asm.push(SimdKitInst::base(RegAllocInst::Ret));
 
@@ -2994,10 +2458,7 @@ pub fn detect_holdable_loop_cells(
     let (_succs, preds) = func.cfg_edges();
 
     for lp in &func.loops {
-        if lp.body_blocks.len() != 1
-            || lp.body_entry_block != lp.latch_block
-            || !lp.body_blocks.contains(&lp.body_entry_block)
-        {
+        if !is_single_block_loop(lp) {
             continue;
         }
         let hdr_id = lp.header_block;
@@ -3023,9 +2484,8 @@ pub fn detect_holdable_loop_cells(
         {
             continue;
         }
-        match &pre_blk.terminator {
-            MirTerminator::Jump(edge) if edge.target == hdr_id && edge.args.is_empty() => {}
-            _ => continue,
+        if !is_empty_jump_to(&pre_blk.terminator, hdr_id) {
+            continue;
         }
         match &hdr_blk.terminator {
             MirTerminator::CondBranch {
@@ -3038,9 +2498,8 @@ pub fn detect_holdable_loop_cells(
                 && else_edge.args.is_empty() => {}
             _ => continue,
         }
-        match &body_blk.terminator {
-            MirTerminator::Jump(edge) if edge.target == hdr_id && edge.args.is_empty() => {}
-            _ => continue,
+        if !is_empty_jump_to(&body_blk.terminator, hdr_id) {
+            continue;
         }
 
         // Collect all vregs mutated inside the loop header or body.
@@ -3121,17 +2580,16 @@ pub fn detect_holdable_loop_cells(
                                 }
                             }
                         } else if op == MirBinOp::Mul {
-                            if lhs == lp.iter_vreg {
-                                if let Some(&c) = known_consts.get(&rhs) {
-                                    if c <= MAX_PREWRAP_STRIDE {
-                                        affine_strides.insert(dst, c);
-                                    }
-                                }
+                            let other = if lhs == lp.iter_vreg {
+                                Some(rhs)
                             } else if rhs == lp.iter_vreg {
-                                if let Some(&c) = known_consts.get(&lhs) {
-                                    if c <= MAX_PREWRAP_STRIDE {
-                                        affine_strides.insert(dst, c);
-                                    }
+                                Some(lhs)
+                            } else {
+                                None
+                            };
+                            if let Some(&c) = other.and_then(|v| known_consts.get(&v)) {
+                                if c <= MAX_PREWRAP_STRIDE {
+                                    affine_strides.insert(dst, c);
                                 }
                             }
                         }
@@ -3148,36 +2606,26 @@ pub fn detect_holdable_loop_cells(
                     dst,
                     base,
                     idx,
-                } => {
-                    known_consts.remove(&dst);
-                    affine_strides.remove(&dst);
-                    let rec = RamAccessRecord {
-                        base,
-                        idx,
-                        width,
-                        endian,
-                        is_write: false,
-                        count_vreg: lp.count_vreg,
-                    };
-                    if !tracker.record_access(rec, &loop_mutated, &affine_strides, secret_vregs) {
-                        valid_body = false;
-                        break;
-                    }
                 }
-                MirInst::Store {
+                | MirInst::Store {
                     region: MirMemRegion::Ram,
                     width,
                     endian,
                     base,
                     idx,
-                    val: _,
+                    val: dst,
                 } => {
+                    let is_write = matches!(inst, MirInst::Store { .. });
+                    if !is_write {
+                        known_consts.remove(&dst);
+                        affine_strides.remove(&dst);
+                    }
                     let rec = RamAccessRecord {
                         base,
                         idx,
                         width,
                         endian,
-                        is_write: true,
+                        is_write,
                         count_vreg: lp.count_vreg,
                     };
                     if !tracker.record_access(rec, &loop_mutated, &affine_strides, secret_vregs) {

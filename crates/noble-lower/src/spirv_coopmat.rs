@@ -397,25 +397,18 @@ pub enum CoopMatSpirvInst {
 }
 
 fn encode_spv_string(s: &str, out: &mut Vec<u32>) {
-    let bytes = s.as_bytes();
-    let total = bytes.len() + 1;
-    let words = total.div_ceil(4);
-    for w_idx in 0..words {
-        let mut chunk = [0u8; 4];
-        for (b, slot) in chunk.iter_mut().enumerate() {
-            let p = w_idx * 4 + b;
-            if p < bytes.len() {
-                *slot = bytes[p];
-            }
-        }
-        out.push(u32::from_le_bytes(chunk));
+    let mut raw = Vec::with_capacity(s.len() + 1);
+    raw.extend_from_slice(s.as_bytes());
+    raw.push(0);
+    for chunk in raw.chunks(4) {
+        let mut word = [0u8; 4];
+        word[..chunk.len()].copy_from_slice(chunk);
+        out.push(u32::from_le_bytes(word));
     }
 }
 
 fn push_spv_prefix_and_tail(out: &mut Vec<u32>, opcode: u16, head: &[u32], tail: &[u32]) {
-    let mut ops = Vec::with_capacity(head.len() + tail.len());
-    ops.extend_from_slice(head);
-    ops.extend_from_slice(tail);
+    let ops = [head, tail].concat();
     push_spv_words(out, opcode, &ops);
 }
 
