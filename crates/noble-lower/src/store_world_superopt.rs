@@ -23,7 +23,10 @@ use noble_ssa::nssa_store_world_ir::{
 use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 
 use crate::nssa_call_emit::package_linked_pic_elf64_so;
-use crate::shared_ra::kits::x86_64::{regalloc_inst_effect, RaInstEffect as InstEffect};
+use crate::shared_ra::kits::x86_64::{
+    backward_dead_def_elim, forward_bb_value_numbering, regalloc_inst_effect, PeepholeInst,
+    RaInstEffect as InstEffect,
+};
 use crate::store_world_locations::{
     location_report, EmittedLoop, ImageFacts, LocationReport, SlotLocation,
 };
@@ -499,7 +502,8 @@ fn flatten_pairs<'a>(stmt: &'a StoreWorldStmt, out: &mut Vec<&'a StoreWorldStmt>
     }
 }
 
-fn collect_written_slots(stmt: &StoreWorldStmt, out: &mut BTreeMap<usize, usize>) {
+/// Count writes per SSA slot inside `stmt` (`dst` adds 1; `ForLoop::iter_slot` adds 2).
+pub fn collect_written_slots(stmt: &StoreWorldStmt, out: &mut BTreeMap<usize, usize>) {
     match stmt {
         StoreWorldStmt::Nop
         | StoreWorldStmt::Store { .. }
@@ -533,6 +537,13 @@ fn collect_written_slots(stmt: &StoreWorldStmt, out: &mut BTreeMap<usize, usize>
             collect_written_slots(b, out);
         }
     }
+}
+
+/// Collect the unique set of SSA slots written anywhere inside `stmt`.
+pub fn collect_written_slot_set(stmt: &StoreWorldStmt) -> BTreeSet<usize> {
+    let mut counts = BTreeMap::new();
+    collect_written_slots(stmt, &mut counts);
+    counts.into_keys().collect()
 }
 
 fn collect_scoped_single_def_consts(
@@ -1292,42 +1303,6 @@ fn find_fused_conds(
     }
 }
 
-fn collect_written_slot_set(stmt: &StoreWorldStmt, out: &mut BTreeSet<usize>) {
-    match stmt {
-        StoreWorldStmt::Pair(a, b) => {
-            collect_written_slot_set(a, out);
-            collect_written_slot_set(b, out);
-        }
-        StoreWorldStmt::SetConst { dst, .. }
-        | StoreWorldStmt::Copy { dst, .. }
-        | StoreWorldStmt::BinOp { dst, .. }
-        | StoreWorldStmt::Load { dst, .. }
-        | StoreWorldStmt::LoadBE { dst, .. }
-        | StoreWorldStmt::Call { dst, .. }
-        | StoreWorldStmt::CallSW { dst, .. } => {
-            out.insert(*dst);
-        }
-        StoreWorldStmt::IfNz {
-            then_body,
-            else_body,
-            ..
-        } => {
-            collect_written_slot_set(then_body, out);
-            collect_written_slot_set(else_body, out);
-        }
-        StoreWorldStmt::ForLoop {
-            iter_slot, body, ..
-        } => {
-            out.insert(*iter_slot);
-            collect_written_slot_set(body, out);
-        }
-        StoreWorldStmt::Store { .. }
-        | StoreWorldStmt::StoreBE { .. }
-        | StoreWorldStmt::BreakIf { .. }
-        | StoreWorldStmt::Nop => {}
-    }
-}
-
 /// Detect single-assignment `%addr_idx = i64.add %base_idx, const` slots consumed solely as the
 /// `idx` operand of RAM `Load`/`Store`/`LoadBE`/`StoreBE`, where EVERY use of `%addr_idx` is
 /// dominated by its definition and `%base_idx` is provably never mutated between definition and
@@ -1454,9 +1429,8 @@ fn find_foldable_addr_indices(
             } => {
                 ctx.non_mem_idx_uses.insert(*count_slot);
                 ctx.non_mem_idx_uses.insert(*iter_slot);
-                let mut loop_written = BTreeSet::new();
+                let mut loop_written = collect_written_slot_set(body);
                 loop_written.insert(*iter_slot);
-                collect_written_slot_set(body, &mut loop_written);
                 // Any pre-loop binding written (or whose base_idx is written) anywhere inside the
                 // loop is invalidated before entering the loop body across all iterations.
                 for &s in &loop_written {
@@ -5607,28 +5581,6 @@ impl<'a> SuperoptEmitter<'a> {
 // Pass 4: Post-Emission Basic-Block Machine Peephole & Spill/Move Optimizer
 // ============================================================================
 
-fn load_spill_info(inst: SuperoptTypedInst) -> Option<(Gpr, u32)> {
-    match inst {
-        SuperoptTypedInst::Base(RegAllocInst::LoadSpill { dst, disp8 }) => {
-            Some((dst, u32::from(disp8)))
-        }
-        SuperoptTypedInst::Base(RegAllocInst::LoadSpillNeg128 { dst }) => Some((dst, 128)),
-        SuperoptTypedInst::Base(RegAllocInst::LoadSpill32 { dst, disp32 }) => Some((dst, disp32)),
-        _ => None,
-    }
-}
-
-fn store_spill_info(inst: SuperoptTypedInst) -> Option<(u32, Gpr)> {
-    match inst {
-        SuperoptTypedInst::Base(RegAllocInst::StoreSpill { disp8, src }) => {
-            Some((u32::from(disp8), src))
-        }
-        SuperoptTypedInst::Base(RegAllocInst::StoreSpillNeg128 { src }) => Some((128, src)),
-        SuperoptTypedInst::Base(RegAllocInst::StoreSpill32 { disp32, src }) => Some((disp32, src)),
-        _ => None,
-    }
-}
-
 const fn rbit(g: Gpr) -> u16 {
     1u16 << g.enc()
 }
@@ -6026,6 +5978,31 @@ fn forward_superopt_read_operands(
     }
 }
 
+impl PeepholeInst for SuperoptTypedInst {
+    fn as_base_regalloc(self) -> Option<RegAllocInst> {
+        match self {
+            SuperoptTypedInst::Base(base) => Some(base),
+            _ => None,
+        }
+    }
+
+    fn from_base_regalloc(inst: RegAllocInst) -> Self {
+        SuperoptTypedInst::Base(inst)
+    }
+
+    fn inst_effect(self) -> InstEffect {
+        superopt_inst_effect(self)
+    }
+
+    fn forward_read_operands(
+        self,
+        reg_vn: &[u32; 16],
+        reg_copy_src: &[Option<Gpr>; 16],
+    ) -> (Self, bool) {
+        forward_superopt_read_operands(self, reg_vn, reg_copy_src)
+    }
+}
+
 /// Basic-block value-numbering, store-to-reload forwarding, dead-store/dead-move elimination,
 /// `mov + add/sub -> lea` fusion, redundant `test` elision, and fallthrough `jmp` elimination.
 /// Preserves every `LabelId` and emits strictly valid [`SuperoptTypedInst`] encodings.
@@ -6033,370 +6010,46 @@ fn optimize_superopt_asm(
     asm: TypedAsmProgram<SuperoptTypedInst>,
     stats: &mut SuperoptPassStats,
 ) -> TypedAsmProgram<SuperoptTypedInst> {
+    // Prefer non-scratch allocatable regs first so forwarded sources stay live longer.
+    const SUPEROPT_PREF_GPRS: [Gpr; 14] = [
+        Gpr::Rdi,
+        Gpr::Rsi,
+        Gpr::R8,
+        Gpr::R9,
+        Gpr::R10,
+        Gpr::R11,
+        Gpr::Rbx,
+        Gpr::R12,
+        Gpr::R13,
+        Gpr::R14,
+        Gpr::R15,
+        Gpr::Rax,
+        Gpr::Rcx,
+        Gpr::Rdx,
+    ];
     let mut items: Vec<TypedAsmItem<SuperoptTypedInst>> = asm.items().to_vec();
 
     for _round in 0..3 {
         let mut changed = false;
 
         // --- Sub-pass 1: Forward basic-block value-numbering & spill/const/move forwarding ---
-        {
-            let mut out: Vec<TypedAsmItem<SuperoptTypedInst>> = Vec::with_capacity(items.len());
-            let mut reg_vn: [u32; 16] = [0; 16];
-            let mut reg_copy_src: [Option<Gpr>; 16] = [None; 16];
-            let mut next_vn: u32 = 0;
-            let mut const_vn: BTreeMap<u64, u32> = BTreeMap::new();
-            let mut vn_const: BTreeMap<u32, u64> = BTreeMap::new();
-            let mut spill_vn: BTreeMap<u32, u32> = BTreeMap::new();
-
-            let reset_bb = |reg_vn: &mut [u32; 16],
-                            reg_copy_src: &mut [Option<Gpr>; 16],
-                            next_vn: &mut u32,
-                            const_vn: &mut BTreeMap<u64, u32>,
-                            vn_const: &mut BTreeMap<u32, u64>,
-                            spill_vn: &mut BTreeMap<u32, u32>| {
-                for (idx, slot) in reg_vn.iter_mut().enumerate() {
-                    *slot = idx as u32;
-                }
-                *reg_copy_src = [None; 16];
-                *next_vn = 16;
-                const_vn.clear();
-                vn_const.clear();
-                spill_vn.clear();
-            };
-            reset_bb(
-                &mut reg_vn,
-                &mut reg_copy_src,
-                &mut next_vn,
-                &mut const_vn,
-                &mut vn_const,
-                &mut spill_vn,
-            );
-
-            let kill_copy_src = |reg_copy_src: &mut [Option<Gpr>; 16], dst: Gpr| {
-                reg_copy_src[usize::from(dst.enc())] = None;
-                for slot in reg_copy_src.iter_mut() {
-                    if *slot == Some(dst) {
-                        *slot = None;
-                    }
-                }
-            };
-
-            let find_reg_with_vn = |reg_vn: &[u32; 16], target_vn: u32| -> Option<Gpr> {
-                // Prefer non-scratch allocatable regs first so forwarded sources stay live longer!
-                const PREF_GPRS: [Gpr; 14] = [
-                    Gpr::Rdi,
-                    Gpr::Rsi,
-                    Gpr::R8,
-                    Gpr::R9,
-                    Gpr::R10,
-                    Gpr::R11,
-                    Gpr::Rbx,
-                    Gpr::R12,
-                    Gpr::R13,
-                    Gpr::R14,
-                    Gpr::R15,
-                    Gpr::Rax,
-                    Gpr::Rcx,
-                    Gpr::Rdx,
-                ];
-                PREF_GPRS
-                    .into_iter()
-                    .find(|&g| reg_vn[usize::from(g.enc())] == target_vn)
-            };
-
-            for idx in 0..items.len() {
-                let item = items[idx];
-                match item {
-                    TypedAsmItem::Label(_)
-                    | TypedAsmItem::JccLabel { .. }
-                    | TypedAsmItem::JmpLabel { .. }
-                    | TypedAsmItem::CallSite { .. } => {
-                        reset_bb(
-                            &mut reg_vn,
-                            &mut reg_copy_src,
-                            &mut next_vn,
-                            &mut const_vn,
-                            &mut vn_const,
-                            &mut spill_vn,
-                        );
-                        out.push(item);
-                    }
-                    TypedAsmItem::Inst(raw_inst) => {
-                        let raw_eff = superopt_inst_effect(raw_inst);
-                        if raw_eff.barrier {
-                            reset_bb(
-                                &mut reg_vn,
-                                &mut reg_copy_src,
-                                &mut next_vn,
-                                &mut const_vn,
-                                &mut vn_const,
-                                &mut spill_vn,
-                            );
-                            out.push(item);
-                            continue;
-                        }
-
-                        // 1. Redundant MovRR elimination & alias propagation.
-                        if let SuperoptTypedInst::Base(RegAllocInst::MovRR { dst, src }) = raw_inst
-                        {
-                            let actual_src = match reg_copy_src[usize::from(src.enc())] {
-                                Some(orig)
-                                    if orig != Gpr::Rsp
-                                        && orig != Gpr::Rbp
-                                        && reg_vn[usize::from(orig.enc())]
-                                            == reg_vn[usize::from(src.enc())] =>
-                                {
-                                    orig
-                                }
-                                _ => src,
-                            };
-                            let s_vn = reg_vn[usize::from(actual_src.enc())];
-                            if reg_vn[usize::from(dst.enc())] == s_vn {
-                                stats.peephole_moves_elided += 1;
-                                changed = true;
-                                continue;
-                            }
-                            if actual_src != src {
-                                changed = true;
-                            }
-                            kill_copy_src(&mut reg_copy_src, dst);
-                            reg_vn[usize::from(dst.enc())] = s_vn;
-                            reg_copy_src[usize::from(dst.enc())] = Some(actual_src);
-                            out.push(TypedAsmItem::Inst(SuperoptTypedInst::Base(
-                                RegAllocInst::MovRR {
-                                    dst,
-                                    src: actual_src,
-                                },
-                            )));
-                            continue;
-                        }
-
-                        // 2. Redundant constant materialization elimination / 10B movabs -> 3B mov r, r.
-                        let const_def = match raw_inst {
-                            SuperoptTypedInst::Base(RegAllocInst::XorSelf32 { dst }) => {
-                                let next_reads_flags = items.get(idx + 1).is_some_and(|ni| {
-                                    matches!(ni, TypedAsmItem::JccLabel { .. })
-                                        || matches!(
-                                            ni,
-                                            TypedAsmItem::Inst(i)
-                                                if superopt_inst_effect(*i).reads_flags
-                                        )
-                                });
-                                Some((dst, 0u64, false, !next_reads_flags))
-                            }
-                            SuperoptTypedInst::Base(RegAllocInst::MovImm32Z { dst, imm }) => {
-                                Some((dst, u64::from(imm), false, true))
-                            }
-                            SuperoptTypedInst::Base(RegAllocInst::MovImm32S { dst, imm }) => {
-                                Some((dst, (imm as i64) as u64, false, true))
-                            }
-                            SuperoptTypedInst::Base(RegAllocInst::MovImm64 { dst, imm }) => {
-                                Some((dst, imm, true, true))
-                            }
-                            _ => None,
-                        };
-                        if let Some((dst, cval, is_mov64, can_elide)) = const_def {
-                            let cur_vn = reg_vn[usize::from(dst.enc())];
-                            if can_elide && vn_const.get(&cur_vn).copied() == Some(cval) {
-                                stats.peephole_moves_elided += 1;
-                                changed = true;
-                                continue;
-                            }
-                            let c_vn = *const_vn.entry(cval).or_insert_with(|| {
-                                let v = next_vn;
-                                next_vn += 1;
-                                vn_const.insert(v, cval);
-                                v
-                            });
-                            if is_mov64 {
-                                if let Some(holder) = find_reg_with_vn(&reg_vn, c_vn) {
-                                    if holder != dst {
-                                        kill_copy_src(&mut reg_copy_src, dst);
-                                        reg_vn[usize::from(dst.enc())] = c_vn;
-                                        reg_copy_src[usize::from(dst.enc())] = Some(holder);
-                                        out.push(TypedAsmItem::Inst(SuperoptTypedInst::Base(
-                                            RegAllocInst::MovRR { dst, src: holder },
-                                        )));
-                                        stats.peephole_moves_elided += 1;
-                                        changed = true;
-                                        continue;
-                                    }
-                                }
-                            }
-                            kill_copy_src(&mut reg_copy_src, dst);
-                            reg_vn[usize::from(dst.enc())] = c_vn;
-                            out.push(item);
-                            continue;
-                        }
-
-                        // Forward copy-source operands into read-only slots before processing!
-                        let (inst, fwd_changed) =
-                            forward_superopt_read_operands(raw_inst, &reg_vn, &reg_copy_src);
-                        if fwd_changed {
-                            changed = true;
-                        }
-                        let eff = superopt_inst_effect(inst);
-
-                        // 3. Redundant StoreSpill elimination & spill value recording.
-                        if let Some((off, src)) = store_spill_info(inst) {
-                            let s_vn = reg_vn[usize::from(src.enc())];
-                            if spill_vn.get(&off).copied() == Some(s_vn) {
-                                stats.peephole_spills_elided += 1;
-                                changed = true;
-                                continue;
-                            }
-                            spill_vn.insert(off, s_vn);
-                            out.push(TypedAsmItem::Inst(inst));
-                            continue;
-                        }
-
-                        // 4. Store-to-reload & duplicate-reload forwarding (`LoadSpill` -> nop or `MovRR`).
-                        if let Some((dst, off)) = load_spill_info(inst) {
-                            if let Some(&s_vn) = spill_vn.get(&off) {
-                                if reg_vn[usize::from(dst.enc())] == s_vn {
-                                    stats.peephole_spills_elided += 1;
-                                    changed = true;
-                                    continue;
-                                }
-                                if let Some(holder) = find_reg_with_vn(&reg_vn, s_vn) {
-                                    kill_copy_src(&mut reg_copy_src, dst);
-                                    reg_vn[usize::from(dst.enc())] = s_vn;
-                                    reg_copy_src[usize::from(dst.enc())] = Some(holder);
-                                    out.push(TypedAsmItem::Inst(SuperoptTypedInst::Base(
-                                        RegAllocInst::MovRR { dst, src: holder },
-                                    )));
-                                    stats.peephole_spills_elided += 1;
-                                    changed = true;
-                                    continue;
-                                }
-                                kill_copy_src(&mut reg_copy_src, dst);
-                                reg_vn[usize::from(dst.enc())] = s_vn;
-                                out.push(TypedAsmItem::Inst(inst));
-                                continue;
-                            }
-                            let fresh = next_vn;
-                            next_vn += 1;
-                            kill_copy_src(&mut reg_copy_src, dst);
-                            reg_vn[usize::from(dst.enc())] = fresh;
-                            spill_vn.insert(off, fresh);
-                            out.push(TypedAsmItem::Inst(inst));
-                            continue;
-                        }
-
-                        // 5. General instruction: assign fresh value numbers to every defined GPR.
-                        if eff.defs_mask != 0 {
-                            for enc in 0..16u8 {
-                                if (eff.defs_mask & (1u16 << enc)) != 0 {
-                                    if let Ok(g) = Gpr::from_enc(enc) {
-                                        kill_copy_src(&mut reg_copy_src, g);
-                                    }
-                                    reg_vn[usize::from(enc)] = next_vn;
-                                    next_vn += 1;
-                                }
-                            }
-                        }
-                        out.push(TypedAsmItem::Inst(inst));
-                    }
-                }
-            }
-            items = out;
+        let forward = forward_bb_value_numbering(&items, &SUPEROPT_PREF_GPRS);
+        stats.peephole_spills_elided += forward.spills_elided;
+        stats.peephole_moves_elided += forward.moves_elided;
+        if forward.changed {
+            changed = true;
         }
+        items = forward.items;
 
         // --- Sub-pass 2: Backward basic-block dead-def, dead-spill-store & flag-liveness ---
-        let mut flags_live_after = vec![true; items.len()];
-        let mut keep = vec![true; items.len()];
-        {
-            let mut live_regs: u16 = 0xFFFF;
-            let mut flags_live: bool = true;
-            let mut dead_spills: BTreeSet<u32> = BTreeSet::new();
-
-            for idx in (0..items.len()).rev() {
-                match items[idx] {
-                    TypedAsmItem::Label(_) => {
-                        live_regs = 0xFFFF;
-                        flags_live = true;
-                        dead_spills.clear();
-                    }
-                    TypedAsmItem::JccLabel { .. } => {
-                        live_regs = 0xFFFF;
-                        flags_live = true;
-                        dead_spills.clear();
-                    }
-                    TypedAsmItem::JmpLabel { .. } | TypedAsmItem::CallSite { .. } => {
-                        live_regs = 0xFFFF;
-                        flags_live = false;
-                        dead_spills.clear();
-                    }
-                    TypedAsmItem::Inst(inst) => {
-                        flags_live_after[idx] = flags_live;
-                        let eff = superopt_inst_effect(inst);
-                        if matches!(inst, SuperoptTypedInst::Base(RegAllocInst::Ret)) {
-                            // SysV AMD64 return: rax + callee-saved regs + rbp/rsp live; scratch rcx/rdx dead.
-                            live_regs = rbit(Gpr::Rax)
-                                | rbit(Gpr::Rbx)
-                                | rbit(Gpr::Rbp)
-                                | rbit(Gpr::Rsp)
-                                | rbit(Gpr::R12)
-                                | rbit(Gpr::R13)
-                                | rbit(Gpr::R14)
-                                | rbit(Gpr::R15);
-                            flags_live = false;
-                            dead_spills.clear();
-                            continue;
-                        }
-                        if eff.barrier {
-                            live_regs = 0xFFFF;
-                            flags_live = true;
-                            dead_spills.clear();
-                            continue;
-                        }
-
-                        // Dead spill store overwritten in the same basic block before any read/exit.
-                        if let Some(w_off) = eff.write_spill {
-                            if dead_spills.contains(&w_off) {
-                                keep[idx] = false;
-                                stats.peephole_spills_elided += 1;
-                                changed = true;
-                                continue;
-                            }
-                            dead_spills.insert(w_off);
-                            live_regs |= eff.uses_mask;
-                            continue;
-                        }
-
-                        // Pure instruction whose defined regs (and flags, if written) are completely dead.
-                        let defs_dead = (eff.defs_mask & live_regs) == 0;
-                        let flags_dead = !eff.writes_all_flags || !flags_live;
-                        if eff.pure_elim_ok && defs_dead && flags_dead {
-                            keep[idx] = false;
-                            if eff.read_spill.is_some() {
-                                stats.peephole_spills_elided += 1;
-                            } else {
-                                stats.peephole_moves_elided += 1;
-                            }
-                            changed = true;
-                            continue;
-                        }
-
-                        if let Some(r_off) = eff.read_spill {
-                            dead_spills.remove(&r_off);
-                        }
-                        // Normal backward liveness transfer: kill defs (only for full-register writes),
-                        // then add uses.
-                        if !matches!(inst, SuperoptTypedInst::Base(RegAllocInst::SetccAl(_))) {
-                            live_regs &= !eff.defs_mask;
-                        }
-                        live_regs |= eff.uses_mask;
-                        if eff.writes_all_flags {
-                            flags_live = false;
-                        }
-                        if eff.reads_flags {
-                            flags_live = true;
-                        }
-                    }
-                }
-            }
+        let backward = backward_dead_def_elim(&items);
+        if backward.spills_elided > 0 || backward.moves_elided > 0 {
+            stats.peephole_spills_elided += backward.spills_elided;
+            stats.peephole_moves_elided += backward.moves_elided;
+            changed = true;
         }
+        let flags_live_after = backward.flags_live_after;
+        let keep = backward.keep;
 
         // --- Sub-pass 3: Peephole fusions (`mov + add/sub -> lea`, `add r, 1 -> inc`,
         //                 redundant `test` after flag-setting ALU, fallthrough `jmp` elision) ---

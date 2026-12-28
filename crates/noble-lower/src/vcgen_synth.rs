@@ -21,6 +21,7 @@ use noble_ssa::nssa_store_world_ir::{parse_store_world_ssa, MemRegionClass, Stor
 use noble_verify_ext::vcgen_refine_pipeline::AnnotatedNssaSpec;
 use serde::Serialize;
 
+use crate::store_world_superopt::collect_written_slot_set;
 use crate::vc_cert_solver::{
     lift_fast_vc_bundle_to_lean4, solve_bv_congruence, solve_lia_farkas, solve_loop_inv_induct,
     solve_slice_disjoint_frame, BvCongruenceProblem, LiaFarkasProblem, LiftedLeanProof,
@@ -376,7 +377,10 @@ pub fn synthesize_loop_hints(nssa_source: &str) -> Result<SynthesizedKernelHints
     // unannotated and partially annotated `.nssa` kernels.
     let mut clean_lines: Vec<String> = Vec::new();
     for raw_line in nssa_source.lines() {
-        let trimmed = raw_line.split_once("//").map_or(raw_line, |(b, _)| b).trim();
+        let trimmed = raw_line
+            .split_once("//")
+            .map_or(raw_line, |(b, _)| b)
+            .trim();
         if trimmed == "@inv"
             || trimmed.starts_with("@inv ")
             || trimmed == "@decreases"
@@ -397,7 +401,9 @@ pub fn synthesize_loop_hints(nssa_source: &str) -> Result<SynthesizedKernelHints
     let mut any_store_to_ro = false;
 
     for (line_idx, raw_line) in clean_lines.iter().enumerate() {
-        let code = raw_line.split_once("//").map_or(raw_line.as_str(), |(b, _)| b);
+        let code = raw_line
+            .split_once("//")
+            .map_or(raw_line.as_str(), |(b, _)| b);
         let trimmed = code.trim();
         if trimmed.is_empty() {
             continue;
@@ -631,7 +637,10 @@ pub fn synthesize_loop_hints(nssa_source: &str) -> Result<SynthesizedKernelHints
                     && node.direct_loads.is_empty()
                     && node.direct_stores[0].0 == *out_b
                     && node.direct_stores[0].1 == node.iter_var
-                    && !node.mutated_vars.iter().any(|m| m == &node.direct_stores[0].2);
+                    && !node
+                        .mutated_vars
+                        .iter()
+                        .any(|m| m == &node.direct_stores[0].2);
                 if direct_fill {
                     let stored_val = &node.direct_stores[0].2;
                     invs.push(format!(
@@ -994,9 +1003,7 @@ fn parse_requires_and_params(
                         format!("line {line_no}: invalid u64 len `{len_str}`"),
                     )
                 })?;
-                contract
-                    .explicit_sub_writes
-                    .push(SliceWindow { base, len });
+                contract.explicit_sub_writes.push(SliceWindow { base, len });
             }
             var_tok if var_tok.starts_with('%') => {
                 if tokens.len() != 3 {
@@ -1138,11 +1145,7 @@ fn bv_transfer_binop(
             if sh >= 64 {
                 return None;
             }
-            let hi_z = if sh == 0 {
-                0u64
-            } else {
-                !(u64::MAX >> sh)
-            };
+            let hi_z = if sh == 0 { 0u64 } else { !(u64::MAX >> sh) };
             Some(BvMaskFact {
                 mask: (fl.mask >> sh) | hi_z,
                 val: fl.val >> sh,
@@ -1175,42 +1178,6 @@ fn bv_transfer_binop(
         | ScalarBinOp::Ule
         | ScalarBinOp::Slt
         | ScalarBinOp::Sle => None,
-    }
-}
-
-fn collect_mutated_slots_ast(stmt: &StoreWorldStmt, out: &mut BTreeSet<usize>) {
-    match stmt {
-        StoreWorldStmt::Nop
-        | StoreWorldStmt::Store { .. }
-        | StoreWorldStmt::StoreBE { .. }
-        | StoreWorldStmt::BreakIf { .. } => {}
-        StoreWorldStmt::SetConst { dst, .. }
-        | StoreWorldStmt::Copy { dst, .. }
-        | StoreWorldStmt::BinOp { dst, .. }
-        | StoreWorldStmt::Load { dst, .. }
-        | StoreWorldStmt::LoadBE { dst, .. }
-        | StoreWorldStmt::Call { dst, .. }
-        | StoreWorldStmt::CallSW { dst, .. } => {
-            out.insert(*dst);
-        }
-        StoreWorldStmt::IfNz {
-            then_body,
-            else_body,
-            ..
-        } => {
-            collect_mutated_slots_ast(then_body, out);
-            collect_mutated_slots_ast(else_body, out);
-        }
-        StoreWorldStmt::ForLoop {
-            iter_slot, body, ..
-        } => {
-            out.insert(*iter_slot);
-            collect_mutated_slots_ast(body, out);
-        }
-        StoreWorldStmt::Pair(a, b) => {
-            collect_mutated_slots_ast(a, out);
-            collect_mutated_slots_ast(b, out);
-        }
     }
 }
 
@@ -1255,8 +1222,7 @@ fn abstract_eval_bv_stmt(
                 .copied()
                 .unwrap_or(BvMaskFact { mask: 0, val: 0 });
             let rhs_c = consts.get(rhs).copied();
-            let f = bv_transfer_binop(*op, fl, fr, rhs_c)
-                .unwrap_or(BvMaskFact { mask: 0, val: 0 });
+            let f = bv_transfer_binop(*op, fl, fr, rhs_c).unwrap_or(BvMaskFact { mask: 0, val: 0 });
             facts.insert(*dst, f);
             if f.mask == u64::MAX {
                 consts.insert(*dst, f.val);
@@ -1336,9 +1302,8 @@ fn compute_loop_bv_fixed_point(
     entry_facts: &BTreeMap<usize, BvMaskFact>,
     entry_consts: &BTreeMap<usize, u64>,
 ) -> BTreeMap<usize, BvMaskFact> {
-    let mut mutated: BTreeSet<usize> = BTreeSet::new();
+    let mut mutated: BTreeSet<usize> = collect_written_slot_set(body);
     mutated.insert(iter_slot);
-    collect_mutated_slots_ast(body, &mut mutated);
 
     let mut inv: BTreeMap<usize, BvMaskFact> = BTreeMap::new();
     for &s in &mutated {
@@ -1422,11 +1387,7 @@ impl AstBvDagBuilder {
         Ok(id)
     }
 
-    fn alloc_slot_var(
-        &mut self,
-        slot: usize,
-        fact: BvMaskFact,
-    ) -> Result<u16, VcGenSynthError> {
+    fn alloc_slot_var(&mut self, slot: usize, fact: BvMaskFact) -> Result<u16, VcGenSynthError> {
         let var_idx = self.next_var_idx;
         self.next_var_idx = self.next_var_idx.checked_add(1).ok_or_else(|| {
             VcGenSynthError::new("E_SYNTH_BV_DAG_OVERFLOW", "BV DAG exceeded u16 var limit")
@@ -1561,10 +1522,7 @@ struct ActiveLoopCtx {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotAffine {
     Const(i128),
-    LoopIterPlusConst {
-        loop_depth: usize,
-        offset: i128,
-    },
+    LoopIterPlusConst { loop_depth: usize, offset: i128 },
 }
 
 fn push_bound_constraints(
@@ -2084,8 +2042,7 @@ impl<'a> AstFastVcExtractor<'a> {
                 iter_slot,
                 body,
             } => {
-                let mut mutated: BTreeSet<usize> = BTreeSet::new();
-                collect_mutated_slots_ast(body, &mut mutated);
+                let mutated = collect_written_slot_set(body);
                 if mutated.contains(iter_slot) || mutated.contains(count_slot) {
                     return Err(VcGenSynthError::new(
                         "E_SYNTH_LOOP_MUTATES_BOUND_OR_ITER",
@@ -2217,8 +2174,9 @@ pub fn synthesize_and_prove_nssa_fastvc_bundle(
         parse_requires_and_params(nssa_source)?;
     let exec_nssa = AnnotatedNssaSpec::extract_executable_nssa(&source_without_requires);
     let registry = CalleeRegistry::with_builtin_proved_kernels();
-    let prog = parse_store_world_ssa(&exec_nssa, &registry)
-        .map_err(|e| VcGenSynthError::new("E_SYNTH_AST_PARSE", format!("{}: {}", e.code, e.message)))?;
+    let prog = parse_store_world_ssa(&exec_nssa, &registry).map_err(|e| {
+        VcGenSynthError::new("E_SYNTH_AST_PARSE", format!("{}: {}", e.code, e.message))
+    })?;
     let hints = synthesize_loop_hints(&source_without_requires)?;
     let fn_name = prog.fn_name().to_string();
 
@@ -2373,8 +2331,8 @@ pub fn synthesize_and_prove_nssa_fastvc_bundle(
     }
 
     // 5. Assemble Verus-checked digest-bound bundle + lift to live Lean 4.35 (`NobleFastVcSound`)
-    let (bundle, verus_receipts) = SynthesizedFastVcBundle::build_verified(fn_name.clone(), entries)
-        .map_err(|e| {
+    let (bundle, verus_receipts) =
+        SynthesizedFastVcBundle::build_verified(fn_name.clone(), entries).map_err(|e| {
             VcGenSynthError::new(
                 "E_SYNTH_VERUS_CORE_REJECTED",
                 format!("Verus checker rejected synthesized bundle: {e:?}"),
@@ -2385,9 +2343,8 @@ pub fn synthesize_and_prove_nssa_fastvc_bundle(
         .map_err(|code| VcGenSynthError::new(code, "bundle integrity check failed"))?;
 
     let theorem_name = format!("{}_fastvc_bundle_sound", sanitize_lean_ident(&fn_name));
-    let lifted_lean = lift_fast_vc_bundle_to_lean4(&theorem_name, &bundle).map_err(|code| {
-        VcGenSynthError::new(code, "failed to lift Fast-VC bundle to Lean 4.35")
-    })?;
+    let lifted_lean = lift_fast_vc_bundle_to_lean4(&theorem_name, &bundle)
+        .map_err(|code| VcGenSynthError::new(code, "failed to lift Fast-VC bundle to Lean 4.35"))?;
 
     Ok(SynthesizedFastVcProofFactory {
         schema: VCGEN_FASTVC_FACTORY_SCHEMA,
@@ -2399,4 +2356,3 @@ pub fn synthesize_and_prove_nssa_fastvc_bundle(
         lifted_lean,
     })
 }
-

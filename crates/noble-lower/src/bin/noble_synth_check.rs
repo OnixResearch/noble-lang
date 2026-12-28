@@ -18,11 +18,12 @@
 //!      independent Rust reference oracle implementing `r5-composed-auth-nvme.v1.json`,
 //!   5. Deterministic delta-shrinking on any mismatch to emit a minimal JSON counterexample.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use noble_lower::store_world_emit::compile_store_world_ssa_to_linked_elf;
+use noble_lower::store_world_superopt::collect_written_slot_set;
 use noble_ssa::identity::{
     canonical_json_bytes, compute_abi_id, compute_contract_id, compute_spec_id, AbiInput,
     ContractInput, DOMAIN_ABI, DOMAIN_CONTRACT, DOMAIN_SPEC,
@@ -2069,19 +2070,60 @@ fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn load_and_verify_dossier(
-    dossier_path: &Path,
-) -> Result<VerifiedDossier, (String, String, Value)> {
+type DossierLoadErr = (String, String, Value);
+
+fn dossier_err(code: &str, msg: impl Into<String>, details: Value) -> DossierLoadErr {
+    (code.to_string(), msg.into(), details)
+}
+
+fn dossier_layer_err(code: &str, msg: impl Into<String>, layer: u8) -> DossierLoadErr {
+    dossier_err(code, msg, json!({ "layer": layer }))
+}
+
+fn require_dossier_str<'a>(
+    obj: &'a Value,
+    key: &str,
+    msg: &str,
+    missing_field: &str,
+) -> Result<&'a str, DossierLoadErr> {
+    obj.get(key).and_then(Value::as_str).ok_or_else(|| {
+        dossier_err(
+            "E_SYNTH_DOSSIER_INTEGRITY",
+            msg,
+            json!({ "missing_field": missing_field }),
+        )
+    })
+}
+
+fn require_layer_canon_json<'a>(
+    outer: &'a Value,
+    field: &str,
+    layer: u8,
+) -> Result<&'a str, DossierLoadErr> {
+    outer
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            dossier_err(
+                "E_SYNTH_DOSSIER_INTEGRITY",
+                format!("missing required Layer {layer} `{field}` in dossier artifact"),
+                json!({ "layer": layer, "missing_field": field }),
+            )
+        })
+}
+
+fn load_and_verify_dossier(dossier_path: &Path) -> Result<VerifiedDossier, DossierLoadErr> {
     let raw_text = std::fs::read_to_string(dossier_path).map_err(|e| {
-        (
-            "E_SYNTH_DOSSIER_IO".to_string(),
+        dossier_err(
+            "E_SYNTH_DOSSIER_IO",
             format!("failed reading dossier `{}`: {e}", dossier_path.display()),
             json!({ "action": "verify --dossier path exists and is readable" }),
         )
     })?;
     let outer: Value = serde_json::from_str(&raw_text).map_err(|e| {
-        (
-            "E_SYNTH_DOSSIER_PARSE".to_string(),
+        dossier_err(
+            "E_SYNTH_DOSSIER_PARSE",
             format!("invalid JSON in dossier `{}`: {e}", dossier_path.display()),
             json!({ "action": "provide a valid frozen Noble spec dossier JSON file" }),
         )
@@ -2089,28 +2131,24 @@ fn load_and_verify_dossier(
 
     let dossier_val = outer.get("dossier").unwrap_or(&outer);
     let dossier_obj = dossier_val.as_object().ok_or_else(|| {
-        (
-            "E_SYNTH_DOSSIER_PARSE".to_string(),
-            "dossier root must be a JSON object".to_string(),
+        dossier_err(
+            "E_SYNTH_DOSSIER_PARSE",
+            "dossier root must be a JSON object",
             json!({ "action": "ensure dossier JSON has top-level object or `dossier` field" }),
         )
     })?;
 
     // 1. Independently recompute `dossier_blake3`
-    let declared_dossier_b3 = dossier_obj
-        .get("dossier_blake3")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            (
-                "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-                "missing `dossier_blake3` in dossier".to_string(),
-                json!({ "missing_field": "dossier_blake3" }),
-            )
-        })?
-        .to_ascii_lowercase();
+    let declared_dossier_b3 = require_dossier_str(
+        dossier_val,
+        "dossier_blake3",
+        "missing `dossier_blake3` in dossier",
+        "dossier_blake3",
+    )?
+    .to_ascii_lowercase();
     if !is_hex_64(&declared_dossier_b3) {
-        return Err((
-            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+        return Err(dossier_err(
+            "E_SYNTH_DOSSIER_INTEGRITY",
             format!("malformed `dossier_blake3`: `{declared_dossier_b3}`"),
             json!({ "field": "dossier_blake3" }),
         ));
@@ -2123,16 +2161,16 @@ fn load_and_verify_dossier(
         }
     }
     let core_bytes = canonical_json_bytes(&Value::Object(dossier_core)).map_err(|e| {
-        (
-            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+        dossier_err(
+            "E_SYNTH_DOSSIER_INTEGRITY",
             format!("failed canonicalizing dossier core: {e}"),
             json!({ "field": "dossier" }),
         )
     })?;
     let recomputed_dossier_b3 = blake3_domain(DOMAIN_DOSSIER, &core_bytes);
     if recomputed_dossier_b3 != declared_dossier_b3 {
-        return Err((
-            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+        return Err(dossier_err(
+            "E_SYNTH_DOSSIER_INTEGRITY",
             format!(
                 "dossier_blake3 mismatch: declared {declared_dossier_b3}, recomputed {recomputed_dossier_b3}"
             ),
@@ -2147,98 +2185,76 @@ fn load_and_verify_dossier(
 
     // 2. Extract and independently verify Layer 1/2/3 identities (`spec_id`, `contract_id`, `abi_id`)
     let identity = dossier_obj.get("identity").ok_or_else(|| {
-        (
-            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-            "missing `identity` object in dossier".to_string(),
+        dossier_err(
+            "E_SYNTH_DOSSIER_INTEGRITY",
+            "missing `identity` object in dossier",
             json!({ "missing_field": "identity" }),
         )
     })?;
-    let declared_spec_id = identity
-        .get("spec_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            (
-                "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-                "missing `identity.spec_id`".to_string(),
-                json!({ "missing_field": "identity.spec_id" }),
-            )
-        })?
-        .to_ascii_lowercase();
-    let declared_contract_id = identity
-        .get("contract_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            (
-                "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-                "missing `identity.contract_id`".to_string(),
-                json!({ "missing_field": "identity.contract_id" }),
-            )
-        })?
-        .to_ascii_lowercase();
+    let declared_spec_id = require_dossier_str(
+        identity,
+        "spec_id",
+        "missing `identity.spec_id`",
+        "identity.spec_id",
+    )?
+    .to_ascii_lowercase();
+    let declared_contract_id = require_dossier_str(
+        identity,
+        "contract_id",
+        "missing `identity.contract_id`",
+        "identity.contract_id",
+    )?
+    .to_ascii_lowercase();
     let abi_entries = identity
         .get("abi_ids")
         .and_then(Value::as_array)
         .filter(|a| !a.is_empty())
         .ok_or_else(|| {
-            (
-                "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-                "missing non-empty `identity.abi_ids`".to_string(),
+            dossier_err(
+                "E_SYNTH_DOSSIER_INTEGRITY",
+                "missing non-empty `identity.abi_ids`",
                 json!({ "missing_field": "identity.abi_ids" }),
             )
         })?;
-    let declared_abi_id = abi_entries[0]
-        .get("abi_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            (
-                "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-                "missing `identity.abi_ids[0].abi_id`".to_string(),
-                json!({ "missing_field": "identity.abi_ids[0].abi_id" }),
-            )
-        })?
-        .to_ascii_lowercase();
+    let declared_abi_id = require_dossier_str(
+        &abi_entries[0],
+        "abi_id",
+        "missing `identity.abi_ids[0].abi_id`",
+        "identity.abi_ids[0].abi_id",
+    )?
+    .to_ascii_lowercase();
 
     if !is_hex_64(&declared_spec_id)
         || !is_hex_64(&declared_contract_id)
         || !is_hex_64(&declared_abi_id)
     {
-        return Err((
-            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-            "identity hashes must be 64-char hex BLAKE3 digests".to_string(),
+        return Err(dossier_err(
+            "E_SYNTH_DOSSIER_INTEGRITY",
+            "identity hashes must be 64-char hex BLAKE3 digests",
             json!({ "spec_id": declared_spec_id, "contract_id": declared_contract_id, "abi_id": declared_abi_id }),
         ));
     }
 
-    let spec_canon = outer
-        .get("spec_canonical_json")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| {
-            (
-                "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-                "missing required Layer 1 `spec_canonical_json` in dossier artifact".to_string(),
-                json!({ "layer": 1, "missing_field": "spec_canonical_json" }),
-            )
-        })?;
+    let spec_canon = require_layer_canon_json(&outer, "spec_canonical_json", 1)?;
     let spec_raw_hash = blake3_domain(DOMAIN_SPEC, spec_canon.as_bytes());
     if spec_raw_hash != declared_spec_id {
-        return Err((
-            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+        return Err(dossier_err(
+            "E_SYNTH_DOSSIER_INTEGRITY",
             format!("spec_id mismatch: declared {declared_spec_id}, recomputed {spec_raw_hash}"),
             json!({ "layer": 1, "declared": declared_spec_id, "recomputed": spec_raw_hash }),
         ));
     }
     let parsed_spec: Value = serde_json::from_str(spec_canon).map_err(|e| {
-        (
-            "E_SYNTH_DOSSIER_PARSE".to_string(),
+        dossier_layer_err(
+            "E_SYNTH_DOSSIER_PARSE",
             format!("invalid spec_canonical_json: {e}"),
-            json!({ "layer": 1 }),
+            1,
         )
     })?;
     let spec_ast = parsed_spec.get("pure_spec_ast").ok_or_else(|| {
-        (
-            "E_SYNTH_DOSSIER_PARSE".to_string(),
-            "spec_canonical_json missing required `pure_spec_ast` field".to_string(),
+        dossier_err(
+            "E_SYNTH_DOSSIER_PARSE",
+            "spec_canonical_json missing required `pure_spec_ast` field",
             json!({ "layer": 1, "missing_field": "pure_spec_ast" }),
         )
     })?;
@@ -2247,22 +2263,22 @@ fn load_and_verify_dossier(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            (
-                "E_SYNTH_DOSSIER_PARSE".to_string(),
-                "spec_canonical_json missing required `spec_sem_id` string".to_string(),
+            dossier_err(
+                "E_SYNTH_DOSSIER_PARSE",
+                "spec_canonical_json missing required `spec_sem_id` string",
                 json!({ "layer": 1, "missing_field": "spec_sem_id" }),
             )
         })?;
     let computed_spec = compute_spec_id(spec_ast, spec_sem_id).map_err(|e| {
-        (
-            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+        dossier_layer_err(
+            "E_SYNTH_DOSSIER_INTEGRITY",
             format!("compute_spec_id failed: {e}"),
-            json!({ "layer": 1 }),
+            1,
         )
     })?;
     if computed_spec.spec_id != declared_spec_id {
-        return Err((
-            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+        return Err(dossier_err(
+            "E_SYNTH_DOSSIER_INTEGRITY",
             format!(
                 "canonical spec_id mismatch: declared {declared_spec_id}, computed {}",
                 computed_spec.spec_id
@@ -2272,22 +2288,11 @@ fn load_and_verify_dossier(
     }
     let spec_json_val: Option<Value> = Some(parsed_spec);
 
-    let contract_canon = outer
-        .get("contract_canonical_json")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| {
-            (
-                "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-                "missing required Layer 2 `contract_canonical_json` in dossier artifact"
-                    .to_string(),
-                json!({ "layer": 2, "missing_field": "contract_canonical_json" }),
-            )
-        })?;
+    let contract_canon = require_layer_canon_json(&outer, "contract_canonical_json", 2)?;
     let contract_raw_hash = blake3_domain(DOMAIN_CONTRACT, contract_canon.as_bytes());
     if contract_raw_hash != declared_contract_id {
-        return Err((
-            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+        return Err(dossier_err(
+            "E_SYNTH_DOSSIER_INTEGRITY",
             format!(
                 "contract_id mismatch: declared {declared_contract_id}, recomputed {contract_raw_hash}"
             ),
@@ -2295,36 +2300,36 @@ fn load_and_verify_dossier(
         ));
     }
     let parsed_contract: Value = serde_json::from_str(contract_canon).map_err(|e| {
-        (
-            "E_SYNTH_DOSSIER_PARSE".to_string(),
+        dossier_layer_err(
+            "E_SYNTH_DOSSIER_PARSE",
             format!("invalid contract_canonical_json: {e}"),
-            json!({ "layer": 2 }),
+            2,
         )
     })?;
     if parsed_contract.get("spec_id").and_then(Value::as_str) != Some(declared_spec_id.as_str()) {
-        return Err((
-            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-            "contract_canonical_json.spec_id does not bind identity.spec_id".to_string(),
-            json!({ "layer": 2 }),
+        return Err(dossier_layer_err(
+            "E_SYNTH_DOSSIER_INTEGRITY",
+            "contract_canonical_json.spec_id does not bind identity.spec_id",
+            2,
         ));
     }
     let ci: ContractInput = serde_json::from_value(parsed_contract.clone()).map_err(|e| {
-        (
-            "E_SYNTH_DOSSIER_PARSE".to_string(),
+        dossier_layer_err(
+            "E_SYNTH_DOSSIER_PARSE",
             format!("contract_canonical_json failed ContractInput schema decode: {e}"),
-            json!({ "layer": 2 }),
+            2,
         )
     })?;
     let computed_contract = compute_contract_id(&ci).map_err(|e| {
-        (
-            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+        dossier_layer_err(
+            "E_SYNTH_DOSSIER_INTEGRITY",
             format!("compute_contract_id failed: {e}"),
-            json!({ "layer": 2 }),
+            2,
         )
     })?;
     if computed_contract.contract_id != declared_contract_id {
-        return Err((
-            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+        return Err(dossier_err(
+            "E_SYNTH_DOSSIER_INTEGRITY",
             format!(
                 "canonical contract_id mismatch: declared {declared_contract_id}, computed {}",
                 computed_contract.contract_id
@@ -2334,21 +2339,11 @@ fn load_and_verify_dossier(
     }
     let contract_json_val: Option<Value> = Some(parsed_contract);
 
-    let abi_canon = outer
-        .get("abi_canonical_json")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| {
-            (
-                "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-                "missing required Layer 3 `abi_canonical_json` in dossier artifact".to_string(),
-                json!({ "layer": 3, "missing_field": "abi_canonical_json" }),
-            )
-        })?;
+    let abi_canon = require_layer_canon_json(&outer, "abi_canonical_json", 3)?;
     let abi_raw_hash = blake3_domain(DOMAIN_ABI, abi_canon.as_bytes());
     if declared_abi_id != abi_raw_hash {
-        return Err((
-            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+        return Err(dossier_err(
+            "E_SYNTH_DOSSIER_INTEGRITY",
             format!(
                 "identity.abi_ids[0].abi_id mismatch: declared {declared_abi_id}, recomputed {abi_raw_hash}"
             ),
@@ -2356,37 +2351,37 @@ fn load_and_verify_dossier(
         ));
     }
     let parsed_abi: Value = serde_json::from_str(abi_canon).map_err(|e| {
-        (
-            "E_SYNTH_DOSSIER_PARSE".to_string(),
+        dossier_layer_err(
+            "E_SYNTH_DOSSIER_PARSE",
             format!("invalid abi_canonical_json: {e}"),
-            json!({ "layer": 3 }),
+            3,
         )
     })?;
     if parsed_abi.get("contract_id").and_then(Value::as_str) != Some(declared_contract_id.as_str())
     {
-        return Err((
-            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-            "abi_canonical_json.contract_id does not bind identity.contract_id".to_string(),
-            json!({ "layer": 3 }),
+        return Err(dossier_layer_err(
+            "E_SYNTH_DOSSIER_INTEGRITY",
+            "abi_canonical_json.contract_id does not bind identity.contract_id",
+            3,
         ));
     }
     let ai: AbiInput = serde_json::from_value(parsed_abi.clone()).map_err(|e| {
-        (
-            "E_SYNTH_DOSSIER_PARSE".to_string(),
+        dossier_layer_err(
+            "E_SYNTH_DOSSIER_PARSE",
             format!("abi_canonical_json failed AbiInput schema decode: {e}"),
-            json!({ "layer": 3 }),
+            3,
         )
     })?;
     let computed_abi = compute_abi_id(&ai).map_err(|e| {
-        (
-            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+        dossier_layer_err(
+            "E_SYNTH_DOSSIER_INTEGRITY",
             format!("compute_abi_id failed: {e}"),
-            json!({ "layer": 3 }),
+            3,
         )
     })?;
     if computed_abi.abi_id != abi_raw_hash {
-        return Err((
-            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+        return Err(dossier_err(
+            "E_SYNTH_DOSSIER_INTEGRITY",
             format!(
                 "canonical abi_id mismatch: raw {abi_raw_hash}, computed {}",
                 computed_abi.abi_id
@@ -2705,42 +2700,6 @@ fn bit_or_upper(a: u64, b: u64) -> u64 {
         0
     } else {
         u64::MAX >> m.leading_zeros()
-    }
-}
-
-fn collect_written_slots(stmt: &StoreWorldStmt, out: &mut BTreeSet<usize>) {
-    match stmt {
-        StoreWorldStmt::Nop
-        | StoreWorldStmt::Store { .. }
-        | StoreWorldStmt::StoreBE { .. }
-        | StoreWorldStmt::BreakIf { cond_slot: _ } => {}
-        StoreWorldStmt::SetConst { dst, .. }
-        | StoreWorldStmt::Copy { dst, .. }
-        | StoreWorldStmt::BinOp { dst, .. }
-        | StoreWorldStmt::Load { dst, .. }
-        | StoreWorldStmt::LoadBE { dst, .. }
-        | StoreWorldStmt::Call { dst, .. }
-        | StoreWorldStmt::CallSW { dst, .. } => {
-            out.insert(*dst);
-        }
-        StoreWorldStmt::IfNz {
-            then_body,
-            else_body,
-            ..
-        } => {
-            collect_written_slots(then_body, out);
-            collect_written_slots(else_body, out);
-        }
-        StoreWorldStmt::ForLoop {
-            iter_slot, body, ..
-        } => {
-            out.insert(*iter_slot);
-            collect_written_slots(body, out);
-        }
-        StoreWorldStmt::Pair(a, b) => {
-            collect_written_slots(a, out);
-            collect_written_slots(b, out);
-        }
     }
 }
 
@@ -3311,10 +3270,8 @@ fn eval_abs_stmt(
             // then `if %flag` inherits all active path facts of `then_st`!
             let mut new_true_guards: BTreeMap<usize, Vec<GuardFact>> = BTreeMap::new();
             let mut new_false_guards: BTreeMap<usize, Vec<GuardFact>> = BTreeMap::new();
-            let mut written_then = BTreeSet::new();
-            let mut written_else = BTreeSet::new();
-            collect_written_slots(then_body, &mut written_then);
-            collect_written_slots(else_body, &mut written_else);
+            let written_then = collect_written_slot_set(then_body);
+            let written_else = collect_written_slot_set(else_body);
             for (&k, v) in &state.true_guards {
                 if !written_then.contains(&k) && !written_else.contains(&k) {
                     new_true_guards.insert(k, v.clone());
@@ -3368,8 +3325,7 @@ fn eval_abs_stmt(
             iter_slot,
             body,
         } => {
-            let mut written = BTreeSet::new();
-            collect_written_slots(body, &mut written);
+            let written = collect_written_slot_set(body);
             let mut inv = state.clone();
             for &s in &written {
                 if s < inv.slots.len() {
@@ -3577,6 +3533,118 @@ struct VectorFailure {
     violating_write: Option<Value>,
 }
 
+fn buf_display_name(param_names: &BTreeMap<usize, String>, buf_idx: usize) -> String {
+    param_names
+        .get(&buf_idx)
+        .cloned()
+        .unwrap_or_else(|| format!("buf{buf_idx}"))
+}
+
+fn run_vector_prog(
+    prog: &StoreWorldSsaProgram,
+    args: [u64; 4],
+    mem: &mut GenericEvalBuffers,
+    name: &str,
+    input: &Value,
+    expected_rc: Option<i64>,
+) -> Result<(i64, Vec<GenericWriteEvent>), Box<VectorFailure>> {
+    run_generic_prog(prog, args, mem).map_err(|msg| {
+        Box::new(VectorFailure {
+            category: DiagnosticCategory::IntervalOob,
+            error_code: "E_SYNTH_INTERVAL_OOB",
+            vector_name: name.to_string(),
+            message: format!("runtime memory fault on `{name}`: {msg}"),
+            minimal_input: input.clone(),
+            expected_rc,
+            actual_rc: None,
+            memory_diff: json!({ "runtime_error": msg }),
+            violating_write: None,
+        })
+    })
+}
+
+fn vector_mismatch(
+    name: &str,
+    message: String,
+    minimal_input: Value,
+    expected_rc: Option<i64>,
+    actual_rc: Option<i64>,
+    memory_diff: Value,
+) -> Box<VectorFailure> {
+    Box::new(VectorFailure {
+        category: DiagnosticCategory::BehavioralMismatch,
+        error_code: "E_SYNTH_BEHAVIORAL_MISMATCH",
+        vector_name: name.to_string(),
+        message,
+        minimal_input,
+        expected_rc,
+        actual_rc,
+        memory_diff,
+        violating_write: None,
+    })
+}
+
+fn vector_write_leak(
+    name: &str,
+    message: String,
+    minimal_input: Value,
+    expected_rc: Option<i64>,
+    actual_rc: i64,
+    memory_diff: Value,
+    violating_write: Value,
+) -> Box<VectorFailure> {
+    Box::new(VectorFailure {
+        category: DiagnosticCategory::WriteFootprintLeak,
+        error_code: "E_SYNTH_WRITE_FOOTPRINT_LEAK",
+        vector_name: name.to_string(),
+        message,
+        minimal_input,
+        expected_rc,
+        actual_rc: Some(actual_rc),
+        memory_diff,
+        violating_write: Some(violating_write),
+    })
+}
+
+fn run_mlkem_ntt_step(
+    prog: &StoreWorldSsaProgram,
+    op: u64,
+    mem: &mut GenericEvalBuffers,
+    name: &str,
+    label: &str,
+    step: &str,
+) -> Result<(), Box<VectorFailure>> {
+    let (rc, _) = run_generic_prog(
+        prog,
+        [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], op, 0],
+        mem,
+    )
+    .map_err(|msg| {
+        Box::new(VectorFailure {
+            category: DiagnosticCategory::IntervalOob,
+            error_code: "E_SYNTH_INTERVAL_OOB",
+            vector_name: name.to_string(),
+            message: format!("ML-KEM {label} runtime fault on `{name}`: {msg}"),
+            minimal_input: json!({ "step": step, "vector": name }),
+            expected_rc: Some(0),
+            actual_rc: None,
+            memory_diff: json!({ "runtime_error": msg }),
+            violating_write: None,
+        })
+    })?;
+    if rc != 0 {
+        return Err(vector_mismatch(
+            name,
+            format!("ML-KEM {label} rc={rc} != 0 on `{name}`"),
+            json!({ "step": step }),
+            Some(0),
+            Some(rc),
+            json!({}),
+        ));
+    }
+    Ok(())
+}
+
 fn check_declarative_memory_vector(
     prog: &StoreWorldSsaProgram,
     dossier: &VerifiedDossier,
@@ -3665,72 +3733,54 @@ fn check_declarative_memory_vector(
     }
 
     let mut mem = GenericEvalBuffers { bufs };
-    let (actual_rc, writes) = run_generic_prog(prog, args, &mut mem).map_err(|msg| {
-        Box::new(VectorFailure {
-            category: DiagnosticCategory::IntervalOob,
-            error_code: "E_SYNTH_INTERVAL_OOB",
-            vector_name: name.clone(),
-            message: format!("runtime memory fault on `{name}`: {msg}"),
-            minimal_input: input.clone(),
-            expected_rc: expected.get("rc").and_then(parse_i64_json),
-            actual_rc: None,
-            memory_diff: json!({ "runtime_error": msg }),
-            violating_write: None,
-        })
-    })?;
+    let exp_rc_opt = expected.get("rc").and_then(parse_i64_json);
+    let (actual_rc, writes) = run_vector_prog(prog, args, &mut mem, &name, input, exp_rc_opt)?;
 
     // Write-footprint checks (contract-level read-only + vector-level constraints)
     if let Some((w, ro, bname)) =
         check_writes_against_ro_regions(&writes, &dossier.read_only_regions, param_names)
     {
-        return Err(Box::new(VectorFailure {
-            category: DiagnosticCategory::WriteFootprintLeak,
-            error_code: "E_SYNTH_WRITE_FOOTPRINT_LEAK",
-            vector_name: name.clone(),
-            message: format!(
+        return Err(vector_write_leak(
+            &name,
+            format!(
                 "vector `{name}` wrote to read-only region `{bname}[{}..{})` at offset {} (len {})",
                 ro.start, ro.end, w.offset, w.len
             ),
-            minimal_input: input.clone(),
-            expected_rc: expected.get("rc").and_then(parse_i64_json),
-            actual_rc: Some(actual_rc),
-            memory_diff: json!({ "executed_writes": writes.len() }),
-            violating_write: Some(json!({
+            input.clone(),
+            exp_rc_opt,
+            actual_rc,
+            json!({ "executed_writes": writes.len() }),
+            json!({
                 "buf_idx": w.buf_idx,
                 "buf_name": bname,
                 "offset": w.offset,
                 "len": w.len,
                 "forbidden_read_only_region": [ro.start, ro.end]
-            })),
-        }));
+            }),
+        ));
     }
     if expected.get("forbid_all_writes").and_then(Value::as_bool) == Some(true) {
         if let Some(first) = writes.first() {
-            let bname = param_names
-                .get(&first.buf_idx)
-                .cloned()
-                .unwrap_or_else(|| format!("buf{}", first.buf_idx));
-            return Err(Box::new(VectorFailure {
-                category: DiagnosticCategory::WriteFootprintLeak,
-                error_code: "E_SYNTH_WRITE_FOOTPRINT_LEAK",
-                vector_name: name.clone(),
-                message: format!(
+            let bname = buf_display_name(param_names, first.buf_idx);
+            return Err(vector_write_leak(
+                &name,
+                format!(
                     "vector `{name}` forbids all writes (including transient store-then-restore), but executed {} write(s); first at `{bname}[{}..{})`",
                     writes.len(),
                     first.offset,
                     first.offset + first.len
                 ),
-                minimal_input: input.clone(),
-                expected_rc: expected.get("rc").and_then(parse_i64_json),
-                actual_rc: Some(actual_rc),
-                memory_diff: json!({ "executed_writes": writes.len() }),
-                violating_write: Some(json!({
+                input.clone(),
+                exp_rc_opt,
+                actual_rc,
+                json!({ "executed_writes": writes.len() }),
+                json!({
                     "buf_idx": first.buf_idx,
                     "buf_name": bname,
                     "offset": first.offset,
                     "len": first.len
-                })),
-            }));
+                }),
+            ));
         }
     }
     if let Some(allowed) = expected
@@ -3746,48 +3796,38 @@ fn check_declarative_memory_vector(
                 matches!((b, s, e), (Some(bi), Some(st), Some(en)) if bi == w.buf_idx && w.offset >= st && w_end <= en)
             });
             if !ok {
-                let bname = param_names
-                    .get(&w.buf_idx)
-                    .cloned()
-                    .unwrap_or_else(|| format!("buf{}", w.buf_idx));
-                return Err(Box::new(VectorFailure {
-                    category: DiagnosticCategory::WriteFootprintLeak,
-                    error_code: "E_SYNTH_WRITE_FOOTPRINT_LEAK",
-                    vector_name: name.clone(),
-                    message: format!(
+                let bname = buf_display_name(param_names, w.buf_idx);
+                return Err(vector_write_leak(
+                    &name,
+                    format!(
                         "vector `{name}` wrote outside allowed_write_ranges at `{bname}[{}..{})`",
                         w.offset, w_end
                     ),
-                    minimal_input: input.clone(),
-                    expected_rc: expected.get("rc").and_then(parse_i64_json),
-                    actual_rc: Some(actual_rc),
-                    memory_diff: json!({ "executed_writes": writes.len() }),
-                    violating_write: Some(json!({
+                    input.clone(),
+                    exp_rc_opt,
+                    actual_rc,
+                    json!({ "executed_writes": writes.len() }),
+                    json!({
                         "buf_idx": w.buf_idx,
                         "buf_name": bname,
                         "offset": w.offset,
                         "len": w.len
-                    })),
-                }));
+                    }),
+                ));
             }
         }
     }
 
-    if let Some(exp_rc) = expected.get("rc").and_then(parse_i64_json) {
+    if let Some(exp_rc) = exp_rc_opt {
         if actual_rc != exp_rc {
-            return Err(Box::new(VectorFailure {
-                category: DiagnosticCategory::BehavioralMismatch,
-                error_code: "E_SYNTH_BEHAVIORAL_MISMATCH",
-                vector_name: name.clone(),
-                message: format!(
-                    "return code mismatch on `{name}`: expected {exp_rc}, actual {actual_rc}"
-                ),
-                minimal_input: input.clone(),
-                expected_rc: Some(exp_rc),
-                actual_rc: Some(actual_rc),
-                memory_diff: json!({ "rc_expected": exp_rc, "rc_actual": actual_rc }),
-                violating_write: None,
-            }));
+            return Err(vector_mismatch(
+                &name,
+                format!("return code mismatch on `{name}`: expected {exp_rc}, actual {actual_rc}"),
+                input.clone(),
+                Some(exp_rc),
+                Some(actual_rc),
+                json!({ "rc_expected": exp_rc, "rc_actual": actual_rc }),
+            ));
         }
     }
 
@@ -3810,24 +3850,21 @@ fn check_declarative_memory_vector(
                                 if off + 8 <= actual_buf.len() {
                                     let act_v = read_u64_le_slice(actual_buf, off);
                                     if act_v != exp_v {
-                                        return Err(Box::new(VectorFailure {
-                                            category: DiagnosticCategory::BehavioralMismatch,
-                                            error_code: "E_SYNTH_BEHAVIORAL_MISMATCH",
-                                            vector_name: name.clone(),
-                                            message: format!(
+                                        return Err(vector_mismatch(
+                                            &name,
+                                            format!(
                                                 "buffer `{k}` u64 mismatch at offset {off} on `{name}`: expected {exp_v}, actual {act_v}"
                                             ),
-                                            minimal_input: input.clone(),
-                                            expected_rc: expected.get("rc").and_then(parse_i64_json),
-                                            actual_rc: Some(actual_rc),
-                                            memory_diff: json!({
+                                            input.clone(),
+                                            exp_rc_opt,
+                                            Some(actual_rc),
+                                            json!({
                                                 "buffer": k,
                                                 "offset": off,
                                                 "expected_u64": exp_v.to_string(),
                                                 "actual_u64": act_v.to_string()
                                             }),
-                                            violating_write: None,
-                                        }));
+                                        ));
                                     }
                                 }
                             }
@@ -3839,23 +3876,20 @@ fn check_declarative_memory_vector(
                             if actual_buf[..len] != exp_bytes[..len] {
                                 let (cnt, sample) =
                                     diff_slice(&exp_bytes[..len], &actual_buf[..len], 16);
-                                return Err(Box::new(VectorFailure {
-                                    category: DiagnosticCategory::BehavioralMismatch,
-                                    error_code: "E_SYNTH_BEHAVIORAL_MISMATCH",
-                                    vector_name: name.clone(),
-                                    message: format!(
+                                return Err(vector_mismatch(
+                                    &name,
+                                    format!(
                                         "buffer `{k}` byte mismatch on `{name}` ({cnt} bytes differ)"
                                     ),
-                                    minimal_input: input.clone(),
-                                    expected_rc: expected.get("rc").and_then(parse_i64_json),
-                                    actual_rc: Some(actual_rc),
-                                    memory_diff: json!({
+                                    input.clone(),
+                                    exp_rc_opt,
+                                    Some(actual_rc),
+                                    json!({
                                         "buffer": k,
                                         "changed_count": cnt,
                                         "diff_sample": sample
                                     }),
-                                    violating_write: None,
-                                }));
+                                ));
                             }
                         }
                     }
@@ -3932,49 +3966,34 @@ fn check_mcp_egress_vector(
         bufs: vec![Some(req), Some(policy), None, None],
     };
     let args = [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], req_len, flags];
-    let (actual_rc, writes) = run_generic_prog(prog, args, &mut mem).map_err(|msg| {
-        Box::new(VectorFailure {
-            category: DiagnosticCategory::IntervalOob,
-            error_code: "E_SYNTH_INTERVAL_OOB",
-            vector_name: name.clone(),
-            message: format!("runtime memory fault on `{name}`: {msg}"),
-            minimal_input: input.clone(),
-            expected_rc: expected.get("decision").and_then(parse_i64_json),
-            actual_rc: None,
-            memory_diff: json!({ "runtime_error": msg }),
-            violating_write: None,
-        })
-    })?;
+    let exp_decision_opt = expected.get("decision").and_then(parse_i64_json);
+    let (actual_rc, writes) =
+        run_vector_prog(prog, args, &mut mem, &name, input, exp_decision_opt)?;
 
     if let Some((w, ro, bname)) =
         check_writes_against_ro_regions(&writes, &dossier.read_only_regions, param_names)
     {
-        return Err(Box::new(VectorFailure {
-            category: DiagnosticCategory::WriteFootprintLeak,
-            error_code: "E_SYNTH_WRITE_FOOTPRINT_LEAK",
-            vector_name: name.clone(),
-            message: format!(
+        return Err(vector_write_leak(
+            &name,
+            format!(
                 "vector `{name}` mutated read-only region `{bname}[{}..{})` at offset {} (len {})",
                 ro.start, ro.end, w.offset, w.len
             ),
-            minimal_input: input.clone(),
-            expected_rc: expected.get("decision").and_then(parse_i64_json),
-            actual_rc: Some(actual_rc),
-            memory_diff: json!({ "executed_writes": writes.len() }),
-            violating_write: Some(json!({
+            input.clone(),
+            exp_decision_opt,
+            actual_rc,
+            json!({ "executed_writes": writes.len() }),
+            json!({
                 "buf_idx": w.buf_idx,
                 "buf_name": bname,
                 "offset": w.offset,
                 "len": w.len,
                 "forbidden_read_only_region": [ro.start, ro.end]
-            })),
-        }));
+            }),
+        ));
     }
 
-    let exp_decision = expected
-        .get("decision")
-        .and_then(parse_i64_json)
-        .unwrap_or(0);
+    let exp_decision = exp_decision_opt.unwrap_or(0);
     let exp_offending = expected
         .get("offending_offset")
         .and_then(parse_u64_json)
@@ -4000,17 +4019,15 @@ fn check_mcp_egress_vector(
         || act_slot != exp_slot
         || act_scanned != exp_scanned
     {
-        return Err(Box::new(VectorFailure {
-            category: DiagnosticCategory::BehavioralMismatch,
-            error_code: "E_SYNTH_BEHAVIORAL_MISMATCH",
-            vector_name: name.clone(),
-            message: format!(
+        return Err(vector_mismatch(
+            &name,
+            format!(
                 "MCP egress filter mismatch on `{name}`: expected (rc={exp_decision}, off={exp_offending}, slot={exp_slot}, scanned={exp_scanned}), actual (rc={actual_rc}, audit_rc={act_decision}, off={act_offending}, slot={act_slot}, scanned={act_scanned})"
             ),
-            minimal_input: input.clone(),
-            expected_rc: Some(exp_decision),
-            actual_rc: Some(actual_rc),
-            memory_diff: json!({
+            input.clone(),
+            Some(exp_decision),
+            Some(actual_rc),
+            json!({
                 "expected_audit": {
                     "decision": exp_decision,
                     "offending_offset": exp_offending,
@@ -4024,8 +4041,7 @@ fn check_mcp_egress_vector(
                     "scanned_bytes": act_scanned
                 }
             }),
-            violating_write: None,
-        }));
+        ));
     }
     Ok(())
 }
@@ -4077,26 +4093,17 @@ fn check_gpu_compositor_vector(
     let mut mem = GenericEvalBuffers {
         bufs: vec![Some(disp), Some(io), None, None],
     };
-    let (actual_rc, writes) = run_generic_prog(
+    let exp_rc_opt = expected.get("rc").and_then(parse_i64_json);
+    let (actual_rc, writes) = run_vector_prog(
         prog,
         [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], op, arg],
         &mut mem,
-    )
-    .map_err(|msg| {
-        Box::new(VectorFailure {
-            category: DiagnosticCategory::IntervalOob,
-            error_code: "E_SYNTH_INTERVAL_OOB",
-            vector_name: name.clone(),
-            message: format!("runtime memory fault on `{name}`: {msg}"),
-            minimal_input: input.clone(),
-            expected_rc: expected.get("rc").and_then(parse_i64_json),
-            actual_rc: None,
-            memory_diff: json!({ "runtime_error": msg }),
-            violating_write: None,
-        })
-    })?;
+        &name,
+        input,
+        exp_rc_opt,
+    )?;
 
-    let exp_rc = expected.get("rc").and_then(parse_i64_json).unwrap_or(0);
+    let exp_rc = exp_rc_opt.unwrap_or(0);
     let outcome = expected
         .get("outcome")
         .and_then(Value::as_str)
@@ -4108,47 +4115,39 @@ fn check_gpu_compositor_vector(
 
     if is_zero_mutation {
         if let Some(first) = writes.first() {
-            let bname = param_names
-                .get(&first.buf_idx)
-                .cloned()
-                .unwrap_or_else(|| format!("buf{}", first.buf_idx));
-            return Err(Box::new(VectorFailure {
-                category: DiagnosticCategory::WriteFootprintLeak,
-                error_code: "E_SYNTH_WRITE_FOOTPRINT_LEAK",
-                vector_name: name.clone(),
-                message: format!(
+            let bname = buf_display_name(param_names, first.buf_idx);
+            return Err(vector_write_leak(
+                &name,
+                format!(
                     "error path `{outcome}` on `{name}` executed forbidden write to `{bname}[{}..{})`",
                     first.offset,
                     first.offset + first.len
                 ),
-                minimal_input: input.clone(),
-                expected_rc: Some(exp_rc),
-                actual_rc: Some(actual_rc),
-                memory_diff: json!({ "executed_writes": writes.len(), "outcome": outcome }),
-                violating_write: Some(json!({
+                input.clone(),
+                Some(exp_rc),
+                actual_rc,
+                json!({ "executed_writes": writes.len(), "outcome": outcome }),
+                json!({
                     "buf_idx": first.buf_idx,
                     "buf_name": bname,
                     "offset": first.offset,
                     "len": first.len
-                })),
-            }));
+                }),
+            ));
         }
     }
 
     if actual_rc != exp_rc {
-        return Err(Box::new(VectorFailure {
-            category: DiagnosticCategory::BehavioralMismatch,
-            error_code: "E_SYNTH_BEHAVIORAL_MISMATCH",
-            vector_name: name.clone(),
-            message: format!(
+        return Err(vector_mismatch(
+            &name,
+            format!(
                 "GPU compositor rc mismatch on `{name}`: expected {exp_rc}, actual {actual_rc}"
             ),
-            minimal_input: input.clone(),
-            expected_rc: Some(exp_rc),
-            actual_rc: Some(actual_rc),
-            memory_diff: json!({ "outcome": outcome }),
-            violating_write: None,
-        }));
+            input.clone(),
+            Some(exp_rc),
+            Some(actual_rc),
+            json!({ "outcome": outcome }),
+        ));
     }
 
     if let Some(st) = expected.get("state") {
@@ -4163,19 +4162,16 @@ fn check_gpu_compositor_vector(
             if let Some(ev) = exp_v.and_then(parse_u64_json) {
                 let av = read_u64_le_slice(d, off);
                 if av != ev {
-                    return Err(Box::new(VectorFailure {
-                        category: DiagnosticCategory::BehavioralMismatch,
-                        error_code: "E_SYNTH_BEHAVIORAL_MISMATCH",
-                        vector_name: name.clone(),
-                        message: format!(
+                    return Err(vector_mismatch(
+                        &name,
+                        format!(
                             "GPU compositor header `{field}` mismatch on `{name}`: expected {ev}, actual {av}"
                         ),
-                        minimal_input: input.clone(),
-                        expected_rc: Some(exp_rc),
-                        actual_rc: Some(actual_rc),
-                        memory_diff: json!({ "field": field, "offset": off, "expected": ev.to_string(), "actual": av.to_string() }),
-                        violating_write: None,
-                    }));
+                        input.clone(),
+                        Some(exp_rc),
+                        Some(actual_rc),
+                        json!({ "field": field, "offset": off, "expected": ev.to_string(), "actual": av.to_string() }),
+                    ));
                 }
             }
         }
@@ -4194,19 +4190,16 @@ fn check_gpu_compositor_vector(
                 if let Some(ev) = surf.get(field).and_then(parse_u64_json) {
                     let av = read_u64_le_slice(d, s_base + rel);
                     if av != ev {
-                        return Err(Box::new(VectorFailure {
-                            category: DiagnosticCategory::BehavioralMismatch,
-                            error_code: "E_SYNTH_BEHAVIORAL_MISMATCH",
-                            vector_name: name.clone(),
-                            message: format!(
+                        return Err(vector_mismatch(
+                            &name,
+                            format!(
                                 "GPU surface[{slot}].{field} mismatch on `{name}`: expected {ev}, actual {av}"
                             ),
-                            minimal_input: input.clone(),
-                            expected_rc: Some(exp_rc),
-                            actual_rc: Some(actual_rc),
-                            memory_diff: json!({ "surface_slot": slot, "field": field, "expected": ev.to_string(), "actual": av.to_string() }),
-                            violating_write: None,
-                        }));
+                            input.clone(),
+                            Some(exp_rc),
+                            Some(actual_rc),
+                            json!({ "surface_slot": slot, "field": field, "expected": ev.to_string(), "actual": av.to_string() }),
+                        ));
                     }
                 }
             }
@@ -4217,20 +4210,17 @@ fn check_gpu_compositor_vector(
                 let exp_rgba = fw.get("rgba").and_then(parse_u64_json).unwrap_or(0) as u32;
                 let act_rgba = read_u32_le_slice(d, 1088 + off);
                 if act_rgba != exp_rgba {
-                    return Err(Box::new(VectorFailure {
-                        category: DiagnosticCategory::BehavioralMismatch,
-                        error_code: "E_SYNTH_BEHAVIORAL_MISMATCH",
-                        vector_name: name.clone(),
-                        message: format!(
+                    return Err(vector_mismatch(
+                        &name,
+                        format!(
                             "GPU framebuffer pixel mismatch at disp[{}] on `{name}`: expected 0x{exp_rgba:08x}, actual 0x{act_rgba:08x}",
                             1088 + off
                         ),
-                        minimal_input: input.clone(),
-                        expected_rc: Some(exp_rc),
-                        actual_rc: Some(actual_rc),
-                        memory_diff: json!({ "fb_offset": 1088 + off, "expected_rgba": exp_rgba, "actual_rgba": act_rgba }),
-                        violating_write: None,
-                    }));
+                        input.clone(),
+                        Some(exp_rc),
+                        Some(actual_rc),
+                        json!({ "fb_offset": 1088 + off, "expected_rgba": exp_rgba, "actual_rgba": act_rgba }),
+                    ));
                 }
             }
         }
@@ -4301,26 +4291,17 @@ fn check_nvme_v1_v2_vector(
     let mut mem = GenericEvalBuffers {
         bufs: vec![Some(nvme), Some(io), None, None],
     };
-    let (actual_rc, writes) = run_generic_prog(
+    let exp_rc_opt = expected.get("rc").and_then(parse_i64_json);
+    let (actual_rc, writes) = run_vector_prog(
         prog,
         [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], op, 0],
         &mut mem,
-    )
-    .map_err(|msg| {
-        Box::new(VectorFailure {
-            category: DiagnosticCategory::IntervalOob,
-            error_code: "E_SYNTH_INTERVAL_OOB",
-            vector_name: name.clone(),
-            message: format!("runtime memory fault on `{name}`: {msg}"),
-            minimal_input: input.clone(),
-            expected_rc: expected.get("rc").and_then(parse_i64_json),
-            actual_rc: None,
-            memory_diff: json!({ "runtime_error": msg }),
-            violating_write: None,
-        })
-    })?;
+        &name,
+        input,
+        exp_rc_opt,
+    )?;
 
-    let exp_rc = expected.get("rc").and_then(parse_i64_json).unwrap_or(0);
+    let exp_rc = exp_rc_opt.unwrap_or(0);
     let outcome = expected
         .get("outcome")
         .and_then(Value::as_str)
@@ -4338,45 +4319,37 @@ fn check_nvme_v1_v2_vector(
 
     if zero_mutation {
         if let Some(first) = writes.first() {
-            let bname = param_names
-                .get(&first.buf_idx)
-                .cloned()
-                .unwrap_or_else(|| format!("buf{}", first.buf_idx));
-            return Err(Box::new(VectorFailure {
-                category: DiagnosticCategory::WriteFootprintLeak,
-                error_code: "E_SYNTH_WRITE_FOOTPRINT_LEAK",
-                vector_name: name.clone(),
-                message: format!(
+            let bname = buf_display_name(param_names, first.buf_idx);
+            return Err(vector_write_leak(
+                &name,
+                format!(
                     "zero-mutation path `{outcome}` on `{name}` executed write to `{bname}[{}..{})`",
                     first.offset,
                     first.offset + first.len
                 ),
-                minimal_input: input.clone(),
-                expected_rc: Some(exp_rc),
-                actual_rc: Some(actual_rc),
-                memory_diff: json!({ "executed_writes": writes.len(), "outcome": outcome }),
-                violating_write: Some(json!({
+                input.clone(),
+                Some(exp_rc),
+                actual_rc,
+                json!({ "executed_writes": writes.len(), "outcome": outcome }),
+                json!({
                     "buf_idx": first.buf_idx,
                     "buf_name": bname,
                     "offset": first.offset,
                     "len": first.len
-                })),
-            }));
+                }),
+            ));
         }
     }
 
     if actual_rc != exp_rc {
-        return Err(Box::new(VectorFailure {
-            category: DiagnosticCategory::BehavioralMismatch,
-            error_code: "E_SYNTH_BEHAVIORAL_MISMATCH",
-            vector_name: name.clone(),
-            message: format!("NVMe rc mismatch on `{name}`: expected {exp_rc}, actual {actual_rc}"),
-            minimal_input: input.clone(),
-            expected_rc: Some(exp_rc),
-            actual_rc: Some(actual_rc),
-            memory_diff: json!({ "outcome": outcome }),
-            violating_write: None,
-        }));
+        return Err(vector_mismatch(
+            &name,
+            format!("NVMe rc mismatch on `{name}`: expected {exp_rc}, actual {actual_rc}"),
+            input.clone(),
+            Some(exp_rc),
+            Some(actual_rc),
+            json!({ "outcome": outcome }),
+        ));
     }
 
     if let Some(st) = expected.get("state") {
@@ -4391,19 +4364,16 @@ fn check_nvme_v1_v2_vector(
             if let Some(ev) = st.get(field).and_then(parse_u64_json) {
                 let av = read_u64_le_slice(nv, off);
                 if av != ev {
-                    return Err(Box::new(VectorFailure {
-                        category: DiagnosticCategory::BehavioralMismatch,
-                        error_code: "E_SYNTH_BEHAVIORAL_MISMATCH",
-                        vector_name: name.clone(),
-                        message: format!(
+                    return Err(vector_mismatch(
+                        &name,
+                        format!(
                             "NVMe header `{field}` mismatch on `{name}`: expected {ev}, actual {av}"
                         ),
-                        minimal_input: input.clone(),
-                        expected_rc: Some(exp_rc),
-                        actual_rc: Some(actual_rc),
-                        memory_diff: json!({ "field": field, "offset": off, "expected": ev.to_string(), "actual": av.to_string() }),
-                        violating_write: None,
-                    }));
+                        input.clone(),
+                        Some(exp_rc),
+                        Some(actual_rc),
+                        json!({ "field": field, "offset": off, "expected": ev.to_string(), "actual": av.to_string() }),
+                    ));
                 }
             }
         }
@@ -4413,37 +4383,31 @@ fn check_nvme_v1_v2_vector(
             if let Some(ev) = sqe.get("cdw0").and_then(parse_u64_json) {
                 let av = u64::from(read_u32_le_slice(nv, sb));
                 if av != ev {
-                    return Err(Box::new(VectorFailure {
-                        category: DiagnosticCategory::BehavioralMismatch,
-                        error_code: "E_SYNTH_BEHAVIORAL_MISMATCH",
-                        vector_name: name.clone(),
-                        message: format!(
+                    return Err(vector_mismatch(
+                        &name,
+                        format!(
                             "NVMe SQE[{slot}].cdw0 mismatch on `{name}`: expected {ev}, actual {av}"
                         ),
-                        minimal_input: input.clone(),
-                        expected_rc: Some(exp_rc),
-                        actual_rc: Some(actual_rc),
-                        memory_diff: json!({ "sqe_slot": slot, "field": "cdw0", "expected": ev, "actual": av }),
-                        violating_write: None,
-                    }));
+                        input.clone(),
+                        Some(exp_rc),
+                        Some(actual_rc),
+                        json!({ "sqe_slot": slot, "field": "cdw0", "expected": ev, "actual": av }),
+                    ));
                 }
             }
             if let Some(ev) = sqe.get("slba").and_then(parse_u64_json) {
                 let av = read_u64_le_slice(nv, sb + 40);
                 if av != ev {
-                    return Err(Box::new(VectorFailure {
-                        category: DiagnosticCategory::BehavioralMismatch,
-                        error_code: "E_SYNTH_BEHAVIORAL_MISMATCH",
-                        vector_name: name.clone(),
-                        message: format!(
+                    return Err(vector_mismatch(
+                        &name,
+                        format!(
                             "NVMe SQE[{slot}].slba mismatch on `{name}`: expected {ev}, actual {av}"
                         ),
-                        minimal_input: input.clone(),
-                        expected_rc: Some(exp_rc),
-                        actual_rc: Some(actual_rc),
-                        memory_diff: json!({ "sqe_slot": slot, "field": "slba", "expected": ev, "actual": av }),
-                        violating_write: None,
-                    }));
+                        input.clone(),
+                        Some(exp_rc),
+                        Some(actual_rc),
+                        json!({ "sqe_slot": slot, "field": "slba", "expected": ev, "actual": av }),
+                    ));
                 }
             }
         }
@@ -4503,40 +4467,26 @@ fn check_rfc8439_aead_vector(
     let mut mem = GenericEvalBuffers {
         bufs: vec![Some(ctx), Some(io), None, None],
     };
-    let (actual_rc, _writes) = run_generic_prog(
+    let exp_rc_opt = expected.get("rc").and_then(parse_i64_json);
+    let (actual_rc, _writes) = run_vector_prog(
         prog,
         [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], op, msg_len],
         &mut mem,
-    )
-    .map_err(|msg| {
-        Box::new(VectorFailure {
-            category: DiagnosticCategory::IntervalOob,
-            error_code: "E_SYNTH_INTERVAL_OOB",
-            vector_name: name.clone(),
-            message: format!("runtime memory fault on `{name}`: {msg}"),
-            minimal_input: input.clone(),
-            expected_rc: expected.get("rc").and_then(parse_i64_json),
-            actual_rc: None,
-            memory_diff: json!({ "runtime_error": msg }),
-            violating_write: None,
-        })
-    })?;
+        &name,
+        input,
+        exp_rc_opt,
+    )?;
 
-    let exp_rc = expected.get("rc").and_then(parse_i64_json).unwrap_or(0);
+    let exp_rc = exp_rc_opt.unwrap_or(0);
     if actual_rc != exp_rc {
-        return Err(Box::new(VectorFailure {
-            category: DiagnosticCategory::BehavioralMismatch,
-            error_code: "E_SYNTH_BEHAVIORAL_MISMATCH",
-            vector_name: name.clone(),
-            message: format!(
-                "RFC 8439 AEAD rc mismatch on `{name}`: expected {exp_rc}, actual {actual_rc}"
-            ),
-            minimal_input: input.clone(),
-            expected_rc: Some(exp_rc),
-            actual_rc: Some(actual_rc),
-            memory_diff: json!({}),
-            violating_write: None,
-        }));
+        return Err(vector_mismatch(
+            &name,
+            format!("RFC 8439 AEAD rc mismatch on `{name}`: expected {exp_rc}, actual {actual_rc}"),
+            input.clone(),
+            Some(exp_rc),
+            Some(actual_rc),
+            json!({}),
+        ));
     }
 
     if let Some(exp_out_hex) = expected.get("out_hex").and_then(Value::as_str) {
@@ -4546,19 +4496,16 @@ fn check_rfc8439_aead_vector(
                 let act_out = &io_out[1152..1152 + exp_out.len()];
                 if act_out != exp_out.as_slice() {
                     let (cnt, sample) = diff_slice(&exp_out, act_out, 16);
-                    return Err(Box::new(VectorFailure {
-                        category: DiagnosticCategory::BehavioralMismatch,
-                        error_code: "E_SYNTH_BEHAVIORAL_MISMATCH",
-                        vector_name: name.clone(),
-                        message: format!(
+                    return Err(vector_mismatch(
+                        &name,
+                        format!(
                             "RFC 8439 AEAD output bytes mismatch on `{name}` ({cnt} bytes differ)"
                         ),
-                        minimal_input: input.clone(),
-                        expected_rc: Some(exp_rc),
-                        actual_rc: Some(actual_rc),
-                        memory_diff: json!({ "buffer": "io[1152..]", "changed_count": cnt, "diff_sample": sample }),
-                        violating_write: None,
-                    }));
+                        input.clone(),
+                        Some(exp_rc),
+                        Some(actual_rc),
+                        json!({ "buffer": "io[1152..]", "changed_count": cnt, "diff_sample": sample }),
+                    ));
                 }
             }
         }
@@ -4570,19 +4517,14 @@ fn check_rfc8439_aead_vector(
                 let act_tag = &ctx_out[48..48 + exp_tag.len().min(16)];
                 if act_tag != exp_tag.as_slice() {
                     let (cnt, sample) = diff_slice(&exp_tag, act_tag, 16);
-                    return Err(Box::new(VectorFailure {
-                        category: DiagnosticCategory::BehavioralMismatch,
-                        error_code: "E_SYNTH_BEHAVIORAL_MISMATCH",
-                        vector_name: name.clone(),
-                        message: format!(
-                            "RFC 8439 AEAD tag mismatch on `{name}` ({cnt} bytes differ)"
-                        ),
-                        minimal_input: input.clone(),
-                        expected_rc: Some(exp_rc),
-                        actual_rc: Some(actual_rc),
-                        memory_diff: json!({ "buffer": "ctx[48..64)", "changed_count": cnt, "diff_sample": sample }),
-                        violating_write: None,
-                    }));
+                    return Err(vector_mismatch(
+                        &name,
+                        format!("RFC 8439 AEAD tag mismatch on `{name}` ({cnt} bytes differ)"),
+                        input.clone(),
+                        Some(exp_rc),
+                        Some(actual_rc),
+                        json!({ "buffer": "ctx[48..64)", "changed_count": cnt, "diff_sample": sample }),
+                    ));
                 }
             }
         }
@@ -4629,64 +4571,48 @@ fn check_pqc_lms_vector(
     let mut mem = GenericEvalBuffers {
         bufs: vec![Some(ctx), Some(io), None, None],
     };
-    let (actual_rc, writes) = run_generic_prog(
+    let exp_rc_opt = expected.get("rc").and_then(parse_i64_json);
+    let (actual_rc, writes) = run_vector_prog(
         prog,
         [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], op, msg_len],
         &mut mem,
-    )
-    .map_err(|msg| {
-        Box::new(VectorFailure {
-            category: DiagnosticCategory::IntervalOob,
-            error_code: "E_SYNTH_INTERVAL_OOB",
-            vector_name: name.clone(),
-            message: format!("runtime memory fault on `{name}`: {msg}"),
-            minimal_input: input.clone(),
-            expected_rc: expected.get("rc").and_then(parse_i64_json),
-            actual_rc: None,
-            memory_diff: json!({ "runtime_error": msg }),
-            violating_write: None,
-        })
-    })?;
+        &name,
+        input,
+        exp_rc_opt,
+    )?;
 
     if let Some((w, ro, bname)) =
         check_writes_against_ro_regions(&writes, &dossier.read_only_regions, param_names)
     {
-        return Err(Box::new(VectorFailure {
-            category: DiagnosticCategory::WriteFootprintLeak,
-            error_code: "E_SYNTH_WRITE_FOOTPRINT_LEAK",
-            vector_name: name.clone(),
-            message: format!(
+        return Err(vector_write_leak(
+            &name,
+            format!(
                 "LMS vector `{name}` mutated read-only `{bname}[{}..{})` at offset {} (len {})",
                 ro.start, ro.end, w.offset, w.len
             ),
-            minimal_input: input.clone(),
-            expected_rc: expected.get("rc").and_then(parse_i64_json),
-            actual_rc: Some(actual_rc),
-            memory_diff: json!({ "executed_writes": writes.len() }),
-            violating_write: Some(json!({
+            input.clone(),
+            exp_rc_opt,
+            actual_rc,
+            json!({ "executed_writes": writes.len() }),
+            json!({
                 "buf_idx": w.buf_idx,
                 "buf_name": bname,
                 "offset": w.offset,
                 "len": w.len
-            })),
-        }));
+            }),
+        ));
     }
 
-    let exp_rc = expected.get("rc").and_then(parse_i64_json).unwrap_or(0);
+    let exp_rc = exp_rc_opt.unwrap_or(0);
     if actual_rc != exp_rc {
-        return Err(Box::new(VectorFailure {
-            category: DiagnosticCategory::BehavioralMismatch,
-            error_code: "E_SYNTH_BEHAVIORAL_MISMATCH",
-            vector_name: name.clone(),
-            message: format!(
-                "LMS verify rc mismatch on `{name}`: expected {exp_rc}, actual {actual_rc}"
-            ),
-            minimal_input: input.clone(),
-            expected_rc: Some(exp_rc),
-            actual_rc: Some(actual_rc),
-            memory_diff: json!({}),
-            violating_write: None,
-        }));
+        return Err(vector_mismatch(
+            &name,
+            format!("LMS verify rc mismatch on `{name}`: expected {exp_rc}, actual {actual_rc}"),
+            input.clone(),
+            Some(exp_rc),
+            Some(actual_rc),
+            json!({}),
+        ));
     }
     Ok(())
 }
@@ -4732,66 +4658,50 @@ fn check_pqc_mldsa87_verify_gate_vector(
     let mut mem = GenericEvalBuffers {
         bufs: vec![Some(ctilde), Some(out), None, None],
     };
-    let (actual_rc, writes) = run_generic_prog(
+    let exp_rc_opt = expected.get("rc").and_then(parse_i64_json);
+    let (actual_rc, writes) = run_vector_prog(
         prog,
         [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], z_norm, hint_cnt],
         &mut mem,
-    )
-    .map_err(|msg| {
-        Box::new(VectorFailure {
-            category: DiagnosticCategory::IntervalOob,
-            error_code: "E_SYNTH_INTERVAL_OOB",
-            vector_name: name.clone(),
-            message: format!("runtime memory fault on `{name}`: {msg}"),
-            minimal_input: input.clone(),
-            expected_rc: expected.get("rc").and_then(parse_i64_json),
-            actual_rc: None,
-            memory_diff: json!({ "runtime_error": msg }),
-            violating_write: None,
-        })
-    })?;
+        &name,
+        input,
+        exp_rc_opt,
+    )?;
 
     if let Some(w) = writes.iter().find(|w| w.buf_idx == 0) {
         let bname = param_names
             .get(&0)
             .cloned()
             .unwrap_or_else(|| "ctilde".to_string());
-        return Err(Box::new(VectorFailure {
-            category: DiagnosticCategory::WriteFootprintLeak,
-            error_code: "E_SYNTH_WRITE_FOOTPRINT_LEAK",
-            vector_name: name.clone(),
-            message: format!(
+        return Err(vector_write_leak(
+            &name,
+            format!(
                 "ML-DSA-87 verify gate `{name}` mutated input `{bname}[{}..{})`",
                 w.offset,
                 w.offset + w.len
             ),
-            minimal_input: input.clone(),
-            expected_rc: expected.get("rc").and_then(parse_i64_json),
-            actual_rc: Some(actual_rc),
-            memory_diff: json!({ "executed_writes": writes.len() }),
-            violating_write: Some(
-                json!({ "buf_idx": 0, "buf_name": bname, "offset": w.offset, "len": w.len }),
-            ),
-        }));
+            input.clone(),
+            exp_rc_opt,
+            actual_rc,
+            json!({ "executed_writes": writes.len() }),
+            json!({ "buf_idx": 0, "buf_name": bname, "offset": w.offset, "len": w.len }),
+        ));
     }
 
-    let exp_rc = expected.get("rc").and_then(parse_i64_json).unwrap_or(0);
+    let exp_rc = exp_rc_opt.unwrap_or(0);
     let exp_flag = expected.get("flag").and_then(parse_u64_json).unwrap_or(0);
     let act_flag = read_u64_le_slice(mem.bufs[1].as_deref().unwrap_or(&[0; 8]), 0);
     if actual_rc != exp_rc || act_flag != exp_flag {
-        return Err(Box::new(VectorFailure {
-            category: DiagnosticCategory::BehavioralMismatch,
-            error_code: "E_SYNTH_BEHAVIORAL_MISMATCH",
-            vector_name: name.clone(),
-            message: format!(
+        return Err(vector_mismatch(
+            &name,
+            format!(
                 "ML-DSA-87 verify gate mismatch on `{name}`: expected (rc={exp_rc}, flag={exp_flag}), actual (rc={actual_rc}, flag={act_flag})"
             ),
-            minimal_input: input.clone(),
-            expected_rc: Some(exp_rc),
-            actual_rc: Some(actual_rc),
-            memory_diff: json!({ "expected_flag": exp_flag, "actual_flag": act_flag }),
-            violating_write: None,
-        }));
+            input.clone(),
+            Some(exp_rc),
+            Some(actual_rc),
+            json!({ "expected_flag": exp_flag, "actual_flag": act_flag }),
+        ));
     }
     Ok(())
 }
@@ -4836,37 +4746,7 @@ fn check_pqc_mlkem1024_ntt_vector(
     };
 
     // 1. Forward NTT(a) in-place at io[0..512)
-    let (rc1, _) = run_generic_prog(
-        prog,
-        [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], 1, 0],
-        &mut mem,
-    )
-    .map_err(|msg| {
-        Box::new(VectorFailure {
-            category: DiagnosticCategory::IntervalOob,
-            error_code: "E_SYNTH_INTERVAL_OOB",
-            vector_name: name.clone(),
-            message: format!("ML-KEM NTT(a) runtime fault on `{name}`: {msg}"),
-            minimal_input: json!({ "step": "ntt_a", "vector": name }),
-            expected_rc: Some(0),
-            actual_rc: None,
-            memory_diff: json!({ "runtime_error": msg }),
-            violating_write: None,
-        })
-    })?;
-    if rc1 != 0 {
-        return Err(Box::new(VectorFailure {
-            category: DiagnosticCategory::BehavioralMismatch,
-            error_code: "E_SYNTH_BEHAVIORAL_MISMATCH",
-            vector_name: name.clone(),
-            message: format!("ML-KEM NTT(a) rc={rc1} != 0 on `{name}`"),
-            minimal_input: json!({ "step": "ntt_a" }),
-            expected_rc: Some(0),
-            actual_rc: Some(rc1),
-            memory_diff: json!({}),
-            violating_write: None,
-        }));
-    }
+    run_mlkem_ntt_step(prog, 1, &mut mem, &name, "NTT(a)", "ntt_a")?;
     let ntt_a = mem.bufs[1].as_deref().unwrap_or(&[])[..512].to_vec();
 
     // 2. Forward NTT(b) in-place at io[0..512)
@@ -4876,37 +4756,7 @@ fn check_pqc_mlkem1024_ntt_vector(
             write_u16_le(io_buf, i * 2, bv);
         }
     }
-    let (rc2, _) = run_generic_prog(
-        prog,
-        [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], 1, 0],
-        &mut mem,
-    )
-    .map_err(|msg| {
-        Box::new(VectorFailure {
-            category: DiagnosticCategory::IntervalOob,
-            error_code: "E_SYNTH_INTERVAL_OOB",
-            vector_name: name.clone(),
-            message: format!("ML-KEM NTT(b) runtime fault on `{name}`: {msg}"),
-            minimal_input: json!({ "step": "ntt_b", "vector": name }),
-            expected_rc: Some(0),
-            actual_rc: None,
-            memory_diff: json!({ "runtime_error": msg }),
-            violating_write: None,
-        })
-    })?;
-    if rc2 != 0 {
-        return Err(Box::new(VectorFailure {
-            category: DiagnosticCategory::BehavioralMismatch,
-            error_code: "E_SYNTH_BEHAVIORAL_MISMATCH",
-            vector_name: name.clone(),
-            message: format!("ML-KEM NTT(b) rc={rc2} != 0 on `{name}`"),
-            minimal_input: json!({ "step": "ntt_b" }),
-            expected_rc: Some(0),
-            actual_rc: Some(rc2),
-            memory_diff: json!({}),
-            violating_write: None,
-        }));
-    }
+    run_mlkem_ntt_step(prog, 1, &mut mem, &name, "NTT(b)", "ntt_b")?;
     let ntt_b = mem.bufs[1].as_deref().unwrap_or(&[])[..512].to_vec();
 
     // 3. MultiplyNTTs(ntt_a, ntt_b) -> io[1024..1536)
@@ -4914,93 +4764,30 @@ fn check_pqc_mlkem1024_ntt_vector(
         io_buf[..512].copy_from_slice(&ntt_a);
         io_buf[512..1024].copy_from_slice(&ntt_b);
     }
-    let (rc3, _) = run_generic_prog(
-        prog,
-        [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], 3, 0],
-        &mut mem,
-    )
-    .map_err(|msg| {
-        Box::new(VectorFailure {
-            category: DiagnosticCategory::IntervalOob,
-            error_code: "E_SYNTH_INTERVAL_OOB",
-            vector_name: name.clone(),
-            message: format!("ML-KEM MultiplyNTTs runtime fault on `{name}`: {msg}"),
-            minimal_input: json!({ "step": "mul_ntt", "vector": name }),
-            expected_rc: Some(0),
-            actual_rc: None,
-            memory_diff: json!({ "runtime_error": msg }),
-            violating_write: None,
-        })
-    })?;
-    if rc3 != 0 {
-        return Err(Box::new(VectorFailure {
-            category: DiagnosticCategory::BehavioralMismatch,
-            error_code: "E_SYNTH_BEHAVIORAL_MISMATCH",
-            vector_name: name.clone(),
-            message: format!("ML-KEM MultiplyNTTs rc={rc3} != 0 on `{name}`"),
-            minimal_input: json!({ "step": "mul_ntt" }),
-            expected_rc: Some(0),
-            actual_rc: Some(rc3),
-            memory_diff: json!({}),
-            violating_write: None,
-        }));
-    }
+    run_mlkem_ntt_step(prog, 3, &mut mem, &name, "MultiplyNTTs", "mul_ntt")?;
 
     // 4. Inverse NTT of product copied into io[0..512)
     let prod = mem.bufs[1].as_deref().unwrap_or(&[])[1024..1536].to_vec();
     if let Some(io_buf) = mem.bufs[1].as_mut() {
         io_buf[..512].copy_from_slice(&prod);
     }
-    let (rc4, _) = run_generic_prog(
-        prog,
-        [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], 2, 0],
-        &mut mem,
-    )
-    .map_err(|msg| {
-        Box::new(VectorFailure {
-            category: DiagnosticCategory::IntervalOob,
-            error_code: "E_SYNTH_INTERVAL_OOB",
-            vector_name: name.clone(),
-            message: format!("ML-KEM INTT runtime fault on `{name}`: {msg}"),
-            minimal_input: json!({ "step": "intt", "vector": name }),
-            expected_rc: Some(0),
-            actual_rc: None,
-            memory_diff: json!({ "runtime_error": msg }),
-            violating_write: None,
-        })
-    })?;
-    if rc4 != 0 {
-        return Err(Box::new(VectorFailure {
-            category: DiagnosticCategory::BehavioralMismatch,
-            error_code: "E_SYNTH_BEHAVIORAL_MISMATCH",
-            vector_name: name.clone(),
-            message: format!("ML-KEM INTT rc={rc4} != 0 on `{name}`"),
-            minimal_input: json!({ "step": "intt" }),
-            expected_rc: Some(0),
-            actual_rc: Some(rc4),
-            memory_diff: json!({}),
-            violating_write: None,
-        }));
-    }
+    run_mlkem_ntt_step(prog, 2, &mut mem, &name, "INTT", "intt")?;
 
     let io_out = mem.bufs[1].as_deref().unwrap_or(&[]);
     for i in 0..256usize {
         let ev = exp_poly.get(i).and_then(parse_u64_json).unwrap_or(0) as u16;
         let av = read_u16_le(io_out, i * 2);
         if av != ev {
-            return Err(Box::new(VectorFailure {
-                category: DiagnosticCategory::BehavioralMismatch,
-                error_code: "E_SYNTH_BEHAVIORAL_MISMATCH",
-                vector_name: name.clone(),
-                message: format!(
+            return Err(vector_mismatch(
+                &name,
+                format!(
                     "ML-KEM NTT mul polynomial mismatch at coeff[{i}] on `{name}`: expected {ev}, actual {av}"
                 ),
-                minimal_input: json!({ "coeff_index": i, "vector": name }),
-                expected_rc: Some(0),
-                actual_rc: Some(0),
-                memory_diff: json!({ "coeff_index": i, "expected": ev, "actual": av }),
-                violating_write: None,
-            }));
+                json!({ "coeff_index": i, "vector": name }),
+                Some(0),
+                Some(0),
+                json!({ "coeff_index": i, "expected": ev, "actual": av }),
+            ));
         }
     }
     Ok(())
@@ -5644,99 +5431,54 @@ fn arg_val<'a>(args: &'a [String], flag: &str) -> Result<Option<&'a str>, String
     Ok(None)
 }
 
+fn emit_usage_error(msg: impl AsRef<str>) -> i32 {
+    println!(
+        "{}",
+        serde_json::json!({
+            "passed": false,
+            "stage": "usage",
+            "error_code": "E_SYNTH_USAGE",
+            "error": msg.as_ref()
+        })
+    );
+    2
+}
+
 fn run_synth_check_cli(args: &[String]) -> i32 {
     let ssa_opt = match arg_val(args, "--ssa").and_then(|v| match v {
         Some(s) => Ok(Some(s)),
         None => arg_val(args, "--nssa"),
     }) {
         Ok(v) => v,
-        Err(msg) => {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "passed": false,
-                    "stage": "usage",
-                    "error_code": "E_SYNTH_USAGE",
-                    "error": msg
-                })
-            );
-            return 2;
-        }
+        Err(msg) => return emit_usage_error(msg),
     };
     let Some(ssa_str) = ssa_opt else {
-        println!(
-            "{}",
-            serde_json::json!({
-                "passed": false,
-                "stage": "usage",
-                "error_code": "E_SYNTH_USAGE",
-                "error": "usage: noble-synth-check --ssa <PATH.nssa> [--dossier <DOSSIER.json>] [--json] [--cases 10000] [--cap-arena-ssa <PATH.nssa>]"
-            })
+        return emit_usage_error(
+            "usage: noble-synth-check --ssa <PATH.nssa> [--dossier <DOSSIER.json>] [--json] [--cases 10000] [--cap-arena-ssa <PATH.nssa>]",
         );
-        return 2;
     };
 
     let dossier_path = match arg_val(args, "--dossier") {
         Ok(opt) => opt.map(PathBuf::from),
-        Err(msg) => {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "passed": false,
-                    "stage": "usage",
-                    "error_code": "E_SYNTH_USAGE",
-                    "error": msg
-                })
-            );
-            return 2;
-        }
+        Err(msg) => return emit_usage_error(msg),
     };
 
     let cases: usize = match arg_val(args, "--cases") {
         Ok(Some(raw)) => match raw.parse::<usize>() {
             Ok(n) if n > 0 => n,
             _ => {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "passed": false,
-                        "stage": "usage",
-                        "error_code": "E_SYNTH_USAGE",
-                        "error": format!("invalid --cases value `{raw}` (expected positive integer)")
-                    })
-                );
-                return 2;
+                return emit_usage_error(format!(
+                    "invalid --cases value `{raw}` (expected positive integer)"
+                ));
             }
         },
         Ok(None) => DEFAULT_DIFF_CASES,
-        Err(msg) => {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "passed": false,
-                    "stage": "usage",
-                    "error_code": "E_SYNTH_USAGE",
-                    "error": msg
-                })
-            );
-            return 2;
-        }
+        Err(msg) => return emit_usage_error(msg),
     };
 
     let explicit_cap_path = match arg_val(args, "--cap-arena-ssa") {
         Ok(opt) => opt.map(PathBuf::from),
-        Err(msg) => {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "passed": false,
-                    "stage": "usage",
-                    "error_code": "E_SYNTH_USAGE",
-                    "error": msg
-                })
-            );
-            return 2;
-        }
+        Err(msg) => return emit_usage_error(msg),
     };
 
     // Accept `--json` and `--dossier` explicitly while rejecting unknown flags fail-closed.
@@ -5760,16 +5502,7 @@ fn run_synth_check_cli(args: &[String]) -> i32 {
         {
             i += 1;
         } else {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "passed": false,
-                    "stage": "usage",
-                    "error_code": "E_SYNTH_USAGE",
-                    "error": format!("unknown argument `{a}`")
-                })
-            );
-            return 2;
+            return emit_usage_error(format!("unknown argument `{a}`"));
         }
     }
 

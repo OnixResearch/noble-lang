@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use noble_isa_lap::x86_typed::{
     decode_stream_regalloc, encode_stream, AluOp, AsmProgram, BranchRelaxPolicy, CondCode,
     DispKind, Gpr, LabelId, MemWidth, RegAllocInst, ShiftOp, SpillDisp, SubWidth, TypedAsmItem,
+    TypedX86Inst,
 };
 use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 
@@ -776,338 +777,444 @@ fn forward_regalloc_read_operands(
     }
 }
 
+/// Shared instruction interface for basic-block value numbering and backward dead-def elimination.
+pub(crate) trait PeepholeInst: Copy + TypedX86Inst {
+    fn as_base_regalloc(self) -> Option<RegAllocInst>;
+    fn from_base_regalloc(inst: RegAllocInst) -> Self;
+    fn inst_effect(self) -> RaInstEffect;
+    fn forward_read_operands(
+        self,
+        reg_vn: &[u32; 16],
+        reg_copy_src: &[Option<Gpr>; 16],
+    ) -> (Self, bool);
+}
+
+impl PeepholeInst for RegAllocInst {
+    fn as_base_regalloc(self) -> Option<RegAllocInst> {
+        Some(self)
+    }
+
+    fn from_base_regalloc(inst: RegAllocInst) -> Self {
+        inst
+    }
+
+    fn inst_effect(self) -> RaInstEffect {
+        regalloc_inst_effect(self)
+    }
+
+    fn forward_read_operands(
+        self,
+        reg_vn: &[u32; 16],
+        reg_copy_src: &[Option<Gpr>; 16],
+    ) -> (Self, bool) {
+        forward_regalloc_read_operands(self, reg_vn, reg_copy_src)
+    }
+}
+
+/// Result of the forward basic-block value-numbering and forwarding pass.
+pub(crate) struct ForwardVnResult<I: TypedX86Inst> {
+    pub(crate) items: Vec<TypedAsmItem<I>>,
+    pub(crate) spills_elided: usize,
+    pub(crate) moves_elided: usize,
+    pub(crate) changed: bool,
+}
+
+/// Forward basic-block value-numbering and spill/const/move forwarding pass shared by
+/// `optimize_regalloc_asm` and `store_world_superopt::optimize_superopt_asm`.
+pub(crate) fn forward_bb_value_numbering<I: PeepholeInst>(
+    items: &[TypedAsmItem<I>],
+    pref_gprs: &[Gpr; 14],
+) -> ForwardVnResult<I> {
+    let mut out: Vec<TypedAsmItem<I>> = Vec::with_capacity(items.len());
+    let mut reg_vn: [u32; 16] = [0; 16];
+    let mut reg_copy_src: [Option<Gpr>; 16] = [None; 16];
+    let mut next_vn: u32 = 0;
+    let mut const_vn: BTreeMap<u64, u32> = BTreeMap::new();
+    let mut vn_const: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut spill_vn: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut spills_elided = 0usize;
+    let mut moves_elided = 0usize;
+    let mut changed = false;
+
+    let reset_bb = |reg_vn: &mut [u32; 16],
+                    reg_copy_src: &mut [Option<Gpr>; 16],
+                    next_vn: &mut u32,
+                    const_vn: &mut BTreeMap<u64, u32>,
+                    vn_const: &mut BTreeMap<u32, u64>,
+                    spill_vn: &mut BTreeMap<u32, u32>| {
+        for (idx, slot) in reg_vn.iter_mut().enumerate() {
+            *slot = idx as u32;
+        }
+        *reg_copy_src = [None; 16];
+        *next_vn = 16;
+        const_vn.clear();
+        vn_const.clear();
+        spill_vn.clear();
+    };
+    reset_bb(
+        &mut reg_vn,
+        &mut reg_copy_src,
+        &mut next_vn,
+        &mut const_vn,
+        &mut vn_const,
+        &mut spill_vn,
+    );
+
+    let kill_copy_src = |reg_copy_src: &mut [Option<Gpr>; 16], dst: Gpr| {
+        reg_copy_src[usize::from(dst.enc())] = None;
+        for slot in reg_copy_src.iter_mut() {
+            if *slot == Some(dst) {
+                *slot = None;
+            }
+        }
+    };
+
+    let find_reg_with_vn = |reg_vn: &[u32; 16], target_vn: u32| -> Option<Gpr> {
+        pref_gprs
+            .iter()
+            .copied()
+            .find(|&g| reg_vn[usize::from(g.enc())] == target_vn)
+    };
+
+    for idx in 0..items.len() {
+        let item = items[idx];
+        match item {
+            TypedAsmItem::Label(_)
+            | TypedAsmItem::JccLabel { .. }
+            | TypedAsmItem::JmpLabel { .. }
+            | TypedAsmItem::CallSite { .. } => {
+                reset_bb(
+                    &mut reg_vn,
+                    &mut reg_copy_src,
+                    &mut next_vn,
+                    &mut const_vn,
+                    &mut vn_const,
+                    &mut spill_vn,
+                );
+                out.push(item);
+            }
+            TypedAsmItem::Inst(raw_inst) => {
+                let raw_eff = raw_inst.inst_effect();
+                if raw_eff.barrier {
+                    reset_bb(
+                        &mut reg_vn,
+                        &mut reg_copy_src,
+                        &mut next_vn,
+                        &mut const_vn,
+                        &mut vn_const,
+                        &mut spill_vn,
+                    );
+                    out.push(item);
+                    continue;
+                }
+
+                // 1. Redundant MovRR elimination & alias propagation.
+                if let Some(RegAllocInst::MovRR { dst, src }) = raw_inst.as_base_regalloc() {
+                    let actual_src = match reg_copy_src[usize::from(src.enc())] {
+                        Some(orig)
+                            if orig != Gpr::Rsp
+                                && orig != Gpr::Rbp
+                                && reg_vn[usize::from(orig.enc())]
+                                    == reg_vn[usize::from(src.enc())] =>
+                        {
+                            orig
+                        }
+                        _ => src,
+                    };
+                    let s_vn = reg_vn[usize::from(actual_src.enc())];
+                    if reg_vn[usize::from(dst.enc())] == s_vn {
+                        moves_elided += 1;
+                        changed = true;
+                        continue;
+                    }
+                    if actual_src != src {
+                        changed = true;
+                    }
+                    kill_copy_src(&mut reg_copy_src, dst);
+                    reg_vn[usize::from(dst.enc())] = s_vn;
+                    reg_copy_src[usize::from(dst.enc())] = Some(actual_src);
+                    out.push(TypedAsmItem::Inst(I::from_base_regalloc(
+                        RegAllocInst::MovRR {
+                            dst,
+                            src: actual_src,
+                        },
+                    )));
+                    continue;
+                }
+
+                // 2. Redundant constant materialization elimination / 10B movabs -> 3B mov r, r.
+                let const_def = match raw_inst.as_base_regalloc() {
+                    Some(RegAllocInst::XorSelf32 { dst }) => {
+                        let next_reads_flags = items.get(idx + 1).is_some_and(|ni| {
+                            matches!(ni, TypedAsmItem::JccLabel { .. })
+                                || matches!(
+                                    ni,
+                                    TypedAsmItem::Inst(i) if i.inst_effect().reads_flags
+                                )
+                        });
+                        Some((dst, 0u64, false, !next_reads_flags))
+                    }
+                    Some(RegAllocInst::MovImm32Z { dst, imm }) => {
+                        Some((dst, u64::from(imm), false, true))
+                    }
+                    Some(RegAllocInst::MovImm32S { dst, imm }) => {
+                        Some((dst, (imm as i64) as u64, false, true))
+                    }
+                    Some(RegAllocInst::MovImm64 { dst, imm }) => Some((dst, imm, true, true)),
+                    _ => None,
+                };
+                if let Some((dst, cval, is_mov64, can_elide)) = const_def {
+                    let cur_vn = reg_vn[usize::from(dst.enc())];
+                    if can_elide && vn_const.get(&cur_vn).copied() == Some(cval) {
+                        moves_elided += 1;
+                        changed = true;
+                        continue;
+                    }
+                    let c_vn = *const_vn.entry(cval).or_insert_with(|| {
+                        let v = next_vn;
+                        next_vn += 1;
+                        vn_const.insert(v, cval);
+                        v
+                    });
+                    if is_mov64 {
+                        if let Some(holder) = find_reg_with_vn(&reg_vn, c_vn) {
+                            if holder != dst {
+                                kill_copy_src(&mut reg_copy_src, dst);
+                                reg_vn[usize::from(dst.enc())] = c_vn;
+                                reg_copy_src[usize::from(dst.enc())] = Some(holder);
+                                out.push(TypedAsmItem::Inst(I::from_base_regalloc(
+                                    RegAllocInst::MovRR { dst, src: holder },
+                                )));
+                                moves_elided += 1;
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                    kill_copy_src(&mut reg_copy_src, dst);
+                    reg_vn[usize::from(dst.enc())] = c_vn;
+                    out.push(item);
+                    continue;
+                }
+
+                // Forward copy-source operands into read-only slots before processing.
+                let (inst, fwd_changed) = raw_inst.forward_read_operands(&reg_vn, &reg_copy_src);
+                if fwd_changed {
+                    changed = true;
+                }
+                let eff = inst.inst_effect();
+
+                // 3. Redundant StoreSpill elimination & spill value recording.
+                if let Some((off, src)) = inst.as_base_regalloc().and_then(store_spill_info) {
+                    let s_vn = reg_vn[usize::from(src.enc())];
+                    if spill_vn.get(&off).copied() == Some(s_vn) {
+                        spills_elided += 1;
+                        changed = true;
+                        continue;
+                    }
+                    spill_vn.insert(off, s_vn);
+                    out.push(TypedAsmItem::Inst(inst));
+                    continue;
+                }
+
+                // 4. Store-to-reload & duplicate-reload forwarding (`LoadSpill` -> nop or `MovRR`).
+                if let Some((dst, off)) = inst.as_base_regalloc().and_then(load_spill_info) {
+                    if let Some(&s_vn) = spill_vn.get(&off) {
+                        if reg_vn[usize::from(dst.enc())] == s_vn {
+                            spills_elided += 1;
+                            changed = true;
+                            continue;
+                        }
+                        if let Some(holder) = find_reg_with_vn(&reg_vn, s_vn) {
+                            kill_copy_src(&mut reg_copy_src, dst);
+                            reg_vn[usize::from(dst.enc())] = s_vn;
+                            reg_copy_src[usize::from(dst.enc())] = Some(holder);
+                            out.push(TypedAsmItem::Inst(I::from_base_regalloc(
+                                RegAllocInst::MovRR { dst, src: holder },
+                            )));
+                            spills_elided += 1;
+                            changed = true;
+                            continue;
+                        }
+                        kill_copy_src(&mut reg_copy_src, dst);
+                        reg_vn[usize::from(dst.enc())] = s_vn;
+                        out.push(TypedAsmItem::Inst(inst));
+                        continue;
+                    }
+                    let fresh = next_vn;
+                    next_vn += 1;
+                    kill_copy_src(&mut reg_copy_src, dst);
+                    reg_vn[usize::from(dst.enc())] = fresh;
+                    spill_vn.insert(off, fresh);
+                    out.push(TypedAsmItem::Inst(inst));
+                    continue;
+                }
+
+                // 5. General instruction: assign fresh value numbers to every defined GPR.
+                if eff.defs_mask != 0 {
+                    for enc in 0..16u8 {
+                        if (eff.defs_mask & (1u16 << enc)) != 0 {
+                            if let Ok(g) = Gpr::from_enc(enc) {
+                                kill_copy_src(&mut reg_copy_src, g);
+                            }
+                            reg_vn[usize::from(enc)] = next_vn;
+                            next_vn += 1;
+                        }
+                    }
+                }
+                out.push(TypedAsmItem::Inst(inst));
+            }
+        }
+    }
+
+    ForwardVnResult {
+        items: out,
+        spills_elided,
+        moves_elided,
+        changed,
+    }
+}
+
+/// Result of the backward basic-block dead-def, dead-spill-store, and flag-liveness pass.
+pub(crate) struct BackwardDeadElimResult {
+    pub(crate) flags_live_after: Vec<bool>,
+    pub(crate) keep: Vec<bool>,
+    pub(crate) spills_elided: usize,
+    pub(crate) moves_elided: usize,
+}
+
+/// Backward basic-block dead-def, dead-spill-store, and flag-liveness pass shared by
+/// `optimize_regalloc_asm` and `store_world_superopt::optimize_superopt_asm`.
+pub(crate) fn backward_dead_def_elim<I: PeepholeInst>(
+    items: &[TypedAsmItem<I>],
+) -> BackwardDeadElimResult {
+    let mut flags_live_after = vec![true; items.len()];
+    let mut keep = vec![true; items.len()];
+    let mut spills_elided = 0usize;
+    let mut moves_elided = 0usize;
+    let mut live_regs: u16 = 0xFFFF;
+    let mut flags_live = true;
+    let mut dead_spills: BTreeSet<u32> = BTreeSet::new();
+
+    for idx in (0..items.len()).rev() {
+        match items[idx] {
+            TypedAsmItem::Label(_) | TypedAsmItem::JccLabel { .. } => {
+                live_regs = 0xFFFF;
+                flags_live = true;
+                dead_spills.clear();
+            }
+            TypedAsmItem::JmpLabel { .. } | TypedAsmItem::CallSite { .. } => {
+                live_regs = 0xFFFF;
+                flags_live = false;
+                dead_spills.clear();
+            }
+            TypedAsmItem::Inst(inst) => {
+                flags_live_after[idx] = flags_live;
+                let eff = inst.inst_effect();
+                if matches!(inst.as_base_regalloc(), Some(RegAllocInst::Ret)) {
+                    // SysV AMD64 return: rax + callee-saved regs + rbp/rsp live; scratch rcx/rdx dead.
+                    live_regs = rbit(Gpr::Rax)
+                        | rbit(Gpr::Rbx)
+                        | rbit(Gpr::Rbp)
+                        | rbit(Gpr::Rsp)
+                        | rbit(Gpr::R12)
+                        | rbit(Gpr::R13)
+                        | rbit(Gpr::R14)
+                        | rbit(Gpr::R15);
+                    flags_live = false;
+                    dead_spills.clear();
+                    continue;
+                }
+                if eff.barrier {
+                    live_regs = 0xFFFF;
+                    flags_live = true;
+                    dead_spills.clear();
+                    continue;
+                }
+                if let Some(w_off) = eff.write_spill {
+                    if dead_spills.contains(&w_off) {
+                        keep[idx] = false;
+                        spills_elided += 1;
+                        continue;
+                    }
+                    dead_spills.insert(w_off);
+                    live_regs |= eff.uses_mask;
+                    continue;
+                }
+                let defs_dead = (eff.defs_mask & live_regs) == 0;
+                let flags_dead = !eff.writes_all_flags || !flags_live;
+                if eff.pure_elim_ok && defs_dead && flags_dead {
+                    keep[idx] = false;
+                    if eff.read_spill.is_some() {
+                        spills_elided += 1;
+                    } else {
+                        moves_elided += 1;
+                    }
+                    continue;
+                }
+                if let Some(r_off) = eff.read_spill {
+                    dead_spills.remove(&r_off);
+                }
+                if !matches!(inst.as_base_regalloc(), Some(RegAllocInst::SetccAl(_))) {
+                    live_regs &= !eff.defs_mask;
+                }
+                live_regs |= eff.uses_mask;
+                if eff.writes_all_flags {
+                    flags_live = false;
+                }
+                if eff.reads_flags {
+                    flags_live = true;
+                }
+            }
+        }
+    }
+
+    BackwardDeadElimResult {
+        flags_live_after,
+        keep,
+        spills_elided,
+        moves_elided,
+    }
+}
+
 /// Basic-block value-numbering, store-to-reload forwarding, dead-store/dead-move elimination,
 /// `add r, 1 -> inc r`, redundant `test` elision, and fallthrough `jmp` elimination on `AsmProgram`.
 fn optimize_regalloc_asm(asm: AsmProgram) -> AsmProgram {
+    const REGALLOC_PREF_GPRS: [Gpr; 14] = [
+        Gpr::R8,
+        Gpr::R9,
+        Gpr::R10,
+        Gpr::R11,
+        Gpr::Rbx,
+        Gpr::R12,
+        Gpr::R13,
+        Gpr::R14,
+        Gpr::R15,
+        Gpr::Rdi,
+        Gpr::Rsi,
+        Gpr::Rax,
+        Gpr::Rcx,
+        Gpr::Rdx,
+    ];
     let mut items: Vec<TypedAsmItem<RegAllocInst>> = asm.items().to_vec();
 
     for _round in 0..3 {
         let mut changed = false;
 
         // Sub-pass 1: Forward basic-block value numbering & spill/const/move forwarding.
-        {
-            let mut out: Vec<TypedAsmItem<RegAllocInst>> = Vec::with_capacity(items.len());
-            let mut reg_vn: [u32; 16] = [0; 16];
-            let mut reg_copy_src: [Option<Gpr>; 16] = [None; 16];
-            let mut next_vn: u32 = 0;
-            let mut const_vn: BTreeMap<u64, u32> = BTreeMap::new();
-            let mut vn_const: BTreeMap<u32, u64> = BTreeMap::new();
-            let mut spill_vn: BTreeMap<u32, u32> = BTreeMap::new();
-
-            let reset_bb = |reg_vn: &mut [u32; 16],
-                            reg_copy_src: &mut [Option<Gpr>; 16],
-                            next_vn: &mut u32,
-                            const_vn: &mut BTreeMap<u64, u32>,
-                            vn_const: &mut BTreeMap<u32, u64>,
-                            spill_vn: &mut BTreeMap<u32, u32>| {
-                for (i, s) in reg_vn.iter_mut().enumerate() {
-                    *s = i as u32;
-                }
-                *reg_copy_src = [None; 16];
-                *next_vn = 16;
-                const_vn.clear();
-                vn_const.clear();
-                spill_vn.clear();
-            };
-            reset_bb(
-                &mut reg_vn,
-                &mut reg_copy_src,
-                &mut next_vn,
-                &mut const_vn,
-                &mut vn_const,
-                &mut spill_vn,
-            );
-
-            let kill_copy_src = |reg_copy_src: &mut [Option<Gpr>; 16], dst: Gpr| {
-                reg_copy_src[usize::from(dst.enc())] = None;
-                for slot in reg_copy_src.iter_mut() {
-                    if *slot == Some(dst) {
-                        *slot = None;
-                    }
-                }
-            };
-
-            let find_reg_with_vn = |reg_vn: &[u32; 16], target_vn: u32| -> Option<Gpr> {
-                const PREF_GPRS: [Gpr; 14] = [
-                    Gpr::R8,
-                    Gpr::R9,
-                    Gpr::R10,
-                    Gpr::R11,
-                    Gpr::Rbx,
-                    Gpr::R12,
-                    Gpr::R13,
-                    Gpr::R14,
-                    Gpr::R15,
-                    Gpr::Rdi,
-                    Gpr::Rsi,
-                    Gpr::Rax,
-                    Gpr::Rcx,
-                    Gpr::Rdx,
-                ];
-                PREF_GPRS
-                    .into_iter()
-                    .find(|&g| reg_vn[usize::from(g.enc())] == target_vn)
-            };
-
-            for idx in 0..items.len() {
-                let item = items[idx];
-                match item {
-                    TypedAsmItem::Label(_)
-                    | TypedAsmItem::JccLabel { .. }
-                    | TypedAsmItem::JmpLabel { .. }
-                    | TypedAsmItem::CallSite { .. } => {
-                        reset_bb(
-                            &mut reg_vn,
-                            &mut reg_copy_src,
-                            &mut next_vn,
-                            &mut const_vn,
-                            &mut vn_const,
-                            &mut spill_vn,
-                        );
-                        out.push(item);
-                    }
-                    TypedAsmItem::Inst(raw_inst) => {
-                        let raw_eff = regalloc_inst_effect(raw_inst);
-                        if raw_eff.barrier {
-                            reset_bb(
-                                &mut reg_vn,
-                                &mut reg_copy_src,
-                                &mut next_vn,
-                                &mut const_vn,
-                                &mut vn_const,
-                                &mut spill_vn,
-                            );
-                            out.push(item);
-                            continue;
-                        }
-
-                        if let RegAllocInst::MovRR { dst, src } = raw_inst {
-                            let actual_src = match reg_copy_src[usize::from(src.enc())] {
-                                Some(orig)
-                                    if orig != Gpr::Rsp
-                                        && orig != Gpr::Rbp
-                                        && reg_vn[usize::from(orig.enc())]
-                                            == reg_vn[usize::from(src.enc())] =>
-                                {
-                                    orig
-                                }
-                                _ => src,
-                            };
-                            let s_vn = reg_vn[usize::from(actual_src.enc())];
-                            if reg_vn[usize::from(dst.enc())] == s_vn {
-                                changed = true;
-                                continue;
-                            }
-                            if actual_src != src {
-                                changed = true;
-                            }
-                            kill_copy_src(&mut reg_copy_src, dst);
-                            reg_vn[usize::from(dst.enc())] = s_vn;
-                            reg_copy_src[usize::from(dst.enc())] = Some(actual_src);
-                            out.push(TypedAsmItem::Inst(RegAllocInst::MovRR {
-                                dst,
-                                src: actual_src,
-                            }));
-                            continue;
-                        }
-
-                        let const_def = match raw_inst {
-                            RegAllocInst::XorSelf32 { dst } => {
-                                let next_reads_flags = items.get(idx + 1).is_some_and(|ni| {
-                                    matches!(ni, TypedAsmItem::JccLabel { .. })
-                                        || matches!(
-                                            ni,
-                                            TypedAsmItem::Inst(i)
-                                                if regalloc_inst_effect(*i).reads_flags
-                                        )
-                                });
-                                Some((dst, 0u64, false, !next_reads_flags))
-                            }
-                            RegAllocInst::MovImm32Z { dst, imm } => {
-                                Some((dst, u64::from(imm), false, true))
-                            }
-                            RegAllocInst::MovImm32S { dst, imm } => {
-                                Some((dst, (imm as i64) as u64, false, true))
-                            }
-                            RegAllocInst::MovImm64 { dst, imm } => Some((dst, imm, true, true)),
-                            _ => None,
-                        };
-                        if let Some((dst, cval, is_mov64, can_elide)) = const_def {
-                            let cur_vn = reg_vn[usize::from(dst.enc())];
-                            if can_elide && vn_const.get(&cur_vn).copied() == Some(cval) {
-                                changed = true;
-                                continue;
-                            }
-                            let c_vn = *const_vn.entry(cval).or_insert_with(|| {
-                                let v = next_vn;
-                                next_vn += 1;
-                                vn_const.insert(v, cval);
-                                v
-                            });
-                            if is_mov64 {
-                                if let Some(holder) = find_reg_with_vn(&reg_vn, c_vn) {
-                                    if holder != dst {
-                                        kill_copy_src(&mut reg_copy_src, dst);
-                                        reg_vn[usize::from(dst.enc())] = c_vn;
-                                        reg_copy_src[usize::from(dst.enc())] = Some(holder);
-                                        out.push(TypedAsmItem::Inst(RegAllocInst::MovRR {
-                                            dst,
-                                            src: holder,
-                                        }));
-                                        changed = true;
-                                        continue;
-                                    }
-                                }
-                            }
-                            kill_copy_src(&mut reg_copy_src, dst);
-                            reg_vn[usize::from(dst.enc())] = c_vn;
-                            out.push(item);
-                            continue;
-                        }
-
-                        let (inst, fwd_changed) =
-                            forward_regalloc_read_operands(raw_inst, &reg_vn, &reg_copy_src);
-                        if fwd_changed {
-                            changed = true;
-                        }
-                        let eff = regalloc_inst_effect(inst);
-
-                        if let Some((off, src)) = store_spill_info(inst) {
-                            let s_vn = reg_vn[usize::from(src.enc())];
-                            if spill_vn.get(&off).copied() == Some(s_vn) {
-                                changed = true;
-                                continue;
-                            }
-                            spill_vn.insert(off, s_vn);
-                            out.push(TypedAsmItem::Inst(inst));
-                            continue;
-                        }
-
-                        if let Some((dst, off)) = load_spill_info(inst) {
-                            if let Some(&s_vn) = spill_vn.get(&off) {
-                                if reg_vn[usize::from(dst.enc())] == s_vn {
-                                    changed = true;
-                                    continue;
-                                }
-                                if let Some(holder) = find_reg_with_vn(&reg_vn, s_vn) {
-                                    kill_copy_src(&mut reg_copy_src, dst);
-                                    reg_vn[usize::from(dst.enc())] = s_vn;
-                                    reg_copy_src[usize::from(dst.enc())] = Some(holder);
-                                    out.push(TypedAsmItem::Inst(RegAllocInst::MovRR {
-                                        dst,
-                                        src: holder,
-                                    }));
-                                    changed = true;
-                                    continue;
-                                }
-                                kill_copy_src(&mut reg_copy_src, dst);
-                                reg_vn[usize::from(dst.enc())] = s_vn;
-                                out.push(TypedAsmItem::Inst(inst));
-                                continue;
-                            }
-                            let fresh = next_vn;
-                            next_vn += 1;
-                            kill_copy_src(&mut reg_copy_src, dst);
-                            reg_vn[usize::from(dst.enc())] = fresh;
-                            spill_vn.insert(off, fresh);
-                            out.push(TypedAsmItem::Inst(inst));
-                            continue;
-                        }
-
-                        if eff.defs_mask != 0 {
-                            for enc in 0..16u8 {
-                                if (eff.defs_mask & (1u16 << enc)) != 0 {
-                                    if let Ok(g) = Gpr::from_enc(enc) {
-                                        kill_copy_src(&mut reg_copy_src, g);
-                                    }
-                                    reg_vn[usize::from(enc)] = next_vn;
-                                    next_vn += 1;
-                                }
-                            }
-                        }
-                        out.push(TypedAsmItem::Inst(inst));
-                    }
-                }
-            }
-            items = out;
+        let forward = forward_bb_value_numbering(&items, &REGALLOC_PREF_GPRS);
+        if forward.changed {
+            changed = true;
         }
+        items = forward.items;
 
         // Sub-pass 2: Backward dead-def / dead-spill-store / flag-liveness.
-        let mut flags_live_after = vec![true; items.len()];
-        let mut keep = vec![true; items.len()];
-        {
-            let mut live_regs: u16 = 0xFFFF;
-            let mut flags_live = true;
-            let mut dead_spills: BTreeSet<u32> = BTreeSet::new();
-
-            for idx in (0..items.len()).rev() {
-                match items[idx] {
-                    TypedAsmItem::Label(_) | TypedAsmItem::JccLabel { .. } => {
-                        live_regs = 0xFFFF;
-                        flags_live = true;
-                        dead_spills.clear();
-                    }
-                    TypedAsmItem::JmpLabel { .. } | TypedAsmItem::CallSite { .. } => {
-                        live_regs = 0xFFFF;
-                        flags_live = false;
-                        dead_spills.clear();
-                    }
-                    TypedAsmItem::Inst(inst) => {
-                        flags_live_after[idx] = flags_live;
-                        let eff = regalloc_inst_effect(inst);
-                        if matches!(inst, RegAllocInst::Ret) {
-                            live_regs = rbit(Gpr::Rax)
-                                | rbit(Gpr::Rbx)
-                                | rbit(Gpr::Rbp)
-                                | rbit(Gpr::Rsp)
-                                | rbit(Gpr::R12)
-                                | rbit(Gpr::R13)
-                                | rbit(Gpr::R14)
-                                | rbit(Gpr::R15);
-                            flags_live = false;
-                            dead_spills.clear();
-                            continue;
-                        }
-                        if eff.barrier {
-                            live_regs = 0xFFFF;
-                            flags_live = true;
-                            dead_spills.clear();
-                            continue;
-                        }
-                        if let Some(w_off) = eff.write_spill {
-                            if dead_spills.contains(&w_off) {
-                                keep[idx] = false;
-                                changed = true;
-                                continue;
-                            }
-                            dead_spills.insert(w_off);
-                            live_regs |= eff.uses_mask;
-                            continue;
-                        }
-                        let defs_dead = (eff.defs_mask & live_regs) == 0;
-                        let flags_dead = !eff.writes_all_flags || !flags_live;
-                        if eff.pure_elim_ok && defs_dead && flags_dead {
-                            keep[idx] = false;
-                            changed = true;
-                            continue;
-                        }
-                        if let Some(r_off) = eff.read_spill {
-                            dead_spills.remove(&r_off);
-                        }
-                        if !matches!(inst, RegAllocInst::SetccAl(_)) {
-                            live_regs &= !eff.defs_mask;
-                        }
-                        live_regs |= eff.uses_mask;
-                        if eff.writes_all_flags {
-                            flags_live = false;
-                        }
-                        if eff.reads_flags {
-                            flags_live = true;
-                        }
-                    }
-                }
-            }
+        let backward = backward_dead_def_elim(&items);
+        if backward.spills_elided > 0 || backward.moves_elided > 0 {
+            changed = true;
         }
+        let flags_live_after = backward.flags_live_after;
+        let keep = backward.keep;
 
         // Sub-pass 3: Compact `add r, 1 -> inc r`, redundant `test`, and fallthrough `jmp` elision.
         {
