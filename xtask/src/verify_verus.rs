@@ -9276,27 +9276,6 @@ fn verify_dependent_tcb_verus_crates(
     )))
 }
 
-#[cfg(test)]
-pub(crate) struct VerifyVerusTestConfig {
-    pub repo_root: PathBuf,
-    pub verus_bin: PathBuf,
-    pub required_funcs: Vec<String>,
-    pub min_verified: u64,
-    pub run_ast_audit: bool,
-}
-
-#[cfg(test)]
-pub(crate) fn run_verify_verus_for_test(cfg: VerifyVerusTestConfig) -> Result<String, String> {
-    execute_verify_verus(&VerifyVerusOptions {
-        repo_root: cfg.repo_root,
-        allow_unpinned: true,
-        verus_bin_override: Some(cfg.verus_bin),
-        required_funcs: cfg.required_funcs,
-        min_verified: cfg.min_verified,
-        run_ast_audit: cfg.run_ast_audit,
-    })
-}
-
 fn usage() -> &'static str {
     "\
 Usage: cargo xtask verify-verus [--allow-unpinned-verus] [--repo-root <dir>] [-h|--help]

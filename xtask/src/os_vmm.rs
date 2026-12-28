@@ -25,14 +25,6 @@ const DEFAULT_CLANG_BIN: &str =
 const DEFAULT_LLD_BIN: &str =
     "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/ld.lld";
 
-#[cfg(test)]
-const DEFAULT_NOBLE_OS_CHV_ELF: &str = "/tmp/noble-os-chv.elf";
-#[cfg(test)]
-const DEFAULT_NOBLE_OS_QEMU_ELF: &str = "/tmp/noble-os-qemu.elf";
-#[cfg(test)]
-const DEFAULT_PURE_NOBLE_OS_ELF: &str = "/tmp/noble-pure-os.elf";
-#[cfg(test)]
-const DEFAULT_DISK_PATH: &str = "/tmp/noble-os-disk.img";
 const DISK_SIZE_BYTES: u64 = 4 * 1024 * 1024;
 const NVME_DISPOSABLE_SIZE_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -352,16 +344,6 @@ fn take_flag_value<'a>(
     Ok(None)
 }
 
-#[cfg(test)]
-fn parse_noble_os_chv_args(args: &[String], default_disk: &str) -> Result<NobleOsChvArgs, String> {
-    parse_noble_os_chv_args_with_defaults(
-        args,
-        Path::new(default_disk),
-        Path::new(DEFAULT_NOBLE_OS_CHV_ELF),
-        Path::new(DEFAULT_NOBLE_OS_QEMU_ELF),
-    )
-}
-
 fn parse_pure_noble_os_chv_args_with_default(
     args: &[String],
     default_out: &Path,
@@ -389,11 +371,6 @@ fn parse_pure_noble_os_chv_args_with_default(
         out_elf: common.out_elf,
         rebuild: common.rebuild,
     })
-}
-
-#[cfg(test)]
-fn parse_pure_noble_os_chv_args(args: &[String]) -> Result<PureNobleOsChvArgs, String> {
-    parse_pure_noble_os_chv_args_with_default(args, Path::new(DEFAULT_PURE_NOBLE_OS_ELF))
 }
 
 fn take_opt_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {

@@ -25,7 +25,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use noble_pcc_core::elf64_loader::PAGE_SIZE;
 use noble_pcc_core::pvh_pt_audit::{
@@ -53,7 +53,7 @@ pub const NOS3_STACK_GUARD_VADDR: u64 = 0x0021_B000;
 /// Exact NOS-3 emitted ELF64 file size (`0x1000 + 0xC000 + 0x5000 = 73,728 B`).
 pub const NOS3_EXPECTED_ELF_BYTES: usize = 73_728;
 
-/// Exact NOS-3 Lean-proved linked kernel byte length (`41,219 B`, 8 verified kernels).
+/// Exact NOS-3 Lean-proved linked kernel byte length (`41,571 B`, 8 verified kernels).
 pub const NOS3_VERIFIED_KERNEL_BYTES: usize = R5_PURE_KERNEL_LEN as usize;
 
 /// Maximum permitted raw PVH hardware-bridge trampoline size (`< 512 B`).
@@ -65,7 +65,7 @@ pub const NOS3_MAX_TRAMPOLINE_BYTES: usize = 511;
 /// - Root PML4: `0x0020_C000`
 /// - Unmapped `P=0` hardware stack guard page: `0x0021_B000`
 /// - Executable intervals: Page 0 PVH trampoline (`0x0020_0000..0x0020_1000`) +
-///   41,219 B Lean-proved Pure Noble OS kernel (`0x0020_1000..0x0020_B103`).
+///   41,571 B Lean-proved Pure Noble OS kernel (`0x0020_1000..0x0020_B263`).
 pub const PURE_NOBLE_OS_NOS3_BOOT_LAYOUT: StaticPvhBootLayout = StaticPvhBootLayout {
     entry_vaddr: R5_BOOT_ENTRY,
     pml4_vaddr: NOS3_PML4_VADDR,
@@ -379,8 +379,32 @@ fn is_regular_file(p: &Path) -> bool {
     std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false)
 }
 
-/// Locate a pre-built `noble-lower` binary (via `NOBLE_LOWER_BIN`, `CARGO_TARGET_DIR`, or
-/// `<repo_root>/target/{release,debug}`) if present.
+fn newest_mtime_under(roots: &[PathBuf]) -> Option<SystemTime> {
+    let mut best: Option<SystemTime> = None;
+    let mut stack: Vec<PathBuf> = roots.to_vec();
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.is_file() {
+            if let Ok(mtime) = meta.modified() {
+                if best.map_or(true, |cur| mtime > cur) {
+                    best = Some(mtime);
+                }
+            }
+        } else if meta.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&path) {
+                for entry in entries.flatten() {
+                    stack.push(entry.path());
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Locate a fresh pre-built `noble-lower` binary (via `NOBLE_LOWER_BIN`, `CARGO_TARGET_DIR`, or
+/// `<repo_root>/target/{release,debug}`) if present and not stale relative to `crates/noble-lower`.
 pub fn probe_noble_lower_bin(repo_root: &Path) -> Option<PathBuf> {
     if let Ok(raw) = std::env::var("NOBLE_LOWER_BIN") {
         let trimmed = raw.trim();
@@ -391,21 +415,44 @@ pub fn probe_noble_lower_bin(repo_root: &Path) -> Option<PathBuf> {
             }
         }
     }
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(4);
     if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
         for profile in ["release", "debug"] {
-            let candidate = PathBuf::from(&target_dir).join(profile).join("noble-lower");
-            if is_regular_file(&candidate) {
-                return Some(candidate);
-            }
+            candidates.push(PathBuf::from(&target_dir).join(profile).join("noble-lower"));
         }
     }
     for profile in ["release", "debug"] {
-        let candidate = repo_root.join("target").join(profile).join("noble-lower");
-        if is_regular_file(&candidate) {
-            return Some(candidate);
+        candidates.push(repo_root.join("target").join(profile).join("noble-lower"));
+    }
+
+    let mut newest: Option<(PathBuf, SystemTime)> = None;
+    for candidate in candidates {
+        let Ok(meta) = std::fs::metadata(&candidate) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(mtime) = meta.modified() else {
+            continue;
+        };
+        if newest.as_ref().map_or(true, |(_, best)| mtime > *best) {
+            newest = Some((candidate, mtime));
         }
     }
-    None
+
+    let (best_path, best_mtime) = newest?;
+    let source_roots = [
+        repo_root.join("crates/noble-lower/Cargo.toml"),
+        repo_root.join("crates/noble-lower/src"),
+        repo_root.join("crates/noble-pcc-core/src/pvh_pt_audit.rs"),
+    ];
+    if let Some(src_mtime) = newest_mtime_under(&source_roots) {
+        if best_mtime < src_mtime {
+            return None;
+        }
+    }
+    Some(best_path)
 }
 
 /// Build the zero-C11 Pure Noble PVH ELF64 image using `noble-lower build-pure-noble-os`
@@ -533,10 +580,7 @@ impl EphemeralChvProcessGuard {
         self.child.as_ref().map(Child::id)
     }
 
-    fn wait_for_clean_exit(
-        &mut self,
-        timeout: Duration,
-    ) -> Result<Option<i32>, MicroVmBenchError> {
+    fn wait_for_clean_exit(&mut self, timeout: Duration) -> Result<Option<i32>, MicroVmBenchError> {
         let deadline = Instant::now() + timeout;
         loop {
             let Some(child) = self.child.as_mut() else {

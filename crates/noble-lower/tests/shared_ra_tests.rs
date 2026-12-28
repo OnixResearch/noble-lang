@@ -22,6 +22,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use noble_isa_lap::x86_typed::{DispKind, Gpr, RegAllocInst, SuperoptTypedInst, Ymm};
 use noble_lower::native_refine_bridge::{
     analyze_program_for_native_refine_ext, build_untrusted_location_hints,
 };
@@ -35,7 +36,6 @@ use noble_lower::shared_ra::kits::{
     Rv64Reg, X86_64BackendKit,
 };
 use noble_lower::shared_ra::liveness::analyze_liveness;
-use noble_isa_lap::x86_typed::{DispKind, Gpr, RegAllocInst, SuperoptTypedInst, Ymm};
 use noble_lower::shared_ra::mir::{
     eval_mir_func, BlockArgEdge, BlockId, MirBinOp, MirBlock, MirEndian, MirEvalOutcome, MirFunc,
     MirInst, MirLoopMeta, MirMemRegion, MirTerminator, MirUnaryOp, MirWidth, RegClass, VReg,
@@ -44,8 +44,8 @@ use noble_lower::shared_ra::parallel_copy::{
     resolve_parallel_copies, verify_parallel_copy_semantics, CopyLoc, ParallelMove,
 };
 use noble_lower::shared_ra::pgo_inline::{
-    compile_mir_pgo_inlined_with_kit, plan_and_apply_pgo_inlining, plan_inline_waves,
-    ArgKnowledge, CallSiteProfile, InlineBudget, InlineProfile, InlineRefusalReason, ReadingsCache,
+    compile_mir_pgo_inlined_with_kit, plan_and_apply_pgo_inlining, plan_inline_waves, ArgKnowledge,
+    CallSiteProfile, InlineBudget, InlineProfile, InlineRefusalReason, ReadingsCache,
     E_LOWRA_PGO_BUDGET_CAP_EXCEEDED, E_LOWRA_PGO_PROFILE_DIGEST_MISMATCH, MAX_INLINE_FRAME_BYTES,
     MAX_INLINE_SIZE_BYTES, MOST_TRIALS,
 };
@@ -64,7 +64,6 @@ use noble_lower::shared_ra::spill::{
     verify_split_plan_definite_assignment_and_ct, CtSpillPolicy, RegionId, SplitBoundaryAction,
     SplitBoundaryActionKind, MAX_SHARED_RA_FRAME_BYTES,
 };
-use noble_ssa::nssa_call_ir::IsaRequirement;
 use noble_lower::shared_ra::superopt::{
     compute_superopt_witness_blake3, superoptimize_mir, verify_superopt_witness_integrity,
     SuperoptRewriteRule, E_LOWRA_SUPEROPT_WITNESS_INVALID, MAX_EGRAPH_NODES,
@@ -75,6 +74,7 @@ use noble_lower::shared_ra::{
 };
 use noble_lower::store_world_regalloc::compile_store_world_ssa_regalloc;
 use noble_ssa::nssa_call_ir::CalleeRegistry;
+use noble_ssa::nssa_call_ir::IsaRequirement;
 use noble_ssa::nssa_store_world_ir::parse_store_world_ssa;
 use noble_verify_core::pilot_binding::ValidatedImageBinding;
 use noble_verify_ext::vcgen_refine_pipeline::refinements::{
@@ -273,8 +273,13 @@ fn liveness_lifetime_hole_detection_and_hole_aware_register_reuse() {
         fixed_shift_count_reg: Some(PhysReg::gpr(1, "rcx")),
     };
 
-    let alloc = allocate_registers(&func, &liveness, &tiny_rf, RegAllocPolicy::CanonicalLinkedPcc)
-        .expect("hole-aware allocation with 2 regs must succeed without spilling");
+    let alloc = allocate_registers(
+        &func,
+        &liveness,
+        &tiny_rf,
+        RegAllocPolicy::CanonicalLinkedPcc,
+    )
+    .expect("hole-aware allocation with 2 regs must succeed without spilling");
     assert_eq!(alloc.spilled_vregs, 0, "0 spills when hole reuse packs bb1");
     assert!(
         alloc.hole_reuses >= 1,
@@ -282,15 +287,31 @@ fn liveness_lifetime_hole_detection_and_hole_aware_register_reuse() {
         alloc.hole_reuses
     );
     assert_eq!(
-        alloc.assignments[&VReg(0)], alloc.assignments[&VReg(2)],
+        alloc.assignments[&VReg(0)],
+        alloc.assignments[&VReg(2)],
         "v2 should reuse v0's physical register inside v0's lifetime hole"
     );
 
     // Also confirm lowering succeeds across all 3 ISA kits!
     for res in [
-        compile_mir_with_kit(&func, &X86_64BackendKit, RegAllocPolicy::OptimizedLeaf, None),
-        compile_mir_with_kit(&func, &Aarch64BackendKit, RegAllocPolicy::OptimizedLeaf, None),
-        compile_mir_with_kit(&func, &Riscv64BackendKit, RegAllocPolicy::OptimizedLeaf, None),
+        compile_mir_with_kit(
+            &func,
+            &X86_64BackendKit,
+            RegAllocPolicy::OptimizedLeaf,
+            None,
+        ),
+        compile_mir_with_kit(
+            &func,
+            &Aarch64BackendKit,
+            RegAllocPolicy::OptimizedLeaf,
+            None,
+        ),
+        compile_mir_with_kit(
+            &func,
+            &Riscv64BackendKit,
+            RegAllocPolicy::OptimizedLeaf,
+            None,
+        ),
     ] {
         let code = res.expect("multi-ISA lowering must succeed");
         assert!(code.lap_roundtrip_verified);
@@ -577,7 +598,10 @@ fn value_pinned_refinement_facts_elide_bounds_and_dead_branches_and_reject_ungua
     let ingested = fact_env
         .ingest_canonical_refined_type(&func, VReg(0), &canon_ty, &named)
         .expect("ingest refined type");
-    assert!(ingested >= 4, "expected range, nonzero, alignment, digest facts");
+    assert!(
+        ingested >= 4,
+        "expected range, nonzero, alignment, digest facts"
+    );
     let harvested = fact_env
         .harvest_cfg_and_loop_guards(&func)
         .expect("harvest CFG branch guards");
@@ -608,13 +632,21 @@ fn value_pinned_refinement_facts_elide_bounds_and_dead_branches_and_reject_ungua
         let mut m2 = BTreeMap::new();
         let r1 = eval_mir_func(&func, &[idx, len], &mut m1, 10_000).expect("eval orig");
         let r2 = eval_mir_func(&elided_mir, &[idx, len], &mut m2, 10_000).expect("eval elided");
-        assert_eq!(r1, r2, "elision must preserve exact semantics for ({idx}, {len})");
+        assert_eq!(
+            r1, r2,
+            "elision must preserve exact semantics for ({idx}, {len})"
+        );
         assert!(matches!(r1, MirEvalOutcome::Returned(_)));
     }
 
     // Prove emitted native code shrinks on ALL 3 ISA kits when facts elide redundant checks!
-    let x86_unopt = compile_mir_with_kit(&func, &X86_64BackendKit, RegAllocPolicy::OptimizedLeaf, None)
-        .expect("x86 unopt");
+    let x86_unopt = compile_mir_with_kit(
+        &func,
+        &X86_64BackendKit,
+        RegAllocPolicy::OptimizedLeaf,
+        None,
+    )
+    .expect("x86 unopt");
     let x86_opt = compile_mir_with_kit(
         &func,
         &X86_64BackendKit,
@@ -630,8 +662,13 @@ fn value_pinned_refinement_facts_elide_bounds_and_dead_branches_and_reject_ungua
     );
     assert!(x86_opt.inst_count < x86_unopt.inst_count);
 
-    let a64_unopt = compile_mir_with_kit(&func, &Aarch64BackendKit, RegAllocPolicy::OptimizedLeaf, None)
-        .expect("a64 unopt");
+    let a64_unopt = compile_mir_with_kit(
+        &func,
+        &Aarch64BackendKit,
+        RegAllocPolicy::OptimizedLeaf,
+        None,
+    )
+    .expect("a64 unopt");
     let a64_opt = compile_mir_with_kit(
         &func,
         &Aarch64BackendKit,
@@ -641,8 +678,13 @@ fn value_pinned_refinement_facts_elide_bounds_and_dead_branches_and_reject_ungua
     .expect("a64 opt");
     assert!(a64_opt.text_bytes.len() < a64_unopt.text_bytes.len());
 
-    let rv_unopt = compile_mir_with_kit(&func, &Riscv64BackendKit, RegAllocPolicy::OptimizedLeaf, None)
-        .expect("rv64 unopt");
+    let rv_unopt = compile_mir_with_kit(
+        &func,
+        &Riscv64BackendKit,
+        RegAllocPolicy::OptimizedLeaf,
+        None,
+    )
+    .expect("rv64 unopt");
     let rv_opt = compile_mir_with_kit(
         &func,
         &Riscv64BackendKit,
@@ -750,7 +792,8 @@ fn full_corpus_shared_ra_x86_64_locations_v2_determinism_and_tampered_byte_rejec
         let art2 = compile_store_world_with_shared_ra(&prog, RegAllocPolicy::OptimizedLeaf)
             .expect("second compile must match");
         assert_eq!(
-            art1.lowered.text_bytes, art2.lowered.text_bytes,
+            art1.lowered.text_bytes,
+            art2.lowered.text_bytes,
             "shared_ra lowering must be 100% deterministic byte-for-byte for {}",
             prog.fn_name()
         );
@@ -758,12 +801,13 @@ fn full_corpus_shared_ra_x86_64_locations_v2_determinism_and_tampered_byte_rejec
         assert!(!art1.lowered.execution_admitted);
         compiled_x86 += 1;
 
-        let bridge = analyze_program_for_native_refine_ext(
-            &prog,
-            &art1.locations,
-            &art1.lowered.text_bytes,
+        let bridge =
+            analyze_program_for_native_refine_ext(&prog, &art1.locations, &art1.lowered.text_bytes);
+        assert!(
+            bridge.lap_decode_ok,
+            "LAP decode failed on {}",
+            prog.fn_name()
         );
-        assert!(bridge.lap_decode_ok, "LAP decode failed on {}", prog.fn_name());
         assert!(
             bridge.lap_roundtrip_ok,
             "LAP roundtrip failed on {}",
@@ -864,9 +908,18 @@ fn full_corpus_shared_ra_x86_64_locations_v2_determinism_and_tampered_byte_rejec
         image_binding_ok >= 30,
         "expected >= 30 pilot ValidatedImageBinding kernels, got {image_binding_ok}"
     );
-    assert!(compiled_a64 >= 20, "expected >= 20 AArch64 corpus kernels, got {compiled_a64}");
-    assert!(compiled_rv64 >= 20, "expected >= 20 RV64 corpus kernels, got {compiled_rv64}");
-    assert!(tampered_rejected, "tampered-byte negative test must execute");
+    assert!(
+        compiled_a64 >= 20,
+        "expected >= 20 AArch64 corpus kernels, got {compiled_a64}"
+    );
+    assert!(
+        compiled_rv64 >= 20,
+        "expected >= 20 RV64 corpus kernels, got {compiled_rv64}"
+    );
+    assert!(
+        tampered_rejected,
+        "tampered-byte negative test must execute"
+    );
 }
 
 #[test]
@@ -1300,7 +1353,8 @@ int main(int argc, char **argv) {
         .or_else(|_| std::env::var("CC"))
         .unwrap_or_else(|_| "clang".to_string());
 
-    let work_dir = std::env::temp_dir().join(format!("noble-zen5-shared-ra-{}", std::process::id()));
+    let work_dir =
+        std::env::temp_dir().join(format!("noble-zen5-shared-ra-{}", std::process::id()));
     let _ = fs::remove_dir_all(&work_dir);
     fs::create_dir_all(&work_dir).expect("create temp dir");
 
@@ -1350,7 +1404,10 @@ int main(int argc, char **argv) {
         run.status.success(),
         "Zen 5 PROT_NONE harness failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
-    assert!(stdout.contains("NEG_CONTROL PROT_NONE_SIGSEGV_OK"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("NEG_CONTROL PROT_NONE_SIGSEGV_OK"),
+        "stdout:\n{stdout}"
+    );
     assert!(
         stdout.contains("TOTAL_CALLS 6000 MISMATCHES 0 CLOBBERS 0"),
         "expected 6,000 zero-mismatch zero-clobber runs, got:\n{stdout}"
@@ -1627,32 +1684,125 @@ fn build_superopt_showcase_mir() -> (MirFunc, FactEnvironment) {
                 id: BlockId(0),
                 params: vec![],
                 insts: vec![
-                    MirInst::Const { dst: VReg(3), imm: 0 },     // zero
-                    MirInst::Const { dst: VReg(4), imm: 8 },     // 8
-                    MirInst::Const { dst: VReg(5), imm: 16 },    // 16
-                    MirInst::Const { dst: VReg(6), imm: 32 },    // 32
-                    MirInst::Const { dst: VReg(7), imm: 64 },    // 64
-                    MirInst::Const { dst: VReg(8), imm: 13 },    // rol amt
-                    MirInst::Const { dst: VReg(9), imm: 0x1234567 },
+                    MirInst::Const {
+                        dst: VReg(3),
+                        imm: 0,
+                    }, // zero
+                    MirInst::Const {
+                        dst: VReg(4),
+                        imm: 8,
+                    }, // 8
+                    MirInst::Const {
+                        dst: VReg(5),
+                        imm: 16,
+                    }, // 16
+                    MirInst::Const {
+                        dst: VReg(6),
+                        imm: 32,
+                    }, // 32
+                    MirInst::Const {
+                        dst: VReg(7),
+                        imm: 64,
+                    }, // 64
+                    MirInst::Const {
+                        dst: VReg(8),
+                        imm: 13,
+                    }, // rol amt
+                    MirInst::Const {
+                        dst: VReg(9),
+                        imm: 0x1234567,
+                    },
                     // Algebraic identities & double negations:
-                    MirInst::BinOp { op: MirBinOp::Bxor, dst: VReg(10), lhs: VReg(0), rhs: VReg(0) }, // 0
-                    MirInst::BinOp { op: MirBinOp::Band, dst: VReg(11), lhs: VReg(1), rhs: VReg(3) }, // 0
-                    MirInst::BinOp { op: MirBinOp::Sub, dst: VReg(12), lhs: VReg(1), rhs: VReg(1) },  // 0
-                    MirInst::UnaryOp { op: MirUnaryOp::Neg, dst: VReg(13), src: VReg(0) },
-                    MirInst::UnaryOp { op: MirUnaryOp::Neg, dst: VReg(14), src: VReg(13) },           // == v0
-                    MirInst::UnaryOp { op: MirUnaryOp::BitNot, dst: VReg(15), src: VReg(14) },
-                    MirInst::UnaryOp { op: MirUnaryOp::BitNot, dst: VReg(16), src: VReg(15) },        // == v0
-                    MirInst::UnaryOp { op: MirUnaryOp::Bswap64, dst: VReg(17), src: VReg(16) },
-                    MirInst::UnaryOp { op: MirUnaryOp::Bswap64, dst: VReg(18), src: VReg(17) },       // == v0
-                    MirInst::BinOp { op: MirBinOp::Bor, dst: VReg(19), lhs: VReg(18), rhs: VReg(10) }, // == v0
-                    MirInst::BinOp { op: MirBinOp::Add, dst: VReg(20), lhs: VReg(19), rhs: VReg(11) }, // == v0
-                    MirInst::BinOp { op: MirBinOp::Add, dst: VReg(21), lhs: VReg(20), rhs: VReg(12) }, // == v0
+                    MirInst::BinOp {
+                        op: MirBinOp::Bxor,
+                        dst: VReg(10),
+                        lhs: VReg(0),
+                        rhs: VReg(0),
+                    }, // 0
+                    MirInst::BinOp {
+                        op: MirBinOp::Band,
+                        dst: VReg(11),
+                        lhs: VReg(1),
+                        rhs: VReg(3),
+                    }, // 0
+                    MirInst::BinOp {
+                        op: MirBinOp::Sub,
+                        dst: VReg(12),
+                        lhs: VReg(1),
+                        rhs: VReg(1),
+                    }, // 0
+                    MirInst::UnaryOp {
+                        op: MirUnaryOp::Neg,
+                        dst: VReg(13),
+                        src: VReg(0),
+                    },
+                    MirInst::UnaryOp {
+                        op: MirUnaryOp::Neg,
+                        dst: VReg(14),
+                        src: VReg(13),
+                    }, // == v0
+                    MirInst::UnaryOp {
+                        op: MirUnaryOp::BitNot,
+                        dst: VReg(15),
+                        src: VReg(14),
+                    },
+                    MirInst::UnaryOp {
+                        op: MirUnaryOp::BitNot,
+                        dst: VReg(16),
+                        src: VReg(15),
+                    }, // == v0
+                    MirInst::UnaryOp {
+                        op: MirUnaryOp::Bswap64,
+                        dst: VReg(17),
+                        src: VReg(16),
+                    },
+                    MirInst::UnaryOp {
+                        op: MirUnaryOp::Bswap64,
+                        dst: VReg(18),
+                        src: VReg(17),
+                    }, // == v0
+                    MirInst::BinOp {
+                        op: MirBinOp::Bor,
+                        dst: VReg(19),
+                        lhs: VReg(18),
+                        rhs: VReg(10),
+                    }, // == v0
+                    MirInst::BinOp {
+                        op: MirBinOp::Add,
+                        dst: VReg(20),
+                        lhs: VReg(19),
+                        rhs: VReg(11),
+                    }, // == v0
+                    MirInst::BinOp {
+                        op: MirBinOp::Add,
+                        dst: VReg(21),
+                        lhs: VReg(20),
+                        rhs: VReg(12),
+                    }, // == v0
                     // Strength reductions: udiv/16 -> shr 4, urem/32 -> band 31:
-                    MirInst::BinOp { op: MirBinOp::Udiv, dst: VReg(22), lhs: VReg(21), rhs: VReg(5) },
-                    MirInst::BinOp { op: MirBinOp::Urem, dst: VReg(23), lhs: VReg(21), rhs: VReg(6) },
+                    MirInst::BinOp {
+                        op: MirBinOp::Udiv,
+                        dst: VReg(22),
+                        lhs: VReg(21),
+                        rhs: VReg(5),
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Urem,
+                        dst: VReg(23),
+                        lhs: VReg(21),
+                        rhs: VReg(6),
+                    },
                     // acc = (x/16) ^ (x%32), iter = 0:
-                    MirInst::BinOp { op: MirBinOp::Bxor, dst: VReg(24), lhs: VReg(22), rhs: VReg(23) },
-                    MirInst::Const { dst: VReg(25), imm: 0 }, // iter = 0
+                    MirInst::BinOp {
+                        op: MirBinOp::Bxor,
+                        dst: VReg(24),
+                        lhs: VReg(22),
+                        rhs: VReg(23),
+                    },
+                    MirInst::Const {
+                        dst: VReg(25),
+                        imm: 0,
+                    }, // iter = 0
                 ],
                 terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(1))),
                 loop_depth: 0,
@@ -1680,13 +1830,46 @@ fn build_superopt_showcase_mir() -> (MirFunc, FactEnvironment) {
                 params: vec![],
                 insts: vec![
                     // Loop-invariant pure expressions (v27, v28, v29) -> LICM hoists to bb0!
-                    MirInst::BinOp { op: MirBinOp::Mul, dst: VReg(27), lhs: VReg(0), rhs: VReg(4) },
-                    MirInst::BinOp { op: MirBinOp::Mul, dst: VReg(28), lhs: VReg(1), rhs: VReg(9) },
-                    MirInst::BinOp { op: MirBinOp::Bxor, dst: VReg(29), lhs: VReg(27), rhs: VReg(28) },
-                    MirInst::BinOp { op: MirBinOp::Add, dst: VReg(24), lhs: VReg(24), rhs: VReg(29) },
-                    MirInst::BinOp { op: MirBinOp::Rol, dst: VReg(24), lhs: VReg(24), rhs: VReg(8) },
-                    MirInst::Const { dst: VReg(30), imm: 1 },
-                    MirInst::BinOp { op: MirBinOp::Add, dst: VReg(25), lhs: VReg(25), rhs: VReg(30) },
+                    MirInst::BinOp {
+                        op: MirBinOp::Mul,
+                        dst: VReg(27),
+                        lhs: VReg(0),
+                        rhs: VReg(4),
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Mul,
+                        dst: VReg(28),
+                        lhs: VReg(1),
+                        rhs: VReg(9),
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Bxor,
+                        dst: VReg(29),
+                        lhs: VReg(27),
+                        rhs: VReg(28),
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Add,
+                        dst: VReg(24),
+                        lhs: VReg(24),
+                        rhs: VReg(29),
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Rol,
+                        dst: VReg(24),
+                        lhs: VReg(24),
+                        rhs: VReg(8),
+                    },
+                    MirInst::Const {
+                        dst: VReg(30),
+                        imm: 1,
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Add,
+                        dst: VReg(25),
+                        lhs: VReg(25),
+                        rhs: VReg(30),
+                    },
                 ],
                 terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(1))),
                 loop_depth: 1,
@@ -1787,18 +1970,43 @@ fn superopt_egraph_rewrites_licm_facts_and_fail_closed_witness_tamper() {
     assert!(witness.elision_report.bounds_checks_elided >= 1);
     assert!(witness.elision_report.dead_branches_elided >= 1);
 
-    let has_rule = |pred: fn(&SuperoptRewriteRule) -> bool| witness.steps.iter().any(|s| pred(&s.rule));
-    assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::StrengthReduceMulPow2 { shift: 3 })));
-    assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::StrengthReduceUdivPow2 { shift: 4 })));
-    assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::StrengthReduceUremPow2 { mask: 31 })));
+    let has_rule =
+        |pred: fn(&SuperoptRewriteRule) -> bool| witness.steps.iter().any(|s| pred(&s.rule));
+    assert!(has_rule(|r| matches!(
+        r,
+        SuperoptRewriteRule::StrengthReduceMulPow2 { shift: 3 }
+    )));
+    assert!(has_rule(|r| matches!(
+        r,
+        SuperoptRewriteRule::StrengthReduceUdivPow2 { shift: 4 }
+    )));
+    assert!(has_rule(|r| matches!(
+        r,
+        SuperoptRewriteRule::StrengthReduceUremPow2 { mask: 31 }
+    )));
     assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::AlgXorSelf)));
     assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::AlgAndZero)));
     assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::AlgSubSelf)));
     assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::AlgDoubleNeg)));
-    assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::AlgDoubleBitNot)));
-    assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::AlgDoubleBswap64)));
-    assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::LicmHoist { .. })));
-    assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::FactDeadBranchElision { taken_branch: true, .. })));
+    assert!(has_rule(|r| matches!(
+        r,
+        SuperoptRewriteRule::AlgDoubleBitNot
+    )));
+    assert!(has_rule(|r| matches!(
+        r,
+        SuperoptRewriteRule::AlgDoubleBswap64
+    )));
+    assert!(has_rule(|r| matches!(
+        r,
+        SuperoptRewriteRule::LicmHoist { .. }
+    )));
+    assert!(has_rule(|r| matches!(
+        r,
+        SuperoptRewriteRule::FactDeadBranchElision {
+            taken_branch: true,
+            ..
+        }
+    )));
     assert!(
         has_rule(|r| matches!(r, SuperoptRewriteRule::FactBoundsCheckElision { site_id: 77, .. })),
         "P2 fix: FactBoundsCheckElision MUST record exact BoundsCheck.site_id (77), not inst_index (0)"
@@ -1828,12 +2036,9 @@ fn superopt_egraph_rewrites_licm_facts_and_fail_closed_witness_tamper() {
         Some(&facts_env),
     )
     .expect("compile superopt x86");
-    let ext_x86 = compile_mir_extended_scalar_superopt(
-        &pre,
-        RegAllocPolicy::OptimizedLeaf,
-        Some(&facts_env),
-    )
-    .expect("compile extended scalar");
+    let ext_x86 =
+        compile_mir_extended_scalar_superopt(&pre, RegAllocPolicy::OptimizedLeaf, Some(&facts_env))
+            .expect("compile extended scalar");
     assert!(opt_x86.lap_roundtrip_verified);
     assert!(ext_x86.simd_roundtrip_verified);
     assert!(
@@ -1879,8 +2084,9 @@ fn superopt_egraph_rewrites_licm_facts_and_fail_closed_witness_tamper() {
         .iter()
         .position(|s| matches!(s.rule, SuperoptRewriteRule::FactBoundsCheckElision { .. }))
         .expect("has FactBoundsCheckElision step");
-    if let SuperoptRewriteRule::FactBoundsCheckElision { ref mut site_id, .. } =
-        bad_site.steps[bchk_pos].rule
+    if let SuperoptRewriteRule::FactBoundsCheckElision {
+        ref mut site_id, ..
+    } = bad_site.steps[bchk_pos].rule
     {
         *site_id = 999;
     }
@@ -2034,7 +2240,11 @@ fn simd_kit_avx2_codec_llvm_mc_parity_and_4lane_vectorizer_roundtrip() {
     let mut stream = Vec::new();
     for &(inst, expected) in cases {
         let enc = encode_simd_stream(&[inst]).expect("encode single SimdKitInst");
-        assert_eq!(enc.as_slice(), expected, "llvm-mc byte mismatch for {inst:?}");
+        assert_eq!(
+            enc.as_slice(),
+            expected,
+            "llvm-mc byte mismatch for {inst:?}"
+        );
         let dec = decode_simd_stream(&enc).expect("decode single SimdKitInst");
         assert_eq!(dec, vec![inst], "decode roundtrip mismatch for {inst:?}");
         stream.push(inst);
@@ -2127,17 +2337,31 @@ fn zen5_prot_none_superopt_and_avx2_live_silicon_fuzzing_over_8000_calls() {
     let mir_xor = build_vec_u64_loop_mir("vec_xor_u64", VectorLaneOp::XorU64);
     let mir_bswap = build_vec_u64_loop_mir("vec_bswap64_u64", VectorLaneOp::Bswap64Pshufb);
 
-    let base_add = compile_mir_with_kit(&mir_add, &X86_64BackendKit, RegAllocPolicy::OptimizedLeaf, None)
-        .expect("compile scalar add");
+    let base_add = compile_mir_with_kit(
+        &mir_add,
+        &X86_64BackendKit,
+        RegAllocPolicy::OptimizedLeaf,
+        None,
+    )
+    .expect("compile scalar add");
     let avx_add = compile_mir_avx2_vectorized(&mir_add, None).expect("compile avx2 add");
 
-    let base_xor = compile_mir_with_kit(&mir_xor, &X86_64BackendKit, RegAllocPolicy::OptimizedLeaf, None)
-        .expect("compile scalar xor");
+    let base_xor = compile_mir_with_kit(
+        &mir_xor,
+        &X86_64BackendKit,
+        RegAllocPolicy::OptimizedLeaf,
+        None,
+    )
+    .expect("compile scalar xor");
     let avx_xor = compile_mir_avx2_vectorized(&mir_xor, None).expect("compile avx2 xor");
 
-    let base_bswap =
-        compile_mir_with_kit(&mir_bswap, &X86_64BackendKit, RegAllocPolicy::OptimizedLeaf, None)
-            .expect("compile scalar bswap");
+    let base_bswap = compile_mir_with_kit(
+        &mir_bswap,
+        &X86_64BackendKit,
+        RegAllocPolicy::OptimizedLeaf,
+        None,
+    )
+    .expect("compile scalar bswap");
     let avx_bswap = compile_mir_avx2_vectorized(&mir_bswap, None).expect("compile avx2 bswap");
 
     const ABI_TRAMPOLINE_ASM: &str = r#"
@@ -2568,8 +2792,7 @@ int main(int argc, char **argv) {
         "CODE_SIZE superopt_arith: base={}B -> opt={}B (-{:.1}%)\n{}",
         base_arith.text_bytes.len(),
         opt_arith.text_bytes.len(),
-        100.0
-            * (1.0 - (opt_arith.text_bytes.len() as f64) / (base_arith.text_bytes.len() as f64)),
+        100.0 * (1.0 - (opt_arith.text_bytes.len() as f64) / (base_arith.text_bytes.len() as f64)),
         stdout
     );
 
@@ -2686,10 +2909,15 @@ fn neg_p0_3_non_dominating_const_superopt_no_fold_or_elide() {
     );
     assert_eq!(post.bounds_check_count(), 1);
     assert!(
-        post.blocks[2]
-            .insts
-            .iter()
-            .any(|i| matches!(i, MirInst::BinOp { op: MirBinOp::Mul, dst: VReg(3), lhs: VReg(0), rhs: VReg(2) })),
+        post.blocks[2].insts.iter().any(|i| matches!(
+            i,
+            MirInst::BinOp {
+                op: MirBinOp::Mul,
+                dst: VReg(3),
+                lhs: VReg(0),
+                rhs: VReg(2)
+            }
+        )),
         "non-dominating Const 100 MUST NOT constant-fold Mul(v0, v2) in bb2"
     );
 }
@@ -2832,12 +3060,30 @@ fn neg_p0_5_licm_rejects_nested_zero_trip_ifnz_and_breakif_and_allows_proven_pos
                 id: BlockId(0),
                 params: vec![],
                 insts: vec![
-                    MirInst::Const { dst: VReg(1), imm: 0 },
-                    MirInst::Const { dst: VReg(2), imm: 2 },
-                    MirInst::Const { dst: VReg(3), imm: 0 },
-                    MirInst::Const { dst: VReg(8), imm: 8 },
-                    MirInst::Const { dst: VReg(9), imm: 1 },
-                    MirInst::Const { dst: VReg(10), imm: 0 },
+                    MirInst::Const {
+                        dst: VReg(1),
+                        imm: 0,
+                    },
+                    MirInst::Const {
+                        dst: VReg(2),
+                        imm: 2,
+                    },
+                    MirInst::Const {
+                        dst: VReg(3),
+                        imm: 0,
+                    },
+                    MirInst::Const {
+                        dst: VReg(8),
+                        imm: 8,
+                    },
+                    MirInst::Const {
+                        dst: VReg(9),
+                        imm: 1,
+                    },
+                    MirInst::Const {
+                        dst: VReg(10),
+                        imm: 0,
+                    },
                 ],
                 terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(1))),
                 loop_depth: 0,
@@ -2881,8 +3127,14 @@ fn neg_p0_5_licm_rejects_nested_zero_trip_ifnz_and_breakif_and_allows_proven_pos
                 id: BlockId(3),
                 params: vec![],
                 insts: vec![
-                    MirInst::Const { dst: VReg(4), imm: 10 },
-                    MirInst::Const { dst: VReg(5), imm: 1 },
+                    MirInst::Const {
+                        dst: VReg(4),
+                        imm: 10,
+                    },
+                    MirInst::Const {
+                        dst: VReg(5),
+                        imm: 1,
+                    },
                 ],
                 terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(9))),
                 loop_depth: 1,
@@ -2892,8 +3144,14 @@ fn neg_p0_5_licm_rejects_nested_zero_trip_ifnz_and_breakif_and_allows_proven_pos
                 id: BlockId(4),
                 params: vec![],
                 insts: vec![
-                    MirInst::Const { dst: VReg(4), imm: 99 },
-                    MirInst::Const { dst: VReg(5), imm: 0 },
+                    MirInst::Const {
+                        dst: VReg(4),
+                        imm: 99,
+                    },
+                    MirInst::Const {
+                        dst: VReg(5),
+                        imm: 0,
+                    },
                 ],
                 terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(9))),
                 loop_depth: 1,
@@ -2969,7 +3227,10 @@ fn neg_p0_5_licm_rejects_nested_zero_trip_ifnz_and_breakif_and_allows_proven_pos
             MirBlock {
                 id: BlockId(9),
                 params: vec![],
-                insts: vec![MirInst::Const { dst: VReg(6), imm: 0 }],
+                insts: vec![MirInst::Const {
+                    dst: VReg(6),
+                    imm: 0,
+                }],
                 terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(5))),
                 loop_depth: 1,
             },
@@ -3045,10 +3306,22 @@ fn neg_p0_5_licm_rejects_nested_zero_trip_ifnz_and_breakif_and_allows_proven_pos
                 id: BlockId(0),
                 params: vec![],
                 insts: vec![
-                    MirInst::Const { dst: VReg(3), imm: 0 }, // iter
-                    MirInst::Const { dst: VReg(4), imm: 8 },
-                    MirInst::Const { dst: VReg(5), imm: 1 },
-                    MirInst::Const { dst: VReg(9), imm: 0 }, // acc
+                    MirInst::Const {
+                        dst: VReg(3),
+                        imm: 0,
+                    }, // iter
+                    MirInst::Const {
+                        dst: VReg(4),
+                        imm: 8,
+                    },
+                    MirInst::Const {
+                        dst: VReg(5),
+                        imm: 1,
+                    },
+                    MirInst::Const {
+                        dst: VReg(9),
+                        imm: 0,
+                    }, // acc
                 ],
                 terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(1))),
                 loop_depth: 0,
@@ -3193,9 +3466,18 @@ fn neg_p0_5_licm_rejects_nested_zero_trip_ifnz_and_breakif_and_allows_proven_pos
                 id: BlockId(0),
                 params: vec![],
                 insts: vec![
-                    MirInst::Const { dst: VReg(2), imm: 0 }, // iter
-                    MirInst::Const { dst: VReg(3), imm: 8 },
-                    MirInst::Const { dst: VReg(6), imm: 1 },
+                    MirInst::Const {
+                        dst: VReg(2),
+                        imm: 0,
+                    }, // iter
+                    MirInst::Const {
+                        dst: VReg(3),
+                        imm: 8,
+                    },
+                    MirInst::Const {
+                        dst: VReg(6),
+                        imm: 1,
+                    },
                 ],
                 terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(1))),
                 loop_depth: 0,
@@ -3344,7 +3626,7 @@ fn neg_p0_6_avx2_vectorizer_rejects_preloop_side_effects_breakif_reordered_iter_
     // 4. `iter = iter + 1` BEFORE `off = iter * 8`.
     let mut reordered = base.clone();
     let inc_const = reordered.blocks[2].insts.remove(6); // Const 1
-    let inc_add = reordered.blocks[2].insts.remove(6);   // iter = iter + 1
+    let inc_add = reordered.blocks[2].insts.remove(6); // iter = iter + 1
     reordered.blocks[2].insts.insert(0, inc_const);
     reordered.blocks[2].insts.insert(1, inc_add);
     assert!(
@@ -3400,27 +3682,65 @@ fn neg_p0_6_avx2_vectorizer_rejects_preloop_side_effects_breakif_reordered_iter_
 }
 
 /// P1-8: `compile_mir_extended_scalar_superopt` MUST return `Err(SharedRaError::UnsupportedOp)`
-/// when `arity > 4` instead of panicking on OOB `reg_file.arg_regs[idx]`.
+/// when `arity > 6` (exceeding SysV AMD64 `rdi, rsi, rdx, rcx, r8, r9`) instead of panicking on
+/// OOB `reg_file.arg_regs[idx]`, while 6-arg SysV AMD64 kernels compile cleanly.
 #[test]
-fn neg_p1_8_extended_scalar_arity_gt_4_returns_err_instead_of_panic() {
-    let func = MirFunc {
-        name: "arity_5_ext_scalar".to_string(),
-        ssa_blake3: "f".repeat(64),
-        arity: 5,
-        num_vregs: 6,
-        vreg_classes: vec![RegClass::Gpr; 6],
-        entry_vregs: vec![VReg(0), VReg(1), VReg(2), VReg(3), VReg(4)],
-        ret_vreg: VReg(5),
+fn neg_p1_8_extended_scalar_arity_gt_6_returns_err_instead_of_panic() {
+    let ok6 = MirFunc {
+        name: "arity_6_ext_scalar".to_string(),
+        ssa_blake3: "e".repeat(64),
+        arity: 6,
+        num_vregs: 7,
+        vreg_classes: vec![RegClass::Gpr; 7],
+        entry_vregs: vec![VReg(0), VReg(1), VReg(2), VReg(3), VReg(4), VReg(5)],
+        ret_vreg: VReg(6),
         blocks: vec![MirBlock {
             id: BlockId(0),
             params: vec![],
             insts: vec![MirInst::BinOp {
                 op: MirBinOp::Add,
-                dst: VReg(5),
-                lhs: VReg(0),
-                rhs: VReg(4),
+                dst: VReg(6),
+                lhs: VReg(4),
+                rhs: VReg(5),
             }],
-            terminator: MirTerminator::Return { value: VReg(5) },
+            terminator: MirTerminator::Return { value: VReg(6) },
+            loop_depth: 0,
+        }],
+        loops: vec![],
+        source_slot_map: BTreeMap::new(),
+        source_num_slots: 0,
+        source_ret_slot: 0,
+    };
+    let art6 = compile_mir_extended_scalar_superopt(&ok6, RegAllocPolicy::OptimizedLeaf, None)
+        .expect("arity=6 SysV AMD64 kernel MUST compile cleanly");
+    assert!(art6.simd_roundtrip_verified);
+
+    let func = MirFunc {
+        name: "arity_7_ext_scalar".to_string(),
+        ssa_blake3: "f".repeat(64),
+        arity: 7,
+        num_vregs: 8,
+        vreg_classes: vec![RegClass::Gpr; 8],
+        entry_vregs: vec![
+            VReg(0),
+            VReg(1),
+            VReg(2),
+            VReg(3),
+            VReg(4),
+            VReg(5),
+            VReg(6),
+        ],
+        ret_vreg: VReg(7),
+        blocks: vec![MirBlock {
+            id: BlockId(0),
+            params: vec![],
+            insts: vec![MirInst::BinOp {
+                op: MirBinOp::Add,
+                dst: VReg(7),
+                lhs: VReg(0),
+                rhs: VReg(6),
+            }],
+            terminator: MirTerminator::Return { value: VReg(7) },
             loop_depth: 0,
         }],
         loops: vec![],
@@ -3430,7 +3750,7 @@ fn neg_p1_8_extended_scalar_arity_gt_4_returns_err_instead_of_panic() {
     };
 
     let err = compile_mir_extended_scalar_superopt(&func, RegAllocPolicy::OptimizedLeaf, None)
-        .expect_err("arity=5 MUST fail closed with UnsupportedOp, not panic");
+        .expect_err("arity=7 MUST fail closed with UnsupportedOp, not panic");
     assert!(
         matches!(err, SharedRaError::UnsupportedOp { op: "arity", .. }),
         "unexpected error variant: {err:?}"
@@ -3734,7 +4054,10 @@ fn d1_definite_assignment_arbitrary_stack_mem0_and_ct_spill_discipline() {
     )
     .expect("CT region-tree allocation must pass");
     for plan in ct_alloc.split_plans.values() {
-        assert!(plan.ct_uniform_enforced, "CT mode must enforce uniform placement");
+        assert!(
+            plan.ct_uniform_enforced,
+            "CT mode must enforce uniform placement"
+        );
         assert!(
             plan.boundary_actions.is_empty(),
             "CT mode must emit zero secret-branch boundary split actions"
@@ -4029,10 +4352,20 @@ fn d3_loop_scalar_cell_holding_and_pre_wrap_alias_guards_eval_and_x86_parity() {
             write_u64_le(&mut m_orig, src_base + i * 8, v);
             write_u64_le(&mut m_held, src_base + i * 8, v);
         }
-        let r_orig = eval_mir_func(&orig, &[dst_base, src_base, count, cell_off], &mut m_orig, 50_000)
-            .expect("orig eval");
-        let r_held = eval_mir_func(&held_mir, &[dst_base, src_base, count, cell_off], &mut m_held, 50_000)
-            .expect("held eval");
+        let r_orig = eval_mir_func(
+            &orig,
+            &[dst_base, src_base, count, cell_off],
+            &mut m_orig,
+            50_000,
+        )
+        .expect("orig eval");
+        let r_held = eval_mir_func(
+            &held_mir,
+            &[dst_base, src_base, count, cell_off],
+            &mut m_held,
+            50_000,
+        )
+        .expect("held eval");
         assert_eq!(r_orig, r_held, "disjoint return mismatch for count={count}");
         assert_eq!(m_orig, m_held, "disjoint memory mismatch for count={count}");
     }
@@ -4053,8 +4386,14 @@ fn d3_loop_scalar_cell_holding_and_pre_wrap_alias_guards_eval_and_x86_parity() {
             .expect("overlap orig");
         let r_held = eval_mir_func(&held_mir, &[base, base, 6, cell_off], &mut m_held, 50_000)
             .expect("overlap held");
-        assert_eq!(r_orig, r_held, "overlapping buffers MUST match via scalar fallback");
-        assert_eq!(m_orig, m_held, "overlapping memory state MUST match via scalar fallback");
+        assert_eq!(
+            r_orig, r_held,
+            "overlapping buffers MUST match via scalar fallback"
+        );
+        assert_eq!(
+            m_orig, m_held,
+            "overlapping memory state MUST match via scalar fallback"
+        );
     }
 
     // 3. Wraparound adversarial address (`dst_base = u64::MAX - 4`, `cell_off = 8` -> wraps 2^64!):
@@ -4072,12 +4411,28 @@ fn d3_loop_scalar_cell_holding_and_pre_wrap_alias_guards_eval_and_x86_parity() {
             write_u64_le(&mut m_orig, src_base + i * 8, i + 5);
             write_u64_le(&mut m_held, src_base + i * 8, i + 5);
         }
-        let r_orig = eval_mir_func(&orig, &[dst_base, src_base, 4, cell_off], &mut m_orig, 50_000)
-            .expect("wrap orig");
-        let r_held = eval_mir_func(&held_mir, &[dst_base, src_base, 4, cell_off], &mut m_held, 50_000)
-            .expect("wrap held");
-        assert_eq!(r_orig, r_held, "wraparound address MUST match via scalar fallback");
-        assert_eq!(m_orig, m_held, "wraparound memory MUST match via scalar fallback");
+        let r_orig = eval_mir_func(
+            &orig,
+            &[dst_base, src_base, 4, cell_off],
+            &mut m_orig,
+            50_000,
+        )
+        .expect("wrap orig");
+        let r_held = eval_mir_func(
+            &held_mir,
+            &[dst_base, src_base, 4, cell_off],
+            &mut m_held,
+            50_000,
+        )
+        .expect("wrap held");
+        assert_eq!(
+            r_orig, r_held,
+            "wraparound address MUST match via scalar fallback"
+        );
+        assert_eq!(
+            m_orig, m_held,
+            "wraparound memory MUST match via scalar fallback"
+        );
     }
 
     // 4. Lower cell-held MIR to x86-64 machine code and verify LAP roundtrip + ISA metadata.
@@ -4228,7 +4583,10 @@ fn d3_pre_wrap_mathematical_overflow_guards_ct_refusal_and_avx2_required_isa() {
     assert!(ct_report.alias_branch_disabled_for_ct);
     assert!(ct_report.held_cells.is_empty());
     assert!(!ct_report.pre_wrap_guard_emitted);
-    assert_eq!(ct_mir, orig, "CT kernel with secret offset must emit ZERO runtime alias branches");
+    assert_eq!(
+        ct_mir, orig,
+        "CT kernel with secret offset must emit ZERO runtime alias branches"
+    );
 
     // AVX2 vectorized loop reports accurate `IsaRequirement::Avx2YmmXcr0` + CPUID features,
     // AND refuses runtime alias branching under ConstantTime when a pointer is secret!
@@ -4839,7 +5197,9 @@ fn d8_wave_ordered_pgo_inlining_determinism_trials_digest_and_32kib_caps() {
         None,
     )
     .expect_err("budget.max_size_bytes > 32 KiB MUST fail closed");
-    assert!(err_size.to_string().contains(E_LOWRA_PGO_BUDGET_CAP_EXCEEDED));
+    assert!(err_size
+        .to_string()
+        .contains(E_LOWRA_PGO_BUDGET_CAP_EXCEEDED));
 
     // Tight frame/size caps refuse oversized call sites gracefully with explicit refusal reasons.
     let tiny_size_budget = InlineBudget {

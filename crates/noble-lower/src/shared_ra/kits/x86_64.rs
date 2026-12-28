@@ -1729,6 +1729,8 @@ impl TargetBackendKit for X86_64BackendKit {
                 phys_from_gpr(Gpr::Rsi),
                 phys_from_gpr(Gpr::Rdx),
                 phys_from_gpr(Gpr::Rcx),
+                phys_from_gpr(Gpr::R8),
+                phys_from_gpr(Gpr::R9),
             ],
             ret_reg: phys_from_gpr(Gpr::Rax),
             caller_saved_pool: vec![
@@ -1779,6 +1781,8 @@ impl TargetBackendKit for X86_64BackendKit {
                     phys_from_gpr(Gpr::Rsi),
                     phys_from_gpr(Gpr::Rdx),
                     phys_from_gpr(Gpr::Rcx),
+                    phys_from_gpr(Gpr::R8),
+                    phys_from_gpr(Gpr::R9),
                 ];
                 call_fixed_reg_constraints(args, *dst, &arg_regs, phys_from_gpr(Gpr::Rax))
             }
@@ -1793,7 +1797,7 @@ impl TargetBackendKit for X86_64BackendKit {
         elision: ElisionReport,
     ) -> Result<LoweredMachineCode, SharedRaError> {
         let reg_file = self.reg_file();
-        check_abi_arity(func, reg_file.arg_regs.len(), "x86-64 StoreWorld ABI")?;
+        check_abi_arity(func, reg_file.arg_regs.len(), "x86-64 System V AMD64 ABI")?;
 
         let mut asm = AsmProgram::new();
         let mut block_labels: BTreeMap<BlockId, LabelId> = BTreeMap::new();
@@ -1816,9 +1820,9 @@ impl TargetBackendKit for X86_64BackendKit {
         }
         emit_stack_adjust(&mut asm, AluOp::Sub, alloc.frame.frame_bytes)?;
 
-        // --- Entry parameter marshalling (`rdi, rsi, rdx, rcx` -> assigned homes) ---
-        // Note: `rdi, rsi, rdx, rcx` are disjoint from allocatable pool (`r8..r11, rbx, r12..r15`)
-        // and from `SCRATCH_A` (`rax`), so parallel-copy resolution handles any combination cleanly.
+        // --- Entry parameter marshalling (`rdi, rsi, rdx, rcx, r8, r9` -> assigned homes) ---
+        // `r8, r9` overlap `caller_saved_pool`, while `SCRATCH_A` (`rax`) is disjoint from all
+        // arg and allocatable registers, so parallel-copy resolution breaks any cycle cleanly.
         let entry_moves = build_entry_arg_moves(func, alloc, &reg_file.arg_regs);
         // Entry moves may read `rdx` (arg2) and `rcx` (arg3), while writing to spill slots
         // via `SCRATCH_A` (`rax`). Handle spill writes directly using `gs` (no scratch needed

@@ -1670,15 +1670,14 @@ pub unsafe extern "C" fn noble_stdlib_admit_npkg_v3(
         let admitted =
             noble_verify_core::npkg_v3_core::verify_npkg_v3_and_admit(npkg_bytes, &auth, &policy)
                 .map_err(|e| {
-                if e.kind == noble_verify_core::npkg_v3_core::NpkgV3ErrorKind::ReplayFailed
-                    && (e.message.contains("STMT_MISMATCH")
-                        || e.message.contains("statement")
-                        || e.message.contains("expected_stmt"))
-                {
-                    AbiStatus::NpkgV3UnboundStatement
-                } else {
-                    map_npkg_v3_err_to_abi(e.kind)
-                }
+                classify_npkg_v3_admit_err(
+                    &e,
+                    npkg_bytes,
+                    &checkpoint,
+                    &expected_statements,
+                    &symbol_bindings,
+                    policy.limits,
+                )
             })?;
 
         let view = admitted.view();
@@ -1726,6 +1725,66 @@ pub unsafe extern "C" fn noble_stdlib_admit_npkg_v3(
         }
         Ok(())
     })
+}
+
+#[cfg(feature = "std")]
+fn classify_npkg_v3_admit_err(
+    err: &noble_verify_core::npkg_v3_core::NpkgV3Error,
+    npkg_bytes: &[u8],
+    checkpoint: &noble_verify_core::BaseEnvCheckpoint,
+    expected_statements: &std::collections::BTreeMap<
+        (String, String),
+        noble_verify_core::OptionBNoStdExprAst,
+    >,
+    symbol_bindings: &std::collections::BTreeMap<
+        (String, String),
+        noble_verify_core::DeltaCodeBinding,
+    >,
+    limits: noble_verify_core::KernelCheckLimits,
+) -> AbiStatus {
+    if err.kind != noble_verify_core::npkg_v3_core::NpkgV3ErrorKind::ReplayFailed {
+        return map_npkg_v3_err_to_abi(err.kind);
+    }
+    if err.message.contains("STMT_MISMATCH")
+        || err.message.contains("statement")
+        || err.message.contains("expected_stmt")
+    {
+        return AbiStatus::NpkgV3UnboundStatement;
+    }
+    let Ok(st) = noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes(npkg_bytes)
+    else {
+        return map_npkg_v3_err_to_abi(err.kind);
+    };
+    let kernel = noble_verify_core::NoStdLeanKernel::new();
+    for entry in st.proof_entries() {
+        let key = (
+            entry.isa_profile().as_str().to_string(),
+            entry.symbol_name().to_string(),
+        );
+        let delta_pol = noble_verify_core::DeltaVerifyPolicy {
+            target_root: Some(entry.target_root().to_string()),
+            expected_statement: expected_statements.get(&key).cloned(),
+            max_wire_bytes: noble_verify_core::MAX_DELTA_WIRE_BYTES,
+            limits,
+        };
+        let res = match symbol_bindings.get(&key) {
+            Some(cb) => kernel.verify_binary_delta_export_with_code_binding(
+                checkpoint,
+                entry.nld1_slice(),
+                &delta_pol,
+                cb,
+                entry.rx_bytes(),
+            ),
+            None => kernel.verify_binary_delta_export(checkpoint, entry.nld1_slice(), &delta_pol),
+        };
+        if let Err(ke) = res {
+            if ke.code == noble_verify_core::E_NOSTD_OPTB_STMT_MISMATCH {
+                return AbiStatus::NpkgV3UnboundStatement;
+            }
+            return AbiStatus::Nld1KernelRejected;
+        }
+    }
+    map_npkg_v3_err_to_abi(err.kind)
 }
 
 #[cfg(feature = "std")]

@@ -41,8 +41,7 @@ fn find_clang_binary() -> String {
     for env_key in ["NOBLE_CLANG", "CC"] {
         if let Ok(c) = std::env::var(env_key) {
             if !c.is_empty()
-                && (Path::new(&c).is_file()
-                    || Command::new(&c).arg("--version").output().is_ok())
+                && (Path::new(&c).is_file() || Command::new(&c).arg("--version").output().is_ok())
             {
                 return c;
             }
@@ -810,23 +809,67 @@ fn nssa_fast_codegen_full_parity_and_generality() {
          blake3:      fast={}B (frame={}B, spills={}, saved={:?}) vs superopt={}B, stats={:?}\n\
          levenshtein: fast={}B (frame={}B, spills={}, saved={:?}) vs superopt={}B, stats={:?}\n\
          litfind:     fast={}B (frame={}B, spills={}, saved={:?}) vs superopt={}B, stats={:?}",
-        adler_fast.text_len, adler_fast.frame_bytes, adler_fast.stats.spilled_slots, adler_fast.saved_callee_regs, adler_sup.text_len, adler_fast.stats,
-        blake3_fast.text_len, blake3_fast.frame_bytes, blake3_fast.stats.spilled_slots, blake3_fast.saved_callee_regs, blake3_sup.text_len, blake3_fast.stats,
-        lev_fast.text_len, lev_fast.frame_bytes, lev_fast.stats.spilled_slots, lev_fast.saved_callee_regs, lev_sup.text_len, lev_fast.stats,
-        lit_fast.text_len, lit_fast.frame_bytes, lit_fast.stats.spilled_slots, lit_fast.saved_callee_regs, lit_sup.text_len, lit_fast.stats,
+        adler_fast.text_len,
+        adler_fast.frame_bytes,
+        adler_fast.stats.spilled_slots,
+        adler_fast.saved_callee_regs,
+        adler_sup.text_len,
+        adler_fast.stats,
+        blake3_fast.text_len,
+        blake3_fast.frame_bytes,
+        blake3_fast.stats.spilled_slots,
+        blake3_fast.saved_callee_regs,
+        blake3_sup.text_len,
+        blake3_fast.stats,
+        lev_fast.text_len,
+        lev_fast.frame_bytes,
+        lev_fast.stats.spilled_slots,
+        lev_fast.saved_callee_regs,
+        lev_sup.text_len,
+        lev_fast.stats,
+        lit_fast.text_len,
+        lit_fast.frame_bytes,
+        lit_fast.stats.spilled_slots,
+        lit_fast.saved_callee_regs,
+        lit_sup.text_len,
+        lit_fast.stats,
     );
 
     // Verify genuine general-purpose optimizations fired!
-    assert!(blake3_fast.stats.loops_unrolled >= 1, "BLAKE3 7-round loop must unroll");
-    assert!(blake3_fast.stats.ror32_fusions >= 200, "BLAKE3 32-bit rotates must fuse to rorx");
-    assert!(blake3_fast.stats.readonly_mem_folds >= 100, "BLAKE3 msg loads must fold into Alu32Mem");
-    assert!(adler_fast.stats.andn_fusions >= 4, "Adler32 x^(x&m) must fuse to andn");
-    assert!(lit_fast.stats.demorgan_fusions >= 1, "literal_find De Morgan must fuse");
-    assert!(lit_fast.stats.licm_hoisted >= 2, "literal_find LICM must hoist invariant address/bound");
-    assert!(lev_fast.stats.addr_modes_folded >= 2, "levenshtein SIB addressing must fold");
+    assert!(
+        blake3_fast.stats.loops_unrolled >= 1,
+        "BLAKE3 7-round loop must unroll"
+    );
+    assert!(
+        blake3_fast.stats.ror32_fusions >= 200,
+        "BLAKE3 32-bit rotates must fuse to rorx"
+    );
+    assert!(
+        blake3_fast.stats.readonly_mem_folds >= 100,
+        "BLAKE3 msg loads must fold into Alu32Mem"
+    );
+    assert!(
+        adler_fast.stats.andn_fusions >= 4,
+        "Adler32 x^(x&m) must fuse to andn"
+    );
+    assert!(
+        lit_fast.stats.demorgan_fusions >= 1,
+        "literal_find De Morgan must fuse"
+    );
+    assert!(
+        lit_fast.stats.licm_hoisted >= 2,
+        "literal_find LICM must hoist invariant address/bound"
+    );
+    assert!(
+        lev_fast.stats.addr_modes_folded >= 2,
+        "levenshtein SIB addressing must fold"
+    );
 
     // Verify alpha-renaming invariance: renaming function name changes ZERO .text bytes!
-    let renamed_src = blake3_src.replace("fn noble_blake3_compress(", "fn completely_different_fn_name(");
+    let renamed_src = blake3_src.replace(
+        "fn noble_blake3_compress(",
+        "fn completely_different_fn_name(",
+    );
     let blake3_renamed = compile_store_world_ssa_fast(&renamed_src, &reg).expect("renamed blake3");
     assert_eq!(
         blake3_fast.text_bytes, blake3_renamed.text_bytes,
@@ -843,10 +886,8 @@ fn nssa_fast_codegen_full_parity_and_generality() {
         ("synth_6", SYNTH_SRC_6_PERTURBED_ARX),
     ];
 
-    let workdir = std::env::temp_dir().join(format!(
-        "noble_nssa_fast_parity_{}",
-        std::process::id()
-    ));
+    let workdir =
+        std::env::temp_dir().join(format!("noble_nssa_fast_parity_{}", std::process::id()));
     let _ = fs::remove_dir_all(&workdir);
     fs::create_dir_all(&workdir).expect("create workdir");
 
@@ -859,19 +900,51 @@ fn nssa_fast_codegen_full_parity_and_generality() {
     fs::write(workdir.join("litfind_fast.bin"), &lit_fast.text_bytes).expect("write");
     fs::write(workdir.join("litfind_ref.bin"), &lit_reg.text_bytes).expect("write");
 
-    fs::write(workdir.join("libnoble_nssa_adler32.so"), &adler_fast.elf_bytes).expect("write so");
-    fs::write(workdir.join("libnoble_nssa_blake3.so"), &blake3_fast.elf_bytes).expect("write so");
-    fs::write(workdir.join("libnoble_nssa_levenshtein.so"), &lev_fast.elf_bytes).expect("write so");
-    fs::write(workdir.join("libnoble_nssa_literal_find.so"), &lit_fast.elf_bytes).expect("write so");
+    fs::write(
+        workdir.join("libnoble_nssa_adler32.so"),
+        &adler_fast.elf_bytes,
+    )
+    .expect("write so");
+    fs::write(
+        workdir.join("libnoble_nssa_blake3.so"),
+        &blake3_fast.elf_bytes,
+    )
+    .expect("write so");
+    fs::write(
+        workdir.join("libnoble_nssa_levenshtein.so"),
+        &lev_fast.elf_bytes,
+    )
+    .expect("write so");
+    fs::write(
+        workdir.join("libnoble_nssa_literal_find.so"),
+        &lit_fast.elf_bytes,
+    )
+    .expect("write so");
 
     // Optionally also copy built .so artifacts to caller-specified artifact directory (via env var).
     if let Some(out_dir) = std::env::var_os("NOBLE_NSSA_FAST_OUT_DIR") {
         let out_path = PathBuf::from(out_dir);
         fs::create_dir_all(&out_path).expect("create NOBLE_NSSA_FAST_OUT_DIR");
-        fs::write(out_path.join("libnoble_nssa_adler32.so"), &adler_fast.elf_bytes).expect("write");
-        fs::write(out_path.join("libnoble_nssa_blake3.so"), &blake3_fast.elf_bytes).expect("write");
-        fs::write(out_path.join("libnoble_nssa_levenshtein.so"), &lev_fast.elf_bytes).expect("write");
-        fs::write(out_path.join("libnoble_nssa_literal_find.so"), &lit_fast.elf_bytes).expect("write");
+        fs::write(
+            out_path.join("libnoble_nssa_adler32.so"),
+            &adler_fast.elf_bytes,
+        )
+        .expect("write");
+        fs::write(
+            out_path.join("libnoble_nssa_blake3.so"),
+            &blake3_fast.elf_bytes,
+        )
+        .expect("write");
+        fs::write(
+            out_path.join("libnoble_nssa_levenshtein.so"),
+            &lev_fast.elf_bytes,
+        )
+        .expect("write");
+        fs::write(
+            out_path.join("libnoble_nssa_literal_find.so"),
+            &lit_fast.elf_bytes,
+        )
+        .expect("write");
     }
 
     for (name, src) in synths {
@@ -893,8 +966,8 @@ fn nssa_fast_codegen_full_parity_and_generality() {
             mem.insert(0x10000 + i, (i.wrapping_mul(37) ^ 0x5A) as u8);
             mem.insert(0x20000 + i, (i.wrapping_mul(13) ^ 0xA5) as u8);
         }
-        let eval_res = eval_store_world_ssa(&prog, [0x10000, 0x20000, 3, 5], &mut mem)
-            .expect("eval synth");
+        let eval_res =
+            eval_store_world_ssa(&prog, [0x10000, 0x20000, 3, 5], &mut mem).expect("eval synth");
         let _ = eval_res;
 
         fs::write(workdir.join(format!("{name}_fast.bin")), &fast.text_bytes).expect("write");
@@ -942,15 +1015,16 @@ fn nssa_fast_codegen_full_parity_and_generality() {
     );
 
     // Direct Rust `eval_store_world_ssa` vs live hardware execution cross-check on all 6 synths
-    // PLUS 6 dedicated soundness regression programs:
-    //   - synth_7_count_mut: loop body mutates its own `count_slot`
+    // PLUS 6 dedicated soundness regression programs (and 1 fail-closed parser negative control):
+    //   - synth_count_mut (negative control): mutating `for` loop's own `count_slot` is rejected fail-closed by parser
+    //   - synth_7_bound_copy_mut: mutates a separate copy of the loop bound while loop bound remains invariant
     //   - synth_8_licm_zero_trip: P0-1 counterexample 1 (0-trip pre-loop `let mut` must NOT be clobbered)
     //   - synth_9_licm_break_before_write: P0-1 counterexample 2 (`break_if` before invariant write)
     //   - synth_10_licm_read_before_write: P0-1 counterexample 3 (loop-carried read before invariant write)
     //   - synth_11_licm_stale_add_defs: P0-2 counterexample (`t = v + inv; v = v + 1; add/load t` + nested `IfNz` mutation)
     //   - synth_12_licm_self_add: P0-2 self-increment (`v = v + inv; r = v + 8`)
     let mut direct_checks = 0usize;
-    let synth_count_mut = r#"
+    let synth_count_mut_negative_control = r#"
 @pre readable_const 0 64
 @pre writable_const 1 64
 fn synth_count_mut_eval(buf.u8 %src, buf.u8 %dst, %seed: i64, %n: i64) -> i64 {
@@ -960,6 +1034,36 @@ fn synth_count_mut_eval(buf.u8 %src, buf.u8 %dst, %seed: i64, %n: i64) -> i64 {
   let mut %cnt = i64.and %n, %c15
   let mut %acc = copy %seed
   for %i in 0..%cnt {
+    %b = buf.load.u8 %src, %i
+    %acc = i64.add %acc, %b
+    %acc = i64.xor %acc, %cnt
+    %cnt = i64.add %cnt, %c1
+  }
+  buf.store.u64 %dst, %c0, %acc
+  %res = i64.add %acc, %cnt
+  ret %res
+}
+"#;
+    let count_mut_err = parse_store_world_ssa(synth_count_mut_negative_control, &reg)
+        .expect_err("for loop mutating its own count_slot must fail closed at parse time");
+    assert_eq!(count_mut_err.code, "E_SW_PARSE");
+    assert!(
+        count_mut_err
+            .message
+            .contains("must not write the loop count or iterator"),
+        "unexpected parse error for count_slot mutation: {count_mut_err:?}"
+    );
+    let synth_bound_copy_mut = r#"
+@pre readable_const 0 64
+@pre writable_const 1 64
+fn synth_bound_copy_mut_eval(buf.u8 %src, buf.u8 %dst, %seed: i64, %n: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c15 = const 15
+  %bound = i64.and %n, %c15
+  let mut %cnt = copy %bound
+  let mut %acc = copy %seed
+  for %i in 0..%bound {
     %b = buf.load.u8 %src, %i
     %acc = i64.add %acc, %b
     %acc = i64.xor %acc, %cnt
@@ -1077,10 +1181,16 @@ fn synth_licm_self_add(buf.u8 %src, buf.u8 %dst, %a: i64, %n: i64) -> i64 {
         .iter()
         .copied()
         .chain([
-            ("synth_7_count_mut", synth_count_mut),
+            ("synth_7_bound_copy_mut", synth_bound_copy_mut),
             ("synth_8_licm_zero_trip", synth_licm_zero_trip),
-            ("synth_9_licm_break_before_write", synth_licm_break_before_write),
-            ("synth_10_licm_read_before_write", synth_licm_read_before_write),
+            (
+                "synth_9_licm_break_before_write",
+                synth_licm_break_before_write,
+            ),
+            (
+                "synth_10_licm_read_before_write",
+                synth_licm_read_before_write,
+            ),
             ("synth_11_licm_stale_add_defs", synth_licm_stale_add_defs),
             ("synth_12_licm_self_add", synth_licm_self_add),
         ])

@@ -1237,6 +1237,58 @@ fn map_v3_err_to_eval(err: &noble_verify_core::npkg_v3_core::NpkgV3Error) -> cra
     crate::error::Failure::new(code, err.message.clone())
 }
 
+fn classify_v3_admit_err(
+    err: &noble_verify_core::npkg_v3_core::NpkgV3Error,
+    npkg_bytes: &[u8],
+    checkpoint: &BaseEnvCheckpoint,
+    expected_statements: &BTreeMap<(String, String), OptionBNoStdExprAst>,
+    symbol_bindings: &BTreeMap<(String, String), DeltaCodeBinding>,
+    limits: KernelCheckLimits,
+) -> crate::error::Failure {
+    if err.kind != NpkgV3ErrorKind::ReplayFailed {
+        return map_v3_err_to_eval(err);
+    }
+    if err.message.contains("STMT_MISMATCH")
+        || err.message.contains("statement")
+        || err.message.contains("expected_stmt")
+    {
+        return crate::error::Failure::new(E_EVAL_UNBOUND_STATEMENT, err.message.clone());
+    }
+    let Ok(st) = verify_npkg_v3_structural_bytes(npkg_bytes) else {
+        return map_v3_err_to_eval(err);
+    };
+    let kernel = noble_verify_core::NoStdLeanKernel::new();
+    for entry in st.proof_entries() {
+        let key = (
+            entry.isa_profile().as_str().to_string(),
+            entry.symbol_name().to_string(),
+        );
+        let delta_pol = noble_verify_core::DeltaVerifyPolicy {
+            target_root: Some(entry.target_root().to_string()),
+            expected_statement: expected_statements.get(&key).cloned(),
+            max_wire_bytes: noble_verify_core::MAX_DELTA_WIRE_BYTES,
+            limits,
+        };
+        let res = match symbol_bindings.get(&key) {
+            Some(cb) => kernel.verify_binary_delta_export_with_code_binding(
+                checkpoint,
+                entry.nld1_slice(),
+                &delta_pol,
+                cb,
+                entry.rx_bytes(),
+            ),
+            None => kernel.verify_binary_delta_export(checkpoint, entry.nld1_slice(), &delta_pol),
+        };
+        if let Err(ke) = res {
+            if ke.code == noble_verify_core::E_NOSTD_OPTB_STMT_MISMATCH {
+                return crate::error::Failure::new(E_EVAL_UNBOUND_STATEMENT, ke.message);
+            }
+            return crate::error::Failure::new(E_EVAL_REPLAY_FAILED, ke.message);
+        }
+    }
+    map_v3_err_to_eval(err)
+}
+
 /// Bounded content-addressed LRU cache for verified handles (`(npkg_blake3, stmt_blake3)`).
 struct BoundedLruHandleCache {
     capacity: usize,
@@ -1903,8 +1955,16 @@ impl AgentEvalRuntime {
             limits,
         };
 
-        let admitted = verify_npkg_v3_and_admit(npkg_bytes, auth, &policy)
-            .map_err(|e| map_v3_err_to_eval(&e))?;
+        let admitted = verify_npkg_v3_and_admit(npkg_bytes, auth, &policy).map_err(|e| {
+            classify_v3_admit_err(
+                &e,
+                npkg_bytes,
+                base_checkpoint,
+                expected_statements,
+                symbol_bindings,
+                limits,
+            )
+        })?;
         let view = admitted.view();
         // Defense in depth: `NpkgV3Admitted` already guarantees all three.
         if !view.admitted() || !view.statement_bound() || !view.code_bound() {

@@ -4,8 +4,8 @@
 //!
 //! Embeds:
 //! - Audited `367 B` Pure-Rust PVH + 4 KiB W^X + COM1 + poweroff trampoline (`0x0020_0000`)
-//! - Lean-proved `os_pure_kernel_step` + 7 callees (`41,219 B`, `0x0020_1000..0x0020_B103`)
-//! - Lean-proved `os_virtio_fastpath_exec` (`0x0020_B200..`) compiled directly from
+//! - Lean-proved `os_pure_kernel_step` + 7 callees (`41,571 B`, `0x0020_1000..0x0020_B263`)
+//! - Lean-proved `os_virtio_fastpath_exec` (`0x0020_B400..`) compiled directly from
 //!   `kernels/os/os_virtio_fastpath.nssa` via `nssa_fast_codegen::compile_store_world_ssa_fast`
 //!   with **ZERO** C11 lines, **ZERO** Clang invocations, and **ZERO** `ld.lld` invocations.
 //!
@@ -38,15 +38,24 @@ pub const OS_VIRTIO_FASTPATH_SSA: &str =
 /// (`NSSA-3C`, equal `-O2` build: `48,294 B` unverified C executable text).
 pub const LEGACY_C_GLUE_UNVERIFIED_RX_BYTES: usize = 48_294;
 
-/// Fixed 256-byte-aligned entry VA of `os_virtio_fastpath_exec` inside `PT_LOAD[0]` Page 11
-/// (`0x0020_B200`, strictly past `os_pure_kernel_step` ending at `0x0020_B103`).
-pub const FASTPATH_KERNEL_VADDR: u64 = 0x0020_B200;
-pub const FASTPATH_KERNEL_OFFSET_IN_RX: usize = 0xB200;
-pub const FASTPATH_MAX_KERNEL_BYTES: usize = RX_LOAD_SIZE - FASTPATH_KERNEL_OFFSET_IN_RX; // 3,584 B
+/// Fixed 1024-byte-aligned entry VA of `os_virtio_fastpath_exec` inside `PT_LOAD[0]` Page 11
+/// (`0x0020_B400`, strictly past `os_pure_kernel_step` ending at `0x0020_B263`).
+pub const FASTPATH_KERNEL_VADDR: u64 = 0x0020_B400;
+pub const FASTPATH_KERNEL_OFFSET_IN_RX: usize = 0xB400;
+pub const FASTPATH_MAX_KERNEL_BYTES: usize = RX_LOAD_SIZE - FASTPATH_KERNEL_OFFSET_IN_RX; // 3,072 B
 
 /// Exact pinned byte length of compiled `os_virtio_fastpath_exec`
 /// (`NoblePureMicroVmFastpathProof.lean`).
 pub const EXPECTED_OS_VIRTIO_FASTPATH_LEN: usize = 1_228;
+
+const _: () = assert!(
+    KERNEL_TEXT_OFFSET_IN_RX + EXPECTED_PURE_OS_KERNEL_LEN < FASTPATH_KERNEL_OFFSET_IN_RX,
+    "Pure Noble OS kernel must leave non-empty int3 trap-sled slack before fastpath slot"
+);
+const _: () = assert!(
+    FASTPATH_KERNEL_OFFSET_IN_RX + EXPECTED_OS_VIRTIO_FASTPATH_LEN <= RX_LOAD_SIZE,
+    "Fastpath kernel must fit inside PT_LOAD[0]"
+);
 
 /// Exact pinned raw `.text` BLAKE3 digest of compiled `os_virtio_fastpath_exec`.
 pub const EXPECTED_OS_VIRTIO_FASTPATH_RAW_TEXT_BLAKE3: &str =
@@ -457,7 +466,7 @@ pub fn emit_fastpath_pvh_elf64(
     let kernel_file_off = rx_start + KERNEL_TEXT_OFFSET_IN_RX;
     elf[kernel_file_off..kernel_file_off + verified_kernel.len()].copy_from_slice(verified_kernel);
 
-    // Lean-proved os_virtio_fastpath_exec at 0x0020_B200
+    // Lean-proved os_virtio_fastpath_exec at 0x0020_B400
     let fp_file_off = rx_start + FASTPATH_KERNEL_OFFSET_IN_RX;
     elf[fp_file_off..fp_file_off + fastpath_kernel.len()].copy_from_slice(fastpath_kernel);
 

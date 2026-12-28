@@ -2,9 +2,9 @@
 //! Pure sandbox/RPC invariants are Verus-proved in `crates/noble-verified-cores/src/tools_runtime_core.rs`.
 
 mod agent_eval_refusal_e2e {
+    use noble_code_bind_fixture::{x86_code_variants, CodeBindFixture, X86_ROOT};
     use noble_execd::agent_eval::*;
     use std::collections::BTreeMap;
-    use noble_code_bind_fixture::{x86_code_variants, CodeBindFixture, X86_ROOT};
 
     use noble_pcc::pqc_lms::{
         shake256_32, LmsPublicKey as PccLmsPk, LmsSignature as PccLmsSig, LMOTS_P,
@@ -17,13 +17,11 @@ mod agent_eval_refusal_e2e {
     use noble_verify_core::lean_kernel_nostd::{BaseEnvCheckpoint, DeltaCodeBinding};
     use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
     use noble_verify_core::npkg_v3_core::{
-        verify_npkg_v3_structural_bytes,
-        NpkgV3Auth,
-        ReleaseKeyCustodyProfile,
+        verify_npkg_v3_structural_bytes, NpkgV3Auth, ReleaseKeyCustodyProfile,
     };
-    use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
     use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
     use noble_verify_core::pqc_lms::{LmsPublicKey as CoreLmsPk, LmsSignature as CoreLmsSig};
+    use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 
     fn build_forged_zero_lms_sig() -> CoreLmsSig {
         let mut raw = vec![0u8; 1292];
@@ -55,7 +53,13 @@ mod agent_eval_refusal_e2e {
             shake256_32(&buf)
         }
 
-        fn chain_step(tree_i: &[u8; 16], q_be: &[u8; 4], i: u16, j: u8, tmp: &[u8; 32]) -> [u8; 32] {
+        fn chain_step(
+            tree_i: &[u8; 16],
+            q_be: &[u8; 4],
+            i: u16,
+            j: u8,
+            tmp: &[u8; 32],
+        ) -> [u8; 32] {
             let mut buf = [0u8; 55];
             buf[0..16].copy_from_slice(tree_i);
             buf[16..20].copy_from_slice(q_be);
@@ -98,13 +102,11 @@ mod agent_eval_refusal_e2e {
                 intr_buf[54..86].copy_from_slice(&nodes[2 * r + 1]);
                 nodes[r] = shake256_32(&intr_buf);
             }
-            Self { tree_i, seed, nodes }
-        }
-
-        fn dev_ci_default() -> Self {
-            let tree_i: [u8; 16] = core::array::from_fn(|i| ((i * 11 + 3) & 0xff) as u8);
-            let seed: [u8; 32] = core::array::from_fn(|i| ((i * 17 + 5) & 0xff) as u8);
-            Self::from_seed(tree_i, seed)
+            Self {
+                tree_i,
+                seed,
+                nodes,
+            }
         }
 
         pub(crate) fn public_key_core(&self) -> CoreLmsPk {
@@ -175,7 +177,11 @@ mod agent_eval_refusal_e2e {
 
         // Single PT_LOAD covering `code` at page 0x1000
         let ph = ELF64_EHDR_SIZE;
-        let flags = if wx_violation { PF_R | PF_W | PF_X } else { PF_R | PF_X };
+        let flags = if wx_violation {
+            PF_R | PF_W | PF_X
+        } else {
+            PF_R | PF_X
+        };
         let clen = code.len() as u64;
         elf[ph..ph + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
         elf[ph + 4..ph + 8].copy_from_slice(&flags.to_le_bytes());
@@ -198,8 +204,6 @@ mod agent_eval_refusal_e2e {
         bindings: BTreeMap<(String, String), DeltaCodeBinding>,
         prod_signer: TestSigner,
         prod_pk: CoreLmsPk,
-        dev_signer: TestSigner,
-        dev_pk: CoreLmsPk,
     }
 
     impl EvalFixture {
@@ -213,12 +217,10 @@ mod agent_eval_refusal_e2e {
 
     fn build_eval_fixture() -> EvalFixture {
         let code = CodeBindFixture::get();
-        let (expected_stmts, bindings) = code
-            .x86_policy_maps(&[(NpkgCoreIsaProfile::X86_64Avx2.as_str(), "ai_eval_kernel")]);
+        let (expected_stmts, bindings) =
+            code.x86_policy_maps(&[(NpkgCoreIsaProfile::X86_64Avx2.as_str(), "ai_eval_kernel")]);
         let prod_signer = TestSigner::from_seed([0x77; 16], [0x88; 32]);
         let prod_pk = prod_signer.public_key_core();
-        let dev_signer = TestSigner::dev_ci_default();
-        let dev_pk = dev_signer.public_key_core();
         EvalFixture {
             checkpoint: &code.checkpoint,
             code,
@@ -226,8 +228,6 @@ mod agent_eval_refusal_e2e {
             bindings,
             prod_signer,
             prod_pk,
-            dev_signer,
-            dev_pk,
         }
     }
 
@@ -291,12 +291,8 @@ mod agent_eval_refusal_e2e {
             &clean_elf,
             &fx.prod_signer,
         );
-        let grant = EvalCapGrant::strict(
-            4096,
-            256,
-            2_000_000,
-            vec![NpkgCoreIsaProfile::X86_64Avx2],
-        );
+        let grant =
+            EvalCapGrant::strict(4096, 256, 2_000_000, vec![NpkgCoreIsaProfile::X86_64Avx2]);
         let mut rt = AgentEvalRuntime::new();
 
         // 0. H1: keyless replay without an exec-text or artifact pin authenticates nothing.
@@ -493,5 +489,4 @@ mod agent_eval_refusal_e2e {
         assert!(lms_warm.cache_hit);
         assert_eq!(rt.warm_hits(), 2);
     }
-
 }

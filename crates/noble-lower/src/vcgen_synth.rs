@@ -2157,7 +2157,17 @@ pub fn synthesize_and_prove_nssa_fastvc_bundle(
     let exec_nssa = AnnotatedNssaSpec::extract_executable_nssa(&source_without_requires);
     let registry = CalleeRegistry::with_builtin_proved_kernels();
     let prog = parse_store_world_ssa(&exec_nssa, &registry).map_err(|e| {
-        VcGenSynthError::new("E_SYNTH_AST_PARSE", format!("{}: {}", e.code, e.message))
+        if e.code == "E_SW_PARSE"
+            && e.message
+                .contains("must not write the loop count or iterator")
+        {
+            VcGenSynthError::new(
+                "E_SYNTH_LOOP_MUTATES_BOUND_OR_ITER",
+                format!("{}: {}", e.code, e.message),
+            )
+        } else {
+            VcGenSynthError::new("E_SYNTH_AST_PARSE", format!("{}: {}", e.code, e.message))
+        }
     })?;
     let hints = synthesize_loop_hints(&source_without_requires)?;
     let fn_name = prog.fn_name().to_string();
