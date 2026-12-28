@@ -30,8 +30,8 @@ use crate::crypto_so::{
     BuildCryptoOptions, ElfKernelInput, KERNEL_SPECS,
 };
 use crate::evidence_transport::{
-    assert_authenticated_unreplayed_verdict, build_spec_pins_manifest, load_transport_evidence,
-    ExpectedVerdict, AUTHENTICATED_BYTES_TIER,
+    assert_authenticated_unreplayed_verdict, build_spec_pins_manifest, checked_command_stdout,
+    deterministic_lms_nonce, load_transport_evidence, ExpectedVerdict, AUTHENTICATED_BYTES_TIER,
 };
 use crate::lms_signer::TestLmsSigner;
 
@@ -130,16 +130,15 @@ fn resolve_noble_lower_bin(repo_root: &Path, lower_bin: Option<&Path>) -> Result
         home.as_ref()
             .map(|h| h.join(".cargo-target/debug/noble-lower")),
     ];
-    let mut existing: Vec<PathBuf> = cands.drain(..).flatten().filter(|p| p.is_file()).collect();
-    existing.sort_by(|a, b| {
-        let ma = fs::metadata(a).and_then(|m| m.modified()).ok();
-        let mb = fs::metadata(b).and_then(|m| m.modified()).ok();
-        mb.cmp(&ma)
-    });
-    existing.into_iter().next().ok_or_else(|| {
-        "noble-lower binary not found (pass --lower-bin <PATH> or build release noble-lower)"
-            .to_string()
-    })
+    cands
+        .drain(..)
+        .flatten()
+        .filter(|p| p.is_file())
+        .min_by_key(|p| std::cmp::Reverse(fs::metadata(p).and_then(|m| m.modified()).ok()))
+        .ok_or_else(|| {
+            "noble-lower binary not found (pass --lower-bin <PATH> or build release noble-lower)"
+                .to_string()
+        })
 }
 
 /// Extract `def <def_name> : List (List Nat) := [...]` or `List (List UInt8)` from Lean source.
@@ -209,18 +208,21 @@ pub fn extract_lean_nat_or_uint8_chunks(
     Ok(out)
 }
 
+fn ensure_byte_len(
+    actual: usize,
+    expected: usize,
+    make_err: impl FnOnce() -> String,
+) -> Result<(), String> {
+    (actual == expected).then_some(()).ok_or_else(make_err)
+}
+
 fn run_checked_command(cmd: &mut Command, context: &str) -> Result<Vec<u8>, String> {
     let out = cmd
         .output()
         .map_err(|e| format!("failed running {context}: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "{context} failed:\n{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr),
-        ));
-    }
-    Ok(out.stdout)
+    checked_command_stdout(out, |_, stdout, stderr| {
+        format!("{context} failed:\n{stdout}\n{stderr}")
+    })
 }
 
 fn run_checked_json_command(cmd: &mut Command, context: &str) -> Result<Value, String> {
@@ -248,19 +250,17 @@ fn compile_nssa_regalloc(
         &mut cmd,
         &format!("noble-lower compile-store-world-regalloc for {nssa_rel}"),
     )?;
-    if meta["status"].as_str() != Some("ok") {
-        return Err(format!(
-            "noble-lower returned non-ok for {nssa_rel}: {meta}"
-        ));
-    }
+    (meta["status"].as_str() == Some("ok"))
+        .then_some(())
+        .ok_or_else(|| format!("noble-lower returned non-ok for {nssa_rel}: {meta}"))?;
     let bytes = fs::read(out_bin).map_err(|e| e.to_string())?;
     let expected_len = meta["regalloc_text_len"].as_u64().unwrap_or(0) as usize;
-    if bytes.len() != expected_len {
-        return Err(format!(
+    ensure_byte_len(bytes.len(), expected_len, || {
+        format!(
             "compiled binary length mismatch for {nssa_rel}: {} != {expected_len}",
             bytes.len()
-        ));
-    }
+        )
+    })?;
     Ok((meta, bytes))
 }
 
@@ -312,10 +312,7 @@ fn sign_npkg_v3_envelope(
     let view = verify_npkg_v3_structural_bytes(unsigned_v3_bytes)
         .map_err(|e| format!("failed inspecting unsigned .npkg v3 before LMS signing: {e}"))?;
     let msg = view.canonical_embedded_lms_signing_message_v3();
-    let mut nonce = [0u8; 32];
-    for (i, b) in nonce.iter_mut().enumerate() {
-        *b = ((0x42u32 + leaf_q + (i as u32)) & 0xff) as u8;
-    }
+    let nonce = deterministic_lms_nonce(leaf_q);
     let sig_hex = signer.sign_hex(leaf_q, &nonce, &msg);
     Ok(json!({
         "schema": "noble-lms-npkg-envelope/v3",
@@ -399,8 +396,10 @@ fn run_verify_npkg_cmd(
         auth_path.to_string_lossy().into_owned(),
     ];
     if let Some(base_p) = base_ndjson {
-        args.push("--base-ndjson".to_string());
-        args.push(base_p.to_string_lossy().into_owned());
+        args.extend([
+            "--base-ndjson".to_string(),
+            base_p.to_string_lossy().into_owned(),
+        ]);
     }
     let mut cmd = Command::new(witness_exe);
     cmd.args(&args);
@@ -823,12 +822,9 @@ pub fn prepare_bundle_artifacts(
 
         let utf8_bytes =
             extract_lean_nat_or_uint8_chunks(&parse_lean_abs, "utf8ValidateFastChunks")?;
-        if utf8_bytes.len() != 506 {
-            return Err(format!(
-                "expected 506 B UTF-8 AVX2 kernel, got {}",
-                utf8_bytes.len()
-            ));
-        }
+        ensure_byte_len(utf8_bytes.len(), 506, || {
+            format!("expected 506 B UTF-8 AVX2 kernel, got {}", utf8_bytes.len())
+        })?;
         let utf8_stack =
             extract_lean_static_stack_bound(&parse_lean_abs, "utf8ValidateFastStackBound", None)?;
         if utf8_stack != 8 {
@@ -1136,12 +1132,12 @@ pub fn prepare_bundle_artifacts(
         let b3_lean_rel = "verification/gpu-lower/proofs/NobleBlake3FastByteProof.lean";
         let b3_lean_abs = repo_root.join(b3_lean_rel);
         let b3_avx2_bytes = extract_lean_chunks(&b3_lean_abs, "blake3CompressV1Chunks")?;
-        if b3_avx2_bytes.len() != 473 {
-            return Err(format!(
+        ensure_byte_len(b3_avx2_bytes.len(), 473, || {
+            format!(
                 "expected 473 B pure-AVX2 BLAKE3 v1, got {}",
                 b3_avx2_bytes.len()
-            ));
-        }
+            )
+        })?;
         let b3_avx2_stack =
             extract_lean_static_stack_bound(&b3_lean_abs, "blake3CompressV1Prog", None)?;
         avx2_kernels.push(Avx2Kernel {
@@ -1189,12 +1185,12 @@ pub fn prepare_bundle_artifacts(
         const EXPECTED_AARCH64_LEN: usize = 448;
         const EXPECTED_AARCH64_HASH: &str =
             "9f06a7b64cfe4824c1dd3a922216294a4a10c0ced9548c6daf69e78460a5ae9a";
-        if arm64_text_bytes.len() != EXPECTED_AARCH64_LEN {
-            return Err(format!(
+        ensure_byte_len(arm64_text_bytes.len(), EXPECTED_AARCH64_LEN, || {
+            format!(
                 "Aarch64Blake3ByteProof.lean length mismatch: {} != {EXPECTED_AARCH64_LEN}",
                 arm64_text_bytes.len()
-            ));
-        }
+            )
+        })?;
         if arm64_text_blake3 != EXPECTED_AARCH64_HASH {
             return Err(format!(
                 "Aarch64Blake3ByteProof.lean BLAKE3 mismatch: {arm64_text_blake3} != {EXPECTED_AARCH64_HASH}"

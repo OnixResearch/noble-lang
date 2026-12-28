@@ -169,28 +169,9 @@ const DOGFOOD_ALPHA_HASH_TARGETS: &[&str] = &[
 ];
 
 /// Structured fail-closed error returned by `self_dogfood_gate` operations.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DogfoodGateError {
-    pub code: &'static str,
-    pub message: String,
-}
-
-impl DogfoodGateError {
-    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
-}
-
-impl fmt::Display for DogfoodGateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
-    }
-}
-
-impl std::error::Error for DogfoodGateError {}
+///
+/// Unified with [`crate::view::ViewError`] to preserve a single canonical `(code, message)` error type.
+pub type DogfoodGateError = crate::view::ViewError;
 
 // ---------------------------------------------------------------------------
 // Bounded Safe Flat-Region Evaluator Delegation (`noble_ssa::flat_eval`)
@@ -260,6 +241,32 @@ fn dogfood_coded_err(
     DogfoodGateError::new(code, format!("{context} ({sub_code}): {sub_msg}"))
 }
 
+fn elapsed_ms(started: Instant) -> f64 {
+    (started.elapsed().as_micros() as f64) / 1000.0
+}
+
+fn bounded_len_u64(src: &[u8]) -> u64 {
+    u64::try_from(src.len()).unwrap_or(u64::MAX)
+}
+
+fn check_dogfood_control<T: fmt::Debug>(
+    result: Result<T, DogfoodGateError>,
+    label: &str,
+    expected_desc: Option<i64>,
+    predicate: impl FnOnce(&T) -> bool,
+    passed: &mut usize,
+    failures: &mut Vec<String>,
+) {
+    match result {
+        Ok(res) if predicate(&res) => *passed = passed.saturating_add(1),
+        Ok(res) => match expected_desc {
+            Some(rc) => failures.push(format!("{label} expected {rc}, got {res:?}")),
+            None => failures.push(format!("{label} failed: {res:?}")),
+        },
+        Err(e) => failures.push(format!("{label} error: {e}")),
+    }
+}
+
 fn check_dogfood_negative_control<T: fmt::Debug>(
     result: Result<T, DogfoodGateError>,
     label: &str,
@@ -268,11 +275,41 @@ fn check_dogfood_negative_control<T: fmt::Debug>(
     passed: &mut usize,
     failures: &mut Vec<String>,
 ) {
-    match result {
-        Ok(res) if predicate(&res) => *passed = passed.saturating_add(1),
-        Ok(res) => failures.push(format!("{label} expected {expected_rc}, got {res:?}")),
-        Err(e) => failures.push(format!("{label} error: {e}")),
-    }
+    check_dogfood_control(
+        result,
+        label,
+        Some(expected_rc),
+        predicate,
+        passed,
+        failures,
+    );
+}
+
+fn assert_gatekeeper_allow(
+    prog: &StoreWorldSsaProgram,
+    manifest: &AgentEvalManifest,
+    policy: &mut AgentEvalPolicy,
+    caller_flags: u64,
+    expected_rights: u64,
+    expected_accepted_nonce: Option<u64>,
+    expected_watermark: u64,
+    label: &str,
+    passed: &mut usize,
+    failures: &mut Vec<String>,
+) {
+    check_dogfood_control(
+        run_nssa_agent_eval_admit(prog, manifest, policy, caller_flags),
+        label,
+        None,
+        |dec| {
+            dec.allowed
+                && dec.effective_rights == expected_rights
+                && expected_accepted_nonce.is_none_or(|n| dec.accepted_nonce == n)
+                && dec.updated_last_seen_nonce == expected_watermark
+        },
+        passed,
+        failures,
+    );
 }
 
 fn assert_gatekeeper_denial(
@@ -319,30 +356,27 @@ fn load_and_parse_nssa_kernel(
             format!("kernel `{rel_path}` is not valid UTF-8: {e}"),
         )
     })?;
-    let prog = parse_store_world_ssa(&source).map_err(|e| {
-        dogfood_coded_err(
-            "E_DOGFOOD_KERNEL_PARSE",
-            &format!("failed parsing `{rel_path}`"),
-            &e.code,
-            &e.message,
-        )
-    })?;
+    let ctx = format!("failed parsing `{rel_path}`");
+    let prog = parse_store_world_ssa(&source)
+        .map_err(|e| dogfood_coded_err("E_DOGFOOD_KERNEL_PARSE", &ctx, &e.code, &e.message))?;
     Ok((source, prog))
 }
 
-fn verify_kernel_regalloc_text_bytes(
+fn verify_stage_regalloc_bytes(
     source: &str,
     rel_path: &str,
-) -> Result<(usize, String), DogfoodGateError> {
-    let art = compile_store_world_ssa_regalloc(source, None).map_err(|e| {
-        dogfood_coded_err(
-            "E_DOGFOOD_LOWER_FAIL",
-            &format!("regalloc compilation failed for `{rel_path}`"),
-            &e.code,
-            &e.message,
-        )
-    })?;
-    Ok((art.text_bytes.len(), art.text_blake3))
+    failures: &mut Vec<String>,
+) -> (usize, String) {
+    let ctx = format!("regalloc compilation failed for `{rel_path}`");
+    match compile_store_world_ssa_regalloc(source, None)
+        .map_err(|e| dogfood_coded_err("E_DOGFOOD_LOWER_FAIL", &ctx, &e.code, &e.message))
+    {
+        Ok(art) => (art.text_bytes.len(), art.text_blake3),
+        Err(e) => {
+            failures.push(e.to_string());
+            (0, String::new())
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -413,8 +447,7 @@ pub fn run_nssa_hygiene_scan(
     src: &[u8],
     mode: u64,
 ) -> Result<HygieneScanOutcome, DogfoodGateError> {
-    let len_u64 = u64::try_from(src.len()).unwrap_or(u64::MAX);
-    eval_hygiene_scan_kernel(prog, src, len_u64, mode)
+    eval_hygiene_scan_kernel(prog, src, bounded_len_u64(src), mode)
 }
 
 /// Scan an arbitrarily large UTF-8/byte source file by splitting on newline boundaries into
@@ -523,14 +556,12 @@ pub fn strip_lean_comments(source: &str) -> String {
             i = i.saturating_add(1);
             continue;
         }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
-            block_depth = 1;
-            out.push(b' ');
-            i = i.saturating_add(2);
-            continue;
-        }
-        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
-            in_line_comment = true;
+        if i + 1 < bytes.len() && matches!((b, bytes[i + 1]), (b'/', b'-') | (b'-', b'-')) {
+            if b == b'/' {
+                block_depth = 1;
+            } else {
+                in_line_comment = true;
+            }
             out.push(b' ');
             i = i.saturating_add(2);
             continue;
@@ -729,8 +760,7 @@ pub fn run_nssa_alpha_hash_prep(
     src: &[u8],
     flags: u64,
 ) -> Result<AlphaHashPrepOutcome, DogfoodGateError> {
-    let len_u64 = u64::try_from(src.len()).unwrap_or(u64::MAX);
-    eval_alpha_hash_prep_kernel(prog, src, len_u64, flags)
+    eval_alpha_hash_prep_kernel(prog, src, bounded_len_u64(src), flags)
 }
 
 /// Canonical alpha-normalized hash summary combining `noble_alpha_hash_prep.nssa` pre-normalization
@@ -1125,29 +1155,34 @@ pub fn run_spec_breaker_preflight(
 ) -> SpecBreakerPreflightReport {
     let started = Instant::now();
     let label = dossier_path.display().to_string();
+    match run_spec_breaker_preflight_inner(dossier_path, &label, repo_root, policy, started) {
+        Ok(report) => report,
+        Err((code, msg)) => failed_spec_breaker_report(label, code, msg, started),
+    }
+}
 
-    let raw_bytes = match read_regular_file_strict(
+fn run_spec_breaker_preflight_inner(
+    dossier_path: &Path,
+    label: &str,
+    repo_root: &Path,
+    policy: SpecBreakerPreflightPolicy,
+    started: Instant,
+) -> Result<SpecBreakerPreflightReport, (String, String)> {
+    let raw_bytes = read_regular_file_strict(
         dossier_path,
         MAX_DOSSIER_FILE_BYTES,
         "dossier",
         "E_DOGFOOD_IO",
         "E_DOGFOOD_SYMLINK_FORBIDDEN",
         DogfoodGateError::new,
-    ) {
-        Ok(b) => b,
-        Err(e) => return failed_spec_breaker_report(label, e.code, e.message, started),
-    };
-    let raw_str = match String::from_utf8(raw_bytes) {
-        Ok(s) => s,
-        Err(e) => {
-            return failed_spec_breaker_report(
-                label,
-                "E_SPEC_DOSSIER_UTF8",
-                format!("dossier is not valid UTF-8: {e}"),
-                started,
-            );
-        }
-    };
+    )
+    .map_err(|e| (e.code.to_string(), e.message))?;
+    let raw_str = String::from_utf8(raw_bytes).map_err(|e| {
+        (
+            "E_SPEC_DOSSIER_UTF8".to_string(),
+            format!("dossier is not valid UTF-8: {e}"),
+        )
+    })?;
 
     let SpecBreakerPreflightPolicy {
         allow_legacy_v1,
@@ -1162,47 +1197,26 @@ pub fn run_spec_breaker_preflight(
         approval_record: None,
     };
 
-    let verified = match verify_dossier_str(&raw_str, &verify_opts) {
-        Ok(v) => v,
-        Err(fail) => {
-            return failed_spec_breaker_report(label, fail.code, fail.diagnostic.message, started);
-        }
-    };
+    let verified = verify_dossier_str(&raw_str, &verify_opts)
+        .map_err(|fail| (fail.code, fail.diagnostic.message))?;
 
     if !verified.corpus_mutation_kill_rate_100() {
-        return failed_spec_breaker_report(
-            label,
-            E_SPEC_MUTANT_SURVIVED,
-            "dossier does not achieve 100% mutation kill rate",
-            started,
-        );
+        return Err((
+            E_SPEC_MUTANT_SURVIVED.to_string(),
+            "dossier does not achieve 100% mutation kill rate".to_string(),
+        ));
     }
 
-    let parsed_val: Value = match serde_json::from_str(&raw_str) {
-        Ok(v) => v,
-        Err(e) => {
-            return failed_spec_breaker_report(
-                label,
-                "E_SPEC_DOSSIER_JSON",
-                format!("failed parsing dossier JSON: {e}"),
-                started,
-            );
-        }
-    };
-
-    let audit = match audit_dossier_object(&parsed_val, &label) {
-        Ok(a) => a,
-        Err(msg) => {
-            return failed_spec_breaker_report(label, "E_SPEC_BREAKER_AUDIT", msg, started);
-        }
-    };
-
-    let redteam = match red_team_dossier_object(&parsed_val, &label) {
-        Ok(r) => r,
-        Err(msg) => {
-            return failed_spec_breaker_report(label, "E_SPEC_BREAKER_REDTEAM", msg, started);
-        }
-    };
+    let parsed_val: Value = serde_json::from_str(&raw_str).map_err(|e| {
+        (
+            "E_SPEC_DOSSIER_JSON".to_string(),
+            format!("failed parsing dossier JSON: {e}"),
+        )
+    })?;
+    let audit = audit_dossier_object(&parsed_val, label)
+        .map_err(|msg| ("E_SPEC_BREAKER_AUDIT".to_string(), msg))?;
+    let redteam = red_team_dossier_object(&parsed_val, label)
+        .map_err(|msg| ("E_SPEC_BREAKER_REDTEAM".to_string(), msg))?;
 
     let blocking_finding_ids: Vec<String> = audit
         .findings
@@ -1241,28 +1255,17 @@ pub fn run_spec_breaker_preflight(
                 blocking_finding_ids.join(", ")
             )),
         )
-    } else if let Some(max_score) = max_vulnerability_score {
-        if audit.vulnerability_score > max_score {
-            (
-                false,
-                Some("E_SPEC_BREAKER_SCORE_EXCEEDED".to_string()),
-                Some(format!(
-                    "dossier vulnerability_score {} exceeds ceiling {max_score}",
-                    audit.vulnerability_score
-                )),
-            )
-        } else if require_zero_redteam_exploits && redteam.surviving_exploits_count > 0 {
-            (
-                false,
-                Some(E_SPEC_REDTEAM_EXPLOIT_FOUND.to_string()),
-                Some(format!(
-                    "dossier has {} surviving red-team exploit(s)",
-                    redteam.surviving_exploits_count
-                )),
-            )
-        } else {
-            (true, None, None)
-        }
+    } else if let Some(max_score) =
+        max_vulnerability_score.filter(|&m| audit.vulnerability_score > m)
+    {
+        (
+            false,
+            Some("E_SPEC_BREAKER_SCORE_EXCEEDED".to_string()),
+            Some(format!(
+                "dossier vulnerability_score {} exceeds ceiling {max_score}",
+                audit.vulnerability_score
+            )),
+        )
     } else if require_zero_redteam_exploits && redteam.surviving_exploits_count > 0 {
         (
             false,
@@ -1276,12 +1279,12 @@ pub fn run_spec_breaker_preflight(
         (true, None, None)
     };
 
-    SpecBreakerPreflightReport {
+    Ok(SpecBreakerPreflightReport {
         schema: SPEC_BREAKER_GATE_SCHEMA_V1.to_string(),
         ok,
         trust_role: SPEC_BREAKER_PREFLIGHT_TRUST_ROLE.to_string(),
         execution_admitted: false,
-        dossier_path: label,
+        dossier_path: label.to_string(),
         error_code,
         error_message,
         spec_id: Some(verified.spec_id().as_str().to_string()),
@@ -1298,8 +1301,8 @@ pub fn run_spec_breaker_preflight(
         redteam_attack_classes_tested: redteam.attack_classes_tested,
         redteam_attack_classes_refuted: redteam.attack_classes_refuted,
         redteam_surviving_exploits_count: redteam.surviving_exploits_count,
-        elapsed_ms: (started.elapsed().as_micros() as f64) / 1000.0,
-    }
+        elapsed_ms: elapsed_ms(started),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1404,32 +1407,25 @@ fn run_hygiene_stage(repo_root: &Path) -> HygieneStageSummary {
     let mut total_bytes_scanned = 0usize;
     let mut negative_controls_passed = 0usize;
 
-    let (source, prog) = match load_and_parse_nssa_kernel(repo_root, HYGIENE_SCAN_KERNEL_REL) {
-        Ok(pair) => pair,
-        Err(e) => {
-            return HygieneStageSummary {
-                ok: false,
-                kernel_path: HYGIENE_SCAN_KERNEL_REL.to_string(),
-                canonical_ssa_blake3: String::new(),
-                regalloc_text_bytes: 0,
-                regalloc_text_blake3: String::new(),
-                scanned_files: 0,
-                total_bytes_scanned: 0,
-                negative_controls_passed: 0,
-                failures: vec![e.to_string()],
-                elapsed_ms: (t0.elapsed().as_micros() as f64) / 1000.0,
-            };
-        }
+    let Ok((source, prog)) = load_and_parse_nssa_kernel(repo_root, HYGIENE_SCAN_KERNEL_REL)
+        .inspect_err(|e| failures.push(e.to_string()))
+    else {
+        return HygieneStageSummary {
+            ok: false,
+            kernel_path: HYGIENE_SCAN_KERNEL_REL.to_string(),
+            canonical_ssa_blake3: String::new(),
+            regalloc_text_bytes: 0,
+            regalloc_text_blake3: String::new(),
+            scanned_files: 0,
+            total_bytes_scanned: 0,
+            negative_controls_passed: 0,
+            failures,
+            elapsed_ms: elapsed_ms(t0),
+        };
     };
 
     let (regalloc_text_bytes, regalloc_text_blake3) =
-        match verify_kernel_regalloc_text_bytes(&source, HYGIENE_SCAN_KERNEL_REL) {
-            Ok(v) => v,
-            Err(e) => {
-                failures.push(e.to_string());
-                (0, String::new())
-            }
-        };
+        verify_stage_regalloc_bytes(&source, HYGIENE_SCAN_KERNEL_REL, &mut failures);
 
     // Scan ALL workspace TCB Rust sources + canonical Lean foundations live using
     // `noble_hygiene_scan.nssa` (mode 1, chunked at <= 65,536 B on newline boundaries).
@@ -1611,34 +1607,27 @@ fn run_alpha_hash_stage(repo_root: &Path) -> AlphaHashStageSummary {
     let mut alpha_equiv_ok = false;
     let mut negative_controls_passed = 0usize;
 
-    let (source, prog) = match load_and_parse_nssa_kernel(repo_root, ALPHA_HASH_PREP_KERNEL_REL) {
-        Ok(pair) => pair,
-        Err(e) => {
-            return AlphaHashStageSummary {
-                ok: false,
-                kernel_path: ALPHA_HASH_PREP_KERNEL_REL.to_string(),
-                canonical_ssa_blake3: String::new(),
-                regalloc_text_bytes: 0,
-                regalloc_text_blake3: String::new(),
-                kernels_checked: 0,
-                parity_100_percent: false,
-                idempotence_verified: false,
-                alpha_equivalence_verified: false,
-                negative_controls_passed: 0,
-                failures: vec![e.to_string()],
-                elapsed_ms: (t0.elapsed().as_micros() as f64) / 1000.0,
-            };
-        }
+    let Ok((source, prog)) = load_and_parse_nssa_kernel(repo_root, ALPHA_HASH_PREP_KERNEL_REL)
+        .inspect_err(|e| failures.push(e.to_string()))
+    else {
+        return AlphaHashStageSummary {
+            ok: false,
+            kernel_path: ALPHA_HASH_PREP_KERNEL_REL.to_string(),
+            canonical_ssa_blake3: String::new(),
+            regalloc_text_bytes: 0,
+            regalloc_text_blake3: String::new(),
+            kernels_checked: 0,
+            parity_100_percent: false,
+            idempotence_verified: false,
+            alpha_equivalence_verified: false,
+            negative_controls_passed: 0,
+            failures,
+            elapsed_ms: elapsed_ms(t0),
+        };
     };
 
     let (regalloc_text_bytes, regalloc_text_blake3) =
-        match verify_kernel_regalloc_text_bytes(&source, ALPHA_HASH_PREP_KERNEL_REL) {
-            Ok(v) => v,
-            Err(e) => {
-                failures.push(e.to_string());
-                (0, String::new())
-            }
-        };
+        verify_stage_regalloc_bytes(&source, ALPHA_HASH_PREP_KERNEL_REL, &mut failures);
 
     let mut alpha_targets: BTreeSet<String> = DOGFOOD_ALPHA_HASH_TARGETS
         .iter()
@@ -1778,31 +1767,24 @@ fn run_gatekeeper_stage(repo_root: &Path) -> GatekeeperStageSummary {
     let mut positive_controls_passed = 0usize;
     let mut adversarial_denials_passed = 0usize;
 
-    let (source, prog) = match load_and_parse_nssa_kernel(repo_root, AGENT_EVAL_ADMIT_KERNEL_REL) {
-        Ok(pair) => pair,
-        Err(e) => {
-            return GatekeeperStageSummary {
-                ok: false,
-                kernel_path: AGENT_EVAL_ADMIT_KERNEL_REL.to_string(),
-                canonical_ssa_blake3: String::new(),
-                regalloc_text_bytes: 0,
-                regalloc_text_blake3: String::new(),
-                positive_controls_passed: 0,
-                adversarial_denials_passed: 0,
-                failures: vec![e.to_string()],
-                elapsed_ms: (t0.elapsed().as_micros() as f64) / 1000.0,
-            };
-        }
+    let Ok((source, prog)) = load_and_parse_nssa_kernel(repo_root, AGENT_EVAL_ADMIT_KERNEL_REL)
+        .inspect_err(|e| failures.push(e.to_string()))
+    else {
+        return GatekeeperStageSummary {
+            ok: false,
+            kernel_path: AGENT_EVAL_ADMIT_KERNEL_REL.to_string(),
+            canonical_ssa_blake3: String::new(),
+            regalloc_text_bytes: 0,
+            regalloc_text_blake3: String::new(),
+            positive_controls_passed: 0,
+            adversarial_denials_passed: 0,
+            failures,
+            elapsed_ms: elapsed_ms(t0),
+        };
     };
 
     let (regalloc_text_bytes, regalloc_text_blake3) =
-        match verify_kernel_regalloc_text_bytes(&source, AGENT_EVAL_ADMIT_KERNEL_REL) {
-            Ok(v) => v,
-            Err(e) => {
-                failures.push(e.to_string());
-                (0, String::new())
-            }
-        };
+        verify_stage_regalloc_bytes(&source, AGENT_EVAL_ADMIT_KERNEL_REL, &mut failures);
 
     let expected_hash = *blake3::hash(b"noble-rsi-candidate-artifact-v1").as_bytes();
     let base_policy = AgentEvalPolicy {
@@ -1829,37 +1811,33 @@ fn run_gatekeeper_stage(repo_root: &Path) -> GatekeeperStageSummary {
 
     // Positive control 1: DRY_RUN allows without advancing watermark.
     let mut pol_dry = base_policy.clone();
-    match run_nssa_agent_eval_admit(
+    assert_gatekeeper_allow(
         &prog,
         &valid_manifest,
         &mut pol_dry,
         AGENT_EVAL_FLAG_DRY_RUN,
-    ) {
-        Ok(dec)
-            if dec.allowed
-                && dec.effective_rights == 0b0000_0101
-                && dec.accepted_nonce == 11
-                && dec.updated_last_seen_nonce == 10 =>
-        {
-            positive_controls_passed = positive_controls_passed.saturating_add(1);
-        }
-        Ok(dec) => failures.push(format!("dry-run allow control failed: {dec:?}")),
-        Err(e) => failures.push(format!("dry-run allow control error: {e}")),
-    }
+        0b0000_0101,
+        Some(11),
+        10,
+        "dry-run allow control",
+        &mut positive_controls_passed,
+        &mut failures,
+    );
 
     // Positive control 2: Live ADMIT_ALLOW advances nonce watermark to 11.
     let mut pol_live = base_policy.clone();
-    match run_nssa_agent_eval_admit(&prog, &valid_manifest, &mut pol_live, 0) {
-        Ok(dec)
-            if dec.allowed
-                && dec.effective_rights == 0b0000_0101
-                && dec.updated_last_seen_nonce == 11 =>
-        {
-            positive_controls_passed = positive_controls_passed.saturating_add(1);
-        }
-        Ok(dec) => failures.push(format!("live allow control failed: {dec:?}")),
-        Err(e) => failures.push(format!("live allow control error: {e}")),
-    }
+    assert_gatekeeper_allow(
+        &prog,
+        &valid_manifest,
+        &mut pol_live,
+        0,
+        0b0000_0101,
+        None,
+        11,
+        "live allow control",
+        &mut positive_controls_passed,
+        &mut failures,
+    );
 
     // Negative control 1: Replay of exact same manifest (nonce 11 <= last_seen 11) -> -12.
     assert_gatekeeper_denial(

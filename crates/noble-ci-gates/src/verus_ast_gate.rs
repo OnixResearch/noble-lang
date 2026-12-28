@@ -299,23 +299,21 @@ fn canonicalize_str_tokens(src: &str) -> Result<Vec<CanonToken>, String> {
     Ok(canonicalize_token_stream(ts))
 }
 
+fn hash_tagged_str(hasher: &mut blake3::Hasher, tag: &[u8], s: &str) {
+    if !tag.is_empty() {
+        hasher.update(tag);
+    }
+    hasher.update(&u64::try_from(s.len()).unwrap_or(u64::MAX).to_le_bytes());
+    hasher.update(s.as_bytes());
+}
+
 fn hash_canon_tokens(hasher: &mut blake3::Hasher, tokens: &[CanonToken]) {
     let count_u64 = u64::try_from(tokens.len()).unwrap_or(u64::MAX);
     hasher.update(&count_u64.to_le_bytes());
     for tok in tokens {
         match tok {
-            CanonToken::Ident(s) => {
-                hasher.update(b"I");
-                let len = u64::try_from(s.len()).unwrap_or(u64::MAX);
-                hasher.update(&len.to_le_bytes());
-                hasher.update(s.as_bytes());
-            }
-            CanonToken::Literal(s) => {
-                hasher.update(b"L");
-                let len = u64::try_from(s.len()).unwrap_or(u64::MAX);
-                hasher.update(&len.to_le_bytes());
-                hasher.update(s.as_bytes());
-            }
+            CanonToken::Ident(s) => hash_tagged_str(hasher, b"I", s),
+            CanonToken::Literal(s) => hash_tagged_str(hasher, b"L", s),
             CanonToken::Punct(c) => {
                 hasher.update(b"P");
                 let mut buf = [0u8; 4];
@@ -337,10 +335,33 @@ fn hash_canon_tokens(hasher: &mut blake3::Hasher, tokens: &[CanonToken]) {
     }
 }
 
-fn hash_length_prefixed_str(hasher: &mut blake3::Hasher, s: &str) {
-    let len = u64::try_from(s.len()).unwrap_or(u64::MAX);
-    hasher.update(&len.to_le_bytes());
-    hasher.update(s.as_bytes());
+fn push_forbidden_finding(
+    findings: &mut Vec<ForbiddenTokenFinding>,
+    file: &str,
+    line: usize,
+    column: usize,
+    kind: ForbiddenTokenKind,
+    detail: &str,
+) {
+    findings.push(ForbiddenTokenFinding {
+        file: file.to_string(),
+        line,
+        column,
+        kind,
+        detail: detail.to_string(),
+    });
+}
+
+fn attr_bracket_group(tts: &[TokenTree], hash_idx: usize) -> Option<(usize, &proc_macro2::Group)> {
+    let bracket_idx = if hash_idx + 1 < tts.len() && is_punct_char(&tts[hash_idx + 1], '!') {
+        hash_idx + 2
+    } else {
+        hash_idx + 1
+    };
+    match tts.get(bracket_idx) {
+        Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Bracket => Some((bracket_idx, g)),
+        _ => None,
+    }
 }
 
 fn span_line_col(span: Span) -> (usize, usize) {
@@ -426,13 +447,7 @@ fn scan_tokens_for_forbidden(
                     )),
                     _ => None,
                 } {
-                    findings.push(ForbiddenTokenFinding {
-                        file: file.to_string(),
-                        line,
-                        column,
-                        kind,
-                        detail: detail.to_string(),
-                    });
+                    push_forbidden_finding(findings, file, line, column, kind, detail);
                 } else {
                     match name.as_str() {
                         "verifier" => {
@@ -453,13 +468,9 @@ fn scan_tokens_for_forbidden(
                                         )),
                                         _ => None,
                                     } {
-                                        findings.push(ForbiddenTokenFinding {
-                                            file: file.to_string(),
-                                            line,
-                                            column,
-                                            kind,
-                                            detail: detail.to_string(),
-                                        });
+                                        push_forbidden_finding(
+                                            findings, file, line, column, kind, detail,
+                                        );
                                         i += 4;
                                         continue;
                                     }
@@ -483,13 +494,7 @@ fn scan_tokens_for_forbidden(
                                     "forbidden Verus `axiom` verification-escape identifier",
                                 )
                             };
-                            findings.push(ForbiddenTokenFinding {
-                                file: file.to_string(),
-                                line,
-                                column,
-                                kind,
-                                detail: detail.to_string(),
-                            });
+                            push_forbidden_finding(findings, file, line, column, kind, detail);
                         }
                         _ => {}
                     }
@@ -498,17 +503,8 @@ fn scan_tokens_for_forbidden(
             TokenTree::Punct(p) if p.as_char() == '#' => {
                 // Detect outer `#[...]` or inner `#![...]` attributes for `allow(...)`,
                 // `expect(...)`, and `cfg_attr(..., allow(...)|expect(...))`.
-                let bracket_idx = if i + 1 < len && is_punct_char(&tts[i + 1], '!') {
-                    i + 2
-                } else {
-                    i + 1
-                };
-                if bracket_idx < len {
-                    if let TokenTree::Group(g) = &tts[bracket_idx] {
-                        if g.delimiter() == Delimiter::Bracket {
-                            scan_attribute_for_allow_or_expect(file, g.stream(), findings);
-                        }
-                    }
+                if let Some((_bracket_idx, g)) = attr_bracket_group(&tts, i) {
+                    scan_attribute_for_allow_or_expect(file, g.stream(), findings);
                 }
             }
             TokenTree::Group(g) => {
@@ -547,13 +543,7 @@ fn scan_attribute_for_allow_or_expect(
             )),
             _ => None,
         } {
-            findings.push(ForbiddenTokenFinding {
-                file: file.to_string(),
-                line,
-                column,
-                kind,
-                detail: detail.to_string(),
-            });
+            push_forbidden_finding(findings, file, line, column, kind, detail);
             return;
         }
         if name == "cfg_attr" {
@@ -840,20 +830,29 @@ fn raw_attr_strings_have_cfg_test(attrs: &[String]) -> bool {
     false
 }
 
-fn is_exact_cfg_verus_keep_ghost(attrs: &[Attribute]) -> bool {
-    for attr in attrs {
-        if !attr.path().is_ident("cfg") {
-            continue;
-        }
-        if let Meta::List(list) = &attr.meta {
-            if let Ok(Meta::Path(p)) = syn::parse2::<Meta>(list.tokens.clone()) {
-                if p.is_ident("verus_keep_ghost") {
-                    return true;
-                }
-            }
-        }
+fn is_cfg_verus_keep_ghost_attr(attr: &Attribute) -> bool {
+    if !attr.path().is_ident("cfg") {
+        return false;
     }
-    false
+    let Meta::List(list) = &attr.meta else {
+        return false;
+    };
+    matches!(
+        syn::parse2::<Meta>(list.tokens.clone()),
+        Ok(Meta::Path(p)) if p.is_ident("verus_keep_ghost")
+    )
+}
+
+fn is_exact_cfg_verus_keep_ghost(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(is_cfg_verus_keep_ghost_attr)
+}
+
+fn as_external_pub_mod(item: &Item) -> Option<&syn::ItemMod> {
+    let Item::Mod(item_mod) = item else {
+        return None;
+    };
+    (item_mod.content.is_none() && matches!(item_mod.vis, Visibility::Public(_)))
+        .then_some(item_mod)
 }
 
 fn is_exact_cfg_not_verus_keep_ghost(attr: &Attribute) -> bool {
@@ -876,12 +875,9 @@ fn is_exact_cfg_not_verus_keep_ghost(attr: &Attribute) -> bool {
 }
 
 fn is_allowed_elf_core_path_mod(item: &Item) -> bool {
-    let Item::Mod(item_mod) = item else {
+    let Some(item_mod) = as_external_pub_mod(item) else {
         return false;
     };
-    if item_mod.content.is_some() || !matches!(item_mod.vis, Visibility::Public(_)) {
-        return false;
-    }
     let expected_file = format!("../../noble-pcc-elf-core/src/{}.rs", item_mod.ident);
     let expected_dir = format!("../../noble-pcc-elf-core/src/{}/mod.rs", item_mod.ident);
     let mut saw_cfg_ghost = false;
@@ -891,13 +887,9 @@ fn is_allowed_elf_core_path_mod(item: &Item) -> bool {
             continue;
         }
         if attr.path().is_ident("cfg") {
-            if let Meta::List(list) = &attr.meta {
-                if let Ok(Meta::Path(p)) = syn::parse2::<Meta>(list.tokens.clone()) {
-                    if p.is_ident("verus_keep_ghost") {
-                        saw_cfg_ghost = true;
-                        continue;
-                    }
-                }
+            if is_cfg_verus_keep_ghost_attr(attr) {
+                saw_cfg_ghost = true;
+                continue;
             }
             return false;
         }
@@ -924,12 +916,9 @@ fn is_allowed_elf_core_path_mod(item: &Item) -> bool {
 /// inside `crates/noble-pcc-elf-core/src/` (no `#[cfg]` permitted — Verus and `rustc`
 /// unconditionally resolve the exact same audited file).
 fn is_allowed_elf_child_path_mod(file: &str, item: &Item) -> bool {
-    let Item::Mod(item_mod) = item else {
+    let Some(item_mod) = as_external_pub_mod(item) else {
         return false;
     };
-    if item_mod.content.is_some() || !matches!(item_mod.vis, Visibility::Public(_)) {
-        return false;
-    }
     let allowed: &[(&str, &str, &str)] = &[
         (
             "crates/noble-pcc-elf-core/src/elf64_loader.rs",
@@ -1106,77 +1095,64 @@ fn scan_macro_tokens_for_cfg_and_path(
     while i < len {
         match &tts[i] {
             TokenTree::Punct(p) if p.as_char() == '#' => {
-                let bracket_idx = if i + 1 < len && is_punct_char(&tts[i + 1], '!') {
-                    i + 2
-                } else {
-                    i + 1
-                };
-                if bracket_idx < len {
-                    if let TokenTree::Group(g) = &tts[bracket_idx] {
-                        if g.delimiter() == Delimiter::Bracket {
-                            let inner: Vec<TokenTree> = g.stream().into_iter().collect();
-                            if !inner.is_empty() && !is_ident_named(&inner[0], "doc") {
-                                if let Some(sp) = attr_tokens_contain_path_redirection(g.stream()) {
-                                    let (line, column) = span_line_col(sp);
-                                    forbidden_findings.push(ForbiddenTokenFinding {
+                if let Some((bracket_idx, g)) = attr_bracket_group(&tts, i) {
+                    let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                    if !inner.is_empty() && !is_ident_named(&inner[0], "doc") {
+                        if let Some(sp) = attr_tokens_contain_path_redirection(g.stream()) {
+                            let (line, column) = span_line_col(sp);
+                            push_forbidden_finding(
+                                forbidden_findings,
+                                file,
+                                line,
+                                column,
+                                ForbiddenTokenKind::PathRedirection,
+                                "forbidden `#[path = ...]` redirection inside macro",
+                            );
+                        }
+                        if is_ident_named(&inner[0], "cfg") {
+                            if let Some(TokenTree::Group(pred_g)) = inner.get(1) {
+                                if pred_g.delimiter() == Delimiter::Parenthesis {
+                                    record_cfg_bypass_if_any(
+                                        file,
+                                        pred_g.stream(),
+                                        "forbidden Verus-bypassing `#[cfg(...)]` predicate inside macro outside `#[cfg(test)]`",
+                                        cfg_findings,
+                                    );
+                                }
+                            }
+                        } else if is_ident_named(&inner[0], "cfg_attr") {
+                            let attr_span = inner[0].span();
+                            match inner.get(1) {
+                                Some(TokenTree::Group(args_g))
+                                    if args_g.delimiter() == Delimiter::Parenthesis =>
+                                {
+                                    if let Err((sp, detail)) =
+                                        validate_cfg_attr_args(false, args_g.stream(), attr_span)
+                                    {
+                                        let (line, column) = span_line_col(sp);
+                                        cfg_findings.push(CfgBypassFinding {
+                                            file: file.to_string(),
+                                            line,
+                                            column,
+                                            detail,
+                                        });
+                                    }
+                                }
+                                _ => {
+                                    let (line, column) = span_line_col(attr_span);
+                                    cfg_findings.push(CfgBypassFinding {
                                         file: file.to_string(),
                                         line,
                                         column,
-                                        kind: ForbiddenTokenKind::PathRedirection,
-                                        detail:
-                                            "forbidden `#[path = ...]` redirection inside macro"
-                                                .to_string(),
+                                        detail: "forbidden malformed `#[cfg_attr]` inside macro"
+                                            .to_string(),
                                     });
                                 }
-                                if is_ident_named(&inner[0], "cfg") {
-                                    if let Some(TokenTree::Group(pred_g)) = inner.get(1) {
-                                        if pred_g.delimiter() == Delimiter::Parenthesis {
-                                            record_cfg_bypass_if_any(
-                                                file,
-                                                pred_g.stream(),
-                                                "forbidden Verus-bypassing `#[cfg(...)]` predicate inside macro outside `#[cfg(test)]`",
-                                                cfg_findings,
-                                            );
-                                        }
-                                    }
-                                } else if is_ident_named(&inner[0], "cfg_attr") {
-                                    let attr_span = inner[0].span();
-                                    match inner.get(1) {
-                                        Some(TokenTree::Group(args_g))
-                                            if args_g.delimiter() == Delimiter::Parenthesis =>
-                                        {
-                                            if let Err((sp, detail)) = validate_cfg_attr_args(
-                                                false,
-                                                args_g.stream(),
-                                                attr_span,
-                                            ) {
-                                                let (line, column) = span_line_col(sp);
-                                                cfg_findings.push(CfgBypassFinding {
-                                                    file: file.to_string(),
-                                                    line,
-                                                    column,
-                                                    detail,
-                                                });
-                                            }
-                                        }
-                                        _ => {
-                                            let (line, column) = span_line_col(attr_span);
-                                            cfg_findings.push(CfgBypassFinding {
-                                                file: file.to_string(),
-                                                line,
-                                                column,
-                                                detail:
-                                                    "forbidden malformed `#[cfg_attr]` inside macro"
-                                                        .to_string(),
-                                            });
-                                        }
-                                    }
-                                }
                             }
-                            i = bracket_idx + 1;
-                            continue;
                         }
                     }
+                    i = bracket_idx + 1;
+                    continue;
                 }
             }
             TokenTree::Ident(id) if ident_base_name(id) == "cfg" => {
@@ -1666,28 +1642,31 @@ fn check_module_parity(
                 ),
             ),
         }
-        if !core_reexported_elf_mods.contains(m) {
-            push_parity(
-                &mut parity_findings,
-                m,
-                format!(
-                    "E_VERUS_MODULE_PARITY: noble-pcc-elf-core module `{m}` missing from `#[cfg(not(verus_keep_ghost))] pub use noble_pcc_elf_core::{{...}};` in noble-pcc-core/src/lib.rs"
-                ),
-            );
-        }
+        let mut check_member = |present: bool, detail: String| {
+            if !present {
+                push_parity(&mut parity_findings, m, detail);
+            }
+        };
+        check_member(
+            core_reexported_elf_mods.contains(m),
+            format!(
+                "E_VERUS_MODULE_PARITY: noble-pcc-elf-core module `{m}` missing from `#[cfg(not(verus_keep_ghost))] pub use noble_pcc_elf_core::{{...}};` in noble-pcc-core/src/lib.rs"
+            ),
+        );
     }
 
     // 4. Reject stale wired modules in noble-pcc-core not present in noble-pcc-elf-core
-    for m in core_wired_elf_mods.keys() {
-        if !elf_core_modules.contains(m) {
-            push_parity(
-                &mut parity_findings,
-                m,
-                format!(
-                    "E_VERUS_MODULE_PARITY: noble-pcc-core/src/lib.rs wires `{m}` which is not declared `pub mod {m};` in noble-pcc-elf-core/src/lib.rs"
-                ),
-            );
-        }
+    for m in core_wired_elf_mods
+        .keys()
+        .filter(|m| !elf_core_modules.contains(*m))
+    {
+        push_parity(
+            &mut parity_findings,
+            m,
+            format!(
+                "E_VERUS_MODULE_PARITY: noble-pcc-core/src/lib.rs wires `{m}` which is not declared `pub mod {m};` in noble-pcc-elf-core/src/lib.rs"
+            ),
+        );
     }
 
     // 4b. Recursively discover nested external `pub mod <child>;` submodules (e.g.
@@ -1852,38 +1831,49 @@ fn non_doc_attr_strings(attrs: &[Attribute]) -> Vec<String> {
     out
 }
 
+fn hash_canon_str_list(hasher: &mut blake3::Hasher, items: &[String]) -> Result<(), String> {
+    let count_u64 = u64::try_from(items.len()).unwrap_or(u64::MAX);
+    hasher.update(&count_u64.to_le_bytes());
+    for item in items {
+        let canon = canonicalize_str_tokens(item)?;
+        hash_canon_tokens(hasher, &canon);
+    }
+    Ok(())
+}
+
+fn hash_tagged_item_prefix(
+    domain_tag: &[u8],
+    qualified_name: &str,
+    attributes: &[String],
+    item_tokens: &str,
+) -> Result<blake3::Hasher, String> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(domain_tag);
+    hash_tagged_str(&mut hasher, b"", qualified_name);
+    hash_canon_str_list(&mut hasher, attributes)?;
+    let item_canon = canonicalize_str_tokens(item_tokens)?;
+    hash_canon_tokens(&mut hasher, &item_canon);
+    Ok(hasher)
+}
+
 fn compute_fn_blake3(
     qualified_name: &str,
     attributes: &[String],
     signature_tokens: &str,
     inline_clauses: &BTreeMap<String, Vec<String>>,
 ) -> Result<String, String> {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"noble-verus-ast-fn/v1\0");
-    hash_length_prefixed_str(&mut hasher, qualified_name);
-
-    let attr_count = u64::try_from(attributes.len()).unwrap_or(u64::MAX);
-    hasher.update(&attr_count.to_le_bytes());
-    for attr in attributes {
-        let canon = canonicalize_str_tokens(attr)?;
-        hash_canon_tokens(&mut hasher, &canon);
-    }
-
-    let sig_canon = canonicalize_str_tokens(signature_tokens)?;
-    hash_canon_tokens(&mut hasher, &sig_canon);
-
+    let mut hasher = hash_tagged_item_prefix(
+        b"noble-verus-ast-fn/v1\0",
+        qualified_name,
+        attributes,
+        signature_tokens,
+    )?;
     for clause_kw in CLAUSE_KEYWORDS {
-        hash_length_prefixed_str(&mut hasher, clause_kw);
-        let vals = inline_clauses.get(*clause_kw);
-        let count = vals.map_or(0usize, Vec::len);
-        let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
-        hasher.update(&count_u64.to_le_bytes());
-        if let Some(entries) = vals {
-            for entry in entries {
-                let canon = canonicalize_str_tokens(entry)?;
-                hash_canon_tokens(&mut hasher, &canon);
-            }
-        }
+        hash_tagged_str(&mut hasher, b"", clause_kw);
+        let entries = inline_clauses
+            .get(*clause_kw)
+            .map_or(&[][..], Vec::as_slice);
+        hash_canon_str_list(&mut hasher, entries)?;
     }
     Ok(hasher.finalize().to_hex().to_string())
 }
@@ -1894,19 +1884,7 @@ fn compute_tagged_item_blake3(
     attributes: &[String],
     item_tokens: &str,
 ) -> Result<String, String> {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(domain_tag);
-    hash_length_prefixed_str(&mut hasher, qualified_name);
-
-    let attr_count = u64::try_from(attributes.len()).unwrap_or(u64::MAX);
-    hasher.update(&attr_count.to_le_bytes());
-    for attr in attributes {
-        let canon = canonicalize_str_tokens(attr)?;
-        hash_canon_tokens(&mut hasher, &canon);
-    }
-
-    let item_canon = canonicalize_str_tokens(item_tokens)?;
-    hash_canon_tokens(&mut hasher, &item_canon);
+    let hasher = hash_tagged_item_prefix(domain_tag, qualified_name, attributes, item_tokens)?;
     Ok(hasher.finalize().to_hex().to_string())
 }
 
@@ -2732,24 +2710,30 @@ pub fn extract_module_inventory(
 // Cross-Check Against `scripts/verus-reviewed-properties.json`
 // ============================================================================
 
-fn compare_attr_lists(pinned: &[String], observed: &[String]) -> Result<Option<String>, String> {
+fn compare_token_lists(
+    pinned: &[String],
+    observed: &[String],
+    count_err: impl FnOnce(usize, usize) -> String,
+    item_err: impl FnOnce(usize, &str, &str) -> String,
+) -> Result<Option<String>, String> {
     if pinned.len() != observed.len() {
-        return Ok(Some(format!(
-            "attribute count mismatch: pinned {} vs observed {}",
-            pinned.len(),
-            observed.len()
-        )));
+        return Ok(Some(count_err(pinned.len(), observed.len())));
     }
     for (idx, (p, o)) in pinned.iter().zip(observed.iter()).enumerate() {
-        let p_toks = canonicalize_str_tokens(p)?;
-        let o_toks = canonicalize_str_tokens(o)?;
-        if p_toks != o_toks {
-            return Ok(Some(format!(
-                "attribute[{idx}] token drift: pinned `{p}` vs observed `{o}`"
-            )));
+        if canonicalize_str_tokens(p)? != canonicalize_str_tokens(o)? {
+            return Ok(Some(item_err(idx, p, o)));
         }
     }
     Ok(None)
+}
+
+fn compare_attr_lists(pinned: &[String], observed: &[String]) -> Result<Option<String>, String> {
+    compare_token_lists(
+        pinned,
+        observed,
+        |pl, ol| format!("attribute count mismatch: pinned {pl} vs observed {ol}"),
+        |idx, p, o| format!("attribute[{idx}] token drift: pinned `{p}` vs observed `{o}`"),
+    )
 }
 
 fn compare_clause_lists(
@@ -2757,21 +2741,25 @@ fn compare_clause_lists(
     pinned: &[String],
     observed: &[String],
 ) -> Result<Option<String>, String> {
-    if pinned.len() != observed.len() {
-        return Ok(Some(format!(
-            "`{clause_name}` clause count mismatch: pinned {} vs observed {}",
-            pinned.len(),
-            observed.len()
-        )));
-    }
-    for (idx, (p, o)) in pinned.iter().zip(observed.iter()).enumerate() {
-        let p_toks = canonicalize_str_tokens(p)?;
-        let o_toks = canonicalize_str_tokens(o)?;
-        if p_toks != o_toks {
-            return Ok(Some(format!("`{clause_name}`[{idx}] token drift")));
-        }
-    }
-    Ok(None)
+    compare_token_lists(
+        pinned,
+        observed,
+        |pl, ol| format!("`{clause_name}` clause count mismatch: pinned {pl} vs observed {ol}"),
+        |idx, _, _| format!("`{clause_name}`[{idx}] token drift"),
+    )
+}
+
+fn push_drift(
+    findings: &mut Vec<RosterDriftFinding>,
+    kind: RosterDriftKind,
+    item: &str,
+    detail: String,
+) {
+    findings.push(RosterDriftFinding {
+        kind,
+        item: item.to_string(),
+        detail,
+    });
 }
 
 fn strip_ascii_ws(s: &str) -> String {
@@ -2891,14 +2879,13 @@ fn cross_check_pins(
         code: &str,
         label: &str,
     ) {
-        for key in pin_keys {
-            if !has_key(key) {
-                findings.push(RosterDriftFinding {
-                    kind,
-                    item: key.clone(),
-                    detail: format!("{code}: pinned `{label}` `{key}` not found in AST inventory"),
-                });
-            }
+        for key in pin_keys.filter(|k| !has_key(k)) {
+            push_drift(
+                findings,
+                kind,
+                key,
+                format!("{code}: pinned `{label}` `{key}` not found in AST inventory"),
+            );
         }
     }
 
@@ -2926,24 +2913,25 @@ fn cross_check_pins(
         )?;
         match canonicalize_str_tokens(&pinned.definition) {
             Ok(p_def) => {
-                let o_def = canonicalize_str_tokens(&obs.definition_tokens)?;
-                if p_def != o_def {
-                    findings.push(RosterDriftFinding {
-                        kind: RosterDriftKind::TokenStreamDrift,
-                        item: key.clone(),
-                        detail: "spec fn definition token drift".to_string(),
-                    });
+                if p_def != canonicalize_str_tokens(&obs.definition_tokens)? {
+                    push_drift(
+                        &mut findings,
+                        RosterDriftKind::TokenStreamDrift,
+                        key,
+                        "spec fn definition token drift".to_string(),
+                    );
                 }
             }
             Err(e) => {
                 let pinned_compact = strip_ascii_ws(&pinned.definition);
                 let obs_compact = strip_ascii_ws(&obs.definition_tokens);
                 if !obs_compact.starts_with(&pinned_compact) || strict_pin_tokens {
-                    findings.push(RosterDriftFinding {
-                        kind: RosterDriftKind::TokenStreamDrift,
-                        item: key.clone(),
-                        detail: format!("legacy pin unparseable (Python truncation bug): {e}"),
-                    });
+                    push_drift(
+                        &mut findings,
+                        RosterDriftKind::TokenStreamDrift,
+                        key,
+                        format!("legacy pin unparseable (Python truncation bug): {e}"),
+                    );
                 } else {
                     legacy_truncated.push(key.clone());
                 }
@@ -2981,17 +2969,18 @@ fn cross_check_pins(
             &obs.attributes,
             &mut findings,
         )?;
-        let p_decl = canonicalize_str_tokens(&pinned.declaration)?;
-        let o_decl = canonicalize_str_tokens(&obs.declaration_tokens)?;
-        if p_decl != o_decl {
-            findings.push(RosterDriftFinding {
-                kind: RosterDriftKind::TokenStreamDrift,
-                item: key.clone(),
-                detail: format!(
+        if canonicalize_str_tokens(&pinned.declaration)?
+            != canonicalize_str_tokens(&obs.declaration_tokens)?
+        {
+            push_drift(
+                &mut findings,
+                RosterDriftKind::TokenStreamDrift,
+                key,
+                format!(
                     "pub const declaration token drift: pinned `{}` vs observed `{}`",
                     pinned.declaration, obs.declaration_tokens
                 ),
-            });
+            );
         }
     }
     check_stale(
@@ -3143,14 +3132,13 @@ fn check_pin_map<'a>(
             Some(_) => {}
         }
     }
-    for k in expected.keys() {
-        if !seen.contains(k.as_str()) {
-            findings.push(RosterDriftFinding {
-                kind: stale_kind,
-                item: k.clone(),
-                detail: format!("stale AST pin for missing {noun} `{k}`"),
-            });
-        }
+    for k in expected.keys().filter(|k| !seen.contains(k.as_str())) {
+        push_drift(
+            findings,
+            stale_kind,
+            k,
+            format!("stale AST pin for missing {noun} `{k}`"),
+        );
     }
 }
 
@@ -3158,8 +3146,16 @@ fn check_pin_map<'a>(
 // Full Repository Audit Orchestrator & CLI
 // ============================================================================
 
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    crate::collect_files_with_ext(dir, "rs", false, out)
+fn hash_corpus_section<'a>(
+    hasher: &mut blake3::Hasher,
+    tag: &[u8],
+    entries: impl Iterator<Item = (&'a str, &'a str)>,
+) {
+    hasher.update(tag);
+    for (k, tok_hash) in entries {
+        hash_tagged_str(hasher, b"", k);
+        hash_tagged_str(hasher, b"", tok_hash);
+    }
 }
 
 fn compute_corpus_ast_blake3(
@@ -3169,21 +3165,27 @@ fn compute_corpus_ast_blake3(
 ) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"noble-verus-ast-corpus/v1\0");
-    hasher.update(b"FNS\0");
-    for (k, v) in all_fns {
-        hash_length_prefixed_str(&mut hasher, k);
-        hash_length_prefixed_str(&mut hasher, &v.token_blake3);
-    }
-    hasher.update(b"SPECS\0");
-    for (k, v) in all_specs {
-        hash_length_prefixed_str(&mut hasher, k);
-        hash_length_prefixed_str(&mut hasher, &v.token_blake3);
-    }
-    hasher.update(b"CONSTS\0");
-    for (k, v) in all_consts {
-        hash_length_prefixed_str(&mut hasher, k);
-        hash_length_prefixed_str(&mut hasher, &v.token_blake3);
-    }
+    hash_corpus_section(
+        &mut hasher,
+        b"FNS\0",
+        all_fns
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.token_blake3.as_str())),
+    );
+    hash_corpus_section(
+        &mut hasher,
+        b"SPECS\0",
+        all_specs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.token_blake3.as_str())),
+    );
+    hash_corpus_section(
+        &mut hasher,
+        b"CONSTS\0",
+        all_consts
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.token_blake3.as_str())),
+    );
     hasher.finalize().to_hex().to_string()
 }
 
@@ -3218,8 +3220,9 @@ pub fn audit_repo_verus_ast_with_options(
     }
 
     let mut rs_files = Vec::new();
-    collect_rs_files(&core_src_dir, &mut rs_files)?;
-    collect_rs_files(&elf_core_src_dir, &mut rs_files)?;
+    for dir in [&core_src_dir, &elf_core_src_dir] {
+        crate::collect_files_with_ext(dir, "rs", false, &mut rs_files)?;
+    }
     rs_files.sort();
     rs_files.dedup();
     if rs_files.is_empty() {

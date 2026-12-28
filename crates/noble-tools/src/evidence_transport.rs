@@ -57,19 +57,35 @@ fn assert_optional_hex32(value: Option<&str>, label: &str) -> Result<Option<Stri
     }
 }
 
+pub(crate) fn deterministic_lms_nonce(leaf_q: u32) -> [u8; 32] {
+    std::array::from_fn(|i| ((0x42u32 + leaf_q + (i as u32)) & 0xff) as u8)
+}
+
+pub(crate) fn checked_command_stdout(
+    out: std::process::Output,
+    on_err: impl FnOnce(Option<i32>, &str, &str) -> String,
+) -> Result<Vec<u8>, String> {
+    if out.status.success() {
+        return Ok(out.stdout);
+    }
+    Err(on_err(
+        out.status.code(),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    ))
+}
+
 fn encode_tagged_digest(out: &mut Vec<u8>, hex: Option<&str>) -> Result<(), String> {
     match hex {
         None => out.push(0u8),
         Some(h) => {
             let bytes = decode_hex(h)?;
-            if bytes.len() != 32 {
-                return Err(format!(
-                    "expected 32-byte hex digest, got {} bytes",
-                    bytes.len()
-                ));
-            }
+            let digest: [u8; 32] = bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| format!("expected 32-byte hex digest, got {} bytes", bytes.len()))?;
             out.push(1u8);
-            out.extend_from_slice(&bytes);
+            out.extend_from_slice(&digest);
         }
     }
     Ok(())
@@ -165,10 +181,7 @@ pub fn build_boundary_package_envelope_v2(
     };
 
     let msg = canonical_boundary_envelope_v2_signing_message(&inputs)?;
-    let mut nonce = [0u8; 32];
-    for (i, b) in nonce.iter_mut().enumerate() {
-        *b = ((0x42u32 + leaf_q + (i as u32)) & 0xff) as u8;
-    }
+    let nonce = deterministic_lms_nonce(leaf_q);
 
     Ok(json!({
         "schema": BOUNDARY_ENVELOPE_SCHEMA_V2,
@@ -257,11 +270,7 @@ pub fn compute_symbol_receipt_bundle_digest(bundle: &Value) -> Result<String, St
         .as_array()
         .ok_or("bundle missing symbols array")?;
     let mut sorted: Vec<&Value> = symbols.iter().collect();
-    sorted.sort_by(|a, b| {
-        let na = a["symbol_name"].as_str().unwrap_or("");
-        let nb = b["symbol_name"].as_str().unwrap_or("");
-        na.cmp(nb)
-    });
+    sorted.sort_by_key(|v| v["symbol_name"].as_str().unwrap_or(""));
 
     let mut out = Vec::new();
     out.extend_from_slice(b"noble-symbol-receipt-bundle-digest/v1");
@@ -357,22 +366,43 @@ pub struct ValidatedReceiptBundle {
     pub symbols: Vec<ValidatedSymbolReceipt>,
 }
 
-fn require_bool_fields(obj: &Value, checks: &[(&str, bool, &str)]) -> Result<(), String> {
+fn require_typed_fields<T: PartialEq + Copy>(
+    obj: &Value,
+    checks: &[(&str, T, &str)],
+    extract: impl Fn(&Value) -> Option<T>,
+) -> Result<(), String> {
     for &(key, want, msg) in checks {
-        if obj[key].as_bool() != Some(want) {
+        if extract(&obj[key]) != Some(want) {
             return Err(msg.to_string());
         }
     }
     Ok(())
 }
 
-fn require_u64_fields(obj: &Value, checks: &[(&str, u64, &str)]) -> Result<(), String> {
-    for &(key, want, msg) in checks {
-        if obj[key].as_u64() != Some(want) {
-            return Err(msg.to_string());
+fn require_nonempty_str_fields(
+    obj: &Value,
+    fields: &[&str],
+    make_err: impl Fn(&str) -> String,
+) -> Result<(), String> {
+    for &field in fields {
+        if obj[field].as_str().is_none_or(str::is_empty) {
+            return Err(make_err(field));
         }
     }
     Ok(())
+}
+
+fn load_required_evidence_json(
+    evidence_dir: &Path,
+    rel: &str,
+    symbol_name: &str,
+    missing_msg: &str,
+    label: &str,
+) -> Result<(PathBuf, Value), String> {
+    require_path(evidence_dir.join(rel).exists(), || missing_msg.to_string())?;
+    let path = evidence_path(evidence_dir, rel, symbol_name)?;
+    let val = read_json_file(&path, label)?;
+    Ok((path, val))
 }
 
 fn require_str_field(
@@ -471,13 +501,13 @@ pub fn validate_symbol_receipt_evidence(
     let entries = bundle["symbols"]
         .as_array()
         .ok_or("receipt bundle missing symbols array")?;
-    if entries.len() != manifest_syms.len() {
-        return Err(format!(
+    require_path(entries.len() == manifest_syms.len(), || {
+        format!(
             "receipt bundle has {} symbols but the package exports {}",
             entries.len(),
             manifest_syms.len()
-        ));
-    }
+        )
+    })?;
 
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut normalized = Vec::with_capacity(entries.len());
@@ -514,23 +544,27 @@ pub fn validate_symbol_receipt_evidence(
         require_str_field(sym, "artifact_blake3", entry_art, || {
             format!("symbol {name}: receipt artifact_blake3 != manifest PF_X slice digest")
         })?;
-        require_bool_fields(
+        require_typed_fields(
             entry,
             &[(
                 "independent_kernel_verified",
                 true,
                 &format!("symbol {name}: receipt does not declare independent kernel verification"),
             )],
+            Value::as_bool,
         )?;
         let rcpt = &entry["release_receipt"];
         if !rcpt.is_object() {
             return Err(format!("symbol {name}: missing release_receipt"));
         }
-        if entry["release_receipt_blake3"].as_str() != rcpt["receipt_blake3"].as_str() {
-            return Err(format!(
-                "symbol {name}: entry release_receipt_blake3 does not match receipt.receipt_blake3"
-            ));
-        }
+        require_path(
+            entry["release_receipt_blake3"].as_str() == rcpt["receipt_blake3"].as_str(),
+            || {
+                format!(
+                    "symbol {name}: entry release_receipt_blake3 does not match receipt.receipt_blake3"
+                )
+            },
+        )?;
         let recomputed_rcpt = compute_v2_receipt_digest(rcpt)?;
         require_str_field(rcpt, "receipt_blake3", &recomputed_rcpt, || {
             format!(
@@ -538,11 +572,10 @@ pub fn validate_symbol_receipt_evidence(
                 rcpt["receipt_blake3"]
             )
         })?;
-        if rcpt["artifact_blake3"].as_str() != sym["artifact_blake3"].as_str() {
-            return Err(format!(
-                "symbol {name}: receipt artifact_blake3 != manifest PF_X slice digest"
-            ));
-        }
+        require_path(
+            rcpt["artifact_blake3"].as_str() == sym["artifact_blake3"].as_str(),
+            || format!("symbol {name}: receipt artifact_blake3 != manifest PF_X slice digest"),
+        )?;
         require_str_field(rcpt, "claim_id", entry_claim_id, || {
             format!("symbol {name}: receipt claim_id does not match the bundle entry")
         })?;
@@ -566,11 +599,9 @@ pub fn validate_symbol_receipt_evidence(
                 "symbol {name}: missing option_b_export metadata; a receipt without its matched export is partial evidence"
             ));
         }
-        for field in ["target_theorem", "artifact_def"] {
-            if exp[field].as_str().is_none_or(str::is_empty) {
-                return Err(format!("symbol {name}: option_b_export.{field} is empty"));
-            }
-        }
+        require_nonempty_str_fields(exp, &["target_theorem", "artifact_def"], |field| {
+            format!("symbol {name}: option_b_export.{field} is empty")
+        })?;
         assert_hex32(
             exp["candidate_ssa_blake3"].as_str().unwrap_or(""),
             &format!("symbol {name} normalized SSA digest"),
@@ -758,35 +789,40 @@ pub fn load_transport_evidence(
             return Err(format!("invalid StoreWorld symbol: {name}"));
         }
         let sw_rel = format!("storeworld/{name}.json");
-        if !evidence_dir.join(&sw_rel).exists() {
-            return Err(format!(
-                "transport evidence is partial: missing StoreWorld binding for {name}"
-            ));
-        }
-        let sw_path = evidence_path(evidence_dir, &sw_rel, name)?;
-        let store_world = read_json_file(&sw_path, &format!("StoreWorld binding for {name}"))?;
+        let (_sw_path, store_world) = load_required_evidence_json(
+            evidence_dir,
+            &sw_rel,
+            name,
+            &format!("transport evidence is partial: missing StoreWorld binding for {name}"),
+            &format!("StoreWorld binding for {name}"),
+        )?;
 
         let prof_rel = format!("profiles/{name}.json");
-        if !evidence_dir.join(&prof_rel).exists() {
-            return Err(format!("missing signed spec profile manifest for {name}"));
-        }
-        let spec_manifest_path = evidence_path(evidence_dir, &prof_rel, name)?;
-        let profile = read_json_file(
-            &spec_manifest_path,
+        let (spec_manifest_path, profile) = load_required_evidence_json(
+            evidence_dir,
+            &prof_rel,
+            name,
+            &format!("missing signed spec profile manifest for {name}"),
             &format!("signed spec profile for {name}"),
         )?;
 
-        if profile["spec_id"] != sym.entry["spec_id"] {
-            return Err(format!("symbol {name}: profile spec mismatch"));
-        }
-        if profile["abi_id"] != manifest["abi_id"] {
-            return Err(format!("symbol {name}: profile ABI mismatch"));
-        }
-        if profile["contract_id"] != manifest["contract_id"] {
-            return Err(format!("symbol {name}: profile contract mismatch"));
-        }
-        if profile["target_theorem_ast_blake3"] != sym.entry["stmt_blake3"] {
-            return Err(format!("symbol {name}: theorem AST digest mismatch"));
+        for (field, expected, reason) in [
+            ("spec_id", &sym.entry["spec_id"], "profile spec mismatch"),
+            ("abi_id", &manifest["abi_id"], "profile ABI mismatch"),
+            (
+                "contract_id",
+                &manifest["contract_id"],
+                "profile contract mismatch",
+            ),
+            (
+                "target_theorem_ast_blake3",
+                &sym.entry["stmt_blake3"],
+                "theorem AST digest mismatch",
+            ),
+        ] {
+            require_path(&profile[field] == expected, || {
+                format!("symbol {name}: {reason}")
+            })?;
         }
         let sym_stack = sym.symbol["stack_bound_bytes"]
             .as_u64()
@@ -795,18 +831,16 @@ pub fn load_transport_evidence(
             return Err(format!("symbol {name}: stack bound mismatch"));
         }
 
-        for field in [
-            "ssa_path",
-            "prog_def",
-            "entry_pre_def",
-            "nonvacuous_theorem",
-        ] {
-            if store_world[field].as_str().is_none_or(str::is_empty) {
-                return Err(format!(
-                    "symbol {name}: StoreWorld binding is missing {field}"
-                ));
-            }
-        }
+        require_nonempty_str_fields(
+            &store_world,
+            &[
+                "ssa_path",
+                "prog_def",
+                "entry_pre_def",
+                "nonvacuous_theorem",
+            ],
+            |field| format!("symbol {name}: StoreWorld binding is missing {field}"),
+        )?;
         let ssa_abs = evidence_path(
             evidence_dir,
             store_world["ssa_path"].as_str().expect("checked"),
@@ -883,27 +917,25 @@ pub fn load_transport_evidence(
             .args(&args)
             .output()
             .map_err(|e| format!("failed spawning witness CLI for {name}: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "trusted witness CLI failed to rederive receipt for {name} (exit {:?}): {}\n{}",
-                out.status.code(),
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr),
-            ));
-        }
-        let receipt: Value = serde_json::from_slice(&out.stdout)
+        let stdout = checked_command_stdout(out, |code, stdout, stderr| {
+            format!(
+                "trusted witness CLI failed to rederive receipt for {name} (exit {code:?}): {stdout}\n{stderr}"
+            )
+        })?;
+        let receipt: Value = serde_json::from_slice(&stdout)
             .map_err(|e| format!("trusted witness CLI emitted non-JSON for {name}: {e}"))?;
-        if receipt["schema"].as_str() != Some(RELEASE_RECEIPT_SCHEMA) {
-            return Err(format!(
+        require_str_field(&receipt, "schema", RELEASE_RECEIPT_SCHEMA, || {
+            format!(
                 "trusted witness CLI emitted schema {:?} for {name}, expected {RELEASE_RECEIPT_SCHEMA}",
                 receipt["schema"]
-            ));
-        }
-        if receipt["statement_authority"].as_str() != Some("consumer_generated") {
-            return Err(format!(
-                "symbol {name}: rederived receipt is not consumer_generated"
-            ));
-        }
+            )
+        })?;
+        require_str_field(
+            &receipt,
+            "statement_authority",
+            "consumer_generated",
+            || format!("symbol {name}: rederived receipt is not consumer_generated"),
+        )?;
         let rdepth = receipt["verification_depth"].as_str().unwrap_or("");
         if rdepth != "compilation_verified" && rdepth != "spec_verified" {
             return Err(format!(
@@ -970,11 +1002,7 @@ pub fn build_spec_pins_manifest(
         .ok_or("manifest missing symbols")?
         .iter()
         .collect();
-    syms.sort_by(|a, b| {
-        let na = a["name"].as_str().unwrap_or("");
-        let nb = b["name"].as_str().unwrap_or("");
-        na.cmp(nb)
-    });
+    syms.sort_by_key(|v| v["name"].as_str().unwrap_or(""));
 
     let mut sorted_symbols = Map::new();
     for sym in syms {
@@ -1035,7 +1063,7 @@ fn assert_common_span_fields(
     verdict: &Value,
     expected: &ExpectedVerdict<'_>,
 ) -> Result<(), String> {
-    require_bool_fields(
+    require_typed_fields(
         verdict,
         &[
             (
@@ -1054,6 +1082,7 @@ fn assert_common_span_fields(
                 "generic package/export checking must NOT claim a verified proof",
             ),
         ],
+        Value::as_bool,
     )?;
     if verdict.get("uncovered_text_bytes").is_some() {
         let Some(exec_text_len) = verdict["exec_text_len"].as_u64() else {
@@ -1065,22 +1094,24 @@ fn assert_common_span_fields(
                 "uncovered_text_bytes must be a count no larger than exec_text_len".to_string(),
             );
         }
-        require_u64_fields(
+        require_typed_fields(
             verdict,
             &[(
                 "unverified_text_bytes",
                 exec_text_len,
                 "an unverified .npkg verdict must count every exec_text byte as unverified",
             )],
+            Value::as_u64,
         )?;
     } else {
-        require_u64_fields(
+        require_typed_fields(
             verdict,
             &[(
                 "unverified_text_bytes",
                 0,
                 "authenticated span coverage must have 0 unverified text bytes",
             )],
+            Value::as_u64,
         )?;
     }
     for (key, want, msg) in [
@@ -1105,7 +1136,7 @@ pub fn assert_authenticated_unreplayed_verdict(
         )
     })?;
     assert_common_span_fields(verdict, expected)?;
-    require_bool_fields(
+    require_typed_fields(
         verdict,
         &[
             (
@@ -1119,8 +1150,9 @@ pub fn assert_authenticated_unreplayed_verdict(
                 "static verdict must report independent_kernel_verified=false",
             ),
         ],
+        Value::as_bool,
     )?;
-    require_u64_fields(
+    require_typed_fields(
         verdict,
         &[
             (
@@ -1134,15 +1166,17 @@ pub fn assert_authenticated_unreplayed_verdict(
                 "static verdict must report replayed_symbol_count=0",
             ),
         ],
+        Value::as_u64,
     )?;
     if let Some(exp_cnt) = expected.exported_symbol_count {
-        require_u64_fields(
+        require_typed_fields(
             verdict,
             &[(
                 "exported_symbol_count",
                 exp_cnt,
                 "exported_symbol_count mismatch",
             )],
+            Value::as_u64,
         )?;
         if let Some(auth_cnt) = verdict
             .get("authenticated_symbol_count")
@@ -1154,13 +1188,14 @@ pub fn assert_authenticated_unreplayed_verdict(
         }
     }
     if let Some(sr) = verdict.get("symbol_receipts").filter(|v| !v.is_null()) {
-        require_bool_fields(
+        require_typed_fields(
             sr,
             &[(
                 "live_replayed",
                 false,
                 "receipt-bearing static verdict must not claim replay",
             )],
+            Value::as_bool,
         )?;
         if sr
             .get("replayed_symbol_count")
@@ -1208,7 +1243,7 @@ pub fn assert_statement_checked_unadmitted_verdict(
         },
     )?;
     assert_common_span_fields(verdict, expected)?;
-    require_bool_fields(
+    require_typed_fields(
         verdict,
         &[
             (
@@ -1222,20 +1257,22 @@ pub fn assert_statement_checked_unadmitted_verdict(
                 "replay verdict must report independent_kernel_verified=true",
             ),
         ],
+        Value::as_bool,
     )?;
-    require_u64_fields(
+    require_typed_fields(
         verdict,
         &[(
             "verified_symbol_count",
             0,
             "generic replay must not claim symbol proof admissions",
         )],
+        Value::as_u64,
     )?;
     let sr = verdict
         .get("symbol_receipts")
         .filter(|v| v.is_object())
         .ok_or("replay verdict must carry the symbol receipt summary")?;
-    require_bool_fields(
+    require_typed_fields(
         sr,
         &[
             (
@@ -1249,6 +1286,7 @@ pub fn assert_statement_checked_unadmitted_verdict(
                 "summary must report live_replayed=true",
             ),
         ],
+        Value::as_bool,
     )?;
     if let Some(exp_cnt) = expected.exported_symbol_count {
         if sr["exported_symbol_count"].as_u64() != Some(exp_cnt)
@@ -1260,7 +1298,7 @@ pub fn assert_statement_checked_unadmitted_verdict(
     if let Some(syms) = sr.get("symbols").and_then(Value::as_array) {
         for sym in syms {
             let name = sym["symbol_name"].as_str().unwrap_or("<unknown>");
-            require_bool_fields(
+            require_typed_fields(
                 sym,
                 &[
                     (
@@ -1274,6 +1312,7 @@ pub fn assert_statement_checked_unadmitted_verdict(
                         &format!("symbol {name} receipt is not LMS-authenticated"),
                     ),
                 ],
+                Value::as_bool,
             )?;
         }
     }
@@ -1284,7 +1323,7 @@ pub fn assert_option_b_statement_replayed_verdict(verdict: &Value) -> Result<(),
     require_str_field(verdict, "status", STATEMENT_REPLAYED_STATUS, || {
         "expected status=statement_replayed".to_string()
     })?;
-    require_bool_fields(
+    require_typed_fields(
         verdict,
         &[
             ("admitted", false, "expected admitted=false"),
@@ -1296,6 +1335,7 @@ pub fn assert_option_b_statement_replayed_verdict(verdict: &Value) -> Result<(),
                 "expected independent_kernel_verified=true",
             ),
         ],
+        Value::as_bool,
     )?;
     require_str_field(
         verdict,

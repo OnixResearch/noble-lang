@@ -19,8 +19,6 @@
 //!   and axiom in the root's transitive cone, plus an explicit axiom & forbidden-axiom list.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::Read as _;
 
 use noble_pcc::cli::{cli_arg_val_checked, cli_has_flag, parse_opt_u64_checked};
 use noble_pcc::pqc_lms::encode_hex;
@@ -37,9 +35,7 @@ use noble_verify_core::option_b_dag::{
 use noble_witness_check::WitnessCheckError;
 use serde::Serialize;
 
-fn werr(code: &'static str, msg: impl Into<String>) -> WitnessCheckError {
-    WitnessCheckError::new(code, msg)
-}
+use crate::native_refine_cli::{check_cli_flags_with_bools, read_file_bounded, werr};
 
 /// Schema identifier for `noble-witness-check show-export` / `--show` read-only audit reports.
 pub const SHOW_EXPORT_SCHEMA: &str = "noble-witness-check-show-export/v1";
@@ -537,6 +533,22 @@ fn lookup_delta_digest(
     })
 }
 
+fn hash_delta_unary(
+    table: &[[u8; 32]],
+    domain: &[u8],
+    a: u32,
+    scope: &str,
+    node_idx: usize,
+    kind: &str,
+    field: &str,
+) -> Result<[u8; 32], WitnessCheckError> {
+    let ad = lookup_delta_digest(table, a, scope, node_idx, kind, field)?;
+    let mut h = blake3::Hasher::new();
+    h.update(domain);
+    h.update(&ad);
+    Ok(*h.finalize().as_bytes())
+}
+
 fn hash_delta_pair(
     table: &[[u8; 32]],
     domain: &[u8],
@@ -589,20 +601,15 @@ impl DeltaMerkleTables {
         for (i, lvl) in delta.levels().iter().enumerate() {
             let cur_1based = i.saturating_add(1);
             let digest = match *lvl {
-                DeltaLevel::Succ(a) => {
-                    let ad = lookup_delta_digest(
-                        &level_digests,
-                        a,
-                        "level",
-                        cur_1based,
-                        "succ",
-                        "out-of-order level",
-                    )?;
-                    let mut h = blake3::Hasher::new();
-                    h.update(b"noble-pcc-optb-level/v1\0succ:");
-                    h.update(&ad);
-                    *h.finalize().as_bytes()
-                }
+                DeltaLevel::Succ(a) => hash_delta_unary(
+                    &level_digests,
+                    b"noble-pcc-optb-level/v1\0succ:",
+                    a,
+                    "level",
+                    cur_1based,
+                    "succ",
+                    "out-of-order level",
+                )?,
                 DeltaLevel::Max(a, b) => hash_delta_pair(
                     &level_digests,
                     b"noble-pcc-optb-level/v1\0max:",
@@ -644,20 +651,15 @@ impl DeltaMerkleTables {
                     h.update(&v.to_le_bytes());
                     *h.finalize().as_bytes()
                 }
-                DeltaExpr::Sort(lid) => {
-                    let lh = lookup_delta_digest(
-                        &level_digests,
-                        lid,
-                        "expr",
-                        i,
-                        "sort",
-                        "invalid level",
-                    )?;
-                    let mut h = blake3::Hasher::new();
-                    h.update(b"noble-pcc-optb-expr/v2\0sort:");
-                    h.update(&lh);
-                    *h.finalize().as_bytes()
-                }
+                DeltaExpr::Sort(lid) => hash_delta_unary(
+                    &level_digests,
+                    b"noble-pcc-optb-expr/v2\0sort:",
+                    lid,
+                    "expr",
+                    i,
+                    "sort",
+                    "invalid level",
+                )?,
                 DeltaExpr::Const { name, ref us } => {
                     let mut h = blake3::Hasher::new();
                     h.update(b"noble-pcc-optb-expr/v2\0const:");
@@ -815,6 +817,66 @@ impl DeltaMerkleTables {
     }
 }
 
+/// Omit `value_expr` strictly for `ExportDeclKind::Thm` (explicit exhaustive match, ZERO `..`).
+fn non_thm_value_expr<T>(kind: ExportDeclKind, value_expr: Option<T>) -> Option<T> {
+    match kind {
+        ExportDeclKind::Thm => None,
+        ExportDeclKind::Axiom
+        | ExportDeclKind::Def
+        | ExportDeclKind::Opaque
+        | ExportDeclKind::Quot
+        | ExportDeclKind::Ind
+        | ExportDeclKind::Ctor
+        | ExportDeclKind::Rec => value_expr,
+    }
+}
+
+fn hash_opt_digest(hasher: &mut blake3::Hasher, digest: Option<[u8; 32]>) {
+    match digest {
+        Some(d) => {
+            hasher.update(&[1u8]);
+            hasher.update(&d);
+        }
+        None => {
+            hasher.update(&[0u8]);
+        }
+    }
+}
+
+fn hash_ind_header(
+    hasher: &mut blake3::Hasher,
+    num_params: u64,
+    num_indices: u64,
+    is_rec: bool,
+    is_reflexive: bool,
+    num_nested: u64,
+) {
+    hasher.update(b"detail:ind\0");
+    hasher.update(&num_params.to_le_bytes());
+    hasher.update(&num_indices.to_le_bytes());
+    hasher.update(&[u8::from(is_rec), u8::from(is_reflexive)]);
+    hasher.update(&num_nested.to_le_bytes());
+}
+
+fn hash_export_name_list(dag: &ExportDag, names: &[u32], hasher: &mut blake3::Hasher) {
+    hasher.update(&(names.len() as u64).to_le_bytes());
+    for &n in names {
+        hasher.update(&dag.names().wire_bytes(n));
+    }
+}
+
+fn hash_delta_name_list(
+    delta: &BinaryDeltaExport,
+    names: &[u32],
+    hasher: &mut blake3::Hasher,
+) -> Result<(), WitnessCheckError> {
+    hasher.update(&(names.len() as u64).to_le_bytes());
+    for &n in names {
+        hash_delta_name_into(delta, n, hasher)?;
+    }
+    Ok(())
+}
+
 /// Compute the canonical audit `content_blake3` for an `ExportDecl` inside `ExportDag`.
 ///
 /// Explicitly omits `value_expr` for `ExportDeclKind::Thm` (theorem proof body omitted) while
@@ -836,32 +898,12 @@ fn compute_export_decl_audit_hashes(
         .expr_merkle_digest(type_expr)
         .map_err(|e| werr(e.code, e.message))?;
 
-    let value_digest = match (kind, value_expr) {
-        (ExportDeclKind::Thm, _) => None,
-        (
-            ExportDeclKind::Axiom
-            | ExportDeclKind::Def
-            | ExportDeclKind::Opaque
-            | ExportDeclKind::Quot
-            | ExportDeclKind::Ind
-            | ExportDeclKind::Ctor
-            | ExportDeclKind::Rec,
-            Some(v),
-        ) => Some(
+    let value_digest = non_thm_value_expr(kind, value_expr)
+        .map(|v| {
             dag.expr_merkle_digest(v)
-                .map_err(|e| werr(e.code, e.message))?,
-        ),
-        (
-            ExportDeclKind::Axiom
-            | ExportDeclKind::Def
-            | ExportDeclKind::Opaque
-            | ExportDeclKind::Quot
-            | ExportDeclKind::Ind
-            | ExportDeclKind::Ctor
-            | ExportDeclKind::Rec,
-            None,
-        ) => None,
-    };
+                .map_err(|e| werr(e.code, e.message))
+        })
+        .transpose()?;
 
     let mut hasher = blake3::Hasher::new();
     hasher.update(SHOW_DECL_DIGEST_DOMAIN.as_bytes());
@@ -869,20 +911,9 @@ fn compute_export_decl_audit_hashes(
     hasher.update(kind.as_str().as_bytes());
     hasher.update(&[0u8]);
     hasher.update(&dag.names().wire_bytes(name));
-    hasher.update(&(level_params.len() as u64).to_le_bytes());
-    for &lp in level_params {
-        hasher.update(&dag.names().wire_bytes(lp));
-    }
+    hash_export_name_list(dag, level_params, &mut hasher);
     hasher.update(&type_digest);
-    match value_digest {
-        Some(vd) => {
-            hasher.update(&[1u8]);
-            hasher.update(&vd);
-        }
-        None => {
-            hasher.update(&[0u8]);
-        }
-    }
+    hash_opt_digest(&mut hasher, value_digest);
 
     match *detail {
         ExportDeclDetail::Axiom => {
@@ -911,19 +942,16 @@ fn compute_export_decl_audit_hashes(
             is_reflexive,
             num_nested,
         } => {
-            hasher.update(b"detail:ind\0");
-            hasher.update(&num_params.to_le_bytes());
-            hasher.update(&num_indices.to_le_bytes());
-            hasher.update(&[u8::from(is_rec), u8::from(is_reflexive)]);
-            hasher.update(&num_nested.to_le_bytes());
-            hasher.update(&(all.len() as u64).to_le_bytes());
-            for &a in all {
-                hasher.update(&dag.names().wire_bytes(a));
-            }
-            hasher.update(&(ctors.len() as u64).to_le_bytes());
-            for &c in ctors {
-                hasher.update(&dag.names().wire_bytes(c));
-            }
+            hash_ind_header(
+                &mut hasher,
+                num_params,
+                num_indices,
+                is_rec,
+                is_reflexive,
+                num_nested,
+            );
+            hash_export_name_list(dag, all, &mut hasher);
+            hash_export_name_list(dag, ctors, &mut hasher);
         }
         ExportDeclDetail::Ctor {
             induct,
@@ -952,10 +980,7 @@ fn compute_export_decl_audit_hashes(
             hasher.update(&num_motives.to_le_bytes());
             hasher.update(&num_minors.to_le_bytes());
             hasher.update(&[u8::from(k)]);
-            hasher.update(&(all.len() as u64).to_le_bytes());
-            for &a in all {
-                hasher.update(&dag.names().wire_bytes(a));
-            }
+            hash_export_name_list(dag, all, &mut hasher);
             hasher.update(&(rules.len() as u64).to_le_bytes());
             for rule in rules {
                 let ExportRecRule { ctor, nfields, rhs } = *rule;
@@ -989,29 +1014,9 @@ fn compute_delta_decl_audit_hashes(
     } = *decl;
 
     let type_digest = tables.expr_digest(type_expr)?;
-    let value_digest = match (kind, value_expr) {
-        (ExportDeclKind::Thm, _) => None,
-        (
-            ExportDeclKind::Axiom
-            | ExportDeclKind::Def
-            | ExportDeclKind::Opaque
-            | ExportDeclKind::Quot
-            | ExportDeclKind::Ind
-            | ExportDeclKind::Ctor
-            | ExportDeclKind::Rec,
-            Some(v),
-        ) => Some(tables.expr_digest(v)?),
-        (
-            ExportDeclKind::Axiom
-            | ExportDeclKind::Def
-            | ExportDeclKind::Opaque
-            | ExportDeclKind::Quot
-            | ExportDeclKind::Ind
-            | ExportDeclKind::Ctor
-            | ExportDeclKind::Rec,
-            None,
-        ) => None,
-    };
+    let value_digest = non_thm_value_expr(kind, value_expr)
+        .map(|v| tables.expr_digest(v))
+        .transpose()?;
 
     let mut hasher = blake3::Hasher::new();
     hasher.update(SHOW_DECL_DIGEST_DOMAIN.as_bytes());
@@ -1019,20 +1024,9 @@ fn compute_delta_decl_audit_hashes(
     hasher.update(kind.as_str().as_bytes());
     hasher.update(&[0u8]);
     hash_delta_name_into(delta, name, &mut hasher)?;
-    hasher.update(&(level_params.len() as u64).to_le_bytes());
-    for &lp in level_params {
-        hash_delta_name_into(delta, lp, &mut hasher)?;
-    }
+    hash_delta_name_list(delta, level_params, &mut hasher)?;
     hasher.update(&type_digest);
-    match value_digest {
-        Some(vd) => {
-            hasher.update(&[1u8]);
-            hasher.update(&vd);
-        }
-        None => {
-            hasher.update(&[0u8]);
-        }
-    }
+    hash_opt_digest(&mut hasher, value_digest);
 
     match *detail {
         DeltaDeclDetail::Axiom => {
@@ -1061,19 +1055,16 @@ fn compute_delta_decl_audit_hashes(
             is_reflexive,
             num_nested,
         } => {
-            hasher.update(b"detail:ind\0");
-            hasher.update(&num_params.to_le_bytes());
-            hasher.update(&num_indices.to_le_bytes());
-            hasher.update(&[u8::from(is_rec), u8::from(is_reflexive)]);
-            hasher.update(&num_nested.to_le_bytes());
-            hasher.update(&(all.len() as u64).to_le_bytes());
-            for &a in all {
-                hash_delta_name_into(delta, a, &mut hasher)?;
-            }
-            hasher.update(&(ctors.len() as u64).to_le_bytes());
-            for &c in ctors {
-                hash_delta_name_into(delta, c, &mut hasher)?;
-            }
+            hash_ind_header(
+                &mut hasher,
+                num_params,
+                num_indices,
+                is_rec,
+                is_reflexive,
+                num_nested,
+            );
+            hash_delta_name_list(delta, all, &mut hasher)?;
+            hash_delta_name_list(delta, ctors, &mut hasher)?;
         }
         DeltaDeclDetail::Ctor {
             induct,
@@ -1102,10 +1093,7 @@ fn compute_delta_decl_audit_hashes(
             hasher.update(&num_motives.to_le_bytes());
             hasher.update(&num_minors.to_le_bytes());
             hasher.update(&[u8::from(k)]);
-            hasher.update(&(all.len() as u64).to_le_bytes());
-            for &a in all {
-                hash_delta_name_into(delta, a, &mut hasher)?;
-            }
+            hash_delta_name_list(delta, all, &mut hasher)?;
             hasher.update(&(rules.len() as u64).to_le_bytes());
             for rule in rules {
                 let DeltaRecRule { ctor, nfields, rhs } = *rule;
@@ -1429,10 +1417,22 @@ enum PrintFrame {
     Expr(u64, usize),
 }
 
-fn format_export_level(dag: &ExportDag, lid: u64, budget: &mut usize) -> Option<String> {
-    enum LFrame {
+enum LevelStep<Id> {
+    Zero,
+    Unary(&'static str, Id),
+    Binary(&'static str, Id, Id),
+    Param(String),
+}
+
+fn format_level_iter<Id: Copy>(
+    lid: Id,
+    max_depth: usize,
+    budget: &mut usize,
+    mut resolve: impl FnMut(Id) -> Option<LevelStep<Id>>,
+) -> Option<String> {
+    enum LFrame<Id> {
         Lit(&'static str),
-        Lvl(u64, usize),
+        Lvl(Id, usize),
     }
     let mut stack = vec![LFrame::Lvl(lid, 0)];
     let mut out = String::new();
@@ -1440,34 +1440,27 @@ fn format_export_level(dag: &ExportDag, lid: u64, budget: &mut usize) -> Option<
         match frame {
             LFrame::Lit(s) => out.push_str(s),
             LFrame::Lvl(id, depth) => {
-                if depth > MAX_NOSTD_EXPR_DEPTH || *budget == 0 {
+                if depth > max_depth || *budget == 0 {
                     return None;
                 }
                 *budget = budget.saturating_sub(1);
-                let lvl = dag.get_level(id)?;
-                match lvl {
-                    ExportLevel::Zero => out.push('0'),
-                    ExportLevel::Succ(a) => {
+                let next_d = depth.saturating_add(1);
+                match resolve(id)? {
+                    LevelStep::Zero => out.push('0'),
+                    LevelStep::Unary(prefix, a) => {
                         stack.push(LFrame::Lit(")"));
-                        stack.push(LFrame::Lvl(a, depth.saturating_add(1)));
-                        out.push_str("(succ ");
+                        stack.push(LFrame::Lvl(a, next_d));
+                        out.push_str(prefix);
                     }
-                    ExportLevel::Max(a, b) => {
+                    LevelStep::Binary(prefix, a, b) => {
                         stack.push(LFrame::Lit(")"));
-                        stack.push(LFrame::Lvl(b, depth.saturating_add(1)));
+                        stack.push(LFrame::Lvl(b, next_d));
                         stack.push(LFrame::Lit(" "));
-                        stack.push(LFrame::Lvl(a, depth.saturating_add(1)));
-                        out.push_str("(max ");
+                        stack.push(LFrame::Lvl(a, next_d));
+                        out.push_str(prefix);
                     }
-                    ExportLevel::IMax(a, b) => {
-                        stack.push(LFrame::Lit(")"));
-                        stack.push(LFrame::Lvl(b, depth.saturating_add(1)));
-                        stack.push(LFrame::Lit(" "));
-                        stack.push(LFrame::Lvl(a, depth.saturating_add(1)));
-                        out.push_str("(imax ");
-                    }
-                    ExportLevel::Param(p) => {
-                        out.push_str(&escape_audit_text(&dag.names().display(p)));
+                    LevelStep::Param(raw) => {
+                        out.push_str(&escape_audit_text(&raw));
                     }
                 }
             }
@@ -1476,57 +1469,98 @@ fn format_export_level(dag: &ExportDag, lid: u64, budget: &mut usize) -> Option<
     Some(out)
 }
 
+fn format_export_level(dag: &ExportDag, lid: u64, budget: &mut usize) -> Option<String> {
+    format_level_iter(lid, MAX_NOSTD_EXPR_DEPTH, budget, |id| {
+        Some(match dag.get_level(id)? {
+            ExportLevel::Zero => LevelStep::Zero,
+            ExportLevel::Succ(a) => LevelStep::Unary("(succ ", a),
+            ExportLevel::Max(a, b) => LevelStep::Binary("(max ", a, b),
+            ExportLevel::IMax(a, b) => LevelStep::Binary("(imax ", a, b),
+            ExportLevel::Param(p) => LevelStep::Param(dag.names().display(p)),
+        })
+    })
+}
+
 fn format_delta_level(delta: &BinaryDeltaExport, lid: u32, budget: &mut usize) -> Option<String> {
-    enum LFrame {
-        Lit(&'static str),
-        Lvl(u32, usize),
-    }
-    let mut stack = vec![LFrame::Lvl(lid, 0)];
-    let mut out = String::new();
-    while let Some(frame) = stack.pop() {
-        match frame {
-            LFrame::Lit(s) => out.push_str(s),
-            LFrame::Lvl(id, depth) => {
-                if depth > MAX_DELTA_RECURSION_DEPTH || *budget == 0 {
-                    return None;
-                }
-                *budget = budget.saturating_sub(1);
-                if id == 0 {
-                    out.push('0');
-                    continue;
-                }
-                let lvl = delta
-                    .levels()
-                    .get((id.saturating_sub(1)) as usize)
-                    .copied()?;
-                match lvl {
-                    DeltaLevel::Succ(a) => {
-                        stack.push(LFrame::Lit(")"));
-                        stack.push(LFrame::Lvl(a, depth.saturating_add(1)));
-                        out.push_str("(succ ");
-                    }
-                    DeltaLevel::Max(a, b) => {
-                        stack.push(LFrame::Lit(")"));
-                        stack.push(LFrame::Lvl(b, depth.saturating_add(1)));
-                        stack.push(LFrame::Lit(" "));
-                        stack.push(LFrame::Lvl(a, depth.saturating_add(1)));
-                        out.push_str("(max ");
-                    }
-                    DeltaLevel::IMax(a, b) => {
-                        stack.push(LFrame::Lit(")"));
-                        stack.push(LFrame::Lvl(b, depth.saturating_add(1)));
-                        stack.push(LFrame::Lit(" "));
-                        stack.push(LFrame::Lvl(a, depth.saturating_add(1)));
-                        out.push_str("(imax ");
-                    }
-                    DeltaLevel::Param(p) => {
-                        out.push_str(&escape_audit_text(&delta.display_name(p)));
-                    }
-                }
-            }
+    format_level_iter(lid, MAX_DELTA_RECURSION_DEPTH, budget, |id| {
+        if id == 0 {
+            return Some(LevelStep::Zero);
         }
+        let lvl = delta
+            .levels()
+            .get((id.saturating_sub(1)) as usize)
+            .copied()?;
+        Some(match lvl {
+            DeltaLevel::Succ(a) => LevelStep::Unary("(succ ", a),
+            DeltaLevel::Max(a, b) => LevelStep::Binary("(max ", a, b),
+            DeltaLevel::IMax(a, b) => LevelStep::Binary("(imax ", a, b),
+            DeltaLevel::Param(p) => LevelStep::Param(delta.display_name(p)),
+        })
+    })
+}
+
+fn append_const_expr<L: Copy>(
+    out: &mut String,
+    raw_name: &str,
+    us: &[L],
+    mut fmt_level: impl FnMut(L) -> Option<String>,
+) -> Option<()> {
+    out.push_str(&escape_audit_text(raw_name));
+    if !us.is_empty() {
+        out.push_str(".{");
+        for (idx, &u) in us.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            let ls = fmt_level(u)?;
+            out.push_str(&ls);
+        }
+        out.push('}');
     }
-    Some(out)
+    Some(())
+}
+
+fn push_binder_expr(
+    stack: &mut Vec<PrintFrame>,
+    out: &mut String,
+    prefix: &'static str,
+    sep: &'static str,
+    delims: (&'static str, &'static str),
+    raw_name: &str,
+    ty: u64,
+    body: u64,
+    next_d: usize,
+) {
+    let (l, r) = delims;
+    let bname = escape_audit_text(raw_name);
+    let bname_disp = if bname.is_empty() {
+        "_".to_string()
+    } else {
+        bname
+    };
+    stack.push(PrintFrame::Emit(")"));
+    stack.push(PrintFrame::Expr(body, next_d));
+    stack.push(PrintFrame::Emit(sep));
+    stack.push(PrintFrame::Emit(r));
+    stack.push(PrintFrame::Expr(ty, next_d));
+    stack.push(PrintFrame::Emit(" : "));
+    stack.push(PrintFrame::EmitOwned(bname_disp));
+    stack.push(PrintFrame::Emit(l));
+    out.push_str(prefix);
+}
+
+fn push_proj_expr(
+    stack: &mut Vec<PrintFrame>,
+    out: &mut String,
+    raw_type_name: &str,
+    idx: u64,
+    struct_expr: u64,
+    next_d: usize,
+) {
+    let fq = escape_audit_text(raw_type_name);
+    stack.push(PrintFrame::Emit(")"));
+    stack.push(PrintFrame::Expr(struct_expr, next_d));
+    out.push_str(&format!("(proj {fq}.{idx} "));
 }
 
 fn binder_delimiters(bi: BinderInfo) -> (&'static str, &'static str) {
@@ -1568,19 +1602,9 @@ fn format_export_expr_bounded(dag: &ExportDag, root: u64) -> Option<String> {
                         out.push_str(&format!("(Sort {lvl})"));
                     }
                     ExportExpr::Const { name, ref us } => {
-                        let fq = escape_audit_text(&dag.names().display(name));
-                        out.push_str(&fq);
-                        if !us.is_empty() {
-                            out.push_str(".{");
-                            for (idx, &u) in us.iter().enumerate() {
-                                if idx > 0 {
-                                    out.push_str(", ");
-                                }
-                                let ls = format_export_level(dag, u, &mut budget)?;
-                                out.push_str(&ls);
-                            }
-                            out.push('}');
-                        }
+                        append_const_expr(&mut out, &dag.names().display(name), us, |u| {
+                            format_export_level(dag, u, &mut budget)
+                        })?;
                     }
                     ExportExpr::App { fn_expr, arg_expr } => {
                         let next_d = depth.saturating_add(1);
@@ -1595,49 +1619,33 @@ fn format_export_expr_bounded(dag: &ExportDag, root: u64) -> Option<String> {
                         binder_info,
                         ty,
                         body,
-                    } => {
-                        let next_d = depth.saturating_add(1);
-                        let (l, r) = binder_delimiters(binder_info);
-                        let bname = escape_audit_text(&dag.names().display(binder_name));
-                        let bname_disp = if bname.is_empty() {
-                            "_".to_string()
-                        } else {
-                            bname
-                        };
-                        stack.push(PrintFrame::Emit(")"));
-                        stack.push(PrintFrame::Expr(body, next_d));
-                        stack.push(PrintFrame::Emit(" => "));
-                        stack.push(PrintFrame::Emit(r));
-                        stack.push(PrintFrame::Expr(ty, next_d));
-                        stack.push(PrintFrame::Emit(" : "));
-                        stack.push(PrintFrame::EmitOwned(bname_disp));
-                        stack.push(PrintFrame::Emit(l));
-                        out.push_str("(fun ");
-                    }
+                    } => push_binder_expr(
+                        &mut stack,
+                        &mut out,
+                        "(fun ",
+                        " => ",
+                        binder_delimiters(binder_info),
+                        &dag.names().display(binder_name),
+                        ty,
+                        body,
+                        depth.saturating_add(1),
+                    ),
                     ExportExpr::ForallE {
                         binder_name,
                         binder_info,
                         ty,
                         body,
-                    } => {
-                        let next_d = depth.saturating_add(1);
-                        let (l, r) = binder_delimiters(binder_info);
-                        let bname = escape_audit_text(&dag.names().display(binder_name));
-                        let bname_disp = if bname.is_empty() {
-                            "_".to_string()
-                        } else {
-                            bname
-                        };
-                        stack.push(PrintFrame::Emit(")"));
-                        stack.push(PrintFrame::Expr(body, next_d));
-                        stack.push(PrintFrame::Emit(", "));
-                        stack.push(PrintFrame::Emit(r));
-                        stack.push(PrintFrame::Expr(ty, next_d));
-                        stack.push(PrintFrame::Emit(" : "));
-                        stack.push(PrintFrame::EmitOwned(bname_disp));
-                        stack.push(PrintFrame::Emit(l));
-                        out.push_str("(forall ");
-                    }
+                    } => push_binder_expr(
+                        &mut stack,
+                        &mut out,
+                        "(forall ",
+                        ", ",
+                        binder_delimiters(binder_info),
+                        &dag.names().display(binder_name),
+                        ty,
+                        body,
+                        depth.saturating_add(1),
+                    ),
                     ExportExpr::LetE {
                         decl_name,
                         ty,
@@ -1674,13 +1682,14 @@ fn format_export_expr_bounded(dag: &ExportDag, root: u64) -> Option<String> {
                         type_name,
                         idx,
                         struct_expr,
-                    } => {
-                        let next_d = depth.saturating_add(1);
-                        let fq = escape_audit_text(&dag.names().display(type_name));
-                        stack.push(PrintFrame::Emit(")"));
-                        stack.push(PrintFrame::Expr(struct_expr, next_d));
-                        out.push_str(&format!("(proj {fq}.{idx} "));
-                    }
+                    } => push_proj_expr(
+                        &mut stack,
+                        &mut out,
+                        &dag.names().display(type_name),
+                        idx,
+                        struct_expr,
+                        depth.saturating_add(1),
+                    ),
                     ExportExpr::MData { inner } => {
                         stack.push(PrintFrame::Expr(inner, depth.saturating_add(1)));
                     }
@@ -1712,19 +1721,9 @@ fn format_delta_expr_bounded(delta: &BinaryDeltaExport, root: u32) -> Option<Str
                         out.push_str(&format!("(Sort {lvl})"));
                     }
                     DeltaExpr::Const { name, ref us } => {
-                        let fq = escape_audit_text(&delta.display_name(name));
-                        out.push_str(&fq);
-                        if !us.is_empty() {
-                            out.push_str(".{");
-                            for (idx, &u) in us.iter().enumerate() {
-                                if idx > 0 {
-                                    out.push_str(", ");
-                                }
-                                let ls = format_delta_level(delta, u, &mut budget)?;
-                                out.push_str(&ls);
-                            }
-                            out.push('}');
-                        }
+                        append_const_expr(&mut out, &delta.display_name(name), us, |u| {
+                            format_delta_level(delta, u, &mut budget)
+                        })?;
                     }
                     DeltaExpr::App { fn_expr, arg_expr } => {
                         let next_d = depth.saturating_add(1);
@@ -1739,49 +1738,33 @@ fn format_delta_expr_bounded(delta: &BinaryDeltaExport, root: u32) -> Option<Str
                         binder_info,
                         ty,
                         body,
-                    } => {
-                        let next_d = depth.saturating_add(1);
-                        let (l, r) = binder_delimiters_u8(binder_info);
-                        let bname = escape_audit_text(&delta.display_name(binder_name));
-                        let bname_disp = if bname.is_empty() {
-                            "_".to_string()
-                        } else {
-                            bname
-                        };
-                        stack.push(PrintFrame::Emit(")"));
-                        stack.push(PrintFrame::Expr(u64::from(body), next_d));
-                        stack.push(PrintFrame::Emit(" => "));
-                        stack.push(PrintFrame::Emit(r));
-                        stack.push(PrintFrame::Expr(u64::from(ty), next_d));
-                        stack.push(PrintFrame::Emit(" : "));
-                        stack.push(PrintFrame::EmitOwned(bname_disp));
-                        stack.push(PrintFrame::Emit(l));
-                        out.push_str("(fun ");
-                    }
+                    } => push_binder_expr(
+                        &mut stack,
+                        &mut out,
+                        "(fun ",
+                        " => ",
+                        binder_delimiters_u8(binder_info),
+                        &delta.display_name(binder_name),
+                        u64::from(ty),
+                        u64::from(body),
+                        depth.saturating_add(1),
+                    ),
                     DeltaExpr::ForallE {
                         binder_name,
                         binder_info,
                         ty,
                         body,
-                    } => {
-                        let next_d = depth.saturating_add(1);
-                        let (l, r) = binder_delimiters_u8(binder_info);
-                        let bname = escape_audit_text(&delta.display_name(binder_name));
-                        let bname_disp = if bname.is_empty() {
-                            "_".to_string()
-                        } else {
-                            bname
-                        };
-                        stack.push(PrintFrame::Emit(")"));
-                        stack.push(PrintFrame::Expr(u64::from(body), next_d));
-                        stack.push(PrintFrame::Emit(", "));
-                        stack.push(PrintFrame::Emit(r));
-                        stack.push(PrintFrame::Expr(u64::from(ty), next_d));
-                        stack.push(PrintFrame::Emit(" : "));
-                        stack.push(PrintFrame::EmitOwned(bname_disp));
-                        stack.push(PrintFrame::Emit(l));
-                        out.push_str("(forall ");
-                    }
+                    } => push_binder_expr(
+                        &mut stack,
+                        &mut out,
+                        "(forall ",
+                        ", ",
+                        binder_delimiters_u8(binder_info),
+                        &delta.display_name(binder_name),
+                        u64::from(ty),
+                        u64::from(body),
+                        depth.saturating_add(1),
+                    ),
                     DeltaExpr::LetE {
                         decl_name,
                         ty,
@@ -1820,13 +1803,14 @@ fn format_delta_expr_bounded(delta: &BinaryDeltaExport, root: u32) -> Option<Str
                         type_name,
                         idx,
                         struct_expr,
-                    } => {
-                        let next_d = depth.saturating_add(1);
-                        let fq = escape_audit_text(&delta.display_name(type_name));
-                        stack.push(PrintFrame::Emit(")"));
-                        stack.push(PrintFrame::Expr(u64::from(struct_expr), next_d));
-                        out.push_str(&format!("(proj {fq}.{idx} "));
-                    }
+                    } => push_proj_expr(
+                        &mut stack,
+                        &mut out,
+                        &delta.display_name(type_name),
+                        idx,
+                        u64::from(struct_expr),
+                        depth.saturating_add(1),
+                    ),
                 }
             }
         }
@@ -1851,6 +1835,28 @@ struct RawDeclNode {
     text_truncated_to_hash: bool,
 }
 
+fn render_decl_texts<T: Copy>(
+    kind: ExportDeclKind,
+    type_expr: T,
+    value_expr: Option<T>,
+    hashes_only: bool,
+    mut format_expr: impl FnMut(T) -> Option<String>,
+) -> (Option<String>, Option<String>, bool) {
+    if hashes_only {
+        return (None, None, false);
+    }
+    let t_txt = format_expr(type_expr);
+    let mut truncated = t_txt.is_none();
+    let v_txt = non_thm_value_expr(kind, value_expr).and_then(|v| {
+        let rendered = format_expr(v);
+        if rendered.is_none() {
+            truncated = true;
+        }
+        rendered
+    });
+    (t_txt, v_txt, truncated)
+}
+
 fn build_export_decl_node(
     dag: &ExportDag,
     decl: &ExportDecl,
@@ -1864,42 +1870,13 @@ fn build_export_decl_node(
         .collect();
     let (type_digest, value_digest, content_digest) = compute_export_decl_audit_hashes(dag, decl)?;
     let direct_deps = collect_export_decl_deps(dag, decl)?;
-    let (type_text, value_text, text_truncated_to_hash) = if hashes_only {
-        (None, None, false)
-    } else {
-        let t_txt = format_export_expr_bounded(dag, decl.type_expr);
-        let mut truncated = t_txt.is_none();
-        let v_txt = match (decl.kind, decl.value_expr) {
-            (ExportDeclKind::Thm, _) => None,
-            (
-                ExportDeclKind::Axiom
-                | ExportDeclKind::Def
-                | ExportDeclKind::Opaque
-                | ExportDeclKind::Quot
-                | ExportDeclKind::Ind
-                | ExportDeclKind::Ctor
-                | ExportDeclKind::Rec,
-                Some(v),
-            ) => {
-                let rendered = format_export_expr_bounded(dag, v);
-                if rendered.is_none() {
-                    truncated = true;
-                }
-                rendered
-            }
-            (
-                ExportDeclKind::Axiom
-                | ExportDeclKind::Def
-                | ExportDeclKind::Opaque
-                | ExportDeclKind::Quot
-                | ExportDeclKind::Ind
-                | ExportDeclKind::Ctor
-                | ExportDeclKind::Rec,
-                None,
-            ) => None,
-        };
-        (t_txt, v_txt, truncated)
-    };
+    let (type_text, value_text, text_truncated_to_hash) = render_decl_texts(
+        decl.kind,
+        decl.type_expr,
+        decl.value_expr,
+        hashes_only,
+        |e| format_export_expr_bounded(dag, e),
+    );
     Ok(RawDeclNode {
         raw_name,
         kind: decl.kind,
@@ -1929,42 +1906,13 @@ fn build_delta_decl_node(
     let (type_digest, value_digest, content_digest) =
         compute_delta_decl_audit_hashes(delta, tables, decl)?;
     let direct_deps = collect_delta_decl_deps(delta, decl)?;
-    let (type_text, value_text, text_truncated_to_hash) = if hashes_only {
-        (None, None, false)
-    } else {
-        let t_txt = format_delta_expr_bounded(delta, decl.type_expr);
-        let mut truncated = t_txt.is_none();
-        let v_txt = match (decl.kind, decl.value_expr) {
-            (ExportDeclKind::Thm, _) => None,
-            (
-                ExportDeclKind::Axiom
-                | ExportDeclKind::Def
-                | ExportDeclKind::Opaque
-                | ExportDeclKind::Quot
-                | ExportDeclKind::Ind
-                | ExportDeclKind::Ctor
-                | ExportDeclKind::Rec,
-                Some(v),
-            ) => {
-                let rendered = format_delta_expr_bounded(delta, v);
-                if rendered.is_none() {
-                    truncated = true;
-                }
-                rendered
-            }
-            (
-                ExportDeclKind::Axiom
-                | ExportDeclKind::Def
-                | ExportDeclKind::Opaque
-                | ExportDeclKind::Quot
-                | ExportDeclKind::Ind
-                | ExportDeclKind::Ctor
-                | ExportDeclKind::Rec,
-                None,
-            ) => None,
-        };
-        (t_txt, v_txt, truncated)
-    };
+    let (type_text, value_text, text_truncated_to_hash) = render_decl_texts(
+        decl.kind,
+        decl.type_expr,
+        decl.value_expr,
+        hashes_only,
+        |e| format_delta_expr_bounded(delta, e),
+    );
     Ok(RawDeclNode {
         raw_name,
         kind: decl.kind,
@@ -1985,6 +1933,22 @@ enum DeclSourceRef {
     DeltaIdx(usize),
 }
 
+fn insert_unique_decl(
+    decl_index: &mut BTreeMap<String, DeclSourceRef>,
+    fq: String,
+    src_ref: DeclSourceRef,
+    msg_prefix: &str,
+    msg_suffix: &str,
+) -> Result<(), WitnessCheckError> {
+    if decl_index.insert(fq.clone(), src_ref).is_some() {
+        return Err(werr(
+            E_SHOW_SHADOWED_DECL,
+            format!("{msg_prefix}`{}`{msg_suffix}", escape_audit_text(&fq)),
+        ));
+    }
+    Ok(())
+}
+
 fn assemble_audit_report(
     input_format: ShowExportInputFormat,
     hashes_only: bool,
@@ -1999,36 +1963,24 @@ fn assemble_audit_report(
     let mut decl_index: BTreeMap<String, DeclSourceRef> = BTreeMap::new();
     if let Some(dag) = base_dag {
         for &nm in dag.decl_order() {
-            let fq = dag.names().display(nm);
-            if decl_index
-                .insert(fq.clone(), DeclSourceRef::BaseExport(nm))
-                .is_some()
-            {
-                return Err(werr(
-                    E_SHOW_SHADOWED_DECL,
-                    format!(
-                        "duplicate canonical declaration `{}` in export DAG",
-                        escape_audit_text(&fq)
-                    ),
-                ));
-            }
+            insert_unique_decl(
+                &mut decl_index,
+                dag.names().display(nm),
+                DeclSourceRef::BaseExport(nm),
+                "duplicate canonical declaration ",
+                " in export DAG",
+            )?;
         }
     }
     if let Some((d, _)) = delta {
         for (idx, decl) in d.decls().iter().enumerate() {
-            let fq = d.display_name(decl.name);
-            if decl_index
-                .insert(fq.clone(), DeclSourceRef::DeltaIdx(idx))
-                .is_some()
-            {
-                return Err(werr(
-                    E_SHOW_SHADOWED_DECL,
-                    format!(
-                        "NLD1 delta declaration `{}` shadows an existing declaration",
-                        escape_audit_text(&fq)
-                    ),
-                ));
-            }
+            insert_unique_decl(
+                &mut decl_index,
+                d.display_name(decl.name),
+                DeclSourceRef::DeltaIdx(idx),
+                "NLD1 delta declaration ",
+                " shadows an existing declaration",
+            )?;
         }
     }
 
@@ -2351,88 +2303,21 @@ pub fn show_nld1_export(
     }
 }
 
-fn read_file_bounded(
-    path: &str,
-    max_bytes: usize,
-    flag_label: &str,
-) -> Result<Vec<u8>, WitnessCheckError> {
-    let file = fs::File::open(path)
-        .map_err(|e| werr("E_IO", format!("failed opening {flag_label} `{path}`: {e}")))?;
-    let meta = file.metadata().map_err(|e| {
-        werr(
-            "E_IO",
-            format!("fstat failed for {flag_label} `{path}`: {e}"),
-        )
-    })?;
-    if !meta.is_file() {
-        return Err(werr(
-            "E_IO",
-            format!("{flag_label} `{path}` must be a regular file"),
-        ));
-    }
-    let mut buf = Vec::new();
-    let limit = (max_bytes as u64).saturating_add(1);
-    file.take(limit)
-        .read_to_end(&mut buf)
-        .map_err(|e| werr("E_IO", format!("failed reading {flag_label} `{path}`: {e}")))?;
-    if buf.len() > max_bytes {
-        return Err(werr(
-            "E_IO",
-            format!("{flag_label} `{path}` exceeds {max_bytes}-byte cap"),
-        ));
-    }
-    Ok(buf)
-}
-
-fn check_show_flags(rest: &[String]) -> Result<(), WitnessCheckError> {
-    const VALUE_FLAGS: &[&str] = &[
-        "--show",
-        "--ndjson",
-        "--nld1",
-        "--base-ndjson",
-        "--max-export-bytes",
-    ];
-    const BOOL_FLAGS: &[&str] = &["--hashes"];
-    let mut seen_bool = BTreeSet::new();
-    let mut seen_val = BTreeSet::new();
-    let mut idx = 0usize;
-    while idx < rest.len() {
-        let tok = rest[idx].as_str();
-        if VALUE_FLAGS.contains(&tok) {
-            if !seen_val.insert(tok) {
-                return Err(werr(
-                    "E_USAGE",
-                    format!("show-export: duplicate flag `{tok}`"),
-                ));
-            }
-            if idx + 1 >= rest.len() {
-                return Err(werr(
-                    "E_USAGE",
-                    format!("show-export: flag `{tok}` requires a value"),
-                ));
-            }
-            idx += 2;
-        } else if BOOL_FLAGS.contains(&tok) {
-            if !seen_bool.insert(tok) {
-                return Err(werr(
-                    "E_USAGE",
-                    format!("show-export: duplicate flag `{tok}`"),
-                ));
-            }
-            idx += 1;
-        } else {
-            return Err(werr(
-                "E_USAGE",
-                format!("show-export: unknown argument `{tok}`"),
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// CLI handler for `noble-witness-check show-export` and top-level `noble-witness-check --show <root>`.
 pub fn run_show_export_cli(rest: &[String]) -> Result<ShowExportAuditReport, WitnessCheckError> {
-    check_show_flags(rest)?;
+    check_cli_flags_with_bools(
+        "show-export",
+        rest,
+        &[
+            "--show",
+            "--ndjson",
+            "--nld1",
+            "--base-ndjson",
+            "--max-export-bytes",
+        ],
+        &["--hashes"],
+        "E_USAGE",
+    )?;
     let root = cli_arg_val_checked(rest, "--show")
         .map_err(|e| werr("E_USAGE", e.message))?
         .ok_or_else(|| werr("E_USAGE", "show-export requires --show <ROOT>"))?;

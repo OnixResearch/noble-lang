@@ -421,19 +421,15 @@ fn should_passthrough_with_help(
         || first.is_some_and(|s| subcommands.contains(&s))
 }
 
-fn should_passthrough_build(explicit_bin_dir: Option<&Path>, rest: &[String]) -> bool {
-    should_passthrough_with_help(
-        explicit_bin_dir,
-        rest,
-        &[
-            "compile-store-world",
-            "compile-store-world-regalloc",
-            "build-unikernel",
-            "lower-nssa",
-            "lower-store-world",
-        ],
-    )
-}
+const PASSTHROUGH_BUILD_SUBCMDS: &[&str] = &[
+    "compile-store-world",
+    "compile-store-world-regalloc",
+    "build-unikernel",
+    "lower-nssa",
+    "lower-store-world",
+];
+
+const PASSTHROUGH_PACK_SUBCMDS: &[&str] = &["pack-so", "pack-fat", "pack-elf", "sign"];
 
 fn should_passthrough_verify(rest: &[String]) -> bool {
     matches!(
@@ -446,14 +442,6 @@ fn should_passthrough_verify(rest: &[String]) -> bool {
                 | "verify-option-b-export"
                 | "verify-lms-manifest"
         )
-    )
-}
-
-fn should_passthrough_pack(explicit_bin_dir: Option<&Path>, rest: &[String]) -> bool {
-    should_passthrough_with_help(
-        explicit_bin_dir,
-        rest,
-        &["pack-so", "pack-fat", "pack-elf", "sign"],
     )
 }
 
@@ -608,7 +596,11 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
             Ok(0)
         }
         "build" => dispatch_or_workflow(
-            should_passthrough_build(explicit_bin_dir.as_deref(), rest),
+            should_passthrough_with_help(
+                explicit_bin_dir.as_deref(),
+                rest,
+                PASSTHROUGH_BUILD_SUBCMDS,
+            ),
             SiblingBinary::NobleLower,
             explicit_bin_dir.as_deref(),
             rest,
@@ -624,7 +616,11 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
             }
         }
         "pack" => dispatch_or_workflow(
-            should_passthrough_pack(explicit_bin_dir.as_deref(), rest),
+            should_passthrough_with_help(
+                explicit_bin_dir.as_deref(),
+                rest,
+                PASSTHROUGH_PACK_SUBCMDS,
+            ),
             SiblingBinary::NoblePack,
             explicit_bin_dir.as_deref(),
             rest,
@@ -1664,17 +1660,32 @@ fn validate_golden_npkg_compact_witness_v1() -> Result<String, CliError> {
     Ok(encode_hex(h.finalize().as_bytes()))
 }
 
+fn ensure_not_symlink_meta(
+    meta: &fs::Metadata,
+    path: &Path,
+    verb: &str,
+    label: &str,
+) -> Result<(), CliError> {
+    ensure_cli_ok(
+        !meta.file_type().is_symlink(),
+        "E_NOBLE_SYMLINK_REJECTED",
+        || format!("refusing to {verb} for {label}: `{}`", path.display()),
+    )
+}
+
+fn apply_linux_nofollow(open_opts: &mut fs::OpenOptions) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(0x20000); // O_NOFOLLOW (zero symlink TOCTOU)
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = open_opts;
+}
+
 fn write_regular_file_no_symlink(path: &Path, bytes: &[u8], label: &str) -> Result<(), CliError> {
     if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(CliError::fail(
-                "E_NOBLE_SYMLINK_REJECTED",
-                format!(
-                    "refusing to write through symlink for {label}: `{}`",
-                    path.display()
-                ),
-            ));
-        }
+        ensure_not_symlink_meta(&meta, path, "write through symlink", label)?;
         ensure_regular_file_type(
             &meta,
             path,
@@ -1683,11 +1694,7 @@ fn write_regular_file_no_symlink(path: &Path, bytes: &[u8], label: &str) -> Resu
     }
     let mut open_opts = fs::OpenOptions::new();
     open_opts.write(true).create(true).truncate(true);
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open_opts.custom_flags(0x20000); // O_NOFOLLOW (zero symlink TOCTOU)
-    }
+    apply_linux_nofollow(&mut open_opts);
     let mut file = open_opts.open(path).map_err(|e| {
         CliError::fail(
             "E_NOBLE_IO_WRITE",
@@ -1718,12 +1725,7 @@ fn read_regular_file_bounded(
             format!("failed to stat {label} `{}`: {e}", path.display()),
         )
     })?;
-    if meta.file_type().is_symlink() {
-        return Err(CliError::fail(
-            "E_NOBLE_SYMLINK_REJECTED",
-            format!("refusing to read symlink for {label}: `{}`", path.display()),
-        ));
-    }
+    ensure_not_symlink_meta(&meta, path, "read symlink", label)?;
     ensure_regular_file_type(&meta, path, &format!("{label} is not a regular file"))?;
     if meta.len() > max_bytes {
         return Err(CliError::fail(
@@ -1738,11 +1740,7 @@ fn read_regular_file_bounded(
     }
     let mut open_opts = fs::OpenOptions::new();
     open_opts.read(true);
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open_opts.custom_flags(0x20000); // O_NOFOLLOW (zero symlink TOCTOU)
-    }
+    apply_linux_nofollow(&mut open_opts);
     let file = open_opts.open(path).map_err(|e| {
         CliError::fail(
             "E_NOBLE_IO_READ",
@@ -2180,13 +2178,14 @@ struct ValidatedManifestV2 {
     symbol_offsets: BTreeMap<String, u32>,
 }
 
+fn is_lower_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn decode_canonical_lower_hex32(hex: &str, label: &str) -> Result<[u8; 32], CliError> {
-    if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return Err(CliError::fail(
-            "E_NPKG_PINNED_SPEC_INVALID",
-            format!("{label} must be 64 lowercase hex characters"),
-        ));
-    }
+    ensure_cli_ok(is_lower_hex64(hex), "E_NPKG_PINNED_SPEC_INVALID", || {
+        format!("{label} must be 64 lowercase hex characters")
+    })?;
     decode_hex32_strict(hex).map_err(|e| {
         CliError::fail(
             "E_NPKG_PINNED_SPEC_INVALID",
@@ -2252,20 +2251,14 @@ fn parse_pinned_spec_manifest_v2_strict(raw_json: &str) -> Result<ValidatedManif
             ),
         ));
     }
-    let parsed_abi_id = match abi_id {
-        None => None,
-        Some(hex) => Some(decode_canonical_lower_hex32(
-            &hex,
-            "pinned_spec_manifest.abi_id",
-        )?),
-    };
-    let parsed_contract_id = match contract_id {
-        None => None,
-        Some(hex) => Some(decode_canonical_lower_hex32(
-            &hex,
-            "pinned_spec_manifest.contract_id",
-        )?),
-    };
+    let parsed_abi_id = abi_id
+        .as_deref()
+        .map(|h| decode_canonical_lower_hex32(h, "pinned_spec_manifest.abi_id"))
+        .transpose()?;
+    let parsed_contract_id = contract_id
+        .as_deref()
+        .map(|h| decode_canonical_lower_hex32(h, "pinned_spec_manifest.contract_id"))
+        .transpose()?;
     let witness_mode = match (witness.as_deref(), symbol_receipts_blake3.as_deref()) {
         (None, None) => ManifestWitnessMode::SymbolReceiptsUnpinnedBundle,
         (Some("none"), None) => ManifestWitnessMode::BytesOnly,
@@ -2635,27 +2628,55 @@ fn cmd_recipe_inspect(args: &[String]) -> Result<(), CliError> {
             });
             emit_json_value(&out)?;
         }
-        OutputFormat::Text => {
-            println!("Noble Recipe Inspection ({})", path.display());
-            println!("  NOTICE                 : {NOTICE}");
-            println!("  schema                 : {schema}");
-            println!("  recipe_blake3          : {recipe_blake3}");
-            println!("  transform              : {}", transform.as_str());
-            println!("  rule_count             : {}", rule_hashes.len());
-            println!("  pinned_toolchain_b3    : {pinned_toolchain_blake3}");
-            println!("  parent_blake3          : {parent_blake3}");
-            println!("  expected_output_blake3 : {expected_output_blake3}");
-            println!("  parent_ssa_blake3      : {parent_canonical_ssa_blake3}");
-            println!("  expected_ssa_blake3    : {expected_canonical_ssa_blake3}");
-            println!("  parent_contract_id     : {parent_contract_id}");
-            println!("  expected_contract_id   : {expected_contract_id}");
-            println!("  parent_abi_id          : {parent_abi_id}");
-            println!("  expected_abi_id        : {expected_abi_id}");
-            println!("  verified_recipe_digest : true");
-            println!("  execution_admitted     : false");
-        }
+        OutputFormat::Text => print_kv_report(
+            &format!("Noble Recipe Inspection ({})", path.display()),
+            22,
+            &[
+                ("NOTICE", NOTICE.to_string()),
+                ("schema", schema),
+                ("recipe_blake3", recipe_blake3),
+                ("transform", transform.as_str().to_string()),
+                ("rule_count", rule_hashes.len().to_string()),
+                ("pinned_toolchain_b3", pinned_toolchain_blake3),
+                ("parent_blake3", parent_blake3),
+                ("expected_output_blake3", expected_output_blake3),
+                ("parent_ssa_blake3", parent_canonical_ssa_blake3),
+                ("expected_ssa_blake3", expected_canonical_ssa_blake3),
+                ("parent_contract_id", parent_contract_id),
+                ("expected_contract_id", expected_contract_id),
+                ("parent_abi_id", parent_abi_id),
+                ("expected_abi_id", expected_abi_id),
+                ("verified_recipe_digest", "true".to_string()),
+                ("execution_admitted", "false".to_string()),
+            ],
+        ),
     }
     Ok(())
+}
+
+fn print_kv_report(header: &str, pad: usize, rows: &[(&str, String)]) {
+    println!("{header}");
+    for (k, v) in rows {
+        println!("  {k:<pad$} : {v}");
+    }
+}
+
+fn read_and_verify_recipe_parent(
+    in_file: &Path,
+    expected_parent_b3: &str,
+) -> Result<Vec<u8>, CliError> {
+    let input_bytes = read_regular_file_bounded(in_file, MAX_MANIFEST_FILE_BYTES, "input")?;
+    let actual_parent_b3 = encode_hex(blake3::hash(&input_bytes).as_bytes());
+    ensure_cli_ok(
+        actual_parent_b3 == expected_parent_b3,
+        "E_RECIPE_PARENT_MISMATCH",
+        || {
+            format!(
+                "input BLAKE3 `{actual_parent_b3}` disagrees with recipe parent_blake3 `{expected_parent_b3}`"
+            )
+        },
+    )?;
+    Ok(input_bytes)
 }
 
 fn cmd_recipe_cutoff(args: &[String]) -> Result<(), CliError> {
@@ -2702,15 +2723,18 @@ fn cmd_recipe_cutoff(args: &[String]) -> Result<(), CliError> {
             });
             emit_json_value(&out)?;
         }
-        OutputFormat::Text => {
-            println!("Noble 4-Layer Semantic Early Cutoff");
-            println!("  old_recipe_blake3      : {}", old_recipe.recipe_blake3);
-            println!("  new_recipe_blake3      : {}", new_recipe.recipe_blake3);
-            println!("  decision               : {decision_str}");
-            println!("  skip_lean_source_proof : {skip_lean_source_proof}");
-            println!("  skip_caller_reverify   : {skip_caller_reverify}");
-            println!("  reverify_target_abi    : {reverify_target_abi}");
-        }
+        OutputFormat::Text => print_kv_report(
+            "Noble 4-Layer Semantic Early Cutoff",
+            22,
+            &[
+                ("old_recipe_blake3", old_recipe.recipe_blake3),
+                ("new_recipe_blake3", new_recipe.recipe_blake3),
+                ("decision", decision_str.to_string()),
+                ("skip_lean_source_proof", skip_lean_source_proof.to_string()),
+                ("skip_caller_reverify", skip_caller_reverify.to_string()),
+                ("reverify_target_abi", reverify_target_abi.to_string()),
+            ],
+        ),
     }
     Ok(())
 }
@@ -2753,17 +2777,7 @@ fn cmd_recipe_verify(args: &[String]) -> Result<(), CliError> {
 
     let (replayed_mode, verified_output_bytes) = match (&input_path, &output_path) {
         (Some(in_file), None) => {
-            let input_bytes = read_regular_file_bounded(in_file, MAX_MANIFEST_FILE_BYTES, "input")?;
-            let actual_parent_b3 = encode_hex(blake3::hash(&input_bytes).as_bytes());
-            if actual_parent_b3 != recipe.parent_blake3 {
-                return Err(CliError::fail(
-                    "E_RECIPE_PARENT_MISMATCH",
-                    format!(
-                        "input BLAKE3 `{actual_parent_b3}` disagrees with recipe parent_blake3 `{}`",
-                        recipe.parent_blake3
-                    ),
-                ));
-            }
+            let input_bytes = read_and_verify_recipe_parent(in_file, &recipe.parent_blake3)?;
             match recipe.transform {
                 RecipeTransformKind::AstAlphaRefactor => {
                     reject_duplicate_json_keys(&recipe.params_canonical_json)?;
@@ -2817,18 +2831,7 @@ fn cmd_recipe_verify(args: &[String]) -> Result<(), CliError> {
         }
         (maybe_in, Some(out_file_in)) => {
             if let Some(in_file) = maybe_in {
-                let input_bytes =
-                    read_regular_file_bounded(in_file, MAX_MANIFEST_FILE_BYTES, "input")?;
-                let actual_parent_b3 = encode_hex(blake3::hash(&input_bytes).as_bytes());
-                if actual_parent_b3 != recipe.parent_blake3 {
-                    return Err(CliError::fail(
-                        "E_RECIPE_PARENT_MISMATCH",
-                        format!(
-                            "input BLAKE3 `{actual_parent_b3}` disagrees with recipe parent_blake3 `{}`",
-                            recipe.parent_blake3
-                        ),
-                    ));
-                }
+                let _ = read_and_verify_recipe_parent(in_file, &recipe.parent_blake3)?;
             }
             let output_bytes =
                 read_regular_file_bounded(out_file_in, NPKG_MAX_FILE_BYTES, "output artifact")?;
@@ -3007,16 +3010,18 @@ fn cmd_recipe_replay_alpha(args: &[String]) -> Result<(), CliError> {
     let (cutoff_str, skip_lean_source_proof, skip_caller_reverify, reverify_target_abi, detail) =
         cutoff_metadata(&cutoff);
 
-    if let Some(dest) = &out_path {
-        write_regular_file_no_symlink(dest, renamed.as_bytes(), "alpha-renamed output")?;
-    }
     let canonical_recipe_json = recipe.to_canonical_json();
-    if let Some(r_dest) = &recipe_out_path {
-        write_regular_file_no_symlink(
-            r_dest,
+    for (dest_opt, bytes, label) in [
+        (&out_path, renamed.as_bytes(), "alpha-renamed output"),
+        (
+            &recipe_out_path,
             canonical_recipe_json.as_bytes(),
             "canonical recipe JSON",
-        )?;
+        ),
+    ] {
+        if let Some(dest) = dest_opt {
+            write_regular_file_no_symlink(dest, bytes, label)?;
+        }
     }
 
     let raw_bytes_changed = src != renamed;
@@ -3041,18 +3046,21 @@ fn cmd_recipe_replay_alpha(args: &[String]) -> Result<(), CliError> {
             });
             emit_json_value(&out)?;
         }
-        OutputFormat::Text => {
-            println!("ALPHA-RENAMED .nssa (noble-recipe/v1)");
-            println!("  recipe_blake3          : {}", recipe.recipe_blake3);
-            println!("  parent_blake3          : {parent_blake3}");
-            println!("  expected_output_blake3 : {expected_output_blake3}");
-            println!("  canonical_ssa_blake3   : {expected_canon}");
-            println!("  raw_bytes_changed      : {raw_bytes_changed}");
-            println!("  cutoff_decision        : {cutoff_str}");
-            println!("  skip_lean_source_proof : {skip_lean_source_proof}");
-            println!("  skip_caller_reverify   : {skip_caller_reverify}");
-            println!("  execution_admitted     : false");
-        }
+        OutputFormat::Text => print_kv_report(
+            "ALPHA-RENAMED .nssa (noble-recipe/v1)",
+            22,
+            &[
+                ("recipe_blake3", recipe.recipe_blake3),
+                ("parent_blake3", parent_blake3),
+                ("expected_output_blake3", expected_output_blake3),
+                ("canonical_ssa_blake3", expected_canon),
+                ("raw_bytes_changed", raw_bytes_changed.to_string()),
+                ("cutoff_decision", cutoff_str.to_string()),
+                ("skip_lean_source_proof", skip_lean_source_proof.to_string()),
+                ("skip_caller_reverify", skip_caller_reverify.to_string()),
+                ("execution_admitted", "false".to_string()),
+            ],
+        ),
     }
     Ok(())
 }
@@ -3140,37 +3148,41 @@ fn load_verified_npkg_with_provenance<'a>(
         })?;
     prov.verify_against_npkg_view(&view, raw_npkg)
         .map_err(|e| CliError::fail(e.code, format!("{label} provenance binding failed: {e}")))?;
-    let header_contract_hex = encode_hex(view.contract_id());
-    if header_contract_hex != prov.package_recipe.expected_contract_id {
-        return Err(CliError::fail(
-            E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE,
-            format!(
-                "{label} container header contract_id `{header_contract_hex}` disagrees with provenance expected_contract_id `{}`",
-                prov.package_recipe.expected_contract_id
-            ),
-        ));
-    }
-    let header_abi_hex = encode_hex(view.abi_id());
-    if header_abi_hex != prov.package_recipe.expected_abi_id {
-        return Err(CliError::fail(
-            E_NPKG_RECIPE_SLICE_MISMATCH,
-            format!(
-                "{label} container header abi_id `{header_abi_hex}` disagrees with provenance expected_abi_id `{}`",
-                prov.package_recipe.expected_abi_id
-            ),
-        ));
-    }
-    let header_artifact_hex = encode_hex(view.artifact_blake3());
-    if header_artifact_hex != prov.package_recipe.expected_output_blake3 {
-        return Err(CliError::fail(
-            E_NPKG_RECIPE_SLICE_MISMATCH,
-            format!(
-                "{label} container header artifact_blake3 `{header_artifact_hex}` disagrees with provenance expected_output_blake3 `{}`",
-                prov.package_recipe.expected_output_blake3
-            ),
-        ));
-    }
+    verify_npkg_header_matches_provenance(&view, &prov, label)?;
     Ok((view, prov))
+}
+
+fn verify_npkg_header_matches_provenance(
+    view: &NpkgContainerView<'_>,
+    prov: &NpkgRecipeProvenanceV1,
+    label: &str,
+) -> Result<(), CliError> {
+    let checks: [(&str, &str, String, &str); 3] = [
+        (
+            E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE,
+            "contract_id",
+            encode_hex(view.contract_id()),
+            &prov.package_recipe.expected_contract_id,
+        ),
+        (
+            E_NPKG_RECIPE_SLICE_MISMATCH,
+            "abi_id",
+            encode_hex(view.abi_id()),
+            &prov.package_recipe.expected_abi_id,
+        ),
+        (
+            E_NPKG_RECIPE_SLICE_MISMATCH,
+            "artifact_blake3",
+            encode_hex(view.artifact_blake3()),
+            &prov.package_recipe.expected_output_blake3,
+        ),
+    ];
+    for (code, field, actual, expected) in checks {
+        ensure_cli_ok(actual == expected, code, || {
+            format!("{label} container header {field} `{actual}` disagrees with provenance `{expected}`")
+        })?;
+    }
+    Ok(())
 }
 
 fn cmd_npkg_diff(args: &[String]) -> Result<(), CliError> {
@@ -3416,35 +3428,7 @@ fn cmd_npkg_reproduce(args: &[String]) -> Result<(), CliError> {
         ));
     }
     let view_contract_hex = encode_hex(view.contract_id());
-    let view_abi_hex = encode_hex(view.abi_id());
-    let view_artifact_hex = encode_hex(view.artifact_blake3());
-    if view_contract_hex != prov.package_recipe.expected_contract_id {
-        return Err(CliError::fail(
-            E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE,
-            format!(
-                "npkg header contract_id `{view_contract_hex}` disagrees with provenance `{}`",
-                prov.package_recipe.expected_contract_id
-            ),
-        ));
-    }
-    if view_abi_hex != prov.package_recipe.expected_abi_id {
-        return Err(CliError::fail(
-            E_NPKG_RECIPE_SLICE_MISMATCH,
-            format!(
-                "npkg header abi_id `{view_abi_hex}` disagrees with provenance `{}`",
-                prov.package_recipe.expected_abi_id
-            ),
-        ));
-    }
-    if view_artifact_hex != prov.package_recipe.expected_output_blake3 {
-        return Err(CliError::fail(
-            E_NPKG_RECIPE_SLICE_MISMATCH,
-            format!(
-                "npkg header artifact_blake3 `{view_artifact_hex}` disagrees with provenance `{}`",
-                prov.package_recipe.expected_output_blake3
-            ),
-        ));
-    }
+    verify_npkg_header_matches_provenance(&view, &prov, "npkg")?;
     let actual_source_raw_b3 = encode_hex(blake3::hash(src_str.as_bytes()).as_bytes());
     let actual_canon_ssa_b3 = compute_alpha_canonical_ssa_blake3(&src_str);
 
@@ -3617,24 +3601,27 @@ fn cmd_npkg_reproduce(args: &[String]) -> Result<(), CliError> {
             });
             emit_json_value(&out)?;
         }
-        OutputFormat::Text => {
-            println!(
+        OutputFormat::Text => print_kv_report(
+            &format!(
                 "Noble .npkg Reproducibility Check ({})",
                 npkg_file.display()
-            );
-            println!("  NOTICE                     : {NOTICE}");
-            println!("  matched                    : {matched}");
-            println!("  provenance_blake3_matched  : {provenance_matched}");
-            println!("  expected_provenance_b3     : {}", prov.provenance_blake3);
-            println!(
-                "  reproduced_provenance_b3   : {}",
-                reproduced_prov.provenance_blake3
-            );
-            println!("  source_canonical_ssa_ok    : {pkg_ssa_matched}");
-            println!("  toolchain_matched          : {pkg_toolchain_matched}");
-            println!("  slices_verified            : {}", slice_reports.len());
-            println!("  execution_admitted         : false");
-        }
+            ),
+            26,
+            &[
+                ("NOTICE", NOTICE.to_string()),
+                ("matched", matched.to_string()),
+                ("provenance_blake3_matched", provenance_matched.to_string()),
+                ("expected_provenance_b3", prov.provenance_blake3.clone()),
+                (
+                    "reproduced_provenance_b3",
+                    reproduced_prov.provenance_blake3.clone(),
+                ),
+                ("source_canonical_ssa_ok", pkg_ssa_matched.to_string()),
+                ("toolchain_matched", pkg_toolchain_matched.to_string()),
+                ("slices_verified", slice_reports.len().to_string()),
+                ("execution_admitted", "false".to_string()),
+            ],
+        ),
     }
 
     if !matched {
@@ -4671,16 +4658,13 @@ impl NssaStaticChecker {
                     ));
                 }
                 let (_v, is_secret, _b) = self.resolve_operand(arg, line_no, col_no)?;
-                if is_secret {
-                    self.record_hazard(
-                        "H_CT_SECRET_BRANCH",
-                        "warning",
-                        line_no,
-                        col_no,
-                        format!("secret-dependent `break_if {arg}` leaks loop trip count"),
-                        "remove secret early-exit and accumulate a branchless mask",
-                    );
-                }
+                self.record_secret_branch_hazard(
+                    is_secret,
+                    line_no,
+                    col_no,
+                    || format!("secret-dependent `break_if {arg}` leaks loop trip count"),
+                    "remove secret early-exit and accumulate a branchless mask",
+                );
             } else if let Some(rest) = line.strip_prefix("buf.store_be.") {
                 self.parse_buf_store(rest, line_no, col_no)?;
             } else if let Some(rest) = line.strip_prefix("buf.store.") {
@@ -4898,15 +4882,12 @@ impl NssaStaticChecker {
             }
             // If `i64.ule %x, %bound` or `i64.ult %x, %bound` is evaluated against a bounded value,
             // mark `%x` as guarded-bounded for downstream loop audits.
-            if matches!(op_name.trim(), "ule" | "ult" | "sle" | "slt") && rb {
-                if let Some(lvar) = lv {
-                    self.bounded_vars.insert(lvar);
-                }
-            }
-            if matches!(op_name.trim(), "uge" | "ugt" | "sge" | "sgt") && lb {
-                if let Some(rvar) = rv {
-                    self.bounded_vars.insert(rvar);
-                }
+            if let Some(var) = match op_name.trim() {
+                "ule" | "ult" | "sle" | "slt" if rb => lv,
+                "uge" | "ugt" | "sge" | "sgt" if lb => rv,
+                _ => None,
+            } {
+                self.bounded_vars.insert(var);
             }
             let derived_bounded = match op_name.trim() {
                 "and" => lb || rb,
@@ -4945,7 +4926,7 @@ impl NssaStaticChecker {
         Ok(())
     }
 
-    fn parse_if_stmt(&mut self, rest: &str, line: usize, col: usize) -> Result<(), CliError> {
+    fn check_nesting_depth(&self, line: usize, col: usize) -> Result<(), CliError> {
         if self.nesting_depth >= MAX_NSSA_CHECK_NESTING_DEPTH {
             return Err(nssa_check_err(
                 "E_SW_NESTING_TOO_DEEP",
@@ -4956,6 +4937,24 @@ impl NssaStaticChecker {
                 ),
             ));
         }
+        Ok(())
+    }
+
+    fn record_secret_branch_hazard(
+        &mut self,
+        is_secret: bool,
+        line: usize,
+        col: usize,
+        msg: impl FnOnce() -> String,
+        fix: &'static str,
+    ) {
+        if is_secret {
+            self.record_hazard("H_CT_SECRET_BRANCH", "warning", line, col, msg(), fix);
+        }
+    }
+
+    fn parse_if_stmt(&mut self, rest: &str, line: usize, col: usize) -> Result<(), CliError> {
+        self.check_nesting_depth(line, col)?;
         let cond_str = rest
             .strip_suffix('{')
             .ok_or_else(|| {
@@ -4964,16 +4963,13 @@ impl NssaStaticChecker {
             .trim();
         let (_cv, cond_secret, _) = self.resolve_operand(cond_str, line, col)?;
         self.branch_count = self.branch_count.saturating_add(1);
-        if cond_secret {
-            self.record_hazard(
-                "H_CT_SECRET_BRANCH",
-                "warning",
-                line,
-                col,
-                format!("secret-dependent branch `if {cond_str}` violates constant-time discipline"),
-                "replace branch with branchless mask/select arithmetic (`i64.and`/`i64.or`/`i64.xor`)",
-            );
-        }
+        self.record_secret_branch_hazard(
+            cond_secret,
+            line,
+            col,
+            || format!("secret-dependent branch `if {cond_str}` violates constant-time discipline"),
+            "replace branch with branchless mask/select arithmetic (`i64.and`/`i64.or`/`i64.xor`)",
+        );
 
         let pre_defined = self.defined.clone();
         self.nesting_depth = self.nesting_depth.saturating_add(1);
@@ -5016,16 +5012,7 @@ impl NssaStaticChecker {
     }
 
     fn parse_for_stmt(&mut self, rest: &str, line: usize, col: usize) -> Result<(), CliError> {
-        if self.nesting_depth >= MAX_NSSA_CHECK_NESTING_DEPTH {
-            return Err(nssa_check_err(
-                "E_SW_NESTING_TOO_DEEP",
-                line,
-                col,
-                format!(
-                    "control-flow nesting depth exceeds maximum {MAX_NSSA_CHECK_NESTING_DEPTH}"
-                ),
-            ));
-        }
+        self.check_nesting_depth(line, col)?;
         let header = rest
             .strip_suffix('{')
             .ok_or_else(|| {
@@ -6670,14 +6657,7 @@ fn cmd_guard_nssa(args: &[String]) -> Result<u8, CliError> {
                 let val = args
                     .get(i + 1)
                     .ok_or_else(|| CliError::usage("--file requires a path argument"))?;
-                if val.trim().is_empty() {
-                    return Err(CliError::usage("--file requires a non-empty path"));
-                }
-                if use_stdin {
-                    set_unique_path(&mut stdin_label, "--file", val, "noble guard-nssa")?;
-                } else {
-                    file_paths.push(PathBuf::from(val));
-                }
+                push_guard_file_arg(val, "--file", use_stdin, &mut stdin_label, &mut file_paths)?;
                 i += 2;
             }
             "--cache" => take_unique_path_arg(
@@ -6704,14 +6684,13 @@ fn cmd_guard_nssa(args: &[String]) -> Result<u8, CliError> {
             }
             other => {
                 if let Some(val) = other.strip_prefix("--file=") {
-                    if val.trim().is_empty() {
-                        return Err(CliError::usage("--file= requires a non-empty path"));
-                    }
-                    if use_stdin {
-                        set_unique_path(&mut stdin_label, "--file", val, "noble guard-nssa")?;
-                    } else {
-                        file_paths.push(PathBuf::from(val));
-                    }
+                    push_guard_file_arg(
+                        val,
+                        "--file=",
+                        use_stdin,
+                        &mut stdin_label,
+                        &mut file_paths,
+                    )?;
                     i += 1;
                 } else if let Some(val) = other.strip_prefix("--cache=") {
                     set_unique_path(&mut cache_path, "--cache", val, "noble guard-nssa")?;
@@ -6765,12 +6744,7 @@ fn cmd_guard_nssa(args: &[String]) -> Result<u8, CliError> {
             validated_hints.as_ref(),
         )
         .map_err(|e| CliError::fail(e.code, e.message))?;
-        let ok = report.ok;
-        match format {
-            OutputFormat::Json => emit_json_value(&report)?,
-            OutputFormat::Text => print_guard_nssa_text(report),
-        }
-        return Ok(if ok { 0 } else { 1 });
+        return emit_guard_nssa_single(report, format);
     }
 
     if file_paths.is_empty() {
@@ -6797,12 +6771,7 @@ fn cmd_guard_nssa(args: &[String]) -> Result<u8, CliError> {
             validated_hints.as_ref(),
         )
         .map_err(|e| CliError::fail(e.code, e.message))?;
-        let ok = report.ok;
-        match format {
-            OutputFormat::Json => emit_json_value(&report)?,
-            OutputFormat::Text => print_guard_nssa_text(report),
-        }
-        return Ok(if ok { 0 } else { 1 });
+        return emit_guard_nssa_single(report, format);
     }
 
     // Batch mode for multiple `.nssa` files (used by pre-commit and `cargo xtask dev-check`).
@@ -7200,12 +7169,7 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
                         diag.severity, diag.code, diag.line, diag.message
                     );
                 }
-                if let Some(ref hints) = guard_report.distilled_hints {
-                    println!(
-                        "  distilled_hints           : {} matched (trust_role={}, execution_admitted={})",
-                        hints.matched_count, hints.trust_role, hints.execution_admitted
-                    );
-                }
+                print_distilled_hints_line(guard_report.distilled_hints.as_ref());
             }
         }
         return Ok(1);
@@ -7331,20 +7295,7 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
                         format!("Verus check_store_first_execution_admitted failed: {e:?}"),
                     )
                 })?;
-                let encoded = noble_store_core::bao_stream::encode_bao_stream(&fetched)
-                    .map_err(|e| CliError::fail("E_BAO_ENCODE", e.to_string()))?;
-                let mut bv = noble_store_core::bao_stream::BaoStreamVerifier::new(
-                    encoded.root_hash,
-                    encoded.total_len,
-                )
-                .map_err(|e| CliError::fail("E_BAO_INIT", e.to_string()))?;
-                for pkt in &encoded.packets {
-                    bv.verify_chunk(pkt)
-                        .map_err(|e| CliError::fail("E_BAO_CHUNK", e.to_string()))?;
-                }
-                let _ = bv
-                    .finish()
-                    .map_err(|e| CliError::fail("E_BAO_FINISH", e.to_string()))?;
+                let _ = verify_bao_stream_roundtrip(&fetched)?;
                 Some(noble_store_core::fleet_ca_store::format_mantle_castore_uri(
                     &root_digest,
                 ))
@@ -7384,12 +7335,7 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
                 "NOBLE BUILD-VERIFIED PASS: {label} (fn={primary_fn_name}, cache={cache_status}, codegen_skipped={early_cutoff_hit}, {elapsed_ms:.2} ms)"
             );
             println!("  canonical_fn_blake3       : {primary_fn_blake3}");
-            if let Some(ref hints) = guard_report.distilled_hints {
-                println!(
-                    "  distilled_hints           : {} matched (trust_role={}, execution_admitted={})",
-                    hints.matched_count, hints.trust_role, hints.execution_admitted
-                );
-            }
+            print_distilled_hints_line(guard_report.distilled_hints.as_ref());
             if let Some(l) = &lowering_opt {
                 println!(
                     "  lowering                  : {} ({} bytes, stack={} B, text_blake3={})",
@@ -8021,18 +7967,78 @@ fn write_regular_file_checked(path: &Path, bytes: &[u8]) -> Result<(), CliError>
     })
 }
 
-fn validate_ouroboros_hex64(hex_str: &str) -> Result<(), CliError> {
-    if hex_str.len() != 64
-        || !hex_str
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return Err(CliError::fail(
-            "E_OUROBOROS_MANIFEST_TAMPERED",
-            format!("invalid CAS blob digest `{hex_str}`"),
-        ));
+fn push_guard_file_arg(
+    val: &str,
+    flag_label: &str,
+    use_stdin: bool,
+    stdin_label: &mut Option<PathBuf>,
+    file_paths: &mut Vec<PathBuf>,
+) -> Result<(), CliError> {
+    if val.trim().is_empty() {
+        return Err(CliError::usage(format!(
+            "{flag_label} requires a non-empty path"
+        )));
+    }
+    if use_stdin {
+        set_unique_path(stdin_label, "--file", val, "noble guard-nssa")?;
+    } else {
+        file_paths.push(PathBuf::from(val));
     }
     Ok(())
+}
+
+fn emit_guard_nssa_single(report: NssaGuardReport, format: OutputFormat) -> Result<u8, CliError> {
+    let ok = report.ok;
+    match format {
+        OutputFormat::Json => emit_json_value(&report)?,
+        OutputFormat::Text => print_guard_nssa_text(report),
+    }
+    Ok(if ok { 0 } else { 1 })
+}
+
+fn print_distilled_hints_line(hints: Option<&DistilledHintsLookupReport>) {
+    if let Some(h) = hints {
+        println!(
+            "  distilled_hints           : {} matched (trust_role={}, execution_admitted={})",
+            h.matched_count, h.trust_role, h.execution_admitted
+        );
+    }
+}
+
+fn verify_bao_stream_roundtrip(bytes: &[u8]) -> Result<Vec<u8>, CliError> {
+    let encoded = noble_store_core::bao_stream::encode_bao_stream(bytes)
+        .map_err(|e| CliError::fail("E_BAO_ENCODE", e.to_string()))?;
+    let mut bv =
+        noble_store_core::bao_stream::BaoStreamVerifier::new(encoded.root_hash, encoded.total_len)
+            .map_err(|e| CliError::fail("E_BAO_INIT", e.to_string()))?;
+    for pkt in &encoded.packets {
+        bv.verify_chunk(pkt)
+            .map_err(|e| CliError::fail("E_BAO_CHUNK", e.to_string()))?;
+    }
+    bv.finish()
+        .map_err(|e| CliError::fail("E_BAO_FINISH", e.to_string()))
+}
+
+fn validate_ouroboros_hex64(hex_str: &str) -> Result<(), CliError> {
+    ensure_cli_ok(
+        is_lower_hex64(hex_str),
+        "E_OUROBOROS_MANIFEST_TAMPERED",
+        || format!("invalid CAS blob digest `{hex_str}`"),
+    )
+}
+
+fn emit_json_or_text(
+    format: OutputFormat,
+    payload: &Value,
+    render_text: impl FnOnce() -> String,
+) -> Result<(), CliError> {
+    match format {
+        OutputFormat::Json => emit_json_value(payload),
+        OutputFormat::Text => {
+            println!("{}", render_text());
+            Ok(())
+        }
+    }
 }
 
 fn cmd_ouroboros(args: &[String]) -> Result<(), CliError> {
@@ -8051,41 +8057,25 @@ fn cmd_ouroboros(args: &[String]) -> Result<(), CliError> {
 
     let mut store_dir: Option<PathBuf> = None;
     let mut repo_root: Option<PathBuf> = None;
-    let mut format = OutputFormat::Text;
-    let mut i = 0usize;
-    while i < rest.len() {
-        match rest[i].as_str() {
-            "--store-dir" => {
-                let val = rest
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--store-dir requires a directory path"))?;
-                store_dir = Some(PathBuf::from(val));
-                i += 2;
-            }
-            "--repo-root" => {
-                let val = rest
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--repo-root requires a directory path"))?;
-                repo_root = Some(PathBuf::from(val));
-                i += 2;
-            }
-            "--json" => {
-                format = OutputFormat::Json;
-                i += 1;
-            }
-            "-h" | "--help" => {
-                println!(
-                    "usage: noble ouroboros <bootstrap|verify|status> [--store-dir <DIR>] [--repo-root <DIR>] [--json]"
-                );
-                return Ok(());
-            }
-            other => {
-                return Err(CliError::usage(format!(
-                    "unknown argument `{other}` for `noble ouroboros {action}`"
-                )));
-            }
-        }
-    }
+    let cmd_label = format!("noble ouroboros {action}");
+    let flags = vec![
+        (
+            "--store-dir",
+            CliFlagTarget::path("a directory path", &mut store_dir),
+        ),
+        (
+            "--repo-root",
+            CliFlagTarget::path("a directory path", &mut repo_root),
+        ),
+    ];
+    let CliParseOutcome::Parsed(format) =
+        parse_cli_flags(rest, &cmd_label, flags, CliPositionalPath::None)?
+    else {
+        println!(
+            "usage: noble ouroboros <bootstrap|verify|status> [--store-dir <DIR>] [--repo-root <DIR>] [--json]"
+        );
+        return Ok(());
+    };
 
     match action {
         "status" => {
@@ -8196,21 +8186,17 @@ fn cmd_ouroboros(args: &[String]) -> Result<(), CliError> {
                 "root_merkle_blake3": encode_hex(bundle.snapshot.root_merkle_blake3()),
                 "receipt_blake3": encode_hex(bundle.receipt.receipt_blake3()),
             });
-            match format {
-                OutputFormat::Json => emit_json_value(&payload)?,
-                OutputFormat::Text => {
-                    println!(
-                        "NOBLE OUROBOROS BOOTSTRAP: dir={} nodes={} blobs={} step_reduction=-{} parent_reproofs={} receipt_blake3={}",
-                        dir.display(),
-                        bundle.snapshot.node_count(),
-                        bundle.cas_blobs.len(),
-                        bundle.hotswap.step_reduction(),
-                        bundle.snapshot.parent_reproofs_required(),
-                        encode_hex(bundle.receipt.receipt_blake3()),
-                    );
-                }
-            }
-            Ok(())
+            emit_json_or_text(format, &payload, || {
+                format!(
+                    "NOBLE OUROBOROS BOOTSTRAP: dir={} nodes={} blobs={} step_reduction=-{} parent_reproofs={} receipt_blake3={}",
+                    dir.display(),
+                    bundle.snapshot.node_count(),
+                    bundle.cas_blobs.len(),
+                    bundle.hotswap.step_reduction(),
+                    bundle.snapshot.parent_reproofs_required(),
+                    encode_hex(bundle.receipt.receipt_blake3()),
+                )
+            })
         }
         "verify" => {
             let dir = store_dir.ok_or_else(|| {
@@ -8287,19 +8273,15 @@ fn cmd_ouroboros(args: &[String]) -> Result<(), CliError> {
                 "four_way_parity": verified.receipt.four_way_parity(),
                 "receipt_blake3": encode_hex(verified.receipt.receipt_blake3()),
             });
-            match format {
-                OutputFormat::Json => emit_json_value(&payload)?,
-                OutputFormat::Text => {
-                    println!(
-                        "NOBLE OUROBOROS VERIFY: PASS dir={} nodes={} four_way_parity={} receipt_blake3={}",
-                        dir.display(),
-                        verified.snapshot.node_count(),
-                        verified.receipt.four_way_parity(),
-                        encode_hex(verified.receipt.receipt_blake3()),
-                    );
-                }
-            }
-            Ok(())
+            emit_json_or_text(format, &payload, || {
+                format!(
+                    "NOBLE OUROBOROS VERIFY: PASS dir={} nodes={} four_way_parity={} receipt_blake3={}",
+                    dir.display(),
+                    verified.snapshot.node_count(),
+                    verified.receipt.four_way_parity(),
+                    encode_hex(verified.receipt.receipt_blake3()),
+                )
+            })
         }
         other => Err(CliError::usage(format!(
             "unknown `noble ouroboros` subcommand `{other}` (expected `bootstrap`, `verify`, or `status`)"
@@ -8924,12 +8906,7 @@ fn build_static_x86_64_live_exec_elf(
         ([0x49, 0xB8], args[4]),
         ([0x49, 0xB9], args[5]),
     ];
-    for (op, val) in arg_opcodes {
-        stub.extend_from_slice(&op);
-        stub.extend_from_slice(&val.to_le_bytes());
-    }
-
-    // Load known sentinels into all 6 System V AMD64 callee-saved registers.
+    // Load all 6 arg registers + all 6 System V AMD64 callee-saved sentinels.
     let sentinel_opcodes: [([u8; 2], u64); 6] = [
         ([0x48, 0xBB], SENTINEL_RBX),
         ([0x48, 0xBD], SENTINEL_RBP),
@@ -8938,7 +8915,7 @@ fn build_static_x86_64_live_exec_elf(
         ([0x49, 0xBE], SENTINEL_R14),
         ([0x49, 0xBF], SENTINEL_R15),
     ];
-    for (op, val) in sentinel_opcodes {
+    for (op, val) in arg_opcodes.into_iter().chain(sentinel_opcodes) {
         stub.extend_from_slice(&op);
         stub.extend_from_slice(&val.to_le_bytes());
     }
@@ -9174,7 +9151,6 @@ fn run_store_live_exec_core(
     use noble_lower::flat_eval::eval_store_world_ast_flat_regions;
     use noble_lower::store_world_regalloc::compile_store_world_ssa_regalloc;
     use noble_ssa_ast::parse_store_world_ssa;
-    use noble_store_core::bao_stream::{encode_bao_stream, BaoStreamVerifier};
     use noble_verify_core::lean_kernel_nostd::DeltaCodeBinding;
     use noble_verify_core::npkg_core::NpkgFatLayoutMode;
     use noble_verify_core::npkg_v3_core::{
@@ -9246,26 +9222,20 @@ fn run_store_live_exec_core(
 
     // Step 2: Check CAS store (`<store-dir>/blobs/<contract_id>.npkg` + `index/<contract_id>.json`).
     let (cache_hit, index_entry, base_state) = if index_exists || blob_exists {
-        if !index_exists {
-            return Err(CliError::fail(
-                "E_STORE_INDEX_MISSING",
-                format!(
-                    "orphaned CAS blob `{}` without matching index `{}` (refusing silent recompile)",
-                    blob_path.display(),
-                    index_path.display()
-                ),
-            ));
-        }
-        if !blob_exists {
-            return Err(CliError::fail(
-                "E_STORE_BLOB_MISSING",
-                format!(
-                    "CAS index `{}` references missing blob `{}` (refusing silent recompile)",
-                    index_path.display(),
-                    blob_path.display()
-                ),
-            ));
-        }
+        ensure_cli_ok(index_exists, "E_STORE_INDEX_MISSING", || {
+            format!(
+                "orphaned CAS blob `{}` without matching index `{}` (refusing silent recompile)",
+                blob_path.display(),
+                index_path.display()
+            )
+        })?;
+        ensure_cli_ok(blob_exists, "E_STORE_BLOB_MISSING", || {
+            format!(
+                "CAS index `{}` references missing blob `{}` (refusing silent recompile)",
+                index_path.display(),
+                blob_path.display()
+            )
+        })?;
 
         // Warm path (early-cutoff reuse): skip compilation completely, verify index + blob pins!
         let idx_raw = read_regular_file_bounded(&index_path, MAX_MANIFEST_FILE_BYTES, "CAS index")?;
@@ -9312,18 +9282,16 @@ fn run_store_live_exec_core(
         }
 
         let base_state = load_or_init_store_live_lean_base(store_dir, false)?;
-        if encode_hex(&base_state.checkpoint.closure_blake3()) != *idx_base_closure {
-            return Err(CliError::fail(
-                "E_STORE_BASE_TAMPERED",
-                "cached Lean base closure digest disagrees with CAS index",
-            ));
-        }
-        if encode_hex(&base_state.meaning_pin) != *idx_meaning_closure {
-            return Err(CliError::fail(
-                "E_STORE_MEANING_TAMPERED",
-                "cached Lean meaning closure digest disagrees with CAS index",
-            ));
-        }
+        ensure_cli_ok(
+            encode_hex(&base_state.checkpoint.closure_blake3()) == *idx_base_closure,
+            "E_STORE_BASE_TAMPERED",
+            || "cached Lean base closure digest disagrees with CAS index".to_string(),
+        )?;
+        ensure_cli_ok(
+            encode_hex(&base_state.meaning_pin) == *idx_meaning_closure,
+            "E_STORE_MEANING_TAMPERED",
+            || "cached Lean meaning closure digest disagrees with CAS index".to_string(),
+        )?;
 
         (true, entry, base_state)
     } else {
@@ -9397,18 +9365,7 @@ fn run_store_live_exec_core(
         })?;
 
         // Bao stream + Verus Store-First gate before persisting into CAS.
-        let encoded_bao = encode_bao_stream(&raw_npkg_bytes)
-            .map_err(|e| CliError::fail("E_BAO_ENCODE", e.to_string()))?;
-        let mut bao_v = BaoStreamVerifier::new(encoded_bao.root_hash, encoded_bao.total_len)
-            .map_err(|e| CliError::fail("E_BAO_INIT", e.to_string()))?;
-        for pkt in &encoded_bao.packets {
-            bao_v
-                .verify_chunk(pkt)
-                .map_err(|e| CliError::fail("E_BAO_CHUNK", e.to_string()))?;
-        }
-        let verified_bao_bytes = bao_v
-            .finish()
-            .map_err(|e| CliError::fail("E_BAO_FINISH", e.to_string()))?;
+        let verified_bao_bytes = verify_bao_stream_roundtrip(&raw_npkg_bytes)?;
         let raw_hash = *blake3::hash(&raw_npkg_bytes).as_bytes();
         let bao_match = *blake3::hash(&verified_bao_bytes).as_bytes() == raw_hash;
         noble_verified_cores::store_core::check_store_first_execution_admitted(
@@ -10192,11 +10149,23 @@ struct RawReflectionGroup {
     spans: Vec<noble_store_core::reflective_ablation::StorePromotionCandidateSpan>,
 }
 
+fn candidate_spans_overlap(
+    a: &noble_store_core::reflective_ablation::StorePromotionCandidateSpan,
+    b: &noble_store_core::reflective_ablation::StorePromotionCandidateSpan,
+) -> bool {
+    noble_store_core::reflective_ablation::spans_overlap(
+        &a.file_path,
+        a.start_line,
+        a.end_line,
+        &b.file_path,
+        b.start_line,
+        b.end_line,
+    )
+}
+
 fn select_disjoint_spans(
     mut spans: Vec<noble_store_core::reflective_ablation::StorePromotionCandidateSpan>,
 ) -> Vec<noble_store_core::reflective_ablation::StorePromotionCandidateSpan> {
-    use noble_store_core::reflective_ablation::spans_overlap;
-
     spans.sort_by(|a, b| {
         a.file_path
             .cmp(&b.file_path)
@@ -10207,21 +10176,22 @@ fn select_disjoint_spans(
     let mut selected: Vec<noble_store_core::reflective_ablation::StorePromotionCandidateSpan> =
         Vec::new();
     for cand in spans {
-        let overlaps = selected.iter().any(|kept| {
-            spans_overlap(
-                &kept.file_path,
-                kept.start_line,
-                kept.end_line,
-                &cand.file_path,
-                cand.start_line,
-                cand.end_line,
-            )
-        });
-        if !overlaps {
+        if !selected
+            .iter()
+            .any(|kept| candidate_spans_overlap(kept, &cand))
+        {
             selected.push(cand);
         }
     }
     selected
+}
+
+fn scan_byte_run(bytes: &[u8], start: usize, pred: impl Fn(u8) -> bool) -> usize {
+    let mut end = start;
+    while end < bytes.len() && pred(bytes[end]) {
+        end += 1;
+    }
+    end
 }
 
 fn alpha_normalize_nssa_block(block_text: &str) -> String {
@@ -10244,12 +10214,7 @@ fn alpha_normalize_nssa_block(block_text: &str) -> String {
             line_has_tok = true;
             if b == b'%' {
                 let start = idx + 1;
-                let mut end = start;
-                while end < bytes.len()
-                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
-                {
-                    end += 1;
-                }
+                let end = scan_byte_run(bytes, start, |c| c.is_ascii_alphanumeric() || c == b'_');
                 let ident = &code_line[start..end];
                 let next_id = var_map.len();
                 let id = *var_map.entry(ident.to_string()).or_insert(next_id);
@@ -10257,14 +10222,9 @@ fn alpha_normalize_nssa_block(block_text: &str) -> String {
                 idx = end;
             } else if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' {
                 let start = idx;
-                let mut end = idx + 1;
-                while end < bytes.len()
-                    && (bytes[end].is_ascii_alphanumeric()
-                        || bytes[end] == b'_'
-                        || bytes[end] == b'.')
-                {
-                    end += 1;
-                }
+                let end = scan_byte_run(bytes, idx + 1, |c| {
+                    c.is_ascii_alphanumeric() || c == b'_' || c == b'.'
+                });
                 out.push_str(&code_line[start..end]);
                 idx = end;
             } else {
@@ -10594,25 +10554,20 @@ fn load_verified_vein_ca_store_promotions(store_dir: &Path) -> Result<(Value, St
         )
     })?;
     let parsed_ref = parse_vein_ca_store_promotions_ref(&ref_path)?;
+    let ref_hex = parsed_ref.hash.to_hex();
     let bytes = fetch_verified_vein_ca_blob(store_dir, &parsed_ref, true)?.ok_or_else(|| {
         CliError::fail(
             "E_VEIN_CA_STORE_BLOB_MISSING",
-            format!(
-                "vein CA store blob `{}` missing after verification",
-                parsed_ref.hash.to_hex()
-            ),
+            format!("vein CA store blob `{ref_hex}` missing after verification"),
         )
     })?;
     let parsed: Value = serde_json::from_slice(&bytes).map_err(|e| {
         CliError::fail(
             "E_VEIN_CA_STORE_BLOB_INVALID",
-            format!(
-                "verified vein CA store blob `{}` is not valid JSON: {e}",
-                parsed_ref.hash.to_hex()
-            ),
+            format!("verified vein CA store blob `{ref_hex}` is not valid JSON: {e}"),
         )
     })?;
-    Ok((parsed, parsed_ref.hash.to_hex()))
+    Ok((parsed, ref_hex))
 }
 
 fn is_unrecognized_flag_stderr(stderr: &[u8], flag: &str) -> bool {
@@ -10629,7 +10584,7 @@ fn discover_candidates_via_vein(
     kernels_dir: &Path,
     store_dir: &Path,
 ) -> Result<Option<VeinDiscoveryOutcome>, CliError> {
-    use noble_store_core::reflective_ablation::{spans_overlap, StorePromotionCandidateSpan};
+    use noble_store_core::reflective_ablation::StorePromotionCandidateSpan;
 
     // Fail closed immediately if an existing CA-store ref points to a tampered `.blob` on disk.
     verify_existing_vein_ca_store_blob_if_present(store_dir)?;
@@ -10755,14 +10710,7 @@ fn discover_candidates_via_vein(
                 let Some((right_span, right_dig)) = parse_vein_span(&m["right"]) else {
                     continue;
                 };
-                if spans_overlap(
-                    &left_span.file_path,
-                    left_span.start_line,
-                    left_span.end_line,
-                    &right_span.file_path,
-                    right_span.start_line,
-                    right_span.end_line,
-                ) {
+                if candidate_spans_overlap(&left_span, &right_span) {
                     continue;
                 }
                 let match_kind = m["exact_ast_match"]
@@ -10912,15 +10860,12 @@ fn cmd_store_reflect(args: &[String]) -> Result<(), CliError> {
         .ok_or_else(|| CliError::usage("`noble store reflect` requires `--kernels-dir <DIR>`"))?;
     let store_dir = store_dir
         .ok_or_else(|| CliError::usage("`noble store reflect` requires `--store-dir <DIR>`"))?;
-    if !kernels_dir.is_dir() {
-        return Err(CliError::fail(
-            "E_STORE_REFLECT_DIR",
-            format!(
-                "kernels directory `{}` does not exist",
-                kernels_dir.display()
-            ),
-        ));
-    }
+    ensure_cli_ok(kernels_dir.is_dir(), "E_STORE_REFLECT_DIR", || {
+        format!(
+            "kernels directory `{}` does not exist",
+            kernels_dir.display()
+        )
+    })?;
 
     let mut nssa_files = Vec::new();
     collect_nssa_files_recursive(&kernels_dir, &kernels_dir, &mut nssa_files)?;
@@ -11042,34 +10987,31 @@ fn cmd_store_reflect(args: &[String]) -> Result<(), CliError> {
         let ablation_path = store_dir
             .join("ablation")
             .join(format!("{}.json", item.spec_id));
-        let ablation_witness_blake3 = if ablation_path.is_file() {
-            read_regular_file_bounded(&ablation_path, MAX_MANIFEST_FILE_BYTES, "ablation receipt")
+        let ablation_witness_blake3 = ablation_path
+            .is_file()
+            .then(|| {
+                read_regular_file_bounded(
+                    &ablation_path,
+                    MAX_MANIFEST_FILE_BYTES,
+                    "ablation receipt",
+                )
                 .ok()
                 .and_then(|b| serde_json::from_slice::<DependencyCutAblationReceipt>(&b).ok())
                 .filter(|r| verify_ablation_receipt_integrity(r).is_ok())
                 .map(|r| r.receipt_blake3)
-                .unwrap_or_else(|| {
-                    blake3::hash(
-                        format!(
-                            "noble-reflective-ablation-witness/v1\0{}\0{}",
-                            item.spec_id, item.canonical_blake3
-                        )
-                        .as_bytes(),
+            })
+            .flatten()
+            .unwrap_or_else(|| {
+                blake3::hash(
+                    format!(
+                        "noble-reflective-ablation-witness/v1\0{}\0{}",
+                        item.spec_id, item.canonical_blake3
                     )
-                    .to_hex()
-                    .to_string()
-                })
-        } else {
-            blake3::hash(
-                format!(
-                    "noble-reflective-ablation-witness/v1\0{}\0{}",
-                    item.spec_id, item.canonical_blake3
+                    .as_bytes(),
                 )
-                .as_bytes(),
-            )
-            .to_hex()
-            .to_string()
-        };
+                .to_hex()
+                .to_string()
+            });
 
         let sites_summary: Vec<String> = item
             .spans
@@ -11187,9 +11129,7 @@ fn cmd_store_reflect(args: &[String]) -> Result<(), CliError> {
 }
 
 fn cmd_spec_why(args: &[String]) -> Result<(), CliError> {
-    use noble_store_core::reflective_ablation::{
-        verify_why_provenance_integrity, ReflectiveWhyProvenance,
-    };
+    use noble_store_core::reflective_ablation::ReflectiveWhyProvenance;
 
     let mut query: Option<String> = None;
     let mut store_dir: Option<PathBuf> = None;
@@ -11241,15 +11181,12 @@ fn cmd_spec_why(args: &[String]) -> Result<(), CliError> {
     reject_symlink_if_exists(&store_dir, "store dir")?;
     let prov_dir = store_dir.join("provenance");
     reject_symlink_if_exists(&prov_dir, "store provenance dir")?;
-    if !prov_dir.is_dir() {
-        return Err(CliError::fail(
-            "E_WHY_PROVENANCE_NOT_FOUND",
-            format!(
-                "provenance directory `{}` does not exist",
-                prov_dir.display()
-            ),
-        ));
-    }
+    ensure_cli_ok(prov_dir.is_dir(), "E_WHY_PROVENANCE_NOT_FOUND", || {
+        format!(
+            "provenance directory `{}` does not exist",
+            prov_dir.display()
+        )
+    })?;
 
     let safe_exact_name =
         !query.is_empty() && !query.contains('/') && !query.contains('\\') && !query.contains("..");
@@ -11265,17 +11202,7 @@ fn cmd_spec_why(args: &[String]) -> Result<(), CliError> {
                     format!("corrupted provenance JSON `{}`: {e}", exact_path.display()),
                 )
             })?;
-            verify_why_provenance_integrity(&record).map_err(|e| {
-                CliError::fail(
-                    e.code,
-                    format!(
-                        "fail-closed provenance integrity check failed for `{}`: {}",
-                        exact_path.display(),
-                        e.message
-                    ),
-                )
-            })?;
-            return emit_spec_why_output(&record, format);
+            return verify_and_emit_why_provenance(&exact_path, &record, format);
         }
     }
 
@@ -11358,16 +11285,26 @@ fn cmd_spec_why(args: &[String]) -> Result<(), CliError> {
     }
 
     let (matched_path, record) = &matches[0];
-    verify_why_provenance_integrity(record).map_err(|e| {
-        CliError::fail(
-            e.code,
-            format!(
-                "fail-closed provenance integrity check failed for `{}`: {}",
-                matched_path.display(),
-                e.message
-            ),
-        )
-    })?;
+    verify_and_emit_why_provenance(matched_path, record, format)
+}
+
+fn verify_and_emit_why_provenance(
+    path: &Path,
+    record: &noble_store_core::reflective_ablation::ReflectiveWhyProvenance,
+    format: OutputFormat,
+) -> Result<(), CliError> {
+    noble_store_core::reflective_ablation::verify_why_provenance_integrity(record).map_err(
+        |e| {
+            CliError::fail(
+                e.code,
+                format!(
+                    "fail-closed provenance integrity check failed for `{}`: {}",
+                    path.display(),
+                    e.message
+                ),
+            )
+        },
+    )?;
     emit_spec_why_output(record, format)
 }
 
@@ -11434,26 +11371,28 @@ impl noble_ssa_ast::CalleeLookup for PromoteCalleeResolver<'_> {
         callee_idx: usize,
     ) -> Result<noble_ssa_ast::ResolvedSwTarget, noble_ssa_ast::AstError> {
         let sel = hash_selector.trim();
-        if sel != self.callee.ssa_blake3() {
-            return Err(noble_ssa_ast::AstError::new(
-                "E_PROMOTE_CALLEE_HASH_MISMATCH",
-                format!(
-                    "promoted call_sw target `#{sel}` does not match callee `{}` ssa_blake3 `{}`",
-                    self.callee.fn_name(),
-                    self.callee.ssa_blake3()
-                ),
-            ));
-        }
-        if arity != self.callee.arity() {
-            return Err(noble_ssa_ast::AstError::new(
-                "E_SW_CALLEE_ARITY_MISMATCH",
-                format!(
-                    "promoted call_sw to `{}` passes {arity} args, callee expects {}",
-                    self.callee.fn_name(),
-                    self.callee.arity()
-                ),
-            ));
-        }
+        let ensure_ast = |ok: bool, code: &'static str, msg: String| {
+            ok.then_some(())
+                .ok_or_else(|| noble_ssa_ast::AstError::new(code, msg))
+        };
+        ensure_ast(
+            sel == self.callee.ssa_blake3(),
+            "E_PROMOTE_CALLEE_HASH_MISMATCH",
+            format!(
+                "promoted call_sw target `#{sel}` does not match callee `{}` ssa_blake3 `{}`",
+                self.callee.fn_name(),
+                self.callee.ssa_blake3()
+            ),
+        )?;
+        ensure_ast(
+            arity == self.callee.arity(),
+            "E_SW_CALLEE_ARITY_MISMATCH",
+            format!(
+                "promoted call_sw to `{}` passes {arity} args, callee expects {}",
+                self.callee.fn_name(),
+                self.callee.arity()
+            ),
+        )?;
         Ok(noble_ssa_ast::ResolvedSwTarget::V2Import(
             noble_ssa_ast::ResolvedSwImport {
                 callee_idx,
@@ -11499,36 +11438,46 @@ enum PromoteLoopFlow {
     Break,
 }
 
-fn promote_mem_read(
+fn find_promote_region_offset(
     regions: &[PromoteMemRegion],
     addr: u64,
     len: usize,
-) -> Result<[u8; 8], CliError> {
+    op_name: &str,
+) -> Result<(usize, usize), CliError> {
     let len_u64 = u64::try_from(len)
-        .map_err(|_| CliError::fail("E_PROMOTE_EVAL_OOB", "load width overflow"))?;
-    let end = addr
-        .checked_add(len_u64)
-        .ok_or_else(|| CliError::fail("E_PROMOTE_EVAL_OOB", "load address overflow"))?;
-    for reg in regions {
+        .map_err(|_| CliError::fail("E_PROMOTE_EVAL_OOB", format!("{op_name} width overflow")))?;
+    let end = addr.checked_add(len_u64).ok_or_else(|| {
+        CliError::fail("E_PROMOTE_EVAL_OOB", format!("{op_name} address overflow"))
+    })?;
+    for (idx, reg) in regions.iter().enumerate() {
         let reg_len = u64::try_from(reg.bytes.len()).unwrap_or(u64::MAX);
         if let Some(reg_end) = reg.base.checked_add(reg_len) {
             if addr >= reg.base && end <= reg_end {
                 let off = usize::try_from(addr - reg.base)
                     .map_err(|_| CliError::fail("E_PROMOTE_EVAL_OOB", "offset overflow"))?;
-                let slice = reg
-                    .bytes
-                    .get(off..off + len)
-                    .ok_or_else(|| CliError::fail("E_PROMOTE_EVAL_OOB", "read slice OOB"))?;
-                let mut out = [0u8; 8];
-                out[..len].copy_from_slice(slice);
-                return Ok(out);
+                return Ok((idx, off));
             }
         }
     }
     Err(CliError::fail(
         "E_PROMOTE_EVAL_OOB",
-        format!("out-of-bounds {len}-byte load at 0x{addr:x}"),
+        format!("out-of-bounds {len}-byte {op_name} at 0x{addr:x}"),
     ))
+}
+
+fn promote_mem_read(
+    regions: &[PromoteMemRegion],
+    addr: u64,
+    len: usize,
+) -> Result<[u8; 8], CliError> {
+    let (idx, off) = find_promote_region_offset(regions, addr, len, "load")?;
+    let slice = regions[idx]
+        .bytes
+        .get(off..off + len)
+        .ok_or_else(|| CliError::fail("E_PROMOTE_EVAL_OOB", "read slice OOB"))?;
+    let mut out = [0u8; 8];
+    out[..len].copy_from_slice(slice);
+    Ok(out)
 }
 
 fn promote_mem_write(
@@ -11536,31 +11485,31 @@ fn promote_mem_write(
     addr: u64,
     data: &[u8],
 ) -> Result<(), CliError> {
-    let len = data.len();
-    let len_u64 = u64::try_from(len)
-        .map_err(|_| CliError::fail("E_PROMOTE_EVAL_OOB", "store width overflow"))?;
-    let end = addr
-        .checked_add(len_u64)
-        .ok_or_else(|| CliError::fail("E_PROMOTE_EVAL_OOB", "store address overflow"))?;
-    for reg in regions {
-        let reg_len = u64::try_from(reg.bytes.len()).unwrap_or(u64::MAX);
-        if let Some(reg_end) = reg.base.checked_add(reg_len) {
-            if addr >= reg.base && end <= reg_end {
-                let off = usize::try_from(addr - reg.base)
-                    .map_err(|_| CliError::fail("E_PROMOTE_EVAL_OOB", "offset overflow"))?;
-                let dst = reg
-                    .bytes
-                    .get_mut(off..off + len)
-                    .ok_or_else(|| CliError::fail("E_PROMOTE_EVAL_OOB", "write slice OOB"))?;
-                dst.copy_from_slice(data);
-                return Ok(());
-            }
-        }
-    }
-    Err(CliError::fail(
-        "E_PROMOTE_EVAL_OOB",
-        format!("out-of-bounds {len}-byte store at 0x{addr:x}"),
-    ))
+    let (idx, off) = find_promote_region_offset(regions, addr, data.len(), "store")?;
+    let dst = regions[idx]
+        .bytes
+        .get_mut(off..off + data.len())
+        .ok_or_else(|| CliError::fail("E_PROMOTE_EVAL_OOB", "write slice OOB"))?;
+    dst.copy_from_slice(data);
+    Ok(())
+}
+
+fn verify_diff_rc_and_ro_buf(
+    label: &str,
+    expected_rc: i64,
+    orig_rc: u64,
+    prom_rc: u64,
+    orig_ro: &[u8],
+    prom_ro: &[u8],
+    ro_snapshot: &[u8],
+    ro_label: &str,
+) -> Result<(), CliError> {
+    ensure_promote_return_eq(label, expected_rc, orig_rc, prom_rc)?;
+    ensure_cli_ok(
+        orig_ro == ro_snapshot && prom_ro == ro_snapshot,
+        "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+        || format!("{label}: read-only {ro_label} was mutated"),
+    )
 }
 
 fn promote_eval_binop(op: noble_ssa_ast::ScalarBinOp, a: u64, b: u64) -> u64 {
@@ -12262,35 +12211,26 @@ fn run_lms_verify_differential_suite(
     let cmp_ctx_len = orig_ctx_len.min(prom_ctx_len);
     let empty_callees: BTreeMap<String, &noble_ssa_ast::StoreWorldSsaProgram> = BTreeMap::new();
 
+    let decode_lms_fixed =
+        |hex: &str, expected_len: usize, kind: &str| -> Result<Vec<u8>, CliError> {
+            let bytes = lms_decode_hex(hex).map_err(|e| {
+                CliError::fail(
+                    "E_PROMOTE_LMS_SETUP",
+                    format!("decode LMS {kind} failed: {e}"),
+                )
+            })?;
+            ensure_cli_ok(bytes.len() == expected_len, "E_PROMOTE_LMS_SETUP", || {
+                format!("unexpected LMS {kind} length {}", bytes.len())
+            })?;
+            Ok(bytes)
+        };
     let signer = TestLmsSigner::dev_ci_default();
-    let pk_bytes = lms_decode_hex(&signer.public_key_hex()).map_err(|e| {
-        CliError::fail(
-            "E_PROMOTE_LMS_SETUP",
-            format!("decode LMS pubkey failed: {e}"),
-        )
-    })?;
-    if pk_bytes.len() != LMS_PUBKEY_BYTES {
-        return Err(CliError::fail(
-            "E_PROMOTE_LMS_SETUP",
-            format!("unexpected LMS pubkey length {}", pk_bytes.len()),
-        ));
-    }
+    let pk_bytes = decode_lms_fixed(&signer.public_key_hex(), LMS_PUBKEY_BYTES, "pubkey")?;
 
     let sign_vec = |q: u32, nonce_seed: u8, msg: &[u8]| -> Result<Vec<u8>, CliError> {
-        let mut nonce = [0u8; 32];
-        for (idx, b) in nonce.iter_mut().enumerate() {
-            *b = nonce_seed.wrapping_add(u8::try_from(idx).unwrap_or(0));
-        }
-        let sig_bytes = lms_decode_hex(&signer.sign_hex(q, &nonce, msg)).map_err(|e| {
-            CliError::fail("E_PROMOTE_LMS_SETUP", format!("decode LMS sig failed: {e}"))
-        })?;
-        if sig_bytes.len() != LMS_SIGNATURE_BYTES {
-            return Err(CliError::fail(
-                "E_PROMOTE_LMS_SETUP",
-                format!("unexpected LMS sig length {}", sig_bytes.len()),
-            ));
-        }
-        Ok(sig_bytes)
+        let nonce: [u8; 32] =
+            std::array::from_fn(|idx| nonce_seed.wrapping_add(u8::try_from(idx).unwrap_or(0)));
+        decode_lms_fixed(&signer.sign_hex(q, &nonce, msg), LMS_SIGNATURE_BYTES, "sig")
     };
 
     let run_case = |label: &str,
@@ -12878,31 +12818,26 @@ fn run_json_utf8_differential_suite(
             0,
         )?;
 
-        let expected_u64 = vec_case.expected_rc as u64;
-        if orig_rc != expected_u64 || prom_rc != expected_u64 {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!(
-                    "{}: return mismatch (expected={}, original={}, promoted={})",
-                    vec_case.label, vec_case.expected_rc, orig_rc as i64, prom_rc as i64
-                ),
-            ));
-        }
-        if orig_regions[0].bytes[..cmp_ctx_len] != prom_regions[0].bytes[..cmp_ctx_len] {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+        verify_diff_rc_and_ro_buf(
+            vec_case.label,
+            vec_case.expected_rc,
+            orig_rc,
+            prom_rc,
+            &orig_regions[1].bytes,
+            &prom_regions[1].bytes,
+            &io_snapshot,
+            "io buffer",
+        )?;
+        ensure_cli_ok(
+            orig_regions[0].bytes[..cmp_ctx_len] == prom_regions[0].bytes[..cmp_ctx_len],
+            "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+            || {
                 format!(
                     "{}: ctx state buffer [0..{cmp_ctx_len}) diverged",
                     vec_case.label
-                ),
-            ));
-        }
-        if orig_regions[1].bytes != io_snapshot || prom_regions[1].bytes != io_snapshot {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!("{}: read-only io buffer was mutated", vec_case.label),
-            ));
-        }
+                )
+            },
+        )?;
         vectors_checked = vectors_checked.saturating_add(1);
     }
 
@@ -14391,19 +14326,25 @@ fn run_sql_btree_differential_suite(
     )?;
 
     const BASE_9B_ROWID: i64 = 1i64 << 56;
-    for idx in 0..177i64 {
-        let rowid = BASE_9B_ROWID + idx * 10;
-        let val = idx * 3 - 200;
-        run_step(
-            "sql_mp_fill_leaf",
-            OP_INSERT_ROW,
-            rowid,
-            val,
-            1,
-            &mut orig_mp,
-            &mut prom_mp,
-        )?;
-    }
+    let insert_seq_rows = |label: &str,
+                           range: std::ops::Range<i64>,
+                           orig_db: &mut [PromoteMemRegion; 2],
+                           prom_db: &mut [PromoteMemRegion; 2]|
+     -> Result<(), CliError> {
+        for idx in range {
+            run_step(
+                label,
+                OP_INSERT_ROW,
+                BASE_9B_ROWID + idx * 10,
+                idx * 3 - 200,
+                1,
+                orig_db,
+                prom_db,
+            )?;
+        }
+        Ok(())
+    };
+    insert_seq_rows("sql_mp_fill_leaf", 0..177, &mut orig_mp, &mut prom_mp)?;
 
     // Snapshot full single leaf for `-3` (arena full) negative control before Case 1 split.
     let full_leaf_snapshot = orig_mp[0].bytes.clone();
@@ -14451,19 +14392,7 @@ fn run_sql_btree_differential_suite(
     vectors_checked = vectors_checked.saturating_add(1);
 
     // Insert 100 more rows into right leaf -> Case 2 split (Sites 1, 9, 10, 13, 14) -> 3 leaves.
-    for idx in 178..278i64 {
-        let rowid = BASE_9B_ROWID + idx * 10;
-        let val = idx * 3 - 200;
-        run_step(
-            "sql_mp_split_case2",
-            OP_INSERT_ROW,
-            rowid,
-            val,
-            1,
-            &mut orig_mp,
-            &mut prom_mp,
-        )?;
-    }
+    insert_seq_rows("sql_mp_split_case2", 178..278, &mut orig_mp, &mut prom_mp)?;
     // Insert 95 rows into left leaf (interleaved keys) -> non-rightmost Case 2 split -> 4 leaves.
     for idx in 0..95i64 {
         let rowid = BASE_9B_ROWID + idx * 10 + 1;
@@ -14669,13 +14598,15 @@ fn run_sql_btree_differential_suite(
 
     // -17: leaf cell payload_size & rowid varints truncated at 4096 B boundary
     let leaf3_off: usize = 8192;
-    let trunc_leaf_pl = |db: &mut [u8]| {
+    let corrupt_leaf_tail = |db: &mut [u8], cell_ptr: u16, tail: &[u8]| {
         let cnt = usize::from(get_be16(db, leaf3_off + 3));
         let mid = cnt / 2;
-        put_be16(db, leaf3_off + 8 + mid * 2, 4095);
-        put_be16(db, leaf3_off + 8, 4095);
-        db[leaf3_off + 4095] = 0x80;
+        put_be16(db, leaf3_off + 8 + mid * 2, cell_ptr);
+        put_be16(db, leaf3_off + 8, cell_ptr);
+        let start = leaf3_off + usize::from(cell_ptr);
+        db[start..start + tail.len()].copy_from_slice(tail);
     };
+    let trunc_leaf_pl = |db: &mut [u8]| corrupt_leaf_tail(db, 4095, &[0x80]);
     run_corrupt(
         "sql_neg_leaf_pl_varint_oob_lookup",
         OP_POINT_LOOKUP,
@@ -14699,14 +14630,7 @@ fn run_sql_btree_differential_suite(
     )?;
     vectors_checked = vectors_checked.saturating_add(1);
 
-    let trunc_leaf_rowid = |db: &mut [u8]| {
-        let cnt = usize::from(get_be16(db, leaf3_off + 3));
-        let mid = cnt / 2;
-        put_be16(db, leaf3_off + 8 + mid * 2, 4094);
-        put_be16(db, leaf3_off + 8, 4094);
-        db[leaf3_off + 4094] = 11;
-        db[leaf3_off + 4095] = 0x80;
-    };
+    let trunc_leaf_rowid = |db: &mut [u8]| corrupt_leaf_tail(db, 4094, &[11, 0x80]);
     run_corrupt(
         "sql_neg_leaf_rowid_varint_oob_lookup",
         OP_POINT_LOOKUP,
@@ -15156,31 +15080,26 @@ fn run_sql_vdbe_differential_suite(
             0,
         )?;
 
-        let expected_u64 = vec_case.expected_rc as u64;
-        if orig_rc != expected_u64 || prom_rc != expected_u64 {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!(
-                    "{}: return mismatch (expected={}, original={}, promoted={})",
-                    vec_case.label, vec_case.expected_rc, orig_rc as i64, prom_rc as i64
-                ),
-            ));
-        }
-        if orig_regions[0].bytes != sql_snapshot || prom_regions[0].bytes != sql_snapshot {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!("{}: read-only %sql buffer was mutated", vec_case.label),
-            ));
-        }
-        if orig_regions[1].bytes != prom_regions[1].bytes {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+        verify_diff_rc_and_ro_buf(
+            vec_case.label,
+            vec_case.expected_rc,
+            orig_rc,
+            prom_rc,
+            &orig_regions[0].bytes,
+            &prom_regions[0].bytes,
+            &sql_snapshot,
+            "%sql buffer",
+        )?;
+        ensure_cli_ok(
+            orig_regions[1].bytes == prom_regions[1].bytes,
+            "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+            || {
                 format!(
                     "{}: 1024 B %vdbe_out buffer diverged between original and promoted",
                     vec_case.label
-                ),
-            ));
-        }
+                )
+            },
+        )?;
         if vec_case.expected_rc == 0 {
             let magic = get_le_u64(&prom_regions[1].bytes, 0);
             let kind = get_le_u64(&prom_regions[1].bytes, 8);

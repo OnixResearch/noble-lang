@@ -27,12 +27,16 @@ use noble_verify_ext::vcgen_refine_pipeline::{
 use noble_witness_check::WitnessCheckError;
 use serde::Serialize;
 
-fn werr(code: &'static str, msg: impl Into<String>) -> WitnessCheckError {
+pub(crate) fn werr(code: &'static str, msg: impl Into<String>) -> WitnessCheckError {
     WitnessCheckError::new(code, msg)
 }
 
 fn decode_strict_hex_32(hex: &str, field: &str) -> Result<[u8; 32], WitnessCheckError> {
-    if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    let is_lower_hex = hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
+    if !is_lower_hex {
         return Err(werr(
             "E_WITNESS_INVALID_HEX",
             format!(
@@ -41,24 +45,12 @@ fn decode_strict_hex_32(hex: &str, field: &str) -> Result<[u8; 32], WitnessCheck
             ),
         ));
     }
-    let raw = decode_hex(hex).map_err(|e| {
+    decode_hex32_strict(hex).map_err(|e| {
         werr(
             "E_WITNESS_INVALID_HEX",
             format!("field `{field}` hex decode failed: {e}"),
         )
-    })?;
-    if raw.len() != 32 {
-        return Err(werr(
-            "E_WITNESS_INVALID_HEX",
-            format!(
-                "field `{field}` decoded to {} bytes (expected 32)",
-                raw.len()
-            ),
-        ));
-    }
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&raw);
-    Ok(out)
+    })
 }
 
 /// Schema identifier for receipts emitted by `noble-witness-check certify-native-refine`.
@@ -81,7 +73,7 @@ pub const DEFAULT_MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_NSSA_INPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HINTS_JSON_BYTES: usize = 4 * 1024 * 1024;
 
-fn read_file_bounded(
+pub(crate) fn read_file_bounded(
     path: &str,
     max_bytes: usize,
     flag_label: &str,
@@ -540,30 +532,41 @@ pub fn certify_native_refine_from_inputs(
 /// `--pinned-base-json` override flags).
 pub const E_CLI_UNKNOWN_ARG: &str = "E_CLI_UNKNOWN_ARG";
 
-fn check_cli_flags(rest: &[String], value_flags: &[&str]) -> Result<(), WitnessCheckError> {
+pub(crate) fn check_cli_flags_with_bools(
+    cmd_label: &str,
+    rest: &[String],
+    value_flags: &[&str],
+    bool_flags: &[&str],
+    unknown_code: &'static str,
+) -> Result<(), WitnessCheckError> {
     let mut seen = BTreeSet::new();
     let mut idx = 0usize;
     while idx < rest.len() {
         let tok = rest[idx].as_str();
-        if value_flags.contains(&tok) {
-            if !seen.insert(tok) {
-                return Err(werr(
-                    "E_USAGE",
-                    format!("certify-native-refine: duplicate flag `{tok}`"),
-                ));
-            }
+        let is_val = value_flags.contains(&tok);
+        let is_bool = bool_flags.contains(&tok);
+        if !is_val && !is_bool {
+            return Err(werr(
+                unknown_code,
+                format!("{cmd_label}: unknown argument `{tok}`"),
+            ));
+        }
+        if !seen.insert(tok) {
+            return Err(werr(
+                "E_USAGE",
+                format!("{cmd_label}: duplicate flag `{tok}`"),
+            ));
+        }
+        if is_val {
             if idx + 1 >= rest.len() {
                 return Err(werr(
                     "E_USAGE",
-                    format!("certify-native-refine: flag `{tok}` requires a value"),
+                    format!("{cmd_label}: flag `{tok}` requires a value"),
                 ));
             }
             idx = idx.saturating_add(2);
         } else {
-            return Err(werr(
-                E_CLI_UNKNOWN_ARG,
-                format!("certify-native-refine: unknown argument `{tok}`"),
-            ));
+            idx = idx.saturating_add(1);
         }
     }
     Ok(())
@@ -573,7 +576,8 @@ fn check_cli_flags(rest: &[String], value_flags: &[&str]) -> Result<(), WitnessC
 pub fn run_certify_native_refine_cli(
     rest: &[String],
 ) -> Result<VerifiedNativeRefineCliVerdict, WitnessCheckError> {
-    check_cli_flags(
+    check_cli_flags_with_bools(
+        "certify-native-refine",
         rest,
         &[
             "--nssa",
@@ -587,6 +591,8 @@ pub fn run_certify_native_refine_cli(
             "--max-stack-bytes",
             "--expected-certified-bound-blake3",
         ],
+        &[],
+        E_CLI_UNKNOWN_ARG,
     )?;
 
     let opt_str = |flag: &str| -> Result<Option<String>, WitnessCheckError> {
