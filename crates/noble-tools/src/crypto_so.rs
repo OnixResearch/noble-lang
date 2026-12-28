@@ -265,7 +265,7 @@ pub const KERNEL_SPECS: [KernelSpec; 14] = [
 ];
 
 pub fn blake3_hex(data: &[u8]) -> String {
-    blake3::hash(data).to_hex().to_string()
+    crate::lms_signer::encode_hex(blake3::hash(data).as_bytes())
 }
 
 pub fn blake3_domain_parts(domain: &str, parts: &[&str]) -> String {
@@ -288,32 +288,28 @@ pub fn strip_lean_comments(src: &str) -> Result<String, String> {
     let mut i = 0usize;
     let mut block_depth = 0usize;
     while i < n {
-        if block_depth > 0 {
-            if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'-' {
-                block_depth += 1;
+        match (block_depth, bytes.get(i..i + 2)) {
+            (d, Some(b"/-")) => {
+                block_depth = d + 1;
                 i += 2;
-            } else if i + 1 < n && bytes[i] == b'-' && bytes[i + 1] == b'/' {
-                block_depth -= 1;
+            }
+            (d, Some(b"-/")) if d > 0 => {
+                block_depth = d - 1;
                 i += 2;
-            } else {
+            }
+            (d, _) if d > 0 => {
                 i += 1;
             }
-            continue;
-        }
-        if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'-' {
-            block_depth = 1;
-            i += 2;
-            continue;
-        }
-        if i + 1 < n && bytes[i] == b'-' && bytes[i + 1] == b'-' {
-            while i < n && bytes[i] != b'\n' {
-                i += 1;
+            (0, Some(b"--")) => {
+                i += bytes[i..].iter().position(|&b| b == b'\n').unwrap_or(n - i);
             }
-            continue;
+            (0, _) => {
+                let ch = src[i..].chars().next().expect("valid utf8 boundary");
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            _ => unreachable!(),
         }
-        let ch = src[i..].chars().next().expect("valid utf8 boundary");
-        out.push(ch);
-        i += ch.len_utf8();
     }
     if block_depth != 0 {
         return Err("Unterminated Lean block comment inside chunk list".to_string());
@@ -322,12 +318,10 @@ pub fn strip_lean_comments(src: &str) -> Result<String, String> {
 }
 
 pub(crate) fn is_ascii_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    s.as_bytes().split_first().is_some_and(|(&first, rest)| {
+        (first.is_ascii_alphabetic() || first == b'_')
+            && rest.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    })
 }
 
 fn extract_lean_chunks_clean(
@@ -336,11 +330,12 @@ fn extract_lean_chunks_clean(
     source_label: &str,
     visited: &mut BTreeSet<String>,
 ) -> Result<Vec<u8>, String> {
-    if !visited.insert(def_name.to_string()) {
-        return Err(format!(
-            "Cyclic List (List UInt8) definition '{def_name}' in {source_label}"
-        ));
-    }
+    visited
+        .insert(def_name.to_string())
+        .then_some(())
+        .ok_or_else(|| {
+            format!("Cyclic List (List UInt8) definition '{def_name}' in {source_label}")
+        })?;
     let marker = format!("def {def_name} : List (List UInt8) :=");
     let Some(start) = clean_src.find(&marker) else {
         return Err(format!("Could not find '{marker}' in {source_label}"));
@@ -429,9 +424,10 @@ fn extract_lean_chunks_clean(
         let bytes = inner.as_bytes();
         let mut pos = 0usize;
         while pos < bytes.len() {
-            while pos < bytes.len() && (bytes[pos].is_ascii_whitespace() || bytes[pos] == b',') {
-                pos += 1;
-            }
+            pos += bytes[pos..]
+                .iter()
+                .take_while(|&&b| b.is_ascii_whitespace() || b == b',')
+                .count();
             if pos >= bytes.len() {
                 break;
             }
@@ -481,12 +477,9 @@ fn extract_lean_chunks_clean(
         }
     }
 
-    if chunk_count == 0 || out_bytes.is_empty() {
-        return Err(format!(
-            "Zero hex bytes extracted for '{def_name}' in {source_label}"
-        ));
-    }
-    Ok(out_bytes)
+    (chunk_count > 0 && !out_bytes.is_empty())
+        .then_some(out_bytes)
+        .ok_or_else(|| format!("Zero hex bytes extracted for '{def_name}' in {source_label}"))
 }
 
 pub fn extract_lean_chunks_from_source(
@@ -602,13 +595,10 @@ pub fn extract_lean_static_stack_bound(
 
 pub fn elf_hash(name: &str) -> u32 {
     let mut h: u32 = 0;
-    for b in name.bytes() {
-        h = (h << 4).wrapping_add(u32::from(b));
-        let g_bits = h & 0xf000_0000;
-        if g_bits != 0 {
-            h ^= g_bits >> 24;
-        }
-        h &= !g_bits;
+    for &b in name.as_bytes() {
+        let next = (h << 4).wrapping_add(u32::from(b));
+        let hi = next & 0xf000_0000;
+        h = (next ^ (hi >> 24)) & !hi;
     }
     h
 }
@@ -639,17 +629,8 @@ pub struct BuiltElf64 {
     pub symbol_layout: Vec<ElfSymbolLayout>,
 }
 
-fn write_u16_le(buf: &mut [u8], off: usize, v: u16) {
-    buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
-}
-fn write_u32_le(buf: &mut [u8], off: usize, v: u32) {
-    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-}
-fn write_u64_le(buf: &mut [u8], off: usize, v: u64) {
-    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
-}
-fn write_i64_le(buf: &mut [u8], off: usize, v: i64) {
-    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+fn write_le_bytes<const N: usize>(buf: &mut [u8], off: usize, bytes: [u8; N]) {
+    buf[off..off + N].copy_from_slice(&bytes);
 }
 fn read_u8(buf: &[u8], off: usize) -> Result<u8, String> {
     buf.get(off).copied().ok_or_else(|| {
@@ -673,16 +654,16 @@ fn read_array_le<const N: usize>(buf: &[u8], off: usize) -> Result<[u8; N], Stri
     Ok(out)
 }
 fn read_u16_le(buf: &[u8], off: usize) -> Result<u16, String> {
-    Ok(u16::from_le_bytes(read_array_le(buf, off)?))
+    read_array_le(buf, off).map(u16::from_le_bytes)
 }
 fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, String> {
-    Ok(u32::from_le_bytes(read_array_le(buf, off)?))
+    read_array_le(buf, off).map(u32::from_le_bytes)
 }
 fn read_u64_le(buf: &[u8], off: usize) -> Result<u64, String> {
-    Ok(u64::from_le_bytes(read_array_le(buf, off)?))
+    read_array_le(buf, off).map(u64::from_le_bytes)
 }
 fn read_i64_le(buf: &[u8], off: usize) -> Result<i64, String> {
-    Ok(i64::from_le_bytes(read_array_le(buf, off)?))
+    read_array_le(buf, off).map(i64::from_le_bytes)
 }
 
 fn u64_to_usize_checked(v: u64, label: &str) -> Result<usize, String> {
@@ -791,19 +772,23 @@ pub fn build_elf64_shared_object(
     let mut dynsym = vec![0u8; nsyms * 24];
     for (i, sym) in symbol_layout.iter().enumerate() {
         let base = (i + 1) * 24;
-        write_u32_le(&mut dynsym, base, str_offsets[i]);
+        write_le_bytes(&mut dynsym, base, str_offsets[i].to_le_bytes());
         dynsym[base + 4] = (1 << 4) | 2; // STB_GLOBAL | STT_FUNC
         dynsym[base + 5] = 0; // STV_DEFAULT
-        write_u16_le(&mut dynsym, base + 6, 1); // st_shndx = 1 (.text)
-        write_u64_le(&mut dynsym, base + 8, sym.vaddr);
-        write_u64_le(&mut dynsym, base + 16, sym.size_bytes as u64);
+        write_le_bytes(&mut dynsym, base + 6, 1u16.to_le_bytes()); // st_shndx = 1 (.text)
+        write_le_bytes(&mut dynsym, base + 8, sym.vaddr.to_le_bytes());
+        write_le_bytes(
+            &mut dynsym,
+            base + 16,
+            (sym.size_bytes as u64).to_le_bytes(),
+        );
     }
 
     let nbucket: usize = 17;
     let nchain: usize = nsyms;
     let mut hash_buf = vec![0u8; (2 + nbucket + nchain) * 4];
-    write_u32_le(&mut hash_buf, 0, nbucket as u32);
-    write_u32_le(&mut hash_buf, 4, nchain as u32);
+    write_le_bytes(&mut hash_buf, 0, (nbucket as u32).to_le_bytes());
+    write_le_bytes(&mut hash_buf, 4, (nchain as u32).to_le_bytes());
     let mut buckets = vec![0u32; nbucket];
     let mut chains = vec![0u32; nchain];
     for (i, sym) in symbol_layout.iter().enumerate() {
@@ -812,11 +797,8 @@ pub fn build_elf64_shared_object(
         chains[sym_idx as usize] = buckets[b];
         buckets[b] = sym_idx;
     }
-    for (i, &val) in buckets.iter().enumerate() {
-        write_u32_le(&mut hash_buf, (2 + i) * 4, val);
-    }
-    for (i, &val) in chains.iter().enumerate() {
-        write_u32_le(&mut hash_buf, (2 + nbucket + i) * 4, val);
+    for (i, &val) in buckets.iter().chain(chains.iter()).enumerate() {
+        write_le_bytes(&mut hash_buf, (2 + i) * 4, val.to_le_bytes());
     }
 
     let shstrtab = b"\0.text\0.shstrtab\0";
@@ -847,19 +829,19 @@ pub fn build_elf64_shared_object(
     let mut elf = vec![0u8; total_size];
 
     elf[0..8].copy_from_slice(&[0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]);
-    write_u16_le(&mut elf, 16, 3); // ET_DYN
-    write_u16_le(&mut elf, 18, e_machine);
-    write_u32_le(&mut elf, 20, 1);
-    write_u64_le(&mut elf, 24, 0);
-    write_u64_le(&mut elf, 32, phdr_off as u64);
-    write_u64_le(&mut elf, 40, shdr_off as u64);
-    write_u32_le(&mut elf, 48, 0);
-    write_u16_le(&mut elf, 52, EHDR_SIZE as u16);
-    write_u16_le(&mut elf, 54, PHENT_SIZE as u16);
-    write_u16_le(&mut elf, 56, PHNUM as u16);
-    write_u16_le(&mut elf, 58, SHENT_SIZE as u16);
-    write_u16_le(&mut elf, 60, SHNUM as u16);
-    write_u16_le(&mut elf, 62, 2);
+    write_le_bytes(&mut elf, 16, 3u16.to_le_bytes()); // ET_DYN
+    write_le_bytes(&mut elf, 18, e_machine.to_le_bytes());
+    write_le_bytes(&mut elf, 20, 1u32.to_le_bytes());
+    write_le_bytes(&mut elf, 24, 0u64.to_le_bytes());
+    write_le_bytes(&mut elf, 32, (phdr_off as u64).to_le_bytes());
+    write_le_bytes(&mut elf, 40, (shdr_off as u64).to_le_bytes());
+    write_le_bytes(&mut elf, 48, 0u32.to_le_bytes());
+    write_le_bytes(&mut elf, 52, (EHDR_SIZE as u16).to_le_bytes());
+    write_le_bytes(&mut elf, 54, (PHENT_SIZE as u16).to_le_bytes());
+    write_le_bytes(&mut elf, 56, (PHNUM as u16).to_le_bytes());
+    write_le_bytes(&mut elf, 58, (SHENT_SIZE as u16).to_le_bytes());
+    write_le_bytes(&mut elf, 60, (SHNUM as u16).to_le_bytes());
+    write_le_bytes(&mut elf, 62, 2u16.to_le_bytes());
 
     let write_phdr = |buf: &mut [u8],
                       idx: usize,
@@ -871,14 +853,14 @@ pub fn build_elf64_shared_object(
                       p_memsz: u64,
                       p_align: u64| {
         let base = phdr_off + idx * PHENT_SIZE;
-        write_u32_le(buf, base, p_type);
-        write_u32_le(buf, base + 4, p_flags);
-        write_u64_le(buf, base + 8, p_off);
-        write_u64_le(buf, base + 16, p_vaddr);
-        write_u64_le(buf, base + 24, p_vaddr);
-        write_u64_le(buf, base + 32, p_filesz);
-        write_u64_le(buf, base + 40, p_memsz);
-        write_u64_le(buf, base + 48, p_align);
+        write_le_bytes(buf, base, p_type.to_le_bytes());
+        write_le_bytes(buf, base + 4, p_flags.to_le_bytes());
+        write_le_bytes(buf, base + 8, p_off.to_le_bytes());
+        write_le_bytes(buf, base + 16, p_vaddr.to_le_bytes());
+        write_le_bytes(buf, base + 24, p_vaddr.to_le_bytes());
+        write_le_bytes(buf, base + 32, p_filesz.to_le_bytes());
+        write_le_bytes(buf, base + 40, p_memsz.to_le_bytes());
+        write_le_bytes(buf, base + 48, p_align.to_le_bytes());
     };
 
     let write_shdr = |buf: &mut [u8],
@@ -891,16 +873,16 @@ pub fn build_elf64_shared_object(
                       sh_size: u64,
                       sh_align: u64| {
         let base = shdr_off + idx * SHENT_SIZE;
-        write_u32_le(buf, base, sh_name);
-        write_u32_le(buf, base + 4, sh_type);
-        write_u64_le(buf, base + 8, sh_flags);
-        write_u64_le(buf, base + 16, sh_addr);
-        write_u64_le(buf, base + 24, sh_off);
-        write_u64_le(buf, base + 32, sh_size);
-        write_u32_le(buf, base + 40, 0);
-        write_u32_le(buf, base + 44, 0);
-        write_u64_le(buf, base + 48, sh_align);
-        write_u64_le(buf, base + 56, 0);
+        write_le_bytes(buf, base, sh_name.to_le_bytes());
+        write_le_bytes(buf, base + 4, sh_type.to_le_bytes());
+        write_le_bytes(buf, base + 8, sh_flags.to_le_bytes());
+        write_le_bytes(buf, base + 16, sh_addr.to_le_bytes());
+        write_le_bytes(buf, base + 24, sh_off.to_le_bytes());
+        write_le_bytes(buf, base + 32, sh_size.to_le_bytes());
+        write_le_bytes(buf, base + 40, 0u32.to_le_bytes());
+        write_le_bytes(buf, base + 44, 0u32.to_le_bytes());
+        write_le_bytes(buf, base + 48, sh_align.to_le_bytes());
+        write_le_bytes(buf, base + 56, 0u64.to_le_bytes());
     };
 
     write_phdr(
@@ -965,11 +947,11 @@ pub fn build_elf64_shared_object(
     elf[hash_off..hash_off + hash_buf.len()].copy_from_slice(&hash_buf);
     elf[dynsym_off..dynsym_off + dynsym.len()].copy_from_slice(&dynsym);
     elf[dynstr_off..dynstr_off + dynstr.len()].copy_from_slice(&dynstr);
-    for (i, &(tag, val)) in dyn_entries.iter().enumerate() {
+    dyn_entries.iter().enumerate().for_each(|(i, &(tag, val))| {
         let base = dynamic_off + i * 16;
-        write_i64_le(&mut elf, base, tag);
-        write_u64_le(&mut elf, base + 8, val);
-    }
+        write_le_bytes(&mut elf, base, tag.to_le_bytes());
+        write_le_bytes(&mut elf, base + 8, val.to_le_bytes());
+    });
     elf[shstrtab_off..shstrtab_off + shstrtab.len()].copy_from_slice(shstrtab);
     elf[PAGE_SIZE..PAGE_SIZE + text_bytes.len()].copy_from_slice(&text_bytes);
 
@@ -1059,7 +1041,7 @@ pub fn verify_so_matches_lean_proofs(
         };
         match p_type {
             1 => {
-                if p_align == 0 || !p_align.is_power_of_two() {
+                if !p_align.is_power_of_two() {
                     return Err(format!(
                         "E_ELF_BAD_ALIGN: PT_LOAD[{i}] has invalid p_align={p_align}"
                     ));
@@ -1574,15 +1556,15 @@ pub fn find_clang_bin() -> Result<PathBuf, String> {
             return Ok(pb);
         }
     }
-    if let Ok(out) = Command::new("which").arg("clang").output() {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !s.is_empty() {
-                return Ok(PathBuf::from(s));
-            }
-        }
-    }
-    Err("clang not found; set NOBLE_CLANG_BIN".to_string())
+    let which_path = Command::new("which")
+        .arg("clang")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    which_path.ok_or_else(|| "clang not found; set NOBLE_CLANG_BIN".to_string())
 }
 
 pub struct PackedNpkg {
@@ -1968,15 +1950,16 @@ pub fn build_lib_noble_crypto(
         format!("x86_64+{}", ordered_isa.join("+"))
     };
 
-    let mut spec_parts_owned: Vec<String> = vec!["libnoble_crypto/v2".to_string()];
-    for &idx in &canonical_indices {
-        spec_parts_owned.push(format!(
-            "{}:{}",
-            resolved[idx].spec.symbol, resolved[idx].nssa_blake3
-        ));
-    }
-    let spec_part_refs: Vec<&str> = spec_parts_owned.iter().map(String::as_str).collect();
-    let spec_id = blake3_domain_parts("noble-spec/v1", &spec_part_refs);
+    let spec_pairs: Vec<(&str, &str)> = canonical_indices
+        .iter()
+        .map(|&idx| {
+            (
+                resolved[idx].spec.symbol,
+                resolved[idx].nssa_blake3.as_str(),
+            )
+        })
+        .collect();
+    let spec_id = compute_symbol_spec_id("libnoble_crypto/v2", &spec_pairs);
 
     let contract_id = blake3_domain_parts(
         "noble-contract/v1",
@@ -2112,6 +2095,27 @@ pub fn build_lib_noble_crypto(
     })
 }
 
+pub(crate) fn compute_symbol_spec_id(header: &str, pairs: &[(&str, &str)]) -> String {
+    let mut parts_owned = Vec::with_capacity(1 + pairs.len());
+    parts_owned.push(header.to_string());
+    parts_owned.extend(pairs.iter().map(|(sym, hash)| format!("{sym}:{hash}")));
+    let refs: Vec<&str> = parts_owned.iter().map(String::as_str).collect();
+    blake3_domain_parts("noble-spec/v1", &refs)
+}
+
+pub(crate) fn check_crypto_manifest_invariants(
+    manifest: &Value,
+    require_semantic_false: bool,
+    err_msg: &str,
+) -> Result<(), String> {
+    let ok = manifest["kernel_count"].as_u64() == Some(14)
+        && manifest["text_len_bytes"].as_u64() == Some(12967)
+        && manifest["max_stack_bound_bytes"].as_u64() == Some(264)
+        && manifest["uncovered_rx_bytes"].as_u64() == Some(0)
+        && (!require_semantic_false || manifest["semantic_admission"].as_bool() == Some(false));
+    ok.then_some(()).ok_or_else(|| err_msg.to_string())
+}
+
 static CRYPTO_SO_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn make_temp_dir(prefix: &str) -> Result<PathBuf, String> {
@@ -2130,15 +2134,14 @@ pub fn make_temp_dir(prefix: &str) -> Result<PathBuf, String> {
         let dir = env::temp_dir().join(format!("{prefix}-{pid}-{seq}-{nonce}"));
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        if let Err(e) = builder.create(&dir) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(format!("failed creating private temp dir: {e}"));
+            }
+            continue;
         }
-        match builder.create(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("failed creating private temp dir: {e}")),
-        }
+        return Ok(dir);
     }
     Err("exhausted retries creating private temp dir".to_string())
 }
@@ -2856,14 +2859,11 @@ pub fn run_verify_and_smoke(
             },
         )?;
         let manifest = &built.manifest;
-        if manifest["kernel_count"].as_u64() != Some(14)
-            || manifest["text_len_bytes"].as_u64() != Some(12967)
-            || manifest["max_stack_bound_bytes"].as_u64() != Some(264)
-            || manifest["uncovered_rx_bytes"].as_u64() != Some(0)
-            || manifest["semantic_admission"].as_bool() != Some(false)
-        {
-            return Err("unexpected manifest invariants in verify-and-smoke".to_string());
-        }
+        check_crypto_manifest_invariants(
+            manifest,
+            true,
+            "unexpected manifest invariants in verify-and-smoke",
+        )?;
 
         let pubkey_hex = signer.public_key_hex();
         let envelope = build_boundary_package_envelope_v2(

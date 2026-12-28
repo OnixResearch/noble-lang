@@ -219,13 +219,11 @@ fn validate_safe_rel_path(rel: &str) -> Result<&Path, String> {
     if p.is_absolute() {
         return Err(format!("absolute path forbidden: `{rel}`"));
     }
-    for comp in p.components() {
-        match comp {
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(format!("path traversal component forbidden: `{rel}`"));
-            }
-            Component::Normal(_) | Component::CurDir => {}
-        }
+    if !p
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(format!("path traversal component forbidden: `{rel}`"));
     }
     Ok(p)
 }
@@ -414,72 +412,51 @@ fn split_top_level_binary_op(
     None
 }
 
-fn is_trivially_true_expr(raw: &[FlatTok]) -> bool {
+fn is_trivially_const_bool(raw: &[FlatTok], target: bool) -> bool {
     let tokens = strip_outer_parens(raw);
     if tokens.is_empty() {
-        return true;
+        return target;
     }
     if tokens.len() == 1 {
-        return matches!(&tokens[0], FlatTok::Ident(s) if s == "true");
+        let want = if target { "true" } else { "false" };
+        return matches!(&tokens[0], FlatTok::Ident(s) if s == want);
     }
     if tokens.len() == 2 && matches!(tokens[0], FlatTok::Punct('!')) {
-        return is_trivially_false_expr(&tokens[1..]);
+        return is_trivially_const_bool(&tokens[1..], !target);
     }
-    if let Some((lhs, rhs)) = split_top_level_binary_op(tokens, '&', '&') {
-        return is_trivially_true_expr(lhs) && is_trivially_true_expr(rhs);
-    }
-    if let Some((lhs, rhs)) = split_top_level_binary_op(tokens, '|', '|') {
-        return is_trivially_true_expr(lhs) || is_trivially_true_expr(rhs);
-    }
-    if let Some((lhs, rhs)) = split_top_level_binary_op(tokens, '=', '=') {
-        let l = strip_outer_parens(lhs);
-        let r = strip_outer_parens(rhs);
-        if l.len() == 1 && l == r {
-            if matches!(&l[0], FlatTok::Literal(_))
-                || matches!(&l[0], FlatTok::Ident(s) if s == "true" || s == "false")
-            {
-                return true;
-            }
+    for (op_ch, require_both) in [('&', target), ('|', !target)] {
+        if let Some((lhs, rhs)) = split_top_level_binary_op(tokens, op_ch, op_ch) {
+            let l = is_trivially_const_bool(lhs, target);
+            let r = is_trivially_const_bool(rhs, target);
+            return if require_both { l && r } else { l || r };
         }
-    }
-    false
-}
-
-fn is_trivially_false_expr(raw: &[FlatTok]) -> bool {
-    let tokens = strip_outer_parens(raw);
-    if tokens.is_empty() {
-        return false;
-    }
-    if tokens.len() == 1 {
-        return matches!(&tokens[0], FlatTok::Ident(s) if s == "false");
-    }
-    if tokens.len() == 2 && matches!(tokens[0], FlatTok::Punct('!')) {
-        return is_trivially_true_expr(&tokens[1..]);
-    }
-    if let Some((lhs, rhs)) = split_top_level_binary_op(tokens, '&', '&') {
-        return is_trivially_false_expr(lhs) || is_trivially_false_expr(rhs);
-    }
-    if let Some((lhs, rhs)) = split_top_level_binary_op(tokens, '|', '|') {
-        return is_trivially_false_expr(lhs) && is_trivially_false_expr(rhs);
     }
     if let Some((lhs, rhs)) = split_top_level_binary_op(tokens, '=', '=') {
         let l = strip_outer_parens(lhs);
         let r = strip_outer_parens(rhs);
         if l.len() == 1 && r.len() == 1 {
-            match (&l[0], &r[0]) {
-                (FlatTok::Ident(a), FlatTok::Ident(b))
-                    if (a == "true" && b == "false") || (a == "false" && b == "true") =>
-                {
-                    return true;
+            return match (target, &l[0], &r[0]) {
+                (true, a, b) if a == b => {
+                    matches!(a, FlatTok::Literal(_))
+                        || matches!(a, FlatTok::Ident(s) if s == "true" || s == "false")
                 }
-                (FlatTok::Literal(a), FlatTok::Literal(b)) if a != b => {
-                    return true;
+                (false, FlatTok::Ident(a), FlatTok::Ident(b)) => {
+                    (a == "true" && b == "false") || (a == "false" && b == "true")
                 }
-                _ => {}
-            }
+                (false, FlatTok::Literal(a), FlatTok::Literal(b)) => a != b,
+                _ => false,
+            };
         }
     }
     false
+}
+
+fn is_trivially_true_expr(raw: &[FlatTok]) -> bool {
+    is_trivially_const_bool(raw, true)
+}
+
+fn is_trivially_false_expr(raw: &[FlatTok]) -> bool {
+    is_trivially_const_bool(raw, false)
 }
 
 fn collect_idents_from_stream(stream: TokenStream, out: &mut BTreeSet<String>) {
@@ -1631,10 +1608,14 @@ impl ProdCallCollector {
                     self.walk_expr(arg, true, in_debug_assert);
                 }
             }
-            Expr::Try(t) => {
-                // `?` enforces `Err` / `None` in fail-closed control flow!
-                if !attrs_is_cfg_test(&t.attrs) {
-                    self.walk_expr(&t.expr, true, in_debug_assert);
+            Expr::Try(_) | Expr::Closure(_) => {
+                let (attrs, inner) = match expr {
+                    Expr::Try(t) => (&t.attrs, &*t.expr),
+                    Expr::Closure(cl) => (&cl.attrs, &*cl.body),
+                    _ => return,
+                };
+                if !attrs_is_cfg_test(attrs) {
+                    self.walk_expr(inner, true, in_debug_assert);
                 }
             }
             Expr::Macro(em) => {
@@ -1646,17 +1627,19 @@ impl ProdCallCollector {
             | Expr::Unsafe(_)
             | Expr::Async(_)
             | Expr::TryBlock(_)
-            | Expr::Const(_) => {
-                let (attrs, block) = match expr {
-                    Expr::Block(b) => (&b.attrs, &b.block),
-                    Expr::Unsafe(u) => (&u.attrs, &u.block),
-                    Expr::Async(a) => (&a.attrs, &a.block),
-                    Expr::TryBlock(tb) => (&tb.attrs, &tb.block),
-                    Expr::Const(c) => (&c.attrs, &c.block),
+            | Expr::Const(_)
+            | Expr::Loop(_) => {
+                let (attrs, block, block_used) = match expr {
+                    Expr::Block(b) => (&b.attrs, &b.block, value_used),
+                    Expr::Unsafe(u) => (&u.attrs, &u.block, value_used),
+                    Expr::Async(a) => (&a.attrs, &a.block, value_used),
+                    Expr::TryBlock(tb) => (&tb.attrs, &tb.block, value_used),
+                    Expr::Const(c) => (&c.attrs, &c.block, value_used),
+                    Expr::Loop(lp) => (&lp.attrs, &lp.body, false),
                     _ => return,
                 };
                 if !attrs_is_cfg_test(attrs) {
-                    self.walk_block(block, value_used, in_debug_assert);
+                    self.walk_block(block, block_used, in_debug_assert);
                 }
             }
             Expr::If(eif) => {
@@ -1696,11 +1679,6 @@ impl ProdCallCollector {
                     self.walk_block(body, false, in_debug_assert);
                 }
             }
-            Expr::Loop(lp) => {
-                if !attrs_is_cfg_test(&lp.attrs) {
-                    self.walk_block(&lp.body, false, in_debug_assert);
-                }
-            }
             Expr::Return(_) | Expr::Break(_) | Expr::Yield(_) => {
                 let (attrs, opt_e) = match expr {
                     Expr::Return(r) => (&r.attrs, r.expr.as_deref()),
@@ -1712,11 +1690,6 @@ impl ProdCallCollector {
                     if let Some(e) = opt_e {
                         self.walk_expr(e, true, in_debug_assert);
                     }
-                }
-            }
-            Expr::Closure(cl) => {
-                if !attrs_is_cfg_test(&cl.attrs) {
-                    self.walk_expr(&cl.body, true, in_debug_assert);
                 }
             }
             Expr::Paren(_)
@@ -1740,22 +1713,17 @@ impl ProdCallCollector {
                     self.walk_expr(inner, value_used, in_debug_assert);
                 }
             }
-            Expr::Binary(b) => {
-                if !attrs_is_cfg_test(&b.attrs) {
-                    self.walk_expr(&b.left, value_used, in_debug_assert);
-                    self.walk_expr(&b.right, value_used, in_debug_assert);
-                }
-            }
-            Expr::Assign(a) => {
-                if !attrs_is_cfg_test(&a.attrs) {
-                    self.walk_expr(&a.left, true, in_debug_assert);
-                    self.walk_expr(&a.right, true, in_debug_assert);
-                }
-            }
-            Expr::Index(idx) => {
-                if !attrs_is_cfg_test(&idx.attrs) {
-                    self.walk_expr(&idx.expr, value_used, in_debug_assert);
-                    self.walk_expr(&idx.index, true, in_debug_assert);
+            Expr::Binary(_) | Expr::Assign(_) | Expr::Index(_) | Expr::Repeat(_) => {
+                let (attrs, first, second, first_used, second_used) = match expr {
+                    Expr::Binary(b) => (&b.attrs, &*b.left, &*b.right, value_used, value_used),
+                    Expr::Assign(a) => (&a.attrs, &*a.left, &*a.right, true, true),
+                    Expr::Index(idx) => (&idx.attrs, &*idx.expr, &*idx.index, value_used, true),
+                    Expr::Repeat(r) => (&r.attrs, &*r.expr, &*r.len, value_used, true),
+                    _ => return,
+                };
+                if !attrs_is_cfg_test(attrs) {
+                    self.walk_expr(first, first_used, in_debug_assert);
+                    self.walk_expr(second, second_used, in_debug_assert);
                 }
             }
             Expr::Array(_) | Expr::Tuple(_) => {
@@ -1770,29 +1738,17 @@ impl ProdCallCollector {
                     }
                 }
             }
-            Expr::Repeat(r) => {
-                if !attrs_is_cfg_test(&r.attrs) {
-                    self.walk_expr(&r.expr, value_used, in_debug_assert);
-                    self.walk_expr(&r.len, true, in_debug_assert);
-                }
-            }
             Expr::Struct(st) => {
                 if !attrs_is_cfg_test(&st.attrs) {
-                    for field in &st.fields {
-                        self.walk_expr(&field.expr, value_used, in_debug_assert);
-                    }
-                    if let Some(rest) = &st.rest {
-                        self.walk_expr(rest, value_used, in_debug_assert);
+                    for e in st.fields.iter().map(|f| &f.expr).chain(st.rest.as_deref()) {
+                        self.walk_expr(e, value_used, in_debug_assert);
                     }
                 }
             }
             Expr::Range(r) => {
                 if !attrs_is_cfg_test(&r.attrs) {
-                    if let Some(start) = &r.start {
-                        self.walk_expr(start, value_used, in_debug_assert);
-                    }
-                    if let Some(end) = &r.end {
-                        self.walk_expr(end, value_used, in_debug_assert);
+                    for e in [r.start.as_deref(), r.end.as_deref()].into_iter().flatten() {
+                        self.walk_expr(e, value_used, in_debug_assert);
                     }
                 }
             }
@@ -1862,31 +1818,11 @@ fn is_lean_word_char(c: char) -> bool {
 
 fn scan_lean_forbidden_words(cleaned: &str) -> Vec<String> {
     const FORBIDDEN: &[&str] = &["sorry", "admit", "axiom", "native_decide", "bv_decide"];
-    let mut hits = Vec::new();
-    let chars: Vec<(usize, char)> = cleaned.char_indices().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let (start, ch) = chars[i];
-        if is_lean_word_char(ch) {
-            let mut end = i + 1;
-            while end < chars.len() && is_lean_word_char(chars[end].1) {
-                end += 1;
-            }
-            let byte_end = if end < chars.len() {
-                chars[end].0
-            } else {
-                cleaned.len()
-            };
-            let word = &cleaned[start..byte_end];
-            if FORBIDDEN.contains(&word) {
-                hits.push(word.to_string());
-            }
-            i = end;
-        } else {
-            i += 1;
-        }
-    }
-    hits
+    cleaned
+        .split(|c: char| !is_lean_word_char(c))
+        .filter(|word| FORBIDDEN.contains(word))
+        .map(str::to_string)
+        .collect()
 }
 
 enum LeanTheoremCheck {
@@ -1895,42 +1831,20 @@ enum LeanTheoremCheck {
     Missing,
 }
 
+fn strip_lean_kw<'a>(s: &'a str, kws: &[&str]) -> Option<&'a str> {
+    kws.iter().find_map(|kw| {
+        s.strip_prefix(kw)
+            .filter(|r| r.starts_with(char::is_whitespace))
+            .map(str::trim_start)
+    })
+}
+
 fn check_lean_theorem_declaration(cleaned: &str, theorem_name: &str) -> LeanTheoremCheck {
     let lines: Vec<&str> = cleaned.lines().collect();
     for (line_idx, raw_line) in lines.iter().enumerate() {
-        let mut s = raw_line.trim_start();
-        while let Some(after_at) = s.strip_prefix("@[") {
-            if let Some(close) = after_at.find(']') {
-                s = after_at[close + 1..].trim_start();
-            } else {
-                break;
-            }
-        }
-        for qual in ["private", "protected"] {
-            if let Some(after) = s.strip_prefix(qual) {
-                if after.starts_with(char::is_whitespace) {
-                    s = after.trim_start();
-                    break;
-                }
-            }
-        }
-        let after_kw = if let Some(r) = s.strip_prefix("theorem") {
-            if r.starts_with(char::is_whitespace) {
-                Some(r.trim_start())
-            } else {
-                None
-            }
-        } else if let Some(r) = s.strip_prefix("lemma") {
-            if r.starts_with(char::is_whitespace) {
-                Some(r.trim_start())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let Some(name_part) = after_kw else {
+        let s = crate::tcb_rule_ledger::strip_lean_attr_prefixes(raw_line);
+        let s = strip_lean_kw(s, &["private", "protected"]).unwrap_or(s);
+        let Some(name_part) = strip_lean_kw(s, &["theorem", "lemma"]) else {
             continue;
         };
         let matched_rest = if let Some(rest) = name_part.strip_prefix(theorem_name) {
@@ -2157,10 +2071,10 @@ fn read_attached_file(
     match fs::read_to_string(&abs) {
         Ok(s) => Some(s),
         Err(e) => {
-            let msg = match field_name {
-                Some(field) => format!("{entry_label}: failed reading {field} `{rel}`: {e}"),
-                None => format!("{entry_label}: failed reading `{rel}`: {e}"),
-            };
+            let msg = field_name.map_or_else(
+                || format!("{entry_label}: failed reading `{rel}`: {e}"),
+                |field| format!("{entry_label}: failed reading {field} `{rel}`: {e}"),
+            );
             push_finding(findings, "E_PROOF_UNATTACHED", rel, msg);
             None
         }
@@ -2661,25 +2575,25 @@ pub fn check_proof_attachment_with_ledger(
             continue;
         }
         let vc_src = repo_root.join(vc).join("src");
-        if !vc_src.is_dir() {
-            push_finding(
-                &mut findings,
-                "E_PROOF_CHEAT_DETECTED",
-                vc,
-                format!("declared verus crate missing `src/` directory: `{vc}`"),
-            );
+        if record_finding_if(
+            !vc_src.is_dir(),
+            &mut findings,
+            "E_PROOF_CHEAT_DETECTED",
+            vc,
+            || format!("declared verus crate missing `src/` directory: `{vc}`"),
+        ) {
             continue;
         }
         let mut vc_files = Vec::new();
         collect_rs_files_recursive(&vc_src, &mut vc_files)?;
         vc_files.sort();
-        if vc_files.is_empty() {
-            push_finding(
-                &mut findings,
-                "E_PROOF_CHEAT_DETECTED",
-                vc,
-                format!("declared verus crate contains zero `.rs` files: `{vc}`"),
-            );
+        if record_finding_if(
+            vc_files.is_empty(),
+            &mut findings,
+            "E_PROOF_CHEAT_DETECTED",
+            vc,
+            || format!("declared verus crate contains zero `.rs` files: `{vc}`"),
+        ) {
             continue;
         }
         verus_crates_audited += 1;
@@ -2908,15 +2822,17 @@ pub fn check_proof_attachment_with_ledger(
                 let in_tests_dir = (io_file.contains("/tests/") || io_file.starts_with("tests/"))
                     && !io_file.contains("/src/")
                     && io_file.ends_with(".rs");
-                if !in_tests_dir {
-                    push_finding(
-                        &mut findings,
-                        "E_PROOF_PURE_TEST_SMUGGLED_TO_TESTS",
-                        io_file,
+                if record_finding_if(
+                    !in_tests_dir,
+                    &mut findings,
+                    "E_PROOF_PURE_TEST_SMUGGLED_TO_TESTS",
+                    io_file,
+                    || {
                         format!(
                             "{entry_label}: io_integration_file `{io_file}` must live under `tests/` (not `src/`)"
-                        ),
-                    );
+                        )
+                    },
+                ) {
                     continue;
                 }
                 let Some(io_src) =
@@ -2986,6 +2902,19 @@ pub fn check_proof_attachment_with_ledger(
     })
 }
 
+fn record_finding_if(
+    cond: bool,
+    findings: &mut Vec<ProofAttachmentFinding>,
+    code: &str,
+    path: &str,
+    detail: impl FnOnce() -> String,
+) -> bool {
+    if cond {
+        push_finding(findings, code, path, detail());
+    }
+    cond
+}
+
 /// Evaluate the default `docs/unit-test-proof-ledger.json` under `repo_root`.
 pub fn check_proof_attachment(repo_root: &Path) -> Result<ProofAttachmentReport, String> {
     let ledger_path = repo_root.join(DEFAULT_LEDGER_REL_PATH);
@@ -3049,9 +2978,10 @@ pub fn run_proof_attachment_gate_cli(repo_root: &Path, args: &[String]) -> Resul
             report.ledger_entries_verified,
         );
     } else {
-        for f in &report.findings {
-            eprintln!("[{}] {}: {}", f.code, f.path, f.detail);
-        }
+        report
+            .findings
+            .iter()
+            .for_each(|f| eprintln!("[{}] {}: {}", f.code, f.path, f.detail));
     }
 
     if report.is_clean() {

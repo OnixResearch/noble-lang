@@ -31,28 +31,18 @@ const OPTB_BINDING_DEF_ABI_ID: &str = "noble_optb_abi_id";
 const OPTB_BINDING_DEF_CANDIDATE_SSA: &str = "noble_optb_candidate_ssa_blake3";
 const OPTB_BINDING_DEF_ARTIFACT: &str = "noble_optb_artifact_blake3";
 
-fn decode_hex_32(raw: &str, label: &str) -> Result<[u8; 32], String> {
+fn decode_hex_fixed<const N: usize>(raw: &str, label: &str) -> Result<[u8; N], String> {
     let bytes = decode_hex(raw.trim()).map_err(|e| format!("invalid hex for {label}: {e}"))?;
     bytes
         .try_into()
-        .map_err(|_| format!("{label} must be exactly 64 hex chars (32 bytes)"))
-}
-
-fn decode_hex_16(raw: &str, label: &str) -> Result<[u8; 16], String> {
-    let bytes = decode_hex(raw.trim()).map_err(|e| format!("invalid hex for {label}: {e}"))?;
-    bytes
-        .try_into()
-        .map_err(|_| format!("{label} must be exactly 32 hex chars (16 bytes)"))
+        .map_err(|_| format!("{label} must be exactly {} hex chars ({N} bytes)", N * 2))
 }
 
 fn validate_lean_ident(name: &str, label: &str) -> Result<(), String> {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
+    if name.is_empty() {
         return Err(format!("{label} must be non-empty"));
-    };
-    if !(first.is_ascii_alphabetic() || first == '_')
-        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
+    }
+    if !crate::crypto_so::is_ascii_ident(name) {
         return Err(format!(
             "{label} `{name}` must be a single ASCII Lean identifier [A-Za-z_][A-Za-z0-9_]*"
         ));
@@ -60,48 +50,137 @@ fn validate_lean_ident(name: &str, label: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn scalar_binop_lean_name(op: ScalarBinOp) -> &'static str {
-    match op {
-        ScalarBinOp::Add => "X86_64CallLinkSem.ScalarBinOp.add",
-        ScalarBinOp::Sub => "X86_64CallLinkSem.ScalarBinOp.sub",
-        ScalarBinOp::Mul => "X86_64CallLinkSem.ScalarBinOp.mul",
-        ScalarBinOp::Band => "X86_64CallLinkSem.ScalarBinOp.band",
-        ScalarBinOp::Bor => "X86_64CallLinkSem.ScalarBinOp.bor",
-        ScalarBinOp::Bxor => "X86_64CallLinkSem.ScalarBinOp.bxor",
-        ScalarBinOp::Shl => "X86_64CallLinkSem.ScalarBinOp.shl",
-        ScalarBinOp::Shr => "X86_64CallLinkSem.ScalarBinOp.shr",
-        ScalarBinOp::Eq => "X86_64CallLinkSem.ScalarBinOp.eq",
-        ScalarBinOp::Ne => "X86_64CallLinkSem.ScalarBinOp.ne",
-        ScalarBinOp::Ult => "X86_64CallLinkSem.ScalarBinOp.ult",
-        ScalarBinOp::Ule => "X86_64CallLinkSem.ScalarBinOp.ule",
-        ScalarBinOp::Slt => "X86_64CallLinkSem.ScalarBinOp.slt",
-        ScalarBinOp::Sle => "X86_64CallLinkSem.ScalarBinOp.sle",
+fn push_csv<T>(out: &mut String, items: &[T], mut write_item: impl FnMut(&mut String, &T)) {
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        write_item(out, item);
     }
 }
 
-fn mem_region_class_lean_name(rc: MemRegionClass) -> &'static str {
-    match rc {
-        MemRegionClass::Ram => "X86_64StoreWorldSem.MemRegionClass.ram",
-        MemRegionClass::MmioVolatile => "X86_64StoreWorldSem.MemRegionClass.mmioVolatile",
+fn push_lean_list<T>(out: &mut String, items: &[T], write_item: impl FnMut(&mut String, &T)) {
+    out.push('[');
+    push_csv(out, items, write_item);
+    out.push(']');
+}
+
+fn lookup_table<T: PartialEq>(
+    table: &[(T, &'static str)],
+    key: T,
+    fallback: &'static str,
+) -> &'static str {
+    table
+        .iter()
+        .find_map(|(k, v)| (*k == key).then_some(*v))
+        .unwrap_or(fallback)
+}
+
+fn lean_binop_suffix(op: ScalarBinOp) -> &'static str {
+    lookup_table(
+        &[
+            (ScalarBinOp::Add, "add"),
+            (ScalarBinOp::Sub, "sub"),
+            (ScalarBinOp::Mul, "mul"),
+            (ScalarBinOp::Band, "band"),
+            (ScalarBinOp::Bor, "bor"),
+            (ScalarBinOp::Bxor, "bxor"),
+            (ScalarBinOp::Shl, "shl"),
+            (ScalarBinOp::Shr, "shr"),
+            (ScalarBinOp::Eq, "eq"),
+            (ScalarBinOp::Ne, "ne"),
+            (ScalarBinOp::Ult, "ult"),
+            (ScalarBinOp::Ule, "ule"),
+            (ScalarBinOp::Slt, "slt"),
+            (ScalarBinOp::Sle, "sle"),
+        ],
+        op,
+        "add",
+    )
+}
+
+fn lean_region_suffix(rc: MemRegionClass) -> &'static str {
+    if rc == MemRegionClass::Ram {
+        "ram"
+    } else {
+        "mmioVolatile"
     }
 }
 
-fn load_width_lean_name(w: LoadWidth) -> &'static str {
-    match w {
-        LoadWidth::U8 => "X86_64CallLinkSem.LoadWidth.u8",
-        LoadWidth::U16 => "X86_64CallLinkSem.LoadWidth.u16",
-        LoadWidth::U32 => "X86_64CallLinkSem.LoadWidth.u32",
-        LoadWidth::U64 => "X86_64CallLinkSem.LoadWidth.u64",
-    }
+fn lean_load_width_suffix(w: LoadWidth) -> &'static str {
+    lookup_table(
+        &[
+            (LoadWidth::U8, "u8"),
+            (LoadWidth::U16, "u16"),
+            (LoadWidth::U32, "u32"),
+            (LoadWidth::U64, "u64"),
+        ],
+        w,
+        "u64",
+    )
 }
 
-fn store_width_lean_name(w: StoreWidth) -> &'static str {
-    match w {
-        StoreWidth::U8 => "X86_64StoreWorldSem.StoreWidth.u8",
-        StoreWidth::U16 => "X86_64StoreWorldSem.StoreWidth.u16",
-        StoreWidth::U32 => "X86_64StoreWorldSem.StoreWidth.u32",
-        StoreWidth::U64 => "X86_64StoreWorldSem.StoreWidth.u64",
+fn lean_store_width_suffix(w: StoreWidth) -> &'static str {
+    lookup_table(
+        &[
+            (StoreWidth::U8, "u8"),
+            (StoreWidth::U16, "u16"),
+            (StoreWidth::U32, "u32"),
+            (StoreWidth::U64, "u64"),
+        ],
+        w,
+        "u64",
+    )
+}
+
+fn write_mem_stmt(
+    out: &mut String,
+    ctor: &str,
+    rc: MemRegionClass,
+    width_type: &str,
+    width_suffix: &str,
+    a: usize,
+    b: usize,
+    c: usize,
+) {
+    let _ = write!(
+        out,
+        "(X86_64StoreWorldSem.StoreWorldStmt.{ctor} X86_64StoreWorldSem.MemRegionClass.{} {width_type}.{width_suffix} {a} {b} {c})",
+        lean_region_suffix(rc),
+    );
+}
+
+fn write_call_stmt(
+    out: &mut String,
+    ctor: &str,
+    dst: usize,
+    callee_idx: usize,
+    callee_hash: &str,
+    args: &[usize],
+) {
+    let _ = write!(
+        out,
+        "(X86_64StoreWorldSem.StoreWorldStmt.{ctor} {dst} {callee_idx} \"{callee_hash}\" "
+    );
+    push_lean_list(out, args, |buf, a| {
+        let _ = write!(buf, "{a}");
+    });
+    out.push(')');
+}
+
+fn write_nested_stmt(
+    out: &mut String,
+    header: &str,
+    children: &[&StoreWorldStmt],
+) -> Result<(), String> {
+    out.push('(');
+    out.push_str(header);
+    for child in children {
+        out.push(' ');
+        render_store_world_stmt_lean(child, out)?;
     }
+    out.push(')');
+    Ok(())
 }
 
 fn render_store_world_stmt_lean(stmt: &StoreWorldStmt, out: &mut String) -> Result<(), String> {
@@ -119,91 +198,114 @@ fn render_store_world_stmt_lean(stmt: &StoreWorldStmt, out: &mut String) -> Resu
         StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
             let _ = write!(
                 out,
-                "(X86_64StoreWorldSem.StoreWorldStmt.binOp {} {dst} {lhs} {rhs})",
-                scalar_binop_lean_name(*op)
+                "(X86_64StoreWorldSem.StoreWorldStmt.binOp X86_64CallLinkSem.ScalarBinOp.{} {dst} {lhs} {rhs})",
+                lean_binop_suffix(*op)
             );
         }
-        StoreWorldStmt::Load { rc, width, dst, base, idx } => {
-            let _ = write!(
+        StoreWorldStmt::Load {
+            rc,
+            width,
+            dst,
+            base,
+            idx,
+        } => write_mem_stmt(
+            out,
+            "load",
+            *rc,
+            "X86_64CallLinkSem.LoadWidth",
+            lean_load_width_suffix(*width),
+            *dst,
+            *base,
+            *idx,
+        ),
+        StoreWorldStmt::LoadBE {
+            rc,
+            width,
+            dst,
+            base,
+            idx,
+        } => write_mem_stmt(
+            out,
+            "loadBE",
+            *rc,
+            "X86_64CallLinkSem.LoadWidth",
+            lean_load_width_suffix(*width),
+            *dst,
+            *base,
+            *idx,
+        ),
+        StoreWorldStmt::Store {
+            rc,
+            width,
+            base,
+            idx,
+            val,
+        } => write_mem_stmt(
+            out,
+            "store",
+            *rc,
+            "X86_64StoreWorldSem.StoreWidth",
+            lean_store_width_suffix(*width),
+            *base,
+            *idx,
+            *val,
+        ),
+        StoreWorldStmt::StoreBE {
+            rc,
+            width,
+            base,
+            idx,
+            val,
+        } => write_mem_stmt(
+            out,
+            "storeBE",
+            *rc,
+            "X86_64StoreWorldSem.StoreWidth",
+            lean_store_width_suffix(*width),
+            *base,
+            *idx,
+            *val,
+        ),
+        StoreWorldStmt::Call {
+            dst,
+            callee_idx,
+            callee_hash,
+            args,
+        } => {
+            write_call_stmt(out, "call", *dst, *callee_idx, callee_hash.as_str(), args);
+        }
+        StoreWorldStmt::CallSW {
+            dst,
+            callee_idx,
+            callee_hash,
+            args,
+        } => {
+            write_call_stmt(out, "callSW", *dst, *callee_idx, callee_hash.as_str(), args);
+        }
+        StoreWorldStmt::IfNz {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            write_nested_stmt(
                 out,
-                "(X86_64StoreWorldSem.StoreWorldStmt.load {} {} {dst} {base} {idx})",
-                mem_region_class_lean_name(*rc),
-                load_width_lean_name(*width)
-            );
+                &format!("X86_64StoreWorldSem.StoreWorldStmt.ifNz {cond}"),
+                &[then_body, else_body],
+            )?;
         }
-        StoreWorldStmt::LoadBE { rc, width, dst, base, idx } => {
-            let _ = write!(
+        StoreWorldStmt::ForLoop {
+            count_slot,
+            iter_slot,
+            body,
+        } => {
+            write_nested_stmt(
                 out,
-                "(X86_64StoreWorldSem.StoreWorldStmt.loadBE {} {} {dst} {base} {idx})",
-                mem_region_class_lean_name(*rc),
-                load_width_lean_name(*width)
-            );
-        }
-        StoreWorldStmt::Store { rc, width, base, idx, val } => {
-            let _ = write!(
-                out,
-                "(X86_64StoreWorldSem.StoreWorldStmt.store {} {} {base} {idx} {val})",
-                mem_region_class_lean_name(*rc),
-                store_width_lean_name(*width)
-            );
-        }
-        StoreWorldStmt::StoreBE { rc, width, base, idx, val } => {
-            let _ = write!(
-                out,
-                "(X86_64StoreWorldSem.StoreWorldStmt.storeBE {} {} {base} {idx} {val})",
-                mem_region_class_lean_name(*rc),
-                store_width_lean_name(*width)
-            );
-        }
-        StoreWorldStmt::Call { dst, callee_idx, callee_hash, args } => {
-            let _ = write!(
-                out,
-                "(X86_64StoreWorldSem.StoreWorldStmt.call {dst} {callee_idx} \"{}\" [",
-                callee_hash.as_str()
-            );
-            for (i, a) in args.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                let _ = write!(out, "{a}");
-            }
-            out.push_str("])");
-        }
-        StoreWorldStmt::CallSW { dst, callee_idx, callee_hash, args } => {
-            let _ = write!(
-                out,
-                "(X86_64StoreWorldSem.StoreWorldStmt.callSW {dst} {callee_idx} \"{}\" [",
-                callee_hash.as_str()
-            );
-            for (i, a) in args.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                let _ = write!(out, "{a}");
-            }
-            out.push_str("])");
-        }
-        StoreWorldStmt::IfNz { cond, then_body, else_body } => {
-            let _ = write!(out, "(X86_64StoreWorldSem.StoreWorldStmt.ifNz {cond} ");
-            render_store_world_stmt_lean(then_body, out)?;
-            out.push(' ');
-            render_store_world_stmt_lean(else_body, out)?;
-            out.push(')');
-        }
-        StoreWorldStmt::ForLoop { count_slot, iter_slot, body } => {
-            let _ = write!(
-                out,
-                "(X86_64StoreWorldSem.StoreWorldStmt.forLoop {count_slot} {iter_slot} "
-            );
-            render_store_world_stmt_lean(body, out)?;
-            out.push(')');
+                &format!("X86_64StoreWorldSem.StoreWorldStmt.forLoop {count_slot} {iter_slot}"),
+                &[body],
+            )?;
         }
         StoreWorldStmt::Pair(s1, s2) => {
-            out.push_str("(X86_64StoreWorldSem.StoreWorldStmt.pair ");
-            render_store_world_stmt_lean(s1, out)?;
-            out.push(' ');
-            render_store_world_stmt_lean(s2, out)?;
-            out.push(')');
+            write_nested_stmt(out, "X86_64StoreWorldSem.StoreWorldStmt.pair", &[s1, s2])?;
         }
         StoreWorldStmt::BreakIf { cond_slot } => {
             return Err(format!(
@@ -224,49 +326,38 @@ fn render_entry_pre_lean(pre: &StoreWorldEntryPre) -> Result<String, String> {
         has_world_token,
     } = pre;
     let render_pairs = |xs: &[(usize, u64)]| -> String {
-        let mut s = String::from("[");
-        for (i, &(a, b)) in xs.iter().enumerate() {
-            if i > 0 {
-                s.push_str(", ");
-            }
-            let _ = write!(s, "({a}, {b})");
-        }
-        s.push(']');
+        let mut s = String::new();
+        push_lean_list(&mut s, xs, |buf, &(a, b)| {
+            let _ = write!(buf, "({a}, {b})");
+        });
         s
     };
-    let mut rs = String::from("[");
-    for (i, &(a, b, m)) in readable_slices.iter().enumerate() {
-        if i > 0 {
-            rs.push_str(", ");
-        }
-        let _ = write!(rs, "({a}, ({b}, {m}))");
-    }
-    rs.push(']');
+    let mut rs = String::new();
+    push_lean_list(&mut rs, readable_slices, |buf, &(a, b, m)| {
+        let _ = write!(buf, "({a}, ({b}, {m}))");
+    });
 
-    let mut wt = String::from("[");
-    for (i, t) in writable_tables.iter().enumerate() {
-        if i > 0 {
-            wt.push_str(", ");
-        }
-        let WritableTableExtent { ptr_arg, cap_arg, elem_stride: _, max_cap } = *t;
+    let mut wt_items = Vec::with_capacity(writable_tables.len());
+    for t in writable_tables {
+        let WritableTableExtent {
+            ptr_arg,
+            cap_arg,
+            elem_stride: _,
+            max_cap,
+        } = *t;
         let shift = t
             .stride_shift()
             .map_err(|e| format!("invalid writable_table stride: {e}"))?;
-        let _ = write!(
-            wt,
+        wt_items.push(format!(
             "(X86_64CallLinkSem.TableExtentSpec.mk {ptr_arg} {cap_arg} {shift} {max_cap} Option.none Option.none)"
-        );
+        ));
     }
-    wt.push(']');
+    let wt = format!("[{}]", wt_items.join(", "));
 
-    let mut ab = String::from("[");
-    for (i, &(a, lo, hi)) in arg_bounds.iter().enumerate() {
-        if i > 0 {
-            ab.push_str(", ");
-        }
-        let _ = write!(ab, "({a}, ({lo}, {hi}))");
-    }
-    ab.push(']');
+    let mut ab = String::new();
+    push_lean_list(&mut ab, arg_bounds, |buf, &(a, lo, hi)| {
+        let _ = write!(buf, "({a}, ({lo}, {hi}))");
+    });
 
     Ok(format!(
         "X86_64StoreWorldSem.StoreWorldEntryPre.mk {} {} {} {} {} {}",
@@ -285,14 +376,10 @@ fn render_chunks_lean(bytes: &[u8], chunk_size: usize) -> String {
         if ci > 0 {
             out.push_str(",\n");
         }
-        out.push_str("  [");
-        for (bi, b) in chunk.iter().enumerate() {
-            if bi > 0 {
-                out.push_str(", ");
-            }
-            let _ = write!(out, "0x{b:02x}");
-        }
-        out.push(']');
+        out.push_str("  ");
+        push_lean_list(&mut out, chunk, |buf, b| {
+            let _ = write!(buf, "0x{b:02x}");
+        });
     }
     out.push_str("\n]");
     out
@@ -319,7 +406,11 @@ pub fn render_store_world_option_b_lean(
     let entry_pre_lean = render_entry_pre_lean(parsed.entry_pre())?;
     let chunks_lean = render_chunks_lean(artifact_bytes, chunk_size);
     let artifact_b3 = *blake3::hash(artifact_bytes).as_bytes();
-    let has_world = if parsed.entry_pre().has_world_token { "true" } else { "false" };
+    let has_world = if parsed.entry_pre().has_world_token {
+        "true"
+    } else {
+        "false"
+    };
 
     Ok(format!(
         "import X86_64StoreWorldSem\n\n\
@@ -453,27 +544,56 @@ fn req_val<'a>(args: &'a [String], flag: &str, cmd: &str) -> Result<&'a str, Str
     arg_val(args, flag)?.ok_or_else(|| format!("{cmd} requires {flag} <VALUE>"))
 }
 
+fn parse_opt_arg<T: std::str::FromStr>(
+    args: &[String],
+    flag: &str,
+    default: T,
+    expected: &str,
+) -> Result<T, String> {
+    arg_val(args, flag)?
+        .map(|raw| {
+            raw.parse()
+                .map_err(|_| format!("invalid {flag} (expected {expected})"))
+        })
+        .transpose()
+        .map(|v| v.unwrap_or(default))
+}
+
+fn write_output_file(path: &std::path::Path, content: &str) -> Result<(), String> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    parent
+        .map(|p| {
+            fs::create_dir_all(p).map_err(|e| format!("failed creating dir `{}`: {e}", p.display()))
+        })
+        .transpose()?;
+    fs::write(path, content).map_err(|e| format!("failed writing `{}`: {e}", path.display()))
+}
+
 fn run_render_sw_lean(args: &[String]) -> Result<(), String> {
     let ssa_path = PathBuf::from(req_val(args, "--ssa", "render-sw-lean")?);
     let artifact_path = PathBuf::from(req_val(args, "--artifact-bin", "render-sw-lean")?);
     let module_name = req_val(args, "--module", "render-sw-lean")?;
-    let spec_id = decode_hex_32(req_val(args, "--spec-id", "render-sw-lean")?, "--spec-id")?;
-    let contract_id =
-        decode_hex_32(req_val(args, "--contract-id", "render-sw-lean")?, "--contract-id")?;
-    let abi_id = decode_hex_32(req_val(args, "--abi-id", "render-sw-lean")?, "--abi-id")?;
+    let spec_id =
+        decode_hex_fixed::<32>(req_val(args, "--spec-id", "render-sw-lean")?, "--spec-id")?;
+    let contract_id = decode_hex_fixed::<32>(
+        req_val(args, "--contract-id", "render-sw-lean")?,
+        "--contract-id",
+    )?;
+    let abi_id = decode_hex_fixed::<32>(req_val(args, "--abi-id", "render-sw-lean")?, "--abi-id")?;
     let max_stack_bytes: u64 = req_val(args, "--max-stack-bytes", "render-sw-lean")?
         .parse()
         .map_err(|_| "invalid --max-stack-bytes (expected u64)".to_string())?;
     let out_lean = PathBuf::from(req_val(args, "--out-lean", "render-sw-lean")?);
-    let chunk_size: usize = match arg_val(args, "--chunk-size")? {
-        Some(raw) => raw.parse().map_err(|_| "invalid --chunk-size (expected usize)".to_string())?,
-        None => 32,
-    };
+    let chunk_size: usize = parse_opt_arg(args, "--chunk-size", 32, "usize")?;
 
     let ssa_src = fs::read_to_string(&ssa_path)
         .map_err(|e| format!("failed reading --ssa `{}`: {e}", ssa_path.display()))?;
-    let artifact_bytes = fs::read(&artifact_path)
-        .map_err(|e| format!("failed reading --artifact-bin `{}`: {e}", artifact_path.display()))?;
+    let artifact_bytes = fs::read(&artifact_path).map_err(|e| {
+        format!(
+            "failed reading --artifact-bin `{}`: {e}",
+            artifact_path.display()
+        )
+    })?;
     let parsed = parse_store_world_ssa_with_resolver(
         &ssa_src,
         &BuiltinCalleeResolver::with_builtin_proved_kernels(),
@@ -490,12 +610,7 @@ fn run_render_sw_lean(args: &[String]) -> Result<(), String> {
         max_stack_bytes,
         chunk_size,
     )?;
-    if let Some(parent) = out_lean.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed creating dir `{}`: {e}", parent.display()))?;
-    }
-    fs::write(&out_lean, &rendered)
-        .map_err(|e| format!("failed writing `{}`: {e}", out_lean.display()))?;
+    write_output_file(&out_lean, &rendered)?;
 
     let artifact_b3 = *blake3::hash(&artifact_bytes).as_bytes();
     let payload = json!({
@@ -514,20 +629,29 @@ fn run_render_sw_lean(args: &[String]) -> Result<(), String> {
         "max_stack_bytes": max_stack_bytes,
         "out_lean": out_lean.display().to_string(),
     });
-    println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&payload).unwrap_or_default()
+    );
     Ok(())
 }
 
 fn run_sign_dev_manifest(args: &[String]) -> Result<(), String> {
-    let spec_id = decode_hex_32(req_val(args, "--spec-id", "sign-dev-manifest")?, "--spec-id")?;
-    let contract_id =
-        decode_hex_32(req_val(args, "--contract-id", "sign-dev-manifest")?, "--contract-id")?;
-    let abi_id = decode_hex_32(req_val(args, "--abi-id", "sign-dev-manifest")?, "--abi-id")?;
-    let semantics_closure_blake3 = decode_hex_32(
+    let spec_id = decode_hex_fixed::<32>(
+        req_val(args, "--spec-id", "sign-dev-manifest")?,
+        "--spec-id",
+    )?;
+    let contract_id = decode_hex_fixed::<32>(
+        req_val(args, "--contract-id", "sign-dev-manifest")?,
+        "--contract-id",
+    )?;
+    let abi_id =
+        decode_hex_fixed::<32>(req_val(args, "--abi-id", "sign-dev-manifest")?, "--abi-id")?;
+    let semantics_closure_blake3 = decode_hex_fixed::<32>(
         req_val(args, "--semantics-closure-blake3", "sign-dev-manifest")?,
         "--semantics-closure-blake3",
     )?;
-    let target_theorem_ast_blake3 = decode_hex_32(
+    let target_theorem_ast_blake3 = decode_hex_fixed::<32>(
         req_val(args, "--target-theorem-ast-blake3", "sign-dev-manifest")?,
         "--target-theorem-ast-blake3",
     )?;
@@ -535,18 +659,18 @@ fn run_sign_dev_manifest(args: &[String]) -> Result<(), String> {
         .parse()
         .map_err(|_| "invalid --max-stack-bytes (expected u64)".to_string())?;
     let out_manifest = PathBuf::from(req_val(args, "--out-manifest", "sign-dev-manifest")?);
-    let leaf_q: u32 = match arg_val(args, "--leaf-index")? {
-        Some(raw) => raw.parse().map_err(|_| "invalid --leaf-index (expected 0..=31)".to_string())?,
-        None => 0,
-    };
+    let leaf_q: u32 = parse_opt_arg(args, "--leaf-index", 0, "0..=31")?;
     if leaf_q >= 32 {
-        return Err(format!("--leaf-index must be < 32 for LMS_SHAKE_M32_H5, got {leaf_q}"));
+        return Err(format!(
+            "--leaf-index must be < 32 for LMS_SHAKE_M32_H5, got {leaf_q}"
+        ));
     }
 
     let signer = match (arg_val(args, "--tree-i-hex")?, arg_val(args, "--seed-hex")?) {
-        (Some(ti), Some(sd)) => {
-            TestLmsSigner::from_seed(decode_hex_16(ti, "--tree-i-hex")?, decode_hex_32(sd, "--seed-hex")?)
-        }
+        (Some(ti), Some(sd)) => TestLmsSigner::from_seed(
+            decode_hex_fixed::<16>(ti, "--tree-i-hex")?,
+            decode_hex_fixed::<32>(sd, "--seed-hex")?,
+        ),
         (None, None) => TestLmsSigner::dev_ci_default(),
         _ => return Err("provide both --tree-i-hex and --seed-hex, or neither".to_string()),
     };
@@ -559,7 +683,8 @@ fn run_sign_dev_manifest(args: &[String]) -> Result<(), String> {
         &target_theorem_ast_blake3,
         max_stack_bytes,
     );
-    let signing_msg = canonical_spec_manifest_signing_message(&mb3, &spec_id, &contract_id, &abi_id);
+    let signing_msg =
+        canonical_spec_manifest_signing_message(&mb3, &spec_id, &contract_id, &abi_id);
     let nonce_byte = u8::try_from(leaf_q).map_err(|_| "leaf_q out of u8 range".to_string())?;
     let sig_hex = signer.sign_hex(leaf_q, &[nonce_byte; 32], &signing_msg);
 
@@ -585,15 +710,13 @@ fn run_sign_dev_manifest(args: &[String]) -> Result<(), String> {
         "lms_signature_hex": sig_hex,
         "display_metadata": null
     });
-    if let Some(parent) = out_manifest.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed creating dir `{}`: {e}", parent.display()))?;
-    }
-    fs::write(
+    write_output_file(
         &out_manifest,
-        format!("{}\n", serde_json::to_string_pretty(&manifest_val).unwrap_or_default()),
-    )
-    .map_err(|e| format!("failed writing `{}`: {e}", out_manifest.display()))?;
+        &format!(
+            "{}\n",
+            serde_json::to_string_pretty(&manifest_val).unwrap_or_default()
+        ),
+    )?;
 
     let summary = json!({
         "status": "signed_dev_manifest",
@@ -604,13 +727,19 @@ fn run_sign_dev_manifest(args: &[String]) -> Result<(), String> {
         "leaf_index_q": leaf_q,
         "out_manifest": out_manifest.display().to_string(),
     });
-    println!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).unwrap_or_default()
+    );
     Ok(())
 }
 
 pub fn run_cli(args: &[String]) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
-        return Err("usage: noble-tools option-b-sketch <render-sw-lean|sign-dev-manifest> [args...]".to_string());
+        return Err(
+            "usage: noble-tools option-b-sketch <render-sw-lean|sign-dev-manifest> [args...]"
+                .to_string(),
+        );
     };
     match sub {
         "render-sw-lean" => run_render_sw_lean(&args[1..]),
@@ -618,4 +747,3 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         other => Err(format!("unknown option-b-sketch subcommand `{other}` (expected `render-sw-lean` or `sign-dev-manifest`)")),
     }
 }
-

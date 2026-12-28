@@ -524,25 +524,16 @@ fn validate_wasm_binary_basic(wasm_bytes: &[u8]) -> Result<(), String> {
     while pos < wasm_bytes.len() {
         let sec_id = wasm_bytes[pos];
         pos += 1;
-        let mut size: u32 = 0;
-        let mut shift = 0u32;
-        let mut count = 0u32;
-        let mut done = false;
-        while pos < wasm_bytes.len() && count < 5 {
-            let b = wasm_bytes[pos];
-            pos += 1;
-            if count == 4 && (b & 0xf0) != 0 {
+        let size = match crate::wasm_uleb_check::decode_uleb128_u32(wasm_bytes, &mut pos) {
+            Ok(v) => v,
+            Err(crate::wasm_uleb_check::Uleb32Err::Overflow5thByte) => {
                 return Err("malformed ULEB128 section size in wasm32 slice".to_string());
             }
-            size |= u32::from(b & 0x7f) << shift;
-            shift += 7;
-            count += 1;
-            if (b & 0x80) == 0 {
-                done = true;
-                break;
+            Err(crate::wasm_uleb_check::Uleb32Err::TruncatedOrOverlong) => {
+                return Err("truncated section in wasm32 slice".to_string());
             }
-        }
-        if !done || pos + (size as usize) > wasm_bytes.len() {
+        };
+        if pos + (size as usize) > wasm_bytes.len() {
             return Err("truncated section in wasm32 slice".to_string());
         }
         let payload = &wasm_bytes[pos..pos + (size as usize)];
@@ -689,13 +680,11 @@ pub fn prepare_bundle_artifacts(
             },
         )?;
         let manifest = &mut built_crypto.manifest;
-        if manifest["kernel_count"].as_u64() != Some(14)
-            || manifest["text_len_bytes"].as_u64() != Some(12967)
-            || manifest["uncovered_rx_bytes"].as_u64() != Some(0)
-            || manifest["max_stack_bound_bytes"].as_u64() != Some(264)
-        {
-            return Err("unexpected libnoble_crypto manifest invariants".to_string());
-        }
+        crate::crypto_so::check_crypto_manifest_invariants(
+            manifest,
+            false,
+            "unexpected libnoble_crypto manifest invariants",
+        )?;
         manifest["verification_tier"] = json!(AUTHENTICATED_BYTES_TIER);
         manifest["evidence_scope"] = json!("authenticated_bytes_no_consumer_certification");
         manifest["semantic_admission"] = json!(false);
@@ -932,15 +921,17 @@ pub fn prepare_bundle_artifacts(
 
         let mut parse_order: Vec<usize> = (0..parse_kernels.len()).collect();
         parse_order.sort_by(|&a, &b| parse_kernels[a].symbol.cmp(parse_kernels[b].symbol));
-        let mut parse_spec_parts = vec!["libnoble_parse/v1".to_string()];
-        for &idx in &parse_order {
-            parse_spec_parts.push(format!(
-                "{}:{}",
-                parse_kernels[idx].symbol, parse_kernels[idx].nssa_blake3
-            ));
-        }
-        let parse_spec_refs: Vec<&str> = parse_spec_parts.iter().map(String::as_str).collect();
-        let parse_spec_id = blake3_domain_parts("noble-spec/v1", &parse_spec_refs);
+        let parse_pairs: Vec<(&str, &str)> = parse_order
+            .iter()
+            .map(|&idx| {
+                (
+                    parse_kernels[idx].symbol,
+                    parse_kernels[idx].nssa_blake3.as_str(),
+                )
+            })
+            .collect();
+        let parse_spec_id =
+            crate::crypto_so::compute_symbol_spec_id("libnoble_parse/v1", &parse_pairs);
         let parse_contract_id = blake3_domain_parts(
             "noble-contract/v1",
             &[

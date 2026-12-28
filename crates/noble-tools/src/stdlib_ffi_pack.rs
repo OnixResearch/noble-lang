@@ -408,6 +408,65 @@ pub struct FfiPackConfig {
     pub kernels: Vec<StdlibFfiKernelId>,
 }
 
+fn require_unique<T: Ord>(
+    seen: &mut BTreeSet<T>,
+    val: T,
+    kind: &str,
+    label: &str,
+    ctx: &str,
+) -> Result<(), FfiPackError> {
+    if !seen.insert(val) {
+        return Err(FfiPackError::new(
+            E_FFI_PACK_DUPLICATE_KERNEL,
+            format!("duplicate {kind} `{label}` in {ctx}"),
+        ));
+    }
+    Ok(())
+}
+
+fn reject_symlink(meta: &fs::Metadata, label: &str, path: &Path) -> Result<(), FfiPackError> {
+    if meta.file_type().is_symlink() {
+        return Err(FfiPackError::new(
+            E_FFI_PACK_SYMLINK_FORBIDDEN,
+            format!("{label} `{}` must not be a symlink", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn check_digest_eq(
+    actual: &str,
+    expected: &str,
+    code: &'static str,
+    prefix: &str,
+) -> Result<(), FfiPackError> {
+    if actual != expected {
+        return Err(FfiPackError::new(
+            code,
+            format!("{prefix}: expected {expected}, got {actual}"),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_bytes_len_and_digest(
+    bytes: &[u8],
+    expected_len: u64,
+    expected_b3: &str,
+    code: &'static str,
+    len_prefix: &str,
+    b3_prefix: &str,
+) -> Result<(), FfiPackError> {
+    if (bytes.len() as u64) != expected_len {
+        return Err(FfiPackError::new(
+            code,
+            format!("{len_prefix}: expected {expected_len}, got {}", bytes.len()),
+        ));
+    }
+    let actual = encode_hex(blake3::hash(bytes).as_bytes());
+    check_digest_eq(&actual, expected_b3, code, b3_prefix)
+}
+
 /// Parse `--kernels` CLI spec (`all` or comma-separated kernel names) fail-closed.
 pub fn parse_kernel_selection(spec: &str) -> Result<Vec<StdlibFfiKernelId>, FfiPackError> {
     let trimmed = spec.trim();
@@ -424,12 +483,7 @@ pub fn parse_kernel_selection(spec: &str) -> Result<Vec<StdlibFfiKernelId>, FfiP
     let mut seen = BTreeSet::new();
     for part in trimmed.split(',') {
         let id = StdlibFfiKernelId::parse_name(part)?;
-        if !seen.insert(id) {
-            return Err(FfiPackError::new(
-                E_FFI_PACK_DUPLICATE_KERNEL,
-                format!("duplicate kernel `{}` in --kernels selection", id.name()),
-            ));
-        }
+        require_unique(&mut seen, id, "kernel", id.name(), "--kernels selection")?;
         out.push(id);
     }
     if out.is_empty() {
@@ -657,32 +711,25 @@ fn kernel_residual_assumptions(id: StdlibFfiKernelId, isa_required: &str) -> Vec
 }
 
 /// Probe a C compiler/assembler strictly from environment (`NOBLE_CLANG`, `CC`) or `PATH`
+fn compiler_runs(bin: &str) -> bool {
+    Command::new(bin)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
 /// (`clang`, `cc`, `gcc`). NEVER embeds hardcoded store paths.
 pub fn probe_c_compiler() -> Result<String, FfiPackError> {
     for var in ["NOBLE_CLANG", "CC"] {
         if let Ok(val) = env::var(var) {
             let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                let path = Path::new(trimmed);
-                if path.is_file() {
-                    return Ok(trimmed.to_string());
-                }
-                if Command::new(trimmed)
-                    .arg("--version")
-                    .output()
-                    .is_ok_and(|o| o.status.success())
-                {
-                    return Ok(trimmed.to_string());
-                }
+            if !trimmed.is_empty() && (Path::new(trimmed).is_file() || compiler_runs(trimmed)) {
+                return Ok(trimmed.to_string());
             }
         }
     }
     for candidate in ["clang", "cc", "gcc"] {
-        if Command::new(candidate)
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-        {
+        if compiler_runs(candidate) {
             return Ok(candidate.to_string());
         }
     }
@@ -703,14 +750,12 @@ fn render_shared_object_asm(emitted: &[EmittedKernel]) -> String {
         let _ = writeln!(asm, ".type {sym}, @function");
         let _ = writeln!(asm, "{sym}:");
         for chunk in k.text_bytes.chunks(16) {
-            asm.push_str("  .byte ");
-            for (idx, b) in chunk.iter().enumerate() {
-                if idx > 0 {
-                    asm.push_str(", ");
-                }
-                let _ = write!(asm, "0x{b:02x}");
-            }
-            asm.push('\n');
+            let hex_bytes = chunk
+                .iter()
+                .map(|b| format!("0x{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(asm, "  .byte {hex_bytes}");
         }
         let _ = writeln!(asm, ".size {sym}, .-{sym}");
     }
@@ -823,10 +868,7 @@ fn validate_elf64_shared_object(bytes: &[u8]) -> Result<(), FfiPackError> {
 }
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    haystack.windows(needle.len()).any(|w| w == needle)
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1100,12 +1142,7 @@ pub fn export_ffi_pack(config: &FfiPackConfig) -> Result<FfiPackExportResult, Ff
     }
     let mut seen = BTreeSet::new();
     for &k in kernels {
-        if !seen.insert(k) {
-            return Err(FfiPackError::new(
-                E_FFI_PACK_DUPLICATE_KERNEL,
-                format!("duplicate kernel `{}` in FfiPackConfig", k.name()),
-            ));
-        }
+        require_unique(&mut seen, k, "kernel", k.name(), "FfiPackConfig")?;
     }
 
     let compiler = probe_c_compiler()?;
@@ -1273,12 +1310,7 @@ fn read_regular_file_bounded(
             ),
         )
     })?;
-    if meta.file_type().is_symlink() {
-        return Err(FfiPackError::new(
-            E_FFI_PACK_SYMLINK_FORBIDDEN,
-            format!("{label} `{}` must not be a symlink", path.display()),
-        ));
-    }
+    reject_symlink(&meta, label, path)?;
     if !meta.is_file() {
         return Err(FfiPackError::new(
             E_FFI_PACK_IO,
@@ -1320,7 +1352,8 @@ fn read_regular_file_bounded(
 }
 
 fn validate_lower_hex32(raw: &str, label: &str) -> Result<(), FfiPackError> {
-    if raw.len() != 64 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    let is_lower_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    if raw.len() != 64 || !raw.bytes().all(is_lower_hex) {
         return Err(FfiPackError::new(
             E_FFI_PACK_INVALID_MANIFEST,
             format!("{label} must be 64 lowercase hex characters"),
@@ -1348,23 +1381,14 @@ fn verify_binding_file(
     validate_lower_hex32(blake3, label)?;
     let rel = validate_safe_rel_path(filename, label)?;
     let bytes = read_regular_file_bounded(&dir.join(rel), MAX_PACK_FILE_BYTES, label)?;
-    if (bytes.len() as u64) != *byte_len {
-        return Err(FfiPackError::new(
-            E_FFI_PACK_BINDING_DIGEST_MISMATCH,
-            format!(
-                "binding `{filename}` byte length mismatch: expected {byte_len}, got {}",
-                bytes.len()
-            ),
-        ));
-    }
-    let actual = encode_hex(blake3::hash(&bytes).as_bytes());
-    if actual != *blake3 {
-        return Err(FfiPackError::new(
-            E_FFI_PACK_BINDING_DIGEST_MISMATCH,
-            format!("binding `{filename}` BLAKE3 mismatch: expected {blake3}, got {actual}"),
-        ));
-    }
-    Ok(())
+    verify_bytes_len_and_digest(
+        &bytes,
+        *byte_len,
+        blake3,
+        E_FFI_PACK_BINDING_DIGEST_MISMATCH,
+        &format!("binding `{filename}` byte length mismatch"),
+        &format!("binding `{filename}` BLAKE3 mismatch"),
+    )
 }
 
 /// Strict fail-closed verifier for an exported stdlib FFI pack directory.
@@ -1379,15 +1403,7 @@ pub fn verify_ffi_pack(dir: &Path) -> Result<FfiPackVerifyReport, FfiPackError> 
             format!("failed reading FFI pack directory `{}`: {e}", dir.display()),
         )
     })?;
-    if dir_meta.file_type().is_symlink() {
-        return Err(FfiPackError::new(
-            E_FFI_PACK_SYMLINK_FORBIDDEN,
-            format!(
-                "FFI pack directory `{}` must not be a symlink",
-                dir.display()
-            ),
-        ));
-    }
+    reject_symlink(&dir_meta, "FFI pack directory", dir)?;
     if !dir_meta.is_dir() {
         return Err(FfiPackError::new(
             E_FFI_PACK_IO,
@@ -1462,35 +1478,25 @@ pub fn verify_ffi_pack(dir: &Path) -> Result<FfiPackVerifyReport, FfiPackError> 
     }
 
     validate_lower_hex32(&manifest_content_blake3, "manifest_content_blake3")?;
-    if manifest_content_blake3 != expected_manifest_b3 {
-        return Err(FfiPackError::new(
-            E_FFI_PACK_MANIFEST_DIGEST_MISMATCH,
-            format!(
-                "manifest_content_blake3 mismatch: expected {expected_manifest_b3}, got {manifest_content_blake3}"
-            ),
-        ));
-    }
+    check_digest_eq(
+        &manifest_content_blake3,
+        &expected_manifest_b3,
+        E_FFI_PACK_MANIFEST_DIGEST_MISMATCH,
+        "manifest_content_blake3 mismatch",
+    )?;
 
     validate_lower_hex32(&so_blake3, "so_blake3")?;
     let so_rel = validate_safe_rel_path(&so_filename, "so_filename")?;
     let so_bytes = read_regular_file_bounded(&dir.join(so_rel), MAX_PACK_FILE_BYTES, &so_filename)?;
     validate_elf64_shared_object(&so_bytes)?;
-    if (so_bytes.len() as u64) != so_byte_len {
-        return Err(FfiPackError::new(
-            E_FFI_PACK_SO_DIGEST_MISMATCH,
-            format!(
-                "`{so_filename}` length mismatch: expected {so_byte_len}, got {}",
-                so_bytes.len()
-            ),
-        ));
-    }
-    let actual_so_b3 = encode_hex(blake3::hash(&so_bytes).as_bytes());
-    if actual_so_b3 != so_blake3 {
-        return Err(FfiPackError::new(
-            E_FFI_PACK_SO_DIGEST_MISMATCH,
-            format!("`{so_filename}` BLAKE3 mismatch: expected {so_blake3}, got {actual_so_b3}"),
-        ));
-    }
+    verify_bytes_len_and_digest(
+        &so_bytes,
+        so_byte_len,
+        &so_blake3,
+        E_FFI_PACK_SO_DIGEST_MISMATCH,
+        &format!("`{so_filename}` length mismatch"),
+        &format!("`{so_filename}` BLAKE3 mismatch"),
+    )?;
 
     let FfiPackBindings {
         header,
@@ -1532,12 +1538,7 @@ pub fn verify_ffi_pack(dir: &Path) -> Result<FfiPackVerifyReport, FfiPackError> 
         } = rec;
 
         let id = StdlibFfiKernelId::parse_name(name)?;
-        if !seen_ids.insert(id) {
-            return Err(FfiPackError::new(
-                E_FFI_PACK_DUPLICATE_KERNEL,
-                format!("duplicate kernel `{name}` in manifest"),
-            ));
-        }
+        require_unique(&mut seen_ids, id, "kernel", name, "manifest")?;
         if symbol != id.symbol() {
             return Err(FfiPackError::new(
                 E_FFI_PACK_INVALID_MANIFEST,
@@ -1547,12 +1548,13 @@ pub fn verify_ffi_pack(dir: &Path) -> Result<FfiPackVerifyReport, FfiPackError> 
                 ),
             ));
         }
-        if !seen_symbols.insert(symbol.clone()) {
-            return Err(FfiPackError::new(
-                E_FFI_PACK_DUPLICATE_KERNEL,
-                format!("duplicate symbol `{symbol}` in manifest"),
-            ));
-        }
+        require_unique(
+            &mut seen_symbols,
+            symbol.clone(),
+            "symbol",
+            symbol,
+            "manifest",
+        )?;
         if source_rel_path != id.source_rel_path() {
             return Err(FfiPackError::new(
                 E_FFI_PACK_INVALID_MANIFEST,
@@ -1596,24 +1598,22 @@ pub fn verify_ffi_pack(dir: &Path) -> Result<FfiPackVerifyReport, FfiPackError> 
         let bin_rel = validate_safe_rel_path(bin_rel_path, "bin_rel_path")?;
         let blob_bytes =
             read_regular_file_bounded(&dir.join(bin_rel), MAX_PACK_FILE_BYTES, bin_rel_path)?;
-        if (blob_bytes.len() as u64) != *byte_len || blob_bytes.is_empty() {
+        if blob_bytes.is_empty() {
             return Err(FfiPackError::new(
                 E_FFI_PACK_BLOB_DIGEST_MISMATCH,
                 format!(
-                    "kernel blob `{bin_rel_path}` byte_len mismatch: expected {byte_len}, got {}",
-                    blob_bytes.len()
+                    "kernel blob `{bin_rel_path}` byte_len mismatch: expected {byte_len}, got 0"
                 ),
             ));
         }
-        let actual_blob_b3 = encode_hex(blake3::hash(&blob_bytes).as_bytes());
-        if actual_blob_b3 != *artifact_blake3 {
-            return Err(FfiPackError::new(
-                E_FFI_PACK_BLOB_DIGEST_MISMATCH,
-                format!(
-                    "kernel blob `{bin_rel_path}` BLAKE3 mismatch: expected {artifact_blake3}, got {actual_blob_b3}"
-                ),
-            ));
-        }
+        verify_bytes_len_and_digest(
+            &blob_bytes,
+            *byte_len,
+            artifact_blake3,
+            E_FFI_PACK_BLOB_DIGEST_MISMATCH,
+            &format!("kernel blob `{bin_rel_path}` byte_len mismatch"),
+            &format!("kernel blob `{bin_rel_path}` BLAKE3 mismatch"),
+        )?;
 
         let (exp_spec_id, exp_contract_id, exp_abi_id, _) =
             compute_kernel_four_layer_ids(id, isa_required, *stack_bound_bytes, &blob_bytes);
@@ -1667,21 +1667,50 @@ pub fn reject_duplicate_json_keys(
             (self.invalid_json_code, msg.into())
         }
 
+        fn advance_while(&mut self, pred: impl Fn(u8) -> bool) {
+            while self.bytes.get(self.pos).copied().is_some_and(&pred) {
+                self.pos += 1;
+            }
+        }
+
         fn skip_ws(&mut self) {
-            while let Some(&b) = self.bytes.get(self.pos) {
-                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
+            self.advance_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+        }
+
+        fn consume_if(&mut self, expected: u8) -> bool {
+            if self.bytes.get(self.pos) == Some(&expected) {
+                self.pos += 1;
+                true
+            } else {
+                false
+            }
+        }
+
+        fn expect_byte(&mut self, expected: u8, msg: &str) -> Result<(), (&'static str, String)> {
+            if self.consume_if(expected) {
+                Ok(())
+            } else {
+                Err(self.invalid(msg))
+            }
+        }
+
+        fn scan_delimited_next(
+            &mut self,
+            close: u8,
+            err_msg: &str,
+        ) -> Result<bool, (&'static str, String)> {
+            self.skip_ws();
+            if self.consume_if(b',') {
+                Ok(false)
+            } else if self.consume_if(close) {
+                Ok(true)
+            } else {
+                Err(self.invalid(err_msg))
             }
         }
 
         fn parse_string(&mut self) -> Result<String, (&'static str, String)> {
-            if self.bytes.get(self.pos) != Some(&b'"') {
-                return Err(self.invalid("expected JSON string"));
-            }
-            self.pos += 1;
+            self.expect_byte(b'"', "expected JSON string")?;
             let mut out = String::new();
             while let Some(&b) = self.bytes.get(self.pos) {
                 self.pos += 1;
@@ -1760,8 +1789,7 @@ pub fn reject_duplicate_json_keys(
                 b'{' => {
                     self.pos += 1;
                     self.skip_ws();
-                    if self.bytes.get(self.pos) == Some(&b'}') {
-                        self.pos += 1;
+                    if self.consume_if(b'}') {
                         return Ok(());
                     }
                     let mut seen = BTreeSet::new();
@@ -1775,43 +1803,23 @@ pub fn reject_duplicate_json_keys(
                             ));
                         }
                         self.skip_ws();
-                        if self.bytes.get(self.pos) != Some(&b':') {
-                            return Err(self.invalid("expected `:` after JSON key"));
-                        }
-                        self.pos += 1;
+                        self.expect_byte(b':', "expected `:` after JSON key")?;
                         self.scan_value(depth + 1)?;
-                        self.skip_ws();
-                        match self.bytes.get(self.pos) {
-                            Some(&b',') => {
-                                self.pos += 1;
-                            }
-                            Some(&b'}') => {
-                                self.pos += 1;
-                                return Ok(());
-                            }
-                            _ => return Err(self.invalid("expected `,` or `}` in JSON object")),
+                        if self.scan_delimited_next(b'}', "expected `,` or `}` in JSON object")? {
+                            return Ok(());
                         }
                     }
                 }
                 b'[' => {
                     self.pos += 1;
                     self.skip_ws();
-                    if self.bytes.get(self.pos) == Some(&b']') {
-                        self.pos += 1;
+                    if self.consume_if(b']') {
                         return Ok(());
                     }
                     loop {
                         self.scan_value(depth + 1)?;
-                        self.skip_ws();
-                        match self.bytes.get(self.pos) {
-                            Some(&b',') => {
-                                self.pos += 1;
-                            }
-                            Some(&b']') => {
-                                self.pos += 1;
-                                return Ok(());
-                            }
-                            _ => return Err(self.invalid("expected `,` or `]` in JSON array")),
+                        if self.scan_delimited_next(b']', "expected `,` or `]` in JSON array")? {
+                            return Ok(());
                         }
                     }
                 }
@@ -1823,13 +1831,9 @@ pub fn reject_duplicate_json_keys(
                 b'f' => self.expect_lit(b"false"),
                 b'n' => self.expect_lit(b"null"),
                 b'-' | b'0'..=b'9' => {
-                    while let Some(&nb) = self.bytes.get(self.pos) {
-                        if matches!(nb, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
-                            self.pos += 1;
-                        } else {
-                            break;
-                        }
-                    }
+                    self.advance_while(|nb| {
+                        matches!(nb, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                    });
                     Ok(())
                 }
                 _ => Err(self.invalid(format!("unexpected JSON token byte 0x{b:02x}"))),

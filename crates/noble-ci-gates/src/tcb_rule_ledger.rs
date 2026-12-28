@@ -52,17 +52,21 @@ fn contains_word_boundary(text: &str, word: &str) -> bool {
     false
 }
 
-fn strip_lean_attr_prefixes(mut s: &str) -> &str {
-    loop {
-        let trimmed = s.trim_start();
-        if let Some(after_at) = trimmed.strip_prefix("@[") {
-            if let Some(close) = after_at.find(']') {
-                s = &after_at[close + 1..];
-                continue;
-            }
-        }
-        return trimmed;
+fn strip_kw_ws<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    s.strip_prefix(kw)
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+        .map(str::trim_start)
+}
+
+pub(crate) fn strip_lean_attr_prefixes(mut s: &str) -> &str {
+    while let Some(rest) = s
+        .trim_start()
+        .strip_prefix("@[")
+        .and_then(|after| after.split_once(']').map(|(_, tail)| tail))
+    {
+        s = rest;
     }
+    s.trim_start()
 }
 
 fn strip_word_prefix<'a>(s: &'a str, target: &str) -> Option<&'a str> {
@@ -103,6 +107,20 @@ fn strip_rust_vis_prefix(mut s: &str) -> &str {
     s
 }
 
+fn non_rust_decl_exists(
+    rel_path: &str,
+    content: &str,
+    name: &str,
+    qualifiers: &[&str],
+    keywords: &[&str],
+) -> bool {
+    if rel_path.ends_with(".lean") {
+        lean_decl_exists(content, name, qualifiers, keywords)
+    } else {
+        contains_word_boundary(content, name)
+    }
+}
+
 /// Check whether `symbol` is declared in `content` (exact parity with `check-tcb-rule-ledger.mjs`).
 pub fn symbol_exists_in_file(rel_path: &str, content: &str, symbol: &str) -> bool {
     if rel_path.ends_with(".rs") {
@@ -110,19 +128,10 @@ pub fn symbol_exists_in_file(rel_path: &str, content: &str, symbol: &str) -> boo
             "fn", "struct", "enum", "const", "type", "trait", "mod", "static",
         ];
         let match_rust_kw = |s: &str| -> bool {
-            for kw in keywords {
-                if let Some(after_kw) = s.strip_prefix(kw) {
-                    if after_kw.starts_with(char::is_whitespace) {
-                        let name_part = after_kw.trim_start();
-                        if let Some(rest) = name_part.strip_prefix(symbol) {
-                            if rest.chars().next().is_none_or(|c| !is_ident_char(c)) {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-            false
+            keywords.iter().any(|&kw| {
+                strip_kw_ws(s, kw)
+                    .is_some_and(|name_part| strip_word_prefix(name_part, symbol).is_some())
+            })
         };
         for line in content.lines() {
             let s = strip_rust_vis_prefix(line);
@@ -140,57 +149,45 @@ pub fn symbol_exists_in_file(rel_path: &str, content: &str, symbol: &str) -> boo
                 "closed spec",
                 "broadcast proof",
             ] {
-                if let Some(after) = s.strip_prefix(qual) {
-                    if after.starts_with(char::is_whitespace) && match_rust_kw(after.trim_start()) {
-                        return true;
-                    }
+                if strip_kw_ws(s, qual).is_some_and(match_rust_kw) {
+                    return true;
                 }
             }
         }
         return false;
     }
 
-    if rel_path.ends_with(".lean") {
-        return lean_decl_exists(
-            content,
-            symbol,
-            &["private", "protected", "noncomputable"],
-            &[
-                "def",
-                "theorem",
-                "lemma",
-                "structure",
-                "inductive",
-                "abbrev",
-                "axiom",
-                "opaque",
-            ],
-        );
-    }
-
-    contains_word_boundary(content, symbol)
+    non_rust_decl_exists(
+        rel_path,
+        content,
+        symbol,
+        &["private", "protected", "noncomputable"],
+        &[
+            "def",
+            "theorem",
+            "lemma",
+            "structure",
+            "inductive",
+            "abbrev",
+            "axiom",
+            "opaque",
+        ],
+    )
 }
 
 fn lean_decl_exists(content: &str, target: &str, qualifiers: &[&str], keywords: &[&str]) -> bool {
     for line in content.lines() {
-        let mut s = strip_lean_attr_prefixes(line);
-        for &qual in qualifiers {
-            if let Some(after) = s.strip_prefix(qual) {
-                if after.starts_with(char::is_whitespace) {
-                    s = after.trim_start();
-                    break;
-                }
-            }
-        }
-        for &kw in keywords {
-            if let Some(after_kw) = s.strip_prefix(kw) {
-                if after_kw.starts_with(char::is_whitespace) {
-                    let name_part = after_kw.trim_start();
-                    if strip_optional_qualified_prefix(name_part, target).is_some() {
-                        return true;
-                    }
-                }
-            }
+        let stripped = strip_lean_attr_prefixes(line);
+        let s = qualifiers
+            .iter()
+            .find_map(|&qual| strip_kw_ws(stripped, qual))
+            .unwrap_or(stripped);
+        if keywords.iter().any(|&kw| {
+            strip_kw_ws(s, kw).is_some_and(|name_part| {
+                strip_optional_qualified_prefix(name_part, target).is_some()
+            })
+        }) {
+            return true;
         }
     }
     false
@@ -202,45 +199,30 @@ fn lean_decl_exists(content: &str, target: &str, qualifiers: &[&str], keywords: 
 pub fn test_exists_in_file(rel_path: &str, content: &str, test_name: &str) -> bool {
     if rel_path.ends_with(".rs") {
         if content.contains("#[test]") {
-            for line in content.lines() {
-                let mut s = line.trim_start();
-                if let Some(after_async) = s.strip_prefix("async") {
-                    if after_async.starts_with(char::is_whitespace) {
-                        s = after_async.trim_start();
-                    }
-                }
-                if let Some(after_fn) = s.strip_prefix("fn") {
-                    if after_fn.starts_with(char::is_whitespace) {
-                        let name_part = after_fn.trim_start();
-                        if let Some(after_name) = name_part.strip_prefix(test_name) {
-                            if after_name.trim_start().starts_with('(') {
-                                return true;
-                            }
-                        }
-                    }
-                }
+            let found_fn = content.lines().any(|line| {
+                let s = line.trim_start();
+                let after_async = strip_kw_ws(s, "async").unwrap_or(s);
+                strip_kw_ws(after_async, "fn")
+                    .and_then(|name_part| name_part.strip_prefix(test_name))
+                    .is_some_and(|after_name| after_name.trim_start().starts_with('('))
+            });
+            if found_fn {
+                return true;
             }
         }
-        if symbol_exists_in_file(rel_path, content, test_name)
+        return symbol_exists_in_file(rel_path, content, test_name)
             && crate::proof_attachment_gate::is_verified_verus_witness_in_file(
                 rel_path, content, test_name,
-            )
-        {
-            return true;
-        }
-        return false;
+            );
     }
 
-    if rel_path.ends_with(".lean") {
-        return lean_decl_exists(
-            content,
-            test_name,
-            &["private", "protected"],
-            &["theorem", "lemma", "def"],
-        );
-    }
-
-    contains_word_boundary(content, test_name)
+    non_rust_decl_exists(
+        rel_path,
+        content,
+        test_name,
+        &["private", "protected"],
+        &["theorem", "lemma", "def"],
+    )
 }
 
 fn parse_cargo_deps_with_dev(toml_text: &str, include_dev: bool) -> Vec<String> {
@@ -331,31 +313,31 @@ fn parse_cargo_lock_packages(lock_text: &str) -> Vec<LockPkg> {
         let mut dependencies = Vec::new();
         let mut in_deps = false;
         let mut deps_buf = String::new();
+        let append_until_close = |slice: &str, buf: &mut String| -> bool {
+            if let Some(close) = slice.find(']') {
+                buf.push_str(&slice[..close]);
+                true
+            } else {
+                buf.push_str(slice);
+                buf.push('\n');
+                false
+            }
+        };
         for line in block.lines() {
             let trimmed = line.trim();
             if !in_deps {
-                if let Some(after_key) = trimmed.strip_prefix("dependencies") {
-                    let after_ws = after_key.trim_start();
-                    if let Some(after_eq) = after_ws.strip_prefix('=') {
-                        let after_eq = after_eq.trim_start();
-                        if let Some(after_br) = after_eq.strip_prefix('[') {
-                            if let Some(close) = after_br.find(']') {
-                                deps_buf.push_str(&after_br[..close]);
-                                break;
-                            } else {
-                                deps_buf.push_str(after_br);
-                                deps_buf.push('\n');
-                                in_deps = true;
-                            }
-                        }
+                if let Some(after_br) = trimmed
+                    .strip_prefix("dependencies")
+                    .and_then(|s| s.trim_start().strip_prefix('='))
+                    .and_then(|s| s.trim_start().strip_prefix('['))
+                {
+                    if append_until_close(after_br, &mut deps_buf) {
+                        break;
                     }
+                    in_deps = true;
                 }
-            } else if let Some(close) = trimmed.find(']') {
-                deps_buf.push_str(&trimmed[..close]);
+            } else if append_until_close(trimmed, &mut deps_buf) {
                 break;
-            } else {
-                deps_buf.push_str(trimmed);
-                deps_buf.push('\n');
             }
         }
         let mut rest = deps_buf.as_str();
@@ -444,11 +426,11 @@ fn extract_rust_const_int(src: &str, const_name: &str) -> Option<u64> {
         let after_eq = after_ty.trim_start().strip_prefix('=')?;
         let semi = after_eq.find(';')?;
         let raw = after_eq[..semi].trim().replace('_', "");
-        if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-            u64::from_str_radix(hex, 16).ok()
-        } else {
-            raw.parse::<u64>().ok()
-        }
+        let (digits, radix) = raw
+            .strip_prefix("0x")
+            .or_else(|| raw.strip_prefix("0X"))
+            .map_or((raw.as_str(), 10), |hex| (hex, 16));
+        u64::from_str_radix(digits, radix).ok()
     })
 }
 
@@ -492,14 +474,12 @@ impl<'a> RepoReader<'a> {
             return None;
         }
         let p = Path::new(rel_path);
-        if p.is_absolute() {
+        if p.is_absolute()
+            || !p
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+        {
             return None;
-        }
-        for comp in p.components() {
-            match comp {
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
-                Component::Normal(_) | Component::CurDir => {}
-            }
         }
         Some(self.repo_root.join(p))
     }
@@ -517,6 +497,57 @@ impl<'a> RepoReader<'a> {
         self.cache.insert(rel_path.to_string(), res.clone());
         res
     }
+}
+
+fn check_unique_key(
+    seen: &mut BTreeSet<String>,
+    key: &str,
+    errors: &mut Vec<String>,
+    err_msg: impl FnOnce() -> String,
+) {
+    if !seen.insert(key.to_string()) {
+        errors.push(err_msg());
+    }
+}
+
+fn check_loc_ceiling(
+    actual: usize,
+    limit: u64,
+    checked: &mut usize,
+    errors: &mut Vec<String>,
+    breach_msg: impl FnOnce() -> String,
+) {
+    if (actual as u64) > limit {
+        errors.push(breach_msg());
+    } else {
+        *checked += 1;
+    }
+}
+
+fn report_dep_diff<'a>(
+    items: impl IntoIterator<Item = &'a String>,
+    other: impl Fn(&String) -> bool,
+    errors: &mut Vec<String>,
+    fmt_err: impl Fn(&str) -> String,
+) {
+    for dep in items {
+        if !other(dep) {
+            errors.push(fmt_err(dep));
+        }
+    }
+}
+
+fn find_pkg_version<'a>(
+    candidates: &'a [LockPkg],
+    ver: &str,
+    errors: &mut Vec<String>,
+    err_msg: impl FnOnce() -> String,
+) -> Option<&'a LockPkg> {
+    let found = candidates.iter().find(|p| p.version == ver);
+    if found.is_none() {
+        errors.push(err_msg());
+    }
+    found
 }
 
 /// Passing summary returned by `verify_tcb_rule_ledger`.
@@ -697,9 +728,9 @@ pub fn verify_tcb_rule_ledger(
                         errors.push(format!("{LEDGER_REL}: rule missing valid string rule_id"));
                         continue;
                     }
-                    if !seen_rule_ids.insert(rule_id.to_string()) {
-                        errors.push(format!("{LEDGER_REL}: duplicate rule_id \"{rule_id}\""));
-                    }
+                    check_unique_key(&mut seen_rule_ids, rule_id, &mut errors, || {
+                        format!("{LEDGER_REL}: duplicate rule_id \"{rule_id}\"")
+                    });
                     match rule.get("title").and_then(Value::as_str) {
                         Some(t) if !t.trim().is_empty() => {}
                         _ => errors.push(format!(
@@ -780,11 +811,9 @@ pub fn verify_tcb_rule_ledger(
                         ));
                         continue;
                     }
-                    if !seen_paths.insert(fw_path.to_string()) {
-                        errors.push(format!(
-                            "{LEDGER_REL}: duplicate bedrock_loc_firewalls path \"{fw_path}\""
-                        ));
-                    }
+                    check_unique_key(&mut seen_paths, fw_path, &mut errors, || {
+                        format!("{LEDGER_REL}: duplicate bedrock_loc_firewalls path \"{fw_path}\"")
+                    });
                     let Some(text) = reader.read_repo_file(fw_path) else {
                         errors.push(format!(
                             "{LEDGER_REL}: bedrock firewall file missing: \"{fw_path}\""
@@ -793,13 +822,17 @@ pub fn verify_tcb_rule_ledger(
                     };
                     let prod = count_rust_loc(&text).prod_loc;
                     bedrock_total_prod_loc += prod;
-                    if (prod as u64) > max_prod_loc {
-                        errors.push(format!(
-                            "{LEDGER_REL}: bedrock LOC firewall breached for {fw_path}: prod_loc={prod} > max_prod_loc={max_prod_loc}"
-                        ));
-                    } else {
-                        bedrock_files_checked += 1;
-                    }
+                    check_loc_ceiling(
+                        prod,
+                        max_prod_loc,
+                        &mut bedrock_files_checked,
+                        &mut errors,
+                        || {
+                            format!(
+                                "{LEDGER_REL}: bedrock LOC firewall breached for {fw_path}: prod_loc={prod} > max_prod_loc={max_prod_loc}"
+                            )
+                        },
+                    );
                 }
             }
             _ => errors.push(format!(
@@ -835,22 +868,24 @@ pub fn verify_tcb_rule_ledger(
                 let lines = split_lines_exact(&text);
                 let loc = lines.len();
                 lean_minimal_defs_total_loc += loc;
-                if (loc as u64) > max_loc {
-                    errors.push(format!(
-                        "{LEDGER_REL}: lean minimal defs LOC firewall breached for {lfw_path}: loc={loc} > max_loc={max_loc}"
-                    ));
-                } else {
-                    lean_minimal_defs_checked += 1;
-                }
+                check_loc_ceiling(
+                    loc,
+                    max_loc,
+                    &mut lean_minimal_defs_checked,
+                    &mut errors,
+                    || {
+                        format!(
+                            "{LEDGER_REL}: lean minimal defs LOC firewall breached for {lfw_path}: loc={loc} > max_loc={max_loc}"
+                        )
+                    },
+                );
                 if lfw.get("zero_local_imports").and_then(Value::as_bool) == Some(true) {
                     for line in lines {
                         let trimmed = line.trim();
-                        if let Some(after) = trimmed.strip_prefix("import") {
-                            if after.starts_with(char::is_whitespace) {
-                                errors.push(format!(
-                                    "{LEDGER_REL}: {lfw_path} declares forbidden import \"{trimmed}\" (zero_local_imports=true)"
-                                ));
-                            }
+                        if strip_kw_ws(trimmed, "import").is_some() {
+                            errors.push(format!(
+                                "{LEDGER_REL}: {lfw_path} declares forbidden import \"{trimmed}\" (zero_local_imports=true)"
+                            ));
                         }
                     }
                 }
@@ -914,24 +949,34 @@ pub fn verify_tcb_rule_ledger(
                                     collect_json_strings(arr, &mut expected_deps);
                                 }
                             }
-                            for dep in &actual_deps {
-                                if !expected_deps.contains(dep) {
-                                    errors.push(format!(
+                            report_dep_diff(
+                                &actual_deps,
+                                |dep| expected_deps.contains(dep),
+                                &mut errors,
+                                |dep| {
+                                    format!(
                                         "{LOCK_REL}: undeclared dependency \"{dep}\" in {manifest_path}"
-                                    ));
-                                }
-                            }
-                            for exp in &expected_deps {
-                                if !actual_deps.contains(exp) {
-                                    errors.push(format!(
+                                    )
+                                },
+                            );
+                            report_dep_diff(
+                                &expected_deps,
+                                |exp| actual_deps.contains(exp),
+                                &mut errors,
+                                |exp| {
+                                    format!(
                                         "{LOCK_REL}: declared dependency \"{exp}\" missing from {manifest_path}"
-                                    ));
-                                }
-                            }
+                                    )
+                                },
+                            );
                         }
                     }
 
-                    if wc.get("forbid_unsafe_code").and_then(Value::as_bool) != Some(true) {
+                    let forbids_unsafe = wc
+                        .get("forbid_unsafe_code")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if !forbids_unsafe {
                         errors.push(format!(
                             "{LOCK_REL}: workspace TCB crate \"{name}\" must enforce forbid_unsafe_code: true"
                         ));
@@ -1029,27 +1074,30 @@ pub fn verify_tcb_rule_ledger(
                         continue;
                     };
                     let pkg = if let Some(ref v) = cur_ver {
-                        match candidates.iter().find(|p| &p.version == v) {
-                            Some(p) => p,
-                            None => {
-                                errors.push(format!(
-                                    "{CARGO_LOCK_REL}: package \"{cur_name}@{v}\" not found during transitive closure walk"
-                                ));
-                                continue;
-                            }
-                        }
+                        let Some(p) = find_pkg_version(candidates, v, &mut errors, || {
+                            format!(
+                                "{CARGO_LOCK_REL}: package \"{cur_name}@{v}\" not found during transitive closure walk"
+                            )
+                        }) else {
+                            continue;
+                        };
+                        p
                     } else if candidates.len() == 1 {
                         &candidates[0]
                     } else if let Some(expected_ver) = allowed_external.get(&cur_name) {
-                        match candidates.iter().find(|p| &p.version == expected_ver) {
-                            Some(p) => p,
-                            None => {
-                                errors.push(format!(
-                                    "{CARGO_LOCK_REL}: package \"{cur_name}@{expected_ver}\" not found among multiple candidates"
-                                ));
-                                continue;
-                            }
-                        }
+                        let Some(p) = find_pkg_version(
+                            candidates,
+                            expected_ver,
+                            &mut errors,
+                            || {
+                                format!(
+                                "{CARGO_LOCK_REL}: package \"{cur_name}@{expected_ver}\" not found among multiple candidates"
+                            )
+                            },
+                        ) else {
+                            continue;
+                        };
+                        p
                     } else {
                         errors.push(format!(
                             "{CARGO_LOCK_REL}: ambiguous multiple versions for \"{cur_name}\" without explicit version"

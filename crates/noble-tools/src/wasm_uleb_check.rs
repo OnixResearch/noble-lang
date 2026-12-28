@@ -33,7 +33,12 @@ pub struct WasmDiagnostic {
 }
 
 impl WasmDiagnostic {
-    fn cert_invalid(stage: &str, code: &str, message: impl Into<String>, details: Option<Value>) -> Self {
+    fn cert_invalid(
+        stage: &str,
+        code: &str,
+        message: impl Into<String>,
+        details: Option<Value>,
+    ) -> Self {
         Self {
             code: code.to_string(),
             category: "E_CERT_INVALID".to_string(),
@@ -327,6 +332,44 @@ pub fn build_standalone_wasm_module(func_specs: &[WasmFuncSpec<'_>]) -> Vec<u8> 
 /// Strict WebAssembly 1.0 body decoder matching `NobleCoreWasmT2Sem.lean` & `tools/noble-core/noble-core.mjs`.
 /// Rejects 5th-byte ULEB128 upper-bit overflow (`(b & 0xf0) != 0`), non-canonical 5th-byte SLEB128,
 /// truncated/overlong varints, trailing bytes after `0x0b`, missing `0x0b`, and disallowed opcodes.
+pub(crate) enum Uleb32Err {
+    Overflow5thByte,
+    TruncatedOrOverlong,
+}
+
+pub(crate) fn decode_uleb128_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, Uleb32Err> {
+    let mut acc: u32 = 0;
+    let mut shift: u32 = 0;
+    let mut count: u32 = 0;
+    while *pos < bytes.len() && count < 5 {
+        let b = bytes[*pos];
+        *pos += 1;
+        if count == 4 && (b & 0xf0) != 0 {
+            return Err(Uleb32Err::Overflow5thByte);
+        }
+        acc |= u32::from(b & 0x7f) << shift;
+        shift += 7;
+        count += 1;
+        if (b & 0x80) == 0 {
+            return Ok(acc);
+        }
+    }
+    Err(Uleb32Err::TruncatedOrOverlong)
+}
+
+fn decode_err(msg: impl Into<String>, details: Option<Value>) -> WasmDecodeResult {
+    WasmDecodeResult {
+        ok: false,
+        instrs: None,
+        diagnostic: Some(WasmDiagnostic::cert_invalid(
+            "wasm_t2_decode",
+            "E_WASM_BAD_OPCODE",
+            msg,
+            details,
+        )),
+    }
+}
+
 pub fn decode_wasm_body_bytes(bytes: &[u8]) -> WasmDecodeResult {
     let mut instrs = Vec::new();
     let mut i = 0usize;
@@ -335,45 +378,21 @@ pub fn decode_wasm_body_bytes(bytes: &[u8]) -> WasmDecodeResult {
         i += 1;
         match op {
             WASM_OP_LOCAL_GET => {
-                let mut acc: u32 = 0;
-                let mut shift: u32 = 0;
-                let mut count: u32 = 0;
-                let mut done = false;
-                while i < bytes.len() && count < 5 {
-                    let b = bytes[i];
-                    i += 1;
-                    if count == 4 && (b & 0xf0) != 0 {
-                        return WasmDecodeResult {
-                            ok: false,
-                            instrs: None,
-                            diagnostic: Some(WasmDiagnostic::cert_invalid(
-                                "wasm_t2_decode",
-                                "E_WASM_BAD_OPCODE",
-                                "Invalid upper bits in 5th ULEB128 byte for local.get (extra bits in varint)",
-                                None,
-                            )),
-                        };
+                let acc = match decode_uleb128_u32(bytes, &mut i) {
+                    Ok(v) => v,
+                    Err(Uleb32Err::Overflow5thByte) => {
+                        return decode_err(
+                            "Invalid upper bits in 5th ULEB128 byte for local.get (extra bits in varint)",
+                            None,
+                        );
                     }
-                    acc |= u32::from(b & 0x7f) << shift;
-                    shift += 7;
-                    count += 1;
-                    if (b & 0x80) == 0 {
-                        done = true;
-                        break;
-                    }
-                }
-                if !done {
-                    return WasmDecodeResult {
-                        ok: false,
-                        instrs: None,
-                        diagnostic: Some(WasmDiagnostic::cert_invalid(
-                            "wasm_t2_decode",
-                            "E_WASM_BAD_OPCODE",
+                    Err(Uleb32Err::TruncatedOrOverlong) => {
+                        return decode_err(
                             "Truncated or overlong ULEB128 immediate for local.get",
                             None,
-                        )),
-                    };
-                }
+                        );
+                    }
+                };
                 instrs.push(WasmInstr::LocalGet { index: acc });
             }
             WASM_OP_I32_CONST => {
@@ -391,16 +410,10 @@ pub fn decode_wasm_body_bytes(bytes: &[u8]) -> WasmDecodeResult {
                         if count == 5 {
                             let sign_top = b & 0x78;
                             if sign_top != 0x00 && sign_top != 0x78 {
-                                return WasmDecodeResult {
-                                    ok: false,
-                                    instrs: None,
-                                    diagnostic: Some(WasmDiagnostic::cert_invalid(
-                                        "wasm_t2_decode",
-                                        "E_WASM_BAD_OPCODE",
-                                        "Non-canonical 5th SLEB128 byte for i32.const",
-                                        None,
-                                    )),
-                                };
+                                return decode_err(
+                                    "Non-canonical 5th SLEB128 byte for i32.const",
+                                    None,
+                                );
                             }
                         } else if shift < 32 && (b & 0x40) != 0 {
                             acc |= (-1i32).wrapping_shl(shift);
@@ -410,16 +423,10 @@ pub fn decode_wasm_body_bytes(bytes: &[u8]) -> WasmDecodeResult {
                     }
                 }
                 if !done {
-                    return WasmDecodeResult {
-                        ok: false,
-                        instrs: None,
-                        diagnostic: Some(WasmDiagnostic::cert_invalid(
-                            "wasm_t2_decode",
-                            "E_WASM_BAD_OPCODE",
-                            "Truncated or overlong SLEB128 immediate for i32.const",
-                            None,
-                        )),
-                    };
+                    return decode_err(
+                        "Truncated or overlong SLEB128 immediate for i32.const",
+                        None,
+                    );
                 }
                 instrs.push(WasmInstr::I32Const { value: acc as u32 });
             }
@@ -434,16 +441,7 @@ pub fn decode_wasm_body_bytes(bytes: &[u8]) -> WasmDecodeResult {
             WASM_OP_SELECT => instrs.push(WasmInstr::Select),
             WASM_OP_END => {
                 if i != bytes.len() {
-                    return WasmDecodeResult {
-                        ok: false,
-                        instrs: None,
-                        diagnostic: Some(WasmDiagnostic::cert_invalid(
-                            "wasm_t2_decode",
-                            "E_WASM_BAD_OPCODE",
-                            "Trailing bytes after function end (0x0B)",
-                            None,
-                        )),
-                    };
+                    return decode_err("Trailing bytes after function end (0x0B)", None);
                 }
                 instrs.push(WasmInstr::End);
                 return WasmDecodeResult {
@@ -453,29 +451,14 @@ pub fn decode_wasm_body_bytes(bytes: &[u8]) -> WasmDecodeResult {
                 };
             }
             other => {
-                return WasmDecodeResult {
-                    ok: false,
-                    instrs: None,
-                    diagnostic: Some(WasmDiagnostic::cert_invalid(
-                        "wasm_t2_decode",
-                        "E_WASM_BAD_OPCODE",
-                        format!("Unsupported or disallowed WASM opcode 0x{other:02x}"),
-                        Some(json!({ "opcode": other })),
-                    )),
-                };
+                return decode_err(
+                    format!("Unsupported or disallowed WASM opcode 0x{other:02x}"),
+                    Some(json!({ "opcode": other })),
+                );
             }
         }
     }
-    WasmDecodeResult {
-        ok: false,
-        instrs: None,
-        diagnostic: Some(WasmDiagnostic::cert_invalid(
-            "wasm_t2_decode",
-            "E_WASM_BAD_OPCODE",
-            "Missing terminating 0x0B (end) opcode",
-            None,
-        )),
-    }
+    decode_err("Missing terminating 0x0B (end) opcode", None)
 }
 
 pub fn validate_wasm_t2(
@@ -558,7 +541,9 @@ pub fn validate_wasm_t2(
                         diagnostic: Some(WasmDiagnostic::cert_invalid(
                             "wasm_t2_validate",
                             "E_WASM_STACK_UNDERFLOW",
-                            format!("Stack underflow on WASM binary op '{bin:?}' (requires 2 operands)"),
+                            format!(
+                                "Stack underflow on WASM binary op '{bin:?}' (requires 2 operands)"
+                            ),
                             None,
                         )),
                     };
@@ -614,7 +599,9 @@ pub fn run_ci_regression_check() -> Result<Value, String> {
     let overflow_body = [0x20u8, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0b];
     let dec_bad = decode_wasm_body_bytes(&overflow_body);
     if dec_bad.ok {
-        return Err("5th-byte ULEB128 overflow must be rejected by decode_wasm_body_bytes".to_string());
+        return Err(
+            "5th-byte ULEB128 overflow must be rejected by decode_wasm_body_bytes".to_string(),
+        );
     }
     let bad_code = dec_bad
         .diagnostic
@@ -622,7 +609,9 @@ pub fn run_ci_regression_check() -> Result<Value, String> {
         .map(|d| d.code.as_str())
         .unwrap_or("");
     if bad_code != "E_WASM_BAD_OPCODE" {
-        return Err(format!("expected E_WASM_BAD_OPCODE on decode, got {bad_code}"));
+        return Err(format!(
+            "expected E_WASM_BAD_OPCODE on decode, got {bad_code}"
+        ));
     }
 
     let var0 = SsaExpr::Var { index: 0 };
@@ -645,13 +634,12 @@ pub fn run_ci_regression_check() -> Result<Value, String> {
     let bad_sleb = [0x41u8, 0x80, 0x80, 0x80, 0x80, 0x20, 0x0b];
     let dec_sleb_bad = decode_wasm_body_bytes(&bad_sleb);
     if dec_sleb_bad.ok
-        || dec_sleb_bad
-            .diagnostic
-            .as_ref()
-            .map(|d| d.code.as_str())
-            != Some("E_WASM_BAD_OPCODE")
+        || dec_sleb_bad.diagnostic.as_ref().map(|d| d.code.as_str()) != Some("E_WASM_BAD_OPCODE")
     {
-        return Err("5th-byte SLEB128 non-canonical overflow must fail closed with E_WASM_BAD_OPCODE".to_string());
+        return Err(
+            "5th-byte SLEB128 non-canonical overflow must fail closed with E_WASM_BAD_OPCODE"
+                .to_string(),
+        );
     }
 
     // Positive control: canonical local.get 0 ; end
@@ -694,32 +682,20 @@ fn parse_hex_bytes(input: &str) -> Result<Vec<u8>, String> {
         .chars()
         .filter(|c| !c.is_ascii_whitespace() && *c != '_' && *c != ':')
         .collect();
-    if !cleaned.len().is_multiple_of(2) {
-        return Err(format!("hex byte string must have even length, got {}", cleaned.len()));
-    }
-    let mut out = Vec::with_capacity(cleaned.len() / 2);
-    let bytes = cleaned.as_bytes();
-    for pair in bytes.chunks_exact(2) {
-        let s = std::str::from_utf8(pair).map_err(|e| e.to_string())?;
-        let val = u8::from_str_radix(s, 16)
-            .map_err(|e| format!("invalid hex byte '{s}': {e}"))?;
-        out.push(val);
-    }
-    Ok(out)
+    crate::lms_signer::decode_hex(&cleaned)
 }
 
 pub fn run_cli(args: &[String]) -> Result<(), String> {
     let mut decode_hex: Option<String> = None;
     let mut json_out = false;
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
             "--self-test" | "--ci-guard" => {}
             "--json" => json_out = true,
             "--decode-hex" => {
-                i += 1;
-                let val = args
-                    .get(i)
+                let val = iter
+                    .next()
                     .ok_or_else(|| "--decode-hex requires a hex string".to_string())?;
                 decode_hex = Some(val.clone());
             }
@@ -729,7 +705,6 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 ));
             }
         }
-        i += 1;
     }
 
     if let Some(hex) = decode_hex {
@@ -751,13 +726,14 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     }
 
     let report = run_ci_regression_check()?;
-    if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-        );
-    } else {
-        println!("PASS: noble-tools wasm-uleb-check 5th-byte ULEB128/SLEB128 overflow rejected fail-closed & canonical local.get 0 accepted");
-    }
+    let output = match json_out {
+        true => serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?,
+        false => concat!(
+            "PASS: noble-tools wasm-uleb-check 5th-byte ULEB128/SLEB128 overflow ",
+            "rejected fail-closed & canonical local.get 0 accepted"
+        )
+        .to_string(),
+    };
+    println!("{output}");
     Ok(())
 }

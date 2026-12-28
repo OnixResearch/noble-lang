@@ -543,10 +543,10 @@ where
         let helper_count = config.jobs.saturating_sub(1);
         let worker_loop = || loop {
             let next = {
-                let mut st = match shared.state.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
+                let mut st = shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 loop {
                     if let Some(task) = st.take() {
                         break Some(task);
@@ -554,10 +554,10 @@ where
                     if st.is_over() {
                         break None;
                     }
-                    st = match shared.wake.wait(st) {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
+                    st = shared
+                        .wake
+                        .wait(st)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
             };
             let Some((idx, pause)) = next else {
@@ -567,10 +567,10 @@ where
                 std::thread::sleep(pause);
             }
             let outcome = check_item(idx);
-            let mut st = match shared.state.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
+            let mut st = shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.report(idx, outcome);
             if st.is_over()
                 || !st.ready.is_empty()
@@ -593,10 +593,10 @@ where
             worker_loop();
         });
 
-        match shared.state.into_inner() {
-            Ok(st) => st,
-            Err(p) => p.into_inner(),
-        }
+        shared
+            .state
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
 
     if let Some(fail_idx) = finished.first_failed {
@@ -662,6 +662,15 @@ struct RawItemMetrics {
     payload_commitment: [u8; 32],
 }
 
+fn hash_str_list(h: &mut blake3::Hasher, items: &[String]) {
+    h.update(&(items.len() as u64).to_le_bytes());
+    for s in items {
+        let bytes = s.as_bytes();
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    }
+}
+
 fn hash_item_metrics(idx: usize, m: &RawItemMetrics) -> [u8; 32] {
     let RawItemMetrics {
         ref root_name,
@@ -685,11 +694,7 @@ fn hash_item_metrics(idx: usize, m: &RawItemMetrics) -> [u8; 32] {
     h.update(&steps_used.to_le_bytes());
     h.update(&(expr_nodes_allocated as u64).to_le_bytes());
     h.update(&payload_commitment);
-    h.update(&(axioms_used.len() as u64).to_le_bytes());
-    for ax in axioms_used {
-        h.update(&(ax.len() as u64).to_le_bytes());
-        h.update(ax.as_bytes());
-    }
+    hash_str_list(&mut h, axioms_used);
     *h.finalize().as_bytes()
 }
 
@@ -752,11 +757,7 @@ fn assemble_parallel_verdict(
         .filter(|&&a| axioms_set.contains(a))
         .map(|&a| a.to_string())
         .collect();
-    vh.update(&(axioms_used.len() as u64).to_le_bytes());
-    for ax in &axioms_used {
-        vh.update(&(ax.len() as u64).to_le_bytes());
-        vh.update(ax.as_bytes());
-    }
+    hash_str_list(&mut vh, &axioms_used);
 
     let verdict_blake3 = encode_hex(vh.finalize().as_bytes());
 
@@ -1010,23 +1011,20 @@ fn build_atomic_decl_dag(
         let deps = collect_decl_direct_dep_ids(dag, decl).map_err(|e| {
             ParallelKernelError::new(0, dag.names().display(cur), e.code, e.message)
         })?;
-        for &d in &deps {
-            if !reachable_deps.contains_key(&d) {
-                work.push(d);
-            }
-        }
-        if let Some(sibs) = dag.inductive_siblings(cur) {
-            for &s in sibs {
-                if !reachable_deps.contains_key(&s) {
-                    work.push(s);
-                }
-            }
-        }
+        work.extend(
+            deps.iter()
+                .copied()
+                .chain(dag.inductive_siblings(cur).into_iter().flatten().copied())
+                .filter(|id| !reachable_deps.contains_key(id)),
+        );
         reachable_deps.insert(cur, deps);
     }
 
     // Step 2: Assign each reachable declaration to an atomic group ID (mutual inductive siblings
     // share one atomic group keyed by the minimum member ID in their connected sibling set).
+    let enqueue_unseen = |ids: &[u32], comp: &BTreeSet<u32>, q: &mut Vec<u32>| {
+        q.extend(ids.iter().copied().filter(|id| !comp.contains(id)));
+    };
     let mut group_rep: BTreeMap<u32, u32> = BTreeMap::new();
     let mut group_members: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
     for &id in reachable_deps.keys() {
@@ -1040,11 +1038,7 @@ fn build_atomic_decl_dag(
                 continue;
             }
             if let Some(sibs) = dag.inductive_siblings(m) {
-                for &s in sibs {
-                    if !comp.contains(&s) {
-                        q.push(s);
-                    }
-                }
+                enqueue_unseen(sibs, &comp, &mut q);
             }
             if let Some(decl) = dag.get_decl(m) {
                 match decl.detail {
@@ -1057,16 +1051,8 @@ fn build_atomic_decl_dag(
                         is_reflexive: _,
                         num_nested: _,
                     } => {
-                        for &a in all {
-                            if !comp.contains(&a) {
-                                q.push(a);
-                            }
-                        }
-                        for &c in ctors {
-                            if !comp.contains(&c) {
-                                q.push(c);
-                            }
-                        }
+                        enqueue_unseen(all, &comp, &mut q);
+                        enqueue_unseen(ctors, &comp, &mut q);
                     }
                     ExportDeclDetail::Ctor {
                         induct,
@@ -1074,9 +1060,7 @@ fn build_atomic_decl_dag(
                         num_params: _,
                         num_fields: _,
                     } => {
-                        if !comp.contains(&induct) {
-                            q.push(induct);
-                        }
+                        enqueue_unseen(&[induct], &comp, &mut q);
                     }
                     ExportDeclDetail::Rec {
                         ref all,
@@ -1087,11 +1071,7 @@ fn build_atomic_decl_dag(
                         rules: _,
                         k: _,
                     } => {
-                        for &a in all {
-                            if !comp.contains(&a) {
-                                q.push(a);
-                            }
-                        }
+                        enqueue_unseen(all, &comp, &mut q);
                     }
                     ExportDeclDetail::Axiom
                     | ExportDeclDetail::Def { hints: _ }
@@ -1141,12 +1121,15 @@ fn build_atomic_decl_dag(
         group_deps.insert(rep, gdeps);
     }
 
-    let mut ready: BTreeSet<(String, u32)> = BTreeSet::new();
-    for (&rep, &deg) in &in_degree {
+    let push_if_ready = |ready: &mut BTreeSet<(String, u32)>, rep: u32, deg: usize| {
         if deg == 0 {
             let lbl = group_label.get(&rep).cloned().unwrap_or_default();
             ready.insert((lbl, rep));
         }
+    };
+    let mut ready: BTreeSet<(String, u32)> = BTreeSet::new();
+    for (&rep, &deg) in &in_degree {
+        push_if_ready(&mut ready, rep, deg);
     }
 
     let mut topo_reps: Vec<u32> = Vec::with_capacity(group_members.len());
@@ -1159,10 +1142,7 @@ fn build_atomic_decl_dag(
             for &ch in children {
                 if let Some(deg) = in_degree.get_mut(&ch) {
                     *deg = deg.saturating_sub(1);
-                    if *deg == 0 {
-                        let lbl = group_label.get(&ch).cloned().unwrap_or_default();
-                        ready.insert((lbl, ch));
-                    }
+                    push_if_ready(&mut ready, ch, *deg);
                 }
             }
         }

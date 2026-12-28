@@ -222,26 +222,45 @@ pub struct ConfinedPath {
     pub rel_path: String,
 }
 
+fn invalid_args(msg: impl Into<String>) -> McpRpcError {
+    McpRpcError::new(-32602, "E_MCP_INVALID_ARGS", msg)
+}
+
+fn parse_opt_bool_arg(obj: &Map<String, Value>, key: &str) -> Result<bool, McpRpcError> {
+    match obj.get(key) {
+        None => Ok(false),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| invalid_args(format!("\"{key}\" must be a boolean"))),
+    }
+}
+
+fn require_within_repo<'a>(
+    path: &'a Path,
+    repo_root_real: &Path,
+    code: &'static str,
+    msg: String,
+) -> Result<&'a Path, McpRpcError> {
+    path.strip_prefix(repo_root_real)
+        .ok()
+        .filter(|rel| !rel.as_os_str().is_empty())
+        .ok_or_else(|| McpRpcError::new(-32602, code, msg))
+}
+
 fn assert_allowed_keys<'a>(
     val: &'a Value,
     allowed: &[&str],
     context: &str,
 ) -> Result<&'a Map<String, Value>, McpRpcError> {
-    let Some(obj) = val.as_object() else {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| invalid_args(format!("{context} arguments must be a JSON object")))?;
+    if let Some(key) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(McpRpcError::new(
             -32602,
-            "E_MCP_INVALID_ARGS",
-            format!("{context} arguments must be a JSON object"),
+            "E_MCP_UNKNOWN_ARG",
+            format!("Unknown argument \"{key}\" for {context}"),
         ));
-    };
-    for key in obj.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return Err(McpRpcError::new(
-                -32602,
-                "E_MCP_UNKNOWN_ARG",
-                format!("Unknown argument \"{key}\" for {context}"),
-            ));
-        }
     }
     Ok(obj)
 }
@@ -295,16 +314,12 @@ pub fn confine_repo_path(
         normalize_lexical(&repo_root_real.join(raw_path))
     };
 
-    match candidate.strip_prefix(repo_root_real) {
-        Ok(rel) if !rel.as_os_str().is_empty() => {}
-        _ => {
-            return Err(McpRpcError::new(
-                -32602,
-                "E_MCP_PATH_OUTSIDE_REPO",
-                format!("Path escapes repository root: {raw_path}"),
-            ));
-        }
-    }
+    let _ = require_within_repo(
+        &candidate,
+        repo_root_real,
+        "E_MCP_PATH_OUTSIDE_REPO",
+        format!("Path escapes repository root: {raw_path}"),
+    )?;
 
     let real_target = fs::canonicalize(&candidate).map_err(|_| {
         McpRpcError::new(
@@ -314,16 +329,12 @@ pub fn confine_repo_path(
         )
     })?;
 
-    let rel_real = match real_target.strip_prefix(repo_root_real) {
-        Ok(rel) if !rel.as_os_str().is_empty() => rel,
-        _ => {
-            return Err(McpRpcError::new(
-                -32602,
-                "E_MCP_SYMLINK_ESCAPE",
-                format!("Resolved realpath escapes repository root: {raw_path}"),
-            ));
-        }
-    };
+    let rel_real = require_within_repo(
+        &real_target,
+        repo_root_real,
+        "E_MCP_SYMLINK_ESCAPE",
+        format!("Resolved realpath escapes repository root: {raw_path}"),
+    )?;
 
     let meta = fs::metadata(&real_target).map_err(|_| {
         McpRpcError::new(
@@ -481,41 +492,95 @@ fn is_executable_file(path: &Path) -> bool {
     meta.is_file() && (meta.permissions().mode() & 0o111) != 0
 }
 
+fn push_profile_bins(candidates: &mut Vec<PathBuf>, target_root: PathBuf, bin_name: &str) {
+    for profile in ["release", "debug"] {
+        candidates.push(target_root.join(profile).join(bin_name));
+    }
+}
+
 pub fn locate_workspace_binary(bin_name: &str, repo_root_real: &Path) -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join(bin_name));
-            if let Some(parent) = dir.parent() {
-                candidates.push(parent.join(bin_name));
-            }
-        }
+    if let Some(dir) = env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf))
+    {
+        candidates.push(dir.join(bin_name));
+        candidates.extend(dir.parent().map(|p| p.join(bin_name)));
     }
     if let Ok(target_dir) = env::var("CARGO_TARGET_DIR") {
-        candidates.push(PathBuf::from(&target_dir).join("release").join(bin_name));
-        candidates.push(PathBuf::from(&target_dir).join("debug").join(bin_name));
+        push_profile_bins(&mut candidates, PathBuf::from(target_dir), bin_name);
     }
-    candidates.push(repo_root_real.join("target/release").join(bin_name));
-    candidates.push(repo_root_real.join("target/debug").join(bin_name));
+    push_profile_bins(&mut candidates, repo_root_real.join("target"), bin_name);
     if let Ok(home) = env::var("HOME") {
-        candidates.push(PathBuf::from(&home).join(".cargo-target/release").join(bin_name));
-        candidates.push(PathBuf::from(&home).join(".cargo-target/debug").join(bin_name));
+        push_profile_bins(
+            &mut candidates,
+            PathBuf::from(home).join(".cargo-target"),
+            bin_name,
+        );
     }
 
-    for cand in candidates {
-        if is_executable_file(&cand) {
-            return Some(cand);
-        }
+    if let Some(found) = candidates.into_iter().find(|c| is_executable_file(c)) {
+        return Some(found);
     }
-    if let Ok(path_env) = env::var("PATH") {
-        for dir in env::split_paths(&path_env) {
-            let cand = dir.join(bin_name);
-            if is_executable_file(&cand) {
-                return Some(cand);
-            }
-        }
+    env::var_os("PATH").and_then(|path_env| {
+        env::split_paths(&path_env)
+            .map(|dir| dir.join(bin_name))
+            .find(|cand| is_executable_file(cand))
+    })
+}
+
+fn attach_subprocess_diagnostics(
+    out: &mut Map<String, Value>,
+    run: SubprocessOutput,
+    include_raw_stdout: bool,
+) {
+    if include_raw_stdout && !run.stdout.trim().is_empty() {
+        out.insert("stdout".to_string(), json!(run.stdout.trim()));
     }
-    None
+    if !run.stderr.trim().is_empty() {
+        out.insert("stderr".to_string(), json!(run.stderr.trim()));
+    }
+    if let Some(se) = run.spawn_error {
+        out.insert("spawn_error".to_string(), json!(se));
+    }
+}
+
+fn require_workspace_binary(
+    bin_name: &str,
+    repo_root_real: &Path,
+    build_hint: &str,
+    extra: &[(&str, &str)],
+) -> Result<PathBuf, Value> {
+    locate_workspace_binary(bin_name, repo_root_real)
+        .ok_or_else(|| tool_not_built_response(bin_name, build_hint, extra))
+}
+
+fn tool_not_built_response(bin_name: &str, build_hint: &str, extra: &[(&str, &str)]) -> Value {
+    let mut out = Map::new();
+    out.insert("trust_role".to_string(), json!(TRUST_ROLE));
+    out.insert("available".to_string(), json!(false));
+    out.insert("ok".to_string(), json!(false));
+    out.insert("error_code".to_string(), json!("E_TOOL_NOT_BUILT"));
+    out.insert(
+        "message".to_string(),
+        json!(format!("{bin_name} binary is not built yet")),
+    );
+    out.insert("build_hint".to_string(), json!(build_hint));
+    for &(k, v) in extra {
+        out.insert(k.to_string(), json!(v));
+    }
+    Value::Object(out)
+}
+
+fn json_rpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message.into()
+        }
+    })
 }
 
 struct SubprocessOutput {
@@ -571,8 +636,12 @@ pub struct NobleMcpServer {
 
 impl NobleMcpServer {
     pub fn new(repo_root: &Path) -> Result<Self, String> {
-        let real = fs::canonicalize(repo_root)
-            .map_err(|e| format!("failed canonicalizing repo root {}: {e}", repo_root.display()))?;
+        let real = fs::canonicalize(repo_root).map_err(|e| {
+            format!(
+                "failed canonicalizing repo root {}: {e}",
+                repo_root.display()
+            )
+        })?;
         Ok(Self {
             repo_root_real: real,
         })
@@ -624,31 +693,12 @@ impl NobleMcpServer {
             "noble_spec_break",
         )?;
         let has_dossier = obj.contains_key("dossier");
-        if let Some(v) = obj.get("all") {
-            if !v.is_boolean() {
-                return Err(McpRpcError::new(
-                    -32602,
-                    "E_MCP_INVALID_ARGS",
-                    "\"all\" must be a boolean",
-                ));
-            }
-        }
-        if let Some(v) = obj.get("self_test") {
-            if !v.is_boolean() {
-                return Err(McpRpcError::new(
-                    -32602,
-                    "E_MCP_INVALID_ARGS",
-                    "\"self_test\" must be a boolean",
-                ));
-            }
-        }
-        let has_all = obj.get("all").and_then(Value::as_bool) == Some(true);
-        let has_self_test = obj.get("self_test").and_then(Value::as_bool) == Some(true);
-        let mode_count = usize::from(has_dossier) + usize::from(has_all) + usize::from(has_self_test);
+        let has_all = parse_opt_bool_arg(obj, "all")?;
+        let has_self_test = parse_opt_bool_arg(obj, "self_test")?;
+        let mode_count =
+            usize::from(has_dossier) + usize::from(has_all) + usize::from(has_self_test);
         if mode_count != 1 {
-            return Err(McpRpcError::new(
-                -32602,
-                "E_MCP_INVALID_ARGS",
+            return Err(invalid_args(
                 "noble_spec_break requires exactly one of: dossier, all: true, or self_test: true",
             ));
         }
@@ -658,9 +708,7 @@ impl NobleMcpServer {
             Some(v) => match v.as_u64() {
                 Some(n) if n <= 1000 => Some(n as u32),
                 _ => {
-                    return Err(McpRpcError::new(
-                        -32602,
-                        "E_MCP_INVALID_ARGS",
+                    return Err(invalid_args(
                         "\"max_score\" must be an integer between 0 and 1000",
                     ));
                 }
@@ -685,10 +733,11 @@ impl NobleMcpServer {
             ("dossier", Some(confined.rel_path), Some(confined.abs_path))
         };
 
-        if let Some(ms) = max_score {
-            cli_args.push("--max-score".to_string());
-            cli_args.push(ms.to_string());
-        }
+        cli_args.extend(
+            max_score
+                .into_iter()
+                .flat_map(|ms| ["--max-score".to_string(), ms.to_string()]),
+        );
 
         // Prefer the `noble-spec-dossier` binary when available; otherwise execute in-process
         // via `noble_spec_dossier::spec_breaker` with identical JSON output!
@@ -700,21 +749,24 @@ impl NobleMcpServer {
             out.insert("mode".to_string(), json!(mode));
             out.insert("dossier".to_string(), json!(target_rel));
             out.insert("exit_code".to_string(), json!(run.exit_code));
-            out.insert("ok".to_string(), json!(run.exit_code == 0 && parsed.is_some()));
+            out.insert(
+                "ok".to_string(),
+                json!(run.exit_code == 0 && parsed.is_some()),
+            );
             out.insert("report".to_string(), parsed.unwrap_or(Value::Null));
-            if !run.stderr.trim().is_empty() {
-                out.insert("stderr".to_string(), json!(run.stderr.trim()));
-            }
-            if let Some(se) = run.spawn_error {
-                out.insert("spawn_error".to_string(), json!(se));
-            }
+            attach_subprocess_diagnostics(&mut out, run, false);
             return Ok(Value::Object(out));
         }
 
-        let dossiers_dir = self.repo_root_real.join("tools/noble-spec-dossier/dossiers");
+        let dossiers_dir = self
+            .repo_root_real
+            .join("tools/noble-spec-dossier/dossiers");
         match mode {
             "self_test" => {
-                match noble_spec_dossier::spec_breaker::run_spec_breaker_self_test(&dossiers_dir, true) {
+                match noble_spec_dossier::spec_breaker::run_spec_breaker_self_test(
+                    &dossiers_dir,
+                    true,
+                ) {
                     Ok(summary) => {
                         let ok = summary.passed;
                         let report = serde_json::to_value(&summary).unwrap_or(Value::Null);
@@ -852,22 +904,22 @@ impl NobleMcpServer {
             }
         }
 
-        let Some(bin_path) = locate_workspace_binary("noble-synth-check", &self.repo_root_real)
-        else {
-            return Ok(json!({
-                "trust_role": TRUST_ROLE,
-                "available": false,
-                "ok": false,
-                "error_code": "E_TOOL_NOT_BUILT",
-                "message": "noble-synth-check binary is not built yet",
-                "build_hint": "cargo build --locked --release --workspace --bins",
-                "dossier": confined_dossier.rel_path,
-                "ssa": confined_ssa.rel_path,
-            }));
+        let bin_path = match require_workspace_binary(
+            "noble-synth-check",
+            &self.repo_root_real,
+            "cargo build --locked --release --workspace --bins",
+            &[
+                ("dossier", confined_dossier.rel_path.as_str()),
+                ("ssa", confined_ssa.rel_path.as_str()),
+            ],
+        ) {
+            Ok(p) => p,
+            Err(resp) => return Ok(resp),
         };
 
         let run = run_subprocess(&bin_path, &cli_args, &self.repo_root_real);
         let parsed = try_parse_json(&run.stdout);
+        let include_raw_stdout = parsed.is_none();
         let mut out = Map::new();
         out.insert("trust_role".to_string(), json!(TRUST_ROLE));
         out.insert("available".to_string(), json!(true));
@@ -875,16 +927,8 @@ impl NobleMcpServer {
         out.insert("ssa".to_string(), json!(confined_ssa.rel_path));
         out.insert("exit_code".to_string(), json!(run.exit_code));
         out.insert("ok".to_string(), json!(run.exit_code == 0));
-        out.insert("report".to_string(), parsed.clone().unwrap_or(Value::Null));
-        if parsed.is_none() && !run.stdout.trim().is_empty() {
-            out.insert("stdout".to_string(), json!(run.stdout.trim()));
-        }
-        if !run.stderr.trim().is_empty() {
-            out.insert("stderr".to_string(), json!(run.stderr.trim()));
-        }
-        if let Some(se) = run.spawn_error {
-            out.insert("spawn_error".to_string(), json!(se));
-        }
+        out.insert("report".to_string(), parsed.unwrap_or(Value::Null));
+        attach_subprocess_diagnostics(&mut out, run, include_raw_stdout);
         Ok(Value::Object(out))
     }
 
@@ -945,27 +989,16 @@ impl NobleMcpServer {
         out.insert("total_loc".to_string(), json!(total_loc));
         out.insert("pcc_files".to_string(), json!(pcc_files));
         if let Some(se) = run.spawn_error {
-            out.insert("spawn_error".to_string(), json!(se));
+            let _ = out.insert("spawn_error".to_string(), json!(se));
         }
         Ok(Value::Object(out))
     }
 
     fn tool_vermilion_status(&self, args: &Value) -> Result<Value, McpRpcError> {
         let obj = assert_allowed_keys(args, &["all_modules", "modules"], "noble_vermilion_status")?;
-        if let Some(v) = obj.get("all_modules") {
-            if !v.is_boolean() {
-                return Err(McpRpcError::new(
-                    -32602,
-                    "E_MCP_INVALID_ARGS",
-                    "\"all_modules\" must be a boolean",
-                ));
-            }
-        }
-        let all_modules = obj.get("all_modules").and_then(Value::as_bool) == Some(true);
+        let all_modules = parse_opt_bool_arg(obj, "all_modules")?;
         if all_modules && obj.contains_key("modules") {
-            return Err(McpRpcError::new(
-                -32602,
-                "E_MCP_INVALID_ARGS",
+            return Err(invalid_args(
                 "Pass either \"all_modules: true\" or \"modules\", not both",
             ));
         }
@@ -974,20 +1007,12 @@ impl NobleMcpServer {
         if all_modules {
             cli_args.push("--all-modules".to_string());
         } else if let Some(mods_val) = obj.get("modules") {
-            let Some(arr) = mods_val.as_array() else {
-                return Err(McpRpcError::new(
-                    -32602,
-                    "E_MCP_INVALID_ARGS",
-                    "\"modules\" must be a non-empty array of allowed module names",
-                ));
-            };
-            if arr.is_empty() {
-                return Err(McpRpcError::new(
-                    -32602,
-                    "E_MCP_INVALID_ARGS",
-                    "\"modules\" must be a non-empty array of allowed module names",
-                ));
-            }
+            let arr = mods_val
+                .as_array()
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| {
+                    invalid_args("\"modules\" must be a non-empty array of allowed module names")
+                })?;
             if arr.len() > MAX_VERMILION_MODULES {
                 return Err(McpRpcError::new(
                     -32602,
@@ -1001,26 +1026,23 @@ impl NobleMcpServer {
             let mut seen = BTreeSet::new();
             let mut deduped = Vec::new();
             for m in arr {
-                let Some(s) = m.as_str() else {
+                let Some(s) = m
+                    .as_str()
+                    .filter(|s| VERMILION_MODULE_ALLOWLIST.contains(s))
+                else {
+                    let label = m
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| m.to_string());
                     return Err(McpRpcError::new(
                         -32602,
                         "E_MCP_UNKNOWN_MODULE",
                         format!(
-                            "Unknown Vermilion module \"{m}\". Allowed: {}",
+                            "Unknown Vermilion module \"{label}\". Allowed: {}",
                             VERMILION_MODULE_ALLOWLIST.join(", ")
                         ),
                     ));
                 };
-                if !VERMILION_MODULE_ALLOWLIST.contains(&s) {
-                    return Err(McpRpcError::new(
-                        -32602,
-                        "E_MCP_UNKNOWN_MODULE",
-                        format!(
-                            "Unknown Vermilion module \"{s}\". Allowed: {}",
-                            VERMILION_MODULE_ALLOWLIST.join(", ")
-                        ),
-                    ));
-                }
                 if seen.insert(s) {
                     deduped.push(s);
                 }
@@ -1034,14 +1056,12 @@ impl NobleMcpServer {
         let mut out = Map::new();
         out.insert("trust_role".to_string(), json!(TRUST_ROLE));
         out.insert("exit_code".to_string(), json!(run.exit_code));
-        out.insert("ok".to_string(), json!(run.exit_code == 0 && parsed.is_some()));
+        out.insert(
+            "ok".to_string(),
+            json!(run.exit_code == 0 && parsed.is_some()),
+        );
         out.insert("report".to_string(), parsed.unwrap_or(Value::Null));
-        if !run.stderr.trim().is_empty() {
-            out.insert("stderr".to_string(), json!(run.stderr.trim()));
-        }
-        if let Some(se) = run.spawn_error {
-            out.insert("spawn_error".to_string(), json!(se));
-        }
+        attach_subprocess_diagnostics(&mut out, run, false);
         Ok(Value::Object(out))
     }
 
@@ -1050,16 +1070,14 @@ impl NobleMcpServer {
         let raw_ssa = obj.get("ssa").and_then(Value::as_str).unwrap_or("");
         let confined_ssa = confine_repo_path(raw_ssa, &self.repo_root_real, Some(&[".nssa"]))?;
 
-        let Some(bin_path) = locate_workspace_binary("noble-lower", &self.repo_root_real) else {
-            return Ok(json!({
-                "trust_role": TRUST_ROLE,
-                "available": false,
-                "ok": false,
-                "error_code": "E_TOOL_NOT_BUILT",
-                "message": "noble-lower binary is not built yet",
-                "build_hint": "cargo build --locked --release -p noble-lower --bin noble-lower",
-                "ssa": confined_ssa.rel_path,
-            }));
+        let bin_path = match require_workspace_binary(
+            "noble-lower",
+            &self.repo_root_real,
+            "cargo build --locked --release -p noble-lower --bin noble-lower",
+            &[("ssa", confined_ssa.rel_path.as_str())],
+        ) {
+            Ok(p) => p,
+            Err(resp) => return Ok(resp),
         };
 
         let run = run_subprocess(
@@ -1078,24 +1096,20 @@ impl NobleMcpServer {
                 .and_then(Value::as_str)
                 .map(str::to_string)
         });
+        let include_raw_stdout = parsed.is_none();
 
         let mut out = Map::new();
         out.insert("trust_role".to_string(), json!(TRUST_ROLE));
         out.insert("available".to_string(), json!(true));
         out.insert("ssa".to_string(), json!(confined_ssa.rel_path));
         out.insert("exit_code".to_string(), json!(run.exit_code));
-        out.insert("ok".to_string(), json!(run.exit_code == 0 && parsed.is_some()));
+        out.insert(
+            "ok".to_string(),
+            json!(run.exit_code == 0 && parsed.is_some()),
+        );
         out.insert("ssa_blake3".to_string(), json!(ssa_blake3));
-        out.insert("report".to_string(), parsed.clone().unwrap_or(Value::Null));
-        if parsed.is_none() && !run.stdout.trim().is_empty() {
-            out.insert("stdout".to_string(), json!(run.stdout.trim()));
-        }
-        if !run.stderr.trim().is_empty() {
-            out.insert("stderr".to_string(), json!(run.stderr.trim()));
-        }
-        if let Some(se) = run.spawn_error {
-            out.insert("spawn_error".to_string(), json!(se));
-        }
+        out.insert("report".to_string(), parsed.unwrap_or(Value::Null));
+        attach_subprocess_diagnostics(&mut out, run, include_raw_stdout);
         Ok(Value::Object(out))
     }
 
@@ -1104,19 +1118,7 @@ impl NobleMcpServer {
         let raw_ssa = obj.get("ssa").and_then(Value::as_str).unwrap_or("");
         let confined_ssa = confine_repo_path(raw_ssa, &self.repo_root_real, Some(&[".nssa"]))?;
 
-        let run_fastvc = match obj.get("fastvc") {
-            None => false,
-            Some(v) => match v.as_bool() {
-                Some(b) => b,
-                None => {
-                    return Err(McpRpcError::new(
-                        -32602,
-                        "E_MCP_INVALID_ARGS",
-                        "\"fastvc\" must be a boolean",
-                    ));
-                }
-            },
-        };
+        let run_fastvc = parse_opt_bool_arg(obj, "fastvc")?;
 
         let (cache_rel, parsed_cache) = match obj.get("cache_path") {
             None => (None, None),
@@ -1204,9 +1206,7 @@ impl NobleMcpServer {
         out.insert("proof_replayed".to_string(), json!(false));
         out.insert("ssa".to_string(), json!(confined_ssa.rel_path));
         out.insert("fastvc_enabled".to_string(), json!(run_fastvc));
-        if let Some(cp) = cache_rel {
-            out.insert("cache_path".to_string(), json!(cp));
-        }
+        out.extend(cache_rel.map(|cp| ("cache_path".to_string(), json!(cp))));
         out.insert("ok".to_string(), json!(report.ok));
         out.insert("report".to_string(), json!(report));
         Ok(Value::Object(out))
@@ -1214,27 +1214,21 @@ impl NobleMcpServer {
 
     pub fn handle_json_rpc_message(&self, msg: &Value) -> Option<Value> {
         let Some(obj) = msg.as_object() else {
-            return Some(json!({
-                "jsonrpc": "2.0",
-                "id": null,
-                "error": {
-                    "code": -32600,
-                    "message": "Invalid Request: JSON-RPC message must be an object"
-                }
-            }));
+            return Some(json_rpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: JSON-RPC message must be an object",
+            ));
         };
 
         let has_id = obj.contains_key("id");
         let id = obj.get("id").cloned().unwrap_or(Value::Null);
         if has_id && !id.is_null() && !id.is_string() && !id.is_number() {
-            return Some(json!({
-                "jsonrpc": "2.0",
-                "id": null,
-                "error": {
-                    "code": -32600,
-                    "message": "Invalid Request: \"id\" must be string, number, or null"
-                }
-            }));
+            return Some(json_rpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: \"id\" must be string, number, or null",
+            ));
         }
 
         let jsonrpc_ok = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
@@ -1243,30 +1237,29 @@ impl NobleMcpServer {
             .and_then(Value::as_str)
             .filter(|m| !m.trim().is_empty());
         let Some(method) = (if jsonrpc_ok { method } else { None }) else {
-            return Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {
-                    "code": -32600,
-                    "message": "Invalid Request: requires jsonrpc=\"2.0\" and non-empty string method"
-                }
-            }));
+            return Some(json_rpc_error(
+                id,
+                -32600,
+                "Invalid Request: requires jsonrpc=\"2.0\" and non-empty string method",
+            ));
         };
 
         let default_params = Value::Object(Map::new());
         let raw_params = obj.get("params").unwrap_or(&default_params);
         if !raw_params.is_object() {
-            return Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {
-                    "code": -32602,
-                    "message": "Invalid params: \"params\" must be an object"
-                }
-            }));
+            return Some(json_rpc_error(
+                id,
+                -32602,
+                "Invalid params: \"params\" must be an object",
+            ));
         }
 
-        if !has_id && matches!(method, "notifications/initialized" | "notifications/cancelled") {
+        if !has_id
+            && matches!(
+                method,
+                "notifications/initialized" | "notifications/cancelled"
+            )
+        {
             return None;
         }
 
@@ -1318,8 +1311,8 @@ impl NobleMcpServer {
                         "E_MCP_UNKNOWN_RESOURCE",
                         format!("Unknown resource URI: {:?}", raw_params.get("uri")),
                     )),
-                    Some(skill_name) => read_bundled_skill(skill_name, &self.repo_root_real)
-                        .map(|s| {
+                    Some(skill_name) => {
+                        read_bundled_skill(skill_name, &self.repo_root_real).map(|s| {
                             json!({
                                 "contents": [{
                                     "uri": s.uri,
@@ -1327,7 +1320,8 @@ impl NobleMcpServer {
                                     "text": s.content,
                                 }]
                             })
-                        }),
+                        })
+                    }
                 }
             }
             "tools/call" => {
@@ -1372,14 +1366,11 @@ impl NobleMcpServer {
                 }
             }
             other => {
-                return Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": {
-                        "code": -32601,
-                        "message": format!("Method not found: {other}")
-                    }
-                }));
+                return Some(json_rpc_error(
+                    id,
+                    -32601,
+                    format!("Method not found: {other}"),
+                ));
             }
         };
 
@@ -1411,14 +1402,11 @@ impl NobleMcpServer {
         }
         match serde_json::from_str::<Value>(trimmed) {
             Ok(parsed) => self.handle_json_rpc_message(&parsed),
-            Err(_) => Some(json!({
-                "jsonrpc": "2.0",
-                "id": null,
-                "error": {
-                    "code": -32700,
-                    "message": "Parse error: malformed JSON"
-                }
-            })),
+            Err(_) => Some(json_rpc_error(
+                Value::Null,
+                -32700,
+                "Parse error: malformed JSON",
+            )),
         }
     }
 }
@@ -1464,6 +1452,31 @@ fn parse_hygiene_loc_line(msg: &str) -> Option<(u64, u64, u64, u64)> {
     Some((prod_loc, ceiling, total, files))
 }
 
+fn write_rpc_line(writer: &mut impl Write, resp: &Value) -> Result<(), String> {
+    writeln!(
+        writer,
+        "{}",
+        serde_json::to_string(resp).unwrap_or_default()
+    )
+    .map_err(|e| e.to_string())?;
+    writer.flush().map_err(|e| e.to_string())
+}
+
+fn dispatch_line_buf(
+    server: &NobleMcpServer,
+    line_buf: &mut Vec<u8>,
+    writer: &mut impl Write,
+) -> Result<(), String> {
+    if line_buf.last() == Some(&b'\r') {
+        line_buf.pop();
+    }
+    let line = String::from_utf8_lossy(line_buf);
+    if let Some(resp) = server.handle_json_rpc_line(&line) {
+        write_rpc_line(writer, &resp)?;
+    }
+    Ok(())
+}
+
 /// Run the newline-delimited JSON-RPC 2.0 stdio loop with strict 1 MiB line cap & clean recovery.
 pub fn run_stdio_server(repo_root: &Path, max_line_bytes: usize) -> Result<(), String> {
     let server = NobleMcpServer::new(repo_root)?;
@@ -1481,15 +1494,7 @@ pub fn run_stdio_server(repo_root: &Path, max_line_bytes: usize) -> Result<(), S
             .map_err(|e| format!("MCP stdin read error: {e}"))?;
         if available.is_empty() {
             if !dropping_oversized && !line_buf.is_empty() {
-                if line_buf.last() == Some(&b'\r') {
-                    line_buf.pop();
-                }
-                let line = String::from_utf8_lossy(&line_buf);
-                if let Some(resp) = server.handle_json_rpc_line(&line) {
-                    writeln!(writer, "{}", serde_json::to_string(&resp).unwrap_or_default())
-                        .map_err(|e| e.to_string())?;
-                    writer.flush().map_err(|e| e.to_string())?;
-                }
+                dispatch_line_buf(&server, &mut line_buf, &mut writer)?;
             }
             break;
         }
@@ -1507,22 +1512,11 @@ pub fn run_stdio_server(repo_root: &Path, max_line_bytes: usize) -> Result<(), S
                 }
                 if line_buf.len() + seg.len() > max_line_bytes {
                     line_buf.clear();
-                    let resp = make_oversized_line_error(max_line_bytes);
-                    writeln!(writer, "{}", serde_json::to_string(&resp).unwrap_or_default())
-                        .map_err(|e| e.to_string())?;
-                    writer.flush().map_err(|e| e.to_string())?;
+                    write_rpc_line(&mut writer, &make_oversized_line_error(max_line_bytes))?;
                     continue;
                 }
                 line_buf.extend_from_slice(seg);
-                if line_buf.last() == Some(&b'\r') {
-                    line_buf.pop();
-                }
-                let line = String::from_utf8_lossy(&line_buf);
-                if let Some(resp) = server.handle_json_rpc_line(&line) {
-                    writeln!(writer, "{}", serde_json::to_string(&resp).unwrap_or_default())
-                        .map_err(|e| e.to_string())?;
-                    writer.flush().map_err(|e| e.to_string())?;
-                }
+                dispatch_line_buf(&server, &mut line_buf, &mut writer)?;
                 line_buf.clear();
             } else {
                 consumed = available.len();
@@ -1532,10 +1526,7 @@ pub fn run_stdio_server(repo_root: &Path, max_line_bytes: usize) -> Result<(), S
                 if line_buf.len() + slice.len() > max_line_bytes {
                     line_buf.clear();
                     dropping_oversized = true;
-                    let resp = make_oversized_line_error(max_line_bytes);
-                    writeln!(writer, "{}", serde_json::to_string(&resp).unwrap_or_default())
-                        .map_err(|e| e.to_string())?;
-                    writer.flush().map_err(|e| e.to_string())?;
+                    write_rpc_line(&mut writer, &make_oversized_line_error(max_line_bytes))?;
                     break;
                 }
                 line_buf.extend_from_slice(slice);
@@ -1569,9 +1560,18 @@ pub fn run_mcp_self_test(repo_root: &Path) -> Result<Value, String> {
             "params": { "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {}, "clientInfo": { "name": "noble-mcp-test", "version": "1.0.0" } }
         }))
         .ok_or("initialize returned None")?;
-    check(init["jsonrpc"] == "2.0" && init["id"] == 1, "initialize jsonrpc/id")?;
-    check(init["result"]["protocolVersion"] == MCP_PROTOCOL_VERSION, "initialize protocolVersion")?;
-    check(init["result"]["serverInfo"]["name"] == SERVER_NAME, "initialize serverInfo.name")?;
+    check(
+        init["jsonrpc"] == "2.0" && init["id"] == 1,
+        "initialize jsonrpc/id",
+    )?;
+    check(
+        init["result"]["protocolVersion"] == MCP_PROTOCOL_VERSION,
+        "initialize protocolVersion",
+    )?;
+    check(
+        init["result"]["serverInfo"]["name"] == SERVER_NAME,
+        "initialize serverInfo.name",
+    )?;
     check(
         init["result"]["capabilities"]["tools"].is_object()
             && init["result"]["capabilities"]["resources"].is_object(),
@@ -1593,7 +1593,10 @@ pub fn run_mcp_self_test(repo_root: &Path) -> Result<Value, String> {
     let ping = server
         .handle_json_rpc_message(&json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }))
         .ok_or("ping returned None")?;
-    check(ping["id"] == 2 && ping["result"].is_object() && ping.get("error").is_none(), "ping ok")?;
+    check(
+        ping["id"] == 2 && ping["result"].is_object() && ping.get("error").is_none(),
+        "ping ok",
+    )?;
 
     // 3. tools/list (all 8 tools)
     let expected_tools = [
@@ -1643,7 +1646,10 @@ pub fn run_mcp_self_test(repo_root: &Path) -> Result<Value, String> {
         let r = resources.iter().find(|x| x["name"] == skill);
         check(r.is_some(), &format!("resource {skill} listed"))?;
         let r = r.expect("checked");
-        check(r["uri"] == format!("noble://skills/{skill}"), "resource URI")?;
+        check(
+            r["uri"] == format!("noble://skills/{skill}"),
+            "resource URI",
+        )?;
         check(r["mimeType"] == "text/markdown", "resource mimeType")?;
         let read = server
             .handle_json_rpc_message(&json!({
@@ -1672,7 +1678,10 @@ pub fn run_mcp_self_test(repo_root: &Path) -> Result<Value, String> {
             "params": { "uri": "noble://skills/../../etc/passwd" }
         }))
         .ok_or("bad_res None")?;
-    check(bad_res["error"]["code"] == -32602, "unknown resource URI -32602")?;
+    check(
+        bad_res["error"]["code"] == -32602,
+        "unknown resource URI -32602",
+    )?;
 
     // 5. noble_skill_list & noble_skill_get
     let sl = server
@@ -1683,10 +1692,17 @@ pub fn run_mcp_self_test(repo_root: &Path) -> Result<Value, String> {
             "params": { "name": "noble_skill_list", "arguments": {} }
         }))
         .ok_or("sl None")?;
-    check(sl.get("error").is_none() && sl["result"]["isError"] == false, "noble_skill_list ok")?;
+    check(
+        sl.get("error").is_none() && sl["result"]["isError"] == false,
+        "noble_skill_list ok",
+    )?;
     let sl_payload: Value =
-        serde_json::from_str(sl["result"]["content"][0]["text"].as_str().unwrap_or("")).unwrap_or(Value::Null);
-    check(sl_payload["trust_role"] == TRUST_ROLE, "skill_list trust_role")?;
+        serde_json::from_str(sl["result"]["content"][0]["text"].as_str().unwrap_or(""))
+            .unwrap_or(Value::Null);
+    check(
+        sl_payload["trust_role"] == TRUST_ROLE,
+        "skill_list trust_role",
+    )?;
     check(sl_payload["count"] == 4, "skill_list count == 4")?;
 
     let sg = server
@@ -1699,8 +1715,12 @@ pub fn run_mcp_self_test(repo_root: &Path) -> Result<Value, String> {
         .ok_or("sg None")?;
     check(sg.get("error").is_none(), "skill_get valid ok")?;
     let sg_payload: Value =
-        serde_json::from_str(sg["result"]["content"][0]["text"].as_str().unwrap_or("")).unwrap_or(Value::Null);
-    check(sg_payload["name"] == "noble-boundary-audit", "skill_get name")?;
+        serde_json::from_str(sg["result"]["content"][0]["text"].as_str().unwrap_or(""))
+            .unwrap_or(Value::Null);
+    check(
+        sg_payload["name"] == "noble-boundary-audit",
+        "skill_get name",
+    )?;
     check(
         sg_payload["content"]
             .as_str()
@@ -1734,10 +1754,16 @@ pub fn run_mcp_self_test(repo_root: &Path) -> Result<Value, String> {
             }
         }))
         .ok_or("sb_dos None")?;
-    check(sb_dos.get("error").is_none(), "spec_break dossier no RPC error")?;
-    let sb_dos_payload: Value =
-        serde_json::from_str(sb_dos["result"]["content"][0]["text"].as_str().unwrap_or(""))
-            .unwrap_or(Value::Null);
+    check(
+        sb_dos.get("error").is_none(),
+        "spec_break dossier no RPC error",
+    )?;
+    let sb_dos_payload: Value = serde_json::from_str(
+        sb_dos["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or(""),
+    )
+    .unwrap_or(Value::Null);
     check(
         sb_dos_payload["report"]["risk_grade"].is_string(),
         "spec_break dossier report returned",
@@ -1761,7 +1787,10 @@ pub fn run_mcp_self_test(repo_root: &Path) -> Result<Value, String> {
         hyg_payload["passed_count"].as_u64().unwrap_or(0) >= 10,
         "tcb_hygiene passed_count >= 10",
     )?;
-    check(hyg_payload["failed_count"] == 0, "tcb_hygiene failed_count == 0")?;
+    check(
+        hyg_payload["failed_count"] == 0,
+        "tcb_hygiene failed_count == 0",
+    )?;
     let prod_loc = hyg_payload["prod_loc"].as_u64().unwrap_or(0);
     let ceiling = hyg_payload["prod_loc_ceiling"].as_u64().unwrap_or(0);
     check(prod_loc > 0 && prod_loc <= ceiling, "prod_loc <= ceiling")?;
@@ -1785,8 +1814,14 @@ pub fn run_mcp_self_test(repo_root: &Path) -> Result<Value, String> {
     let synth_payload: Value =
         serde_json::from_str(synth["result"]["content"][0]["text"].as_str().unwrap_or(""))
             .unwrap_or(Value::Null);
-    check(synth_payload["trust_role"] == TRUST_ROLE, "synth_check trust_role")?;
-    check(synth_payload["available"].is_boolean(), "synth_check available bool")?;
+    check(
+        synth_payload["trust_role"] == TRUST_ROLE,
+        "synth_check trust_role",
+    )?;
+    check(
+        synth_payload["available"].is_boolean(),
+        "synth_check available bool",
+    )?;
 
     let cah = server
         .handle_json_rpc_message(&json!({
@@ -1803,8 +1838,14 @@ pub fn run_mcp_self_test(repo_root: &Path) -> Result<Value, String> {
     let cah_payload: Value =
         serde_json::from_str(cah["result"]["content"][0]["text"].as_str().unwrap_or(""))
             .unwrap_or(Value::Null);
-    check(cah_payload["trust_role"] == TRUST_ROLE, "ca_hash_ssa trust_role")?;
-    check(cah_payload["available"].is_boolean(), "ca_hash_ssa available bool")?;
+    check(
+        cah_payload["trust_role"] == TRUST_ROLE,
+        "ca_hash_ssa trust_role",
+    )?;
+    check(
+        cah_payload["available"].is_boolean(),
+        "ca_hash_ssa available bool",
+    )?;
 
     let guard = server
         .handle_json_rpc_message(&json!({
@@ -1821,8 +1862,14 @@ pub fn run_mcp_self_test(repo_root: &Path) -> Result<Value, String> {
     let guard_payload: Value =
         serde_json::from_str(guard["result"]["content"][0]["text"].as_str().unwrap_or(""))
             .unwrap_or(Value::Null);
-    check(guard_payload["trust_role"] == TRUST_ROLE, "guard_nssa trust_role")?;
-    check(guard_payload["execution_admitted"] == false, "guard_nssa execution_admitted=false")?;
+    check(
+        guard_payload["trust_role"] == TRUST_ROLE,
+        "guard_nssa trust_role",
+    )?;
+    check(
+        guard_payload["execution_admitted"] == false,
+        "guard_nssa execution_admitted=false",
+    )?;
     check(guard_payload["ok"] == true, "guard_nssa mem_fill ok")?;
     check(
         guard_payload["report"]["schema"] == crate::valence_bridge::GUARD_NSSA_SCHEMA_V1,
@@ -1846,7 +1893,10 @@ pub fn run_mcp_self_test(repo_root: &Path) -> Result<Value, String> {
             }
         }))
         .ok_or("guard_fastvc None")?;
-    check(guard_fastvc.get("error").is_none(), "guard_nssa fastvc structured")?;
+    check(
+        guard_fastvc.get("error").is_none(),
+        "guard_nssa fastvc structured",
+    )?;
     let guard_fastvc_payload: Value = serde_json::from_str(
         guard_fastvc["result"]["content"][0]["text"]
             .as_str()
@@ -1903,21 +1953,84 @@ pub fn run_mcp_self_test(repo_root: &Path) -> Result<Value, String> {
             "method": "noble/unregistered"
         }))
         .ok_or("unk_method None")?;
-    check(unk_method["error"]["code"] == -32601, "unknown method -32601")?;
+    check(
+        unk_method["error"]["code"] == -32601,
+        "unknown method -32601",
+    )?;
 
     for (tool, key, path, expected_code) in [
-        ("noble_spec_break", "dossier", "../../../etc/passwd", "E_MCP_PATH_TRAVERSAL"),
-        ("noble_ca_hash_ssa", "ssa", "../../../etc/passwd", "E_MCP_PATH_TRAVERSAL"),
-        ("noble_ca_hash_ssa", "ssa", "/etc/passwd", "E_MCP_PATH_OUTSIDE_REPO"),
-        ("noble_spec_break", "dossier", "README.md", "E_MCP_INVALID_EXTENSION"),
-        ("noble_ca_hash_ssa", "ssa", "README.md", "E_MCP_INVALID_EXTENSION"),
-        ("noble_ca_hash_ssa", "ssa", "kernels/nonexistent.nssa", "E_MCP_PATH_NOT_FOUND"),
-        ("noble_ca_hash_ssa", "ssa", "bad\0path.nssa", "E_MCP_INVALID_PATH"),
-        ("noble_guard_nssa", "ssa", "../../../etc/passwd", "E_MCP_PATH_TRAVERSAL"),
-        ("noble_guard_nssa", "ssa", "/etc/passwd", "E_MCP_PATH_OUTSIDE_REPO"),
-        ("noble_guard_nssa", "ssa", "README.md", "E_MCP_INVALID_EXTENSION"),
-        ("noble_guard_nssa", "ssa", "kernels/nonexistent.nssa", "E_MCP_PATH_NOT_FOUND"),
-        ("noble_guard_nssa", "ssa", "bad\0path.nssa", "E_MCP_INVALID_PATH"),
+        (
+            "noble_spec_break",
+            "dossier",
+            "../../../etc/passwd",
+            "E_MCP_PATH_TRAVERSAL",
+        ),
+        (
+            "noble_ca_hash_ssa",
+            "ssa",
+            "../../../etc/passwd",
+            "E_MCP_PATH_TRAVERSAL",
+        ),
+        (
+            "noble_ca_hash_ssa",
+            "ssa",
+            "/etc/passwd",
+            "E_MCP_PATH_OUTSIDE_REPO",
+        ),
+        (
+            "noble_spec_break",
+            "dossier",
+            "README.md",
+            "E_MCP_INVALID_EXTENSION",
+        ),
+        (
+            "noble_ca_hash_ssa",
+            "ssa",
+            "README.md",
+            "E_MCP_INVALID_EXTENSION",
+        ),
+        (
+            "noble_ca_hash_ssa",
+            "ssa",
+            "kernels/nonexistent.nssa",
+            "E_MCP_PATH_NOT_FOUND",
+        ),
+        (
+            "noble_ca_hash_ssa",
+            "ssa",
+            "bad\0path.nssa",
+            "E_MCP_INVALID_PATH",
+        ),
+        (
+            "noble_guard_nssa",
+            "ssa",
+            "../../../etc/passwd",
+            "E_MCP_PATH_TRAVERSAL",
+        ),
+        (
+            "noble_guard_nssa",
+            "ssa",
+            "/etc/passwd",
+            "E_MCP_PATH_OUTSIDE_REPO",
+        ),
+        (
+            "noble_guard_nssa",
+            "ssa",
+            "README.md",
+            "E_MCP_INVALID_EXTENSION",
+        ),
+        (
+            "noble_guard_nssa",
+            "ssa",
+            "kernels/nonexistent.nssa",
+            "E_MCP_PATH_NOT_FOUND",
+        ),
+        (
+            "noble_guard_nssa",
+            "ssa",
+            "bad\0path.nssa",
+            "E_MCP_INVALID_PATH",
+        ),
     ] {
         let mut m = Map::new();
         m.insert(key.to_string(), json!(path));
@@ -1930,25 +2043,34 @@ pub fn run_mcp_self_test(repo_root: &Path) -> Result<Value, String> {
             }))
             .ok_or("neg None")?;
         check(
-            resp["error"]["code"] == -32602
-                && resp["error"]["data"]["error_code"] == expected_code,
+            resp["error"]["code"] == -32602 && resp["error"]["data"]["error_code"] == expected_code,
             &format!("{tool}({path}) rejected with {expected_code}"),
         )?;
     }
 
     // Malformed JSON & invalid JSON-RPC
-    let parse_err = server.handle_json_rpc_line("{not-valid-json").ok_or("parse_err")?;
-    check(parse_err["error"]["code"] == -32700, "malformed JSON -32700")?;
+    let parse_err = server
+        .handle_json_rpc_line("{not-valid-json")
+        .ok_or("parse_err")?;
+    check(
+        parse_err["error"]["code"] == -32700,
+        "malformed JSON -32700",
+    )?;
     let ver_err = server
         .handle_json_rpc_message(&json!({ "jsonrpc": "1.0", "id": 21, "method": "ping" }))
         .ok_or("ver_err")?;
     check(ver_err["error"]["code"] == -32600, "jsonrpc 1.0 -32600")?;
-    let arr_err = server.handle_json_rpc_message(&json!([1, 2, 3])).ok_or("arr_err")?;
+    let arr_err = server
+        .handle_json_rpc_message(&json!([1, 2, 3]))
+        .ok_or("arr_err")?;
     check(arr_err["error"]["code"] == -32600, "array request -32600")?;
     let no_method = server
         .handle_json_rpc_message(&json!({ "jsonrpc": "2.0", "id": 22 }))
         .ok_or("no_method")?;
-    check(no_method["error"]["code"] == -32600, "missing method -32600")?;
+    check(
+        no_method["error"]["code"] == -32600,
+        "missing method -32600",
+    )?;
 
     // Vermilion module allowlist, conflict & >16 cap
     let bad_vm = server
@@ -1973,9 +2095,13 @@ pub fn run_mcp_self_test(repo_root: &Path) -> Result<Value, String> {
             "params": { "name": "noble_vermilion_status", "arguments": { "all_modules": true, "modules": ["extent_math"] } }
         }))
         .ok_or("conf_vm")?;
-    check(conf_vm["error"]["code"] == -32602, "conflicting vermilion args rejected")?;
+    check(
+        conf_vm["error"]["code"] == -32602,
+        "conflicting vermilion args rejected",
+    )?;
 
-    let too_many: Vec<&str> = std::iter::repeat_n("extent_math", MAX_VERMILION_MODULES + 1).collect();
+    let too_many: Vec<&str> =
+        std::iter::repeat_n("extent_math", MAX_VERMILION_MODULES + 1).collect();
     let tm_vm = server
         .handle_json_rpc_message(&json!({
             "jsonrpc": "2.0",
@@ -2005,9 +2131,15 @@ pub fn run_mcp_self_test(repo_root: &Path) -> Result<Value, String> {
     // Unknown extra argument keys rejected on every tool
     for (tool, extra) in [
         ("noble_skill_list", json!({ "extra": 1 })),
-        ("noble_skill_get", json!({ "name": "noble-boundary-audit", "extra": 1 })),
+        (
+            "noble_skill_get",
+            json!({ "name": "noble-boundary-audit", "extra": 1 }),
+        ),
         ("noble_spec_break", json!({ "all": true, "extra": 1 })),
-        ("noble_synth_check", json!({ "dossier": "a.json", "ssa": "b.nssa", "extra": 1 })),
+        (
+            "noble_synth_check",
+            json!({ "dossier": "a.json", "ssa": "b.nssa", "extra": 1 }),
+        ),
         ("noble_tcb_hygiene", json!({ "extra": 1 })),
         ("noble_vermilion_status", json!({ "extra": 1 })),
         ("noble_ca_hash_ssa", json!({ "ssa": "a.nssa", "extra": 1 })),
@@ -2044,7 +2176,9 @@ pub fn run_mcp_self_test(repo_root: &Path) -> Result<Value, String> {
         json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "noble_synth_check", "arguments": { "dossier": "tools/noble-spec-dossier/dossiers/pqc-mlkem1024-cnsa2.v1.json", "ssa": "kernels/crypto/mlkem1024_ntt.nssa", "cases": 0 } } }),
         json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "noble_synth_check", "arguments": { "dossier": "tools/noble-spec-dossier/dossiers/pqc-mlkem1024-cnsa2.v1.json", "ssa": "kernels/crypto/mlkem1024_ntt.nssa", "cases": 100001 } } }),
     ] {
-        let resp = server.handle_json_rpc_message(&invalid_req).ok_or("invalid_req")?;
+        let resp = server
+            .handle_json_rpc_message(&invalid_req)
+            .ok_or("invalid_req")?;
         check(resp.get("error").is_some(), "invalid request rejected")?;
     }
 

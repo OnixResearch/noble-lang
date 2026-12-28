@@ -65,11 +65,8 @@ impl ViewStyle {
     }
 
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Rust => "rust",
-            Self::C => "c",
-            Self::NssaAnnotated => "nssa-annotated",
-        }
+        const NAMES: [&str; 3] = ["rust", "c", "nssa-annotated"];
+        NAMES[self as usize]
     }
 }
 
@@ -479,6 +476,42 @@ fn strip_percent(raw: &str) -> &str {
     raw.strip_prefix('%').unwrap_or(raw)
 }
 
+fn require_ident(
+    ident: &str,
+    line_no: usize,
+    err_msg: impl FnOnce() -> String,
+) -> Result<(), ViewError> {
+    if !is_ascii_ident(ident) {
+        return Err(nssa_err(line_no, err_msg()));
+    }
+    Ok(())
+}
+
+fn require_brace_close(close: &BlockClose, line_no: usize, msg: &str) -> Result<(), ViewError> {
+    if !matches!(close, BlockClose::Brace) {
+        return Err(nssa_err(line_no, msg));
+    }
+    Ok(())
+}
+
+fn parse_exact_operands<const N: usize>(
+    ops: &str,
+    line_no: usize,
+    err_msg: impl FnOnce() -> String,
+) -> Result<[ViewOperand; N], ViewError> {
+    let parts: Vec<&str> = ops.split(',').collect();
+    if parts.len() != N {
+        return Err(nssa_err(line_no, err_msg()));
+    }
+    let mut parsed = Vec::with_capacity(N);
+    for p in parts {
+        parsed.push(parse_operand(p, line_no)?);
+    }
+    parsed
+        .try_into()
+        .map_err(|_| nssa_err(line_no, "operand arity mismatch"))
+}
+
 fn validate_nssa_var(raw: &str, line_no: usize) -> Result<String, ViewError> {
     let trimmed = raw.trim();
     let Some(ident) = trimmed.strip_prefix('%') else {
@@ -487,12 +520,9 @@ fn validate_nssa_var(raw: &str, line_no: usize) -> Result<String, ViewError> {
             format!("expected `%`-prefixed canonical .nssa variable, got `{trimmed}`"),
         ));
     };
-    if !is_ascii_ident(ident) {
-        return Err(nssa_err(
-            line_no,
-            format!("invalid .nssa variable identifier `{trimmed}`"),
-        ));
-    }
+    require_ident(ident, line_no, || {
+        format!("invalid .nssa variable identifier `{trimmed}`")
+    })?;
     Ok(trimmed.to_string())
 }
 
@@ -538,10 +568,10 @@ struct SourceLine {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BlockMode {
-    TopLevel,
-    ClosedOnly,
-    IfThen,
+enum BlockScope {
+    FnRoot,
+    SimpleBlock,
+    IfBranch,
 }
 
 #[derive(Clone, Debug)]
@@ -657,13 +687,12 @@ impl NssaViewParser {
         let (fn_name, raw_params, ret_ty) =
             parse_fn_header(&header_line.text, header_line.line_no)?;
 
-        let (body, saw_ret, close) = self.parse_block(BlockMode::TopLevel)?;
-        if !matches!(close, BlockClose::Brace) {
-            return Err(nssa_err(
-                header_line.line_no,
-                "top-level function body must end with `}`",
-            ));
-        }
+        let (body, saw_ret, close) = self.parse_block(BlockScope::FnRoot)?;
+        require_brace_close(
+            &close,
+            header_line.line_no,
+            "top-level function body must end with `}`",
+        )?;
         if !saw_ret {
             return Err(nssa_err(
                 header_line.line_no,
@@ -711,9 +740,9 @@ impl NssaViewParser {
 
     fn parse_block(
         &mut self,
-        mode: BlockMode,
+        mode: BlockScope,
     ) -> Result<(Vec<ViewStmt>, bool, BlockClose), ViewError> {
-        let is_top_level = mode == BlockMode::TopLevel;
+        let is_top_level = mode == BlockScope::FnRoot;
         if !is_top_level {
             self.nesting = self.nesting.saturating_add(1);
             if self.nesting > MAX_VIEW_NESTING_DEPTH {
@@ -760,14 +789,17 @@ impl NssaViewParser {
                 return Ok((stmts, saw_ret, close));
             }
 
-            if let Some(inv) = line.strip_prefix("@inv ") {
-                pending_invariants.push(inv.trim().to_string());
-                self.loop_invariants_total = self.loop_invariants_total.saturating_add(1);
-                continue;
-            }
-            if let Some(dec) = line.strip_prefix("@decreases ") {
-                pending_decreases.push(dec.trim().to_string());
-                continue;
+            match line.split_once(' ') {
+                Some(("@inv", rest)) => {
+                    pending_invariants.push(rest.trim().to_string());
+                    self.loop_invariants_total = self.loop_invariants_total.saturating_add(1);
+                    continue;
+                }
+                Some(("@decreases", rest)) => {
+                    pending_decreases.push(rest.trim().to_string());
+                    continue;
+                }
+                _ => {}
             }
 
             if is_top_level && saw_ret {
@@ -856,11 +888,9 @@ impl NssaViewParser {
         let hi = parse_operand(hi_raw, line_no)?;
 
         self.loop_depth = self.loop_depth.saturating_add(1);
-        let (body, _saw_ret, close) = self.parse_block(BlockMode::ClosedOnly)?;
+        let (body, _saw_ret, close) = self.parse_block(BlockScope::SimpleBlock)?;
         self.loop_depth = self.loop_depth.saturating_sub(1);
-        if !matches!(close, BlockClose::Brace) {
-            return Err(nssa_err(line_no, "`for` loop body must terminate with `}`"));
-        }
+        require_brace_close(&close, line_no, "`for` loop body must terminate with `}`")?;
         Ok(ViewStmt::For {
             iter_var,
             lo,
@@ -876,14 +906,12 @@ impl NssaViewParser {
             nssa_err(line_no, format!("`if` header must end with `{{`: `{rest}`"))
         })?;
         let cond = parse_operand(cond_raw, line_no)?;
-        let (then_body, _then_ret, close) = self.parse_block(BlockMode::IfThen)?;
+        let (then_body, _then_ret, close) = self.parse_block(BlockScope::IfBranch)?;
         let else_body = match close {
             BlockClose::Brace => Vec::new(),
             BlockClose::ElseBrace => {
-                let (eb, _er, eclose) = self.parse_block(BlockMode::ClosedOnly)?;
-                if !matches!(eclose, BlockClose::Brace) {
-                    return Err(nssa_err(line_no, "`else` block must terminate with `}`"));
-                }
+                let (eb, _er, eclose) = self.parse_block(BlockScope::SimpleBlock)?;
+                require_brace_close(&eclose, line_no, "`else` block must terminate with `}`")?;
                 eb
             }
             BlockClose::ElseIf {
@@ -908,16 +936,9 @@ impl NssaViewParser {
         line_no: usize,
     ) -> Result<ViewStmt, ViewError> {
         let (vol, width, ops) = parse_mem_access_prefix(rest, "buf.store", line_no)?;
-        let parts: Vec<&str> = ops.split(',').collect();
-        if parts.len() != 3 {
-            return Err(nssa_err(
-                line_no,
-                format!("buf.store expects 3 operands `<base>, <idx>, <val>`, got `{ops}`"),
-            ));
-        }
-        let base = parse_operand(parts[0], line_no)?;
-        let idx = parse_operand(parts[1], line_no)?;
-        let val = parse_operand(parts[2], line_no)?;
+        let [base, idx, val] = parse_exact_operands(ops, line_no, || {
+            format!("buf.store expects 3 operands `<base>, <idx>, <val>`, got `{ops}`")
+        })?;
         if let ViewOperand::Var(ref name) = base {
             self.written_buffers.insert(name.clone());
         }
@@ -964,26 +985,24 @@ impl NssaViewParser {
         if let Some(op_raw) = rhs.strip_prefix("copy ") {
             return Ok(ViewRhs::Copy(parse_operand(op_raw, line_no)?));
         }
-        if let Some(rest) = rhs.strip_prefix("buf.load_be.") {
-            return parse_load_rhs(ViewByteOrder::BigEndian, rest, line_no);
-        }
-        if let Some(rest) = rhs.strip_prefix("buf.load.") {
-            return parse_load_rhs(ViewByteOrder::LittleEndian, rest, line_no);
+        if let Some((order, rest)) = rhs
+            .strip_prefix("buf.load_be.")
+            .map(|r| (ViewByteOrder::BigEndian, r))
+            .or_else(|| {
+                rhs.strip_prefix("buf.load.")
+                    .map(|r| (ViewByteOrder::LittleEndian, r))
+            })
+        {
+            return parse_load_rhs(order, rest, line_no);
         }
         if let Some(rest) = rhs.strip_prefix("i64.") {
             let (op_tok, operands) = rest
                 .split_once(char::is_whitespace)
                 .ok_or_else(|| nssa_err(line_no, format!("invalid i64 op syntax `{rhs}`")))?;
             let op = ViewBinOp::parse(op_tok.trim(), line_no)?;
-            let parts: Vec<&str> = operands.split(',').collect();
-            if parts.len() != 2 {
-                return Err(nssa_err(
-                    line_no,
-                    format!("i64.{op_tok} expects 2 operands, got `{operands}`"),
-                ));
-            }
-            let lhs = parse_operand(parts[0], line_no)?;
-            let rhs_op = parse_operand(parts[1], line_no)?;
+            let [lhs, rhs_op] = parse_exact_operands(operands, line_no, || {
+                format!("i64.{op_tok} expects 2 operands, got `{operands}`")
+            })?;
             return Ok(ViewRhs::BinOp {
                 op,
                 lhs,
@@ -1031,21 +1050,18 @@ impl NssaViewParser {
         let target_clean = target.strip_prefix('@').unwrap_or(target);
         let (callee_name, callee_hash) = match target_clean.split_once('#') {
             Some((name, hash)) => {
-                if !is_ascii_ident(name) || hash.is_empty() {
-                    return Err(nssa_err(
-                        line_no,
-                        format!("invalid hashed call target `{target}`"),
-                    ));
-                }
+                require_ident(name, line_no, || {
+                    format!("invalid hashed call target `{target}`")
+                })?;
+                require_non_empty(!hash.is_empty(), line_no, || {
+                    format!("invalid hashed call target `{target}`")
+                })?;
                 (name.to_string(), Some(hash.to_string()))
             }
             None => {
-                if !is_ascii_ident(target_clean) {
-                    return Err(nssa_err(
-                        line_no,
-                        format!("invalid call target identifier `{target}`"),
-                    ));
-                }
+                require_ident(target_clean, line_no, || {
+                    format!("invalid call target identifier `{target}`")
+                })?;
                 (target_clean.to_string(), None)
             }
         };
@@ -1057,10 +1073,10 @@ impl NssaViewParser {
                 args.push(parse_operand(raw_arg, line_no)?);
             }
         }
-        let recorded = match &callee_hash {
-            Some(h) => format!("@{callee_name}#{h}"),
-            None => format!("@{callee_name}"),
-        };
+        let recorded = callee_hash.as_deref().map_or_else(
+            || format!("@{callee_name}"),
+            |h| format!("@{callee_name}#{h}"),
+        );
         self.call_targets.insert(recorded);
         Ok(ViewRhs::Call {
             kind,
@@ -1099,17 +1115,21 @@ fn parse_mem_access_prefix<'a>(
     Ok((vol, width, ops))
 }
 
+fn require_non_empty(
+    cond_non_empty: bool,
+    line_no: usize,
+    err_msg: impl FnOnce() -> String,
+) -> Result<(), ViewError> {
+    cond_non_empty
+        .then_some(())
+        .ok_or_else(|| nssa_err(line_no, err_msg()))
+}
+
 fn parse_load_rhs(order: ViewByteOrder, rest: &str, line_no: usize) -> Result<ViewRhs, ViewError> {
     let (vol, width, ops) = parse_mem_access_prefix(rest, "buf.load", line_no)?;
-    let parts: Vec<&str> = ops.split(',').collect();
-    if parts.len() != 2 {
-        return Err(nssa_err(
-            line_no,
-            format!("buf.load expects 2 operands `<base>, <idx>`, got `{ops}`"),
-        ));
-    }
-    let base = parse_operand(parts[0], line_no)?;
-    let idx = parse_operand(parts[1], line_no)?;
+    let [base, idx] = parse_exact_operands(ops, line_no, || {
+        format!("buf.load expects 2 operands `<base>, <idx>`, got `{ops}`")
+    })?;
     Ok(ViewRhs::Load {
         order,
         vol,
@@ -1120,24 +1140,22 @@ fn parse_load_rhs(order: ViewByteOrder, rest: &str, line_no: usize) -> Result<Vi
 }
 
 fn parse_type_annotation(rest: &str, line_no: usize) -> Result<TypeAnnotation, ViewError> {
-    if let Some((lhs, rhs)) = rest.split_once('=').or_else(|| rest.split_once(':')) {
-        let name = lhs.trim();
-        let def = rhs.trim();
-        if name.is_empty() || def.is_empty() {
-            return Err(nssa_err(
-                line_no,
-                format!("malformed `@type` annotation `{rest}`"),
-            ));
-        }
-        return Ok(TypeAnnotation {
-            name: name.to_string(),
-            definition: def.to_string(),
-        });
-    }
-    Err(nssa_err(
-        line_no,
-        format!("`@type` annotation expects `Name = <refinement>` or `%param: <refinement>`, got `{rest}`"),
-    ))
+    let Some((lhs, rhs)) = rest.split_once('=').or_else(|| rest.split_once(':')) else {
+        return Err(nssa_err(
+            line_no,
+            format!(
+                "`@type` annotation expects `Name = <refinement>` or `%param: <refinement>`, got `{rest}`"
+            ),
+        ));
+    };
+    let (name, def) = (lhs.trim(), rhs.trim());
+    require_non_empty(!name.is_empty() && !def.is_empty(), line_no, || {
+        format!("malformed `@type` annotation `{rest}`")
+    })?;
+    Ok(TypeAnnotation {
+        name: name.to_string(),
+        definition: def.to_string(),
+    })
 }
 
 fn parse_fn_header(
@@ -1169,12 +1187,9 @@ fn parse_fn_header(
         ));
     }
     let fn_name = header_no_brace[..open_paren].trim();
-    if !is_ascii_ident(fn_name) {
-        return Err(nssa_err(
-            line_no,
-            format!("invalid canonical .nssa function name `{fn_name}`"),
-        ));
-    }
+    require_ident(fn_name, line_no, || {
+        format!("invalid canonical .nssa function name `{fn_name}`")
+    })?;
     let ret_part = header_no_brace[close_paren + 1..].trim();
     let ret_ty = ret_part.strip_prefix("->").map(str::trim).ok_or_else(|| {
         nssa_err(
@@ -1240,38 +1255,39 @@ fn parse_fn_header(
 }
 
 fn parse_close_brace(
-    mode: BlockMode,
+    mode: BlockScope,
     line: &str,
     after: &str,
     line_no: usize,
 ) -> Result<BlockClose, ViewError> {
-    match mode {
-        BlockMode::TopLevel | BlockMode::ClosedOnly => Err(nssa_err(
+    if mode != BlockScope::IfBranch {
+        return Err(nssa_err(
             line_no,
             format!("unexpected trailing tokens after `}}`: `{line}`"),
+        ));
+    }
+    let Some(after_else) = after.strip_prefix("else") else {
+        return Err(nssa_err(
+            line_no,
+            format!("unexpected tokens after `}}`: `{line}`"),
+        ));
+    };
+    if after_else.trim() == "{" {
+        return Ok(BlockClose::ElseBrace);
+    }
+    let else_if_rest = after_else
+        .strip_prefix(char::is_whitespace)
+        .and_then(|s| s.trim_start().strip_prefix("if"))
+        .and_then(|s| s.strip_prefix(char::is_whitespace));
+    match else_if_rest {
+        Some(rest) => Ok(BlockClose::ElseIf {
+            rest: rest.trim_start().to_string(),
+            line_no,
+        }),
+        None => Err(nssa_err(
+            line_no,
+            format!("unexpected tokens after `}}`: `{line}`"),
         )),
-        BlockMode::IfThen => {
-            if let Some(after_else) = after.strip_prefix("else") {
-                if after_else.trim() == "{" {
-                    return Ok(BlockClose::ElseBrace);
-                }
-                if let Some(else_if_rest) = after_else
-                    .strip_prefix(char::is_whitespace)
-                    .map(str::trim_start)
-                    .and_then(|s| s.strip_prefix("if"))
-                    .and_then(|s| s.strip_prefix(char::is_whitespace))
-                {
-                    return Ok(BlockClose::ElseIf {
-                        rest: else_if_rest.trim_start().to_string(),
-                        line_no,
-                    });
-                }
-            }
-            Err(nssa_err(
-                line_no,
-                format!("unexpected tokens after `}}`: `{line}`"),
-            ))
-        }
     }
 }
 
@@ -1357,8 +1373,8 @@ pub fn render_nssa_view(src: &str, options: &ViewOptions) -> Result<RenderedView
     let model = parse_nssa_for_view(src)?;
     let banner = format_non_authoritative_banner(&model.ssa_blake3);
     let text = match style {
-        ViewStyle::Rust => render_rust_view(&model, &banner, identity),
-        ViewStyle::C => render_c_view(&model, &banner, identity),
+        ViewStyle::Rust => render_imperative_view(BlockSyntax::Rust, &model, &banner, identity),
+        ViewStyle::C => render_imperative_view(BlockSyntax::C, &model, &banner, identity),
         ViewStyle::NssaAnnotated => render_annotated_nssa_view(src, &model, &banner, identity),
     };
 
@@ -1446,77 +1462,115 @@ fn push_doc_annotations(
     }
 }
 
-fn render_rust_view(
+fn render_param_sig(syntax: BlockSyntax, p: &ViewParam) -> String {
+    let is_rw = matches!(p.permission, BufferPermission::ReadWrite { extent: _ });
+    match (syntax, p.kind, is_rw) {
+        (BlockSyntax::Rust, ParamKind::BufU8 | ParamKind::BufGeneric, true) => {
+            format!("{}: &mut [u8] /* rw */", p.clean_name)
+        }
+        (BlockSyntax::Rust, ParamKind::BufU8 | ParamKind::BufGeneric, false) => {
+            format!("{}: &[u8] /* ro */", p.clean_name)
+        }
+        (BlockSyntax::Rust, ParamKind::BufU32, true) => {
+            format!("{}: &mut [u32] /* rw */", p.clean_name)
+        }
+        (BlockSyntax::Rust, ParamKind::BufU32, false) => {
+            format!("{}: &[u32] /* ro */", p.clean_name)
+        }
+        (BlockSyntax::Rust, ParamKind::ScalarI64, _) => format!("{}: i64", p.clean_name),
+        (BlockSyntax::Rust, ParamKind::ScalarU64, _) => format!("{}: u64", p.clean_name),
+        (BlockSyntax::C, ParamKind::BufU8 | ParamKind::BufGeneric, true) => {
+            format!("uint8_t *{} /* rw */", p.clean_name)
+        }
+        (BlockSyntax::C, ParamKind::BufU8 | ParamKind::BufGeneric, false) => {
+            format!("const uint8_t *{} /* ro */", p.clean_name)
+        }
+        (BlockSyntax::C, ParamKind::BufU32, true) => {
+            format!("uint32_t *{} /* rw */", p.clean_name)
+        }
+        (BlockSyntax::C, ParamKind::BufU32, false) => {
+            format!("const uint32_t *{} /* ro */", p.clean_name)
+        }
+        (BlockSyntax::C, ParamKind::ScalarI64, _) => format!("int64_t {}", p.clean_name),
+        (BlockSyntax::C, ParamKind::ScalarU64, _) => format!("uint64_t {}", p.clean_name),
+    }
+}
+
+fn render_imperative_view(
+    syntax: BlockSyntax,
     model: &ParsedNssaViewModel,
     banner: &str,
     identity: &ViewIdentityContext,
 ) -> String {
     let mut out = String::new();
-    push_identity_header(&mut out, banner, ViewStyle::Rust, model, identity);
+    let style = match syntax {
+        BlockSyntax::Rust => ViewStyle::Rust,
+        BlockSyntax::C => ViewStyle::C,
+    };
+    push_identity_header(&mut out, banner, style, model, identity);
 
     for ta in &model.type_annotations {
-        out.push_str(&format!(
-            "// @type {} = {}\ntype {} = i64;\n",
-            ta.name,
-            ta.definition,
-            strip_percent(&ta.name)
-        ));
+        let clean = strip_percent(&ta.name);
+        match syntax {
+            BlockSyntax::Rust => out.push_str(&format!(
+                "// @type {} = {}\ntype {clean} = i64;\n",
+                ta.name, ta.definition
+            )),
+            BlockSyntax::C => out.push_str(&format!(
+                "/* @type {} = {} */\ntypedef int64_t {clean};\n",
+                ta.name, ta.definition
+            )),
+        }
     }
     if !model.type_annotations.is_empty() {
         out.push('\n');
     }
 
-    push_doc_annotations(
-        &mut out,
-        "/// ",
-        "linear `World` token threaded explicitly across mutable buffer/StoreWorld effects",
-        model,
-    );
+    match syntax {
+        BlockSyntax::Rust => push_doc_annotations(
+            &mut out,
+            "/// ",
+            "linear `World` token threaded explicitly across mutable buffer/StoreWorld effects",
+            model,
+        ),
+        BlockSyntax::C => {
+            out.push_str("/*\n");
+            push_doc_annotations(
+                &mut out,
+                " * ",
+                "linear World token threaded explicitly via `noble_world_t *world`",
+                model,
+            );
+            out.push_str(" */\n");
+        }
+    }
 
     let mut sig_params: Vec<String> = Vec::new();
     if model.has_linear_world {
-        sig_params.push("world: &mut LinearWorld".to_string());
+        sig_params.push(match syntax {
+            BlockSyntax::Rust => "world: &mut LinearWorld".to_string(),
+            BlockSyntax::C => "noble_world_t *world".to_string(),
+        });
     }
-    for p in &model.params {
-        let param_str = match (p.kind, &p.permission) {
-            (ParamKind::BufU8, BufferPermission::ReadWrite { extent: _ }) => {
-                format!("{}: &mut [u8] /* rw */", p.clean_name)
-            }
-            (ParamKind::BufU8, BufferPermission::ReadOnly { extent: _ }) => {
-                format!("{}: &[u8] /* ro */", p.clean_name)
-            }
-            (ParamKind::BufU32, BufferPermission::ReadWrite { extent: _ }) => {
-                format!("{}: &mut [u32] /* rw */", p.clean_name)
-            }
-            (ParamKind::BufU32, BufferPermission::ReadOnly { extent: _ }) => {
-                format!("{}: &[u32] /* ro */", p.clean_name)
-            }
-            (ParamKind::BufGeneric, BufferPermission::ReadWrite { extent: _ }) => {
-                format!("{}: &mut [u8] /* rw */", p.clean_name)
-            }
-            (ParamKind::BufGeneric, BufferPermission::ReadOnly { extent: _ }) => {
-                format!("{}: &[u8] /* ro */", p.clean_name)
-            }
-            (ParamKind::ScalarI64, _) => format!("{}: i64", p.clean_name),
-            (ParamKind::ScalarU64, _) => format!("{}: u64", p.clean_name),
-            (
-                ParamKind::BufU8 | ParamKind::BufU32 | ParamKind::BufGeneric,
-                BufferPermission::Scalar,
-            ) => {
-                format!("{}: &[u8] /* ro */", p.clean_name)
-            }
-        };
-        sig_params.push(param_str);
-    }
+    sig_params.extend(model.params.iter().map(|p| render_param_sig(syntax, p)));
 
-    out.push_str(&format!(
-        "pub fn {}({}) -> {} {{\n",
-        model.fn_name,
-        sig_params.join(", "),
-        model.ret_ty
-    ));
+    let params_joined = sig_params.join(", ");
+    match syntax {
+        BlockSyntax::Rust => out.push_str(&format!(
+            "pub fn {}({params_joined}) -> {} {{\n",
+            model.fn_name, model.ret_ty
+        )),
+        BlockSyntax::C => {
+            let c_ret = if model.ret_ty == "u64" {
+                "uint64_t"
+            } else {
+                "int64_t"
+            };
+            out.push_str(&format!("{c_ret} {}({params_joined}) {{\n", model.fn_name));
+        }
+    }
     let mut declared: BTreeSet<String> = model.params.iter().map(|p| p.raw_name.clone()).collect();
-    render_block(BlockSyntax::Rust, &mut out, &model.body, 1, &mut declared);
+    render_block(syntax, &mut out, &model.body, 1, &mut declared);
     out.push_str("}\n");
     out
 }
@@ -1672,6 +1726,23 @@ fn render_rhs(syntax: BlockSyntax, rhs: &ViewRhs) -> String {
     }
 }
 
+fn format_nonzero_cond(syntax: BlockSyntax, cond: &ViewOperand) -> String {
+    let rendered = cond.render_clean();
+    if syntax == BlockSyntax::Rust {
+        format!("{rendered} != 0")
+    } else {
+        format!("({rendered} != 0)")
+    }
+}
+
+fn push_var_decl(syntax: BlockSyntax, out: &mut String, mutable: bool, name: &str, expr: &str) {
+    match (syntax, mutable) {
+        (BlockSyntax::Rust, true) => out.push_str(&format!("let mut {name}: i64 = {expr};\n")),
+        (BlockSyntax::Rust, false) => out.push_str(&format!("let {name}: i64 = {expr};\n")),
+        (BlockSyntax::C, _) => out.push_str(&format!("int64_t {name} = {expr};\n")),
+    }
+}
+
 fn render_block(
     syntax: BlockSyntax,
     out: &mut String,
@@ -1685,31 +1756,19 @@ fn render_block(
                 push_indent(out, depth);
                 let name = strip_percent(dst);
                 let expr = render_rhs(syntax, rhs);
-                match (syntax, kind) {
-                    (BlockSyntax::Rust, ViewAssignKind::LetMut) => {
+                match kind {
+                    ViewAssignKind::LetMut => {
                         declared.insert(dst.clone());
-                        out.push_str(&format!("let mut {name}: i64 = {expr};\n"));
+                        push_var_decl(syntax, out, true, name, &expr);
                     }
-                    (BlockSyntax::C, ViewAssignKind::LetMut) => {
-                        declared.insert(dst.clone());
-                        out.push_str(&format!("int64_t {name} = {expr};\n"));
-                    }
-                    (_, ViewAssignKind::Set) => {
+                    ViewAssignKind::Set => {
                         out.push_str(&format!("{name} = {expr};\n"));
                     }
-                    (_, ViewAssignKind::Bind) => {
-                        if declared.contains(dst) {
-                            out.push_str(&format!("{name} = {expr};\n"));
+                    ViewAssignKind::Bind => {
+                        if declared.insert(dst.clone()) {
+                            push_var_decl(syntax, out, false, name, &expr);
                         } else {
-                            declared.insert(dst.clone());
-                            match syntax {
-                                BlockSyntax::Rust => {
-                                    out.push_str(&format!("let {name}: i64 = {expr};\n"));
-                                }
-                                BlockSyntax::C => {
-                                    out.push_str(&format!("int64_t {name} = {expr};\n"));
-                                }
-                            }
+                            out.push_str(&format!("{name} = {expr};\n"));
                         }
                     }
                 }
@@ -1730,30 +1789,33 @@ fn render_block(
                     ViewVolatility::Normal => "",
                     ViewVolatility::Volatile => "volatile_",
                 };
-                match (order, vol, width) {
-                    (ViewByteOrder::LittleEndian, ViewVolatility::Normal, ViewMemWidth::U8) => {
-                        match syntax {
-                            BlockSyntax::Rust => {
-                                out.push_str(&format!("{b}[{i} as usize] = ({v}) as u8;\n"));
-                            }
-                            BlockSyntax::C => {
-                                out.push_str(&format!("{b}[(size_t){i}] = (uint8_t)({v});\n"));
-                            }
-                        }
-                    }
-                    (ViewByteOrder::LittleEndian, _, w) => {
-                        out.push_str(&format!(
+                let line = match (order, vol, width, syntax) {
+                    (
+                        ViewByteOrder::LittleEndian,
+                        ViewVolatility::Normal,
+                        ViewMemWidth::U8,
+                        BlockSyntax::Rust,
+                    ) => format!("{b}[{i} as usize] = ({v}) as u8;\n"),
+                    (
+                        ViewByteOrder::LittleEndian,
+                        ViewVolatility::Normal,
+                        ViewMemWidth::U8,
+                        BlockSyntax::C,
+                    ) => format!("{b}[(size_t){i}] = (uint8_t)({v});\n"),
+                    (ViewByteOrder::LittleEndian, _, w, _) => {
+                        format!(
                             "noble_{vol_pfx}store_le_{}(world, {b}, {i}, {v});\n",
                             w.as_str()
-                        ));
+                        )
                     }
-                    (ViewByteOrder::BigEndian, _, w) => {
-                        out.push_str(&format!(
+                    (ViewByteOrder::BigEndian, _, w, _) => {
+                        format!(
                             "noble_{vol_pfx}store_be_{}(world, {b}, {i}, {v});\n",
                             w.as_str()
-                        ));
+                        )
                     }
-                }
+                };
+                out.push_str(&line);
             }
             ViewStmt::If {
                 cond,
@@ -1761,14 +1823,7 @@ fn render_block(
                 else_body,
             } => {
                 push_indent(out, depth);
-                match syntax {
-                    BlockSyntax::Rust => {
-                        out.push_str(&format!("if {} != 0 {{\n", cond.render_clean()));
-                    }
-                    BlockSyntax::C => {
-                        out.push_str(&format!("if ({} != 0) {{\n", cond.render_clean()));
-                    }
-                }
+                out.push_str(&format!("if {} {{\n", format_nonzero_cond(syntax, cond)));
                 let mut then_scope = declared.clone();
                 render_block(syntax, out, then_body, depth + 1, &mut then_scope);
                 push_indent(out, depth);
@@ -1814,14 +1869,10 @@ fn render_block(
             }
             ViewStmt::BreakIf { cond } => {
                 push_indent(out, depth);
-                match syntax {
-                    BlockSyntax::Rust => {
-                        out.push_str(&format!("if {} != 0 {{ break; }}\n", cond.render_clean()));
-                    }
-                    BlockSyntax::C => {
-                        out.push_str(&format!("if ({} != 0) {{ break; }}\n", cond.render_clean()));
-                    }
-                }
+                out.push_str(&format!(
+                    "if {} {{ break; }}\n",
+                    format_nonzero_cond(syntax, cond)
+                ));
             }
             ViewStmt::Ret { val } => {
                 push_indent(out, depth);
@@ -1829,86 +1880,6 @@ fn render_block(
             }
         }
     }
-}
-
-fn render_c_view(
-    model: &ParsedNssaViewModel,
-    banner: &str,
-    identity: &ViewIdentityContext,
-) -> String {
-    let mut out = String::new();
-    push_identity_header(&mut out, banner, ViewStyle::C, model, identity);
-
-    for ta in &model.type_annotations {
-        out.push_str(&format!(
-            "/* @type {} = {} */\ntypedef int64_t {};\n",
-            ta.name,
-            ta.definition,
-            strip_percent(&ta.name)
-        ));
-    }
-    if !model.type_annotations.is_empty() {
-        out.push('\n');
-    }
-
-    out.push_str("/*\n");
-    push_doc_annotations(
-        &mut out,
-        " * ",
-        "linear World token threaded explicitly via `noble_world_t *world`",
-        model,
-    );
-    out.push_str(" */\n");
-
-    let c_ret = match model.ret_ty.as_str() {
-        "u64" => "uint64_t",
-        _ => "int64_t",
-    };
-    let mut sig_params: Vec<String> = Vec::new();
-    if model.has_linear_world {
-        sig_params.push("noble_world_t *world".to_string());
-    }
-    for p in &model.params {
-        let param_str = match (p.kind, &p.permission) {
-            (
-                ParamKind::BufU8 | ParamKind::BufGeneric,
-                BufferPermission::ReadWrite { extent: _ },
-            ) => {
-                format!("uint8_t *{} /* rw */", p.clean_name)
-            }
-            (
-                ParamKind::BufU8 | ParamKind::BufGeneric,
-                BufferPermission::ReadOnly { extent: _ },
-            ) => {
-                format!("const uint8_t *{} /* ro */", p.clean_name)
-            }
-            (ParamKind::BufU32, BufferPermission::ReadWrite { extent: _ }) => {
-                format!("uint32_t *{} /* rw */", p.clean_name)
-            }
-            (ParamKind::BufU32, BufferPermission::ReadOnly { extent: _ }) => {
-                format!("const uint32_t *{} /* ro */", p.clean_name)
-            }
-            (ParamKind::ScalarI64, _) => format!("int64_t {}", p.clean_name),
-            (ParamKind::ScalarU64, _) => format!("uint64_t {}", p.clean_name),
-            (
-                ParamKind::BufU8 | ParamKind::BufU32 | ParamKind::BufGeneric,
-                BufferPermission::Scalar,
-            ) => {
-                format!("const uint8_t *{} /* ro */", p.clean_name)
-            }
-        };
-        sig_params.push(param_str);
-    }
-
-    out.push_str(&format!(
-        "{c_ret} {}({}) {{\n",
-        model.fn_name,
-        sig_params.join(", ")
-    ));
-    let mut declared: BTreeSet<String> = model.params.iter().map(|p| p.raw_name.clone()).collect();
-    render_block(BlockSyntax::C, &mut out, &model.body, 1, &mut declared);
-    out.push_str("}\n");
-    out
 }
 
 fn render_annotated_nssa_view(
@@ -2020,9 +1991,17 @@ pub fn run_view_cli(args: &[String]) -> Result<(), ViewError> {
     let mut spec_id: Option<String> = None;
     let mut contract_id: Option<String> = None;
 
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        fn next_arg<'a>(
+            it: &mut std::slice::Iter<'a, String>,
+            msg: &'static str,
+        ) -> Result<&'a str, ViewError> {
+            it.next()
+                .map(String::as_str)
+                .ok_or_else(|| ViewError::new(E_NVIEW_USAGE, msg))
+        }
+        match arg.as_str() {
             "-h" | "--help" => {
                 println!(
                     "usage: noble view <FILE.nssa> [--style rust|c|nssa-annotated] [--spec-id <HEX>] [--contract-id <HEX>] [--json]\n\
@@ -2030,57 +2009,42 @@ pub fn run_view_cli(args: &[String]) -> Result<(), ViewError> {
                 );
                 return Ok(());
             }
-            "--json" => {
-                json_mode = true;
-                i += 1;
-            }
+            "--json" => json_mode = true,
             "--style" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| ViewError::new(E_NVIEW_USAGE, "--style requires an argument"))?;
-                style = ViewStyle::parse(val)?;
-                i += 2;
+                style = ViewStyle::parse(next_arg(&mut iter, "--style requires an argument")?)?
             }
-            "--spec-id" => {
-                let val = args.get(i + 1).ok_or_else(|| {
-                    ViewError::new(E_NVIEW_USAGE, "--spec-id requires a 64-hex digest")
-                })?;
-                spec_id = Some(val.clone());
-                i += 2;
-            }
-            "--contract-id" => {
-                let val = args.get(i + 1).ok_or_else(|| {
-                    ViewError::new(E_NVIEW_USAGE, "--contract-id requires a 64-hex digest")
-                })?;
-                contract_id = Some(val.clone());
-                i += 2;
+            "--spec-id" | "--contract-id" => {
+                let msg = if arg == "--spec-id" {
+                    "--spec-id requires a 64-hex digest"
+                } else {
+                    "--contract-id requires a 64-hex digest"
+                };
+                let val = next_arg(&mut iter, msg)?.to_string();
+                if arg == "--spec-id" {
+                    spec_id = Some(val);
+                } else {
+                    contract_id = Some(val);
+                }
             }
             "--nssa" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| ViewError::new(E_NVIEW_USAGE, "--nssa requires a file path"))?;
+                let val = next_arg(&mut iter, "--nssa requires a file path")?;
                 if nssa_path.is_some() {
                     return Err(ViewError::new(E_NVIEW_USAGE, "duplicate .nssa input path"));
                 }
                 nssa_path = Some(PathBuf::from(val));
-                i += 2;
             }
             other => {
                 if let Some(val) = other.strip_prefix("--style=") {
                     style = ViewStyle::parse(val)?;
-                    i += 1;
                 } else if let Some(val) = other.strip_prefix("--spec-id=") {
                     spec_id = Some(val.to_string());
-                    i += 1;
                 } else if let Some(val) = other.strip_prefix("--contract-id=") {
                     contract_id = Some(val.to_string());
-                    i += 1;
                 } else if let Some(val) = other.strip_prefix("--nssa=") {
                     if nssa_path.is_some() {
                         return Err(ViewError::new(E_NVIEW_USAGE, "duplicate .nssa input path"));
                     }
                     nssa_path = Some(PathBuf::from(val));
-                    i += 1;
                 } else if other.starts_with('-') {
                     return Err(ViewError::new(
                         E_NVIEW_USAGE,
@@ -2094,7 +2058,6 @@ pub fn run_view_cli(args: &[String]) -> Result<(), ViewError> {
                         ));
                     }
                     nssa_path = Some(PathBuf::from(other));
-                    i += 1;
                 }
             }
         }
