@@ -25,7 +25,6 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -38,6 +37,9 @@ use noble_spec_dossier::spec_breaker::{
     run_spec_breaker_self_test, RiskGrade, E_SPEC_REDTEAM_EXPLOIT_FOUND,
 };
 use noble_ssa_ast::{parse_store_world_ssa, StoreWorldSsaProgram};
+use noble_store_core::fs_slot::{
+    read_regular_file_nofollow, reject_symlink_in_path, resolve_out_dir_path, ReadRegularFileError,
+};
 use noble_verify_core::pqc_lms::encode_hex;
 use serde::Serialize;
 use serde_json::Value;
@@ -134,9 +136,7 @@ fn collect_sorted_files_with_ext(repo_root: &Path, dir_rel: &str, ext: &str) -> 
             }
             if meta.is_dir() {
                 stack.push(path);
-            } else if meta.is_file()
-                && path.extension().and_then(|e| e.to_str()) == Some(ext)
-            {
+            } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some(ext) {
                 if let Ok(rel) = path.strip_prefix(repo_root) {
                     out.push(rel.to_string_lossy().replace('\\', "/"));
                 }
@@ -209,60 +209,46 @@ pub fn eval_store_world_ast_in_regions(
         .map_err(|e| DogfoodGateError::new(e.code, e.message))
 }
 
-fn read_regular_file_bounded(
+/// Bounded regular-file reader delegating directly to `noble_store_core::fs_slot`
+/// (`O_NOFOLLOW | O_NONBLOCK`, rejecting ancestor & leaf symlinks, FIFOs, non-regular files,
+/// and oversized reads).
+pub(crate) fn read_regular_file_strict<E>(
     path: &Path,
     max_bytes: u64,
     label: &str,
-) -> Result<Vec<u8>, DogfoodGateError> {
-    let meta = fs::symlink_metadata(path).map_err(|e| {
-        DogfoodGateError::new(
-            "E_DOGFOOD_IO",
-            format!("failed reading metadata for {label} `{}`: {e}", path.display()),
+    io_code: &'static str,
+    symlink_code: &'static str,
+    make_err: impl Fn(&'static str, String) -> E,
+) -> Result<Vec<u8>, E> {
+    let cap = usize::try_from(max_bytes).map_err(|_| {
+        make_err(
+            io_code,
+            format!("{label} byte cap {max_bytes} exceeds usize"),
         )
     })?;
-    if meta.file_type().is_symlink() {
-        return Err(DogfoodGateError::new(
-            "E_DOGFOOD_SYMLINK_FORBIDDEN",
-            format!("symlink rejected for {label} `{}`", path.display()),
-        ));
-    }
-    if !meta.is_file() {
-        return Err(DogfoodGateError::new(
-            "E_DOGFOOD_NOT_FILE",
-            format!("{label} `{}` is not a regular file", path.display()),
-        ));
-    }
-    if meta.len() > max_bytes {
-        return Err(DogfoodGateError::new(
-            "E_DOGFOOD_FILE_TOO_LARGE",
+    let resolved = resolve_out_dir_path(path)
+        .map_err(|e| make_err(io_code, format!("invalid path for {label}: {e}")))?;
+    reject_symlink_in_path(&resolved, false).map_err(|e| {
+        let msg = e.to_string();
+        let code = if msg.contains("symlink") {
+            symlink_code
+        } else {
+            io_code
+        };
+        make_err(code, format!("path check failed for {label}: {msg}"))
+    })?;
+    read_regular_file_nofollow(&resolved, cap).map_err(|err| match err {
+        ReadRegularFileError::SymlinkAttack(msg) => {
+            make_err(symlink_code, format!("symlink rejected for {label}: {msg}"))
+        }
+        ReadRegularFileError::Other => make_err(
+            io_code,
             format!(
-                "{label} `{}` size {} exceeds cap {max_bytes}",
-                path.display(),
-                meta.len()
+                "failed reading regular file {label} `{}` within {cap} bytes",
+                path.display()
             ),
-        ));
-    }
-    let file = fs::File::open(path).map_err(|e| {
-        DogfoodGateError::new(
-            "E_DOGFOOD_IO",
-            format!("failed opening {label} `{}`: {e}", path.display()),
-        )
-    })?;
-    let mut out = Vec::new();
-    let limit = max_bytes.saturating_add(1);
-    file.take(limit).read_to_end(&mut out).map_err(|e| {
-        DogfoodGateError::new(
-            "E_DOGFOOD_IO",
-            format!("failed reading {label} `{}`: {e}", path.display()),
-        )
-    })?;
-    if u64::try_from(out.len()).unwrap_or(u64::MAX) > max_bytes {
-        return Err(DogfoodGateError::new(
-            "E_DOGFOOD_FILE_TOO_LARGE",
-            format!("{label} `{}` grew past cap {max_bytes} during read", path.display()),
-        ));
-    }
-    Ok(out)
+        ),
+    })
 }
 
 fn load_and_parse_nssa_kernel(
@@ -270,7 +256,14 @@ fn load_and_parse_nssa_kernel(
     rel_path: &str,
 ) -> Result<(String, StoreWorldSsaProgram), DogfoodGateError> {
     let full = repo_root.join(rel_path);
-    let raw_bytes = read_regular_file_bounded(&full, 1024 * 1024, rel_path)?;
+    let raw_bytes = read_regular_file_strict(
+        &full,
+        1024 * 1024,
+        rel_path,
+        "E_DOGFOOD_IO",
+        "E_DOGFOOD_SYMLINK_FORBIDDEN",
+        DogfoodGateError::new,
+    )?;
     let source = String::from_utf8(raw_bytes).map_err(|e| {
         DogfoodGateError::new(
             "E_DOGFOOD_UTF8",
@@ -286,11 +279,17 @@ fn load_and_parse_nssa_kernel(
     Ok((source, prog))
 }
 
-fn verify_kernel_regalloc_text_bytes(source: &str, rel_path: &str) -> Result<(usize, String), DogfoodGateError> {
+fn verify_kernel_regalloc_text_bytes(
+    source: &str,
+    rel_path: &str,
+) -> Result<(usize, String), DogfoodGateError> {
     let art = compile_store_world_ssa_regalloc(source, None).map_err(|e| {
         DogfoodGateError::new(
             "E_DOGFOOD_LOWER_FAIL",
-            format!("regalloc compilation failed for `{rel_path}` ({}): {}", e.code, e.message),
+            format!(
+                "regalloc compilation failed for `{rel_path}` ({}): {}",
+                e.code, e.message
+            ),
         )
     })?;
     Ok((art.text_bytes.len(), art.text_blake3))
@@ -510,8 +509,8 @@ pub fn detect_lean_admit_keyword(source: &str) -> Option<usize> {
         let mut pos = 0usize;
         while pos + needle.len() <= bytes.len() {
             if &bytes[pos..pos + needle.len()] == needle {
-                let prev_is_id = pos > 0
-                    && (bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+                let prev_is_id =
+                    pos > 0 && (bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
                 let next_is_id = pos + needle.len() < bytes.len()
                     && (bytes[pos + needle.len()].is_ascii_alphanumeric()
                         || bytes[pos + needle.len()] == b'_');
@@ -1075,8 +1074,14 @@ pub fn run_spec_breaker_preflight(
     let started = Instant::now();
     let label = dossier_path.display().to_string();
 
-    let raw_bytes = match read_regular_file_bounded(dossier_path, MAX_DOSSIER_FILE_BYTES, "dossier")
-    {
+    let raw_bytes = match read_regular_file_strict(
+        dossier_path,
+        MAX_DOSSIER_FILE_BYTES,
+        "dossier",
+        "E_DOGFOOD_IO",
+        "E_DOGFOOD_SYMLINK_FORBIDDEN",
+        DogfoodGateError::new,
+    ) {
         Ok(b) => b,
         Err(e) => return failed_spec_breaker_report(label, e.code, e.message, started),
     };
@@ -1108,12 +1113,7 @@ pub fn run_spec_breaker_preflight(
     let verified = match verify_dossier_str(&raw_str, &verify_opts) {
         Ok(v) => v,
         Err(fail) => {
-            return failed_spec_breaker_report(
-                label,
-                fail.code,
-                fail.diagnostic.message,
-                started,
-            );
+            return failed_spec_breaker_report(label, fail.code, fail.diagnostic.message, started);
         }
     };
 
@@ -1155,7 +1155,12 @@ pub fn run_spec_breaker_preflight(
     let blocking_finding_ids: Vec<String> = audit
         .findings
         .iter()
-        .filter(|f| matches!(f.severity, noble_spec_dossier::spec_breaker::Severity::Critical))
+        .filter(|f| {
+            matches!(
+                f.severity,
+                noble_spec_dossier::spec_breaker::Severity::Critical
+            )
+        })
         .map(|f| f.id.clone())
         .collect();
 
@@ -1163,7 +1168,10 @@ pub fn run_spec_breaker_preflight(
         (
             false,
             Some("E_SPEC_UNFROZEN".to_string()),
-            Some("dossier is not frozen (`frozen != true`); RSI campaigns require frozen specs".to_string()),
+            Some(
+                "dossier is not frozen (`frozen != true`); RSI campaigns require frozen specs"
+                    .to_string(),
+            ),
         )
     } else if !audit.integrity_verified {
         (
@@ -1389,7 +1397,14 @@ fn run_hygiene_stage(repo_root: &Path) -> HygieneStageSummary {
             failures.push(format!("missing target source file `{rel}`"));
             continue;
         }
-        match read_regular_file_bounded(&full, max_repo_file_bytes, rel) {
+        match read_regular_file_strict(
+            &full,
+            max_repo_file_bytes,
+            rel,
+            "E_DOGFOOD_IO",
+            "E_DOGFOOD_SYMLINK_FORBIDDEN",
+            DogfoodGateError::new,
+        ) {
             Ok(bytes) => {
                 total_bytes_scanned = total_bytes_scanned.saturating_add(bytes.len());
                 let lean_stripped_owned = if rel.ends_with(".lean") {
@@ -1436,9 +1451,12 @@ fn run_hygiene_stage(repo_root: &Path) -> HygieneStageSummary {
     }
 
     // Live positive & fail-closed negative controls executed directly in `noble_hygiene_scan.nssa`.
-    let clean_buf = b"#![forbid(unsafe_code)]\npub fn add_one(x: u64) -> u64 { x.wrapping_add(1) }\n";
+    let clean_buf =
+        b"#![forbid(unsafe_code)]\npub fn add_one(x: u64) -> u64 { x.wrapping_add(1) }\n";
     match run_nssa_hygiene_scan(&prog, clean_buf, 1) {
-        Ok(res) if res.clean => negative_controls_passed = negative_controls_passed.saturating_add(1),
+        Ok(res) if res.clean => {
+            negative_controls_passed = negative_controls_passed.saturating_add(1)
+        }
         Ok(res) => failures.push(format!("clean control unexpectedly flagged: {res:?}")),
         Err(e) => failures.push(format!("clean control error: {e}")),
     }
@@ -1451,12 +1469,42 @@ fn run_hygiene_stage(repo_root: &Path) -> HygieneStageSummary {
     let tok_nat = format!("theorem t : True := by {}", "native_decide");
 
     let neg_cases: &[(&str, &[u8], u64, u64)] = &[
-        ("inject_unsafe", tok_unsafe.as_bytes(), 1, HYGIENE_BIT_UNSAFE),
-        ("inject_allow_attr", tok_allow.as_bytes(), 1, HYGIENE_BIT_ALLOW_ATTR),
-        ("inject_nix_store", tok_nix.as_bytes(), 0, HYGIENE_BIT_NIX_STORE),
-        ("inject_sorry", tok_sorry.as_bytes(), 1, HYGIENE_BIT_LEAN_BYPASS),
-        ("inject_bv_decide", tok_bv.as_bytes(), 1, HYGIENE_BIT_LEAN_BYPASS),
-        ("inject_native_decide", tok_nat.as_bytes(), 1, HYGIENE_BIT_LEAN_BYPASS),
+        (
+            "inject_unsafe",
+            tok_unsafe.as_bytes(),
+            1,
+            HYGIENE_BIT_UNSAFE,
+        ),
+        (
+            "inject_allow_attr",
+            tok_allow.as_bytes(),
+            1,
+            HYGIENE_BIT_ALLOW_ATTR,
+        ),
+        (
+            "inject_nix_store",
+            tok_nix.as_bytes(),
+            0,
+            HYGIENE_BIT_NIX_STORE,
+        ),
+        (
+            "inject_sorry",
+            tok_sorry.as_bytes(),
+            1,
+            HYGIENE_BIT_LEAN_BYPASS,
+        ),
+        (
+            "inject_bv_decide",
+            tok_bv.as_bytes(),
+            1,
+            HYGIENE_BIT_LEAN_BYPASS,
+        ),
+        (
+            "inject_native_decide",
+            tok_nat.as_bytes(),
+            1,
+            HYGIENE_BIT_LEAN_BYPASS,
+        ),
     ];
 
     for &(label, bytes, mode, expected_bit) in neg_cases {
@@ -1555,7 +1603,14 @@ fn run_alpha_hash_stage(repo_root: &Path) -> AlphaHashStageSummary {
     }
     for rel in &alpha_targets {
         let full = repo_root.join(rel);
-        match read_regular_file_bounded(&full, MAX_DOGFOOD_BUFFER_BYTES as u64, rel) {
+        match read_regular_file_strict(
+            &full,
+            MAX_DOGFOOD_BUFFER_BYTES as u64,
+            rel,
+            "E_DOGFOOD_IO",
+            "E_DOGFOOD_SYMLINK_FORBIDDEN",
+            DogfoodGateError::new,
+        ) {
             Ok(bytes) => {
                 for flags in [0u64, 1u64] {
                     match run_nssa_alpha_hash_prep(&prog, &bytes, flags) {
@@ -1620,7 +1675,8 @@ fn alpha_b(%p: i64, %q: i64) -> i64 {
             {
                 alpha_equiv_ok = true;
             } else {
-                failures.push("alpha-equivalence canonical hash mismatch across variants".to_string());
+                failures
+                    .push("alpha-equivalence canonical hash mismatch across variants".to_string());
             }
         }
         (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
@@ -1718,7 +1774,12 @@ fn run_gatekeeper_stage(repo_root: &Path) -> GatekeeperStageSummary {
 
     // Positive control 1: DRY_RUN allows without advancing watermark.
     let mut pol_dry = base_policy.clone();
-    match run_nssa_agent_eval_admit(&prog, &valid_manifest, &mut pol_dry, AGENT_EVAL_FLAG_DRY_RUN) {
+    match run_nssa_agent_eval_admit(
+        &prog,
+        &valid_manifest,
+        &mut pol_dry,
+        AGENT_EVAL_FLAG_DRY_RUN,
+    ) {
         Ok(dec)
             if dec.allowed
                 && dec.effective_rights == 0b0000_0101
@@ -1832,7 +1893,9 @@ fn run_gatekeeper_stage(repo_root: &Path) -> GatekeeperStageSummary {
         Ok(dec) if !dec.allowed && dec.decision == -13 => {
             adversarial_denials_passed = adversarial_denials_passed.saturating_add(1);
         }
-        Ok(dec) => failures.push(format!("bad policy flags control expected -13, got {dec:?}")),
+        Ok(dec) => failures.push(format!(
+            "bad policy flags control expected -13, got {dec:?}"
+        )),
         Err(e) => failures.push(format!("bad policy flags control error: {e}")),
     }
 
@@ -2012,4 +2075,3 @@ pub fn run_self_dogfood_gate(repo_root: &Path) -> SelfDogfoodGateReport {
         total_elapsed_ms: (total_t0.elapsed().as_micros() as f64) / 1000.0,
     }
 }
-

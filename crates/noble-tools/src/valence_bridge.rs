@@ -1485,6 +1485,77 @@ fn check_fastvc_buf_access_bounds(
 /// - constant-time (CT) secret-taint checks (`// @contract.ct secret(...)`),
 /// - missing loop-bound / `@inv` invariant checks.
 ///
+fn push_fastvc_diag(
+    diagnostics: &mut Vec<FastVcDiagnostic>,
+    counter: Option<&mut usize>,
+    code: &str,
+    severity: &str,
+    function: &str,
+    line: usize,
+    message: String,
+    hint: impl Into<String>,
+) {
+    if let Some(c) = counter {
+        *c = c.saturating_add(1);
+    }
+    diagnostics.push(FastVcDiagnostic {
+        code: code.to_string(),
+        severity: severity.to_string(),
+        function: function.to_string(),
+        line,
+        message,
+        hint: hint.into(),
+    });
+}
+
+fn record_ct_hazard_if(
+    is_secret: bool,
+    diagnostics: &mut Vec<FastVcDiagnostic>,
+    ct_hazard_count: &mut usize,
+    code: &str,
+    function: &str,
+    line: usize,
+    message: impl FnOnce() -> String,
+    hint: &str,
+) {
+    if is_secret {
+        push_fastvc_diag(
+            diagnostics,
+            Some(ct_hazard_count),
+            code,
+            "warning",
+            function,
+            line,
+            message(),
+            hint,
+        );
+    }
+}
+
+fn record_const_overflow_if(
+    l: FastVcInterval,
+    r: FastVcInterval,
+    diagnostics: &mut Vec<FastVcDiagnostic>,
+    overflow_hazard_count: &mut usize,
+    function: &str,
+    line: usize,
+    message: impl FnOnce() -> String,
+    hint: &str,
+) {
+    if l.is_const().is_some() && r.is_const().is_some() {
+        push_fastvc_diag(
+            diagnostics,
+            Some(overflow_hazard_count),
+            "W_FASTVC_CONST_OVERFLOW",
+            "warning",
+            function,
+            line,
+            message(),
+            hint,
+        );
+    }
+}
+
 /// Strictly static preflight (`execution_admitted: false`, `spec_verified: false`).
 #[must_use]
 pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> FastVcReport {
@@ -1700,30 +1771,33 @@ pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> F
                 let (_cvar, count_iv, count_sec, count_bnd) =
                     resolve_fastvc_operand(count_tok, &intervals, &secrets, &bounded_vars);
                 if count_sec {
-                    ct_hazard_count = ct_hazard_count.saturating_add(1);
-                    diagnostics.push(FastVcDiagnostic {
-                        code: "W_FASTVC_CT_SECRET_LOOP".to_string(),
-                        severity: "warning".to_string(),
-                        function: current_fn.clone(),
-                        line: line_no,
-                        message: format!(
+                    push_fastvc_diag(
+                        &mut diagnostics,
+                        Some(&mut ct_hazard_count),
+                        "W_FASTVC_CT_SECRET_LOOP",
+                        "warning",
+                        &current_fn,
+                        line_no,
+                        format!(
                             "secret-dependent loop bound `0..{}` leaks iteration count",
                             count_tok.trim()
                         ),
-                        hint: "iterate over a public upper bound and use branchless masking inside the loop".to_string(),
-                    });
+                        "iterate over a public upper bound and use branchless masking inside the loop",
+                    );
                 } else if !count_bnd {
-                    diagnostics.push(FastVcDiagnostic {
-                        code: "W_FASTVC_UNBOUNDED_LOOP_PARAM".to_string(),
-                        severity: "warning".to_string(),
-                        function: current_fn.clone(),
-                        line: line_no,
-                        message: format!(
+                    push_fastvc_diag(
+                        &mut diagnostics,
+                        None,
+                        "W_FASTVC_UNBOUNDED_LOOP_PARAM",
+                        "warning",
+                        &current_fn,
+                        line_no,
+                        format!(
                             "loop trip count `{}` has no static `@pre arg_bounds` / `@pre readable_slice` or `i64.ule` bound",
                             count_tok.trim()
                         ),
-                        hint: "add `@pre arg_bounds <arg> 0 <MAX>` or an explicit `i64.ule` upper-bound guard".to_string(),
-                    });
+                        "add `@pre arg_bounds <arg> 0 <MAX>` or an explicit `i64.ule` upper-bound guard",
+                    );
                 }
                 if let Some(iv) = count_iv {
                     if iv.hi > 0 {
@@ -1740,21 +1814,22 @@ pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> F
                 }
                 if !saw_pending_inv && loop_body_contains_store(&clean_lines, idx.saturating_add(1))
                 {
-                    missing_invariant_count = missing_invariant_count.saturating_add(1);
-                    diagnostics.push(FastVcDiagnostic {
-                        code: "W_FASTVC_MISSING_LOOP_INV".to_string(),
-                        severity: "warning".to_string(),
-                        function: current_fn.clone(),
-                        line: line_no,
-                        message: format!(
+                    push_fastvc_diag(
+                        &mut diagnostics,
+                        Some(&mut missing_invariant_count),
+                        "W_FASTVC_MISSING_LOOP_INV",
+                        "warning",
+                        &current_fn,
+                        line_no,
+                        format!(
                             "stateful `for` loop in `{current_fn}` writes memory without an `@inv` loop invariant"
                         ),
-                        hint: format!(
+                        format!(
                             "add `@inv {} <= {}` (or run `vcgen_synth`) before line {line_no}",
                             iter_raw.trim(),
                             count_tok.trim()
                         ),
-                    });
+                    );
                 }
             }
             saw_pending_inv = false;
@@ -1767,36 +1842,32 @@ pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> F
             let cond = rest.strip_suffix('{').unwrap_or(rest).trim();
             let (_cv, _civ, cond_sec, _cb) =
                 resolve_fastvc_operand(cond, &intervals, &secrets, &bounded_vars);
-            if cond_sec {
-                ct_hazard_count = ct_hazard_count.saturating_add(1);
-                diagnostics.push(FastVcDiagnostic {
-                    code: "W_FASTVC_CT_SECRET_BRANCH".to_string(),
-                    severity: "warning".to_string(),
-                    function: current_fn.clone(),
-                    line: line_no,
-                    message: format!(
-                        "secret-dependent branch `if {cond}` violates constant-time discipline"
-                    ),
-                    hint: "replace branch with constant-time mask/select arithmetic (`i64.and`/`i64.or`/`i64.xor`)".to_string(),
-                });
-            }
+            record_ct_hazard_if(
+                cond_sec,
+                &mut diagnostics,
+                &mut ct_hazard_count,
+                "W_FASTVC_CT_SECRET_BRANCH",
+                &current_fn,
+                line_no,
+                || format!("secret-dependent branch `if {cond}` violates constant-time discipline"),
+                "replace branch with constant-time mask/select arithmetic (`i64.and`/`i64.or`/`i64.xor`)",
+            );
             continue;
         }
 
         if let Some(cond) = text.strip_prefix("break_if ") {
             let (_cv, _civ, cond_sec, _cb) =
                 resolve_fastvc_operand(cond, &intervals, &secrets, &bounded_vars);
-            if cond_sec {
-                ct_hazard_count = ct_hazard_count.saturating_add(1);
-                diagnostics.push(FastVcDiagnostic {
-                    code: "W_FASTVC_CT_SECRET_BRANCH".to_string(),
-                    severity: "warning".to_string(),
-                    function: current_fn.clone(),
-                    line: line_no,
-                    message: format!("secret-dependent `break_if {cond}` leaks loop exit timing"),
-                    hint: "remove secret early exit and accumulate a branchless mask".to_string(),
-                });
-            }
+            record_ct_hazard_if(
+                cond_sec,
+                &mut diagnostics,
+                &mut ct_hazard_count,
+                "W_FASTVC_CT_SECRET_BRANCH",
+                &current_fn,
+                line_no,
+                || format!("secret-dependent `break_if {cond}` leaks loop exit timing"),
+                "remove secret early exit and accumulate a branchless mask",
+            );
             continue;
         }
 
@@ -1815,35 +1886,35 @@ pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> F
                         resolve_fastvc_operand(idx_tok, &intervals, &secrets, &bounded_vars);
                     let (_vv, _viv, val_sec, _vb) =
                         resolve_fastvc_operand(val_tok, &intervals, &secrets, &bounded_vars);
-                    if idx_sec {
-                        ct_hazard_count = ct_hazard_count.saturating_add(1);
-                        diagnostics.push(FastVcDiagnostic {
-                            code: "W_FASTVC_CT_SECRET_INDEX".to_string(),
-                            severity: "warning".to_string(),
-                            function: current_fn.clone(),
-                            line: line_no,
-                            message: format!(
-                                "secret-dependent store index `{idx_tok}` leaks memory access pattern"
-                            ),
-                            hint: "use a public index and branchless masking".to_string(),
-                        });
-                    }
+                    record_ct_hazard_if(
+                        idx_sec,
+                        &mut diagnostics,
+                        &mut ct_hazard_count,
+                        "W_FASTVC_CT_SECRET_INDEX",
+                        &current_fn,
+                        line_no,
+                        || {
+                            format!("secret-dependent store index `{idx_tok}` leaks memory access pattern")
+                        },
+                        "use a public index and branchless masking",
+                    );
                     if val_sec {
                         secrets.insert(base.to_string());
                     }
                     if let Some(cap_info) = buf_caps.get(base).copied() {
                         if !cap_info.writable {
-                            bounds_error_count = bounds_error_count.saturating_add(1);
-                            diagnostics.push(FastVcDiagnostic {
-                                code: "E_FASTVC_WRITE_TO_READONLY".to_string(),
-                                severity: "error".to_string(),
-                                function: current_fn.clone(),
-                                line: line_no,
-                                message: format!(
+                            push_fastvc_diag(
+                                &mut diagnostics,
+                                Some(&mut bounds_error_count),
+                                "E_FASTVC_WRITE_TO_READONLY",
+                                "error",
+                                &current_fn,
+                                line_no,
+                                format!(
                                     "store to read-only buffer `{base}` (declared `readable_const`/`readable_slice` without `writable_*`)"
                                 ),
-                                hint: "declare `@pre writable_const` or `@pre writable_table` for written output buffers".to_string(),
-                            });
+                                "declare `@pre writable_const` or `@pre writable_table` for written output buffers",
+                            );
                         } else {
                             let mut counters = FastVcBoundsCounters {
                                 diagnostics: &mut diagnostics,
@@ -1914,19 +1985,20 @@ pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> F
                     let idx_tok = parts[1].trim();
                     let (_iv_var, idx_iv, idx_sec, _idx_bnd) =
                         resolve_fastvc_operand(idx_tok, &intervals, &secrets, &bounded_vars);
-                    if idx_sec {
-                        ct_hazard_count = ct_hazard_count.saturating_add(1);
-                        diagnostics.push(FastVcDiagnostic {
-                            code: "W_FASTVC_CT_SECRET_INDEX".to_string(),
-                            severity: "warning".to_string(),
-                            function: current_fn.clone(),
-                            line: line_no,
-                            message: format!(
+                    record_ct_hazard_if(
+                        idx_sec,
+                        &mut diagnostics,
+                        &mut ct_hazard_count,
+                        "W_FASTVC_CT_SECRET_INDEX",
+                        &current_fn,
+                        line_no,
+                        || {
+                            format!(
                                 "secret-dependent load index `{idx_tok}` leaks cache line access pattern"
-                            ),
-                            hint: "avoid secret-indexed table lookups; use bitsliced or constant-scan logic".to_string(),
-                        });
-                    }
+                            )
+                        },
+                        "avoid secret-indexed table lookups; use bitsliced or constant-scan logic",
+                    );
                     if let Some(cap_info) = buf_caps.get(base).copied() {
                         let mut counters = FastVcBoundsCounters {
                             diagnostics: &mut diagnostics,
@@ -1995,18 +2067,16 @@ pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> F
                         "shl" | "shr" => {
                             if let Some(shift_c) = riv.and_then(FastVcInterval::is_const) {
                                 if shift_c >= 64 {
-                                    overflow_hazard_count = overflow_hazard_count.saturating_add(1);
-                                    diagnostics.push(FastVcDiagnostic {
-                                        code: "E_FASTVC_SHIFT_OOB".to_string(),
-                                        severity: "error".to_string(),
-                                        function: current_fn.clone(),
-                                        line: line_no,
-                                        message: format!(
-                                            "`i64.{op}` shift amount {shift_c} is >= 64 bits"
-                                        ),
-                                        hint: "constrain shift amount strictly to 0..=63"
-                                            .to_string(),
-                                    });
+                                    push_fastvc_diag(
+                                        &mut diagnostics,
+                                        Some(&mut overflow_hazard_count),
+                                        "E_FASTVC_SHIFT_OOB",
+                                        "error",
+                                        &current_fn,
+                                        line_no,
+                                        format!("`i64.{op}` shift amount {shift_c} is >= 64 bits"),
+                                        "constrain shift amount strictly to 0..=63",
+                                    );
                                     None
                                 } else if op == "shr" {
                                     let shift_u32 = u32::try_from(shift_c).unwrap_or(63);
@@ -2039,21 +2109,21 @@ pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> F
                                 match (l.lo.checked_add(r.lo), l.hi.checked_add(r.hi)) {
                                     (Some(lo), Some(hi)) => Some(FastVcInterval::range(lo, hi)),
                                     _ => {
-                                        if l.is_const().is_some() && r.is_const().is_some() {
-                                            overflow_hazard_count =
-                                                overflow_hazard_count.saturating_add(1);
-                                            diagnostics.push(FastVcDiagnostic {
-                                            code: "W_FASTVC_CONST_OVERFLOW".to_string(),
-                                            severity: "warning".to_string(),
-                                            function: current_fn.clone(),
-                                            line: line_no,
-                                            message: format!(
-                                                "constant `i64.add` overflows 64-bit unsigned range ({} + {})",
-                                                l.lo, r.lo
-                                            ),
-                                            hint: "verify wrapping arithmetic is intended or narrow operand bounds".to_string(),
-                                        });
-                                        }
+                                        record_const_overflow_if(
+                                            l,
+                                            r,
+                                            &mut diagnostics,
+                                            &mut overflow_hazard_count,
+                                            &current_fn,
+                                            line_no,
+                                            || {
+                                                format!(
+                                                    "constant `i64.add` overflows 64-bit unsigned range ({} + {})",
+                                                    l.lo, r.lo
+                                                )
+                                            },
+                                            "verify wrapping arithmetic is intended or narrow operand bounds",
+                                        );
                                         None
                                     }
                                 }
@@ -2068,21 +2138,21 @@ pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> F
                                         l.hi.saturating_sub(r.lo),
                                     ))
                                 } else {
-                                    if l.is_const().is_some() && r.is_const().is_some() {
-                                        overflow_hazard_count =
-                                            overflow_hazard_count.saturating_add(1);
-                                        diagnostics.push(FastVcDiagnostic {
-                                            code: "W_FASTVC_CONST_OVERFLOW".to_string(),
-                                            severity: "warning".to_string(),
-                                            function: current_fn.clone(),
-                                            line: line_no,
-                                            message: format!(
+                                    record_const_overflow_if(
+                                        l,
+                                        r,
+                                        &mut diagnostics,
+                                        &mut overflow_hazard_count,
+                                        &current_fn,
+                                        line_no,
+                                        || {
+                                            format!(
                                                 "constant `i64.sub` underflows unsigned 64-bit range ({} - {})",
                                                 l.lo, r.lo
-                                            ),
-                                            hint: "guard subtraction with `i64.uge` or confirm wrapping semantics".to_string(),
-                                        });
-                                    }
+                                            )
+                                        },
+                                        "guard subtraction with `i64.uge` or confirm wrapping semantics",
+                                    );
                                     None
                                 }
                             }
@@ -2093,21 +2163,21 @@ pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> F
                                 match (l.lo.checked_mul(r.lo), l.hi.checked_mul(r.hi)) {
                                     (Some(lo), Some(hi)) => Some(FastVcInterval::range(lo, hi)),
                                     _ => {
-                                        if l.is_const().is_some() && r.is_const().is_some() {
-                                            overflow_hazard_count =
-                                                overflow_hazard_count.saturating_add(1);
-                                            diagnostics.push(FastVcDiagnostic {
-                                            code: "W_FASTVC_CONST_OVERFLOW".to_string(),
-                                            severity: "warning".to_string(),
-                                            function: current_fn.clone(),
-                                            line: line_no,
-                                            message: format!(
-                                                "constant `i64.mul` overflows 64-bit unsigned range ({} * {})",
-                                                l.lo, r.lo
-                                            ),
-                                            hint: "constrain multiplicands before `i64.mul` to avoid wrapping overflow".to_string(),
-                                        });
-                                        }
+                                        record_const_overflow_if(
+                                            l,
+                                            r,
+                                            &mut diagnostics,
+                                            &mut overflow_hazard_count,
+                                            &current_fn,
+                                            line_no,
+                                            || {
+                                                format!(
+                                                    "constant `i64.mul` overflows 64-bit unsigned range ({} * {})",
+                                                    l.lo, r.lo
+                                                )
+                                            },
+                                            "constrain multiplicands before `i64.mul` to avoid wrapping overflow",
+                                        );
                                         None
                                     }
                                 }

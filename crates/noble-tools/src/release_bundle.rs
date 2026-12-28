@@ -124,26 +124,28 @@ fn resolve_noble_lower_bin(repo_root: &Path, lower_bin: Option<&Path>) -> Result
         ctd.as_ref().map(|d| d.join("debug/noble-lower")),
         Some(repo_root.join("target/release/noble-lower")),
         Some(repo_root.join("target/debug/noble-lower")),
-        home.as_ref().map(|h| h.join(".cargo-target/release/noble-lower")),
-        home.as_ref().map(|h| h.join(".cargo-target/debug/noble-lower")),
+        home.as_ref()
+            .map(|h| h.join(".cargo-target/release/noble-lower")),
+        home.as_ref()
+            .map(|h| h.join(".cargo-target/debug/noble-lower")),
     ];
-    let mut existing: Vec<PathBuf> = cands
-        .drain(..)
-        .flatten()
-        .filter(|p| p.is_file())
-        .collect();
+    let mut existing: Vec<PathBuf> = cands.drain(..).flatten().filter(|p| p.is_file()).collect();
     existing.sort_by(|a, b| {
         let ma = fs::metadata(a).and_then(|m| m.modified()).ok();
         let mb = fs::metadata(b).and_then(|m| m.modified()).ok();
         mb.cmp(&ma)
     });
     existing.into_iter().next().ok_or_else(|| {
-        "noble-lower binary not found (pass --lower-bin <PATH> or build release noble-lower)".to_string()
+        "noble-lower binary not found (pass --lower-bin <PATH> or build release noble-lower)"
+            .to_string()
     })
 }
 
 /// Extract `def <def_name> : List (List Nat) := [...]` or `List (List UInt8)` from Lean source.
-pub fn extract_lean_nat_or_uint8_chunks(lean_abs: &Path, def_name: &str) -> Result<Vec<u8>, String> {
+pub fn extract_lean_nat_or_uint8_chunks(
+    lean_abs: &Path,
+    def_name: &str,
+) -> Result<Vec<u8>, String> {
     let raw = fs::read_to_string(lean_abs)
         .map_err(|e| format!("failed reading {}: {e}", lean_abs.display()))?;
     let src = strip_lean_comments(&raw)?;
@@ -176,7 +178,10 @@ pub fn extract_lean_nat_or_uint8_chunks(lean_abs: &Path, def_name: &str) -> Resu
     while i < bytes.len() {
         if bytes[i].is_ascii_digit() {
             let start = i;
-            if i + 1 < bytes.len() && bytes[i] == b'0' && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+            if i + 1 < bytes.len()
+                && bytes[i] == b'0'
+                && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X')
+            {
                 i += 2;
                 while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
                     i += 1;
@@ -211,6 +216,25 @@ pub fn extract_lean_nat_or_uint8_chunks(lean_abs: &Path, def_name: &str) -> Resu
     Ok(out)
 }
 
+fn run_checked_command(cmd: &mut Command, context: &str) -> Result<Vec<u8>, String> {
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed running {context}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{context} failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        ));
+    }
+    Ok(out.stdout)
+}
+
+fn run_checked_json_command(cmd: &mut Command, context: &str) -> Result<Value, String> {
+    let stdout = run_checked_command(cmd, context)?;
+    serde_json::from_slice(&stdout).map_err(|e| e.to_string())
+}
+
 fn compile_nssa_regalloc(
     repo_root: &Path,
     lower_exe: &Path,
@@ -218,27 +242,23 @@ fn compile_nssa_regalloc(
     out_bin: &Path,
 ) -> Result<(Value, Vec<u8>), String> {
     let nssa_abs = repo_root.join(nssa_rel);
-    let out = Command::new(lower_exe)
-        .args([
-            "compile-store-world-regalloc",
-            "--ssa",
-            &nssa_abs.to_string_lossy(),
-            "--out-bin",
-            &out_bin.to_string_lossy(),
-        ])
-        .current_dir(repo_root)
-        .output()
-        .map_err(|e| format!("failed running noble-lower: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "noble-lower compile-store-world-regalloc failed for {nssa_rel}:\n{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr),
-        ));
-    }
-    let meta: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(lower_exe);
+    cmd.args([
+        "compile-store-world-regalloc",
+        "--ssa",
+        &nssa_abs.to_string_lossy(),
+        "--out-bin",
+        &out_bin.to_string_lossy(),
+    ])
+    .current_dir(repo_root);
+    let meta = run_checked_json_command(
+        &mut cmd,
+        &format!("noble-lower compile-store-world-regalloc for {nssa_rel}"),
+    )?;
     if meta["status"].as_str() != Some("ok") {
-        return Err(format!("noble-lower returned non-ok for {nssa_rel}: {meta}"));
+        return Err(format!(
+            "noble-lower returned non-ok for {nssa_rel}: {meta}"
+        ));
     }
     let bytes = fs::read(out_bin).map_err(|e| e.to_string())?;
     let expected_len = meta["regalloc_text_len"].as_u64().unwrap_or(0) as usize;
@@ -329,8 +349,12 @@ fn verify_v3_embedded_lms_structural(
             npkg_path.display()
         ));
     }
-    let view = verify_npkg_v3_structural_bytes(&npkg_bytes)
-        .map_err(|e| format!("invalid .npkg v3 structure for {}: {e}", npkg_path.display()))?;
+    let view = verify_npkg_v3_structural_bytes(&npkg_bytes).map_err(|e| {
+        format!(
+            "invalid .npkg v3 structure for {}: {e}",
+            npkg_path.display()
+        )
+    })?;
     let pubkey_val: Value =
         serde_json::from_slice(&fs::read(pubkey_path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -378,8 +402,8 @@ fn self_verify_npkg_dual_mode(
     base_ndjson: Option<&Path>,
 ) -> Result<(Value, Value), String> {
     let npkg_bytes = fs::read(npkg_path).map_err(|e| e.to_string())?;
-    let is_v3 =
-        npkg_bytes.len() >= NPKG_MAGIC_V3.len() && npkg_bytes[..NPKG_MAGIC_V3.len()] == NPKG_MAGIC_V3;
+    let is_v3 = npkg_bytes.len() >= NPKG_MAGIC_V3.len()
+        && npkg_bytes[..NPKG_MAGIC_V3.len()] == NPKG_MAGIC_V3;
     if is_v3 && base_ndjson.is_none() {
         return verify_v3_embedded_lms_structural(
             npkg_path,
@@ -400,19 +424,15 @@ fn self_verify_npkg_dual_mode(
         lms_args.push("--base-ndjson".to_string());
         lms_args.push(base_p.to_string_lossy().into_owned());
     }
-    let v_run = Command::new(witness_exe)
-        .args(&lms_args)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !v_run.status.success() {
-        return Err(format!(
-            "noble-witness-check verify-npkg (LMS) failed for {}:\n{}\n{}",
-            npkg_path.display(),
-            String::from_utf8_lossy(&v_run.stdout),
-            String::from_utf8_lossy(&v_run.stderr),
-        ));
-    }
-    let verdict: Value = serde_json::from_slice(&v_run.stdout).map_err(|e| e.to_string())?;
+    let mut lms_cmd = Command::new(witness_exe);
+    lms_cmd.args(&lms_args);
+    let verdict = run_checked_json_command(
+        &mut lms_cmd,
+        &format!(
+            "noble-witness-check verify-npkg (LMS) for {}",
+            npkg_path.display()
+        ),
+    )?;
     let exp = ExpectedVerdict {
         abi_id: expected_manifest["abi_id"].as_str(),
         npkg_blake3: Some(expected_blake3),
@@ -422,7 +442,8 @@ fn self_verify_npkg_dual_mode(
         if verdict["live_replayed"].as_bool() != Some(true)
             || verdict["admitted"].as_bool() != Some(false)
             || verdict["npkg_blake3"].as_str() != Some(expected_blake3)
-            || verdict["exported_symbol_count"].as_u64() != expected_manifest["kernel_count"].as_u64()
+            || verdict["exported_symbol_count"].as_u64()
+                != expected_manifest["kernel_count"].as_u64()
         {
             return Err(format!(
                 "unexpected .npkg v3 replay verdict for {}: {verdict}",
@@ -456,19 +477,15 @@ fn self_verify_npkg_dual_mode(
         keyless_args.push("--base-ndjson".to_string());
         keyless_args.push(base_p.to_string_lossy().into_owned());
     }
-    let k_run = Command::new(witness_exe)
-        .args(&keyless_args)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !k_run.status.success() {
-        return Err(format!(
-            "noble-witness-check verify-npkg (--pinned-spec-manifest) failed for {}:\n{}\n{}",
-            npkg_path.display(),
-            String::from_utf8_lossy(&k_run.stdout),
-            String::from_utf8_lossy(&k_run.stderr),
-        ));
-    }
-    let keyless_verdict: Value = serde_json::from_slice(&k_run.stdout).map_err(|e| e.to_string())?;
+    let mut keyless_cmd = Command::new(witness_exe);
+    keyless_cmd.args(&keyless_args);
+    let keyless_verdict = run_checked_json_command(
+        &mut keyless_cmd,
+        &format!(
+            "noble-witness-check verify-npkg (--pinned-spec-manifest) for {}",
+            npkg_path.display()
+        ),
+    )?;
     if keyless_verdict["auth_mode"].as_str() != Some("pinned_spec_id_zero_key") {
         return Err("expected auth_mode=pinned_spec_id_zero_key".to_string());
     }
@@ -589,9 +606,14 @@ pub const PARSE_SYMBOL_CLAIMS: [ParseSymbolClaim; 3] = [
     },
 ];
 
-pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> Result<Value, String> {
+pub fn prepare_bundle_artifacts(
+    repo_root: &Path,
+    args: &ReleaseBundleArgs,
+) -> Result<Value, String> {
     if args.evidence_dir.is_some() != args.independent_pubkey_json.is_some() {
-        return Err("--evidence-dir and --independent-pubkey-json must be supplied together".to_string());
+        return Err(
+            "--evidence-dir and --independent-pubkey-json must be supplied together".to_string(),
+        );
     }
 
     let root_nld1_dir = resolve_nld1_proof_dir(
@@ -628,11 +650,14 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
                 .map_err(|e| e.to_string())?;
         }
 
-        for hdr in ["noble_npkg_core.h", "noble_npkg_port_baremetal.h", "noble_npkg.h"] {
+        for hdr in [
+            "noble_npkg_core.h",
+            "noble_npkg_port_baremetal.h",
+            "noble_npkg.h",
+        ] {
             let src = repo_root.join("tools/noble-pack/include").join(hdr);
             let dst = include_dir.join(hdr);
-            fs::copy(&src, &dst)
-                .map_err(|e| format!("failed copying {}: {e}", src.display()))?;
+            fs::copy(&src, &dst).map_err(|e| format!("failed copying {}: {e}", src.display()))?;
             fs::set_permissions(&dst, fs::Permissions::from_mode(0o644))
                 .map_err(|e| e.to_string())?;
         }
@@ -650,7 +675,10 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
         let pubkey_path = pins_dir.join("dev-ci-lms-pubkey.json");
         fs::write(
             &pubkey_path,
-            format!("{}\n", serde_json::to_string_pretty(&pubkey_obj).unwrap_or_default()),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&pubkey_obj).unwrap_or_default()
+            ),
         )
         .map_err(|e| e.to_string())?;
 
@@ -682,13 +710,17 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
         }
         fs::write(
             &built_crypto.manifest_path,
-            format!("{}\n", serde_json::to_string_pretty(manifest).unwrap_or_default()),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(manifest).unwrap_or_default()
+            ),
         )
         .map_err(|e| e.to_string())?;
 
-        let crypto_evidence = if let (Some(ed), Some(pk)) =
-            (args.evidence_dir.as_deref(), args.independent_pubkey_json.as_deref())
-        {
+        let crypto_evidence = if let (Some(ed), Some(pk)) = (
+            args.evidence_dir.as_deref(),
+            args.independent_pubkey_json.as_deref(),
+        ) {
             let ev = load_transport_evidence(ed, manifest, &args.witness_bin, pk)?;
             if ev.approval["spec_id"] != manifest["spec_id"]
                 || ev.approval["contract_id"] != manifest["contract_id"]
@@ -736,7 +768,10 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
             let env_path = scratch_dir.join("crypto-lms-envelope-v3.json");
             fs::write(
                 &env_path,
-                format!("{}\n", serde_json::to_string_pretty(&crypto_env).unwrap_or_default()),
+                format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&crypto_env).unwrap_or_default()
+                ),
             )
             .map_err(|e| e.to_string())?;
             let packed = pack_lib_noble_crypto_npkg_with_nld1(
@@ -765,7 +800,10 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
         )?;
         fs::write(
             &spec_pins_path,
-            format!("{}\n", serde_json::to_string_pretty(&spec_pins).unwrap_or_default()),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&spec_pins).unwrap_or_default()
+            ),
         )
         .map_err(|e| e.to_string())?;
 
@@ -785,11 +823,16 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
         let parse_lean_rel = "verification/gpu-lower/proofs/NobleParseFastByteProof.lean";
         let parse_lean_abs = repo_root.join(parse_lean_rel);
 
-        let utf8_bytes = extract_lean_nat_or_uint8_chunks(&parse_lean_abs, "utf8ValidateFastChunks")?;
+        let utf8_bytes =
+            extract_lean_nat_or_uint8_chunks(&parse_lean_abs, "utf8ValidateFastChunks")?;
         if utf8_bytes.len() != 506 {
-            return Err(format!("expected 506 B UTF-8 AVX2 kernel, got {}", utf8_bytes.len()));
+            return Err(format!(
+                "expected 506 B UTF-8 AVX2 kernel, got {}",
+                utf8_bytes.len()
+            ));
         }
-        let utf8_stack = extract_lean_static_stack_bound(&parse_lean_abs, "utf8ValidateFastStackBound", None)?;
+        let utf8_stack =
+            extract_lean_static_stack_bound(&parse_lean_abs, "utf8ValidateFastStackBound", None)?;
         if utf8_stack != 8 {
             return Err(format!("expected 8 B UTF-8 stack bound, got {utf8_stack}"));
         }
@@ -991,7 +1034,10 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
         fs::write(&parse_so_path, &parse_built.elf).map_err(|e| e.to_string())?;
         fs::write(
             &parse_manifest_path,
-            format!("{}\n", serde_json::to_string_pretty(&parse_manifest).unwrap_or_default()),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&parse_manifest).unwrap_or_default()
+            ),
         )
         .map_err(|e| e.to_string())?;
 
@@ -1011,7 +1057,10 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
         let parse_env_path = scratch_dir.join("parse-lms-envelope-v3.json");
         fs::write(
             &parse_env_path,
-            format!("{}\n", serde_json::to_string_pretty(&parse_env).unwrap_or_default()),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&parse_env).unwrap_or_default()
+            ),
         )
         .map_err(|e| e.to_string())?;
 
@@ -1030,7 +1079,10 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
         let parse_pins = build_spec_pins_manifest(&parse_manifest, None, "none")?;
         fs::write(
             &parse_spec_pins_path,
-            format!("{}\n", serde_json::to_string_pretty(&parse_pins).unwrap_or_default()),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&parse_pins).unwrap_or_default()
+            ),
         )
         .map_err(|e| e.to_string())?;
 
@@ -1092,7 +1144,8 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
                 b3_avx2_bytes.len()
             ));
         }
-        let b3_avx2_stack = extract_lean_static_stack_bound(&b3_lean_abs, "blake3CompressV1Prog", None)?;
+        let b3_avx2_stack =
+            extract_lean_static_stack_bound(&b3_lean_abs, "blake3CompressV1Prog", None)?;
         avx2_kernels.push(Avx2Kernel {
             symbol: "noble_blake3_compress",
             nssa_path: "kernels/crypto/blake3_compress.nssa",
@@ -1170,70 +1223,38 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
             ],
         );
 
-        let clang_exe = resolve_executable(
-            "clang",
-            "NOBLE_CLANG_BIN",
-            &[
-                "clang",
-                "clang",
-            ],
-        )?;
-        let lld_exe = resolve_executable(
-            "ld.lld",
-            "NOBLE_LLD_BIN",
-            &[
-                "ld.lld",
-                "ld.lld",
-            ],
-        )?;
+        let clang_exe = resolve_executable("clang", "NOBLE_CLANG_BIN", &["clang", "clang"])?;
+        let lld_exe = resolve_executable("ld.lld", "NOBLE_LLD_BIN", &["ld.lld", "ld.lld"])?;
 
         let freestanding_src_path = scratch_dir.join("noble_blake3_freestanding.c");
         fs::write(&freestanding_src_path, FREESTANDING_BLAKE3_C).map_err(|e| e.to_string())?;
         let wasm_obj_path = scratch_dir.join("b3_wasm32.o");
         let wasm_out_path = scratch_dir.join("libnoble_crypto_wasm32.wasm");
 
-        let wasm_cc = Command::new(&clang_exe)
-            .env("NIX_HARDENING_ENABLE", "")
-            .args([
-                "--target=wasm32-unknown-unknown",
-                "-ffreestanding",
-                "-O2",
-                "-c",
-                &freestanding_src_path.to_string_lossy(),
-                "-o",
-                &wasm_obj_path.to_string_lossy(),
-            ])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !wasm_cc.status.success() {
-            return Err(format!(
-                "clang wasm32 failed:\n{}\n{}",
-                String::from_utf8_lossy(&wasm_cc.stdout),
-                String::from_utf8_lossy(&wasm_cc.stderr),
-            ));
-        }
+        let mut wasm_cc_cmd = Command::new(&clang_exe);
+        wasm_cc_cmd.env("NIX_HARDENING_ENABLE", "").args([
+            "--target=wasm32-unknown-unknown",
+            "-ffreestanding",
+            "-O2",
+            "-c",
+            &freestanding_src_path.to_string_lossy(),
+            "-o",
+            &wasm_obj_path.to_string_lossy(),
+        ]);
+        let _ = run_checked_command(&mut wasm_cc_cmd, "clang wasm32")?;
 
-        let wasm_ld = Command::new(&lld_exe)
-            .env("NIX_HARDENING_ENABLE", "")
-            .args([
-                "-flavor",
-                "wasm",
-                "--no-entry",
-                "--export=noble_blake3_compress",
-                "--export-memory",
-                &wasm_obj_path.to_string_lossy(),
-                "-o",
-                &wasm_out_path.to_string_lossy(),
-            ])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !wasm_ld.status.success() {
-            return Err(format!(
-                "ld.lld -flavor wasm failed:\n{}\n{}",
-                String::from_utf8_lossy(&wasm_ld.stdout),
-                String::from_utf8_lossy(&wasm_ld.stderr),
-            ));
-        }
+        let mut wasm_ld_cmd = Command::new(&lld_exe);
+        wasm_ld_cmd.env("NIX_HARDENING_ENABLE", "").args([
+            "-flavor",
+            "wasm",
+            "--no-entry",
+            "--export=noble_blake3_compress",
+            "--export-memory",
+            &wasm_obj_path.to_string_lossy(),
+            "-o",
+            &wasm_out_path.to_string_lossy(),
+        ]);
+        let _ = run_checked_command(&mut wasm_ld_cmd, "ld.lld -flavor wasm")?;
 
         let wasm_bytes = fs::read(&wasm_out_path).map_err(|e| e.to_string())?;
         validate_wasm_binary_basic(&wasm_bytes)?;
@@ -1330,7 +1351,10 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
         let fat_cfg_path = scratch_dir.join("fat-pack-config.json");
         fs::write(
             &fat_cfg_path,
-            format!("{}\n", serde_json::to_string_pretty(&fat_cfg).unwrap_or_default()),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&fat_cfg).unwrap_or_default()
+            ),
         )
         .map_err(|e| e.to_string())?;
 
@@ -1349,18 +1373,9 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
             }
             cmd_args.push("--output".to_string());
             cmd_args.push(fat_npkg_out.to_string_lossy().into_owned());
-            let out = Command::new(&args.pack_bin)
-                .args(&cmd_args)
-                .output()
-                .map_err(|e| e.to_string())?;
-            if !out.status.success() {
-                return Err(format!(
-                    "noble-pack fat-pack failed:\n{}\n{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr),
-                ));
-            }
-            serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
+            let mut fat_cmd = Command::new(&args.pack_bin);
+            fat_cmd.args(&cmd_args);
+            run_checked_json_command(&mut fat_cmd, "noble-pack fat-pack")
         };
 
         let _ = run_fat_pack(&[])?;
@@ -1372,7 +1387,10 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
         let fat_env_path = scratch_dir.join("fat-lms-envelope-v3.json");
         fs::write(
             &fat_env_path,
-            format!("{}\n", serde_json::to_string_pretty(&fat_env).unwrap_or_default()),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&fat_env).unwrap_or_default()
+            ),
         )
         .map_err(|e| e.to_string())?;
 
@@ -1386,7 +1404,9 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
         let signed_fat_view = verify_npkg_v3_structural_bytes(&fat_npkg_bytes)
             .map_err(|e| format!("signed fat .npkg v3 invalid: {e}"))?;
         if signed_fat_view.canonical_embedded_lms_signing_message_v3() != first_fat_msg {
-            return Err("fat .npkg v3 signing message changed when LMS approval was attached".to_string());
+            return Err(
+                "fat .npkg v3 signing message changed when LMS approval was attached".to_string(),
+            );
         }
         let fat_flags = u32::from_le_bytes([
             fat_npkg_bytes[12],
@@ -1399,54 +1419,45 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
         }
 
         for profile in ["x86_64-avx512vl", "x86_64-avx2", "aarch64-neon", "wasm32"] {
-            let insp = Command::new(&args.pack_bin)
-                .args([
-                    "inspect-isa",
-                    &fat_npkg_out.to_string_lossy(),
-                    "--host-isa",
-                    profile,
-                ])
-                .output()
-                .map_err(|e| e.to_string())?;
-            if !insp.status.success() {
-                return Err(format!(
-                    "inspect-isa --host-isa {profile} failed:\n{}",
-                    String::from_utf8_lossy(&insp.stderr)
-                ));
-            }
-            let parsed: Value = serde_json::from_slice(&insp.stdout).map_err(|e| e.to_string())?;
+            let mut insp_cmd = Command::new(&args.pack_bin);
+            insp_cmd.args([
+                "inspect-isa",
+                &fat_npkg_out.to_string_lossy(),
+                "--host-isa",
+                profile,
+            ]);
+            let parsed = run_checked_json_command(
+                &mut insp_cmd,
+                &format!("inspect-isa --host-isa {profile}"),
+            )?;
             if parsed["is_fat_multi_isa"].as_bool() != Some(true)
                 || parsed["selected_isa_profile"].as_str() != Some(profile)
                 || parsed["spec_id"] != manifest["spec_id"]
                 || parsed["slices"].as_array().map(Vec::len) != Some(4)
                 || parsed["evidence_depth"].as_str() != Some("CONTAINER_INTEGRITY_ONLY")
             {
-                return Err(format!("unexpected inspect-isa output for {profile}: {parsed}"));
+                return Err(format!(
+                    "unexpected inspect-isa output for {profile}: {parsed}"
+                ));
             }
             if profile == "aarch64-neon"
-                && (parsed["selected_slice"]["size_bytes"].as_u64() != Some(EXPECTED_AARCH64_LEN as u64)
-                    || parsed["selected_slice"]["exec_blake3"].as_str() != Some(EXPECTED_AARCH64_HASH))
+                && (parsed["selected_slice"]["size_bytes"].as_u64()
+                    != Some(EXPECTED_AARCH64_LEN as u64)
+                    || parsed["selected_slice"]["exec_blake3"].as_str()
+                        != Some(EXPECTED_AARCH64_HASH))
             {
                 return Err("aarch64-neon slice pin mismatch in fat .npkg".to_string());
             }
         }
 
-        let host_insp = Command::new(&args.pack_bin)
-            .args([
-                "inspect-isa",
-                &fat_npkg_out.to_string_lossy(),
-                "--detect-host",
-            ])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !host_insp.status.success() {
-            return Err(format!(
-                "inspect-isa --detect-host failed:\n{}",
-                String::from_utf8_lossy(&host_insp.stderr)
-            ));
-        }
-        let host_insp_json: Value =
-            serde_json::from_slice(&host_insp.stdout).map_err(|e| e.to_string())?;
+        let mut host_insp_cmd = Command::new(&args.pack_bin);
+        host_insp_cmd.args([
+            "inspect-isa",
+            &fat_npkg_out.to_string_lossy(),
+            "--detect-host",
+        ]);
+        let host_insp_json =
+            run_checked_json_command(&mut host_insp_cmd, "inspect-isa --detect-host")?;
 
         Ok(json!({
             "evidence_tier": if crypto_evidence.is_some() { "STATEMENT_CHECKED" } else { AUTHENTICATED_BYTES_TIER },
@@ -1514,6 +1525,13 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
     result
 }
 
+fn take_path_arg(args: &[String], i: &mut usize, flag: &str) -> Result<PathBuf, String> {
+    *i += 1;
+    args.get(*i)
+        .map(PathBuf::from)
+        .ok_or_else(|| format!("{flag} needs value"))
+}
+
 pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
     let mut stage_dir: Option<PathBuf> = None;
     let mut witness_bin: Option<PathBuf> = None;
@@ -1527,53 +1545,27 @@ pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
 
     let mut i = 0usize;
     while i < args.len() {
-        match args[i].as_str() {
-            "--stage-dir" => {
-                i += 1;
-                stage_dir = Some(PathBuf::from(args.get(i).ok_or("--stage-dir needs value")?));
-            }
-            "--witness-bin" => {
-                i += 1;
-                witness_bin = Some(PathBuf::from(args.get(i).ok_or("--witness-bin needs value")?));
-            }
-            "--pack-bin" => {
-                i += 1;
-                pack_bin = Some(PathBuf::from(args.get(i).ok_or("--pack-bin needs value")?));
-            }
-            "--lower-bin" => {
-                i += 1;
-                lower_bin = Some(PathBuf::from(args.get(i).ok_or("--lower-bin needs value")?));
-            }
-            "--blake3-file" => {
-                i += 1;
-                blake3_file = Some(PathBuf::from(args.get(i).ok_or("--blake3-file needs value")?));
-            }
-            "--evidence-dir" => {
-                i += 1;
-                evidence_dir = Some(PathBuf::from(args.get(i).ok_or("--evidence-dir needs value")?));
-            }
+        let flag = args[i].as_str();
+        match flag {
+            "--stage-dir" => stage_dir = Some(take_path_arg(args, &mut i, flag)?),
+            "--witness-bin" => witness_bin = Some(take_path_arg(args, &mut i, flag)?),
+            "--pack-bin" => pack_bin = Some(take_path_arg(args, &mut i, flag)?),
+            "--lower-bin" => lower_bin = Some(take_path_arg(args, &mut i, flag)?),
+            "--blake3-file" => blake3_file = Some(take_path_arg(args, &mut i, flag)?),
+            "--evidence-dir" => evidence_dir = Some(take_path_arg(args, &mut i, flag)?),
             "--independent-pubkey-json" => {
-                i += 1;
-                independent_pubkey_json = Some(PathBuf::from(
-                    args.get(i).ok_or("--independent-pubkey-json needs value")?,
-                ));
+                independent_pubkey_json = Some(take_path_arg(args, &mut i, flag)?);
             }
-            "--nld1-dir" => {
-                i += 1;
-                nld1_dir = Some(PathBuf::from(args.get(i).ok_or("--nld1-dir needs value")?));
-            }
-            "--base-ndjson" => {
-                i += 1;
-                base_ndjson = Some(PathBuf::from(args.get(i).ok_or("--base-ndjson needs value")?));
-            }
+            "--nld1-dir" => nld1_dir = Some(take_path_arg(args, &mut i, flag)?),
+            "--base-ndjson" => base_ndjson = Some(take_path_arg(args, &mut i, flag)?),
             other => return Err(format!("Unknown argument: {other}")),
         }
         i += 1;
     }
 
     if let Some(file) = blake3_file {
-        let bytes = fs::read(&file)
-            .map_err(|e| format!("failed reading {}: {e}", file.display()))?;
+        let bytes =
+            fs::read(&file).map_err(|e| format!("failed reading {}: {e}", file.display()))?;
         println!("{}", blake3_hex(&bytes));
         return Ok(());
     }

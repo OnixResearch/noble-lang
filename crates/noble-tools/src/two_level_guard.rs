@@ -18,8 +18,6 @@
 //! - Honest trust role: `two_level_spec_purity_guard` with `execution_admitted: false`.
 
 use std::fmt;
-use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -31,9 +29,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::self_dogfood_gate::{
-    eval_store_world_ast_in_regions, reference_alpha_hash_prep, run_nssa_alpha_hash_prep,
-    run_nssa_hygiene_scan, EvalMemRegion, ALPHA_HASH_PREP_KERNEL_REL, HYGIENE_BIT_UNSAFE,
-    HYGIENE_SCAN_KERNEL_REL,
+    eval_store_world_ast_in_regions, read_regular_file_strict, reference_alpha_hash_prep,
+    run_nssa_alpha_hash_prep, run_nssa_hygiene_scan, EvalMemRegion, ALPHA_HASH_PREP_KERNEL_REL,
+    HYGIENE_BIT_UNSAFE, HYGIENE_SCAN_KERNEL_REL,
 };
 
 /// Canonical JSON schema for `noble two-level-guard --json`.
@@ -222,12 +220,59 @@ const REGISTER_TOKENS: &[&str] = &[
 ];
 
 const TARGET_MNEMONIC_TOKENS: &[&str] = &[
-    "vmovdqu", "vmovdqa", "vmovdqu64", "vmovdqu8", "vpxor", "vpxorq", "vpaddq", "vpaddd",
-    "vpshufb", "vpermq", "vzeroupper", "movq", "movabs", "movzx", "movsx", "leaq", "pushq", "popq",
-    "retq", "callq", "jmpq", "cmovz", "cmovnz", "cmove", "cmovne", "syscall", "sysret", "sysretq",
-    "wrpkru", "rdpkru", "rdtsc", "rdtscp", "cpuid", "lfence", "mfence", "sfence", "clflush",
-    "int3", "ud2", "hlt", "iretq", "invlpg", "lgdt", "lidt", "wrmsr", "rdmsr", "stp", "ldp",
-    "eret", "svc", "dsb", "isb", "dmb",
+    "vmovdqu",
+    "vmovdqa",
+    "vmovdqu64",
+    "vmovdqu8",
+    "vpxor",
+    "vpxorq",
+    "vpaddq",
+    "vpaddd",
+    "vpshufb",
+    "vpermq",
+    "vzeroupper",
+    "movq",
+    "movabs",
+    "movzx",
+    "movsx",
+    "leaq",
+    "pushq",
+    "popq",
+    "retq",
+    "callq",
+    "jmpq",
+    "cmovz",
+    "cmovnz",
+    "cmove",
+    "cmovne",
+    "syscall",
+    "sysret",
+    "sysretq",
+    "wrpkru",
+    "rdpkru",
+    "rdtsc",
+    "rdtscp",
+    "cpuid",
+    "lfence",
+    "mfence",
+    "sfence",
+    "clflush",
+    "int3",
+    "ud2",
+    "hlt",
+    "iretq",
+    "invlpg",
+    "lgdt",
+    "lidt",
+    "wrmsr",
+    "rdmsr",
+    "stp",
+    "ldp",
+    "eret",
+    "svc",
+    "dsb",
+    "isb",
+    "dmb",
 ];
 
 const CALLING_CONVENTION_TOKENS: &[&str] = &[
@@ -270,10 +315,37 @@ const RAW_ADDRESS_TOKENS: &[&str] = &[
 ];
 
 const TARGET_ISA_FEATURE_TOKENS: &[&str] = &[
-    "x86_64", "amd64", "aarch64", "arm64", "riscv64", "wasm32", "wasm64", "avx2", "avx512",
-    "avx512f", "avx512vl", "avx512bw", "avx512dq", "avx512cd", "avx512vbmi", "sse2", "sse3",
-    "ssse3", "sse4_1", "sse4_2", "bmi1", "bmi2", "adx", "sha_ni", "aesni", "pku", "ospke", "neon",
-    "sve", "sve2", "rvv",
+    "x86_64",
+    "amd64",
+    "aarch64",
+    "arm64",
+    "riscv64",
+    "wasm32",
+    "wasm64",
+    "avx2",
+    "avx512",
+    "avx512f",
+    "avx512vl",
+    "avx512bw",
+    "avx512dq",
+    "avx512cd",
+    "avx512vbmi",
+    "sse2",
+    "sse3",
+    "ssse3",
+    "sse4_1",
+    "sse4_2",
+    "bmi1",
+    "bmi2",
+    "adx",
+    "sha_ni",
+    "aesni",
+    "pku",
+    "ospke",
+    "neon",
+    "sve",
+    "sve2",
+    "rvv",
 ];
 
 const BINARY_CONTAINER_HEADER_TOKENS: &[&str] = &[
@@ -426,62 +498,6 @@ fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn read_regular_file_bounded(
-    path: &Path,
-    max_bytes: u64,
-    label: &str,
-) -> Result<Vec<u8>, TwoLevelGuardError> {
-    let meta = fs::symlink_metadata(path).map_err(|e| {
-        TwoLevelGuardError::new(
-            "E_TWO_LEVEL_IO",
-            format!("failed reading metadata for {label} `{}`: {e}", path.display()),
-        )
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(TwoLevelGuardError::new(
-            "E_TWO_LEVEL_SYMLINK_FORBIDDEN",
-            format!("symlink rejected for {label} `{}`", path.display()),
-        ));
-    }
-    if !meta.is_file() {
-        return Err(TwoLevelGuardError::new(
-            "E_TWO_LEVEL_NOT_FILE",
-            format!("{label} `{}` is not a regular file", path.display()),
-        ));
-    }
-    if meta.len() > max_bytes {
-        return Err(TwoLevelGuardError::new(
-            "E_TWO_LEVEL_FILE_TOO_LARGE",
-            format!(
-                "{label} `{}` size {} exceeds cap {max_bytes}",
-                path.display(),
-                meta.len()
-            ),
-        ));
-    }
-    let file = fs::File::open(path).map_err(|e| {
-        TwoLevelGuardError::new(
-            "E_TWO_LEVEL_IO",
-            format!("failed opening {label} `{}`: {e}", path.display()),
-        )
-    })?;
-    let mut out = Vec::new();
-    let limit = max_bytes.saturating_add(1);
-    file.take(limit).read_to_end(&mut out).map_err(|e| {
-        TwoLevelGuardError::new(
-            "E_TWO_LEVEL_IO",
-            format!("failed reading {label} `{}`: {e}", path.display()),
-        )
-    })?;
-    if u64::try_from(out.len()).unwrap_or(u64::MAX) > max_bytes {
-        return Err(TwoLevelGuardError::new(
-            "E_TWO_LEVEL_FILE_TOO_LARGE",
-            format!("{label} `{}` grew past cap {max_bytes} during read", path.display()),
-        ));
-    }
-    Ok(out)
-}
-
 /// Validate a single parsed Dual-Spec Dossier JSON object for BOTH:
 /// 1. Level-1 purity (`spec_canonical_json` / `pure_spec_ast` / `behavioral_spec_binding` contain
 ///    zero Level-0 tokens; fails closed with [`E_TWO_LEVEL_SPEC_LEAK`]), AND
@@ -551,10 +567,7 @@ pub fn audit_dossier_value_two_level(
         ));
     }
     if let Some(abi_err) = abi_binding_error {
-        return Err(TwoLevelGuardError::new(
-            E_TWO_LEVEL_ABI_UNBOUND,
-            abi_err,
-        ));
+        return Err(TwoLevelGuardError::new(E_TWO_LEVEL_ABI_UNBOUND, abi_err));
     }
 
     Ok(DossierTwoLevelAudit {
@@ -628,7 +641,10 @@ fn validate_level0_abi_binding(
             "dossier `{file_label}` Level-0 ABI binding missing valid 64-hex `contract_id`"
         ));
     }
-    let stack_ok = abi_obj.get("max_stack_bytes").and_then(Value::as_u64).is_some();
+    let stack_ok = abi_obj
+        .get("max_stack_bytes")
+        .and_then(Value::as_u64)
+        .is_some();
     if !stack_ok {
         return Err(format!(
             "dossier `{file_label}` Level-0 ABI binding missing numeric `max_stack_bytes`"
@@ -657,7 +673,10 @@ fn validate_level0_abi_binding(
             return is_hex64(s);
         }
         if let Some(obj) = v.as_object() {
-            let id_ok = obj.get("abi_id").and_then(Value::as_str).is_some_and(is_hex64);
+            let id_ok = obj
+                .get("abi_id")
+                .and_then(Value::as_str)
+                .is_some_and(is_hex64);
             let target_ok = obj
                 .get("target")
                 .and_then(Value::as_str)
@@ -712,7 +731,14 @@ pub fn audit_level1_spec_purity(repo_root: &Path) -> Level1PurityAuditResult {
             .and_then(|s| s.to_str())
             .unwrap_or("<unknown>")
             .to_string();
-        let raw_bytes = match read_regular_file_bounded(path, MAX_DOSSIER_BYTES, &file) {
+        let raw_bytes = match read_regular_file_strict(
+            path,
+            MAX_DOSSIER_BYTES,
+            &file,
+            "E_TWO_LEVEL_IO",
+            "E_TWO_LEVEL_SYMLINK_FORBIDDEN",
+            TwoLevelGuardError::new,
+        ) {
             Ok(b) => b,
             Err(e) => {
                 failures.push(e.to_string());
@@ -879,7 +905,10 @@ fn eval_hygiene_scan_contract_vectors(source: &str) -> Result<usize, TwoLevelGua
     let prog = parse_store_world_ssa(source).map_err(|e| {
         TwoLevelGuardError::new(
             E_TWO_LEVEL_OBS_MISMATCH,
-            format!("failed parsing noble_hygiene_scan.nssa ({}): {}", e.code, e.message),
+            format!(
+                "failed parsing noble_hygiene_scan.nssa ({}): {}",
+                e.code, e.message
+            ),
         )
     })?;
     let clean = b"#![forbid(unsafe_code)]\npub fn pure(x: u64) -> u64 { x }\n";
@@ -974,7 +1003,14 @@ pub fn verify_two_level_separation_on_kernels(repo_root: &Path) -> KernelSeparat
 
     for &(rel_path, eval_fn) in specs {
         let full = repo_root.join(rel_path);
-        let raw_bytes = match read_regular_file_bounded(&full, MAX_KERNEL_BYTES, rel_path) {
+        let raw_bytes = match read_regular_file_strict(
+            &full,
+            MAX_KERNEL_BYTES,
+            rel_path,
+            "E_TWO_LEVEL_IO",
+            "E_TWO_LEVEL_SYMLINK_FORBIDDEN",
+            TwoLevelGuardError::new,
+        ) {
             Ok(b) => b,
             Err(e) => {
                 failures.push(e.to_string());
@@ -1058,9 +1094,8 @@ pub fn verify_two_level_separation_on_kernels(repo_root: &Path) -> KernelSeparat
     }
 
     let kernels_checked = kernels.len();
-    let ok = failures.is_empty()
-        && kernels_checked == specs.len()
-        && kernels_separated == specs.len();
+    let ok =
+        failures.is_empty() && kernels_checked == specs.len() && kernels_separated == specs.len();
 
     KernelSeparationResult {
         ok,
@@ -1179,7 +1214,9 @@ pub fn run_two_level_guard_self_test() -> TwoLevelSelfTestResult {
         let doc = clean_synthetic_dossier(injected_clause);
         let findings = scan_text_for_level0_leaks(injected_clause, "pure_spec_ast.clause");
         let actual_class = findings.first().map(|f| f.leak_class);
-        let actual_code = audit_dossier_value_two_level(name, &doc).err().map(|e| e.code);
+        let actual_code = audit_dossier_value_two_level(name, &doc)
+            .err()
+            .map(|e| e.code);
         let ok_case =
             actual_code == Some(E_TWO_LEVEL_SPEC_LEAK) && actual_class == Some(expected_class);
         if ok_case {
@@ -1387,8 +1424,14 @@ fn compute_two_level_report_blake3(report: &TwoLevelGuardReport) -> String {
         hash_lp_str(&mut h, name);
         hash_lp_str(&mut h, expected_code);
         hash_lp_str(&mut h, actual_code.unwrap_or(""));
-        hash_lp_str(&mut h, expected_leak_class.map_or("", Level0LeakClass::as_str));
-        hash_lp_str(&mut h, actual_leak_class.map_or("", Level0LeakClass::as_str));
+        hash_lp_str(
+            &mut h,
+            expected_leak_class.map_or("", Level0LeakClass::as_str),
+        );
+        hash_lp_str(
+            &mut h,
+            actual_leak_class.map_or("", Level0LeakClass::as_str),
+        );
         h.update(&[u8::from(*rejected_fail_closed)]);
     }
 
@@ -1438,4 +1481,3 @@ pub fn run_two_level_spec_guard(repo_root: &Path) -> TwoLevelGuardReport {
     report.report_blake3 = compute_two_level_report_blake3(&report);
     report
 }
-

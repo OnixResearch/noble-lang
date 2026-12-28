@@ -164,6 +164,26 @@ impl CliError {
     }
 }
 
+fn ensure_cli_ok(
+    cond: bool,
+    code: &'static str,
+    msg: impl FnOnce() -> String,
+) -> Result<(), CliError> {
+    if cond {
+        Ok(())
+    } else {
+        Err(CliError::fail(code, msg()))
+    }
+}
+
+fn ensure_promote_eq<T: PartialEq + ?Sized>(
+    actual: &T,
+    expected: &T,
+    msg: impl FnOnce() -> String,
+) -> Result<(), CliError> {
+    ensure_cli_ok(actual == expected, "E_PROMOTE_DIFFERENTIAL_MISMATCH", msg)
+}
+
 fn print_usage() {
     eprintln!(
         "usage: noble [--bin-dir <DIR>] <subcommand> [args...]\n\
@@ -1690,40 +1710,36 @@ fn read_regular_file_bounded(
     Ok(buf)
 }
 
+fn parse_single_path_cli(
+    args: &[String],
+    cmd_name: &'static str,
+    flag: &'static str,
+    usage: &'static str,
+    allow_positional: bool,
+) -> Result<(PathBuf, OutputFormat), CliError> {
+    let mut path: Option<PathBuf> = None;
+    let positional = if allow_positional {
+        CliPositionalPath::FlagAlias { label: flag, flag }
+    } else {
+        CliPositionalPath::None
+    };
+    let flags = vec![(flag, CliFlagTarget::path("a file path", &mut path))];
+    let CliParseOutcome::Parsed(format) = parse_cli_flags(args, cmd_name, flags, positional)?
+    else {
+        return Err(CliError::usage(usage));
+    };
+    let path = path.ok_or_else(|| CliError::usage(usage))?;
+    Ok((path, format))
+}
+
 fn cmd_inspect_npkg(args: &[String]) -> Result<(), CliError> {
-    let mut npkg_path: Option<PathBuf> = None;
-    let mut format = OutputFormat::Text;
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--npkg" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--npkg requires a file path"))?;
-                npkg_path = Some(PathBuf::from(val));
-                i += 2;
-            }
-            "--json" => {
-                format = OutputFormat::Json;
-                i += 1;
-            }
-            other => {
-                if let Some(val) = other.strip_prefix("--npkg=") {
-                    if val.is_empty() {
-                        return Err(CliError::usage("--npkg= requires a non-empty file path"));
-                    }
-                    npkg_path = Some(PathBuf::from(val));
-                    i += 1;
-                } else {
-                    return Err(CliError::usage(format!(
-                        "unknown argument `{other}` for `noble inspect-npkg`"
-                    )));
-                }
-            }
-        }
-    }
-    let path = npkg_path
-        .ok_or_else(|| CliError::usage("usage: noble inspect-npkg --npkg <PATH> [--json]"))?;
+    let (path, format) = parse_single_path_cli(
+        args,
+        "noble inspect-npkg",
+        "--npkg",
+        "usage: noble inspect-npkg --npkg <PATH> [--json]",
+        false,
+    )?;
 
     let bytes = read_regular_file_bounded(&path, NPKG_MAX_FILE_BYTES, "npkg container")?;
     if is_unpkg_magic(&bytes) {
@@ -1913,42 +1929,13 @@ fn cmd_inspect_npkg(args: &[String]) -> Result<(), CliError> {
 }
 
 fn cmd_inspect_unpkg(args: &[String]) -> Result<(), CliError> {
-    let mut unpkg_path: Option<PathBuf> = None;
-    let mut format = OutputFormat::Text;
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--unpkg" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--unpkg requires a file path"))?;
-                unpkg_path = Some(PathBuf::from(val));
-                i += 2;
-            }
-            "--json" => {
-                format = OutputFormat::Json;
-                i += 1;
-            }
-            other => {
-                if let Some(val) = other.strip_prefix("--unpkg=") {
-                    if val.is_empty() {
-                        return Err(CliError::usage("--unpkg= requires a non-empty file path"));
-                    }
-                    unpkg_path = Some(PathBuf::from(val));
-                    i += 1;
-                } else if !other.starts_with('-') && unpkg_path.is_none() {
-                    unpkg_path = Some(PathBuf::from(other));
-                    i += 1;
-                } else {
-                    return Err(CliError::usage(format!(
-                        "unknown argument `{other}` for `noble inspect-unpkg`"
-                    )));
-                }
-            }
-        }
-    }
-    let path = unpkg_path
-        .ok_or_else(|| CliError::usage("usage: noble inspect-unpkg --unpkg <PATH> [--json]"))?;
+    let (path, format) = parse_single_path_cli(
+        args,
+        "noble inspect-unpkg",
+        "--unpkg",
+        "usage: noble inspect-unpkg --unpkg <PATH> [--json]",
+        true,
+    )?;
 
     let bytes = read_regular_file_bounded(&path, NPKG_MAX_FILE_BYTES, "unpkg container")?;
     let view = verify_unpkg_structural_bytes(&bytes).map_err(map_workflow_err)?;
@@ -2173,14 +2160,15 @@ fn parse_pinned_spec_manifest_v2_strict(raw_json: &str) -> Result<ValidatedManif
         symbols,
     } = decoded;
 
-    if schema != SCHEMA_PINNED_SPEC_MANIFEST_V2 {
-        return Err(CliError::fail(
-            "E_NPKG_PINNED_SPEC_INVALID",
+    ensure_cli_ok(
+        schema == SCHEMA_PINNED_SPEC_MANIFEST_V2,
+        "E_NPKG_PINNED_SPEC_INVALID",
+        || {
             format!(
                 "unexpected pinned spec manifest schema `{schema}` (expected `{SCHEMA_PINNED_SPEC_MANIFEST_V2}`)"
-            ),
-        ));
-    }
+            )
+        },
+    )?;
     if symbols.is_empty() {
         return Err(CliError::fail(
             "E_NPKG_PINNED_SPEC_MISSING",
@@ -2270,42 +2258,13 @@ fn parse_pinned_spec_manifest_v2_strict(raw_json: &str) -> Result<ValidatedManif
 }
 
 fn cmd_verify_manifest(args: &[String]) -> Result<(), CliError> {
-    let mut manifest_path: Option<PathBuf> = None;
-    let mut format = OutputFormat::Text;
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--manifest" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--manifest requires a file path"))?;
-                manifest_path = Some(PathBuf::from(val));
-                i += 2;
-            }
-            "--json" => {
-                format = OutputFormat::Json;
-                i += 1;
-            }
-            other => {
-                if let Some(val) = other.strip_prefix("--manifest=") {
-                    if val.is_empty() {
-                        return Err(CliError::usage(
-                            "--manifest= requires a non-empty file path",
-                        ));
-                    }
-                    manifest_path = Some(PathBuf::from(val));
-                    i += 1;
-                } else {
-                    return Err(CliError::usage(format!(
-                        "unknown argument `{other}` for `noble verify-manifest`"
-                    )));
-                }
-            }
-        }
-    }
-    let path = manifest_path.ok_or_else(|| {
-        CliError::usage("usage: noble verify-manifest --manifest <PATH> [--json]")
-    })?;
+    let (path, format) = parse_single_path_cli(
+        args,
+        "noble verify-manifest",
+        "--manifest",
+        "usage: noble verify-manifest --manifest <PATH> [--json]",
+        false,
+    )?;
 
     let raw_bytes = read_regular_file_bounded(&path, MAX_MANIFEST_FILE_BYTES, "manifest")?;
     let raw_str = String::from_utf8(raw_bytes).map_err(|e| {
@@ -9804,14 +9763,15 @@ fn run_store_live_exec_core(
         )
     })?;
 
-    if live_result != reference_result {
-        return Err(CliError::fail(
-            "E_STORE_LIVE_PARITY_MISMATCH",
+    ensure_cli_ok(
+        live_result == reference_result,
+        "E_STORE_LIVE_PARITY_MISMATCH",
+        || {
             format!(
                 "live x86-64 result ({live_result}) != NobleMemSem reference result ({reference_result})"
-            ),
-        ));
-    }
+            )
+        },
+    )?;
 
     let elapsed_ms = (started.elapsed().as_micros() as f64) / 1000.0;
     Ok(StoreLiveExecOutcome {
@@ -11690,12 +11650,11 @@ fn promote_eval_stmt(
             body,
         } => {
             let cnt = read_slot(slots, *count_slot)?;
-            if cnt > MAX_PROMOTE_LOOP_ITERS {
-                return Err(CliError::fail(
-                    "E_PROMOTE_EVAL_LOOP_CAP",
-                    format!("for loop trip count {cnt} exceeds cap {MAX_PROMOTE_LOOP_ITERS}"),
-                ));
-            }
+            ensure_cli_ok(
+                cnt <= MAX_PROMOTE_LOOP_ITERS,
+                "E_PROMOTE_EVAL_LOOP_CAP",
+                || format!("for loop trip count {cnt} exceeds cap {MAX_PROMOTE_LOOP_ITERS}"),
+            )?;
             write_slot(slots, *iter_slot, 0)?;
             for i in 0..cnt {
                 match promote_eval_stmt(body, slots, regions, callees, depth)? {
@@ -11840,26 +11799,21 @@ fn run_blake3_streaming_differential_suite(
             callees,
             0,
         )?;
-        if orig_rc != prom_rc {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!(
-                    "{label} op={op} arg={arg}: return mismatch (original={orig_rc}, promoted={prom_rc})"
-                ),
-            ));
-        }
-        if orig_regions[0].bytes[..cmp_ctx_len] != prom_regions[0].bytes[..cmp_ctx_len] {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!("{label} op={op} arg={arg}: ctx state buffer [0..{cmp_ctx_len}) diverged"),
-            ));
-        }
-        if orig_regions[1].bytes[..io_len] != prom_regions[1].bytes[..io_len] {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!("{label} op={op} arg={arg}: io buffer [0..{io_len}) diverged"),
-            ));
-        }
+        ensure_promote_eq(&orig_rc, &prom_rc, || {
+            format!(
+                "{label} op={op} arg={arg}: return mismatch (original={orig_rc}, promoted={prom_rc})"
+            )
+        })?;
+        ensure_promote_eq(
+            &orig_regions[0].bytes[..cmp_ctx_len],
+            &prom_regions[0].bytes[..cmp_ctx_len],
+            || format!("{label} op={op} arg={arg}: ctx state buffer [0..{cmp_ctx_len}) diverged"),
+        )?;
+        ensure_promote_eq(
+            &orig_regions[1].bytes[..io_len],
+            &prom_regions[1].bytes[..io_len],
+            || format!("{label} op={op} arg={arg}: io buffer [0..{io_len}) diverged"),
+        )?;
         Ok(prom_rc)
     };
 
@@ -11879,12 +11833,9 @@ fn run_blake3_streaming_differential_suite(
 
         let label = format!("blake3_kat_len_{len}");
         let init_rc = assert_step_parity(&label, OP_INIT, 0, &mut orig_regions, &mut prom_regions)?;
-        if init_rc != 0 {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!("{label}: OP_INIT expected 0, got {init_rc}"),
-            ));
-        }
+        ensure_promote_eq(&init_rc, &0, || {
+            format!("{label}: OP_INIT expected 0, got {init_rc}")
+        })?;
 
         orig_regions[1].bytes[..len].copy_from_slice(&msg);
         prom_regions[1].bytes[..len].copy_from_slice(&msg);
@@ -11896,21 +11847,15 @@ fn run_blake3_streaming_differential_suite(
             &mut orig_regions,
             &mut prom_regions,
         )?;
-        if upd_rc != len_u64 {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!("{label}: OP_UPDATE expected {len_u64}, got {upd_rc}"),
-            ));
-        }
+        ensure_promote_eq(&upd_rc, &len_u64, || {
+            format!("{label}: OP_UPDATE expected {len_u64}, got {upd_rc}")
+        })?;
 
         let fin_rc =
             assert_step_parity(&label, OP_FINALIZE, 0, &mut orig_regions, &mut prom_regions)?;
-        if fin_rc != 64 {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!("{label}: OP_FINALIZE expected 64, got {fin_rc}"),
-            ));
-        }
+        ensure_promote_eq(&fin_rc, &64, || {
+            format!("{label}: OP_FINALIZE expected 64, got {fin_rc}")
+        })?;
 
         let mut got_xof = [0u8; 256];
         got_xof[..64].copy_from_slice(&prom_regions[1].bytes[..64]);
@@ -11922,12 +11867,9 @@ fn run_blake3_streaming_differential_suite(
                 &mut orig_regions,
                 &mut prom_regions,
             )?;
-            if xof_rc != 64 {
-                return Err(CliError::fail(
-                    "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                    format!("{label}: OP_XOF_BLOCK({blk_ctr}) expected 64, got {xof_rc}"),
-                ));
-            }
+            ensure_promote_eq(&xof_rc, &64, || {
+                format!("{label}: OP_XOF_BLOCK({blk_ctr}) expected 64, got {xof_rc}")
+            })?;
             let off = usize::try_from(blk_ctr).unwrap_or(0) * 64;
             got_xof[off..off + 64].copy_from_slice(&prom_regions[1].bytes[..64]);
         }
@@ -11936,12 +11878,9 @@ fn run_blake3_streaming_differential_suite(
         let mut ref_hasher = blake3::Hasher::new();
         ref_hasher.update(&msg);
         ref_hasher.finalize_xof().fill(&mut expected_xof);
-        if got_xof != expected_xof {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!("{label}: 256-byte XOF diverged from reference rust blake3::Hasher"),
-            ));
-        }
+        ensure_promote_eq(&got_xof, &expected_xof, || {
+            format!("{label}: 256-byte XOF diverged from reference rust blake3::Hasher")
+        })?;
         vectors_checked = vectors_checked.saturating_add(1);
     }
 
@@ -12087,22 +12026,16 @@ fn run_generic_store_differential_suite(
 
         let orig_rc = promote_eval_prog(original, args, &mut orig_regions, &empty_callees, 0)?;
         let prom_rc = promote_eval_prog(promoted, args, &mut prom_regions, callees, 0)?;
-        if orig_rc != prom_rc {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!(
-                    "generic vector {vec_idx}: return mismatch (original={orig_rc}, promoted={prom_rc})"
-                ),
-            ));
-        }
+        ensure_promote_eq(&orig_rc, &prom_rc, || {
+            format!(
+                "generic vector {vec_idx}: return mismatch (original={orig_rc}, promoted={prom_rc})"
+            )
+        })?;
         for (idx, (oreg, preg)) in orig_regions.iter().zip(prom_regions.iter()).enumerate() {
             let cmp_len = oreg.bytes.len().min(preg.bytes.len());
-            if oreg.bytes[..cmp_len] != preg.bytes[..cmp_len] {
-                return Err(CliError::fail(
-                    "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                    format!("generic vector {vec_idx}: buffer region {idx} diverged"),
-                ));
-            }
+            ensure_promote_eq(&oreg.bytes[..cmp_len], &preg.bytes[..cmp_len], || {
+                format!("generic vector {vec_idx}: buffer region {idx} diverged")
+            })?;
         }
         vectors_checked = vectors_checked.saturating_add(1);
     }
@@ -14324,14 +14257,9 @@ fn run_sql_btree_differential_suite(
             &mut prom_s1,
         )?;
         let got_val = get_le64(&prom_s1[1].bytes, 8);
-        if got_val != expected_val {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!(
-                    "sql_lookup_diverse({rowid}): val mismatch (got={got_val}, expected={expected_val})"
-                ),
-            ));
-        }
+        ensure_promote_eq(&got_val, &expected_val, || {
+            format!("sql_lookup_diverse({rowid}): val mismatch (got={got_val}, expected={expected_val})")
+        })?;
     }
     run_step(
         "sql_lookup_absent",
@@ -14525,14 +14453,15 @@ fn run_sql_btree_differential_suite(
         )?;
     }
     let interior_cell_cnt = get_be16(&prom_mp[0].bytes, 4099);
-    if interior_cell_cnt < 2 {
-        return Err(CliError::fail(
-            "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+    ensure_cli_ok(
+        interior_cell_cnt >= 2,
+        "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+        || {
             format!(
                 "sql_mp_split_case2: expected >= 2 interior separator cells, got {interior_cell_cnt}"
-            ),
-        ));
-    }
+            )
+        },
+    )?;
     vectors_checked = vectors_checked.saturating_add(1);
 
     // Multi-page validate (Sites 17, 18, 19, 20), point lookups across leaves, and range agg (Sites 15, 16).
@@ -15404,14 +15333,15 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
     // 3. Verify strictly positive real non-whitespace byte savings.
     let (original_lines, original_non_ws_bytes) = count_nssa_lines_and_non_ws_bytes(&original_src);
     let (promoted_lines, promoted_non_ws_bytes) = count_nssa_lines_and_non_ws_bytes(&promoted_src);
-    if promoted_non_ws_bytes >= original_non_ws_bytes {
-        return Err(CliError::fail(
-            "E_PROMOTE_NO_SUBTRACTIVE_GAIN",
+    ensure_cli_ok(
+        promoted_non_ws_bytes < original_non_ws_bytes,
+        "E_PROMOTE_NO_SUBTRACTIVE_GAIN",
+        || {
             format!(
                 "promoted non-ws bytes ({promoted_non_ws_bytes}) must be strictly smaller than original ({original_non_ws_bytes})"
-            ),
-        ));
-    }
+            )
+        },
+    )?;
     let saved_non_ws_bytes = original_non_ws_bytes.saturating_sub(promoted_non_ws_bytes);
     let saved_lines = original_lines.saturating_sub(promoted_lines);
 
