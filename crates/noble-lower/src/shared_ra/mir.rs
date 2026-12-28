@@ -351,11 +351,7 @@ impl MirInst {
                 base,
                 idx,
                 val,
-            } => {
-                out.push(*base);
-                out.push(*idx);
-                out.push(*val);
-            }
+            } => out.extend([*base, *idx, *val]),
             Self::BoundsCheck {
                 value,
                 limit,

@@ -36,13 +36,13 @@ use noble_ssa::nssa_call_ir::{Blake3Hex, CallError, CalleeRegistry, LoadWidth, S
 use noble_ssa::nssa_store_world_ir::{
     parse_store_world_ssa, parse_store_world_ssa_with_sw_store, MemRegionClass, StoreWidth,
     StoreWorldCalleeStore, StoreWorldSsaProgram, StoreWorldStmt, SwLinkCalleeInput,
-    SwLinkInputTable, UnifiedStoreWorldCallee, MAX_STORE_WORLD_SSA_BYTES,
-    MAX_SW_STATIC_STACK_BYTES,
+    SwLinkInputTable, UnifiedStoreWorldCallee, MAX_SW_STATIC_STACK_BYTES,
 };
 use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 
 use crate::nssa_call_emit::{package_linked_pic_elf64_so, ExportedTextSymbol};
 use crate::store_world_emit::{
+    align_up_16, check_store_world_ssa_len_and_deps, ensure_sw as ensure_regalloc,
     parse_store_world_link_program, CompiledStoreWorldArtifact, SwLinkParamLimit,
 };
 use crate::store_world_locations::{
@@ -1228,26 +1228,44 @@ fn collect_top_level_consts(
     seen_read: &mut [bool],
     consts: &mut [Option<u64>],
 ) {
-    match stmt {
-        StoreWorldStmt::Pair(a, b) => {
-            collect_top_level_consts(a, analysis, min_non_arg_slot, seen_read, consts);
-            collect_top_level_consts(b, analysis, min_non_arg_slot, seen_read, consts);
-        }
-        StoreWorldStmt::SetConst { dst, imm } => {
-            let s = *dst;
-            if s >= min_non_arg_slot
-                && s < consts.len()
-                && analysis.writes[s] == 1
-                && !analysis.written_in_cf[s]
-                && !seen_read[s]
-            {
-                consts[s] = Some(*imm);
+    let mut seq = Vec::new();
+    flatten_pairs(stmt, &mut seq);
+    for s_stmt in seq {
+        match s_stmt {
+            StoreWorldStmt::SetConst { dst, imm } => {
+                let s = *dst;
+                if s >= min_non_arg_slot
+                    && s < consts.len()
+                    && analysis.writes[s] == 1
+                    && !analysis.written_in_cf[s]
+                    && !seen_read[s]
+                {
+                    consts[s] = Some(*imm);
+                }
+            }
+            other => {
+                mark_reads_in_stmt(other, seen_read);
             }
         }
-        other => {
-            mark_reads_in_stmt(other, seen_read);
-        }
     }
+}
+
+fn can_fuse_cmp_slot(
+    op: ScalarBinOp,
+    dst: usize,
+    cond_slot: usize,
+    min_non_arg_slot: usize,
+    ret_slot: usize,
+    fused_len: usize,
+    analysis: &SlotAnalysis,
+) -> bool {
+    is_cmp_op(op)
+        && dst == cond_slot
+        && dst >= min_non_arg_slot
+        && dst != ret_slot
+        && dst < fused_len
+        && analysis.writes[dst] == 1
+        && analysis.reads[dst] == 1
 }
 
 fn collect_fused_conds(
@@ -1262,45 +1280,34 @@ fn collect_fused_conds(
     let mut i = 0usize;
     while i < seq.len() {
         if i + 1 < seq.len() {
-            if let (
-                StoreWorldStmt::BinOp { op, dst, .. },
-                StoreWorldStmt::IfNz {
-                    cond,
-                    then_body,
-                    else_body,
-                },
-            ) = (seq[i], seq[i + 1])
-            {
-                if is_cmp_op(*op)
-                    && *dst == *cond
-                    && *dst >= min_non_arg_slot
-                    && *dst != ret_slot
-                    && *dst < fused.len()
-                    && analysis.writes[*dst] == 1
-                    && analysis.reads[*dst] == 1
-                {
-                    fused[*dst] = true;
-                    collect_fused_conds(then_body, analysis, min_non_arg_slot, ret_slot, fused);
-                    collect_fused_conds(else_body, analysis, min_non_arg_slot, ret_slot, fused);
-                    i += 2;
-                    continue;
-                }
-            } else if let (
-                StoreWorldStmt::BinOp { op, dst, .. },
-                StoreWorldStmt::BreakIf { cond_slot },
-            ) = (seq[i], seq[i + 1])
-            {
-                if is_cmp_op(*op)
-                    && *dst == *cond_slot
-                    && *dst >= min_non_arg_slot
-                    && *dst != ret_slot
-                    && *dst < fused.len()
-                    && analysis.writes[*dst] == 1
-                    && analysis.reads[*dst] == 1
-                {
-                    fused[*dst] = true;
-                    i += 2;
-                    continue;
+            if let StoreWorldStmt::BinOp { op, dst, .. } = seq[i] {
+                let target = match seq[i + 1] {
+                    StoreWorldStmt::IfNz {
+                        cond,
+                        then_body,
+                        else_body,
+                    } => Some((*cond, Some((then_body.as_ref(), else_body.as_ref())))),
+                    StoreWorldStmt::BreakIf { cond_slot } => Some((*cond_slot, None)),
+                    _ => None,
+                };
+                if let Some((cond_slot, bodies)) = target {
+                    if can_fuse_cmp_slot(
+                        *op,
+                        *dst,
+                        cond_slot,
+                        min_non_arg_slot,
+                        ret_slot,
+                        fused.len(),
+                        analysis,
+                    ) {
+                        fused[*dst] = true;
+                        if let Some((tb, eb)) = bodies {
+                            collect_fused_conds(tb, analysis, min_non_arg_slot, ret_slot, fused);
+                            collect_fused_conds(eb, analysis, min_non_arg_slot, ret_slot, fused);
+                        }
+                        i += 2;
+                        continue;
+                    }
                 }
             }
         }
@@ -1358,10 +1365,6 @@ impl SlotLoc {
             SlotLoc::Dead => SlotLocation::Dead,
         }
     }
-}
-
-fn align_up_16(v: usize) -> usize {
-    (v + 15) & !15
 }
 
 fn slot_loc_to_entry(slot: usize, loc: SlotLoc) -> RegallocSlotEntry {
@@ -2027,18 +2030,6 @@ fn slots_conflict_for_location(
     false
 }
 
-fn ensure_regalloc(
-    cond: bool,
-    code: &'static str,
-    msg: impl FnOnce() -> String,
-) -> Result<(), CallError> {
-    if cond {
-        Ok(())
-    } else {
-        Err(CallError::new(code, msg()))
-    }
-}
-
 fn plan_allocation_inner(
     prog: &RegallocProgRef<'_>,
     call_liveness: Option<&CallLivenessReport>,
@@ -2369,7 +2360,7 @@ fn emit_add_rsp(asm: &mut AsmProgram, bytes: usize) -> Result<(), CallError> {
 }
 
 /// `mov dst, src` (64-bit; emits 0 instructions if `dst == src`).
-fn emit_mov_rr(asm: &mut AsmProgram, dst: Gpr, src: Gpr) {
+pub(crate) fn emit_mov_rr(asm: &mut AsmProgram, dst: Gpr, src: Gpr) {
     if dst == src {
         return;
     }
@@ -2377,7 +2368,7 @@ fn emit_mov_rr(asm: &mut AsmProgram, dst: Gpr, src: Gpr) {
 }
 
 /// Compact 64-bit immediate materialization into `dst`.
-fn emit_mov_imm(asm: &mut AsmProgram, dst: Gpr, imm: u64) {
+pub(crate) fn emit_mov_imm(asm: &mut AsmProgram, dst: Gpr, imm: u64) {
     if imm == 0 {
         asm.push(RegAllocInst::XorSelf32 { dst });
     } else if let Ok(imm32) = u32::try_from(imm) {
@@ -2565,6 +2556,13 @@ fn emit_add_rsp_canonical(asm: &mut AsmProgram, bytes: usize) -> Result<(), Call
     emit_adjust_rsp_canonical(asm, AluOp::Add, bytes)
 }
 
+fn canonical_slot_loc_err(action: &str, loc: SlotLoc) -> CallError {
+    CallError::new(
+        "E_REGALLOC_CANONICAL_SLOT_LOC",
+        format!("CanonicalLinkedPcc cannot {action} {loc:?}"),
+    )
+}
+
 fn emit_load_loc_canonical(asm: &mut AsmProgram, dst: Gpr, loc: SlotLoc) -> Result<(), CallError> {
     match loc {
         SlotLoc::Reg(r) => {
@@ -2576,10 +2574,9 @@ fn emit_load_loc_canonical(asm: &mut AsmProgram, dst: Gpr, loc: SlotLoc) -> Resu
             emit_mov_imm_canonical(asm, dst, imm);
             Ok(())
         }
-        SlotLoc::Dead | SlotLoc::FusedCond => Err(CallError::new(
-            "E_REGALLOC_CANONICAL_SLOT_LOC",
-            format!("CanonicalLinkedPcc cannot load non-canonical location {loc:?}"),
-        )),
+        SlotLoc::Dead | SlotLoc::FusedCond => {
+            Err(canonical_slot_loc_err("load non-canonical location", loc))
+        }
     }
 }
 
@@ -2590,9 +2587,9 @@ fn emit_store_loc_canonical(asm: &mut AsmProgram, src: Gpr, loc: SlotLoc) -> Res
             Ok(())
         }
         SlotLoc::Stack(off) => emit_store_stack_canonical(asm, off, src),
-        SlotLoc::Const(_) | SlotLoc::Dead | SlotLoc::FusedCond => Err(CallError::new(
-            "E_REGALLOC_CANONICAL_SLOT_LOC",
-            format!("CanonicalLinkedPcc cannot store to non-writable location {loc:?}"),
+        SlotLoc::Const(_) | SlotLoc::Dead | SlotLoc::FusedCond => Err(canonical_slot_loc_err(
+            "store to non-writable location",
+            loc,
         )),
     }
 }
@@ -2700,13 +2697,17 @@ fn emit_load_mem_core_canonical(asm: &mut AsmProgram, width: LoadWidth) {
     }
 }
 
-fn emit_bswap_load_canonical(asm: &mut AsmProgram, width: LoadWidth) {
+fn emit_bswap_mem_width(asm: &mut AsmProgram, width: MemWidth, reg: Gpr) {
     match width {
-        LoadWidth::U8 => {}
-        LoadWidth::U16 => asm.push(RegAllocInst::Bswap16Reg(Gpr::Rax)),
-        LoadWidth::U32 => asm.push(RegAllocInst::Bswap32Reg(Gpr::Rax)),
-        LoadWidth::U64 => asm.push(RegAllocInst::Bswap64Reg(Gpr::Rax)),
+        MemWidth::U8 => {}
+        MemWidth::U16 => asm.push(RegAllocInst::Bswap16Reg(reg)),
+        MemWidth::U32 => asm.push(RegAllocInst::Bswap32Reg(reg)),
+        MemWidth::U64 => asm.push(RegAllocInst::Bswap64Reg(reg)),
     }
+}
+
+fn emit_bswap_load_canonical(asm: &mut AsmProgram, width: LoadWidth) {
+    emit_bswap_mem_width(asm, load_width_to_mem(width), Gpr::Rax);
 }
 
 /// Canonical indexed RAM store of `rdx` to `[rax + rcx]` (explicit `0x40` REX on sub-64-bit
@@ -2742,12 +2743,7 @@ fn emit_store_mem_core_canonical(asm: &mut AsmProgram, width: StoreWidth) {
 /// Canonical big-endian byte swap on `rdx` prior to `storeMemCoreInst`
 /// (matching `X86_64RegAllocLinkedSem.bswapStoreInsts sw .rdx` bit-for-bit).
 fn emit_bswap_store_canonical(asm: &mut AsmProgram, width: StoreWidth) {
-    match width {
-        StoreWidth::U8 => {}
-        StoreWidth::U16 => asm.push(RegAllocInst::Bswap16Reg(Gpr::Rdx)),
-        StoreWidth::U32 => asm.push(RegAllocInst::Bswap32Reg(Gpr::Rdx)),
-        StoreWidth::U64 => asm.push(RegAllocInst::Bswap64Reg(Gpr::Rdx)),
-    }
+    emit_bswap_mem_width(asm, store_width_to_mem(width), Gpr::Rdx);
 }
 
 /// ALU register-to-register (`op dst, src`).
@@ -2810,6 +2806,15 @@ fn emit_inc_r(asm: &mut AsmProgram, reg: Gpr) {
     asm.push(RegAllocInst::IncReg(reg));
 }
 
+/// `cmp qword ptr [rbp - disp], imm32_sext` (`imm8` compact form when in `i8`).
+pub(crate) fn emit_cmp_spill_disp_imm(asm: &mut AsmProgram, disp: SpillDisp, imm: i32) {
+    if let Ok(imm8) = i8::try_from(imm) {
+        asm.push(RegAllocInst::CmpSpillImm8 { disp, imm8 });
+    } else {
+        asm.push(RegAllocInst::CmpSpillImm32 { disp, imm32: imm });
+    }
+}
+
 /// `cmp qword ptr [rbp - off], imm32_sext` (`imm8` compact form when in `i8`).
 fn emit_cmp_stack_imm(asm: &mut AsmProgram, off: u32, imm: i32) -> Result<(), CallError> {
     if off == 0 {
@@ -2819,11 +2824,7 @@ fn emit_cmp_stack_imm(asm: &mut AsmProgram, off: u32, imm: i32) -> Result<(), Ca
         ));
     }
     let disp = SpillDisp::from_offset(off).map_err(map_encode_error)?;
-    if let Ok(imm8) = i8::try_from(imm) {
-        asm.push(RegAllocInst::CmpSpillImm8 { disp, imm8 });
-    } else {
-        asm.push(RegAllocInst::CmpSpillImm32 { disp, imm32: imm });
-    }
+    emit_cmp_spill_disp_imm(asm, disp, imm);
     Ok(())
 }
 
@@ -2835,21 +2836,11 @@ fn emit_setcc_to_reg(asm: &mut AsmProgram, cc: CondCode, dst: Gpr) {
 
 /// In-place big-endian byte swap on `reg` for `width`.
 fn emit_bswap_load(asm: &mut AsmProgram, width: LoadWidth, reg: Gpr) {
-    match width {
-        LoadWidth::U8 => {}
-        LoadWidth::U16 => asm.push(RegAllocInst::Bswap16Reg(reg)),
-        LoadWidth::U32 => asm.push(RegAllocInst::Bswap32Reg(reg)),
-        LoadWidth::U64 => asm.push(RegAllocInst::Bswap64Reg(reg)),
-    }
+    emit_bswap_mem_width(asm, load_width_to_mem(width), reg);
 }
 
 fn emit_bswap_store_rax(asm: &mut AsmProgram, width: StoreWidth) {
-    match width {
-        StoreWidth::U8 => {}
-        StoreWidth::U16 => asm.push(RegAllocInst::Bswap16Reg(Gpr::Rax)),
-        StoreWidth::U32 => asm.push(RegAllocInst::Bswap32Reg(Gpr::Rax)),
-        StoreWidth::U64 => asm.push(RegAllocInst::Bswap64Reg(Gpr::Rax)),
-    }
+    emit_bswap_mem_width(asm, store_width_to_mem(width), Gpr::Rax);
 }
 
 fn load_width_to_mem(width: LoadWidth) -> MemWidth {
@@ -2870,6 +2861,15 @@ fn store_width_to_mem(width: StoreWidth) -> MemWidth {
     }
 }
 
+fn mem_sub_width(width: MemWidth) -> Option<SubWidth> {
+    match width {
+        MemWidth::U8 => Some(SubWidth::U8),
+        MemWidth::U16 => Some(SubWidth::U16),
+        MemWidth::U32 => Some(SubWidth::U32),
+        MemWidth::U64 => None,
+    }
+}
+
 /// Emit indexed RAM load `mov/movzx dst, [base + idx]` for any `MemWidth`.
 pub(crate) fn emit_mem_load_indexed(
     asm: &mut AsmProgram,
@@ -2878,13 +2878,7 @@ pub(crate) fn emit_mem_load_indexed(
     base: Gpr,
     idx: Gpr,
 ) {
-    let sub = match width {
-        MemWidth::U8 => Some(SubWidth::U8),
-        MemWidth::U16 => Some(SubWidth::U16),
-        MemWidth::U32 => Some(SubWidth::U32),
-        MemWidth::U64 => None,
-    };
-    if let Some(sub_width) = sub {
+    if let Some(sub_width) = mem_sub_width(width) {
         asm.push(RegAllocInst::LoadMemIdxSubCompact {
             width: sub_width,
             dst,
@@ -2904,13 +2898,7 @@ pub(crate) fn emit_mem_store_indexed(
     base: Gpr,
     idx: Gpr,
 ) {
-    let sub = match width {
-        MemWidth::U8 => Some(SubWidth::U8),
-        MemWidth::U16 => Some(SubWidth::U16),
-        MemWidth::U32 => Some(SubWidth::U32),
-        MemWidth::U64 => None,
-    };
-    if let Some(sub_width) = sub {
+    if let Some(sub_width) = mem_sub_width(width) {
         asm.push(RegAllocInst::StoreMemIdxSubCompact {
             width: sub_width,
             base,
@@ -3035,6 +3023,22 @@ struct RegallocEmitter<'a> {
     next_loop: usize,
     /// Loop head/exit label pairs emitted by `emit_stmt`, resolved for the location report.
     loop_labels: Vec<PendingLoopLabels>,
+}
+
+fn is_non_materialized_dst(loc: SlotLoc) -> bool {
+    matches!(loc, SlotLoc::Dead | SlotLoc::Const(_) | SlotLoc::FusedCond)
+}
+
+fn emit_alu_ri_if_effectful(
+    asm: &mut AsmProgram,
+    op: ScalarBinOp,
+    alu_op: AluOp,
+    dst: Gpr,
+    imm: i32,
+) {
+    if imm != 0 || op == ScalarBinOp::Band {
+        emit_alu_ri(asm, alu_op, dst, imm);
+    }
 }
 
 impl<'a> RegallocEmitter<'a> {
@@ -3196,10 +3200,7 @@ impl<'a> RegallocEmitter<'a> {
         rhs: usize,
     ) -> Result<(), CallError> {
         let dst_loc = self.loc(dst)?;
-        if matches!(
-            dst_loc,
-            SlotLoc::Dead | SlotLoc::Const(_) | SlotLoc::FusedCond
-        ) {
+        if is_non_materialized_dst(dst_loc) {
             return Ok(());
         }
 
@@ -3223,9 +3224,7 @@ impl<'a> RegallocEmitter<'a> {
             };
             if let Some((src_slot, imm)) = imm_pair {
                 self.load_slot_into(src_slot, dr)?;
-                if imm != 0 || op == ScalarBinOp::Band {
-                    emit_alu_ri(&mut self.asm, alu_op, dr, imm);
-                }
+                emit_alu_ri_if_effectful(&mut self.asm, op, alu_op, dr, imm);
                 return Ok(());
             }
             if let SlotLoc::Reg(rr) = rhs_loc {
@@ -3250,9 +3249,7 @@ impl<'a> RegallocEmitter<'a> {
         match rhs_loc {
             SlotLoc::Const(c) if fits_i32(c).is_some() => {
                 let imm = fits_i32(c).unwrap_or(0);
-                if imm != 0 || op == ScalarBinOp::Band {
-                    emit_alu_ri(&mut self.asm, alu_op, Gpr::Rax, imm);
-                }
+                emit_alu_ri_if_effectful(&mut self.asm, op, alu_op, Gpr::Rax, imm);
             }
             _ => {
                 let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
@@ -3270,10 +3267,7 @@ impl<'a> RegallocEmitter<'a> {
         rhs: usize,
     ) -> Result<(), CallError> {
         let dst_loc = self.loc(dst)?;
-        if matches!(
-            dst_loc,
-            SlotLoc::Dead | SlotLoc::Const(_) | SlotLoc::FusedCond
-        ) {
+        if is_non_materialized_dst(dst_loc) {
             return Ok(());
         }
 
@@ -3576,6 +3570,20 @@ impl<'a> RegallocEmitter<'a> {
         ))
     }
 
+    fn emit_canonical_ram_addr(
+        &mut self,
+        rc: MemRegionClass,
+        kind: &str,
+        base: usize,
+        idx: usize,
+    ) -> Result<(), CallError> {
+        require_canonical_ram(rc, kind)?;
+        let loc_b = self.loc(base)?;
+        let loc_i = self.loc(idx)?;
+        emit_load_loc_canonical(&mut self.asm, Gpr::Rax, loc_b)?;
+        emit_load_loc_canonical(&mut self.asm, Gpr::Rcx, loc_i)
+    }
+
     fn emit_canonical_load(
         &mut self,
         rc: MemRegionClass,
@@ -3585,12 +3593,8 @@ impl<'a> RegallocEmitter<'a> {
         idx: usize,
         big_endian: bool,
     ) -> Result<(), CallError> {
-        require_canonical_ram(rc, "loads")?;
-        let loc_b = self.loc(base)?;
-        let loc_i = self.loc(idx)?;
+        self.emit_canonical_ram_addr(rc, "loads", base, idx)?;
         let loc_d = self.loc(dst)?;
-        emit_load_loc_canonical(&mut self.asm, Gpr::Rax, loc_b)?;
-        emit_load_loc_canonical(&mut self.asm, Gpr::Rcx, loc_i)?;
         emit_load_mem_core_canonical(&mut self.asm, width);
         if big_endian {
             emit_bswap_load_canonical(&mut self.asm, width);
@@ -3607,12 +3611,8 @@ impl<'a> RegallocEmitter<'a> {
         val: usize,
         big_endian: bool,
     ) -> Result<(), CallError> {
-        require_canonical_ram(rc, "stores")?;
-        let loc_b = self.loc(base)?;
-        let loc_i = self.loc(idx)?;
+        self.emit_canonical_ram_addr(rc, "stores", base, idx)?;
         let loc_v = self.loc(val)?;
-        emit_load_loc_canonical(&mut self.asm, Gpr::Rax, loc_b)?;
-        emit_load_loc_canonical(&mut self.asm, Gpr::Rcx, loc_i)?;
         emit_load_loc_canonical(&mut self.asm, Gpr::Rdx, loc_v)?;
         if big_endian {
             emit_bswap_store_canonical(&mut self.asm, width);
@@ -4536,23 +4536,19 @@ fn max_child_call_stack_checked(
         }
         StoreWorldStmt::IfNz {
             cond: _,
-            then_body,
-            else_body,
-        } => {
-            let t = max_child_call_stack_checked(then_body, callees)?;
-            let e = max_child_call_stack_checked(else_body, callees)?;
-            Ok(t.max(e))
+            then_body: a,
+            else_body: b,
+        }
+        | StoreWorldStmt::Pair(a, b) => {
+            let ma = max_child_call_stack_checked(a, callees)?;
+            let mb = max_child_call_stack_checked(b, callees)?;
+            Ok(ma.max(mb))
         }
         StoreWorldStmt::ForLoop {
             count_slot: _,
             iter_slot: _,
             body,
         } => max_child_call_stack_checked(body, callees),
-        StoreWorldStmt::Pair(a, b) => {
-            let ma = max_child_call_stack_checked(a, callees)?;
-            let mb = max_child_call_stack_checked(b, callees)?;
-            Ok(ma.max(mb))
-        }
     }
 }
 
@@ -5497,17 +5493,7 @@ pub fn compile_store_world_regalloc_ssa_with_link_table(
     default_sw_abi: RegallocCalleeAbiKind,
     emit_mode: RegallocEmitMode,
 ) -> Result<RegallocLinkedArtifact, CallError> {
-    if ssa_src.len() > MAX_STORE_WORLD_SSA_BYTES {
-        return Err(CallError::new(
-            "E_SW_PARSE",
-            format!(
-                "StoreWorld .nssa source size {} exceeds limit {}",
-                ssa_src.len(),
-                MAX_STORE_WORLD_SSA_BYTES
-            ),
-        ));
-    }
-    link_table.verify_recursive_dependencies()?;
+    check_store_world_ssa_len_and_deps(ssa_src, link_table)?;
     let reg = CalleeRegistry::with_builtin_proved_kernels();
     let parsed = parse_store_world_link_program(ssa_src, &reg, link_table, SwLinkParamLimit::Max6)?;
 

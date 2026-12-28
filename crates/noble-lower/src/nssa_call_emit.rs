@@ -21,10 +21,11 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::store_world_emit::align_up_16;
 use crate::x86_typed::{
-    assemble_linked_text, AluOp, BranchRelaxPolicy, CallSiteId, CondCode, DispKind, Gpr, MemWidth,
-    RegAllocInst, RexWSubWidth, ShiftOp, StoreWorldTypedInst, SubWidth, TypedAsmProgram,
-    X86EncodeError,
+    assemble_linked_text, AluOp, BranchRelaxPolicy, CallSiteId, CondCode, DispKind, EncodedProgram,
+    Gpr, MemWidth, RegAllocInst, RexWSubWidth, ShiftOp, StoreWorldTypedInst, SubWidth,
+    TypedAsmProgram, X86EncodeError,
 };
 use noble_ssa::nssa_call_ir::{
     CallError, LinkedCallWitness, LinkedCalleeWitness, LoadWidth, ParsedScalarCallFn,
@@ -109,10 +110,6 @@ pub struct ExportedTextSymbol {
     pub size: usize,
 }
 
-fn align_up_16(v: usize) -> usize {
-    (v + 15) & !15
-}
-
 pub(crate) fn ensure_or<E>(cond: bool, err: impl FnOnce() -> E) -> Result<(), E> {
     if cond {
         Ok(())
@@ -121,7 +118,7 @@ pub(crate) fn ensure_or<E>(cond: bool, err: impl FnOnce() -> E) -> Result<(), E>
     }
 }
 
-fn ensure_call(
+pub(crate) fn ensure_call(
     cond: bool,
     code: &'static str,
     msg: impl FnOnce() -> String,
@@ -129,23 +126,35 @@ fn ensure_call(
     ensure_or(cond, || CallError::new(code, msg()))
 }
 
-fn slot_disp32_i32(slot: usize) -> Result<i32, CallError> {
-    let off = slot.checked_mul(8).ok_or_else(|| {
-        CallError::new(
-            "E_CALL_EMIT",
-            format!("slot offset overflow for slot {slot}"),
-        )
-    })?;
+pub(crate) fn slot_disp32_i32_with_code(
+    slot: usize,
+    err_code: &'static str,
+) -> Result<i32, CallError> {
+    let off = slot
+        .checked_mul(8)
+        .ok_or_else(|| CallError::new(err_code, format!("slot offset overflow for slot {slot}")))?;
     i32::try_from(off)
-        .map_err(|_| CallError::new("E_CALL_EMIT", format!("slot offset {off} exceeds i32")))
+        .map_err(|_| CallError::new(err_code, format!("slot offset {off} exceeds i32")))
+}
+
+fn slot_disp32_i32(slot: usize) -> Result<i32, CallError> {
+    slot_disp32_i32_with_code(slot, "E_CALL_EMIT")
+}
+
+pub(crate) fn map_typed_encode_err(
+    err: X86EncodeError,
+    range_code: &'static str,
+    emit_code: &'static str,
+) -> CallError {
+    let code = match err {
+        X86EncodeError::BranchOutOfRange { .. } => range_code,
+        _ => emit_code,
+    };
+    CallError::new(code, format!("x86_typed encode error: {err}"))
 }
 
 fn map_encode_err(err: X86EncodeError) -> CallError {
-    let code = match err {
-        X86EncodeError::BranchOutOfRange { .. } => "E_CALL_REL32_RANGE",
-        _ => "E_CALL_EMIT",
-    };
-    CallError::new(code, format!("x86_typed encode error: {err}"))
+    map_typed_encode_err(err, "E_CALL_REL32_RANGE", "E_CALL_EMIT")
 }
 
 // ============================================================================
@@ -154,11 +163,30 @@ fn map_encode_err(err: X86EncodeError) -> CallError {
 
 type CallAsmProgram = TypedAsmProgram<StoreWorldTypedInst>;
 
-struct PendingCallSite {
-    site_id: CallSiteId,
-    callee_idx: usize,
-    callee_hash: String,
-    target_offset: usize,
+pub(crate) struct PendingCallSite {
+    pub(crate) site_id: CallSiteId,
+    pub(crate) callee_idx: usize,
+    pub(crate) callee_hash: String,
+    pub(crate) target_offset: usize,
+}
+
+pub(crate) fn collect_call_site_patches(
+    encoded: &EncodedProgram,
+    pending_calls: Vec<PendingCallSite>,
+    map_err: impl Fn(X86EncodeError) -> CallError,
+) -> Result<Vec<CallSitePatch>, CallError> {
+    let mut call_sites = Vec::with_capacity(pending_calls.len());
+    for pending in pending_calls {
+        let (call_site_pc, disp32) = encoded.call_site(pending.site_id).map_err(&map_err)?;
+        call_sites.push(CallSitePatch {
+            call_site_pc,
+            callee_idx: pending.callee_idx,
+            callee_hash: pending.callee_hash,
+            target_offset: pending.target_offset,
+            disp32,
+        });
+    }
+    Ok(call_sites)
 }
 
 #[derive(Clone, Copy)]
@@ -238,7 +266,7 @@ pub fn stmt_encoded_len(stmt: &ScalarCallStmt) -> usize {
     }
 }
 
-fn emit_cmp_setcc(asm: &mut CallAsmProgram, cc: CondCode) {
+pub(crate) fn emit_cmp_setcc(asm: &mut CallAsmProgram, cc: CondCode) {
     asm.push(StoreWorldTypedInst::Base(RegAllocInst::CmpRR {
         lhs: Gpr::Rax,
         rhs: Gpr::Rcx,
@@ -583,17 +611,7 @@ pub fn compile_and_link_scalar_call(
     let encoded = asm
         .encode_with_layout(&layout, &call_targets)
         .map_err(map_encode_err)?;
-    let mut call_sites = Vec::with_capacity(pending_calls.len());
-    for pending in pending_calls {
-        let (call_site_pc, disp32) = encoded.call_site(pending.site_id).map_err(map_encode_err)?;
-        call_sites.push(CallSitePatch {
-            call_site_pc,
-            callee_idx: pending.callee_idx,
-            callee_hash: pending.callee_hash,
-            target_offset: pending.target_offset,
-            disp32,
-        });
-    }
+    let call_sites = collect_call_site_patches(&encoded, pending_calls, map_encode_err)?;
     let caller_bytes = encoded.bytes;
     debug_assert_eq!(caller_bytes.len(), caller_len);
 

@@ -357,8 +357,7 @@ impl CmpOp {
 
     fn flip_operands(self) -> Self {
         match self {
-            Self::Eq => Self::Eq,
-            Self::Ne => Self::Ne,
+            Self::Eq | Self::Ne => self,
             Self::Ult => Self::Ugt,
             Self::Ule => Self::Uge,
             Self::Ugt => Self::Ult,
@@ -670,45 +669,33 @@ fn stmt_count_fast(stmts: &[FastStmt]) -> usize {
     n
 }
 
-fn has_top_level_break(stmts: &[FastStmt]) -> bool {
+fn stmts_any_outside_inner_loop(stmts: &[FastStmt], pred: fn(&FastStmt) -> bool) -> bool {
     for s in stmts {
-        match s {
-            FastStmt::BreakIf { .. } => return true,
-            FastStmt::IfNz {
-                then_body,
-                else_body,
-                ..
-            } => {
-                if has_top_level_break(then_body) || has_top_level_break(else_body) {
-                    return true;
-                }
+        if pred(s) {
+            return true;
+        }
+        if let FastStmt::IfNz {
+            then_body,
+            else_body,
+            ..
+        } = s
+        {
+            if stmts_any_outside_inner_loop(then_body, pred)
+                || stmts_any_outside_inner_loop(else_body, pred)
+            {
+                return true;
             }
-            FastStmt::ForLoop { .. } => {
-                // Breaks inside an inner loop target the inner loop, not the outer loop.
-            }
-            _ => {}
         }
     }
     false
 }
 
+fn has_top_level_break(stmts: &[FastStmt]) -> bool {
+    stmts_any_outside_inner_loop(stmts, |s| matches!(s, FastStmt::BreakIf { .. }))
+}
+
 fn has_any_loop(stmts: &[FastStmt]) -> bool {
-    for s in stmts {
-        match s {
-            FastStmt::ForLoop { .. } => return true,
-            FastStmt::IfNz {
-                then_body,
-                else_body,
-                ..
-            } => {
-                if has_any_loop(then_body) || has_any_loop(else_body) {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
+    stmts_any_outside_inner_loop(stmts, |s| matches!(s, FastStmt::ForLoop { .. }))
 }
 
 fn collect_modified_slots(stmts: &[FastStmt], out: &mut BTreeSet<usize>) {
@@ -793,11 +780,7 @@ fn collect_autovec_uses(plan: &AutoVecPlan, out: &mut Vec<usize>) {
             base,
             acc_slot,
             ..
-        } => {
-            out.push(*cursor_slot);
-            out.push(*base);
-            out.push(*acc_slot);
-        }
+        } => out.extend([*cursor_slot, *base, *acc_slot]),
     }
 }
 
@@ -816,11 +799,7 @@ fn collect_stmt_uses(stmt: &FastStmt, out: &mut Vec<usize>) {
         }
         FastStmt::AddCarryChain {
             lhs, rhs, carry_in, ..
-        } => {
-            out.push(*lhs);
-            out.push(*rhs);
-            out.push(*carry_in);
-        }
+        } => out.extend([*lhs, *rhs, *carry_in]),
         FastStmt::AndNot { not_lhs, rhs, .. } => {
             out.push(*not_lhs);
             out.push(*rhs);
@@ -1340,28 +1319,25 @@ fn propagate_and_fold(stmts: Vec<FastStmt>, env: &mut PropEnv, ctx: &mut OptCtx)
                     });
                 }
             }
-            FastStmt::Ror32 { dst, src, imm } => {
+            FastStmt::Ror32 { dst, src, imm } | FastStmt::Ror64 { dst, src, imm } => {
+                let is_32 = matches!(stmt, FastStmt::Ror32 { .. });
                 let r = env.resolve_copy(src);
                 if let Some(&v) = env.consts.get(&r) {
-                    let res = u64::from((v as u32).rotate_right(u32::from(imm)));
+                    let res = if is_32 {
+                        u64::from((v as u32).rotate_right(u32::from(imm)))
+                    } else {
+                        v.rotate_right(u32::from(imm))
+                    };
                     env.set_const(dst, res);
                     out.push(FastStmt::SetConst { dst, imm: res });
                     ctx.stats.constants_folded = ctx.stats.constants_folded.saturating_add(1);
                 } else {
                     env.invalidate(dst);
-                    out.push(FastStmt::Ror32 { dst, src: r, imm });
-                }
-            }
-            FastStmt::Ror64 { dst, src, imm } => {
-                let r = env.resolve_copy(src);
-                if let Some(&v) = env.consts.get(&r) {
-                    let res = v.rotate_right(u32::from(imm));
-                    env.set_const(dst, res);
-                    out.push(FastStmt::SetConst { dst, imm: res });
-                    ctx.stats.constants_folded = ctx.stats.constants_folded.saturating_add(1);
-                } else {
-                    env.invalidate(dst);
-                    out.push(FastStmt::Ror64 { dst, src: r, imm });
+                    out.push(if is_32 {
+                        FastStmt::Ror32 { dst, src: r, imm }
+                    } else {
+                        FastStmt::Ror64 { dst, src: r, imm }
+                    });
                 }
             }
             FastStmt::Alu32 { op, dst, lhs, rhs } => {
@@ -1483,16 +1459,16 @@ fn propagate_and_fold(stmts: Vec<FastStmt>, env: &mut PropEnv, ctx: &mut OptCtx)
                         | ScalarBinOp::Bxor
                         | ScalarBinOp::Ne
                         | ScalarBinOp::Ult
-                        | ScalarBinOp::Slt => {
-                            env.set_const(dst, 0);
-                            out.push(FastStmt::SetConst { dst, imm: 0 });
-                            ctx.stats.constants_folded =
-                                ctx.stats.constants_folded.saturating_add(1);
-                            continue;
-                        }
-                        ScalarBinOp::Eq | ScalarBinOp::Ule | ScalarBinOp::Sle => {
-                            env.set_const(dst, 1);
-                            out.push(FastStmt::SetConst { dst, imm: 1 });
+                        | ScalarBinOp::Slt
+                        | ScalarBinOp::Eq
+                        | ScalarBinOp::Ule
+                        | ScalarBinOp::Sle => {
+                            let imm = u64::from(matches!(
+                                op,
+                                ScalarBinOp::Eq | ScalarBinOp::Ule | ScalarBinOp::Sle
+                            ));
+                            env.set_const(dst, imm);
+                            out.push(FastStmt::SetConst { dst, imm });
                             ctx.stats.constants_folded =
                                 ctx.stats.constants_folded.saturating_add(1);
                             continue;
@@ -1521,12 +1497,7 @@ fn propagate_and_fold(stmts: Vec<FastStmt>, env: &mut PropEnv, ctx: &mut OptCtx)
                 };
 
                 if let Some(imm) = eff_rhs_const {
-                    if let Some(simplified) =
-                        simplify_binop_imm(eff_op, dst, eff_lhs, imm, env, ctx)
-                    {
-                        if let Some(s) = simplified {
-                            out.push(s);
-                        }
+                    if push_simplified_binop_imm(eff_op, dst, eff_lhs, imm, env, ctx, &mut out) {
                         continue;
                     }
                     if can_encode_imm(eff_op, imm) {
@@ -1565,10 +1536,7 @@ fn propagate_and_fold(stmts: Vec<FastStmt>, env: &mut PropEnv, ctx: &mut OptCtx)
                     ctx.stats.constants_folded = ctx.stats.constants_folded.saturating_add(1);
                     continue;
                 }
-                if let Some(simplified) = simplify_binop_imm(op, dst, a, imm, env, ctx) {
-                    if let Some(s) = simplified {
-                        out.push(s);
-                    }
+                if push_simplified_binop_imm(op, dst, a, imm, env, ctx, &mut out) {
                     continue;
                 }
                 // Fold `AddImm` chains in straight-line code (e.g. from 2x unrolling:
@@ -1717,6 +1685,25 @@ fn propagate_and_fold(stmts: Vec<FastStmt>, env: &mut PropEnv, ctx: &mut OptCtx)
     out
 }
 
+fn push_simplified_binop_imm(
+    op: ScalarBinOp,
+    dst: usize,
+    lhs: usize,
+    imm: u64,
+    env: &mut PropEnv,
+    ctx: &mut OptCtx,
+    out: &mut Vec<FastStmt>,
+) -> bool {
+    if let Some(simplified) = simplify_binop_imm(op, dst, lhs, imm, env, ctx) {
+        if let Some(s) = simplified {
+            out.push(s);
+        }
+        true
+    } else {
+        false
+    }
+}
+
 /// Returns `Some(None)` if eliminated completely (identity self-copy), `Some(Some(stmt))` if replaced.
 fn simplify_binop_imm(
     op: ScalarBinOp,
@@ -1825,6 +1812,20 @@ fn infer_loop_preserved_bools(body: &[FastStmt], entry_bools: &BTreeSet<usize>) 
     bools
 }
 
+fn record_bool_write(
+    known_bool: &mut BTreeSet<usize>,
+    bad: &mut BTreeSet<usize>,
+    dst: usize,
+    is_bool: bool,
+) {
+    if is_bool {
+        known_bool.insert(dst);
+    } else {
+        known_bool.remove(&dst);
+        bad.insert(dst);
+    }
+}
+
 fn check_bool_writes(
     stmts: &[FastStmt],
     known_bool: &mut BTreeSet<usize>,
@@ -1833,20 +1834,10 @@ fn check_bool_writes(
     for s in stmts {
         match s {
             FastStmt::SetConst { dst, imm } => {
-                if *imm <= 1 {
-                    known_bool.insert(*dst);
-                } else {
-                    known_bool.remove(dst);
-                    bad.insert(*dst);
-                }
+                record_bool_write(known_bool, bad, *dst, *imm <= 1);
             }
             FastStmt::Copy { dst, src } => {
-                if known_bool.contains(src) {
-                    known_bool.insert(*dst);
-                } else {
-                    known_bool.remove(dst);
-                    bad.insert(*dst);
-                }
+                record_bool_write(known_bool, bad, *dst, known_bool.contains(src));
             }
             FastStmt::BinOp { op, dst, lhs, rhs } => {
                 let res_bool = matches!(
@@ -1862,12 +1853,7 @@ fn check_bool_writes(
                     && known_bool.contains(rhs))
                     || (*op == ScalarBinOp::Band
                         && (known_bool.contains(lhs) || known_bool.contains(rhs)));
-                if res_bool {
-                    known_bool.insert(*dst);
-                } else {
-                    known_bool.remove(dst);
-                    bad.insert(*dst);
-                }
+                record_bool_write(known_bool, bad, *dst, res_bool);
             }
             FastStmt::BinOpImm { op, dst, imm, .. } => {
                 let res_bool = matches!(
@@ -1880,12 +1866,7 @@ fn check_bool_writes(
                         | ScalarBinOp::Sle
                 ) || (*op == ScalarBinOp::Band && *imm <= 1)
                     || (*op == ScalarBinOp::Shr && (*imm & 63) == 63);
-                if res_bool {
-                    known_bool.insert(*dst);
-                } else {
-                    known_bool.remove(dst);
-                    bad.insert(*dst);
-                }
+                record_bool_write(known_bool, bad, *dst, res_bool);
             }
             FastStmt::AddCarry {
                 dst_sum, dst_carry, ..
@@ -2366,7 +2347,15 @@ fn recognize_idioms(
                                 });
                                 continue;
                             }
-                            DefInfo::SubReg { lhs: a, rhs: b } if valid_ver(a, b) => {
+                            DefInfo::SubReg { lhs: a, rhs: b }
+                            | DefInfo::BxorReg { lhs: a, rhs: b }
+                                if valid_ver(a, b) =>
+                            {
+                                let alu_op = if matches!(def_lhs, DefInfo::SubReg { .. }) {
+                                    Alu32Op::Sub
+                                } else {
+                                    Alu32Op::Bxor
+                                };
                                 ctx.stats.alu32_narrowings =
                                     ctx.stats.alu32_narrowings.saturating_add(1);
                                 defs.remove(&dst);
@@ -2374,22 +2363,7 @@ fn recognize_idioms(
                                 is_u32.insert(dst);
                                 bump_ver(dst, &mut def_ver);
                                 work.push(FastStmt::Alu32 {
-                                    op: Alu32Op::Sub,
-                                    dst,
-                                    lhs: a,
-                                    rhs: b,
-                                });
-                                continue;
-                            }
-                            DefInfo::BxorReg { lhs: a, rhs: b } if valid_ver(a, b) => {
-                                ctx.stats.alu32_narrowings =
-                                    ctx.stats.alu32_narrowings.saturating_add(1);
-                                defs.remove(&dst);
-                                consts.remove(&dst);
-                                is_u32.insert(dst);
-                                bump_ver(dst, &mut def_ver);
-                                work.push(FastStmt::Alu32 {
-                                    op: Alu32Op::Bxor,
+                                    op: alu_op,
                                     dst,
                                     lhs: a,
                                     rhs: b,
@@ -2638,22 +2612,15 @@ fn recognize_idioms(
                         }
                     }
                     // C2: `(!a) & b` or `b & (!a)`
-                    let not_pair = if let Some(DefInfo::BitNot { src: a }) = defs.get(&lhs).cloned()
-                    {
-                        if op_ver.get(&lhs).map(|&(v, _)| v) == Some(get_ver(a, &def_ver)) {
-                            Some((a, rhs))
-                        } else {
-                            None
+                    let match_not = |cand: usize, other: usize| {
+                        if let Some(DefInfo::BitNot { src: a }) = defs.get(&cand).cloned() {
+                            if op_ver.get(&cand).map(|&(v, _)| v) == Some(get_ver(a, &def_ver)) {
+                                return Some((a, other));
+                            }
                         }
-                    } else if let Some(DefInfo::BitNot { src: a }) = defs.get(&rhs).cloned() {
-                        if op_ver.get(&rhs).map(|&(v, _)| v) == Some(get_ver(a, &def_ver)) {
-                            Some((a, lhs))
-                        } else {
-                            None
-                        }
-                    } else {
                         None
                     };
+                    let not_pair = match_not(lhs, rhs).or_else(|| match_not(rhs, lhs));
                     if let Some((a, b)) = not_pair {
                         ctx.stats.andn_fusions = ctx.stats.andn_fusions.saturating_add(1);
                         let lv = get_ver(a, &def_ver);
@@ -2779,26 +2746,19 @@ fn recognize_idioms(
 
                 // Pattern E: `Lea` for `base + (idx << k)` (`k in 1..=3`)!
                 if op == ScalarBinOp::Add {
+                    let match_shl_operand = |cand: usize, other: usize| {
+                        if let Some(DefInfo::ShlImm { src, k }) = defs.get(&cand).cloned() {
+                            if matches!(k, 1 | 2 | 3)
+                                && op_ver.get(&cand).map(|&(v, _)| v)
+                                    == Some(get_ver(src, &def_ver))
+                            {
+                                return Some((other, src, 1u8 << k));
+                            }
+                        }
+                        None
+                    };
                     let lea_match =
-                        if let Some(DefInfo::ShlImm { src, k }) = defs.get(&rhs).cloned() {
-                            if matches!(k, 1 | 2 | 3)
-                                && op_ver.get(&rhs).map(|&(v, _)| v) == Some(get_ver(src, &def_ver))
-                            {
-                                Some((lhs, src, 1u8 << k))
-                            } else {
-                                None
-                            }
-                        } else if let Some(DefInfo::ShlImm { src, k }) = defs.get(&lhs).cloned() {
-                            if matches!(k, 1 | 2 | 3)
-                                && op_ver.get(&lhs).map(|&(v, _)| v) == Some(get_ver(src, &def_ver))
-                            {
-                                Some((rhs, src, 1u8 << k))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
+                        match_shl_operand(rhs, lhs).or_else(|| match_shl_operand(lhs, rhs));
                     if let Some((b_slot, i_slot, sc)) = lea_match {
                         ctx.stats.lea_fusions = ctx.stats.lea_fusions.saturating_add(1);
                         defs.remove(&dst);
@@ -2868,23 +2828,16 @@ fn recognize_idioms(
                         is_u32.remove(&dst);
                         is_bool.remove(&dst);
                     }
-                    ScalarBinOp::Band => {
-                        defs.insert(dst, DefInfo::BandReg { lhs, rhs });
+                    ScalarBinOp::Band | ScalarBinOp::Bor | ScalarBinOp::Bxor => {
+                        let (def_info, is_and) = match op {
+                            ScalarBinOp::Band => (DefInfo::BandReg { lhs, rhs }, true),
+                            ScalarBinOp::Bor => (DefInfo::BorReg { lhs, rhs }, false),
+                            _ => (DefInfo::BxorReg { lhs, rhs }, false),
+                        };
+                        defs.insert(dst, def_info);
                         op_ver.insert(dst, (lv, rv));
-                        combine_flag(&mut is_u32, dst, lhs, rhs, true);
-                        combine_flag(&mut is_bool, dst, lhs, rhs, true);
-                    }
-                    ScalarBinOp::Bor => {
-                        defs.insert(dst, DefInfo::BorReg { lhs, rhs });
-                        op_ver.insert(dst, (lv, rv));
-                        combine_flag(&mut is_u32, dst, lhs, rhs, false);
-                        combine_flag(&mut is_bool, dst, lhs, rhs, false);
-                    }
-                    ScalarBinOp::Bxor => {
-                        defs.insert(dst, DefInfo::BxorReg { lhs, rhs });
-                        op_ver.insert(dst, (lv, rv));
-                        combine_flag(&mut is_u32, dst, lhs, rhs, false);
-                        combine_flag(&mut is_bool, dst, lhs, rhs, false);
+                        combine_flag(&mut is_u32, dst, lhs, rhs, is_and);
+                        combine_flag(&mut is_bool, dst, lhs, rhs, is_and);
                     }
                     ScalarBinOp::Eq
                     | ScalarBinOp::Ne
@@ -2951,6 +2904,15 @@ fn recognize_idioms(
 /// - Associative reassociation (`t = v + inv`) requires `t != v && t != inv` and invalidates
 ///   EVERY entry `(k -> (v, inv))` whenever ANY statement (including nested `IfNz`/`ForLoop`)
 ///   modifies `k`, `v`, or `inv`.
+fn retain_unmodified_add_defs(
+    add_defs: &mut BTreeMap<usize, (usize, usize)>,
+    s_mods: &BTreeSet<usize>,
+) {
+    add_defs.retain(|&k, &mut (v, inv)| {
+        !s_mods.contains(&k) && !s_mods.contains(&v) && !s_mods.contains(&inv)
+    });
+}
+
 fn licm_pass(
     stmts: Vec<FastStmt>,
     live_out: &BTreeSet<usize>,
@@ -3093,9 +3055,7 @@ fn licm_pass(
                         } else {
                             None
                         };
-                        add_defs.retain(|&k, &mut (v, inv)| {
-                            !s_mods.contains(&k) && !s_mods.contains(&v) && !s_mods.contains(&inv)
-                        });
+                        retain_unmodified_add_defs(&mut add_defs, &s_mods);
                         for u in &uses {
                             seen_reads.insert(*u);
                         }
@@ -3151,9 +3111,7 @@ fn licm_pass(
                         } else {
                             None
                         };
-                        add_defs.retain(|&k, &mut (v, inv)| {
-                            !s_mods.contains(&k) && !s_mods.contains(&v) && !s_mods.contains(&inv)
-                        });
+                        retain_unmodified_add_defs(&mut add_defs, &s_mods);
                         for u in &uses {
                             seen_reads.insert(*u);
                         }
@@ -3171,9 +3129,7 @@ fn licm_pass(
 
                     // Invalidate ANY `add_defs` entry whose key, `v`, or `inv` is modified by `s`
                     // (including recursively inside nested `IfNz` or `ForLoop`!)
-                    add_defs.retain(|&k, &mut (v, inv)| {
-                        !s_mods.contains(&k) && !s_mods.contains(&v) && !s_mods.contains(&inv)
-                    });
+                    retain_unmodified_add_defs(&mut add_defs, &s_mods);
 
                     // Track `dst = var + inv` (or `inv + var`) ONLY when `dst != var && dst != inv`!
                     if let FastStmt::BinOp {
@@ -3531,11 +3487,7 @@ fn fuse_branches(
                 let mut modified = BTreeSet::new();
                 collect_modified_slots(&tb, &mut modified);
                 collect_modified_slots(&eb, &mut modified);
-                for m in modified {
-                    cdefs.remove(&m);
-                    consts.remove(&m);
-                    bump_v(m, &mut ver);
-                }
+                invalidate_fuse_slots(&mut cdefs, &mut consts, &mut ver, modified);
                 out.push(FastStmt::IfNz {
                     cond: new_cond,
                     then_body: tb,
@@ -3582,36 +3534,23 @@ fn fuse_branches(
                 consts.remove(&dst);
                 if let Some(cmp) = CmpOp::from_scalar(op) {
                     // Check if lhs is a small constant (e.g. `0 <= x` -> `x >= 0`!)
-                    if let Some(&c) = consts.get(&lhs) {
-                        if let Some(imm32) = fits_i32(c) {
-                            cdefs.insert(
-                                dst,
-                                CondDef::CmpImm {
-                                    op: cmp.flip_operands(),
-                                    lhs: rhs,
-                                    imm: imm32,
-                                },
-                            );
-                            cver.insert(dst, (rv, 0));
-                        } else {
-                            cdefs.insert(dst, CondDef::CmpReg { op: cmp, lhs, rhs });
-                            cver.insert(dst, (lv, rv));
-                        }
+                    let folded_imm = if let Some(&c) = consts.get(&lhs) {
+                        fits_i32(c).map(|imm| (cmp.flip_operands(), rhs, rv, imm))
                     } else if let Some(&c) = consts.get(&rhs) {
-                        if let Some(imm32) = fits_i32(c) {
-                            cdefs.insert(
-                                dst,
-                                CondDef::CmpImm {
-                                    op: cmp,
-                                    lhs,
-                                    imm: imm32,
-                                },
-                            );
-                            cver.insert(dst, (lv, 0));
-                        } else {
-                            cdefs.insert(dst, CondDef::CmpReg { op: cmp, lhs, rhs });
-                            cver.insert(dst, (lv, rv));
-                        }
+                        fits_i32(c).map(|imm| (cmp, lhs, lv, imm))
+                    } else {
+                        None
+                    };
+                    if let Some((op_imm, op_lhs, op_v, imm)) = folded_imm {
+                        cdefs.insert(
+                            dst,
+                            CondDef::CmpImm {
+                                op: op_imm,
+                                lhs: op_lhs,
+                                imm,
+                            },
+                        );
+                        cver.insert(dst, (op_v, 0));
                     } else {
                         cdefs.insert(dst, CondDef::CmpReg { op: cmp, lhs, rhs });
                         cver.insert(dst, (lv, rv));
@@ -3660,16 +3599,25 @@ fn fuse_branches(
             other => {
                 let mut defs = Vec::new();
                 collect_stmt_defs(&other, &mut defs);
-                for d in defs {
-                    cdefs.remove(&d);
-                    consts.remove(&d);
-                    bump_v(d, &mut ver);
-                }
+                invalidate_fuse_slots(&mut cdefs, &mut consts, &mut ver, defs);
                 out.push(other);
             }
         }
     }
     out
+}
+
+fn invalidate_fuse_slots<T>(
+    cdefs: &mut BTreeMap<usize, T>,
+    consts: &mut BTreeMap<usize, u64>,
+    ver: &mut BTreeMap<usize, usize>,
+    slots: impl IntoIterator<Item = usize>,
+) {
+    for s in slots {
+        cdefs.remove(&s);
+        consts.remove(&s);
+        *ver.entry(s).or_insert(0) += 1;
+    }
 }
 
 /// Backward liveness + Dead Code Elimination!
@@ -4099,6 +4047,30 @@ fn extract_bounds_guard(
     ))
 }
 
+fn strip_trailing_unit_increment<'a>(
+    body: &'a [FastStmt],
+    disallow: &[usize],
+) -> Option<(usize, &'a [FastStmt])> {
+    match body.last()? {
+        FastStmt::BinOpImm {
+            op: ScalarBinOp::Add,
+            dst,
+            lhs,
+            imm: 1,
+        } if dst == lhs && !disallow.contains(dst) => {
+            let p = *dst;
+            let rest = &body[..body.len() - 1];
+            let mut rest_mods = BTreeSet::new();
+            collect_modified_slots(rest, &mut rest_mods);
+            if rest_mods.contains(&p) {
+                return None;
+            }
+            Some((p, rest))
+        }
+        _ => None,
+    }
+}
+
 fn recognize_byte_sum(
     count_slot: usize,
     iter_slot: usize,
@@ -4117,24 +4089,7 @@ fn recognize_byte_sum(
         }
         (iter_slot, body)
     } else {
-        match body.last()? {
-            FastStmt::BinOpImm {
-                op: ScalarBinOp::Add,
-                dst,
-                lhs,
-                imm: 1,
-            } if dst == lhs => {
-                let p = *dst;
-                let rest = &body[..body.len() - 1];
-                let mut rest_mods = BTreeSet::new();
-                collect_modified_slots(rest, &mut rest_mods);
-                if rest_mods.contains(&p) {
-                    return None;
-                }
-                (p, rest)
-            }
-            _ => return None,
-        }
+        strip_trailing_unit_increment(body, &[])?
     };
     if work.len() < 2 || work.len() > 3 {
         return None;
@@ -4442,21 +4397,12 @@ fn recognize_swar_scan(
                 lhs,
                 rhs,
             } => {
-                if let Some(&x) = and_7f.get(lhs) {
-                    if loop_facts.const_vals.get(rhs) == Some(&LO7) {
-                        add_7f.insert(*dst, x);
-                    } else {
-                        return None;
-                    }
-                } else if let Some(&x) = and_7f.get(rhs) {
-                    if loop_facts.const_vals.get(lhs) == Some(&LO7) {
-                        add_7f.insert(*dst, x);
-                    } else {
-                        return None;
-                    }
-                } else {
-                    return None;
-                }
+                let matched = [(lhs, rhs), (rhs, lhs)].into_iter().find_map(|(a, b)| {
+                    let &x = and_7f.get(a)?;
+                    (loop_facts.const_vals.get(b) == Some(&LO7)).then_some(x)
+                });
+                let x = matched?;
+                add_7f.insert(*dst, x);
             }
             FastStmt::BinOp {
                 op: ScalarBinOp::Bor,
@@ -4602,24 +4548,15 @@ fn recognize_byte_scan(
         }
         (iter_slot, body)
     } else {
-        match body.last()? {
-            FastStmt::BinOpImm {
-                op: ScalarBinOp::Add,
-                dst,
-                lhs,
-                imm: 1,
-            } if dst == lhs && *dst != count_slot && Some(*dst) != countdown_slot => {
-                let p = *dst;
-                let rest = &body[..body.len() - 1];
-                let mut rest_mods = BTreeSet::new();
-                collect_modified_slots(rest, &mut rest_mods);
-                if rest_mods.contains(&p) {
-                    return None;
-                }
-                (p, rest)
-            }
-            _ => return None,
-        }
+        let disallow_count = [count_slot];
+        let disallow_both;
+        let disallow: &[usize] = if let Some(cd) = countdown_slot {
+            disallow_both = [count_slot, cd];
+            &disallow_both
+        } else {
+            &disallow_count
+        };
+        strip_trailing_unit_increment(body, disallow)?
     };
 
     let mut bounds_guard: Option<AutoVecGuard> = None;
@@ -5611,6 +5548,18 @@ fn run_touches_stack(run: &[FastStmt], homes: &BTreeMap<usize, Home>) -> bool {
     false
 }
 
+fn straight_line_run_end(stmts: &[FastStmt], mut i: usize) -> usize {
+    while i < stmts.len()
+        && !matches!(
+            stmts[i],
+            FastStmt::IfNz { .. } | FastStmt::ForLoop { .. } | FastStmt::BreakIf { .. }
+        )
+    {
+        i += 1;
+    }
+    i
+}
+
 fn collect_belady_backup_slots(
     stmts: &[FastStmt],
     live_out: &BTreeSet<usize>,
@@ -5658,32 +5607,25 @@ fn collect_belady_backup_slots(
             i += 1;
         } else {
             let start = i;
-            while i < stmts.len()
-                && !matches!(
-                    stmts[i],
-                    FastStmt::IfNz { .. } | FastStmt::ForLoop { .. } | FastStmt::BreakIf { .. }
-                )
-            {
-                i += 1;
-            }
+            i = straight_line_run_end(stmts, start);
             let run = &stmts[start..i];
             if run_touches_stack(run, homes) {
                 let run_out = &live_after[i - 1];
                 let run_in = compute_live_in(run, run_out, break_live);
-                for &s in &run_in {
-                    if matches!(homes.get(&s), Some(Home::Reg(_))) {
-                        out.insert(s);
+                let mut insert_reg_homes = |slots: &[usize]| {
+                    for &s in slots {
+                        if matches!(homes.get(&s), Some(Home::Reg(_))) {
+                            out.insert(s);
+                        }
                     }
-                }
+                };
+                let run_in_vec: Vec<usize> = run_in.into_iter().collect();
+                insert_reg_homes(&run_in_vec);
                 let mut defs = Vec::new();
                 for s in run {
                     defs.clear();
                     collect_stmt_defs(s, &mut defs);
-                    for &d in &defs {
-                        if matches!(homes.get(&d), Some(Home::Reg(_))) {
-                            out.insert(d);
-                        }
-                    }
+                    insert_reg_homes(&defs);
                 }
             }
         }
@@ -6022,34 +5964,41 @@ impl X64Asm {
     }
 
     /// Encode ModRM + optional SIB + displacement for `mem`, given 3-bit `reg_field` (`0..7`).
+    fn push_modrm_sib_disp(
+        buf: &mut Vec<u8>,
+        rf: u8,
+        rm: u8,
+        sib: Option<u8>,
+        b_low: u8,
+        disp: i32,
+    ) {
+        let (mod_bits, disp_len) = if disp == 0 && b_low != 5 {
+            (0x00, 0)
+        } else if (-128..=127).contains(&disp) {
+            (0x40, 1)
+        } else {
+            (0x80, 4)
+        };
+        buf.push(mod_bits | rf | rm);
+        if let Some(s) = sib {
+            buf.push(s);
+        }
+        match disp_len {
+            1 => buf.push(disp as i8 as u8),
+            4 => buf.extend_from_slice(&disp.to_le_bytes()),
+            _ => {}
+        }
+    }
+
     /// Returns `(x_bit, b_bit)` for REX prefix.
     fn encode_mem_tail(buf: &mut Vec<u8>, reg_field: u8, mem: MemAddr) {
         let rf = (reg_field & 7) << 3;
         match mem {
             MemAddr::BaseDisp { base, disp } => {
                 let b_low = base.low3();
-                let need_sib = b_low == 4; // rsp or r12
-                if disp == 0 && b_low != 5 {
-                    // mod = 00
-                    buf.push(rf | b_low);
-                    if need_sib {
-                        buf.push(0x24); // scale=0, index=4(none), base=4
-                    }
-                } else if (-128..=127).contains(&disp) {
-                    // mod = 01
-                    buf.push(0x40 | rf | b_low);
-                    if need_sib {
-                        buf.push(0x24);
-                    }
-                    buf.push(disp as i8 as u8);
-                } else {
-                    // mod = 10
-                    buf.push(0x80 | rf | b_low);
-                    if need_sib {
-                        buf.push(0x24);
-                    }
-                    buf.extend_from_slice(&disp.to_le_bytes());
-                }
+                // rsp or r12 requires SIB (scale=0, index=4(none), base=4)
+                let sib = (b_low == 4).then_some(0x24);
+                Self::push_modrm_sib_disp(buf, rf, b_low, sib, b_low, disp);
             }
             MemAddr::BaseIdxDisp {
                 base,
@@ -6060,18 +6009,7 @@ impl X64Asm {
                 let b_low = base.low3();
                 let i_low = idx.low3();
                 let sib = (Self::scale_bits(scale) << 6) | (i_low << 3) | b_low;
-                if disp == 0 && b_low != 5 {
-                    buf.push(rf | 4);
-                    buf.push(sib);
-                } else if (-128..=127).contains(&disp) {
-                    buf.push(0x40 | rf | 4);
-                    buf.push(sib);
-                    buf.push(disp as i8 as u8);
-                } else {
-                    buf.push(0x80 | rf | 4);
-                    buf.push(sib);
-                    buf.extend_from_slice(&disp.to_le_bytes());
-                }
+                Self::push_modrm_sib_disp(buf, rf, 4, Some(sib), b_low, disp);
             }
             MemAddr::IdxDisp { idx, scale, disp } => {
                 // mod=00, rm=4, SIB base=5 (no base) + disp32
@@ -6092,22 +6030,21 @@ impl X64Asm {
         }
     }
 
-    fn push_reg(&mut self, r: Reg) {
+    fn emit_stack_reg_op(&mut self, base_opc: u8, r: Reg) {
         let mut b = Vec::with_capacity(2);
         if r.hi() {
             b.push(Self::rex(false, false, false, true));
         }
-        b.push(0x50 | r.low3());
+        b.push(base_opc | r.low3());
         self.emit(b);
     }
 
+    fn push_reg(&mut self, r: Reg) {
+        self.emit_stack_reg_op(0x50, r);
+    }
+
     fn pop_reg(&mut self, r: Reg) {
-        let mut b = Vec::with_capacity(2);
-        if r.hi() {
-            b.push(Self::rex(false, false, false, true));
-        }
-        b.push(0x58 | r.low3());
-        self.emit(b);
+        self.emit_stack_reg_op(0x58, r);
     }
 
     fn ret(&mut self) {
@@ -6138,13 +6075,17 @@ impl X64Asm {
         self.emit(b);
     }
 
+    fn emit_r32_r32_op(&mut self, opcodes: &[u8], reg: Reg, rm: Reg) {
+        let mut b = Vec::with_capacity(2 + opcodes.len());
+        Self::push_rex_if_needed(&mut b, false, reg.hi(), false, rm.hi(), false);
+        b.extend_from_slice(opcodes);
+        b.push(0xC0 | (reg.low3() << 3) | rm.low3());
+        self.emit(b);
+    }
+
     /// `mov dst32, src32` (zero-extends low 32 bits to 64 bits).
     fn mov_r32_r32(&mut self, dst: Reg, src: Reg) {
-        let mut b = Vec::with_capacity(3);
-        Self::push_rex_if_needed(&mut b, false, src.hi(), false, dst.hi(), false);
-        b.push(0x89);
-        b.push(0xC0 | (src.low3() << 3) | dst.low3());
-        self.emit(b);
+        self.emit_r32_r32_op(&[0x89], src, dst);
     }
 
     /// Materialize any 64-bit constant into `dst` using the shortest encoding!
@@ -6220,20 +6161,34 @@ impl X64Asm {
         self.emit(buf);
     }
 
-    /// `op dst64, imm32` (ext: 0=add, 1=or, 4=and, 5=sub, 6=xor, 7=cmp)
-    fn alu_r64_imm(&mut self, ext: u8, dst: Reg, imm: i32) {
-        let mut b = Vec::with_capacity(7);
-        b.push(Self::rex(true, false, false, dst.hi()));
+    fn emit_rexw_imm8_or_imm32(
+        &mut self,
+        reg_hi: bool,
+        rm_hi: bool,
+        opc8: u8,
+        opc32: u8,
+        reg_field: u8,
+        rm_low3: u8,
+        imm: i32,
+    ) {
+        let mut b = Vec::with_capacity(8);
+        b.push(Self::rex(true, reg_hi, false, rm_hi));
+        let modrm = 0xC0 | ((reg_field & 7) << 3) | rm_low3;
         if (-128..=127).contains(&imm) {
-            b.push(0x83);
-            b.push(0xC0 | ((ext & 7) << 3) | dst.low3());
+            b.push(opc8);
+            b.push(modrm);
             b.push(imm as i8 as u8);
         } else {
-            b.push(0x81);
-            b.push(0xC0 | ((ext & 7) << 3) | dst.low3());
+            b.push(opc32);
+            b.push(modrm);
             b.extend_from_slice(&imm.to_le_bytes());
         }
         self.emit(b);
+    }
+
+    /// `op dst64, imm32` (ext: 0=add, 1=or, 4=and, 5=sub, 6=xor, 7=cmp)
+    fn alu_r64_imm(&mut self, ext: u8, dst: Reg, imm: i32) {
+        self.emit_rexw_imm8_or_imm32(false, dst.hi(), 0x83, 0x81, ext, dst.low3(), imm);
     }
 
     fn add_r64_r64(&mut self, dst: Reg, src: Reg) {
@@ -6275,13 +6230,33 @@ impl X64Asm {
         self.emit(b);
     }
 
-    fn add_r64_imm(&mut self, dst: Reg, imm: i32) {
+    fn add_sub_r64_imm(&mut self, is_sub: bool, dst: Reg, imm: i32) {
         if imm == 1 {
-            self.inc_r64(dst);
+            if is_sub {
+                self.dec_r64(dst);
+            } else {
+                self.inc_r64(dst);
+            }
         } else if imm == -1 {
-            self.dec_r64(dst);
+            if is_sub {
+                self.inc_r64(dst);
+            } else {
+                self.dec_r64(dst);
+            }
         } else if imm != 0 {
-            self.alu_r64_imm(0, dst, imm);
+            self.alu_r64_imm(if is_sub { 5 } else { 0 }, dst, imm);
+        }
+    }
+
+    fn add_r64_imm(&mut self, dst: Reg, imm: i32) {
+        self.add_sub_r64_imm(false, dst, imm);
+    }
+
+    fn add_r32_or_r64(&mut self, is_64: bool, dst: Reg, src: Reg) {
+        if is_64 {
+            self.add_r64_r64(dst, src);
+        } else {
+            self.alu_r32_r32(0x01, dst, src);
         }
     }
 
@@ -6303,13 +6278,7 @@ impl X64Asm {
     }
 
     fn sub_r64_imm(&mut self, dst: Reg, imm: i32) {
-        if imm == 1 {
-            self.dec_r64(dst);
-        } else if imm == -1 {
-            self.inc_r64(dst);
-        } else if imm != 0 {
-            self.alu_r64_imm(5, dst, imm);
-        }
+        self.add_sub_r64_imm(true, dst, imm);
     }
 
     fn inc_r64(&mut self, dst: Reg) {
@@ -6334,18 +6303,7 @@ impl X64Asm {
     }
 
     fn imul_r64_r64_imm(&mut self, dst: Reg, src: Reg, imm: i32) {
-        let mut b = Vec::with_capacity(8);
-        b.push(Self::rex(true, dst.hi(), false, src.hi()));
-        if (-128..=127).contains(&imm) {
-            b.push(0x6B);
-            b.push(0xC0 | (dst.low3() << 3) | src.low3());
-            b.push(imm as i8 as u8);
-        } else {
-            b.push(0x69);
-            b.push(0xC0 | (dst.low3() << 3) | src.low3());
-            b.extend_from_slice(&imm.to_le_bytes());
-        }
-        self.emit(b);
+        self.emit_rexw_imm8_or_imm32(dst.hi(), src.hi(), 0x6B, 0x69, dst.low3(), src.low3(), imm);
     }
 
     fn shift_r64_imm(&mut self, modrm_hi: u8, dst: Reg, k: u8) {
@@ -6655,13 +6613,12 @@ impl X64Asm {
         self.emit(buf);
     }
 
-    /// BMI2 `shlx dst64, src64, cnt64` (`VEX.LZ.66.0F38.W1 F7 /r`, reg=dst, vvvv=cnt, rm=src).
-    fn shlx_r64(&mut self, dst: Reg, src: Reg, cnt: Reg) {
+    fn vex_bmi2_shift_r64(&mut self, pp: u8, dst: Reg, src: Reg, cnt: Reg) {
         self.vex_rrr(
             0b00010,
             true,
             false,
-            0b01,
+            pp,
             cnt.enc(),
             0xF7,
             dst.enc(),
@@ -6670,19 +6627,14 @@ impl X64Asm {
         );
     }
 
+    /// BMI2 `shlx dst64, src64, cnt64` (`VEX.LZ.66.0F38.W1 F7 /r`, reg=dst, vvvv=cnt, rm=src).
+    fn shlx_r64(&mut self, dst: Reg, src: Reg, cnt: Reg) {
+        self.vex_bmi2_shift_r64(0b01, dst, src, cnt);
+    }
+
     /// BMI2 `shrx dst64, src64, cnt64` (`VEX.LZ.F2.0F38.W1 F7 /r`, reg=dst, vvvv=cnt, rm=src).
     fn shrx_r64(&mut self, dst: Reg, src: Reg, cnt: Reg) {
-        self.vex_rrr(
-            0b00010,
-            true,
-            false,
-            0b11,
-            cnt.enc(),
-            0xF7,
-            dst.enc(),
-            src.enc(),
-            None,
-        );
+        self.vex_bmi2_shift_r64(0b11, dst, src, cnt);
     }
 
     // ------------------------------------------------------------------------
@@ -6690,20 +6642,11 @@ impl X64Asm {
     // ------------------------------------------------------------------------
 
     fn test_r32_r32(&mut self, lhs: Reg, rhs: Reg) {
-        let mut b = Vec::with_capacity(3);
-        Self::push_rex_if_needed(&mut b, false, rhs.hi(), false, lhs.hi(), false);
-        b.push(0x85);
-        b.push(0xC0 | (rhs.low3() << 3) | lhs.low3());
-        self.emit(b);
+        self.emit_r32_r32_op(&[0x85], rhs, lhs);
     }
 
     fn bsf_r32_r32(&mut self, dst: Reg, src: Reg) {
-        let mut b = Vec::with_capacity(4);
-        Self::push_rex_if_needed(&mut b, false, dst.hi(), false, src.hi(), false);
-        b.push(0x0F);
-        b.push(0xBC);
-        b.push(0xC0 | (dst.low3() << 3) | src.low3());
-        self.emit(b);
+        self.emit_r32_r32_op(&[0x0F, 0xBC], dst, src);
     }
 
     fn and_r32_imm8(&mut self, dst: Reg, imm: i8) {
@@ -6831,22 +6774,18 @@ impl X64Asm {
 
     fn bswap_for_width(&mut self, reg: Reg, byte_len: usize) {
         match byte_len {
-            2 => {
-                // rol r16, 8 (`66 [REX.B] C1 C0+r 08`)
+            2 | 4 => {
+                // 2: rol r16, 8 (`66 [REX.B] C1 C0+r 08`); 4: bswap r32 (`[REX.B] 0F C8+r`)
                 let mut b = Vec::with_capacity(5);
-                b.push(0x66);
+                if byte_len == 2 {
+                    b.push(0x66);
+                }
                 Self::push_rex_if_needed(&mut b, false, false, false, reg.hi(), false);
-                b.push(0xC1);
-                b.push(0xC0 | reg.low3());
-                b.push(8);
-                self.emit(b);
-            }
-            4 => {
-                // bswap r32 (`[REX.B] 0F C8+r`)
-                let mut b = Vec::with_capacity(3);
-                Self::push_rex_if_needed(&mut b, false, false, false, reg.hi(), false);
-                b.push(0x0F);
-                b.push(0xC8 | reg.low3());
+                if byte_len == 2 {
+                    b.extend_from_slice(&[0xC1, 0xC0 | reg.low3(), 8]);
+                } else {
+                    b.extend_from_slice(&[0x0F, 0xC8 | reg.low3()]);
+                }
                 self.emit(b);
             }
             8 => {
@@ -6913,17 +6852,13 @@ impl X64Asm {
                         let pad = (16 - (pc & 15)) & 15;
                         pc = pc.saturating_add(pad);
                     }
-                    AsmItem::Jmp(target) => {
-                        let len = if is_short[idx] { 2 } else { 5 };
-                        pc = pc.saturating_add(len);
-                        let delta = label_off[*target] as isize - pc as isize;
-                        if is_short[idx] && !(-128..=127).contains(&delta) {
-                            is_short[idx] = false;
-                            changed = true;
-                        }
-                    }
-                    AsmItem::Jcc(_, target) => {
-                        let len = if is_short[idx] { 2 } else { 6 };
+                    AsmItem::Jmp(target) | AsmItem::Jcc(_, target) => {
+                        let long_len = if matches!(item, AsmItem::Jmp(_)) {
+                            5
+                        } else {
+                            6
+                        };
+                        let len = if is_short[idx] { 2 } else { long_len };
                         pc = pc.saturating_add(len);
                         let delta = label_off[*target] as isize - pc as isize;
                         if is_short[idx] && !(-128..=127).contains(&delta) {
@@ -6962,36 +6897,36 @@ impl X64Asm {
                         pad -= nop.len();
                     }
                 }
-                AsmItem::Jmp(target) => {
+                AsmItem::Jmp(target) | AsmItem::Jcc(_, target) => {
+                    let cc_opt = match item {
+                        AsmItem::Jcc(cc, _) => Some(*cc as u8),
+                        _ => None,
+                    };
                     if is_short[idx] {
                         let next_pc = code.len().saturating_add(2);
                         let delta = label_off[*target] as isize - next_pc as isize;
-                        code.push(0xEB);
+                        code.push(cc_opt.map_or(0xEB, |c| 0x70 | c));
                         code.push(delta as i8 as u8);
                     } else {
-                        let next_pc = code.len().saturating_add(5);
+                        let (inst_len, label) = if cc_opt.is_some() {
+                            (6, "jcc")
+                        } else {
+                            (5, "jmp")
+                        };
+                        let next_pc = code.len().saturating_add(inst_len);
                         let delta = label_off[*target] as isize - next_pc as isize;
                         let rel32 = i32::try_from(delta).map_err(|_| {
-                            CallError::new("E_FAST_BRANCH_RANGE", "jmp target exceeds i32 range")
+                            CallError::new(
+                                "E_FAST_BRANCH_RANGE",
+                                format!("{label} target exceeds i32 range"),
+                            )
                         })?;
-                        code.push(0xE9);
-                        code.extend_from_slice(&rel32.to_le_bytes());
-                    }
-                }
-                AsmItem::Jcc(cc, target) => {
-                    if is_short[idx] {
-                        let next_pc = code.len().saturating_add(2);
-                        let delta = label_off[*target] as isize - next_pc as isize;
-                        code.push(0x70 | (*cc as u8));
-                        code.push(delta as i8 as u8);
-                    } else {
-                        let next_pc = code.len().saturating_add(6);
-                        let delta = label_off[*target] as isize - next_pc as isize;
-                        let rel32 = i32::try_from(delta).map_err(|_| {
-                            CallError::new("E_FAST_BRANCH_RANGE", "jcc target exceeds i32 range")
-                        })?;
-                        code.push(0x0F);
-                        code.push(0x80 | (*cc as u8));
+                        if let Some(c) = cc_opt {
+                            code.push(0x0F);
+                            code.push(0x80 | c);
+                        } else {
+                            code.push(0xE9);
+                        }
                         code.extend_from_slice(&rel32.to_le_bytes());
                     }
                 }
@@ -7313,23 +7248,15 @@ impl<'a> Codegen<'a> {
         };
         let mut cache_opt = cache;
         match cond {
-            CondExpr::NonZero(s) => {
+            CondExpr::NonZero(s) | CondExpr::SignNonNeg(s) | CondExpr::SignNeg(s) => {
+                let (t_cc, f_cc) = match cond {
+                    CondExpr::NonZero(_) => (Jcc::Ne, Jcc::E),
+                    CondExpr::SignNonNeg(_) => (Jcc::Ns, Jcc::S),
+                    _ => (Jcc::S, Jcc::Ns),
+                };
                 let r = get_r(s, &[], &mut cache_opt, &mut self.asm, self.stats)?;
                 self.asm.test_r64_r64(r, r);
-                self.asm
-                    .jcc(if jump_if_true { Jcc::Ne } else { Jcc::E }, target);
-            }
-            CondExpr::SignNonNeg(s) => {
-                let r = get_r(s, &[], &mut cache_opt, &mut self.asm, self.stats)?;
-                self.asm.test_r64_r64(r, r);
-                self.asm
-                    .jcc(if jump_if_true { Jcc::Ns } else { Jcc::S }, target);
-            }
-            CondExpr::SignNeg(s) => {
-                let r = get_r(s, &[], &mut cache_opt, &mut self.asm, self.stats)?;
-                self.asm.test_r64_r64(r, r);
-                self.asm
-                    .jcc(if jump_if_true { Jcc::S } else { Jcc::Ns }, target);
+                self.asm.jcc(if jump_if_true { t_cc } else { f_cc }, target);
             }
             CondExpr::TestImm { lhs, imm, nonzero } => {
                 let r = get_r(lhs, &[], &mut cache_opt, &mut self.asm, self.stats)?;
@@ -7678,14 +7605,7 @@ impl<'a> Codegen<'a> {
             } else {
                 // Maximal straight-line run `[i..end)`!
                 let start = i;
-                while i < stmts.len()
-                    && !matches!(
-                        stmts[i],
-                        FastStmt::IfNz { .. } | FastStmt::ForLoop { .. } | FastStmt::BreakIf { .. }
-                    )
-                {
-                    i += 1;
-                }
+                i = straight_line_run_end(stmts, start);
                 let run = &stmts[start..i];
                 let run_la = &live_after[start..i];
                 let run_out = &live_after[i - 1];
@@ -7815,12 +7735,7 @@ impl<'a> Codegen<'a> {
         let two_streams = streams.len() == 2;
         let cursor_home = self.plan.homes.get(&cursor_slot).copied();
         let cursor_is_reg = matches!(cursor_home, Some(Home::Reg(_)));
-        let mut excl = vec![cursor_slot];
-        if let Some(cs) = countdown_slot {
-            excl.push(cs);
-        } else {
-            excl.push(iter_slot);
-        }
+        let excl = vec![cursor_slot, countdown_slot.unwrap_or(iter_slot)];
         let need_borrowed = 3usize + usize::from(two_streams) + usize::from(!cursor_is_reg);
         let borrowed = self.pick_borrowed_caller_regs(&excl, need_borrowed);
         if borrowed.len() < need_borrowed {
@@ -7844,23 +7759,9 @@ impl<'a> Codegen<'a> {
         };
 
         // Read Phase: stash all read-only inputs into xmm0..xmm10 BEFORE saving/overwriting borrowed GPRs!
-        match streams[0].target {
-            AutoVecTarget::SlotByte(s) => self.load_home_to_xmm(0, s),
-            AutoVecTarget::ConstByte(b) => {
-                self.asm.mov_r64_imm64(SCRATCH, u64::from(b));
-                self.asm.vmovq_xmm_r64(0, SCRATCH);
-            }
-        }
-        self.asm.vpbroadcastb_ymm_xmm(0, 0);
+        self.emit_broadcast_scan_target(0, &streams[0].target);
         if two_streams {
-            match streams[1].target {
-                AutoVecTarget::SlotByte(s) => self.load_home_to_xmm(1, s),
-                AutoVecTarget::ConstByte(b) => {
-                    self.asm.mov_r64_imm64(SCRATCH, u64::from(b));
-                    self.asm.vmovq_xmm_r64(1, SCRATCH);
-                }
-            }
-            self.asm.vpbroadcastb_ymm_xmm(1, 1);
+            self.emit_broadcast_scan_target(1, &streams[1].target);
         }
         self.load_home_to_xmm(6, streams[0].base);
         if two_streams {
@@ -7974,28 +7875,7 @@ impl<'a> Codegen<'a> {
         self.asm.vex_alu_rrr(Avx2RrrOp::Pcmpeqb, true, 2, 2, 0);
         self.asm.vex_alu_rrr(Avx2RrrOp::Pcmpeqb, true, 3, 3, 0);
         if let Some(rb2) = r_b2 {
-            self.asm.vmovdqu_ymm_mem(
-                4,
-                MemAddr::BaseIdxDisp {
-                    base: rb2,
-                    idx: r_p,
-                    scale: 1,
-                    disp: d1,
-                },
-            );
-            self.asm.vmovdqu_ymm_mem(
-                5,
-                MemAddr::BaseIdxDisp {
-                    base: rb2,
-                    idx: r_p,
-                    scale: 1,
-                    disp: d1 + 32,
-                },
-            );
-            self.asm.vex_alu_rrr(Avx2RrrOp::Pcmpeqb, true, 4, 4, 1);
-            self.asm.vex_alu_rrr(Avx2RrrOp::Pcmpeqb, true, 5, 5, 1);
-            self.asm.vex_alu_rrr(Avx2RrrOp::Pand, true, 2, 2, 4);
-            self.asm.vex_alu_rrr(Avx2RrrOp::Pand, true, 3, 3, 5);
+            self.emit_avx2_scan_second_stream_chunks(rb2, r_p, &[(4, 2, d1), (5, 3, d1 + 32)]);
         }
         self.asm.vex_alu_rrr(Avx2RrrOp::Por, true, 4, 2, 3);
         self.asm.vpmovmskb_r32_ymm(SCRATCH, 4);
@@ -8021,17 +7901,7 @@ impl<'a> Codegen<'a> {
         );
         self.asm.vex_alu_rrr(Avx2RrrOp::Pcmpeqb, true, 2, 2, 0);
         if let Some(rb2) = r_b2 {
-            self.asm.vmovdqu_ymm_mem(
-                4,
-                MemAddr::BaseIdxDisp {
-                    base: rb2,
-                    idx: r_p,
-                    scale: 1,
-                    disp: d1,
-                },
-            );
-            self.asm.vex_alu_rrr(Avx2RrrOp::Pcmpeqb, true, 4, 4, 1);
-            self.asm.vex_alu_rrr(Avx2RrrOp::Pand, true, 2, 2, 4);
+            self.emit_avx2_scan_second_stream_chunks(rb2, r_p, &[(4, 2, d1)]);
         }
         self.asm.vpmovmskb_r32_ymm(SCRATCH, 2);
         self.asm.test_r32_r32(SCRATCH, SCRATCH);
@@ -8110,12 +7980,7 @@ impl<'a> Codegen<'a> {
         let cursor_home = self.plan.homes.get(&cursor_slot).copied();
         let acc_home = self.plan.homes.get(&acc_slot).copied();
         let cursor_is_reg = matches!(cursor_home, Some(Home::Reg(_)));
-        let mut excl = vec![cursor_slot, acc_slot];
-        if let Some(cs) = countdown_slot {
-            excl.push(cs);
-        } else {
-            excl.push(iter_slot);
-        }
+        let excl = vec![cursor_slot, acc_slot, countdown_slot.unwrap_or(iter_slot)];
         let need_borrowed = 2usize + usize::from(!cursor_is_reg);
         let borrowed = self.pick_borrowed_caller_regs(&excl, need_borrowed);
         if borrowed.len() < need_borrowed {
@@ -8226,20 +8091,10 @@ impl<'a> Codegen<'a> {
             }
         }
         match acc_home {
-            Some(Home::Reg(ar)) => {
-                if is_u32 {
-                    self.asm.alu_r32_r32(0x01, ar, SCRATCH);
-                } else {
-                    self.asm.add_r64_r64(ar, SCRATCH);
-                }
-            }
+            Some(Home::Reg(ar)) => self.asm.add_r32_or_r64(!is_u32, ar, SCRATCH),
             Some(Home::Stack(off)) => {
                 self.asm.load_stack(r_chunks, off);
-                if is_u32 {
-                    self.asm.alu_r32_r32(0x01, r_chunks, SCRATCH);
-                } else {
-                    self.asm.add_r64_r64(r_chunks, SCRATCH);
-                }
+                self.asm.add_r32_or_r64(!is_u32, r_chunks, SCRATCH);
                 self.asm.store_stack(off, r_chunks);
             }
             None => {}
@@ -8373,6 +8228,101 @@ impl<'a> Codegen<'a> {
         } else {
             self.asm.mov_r64_r64(dst, lhs);
             op(&mut self.asm, dst, rhs);
+        }
+    }
+
+    fn emit_broadcast_scan_target(&mut self, ymm: u8, target: &AutoVecTarget) {
+        match *target {
+            AutoVecTarget::SlotByte(s) => self.load_home_to_xmm(ymm, s),
+            AutoVecTarget::ConstByte(b) => {
+                self.asm.mov_r64_imm64(SCRATCH, u64::from(b));
+                self.asm.vmovq_xmm_r64(ymm, SCRATCH);
+            }
+        }
+        self.asm.vpbroadcastb_ymm_xmm(ymm, ymm);
+    }
+
+    fn emit_avx2_scan_second_stream_chunks(
+        &mut self,
+        base: Reg,
+        idx: Reg,
+        chunks: &[(u8, u8, i32)],
+    ) {
+        for &(tmp_ymm, _, disp) in chunks {
+            self.asm.vmovdqu_ymm_mem(
+                tmp_ymm,
+                MemAddr::BaseIdxDisp {
+                    base,
+                    idx,
+                    scale: 1,
+                    disp,
+                },
+            );
+        }
+        for &(tmp_ymm, _, _) in chunks {
+            self.asm
+                .vex_alu_rrr(Avx2RrrOp::Pcmpeqb, true, tmp_ymm, tmp_ymm, 1);
+        }
+        for &(tmp_ymm, acc_ymm, _) in chunks {
+            self.asm
+                .vex_alu_rrr(Avx2RrrOp::Pand, true, acc_ymm, acc_ymm, tmp_ymm);
+        }
+    }
+
+    fn emit_add_or_lea(&mut self, dr: Reg, lr: Reg, rr: Reg, is_64: bool) {
+        if dr == lr || dr == rr {
+            let rhs = if dr == lr { rr } else { lr };
+            self.asm.add_r32_or_r64(is_64, dr, rhs);
+        } else {
+            let mem = MemAddr::BaseIdxDisp {
+                base: lr,
+                idx: rr,
+                scale: 1,
+                disp: 0,
+            };
+            if is_64 {
+                self.asm.lea_r64(dr, mem);
+            } else {
+                self.asm.lea_r32(dr, mem);
+            }
+        }
+    }
+
+    fn emit_add_sub_imm64(&mut self, is_sub: bool, dr: Reg, lr: Reg, imm: u64) {
+        if let Some(i32v) = fits_i32(imm) {
+            if dr == lr {
+                if is_sub {
+                    self.asm.sub_r64_imm(dr, i32v);
+                } else {
+                    self.asm.add_r64_imm(dr, i32v);
+                }
+            } else if !is_sub {
+                self.asm.lea_r64(
+                    dr,
+                    MemAddr::BaseDisp {
+                        base: lr,
+                        disp: i32v,
+                    },
+                );
+            } else if let Some(neg) = i32v.checked_neg() {
+                self.asm.lea_r64(
+                    dr,
+                    MemAddr::BaseDisp {
+                        base: lr,
+                        disp: neg,
+                    },
+                );
+            } else {
+                self.asm.mov_r64_r64(dr, lr);
+                self.asm.sub_r64_imm(dr, i32v);
+            }
+        } else {
+            let op = if is_sub {
+                X64Asm::sub_r64_r64
+            } else {
+                X64Asm::add_r64_r64
+            };
+            self.emit_imm64_alu_fallback(dr, lr, imm, op);
         }
     }
 
@@ -8836,23 +8786,7 @@ impl<'a> Codegen<'a> {
                     let lr = op_regs[lhs];
                     let rr = op_regs[rhs];
                     match op {
-                        Alu32Op::Add => {
-                            if dr == lr {
-                                self.asm.alu_r32_r32(0x01, dr, rr);
-                            } else if dr == rr {
-                                self.asm.alu_r32_r32(0x01, dr, lr);
-                            } else {
-                                self.asm.lea_r32(
-                                    dr,
-                                    MemAddr::BaseIdxDisp {
-                                        base: lr,
-                                        idx: rr,
-                                        scale: 1,
-                                        disp: 0,
-                                    },
-                                );
-                            }
-                        }
+                        Alu32Op::Add => self.emit_add_or_lea(dr, lr, rr, false),
                         Alu32Op::Sub => {
                             if dr == lr {
                                 self.asm.alu_r32_r32(0x29, dr, rr);
@@ -8959,23 +8893,7 @@ impl<'a> Codegen<'a> {
                     let lr = op_regs[lhs];
                     let rr = op_regs[rhs];
                     match op {
-                        ScalarBinOp::Add => {
-                            if dr == lr {
-                                self.asm.add_r64_r64(dr, rr);
-                            } else if dr == rr {
-                                self.asm.add_r64_r64(dr, lr);
-                            } else {
-                                self.asm.lea_r64(
-                                    dr,
-                                    MemAddr::BaseIdxDisp {
-                                        base: lr,
-                                        idx: rr,
-                                        scale: 1,
-                                        disp: 0,
-                                    },
-                                );
-                            }
-                        }
+                        ScalarBinOp::Add => self.emit_add_or_lea(dr, lr, rr, true),
                         ScalarBinOp::Sub => {
                             if dr == lr {
                                 self.asm.sub_r64_r64(dr, rr);
@@ -9026,42 +8944,8 @@ impl<'a> Codegen<'a> {
                 if let Some(dr) = dst_r {
                     let lr = op_regs[lhs];
                     match op {
-                        ScalarBinOp::Add => {
-                            if let Some(i32v) = fits_i32(*imm) {
-                                if dr == lr {
-                                    self.asm.add_r64_imm(dr, i32v);
-                                } else {
-                                    self.asm.lea_r64(
-                                        dr,
-                                        MemAddr::BaseDisp {
-                                            base: lr,
-                                            disp: i32v,
-                                        },
-                                    );
-                                }
-                            } else {
-                                self.emit_imm64_alu_fallback(dr, lr, *imm, X64Asm::add_r64_r64);
-                            }
-                        }
-                        ScalarBinOp::Sub => {
-                            if let Some(i32v) = fits_i32(*imm) {
-                                if dr == lr {
-                                    self.asm.sub_r64_imm(dr, i32v);
-                                } else if let Some(neg) = i32v.checked_neg() {
-                                    self.asm.lea_r64(
-                                        dr,
-                                        MemAddr::BaseDisp {
-                                            base: lr,
-                                            disp: neg,
-                                        },
-                                    );
-                                } else {
-                                    self.asm.mov_r64_r64(dr, lr);
-                                    self.asm.sub_r64_imm(dr, i32v);
-                                }
-                            } else {
-                                self.emit_imm64_alu_fallback(dr, lr, *imm, X64Asm::sub_r64_r64);
-                            }
+                        ScalarBinOp::Add | ScalarBinOp::Sub => {
+                            self.emit_add_sub_imm64(*op == ScalarBinOp::Sub, dr, lr, *imm);
                         }
                         ScalarBinOp::Mul => {
                             if let Some(i32v) = fits_i32(*imm) {
@@ -9492,20 +9376,20 @@ const TV_CFG_CALLEE_SAVED: [u16; 5] = [3, 10, 11, 12, 13];
 const TV_CFG_ABI_ARGS: [u16; 6] = [5, 4, 2, 1, 6, 7];
 const TV_CFG_SCRATCH: u16 = 9; // R11
 
-fn tv_put_u8(buf: &mut [u8], off: usize, v: u8) {
-    buf[off] = v;
+fn tv_put_bytes<const N: usize>(buf: &mut [u8], off: usize, bytes: [u8; N]) {
+    buf[off..off + N].copy_from_slice(&bytes);
 }
 
 fn tv_put_u16(buf: &mut [u8], off: usize, v: u16) {
-    buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    tv_put_bytes(buf, off, v.to_le_bytes());
 }
 
 fn tv_put_u32(buf: &mut [u8], off: usize, v: u32) {
-    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    tv_put_bytes(buf, off, v.to_le_bytes());
 }
 
 fn tv_put_u64(buf: &mut [u8], off: usize, v: u64) {
-    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    tv_put_bytes(buf, off, v.to_le_bytes());
 }
 
 fn tv_cfg_reg_id(r: Reg) -> Option<u16> {
@@ -9663,12 +9547,12 @@ impl TvCfgBuilder {
         }
 
         let mut used_cs_ids = BTreeSet::new();
-        for &r in &plan.used_callee_regs {
+        let mut record_cs_reg = |r: Reg, role: &str| -> Result<(), CallError> {
             let cid = tv_cfg_reg_id(r).ok_or_else(|| {
                 CallError::new(
                     "E_FAST_TV_UNMODELED_REG",
                     format!(
-                        "TV CFG witness cannot model callee-saved register {} (not in tv_cfg_regalloc 14-reg model; refusing fake stack-slot lie)",
+                        "TV CFG witness cannot model {role} register {} (not in tv_cfg_regalloc 14-reg model; refusing fake stack-slot lie)",
                         r.name()
                     ),
                 )
@@ -9676,22 +9560,15 @@ impl TvCfgBuilder {
             if TV_CFG_CALLEE_SAVED.contains(&cid) {
                 used_cs_ids.insert(cid);
             }
+            Ok(())
+        };
+        for &r in &plan.used_callee_regs {
+            record_cs_reg(r, "callee-saved")?;
         }
         // Also ensure any callee-saved reg appearing in `plan.homes` is saved!
         for &h in plan.homes.values() {
             if let Home::Reg(r) = h {
-                let cid = tv_cfg_reg_id(r).ok_or_else(|| {
-                    CallError::new(
-                        "E_FAST_TV_UNMODELED_REG",
-                        format!(
-                            "TV CFG witness cannot model allocated register {} (not in tv_cfg_regalloc 14-reg model; refusing fake stack-slot lie)",
-                            r.name()
-                        ),
-                    )
-                })?;
-                if TV_CFG_CALLEE_SAVED.contains(&cid) {
-                    used_cs_ids.insert(cid);
-                }
+                record_cs_reg(r, "allocated")?;
             }
         }
 
@@ -10140,23 +10017,9 @@ impl TvCfgBuilder {
                         return;
                     }
                     if let Some(opb) = tv_cfg_binop_code(*op) {
-                        let lr = self.ensure_var_in_reg(*lhs, None);
-                        let rr = if lhs == rhs {
-                            lr
-                        } else {
-                            self.ensure_var_in_reg(*rhs, Some(lr))
-                        };
-                        let (dr, sp) = self.dst_target(*dst);
-                        self.emit_src_binop(opb, *dst as u32, *lhs as u32, *rhs as u32, dr, lr, rr);
-                        if let Some(sl) = sp {
-                            self.emit_spill(sl, dr);
-                        }
+                        self.emit_binop_rr_and_maybe_spill(opb, *dst, *lhs, *rhs);
                     } else {
-                        let (dr, sp) = self.dst_target(*dst);
-                        self.emit_src_const(*dst as u32, dr, 0);
-                        if let Some(sl) = sp {
-                            self.emit_spill(sl, dr);
-                        }
+                        self.emit_const_and_maybe_spill(*dst, 0);
                     }
                     self.covered_stmts += 1;
                 }
@@ -10165,18 +10028,7 @@ impl TvCfgBuilder {
                         self.budget_hit = true;
                         return;
                     }
-                    let opb = tv_cfg_alu32_code(*op);
-                    let lr = self.ensure_var_in_reg(*lhs, None);
-                    let rr = if lhs == rhs {
-                        lr
-                    } else {
-                        self.ensure_var_in_reg(*rhs, Some(lr))
-                    };
-                    let (dr, sp) = self.dst_target(*dst);
-                    self.emit_src_binop(opb, *dst as u32, *lhs as u32, *rhs as u32, dr, lr, rr);
-                    if let Some(sl) = sp {
-                        self.emit_spill(sl, dr);
-                    }
+                    self.emit_binop_rr_and_maybe_spill(tv_cfg_alu32_code(*op), *dst, *lhs, *rhs);
                     self.covered_stmts += 1;
                 }
                 FastStmt::BinOpImm { op, dst, lhs, imm } => {
@@ -10204,11 +10056,7 @@ impl TvCfgBuilder {
                             self.emit_spill(sl, dr);
                         }
                     } else {
-                        let (dr, sp) = self.dst_target(*dst);
-                        self.emit_src_const(*dst as u32, dr, 0);
-                        if let Some(sl) = sp {
-                            self.emit_spill(sl, dr);
-                        }
+                        self.emit_const_and_maybe_spill(*dst, 0);
                     }
                     self.covered_stmts += 1;
                 }
@@ -10397,49 +10245,78 @@ impl TvCfgBuilder {
             self.covered_stmts,
         )
     }
+    fn emit_binop_rr_and_maybe_spill(&mut self, opb: u16, dst: usize, lhs: usize, rhs: usize) {
+        let lr = self.ensure_var_in_reg(lhs, None);
+        let rr = if lhs == rhs {
+            lr
+        } else {
+            self.ensure_var_in_reg(rhs, Some(lr))
+        };
+        let (dr, sp) = self.dst_target(dst);
+        self.emit_src_binop(opb, dst as u32, lhs as u32, rhs as u32, dr, lr, rr);
+        if let Some(sl) = sp {
+            self.emit_spill(sl, dr);
+        }
+    }
+
+    fn emit_const_and_maybe_spill(&mut self, dst: usize, imm: u64) {
+        let (dr, sp) = self.dst_target(dst);
+        self.emit_src_const(dst as u32, dr, imm);
+        if let Some(sl) = sp {
+            self.emit_spill(sl, dr);
+        }
+    }
+}
+
+impl PeepX86InsnRec {
+    fn encode_into(&self, buf: &mut [u8], off: usize) {
+        tv_put_u16(buf, off, self.opcode);
+        tv_put_bytes(
+            buf,
+            off + 2,
+            [
+                self.width, self.dst, self.src1, self.src2, self.scale, self.pad,
+            ],
+        );
+        tv_put_u64(buf, off + 8, self.imm);
+    }
+}
+
+impl PeepRuleRec {
+    fn encode_into(&self, buf: &mut [u8], rb: usize) {
+        tv_put_u16(buf, rb, self.rule_kind);
+        tv_put_u16(buf, rb + 2, self.subform);
+        tv_put_u16(buf, rb + 4, self.live_out_regs);
+        tv_put_bytes(
+            buf,
+            rb + 6,
+            [
+                self.flags_live_out,
+                self.before.len() as u8,
+                u8::from(self.after.is_some()),
+            ],
+        );
+        for (i, ins) in self.before.iter().enumerate() {
+            ins.encode_into(buf, rb + 16 + i * 16);
+        }
+        if let Some(a) = self.after {
+            a.encode_into(buf, rb + 96);
+        }
+        tv_put_u64(buf, rb + 112, self.rule_isa_req);
+    }
 }
 
 fn encode_peep_batch_buf(host_isa_features: u64, rules: &[PeepRuleRec]) -> FastTvWitness {
     let mut buf = vec![0u8; FAST_TV_WITNESS_BYTES];
-    tv_put_u64(&mut buf, 0, TV_PEEP_MAGIC);
-    tv_put_u64(&mut buf, 8, rules.len() as u64);
-    tv_put_u64(&mut buf, 16, host_isa_features);
-    tv_put_u64(&mut buf, 24, 0);
-
-    for (idx, r) in rules.iter().enumerate() {
-        let rb = 32 + idx * 120;
-        tv_put_u16(&mut buf, rb, r.rule_kind);
-        tv_put_u16(&mut buf, rb + 2, r.subform);
-        tv_put_u16(&mut buf, rb + 4, r.live_out_regs);
-        tv_put_u8(&mut buf, rb + 6, r.flags_live_out);
-        tv_put_u8(&mut buf, rb + 7, r.before.len() as u8);
-        tv_put_u8(&mut buf, rb + 8, u8::from(r.after.is_some()));
-
-        for (i, ins) in r.before.iter().enumerate() {
-            let ib = rb + 16 + i * 16;
-            tv_put_u16(&mut buf, ib, ins.opcode);
-            tv_put_u8(&mut buf, ib + 2, ins.width);
-            tv_put_u8(&mut buf, ib + 3, ins.dst);
-            tv_put_u8(&mut buf, ib + 4, ins.src1);
-            tv_put_u8(&mut buf, ib + 5, ins.src2);
-            tv_put_u8(&mut buf, ib + 6, ins.scale);
-            tv_put_u8(&mut buf, ib + 7, ins.pad);
-            tv_put_u64(&mut buf, ib + 8, ins.imm);
-        }
-        if let Some(a) = r.after {
-            let ab = rb + 96;
-            tv_put_u16(&mut buf, ab, a.opcode);
-            tv_put_u8(&mut buf, ab + 2, a.width);
-            tv_put_u8(&mut buf, ab + 3, a.dst);
-            tv_put_u8(&mut buf, ab + 4, a.src1);
-            tv_put_u8(&mut buf, ab + 5, a.src2);
-            tv_put_u8(&mut buf, ab + 6, a.scale);
-            tv_put_u8(&mut buf, ab + 7, a.pad);
-            tv_put_u64(&mut buf, ab + 8, a.imm);
-        }
-        tv_put_u64(&mut buf, rb + 112, r.rule_isa_req);
+    for (slot, val) in [TV_PEEP_MAGIC, rules.len() as u64, host_isa_features, 0]
+        .into_iter()
+        .enumerate()
+    {
+        tv_put_u64(&mut buf, slot * 8, val);
     }
-
+    for (idx, r) in rules.iter().enumerate() {
+        r.encode_into(&mut buf, 32 + idx * 120);
+    }
     FastTvWitness {
         checker: FastTvCheckerKind::PeepholeEquiv,
         bytes: buf,

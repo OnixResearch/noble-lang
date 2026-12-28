@@ -27,6 +27,26 @@ use serde::Serialize;
 use crate::aarch64_typed::{
     decode_stream, encode, A64Cond, A64EncodeError, A64Inst, A64PairMode, A64Reg,
 };
+use crate::nssa_call_emit::ensure_or;
+use crate::shared_ra::mir::MirBinOp;
+use crate::store_world_emit::align_up_16;
+
+fn ensure_a64_tv(cond: bool, detail: impl FnOnce() -> String) -> Result<(), Aarch64LowerError> {
+    ensure_or(cond, || Aarch64LowerError::TranslationValidationFailed {
+        detail: detail(),
+    })
+}
+
+fn ensure_a64_sp(
+    cond: bool,
+    pc_offset: usize,
+    detail: impl FnOnce() -> String,
+) -> Result<(), Aarch64LowerError> {
+    ensure_or(cond, || Aarch64LowerError::StackPointerViolation {
+        pc_offset,
+        detail: detail(),
+    })
+}
 
 /// Official FNV-1a 64-bit offset basis (`0xcbf29ce484222325`).
 pub const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -403,21 +423,18 @@ impl A64TvWitness {
         differential_cases_passed: usize,
         symbolic_verified: bool,
     ) -> Result<Self, Aarch64LowerError> {
-        if emitted_machine_bytes.is_empty() || emitted_machine_bytes.len() % 4 != 0 {
-            return Err(Aarch64LowerError::TranslationValidationFailed {
-                detail: format!(
+        ensure_a64_tv(
+            !emitted_machine_bytes.is_empty() && emitted_machine_bytes.len() % 4 == 0,
+            || {
+                format!(
                     "emitted AArch64 machine bytes length {} is empty or not 4-byte aligned",
                     emitted_machine_bytes.len()
-                ),
-            });
-        }
-        if static_stack_bound_bytes % 16 != 0 {
-            return Err(Aarch64LowerError::TranslationValidationFailed {
-                detail: format!(
-                    "AArch64 static stack bound {static_stack_bound_bytes} is not 16-byte aligned"
-                ),
-            });
-        }
+                )
+            },
+        )?;
+        ensure_a64_tv(static_stack_bound_bytes % 16 == 0, || {
+            format!("AArch64 static stack bound {static_stack_bound_bytes} is not 16-byte aligned")
+        })?;
         let byte_len = emitted_machine_bytes.len();
         let inst_count = byte_len / 4;
         let machine_bytes_blake3 =
@@ -456,20 +473,18 @@ impl A64TvWitness {
     /// Fail-closed cryptographic verification that this witness binds to the EXACT
     /// `emitted_machine_bytes` and that no witness metadata or machine word was tampered with.
     pub fn verify_bytes(&self, emitted_machine_bytes: &[u8]) -> Result<(), Aarch64LowerError> {
-        if emitted_machine_bytes.is_empty() || emitted_machine_bytes.len() % 4 != 0 {
-            return Err(Aarch64LowerError::TranslationValidationFailed {
-                detail: format!(
+        ensure_a64_tv(
+            !emitted_machine_bytes.is_empty() && emitted_machine_bytes.len() % 4 == 0,
+            || {
+                format!(
                     "A64TvWitness cannot bind to invalid machine code length {}",
                     emitted_machine_bytes.len()
-                ),
-            });
-        }
-        if !self.static_cfg_verified || !self.sp_16b_aligned {
-            return Err(Aarch64LowerError::TranslationValidationFailed {
-                detail: "A64TvWitness missing mandatory static_cfg_verified / sp_16b_aligned flags"
-                    .to_string(),
-            });
-        }
+                )
+            },
+        )?;
+        ensure_a64_tv(self.static_cfg_verified && self.sp_16b_aligned, || {
+            "A64TvWitness missing mandatory static_cfg_verified / sp_16b_aligned flags".to_string()
+        })?;
         if self.static_stack_bound_bytes % 16 != 0 {
             return Err(Aarch64LowerError::TranslationValidationFailed {
                 detail: format!(
@@ -737,25 +752,21 @@ pub fn audit_aapcs64_callee_saved(
             }
             A64Inst::Ldp {
                 rt1, rt2, rn, mode, ..
-            } => {
-                check_gpr(pc_offset, rt1)?;
-                check_gpr(pc_offset, rt2)?;
-                if mode != A64PairMode::SignedOffset {
-                    if rn == A64Reg::SP {
-                        return sp_err(
-                            pc_offset,
-                            "writeback LDP on SP not permitted in leaf audit".to_string(),
-                        );
-                    }
-                    check_gpr(pc_offset, rn)?;
-                }
             }
-            A64Inst::Stp { rn, mode, .. } => {
+            | A64Inst::Stp {
+                rt1, rt2, rn, mode, ..
+            } => {
+                let is_ldp = matches!(inst, A64Inst::Ldp { .. });
+                if is_ldp {
+                    check_gpr(pc_offset, rt1)?;
+                    check_gpr(pc_offset, rt2)?;
+                }
                 if mode != A64PairMode::SignedOffset {
+                    let op = if is_ldp { "LDP" } else { "STP" };
                     if rn == A64Reg::SP {
                         return sp_err(
                             pc_offset,
-                            "writeback STP on SP not permitted in leaf audit".to_string(),
+                            format!("writeback {op} on SP not permitted in leaf audit"),
                         );
                     }
                     check_gpr(pc_offset, rn)?;
@@ -876,33 +887,24 @@ pub fn verify_a64_static_cfg_and_sp(
                 detail: format!("branch target overflow at byte offset {pc_offset}"),
             });
         };
-        if tb < 0 {
-            return Err(Aarch64LowerError::TranslationValidationFailed {
-                detail: format!("negative branch target {tb} at byte offset {pc_offset}"),
-            });
-        }
+        ensure_a64_tv(tb >= 0, || {
+            format!("negative branch target {tb} at byte offset {pc_offset}")
+        })?;
         let target_idx = (tb / 4) as usize;
-        if target_idx >= len {
-            return Err(Aarch64LowerError::TranslationValidationFailed {
-                detail: format!(
-                    "branch target inst {target_idx} out of bounds (len={len}) at byte offset {pc_offset}"
-                ),
-            });
-        }
+        ensure_a64_tv(target_idx < len, || {
+            format!(
+                "branch target inst {target_idx} out of bounds (len={len}) at byte offset {pc_offset}"
+            )
+        })?;
         Ok(target_idx)
     };
 
     while let Some((idx, cur_sp)) = worklist.pop() {
         let pc_offset = idx.saturating_mul(4);
         if let Some(prev_sp) = sp_at_pc[idx] {
-            if prev_sp != cur_sp {
-                return Err(Aarch64LowerError::StackPointerViolation {
-                    pc_offset,
-                    detail: format!(
-                        "path-dependent SP depth mismatch at join point ({prev_sp} vs {cur_sp})"
-                    ),
-                });
-            }
+            ensure_a64_sp(prev_sp == cur_sp, pc_offset, || {
+                format!("path-dependent SP depth mismatch at join point ({prev_sp} vs {cur_sp})")
+            })?;
             continue;
         }
         sp_at_pc[idx] = Some(cur_sp);
@@ -911,15 +913,15 @@ pub fn verify_a64_static_cfg_and_sp(
         let mut next_sp = cur_sp;
 
         let check_sp_access = |width_label: &str, width_bytes: i64, byte_offset: u16| {
-            if cur_sp % 16 != 0 || i64::from(byte_offset) + width_bytes > cur_sp {
-                return Err(Aarch64LowerError::StackPointerViolation {
-                    pc_offset,
-                    detail: format!(
+            ensure_a64_sp(
+                cur_sp % 16 == 0 && i64::from(byte_offset) + width_bytes <= cur_sp,
+                pc_offset,
+                || {
+                    format!(
                         "{width_label} stack access [sp, #{byte_offset}] outside frame {cur_sp} B"
-                    ),
-                });
-            }
-            Ok(())
+                    )
+                },
+            )
         };
 
         // Validate SP alignment & bounds for any SP-relative load/store or SP adjustment.
@@ -928,32 +930,24 @@ pub fn verify_a64_static_cfg_and_sp(
                 rd: A64Reg::SP,
                 rn: A64Reg::SP,
                 imm12,
-            } => {
-                if imm12 % 16 != 0 {
-                    return Err(Aarch64LowerError::StackPointerViolation {
-                        pc_offset,
-                        detail: format!("SP decrement {imm12} breaks 16-byte alignment"),
-                    });
-                }
-                next_sp = cur_sp.saturating_add(i64::from(imm12));
             }
-            A64Inst::AddImm {
+            | A64Inst::AddImm {
                 rd: A64Reg::SP,
                 rn: A64Reg::SP,
                 imm12,
             } => {
-                if imm12 % 16 != 0 {
-                    return Err(Aarch64LowerError::StackPointerViolation {
-                        pc_offset,
-                        detail: format!("SP increment {imm12} breaks 16-byte alignment"),
-                    });
-                }
-                next_sp = cur_sp.saturating_sub(i64::from(imm12));
-                if next_sp < 0 {
-                    return Err(Aarch64LowerError::StackPointerViolation {
-                        pc_offset,
-                        detail: format!("SP underflow below caller frame ({next_sp})"),
-                    });
+                let is_sub = matches!(inst, A64Inst::SubImm { .. });
+                ensure_a64_sp(imm12 % 16 == 0, pc_offset, || {
+                    let dir = if is_sub { "decrement" } else { "increment" };
+                    format!("SP {dir} {imm12} breaks 16-byte alignment")
+                })?;
+                if is_sub {
+                    next_sp = cur_sp.saturating_add(i64::from(imm12));
+                } else {
+                    next_sp = cur_sp.saturating_sub(i64::from(imm12));
+                    ensure_a64_sp(next_sp >= 0, pc_offset, || {
+                        format!("SP underflow below caller frame ({next_sp})")
+                    })?;
                 }
             }
             A64Inst::LdrU8 {
@@ -1036,12 +1030,9 @@ pub fn verify_a64_static_cfg_and_sp(
 
         match inst {
             A64Inst::Ret { .. } => {
-                if next_sp != 0 {
-                    return Err(Aarch64LowerError::StackPointerViolation {
-                        pc_offset,
-                        detail: format!("reachable RET with unbalanced SP depth {next_sp}"),
-                    });
-                }
+                ensure_a64_sp(next_sp == 0, pc_offset, || {
+                    format!("reachable RET with unbalanced SP depth {next_sp}")
+                })?;
                 saw_reachable_ret = true;
             }
             A64Inst::B { byte_offset } => {
@@ -1053,23 +1044,19 @@ pub fn verify_a64_static_cfg_and_sp(
             | A64Inst::Cbnz { byte_offset, .. } => {
                 let tgt = resolve_target(idx, byte_offset)?;
                 worklist.push((tgt, next_sp));
-                if idx + 1 >= len {
-                    return Err(Aarch64LowerError::TranslationValidationFailed {
-                        detail: format!(
-                            "conditional branch fallthrough past end of code at byte offset {pc_offset}"
-                        ),
-                    });
-                }
+                ensure_a64_tv(idx + 1 < len, || {
+                    format!(
+                        "conditional branch fallthrough past end of code at byte offset {pc_offset}"
+                    )
+                })?;
                 worklist.push((idx + 1, next_sp));
             }
             _ => {
-                if idx + 1 >= len {
-                    return Err(Aarch64LowerError::TranslationValidationFailed {
-                        detail: format!(
-                            "instruction stream falls off end without RET/B at byte offset {pc_offset}"
-                        ),
-                    });
-                }
+                ensure_a64_tv(idx + 1 < len, || {
+                    format!(
+                        "instruction stream falls off end without RET/B at byte offset {pc_offset}"
+                    )
+                })?;
                 worklist.push((idx + 1, next_sp));
             }
         }
@@ -2081,19 +2068,21 @@ impl TypedA64Builder {
         self.labels.insert(name.to_string(), self.insts.len());
     }
 
-    fn emit_b(&mut self, label: &str) {
+    fn push_branch_fixup(&mut self, build: impl FnOnce(usize) -> TypedBranchFixup) {
         let inst_idx = self.insts.len();
         self.insts.push(A64Inst::Nop);
-        self.fixups.push(TypedBranchFixup::B {
+        self.fixups.push(build(inst_idx));
+    }
+
+    fn emit_b(&mut self, label: &str) {
+        self.push_branch_fixup(|inst_idx| TypedBranchFixup::B {
             inst_idx,
             label: label.to_string(),
         });
     }
 
     fn emit_bcond(&mut self, cond: A64Cond, label: &str) {
-        let inst_idx = self.insts.len();
-        self.insts.push(A64Inst::Nop);
-        self.fixups.push(TypedBranchFixup::BCond {
+        self.push_branch_fixup(|inst_idx| TypedBranchFixup::BCond {
             inst_idx,
             cond,
             label: label.to_string(),
@@ -2101,9 +2090,7 @@ impl TypedA64Builder {
     }
 
     fn emit_cbz(&mut self, rt: A64Reg, label: &str) {
-        let inst_idx = self.insts.len();
-        self.insts.push(A64Inst::Nop);
-        self.fixups.push(TypedBranchFixup::Cbz {
+        self.push_branch_fixup(|inst_idx| TypedBranchFixup::Cbz {
             inst_idx,
             rt,
             label: label.to_string(),
@@ -2111,9 +2098,7 @@ impl TypedA64Builder {
     }
 
     fn emit_cbnz(&mut self, rt: A64Reg, label: &str) {
-        let inst_idx = self.insts.len();
-        self.insts.push(A64Inst::Nop);
-        self.fixups.push(TypedBranchFixup::Cbnz {
+        self.push_branch_fixup(|inst_idx| TypedBranchFixup::Cbnz {
             inst_idx,
             rt,
             label: label.to_string(),
@@ -2213,10 +2198,6 @@ fn compute_branch_byte_offset(
         .ok_or_else(|| Aarch64LowerError::BranchOffsetOverflow {
             label: label.to_string(),
         })
-}
-
-const fn align_up_16(n: usize) -> usize {
-    (n + 15) & !15
 }
 
 fn slot_loc(slot: usize, num_slots: usize) -> Result<SlotLoc, Aarch64LowerError> {
@@ -2695,67 +2676,37 @@ fn sw_stmt_features(stmt: &StoreWorldStmt) -> (bool, bool, bool) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum SymOp {
-    Add,
-    Sub,
-    Mul,
-    Band,
-    Bor,
-    Bxor,
-    Shl,
-    Shr,
+    Mir(MirBinOp),
     Asr,
-    Eq,
-    Ne,
-    Ult,
-    Ule,
-    Slt,
-    Sle,
 }
 
 impl SymOp {
     const fn from_scalar(op: ScalarBinOp) -> Self {
-        match op {
-            ScalarBinOp::Add => Self::Add,
-            ScalarBinOp::Sub => Self::Sub,
-            ScalarBinOp::Mul => Self::Mul,
-            ScalarBinOp::Band => Self::Band,
-            ScalarBinOp::Bor => Self::Bor,
-            ScalarBinOp::Bxor => Self::Bxor,
-            ScalarBinOp::Shl => Self::Shl,
-            ScalarBinOp::Shr => Self::Shr,
-            ScalarBinOp::Eq => Self::Eq,
-            ScalarBinOp::Ne => Self::Ne,
-            ScalarBinOp::Ult => Self::Ult,
-            ScalarBinOp::Ule => Self::Ule,
-            ScalarBinOp::Slt => Self::Slt,
-            ScalarBinOp::Sle => Self::Sle,
-        }
+        Self::Mir(MirBinOp::from_scalar(op))
     }
 
     const fn is_commutative(self) -> bool {
-        matches!(
-            self,
-            Self::Add | Self::Mul | Self::Band | Self::Bor | Self::Bxor | Self::Eq | Self::Ne
-        )
+        matches!(self, Self::Mir(m) if m.is_commutative())
     }
 
     fn eval_const(self, a: u64, b: u64) -> u64 {
         match self {
-            Self::Add => a.wrapping_add(b),
-            Self::Sub => a.wrapping_sub(b),
-            Self::Mul => a.wrapping_mul(b),
-            Self::Band => a & b,
-            Self::Bor => a | b,
-            Self::Bxor => a ^ b,
-            Self::Shl => a << ((b & 63) as u32),
-            Self::Shr => a >> ((b & 63) as u32),
+            Self::Mir(MirBinOp::Add) => a.wrapping_add(b),
+            Self::Mir(MirBinOp::Sub) => a.wrapping_sub(b),
+            Self::Mir(MirBinOp::Mul) => a.wrapping_mul(b),
+            Self::Mir(MirBinOp::Band) => a & b,
+            Self::Mir(MirBinOp::Bor) => a | b,
+            Self::Mir(MirBinOp::Bxor) => a ^ b,
+            Self::Mir(MirBinOp::Shl) => a << ((b & 63) as u32),
+            Self::Mir(MirBinOp::Shr) => a >> ((b & 63) as u32),
             Self::Asr => ((a as i64) >> ((b & 63) as u32)) as u64,
-            Self::Eq => u64::from(a == b),
-            Self::Ne => u64::from(a != b),
-            Self::Ult => u64::from(a < b),
-            Self::Ule => u64::from(a <= b),
-            Self::Slt => u64::from((a as i64) < (b as i64)),
-            Self::Sle => u64::from((a as i64) <= (b as i64)),
+            Self::Mir(MirBinOp::Eq) => u64::from(a == b),
+            Self::Mir(MirBinOp::Ne) => u64::from(a != b),
+            Self::Mir(MirBinOp::Ult) => u64::from(a < b),
+            Self::Mir(MirBinOp::Ule) => u64::from(a <= b),
+            Self::Mir(MirBinOp::Slt) => u64::from((a as i64) < (b as i64)),
+            Self::Mir(MirBinOp::Sle) => u64::from((a as i64) <= (b as i64)),
+            Self::Mir(MirBinOp::Udiv | MirBinOp::Urem | MirBinOp::Rol) => unreachable!(),
         }
     }
 }
@@ -2807,7 +2758,7 @@ impl SymDag {
             core::mem::swap(&mut lhs, &mut rhs);
         }
         match op {
-            SymOp::Add => {
+            SymOp::Mir(MirBinOp::Add) => {
                 if self.as_const(lhs) == Some(0) {
                     return rhs;
                 }
@@ -2816,10 +2767,10 @@ impl SymDag {
                 }
                 if lhs == rhs {
                     let one = self.c(1);
-                    return self.bin(SymOp::Shl, lhs, one);
+                    return self.bin(SymOp::Mir(MirBinOp::Shl), lhs, one);
                 }
             }
-            SymOp::Sub => {
+            SymOp::Mir(MirBinOp::Sub) => {
                 if self.as_const(rhs) == Some(0) {
                     return lhs;
                 }
@@ -2827,7 +2778,7 @@ impl SymDag {
                     return self.c(0);
                 }
             }
-            SymOp::Mul => {
+            SymOp::Mir(MirBinOp::Mul) => {
                 if self.as_const(lhs) == Some(0) || self.as_const(rhs) == Some(0) {
                     return self.c(0);
                 }
@@ -2837,44 +2788,35 @@ impl SymDag {
                 if self.as_const(rhs) == Some(1) {
                     return lhs;
                 }
-                if self.as_const(rhs) == Some(2) {
+                let double_arg = if self.as_const(rhs) == Some(2) {
+                    Some(lhs)
+                } else if self.as_const(lhs) == Some(2) {
+                    Some(rhs)
+                } else {
+                    None
+                };
+                if let Some(arg) = double_arg {
                     let one = self.c(1);
-                    return self.bin(SymOp::Shl, lhs, one);
-                }
-                if self.as_const(lhs) == Some(2) {
-                    let one = self.c(1);
-                    return self.bin(SymOp::Shl, rhs, one);
+                    return self.bin(SymOp::Mir(MirBinOp::Shl), arg, one);
                 }
             }
-            SymOp::Band => {
-                if self.as_const(lhs) == Some(0) || self.as_const(rhs) == Some(0) {
-                    return self.c(0);
+            SymOp::Mir(MirBinOp::Band | MirBinOp::Bor) => {
+                let (absorb, ident) = if matches!(op, SymOp::Mir(MirBinOp::Band)) {
+                    (0, u64::MAX)
+                } else {
+                    (u64::MAX, 0)
+                };
+                if self.as_const(lhs) == Some(absorb) || self.as_const(rhs) == Some(absorb) {
+                    return self.c(absorb);
                 }
-                if self.as_const(lhs) == Some(u64::MAX) {
+                if self.as_const(lhs) == Some(ident) {
                     return rhs;
                 }
-                if self.as_const(rhs) == Some(u64::MAX) {
-                    return lhs;
-                }
-                if lhs == rhs {
+                if self.as_const(rhs) == Some(ident) || lhs == rhs {
                     return lhs;
                 }
             }
-            SymOp::Bor => {
-                if self.as_const(lhs) == Some(0) {
-                    return rhs;
-                }
-                if self.as_const(rhs) == Some(0) {
-                    return lhs;
-                }
-                if self.as_const(lhs) == Some(u64::MAX) || self.as_const(rhs) == Some(u64::MAX) {
-                    return self.c(u64::MAX);
-                }
-                if lhs == rhs {
-                    return lhs;
-                }
-            }
-            SymOp::Bxor => {
+            SymOp::Mir(MirBinOp::Bxor) => {
                 if self.as_const(lhs) == Some(0) {
                     return rhs;
                 }
@@ -2885,7 +2827,7 @@ impl SymDag {
                     return self.c(0);
                 }
             }
-            SymOp::Shl | SymOp::Shr | SymOp::Asr => {
+            SymOp::Mir(MirBinOp::Shl | MirBinOp::Shr) | SymOp::Asr => {
                 if let Some(sh) = self.as_const(rhs) {
                     let masked = sh & 63;
                     if masked == 0 {
@@ -2894,26 +2836,17 @@ impl SymDag {
                     rhs = self.c(masked);
                 }
             }
-            SymOp::Eq => {
+            SymOp::Mir(MirBinOp::Eq | MirBinOp::Ule | MirBinOp::Sle) => {
                 if lhs == rhs {
                     return self.c(1);
                 }
             }
-            SymOp::Ne => {
+            SymOp::Mir(MirBinOp::Ne | MirBinOp::Ult | MirBinOp::Slt) => {
                 if lhs == rhs {
                     return self.c(0);
                 }
             }
-            SymOp::Ult | SymOp::Slt => {
-                if lhs == rhs {
-                    return self.c(0);
-                }
-            }
-            SymOp::Ule | SymOp::Sle => {
-                if lhs == rhs {
-                    return self.c(1);
-                }
-            }
+            SymOp::Mir(MirBinOp::Udiv | MirBinOp::Urem | MirBinOp::Rol) => unreachable!(),
         }
         self.intern(SymNode::Bin(op, lhs, rhs))
     }
@@ -3001,22 +2934,18 @@ fn sym_eval_a64_straight_line(
                     return None;
                 }
             }
-            A64Inst::AddImm { rd, rn, imm12 } => {
+            A64Inst::AddImm { rd, rn, imm12 } | A64Inst::SubImm { rd, rn, imm12 } => {
                 if rn == A64Reg::SP || rd == A64Reg::SP {
                     return None;
                 }
+                let op = if matches!(inst, A64Inst::AddImm { .. }) {
+                    SymOp::Mir(MirBinOp::Add)
+                } else {
+                    SymOp::Mir(MirBinOp::Sub)
+                };
                 let a = read_z(&regs, rn)?;
                 let imm = dag.c(u64::from(imm12));
-                let v = dag.bin(SymOp::Add, a, imm);
-                write_z(&mut regs, rd, v);
-            }
-            A64Inst::SubImm { rd, rn, imm12 } => {
-                if rn == A64Reg::SP || rd == A64Reg::SP {
-                    return None;
-                }
-                let a = read_z(&regs, rn)?;
-                let imm = dag.c(u64::from(imm12));
-                let v = dag.bin(SymOp::Sub, a, imm);
+                let v = dag.bin(op, a, imm);
                 write_z(&mut regs, rd, v);
             }
             A64Inst::SubsImm { rd, rn, imm12 } => {
@@ -3025,7 +2954,7 @@ fn sym_eval_a64_straight_line(
                 }
                 let a = read_z(&regs, rn)?;
                 let b = dag.c(u64::from(imm12));
-                let v = dag.bin(SymOp::Sub, a, b);
+                let v = dag.bin(SymOp::Mir(MirBinOp::Sub), a, b);
                 write_z(&mut regs, rd, v);
                 last_cmp = Some((a, b));
             }
@@ -3039,14 +2968,14 @@ fn sym_eval_a64_straight_line(
             | A64Inst::LsrReg { rd, rn, rm }
             | A64Inst::AsrReg { rd, rn, rm } => {
                 let op = match inst {
-                    A64Inst::AddReg { .. } => SymOp::Add,
-                    A64Inst::SubReg { .. } => SymOp::Sub,
-                    A64Inst::Mul { .. } => SymOp::Mul,
-                    A64Inst::AndReg { .. } => SymOp::Band,
-                    A64Inst::OrrReg { .. } => SymOp::Bor,
-                    A64Inst::EorReg { .. } => SymOp::Bxor,
-                    A64Inst::LslReg { .. } => SymOp::Shl,
-                    A64Inst::LsrReg { .. } => SymOp::Shr,
+                    A64Inst::AddReg { .. } => SymOp::Mir(MirBinOp::Add),
+                    A64Inst::SubReg { .. } => SymOp::Mir(MirBinOp::Sub),
+                    A64Inst::Mul { .. } => SymOp::Mir(MirBinOp::Mul),
+                    A64Inst::AndReg { .. } => SymOp::Mir(MirBinOp::Band),
+                    A64Inst::OrrReg { .. } => SymOp::Mir(MirBinOp::Bor),
+                    A64Inst::EorReg { .. } => SymOp::Mir(MirBinOp::Bxor),
+                    A64Inst::LslReg { .. } => SymOp::Mir(MirBinOp::Shl),
+                    A64Inst::LsrReg { .. } => SymOp::Mir(MirBinOp::Shr),
                     A64Inst::AsrReg { .. } => SymOp::Asr,
                     _ => unreachable!(),
                 };
@@ -3056,7 +2985,7 @@ fn sym_eval_a64_straight_line(
             A64Inst::SubsReg { rd, rn, rm } => {
                 let a = read_z(&regs, rn)?;
                 let b = read_z(&regs, rm)?;
-                let v = dag.bin(SymOp::Sub, a, b);
+                let v = dag.bin(SymOp::Mir(MirBinOp::Sub), a, b);
                 write_z(&mut regs, rd, v);
                 last_cmp = Some((a, b));
             }
@@ -3067,9 +2996,9 @@ fn sym_eval_a64_straight_line(
                     return None;
                 }
                 let op = match inst {
-                    A64Inst::AndImm { .. } => SymOp::Band,
-                    A64Inst::OrrImm { .. } => SymOp::Bor,
-                    A64Inst::EorImm { .. } => SymOp::Bxor,
+                    A64Inst::AndImm { .. } => SymOp::Mir(MirBinOp::Band),
+                    A64Inst::OrrImm { .. } => SymOp::Mir(MirBinOp::Bor),
+                    A64Inst::EorImm { .. } => SymOp::Mir(MirBinOp::Bxor),
                     _ => unreachable!(),
                 };
                 let a = read_z(&regs, rn)?;
@@ -3077,22 +3006,18 @@ fn sym_eval_a64_straight_line(
                 let v = dag.bin(op, a, ic);
                 write_z(&mut regs, rd, v);
             }
-            A64Inst::LslImm { rd, rn, shamt } => {
+            A64Inst::LslImm { rd, rn, shamt }
+            | A64Inst::LsrImm { rd, rn, shamt }
+            | A64Inst::AsrImm { rd, rn, shamt } => {
+                let op = match inst {
+                    A64Inst::LslImm { .. } => SymOp::Mir(MirBinOp::Shl),
+                    A64Inst::LsrImm { .. } => SymOp::Mir(MirBinOp::Shr),
+                    A64Inst::AsrImm { .. } => SymOp::Asr,
+                    _ => unreachable!(),
+                };
                 let a = read_z(&regs, rn)?;
                 let ic = dag.c(u64::from(shamt & 63));
-                let v = dag.bin(SymOp::Shl, a, ic);
-                write_z(&mut regs, rd, v);
-            }
-            A64Inst::LsrImm { rd, rn, shamt } => {
-                let a = read_z(&regs, rn)?;
-                let ic = dag.c(u64::from(shamt & 63));
-                let v = dag.bin(SymOp::Shr, a, ic);
-                write_z(&mut regs, rd, v);
-            }
-            A64Inst::AsrImm { rd, rn, shamt } => {
-                let a = read_z(&regs, rn)?;
-                let ic = dag.c(u64::from(shamt & 63));
-                let v = dag.bin(SymOp::Asr, a, ic);
+                let v = dag.bin(op, a, ic);
                 write_z(&mut regs, rd, v);
             }
             A64Inst::Movz { rd, imm16, hw } => {
@@ -3115,12 +3040,12 @@ fn sym_eval_a64_straight_line(
                 if rn == A64Reg::XZR && rm == A64Reg::XZR {
                     let (a, b) = last_cmp?;
                     let sym_op = match cond {
-                        A64Cond::Ne => SymOp::Eq,
-                        A64Cond::Eq => SymOp::Ne,
-                        A64Cond::Hs => SymOp::Ult,
-                        A64Cond::Hi => SymOp::Ule,
-                        A64Cond::Ge => SymOp::Slt,
-                        A64Cond::Gt => SymOp::Sle,
+                        A64Cond::Ne => SymOp::Mir(MirBinOp::Eq),
+                        A64Cond::Eq => SymOp::Mir(MirBinOp::Ne),
+                        A64Cond::Hs => SymOp::Mir(MirBinOp::Ult),
+                        A64Cond::Hi => SymOp::Mir(MirBinOp::Ule),
+                        A64Cond::Ge => SymOp::Mir(MirBinOp::Slt),
+                        A64Cond::Gt => SymOp::Mir(MirBinOp::Sle),
                         _ => return None,
                     };
                     let v = dag.bin(sym_op, a, b);
@@ -3233,35 +3158,25 @@ fn run_a64_decoded_checked(
             detail: format!("decoded AArch64 execution failed for args={args:?}: {e}"),
         }
     })?;
-    if !post.halted {
-        return Err(Aarch64LowerError::TranslationValidationFailed {
-            detail: format!("decoded AArch64 did not halt via RET for args={args:?}"),
-        });
-    }
-    if post.sp != TV_INIT_SP {
-        return Err(Aarch64LowerError::TranslationValidationFailed {
-            detail: format!(
-                "SP imbalance on RET for args={args:?}: expected 0x{TV_INIT_SP:x}, got 0x{:x}",
-                post.sp
-            ),
-        });
-    }
-    if post.regs[30] != TV_RET_ADDR {
-        return Err(Aarch64LowerError::TranslationValidationFailed {
-            detail: format!(
-                "LR corrupted on RET for args={args:?}: expected 0x{TV_RET_ADDR:x}, got 0x{:x}",
-                post.regs[30]
-            ),
-        });
-    }
+    ensure_a64_tv(post.halted, || {
+        format!("decoded AArch64 did not halt via RET for args={args:?}")
+    })?;
+    ensure_a64_tv(post.sp == TV_INIT_SP, || {
+        format!(
+            "SP imbalance on RET for args={args:?}: expected 0x{TV_INIT_SP:x}, got 0x{:x}",
+            post.sp
+        )
+    })?;
+    ensure_a64_tv(post.regs[30] == TV_RET_ADDR, || {
+        format!(
+            "LR corrupted on RET for args={args:?}: expected 0x{TV_RET_ADDR:x}, got 0x{:x}",
+            post.regs[30]
+        )
+    })?;
     for (idx, reg_num) in (18usize..=29usize).enumerate() {
-        if post.regs[reg_num] != saved[idx] {
-            return Err(Aarch64LowerError::TranslationValidationFailed {
-                detail: format!(
-                    "AAPCS64 callee-saved register x{reg_num} clobbered for args={args:?}"
-                ),
-            });
-        }
+        ensure_a64_tv(post.regs[reg_num] == saved[idx], || {
+            format!("AAPCS64 callee-saved register x{reg_num} clobbered for args={args:?}")
+        })?;
     }
     Ok(post)
 }
@@ -3278,13 +3193,11 @@ fn verify_non_stack_memory_parity(
         }
         let ref_b = ref_mem.get(&addr).copied().unwrap_or(0);
         let got_b = a64_mem.get(&addr).copied().unwrap_or(0);
-        if got_b != ref_b {
-            return Err(Aarch64LowerError::TranslationValidationFailed {
-                detail: format!(
-                    "memory parity mismatch at addr=0x{addr:x} for args={args:?}: ir=0x{ref_b:02x}, a64=0x{got_b:02x}"
-                ),
-            });
-        }
+        ensure_a64_tv(got_b == ref_b, || {
+            format!(
+                "memory parity mismatch at addr=0x{addr:x} for args={args:?}: ir=0x{ref_b:02x}, a64=0x{got_b:02x}"
+            )
+        })?;
         Ok(())
     };
     for &addr in ref_mem.keys().chain(a64_mem.keys()) {
@@ -3381,9 +3294,7 @@ fn generate_tv_vectors(
             u64::MAX,
         ];
         // Uniform corner vectors
-        for &c in &corners {
-            vectors.push((vec![c; n], BTreeMap::new()));
-        }
+        vectors.extend(corners.iter().map(|&c| (vec![c; n], BTreeMap::new())));
         // Per-lane isolation corners (catches dropped/swapped arg registers & single-flag branches)
         let lane_vals = [1u64, 2, 0x8000_0000_0000_0000, u64::MAX];
         for lane in 0..n {
@@ -3449,17 +3360,8 @@ fn generate_tv_vectors(
             for pat in 0..4usize {
                 let mut base_mem = BTreeMap::new();
                 populate_tv_mem_for_mask(&mut base_mem, eff_mask, pat);
-                for &s in &[0u64, 1, 2, 4, 8, 16] {
+                for &s in [0u64, 1, 2, 4, 8, 16].iter().chain(&boundary_scalars) {
                     let mut args = vec![s; n];
-                    for (lane, slot) in args.iter_mut().enumerate() {
-                        if (eff_mask & (1u8 << (lane as u8))) != 0 {
-                            *slot = TV_CTX_BASE + (lane as u64) * 0x0010_0000;
-                        }
-                    }
-                    vectors.push((args, base_mem.clone()));
-                }
-                for &hi in &boundary_scalars {
-                    let mut args = vec![hi; n];
                     for (lane, slot) in args.iter_mut().enumerate() {
                         if (eff_mask & (1u8 << (lane as u8))) != 0 {
                             *slot = TV_CTX_BASE + (lane as u64) * 0x0010_0000;
@@ -3470,9 +3372,7 @@ fn generate_tv_vectors(
             }
         } else {
             // Pure-scalar looped kernels (no memory pointers): small trip bounds + high-bit boundaries.
-            for &s in &small_scalars {
-                vectors.push((vec![s; n], BTreeMap::new()));
-            }
+            vectors.extend(small_scalars.iter().map(|&s| (vec![s; n], BTreeMap::new())));
             for lane in 0..n {
                 for &v in &[0u64, 1, 3, 8, 16] {
                     let mut args = vec![4u64; n];
@@ -3488,9 +3388,11 @@ fn generate_tv_vectors(
                 }
                 vectors.push((args, BTreeMap::new()));
             }
-            for &hi in &boundary_scalars {
-                vectors.push((vec![hi; n], BTreeMap::new()));
-            }
+            vectors.extend(
+                boundary_scalars
+                    .iter()
+                    .map(|&hi| (vec![hi; n], BTreeMap::new())),
+            );
         }
     }
     vectors
@@ -3680,13 +3582,9 @@ pub fn verify_a64_stream_differential_tv(
         cases_passed = cases_passed.saturating_add(1);
     }
 
-    if cases_passed == 0 {
-        return Err(Aarch64LowerError::TranslationValidationFailed {
-            detail: format!(
-                "zero terminating differential TV vectors executed for optimized `{kernel_name}`"
-            ),
-        });
-    }
+    ensure_a64_tv(cases_passed > 0, || {
+        format!("zero terminating differential TV vectors executed for optimized `{kernel_name}`")
+    })?;
 
     let mode = if symbolic_verified {
         A64TvMode::SymbolicAndDifferential
@@ -3854,6 +3752,15 @@ impl fmt::Display for A64EvalError {
 
 impl std::error::Error for A64EvalError {}
 
+fn logical_flags64(v: u64) -> A64EvalFlags {
+    A64EvalFlags {
+        n: (v >> 63) != 0,
+        z: v == 0,
+        c: false,
+        v: false,
+    }
+}
+
 fn sub_flags64(a: u64, b: u64) -> A64EvalFlags {
     let res = a.wrapping_sub(b);
     let a_msb = (a >> 63) != 0;
@@ -3966,12 +3873,7 @@ pub fn eval_a64_insts(
             A64Inst::AndsReg { rd, rn, rm } => {
                 let v = st.read_reg_z(rn) & st.read_reg_z(rm);
                 st.write_reg_z(rd, v);
-                st.flags = A64EvalFlags {
-                    n: (v >> 63) != 0,
-                    z: v == 0,
-                    c: false,
-                    v: false,
-                };
+                st.flags = logical_flags64(v);
             }
             A64Inst::AddImm { rd, rn, imm12 } => {
                 let v = st.read_reg_sp(rn).wrapping_add(u64::from(imm12));
@@ -4010,12 +3912,7 @@ pub fn eval_a64_insts(
             A64Inst::AndsImm { rd, rn, imm } => {
                 let v = st.read_reg_z(rn) & imm;
                 st.write_reg_z(rd, v);
-                st.flags = A64EvalFlags {
-                    n: (v >> 63) != 0,
-                    z: v == 0,
-                    c: false,
-                    v: false,
-                };
+                st.flags = logical_flags64(v);
             }
             A64Inst::LslReg { rd, rn, rm } => {
                 let sh = (st.read_reg_z(rm) & 63) as u32;
@@ -4161,27 +4058,8 @@ pub fn eval_a64_insts(
                 rn,
                 byte_offset,
                 mode,
-            } => {
-                let base = st.read_reg_sp(rn);
-                let addr = match mode {
-                    A64PairMode::SignedOffset | A64PairMode::PreIndex => {
-                        base.wrapping_add_signed(i64::from(byte_offset))
-                    }
-                    A64PairMode::PostIndex => base,
-                };
-                let v1 = st.read_reg_z(rt1);
-                let v2 = st.read_reg_z(rt2);
-                st.write_mem_le(addr, v1, 8);
-                st.write_mem_le(addr.wrapping_add(8), v2, 8);
-                match mode {
-                    A64PairMode::SignedOffset => {}
-                    A64PairMode::PreIndex => st.write_reg_sp(rn, addr),
-                    A64PairMode::PostIndex => {
-                        st.write_reg_sp(rn, base.wrapping_add_signed(i64::from(byte_offset)));
-                    }
-                }
             }
-            A64Inst::Ldp {
+            | A64Inst::Ldp {
                 rt1,
                 rt2,
                 rn,
@@ -4189,22 +4067,24 @@ pub fn eval_a64_insts(
                 mode,
             } => {
                 let base = st.read_reg_sp(rn);
+                let updated = base.wrapping_add_signed(i64::from(byte_offset));
                 let addr = match mode {
-                    A64PairMode::SignedOffset | A64PairMode::PreIndex => {
-                        base.wrapping_add_signed(i64::from(byte_offset))
-                    }
+                    A64PairMode::SignedOffset | A64PairMode::PreIndex => updated,
                     A64PairMode::PostIndex => base,
                 };
-                let v1 = st.read_mem_le(addr, 8);
-                let v2 = st.read_mem_le(addr.wrapping_add(8), 8);
-                st.write_reg_z(rt1, v1);
-                st.write_reg_z(rt2, v2);
-                match mode {
-                    A64PairMode::SignedOffset => {}
-                    A64PairMode::PreIndex => st.write_reg_sp(rn, addr),
-                    A64PairMode::PostIndex => {
-                        st.write_reg_sp(rn, base.wrapping_add_signed(i64::from(byte_offset)));
-                    }
+                if matches!(inst, A64Inst::Stp { .. }) {
+                    let v1 = st.read_reg_z(rt1);
+                    let v2 = st.read_reg_z(rt2);
+                    st.write_mem_le(addr, v1, 8);
+                    st.write_mem_le(addr.wrapping_add(8), v2, 8);
+                } else {
+                    let v1 = st.read_mem_le(addr, 8);
+                    let v2 = st.read_mem_le(addr.wrapping_add(8), 8);
+                    st.write_reg_z(rt1, v1);
+                    st.write_reg_z(rt2, v2);
+                }
+                if matches!(mode, A64PairMode::PreIndex | A64PairMode::PostIndex) {
+                    st.write_reg_sp(rn, updated);
                 }
             }
             A64Inst::Nop => {}

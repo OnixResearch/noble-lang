@@ -30,7 +30,8 @@ use crate::shared_ra::regalloc::{AssignedLoc, RegAllocResult};
 use crate::shared_ra::spill::MAX_SHARED_RA_FRAME_BYTES;
 use crate::shared_ra::SharedRaError;
 use crate::store_world_regalloc::{
-    emit_alu_ri, emit_cmp_ri, emit_mem_load_indexed, emit_mem_store_indexed,
+    emit_alu_ri, emit_cmp_ri, emit_cmp_spill_disp_imm, emit_mem_load_indexed,
+    emit_mem_store_indexed, emit_mov_imm, emit_mov_rr,
 };
 
 /// System V AMD64 x86-64 backend kit for `shared_ra`.
@@ -52,18 +53,6 @@ fn gpr_from_phys(r: PhysReg) -> Result<Gpr, SharedRaError> {
     })
 }
 
-fn emit_mov_imm(asm: &mut AsmProgram, dst: Gpr, imm: u64) {
-    if imm == 0 {
-        asm.push(RegAllocInst::XorSelf32 { dst });
-    } else if let Ok(imm32) = u32::try_from(imm) {
-        asm.push(RegAllocInst::MovImm32Z { dst, imm: imm32 });
-    } else if let Ok(simm32) = i32::try_from(imm as i64) {
-        asm.push(RegAllocInst::MovImm32S { dst, imm: simm32 });
-    } else {
-        asm.push(RegAllocInst::MovImm64 { dst, imm });
-    }
-}
-
 fn emit_spill_access(
     asm: &mut AsmProgram,
     off: u32,
@@ -81,10 +70,7 @@ fn emit_spill_access(
 fn emit_load_loc(asm: &mut AsmProgram, dst: Gpr, loc: AssignedLoc) -> Result<(), SharedRaError> {
     match loc {
         AssignedLoc::Reg(p) => {
-            let src = gpr_from_phys(p)?;
-            if dst != src {
-                asm.push(RegAllocInst::MovRR { dst, src });
-            }
+            emit_mov_rr(asm, dst, gpr_from_phys(p)?);
             Ok(())
         }
         AssignedLoc::Spill(off) => emit_spill_access(
@@ -107,10 +93,7 @@ fn emit_load_loc(asm: &mut AsmProgram, dst: Gpr, loc: AssignedLoc) -> Result<(),
 fn emit_store_loc(asm: &mut AsmProgram, src: Gpr, loc: AssignedLoc) -> Result<(), SharedRaError> {
     match loc {
         AssignedLoc::Reg(p) => {
-            let dst = gpr_from_phys(p)?;
-            if dst != src {
-                asm.push(RegAllocInst::MovRR { dst, src });
-            }
+            emit_mov_rr(asm, gpr_from_phys(p)?, src);
             Ok(())
         }
         AssignedLoc::Spill(off) => emit_spill_access(
@@ -133,11 +116,7 @@ fn emit_copy_loc_move(
     }
     match (dst, src) {
         (CopyLoc::Reg(d), CopyLoc::Reg(s)) => {
-            let gd = gpr_from_phys(d)?;
-            let gs = gpr_from_phys(s)?;
-            if gd != gs {
-                asm.push(RegAllocInst::MovRR { dst: gd, src: gs });
-            }
+            emit_mov_rr(asm, gpr_from_phys(d)?, gpr_from_phys(s)?);
             Ok(())
         }
         (CopyLoc::Reg(d), CopyLoc::Spill(off)) => {
@@ -443,11 +422,7 @@ fn emit_cmp_spill_imm_compact(
         isa: TargetIsa::X86_64,
         detail: format!("cmp spill offset {off}: {e}"),
     })?;
-    if let Ok(imm8) = i8::try_from(imm) {
-        asm.push(RegAllocInst::CmpSpillImm8 { disp, imm8 });
-    } else {
-        asm.push(RegAllocInst::CmpSpillImm32 { disp, imm32: imm });
-    }
+    emit_cmp_spill_disp_imm(asm, disp, imm);
     Ok(())
 }
 
@@ -472,13 +447,6 @@ fn mir_width_to_mem_width(w: MirWidth) -> MemWidth {
         MirWidth::U32 => MemWidth::U32,
         MirWidth::U64 => MemWidth::U64,
     }
-}
-
-fn is_cmp_binop(op: MirBinOp) -> bool {
-    matches!(
-        op,
-        MirBinOp::Eq | MirBinOp::Ne | MirBinOp::Ult | MirBinOp::Ule | MirBinOp::Slt | MirBinOp::Sle
-    )
 }
 
 fn cmp_cc_swapped(op: MirBinOp, swapped: bool) -> CondCode {
@@ -1656,7 +1624,7 @@ impl TargetBackendKit for X86_64BackendKit {
                         .find(|(_, inst)| !matches!(inst, MirInst::Nop))
                         .and_then(|(idx, inst)| match *inst {
                             MirInst::BinOp { op, dst, lhs, rhs }
-                                if dst == *cond && is_cmp_binop(op) =>
+                                if dst == *cond && op.is_comparison() =>
                             {
                                 Some((idx, op, lhs, rhs))
                             }

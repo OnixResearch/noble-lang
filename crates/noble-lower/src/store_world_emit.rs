@@ -38,12 +38,15 @@ use noble_ssa::nssa_store_world_ir::{
 };
 use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes};
 
+pub(crate) use crate::nssa_call_emit::ensure_call as ensure_sw;
 use crate::nssa_call_emit::{
-    package_linked_pic_elf64_so, CallSitePatch, ExportedTextSymbol, EPILOGUE_LEN, PROLOGUE_LEN,
+    collect_call_site_patches, emit_cmp_setcc, map_typed_encode_err, package_linked_pic_elf64_so,
+    slot_disp32_i32_with_code, CallSitePatch, ExportedTextSymbol, PendingCallSite, EPILOGUE_LEN,
+    PROLOGUE_LEN,
 };
 use crate::x86_typed::{
-    assemble_linked_text, AluOp, BranchRelaxPolicy, CallSiteId, CondCode, DispKind, Gpr, LabelId,
-    MemWidth, RegAllocInst, RexWSubWidth, ShiftOp, StoreWorldTypedInst, SubWidth, TypedAsmProgram,
+    assemble_linked_text, AluOp, BranchRelaxPolicy, CondCode, DispKind, Gpr, LabelId, MemWidth,
+    RegAllocInst, RexWSubWidth, ShiftOp, StoreWorldTypedInst, SubWidth, TypedAsmProgram,
     X86EncodeError,
 };
 
@@ -166,76 +169,52 @@ pub type StoreWorldCompiledOutput = CompiledStoreWorldArtifact;
 
 type SwAsmProgram = TypedAsmProgram<StoreWorldTypedInst>;
 
-struct SwPendingCallSite {
-    site_id: CallSiteId,
-    callee_idx: usize,
-    callee_hash: String,
-    target_offset: usize,
-}
-
-fn align_up_16(v: usize) -> usize {
+pub(crate) const fn align_up_16(v: usize) -> usize {
     (v + 15) & !15
 }
 
 fn slot_disp32_i32(slot: usize) -> Result<i32, CallError> {
-    let off = slot.checked_mul(8).ok_or_else(|| {
-        CallError::new(
-            "E_STORE_WORLD_EMIT",
-            format!("slot offset overflow for slot {slot}"),
-        )
-    })?;
-    i32::try_from(off).map_err(|_| {
-        CallError::new(
-            "E_STORE_WORLD_EMIT",
-            format!("slot offset {off} exceeds i32"),
-        )
-    })
+    slot_disp32_i32_with_code(slot, "E_STORE_WORLD_EMIT")
 }
 
 fn map_sw_encode_err(err: X86EncodeError) -> CallError {
-    let code = match err {
-        X86EncodeError::BranchOutOfRange { .. } => "E_STORE_WORLD_REL32_RANGE",
-        _ => "E_STORE_WORLD_EMIT",
-    };
-    CallError::new(code, format!("x86_typed encode error: {err}"))
+    map_typed_encode_err(err, "E_STORE_WORLD_REL32_RANGE", "E_STORE_WORLD_EMIT")
+}
+
+fn emit_slot_rsp_inst(
+    asm: &mut SwAsmProgram,
+    slot: usize,
+    build: impl FnOnce(DispKind) -> RegAllocInst,
+) -> Result<(), CallError> {
+    let disp = DispKind::Disp32(slot_disp32_i32(slot)?);
+    asm.push(StoreWorldTypedInst::Base(build(disp)));
+    Ok(())
 }
 
 fn emit_load_slot(asm: &mut SwAsmProgram, dst: Gpr, slot: usize) -> Result<(), CallError> {
-    let disp = slot_disp32_i32(slot)?;
-    asm.push(StoreWorldTypedInst::Base(RegAllocInst::LoadMemDisp {
+    emit_slot_rsp_inst(asm, slot, |disp| RegAllocInst::LoadMemDisp {
         width: MemWidth::U64,
         dst,
         base: Gpr::Rsp,
-        disp: DispKind::Disp32(disp),
-    }));
-    Ok(())
+        disp,
+    })
 }
 
 fn emit_store_slot(asm: &mut SwAsmProgram, src: Gpr, slot: usize) -> Result<(), CallError> {
-    let disp = slot_disp32_i32(slot)?;
-    asm.push(StoreWorldTypedInst::Base(RegAllocInst::StoreMemDisp {
+    emit_slot_rsp_inst(asm, slot, |disp| RegAllocInst::StoreMemDisp {
         width: MemWidth::U64,
         base: Gpr::Rsp,
-        disp: DispKind::Disp32(disp),
+        disp,
         src,
-    }));
-    Ok(())
+    })
 }
 
-fn load_core_len(width: LoadWidth) -> usize {
-    match width {
-        LoadWidth::U8 | LoadWidth::U16 => 5,
-        LoadWidth::U32 => 3,
-        LoadWidth::U64 => 4,
-    }
-}
-
-fn load_be_core_len(width: LoadWidth) -> usize {
-    match width {
-        LoadWidth::U8 => 5,
-        LoadWidth::U16 => 7,
-        LoadWidth::U32 => 5,
-        LoadWidth::U64 => 7,
+fn load_core_len(width: LoadWidth, big_endian: bool) -> usize {
+    match (width, big_endian) {
+        (LoadWidth::U8, _) | (LoadWidth::U16, false) | (LoadWidth::U32, true) => 5,
+        (LoadWidth::U32, false) => 3,
+        (LoadWidth::U64, false) => 4,
+        (LoadWidth::U16 | LoadWidth::U64, true) => 7,
     }
 }
 
@@ -366,15 +345,6 @@ fn emit_store_be_core(asm: &mut SwAsmProgram, width: StoreWidth) {
     emit_store_core(asm, width);
 }
 
-fn emit_cmp_setcc(asm: &mut SwAsmProgram, cc: CondCode) {
-    asm.push(StoreWorldTypedInst::Base(RegAllocInst::CmpRR {
-        lhs: Gpr::Rax,
-        rhs: Gpr::Rcx,
-    }));
-    asm.push(StoreWorldTypedInst::Base(RegAllocInst::SetccAl(cc)));
-    asm.push(StoreWorldTypedInst::MovzxAl64 { dst: Gpr::Rax });
-}
-
 fn emit_binop_core(asm: &mut SwAsmProgram, op: ScalarBinOp) {
     match op {
         ScalarBinOp::Add => asm.push(StoreWorldTypedInst::Base(RegAllocInst::AluRR {
@@ -430,8 +400,8 @@ pub fn sw_stmt_encoded_len(stmt: &StoreWorldStmt) -> usize {
         StoreWorldStmt::SetConst { .. } => 18,
         StoreWorldStmt::Copy { .. } => 16,
         StoreWorldStmt::BinOp { op, .. } => 16 + binop_core_len(*op) + 8,
-        StoreWorldStmt::Load { width, .. } => 16 + load_core_len(*width) + 8,
-        StoreWorldStmt::LoadBE { width, .. } => 16 + load_be_core_len(*width) + 8,
+        StoreWorldStmt::Load { width, .. } => 16 + load_core_len(*width, false) + 8,
+        StoreWorldStmt::LoadBE { width, .. } => 16 + load_core_len(*width, true) + 8,
         StoreWorldStmt::Store { width, .. } => 24 + store_core_len(*width),
         StoreWorldStmt::StoreBE { width, .. } => 24 + store_be_core_len(*width),
         StoreWorldStmt::Call { args, .. } | StoreWorldStmt::CallSW { args, .. } => {
@@ -453,7 +423,7 @@ fn emit_sw_stmt(
     callees: &[StoreWorldCalleeWitness],
     expected_call_hashes: &[String],
     asm: &mut SwAsmProgram,
-    pending_calls: &mut Vec<SwPendingCallSite>,
+    pending_calls: &mut Vec<PendingCallSite>,
     loop_exit_stack: &mut Vec<LabelId>,
 ) -> Result<(), CallError> {
     match stmt {
@@ -572,7 +542,7 @@ fn emit_sw_stmt(
             }
             let site_id = asm.call_site();
             emit_store_slot(asm, Gpr::Rax, *dst)?;
-            pending_calls.push(SwPendingCallSite {
+            pending_calls.push(PendingCallSite {
                 site_id,
                 callee_idx: *callee_idx,
                 callee_hash: callee_hash.as_str().to_string(),
@@ -1568,6 +1538,24 @@ impl SwBufWidth {
     }
 }
 
+pub(crate) fn check_store_world_ssa_len_and_deps(
+    ssa_src: &str,
+    link_table: &SwLinkInputTable,
+) -> Result<(), CallError> {
+    ensure_sw(
+        ssa_src.len() <= MAX_STORE_WORLD_SSA_BYTES,
+        "E_SW_PARSE",
+        || {
+            format!(
+                "StoreWorld .nssa source size {} exceeds limit {}",
+                ssa_src.len(),
+                MAX_STORE_WORLD_SSA_BYTES
+            )
+        },
+    )?;
+    link_table.verify_recursive_dependencies()
+}
+
 pub(crate) fn parse_store_world_link_program<'a>(
     src: &str,
     registry: &'a CalleeRegistry,
@@ -1588,6 +1576,36 @@ fn push_checked_u32_emit(val: usize, label: &str, out: &mut Vec<u8>) -> Result<(
     Ok(())
 }
 
+fn encode_sw_tagged_slots(
+    tags: &[u8],
+    slots: &[(&str, usize)],
+    out: &mut Vec<u8>,
+) -> Result<(), CallError> {
+    out.extend_from_slice(tags);
+    for &(label, slot) in slots {
+        push_checked_u32_emit(slot, label, out)?;
+    }
+    Ok(())
+}
+
+fn encode_sw_call_for_hash(
+    tag: u8,
+    dst: usize,
+    callee_idx: usize,
+    callee_hash: &Blake3Hex,
+    args: &[usize],
+    out: &mut Vec<u8>,
+) -> Result<(), CallError> {
+    encode_sw_tagged_slots(&[tag], &[("dst", dst), ("callee_idx", callee_idx)], out)?;
+    out.extend_from_slice(callee_hash.as_bytes());
+    out.push(0);
+    push_checked_u32_emit(args.len(), "args.len", out)?;
+    for &a in args {
+        push_checked_u32_emit(a, "arg", out)?;
+    }
+    Ok(())
+}
+
 fn encode_sw_stmt_for_hash(stmt: &StoreWorldStmt, out: &mut Vec<u8>) -> Result<(), CallError> {
     match stmt {
         StoreWorldStmt::Nop => out.push(0),
@@ -1602,11 +1620,11 @@ fn encode_sw_stmt_for_hash(stmt: &StoreWorldStmt, out: &mut Vec<u8>) -> Result<(
             push_checked_u32_emit(*src, "src", out)?;
         }
         StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
-            out.push(3);
-            out.push(op.canonical_tag());
-            push_checked_u32_emit(*dst, "dst", out)?;
-            push_checked_u32_emit(*lhs, "lhs", out)?;
-            push_checked_u32_emit(*rhs, "rhs", out)?;
+            encode_sw_tagged_slots(
+                &[3, op.canonical_tag()],
+                &[("dst", *dst), ("lhs", *lhs), ("rhs", *rhs)],
+                out,
+            )?;
         }
         StoreWorldStmt::Load {
             rc,
@@ -1614,87 +1632,70 @@ fn encode_sw_stmt_for_hash(stmt: &StoreWorldStmt, out: &mut Vec<u8>) -> Result<(
             dst,
             base,
             idx,
-        } => {
-            out.push(4);
-            out.push(rc.canonical_tag());
-            out.push(width.canonical_tag());
-            push_checked_u32_emit(*dst, "dst", out)?;
-            push_checked_u32_emit(*base, "base", out)?;
-            push_checked_u32_emit(*idx, "idx", out)?;
         }
-        StoreWorldStmt::LoadBE {
+        | StoreWorldStmt::LoadBE {
             rc,
             width,
             dst,
             base,
             idx,
-        } => {
-            out.push(5);
-            out.push(rc.canonical_tag());
-            out.push(width.canonical_tag());
-            push_checked_u32_emit(*dst, "dst", out)?;
-            push_checked_u32_emit(*base, "base", out)?;
-            push_checked_u32_emit(*idx, "idx", out)?;
-        }
+        } => encode_sw_tagged_slots(
+            &[
+                if matches!(stmt, StoreWorldStmt::Load { .. }) {
+                    4
+                } else {
+                    5
+                },
+                rc.canonical_tag(),
+                width.canonical_tag(),
+            ],
+            &[("dst", *dst), ("base", *base), ("idx", *idx)],
+            out,
+        )?,
         StoreWorldStmt::Store {
             rc,
             width,
             base,
             idx,
             val,
-        } => {
-            out.push(6);
-            out.push(rc.canonical_tag());
-            out.push(width.canonical_tag());
-            push_checked_u32_emit(*base, "base", out)?;
-            push_checked_u32_emit(*idx, "idx", out)?;
-            push_checked_u32_emit(*val, "val", out)?;
         }
-        StoreWorldStmt::StoreBE {
+        | StoreWorldStmt::StoreBE {
             rc,
             width,
             base,
             idx,
             val,
-        } => {
-            out.push(7);
-            out.push(rc.canonical_tag());
-            out.push(width.canonical_tag());
-            push_checked_u32_emit(*base, "base", out)?;
-            push_checked_u32_emit(*idx, "idx", out)?;
-            push_checked_u32_emit(*val, "val", out)?;
-        }
+        } => encode_sw_tagged_slots(
+            &[
+                if matches!(stmt, StoreWorldStmt::Store { .. }) {
+                    6
+                } else {
+                    7
+                },
+                rc.canonical_tag(),
+                width.canonical_tag(),
+            ],
+            &[("base", *base), ("idx", *idx), ("val", *val)],
+            out,
+        )?,
         StoreWorldStmt::Call {
             dst,
             callee_idx,
             callee_hash,
             args,
-        } => {
-            out.push(8);
-            push_checked_u32_emit(*dst, "dst", out)?;
-            push_checked_u32_emit(*callee_idx, "callee_idx", out)?;
-            out.extend_from_slice(callee_hash.as_bytes());
-            out.push(0);
-            push_checked_u32_emit(args.len(), "args.len", out)?;
-            for &a in args {
-                push_checked_u32_emit(a, "arg", out)?;
-            }
         }
-        StoreWorldStmt::CallSW {
+        | StoreWorldStmt::CallSW {
             dst,
             callee_idx,
             callee_hash,
             args,
         } => {
-            out.push(12);
-            push_checked_u32_emit(*dst, "dst", out)?;
-            push_checked_u32_emit(*callee_idx, "callee_idx", out)?;
-            out.extend_from_slice(callee_hash.as_bytes());
-            out.push(0);
-            push_checked_u32_emit(args.len(), "args.len", out)?;
-            for &a in args {
-                push_checked_u32_emit(a, "arg", out)?;
-            }
+            let tag = if matches!(stmt, StoreWorldStmt::Call { .. }) {
+                8
+            } else {
+                12
+            };
+            encode_sw_call_for_hash(tag, *dst, *callee_idx, callee_hash, args, out)?;
         }
         StoreWorldStmt::IfNz {
             cond,
@@ -1858,18 +1859,6 @@ fn strip_sw_comment(line: &str) -> &str {
     match line.find("//") {
         Some(idx) => &line[..idx],
         None => line,
-    }
-}
-
-pub(crate) fn ensure_sw(
-    cond: bool,
-    code: &'static str,
-    msg: impl FnOnce() -> String,
-) -> Result<(), CallError> {
-    if cond {
-        Ok(())
-    } else {
-        Err(CallError::new(code, msg()))
     }
 }
 
@@ -3030,17 +3019,7 @@ pub fn compile_store_world_ssa_with_link_inputs(
     fn_name_override: Option<&str>,
     link_table: &SwLinkInputTable,
 ) -> Result<StoreWorldCompiledOutput, CallError> {
-    if ssa_src.len() > MAX_STORE_WORLD_SSA_BYTES {
-        return Err(CallError::new(
-            "E_SW_PARSE",
-            format!(
-                "StoreWorld .nssa source size {} exceeds limit {}",
-                ssa_src.len(),
-                MAX_STORE_WORLD_SSA_BYTES
-            ),
-        ));
-    }
-    link_table.verify_recursive_dependencies()?;
+    check_store_world_ssa_len_and_deps(ssa_src, link_table)?;
     let reg = CalleeRegistry::with_builtin_proved_kernels();
     let parsed = parse_store_world_link_program(ssa_src, &reg, link_table, SwLinkParamLimit::Max4)?;
     let fn_name = match fn_name_override.map(str::trim).filter(|s| !s.is_empty()) {
@@ -3359,19 +3338,7 @@ fn emit_linked_store_world_artifact(
         .encode_with_layout(&layout, &call_targets)
         .map_err(map_sw_encode_err)?;
 
-    let mut call_sites = Vec::with_capacity(pending_calls.len());
-    for pending in pending_calls {
-        let (call_site_pc, disp32) = encoded
-            .call_site(pending.site_id)
-            .map_err(map_sw_encode_err)?;
-        call_sites.push(CallSitePatch {
-            call_site_pc,
-            callee_idx: pending.callee_idx,
-            callee_hash: pending.callee_hash,
-            target_offset: pending.target_offset,
-            disp32,
-        });
-    }
+    let call_sites = collect_call_site_patches(&encoded, pending_calls, map_sw_encode_err)?;
     let caller_bytes = encoded.bytes;
     debug_assert_eq!(caller_bytes.len(), caller_len);
 
