@@ -42,11 +42,58 @@ pub(super) struct Nos7StrAddrs {
     mesh_err: u32,
 }
 
-/// Build the 4 KiB static `RW+NX` NOS-7 config page (`NOS7_CONFIG_VADDR`) and return its exact
-/// string virtual addresses so the trampoline assembler never hardcodes string offsets.
-pub(super) fn build_nos7_config_page(
-    verified_kernel: &[u8],
-) -> Result<([u8; PAGE_SIZE], Nos7StrAddrs), CallError> {
+fn write_u64_slice(page: &mut [u8; PAGE_SIZE], base: usize, words: &[u64]) {
+    for (i, &w) in words.iter().enumerate() {
+        write_u64_le(page, base + i * 8, w);
+    }
+}
+
+fn write_u64_rows<const N: usize>(page: &mut [u8; PAGE_SIZE], base: usize, rows: &[[u64; N]]) {
+    let row_bytes = N * 8;
+    for (row_idx, row) in rows.iter().enumerate() {
+        write_u64_slice(page, base + row_idx * row_bytes, row);
+    }
+}
+
+struct ConfigStringTable<'a> {
+    page: &'a mut [u8; PAGE_SIZE],
+    cursor: usize,
+    base_vaddr: u64,
+    overflow_msg: &'static str,
+}
+
+impl<'a> ConfigStringTable<'a> {
+    fn new(
+        page: &'a mut [u8; PAGE_SIZE],
+        start_off: usize,
+        base_vaddr: u64,
+        overflow_msg: &'static str,
+    ) -> Self {
+        Self {
+            page,
+            cursor: start_off,
+            base_vaddr,
+            overflow_msg,
+        }
+    }
+
+    fn push(&mut self, s: &[u8]) -> Result<u32, CallError> {
+        let off = self.cursor;
+        let end = off + s.len() + 1;
+        if end > PAGE_SIZE {
+            return Err(CallError::new("E_PURE_OS_LAYOUT", self.overflow_msg));
+        }
+        self.page[off..off + s.len()].copy_from_slice(s);
+        self.page[off + s.len()] = 0;
+        self.cursor = end;
+        Ok((self.base_vaddr + off as u64) as u32)
+    }
+}
+
+/// Initialize the shared NOS-7 / NOS-10 config page fields: boot RX digest (`+0x000`),
+/// shared 256-bit key (`+0x020`), default capability policy rules (`+0x090`), and the
+/// 8-step SMP verification script (`+0x110`).
+fn init_nos_common_config_page(verified_kernel: &[u8]) -> Result<[u8; PAGE_SIZE], CallError> {
     if verified_kernel.len() < NOS7_BOOT_RX_HASH_LEN {
         return Err(CallError::new(
             "E_PURE_OS_LAYOUT",
@@ -57,48 +104,21 @@ pub(super) fn build_nos7_config_page(
 
     // 1. Baked 256-bit expected ARX digest of `os_pure_kernel_step[0..960)` at +0x000
     let boot_digest = compute_arx_capsule_digest(&verified_kernel[..NOS7_BOOT_RX_HASH_LEN]);
-    for (i, w) in boot_digest.iter().enumerate() {
-        write_u64_le(&mut page, NOS7_CFG_BOOT_DIGEST_OFF + i * 8, *w);
-    }
+    write_u64_slice(&mut page, NOS7_CFG_BOOT_DIGEST_OFF, &boot_digest);
 
-    // 2. Shared 256-bit mesh secret key at +0x020
-    for (i, w) in NOS7_MESH_SHARED_KEY.iter().enumerate() {
-        write_u64_le(&mut page, NOS7_CFG_MESH_KEY_OFF + i * 8, *w);
-    }
+    // 2. Shared 256-bit mesh/AEAD secret key at +0x020
+    write_u64_slice(&mut page, NOS7_CFG_MESH_KEY_OFF, &NOS7_MESH_SHARED_KEY);
 
-    // 3. Deployable unseen PCC Code Capsule template (80 B) at +0x040 (TX-only data in PT_LOAD[1] NX!)
-    //    [0..32) expected digest | [32..40) selector=1 | [40..48) input_arg=6 | [48..56) code_len=16
-    //    [56..64) reserved=0 | [64..80) 16 B machine code (`imul rax,rdi,7; add rax,13; ret; int3*7`)
-    let cap_digest = compute_arx_capsule_digest(&NOS7_UNSEEN_CAPSULE_CODE);
-    for (i, w) in cap_digest.iter().enumerate() {
-        write_u64_le(&mut page, NOS7_CFG_CAPSULE_OFF + i * 8, *w);
-    }
-    write_u64_le(&mut page, NOS7_CFG_CAPSULE_OFF + 32, 1);
-    write_u64_le(&mut page, NOS7_CFG_CAPSULE_OFF + 40, 6);
-    write_u64_le(
-        &mut page,
-        NOS7_CFG_CAPSULE_OFF + 48,
-        NOS7_UNSEEN_CAPSULE_CODE.len() as u64,
-    );
-    write_u64_le(&mut page, NOS7_CFG_CAPSULE_OFF + 56, 0);
-    page[NOS7_CFG_CAPSULE_OFF + 64..NOS7_CFG_CAPSULE_OFF + 80]
-        .copy_from_slice(&NOS7_UNSEEN_CAPSULE_CODE);
-
-    // 4. Default Noble Core `os_cap_policy_exec` rules (3 * 40 B = 120 B) at +0x090:
+    // 3. Default Noble Core `os_cap_policy_exec` rules (3 * 40 B = 120 B) at +0x090:
     //    [slot_idx, scheme_id, max_caps, max_hops, quota_limit]
     let policy_rules: [[u64; 5]; 3] = [
         [0, 1, 0x07, 4, 10], // scheme 1 (auth-ping / auth-set): caps <= 0x07, quota 10 (denies 0x1F -> -30)
         [1, 2, 0x07, 4, 2],  // scheme 2 (auth-quota): quota 2 (3rd call -> -36 RATE_LIMIT)
         [2, 8, 0x0f, 2, 4],  // scheme 8 (DEPLOY_CAPSULE): caps <= 0x0F, hops <= 2, quota 4
     ];
-    for (r_idx, rule) in policy_rules.iter().enumerate() {
-        let base = NOS7_CFG_POLICY_RULES_OFF + r_idx * 40;
-        for (w_idx, w) in rule.iter().enumerate() {
-            write_u64_le(&mut page, base + w_idx * 8, *w);
-        }
-    }
+    write_u64_rows(&mut page, NOS7_CFG_POLICY_RULES_OFF, &policy_rules);
 
-    // 5. Table-driven SMP verification script (8 * 72 B = 576 B) at +0x110:
+    // 4. Table-driven SMP verification script (8 * 72 B = 576 B) at +0x110:
     //    Each entry: [io0, io1, io2, io3, io4, io5, op, arg, expected_rc]
     let smp_ops: [[u64; 9]; 8] = [
         // 0: Reject capability escalation (actor 0 has caps=0x07, requests 0x0F -> -30 ERR_CAP_DENIED)
@@ -118,51 +138,59 @@ pub(super) fn build_nos7_config_page(
         // 7: Migrate READY actor 4 from core 0 -> core 1 -> 0
         [4, 1, 0, 0, 0, 0, 5, 0, 0],
     ];
-    for (idx, op) in smp_ops.iter().enumerate() {
-        let base = NOS7_CFG_SMP_OPS_OFF + idx * 72;
-        for (w_idx, w) in op.iter().enumerate() {
-            write_u64_le(&mut page, base + w_idx * 8, *w);
-        }
-    }
+    write_u64_rows(&mut page, NOS7_CFG_SMP_OPS_OFF, &smp_ops);
+    Ok(page)
+}
 
-    // 6. NUL-terminated static ASCII strings starting at +0x360
-    let mut cursor = NOS7_CFG_STRINGS_OFF;
-    let mut push_str = |s: &[u8]| -> Result<u32, CallError> {
-        let off = cursor;
-        let end = off + s.len() + 1;
-        if end > PAGE_SIZE {
-            return Err(CallError::new(
-                "E_PURE_OS_LAYOUT",
-                "NOS-7 config string table overflow",
-            ));
-        }
-        page[off..off + s.len()].copy_from_slice(s);
-        page[off + s.len()] = 0;
-        cursor = end;
-        Ok((NOS7_CONFIG_VADDR + off as u64) as u32)
-    };
+/// Build the 4 KiB static `RW+NX` NOS-7 config page (`NOS7_CONFIG_VADDR`) and return its exact
+/// string virtual addresses so the trampoline assembler never hardcodes string offsets.
+pub(super) fn build_nos7_config_page(
+    verified_kernel: &[u8],
+) -> Result<([u8; PAGE_SIZE], Nos7StrAddrs), CallError> {
+    let mut page = init_nos_common_config_page(verified_kernel)?;
+
+    // Deployable unseen PCC Code Capsule template (80 B) at +0x040 (TX-only data in PT_LOAD[1] NX!)
+    // [0..32) expected digest | [32..40) selector=1 | [40..48) input_arg=6 | [48..56) code_len=16
+    // [56..64) reserved=0 | [64..80) 16 B machine code (`imul rax,rdi,7; add rax,13; ret; int3*7`)
+    let cap_digest = compute_arx_capsule_digest(&NOS7_UNSEEN_CAPSULE_CODE);
+    write_u64_slice(&mut page, NOS7_CFG_CAPSULE_OFF, &cap_digest);
+    write_u64_slice(
+        &mut page,
+        NOS7_CFG_CAPSULE_OFF + 32,
+        &[1, 6, NOS7_UNSEEN_CAPSULE_CODE.len() as u64, 0],
+    );
+    page[NOS7_CFG_CAPSULE_OFF + 64..NOS7_CFG_CAPSULE_OFF + 80]
+        .copy_from_slice(&NOS7_UNSEEN_CAPSULE_CODE);
+
+    // NUL-terminated static ASCII strings starting at +0x360
+    let mut strings = ConfigStringTable::new(
+        &mut page,
+        NOS7_CFG_STRINGS_OFF,
+        NOS7_CONFIG_VADDR,
+        "NOS-7 config string table overflow",
+    );
 
     let addrs = Nos7StrAddrs {
-        boot_ok: push_str(b"BOOT_RX_OK\n")?,
-        boot_tamper: push_str(b"BOOT_RX_TAMPER\n")?,
-        auth_pong: push_str(b"AUTH_PONG")?,
-        err_mac: push_str(b"ERR_MESH_BAD_MAC -33")?,
-        err_replay: push_str(b"ERR_MESH_REPLAY -34")?,
-        err_auth: push_str(b"ERR_MESH_AUTH")?,
-        err_cap: push_str(b"ERR_CAP_DENIED -30")?,
-        err_rate: push_str(b"ERR_RATE_LIMIT -36")?,
-        err_capsule: push_str(b"ERR_CAPSULE_TAMPER -35")?,
-        deploy_ok: push_str(b"DEPLOY_EXEC_OK val=")?,
-        smp_prefix: push_str(b"SMP_OK cores=")?,
-        smp_preempts: push_str(b" preempts=")?,
-        smp_msgs: push_str(b" msgs=")?,
-        smp_mig: push_str(b" mig=")?,
-        smp_neg: push_str(b" neg_run=-54 neg_cap=-30")?,
-        smp_err: push_str(b"SMP_ERR")?,
-        prompt: push_str(b"\nnoble> ")?,
-        mesh_ok_pfx: push_str(b"MESH_OK ")?,
-        mesh_rx_pfx: push_str(b"MESH_NET_RX op=0x")?,
-        mesh_err: push_str(b"MESH_NET_ERR")?,
+        boot_ok: strings.push(b"BOOT_RX_OK\n")?,
+        boot_tamper: strings.push(b"BOOT_RX_TAMPER\n")?,
+        auth_pong: strings.push(b"AUTH_PONG")?,
+        err_mac: strings.push(b"ERR_MESH_BAD_MAC -33")?,
+        err_replay: strings.push(b"ERR_MESH_REPLAY -34")?,
+        err_auth: strings.push(b"ERR_MESH_AUTH")?,
+        err_cap: strings.push(b"ERR_CAP_DENIED -30")?,
+        err_rate: strings.push(b"ERR_RATE_LIMIT -36")?,
+        err_capsule: strings.push(b"ERR_CAPSULE_TAMPER -35")?,
+        deploy_ok: strings.push(b"DEPLOY_EXEC_OK val=")?,
+        smp_prefix: strings.push(b"SMP_OK cores=")?,
+        smp_preempts: strings.push(b" preempts=")?,
+        smp_msgs: strings.push(b" msgs=")?,
+        smp_mig: strings.push(b" mig=")?,
+        smp_neg: strings.push(b" neg_run=-54 neg_cap=-30")?,
+        smp_err: strings.push(b"SMP_ERR")?,
+        prompt: strings.push(b"\nnoble> ")?,
+        mesh_ok_pfx: strings.push(b"MESH_OK ")?,
+        mesh_rx_pfx: strings.push(b"MESH_NET_RX op=0x")?,
+        mesh_err: strings.push(b"MESH_NET_ERR")?,
     };
 
     Ok((page, addrs))
@@ -1332,11 +1360,9 @@ pub(super) fn emit_nos7_net_poll_rx(
 
     // Mid-function recycle + return pad
     let recycle_pad = a.pos();
-    for p in [
+    a.patch_all_rel8_here(&[
         jb_rec0, ja_rec1, jne_rec2, jne_rec3, jb_rec4, jne_rec5, jne_rec6, ja_rec7, ja_rec8,
-    ] {
-        a.patch_rel8_here(p)?;
-    }
+    ])?;
     a.insts(&[
         MovImm32Z {
             dst: Rsi,
@@ -2090,16 +2116,14 @@ pub(super) fn emit_nos7_net_poll_rx(
     let jmp_tx_rep2 = a.emit_jmp_rel8_placeholder()?;
 
     // Shared NUL-terminated string reply builder (`rsi = cstr_vaddr`)
-    for p in [
+    a.patch_all_call_rel32_here(&[
         je_rep_mac,
         je_rep_rep,
         jmp_rep_auth,
         je_rep_rate,
         jmp_rep_cap,
         jmp_rep_pong,
-    ] {
-        a.patch_call_rel32_here(p)?;
-    }
+    ])?;
     a.patch_rel8_here(jmp_rep_tamper)?;
     a.inst(MovImm32Z {
         dst: Rdi,
@@ -2776,31 +2800,27 @@ pub(super) fn assemble_nos7_trampoline(strs: &Nos7StrAddrs) -> Result<(Vec<u8>, 
             ])?;
 
             // Shared RPC call + drain + loop
-            for p in [
+            a.patch_all_call_rel32_here(&[
                 je_go_rpc0,
                 jmp_go_rpc1,
                 jmp_go_rpc2,
                 jmp_go_rpc3,
                 jmp_go_rpc4,
                 jmp_go_rpc5,
-            ] {
-                a.patch_call_rel32_here(p)?;
-            }
+            ])?;
             a.emit_call_rel32_to(fn_net_rpc)?;
             a.emit_call_rel32_to(fn_drain_tx)?;
             a.emit_jmp_rel32_to(main_loop)?;
 
             // Normal shell dispatch into Lean-proved `os_pure_kernel_step`
-            for p in [
+            a.patch_all_call_rel32_here(&[
                 jz_sh0,
                 jb_sh1,
                 jne_sh2,
                 jne_dash,
                 jne_aquota,
                 jne_deploy_cmd,
-            ] {
-                a.patch_call_rel32_here(p)?;
-            }
+            ])?;
             Ok(())
         },
     )
@@ -2841,109 +2861,51 @@ pub(super) struct Nos10StrAddrs {
 pub(super) fn build_nos10_config_page(
     verified_kernel: &[u8],
 ) -> Result<([u8; PAGE_SIZE], Nos10StrAddrs), CallError> {
-    if verified_kernel.len() < NOS7_BOOT_RX_HASH_LEN {
-        return Err(CallError::new(
-            "E_PURE_OS_LAYOUT",
-            "verified kernel shorter than 960 B boot RX hash slice",
-        ));
-    }
-    let mut page = [0u8; PAGE_SIZE];
+    let mut page = init_nos_common_config_page(verified_kernel)?;
 
-    // 1. Baked 256-bit expected ARX digest of `os_pure_kernel_step[0..960)` at +0x000
-    let boot_digest = compute_arx_capsule_digest(&verified_kernel[..NOS7_BOOT_RX_HASH_LEN]);
-    for (i, w) in boot_digest.iter().enumerate() {
-        write_u64_le(&mut page, NOS7_CFG_BOOT_DIGEST_OFF + i * 8, *w);
-    }
-
-    // 2. Shared 256-bit key at +0x020 (reused for Boot RX + AEAD)
-    for (i, w) in NOS7_MESH_SHARED_KEY.iter().enumerate() {
-        write_u64_le(&mut page, NOS7_CFG_MESH_KEY_OFF + i * 8, *w);
-    }
-
-    // 3. Default Noble Core `os_cap_policy_exec` rules (3 * 40 B = 120 B) at +0x090
-    let policy_rules: [[u64; 5]; 3] = [[0, 1, 0x07, 4, 10], [1, 2, 0x07, 4, 2], [2, 8, 0x0f, 2, 4]];
-    for (r_idx, rule) in policy_rules.iter().enumerate() {
-        let base = NOS7_CFG_POLICY_RULES_OFF + r_idx * 40;
-        for (w_idx, w) in rule.iter().enumerate() {
-            write_u64_le(&mut page, base + w_idx * 8, *w);
-        }
-    }
-
-    // 4. Table-driven SMP verification script (8 * 72 B = 576 B) at +0x110
-    let smp_ops: [[u64; 9]; 8] = [
-        [0, 1, 0x42, 111, 222, 0x0f, 3, 0, (-30i64) as u64],
-        [0, 1, 0x10, 0xcafe, 0xbeef, 0x03, 3, 0, 0],
-        [2, 3, 0x20, 42, 99, 0x01, 3, 0, 0],
-        [0, 0, 0, 0, 0, 0, 4, 1, 0],
-        [0, 0, 0, 0, 0, 0, 4, 1, (-53i64) as u64],
-        [0, 0, 0, 0, 0, 0, 4, 3, 0],
-        [0, 3, 0, 0, 0, 0, 5, 0, (-54i64) as u64],
-        [4, 1, 0, 0, 0, 0, 5, 0, 0],
-    ];
-    for (idx, op) in smp_ops.iter().enumerate() {
-        let base = NOS7_CFG_SMP_OPS_OFF + idx * 72;
-        for (w_idx, w) in op.iter().enumerate() {
-            write_u64_le(&mut page, base + w_idx * 8, *w);
-        }
-    }
-
-    // 5. 3 heterogeneous gossip peers (3 * 48 B = 144 B) at +0x350:
-    //    [node_id, ipv4_be, udp_port, isa_kind (1=x86_64, 2=wasm32, 3=riscv64), cap_mask, free_sip_slots]
+    // 3 heterogeneous gossip peers (3 * 48 B = 144 B) at +0x350:
+    // [node_id, ipv4_be, udp_port, isa_kind (1=x86_64, 2=wasm32, 3=riscv64), cap_mask, free_sip_slots]
     let gossip_peers: [[u64; 6]; 3] = [
         [101, 0x0a00_0001, 4242, 1, 0x1f, 8],
         [202, 0x0a00_0002, 4242, 2, 0x1f, 12],
         [303, 0x0a00_0003, 4242, 3, 0x1f, 14],
     ];
-    for (p_idx, peer) in gossip_peers.iter().enumerate() {
-        let base = NOS10_CFG_GOSSIP_PEERS_OFF + p_idx * 48;
-        for (w_idx, w) in peer.iter().enumerate() {
-            write_u64_le(&mut page, base + w_idx * 8, *w);
-        }
-    }
+    write_u64_rows(&mut page, NOS10_CFG_GOSSIP_PEERS_OFF, &gossip_peers);
 
-    // 6. 32 B AEAD test plaintext at +0x3E0
+    // 32 B AEAD test plaintext at +0x3E0
     let aead_pt: &[u8; 32] = b"NOBLE_AEAD_RING0_LIVE_PLAINTEXT!";
     page[NOS10_CFG_AEAD_PT_OFF..NOS10_CFG_AEAD_PT_OFF + 32].copy_from_slice(aead_pt);
 
-    // 7. NUL-terminated static ASCII strings starting at +0x400
-    let mut cursor = NOS10_CFG_STRINGS_OFF;
-    let mut push_str = |s: &[u8]| -> Result<u32, CallError> {
-        let off = cursor;
-        let end = off + s.len() + 1;
-        if end > PAGE_SIZE {
-            return Err(CallError::new(
-                "E_PURE_OS_LAYOUT",
-                "NOS-10 config string table overflow",
-            ));
-        }
-        page[off..off + s.len()].copy_from_slice(s);
-        page[off + s.len()] = 0;
-        cursor = end;
-        Ok((NOS10_CONFIG_VADDR + off as u64) as u32)
-    };
+    // NUL-terminated static ASCII strings starting at +0x400
+    let mut strings = ConfigStringTable::new(
+        &mut page,
+        NOS10_CFG_STRINGS_OFF,
+        NOS10_CONFIG_VADDR,
+        "NOS-10 config string table overflow",
+    );
 
     let addrs = Nos10StrAddrs {
-        boot_ok: push_str(b"BOOT_RX_OK\n")?,
-        boot_tamper: push_str(b"BOOT_RX_TAMPER\n")?,
-        smp_prefix: push_str(b"SMP_OK cores=")?,
-        smp_preempts: push_str(b" preempts=")?,
-        smp_msgs: push_str(b" msgs=")?,
-        smp_mig: push_str(b" mig=")?,
-        smp_neg: push_str(b" neg_run=-54 neg_cap=-30")?,
-        smp_err: push_str(b"SMP_ERR")?,
-        aead_prefix: push_str(b"AEAD_OK enc=")?,
-        aead_dec: push_str(b" dec=")?,
-        aead_tail: push_str(b" tamper=-38 wiped=1 replay=-34")?,
-        aead_err: push_str(b"AEAD_ERR")?,
-        merkle_prefix: push_str(b"MERKLE_OK clones=")?,
-        merkle_splits: push_str(b" splits=")?,
-        merkle_tail: push_str(b" proof=0 tamper=-45")?,
-        merkle_err: push_str(b"MERKLE_ERR")?,
-        gossip_prefix: push_str(b"GOSSIP_OK peers=")?,
-        gossip_rv64: push_str(b" pick_rv64=")?,
-        gossip_wasm: push_str(b" pick_wasm=")?,
-        gossip_err: push_str(b"GOSSIP_ERR")?,
-        prompt: push_str(b"\nnoble> ")?,
+        boot_ok: strings.push(b"BOOT_RX_OK\n")?,
+        boot_tamper: strings.push(b"BOOT_RX_TAMPER\n")?,
+        smp_prefix: strings.push(b"SMP_OK cores=")?,
+        smp_preempts: strings.push(b" preempts=")?,
+        smp_msgs: strings.push(b" msgs=")?,
+        smp_mig: strings.push(b" mig=")?,
+        smp_neg: strings.push(b" neg_run=-54 neg_cap=-30")?,
+        smp_err: strings.push(b"SMP_ERR")?,
+        aead_prefix: strings.push(b"AEAD_OK enc=")?,
+        aead_dec: strings.push(b" dec=")?,
+        aead_tail: strings.push(b" tamper=-38 wiped=1 replay=-34")?,
+        aead_err: strings.push(b"AEAD_ERR")?,
+        merkle_prefix: strings.push(b"MERKLE_OK clones=")?,
+        merkle_splits: strings.push(b" splits=")?,
+        merkle_tail: strings.push(b" proof=0 tamper=-45")?,
+        merkle_err: strings.push(b"MERKLE_ERR")?,
+        gossip_prefix: strings.push(b"GOSSIP_OK peers=")?,
+        gossip_rv64: strings.push(b" pick_rv64=")?,
+        gossip_wasm: strings.push(b" pick_wasm=")?,
+        gossip_err: strings.push(b"GOSSIP_ERR")?,
+        prompt: strings.push(b"\nnoble> ")?,
     };
 
     Ok((page, addrs))
@@ -3615,84 +3577,73 @@ pub(super) fn assemble_nos10_trampoline(
                 (Nos10ShellMatch::Len6(0x6b72656d, 0x656c), fn_run_merkle),
                 (Nos10ShellMatch::Len6(0x73736f67, 0x7069), fn_run_gossip),
             ] {
-                let mut skip_jumps = [0usize; 3];
-                let skip_len = match matcher {
-                    Nos10ShellMatch::Len3(w16, b8) => {
-                        a.inst(CmpRI8 {
-                            width: W32,
-                            lhs: Rbx,
-                            imm8: 3,
-                        })?;
-                        skip_jumps[0] = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-                        a.inst(CmpMem16Imm16 {
-                            mem: BridgeMem::BaseDisp {
-                                base: Rsi,
-                                disp: Disp8(8),
+                let (len_imm, checks) = match matcher {
+                    Nos10ShellMatch::Len3(w16, b8) => (
+                        3i8,
+                        vec![
+                            CmpMem16Imm16 {
+                                mem: BridgeMem::BaseDisp {
+                                    base: Rsi,
+                                    disp: Disp8(8),
+                                },
+                                imm16: w16,
                             },
-                            imm16: w16,
-                        })?;
-                        skip_jumps[1] = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-                        a.inst(CmpMem8Imm8 {
-                            mem: BridgeMem::BaseDisp {
-                                base: Rsi,
-                                disp: Disp8(10),
+                            CmpMem8Imm8 {
+                                mem: BridgeMem::BaseDisp {
+                                    base: Rsi,
+                                    disp: Disp8(10),
+                                },
+                                imm8: b8,
                             },
-                            imm8: b8,
-                        })?;
-                        skip_jumps[2] = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-                        3
-                    }
-                    Nos10ShellMatch::Len4(w32) => {
-                        a.inst(CmpRI8 {
-                            width: W32,
-                            lhs: Rbx,
-                            imm8: 4,
-                        })?;
-                        skip_jumps[0] = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-                        a.inst(CmpMemImm32 {
+                        ],
+                    ),
+                    Nos10ShellMatch::Len4(w32) => (
+                        4i8,
+                        vec![CmpMemImm32 {
                             is_64: false,
                             mem: BridgeMem::BaseDisp {
                                 base: Rsi,
                                 disp: Disp8(8),
                             },
                             imm32: w32,
-                        })?;
-                        skip_jumps[1] = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-                        2
-                    }
-                    Nos10ShellMatch::Len6(w32, w16) => {
-                        a.inst(CmpRI8 {
-                            width: W32,
-                            lhs: Rbx,
-                            imm8: 6,
-                        })?;
-                        skip_jumps[0] = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-                        a.inst(CmpMemImm32 {
-                            is_64: false,
-                            mem: BridgeMem::BaseDisp {
-                                base: Rsi,
-                                disp: Disp8(8),
+                        }],
+                    ),
+                    Nos10ShellMatch::Len6(w32, w16) => (
+                        6i8,
+                        vec![
+                            CmpMemImm32 {
+                                is_64: false,
+                                mem: BridgeMem::BaseDisp {
+                                    base: Rsi,
+                                    disp: Disp8(8),
+                                },
+                                imm32: w32,
                             },
-                            imm32: w32,
-                        })?;
-                        skip_jumps[1] = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-                        a.inst(CmpMem16Imm16 {
-                            mem: BridgeMem::BaseDisp {
-                                base: Rsi,
-                                disp: Disp8(12),
+                            CmpMem16Imm16 {
+                                mem: BridgeMem::BaseDisp {
+                                    base: Rsi,
+                                    disp: Disp8(12),
+                                },
+                                imm16: w16,
                             },
-                            imm16: w16,
-                        })?;
-                        skip_jumps[2] = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-                        3
-                    }
+                        ],
+                    ),
                 };
+                let mut skip_jumps = Vec::with_capacity(1 + checks.len());
+                a.inst(CmpRI8 {
+                    width: W32,
+                    lhs: Rbx,
+                    imm8: len_imm,
+                })?;
+                skip_jumps.push(a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?);
+                for cmp_inst in checks {
+                    a.inst(cmp_inst)?;
+                    skip_jumps.push(a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?);
+                }
                 a.emit_call_rel32_to(target_fn)?;
                 a.emit_call_rel32_to(core.fn_drain_tx)?;
                 a.emit_jmp_rel32_to(main_loop)?;
-                for &p in &skip_jumps[..skip_len] {
-                    a.patch_rel8_here(p)?;
-                }
+                a.patch_all_rel8_here(&skip_jumps)?;
             }
             Ok(())
         },

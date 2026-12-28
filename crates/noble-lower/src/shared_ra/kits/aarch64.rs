@@ -26,8 +26,8 @@ use serde::Serialize;
 
 use crate::shared_ra::facts::{apply_fact_elisions, ElisionReport, FactEnvironment};
 use crate::shared_ra::kit::{
-    EmittedLoopOffset, FixedRegOperandRole, FixedRegRequirement, LoweredMachineCode, PhysReg,
-    RegFileSpec, TargetBackendKit, TargetIsa,
+    FixedRegOperandRole, FixedRegRequirement, LoweredMachineCode, PhysReg, RegFileSpec,
+    TargetBackendKit, TargetIsa,
 };
 use crate::shared_ra::liveness::analyze_liveness;
 use crate::shared_ra::mir::{
@@ -421,22 +421,84 @@ fn emit_a64_reg_pair(
     }
 }
 
-fn emit_a64_save_reg_pair(
+fn emit_a64_callee_saved_pairs(
     asm: &mut A64AsmBuilder,
-    r1: A64Reg,
-    r2: Option<A64Reg>,
-    sp_offset: usize,
-) -> Result<(), SharedRaError> {
-    emit_a64_reg_pair(asm, true, r1, r2, sp_offset)
+    regs: &[PhysReg],
+    start_off: usize,
+    is_save: bool,
+) -> Result<usize, SharedRaError> {
+    let mut off = start_off;
+    for pair in regs.chunks(2) {
+        let r1 = a64_from_phys(pair[0])?;
+        let r2 = pair.get(1).copied().map(a64_from_phys).transpose()?;
+        emit_a64_reg_pair(asm, is_save, r1, r2, off)?;
+        off += 16;
+    }
+    Ok(off)
 }
 
-fn emit_a64_restore_reg_pair(
+fn emit_a64_resolved_moves(
     asm: &mut A64AsmBuilder,
-    r1: A64Reg,
-    r2: Option<A64Reg>,
-    sp_offset: usize,
+    moves: Vec<ResolvedMove>,
 ) -> Result<(), SharedRaError> {
-    emit_a64_reg_pair(asm, false, r1, r2, sp_offset)
+    moves
+        .into_iter()
+        .try_for_each(|ResolvedMove::Copy { dst, src }| emit_a64_copy_move(asm, dst, src))
+}
+
+fn emit_a64_branch_if_not_fallthrough(
+    asm: &mut A64AsmBuilder,
+    next_block: Option<BlockId>,
+    target: BlockId,
+    block_labels: &BTreeMap<BlockId, u32>,
+) {
+    if next_block != Some(target) {
+        asm.branch(block_labels[&target]);
+    }
+}
+
+fn emit_a64_const_to_loc(
+    asm: &mut A64AsmBuilder,
+    imm: u64,
+    dloc: AssignedLoc,
+) -> Result<(), SharedRaError> {
+    match dloc {
+        AssignedLoc::Reg(p) => {
+            emit_a64_mov_imm64(asm, a64_from_phys(p)?, imm);
+            Ok(())
+        }
+        AssignedLoc::Spill(off) => {
+            emit_a64_mov_imm64(asm, SCRATCH_A, imm);
+            emit_a64_store_loc(asm, SCRATCH_A, AssignedLoc::Spill(off))
+        }
+        AssignedLoc::Const(_) | AssignedLoc::Dead => Ok(()),
+    }
+}
+
+fn emit_a64_call_arg_moves(
+    asm: &mut A64AsmBuilder,
+    args: &[VReg],
+    arg_regs: &[PhysReg],
+    loc_of: impl Fn(VReg) -> AssignedLoc,
+) -> Result<(), SharedRaError> {
+    let arg_moves: Vec<ParallelMove> = args
+        .iter()
+        .enumerate()
+        .map(|(i, &arg)| {
+            let src = match loc_of(arg) {
+                AssignedLoc::Reg(p) => CopyLoc::Reg(p),
+                AssignedLoc::Spill(off) => CopyLoc::Spill(off),
+                AssignedLoc::Const(c) => CopyLoc::Const(c),
+                AssignedLoc::Dead => CopyLoc::Const(0),
+            };
+            ParallelMove {
+                dst: CopyLoc::Reg(arg_regs[i]),
+                src,
+            }
+        })
+        .collect();
+    let resolved = resolve_parallel_copies(&arg_moves, phys_from_a64(SCRATCH_A))?;
+    emit_a64_resolved_moves(asm, resolved)
 }
 
 fn emit_a64_load_loc(
@@ -524,14 +586,9 @@ fn emit_a64_edge_copies(
     alloc: &RegAllocResult,
     edge: &BlockArgEdge,
 ) -> Result<(), SharedRaError> {
-    for step in
-        super::x86_64::resolve_edge_parallel_copies(func, alloc, edge, phys_from_a64(SCRATCH_A))?
-    {
-        match step {
-            ResolvedMove::Copy { dst, src } => emit_a64_copy_move(asm, dst, src)?,
-        }
-    }
-    Ok(())
+    let resolved =
+        super::x86_64::resolve_edge_parallel_copies(func, alloc, edge, phys_from_a64(SCRATCH_A))?;
+    emit_a64_resolved_moves(asm, resolved)
 }
 
 fn build_frame_summary(alloc: &RegAllocResult) -> Aarch64FrameSummary {
@@ -691,16 +748,7 @@ impl Aarch64BackendKit {
         callees: Option<&[Aarch64LinkedCallee]>,
     ) -> Result<Aarch64LinkedMirArtifact, SharedRaError> {
         let reg_file = self.reg_file();
-        if func.arity > reg_file.arg_regs.len() {
-            return Err(SharedRaError::UnsupportedOp {
-                op: "arity",
-                detail: format!(
-                    "AAPCS64 supports at most {} scalar register args, got {}",
-                    reg_file.arg_regs.len(),
-                    func.arity
-                ),
-            });
-        }
+        super::x86_64::check_abi_arity(func, reg_file.arg_regs.len(), "AAPCS64")?;
         if alloc.frame.frame_bytes > MAX_AARCH64_FRAME_BYTES {
             return Err(SharedRaError::FrameTooLarge {
                 frame_bytes: alloc.frame.frame_bytes,
@@ -767,20 +815,14 @@ impl Aarch64BackendKit {
             });
         }
         let spill_aligned = alloc.frame.raw_spill_bytes.div_ceil(16) * 16;
-        let mut save_off = spill_aligned;
-        for pair in alloc.frame.callee_saved_regs.chunks(2) {
-            let r1 = a64_from_phys(pair[0])?;
-            let r2 = if pair.len() == 2 {
-                Some(a64_from_phys(pair[1])?)
-            } else {
-                None
-            };
-            emit_a64_save_reg_pair(&mut asm, r1, r2, save_off)?;
-            save_off += 16;
-        }
-        let fp_save_off = save_off;
+        let fp_save_off = emit_a64_callee_saved_pairs(
+            &mut asm,
+            &alloc.frame.callee_saved_regs,
+            spill_aligned,
+            true,
+        )?;
         if alloc.frame.uses_frame_pointer {
-            emit_a64_save_reg_pair(&mut asm, A64Reg::FP, Some(A64Reg::LR), fp_save_off)?;
+            emit_a64_reg_pair(&mut asm, true, A64Reg::FP, Some(A64Reg::LR), fp_save_off)?;
             asm.push(A64Inst::AddImm {
                 rd: A64Reg::FP,
                 rn: A64Reg::SP,
@@ -789,36 +831,11 @@ impl Aarch64BackendKit {
         }
 
         // --- Entry parameter parallel-copy (`x0..x7` -> allocated homes) ---
-        let mut entry_moves = Vec::with_capacity(func.entry_vregs.len());
-        for (idx, &vreg) in func.entry_vregs.iter().enumerate() {
-            let dst = match alloc
-                .assignments
-                .get(&vreg)
-                .copied()
-                .unwrap_or(AssignedLoc::Dead)
-            {
-                AssignedLoc::Reg(p) => CopyLoc::Reg(p),
-                AssignedLoc::Spill(off) => CopyLoc::Spill(off),
-                AssignedLoc::Const(_) | AssignedLoc::Dead => continue,
-            };
-            entry_moves.push(ParallelMove {
-                dst,
-                src: CopyLoc::Reg(reg_file.arg_regs[idx]),
-            });
-        }
+        let entry_moves = super::x86_64::build_entry_arg_moves(func, alloc, &reg_file.arg_regs);
         let resolved_entry = resolve_parallel_copies(&entry_moves, phys_from_a64(SCRATCH_A))?;
-        for step in resolved_entry {
-            match step {
-                ResolvedMove::Copy { dst, src } => emit_a64_copy_move(&mut asm, dst, src)?,
-            }
-        }
+        emit_a64_resolved_moves(&mut asm, resolved_entry)?;
 
-        let single_ret_vreg = emit_order.iter().all(|b| {
-            !matches!(
-                func.blocks[b.index()].terminator,
-                MirTerminator::Return { value } if value != func.ret_vreg
-            )
-        });
+        let single_ret_vreg = super::x86_64::has_single_ret_vreg(func, &emit_order);
 
         let callee_lookup = if callees.is_some() {
             Some(&callee_map)
@@ -839,9 +856,12 @@ impl Aarch64BackendKit {
             match &blk.terminator {
                 MirTerminator::Jump(edge) => {
                     emit_a64_edge_copies(&mut asm, func, alloc, edge)?;
-                    if next_block != Some(edge.target) {
-                        asm.branch(block_labels[&edge.target]);
-                    }
+                    emit_a64_branch_if_not_fallthrough(
+                        &mut asm,
+                        next_block,
+                        edge.target,
+                        &block_labels,
+                    );
                 }
                 MirTerminator::CondBranch {
                     cond,
@@ -878,9 +898,12 @@ impl Aarch64BackendKit {
                         asm.branch(block_labels[&then_edge.target]);
                         asm.bind_label(else_tramp);
                         emit_a64_edge_copies(&mut asm, func, alloc, else_edge)?;
-                        if next_block != Some(else_edge.target) {
-                            asm.branch(block_labels[&else_edge.target]);
-                        }
+                        emit_a64_branch_if_not_fallthrough(
+                            &mut asm,
+                            next_block,
+                            else_edge.target,
+                            &block_labels,
+                        );
                     }
                 }
                 MirTerminator::Return { value } => {
@@ -915,19 +938,14 @@ impl Aarch64BackendKit {
             emit_a64_load_loc(&mut asm, A64Reg::X0, ret_loc)?;
         }
         if alloc.frame.uses_frame_pointer {
-            emit_a64_restore_reg_pair(&mut asm, A64Reg::FP, Some(A64Reg::LR), fp_save_off)?;
+            emit_a64_reg_pair(&mut asm, false, A64Reg::FP, Some(A64Reg::LR), fp_save_off)?;
         }
-        let mut restore_off = spill_aligned;
-        for pair in alloc.frame.callee_saved_regs.chunks(2) {
-            let r1 = a64_from_phys(pair[0])?;
-            let r2 = if pair.len() == 2 {
-                Some(a64_from_phys(pair[1])?)
-            } else {
-                None
-            };
-            emit_a64_restore_reg_pair(&mut asm, r1, r2, restore_off)?;
-            restore_off += 16;
-        }
+        let _ = emit_a64_callee_saved_pairs(
+            &mut asm,
+            &alloc.frame.callee_saved_regs,
+            spill_aligned,
+            false,
+        )?;
         if alloc.frame.frame_bytes > 0 {
             asm.push(A64Inst::AddImm {
                 rd: A64Reg::SP,
@@ -992,26 +1010,8 @@ impl Aarch64BackendKit {
         let inst_count = self.verify_encoded_roundtrip(&text_bytes)?;
 
         let epilogue_offset = label_offsets.get(&epilogue_label).copied().unwrap_or(0);
-        let mut loop_offsets = Vec::with_capacity(func.loops.len());
-        for lp in &func.loops {
-            let head_offset = block_labels
-                .get(&lp.header_block)
-                .and_then(|l| label_offsets.get(l))
-                .copied()
-                .unwrap_or(0);
-            let exit_offset = block_labels
-                .get(&lp.exit_block)
-                .and_then(|l| label_offsets.get(l))
-                .copied()
-                .unwrap_or(0);
-            loop_offsets.push(EmittedLoopOffset {
-                ordinal: lp.ordinal,
-                head_offset,
-                exit_offset,
-                iter_slot: lp.iter_slot,
-                count_slot: lp.count_slot,
-            });
-        }
+        let loop_offsets =
+            super::x86_64::collect_loop_offsets(&func.loops, &block_labels, &label_offsets);
 
         let frame_summary = build_frame_summary(alloc);
         let static_stack_bound_bytes = alloc.frame.peak_stack_bytes.saturating_add(max_child_stack);
@@ -1062,20 +1062,7 @@ impl Aarch64BackendKit {
         };
         match inst {
             MirInst::Nop => Ok(()),
-            MirInst::Const { dst, imm } => {
-                let dloc = loc_of(*dst);
-                match dloc {
-                    AssignedLoc::Reg(p) => {
-                        emit_a64_mov_imm64(asm, a64_from_phys(p)?, *imm);
-                        Ok(())
-                    }
-                    AssignedLoc::Spill(off) => {
-                        emit_a64_mov_imm64(asm, SCRATCH_A, *imm);
-                        emit_a64_store_loc(asm, SCRATCH_A, AssignedLoc::Spill(off))
-                    }
-                    AssignedLoc::Const(_) | AssignedLoc::Dead => Ok(()),
-                }
-            }
+            MirInst::Const { dst, imm } => emit_a64_const_to_loc(asm, *imm, loc_of(*dst)),
             MirInst::Copy { dst, src } => {
                 let dloc = loc_of(*dst);
                 let sloc = loc_of(*src);
@@ -1094,7 +1081,7 @@ impl Aarch64BackendKit {
             }),
             MirInst::BinOp { op, dst, lhs, rhs } => {
                 let dloc = loc_of(*dst);
-                if matches!(dloc, AssignedLoc::Dead | AssignedLoc::Const(_)) {
+                if super::x86_64::is_non_writable_loc(dloc) {
                     return Ok(());
                 }
                 emit_a64_load_loc(asm, SCRATCH_A, loc_of(*lhs))?;
@@ -1141,12 +1128,10 @@ impl Aarch64BackendKit {
                         rm: SCRATCH_B,
                     }),
                     MirBinOp::Udiv | MirBinOp::Urem | MirBinOp::Rol => {
-                        return Err(SharedRaError::UnsupportedOp {
-                            op: "BinOp(Udiv/Urem/Rol)",
-                            detail: format!(
-                                "AArch64 leaf kit requires superopt/x86 SIMD kit for {op:?}"
-                            ),
-                        });
+                        return Err(super::x86_64::unsupported_op(
+                            "BinOp(Udiv/Urem/Rol)",
+                            format!("AArch64 leaf kit requires superopt/x86 SIMD kit for {op:?}"),
+                        ));
                     }
                     MirBinOp::Eq
                     | MirBinOp::Ne
@@ -1191,7 +1176,7 @@ impl Aarch64BackendKit {
                 idx,
             } => {
                 let dloc = loc_of(*dst);
-                if matches!(dloc, AssignedLoc::Dead | AssignedLoc::Const(_)) {
+                if super::x86_64::is_non_writable_loc(dloc) {
                     return Ok(());
                 }
                 emit_a64_load_loc(asm, SCRATCH_A, loc_of(*base))?;
@@ -1359,13 +1344,12 @@ impl Aarch64BackendKit {
                 is_store_world: _,
                 args,
             } => {
-                let Some(table) = callees else {
-                    return Err(SharedRaError::UnsupportedOp {
-                        op: "Call",
-                        detail: "leaf AArch64 shared_ra kit requires linked callee table"
-                            .to_string(),
-                    });
-                };
+                let table = callees.ok_or_else(|| {
+                    super::x86_64::unsupported_op(
+                        "Call",
+                        "leaf AArch64 shared_ra kit requires linked callee table",
+                    )
+                })?;
                 let callee = table
                     .get(callee_idx)
                     .ok_or_else(|| SharedRaError::InvalidMir {
@@ -1391,25 +1375,7 @@ impl Aarch64BackendKit {
                         ),
                     });
                 }
-                let mut arg_moves = Vec::with_capacity(args.len());
-                for (i, &arg) in args.iter().enumerate() {
-                    let src = match loc_of(arg) {
-                        AssignedLoc::Reg(p) => CopyLoc::Reg(p),
-                        AssignedLoc::Spill(off) => CopyLoc::Spill(off),
-                        AssignedLoc::Const(c) => CopyLoc::Const(c),
-                        AssignedLoc::Dead => CopyLoc::Const(0),
-                    };
-                    arg_moves.push(ParallelMove {
-                        dst: CopyLoc::Reg(reg_file.arg_regs[i]),
-                        src,
-                    });
-                }
-                let resolved = resolve_parallel_copies(&arg_moves, phys_from_a64(SCRATCH_A))?;
-                for step in resolved {
-                    match step {
-                        ResolvedMove::Copy { dst, src } => emit_a64_copy_move(asm, dst, src)?,
-                    }
-                }
+                emit_a64_call_arg_moves(asm, args, &reg_file.arg_regs, loc_of)?;
                 asm.call(*callee_idx, callee_hash.clone());
                 emit_a64_store_loc(asm, A64Reg::X0, loc_of(*dst))
             }

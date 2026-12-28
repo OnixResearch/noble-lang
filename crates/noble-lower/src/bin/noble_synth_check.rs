@@ -761,47 +761,40 @@ fn check_write_footprint(
             let slot = (case.sq_tail & 15) as usize;
             let sq_start = 64 + slot * 64;
             let sq_end = sq_start + 64;
-            for w in writes {
-                let w_end = w.offset + w.len;
-                let ok = match w.buf {
-                    BufKind::Nvme => {
-                        (w.offset >= sq_start && w_end <= sq_end)
-                            || (w.offset >= 8 && w_end <= 16)
-                            || (w.offset >= 40 && w_end <= 48)
-                    }
-                    BufKind::Io => w.offset >= 104 && w_end <= 120,
-                };
-                if !ok {
-                    return Some(format!(
-                        "write outside submit_accept footprint: {:?}[{}..{})",
-                        w.buf, w.offset, w_end
-                    ));
+            find_footprint_violation(writes, "submit_accept", |w, w_end| match w.buf {
+                BufKind::Nvme => {
+                    (w.offset >= sq_start && w_end <= sq_end)
+                        || (w.offset >= 8 && w_end <= 16)
+                        || (w.offset >= 40 && w_end <= 48)
                 }
-            }
-            None
+                BufKind::Io => w.offset >= 104 && w_end <= 120,
+            })
         }
         LeafOutcome::PollOkSfZero | LeafOutcome::PollErrorCqe => {
-            for w in writes {
-                let w_end = w.offset + w.len;
-                let ok = match w.buf {
-                    BufKind::Nvme => {
-                        (w.offset >= 16 && w_end <= 32) || (w.offset >= 48 && w_end <= 56)
-                    }
-                    BufKind::Io => w.offset >= 96 && w_end <= 120,
-                };
-                if !ok {
-                    return Some(format!(
-                        "write outside `{}` footprint: {:?}[{}..{})",
-                        outcome.as_str(),
-                        w.buf,
-                        w.offset,
-                        w_end
-                    ));
-                }
-            }
-            None
+            let label = format!("`{}`", outcome.as_str());
+            find_footprint_violation(writes, &label, |w, w_end| match w.buf {
+                BufKind::Nvme => (w.offset >= 16 && w_end <= 32) || (w.offset >= 48 && w_end <= 56),
+                BufKind::Io => w.offset >= 96 && w_end <= 120,
+            })
         }
     }
+}
+
+fn find_footprint_violation(
+    writes: &[WriteEvent],
+    label: &str,
+    allow: impl Fn(&WriteEvent, usize) -> bool,
+) -> Option<String> {
+    for w in writes {
+        let w_end = w.offset + w.len;
+        if !allow(w, w_end) {
+            return Some(format!(
+                "write outside {label} footprint: {:?}[{}..{})",
+                w.buf, w.offset, w_end
+            ));
+        }
+    }
+    None
 }
 
 fn diff_slice(before: &[u8], after: &[u8], max_entries: usize) -> (usize, Vec<ByteDiffEntry>) {
@@ -1704,22 +1697,29 @@ fn check_candidate_nvme_queue_ssa(
 
     // 4. Differential oracle (16 exhaustive wraparound vectors + remaining deterministic cases)
     let mut scratch = EvalScratch::new(prog.num_slots());
+    let run_diff_case =
+        |case: &NvmeQueueTestCase, scratch: &mut EvalScratch| -> Option<SynthCheckOutcome> {
+            check_single_case(&prog, case, scratch)?;
+            let (minimal, mismatch) = delta_shrink_case(&prog, case, scratch);
+            Some(SynthCheckOutcome::DiffFail(Box::new(
+                SynthCheckDiffFailReport {
+                    passed: false,
+                    stage: "differential_oracle".to_string(),
+                    violated_case: format!("{} ({})", case.name, mismatch.outcome.as_str()),
+                    minimal_input: MinimalInputReport::from(&minimal),
+                    expected_rc: mismatch.expected_rc,
+                    actual_rc: mismatch.actual_rc,
+                    expected_diff: mismatch.expected_diff,
+                    actual_diff: mismatch.actual_diff,
+                    elapsed_ms: elapsed_ms(),
+                },
+            )))
+        };
     let exhaustive = exhaustive_16_vectors();
     let exhaustive_to_run = total_cases.min(exhaustive.len());
     for case in &exhaustive[..exhaustive_to_run] {
-        if check_single_case(&prog, case, &mut scratch).is_some() {
-            let (minimal, mismatch) = delta_shrink_case(&prog, case, &mut scratch);
-            return SynthCheckOutcome::DiffFail(Box::new(SynthCheckDiffFailReport {
-                passed: false,
-                stage: "differential_oracle".to_string(),
-                violated_case: format!("{} ({})", case.name, mismatch.outcome.as_str()),
-                minimal_input: MinimalInputReport::from(&minimal),
-                expected_rc: mismatch.expected_rc,
-                actual_rc: mismatch.actual_rc,
-                expected_diff: mismatch.expected_diff,
-                actual_diff: mismatch.actual_diff,
-                elapsed_ms: elapsed_ms(),
-            }));
+        if let Some(fail) = run_diff_case(case, &mut scratch) {
+            return fail;
         }
     }
 
@@ -1727,19 +1727,8 @@ fn check_candidate_nvme_queue_ssa(
     let random_count = total_cases.saturating_sub(exhaustive_to_run);
     for idx in 0..random_count {
         let case = gen_random_case(idx, &mut rng);
-        if check_single_case(&prog, &case, &mut scratch).is_some() {
-            let (minimal, mismatch) = delta_shrink_case(&prog, &case, &mut scratch);
-            return SynthCheckOutcome::DiffFail(Box::new(SynthCheckDiffFailReport {
-                passed: false,
-                stage: "differential_oracle".to_string(),
-                violated_case: format!("{} ({})", case.name, mismatch.outcome.as_str()),
-                minimal_input: MinimalInputReport::from(&minimal),
-                expected_rc: mismatch.expected_rc,
-                actual_rc: mismatch.actual_rc,
-                expected_diff: mismatch.expected_diff,
-                actual_diff: mismatch.actual_diff,
-                elapsed_ms: elapsed_ms(),
-            }));
+        if let Some(fail) = run_diff_case(&case, &mut scratch) {
+            return fail;
         }
     }
 
@@ -2073,20 +2062,17 @@ fn load_and_verify_dossier(dossier_path: &Path) -> Result<VerifiedDossier, Dossi
         )
     })?;
     let recomputed_dossier_b3 = blake3_domain(DOMAIN_DOSSIER, &core_bytes);
-    if recomputed_dossier_b3 != declared_dossier_b3 {
-        return Err(dossier_err(
-            "E_SYNTH_DOSSIER_INTEGRITY",
-            format!(
-                "dossier_blake3 mismatch: declared {declared_dossier_b3}, recomputed {recomputed_dossier_b3}"
-            ),
-            json!({
-                "field": "dossier_blake3",
-                "declared": declared_dossier_b3,
-                "recomputed": recomputed_dossier_b3,
-                "action": "do not edit frozen dossiers; re-freeze via tools/noble-spec-dossier/freeze-*.mjs"
-            }),
-        ));
-    }
+    check_dossier_digest_eq(
+        "dossier_blake3",
+        &declared_dossier_b3,
+        &recomputed_dossier_b3,
+        json!({
+            "field": "dossier_blake3",
+            "declared": declared_dossier_b3,
+            "recomputed": recomputed_dossier_b3,
+            "action": "do not edit frozen dossiers; re-freeze via tools/noble-spec-dossier/freeze-*.mjs"
+        }),
+    )?;
 
     // 2. Extract and independently verify Layer 1/2/3 identities (`spec_id`, `contract_id`, `abi_id`)
     let identity = dossier_obj.get("identity").ok_or_else(|| {
@@ -2142,13 +2128,12 @@ fn load_and_verify_dossier(dossier_path: &Path) -> Result<VerifiedDossier, Dossi
 
     let spec_canon = require_layer_canon_json(&outer, "spec_canonical_json", 1)?;
     let spec_raw_hash = blake3_domain(DOMAIN_SPEC, spec_canon.as_bytes());
-    if spec_raw_hash != declared_spec_id {
-        return Err(dossier_err(
-            "E_SYNTH_DOSSIER_INTEGRITY",
-            format!("spec_id mismatch: declared {declared_spec_id}, recomputed {spec_raw_hash}"),
-            json!({ "layer": 1, "declared": declared_spec_id, "recomputed": spec_raw_hash }),
-        ));
-    }
+    check_dossier_digest_eq(
+        "spec_id",
+        &declared_spec_id,
+        &spec_raw_hash,
+        json!({ "layer": 1, "declared": declared_spec_id, "recomputed": spec_raw_hash }),
+    )?;
     let parsed_spec: Value = serde_json::from_str(spec_canon).map_err(|e| {
         dossier_layer_err(
             "E_SYNTH_DOSSIER_PARSE",
@@ -2195,15 +2180,12 @@ fn load_and_verify_dossier(dossier_path: &Path) -> Result<VerifiedDossier, Dossi
 
     let contract_canon = require_layer_canon_json(&outer, "contract_canonical_json", 2)?;
     let contract_raw_hash = blake3_domain(DOMAIN_CONTRACT, contract_canon.as_bytes());
-    if contract_raw_hash != declared_contract_id {
-        return Err(dossier_err(
-            "E_SYNTH_DOSSIER_INTEGRITY",
-            format!(
-                "contract_id mismatch: declared {declared_contract_id}, recomputed {contract_raw_hash}"
-            ),
-            json!({ "layer": 2, "declared": declared_contract_id, "recomputed": contract_raw_hash }),
-        ));
-    }
+    check_dossier_digest_eq(
+        "contract_id",
+        &declared_contract_id,
+        &contract_raw_hash,
+        json!({ "layer": 2, "declared": declared_contract_id, "recomputed": contract_raw_hash }),
+    )?;
     let parsed_contract: Value = serde_json::from_str(contract_canon).map_err(|e| {
         dossier_layer_err(
             "E_SYNTH_DOSSIER_PARSE",
@@ -2619,16 +2601,7 @@ fn apply_guard_facts(state: &mut AbsState, facts: &[GuardFact]) {
                 }
                 GuardFact::UpperBound { slot, max_val } => {
                     if slot < state.slots.len() {
-                        let cur = state.slots[slot];
-                        state.slots[slot] = match cur {
-                            AbsVal::Const(c) => AbsVal::Const(c.min(max_val)),
-                            AbsVal::Range { lo, hi } => AbsVal::Range {
-                                lo: lo.min(max_val),
-                                hi: hi.min(max_val),
-                            },
-                            AbsVal::Top => AbsVal::Range { lo: 0, hi: max_val },
-                            AbsVal::PtrPlusConst { .. } => cur,
-                        };
+                        state.slots[slot] = clamp_abs_upper(state.slots[slot], max_val);
                     }
                 }
                 GuardFact::LowerBound { slot, min_val } => {
@@ -2651,37 +2624,117 @@ fn apply_guard_facts(state: &mut AbsState, facts: &[GuardFact]) {
                 GuardFact::UpperBySlot { slot, bound_slot } => {
                     if slot < state.slots.len() && bound_slot < state.slots.len() {
                         if let Some(b_hi) = state.slots[bound_slot].hi_u64() {
-                            let cur = state.slots[slot];
-                            state.slots[slot] = match cur {
-                                AbsVal::Const(c) => AbsVal::Const(c.min(b_hi)),
-                                AbsVal::Range { lo, hi } => AbsVal::Range {
-                                    lo: lo.min(b_hi),
-                                    hi: hi.min(b_hi),
-                                },
-                                AbsVal::Top => AbsVal::Range { lo: 0, hi: b_hi },
-                                AbsVal::PtrPlusConst { .. } => cur,
-                            };
+                            state.slots[slot] = clamp_abs_upper(state.slots[slot], b_hi);
                         }
                     }
                 }
                 GuardFact::StrictUpperBySlot { slot, bound_slot } => {
                     if slot < state.slots.len() && bound_slot < state.slots.len() {
                         if let Some(b_hi) = state.slots[bound_slot].hi_u64().filter(|&h| h > 0) {
-                            let max_v = b_hi - 1;
-                            let cur = state.slots[slot];
-                            state.slots[slot] = match cur {
-                                AbsVal::Const(c) => AbsVal::Const(c.min(max_v)),
-                                AbsVal::Range { lo, hi } => AbsVal::Range {
-                                    lo: lo.min(max_v),
-                                    hi: hi.min(max_v),
-                                },
-                                AbsVal::Top => AbsVal::Range { lo: 0, hi: max_v },
-                                AbsVal::PtrPlusConst { .. } => cur,
-                            };
+                            state.slots[slot] = clamp_abs_upper(state.slots[slot], b_hi - 1);
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+fn check_dossier_digest_eq(
+    label: &str,
+    declared: &str,
+    recomputed: &str,
+    detail: Value,
+) -> Result<(), DossierLoadErr> {
+    if recomputed != declared {
+        return Err(dossier_err(
+            "E_SYNTH_DOSSIER_INTEGRITY",
+            format!("{label} mismatch: declared {declared}, recomputed {recomputed}"),
+            detail,
+        ));
+    }
+    Ok(())
+}
+
+fn eval_bit_or_xor_abs(lv: AbsVal, rv: AbsVal, f: impl FnOnce(u64, u64) -> u64) -> AbsVal {
+    match (lv, rv) {
+        (AbsVal::Const(a), AbsVal::Const(b)) => AbsVal::Const(f(a, b)),
+        _ => match (lv.hi_u64(), rv.hi_u64()) {
+            (Some(h1), Some(h2)) => AbsVal::Range {
+                lo: 0,
+                hi: bit_or_upper(h1, h2),
+            },
+            _ => AbsVal::Top,
+        },
+    }
+}
+
+fn check_ram_only_region(
+    rc: MemRegionClass,
+    op: &'static str,
+    width_bytes: usize,
+) -> Result<(), Box<IntervalOobViolation>> {
+    if rc != MemRegionClass::Ram {
+        return Err(Box::new(IntervalOobViolation {
+            op,
+            buffer_param_index: None,
+            buffer_name: "mmio".to_string(),
+            base_const_offset: None,
+            access_width_bytes: width_bytes,
+            inferred_idx_lo: None,
+            inferred_idx_hi: None,
+            required_max_end_offset: None,
+            inferred_max_end_offset: None,
+            reason: format!("forbidden non-RAM {op} in RAM-only StoreWorld kernel"),
+        }));
+    }
+    Ok(())
+}
+
+fn clamp_abs_upper(cur: AbsVal, max_val: u64) -> AbsVal {
+    match cur {
+        AbsVal::Const(c) => AbsVal::Const(c.min(max_val)),
+        AbsVal::Range { lo, hi } => AbsVal::Range {
+            lo: lo.min(max_val),
+            hi: hi.min(max_val),
+        },
+        AbsVal::Top => AbsVal::Range { lo: 0, hi: max_val },
+        AbsVal::PtrPlusConst { .. } => cur,
+    }
+}
+
+fn eval_abs_cmp(lv: AbsVal, rv: AbsVal, f: impl FnOnce(u64, u64) -> u64) -> AbsVal {
+    match (lv, rv) {
+        (AbsVal::Const(a), AbsVal::Const(b)) => AbsVal::Const(f(a, b)),
+        _ => AbsVal::Range { lo: 0, hi: 1 },
+    }
+}
+
+fn record_eq_const_guard(
+    guards: &mut BTreeMap<usize, Vec<GuardFact>>,
+    dst: usize,
+    lhs: usize,
+    lv: AbsVal,
+    rhs: usize,
+    rv: AbsVal,
+) {
+    if let AbsVal::Const(k) = rv {
+        guards.insert(dst, vec![GuardFact::Exact { slot: lhs, val: k }]);
+    } else if let AbsVal::Const(k) = lv {
+        guards.insert(dst, vec![GuardFact::Exact { slot: rhs, val: k }]);
+    }
+}
+
+fn propagate_branch_true_guard(
+    branch: &AbsState,
+    slot: usize,
+    out: &mut BTreeMap<usize, Vec<GuardFact>>,
+) {
+    if let Some(tg) = branch.true_guards.get(&slot) {
+        let mut combined = tg.clone();
+        combined.extend(branch.active_facts.iter().cloned());
+        if !combined.is_empty() {
+            out.insert(slot, combined);
         }
     }
 }
@@ -2892,26 +2945,8 @@ fn eval_abs_stmt(
                         },
                     }
                 }
-                ScalarBinOp::Bor => match (lv, rv) {
-                    (AbsVal::Const(a), AbsVal::Const(b)) => AbsVal::Const(a | b),
-                    _ => match (lv.hi_u64(), rv.hi_u64()) {
-                        (Some(h1), Some(h2)) => AbsVal::Range {
-                            lo: 0,
-                            hi: bit_or_upper(h1, h2),
-                        },
-                        _ => AbsVal::Top,
-                    },
-                },
-                ScalarBinOp::Bxor => match (lv, rv) {
-                    (AbsVal::Const(a), AbsVal::Const(b)) => AbsVal::Const(a ^ b),
-                    _ => match (lv.hi_u64(), rv.hi_u64()) {
-                        (Some(h1), Some(h2)) => AbsVal::Range {
-                            lo: 0,
-                            hi: bit_or_upper(h1, h2),
-                        },
-                        _ => AbsVal::Top,
-                    },
-                },
+                ScalarBinOp::Bor => eval_bit_or_xor_abs(lv, rv, |a, b| a | b),
+                ScalarBinOp::Bxor => eval_bit_or_xor_abs(lv, rv, |a, b| a ^ b),
                 ScalarBinOp::Shl => match (lv, rv) {
                     (AbsVal::Const(a), AbsVal::Const(b)) => {
                         AbsVal::Const(a.wrapping_shl((b & 63) as u32))
@@ -2979,10 +3014,7 @@ fn eval_abs_stmt(
                     if !fg.is_empty() {
                         state.false_guards.insert(*dst, fg);
                     }
-                    match (lv, rv) {
-                        (AbsVal::Const(a), AbsVal::Const(b)) => AbsVal::Const(u64::from(a < b)),
-                        _ => AbsVal::Range { lo: 0, hi: 1 },
-                    }
+                    eval_abs_cmp(lv, rv, |a, b| u64::from(a < b))
                 }
                 ScalarBinOp::Ule => {
                     let mut tg = Vec::new();
@@ -3016,45 +3048,17 @@ fn eval_abs_stmt(
                     if !fg.is_empty() {
                         state.false_guards.insert(*dst, fg);
                     }
-                    match (lv, rv) {
-                        (AbsVal::Const(a), AbsVal::Const(b)) => AbsVal::Const(u64::from(a <= b)),
-                        _ => AbsVal::Range { lo: 0, hi: 1 },
-                    }
+                    eval_abs_cmp(lv, rv, |a, b| u64::from(a <= b))
                 }
                 ScalarBinOp::Eq => {
-                    if let AbsVal::Const(k) = rv {
-                        state
-                            .true_guards
-                            .insert(*dst, vec![GuardFact::Exact { slot: *lhs, val: k }]);
-                    } else if let AbsVal::Const(k) = lv {
-                        state
-                            .true_guards
-                            .insert(*dst, vec![GuardFact::Exact { slot: *rhs, val: k }]);
-                    }
-                    match (lv, rv) {
-                        (AbsVal::Const(a), AbsVal::Const(b)) => AbsVal::Const(u64::from(a == b)),
-                        _ => AbsVal::Range { lo: 0, hi: 1 },
-                    }
+                    record_eq_const_guard(&mut state.true_guards, *dst, *lhs, lv, *rhs, rv);
+                    eval_abs_cmp(lv, rv, |a, b| u64::from(a == b))
                 }
                 ScalarBinOp::Ne => {
-                    if let AbsVal::Const(k) = rv {
-                        state
-                            .false_guards
-                            .insert(*dst, vec![GuardFact::Exact { slot: *lhs, val: k }]);
-                    } else if let AbsVal::Const(k) = lv {
-                        state
-                            .false_guards
-                            .insert(*dst, vec![GuardFact::Exact { slot: *rhs, val: k }]);
-                    }
-                    match (lv, rv) {
-                        (AbsVal::Const(a), AbsVal::Const(b)) => AbsVal::Const(u64::from(a != b)),
-                        _ => AbsVal::Range { lo: 0, hi: 1 },
-                    }
+                    record_eq_const_guard(&mut state.false_guards, *dst, *lhs, lv, *rhs, rv);
+                    eval_abs_cmp(lv, rv, |a, b| u64::from(a != b))
                 }
-                ScalarBinOp::Slt | ScalarBinOp::Sle => match (lv, rv) {
-                    (AbsVal::Const(a), AbsVal::Const(b)) => AbsVal::Const(op.eval(a, b)),
-                    _ => AbsVal::Range { lo: 0, hi: 1 },
-                },
+                ScalarBinOp::Slt | ScalarBinOp::Sle => eval_abs_cmp(lv, rv, |a, b| op.eval(a, b)),
             };
             state.slots[*dst] = out;
             Ok(())
@@ -3073,20 +3077,7 @@ fn eval_abs_stmt(
             base,
             idx,
         } => {
-            if *rc != MemRegionClass::Ram {
-                return Err(Box::new(IntervalOobViolation {
-                    op: "load",
-                    buffer_param_index: None,
-                    buffer_name: "mmio".to_string(),
-                    base_const_offset: None,
-                    access_width_bytes: load_width_bytes(*width),
-                    inferred_idx_lo: None,
-                    inferred_idx_hi: None,
-                    required_max_end_offset: None,
-                    inferred_max_end_offset: None,
-                    reason: "forbidden non-RAM load in RAM-only StoreWorld kernel".to_string(),
-                }));
-            }
+            check_ram_only_region(*rc, "load", load_width_bytes(*width))?;
             check_mem_access_bounds(
                 "load",
                 false,
@@ -3123,20 +3114,7 @@ fn eval_abs_stmt(
             idx,
             val: _,
         } => {
-            if *rc != MemRegionClass::Ram {
-                return Err(Box::new(IntervalOobViolation {
-                    op: "store",
-                    buffer_param_index: None,
-                    buffer_name: "mmio".to_string(),
-                    base_const_offset: None,
-                    access_width_bytes: width.byte_len(),
-                    inferred_idx_lo: None,
-                    inferred_idx_hi: None,
-                    required_max_end_offset: None,
-                    inferred_max_end_offset: None,
-                    reason: "forbidden non-RAM store in RAM-only StoreWorld kernel".to_string(),
-                }));
-            }
+            check_ram_only_region(*rc, "store", width.byte_len())?;
             check_mem_access_bounds(
                 "store",
                 true,
@@ -3200,22 +3178,10 @@ fn eval_abs_stmt(
                         new_true_guards.insert(i, else_st.active_facts.clone());
                     }
                     (_, AbsVal::Const(0)) => {
-                        if let Some(tg) = then_st.true_guards.get(&i) {
-                            let mut combined = tg.clone();
-                            combined.extend(then_st.active_facts.iter().cloned());
-                            if !combined.is_empty() {
-                                new_true_guards.insert(i, combined);
-                            }
-                        }
+                        propagate_branch_true_guard(&then_st, i, &mut new_true_guards);
                     }
                     (AbsVal::Const(0), _) => {
-                        if let Some(tg) = else_st.true_guards.get(&i) {
-                            let mut combined = tg.clone();
-                            combined.extend(else_st.active_facts.iter().cloned());
-                            if !combined.is_empty() {
-                                new_true_guards.insert(i, combined);
-                            }
-                        }
+                        propagate_branch_true_guard(&else_st, i, &mut new_true_guards);
                     }
                     _ => {}
                 }
@@ -3556,6 +3522,7 @@ fn check_vector_rc_eq(
 }
 
 fn check_zero_mutation_writes(
+    enabled: bool,
     writes: &[GenericWriteEvent],
     param_names: &BTreeMap<usize, String>,
     name: &str,
@@ -3566,6 +3533,9 @@ fn check_zero_mutation_writes(
     exp_rc: i64,
     actual_rc: i64,
 ) -> Result<(), Box<VectorFailure>> {
+    if !enabled {
+        return Ok(());
+    }
     if let Some(first) = writes.first() {
         let bname = buf_display_name(param_names, first.buf_idx);
         return Err(vector_write_leak(
@@ -3590,6 +3560,29 @@ fn check_zero_mutation_writes(
     Ok(())
 }
 
+fn check_vector_u64_labeled(
+    name: &str,
+    actual: u64,
+    expected: u64,
+    input: &Value,
+    exp_rc_opt: Option<i64>,
+    actual_rc: i64,
+    msg: impl FnOnce() -> String,
+    meta: [(&str, Value); 2],
+    exp_key: &str,
+    act_key: &str,
+) -> Result<(), Box<VectorFailure>> {
+    check_vector_u64_eq(name, actual, expected, input, exp_rc_opt, actual_rc, || {
+        let mut obj = serde_json::Map::with_capacity(4);
+        for (k, v) in meta {
+            obj.insert(k.to_string(), v);
+        }
+        obj.insert(exp_key.to_string(), Value::String(expected.to_string()));
+        obj.insert(act_key.to_string(), Value::String(actual.to_string()));
+        (msg(), Value::Object(obj))
+    })
+}
+
 fn check_header_u64_field(
     name: &str,
     prefix: &str,
@@ -3601,26 +3594,17 @@ fn check_header_u64_field(
     exp_rc: i64,
     actual_rc: i64,
 ) -> Result<(), Box<VectorFailure>> {
-    check_vector_u64_eq(
+    check_vector_u64_labeled(
         name,
         actual,
         expected,
         input,
         Some(exp_rc),
         actual_rc,
-        || {
-            (
-                format!(
-                    "{prefix} `{field}` mismatch on `{name}`: expected {expected}, actual {actual}"
-                ),
-                json!({
-                    "field": field,
-                    "offset": off,
-                    "expected": expected.to_string(),
-                    "actual": actual.to_string()
-                }),
-            )
-        },
+        || format!("{prefix} `{field}` mismatch on `{name}`: expected {expected}, actual {actual}"),
+        [("field", json!(field)), ("offset", json!(off))],
+        "expected",
+        "actual",
     )
 }
 
@@ -3900,7 +3884,7 @@ fn check_declarative_memory_vector(
                             {
                                 if off + 8 <= actual_buf.len() {
                                     let act_v = read_u64_le_slice(actual_buf, off);
-                                    check_vector_u64_eq(
+                                    check_vector_u64_labeled(
                                         &name,
                                         act_v,
                                         exp_v,
@@ -3908,18 +3892,13 @@ fn check_declarative_memory_vector(
                                         exp_rc_opt,
                                         actual_rc,
                                         || {
-                                            (
-                                                format!(
-                                                    "buffer `{k}` u64 mismatch at offset {off} on `{name}`: expected {exp_v}, actual {act_v}"
-                                                ),
-                                                json!({
-                                                    "buffer": k,
-                                                    "offset": off,
-                                                    "expected_u64": exp_v.to_string(),
-                                                    "actual_u64": act_v.to_string()
-                                                }),
+                                            format!(
+                                                "buffer `{k}` u64 mismatch at offset {off} on `{name}`: expected {exp_v}, actual {act_v}"
                                             )
                                         },
+                                        [("buffer", json!(k)), ("offset", json!(off))],
+                                        "expected_u64",
+                                        "actual_u64",
                                     )?;
                                 }
                             }
@@ -4158,19 +4137,18 @@ fn check_gpu_compositor_vector(
         "create_oob" | "create_denied" | "composite_denied" | "invalid_op"
     );
 
-    if is_zero_mutation {
-        check_zero_mutation_writes(
-            &writes,
-            param_names,
-            &name,
-            outcome,
-            "error path",
-            "forbidden write",
-            input,
-            exp_rc,
-            actual_rc,
-        )?;
-    }
+    check_zero_mutation_writes(
+        is_zero_mutation,
+        &writes,
+        param_names,
+        &name,
+        outcome,
+        "error path",
+        "forbidden write",
+        input,
+        exp_rc,
+        actual_rc,
+    )?;
 
     check_vector_rc_eq(
         &name,
@@ -4219,19 +4197,22 @@ fn check_gpu_compositor_vector(
             for (field, rel) in s_checks {
                 if let Some(ev) = surf.get(field).and_then(parse_u64_json) {
                     let av = read_u64_le_slice(d, s_base + rel);
-                    check_vector_u64_eq(&name, av, ev, input, Some(exp_rc), actual_rc, || {
-                        (
+                    check_vector_u64_labeled(
+                        &name,
+                        av,
+                        ev,
+                        input,
+                        Some(exp_rc),
+                        actual_rc,
+                        || {
                             format!(
                                 "GPU surface[{slot}].{field} mismatch on `{name}`: expected {ev}, actual {av}"
-                            ),
-                            json!({
-                                "surface_slot": slot,
-                                "field": field,
-                                "expected": ev.to_string(),
-                                "actual": av.to_string()
-                            }),
-                        )
-                    })?;
+                            )
+                        },
+                        [("surface_slot", json!(slot)), ("field", json!(field))],
+                        "expected",
+                        "actual",
+                    )?;
                 }
             }
         }
@@ -4348,19 +4329,18 @@ fn check_nvme_v1_v2_vector(
             | "poll_no_cqe"
     );
 
-    if zero_mutation {
-        check_zero_mutation_writes(
-            &writes,
-            param_names,
-            &name,
-            outcome,
-            "zero-mutation path",
-            "write",
-            input,
-            exp_rc,
-            actual_rc,
-        )?;
-    }
+    check_zero_mutation_writes(
+        zero_mutation,
+        &writes,
+        param_names,
+        &name,
+        outcome,
+        "zero-mutation path",
+        "write",
+        input,
+        exp_rc,
+        actual_rc,
+    )?;
 
     check_vector_rc_eq(
         &name,
@@ -4398,37 +4378,93 @@ fn check_nvme_v1_v2_vector(
         if let Some(sqe) = st.get("sqe").and_then(Value::as_object) {
             let slot = sqe.get("slot").and_then(parse_u64_json).unwrap_or(0) as usize;
             let sb = 64 + (slot & 15) * 64;
-            if let Some(ev) = sqe.get("cdw0").and_then(parse_u64_json) {
-                let av = u64::from(read_u32_le_slice(nv, sb));
-                if av != ev {
-                    return Err(vector_mismatch(
-                        &name,
-                        format!(
-                            "NVMe SQE[{slot}].cdw0 mismatch on `{name}`: expected {ev}, actual {av}"
-                        ),
-                        input.clone(),
-                        Some(exp_rc),
-                        Some(actual_rc),
-                        json!({ "sqe_slot": slot, "field": "cdw0", "expected": ev, "actual": av }),
-                    ));
-                }
-            }
-            if let Some(ev) = sqe.get("slba").and_then(parse_u64_json) {
-                let av = read_u64_le_slice(nv, sb + 40);
-                if av != ev {
-                    return Err(vector_mismatch(
-                        &name,
-                        format!(
-                            "NVMe SQE[{slot}].slba mismatch on `{name}`: expected {ev}, actual {av}"
-                        ),
-                        input.clone(),
-                        Some(exp_rc),
-                        Some(actual_rc),
-                        json!({ "sqe_slot": slot, "field": "slba", "expected": ev, "actual": av }),
-                    ));
-                }
-            }
+            check_nvme_sqe_field(
+                sqe,
+                "cdw0",
+                u64::from(read_u32_le_slice(nv, sb)),
+                slot,
+                &name,
+                input,
+                exp_rc,
+                actual_rc,
+            )?;
+            check_nvme_sqe_field(
+                sqe,
+                "slba",
+                read_u64_le_slice(nv, sb + 40),
+                slot,
+                &name,
+                input,
+                exp_rc,
+                actual_rc,
+            )?;
         }
+    }
+    Ok(())
+}
+
+fn check_nvme_sqe_field(
+    sqe: &serde_json::Map<String, Value>,
+    field: &str,
+    actual: u64,
+    slot: usize,
+    name: &str,
+    input: &Value,
+    exp_rc: i64,
+    actual_rc: i64,
+) -> Result<(), Box<VectorFailure>> {
+    if let Some(ev) = sqe.get(field).and_then(parse_u64_json) {
+        if actual != ev {
+            return Err(vector_mismatch(
+                name,
+                format!(
+                    "NVMe SQE[{slot}].{field} mismatch on `{name}`: expected {ev}, actual {actual}"
+                ),
+                input.clone(),
+                Some(exp_rc),
+                Some(actual_rc),
+                json!({ "sqe_slot": slot, "field": field, "expected": ev, "actual": actual }),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_expected_hex_slice(
+    expected: &Value,
+    key: &str,
+    skip_if_empty: bool,
+    buf: &[u8],
+    offset: usize,
+    cap_len: Option<usize>,
+    mismatch_label: &str,
+    buf_label: &str,
+    name: &str,
+    input: &Value,
+    exp_rc: i64,
+    actual_rc: i64,
+) -> Result<(), Box<VectorFailure>> {
+    let Some(exp_hex) = expected.get(key).and_then(Value::as_str) else {
+        return Ok(());
+    };
+    if skip_if_empty && exp_hex.is_empty() {
+        return Ok(());
+    }
+    let Ok(exp_bytes) = decode_hex_bytes(exp_hex) else {
+        return Ok(());
+    };
+    let slice_len = cap_len.map_or(exp_bytes.len(), |cap| exp_bytes.len().min(cap));
+    let actual = &buf[offset..offset + slice_len];
+    if actual != exp_bytes.as_slice() {
+        let (cnt, sample) = diff_slice(&exp_bytes, actual, 16);
+        return Err(vector_mismatch(
+            name,
+            format!("{mismatch_label} on `{name}` ({cnt} bytes differ)"),
+            input.clone(),
+            Some(exp_rc),
+            Some(actual_rc),
+            json!({ "buffer": buf_label, "changed_count": cnt, "diff_sample": sample }),
+        ));
     }
     Ok(())
 }
@@ -4505,45 +4541,35 @@ fn check_rfc8439_aead_vector(
         json!({}),
     )?;
 
-    if let Some(exp_out_hex) = expected.get("out_hex").and_then(Value::as_str) {
-        if !exp_out_hex.is_empty() {
-            if let Ok(exp_out) = decode_hex_bytes(exp_out_hex) {
-                let io_out = mem.bufs[1].as_deref().unwrap_or(&[]);
-                let act_out = &io_out[1152..1152 + exp_out.len()];
-                if act_out != exp_out.as_slice() {
-                    let (cnt, sample) = diff_slice(&exp_out, act_out, 16);
-                    return Err(vector_mismatch(
-                        &name,
-                        format!(
-                            "RFC 8439 AEAD output bytes mismatch on `{name}` ({cnt} bytes differ)"
-                        ),
-                        input.clone(),
-                        Some(exp_rc),
-                        Some(actual_rc),
-                        json!({ "buffer": "io[1152..]", "changed_count": cnt, "diff_sample": sample }),
-                    ));
-                }
-            }
-        }
-    }
+    check_expected_hex_slice(
+        expected,
+        "out_hex",
+        true,
+        mem.bufs[1].as_deref().unwrap_or(&[]),
+        1152,
+        None,
+        "RFC 8439 AEAD output bytes mismatch",
+        "io[1152..]",
+        &name,
+        input,
+        exp_rc,
+        actual_rc,
+    )?;
     if op == 1 && exp_rc == 0 {
-        if let Some(exp_tag_hex) = expected.get("tag_hex").and_then(Value::as_str) {
-            if let Ok(exp_tag) = decode_hex_bytes(exp_tag_hex) {
-                let ctx_out = mem.bufs[0].as_deref().unwrap_or(&[]);
-                let act_tag = &ctx_out[48..48 + exp_tag.len().min(16)];
-                if act_tag != exp_tag.as_slice() {
-                    let (cnt, sample) = diff_slice(&exp_tag, act_tag, 16);
-                    return Err(vector_mismatch(
-                        &name,
-                        format!("RFC 8439 AEAD tag mismatch on `{name}` ({cnt} bytes differ)"),
-                        input.clone(),
-                        Some(exp_rc),
-                        Some(actual_rc),
-                        json!({ "buffer": "ctx[48..64)", "changed_count": cnt, "diff_sample": sample }),
-                    ));
-                }
-            }
-        }
+        check_expected_hex_slice(
+            expected,
+            "tag_hex",
+            false,
+            mem.bufs[0].as_deref().unwrap_or(&[]),
+            48,
+            Some(16),
+            "RFC 8439 AEAD tag mismatch",
+            "ctx[48..64)",
+            &name,
+            input,
+            exp_rc,
+            actual_rc,
+        )?;
     }
     Ok(())
 }
@@ -5214,52 +5240,24 @@ fn check_candidate_against_dossier(ssa_src: &str, dossier_path: &Path) -> Generi
             continue;
         }
 
+        let mut run_checked =
+            |runner: &dyn Fn(&Value, u8) -> Result<(), Box<VectorFailure>>| -> Option<Result<(), Box<VectorFailure>>> {
+                vectors_checked += 1;
+                Some(runner(vec_val, 0xA5).map_err(|f| {
+                    shrink_generic_vector_failure(&prog, &dossier, vec_val, &param_names, f, runner)
+                }))
+            };
+        let input_kind = vec_val.pointer("/input/kind").and_then(Value::as_str);
+
         let res: Option<Result<(), Box<VectorFailure>>> = match dossier.spec_sem_id.as_str() {
             "noble-mcp-egress-gatekeeper-sem/v1" => {
-                vectors_checked += 1;
-                let runner =
-                    |v: &Value, c: u8| check_mcp_egress_vector(&prog, &dossier, v, &param_names, c);
-                Some(runner(vec_val, 0xA5).map_err(|f| {
-                    shrink_generic_vector_failure(
-                        &prog,
-                        &dossier,
-                        vec_val,
-                        &param_names,
-                        f,
-                        &runner,
-                    )
-                }))
+                run_checked(&|v, c| check_mcp_egress_vector(&prog, &dossier, v, &param_names, c))
             }
             "noble-gpu-compositor-behavioral-sem/v1" => {
-                vectors_checked += 1;
-                let runner =
-                    |v: &Value, c: u8| check_gpu_compositor_vector(&prog, v, &param_names, c);
-                Some(runner(vec_val, 0xA5).map_err(|f| {
-                    shrink_generic_vector_failure(
-                        &prog,
-                        &dossier,
-                        vec_val,
-                        &param_names,
-                        f,
-                        &runner,
-                    )
-                }))
+                run_checked(&|v, c| check_gpu_compositor_vector(&prog, v, &param_names, c))
             }
             "noble-nvme-queue-behavioral-sem/v1" | "noble-nvme-queue-behavioral-sem/v2" => {
-                vectors_checked += 1;
-                let runner = |v: &Value, c: u8| {
-                    check_nvme_v1_v2_vector(&prog, v, 64, false, &param_names, c)
-                };
-                Some(runner(vec_val, 0xA5).map_err(|f| {
-                    shrink_generic_vector_failure(
-                        &prog,
-                        &dossier,
-                        vec_val,
-                        &param_names,
-                        f,
-                        &runner,
-                    )
-                }))
+                run_checked(&|v, c| check_nvme_v1_v2_vector(&prog, v, 64, false, &param_names, c))
             }
             "noble-composed-auth-nvme-behavioral-sem/v1" if is_composed_nvme_leaf => {
                 if vec_val
@@ -5267,99 +5265,26 @@ fn check_candidate_against_dossier(ssa_src: &str, dossier_path: &Path) -> Generi
                     .and_then(Value::as_bool)
                     == Some(true)
                 {
-                    vectors_checked += 1;
-                    let runner = |v: &Value, c: u8| {
+                    run_checked(&|v, c| {
                         check_nvme_v1_v2_vector(&prog, v, 128, true, &param_names, c)
-                    };
-                    Some(runner(vec_val, 0xA5).map_err(|f| {
-                        shrink_generic_vector_failure(
-                            &prog,
-                            &dossier,
-                            vec_val,
-                            &param_names,
-                            f,
-                            &runner,
-                        )
-                    }))
+                    })
                 } else {
                     None
                 }
             }
-            "noble-rfc8439-chacha20-poly1305-sem/v1" => {
-                if vec_val.pointer("/input/kind").and_then(Value::as_str) == Some("aead") {
-                    vectors_checked += 1;
-                    let runner = |v: &Value, c: u8| check_rfc8439_aead_vector(&prog, v, c);
-                    Some(runner(vec_val, 0xA5).map_err(|f| {
-                        shrink_generic_vector_failure(
-                            &prog,
-                            &dossier,
-                            vec_val,
-                            &param_names,
-                            f,
-                            &runner,
-                        )
-                    }))
-                } else {
-                    None
-                }
+            "noble-rfc8439-chacha20-poly1305-sem/v1" if input_kind == Some("aead") => {
+                run_checked(&|v, c| check_rfc8439_aead_vector(&prog, v, c))
             }
-            "noble-pqc-keccak-lms-cnsa2-sem/v1" | "noble-pqc-lms-cnsa2-sem/v1" => {
-                if vec_val.pointer("/input/kind").and_then(Value::as_str) == Some("lms") {
-                    vectors_checked += 1;
-                    let runner = |v: &Value, c: u8| {
-                        check_pqc_lms_vector(&prog, &dossier, v, &param_names, c)
-                    };
-                    Some(runner(vec_val, 0xA5).map_err(|f| {
-                        shrink_generic_vector_failure(
-                            &prog,
-                            &dossier,
-                            vec_val,
-                            &param_names,
-                            f,
-                            &runner,
-                        )
-                    }))
-                } else {
-                    None
-                }
+            "noble-pqc-keccak-lms-cnsa2-sem/v1" | "noble-pqc-lms-cnsa2-sem/v1"
+                if input_kind == Some("lms") =>
+            {
+                run_checked(&|v, c| check_pqc_lms_vector(&prog, &dossier, v, &param_names, c))
             }
-            "noble-pqc-mldsa87-cnsa2-sem/v1" => {
-                if vec_val.pointer("/input/kind").and_then(Value::as_str) == Some("verify_gate") {
-                    vectors_checked += 1;
-                    let runner = |v: &Value, c: u8| {
-                        check_pqc_mldsa87_verify_gate_vector(&prog, v, &param_names, c)
-                    };
-                    Some(runner(vec_val, 0xA5).map_err(|f| {
-                        shrink_generic_vector_failure(
-                            &prog,
-                            &dossier,
-                            vec_val,
-                            &param_names,
-                            f,
-                            &runner,
-                        )
-                    }))
-                } else {
-                    None
-                }
+            "noble-pqc-mldsa87-cnsa2-sem/v1" if input_kind == Some("verify_gate") => {
+                run_checked(&|v, c| check_pqc_mldsa87_verify_gate_vector(&prog, v, &param_names, c))
             }
-            "noble-pqc-mlkem1024-cnsa2-sem/v1" => {
-                if vec_val.pointer("/input/kind").and_then(Value::as_str) == Some("ntt_mul") {
-                    vectors_checked += 1;
-                    let runner = |v: &Value, c: u8| check_pqc_mlkem1024_ntt_vector(&prog, v, c);
-                    Some(runner(vec_val, 0xA5).map_err(|f| {
-                        shrink_generic_vector_failure(
-                            &prog,
-                            &dossier,
-                            vec_val,
-                            &param_names,
-                            f,
-                            &runner,
-                        )
-                    }))
-                } else {
-                    None
-                }
+            "noble-pqc-mlkem1024-cnsa2-sem/v1" if input_kind == Some("ntt_mul") => {
+                run_checked(&|v, c| check_pqc_mlkem1024_ntt_vector(&prog, v, c))
             }
             _ => None,
         };

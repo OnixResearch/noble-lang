@@ -192,26 +192,32 @@ impl TrampolineAsm {
         })
     }
 
+    fn emit_rel8_to(
+        &mut self,
+        target_off: usize,
+        build: impl FnOnce(i8) -> OsBridgeInst,
+    ) -> Result<(), CallError> {
+        let rel8 = self.checked_rel8_to(target_off)?;
+        self.inst(build(rel8))
+    }
+
     /// Emit a relative 8-bit conditional backward jump to `target_off`.
     pub(super) fn emit_jcc_rel8_to(
         &mut self,
         cc: BridgeCond,
         target_off: usize,
     ) -> Result<(), CallError> {
-        let rel8 = self.checked_rel8_to(target_off)?;
-        self.inst(JccRel8 { cc, rel8 })
+        self.emit_rel8_to(target_off, |rel8| JccRel8 { cc, rel8 })
     }
 
     /// Emit a relative 8-bit unconditional jump to `target_off`.
     pub(super) fn emit_jmp_rel8_to(&mut self, target_off: usize) -> Result<(), CallError> {
-        let rel8 = self.checked_rel8_to(target_off)?;
-        self.inst(JmpRel8 { rel8 })
+        self.emit_rel8_to(target_off, |rel8| JmpRel8 { rel8 })
     }
 
     /// Emit `loop rel8` to `target_off`.
     pub(super) fn emit_loop_rel8_to(&mut self, target_off: usize) -> Result<(), CallError> {
-        let rel8 = self.checked_rel8_to(target_off)?;
-        self.inst(LoopRel8 { rel8 })
+        self.emit_rel8_to(target_off, |rel8| LoopRel8 { rel8 })
     }
 
     /// Patch a previously emitted rel8 placeholder to jump to the current position.
@@ -228,22 +234,40 @@ impl TrampolineAsm {
         Ok(())
     }
 
+    /// Patch multiple rel8 placeholders to jump to the current position.
+    pub(super) fn patch_all_rel8_here(&mut self, patches: &[usize]) -> Result<(), CallError> {
+        patches.iter().try_for_each(|&p| self.patch_rel8_here(p))
+    }
+
+    fn emit_rel32_placeholder(&mut self, inst: OsBridgeInst) -> Result<usize, CallError> {
+        self.inst(inst)?;
+        Ok(self.pos() - 4)
+    }
+
+    fn checked_rel32_to(
+        &self,
+        inst_len: usize,
+        target_off: usize,
+        op_name: &str,
+    ) -> Result<i32, CallError> {
+        let next_ip = self.pos() + inst_len;
+        let delta = (target_off as isize) - (next_ip as isize);
+        i32::try_from(delta).map_err(|_| {
+            CallError::new(
+                "E_PURE_OS_ASM_RANGE",
+                format!("{op_name} rel32 delta {delta} out of i32 range"),
+            )
+        })
+    }
+
     /// Emit `jmp rel32` placeholder and return displacement index.
     pub(super) fn emit_jmp_rel32_placeholder(&mut self) -> Result<usize, CallError> {
-        self.inst(JmpRel32 { rel32: 0 })?;
-        Ok(self.pos() - 4)
+        self.emit_rel32_placeholder(JmpRel32 { rel32: 0 })
     }
 
     /// Emit `jmp rel32` to known `target_off`.
     pub(super) fn emit_jmp_rel32_to(&mut self, target_off: usize) -> Result<(), CallError> {
-        let next_ip = self.pos() + 5;
-        let delta = (target_off as isize) - (next_ip as isize);
-        let rel32 = i32::try_from(delta).map_err(|_| {
-            CallError::new(
-                "E_PURE_OS_ASM_RANGE",
-                format!("jmp rel32 delta {delta} out of i32 range"),
-            )
-        })?;
+        let rel32 = self.checked_rel32_to(5, target_off, "jmp")?;
         self.inst(JmpRel32 { rel32 })
     }
 
@@ -252,8 +276,7 @@ impl TrampolineAsm {
         &mut self,
         cc: BridgeCond,
     ) -> Result<usize, CallError> {
-        self.inst(JccRel32 { cc, rel32: 0 })?;
-        Ok(self.pos() - 4)
+        self.emit_rel32_placeholder(JccRel32 { cc, rel32: 0 })
     }
 
     /// Emit `jcc rel32` (`0F <cc> rel32`) to known `target_off`.
@@ -262,27 +285,13 @@ impl TrampolineAsm {
         cc: BridgeCond,
         target_off: usize,
     ) -> Result<(), CallError> {
-        let next_ip = self.pos() + 6;
-        let delta = (target_off as isize) - (next_ip as isize);
-        let rel32 = i32::try_from(delta).map_err(|_| {
-            CallError::new(
-                "E_PURE_OS_ASM_RANGE",
-                format!("jcc rel32 delta {delta} out of i32 range"),
-            )
-        })?;
+        let rel32 = self.checked_rel32_to(6, target_off, "jcc")?;
         self.inst(JccRel32 { cc, rel32 })
     }
 
     /// Emit `call rel32` to known `target_off` inside the trampoline.
     pub(super) fn emit_call_rel32_to(&mut self, target_off: usize) -> Result<(), CallError> {
-        let next_ip = self.pos() + 5;
-        let delta = (target_off as isize) - (next_ip as isize);
-        let rel32 = i32::try_from(delta).map_err(|_| {
-            CallError::new(
-                "E_PURE_OS_ASM_RANGE",
-                format!("call rel32 delta {delta} out of i32 range"),
-            )
-        })?;
+        let rel32 = self.checked_rel32_to(5, target_off, "call")?;
         self.inst(CallRel32 { rel32 })
     }
 
@@ -303,8 +312,7 @@ impl TrampolineAsm {
 
     /// Emit `call rel32` placeholder and return the offset of the 4-byte displacement.
     pub(super) fn emit_call_rel32_placeholder(&mut self) -> Result<usize, CallError> {
-        self.inst(CallRel32 { rel32: 0 })?;
-        Ok(self.pos() - 4)
+        self.emit_rel32_placeholder(CallRel32 { rel32: 0 })
     }
 
     /// Patch a previously emitted `rel32` placeholder (`call`/`jmp`/`jcc`) to target `target_off`.
@@ -329,6 +337,37 @@ impl TrampolineAsm {
     pub(super) fn patch_call_rel32_here(&mut self, disp_idx: usize) -> Result<(), CallError> {
         let here = self.pos();
         self.patch_call_rel32_to(disp_idx, here)
+    }
+
+    /// Patch multiple `rel32` placeholders (`call`/`jmp`/`jcc`) to target the current position.
+    pub(super) fn patch_all_call_rel32_here(&mut self, patches: &[usize]) -> Result<(), CallError> {
+        patches
+            .iter()
+            .try_for_each(|&p| self.patch_call_rel32_here(p))
+    }
+
+    fn emit_port_out8(&mut self, dl: u8, val: u8) -> Result<(), CallError> {
+        self.insts(&[
+            MovImm8 { dst: Rdx, imm8: dl },
+            MovImm8 {
+                dst: Rax,
+                imm8: val,
+            },
+            OutDx {
+                width: PortIoWidth::U8,
+            },
+        ])
+    }
+
+    /// Emit COM1 (`0x3f8..0x3fc`) UART register initialization (8N1, FIFO enabled, DTR/RTS set).
+    pub(super) fn emit_com1_uart_init(&mut self) -> Result<(), CallError> {
+        self.inst(MovImm16 {
+            dst: Rdx,
+            imm16: 0x03f9,
+        })?;
+        [(0xf9u8, 0x00u8), (0xfb, 0x03), (0xfa, 0xc7), (0xfc, 0x03)]
+            .into_iter()
+            .try_for_each(|(dl, val)| self.emit_port_out8(dl, val))
     }
 }
 
@@ -3630,11 +3669,9 @@ pub(super) fn emit_nos4_net_poll_rx(
 
     // Mid-function recycle + return pad (keeps ALL rel8 jumps within +-127 B!)
     let recycle_pad = a.pos();
-    for p in [
+    a.patch_all_rel8_here(&[
         jb_rec0, ja_rec1, jne_rec2, jne_rec3, jb_rec4, jne_rec5, jne_rec6, ja_rec7, ja_rec8,
-    ] {
-        a.patch_rel8_here(p)?;
-    }
+    ])?;
     a.insts(&[
         MovImm32Z {
             dst: Rsi,
@@ -4264,22 +4301,7 @@ where
         })?;
     }
 
-    a.inst(MovImm16 {
-        dst: Rdx,
-        imm16: 0x03f9,
-    })?;
-    for (dl, val) in [(0xf9u8, 0x00u8), (0xfb, 0x03), (0xfa, 0xc7), (0xfc, 0x03)] {
-        a.insts(&[
-            MovImm8 { dst: Rdx, imm8: dl },
-            MovImm8 {
-                dst: Rax,
-                imm8: val,
-            },
-            OutDx {
-                width: PortIoWidth::U8,
-            },
-        ])?;
-    }
+    a.emit_com1_uart_init()?;
 
     let jmp_boot_main = a.emit_jmp_rel32_placeholder()?;
 

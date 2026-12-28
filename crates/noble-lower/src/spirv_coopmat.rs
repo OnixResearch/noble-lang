@@ -416,6 +416,13 @@ fn encode_spv_string(s: &str, out: &mut Vec<u32>) {
     }
 }
 
+fn push_spv_prefix_and_tail(out: &mut Vec<u32>, opcode: u16, head: &[u32], tail: &[u32]) {
+    let mut ops = Vec::with_capacity(head.len() + tail.len());
+    ops.extend_from_slice(head);
+    ops.extend_from_slice(tail);
+    push_spv_words(out, opcode, &ops);
+}
+
 impl CoopMatSpirvInst {
     fn encode_words(&self, out: &mut Vec<u32>) {
         match self {
@@ -438,11 +445,12 @@ impl CoopMatSpirvInst {
                 set_id,
                 instruction,
                 operands,
-            } => {
-                let mut ops = vec![*result_type, *result_id, *set_id, *instruction];
-                ops.extend_from_slice(operands);
-                push_spv_words(out, SPV_OP_EXT_INST, &ops);
-            }
+            } => push_spv_prefix_and_tail(
+                out,
+                SPV_OP_EXT_INST,
+                &[*result_type, *result_id, *set_id, *instruction],
+                operands,
+            ),
             Self::OpMemoryModel { addressing, memory } => {
                 push_spv_words(out, SPV_OP_MEMORY_MODEL, &[*addressing, *memory])
             }
@@ -462,29 +470,24 @@ impl CoopMatSpirvInst {
                 mode,
                 literals,
             } => {
-                let mut ops = vec![*entry_id, *mode];
-                ops.extend_from_slice(literals);
-                push_spv_words(out, SPV_OP_EXECUTION_MODE, &ops);
+                push_spv_prefix_and_tail(out, SPV_OP_EXECUTION_MODE, &[*entry_id, *mode], literals)
             }
             Self::OpDecorate {
                 target,
                 decoration,
                 literals,
-            } => {
-                let mut ops = vec![*target, *decoration];
-                ops.extend_from_slice(literals);
-                push_spv_words(out, SPV_OP_DECORATE, &ops);
-            }
+            } => push_spv_prefix_and_tail(out, SPV_OP_DECORATE, &[*target, *decoration], literals),
             Self::OpMemberDecorate {
                 struct_type,
                 member,
                 decoration,
                 literals,
-            } => {
-                let mut ops = vec![*struct_type, *member, *decoration];
-                ops.extend_from_slice(literals);
-                push_spv_words(out, SPV_OP_MEMBER_DECORATE, &ops);
-            }
+            } => push_spv_prefix_and_tail(
+                out,
+                SPV_OP_MEMBER_DECORATE,
+                &[*struct_type, *member, *decoration],
+                literals,
+            ),
             Self::OpTypeVoid { result_id } => push_spv_words(out, SPV_OP_TYPE_VOID, &[*result_id]),
             Self::OpTypeBool { result_id } => push_spv_words(out, SPV_OP_TYPE_BOOL, &[*result_id]),
             Self::OpTypeInt {
@@ -520,11 +523,7 @@ impl CoopMatSpirvInst {
             Self::OpTypeStruct {
                 result_id,
                 member_types,
-            } => {
-                let mut ops = vec![*result_id];
-                ops.extend_from_slice(member_types);
-                push_spv_words(out, SPV_OP_TYPE_STRUCT, &ops);
-            }
+            } => push_spv_prefix_and_tail(out, SPV_OP_TYPE_STRUCT, &[*result_id], member_types),
             Self::OpTypePointer {
                 result_id,
                 storage_class,
@@ -538,11 +537,12 @@ impl CoopMatSpirvInst {
                 result_id,
                 return_type,
                 param_types,
-            } => {
-                let mut ops = vec![*result_id, *return_type];
-                ops.extend_from_slice(param_types);
-                push_spv_words(out, SPV_OP_TYPE_FUNCTION, &ops);
-            }
+            } => push_spv_prefix_and_tail(
+                out,
+                SPV_OP_TYPE_FUNCTION,
+                &[*result_id, *return_type],
+                param_types,
+            ),
             Self::OpTypeCooperativeMatrixKHR {
                 result_id,
                 component_type,
@@ -655,11 +655,12 @@ impl CoopMatSpirvInst {
                 result_id,
                 composite,
                 indexes,
-            } => {
-                let mut ops = vec![*result_type, *result_id, *composite];
-                ops.extend_from_slice(indexes);
-                push_spv_words(out, SPV_OP_COMPOSITE_EXTRACT, &ops);
-            }
+            } => push_spv_prefix_and_tail(
+                out,
+                SPV_OP_COMPOSITE_EXTRACT,
+                &[*result_type, *result_id, *composite],
+                indexes,
+            ),
             Self::OpConvertUToF {
                 result_type,
                 result_id,
@@ -956,7 +957,7 @@ pub fn emit_spirv15_borealis_coopmat_fp16_f32_gemm(
     const DEC_OFFSET: u32 = 35;
     const BUILTIN_WORKGROUP_ID: u32 = 26;
 
-    let insts = vec![
+    let mut insts = vec![
         // Section 1: Capabilities
         CoopMatSpirvInst::OpCapability {
             capability: CAP_SHADER,
@@ -1062,46 +1063,14 @@ pub fn emit_spirv15_borealis_coopmat_fp16_f32_gemm(
             decoration: DEC_OFFSET,
             literals: vec![8],
         },
-        CoopMatSpirvInst::OpDecorate {
-            target: ID_VAR_A,
-            decoration: DEC_DESC_SET,
-            literals: vec![0],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: ID_VAR_A,
-            decoration: DEC_BINDING,
-            literals: vec![0],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: ID_VAR_B,
-            decoration: DEC_DESC_SET,
-            literals: vec![0],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: ID_VAR_B,
-            decoration: DEC_BINDING,
-            literals: vec![1],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: ID_VAR_C,
-            decoration: DEC_DESC_SET,
-            literals: vec![0],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: ID_VAR_C,
-            decoration: DEC_BINDING,
-            literals: vec![2],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: ID_VAR_PARAMS,
-            decoration: DEC_DESC_SET,
-            literals: vec![0],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: ID_VAR_PARAMS,
-            decoration: DEC_BINDING,
-            literals: vec![3],
-        },
+    ];
+    push_descriptor_set0_bindings(
+        &mut insts,
+        DEC_DESC_SET,
+        DEC_BINDING,
+        &[ID_VAR_A, ID_VAR_B, ID_VAR_C, ID_VAR_PARAMS],
+    );
+    insts.extend([
         // Section 7: Types, Constants, Global Variables
         CoopMatSpirvInst::OpTypeVoid { result_id: ID_VOID },
         CoopMatSpirvInst::OpTypeFunction {
@@ -1458,7 +1427,7 @@ pub fn emit_spirv15_borealis_coopmat_fp16_f32_gemm(
         },
         CoopMatSpirvInst::OpReturn,
         CoopMatSpirvInst::OpFunctionEnd,
-    ];
+    ]);
 
     let mut words = Vec::with_capacity(512);
     words.push(SPIRV_MAGIC_NUMBER);
@@ -1596,24 +1565,8 @@ pub fn validate_coopmat_spirv15_binary(
                 has_coopmat_types = true;
                 7
             }
-            SPV_OP_FUNCTION => {
-                if in_function {
-                    return Err(TensorKernelError::SpirvValidation(
-                        "nested OpFunction not permitted".into(),
-                    ));
-                }
-                in_function = true;
-                8
-            }
-            SPV_OP_FUNCTION_END => {
-                if !in_function {
-                    return Err(TensorKernelError::SpirvValidation(
-                        "OpFunctionEnd outside function".into(),
-                    ));
-                }
-                in_function = false;
-                8
-            }
+            SPV_OP_FUNCTION => transition_spv_function_scope(&mut in_function, true)?,
+            SPV_OP_FUNCTION_END => transition_spv_function_scope(&mut in_function, false)?,
             SPV_OP_LOOP_MERGE => {
                 has_loop_merge = true;
                 8
@@ -1739,23 +1692,20 @@ pub fn validate_coopmat_spirv15_binary(
         pos += wc;
     }
 
-    if in_function || !saw_return {
-        return Err(TensorKernelError::SpirvValidation(
-            "missing OpReturn or unterminated OpFunction".into(),
-        ));
-    }
-    if !has_coopmat_capability
-        || !has_coopmat_extension
-        || !has_coopmat_types
-        || !has_coopmat_load
-        || !has_coopmat_muladd
-        || !has_coopmat_store
-        || !has_loop_merge
-    {
-        return Err(TensorKernelError::SpirvValidation(
-            "CoopMat SPIR-V module missing mandatory CooperativeMatrixKHR ops or loop".into(),
-        ));
-    }
+    ensure_spirv(
+        !in_function && saw_return,
+        "missing OpReturn or unterminated OpFunction",
+    )?;
+    ensure_spirv(
+        has_coopmat_capability
+            && has_coopmat_extension
+            && has_coopmat_types
+            && has_coopmat_load
+            && has_coopmat_muladd
+            && has_coopmat_store
+            && has_loop_merge,
+        "CoopMat SPIR-V module missing mandatory CooperativeMatrixKHR ops or loop",
+    )?;
 
     Ok(CoopMatSpirvValidationReport {
         magic,
@@ -1806,6 +1756,119 @@ impl SpvIdAlloc {
     const fn bound(&self) -> u32 {
         self.next
     }
+    fn id_grid<const R: usize, const C: usize>(&mut self) -> [[u32; C]; R] {
+        std::array::from_fn(|_| std::array::from_fn(|_| self.id()))
+    }
+}
+
+fn ensure_spirv(cond: bool, msg: &str) -> Result<(), TensorKernelError> {
+    if cond {
+        Ok(())
+    } else {
+        Err(TensorKernelError::SpirvValidation(msg.into()))
+    }
+}
+
+fn transition_spv_function_scope(
+    in_function: &mut bool,
+    entering: bool,
+) -> Result<u8, TensorKernelError> {
+    if *in_function == entering {
+        let msg = if entering {
+            "nested OpFunction not permitted"
+        } else {
+            "OpFunctionEnd outside function"
+        };
+        return Err(TensorKernelError::SpirvValidation(msg.into()));
+    }
+    *in_function = entering;
+    Ok(8)
+}
+
+fn push_descriptor_set0_bindings(
+    insts: &mut Vec<CoopMatSpirvInst>,
+    dec_desc_set: u32,
+    dec_binding: u32,
+    vars: &[u32],
+) {
+    vars.iter().enumerate().for_each(|(bind, &var)| {
+        insts.extend([
+            CoopMatSpirvInst::OpDecorate {
+                target: var,
+                decoration: dec_desc_set,
+                literals: vec![0],
+            },
+            CoopMatSpirvInst::OpDecorate {
+                target: var,
+                decoration: dec_binding,
+                literals: vec![bind as u32],
+            },
+        ]);
+    });
+}
+
+fn push_coop_acc_phis<const R: usize, const C: usize>(
+    insts: &mut Vec<CoopMatSpirvInst>,
+    id_coop_acc: u32,
+    id_coop_zero: u32,
+    lbl_entry: u32,
+    lbl_cont: u32,
+    phi_acc: &[[u32; C]; R],
+    acc_next: &[[u32; C]; R],
+) {
+    for (phi_row, next_row) in phi_acc.iter().zip(acc_next.iter()) {
+        for (&phi_id, &next_id) in phi_row.iter().zip(next_row.iter()) {
+            insts.push(CoopMatSpirvInst::OpPhi {
+                result_type: id_coop_acc,
+                result_id: phi_id,
+                pairs: vec![(id_coop_zero, lbl_entry), (next_id, lbl_cont)],
+            });
+        }
+    }
+}
+
+fn emit_strided_const_u32s<const N: usize>(
+    g: &mut SpvIdAlloc,
+    insts: &mut Vec<CoopMatSpirvInst>,
+    id_u32: u32,
+    base: u32,
+    stride: u32,
+    known: &[(u32, u32)],
+) -> [u32; N] {
+    std::array::from_fn(|idx| {
+        emit_const_u32_cached(g, insts, id_u32, base + (idx as u32) * stride, known)
+    })
+}
+
+fn emit_strided_const_u32_grid<const R: usize, const C: usize>(
+    g: &mut SpvIdAlloc,
+    insts: &mut Vec<CoopMatSpirvInst>,
+    id_u32: u32,
+    row_stride: u32,
+    col_stride: u32,
+    known: &[(u32, u32)],
+) -> [[u32; C]; R] {
+    std::array::from_fn(|r| {
+        emit_strided_const_u32s(g, insts, id_u32, (r as u32) * row_stride, col_stride, known)
+    })
+}
+
+fn emit_interleaved_strided_const_u32_pairs<const N: usize>(
+    g: &mut SpvIdAlloc,
+    insts: &mut Vec<CoopMatSpirvInst>,
+    id_u32: u32,
+    stride_a: u32,
+    known_a: &[(u32, u32)],
+    stride_b: u32,
+    known_b: &[(u32, u32)],
+) -> ([u32; N], [u32; N]) {
+    let mut a = [0u32; N];
+    let mut b = [0u32; N];
+    for ks in 0..N {
+        a[ks] = emit_const_u32_cached(g, insts, id_u32, (ks as u32) * stride_a, known_a);
+        b[ks] = emit_const_u32_cached(g, insts, id_u32, (ks as u32) * stride_b, known_b);
+    }
+    (a, b)
 }
 
 fn emit_const_u32(
@@ -2239,19 +2302,9 @@ pub fn emit_spirv15_borealis_coopmat_32x32_fp16_f32_gemm(
     let lbl_merge = g.id();
 
     let phi_k = g.id();
-    let mut phi_acc = [[0u32; 4]; 4];
-    for row in &mut phi_acc {
-        for slot in row.iter_mut() {
-            *slot = g.id();
-        }
-    }
+    let phi_acc: [[u32; 4]; 4] = g.id_grid();
     let k_next = g.id();
-    let mut acc_next = [[0u32; 4]; 4];
-    for row in &mut acc_next {
-        for slot in row.iter_mut() {
-            *slot = g.id();
-        }
-    }
+    let acc_next: [[u32; 4]; 4] = g.id_grid();
 
     let mut insts = vec![
         CoopMatSpirvInst::OpCapability {
@@ -2353,46 +2406,14 @@ pub fn emit_spirv15_borealis_coopmat_32x32_fp16_f32_gemm(
             decoration: DEC_OFFSET,
             literals: vec![8],
         },
-        CoopMatSpirvInst::OpDecorate {
-            target: id_var_a,
-            decoration: DEC_DESC_SET,
-            literals: vec![0],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: id_var_a,
-            decoration: DEC_BINDING,
-            literals: vec![0],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: id_var_b,
-            decoration: DEC_DESC_SET,
-            literals: vec![0],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: id_var_b,
-            decoration: DEC_BINDING,
-            literals: vec![1],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: id_var_c,
-            decoration: DEC_DESC_SET,
-            literals: vec![0],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: id_var_c,
-            decoration: DEC_BINDING,
-            literals: vec![2],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: id_var_params,
-            decoration: DEC_DESC_SET,
-            literals: vec![0],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: id_var_params,
-            decoration: DEC_BINDING,
-            literals: vec![3],
-        },
+    ];
+    push_descriptor_set0_bindings(
+        &mut insts,
+        DEC_DESC_SET,
+        DEC_BINDING,
+        &[id_var_a, id_var_b, id_var_c, id_var_params],
+    );
+    insts.extend([
         // Types & constants
         CoopMatSpirvInst::OpTypeVoid { result_id: id_void },
         CoopMatSpirvInst::OpTypeFunction {
@@ -2567,7 +2588,7 @@ pub fn emit_spirv15_borealis_coopmat_32x32_fp16_f32_gemm(
             result_id: id_var_params,
             storage_class: SC_STORAGE_BUFFER,
         },
-    ];
+    ]);
 
     // Function entry
     insts.push(CoopMatSpirvInst::OpFunction {
@@ -2680,15 +2701,15 @@ pub fn emit_spirv15_borealis_coopmat_32x32_fp16_f32_gemm(
         result_id: phi_k,
         pairs: vec![(id_c0, lbl_entry), (k_next, lbl_cont)],
     });
-    for i in 0..4 {
-        for j in 0..4 {
-            insts.push(CoopMatSpirvInst::OpPhi {
-                result_type: id_coop_acc,
-                result_id: phi_acc[i][j],
-                pairs: vec![(id_coop_zero, lbl_entry), (acc_next[i][j], lbl_cont)],
-            });
-        }
-    }
+    push_coop_acc_phis(
+        &mut insts,
+        id_coop_acc,
+        id_coop_zero,
+        lbl_entry,
+        lbl_cont,
+        &phi_acc,
+        &acc_next,
+    );
     let cmp = g.id();
     insts.push(CoopMatSpirvInst::OpULessThan {
         result_type: id_bool,
@@ -3057,66 +3078,21 @@ pub fn emit_spirv15_borealis_coopmat_q4_f32_gemm() -> Result<SpirvModuleArtifact
             decoration: DEC_OFFSET,
             literals: vec![8],
         },
-        CoopMatSpirvInst::OpDecorate {
-            target: id_var_a,
-            decoration: DEC_DESC_SET,
-            literals: vec![0],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: id_var_a,
-            decoration: DEC_BINDING,
-            literals: vec![0],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: id_var_wq4,
-            decoration: DEC_DESC_SET,
-            literals: vec![0],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: id_var_wq4,
-            decoration: DEC_BINDING,
-            literals: vec![1],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: id_var_scales,
-            decoration: DEC_DESC_SET,
-            literals: vec![0],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: id_var_scales,
-            decoration: DEC_BINDING,
-            literals: vec![2],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: id_var_biases,
-            decoration: DEC_DESC_SET,
-            literals: vec![0],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: id_var_biases,
-            decoration: DEC_BINDING,
-            literals: vec![3],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: id_var_c,
-            decoration: DEC_DESC_SET,
-            literals: vec![0],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: id_var_c,
-            decoration: DEC_BINDING,
-            literals: vec![4],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: id_var_params,
-            decoration: DEC_DESC_SET,
-            literals: vec![0],
-        },
-        CoopMatSpirvInst::OpDecorate {
-            target: id_var_params,
-            decoration: DEC_BINDING,
-            literals: vec![5],
-        },
+    ];
+    push_descriptor_set0_bindings(
+        &mut insts,
+        DEC_DESC_SET,
+        DEC_BINDING,
+        &[
+            id_var_a,
+            id_var_wq4,
+            id_var_scales,
+            id_var_biases,
+            id_var_c,
+            id_var_params,
+        ],
+    );
+    insts.extend([
         // Types & constants
         CoopMatSpirvInst::OpTypeVoid { result_id: id_void },
         CoopMatSpirvInst::OpTypeFunction {
@@ -3359,7 +3335,7 @@ pub fn emit_spirv15_borealis_coopmat_q4_f32_gemm() -> Result<SpirvModuleArtifact
             result_id: id_var_params,
             storage_class: SC_STORAGE_BUFFER,
         },
-    ];
+    ]);
 
     insts.push(CoopMatSpirvInst::OpFunction {
         result_type: id_void,
@@ -4139,21 +4115,12 @@ pub fn emit_spirv15_borealis_coopmat_q4_gemm_batch16_f32(
             literals: vec![12],
         },
     ];
-    for (bind, var) in [id_var_x, id_var_w, id_var_s, id_var_b, id_var_y]
-        .into_iter()
-        .enumerate()
-    {
-        insts.push(CoopMatSpirvInst::OpDecorate {
-            target: var,
-            decoration: DEC_DESC_SET,
-            literals: vec![0],
-        });
-        insts.push(CoopMatSpirvInst::OpDecorate {
-            target: var,
-            decoration: DEC_BINDING,
-            literals: vec![bind as u32],
-        });
-    }
+    push_descriptor_set0_bindings(
+        &mut insts,
+        DEC_DESC_SET,
+        DEC_BINDING,
+        &[id_var_x, id_var_w, id_var_s, id_var_b, id_var_y],
+    );
 
     insts.extend([
         CoopMatSpirvInst::OpTypeVoid { result_id: id_void },
@@ -4542,7 +4509,6 @@ pub fn emit_spirv15_borealis_coopmat_q4_gemm_batch16_f32(
     ]);
 
     let m_add_offs = [id_c0, id_c16];
-    let mut sa_st_offs = [[0u32; 4]; 2];
     let sa_known = [
         (0, id_c0),
         (1, id_c1),
@@ -4550,17 +4516,11 @@ pub fn emit_spirv15_borealis_coopmat_q4_gemm_batch16_f32(
         (3, id_c3),
         (1088, id_c1088),
     ];
-    for p in 0..2usize {
-        for c in 0..4usize {
-            let v = (p as u32) * 1088 + (c as u32);
-            sa_st_offs[p][c] = emit_const_u32_cached(&mut g, &mut insts, id_u32, v, &sa_known);
-        }
-    }
-    let mut sb_st_offs = [0u32; 16];
+    let sa_st_offs: [[u32; 4]; 2] =
+        emit_strided_const_u32_grid(&mut g, &mut insts, id_u32, 1088, 1, &sa_known);
     let sb_known = [(0, id_c0), (68, id_c68)];
-    for (idx, slot) in sb_st_offs.iter_mut().enumerate() {
-        *slot = emit_const_u32_cached(&mut g, &mut insts, id_u32, (idx as u32) * 68, &sb_known);
-    }
+    let sb_st_offs: [u32; 16] =
+        emit_strided_const_u32s(&mut g, &mut insts, id_u32, 0, 68, &sb_known);
     let nib_shifts = [id_c0, id_c4, id_c8, id_c12, id_c16, id_c20, id_c24, id_c28];
     let mut sa_ld_add = [[0u32; 8]; 2];
     let mut sb_ld_add = [[0u32; 2]; 8];
@@ -4575,10 +4535,8 @@ pub fn emit_spirv15_borealis_coopmat_q4_gemm_batch16_f32(
             544 + (ks as u32) * 8,
             &[(544, id_c544)],
         );
-        for j in 0..2usize {
-            let v = (ks as u32) * 544 + (j as u32) * 8;
-            sb_ld_add[ks][j] = emit_const_u32_cached(&mut g, &mut insts, id_u32, v, &ld_known);
-        }
+        sb_ld_add[ks] =
+            emit_strided_const_u32s(&mut g, &mut insts, id_u32, (ks as u32) * 544, 8, &ld_known);
     }
     let ep_row_adds = [id_c0, id_c4];
     let ep_sc_adds = [id_c0, id_c32];
@@ -4983,15 +4941,15 @@ pub fn emit_spirv15_borealis_coopmat_q4_gemm_batch16_f32(
         result_id: phi_k,
         pairs: vec![(id_c0, lbl_entry), (k_next, lbl_cont)],
     });
-    for i in 0..2usize {
-        for j in 0..2usize {
-            insts.push(CoopMatSpirvInst::OpPhi {
-                result_type: id_coop_acc,
-                result_id: phi_acc[i][j],
-                pairs: vec![(id_coop_zero, lbl_entry), (acc_next[i][j], lbl_cont)],
-            });
-        }
-    }
+    push_coop_acc_phis(
+        &mut insts,
+        id_coop_acc,
+        id_coop_zero,
+        lbl_entry,
+        lbl_cont,
+        &phi_acc,
+        &acc_next,
+    );
     let cmp_k = g.id();
     insts.extend([
         CoopMatSpirvInst::OpULessThan {
@@ -5888,21 +5846,12 @@ pub fn emit_spirv15_borealis_coopmat_q4_gemm_b16_64x16_f32(
             literals: vec![12],
         },
     ];
-    for (bind, var) in [id_var_x, id_var_w, id_var_s, id_var_b, id_var_y]
-        .into_iter()
-        .enumerate()
-    {
-        insts.push(CoopMatSpirvInst::OpDecorate {
-            target: var,
-            decoration: DEC_DESC_SET,
-            literals: vec![0],
-        });
-        insts.push(CoopMatSpirvInst::OpDecorate {
-            target: var,
-            decoration: DEC_BINDING,
-            literals: vec![bind as u32],
-        });
-    }
+    push_descriptor_set0_bindings(
+        &mut insts,
+        DEC_DESC_SET,
+        DEC_BINDING,
+        &[id_var_x, id_var_w, id_var_s, id_var_b, id_var_y],
+    );
 
     insts.extend([
         CoopMatSpirvInst::OpTypeVoid { result_id: id_void },
@@ -6310,21 +6259,20 @@ pub fn emit_spirv15_borealis_coopmat_q4_gemm_b16_64x16_f32(
     ];
     let m_add_offs = [id_c0, id_c8];
     // 16 consecutive K elements stored into sB[128][36] at zero-conflict stride 36
-    let mut sb_st_offs = [0u32; 16];
     let sb_known = [(0, id_c0), (36, id_c36)];
-    for (idx, slot) in sb_st_offs.iter_mut().enumerate() {
-        *slot = emit_const_u32_cached(&mut g, &mut insts, id_u32, (idx as u32) * 36, &sb_known);
-    }
+    let sb_st_offs: [u32; 16] =
+        emit_strided_const_u32s(&mut g, &mut insts, id_u32, 0, 36, &sb_known);
     let nib_shifts = [id_c0, id_c4, id_c8, id_c12, id_c16, id_c20, id_c24, id_c28];
     // 16 K=8 steps for sA (offset ks * 8) and sB (offset ks * 8 * 36 = ks * 288)
-    let mut sa_ld_add = [0u32; 16];
-    let mut sb_ld_add = [0u32; 16];
-    for ks in 0..16usize {
-        sa_ld_add[ks] =
-            emit_const_u32_cached(&mut g, &mut insts, id_u32, (ks as u32) * 8, &[(0, id_c0)]);
-        sb_ld_add[ks] =
-            emit_const_u32_cached(&mut g, &mut insts, id_u32, (ks as u32) * 288, &[(0, id_c0)]);
-    }
+    let (sa_ld_add, sb_ld_add): ([u32; 16], [u32; 16]) = emit_interleaved_strided_const_u32_pairs(
+        &mut g,
+        &mut insts,
+        id_u32,
+        8,
+        &[(0, id_c0)],
+        288,
+        &[(0, id_c0)],
+    );
 
     let lbl_entry = g.id();
     let lbl_hdr = g.id();
@@ -7588,18 +7536,12 @@ pub fn emit_spirv15_borealis_coopmat_bf16_gemm_batch16_f32(
             literals: vec![12],
         },
     ];
-    for (bind, var) in [id_var_x, id_var_w, id_var_y].into_iter().enumerate() {
-        insts.push(CoopMatSpirvInst::OpDecorate {
-            target: var,
-            decoration: DEC_DESC_SET,
-            literals: vec![0],
-        });
-        insts.push(CoopMatSpirvInst::OpDecorate {
-            target: var,
-            decoration: DEC_BINDING,
-            literals: vec![bind as u32],
-        });
-    }
+    push_descriptor_set0_bindings(
+        &mut insts,
+        DEC_DESC_SET,
+        DEC_BINDING,
+        &[id_var_x, id_var_w, id_var_y],
+    );
 
     insts.extend([
         CoopMatSpirvInst::OpTypeVoid { result_id: id_void },
@@ -8000,15 +7942,16 @@ pub fn emit_spirv15_borealis_coopmat_bf16_gemm_batch16_f32(
             emit_const_u32(&mut g, &mut insts, id_u32, 1260),
         ],
     ];
-    let mut sa_ld_add = [0u32; 8];
-    let mut sb_ld_add = [0u32; 8];
     let sb_ld_known = [(0, id_c0), (288, id_c288)];
-    for ks in 0..8usize {
-        sa_ld_add[ks] =
-            emit_const_u32_cached(&mut g, &mut insts, id_u32, (ks as u32) * 8, &[(0, id_c0)]);
-        sb_ld_add[ks] =
-            emit_const_u32_cached(&mut g, &mut insts, id_u32, (ks as u32) * 288, &sb_ld_known);
-    }
+    let (sa_ld_add, sb_ld_add): ([u32; 8], [u32; 8]) = emit_interleaved_strided_const_u32_pairs(
+        &mut g,
+        &mut insts,
+        id_u32,
+        8,
+        &[(0, id_c0)],
+        288,
+        &sb_ld_known,
+    );
 
     let lbl_entry = g.id();
     let lbl_hdr = g.id();
@@ -9146,11 +9089,10 @@ pub fn unpack_and_verify_nfat_v3_spirv_slice(
         ));
     }
     if let Some(pin) = expected_spirv_blake3 {
-        if computed_b3 != pin {
-            return Err(TensorKernelError::SpirvValidation(
-                "NFAT v3 slice does not match .npkg v3 pinned BLAKE3".into(),
-            ));
-        }
+        ensure_spirv(
+            computed_b3 == pin,
+            "NFAT v3 slice does not match .npkg v3 pinned BLAKE3",
+        )?;
     }
     let report = validate_coopmat_spirv15_binary(payload)?;
     Ok((payload.to_vec(), report))
