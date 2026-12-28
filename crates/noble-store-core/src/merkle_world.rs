@@ -941,50 +941,32 @@ fn decode_equiv_edge_for_key(
     })
 }
 
-fn extract_domain_transitive_payloads(
-    domain: WorldHamtDomain,
+fn extract_spec_subgraph_payloads(
+    leaf_val_bytes: &[u8],
+) -> Result<Vec<TransitivePayloadRef>, StoreError> {
+    let (_root_dag, nfd1_blob, proof_blob) = decode_spec_nfd1_blob(leaf_val_bytes)?;
+    Ok(vec![
+        TransitivePayloadRef {
+            digest: nfd1_blob,
+            kind: TransitivePayloadKind::Nfd1Blob,
+        },
+        TransitivePayloadRef {
+            digest: proof_blob,
+            kind: TransitivePayloadKind::ProofBlob,
+        },
+    ])
+}
+
+fn extract_equiv_edge_payloads(
     leaf_key: &Blake3Hex32,
     leaf_val_digest: &Blake3Hex32,
     leaf_val_bytes: &[u8],
 ) -> Result<Vec<TransitivePayloadRef>, StoreError> {
-    match domain {
-        WorldHamtDomain::SpecSubgraph => {
-            let (_root_dag, nfd1_blob, proof_blob) = decode_spec_nfd1_blob(leaf_val_bytes)?;
-            Ok(vec![
-                TransitivePayloadRef {
-                    digest: nfd1_blob,
-                    kind: TransitivePayloadKind::Nfd1Blob,
-                },
-                TransitivePayloadRef {
-                    digest: proof_blob,
-                    kind: TransitivePayloadKind::ProofBlob,
-                },
-            ])
-        }
-        WorldHamtDomain::ParetoEgraph => {
-            let frontier = decode_pareto_frontier_for_key(leaf_val_bytes, leaf_key)?;
-            let mut out = Vec::with_capacity(frontier.len().saturating_mul(2));
-            for cand in frontier {
-                out.push(TransitivePayloadRef {
-                    digest: cand.npkg_blob_blake3,
-                    kind: TransitivePayloadKind::NpkgV3Blob,
-                });
-                out.push(TransitivePayloadRef {
-                    digest: cand.proof_blob_blake3,
-                    kind: TransitivePayloadKind::ProofBlob,
-                });
-            }
-            Ok(out)
-        }
-        WorldHamtDomain::EquivEdges => {
-            let edge =
-                decode_equiv_edge_for_key(leaf_val_bytes, leaf_key, leaf_val_digest.clone())?;
-            Ok(vec![TransitivePayloadRef {
-                digest: edge.proof_blob,
-                kind: TransitivePayloadKind::ProofBlob,
-            }])
-        }
-    }
+    let edge = decode_equiv_edge_for_key(leaf_val_bytes, leaf_key, leaf_val_digest.clone())?;
+    Ok(vec![TransitivePayloadRef {
+        digest: edge.proof_blob,
+        kind: TransitivePayloadKind::ProofBlob,
+    }])
 }
 
 fn collect_hamt_reachable_inner<S: SlotStoragePort>(
@@ -1019,11 +1001,29 @@ fn collect_hamt_reachable_inner<S: SlotStoragePort>(
                 let _ = mark_reachable_digest(out, val.clone())?;
                 if let Some(dom) = domain {
                     let val_bytes = fetch_verified_blob(storage, &val, "HAMT leaf value")?;
-                    let transitive =
-                        extract_domain_transitive_payloads(dom, &key, &val, &val_bytes)?;
-                    for dep in transitive {
-                        verify_transitive_payload_in_storage(storage, &dep)?;
-                        let _ = mark_reachable_digest(out, dep.digest)?;
+                    match dom {
+                        WorldHamtDomain::ParetoEgraph => {
+                            let frontier = decode_pareto_frontier_for_key(&val_bytes, &key)?;
+                            for cand in frontier {
+                                verify_pareto_candidate_blobs_in_storage(storage, &cand)?;
+                                let _ = mark_reachable_digest(out, cand.npkg_blob_blake3)?;
+                                let _ = mark_reachable_digest(out, cand.proof_blob_blake3)?;
+                            }
+                        }
+                        WorldHamtDomain::SpecSubgraph => {
+                            let transitive = extract_spec_subgraph_payloads(&val_bytes)?;
+                            for dep in transitive {
+                                verify_transitive_payload_in_storage(storage, &dep)?;
+                                let _ = mark_reachable_digest(out, dep.digest)?;
+                            }
+                        }
+                        WorldHamtDomain::EquivEdges => {
+                            let transitive = extract_equiv_edge_payloads(&key, &val, &val_bytes)?;
+                            for dep in transitive {
+                                verify_transitive_payload_in_storage(storage, &dep)?;
+                                let _ = mark_reachable_digest(out, dep.digest)?;
+                            }
+                        }
                     }
                 }
             }
@@ -1872,14 +1872,13 @@ impl ParetoAdmissionTier {
 /// Cost and security metrics supplied alongside a verified `.npkg` v3 witness when constructing a
 /// [`ParetoCandidate`] or [`AdmittedParetoCandidate`].
 ///
-/// Cryptographic identities (`spec_id`, `npkg_blob_blake3`, `proof_blob_blake3`) are NEVER
-/// caller-supplied — they are derived strictly from the verified `.npkg` v3 container.
+/// Cryptographic identities (`spec_id`, `npkg_blob_blake3`, `proof_blob_blake3`) AND structural
+/// artifact attributes (`isa_tag`, `code_bytes`, `stack_bytes`) are NEVER caller-supplied — they
+/// are derived strictly from the verified `.npkg` v3 container so ISA, code-size, and stack-bound
+/// spoofing are unrepresentable at compile time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParetoCandidateMetrics {
-    pub isa_tag: String,
     pub step_bound: u64,
-    pub stack_bytes: u64,
-    pub code_bytes: u64,
     pub ct_level: u8,
     pub dep_cut_mask: u64,
 }
@@ -1895,7 +1894,7 @@ pub struct ParetoCandidateMetrics {
 /// fn forge(h: Blake3Hex32) -> ParetoCandidate {
 ///     ParetoCandidate {
 ///         spec_id: h.clone(),
-///         isa_tag: String::from("x86_64_baseline"),
+///         isa_tag: String::from("x86_64-baseline"),
 ///         npkg_blob_blake3: h.clone(),
 ///         proof_blob_blake3: h,
 ///         step_bound: 10,
@@ -1917,10 +1916,7 @@ pub struct ParetoCandidateMetrics {
 ///
 /// fn forge_via_validated(h: Blake3Hex32) {
 ///     let metrics = ParetoCandidateMetrics {
-///         isa_tag: String::from("x86_64_baseline"),
 ///         step_bound: 10,
-///         stack_bytes: 0,
-///         code_bytes: 32,
 ///         ct_level: 1,
 ///         dep_cut_mask: 0,
 ///     };
@@ -1928,6 +1924,7 @@ pub struct ParetoCandidateMetrics {
 ///         h.clone(),
 ///         h.clone(),
 ///         h,
+///         todo!(),
 ///         metrics,
 ///         ParetoAdmissionTier::ProofAdmitted,
 ///     );
@@ -2005,20 +2002,66 @@ fn verify_npkg_bytes_match_admitted_view(
     Ok(())
 }
 
+struct DerivedNpkgParetoAttrs {
+    isa_tag: String,
+    code_bytes: u64,
+    stack_bytes: u64,
+}
+
+fn derive_npkg_v3_pareto_attrs(
+    view: &NpkgV3StructuralView<'_>,
+) -> Result<DerivedNpkgParetoAttrs, StoreError> {
+    let proof_entries = view.proof_entries();
+    if proof_entries.is_empty() {
+        return Err(world_err(
+            E_MERKLE_WORLD_INVALID_NPKG,
+            ".npkg v3 container has zero proof_entries",
+        ));
+    }
+    let first_isa = proof_entries[0].isa_profile();
+    let mut stack_bytes = 0u64;
+    for pe in proof_entries {
+        if pe.isa_profile() != first_isa {
+            return Err(world_err(
+                E_MERKLE_WORLD_INVALID_NPKG,
+                "inconsistent isa_profile across .npkg v3 proof_entries",
+            ));
+        }
+        stack_bytes = stack_bytes.max(u64::from(pe.stack_bound_bytes()));
+    }
+    let isa_tag = first_isa.as_str().to_string();
+    validate_isa_tag(&isa_tag)?;
+    let code_bytes = view.exec_text_len();
+    if code_bytes == 0 || (view.exec_text_slice().len() as u64) != code_bytes {
+        return Err(world_err(
+            E_MERKLE_WORLD_INVALID_NPKG,
+            ".npkg v3 container exec_text_len is zero or disagrees with exec_text_slice",
+        ));
+    }
+    Ok(DerivedNpkgParetoAttrs {
+        isa_tag,
+        code_bytes,
+        stack_bytes,
+    })
+}
+
 impl ParetoCandidate {
     /// Private single minting helper for [`ParetoCandidate`].
     fn validated(
         spec_id: Blake3Hex32,
         npkg_blob_blake3: Blake3Hex32,
         proof_blob_blake3: Blake3Hex32,
+        attrs: DerivedNpkgParetoAttrs,
         metrics: ParetoCandidateMetrics,
         admission_tier: ParetoAdmissionTier,
     ) -> Result<Self, StoreError> {
-        let ParetoCandidateMetrics {
+        let DerivedNpkgParetoAttrs {
             isa_tag,
-            step_bound,
-            stack_bytes,
             code_bytes,
+            stack_bytes,
+        } = attrs;
+        let ParetoCandidateMetrics {
+            step_bound,
             ct_level,
             dep_cut_mask,
         } = metrics;
@@ -2060,9 +2103,11 @@ impl ParetoCandidate {
     ///
     /// Hard-sets [`ParetoAdmissionTier::StructuralUnadmitted`] even if `cas_node.is_proof_admitted()`
     /// is `true`: proof-admitted candidates MUST be minted solely via
-    /// [`AdmittedParetoCandidate::from_npkg_v3_admitted`]. Structural-unadmitted candidates
-    /// CANNOT be passed to [`insert_pareto_candidate`], can NEVER dominate a `ProofAdmitted`
-    /// candidate, and are NEVER returned by [`resolve_pareto_optimal`].
+    /// [`AdmittedParetoCandidate::from_npkg_v3_admitted`]. Derives `spec_id`, `isa_tag`,
+    /// `npkg_blob_blake3`, `proof_blob_blake3`, `code_bytes`, and `stack_bytes` strictly from the
+    /// verified `.npkg` v3 container. Structural-unadmitted candidates CANNOT be passed to
+    /// [`insert_pareto_candidate`], can NEVER dominate a `ProofAdmitted` candidate, and are NEVER
+    /// returned by [`resolve_pareto_optimal`].
     pub fn from_store_cas_node_unadmitted(
         cas_node: &StoreCasNode,
         npkg_bytes: &[u8],
@@ -2102,6 +2147,13 @@ impl ParetoCandidate {
                 "structural .npkg v3 container has empty embedded proof_table",
             ));
         }
+        let attrs = derive_npkg_v3_pareto_attrs(&parsed)?;
+        if cas_node.isa().as_str() != attrs.isa_tag {
+            return Err(world_err(
+                E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
+                "StoreCasNode ISA disagrees with .npkg v3 proof_entries ISA",
+            ));
+        }
         let spec_id = Blake3Hex32::from_bytes(*parsed.spec_id());
         let npkg_blob_blake3 = Blake3Hex32::of_bytes(npkg_bytes);
         let proof_blob_blake3 = Blake3Hex32::from_bytes(*parsed.proof_table_blake3());
@@ -2109,6 +2161,7 @@ impl ParetoCandidate {
             spec_id,
             npkg_blob_blake3,
             proof_blob_blake3,
+            attrs,
             metrics,
             ParetoAdmissionTier::StructuralUnadmitted,
         )
@@ -2248,6 +2301,7 @@ impl AdmittedParetoCandidate {
         })?;
         let expected = view.structure();
         verify_npkg_bytes_match_admitted_view(npkg_bytes, &parsed, expected)?;
+        let attrs = derive_npkg_v3_pareto_attrs(expected)?;
         let spec_id = Blake3Hex32::from_bytes(*expected.spec_id());
         let npkg_blob_blake3 = Blake3Hex32::of_bytes(npkg_bytes);
         let proof_blob_blake3 = Blake3Hex32::from_bytes(*expected.proof_table_blake3());
@@ -2255,6 +2309,7 @@ impl AdmittedParetoCandidate {
             spec_id,
             npkg_blob_blake3,
             proof_blob_blake3,
+            attrs,
             metrics,
             ParetoAdmissionTier::ProofAdmitted,
         )?;
@@ -2495,11 +2550,13 @@ fn decode_pareto_frontier_canonical(
             spec_id.clone(),
             npkg_blob_blake3,
             proof_blob_blake3,
-            ParetoCandidateMetrics {
+            DerivedNpkgParetoAttrs {
                 isa_tag: isa_tag.clone(),
-                step_bound,
-                stack_bytes,
                 code_bytes,
+                stack_bytes,
+            },
+            ParetoCandidateMetrics {
+                step_bound,
                 ct_level,
                 dep_cut_mask,
             },
@@ -2652,17 +2709,17 @@ impl ParetoCandidateReceipt {
     }
 }
 
-fn verify_pareto_candidate_blobs_in_storage<S: SlotStoragePort>(
-    storage: &S,
+fn verify_pareto_candidate_against_npkg_and_proof_bytes(
     candidate: &ParetoCandidate,
+    npkg_bytes: &[u8],
+    proof_bytes: &[u8],
 ) -> Result<(), StoreError> {
-    let npkg_bytes = fetch_verified_blob(storage, &candidate.npkg_blob_blake3, "Pareto npkg v3")?;
     validate_transitive_payload_bytes(
         TransitivePayloadKind::NpkgV3Blob,
-        &npkg_bytes,
+        npkg_bytes,
         &candidate.npkg_blob_blake3,
     )?;
-    let parsed = verify_npkg_v3_structural_bytes(&npkg_bytes).map_err(|e| {
+    let parsed = verify_npkg_v3_structural_bytes(npkg_bytes).map_err(|e| {
         world_err(
             E_MERKLE_WORLD_INVALID_NPKG,
             format!("stored .npkg v3 failed structural verification: {e}"),
@@ -2674,25 +2731,71 @@ fn verify_pareto_candidate_blobs_in_storage<S: SlotStoragePort>(
             "stored .npkg v3 spec_id disagrees with ParetoCandidate spec_id",
         ));
     }
+    if parsed.proof_table_slice().is_empty() {
+        return Err(world_err(
+            E_MERKLE_WORLD_INVALID_NPKG,
+            "stored .npkg v3 container has empty embedded proof_table",
+        ));
+    }
     if parsed.proof_table_blake3() != candidate.proof_blob_blake3.as_bytes() {
         return Err(world_err(
             E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
             "stored .npkg v3 proof_table_blake3 disagrees with ParetoCandidate proof_blob_blake3",
         ));
     }
-    let proof_bytes = fetch_verified_blob(storage, &candidate.proof_blob_blake3, "proof")?;
     validate_transitive_payload_bytes(
         TransitivePayloadKind::ProofBlob,
-        &proof_bytes,
+        proof_bytes,
         &candidate.proof_blob_blake3,
     )?;
-    if proof_bytes.as_slice() != parsed.proof_table_slice() {
+    if proof_bytes != parsed.proof_table_slice() {
         return Err(world_err(
             E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
             "stored proof blob bytes disagree with .npkg v3 embedded proof_table",
         ));
     }
+    let DerivedNpkgParetoAttrs {
+        isa_tag: derived_isa,
+        code_bytes: derived_code_bytes,
+        stack_bytes: derived_stack_bytes,
+    } = derive_npkg_v3_pareto_attrs(&parsed)?;
+    if derived_isa != candidate.isa_tag {
+        return Err(world_err(
+            E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
+            format!(
+                "stored .npkg v3 ISA `{derived_isa}` disagrees with ParetoCandidate isa_tag `{}`",
+                candidate.isa_tag
+            ),
+        ));
+    }
+    if derived_code_bytes != candidate.code_bytes {
+        return Err(world_err(
+            E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
+            format!(
+                "stored .npkg v3 exec_text_len ({derived_code_bytes}) disagrees with ParetoCandidate code_bytes ({})",
+                candidate.code_bytes
+            ),
+        ));
+    }
+    if derived_stack_bytes != candidate.stack_bytes {
+        return Err(world_err(
+            E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
+            format!(
+                "stored .npkg v3 stack_bound_bytes ({derived_stack_bytes}) disagrees with ParetoCandidate stack_bytes ({})",
+                candidate.stack_bytes
+            ),
+        ));
+    }
     Ok(())
+}
+
+fn verify_pareto_candidate_blobs_in_storage<S: SlotStoragePort>(
+    storage: &S,
+    candidate: &ParetoCandidate,
+) -> Result<(), StoreError> {
+    let npkg_bytes = fetch_verified_blob(storage, &candidate.npkg_blob_blake3, "Pareto npkg v3")?;
+    let proof_bytes = fetch_verified_blob(storage, &candidate.proof_blob_blake3, "proof")?;
+    verify_pareto_candidate_against_npkg_and_proof_bytes(candidate, &npkg_bytes, &proof_bytes)
 }
 
 fn insert_pareto_candidate_inner<S: SlotStoragePort>(
@@ -2746,6 +2849,15 @@ fn insert_pareto_candidate_inner<S: SlotStoragePort>(
     let before_len = frontier.len();
     frontier.retain(|inc| !pareto_dominates(&candidate, inc));
     let evicted_dominated_count = before_len.saturating_sub(frontier.len());
+    if frontier.len() >= MAX_PARETO_FRONTIER_ENTRIES && candidate.is_proof_admitted() {
+        sort_pareto_frontier_canonical(&mut frontier);
+        while frontier.len() >= MAX_PARETO_FRONTIER_ENTRIES {
+            let Some(evict_idx) = frontier.iter().rposition(|inc| !inc.is_proof_admitted()) else {
+                break;
+            };
+            frontier.remove(evict_idx);
+        }
+    }
     if frontier.len() >= MAX_PARETO_FRONTIER_ENTRIES {
         return Err(StoreError::CapacityExceeded {
             kind: "pareto_frontier",
@@ -3239,7 +3351,32 @@ impl DiffHamtState {
     }
 }
 
-fn diff_hamt_step<L: SlotStoragePort, R: SlotStoragePort>(
+fn fetch_or_stage_remote_blob<L: SlotStoragePort, R: SlotStoragePort>(
+    local_storage: &L,
+    remote_storage: &R,
+    digest: &Blake3Hex32,
+    label: &str,
+    state: &mut DiffHamtState,
+) -> Result<Vec<u8>, StoreError> {
+    match local_storage.get_blob(digest)? {
+        Some(local_bytes) => {
+            verify_blob_digest(digest, &local_bytes)?;
+            Ok(local_bytes)
+        }
+        None => {
+            let remote_bytes = fetch_verified_blob(remote_storage, digest, label)?;
+            enqueue_if_missing_locally(
+                local_storage,
+                digest,
+                &mut state.seen_missing,
+                &mut state.missing_blobs,
+            )?;
+            Ok(remote_bytes)
+        }
+    }
+}
+
+fn diff_hamt_step<L, R, F>(
     local_storage: &L,
     local_node: Option<&Blake3Hex32>,
     remote_storage: &R,
@@ -3248,7 +3385,13 @@ fn diff_hamt_step<L: SlotStoragePort, R: SlotStoragePort>(
     depth: usize,
     path: &mut [u8; MAX_HAMT_DEPTH],
     state: &mut DiffHamtState,
-) -> Result<(), StoreError> {
+    verify_remote_npkg: &mut F,
+) -> Result<(), StoreError>
+where
+    L: SlotStoragePort,
+    R: SlotStoragePort,
+    F: for<'a> FnMut(&'a [u8]) -> Result<NpkgV3Admitted<'a>, StoreError>,
+{
     if depth > MAX_HAMT_DEPTH {
         return Err(world_err(
             E_MERKLE_WORLD_MAX_DEPTH,
@@ -3295,39 +3438,88 @@ fn diff_hamt_step<L: SlotStoragePort, R: SlotStoragePort>(
     match remote_decoded {
         HamtNode::Leaf { key, val } => {
             validate_leaf_path_prefix(&key, &path[..depth])?;
-            let val_bytes = match local_storage.get_blob(&val)? {
-                Some(local_bytes) => {
-                    verify_blob_digest(&val, &local_bytes)?;
-                    local_bytes
-                }
-                None => {
-                    let remote_bytes =
-                        fetch_verified_blob(remote_storage, &val, "HAMT leaf value")?;
-                    enqueue_if_missing_locally(
-                        local_storage,
-                        &val,
-                        &mut state.seen_missing,
-                        &mut state.missing_blobs,
-                    )?;
-                    remote_bytes
-                }
-            };
+            let val_bytes = fetch_or_stage_remote_blob(
+                local_storage,
+                remote_storage,
+                &val,
+                "HAMT leaf value",
+                state,
+            )?;
             if let Some(dom) = domain {
-                let transitive = extract_domain_transitive_payloads(dom, &key, &val, &val_bytes)?;
-                for dep in transitive {
-                    match local_storage.get_blob(&dep.digest)? {
-                        Some(local_bytes) => {
-                            verify_blob_digest(&dep.digest, &local_bytes)?;
-                            validate_transitive_payload_bytes(dep.kind, &local_bytes, &dep.digest)?;
-                        }
-                        None => {
-                            verify_transitive_payload_in_storage(remote_storage, &dep)?;
-                            enqueue_if_missing_locally(
+                match dom {
+                    WorldHamtDomain::ParetoEgraph => {
+                        let frontier = decode_pareto_frontier_for_key(&val_bytes, &key)?;
+                        for cand in frontier {
+                            let npkg_bytes = fetch_or_stage_remote_blob(
                                 local_storage,
-                                &dep.digest,
-                                &mut state.seen_missing,
-                                &mut state.missing_blobs,
+                                remote_storage,
+                                &cand.npkg_blob_blake3,
+                                "Pareto npkg v3",
+                                state,
                             )?;
+                            let proof_bytes = fetch_or_stage_remote_blob(
+                                local_storage,
+                                remote_storage,
+                                &cand.proof_blob_blake3,
+                                "proof",
+                                state,
+                            )?;
+                            verify_pareto_candidate_against_npkg_and_proof_bytes(
+                                &cand,
+                                &npkg_bytes,
+                                &proof_bytes,
+                            )?;
+                            if cand.is_proof_admitted() {
+                                let admitted = verify_remote_npkg(&npkg_bytes)?;
+                                let local_admitted =
+                                    AdmittedParetoCandidate::from_npkg_v3_admitted(
+                                        &admitted,
+                                        &npkg_bytes,
+                                        ParetoCandidateMetrics {
+                                            step_bound: cand.step_bound,
+                                            ct_level: cand.ct_level,
+                                            dep_cut_mask: cand.dep_cut_mask,
+                                        },
+                                    )?;
+                                if local_admitted.candidate() != &cand {
+                                    return Err(world_err(
+                                        E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
+                                        "locally re-admitted AdmittedParetoCandidate disagrees with remote Pareto frontier entry",
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    WorldHamtDomain::SpecSubgraph | WorldHamtDomain::EquivEdges => {
+                        let transitive = match dom {
+                            WorldHamtDomain::SpecSubgraph => {
+                                extract_spec_subgraph_payloads(&val_bytes)?
+                            }
+                            WorldHamtDomain::EquivEdges => {
+                                extract_equiv_edge_payloads(&key, &val, &val_bytes)?
+                            }
+                            WorldHamtDomain::ParetoEgraph => Vec::new(),
+                        };
+                        for dep in transitive {
+                            match local_storage.get_blob(&dep.digest)? {
+                                Some(local_bytes) => {
+                                    verify_blob_digest(&dep.digest, &local_bytes)?;
+                                    validate_transitive_payload_bytes(
+                                        dep.kind,
+                                        &local_bytes,
+                                        &dep.digest,
+                                    )?;
+                                }
+                                None => {
+                                    verify_transitive_payload_in_storage(remote_storage, &dep)?;
+                                    enqueue_if_missing_locally(
+                                        local_storage,
+                                        &dep.digest,
+                                        &mut state.seen_missing,
+                                        &mut state.missing_blobs,
+                                    )?;
+                                }
+                            }
                         }
                     }
                 }
@@ -3375,6 +3567,7 @@ fn diff_hamt_step<L: SlotStoragePort, R: SlotStoragePort>(
                     depth.saturating_add(1),
                     path,
                     state,
+                    verify_remote_npkg,
                 )?;
             }
         }
@@ -3382,13 +3575,19 @@ fn diff_hamt_step<L: SlotStoragePort, R: SlotStoragePort>(
     Ok(())
 }
 
-fn diff_hamt_roots_with_domain<L: SlotStoragePort, R: SlotStoragePort>(
+fn diff_hamt_roots_with_domain<L, R, F>(
     local_storage: &L,
     local_root: Option<&Blake3Hex32>,
     remote_storage: &R,
     remote_root: Option<&Blake3Hex32>,
     domain: Option<WorldHamtDomain>,
-) -> Result<MerkleDiffPlan, StoreError> {
+    verify_remote_npkg: &mut F,
+) -> Result<MerkleDiffPlan, StoreError>
+where
+    L: SlotStoragePort,
+    R: SlotStoragePort,
+    F: for<'a> FnMut(&'a [u8]) -> Result<NpkgV3Admitted<'a>, StoreError>,
+{
     let Some(r_root) = remote_root else {
         return Ok(MerkleDiffPlan {
             missing_blobs: Vec::new(),
@@ -3407,12 +3606,22 @@ fn diff_hamt_roots_with_domain<L: SlotStoragePort, R: SlotStoragePort>(
         0,
         &mut path,
         &mut state,
+        verify_remote_npkg,
     )?;
     Ok(MerkleDiffPlan {
         missing_blobs: state.missing_blobs,
         nodes_visited: state.nodes_visited,
         subtrees_skipped: state.subtrees_skipped,
     })
+}
+
+fn reject_unadmitted_remote_npkg<'a>(
+    _npkg_bytes: &'a [u8],
+) -> Result<NpkgV3Admitted<'a>, StoreError> {
+    Err(world_err(
+        E_MERKLE_WORLD_UNADMITTED_CANDIDATE,
+        "remote peer cannot assert ProofAdmitted without local consumer NpkgV3Admitted re-admission",
+    ))
 }
 
 /// Compute the minimal Merkle subtree diff between `local_root` and `remote_root`.
@@ -3425,7 +3634,15 @@ pub fn diff_hamt_roots<L: SlotStoragePort, R: SlotStoragePort>(
     remote_storage: &R,
     remote_root: Option<&Blake3Hex32>,
 ) -> Result<MerkleDiffPlan, StoreError> {
-    diff_hamt_roots_with_domain(local_storage, local_root, remote_storage, remote_root, None)
+    let mut reject = reject_unadmitted_remote_npkg;
+    diff_hamt_roots_with_domain(
+        local_storage,
+        local_root,
+        remote_storage,
+        remote_root,
+        None,
+        &mut reject,
+    )
 }
 
 /// Sealed receipt proving a peer world root was reconciled by transferring ONLY missing blobs
@@ -3589,13 +3806,21 @@ fn verify_mvcc_ancestry<L: SlotStoragePort, R: SlotStoragePort>(
 
 /// Reconcile `local` up to `remote_root` from `remote`, enforcing strict MVCC ancestry,
 /// transferring ONLY missing blobs (including all transitive `.npkg` v3, proof, and `NFD1`
-/// payloads), and verifying every blob fail-closed via [`SlotStoragePort::put_blob_verified`].
-pub fn reconcile_world_from_peer<L: SlotStoragePort, R: SlotStoragePort>(
+/// payloads), re-verifying every incoming `ProofAdmitted` Pareto candidate locally through the
+/// consumer-owned `verify_remote_npkg` closure to obtain a live [`NpkgV3Admitted`] witness, and
+/// verifying every blob fail-closed via [`SlotStoragePort::put_blob_verified`].
+pub fn reconcile_world_from_peer_admitting<L, R, F>(
     local: &mut L,
     local_root: Option<&Blake3Hex32>,
     remote: &R,
     remote_root: &Blake3Hex32,
-) -> Result<ReconcileReceipt, StoreError> {
+    mut verify_remote_npkg: F,
+) -> Result<ReconcileReceipt, StoreError>
+where
+    L: SlotStoragePort,
+    R: SlotStoragePort,
+    F: for<'a> FnMut(&'a [u8]) -> Result<NpkgV3Admitted<'a>, StoreError>,
+{
     let remote_snap = load_world_root(remote, remote_root)?;
 
     if local_root == Some(remote_root) && local.get_blob(remote_root)?.is_some() {
@@ -3651,7 +3876,14 @@ pub fn reconcile_world_from_peer<L: SlotStoragePort, R: SlotStoragePort>(
     ];
 
     for (domain, l_tree, r_tree) in tree_specs {
-        let plan = diff_hamt_roots_with_domain(local, l_tree, remote, r_tree, Some(domain))?;
+        let plan = diff_hamt_roots_with_domain(
+            local,
+            l_tree,
+            remote,
+            r_tree,
+            Some(domain),
+            &mut verify_remote_npkg,
+        )?;
         nodes_visited = nodes_visited.saturating_add(plan.nodes_visited);
         subtrees_skipped = subtrees_skipped.saturating_add(plan.subtrees_skipped);
         for digest in plan.missing_blobs {
@@ -3700,4 +3932,25 @@ pub fn reconcile_world_from_peer<L: SlotStoragePort, R: SlotStoragePort>(
         new_generation: verified_after.generation,
         new_world_snapshot: verified_after,
     })
+}
+
+/// Reconcile `local` up to `remote_root` from `remote` without a local consumer admission policy.
+///
+/// Refuses fail-closed (`E_MERKLE_WORLD_UNADMITTED_CANDIDATE`) any differing remote Pareto
+/// frontier containing a [`ParetoAdmissionTier::ProofAdmitted`] candidate: untrusted peers CANNOT
+/// assert `ProofAdmitted` over wire bytes without local consumer [`NpkgV3Admitted`] re-admission
+/// via [`reconcile_world_from_peer_admitting`].
+pub fn reconcile_world_from_peer<L: SlotStoragePort, R: SlotStoragePort>(
+    local: &mut L,
+    local_root: Option<&Blake3Hex32>,
+    remote: &R,
+    remote_root: &Blake3Hex32,
+) -> Result<ReconcileReceipt, StoreError> {
+    reconcile_world_from_peer_admitting(
+        local,
+        local_root,
+        remote,
+        remote_root,
+        reject_unadmitted_remote_npkg,
+    )
 }

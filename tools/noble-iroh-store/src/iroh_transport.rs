@@ -19,7 +19,10 @@ use std::time::Duration;
 
 use iroh::endpoint::{presets, Connection};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
-use noble_store_core::merkle_world::{reconcile_world_from_peer, MAX_HAMT_REACHABLE_BLOBS};
+use noble_store_core::merkle_world::{
+    reconcile_world_from_peer, reconcile_world_from_peer_admitting, MAX_HAMT_REACHABLE_BLOBS,
+};
+use noble_verify_core::npkg_v3_core::NpkgV3Admitted;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::{watch, Mutex as AsyncMutex, Semaphore};
@@ -1544,12 +1547,21 @@ impl SlotStoragePort for RemoteQuicBaoStorage<'_> {
     }
 }
 
-fn sync_world_over_quic_bao_with_handle(
+enum SyncReconcilePolicy<F> {
+    RefuseRemoteProofAdmitted,
+    AdmitWith(F),
+}
+
+fn sync_world_over_quic_bao_with_handle<F>(
     handle: &Handle,
     local_store: &mut ShardedDiskBlobStore,
     local_ref: &AtomicWorldRootRef,
     peer_addr: EndpointAddr,
-) -> Result<QuicBaoSyncReport, String> {
+    policy: SyncReconcilePolicy<F>,
+) -> Result<QuicBaoSyncReport, String>
+where
+    F: for<'a> FnMut(&'a [u8]) -> Result<NpkgV3Admitted<'a>, StoreError>,
+{
     let old_world_root = local_ref.read_current().map_err(|e| e.to_string())?;
     let client = handle
         .block_on(IrohWorldSyncClient::bind_loopback(peer_addr))
@@ -1562,12 +1574,23 @@ fn sync_world_over_quic_bao_with_handle(
             .ok_or_else(|| "remote peer has no committed world_root".to_string())?;
 
         let remote_storage = client.remote_storage();
-        let receipt = reconcile_world_from_peer(
-            local_store,
-            old_world_root.as_ref(),
-            &remote_storage,
-            &remote_root,
-        )
+        let receipt = match policy {
+            SyncReconcilePolicy::RefuseRemoteProofAdmitted => reconcile_world_from_peer(
+                local_store,
+                old_world_root.as_ref(),
+                &remote_storage,
+                &remote_root,
+            ),
+            SyncReconcilePolicy::AdmitWith(verify_remote_npkg) => {
+                reconcile_world_from_peer_admitting(
+                    local_store,
+                    old_world_root.as_ref(),
+                    &remote_storage,
+                    &remote_root,
+                    verify_remote_npkg,
+                )
+            }
+        }
         .map_err(|e| e.to_string())?;
 
         local_ref
@@ -1591,31 +1614,89 @@ fn sync_world_over_quic_bao_with_handle(
     sync_result
 }
 
-/// Fetch a remote peer's 32-byte `world_root` over live Iroh QUIC (`NOBLE_WORLD_MERKLE_ALPN`),
-/// run Merkle-HAMT subtree reconciliation with fail-closed 4 KiB Bao verification on every
-/// transferred blob, and atomically advance `local_ref` upon full verification.
-pub fn sync_world_over_quic_bao(
+fn run_sync_world_over_quic_bao<F>(
     local_store: &mut ShardedDiskBlobStore,
     local_ref: &AtomicWorldRootRef,
     peer_addr: EndpointAddr,
-) -> Result<QuicBaoSyncReport, String> {
+    fn_name: &str,
+    policy: SyncReconcilePolicy<F>,
+) -> Result<QuicBaoSyncReport, String>
+where
+    F: for<'a> FnMut(&'a [u8]) -> Result<NpkgV3Admitted<'a>, StoreError>,
+{
     match Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(|| {
-                sync_world_over_quic_bao_with_handle(&handle, local_store, local_ref, peer_addr)
+                sync_world_over_quic_bao_with_handle(
+                    &handle,
+                    local_store,
+                    local_ref,
+                    peer_addr,
+                    policy,
+                )
             })
         }
-        Ok(_) => Err(
-            "sync_world_over_quic_bao requires a multi-threaded Tokio runtime or synchronous caller"
-                .to_string(),
-        ),
+        Ok(_) => Err(format!(
+            "{fn_name} requires a multi-threaded Tokio runtime or synchronous caller"
+        )),
         Err(_) => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()
                 .map_err(|e| format!("create tokio runtime for QUIC Bao sync: {e}"))?;
-            sync_world_over_quic_bao_with_handle(rt.handle(), local_store, local_ref, peer_addr)
+            sync_world_over_quic_bao_with_handle(
+                rt.handle(),
+                local_store,
+                local_ref,
+                peer_addr,
+                policy,
+            )
         }
     }
+}
+
+/// Fetch a remote peer's 32-byte `world_root` over live Iroh QUIC (`NOBLE_WORLD_MERKLE_ALPN`),
+/// run Merkle-HAMT subtree reconciliation with fail-closed 4 KiB Bao verification on every
+/// transferred blob, and atomically advance `local_ref` upon full verification.
+///
+/// Refuses fail-closed (`E_MERKLE_WORLD_UNADMITTED_CANDIDATE`) any remote `ProofAdmitted` Pareto
+/// candidate without a local consumer admission policy; use [`sync_world_over_quic_bao_admitting`]
+/// to re-verify remote `ProofAdmitted` candidates locally.
+pub fn sync_world_over_quic_bao(
+    local_store: &mut ShardedDiskBlobStore,
+    local_ref: &AtomicWorldRootRef,
+    peer_addr: EndpointAddr,
+) -> Result<QuicBaoSyncReport, String> {
+    let policy: SyncReconcilePolicy<fn(&[u8]) -> Result<NpkgV3Admitted<'_>, StoreError>> =
+        SyncReconcilePolicy::RefuseRemoteProofAdmitted;
+    run_sync_world_over_quic_bao(
+        local_store,
+        local_ref,
+        peer_addr,
+        "sync_world_over_quic_bao",
+        policy,
+    )
+}
+
+/// Fetch a remote peer's 32-byte `world_root` over live Iroh QUIC (`NOBLE_WORLD_MERKLE_ALPN`),
+/// run Merkle-HAMT subtree reconciliation with fail-closed 4 KiB Bao verification AND local
+/// consumer-owned [`NpkgV3Admitted`] re-admission for every incoming `ProofAdmitted` Pareto
+/// candidate, and atomically advance `local_ref` upon full verification.
+pub fn sync_world_over_quic_bao_admitting<F>(
+    local_store: &mut ShardedDiskBlobStore,
+    local_ref: &AtomicWorldRootRef,
+    peer_addr: EndpointAddr,
+    verify_remote_npkg: F,
+) -> Result<QuicBaoSyncReport, String>
+where
+    F: for<'a> FnMut(&'a [u8]) -> Result<NpkgV3Admitted<'a>, StoreError>,
+{
+    run_sync_world_over_quic_bao(
+        local_store,
+        local_ref,
+        peer_addr,
+        "sync_world_over_quic_bao_admitting",
+        SyncReconcilePolicy::AdmitWith(verify_remote_npkg),
+    )
 }

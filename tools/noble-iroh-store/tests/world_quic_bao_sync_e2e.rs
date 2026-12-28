@@ -21,16 +21,19 @@ use iroh::Endpoint;
 use noble_iroh_store::bao_stream_verify::{encode_bao_stream, E_BAO_ROOT_MISMATCH};
 use noble_iroh_store::core::Blake3Hex32;
 use noble_iroh_store::iroh_transport::{
-    sync_world_over_quic_bao, IrohPeerNode, IrohRemoteClient, IrohWorldSyncClient,
-    IrohWorldSyncServer, WorldMerkleRequest, WorldMerkleResponse, NOBLE_WORLD_MERKLE_ALPN,
+    sync_world_over_quic_bao, sync_world_over_quic_bao_admitting, IrohPeerNode, IrohRemoteClient,
+    IrohWorldSyncClient, IrohWorldSyncServer, WorldMerkleRequest, WorldMerkleResponse,
+    NOBLE_WORLD_MERKLE_ALPN,
 };
 use noble_iroh_store::local_disk::{AtomicWorldRootRef, ShardedDiskBlobStore};
-use noble_iroh_store::storage_port::SlotStoragePort;
+use noble_iroh_store::storage_port::{SlotStoragePort, StoreError};
 use noble_store_core::merkle_world::{
-    commit_world_root, encode_nmd1_node, insert_pareto_candidate, load_world_root,
-    resolve_pareto_optimal, AdmittedParetoCandidate, ParetoCandidateMetrics, WorldNodeKind,
-    WorldRootCommitInput, E_MERKLE_WORLD_BLOB_NOT_FOUND, E_MERKLE_WORLD_INVALID_GENERATION,
+    commit_world_root, encode_nmd1_node, hamt_insert, insert_pareto_candidate, load_world_root,
+    pareto_frontier_key, resolve_pareto_optimal, AdmittedParetoCandidate, ParetoCandidateMetrics,
+    WorldNodeKind, WorldRootCommitInput, E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
+    E_MERKLE_WORLD_BLOB_NOT_FOUND, E_MERKLE_WORLD_INVALID_GENERATION, E_MERKLE_WORLD_INVALID_NPKG,
     E_MERKLE_WORLD_MVCC_DIVERGED, E_MERKLE_WORLD_MVCC_DOWNGRADE,
+    E_MERKLE_WORLD_UNADMITTED_CANDIDATE,
 };
 use noble_verify_core::lean_kernel_nostd::{
     checkpoint_base_env, derive_delta_meaning_closure_blake3, BaseCheckpointRoots,
@@ -456,11 +459,17 @@ fn npkg_bytes_for(idx: u64) -> Vec<u8> {
     .expect("build real .npkg v3 container")
 }
 
-fn make_pareto_candidate(idx: u64) -> (Vec<u8>, AdmittedParetoCandidate) {
+fn try_admit_world_sync_npkg<'a>(
+    npkg: &'a [u8],
+) -> Result<noble_verify_core::npkg_v3_core::NpkgV3Admitted<'a>, StoreError> {
     let fix = world_sync_fixture();
-    let (isa_profile, _) = host_isa_profile();
-    let npkg = npkg_bytes_for(idx);
-    let view = verify_npkg_v3_structural_bytes(&npkg).expect("structural parse");
+    let view = verify_npkg_v3_structural_bytes(npkg)
+        .map_err(|e| StoreError::Storage(format!("structural parse: {e}")))?;
+    let isa_profile = view
+        .proof_entries()
+        .first()
+        .ok_or_else(|| StoreError::Storage("zero proof entries".to_string()))?
+        .isa_profile();
     let auth = NpkgV3Auth::ProofReplayWithOptionalPins {
         expected_spec_id: Some(*view.spec_id()),
         expected_exec_text_blake3: Some(*view.exec_text_blake3()),
@@ -488,15 +497,18 @@ fn make_pareto_candidate(idx: u64) -> (Vec<u8>, AdmittedParetoCandidate) {
         symbol_bindings: &symbol_bindings,
         limits: fix.limits,
     };
-    let admitted = verify_npkg_v3_and_admit(&npkg, &auth, &policy).expect("admit npkg v3");
+    verify_npkg_v3_and_admit(npkg, &auth, &policy)
+        .map_err(|e| StoreError::Storage(format!("verify_npkg_v3_and_admit failed: {e}")))
+}
+
+fn make_pareto_candidate(idx: u64) -> (Vec<u8>, AdmittedParetoCandidate) {
+    let npkg = npkg_bytes_for(idx);
+    let admitted = try_admit_world_sync_npkg(&npkg).expect("admit npkg v3");
     let cand = AdmittedParetoCandidate::from_npkg_v3_admitted(
         &admitted,
         &npkg,
         ParetoCandidateMetrics {
-            isa_tag: "x86_64_avx2".to_string(),
             step_bound: 1000 + idx,
-            stack_bytes: 256,
-            code_bytes: 512,
             ct_level: 2,
             dep_cut_mask: 0,
         },
@@ -691,8 +703,27 @@ async fn live_quic_bao_merkle_subtree_sync_skips_unchanged_subtrees() {
     let peer_a_addr = server.endpoint_addr();
     let accept_handle = server.spawn_accept_loop();
 
-    let report = sync_world_over_quic_bao(&mut store_b, &ref_b, peer_a_addr)
-        .expect("live QUIC+Bao Merkle subtree sync must succeed");
+    // Zero-verifier sync MUST refuse remote ProofAdmitted delta fail-closed (P0-1)!
+    let err_no_policy = sync_world_over_quic_bao(&mut store_b, &ref_b, peer_a_addr.clone())
+        .expect_err("sync_world_over_quic_bao must refuse remote ProofAdmitted without policy");
+    assert!(
+        err_no_policy.contains(E_MERKLE_WORLD_UNADMITTED_CANDIDATE),
+        "expected {E_MERKLE_WORLD_UNADMITTED_CANDIDATE}, got: {err_no_policy}"
+    );
+    assert_eq!(
+        ref_b.read_current().expect("read Peer B root"),
+        Some(shared_snap_b.world_root_blake3().clone()),
+        "Peer B root must stay untouched when zero-verifier sync rejects ProofAdmitted"
+    );
+
+    // Consumer-owned admitting sync re-verifies delta via live Lean 4.35 verify_npkg_v3_and_admit.
+    let report = sync_world_over_quic_bao_admitting(
+        &mut store_b,
+        &ref_b,
+        peer_a_addr,
+        try_admit_world_sync_npkg,
+    )
+    .expect("live QUIC+Bao Merkle subtree admitting sync must succeed");
 
     eprintln!(
         "QUIC+Bao sync report (100 shared + 3 delta): wire_fetches={}, blobs_transferred={}, subtrees_skipped={}, nodes_visited={}",
@@ -723,13 +754,14 @@ async fn live_quic_bao_merkle_subtree_sync_skips_unchanged_subtrees() {
     );
 
     // Verify all 3 new entries AND sampled shared entries resolve on Peer B.
+    let (host_isa, _) = host_isa_profile();
     let synced_snap_b = load_world_root(&store_b, &peer_a_root).expect("load synced Peer B root");
     for idx in [0u64, 50, 99, 100, 101, 102] {
         let resolved = resolve_pareto_optimal(
             &store_b,
             synced_snap_b.pareto_egraph_root(),
             &spec_digest_for(idx),
-            "x86_64_avx2",
+            host_isa.as_str(),
             u64::MAX,
             0,
         )
@@ -814,8 +846,13 @@ async fn live_quic_bao_rejects_one_byte_wire_tamper_fail_closed() {
         TamperMode::FlipBaoChunkByte,
     )
     .await;
-    let err_1 = sync_world_over_quic_bao(&mut store_b, &ref_b, hostile_addr_1)
-        .expect_err("1-byte Bao chunk tamper MUST fail closed");
+    let err_1 = sync_world_over_quic_bao_admitting(
+        &mut store_b,
+        &ref_b,
+        hostile_addr_1,
+        try_admit_world_sync_npkg,
+    )
+    .expect_err("1-byte Bao chunk tamper MUST fail closed");
     assert!(
         err_1.contains(E_BAO_ROOT_MISMATCH),
         "expected {E_BAO_ROOT_MISMATCH}, got: {err_1}"
@@ -843,8 +880,13 @@ async fn live_quic_bao_rejects_one_byte_wire_tamper_fail_closed() {
         TamperMode::ForgeReencodedBaoPayload,
     )
     .await;
-    let err_2 = sync_world_over_quic_bao(&mut store_b, &ref_b, hostile_addr_2)
-        .expect_err("re-encoded forged Bao payload MUST fail closed on BLAKE3 digest mismatch");
+    let err_2 = sync_world_over_quic_bao_admitting(
+        &mut store_b,
+        &ref_b,
+        hostile_addr_2,
+        try_admit_world_sync_npkg,
+    )
+    .expect_err("re-encoded forged Bao payload MUST fail closed on BLAKE3 digest mismatch");
     assert!(
         err_2.contains("digest mismatch"),
         "expected BLAKE3 digest mismatch error, got: {err_2}"
@@ -1107,8 +1149,13 @@ async fn live_quic_rejects_u64_max_downgrade_diverged_and_missing_npkg() {
 
     for (adv_root, expected_code) in cases {
         let (addr, ep, h) = spawn_raw_world_root_server(Arc::clone(&store_a_arc), adv_root).await;
-        let err = sync_world_over_quic_bao(&mut store_b, &ref_b, addr)
-            .expect_err("byzantine sync must fail closed");
+        let err = sync_world_over_quic_bao_admitting(
+            &mut store_b,
+            &ref_b,
+            addr,
+            try_admit_world_sync_npkg,
+        )
+        .expect_err("byzantine sync must fail closed");
         assert!(
             err.contains(expected_code),
             "expected error `{expected_code}`, got: {err}"
@@ -1124,4 +1171,414 @@ async fn live_quic_rejects_u64_max_downgrade_diverged_and_missing_npkg() {
 
     let _ = fs::remove_dir_all(&dir_a);
     let _ = fs::remove_dir_all(&dir_b);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_quic_bao_rejects_byzantine_forged_proof_admitted_and_cross_spec_fail_closed() {
+    let dir_a = make_temp_store_dir("forged-tier-a");
+    let dir_b = make_temp_store_dir("forged-tier-b");
+    let mut store_a = ShardedDiskBlobStore::open(dir_a.join("blobs")).expect("open A");
+    let mut store_b = ShardedDiskBlobStore::open(dir_b.join("blobs")).expect("open B");
+    let ref_b = AtomicWorldRootRef::open(dir_b.clone()).expect("open ref B");
+
+    // Establish shared Gen-1 on Peer A and Peer B.
+    let c0_a = store_and_make_pareto_candidate(&mut store_a, 0);
+    let r0_a = insert_pareto_candidate(&mut store_a, None, c0_a).expect("r0_a");
+    let g1_a = commit_world_root(
+        &mut store_a,
+        WorldRootCommitInput::genesis(None, Some(r0_a.new_pareto_root().clone()), None, None),
+    )
+    .expect("g1_a");
+
+    let c0_b = store_and_make_pareto_candidate(&mut store_b, 0);
+    let r0_b = insert_pareto_candidate(&mut store_b, None, c0_b).expect("r0_b");
+    let g1_b = commit_world_root(
+        &mut store_b,
+        WorldRootCommitInput::genesis(None, Some(r0_b.new_pareto_root().clone()), None, None),
+    )
+    .expect("g1_b");
+    assert_eq!(g1_a.world_root_blake3(), g1_b.world_root_blake3());
+    ref_b.swap_atomic(&g1_b).expect("set B gen1");
+
+    let fix = world_sync_fixture();
+    let (host_isa, e_machine) = host_isa_profile();
+    let isa_str = host_isa.as_str();
+
+    // Attack 1: Byzantine Peer A forges tier_byte = 1 on an .npkg whose NLD1 proof proves a
+    // DIFFERENT code sequence (passes Verus structural parse, fails Lean code-binding).
+    let attack1_spec = spec_digest_for(777);
+    let exec_code = [0x90u8, 0x90, 0x90, 0xC3];
+    let wrong_code = [0xCCu8, 0xCC, 0xCC, 0xCC];
+    let wrong_nld1 = encode_world_sync_nld1(fix, &wrong_code);
+    let elf_payload = mock_elf64_for_code(e_machine, &exec_code);
+    let sym = NpkgV3BuildSymbol {
+        name: "world_sync_kernel",
+        exec_offset: 0,
+        size_bytes: exec_code.len() as u32,
+        stack_bound_bytes: 0,
+        isa_profile: host_isa,
+        spec_id: *attack1_spec.as_bytes(),
+        target_root: "NoblePareto.code_ok",
+        nld1_bytes: &wrong_nld1,
+    };
+    let forged_npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: *attack1_spec.as_bytes(),
+        contract_id: *blake3::hash(b"forged-quic-contract").as_bytes(),
+        abi_id: *blake3::hash(b"forged-quic-abi").as_bytes(),
+        metadata_bytes: b"forged-quic",
+        exec_text_bytes: &exec_code,
+        payload_bytes: &elf_payload,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &[sym],
+    })
+    .expect("build forged npkg");
+    let forged_view = verify_npkg_v3_structural_bytes(&forged_npkg).expect("parse forged npkg");
+    let forged_npkg_digest = Blake3Hex32::of_bytes(&forged_npkg);
+    store_a
+        .put_blob_verified(&forged_npkg_digest, &forged_npkg)
+        .expect("store forged npkg");
+    let forged_proof_digest = Blake3Hex32::from_bytes(*forged_view.proof_table_blake3());
+    store_a
+        .put_blob_verified(&forged_proof_digest, forged_view.proof_table_slice())
+        .expect("store forged proof");
+
+    let build_forged_gen2 = |store: &mut ShardedDiskBlobStore,
+                             frontier_spec: &Blake3Hex32,
+                             npkg_d: &Blake3Hex32,
+                             proof_d: &Blake3Hex32,
+                             tier: u8| {
+        let mut p = Vec::new();
+        p.extend_from_slice(frontier_spec.as_bytes());
+        p.extend_from_slice(&(isa_str.len() as u32).to_le_bytes());
+        p.extend_from_slice(isa_str.as_bytes());
+        p.extend_from_slice(&1u32.to_le_bytes());
+        p.extend_from_slice(npkg_d.as_bytes());
+        p.extend_from_slice(proof_d.as_bytes());
+        p.extend_from_slice(&10u64.to_le_bytes());
+        p.extend_from_slice(&0u64.to_le_bytes());
+        p.extend_from_slice(&4u64.to_le_bytes());
+        p.push(2u8);
+        p.extend_from_slice(&0u64.to_le_bytes());
+        p.push(tier);
+        let f_wire = encode_nmd1_node(WorldNodeKind::CodeNpkgV3, &p).expect("encode frontier");
+        let f_digest = Blake3Hex32::of_bytes(&f_wire);
+        store
+            .put_blob_verified(&f_digest, &f_wire)
+            .expect("store frontier");
+        let key = pareto_frontier_key(frontier_spec, isa_str);
+        let p_root =
+            hamt_insert(store, Some(r0_a.new_pareto_root()), &key, &f_digest).expect("hamt insert");
+        commit_world_root(
+            store,
+            WorldRootCommitInput::next_from(&g1_a, None, Some(p_root), None, None)
+                .expect("next_from"),
+        )
+        .expect("commit forged gen2")
+    };
+
+    let forged_tier_gen2 = build_forged_gen2(
+        &mut store_a,
+        &attack1_spec,
+        &forged_npkg_digest,
+        &forged_proof_digest,
+        1,
+    );
+
+    // Attack 2: Cross-spec smuggling on wire (frontier claims spec 888, npkg is valid for spec 999).
+    let valid_999 = npkg_bytes_for(999);
+    let view_999 = verify_npkg_v3_structural_bytes(&valid_999).expect("parse 999");
+    let npkg_999_digest = Blake3Hex32::of_bytes(&valid_999);
+    let proof_999_digest = Blake3Hex32::from_bytes(*view_999.proof_table_blake3());
+    store_a
+        .put_blob_verified(&npkg_999_digest, &valid_999)
+        .expect("store 999 npkg");
+    store_a
+        .put_blob_verified(&proof_999_digest, view_999.proof_table_slice())
+        .expect("store 999 proof");
+    let cross_spec_gen2 = build_forged_gen2(
+        &mut store_a,
+        &spec_digest_for(888),
+        &npkg_999_digest,
+        &proof_999_digest,
+        1,
+    );
+
+    // Attack 2b: Cross-spec smuggling with tier_byte = 0 (standalone genesis) so even
+    // zero-verifier sync reaches the cross-spec binding check directly!
+    let cross_spec_unadm_gen1 = {
+        let mut p = Vec::new();
+        p.extend_from_slice(spec_digest_for(889).as_bytes());
+        p.extend_from_slice(&(isa_str.len() as u32).to_le_bytes());
+        p.extend_from_slice(isa_str.as_bytes());
+        p.extend_from_slice(&1u32.to_le_bytes());
+        p.extend_from_slice(npkg_999_digest.as_bytes());
+        p.extend_from_slice(proof_999_digest.as_bytes());
+        p.extend_from_slice(&10u64.to_le_bytes());
+        p.extend_from_slice(&0u64.to_le_bytes());
+        p.extend_from_slice(&4u64.to_le_bytes());
+        p.push(2u8);
+        p.extend_from_slice(&0u64.to_le_bytes());
+        p.push(0u8);
+        let f_wire = encode_nmd1_node(WorldNodeKind::CodeNpkgV3, &p).expect("encode frontier");
+        let f_digest = Blake3Hex32::of_bytes(&f_wire);
+        store_a
+            .put_blob_verified(&f_digest, &f_wire)
+            .expect("store frontier");
+        let key = pareto_frontier_key(&spec_digest_for(889), isa_str);
+        let p_root = hamt_insert(&mut store_a, None, &key, &f_digest).expect("hamt insert");
+        commit_world_root(
+            &mut store_a,
+            WorldRootCommitInput::genesis(None, Some(p_root), None, None),
+        )
+        .expect("commit cross-spec unadm gen1")
+    };
+
+    let store_a_arc = Arc::new(store_a);
+
+    // Verify Attack 1 is rejected fail-closed by BOTH default and admitting sync!
+    let (addr1, ep1, h1) = spawn_raw_world_root_server(
+        Arc::clone(&store_a_arc),
+        forged_tier_gen2.world_root_blake3().clone(),
+    )
+    .await;
+    let err_default_1 = sync_world_over_quic_bao(&mut store_b, &ref_b, addr1.clone())
+        .expect_err("default QUIC sync must reject forged tier_byte=1");
+    assert!(
+        err_default_1.contains(E_MERKLE_WORLD_UNADMITTED_CANDIDATE),
+        "unexpected err_default_1: {err_default_1}"
+    );
+    assert_eq!(
+        ref_b.read_current().expect("read ref_b"),
+        Some(g1_b.world_root_blake3().clone())
+    );
+    let err_admit_1 =
+        sync_world_over_quic_bao_admitting(&mut store_b, &ref_b, addr1, try_admit_world_sync_npkg)
+            .expect_err("admitting QUIC sync must reject forged tier_byte=1 with code mismatch");
+    assert!(
+        err_admit_1.contains("verify_npkg_v3_and_admit failed"),
+        "unexpected err_admit_1: {err_admit_1}"
+    );
+    assert_eq!(
+        ref_b.read_current().expect("read ref_b"),
+        Some(g1_b.world_root_blake3().clone())
+    );
+    h1.abort();
+    ep1.close().await;
+
+    // Verify Attack 2a (cross-spec smuggling with tier_byte=1) is rejected fail-closed by BOTH!
+    let (addr2, ep2, h2) = spawn_raw_world_root_server(
+        Arc::clone(&store_a_arc),
+        cross_spec_gen2.world_root_blake3().clone(),
+    )
+    .await;
+    let err_default_2 = sync_world_over_quic_bao(&mut store_b, &ref_b, addr2.clone())
+        .expect_err("default QUIC sync must reject cross-spec smuggling");
+    assert!(
+        err_default_2.contains(E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH)
+            || err_default_2.contains(E_MERKLE_WORLD_UNADMITTED_CANDIDATE),
+        "unexpected err_default_2: {err_default_2}"
+    );
+    assert_eq!(
+        ref_b.read_current().expect("read ref_b"),
+        Some(g1_b.world_root_blake3().clone())
+    );
+    let err_admit_2 =
+        sync_world_over_quic_bao_admitting(&mut store_b, &ref_b, addr2, try_admit_world_sync_npkg)
+            .expect_err("admitting QUIC sync must reject cross-spec smuggling");
+    assert!(
+        err_admit_2.contains(E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH),
+        "unexpected err_admit_2: {err_admit_2}"
+    );
+    assert_eq!(
+        ref_b.read_current().expect("read ref_b"),
+        Some(g1_b.world_root_blake3().clone())
+    );
+    h2.abort();
+    ep2.close().await;
+
+    // Verify Attack 2b (cross-spec smuggling with tier_byte=0 on empty Peer C) fails specifically
+    // with E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH on BOTH default and admitting sync!
+    let dir_c = make_temp_store_dir("forged-tier-c");
+    let mut store_c = ShardedDiskBlobStore::open(dir_c.join("blobs")).expect("open C");
+    let ref_c = AtomicWorldRootRef::open(dir_c.clone()).expect("open ref C");
+    let (addr3, ep3, h3) = spawn_raw_world_root_server(
+        Arc::clone(&store_a_arc),
+        cross_spec_unadm_gen1.world_root_blake3().clone(),
+    )
+    .await;
+    let err_default_3 = sync_world_over_quic_bao(&mut store_c, &ref_c, addr3.clone())
+        .expect_err("default QUIC sync must reject cross-spec tier_byte=0");
+    assert!(
+        err_default_3.contains(E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH),
+        "unexpected err_default_3: {err_default_3}"
+    );
+    assert_eq!(ref_c.read_current().expect("read ref_c"), None);
+    let err_admit_3 =
+        sync_world_over_quic_bao_admitting(&mut store_c, &ref_c, addr3, try_admit_world_sync_npkg)
+            .expect_err("admitting QUIC sync must reject cross-spec tier_byte=0");
+    assert!(
+        err_admit_3.contains(E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH),
+        "unexpected err_admit_3: {err_admit_3}"
+    );
+    assert_eq!(ref_c.read_current().expect("read ref_c"), None);
+    h3.abort();
+    ep3.close().await;
+
+    let _ = fs::remove_dir_all(&dir_a);
+    let _ = fs::remove_dir_all(&dir_b);
+    let _ = fs::remove_dir_all(&dir_c);
+}
+
+fn count_blob_files(dir: &std::path::Path) -> usize {
+    let mut total = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("blob") {
+                total += 1;
+            }
+        }
+    }
+    total
+}
+
+#[test]
+fn redteam_p3_1_p1_1_cli_world_pareto_defers_cas_writes_and_derives_attrs() {
+    let bin = env!("CARGO_BIN_EXE_noble-iroh-store");
+    let work_dir = make_temp_store_dir("cli-world-pareto");
+    let store_dir = work_dir.join("store");
+    let blobs_dir = store_dir.join("blobs");
+
+    let valid_spec = spec_digest_for(42);
+    let wrong_spec = spec_digest_for(43);
+    let valid_npkg = npkg_bytes_for(42);
+    let valid_npkg_path = work_dir.join("valid.npkg");
+    let garbage_npkg_path = work_dir.join("garbage.npkg");
+    fs::write(&valid_npkg_path, &valid_npkg).expect("write valid.npkg");
+    fs::write(&garbage_npkg_path, b"NOT_AN_NPKG_V3").expect("write garbage.npkg");
+
+    // 1. Corrupt .npkg file MUST fail closed and write ZERO blobs to disk CAS (P3-1)!
+    let out_garbage = std::process::Command::new(bin)
+        .args([
+            "world-pareto",
+            "--store-dir",
+            store_dir.to_str().expect("utf8"),
+            "--spec-id",
+            &valid_spec.to_hex(),
+            "--npkg-file",
+            garbage_npkg_path.to_str().expect("utf8"),
+            "--step-bound",
+            "100",
+        ])
+        .output()
+        .expect("run world-pareto garbage");
+    assert!(!out_garbage.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_garbage.stderr).contains(E_MERKLE_WORLD_INVALID_NPKG),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_garbage.stderr)
+    );
+    assert_eq!(
+        count_blob_files(&blobs_dir),
+        0,
+        "garbage must write 0 blobs"
+    );
+
+    // 2. Wrong --spec-id MUST fail closed and write ZERO blobs to disk CAS (P3-1)!
+    let out_wrong_spec = std::process::Command::new(bin)
+        .args([
+            "world-pareto",
+            "--store-dir",
+            store_dir.to_str().expect("utf8"),
+            "--spec-id",
+            &wrong_spec.to_hex(),
+            "--npkg-file",
+            valid_npkg_path.to_str().expect("utf8"),
+            "--step-bound",
+            "100",
+        ])
+        .output()
+        .expect("run world-pareto wrong spec");
+    assert!(!out_wrong_spec.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_wrong_spec.stderr)
+            .contains(E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_wrong_spec.stderr)
+    );
+    assert_eq!(
+        count_blob_files(&blobs_dir),
+        0,
+        "wrong spec-id must write 0 blobs"
+    );
+
+    // 3. Mismatched optional --code-bytes cross-check MUST fail closed and write ZERO blobs!
+    let out_bad_code = std::process::Command::new(bin)
+        .args([
+            "world-pareto",
+            "--store-dir",
+            store_dir.to_str().expect("utf8"),
+            "--spec-id",
+            &valid_spec.to_hex(),
+            "--npkg-file",
+            valid_npkg_path.to_str().expect("utf8"),
+            "--step-bound",
+            "100",
+            "--code-bytes",
+            "99999",
+        ])
+        .output()
+        .expect("run world-pareto bad code-bytes");
+    assert!(!out_bad_code.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_bad_code.stderr)
+            .contains(E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_bad_code.stderr)
+    );
+    assert_eq!(
+        count_blob_files(&blobs_dir),
+        0,
+        "mismatched --code-bytes must write 0 blobs"
+    );
+
+    // 4. Valid invocation without --isa/--code-bytes/--stack-bytes derives all three from .npkg v3!
+    let out_ok = std::process::Command::new(bin)
+        .args([
+            "world-pareto",
+            "--store-dir",
+            store_dir.to_str().expect("utf8"),
+            "--spec-id",
+            &valid_spec.to_hex(),
+            "--npkg-file",
+            valid_npkg_path.to_str().expect("utf8"),
+            "--step-bound",
+            "100",
+        ])
+        .output()
+        .expect("run world-pareto valid");
+    assert!(
+        out_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&out_ok.stdout).expect("parse world-pareto json");
+    let (host_isa, _) = host_isa_profile();
+    assert_eq!(parsed["isa_tag"], host_isa.as_str());
+    assert_eq!(parsed["code_bytes"], 4);
+    assert_eq!(parsed["stack_bytes"], 0);
+    assert_eq!(parsed["admission_tier"], "structural_unadmitted");
+    assert!(count_blob_files(&blobs_dir) >= 4);
+
+    let _ = fs::remove_dir_all(&work_dir);
 }

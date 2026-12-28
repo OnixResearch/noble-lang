@@ -3490,18 +3490,14 @@ fn cmd_world_pareto(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    let isa_tag = req_flag(args, "--isa")?;
-    let (npkg_blob_blake3, npkg_bytes) = match opt_flag(args, "--npkg-file") {
+    let (npkg_blob_blake3, npkg_bytes, npkg_from_file) = match opt_flag(args, "--npkg-file") {
         Some(path_str) => {
             let bytes = read_bounded_regular_file(
                 Path::new(&path_str),
                 noble_iroh_store::core::MAX_BUNDLE_BYTES as u64,
             )?;
             let digest = Blake3Hex32::of_bytes(&bytes);
-            store
-                .put_blob_verified(&digest, &bytes)
-                .map_err(|e| e.to_string())?;
-            (digest, bytes)
+            (digest, bytes, true)
         }
         None => {
             let digest = Blake3Hex32::parse_hex(&req_flag(args, "--npkg-blake3")?)
@@ -3515,7 +3511,7 @@ fn cmd_world_pareto(args: &[String]) -> Result<(), String> {
                         digest.to_hex()
                     )
                 })?;
-            (digest, bytes)
+            (digest, bytes, false)
         }
     };
     let parsed_npkg = verify_npkg_v3_structural_bytes(&npkg_bytes)
@@ -3529,9 +3525,6 @@ fn cmd_world_pareto(args: &[String]) -> Result<(), String> {
         ));
     }
     let embedded_proof_digest = Blake3Hex32::from_bytes(*parsed_npkg.proof_table_blake3());
-    store
-        .put_blob_verified(&embedded_proof_digest, parsed_npkg.proof_table_slice())
-        .map_err(|e| e.to_string())?;
     if let Some(path_str) = opt_flag(args, "--proof-file") {
         let bytes = read_bounded_regular_file(
             Path::new(&path_str),
@@ -3558,12 +3551,30 @@ fn cmd_world_pareto(args: &[String]) -> Result<(), String> {
     let step_bound: u64 = req_flag(args, "--step-bound")?
         .parse()
         .map_err(|e| format!("invalid --step-bound: {e}"))?;
-    let stack_bytes: u64 = req_flag(args, "--stack-bytes")?
-        .parse()
-        .map_err(|e| format!("invalid --stack-bytes: {e}"))?;
-    let code_bytes: u64 = req_flag(args, "--code-bytes")?
-        .parse()
-        .map_err(|e| format!("invalid --code-bytes: {e}"))?;
+    let expected_isa_opt = match (opt_flag(args, "--isa"), opt_flag(args, "--isa-tag")) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(format!(
+                "E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH: conflicting --isa `{a}` and --isa-tag `{b}`"
+            ));
+        }
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let expected_stack_opt: Option<u64> = match opt_flag(args, "--stack-bytes") {
+        Some(raw) => Some(
+            raw.parse()
+                .map_err(|e| format!("invalid --stack-bytes: {e}"))?,
+        ),
+        None => None,
+    };
+    let expected_code_opt: Option<u64> = match opt_flag(args, "--code-bytes") {
+        Some(raw) => Some(
+            raw.parse()
+                .map_err(|e| format!("invalid --code-bytes: {e}"))?,
+        ),
+        None => None,
+    };
     let ct_level: u8 = opt_flag(args, "--ct-level")
         .unwrap_or_else(|| "0".to_string())
         .parse()
@@ -3579,16 +3590,49 @@ fn cmd_world_pareto(args: &[String]) -> Result<(), String> {
         &cas_node,
         &npkg_bytes,
         ParetoCandidateMetrics {
-            isa_tag,
             step_bound,
-            stack_bytes,
-            code_bytes,
             ct_level,
             dep_cut_mask,
         },
     )
     .map_err(|e| e.to_string())?;
+    if let Some(expected_isa) = expected_isa_opt {
+        if expected_isa != cand.isa_tag() {
+            return Err(format!(
+                "E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH: --isa/--isa-tag `{expected_isa}` disagrees with .npkg v3 container ISA `{}`",
+                cand.isa_tag()
+            ));
+        }
+    }
+    if let Some(expected_stack) = expected_stack_opt {
+        if expected_stack != cand.stack_bytes() {
+            return Err(format!(
+                "E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH: --stack-bytes ({expected_stack}) disagrees with .npkg v3 container stack_bound_bytes ({})",
+                cand.stack_bytes()
+            ));
+        }
+    }
+    if let Some(expected_code) = expected_code_opt {
+        if expected_code != cand.code_bytes() {
+            return Err(format!(
+                "E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH: --code-bytes ({expected_code}) disagrees with .npkg v3 container exec_text_len ({})",
+                cand.code_bytes()
+            ));
+        }
+    }
 
+    if npkg_from_file {
+        store
+            .put_blob_verified(&npkg_blob_blake3, &npkg_bytes)
+            .map_err(|e| e.to_string())?;
+    }
+    store
+        .put_blob_verified(&embedded_proof_digest, parsed_npkg.proof_table_slice())
+        .map_err(|e| e.to_string())?;
+
+    let derived_isa_tag = cand.isa_tag().to_string();
+    let derived_code_bytes = cand.code_bytes();
+    let derived_stack_bytes = cand.stack_bytes();
     let cur_pareto = current_snap
         .as_ref()
         .and_then(|s| s.pareto_egraph_root().cloned());
@@ -3630,6 +3674,9 @@ fn cmd_world_pareto(args: &[String]) -> Result<(), String> {
         "status": "pareto_candidate_processed",
         "world_root_blake3": next_snap.world_root_blake3().to_hex(),
         "generation": next_snap.generation(),
+        "isa_tag": derived_isa_tag,
+        "code_bytes": derived_code_bytes,
+        "stack_bytes": derived_stack_bytes,
         "npkg_blob_blake3": npkg_blob_blake3.to_hex(),
         "proof_blob_blake3": embedded_proof_digest.to_hex(),
         "admission_tier": p_receipt.admission_tier().as_str(),

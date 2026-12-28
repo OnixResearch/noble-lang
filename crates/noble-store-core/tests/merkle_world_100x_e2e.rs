@@ -11,16 +11,17 @@ use noble_store_core::merkle_world::{
     diff_hamt_roots, encode_nmd1_node, hamt_collect_reachable, hamt_get, hamt_insert, hamt_remove,
     index_flat_dag_subgraphs, insert_pareto_candidate, insert_pareto_candidate_unadmitted,
     load_world_root, lookup_equiv_edge, lookup_subgraph_proof, pareto_dominates,
-    pareto_frontier_key, reconcile_world_from_peer, record_equiv_edge, resolve_pareto_optimal,
-    world_collect_reachable, world_node_identity, AdmittedParetoCandidate, MerkleHamtIndex,
-    ParetoAdmissionTier, ParetoCandidate, ParetoCandidateMetrics, ParetoFrontierTable,
-    WorldNodeKind, WorldRootCommitInput, E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
-    E_MERKLE_WORLD_BLOB_NOT_FOUND, E_MERKLE_WORLD_CORRUPT_PARETO, E_MERKLE_WORLD_EQUIV_CONFLICT,
-    E_MERKLE_WORLD_INVALID_BITMAP, E_MERKLE_WORLD_INVALID_CANDIDATE,
-    E_MERKLE_WORLD_INVALID_GENERATION, E_MERKLE_WORLD_INVALID_NPKG, E_MERKLE_WORLD_INVALID_PATH,
-    E_MERKLE_WORLD_KIND, E_MERKLE_WORLD_MAGIC, E_MERKLE_WORLD_MAX_DEPTH,
-    E_MERKLE_WORLD_MVCC_DIVERGED, E_MERKLE_WORLD_MVCC_DOWNGRADE, E_MERKLE_WORLD_TRAILING_BYTES,
-    E_MERKLE_WORLD_TRUNCATED, E_MERKLE_WORLD_UNADMITTED_CANDIDATE, MAX_HAMT_DEPTH, NMD1_MAGIC,
+    pareto_frontier_key, reconcile_world_from_peer, reconcile_world_from_peer_admitting,
+    record_equiv_edge, resolve_pareto_optimal, world_collect_reachable, world_node_identity,
+    AdmittedParetoCandidate, MerkleHamtIndex, ParetoAdmissionTier, ParetoCandidate,
+    ParetoCandidateMetrics, ParetoFrontierTable, WorldNodeKind, WorldRootCommitInput,
+    E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH, E_MERKLE_WORLD_BLOB_NOT_FOUND,
+    E_MERKLE_WORLD_CORRUPT_PARETO, E_MERKLE_WORLD_EQUIV_CONFLICT, E_MERKLE_WORLD_INVALID_BITMAP,
+    E_MERKLE_WORLD_INVALID_CANDIDATE, E_MERKLE_WORLD_INVALID_GENERATION,
+    E_MERKLE_WORLD_INVALID_NPKG, E_MERKLE_WORLD_INVALID_PATH, E_MERKLE_WORLD_KIND,
+    E_MERKLE_WORLD_MAGIC, E_MERKLE_WORLD_MAX_DEPTH, E_MERKLE_WORLD_MVCC_DIVERGED,
+    E_MERKLE_WORLD_MVCC_DOWNGRADE, E_MERKLE_WORLD_TRAILING_BYTES, E_MERKLE_WORLD_TRUNCATED,
+    E_MERKLE_WORLD_UNADMITTED_CANDIDATE, MAX_HAMT_DEPTH, MAX_PARETO_FRONTIER_ENTRIES, NMD1_MAGIC,
     NPKG_V3_MAGIC,
 };
 use noble_store_core::storage_port::{
@@ -411,18 +412,41 @@ fn mock_elf64_for_code(e_machine: u16, code: &[u8]) -> Vec<u8> {
     buf
 }
 
-fn build_real_npkg_v3_bytes(spec_id: &Blake3Hex32, tag: &str) -> Vec<u8> {
+fn e_machine_for_isa(isa_profile: NpkgCoreIsaProfile) -> u16 {
+    match isa_profile {
+        NpkgCoreIsaProfile::Aarch64Neon => 183u16,
+        NpkgCoreIsaProfile::X86_64Baseline
+        | NpkgCoreIsaProfile::X86_64Avx2
+        | NpkgCoreIsaProfile::X86_64Avx512Vl
+        | NpkgCoreIsaProfile::Wasm32
+        | NpkgCoreIsaProfile::Riscv64 => 62u16,
+    }
+}
+
+fn build_real_npkg_v3_with_params(
+    spec_id: &Blake3Hex32,
+    tag: &str,
+    isa_profile: NpkgCoreIsaProfile,
+    code_len: usize,
+    stack_bound_bytes: u32,
+) -> Vec<u8> {
     let fix = pareto_fixture();
-    let (isa_profile, e_machine) = host_isa_profile();
-    let tag_hash = blake3::hash(tag.as_bytes());
-    let code = &tag_hash.as_bytes()[..4];
-    let nld1 = encode_code_bound_nld1(fix, code);
-    let elf_payload = mock_elf64_for_code(e_machine, code);
+    let e_machine = e_machine_for_isa(isa_profile);
+    let mut code = Vec::with_capacity(code_len);
+    let mut block_idx = 0u32;
+    while code.len() < code_len {
+        let h = blake3::hash(format!("{tag}:{block_idx}").as_bytes());
+        let rem = code_len - code.len();
+        code.extend_from_slice(&h.as_bytes()[..rem.min(32)]);
+        block_idx += 1;
+    }
+    let nld1 = encode_code_bound_nld1(fix, &code);
+    let elf_payload = mock_elf64_for_code(e_machine, &code);
     let sym = NpkgV3BuildSymbol {
         name: PARETO_SYMBOL_NAME,
         exec_offset: 0,
         size_bytes: code.len() as u32,
-        stack_bound_bytes: 0,
+        stack_bound_bytes,
         isa_profile,
         spec_id: *spec_id.as_bytes(),
         target_root: PARETO_TARGET_ROOT,
@@ -435,7 +459,7 @@ fn build_real_npkg_v3_bytes(spec_id: &Blake3Hex32, tag: &str) -> Vec<u8> {
         contract_id: *blake3::hash(format!("contract:{tag}").as_bytes()).as_bytes(),
         abi_id: *blake3::hash(format!("abi:{tag}").as_bytes()).as_bytes(),
         metadata_bytes: tag.as_bytes(),
-        exec_text_bytes: code,
+        exec_text_bytes: &code,
         payload_bytes: &elf_payload,
         witness_bytes: &[],
         approval_bytes: &[],
@@ -444,12 +468,22 @@ fn build_real_npkg_v3_bytes(spec_id: &Blake3Hex32, tag: &str) -> Vec<u8> {
     .expect("build real .npkg v3 container")
 }
 
-fn admit_real_npkg_v3<'a>(
-    npkg_bytes: &'a [u8],
-) -> noble_verify_core::npkg_v3_core::NpkgV3Admitted<'a> {
-    let fix = pareto_fixture();
+fn build_real_npkg_v3_bytes(spec_id: &Blake3Hex32, tag: &str) -> Vec<u8> {
     let (isa_profile, _) = host_isa_profile();
-    let view = verify_npkg_v3_structural_bytes(npkg_bytes).expect("structural parse");
+    build_real_npkg_v3_with_params(spec_id, tag, isa_profile, 4, 0)
+}
+
+fn try_admit_real_npkg_v3<'a>(
+    npkg_bytes: &'a [u8],
+) -> Result<noble_verify_core::npkg_v3_core::NpkgV3Admitted<'a>, StoreError> {
+    let fix = pareto_fixture();
+    let view = verify_npkg_v3_structural_bytes(npkg_bytes)
+        .map_err(|e| StoreError::Storage(format!("structural parse: {e}")))?;
+    let isa_profile = view
+        .proof_entries()
+        .first()
+        .ok_or_else(|| StoreError::Storage("zero proof entries".to_string()))?
+        .isa_profile();
     let auth = NpkgV3Auth::ProofReplayWithOptionalPins {
         expected_spec_id: Some(*view.spec_id()),
         expected_exec_text_blake3: Some(*view.exec_text_blake3()),
@@ -477,7 +511,14 @@ fn admit_real_npkg_v3<'a>(
         symbol_bindings: &symbol_bindings,
         limits: fix.limits,
     };
-    verify_npkg_v3_and_admit(npkg_bytes, &auth, &policy).expect("verify_npkg_v3_and_admit")
+    verify_npkg_v3_and_admit(npkg_bytes, &auth, &policy)
+        .map_err(|e| StoreError::Storage(format!("verify_npkg_v3_and_admit failed: {e}")))
+}
+
+fn admit_real_npkg_v3<'a>(
+    npkg_bytes: &'a [u8],
+) -> noble_verify_core::npkg_v3_core::NpkgV3Admitted<'a> {
+    try_admit_real_npkg_v3(npkg_bytes).expect("verify_npkg_v3_and_admit")
 }
 
 fn digest_of_label(label: &str) -> Blake3Hex32 {
@@ -496,12 +537,16 @@ fn store_proof_blob<S: SlotStoragePort>(storage: &mut S, tag: &str) -> Blake3Hex
     store_blob(storage, format!("lean-proof-payload:{tag}").as_bytes())
 }
 
-fn store_real_npkg_and_proof<S: SlotStoragePort>(
+fn store_real_npkg_and_proof_with_params<S: SlotStoragePort>(
     storage: &mut S,
     spec_id: &Blake3Hex32,
     tag: &str,
+    isa_profile: NpkgCoreIsaProfile,
+    code_len: usize,
+    stack_bound_bytes: u32,
 ) -> (Vec<u8>, Blake3Hex32, Blake3Hex32) {
-    let npkg_bytes = build_real_npkg_v3_bytes(spec_id, tag);
+    let npkg_bytes =
+        build_real_npkg_v3_with_params(spec_id, tag, isa_profile, code_len, stack_bound_bytes);
     let view = verify_npkg_v3_structural_bytes(&npkg_bytes).expect("parse real npkg v3");
     let npkg_digest = store_blob(storage, &npkg_bytes);
     let proof_digest = store_blob(storage, view.proof_table_slice());
@@ -513,28 +558,40 @@ fn store_real_npkg_and_proof<S: SlotStoragePort>(
     (npkg_bytes, npkg_digest, proof_digest)
 }
 
+fn store_real_npkg_and_proof<S: SlotStoragePort>(
+    storage: &mut S,
+    spec_id: &Blake3Hex32,
+    tag: &str,
+) -> (Vec<u8>, Blake3Hex32, Blake3Hex32) {
+    let (isa_profile, _) = host_isa_profile();
+    store_real_npkg_and_proof_with_params(storage, spec_id, tag, isa_profile, 4, 0)
+}
+
 fn make_cand_in_storage<S: SlotStoragePort>(
     storage: &mut S,
     spec_id: &Blake3Hex32,
-    isa: &str,
+    isa_profile: NpkgCoreIsaProfile,
     npkg_tag: &str,
     step_bound: u64,
-    stack_bytes: u64,
-    code_bytes: u64,
+    stack_bytes: u32,
+    code_bytes: usize,
     ct_level: u8,
     dep_cut_mask: u64,
 ) -> AdmittedParetoCandidate {
-    let (npkg_bytes, _npkg_digest, _proof_digest) =
-        store_real_npkg_and_proof(storage, spec_id, npkg_tag);
+    let (npkg_bytes, _npkg_digest, _proof_digest) = store_real_npkg_and_proof_with_params(
+        storage,
+        spec_id,
+        npkg_tag,
+        isa_profile,
+        code_bytes,
+        stack_bytes,
+    );
     let admitted = admit_real_npkg_v3(&npkg_bytes);
     AdmittedParetoCandidate::from_npkg_v3_admitted(
         &admitted,
         &npkg_bytes,
         ParetoCandidateMetrics {
-            isa_tag: isa.to_string(),
             step_bound,
-            stack_bytes,
-            code_bytes,
             ct_level,
             dep_cut_mask,
         },
@@ -866,36 +923,19 @@ fn tier2_nfd1_subgraph_memoization_reuses_shared_subgraphs_across_modules() {
 fn tier2_pareto_frontier_dominance_pruning_resolution_and_order_independence() {
     let mut storage = InMemorySlotStorage::new();
     let spec = digest_of_label("spec:blake3_compress");
-    let isa = "x86_64_avx512";
+    let isa_profile = NpkgCoreIsaProfile::X86_64Avx512Vl;
+    let isa = isa_profile.as_str();
 
-    // Invalid candidate validation checks (fail-closed).
-    let sample_npkg = build_real_npkg_v3_bytes(&spec, "npkg-validation-sample");
+    // Invalid candidate validation checks (fail-closed): ISA/code/stack are derived strictly
+    // from the .npkg v3 container; zero step_bound and invalid lookup ISA fail closed.
+    let sample_npkg =
+        build_real_npkg_v3_with_params(&spec, "npkg-validation-sample", isa_profile, 16, 64);
     let sample_admitted = admit_real_npkg_v3(&sample_npkg);
-    let bad_isa = AdmittedParetoCandidate::from_npkg_v3_admitted(
-        &sample_admitted,
-        &sample_npkg,
-        ParetoCandidateMetrics {
-            isa_tag: "bad isa!".to_string(),
-            step_bound: 100,
-            stack_bytes: 0,
-            code_bytes: 64,
-            ct_level: 1,
-            dep_cut_mask: 0,
-        },
-    )
-    .expect_err("invalid isa must fail");
-    assert!(bad_isa
-        .to_string()
-        .contains(E_MERKLE_WORLD_INVALID_CANDIDATE));
-
     let bad_steps = AdmittedParetoCandidate::from_npkg_v3_admitted(
         &sample_admitted,
         &sample_npkg,
         ParetoCandidateMetrics {
-            isa_tag: isa.to_string(),
             step_bound: 0,
-            stack_bytes: 0,
-            code_bytes: 64,
             ct_level: 1,
             dep_cut_mask: 0,
         },
@@ -905,62 +945,72 @@ fn tier2_pareto_frontier_dominance_pruning_resolution_and_order_independence() {
         .to_string()
         .contains(E_MERKLE_WORLD_INVALID_CANDIDATE));
 
-    // Non-dominated tradeoff candidates (backed by real .npkg v3 + proof blobs):
+    let bad_lookup_isa = resolve_pareto_optimal(&storage, None, &spec, "bad isa!", 1024, 0)
+        .expect_err("invalid lookup isa must fail");
+    assert!(bad_lookup_isa
+        .to_string()
+        .contains(E_MERKLE_WORLD_INVALID_CANDIDATE));
+
+    // Non-dominated tradeoff candidates (backed by real .npkg v3 + proof blobs with
+    // container-derived isa_tag, code_bytes, and stack_bytes):
     let fast_heavy_stack = make_cand_in_storage(
         &mut storage,
         &spec,
-        isa,
+        isa_profile,
         "npkg-fast-heavy",
         120,
         256,
-        512,
+        32,
         1,
         0b0011,
     );
     let compact_low_stack = make_cand_in_storage(
         &mut storage,
         &spec,
-        isa,
+        isa_profile,
         "npkg-compact",
         210,
         64,
-        192,
+        12,
         1,
         0b0011,
     );
     let ct_hardened = make_cand_in_storage(
         &mut storage,
         &spec,
-        isa,
+        isa_profile,
         "npkg-ct2",
         240,
         64,
-        256,
+        16,
         2,
         0b0101,
     );
     let dominated = make_cand_in_storage(
         &mut storage,
         &spec,
-        isa,
+        isa_profile,
         "npkg-dominated",
         300,
         128,
-        300,
+        20,
         1,
         0b0011,
     );
     let superopt_winner = make_cand_in_storage(
         &mut storage,
         &spec,
-        isa,
+        isa_profile,
         "npkg-superopt",
         100,
         64,
-        192,
+        12,
         1,
         0b0011,
     );
+    assert_eq!(fast_heavy_stack.isa_tag(), isa);
+    assert_eq!(fast_heavy_stack.code_bytes(), 32);
+    assert_eq!(fast_heavy_stack.stack_bytes(), 256);
 
     assert!(pareto_dominates(
         compact_low_stack.candidate(),
@@ -1051,8 +1101,22 @@ fn tier2_pareto_frontier_dominance_pruning_resolution_and_order_independence() {
     // Order independence: inserting {ct_hardened, superopt_winner} in reverse order yields the
     // exact same frontier blob & HAMT root.
     let mut storage_rev = InMemorySlotStorage::new();
-    let _ = store_real_npkg_and_proof(&mut storage_rev, &spec, "npkg-superopt");
-    let _ = store_real_npkg_and_proof(&mut storage_rev, &spec, "npkg-ct2");
+    let _ = store_real_npkg_and_proof_with_params(
+        &mut storage_rev,
+        &spec,
+        "npkg-superopt",
+        isa_profile,
+        12,
+        64,
+    );
+    let _ = store_real_npkg_and_proof_with_params(
+        &mut storage_rev,
+        &spec,
+        "npkg-ct2",
+        isa_profile,
+        16,
+        64,
+    );
     let r_a =
         insert_pareto_candidate(&mut storage_rev, None, superopt_winner.clone()).expect("rev 1");
     let r_b = insert_pareto_candidate(
@@ -1163,17 +1227,18 @@ fn tier3_merkle_subtree_reconciliation_skips_unchanged_subtrees_and_rejects_tamp
     let mut local = InMemorySlotStorage::new();
 
     // Populate 200 distinct Pareto frontiers on Remote (Gen-1).
+    let isa_profile = NpkgCoreIsaProfile::X86_64Avx2;
     let mut pareto = ParetoFrontierTable::empty();
     for i in 0u32..200u32 {
         let spec = digest_of_label(&format!("fleet-spec-{i}"));
         let cand = make_cand_in_storage(
             &mut remote,
             &spec,
-            "x86_64_avx2",
+            isa_profile,
             &format!("npkg-{i}-v1"),
             500 + u64::from(i),
             64,
-            256,
+            8,
             1,
             0x01,
         );
@@ -1187,9 +1252,24 @@ fn tier3_merkle_subtree_reconciliation_skips_unchanged_subtrees_and_rejects_tamp
     )
     .expect("commit remote gen1");
 
-    // Initial full sync into empty Local.
-    let sync1 = reconcile_world_from_peer(&mut local, None, &remote, gen1.world_root_blake3())
-        .expect("initial sync");
+    // Zero-verifier reconcile MUST refuse remote ProofAdmitted candidates fail-closed (P0-1)!
+    let refuse_unadmitted =
+        reconcile_world_from_peer(&mut local, None, &remote, gen1.world_root_blake3())
+            .expect_err("zero-verifier reconcile must refuse remote ProofAdmitted");
+    assert!(refuse_unadmitted
+        .to_string()
+        .contains(E_MERKLE_WORLD_UNADMITTED_CANDIDATE));
+    assert_eq!(local.blob_count(), 0);
+
+    // Initial full sync into empty Local with live consumer-owned NpkgV3Admitted re-admission.
+    let sync1 = reconcile_world_from_peer_admitting(
+        &mut local,
+        None,
+        &remote,
+        gen1.world_root_blake3(),
+        try_admit_real_npkg_v3,
+    )
+    .expect("initial admitting sync");
     assert_eq!(sync1.new_world_root(), gen1.world_root_blake3());
     assert_eq!(sync1.new_world_snapshot(), &gen1);
     assert_eq!(sync1.new_generation(), 1);
@@ -1211,11 +1291,11 @@ fn tier3_merkle_subtree_reconciliation_skips_unchanged_subtrees_and_rejects_tamp
     let hot_cand_v2 = make_cand_in_storage(
         &mut remote,
         &hot_spec,
-        "x86_64_avx2",
+        isa_profile,
         "npkg-42-v2",
         180,
         32,
-        192,
+        4,
         1,
         0x01,
     );
@@ -1262,13 +1342,14 @@ fn tier3_merkle_subtree_reconciliation_skips_unchanged_subtrees_and_rejects_tamp
     );
 
     // Incremental reconcile transfers ONLY the tiny delta + its transitive .npkg/proof payloads!
-    let sync2 = reconcile_world_from_peer(
+    let sync2 = reconcile_world_from_peer_admitting(
         &mut local,
         Some(gen1.world_root_blake3()),
         &remote,
         gen2.world_root_blake3(),
+        try_admit_real_npkg_v3,
     )
-    .expect("incremental sync");
+    .expect("incremental admitting sync");
     assert_eq!(sync2.new_world_root(), gen2.world_root_blake3());
     assert_eq!(sync2.new_world_snapshot(), &gen2);
     assert_eq!(sync2.new_generation(), 2);
@@ -1298,7 +1379,7 @@ fn tier3_merkle_subtree_reconciliation_skips_unchanged_subtrees_and_rejects_tamp
         &local,
         local_gen2.pareto_egraph_root(),
         &hot_spec,
-        "x86_64_avx2",
+        isa_profile.as_str(),
         64,
         1,
     )
@@ -1312,11 +1393,12 @@ fn tier3_merkle_subtree_reconciliation_skips_unchanged_subtrees_and_rejects_tamp
         inner: remote,
         tamper_digest: equiv.edge_blob_blake3().clone(),
     };
-    let tamper_err = reconcile_world_from_peer(
+    let tamper_err = reconcile_world_from_peer_admitting(
         &mut fresh_local,
         None,
         &tampered_peer,
         gen2.world_root_blake3(),
+        try_admit_real_npkg_v3,
     )
     .expect_err("tampered peer blob must fail closed");
     assert!(
@@ -1382,14 +1464,15 @@ mod sharded_disk_e2e {
         assert_eq!(root_ref.read_current().expect("empty ref"), None);
 
         let spec1 = digest_of_label("disk-spec-1");
+        let (host_isa, _) = host_isa_profile();
         let c1 = make_cand_in_storage(
             &mut sharded,
             &spec1,
-            "x86_64_baseline",
+            host_isa,
             "disk-npkg-1",
             400,
             64,
-            128,
+            16,
             1,
             0x01,
         );
@@ -1423,11 +1506,11 @@ mod sharded_disk_e2e {
         let c2 = make_cand_in_storage(
             &mut sharded,
             &spec1,
-            "x86_64_baseline",
+            host_isa,
             "disk-npkg-2",
             200,
             32,
-            96,
+            12,
             1,
             0x01,
         );
@@ -1496,7 +1579,7 @@ mod sharded_disk_e2e {
             &sharded,
             reloaded.pareto_egraph_root(),
             &spec1,
-            "x86_64_baseline",
+            host_isa.as_str(),
             64,
             1,
         )
@@ -1555,11 +1638,11 @@ mod sharded_disk_e2e {
         let cand = make_cand_in_storage(
             &mut sharded,
             &spec_a,
-            "x86_64_avx2",
+            NpkgCoreIsaProfile::X86_64Avx2,
             "gc-npkg-a",
             150,
             32,
-            128,
+            16,
             2,
             0x01,
         );
@@ -1936,17 +2019,8 @@ impl SlotStoragePort for OmittingPeerStorage {
 fn p0_2_p0_3_missing_leaf_or_transitive_payload_fails_closed() {
     let mut remote = InMemorySlotStorage::new();
     let spec = digest_of_label("omit-spec");
-    let cand = make_cand_in_storage(
-        &mut remote,
-        &spec,
-        "x86_64_baseline",
-        "omit-npkg",
-        100,
-        32,
-        64,
-        1,
-        0,
-    );
+    let (host_isa, _) = host_isa_profile();
+    let cand = make_cand_in_storage(&mut remote, &spec, host_isa, "omit-npkg", 100, 32, 8, 1, 0);
     let p_rec = insert_pareto_candidate(&mut remote, None, cand.clone()).expect("insert cand");
     let gen1 = commit_world_root(
         &mut remote,
@@ -2033,7 +2107,8 @@ fn p1_6_hamt_depth_16_update_succeeds_and_collision_fails_closed() {
 fn p1_7_corrupt_pareto_frontiers_rejected_and_tiebreak_is_total() {
     let mut storage = InMemorySlotStorage::new();
     let spec = digest_of_label("pareto-corrupt-spec");
-    let isa = "x86_64_baseline";
+    let (host_isa, _) = host_isa_profile();
+    let isa = host_isa.as_str();
     let key = pareto_frontier_key(&spec, isa);
 
     let encode_raw_frontier =
@@ -2127,10 +2202,7 @@ fn p1_7_corrupt_pareto_frontiers_rejected_and_tiebreak_is_total() {
         &adm_hi,
         &hi_bytes,
         ParetoCandidateMetrics {
-            isa_tag: isa.to_string(),
             step_bound: 100,
-            stack_bytes: 32,
-            code_bytes: 64,
             ct_level: 1,
             dep_cut_mask: 0,
         },
@@ -2140,10 +2212,7 @@ fn p1_7_corrupt_pareto_frontiers_rejected_and_tiebreak_is_total() {
         &adm_lo,
         &lo_bytes,
         ParetoCandidateMetrics {
-            isa_tag: isa.to_string(),
             step_bound: 100,
-            stack_bytes: 32,
-            code_bytes: 64,
             ct_level: 1,
             dep_cut_mask: 0,
         },
@@ -2172,14 +2241,13 @@ fn p1_8_pareto_npkg_magic_ct_bounds_and_equiv_anti_poisoning() {
     let missing_blob = digest_of_label("p18-never-stored");
 
     // 1. Out-of-range ct_level > 2 rejected.
+    let (host_isa, _) = host_isa_profile();
+    let host_isa_str = host_isa.as_str();
     let err_ct = AdmittedParetoCandidate::from_npkg_v3_admitted(
         &good_admitted,
         &good_npkg_bytes,
         ParetoCandidateMetrics {
-            isa_tag: "x86_64_baseline".to_string(),
             step_bound: 10,
-            stack_bytes: 0,
-            code_bytes: 16,
             ct_level: 3,
             dep_cut_mask: 0,
         },
@@ -2194,10 +2262,7 @@ fn p1_8_pareto_npkg_magic_ct_bounds_and_equiv_anti_poisoning() {
         &good_admitted,
         &other_npkg_bytes,
         ParetoCandidateMetrics {
-            isa_tag: "x86_64_baseline".to_string(),
             step_bound: 10,
-            stack_bytes: 0,
-            code_bytes: 16,
             ct_level: 1,
             dep_cut_mask: 0,
         },
@@ -2212,10 +2277,7 @@ fn p1_8_pareto_npkg_magic_ct_bounds_and_equiv_anti_poisoning() {
         &good_admitted,
         &good_npkg_bytes,
         ParetoCandidateMetrics {
-            isa_tag: "x86_64_baseline".to_string(),
             step_bound: 10,
-            stack_bytes: 0,
-            code_bytes: 16,
             ct_level: 1,
             dep_cut_mask: 0,
         },
@@ -2243,14 +2305,14 @@ fn p1_8_pareto_npkg_magic_ct_bounds_and_equiv_anti_poisoning() {
     let bad_npkg_hash = store_blob(&mut storage, &magic_garbage);
     let mut bad_frontier_payload = Vec::new();
     bad_frontier_payload.extend_from_slice(spec_a.as_bytes());
-    bad_frontier_payload.extend_from_slice(&(15u32).to_le_bytes());
-    bad_frontier_payload.extend_from_slice(b"x86_64_baseline");
+    bad_frontier_payload.extend_from_slice(&(host_isa_str.len() as u32).to_le_bytes());
+    bad_frontier_payload.extend_from_slice(host_isa_str.as_bytes());
     bad_frontier_payload.extend_from_slice(&1u32.to_le_bytes());
     bad_frontier_payload.extend_from_slice(bad_npkg_hash.as_bytes());
     bad_frontier_payload.extend_from_slice(good_proof.as_bytes());
     bad_frontier_payload.extend_from_slice(&10u64.to_le_bytes());
     bad_frontier_payload.extend_from_slice(&0u64.to_le_bytes());
-    bad_frontier_payload.extend_from_slice(&16u64.to_le_bytes());
+    bad_frontier_payload.extend_from_slice(&4u64.to_le_bytes());
     bad_frontier_payload.push(1u8);
     bad_frontier_payload.extend_from_slice(&0u64.to_le_bytes());
     bad_frontier_payload.push(1u8);
@@ -2260,7 +2322,7 @@ fn p1_8_pareto_npkg_magic_ct_bounds_and_equiv_anti_poisoning() {
     let bad_pareto_root = hamt_insert(
         &mut storage,
         None,
-        &pareto_frontier_key(&spec_a, "x86_64_baseline"),
+        &pareto_frontier_key(&spec_a, host_isa_str),
         &bad_frontier_hash,
     )
     .expect("hamt insert");
@@ -2283,7 +2345,8 @@ fn p1_8_pareto_npkg_magic_ct_bounds_and_equiv_anti_poisoning() {
     //    - Rejected by insert_pareto_candidate_unadmitted if ProofAdmitted
     let mut s_tier = InMemorySlotStorage::new();
     let (unadm_bytes, _, _) = store_real_npkg_and_proof(&mut s_tier, &spec_a, "p18-unadm");
-    let (adm_bytes, _, _) = store_real_npkg_and_proof(&mut s_tier, &spec_a, "p18-adm");
+    let (adm_bytes, _, _) =
+        store_real_npkg_and_proof_with_params(&mut s_tier, &spec_a, "p18-adm", host_isa, 8, 64);
     let cas_node = StoreCasNode::from_npkg_v3_structural_unadmitted(&unadm_bytes, Vec::new(), &[])
         .expect("structural StoreCasNode");
     // Swapped bytes against StoreCasNode must fail closed.
@@ -2291,10 +2354,7 @@ fn p1_8_pareto_npkg_magic_ct_bounds_and_equiv_anti_poisoning() {
         &cas_node,
         &adm_bytes,
         ParetoCandidateMetrics {
-            isa_tag: "x86_64_baseline".to_string(),
             step_bound: 1,
-            stack_bytes: 0,
-            code_bytes: 1,
             ct_level: 2,
             dep_cut_mask: 0,
         },
@@ -2307,15 +2367,15 @@ fn p1_8_pareto_npkg_magic_ct_bounds_and_equiv_anti_poisoning() {
         &cas_node,
         &unadm_bytes,
         ParetoCandidateMetrics {
-            isa_tag: "x86_64_baseline".to_string(),
             step_bound: 1,
-            stack_bytes: 0,
-            code_bytes: 1,
             ct_level: 2,
             dep_cut_mask: 0,
         },
     )
     .expect("structural unadmitted candidate");
+    assert_eq!(unadm_cand.isa_tag(), host_isa_str);
+    assert_eq!(unadm_cand.code_bytes(), 4);
+    assert_eq!(unadm_cand.stack_bytes(), 0);
     assert_eq!(
         unadm_cand.admission_tier(),
         ParetoAdmissionTier::StructuralUnadmitted
@@ -2329,7 +2389,7 @@ fn p1_8_pareto_npkg_magic_ct_bounds_and_equiv_anti_poisoning() {
     assert!(!rec_unadm.is_proof_admitted());
     assert_eq!(
         tier_tbl
-            .resolve_optimal(&s_tier, &spec_a, "x86_64_baseline", u64::MAX, 0)
+            .resolve_optimal(&s_tier, &spec_a, host_isa_str, u64::MAX, 0)
             .expect("resolve with only unadmitted"),
         None,
         "resolve_pareto_optimal MUST NEVER return a StructuralUnadmitted candidate"
@@ -2340,15 +2400,15 @@ fn p1_8_pareto_npkg_magic_ct_bounds_and_equiv_anti_poisoning() {
         &real_adm,
         &adm_bytes,
         ParetoCandidateMetrics {
-            isa_tag: "x86_64_baseline".to_string(),
             step_bound: 500,
-            stack_bytes: 64,
-            code_bytes: 256,
             ct_level: 1,
             dep_cut_mask: 0,
         },
     )
     .expect("admitted candidate");
+    assert_eq!(adm_cand.isa_tag(), host_isa_str);
+    assert_eq!(adm_cand.code_bytes(), 8);
+    assert_eq!(adm_cand.stack_bytes(), 64);
     assert!(!pareto_dominates(&unadm_cand, adm_cand.candidate()));
 
     let rec_adm = tier_tbl
@@ -2357,7 +2417,7 @@ fn p1_8_pareto_npkg_magic_ct_bounds_and_equiv_anti_poisoning() {
     assert!(rec_adm.admitted_to_frontier());
     assert!(rec_adm.is_proof_admitted());
     let resolved_adm = tier_tbl
-        .resolve_optimal(&s_tier, &spec_a, "x86_64_baseline", 64, 1)
+        .resolve_optimal(&s_tier, &spec_a, host_isa_str, 64, 1)
         .expect("resolve")
         .expect("proof-admitted candidate must resolve");
     assert_eq!(&resolved_adm, adm_cand.candidate());
@@ -2447,4 +2507,371 @@ fn p2_a_hamt_leaf_path_prefix_mismatch_fails_closed() {
             .to_string()
             .contains(E_MERKLE_WORLD_INVALID_PATH)
     );
+}
+
+#[test]
+fn redteam_p0_1_wire_forgery_cross_spec_unbound_proof_and_attr_spoof_rejected() {
+    let (host_isa, _) = host_isa_profile();
+    let isa = host_isa.as_str();
+    let spec_a = digest_of_label("redteam-spec-a");
+    let spec_b = digest_of_label("redteam-spec-b");
+
+    let build_raw_frontier_world = |storage: &mut InMemorySlotStorage,
+                                    frontier_spec: &Blake3Hex32,
+                                    frontier_isa: &str,
+                                    npkg_digest: &Blake3Hex32,
+                                    proof_digest: &Blake3Hex32,
+                                    stack_bytes: u64,
+                                    code_bytes: u64,
+                                    tier: u8| {
+        let mut p = Vec::new();
+        p.extend_from_slice(frontier_spec.as_bytes());
+        p.extend_from_slice(&(frontier_isa.len() as u32).to_le_bytes());
+        p.extend_from_slice(frontier_isa.as_bytes());
+        p.extend_from_slice(&1u32.to_le_bytes());
+        p.extend_from_slice(npkg_digest.as_bytes());
+        p.extend_from_slice(proof_digest.as_bytes());
+        p.extend_from_slice(&100u64.to_le_bytes());
+        p.extend_from_slice(&stack_bytes.to_le_bytes());
+        p.extend_from_slice(&code_bytes.to_le_bytes());
+        p.push(1u8);
+        p.extend_from_slice(&0u64.to_le_bytes());
+        p.push(tier);
+        let wire = encode_nmd1_node(WorldNodeKind::CodeNpkgV3, &p).expect("encode frontier");
+        let frontier_blob = store_blob(storage, &wire);
+        let key = pareto_frontier_key(frontier_spec, frontier_isa);
+        let pareto_root = hamt_insert(storage, None, &key, &frontier_blob).expect("hamt insert");
+        commit_world_root(
+            storage,
+            WorldRootCommitInput::genesis(None, Some(pareto_root), None, None),
+        )
+        .expect("commit world")
+    };
+
+    // Attack 1: Byzantine peer forges tier_byte = 1 on an .npkg whose NLD1 proof is bound to
+    // DIFFERENT code bytes (passes structural parse, fails real Lean 4.35 code-binding!).
+    {
+        let fix = pareto_fixture();
+        let e_machine = e_machine_for_isa(host_isa);
+        let real_code = [0x90u8, 0x90, 0x90, 0xC3];
+        let wrong_code = [0xCCu8, 0xCC, 0xCC, 0xCC];
+        let bad_nld1 = encode_code_bound_nld1(fix, &wrong_code);
+        let elf_payload = mock_elf64_for_code(e_machine, &real_code);
+        let sym = NpkgV3BuildSymbol {
+            name: PARETO_SYMBOL_NAME,
+            exec_offset: 0,
+            size_bytes: real_code.len() as u32,
+            stack_bound_bytes: 0,
+            isa_profile: host_isa,
+            spec_id: *spec_a.as_bytes(),
+            target_root: PARETO_TARGET_ROOT,
+            nld1_bytes: &bad_nld1,
+        };
+        let forged_npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+            layout: NpkgFatLayoutMode::SingleIsa,
+            elf_kind: NpkgElfKind::Dyn,
+            spec_id: *spec_a.as_bytes(),
+            contract_id: *blake3::hash(b"forged-contract").as_bytes(),
+            abi_id: *blake3::hash(b"forged-abi").as_bytes(),
+            metadata_bytes: b"forged",
+            exec_text_bytes: &real_code,
+            payload_bytes: &elf_payload,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &[sym],
+        })
+        .expect("build forged structural npkg");
+        let parsed = verify_npkg_v3_structural_bytes(&forged_npkg).expect("structurally valid");
+        let mut remote = InMemorySlotStorage::new();
+        let npkg_digest = store_blob(&mut remote, &forged_npkg);
+        let proof_digest = store_blob(&mut remote, parsed.proof_table_slice());
+        let world = build_raw_frontier_world(
+            &mut remote,
+            &spec_a,
+            isa,
+            &npkg_digest,
+            &proof_digest,
+            0,
+            4,
+            1, // forged ProofAdmitted!
+        );
+
+        let mut local_a = InMemorySlotStorage::new();
+        let err_default =
+            reconcile_world_from_peer(&mut local_a, None, &remote, world.world_root_blake3())
+                .expect_err("zero-verifier reconcile must reject forged ProofAdmitted");
+        assert!(err_default
+            .to_string()
+            .contains(E_MERKLE_WORLD_UNADMITTED_CANDIDATE));
+        assert_eq!(local_a.blob_count(), 0);
+
+        let mut local_b = InMemorySlotStorage::new();
+        let err_admit = reconcile_world_from_peer_admitting(
+            &mut local_b,
+            None,
+            &remote,
+            world.world_root_blake3(),
+            try_admit_real_npkg_v3,
+        )
+        .expect_err("admitting reconcile must reject code-swapped forged ProofAdmitted");
+        assert!(
+            err_admit
+                .to_string()
+                .contains("E_NPKG_V3_CODE_BINDING_MISMATCH")
+                || err_admit
+                    .to_string()
+                    .contains("verify_npkg_v3_and_admit failed"),
+            "unexpected error: {err_admit}"
+        );
+        assert_eq!(local_b.blob_count(), 0);
+    }
+
+    // Attack 2: Cross-spec smuggling (frontier claims spec_a, .npkg v3 belongs to spec_b).
+    {
+        let mut remote = InMemorySlotStorage::new();
+        let (_npkg, npkg_digest, proof_digest) =
+            store_real_npkg_and_proof(&mut remote, &spec_b, "cross-spec-npkg");
+        let world = build_raw_frontier_world(
+            &mut remote,
+            &spec_a,
+            isa,
+            &npkg_digest,
+            &proof_digest,
+            0,
+            4,
+            0,
+        );
+        let mut local = InMemorySlotStorage::new();
+        let err_rec =
+            reconcile_world_from_peer(&mut local, None, &remote, world.world_root_blake3())
+                .expect_err("cross-spec smuggling must fail reconcile");
+        assert!(err_rec
+            .to_string()
+            .contains(E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH));
+        assert_eq!(local.blob_count(), 0);
+
+        let mut reach = BTreeSet::new();
+        let err_gc = world_collect_reachable(&remote, world.world_root_blake3(), &mut reach)
+            .expect_err("cross-spec smuggling must fail GC reachability");
+        assert!(err_gc
+            .to_string()
+            .contains(E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH));
+    }
+
+    // Attack 3: Unbound proof blob smuggling (proof_blob_blake3 != npkg.proof_table_blake3).
+    {
+        let mut remote = InMemorySlotStorage::new();
+        let (_npkg, npkg_digest, _real_proof) =
+            store_real_npkg_and_proof(&mut remote, &spec_a, "unbound-proof-npkg");
+        let decoy_proof = store_proof_blob(&mut remote, "unrelated-decoy-proof");
+        let world = build_raw_frontier_world(
+            &mut remote,
+            &spec_a,
+            isa,
+            &npkg_digest,
+            &decoy_proof,
+            0,
+            4,
+            0,
+        );
+        let mut local = InMemorySlotStorage::new();
+        let err_rec =
+            reconcile_world_from_peer(&mut local, None, &remote, world.world_root_blake3())
+                .expect_err("unbound proof must fail reconcile");
+        assert!(err_rec
+            .to_string()
+            .contains(E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH));
+        let mut reach = BTreeSet::new();
+        let err_gc = world_collect_reachable(&remote, world.world_root_blake3(), &mut reach)
+            .expect_err("unbound proof must fail GC reachability");
+        assert!(err_gc
+            .to_string()
+            .contains(E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH));
+    }
+
+    // Attack 4: Spoofed ISA / code_bytes / stack_bytes on wire disagreeing with .npkg v3.
+    {
+        let mut remote = InMemorySlotStorage::new();
+        let (_npkg, npkg_digest, proof_digest) = store_real_npkg_and_proof_with_params(
+            &mut remote,
+            &spec_a,
+            "spoof-attr",
+            host_isa,
+            8,
+            64,
+        );
+        for (bad_isa, bad_stack, bad_code, label) in [
+            ("x86_64-avx512vl", 64u64, 8u64, "spoofed isa"),
+            (isa, 0u64, 8u64, "spoofed stack_bytes"),
+            (isa, 64u64, 1u64, "spoofed code_bytes"),
+        ] {
+            let world = build_raw_frontier_world(
+                &mut remote,
+                &spec_a,
+                bad_isa,
+                &npkg_digest,
+                &proof_digest,
+                bad_stack,
+                bad_code,
+                0,
+            );
+            let mut local = InMemorySlotStorage::new();
+            let err_rec =
+                reconcile_world_from_peer(&mut local, None, &remote, world.world_root_blake3())
+                    .expect_err(&format!("{label} must fail reconcile"));
+            assert!(err_rec
+                .to_string()
+                .contains(E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH));
+            let mut reach = BTreeSet::new();
+            let err_gc = world_collect_reachable(&remote, world.world_root_blake3(), &mut reach)
+                .expect_err(&format!("{label} must fail GC reachability"));
+            assert!(err_gc
+                .to_string()
+                .contains(E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH));
+        }
+    }
+
+    // Positive control: StructuralUnadmitted remote world syncs cleanly via reconcile_world_from_peer
+    // while resolve_pareto_optimal still refuses to return StructuralUnadmitted.
+    {
+        let mut remote = InMemorySlotStorage::new();
+        let (npkg_bytes, _, _) = store_real_npkg_and_proof_with_params(
+            &mut remote,
+            &spec_a,
+            "unadm-sync",
+            host_isa,
+            8,
+            32,
+        );
+        let cas_node =
+            StoreCasNode::from_npkg_v3_structural_unadmitted(&npkg_bytes, Vec::new(), &[])
+                .expect("cas node");
+        let cand = ParetoCandidate::from_store_cas_node_unadmitted(
+            &cas_node,
+            &npkg_bytes,
+            ParetoCandidateMetrics {
+                step_bound: 77,
+                ct_level: 1,
+                dep_cut_mask: 0,
+            },
+        )
+        .expect("unadm cand");
+        let p_rec = insert_pareto_candidate_unadmitted(&mut remote, None, cand).expect("insert");
+        let world = commit_world_root(
+            &mut remote,
+            WorldRootCommitInput::genesis(None, Some(p_rec.new_pareto_root().clone()), None, None),
+        )
+        .expect("commit");
+        let mut local = InMemorySlotStorage::new();
+        let sync = reconcile_world_from_peer(&mut local, None, &remote, world.world_root_blake3())
+            .expect("StructuralUnadmitted world must reconcile cleanly");
+        assert_eq!(sync.new_world_root(), world.world_root_blake3());
+        assert_eq!(
+            resolve_pareto_optimal(
+                &local,
+                sync.new_world_snapshot().pareto_egraph_root(),
+                &spec_a,
+                isa,
+                u64::MAX,
+                0,
+            )
+            .expect("resolve"),
+            None
+        );
+    }
+}
+
+#[test]
+fn redteam_p2_1_structural_unadmitted_cannot_exhaust_frontier_against_proof_admitted() {
+    let mut storage = InMemorySlotStorage::new();
+    let (host_isa, _) = host_isa_profile();
+    let spec = digest_of_label("p2-1-capacity-dos-spec");
+    let mut table = ParetoFrontierTable::empty();
+
+    // Fill the frontier to MAX_PARETO_FRONTIER_ENTRIES (256) with mutually non-dominated
+    // StructuralUnadmitted entries: step_bound increases (1..=256) while stack_bytes decreases!
+    for i in 0..MAX_PARETO_FRONTIER_ENTRIES {
+        let step_bound = (i as u64) + 1;
+        let stack_bytes = ((MAX_PARETO_FRONTIER_ENTRIES - i) as u32) * 8;
+        let (npkg_bytes, _, _) = store_real_npkg_and_proof_with_params(
+            &mut storage,
+            &spec,
+            &format!("dos-unadm-{i}"),
+            host_isa,
+            4,
+            stack_bytes,
+        );
+        let cas_node =
+            StoreCasNode::from_npkg_v3_structural_unadmitted(&npkg_bytes, Vec::new(), &[])
+                .expect("cas node");
+        let cand = ParetoCandidate::from_store_cas_node_unadmitted(
+            &cas_node,
+            &npkg_bytes,
+            ParetoCandidateMetrics {
+                step_bound,
+                ct_level: 1,
+                dep_cut_mask: 0,
+            },
+        )
+        .expect("unadmitted candidate");
+        let rec = table
+            .insert_candidate_unadmitted(&mut storage, cand)
+            .expect("insert unadmitted into frontier");
+        assert!(rec.admitted_to_frontier());
+        assert_eq!(rec.frontier_len(), i + 1);
+    }
+
+    // A 257th StructuralUnadmitted candidate MUST fail with CapacityExceeded.
+    let (extra_unadm_bytes, _, _) =
+        store_real_npkg_and_proof_with_params(&mut storage, &spec, "dos-unadm-257", host_isa, 4, 0);
+    let extra_cas =
+        StoreCasNode::from_npkg_v3_structural_unadmitted(&extra_unadm_bytes, Vec::new(), &[])
+            .expect("extra cas");
+    let extra_unadm = ParetoCandidate::from_store_cas_node_unadmitted(
+        &extra_cas,
+        &extra_unadm_bytes,
+        ParetoCandidateMetrics {
+            step_bound: 999,
+            ct_level: 1,
+            dep_cut_mask: 0,
+        },
+    )
+    .expect("extra unadm");
+    let err_cap = table
+        .insert_candidate_unadmitted(&mut storage, extra_unadm)
+        .expect_err("257th unadmitted entry must hit capacity cap");
+    assert!(matches!(
+        err_cap,
+        StoreError::CapacityExceeded {
+            kind: "pareto_frontier",
+            max: MAX_PARETO_FRONTIER_ENTRIES
+        }
+    ));
+
+    // Now insert a genuine ProofAdmitted candidate with worse step/stack than ALL 256
+    // StructuralUnadmitted entries (so it does NOT dominate any of them): it MUST evict a
+    // StructuralUnadmitted entry deterministically, enter the frontier, and win resolution!
+    let admitted_incumbent = make_cand_in_storage(
+        &mut storage,
+        &spec,
+        host_isa,
+        "legit-proof-admitted",
+        10_000,
+        4096,
+        16,
+        1,
+        0,
+    );
+    let rec_adm = table
+        .insert_candidate(&mut storage, admitted_incumbent.clone())
+        .expect("ProofAdmitted candidate must evict StructuralUnadmitted and succeed");
+    assert!(rec_adm.admitted_to_frontier());
+    assert!(rec_adm.is_proof_admitted());
+    assert_eq!(rec_adm.frontier_len(), MAX_PARETO_FRONTIER_ENTRIES);
+
+    let resolved = table
+        .resolve_optimal(&storage, &spec, host_isa.as_str(), 4096, 1)
+        .expect("resolve optimal")
+        .expect("ProofAdmitted candidate must win resolution");
+    assert_eq!(&resolved, admitted_incumbent.candidate());
 }

@@ -1616,6 +1616,20 @@ pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
     },
     TypeTripwire {
         file: MERKLE_WORLD_FILE,
+        item: "pub struct ParetoCandidateMetrics",
+        must_contain: &["step_bound: u64,", "ct_level: u8,", "dep_cut_mask: u64,"],
+        must_not_contain: &["isa_tag", "code_bytes", "stack_bytes"],
+        why: "ParetoCandidateMetrics must not accept caller-supplied isa_tag/code_bytes/stack_bytes (derived strictly from verified .npkg v3)",
+    },
+    TypeTripwire {
+        file: MERKLE_WORLD_FILE,
+        item: "pub fn reconcile_world_from_peer_admitting",
+        must_contain: &["Result<NpkgV3Admitted<'a>, StoreError>"],
+        must_not_contain: &[],
+        why: "reconcile_world_from_peer_admitting must require consumer-owned NpkgV3Admitted re-admission for any remote ProofAdmitted candidate",
+    },
+    TypeTripwire {
+        file: MERKLE_WORLD_FILE,
         item: "pub struct ReconcileReceipt",
         must_contain: &[
             "blobs_transferred: usize,",
@@ -2152,7 +2166,7 @@ const MINTS: &[(&str, &str, &[&str])] = &[
     (
         MERKLE_WORLD_FILE,
         "ReconcileReceipt",
-        &["reconcile_world_from_peer"],
+        &["reconcile_world_from_peer_admitting"],
     ),
 ];
 
