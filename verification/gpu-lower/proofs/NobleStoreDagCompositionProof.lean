@@ -454,4 +454,140 @@ theorem store_native_npkg_v3_cas_dag_hotswap_exact :
          ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
          hV1, hFast, hBounds⟩
 
+/-! ============================================================================
+    SECTION 7: NMD1 Merkle-HAMT, Pareto Dominance Strict Partial Order &
+               Dependency-Cut Early Cutoff
+    ============================================================================ -/
+
+/-- Strict Pareto dominance over `(steps, stackBytes, codeBytes, ctLevel)`:
+    minimizing `steps`, `stackBytes`, `codeBytes` and maximizing `ctLevel`
+    with at least one strict improvement. -/
+def paretoDominates (aStep aStack aCode aCt bStep bStack bCode bCt : Nat) : Prop :=
+  aStep ≤ bStep ∧ aStack ≤ bStack ∧ aCode ≤ bCode ∧ bCt ≤ aCt ∧
+    (aStep < bStep ∨ aStack < bStack ∨ aCode < bCode ∨ bCt < aCt)
+
+theorem pareto_dominates_irrefl (s k c t : Nat) :
+    ¬ paretoDominates s k c t s k c t := by
+  intro h
+  rcases h with ⟨_, _, _, _, hStrict⟩
+  rcases hStrict with hs | hk | hc | ht
+  · exact Nat.lt_irrefl s hs
+  · exact Nat.lt_irrefl k hk
+  · exact Nat.lt_irrefl c hc
+  · exact Nat.lt_irrefl t ht
+
+theorem pareto_dominates_trans
+    (aStep aStack aCode aCt bStep bStack bCode bCt cStep cStack cCode cCt : Nat)
+    (hAB : paretoDominates aStep aStack aCode aCt bStep bStack bCode bCt)
+    (hBC : paretoDominates bStep bStack bCode bCt cStep cStack cCode cCt) :
+    paretoDominates aStep aStack aCode aCt cStep cStack cCode cCt := by
+  rcases hAB with ⟨hS1, hK1, hC1, hT1, hStrict1⟩
+  rcases hBC with ⟨hS2, hK2, hC2, hT2, _⟩
+  refine ⟨Nat.le_trans hS1 hS2, Nat.le_trans hK1 hK2, Nat.le_trans hC1 hC2, Nat.le_trans hT2 hT1, ?_⟩
+  rcases hStrict1 with hs | hk | hc | ht
+  · exact Or.inl (Nat.lt_of_lt_of_le hs hS2)
+  · exact Or.inr (Or.inl (Nat.lt_of_lt_of_le hk hK2))
+  · exact Or.inr (Or.inr (Or.inl (Nat.lt_of_lt_of_le hc hC2)))
+  · exact Or.inr (Or.inr (Or.inr (Nat.lt_of_le_of_lt hT2 ht)))
+
+theorem pareto_dominates_asymm
+    (aStep aStack aCode aCt bStep bStack bCode bCt : Nat)
+    (hAB : paretoDominates aStep aStack aCode aCt bStep bStack bCode bCt) :
+    ¬ paretoDominates bStep bStack bCode bCt aStep aStack aCode aCt := by
+  intro hBA
+  exact pareto_dominates_irrefl aStep aStack aCode aCt
+    (pareto_dominates_trans aStep aStack aCode aCt bStep bStack bCode bCt aStep aStack aCode aCt hAB hBA)
+
+theorem pareto_dominating_preserves_budget_and_improves
+    (aStep aStack aCode aCt bStep bStack bCode bCt maxStack minCt : Nat)
+    (hBudgetB : bStack ≤ maxStack ∧ minCt ≤ bCt)
+    (hDom : paretoDominates aStep aStack aCode aCt bStep bStack bCode bCt) :
+    (aStack ≤ maxStack ∧ minCt ≤ aCt) ∧ aStep ≤ bStep ∧ aCode ≤ bCode := by
+  rcases hBudgetB with ⟨hKMax, hMinCt⟩
+  rcases hDom with ⟨hS, hK, hC, hT, _⟩
+  exact ⟨⟨Nat.le_trans hK hKMax, Nat.le_trans hMinCt hT⟩, hS, hC⟩
+
+theorem neg_pareto_ct_downgrade_not_dominating
+    (aStep aStack aCode aCt bStep bStack bCode bCt : Nat)
+    (hDowngrade : aCt < bCt) :
+    ¬ paretoDominates aStep aStack aCode aCt bStep bStack bCode bCt := by
+  intro hDom
+  exact Nat.not_le_of_gt hDowngrade hDom.2.2.2.1
+
+/-- Pure `Nat` bit-membership predicate for dependency-cut masks. -/
+def maskContains (mask bit : Nat) : Bool :=
+  (mask / (2 ^ bit)) % 2 == 1
+
+/-- Disjointness of a world mutation mask `changedMask` from a node's dependency cut `nodeMask`. -/
+def depCutUnaffected (changedMask nodeMask : Nat) : Prop :=
+  ∀ bit : Nat, maskContains nodeMask bit = true → maskContains changedMask bit = false
+
+/-- Two worlds agree on every dependency bit in `nodeMask` (`W1|_{D(f)} = W2|_{D(f)}`). -/
+def worldsAgreeOnMask (nodeMask : Nat) (w1 w2 : Nat → Nat) : Prop :=
+  ∀ bit : Nat, maskContains nodeMask bit = true → w1 bit = w2 bit
+
+/-- Apply a masked update `upd` over `changedMask` to base world `w`. -/
+def applyMaskedUpdate (changedMask : Nat) (w upd : Nat → Nat) (bit : Nat) : Nat :=
+  if maskContains changedMask bit then upd bit else w bit
+
+theorem dep_cut_unaffected_preserves_world_projection
+    (changedMask nodeMask : Nat)
+    (w upd : Nat → Nat)
+    (hUnaffected : depCutUnaffected changedMask nodeMask) :
+    worldsAgreeOnMask nodeMask (applyMaskedUpdate changedMask w upd) w := by
+  intro bit hInNode
+  have hNotChanged : maskContains changedMask bit = false := hUnaffected bit hInNode
+  unfold applyMaskedUpdate
+  rw [hNotChanged]
+  exact if_neg Bool.false_ne_true
+
+theorem dep_cut_early_cutoff_reuses_result
+    {α : Type}
+    (changedMask nodeMask : Nat)
+    (w upd : Nat → Nat)
+    (f : (Nat → Nat) → α)
+    (hDependsOnly : ∀ w1 w2 : Nat → Nat, worldsAgreeOnMask nodeMask w1 w2 → f w1 = f w2)
+    (hUnaffected : depCutUnaffected changedMask nodeMask) :
+    f (applyMaskedUpdate changedMask w upd) = f w :=
+  hDependsOnly (applyMaskedUpdate changedMask w upd) w
+    (dep_cut_unaffected_preserves_world_projection changedMask nodeMask w upd hUnaffected)
+
+theorem neg_overlapping_dep_cut_refuted :
+    ¬ depCutUnaffected 1 1 := by
+  intro h
+  have hFalse : maskContains 1 0 = false := h 0 rfl
+  exact Bool.noConfusion hFalse
+
+/-- Extract the high or low 4-bit nibble of a byte for 16-way NMD1 Merkle-HAMT branching. -/
+def hamtNibbleAt (byteVal : Nat) (highNibble : Bool) : Nat :=
+  if highNibble then (byteVal / 16) % 16 else byteVal % 16
+
+theorem hamt_nibble_lt_16 (byteVal : Nat) (highNibble : Bool) :
+    hamtNibbleAt byteVal highNibble < 16 := by
+  cases highNibble with
+  | false =>
+    unfold hamtNibbleAt
+    rw [if_neg Bool.false_ne_true]
+    exact Nat.mod_lt byteVal (by decide)
+  | true =>
+    unfold hamtNibbleAt
+    rw [if_pos rfl]
+    exact Nat.mod_lt (byteVal / 16) (by decide)
+
+/-- Upper-bound count of subtree nodes transferred during Merkle-HAMT root reconciliation. -/
+def merkleSubtreeDiffCount (localRoot remoteRoot subtreeSize : Nat) : Nat :=
+  if localRoot = remoteRoot then 0 else subtreeSize
+
+theorem merkle_equal_root_zero_transfer (r n : Nat) :
+    merkleSubtreeDiffCount r r n = 0 := by
+  unfold merkleSubtreeDiffCount
+  exact if_pos rfl
+
+theorem merkle_diff_bounded_by_subtree (l r n : Nat) :
+    merkleSubtreeDiffCount l r n ≤ n := by
+  unfold merkleSubtreeDiffCount
+  split
+  · exact Nat.zero_le n
+  · exact Nat.le_refl n
+
 end NobleStoreDagCompositionProof
