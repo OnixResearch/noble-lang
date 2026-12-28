@@ -938,6 +938,104 @@ fn audit_formal_store_dag_composition_proofs(root: &Path) -> WiringCheckOutcome 
     }
 }
 
+/// Pure static audit of a workflow/library `.ncl` source enforcing Lattice `692bb20f`
+/// primitives (forbidding legacy `"collect"` merges and `"contains:"` condition predicates).
+pub fn audit_workflow_lattice_692_source(rel_path: &str, src: &str) -> Vec<String> {
+    let code = strip_hash_line_comments(src);
+    let mut failures = Vec::new();
+    for (idx, line) in code.lines().enumerate() {
+        let trimmed = line.trim();
+        let line_no = idx + 1;
+        let has_legacy_collect_field =
+            trimmed.contains("merge_policy") && trimmed.contains("\"collect\"");
+        let has_legacy_collect_call = (trimmed.starts_with("merge ")
+            || trimmed.contains(" merge ")
+            || trimmed.contains("(merge "))
+            && trimmed.contains("\"collect\"");
+        if has_legacy_collect_field || has_legacy_collect_call {
+            failures.push(format!(
+                "E_TOOLS_WIRING_LEGACY_MERGE_COLLECT: `{rel_path}:{line_no}` uses legacy `\"collect\"` merge policy; use Lattice `692bb20f` `MergePolicy::Settled` (`settled_merge` / `merge_policy = \"settled\"`)"
+            ));
+        }
+        if trimmed.contains("predicate") && trimmed.contains("\"contains:") {
+            failures.push(format!(
+                "E_TOOLS_WIRING_LEGACY_PREDICATE_CONTAINS: `{rel_path}:{line_no}` uses legacy `\"contains:\"` condition predicate; use typed Lattice `692bb20f` `json_eq:` (`json_eq_bool_branches` / `json_eq_branch`)"
+            ));
+        }
+    }
+    failures
+}
+
+fn collect_ncl_files_sorted(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("failed to read `{}`: {e}", dir.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("failed to read dir entry in `{}`: {e}", dir.display()))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_ncl_files_sorted(&path, root, out)?;
+        } else if path.extension().and_then(|s| s.to_str()) == Some("ncl") {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| format!("strip_prefix failed for `{}`: {e}", path.display()))?;
+            out.push(rel.to_path_buf());
+        }
+    }
+    out.sort();
+    Ok(())
+}
+
+/// Audit all `workflows/**/*.ncl` files against legacy `"collect"` / `"contains:"` drift.
+pub fn audit_all_workflows_lattice_692_primitives(root: &Path) -> WiringCheckOutcome {
+    let workflows_dir = root.join("workflows");
+    let mut ncl_files = Vec::new();
+    if let Err(err) = collect_ncl_files_sorted(&workflows_dir, root, &mut ncl_files) {
+        return WiringCheckOutcome {
+            check_id: "workflows_lattice_692_primitives".to_string(),
+            ok: false,
+            detail: "failed to enumerate workflows/**/*.ncl".to_string(),
+            failures: vec![format!("E_TOOLS_WIRING_IO: {err}")],
+        };
+    }
+
+    let mut failures = Vec::new();
+    if ncl_files.is_empty() {
+        failures.push(
+            "E_TOOLS_WIRING_EMPTY_WORKFLOWS: found 0 `.ncl` files under `workflows/`".to_string(),
+        );
+    }
+
+    for rel in &ncl_files {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        match fs::read_to_string(root.join(rel)) {
+            Ok(src) => failures.extend(audit_workflow_lattice_692_source(&rel_str, &src)),
+            Err(e) => failures.push(format!(
+                "E_TOOLS_WIRING_IO: failed to read `{rel_str}`: {e}"
+            )),
+        }
+    }
+
+    let ok = failures.is_empty();
+    WiringCheckOutcome {
+        check_id: "workflows_lattice_692_primitives".to_string(),
+        ok,
+        detail: if ok {
+            format!(
+                "all {} workflows/**/*.ncl files enforce Lattice 692bb20f MergePolicy::Settled & typed json_eq predicates (0 legacy collect/contains)",
+                ncl_files.len()
+            )
+        } else {
+            format!(
+                "{} legacy workflow primitive regression(s) across {} `.ncl` files",
+                failures.len(),
+                ncl_files.len()
+            )
+        },
+        failures,
+    }
+}
+
 /// Run the full anti-drift wiring audit over `root`.
 pub fn audit_repo_tools_wiring(root: &Path, build_tools: bool) -> ToolsWiringReport {
     let mut checks = Vec::new();
@@ -993,6 +1091,7 @@ pub fn audit_repo_tools_wiring(root: &Path, build_tools: bool) -> ToolsWiringRep
     // 3b. Enforce 100% production wiring of every `noble-store-core` module + formal Lean/Verus proofs.
     checks.push(audit_store_core_zero_unwired_modules(root));
     checks.push(audit_formal_store_dag_composition_proofs(root));
+    checks.push(audit_all_workflows_lattice_692_primitives(root));
 
     // 4. Optional standalone tools/ offline compile check.
     if build_tools {
