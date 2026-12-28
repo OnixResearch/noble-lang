@@ -17,13 +17,14 @@ use super::asm_bridge::{
     emit_nos4_com1_putc, emit_nos4_idt_stubs, emit_nos4_poweroff, nos4_idt_stub_delta,
     TrampolineAsm,
 };
+use super::elf_layout::{
+    emit_pvh_elf64_with_spec, read_u16_le, read_u32_le, read_u64_le, write_u16_le, write_u32_le,
+    write_u64_le, PvhElf64LayoutSpec,
+};
+use super::layout::*;
 use crate::store_world_emit::{
     compile_store_world_ssa_to_linked_elf, compile_store_world_ssa_with_link_inputs,
 };
-use super::elf_layout::{
-    read_u16_le, read_u32_le, read_u64_le, write_u16_le, write_u32_le, write_u64_le,
-};
-use super::layout::*;
 
 // ============================================================================
 // 6. Wave 2 Track 2C: Pure Composed-Root Zero-Bypass PVH Target
@@ -193,8 +194,7 @@ pub(super) fn compile_composed_root_os_kernel() -> Result<CompiledComposedRootKe
                     "E_PURE_OS_GPU_AUTH_HASH_DRIFT",
                     format!(
                         "compiled os_gpu_compositor_auth_exec hash `{}` != expected `{}`",
-                        art.raw_linked_text_blake3,
-                        EXPECTED_OS_GPU_COMPOSITOR_AUTH_RAW_TEXT_BLAKE3
+                        art.raw_linked_text_blake3, EXPECTED_OS_GPU_COMPOSITOR_AUTH_RAW_TEXT_BLAKE3
                     ),
                 ));
             }
@@ -289,26 +289,55 @@ pub(super) fn assemble_composed_root_pvh_bridge(
 
     // 2. 64-bit Long Mode Entry + 32-vector IDT + Zero `os_world + io_buf` + COM1 Init
     a.insts(&[
-        MovImm32Z { dst: Rsp, imm32: layout.stack_top_vaddr as u32 },
+        MovImm32Z {
+            dst: Rsp,
+            imm32: layout.stack_top_vaddr as u32,
+        },
         PushImm8(16),
         PopReg(Rax),
         MovSegFromReg { seg: Ds, src: Rax },
         MovSegFromReg { seg: Es, src: Rax },
         MovSegFromReg { seg: Ss, src: Rax },
-        MovImm32Z { dst: Rax, imm32: layout.idtr_vaddr as u32 },
-        LidtMem { mem: BridgeMem::BaseDisp { base: Rax, disp: Zero } },
+        MovImm32Z {
+            dst: Rax,
+            imm32: layout.idtr_vaddr as u32,
+        },
+        LidtMem {
+            mem: BridgeMem::BaseDisp {
+                base: Rax,
+                disp: Zero,
+            },
+        },
     ])?;
 
     // Zero os_world (16 KiB) + io_buf (4 KiB) = 20,480 B = 2,560 qwords
     a.insts(&[
-        MovImm32Z { dst: Rdi, imm32: layout.os_world_vaddr as u32 },
-        MovImm32Z { dst: Rcx, imm32: 0x00000a00 },
-        AluRR { width: W32, op: Bxor, dst: Rax, src: Rax },
-        StringInst { rep: true, op: Stos, width: U64 },
+        MovImm32Z {
+            dst: Rdi,
+            imm32: layout.os_world_vaddr as u32,
+        },
+        MovImm32Z {
+            dst: Rcx,
+            imm32: 0x00000a00,
+        },
+        AluRR {
+            width: W32,
+            op: Bxor,
+            dst: Rax,
+            src: Rax,
+        },
+        StringInst {
+            rep: true,
+            op: Stos,
+            width: U64,
+        },
     ])?;
 
     // COM1 init (115200 8N1, polling mode)
-    a.inst(MovImm16 { dst: Rdx, imm16: 0x03f9 })?;
+    a.inst(MovImm16 {
+        dst: Rdx,
+        imm16: 0x03f9,
+    })?;
     for (dl, val) in [
         (0xf9u8, 0x00u8),
         (0xfb, 0x80),
@@ -320,8 +349,13 @@ pub(super) fn assemble_composed_root_pvh_bridge(
     ] {
         a.insts(&[
             MovImm8 { dst: Rdx, imm8: dl },
-            MovImm8 { dst: Rax, imm8: val },
-            OutDx { width: PortIoWidth::U8 },
+            MovImm8 {
+                dst: Rax,
+                imm8: val,
+            },
+            OutDx {
+                width: PortIoWidth::U8,
+            },
         ])?;
     }
     let jmp_boot_main = a.emit_jmp_rel32_placeholder()?;
@@ -336,48 +370,98 @@ pub(super) fn assemble_composed_root_pvh_bridge(
 
     // Boot init: os_step_root_exec(os_world, io_buf, event=0, arg=0)
     a.insts(&[
-        MovImm32Z { dst: Rdi, imm32: layout.os_world_vaddr as u32 },
-        MovImm32Z { dst: Rsi, imm32: layout.io_buf_vaddr as u32 },
-        AluRR { width: W32, op: Bxor, dst: Rdx, src: Rdx },
-        AluRR { width: W32, op: Bxor, dst: Rcx, src: Rcx },
+        MovImm32Z {
+            dst: Rdi,
+            imm32: layout.os_world_vaddr as u32,
+        },
+        MovImm32Z {
+            dst: Rsi,
+            imm32: layout.io_buf_vaddr as u32,
+        },
+        AluRR {
+            width: W32,
+            op: Bxor,
+            dst: Rdx,
+            src: Rdx,
+        },
+        AluRR {
+            width: W32,
+            op: Bxor,
+            dst: Rcx,
+            src: Rcx,
+        },
     ])?;
     a.emit_call_abs_vaddr(KERNEL_TEXT_VADDR)?;
-    a.inst(MovImm8 { dst: Rax, imm8: 0x42 })?;
+    a.inst(MovImm8 {
+        dst: Rax,
+        imm8: 0x42,
+    })?;
     a.emit_call_rel32_to(fn_com1_putc)?;
 
     // Event loop: read command byte ('0'..'4' -> event 0..4 into os_step_root_exec; 'q' -> poweroff)
     let main_loop = a.pos();
-    a.inst(MovImm16 { dst: Rdx, imm16: 0x03fd })?;
+    a.inst(MovImm16 {
+        dst: Rdx,
+        imm16: 0x03fd,
+    })?;
     let rx_wait = a.pos();
-    a.insts(&[
-        InDx { is_32: false },
-        TestAlImm8(1),
-    ])?;
+    a.insts(&[InDx { is_32: false }, TestAlImm8(1)])?;
     a.emit_jcc_rel8_to(BridgeCond::Cond(Eq), rx_wait)?;
     a.insts(&[
-        MovImm8 { dst: Rdx, imm8: 0xf8 },
+        MovImm8 {
+            dst: Rdx,
+            imm8: 0xf8,
+        },
         InDx { is_32: false },
         CmpAlImm8(0x71),
     ])?;
     a.emit_jcc_rel32_to(BridgeCond::Cond(Eq), fn_poweroff)?;
     a.insts(&[
-        AluAlImm8 { op: Sub, imm8: 0x30 },
+        AluAlImm8 {
+            op: Sub,
+            imm8: 0x30,
+        },
         CmpAlImm8(5),
     ])?;
     a.emit_jcc_rel8_to(BridgeCond::Cond(Uge), main_loop)?;
     a.insts(&[
-        Movzx32FromReg { src_width: ZxSrcWidth::U8, dst: Rdx, src: Rax },
-        AluRR { width: W32, op: Bxor, dst: Rcx, src: Rcx },
-        MovImm32Z { dst: Rdi, imm32: layout.os_world_vaddr as u32 },
-        MovImm32Z { dst: Rsi, imm32: layout.io_buf_vaddr as u32 },
+        Movzx32FromReg {
+            src_width: ZxSrcWidth::U8,
+            dst: Rdx,
+            src: Rax,
+        },
+        AluRR {
+            width: W32,
+            op: Bxor,
+            dst: Rcx,
+            src: Rcx,
+        },
+        MovImm32Z {
+            dst: Rdi,
+            imm32: layout.os_world_vaddr as u32,
+        },
+        MovImm32Z {
+            dst: Rsi,
+            imm32: layout.io_buf_vaddr as u32,
+        },
     ])?;
     a.emit_call_abs_vaddr(KERNEL_TEXT_VADDR)?;
-    a.inst(TestRR { width: U64, lhs: Rax, rhs: Rax })?;
+    a.inst(TestRR {
+        width: U64,
+        lhs: Rax,
+        rhs: Rax,
+    })?;
     let js_err = a.emit_jcc_rel8_placeholder(BridgeCond::Sign)?;
-    a.inst(MovImm8 { dst: Rax, imm8: 0x2b })?;
+    a.inst(MovImm8 {
+        dst: Rax,
+        imm8: 0x2b,
+    })?;
     let jmp_ack = a.emit_jmp_rel8_placeholder()?;
     a.patch_rel8_here(js_err)?;
-    a.inst(MovImm8 { dst: Rax, imm8: 0x2d })?;
+    a.inst(MovImm8 {
+        dst: Rax,
+        imm8: 0x2d,
+    })?;
     a.patch_rel8_here(jmp_ack)?;
     a.emit_call_rel32_to(fn_com1_putc)?;
     a.emit_jmp_rel32_to(main_loop)?;
@@ -404,7 +488,11 @@ pub(super) fn populate_composed_root_wx_page_tables_gdt_idt(
     debug_assert_eq!(rw_segment.len(), layout.rw_load_filesz);
 
     // Page 0: PML4 -> PDPT
-    write_u64_le(rw_segment, 0, layout.pdpt_vaddr | PTE_PRESENT | PTE_WRITABLE);
+    write_u64_le(
+        rw_segment,
+        0,
+        layout.pdpt_vaddr | PTE_PRESENT | PTE_WRITABLE,
+    );
     // Page 1: PDPT -> PD
     write_u64_le(
         rw_segment,
@@ -497,79 +585,19 @@ pub(super) fn emit_composed_root_pvh_elf64(
         ));
     }
 
-    let mut elf = vec![0u8; layout.elf_total_bytes];
-
-    // ELF64 Header (64 B)
-    elf[0..4].copy_from_slice(&ELF_MAGIC);
-    elf[4] = ELFCLASS64;
-    elf[5] = ELFDATA2LSB;
-    elf[6] = EV_CURRENT;
-    write_u16_le(&mut elf, 16, ET_EXEC);
-    write_u16_le(&mut elf, 18, EM_X86_64);
-    write_u32_le(&mut elf, 20, 1);
-    write_u64_le(&mut elf, 24, RX_LOAD_VADDR);
-    write_u64_le(&mut elf, 32, 64);
-    write_u64_le(&mut elf, 40, 0);
-    write_u32_le(&mut elf, 48, 0);
-    write_u16_le(&mut elf, 52, 64);
-    write_u16_le(&mut elf, 54, 56);
-    write_u16_le(&mut elf, 56, 3);
-
-    // PHDR 0: PT_LOAD (PF_R | PF_X)
-    let ph0 = 64usize;
-    write_u32_le(&mut elf, ph0, PT_LOAD);
-    write_u32_le(&mut elf, ph0 + 4, PF_R | PF_X);
-    write_u64_le(&mut elf, ph0 + 8, RX_LOAD_FILE_OFFSET);
-    write_u64_le(&mut elf, ph0 + 16, RX_LOAD_VADDR);
-    write_u64_le(&mut elf, ph0 + 24, RX_LOAD_VADDR);
-    write_u64_le(&mut elf, ph0 + 32, layout.rx_load_size as u64);
-    write_u64_le(&mut elf, ph0 + 40, layout.rx_load_size as u64);
-    write_u64_le(&mut elf, ph0 + 48, PAGE_SIZE as u64);
-
-    // PHDR 1: PT_LOAD (PF_R | PF_W)
-    let ph1 = ph0 + 56;
-    write_u32_le(&mut elf, ph1, PT_LOAD);
-    write_u32_le(&mut elf, ph1 + 4, PF_R | PF_W);
-    write_u64_le(&mut elf, ph1 + 8, layout.rw_load_file_offset);
-    write_u64_le(&mut elf, ph1 + 16, layout.rw_load_vaddr);
-    write_u64_le(&mut elf, ph1 + 24, layout.rw_load_vaddr);
-    write_u64_le(&mut elf, ph1 + 32, layout.rw_load_filesz as u64);
-    write_u64_le(&mut elf, ph1 + 40, layout.rw_load_memsz as u64);
-    write_u64_le(&mut elf, ph1 + 48, PAGE_SIZE as u64);
-
-    // PHDR 2: PT_NOTE (PF_R) — XEN_ELFNOTE_PHYS32_ENTRY
-    let ph2 = ph1 + 56;
-    write_u32_le(&mut elf, ph2, PT_NOTE);
-    write_u32_le(&mut elf, ph2 + 4, PF_R);
-    write_u64_le(&mut elf, ph2 + 8, PVH_NOTE_FILE_OFFSET);
-    write_u64_le(&mut elf, ph2 + 16, PVH_NOTE_VADDR);
-    write_u64_le(&mut elf, ph2 + 24, PVH_NOTE_VADDR);
-    write_u64_le(&mut elf, ph2 + 32, PVH_NOTE_SIZE as u64);
-    write_u64_le(&mut elf, ph2 + 40, PVH_NOTE_SIZE as u64);
-    write_u64_le(&mut elf, ph2 + 48, 4);
-
-    // PT_LOAD[0] RX payload: 0xCC INT3 trap sled, then bridge + PVH note + linked os_step_root_exec
-    let rx_start = RX_LOAD_FILE_OFFSET as usize;
-    let rx_end = rx_start + layout.rx_load_size;
-    elf[rx_start..rx_end].fill(0xcc);
-    elf[rx_start..rx_start + bridge.len()].copy_from_slice(bridge);
-
-    let note_off = PVH_NOTE_FILE_OFFSET as usize;
-    write_u32_le(&mut elf, note_off, 4);
-    write_u32_le(&mut elf, note_off + 4, 4);
-    write_u32_le(&mut elf, note_off + 8, XEN_ELFNOTE_PHYS32_ENTRY);
-    elf[note_off + 12..note_off + 16].copy_from_slice(XEN_NOTE_OWNER);
-    write_u32_le(&mut elf, note_off + 16, RX_LOAD_VADDR as u32);
-
-    let kern_off = rx_start + KERNEL_TEXT_OFFSET_IN_RX;
-    elf[kern_off..kern_off + linked_kernel.len()].copy_from_slice(linked_kernel);
-
-    // PT_LOAD[1] RW payload: static 4-level W^X page tables + GDT + 32-vector IDT
-    let rw_start = layout.rw_load_file_offset as usize;
-    let rw_end = rw_start + layout.rw_load_filesz;
-    populate_composed_root_wx_page_tables_gdt_idt(&mut elf[rw_start..rw_end], layout, idt_stubs_off);
-
-    Ok(elf)
+    Ok(emit_pvh_elf64_with_spec(
+        &PvhElf64LayoutSpec {
+            elf_total_bytes: layout.elf_total_bytes,
+            rx_load_size: layout.rx_load_size,
+            rw_load_file_offset: layout.rw_load_file_offset,
+            rw_load_vaddr: layout.rw_load_vaddr,
+            rw_load_filesz: layout.rw_load_filesz,
+            rw_load_memsz: layout.rw_load_memsz,
+            entry_bridge: bridge,
+            rx_payloads: &[(KERNEL_TEXT_OFFSET_IN_RX, linked_kernel)],
+        },
+        |rw| populate_composed_root_wx_page_tables_gdt_idt(rw, layout, idt_stubs_off),
+    ))
 }
 
 pub(super) fn audit_composed_root_pvh_elf(
@@ -660,8 +688,12 @@ pub fn build_pure_noble_os_composed_root_image() -> Result<CompiledComposedRootO
     let compiled = compile_composed_root_os_kernel()?;
     let layout = ComposedRootLayout::for_linked_kernel_len(compiled.linked_text_bytes.len())?;
     let (bridge_bytes, pm32_boot_len, idt_stubs_off) = assemble_composed_root_pvh_bridge(&layout)?;
-    let elf_bytes =
-        emit_composed_root_pvh_elf64(&layout, &bridge_bytes, &compiled.linked_text_bytes, idt_stubs_off)?;
+    let elf_bytes = emit_composed_root_pvh_elf64(
+        &layout,
+        &bridge_bytes,
+        &compiled.linked_text_bytes,
+        idt_stubs_off,
+    )?;
     audit_composed_root_pvh_elf(
         &elf_bytes,
         &layout,
@@ -690,4 +722,3 @@ pub fn build_pure_noble_os_composed_root_image() -> Result<CompiledComposedRootO
         callees: compiled.callees,
     })
 }
-
