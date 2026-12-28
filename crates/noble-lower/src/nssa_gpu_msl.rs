@@ -15,6 +15,9 @@ use crate::nssa_gpu_ir::{
     NssaGpuProgram, U32BinOp, U32CmpOp,
 };
 use crate::spirv_coopmat::BOREALIS_COOPMAT_NFAT_V3_MAGIC;
+use crate::spirv_qwen3_borealis::{
+    unpack_nfat_v3_utf8_slice, NfatV3SliceUnpackOpts, NfatV3Utf8UnpackOpts,
+};
 use crate::tensor_kernels::TensorKernelError;
 
 /// Canonical `NFAT` v3 slice arch_id offset for native Apple Metal 3.1 MSL compute slices.
@@ -165,7 +168,13 @@ impl MslCompiler {
         let _ = writeln!(out, "    (void)pc; (void)gid; (void)wg_id; (void)lid;");
 
         for w in &prog.workgroups {
-            let _ = writeln!(out, "    threadgroup {} wg_{}[{}];", msl_type(w.elem_ty), w.name, w.len);
+            let _ = writeln!(
+                out,
+                "    threadgroup {} wg_{}[{}];",
+                msl_type(w.elem_ty),
+                w.name,
+                w.len
+            );
         }
 
         self.lower_stmts(&prog.body)?;
@@ -182,7 +191,12 @@ impl MslCompiler {
                         TensorKernelError::SpirvValidation(format!("MSL: unknown var '%{dst}'"))
                     })?;
                     let rhs = self.lower_expr(expr);
-                    self.push_line(&format!("const {} {} = {};", msl_type(ty), msl_var(dst), rhs));
+                    self.push_line(&format!(
+                        "const {} {} = {};",
+                        msl_type(ty),
+                        msl_var(dst),
+                        rhs
+                    ));
                 }
                 GpuStmt::BufStore { buf, idx, val } => {
                     self.push_line(&format!("b_{buf}[{}] = {};", msl_var(idx), msl_var(val)));
@@ -193,7 +207,11 @@ impl MslCompiler {
                 GpuStmt::BarrierWg => {
                     self.push_line("threadgroup_barrier(mem_flags::mem_threadgroup);");
                 }
-                GpuStmt::If { cond, then_body, else_body } => {
+                GpuStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
                     self.push_line(&format!("if ({}) {{", msl_var(cond)));
                     self.indent += 1;
                     self.lower_stmts(then_body)?;
@@ -208,7 +226,12 @@ impl MslCompiler {
                         self.push_line("}");
                     }
                 }
-                GpuStmt::Loop { phis, cond, body, next_vals } => {
+                GpuStmt::Loop {
+                    phis,
+                    cond,
+                    body,
+                    next_vals,
+                } => {
                     let lid = self.next_loop_id;
                     self.next_loop_id += 1;
                     for phi in phis {
@@ -236,10 +259,7 @@ impl MslCompiler {
                         ));
                     }
                     for (idx, phi) in phis.iter().enumerate() {
-                        self.push_line(&format!(
-                            "{} = _phi_nxt_{lid}_{idx};",
-                            msl_var(&phi.name)
-                        ));
+                        self.push_line(&format!("{} = _phi_nxt_{lid}_{idx};", msl_var(&phi.name)));
                     }
                     self.indent -= 1;
                     self.push_line("}");
@@ -319,7 +339,12 @@ impl MslCompiler {
             GpuExpr::U32BitcastF32(v) => format!("as_type<float>({})", msl_var(v)),
             GpuExpr::F32BitcastU32(v) => format!("as_type<uint>({})", msl_var(v)),
             GpuExpr::Select { cond, t_val, f_val } => {
-                format!("({} ? {} : {})", msl_var(cond), msl_var(t_val), msl_var(f_val))
+                format!(
+                    "({} ? {} : {})",
+                    msl_var(cond),
+                    msl_var(t_val),
+                    msl_var(f_val)
+                )
             }
             GpuExpr::VecExtract { vec, index } => {
                 let comp = match index {
@@ -332,12 +357,22 @@ impl MslCompiler {
             }
             GpuExpr::Vec2Make(a, b) => format!("float2({}, {})", msl_var(a), msl_var(b)),
             GpuExpr::Vec4Make(a, b, c, d) => {
-                format!("float4({}, {}, {}, {})", msl_var(a), msl_var(b), msl_var(c), msl_var(d))
+                format!(
+                    "float4({}, {}, {}, {})",
+                    msl_var(a),
+                    msl_var(b),
+                    msl_var(c),
+                    msl_var(d)
+                )
             }
             GpuExpr::SubgroupAddF32(v) => format!("simd_sum({})", msl_var(v)),
             GpuExpr::SubgroupShuffleXorF32 { val, mask }
             | GpuExpr::SubgroupShuffleXorU32 { val, mask } => {
-                format!("simd_shuffle_xor({}, ushort({}))", msl_var(val), msl_var(mask))
+                format!(
+                    "simd_shuffle_xor({}, ushort({}))",
+                    msl_var(val),
+                    msl_var(mask)
+                )
             }
         }
     }
@@ -386,7 +421,14 @@ pub fn verify_msl31_slice_structure(
             "MSL slice missing expected entry signature `{sig}`"
         )));
     }
-    for forbidden in ["#include \"", "#import", "__asm", "asm(", "system(", "popen("] {
+    for forbidden in [
+        "#include \"",
+        "#import",
+        "__asm",
+        "asm(",
+        "system(",
+        "popen(",
+    ] {
         if src.contains(forbidden) {
             return Err(TensorKernelError::SpirvValidation(format!(
                 "MSL slice contains forbidden token `{forbidden}`"
@@ -410,14 +452,18 @@ pub fn verify_msl31_slice_structure(
             b'}' => {
                 brace_depth -= 1;
                 if brace_depth < 0 {
-                    return Err(TensorKernelError::SpirvValidation("MSL unbalanced `}`".into()));
+                    return Err(TensorKernelError::SpirvValidation(
+                        "MSL unbalanced `}`".into(),
+                    ));
                 }
             }
             b'(' => paren_depth += 1,
             b')' => {
                 paren_depth -= 1;
                 if paren_depth < 0 {
-                    return Err(TensorKernelError::SpirvValidation("MSL unbalanced `)`".into()));
+                    return Err(TensorKernelError::SpirvValidation(
+                        "MSL unbalanced `)`".into(),
+                    ));
                 }
             }
             _ => {}
@@ -579,7 +625,8 @@ kernel void noble_coopmat_q4_gemm_batch16_f32(
 
 /// Wave 19: Dedicated Apple Metal 3.1 4-SIMDgroup `32(N) x 16(B) x 128(K)` coalesced `uint4`
 /// hardware `simdgroup_matrix` Q4 GEMM (`arch_id = 1069`, matching Borealis CoopMat `arch_id = 69`).
-pub fn emit_msl_simdgroup_matrix_q4_gemm_b16_64x16() -> Result<MslModuleArtifact, TensorKernelError> {
+pub fn emit_msl_simdgroup_matrix_q4_gemm_b16_64x16() -> Result<MslModuleArtifact, TensorKernelError>
+{
     let entry = "noble_coopmat_q4_gemm_b16_64x16_f32";
     let msl = r#"// Generated by Noble NSSA-GPU Compiler -- Wave 19 Apple Metal 3.1 4-SIMDgroup 32x16x128 Coalesced uint4 Q4 GEMM
 // Expected threadgroup size: (32, 4, 1); Grid: (1, ceil(N/32), ceil(B/16))
@@ -777,9 +824,8 @@ kernel void {entry}(
 }}
 "#
     );
-    let buf_u32 = u32::try_from(storage_buffers).map_err(|_| {
-        TensorKernelError::SpirvValidation("storage_buffers overflow".into())
-    })?;
+    let buf_u32 = u32::try_from(storage_buffers)
+        .map_err(|_| TensorKernelError::SpirvValidation("storage_buffers overflow".into()))?;
     verify_msl31_slice_structure(entry, buf_u32, msl.as_bytes())?;
     let msl_blake3 = blake3::hash(msl.as_bytes()).to_hex().to_string();
     Ok(MslModuleArtifact {
@@ -904,103 +950,21 @@ pub fn unpack_apple_metal_nfat_v3_slice(
     expected_storage_buffers: u32,
     expected_blake3: Option<[u8; 32]>,
 ) -> Result<String, TensorKernelError> {
-    if target_arch_id < NFAT_ARCH_METAL_OFFSET {
-        return Err(TensorKernelError::SpirvValidation(format!(
-            "Apple Metal NFAT arch_id {target_arch_id} below metal offset {NFAT_ARCH_METAL_OFFSET}"
-        )));
-    }
-    if nfat_bytes.len() < METAL_NFAT_HDR_BYTES
-        || nfat_bytes[0..8] != BOREALIS_COOPMAT_NFAT_V3_MAGIC
-    {
-        return Err(TensorKernelError::SpirvValidation(
-            "Apple Metal NFAT v3 bad magic or truncated header".into(),
-        ));
-    }
-    let slice_count = u32::from_le_bytes([
-        nfat_bytes[8],
-        nfat_bytes[9],
-        nfat_bytes[10],
-        nfat_bytes[11],
-    ]) as usize;
-    if slice_count == 0 || nfat_bytes[12..16] != [0, 0, 0, 0] {
-        return Err(TensorKernelError::SpirvValidation(
-            "Apple Metal NFAT v3 invalid slice_count".into(),
-        ));
-    }
-    let dir_end = METAL_NFAT_HDR_BYTES + slice_count * METAL_NFAT_REC_BYTES;
-    if nfat_bytes.len() < dir_end {
-        return Err(TensorKernelError::SpirvValidation(
-            "Apple Metal NFAT v3 truncated directory".into(),
-        ));
-    }
-    for i in 0..slice_count {
-        let rec = METAL_NFAT_HDR_BYTES + i * METAL_NFAT_REC_BYTES;
-        let arch_id = u32::from_le_bytes([
-            nfat_bytes[rec],
-            nfat_bytes[rec + 1],
-            nfat_bytes[rec + 2],
-            nfat_bytes[rec + 3],
-        ]);
-        if arch_id != target_arch_id {
-            continue;
-        }
-        if nfat_bytes[rec + 4..rec + 8] != [0, 0, 0, 0]
-            || nfat_bytes[rec + 24..rec + 32] != [0u8; 8]
-        {
-            return Err(TensorKernelError::SpirvValidation(
-                "Apple Metal NFAT v3 non-zero reserved record bytes".into(),
-            ));
-        }
-        let off = usize::try_from(u64::from_le_bytes([
-            nfat_bytes[rec + 8],
-            nfat_bytes[rec + 9],
-            nfat_bytes[rec + 10],
-            nfat_bytes[rec + 11],
-            nfat_bytes[rec + 12],
-            nfat_bytes[rec + 13],
-            nfat_bytes[rec + 14],
-            nfat_bytes[rec + 15],
-        ]))
-        .map_err(|_| TensorKernelError::SpirvValidation("NFAT v3 offset overflow".into()))?;
-        let len = usize::try_from(u64::from_le_bytes([
-            nfat_bytes[rec + 16],
-            nfat_bytes[rec + 17],
-            nfat_bytes[rec + 18],
-            nfat_bytes[rec + 19],
-            nfat_bytes[rec + 20],
-            nfat_bytes[rec + 21],
-            nfat_bytes[rec + 22],
-            nfat_bytes[rec + 23],
-        ]))
-        .map_err(|_| TensorKernelError::SpirvValidation("NFAT v3 len overflow".into()))?;
-        let end = off
-            .checked_add(len)
-            .ok_or_else(|| TensorKernelError::SpirvValidation("NFAT v3 extent overflow".into()))?;
-        if off < dir_end || !off.is_multiple_of(16) || end > nfat_bytes.len() {
-            return Err(TensorKernelError::SpirvValidation(
-                "Apple Metal NFAT v3 slice bounds invalid".into(),
-            ));
-        }
-        let payload = &nfat_bytes[off..end];
-        let computed = *blake3::hash(payload).as_bytes();
-        if computed != nfat_bytes[rec + 32..rec + 64] {
-            return Err(TensorKernelError::SpirvValidation(
-                "Apple Metal NFAT v3 slice BLAKE3 mismatch".into(),
-            ));
-        }
-        if let Some(pin) = expected_blake3 {
-            if computed != pin {
-                return Err(TensorKernelError::SpirvValidation(
-                    "Apple Metal NFAT v3 pin mismatch".into(),
-                ));
-            }
-        }
-        verify_msl31_slice_structure(expected_entry, expected_storage_buffers, payload)?;
-        let src = std::str::from_utf8(payload)
-            .map_err(|e| TensorKernelError::SpirvValidation(format!("MSL utf8: {e}")))?;
-        return Ok(src.to_string());
-    }
-    Err(TensorKernelError::SpirvValidation(format!(
-        "Apple Metal NFAT v3 arch_id {target_arch_id} not found"
-    )))
+    unpack_nfat_v3_utf8_slice(
+        nfat_bytes,
+        target_arch_id,
+        expected_blake3,
+        &NfatV3Utf8UnpackOpts {
+            base: NfatV3SliceUnpackOpts {
+                label: "Apple Metal NFAT v3",
+                overflow_label: "NFAT v3",
+                check_reserved_bytes: true,
+            },
+            min_arch_id: NFAT_ARCH_METAL_OFFSET,
+            arch_prefix: "Apple Metal NFAT arch_id",
+            offset_label: "metal offset",
+            utf8_label: "MSL",
+        },
+        |payload| verify_msl31_slice_structure(expected_entry, expected_storage_buffers, payload),
+    )
 }

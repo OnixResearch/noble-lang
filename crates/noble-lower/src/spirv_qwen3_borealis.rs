@@ -25,9 +25,9 @@ use noble_ssa::identity::VerificationTier;
 use serde::Serialize;
 
 use crate::spirv_coopmat::{
-    emit_spirv15_borealis_coopmat_32x32_fp16_f32_gemm, emit_spirv15_borealis_coopmat_fp16_f32_gemm,
+    emit_spirv15_borealis_coopmat_32x32_fp16_f32_gemm,
     emit_spirv15_borealis_coopmat_bf16_gemm_batch16_f32,
-    emit_spirv15_borealis_coopmat_q4_f32_gemm,
+    emit_spirv15_borealis_coopmat_fp16_f32_gemm, emit_spirv15_borealis_coopmat_q4_f32_gemm,
     emit_spirv15_borealis_coopmat_q4_gemm_b16_64x16_f32,
     emit_spirv15_borealis_coopmat_q4_gemm_batch16_f32, BOREALIS_COOPMAT_32X32_NFAT_ARCH_ID,
     BOREALIS_COOPMAT_NFAT_ARCH_ID, BOREALIS_COOPMAT_NFAT_V3_MAGIC,
@@ -37,60 +37,43 @@ use crate::spirv_coopmat::{
 use crate::spirv_qwen3_superopt::{
     emit_spirv15_borealis_q4_fused_gate_up_swiglu_uvec4_bf16,
     emit_spirv15_borealis_q4_gemm_prefill4_uvec4_bf16,
-    emit_spirv15_borealis_q4_gemv_uvec4_16lane_bf16,
-    emit_spirv15_borealis_q4_gemv_uvec4_2row_bf16,
-    emit_spirv15_borealis_q4_gemv_uvec4_4row_bf16,
-    emit_spirv15_borealis_rmsnorm_vec4_bf16,
-    BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_UVEC4_ARCH_ID,
-    BOREALIS_Q4_GEMM_PREFILL4_UVEC4_ARCH_ID,
-    BOREALIS_Q4_GEMV_UVEC4_16LANE_ARCH_ID,
-    BOREALIS_Q4_GEMV_UVEC4_2ROW_ARCH_ID,
-    BOREALIS_Q4_GEMV_UVEC4_4ROW_ARCH_ID,
-    BOREALIS_RMSNORM_VEC4_BF16_ARCH_ID,
+    emit_spirv15_borealis_q4_gemv_uvec4_16lane_bf16, emit_spirv15_borealis_q4_gemv_uvec4_2row_bf16,
+    emit_spirv15_borealis_q4_gemv_uvec4_4row_bf16, emit_spirv15_borealis_rmsnorm_vec4_bf16,
+    BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_UVEC4_ARCH_ID, BOREALIS_Q4_GEMM_PREFILL4_UVEC4_ARCH_ID,
+    BOREALIS_Q4_GEMV_UVEC4_16LANE_ARCH_ID, BOREALIS_Q4_GEMV_UVEC4_2ROW_ARCH_ID,
+    BOREALIS_Q4_GEMV_UVEC4_4ROW_ARCH_ID, BOREALIS_RMSNORM_VEC4_BF16_ARCH_ID,
 };
 use crate::spirv_qwen3_superopt_v2::{
-    emit_spirv15_borealis_argmax_vec4_f32,
-    emit_spirv15_borealis_gqa_attn_flash8_vec4,
+    emit_spirv15_borealis_argmax_vec4_f32, emit_spirv15_borealis_gqa_attn_flash8_vec4,
     emit_spirv15_borealis_q4_fused_gate_up_swiglu_1row_uvec4_bf16,
     emit_spirv15_borealis_q4_fused_gate_up_swiglu_8lane_uvec4_bf16,
     emit_spirv15_borealis_q4_gemv_uvec4_32lane_bf16,
     emit_spirv15_borealis_q4_gemv_uvec4_8lane_2row_bf16,
-    emit_spirv15_borealis_q4_gemv_uvec4_8lane_bf16,
-    emit_spirv15_borealis_rmsnorm_reg_vec4_bf16,
-    BOREALIS_ARGMAX_VEC4_F32_ARCH_ID,
-    BOREALIS_GQA_ATTN_FLASH8_VEC4_ARCH_ID,
+    emit_spirv15_borealis_q4_gemv_uvec4_8lane_bf16, emit_spirv15_borealis_rmsnorm_reg_vec4_bf16,
+    BOREALIS_ARGMAX_VEC4_F32_ARCH_ID, BOREALIS_GQA_ATTN_FLASH8_VEC4_ARCH_ID,
     BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_1ROW_UVEC4_ARCH_ID,
-    BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_UVEC4_ARCH_ID,
-    BOREALIS_Q4_GEMV_UVEC4_32LANE_ARCH_ID,
-    BOREALIS_Q4_GEMV_UVEC4_8LANE_2ROW_ARCH_ID,
-    BOREALIS_Q4_GEMV_UVEC4_8LANE_ARCH_ID,
+    BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_UVEC4_ARCH_ID, BOREALIS_Q4_GEMV_UVEC4_32LANE_ARCH_ID,
+    BOREALIS_Q4_GEMV_UVEC4_8LANE_2ROW_ARCH_ID, BOREALIS_Q4_GEMV_UVEC4_8LANE_ARCH_ID,
     BOREALIS_RMSNORM_REG_VEC4_BF16_ARCH_ID,
 };
+use crate::tensor_kernels::{
+    ResidualAssumption, SpirvModuleArtifact, TensorKernelError, SPIRV_MAGIC_NUMBER,
+    SPIRV_VERSION_1_5,
+};
 use crate::tensor_spirv_compiler::{
-    compile_borealis_gqa_flash8_d64,
-    compile_borealis_moe_q4_gemv_uvec4_bf16,
-    compile_borealis_moe_topk_router_f32,
-    compile_borealis_rmsnorm_reg_vec4_4096_bf16,
-    compile_borealis_rope_kv_nonorm_d128,
-    BOREALIS_GQA_ATTN_FLASH8_D64_ARCH_ID,
-    BOREALIS_MOE_Q4_GEMV_UVEC4_BF16_ARCH_ID,
-    BOREALIS_MOE_TOPK_ROUTER_F32_ARCH_ID,
-    BOREALIS_RMSNORM_REG_VEC4_4096_ARCH_ID,
-    BOREALIS_ROPE_KV_NONORM_D128_ARCH_ID,
+    compile_borealis_gqa_flash8_d64, compile_borealis_moe_q4_gemv_uvec4_bf16,
+    compile_borealis_moe_topk_router_f32, compile_borealis_rmsnorm_reg_vec4_4096_bf16,
+    compile_borealis_rope_kv_nonorm_d128, BOREALIS_GQA_ATTN_FLASH8_D64_ARCH_ID,
+    BOREALIS_MOE_Q4_GEMV_UVEC4_BF16_ARCH_ID, BOREALIS_MOE_TOPK_ROUTER_F32_ARCH_ID,
+    BOREALIS_RMSNORM_REG_VEC4_4096_ARCH_ID, BOREALIS_ROPE_KV_NONORM_D128_ARCH_ID,
 };
 use crate::tensor_spirv_v6_ext::{
-    compile_borealis_gqa_attn_flash8_q4kv_d128,
-    compile_borealis_kv_quant_q4_write,
-    compile_borealis_q2_gemv_uvec4_bf16,
-    compile_borealis_q8_gemv_bf16,
-    compile_borealis_spec_verify_argmax_batch4_f32,
-    compile_borealis_ternary158_gemv_uvec4_bf16,
-    BOREALIS_GQA_ATTN_FLASH8_Q4KV_D128_ARCH_ID,
-    BOREALIS_KV_QUANT_Q4_WRITE_ARCH_ID,
-    BOREALIS_Q2_GEMV_UVEC4_BF16_ARCH_ID,
-    BOREALIS_Q8_GEMV_BF16_ARCH_ID,
-    BOREALIS_SPEC_VERIFY_ARGMAX_BATCH4_F32_ARCH_ID,
-    BOREALIS_TERNARY158_GEMV_UVEC4_BF16_ARCH_ID,
+    compile_borealis_gqa_attn_flash8_q4kv_d128, compile_borealis_kv_quant_q4_write,
+    compile_borealis_q2_gemv_uvec4_bf16, compile_borealis_q8_gemv_bf16,
+    compile_borealis_spec_verify_argmax_batch4_f32, compile_borealis_ternary158_gemv_uvec4_bf16,
+    BOREALIS_GQA_ATTN_FLASH8_Q4KV_D128_ARCH_ID, BOREALIS_KV_QUANT_Q4_WRITE_ARCH_ID,
+    BOREALIS_Q2_GEMV_UVEC4_BF16_ARCH_ID, BOREALIS_Q8_GEMV_BF16_ARCH_ID,
+    BOREALIS_SPEC_VERIFY_ARGMAX_BATCH4_F32_ARCH_ID, BOREALIS_TERNARY158_GEMV_UVEC4_BF16_ARCH_ID,
 };
 use crate::tensor_spirv_v7_100x::{
     compile_borealis_gqa_attn_flash8_q4kv_batch_d128,
@@ -98,16 +81,11 @@ use crate::tensor_spirv_v7_100x::{
     compile_borealis_moe_fused_down_reduce_q4_uvec4_bf16,
     compile_borealis_moe_fused_gate_up_swiglu_q2_uvec4_bf16,
     compile_borealis_moe_fused_gate_up_swiglu_q4_uvec4_bf16,
-    compile_borealis_q4_gemm_batch16_uvec4_bf16,
-    compile_borealis_q4_gemm_batch_uvec4_bf16,
-    compile_borealis_rmsnorm_batch_vec4_bf16,
-    BOREALIS_GQA_ATTN_FLASH8_Q4KV_BATCH_D128_ARCH_ID,
-    BOREALIS_MOE_FUSED_DOWN_REDUCE_Q2_ARCH_ID,
-    BOREALIS_MOE_FUSED_DOWN_REDUCE_Q4_ARCH_ID,
-    BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q2_ARCH_ID,
-    BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q4_ARCH_ID,
-    BOREALIS_Q4_GEMM_BATCH16_UVEC4_BF16_ARCH_ID,
-    BOREALIS_Q4_GEMM_BATCH_UVEC4_BF16_ARCH_ID,
+    compile_borealis_q4_gemm_batch16_uvec4_bf16, compile_borealis_q4_gemm_batch_uvec4_bf16,
+    compile_borealis_rmsnorm_batch_vec4_bf16, BOREALIS_GQA_ATTN_FLASH8_Q4KV_BATCH_D128_ARCH_ID,
+    BOREALIS_MOE_FUSED_DOWN_REDUCE_Q2_ARCH_ID, BOREALIS_MOE_FUSED_DOWN_REDUCE_Q4_ARCH_ID,
+    BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q2_ARCH_ID, BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q4_ARCH_ID,
+    BOREALIS_Q4_GEMM_BATCH16_UVEC4_BF16_ARCH_ID, BOREALIS_Q4_GEMM_BATCH_UVEC4_BF16_ARCH_ID,
     BOREALIS_RMSNORM_BATCH_VEC4_BF16_ARCH_ID,
 };
 use crate::tensor_spirv_v8_deepseek::{
@@ -125,7 +103,7 @@ use crate::tensor_spirv_v8_deepseek::{
     compile_borealis_q4_fused_gate_up_swiglu_8lane_2row_uvec4_bf16,
     compile_borealis_residual_rmsnorm_vec4_bf16, compile_borealis_rmsnorm_reg_vec4_2048_bf16,
     BOREALIS_BF16_GEMV_VEC4_ARCH_ID, BOREALIS_GQA_ATTN_FLASH8_Q4KV_SCORE_D128_ARCH_ID,
-    BOREALIS_K_NORM_ROPE_Q4_WRITE_FUSED_ARCH_ID, BOREALIS_KV_Q4_PROMOTE_SLOT_ARCH_ID,
+    BOREALIS_KV_Q4_PROMOTE_SLOT_ARCH_ID, BOREALIS_K_NORM_ROPE_Q4_WRITE_FUSED_ARCH_ID,
     BOREALIS_MLA_ATTN_FLASH8_D192_V128_ARCH_ID,
     BOREALIS_MLA_ATTN_FLASH8_Q4KV_BATCH_D192_V128_ARCH_ID,
     BOREALIS_MLA_KV_NORM_ROPE_LATENT_WRITE_ARCH_ID, BOREALIS_MLA_LATENT_ATTN_FLASH8_D576_ARCH_ID,
@@ -136,10 +114,6 @@ use crate::tensor_spirv_v8_deepseek::{
     BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q4_2ROW_ARCH_ID,
     BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_2ROW_UVEC4_ARCH_ID,
     BOREALIS_RESIDUAL_RMSNORM_VEC4_BF16_ARCH_ID, BOREALIS_RMSNORM_REG_VEC4_2048_ARCH_ID,
-};
-use crate::tensor_kernels::{
-    ResidualAssumption, SpirvModuleArtifact, TensorKernelError, SPIRV_MAGIC_NUMBER,
-    SPIRV_VERSION_1_5,
 };
 
 // NFAT v3 arch IDs for the Qwen3-4B-4bit Borealis compute suite
@@ -260,8 +234,14 @@ pub(crate) const BARRIER_WG_ACQREL: u32 = 0x108;
 pub enum Qwen3SpirvInst {
     OpCapability(u32),
     OpExtension(String),
-    OpExtInstImport { result_id: u32, name: String },
-    OpMemoryModel { addressing: u32, memory: u32 },
+    OpExtInstImport {
+        result_id: u32,
+        name: String,
+    },
+    OpMemoryModel {
+        addressing: u32,
+        memory: u32,
+    },
     OpEntryPoint {
         exec_model: u32,
         entry_id: u32,
@@ -286,32 +266,126 @@ pub enum Qwen3SpirvInst {
     },
     OpTypeVoid(u32),
     OpTypeBool(u32),
-    OpTypeInt { result_id: u32, width: u32, signedness: u32 },
-    OpTypeFloat { result_id: u32, width: u32 },
-    OpTypeVector { result_id: u32, component: u32, count: u32 },
-    OpTypeArray { result_id: u32, element: u32, length_id: u32 },
-    OpTypeRuntimeArray { result_id: u32, element: u32 },
-    OpTypeStruct { result_id: u32, members: Vec<u32> },
-    OpTypePointer { result_id: u32, storage_class: u32, pointee: u32 },
-    OpTypeFunction { result_id: u32, ret: u32, params: Vec<u32> },
-    OpConstant { result_type: u32, result_id: u32, word: u32 },
-    OpVariable { result_type: u32, result_id: u32, storage_class: u32 },
-    OpFunction { result_type: u32, result_id: u32, control: u32, fn_type: u32 },
+    OpTypeInt {
+        result_id: u32,
+        width: u32,
+        signedness: u32,
+    },
+    OpTypeFloat {
+        result_id: u32,
+        width: u32,
+    },
+    OpTypeVector {
+        result_id: u32,
+        component: u32,
+        count: u32,
+    },
+    OpTypeArray {
+        result_id: u32,
+        element: u32,
+        length_id: u32,
+    },
+    OpTypeRuntimeArray {
+        result_id: u32,
+        element: u32,
+    },
+    OpTypeStruct {
+        result_id: u32,
+        members: Vec<u32>,
+    },
+    OpTypePointer {
+        result_id: u32,
+        storage_class: u32,
+        pointee: u32,
+    },
+    OpTypeFunction {
+        result_id: u32,
+        ret: u32,
+        params: Vec<u32>,
+    },
+    OpConstant {
+        result_type: u32,
+        result_id: u32,
+        word: u32,
+    },
+    OpVariable {
+        result_type: u32,
+        result_id: u32,
+        storage_class: u32,
+    },
+    OpFunction {
+        result_type: u32,
+        result_id: u32,
+        control: u32,
+        fn_type: u32,
+    },
     OpLabel(u32),
     OpBranch(u32),
-    OpLoopMerge { merge: u32, cont: u32, control: u32 },
-    OpSelectionMerge { merge: u32, control: u32 },
-    OpBranchConditional { cond: u32, t: u32, f: u32 },
-    OpPhi { result_type: u32, result_id: u32, pairs: Vec<(u32, u32)> },
-    OpAccessChain { result_type: u32, result_id: u32, base: u32, indexes: Vec<u32> },
-    OpLoad { result_type: u32, result_id: u32, ptr: u32 },
-    OpStore { ptr: u32, obj: u32 },
-    OpCompositeConstruct { result_type: u32, result_id: u32, constituents: Vec<u32> },
-    OpCompositeExtract { result_type: u32, result_id: u32, composite: u32, index: u32 },
-    OpConvertFToU { result_type: u32, result_id: u32, val: u32 },
-    OpConvertUToF { result_type: u32, result_id: u32, val: u32 },
-    OpFConvert { result_type: u32, result_id: u32, val: u32 },
-    OpBitcast { result_type: u32, result_id: u32, val: u32 },
+    OpLoopMerge {
+        merge: u32,
+        cont: u32,
+        control: u32,
+    },
+    OpSelectionMerge {
+        merge: u32,
+        control: u32,
+    },
+    OpBranchConditional {
+        cond: u32,
+        t: u32,
+        f: u32,
+    },
+    OpPhi {
+        result_type: u32,
+        result_id: u32,
+        pairs: Vec<(u32, u32)>,
+    },
+    OpAccessChain {
+        result_type: u32,
+        result_id: u32,
+        base: u32,
+        indexes: Vec<u32>,
+    },
+    OpLoad {
+        result_type: u32,
+        result_id: u32,
+        ptr: u32,
+    },
+    OpStore {
+        ptr: u32,
+        obj: u32,
+    },
+    OpCompositeConstruct {
+        result_type: u32,
+        result_id: u32,
+        constituents: Vec<u32>,
+    },
+    OpCompositeExtract {
+        result_type: u32,
+        result_id: u32,
+        composite: u32,
+        index: u32,
+    },
+    OpConvertFToU {
+        result_type: u32,
+        result_id: u32,
+        val: u32,
+    },
+    OpConvertUToF {
+        result_type: u32,
+        result_id: u32,
+        val: u32,
+    },
+    OpFConvert {
+        result_type: u32,
+        result_id: u32,
+        val: u32,
+    },
+    OpBitcast {
+        result_type: u32,
+        result_id: u32,
+        val: u32,
+    },
     OpBitFieldUExtract {
         result_type: u32,
         result_id: u32,
@@ -319,9 +393,25 @@ pub enum Qwen3SpirvInst {
         offset: u32,
         count: u32,
     },
-    OpFNegate { result_type: u32, result_id: u32, val: u32 },
-    OpBinary { opcode: u16, result_type: u32, result_id: u32, lhs: u32, rhs: u32 },
-    OpSelect { result_type: u32, result_id: u32, cond: u32, obj1: u32, obj2: u32 },
+    OpFNegate {
+        result_type: u32,
+        result_id: u32,
+        val: u32,
+    },
+    OpBinary {
+        opcode: u16,
+        result_type: u32,
+        result_id: u32,
+        lhs: u32,
+        rhs: u32,
+    },
+    OpSelect {
+        result_type: u32,
+        result_id: u32,
+        cond: u32,
+        obj1: u32,
+        obj2: u32,
+    },
     OpExtInst {
         result_type: u32,
         result_id: u32,
@@ -329,7 +419,11 @@ pub enum Qwen3SpirvInst {
         inst: u32,
         operands: Vec<u32>,
     },
-    OpControlBarrier { exec_scope: u32, mem_scope: u32, semantics: u32 },
+    OpControlBarrier {
+        exec_scope: u32,
+        mem_scope: u32,
+        semantics: u32,
+    },
     OpGroupNonUniformShuffleXor {
         result_type: u32,
         result_id: u32,
@@ -457,7 +551,11 @@ impl Qwen3SpirvInst {
                 result_id,
                 storage_class,
                 pointee,
-            } => push_words(out, OP_TYPE_POINTER, &[*result_id, *storage_class, *pointee]),
+            } => push_words(
+                out,
+                OP_TYPE_POINTER,
+                &[*result_id, *storage_class, *pointee],
+            ),
             Self::OpTypeFunction {
                 result_id,
                 ret,
@@ -476,7 +574,11 @@ impl Qwen3SpirvInst {
                 result_type,
                 result_id,
                 storage_class,
-            } => push_words(out, OP_VARIABLE, &[*result_type, *result_id, *storage_class]),
+            } => push_words(
+                out,
+                OP_VARIABLE,
+                &[*result_type, *result_id, *storage_class],
+            ),
             Self::OpFunction {
                 result_type,
                 result_id,
@@ -616,7 +718,11 @@ impl Qwen3SpirvInst {
                 exec_scope,
                 mem_scope,
                 semantics,
-            } => push_words(out, OP_CONTROL_BARRIER, &[*exec_scope, *mem_scope, *semantics]),
+            } => push_words(
+                out,
+                OP_CONTROL_BARRIER,
+                &[*exec_scope, *mem_scope, *semantics],
+            ),
             Self::OpGroupNonUniformShuffleXor {
                 result_type,
                 result_id,
@@ -965,87 +1071,324 @@ const NFAT_REC_BYTES: usize = 64;
 /// multi-slice `NFAT` v3 container (`b"NFAT\x03\x00\x00\x00"`), verifying round-trip extraction.
 pub fn pack_borealis_qwen3_full_nfat_v3() -> Result<BorealisQwen3NfatV3Bundle, TensorKernelError> {
     let items: Vec<(u32, SpirvModuleArtifact)> = vec![
-        (BOREALIS_COOPMAT_NFAT_ARCH_ID, emit_spirv15_borealis_coopmat_fp16_f32_gemm()?),
-        (BOREALIS_COOPMAT_32X32_NFAT_ARCH_ID, emit_spirv15_borealis_coopmat_32x32_fp16_f32_gemm()?),
-        (BOREALIS_COOPMAT_Q4_NFAT_ARCH_ID, emit_spirv15_borealis_coopmat_q4_f32_gemm()?),
-        (BOREALIS_Q4_GEMV_BF16_ARCH_ID, emit_spirv15_borealis_q4_gemv_bf16()?),
-        (BOREALIS_RMSNORM_BF16_ARCH_ID, emit_spirv15_borealis_rmsnorm_bf16()?),
-        (BOREALIS_QK_NORM_ROPE_KV_ARCH_ID, emit_spirv15_borealis_qk_norm_rope_kv()?),
-        (BOREALIS_GQA_ATTN_DECODE_ARCH_ID, emit_spirv15_borealis_gqa_attn_decode()?),
+        (
+            BOREALIS_COOPMAT_NFAT_ARCH_ID,
+            emit_spirv15_borealis_coopmat_fp16_f32_gemm()?,
+        ),
+        (
+            BOREALIS_COOPMAT_32X32_NFAT_ARCH_ID,
+            emit_spirv15_borealis_coopmat_32x32_fp16_f32_gemm()?,
+        ),
+        (
+            BOREALIS_COOPMAT_Q4_NFAT_ARCH_ID,
+            emit_spirv15_borealis_coopmat_q4_f32_gemm()?,
+        ),
+        (
+            BOREALIS_Q4_GEMV_BF16_ARCH_ID,
+            emit_spirv15_borealis_q4_gemv_bf16()?,
+        ),
+        (
+            BOREALIS_RMSNORM_BF16_ARCH_ID,
+            emit_spirv15_borealis_rmsnorm_bf16()?,
+        ),
+        (
+            BOREALIS_QK_NORM_ROPE_KV_ARCH_ID,
+            emit_spirv15_borealis_qk_norm_rope_kv()?,
+        ),
+        (
+            BOREALIS_GQA_ATTN_DECODE_ARCH_ID,
+            emit_spirv15_borealis_gqa_attn_decode()?,
+        ),
         (BOREALIS_SWIGLU_ARCH_ID, emit_spirv15_borealis_swiglu()?),
         (BOREALIS_EMBED_Q4_ARCH_ID, emit_spirv15_borealis_embed_q4()?),
-        (BOREALIS_ARGMAX_F32_ARCH_ID, emit_spirv15_borealis_argmax_f32()?),
-        (BOREALIS_Q4_GEMV_UVEC4_16LANE_ARCH_ID, emit_spirv15_borealis_q4_gemv_uvec4_16lane_bf16()?),
-        (BOREALIS_Q4_GEMV_UVEC4_2ROW_ARCH_ID, emit_spirv15_borealis_q4_gemv_uvec4_2row_bf16()?),
-        (BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_UVEC4_ARCH_ID, emit_spirv15_borealis_q4_fused_gate_up_swiglu_uvec4_bf16()?),
-        (BOREALIS_RMSNORM_VEC4_BF16_ARCH_ID, emit_spirv15_borealis_rmsnorm_vec4_bf16()?),
-        (BOREALIS_Q4_GEMV_UVEC4_4ROW_ARCH_ID, emit_spirv15_borealis_q4_gemv_uvec4_4row_bf16()?),
-        (BOREALIS_Q4_GEMM_PREFILL4_UVEC4_ARCH_ID, emit_spirv15_borealis_q4_gemm_prefill4_uvec4_bf16()?),
-        (BOREALIS_GQA_ATTN_FLASH8_VEC4_ARCH_ID, emit_spirv15_borealis_gqa_attn_flash8_vec4()?),
-        (BOREALIS_ARGMAX_VEC4_F32_ARCH_ID, emit_spirv15_borealis_argmax_vec4_f32()?),
-        (BOREALIS_Q4_GEMV_UVEC4_32LANE_ARCH_ID, emit_spirv15_borealis_q4_gemv_uvec4_32lane_bf16()?),
-        (BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_1ROW_UVEC4_ARCH_ID, emit_spirv15_borealis_q4_fused_gate_up_swiglu_1row_uvec4_bf16()?),
-        (BOREALIS_RMSNORM_REG_VEC4_BF16_ARCH_ID, emit_spirv15_borealis_rmsnorm_reg_vec4_bf16()?),
-        (BOREALIS_Q4_GEMV_UVEC4_8LANE_ARCH_ID, emit_spirv15_borealis_q4_gemv_uvec4_8lane_bf16()?),
-        (BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_UVEC4_ARCH_ID, emit_spirv15_borealis_q4_fused_gate_up_swiglu_8lane_uvec4_bf16()?),
-        (BOREALIS_Q4_GEMV_UVEC4_8LANE_2ROW_ARCH_ID, emit_spirv15_borealis_q4_gemv_uvec4_8lane_2row_bf16()?),
-        (BOREALIS_MOE_Q4_GEMV_UVEC4_BF16_ARCH_ID, compile_borealis_moe_q4_gemv_uvec4_bf16()?),
-        (BOREALIS_MOE_TOPK_ROUTER_F32_ARCH_ID, compile_borealis_moe_topk_router_f32()?),
-        (BOREALIS_ROPE_KV_NONORM_D128_ARCH_ID, compile_borealis_rope_kv_nonorm_d128()?),
-        (BOREALIS_GQA_ATTN_FLASH8_D64_ARCH_ID, compile_borealis_gqa_flash8_d64()?),
-        (BOREALIS_RMSNORM_REG_VEC4_4096_ARCH_ID, compile_borealis_rmsnorm_reg_vec4_4096_bf16()?),
-        (BOREALIS_Q2_GEMV_UVEC4_BF16_ARCH_ID, compile_borealis_q2_gemv_uvec4_bf16()?),
-        (BOREALIS_TERNARY158_GEMV_UVEC4_BF16_ARCH_ID, compile_borealis_ternary158_gemv_uvec4_bf16()?),
-        (BOREALIS_KV_QUANT_Q4_WRITE_ARCH_ID, compile_borealis_kv_quant_q4_write()?),
-        (BOREALIS_GQA_ATTN_FLASH8_Q4KV_D128_ARCH_ID, compile_borealis_gqa_attn_flash8_q4kv_d128()?),
-        (BOREALIS_SPEC_VERIFY_ARGMAX_BATCH4_F32_ARCH_ID, compile_borealis_spec_verify_argmax_batch4_f32()?),
-        (BOREALIS_Q8_GEMV_BF16_ARCH_ID, compile_borealis_q8_gemv_bf16()?),
-        (BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q4_ARCH_ID, compile_borealis_moe_fused_gate_up_swiglu_q4_uvec4_bf16()?),
-        (BOREALIS_MOE_FUSED_DOWN_REDUCE_Q4_ARCH_ID, compile_borealis_moe_fused_down_reduce_q4_uvec4_bf16()?),
-        (BOREALIS_Q4_GEMM_BATCH_UVEC4_BF16_ARCH_ID, compile_borealis_q4_gemm_batch_uvec4_bf16()?),
-        (BOREALIS_RMSNORM_BATCH_VEC4_BF16_ARCH_ID, compile_borealis_rmsnorm_batch_vec4_bf16()?),
-        (BOREALIS_GQA_ATTN_FLASH8_Q4KV_BATCH_D128_ARCH_ID, compile_borealis_gqa_attn_flash8_q4kv_batch_d128()?),
-        (BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q2_ARCH_ID, compile_borealis_moe_fused_gate_up_swiglu_q2_uvec4_bf16()?),
-        (BOREALIS_MOE_FUSED_DOWN_REDUCE_Q2_ARCH_ID, compile_borealis_moe_fused_down_reduce_q2_uvec4_bf16()?),
-        (BOREALIS_Q4_GEMM_BATCH16_UVEC4_BF16_ARCH_ID, compile_borealis_q4_gemm_batch16_uvec4_bf16()?),
-        (BOREALIS_BF16_GEMV_VEC4_ARCH_ID, compile_borealis_bf16_gemv_vec4()?),
-        (BOREALIS_MLA_QK_ROPE_D192_KV_PACK_ARCH_ID, compile_borealis_mla_qk_rope_d192_kv_pack()?),
-        (BOREALIS_MLA_ATTN_FLASH8_D192_V128_ARCH_ID, compile_borealis_mla_attn_flash8_d192_v128()?),
-        (BOREALIS_MLA_ATTN_FLASH8_Q4KV_BATCH_D192_V128_ARCH_ID, compile_borealis_mla_attn_flash8_q4kv_batch_d192_v128()?),
-        (BOREALIS_COOPMAT_Q4_GEMM_BATCH16_ARCH_ID, emit_spirv15_borealis_coopmat_q4_gemm_batch16_f32()?),
-        (BOREALIS_MLA_KV_NORM_ROPE_LATENT_WRITE_ARCH_ID, compile_borealis_mla_kv_norm_rope_latent_write()?),
-        (BOREALIS_MLA_Q_ABSORB_ROPE_D576_ARCH_ID, compile_borealis_mla_q_absorb_rope_d576()?),
-        (BOREALIS_MLA_LATENT_ATTN_FLASH8_D576_ARCH_ID, compile_borealis_mla_latent_attn_flash8_d576()?),
-        (BOREALIS_MLA_V_ABSORB_BF16_ARCH_ID, compile_borealis_mla_v_absorb_bf16()?),
-        (BOREALIS_RESIDUAL_RMSNORM_VEC4_BF16_ARCH_ID, compile_borealis_residual_rmsnorm_vec4_bf16()?),
-        (BOREALIS_K_NORM_ROPE_Q4_WRITE_FUSED_ARCH_ID, compile_borealis_k_norm_rope_q4_write_fused()?),
-        (BOREALIS_KV_Q4_PROMOTE_SLOT_ARCH_ID, compile_borealis_kv_q4_promote_slot()?),
-        (BOREALIS_GQA_ATTN_FLASH8_Q4KV_SCORE_D128_ARCH_ID, compile_borealis_gqa_attn_flash8_q4kv_score_d128()?),
-        (BOREALIS_MOE_BATCHED_GATE_UP_SWIGLU_Q4_ARCH_ID, compile_borealis_moe_batched_gate_up_swiglu_q4_uvec4_bf16()?),
-        (BOREALIS_MOE_BATCHED_DOWN_REDUCE_Q4_ARCH_ID, compile_borealis_moe_batched_down_reduce_q4_uvec4_bf16()?),
-        (BOREALIS_RMSNORM_REG_VEC4_2048_ARCH_ID, compile_borealis_rmsnorm_reg_vec4_2048_bf16()?),
-        (BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q4_2ROW_ARCH_ID, compile_borealis_moe_fused_gate_up_swiglu_q4_2row_uvec4_bf16()?),
-        (BOREALIS_MOE_FUSED_DOWN_REDUCE_Q4_16LANE_ARCH_ID, compile_borealis_moe_fused_down_reduce_q4_16lane_uvec4_bf16()?),
-        (BOREALIS_MLA_V_ABSORB_2ROW_BF16_ARCH_ID, compile_borealis_mla_v_absorb_2row_bf16()?),
-        (BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_2ROW_UVEC4_ARCH_ID, compile_borealis_q4_fused_gate_up_swiglu_8lane_2row_uvec4_bf16()?),
-        (BOREALIS_COOPMAT_Q4_GEMM_B16_64X16_ARCH_ID, emit_spirv15_borealis_coopmat_q4_gemm_b16_64x16_f32()?),
-        (70u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(70)?),
-        (71u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(71)?),
-        (72u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(72)?),
-        (73u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(73)?),
-        (74u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(74)?),
-        (75u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(75)?),
-        (76u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(76)?),
-        (77u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(77)?),
-        (78u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(78)?),
-        (79u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(79)?),
-        (80u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(80)?),
-        (81u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(81)?),
-        (82u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(82)?),
-        (83u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(83)?),
-        (84u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(84)?),
-        (85u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(85)?),
-        (86u32, emit_spirv15_borealis_coopmat_bf16_gemm_batch16_f32()?),
+        (
+            BOREALIS_ARGMAX_F32_ARCH_ID,
+            emit_spirv15_borealis_argmax_f32()?,
+        ),
+        (
+            BOREALIS_Q4_GEMV_UVEC4_16LANE_ARCH_ID,
+            emit_spirv15_borealis_q4_gemv_uvec4_16lane_bf16()?,
+        ),
+        (
+            BOREALIS_Q4_GEMV_UVEC4_2ROW_ARCH_ID,
+            emit_spirv15_borealis_q4_gemv_uvec4_2row_bf16()?,
+        ),
+        (
+            BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_UVEC4_ARCH_ID,
+            emit_spirv15_borealis_q4_fused_gate_up_swiglu_uvec4_bf16()?,
+        ),
+        (
+            BOREALIS_RMSNORM_VEC4_BF16_ARCH_ID,
+            emit_spirv15_borealis_rmsnorm_vec4_bf16()?,
+        ),
+        (
+            BOREALIS_Q4_GEMV_UVEC4_4ROW_ARCH_ID,
+            emit_spirv15_borealis_q4_gemv_uvec4_4row_bf16()?,
+        ),
+        (
+            BOREALIS_Q4_GEMM_PREFILL4_UVEC4_ARCH_ID,
+            emit_spirv15_borealis_q4_gemm_prefill4_uvec4_bf16()?,
+        ),
+        (
+            BOREALIS_GQA_ATTN_FLASH8_VEC4_ARCH_ID,
+            emit_spirv15_borealis_gqa_attn_flash8_vec4()?,
+        ),
+        (
+            BOREALIS_ARGMAX_VEC4_F32_ARCH_ID,
+            emit_spirv15_borealis_argmax_vec4_f32()?,
+        ),
+        (
+            BOREALIS_Q4_GEMV_UVEC4_32LANE_ARCH_ID,
+            emit_spirv15_borealis_q4_gemv_uvec4_32lane_bf16()?,
+        ),
+        (
+            BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_1ROW_UVEC4_ARCH_ID,
+            emit_spirv15_borealis_q4_fused_gate_up_swiglu_1row_uvec4_bf16()?,
+        ),
+        (
+            BOREALIS_RMSNORM_REG_VEC4_BF16_ARCH_ID,
+            emit_spirv15_borealis_rmsnorm_reg_vec4_bf16()?,
+        ),
+        (
+            BOREALIS_Q4_GEMV_UVEC4_8LANE_ARCH_ID,
+            emit_spirv15_borealis_q4_gemv_uvec4_8lane_bf16()?,
+        ),
+        (
+            BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_UVEC4_ARCH_ID,
+            emit_spirv15_borealis_q4_fused_gate_up_swiglu_8lane_uvec4_bf16()?,
+        ),
+        (
+            BOREALIS_Q4_GEMV_UVEC4_8LANE_2ROW_ARCH_ID,
+            emit_spirv15_borealis_q4_gemv_uvec4_8lane_2row_bf16()?,
+        ),
+        (
+            BOREALIS_MOE_Q4_GEMV_UVEC4_BF16_ARCH_ID,
+            compile_borealis_moe_q4_gemv_uvec4_bf16()?,
+        ),
+        (
+            BOREALIS_MOE_TOPK_ROUTER_F32_ARCH_ID,
+            compile_borealis_moe_topk_router_f32()?,
+        ),
+        (
+            BOREALIS_ROPE_KV_NONORM_D128_ARCH_ID,
+            compile_borealis_rope_kv_nonorm_d128()?,
+        ),
+        (
+            BOREALIS_GQA_ATTN_FLASH8_D64_ARCH_ID,
+            compile_borealis_gqa_flash8_d64()?,
+        ),
+        (
+            BOREALIS_RMSNORM_REG_VEC4_4096_ARCH_ID,
+            compile_borealis_rmsnorm_reg_vec4_4096_bf16()?,
+        ),
+        (
+            BOREALIS_Q2_GEMV_UVEC4_BF16_ARCH_ID,
+            compile_borealis_q2_gemv_uvec4_bf16()?,
+        ),
+        (
+            BOREALIS_TERNARY158_GEMV_UVEC4_BF16_ARCH_ID,
+            compile_borealis_ternary158_gemv_uvec4_bf16()?,
+        ),
+        (
+            BOREALIS_KV_QUANT_Q4_WRITE_ARCH_ID,
+            compile_borealis_kv_quant_q4_write()?,
+        ),
+        (
+            BOREALIS_GQA_ATTN_FLASH8_Q4KV_D128_ARCH_ID,
+            compile_borealis_gqa_attn_flash8_q4kv_d128()?,
+        ),
+        (
+            BOREALIS_SPEC_VERIFY_ARGMAX_BATCH4_F32_ARCH_ID,
+            compile_borealis_spec_verify_argmax_batch4_f32()?,
+        ),
+        (
+            BOREALIS_Q8_GEMV_BF16_ARCH_ID,
+            compile_borealis_q8_gemv_bf16()?,
+        ),
+        (
+            BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q4_ARCH_ID,
+            compile_borealis_moe_fused_gate_up_swiglu_q4_uvec4_bf16()?,
+        ),
+        (
+            BOREALIS_MOE_FUSED_DOWN_REDUCE_Q4_ARCH_ID,
+            compile_borealis_moe_fused_down_reduce_q4_uvec4_bf16()?,
+        ),
+        (
+            BOREALIS_Q4_GEMM_BATCH_UVEC4_BF16_ARCH_ID,
+            compile_borealis_q4_gemm_batch_uvec4_bf16()?,
+        ),
+        (
+            BOREALIS_RMSNORM_BATCH_VEC4_BF16_ARCH_ID,
+            compile_borealis_rmsnorm_batch_vec4_bf16()?,
+        ),
+        (
+            BOREALIS_GQA_ATTN_FLASH8_Q4KV_BATCH_D128_ARCH_ID,
+            compile_borealis_gqa_attn_flash8_q4kv_batch_d128()?,
+        ),
+        (
+            BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q2_ARCH_ID,
+            compile_borealis_moe_fused_gate_up_swiglu_q2_uvec4_bf16()?,
+        ),
+        (
+            BOREALIS_MOE_FUSED_DOWN_REDUCE_Q2_ARCH_ID,
+            compile_borealis_moe_fused_down_reduce_q2_uvec4_bf16()?,
+        ),
+        (
+            BOREALIS_Q4_GEMM_BATCH16_UVEC4_BF16_ARCH_ID,
+            compile_borealis_q4_gemm_batch16_uvec4_bf16()?,
+        ),
+        (
+            BOREALIS_BF16_GEMV_VEC4_ARCH_ID,
+            compile_borealis_bf16_gemv_vec4()?,
+        ),
+        (
+            BOREALIS_MLA_QK_ROPE_D192_KV_PACK_ARCH_ID,
+            compile_borealis_mla_qk_rope_d192_kv_pack()?,
+        ),
+        (
+            BOREALIS_MLA_ATTN_FLASH8_D192_V128_ARCH_ID,
+            compile_borealis_mla_attn_flash8_d192_v128()?,
+        ),
+        (
+            BOREALIS_MLA_ATTN_FLASH8_Q4KV_BATCH_D192_V128_ARCH_ID,
+            compile_borealis_mla_attn_flash8_q4kv_batch_d192_v128()?,
+        ),
+        (
+            BOREALIS_COOPMAT_Q4_GEMM_BATCH16_ARCH_ID,
+            emit_spirv15_borealis_coopmat_q4_gemm_batch16_f32()?,
+        ),
+        (
+            BOREALIS_MLA_KV_NORM_ROPE_LATENT_WRITE_ARCH_ID,
+            compile_borealis_mla_kv_norm_rope_latent_write()?,
+        ),
+        (
+            BOREALIS_MLA_Q_ABSORB_ROPE_D576_ARCH_ID,
+            compile_borealis_mla_q_absorb_rope_d576()?,
+        ),
+        (
+            BOREALIS_MLA_LATENT_ATTN_FLASH8_D576_ARCH_ID,
+            compile_borealis_mla_latent_attn_flash8_d576()?,
+        ),
+        (
+            BOREALIS_MLA_V_ABSORB_BF16_ARCH_ID,
+            compile_borealis_mla_v_absorb_bf16()?,
+        ),
+        (
+            BOREALIS_RESIDUAL_RMSNORM_VEC4_BF16_ARCH_ID,
+            compile_borealis_residual_rmsnorm_vec4_bf16()?,
+        ),
+        (
+            BOREALIS_K_NORM_ROPE_Q4_WRITE_FUSED_ARCH_ID,
+            compile_borealis_k_norm_rope_q4_write_fused()?,
+        ),
+        (
+            BOREALIS_KV_Q4_PROMOTE_SLOT_ARCH_ID,
+            compile_borealis_kv_q4_promote_slot()?,
+        ),
+        (
+            BOREALIS_GQA_ATTN_FLASH8_Q4KV_SCORE_D128_ARCH_ID,
+            compile_borealis_gqa_attn_flash8_q4kv_score_d128()?,
+        ),
+        (
+            BOREALIS_MOE_BATCHED_GATE_UP_SWIGLU_Q4_ARCH_ID,
+            compile_borealis_moe_batched_gate_up_swiglu_q4_uvec4_bf16()?,
+        ),
+        (
+            BOREALIS_MOE_BATCHED_DOWN_REDUCE_Q4_ARCH_ID,
+            compile_borealis_moe_batched_down_reduce_q4_uvec4_bf16()?,
+        ),
+        (
+            BOREALIS_RMSNORM_REG_VEC4_2048_ARCH_ID,
+            compile_borealis_rmsnorm_reg_vec4_2048_bf16()?,
+        ),
+        (
+            BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q4_2ROW_ARCH_ID,
+            compile_borealis_moe_fused_gate_up_swiglu_q4_2row_uvec4_bf16()?,
+        ),
+        (
+            BOREALIS_MOE_FUSED_DOWN_REDUCE_Q4_16LANE_ARCH_ID,
+            compile_borealis_moe_fused_down_reduce_q4_16lane_uvec4_bf16()?,
+        ),
+        (
+            BOREALIS_MLA_V_ABSORB_2ROW_BF16_ARCH_ID,
+            compile_borealis_mla_v_absorb_2row_bf16()?,
+        ),
+        (
+            BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_2ROW_UVEC4_ARCH_ID,
+            compile_borealis_q4_fused_gate_up_swiglu_8lane_2row_uvec4_bf16()?,
+        ),
+        (
+            BOREALIS_COOPMAT_Q4_GEMM_B16_64X16_ARCH_ID,
+            emit_spirv15_borealis_coopmat_q4_gemm_b16_64x16_f32()?,
+        ),
+        (
+            70u32,
+            crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(70)?,
+        ),
+        (
+            71u32,
+            crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(71)?,
+        ),
+        (
+            72u32,
+            crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(72)?,
+        ),
+        (
+            73u32,
+            crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(73)?,
+        ),
+        (
+            74u32,
+            crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(74)?,
+        ),
+        (
+            75u32,
+            crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(75)?,
+        ),
+        (
+            76u32,
+            crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(76)?,
+        ),
+        (
+            77u32,
+            crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(77)?,
+        ),
+        (
+            78u32,
+            crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(78)?,
+        ),
+        (
+            79u32,
+            crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(79)?,
+        ),
+        (
+            80u32,
+            crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(80)?,
+        ),
+        (
+            81u32,
+            crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(81)?,
+        ),
+        (
+            82u32,
+            crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(82)?,
+        ),
+        (
+            83u32,
+            crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(83)?,
+        ),
+        (
+            84u32,
+            crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(84)?,
+        ),
+        (
+            85u32,
+            crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(85)?,
+        ),
+        (
+            86u32,
+            emit_spirv15_borealis_coopmat_bf16_gemm_batch16_f32()?,
+        ),
     ];
 
     let count = items.len();
@@ -1098,60 +1441,162 @@ pub fn pack_borealis_qwen3_full_nfat_v3() -> Result<BorealisQwen3NfatV3Bundle, T
     })
 }
 
+/// Configuration for fail-closed `NFAT` v3 slice extraction, preserving target-specific
+/// diagnostic prefixes and reserved-byte enforcement.
+pub(crate) struct NfatV3SliceUnpackOpts<'a> {
+    pub(crate) label: &'a str,
+    pub(crate) overflow_label: &'a str,
+    pub(crate) check_reserved_bytes: bool,
+}
+
+/// Fail-closed extractor returning the verified raw slice payload `&'a [u8]` for `target_arch_id`
+/// inside a single- or multi-slice `NFAT` v3 container.
+pub(crate) fn extract_nfat_v3_slice_payload<'a>(
+    nfat_bytes: &'a [u8],
+    target_arch_id: u32,
+    expected_blake3: Option<[u8; 32]>,
+    opts: &NfatV3SliceUnpackOpts<'_>,
+) -> Result<&'a [u8], TensorKernelError> {
+    let label = opts.label;
+    let ovf = opts.overflow_label;
+    if nfat_bytes.len() < NFAT_HDR_BYTES || nfat_bytes[0..8] != BOREALIS_COOPMAT_NFAT_V3_MAGIC {
+        return Err(TensorKernelError::SpirvValidation(format!(
+            "{label} bad magic or truncated header"
+        )));
+    }
+    let slice_count =
+        u32::from_le_bytes([nfat_bytes[8], nfat_bytes[9], nfat_bytes[10], nfat_bytes[11]]) as usize;
+    if slice_count == 0 || nfat_bytes[12..16] != [0, 0, 0, 0] {
+        return Err(TensorKernelError::SpirvValidation(format!(
+            "{label} invalid slice_count"
+        )));
+    }
+    let dir_end = NFAT_HDR_BYTES + slice_count * NFAT_REC_BYTES;
+    if nfat_bytes.len() < dir_end {
+        return Err(TensorKernelError::SpirvValidation(format!(
+            "{label} truncated directory"
+        )));
+    }
+    for i in 0..slice_count {
+        let rec = NFAT_HDR_BYTES + i * NFAT_REC_BYTES;
+        let arch_id = u32::from_le_bytes([
+            nfat_bytes[rec],
+            nfat_bytes[rec + 1],
+            nfat_bytes[rec + 2],
+            nfat_bytes[rec + 3],
+        ]);
+        if arch_id != target_arch_id {
+            continue;
+        }
+        if opts.check_reserved_bytes
+            && (nfat_bytes[rec + 4..rec + 8] != [0, 0, 0, 0]
+                || nfat_bytes[rec + 24..rec + 32] != [0u8; 8])
+        {
+            return Err(TensorKernelError::SpirvValidation(format!(
+                "{label} non-zero reserved record bytes"
+            )));
+        }
+        let off = usize::try_from(u64::from_le_bytes([
+            nfat_bytes[rec + 8],
+            nfat_bytes[rec + 9],
+            nfat_bytes[rec + 10],
+            nfat_bytes[rec + 11],
+            nfat_bytes[rec + 12],
+            nfat_bytes[rec + 13],
+            nfat_bytes[rec + 14],
+            nfat_bytes[rec + 15],
+        ]))
+        .map_err(|_| TensorKernelError::SpirvValidation(format!("{ovf} offset overflow")))?;
+        let len = usize::try_from(u64::from_le_bytes([
+            nfat_bytes[rec + 16],
+            nfat_bytes[rec + 17],
+            nfat_bytes[rec + 18],
+            nfat_bytes[rec + 19],
+            nfat_bytes[rec + 20],
+            nfat_bytes[rec + 21],
+            nfat_bytes[rec + 22],
+            nfat_bytes[rec + 23],
+        ]))
+        .map_err(|_| TensorKernelError::SpirvValidation(format!("{ovf} len overflow")))?;
+        let end = off
+            .checked_add(len)
+            .ok_or_else(|| TensorKernelError::SpirvValidation(format!("{ovf} extent overflow")))?;
+        if off < dir_end || !off.is_multiple_of(16) || end > nfat_bytes.len() {
+            return Err(TensorKernelError::SpirvValidation(format!(
+                "{label} slice bounds invalid"
+            )));
+        }
+        let payload = &nfat_bytes[off..end];
+        let computed = *blake3::hash(payload).as_bytes();
+        if computed != nfat_bytes[rec + 32..rec + 64] {
+            return Err(TensorKernelError::SpirvValidation(format!(
+                "{label} slice BLAKE3 mismatch"
+            )));
+        }
+        if let Some(pin) = expected_blake3 {
+            if computed != pin {
+                return Err(TensorKernelError::SpirvValidation(format!(
+                    "{label} pin mismatch"
+                )));
+            }
+        }
+        return Ok(payload);
+    }
+    Err(TensorKernelError::SpirvValidation(format!(
+        "{label} arch_id {target_arch_id} not found"
+    )))
+}
+
+/// Configuration for fail-closed UTF-8 GPU source (`MSL` / `PTX`) `NFAT` v3 slice extraction.
+pub(crate) struct NfatV3Utf8UnpackOpts<'a> {
+    pub(crate) base: NfatV3SliceUnpackOpts<'a>,
+    pub(crate) min_arch_id: u32,
+    pub(crate) arch_prefix: &'a str,
+    pub(crate) offset_label: &'a str,
+    pub(crate) utf8_label: &'a str,
+}
+
+/// Fail-closed extractor for UTF-8 GPU source slices (`MSL` / `PTX`) inside `NFAT` v3.
+pub(crate) fn unpack_nfat_v3_utf8_slice(
+    nfat_bytes: &[u8],
+    target_arch_id: u32,
+    expected_blake3: Option<[u8; 32]>,
+    opts: &NfatV3Utf8UnpackOpts<'_>,
+    validate: impl FnOnce(&[u8]) -> Result<(), TensorKernelError>,
+) -> Result<String, TensorKernelError> {
+    if target_arch_id < opts.min_arch_id {
+        return Err(TensorKernelError::SpirvValidation(format!(
+            "{} {target_arch_id} below {} {}",
+            opts.arch_prefix, opts.offset_label, opts.min_arch_id
+        )));
+    }
+    let payload =
+        extract_nfat_v3_slice_payload(nfat_bytes, target_arch_id, expected_blake3, &opts.base)?;
+    validate(payload)?;
+    let src = std::str::from_utf8(payload).map_err(|e| {
+        TensorKernelError::SpirvValidation(format!("{} utf8: {e}", opts.utf8_label))
+    })?;
+    Ok(src.to_string())
+}
+
 /// Fail-closed extractor for a specific `arch_id` slice inside a single- or multi-slice `NFAT` v3.
 pub fn unpack_multi_nfat_v3_slice(
     nfat_bytes: &[u8],
     target_arch_id: u32,
     expected_spirv_blake3: Option<[u8; 32]>,
 ) -> Result<Vec<u8>, TensorKernelError> {
-    if nfat_bytes.len() < NFAT_HDR_BYTES || nfat_bytes[0..8] != BOREALIS_COOPMAT_NFAT_V3_MAGIC {
-        return Err(TensorKernelError::SpirvValidation("NFAT v3 bad magic or truncated header".into()));
-    }
-    let slice_count = u32::from_le_bytes([nfat_bytes[8], nfat_bytes[9], nfat_bytes[10], nfat_bytes[11]]) as usize;
-    if slice_count == 0 || nfat_bytes[12..16] != [0, 0, 0, 0] {
-        return Err(TensorKernelError::SpirvValidation("NFAT v3 invalid slice_count".into()));
-    }
-    let dir_end = NFAT_HDR_BYTES + slice_count * NFAT_REC_BYTES;
-    if nfat_bytes.len() < dir_end {
-        return Err(TensorKernelError::SpirvValidation("NFAT v3 truncated directory".into()));
-    }
-    for i in 0..slice_count {
-        let rec = NFAT_HDR_BYTES + i * NFAT_REC_BYTES;
-        let arch_id = u32::from_le_bytes([nfat_bytes[rec], nfat_bytes[rec + 1], nfat_bytes[rec + 2], nfat_bytes[rec + 3]]);
-        if arch_id != target_arch_id {
-            continue;
-        }
-        if nfat_bytes[rec + 4..rec + 8] != [0, 0, 0, 0] || nfat_bytes[rec + 24..rec + 32] != [0u8; 8] {
-            return Err(TensorKernelError::SpirvValidation("NFAT v3 non-zero reserved record bytes".into()));
-        }
-        let off = usize::try_from(u64::from_le_bytes([
-            nfat_bytes[rec + 8], nfat_bytes[rec + 9], nfat_bytes[rec + 10], nfat_bytes[rec + 11],
-            nfat_bytes[rec + 12], nfat_bytes[rec + 13], nfat_bytes[rec + 14], nfat_bytes[rec + 15],
-        ])).map_err(|_| TensorKernelError::SpirvValidation("NFAT v3 offset overflow".into()))?;
-        let len = usize::try_from(u64::from_le_bytes([
-            nfat_bytes[rec + 16], nfat_bytes[rec + 17], nfat_bytes[rec + 18], nfat_bytes[rec + 19],
-            nfat_bytes[rec + 20], nfat_bytes[rec + 21], nfat_bytes[rec + 22], nfat_bytes[rec + 23],
-        ])).map_err(|_| TensorKernelError::SpirvValidation("NFAT v3 len overflow".into()))?;
-        let end = off.checked_add(len).ok_or_else(|| TensorKernelError::SpirvValidation("NFAT v3 extent overflow".into()))?;
-        if off < dir_end || !off.is_multiple_of(16) || end > nfat_bytes.len() {
-            return Err(TensorKernelError::SpirvValidation("NFAT v3 slice bounds invalid".into()));
-        }
-        let payload = &nfat_bytes[off..end];
-        let computed = *blake3::hash(payload).as_bytes();
-        if computed != nfat_bytes[rec + 32..rec + 64] {
-            return Err(TensorKernelError::SpirvValidation("NFAT v3 slice BLAKE3 mismatch".into()));
-        }
-        if let Some(pin) = expected_spirv_blake3 {
-            if computed != pin {
-                return Err(TensorKernelError::SpirvValidation("NFAT v3 pin mismatch".into()));
-            }
-        }
-        validate_general_spirv15_binary(payload)?;
-        return Ok(payload.to_vec());
-    }
-    Err(TensorKernelError::SpirvValidation(format!(
-        "NFAT v3 arch_id {target_arch_id} not found"
-    )))
+    let payload = extract_nfat_v3_slice_payload(
+        nfat_bytes,
+        target_arch_id,
+        expected_spirv_blake3,
+        &NfatV3SliceUnpackOpts {
+            label: "NFAT v3",
+            overflow_label: "NFAT v3",
+            check_reserved_bytes: true,
+        },
+    )?;
+    validate_general_spirv15_binary(payload)?;
+    Ok(payload.to_vec())
 }
 
 struct F16BatchEmitCtx {
@@ -1501,10 +1946,7 @@ fn emit_f16_tile_block(
                     base: ctx.id_var_sa,
                     indexes: vec![sa_off],
                 },
-                Qwen3SpirvInst::OpStore {
-                    ptr: psa,
-                    obj: xh,
-                },
+                Qwen3SpirvInst::OpStore { ptr: psa, obj: xh },
             ]);
         }
     }
@@ -1716,7 +2158,9 @@ fn emit_f16_tile_block(
         },
     ]);
 
-    let nib_offs = [ctx.c[0], ctx.c[4], ctx.c[8], ctx.c12, ctx.c16, ctx.c20, ctx.c24, ctx.c28];
+    let nib_offs = [
+        ctx.c[0], ctx.c[4], ctx.c[8], ctx.c12, ctx.c16, ctx.c20, ctx.c24, ctx.c28,
+    ];
     let mut tmp_h = [0u32; 8];
     for wpart in 0..4usize {
         let w_word = g.id();
@@ -2356,16 +2800,56 @@ pub fn emit_spirv15_borealis_q4_gemm_batch16_f16_uvec4_bf16(
             decoration: DEC_OFFSET,
             literals: vec![12],
         },
-        Qwen3SpirvInst::OpDecorate { target: id_var_x, decoration: DEC_DESC_SET, literals: vec![0] },
-        Qwen3SpirvInst::OpDecorate { target: id_var_x, decoration: DEC_BINDING, literals: vec![0] },
-        Qwen3SpirvInst::OpDecorate { target: id_var_w, decoration: DEC_DESC_SET, literals: vec![0] },
-        Qwen3SpirvInst::OpDecorate { target: id_var_w, decoration: DEC_BINDING, literals: vec![1] },
-        Qwen3SpirvInst::OpDecorate { target: id_var_s, decoration: DEC_DESC_SET, literals: vec![0] },
-        Qwen3SpirvInst::OpDecorate { target: id_var_s, decoration: DEC_BINDING, literals: vec![2] },
-        Qwen3SpirvInst::OpDecorate { target: id_var_b, decoration: DEC_DESC_SET, literals: vec![0] },
-        Qwen3SpirvInst::OpDecorate { target: id_var_b, decoration: DEC_BINDING, literals: vec![3] },
-        Qwen3SpirvInst::OpDecorate { target: id_var_y, decoration: DEC_DESC_SET, literals: vec![0] },
-        Qwen3SpirvInst::OpDecorate { target: id_var_y, decoration: DEC_BINDING, literals: vec![4] },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_var_x,
+            decoration: DEC_DESC_SET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_var_x,
+            decoration: DEC_BINDING,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_var_w,
+            decoration: DEC_DESC_SET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_var_w,
+            decoration: DEC_BINDING,
+            literals: vec![1],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_var_s,
+            decoration: DEC_DESC_SET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_var_s,
+            decoration: DEC_BINDING,
+            literals: vec![2],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_var_b,
+            decoration: DEC_DESC_SET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_var_b,
+            decoration: DEC_BINDING,
+            literals: vec![3],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_var_y,
+            decoration: DEC_DESC_SET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_var_y,
+            decoration: DEC_BINDING,
+            literals: vec![4],
+        },
         // Types
         Qwen3SpirvInst::OpTypeVoid(id_void),
         Qwen3SpirvInst::OpTypeFunction {
@@ -2374,13 +2858,39 @@ pub fn emit_spirv15_borealis_q4_gemm_batch16_f16_uvec4_bf16(
             params: vec![],
         },
         Qwen3SpirvInst::OpTypeBool(id_bool),
-        Qwen3SpirvInst::OpTypeInt { result_id: id_u32, width: 32, signedness: 0 },
-        Qwen3SpirvInst::OpTypeFloat { result_id: id_f16, width: 16 },
-        Qwen3SpirvInst::OpTypeFloat { result_id: id_f32, width: 32 },
-        Qwen3SpirvInst::OpTypeVector { result_id: id_v3u32, component: id_u32, count: 3 },
-        Qwen3SpirvInst::OpTypeVector { result_id: id_v4u32, component: id_u32, count: 4 },
-        Qwen3SpirvInst::OpTypeVector { result_id: id_v4f16, component: id_f16, count: 4 },
-        Qwen3SpirvInst::OpTypeVector { result_id: id_v4f32, component: id_f32, count: 4 },
+        Qwen3SpirvInst::OpTypeInt {
+            result_id: id_u32,
+            width: 32,
+            signedness: 0,
+        },
+        Qwen3SpirvInst::OpTypeFloat {
+            result_id: id_f16,
+            width: 16,
+        },
+        Qwen3SpirvInst::OpTypeFloat {
+            result_id: id_f32,
+            width: 32,
+        },
+        Qwen3SpirvInst::OpTypeVector {
+            result_id: id_v3u32,
+            component: id_u32,
+            count: 3,
+        },
+        Qwen3SpirvInst::OpTypeVector {
+            result_id: id_v4u32,
+            component: id_u32,
+            count: 4,
+        },
+        Qwen3SpirvInst::OpTypeVector {
+            result_id: id_v4f16,
+            component: id_f16,
+            count: 4,
+        },
+        Qwen3SpirvInst::OpTypeVector {
+            result_id: id_v4f32,
+            component: id_f32,
+            count: 4,
+        },
         Qwen3SpirvInst::OpTypePointer {
             result_id: id_ptr_in_v3u32,
             storage_class: SC_INPUT,
@@ -2406,20 +2916,76 @@ pub fn emit_spirv15_borealis_q4_gemm_batch16_f16_uvec4_bf16(
         });
     }
     insts.extend([
-        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c9, word: 9 },
-        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c12, word: 12 },
-        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c15, word: 15 },
-        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c16, word: 16 },
-        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c20, word: 20 },
-        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c24, word: 24 },
-        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c28, word: 28 },
-        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c32, word: 32 },
-        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c36, word: 36 },
-        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c72, word: 72 },
-        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c576, word: 576 },
-        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c_hi_mask, word: 0xFFFF_0000 },
-        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c_barsem, word: BARRIER_WG_ACQREL },
-        Qwen3SpirvInst::OpConstant { result_type: id_f32, result_id: cf0, word: 0 },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_u32,
+            result_id: c9,
+            word: 9,
+        },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_u32,
+            result_id: c12,
+            word: 12,
+        },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_u32,
+            result_id: c15,
+            word: 15,
+        },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_u32,
+            result_id: c16,
+            word: 16,
+        },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_u32,
+            result_id: c20,
+            word: 20,
+        },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_u32,
+            result_id: c24,
+            word: 24,
+        },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_u32,
+            result_id: c28,
+            word: 28,
+        },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_u32,
+            result_id: c32,
+            word: 32,
+        },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_u32,
+            result_id: c36,
+            word: 36,
+        },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_u32,
+            result_id: c72,
+            word: 72,
+        },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_u32,
+            result_id: c576,
+            word: 576,
+        },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_u32,
+            result_id: c_hi_mask,
+            word: 0xFFFF_0000,
+        },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_u32,
+            result_id: c_barsem,
+            word: BARRIER_WG_ACQREL,
+        },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_f32,
+            result_id: cf0,
+            word: 0,
+        },
     ]);
     for t in 0..8u32 {
         for wh in 0..8u32 {
@@ -2433,8 +2999,14 @@ pub fn emit_spirv15_borealis_q4_gemm_batch16_f16_uvec4_bf16(
 
     insts.extend([
         // Storage buffers + push constants + 2.25 KiB sA[288] vec4<f16>
-        Qwen3SpirvInst::OpTypeRuntimeArray { result_id: id_arr_v4f32, element: id_v4f32 },
-        Qwen3SpirvInst::OpTypeStruct { result_id: id_struct_v4f32, members: vec![id_arr_v4f32] },
+        Qwen3SpirvInst::OpTypeRuntimeArray {
+            result_id: id_arr_v4f32,
+            element: id_v4f32,
+        },
+        Qwen3SpirvInst::OpTypeStruct {
+            result_id: id_struct_v4f32,
+            members: vec![id_arr_v4f32],
+        },
         Qwen3SpirvInst::OpTypePointer {
             result_id: id_ptr_sb_sv4f32,
             storage_class: SC_STORAGE_BUFFER,
@@ -2445,8 +3017,14 @@ pub fn emit_spirv15_borealis_q4_gemm_batch16_f16_uvec4_bf16(
             storage_class: SC_STORAGE_BUFFER,
             pointee: id_v4f32,
         },
-        Qwen3SpirvInst::OpTypeRuntimeArray { result_id: id_arr_v4u32, element: id_v4u32 },
-        Qwen3SpirvInst::OpTypeStruct { result_id: id_struct_v4u32, members: vec![id_arr_v4u32] },
+        Qwen3SpirvInst::OpTypeRuntimeArray {
+            result_id: id_arr_v4u32,
+            element: id_v4u32,
+        },
+        Qwen3SpirvInst::OpTypeStruct {
+            result_id: id_struct_v4u32,
+            members: vec![id_arr_v4u32],
+        },
         Qwen3SpirvInst::OpTypePointer {
             result_id: id_ptr_sb_sv4u32,
             storage_class: SC_STORAGE_BUFFER,
@@ -2457,8 +3035,14 @@ pub fn emit_spirv15_borealis_q4_gemm_batch16_f16_uvec4_bf16(
             storage_class: SC_STORAGE_BUFFER,
             pointee: id_v4u32,
         },
-        Qwen3SpirvInst::OpTypeRuntimeArray { result_id: id_arr_u32, element: id_u32 },
-        Qwen3SpirvInst::OpTypeStruct { result_id: id_struct_u32, members: vec![id_arr_u32] },
+        Qwen3SpirvInst::OpTypeRuntimeArray {
+            result_id: id_arr_u32,
+            element: id_u32,
+        },
+        Qwen3SpirvInst::OpTypeStruct {
+            result_id: id_struct_u32,
+            members: vec![id_arr_u32],
+        },
         Qwen3SpirvInst::OpTypePointer {
             result_id: id_ptr_sb_su32,
             storage_class: SC_STORAGE_BUFFER,
@@ -2469,8 +3053,14 @@ pub fn emit_spirv15_borealis_q4_gemm_batch16_f16_uvec4_bf16(
             storage_class: SC_STORAGE_BUFFER,
             pointee: id_u32,
         },
-        Qwen3SpirvInst::OpTypeRuntimeArray { result_id: id_arr_f32, element: id_f32 },
-        Qwen3SpirvInst::OpTypeStruct { result_id: id_struct_f32, members: vec![id_arr_f32] },
+        Qwen3SpirvInst::OpTypeRuntimeArray {
+            result_id: id_arr_f32,
+            element: id_f32,
+        },
+        Qwen3SpirvInst::OpTypeStruct {
+            result_id: id_struct_f32,
+            members: vec![id_arr_f32],
+        },
         Qwen3SpirvInst::OpTypePointer {
             result_id: id_ptr_sb_sf32,
             storage_class: SC_STORAGE_BUFFER,
@@ -2627,63 +3217,385 @@ pub fn emit_spirv15_borealis_q4_gemm_batch16_f16_uvec4_bf16(
             fn_type: id_fn_type,
         },
         Qwen3SpirvInst::OpLabel(lbl_entry),
-        Qwen3SpirvInst::OpLoad { result_type: id_v3u32, result_id: wgid, ptr: id_var_wgid },
-        Qwen3SpirvInst::OpLoad { result_type: id_v3u32, result_id: lid, ptr: id_var_lid },
-        Qwen3SpirvInst::OpCompositeExtract { result_type: id_u32, result_id: wg_y, composite: wgid, index: 1 },
-        Qwen3SpirvInst::OpCompositeExtract { result_type: id_u32, result_id: wg_z, composite: wgid, index: 2 },
-        Qwen3SpirvInst::OpCompositeExtract { result_type: id_u32, result_id: lx, composite: lid, index: 0 },
-        Qwen3SpirvInst::OpCompositeExtract { result_type: id_u32, result_id: sg, composite: lid, index: 1 },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_n, base: id_var_pc, indexes: vec![c[0]] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: n_val, ptr: p_n },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_k, base: id_var_pc, indexes: vec![c[1]] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: k_val, ptr: p_k },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_fb, base: id_var_pc, indexes: vec![c[2]] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: fb_val, ptr: p_fb },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_do, base: id_var_pc, indexes: vec![c[3]] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: dst_off, ptr: p_do },
-        Qwen3SpirvInst::OpBinary { opcode: OP_BITWISE_AND, result_type: id_u32, result_id: lane, lhs: lx, rhs: c[7] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_RIGHT_LOGICAL, result_type: id_u32, result_id: row_in_sg, lhs: lx, rhs: c[3] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_LEFT_LOGICAL, result_type: id_u32, result_id: sg4, lhs: sg, rhs: c[2] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: lrow, lhs: sg4, rhs: row_in_sg },
-        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_LEFT_LOGICAL, result_type: id_u32, result_id: wgy32, lhs: wg_y, rhs: c[5] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: row, lhs: wgy32, rhs: lrow },
-        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_LEFT_LOGICAL, result_type: id_u32, result_id: t_base, lhs: wg_z, rhs: c[4] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_RIGHT_LOGICAL, result_type: id_u32, result_id: batch_n, lhs: fb_val, rhs: c[1] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_BITWISE_AND, result_type: id_u32, result_id: add_res, lhs: fb_val, rhs: c[1] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_INOT_EQUAL, result_type: id_bool, result_id: has_res, lhs: add_res, rhs: c[0] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IEQUAL, result_type: id_bool, result_id: is_l0, lhs: lane, rhs: c[0] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_ULESS_THAN, result_type: id_bool, result_id: row_ok, lhs: row, rhs: n_val },
-        Qwen3SpirvInst::OpBinary { opcode: OP_ISUB, result_type: id_u32, result_id: n_m1, lhs: n_val, rhs: c[1] },
-        Qwen3SpirvInst::OpSelect { result_type: id_u32, result_id: row_safe, cond: row_ok, obj1: row, obj2: n_m1 },
-        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_RIGHT_LOGICAL, result_type: id_u32, result_id: k_uvec, lhs: k_val, rhs: c[5] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_RIGHT_LOGICAL, result_type: id_u32, result_id: k_groups, lhs: k_val, rhs: c[6] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_RIGHT_LOGICAL, result_type: id_u32, result_id: k_vec4, lhs: k_val, rhs: c[2] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_ISUB, result_type: id_u32, result_id: k_v4_m1, lhs: k_vec4, rhs: c[1] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_ISUB, result_type: id_u32, result_id: k_u_m1, lhs: k_uvec, rhs: c[1] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IMUL, result_type: id_u32, result_id: w_rbase, lhs: row_safe, rhs: k_uvec },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IMUL, result_type: id_u32, result_id: g_rbase, lhs: row_safe, rhs: k_groups },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: dr, lhs: dst_off, rhs: row },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: t_lim, lhs: t_base, rhs: c16 },
-        Qwen3SpirvInst::OpBinary { opcode: OP_ULESS_THAN, result_type: id_bool, result_id: lim_lt_b, lhs: t_lim, rhs: batch_n },
-        Qwen3SpirvInst::OpSelect { result_type: id_u32, result_id: p_end, cond: lim_lt_b, obj1: t_lim, obj2: batch_n },
-        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_RIGHT_LOGICAL, result_type: id_u32, result_id: st_t4, lhs: sg, rhs: c[1] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_BITWISE_AND, result_type: id_u32, result_id: st_h4, lhs: sg, rhs: c[1] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_LEFT_LOGICAL, result_type: id_u32, result_id: st_h4_32, lhs: st_h4, rhs: c[5] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: st_kv4_4, lhs: st_h4_32, rhs: lx },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IMUL, result_type: id_u32, result_id: st_t4_72, lhs: st_t4, rhs: c72 },
-        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_RIGHT_LOGICAL, result_type: id_u32, result_id: st_l4, lhs: st_kv4_4, rhs: c[3] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IMUL, result_type: id_u32, result_id: st_l4_9, lhs: st_l4, rhs: c9 },
-        Qwen3SpirvInst::OpBinary { opcode: OP_BITWISE_AND, result_type: id_u32, result_id: st_wh4, lhs: st_kv4_4, rhs: c[7] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: sa_st4_tmp, lhs: st_t4_72, rhs: st_l4_9 },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: sa_st_off4, lhs: sa_st4_tmp, rhs: st_wh4 },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IMUL, result_type: id_u32, result_id: sg72, lhs: sg, rhs: c72 },
-        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_RIGHT_LOGICAL, result_type: id_u32, result_id: lx_grp, lhs: lx, rhs: c[3] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IMUL, result_type: id_u32, result_id: lx_grp9, lhs: lx_grp, rhs: c9 },
-        Qwen3SpirvInst::OpBinary { opcode: OP_BITWISE_AND, result_type: id_u32, result_id: lx_wh, lhs: lx, rhs: c[7] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: sa_st8_tmp, lhs: sg72, rhs: lx_grp9 },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: sa_st_off8a, lhs: sa_st8_tmp, rhs: lx_wh },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: sa_st_off8b, lhs: sa_st_off8a, rhs: c36 },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IMUL, result_type: id_u32, result_id: sa_rd_base, lhs: lane, rhs: c9 },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_v3u32,
+            result_id: wgid,
+            ptr: id_var_wgid,
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_v3u32,
+            result_id: lid,
+            ptr: id_var_lid,
+        },
+        Qwen3SpirvInst::OpCompositeExtract {
+            result_type: id_u32,
+            result_id: wg_y,
+            composite: wgid,
+            index: 1,
+        },
+        Qwen3SpirvInst::OpCompositeExtract {
+            result_type: id_u32,
+            result_id: wg_z,
+            composite: wgid,
+            index: 2,
+        },
+        Qwen3SpirvInst::OpCompositeExtract {
+            result_type: id_u32,
+            result_id: lx,
+            composite: lid,
+            index: 0,
+        },
+        Qwen3SpirvInst::OpCompositeExtract {
+            result_type: id_u32,
+            result_id: sg,
+            composite: lid,
+            index: 1,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_pc_u32,
+            result_id: p_n,
+            base: id_var_pc,
+            indexes: vec![c[0]],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: n_val,
+            ptr: p_n,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_pc_u32,
+            result_id: p_k,
+            base: id_var_pc,
+            indexes: vec![c[1]],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: k_val,
+            ptr: p_k,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_pc_u32,
+            result_id: p_fb,
+            base: id_var_pc,
+            indexes: vec![c[2]],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: fb_val,
+            ptr: p_fb,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_pc_u32,
+            result_id: p_do,
+            base: id_var_pc,
+            indexes: vec![c[3]],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: dst_off,
+            ptr: p_do,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_BITWISE_AND,
+            result_type: id_u32,
+            result_id: lane,
+            lhs: lx,
+            rhs: c[7],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_RIGHT_LOGICAL,
+            result_type: id_u32,
+            result_id: row_in_sg,
+            lhs: lx,
+            rhs: c[3],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_LEFT_LOGICAL,
+            result_type: id_u32,
+            result_id: sg4,
+            lhs: sg,
+            rhs: c[2],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: lrow,
+            lhs: sg4,
+            rhs: row_in_sg,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_LEFT_LOGICAL,
+            result_type: id_u32,
+            result_id: wgy32,
+            lhs: wg_y,
+            rhs: c[5],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: row,
+            lhs: wgy32,
+            rhs: lrow,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_LEFT_LOGICAL,
+            result_type: id_u32,
+            result_id: t_base,
+            lhs: wg_z,
+            rhs: c[4],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_RIGHT_LOGICAL,
+            result_type: id_u32,
+            result_id: batch_n,
+            lhs: fb_val,
+            rhs: c[1],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_BITWISE_AND,
+            result_type: id_u32,
+            result_id: add_res,
+            lhs: fb_val,
+            rhs: c[1],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_INOT_EQUAL,
+            result_type: id_bool,
+            result_id: has_res,
+            lhs: add_res,
+            rhs: c[0],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IEQUAL,
+            result_type: id_bool,
+            result_id: is_l0,
+            lhs: lane,
+            rhs: c[0],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_ULESS_THAN,
+            result_type: id_bool,
+            result_id: row_ok,
+            lhs: row,
+            rhs: n_val,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_ISUB,
+            result_type: id_u32,
+            result_id: n_m1,
+            lhs: n_val,
+            rhs: c[1],
+        },
+        Qwen3SpirvInst::OpSelect {
+            result_type: id_u32,
+            result_id: row_safe,
+            cond: row_ok,
+            obj1: row,
+            obj2: n_m1,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_RIGHT_LOGICAL,
+            result_type: id_u32,
+            result_id: k_uvec,
+            lhs: k_val,
+            rhs: c[5],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_RIGHT_LOGICAL,
+            result_type: id_u32,
+            result_id: k_groups,
+            lhs: k_val,
+            rhs: c[6],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_RIGHT_LOGICAL,
+            result_type: id_u32,
+            result_id: k_vec4,
+            lhs: k_val,
+            rhs: c[2],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_ISUB,
+            result_type: id_u32,
+            result_id: k_v4_m1,
+            lhs: k_vec4,
+            rhs: c[1],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_ISUB,
+            result_type: id_u32,
+            result_id: k_u_m1,
+            lhs: k_uvec,
+            rhs: c[1],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IMUL,
+            result_type: id_u32,
+            result_id: w_rbase,
+            lhs: row_safe,
+            rhs: k_uvec,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IMUL,
+            result_type: id_u32,
+            result_id: g_rbase,
+            lhs: row_safe,
+            rhs: k_groups,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: dr,
+            lhs: dst_off,
+            rhs: row,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: t_lim,
+            lhs: t_base,
+            rhs: c16,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_ULESS_THAN,
+            result_type: id_bool,
+            result_id: lim_lt_b,
+            lhs: t_lim,
+            rhs: batch_n,
+        },
+        Qwen3SpirvInst::OpSelect {
+            result_type: id_u32,
+            result_id: p_end,
+            cond: lim_lt_b,
+            obj1: t_lim,
+            obj2: batch_n,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_RIGHT_LOGICAL,
+            result_type: id_u32,
+            result_id: st_t4,
+            lhs: sg,
+            rhs: c[1],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_BITWISE_AND,
+            result_type: id_u32,
+            result_id: st_h4,
+            lhs: sg,
+            rhs: c[1],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_LEFT_LOGICAL,
+            result_type: id_u32,
+            result_id: st_h4_32,
+            lhs: st_h4,
+            rhs: c[5],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: st_kv4_4,
+            lhs: st_h4_32,
+            rhs: lx,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IMUL,
+            result_type: id_u32,
+            result_id: st_t4_72,
+            lhs: st_t4,
+            rhs: c72,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_RIGHT_LOGICAL,
+            result_type: id_u32,
+            result_id: st_l4,
+            lhs: st_kv4_4,
+            rhs: c[3],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IMUL,
+            result_type: id_u32,
+            result_id: st_l4_9,
+            lhs: st_l4,
+            rhs: c9,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_BITWISE_AND,
+            result_type: id_u32,
+            result_id: st_wh4,
+            lhs: st_kv4_4,
+            rhs: c[7],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: sa_st4_tmp,
+            lhs: st_t4_72,
+            rhs: st_l4_9,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: sa_st_off4,
+            lhs: sa_st4_tmp,
+            rhs: st_wh4,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IMUL,
+            result_type: id_u32,
+            result_id: sg72,
+            lhs: sg,
+            rhs: c72,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_RIGHT_LOGICAL,
+            result_type: id_u32,
+            result_id: lx_grp,
+            lhs: lx,
+            rhs: c[3],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IMUL,
+            result_type: id_u32,
+            result_id: lx_grp9,
+            lhs: lx_grp,
+            rhs: c9,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_BITWISE_AND,
+            result_type: id_u32,
+            result_id: lx_wh,
+            lhs: lx,
+            rhs: c[7],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: sa_st8_tmp,
+            lhs: sg72,
+            rhs: lx_grp9,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: sa_st_off8a,
+            lhs: sa_st8_tmp,
+            rhs: lx_wh,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: sa_st_off8b,
+            lhs: sa_st_off8a,
+            rhs: c36,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IMUL,
+            result_type: id_u32,
+            result_id: sa_rd_base,
+            lhs: lane,
+            rhs: c9,
+        },
         Qwen3SpirvInst::OpBranch(lbl_pass_hdr),
         Qwen3SpirvInst::OpLabel(lbl_pass_hdr),
         Qwen3SpirvInst::OpPhi {
@@ -2697,12 +3609,38 @@ pub fn emit_spirv15_borealis_q4_gemm_batch16_f16_uvec4_bf16(
     let in_p = g.id();
     let rem = g.id();
     insts.extend([
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: p_t0, lhs: t_base, rhs: phi_poff },
-        Qwen3SpirvInst::OpBinary { opcode: OP_ULESS_THAN, result_type: id_bool, result_id: in_p, lhs: p_t0, rhs: p_end },
-        Qwen3SpirvInst::OpLoopMerge { merge: lbl_pass_merge, cont: lbl_pass_cont, control: 0 },
-        Qwen3SpirvInst::OpBranchConditional { cond: in_p, t: lbl_pass_body, f: lbl_pass_merge },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: p_t0,
+            lhs: t_base,
+            rhs: phi_poff,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_ULESS_THAN,
+            result_type: id_bool,
+            result_id: in_p,
+            lhs: p_t0,
+            rhs: p_end,
+        },
+        Qwen3SpirvInst::OpLoopMerge {
+            merge: lbl_pass_merge,
+            cont: lbl_pass_cont,
+            control: 0,
+        },
+        Qwen3SpirvInst::OpBranchConditional {
+            cond: in_p,
+            t: lbl_pass_body,
+            f: lbl_pass_merge,
+        },
         Qwen3SpirvInst::OpLabel(lbl_pass_body),
-        Qwen3SpirvInst::OpBinary { opcode: OP_ISUB, result_type: id_u32, result_id: rem, lhs: p_end, rhs: p_t0 },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_ISUB,
+            result_type: id_u32,
+            result_id: rem,
+            lhs: p_end,
+            rhs: p_t0,
+        },
     ]);
 
     let ctx = F16BatchEmitCtx {
@@ -2765,12 +3703,36 @@ pub fn emit_spirv15_borealis_q4_gemm_batch16_f16_uvec4_bf16(
     let lbl_gt2 = g.id();
     let lbl_sel_m1 = g.id();
     insts.extend([
-        Qwen3SpirvInst::OpBinary { opcode: OP_ULESS_THAN, result_type: id_bool, result_id: cmp_le2, lhs: rem, rhs: c[3] },
-        Qwen3SpirvInst::OpSelectionMerge { merge: lbl_sel_m1, control: 0 },
-        Qwen3SpirvInst::OpBranchConditional { cond: cmp_le2, t: lbl_t2, f: lbl_gt2 },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_ULESS_THAN,
+            result_type: id_bool,
+            result_id: cmp_le2,
+            lhs: rem,
+            rhs: c[3],
+        },
+        Qwen3SpirvInst::OpSelectionMerge {
+            merge: lbl_sel_m1,
+            control: 0,
+        },
+        Qwen3SpirvInst::OpBranchConditional {
+            cond: cmp_le2,
+            t: lbl_t2,
+            f: lbl_gt2,
+        },
         Qwen3SpirvInst::OpLabel(lbl_t2),
     ]);
-    emit_f16_tile_block(&mut insts, &mut g, &ctx, F16TileBlockSpec { tile_t: 2, entry_lbl: lbl_t2, p_t0, p_end, lbl_done: lbl_sel_m1 });
+    emit_f16_tile_block(
+        &mut insts,
+        &mut g,
+        &ctx,
+        F16TileBlockSpec {
+            tile_t: 2,
+            entry_lbl: lbl_t2,
+            p_t0,
+            p_end,
+            lbl_done: lbl_sel_m1,
+        },
+    );
 
     let cmp_le4 = g.id();
     let lbl_t4 = g.id();
@@ -2778,12 +3740,36 @@ pub fn emit_spirv15_borealis_q4_gemm_batch16_f16_uvec4_bf16(
     let lbl_sel_m2 = g.id();
     insts.extend([
         Qwen3SpirvInst::OpLabel(lbl_gt2),
-        Qwen3SpirvInst::OpBinary { opcode: OP_ULESS_THAN, result_type: id_bool, result_id: cmp_le4, lhs: rem, rhs: c[5] },
-        Qwen3SpirvInst::OpSelectionMerge { merge: lbl_sel_m2, control: 0 },
-        Qwen3SpirvInst::OpBranchConditional { cond: cmp_le4, t: lbl_t4, f: lbl_gt4 },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_ULESS_THAN,
+            result_type: id_bool,
+            result_id: cmp_le4,
+            lhs: rem,
+            rhs: c[5],
+        },
+        Qwen3SpirvInst::OpSelectionMerge {
+            merge: lbl_sel_m2,
+            control: 0,
+        },
+        Qwen3SpirvInst::OpBranchConditional {
+            cond: cmp_le4,
+            t: lbl_t4,
+            f: lbl_gt4,
+        },
         Qwen3SpirvInst::OpLabel(lbl_t4),
     ]);
-    emit_f16_tile_block(&mut insts, &mut g, &ctx, F16TileBlockSpec { tile_t: 4, entry_lbl: lbl_t4, p_t0, p_end, lbl_done: lbl_sel_m2 });
+    emit_f16_tile_block(
+        &mut insts,
+        &mut g,
+        &ctx,
+        F16TileBlockSpec {
+            tile_t: 4,
+            entry_lbl: lbl_t4,
+            p_t0,
+            p_end,
+            lbl_done: lbl_sel_m2,
+        },
+    );
 
     let cmp_eq5 = g.id();
     let lbl_t5 = g.id();
@@ -2791,12 +3777,36 @@ pub fn emit_spirv15_borealis_q4_gemm_batch16_f16_uvec4_bf16(
     let lbl_sel_m2b = g.id();
     insts.extend([
         Qwen3SpirvInst::OpLabel(lbl_gt4),
-        Qwen3SpirvInst::OpBinary { opcode: OP_IEQUAL, result_type: id_bool, result_id: cmp_eq5, lhs: rem, rhs: c[5] },
-        Qwen3SpirvInst::OpSelectionMerge { merge: lbl_sel_m2b, control: 0 },
-        Qwen3SpirvInst::OpBranchConditional { cond: cmp_eq5, t: lbl_t5, f: lbl_gt5 },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IEQUAL,
+            result_type: id_bool,
+            result_id: cmp_eq5,
+            lhs: rem,
+            rhs: c[5],
+        },
+        Qwen3SpirvInst::OpSelectionMerge {
+            merge: lbl_sel_m2b,
+            control: 0,
+        },
+        Qwen3SpirvInst::OpBranchConditional {
+            cond: cmp_eq5,
+            t: lbl_t5,
+            f: lbl_gt5,
+        },
         Qwen3SpirvInst::OpLabel(lbl_t5),
     ]);
-    emit_f16_tile_block(&mut insts, &mut g, &ctx, F16TileBlockSpec { tile_t: 5, entry_lbl: lbl_t5, p_t0, p_end, lbl_done: lbl_sel_m2b });
+    emit_f16_tile_block(
+        &mut insts,
+        &mut g,
+        &ctx,
+        F16TileBlockSpec {
+            tile_t: 5,
+            entry_lbl: lbl_t5,
+            p_t0,
+            p_end,
+            lbl_done: lbl_sel_m2b,
+        },
+    );
 
     let cmp_le6 = g.id();
     let lbl_t6 = g.id();
@@ -2804,15 +3814,50 @@ pub fn emit_spirv15_borealis_q4_gemm_batch16_f16_uvec4_bf16(
     let lbl_sel_m3 = g.id();
     insts.extend([
         Qwen3SpirvInst::OpLabel(lbl_gt5),
-        Qwen3SpirvInst::OpBinary { opcode: OP_ULESS_THAN, result_type: id_bool, result_id: cmp_le6, lhs: rem, rhs: c[7] },
-        Qwen3SpirvInst::OpSelectionMerge { merge: lbl_sel_m3, control: 0 },
-        Qwen3SpirvInst::OpBranchConditional { cond: cmp_le6, t: lbl_t6, f: lbl_t8 },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_ULESS_THAN,
+            result_type: id_bool,
+            result_id: cmp_le6,
+            lhs: rem,
+            rhs: c[7],
+        },
+        Qwen3SpirvInst::OpSelectionMerge {
+            merge: lbl_sel_m3,
+            control: 0,
+        },
+        Qwen3SpirvInst::OpBranchConditional {
+            cond: cmp_le6,
+            t: lbl_t6,
+            f: lbl_t8,
+        },
         Qwen3SpirvInst::OpLabel(lbl_t6),
     ]);
-    emit_f16_tile_block(&mut insts, &mut g, &ctx, F16TileBlockSpec { tile_t: 6, entry_lbl: lbl_t6, p_t0, p_end, lbl_done: lbl_sel_m3 });
+    emit_f16_tile_block(
+        &mut insts,
+        &mut g,
+        &ctx,
+        F16TileBlockSpec {
+            tile_t: 6,
+            entry_lbl: lbl_t6,
+            p_t0,
+            p_end,
+            lbl_done: lbl_sel_m3,
+        },
+    );
 
     insts.push(Qwen3SpirvInst::OpLabel(lbl_t8));
-    emit_f16_tile_block(&mut insts, &mut g, &ctx, F16TileBlockSpec { tile_t: 8, entry_lbl: lbl_t8, p_t0, p_end, lbl_done: lbl_sel_m3 });
+    emit_f16_tile_block(
+        &mut insts,
+        &mut g,
+        &ctx,
+        F16TileBlockSpec {
+            tile_t: 8,
+            entry_lbl: lbl_t8,
+            p_t0,
+            p_end,
+            lbl_done: lbl_sel_m3,
+        },
+    );
 
     insts.extend([
         Qwen3SpirvInst::OpLabel(lbl_sel_m3),
@@ -2824,7 +3869,13 @@ pub fn emit_spirv15_borealis_q4_gemm_batch16_f16_uvec4_bf16(
         Qwen3SpirvInst::OpLabel(lbl_sel_m1),
         Qwen3SpirvInst::OpBranch(lbl_pass_cont),
         Qwen3SpirvInst::OpLabel(lbl_pass_cont),
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: poff_next, lhs: phi_poff, rhs: c[8] },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: poff_next,
+            lhs: phi_poff,
+            rhs: c[8],
+        },
         Qwen3SpirvInst::OpBranch(lbl_pass_hdr),
         Qwen3SpirvInst::OpLabel(lbl_pass_merge),
         Qwen3SpirvInst::OpReturn,
