@@ -1,0 +1,44 @@
+= Gate 17/22 Proof-Floor Ratchet (`324` `compile_fail`, `173` Tripwires), Closed-Loop RSI `NMD1` Wiring & `-81.5%` (`-2,294`) Repo-Wide Vein Collapse
+:scope: noble
+:status: verified
+:date: 2026-12-28
+:milestone: gate17-324-ratchet-and-81pct-vein-collapse
+
+== 1. Summary & Architectural Outcome
+
+Closed the end-to-end `NMD1` Merkle World + `NFD1` Subgraph Memoization RSI workflow loop, permanently ratcheted Gate 17 + Gate 22 compile-time proof floors upward (`compile_fail_proofs_min: 317 -> 324`, `type_tripwires_min: 166 -> 173`), and completed the multi-wave subtractive Vein collapse across `crates/noble-lower` and the 6-crate workspace — eliminating **`2,294` structural clone clusters (`-81.5%`, `2,816 -> 522`)** while keeping `0` unverified Rust TCB LOC, `0` line-packing violations, and `23/23` TCB hygiene gates strictly green.
+
+Key architectural & security outcomes:
+
+* **Closed-Loop RSI DAG & Wiring Gate (`806199ba`):** Wired Node 10 (`reflect_mine_store_promotions_cmd`) of `workflows/noble-self-dogfood-100x-rsi.ncl` to run `noble store reflect --commit-world-root` (with `VEIN_CA_STORE`), `noble store index-nfd1` across 5 canonical `.nssa` kernels, and `noble store world-status` with fail-closed receipt verification (live smoke test: `1,411` `NFD1` nodes, `36` reused subgraphs, `generation = 2`, `1,857` reachable sharded CAS blobs, `vein_promotions_blob` preserved across MVCC generations). Tightened `xtask/src/tools_wiring.rs` to permanently enforce all 13 workflow CLI stages, `index-nfd1`/`world-status`, `world-commit`/`pareto`/`reconcile`/`serve`, and all 3 new triple-kernel Lean 4.35 theorems (`pareto_dominates_trans`, `dep_cut_early_cutoff_reuses_result`, `merkle_equal_root_zero_transfer`).
+* **Gate 17 + Gate 22 Proof-Floor Ratchet (`985f935c`):** Registered `crates/noble-store-core/src/merkle_world.rs`'s 7 `compile_fail,E0451` non-forgery proofs and 7 `TypeTripwire` entries in `xtask/src/admission_gate.rs`, strengthened `check_types` to scan both `#[derive(...)]` attributes and `impl` blocks for forbidden `Deserialize`/`Default`/`pub fn new(`, and locked `docs/ratchet-ledger.json` monotonically (`compile_fail_proofs_min = 324`, `type_tripwires_min = 173`, zero unclaimed headroom).
+* **Repo-Wide `-81.5%` Vein Subtractive Collapse (`93728edf..ba3e834e`):**
+  * `crates/noble-lower`: `1,603 -> 247` clusters (**`-1,356`**, **`-84.6%`**), `type_clusters: 22 -> 17` (`-5`), `4,387,211 -> 4,129,113` non-whitespace bytes (**`-258,098` B**), `max_code_line = 156 <= 160`, `line_packing_violations = 0` — culminating in `CommonSlotEmitter` unification across `store_world_regalloc`/`store_world_superopt` (`93728edf`) and `From<RegAllocInst> for SimdKitInst` unification across `shared_ra/kits/x86_64.rs` and `simd_kit.rs` (`95cddbfe`).
+  * 6-crate workspace (`noble-tools`, `noble-ci-gates`, `noble-store-core`, `noble-embed`, `noble-verify-ext`, `xtask`): `1,213 -> 275` clusters (**`-938`**, **`-77.3%`**), `type_clusters: 8 -> 7`, `xtask` down to `41` clusters (`57 -> 0` across 6 refactored files), `noble-tools`/`noble-ci-gates`/`noble-store-core`/`noble-verify-ext` `82 -> 0` owned-only clusters, `max_code_line = 144 <= 160`, `line_packing_violations = 0`.
+  * Remaining top clusters are predominantly irreducible public `*Error::new` / `fmt::Display` API surface boilerplate.
+
+== 2. Delivered Commit Sequence (`806199ba..ba3e834e`)
+
+1. **`806199ba`:** Wired live `NMD1`/`NFD1` world-root stages into `workflows/noble-self-dogfood-100x-rsi.ncl` and tightened `xtask/src/tools_wiring.rs` (`9/9` checks PASS).
+2. **`93728edf` & `594d6b67`:** Unified `CommonSlotEmitter` across `store_world_regalloc`/`store_world_superopt` (`noble-lower` `607 -> 473`) and collapsed 10 `noble-tools`/`noble-ci-gates` modules (`650 -> 534`, `-1` type cluster).
+3. **`985f935c`, `bb7cc059` & `16665d32`:** Ratcheted Gate 17/22 proof floors (`compile_fail: 317 -> 324`, `type_tripwires: 166 -> 173`) + `xtask` (`130 -> 94`), collapsed `vcgen`/`bridge_audit`/`regalloc`/`crossover`/GPU (`noble-lower` `473 -> 376`), and collapsed `linkset`/`workflow_cli`/`two_level_guard`/`fs_slot`/`mantle_adapter`/`reflective_ablation` (`534 -> 427`, `59 -> 0` owned).
+4. **`95cddbfe`, `c4012ab2` & `ba3e834e`:** Unified `SimdKitInst` onto `shared_ra/kits/x86_64.rs` + `spill`/`wasm_emit`/`fast_codegen` (`noble-lower` `376 -> 247`, `-406` LOC, `-8,432` nws B), collapsed `xtask` (`94 -> 41`, `57 -> 0` owned), and collapsed `ci-gates`/`bao_stream`/`verify-ext`/`noble-tools` (`427 -> 275`, `82 -> 0` owned).
+
+== 3. Verification & Ratchet Summary
+
+[cols="2,3",options="header"]
+|===
+| Gate / Suite | Verified Result
+
+| `cargo --offline check --workspace --tests` + `--no-default-features` | **PASS** (`noble-store-core`, `noble-verify-ext` `#![no_std]` clean; zero new warnings).
+| `cargo --offline xtask check-tcb-hygiene` | **23/23 PASS** (`unverified_tcb_prod_loc = 0`, `noble_pcc_prod_loc = 0`, `compile_fail = 324`, `type_tripwires = 173`, `line_packing = 0`).
+| `cargo --offline xtask ratchet-scorecard --check-monotonic-against origin/main` | **24/24 PASS** (zero unclaimed headroom; all discrete choke points at ideal).
+| `cargo --offline xtask check-tools-wiring` | **9/9 PASS** (`13/13` workflow stages, `5/5` `noble.rs`, `7/7` `noble-iroh-store`, `16/16` `noble-store-core`).
+| `noble-ci-gates check-tcb-rule-ledger` | **PASS** (`31` rules, `84` symbols, `111` tests, `58` bedrock files, `tcb_lock_verified = true`).
+| Vein Scorecards (`--ca-store`) | `crates/noble-lower`: **`247` clusters** (`-84.6%`), `type_clusters = 17`, `line_packing = 0`; 6-crate workspace: **`275` clusters** (`-77.3%`), `type_clusters = 7`, `line_packing = 0`.
+| Regression Suites | `xtask` **6/6**, `noble-ci-gates` **29/29**, `store_merkle_world_cli_e2e` **3/3**, `store_reflective_ablation_e2e` **3/3**, `merkle_world_100x_e2e` **9/9**, `noble-store-core --doc` **21/21**, `x86_typed_differential` **10/10**, `aarch64_typed_differential` **4/4**, `wasm_emit_*` **9/9**, `nssa_gpu_compiler_tests` **27/27**, `borealis_qwen3_nfat_v3` **2/2**, `hott_rsi_groupoid_rep_e2e` **2/2**.
+|===
+
+== 4. Upstream Friction Audit
+
+* Upstream Friction: `kiln`: `aspen3` fleet cluster has `quorum: false` (`leader_id: null`, `503 fleet_cluster_not_leader`) -> logged as external infra blocker.
