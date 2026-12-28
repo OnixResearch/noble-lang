@@ -13,13 +13,13 @@ use noble_ssa::os_roles::{
 use serde::{Deserialize, Serialize};
 
 use crate::x86_typed::{
-    AluOp::*, BridgeCond, BridgeMem, CondCode::*, CtrlReg::*, DataSegReg::*, DispKind::*, Gpr::*,
-    MemWidth::*, OsBridgeInst::*, PortIoWidth, ShiftOp::*, SibScale::*, StringOp::*, WordWidth::*,
+    AluOp::*, BridgeCond, BridgeMem, CondCode::*, DataSegReg::*, DispKind::*, Gpr::*, MemWidth::*,
+    OsBridgeInst::*, PortIoWidth, ShiftOp::*, SibScale::*, StringOp::*, WordWidth::*,
 };
 
 use super::asm_bridge::{
-    emit_nos4_com1_putc, emit_nos4_idt_stubs, emit_nos4_pci_helpers, emit_nos4_poweroff,
-    nos4_idt_stub_delta, TrampolineAsm,
+    emit_map_mmio_2m_with_spec, emit_nos4_com1_putc, emit_nos4_idt_stubs, emit_nos4_pci_helpers,
+    emit_nos4_poweroff, nos4_idt_stub_delta, MapMmio2mSpec, TrampolineAsm,
 };
 use super::composed_root::ComposedRootCalleePlacement;
 use super::elf_layout::{
@@ -909,163 +909,6 @@ pub(super) fn emit_r5c_print_cstr(
     a.emit_jmp_rel8_to(lp)?;
     a.patch_rel8_here(jz_done)?;
     a.inst(Ret)?;
-    Ok(fn_off)
-}
-
-/// Emit boot-only one-shot 2 MiB RW+NX MMIO mapper (`fn_map_mmio_2m(rdi = bar0_pa)`) with
-/// explicit `pool_end` bounds check, `PS_2M`, `bts rax, 63` (`PTE_NX`), and safe CR3 reload.
-pub(super) fn emit_r5c_map_mmio_2m(a: &mut TrampolineAsm) -> Result<usize, CallError> {
-    let fn_off = a.pos();
-    a.insts(&[
-        MovRR {
-            width: U64,
-            dst: Rax,
-            src: Rdi,
-        },
-        AluRaxImm32 {
-            op: Band,
-            imm32: 0xffe00000u32 as i32,
-        },
-        MovImm32Z {
-            dst: R8,
-            imm32: R5C_PML4_VADDR as u32,
-        },
-        MovImm8 {
-            dst: R9,
-            imm8: 0x27,
-        },
-    ])?;
-
-    let lvl_loop = a.pos();
-    a.insts(&[
-        MovRR {
-            width: U64,
-            dst: Rdx,
-            src: Rax,
-        },
-        MovRR {
-            width: U8,
-            dst: Rcx,
-            src: R9,
-        },
-        Shift64Cl { op: Shr, dst: Rdx },
-        AluRI32 {
-            is_64: false,
-            op: Band,
-            dst: Rdx,
-            imm32: 0x1ff,
-        },
-        CmpR8Imm8 {
-            lhs: R9,
-            imm8: 0x15,
-        },
-    ])?;
-    let je_pde = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Eq))?;
-    a.insts(&[
-        LoadMem {
-            width: U64,
-            dst: Rcx,
-            mem: BridgeMem::Sib {
-                base: R8,
-                idx: Rdx,
-                scale: Scale8,
-                disp: Zero,
-            },
-        },
-        TestR8Imm8 { lhs: Rcx, imm8: 1 },
-    ])?;
-    let jnz_pres = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.insts(&[
-        LoadMem {
-            width: U64,
-            dst: Rcx,
-            mem: BridgeMem::BaseDisp {
-                base: Rbp,
-                disp: Disp8(R5C_ST_MMIO_PT_NEXT),
-            },
-        },
-        CmpRI32 {
-            is_64: true,
-            lhs: Rcx,
-            imm32: (R5C_MMIO_PT_POOL_END as u32) as i32,
-        },
-    ])?;
-    let jae_oom = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Uge))?;
-    a.insts(&[
-        AluMem32Imm32 {
-            op: Add,
-            mem: BridgeMem::BaseDisp {
-                base: Rbp,
-                disp: Disp8(R5C_ST_MMIO_PT_NEXT),
-            },
-            imm32: 0x1000,
-        },
-        AluRI8 {
-            width: W64,
-            op: Bor,
-            dst: Rcx,
-            imm8: 3,
-        },
-        StoreMem {
-            width: U64,
-            mem: BridgeMem::Sib {
-                base: R8,
-                idx: Rdx,
-                scale: Scale8,
-                disp: Zero,
-            },
-            src: Rcx,
-        },
-    ])?;
-    a.patch_rel8_here(jnz_pres)?;
-    a.insts(&[
-        AluR16Imm16 {
-            op: Band,
-            dst: Rcx,
-            imm16: 0xf000,
-        },
-        MovRR {
-            width: U64,
-            dst: R8,
-            src: Rcx,
-        },
-        AluR8Imm8 {
-            op: Sub,
-            dst: R9,
-            imm8: 9,
-        },
-    ])?;
-    a.emit_jmp_rel8_to(lvl_loop)?;
-
-    a.patch_rel8_here(je_pde)?;
-    a.insts(&[
-        AluAlImm8 {
-            op: Bor,
-            imm8: (PTE_PRESENT | PTE_WRITABLE | PTE_PWT_PCD | PTE_PS_2M) as u8,
-        },
-        Bts64Imm8 {
-            dst: Rax,
-            bit: 0x3f,
-        },
-        StoreMem {
-            width: U64,
-            mem: BridgeMem::Sib {
-                base: R8,
-                idx: Rdx,
-                scale: Scale8,
-                disp: Zero,
-            },
-            src: Rax,
-        },
-        MovFromCr { dst: Rax, cr: Cr3 },
-        MovToCr { cr: Cr3, src: Rax },
-        Ret,
-    ])?;
-
-    a.patch_rel8_here(jae_oom)?;
-    let local_hlt = a.pos();
-    a.insts(&[Cli, Hlt])?;
-    a.emit_jmp_rel8_to(local_hlt)?;
     Ok(fn_off)
 }
 
@@ -2358,7 +2201,14 @@ pub(super) fn assemble_r5_composed_pvh_bridge() -> Result<(Vec<u8>, usize, u64, 
     let idt_stubs_off = emit_nos4_idt_stubs(&mut a, fn_com1_putc, fn_poweroff)?;
     let (fn_pci_read32, fn_pci_write32) = emit_nos4_pci_helpers(&mut a)?;
     let fn_pci_find_nvme = emit_r5c_pci_find_nvme(&mut a, fn_pci_read32, fn_pci_write32)?;
-    let fn_map_mmio = emit_r5c_map_mmio_2m(&mut a)?;
+    let fn_map_mmio = emit_map_mmio_2m_with_spec(
+        &mut a,
+        &MapMmio2mSpec {
+            pml4_vaddr: R5C_PML4_VADDR as u32,
+            pt_next_disp: R5C_ST_MMIO_PT_NEXT,
+            pool_end_vaddr: Some(R5C_MMIO_PT_POOL_END as u32),
+        },
+    )?;
     let fn_nvme_admin_init = emit_r5c_nvme_admin_init(&mut a)?;
     let fn_nvme_exec_io = emit_r5c_nvme_exec_io(&mut a)?;
 

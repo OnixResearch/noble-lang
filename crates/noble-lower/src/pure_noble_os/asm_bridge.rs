@@ -22,7 +22,7 @@ use super::layout::*;
 /// the sole non-64-bit transition bytes live in [`Self::emit_pvh_pm32_lgdt_far_jmp`] (14 B
 /// 32-bit protected-mode `lgdt [abs32]; jmp far 0x0008:start64`), and non-executable embedded
 /// read-only tables/strings use [`Self::emit_rodata`].
-pub(super) struct TrampolineAsm {
+pub(crate) struct TrampolineAsm {
     pub(super) code: Vec<u8>,
 }
 
@@ -691,17 +691,17 @@ pub(super) fn emit_nos4_com1_putc(a: &mut TrampolineAsm) -> Result<usize, CallEr
     Ok(fn_off)
 }
 
-/// Helper: emit `drain_tx` reading `tx_len = min([io_buf], 512)` to COM1.
-pub(super) fn emit_nos4_drain_tx(
+/// Helper: emit `drain_tx` reading `tx_len = min([io_buf_vaddr], 512)` to COM1.
+pub(crate) fn emit_drain_tx_vaddr(
     a: &mut TrampolineAsm,
     fn_com1_putc: usize,
-    layout: &HwLayout,
+    io_buf_vaddr: u32,
 ) -> Result<usize, CallError> {
     let fn_off = a.pos();
     a.insts(&[
         MovImm32Z {
             dst: Rsi,
-            imm32: layout.io_buf as u32,
+            imm32: io_buf_vaddr,
         },
         StringInst {
             rep: false,
@@ -736,6 +736,15 @@ pub(super) fn emit_nos4_drain_tx(
     a.patch_rel8_here(jrcxz_done)?;
     a.inst(Ret)?;
     Ok(fn_off)
+}
+
+/// Helper: emit `drain_tx` reading `tx_len = min([io_buf], 512)` to COM1.
+pub(super) fn emit_nos4_drain_tx(
+    a: &mut TrampolineAsm,
+    fn_com1_putc: usize,
+    layout: &HwLayout,
+) -> Result<usize, CallError> {
+    emit_drain_tx_vaddr(a, fn_com1_putc, layout.io_buf as u32)
 }
 
 /// Helper: emit shared `vring_kick(rsi=avail_vaddr, dx=desc_id, rdi=notify_addr, ax=q_idx) -> ax=new_avail_idx`.
@@ -903,12 +912,21 @@ pub(super) fn emit_nos4_idt_stubs(
     Ok(stubs_off)
 }
 
+/// Configuration for emitting a 2 MiB UC RW+NX MMIO page-table mapper.
+#[derive(Clone, Copy)]
+pub(crate) struct MapMmio2mSpec {
+    pub(crate) pml4_vaddr: u32,
+    pub(crate) pt_next_disp: i8,
+    pub(crate) pool_end_vaddr: Option<u32>,
+}
+
 /// Helper: emit compact `map_mmio_2m(rdi = phys_addr)` dynamic 2 MiB UC RW+NX page-table mapper.
 /// Single unified loop over PML4 (shift 39) -> PDPT (shift 30) -> PD (shift 21).
-/// Requires `rbp = NOS4_ST_VADDR`. Clobbers `rax, rcx, rdx, r8, r9`.
-pub(super) fn emit_nos4_map_mmio_2m(
+/// Optionally enforces an explicit `pool_end_vaddr` bounds check (`cli; hlt` on OOM).
+/// Requires `rbp = state_vaddr`. Clobbers `rax, rcx, rdx, r8, r9`.
+pub(crate) fn emit_map_mmio_2m_with_spec(
     a: &mut TrampolineAsm,
-    layout: &HwLayout,
+    spec: &MapMmio2mSpec,
 ) -> Result<usize, CallError> {
     let fn_off = a.pos();
     a.insts(&[
@@ -923,7 +941,7 @@ pub(super) fn emit_nos4_map_mmio_2m(
         },
         MovImm32Z {
             dst: R8,
-            imm32: layout.pml4 as u32,
+            imm32: spec.pml4_vaddr,
         },
         MovImm8 {
             dst: R9,
@@ -970,20 +988,31 @@ pub(super) fn emit_nos4_map_mmio_2m(
         TestR8Imm8 { lhs: Rcx, imm8: 1 },
     ])?;
     let jnz_pres = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.insts(&[
-        LoadMem {
-            width: U64,
-            dst: Rcx,
-            mem: BridgeMem::BaseDisp {
-                base: Rbp,
-                disp: Disp8(ST_MMIO_PT_NEXT),
-            },
+    a.inst(LoadMem {
+        width: U64,
+        dst: Rcx,
+        mem: BridgeMem::BaseDisp {
+            base: Rbp,
+            disp: Disp8(spec.pt_next_disp),
         },
+    })?;
+    let jae_oom = match spec.pool_end_vaddr {
+        Some(pool_end) => {
+            a.inst(CmpRI32 {
+                is_64: true,
+                lhs: Rcx,
+                imm32: pool_end as i32,
+            })?;
+            Some(a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Uge))?)
+        }
+        None => None,
+    };
+    a.insts(&[
         AluMem32Imm32 {
             op: Add,
             mem: BridgeMem::BaseDisp {
                 base: Rbp,
-                disp: Disp8(ST_MMIO_PT_NEXT),
+                disp: Disp8(spec.pt_next_disp),
             },
             imm32: 0x1000,
         },
@@ -1048,7 +1077,30 @@ pub(super) fn emit_nos4_map_mmio_2m(
         MovToCr { cr: Cr3, src: Rax },
         Ret,
     ])?;
+
+    if let Some(jae_oom) = jae_oom {
+        a.patch_rel8_here(jae_oom)?;
+        let local_hlt = a.pos();
+        a.insts(&[Cli, Hlt])?;
+        a.emit_jmp_rel8_to(local_hlt)?;
+    }
     Ok(fn_off)
+}
+
+/// Helper: emit compact `map_mmio_2m(rdi = phys_addr)` dynamic 2 MiB UC RW+NX page-table mapper
+/// for NOS-4 / NOS-7 / R5-HW layouts.
+pub(super) fn emit_nos4_map_mmio_2m(
+    a: &mut TrampolineAsm,
+    layout: &HwLayout,
+) -> Result<usize, CallError> {
+    emit_map_mmio_2m_with_spec(
+        a,
+        &MapMmio2mSpec {
+            pml4_vaddr: layout.pml4 as u32,
+            pt_next_disp: ST_MMIO_PT_NEXT,
+            pool_end_vaddr: None,
+        },
+    )
 }
 
 /// Helper: emit compact PCI config helpers using implicit `r12d = 0x8000_0000 | (slot << 11)`:
@@ -4107,26 +4159,68 @@ pub(super) fn emit_nos4_net_rpc_and_format(
     Ok(fn_off)
 }
 
-/// Assemble the complete NOS-4 zero-C11, zero-Clang, zero-`ld.lld` pure-Rust x86-64 hardware
-/// bridge trampoline (`< 2,500 B`):
-/// - 32-bit PVH entry -> 64-bit Long Mode + 4 KiB W^X + 64-bit IDT (32 vectors `0..31`)
-/// - VirtIO 1.0 PCI MMIO discovery (`0x1AF4`: blk `0x1042/1001`, net `0x1041/1000`) + dynamic 2 MiB MMIO mapper
-/// - VirtIO-blk persistent CAFS (`os_world[4096..8192)`) via Lean-proved `os_virtio_blk_ring_exec`
-/// - VirtIO-net UDP `4242` `NMSH v1` 2-node live mesh via Lean-proved `os_net_frame_exec` + `os_pure_kernel_step`
-/// - COM1 serial loop + clean ACPI S5 poweroff
-///
-/// Returns `(trampoline_bytes, idt_stubs_offset_in_rx)`.
-pub fn assemble_nos4_trampoline() -> Result<(Vec<u8>, usize), CallError> {
-    let mut a = TrampolineAsm::with_capacity(2450);
+/// Configuration for assembling a shared NOS-4 / NOS-7 / NOS-10 pure-Rust PVH trampoline.
+#[derive(Clone, Copy)]
+pub(crate) struct NosTrampolineSpec {
+    pub(crate) label: &'static str,
+    pub(crate) capacity: usize,
+    pub(crate) max_bytes: usize,
+    pub(crate) pml4_vaddr: u32,
+    pub(crate) gdtr_vaddr: u32,
+    pub(crate) stack_top_vaddr: u32,
+    pub(crate) idtr_vaddr: u32,
+    pub(crate) os_world_vaddr: u32,
+    pub(crate) bss_zero_qwords: u32,
+    pub(crate) st_vaddr: Option<u32>,
+    pub(crate) io_buf_vaddr: u32,
+    pub(crate) emit_vring_kick: bool,
+    pub(crate) reload_io_buf_before_shell: bool,
+}
+
+/// Core hardware-bridge subroutine offsets emitted by [`assemble_nos_trampoline_with_spec`].
+#[derive(Clone, Copy)]
+pub(crate) struct NosCoreSubroutines {
+    pub(crate) fn_com1_putc: usize,
+    pub(crate) fn_drain_tx: usize,
+    pub(crate) fn_vring_kick: Option<usize>,
+    pub(crate) fn_poweroff: usize,
+}
+
+/// Variant-specific hooks returned by the subroutine emitter for `_boot_main` and the shell loop.
+#[derive(Clone, Copy)]
+pub(crate) struct NosTrampolineHooks<T> {
+    pub(crate) fn_boot_verify: Option<usize>,
+    pub(crate) fn_virtio_init: Option<usize>,
+    pub(crate) fn_blk_xfer_4k: Option<usize>,
+    pub(crate) fn_net_poll_rx: Option<usize>,
+    pub(crate) extra: T,
+}
+
+/// Shared pure-Rust PVH trampoline assembler for NOS-4, NOS-7, and NOS-10:
+/// 1. 32-bit PVH entry -> 64-bit long mode + IDT load + BSS zero + COM1 init
+/// 2. Core hardware-bridge subroutines + variant-specific subroutines
+/// 3. `_boot_main` (optional boot verify / VirtIO init -> `os_pure_kernel_step` BOOT_INIT -> CAFS restore -> TX drain)
+/// 4. Interactive COM1 RX loop + variant command dispatch + `os_pure_kernel_step` shell dispatch + optional CAFS persist
+pub(crate) fn assemble_nos_trampoline_with_spec<T, FSubs, FDispatch>(
+    spec: &NosTrampolineSpec,
+    emit_extra_subroutines: FSubs,
+    emit_command_dispatch: FDispatch,
+) -> Result<(Vec<u8>, usize), CallError>
+where
+    FSubs:
+        FnOnce(&mut TrampolineAsm, &NosCoreSubroutines) -> Result<NosTrampolineHooks<T>, CallError>,
+    FDispatch: FnOnce(&mut TrampolineAsm, &NosCoreSubroutines, &T, usize) -> Result<(), CallError>,
+{
+    let mut a = TrampolineAsm::with_capacity(spec.capacity);
 
     // 1. 32-bit Protected Mode PVH Entry (`_pvh_start` at 0x0020_0000)
-    a.emit_pvh_pm32_entry(NOS4_PML4_VADDR as u32, NOS4_GDTR_VADDR as u32)?;
+    a.emit_pvh_pm32_entry(spec.pml4_vaddr, spec.gdtr_vaddr)?;
 
     // 2. 64-bit Long Mode Entry (set RSP FIRST before any push!) + 64-bit IDT Load + BSS Zero + COM1 Init
     a.insts(&[
         MovImm32Z {
             dst: Rsp,
-            imm32: NOS4_STACK_TOP_VADDR as u32,
+            imm32: spec.stack_top_vaddr,
         },
         PushImm8(16),
         PopReg(Rax),
@@ -4135,7 +4229,7 @@ pub fn assemble_nos4_trampoline() -> Result<(Vec<u8>, usize), CallError> {
         MovSegFromReg { seg: Ss, src: Rax },
         MovImm32Z {
             dst: Rax,
-            imm32: NOS4_IDTR_VADDR as u32,
+            imm32: spec.idtr_vaddr,
         },
         LidtMem {
             mem: BridgeMem::BaseDisp {
@@ -4145,11 +4239,11 @@ pub fn assemble_nos4_trampoline() -> Result<(Vec<u8>, usize), CallError> {
         },
         MovImm32Z {
             dst: Rdi,
-            imm32: NOS4_OS_WORLD_VADDR as u32,
+            imm32: spec.os_world_vaddr,
         },
         MovImm32Z {
             dst: Rcx,
-            imm32: ((NOS4_STACK_GUARD_VADDR - NOS4_OS_WORLD_VADDR) / 8) as u32,
+            imm32: spec.bss_zero_qwords,
         },
         AluRR {
             width: W32,
@@ -4162,11 +4256,13 @@ pub fn assemble_nos4_trampoline() -> Result<(Vec<u8>, usize), CallError> {
             op: Stos,
             width: U64,
         },
-        MovImm32Z {
-            dst: Rbp,
-            imm32: NOS4_ST_VADDR as u32,
-        },
     ])?;
+    if let Some(st_vaddr) = spec.st_vaddr {
+        a.inst(MovImm32Z {
+            dst: Rbp,
+            imm32: st_vaddr,
+        })?;
+    }
 
     a.inst(MovImm16 {
         dst: Rdx,
@@ -4187,39 +4283,40 @@ pub fn assemble_nos4_trampoline() -> Result<(Vec<u8>, usize), CallError> {
 
     let jmp_boot_main = a.emit_jmp_rel32_placeholder()?;
 
-    // 3. Hardware Bridge Subroutines
+    // 3. Core + Variant Hardware Bridge Subroutines
     let fn_com1_putc = emit_nos4_com1_putc(&mut a)?;
-    let fn_drain_tx = emit_nos4_drain_tx(&mut a, fn_com1_putc, &NOS4_HW_LAYOUT)?;
-    let fn_vring_kick = emit_nos4_vring_kick(&mut a)?;
+    let fn_drain_tx = emit_drain_tx_vaddr(&mut a, fn_com1_putc, spec.io_buf_vaddr)?;
+    let fn_vring_kick = if spec.emit_vring_kick {
+        Some(emit_nos4_vring_kick(&mut a)?)
+    } else {
+        None
+    };
     let fn_poweroff = emit_nos4_poweroff(&mut a)?;
     let idt_stubs_off = emit_nos4_idt_stubs(&mut a, fn_com1_putc, fn_poweroff)?;
-    let fn_map_mmio = emit_nos4_map_mmio_2m(&mut a, &NOS4_HW_LAYOUT)?;
-    let (fn_pci_read32, fn_pci_write32) = emit_nos4_pci_helpers(&mut a)?;
-    let fn_setup_q = emit_nos4_virtio_setup_queue(&mut a, fn_map_mmio)?;
-    let fn_virtio_init = emit_nos4_virtio_init_all(
-        &mut a,
-        fn_pci_read32,
-        fn_pci_write32,
-        fn_map_mmio,
-        fn_setup_q,
-        &NOS4_HW_LAYOUT,
-    )?;
-    let fn_blk_xfer_4k = emit_nos4_blk_xfer_4k(&mut a, fn_vring_kick, &NOS4_HW_LAYOUT)?;
-    let fn_net_tx_nmsh = emit_nos4_net_tx_nmsh(&mut a, fn_vring_kick)?;
-    let fn_net_poll_rx = emit_nos4_net_poll_rx(&mut a, fn_vring_kick, fn_net_tx_nmsh)?;
-    let fn_net_rpc = emit_nos4_net_rpc_and_format(&mut a, fn_net_tx_nmsh, fn_net_poll_rx)?;
+    let core = NosCoreSubroutines {
+        fn_com1_putc,
+        fn_drain_tx,
+        fn_vring_kick,
+        fn_poweroff,
+    };
+    let hooks = emit_extra_subroutines(&mut a, &core)?;
 
-    // 4. `_boot_main`: VirtIO Discovery -> BOOT_INIT -> CAFS Restore -> Main Loop
+    // 4. `_boot_main`: Optional Boot Verify / VirtIO Discovery -> BOOT_INIT -> Optional CAFS Restore -> Drain TX
     a.patch_call_rel32_here(jmp_boot_main)?;
-    a.emit_call_rel32_to(fn_virtio_init)?;
+    if let Some(fn_boot_verify) = hooks.fn_boot_verify {
+        a.emit_call_rel32_to(fn_boot_verify)?;
+    }
+    if let Some(fn_virtio_init) = hooks.fn_virtio_init {
+        a.emit_call_rel32_to(fn_virtio_init)?;
+    }
     a.insts(&[
         MovImm32Z {
             dst: Rdi,
-            imm32: NOS4_OS_WORLD_VADDR as u32,
+            imm32: spec.os_world_vaddr,
         },
         MovImm32Z {
             dst: Rsi,
-            imm32: NOS4_IO_BUF_VADDR as u32,
+            imm32: spec.io_buf_vaddr,
         },
         AluRR {
             width: W32,
@@ -4235,16 +4332,18 @@ pub fn assemble_nos4_trampoline() -> Result<(Vec<u8>, usize), CallError> {
         },
     ])?;
     a.emit_call_abs_vaddr(KERNEL_TEXT_VADDR)?;
-    a.inst(AluRR {
-        width: W32,
-        op: Bxor,
-        dst: Rdi,
-        src: Rdi,
-    })?;
-    a.emit_call_rel32_to(fn_blk_xfer_4k)?;
+    if let Some(fn_blk_xfer_4k) = hooks.fn_blk_xfer_4k {
+        a.inst(AluRR {
+            width: W32,
+            op: Bxor,
+            dst: Rdi,
+            src: Rdi,
+        })?;
+        a.emit_call_rel32_to(fn_blk_xfer_4k)?;
+    }
     a.emit_call_rel32_to(fn_drain_tx)?;
 
-    // 5. Main Interactive Serial + VirtIO-Net Live Mesh Loop
+    // 5. Main Interactive Serial Loop (+ optional VirtIO-Net RX Poll)
     let main_loop = a.pos();
     a.inst(AluRR {
         width: W32,
@@ -4252,14 +4351,22 @@ pub fn assemble_nos4_trampoline() -> Result<(Vec<u8>, usize), CallError> {
         dst: Rbx,
         src: Rbx,
     })?;
+    if hooks.fn_net_poll_rx.is_none() {
+        a.inst(MovImm32Z {
+            dst: Rsi,
+            imm32: spec.io_buf_vaddr,
+        })?;
+    }
 
     let rx_wait = a.pos();
-    a.emit_call_rel32_to(fn_net_poll_rx)?;
-    a.insts(&[
-        MovImm32Z {
+    if let Some(fn_net_poll_rx) = hooks.fn_net_poll_rx {
+        a.emit_call_rel32_to(fn_net_poll_rx)?;
+        a.inst(MovImm32Z {
             dst: Rsi,
-            imm32: NOS4_IO_BUF_VADDR as u32,
-        },
+            imm32: spec.io_buf_vaddr,
+        })?;
+    }
+    a.insts(&[
         MovImm16 {
             dst: Rdx,
             imm16: 0x03fd,
@@ -4312,212 +4419,20 @@ pub fn assemble_nos4_trampoline() -> Result<(Vec<u8>, usize), CallError> {
         src: Rbx,
     })?;
 
-    // Unified live network mesh dispatcher (`mesh <op>` / `mesh-tx <op>` when VirtIO-net is active)
-    a.inst(CmpMemImm8 {
-        is_64: true,
-        mem: BridgeMem::BaseDisp {
-            base: Rbp,
-            disp: Disp8(ST_NET_TX_NOTIFY),
-        },
-        imm8: 0,
-    })?;
-    let jz_sh0 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Eq))?;
-    a.inst(CmpRI8 {
-        width: W32,
-        lhs: Rbx,
-        imm8: 9,
-    })?;
-    let jb_sh1 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ult))?;
-    a.inst(CmpMemImm32 {
-        is_64: false,
-        mem: BridgeMem::BaseDisp {
-            base: Rsi,
-            disp: Disp8(8),
-        },
-        imm32: 0x6873656d,
-    })?;
-    let jne_sh2 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.insts(&[
-        PushImm8(5),
-        PopReg(Rdx),
-        CmpMem8Imm8 {
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(12),
-            },
-            imm8: 0x20,
-        },
-    ])?;
-    let je_pfx = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Eq))?;
-    a.inst(CmpMem8Imm8 {
-        mem: BridgeMem::BaseDisp {
-            base: Rsi,
-            disp: Disp8(12),
-        },
-        imm8: 0x2d,
-    })?;
-    let jne_sh4 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.inst(MovImm8 { dst: Rdx, imm8: 8 })?;
+    // 6. Variant Command Dispatchers
+    emit_command_dispatch(&mut a, &core, &hooks.extra, main_loop)?;
 
-    a.patch_rel8_here(je_pfx)?;
-    a.insts(&[
-        LoadMem {
-            width: U16,
-            dst: Rax,
-            mem: BridgeMem::Sib {
-                base: Rsi,
-                idx: Rdx,
-                scale: Scale1,
-                disp: Disp8(8),
-            },
-        },
-        PushImm8(1),
-        PopReg(Rdi),
-        CmpAxImm16(0x6970),
-    ])?;
-    let je_rpc0 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Eq))?;
-    a.insts(&[
-        IncReg {
-            is_64: false,
-            reg: Rdi,
-        },
-        CmpAxImm16(0x6567),
-    ])?;
-    let je_rpc1 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Eq))?;
-    a.insts(&[
-        IncReg {
-            is_64: false,
-            reg: Rdi,
-        },
-        CmpAxImm16(0x6573),
-    ])?;
-    let je_rpc2 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Eq))?;
-    a.inst(CmpAxImm16(0x696d))?;
-    let je_mig = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Eq))?;
-
-    for p in [jz_sh0, jb_sh1, jne_sh2, jne_sh4] {
-        a.patch_rel8_here(p)?;
+    // 7. Normal shell dispatch into Lean-proved `os_pure_kernel_step`
+    if spec.reload_io_buf_before_shell {
+        a.inst(MovImm32Z {
+            dst: Rsi,
+            imm32: spec.io_buf_vaddr,
+        })?;
     }
-    let jmp_shell = a.emit_jmp_rel8_placeholder()?;
-
-    // Live 2-node SIP migration: normalize to "mesh migrate", execute locally, then UDP 4242 MIGRATE (op=7)
-    a.patch_rel8_here(je_mig)?;
-    a.insts(&[
-        LoadMem {
-            width: U64,
-            dst: Rax,
-            mem: BridgeMem::Sib {
-                base: Rsi,
-                idx: Rdx,
-                scale: Scale1,
-                disp: Disp8(8),
-            },
-        },
-        StoreMemImm8 {
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(12),
-            },
-            imm8: 0x20,
-        },
-        StoreMem {
-            width: U64,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(13),
-            },
-            src: Rax,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS4_OS_WORLD_VADDR as u32,
-        },
-        PushImm8(1),
-        PopReg(Rdx),
-        PushImm8(12),
-        PopReg(Rcx),
-        StoreMem {
-            width: U64,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Zero,
-            },
-            src: Rcx,
-        },
-    ])?;
-    a.emit_call_abs_vaddr(KERNEL_TEXT_VADDR)?;
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS4_IO_BUF_VADDR as u32,
-        },
-        CmpMem8Imm8 {
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(8),
-            },
-            imm8: 0x4d,
-        },
-    ])?;
-    let jne_mig_done = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.insts(&[
-        PushImm8(7),
-        PopReg(Rdi),
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rdx,
-            src: Rdx,
-        },
-        PushImm8(1),
-        PopReg(Rcx),
-    ])?;
-    let jmp_rpc_go = a.emit_jmp_rel8_placeholder()?;
-
-    a.patch_rel8_here(je_rpc0)?;
-    a.patch_rel8_here(je_rpc1)?;
-    a.patch_rel8_here(je_rpc2)?;
-    a.insts(&[
-        Lea {
-            is_64: true,
-            dst: Rsi,
-            mem: BridgeMem::Sib {
-                base: Rsi,
-                idx: Rdx,
-                scale: Scale1,
-                disp: Disp8(8),
-            },
-        },
-        AluRR {
-            width: W32,
-            op: Sub,
-            dst: Rbx,
-            src: Rdx,
-        },
-        MovRR {
-            width: U32,
-            dst: Rdx,
-            src: Rbx,
-        },
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rcx,
-            src: Rcx,
-        },
-    ])?;
-    a.patch_rel8_here(jmp_rpc_go)?;
-    a.emit_call_rel32_to(fn_net_rpc)?;
-    a.patch_rel8_here(jne_mig_done)?;
-    a.emit_call_rel32_to(fn_drain_tx)?;
-    a.emit_jmp_rel32_to(main_loop)?;
-
-    // Normal shell dispatch into Lean-proved `os_pure_kernel_step`
-    a.patch_rel8_here(jmp_shell)?;
     a.insts(&[
         MovImm32Z {
             dst: Rdi,
-            imm32: NOS4_OS_WORLD_VADDR as u32,
+            imm32: spec.os_world_vaddr,
         },
         PushImm8(1),
         PopReg(Rdx),
@@ -4528,38 +4443,37 @@ pub fn assemble_nos4_trampoline() -> Result<(Vec<u8>, usize), CallError> {
         },
     ])?;
     a.emit_call_abs_vaddr(KERNEL_TEXT_VADDR)?;
-    a.insts(&[
-        XchgAcc {
-            is_64: false,
-            reg: Rbx,
-        },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS4_IO_BUF_VADDR as u32,
-        },
-    ])?;
+    a.inst(XchgAcc {
+        is_64: false,
+        reg: Rbx,
+    })?;
 
     // Persist CAFS 4 KiB snapshot to VirtIO-blk on "WRITE_OK" ("WR") or "MKFS_OK" ("MK")
-    // (blk_xfer_4k returns immediately if ST_BLK_NOTIFY == 0!)
-    a.insts(&[
-        LoadMem {
-            width: U16,
-            dst: Rax,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(8),
+    if let Some(fn_blk_xfer_4k) = hooks.fn_blk_xfer_4k {
+        a.insts(&[
+            MovImm32Z {
+                dst: Rsi,
+                imm32: spec.io_buf_vaddr,
             },
-        },
-        CmpAxImm16(0x5257),
-    ])?;
-    let je_fl = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Eq))?;
-    a.inst(CmpAxImm16(0x4b4d))?;
-    let jne_no_fl2 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.patch_rel8_here(je_fl)?;
-    a.insts(&[PushImm8(1), PopReg(Rdi)])?;
-    a.emit_call_rel32_to(fn_blk_xfer_4k)?;
+            LoadMem {
+                width: U16,
+                dst: Rax,
+                mem: BridgeMem::BaseDisp {
+                    base: Rsi,
+                    disp: Disp8(8),
+                },
+            },
+            CmpAxImm16(0x5257),
+        ])?;
+        let je_fl = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Eq))?;
+        a.inst(CmpAxImm16(0x4b4d))?;
+        let jne_no_fl = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
+        a.patch_rel8_here(je_fl)?;
+        a.insts(&[PushImm8(1), PopReg(Rdi)])?;
+        a.emit_call_rel32_to(fn_blk_xfer_4k)?;
+        a.patch_rel8_here(jne_no_fl)?;
+    }
 
-    a.patch_rel8_here(jne_no_fl2)?;
     a.emit_call_rel32_to(fn_drain_tx)?;
     a.inst(TestRR {
         width: U32,
@@ -4569,30 +4483,279 @@ pub fn assemble_nos4_trampoline() -> Result<(Vec<u8>, usize), CallError> {
     a.emit_jcc_rel32_to(BridgeCond::Cond(Eq), main_loop)?;
     a.emit_jmp_rel32_to(fn_poweroff)?;
 
-    if a.code.len() > MAX_NOS4_TRAMPOLINE_BYTES {
+    if a.code.len() > spec.max_bytes || a.code.len() > PVH_NOTE_OFFSET_IN_RX {
         return Err(CallError::new(
             "E_PURE_OS_TRAMPOLINE_TOO_LARGE",
             format!(
-                "NOS-4 trampoline size {} exceeds budget {} (putc={}, drain={}, kick={}, pwr={}, idt={}, mmio={}, pci={}, q={}, init={}, blk={}, tx={}, rx={}, rpc={}, main={})",
+                "{} trampoline size {} exceeds budget {}",
+                spec.label,
                 a.code.len(),
-                MAX_NOS4_TRAMPOLINE_BYTES,
-                fn_com1_putc,
-                fn_drain_tx,
-                fn_vring_kick,
-                fn_poweroff,
-                idt_stubs_off,
-                fn_map_mmio,
-                fn_pci_read32,
-                fn_setup_q,
-                fn_virtio_init,
-                fn_blk_xfer_4k,
-                fn_net_tx_nmsh,
-                fn_net_poll_rx,
-                fn_net_rpc,
-                main_loop,
+                spec.max_bytes
             ),
         ));
     }
 
     Ok((a.code, idt_stubs_off))
+}
+
+/// Assemble the complete NOS-4 zero-C11, zero-Clang, zero-`ld.lld` pure-Rust x86-64 hardware
+/// bridge trampoline (`< 2,500 B`):
+/// - 32-bit PVH entry -> 64-bit Long Mode + 4 KiB W^X + 64-bit IDT (32 vectors `0..31`)
+/// - VirtIO 1.0 PCI MMIO discovery (`0x1AF4`: blk `0x1042/1001`, net `0x1041/1000`) + dynamic 2 MiB MMIO mapper
+/// - VirtIO-blk persistent CAFS (`os_world[4096..8192)`) via Lean-proved `os_virtio_blk_ring_exec`
+/// - VirtIO-net UDP `4242` `NMSH v1` 2-node live mesh via Lean-proved `os_net_frame_exec` + `os_pure_kernel_step`
+/// - COM1 serial loop + clean ACPI S5 poweroff
+///
+/// Returns `(trampoline_bytes, idt_stubs_offset_in_rx)`.
+pub fn assemble_nos4_trampoline() -> Result<(Vec<u8>, usize), CallError> {
+    const SPEC: NosTrampolineSpec = NosTrampolineSpec {
+        label: "NOS-4",
+        capacity: 2_450,
+        max_bytes: MAX_NOS4_TRAMPOLINE_BYTES,
+        pml4_vaddr: NOS4_PML4_VADDR as u32,
+        gdtr_vaddr: NOS4_GDTR_VADDR as u32,
+        stack_top_vaddr: NOS4_STACK_TOP_VADDR as u32,
+        idtr_vaddr: NOS4_IDTR_VADDR as u32,
+        os_world_vaddr: NOS4_OS_WORLD_VADDR as u32,
+        bss_zero_qwords: ((NOS4_STACK_GUARD_VADDR - NOS4_OS_WORLD_VADDR) / 8) as u32,
+        st_vaddr: Some(NOS4_ST_VADDR as u32),
+        io_buf_vaddr: NOS4_IO_BUF_VADDR as u32,
+        emit_vring_kick: true,
+        reload_io_buf_before_shell: false,
+    };
+
+    assemble_nos_trampoline_with_spec(
+        &SPEC,
+        |a, core| {
+            let fn_vring_kick = core.fn_vring_kick.ok_or_else(|| {
+                CallError::new("E_PURE_OS_LAYOUT", "NOS-4 requires vring_kick subroutine")
+            })?;
+            let fn_map_mmio = emit_nos4_map_mmio_2m(a, &NOS4_HW_LAYOUT)?;
+            let (fn_pci_read32, fn_pci_write32) = emit_nos4_pci_helpers(a)?;
+            let fn_setup_q = emit_nos4_virtio_setup_queue(a, fn_map_mmio)?;
+            let fn_virtio_init = emit_nos4_virtio_init_all(
+                a,
+                fn_pci_read32,
+                fn_pci_write32,
+                fn_map_mmio,
+                fn_setup_q,
+                &NOS4_HW_LAYOUT,
+            )?;
+            let fn_blk_xfer_4k = emit_nos4_blk_xfer_4k(a, fn_vring_kick, &NOS4_HW_LAYOUT)?;
+            let fn_net_tx_nmsh = emit_nos4_net_tx_nmsh(a, fn_vring_kick)?;
+            let fn_net_poll_rx = emit_nos4_net_poll_rx(a, fn_vring_kick, fn_net_tx_nmsh)?;
+            let fn_net_rpc = emit_nos4_net_rpc_and_format(a, fn_net_tx_nmsh, fn_net_poll_rx)?;
+            Ok(NosTrampolineHooks {
+                fn_boot_verify: None,
+                fn_virtio_init: Some(fn_virtio_init),
+                fn_blk_xfer_4k: Some(fn_blk_xfer_4k),
+                fn_net_poll_rx: Some(fn_net_poll_rx),
+                extra: fn_net_rpc,
+            })
+        },
+        |a, core, &fn_net_rpc, main_loop| {
+            // Unified live network mesh dispatcher (`mesh <op>` / `mesh-tx <op>` when VirtIO-net is active)
+            a.inst(CmpMemImm8 {
+                is_64: true,
+                mem: BridgeMem::BaseDisp {
+                    base: Rbp,
+                    disp: Disp8(ST_NET_TX_NOTIFY),
+                },
+                imm8: 0,
+            })?;
+            let jz_sh0 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Eq))?;
+            a.inst(CmpRI8 {
+                width: W32,
+                lhs: Rbx,
+                imm8: 9,
+            })?;
+            let jb_sh1 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ult))?;
+            a.inst(CmpMemImm32 {
+                is_64: false,
+                mem: BridgeMem::BaseDisp {
+                    base: Rsi,
+                    disp: Disp8(8),
+                },
+                imm32: 0x6873656d,
+            })?;
+            let jne_sh2 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
+            a.insts(&[
+                PushImm8(5),
+                PopReg(Rdx),
+                CmpMem8Imm8 {
+                    mem: BridgeMem::BaseDisp {
+                        base: Rsi,
+                        disp: Disp8(12),
+                    },
+                    imm8: 0x20,
+                },
+            ])?;
+            let je_pfx = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Eq))?;
+            a.inst(CmpMem8Imm8 {
+                mem: BridgeMem::BaseDisp {
+                    base: Rsi,
+                    disp: Disp8(12),
+                },
+                imm8: 0x2d,
+            })?;
+            let jne_sh4 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
+            a.inst(MovImm8 { dst: Rdx, imm8: 8 })?;
+
+            a.patch_rel8_here(je_pfx)?;
+            a.insts(&[
+                LoadMem {
+                    width: U16,
+                    dst: Rax,
+                    mem: BridgeMem::Sib {
+                        base: Rsi,
+                        idx: Rdx,
+                        scale: Scale1,
+                        disp: Disp8(8),
+                    },
+                },
+                PushImm8(1),
+                PopReg(Rdi),
+                CmpAxImm16(0x6970),
+            ])?;
+            let je_rpc0 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Eq))?;
+            a.insts(&[
+                IncReg {
+                    is_64: false,
+                    reg: Rdi,
+                },
+                CmpAxImm16(0x6567),
+            ])?;
+            let je_rpc1 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Eq))?;
+            a.insts(&[
+                IncReg {
+                    is_64: false,
+                    reg: Rdi,
+                },
+                CmpAxImm16(0x6573),
+            ])?;
+            let je_rpc2 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Eq))?;
+            a.inst(CmpAxImm16(0x696d))?;
+            let je_mig = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Eq))?;
+
+            for p in [jz_sh0, jb_sh1, jne_sh2, jne_sh4] {
+                a.patch_rel8_here(p)?;
+            }
+            let jmp_shell = a.emit_jmp_rel8_placeholder()?;
+
+            // Live 2-node SIP migration: normalize to "mesh migrate", execute locally, then UDP 4242 MIGRATE (op=7)
+            a.patch_rel8_here(je_mig)?;
+            a.insts(&[
+                LoadMem {
+                    width: U64,
+                    dst: Rax,
+                    mem: BridgeMem::Sib {
+                        base: Rsi,
+                        idx: Rdx,
+                        scale: Scale1,
+                        disp: Disp8(8),
+                    },
+                },
+                StoreMemImm8 {
+                    mem: BridgeMem::BaseDisp {
+                        base: Rsi,
+                        disp: Disp8(12),
+                    },
+                    imm8: 0x20,
+                },
+                StoreMem {
+                    width: U64,
+                    mem: BridgeMem::BaseDisp {
+                        base: Rsi,
+                        disp: Disp8(13),
+                    },
+                    src: Rax,
+                },
+                MovImm32Z {
+                    dst: Rdi,
+                    imm32: NOS4_OS_WORLD_VADDR as u32,
+                },
+                PushImm8(1),
+                PopReg(Rdx),
+                PushImm8(12),
+                PopReg(Rcx),
+                StoreMem {
+                    width: U64,
+                    mem: BridgeMem::BaseDisp {
+                        base: Rsi,
+                        disp: Zero,
+                    },
+                    src: Rcx,
+                },
+            ])?;
+            a.emit_call_abs_vaddr(KERNEL_TEXT_VADDR)?;
+            a.insts(&[
+                MovImm32Z {
+                    dst: Rsi,
+                    imm32: NOS4_IO_BUF_VADDR as u32,
+                },
+                CmpMem8Imm8 {
+                    mem: BridgeMem::BaseDisp {
+                        base: Rsi,
+                        disp: Disp8(8),
+                    },
+                    imm8: 0x4d,
+                },
+            ])?;
+            let jne_mig_done = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
+            a.insts(&[
+                PushImm8(7),
+                PopReg(Rdi),
+                AluRR {
+                    width: W32,
+                    op: Bxor,
+                    dst: Rdx,
+                    src: Rdx,
+                },
+                PushImm8(1),
+                PopReg(Rcx),
+            ])?;
+            let jmp_rpc_go = a.emit_jmp_rel8_placeholder()?;
+
+            a.patch_rel8_here(je_rpc0)?;
+            a.patch_rel8_here(je_rpc1)?;
+            a.patch_rel8_here(je_rpc2)?;
+            a.insts(&[
+                Lea {
+                    is_64: true,
+                    dst: Rsi,
+                    mem: BridgeMem::Sib {
+                        base: Rsi,
+                        idx: Rdx,
+                        scale: Scale1,
+                        disp: Disp8(8),
+                    },
+                },
+                AluRR {
+                    width: W32,
+                    op: Sub,
+                    dst: Rbx,
+                    src: Rdx,
+                },
+                MovRR {
+                    width: U32,
+                    dst: Rdx,
+                    src: Rbx,
+                },
+                AluRR {
+                    width: W32,
+                    op: Bxor,
+                    dst: Rcx,
+                    src: Rcx,
+                },
+            ])?;
+            a.patch_rel8_here(jmp_rpc_go)?;
+            a.emit_call_rel32_to(fn_net_rpc)?;
+            a.patch_rel8_here(jne_mig_done)?;
+            a.emit_call_rel32_to(core.fn_drain_tx)?;
+            a.emit_jmp_rel32_to(main_loop)?;
+
+            a.patch_rel8_here(jmp_shell)?;
+            Ok(())
+        },
+    )
 }

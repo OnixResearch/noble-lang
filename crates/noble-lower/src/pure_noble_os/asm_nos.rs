@@ -4,8 +4,8 @@
 use noble_ssa::nssa_call_ir::CallError;
 
 use crate::x86_typed::{
-    AluOp::*, BridgeCond, BridgeMem, CondCode::*, DataSegReg::*, DispKind::*, Gpr::*, MemWidth::*,
-    OsBridgeInst::*, PortIoWidth, ShiftOp::*, SibScale::*, StringOp::*, WordWidth::*, ZxSrcWidth,
+    AluOp::*, BridgeCond, BridgeMem, CondCode::*, DispKind::*, Gpr, Gpr::*, MemWidth::*,
+    OsBridgeInst::*, ShiftOp::*, SibScale::*, StringOp::*, WordWidth::*, ZxSrcWidth,
 };
 
 use super::asm_bridge::*;
@@ -493,30 +493,53 @@ pub(super) fn emit_nos7_boot_verify_and_policy_init(
     Ok(fn_off)
 }
 
-/// Emit NOS-7 `run_smp_command()` exercising Lean-proved `os_smp_sched_exec` across all 4 cores:
-/// spawns 8 actors (2/core), runs 20 preemptive APIC ticks (8 preemptions across 4 cores),
-/// verifies cap-escalation denial (-30), cross-core linear message send/recv + no double delivery (-53),
-/// running-actor migration refusal (-54), and ready-actor migration (0).
-/// Writes `"SMP_OK cores=4 preempts=8 msgs=2 mig=1 neg_run=-54 neg_cap=-30\nnoble> "` into `NOS7_IO_BUF_VADDR`.
-/// Pushes 3 regs (`rbx, r12, r13`) -> 16-byte stack aligned before every `call`.
-pub(super) fn emit_nos7_run_smp_command(
-    a: &mut TrampolineAsm,
-    fn_append_cstr: usize,
-    fn_append_u64_dec: usize,
-    strs: &Nos7StrAddrs,
-) -> Result<usize, CallError> {
-    let fn_off = a.pos();
-    a.insts(&[PushReg(Rbx), PushReg(R12), PushReg(R13)])?;
+/// Value source for decimal formatting in shared NOS command output epilogues.
+#[derive(Clone, Copy)]
+enum NosFmtValueSrc {
+    RbxDisp8(i8),
+    Gpr(Gpr),
+}
 
-    // Zero 4096 B `NOS7_SMP_SCHED_STATE_VADDR` (512 qwords)
+/// Shared output formatting & error/prompt epilogue specification for NOS-7/NOS-10 commands.
+#[derive(Clone, Copy)]
+struct NosCmdFormatSpec<'a> {
+    io_buf_vaddr: u32,
+    base_rbx_vaddr: Option<u32>,
+    fields: &'a [(u32, NosFmtValueSrc)],
+    tail_cstr: Option<u32>,
+    err_cstr: u32,
+    prompt_cstr: u32,
+}
+
+/// Shared specification for `emit_nos_run_smp_command_with_spec` (NOS-7 & NOS-10).
+#[derive(Clone, Copy)]
+struct NosSmpCommandSpec {
+    sched_state_vaddr: u32,
+    smp_io_vaddr: u32,
+    config_vaddr: u64,
+    io_buf_vaddr: u32,
+    smp_prefix: u32,
+    smp_preempts: u32,
+    smp_msgs: u32,
+    smp_mig: u32,
+    smp_neg: u32,
+    smp_err: u32,
+    prompt: u32,
+}
+
+fn emit_nos_cmd_zero_qwords(
+    a: &mut TrampolineAsm,
+    dst_vaddr: u32,
+    qwords: u32,
+) -> Result<(), CallError> {
     a.insts(&[
         MovImm32Z {
             dst: Rdi,
-            imm32: NOS7_SMP_SCHED_STATE_VADDR as u32,
+            imm32: dst_vaddr,
         },
         MovImm32Z {
             dst: Rcx,
-            imm32: 0x00000200,
+            imm32: qwords,
         },
         AluRR {
             width: W32,
@@ -529,13 +552,182 @@ pub(super) fn emit_nos7_run_smp_command(
             op: Stos,
             width: U64,
         },
+    ])
+}
+
+fn emit_nos_cmd_rep_movsq(
+    a: &mut TrampolineAsm,
+    src_vaddr: u32,
+    dst_vaddr: u32,
+    qwords: i8,
+) -> Result<(), CallError> {
+    a.insts(&[
+        MovImm32Z {
+            dst: Rsi,
+            imm32: src_vaddr,
+        },
+        MovImm32Z {
+            dst: Rdi,
+            imm32: dst_vaddr,
+        },
+        PushImm8(qwords),
+        PopReg(Rcx),
+        StringInst {
+            rep: true,
+            op: Movs,
+            width: U64,
+        },
+    ])
+}
+
+fn emit_nos_cmd_call_expect_rc(
+    a: &mut TrampolineAsm,
+    target_vaddr: u64,
+    expected_rc: Option<i8>,
+) -> Result<usize, CallError> {
+    a.emit_call_abs_vaddr(target_vaddr)?;
+    match expected_rc {
+        None => a.inst(TestRR {
+            width: U64,
+            lhs: Rax,
+            rhs: Rax,
+        })?,
+        Some(rc) => a.inst(CmpRI8 {
+            width: W64,
+            lhs: Rax,
+            imm8: rc,
+        })?,
+    }
+    a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))
+}
+
+fn emit_nos_cmd_format_and_epilogue(
+    a: &mut TrampolineAsm,
+    fn_append_cstr: usize,
+    fn_append_u64_dec: usize,
+    err_jumps: &[usize],
+    spec: &NosCmdFormatSpec<'_>,
+) -> Result<(), CallError> {
+    if let Some(base) = spec.base_rbx_vaddr {
+        a.inst(MovImm32Z {
+            dst: Rbx,
+            imm32: base,
+        })?;
+    }
+    a.inst(MovImm32Z {
+        dst: Rdi,
+        imm32: spec.io_buf_vaddr + 8,
+    })?;
+    for &(label_vaddr, value_src) in spec.fields {
+        a.inst(MovImm32Z {
+            dst: Rsi,
+            imm32: label_vaddr,
+        })?;
+        a.emit_call_rel32_to(fn_append_cstr)?;
+        match value_src {
+            NosFmtValueSrc::RbxDisp8(disp) => a.inst(LoadMem {
+                width: U64,
+                dst: Rax,
+                mem: BridgeMem::BaseDisp {
+                    base: Rbx,
+                    disp: Disp8(disp),
+                },
+            })?,
+            NosFmtValueSrc::Gpr(reg) => a.inst(MovRR {
+                width: U64,
+                dst: Rax,
+                src: reg,
+            })?,
+        }
+        a.emit_call_rel32_to(fn_append_u64_dec)?;
+    }
+    if let Some(tail) = spec.tail_cstr {
+        a.inst(MovImm32Z {
+            dst: Rsi,
+            imm32: tail,
+        })?;
+        a.emit_call_rel32_to(fn_append_cstr)?;
+    }
+    let jmp_prompt = a.emit_jmp_rel8_placeholder()?;
+
+    for &p in err_jumps {
+        a.patch_call_rel32_here(p)?;
+    }
+    a.insts(&[
+        MovImm32Z {
+            dst: Rdi,
+            imm32: spec.io_buf_vaddr + 8,
+        },
+        MovImm32Z {
+            dst: Rsi,
+            imm32: spec.err_cstr,
+        },
     ])?;
+    a.emit_call_rel32_to(fn_append_cstr)?;
+
+    a.patch_rel8_here(jmp_prompt)?;
+    a.inst(MovImm32Z {
+        dst: Rsi,
+        imm32: spec.prompt_cstr,
+    })?;
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.insts(&[
+        MovImm32Z {
+            dst: Rsi,
+            imm32: spec.io_buf_vaddr,
+        },
+        Lea {
+            is_64: true,
+            dst: Rax,
+            mem: BridgeMem::BaseDisp {
+                base: Rsi,
+                disp: Disp8(8),
+            },
+        },
+        AluRR {
+            width: W64,
+            op: Sub,
+            dst: Rdi,
+            src: Rax,
+        },
+        StoreMem {
+            width: U64,
+            mem: BridgeMem::BaseDisp {
+                base: Rsi,
+                disp: Zero,
+            },
+            src: Rdi,
+        },
+        PopReg(R13),
+        PopReg(R12),
+        PopReg(Rbx),
+        Ret,
+    ])
+}
+
+/// Emit NOS-7 / NOS-10 `run_smp_command()` exercising Lean-proved `os_smp_sched_exec` across all 4 cores:
+/// spawns 8 actors (2/core), runs 20 preemptive APIC ticks (8 preemptions across 4 cores),
+/// verifies cap-escalation denial (-30), cross-core linear message send/recv + no double delivery (-53),
+/// running-actor migration refusal (-54), and ready-actor migration (0).
+/// Writes `"SMP_OK cores=4 preempts=8 msgs=2 mig=1 neg_run=-54 neg_cap=-30\nnoble> "` into `spec.io_buf_vaddr`.
+/// Pushes 3 regs (`rbx, r12, r13`) -> 16-byte stack aligned before every `call`.
+fn emit_nos_run_smp_command_with_spec(
+    a: &mut TrampolineAsm,
+    fn_append_cstr: usize,
+    fn_append_u64_dec: usize,
+    spec: &NosSmpCommandSpec,
+) -> Result<usize, CallError> {
+    let fn_off = a.pos();
+    a.insts(&[PushReg(Rbx), PushReg(R12), PushReg(R13)])?;
+
+    // Zero 4096 B `sched_state_vaddr` (512 qwords)
+    emit_nos_cmd_zero_qwords(a, spec.sched_state_vaddr, 0x00000200)?;
 
     // sched[0] = 4 (num_cores = 4); core[0..4].current_actor_id = 0xFFFF (IDLE)
     a.insts(&[
         MovImm32Z {
             dst: Rdi,
-            imm32: NOS7_SMP_SCHED_STATE_VADDR as u32,
+            imm32: spec.sched_state_vaddr,
         },
         StoreMemImm64S {
             mem: BridgeMem::BaseDisp {
@@ -587,7 +779,7 @@ pub(super) fn emit_nos7_run_smp_command(
     a.insts(&[
         MovImm32Z {
             dst: Rdi,
-            imm32: NOS7_SMP_IO_VADDR as u32,
+            imm32: spec.smp_io_vaddr,
         },
         MovRR {
             width: U64,
@@ -651,11 +843,11 @@ pub(super) fn emit_nos7_run_smp_command(
         },
         MovImm32Z {
             dst: Rdi,
-            imm32: NOS7_SMP_SCHED_STATE_VADDR as u32,
+            imm32: spec.sched_state_vaddr,
         },
         MovImm32Z {
             dst: Rsi,
-            imm32: NOS7_SMP_IO_VADDR as u32,
+            imm32: spec.smp_io_vaddr,
         },
         PushImm8(1),
         PopReg(Rdx),
@@ -666,13 +858,7 @@ pub(super) fn emit_nos7_run_smp_command(
             src: Rcx,
         },
     ])?;
-    a.emit_call_abs_vaddr(NOS7_SMP_SCHED_CODE_VADDR)?;
-    a.inst(TestRR {
-        width: U64,
-        lhs: Rax,
-        rhs: Rax,
-    })?;
-    let jnz_err0 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
+    let jnz_err0 = emit_nos_cmd_call_expect_rc(a, NOS7_SMP_SCHED_CODE_VADDR, None)?;
     a.insts(&[
         IncReg {
             is_64: false,
@@ -708,22 +894,16 @@ pub(super) fn emit_nos7_run_smp_command(
         },
         MovImm32Z {
             dst: Rdi,
-            imm32: NOS7_SMP_SCHED_STATE_VADDR as u32,
+            imm32: spec.sched_state_vaddr,
         },
         MovImm32Z {
             dst: Rsi,
-            imm32: NOS7_SMP_IO_VADDR as u32,
+            imm32: spec.smp_io_vaddr,
         },
         PushImm8(2),
         PopReg(Rdx),
     ])?;
-    a.emit_call_abs_vaddr(NOS7_SMP_SCHED_CODE_VADDR)?;
-    a.inst(TestRR {
-        width: U64,
-        lhs: Rax,
-        rhs: Rax,
-    })?;
-    let jnz_err1 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
+    let jnz_err1 = emit_nos_cmd_call_expect_rc(a, NOS7_SMP_SCHED_CODE_VADDR, None)?;
     a.insts(&[
         IncReg {
             is_64: false,
@@ -737,10 +917,10 @@ pub(super) fn emit_nos7_run_smp_command(
     ])?;
     a.emit_jcc_rel8_to(BridgeCond::Cond(Ult), tk_lp)?;
 
-    // Execute 8-entry table-driven SMP checks from `NOS7_CONFIG_VADDR + NOS7_CFG_SMP_OPS_OFF`
+    // Execute 8-entry table-driven SMP checks from `config_vaddr + NOS7_CFG_SMP_OPS_OFF`
     a.inst(MovImm32Z {
         dst: Rbx,
-        imm32: (NOS7_CONFIG_VADDR + NOS7_CFG_SMP_OPS_OFF as u64) as u32,
+        imm32: (spec.config_vaddr + NOS7_CFG_SMP_OPS_OFF as u64) as u32,
     })?;
     let op_lp = a.pos();
     a.insts(&[
@@ -751,7 +931,7 @@ pub(super) fn emit_nos7_run_smp_command(
         },
         MovImm32Z {
             dst: Rdi,
-            imm32: NOS7_SMP_IO_VADDR as u32,
+            imm32: spec.smp_io_vaddr,
         },
         PushImm8(6),
         PopReg(Rcx),
@@ -794,11 +974,11 @@ pub(super) fn emit_nos7_run_smp_command(
         },
         MovImm32Z {
             dst: Rdi,
-            imm32: NOS7_SMP_SCHED_STATE_VADDR as u32,
+            imm32: spec.sched_state_vaddr,
         },
         MovImm32Z {
             dst: Rsi,
-            imm32: NOS7_SMP_IO_VADDR as u32,
+            imm32: spec.smp_io_vaddr,
         },
     ])?;
     a.emit_call_abs_vaddr(NOS7_SMP_SCHED_CODE_VADDR)?;
@@ -811,104 +991,29 @@ pub(super) fn emit_nos7_run_smp_command(
     a.inst(CmpRI32 {
         is_64: false,
         lhs: Rbx,
-        imm32: ((NOS7_CONFIG_VADDR + (NOS7_CFG_SMP_OPS_OFF + 8 * 72) as u64) as u32) as i32,
+        imm32: ((spec.config_vaddr + (NOS7_CFG_SMP_OPS_OFF + 8 * 72) as u64) as u32) as i32,
     })?;
     a.emit_jcc_rel8_to(BridgeCond::Cond(Ult), op_lp)?;
 
-    // Format `SMP_OK cores=<num_cores> preempts=<preempts> msgs=<msgs> mig=<mig> neg_run=-54 neg_cap=-30\nnoble> `
-    a.insts(&[
-        MovImm32Z {
-            dst: Rbx,
-            imm32: NOS7_SMP_SCHED_STATE_VADDR as u32,
+    emit_nos_cmd_format_and_epilogue(
+        a,
+        fn_append_cstr,
+        fn_append_u64_dec,
+        &[jnz_err0, jnz_err1, jne_err2],
+        &NosCmdFormatSpec {
+            io_buf_vaddr: spec.io_buf_vaddr,
+            base_rbx_vaddr: Some(spec.sched_state_vaddr),
+            fields: &[
+                (spec.smp_prefix, NosFmtValueSrc::RbxDisp8(0)),
+                (spec.smp_preempts, NosFmtValueSrc::RbxDisp8(16)),
+                (spec.smp_msgs, NosFmtValueSrc::RbxDisp8(24)),
+                (spec.smp_mig, NosFmtValueSrc::RbxDisp8(32)),
+            ],
+            tail_cstr: Some(spec.smp_neg),
+            err_cstr: spec.smp_err,
+            prompt_cstr: spec.prompt,
         },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: (NOS7_IO_BUF_VADDR + 8) as u32,
-        },
-    ])?;
-
-    for (str_vaddr, sched_off) in [
-        (strs.smp_prefix, 0u8),
-        (strs.smp_preempts, 16u8),
-        (strs.smp_msgs, 24u8),
-        (strs.smp_mig, 32u8),
-    ] {
-        a.inst(MovImm32Z {
-            dst: Rsi,
-            imm32: str_vaddr,
-        })?;
-        a.emit_call_rel32_to(fn_append_cstr)?;
-        a.inst(LoadMem {
-            width: U64,
-            dst: Rax,
-            mem: BridgeMem::BaseDisp {
-                base: Rbx,
-                disp: Disp8((sched_off) as i8),
-            },
-        })?;
-        a.emit_call_rel32_to(fn_append_u64_dec)?;
-    }
-    a.inst(MovImm32Z {
-        dst: Rsi,
-        imm32: strs.smp_neg,
-    })?;
-    a.emit_call_rel32_to(fn_append_cstr)?;
-    let jmp_prompt = a.emit_jmp_rel8_placeholder()?;
-
-    // Error path: `SMP_ERR\nnoble> `
-    for p in [jnz_err0, jnz_err1, jne_err2] {
-        a.patch_call_rel32_here(p)?;
-    }
-    a.insts(&[
-        MovImm32Z {
-            dst: Rdi,
-            imm32: (NOS7_IO_BUF_VADDR + 8) as u32,
-        },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: strs.smp_err,
-        },
-    ])?;
-    a.emit_call_rel32_to(fn_append_cstr)?;
-
-    a.patch_rel8_here(jmp_prompt)?;
-    a.inst(MovImm32Z {
-        dst: Rsi,
-        imm32: strs.prompt,
-    })?;
-    a.emit_call_rel32_to(fn_append_cstr)?;
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS7_IO_BUF_VADDR as u32,
-        },
-        Lea {
-            is_64: true,
-            dst: Rax,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(8),
-            },
-        },
-        AluRR {
-            width: W64,
-            op: Sub,
-            dst: Rdi,
-            src: Rax,
-        },
-        StoreMem {
-            width: U64,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Zero,
-            },
-            src: Rdi,
-        },
-        PopReg(R13),
-        PopReg(R12),
-        PopReg(Rbx),
-        Ret,
-    ])?;
+    )?;
     Ok(fn_off)
 }
 
@@ -2248,609 +2353,411 @@ pub(super) fn emit_nos7_net_rpc_and_format(
 ///
 /// Returns `(trampoline_bytes, idt_stubs_offset_in_rx)`.
 pub(super) fn assemble_nos7_trampoline(strs: &Nos7StrAddrs) -> Result<(Vec<u8>, usize), CallError> {
-    let mut a = TrampolineAsm::with_capacity(3_600);
+    const SPEC: NosTrampolineSpec = NosTrampolineSpec {
+        label: "NOS-7",
+        capacity: 3_600,
+        max_bytes: MAX_NOS7_TRAMPOLINE_BYTES,
+        pml4_vaddr: NOS7_PML4_VADDR as u32,
+        gdtr_vaddr: NOS7_GDTR_VADDR as u32,
+        stack_top_vaddr: NOS7_STACK_TOP_VADDR as u32,
+        idtr_vaddr: NOS7_IDTR_VADDR as u32,
+        os_world_vaddr: NOS7_OS_WORLD_VADDR as u32,
+        bss_zero_qwords: ((NOS7_STACK_GUARD_VADDR - NOS7_OS_WORLD_VADDR) / 8) as u32,
+        st_vaddr: Some(NOS7_ST_VADDR as u32),
+        io_buf_vaddr: NOS7_IO_BUF_VADDR as u32,
+        emit_vring_kick: true,
+        reload_io_buf_before_shell: true,
+    };
 
-    // 1. 32-bit Protected Mode PVH Entry (`_pvh_start` at 0x0020_0000)
-    a.emit_pvh_pm32_entry(NOS7_PML4_VADDR as u32, NOS7_GDTR_VADDR as u32)?;
+    assemble_nos_trampoline_with_spec(
+        &SPEC,
+        |a, core| {
+            let fn_vring_kick = core.fn_vring_kick.ok_or_else(|| {
+                CallError::new("E_PURE_OS_LAYOUT", "NOS-7 requires vring_kick subroutine")
+            })?;
+            let (fn_print_cstr, fn_append_cstr, fn_append_u64_dec, fn_append_hex_byte) =
+                emit_nos7_str_helpers(a, core.fn_com1_putc)?;
+            let fn_map_mmio = emit_nos4_map_mmio_2m(a, &NOS7_HW_LAYOUT)?;
+            let (fn_pci_read32, fn_pci_write32) = emit_nos4_pci_helpers(a)?;
+            let fn_setup_q = emit_nos4_virtio_setup_queue(a, fn_map_mmio)?;
+            let fn_virtio_init = emit_nos4_virtio_init_all(
+                a,
+                fn_pci_read32,
+                fn_pci_write32,
+                fn_map_mmio,
+                fn_setup_q,
+                &NOS7_HW_LAYOUT,
+            )?;
+            let fn_blk_xfer_4k = emit_nos4_blk_xfer_4k(a, fn_vring_kick, &NOS7_HW_LAYOUT)?;
+            let fn_boot_verify =
+                emit_nos7_boot_verify_and_policy_init(a, fn_print_cstr, core.fn_poweroff, strs)?;
+            let fn_run_smp = emit_nos_run_smp_command_with_spec(
+                a,
+                fn_append_cstr,
+                fn_append_u64_dec,
+                &NosSmpCommandSpec {
+                    sched_state_vaddr: NOS7_SMP_SCHED_STATE_VADDR as u32,
+                    smp_io_vaddr: NOS7_SMP_IO_VADDR as u32,
+                    config_vaddr: NOS7_CONFIG_VADDR,
+                    io_buf_vaddr: NOS7_IO_BUF_VADDR as u32,
+                    smp_prefix: strs.smp_prefix,
+                    smp_preempts: strs.smp_preempts,
+                    smp_msgs: strs.smp_msgs,
+                    smp_mig: strs.smp_mig,
+                    smp_neg: strs.smp_neg,
+                    smp_err: strs.smp_err,
+                    prompt: strs.prompt,
+                },
+            )?;
+            let fn_net_tx_nmsh = emit_nos7_net_tx_nmsh(a, fn_vring_kick)?;
+            let fn_net_poll_rx = emit_nos7_net_poll_rx(
+                a,
+                fn_vring_kick,
+                fn_net_tx_nmsh,
+                fn_append_cstr,
+                fn_append_u64_dec,
+                strs,
+            )?;
+            let fn_net_rpc = emit_nos7_net_rpc_and_format(
+                a,
+                fn_net_tx_nmsh,
+                fn_net_poll_rx,
+                fn_append_cstr,
+                fn_append_hex_byte,
+                strs,
+            )?;
+            Ok(NosTrampolineHooks {
+                fn_boot_verify: Some(fn_boot_verify),
+                fn_virtio_init: Some(fn_virtio_init),
+                fn_blk_xfer_4k: Some(fn_blk_xfer_4k),
+                fn_net_poll_rx: Some(fn_net_poll_rx),
+                extra: (fn_run_smp, fn_net_rpc),
+            })
+        },
+        |a, core, &(fn_run_smp, fn_net_rpc), main_loop| {
+            let fn_drain_tx = core.fn_drain_tx;
 
-    // 2. 64-bit Long Mode Entry + IDT Load + BSS Zero (`0x0021_8000..0x0023_F000`) + COM1 Init
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsp,
-            imm32: NOS7_STACK_TOP_VADDR as u32,
-        },
-        PushImm8(16),
-        PopReg(Rax),
-        MovSegFromReg { seg: Ds, src: Rax },
-        MovSegFromReg { seg: Es, src: Rax },
-        MovSegFromReg { seg: Ss, src: Rax },
-        MovImm32Z {
-            dst: Rax,
-            imm32: NOS7_IDTR_VADDR as u32,
-        },
-        LidtMem {
-            mem: BridgeMem::BaseDisp {
-                base: Rax,
-                disp: Zero,
-            },
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS7_OS_WORLD_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rcx,
-            imm32: ((NOS7_STACK_GUARD_VADDR - NOS7_OS_WORLD_VADDR) / 8) as u32,
-        },
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rax,
-            src: Rax,
-        },
-        StringInst {
-            rep: true,
-            op: Stos,
-            width: U64,
-        },
-        MovImm32Z {
-            dst: Rbp,
-            imm32: NOS7_ST_VADDR as u32,
-        },
-    ])?;
+            // Command 1: `smp` (exact 3 bytes "smp") -> run Lean-proved 4-core `os_smp_sched_exec`
+            a.inst(CmpRI8 {
+                width: W32,
+                lhs: Rbx,
+                imm8: 3,
+            })?;
+            let jne_smp0 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
+            a.inst(CmpMem16Imm16 {
+                mem: BridgeMem::BaseDisp {
+                    base: Rsi,
+                    disp: Disp8(8),
+                },
+                imm16: 0x6d73,
+            })?;
+            let jne_smp1 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
+            a.inst(CmpMem8Imm8 {
+                mem: BridgeMem::BaseDisp {
+                    base: Rsi,
+                    disp: Disp8(10),
+                },
+                imm8: 0x70,
+            })?;
+            let jne_smp2 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
+            a.emit_call_rel32_to(fn_run_smp)?;
+            a.emit_call_rel32_to(fn_drain_tx)?;
+            a.emit_jmp_rel32_to(main_loop)?;
 
-    a.inst(MovImm16 {
-        dst: Rdx,
-        imm16: 0x03f9,
-    })?;
-    for (dl, val) in [(0xf9u8, 0x00u8), (0xfb, 0x03), (0xfa, 0xc7), (0xfc, 0x03)] {
-        a.insts(&[
-            MovImm8 { dst: Rdx, imm8: dl },
-            MovImm8 {
-                dst: Rax,
-                imm8: val,
-            },
-            OutDx {
-                width: PortIoWidth::U8,
-            },
-        ])?;
-    }
+            for p in [jne_smp0, jne_smp1, jne_smp2] {
+                a.patch_rel8_here(p)?;
+            }
 
-    let jmp_boot_main = a.emit_jmp_rel32_placeholder()?;
+            // Command 2: Live VirtIO-net `mesh-tx ...` / `mesh ...` dispatcher
+            a.inst(CmpMemImm8 {
+                is_64: true,
+                mem: BridgeMem::BaseDisp {
+                    base: Rbp,
+                    disp: Disp8(ST_NET_TX_NOTIFY),
+                },
+                imm8: 0,
+            })?;
+            let jz_sh0 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Eq))?;
+            a.inst(CmpRI8 {
+                width: W32,
+                lhs: Rbx,
+                imm8: 9,
+            })?;
+            let jb_sh1 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ult))?;
+            a.inst(CmpMemImm32 {
+                is_64: false,
+                mem: BridgeMem::BaseDisp {
+                    base: Rsi,
+                    disp: Disp8(8),
+                },
+                imm32: 0x6873656d,
+            })?;
+            let jne_sh2 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
+            a.inst(CmpMem8Imm8 {
+                mem: BridgeMem::BaseDisp {
+                    base: Rsi,
+                    disp: Disp8(12),
+                },
+                imm8: 0x2d,
+            })?;
+            let jne_dash = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
 
-    // 3. Hardware Bridge & NOS-7 Subroutines
-    let fn_com1_putc = emit_nos4_com1_putc(&mut a)?;
-    let fn_drain_tx = emit_nos4_drain_tx(&mut a, fn_com1_putc, &NOS7_HW_LAYOUT)?;
-    let fn_vring_kick = emit_nos4_vring_kick(&mut a)?;
-    let fn_poweroff = emit_nos4_poweroff(&mut a)?;
-    let idt_stubs_off = emit_nos4_idt_stubs(&mut a, fn_com1_putc, fn_poweroff)?;
-    let (fn_print_cstr, fn_append_cstr, fn_append_u64_dec, fn_append_hex_byte) =
-        emit_nos7_str_helpers(&mut a, fn_com1_putc)?;
-    let fn_map_mmio = emit_nos4_map_mmio_2m(&mut a, &NOS7_HW_LAYOUT)?;
-    let (fn_pci_read32, fn_pci_write32) = emit_nos4_pci_helpers(&mut a)?;
-    let fn_setup_q = emit_nos4_virtio_setup_queue(&mut a, fn_map_mmio)?;
-    let fn_virtio_init = emit_nos4_virtio_init_all(
-        &mut a,
-        fn_pci_read32,
-        fn_pci_write32,
-        fn_map_mmio,
-        fn_setup_q,
-        &NOS7_HW_LAYOUT,
-    )?;
-    let fn_blk_xfer_4k = emit_nos4_blk_xfer_4k(&mut a, fn_vring_kick, &NOS7_HW_LAYOUT)?;
-    let fn_boot_verify =
-        emit_nos7_boot_verify_and_policy_init(&mut a, fn_print_cstr, fn_poweroff, strs)?;
-    let fn_run_smp = emit_nos7_run_smp_command(&mut a, fn_append_cstr, fn_append_u64_dec, strs)?;
-    let fn_net_tx_nmsh = emit_nos7_net_tx_nmsh(&mut a, fn_vring_kick)?;
-    let fn_net_poll_rx = emit_nos7_net_poll_rx(
-        &mut a,
-        fn_vring_kick,
-        fn_net_tx_nmsh,
-        fn_append_cstr,
-        fn_append_u64_dec,
-        strs,
-    )?;
-    let fn_net_rpc = emit_nos7_net_rpc_and_format(
-        &mut a,
-        fn_net_tx_nmsh,
-        fn_net_poll_rx,
-        fn_append_cstr,
-        fn_append_hex_byte,
-        strs,
-    )?;
+            // Check `mesh-tx auth-*` (`byte[16..21] == "auth-"`)
+            a.inst(CmpMemImm32 {
+                is_64: false,
+                mem: BridgeMem::BaseDisp {
+                    base: Rsi,
+                    disp: Disp8(16),
+                },
+                imm32: 0x68747561,
+            })?;
+            let jne_auth = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
 
-    // 4. `_boot_main`: Boot RX Self-Hash (BEFORE VirtIO/Shell!) -> Policy Init -> VirtIO -> BOOT_INIT
-    a.patch_call_rel32_here(jmp_boot_main)?;
-    a.emit_call_rel32_to(fn_boot_verify)?;
-    a.emit_call_rel32_to(fn_virtio_init)?;
-    a.insts(&[
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS7_OS_WORLD_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS7_IO_BUF_VADDR as u32,
-        },
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rdx,
-            src: Rdx,
-        },
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rcx,
-            src: Rcx,
-        },
-    ])?;
-    a.emit_call_abs_vaddr(KERNEL_TEXT_VADDR)?;
-    a.inst(AluRR {
-        width: W32,
-        op: Bxor,
-        dst: Rdi,
-        src: Rdi,
-    })?;
-    a.emit_call_rel32_to(fn_blk_xfer_4k)?;
-    a.emit_call_rel32_to(fn_drain_tx)?;
+            // Common defaults for `mesh-tx auth-*`: auth_mode=1, cap_mask=0x03, scheme=1, op=0x11, len=0
+            a.insts(&[
+                StoreMemImm32 {
+                    mem: BridgeMem::BaseDisp {
+                        base: Rbp,
+                        disp: Disp8(ST_TX_AUTH_MODE),
+                    },
+                    imm32: 0x00010301,
+                },
+                PushImm8(17),
+                PopReg(Rdi),
+                AluRR {
+                    width: W32,
+                    op: Bxor,
+                    dst: Rdx,
+                    src: Rdx,
+                },
+                AluRR {
+                    width: W32,
+                    op: Bxor,
+                    dst: Rcx,
+                    src: Rcx,
+                },
+            ])?;
 
-    // 5. Main Interactive Serial + VirtIO-Net Live Crypto/CoW/SMP Loop
-    let main_loop = a.pos();
-    a.inst(AluRR {
-        width: W32,
-        op: Bxor,
-        dst: Rbx,
-        src: Rbx,
-    })?;
+            // Dispatch on 1st char after `"auth-"` at `[rsi + 21]`: 'p','s','f','r','d','q'
+            a.insts(&[
+                LoadMem {
+                    width: U8,
+                    dst: Rax,
+                    mem: BridgeMem::BaseDisp {
+                        base: Rsi,
+                        disp: Disp8(21),
+                    },
+                },
+                CmpAlImm8(0x70),
+            ])?;
+            let je_go_rpc0 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Eq))?;
+            a.inst(CmpAlImm8(0x73))?;
+            let jne_aset = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
+            a.insts(&[
+                PushImm8(19),
+                PopReg(Rdi),
+                AluRI8 {
+                    width: W64,
+                    op: Add,
+                    dst: Rsi,
+                    imm8: 21,
+                },
+                Lea {
+                    is_64: false,
+                    dst: Rdx,
+                    mem: BridgeMem::BaseDisp {
+                        base: Rbx,
+                        disp: Disp8(-13),
+                    },
+                },
+            ])?;
+            let jmp_go_rpc1 = a.emit_jmp_rel32_placeholder()?;
 
-    let rx_wait = a.pos();
-    a.emit_call_rel32_to(fn_net_poll_rx)?;
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS7_IO_BUF_VADDR as u32,
-        },
-        MovImm16 {
-            dst: Rdx,
-            imm16: 0x03fd,
-        },
-        InDx { is_32: false },
-        TestAlImm8(1),
-    ])?;
-    a.emit_jcc_rel8_to(BridgeCond::Cond(Eq), rx_wait)?;
-    a.insts(&[
-        MovImm8 {
-            dst: Rdx,
-            imm8: 0xf8,
-        },
-        InDx { is_32: false },
-        CmpAlImm8(0x0d),
-    ])?;
-    a.emit_jcc_rel8_to(BridgeCond::Cond(Eq), rx_wait)?;
-    a.inst(CmpAlImm8(0x0a))?;
-    let je_rx_done = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Eq))?;
-    a.inst(CmpR8Imm8 {
-        lhs: Rbx,
-        imm8: 0xff,
-    })?;
-    a.emit_jcc_rel8_to(BridgeCond::Cond(Uge), rx_wait)?;
-    a.insts(&[
-        StoreMem {
-            width: U8,
-            mem: BridgeMem::Sib {
-                base: Rsi,
-                idx: Rbx,
-                scale: Scale1,
-                disp: Disp8(8),
-            },
-            src: Rax,
-        },
-        IncReg {
-            is_64: false,
-            reg: Rbx,
-        },
-    ])?;
-    a.emit_jmp_rel8_to(rx_wait)?;
+            a.patch_rel8_here(jne_aset)?;
+            a.inst(CmpAlImm8(0x66))?;
+            let jne_aforge = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
+            a.insts(&[
+                StoreMemImm8 {
+                    mem: BridgeMem::BaseDisp {
+                        base: Rbp,
+                        disp: Disp8(ST_TX_AUTH_MODE),
+                    },
+                    imm8: 2,
+                },
+                LoadMem {
+                    width: U32,
+                    dst: Rax,
+                    mem: BridgeMem::BaseDisp {
+                        base: Rbp,
+                        disp: Disp8(ST_NET_SEQ),
+                    },
+                },
+                IncReg {
+                    is_64: false,
+                    reg: Rax,
+                },
+                StoreMem {
+                    width: U32,
+                    mem: BridgeMem::BaseDisp {
+                        base: Rbp,
+                        disp: Disp8(ST_TX_SEQ_OVERRIDE),
+                    },
+                    src: Rax,
+                },
+            ])?;
+            let jmp_go_rpc2 = a.emit_jmp_rel32_placeholder()?;
 
-    a.patch_rel8_here(je_rx_done)?;
-    a.inst(StoreMem {
-        width: U64,
-        mem: BridgeMem::BaseDisp {
-            base: Rsi,
-            disp: Zero,
-        },
-        src: Rbx,
-    })?;
+            a.patch_rel8_here(jne_aforge)?;
+            a.inst(CmpAlImm8(0x72))?;
+            let jne_arep = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
+            a.insts(&[
+                LoadMem {
+                    width: U32,
+                    dst: Rax,
+                    mem: BridgeMem::BaseDisp {
+                        base: Rbp,
+                        disp: Disp8(ST_NET_SEQ),
+                    },
+                },
+                StoreMem {
+                    width: U32,
+                    mem: BridgeMem::BaseDisp {
+                        base: Rbp,
+                        disp: Disp8(ST_TX_SEQ_OVERRIDE),
+                    },
+                    src: Rax,
+                },
+            ])?;
+            let jmp_go_rpc3 = a.emit_jmp_rel32_placeholder()?;
 
-    // Command 1: `smp` (exact 3 bytes "smp") -> run Lean-proved 4-core `os_smp_sched_exec`
-    a.inst(CmpRI8 {
-        width: W32,
-        lhs: Rbx,
-        imm8: 3,
-    })?;
-    let jne_smp0 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.inst(CmpMem16Imm16 {
-        mem: BridgeMem::BaseDisp {
-            base: Rsi,
-            disp: Disp8(8),
-        },
-        imm16: 0x6d73,
-    })?;
-    let jne_smp1 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.inst(CmpMem8Imm8 {
-        mem: BridgeMem::BaseDisp {
-            base: Rsi,
-            disp: Disp8(10),
-        },
-        imm8: 0x70,
-    })?;
-    let jne_smp2 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.emit_call_rel32_to(fn_run_smp)?;
-    a.emit_call_rel32_to(fn_drain_tx)?;
-    a.emit_jmp_rel32_to(main_loop)?;
+            a.patch_rel8_here(jne_arep)?;
+            a.inst(CmpAlImm8(0x64))?;
+            let jne_adeny = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
+            a.inst(StoreMemImm8 {
+                mem: BridgeMem::BaseDisp {
+                    base: Rbp,
+                    disp: Disp8(ST_TX_CAP_MASK),
+                },
+                imm8: 0x1f,
+            })?;
+            let jmp_go_rpc4 = a.emit_jmp_rel32_placeholder()?;
 
-    for p in [jne_smp0, jne_smp1, jne_smp2] {
-        a.patch_rel8_here(p)?;
-    }
+            a.patch_rel8_here(jne_adeny)?;
+            a.inst(CmpAlImm8(0x71))?;
+            let jne_aquota = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
+            a.inst(StoreMemImm8 {
+                mem: BridgeMem::BaseDisp {
+                    base: Rbp,
+                    disp: Disp8(ST_TX_SCHEME_ID),
+                },
+                imm8: 2,
+            })?;
+            let jmp_go_rpc5 = a.emit_jmp_rel32_placeholder()?;
 
-    // Command 2: Live VirtIO-net `mesh-tx ...` / `mesh ...` dispatcher
-    a.inst(CmpMemImm8 {
-        is_64: true,
-        mem: BridgeMem::BaseDisp {
-            base: Rbp,
-            disp: Disp8(ST_NET_TX_NOTIFY),
-        },
-        imm8: 0,
-    })?;
-    let jz_sh0 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Eq))?;
-    a.inst(CmpRI8 {
-        width: W32,
-        lhs: Rbx,
-        imm8: 9,
-    })?;
-    let jb_sh1 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ult))?;
-    a.inst(CmpMemImm32 {
-        is_64: false,
-        mem: BridgeMem::BaseDisp {
-            base: Rsi,
-            disp: Disp8(8),
-        },
-        imm32: 0x6873656d,
-    })?;
-    let jne_sh2 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
-    a.inst(CmpMem8Imm8 {
-        mem: BridgeMem::BaseDisp {
-            base: Rsi,
-            disp: Disp8(12),
-        },
-        imm8: 0x2d,
-    })?;
-    let jne_dash = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
+            // Check `mesh-tx deploy` / `mesh-tx deploy-tamper` (`[rsi + 16] == "depl"`)
+            a.patch_call_rel32_here(jne_auth)?;
+            a.inst(CmpMemImm32 {
+                is_64: false,
+                mem: BridgeMem::BaseDisp {
+                    base: Rsi,
+                    disp: Disp8(16),
+                },
+                imm32: 0x6c706564,
+            })?;
+            let jne_deploy_cmd = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
+            // Copy 80 B capsule template from NOS7_CONFIG + 0x40 -> NOS7_TX_PAYLOAD_SCRATCH
+            // `"mesh-tx deploy"` has len 14; `"mesh-tx deploy-tamper"` has len 21 (>= 15).
+            a.insts(&[
+                CmpRI8 {
+                    width: W32,
+                    lhs: Rbx,
+                    imm8: 15,
+                },
+                SetccReg8 { cc: Uge, dst: Rbx },
+                MovImm32Z {
+                    dst: Rsi,
+                    imm32: (NOS7_CONFIG_VADDR + NOS7_CFG_CAPSULE_OFF as u64) as u32,
+                },
+                MovImm32Z {
+                    dst: Rdi,
+                    imm32: NOS7_TX_PAYLOAD_SCRATCH_VADDR as u32,
+                },
+                PushImm8(10),
+                PopReg(Rcx),
+                StringInst {
+                    rep: true,
+                    op: Movs,
+                    width: U64,
+                },
+                MovImm32Z {
+                    dst: Rsi,
+                    imm32: NOS7_TX_PAYLOAD_SCRATCH_VADDR as u32,
+                },
+                TestRR {
+                    width: U8,
+                    lhs: Rbx,
+                    rhs: Rbx,
+                },
+            ])?;
+            let jz_notamper = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Eq))?;
+            a.inst(AluMem8Imm8 {
+                op: Bxor,
+                mem: BridgeMem::BaseDisp {
+                    base: Rsi,
+                    disp: Disp8(64),
+                },
+                imm8: 1,
+            })?;
+            a.patch_rel8_here(jz_notamper)?;
+            a.insts(&[
+                StoreMemImm32 {
+                    mem: BridgeMem::BaseDisp {
+                        base: Rbp,
+                        disp: Disp8(ST_TX_AUTH_MODE),
+                    },
+                    imm32: 0x00080401,
+                },
+                PushImm8(8),
+                PopReg(Rdi),
+                PushImm8(80),
+                PopReg(Rdx),
+                AluRR {
+                    width: W32,
+                    op: Bxor,
+                    dst: Rcx,
+                    src: Rcx,
+                },
+            ])?;
 
-    // Check `mesh-tx auth-*` (`byte[16..21] == "auth-"`)
-    a.inst(CmpMemImm32 {
-        is_64: false,
-        mem: BridgeMem::BaseDisp {
-            base: Rsi,
-            disp: Disp8(16),
-        },
-        imm32: 0x68747561,
-    })?;
-    let jne_auth = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
+            // Shared RPC call + drain + loop
+            for p in [
+                je_go_rpc0,
+                jmp_go_rpc1,
+                jmp_go_rpc2,
+                jmp_go_rpc3,
+                jmp_go_rpc4,
+                jmp_go_rpc5,
+            ] {
+                a.patch_call_rel32_here(p)?;
+            }
+            a.emit_call_rel32_to(fn_net_rpc)?;
+            a.emit_call_rel32_to(fn_drain_tx)?;
+            a.emit_jmp_rel32_to(main_loop)?;
 
-    // Common defaults for `mesh-tx auth-*`: auth_mode=1, cap_mask=0x03, scheme=1, op=0x11, len=0
-    a.insts(&[
-        StoreMemImm32 {
-            mem: BridgeMem::BaseDisp {
-                base: Rbp,
-                disp: Disp8(ST_TX_AUTH_MODE),
-            },
-            imm32: 0x00010301,
+            // Normal shell dispatch into Lean-proved `os_pure_kernel_step`
+            for p in [
+                jz_sh0,
+                jb_sh1,
+                jne_sh2,
+                jne_dash,
+                jne_aquota,
+                jne_deploy_cmd,
+            ] {
+                a.patch_call_rel32_here(p)?;
+            }
+            Ok(())
         },
-        PushImm8(17),
-        PopReg(Rdi),
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rdx,
-            src: Rdx,
-        },
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rcx,
-            src: Rcx,
-        },
-    ])?;
-
-    // Dispatch on 1st char after `"auth-"` at `[rsi + 21]`: 'p','s','f','r','d','q'
-    a.insts(&[
-        LoadMem {
-            width: U8,
-            dst: Rax,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(21),
-            },
-        },
-        CmpAlImm8(0x70),
-    ])?;
-    let je_go_rpc0 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Eq))?;
-    a.inst(CmpAlImm8(0x73))?;
-    let jne_aset = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.insts(&[
-        PushImm8(19),
-        PopReg(Rdi),
-        AluRI8 {
-            width: W64,
-            op: Add,
-            dst: Rsi,
-            imm8: 21,
-        },
-        Lea {
-            is_64: false,
-            dst: Rdx,
-            mem: BridgeMem::BaseDisp {
-                base: Rbx,
-                disp: Disp8(-13),
-            },
-        },
-    ])?;
-    let jmp_go_rpc1 = a.emit_jmp_rel32_placeholder()?;
-
-    a.patch_rel8_here(jne_aset)?;
-    a.inst(CmpAlImm8(0x66))?;
-    let jne_aforge = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.insts(&[
-        StoreMemImm8 {
-            mem: BridgeMem::BaseDisp {
-                base: Rbp,
-                disp: Disp8(ST_TX_AUTH_MODE),
-            },
-            imm8: 2,
-        },
-        LoadMem {
-            width: U32,
-            dst: Rax,
-            mem: BridgeMem::BaseDisp {
-                base: Rbp,
-                disp: Disp8(ST_NET_SEQ),
-            },
-        },
-        IncReg {
-            is_64: false,
-            reg: Rax,
-        },
-        StoreMem {
-            width: U32,
-            mem: BridgeMem::BaseDisp {
-                base: Rbp,
-                disp: Disp8(ST_TX_SEQ_OVERRIDE),
-            },
-            src: Rax,
-        },
-    ])?;
-    let jmp_go_rpc2 = a.emit_jmp_rel32_placeholder()?;
-
-    a.patch_rel8_here(jne_aforge)?;
-    a.inst(CmpAlImm8(0x72))?;
-    let jne_arep = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.insts(&[
-        LoadMem {
-            width: U32,
-            dst: Rax,
-            mem: BridgeMem::BaseDisp {
-                base: Rbp,
-                disp: Disp8(ST_NET_SEQ),
-            },
-        },
-        StoreMem {
-            width: U32,
-            mem: BridgeMem::BaseDisp {
-                base: Rbp,
-                disp: Disp8(ST_TX_SEQ_OVERRIDE),
-            },
-            src: Rax,
-        },
-    ])?;
-    let jmp_go_rpc3 = a.emit_jmp_rel32_placeholder()?;
-
-    a.patch_rel8_here(jne_arep)?;
-    a.inst(CmpAlImm8(0x64))?;
-    let jne_adeny = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.inst(StoreMemImm8 {
-        mem: BridgeMem::BaseDisp {
-            base: Rbp,
-            disp: Disp8(ST_TX_CAP_MASK),
-        },
-        imm8: 0x1f,
-    })?;
-    let jmp_go_rpc4 = a.emit_jmp_rel32_placeholder()?;
-
-    a.patch_rel8_here(jne_adeny)?;
-    a.inst(CmpAlImm8(0x71))?;
-    let jne_aquota = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
-    a.inst(StoreMemImm8 {
-        mem: BridgeMem::BaseDisp {
-            base: Rbp,
-            disp: Disp8(ST_TX_SCHEME_ID),
-        },
-        imm8: 2,
-    })?;
-    let jmp_go_rpc5 = a.emit_jmp_rel32_placeholder()?;
-
-    // Check `mesh-tx deploy` / `mesh-tx deploy-tamper` (`[rsi + 16] == "depl"`)
-    a.patch_call_rel32_here(jne_auth)?;
-    a.inst(CmpMemImm32 {
-        is_64: false,
-        mem: BridgeMem::BaseDisp {
-            base: Rsi,
-            disp: Disp8(16),
-        },
-        imm32: 0x6c706564,
-    })?;
-    let jne_deploy_cmd = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
-    // Copy 80 B capsule template from NOS7_CONFIG + 0x40 -> NOS7_TX_PAYLOAD_SCRATCH
-    // `"mesh-tx deploy"` has len 14; `"mesh-tx deploy-tamper"` has len 21 (>= 15).
-    a.insts(&[
-        CmpRI8 {
-            width: W32,
-            lhs: Rbx,
-            imm8: 15,
-        },
-        SetccReg8 { cc: Uge, dst: Rbx },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: (NOS7_CONFIG_VADDR + NOS7_CFG_CAPSULE_OFF as u64) as u32,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS7_TX_PAYLOAD_SCRATCH_VADDR as u32,
-        },
-        PushImm8(10),
-        PopReg(Rcx),
-        StringInst {
-            rep: true,
-            op: Movs,
-            width: U64,
-        },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS7_TX_PAYLOAD_SCRATCH_VADDR as u32,
-        },
-        TestRR {
-            width: U8,
-            lhs: Rbx,
-            rhs: Rbx,
-        },
-    ])?;
-    let jz_notamper = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Eq))?;
-    a.inst(AluMem8Imm8 {
-        op: Bxor,
-        mem: BridgeMem::BaseDisp {
-            base: Rsi,
-            disp: Disp8(64),
-        },
-        imm8: 1,
-    })?;
-    a.patch_rel8_here(jz_notamper)?;
-    a.insts(&[
-        StoreMemImm32 {
-            mem: BridgeMem::BaseDisp {
-                base: Rbp,
-                disp: Disp8(ST_TX_AUTH_MODE),
-            },
-            imm32: 0x00080401,
-        },
-        PushImm8(8),
-        PopReg(Rdi),
-        PushImm8(80),
-        PopReg(Rdx),
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rcx,
-            src: Rcx,
-        },
-    ])?;
-
-    // Shared RPC call + drain + loop
-    for p in [
-        je_go_rpc0,
-        jmp_go_rpc1,
-        jmp_go_rpc2,
-        jmp_go_rpc3,
-        jmp_go_rpc4,
-        jmp_go_rpc5,
-    ] {
-        a.patch_call_rel32_here(p)?;
-    }
-    a.emit_call_rel32_to(fn_net_rpc)?;
-    a.emit_call_rel32_to(fn_drain_tx)?;
-    a.emit_jmp_rel32_to(main_loop)?;
-
-    // Normal shell dispatch into Lean-proved `os_pure_kernel_step`
-    for p in [
-        jz_sh0,
-        jb_sh1,
-        jne_sh2,
-        jne_dash,
-        jne_aquota,
-        jne_deploy_cmd,
-    ] {
-        a.patch_call_rel32_here(p)?;
-    }
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS7_IO_BUF_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS7_OS_WORLD_VADDR as u32,
-        },
-        PushImm8(1),
-        PopReg(Rdx),
-        MovRR {
-            width: U32,
-            dst: Rcx,
-            src: Rbx,
-        },
-    ])?;
-    a.emit_call_abs_vaddr(KERNEL_TEXT_VADDR)?;
-    a.insts(&[
-        XchgAcc {
-            is_64: false,
-            reg: Rbx,
-        },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS7_IO_BUF_VADDR as u32,
-        },
-    ])?;
-
-    // Persist CAFS 4 KiB snapshot to VirtIO-blk on "WRITE_OK" ("WR") or "MKFS_OK" ("MK")
-    a.insts(&[
-        LoadMem {
-            width: U16,
-            dst: Rax,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(8),
-            },
-        },
-        CmpAxImm16(0x5257),
-    ])?;
-    let je_fl = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Eq))?;
-    a.inst(CmpAxImm16(0x4b4d))?;
-    let jne_no_fl = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.patch_rel8_here(je_fl)?;
-    a.insts(&[PushImm8(1), PopReg(Rdi)])?;
-    a.emit_call_rel32_to(fn_blk_xfer_4k)?;
-
-    a.patch_rel8_here(jne_no_fl)?;
-    a.emit_call_rel32_to(fn_drain_tx)?;
-    a.inst(TestRR {
-        width: U32,
-        lhs: Rbx,
-        rhs: Rbx,
-    })?;
-    a.emit_jcc_rel32_to(BridgeCond::Cond(Eq), main_loop)?;
-    a.emit_jmp_rel32_to(fn_poweroff)?;
-
-    if a.code.len() > MAX_NOS7_TRAMPOLINE_BYTES || a.code.len() > PVH_NOTE_OFFSET_IN_RX {
-        return Err(CallError::new(
-            "E_PURE_OS_TRAMPOLINE_TOO_LARGE",
-            format!(
-                "NOS-7 trampoline size {} exceeds budget {}",
-                a.code.len(),
-                MAX_NOS7_TRAMPOLINE_BYTES
-            ),
-        ));
-    }
-
-    Ok((a.code, idt_stubs_off))
+    )
 }
 
 // ============================================================================
@@ -3160,1939 +3067,730 @@ pub(super) fn emit_nos10_boot_verify_and_policy_init(
     Ok(fn_off)
 }
 
-/// Emit NOS-10 `run_smp_command()` exercising Lean-proved `os_smp_sched_exec` across 4 cores.
-pub(super) fn emit_nos10_run_smp_command(
+/// Command selector for parameterized NOS-10 self-test command emission.
+#[derive(Clone, Copy)]
+enum Nos10CommandKind {
+    /// Exercises Lean-proved `os_aead_chacha_exec`: encrypt, tamper+wipe (-38), valid decrypt, replay (-34).
+    Aead,
+    /// Exercises Lean-proved `os_merkle_cafs_exec`: write, CoW snapshot, CoW split, valid proof, tampered proof (-45).
+    Merkle,
+    /// Exercises Lean-proved `os_gossip_peer_exec`: 3 heterogeneous peers, riscv64/wasm32 picks, stale eviction.
+    Gossip,
+}
+
+/// Emit NOS-10 `run_{aead,merkle,gossip}_command()` via ONE shared parameterized helper.
+fn emit_nos10_run_command_with_spec(
     a: &mut TrampolineAsm,
     fn_append_cstr: usize,
     fn_append_u64_dec: usize,
     strs: &Nos10StrAddrs,
+    kind: Nos10CommandKind,
 ) -> Result<usize, CallError> {
     let fn_off = a.pos();
     a.insts(&[PushReg(Rbx), PushReg(R12), PushReg(R13)])?;
 
-    // Zero 4096 B `NOS10_SMP_SCHED_STATE_VADDR` (512 qwords)
-    a.insts(&[
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_SMP_SCHED_STATE_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rcx,
-            imm32: 0x00000200,
-        },
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rax,
-            src: Rax,
-        },
-        StringInst {
-            rep: true,
-            op: Stos,
-            width: U64,
-        },
-    ])?;
+    let (zero_vaddr, zero_qwords) = match kind {
+        Nos10CommandKind::Aead => (NOS10_AEAD_CTX_VADDR as u32, 0x00000180),
+        Nos10CommandKind::Merkle => (NOS10_MERKLE_FS_VADDR as u32, 0x00000200),
+        Nos10CommandKind::Gossip => (NOS10_GOSSIP_TBL_VADDR as u32, 0x00000100),
+    };
+    emit_nos_cmd_zero_qwords(a, zero_vaddr, zero_qwords)?;
 
-    // sched[0] = 4; core[0..4].current_actor_id = 0xFFFF
-    a.insts(&[
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_SMP_SCHED_STATE_VADDR as u32,
-        },
-        StoreMemImm64S {
-            mem: BridgeMem::BaseDisp {
-                base: Rdi,
-                disp: Zero,
-            },
-            imm32: 4,
-        },
-        AluRI8 {
-            width: W64,
-            op: Add,
-            dst: Rdi,
-            imm8: 64,
-        },
-        MovImm32Z {
-            dst: Rax,
-            imm32: 0x0000ffff,
-        },
-        PushImm8(4),
-        PopReg(Rcx),
-    ])?;
-    let init_c = a.pos();
-    a.insts(&[
-        StoreMem {
-            width: U64,
-            mem: BridgeMem::BaseDisp {
-                base: Rdi,
-                disp: Zero,
-            },
-            src: Rax,
-        },
-        AluRI8 {
-            width: W64,
-            op: Add,
-            dst: Rdi,
-            imm8: 64,
-        },
-    ])?;
-    a.emit_loop_rel8_to(init_c)?;
+    let mut err_jumps = [0usize; 6];
+    let mut err_len = 0usize;
+    let mut push_err = |j: usize| {
+        err_jumps[err_len] = j;
+        err_len += 1;
+    };
 
-    // Spawn 8 actors (`r12 = 0..8`) across cores `0..3`
-    a.inst(AluRR {
-        width: W32,
-        op: Bxor,
-        dst: R12,
-        src: R12,
-    })?;
-    let sp_lp = a.pos();
-    a.insts(&[
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_SMP_IO_VADDR as u32,
-        },
-        MovRR {
-            width: U64,
-            dst: Rax,
-            src: R12,
-        },
-        StringInst {
-            rep: false,
-            op: Stos,
-            width: U64,
-        },
-        AluRI8 {
-            width: W32,
-            op: Band,
-            dst: Rax,
-            imm8: 3,
-        },
-        StringInst {
-            rep: false,
-            op: Stos,
-            width: U64,
-        },
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rax,
-            src: Rax,
-        },
-        IncReg {
-            is_64: false,
-            reg: Rax,
-        },
-        StringInst {
-            rep: false,
-            op: Stos,
-            width: U64,
-        },
-        IncReg {
-            is_64: false,
-            reg: Rax,
-        },
-        StringInst {
-            rep: false,
-            op: Stos,
-            width: U64,
-        },
-        MovImm8 {
-            dst: Rax,
-            imm8: 0x64,
-        },
-        StringInst {
-            rep: false,
-            op: Stos,
-            width: U64,
-        },
-        MovImm8 { dst: Rax, imm8: 7 },
-        StringInst {
-            rep: false,
-            op: Stos,
-            width: U64,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_SMP_SCHED_STATE_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_SMP_IO_VADDR as u32,
-        },
-        PushImm8(1),
-        PopReg(Rdx),
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rcx,
-            src: Rcx,
-        },
-    ])?;
-    a.emit_call_abs_vaddr(NOS7_SMP_SCHED_CODE_VADDR)?;
-    a.inst(TestRR {
-        width: U64,
-        lhs: Rax,
-        rhs: Rax,
-    })?;
-    let jnz_err0 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
-    a.insts(&[
-        IncReg {
-            is_64: false,
-            reg: R12,
-        },
-        CmpRI8 {
-            width: W32,
-            lhs: R12,
-            imm8: 8,
-        },
-    ])?;
-    a.emit_jcc_rel8_to(BridgeCond::Cond(Ult), sp_lp)?;
+    match kind {
+        Nos10CommandKind::Aead => {
+            // Copy 32 B key -> AEAD_CTX[0..32) and set 96-bit base nonce at [32..44)
+            emit_nos_cmd_rep_movsq(
+                a,
+                (NOS10_CONFIG_VADDR + NOS7_CFG_MESH_KEY_OFF as u64) as u32,
+                NOS10_AEAD_CTX_VADDR as u32,
+                4,
+            )?;
+            a.insts(&[
+                StoreMemImm64S {
+                    mem: BridgeMem::BaseDisp {
+                        base: Rdi,
+                        disp: Zero,
+                    },
+                    imm32: 0x11223344,
+                },
+                StoreMemImm32 {
+                    mem: BridgeMem::BaseDisp {
+                        base: Rdi,
+                        disp: Disp8(8),
+                    },
+                    imm32: 0x55667788,
+                },
+                // Seed AAD words at pkt[8..24) and copy 32 B plaintext -> pkt[64..96)
+                MovImm32Z {
+                    dst: Rdi,
+                    imm32: NOS10_AEAD_PKT_VADDR as u32,
+                },
+                StoreMemImm64S {
+                    mem: BridgeMem::BaseDisp {
+                        base: Rdi,
+                        disp: Disp8(8),
+                    },
+                    imm32: 1,
+                },
+                StoreMemImm64S {
+                    mem: BridgeMem::BaseDisp {
+                        base: Rdi,
+                        disp: Disp8(16),
+                    },
+                    imm32: 2,
+                },
+            ])?;
+            emit_nos_cmd_rep_movsq(
+                a,
+                (NOS10_CONFIG_VADDR + NOS10_CFG_AEAD_PT_OFF as u64) as u32,
+                (NOS10_AEAD_PKT_VADDR + 64) as u32,
+                4,
+            )?;
 
-    // Run 20 `APIC_TICK_PREEMPT` (`op=2`) ticks across cores 0..3
-    a.inst(AluRR {
-        width: W32,
-        op: Bxor,
-        dst: R12,
-        src: R12,
-    })?;
-    let tk_lp = a.pos();
-    a.insts(&[
-        MovRR {
-            width: U32,
-            dst: Rcx,
-            src: R12,
-        },
-        AluRI8 {
-            width: W32,
-            op: Band,
-            dst: Rcx,
-            imm8: 3,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_SMP_SCHED_STATE_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_SMP_IO_VADDR as u32,
-        },
-        PushImm8(2),
-        PopReg(Rdx),
-    ])?;
-    a.emit_call_abs_vaddr(NOS7_SMP_SCHED_CODE_VADDR)?;
-    a.inst(TestRR {
-        width: U64,
-        lhs: Rax,
-        rhs: Rax,
-    })?;
-    let jnz_err1 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
-    a.insts(&[
-        IncReg {
-            is_64: false,
-            reg: R12,
-        },
-        CmpRI8 {
-            width: W32,
-            lhs: R12,
-            imm8: 20,
-        },
-    ])?;
-    a.emit_jcc_rel8_to(BridgeCond::Cond(Ult), tk_lp)?;
+            // 1. AEAD_ENCRYPT (op=1, arg=32) -> 0
+            a.insts(&[
+                MovImm32Z {
+                    dst: Rdi,
+                    imm32: NOS10_AEAD_CTX_VADDR as u32,
+                },
+                MovImm32Z {
+                    dst: Rsi,
+                    imm32: NOS10_AEAD_PKT_VADDR as u32,
+                },
+                PushImm8(1),
+                PopReg(Rdx),
+                PushImm8(32),
+                PopReg(Rcx),
+            ])?;
+            push_err(emit_nos_cmd_call_expect_rc(
+                a,
+                NOS10_AEAD_CHACHA_VADDR,
+                None,
+            )?);
 
-    // Execute 8-entry table-driven SMP checks
-    a.inst(MovImm32Z {
-        dst: Rbx,
-        imm32: (NOS10_CONFIG_VADDR + NOS7_CFG_SMP_OPS_OFF as u64) as u32,
-    })?;
-    let op_lp = a.pos();
-    a.insts(&[
-        MovRR {
-            width: U64,
-            dst: Rsi,
-            src: Rbx,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_SMP_IO_VADDR as u32,
-        },
-        PushImm8(6),
-        PopReg(Rcx),
-        StringInst {
-            rep: true,
-            op: Movs,
-            width: U64,
-        },
-        LoadMem {
-            width: U64,
-            dst: Rdx,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Zero,
-            },
-        },
-        LoadMem {
-            width: U64,
-            dst: Rcx,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(8),
-            },
-        },
-        LoadMem {
-            width: U64,
-            dst: R13,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(16),
-            },
-        },
-        Lea {
-            is_64: true,
-            dst: Rbx,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(24),
-            },
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_SMP_SCHED_STATE_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_SMP_IO_VADDR as u32,
-        },
-    ])?;
-    a.emit_call_abs_vaddr(NOS7_SMP_SCHED_CODE_VADDR)?;
-    a.inst(CmpRR {
-        width: W64,
-        lhs: Rax,
-        rhs: R13,
-    })?;
-    let jne_err2 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
-    a.inst(CmpRI32 {
-        is_64: false,
-        lhs: Rbx,
-        imm32: ((NOS10_CONFIG_VADDR + (NOS7_CFG_SMP_OPS_OFF + 8 * 72) as u64) as u32) as i32,
-    })?;
-    a.emit_jcc_rel8_to(BridgeCond::Cond(Ult), op_lp)?;
+            // Save encrypted pkt[0..96) -> NOS10_AEAD_SAVED_CT_VADDR (12 qwords)
+            emit_nos_cmd_rep_movsq(
+                a,
+                NOS10_AEAD_PKT_VADDR as u32,
+                NOS10_AEAD_SAVED_CT_VADDR as u32,
+                12,
+            )?;
 
-    // Format `SMP_OK cores=...`
-    a.insts(&[
-        MovImm32Z {
-            dst: Rbx,
-            imm32: NOS10_SMP_SCHED_STATE_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: (NOS10_IO_BUF_VADDR + 8) as u32,
-        },
-    ])?;
-    for (str_vaddr, sched_off) in [
-        (strs.smp_prefix, 0u8),
-        (strs.smp_preempts, 16u8),
-        (strs.smp_msgs, 24u8),
-        (strs.smp_mig, 32u8),
-    ] {
-        a.inst(MovImm32Z {
-            dst: Rsi,
-            imm32: str_vaddr,
-        })?;
-        a.emit_call_rel32_to(fn_append_cstr)?;
-        a.inst(LoadMem {
-            width: U64,
-            dst: Rax,
-            mem: BridgeMem::BaseDisp {
-                base: Rbx,
-                disp: Disp8((sched_off) as i8),
-            },
-        })?;
-        a.emit_call_rel32_to(fn_append_u64_dec)?;
+            // 2. Flip 1 bit in ciphertext pkt[64] -> AEAD_DECRYPT (op=2, arg=32) -> expect -38 + wiped=1
+            a.insts(&[
+                MovImm32Z {
+                    dst: Rsi,
+                    imm32: NOS10_AEAD_PKT_VADDR as u32,
+                },
+                AluMem8Imm8 {
+                    op: Bxor,
+                    mem: BridgeMem::BaseDisp {
+                        base: Rsi,
+                        disp: Disp8(64),
+                    },
+                    imm8: 1,
+                },
+                MovImm32Z {
+                    dst: Rdi,
+                    imm32: NOS10_AEAD_CTX_VADDR as u32,
+                },
+                PushImm8(2),
+                PopReg(Rdx),
+                PushImm8(32),
+                PopReg(Rcx),
+            ])?;
+            push_err(emit_nos_cmd_call_expect_rc(
+                a,
+                NOS10_AEAD_CHACHA_VADDR,
+                Some(-38),
+            )?);
+            a.insts(&[
+                MovImm32Z {
+                    dst: Rsi,
+                    imm32: (NOS10_AEAD_PKT_VADDR + 64) as u32,
+                },
+                LoadMem {
+                    width: U64,
+                    dst: Rax,
+                    mem: BridgeMem::BaseDisp {
+                        base: Rsi,
+                        disp: Zero,
+                    },
+                },
+                Alu64RegMem {
+                    op: Bor,
+                    dst: Rax,
+                    mem: BridgeMem::BaseDisp {
+                        base: Rsi,
+                        disp: Disp8(8),
+                    },
+                },
+                Alu64RegMem {
+                    op: Bor,
+                    dst: Rax,
+                    mem: BridgeMem::BaseDisp {
+                        base: Rsi,
+                        disp: Disp8(16),
+                    },
+                },
+                Alu64RegMem {
+                    op: Bor,
+                    dst: Rax,
+                    mem: BridgeMem::BaseDisp {
+                        base: Rsi,
+                        disp: Disp8(24),
+                    },
+                },
+                TestRR {
+                    width: U64,
+                    lhs: Rax,
+                    rhs: Rax,
+                },
+            ])?;
+            push_err(a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?);
+
+            // 3. Valid AEAD_DECRYPT (-> 0 + exact plaintext) & 4. Replay AEAD_DECRYPT (-> -34)
+            for (expected_rc, check_pt_match) in [(None, true), (Some(-34i8), false)] {
+                emit_nos_cmd_rep_movsq(
+                    a,
+                    NOS10_AEAD_SAVED_CT_VADDR as u32,
+                    NOS10_AEAD_PKT_VADDR as u32,
+                    12,
+                )?;
+                a.insts(&[
+                    MovImm32Z {
+                        dst: Rdi,
+                        imm32: NOS10_AEAD_CTX_VADDR as u32,
+                    },
+                    MovImm32Z {
+                        dst: Rsi,
+                        imm32: NOS10_AEAD_PKT_VADDR as u32,
+                    },
+                    PushImm8(2),
+                    PopReg(Rdx),
+                    PushImm8(32),
+                    PopReg(Rcx),
+                ])?;
+                push_err(emit_nos_cmd_call_expect_rc(
+                    a,
+                    NOS10_AEAD_CHACHA_VADDR,
+                    expected_rc,
+                )?);
+                if check_pt_match {
+                    a.insts(&[
+                        MovImm32Z {
+                            dst: Rsi,
+                            imm32: (NOS10_CONFIG_VADDR + NOS10_CFG_AEAD_PT_OFF as u64) as u32,
+                        },
+                        MovImm32Z {
+                            dst: Rdi,
+                            imm32: (NOS10_AEAD_PKT_VADDR + 64) as u32,
+                        },
+                        PushImm8(4),
+                        PopReg(Rcx),
+                        StringInst {
+                            rep: true,
+                            op: Cmps,
+                            width: U64,
+                        },
+                    ])?;
+                    push_err(a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?);
+                }
+            }
+        }
+        Nos10CommandKind::Merkle => {
+            // Init header: total_frames=64, free_frames=64, all 8 leaf frame_ids=64 (unallocated)
+            a.insts(&[
+                MovImm32Z {
+                    dst: Rbx,
+                    imm32: NOS10_MERKLE_FS_VADDR as u32,
+                },
+                StoreMemImm64S {
+                    mem: BridgeMem::BaseDisp {
+                        base: Rbx,
+                        disp: Zero,
+                    },
+                    imm32: 0x40,
+                },
+                StoreMemImm64S {
+                    mem: BridgeMem::BaseDisp {
+                        base: Rbx,
+                        disp: Disp8(8),
+                    },
+                    imm32: 0x40,
+                },
+                Lea {
+                    is_64: true,
+                    dst: Rdi,
+                    mem: BridgeMem::BaseDisp {
+                        base: Rbx,
+                        disp: Disp32(0x240),
+                    },
+                },
+                PushImm8(8),
+                PopReg(Rcx),
+                PushImm8(64),
+                PopReg(Rax),
+            ])?;
+            let lf_lp = a.pos();
+            a.insts(&[
+                StoreMem {
+                    width: U64,
+                    mem: BridgeMem::BaseDisp {
+                        base: Rdi,
+                        disp: Zero,
+                    },
+                    src: Rax,
+                },
+                AluRI8 {
+                    width: W64,
+                    op: Add,
+                    dst: Rdi,
+                    imm8: 16,
+                },
+            ])?;
+            a.emit_loop_rel8_to(lf_lp)?;
+
+            // 1. write -> 2. CoW snapshot -> 3. CoW split -> 4. valid proof -> 5. tampered proof (-45)
+            for (digest, op, expected_rc) in [
+                (Some(0x11223344), 1i8, None),
+                (None, 2, None),
+                (Some(0x55667788), 1, None),
+                (Some(0x55667788), 3, None),
+                (Some(0x55667789), 3, Some(-45i8)),
+            ] {
+                a.insts(&[
+                    MovImm32Z {
+                        dst: Rsi,
+                        imm32: NOS10_MERKLE_IO_VADDR as u32,
+                    },
+                    StoreMemImm64S {
+                        mem: BridgeMem::BaseDisp {
+                            base: Rsi,
+                            disp: Zero,
+                        },
+                        imm32: 0,
+                    },
+                ])?;
+                if let Some(d) = digest {
+                    a.inst(StoreMemImm64S {
+                        mem: BridgeMem::BaseDisp {
+                            base: Rsi,
+                            disp: Disp8(8),
+                        },
+                        imm32: d,
+                    })?;
+                }
+                a.insts(&[
+                    MovRR {
+                        width: U64,
+                        dst: Rdi,
+                        src: Rbx,
+                    },
+                    PushImm8(op),
+                    PopReg(Rdx),
+                    AluRR {
+                        width: W32,
+                        op: Bxor,
+                        dst: Rcx,
+                        src: Rcx,
+                    },
+                ])?;
+                push_err(emit_nos_cmd_call_expect_rc(
+                    a,
+                    NOS10_MERKLE_CAFS_VADDR,
+                    expected_rc,
+                )?);
+            }
+        }
+        Nos10CommandKind::Gossip => {
+            // Init local_node_id=1, local_isa=1 (x86_64)
+            a.insts(&[
+                MovImm32Z {
+                    dst: Rdi,
+                    imm32: NOS10_GOSSIP_TBL_VADDR as u32,
+                },
+                StoreMemImm64S {
+                    mem: BridgeMem::BaseDisp {
+                        base: Rdi,
+                        disp: Zero,
+                    },
+                    imm32: 1,
+                },
+                StoreMemImm64S {
+                    mem: BridgeMem::BaseDisp {
+                        base: Rdi,
+                        disp: Disp8(8),
+                    },
+                    imm32: 1,
+                },
+                // 1. Register 3 peers from NOS10_CONFIG + NOS10_CFG_GOSSIP_PEERS_OFF (3 * 48 B)
+                MovImm32Z {
+                    dst: Rbx,
+                    imm32: (NOS10_CONFIG_VADDR + NOS10_CFG_GOSSIP_PEERS_OFF as u64) as u32,
+                },
+            ])?;
+            let peer_lp = a.pos();
+            a.insts(&[
+                MovRR {
+                    width: U64,
+                    dst: Rsi,
+                    src: Rbx,
+                },
+                MovImm32Z {
+                    dst: Rdi,
+                    imm32: NOS10_GOSSIP_IO_VADDR as u32,
+                },
+                PushImm8(6),
+                PopReg(Rcx),
+                StringInst {
+                    rep: true,
+                    op: Movs,
+                    width: U64,
+                },
+                MovRR {
+                    width: U64,
+                    dst: Rbx,
+                    src: Rsi,
+                },
+                MovImm32Z {
+                    dst: Rdi,
+                    imm32: NOS10_GOSSIP_TBL_VADDR as u32,
+                },
+                MovImm32Z {
+                    dst: Rsi,
+                    imm32: NOS10_GOSSIP_IO_VADDR as u32,
+                },
+                PushImm8(1),
+                PopReg(Rdx),
+                AluRR {
+                    width: W32,
+                    op: Bxor,
+                    dst: Rcx,
+                    src: Rcx,
+                },
+            ])?;
+            push_err(emit_nos_cmd_call_expect_rc(
+                a,
+                NOS10_GOSSIP_PEER_VADDR,
+                None,
+            )?);
+            a.inst(CmpRI32 {
+                is_64: false,
+                lhs: Rbx,
+                imm32: ((NOS10_CONFIG_VADDR + (NOS10_CFG_GOSSIP_PEERS_OFF + 3 * 48) as u64) as u32)
+                    as i32,
+            })?;
+            a.emit_jcc_rel8_to(BridgeCond::Cond(Ult), peer_lp)?;
+
+            // 2. PICK_MIGRATION_TARGET for riscv64 (3) -> r12 & 3. for wasm32 (2) -> r13
+            for (load_rsi, preferred_isa, dst_reg) in [(true, 3i32, R12), (false, 2i32, R13)] {
+                if load_rsi {
+                    a.inst(MovImm32Z {
+                        dst: Rsi,
+                        imm32: NOS10_GOSSIP_IO_VADDR as u32,
+                    })?;
+                }
+                a.insts(&[
+                    StoreMemImm64S {
+                        mem: BridgeMem::BaseDisp {
+                            base: Rsi,
+                            disp: Zero,
+                        },
+                        imm32: 7,
+                    },
+                    StoreMemImm64S {
+                        mem: BridgeMem::BaseDisp {
+                            base: Rsi,
+                            disp: Disp8(8),
+                        },
+                        imm32: preferred_isa,
+                    },
+                    StoreMemImm64S {
+                        mem: BridgeMem::BaseDisp {
+                            base: Rsi,
+                            disp: Disp8(16),
+                        },
+                        imm32: 1,
+                    },
+                    MovImm32Z {
+                        dst: Rdi,
+                        imm32: NOS10_GOSSIP_TBL_VADDR as u32,
+                    },
+                    PushImm8(3),
+                    PopReg(Rdx),
+                    AluRR {
+                        width: W32,
+                        op: Bxor,
+                        dst: Rcx,
+                        src: Rcx,
+                    },
+                ])?;
+                push_err(emit_nos_cmd_call_expect_rc(
+                    a,
+                    NOS10_GOSSIP_PEER_VADDR,
+                    None,
+                )?);
+                a.insts(&[
+                    MovImm32Z {
+                        dst: Rsi,
+                        imm32: NOS10_GOSSIP_IO_VADDR as u32,
+                    },
+                    LoadMem {
+                        width: U64,
+                        dst: dst_reg,
+                        mem: BridgeMem::BaseDisp {
+                            base: Rsi,
+                            disp: Disp8(32),
+                        },
+                    },
+                ])?;
+            }
+
+            // 4. EVICT_STALE (op=2, ttl=10) -> expect 0 evicted
+            a.insts(&[
+                MovImm32Z {
+                    dst: Rdi,
+                    imm32: NOS10_GOSSIP_TBL_VADDR as u32,
+                },
+                PushImm8(2),
+                PopReg(Rdx),
+                PushImm8(10),
+                PopReg(Rcx),
+            ])?;
+            push_err(emit_nos_cmd_call_expect_rc(
+                a,
+                NOS10_GOSSIP_PEER_VADDR,
+                None,
+            )?);
+        }
     }
-    a.inst(MovImm32Z {
-        dst: Rsi,
-        imm32: strs.smp_neg,
-    })?;
-    a.emit_call_rel32_to(fn_append_cstr)?;
-    let jmp_prompt = a.emit_jmp_rel8_placeholder()?;
 
-    for p in [jnz_err0, jnz_err1, jne_err2] {
-        a.patch_call_rel32_here(p)?;
-    }
-    a.insts(&[
-        MovImm32Z {
-            dst: Rdi,
-            imm32: (NOS10_IO_BUF_VADDR + 8) as u32,
+    let aead_fields = [
+        (strs.aead_prefix, NosFmtValueSrc::RbxDisp8(64)),
+        (strs.aead_dec, NosFmtValueSrc::RbxDisp8(72)),
+    ];
+    let merkle_fields = [
+        (strs.merkle_prefix, NosFmtValueSrc::RbxDisp8(32)),
+        (strs.merkle_splits, NosFmtValueSrc::RbxDisp8(40)),
+    ];
+    let gossip_fields = [
+        (strs.gossip_prefix, NosFmtValueSrc::RbxDisp8(24)),
+        (strs.gossip_rv64, NosFmtValueSrc::Gpr(R12)),
+        (strs.gossip_wasm, NosFmtValueSrc::Gpr(R13)),
+    ];
+    let fmt_spec = match kind {
+        Nos10CommandKind::Aead => NosCmdFormatSpec {
+            io_buf_vaddr: NOS10_IO_BUF_VADDR as u32,
+            base_rbx_vaddr: Some(NOS10_AEAD_CTX_VADDR as u32),
+            fields: &aead_fields,
+            tail_cstr: Some(strs.aead_tail),
+            err_cstr: strs.aead_err,
+            prompt_cstr: strs.prompt,
         },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: strs.smp_err,
+        Nos10CommandKind::Merkle => NosCmdFormatSpec {
+            io_buf_vaddr: NOS10_IO_BUF_VADDR as u32,
+            base_rbx_vaddr: None,
+            fields: &merkle_fields,
+            tail_cstr: Some(strs.merkle_tail),
+            err_cstr: strs.merkle_err,
+            prompt_cstr: strs.prompt,
         },
-    ])?;
-    a.emit_call_rel32_to(fn_append_cstr)?;
-
-    a.patch_rel8_here(jmp_prompt)?;
-    a.inst(MovImm32Z {
-        dst: Rsi,
-        imm32: strs.prompt,
-    })?;
-    a.emit_call_rel32_to(fn_append_cstr)?;
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_IO_BUF_VADDR as u32,
+        Nos10CommandKind::Gossip => NosCmdFormatSpec {
+            io_buf_vaddr: NOS10_IO_BUF_VADDR as u32,
+            base_rbx_vaddr: Some(NOS10_GOSSIP_TBL_VADDR as u32),
+            fields: &gossip_fields,
+            tail_cstr: None,
+            err_cstr: strs.gossip_err,
+            prompt_cstr: strs.prompt,
         },
-        Lea {
-            is_64: true,
-            dst: Rax,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(8),
-            },
-        },
-        AluRR {
-            width: W64,
-            op: Sub,
-            dst: Rdi,
-            src: Rax,
-        },
-        StoreMem {
-            width: U64,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Zero,
-            },
-            src: Rdi,
-        },
-        PopReg(R13),
-        PopReg(R12),
-        PopReg(Rbx),
-        Ret,
-    ])?;
+    };
+    emit_nos_cmd_format_and_epilogue(
+        a,
+        fn_append_cstr,
+        fn_append_u64_dec,
+        &err_jumps[..err_len],
+        &fmt_spec,
+    )?;
     Ok(fn_off)
 }
 
-/// Emit NOS-10 `run_aead_command()` exercising Lean-proved `os_aead_chacha_exec`:
-/// 1. `AEAD_ENCRYPT` (op=1, 32 B plaintext) -> 0
-/// 2. 1-bit ciphertext tamper + `AEAD_DECRYPT` (op=2) -> -38 + verified 32 B zero-wiped buffer
-/// 3. Valid `AEAD_DECRYPT` (op=2) -> 0 + verified exact plaintext match
-/// 4. Replay `AEAD_DECRYPT` (op=2, same nonce_ctr=1) -> -34
-///
-/// Prints `AEAD_OK enc=1 dec=1 tamper=-38 wiped=1 replay=-34\nnoble> `.
-pub(super) fn emit_nos10_run_aead_command(
-    a: &mut TrampolineAsm,
-    fn_append_cstr: usize,
-    fn_append_u64_dec: usize,
-    strs: &Nos10StrAddrs,
-) -> Result<usize, CallError> {
-    let fn_off = a.pos();
-    a.insts(&[PushReg(Rbx), PushReg(R12), PushReg(R13)])?;
-
-    // Zero contiguous AEAD_CTX (2048 B) + AEAD_PKT (1024 B) = 384 qwords
-    a.insts(&[
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_AEAD_CTX_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rcx,
-            imm32: 0x00000180,
-        },
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rax,
-            src: Rax,
-        },
-        StringInst {
-            rep: true,
-            op: Stos,
-            width: U64,
-        },
-    ])?;
-
-    // Copy 32 B key -> AEAD_CTX[0..32) and set 96-bit base nonce at [32..44)
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: (NOS10_CONFIG_VADDR + NOS7_CFG_MESH_KEY_OFF as u64) as u32,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_AEAD_CTX_VADDR as u32,
-        },
-        PushImm8(4),
-        PopReg(Rcx),
-        StringInst {
-            rep: true,
-            op: Movs,
-            width: U64,
-        },
-        StoreMemImm64S {
-            mem: BridgeMem::BaseDisp {
-                base: Rdi,
-                disp: Zero,
-            },
-            imm32: 0x11223344,
-        },
-        StoreMemImm32 {
-            mem: BridgeMem::BaseDisp {
-                base: Rdi,
-                disp: Disp8(8),
-            },
-            imm32: 0x55667788,
-        },
-    ])?;
-
-    // Seed AAD words at pkt[8..24) and copy 32 B plaintext -> pkt[64..96)
-    a.insts(&[
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_AEAD_PKT_VADDR as u32,
-        },
-        StoreMemImm64S {
-            mem: BridgeMem::BaseDisp {
-                base: Rdi,
-                disp: Disp8(8),
-            },
-            imm32: 1,
-        },
-        StoreMemImm64S {
-            mem: BridgeMem::BaseDisp {
-                base: Rdi,
-                disp: Disp8(16),
-            },
-            imm32: 2,
-        },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: (NOS10_CONFIG_VADDR + NOS10_CFG_AEAD_PT_OFF as u64) as u32,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: (NOS10_AEAD_PKT_VADDR + 64) as u32,
-        },
-        PushImm8(4),
-        PopReg(Rcx),
-        StringInst {
-            rep: true,
-            op: Movs,
-            width: U64,
-        },
-    ])?;
-
-    // 1. AEAD_ENCRYPT (op=1, arg=32)
-    a.insts(&[
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_AEAD_CTX_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_AEAD_PKT_VADDR as u32,
-        },
-        PushImm8(1),
-        PopReg(Rdx),
-        PushImm8(32),
-        PopReg(Rcx),
-    ])?;
-    a.emit_call_abs_vaddr(NOS10_AEAD_CHACHA_VADDR)?;
-    a.inst(TestRR {
-        width: U64,
-        lhs: Rax,
-        rhs: Rax,
-    })?;
-    let err0 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
-
-    // Save encrypted pkt[0..96) -> NOS10_AEAD_SAVED_CT_VADDR (12 qwords)
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_AEAD_PKT_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_AEAD_SAVED_CT_VADDR as u32,
-        },
-        PushImm8(12),
-        PopReg(Rcx),
-        StringInst {
-            rep: true,
-            op: Movs,
-            width: U64,
-        },
-    ])?;
-
-    // 2. Flip 1 bit in ciphertext pkt[64] -> AEAD_DECRYPT (op=2, arg=32) -> expect -38 + wiped=1
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_AEAD_PKT_VADDR as u32,
-        },
-        AluMem8Imm8 {
-            op: Bxor,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(64),
-            },
-            imm8: 1,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_AEAD_CTX_VADDR as u32,
-        },
-        PushImm8(2),
-        PopReg(Rdx),
-        PushImm8(32),
-        PopReg(Rcx),
-    ])?;
-    a.emit_call_abs_vaddr(NOS10_AEAD_CHACHA_VADDR)?;
-    a.inst(CmpRI8 {
-        width: W64,
-        lhs: Rax,
-        imm8: -38,
-    })?;
-    let err1 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
-    // Verify pkt[64..96) is all zeros
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: (NOS10_AEAD_PKT_VADDR + 64) as u32,
-        },
-        LoadMem {
-            width: U64,
-            dst: Rax,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Zero,
-            },
-        },
-        Alu64RegMem {
-            op: Bor,
-            dst: Rax,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(8),
-            },
-        },
-        Alu64RegMem {
-            op: Bor,
-            dst: Rax,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(16),
-            },
-        },
-        Alu64RegMem {
-            op: Bor,
-            dst: Rax,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(24),
-            },
-        },
-        TestRR {
-            width: U64,
-            lhs: Rax,
-            rhs: Rax,
-        },
-    ])?;
-    let err2 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
-
-    // 3. Restore saved ciphertext -> valid AEAD_DECRYPT (op=2, arg=32) -> expect 0 + exact plaintext
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_AEAD_SAVED_CT_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_AEAD_PKT_VADDR as u32,
-        },
-        PushImm8(12),
-        PopReg(Rcx),
-        StringInst {
-            rep: true,
-            op: Movs,
-            width: U64,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_AEAD_CTX_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_AEAD_PKT_VADDR as u32,
-        },
-        PushImm8(2),
-        PopReg(Rdx),
-        PushImm8(32),
-        PopReg(Rcx),
-    ])?;
-    a.emit_call_abs_vaddr(NOS10_AEAD_CHACHA_VADDR)?;
-    a.inst(TestRR {
-        width: U64,
-        lhs: Rax,
-        rhs: Rax,
-    })?;
-    let err3 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: (NOS10_CONFIG_VADDR + NOS10_CFG_AEAD_PT_OFF as u64) as u32,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: (NOS10_AEAD_PKT_VADDR + 64) as u32,
-        },
-        PushImm8(4),
-        PopReg(Rcx),
-        StringInst {
-            rep: true,
-            op: Cmps,
-            width: U64,
-        },
-    ])?;
-    let err4 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
-
-    // 4. Restore saved ciphertext (same nonce_ctr=1) -> replay AEAD_DECRYPT -> expect -34
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_AEAD_SAVED_CT_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_AEAD_PKT_VADDR as u32,
-        },
-        PushImm8(12),
-        PopReg(Rcx),
-        StringInst {
-            rep: true,
-            op: Movs,
-            width: U64,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_AEAD_CTX_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_AEAD_PKT_VADDR as u32,
-        },
-        PushImm8(2),
-        PopReg(Rdx),
-        PushImm8(32),
-        PopReg(Rcx),
-    ])?;
-    a.emit_call_abs_vaddr(NOS10_AEAD_CHACHA_VADDR)?;
-    a.inst(CmpRI8 {
-        width: W64,
-        lhs: Rax,
-        imm8: -34,
-    })?;
-    let err5 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
-
-    // Format `AEAD_OK enc=<ctx[64]> dec=<ctx[72]> tamper=-38 wiped=1 replay=-34\nnoble> `
-    a.insts(&[
-        MovImm32Z {
-            dst: Rbx,
-            imm32: NOS10_AEAD_CTX_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: (NOS10_IO_BUF_VADDR + 8) as u32,
-        },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: strs.aead_prefix,
-        },
-    ])?;
-    a.emit_call_rel32_to(fn_append_cstr)?;
-    a.inst(LoadMem {
-        width: U64,
-        dst: Rax,
-        mem: BridgeMem::BaseDisp {
-            base: Rbx,
-            disp: Disp8(64),
-        },
-    })?;
-    a.emit_call_rel32_to(fn_append_u64_dec)?;
-    a.inst(MovImm32Z {
-        dst: Rsi,
-        imm32: strs.aead_dec,
-    })?;
-    a.emit_call_rel32_to(fn_append_cstr)?;
-    a.inst(LoadMem {
-        width: U64,
-        dst: Rax,
-        mem: BridgeMem::BaseDisp {
-            base: Rbx,
-            disp: Disp8(72),
-        },
-    })?;
-    a.emit_call_rel32_to(fn_append_u64_dec)?;
-    a.inst(MovImm32Z {
-        dst: Rsi,
-        imm32: strs.aead_tail,
-    })?;
-    a.emit_call_rel32_to(fn_append_cstr)?;
-    let jmp_prompt = a.emit_jmp_rel8_placeholder()?;
-
-    for p in [err0, err1, err2, err3, err4, err5] {
-        a.patch_call_rel32_here(p)?;
-    }
-    a.insts(&[
-        MovImm32Z {
-            dst: Rdi,
-            imm32: (NOS10_IO_BUF_VADDR + 8) as u32,
-        },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: strs.aead_err,
-        },
-    ])?;
-    a.emit_call_rel32_to(fn_append_cstr)?;
-
-    a.patch_rel8_here(jmp_prompt)?;
-    a.inst(MovImm32Z {
-        dst: Rsi,
-        imm32: strs.prompt,
-    })?;
-    a.emit_call_rel32_to(fn_append_cstr)?;
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_IO_BUF_VADDR as u32,
-        },
-        Lea {
-            is_64: true,
-            dst: Rax,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(8),
-            },
-        },
-        AluRR {
-            width: W64,
-            op: Sub,
-            dst: Rdi,
-            src: Rax,
-        },
-        StoreMem {
-            width: U64,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Zero,
-            },
-            src: Rdi,
-        },
-        PopReg(R13),
-        PopReg(R12),
-        PopReg(Rbx),
-        Ret,
-    ])?;
-    Ok(fn_off)
-}
-
-/// Emit NOS-10 `run_merkle_command()` exercising Lean-proved `os_merkle_cafs_exec`:
-/// 1. Write leaf 0 (`op=1`) -> 0
-/// 2. O(1) CoW snapshot 0 (`op=2`) -> 0 (`clones=1`)
-/// 3. Overwrite leaf 0 (`op=1`) triggering CoW split -> 0 (`splits=1`)
-/// 4. Verify Merkle proof (`op=3`) -> 0
-/// 5. 1-bit tamper Merkle proof (`op=3`) -> -45
-///
-/// Prints `MERKLE_OK clones=1 splits=1 proof=0 tamper=-45\nnoble> `.
-pub(super) fn emit_nos10_run_merkle_command(
-    a: &mut TrampolineAsm,
-    fn_append_cstr: usize,
-    fn_append_u64_dec: usize,
-    strs: &Nos10StrAddrs,
-) -> Result<usize, CallError> {
-    let fn_off = a.pos();
-    a.insts(&[PushReg(Rbx), PushReg(R12), PushReg(R13)])?;
-
-    // Zero 4096 B `NOS10_MERKLE_FS_VADDR` (512 qwords)
-    a.insts(&[
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_MERKLE_FS_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rcx,
-            imm32: 0x00000200,
-        },
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rax,
-            src: Rax,
-        },
-        StringInst {
-            rep: true,
-            op: Stos,
-            width: U64,
-        },
-    ])?;
-
-    // Init header: total_frames=64, free_frames=64, all 8 leaf frame_ids=64 (unallocated)
-    a.insts(&[
-        MovImm32Z {
-            dst: Rbx,
-            imm32: NOS10_MERKLE_FS_VADDR as u32,
-        },
-        StoreMemImm64S {
-            mem: BridgeMem::BaseDisp {
-                base: Rbx,
-                disp: Zero,
-            },
-            imm32: 0x40,
-        },
-        StoreMemImm64S {
-            mem: BridgeMem::BaseDisp {
-                base: Rbx,
-                disp: Disp8(8),
-            },
-            imm32: 0x40,
-        },
-        Lea {
-            is_64: true,
-            dst: Rdi,
-            mem: BridgeMem::BaseDisp {
-                base: Rbx,
-                disp: Disp32(0x240),
-            },
-        },
-        PushImm8(8),
-        PopReg(Rcx),
-        PushImm8(64),
-        PopReg(Rax),
-    ])?;
-    let lf_lp = a.pos();
-    a.insts(&[
-        StoreMem {
-            width: U64,
-            mem: BridgeMem::BaseDisp {
-                base: Rdi,
-                disp: Zero,
-            },
-            src: Rax,
-        },
-        AluRI8 {
-            width: W64,
-            op: Add,
-            dst: Rdi,
-            imm8: 16,
-        },
-    ])?;
-    a.emit_loop_rel8_to(lf_lp)?;
-
-    // Helper sequence: io[0]=0, io[8]=digest, call os_merkle_cafs_exec(fs, io, op, 0)
-    // 1. ALLOC_LEAF_WRITE (op=1, leaf=0, digest=0x11223344) -> 0
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_MERKLE_IO_VADDR as u32,
-        },
-        StoreMemImm64S {
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Zero,
-            },
-            imm32: 0,
-        },
-        StoreMemImm64S {
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(8),
-            },
-            imm32: 0x11223344,
-        },
-        MovRR {
-            width: U64,
-            dst: Rdi,
-            src: Rbx,
-        },
-        PushImm8(1),
-        PopReg(Rdx),
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rcx,
-            src: Rcx,
-        },
-    ])?;
-    a.emit_call_abs_vaddr(NOS10_MERKLE_CAFS_VADDR)?;
-    a.inst(TestRR {
-        width: U64,
-        lhs: Rax,
-        rhs: Rax,
-    })?;
-    let err0 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
-
-    // 2. COW_SNAPSHOT (op=2, snap=0) -> 0
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_MERKLE_IO_VADDR as u32,
-        },
-        StoreMemImm64S {
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Zero,
-            },
-            imm32: 0,
-        },
-        MovRR {
-            width: U64,
-            dst: Rdi,
-            src: Rbx,
-        },
-        PushImm8(2),
-        PopReg(Rdx),
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rcx,
-            src: Rcx,
-        },
-    ])?;
-    a.emit_call_abs_vaddr(NOS10_MERKLE_CAFS_VADDR)?;
-    a.inst(TestRR {
-        width: U64,
-        lhs: Rax,
-        rhs: Rax,
-    })?;
-    let err1 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
-
-    // 3. Overwrite leaf 0 (op=1, leaf=0, digest=0x55667788) triggering CoW split -> 0
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_MERKLE_IO_VADDR as u32,
-        },
-        StoreMemImm64S {
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Zero,
-            },
-            imm32: 0,
-        },
-        StoreMemImm64S {
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(8),
-            },
-            imm32: 0x55667788,
-        },
-        MovRR {
-            width: U64,
-            dst: Rdi,
-            src: Rbx,
-        },
-        PushImm8(1),
-        PopReg(Rdx),
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rcx,
-            src: Rcx,
-        },
-    ])?;
-    a.emit_call_abs_vaddr(NOS10_MERKLE_CAFS_VADDR)?;
-    a.inst(TestRR {
-        width: U64,
-        lhs: Rax,
-        rhs: Rax,
-    })?;
-    let err2 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
-
-    // 4. VERIFY_MERKLE_PROOF (op=3, leaf=0, valid digest=0x55667788) -> 0
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_MERKLE_IO_VADDR as u32,
-        },
-        StoreMemImm64S {
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Zero,
-            },
-            imm32: 0,
-        },
-        StoreMemImm64S {
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(8),
-            },
-            imm32: 0x55667788,
-        },
-        MovRR {
-            width: U64,
-            dst: Rdi,
-            src: Rbx,
-        },
-        PushImm8(3),
-        PopReg(Rdx),
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rcx,
-            src: Rcx,
-        },
-    ])?;
-    a.emit_call_abs_vaddr(NOS10_MERKLE_CAFS_VADDR)?;
-    a.inst(TestRR {
-        width: U64,
-        lhs: Rax,
-        rhs: Rax,
-    })?;
-    let err3 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
-
-    // 5. 1-bit tamper VERIFY_MERKLE_PROOF (op=3, leaf=0, tampered digest=0x55667789) -> -45
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_MERKLE_IO_VADDR as u32,
-        },
-        StoreMemImm64S {
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Zero,
-            },
-            imm32: 0,
-        },
-        StoreMemImm64S {
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(8),
-            },
-            imm32: 0x55667789,
-        },
-        MovRR {
-            width: U64,
-            dst: Rdi,
-            src: Rbx,
-        },
-        PushImm8(3),
-        PopReg(Rdx),
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rcx,
-            src: Rcx,
-        },
-    ])?;
-    a.emit_call_abs_vaddr(NOS10_MERKLE_CAFS_VADDR)?;
-    a.inst(CmpRI8 {
-        width: W64,
-        lhs: Rax,
-        imm8: -45,
-    })?;
-    let err4 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
-
-    // Format `MERKLE_OK clones=<fs[32]> splits=<fs[40]> proof=0 tamper=-45\nnoble> `
-    a.insts(&[
-        MovImm32Z {
-            dst: Rdi,
-            imm32: (NOS10_IO_BUF_VADDR + 8) as u32,
-        },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: strs.merkle_prefix,
-        },
-    ])?;
-    a.emit_call_rel32_to(fn_append_cstr)?;
-    a.inst(LoadMem {
-        width: U64,
-        dst: Rax,
-        mem: BridgeMem::BaseDisp {
-            base: Rbx,
-            disp: Disp8(32),
-        },
-    })?;
-    a.emit_call_rel32_to(fn_append_u64_dec)?;
-    a.inst(MovImm32Z {
-        dst: Rsi,
-        imm32: strs.merkle_splits,
-    })?;
-    a.emit_call_rel32_to(fn_append_cstr)?;
-    a.inst(LoadMem {
-        width: U64,
-        dst: Rax,
-        mem: BridgeMem::BaseDisp {
-            base: Rbx,
-            disp: Disp8(40),
-        },
-    })?;
-    a.emit_call_rel32_to(fn_append_u64_dec)?;
-    a.inst(MovImm32Z {
-        dst: Rsi,
-        imm32: strs.merkle_tail,
-    })?;
-    a.emit_call_rel32_to(fn_append_cstr)?;
-    let jmp_prompt = a.emit_jmp_rel8_placeholder()?;
-
-    for p in [err0, err1, err2, err3, err4] {
-        a.patch_call_rel32_here(p)?;
-    }
-    a.insts(&[
-        MovImm32Z {
-            dst: Rdi,
-            imm32: (NOS10_IO_BUF_VADDR + 8) as u32,
-        },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: strs.merkle_err,
-        },
-    ])?;
-    a.emit_call_rel32_to(fn_append_cstr)?;
-
-    a.patch_rel8_here(jmp_prompt)?;
-    a.inst(MovImm32Z {
-        dst: Rsi,
-        imm32: strs.prompt,
-    })?;
-    a.emit_call_rel32_to(fn_append_cstr)?;
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_IO_BUF_VADDR as u32,
-        },
-        Lea {
-            is_64: true,
-            dst: Rax,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(8),
-            },
-        },
-        AluRR {
-            width: W64,
-            op: Sub,
-            dst: Rdi,
-            src: Rax,
-        },
-        StoreMem {
-            width: U64,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Zero,
-            },
-            src: Rdi,
-        },
-        PopReg(R13),
-        PopReg(R12),
-        PopReg(Rbx),
-        Ret,
-    ])?;
-    Ok(fn_off)
-}
-
-/// Emit NOS-10 `run_gossip_command()` exercising Lean-proved `os_gossip_peer_exec`:
-/// 1. Register 3 heterogeneous peers (`x86_64`=101, `wasm32`=202, `riscv64`=303) via `UPSERT_HEARTBEAT` (op=1)
-/// 2. `PICK_MIGRATION_TARGET` (op=3) for `riscv64` -> `pick_rv64=303`
-/// 3. `PICK_MIGRATION_TARGET` (op=3) for `wasm32` -> `pick_wasm=202`
-/// 4. `EVICT_STALE` (op=2, ttl=10) -> 0 evicted, `peers=3`
-///
-/// Prints `GOSSIP_OK peers=3 pick_rv64=303 pick_wasm=202\nnoble> `.
-pub(super) fn emit_nos10_run_gossip_command(
-    a: &mut TrampolineAsm,
-    fn_append_cstr: usize,
-    fn_append_u64_dec: usize,
-    strs: &Nos10StrAddrs,
-) -> Result<usize, CallError> {
-    let fn_off = a.pos();
-    a.insts(&[PushReg(Rbx), PushReg(R12), PushReg(R13)])?;
-
-    // Zero 2048 B `NOS10_GOSSIP_TBL_VADDR` (256 qwords)
-    a.insts(&[
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_GOSSIP_TBL_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rcx,
-            imm32: 0x00000100,
-        },
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rax,
-            src: Rax,
-        },
-        StringInst {
-            rep: true,
-            op: Stos,
-            width: U64,
-        },
-    ])?;
-
-    // Init local_node_id=1, local_isa=1 (x86_64)
-    a.insts(&[
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_GOSSIP_TBL_VADDR as u32,
-        },
-        StoreMemImm64S {
-            mem: BridgeMem::BaseDisp {
-                base: Rdi,
-                disp: Zero,
-            },
-            imm32: 1,
-        },
-        StoreMemImm64S {
-            mem: BridgeMem::BaseDisp {
-                base: Rdi,
-                disp: Disp8(8),
-            },
-            imm32: 1,
-        },
-    ])?;
-
-    // 1. Register 3 peers from NOS10_CONFIG + NOS10_CFG_GOSSIP_PEERS_OFF (3 * 48 B)
-    a.inst(MovImm32Z {
-        dst: Rbx,
-        imm32: (NOS10_CONFIG_VADDR + NOS10_CFG_GOSSIP_PEERS_OFF as u64) as u32,
-    })?;
-    let peer_lp = a.pos();
-    a.insts(&[
-        MovRR {
-            width: U64,
-            dst: Rsi,
-            src: Rbx,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_GOSSIP_IO_VADDR as u32,
-        },
-        PushImm8(6),
-        PopReg(Rcx),
-        StringInst {
-            rep: true,
-            op: Movs,
-            width: U64,
-        },
-        MovRR {
-            width: U64,
-            dst: Rbx,
-            src: Rsi,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_GOSSIP_TBL_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_GOSSIP_IO_VADDR as u32,
-        },
-        PushImm8(1),
-        PopReg(Rdx),
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rcx,
-            src: Rcx,
-        },
-    ])?;
-    a.emit_call_abs_vaddr(NOS10_GOSSIP_PEER_VADDR)?;
-    a.inst(TestRR {
-        width: U64,
-        lhs: Rax,
-        rhs: Rax,
-    })?;
-    let err0 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
-    a.inst(CmpRI32 {
-        is_64: false,
-        lhs: Rbx,
-        imm32: ((NOS10_CONFIG_VADDR + (NOS10_CFG_GOSSIP_PEERS_OFF + 3 * 48) as u64) as u32) as i32,
-    })?;
-    a.emit_jcc_rel8_to(BridgeCond::Cond(Ult), peer_lp)?;
-
-    // 2. PICK_MIGRATION_TARGET (op=3) for riscv64 (preferred_isa=3)
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_GOSSIP_IO_VADDR as u32,
-        },
-        StoreMemImm64S {
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Zero,
-            },
-            imm32: 7,
-        },
-        StoreMemImm64S {
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(8),
-            },
-            imm32: 3,
-        },
-        StoreMemImm64S {
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(16),
-            },
-            imm32: 1,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_GOSSIP_TBL_VADDR as u32,
-        },
-        PushImm8(3),
-        PopReg(Rdx),
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rcx,
-            src: Rcx,
-        },
-    ])?;
-    a.emit_call_abs_vaddr(NOS10_GOSSIP_PEER_VADDR)?;
-    a.inst(TestRR {
-        width: U64,
-        lhs: Rax,
-        rhs: Rax,
-    })?;
-    let err1 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_GOSSIP_IO_VADDR as u32,
-        },
-        LoadMem {
-            width: U64,
-            dst: R12,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(32),
-            },
-        },
-    ])?;
-
-    // 3. PICK_MIGRATION_TARGET (op=3) for wasm32 (preferred_isa=2)
-    a.insts(&[
-        StoreMemImm64S {
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Zero,
-            },
-            imm32: 7,
-        },
-        StoreMemImm64S {
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(8),
-            },
-            imm32: 2,
-        },
-        StoreMemImm64S {
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(16),
-            },
-            imm32: 1,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_GOSSIP_TBL_VADDR as u32,
-        },
-        PushImm8(3),
-        PopReg(Rdx),
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rcx,
-            src: Rcx,
-        },
-    ])?;
-    a.emit_call_abs_vaddr(NOS10_GOSSIP_PEER_VADDR)?;
-    a.inst(TestRR {
-        width: U64,
-        lhs: Rax,
-        rhs: Rax,
-    })?;
-    let err2 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_GOSSIP_IO_VADDR as u32,
-        },
-        LoadMem {
-            width: U64,
-            dst: R13,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(32),
-            },
-        },
-    ])?;
-
-    // 4. EVICT_STALE (op=2, ttl=10) -> expect 0 evicted
-    a.insts(&[
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_GOSSIP_TBL_VADDR as u32,
-        },
-        PushImm8(2),
-        PopReg(Rdx),
-        PushImm8(10),
-        PopReg(Rcx),
-    ])?;
-    a.emit_call_abs_vaddr(NOS10_GOSSIP_PEER_VADDR)?;
-    a.inst(TestRR {
-        width: U64,
-        lhs: Rax,
-        rhs: Rax,
-    })?;
-    let err3 = a.emit_jcc_rel32_placeholder(BridgeCond::Cond(Ne))?;
-
-    // Format `GOSSIP_OK peers=<tbl[24]> pick_rv64=<r12> pick_wasm=<r13>\nnoble> `
-    a.insts(&[
-        MovImm32Z {
-            dst: Rbx,
-            imm32: NOS10_GOSSIP_TBL_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: (NOS10_IO_BUF_VADDR + 8) as u32,
-        },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: strs.gossip_prefix,
-        },
-    ])?;
-    a.emit_call_rel32_to(fn_append_cstr)?;
-    a.inst(LoadMem {
-        width: U64,
-        dst: Rax,
-        mem: BridgeMem::BaseDisp {
-            base: Rbx,
-            disp: Disp8(24),
-        },
-    })?;
-    a.emit_call_rel32_to(fn_append_u64_dec)?;
-    a.inst(MovImm32Z {
-        dst: Rsi,
-        imm32: strs.gossip_rv64,
-    })?;
-    a.emit_call_rel32_to(fn_append_cstr)?;
-    a.inst(MovRR {
-        width: U64,
-        dst: Rax,
-        src: R12,
-    })?;
-    a.emit_call_rel32_to(fn_append_u64_dec)?;
-    a.inst(MovImm32Z {
-        dst: Rsi,
-        imm32: strs.gossip_wasm,
-    })?;
-    a.emit_call_rel32_to(fn_append_cstr)?;
-    a.inst(MovRR {
-        width: U64,
-        dst: Rax,
-        src: R13,
-    })?;
-    a.emit_call_rel32_to(fn_append_u64_dec)?;
-    let jmp_prompt = a.emit_jmp_rel8_placeholder()?;
-
-    for p in [err0, err1, err2, err3] {
-        a.patch_call_rel32_here(p)?;
-    }
-    a.insts(&[
-        MovImm32Z {
-            dst: Rdi,
-            imm32: (NOS10_IO_BUF_VADDR + 8) as u32,
-        },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: strs.gossip_err,
-        },
-    ])?;
-    a.emit_call_rel32_to(fn_append_cstr)?;
-
-    a.patch_rel8_here(jmp_prompt)?;
-    a.inst(MovImm32Z {
-        dst: Rsi,
-        imm32: strs.prompt,
-    })?;
-    a.emit_call_rel32_to(fn_append_cstr)?;
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_IO_BUF_VADDR as u32,
-        },
-        Lea {
-            is_64: true,
-            dst: Rax,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Disp8(8),
-            },
-        },
-        AluRR {
-            width: W64,
-            op: Sub,
-            dst: Rdi,
-            src: Rax,
-        },
-        StoreMem {
-            width: U64,
-            mem: BridgeMem::BaseDisp {
-                base: Rsi,
-                disp: Zero,
-            },
-            src: Rdi,
-        },
-        PopReg(R13),
-        PopReg(R12),
-        PopReg(Rbx),
-        Ret,
-    ])?;
-    Ok(fn_off)
+#[derive(Clone, Copy)]
+enum Nos10ShellMatch {
+    Len3(u16, u8),
+    Len4(i32),
+    Len6(i32, u16),
 }
 
 /// Assemble the pure-Rust NOS-10 trampoline (`<= 3,840 B`, >96% verified code ratio over `75,205 B`).
 pub(super) fn assemble_nos10_trampoline(
     strs: &Nos10StrAddrs,
 ) -> Result<(Vec<u8>, usize), CallError> {
-    let mut a = TrampolineAsm::with_capacity(3_000);
+    const SPEC: NosTrampolineSpec = NosTrampolineSpec {
+        label: "NOS-10",
+        capacity: 3_000,
+        max_bytes: MAX_NOS7_TRAMPOLINE_BYTES,
+        pml4_vaddr: NOS10_HW_LAYOUT.pml4 as u32,
+        gdtr_vaddr: NOS10_GDTR_VADDR as u32,
+        stack_top_vaddr: NOS10_STACK_TOP_VADDR as u32,
+        idtr_vaddr: NOS10_IDTR_VADDR as u32,
+        os_world_vaddr: NOS10_OS_WORLD_VADDR as u32,
+        bss_zero_qwords: ((NOS10_STACK_GUARD_VADDR - NOS10_OS_WORLD_VADDR) / 8) as u32,
+        st_vaddr: None,
+        io_buf_vaddr: NOS10_HW_LAYOUT.io_buf as u32,
+        emit_vring_kick: false,
+        reload_io_buf_before_shell: true,
+    };
 
-    // 1. 32-bit Protected Mode PVH Entry (`_pvh_start` at 0x0020_0000)
-    a.emit_pvh_pm32_entry(NOS10_PML4_VADDR as u32, NOS10_GDTR_VADDR as u32)?;
-
-    // 2. 64-bit Long Mode Entry + IDT Load + BSS Zero (`0x0021_B000..0x0022_5000`) + COM1 Init
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsp,
-            imm32: NOS10_STACK_TOP_VADDR as u32,
+    assemble_nos_trampoline_with_spec(
+        &SPEC,
+        |a, core| {
+            let (fn_print_cstr, fn_append_cstr, fn_append_u64_dec, _) =
+                emit_nos7_str_helpers(a, core.fn_com1_putc)?;
+            let fn_boot_verify =
+                emit_nos10_boot_verify_and_policy_init(a, fn_print_cstr, core.fn_poweroff, strs)?;
+            let fn_run_smp = emit_nos_run_smp_command_with_spec(
+                a,
+                fn_append_cstr,
+                fn_append_u64_dec,
+                &NosSmpCommandSpec {
+                    sched_state_vaddr: NOS10_SMP_SCHED_STATE_VADDR as u32,
+                    smp_io_vaddr: NOS10_SMP_IO_VADDR as u32,
+                    config_vaddr: NOS10_CONFIG_VADDR,
+                    io_buf_vaddr: NOS10_IO_BUF_VADDR as u32,
+                    smp_prefix: strs.smp_prefix,
+                    smp_preempts: strs.smp_preempts,
+                    smp_msgs: strs.smp_msgs,
+                    smp_mig: strs.smp_mig,
+                    smp_neg: strs.smp_neg,
+                    smp_err: strs.smp_err,
+                    prompt: strs.prompt,
+                },
+            )?;
+            let fn_run_aead = emit_nos10_run_command_with_spec(
+                a,
+                fn_append_cstr,
+                fn_append_u64_dec,
+                strs,
+                Nos10CommandKind::Aead,
+            )?;
+            let fn_run_merkle = emit_nos10_run_command_with_spec(
+                a,
+                fn_append_cstr,
+                fn_append_u64_dec,
+                strs,
+                Nos10CommandKind::Merkle,
+            )?;
+            let fn_run_gossip = emit_nos10_run_command_with_spec(
+                a,
+                fn_append_cstr,
+                fn_append_u64_dec,
+                strs,
+                Nos10CommandKind::Gossip,
+            )?;
+            Ok(NosTrampolineHooks {
+                fn_boot_verify: Some(fn_boot_verify),
+                fn_virtio_init: None,
+                fn_blk_xfer_4k: None,
+                fn_net_poll_rx: None,
+                extra: [fn_run_smp, fn_run_aead, fn_run_merkle, fn_run_gossip],
+            })
         },
-        PushImm8(16),
-        PopReg(Rax),
-        MovSegFromReg { seg: Ds, src: Rax },
-        MovSegFromReg { seg: Es, src: Rax },
-        MovSegFromReg { seg: Ss, src: Rax },
-        MovImm32Z {
-            dst: Rax,
-            imm32: NOS10_IDTR_VADDR as u32,
+        |a, core, &[fn_run_smp, fn_run_aead, fn_run_merkle, fn_run_gossip], main_loop| {
+            // Commands: `smp`, `aead`, `merkle`, `gossip`
+            for (matcher, target_fn) in [
+                (Nos10ShellMatch::Len3(0x6d73, 0x70), fn_run_smp),
+                (Nos10ShellMatch::Len4(0x64616561), fn_run_aead),
+                (Nos10ShellMatch::Len6(0x6b72656d, 0x656c), fn_run_merkle),
+                (Nos10ShellMatch::Len6(0x73736f67, 0x7069), fn_run_gossip),
+            ] {
+                let mut skip_jumps = [0usize; 3];
+                let skip_len = match matcher {
+                    Nos10ShellMatch::Len3(w16, b8) => {
+                        a.inst(CmpRI8 {
+                            width: W32,
+                            lhs: Rbx,
+                            imm8: 3,
+                        })?;
+                        skip_jumps[0] = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
+                        a.inst(CmpMem16Imm16 {
+                            mem: BridgeMem::BaseDisp {
+                                base: Rsi,
+                                disp: Disp8(8),
+                            },
+                            imm16: w16,
+                        })?;
+                        skip_jumps[1] = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
+                        a.inst(CmpMem8Imm8 {
+                            mem: BridgeMem::BaseDisp {
+                                base: Rsi,
+                                disp: Disp8(10),
+                            },
+                            imm8: b8,
+                        })?;
+                        skip_jumps[2] = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
+                        3
+                    }
+                    Nos10ShellMatch::Len4(w32) => {
+                        a.inst(CmpRI8 {
+                            width: W32,
+                            lhs: Rbx,
+                            imm8: 4,
+                        })?;
+                        skip_jumps[0] = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
+                        a.inst(CmpMemImm32 {
+                            is_64: false,
+                            mem: BridgeMem::BaseDisp {
+                                base: Rsi,
+                                disp: Disp8(8),
+                            },
+                            imm32: w32,
+                        })?;
+                        skip_jumps[1] = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
+                        2
+                    }
+                    Nos10ShellMatch::Len6(w32, w16) => {
+                        a.inst(CmpRI8 {
+                            width: W32,
+                            lhs: Rbx,
+                            imm8: 6,
+                        })?;
+                        skip_jumps[0] = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
+                        a.inst(CmpMemImm32 {
+                            is_64: false,
+                            mem: BridgeMem::BaseDisp {
+                                base: Rsi,
+                                disp: Disp8(8),
+                            },
+                            imm32: w32,
+                        })?;
+                        skip_jumps[1] = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
+                        a.inst(CmpMem16Imm16 {
+                            mem: BridgeMem::BaseDisp {
+                                base: Rsi,
+                                disp: Disp8(12),
+                            },
+                            imm16: w16,
+                        })?;
+                        skip_jumps[2] = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
+                        3
+                    }
+                };
+                a.emit_call_rel32_to(target_fn)?;
+                a.emit_call_rel32_to(core.fn_drain_tx)?;
+                a.emit_jmp_rel32_to(main_loop)?;
+                for &p in &skip_jumps[..skip_len] {
+                    a.patch_rel8_here(p)?;
+                }
+            }
+            Ok(())
         },
-        LidtMem {
-            mem: BridgeMem::BaseDisp {
-                base: Rax,
-                disp: Zero,
-            },
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_OS_WORLD_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rcx,
-            imm32: ((NOS10_STACK_GUARD_VADDR - NOS10_OS_WORLD_VADDR) / 8) as u32,
-        },
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rax,
-            src: Rax,
-        },
-        StringInst {
-            rep: true,
-            op: Stos,
-            width: U64,
-        },
-    ])?;
-
-    a.inst(MovImm16 {
-        dst: Rdx,
-        imm16: 0x03f9,
-    })?;
-    for (dl, val) in [(0xf9u8, 0x00u8), (0xfb, 0x03), (0xfa, 0xc7), (0xfc, 0x03)] {
-        a.insts(&[
-            MovImm8 { dst: Rdx, imm8: dl },
-            MovImm8 {
-                dst: Rax,
-                imm8: val,
-            },
-            OutDx {
-                width: PortIoWidth::U8,
-            },
-        ])?;
-    }
-
-    let jmp_boot_main = a.emit_jmp_rel32_placeholder()?;
-
-    // 3. Hardware Bridge & NOS-10 Subroutines
-    let fn_com1_putc = emit_nos4_com1_putc(&mut a)?;
-    let fn_drain_tx = emit_nos4_drain_tx(&mut a, fn_com1_putc, &NOS10_HW_LAYOUT)?;
-    let fn_poweroff = emit_nos4_poweroff(&mut a)?;
-    let idt_stubs_off = emit_nos4_idt_stubs(&mut a, fn_com1_putc, fn_poweroff)?;
-    let (fn_print_cstr, fn_append_cstr, fn_append_u64_dec, _) =
-        emit_nos7_str_helpers(&mut a, fn_com1_putc)?;
-    let fn_boot_verify =
-        emit_nos10_boot_verify_and_policy_init(&mut a, fn_print_cstr, fn_poweroff, strs)?;
-    let fn_run_smp = emit_nos10_run_smp_command(&mut a, fn_append_cstr, fn_append_u64_dec, strs)?;
-    let fn_run_aead = emit_nos10_run_aead_command(&mut a, fn_append_cstr, fn_append_u64_dec, strs)?;
-    let fn_run_merkle =
-        emit_nos10_run_merkle_command(&mut a, fn_append_cstr, fn_append_u64_dec, strs)?;
-    let fn_run_gossip =
-        emit_nos10_run_gossip_command(&mut a, fn_append_cstr, fn_append_u64_dec, strs)?;
-
-    // 4. `_boot_main`: Boot RX Self-Hash -> Policy Init -> `os_pure_kernel_step` BOOT_INIT
-    a.patch_call_rel32_here(jmp_boot_main)?;
-    a.emit_call_rel32_to(fn_boot_verify)?;
-    a.insts(&[
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_OS_WORLD_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_IO_BUF_VADDR as u32,
-        },
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rdx,
-            src: Rdx,
-        },
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rcx,
-            src: Rcx,
-        },
-    ])?;
-    a.emit_call_abs_vaddr(KERNEL_TEXT_VADDR)?;
-    a.emit_call_rel32_to(fn_drain_tx)?;
-
-    // 5. Main Interactive Ring-0 Serial Loop (`smp`, `aead`, `merkle`, `gossip`, + shell)
-    let main_loop = a.pos();
-    a.insts(&[
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rbx,
-            src: Rbx,
-        },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_IO_BUF_VADDR as u32,
-        },
-    ])?;
-
-    let rx_wait = a.pos();
-    a.insts(&[
-        MovImm16 {
-            dst: Rdx,
-            imm16: 0x03fd,
-        },
-        InDx { is_32: false },
-        TestAlImm8(1),
-    ])?;
-    a.emit_jcc_rel8_to(BridgeCond::Cond(Eq), rx_wait)?;
-    a.insts(&[
-        MovImm8 {
-            dst: Rdx,
-            imm8: 0xf8,
-        },
-        InDx { is_32: false },
-        CmpAlImm8(0x0d),
-    ])?;
-    a.emit_jcc_rel8_to(BridgeCond::Cond(Eq), rx_wait)?;
-    a.inst(CmpAlImm8(0x0a))?;
-    let je_rx_done = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Eq))?;
-    a.inst(CmpR8Imm8 {
-        lhs: Rbx,
-        imm8: 0xff,
-    })?;
-    a.emit_jcc_rel8_to(BridgeCond::Cond(Uge), rx_wait)?;
-    a.insts(&[
-        StoreMem {
-            width: U8,
-            mem: BridgeMem::Sib {
-                base: Rsi,
-                idx: Rbx,
-                scale: Scale1,
-                disp: Disp8(8),
-            },
-            src: Rax,
-        },
-        IncReg {
-            is_64: false,
-            reg: Rbx,
-        },
-    ])?;
-    a.emit_jmp_rel8_to(rx_wait)?;
-
-    a.patch_rel8_here(je_rx_done)?;
-    a.inst(StoreMem {
-        width: U64,
-        mem: BridgeMem::BaseDisp {
-            base: Rsi,
-            disp: Zero,
-        },
-        src: Rbx,
-    })?;
-
-    // Command 1: `smp` (len=3, "sm" + 'p')
-    a.inst(CmpRI8 {
-        width: W32,
-        lhs: Rbx,
-        imm8: 3,
-    })?;
-    let jne_smp0 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.inst(CmpMem16Imm16 {
-        mem: BridgeMem::BaseDisp {
-            base: Rsi,
-            disp: Disp8(8),
-        },
-        imm16: 0x6d73,
-    })?;
-    let jne_smp1 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.inst(CmpMem8Imm8 {
-        mem: BridgeMem::BaseDisp {
-            base: Rsi,
-            disp: Disp8(10),
-        },
-        imm8: 0x70,
-    })?;
-    let jne_smp2 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.emit_call_rel32_to(fn_run_smp)?;
-    a.emit_call_rel32_to(fn_drain_tx)?;
-    a.emit_jmp_rel32_to(main_loop)?;
-    for p in [jne_smp0, jne_smp1, jne_smp2] {
-        a.patch_rel8_here(p)?;
-    }
-
-    // Command 2: `aead` (len=4, "aead" = 0x6461_6561)
-    a.inst(CmpRI8 {
-        width: W32,
-        lhs: Rbx,
-        imm8: 4,
-    })?;
-    let jne_aead0 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.inst(CmpMemImm32 {
-        is_64: false,
-        mem: BridgeMem::BaseDisp {
-            base: Rsi,
-            disp: Disp8(8),
-        },
-        imm32: 0x64616561,
-    })?;
-    let jne_aead1 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.emit_call_rel32_to(fn_run_aead)?;
-    a.emit_call_rel32_to(fn_drain_tx)?;
-    a.emit_jmp_rel32_to(main_loop)?;
-    for p in [jne_aead0, jne_aead1] {
-        a.patch_rel8_here(p)?;
-    }
-
-    // Command 3: `merkle` (len=6, "merk" = 0x6b72_656d + "le" = 0x656c)
-    a.inst(CmpRI8 {
-        width: W32,
-        lhs: Rbx,
-        imm8: 6,
-    })?;
-    let jne_mk0 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.inst(CmpMemImm32 {
-        is_64: false,
-        mem: BridgeMem::BaseDisp {
-            base: Rsi,
-            disp: Disp8(8),
-        },
-        imm32: 0x6b72656d,
-    })?;
-    let jne_mk1 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.inst(CmpMem16Imm16 {
-        mem: BridgeMem::BaseDisp {
-            base: Rsi,
-            disp: Disp8(12),
-        },
-        imm16: 0x656c,
-    })?;
-    let jne_mk2 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.emit_call_rel32_to(fn_run_merkle)?;
-    a.emit_call_rel32_to(fn_drain_tx)?;
-    a.emit_jmp_rel32_to(main_loop)?;
-    for p in [jne_mk0, jne_mk1, jne_mk2] {
-        a.patch_rel8_here(p)?;
-    }
-
-    // Command 4: `gossip` (len=6, "goss" = 0x7373_6f67 + "ip" = 0x7069)
-    a.inst(CmpRI8 {
-        width: W32,
-        lhs: Rbx,
-        imm8: 6,
-    })?;
-    let jne_gs0 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.inst(CmpMemImm32 {
-        is_64: false,
-        mem: BridgeMem::BaseDisp {
-            base: Rsi,
-            disp: Disp8(8),
-        },
-        imm32: 0x73736f67,
-    })?;
-    let jne_gs1 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.inst(CmpMem16Imm16 {
-        mem: BridgeMem::BaseDisp {
-            base: Rsi,
-            disp: Disp8(12),
-        },
-        imm16: 0x7069,
-    })?;
-    let jne_gs2 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.emit_call_rel32_to(fn_run_gossip)?;
-    a.emit_call_rel32_to(fn_drain_tx)?;
-    a.emit_jmp_rel32_to(main_loop)?;
-    for p in [jne_gs0, jne_gs1, jne_gs2] {
-        a.patch_rel8_here(p)?;
-    }
-
-    // Normal shell dispatch into Lean-proved `os_pure_kernel_step`
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_IO_BUF_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_OS_WORLD_VADDR as u32,
-        },
-        PushImm8(1),
-        PopReg(Rdx),
-        MovRR {
-            width: U32,
-            dst: Rcx,
-            src: Rbx,
-        },
-    ])?;
-    a.emit_call_abs_vaddr(KERNEL_TEXT_VADDR)?;
-    a.inst(XchgAcc {
-        is_64: false,
-        reg: Rbx,
-    })?;
-    a.emit_call_rel32_to(fn_drain_tx)?;
-    a.inst(TestRR {
-        width: U32,
-        lhs: Rbx,
-        rhs: Rbx,
-    })?;
-    a.emit_jcc_rel32_to(BridgeCond::Cond(Eq), main_loop)?;
-    a.emit_jmp_rel32_to(fn_poweroff)?;
-
-    if a.code.len() > MAX_NOS7_TRAMPOLINE_BYTES || a.code.len() > PVH_NOTE_OFFSET_IN_RX {
-        return Err(CallError::new(
-            "E_PURE_OS_TRAMPOLINE_TOO_LARGE",
-            format!(
-                "NOS-10 trampoline size {} exceeds budget {}",
-                a.code.len(),
-                MAX_NOS7_TRAMPOLINE_BYTES
-            ),
-        ));
-    }
-
-    Ok((a.code, idt_stubs_off))
+    )
 }
