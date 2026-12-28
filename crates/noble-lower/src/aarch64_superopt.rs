@@ -187,6 +187,16 @@ pub struct Aarch64SuperoptKernelReceipt {
     pub independent_kernel_verified: bool,
 }
 
+fn hash_nul_bytes(h: &mut blake3::Hasher, bytes: &[u8]) {
+    h.update(bytes);
+    h.update(&[0u8]);
+}
+
+fn hash_tagged_u64(h: &mut blake3::Hasher, tag: u8, value: u64) {
+    h.update(&[tag]);
+    h.update(&value.to_le_bytes());
+}
+
 impl Aarch64SuperoptKernelReceipt {
     /// Construct a receipt from a finalized [`Aarch64LoweredKernel`] (exhaustive destructure).
     pub fn from_lowered(kernel: SuperoptAarch64Kernel, lowered: &Aarch64LoweredKernel) -> Self {
@@ -241,37 +251,22 @@ impl Aarch64SuperoptKernelReceipt {
             independent_kernel_verified,
         } = self;
         let mut h = blake3::Hasher::new();
-        h.update(A64_SUPEROPT_RECEIPT_DOMAIN.as_bytes());
-        h.update(&[0u8]);
-        h.update(kernel.as_str().as_bytes());
-        h.update(&[0u8]);
-        h.update(compiler_trust_role.as_bytes());
-        h.update(&[0u8]);
-        h.update(isa.as_bytes());
-        h.update(&[0u8]);
-        h.update(abi.as_bytes());
-        h.update(&[0u8]);
+        hash_nul_bytes(&mut h, A64_SUPEROPT_RECEIPT_DOMAIN.as_bytes());
+        hash_nul_bytes(&mut h, kernel.as_str().as_bytes());
+        hash_nul_bytes(&mut h, compiler_trust_role.as_bytes());
+        hash_nul_bytes(&mut h, isa.as_bytes());
+        hash_nul_bytes(&mut h, abi.as_bytes());
         h.update(&(*inst_count as u64).to_le_bytes());
         h.update(&(*byte_len as u64).to_le_bytes());
-        h.update(blake3_hex.as_bytes());
-        h.update(&[0u8]);
+        hash_nul_bytes(&mut h, blake3_hex.as_bytes());
         h.update(&static_stack_bound_bytes.to_le_bytes());
-        match *step_bound {
-            Aarch64StepBound::Exact { steps } => {
-                h.update(&[1u8]);
-                h.update(&steps.to_le_bytes());
-            }
-            Aarch64StepBound::Bounded { max_steps } => {
-                h.update(&[2u8]);
-                h.update(&max_steps.to_le_bytes());
-            }
-            Aarch64StepBound::DynamicLoop { static_inst_count } => {
-                h.update(&[3u8]);
-                h.update(&static_inst_count.to_le_bytes());
-            }
-        }
-        h.update(tv_witness_blake3.as_bytes());
-        h.update(&[0u8]);
+        let (bound_tag, bound_val) = match *step_bound {
+            Aarch64StepBound::Exact { steps } => (1u8, steps),
+            Aarch64StepBound::Bounded { max_steps } => (2u8, max_steps),
+            Aarch64StepBound::DynamicLoop { static_inst_count } => (3u8, static_inst_count),
+        };
+        hash_tagged_u64(&mut h, bound_tag, bound_val);
+        hash_nul_bytes(&mut h, tv_witness_blake3.as_bytes());
         h.update(&(*tv_differential_cases as u64).to_le_bytes());
         h.update(&[
             u8::from(*lap_roundtrip_verified),
@@ -286,31 +281,20 @@ impl Aarch64SuperoptKernelReceipt {
 // Typed Symbolic AArch64 Assembler (ZERO Raw Bytes — `A64Inst` Only)
 // ============================================================================
 
+#[derive(Clone, Copy, Debug)]
+enum FixupKind {
+    B,
+    Bl,
+    BCond(A64Cond),
+    Cbz(A64Reg),
+    Cbnz(A64Reg),
+}
+
 #[derive(Clone, Debug)]
-enum Fixup {
-    B {
-        inst_idx: usize,
-        label: String,
-    },
-    Bl {
-        inst_idx: usize,
-        label: String,
-    },
-    BCond {
-        inst_idx: usize,
-        cond: A64Cond,
-        label: String,
-    },
-    Cbz {
-        inst_idx: usize,
-        rt: A64Reg,
-        label: String,
-    },
-    Cbnz {
-        inst_idx: usize,
-        rt: A64Reg,
-        label: String,
-    },
+struct Fixup {
+    inst_idx: usize,
+    label: String,
+    kind: FixupKind,
 }
 
 struct TypedA64Asm {
@@ -336,52 +320,34 @@ impl TypedA64Asm {
         self.labels.insert(name.to_string(), self.insts.len());
     }
 
-    fn emit_b(&mut self, label: &str) {
+    fn emit_fixup(&mut self, label: &str, kind: FixupKind) {
         let inst_idx = self.insts.len();
         self.insts.push(A64Inst::Nop);
-        self.fixups.push(Fixup::B {
+        self.fixups.push(Fixup {
             inst_idx,
             label: label.to_string(),
+            kind,
         });
+    }
+
+    fn emit_b(&mut self, label: &str) {
+        self.emit_fixup(label, FixupKind::B);
     }
 
     fn emit_bl(&mut self, label: &str) {
-        let inst_idx = self.insts.len();
-        self.insts.push(A64Inst::Nop);
-        self.fixups.push(Fixup::Bl {
-            inst_idx,
-            label: label.to_string(),
-        });
+        self.emit_fixup(label, FixupKind::Bl);
     }
 
     fn emit_bcond(&mut self, cond: A64Cond, label: &str) {
-        let inst_idx = self.insts.len();
-        self.insts.push(A64Inst::Nop);
-        self.fixups.push(Fixup::BCond {
-            inst_idx,
-            cond,
-            label: label.to_string(),
-        });
+        self.emit_fixup(label, FixupKind::BCond(cond));
     }
 
     fn emit_cbz(&mut self, rt: A64Reg, label: &str) {
-        let inst_idx = self.insts.len();
-        self.insts.push(A64Inst::Nop);
-        self.fixups.push(Fixup::Cbz {
-            inst_idx,
-            rt,
-            label: label.to_string(),
-        });
+        self.emit_fixup(label, FixupKind::Cbz(rt));
     }
 
     fn emit_cbnz(&mut self, rt: A64Reg, label: &str) {
-        let inst_idx = self.insts.len();
-        self.insts.push(A64Inst::Nop);
-        self.fixups.push(Fixup::Cbnz {
-            inst_idx,
-            rt,
-            label: label.to_string(),
-        });
+        self.emit_fixup(label, FixupKind::Cbnz(rt));
     }
 
     fn emit_mov_imm64(&mut self, rd: A64Reg, val: u64) {
@@ -425,66 +391,27 @@ impl TypedA64Asm {
     }
 
     fn resolve(mut self) -> Result<Vec<A64Inst>, Aarch64LowerError> {
-        for fixup in self.fixups {
-            match fixup {
-                Fixup::B { inst_idx, label } => {
-                    let target = *self.labels.get(&label).ok_or_else(|| {
-                        Aarch64LowerError::UndefinedLabel {
-                            label: label.clone(),
-                        }
+        for Fixup {
+            inst_idx,
+            label,
+            kind,
+        } in self.fixups
+        {
+            let target =
+                *self
+                    .labels
+                    .get(&label)
+                    .ok_or_else(|| Aarch64LowerError::UndefinedLabel {
+                        label: label.clone(),
                     })?;
-                    let byte_offset = branch_delta_bytes(inst_idx, target, &label)?;
-                    self.insts[inst_idx] = A64Inst::B { byte_offset };
-                }
-                Fixup::Bl { inst_idx, label } => {
-                    let target = *self.labels.get(&label).ok_or_else(|| {
-                        Aarch64LowerError::UndefinedLabel {
-                            label: label.clone(),
-                        }
-                    })?;
-                    let byte_offset = branch_delta_bytes(inst_idx, target, &label)?;
-                    self.insts[inst_idx] = A64Inst::Bl { byte_offset };
-                }
-                Fixup::BCond {
-                    inst_idx,
-                    cond,
-                    label,
-                } => {
-                    let target = *self.labels.get(&label).ok_or_else(|| {
-                        Aarch64LowerError::UndefinedLabel {
-                            label: label.clone(),
-                        }
-                    })?;
-                    let byte_offset = branch_delta_bytes(inst_idx, target, &label)?;
-                    self.insts[inst_idx] = A64Inst::BCond { cond, byte_offset };
-                }
-                Fixup::Cbz {
-                    inst_idx,
-                    rt,
-                    label,
-                } => {
-                    let target = *self.labels.get(&label).ok_or_else(|| {
-                        Aarch64LowerError::UndefinedLabel {
-                            label: label.clone(),
-                        }
-                    })?;
-                    let byte_offset = branch_delta_bytes(inst_idx, target, &label)?;
-                    self.insts[inst_idx] = A64Inst::Cbz { rt, byte_offset };
-                }
-                Fixup::Cbnz {
-                    inst_idx,
-                    rt,
-                    label,
-                } => {
-                    let target = *self.labels.get(&label).ok_or_else(|| {
-                        Aarch64LowerError::UndefinedLabel {
-                            label: label.clone(),
-                        }
-                    })?;
-                    let byte_offset = branch_delta_bytes(inst_idx, target, &label)?;
-                    self.insts[inst_idx] = A64Inst::Cbnz { rt, byte_offset };
-                }
-            }
+            let byte_offset = branch_delta_bytes(inst_idx, target, &label)?;
+            self.insts[inst_idx] = match kind {
+                FixupKind::B => A64Inst::B { byte_offset },
+                FixupKind::Bl => A64Inst::Bl { byte_offset },
+                FixupKind::BCond(cond) => A64Inst::BCond { cond, byte_offset },
+                FixupKind::Cbz(rt) => A64Inst::Cbz { rt, byte_offset },
+                FixupKind::Cbnz(rt) => A64Inst::Cbnz { rt, byte_offset },
+            };
         }
         Ok(self.insts)
     }
@@ -2760,6 +2687,19 @@ fn run_decoded_superopt_checked(
     Ok((end.regs[0] as i64, out_io))
 }
 
+fn ensure_superopt_tv_eq(
+    got: i64,
+    expected: i64,
+    label: impl FnOnce() -> String,
+) -> Result<(), Aarch64LowerError> {
+    if got != expected {
+        return Err(Aarch64LowerError::TranslationValidationFailed {
+            detail: format!("{}: ref={expected}, a64={got}", label()),
+        });
+    }
+    Ok(())
+}
+
 /// Mandatory behavioral Translation Validation for any flagship AArch64 superopt kernel over its
 /// **decoded** machine-word stream against its pure Rust reference specification.
 pub fn verify_superopt_a64_tv(
@@ -2798,13 +2738,9 @@ pub fn verify_superopt_a64_tv(
                     expected_frame_bytes,
                     50_000,
                 )?;
-                if got != expected {
-                    return Err(Aarch64LowerError::TranslationValidationFailed {
-                        detail: format!(
-                            "adler32_a64 TV mismatch (init={init}, len={len}): ref={expected}, a64={got}"
-                        ),
-                    });
-                }
+                ensure_superopt_tv_eq(got, expected, || {
+                    format!("adler32_a64 TV mismatch (init={init}, len={len})")
+                })?;
                 cases_passed += 1;
             }
             for bad_len in [(ADLER32_MAX_LEN as i64) + 1, i64::MIN, -1] {
@@ -2818,13 +2754,9 @@ pub fn verify_superopt_a64_tv(
                     expected_frame_bytes,
                     50_000,
                 )?;
-                if got != expected {
-                    return Err(Aarch64LowerError::TranslationValidationFailed {
-                        detail: format!(
-                            "adler32_a64 bad_len={bad_len} TV mismatch: ref={expected}, a64={got}"
-                        ),
-                    });
-                }
+                ensure_superopt_tv_eq(got, expected, || {
+                    format!("adler32_a64 bad_len={bad_len} TV mismatch")
+                })?;
                 cases_passed += 1;
             }
         }
@@ -2893,13 +2825,9 @@ pub fn verify_superopt_a64_tv(
                     expected_frame_bytes,
                     250_000,
                 )?;
-                if got != expected {
-                    return Err(Aarch64LowerError::TranslationValidationFailed {
-                        detail: format!(
-                            "levenshtein_a64 TV mismatch (m={m}, n={n}): ref={expected}, a64={got}"
-                        ),
-                    });
-                }
+                ensure_superopt_tv_eq(got, expected, || {
+                    format!("levenshtein_a64 TV mismatch (m={m}, n={n})")
+                })?;
                 cases_passed += 1;
             }
             for (bad_m, bad_n) in [(5i64, 3i64), (0, i64::MIN), (0, -1)] {
@@ -2913,13 +2841,9 @@ pub fn verify_superopt_a64_tv(
                     expected_frame_bytes,
                     50_000,
                 )?;
-                if got != expected {
-                    return Err(Aarch64LowerError::TranslationValidationFailed {
-                        detail: format!(
-                            "levenshtein_a64 bad_args ({bad_m},{bad_n}) TV mismatch: ref={expected}, a64={got}"
-                        ),
-                    });
-                }
+                ensure_superopt_tv_eq(got, expected, || {
+                    format!("levenshtein_a64 bad_args ({bad_m},{bad_n}) TV mismatch")
+                })?;
                 cases_passed += 1;
             }
         }
@@ -2948,15 +2872,13 @@ pub fn verify_superopt_a64_tv(
                     expected_frame_bytes,
                     50_000,
                 )?;
-                if got != expected {
-                    return Err(Aarch64LowerError::TranslationValidationFailed {
-                        detail: format!(
-                            "literal_find_a64 TV mismatch (op={op}, nlen={}, hlen={}): ref={expected}, a64={got}",
-                            needle.len(),
-                            hay.len()
-                        ),
-                    });
-                }
+                ensure_superopt_tv_eq(got, expected, || {
+                    format!(
+                        "literal_find_a64 TV mismatch (op={op}, nlen={}, hlen={})",
+                        needle.len(),
+                        hay.len()
+                    )
+                })?;
                 cases_passed += 1;
             }
             // High-bit invalid length admission check
@@ -2973,13 +2895,9 @@ pub fn verify_superopt_a64_tv(
                 expected_frame_bytes,
                 50_000,
             )?;
-            if got != expected {
-                return Err(Aarch64LowerError::TranslationValidationFailed {
-                    detail: format!(
-                        "literal_find_a64 high-bit len TV mismatch: ref={expected}, a64={got}"
-                    ),
-                });
-            }
+            ensure_superopt_tv_eq(got, expected, || {
+                "literal_find_a64 high-bit len TV mismatch".to_string()
+            })?;
             cases_passed += 1;
         }
     }

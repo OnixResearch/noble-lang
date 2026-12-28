@@ -346,12 +346,124 @@ fn resolve_buf_slice_mut<'a>(
     }
 }
 
-fn eval_sw_stmt_tracked(
+struct SwEvalPolicy {
+    non_ram_context: &'static str,
+    forbidden_call_err: &'static str,
+    break_if_context: &'static str,
+    max_loop_iters: u64,
+}
+
+const NVME_EVAL_POLICY: SwEvalPolicy = SwEvalPolicy {
+    non_ram_context: "in NVMe queue leaf",
+    forbidden_call_err: "forbidden call/call_sw inside Primitive NVMe queue leaf",
+    break_if_context: "synth tracked eval",
+    max_loop_iters: MAX_EVAL_LOOP_ITERS,
+};
+
+const GENERIC_EVAL_POLICY: SwEvalPolicy = SwEvalPolicy {
+    non_ram_context: "in RAM-only StoreWorld kernel",
+    forbidden_call_err: "generic fast-filter requires leaf StoreWorld kernel (zero call/call_sw)",
+    break_if_context: "generic synth eval",
+    max_loop_iters: GENERIC_MAX_EVAL_LOOP_ITERS,
+};
+
+enum SwEvalTarget<'a> {
+    Nvme {
+        nvme: &'a mut [u8; NVME_STATE_BYTES],
+        io: &'a mut [u8; IO_MAILBOX_BYTES],
+        writes: &'a mut Vec<WriteEvent>,
+    },
+    Generic {
+        mem: &'a mut GenericEvalBuffers,
+        writes: &'a mut Vec<GenericWriteEvent>,
+    },
+}
+
+impl SwEvalTarget<'_> {
+    const fn policy(&self) -> &'static SwEvalPolicy {
+        match self {
+            Self::Nvme { .. } => &NVME_EVAL_POLICY,
+            Self::Generic { .. } => &GENERIC_EVAL_POLICY,
+        }
+    }
+
+    fn resolve_ram_addr(
+        &self,
+        rc: MemRegionClass,
+        base: usize,
+        idx: usize,
+        op: &str,
+        slots: &[u64],
+    ) -> Result<u64, String> {
+        if rc != MemRegionClass::Ram {
+            return Err(format!(
+                "forbidden non-RAM {op} {}",
+                self.policy().non_ram_context
+            ));
+        }
+        Ok(slots[base].wrapping_add(slots[idx]))
+    }
+
+    fn resolve_load_slice(&self, addr: u64, len: usize) -> Result<&[u8], String> {
+        match self {
+            Self::Nvme { nvme, io, .. } => resolve_buf_slice(addr, len, nvme, io),
+            Self::Generic { mem, .. } => mem.resolve_slice(addr, len),
+        }
+    }
+
+    fn resolve_and_record_store(&mut self, addr: u64, len: usize) -> Result<&mut [u8], String> {
+        match self {
+            Self::Nvme { nvme, io, writes } => {
+                let (buf, offset, dst_slice) = resolve_buf_slice_mut(addr, len, nvme, io)?;
+                writes.push(WriteEvent { buf, offset, len });
+                Ok(dst_slice)
+            }
+            Self::Generic { mem, writes } => {
+                let (buf_idx, offset, dst_slice) = mem.resolve_slice_mut(addr, len)?;
+                writes.push(GenericWriteEvent {
+                    buf_idx,
+                    offset,
+                    len,
+                });
+                Ok(dst_slice)
+            }
+        }
+    }
+}
+
+#[inline]
+fn decode_sw_load_bytes(width: LoadWidth, bytes: &[u8], big_endian: bool) -> u64 {
+    let n = load_width_bytes(width);
+    let mut acc = 0u64;
+    if big_endian {
+        for &b in &bytes[..n] {
+            acc = (acc << 8) | u64::from(b);
+        }
+    } else {
+        for (i, &b) in bytes[..n].iter().enumerate() {
+            acc |= u64::from(b) << (i * 8);
+        }
+    }
+    acc
+}
+
+#[inline]
+fn encode_sw_store_bytes(width: StoreWidth, dst_slice: &mut [u8], v: u64, big_endian: bool) {
+    let n = width.byte_len();
+    let le = v.to_le_bytes();
+    if big_endian {
+        for (i, slot) in dst_slice[..n].iter_mut().enumerate() {
+            *slot = le[n - 1 - i];
+        }
+    } else {
+        dst_slice[..n].copy_from_slice(&le[..n]);
+    }
+}
+
+fn eval_sw_stmt_with_target(
     stmt: &StoreWorldStmt,
     slots: &mut [u64],
-    nvme: &mut [u8; NVME_STATE_BYTES],
-    io: &mut [u8; IO_MAILBOX_BYTES],
-    writes: &mut Vec<WriteEvent>,
+    target: &mut SwEvalTarget<'_>,
 ) -> Result<(), String> {
     match stmt {
         StoreWorldStmt::Nop => Ok(()),
@@ -373,46 +485,19 @@ fn eval_sw_stmt_tracked(
             dst,
             base,
             idx,
-        } => {
-            if *rc != MemRegionClass::Ram {
-                return Err("forbidden non-RAM load in NVMe queue leaf".to_string());
-            }
-            let addr = slots[*base].wrapping_add(slots[*idx]);
-            let bytes = resolve_buf_slice(addr, load_width_bytes(*width), nvme, io)?;
-            slots[*dst] = match width {
-                LoadWidth::U8 => u64::from(bytes[0]),
-                LoadWidth::U16 => u64::from(u16::from_le_bytes([bytes[0], bytes[1]])),
-                LoadWidth::U32 => {
-                    u64::from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-                }
-                LoadWidth::U64 => u64::from_le_bytes([
-                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-                ]),
-            };
-            Ok(())
         }
-        StoreWorldStmt::LoadBE {
+        | StoreWorldStmt::LoadBE {
             rc,
             width,
             dst,
             base,
             idx,
         } => {
-            if *rc != MemRegionClass::Ram {
-                return Err("forbidden non-RAM load_be in NVMe queue leaf".to_string());
-            }
-            let addr = slots[*base].wrapping_add(slots[*idx]);
-            let bytes = resolve_buf_slice(addr, load_width_bytes(*width), nvme, io)?;
-            slots[*dst] = match width {
-                LoadWidth::U8 => u64::from(bytes[0]),
-                LoadWidth::U16 => u64::from(u16::from_be_bytes([bytes[0], bytes[1]])),
-                LoadWidth::U32 => {
-                    u64::from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-                }
-                LoadWidth::U64 => u64::from_be_bytes([
-                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-                ]),
-            };
+            let big_endian = matches!(stmt, StoreWorldStmt::LoadBE { .. });
+            let op = if big_endian { "load_be" } else { "load" };
+            let addr = target.resolve_ram_addr(*rc, *base, *idx, op, slots)?;
+            let bytes = target.resolve_load_slice(addr, load_width_bytes(*width))?;
+            slots[*dst] = decode_sw_load_bytes(*width, bytes, big_endian);
             Ok(())
         }
         StoreWorldStmt::Store {
@@ -421,56 +506,25 @@ fn eval_sw_stmt_tracked(
             base,
             idx,
             val,
-        } => {
-            if *rc != MemRegionClass::Ram {
-                return Err("forbidden non-RAM store in NVMe queue leaf".to_string());
-            }
-            let addr = slots[*base].wrapping_add(slots[*idx]);
-            let len = width.byte_len();
-            let v = slots[*val];
-            let (buf_kind, off, dst_slice) = resolve_buf_slice_mut(addr, len, nvme, io)?;
-            writes.push(WriteEvent {
-                buf: buf_kind,
-                offset: off,
-                len,
-            });
-            match width {
-                StoreWidth::U8 => dst_slice[0] = v as u8,
-                StoreWidth::U16 => dst_slice.copy_from_slice(&(v as u16).to_le_bytes()),
-                StoreWidth::U32 => dst_slice.copy_from_slice(&(v as u32).to_le_bytes()),
-                StoreWidth::U64 => dst_slice.copy_from_slice(&v.to_le_bytes()),
-            }
-            Ok(())
         }
-        StoreWorldStmt::StoreBE {
+        | StoreWorldStmt::StoreBE {
             rc,
             width,
             base,
             idx,
             val,
         } => {
-            if *rc != MemRegionClass::Ram {
-                return Err("forbidden non-RAM store_be in NVMe queue leaf".to_string());
-            }
-            let addr = slots[*base].wrapping_add(slots[*idx]);
+            let big_endian = matches!(stmt, StoreWorldStmt::StoreBE { .. });
+            let op = if big_endian { "store_be" } else { "store" };
+            let addr = target.resolve_ram_addr(*rc, *base, *idx, op, slots)?;
             let len = width.byte_len();
             let v = slots[*val];
-            let (buf_kind, off, dst_slice) = resolve_buf_slice_mut(addr, len, nvme, io)?;
-            writes.push(WriteEvent {
-                buf: buf_kind,
-                offset: off,
-                len,
-            });
-            match width {
-                StoreWidth::U8 => dst_slice[0] = v as u8,
-                StoreWidth::U16 => dst_slice.copy_from_slice(&(v as u16).to_be_bytes()),
-                StoreWidth::U32 => dst_slice.copy_from_slice(&(v as u32).to_be_bytes()),
-                StoreWidth::U64 => dst_slice.copy_from_slice(&v.to_be_bytes()),
-            }
+            let dst_slice = target.resolve_and_record_store(addr, len)?;
+            encode_sw_store_bytes(*width, dst_slice, v, big_endian);
             Ok(())
         }
         StoreWorldStmt::Call { .. } | StoreWorldStmt::CallSW { .. } => {
-            Err("forbidden call/call_sw inside Primitive NVMe queue leaf".to_string())
+            Err(target.policy().forbidden_call_err.to_string())
         }
         StoreWorldStmt::IfNz {
             cond,
@@ -478,9 +532,9 @@ fn eval_sw_stmt_tracked(
             else_body,
         } => {
             if slots[*cond] != 0 {
-                eval_sw_stmt_tracked(then_body, slots, nvme, io, writes)
+                eval_sw_stmt_with_target(then_body, slots, target)
             } else {
-                eval_sw_stmt_tracked(else_body, slots, nvme, io, writes)
+                eval_sw_stmt_with_target(else_body, slots, target)
             }
         }
         StoreWorldStmt::ForLoop {
@@ -489,26 +543,39 @@ fn eval_sw_stmt_tracked(
             body,
         } => {
             let cnt = slots[*count_slot];
-            if cnt > MAX_EVAL_LOOP_ITERS {
+            let cap = target.policy().max_loop_iters;
+            if cnt > cap {
                 return Err(format!(
-                    "forLoop trip count {cnt} exceeds fast-fail cap {MAX_EVAL_LOOP_ITERS}"
+                    "forLoop trip count {cnt} exceeds fast-fail cap {cap}"
                 ));
             }
             slots[*iter_slot] = 0;
             for i in 0..cnt {
-                eval_sw_stmt_tracked(body, slots, nvme, io, writes)?;
+                eval_sw_stmt_with_target(body, slots, target)?;
                 slots[*iter_slot] = i.wrapping_add(1);
             }
             Ok(())
         }
         StoreWorldStmt::BreakIf { cond_slot } => Err(format!(
-            "E_SYNTH_UNSUPPORTED_BREAK_IF: break_if (cond_slot={cond_slot}) not supported in synth tracked eval"
+            "E_SYNTH_UNSUPPORTED_BREAK_IF: break_if (cond_slot={cond_slot}) not supported in {}",
+            target.policy().break_if_context
         )),
         StoreWorldStmt::Pair(a, b) => {
-            eval_sw_stmt_tracked(a, slots, nvme, io, writes)?;
-            eval_sw_stmt_tracked(b, slots, nvme, io, writes)
+            eval_sw_stmt_with_target(a, slots, target)?;
+            eval_sw_stmt_with_target(b, slots, target)
         }
     }
+}
+
+fn eval_sw_stmt_tracked(
+    stmt: &StoreWorldStmt,
+    slots: &mut [u64],
+    nvme: &mut [u8; NVME_STATE_BYTES],
+    io: &mut [u8; IO_MAILBOX_BYTES],
+    writes: &mut Vec<WriteEvent>,
+) -> Result<(), String> {
+    let mut target = SwEvalTarget::Nvme { nvme, io, writes };
+    eval_sw_stmt_with_target(stmt, slots, &mut target)
 }
 
 /// Populate `nvme` (4,096 B) and `io` (128 B) deterministically from a test case.
@@ -773,8 +840,11 @@ fn check_single_case(
     scratch.nvme_expected.copy_from_slice(&scratch.nvme_init);
     scratch.io_expected.copy_from_slice(&scratch.io_init);
 
-    let (outcome, expected_rc) =
-        eval_nvme_v2_reference_oracle(&mut scratch.nvme_expected, &mut scratch.io_expected, case.op);
+    let (outcome, expected_rc) = eval_nvme_v2_reference_oracle(
+        &mut scratch.nvme_expected,
+        &mut scratch.io_expected,
+        case.op,
+    );
 
     scratch.slots.fill(0);
     scratch.slots[0] = NVME_BASE_ADDR;
@@ -810,7 +880,8 @@ fn check_single_case(
         return None;
     }
 
-    let (exp_nvme_cnt, exp_nvme_sample) = diff_slice(&scratch.nvme_init, &scratch.nvme_expected, 16);
+    let (exp_nvme_cnt, exp_nvme_sample) =
+        diff_slice(&scratch.nvme_init, &scratch.nvme_expected, 16);
     let (exp_io_cnt, exp_io_sample) = diff_slice(&scratch.io_init, &scratch.io_expected, 16);
     let (act_nvme_cnt, act_nvme_sample) = diff_slice(&scratch.nvme_init, &scratch.nvme_actual, 16);
     let (act_io_cnt, act_io_sample) = diff_slice(&scratch.io_init, &scratch.io_actual, 16);
@@ -1385,7 +1456,10 @@ fn try_derive_cap_authority_import_id(
         if !explicit.is_file() {
             return Err((
                 "E_SYNTH_CAP_ARENA_IO".to_string(),
-                format!("explicit --cap-arena-ssa `{}` not found", explicit.display()),
+                format!(
+                    "explicit --cap-arena-ssa `{}` not found",
+                    explicit.display()
+                ),
             ));
         }
         Some(explicit.to_path_buf())
@@ -1512,7 +1586,10 @@ fn check_candidate_nvme_queue_ssa(
     let pre = prog.entry_pre();
     let has_nvme_pre = pre.writable_const.contains(&(0, NVME_STATE_BYTES as u64));
     let has_io_pre = pre.writable_const.contains(&(1, IO_MAILBOX_BYTES as u64));
-    if !has_nvme_pre || !has_io_pre || pre.writable_const.len() != 2 || !pre.readable_const.is_empty()
+    if !has_nvme_pre
+        || !has_io_pre
+        || pre.writable_const.len() != 2
+        || !pre.readable_const.is_empty()
     {
         return SynthCheckOutcome::StageFail(SynthCheckStageFailReport {
             passed: false,
@@ -1992,7 +2069,9 @@ fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn load_and_verify_dossier(dossier_path: &Path) -> Result<VerifiedDossier, (String, String, Value)> {
+fn load_and_verify_dossier(
+    dossier_path: &Path,
+) -> Result<VerifiedDossier, (String, String, Value)> {
     let raw_text = std::fs::read_to_string(dossier_path).map_err(|e| {
         (
             "E_SYNTH_DOSSIER_IO".to_string(),
@@ -2200,7 +2279,8 @@ fn load_and_verify_dossier(dossier_path: &Path) -> Result<VerifiedDossier, (Stri
         .ok_or_else(|| {
             (
                 "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-                "missing required Layer 2 `contract_canonical_json` in dossier artifact".to_string(),
+                "missing required Layer 2 `contract_canonical_json` in dossier artifact"
+                    .to_string(),
                 json!({ "layer": 2, "missing_field": "contract_canonical_json" }),
             )
         })?;
@@ -2489,11 +2569,7 @@ fn load_and_verify_dossier(dossier_path: &Path) -> Result<VerifiedDossier, (Stri
         .as_ref()
         .and_then(|a| a.get("max_text_bytes"))
         .and_then(Value::as_u64)
-        .or_else(|| {
-            abi_entries[0]
-                .get("max_text_bytes")
-                .and_then(Value::as_u64)
-        })
+        .or_else(|| abi_entries[0].get("max_text_bytes").and_then(Value::as_u64))
         .or_else(|| {
             spec_json_val
                 .as_ref()
@@ -2575,9 +2651,18 @@ impl AbsVal {
                 hi: h1.max(h2),
             },
             (
-                Self::PtrPlusConst { arg_idx: a1, off: o1 },
-                Self::PtrPlusConst { arg_idx: a2, off: o2 },
-            ) if a1 == a2 && o1 == o2 => Self::PtrPlusConst { arg_idx: a1, off: o1 },
+                Self::PtrPlusConst {
+                    arg_idx: a1,
+                    off: o1,
+                },
+                Self::PtrPlusConst {
+                    arg_idx: a2,
+                    off: o2,
+                },
+            ) if a1 == a2 && o1 == o2 => Self::PtrPlusConst {
+                arg_idx: a1,
+                off: o1,
+            },
             _ => Self::Top,
         }
     }
@@ -2875,13 +2960,12 @@ fn eval_abs_stmt(
             let out = match op {
                 ScalarBinOp::Add => match (lv, rv) {
                     (AbsVal::PtrPlusConst { arg_idx, off }, AbsVal::Const(c))
-                    | (AbsVal::Const(c), AbsVal::PtrPlusConst { arg_idx, off }) => off
-                        .checked_add(c)
-                        .filter(|&sum| sum < (1u64 << 62))
-                        .map_or(AbsVal::Top, |sum| AbsVal::PtrPlusConst {
-                            arg_idx,
-                            off: sum,
-                        }),
+                    | (AbsVal::Const(c), AbsVal::PtrPlusConst { arg_idx, off }) => {
+                        off.checked_add(c).filter(|&sum| sum < (1u64 << 62)).map_or(
+                            AbsVal::Top,
+                            |sum| AbsVal::PtrPlusConst { arg_idx, off: sum },
+                        )
+                    }
                     (AbsVal::Const(a), AbsVal::Const(b)) => AbsVal::Const(a.wrapping_add(b)),
                     _ => match (lv.range_bounds(), rv.range_bounds()) {
                         (Some((l1, h1)), Some((l2, h2))) => {
@@ -3393,7 +3477,11 @@ impl GenericEvalBuffers {
         ))
     }
 
-    fn resolve_slice_mut(&mut self, addr: u64, len: usize) -> Result<(usize, usize, &mut [u8]), String> {
+    fn resolve_slice_mut(
+        &mut self,
+        addr: u64,
+        len: usize,
+    ) -> Result<(usize, usize, &mut [u8]), String> {
         let end = addr
             .checked_add(len as u64)
             .ok_or_else(|| format!("address overflow at 0x{addr:x} + {len}"))?;
@@ -3419,162 +3507,8 @@ fn eval_sw_stmt_generic(
     mem: &mut GenericEvalBuffers,
     writes: &mut Vec<GenericWriteEvent>,
 ) -> Result<(), String> {
-    match stmt {
-        StoreWorldStmt::Nop => Ok(()),
-        StoreWorldStmt::SetConst { dst, imm } => {
-            slots[*dst] = *imm;
-            Ok(())
-        }
-        StoreWorldStmt::Copy { dst, src } => {
-            slots[*dst] = slots[*src];
-            Ok(())
-        }
-        StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
-            slots[*dst] = op.eval(slots[*lhs], slots[*rhs]);
-            Ok(())
-        }
-        StoreWorldStmt::Load {
-            rc,
-            width,
-            dst,
-            base,
-            idx,
-        } => {
-            if *rc != MemRegionClass::Ram {
-                return Err("forbidden non-RAM load in RAM-only StoreWorld kernel".to_string());
-            }
-            let addr = slots[*base].wrapping_add(slots[*idx]);
-            let bytes = mem.resolve_slice(addr, load_width_bytes(*width))?;
-            slots[*dst] = match width {
-                LoadWidth::U8 => u64::from(bytes[0]),
-                LoadWidth::U16 => u64::from(u16::from_le_bytes([bytes[0], bytes[1]])),
-                LoadWidth::U32 => {
-                    u64::from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-                }
-                LoadWidth::U64 => u64::from_le_bytes([
-                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-                ]),
-            };
-            Ok(())
-        }
-        StoreWorldStmt::LoadBE {
-            rc,
-            width,
-            dst,
-            base,
-            idx,
-        } => {
-            if *rc != MemRegionClass::Ram {
-                return Err("forbidden non-RAM load_be in RAM-only StoreWorld kernel".to_string());
-            }
-            let addr = slots[*base].wrapping_add(slots[*idx]);
-            let bytes = mem.resolve_slice(addr, load_width_bytes(*width))?;
-            slots[*dst] = match width {
-                LoadWidth::U8 => u64::from(bytes[0]),
-                LoadWidth::U16 => u64::from(u16::from_be_bytes([bytes[0], bytes[1]])),
-                LoadWidth::U32 => {
-                    u64::from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-                }
-                LoadWidth::U64 => u64::from_be_bytes([
-                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-                ]),
-            };
-            Ok(())
-        }
-        StoreWorldStmt::Store {
-            rc,
-            width,
-            base,
-            idx,
-            val,
-        } => {
-            if *rc != MemRegionClass::Ram {
-                return Err("forbidden non-RAM store in RAM-only StoreWorld kernel".to_string());
-            }
-            let addr = slots[*base].wrapping_add(slots[*idx]);
-            let len = width.byte_len();
-            let v = slots[*val];
-            let (buf_idx, off, dst_slice) = mem.resolve_slice_mut(addr, len)?;
-            writes.push(GenericWriteEvent {
-                buf_idx,
-                offset: off,
-                len,
-            });
-            match width {
-                StoreWidth::U8 => dst_slice[0] = v as u8,
-                StoreWidth::U16 => dst_slice.copy_from_slice(&(v as u16).to_le_bytes()),
-                StoreWidth::U32 => dst_slice.copy_from_slice(&(v as u32).to_le_bytes()),
-                StoreWidth::U64 => dst_slice.copy_from_slice(&v.to_le_bytes()),
-            }
-            Ok(())
-        }
-        StoreWorldStmt::StoreBE {
-            rc,
-            width,
-            base,
-            idx,
-            val,
-        } => {
-            if *rc != MemRegionClass::Ram {
-                return Err("forbidden non-RAM store_be in RAM-only StoreWorld kernel".to_string());
-            }
-            let addr = slots[*base].wrapping_add(slots[*idx]);
-            let len = width.byte_len();
-            let v = slots[*val];
-            let (buf_idx, off, dst_slice) = mem.resolve_slice_mut(addr, len)?;
-            writes.push(GenericWriteEvent {
-                buf_idx,
-                offset: off,
-                len,
-            });
-            match width {
-                StoreWidth::U8 => dst_slice[0] = v as u8,
-                StoreWidth::U16 => dst_slice.copy_from_slice(&(v as u16).to_be_bytes()),
-                StoreWidth::U32 => dst_slice.copy_from_slice(&(v as u32).to_be_bytes()),
-                StoreWidth::U64 => dst_slice.copy_from_slice(&v.to_be_bytes()),
-            }
-            Ok(())
-        }
-        StoreWorldStmt::Call { .. } | StoreWorldStmt::CallSW { .. } => {
-            Err("generic fast-filter requires leaf StoreWorld kernel (zero call/call_sw)".to_string())
-        }
-        StoreWorldStmt::IfNz {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            if slots[*cond] != 0 {
-                eval_sw_stmt_generic(then_body, slots, mem, writes)
-            } else {
-                eval_sw_stmt_generic(else_body, slots, mem, writes)
-            }
-        }
-        StoreWorldStmt::ForLoop {
-            count_slot,
-            iter_slot,
-            body,
-        } => {
-            let cnt = slots[*count_slot];
-            if cnt > GENERIC_MAX_EVAL_LOOP_ITERS {
-                return Err(format!(
-                    "forLoop trip count {cnt} exceeds fast-fail cap {GENERIC_MAX_EVAL_LOOP_ITERS}"
-                ));
-            }
-            slots[*iter_slot] = 0;
-            for i in 0..cnt {
-                eval_sw_stmt_generic(body, slots, mem, writes)?;
-                slots[*iter_slot] = i.wrapping_add(1);
-            }
-            Ok(())
-        }
-        StoreWorldStmt::BreakIf { cond_slot } => Err(format!(
-            "E_SYNTH_UNSUPPORTED_BREAK_IF: break_if (cond_slot={cond_slot}) not supported in generic synth eval"
-        )),
-        StoreWorldStmt::Pair(a, b) => {
-            eval_sw_stmt_generic(a, slots, mem, writes)?;
-            eval_sw_stmt_generic(b, slots, mem, writes)
-        }
-    }
+    let mut target = SwEvalTarget::Generic { mem, writes };
+    eval_sw_stmt_with_target(stmt, slots, &mut target)
 }
 
 fn run_generic_prog(
@@ -3673,10 +3607,13 @@ fn check_declarative_memory_vector(
 
     if let Some(buf_map) = input.get("buffers").and_then(Value::as_object) {
         for (k, spec) in buf_map {
-            let idx = k
-                .parse::<usize>()
-                .ok()
-                .or_else(|| dossier.params.iter().find(|p| p.name == *k).map(|p| p.index));
+            let idx = k.parse::<usize>().ok().or_else(|| {
+                dossier
+                    .params
+                    .iter()
+                    .find(|p| p.name == *k)
+                    .map(|p| p.index)
+            });
             if let Some(buf_idx) = idx.filter(|&i| i < 4) {
                 let buf = bufs[buf_idx].get_or_insert_with(|| vec![canary; 4096]);
                 if let Some(fill) = spec.get("fill").and_then(parse_u64_json) {
@@ -3856,10 +3793,13 @@ fn check_declarative_memory_vector(
 
     if let Some(exp_bufs) = expected.get("buffers").and_then(Value::as_object) {
         for (k, spec) in exp_bufs {
-            let idx = k
-                .parse::<usize>()
-                .ok()
-                .or_else(|| dossier.params.iter().find(|p| p.name == *k).map(|p| p.index));
+            let idx = k.parse::<usize>().ok().or_else(|| {
+                dossier
+                    .params
+                    .iter()
+                    .find(|p| p.name == *k)
+                    .map(|p| p.index)
+            });
             if let Some(buf_idx) = idx.filter(|&i| i < 4) {
                 if let Some(actual_buf) = &mem.bufs[buf_idx] {
                     if let Some(u64_map) = spec.get("u64_le").and_then(Value::as_object) {
@@ -3952,10 +3892,7 @@ fn check_mcp_egress_vector(
             }
         }
     }
-    let req_len = input
-        .get("req_len")
-        .and_then(parse_u64_json)
-        .unwrap_or(0);
+    let req_len = input.get("req_len").and_then(parse_u64_json).unwrap_or(0);
     let flags = input.get("flags").and_then(parse_u64_json).unwrap_or(0);
     let min_len = input.get("min_len").and_then(parse_u64_json).unwrap_or(2);
     let max_len = input
@@ -3995,8 +3932,8 @@ fn check_mcp_egress_vector(
         bufs: vec![Some(req), Some(policy), None, None],
     };
     let args = [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], req_len, flags];
-    let (actual_rc, writes) =
-        run_generic_prog(prog, args, &mut mem).map_err(|msg| Box::new(VectorFailure {
+    let (actual_rc, writes) = run_generic_prog(prog, args, &mut mem).map_err(|msg| {
+        Box::new(VectorFailure {
             category: DiagnosticCategory::IntervalOob,
             error_code: "E_SYNTH_INTERVAL_OOB",
             vector_name: name.clone(),
@@ -4006,7 +3943,8 @@ fn check_mcp_egress_vector(
             actual_rc: None,
             memory_diff: json!({ "runtime_error": msg }),
             violating_write: None,
-        }))?;
+        })
+    })?;
 
     if let Some((w, ro, bname)) =
         check_writes_against_ro_regions(&writes, &dossier.read_only_regions, param_names)
@@ -4139,19 +4077,24 @@ fn check_gpu_compositor_vector(
     let mut mem = GenericEvalBuffers {
         bufs: vec![Some(disp), Some(io), None, None],
     };
-    let (actual_rc, writes) =
-        run_generic_prog(prog, [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], op, arg], &mut mem)
-            .map_err(|msg| Box::new(VectorFailure {
-                category: DiagnosticCategory::IntervalOob,
-                error_code: "E_SYNTH_INTERVAL_OOB",
-                vector_name: name.clone(),
-                message: format!("runtime memory fault on `{name}`: {msg}"),
-                minimal_input: input.clone(),
-                expected_rc: expected.get("rc").and_then(parse_i64_json),
-                actual_rc: None,
-                memory_diff: json!({ "runtime_error": msg }),
-                violating_write: None,
-            }))?;
+    let (actual_rc, writes) = run_generic_prog(
+        prog,
+        [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], op, arg],
+        &mut mem,
+    )
+    .map_err(|msg| {
+        Box::new(VectorFailure {
+            category: DiagnosticCategory::IntervalOob,
+            error_code: "E_SYNTH_INTERVAL_OOB",
+            vector_name: name.clone(),
+            message: format!("runtime memory fault on `{name}`: {msg}"),
+            minimal_input: input.clone(),
+            expected_rc: expected.get("rc").and_then(parse_i64_json),
+            actual_rc: None,
+            memory_diff: json!({ "runtime_error": msg }),
+            violating_write: None,
+        })
+    })?;
 
     let exp_rc = expected.get("rc").and_then(parse_i64_json).unwrap_or(0);
     let outcome = expected
@@ -4358,19 +4301,24 @@ fn check_nvme_v1_v2_vector(
     let mut mem = GenericEvalBuffers {
         bufs: vec![Some(nvme), Some(io), None, None],
     };
-    let (actual_rc, writes) =
-        run_generic_prog(prog, [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], op, 0], &mut mem)
-            .map_err(|msg| Box::new(VectorFailure {
-                category: DiagnosticCategory::IntervalOob,
-                error_code: "E_SYNTH_INTERVAL_OOB",
-                vector_name: name.clone(),
-                message: format!("runtime memory fault on `{name}`: {msg}"),
-                minimal_input: input.clone(),
-                expected_rc: expected.get("rc").and_then(parse_i64_json),
-                actual_rc: None,
-                memory_diff: json!({ "runtime_error": msg }),
-                violating_write: None,
-            }))?;
+    let (actual_rc, writes) = run_generic_prog(
+        prog,
+        [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], op, 0],
+        &mut mem,
+    )
+    .map_err(|msg| {
+        Box::new(VectorFailure {
+            category: DiagnosticCategory::IntervalOob,
+            error_code: "E_SYNTH_INTERVAL_OOB",
+            vector_name: name.clone(),
+            message: format!("runtime memory fault on `{name}`: {msg}"),
+            minimal_input: input.clone(),
+            expected_rc: expected.get("rc").and_then(parse_i64_json),
+            actual_rc: None,
+            memory_diff: json!({ "runtime_error": msg }),
+            violating_write: None,
+        })
+    })?;
 
     let exp_rc = expected.get("rc").and_then(parse_i64_json).unwrap_or(0);
     let outcome = expected
@@ -4560,17 +4508,19 @@ fn check_rfc8439_aead_vector(
         [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], op, msg_len],
         &mut mem,
     )
-    .map_err(|msg| Box::new(VectorFailure {
-        category: DiagnosticCategory::IntervalOob,
-        error_code: "E_SYNTH_INTERVAL_OOB",
-        vector_name: name.clone(),
-        message: format!("runtime memory fault on `{name}`: {msg}"),
-        minimal_input: input.clone(),
-        expected_rc: expected.get("rc").and_then(parse_i64_json),
-        actual_rc: None,
-        memory_diff: json!({ "runtime_error": msg }),
-        violating_write: None,
-    }))?;
+    .map_err(|msg| {
+        Box::new(VectorFailure {
+            category: DiagnosticCategory::IntervalOob,
+            error_code: "E_SYNTH_INTERVAL_OOB",
+            vector_name: name.clone(),
+            message: format!("runtime memory fault on `{name}`: {msg}"),
+            minimal_input: input.clone(),
+            expected_rc: expected.get("rc").and_then(parse_i64_json),
+            actual_rc: None,
+            memory_diff: json!({ "runtime_error": msg }),
+            violating_write: None,
+        })
+    })?;
 
     let exp_rc = expected.get("rc").and_then(parse_i64_json).unwrap_or(0);
     if actual_rc != exp_rc {
@@ -4684,17 +4634,19 @@ fn check_pqc_lms_vector(
         [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], op, msg_len],
         &mut mem,
     )
-    .map_err(|msg| Box::new(VectorFailure {
-        category: DiagnosticCategory::IntervalOob,
-        error_code: "E_SYNTH_INTERVAL_OOB",
-        vector_name: name.clone(),
-        message: format!("runtime memory fault on `{name}`: {msg}"),
-        minimal_input: input.clone(),
-        expected_rc: expected.get("rc").and_then(parse_i64_json),
-        actual_rc: None,
-        memory_diff: json!({ "runtime_error": msg }),
-        violating_write: None,
-    }))?;
+    .map_err(|msg| {
+        Box::new(VectorFailure {
+            category: DiagnosticCategory::IntervalOob,
+            error_code: "E_SYNTH_INTERVAL_OOB",
+            vector_name: name.clone(),
+            message: format!("runtime memory fault on `{name}`: {msg}"),
+            minimal_input: input.clone(),
+            expected_rc: expected.get("rc").and_then(parse_i64_json),
+            actual_rc: None,
+            memory_diff: json!({ "runtime_error": msg }),
+            violating_write: None,
+        })
+    })?;
 
     if let Some((w, ro, bname)) =
         check_writes_against_ro_regions(&writes, &dossier.read_only_regions, param_names)
@@ -4726,7 +4678,9 @@ fn check_pqc_lms_vector(
             category: DiagnosticCategory::BehavioralMismatch,
             error_code: "E_SYNTH_BEHAVIORAL_MISMATCH",
             vector_name: name.clone(),
-            message: format!("LMS verify rc mismatch on `{name}`: expected {exp_rc}, actual {actual_rc}"),
+            message: format!(
+                "LMS verify rc mismatch on `{name}`: expected {exp_rc}, actual {actual_rc}"
+            ),
             minimal_input: input.clone(),
             expected_rc: Some(exp_rc),
             actual_rc: Some(actual_rc),
@@ -4751,8 +4705,13 @@ fn check_pqc_mldsa87_verify_gate_vector(
     let input = vec_val.get("input").unwrap_or(&Value::Null);
     let expected = vec_val.get("expected").unwrap_or(&Value::Null);
 
-    let c1 = decode_hex_bytes(input.get("ctilde_hex").and_then(Value::as_str).unwrap_or(""))
-        .unwrap_or_default();
+    let c1 = decode_hex_bytes(
+        input
+            .get("ctilde_hex")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    )
+    .unwrap_or_default();
     let c2 = decode_hex_bytes(
         input
             .get("ctilde_prime_hex")
@@ -4778,17 +4737,19 @@ fn check_pqc_mldsa87_verify_gate_vector(
         [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], z_norm, hint_cnt],
         &mut mem,
     )
-    .map_err(|msg| Box::new(VectorFailure {
-        category: DiagnosticCategory::IntervalOob,
-        error_code: "E_SYNTH_INTERVAL_OOB",
-        vector_name: name.clone(),
-        message: format!("runtime memory fault on `{name}`: {msg}"),
-        minimal_input: input.clone(),
-        expected_rc: expected.get("rc").and_then(parse_i64_json),
-        actual_rc: None,
-        memory_diff: json!({ "runtime_error": msg }),
-        violating_write: None,
-    }))?;
+    .map_err(|msg| {
+        Box::new(VectorFailure {
+            category: DiagnosticCategory::IntervalOob,
+            error_code: "E_SYNTH_INTERVAL_OOB",
+            vector_name: name.clone(),
+            message: format!("runtime memory fault on `{name}`: {msg}"),
+            minimal_input: input.clone(),
+            expected_rc: expected.get("rc").and_then(parse_i64_json),
+            actual_rc: None,
+            memory_diff: json!({ "runtime_error": msg }),
+            violating_write: None,
+        })
+    })?;
 
     if let Some(w) = writes.iter().find(|w| w.buf_idx == 0) {
         let bname = param_names
@@ -4808,7 +4769,9 @@ fn check_pqc_mldsa87_verify_gate_vector(
             expected_rc: expected.get("rc").and_then(parse_i64_json),
             actual_rc: Some(actual_rc),
             memory_diff: json!({ "executed_writes": writes.len() }),
-            violating_write: Some(json!({ "buf_idx": 0, "buf_name": bname, "offset": w.offset, "len": w.len })),
+            violating_write: Some(
+                json!({ "buf_idx": 0, "buf_name": bname, "offset": w.offset, "len": w.len }),
+            ),
         }));
     }
 
@@ -4873,19 +4836,24 @@ fn check_pqc_mlkem1024_ntt_vector(
     };
 
     // 1. Forward NTT(a) in-place at io[0..512)
-    let (rc1, _) =
-        run_generic_prog(prog, [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], 1, 0], &mut mem)
-            .map_err(|msg| Box::new(VectorFailure {
-                category: DiagnosticCategory::IntervalOob,
-                error_code: "E_SYNTH_INTERVAL_OOB",
-                vector_name: name.clone(),
-                message: format!("ML-KEM NTT(a) runtime fault on `{name}`: {msg}"),
-                minimal_input: json!({ "step": "ntt_a", "vector": name }),
-                expected_rc: Some(0),
-                actual_rc: None,
-                memory_diff: json!({ "runtime_error": msg }),
-                violating_write: None,
-            }))?;
+    let (rc1, _) = run_generic_prog(
+        prog,
+        [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], 1, 0],
+        &mut mem,
+    )
+    .map_err(|msg| {
+        Box::new(VectorFailure {
+            category: DiagnosticCategory::IntervalOob,
+            error_code: "E_SYNTH_INTERVAL_OOB",
+            vector_name: name.clone(),
+            message: format!("ML-KEM NTT(a) runtime fault on `{name}`: {msg}"),
+            minimal_input: json!({ "step": "ntt_a", "vector": name }),
+            expected_rc: Some(0),
+            actual_rc: None,
+            memory_diff: json!({ "runtime_error": msg }),
+            violating_write: None,
+        })
+    })?;
     if rc1 != 0 {
         return Err(Box::new(VectorFailure {
             category: DiagnosticCategory::BehavioralMismatch,
@@ -4908,19 +4876,24 @@ fn check_pqc_mlkem1024_ntt_vector(
             write_u16_le(io_buf, i * 2, bv);
         }
     }
-    let (rc2, _) =
-        run_generic_prog(prog, [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], 1, 0], &mut mem)
-            .map_err(|msg| Box::new(VectorFailure {
-                category: DiagnosticCategory::IntervalOob,
-                error_code: "E_SYNTH_INTERVAL_OOB",
-                vector_name: name.clone(),
-                message: format!("ML-KEM NTT(b) runtime fault on `{name}`: {msg}"),
-                minimal_input: json!({ "step": "ntt_b", "vector": name }),
-                expected_rc: Some(0),
-                actual_rc: None,
-                memory_diff: json!({ "runtime_error": msg }),
-                violating_write: None,
-            }))?;
+    let (rc2, _) = run_generic_prog(
+        prog,
+        [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], 1, 0],
+        &mut mem,
+    )
+    .map_err(|msg| {
+        Box::new(VectorFailure {
+            category: DiagnosticCategory::IntervalOob,
+            error_code: "E_SYNTH_INTERVAL_OOB",
+            vector_name: name.clone(),
+            message: format!("ML-KEM NTT(b) runtime fault on `{name}`: {msg}"),
+            minimal_input: json!({ "step": "ntt_b", "vector": name }),
+            expected_rc: Some(0),
+            actual_rc: None,
+            memory_diff: json!({ "runtime_error": msg }),
+            violating_write: None,
+        })
+    })?;
     if rc2 != 0 {
         return Err(Box::new(VectorFailure {
             category: DiagnosticCategory::BehavioralMismatch,
@@ -4941,19 +4914,24 @@ fn check_pqc_mlkem1024_ntt_vector(
         io_buf[..512].copy_from_slice(&ntt_a);
         io_buf[512..1024].copy_from_slice(&ntt_b);
     }
-    let (rc3, _) =
-        run_generic_prog(prog, [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], 3, 0], &mut mem)
-            .map_err(|msg| Box::new(VectorFailure {
-                category: DiagnosticCategory::IntervalOob,
-                error_code: "E_SYNTH_INTERVAL_OOB",
-                vector_name: name.clone(),
-                message: format!("ML-KEM MultiplyNTTs runtime fault on `{name}`: {msg}"),
-                minimal_input: json!({ "step": "mul_ntt", "vector": name }),
-                expected_rc: Some(0),
-                actual_rc: None,
-                memory_diff: json!({ "runtime_error": msg }),
-                violating_write: None,
-            }))?;
+    let (rc3, _) = run_generic_prog(
+        prog,
+        [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], 3, 0],
+        &mut mem,
+    )
+    .map_err(|msg| {
+        Box::new(VectorFailure {
+            category: DiagnosticCategory::IntervalOob,
+            error_code: "E_SYNTH_INTERVAL_OOB",
+            vector_name: name.clone(),
+            message: format!("ML-KEM MultiplyNTTs runtime fault on `{name}`: {msg}"),
+            minimal_input: json!({ "step": "mul_ntt", "vector": name }),
+            expected_rc: Some(0),
+            actual_rc: None,
+            memory_diff: json!({ "runtime_error": msg }),
+            violating_write: None,
+        })
+    })?;
     if rc3 != 0 {
         return Err(Box::new(VectorFailure {
             category: DiagnosticCategory::BehavioralMismatch,
@@ -4973,19 +4951,24 @@ fn check_pqc_mlkem1024_ntt_vector(
     if let Some(io_buf) = mem.bufs[1].as_mut() {
         io_buf[..512].copy_from_slice(&prod);
     }
-    let (rc4, _) =
-        run_generic_prog(prog, [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], 2, 0], &mut mem)
-            .map_err(|msg| Box::new(VectorFailure {
-                category: DiagnosticCategory::IntervalOob,
-                error_code: "E_SYNTH_INTERVAL_OOB",
-                vector_name: name.clone(),
-                message: format!("ML-KEM INTT runtime fault on `{name}`: {msg}"),
-                minimal_input: json!({ "step": "intt", "vector": name }),
-                expected_rc: Some(0),
-                actual_rc: None,
-                memory_diff: json!({ "runtime_error": msg }),
-                violating_write: None,
-            }))?;
+    let (rc4, _) = run_generic_prog(
+        prog,
+        [GENERIC_BUF_BASES[0], GENERIC_BUF_BASES[1], 2, 0],
+        &mut mem,
+    )
+    .map_err(|msg| {
+        Box::new(VectorFailure {
+            category: DiagnosticCategory::IntervalOob,
+            error_code: "E_SYNTH_INTERVAL_OOB",
+            vector_name: name.clone(),
+            message: format!("ML-KEM INTT runtime fault on `{name}`: {msg}"),
+            minimal_input: json!({ "step": "intt", "vector": name }),
+            expected_rc: Some(0),
+            actual_rc: None,
+            memory_diff: json!({ "runtime_error": msg }),
+            violating_write: None,
+        })
+    })?;
     if rc4 != 0 {
         return Err(Box::new(VectorFailure {
             category: DiagnosticCategory::BehavioralMismatch,
@@ -5087,10 +5070,7 @@ fn shrink_generic_vector_failure(
     best_fail
 }
 
-fn check_candidate_against_dossier(
-    ssa_src: &str,
-    dossier_path: &Path,
-) -> GenericSynthOutcome {
+fn check_candidate_against_dossier(ssa_src: &str, dossier_path: &Path) -> GenericSynthOutcome {
     let start = Instant::now();
     let elapsed_ms = || start.elapsed().as_millis() as u64;
 
@@ -5445,20 +5425,32 @@ fn check_candidate_against_dossier(
         let res: Option<Result<(), Box<VectorFailure>>> = match dossier.spec_sem_id.as_str() {
             "noble-mcp-egress-gatekeeper-sem/v1" => {
                 vectors_checked += 1;
-                let runner = |v: &Value, c: u8| {
-                    check_mcp_egress_vector(&prog, &dossier, v, &param_names, c)
-                };
+                let runner =
+                    |v: &Value, c: u8| check_mcp_egress_vector(&prog, &dossier, v, &param_names, c);
                 Some(runner(vec_val, 0xA5).map_err(|f| {
-                    shrink_generic_vector_failure(&prog, &dossier, vec_val, &param_names, f, &runner)
+                    shrink_generic_vector_failure(
+                        &prog,
+                        &dossier,
+                        vec_val,
+                        &param_names,
+                        f,
+                        &runner,
+                    )
                 }))
             }
             "noble-gpu-compositor-behavioral-sem/v1" => {
                 vectors_checked += 1;
-                let runner = |v: &Value, c: u8| {
-                    check_gpu_compositor_vector(&prog, v, &param_names, c)
-                };
+                let runner =
+                    |v: &Value, c: u8| check_gpu_compositor_vector(&prog, v, &param_names, c);
                 Some(runner(vec_val, 0xA5).map_err(|f| {
-                    shrink_generic_vector_failure(&prog, &dossier, vec_val, &param_names, f, &runner)
+                    shrink_generic_vector_failure(
+                        &prog,
+                        &dossier,
+                        vec_val,
+                        &param_names,
+                        f,
+                        &runner,
+                    )
                 }))
             }
             "noble-nvme-queue-behavioral-sem/v1" | "noble-nvme-queue-behavioral-sem/v2" => {
@@ -5467,7 +5459,14 @@ fn check_candidate_against_dossier(
                     check_nvme_v1_v2_vector(&prog, v, 64, false, &param_names, c)
                 };
                 Some(runner(vec_val, 0xA5).map_err(|f| {
-                    shrink_generic_vector_failure(&prog, &dossier, vec_val, &param_names, f, &runner)
+                    shrink_generic_vector_failure(
+                        &prog,
+                        &dossier,
+                        vec_val,
+                        &param_names,
+                        f,
+                        &runner,
+                    )
                 }))
             }
             "noble-composed-auth-nvme-behavioral-sem/v1" if is_composed_nvme_leaf => {
@@ -5798,12 +5797,8 @@ fn run_synth_check_cli(args: &[String]) -> i32 {
         return if outcome.passed() { 0 } else { 1 };
     }
 
-    let outcome = check_candidate_nvme_queue_ssa(
-        &ssa_src,
-        &ssa_path,
-        explicit_cap_path.as_deref(),
-        cases,
-    );
+    let outcome =
+        check_candidate_nvme_queue_ssa(&ssa_src, &ssa_path, explicit_cap_path.as_deref(), cases);
     println!("{}", outcome.to_json_string());
     if outcome.passed() {
         0
@@ -5821,4 +5816,3 @@ pub fn main() {
     };
     std::process::exit(run_synth_check_cli(rest));
 }
-

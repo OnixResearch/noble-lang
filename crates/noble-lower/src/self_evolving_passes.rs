@@ -34,9 +34,9 @@ use noble_ssa::nssa_store_world_ir::{parse_store_world_ssa, StoreWorldSsaProgram
 use serde::Serialize;
 
 use crate::nssa_fast_codegen::{
-    compile_store_world_fast_opts, encode_autovec_tv_batch, AutoVecTvWitness,
-    FastCodegenOptions, FastCompiledArtifact, FastTvCheckerKind, FastTvWitness,
-    FastTvWitnessBundle, FAST_TV_WITNESS_BYTES, TV_AUTOVEC_HOST_ISA_AVX2,
+    compile_store_world_fast_opts, encode_autovec_tv_batch, AutoVecTvWitness, FastCodegenOptions,
+    FastCompiledArtifact, FastTvCheckerKind, FastTvWitness, FastTvWitnessBundle,
+    FAST_TV_WITNESS_BYTES, TV_AUTOVEC_HOST_ISA_AVX2,
 };
 use crate::shared_ra::mir::MirFunc;
 use crate::shared_ra::superopt::superoptimize_mir;
@@ -520,7 +520,10 @@ impl CompilerPassSpec {
     const fn tag_bytes(self) -> [u8; 2] {
         match self {
             Self::Peephole(r) => [CompilerPassFamily::PeepholeRewrite.tag_byte(), r.tag_byte()],
-            Self::RegAlloc(r) => [CompilerPassFamily::RegAllocHeuristic.tag_byte(), r.tag_byte()],
+            Self::RegAlloc(r) => [
+                CompilerPassFamily::RegAllocHeuristic.tag_byte(),
+                r.tag_byte(),
+            ],
             Self::AutoVec(r) => [CompilerPassFamily::AutoVecPattern.tag_byte(), r.tag_byte()],
             Self::NstoDagLink(r) => [
                 CompilerPassFamily::NstoDagLinkSchedule.tag_byte(),
@@ -676,30 +679,34 @@ pub struct SelfTvValidatorSuite {
 impl SelfTvValidatorSuite {
     /// Load and parse all 4 real self-hosted `.nssa` validators from `repo_root/kernels/verify/`.
     pub fn load_from_repo_root(repo_root: &Path) -> Result<Self, SelfTvError> {
-        let load_one = |name: &'static str, rel: &str| -> Result<FlatStoreWorldProgram, SelfTvError> {
-            let full = repo_root.join(rel);
-            let src = fs::read_to_string(&full).map_err(|e| {
-                SelfTvError::new(
-                    E_SELF_TV_LOAD_FAILED,
-                    name,
-                    None,
-                    format!("failed to read {}: {e}", full.display()),
-                )
-            })?;
-            parse_store_world_ast(&src).map_err(|e| {
-                SelfTvError::new(
-                    E_SELF_TV_LOAD_FAILED,
-                    name,
-                    None,
-                    format!("failed to parse {rel}: {e}"),
-                )
-            })
-        };
+        let load_one =
+            |name: &'static str, rel: &str| -> Result<FlatStoreWorldProgram, SelfTvError> {
+                let full = repo_root.join(rel);
+                let src = fs::read_to_string(&full).map_err(|e| {
+                    SelfTvError::new(
+                        E_SELF_TV_LOAD_FAILED,
+                        name,
+                        None,
+                        format!("failed to read {}: {e}", full.display()),
+                    )
+                })?;
+                parse_store_world_ast(&src).map_err(|e| {
+                    SelfTvError::new(
+                        E_SELF_TV_LOAD_FAILED,
+                        name,
+                        None,
+                        format!("failed to parse {rel}: {e}"),
+                    )
+                })
+            };
 
-        let tv_peephole_equiv = load_one("tv_peephole_equiv", "kernels/verify/tv_peephole_equiv.nssa")?;
+        let tv_peephole_equiv =
+            load_one("tv_peephole_equiv", "kernels/verify/tv_peephole_equiv.nssa")?;
         let tv_cfg_regalloc = load_one("tv_cfg_regalloc", "kernels/verify/tv_cfg_regalloc.nssa")?;
-        let tv_autovec_equiv = load_one("tv_autovec_equiv", "kernels/verify/tv_autovec_equiv.nssa")?;
-        let tv_nsto_dag_link = load_one("tv_nsto_dag_link", "kernels/verify/tv_nsto_dag_link.nssa")?;
+        let tv_autovec_equiv =
+            load_one("tv_autovec_equiv", "kernels/verify/tv_autovec_equiv.nssa")?;
+        let tv_nsto_dag_link =
+            load_one("tv_nsto_dag_link", "kernels/verify/tv_nsto_dag_link.nssa")?;
 
         let digests = SelfTvCheckerDigests {
             tv_peephole_equiv_ssa_blake3: tv_peephole_equiv.ssa_blake3().to_string(),
@@ -1453,6 +1460,48 @@ impl CfgWitness {
     }
 }
 
+const CFG_OP_COPY: u16 = 0;
+const CFG_OP_SPILL: u16 = 2;
+const CFG_OP_RELOAD: u16 = 3;
+
+impl CfgTgtOp {
+    const fn unary(kind: u16, dst_or_slot: u16, src1: u16) -> Self {
+        Self {
+            kind,
+            bin_op: 0,
+            dst_or_slot,
+            src1,
+            src2_or_dst2: 0,
+            par_src2: 0,
+            imm: 0,
+        }
+    }
+
+    const fn bin_op(bin_op: u16, dst: u16, src1: u16, src2: u16) -> Self {
+        Self {
+            kind: 4,
+            bin_op,
+            dst_or_slot: dst,
+            src1,
+            src2_or_dst2: src2,
+            par_src2: 0,
+            imm: 0,
+        }
+    }
+
+    const fn par_copy(dst1: u16, src1: u16, dst2: u16, src2: u16) -> Self {
+        Self {
+            kind: 5,
+            bin_op: 0,
+            dst_or_slot: dst1,
+            src1,
+            src2_or_dst2: dst2,
+            par_src2: src2,
+            imm: 0,
+        }
+    }
+}
+
 fn cfg_cs_eqs() -> Vec<CfgEq> {
     CFG_CALLEE_SAVED
         .iter()
@@ -1464,71 +1513,76 @@ fn cfg_cs_eqs() -> Vec<CfgEq> {
         .collect()
 }
 
+fn cfg_entry_arg2_eqs() -> Vec<CfgEq> {
+    let mut eqs = vec![
+        CfgEq {
+            loc_id: u32::from(CFG_REG_RDI),
+            val_tag: 1,
+            val_data: 0,
+        },
+        CfgEq {
+            loc_id: u32::from(CFG_REG_RSI),
+            val_tag: 1,
+            val_data: 1,
+        },
+    ];
+    eqs.extend(cfg_cs_eqs());
+    eqs
+}
+
+fn encode_single_block_add2_cfg_witness(peak_stack_bytes: u64, tgt_ops: Vec<CfgTgtOp>) -> Vec<u8> {
+    let eqs = cfg_entry_arg2_eqs();
+    let span_len = eqs.len() as u32;
+    let ops_len = tgt_ops.len() as u32;
+    CfgWitness {
+        arity: 2,
+        peak_stack_bytes,
+        src_blocks: vec![CfgSrcBlk {
+            ops_start: 0,
+            ops_len: 1,
+            term_kind: 2,
+            cmp_op: 0,
+            lhs_or_ret: 2,
+            rhs: 0,
+            then_or_jmp: 0,
+            else_blk: 0,
+        }],
+        tgt_blocks: vec![CfgTgtBlk {
+            ops_start: 0,
+            ops_len,
+            term_kind: 2,
+            cmp_op: 0,
+            lhs_reg: 0,
+            rhs_reg: 0,
+            then_or_jmp: 0,
+            else_blk: 0,
+            origin_kind: 0,
+            origin_src: 0,
+            origin_rank: 0,
+        }],
+        entry_spans: vec![(0, span_len)],
+        src_ops: vec![CfgSrcOp {
+            kind: 2,
+            bin_op: 0,
+            dst: 2,
+            lhs: 0,
+            rhs: 1,
+            imm: 0,
+        }],
+        tgt_ops,
+        entry_eqs: eqs,
+    }
+    .encode()
+}
+
 fn build_cfg_witness_for_strategy(strategy: RegAllocStrategy) -> Vec<u8> {
     match strategy {
         RegAllocStrategy::LinearScanCallerFirst | RegAllocStrategy::SuperoptPool11Gpr => {
             // Arity 2: v0 in rdi, v1 in rsi -> v2 = add(v0, v1) -> rax; zero callee-saved spills.
-            let mut eqs = vec![
-                CfgEq {
-                    loc_id: u32::from(CFG_REG_RDI),
-                    val_tag: 1,
-                    val_data: 0,
-                },
-                CfgEq {
-                    loc_id: u32::from(CFG_REG_RSI),
-                    val_tag: 1,
-                    val_data: 1,
-                },
-            ];
-            eqs.extend(cfg_cs_eqs());
-            let span_len = eqs.len() as u32;
-            CfgWitness {
-                arity: 2,
-                peak_stack_bytes: 0,
-                src_blocks: vec![CfgSrcBlk {
-                    ops_start: 0,
-                    ops_len: 1,
-                    term_kind: 2,
-                    cmp_op: 0,
-                    lhs_or_ret: 2,
-                    rhs: 0,
-                    then_or_jmp: 0,
-                    else_blk: 0,
-                }],
-                tgt_blocks: vec![CfgTgtBlk {
-                    ops_start: 0,
-                    ops_len: 1,
-                    term_kind: 2,
-                    cmp_op: 0,
-                    lhs_reg: 0,
-                    rhs_reg: 0,
-                    then_or_jmp: 0,
-                    else_blk: 0,
-                    origin_kind: 0,
-                    origin_src: 0,
-                    origin_rank: 0,
-                }],
-                entry_spans: vec![(0, span_len)],
-                src_ops: vec![CfgSrcOp {
-                    kind: 2,
-                    bin_op: 0,
-                    dst: 2,
-                    lhs: 0,
-                    rhs: 1,
-                    imm: 0,
-                }],
-                tgt_ops: vec![CfgTgtOp {
-                    kind: 4,
-                    bin_op: 0,
-                    dst_or_slot: CFG_REG_RAX,
-                    src1: CFG_REG_RDI,
-                    src2_or_dst2: CFG_REG_RSI,
-                    par_src2: 0,
-                    imm: 0,
-                }],
-                entry_eqs: eqs,
-            }
-            .encode()
+            encode_single_block_add2_cfg_witness(
+                0,
+                vec![CfgTgtOp::bin_op(0, CFG_REG_RAX, CFG_REG_RDI, CFG_REG_RSI)],
+            )
         }
         RegAllocStrategy::GraphColor14GprBelady => {
             // Callee-saved spill/restore + parallel copy swap across inserted preheader -> xor -> ret.
@@ -1536,17 +1590,7 @@ fn build_cfg_witness_for_strategy(strategy: RegAllocStrategy) -> Vec<u8> {
             let mut spans = Vec::new();
 
             let s0 = eqs.len() as u32;
-            eqs.push(CfgEq {
-                loc_id: u32::from(CFG_REG_RDI),
-                val_tag: 1,
-                val_data: 0,
-            });
-            eqs.push(CfgEq {
-                loc_id: u32::from(CFG_REG_RSI),
-                val_tag: 1,
-                val_data: 1,
-            });
-            eqs.extend(cfg_cs_eqs());
+            eqs.extend(cfg_entry_arg2_eqs());
             spans.push((s0, eqs.len() as u32 - s0));
 
             let s1 = eqs.len() as u32;
@@ -1638,42 +1682,10 @@ fn build_cfg_witness_for_strategy(strategy: RegAllocStrategy) -> Vec<u8> {
                     imm: 0,
                 }],
                 tgt_ops: vec![
-                    CfgTgtOp {
-                        kind: 2,
-                        bin_op: 0,
-                        dst_or_slot: 0,
-                        src1: CFG_REG_RBX,
-                        src2_or_dst2: 0,
-                        par_src2: 0,
-                        imm: 0,
-                    },
-                    CfgTgtOp {
-                        kind: 5,
-                        bin_op: 0,
-                        dst_or_slot: CFG_REG_R10,
-                        src1: CFG_REG_RSI,
-                        src2_or_dst2: CFG_REG_R11,
-                        par_src2: CFG_REG_RDI,
-                        imm: 0,
-                    },
-                    CfgTgtOp {
-                        kind: 4,
-                        bin_op: 5,
-                        dst_or_slot: CFG_REG_RAX,
-                        src1: CFG_REG_R11,
-                        src2_or_dst2: CFG_REG_R10,
-                        par_src2: 0,
-                        imm: 0,
-                    },
-                    CfgTgtOp {
-                        kind: 3,
-                        bin_op: 0,
-                        dst_or_slot: CFG_REG_RBX,
-                        src1: 0,
-                        src2_or_dst2: 0,
-                        par_src2: 0,
-                        imm: 0,
-                    },
+                    CfgTgtOp::unary(CFG_OP_SPILL, 0, CFG_REG_RBX),
+                    CfgTgtOp::par_copy(CFG_REG_R10, CFG_REG_RSI, CFG_REG_R11, CFG_REG_RDI),
+                    CfgTgtOp::bin_op(5, CFG_REG_RAX, CFG_REG_R11, CFG_REG_R10),
+                    CfgTgtOp::unary(CFG_OP_RELOAD, CFG_REG_RBX, 0),
                 ],
                 entry_eqs: eqs,
             }
@@ -1685,17 +1697,7 @@ fn build_cfg_witness_for_strategy(strategy: RegAllocStrategy) -> Vec<u8> {
             let mut spans = Vec::new();
 
             let s0 = eqs.len() as u32;
-            eqs.push(CfgEq {
-                loc_id: u32::from(CFG_REG_RDI),
-                val_tag: 1,
-                val_data: 0,
-            });
-            eqs.push(CfgEq {
-                loc_id: u32::from(CFG_REG_RSI),
-                val_tag: 1,
-                val_data: 1,
-            });
-            eqs.extend(cfg_cs_eqs());
+            eqs.extend(cfg_entry_arg2_eqs());
             spans.push((s0, eqs.len() as u32 - s0));
 
             let s1 = eqs.len() as u32;
@@ -1891,24 +1893,8 @@ fn build_cfg_witness_for_strategy(strategy: RegAllocStrategy) -> Vec<u8> {
                     },
                 ],
                 tgt_ops: vec![
-                    CfgTgtOp {
-                        kind: 2,
-                        bin_op: 0,
-                        dst_or_slot: 0,
-                        src1: CFG_REG_RDI,
-                        src2_or_dst2: 0,
-                        par_src2: 0,
-                        imm: 0,
-                    },
-                    CfgTgtOp {
-                        kind: 2,
-                        bin_op: 0,
-                        dst_or_slot: 1,
-                        src1: CFG_REG_RSI,
-                        src2_or_dst2: 0,
-                        par_src2: 0,
-                        imm: 0,
-                    },
+                    CfgTgtOp::unary(CFG_OP_SPILL, 0, CFG_REG_RDI),
+                    CfgTgtOp::unary(CFG_OP_SPILL, 1, CFG_REG_RSI),
                     CfgTgtOp {
                         kind: 1,
                         bin_op: 0,
@@ -1918,33 +1904,9 @@ fn build_cfg_witness_for_strategy(strategy: RegAllocStrategy) -> Vec<u8> {
                         par_src2: 0,
                         imm: 0,
                     },
-                    CfgTgtOp {
-                        kind: 3,
-                        bin_op: 0,
-                        dst_or_slot: CFG_REG_RCX,
-                        src1: 0,
-                        src2_or_dst2: 0,
-                        par_src2: 0,
-                        imm: 0,
-                    },
-                    CfgTgtOp {
-                        kind: 3,
-                        bin_op: 0,
-                        dst_or_slot: CFG_REG_RDX,
-                        src1: 1,
-                        src2_or_dst2: 0,
-                        par_src2: 0,
-                        imm: 0,
-                    },
-                    CfgTgtOp {
-                        kind: 4,
-                        bin_op: 0,
-                        dst_or_slot: CFG_REG_RAX,
-                        src1: CFG_REG_RAX,
-                        src2_or_dst2: CFG_REG_RDX,
-                        par_src2: 0,
-                        imm: 0,
-                    },
+                    CfgTgtOp::unary(CFG_OP_RELOAD, CFG_REG_RCX, 0),
+                    CfgTgtOp::unary(CFG_OP_RELOAD, CFG_REG_RDX, 1),
+                    CfgTgtOp::bin_op(0, CFG_REG_RAX, CFG_REG_RAX, CFG_REG_RDX),
                 ],
                 entry_eqs: eqs,
             }
@@ -1953,303 +1915,43 @@ fn build_cfg_witness_for_strategy(strategy: RegAllocStrategy) -> Vec<u8> {
         // --- Adversarial Unsound Mutants (MUST be rejected by `tv_cfg_regalloc.nssa`) ---
         RegAllocStrategy::MutantDroppedCalleeSavedRestore => {
             // Overwrites `rbx` with v2 then copies to `rax`, returning with `rbx` clobbered (-8).
-            let mut eqs = vec![
-                CfgEq {
-                    loc_id: u32::from(CFG_REG_RDI),
-                    val_tag: 1,
-                    val_data: 0,
-                },
-                CfgEq {
-                    loc_id: u32::from(CFG_REG_RSI),
-                    val_tag: 1,
-                    val_data: 1,
-                },
-            ];
-            eqs.extend(cfg_cs_eqs());
-            let span_len = eqs.len() as u32;
-            CfgWitness {
-                arity: 2,
-                peak_stack_bytes: 0,
-                src_blocks: vec![CfgSrcBlk {
-                    ops_start: 0,
-                    ops_len: 1,
-                    term_kind: 2,
-                    cmp_op: 0,
-                    lhs_or_ret: 2,
-                    rhs: 0,
-                    then_or_jmp: 0,
-                    else_blk: 0,
-                }],
-                tgt_blocks: vec![CfgTgtBlk {
-                    ops_start: 0,
-                    ops_len: 2,
-                    term_kind: 2,
-                    cmp_op: 0,
-                    lhs_reg: 0,
-                    rhs_reg: 0,
-                    then_or_jmp: 0,
-                    else_blk: 0,
-                    origin_kind: 0,
-                    origin_src: 0,
-                    origin_rank: 0,
-                }],
-                entry_spans: vec![(0, span_len)],
-                src_ops: vec![CfgSrcOp {
-                    kind: 2,
-                    bin_op: 0,
-                    dst: 2,
-                    lhs: 0,
-                    rhs: 1,
-                    imm: 0,
-                }],
-                tgt_ops: vec![
-                    CfgTgtOp {
-                        kind: 4,
-                        bin_op: 0,
-                        dst_or_slot: CFG_REG_RBX,
-                        src1: CFG_REG_RDI,
-                        src2_or_dst2: CFG_REG_RSI,
-                        par_src2: 0,
-                        imm: 0,
-                    },
-                    CfgTgtOp {
-                        kind: 0,
-                        bin_op: 0,
-                        dst_or_slot: CFG_REG_RAX,
-                        src1: CFG_REG_RBX,
-                        src2_or_dst2: 0,
-                        par_src2: 0,
-                        imm: 0,
-                    },
+            encode_single_block_add2_cfg_witness(
+                0,
+                vec![
+                    CfgTgtOp::bin_op(0, CFG_REG_RBX, CFG_REG_RDI, CFG_REG_RSI),
+                    CfgTgtOp::unary(CFG_OP_COPY, CFG_REG_RAX, CFG_REG_RBX),
                 ],
-                entry_eqs: eqs,
-            }
-            .encode()
+            )
         }
         RegAllocStrategy::MutantDroppedSpillReadUninit => {
             // Reloads slot 0 without ever spilling to it (reads uninitialized stackMem0; rc = -4).
-            let mut eqs = vec![
-                CfgEq {
-                    loc_id: u32::from(CFG_REG_RDI),
-                    val_tag: 1,
-                    val_data: 0,
-                },
-                CfgEq {
-                    loc_id: u32::from(CFG_REG_RSI),
-                    val_tag: 1,
-                    val_data: 1,
-                },
-            ];
-            eqs.extend(cfg_cs_eqs());
-            let span_len = eqs.len() as u32;
-            CfgWitness {
-                arity: 2,
-                peak_stack_bytes: 16,
-                src_blocks: vec![CfgSrcBlk {
-                    ops_start: 0,
-                    ops_len: 1,
-                    term_kind: 2,
-                    cmp_op: 0,
-                    lhs_or_ret: 2,
-                    rhs: 0,
-                    then_or_jmp: 0,
-                    else_blk: 0,
-                }],
-                tgt_blocks: vec![CfgTgtBlk {
-                    ops_start: 0,
-                    ops_len: 2,
-                    term_kind: 2,
-                    cmp_op: 0,
-                    lhs_reg: 0,
-                    rhs_reg: 0,
-                    then_or_jmp: 0,
-                    else_blk: 0,
-                    origin_kind: 0,
-                    origin_src: 0,
-                    origin_rank: 0,
-                }],
-                entry_spans: vec![(0, span_len)],
-                src_ops: vec![CfgSrcOp {
-                    kind: 2,
-                    bin_op: 0,
-                    dst: 2,
-                    lhs: 0,
-                    rhs: 1,
-                    imm: 0,
-                }],
-                tgt_ops: vec![
-                    CfgTgtOp {
-                        kind: 3,
-                        bin_op: 0,
-                        dst_or_slot: CFG_REG_RCX,
-                        src1: 0,
-                        src2_or_dst2: 0,
-                        par_src2: 0,
-                        imm: 0,
-                    },
-                    CfgTgtOp {
-                        kind: 4,
-                        bin_op: 0,
-                        dst_or_slot: CFG_REG_RAX,
-                        src1: CFG_REG_RCX,
-                        src2_or_dst2: CFG_REG_RSI,
-                        par_src2: 0,
-                        imm: 0,
-                    },
+            encode_single_block_add2_cfg_witness(
+                16,
+                vec![
+                    CfgTgtOp::unary(CFG_OP_RELOAD, CFG_REG_RCX, 0),
+                    CfgTgtOp::bin_op(0, CFG_REG_RAX, CFG_REG_RCX, CFG_REG_RSI),
                 ],
-                entry_eqs: eqs,
-            }
-            .encode()
+            )
         }
         RegAllocStrategy::MutantStackBoundOverflow => {
             // Spills to slot 2 (needs 24 B) when peak_stack_bytes is declared as 8 B (rc = -5).
-            let mut eqs = vec![
-                CfgEq {
-                    loc_id: u32::from(CFG_REG_RDI),
-                    val_tag: 1,
-                    val_data: 0,
-                },
-                CfgEq {
-                    loc_id: u32::from(CFG_REG_RSI),
-                    val_tag: 1,
-                    val_data: 1,
-                },
-            ];
-            eqs.extend(cfg_cs_eqs());
-            let span_len = eqs.len() as u32;
-            CfgWitness {
-                arity: 2,
-                peak_stack_bytes: 8,
-                src_blocks: vec![CfgSrcBlk {
-                    ops_start: 0,
-                    ops_len: 1,
-                    term_kind: 2,
-                    cmp_op: 0,
-                    lhs_or_ret: 2,
-                    rhs: 0,
-                    then_or_jmp: 0,
-                    else_blk: 0,
-                }],
-                tgt_blocks: vec![CfgTgtBlk {
-                    ops_start: 0,
-                    ops_len: 2,
-                    term_kind: 2,
-                    cmp_op: 0,
-                    lhs_reg: 0,
-                    rhs_reg: 0,
-                    then_or_jmp: 0,
-                    else_blk: 0,
-                    origin_kind: 0,
-                    origin_src: 0,
-                    origin_rank: 0,
-                }],
-                entry_spans: vec![(0, span_len)],
-                src_ops: vec![CfgSrcOp {
-                    kind: 2,
-                    bin_op: 0,
-                    dst: 2,
-                    lhs: 0,
-                    rhs: 1,
-                    imm: 0,
-                }],
-                tgt_ops: vec![
-                    CfgTgtOp {
-                        kind: 2,
-                        bin_op: 0,
-                        dst_or_slot: 2,
-                        src1: CFG_REG_RDI,
-                        src2_or_dst2: 0,
-                        par_src2: 0,
-                        imm: 0,
-                    },
-                    CfgTgtOp {
-                        kind: 4,
-                        bin_op: 0,
-                        dst_or_slot: CFG_REG_RAX,
-                        src1: CFG_REG_RDI,
-                        src2_or_dst2: CFG_REG_RSI,
-                        par_src2: 0,
-                        imm: 0,
-                    },
+            encode_single_block_add2_cfg_witness(
+                8,
+                vec![
+                    CfgTgtOp::unary(CFG_OP_SPILL, 2, CFG_REG_RDI),
+                    CfgTgtOp::bin_op(0, CFG_REG_RAX, CFG_REG_RDI, CFG_REG_RSI),
                 ],
-                entry_eqs: eqs,
-            }
-            .encode()
+            )
         }
         RegAllocStrategy::MutantParCopyInterference => {
             // Parallel copy with colliding destinations r10 == r10 (rc = -7).
-            let mut eqs = vec![
-                CfgEq {
-                    loc_id: u32::from(CFG_REG_RDI),
-                    val_tag: 1,
-                    val_data: 0,
-                },
-                CfgEq {
-                    loc_id: u32::from(CFG_REG_RSI),
-                    val_tag: 1,
-                    val_data: 1,
-                },
-            ];
-            eqs.extend(cfg_cs_eqs());
-            let span_len = eqs.len() as u32;
-            CfgWitness {
-                arity: 2,
-                peak_stack_bytes: 0,
-                src_blocks: vec![CfgSrcBlk {
-                    ops_start: 0,
-                    ops_len: 1,
-                    term_kind: 2,
-                    cmp_op: 0,
-                    lhs_or_ret: 2,
-                    rhs: 0,
-                    then_or_jmp: 0,
-                    else_blk: 0,
-                }],
-                tgt_blocks: vec![CfgTgtBlk {
-                    ops_start: 0,
-                    ops_len: 2,
-                    term_kind: 2,
-                    cmp_op: 0,
-                    lhs_reg: 0,
-                    rhs_reg: 0,
-                    then_or_jmp: 0,
-                    else_blk: 0,
-                    origin_kind: 0,
-                    origin_src: 0,
-                    origin_rank: 0,
-                }],
-                entry_spans: vec![(0, span_len)],
-                src_ops: vec![CfgSrcOp {
-                    kind: 2,
-                    bin_op: 0,
-                    dst: 2,
-                    lhs: 0,
-                    rhs: 1,
-                    imm: 0,
-                }],
-                tgt_ops: vec![
-                    CfgTgtOp {
-                        kind: 5,
-                        bin_op: 0,
-                        dst_or_slot: CFG_REG_R10,
-                        src1: CFG_REG_RDI,
-                        src2_or_dst2: CFG_REG_R10,
-                        par_src2: CFG_REG_RSI,
-                        imm: 0,
-                    },
-                    CfgTgtOp {
-                        kind: 4,
-                        bin_op: 0,
-                        dst_or_slot: CFG_REG_RAX,
-                        src1: CFG_REG_R10,
-                        src2_or_dst2: CFG_REG_RSI,
-                        par_src2: 0,
-                        imm: 0,
-                    },
+            encode_single_block_add2_cfg_witness(
+                0,
+                vec![
+                    CfgTgtOp::par_copy(CFG_REG_R10, CFG_REG_RDI, CFG_REG_R10, CFG_REG_RSI),
+                    CfgTgtOp::bin_op(0, CFG_REG_RAX, CFG_REG_R10, CFG_REG_RSI),
                 ],
-                entry_eqs: eqs,
-            }
-            .encode()
+            )
         }
     }
 }
@@ -2953,15 +2655,8 @@ pub fn validate_fast_tv_bundle_with_self_tv_via_port<P: SelfTvExecPort>(
                 "malformed CFG witness checker kind or buffer length",
             ));
         }
-        let _ = eval_self_tv_via_port(
-            port,
-            "tv_cfg_regalloc",
-            &w.bytes,
-            w.witness_len,
-            0,
-            0,
-            1104,
-        )?;
+        let _ =
+            eval_self_tv_via_port(port, "tv_cfg_regalloc", &w.bytes, w.witness_len, 0, 0, 1104)?;
     }
 
     let mut peephole_rules_checked = 0usize;
@@ -2974,15 +2669,8 @@ pub fn validate_fast_tv_bundle_with_self_tv_via_port<P: SelfTvExecPort>(
                 "malformed peephole witness checker kind or buffer length",
             ));
         }
-        let (_, audit) = eval_self_tv_via_port(
-            port,
-            "tv_peephole_equiv",
-            &w.bytes,
-            w.witness_len,
-            0,
-            0,
-            0,
-        )?;
+        let (_, audit) =
+            eval_self_tv_via_port(port, "tv_peephole_equiv", &w.bytes, w.witness_len, 0, 0, 0)?;
         peephole_rules_checked = peephole_rules_checked.saturating_add(audit.words[2] as usize);
     }
 
@@ -2996,15 +2684,8 @@ pub fn validate_fast_tv_bundle_with_self_tv_via_port<P: SelfTvExecPort>(
                 "malformed autovec witness checker kind or buffer length",
             ));
         }
-        let (_, audit) = eval_self_tv_via_port(
-            port,
-            "tv_autovec_equiv",
-            &w.bytes,
-            w.witness_len,
-            0,
-            1,
-            0,
-        )?;
+        let (_, audit) =
+            eval_self_tv_via_port(port, "tv_autovec_equiv", &w.bytes, w.witness_len, 0, 1, 0)?;
         autovec_records_checked = autovec_records_checked.saturating_add(audit.words[2] as usize);
     }
 
@@ -3057,7 +2738,9 @@ pub const DEFAULT_EVOLUTION_CORPUS_PATHS: &[(&str, &str)] = &[
 ];
 
 /// Load the default corpus of real Noble `.nssa` kernels from `repo_root`.
-pub fn load_default_evolution_corpus(repo_root: &Path) -> Result<Vec<CorpusKernelInput>, SelfTvError> {
+pub fn load_default_evolution_corpus(
+    repo_root: &Path,
+) -> Result<Vec<CorpusKernelInput>, SelfTvError> {
     let mut out = Vec::with_capacity(DEFAULT_EVOLUTION_CORPUS_PATHS.len());
     for &(name, rel_path) in DEFAULT_EVOLUTION_CORPUS_PATHS {
         let full = repo_root.join(rel_path);
@@ -3596,7 +3279,11 @@ pub struct SelfEvolvingCampaignOutput {
     pub compiled_pairs: Vec<CompiledCorpusPair>,
 }
 
-fn estimate_fast_inst_count(text_bytes: &[u8], fallback_insts: usize, baseline_bytes: usize) -> usize {
+fn estimate_fast_inst_count(
+    text_bytes: &[u8],
+    fallback_insts: usize,
+    baseline_bytes: usize,
+) -> usize {
     if let Ok(decoded) = decode_stream_regalloc(text_bytes) {
         return decoded.len();
     }
@@ -3604,8 +3291,7 @@ fn estimate_fast_inst_count(text_bytes: &[u8], fallback_insts: usize, baseline_b
         return text_bytes.len() / 4;
     }
     // Proportional estimate when AVX2/BMI1/BMI2 VEX extensions are outside RegAllocInst LAP subset.
-    let scaled = (text_bytes.len() as u128)
-        .saturating_mul(fallback_insts as u128)
+    let scaled = (text_bytes.len() as u128).saturating_mul(fallback_insts as u128)
         / (baseline_bytes as u128);
     (scaled as usize).max(1)
 }
@@ -3791,7 +3477,10 @@ fn compile_fast_with_optional_live_tv(
                     E_SELF_TV_COMPILE_FAILED,
                     "nssa_fast_codegen",
                     None,
-                    format!("compile_store_world_fast_opts failed for {}: {e}", prog.fn_name()),
+                    format!(
+                        "compile_store_world_fast_opts failed for {}: {e}",
+                        prog.fn_name()
+                    ),
                 )
             })?;
             Ok((art, None))
@@ -3800,7 +3489,10 @@ fn compile_fast_with_optional_live_tv(
             E_SELF_TV_COMPILE_FAILED,
             "nssa_fast_codegen",
             None,
-            format!("compile_store_world_fast_opts failed for {}: {err}", prog.fn_name()),
+            format!(
+                "compile_store_world_fast_opts failed for {}: {err}",
+                prog.fn_name()
+            ),
         )),
     }
 }
@@ -3992,8 +3684,7 @@ pub fn run_self_evolving_pass_campaign(
             evolved_total_text_bytes.saturating_add(evolved_text_bytes.len());
         evolved_total_insts = evolved_total_insts.saturating_add(evolved_insts);
         evolved_max_stack_bytes = evolved_max_stack_bytes.max(evolved_stack);
-        vectorized_loops_verified =
-            vectorized_loops_verified.saturating_add(vec_loops + vec_reds);
+        vectorized_loops_verified = vectorized_loops_verified.saturating_add(vec_loops + vec_reds);
 
         live_tv_cfg_witnesses_verified = live_tv_cfg_witnesses_verified.saturating_add(cfg_chk);
         live_tv_peephole_rules_verified = live_tv_peephole_rules_verified.saturating_add(peep_chk);
@@ -4222,8 +3913,7 @@ pub fn run_self_evolving_pass_campaign(
             r1_superopt_obj,
         ),
     ];
-    let (r1_winner, r1_best_bytes) =
-        run_round(1, "peephole_and_superopt_rewrites", r1_proposals)?;
+    let (r1_winner, r1_best_bytes) = run_round(1, "peephole_and_superopt_rewrites", r1_proposals)?;
 
     // --- Round 2: Register Allocation & Belady Coalescing Evolution (gated by `tv_cfg_regalloc.nssa`) ---
     let r2_fast_scalar_obj = CorpusObjectiveMetrics {
@@ -4499,4 +4189,3 @@ pub fn run_self_evolving_pass_campaign(
         compiled_pairs,
     })
 }
-
