@@ -1,0 +1,45 @@
+= 100x `NMD1` Merkle-HAMT World DAG, Live Iroh QUIC + 4 KiB Bao Subtree Sync, Triple-Kernel Lean 4.35 Proofs & 62.1% Clone Collapse
+:scope: noble
+:status: verified
+:date: 2026-12-28
+:milestone: 100x-merkle-world-dag-quic-bao-and-triple-kernel-proofs
+
+== 1. Summary & Architectural Outcome
+
+Implemented and formally verified all three tiers of Noble's 100x content-addressed **Merkle World DAG (`NMD1`)** end-to-end across `#![no_std]` `noble-store-core`, live Iroh 1.5.0 TLS 1.3 QUIC + 4 KiB Bao subtree sync in `tools/noble-iroh-store`, native `noble store` CLI subcommands, and triple-kernel Lean 4.35 proofs (`0` axioms), alongside closing `is_hex_64` semantic drift, unifying `workflows/lib/common.ncl`, shipping 6 exhaustive-mode bugfixes upstream in `OnixResearch/vein` (`a0d86da`), and cutting `crates/noble-lower` structural clone clusters by **62.1%** (`1,603 -> 607`, `-996` clusters).
+
+Key architectural & security outcomes:
+
+* **Tier 1 + Tier 2 + Tier 3 `#![no_std]` `NMD1` Merkle World Core (`crates/noble-store-core/src/merkle_world.rs`, `5decb9b8`):**
+  * Persistent 16-way Merkle-HAMT (`MerkleHamtIndex`, depth `<= 16`, 4-bit nibble fanout, history-independent canonical deletion, pure Merkle reachability GC) stored strictly inside `SlotStoragePort` CAS blobs.
+  * Sealed MVCC `WorldRootSnapshot` + 7 new `compile_fail,E0451` non-forgery proofs (`WorldRootSnapshot`, `SubgraphIndexReceipt`, `ParetoCandidate`, `ParetoCandidateReceipt`, `EquivEdgeRecord`, `EquivEdgeReceipt`, `ReconcileReceipt`) and 2-level sharded `ShardedDiskBlobStore` (`blobs/<ab>/<cd>/<64-hex>.blob` with flat read fallback) + symlink-hostile `AtomicWorldRootRef`.
+  * Store-wide `NFD1` subgraph proof memoization (`index_flat_dag_subgraphs`, O(1) `lookup_subgraph_proof`), proof-carrying E-Graph / Pareto Frontier materialized views (`ParetoFrontierTable`, `resolve_pareto_optimal`), symmetric `EquivEdge` recording, `check_dep_cut_unaffected` early cutoff, and O(log N + delta) Merkle subtree reconciliation (`diff_hamt_roots`, `reconcile_world_from_peer`).
+* **Live Iroh QUIC + 4 KiB Bao Subtree Sync (`tools/noble-iroh-store`):**
+  * Added loopback `IrohWorldSyncServer` + `IrohWorldSyncClient` (`ALPN: noble-world-merkle/v1`) and `RemoteQuicBaoStorage` enforcing 4 KiB `BaoStreamVerifier` + full BLAKE3 digest verification before any byte touches local storage.
+  * Wired `noble-iroh-store world-serve` and `world-reconcile --peer-addr-json`. Live E2E (`world_quic_bao_sync_e2e`, `2/2` PASS in `0.15s`): `103` Pareto entries (`100` shared + `3` delta) synced in **`11` wire fetches / `33` subtrees skipped / `bao_verified = true`**, with 1-byte Bao payload flip and forged re-encoded Bao stream both rejected fail-closed leaving `AtomicWorldRootRef` untouched.
+* **Triple-Kernel Zero-Axiom Lean 4.35 Proofs (`verification/gpu-lower/proofs/NobleStoreDagCompositionProof.lean`):**
+  * Added Section 7 (11 pure constructive theorems, **zero axioms**, zero new `inductive`/`structure` declarations) proving Pareto Dominance strict partial order (`pareto_dominates_irrefl`, `pareto_dominates_trans`, `pareto_dominates_asymm`, `pareto_dominating_preserves_budget_and_improves`, `neg_pareto_ct_downgrade_not_dominating`), Dependency-Cut Early Cutoff (`dep_cut_unaffected_preserves_world_projection`, `dep_cut_early_cutoff_reuses_result`, `neg_overlapping_dep_cut_refuted` formalizing `W1|_{D(f)} = W2|_{D(f)} => f(W1) = f(W2)`), and 16-way Merkle-HAMT nibble/zero-transfer soundness (`hamt_nibble_lt_16`, `merkle_equal_root_zero_transfer`, `merkle_diff_bounded_by_subtree`).
+  * Verified across Lean 4.35 + `nanoda_bin` (strict 8 MiB stack, `3,536` decls) + `con-ron --verified --jobs=1` (`3,170` decls) + `leanchecker-paranoid --fresh` (`0` stray `.olean` files).
+* **Native `noble store` CLI & Drift/Nickel/Vein Hardening:**
+  * Added `noble store index-nfd1`, `noble store world-status`, and `noble store reflect --commit-world-root` (`store_merkle_world_cli_e2e` `3/3` PASS, `store_reflective_ablation_e2e` `3/3` PASS).
+  * Closed `is_hex_64` `strictly-weaker` semantic drift in `xtask/src/lean_checks.rs:52` (`01587e20`), extracted `workflows/lib/common.ncl` (`13/13` `nickel typecheck`, `11/11` byte-identical `nickel export`, Nickel type clusters `10 -> 0`, seam clusters `23 -> 11`, `0` line-packing violations, `workflows_ncl == 12`).
+  * Collapsed `crates/noble-lower` clusters to **`607`** (`1,603 -> 607`, `-996` / `-62.1%`, `type_clusters = 17`, `max_code_line = 156 <= 160`, `line_packing_violations = 0`) and `noble-verify-ext` (`105 -> 87`, `#![no_std]` clean) + `xtask` (`139 -> 130`).
+
+== 2. Verification & Ratchet Summary
+
+[cols="2,3",options="header"]
+|===
+| Gate / Suite | Verified Result
+
+| `cargo --offline check --workspace --tests` + `--no-default-features` | **PASS** (`noble-store-core`, `noble-verify-ext` `#![no_std]` clean; zero new warnings).
+| `cargo --offline xtask check-tcb-hygiene` | **23/23 PASS** (`unverified_tcb_prod_loc = 0`, `noble_pcc_prod_loc = 0`, `line_packing = 0`, `0` stray `.olean`s).
+| `cargo --offline xtask ratchet-scorecard --check-monotonic-against origin/main` | **24/24 PASS** (zero unclaimed headroom; all discrete choke points at ideal).
+| `cargo --offline xtask check-tools-wiring` | **9/9 PASS** (`16/16` `crates/noble-store-core/src` modules wired to active production callers).
+| `noble-ci-gates check-tcb-rule-ledger` | **PASS** (`31` rules, `84` symbols, `111` tests, `58` bedrock files, `tcb_lock_verified = true`).
+| Triple-Kernel Lean 4.35 (`NobleStoreDagCompositionProof`) | **PASS** (`0` axioms on all 11 new theorems; `nanoda_bin` 8 MiB `3,536` decls + `con-ron` `3,170` decls + `leanchecker-paranoid --fresh`).
+| Live Store / QUIC / CLI / Compiler Suites | `merkle_world_100x_e2e` **9/9**, `noble-store-core --doc` **21/21**, `world_quic_bao_sync_e2e` **2/2**, `store_merkle_world_cli_e2e` **3/3**, `store_reflective_ablation_e2e` **3/3**, `noble-ci-gates` **29/29**, `nssa_gpu_compiler_tests` **27/27**, `tensor_kernel_tests` **6/6**, `borealis_qwen3_nfat_v3` **2/2**, `flat_dag_lowering_e2e` **13/13**, `flat_ssa_dag_e2e` **14/14**.
+|===
+
+== 3. Upstream Friction Audit
+
+* Upstream Friction: `OnixResearch/vein`: fixed all 6 exhaustive-mode bugs (infinite `--extract-traits` wrapper tower, default net-subtractive byte-shrinkage gate, degenerate identity `--parameterize`, constant-body `--extract-methods`, `--cross-crate` workspace root resolution, `--find-algo-equiv` truncation footer) in `a0d86daaf702ce5999195cebdd45bb55f2384b59` (pushed to `main`); `kiln`: `aspen3` fleet cluster has `quorum: false` (`leader_id: null`, `503 fleet_cluster_not_leader`) -> logged as external infra blocker.
