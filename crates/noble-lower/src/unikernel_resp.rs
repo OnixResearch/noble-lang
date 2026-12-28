@@ -453,28 +453,12 @@ static int noble_ranges_overlap_u64(uint64_t a_lo, uint64_t a_hi, uint64_t b_lo,
     return (a_lo < b_hi) && (b_lo < a_hi);
 }
 
-__attribute__((noinline))
-static int noble_invoke_verified_k1(const uint8_t *buf, size_t len, int64_t *out_ctrl) {
-    if (g_k1_fn == (noble_k1_scan_fn)0) {
-        g_stats.k1_precond_rejects++;
-        return 0;
-    }
-
-    uint64_t n = (uint64_t)len;
-    /* Precondition 1: Exact u64 length scope n < 2^62 */
-    if (n >= NOBLE_K1_MAX_LEN) {
-        g_stats.k1_precond_rejects++;
-        return 0;
-    }
-
-    /* Precondition 2: Output buffer footprint >= 8 bytes */
-    const uint64_t out_bytes = (uint64_t)sizeof(g_k1_out_stats);
-    if (out_bytes < 8ULL) {
-        g_stats.k1_precond_rejects++;
-        return 0;
-    }
-
-    /* Precondition 3: Non-wrapping 64-bit address spans (input, out_stats, live %rsp arena) */
+static inline int noble_check_disjoint_io_spans(
+    const void *in_buf,
+    uint64_t in_bytes,
+    const void *out_buf,
+    uint64_t out_bytes) {
+    /* Non-wrapping 64-bit address spans (input, output, live %rsp stack guard) */
     uint64_t live_rsp = 0ULL;
 #if defined(__x86_64__)
     __asm__ volatile("mov %%rsp, %0" : "=r"(live_rsp));
@@ -483,31 +467,41 @@ static int noble_invoke_verified_k1(const uint8_t *buf, size_t len, int64_t *out
     live_rsp = (uint64_t)(uintptr_t)&stack_probe;
 #endif
     if (live_rsp < NOBLE_K1_STACK_GUARD) {
-        g_stats.k1_precond_rejects++;
         return 0;
     }
     uint64_t stack_lo = live_rsp - NOBLE_K1_STACK_GUARD;
     uint64_t stack_hi = live_rsp;
 
-    uint64_t in_lo = (uint64_t)(uintptr_t)buf;
-    uint64_t out_lo = (uint64_t)(uintptr_t)&g_k1_out_stats[0];
+    uint64_t in_lo = (uint64_t)(uintptr_t)in_buf;
+    uint64_t out_lo = (uint64_t)(uintptr_t)out_buf;
     uint64_t in_hi = 0ULL;
     uint64_t out_hi = 0ULL;
-    if (__builtin_add_overflow(in_lo, n, &in_hi) ||
+    if (__builtin_add_overflow(in_lo, in_bytes, &in_hi) ||
         __builtin_add_overflow(out_lo, out_bytes, &out_hi)) {
-        g_stats.k1_precond_rejects++;
         return 0;
     }
-
-    /* Precondition 4: Input/output buffer disjointness */
     if (noble_ranges_overlap_u64(in_lo, in_hi, out_lo, out_hi)) {
-        g_stats.k1_precond_rejects++;
         return 0;
     }
-
-    /* Precondition 5: Live callee stack arena [rsp - stack_guard, rsp) disjoint from both buffers */
     if (noble_ranges_overlap_u64(stack_lo, stack_hi, in_lo, in_hi) ||
         noble_ranges_overlap_u64(stack_lo, stack_hi, out_lo, out_hi)) {
+        return 0;
+    }
+    return 1;
+}
+
+__attribute__((noinline))
+static int noble_invoke_verified_k1(const uint8_t *buf, size_t len, int64_t *out_ctrl) {
+    if (g_k1_fn == (noble_k1_scan_fn)0) {
+        g_stats.k1_precond_rejects++;
+        return 0;
+    }
+
+    uint64_t n = (uint64_t)len;
+    const uint64_t out_bytes = (uint64_t)sizeof(g_k1_out_stats);
+    /* Preconditions 1-5: n < 2^62, out >= 8B, non-wrapping & pairwise-disjoint spans */
+    if (n >= NOBLE_K1_MAX_LEN || out_bytes < 8ULL ||
+        !noble_check_disjoint_io_spans(buf, n, &g_k1_out_stats[0], out_bytes)) {
         g_stats.k1_precond_rejects++;
         return 0;
     }
@@ -543,49 +537,9 @@ static int noble_invoke_verified_resp_index(
 
     uint64_t n = (uint64_t)len;
     uint64_t cap = (uint64_t)max_offsets;
-    /* Precondition 1: Exact u64 admissibility scopes: n < 2^62 and max_offsets < 2^59 */
-    if (n >= NOBLE_IDX_MAX_LEN || cap >= NOBLE_IDX_MAX_OFFSETS_CAP) {
-        g_stats.index_precond_rejects++;
-        return 0;
-    }
-
-    /* Precondition 2: Output byte footprint = 8 * max_offsets without overflow */
-    uint64_t out_bytes = cap * 8ULL;
-
-    /* Precondition 3: Non-wrapping 64-bit address spans (input, out_offsets, live %rsp stack) */
-    uint64_t live_rsp = 0ULL;
-#if defined(__x86_64__)
-    __asm__ volatile("mov %%rsp, %0" : "=r"(live_rsp));
-#else
-    volatile uint8_t stack_probe = 0u;
-    live_rsp = (uint64_t)(uintptr_t)&stack_probe;
-#endif
-    if (live_rsp < NOBLE_K1_STACK_GUARD) {
-        g_stats.index_precond_rejects++;
-        return 0;
-    }
-    uint64_t stack_lo = live_rsp - NOBLE_K1_STACK_GUARD;
-    uint64_t stack_hi = live_rsp;
-
-    uint64_t in_lo = (uint64_t)(uintptr_t)buf;
-    uint64_t out_lo = (uint64_t)(uintptr_t)out_offsets;
-    uint64_t in_hi = 0ULL;
-    uint64_t out_hi = 0ULL;
-    if (__builtin_add_overflow(in_lo, n, &in_hi) ||
-        __builtin_add_overflow(out_lo, out_bytes, &out_hi)) {
-        g_stats.index_precond_rejects++;
-        return 0;
-    }
-
-    /* Precondition 4: Input/output buffer disjointness */
-    if (noble_ranges_overlap_u64(in_lo, in_hi, out_lo, out_hi)) {
-        g_stats.index_precond_rejects++;
-        return 0;
-    }
-
-    /* Precondition 5: Live callee stack arena [rsp - stack_guard, rsp) disjoint from both buffers */
-    if (noble_ranges_overlap_u64(stack_lo, stack_hi, in_lo, in_hi) ||
-        noble_ranges_overlap_u64(stack_lo, stack_hi, out_lo, out_hi)) {
+    /* Preconditions 1-5: n < 2^62, cap < 2^59, non-wrapping & pairwise-disjoint spans */
+    if (n >= NOBLE_IDX_MAX_LEN || cap >= NOBLE_IDX_MAX_OFFSETS_CAP ||
+        !noble_check_disjoint_io_spans(buf, n, out_offsets, cap * 8ULL)) {
         g_stats.index_precond_rejects++;
         return 0;
     }
@@ -1627,6 +1581,23 @@ static int resp_parse_frame_indexed(
  * Command Execution Dispatcher
  * Returns: 1 = executed & reply written, 0 = tx_buf insufficient (defer frame)
  * ============================================================================ */
+static inline int resp_finish_cmd(resp_writer_t *w, size_t saved_tx_len, int ok) {
+    if (!ok) {
+        w->len = saved_tx_len;
+        return 0;
+    }
+    g_stats.cmds_served++;
+    return 1;
+}
+
+static inline int resp_write_ok_reply(resp_writer_t *w) {
+#ifdef NOBLE_VERIFIED_REPLY_FORMAT
+    return rw_write_ok(w);
+#else
+    return rw_write_raw(w, "+OK\r\n", 5u);
+#endif
+}
+
 static int resp_dispatch_cmd(
     uint32_t argc,
     uint32_t routed_cmd_tag,
@@ -1655,27 +1626,14 @@ static int resp_dispatch_cmd(
         } else {
             ok = rw_write_bulk(w, g_parsed_args[1].ptr, g_parsed_args[1].len);
         }
-        if (!ok) {
-            w->len = saved_tx_len;
-            return 0;
-        }
-        g_stats.cmds_served++;
-        return 1;
+        return resp_finish_cmd(w, saved_tx_len, ok);
     }
 
     if (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "ECHO")) {
-        int ok = 0;
-        if (argc == 2u) {
-            ok = rw_write_bulk(w, g_parsed_args[1].ptr, g_parsed_args[1].len);
-        } else {
-            ok = rw_write_cstr(w, "-ERR wrong number of arguments for 'echo' command\r\n");
-        }
-        if (!ok) {
-            w->len = saved_tx_len;
-            return 0;
-        }
-        g_stats.cmds_served++;
-        return 1;
+        int ok = (argc == 2u)
+            ? rw_write_bulk(w, g_parsed_args[1].ptr, g_parsed_args[1].len)
+            : rw_write_cstr(w, "-ERR wrong number of arguments for 'echo' command\r\n");
+        return resp_finish_cmd(w, saved_tx_len, ok);
     }
 
 #ifdef NOBLE_VERIFIED_CMD_ROUTER
@@ -1684,12 +1642,8 @@ static int resp_dispatch_cmd(
     if (routed_cmd_tag == 3u || (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "SET"))) {
 #endif
         if (argc < 3u) {
-            if (!rw_write_cstr(w, "-ERR wrong number of arguments for 'set' command\r\n")) {
-                w->len = saved_tx_len;
-                return 0;
-            }
-            g_stats.cmds_served++;
-            return 1;
+            return resp_finish_cmd(
+                w, saved_tx_len, rw_write_cstr(w, "-ERR wrong number of arguments for 'set' command\r\n"));
         }
         /* Ensure reply fits BEFORE mutating KV store. */
         if (w->cap - w->len < 32u) {
@@ -1718,27 +1672,15 @@ static int resp_dispatch_cmd(
     if (routed_cmd_tag == 2u || (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "GET"))) {
 #endif
         if (argc != 2u) {
-            if (!rw_write_cstr(w, "-ERR wrong number of arguments for 'get' command\r\n")) {
-                w->len = saved_tx_len;
-                return 0;
-            }
-            g_stats.cmds_served++;
-            return 1;
+            return resp_finish_cmd(
+                w, saved_tx_len, rw_write_cstr(w, "-ERR wrong number of arguments for 'get' command\r\n"));
         }
         const uint8_t *val = (const uint8_t *)0;
         size_t vlen = 0u;
-        int ok = 0;
-        if (kv_get(g_parsed_args[1].ptr, g_parsed_args[1].len, &val, &vlen)) {
-            ok = rw_write_bulk(w, val, vlen);
-        } else {
-            ok = rw_write_nil(w);
-        }
-        if (!ok) {
-            w->len = saved_tx_len;
-            return 0;
-        }
-        g_stats.cmds_served++;
-        return 1;
+        int ok = kv_get(g_parsed_args[1].ptr, g_parsed_args[1].len, &val, &vlen)
+            ? rw_write_bulk(w, val, vlen)
+            : rw_write_nil(w);
+        return resp_finish_cmd(w, saved_tx_len, ok);
     }
 
 #ifdef NOBLE_VERIFIED_CMD_ROUTER
@@ -1747,12 +1689,8 @@ static int resp_dispatch_cmd(
     if (routed_cmd_tag == 4u || (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "DEL"))) {
 #endif
         if (argc < 2u) {
-            if (!rw_write_cstr(w, "-ERR wrong number of arguments for 'del' command\r\n")) {
-                w->len = saved_tx_len;
-                return 0;
-            }
-            g_stats.cmds_served++;
-            return 1;
+            return resp_finish_cmd(
+                w, saved_tx_len, rw_write_cstr(w, "-ERR wrong number of arguments for 'del' command\r\n"));
         }
         if (w->cap - w->len < 32u) {
             return 0;
@@ -1770,12 +1708,8 @@ static int resp_dispatch_cmd(
 
     if (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "MGET")) {
         if (argc < 2u) {
-            if (!rw_write_cstr(w, "-ERR wrong number of arguments for 'mget' command\r\n")) {
-                w->len = saved_tx_len;
-                return 0;
-            }
-            g_stats.cmds_served++;
-            return 1;
+            return resp_finish_cmd(
+                w, saved_tx_len, rw_write_cstr(w, "-ERR wrong number of arguments for 'mget' command\r\n"));
         }
         uint64_t nkeys = (uint64_t)(argc - 1u);
 #ifdef NOBLE_VERIFIED_REPLY_FORMAT
@@ -1796,12 +1730,9 @@ static int resp_dispatch_cmd(
         for (uint32_t i = 1u; i < argc; i++) {
             const uint8_t *val = (const uint8_t *)0;
             size_t vlen = 0u;
-            int ok = 0;
-            if (kv_get(g_parsed_args[i].ptr, g_parsed_args[i].len, &val, &vlen)) {
-                ok = rw_write_bulk(w, val, vlen);
-            } else {
-                ok = rw_write_nil(w);
-            }
+            int ok = kv_get(g_parsed_args[i].ptr, g_parsed_args[i].len, &val, &vlen)
+                ? rw_write_bulk(w, val, vlen)
+                : rw_write_nil(w);
             if (!ok) {
                 w->len = saved_tx_len;
                 return 0;
@@ -1812,12 +1743,7 @@ static int resp_dispatch_cmd(
     }
 
     if (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "DBSIZE")) {
-        if (!rw_write_int(w, (uint64_t)g_live_keys)) {
-            w->len = saved_tx_len;
-            return 0;
-        }
-        g_stats.cmds_served++;
-        return 1;
+        return resp_finish_cmd(w, saved_tx_len, rw_write_int(w, (uint64_t)g_live_keys));
     }
 
 #ifdef NOBLE_VERIFIED_CMD_ROUTER
@@ -1836,15 +1762,9 @@ static int resp_dispatch_cmd(
     }
 
     if (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "QUIT")) {
-#ifdef NOBLE_VERIFIED_REPLY_FORMAT
-        if (!rw_write_ok(w)) {
-#else
-        if (!rw_write_raw(w, "+OK\r\n", 5u)) {
-#endif
-            w->len = saved_tx_len;
+        if (!resp_finish_cmd(w, saved_tx_len, resp_write_ok_reply(w))) {
             return 0;
         }
-        g_stats.cmds_served++;
         if (out_close != (int *)0) {
             *out_close = 1;
         }
@@ -1856,27 +1776,16 @@ static int resp_dispatch_cmd(
 #else
     if (routed_cmd_tag == 6u || (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "SHUTDOWN"))) {
 #endif
-#ifdef NOBLE_VERIFIED_REPLY_FORMAT
-        if (!rw_write_ok(w)) {
-#else
-        if (!rw_write_raw(w, "+OK\r\n", 5u)) {
-#endif
-            w->len = saved_tx_len;
+        if (!resp_finish_cmd(w, saved_tx_len, resp_write_ok_reply(w))) {
             return 0;
         }
-        g_stats.cmds_served++;
         if (out_shutdown != (int *)0) {
             *out_shutdown = 1;
         }
         return 1;
     }
 
-    if (!rw_write_cstr(w, "-ERR unknown command\r\n")) {
-        w->len = saved_tx_len;
-        return 0;
-    }
-    g_stats.cmds_served++;
-    return 1;
+    return resp_finish_cmd(w, saved_tx_len, rw_write_cstr(w, "-ERR unknown command\r\n"));
 }
 
 /* ============================================================================
@@ -2181,4 +2090,3 @@ size_t noble_resp_on_rx(
     return writer.len;
 }
 "##;
-

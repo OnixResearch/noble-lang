@@ -1046,20 +1046,38 @@ static void init_sips_arenas_caps_schemes(void) {
                              ? (g_boot_info.rodata_end - g_boot_info.rodata_start)
                              : NOBLE_PAGE_SIZE_4K;
 
-    g_arenas[0] = (noble_arena_desc_t){ g_boot_info.text_start,             ktext_len,                    0u, 0u, NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_EXEC,  "kernel.text"   };
-    g_arenas[1] = (noble_arena_desc_t){ g_boot_info.verified_start,         pcc_len,                      0u, 0u, NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_EXEC,  "kernel.pcc_rx" };
-    g_arenas[2] = (noble_arena_desc_t){ g_boot_info.rodata_start,           ro_len,                       0u, 0u, NOBLE_ARENA_FLAG_READ,                          "kernel.rodata" };
-    g_arenas[3] = (noble_arena_desc_t){ g_boot_info.kernel_stack_start,     g_boot_info.kernel_stack_len, 0u, 0u, NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_WRITE, "kernel.stack"  };
-    g_arenas[4] = (noble_arena_desc_t){ (uint64_t)(uintptr_t)g_sip_ttyd_arena, (uint64_t)sizeof(g_sip_ttyd_arena), 1u, 0u, NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_WRITE, "ttyd.ring"   };
-    g_arenas[5] = (noble_arena_desc_t){ (uint64_t)(uintptr_t)g_sip_netd_arena, (uint64_t)sizeof(g_sip_netd_arena), 2u, 0u, NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_WRITE, "netd.state"  };
-    g_arenas[6] = (noble_arena_desc_t){ (uint64_t)(uintptr_t)g_sip_kvd_arena,  (uint64_t)sizeof(g_sip_kvd_arena),  3u, 0u, NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_WRITE, "kvd.bridge"  };
-    g_arenas[7] = (noble_arena_desc_t){ (uint64_t)(uintptr_t)g_sip_shd_arena,  (uint64_t)sizeof(g_sip_shd_arena),  4u, 0u, NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_WRITE, "shd.buf"     };
-    g_arenas[8] = (noble_arena_desc_t){ (uint64_t)(uintptr_t)g_sip_blkd_arena, (uint64_t)sizeof(g_sip_blkd_arena), 5u, 0u, NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_WRITE, "blkd.dma"    };
-    g_arenas[9] = (noble_arena_desc_t){ (uint64_t)(uintptr_t)g_sip_fsd_arena,  (uint64_t)sizeof(g_sip_fsd_arena),  6u, 0u, NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_WRITE, "fsd.cache"   };
+    const uint32_t k_rx = NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_EXEC;
+    const uint32_t k_rw = NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_WRITE;
+    g_arenas[0] = (noble_arena_desc_t){ g_boot_info.text_start, ktext_len, 0u, 0u, k_rx, "kernel.text" };
+    g_arenas[1] = (noble_arena_desc_t){ g_boot_info.verified_start, pcc_len, 0u, 0u, k_rx, "kernel.pcc_rx" };
+    g_arenas[2] = (noble_arena_desc_t){
+        g_boot_info.rodata_start, ro_len, 0u, 0u, NOBLE_ARENA_FLAG_READ, "kernel.rodata"
+    };
+    g_arenas[3] = (noble_arena_desc_t){
+        g_boot_info.kernel_stack_start, g_boot_info.kernel_stack_len, 0u, 0u, k_rw, "kernel.stack"
+    };
+    g_arenas[4] = (noble_arena_desc_t){
+        (uint64_t)(uintptr_t)g_sip_ttyd_arena, (uint64_t)sizeof(g_sip_ttyd_arena), 1u, 0u, k_rw, "ttyd.ring"
+    };
+    g_arenas[5] = (noble_arena_desc_t){
+        (uint64_t)(uintptr_t)g_sip_netd_arena, (uint64_t)sizeof(g_sip_netd_arena), 2u, 0u, k_rw, "netd.state"
+    };
+    g_arenas[6] = (noble_arena_desc_t){
+        (uint64_t)(uintptr_t)g_sip_kvd_arena, (uint64_t)sizeof(g_sip_kvd_arena), 3u, 0u, k_rw, "kvd.bridge"
+    };
+    g_arenas[7] = (noble_arena_desc_t){
+        (uint64_t)(uintptr_t)g_sip_shd_arena, (uint64_t)sizeof(g_sip_shd_arena), 4u, 0u, k_rw, "shd.buf"
+    };
+    g_arenas[8] = (noble_arena_desc_t){
+        (uint64_t)(uintptr_t)g_sip_blkd_arena, (uint64_t)sizeof(g_sip_blkd_arena), 5u, 0u, k_rw, "blkd.dma"
+    };
+    g_arenas[9] = (noble_arena_desc_t){
+        (uint64_t)(uintptr_t)g_sip_fsd_arena, (uint64_t)sizeof(g_sip_fsd_arena), 6u, 0u, k_rw, "fsd.cache"
+    };
     uint64_t exec_base = 0ULL, exec_len = 0ULL, mesh_base = 0ULL, mesh_len = 0ULL;
     noble_mesh_get_arenas(&exec_base, &exec_len, &mesh_base, &mesh_len);
-    g_arenas[10] = (noble_arena_desc_t){ exec_base, exec_len, 7u, 0u, NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_WRITE, "execd.worlds" };
-    g_arenas[11] = (noble_arena_desc_t){ mesh_base, mesh_len, 8u, 0u, NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_WRITE, "meshd.pkt"    };
+    g_arenas[10] = (noble_arena_desc_t){ exec_base, exec_len, 7u, 0u, k_rw, "execd.worlds" };
+    g_arenas[11] = (noble_arena_desc_t){ mesh_base, mesh_len, 8u, 0u, k_rw, "meshd.pkt" };
     g_arena_count = NOBLE_OS_MAX_ARENAS;
     g_arena_disjoint_ok = (uint32_t)validate_arena_table_disjoint(g_arenas, g_arena_count);
 
@@ -1071,7 +1089,11 @@ static void init_sips_arenas_caps_schemes(void) {
     uint64_t e_sys = 0ULL, e_tty = 0ULL, e_net = 0ULL, e_kv = 0ULL, e_proc = 0ULL;
     uint64_t e_blk = 0ULL, e_fs = 0ULL, e_exec = 0ULL, e_mesh = 0ULL, e_ro = 0ULL;
 
-    (void)os_cap_mint(NOBLE_SCHEME_SYS,  NOBLE_CAP_RIGHT_READ | NOBLE_CAP_RIGHT_EXEC | NOBLE_CAP_RIGHT_DELEGATE | NOBLE_CAP_RIGHT_SCHEME_BIND, 0u, 0u, NULL, NULL);
+    (void)os_cap_mint(
+        NOBLE_SCHEME_SYS,
+        NOBLE_CAP_RIGHT_READ | NOBLE_CAP_RIGHT_EXEC |
+            NOBLE_CAP_RIGHT_DELEGATE | NOBLE_CAP_RIGHT_SCHEME_BIND,
+        0u, 0u, NULL, NULL);
     (void)os_cap_mint(NOBLE_SCHEME_SYS,  NOBLE_CAP_RIGHT_READ | NOBLE_CAP_RIGHT_EXEC, 0u, 1u, NULL, NULL);
     (void)os_cap_mint(NOBLE_SCHEME_SYS,  NOBLE_CAP_RIGHT_READ | NOBLE_CAP_RIGHT_DELEGATE | NOBLE_CAP_RIGHT_SCHEME_BIND, 0u, 2u, &s_sys, &e_sys);
     (void)os_cap_mint(NOBLE_SCHEME_SYS,  NOBLE_CAP_RIGHT_READ | NOBLE_CAP_RIGHT_WRITE | NOBLE_CAP_RIGHT_DELEGATE, 0u, 3u, NULL, NULL);
@@ -1212,19 +1234,26 @@ static noble_scheme_fd_t g_fds[NOBLE_OS_MAX_FDS];
 /* Routes `kv:` scheme operations through the LIVE PCC-verified RESP2/KV engine
  * (`resp_index_lf_avx512` + `resp_cmd_router` + `fnv1a_hash_u8` + `bytes_eq_avx512`)
  * using `kvd`'s dedicated disjoint 8 KiB arena (`g_sip_kvd_arena`) and loopback conn 7! */
-static int64_t kv_scheme_read_via_resp(const char *key, uint8_t *out_buf, size_t cap) {
-    size_t klen = os_strlen(key);
-    if (klen == 0u || klen > 512u) {
-        return -1;
-    }
+static size_t kv_scheme_exec_resp(
+    const char *cmd_prefix,
+    const char *key,
+    size_t klen,
+    const uint8_t *val,
+    size_t vlen) {
     uint8_t *req = &g_sip_kvd_arena[0];
     uint8_t *rsp = &g_sip_kvd_arena[4096];
     os_writer_t w;
     ow_init(&w, req, 4096u);
-    ow_puts(&w, "*2\r\n$3\r\nGET\r\n$");
+    ow_puts(&w, cmd_prefix);
     ow_u64(&w, (uint64_t)klen);
     ow_puts(&w, "\r\n");
     ow_raw(&w, key, klen);
+    if (val != NULL) {
+        ow_puts(&w, "\r\n$");
+        ow_u64(&w, (uint64_t)vlen);
+        ow_puts(&w, "\r\n");
+        ow_raw(&w, val, vlen);
+    }
     ow_puts(&w, "\r\n");
 
     int want_close = 0;
@@ -1233,6 +1262,16 @@ static int64_t kv_scheme_read_via_resp(const char *key, uint8_t *out_buf, size_t
     size_t rlen = noble_resp_on_rx(
         NOBLE_OS_KV_LOOPBACK_CONN, req, w.len, rsp, 4096u, &want_close, &want_shut);
     noble_resp_on_close(NOBLE_OS_KV_LOOPBACK_CONN);
+    return rlen;
+}
+
+static int64_t kv_scheme_read_via_resp(const char *key, uint8_t *out_buf, size_t cap) {
+    size_t klen = os_strlen(key);
+    if (klen == 0u || klen > 512u) {
+        return -1;
+    }
+    const uint8_t *rsp = &g_sip_kvd_arena[4096];
+    size_t rlen = kv_scheme_exec_resp("*2\r\n$3\r\nGET\r\n$", key, klen, NULL, 0u);
 
     /* Bulk string reply: "$<n>\r\n<bytes>\r\n" or nil "$-1\r\n" */
     if (rlen < 5u || rsp[0] != (uint8_t)'$') {
@@ -1264,26 +1303,8 @@ static int64_t kv_scheme_write_via_resp(const char *key, const uint8_t *val, siz
     if (klen == 0u || klen > 512u || vlen > 2048u) {
         return -1;
     }
-    uint8_t *req = &g_sip_kvd_arena[0];
-    uint8_t *rsp = &g_sip_kvd_arena[4096];
-    os_writer_t w;
-    ow_init(&w, req, 4096u);
-    ow_puts(&w, "*3\r\n$3\r\nSET\r\n$");
-    ow_u64(&w, (uint64_t)klen);
-    ow_puts(&w, "\r\n");
-    ow_raw(&w, key, klen);
-    ow_puts(&w, "\r\n$");
-    ow_u64(&w, (uint64_t)vlen);
-    ow_puts(&w, "\r\n");
-    ow_raw(&w, val, vlen);
-    ow_puts(&w, "\r\n");
-
-    int want_close = 0;
-    int want_shut = 0;
-    noble_resp_on_close(NOBLE_OS_KV_LOOPBACK_CONN);
-    size_t rlen = noble_resp_on_rx(
-        NOBLE_OS_KV_LOOPBACK_CONN, req, w.len, rsp, 4096u, &want_close, &want_shut);
-    noble_resp_on_close(NOBLE_OS_KV_LOOPBACK_CONN);
+    const uint8_t *rsp = &g_sip_kvd_arena[4096];
+    size_t rlen = kv_scheme_exec_resp("*3\r\n$3\r\nSET\r\n$", key, klen, val, vlen);
 
     if (rlen >= 3u && rsp[0] == (uint8_t)'+' && rsp[1] == (uint8_t)'O' && rsp[2] == (uint8_t)'K') {
         return (int64_t)vlen;
@@ -1296,22 +1317,8 @@ static int64_t kv_scheme_del_via_resp(const char *key) {
     if (klen == 0u || klen > 512u) {
         return -1;
     }
-    uint8_t *req = &g_sip_kvd_arena[0];
-    uint8_t *rsp = &g_sip_kvd_arena[4096];
-    os_writer_t w;
-    ow_init(&w, req, 4096u);
-    ow_puts(&w, "*2\r\n$3\r\nDEL\r\n$");
-    ow_u64(&w, (uint64_t)klen);
-    ow_puts(&w, "\r\n");
-    ow_raw(&w, key, klen);
-    ow_puts(&w, "\r\n");
-
-    int want_close = 0;
-    int want_shut = 0;
-    noble_resp_on_close(NOBLE_OS_KV_LOOPBACK_CONN);
-    size_t rlen = noble_resp_on_rx(
-        NOBLE_OS_KV_LOOPBACK_CONN, req, w.len, rsp, 4096u, &want_close, &want_shut);
-    noble_resp_on_close(NOBLE_OS_KV_LOOPBACK_CONN);
+    const uint8_t *rsp = &g_sip_kvd_arena[4096];
+    size_t rlen = kv_scheme_exec_resp("*2\r\n$3\r\nDEL\r\n$", key, klen, NULL, 0u);
 
     if (rlen >= 2u && rsp[0] == (uint8_t)':') {
         return (rsp[1] == (uint8_t)'1') ? 1 : 0;
@@ -1594,16 +1601,16 @@ static int64_t render_fs_list(uint8_t *out, size_t cap) {
     return (int64_t)w.len;
 }
 
-int64_t noble_scheme_read(int fd, uint8_t *out_buf, size_t cap) {
-    if (fd < 0 || fd >= (int)NOBLE_OS_MAX_FDS || !g_fds[fd].active || out_buf == NULL) {
+static int64_t scheme_fd_handoff(int fd, const void *buf, uint32_t req_right, size_t len) {
+    if (fd < 0 || fd >= (int)NOBLE_OS_MAX_FDS || !g_fds[fd].active || buf == NULL) {
         return -1;
     }
-    if ((g_fds[fd].rights & NOBLE_CAP_RIGHT_READ) == 0u) {
+    if ((g_fds[fd].rights & req_right) == 0u) {
         return -2;
     }
     /* Zero-copy linear-ownership ring IPC handoff: caller SIP -> provider SIP */
     uint16_t caller_arena = sip_default_arena_id(g_fds[fd].caller_sip);
-    if (noble_ring_produce(caller_arena, (uint32_t)cap) < 0) {
+    if (noble_ring_produce(caller_arena, (uint32_t)len) < 0) {
         return -9;
     }
     uint16_t rx_arena = 0u;
@@ -1613,6 +1620,14 @@ int64_t noble_scheme_read(int fd, uint8_t *out_buf, size_t cap) {
     }
     (void)rx_arena;
     (void)rx_len;
+    return 0;
+}
+
+int64_t noble_scheme_read(int fd, uint8_t *out_buf, size_t cap) {
+    int64_t hrc = scheme_fd_handoff(fd, out_buf, NOBLE_CAP_RIGHT_READ, cap);
+    if (hrc < 0) {
+        return hrc;
+    }
 
     const char *path = g_fds[fd].path;
     switch (g_fds[fd].scheme) {
@@ -1686,24 +1701,10 @@ int64_t noble_scheme_read(int fd, uint8_t *out_buf, size_t cap) {
 }
 
 int64_t noble_scheme_write(int fd, const uint8_t *data, size_t len) {
-    if (fd < 0 || fd >= (int)NOBLE_OS_MAX_FDS || !g_fds[fd].active || data == NULL) {
-        return -1;
+    int64_t hrc = scheme_fd_handoff(fd, data, NOBLE_CAP_RIGHT_WRITE, len);
+    if (hrc < 0) {
+        return hrc;
     }
-    if ((g_fds[fd].rights & NOBLE_CAP_RIGHT_WRITE) == 0u) {
-        return -2;
-    }
-    /* Zero-copy linear-ownership ring IPC handoff: caller SIP -> provider SIP */
-    uint16_t caller_arena = sip_default_arena_id(g_fds[fd].caller_sip);
-    if (noble_ring_produce(caller_arena, (uint32_t)len) < 0) {
-        return -9;
-    }
-    uint16_t rx_arena = 0u;
-    uint32_t rx_len   = 0u;
-    if (noble_ring_consume(&rx_arena, &rx_len) < 0) {
-        return -9;
-    }
-    (void)rx_arena;
-    (void)rx_len;
 
     switch (g_fds[fd].scheme) {
         case NOBLE_SCHEME_TTY:
@@ -2390,7 +2391,9 @@ void noble_os_init(const noble_os_boot_info_t *info) {
     ow_u64(&w, (uint64_t)g_boot_info.verified_kernels_count);
     ow_puts(&w, ",\"verified_exec_bytes\":");
     ow_u64(&w, g_boot_info.verified_exec_bytes);
-    ow_puts(&w, ",\"noble_os_pcc_engines\":[\"os_cap_arena\",\"os_linear_ring\",\"os_cafs_engine\",\"os_sip_exec\",\"os_mesh_proto\",\"os_net_frame\",\"os_kv_engine\",\"os_virtio_blk_ring\",\"os_shell_parse\"]");
+    ow_puts(&w, ",\"noble_os_pcc_engines\":[\"os_cap_arena\",\"os_linear_ring\",\"os_cafs_engine\","
+                "\"os_sip_exec\",\"os_mesh_proto\",\"os_net_frame\",\"os_kv_engine\","
+                "\"os_virtio_blk_ring\",\"os_shell_parse\"]");
     ow_puts(&w, ",\"arena_disjoint_ok\":");
     ow_u64(&w, (uint64_t)g_arena_disjoint_ok);
     ow_puts(&w, ",\"shell_tcp_port\":");
@@ -2671,4 +2674,3 @@ int64_t noble_os_pvh_build_tcp_ipv4_hdr(
 }
 #endif
 "##;
-

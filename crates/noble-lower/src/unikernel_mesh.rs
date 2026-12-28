@@ -1364,6 +1364,18 @@ static int32_t mesh_map_scheme_err(int64_t rc) {
 
 /* Executes one validated, capability-checked request locally through the scheme bus.
  * Writes op-specific reply body into `body` (cap bytes) and returns the status code. */
+static int64_t mesh_scheme_rw_url(const char *url, uint32_t right, uint8_t *buf, size_t len) {
+    int fd = noble_scheme_open(8u, url, right);
+    if (fd < 0) {
+        return -999;
+    }
+    int64_t n = (right == NOBLE_CAP_RIGHT_READ)
+        ? noble_scheme_read(fd, buf, len)
+        : noble_scheme_write(fd, buf, len);
+    (void)noble_scheme_close(fd);
+    return n;
+}
+
 static int32_t mesh_server_execute(
     uint8_t op,
     uint32_t wire_caps,
@@ -1392,14 +1404,9 @@ static int32_t mesh_server_execute(
             if (!mesh_make_url(url, 124u, "kv:", pl, plen)) {
                 return NOBLE_ERR_MESH_BAD_ARGS;
             }
-            int fd = noble_scheme_open(8u, url, NOBLE_CAP_RIGHT_READ);
-            if (fd < 0) {
-                return NOBLE_ERR_MESH_REMOTE_IO;
-            }
-            int64_t n = noble_scheme_read(fd, body, cap);
-            (void)noble_scheme_close(fd);
+            int64_t n = mesh_scheme_rw_url(url, NOBLE_CAP_RIGHT_READ, body, cap);
             if (n < 0) {
-                return mesh_map_scheme_err(n);
+                return (n == -999) ? NOBLE_ERR_MESH_REMOTE_IO : mesh_map_scheme_err(n);
             }
             *out_body_len = (size_t)n;
             return NOBLE_EXEC_OK;
@@ -1415,14 +1422,10 @@ static int32_t mesh_server_execute(
             if (!mesh_make_url(url, 124u, "kv:", pl + 2u, klen)) {
                 return NOBLE_ERR_MESH_BAD_ARGS;
             }
-            int fd = noble_scheme_open(8u, url, NOBLE_CAP_RIGHT_WRITE);
-            if (fd < 0) {
-                return NOBLE_ERR_MESH_REMOTE_IO;
-            }
-            int64_t n = noble_scheme_write(fd, pl + 2u + klen, plen - 2u - klen);
-            (void)noble_scheme_close(fd);
+            int64_t n = mesh_scheme_rw_url(
+                url, NOBLE_CAP_RIGHT_WRITE, (uint8_t *)(uintptr_t)(pl + 2u + klen), plen - 2u - klen);
             if (n < 0) {
-                return mesh_map_scheme_err(n);
+                return (n == -999) ? NOBLE_ERR_MESH_REMOTE_IO : mesh_map_scheme_err(n);
             }
             if (cap >= 4u) {
                 wr_le32(body, (uint32_t)n);
@@ -1435,12 +1438,7 @@ static int32_t mesh_server_execute(
                 !mesh_make_url(url, 124u, "fs:", pl, plen)) {
                 return NOBLE_ERR_MESH_BAD_ARGS;
             }
-            int fd = noble_scheme_open(8u, url, NOBLE_CAP_RIGHT_READ);
-            if (fd < 0) {
-                return NOBLE_ERR_MESH_REMOTE_IO;
-            }
-            int64_t n = noble_scheme_read(fd, body + 32u, cap - 32u);
-            (void)noble_scheme_close(fd);
+            int64_t n = mesh_scheme_rw_url(url, NOBLE_CAP_RIGHT_READ, body + 32u, cap - 32u);
             if (n < 0) {
                 return (n == NOBLE_FS_ERR_NOT_FOUND) ? NOBLE_ERR_MESH_NOT_FOUND : NOBLE_ERR_MESH_REMOTE_IO;
             }
@@ -1468,12 +1466,8 @@ static int32_t mesh_server_execute(
             if (!mesh_make_url(url, 124u, "fs:", pl + 2u, nlen)) {
                 return NOBLE_ERR_MESH_BAD_ARGS;
             }
-            int fd = noble_scheme_open(8u, url, NOBLE_CAP_RIGHT_WRITE);
-            if (fd < 0) {
-                return NOBLE_ERR_MESH_REMOTE_IO;
-            }
-            int64_t n = noble_scheme_write(fd, pl + 2u + nlen, plen - 2u - nlen);
-            (void)noble_scheme_close(fd);
+            int64_t n = mesh_scheme_rw_url(
+                url, NOBLE_CAP_RIGHT_WRITE, (uint8_t *)(uintptr_t)(pl + 2u + nlen), plen - 2u - nlen);
             if (n < 0) {
                 return NOBLE_ERR_MESH_REMOTE_IO;
             }
@@ -2340,4 +2334,3 @@ size_t noble_mesh_shell_exec(
     return 0u;
 }
 "##;
-

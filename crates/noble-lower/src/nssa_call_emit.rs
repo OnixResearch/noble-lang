@@ -48,9 +48,9 @@ fn scalar_call_slot_not_written(slot: usize, stmt: &ScalarCallStmt) -> bool {
             scalar_call_slot_not_written(slot, then_body)
                 && scalar_call_slot_not_written(slot, else_body)
         }
-        ScalarCallStmt::ForLoop { iter_slot, body, .. } => {
-            *iter_slot != slot && scalar_call_slot_not_written(slot, body)
-        }
+        ScalarCallStmt::ForLoop {
+            iter_slot, body, ..
+        } => *iter_slot != slot && scalar_call_slot_not_written(slot, body),
         ScalarCallStmt::Pair(a, b) => {
             scalar_call_slot_not_written(slot, a) && scalar_call_slot_not_written(slot, b)
         }
@@ -113,14 +113,28 @@ fn align_up_16(v: usize) -> usize {
     (v + 15) & !15
 }
 
-fn align_up_usize(val: usize, align: usize) -> usize {
-    debug_assert!(align.is_power_of_two());
-    (val + align - 1) & !(align - 1)
+pub(crate) fn ensure_or<E>(cond: bool, err: impl FnOnce() -> E) -> Result<(), E> {
+    if cond {
+        Ok(())
+    } else {
+        Err(err())
+    }
+}
+
+fn ensure_call(
+    cond: bool,
+    code: &'static str,
+    msg: impl FnOnce() -> String,
+) -> Result<(), CallError> {
+    ensure_or(cond, || CallError::new(code, msg()))
 }
 
 fn slot_disp32_i32(slot: usize) -> Result<i32, CallError> {
     let off = slot.checked_mul(8).ok_or_else(|| {
-        CallError::new("E_CALL_EMIT", format!("slot offset overflow for slot {slot}"))
+        CallError::new(
+            "E_CALL_EMIT",
+            format!("slot offset overflow for slot {slot}"),
+        )
     })?;
     i32::try_from(off)
         .map_err(|_| CallError::new("E_CALL_EMIT", format!("slot offset {off} exceeds i32")))
@@ -147,25 +161,34 @@ struct PendingCallSite {
     target_offset: usize,
 }
 
-fn emit_load_slot(asm: &mut CallAsmProgram, dst: Gpr, slot: usize) -> Result<(), CallError> {
-    let disp = slot_disp32_i32(slot)?;
-    asm.push(StoreWorldTypedInst::Base(RegAllocInst::LoadMemDisp {
-        width: MemWidth::U64,
-        dst,
-        base: Gpr::Rsp,
-        disp: DispKind::Disp32(disp),
-    }));
-    Ok(())
+#[derive(Clone, Copy)]
+enum SlotAccess {
+    Load,
+    Store,
 }
 
-fn emit_store_slot(asm: &mut CallAsmProgram, src: Gpr, slot: usize) -> Result<(), CallError> {
-    let disp = slot_disp32_i32(slot)?;
-    asm.push(StoreWorldTypedInst::Base(RegAllocInst::StoreMemDisp {
-        width: MemWidth::U64,
-        base: Gpr::Rsp,
-        disp: DispKind::Disp32(disp),
-        src,
-    }));
+fn emit_slot_mem(
+    asm: &mut CallAsmProgram,
+    reg: Gpr,
+    slot: usize,
+    access: SlotAccess,
+) -> Result<(), CallError> {
+    let disp = DispKind::Disp32(slot_disp32_i32(slot)?);
+    let inst = match access {
+        SlotAccess::Store => RegAllocInst::StoreMemDisp {
+            width: MemWidth::U64,
+            base: Gpr::Rsp,
+            disp,
+            src: reg,
+        },
+        SlotAccess::Load => RegAllocInst::LoadMemDisp {
+            width: MemWidth::U64,
+            dst: reg,
+            base: Gpr::Rsp,
+            disp,
+        },
+    };
+    asm.push(StoreWorldTypedInst::Base(inst));
     Ok(())
 }
 
@@ -237,53 +260,50 @@ fn emit_stmt(
                 dst: Gpr::Rax,
                 imm: *imm,
             }));
-            emit_store_slot(asm, Gpr::Rax, *dst)?;
+            emit_slot_mem(asm, Gpr::Rax, *dst, SlotAccess::Store)?;
         }
         ScalarCallStmt::Copy { dst, src } => {
-            emit_load_slot(asm, Gpr::Rax, *src)?;
-            emit_store_slot(asm, Gpr::Rax, *dst)?;
+            emit_slot_mem(asm, Gpr::Rax, *src, SlotAccess::Load)?;
+            emit_slot_mem(asm, Gpr::Rax, *dst, SlotAccess::Store)?;
         }
         ScalarCallStmt::BinOp { op, dst, lhs, rhs } => {
-            emit_load_slot(asm, Gpr::Rax, *lhs)?;
-            emit_load_slot(asm, Gpr::Rcx, *rhs)?;
+            emit_slot_mem(asm, Gpr::Rax, *lhs, SlotAccess::Load)?;
+            emit_slot_mem(asm, Gpr::Rcx, *rhs, SlotAccess::Load)?;
             match op {
-                ScalarBinOp::Add => asm.push(StoreWorldTypedInst::Base(RegAllocInst::AluRR {
-                    op: AluOp::Add,
-                    dst: Gpr::Rax,
-                    src: Gpr::Rcx,
-                })),
-                ScalarBinOp::Sub => asm.push(StoreWorldTypedInst::Base(RegAllocInst::AluRR {
-                    op: AluOp::Sub,
-                    dst: Gpr::Rax,
-                    src: Gpr::Rcx,
-                })),
+                ScalarBinOp::Add
+                | ScalarBinOp::Sub
+                | ScalarBinOp::Band
+                | ScalarBinOp::Bor
+                | ScalarBinOp::Bxor => {
+                    let alu = match op {
+                        ScalarBinOp::Add => AluOp::Add,
+                        ScalarBinOp::Sub => AluOp::Sub,
+                        ScalarBinOp::Band => AluOp::Band,
+                        ScalarBinOp::Bor => AluOp::Bor,
+                        ScalarBinOp::Bxor => AluOp::Bxor,
+                        _ => unreachable!(),
+                    };
+                    asm.push(StoreWorldTypedInst::Base(RegAllocInst::AluRR {
+                        op: alu,
+                        dst: Gpr::Rax,
+                        src: Gpr::Rcx,
+                    }));
+                }
                 ScalarBinOp::Mul => asm.push(StoreWorldTypedInst::Base(RegAllocInst::ImulRR {
                     dst: Gpr::Rax,
                     src: Gpr::Rcx,
                 })),
-                ScalarBinOp::Band => asm.push(StoreWorldTypedInst::Base(RegAllocInst::AluRR {
-                    op: AluOp::Band,
-                    dst: Gpr::Rax,
-                    src: Gpr::Rcx,
-                })),
-                ScalarBinOp::Bor => asm.push(StoreWorldTypedInst::Base(RegAllocInst::AluRR {
-                    op: AluOp::Bor,
-                    dst: Gpr::Rax,
-                    src: Gpr::Rcx,
-                })),
-                ScalarBinOp::Bxor => asm.push(StoreWorldTypedInst::Base(RegAllocInst::AluRR {
-                    op: AluOp::Bxor,
-                    dst: Gpr::Rax,
-                    src: Gpr::Rcx,
-                })),
-                ScalarBinOp::Shl => asm.push(StoreWorldTypedInst::Base(RegAllocInst::ShiftCl {
-                    op: ShiftOp::Shl,
-                    dst: Gpr::Rax,
-                })),
-                ScalarBinOp::Shr => asm.push(StoreWorldTypedInst::Base(RegAllocInst::ShiftCl {
-                    op: ShiftOp::Shr,
-                    dst: Gpr::Rax,
-                })),
+                ScalarBinOp::Shl | ScalarBinOp::Shr => {
+                    let shift = if matches!(op, ScalarBinOp::Shl) {
+                        ShiftOp::Shl
+                    } else {
+                        ShiftOp::Shr
+                    };
+                    asm.push(StoreWorldTypedInst::Base(RegAllocInst::ShiftCl {
+                        op: shift,
+                        dst: Gpr::Rax,
+                    }));
+                }
                 ScalarBinOp::Eq => emit_cmp_setcc(asm, CondCode::Eq),
                 ScalarBinOp::Ne => emit_cmp_setcc(asm, CondCode::Ne),
                 ScalarBinOp::Ult => emit_cmp_setcc(asm, CondCode::Ult),
@@ -291,7 +311,7 @@ fn emit_stmt(
                 ScalarBinOp::Slt => emit_cmp_setcc(asm, CondCode::Slt),
                 ScalarBinOp::Sle => emit_cmp_setcc(asm, CondCode::Sle),
             }
-            emit_store_slot(asm, Gpr::Rax, *dst)?;
+            emit_slot_mem(asm, Gpr::Rax, *dst, SlotAccess::Store)?;
         }
         ScalarCallStmt::Load {
             width,
@@ -299,36 +319,33 @@ fn emit_stmt(
             base,
             idx,
         } => {
-            emit_load_slot(asm, Gpr::Rdi, *base)?;
-            emit_load_slot(asm, Gpr::Rcx, *idx)?;
-            match width {
-                LoadWidth::U8 => asm.push(StoreWorldTypedInst::LoadMemIdxSubRexW {
-                    width: RexWSubWidth::U8,
-                    dst: Gpr::Rax,
-                    base: Gpr::Rdi,
-                    idx: Gpr::Rcx,
-                }),
-                LoadWidth::U16 => asm.push(StoreWorldTypedInst::LoadMemIdxSubRexW {
-                    width: RexWSubWidth::U16,
-                    dst: Gpr::Rax,
-                    base: Gpr::Rdi,
-                    idx: Gpr::Rcx,
-                }),
-                LoadWidth::U32 => asm.push(StoreWorldTypedInst::Base(
-                    RegAllocInst::LoadMemIdxSubCompact {
-                        width: SubWidth::U32,
-                        dst: Gpr::Rax,
-                        base: Gpr::Rdi,
-                        idx: Gpr::Rcx,
+            emit_slot_mem(asm, Gpr::Rdi, *base, SlotAccess::Load)?;
+            emit_slot_mem(asm, Gpr::Rcx, *idx, SlotAccess::Load)?;
+            let inst = match width {
+                LoadWidth::U8 | LoadWidth::U16 => StoreWorldTypedInst::LoadMemIdxSubRexW {
+                    width: if matches!(width, LoadWidth::U8) {
+                        RexWSubWidth::U8
+                    } else {
+                        RexWSubWidth::U16
                     },
-                )),
-                LoadWidth::U64 => asm.push(StoreWorldTypedInst::Base(RegAllocInst::LoadMemIdx {
                     dst: Gpr::Rax,
                     base: Gpr::Rdi,
                     idx: Gpr::Rcx,
-                })),
-            }
-            emit_store_slot(asm, Gpr::Rax, *dst)?;
+                },
+                LoadWidth::U32 => StoreWorldTypedInst::Base(RegAllocInst::LoadMemIdxSubCompact {
+                    width: SubWidth::U32,
+                    dst: Gpr::Rax,
+                    base: Gpr::Rdi,
+                    idx: Gpr::Rcx,
+                }),
+                LoadWidth::U64 => StoreWorldTypedInst::Base(RegAllocInst::LoadMemIdx {
+                    dst: Gpr::Rax,
+                    base: Gpr::Rdi,
+                    idx: Gpr::Rcx,
+                }),
+            };
+            asm.push(inst);
+            emit_slot_mem(asm, Gpr::Rax, *dst, SlotAccess::Store)?;
         }
         ScalarCallStmt::Call {
             dst,
@@ -346,31 +363,29 @@ fn emit_stmt(
                 .contract_blake3
                 .as_deref()
                 .unwrap_or(&entry.raw_text_blake3);
-            if expected_hash != callee_hash {
-                return Err(CallError::new(
-                    "E_CALL_CALLEE_HASH_MISMATCH",
-                    format!(
-                        "call site hash `{callee_hash}` != link entry hash `{expected_hash}`"
-                    ),
-                ));
-            }
-            if args.len() != entry.arity || args.len() > 4 {
-                return Err(CallError::new(
-                    "E_CALL_ARITY_MISMATCH",
+            ensure_call(
+                expected_hash == callee_hash,
+                "E_CALL_CALLEE_HASH_MISMATCH",
+                || format!("call site hash `{callee_hash}` != link entry hash `{expected_hash}`"),
+            )?;
+            ensure_call(
+                args.len() == entry.arity && args.len() <= 4,
+                "E_CALL_ARITY_MISMATCH",
+                || {
                     format!(
                         "call to `{}` passes {} args, contract expects {}",
                         entry.name,
                         args.len(),
                         entry.arity
-                    ),
-                ));
-            }
+                    )
+                },
+            )?;
             let arg_regs = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx];
             for (&arg_slot, &reg) in args.iter().zip(arg_regs.iter()) {
-                emit_load_slot(asm, reg, arg_slot)?;
+                emit_slot_mem(asm, reg, arg_slot, SlotAccess::Load)?;
             }
             let site_id = asm.call_site();
-            emit_store_slot(asm, Gpr::Rax, *dst)?;
+            emit_slot_mem(asm, Gpr::Rax, *dst, SlotAccess::Store)?;
             pending_calls.push(PendingCallSite {
                 site_id,
                 callee_idx: *callee_idx,
@@ -385,7 +400,7 @@ fn emit_stmt(
         } => {
             let else_lbl = asm.new_label();
             let end_lbl = asm.new_label();
-            emit_load_slot(asm, Gpr::Rax, *cond)?;
+            emit_slot_mem(asm, Gpr::Rax, *cond, SlotAccess::Load)?;
             asm.push(StoreWorldTypedInst::Base(RegAllocInst::TestSelf(Gpr::Rax)));
             asm.jcc(CondCode::Eq, else_lbl);
             emit_stmt(then_body, callees, asm, pending_calls)?;
@@ -415,19 +430,19 @@ fn emit_stmt(
             asm.push(StoreWorldTypedInst::Base(RegAllocInst::XorSelf32 {
                 dst: Gpr::Rax,
             }));
-            emit_store_slot(asm, Gpr::Rax, *iter_slot)?;
+            emit_slot_mem(asm, Gpr::Rax, *iter_slot, SlotAccess::Store)?;
             asm.bind_label(loop_start);
-            emit_load_slot(asm, Gpr::Rax, *iter_slot)?;
-            emit_load_slot(asm, Gpr::Rcx, *count_slot)?;
+            emit_slot_mem(asm, Gpr::Rax, *iter_slot, SlotAccess::Load)?;
+            emit_slot_mem(asm, Gpr::Rcx, *count_slot, SlotAccess::Load)?;
             asm.push(StoreWorldTypedInst::Base(RegAllocInst::CmpRR {
                 lhs: Gpr::Rax,
                 rhs: Gpr::Rcx,
             }));
             asm.jcc(CondCode::Uge, loop_exit);
             emit_stmt(body, callees, asm, pending_calls)?;
-            emit_load_slot(asm, Gpr::Rax, *iter_slot)?;
+            emit_slot_mem(asm, Gpr::Rax, *iter_slot, SlotAccess::Load)?;
             asm.push(StoreWorldTypedInst::Base(RegAllocInst::IncReg(Gpr::Rax)));
-            emit_store_slot(asm, Gpr::Rax, *iter_slot)?;
+            emit_slot_mem(asm, Gpr::Rax, *iter_slot, SlotAccess::Store)?;
             asm.jmp(loop_start);
             asm.bind_label(loop_exit);
         }
@@ -452,26 +467,27 @@ pub fn compute_static_stack_bound(prog: &ScalarCallProg, callees: &[LinkedCallee
 
 fn verify_resolved_callee_integrity(c: &ResolvedCallee) -> Result<(), CallError> {
     let actual_raw = blake3::hash(&c.text_bytes).to_hex().to_string();
-    if actual_raw != c.raw_text_blake3 {
-        return Err(CallError::new(
-            "E_CALL_CALLEE_HASH_MISMATCH",
+    ensure_call(
+        actual_raw == c.raw_text_blake3,
+        "E_CALL_CALLEE_HASH_MISMATCH",
+        || {
             format!(
                 "callee `{}` raw BLAKE3 mismatch: expected {}, got {}",
                 c.canonical_name, c.raw_text_blake3, actual_raw
-            ),
-        ));
-    }
+            )
+        },
+    )?;
     let actual_dom = hash_pcc_text_bytes(&c.text_bytes);
-    if actual_dom != c.text_blake3 {
-        return Err(CallError::new(
-            "E_CALL_CALLEE_HASH_MISMATCH",
+    ensure_call(
+        actual_dom == c.text_blake3,
+        "E_CALL_CALLEE_HASH_MISMATCH",
+        || {
             format!(
                 "callee `{}` domain BLAKE3 mismatch: expected {}, got {}",
                 c.canonical_name, c.text_blake3, actual_dom
-            ),
-        ));
-    }
-    Ok(())
+            )
+        },
+    )
 }
 
 /// Compile and link a parsed `ParsedScalarCallFn` into:
@@ -482,33 +498,27 @@ pub fn compile_and_link_scalar_call(
     parsed: &ParsedScalarCallFn,
 ) -> Result<CompiledLinkedArtifact, CallError> {
     let prog = &parsed.prog;
-    if prog.num_slots < 4 {
-        return Err(CallError::new(
-            "E_CALL_EMIT",
-            format!("num_slots ({}) must be >= 4", prog.num_slots),
-        ));
-    }
-    if !prog.frame_bytes.is_multiple_of(16)
-        || prog.frame_bytes < prog.num_slots * 8
-        || prog.frame_bytes >= (1usize << 31)
-    {
-        return Err(CallError::new(
-            "E_CALL_EMIT",
+    ensure_call(prog.num_slots >= 4, "E_CALL_EMIT", || {
+        format!("num_slots ({}) must be >= 4", prog.num_slots)
+    })?;
+    ensure_call(
+        prog.frame_bytes.is_multiple_of(16)
+            && prog.frame_bytes >= prog.num_slots * 8
+            && prog.frame_bytes < (1usize << 31),
+        "E_CALL_EMIT",
+        || {
             format!(
                 "invalid frame_bytes {} for {} slots",
                 prog.frame_bytes, prog.num_slots
-            ),
-        ));
-    }
-    if prog.ret_slot >= prog.num_slots {
-        return Err(CallError::new(
-            "E_CALL_EMIT",
-            format!(
-                "ret_slot {} out of bounds for {} slots",
-                prog.ret_slot, prog.num_slots
-            ),
-        ));
-    }
+            )
+        },
+    )?;
+    ensure_call(prog.ret_slot < prog.num_slots, "E_CALL_EMIT", || {
+        format!(
+            "ret_slot {} out of bounds for {} slots",
+            prog.ret_slot, prog.num_slots
+        )
+    })?;
 
     // Pass 1: Assign strictly ascending 16-byte-aligned target offsets after caller.
     let caller_len = PROLOGUE_LEN + stmt_encoded_len(&prog.body) + EPILOGUE_LEN;
@@ -542,15 +552,17 @@ pub fn compile_and_link_scalar_call(
         dst: Gpr::Rsp,
         imm32: frame_i32,
     }));
-    emit_store_slot(&mut asm, Gpr::Rdi, 0)?;
-    emit_store_slot(&mut asm, Gpr::Rsi, 1)?;
-    emit_store_slot(&mut asm, Gpr::Rdx, 2)?;
-    emit_store_slot(&mut asm, Gpr::Rcx, 3)?;
+    for (slot, reg) in [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx]
+        .into_iter()
+        .enumerate()
+    {
+        emit_slot_mem(&mut asm, reg, slot, SlotAccess::Store)?;
+    }
 
     let mut pending_calls = Vec::new();
     emit_stmt(&prog.body, &witness_callees, &mut asm, &mut pending_calls)?;
 
-    emit_load_slot(&mut asm, Gpr::Rax, prog.ret_slot)?;
+    emit_slot_mem(&mut asm, Gpr::Rax, prog.ret_slot, SlotAccess::Load)?;
     asm.push(StoreWorldTypedInst::Base(RegAllocInst::AluRI32 {
         op: AluOp::Add,
         dst: Gpr::Rsp,
@@ -652,29 +664,80 @@ pub fn compile_and_link_scalar_call(
 // ============================================================================
 
 fn validate_symbol_name(name: &str) -> Result<(), CallError> {
-    if name.is_empty() || name.len() > 128 {
-        return Err(CallError::new(
-            "E_CALL_ELF_SYMBOL",
-            format!("invalid ELF symbol name length for `{name}`"),
-        ));
-    }
+    ensure_call(
+        !name.is_empty() && name.len() <= 128,
+        "E_CALL_ELF_SYMBOL",
+        || format!("invalid ELF symbol name length for `{name}`"),
+    )?;
     let bytes = name.as_bytes();
-    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
-        return Err(CallError::new(
+    ensure_call(
+        bytes[0].is_ascii_alphabetic() || bytes[0] == b'_',
+        "E_CALL_ELF_SYMBOL",
+        || format!("ELF symbol `{name}` must start with ASCII letter or `_`"),
+    )?;
+    ensure_call(
+        bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_'),
+        "E_CALL_ELF_SYMBOL",
+        || format!("ELF symbol `{name}` contains invalid characters"),
+    )
+}
+
+/// Package a contiguous linked PIC x86_64 `.text` image into a standalone `-nostdlib`
+/// ELF64 `ET_DYN` shared object (W^X segments, zero relocations, zero `DT_NEEDED`).
+pub fn package_linked_pic_elf64_so(
+    primary_fn_name: &str,
+    text_bytes: &[u8],
+    extra_symbols: &[ExportedTextSymbol],
+) -> Result<Vec<u8>, CallError> {
+    validate_symbol_name(primary_fn_name)?;
+    ensure_call(
+        !text_bytes.is_empty() && text_bytes.len() <= 262_144,
+        "E_CALL_ELF_SIZE",
+        || {
+            format!(
+                "invalid linked PIC .text size {} (expected 1..=262144)",
+                text_bytes.len()
+            )
+        },
+    )?;
+
+    let mut symbols = Vec::with_capacity(1 + extra_symbols.len());
+    symbols.push(ExportedTextSymbol {
+        name: primary_fn_name.to_string(),
+        offset_in_text: 0,
+        size: text_bytes.len(),
+    });
+    for sym in extra_symbols {
+        validate_symbol_name(&sym.name)?;
+        ensure_call(
+            sym.offset_in_text
+                .checked_add(sym.size)
+                .is_some_and(|end| end <= text_bytes.len()),
             "E_CALL_ELF_SYMBOL",
-            format!("ELF symbol `{name}` must start with ASCII letter or `_`"),
-        ));
+            || {
+                format!(
+                    "symbol `{}` [{}, +{}) exceeds .text length {}",
+                    sym.name,
+                    sym.offset_in_text,
+                    sym.size,
+                    text_bytes.len()
+                )
+            },
+        )?;
+        if !symbols.iter().any(|s| s.name == sym.name) {
+            symbols.push(sym.clone());
+        }
     }
-    if !bytes
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        return Err(CallError::new(
-            "E_CALL_ELF_SYMBOL",
-            format!("ELF symbol `{name}` contains invalid characters"),
-        ));
-    }
-    Ok(())
+
+    build_pic_elf64_so_bytes(&symbols, text_bytes)
+        .map_err(|msg| CallError::new("E_CALL_ELF_LAYOUT", msg))
+}
+
+fn align_up_usize(val: usize, align: usize) -> usize {
+    debug_assert!(align.is_power_of_two());
+    (val + align - 1) & !(align - 1)
 }
 
 struct ElfPhdrSpec {
@@ -687,7 +750,7 @@ struct ElfPhdrSpec {
     p_align: u64,
 }
 
-fn push_phdr(buf: &mut Vec<u8>, spec: ElfPhdrSpec) {
+fn push_phdr(buf: &mut Vec<u8>, spec: &ElfPhdrSpec) {
     buf.extend_from_slice(&spec.p_type.to_le_bytes());
     buf.extend_from_slice(&spec.p_flags.to_le_bytes());
     buf.extend_from_slice(&spec.p_offset.to_le_bytes());
@@ -711,7 +774,7 @@ struct ElfShdrSpec {
     sh_entsize: u64,
 }
 
-fn push_shdr(buf: &mut Vec<u8>, spec: ElfShdrSpec) {
+fn push_shdr(buf: &mut Vec<u8>, spec: &ElfShdrSpec) {
     buf.extend_from_slice(&spec.sh_name.to_le_bytes());
     buf.extend_from_slice(&spec.sh_type.to_le_bytes());
     buf.extend_from_slice(&spec.sh_flags.to_le_bytes());
@@ -724,55 +787,14 @@ fn push_shdr(buf: &mut Vec<u8>, spec: ElfShdrSpec) {
     buf.extend_from_slice(&spec.sh_entsize.to_le_bytes());
 }
 
-/// Package a contiguous linked PIC x86_64 `.text` image into a standalone `-nostdlib`
-/// ELF64 `ET_DYN` shared object (W^X segments, zero relocations, zero `DT_NEEDED`).
-pub fn package_linked_pic_elf64_so(
-    primary_fn_name: &str,
+/// Shared `-nostdlib` ELF64 `ET_DYN` serializer for standalone and linked PIC `.text` images.
+pub(crate) fn build_pic_elf64_so_bytes(
+    symbols: &[ExportedTextSymbol],
     text_bytes: &[u8],
-    extra_symbols: &[ExportedTextSymbol],
-) -> Result<Vec<u8>, CallError> {
-    validate_symbol_name(primary_fn_name)?;
-    if text_bytes.is_empty() || text_bytes.len() > 262_144 {
-        return Err(CallError::new(
-            "E_CALL_ELF_SIZE",
-            format!(
-                "invalid linked PIC .text size {} (expected 1..=262144)",
-                text_bytes.len()
-            ),
-        ));
-    }
-
-    let mut symbols = Vec::with_capacity(1 + extra_symbols.len());
-    symbols.push(ExportedTextSymbol {
-        name: primary_fn_name.to_string(),
-        offset_in_text: 0,
-        size: text_bytes.len(),
-    });
-    for sym in extra_symbols {
-        validate_symbol_name(&sym.name)?;
-        if sym
-            .offset_in_text
-            .checked_add(sym.size)
-            .is_none_or(|end| end > text_bytes.len())
-        {
-            return Err(CallError::new(
-                "E_CALL_ELF_SYMBOL",
-                format!(
-                    "symbol `{}` [{}, +{}) exceeds .text length {}",
-                    sym.name,
-                    sym.offset_in_text,
-                    sym.size,
-                    text_bytes.len()
-                ),
-            ));
-        }
-        if !symbols.iter().any(|s| s.name == sym.name) {
-            symbols.push(sym.clone());
-        }
-    }
-
+) -> Result<Vec<u8>, &'static str> {
     const ELF64_EHDR_SIZE: usize = 64;
     const ELF64_PHDR_SIZE: usize = 56;
+    const ELF64_SHDR_SIZE: usize = 64;
     const PT_LOAD: u32 = 1;
     const PT_DYNAMIC: u32 = 2;
     const PT_GNU_STACK: u32 = 0x6474_e551;
@@ -796,27 +818,24 @@ pub fn package_linked_pic_elf64_so(
     const DT_SYMENT: i64 = 11;
 
     let mut shstrtab = vec![0u8];
-    let sh_dynsym_name = shstrtab.len() as u32;
-    shstrtab.extend_from_slice(b".dynsym\0");
-    let sh_dynstr_name = shstrtab.len() as u32;
-    shstrtab.extend_from_slice(b".dynstr\0");
-    let sh_text_name = shstrtab.len() as u32;
-    shstrtab.extend_from_slice(b".text\0");
-    let sh_dynamic_name = shstrtab.len() as u32;
-    shstrtab.extend_from_slice(b".dynamic\0");
-    let sh_symtab_name = shstrtab.len() as u32;
-    shstrtab.extend_from_slice(b".symtab\0");
-    let sh_strtab_name = shstrtab.len() as u32;
-    shstrtab.extend_from_slice(b".strtab\0");
-    let sh_shstrtab_name = shstrtab.len() as u32;
-    shstrtab.extend_from_slice(b".shstrtab\0");
-    let sh_hash_name = shstrtab.len() as u32;
-    shstrtab.extend_from_slice(b".hash\0");
+    let mut push_shname = |s: &[u8]| -> u32 {
+        let off = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(s);
+        off
+    };
+    let sh_dynsym_name = push_shname(b".dynsym\0");
+    let sh_dynstr_name = push_shname(b".dynstr\0");
+    let sh_text_name = push_shname(b".text\0");
+    let sh_dynamic_name = push_shname(b".dynamic\0");
+    let sh_symtab_name = push_shname(b".symtab\0");
+    let sh_strtab_name = push_shname(b".strtab\0");
+    let sh_shstrtab_name = push_shname(b".shstrtab\0");
+    let sh_hash_name = push_shname(b".hash\0");
 
     let text_vaddr: u64 = 0x1000;
     let mut dynstr = vec![0u8];
     let mut sym_entries = vec![0u8; 24]; // STN_UNDEF
-    for sym in &symbols {
+    for sym in symbols {
         let name_off = dynstr.len() as u32;
         dynstr.extend_from_slice(sym.name.as_bytes());
         dynstr.push(0);
@@ -842,9 +861,8 @@ pub fn package_linked_pic_elf64_so(
     // SysV DT_HASH table (nbucket=1, nchain=sym_count) matching `.dynsym`
     let hash_off = align_up_usize(elf.len(), 4);
     elf.resize(hash_off, 0);
-    let nchain = u32::try_from(sym_entries.len() / 24).map_err(|_| {
-        CallError::new("E_CALL_ELF_LAYOUT", "dynamic symbol count overflows u32")
-    })?;
+    let nchain =
+        u32::try_from(sym_entries.len() / 24).map_err(|_| "dynamic symbol count overflows u32")?;
     let nbucket: u32 = 1;
     let mut hash_bytes = Vec::with_capacity(8 + ((nbucket + nchain) as usize) * 4);
     hash_bytes.extend_from_slice(&nbucket.to_le_bytes());
@@ -860,10 +878,7 @@ pub fn package_linked_pic_elf64_so(
 
     let text_off: usize = 0x1000;
     if elf.len() > text_off {
-        return Err(CallError::new(
-            "E_CALL_ELF_LAYOUT",
-            "read-only ELF metadata exceeded 0x1000 page boundary",
-        ));
+        return Err("read-only ELF metadata exceeded 0x1000 page boundary");
     }
     elf.resize(text_off, 0);
     elf.extend_from_slice(text_bytes);
@@ -899,10 +914,7 @@ pub fn package_linked_pic_elf64_so(
     let shoff = align_up_usize(elf.len(), 8);
     elf.resize(shoff, 0);
 
-    let shnum: u16 = 9;
-    let shstrndx: u16 = 7;
-    push_shdr(
-        &mut elf,
+    let shdrs = [
         ElfShdrSpec {
             sh_name: 0,
             sh_type: 0,
@@ -915,9 +927,6 @@ pub fn package_linked_pic_elf64_so(
             sh_addralign: 0,
             sh_entsize: 0,
         },
-    );
-    push_shdr(
-        &mut elf,
         ElfShdrSpec {
             sh_name: sh_dynsym_name,
             sh_type: SHT_DYNSYM,
@@ -930,9 +939,6 @@ pub fn package_linked_pic_elf64_so(
             sh_addralign: 8,
             sh_entsize: 24,
         },
-    );
-    push_shdr(
-        &mut elf,
         ElfShdrSpec {
             sh_name: sh_dynstr_name,
             sh_type: SHT_STRTAB,
@@ -945,9 +951,6 @@ pub fn package_linked_pic_elf64_so(
             sh_addralign: 1,
             sh_entsize: 0,
         },
-    );
-    push_shdr(
-        &mut elf,
         ElfShdrSpec {
             sh_name: sh_text_name,
             sh_type: SHT_PROGBITS,
@@ -960,9 +963,6 @@ pub fn package_linked_pic_elf64_so(
             sh_addralign: 16,
             sh_entsize: 0,
         },
-    );
-    push_shdr(
-        &mut elf,
         ElfShdrSpec {
             sh_name: sh_dynamic_name,
             sh_type: SHT_DYNAMIC,
@@ -975,9 +975,6 @@ pub fn package_linked_pic_elf64_so(
             sh_addralign: 8,
             sh_entsize: 16,
         },
-    );
-    push_shdr(
-        &mut elf,
         ElfShdrSpec {
             sh_name: sh_symtab_name,
             sh_type: SHT_SYMTAB,
@@ -990,9 +987,6 @@ pub fn package_linked_pic_elf64_so(
             sh_addralign: 8,
             sh_entsize: 24,
         },
-    );
-    push_shdr(
-        &mut elf,
         ElfShdrSpec {
             sh_name: sh_strtab_name,
             sh_type: SHT_STRTAB,
@@ -1005,9 +999,6 @@ pub fn package_linked_pic_elf64_so(
             sh_addralign: 1,
             sh_entsize: 0,
         },
-    );
-    push_shdr(
-        &mut elf,
         ElfShdrSpec {
             sh_name: sh_shstrtab_name,
             sh_type: SHT_STRTAB,
@@ -1020,9 +1011,6 @@ pub fn package_linked_pic_elf64_so(
             sh_addralign: 1,
             sh_entsize: 0,
         },
-    );
-    push_shdr(
-        &mut elf,
         ElfShdrSpec {
             sh_name: sh_hash_name,
             sh_type: SHT_HASH,
@@ -1035,11 +1023,12 @@ pub fn package_linked_pic_elf64_so(
             sh_addralign: 4,
             sh_entsize: 4,
         },
-    );
+    ];
+    for shdr in &shdrs {
+        push_shdr(&mut elf, shdr);
+    }
 
-    let mut ph_buf = Vec::with_capacity((phnum as usize) * ELF64_PHDR_SIZE);
-    push_phdr(
-        &mut ph_buf,
+    let phdrs = [
         ElfPhdrSpec {
             p_type: PT_LOAD,
             p_flags: PF_R,
@@ -1049,9 +1038,6 @@ pub fn package_linked_pic_elf64_so(
             p_memsz: ro_filesz,
             p_align: 0x1000,
         },
-    );
-    push_phdr(
-        &mut ph_buf,
         ElfPhdrSpec {
             p_type: PT_LOAD,
             p_flags: PF_R | PF_X,
@@ -1061,9 +1047,6 @@ pub fn package_linked_pic_elf64_so(
             p_memsz: text_bytes.len() as u64,
             p_align: 0x1000,
         },
-    );
-    push_phdr(
-        &mut ph_buf,
         ElfPhdrSpec {
             p_type: PT_LOAD,
             p_flags: PF_R | PF_W,
@@ -1073,9 +1056,6 @@ pub fn package_linked_pic_elf64_so(
             p_memsz: rw_filesz,
             p_align: 0x1000,
         },
-    );
-    push_phdr(
-        &mut ph_buf,
         ElfPhdrSpec {
             p_type: PT_DYNAMIC,
             p_flags: PF_R | PF_W,
@@ -1085,9 +1065,6 @@ pub fn package_linked_pic_elf64_so(
             p_memsz: rw_filesz,
             p_align: 8,
         },
-    );
-    push_phdr(
-        &mut ph_buf,
         ElfPhdrSpec {
             p_type: PT_GNU_STACK,
             p_flags: PF_R | PF_W,
@@ -1097,22 +1074,28 @@ pub fn package_linked_pic_elf64_so(
             p_memsz: 0,
             p_align: 0x10,
         },
-    );
+    ];
+    let mut ph_buf = Vec::with_capacity((phnum as usize) * ELF64_PHDR_SIZE);
+    for phdr in &phdrs {
+        push_phdr(&mut ph_buf, phdr);
+    }
     elf[ELF64_EHDR_SIZE..ELF64_EHDR_SIZE + ph_buf.len()].copy_from_slice(&ph_buf);
 
+    let shnum = shdrs.len() as u16;
+    let shstrndx: u16 = 7;
     elf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
-    elf[4] = 2;
-    elf[5] = 1;
-    elf[6] = 1;
+    elf[4] = 2; // ELFCLASS64
+    elf[5] = 1; // ELFDATA2LSB
+    elf[6] = 1; // EV_CURRENT
     elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
     elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
-    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
     elf[32..40].copy_from_slice(&phoff.to_le_bytes());
     elf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
     elf[52..54].copy_from_slice(&(ELF64_EHDR_SIZE as u16).to_le_bytes());
     elf[54..56].copy_from_slice(&(ELF64_PHDR_SIZE as u16).to_le_bytes());
     elf[56..58].copy_from_slice(&phnum.to_le_bytes());
-    elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+    elf[58..60].copy_from_slice(&(ELF64_SHDR_SIZE as u16).to_le_bytes());
     elf[60..62].copy_from_slice(&shnum.to_le_bytes());
     elf[62..64].copy_from_slice(&shstrndx.to_le_bytes());
 
@@ -1123,4 +1106,3 @@ pub fn package_linked_pic_elf64_so(
 pub fn linked_text_hex_diagnostic(art: &CompiledLinkedArtifact) -> String {
     bytes_to_hex(&art.linked_text_bytes)
 }
-

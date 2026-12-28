@@ -1314,10 +1314,7 @@ fn pilot_structural_invariants_zero_raw_constructor_and_zero_raw_byte_pushes() {
     let codegen_start = prod
         .find("Low-Level Typed x86-64 Instruction Emitters")
         .expect("codegen section header");
-    let hash_start = prod
-        .find("fn push_checked_u32_regalloc")
-        .expect("ast hash section start");
-    let codegen_section = &prod[codegen_start..hash_start];
+    let codegen_section = &prod[codegen_start..];
 
     for forbidden in [
         "out.push(",

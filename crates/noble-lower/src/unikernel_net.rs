@@ -277,263 +277,7 @@ extern int64_t noble_os_net_frame_verified_rx(
 
 /// Freestanding, zero-libc, zero-alloc C11 implementation (`unikernel_net.c`) of
 /// `virtio-net-pci` legacy polling driver + Ethernet/ARP/IPv4/ICMP/TCP stack.
-pub const UNIKERNEL_NET_C: &str = r#"#ifndef NOBLE_UNIKERNEL_NET_H
-#define NOBLE_UNIKERNEL_NET_H
-
-#include <stdint.h>
-#include <stddef.h>
-
-#define NOBLE_TCP_MAX_CONNS 8u
-#define NOBLE_TCP_TX_MSS    1400u
-#define NOBLE_TCP_ADV_MSS   1460u
-
-/* Callback supplied by unikernel_resp.c for each TCP payload chunk.
- * Returns number of response bytes written to `tx_buf` (0..tx_cap).
- * Sets `*out_close = 1` if client sent QUIT, `*out_shutdown = 1` if SHUTDOWN.
- */
-typedef size_t (*noble_tcp_rx_cb)(
-    uint32_t conn_id,
-    const uint8_t *rx_buf,
-    size_t rx_len,
-    uint8_t *tx_buf,
-    size_t tx_cap,
-    int *out_close,
-    int *out_shutdown);
-
-typedef void (*noble_net_log_fn)(const char *msg);
-typedef void (*noble_tcp_close_cb)(uint32_t conn_id);
-typedef int (*noble_mmio_map_fn)(uint64_t phys_addr, size_t len);
-
-/* Default QEMU SLIRP user-net static config:
- * Guest IP = 10.0.2.15, Gateway = 10.0.2.2, Netmask = 255.255.255.0, Listen Port = 6379.
- */
-typedef struct {
-    uint32_t guest_ip_be;   /* e.g. htonl(0x0A00020F) = 10.0.2.15 */
-    uint32_t gateway_ip_be; /* e.g. htonl(0x0A000202) = 10.0.2.2  */
-    uint16_t listen_port;   /* e.g. 6379 */
-    noble_tcp_rx_cb on_rx;
-    noble_net_log_fn log_fn;
-} noble_net_config_t;
-
-typedef struct {
-    uint8_t  state;
-    uint8_t  peer_mac[6];
-    uint8_t  _pad;
-    uint8_t  peer_ip[4];
-    uint16_t peer_port;
-    uint16_t peer_mss;
-    uint32_t snd_nxt;
-    uint32_t snd_una;
-    uint32_t rcv_nxt;
-    uint32_t peer_win;
-#ifdef NOBLE_OS_MODE
-    uint16_t local_port;
-    uint16_t _pad_os;
-#endif
-} noble_tcp_conn_t;
-
-struct noble_net_state {
-    uint8_t            mac[6];
-    uint8_t            _pad0[2];
-    uint8_t            guest_ip[4];
-    uint8_t            gateway_ip[4];
-    noble_net_config_t cfg;
-    noble_tcp_close_cb on_close;
-    uint32_t           iss_counter;
-    uint16_t           ip_id;
-    uint16_t           _pad1;
-    uint64_t           rx_frames;
-    uint64_t           tx_frames;
-    uint64_t           rx_bad_frames;
-    uint64_t           tcp_rx_bytes;
-    uint64_t           tcp_tx_bytes;
-    noble_tcp_conn_t   conns[NOBLE_TCP_MAX_CONNS];
-};
-
-/* Initializes PCI scan + virtio-net-pci (Modern VirtIO 1.0 PCI MMIO with automatic fallback
- * to legacy I/O BAR0; vendor 0x1AF4, device 0x1041 or 0x1000).
- * Returns 0 on success (MAC written to out_mac[6]), negative error code on failure.
- */
-int noble_virtio_net_init(uint8_t out_mac[6], noble_net_log_fn log_fn);
-
-/* Returns active transport string: "virtio_pci_modern_mmio", "virtio_pci_legacy_pio", or "uninitialized". */
-const char *noble_virtio_net_transport(void);
-
-/* Optional MMIO page-table mapper callback registered by unikernel.c before noble_virtio_net_init. */
-void noble_net_register_mmio_map_cb(noble_mmio_map_fn map_fn);
-
-/* Optional nanoda-verified Noble RFC 1071 Internet Checksum kernel (X86_64CksumSem.lean, 215B PIC):
- *   %rdi = data     : readable span [data, data + n)
- *   %rsi = n        : 0 <= n < 2^30
- *   %rdx = init_sum : 0 <= init_sum < 2^32
- * Returns %rax in 0..65535 = exact RFC 1071 16-bit one's-complement checksum.
- */
-typedef uint64_t (*noble_rfc1071_cksum_fn)(const uint8_t *data, int64_t n, uint64_t init_sum);
-void noble_net_register_cksum_fn(noble_rfc1071_cksum_fn fn);
-uint64_t noble_net_get_cksum_calls(void);
-uint64_t noble_net_get_cksum_precond_rejects(void);
-
-#ifdef NOBLE_VERIFIED_TCP_ARP_TX
-/* StoreWorld `.nssa` PVH RFC 1071 checksum, ARP reply/request synthesis, and TCP SYN-ACK/PSH-ACK
- * reply header framing kernel (`kernels/nssa2/pvh_tcp_arp_tx.nssa`, <= 4 KiB single W^X RX page;
- * wired into the 10-kernel PVH unikernel builder via `run_build_unikernel_with_tcp_arp_tx` in
- * `unikernel.rs`). When `-DNOBLE_VERIFIED_TCP_ARP_TX` is set, C checksum folding, ARP
- * reply/request framing, and TCP/IPv4 TX framing are compiled out completely (zero C fallback),
- * and checksums delegate deterministically to `g_noble_tcp_arp_tx_fn`. */
-typedef int64_t (*noble_pvh_tcp_arp_tx_fn)(
-    uint8_t *pkt,
-    uint8_t *io,
-    int64_t op,
-    int64_t arg);
-void noble_net_register_tcp_arp_tx_fn(noble_pvh_tcp_arp_tx_fn fn);
-uint64_t noble_net_get_tcp_arp_tx_calls(void);
-uint64_t noble_net_get_tcp_arp_tx_rejects(void);
-#endif
-
-/* Optional nanoda-verified Noble VirtIO 1.0 split-ring RX kernels (X86_64VirtioDmaSem.lean):
- *   1. virtio_rx_consume_validate (119 B PIC, lfence acquire, zero double-fetch):
- *      %rdi = used_ring (2052 B), %rsi = owner_table (256 B), %rdx = state_out (24 B), %rcx = max_pkt_len
- *      Returns: 0 = empty, 1 = valid, -1 = id>=256, -2 = owner!=device, -3 = len>max_pkt_len
- *   2. virtio_rx_recycle_avail (84 B PIC, sfence release barrier):
- *      %rdi = avail_ring (516 B), %rsi = owner_table (256 B), %rdx = shadow_avail_idx (8 B), %rcx = desc_id
- *      Returns: 1 = recycled, -1 = id>=256, -2 = owner!=cpu
- */
-typedef int64_t (*noble_virtio_rx_consume_fn)(
-    const volatile void *used_ring,
-    uint8_t *owner_table,
-    uint64_t *state_out,
-    int64_t max_pkt_len);
-typedef int64_t (*noble_virtio_rx_recycle_fn)(
-    volatile void *avail_ring,
-    uint8_t *owner_table,
-    uint64_t *shadow_avail_idx,
-    int64_t desc_id);
-void noble_net_register_virtio_rx_kernels(
-    noble_virtio_rx_consume_fn consume_fn,
-    noble_virtio_rx_recycle_fn recycle_fn);
-uint64_t noble_net_get_virtio_consume_calls(void);
-uint64_t noble_net_get_virtio_recycle_calls(void);
-uint64_t noble_net_get_virtio_consume_rejects(void);
-uint64_t noble_net_get_virtio_recycle_rejects(void);
-
-/* Optional nanoda-verified Noble VirtIO 1.0 split-ring TX kernels (X86_64VirtioTxSem.lean):
- *   1. virtio_tx_reclaim_used (96 B PIC, lfence acquire, zero double-fetch):
- *      %rdi = used_ring (2052 B), %rsi = owner_table (256 B), %rdx = last_used_idx (8 B), %rcx = out_desc_id (8 B)
- *      Returns: 0 = empty, 1 = reclaimed, -1 = id>=256, -2 = owner!=device
- *   2. virtio_tx_submit_avail (84 B PIC, sfence release barrier):
- *      %rdi = avail_ring (516 B), %rsi = owner_table (256 B), %rdx = shadow_avail_idx (8 B), %rcx = desc_id
- *      Returns: 1 = submitted, -1 = id>=256, -2 = owner!=cpu
- */
-typedef int64_t (*noble_virtio_tx_reclaim_fn)(
-    const volatile void *used_ring,
-    uint8_t *owner_table,
-    uint64_t *last_used_idx,
-    uint64_t *out_desc_id);
-typedef int64_t (*noble_virtio_tx_submit_fn)(
-    volatile void *avail_ring,
-    uint8_t *owner_table,
-    uint64_t *shadow_avail_idx,
-    int64_t desc_id);
-void noble_net_register_virtio_tx_kernels(
-    noble_virtio_tx_reclaim_fn reclaim_fn,
-    noble_virtio_tx_submit_fn submit_fn);
-uint64_t noble_net_get_virtio_tx_reclaim_calls(void);
-uint64_t noble_net_get_virtio_tx_submit_calls(void);
-uint64_t noble_net_get_virtio_tx_reclaim_rejects(void);
-uint64_t noble_net_get_virtio_tx_submit_rejects(void);
-
-/* Polls virtio-net RX/TX rings & runs Ethernet/ARP/IPv4/ICMP/TCP server until
- * `*out_shutdown` is requested (returns 0) or fatal error.
- */
-int noble_net_serve_loop(const noble_net_config_t *cfg);
-
-/* Pure protocol-core entrypoints (also exposed for host-side unit testing without PCI/VM!): */
-typedef struct noble_net_state noble_net_state_t;
-void noble_net_state_init(noble_net_state_t *st, const uint8_t mac[6], const noble_net_config_t *cfg);
-
-/* Optional close-callback registration (e.g. wire `noble_resp_on_close` without altering `noble_net_config_t`). */
-void noble_net_set_close_cb(noble_net_state_t *st, noble_tcp_close_cb on_close);
-void noble_net_register_global_close_cb(noble_tcp_close_cb on_close);
-
-/* Processes one raw Ethernet frame (without virtio_net_hdr), emitting 0..N raw Ethernet reply
- * frames via `emit_frame(ctx, frame, len)`. Returns 1 if shutdown requested, 0 otherwise. */
-typedef void (*noble_emit_frame_fn)(void *ctx, const uint8_t *frame, size_t len);
-int noble_net_process_eth_frame(
-    noble_net_state_t *st,
-    const uint8_t *frame,
-    size_t frame_len,
-    noble_emit_frame_fn emit_frame,
-    void *emit_ctx);
-
-#ifdef NOBLE_OS_MODE
-typedef size_t (*noble_tcp_open_cb)(uint32_t conn_id, uint8_t *tx_buf, size_t tx_cap);
-typedef int (*noble_os_poll_cb)(void);
-
-void noble_net_register_shell_port(
-    uint16_t port,
-    noble_tcp_rx_cb on_rx,
-    noble_tcp_close_cb on_close,
-    noble_tcp_open_cb on_open);
-
-void noble_net_register_os_poll_cb(noble_os_poll_cb poll_cb);
-
-void noble_net_get_live_stats(
-    uint8_t out_mac[6],
-    uint64_t *rx_frames,
-    uint64_t *tx_frames,
-    uint64_t *tcp_rx_bytes,
-    uint64_t *tcp_tx_bytes);
-
-/* OS-4 lightweight UDP (IPv4 protocol 17) datagram layer for the `mesh:` scheme (port 4242).
- * Reuses the exact Ethernet/ARP/IPv4 path, PCC-verified rfc1071_cksum_u8 checksums and the
- * PCC-verified VirtIO TX split-ring submit/reclaim kernels. */
-#define NOBLE_NET_UDP_MAX_PAYLOAD 1400u
-#define NOBLE_NET_ARP_CACHE_SIZE  8u
-
-/* Datagram handler bound to one local UDP port. Returns the reply payload length written to
- * `reply_buf` (0 = no reply); replies are sent back to (src_ip, src_port) from the bound port. */
-typedef size_t (*noble_udp_rx_cb)(
-    const uint8_t src_ip[4],
-    uint16_t src_port,
-    const uint8_t *payload,
-    size_t payload_len,
-    uint8_t *reply_buf,
-    size_t reply_cap);
-
-void noble_net_register_udp_port(uint16_t port, noble_udp_rx_cb on_rx);
-int  noble_net_is_ready(void);
-void noble_net_get_guest_ip(uint8_t out_ip[4]);
-/* Returns 1 and fills out_mac if `ip` is in the learned ARP cache, else 0. */
-int  noble_net_arp_lookup(const uint8_t ip[4], uint8_t out_mac[6]);
-/* Broadcasts one ARP who-has request for `ip`. Returns 0 on submit, negative if net not ready. */
-int  noble_net_arp_request(const uint8_t ip[4]);
-/* Sends one UDP datagram to an ARP-resolved peer. Returns 0 on submit; -1 net not ready,
- * -2 peer MAC not in ARP cache, -3 payload too large. */
-int  noble_net_udp_send(
-    const uint8_t dst_ip[4],
-    uint16_t src_port,
-    uint16_t dst_port,
-    const uint8_t *payload,
-    size_t len);
-/* Bounded nested RX poll used by blocking mesh clients: processes ARP/ICMP/UDP frames while
- * deferring TCP segments (peers retransmit). Returns 1 if any frame was consumed. */
-int  noble_net_poll_nested(void);
-void noble_net_get_udp_stats(
-    uint64_t *udp_rx,
-    uint64_t *udp_tx,
-    uint64_t *udp_bad,
-    uint64_t *arp_learned);
-
-/* Lean-proved Pure Noble SSA Ethernet/ARP/IPv4/ICMP/TCP/UDP frame classifier &
- * canonical UDP/IPv4/Eth TX header builder (`.text.noble_verified` Slot 14). */
-extern int64_t noble_os_net_frame_verified_rx(
-    uint8_t *pkt,
-    uint8_t *io,
-    int64_t op,
-    int64_t arg);
-#endif
-
-#endif /* NOBLE_UNIKERNEL_NET_H */
+pub const UNIKERNEL_NET_C: &str = r##"#include "unikernel_net.h"
 
 /* =========================================================================
  * Freestanding zero-libc helpers (guarded against compiler builtin lowering)
@@ -2969,7 +2713,6 @@ static int virtio_poll_rx_once(noble_net_state_t *st) {
     int shutdown_req = 0;
     int did_work = 0;
 
-#ifdef NOBLE_VERIFIED_VIRTIO_RX_ONLY
     if (g_noble_virtio_consume_fn != NULL && g_noble_virtio_recycle_fn != NULL &&
         rxq->qsz == 256u && rxq->n_bufs == 256u) {
         for (;;) {
@@ -3022,59 +2765,8 @@ static int virtio_poll_rx_once(noble_net_state_t *st) {
             }
         }
     }
-#else
-    if (g_noble_virtio_consume_fn != NULL && g_noble_virtio_recycle_fn != NULL &&
-        rxq->qsz == 256u && rxq->n_bufs == 256u) {
-        for (;;) {
-            int64_t rc = g_noble_virtio_consume_fn(
-                (const volatile void *)rxq->used,
-                g_rx_owner_table,
-                g_rx_consume_state,
-                (int64_t)NOBLE_PKT_BUF_SIZE);
-            g_noble_virtio_consume_calls++;
-            if (rc == 0) {
-                break;
-            }
-            if (rc != 1) {
-                g_noble_virtio_consume_rejects++;
-                break;
-            }
-            uint32_t id = (uint32_t)g_rx_consume_state[1];
-            uint32_t total_len = (uint32_t)g_rx_consume_state[2];
-            did_work = 1;
-
-            if (total_len > hdr_len) {
-                int s = noble_net_process_eth_frame(
-                    st,
-                    &g_rx_bufs[id][hdr_len],
-                    (size_t)total_len - hdr_len,
-                    virtio_emit_frame_cb,
-                    NULL);
-                if (s != 0) {
-                    shutdown_req = 1;
-                }
-            }
-
-            rxq->desc[id].addr = (uint64_t)(uintptr_t)&g_rx_bufs[id][0];
-            rxq->desc[id].len = NOBLE_PKT_BUF_SIZE;
-            rxq->desc[id].flags = VIRTQ_DESC_F_WRITE;
-            rxq->desc[id].next = 0u;
-
-            int64_t rrc = g_noble_virtio_recycle_fn(
-                (volatile void *)rxq->avail,
-                g_rx_owner_table,
-                &g_rx_shadow_avail_idx,
-                (int64_t)(uint64_t)id);
-            g_noble_virtio_recycle_calls++;
-            if (rrc != 1) {
-                g_noble_virtio_recycle_rejects++;
-            }
-
-            if (shutdown_req != 0) {
-                break;
-            }
-        }
-    } else {
+#ifndef NOBLE_VERIFIED_VIRTIO_RX_ONLY
+    else {
         uint16_t mask = (uint16_t)(rxq->qsz - 1u);
         cpu_mb();
         while (rxq->last_used_idx != rxq->used->idx) {
@@ -3123,9 +2815,9 @@ static int virtio_poll_rx_once(noble_net_state_t *st) {
     return (did_work ? 1 : 0) | (shutdown_req ? 2 : 0);
 }
 
-static void send_gratuitous_arp(noble_net_state_t *st) {
+static void send_arp_request_for_ip(noble_net_state_t *st, const uint8_t target_ip[4]) {
 #ifdef NOBLE_VERIFIED_TCP_ARP_TX
-    emit_verified_arp(st, (int64_t)ARP_OPER_REQ, NULL, st->guest_ip, virtio_emit_frame_cb, NULL);
+    emit_verified_arp(st, (int64_t)ARP_OPER_REQ, NULL, target_ip, virtio_emit_frame_cb, NULL);
 #else
     uint8_t *f = g_eth_tx_frame;
     noble_net_memset(f + 0u, 0xFFu, 6u);
@@ -3141,10 +2833,14 @@ static void send_gratuitous_arp(noble_net_state_t *st) {
     noble_net_memcpy(arp + 8u, st->mac, 6u);
     noble_net_memcpy(arp + 14u, st->guest_ip, 4u);
     noble_net_memset(arp + 18u, 0u, 6u);
-    noble_net_memcpy(arp + 24u, st->guest_ip, 4u);
+    noble_net_memcpy(arp + 24u, target_ip, 4u);
 
     emit_eth_wrapper(st, virtio_emit_frame_cb, NULL, f, ETH_HDR_LEN + ARP_PKT_LEN);
 #endif
+}
+
+static void send_gratuitous_arp(noble_net_state_t *st) {
+    send_arp_request_for_ip(st, st->guest_ip);
 }
 
 #ifdef NOBLE_OS_MODE
@@ -3185,26 +2881,7 @@ int noble_net_arp_request(const uint8_t ip[4]) {
     if (ip == NULL || !noble_net_is_ready()) {
         return -1;
     }
-    noble_net_state_t *st = &g_serve_state;
-#ifdef NOBLE_VERIFIED_TCP_ARP_TX
-    emit_verified_arp(st, (int64_t)ARP_OPER_REQ, NULL, ip, virtio_emit_frame_cb, NULL);
-#else
-    uint8_t *f = g_eth_tx_frame;
-    noble_net_memset(f + 0u, 0xFFu, 6u);
-    noble_net_memcpy(f + 6u, st->mac, 6u);
-    wr_be16(f + 12u, ETH_TYPE_ARP);
-    uint8_t *arp = f + ETH_HDR_LEN;
-    wr_be16(arp + 0u, 1u);
-    wr_be16(arp + 2u, ETH_TYPE_IPV4);
-    arp[4] = 6u;
-    arp[5] = 4u;
-    wr_be16(arp + 6u, ARP_OPER_REQ);
-    noble_net_memcpy(arp + 8u, st->mac, 6u);
-    noble_net_memcpy(arp + 14u, st->guest_ip, 4u);
-    noble_net_memset(arp + 18u, 0u, 6u);
-    noble_net_memcpy(arp + 24u, ip, 4u);
-    emit_eth_wrapper(st, virtio_emit_frame_cb, NULL, f, ETH_HDR_LEN + ARP_PKT_LEN);
-#endif
+    send_arp_request_for_ip(&g_serve_state, ip);
     return 0;
 }
 
@@ -3299,5 +2976,4 @@ int noble_net_serve_loop(const noble_net_config_t *cfg) {
         }
     }
 }
-"#;
-
+"##;

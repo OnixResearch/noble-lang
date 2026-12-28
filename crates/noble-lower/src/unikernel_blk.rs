@@ -836,7 +836,7 @@ int noble_blk_write_sector(uint64_t lba, const uint8_t *buf512) {
     return blk_rw_sector_internal(lba, (uint8_t *)(uintptr_t)buf512, 1);
 }
 
-int noble_blk_read_block_4k(uint64_t block_idx, uint8_t *buf4096) {
+static int blk_rw_block_4k_internal(uint64_t block_idx, uint8_t *buf4096, int is_write) {
     if (buf4096 == NULL) {
         return -1;
     }
@@ -849,7 +849,7 @@ int noble_blk_read_block_4k(uint64_t block_idx, uint8_t *buf4096) {
         return -1;
     }
     for (uint64_t s = 0ULL; s < 8ULL; s++) {
-        int rc = noble_blk_read_sector(lba + s, buf4096 + s * NOBLE_BLK_SECTOR_SIZE);
+        int rc = blk_rw_sector_internal(lba + s, buf4096 + s * NOBLE_BLK_SECTOR_SIZE, is_write);
         if (rc != 0) {
             return rc;
         }
@@ -857,25 +857,13 @@ int noble_blk_read_block_4k(uint64_t block_idx, uint8_t *buf4096) {
     return 0;
 }
 
+int noble_blk_read_block_4k(uint64_t block_idx, uint8_t *buf4096) {
+    return blk_rw_block_4k_internal(block_idx, buf4096, 0);
+}
+
 int noble_blk_write_block_4k(uint64_t block_idx, const uint8_t *buf4096) {
-    if (buf4096 == NULL) {
-        return -1;
-    }
-    uint64_t lba = 0ULL;
-    if (__builtin_mul_overflow(block_idx, 8ULL, &lba)) {
-        return -1;
-    }
-    uint64_t end_lba = 0ULL;
-    if (__builtin_add_overflow(lba, 8ULL, &end_lba) || end_lba > g_blk_sectors) {
-        return -1;
-    }
-    for (uint64_t s = 0ULL; s < 8ULL; s++) {
-        int rc = noble_blk_write_sector(lba + s, buf4096 + s * NOBLE_BLK_SECTOR_SIZE);
-        if (rc != 0) {
-            return rc;
-        }
-    }
-    return 0;
+    /* Safe cast: blk_rw_block_4k_internal never writes to buf4096 when is_write == 1 */
+    return blk_rw_block_4k_internal(block_idx, (uint8_t *)(uintptr_t)buf4096, 1);
 }
 
 void noble_blk_get_stats(noble_blk_stats_t *out) {
@@ -1366,14 +1354,16 @@ int64_t noble_pddb_format(const uint8_t key16[16], uint64_t max_nonces_per_key) 
     return 0LL;
 }
 
-int64_t noble_pddb_reserve_batch(uint64_t delta) {
-    if (g_pddb_kernel_fn == NULL || !g_blk_ready) {
-        return NOBLE_PDDB_ERR_IO;
+static int pddb_reload_bank_slot(uint32_t bank_id) {
+    if (noble_blk_read_sector(NOBLE_PDDB_BANKS_BASE_LBA + (uint64_t)bank_id, g_pddb_sec_buf) != 0) {
+        return -1;
     }
-    uint64_t io[8];
-    blk_memset(io, 0u, sizeof(io));
-    int64_t rc = g_pddb_kernel_fn(
-        g_pddb_state, (uint8_t *)io, PDDB_OP_RESERVE_BATCH, (int64_t)delta);
+    blk_memcpy(g_pddb_state + 128u + (size_t)bank_id * 64u, g_pddb_sec_buf, 64u);
+    return 0;
+}
+
+static int64_t pddb_exec_and_flush_journal(uint64_t io[8], int64_t op, int64_t arg) {
+    int64_t rc = g_pddb_kernel_fn(g_pddb_state, (uint8_t *)io, op, arg);
     g_pddb_kernel_calls++;
     if (rc < 0LL) {
         return rc;
@@ -1382,6 +1372,15 @@ int64_t noble_pddb_reserve_batch(uint64_t delta) {
         return NOBLE_PDDB_ERR_IO;
     }
     return rc;
+}
+
+int64_t noble_pddb_reserve_batch(uint64_t delta) {
+    if (g_pddb_kernel_fn == NULL || !g_blk_ready) {
+        return NOBLE_PDDB_ERR_IO;
+    }
+    uint64_t io[8];
+    blk_memset(io, 0u, sizeof(io));
+    return pddb_exec_and_flush_journal(io, PDDB_OP_RESERVE_BATCH, (int64_t)delta);
 }
 
 int64_t noble_pddb_seal(
@@ -1429,10 +1428,9 @@ int64_t noble_pddb_open(
         return NOBLE_PDDB_ERR_IO;
     }
     /* Reload encrypted bank sector directly from disk so on-disk tampering is always detected! */
-    if (noble_blk_read_sector(NOBLE_PDDB_BANKS_BASE_LBA + (uint64_t)bank_id, g_pddb_sec_buf) != 0) {
+    if (pddb_reload_bank_slot(bank_id) != 0) {
         return NOBLE_PDDB_ERR_IO;
     }
-    blk_memcpy(g_pddb_state + 128u + (size_t)bank_id * 64u, g_pddb_sec_buf, 64u);
 
     uint64_t io[8];
     blk_memset(io, 0u, sizeof(io));
@@ -1477,24 +1475,14 @@ int64_t noble_pddb_crash_reboot(const uint8_t key16[16]) {
     cafs_wr_u64(g_pddb_state + 64u, cafs_rd_u64(key16 + 0u));
     cafs_wr_u64(g_pddb_state + 72u, cafs_rd_u64(key16 + 8u));
     for (uint32_t b = 0u; b < NOBLE_PDDB_MAX_BANKS; b++) {
-        if (noble_blk_read_sector(NOBLE_PDDB_BANKS_BASE_LBA + (uint64_t)b, g_pddb_sec_buf) != 0) {
+        if (pddb_reload_bank_slot(b) != 0) {
             return NOBLE_PDDB_ERR_IO;
         }
-        blk_memcpy(g_pddb_state + 128u + (size_t)b * 64u, g_pddb_sec_buf, 64u);
     }
 
     uint64_t io[8];
     blk_memset(io, 0u, sizeof(io));
-    int64_t rc = g_pddb_kernel_fn(
-        g_pddb_state, (uint8_t *)io, PDDB_OP_CRASH_REBOOT, 0LL);
-    g_pddb_kernel_calls++;
-    if (rc < 0LL) {
-        return rc;
-    }
-    if (pddb_flush_journal_slot() != 0) {
-        return NOBLE_PDDB_ERR_IO;
-    }
-    return rc;
+    return pddb_exec_and_flush_journal(io, PDDB_OP_CRASH_REBOOT, 0LL);
 }
 
 int64_t noble_pddb_rotate_key(const uint8_t new_key16[16]) {
@@ -1505,16 +1493,7 @@ int64_t noble_pddb_rotate_key(const uint8_t new_key16[16]) {
     blk_memset(io, 0u, sizeof(io));
     io[0] = cafs_rd_u64(new_key16 + 0u);
     io[1] = cafs_rd_u64(new_key16 + 8u);
-    int64_t rc = g_pddb_kernel_fn(
-        g_pddb_state, (uint8_t *)io, PDDB_OP_ROTATE_KEY, 0LL);
-    g_pddb_kernel_calls++;
-    if (rc < 0LL) {
-        return rc;
-    }
-    if (pddb_flush_journal_slot() != 0) {
-        return NOBLE_PDDB_ERR_IO;
-    }
-    return rc;
+    return pddb_exec_and_flush_journal(io, PDDB_OP_ROTATE_KEY, 0LL);
 }
 
 void noble_pddb_get_stats(noble_pddb_stats_t *out) {
@@ -1532,4 +1511,3 @@ void noble_pddb_get_stats(noble_pddb_stats_t *out) {
 }
 #endif
 "##;
-
