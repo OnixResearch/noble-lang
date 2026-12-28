@@ -22,140 +22,7 @@ pub struct RustLocCount {
 /// Rust-aware comment/string/raw-string/char-literal + `#[cfg(test)]`-excluding production LOC
 /// counter matching `scripts/check-tcb-hygiene.sh` bit-for-bit.
 pub fn count_rust_loc(src: &str) -> RustLocCount {
-    let chars: Vec<char> = src.chars().collect();
-    let n = chars.len();
-    let mut code_chars = chars.clone();
-    let mut i = 0;
-
-    let is_alnum_or_underscore = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
-
-    while i < n {
-        let ch = chars[i];
-        if ch == '/' && i + 1 < n && chars[i + 1] == '/' {
-            while i < n && chars[i] != '\n' {
-                code_chars[i] = ' ';
-                i += 1;
-            }
-            continue;
-        }
-        if ch == '/' && i + 1 < n && chars[i + 1] == '*' {
-            let mut depth = 1usize;
-            code_chars[i] = ' ';
-            code_chars[i + 1] = ' ';
-            i += 2;
-            while i < n && depth > 0 {
-                if chars[i] == '/' && i + 1 < n && chars[i + 1] == '*' {
-                    depth += 1;
-                    code_chars[i] = ' ';
-                    code_chars[i + 1] = ' ';
-                    i += 2;
-                } else if chars[i] == '*' && i + 1 < n && chars[i + 1] == '/' {
-                    depth -= 1;
-                    code_chars[i] = ' ';
-                    code_chars[i + 1] = ' ';
-                    i += 2;
-                } else {
-                    if chars[i] != '\n' {
-                        code_chars[i] = ' ';
-                    }
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if ch == 'r' || (ch == 'b' && i + 1 < n && chars[i + 1] == 'r') {
-            let mut j = i + if ch == 'b' { 2 } else { 1 };
-            let mut hashes = 0usize;
-            while j < n && chars[j] == '#' {
-                hashes += 1;
-                j += 1;
-            }
-            if j < n && chars[j] == '"' {
-                let prev_ok = i == 0 || !is_alnum_or_underscore(chars[i - 1]);
-                if prev_ok {
-                    for slot in &mut code_chars[i..=j] {
-                        *slot = ' ';
-                    }
-                    i = j + 1;
-                    let mut stop = n;
-                    let mut k = i;
-                    while k < n {
-                        if chars[k] == '"' {
-                            let mut matched = 0usize;
-                            while matched < hashes
-                                && k + 1 + matched < n
-                                && chars[k + 1 + matched] == '#'
-                            {
-                                matched += 1;
-                            }
-                            if matched == hashes {
-                                stop = k + 1 + hashes;
-                                break;
-                            }
-                        }
-                        k += 1;
-                    }
-                    for idx in i..stop {
-                        if chars[idx] != '\n' {
-                            code_chars[idx] = ' ';
-                        }
-                    }
-                    i = stop;
-                    continue;
-                }
-            }
-        }
-        if ch == '"' {
-            code_chars[i] = ' ';
-            i += 1;
-            while i < n {
-                let c = chars[i];
-                if c == '\\' && i + 1 < n {
-                    if chars[i] != '\n' {
-                        code_chars[i] = ' ';
-                    }
-                    if chars[i + 1] != '\n' {
-                        code_chars[i + 1] = ' ';
-                    }
-                    i += 2;
-                } else if c == '"' {
-                    code_chars[i] = ' ';
-                    i += 1;
-                    break;
-                } else {
-                    if c != '\n' {
-                        code_chars[i] = ' ';
-                    }
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if ch == '\'' && i + 2 < n {
-            if chars[i + 1] == '\\' {
-                let mut k = i + 2;
-                while k < n && chars[k] != '\n' && chars[k] != '\'' {
-                    k += 1;
-                }
-                if k < n && chars[k] == '\'' {
-                    for slot in &mut code_chars[i..=k] {
-                        *slot = ' ';
-                    }
-                    i = k + 1;
-                    continue;
-                }
-            } else if chars[i + 2] == '\'' {
-                code_chars[i] = ' ';
-                code_chars[i + 1] = ' ';
-                code_chars[i + 2] = ' ';
-                i += 3;
-                continue;
-            }
-        }
-        i += 1;
-    }
-
-    let cleaned: String = code_chars.into_iter().collect();
+    let cleaned = crate::source_strip::mask_rust_noncode(src);
     let clean_lines = split_lines_exact(&cleaned);
     let raw_lines = split_lines_exact(src);
     let total_loc = raw_lines.len();
@@ -618,36 +485,20 @@ pub struct TcbFootprintReport {
     pub minimal_definition_tcb_tier: MinimalDefinitionTcbTier,
 }
 
+fn summarize_rust_crate(repo_root: &Path, dir_rel: &str) -> Result<CrateSummary, String> {
+    let rel_paths = walk_files(repo_root, dir_rel, ".rs")?;
+    summarize_rust_files(repo_root, &rel_paths)
+}
+
 /// Build the full `noble-tcb-footprint-report/v2` report.
 pub fn build_tcb_footprint_report(repo_root: &Path) -> Result<TcbFootprintReport, String> {
-    let pcc_elf_core = summarize_rust_files(
-        repo_root,
-        &walk_files(repo_root, "crates/noble-pcc-elf-core/src", ".rs")?,
-    )?;
-    let pcc_core = summarize_rust_files(
-        repo_root,
-        &walk_files(repo_root, "crates/noble-pcc-core/src", ".rs")?,
-    )?;
-    let witness_check = summarize_rust_files(
-        repo_root,
-        &walk_files(repo_root, "crates/noble-witness-check/src", ".rs")?,
-    )?;
-    let pcc = summarize_rust_files(
-        repo_root,
-        &walk_files(repo_root, "crates/noble-pcc/src", ".rs")?,
-    )?;
-    let ssa_ast = summarize_rust_files(
-        repo_root,
-        &walk_files(repo_root, "crates/noble-ssa-ast/src", ".rs")?,
-    )?;
-    let verify_core = summarize_rust_files(
-        repo_root,
-        &walk_files(repo_root, "crates/noble-verify-core/src", ".rs")?,
-    )?;
-    let ssa_full = summarize_rust_files(
-        repo_root,
-        &walk_files(repo_root, "crates/noble-ssa/src", ".rs")?,
-    )?;
+    let pcc_elf_core = summarize_rust_crate(repo_root, "crates/noble-pcc-elf-core/src")?;
+    let pcc_core = summarize_rust_crate(repo_root, "crates/noble-pcc-core/src")?;
+    let witness_check = summarize_rust_crate(repo_root, "crates/noble-witness-check/src")?;
+    let pcc = summarize_rust_crate(repo_root, "crates/noble-pcc/src")?;
+    let ssa_ast = summarize_rust_crate(repo_root, "crates/noble-ssa-ast/src")?;
+    let verify_core = summarize_rust_crate(repo_root, "crates/noble-verify-core/src")?;
+    let ssa_full = summarize_rust_crate(repo_root, "crates/noble-ssa/src")?;
 
     let pcc_depends_on_noble_ssa =
         manifest_has_normal_dep(repo_root, "crates/noble-pcc/Cargo.toml", "noble-ssa")?;

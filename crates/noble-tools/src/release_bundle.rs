@@ -87,27 +87,28 @@ int64_t noble_blake3_compress(uint8_t *ctx, uint8_t *io, int64_t op, int64_t len
 "#;
 
 fn resolve_executable(name: &str, env_key: &str, extra: &[&str]) -> Result<PathBuf, String> {
-    if let Ok(v) = env::var(env_key) {
-        let p = PathBuf::from(v);
-        if p.is_file() {
-            return Ok(p);
-        }
+    if let Some(p) = env::var(env_key)
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+    {
+        return Ok(p);
     }
-    if let Ok(out) = Command::new("which").arg(name).output() {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !s.is_empty() {
-                return Ok(PathBuf::from(s));
-            }
-        }
+    if let Some(p) = Command::new("which")
+        .arg(name)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(PathBuf::from(p));
     }
-    for cand in extra {
-        let p = PathBuf::from(cand);
-        if p.is_file() {
-            return Ok(p);
-        }
-    }
-    Err(format!("Required executable '{name}' not found"))
+    extra
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+        .ok_or_else(|| format!("Required executable '{name}' not found"))
 }
 
 fn resolve_noble_lower_bin(repo_root: &Path, lower_bin: Option<&Path>) -> Result<PathBuf, String> {
@@ -178,34 +179,26 @@ pub fn extract_lean_nat_or_uint8_chunks(
     while i < bytes.len() {
         if bytes[i].is_ascii_digit() {
             let start = i;
-            if i + 1 < bytes.len()
-                && bytes[i] == b'0'
-                && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X')
-            {
-                i += 2;
-                while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
-                    i += 1;
-                }
-                let tok = &body[start..i];
-                let val = u32::from_str_radix(&tok[2..], 16)
-                    .map_err(|_| format!("Invalid byte literal '{tok}' in {def_name}"))?;
-                if val > 255 {
-                    return Err(format!("Invalid byte literal '{tok}' in {def_name}"));
-                }
-                out.push(val as u8);
-            } else {
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
-                let tok = &body[start..i];
-                let val = tok
-                    .parse::<u32>()
-                    .map_err(|_| format!("Invalid byte literal '{tok}' in {def_name}"))?;
-                if val > 255 {
-                    return Err(format!("Invalid byte literal '{tok}' in {def_name}"));
-                }
-                out.push(val as u8);
-            }
+            let is_hex =
+                i + 1 < bytes.len() && bytes[i] == b'0' && matches!(bytes[i + 1], b'x' | b'X');
+            let digits_start = if is_hex { i + 2 } else { i };
+            let digit_len = body[digits_start..]
+                .bytes()
+                .take_while(|b| {
+                    if is_hex {
+                        b.is_ascii_hexdigit()
+                    } else {
+                        b.is_ascii_digit()
+                    }
+                })
+                .count();
+            i = digits_start + digit_len;
+            let tok = &body[start..i];
+            let parsed = u32::from_str_radix(&body[digits_start..i], if is_hex { 16 } else { 10 })
+                .ok()
+                .filter(|&v| v <= 255)
+                .ok_or_else(|| format!("Invalid byte literal '{tok}' in {def_name}"))?;
+            out.push(parsed as u8);
         } else {
             i += 1;
         }
@@ -286,13 +279,12 @@ fn resolve_base_ndjson_path(
     evidence_dir: Option<&Path>,
 ) -> Result<Option<PathBuf>, String> {
     if let Some(p) = explicit {
-        if !p.is_file() {
-            return Err(format!(
+        return p.is_file().then(|| Some(p.to_path_buf())).ok_or_else(|| {
+            format!(
                 "E_RELEASE_BASE_NDJSON_MISSING: --base-ndjson `{}` does not exist or is not a regular file",
                 p.display()
-            ));
-        }
-        return Ok(Some(p.to_path_buf()));
+            )
+        });
     }
     for cand in [
         Some(nld1_dir.join("base-checkpoint.ndjson")),
@@ -391,6 +383,36 @@ fn verify_v3_embedded_lms_structural(
     Ok((v.clone(), v))
 }
 
+fn run_verify_npkg_cmd(
+    witness_exe: &Path,
+    npkg_path: &Path,
+    auth_flag: &str,
+    auth_path: &Path,
+    base_ndjson: Option<&Path>,
+    mode_label: &str,
+) -> Result<Value, String> {
+    let mut args = vec![
+        "verify-npkg".to_string(),
+        "--npkg".to_string(),
+        npkg_path.to_string_lossy().into_owned(),
+        auth_flag.to_string(),
+        auth_path.to_string_lossy().into_owned(),
+    ];
+    if let Some(base_p) = base_ndjson {
+        args.push("--base-ndjson".to_string());
+        args.push(base_p.to_string_lossy().into_owned());
+    }
+    let mut cmd = Command::new(witness_exe);
+    cmd.args(&args);
+    run_checked_json_command(
+        &mut cmd,
+        &format!(
+            "noble-witness-check verify-npkg ({mode_label}) for {}",
+            npkg_path.display()
+        ),
+    )
+}
+
 fn self_verify_npkg_dual_mode(
     witness_exe: &Path,
     npkg_path: &Path,
@@ -413,37 +435,25 @@ fn self_verify_npkg_dual_mode(
         );
     }
 
-    let mut lms_args = vec![
-        "verify-npkg".to_string(),
-        "--npkg".to_string(),
-        npkg_path.to_string_lossy().into_owned(),
-        "--pubkey-json".to_string(),
-        pubkey_path.to_string_lossy().into_owned(),
-    ];
-    if let Some(base_p) = base_ndjson {
-        lms_args.push("--base-ndjson".to_string());
-        lms_args.push(base_p.to_string_lossy().into_owned());
-    }
-    let mut lms_cmd = Command::new(witness_exe);
-    lms_cmd.args(&lms_args);
-    let verdict = run_checked_json_command(
-        &mut lms_cmd,
-        &format!(
-            "noble-witness-check verify-npkg (LMS) for {}",
-            npkg_path.display()
-        ),
+    let verdict = run_verify_npkg_cmd(
+        witness_exe,
+        npkg_path,
+        "--pubkey-json",
+        pubkey_path,
+        base_ndjson,
+        "LMS",
     )?;
     let exp = ExpectedVerdict {
         abi_id: expected_manifest["abi_id"].as_str(),
         npkg_blake3: Some(expected_blake3),
         exported_symbol_count: expected_manifest["kernel_count"].as_u64(),
     };
+    let expected_kernel_count = expected_manifest["kernel_count"].as_u64();
     if is_v3 {
         if verdict["live_replayed"].as_bool() != Some(true)
             || verdict["admitted"].as_bool() != Some(false)
             || verdict["npkg_blake3"].as_str() != Some(expected_blake3)
-            || verdict["exported_symbol_count"].as_u64()
-                != expected_manifest["kernel_count"].as_u64()
+            || verdict["exported_symbol_count"].as_u64() != expected_kernel_count
         {
             return Err(format!(
                 "unexpected .npkg v3 replay verdict for {}: {verdict}",
@@ -457,7 +467,7 @@ fn self_verify_npkg_dual_mode(
         }
         if witness == "symbol_receipts" {
             if verdict["symbol_receipts"]["receipt_bound_symbol_count"].as_u64()
-                != expected_manifest["kernel_count"].as_u64()
+                != expected_kernel_count
             {
                 return Err("symbol_receipts receipt_bound_symbol_count mismatch".to_string());
             }
@@ -466,25 +476,13 @@ fn self_verify_npkg_dual_mode(
         }
     }
 
-    let mut keyless_args = vec![
-        "verify-npkg".to_string(),
-        "--npkg".to_string(),
-        npkg_path.to_string_lossy().into_owned(),
-        "--pinned-spec-manifest".to_string(),
-        spec_pins_path.to_string_lossy().into_owned(),
-    ];
-    if let Some(base_p) = base_ndjson {
-        keyless_args.push("--base-ndjson".to_string());
-        keyless_args.push(base_p.to_string_lossy().into_owned());
-    }
-    let mut keyless_cmd = Command::new(witness_exe);
-    keyless_cmd.args(&keyless_args);
-    let keyless_verdict = run_checked_json_command(
-        &mut keyless_cmd,
-        &format!(
-            "noble-witness-check verify-npkg (--pinned-spec-manifest) for {}",
-            npkg_path.display()
-        ),
+    let keyless_verdict = run_verify_npkg_cmd(
+        witness_exe,
+        npkg_path,
+        "--pinned-spec-manifest",
+        spec_pins_path,
+        base_ndjson,
+        "--pinned-spec-manifest",
     )?;
     if keyless_verdict["auth_mode"].as_str() != Some("pinned_spec_id_zero_key") {
         return Err("expected auth_mode=pinned_spec_id_zero_key".to_string());
@@ -506,7 +504,7 @@ fn self_verify_npkg_dual_mode(
                 .as_object()
                 .map(Map::len)
                 .unwrap_or(0) as u64;
-            if Some(cnt) != expected_manifest["kernel_count"].as_u64() {
+            if Some(cnt) != expected_kernel_count {
                 return Err("keyless pinned_spec_ids count mismatch".to_string());
             }
         } else if !keyless_verdict["pinned_spec_ids"].is_null() {

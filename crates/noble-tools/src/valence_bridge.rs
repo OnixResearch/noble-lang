@@ -263,14 +263,12 @@ impl DistilledHintEntry {
             observed_success_count,
         } = self;
 
-        if trust_role != DISTILLED_HINT_TRUST_ROLE {
-            return Err(ValenceBridgeError::new(
-                "E_VALENCE_HINT_INVALID_TRUST_ROLE",
-                format!(
-                    "distilled hint trust_role `{trust_role}` must equal `{DISTILLED_HINT_TRUST_ROLE}`"
-                ),
-            ));
-        }
+        require_field_eq(
+            trust_role,
+            DISTILLED_HINT_TRUST_ROLE,
+            "E_VALENCE_HINT_INVALID_TRUST_ROLE",
+            "distilled hint trust_role",
+        )?;
         if *execution_admitted {
             return Err(ValenceBridgeError::new(
                 "E_VALENCE_HINT_ADMISSION_FORBIDDEN",
@@ -282,12 +280,11 @@ impl DistilledHintEntry {
         if let Some(proof_hex) = source_proof_hash {
             check_digest("source_proof_hash", proof_hex)?;
         }
-        if function_name.trim().is_empty() {
-            return Err(ValenceBridgeError::new(
-                "E_VALENCE_HINT_EMPTY_FIELD",
-                "distilled hint `function_name` must not be empty",
-            ));
-        }
+        require_non_empty_field(
+            function_name,
+            "E_VALENCE_HINT_EMPTY_FIELD",
+            "distilled hint `function_name` must not be empty",
+        )?;
         if hint_text.trim().is_empty() || hint_text.len() > MAX_HINT_TEXT_BYTES {
             return Err(ValenceBridgeError::new(
                 "E_VALENCE_HINT_INVALID_TEXT",
@@ -307,12 +304,11 @@ impl DistilledHintEntry {
             ));
         }
         for code in diagnostic_codes {
-            if code.trim().is_empty() {
-                return Err(ValenceBridgeError::new(
-                    "E_VALENCE_HINT_EMPTY_FIELD",
-                    "distilled hint `diagnostic_codes` must not contain empty entries",
-                ));
-            }
+            require_non_empty_field(
+                code,
+                "E_VALENCE_HINT_EMPTY_FIELD",
+                "distilled hint `diagnostic_codes` must not contain empty entries",
+            )?;
         }
         if *observed_success_count == 0 {
             return Err(ValenceBridgeError::new(
@@ -382,22 +378,18 @@ impl DistilledHintStore {
             entries,
         } = self;
 
-        if schema != DISTILLED_HINTS_SCHEMA_V1 {
-            return Err(ValenceBridgeError::new(
-                "E_VALENCE_HINT_INVALID_SCHEMA",
-                format!(
-                    "invalid distilled hints schema `{schema}`; expected `{DISTILLED_HINTS_SCHEMA_V1}`"
-                ),
-            ));
-        }
-        if trust_role != DISTILLED_HINT_TRUST_ROLE {
-            return Err(ValenceBridgeError::new(
-                "E_VALENCE_HINT_INVALID_TRUST_ROLE",
-                format!(
-                    "distilled hint store trust_role `{trust_role}` must equal `{DISTILLED_HINT_TRUST_ROLE}`"
-                ),
-            ));
-        }
+        require_field_eq(
+            schema,
+            DISTILLED_HINTS_SCHEMA_V1,
+            "E_VALENCE_HINT_INVALID_SCHEMA",
+            "invalid distilled hints schema",
+        )?;
+        require_field_eq(
+            trust_role,
+            DISTILLED_HINT_TRUST_ROLE,
+            "E_VALENCE_HINT_INVALID_TRUST_ROLE",
+            "distilled hint store trust_role",
+        )?;
         if *execution_admitted {
             return Err(ValenceBridgeError::new(
                 "E_VALENCE_HINT_ADMISSION_FORBIDDEN",
@@ -637,27 +629,23 @@ impl ValenceVerificationReceipt {
             observed_repos,
         } = self;
 
-        if schema != VERIFICATION_RECEIPT_SCHEMA {
-            return Err(ValenceBridgeError::new(
-                "E_VALENCE_INVALID_SCHEMA",
-                format!(
-                    "invalid receipt schema `{schema}`; expected `{VERIFICATION_RECEIPT_SCHEMA}`"
-                ),
-            ));
-        }
+        require_field_eq(
+            schema,
+            VERIFICATION_RECEIPT_SCHEMA,
+            "E_VALENCE_INVALID_SCHEMA",
+            "invalid receipt schema",
+        )?;
         check_digest("canonical_fn_blake3", canonical_fn_blake3)?;
         check_digest("contract_hash", contract_hash)?;
         check_digest("policy_hash", policy_hash)?;
         check_digest("key_hash", key_hash)?;
 
-        if verifier_kind != VERIFIER_KIND_NOBLE_NPKG {
-            return Err(ValenceBridgeError::new(
-                "E_VALENCE_INVALID_KIND",
-                format!(
-                    "invalid verifier_kind `{verifier_kind}`; expected `{VERIFIER_KIND_NOBLE_NPKG}`"
-                ),
-            ));
-        }
+        require_field_eq(
+            verifier_kind,
+            VERIFIER_KIND_NOBLE_NPKG,
+            "E_VALENCE_INVALID_KIND",
+            "invalid verifier_kind",
+        )?;
         let expected_key_hash = compute_valence_key_hash(
             canonical_fn_blake3,
             contract_hash,
@@ -672,12 +660,11 @@ impl ValenceVerificationReceipt {
                 ),
             ));
         }
-        if verifier_version.trim().is_empty() {
-            return Err(ValenceBridgeError::new(
-                "E_VALENCE_EMPTY_FIELD",
-                "field `verifier_version` must not be empty",
-            ));
-        }
+        require_non_empty_field(
+            verifier_version,
+            "E_VALENCE_EMPTY_FIELD",
+            "field `verifier_version` must not be empty",
+        )?;
         if let Some(proof_hex) = proof_artifact_hash {
             check_digest("proof_artifact_hash", proof_hex)?;
         } else if *verdict == ValenceVerdict::Verified {
@@ -686,19 +673,17 @@ impl ValenceVerificationReceipt {
                 "verdict `verified` requires a canonical 64-hex `proof_artifact_hash`",
             ));
         }
-        if provenance_badge.trim().is_empty() {
-            return Err(ValenceBridgeError::new(
-                "E_VALENCE_EMPTY_FIELD",
-                "field `provenance_badge` must not be empty",
-            ));
-        }
+        require_non_empty_field(
+            provenance_badge,
+            "E_VALENCE_EMPTY_FIELD",
+            "field `provenance_badge` must not be empty",
+        )?;
         for repo in observed_repos {
-            if repo.trim().is_empty() {
-                return Err(ValenceBridgeError::new(
-                    "E_VALENCE_EMPTY_FIELD",
-                    "field `observed_repos` must not contain empty repository names",
-                ));
-            }
+            require_non_empty_field(
+                repo,
+                "E_VALENCE_EMPTY_FIELD",
+                "field `observed_repos` must not contain empty repository names",
+            )?;
         }
         Ok(())
     }
@@ -760,10 +745,44 @@ fn check_digest(field: &str, value: &str) -> Result<(), ValenceBridgeError> {
     })
 }
 
+fn require_non_empty_field(
+    value: &str,
+    code: &'static str,
+    message: &'static str,
+) -> Result<(), ValenceBridgeError> {
+    if value.trim().is_empty() {
+        return Err(ValenceBridgeError::new(code, message));
+    }
+    Ok(())
+}
+
+fn require_field_eq(
+    actual: &str,
+    expected: &str,
+    code: &'static str,
+    label: &str,
+) -> Result<(), ValenceBridgeError> {
+    if actual != expected {
+        return Err(ValenceBridgeError::new(
+            code,
+            format!("{label} `{actual}` must equal `{expected}`"),
+        ));
+    }
+    Ok(())
+}
+
 fn hash_length_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     hasher.update(&len.to_le_bytes());
     hasher.update(bytes);
+}
+
+fn hash_length_prefixed_parts(parts: &[&[u8]]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for part in parts {
+        hash_length_prefixed(&mut hasher, part);
+    }
+    hasher.finalize().to_hex().to_string()
 }
 
 /// Compute the deterministic Valence proof-cache `key_hash` matching
@@ -778,13 +797,13 @@ pub fn compute_valence_key_hash(
     policy_hash: &str,
     verifier_kind: &str,
 ) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hash_length_prefixed(&mut hasher, PROOF_CACHE_KEY_DOMAIN.as_bytes());
-    hash_length_prefixed(&mut hasher, canonical_fn_blake3.as_bytes());
-    hash_length_prefixed(&mut hasher, contract_hash.as_bytes());
-    hash_length_prefixed(&mut hasher, policy_hash.as_bytes());
-    hash_length_prefixed(&mut hasher, verifier_kind.as_bytes());
-    hasher.finalize().to_hex().to_string()
+    hash_length_prefixed_parts(&[
+        PROOF_CACHE_KEY_DOMAIN.as_bytes(),
+        canonical_fn_blake3.as_bytes(),
+        contract_hash.as_bytes(),
+        policy_hash.as_bytes(),
+        verifier_kind.as_bytes(),
+    ])
 }
 
 /// Compute the deterministic content-addressed `hint_id` for a `valence.distilled-hints.v1` entry.
@@ -794,12 +813,12 @@ pub fn compute_distilled_hint_id(
     kind: DistilledHintKind,
     hint_text: &str,
 ) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hash_length_prefixed(&mut hasher, DISTILLED_HINT_ID_DOMAIN.as_bytes());
-    hash_length_prefixed(&mut hasher, canonical_fn_blake3.as_bytes());
-    hash_length_prefixed(&mut hasher, kind.as_str().as_bytes());
-    hash_length_prefixed(&mut hasher, hint_text.as_bytes());
-    hasher.finalize().to_hex().to_string()
+    hash_length_prefixed_parts(&[
+        DISTILLED_HINT_ID_DOMAIN.as_bytes(),
+        canonical_fn_blake3.as_bytes(),
+        kind.as_str().as_bytes(),
+        hint_text.as_bytes(),
+    ])
 }
 
 fn strip_line_comment(raw: &str) -> &str {
@@ -1047,7 +1066,16 @@ pub fn guard_nssa_source(path: &str, source: &str) -> NssaGuardReport {
     };
     let exec_source = exec_source_owned.as_deref().unwrap_or(source);
 
-    let sw_err = match parse_store_world_ssa(exec_source) {
+    let sw_parsed = match parse_store_world_ssa(exec_source) {
+        Ok(program) => Ok(program),
+        Err(err) if err.code == "E_CALL_UNKNOWN_HASH" => {
+            let registry = CalleeRegistry::with_builtin_proved_kernels();
+            let adapter = BuiltinCalleeAdapter(&registry);
+            parse_store_world_ssa_with_resolver(exec_source, &adapter).map_err(|_| err)
+        }
+        Err(err) => Err(err),
+    };
+    let sw_err = match sw_parsed {
         Ok(program) => {
             let (fn_line, has_pre, has_buffer_param) = scan_store_world_fn_header(source);
             let mut diagnostics = Vec::new();
@@ -1079,44 +1107,7 @@ pub fn guard_nssa_source(path: &str, source: &str) -> NssaGuardReport {
                 distilled_hints: None,
             };
         }
-        Err(err) => {
-            if err.code == "E_CALL_UNKNOWN_HASH" {
-                let registry = CalleeRegistry::with_builtin_proved_kernels();
-                let adapter = BuiltinCalleeAdapter(&registry);
-                if let Ok(program) = parse_store_world_ssa_with_resolver(exec_source, &adapter) {
-                    let (fn_line, has_pre, has_buffer_param) = scan_store_world_fn_header(source);
-                    let mut diagnostics = Vec::new();
-                    if has_buffer_param && !has_pre {
-                        diagnostics.push(NssaGuardDiagnostic {
-                            code: "W_NSSA_MISSING_PRECONDITION".to_string(),
-                            severity: "warning".to_string(),
-                            line: fn_line,
-                            message: format!(
-                                "buffer-parameter kernel `{}` is missing `@pre` bounds preconditions",
-                                program.fn_name()
-                            ),
-                        });
-                    }
-                    let guarded_fn = NssaGuardedFunction {
-                        name: program.fn_name().to_string(),
-                        canonical_fn_blake3: program.ssa_blake3().to_string(),
-                        has_precondition: has_pre,
-                        param_count: program.arity(),
-                    };
-                    return NssaGuardReport {
-                        schema: GUARD_NSSA_SCHEMA_V1.to_string(),
-                        ok: true,
-                        file: path.to_string(),
-                        functions: vec![guarded_fn],
-                        diagnostics,
-                        fastvc: None,
-                        cache: None,
-                        distilled_hints: None,
-                    };
-                }
-            }
-            Some(err)
-        }
+        Err(err) => Some(err),
     };
 
     let mod_err = match hash_nssa_source(exec_source) {
@@ -1185,39 +1176,20 @@ pub fn guard_nssa_source(path: &str, source: &str) -> NssaGuardReport {
         });
     }
 
-    if source_looks_multi_function_or_typed_module(source) {
-        if let Some(err_msg) = mod_err {
-            let line = extract_line_number(&err_msg).unwrap_or(1);
-            diagnostics.push(NssaGuardDiagnostic {
-                code: "E_NSSA_MODULE_PARSE".to_string(),
-                severity: "error".to_string(),
-                line,
-                message: err_msg,
-            });
-        } else if let Some(err) = sw_err {
-            let line = extract_line_number(&err.message).unwrap_or(1);
-            diagnostics.push(NssaGuardDiagnostic {
-                code: err.code,
-                severity: "error".to_string(),
-                line,
-                message: err.message,
-            });
-        }
-    } else if let Some(err) = sw_err {
-        let line = extract_line_number(&err.message).unwrap_or(1);
+    let mod_diag = mod_err.map(|msg| ("E_NSSA_MODULE_PARSE".to_string(), msg));
+    let sw_diag = sw_err.map(|err| (err.code, err.message));
+    let chosen = if source_looks_multi_function_or_typed_module(source) {
+        mod_diag.or(sw_diag)
+    } else {
+        sw_diag.or(mod_diag)
+    };
+    if let Some((code, message)) = chosen {
+        let line = extract_line_number(&message).unwrap_or(1);
         diagnostics.push(NssaGuardDiagnostic {
-            code: err.code,
+            code,
             severity: "error".to_string(),
             line,
-            message: err.message,
-        });
-    } else if let Some(err_msg) = mod_err {
-        let line = extract_line_number(&err_msg).unwrap_or(1);
-        diagnostics.push(NssaGuardDiagnostic {
-            code: "E_NSSA_MODULE_PARSE".to_string(),
-            severity: "error".to_string(),
-            line,
-            message: err_msg,
+            message,
         });
     }
 
@@ -1285,7 +1257,8 @@ fn parse_access_width_bytes(tok: &str) -> Option<u64> {
     }
 }
 
-fn extract_ct_secret_params(source: &str) -> (bool, BTreeSet<String>) {
+/// Extract `@contract.ct` / `@ct` `secret(...)` parameter names (normalized with leading `%`).
+pub fn extract_ct_secret_params(source: &str) -> (bool, BTreeSet<String>) {
     let mut declared = false;
     let mut secrets = BTreeSet::new();
     for raw in source.lines() {
@@ -2104,86 +2077,56 @@ pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> F
                             (None, Some(r)) => Some(FastVcInterval::range(0, r.hi)),
                             (None, None) => None,
                         },
-                        "add" => match (liv, riv) {
-                            (Some(l), Some(r)) => {
-                                match (l.lo.checked_add(r.lo), l.hi.checked_add(r.hi)) {
-                                    (Some(lo), Some(hi)) => Some(FastVcInterval::range(lo, hi)),
-                                    _ => {
-                                        record_const_overflow_if(
-                                            l,
-                                            r,
-                                            &mut diagnostics,
-                                            &mut overflow_hazard_count,
-                                            &current_fn,
-                                            line_no,
-                                            || {
-                                                format!(
-                                                    "constant `i64.add` overflows 64-bit unsigned range ({} + {})",
-                                                    l.lo, r.lo
-                                                )
-                                            },
-                                            "verify wrapping arithmetic is intended or narrow operand bounds",
-                                        );
-                                        None
-                                    }
-                                }
+                        "add" | "sub" | "mul" => {
+                            let (computed, desc, op_sym, hint) = match (op, liv, riv) {
+                                ("add", Some(l), Some(r)) => (
+                                    l.lo.checked_add(r.lo)
+                                        .zip(l.hi.checked_add(r.hi))
+                                        .map(|(lo, hi)| FastVcInterval::range(lo, hi)),
+                                    "overflows 64-bit unsigned range",
+                                    "+",
+                                    "verify wrapping arithmetic is intended or narrow operand bounds",
+                                ),
+                                ("sub", Some(l), Some(r)) => (
+                                    (l.lo >= r.hi).then(|| {
+                                        FastVcInterval::range(
+                                            l.lo.saturating_sub(r.hi),
+                                            l.hi.saturating_sub(r.lo),
+                                        )
+                                    }),
+                                    "underflows unsigned 64-bit range",
+                                    "-",
+                                    "guard subtraction with `i64.uge` or confirm wrapping semantics",
+                                ),
+                                ("mul", Some(l), Some(r)) => (
+                                    l.lo.checked_mul(r.lo)
+                                        .zip(l.hi.checked_mul(r.hi))
+                                        .map(|(lo, hi)| FastVcInterval::range(lo, hi)),
+                                    "overflows 64-bit unsigned range",
+                                    "*",
+                                    "constrain multiplicands before `i64.mul` to avoid wrapping overflow",
+                                ),
+                                _ => (None, "", "", ""),
+                            };
+                            if let (None, Some(l), Some(r)) = (computed, liv, riv) {
+                                record_const_overflow_if(
+                                    l,
+                                    r,
+                                    &mut diagnostics,
+                                    &mut overflow_hazard_count,
+                                    &current_fn,
+                                    line_no,
+                                    || {
+                                        format!(
+                                            "constant `i64.{op}` {desc} ({} {op_sym} {})",
+                                            l.lo, r.lo
+                                        )
+                                    },
+                                    hint,
+                                );
                             }
-                            _ => None,
-                        },
-                        "sub" => match (liv, riv) {
-                            (Some(l), Some(r)) => {
-                                if l.lo >= r.hi {
-                                    Some(FastVcInterval::range(
-                                        l.lo.saturating_sub(r.hi),
-                                        l.hi.saturating_sub(r.lo),
-                                    ))
-                                } else {
-                                    record_const_overflow_if(
-                                        l,
-                                        r,
-                                        &mut diagnostics,
-                                        &mut overflow_hazard_count,
-                                        &current_fn,
-                                        line_no,
-                                        || {
-                                            format!(
-                                                "constant `i64.sub` underflows unsigned 64-bit range ({} - {})",
-                                                l.lo, r.lo
-                                            )
-                                        },
-                                        "guard subtraction with `i64.uge` or confirm wrapping semantics",
-                                    );
-                                    None
-                                }
-                            }
-                            _ => None,
-                        },
-                        "mul" => match (liv, riv) {
-                            (Some(l), Some(r)) => {
-                                match (l.lo.checked_mul(r.lo), l.hi.checked_mul(r.hi)) {
-                                    (Some(lo), Some(hi)) => Some(FastVcInterval::range(lo, hi)),
-                                    _ => {
-                                        record_const_overflow_if(
-                                            l,
-                                            r,
-                                            &mut diagnostics,
-                                            &mut overflow_hazard_count,
-                                            &current_fn,
-                                            line_no,
-                                            || {
-                                                format!(
-                                                    "constant `i64.mul` overflows 64-bit unsigned range ({} * {})",
-                                                    l.lo, r.lo
-                                                )
-                                            },
-                                            "constrain multiplicands before `i64.mul` to avoid wrapping overflow",
-                                        );
-                                        None
-                                    }
-                                }
-                            }
-                            _ => None,
-                        },
+                            computed
+                        }
                         "eq" | "ne" | "ult" | "ule" | "ugt" | "uge" | "lt" | "slt" | "le"
                         | "sle" | "gt" | "sgt" | "ge" | "sge" => Some(FastVcInterval::range(0, 1)),
                         _ => None,
@@ -2278,6 +2221,18 @@ pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> F
     }
 }
 
+fn parse_and_validate_json<T: for<'de> Deserialize<'de>>(
+    raw_json: &str,
+    err_code: &'static str,
+    label: &str,
+    validate: impl FnOnce(&T) -> Result<(), ValenceBridgeError>,
+) -> Result<T, ValenceBridgeError> {
+    let parsed: T = serde_json::from_str(raw_json)
+        .map_err(|err| ValenceBridgeError::new(err_code, format!("invalid {label} JSON: {err}")))?;
+    validate(&parsed)?;
+    Ok(parsed)
+}
+
 /// Strictly parse and validate a serialized `valence.verification-cache.v1` JSON document.
 ///
 /// Rejects unknown fields, malformed digests, mismatched `key_hash` values, and any `"verified"`
@@ -2285,14 +2240,12 @@ pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> F
 pub fn parse_and_validate_valence_cache_json(
     raw_json: &str,
 ) -> Result<ValenceVerificationCache, ValenceBridgeError> {
-    let cache: ValenceVerificationCache = serde_json::from_str(raw_json).map_err(|err| {
-        ValenceBridgeError::new(
-            "E_VALENCE_CACHE_JSON",
-            format!("invalid Valence verification cache JSON: {err}"),
-        )
-    })?;
-    cache.validate()?;
-    Ok(cache)
+    parse_and_validate_json(
+        raw_json,
+        "E_VALENCE_CACHE_JSON",
+        "Valence verification cache",
+        ValenceVerificationCache::validate,
+    )
 }
 
 /// Look up every guarded function's canonical `fn_blake3` in a validated Valence verification
@@ -2392,14 +2345,12 @@ pub fn lookup_functions_in_valence_cache(
 pub fn parse_and_validate_distilled_hints_json(
     raw_json: &str,
 ) -> Result<DistilledHintStore, ValenceBridgeError> {
-    let store: DistilledHintStore = serde_json::from_str(raw_json).map_err(|err| {
-        ValenceBridgeError::new(
-            "E_VALENCE_HINTS_JSON",
-            format!("invalid Valence distilled hints JSON: {err}"),
-        )
-    })?;
-    store.validate()?;
-    Ok(store)
+    parse_and_validate_json(
+        raw_json,
+        "E_VALENCE_HINTS_JSON",
+        "Valence distilled hints",
+        DistilledHintStore::validate,
+    )
 }
 
 /// Look up reusable `@inv` / bounds / Lean tactic synthesis hints from a validated

@@ -106,60 +106,29 @@ pub fn extract_rust_enum_variants(src: &str, enum_name: &str) -> Result<BTreeSet
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 && b == b'}' {
+        let at_top = brace_depth == 0 && paren_depth == 0 && bracket_depth == 0;
+        if at_top && b == b'}' {
             return Ok(variants);
         }
-        if b == b'{' {
-            brace_depth += 1;
-            i += 1;
-            continue;
-        }
-        if b == b'}' {
-            brace_depth = brace_depth.saturating_sub(1);
-            i += 1;
-            continue;
-        }
-        if b == b'(' {
-            paren_depth += 1;
-            i += 1;
-            continue;
-        }
-        if b == b')' {
-            paren_depth = paren_depth.saturating_sub(1);
-            i += 1;
-            continue;
-        }
-        if b == b'[' {
-            bracket_depth += 1;
-            i += 1;
-            continue;
-        }
-        if b == b']' {
-            bracket_depth = bracket_depth.saturating_sub(1);
-            i += 1;
-            continue;
-        }
-        if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
-            if b == b',' {
-                expecting_variant = true;
-                i += 1;
-                continue;
-            }
-            if b == b'#' {
-                // Skip attribute `#[...]`
-                i += 1;
-                continue;
-            }
-            if expecting_variant && b.is_ascii_uppercase() {
-                let start = i;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-                let ident = &body[start..i];
-                variants.insert(ident.to_string());
+        match b {
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b',' if at_top => expecting_variant = true,
+            _ if at_top && expecting_variant && b.is_ascii_uppercase() => {
+                let len = body[i..]
+                    .bytes()
+                    .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                    .count();
+                variants.insert(body[i..i + len].to_string());
                 expecting_variant = false;
+                i += len;
                 continue;
             }
+            _ => {}
         }
         i += 1;
     }
@@ -233,17 +202,16 @@ pub fn extract_diff_driver_tags(src: &str) -> BTreeSet<String> {
 }
 
 fn contains_standalone_word(cleaned_no_comments_no_strings: &str, word: &str) -> bool {
-    let bytes = cleaned_no_comments_no_strings.as_bytes();
-    let wbytes = word.as_bytes();
-    if wbytes.is_empty() || bytes.len() < wbytes.len() {
+    if word.is_empty() || cleaned_no_comments_no_strings.len() < word.len() {
         return false;
     }
+    let bytes = cleaned_no_comments_no_strings.as_bytes();
     let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'\'';
     let mut start = 0usize;
     while let Some(rel) = cleaned_no_comments_no_strings[start..].find(word) {
         let pos = start + rel;
         let left_ok = pos == 0 || !is_ident(bytes[pos - 1]);
-        let right_idx = pos + wbytes.len();
+        let right_idx = pos + word.len();
         let right_ok = right_idx == bytes.len() || !is_ident(bytes[right_idx]);
         if left_ok && right_ok {
             return true;
@@ -255,25 +223,16 @@ fn contains_standalone_word(cleaned_no_comments_no_strings: &str, word: &str) ->
 
 /// Run the full 1-to-1 Rust LAP ↔ Lean 4.35 symbolic roundtrip constructor audit.
 pub fn check_lap_constructor_audit(repo_root: &Path) -> Result<LapConstructorAuditReport, String> {
-    let x86_rs_path = repo_root.join("crates/noble-isa-lap/src/x86_typed.rs");
-    let a64_rs_path = repo_root.join("crates/noble-isa-lap/src/aarch64_typed.rs");
-    let roundtrip_lean_path =
-        repo_root.join("verification/gpu-lower/proofs/NobleLapSymbolicRoundtrip.lean");
-    let x86_diff_lean_path =
-        repo_root.join("verification/gpu-lower/proofs/X86_64EncodingDiff.lean");
-    let a64_diff_lean_path =
-        repo_root.join("verification/gpu-lower/proofs/Aarch64EncodingDiff.lean");
+    let read_rel = |rel: &str| -> Result<String, String> {
+        let path = repo_root.join(rel);
+        fs::read_to_string(&path).map_err(|e| format!("failed reading {}: {e}", path.display()))
+    };
 
-    let x86_rs = fs::read_to_string(&x86_rs_path)
-        .map_err(|e| format!("failed reading {}: {e}", x86_rs_path.display()))?;
-    let a64_rs = fs::read_to_string(&a64_rs_path)
-        .map_err(|e| format!("failed reading {}: {e}", a64_rs_path.display()))?;
-    let roundtrip_lean = fs::read_to_string(&roundtrip_lean_path)
-        .map_err(|e| format!("failed reading {}: {e}", roundtrip_lean_path.display()))?;
-    let x86_diff_lean = fs::read_to_string(&x86_diff_lean_path)
-        .map_err(|e| format!("failed reading {}: {e}", x86_diff_lean_path.display()))?;
-    let a64_diff_lean = fs::read_to_string(&a64_diff_lean_path)
-        .map_err(|e| format!("failed reading {}: {e}", a64_diff_lean_path.display()))?;
+    let x86_rs = read_rel("crates/noble-isa-lap/src/x86_typed.rs")?;
+    let a64_rs = read_rel("crates/noble-isa-lap/src/aarch64_typed.rs")?;
+    let roundtrip_lean = read_rel("verification/gpu-lower/proofs/NobleLapSymbolicRoundtrip.lean")?;
+    let x86_diff_lean = read_rel("verification/gpu-lower/proofs/X86_64EncodingDiff.lean")?;
+    let a64_diff_lean = read_rel("verification/gpu-lower/proofs/Aarch64EncodingDiff.lean")?;
 
     let mut violations = Vec::new();
 
@@ -334,14 +293,16 @@ pub fn check_lap_constructor_audit(repo_root: &Path) -> Result<LapConstructorAud
     let lean_a64_pure = extract_lean_string_list(&roundtrip_lean, "coveredA64PureTags")?;
     let lean_a64_ext = extract_lean_string_list(&roundtrip_lean, "coveredA64ExtTags")?;
 
-    let mut lean_x86_union = BTreeSet::new();
-    for t in lean_x86_base.iter().chain(lean_x86_ext.iter()) {
-        lean_x86_union.insert(t.clone());
-    }
-    let mut lean_a64_union = BTreeSet::new();
-    for t in lean_a64_pure.iter().chain(lean_a64_ext.iter()) {
-        lean_a64_union.insert(t.clone());
-    }
+    let lean_x86_union: BTreeSet<String> = lean_x86_base
+        .iter()
+        .chain(lean_x86_ext.iter())
+        .cloned()
+        .collect();
+    let lean_a64_union: BTreeSet<String> = lean_a64_pure
+        .iter()
+        .chain(lean_a64_ext.iter())
+        .cloned()
+        .collect();
 
     let mut check_missing = |required: &BTreeSet<String>,
                              present: &BTreeSet<String>,
@@ -392,25 +353,29 @@ pub fn check_lap_constructor_audit(repo_root: &Path) -> Result<LapConstructorAud
     // 7. Cross-check differential drivers (`X86_64EncodingDiff.lean` & `Aarch64EncodingDiff.lean`)
     let x86_diff_tags = extract_diff_driver_tags(&x86_diff_lean);
     let a64_diff_tags = extract_diff_driver_tags(&a64_diff_lean);
-    if x86_diff_tags.len() < 27 {
-        violations.push(LapAuditViolation {
-            code: E_LAP_DIFF_COVERAGE_MISSING.to_string(),
-            subject: "X86_64EncodingDiff.lean".to_string(),
-            detail: format!(
-                "X86_64EncodingDiff.lean defines only {} dispatch tags (expected >= 27 base X86Inst forms)",
-                x86_diff_tags.len()
-            ),
-        });
-    }
-    if a64_diff_tags.len() < 25 {
-        violations.push(LapAuditViolation {
-            code: E_LAP_DIFF_COVERAGE_MISSING.to_string(),
-            subject: "Aarch64EncodingDiff.lean".to_string(),
-            detail: format!(
-                "Aarch64EncodingDiff.lean defines only {} dispatch tags (expected >= 25 A64Instr forms)",
-                a64_diff_tags.len()
-            ),
-        });
+    for (file, count, min_expected, form_label) in [
+        (
+            "X86_64EncodingDiff.lean",
+            x86_diff_tags.len(),
+            27usize,
+            "base X86Inst",
+        ),
+        (
+            "Aarch64EncodingDiff.lean",
+            a64_diff_tags.len(),
+            25usize,
+            "A64Instr",
+        ),
+    ] {
+        if count < min_expected {
+            violations.push(LapAuditViolation {
+                code: E_LAP_DIFF_COVERAGE_MISSING.to_string(),
+                subject: file.to_string(),
+                detail: format!(
+                    "{file} defines only {count} dispatch tags (expected >= {min_expected} {form_label} forms)"
+                ),
+            });
+        }
     }
 
     Ok(LapConstructorAuditReport {

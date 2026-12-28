@@ -29,15 +29,15 @@ pub(crate) fn run_cmd_checked(
     let out = cmd
         .output()
         .map_err(|e| format!("failed spawning {spawn_ctx}: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
+    match out.status.success() {
+        true => Ok(out),
+        false => Err(format!(
             "{}\n{}\n{}",
             fail_header(out.status.code()),
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
-        ));
+        )),
     }
-    Ok(out)
 }
 
 fn find_namespace_and_cut(src: &str) -> Option<(String, usize)> {
@@ -104,11 +104,13 @@ pub fn run_pcc_safety_diagnose_cli(repo_root: &Path, args: &[String]) -> Result<
         }
     }
 
+    const USAGE: &str =
+        "usage: --lean-bin <lean> --olean-dir <dir> [--consumer-lean <file.lean>] <kernel.nssa>...";
     let (Some(lean_bin), Some(olean_dir)) = (lean_bin, olean_dir) else {
-        return Err("usage: --lean-bin <lean> --olean-dir <dir> [--consumer-lean <file.lean>] <kernel.nssa>...".to_string());
+        return Err(USAGE.to_string());
     };
     if kernels.is_empty() && consumer_lean_opt.is_none() {
-        return Err("usage: --lean-bin <lean> --olean-dir <dir> [--consumer-lean <file.lean>] <kernel.nssa>...".to_string());
+        return Err(USAGE.to_string());
     }
 
     let noble_lower = resolve_noble_binary(noble_lower_opt, repo_root, "noble-lower")?;

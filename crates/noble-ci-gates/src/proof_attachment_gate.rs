@@ -293,7 +293,8 @@ fn meta_is_test_attr(meta: &Meta) -> bool {
                 return true;
             }
             if list.path.is_ident("cfg_attr") {
-                let segments = split_top_level_commas(list.tokens.clone());
+                let segments =
+                    crate::verus_ast_gate::split_top_level_commas(list.tokens.clone(), false);
                 for seg in segments.into_iter().skip(1) {
                     let mut ts = TokenStream::new();
                     ts.extend(seg);
@@ -366,25 +367,6 @@ fn flatten_tokens(stream: TokenStream) -> Vec<FlatTok> {
         }
     }
     out
-}
-
-fn split_top_level_commas(stream: TokenStream) -> Vec<Vec<TokenTree>> {
-    let mut parts = Vec::new();
-    let mut cur = Vec::new();
-    for tt in stream {
-        if matches!(&tt, TokenTree::Punct(p) if p.as_char() == ',') {
-            if !cur.is_empty() {
-                parts.push(cur);
-                cur = Vec::new();
-            }
-        } else {
-            cur.push(tt);
-        }
-    }
-    if !cur.is_empty() {
-        parts.push(cur);
-    }
-    parts
 }
 
 fn split_flat_commas(tokens: &[FlatTok]) -> Vec<Vec<FlatTok>> {
@@ -525,6 +507,21 @@ fn collect_idents_from_flat(tokens: &[FlatTok], out: &mut BTreeSet<String>) {
     }
 }
 
+fn bang_macro_arg_group(tts: &[TokenTree], idx: usize) -> Option<&proc_macro2::Group> {
+    if !matches!(tts.get(idx + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!') {
+        return None;
+    }
+    match tts.get(idx + 2) {
+        Some(TokenTree::Group(g)) => Some(g),
+        _ => None,
+    }
+}
+
+fn group_has_nontrivial_expr(g: &proc_macro2::Group, require_non_empty: bool) -> bool {
+    let inner = flatten_tokens(g.stream());
+    (!require_non_empty || !inner.is_empty()) && !is_trivially_true_expr(&inner)
+}
+
 fn stream_has_nontrivial_assertion(stream: TokenStream) -> bool {
     let tts: Vec<TokenTree> = stream.into_iter().collect();
     let mut i = 0usize;
@@ -535,21 +532,17 @@ fn stream_has_nontrivial_assertion(stream: TokenStream) -> bool {
                 let name = raw.strip_prefix("r#").unwrap_or(&raw);
                 match name {
                     "assert" => {
-                        if let Some(TokenTree::Group(g)) = tts.get(i + 1) {
-                            if g.delimiter() == Delimiter::Parenthesis {
-                                let inner = flatten_tokens(g.stream());
-                                if !is_trivially_true_expr(&inner) {
-                                    return true;
-                                }
+                        let hit = match tts.get(i + 1) {
+                            Some(TokenTree::Group(g))
+                                if g.delimiter() == Delimiter::Parenthesis =>
+                            {
+                                group_has_nontrivial_expr(g, false)
                             }
-                        } else if matches!(tts.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
-                        {
-                            if let Some(TokenTree::Group(g)) = tts.get(i + 2) {
-                                let inner = flatten_tokens(g.stream());
-                                if !is_trivially_true_expr(&inner) {
-                                    return true;
-                                }
-                            }
+                            _ => bang_macro_arg_group(&tts, i)
+                                .is_some_and(|g| group_has_nontrivial_expr(g, false)),
+                        };
+                        if hit {
+                            return true;
                         }
                     }
                     "assert_by"
@@ -559,21 +552,16 @@ fn stream_has_nontrivial_assertion(stream: TokenStream) -> bool {
                     | "assert_bit_vector"
                     | "assert_nonlinear_by" => {
                         if let Some(TokenTree::Group(g)) = tts.get(i + 1) {
-                            let inner = flatten_tokens(g.stream());
-                            if !inner.is_empty() && !is_trivially_true_expr(&inner) {
+                            if group_has_nontrivial_expr(g, true) {
                                 return true;
                             }
                         }
                     }
                     "assert_eq" | "assert_ne" => {
-                        if matches!(tts.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+                        if bang_macro_arg_group(&tts, i)
+                            .is_some_and(|g| !flatten_tokens(g.stream()).is_empty())
                         {
-                            if let Some(TokenTree::Group(g)) = tts.get(i + 2) {
-                                let inner = flatten_tokens(g.stream());
-                                if !inner.is_empty() {
-                                    return true;
-                                }
-                            }
+                            return true;
                         }
                     }
                     _ => {}
@@ -715,7 +703,8 @@ fn extract_verus_spec_clauses_from_attrs(
             }
         } else if attr.path().is_ident("cfg_attr") {
             if let Meta::List(list) = &attr.meta {
-                let segs = split_top_level_commas(list.tokens.clone());
+                let segs =
+                    crate::verus_ast_gate::split_top_level_commas(list.tokens.clone(), false);
                 for seg in segs.into_iter().skip(1) {
                     if let Some(TokenTree::Ident(id)) = seg.first() {
                         if id == "verus_spec" {
@@ -1222,7 +1211,8 @@ fn is_const_expr(expr: &Expr) -> bool {
                 .map(|seg| seg.ident.to_string())
                 .unwrap_or_default();
             if mac_name == "vec" {
-                let parts = split_top_level_commas(em.mac.tokens.clone());
+                let parts =
+                    crate::verus_ast_gate::split_top_level_commas(em.mac.tokens.clone(), false);
                 if parts.is_empty() {
                     return true;
                 }
@@ -1327,33 +1317,34 @@ fn method_enforces_result(name: &str) -> bool {
     matches!(name, "unwrap" | "expect" | "unwrap_err" | "expect_err")
 }
 
+const PURE_OBSERVER_OR_COMBINATOR_METHODS: &[&str] = &[
+    "is_ok",
+    "is_err",
+    "is_some",
+    "is_none",
+    "ok",
+    "err",
+    "map",
+    "map_err",
+    "and_then",
+    "or_else",
+    "as_ref",
+    "as_mut",
+    "as_deref",
+    "cloned",
+    "copied",
+    "unwrap_or",
+    "unwrap_or_default",
+    "unwrap_or_else",
+    "into",
+    "to_owned",
+    "to_string",
+    "inspect",
+    "inspect_err",
+];
+
 fn method_is_pure_observer_or_combinator(name: &str) -> bool {
-    matches!(
-        name,
-        "is_ok"
-            | "is_err"
-            | "is_some"
-            | "is_none"
-            | "ok"
-            | "err"
-            | "map"
-            | "map_err"
-            | "and_then"
-            | "or_else"
-            | "as_ref"
-            | "as_mut"
-            | "as_deref"
-            | "cloned"
-            | "copied"
-            | "unwrap_or"
-            | "unwrap_or_default"
-            | "unwrap_or_else"
-            | "into"
-            | "to_owned"
-            | "to_string"
-            | "inspect"
-            | "inspect_err"
-    )
+    PURE_OBSERVER_OR_COMBINATOR_METHODS.contains(&name)
 }
 
 fn collect_debug_assert_fallback_calls(stream: TokenStream, out: &mut BTreeSet<String>) {
@@ -1387,6 +1378,24 @@ impl ProdCallCollector {
         }
     }
 
+    fn walk_if_live_fn(&mut self, attrs: &[Attribute], sig: &syn::Signature, block: &Block) {
+        if !(attrs_is_cfg_test(attrs) || fn_has_test_attr(attrs)) {
+            self.walk_block(block, !matches!(sig.output, ReturnType::Default), false);
+        }
+    }
+
+    fn walk_if_live_expr(&mut self, attrs: &[Attribute], expr: &Expr) {
+        if !attrs_is_cfg_test(attrs) {
+            self.walk_expr(expr, true, false);
+        }
+    }
+
+    fn walk_if_live_macro(&mut self, attrs: &[Attribute], mac: &Macro) {
+        if !attrs_is_cfg_test(attrs) {
+            self.walk_macro(mac, false, false);
+        }
+    }
+
     fn walk_item(&mut self, item: &Item) {
         match item {
             Item::Use(_) => {
@@ -1394,45 +1403,22 @@ impl ProdCallCollector {
                 // production attachment (`E_PROOF_UNATTACHED_TO_PROD`).
             }
             Item::Mod(m) => {
-                if attrs_is_cfg_test(&m.attrs) {
-                    return;
-                }
-                if let Some((_, sub_items)) = &m.content {
-                    self.walk_items(sub_items);
+                if !attrs_is_cfg_test(&m.attrs) {
+                    if let Some((_, sub_items)) = &m.content {
+                        self.walk_items(sub_items);
+                    }
                 }
             }
-            Item::Fn(f) => {
-                if attrs_is_cfg_test(&f.attrs) || fn_has_test_attr(&f.attrs) {
-                    return;
-                }
-                let returns_value = !matches!(f.sig.output, ReturnType::Default);
-                self.walk_block(&f.block, returns_value, false);
-            }
+            Item::Fn(f) => self.walk_if_live_fn(&f.attrs, &f.sig, &f.block),
             Item::Impl(imp) => {
                 if attrs_is_cfg_test(&imp.attrs) {
                     return;
                 }
                 for impl_item in &imp.items {
                     match impl_item {
-                        ImplItem::Fn(m) => {
-                            if attrs_is_cfg_test(&m.attrs) || fn_has_test_attr(&m.attrs) {
-                                continue;
-                            }
-                            let returns_value = !matches!(m.sig.output, ReturnType::Default);
-                            self.walk_block(&m.block, returns_value, false);
-                        }
-                        ImplItem::Const(c) => {
-                            if attrs_is_cfg_test(&c.attrs) {
-                                continue;
-                            }
-                            self.walk_expr(&c.expr, true, false);
-                        }
-                        ImplItem::Macro(m) => {
-                            if attrs_is_cfg_test(&m.attrs) {
-                                continue;
-                            }
-                            self.walk_macro(&m.mac, false, false);
-                        }
+                        ImplItem::Fn(m) => self.walk_if_live_fn(&m.attrs, &m.sig, &m.block),
+                        ImplItem::Const(c) => self.walk_if_live_expr(&c.attrs, &c.expr),
+                        ImplItem::Macro(m) => self.walk_if_live_macro(&m.attrs, &m.mac),
                         ImplItem::Type(_) | ImplItem::Verbatim(_) => {}
                         _ => {}
                     }
@@ -1444,34 +1430,15 @@ impl ProdCallCollector {
                 }
                 for ti in &tr.items {
                     if let syn::TraitItem::Fn(m) = ti {
-                        if attrs_is_cfg_test(&m.attrs) || fn_has_test_attr(&m.attrs) {
-                            continue;
-                        }
                         if let Some(block) = &m.default {
-                            let returns_value = !matches!(m.sig.output, ReturnType::Default);
-                            self.walk_block(block, returns_value, false);
+                            self.walk_if_live_fn(&m.attrs, &m.sig, block);
                         }
                     }
                 }
             }
-            Item::Const(c) => {
-                if attrs_is_cfg_test(&c.attrs) {
-                    return;
-                }
-                self.walk_expr(&c.expr, true, false);
-            }
-            Item::Static(s) => {
-                if attrs_is_cfg_test(&s.attrs) {
-                    return;
-                }
-                self.walk_expr(&s.expr, true, false);
-            }
-            Item::Macro(m) => {
-                if attrs_is_cfg_test(&m.attrs) {
-                    return;
-                }
-                self.walk_macro(&m.mac, false, false);
-            }
+            Item::Const(c) => self.walk_if_live_expr(&c.attrs, &c.expr),
+            Item::Static(s) => self.walk_if_live_expr(&s.attrs, &s.expr),
+            Item::Macro(m) => self.walk_if_live_macro(&m.attrs, &m.mac),
             _ => {}
         }
     }
@@ -1579,7 +1546,7 @@ impl ProdCallCollector {
         };
 
         let calls_before = self.calls.len();
-        let parts = split_top_level_commas(mac.tokens.clone());
+        let parts = crate::verus_ast_gate::split_top_level_commas(mac.tokens.clone(), false);
         for part in parts {
             let mut ts = TokenStream::new();
             ts.extend(part);
@@ -1718,16 +1685,15 @@ impl ProdCallCollector {
                     }
                 }
             }
-            Expr::While(w) => {
-                if !attrs_is_cfg_test(&w.attrs) {
-                    self.walk_expr(&w.cond, true, in_debug_assert);
-                    self.walk_block(&w.body, false, in_debug_assert);
-                }
-            }
-            Expr::ForLoop(fl) => {
-                if !attrs_is_cfg_test(&fl.attrs) {
-                    self.walk_expr(&fl.expr, true, in_debug_assert);
-                    self.walk_block(&fl.body, false, in_debug_assert);
+            Expr::While(_) | Expr::ForLoop(_) => {
+                let (attrs, head, body) = match expr {
+                    Expr::While(w) => (&w.attrs, &*w.cond, &w.body),
+                    Expr::ForLoop(fl) => (&fl.attrs, &*fl.expr, &fl.body),
+                    _ => return,
+                };
+                if !attrs_is_cfg_test(attrs) {
+                    self.walk_expr(head, true, in_debug_assert);
+                    self.walk_block(body, false, in_debug_assert);
                 }
             }
             Expr::Loop(lp) => {
@@ -2126,6 +2092,38 @@ fn push_finding(
     });
 }
 
+fn check_safe_rel_path(
+    rel: &str,
+    code: &'static str,
+    entry_label: &str,
+    findings: &mut Vec<ProofAttachmentFinding>,
+) -> bool {
+    if let Err(err) = validate_safe_rel_path(rel) {
+        push_finding(findings, code, rel, format!("{entry_label}: {err}"));
+        return false;
+    }
+    true
+}
+
+fn require_non_empty_fn_list(
+    list: &[String],
+    field_name: &str,
+    path: &str,
+    entry_label: &str,
+    findings: &mut Vec<ProofAttachmentFinding>,
+) -> bool {
+    if list.is_empty() {
+        push_finding(
+            findings,
+            "E_PROOF_UNATTACHED",
+            path,
+            format!("{entry_label}: `{field_name}` must be non-empty"),
+        );
+        return false;
+    }
+    true
+}
+
 fn validate_verus_entry_path(
     rel: &str,
     field_name: &str,
@@ -2133,13 +2131,7 @@ fn validate_verus_entry_path(
     entry_label: &str,
     findings: &mut Vec<ProofAttachmentFinding>,
 ) -> bool {
-    if let Err(err) = validate_safe_rel_path(rel) {
-        push_finding(
-            findings,
-            "E_PROOF_UNATTACHED",
-            rel,
-            format!("{entry_label}: {err}"),
-        );
+    if !check_safe_rel_path(rel, "E_PROOF_UNATTACHED", entry_label, findings) {
         return false;
     }
     if !path_is_inside_verus_crates(rel, verus_crates) {
@@ -2267,22 +2259,15 @@ fn verify_verus_attachment_for_entry(
         return;
     }
 
-    if verus_prod_fns.is_empty() {
-        push_finding(
-            findings,
-            "E_PROOF_UNATTACHED",
-            vf,
-            format!("{entry_label}: `verus_prod_fns` must be non-empty"),
-        );
-        return;
-    }
-    if verus_witness_fns.is_empty() {
-        push_finding(
-            findings,
-            "E_PROOF_UNATTACHED",
+    if !require_non_empty_fn_list(verus_prod_fns, "verus_prod_fns", vf, entry_label, findings)
+        || !require_non_empty_fn_list(
+            verus_witness_fns,
+            "verus_witness_fns",
             wf,
-            format!("{entry_label}: `verus_witness_fns` must be non-empty"),
-        );
+            entry_label,
+            findings,
+        )
+    {
         return;
     }
 
@@ -2468,13 +2453,12 @@ fn verify_verus_attachment_for_entry(
     }
 
     for caller_rel in prod_caller_files {
-        if let Err(err) = validate_safe_rel_path(caller_rel) {
-            push_finding(
-                findings,
-                "E_PROOF_UNATTACHED_TO_PROD",
-                caller_rel,
-                format!("{entry_label}: {err}"),
-            );
+        if !check_safe_rel_path(
+            caller_rel,
+            "E_PROOF_UNATTACHED_TO_PROD",
+            entry_label,
+            findings,
+        ) {
             continue;
         }
         let is_src_file = (caller_rel.contains("/src/") || caller_rel.starts_with("src/"))
@@ -2616,11 +2600,12 @@ pub fn check_proof_attachment_with_ledger(
 
     let mut findings = Vec::new();
     if schema != UNIT_TEST_PROOF_LEDGER_SCHEMA {
-        findings.push(ProofAttachmentFinding {
-            code: "E_PROOF_LEDGER_SCHEMA".to_string(),
-            path: ledger_display.clone(),
-            detail: format!("expected schema `{UNIT_TEST_PROOF_LEDGER_SCHEMA}`, got `{schema}`"),
-        });
+        push_finding(
+            &mut findings,
+            "E_PROOF_LEDGER_SCHEMA",
+            &ledger_display,
+            format!("expected schema `{UNIT_TEST_PROOF_LEDGER_SCHEMA}`, got `{schema}`"),
+        );
     }
 
     // (a) Count exact `src/` unit tests across crates/*/src, tools/*/src, xtask/src via `syn`
@@ -2677,22 +2662,24 @@ pub fn check_proof_attachment_with_ledger(
         }
         let vc_src = repo_root.join(vc).join("src");
         if !vc_src.is_dir() {
-            findings.push(ProofAttachmentFinding {
-                code: "E_PROOF_CHEAT_DETECTED".to_string(),
-                path: vc.clone(),
-                detail: format!("declared verus crate missing `src/` directory: `{vc}`"),
-            });
+            push_finding(
+                &mut findings,
+                "E_PROOF_CHEAT_DETECTED",
+                vc,
+                format!("declared verus crate missing `src/` directory: `{vc}`"),
+            );
             continue;
         }
         let mut vc_files = Vec::new();
         collect_rs_files_recursive(&vc_src, &mut vc_files)?;
         vc_files.sort();
         if vc_files.is_empty() {
-            findings.push(ProofAttachmentFinding {
-                code: "E_PROOF_CHEAT_DETECTED".to_string(),
-                path: vc.clone(),
-                detail: format!("declared verus crate contains zero `.rs` files: `{vc}`"),
-            });
+            push_finding(
+                &mut findings,
+                "E_PROOF_CHEAT_DETECTED",
+                vc,
+                format!("declared verus crate contains zero `.rs` files: `{vc}`"),
+            );
             continue;
         }
         verus_crates_audited += 1;
@@ -2706,30 +2693,26 @@ pub fn check_proof_attachment_with_ledger(
                 Ok(hygiene) => {
                     verus_files_audited += 1;
                     for tok in hygiene.forbidden_token_findings {
-                        findings.push(ProofAttachmentFinding {
-                            code: "E_PROOF_CHEAT_DETECTED".to_string(),
-                            path: tok.file,
-                            detail: format!(
+                        push_finding(
+                            &mut findings,
+                            "E_PROOF_CHEAT_DETECTED",
+                            &tok.file,
+                            format!(
                                 "line {} col {}: {:?} ({})",
                                 tok.line, tok.column, tok.kind, tok.detail
                             ),
-                        });
+                        );
                     }
                     for cfg in hygiene.cfg_bypass_findings {
-                        findings.push(ProofAttachmentFinding {
-                            code: "E_PROOF_CHEAT_DETECTED".to_string(),
-                            path: cfg.file,
-                            detail: format!("line {} col {}: {}", cfg.line, cfg.column, cfg.detail),
-                        });
+                        push_finding(
+                            &mut findings,
+                            "E_PROOF_CHEAT_DETECTED",
+                            &cfg.file,
+                            format!("line {} col {}: {}", cfg.line, cfg.column, cfg.detail),
+                        );
                     }
                 }
-                Err(e) => {
-                    findings.push(ProofAttachmentFinding {
-                        code: "E_PROOF_CHEAT_DETECTED".to_string(),
-                        path: rel,
-                        detail: e,
-                    });
-                }
+                Err(e) => push_finding(&mut findings, "E_PROOF_CHEAT_DETECTED", &rel, e),
             }
         }
     }
@@ -2815,13 +2798,7 @@ pub fn check_proof_attachment_with_ledger(
                     );
                     continue;
                 };
-                if let Err(err) = validate_safe_rel_path(lf) {
-                    push_finding(
-                        &mut findings,
-                        "E_PROOF_UNATTACHED",
-                        lf,
-                        format!("{entry_label}: {err}"),
-                    );
+                if !check_safe_rel_path(lf, "E_PROOF_UNATTACHED", &entry_label, &mut findings) {
                     continue;
                 }
                 if !lf.starts_with("verification/gpu-lower/proofs/") || !lf.ends_with(".lean") {
@@ -2835,15 +2812,13 @@ pub fn check_proof_attachment_with_ledger(
                     );
                     continue;
                 }
-                if lean_theorems.is_empty() {
-                    push_finding(
-                        &mut findings,
-                        "E_PROOF_UNATTACHED",
-                        lf,
-                        format!(
-                            "{entry_label}: `LeanTripleKernel` entry requires non-empty `lean_theorems`"
-                        ),
-                    );
+                if !require_non_empty_fn_list(
+                    lean_theorems,
+                    "lean_theorems",
+                    lf,
+                    &entry_label,
+                    &mut findings,
+                ) {
                     continue;
                 }
                 let Some(lean_src) =
@@ -2922,13 +2897,12 @@ pub fn check_proof_attachment_with_ledger(
                     );
                     continue;
                 };
-                if let Err(err) = validate_safe_rel_path(io_file) {
-                    push_finding(
-                        &mut findings,
-                        "E_PROOF_PURE_TEST_SMUGGLED_TO_TESTS",
-                        io_file,
-                        format!("{entry_label}: {err}"),
-                    );
+                if !check_safe_rel_path(
+                    io_file,
+                    "E_PROOF_PURE_TEST_SMUGGLED_TO_TESTS",
+                    &entry_label,
+                    &mut findings,
+                ) {
                     continue;
                 }
                 let in_tests_dir = (io_file.contains("/tests/") || io_file.starts_with("tests/"))

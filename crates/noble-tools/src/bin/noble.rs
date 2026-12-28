@@ -34,13 +34,13 @@ use noble_tools::stdlib_ffi_pack::{
 };
 use noble_tools::two_level_guard::{run_two_level_spec_guard, TwoLevelGuardReport};
 use noble_tools::valence_bridge::{
-    export_valence_cache_for_nssa, guard_nssa_with_fastvc_cache_and_hints,
-    parse_and_validate_distilled_hints_json, parse_and_validate_valence_cache_json,
-    DistilledHintMatch, DistilledHintStore, DistilledHintsLookupReport, FastVcDiagnostic,
-    FastVcReport, NssaGuardDiagnostic, NssaGuardReport, NssaGuardedFunction, ValenceBridgeError,
-    ValenceCacheFunctionLookup, ValenceCacheLookupReport, GUARD_NSSA_BATCH_SCHEMA_V1,
-    MAX_DISTILLED_HINTS_BYTES, MAX_GUARD_NSSA_BYTES, MAX_VALENCE_CACHE_BYTES,
-    MAX_VALENCE_EVIDENCE_BYTES,
+    export_valence_cache_for_nssa, extract_ct_secret_params,
+    guard_nssa_with_fastvc_cache_and_hints, parse_and_validate_distilled_hints_json,
+    parse_and_validate_valence_cache_json, DistilledHintMatch, DistilledHintStore,
+    DistilledHintsLookupReport, FastVcDiagnostic, FastVcReport, NssaGuardDiagnostic,
+    NssaGuardReport, NssaGuardedFunction, ValenceBridgeError, ValenceCacheFunctionLookup,
+    ValenceCacheLookupReport, GUARD_NSSA_BATCH_SCHEMA_V1, MAX_DISTILLED_HINTS_BYTES,
+    MAX_GUARD_NSSA_BYTES, MAX_VALENCE_CACHE_BYTES, MAX_VALENCE_EVIDENCE_BYTES,
 };
 use noble_tools::workflow_cli::{
     is_unpkg_magic, verify_unpkg_structural_bytes, E_NPKG_PROOF_REQUIRED, E_UNPKG_NOT_NPKG,
@@ -160,6 +160,14 @@ impl CliError {
             code,
             message: message.into(),
             exit_code: 1,
+        }
+    }
+
+    fn help(cmd: &str) -> Self {
+        Self {
+            code: "E_NOBLE_CLI_HELP",
+            message: format!("see usage for `{cmd}`"),
+            exit_code: 0,
         }
     }
 }
@@ -319,24 +327,27 @@ fn map_view_err(err: noble_tools::view::ViewError) -> CliError {
     }
 }
 
+fn should_passthrough_with_help(
+    explicit_bin_dir: Option<&Path>,
+    rest: &[String],
+    subcommands: &[&str],
+) -> bool {
+    let first = rest.first().map(String::as_str);
+    (explicit_bin_dir.is_some() && matches!(first, Some("--help" | "-h")))
+        || first.is_some_and(|s| subcommands.contains(&s))
+}
+
 fn should_passthrough_build(explicit_bin_dir: Option<&Path>, rest: &[String]) -> bool {
-    if explicit_bin_dir.is_some()
-        && matches!(
-            rest.first().map(String::as_str),
-            Some("--help") | Some("-h")
-        )
-    {
-        return true;
-    }
-    matches!(
-        rest.first().map(String::as_str),
-        Some(
-            "compile-store-world"
-                | "compile-store-world-regalloc"
-                | "build-unikernel"
-                | "lower-nssa"
-                | "lower-store-world"
-        )
+    should_passthrough_with_help(
+        explicit_bin_dir,
+        rest,
+        &[
+            "compile-store-world",
+            "compile-store-world-regalloc",
+            "build-unikernel",
+            "lower-nssa",
+            "lower-store-world",
+        ],
     )
 }
 
@@ -355,18 +366,29 @@ fn should_passthrough_verify(rest: &[String]) -> bool {
 }
 
 fn should_passthrough_pack(explicit_bin_dir: Option<&Path>, rest: &[String]) -> bool {
-    if explicit_bin_dir.is_some()
-        && matches!(
-            rest.first().map(String::as_str),
-            Some("--help") | Some("-h")
-        )
-    {
-        return true;
-    }
-    matches!(
-        rest.first().map(String::as_str),
-        Some("pack-so" | "pack-fat" | "pack-elf" | "sign")
+    should_passthrough_with_help(
+        explicit_bin_dir,
+        rest,
+        &["pack-so", "pack-fat", "pack-elf", "sign"],
     )
+}
+
+fn dispatch_or_workflow(
+    passthrough: bool,
+    bin: SiblingBinary,
+    explicit_bin_dir: Option<&Path>,
+    rest: &[String],
+    workflow_fn: fn(
+        &[String],
+        Option<&Path>,
+    ) -> Result<(), noble_tools::workflow_cli::WorkflowError>,
+) -> Result<u8, CliError> {
+    if passthrough {
+        cmd_dispatch(bin, &[], explicit_bin_dir, rest)
+    } else {
+        workflow_fn(rest, explicit_bin_dir).map_err(map_workflow_err)?;
+        Ok(0)
+    }
 }
 
 fn should_passthrough_pack_unpkg(rest: &[String]) -> bool {
@@ -501,20 +523,13 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
             cmd_ouroboros(rest)?;
             Ok(0)
         }
-        "build" => {
-            if should_passthrough_build(explicit_bin_dir.as_deref(), rest) {
-                cmd_dispatch(
-                    SiblingBinary::NobleLower,
-                    &[],
-                    explicit_bin_dir.as_deref(),
-                    rest,
-                )
-            } else {
-                noble_tools::workflow_cli::cmd_workflow_build(rest, explicit_bin_dir.as_deref())
-                    .map_err(map_workflow_err)?;
-                Ok(0)
-            }
-        }
+        "build" => dispatch_or_workflow(
+            should_passthrough_build(explicit_bin_dir.as_deref(), rest),
+            SiblingBinary::NobleLower,
+            explicit_bin_dir.as_deref(),
+            rest,
+            noble_tools::workflow_cli::cmd_workflow_build,
+        ),
         "verify" => {
             if should_passthrough_verify(rest) {
                 cmd_dispatch_verify(explicit_bin_dir.as_deref(), rest)
@@ -524,20 +539,13 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
                 Ok(0)
             }
         }
-        "pack" => {
-            if should_passthrough_pack(explicit_bin_dir.as_deref(), rest) {
-                cmd_dispatch(
-                    SiblingBinary::NoblePack,
-                    &[],
-                    explicit_bin_dir.as_deref(),
-                    rest,
-                )
-            } else {
-                noble_tools::workflow_cli::cmd_workflow_pack(rest, explicit_bin_dir.as_deref())
-                    .map_err(map_workflow_err)?;
-                Ok(0)
-            }
-        }
+        "pack" => dispatch_or_workflow(
+            should_passthrough_pack(explicit_bin_dir.as_deref(), rest),
+            SiblingBinary::NoblePack,
+            explicit_bin_dir.as_deref(),
+            rest,
+            noble_tools::workflow_cli::cmd_workflow_pack,
+        ),
         "pack-unpkg" => {
             if should_passthrough_pack_unpkg(rest) {
                 let prefix = if rest.iter().any(|a| a == "--config") {
@@ -2393,30 +2401,48 @@ fn cutoff_metadata(decision: &SemanticCutoffDecision) -> (&'static str, bool, bo
     }
 }
 
-fn cmd_recipe(args: &[String]) -> Result<(), CliError> {
+fn dispatch_subcommand_table(
+    args: &[String],
+    cmd_name: &str,
+    expected_desc: &str,
+    print_usage: fn(),
+    handlers: &[(&str, fn(&[String]) -> Result<(), CliError>)],
+) -> Result<(), CliError> {
     let Some(action) = args.first().map(String::as_str) else {
-        print_recipe_usage();
-        return Err(CliError::usage(
-            "missing action for `noble recipe` (expected inspect | cutoff | verify | replay-alpha)",
-        ));
+        print_usage();
+        return Err(CliError::usage(format!(
+            "missing action for `{cmd_name}` (expected {expected_desc})"
+        )));
     };
     let rest = &args[1..];
-    match action {
-        "-h" | "--help" | "help" => {
-            print_recipe_usage();
-            Ok(())
-        }
-        "inspect" => cmd_recipe_inspect(rest),
-        "cutoff" => cmd_recipe_cutoff(rest),
-        "verify" => cmd_recipe_verify(rest),
-        "replay-alpha" => cmd_recipe_replay_alpha(rest),
-        other => {
-            print_recipe_usage();
-            Err(CliError::usage(format!(
-                "unknown `noble recipe` action `{other}`"
-            )))
+    if matches!(action, "-h" | "--help" | "help") {
+        print_usage();
+        return Ok(());
+    }
+    for &(name, handler) in handlers {
+        if action == name {
+            return handler(rest);
         }
     }
+    print_usage();
+    Err(CliError::usage(format!(
+        "unknown `{cmd_name}` action `{action}`"
+    )))
+}
+
+fn cmd_recipe(args: &[String]) -> Result<(), CliError> {
+    dispatch_subcommand_table(
+        args,
+        "noble recipe",
+        "inspect | cutoff | verify | replay-alpha",
+        print_recipe_usage,
+        &[
+            ("inspect", cmd_recipe_inspect),
+            ("cutoff", cmd_recipe_cutoff),
+            ("verify", cmd_recipe_verify),
+            ("replay-alpha", cmd_recipe_replay_alpha),
+        ],
+    )
 }
 
 fn parse_flag_value(
@@ -2817,6 +2843,21 @@ fn cmd_recipe_verify(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
+fn resolve_optional_blake3_hex64(
+    opt: Option<String>,
+    field: &str,
+    default_fn: impl FnOnce() -> String,
+) -> Result<String, CliError> {
+    match opt {
+        Some(hex) => {
+            validate_blake3_hex64(&hex, field)
+                .map_err(|err| CliError::fail(err.code, err.message))?;
+            Ok(hex)
+        }
+        None => Ok(default_fn()),
+    }
+}
+
 fn cmd_recipe_replay_alpha(args: &[String]) -> Result<(), CliError> {
     let mut input_path: Option<PathBuf> = None;
     let mut from_ident: Option<String> = None;
@@ -2869,34 +2910,16 @@ fn cmd_recipe_replay_alpha(args: &[String]) -> Result<(), CliError> {
     let parent_canon = compute_alpha_canonical_ssa_blake3(&src);
     let expected_canon = compute_alpha_canonical_ssa_blake3(&renamed);
 
-    let resolved_contract = match contract_id {
-        Some(hex) => {
-            validate_blake3_hex64(&hex, "contract_id")
-                .map_err(|err| CliError::fail(err.code, err.message))?;
-            hex
-        }
-        None => {
-            encode_hex(blake3::hash(b"noble-recipe-replay-alpha/default-contract/v1").as_bytes())
-        }
-    };
-    let resolved_abi = match abi_id {
-        Some(hex) => {
-            validate_blake3_hex64(&hex, "abi_id")
-                .map_err(|err| CliError::fail(err.code, err.message))?;
-            hex
-        }
-        None => encode_hex(blake3::hash(b"noble-recipe-replay-alpha/default-abi/v1").as_bytes()),
-    };
-    let resolved_toolchain = match toolchain_blake3 {
-        Some(hex) => {
-            validate_blake3_hex64(&hex, "toolchain_blake3")
-                .map_err(|err| CliError::fail(err.code, err.message))?;
-            hex
-        }
-        None => {
+    let resolved_contract = resolve_optional_blake3_hex64(contract_id, "contract_id", || {
+        encode_hex(blake3::hash(b"noble-recipe-replay-alpha/default-contract/v1").as_bytes())
+    })?;
+    let resolved_abi = resolve_optional_blake3_hex64(abi_id, "abi_id", || {
+        encode_hex(blake3::hash(b"noble-recipe-replay-alpha/default-abi/v1").as_bytes())
+    })?;
+    let resolved_toolchain =
+        resolve_optional_blake3_hex64(toolchain_blake3, "toolchain_blake3", || {
             encode_hex(blake3::hash(b"noble-recipe-replay-alpha/default-toolchain/v1").as_bytes())
-        }
-    };
+        })?;
 
     let params_json = serde_json::to_string(&json!({ "from": from, "to": to }))
         .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
@@ -2999,28 +3022,17 @@ fn print_npkg_usage() {
 }
 
 fn cmd_npkg(args: &[String]) -> Result<(), CliError> {
-    let Some(action) = args.first().map(String::as_str) else {
-        print_npkg_usage();
-        return Err(CliError::usage(
-            "missing action for `noble npkg` (expected diff | reproduce | inspect-witness)",
-        ));
-    };
-    let rest = &args[1..];
-    match action {
-        "-h" | "--help" | "help" => {
-            print_npkg_usage();
-            Ok(())
-        }
-        "diff" => cmd_npkg_diff(rest),
-        "reproduce" => cmd_npkg_reproduce(rest),
-        "inspect-witness" => cmd_npkg_inspect_witness(rest),
-        other => {
-            print_npkg_usage();
-            Err(CliError::usage(format!(
-                "unknown `noble npkg` action `{other}`"
-            )))
-        }
-    }
+    dispatch_subcommand_table(
+        args,
+        "noble npkg",
+        "diff | reproduce | inspect-witness",
+        print_npkg_usage,
+        &[
+            ("diff", cmd_npkg_diff),
+            ("reproduce", cmd_npkg_reproduce),
+            ("inspect-witness", cmd_npkg_inspect_witness),
+        ],
+    )
 }
 
 fn open_verified_npkg_view<'a>(
@@ -3138,14 +3150,10 @@ fn cmd_npkg_diff(args: &[String]) -> Result<(), CliError> {
     let (_old_view, old_prov) = load_verified_npkg_with_provenance(&old_bytes, "old .npkg")?;
     let (_new_view, new_prov) = load_verified_npkg_with_provenance(&new_bytes, "new .npkg")?;
 
-    let effective_required_contract = match required_contract_id {
-        Some(hex) => {
-            validate_blake3_hex64(&hex, "required_contract_id")
-                .map_err(|e| CliError::fail(e.code, e.message))?;
-            hex
-        }
-        None => old_prov.package_recipe.expected_contract_id.clone(),
-    };
+    let effective_required_contract =
+        resolve_optional_blake3_hex64(required_contract_id, "required_contract_id", || {
+            old_prov.package_recipe.expected_contract_id.clone()
+        })?;
 
     let diff = diff_npkg_provenance(&old_prov, &new_prov)
         .map_err(|e| CliError::fail(e.code, e.message))?;
@@ -3802,22 +3810,21 @@ fn cmd_npkg_inspect_witness(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
-fn cmd_dispatch_verify(explicit_bin_dir: Option<&Path>, args: &[String]) -> Result<u8, CliError> {
+fn dispatch_routed_sibling(
+    explicit_bin_dir: Option<&Path>,
+    args: &[String],
+    route: impl FnOnce(Option<&str>) -> (SiblingBinary, usize),
+) -> Result<u8, CliError> {
     let (bin_dir_override, rest) = extract_leading_bin_dir(explicit_bin_dir, args)?;
-    match rest.first().map(String::as_str) {
-        Some("pcc") | Some("--pcc") => cmd_dispatch(
-            SiblingBinary::NoblePcc,
-            &[],
-            bin_dir_override.as_deref(),
-            &rest[1..],
-        ),
-        _ => cmd_dispatch(
-            SiblingBinary::NobleWitnessCheck,
-            &[],
-            bin_dir_override.as_deref(),
-            rest,
-        ),
-    }
+    let (binary, skip) = route(rest.first().map(String::as_str));
+    cmd_dispatch(binary, &[], bin_dir_override.as_deref(), &rest[skip..])
+}
+
+fn cmd_dispatch_verify(explicit_bin_dir: Option<&Path>, args: &[String]) -> Result<u8, CliError> {
+    dispatch_routed_sibling(explicit_bin_dir, args, |first| match first {
+        Some("pcc" | "--pcc") => (SiblingBinary::NoblePcc, 1),
+        _ => (SiblingBinary::NobleWitnessCheck, 0),
+    })
 }
 
 fn extract_leading_bin_dir<'a>(
@@ -4136,41 +4143,6 @@ fn nssa_parse_arg_idx(tok: &str, line: usize, col: usize) -> Result<usize, CliEr
     Ok(idx)
 }
 
-fn nssa_extract_ct_secrets(src: &str) -> (bool, Vec<String>) {
-    let mut declared = false;
-    let mut secrets = Vec::new();
-    for raw in src.lines() {
-        let Some(idx) = raw.find("//") else {
-            continue;
-        };
-        let comment = raw[idx + 2..].trim();
-        let Some(rest) = comment
-            .strip_prefix("@contract.ct ")
-            .or_else(|| comment.strip_prefix("@ct "))
-        else {
-            continue;
-        };
-        declared = true;
-        if let Some(sec_pos) = rest.find("secret(") {
-            let after = &rest[sec_pos + "secret(".len()..];
-            if let Some(close) = after.find(')') {
-                for item in after[..close].split(',') {
-                    let clean = item.trim();
-                    if !clean.is_empty() {
-                        let ssa = if clean.starts_with('%') {
-                            clean.to_string()
-                        } else {
-                            format!("%{clean}")
-                        };
-                        secrets.push(ssa);
-                    }
-                }
-            }
-        }
-    }
-    (declared, secrets)
-}
-
 impl NssaStaticChecker {
     fn new(src: &str) -> Self {
         let mut lines = Vec::new();
@@ -4184,11 +4156,7 @@ impl NssaStaticChecker {
                 });
             }
         }
-        let (ct_policy_declared, ct_secrets) = nssa_extract_ct_secrets(src);
-        let mut secret_vars = BTreeSet::new();
-        for s in ct_secrets {
-            secret_vars.insert(s);
-        }
+        let (ct_policy_declared, secret_vars) = extract_ct_secret_params(src);
         Self {
             lines,
             pos: 0,
@@ -4313,58 +4281,45 @@ impl NssaStaticChecker {
                 "empty `@pre` directive",
             ));
         };
+        let expect_len = |want: usize, expected_msg: &str| -> Result<(), CliError> {
+            if tokens.len() != want {
+                return Err(nssa_check_err("E_SW_PARSE", line, col, expected_msg));
+            }
+            Ok(())
+        };
+        let parse_lt_2p62 = |tok: &str, label: &str| -> Result<(), CliError> {
+            let n = nssa_parse_u64(tok, line, col)?;
+            if n >= (1u64 << 62) {
+                return Err(nssa_check_err(
+                    "E_SW_PARSE",
+                    line,
+                    col,
+                    format!("{label} {n} must be < 2^62"),
+                ));
+            }
+            Ok(())
+        };
         match kind {
             "readable_const" | "writable_const" => {
-                if tokens.len() != 3 {
-                    return Err(nssa_check_err(
-                        "E_SW_PARSE",
-                        line,
-                        col,
-                        format!("expected `@pre {kind} <arg_idx> <bytes>`"),
-                    ));
-                }
+                expect_len(3, &format!("expected `@pre {kind} <arg_idx> <bytes>`"))?;
                 let _a = nssa_parse_arg_idx(tokens[1], line, col)?;
-                let n = nssa_parse_u64(tokens[2], line, col)?;
-                if n >= (1u64 << 62) {
-                    return Err(nssa_check_err(
-                        "E_SW_PARSE",
-                        line,
-                        col,
-                        format!("{kind} size {n} must be < 2^62"),
-                    ));
-                }
+                parse_lt_2p62(tokens[2], &format!("{kind} size"))?;
             }
             "readable_slice" => {
-                if tokens.len() != 4 {
-                    return Err(nssa_check_err(
-                        "E_SW_PARSE",
-                        line,
-                        col,
-                        "expected `@pre readable_slice <ptr_arg> <len_arg> <max_len>`",
-                    ));
-                }
+                expect_len(
+                    4,
+                    "expected `@pre readable_slice <ptr_arg> <len_arg> <max_len>`",
+                )?;
                 let _p = nssa_parse_arg_idx(tokens[1], line, col)?;
                 let l = nssa_parse_arg_idx(tokens[2], line, col)?;
-                let m = nssa_parse_u64(tokens[3], line, col)?;
-                if m >= (1u64 << 62) {
-                    return Err(nssa_check_err(
-                        "E_SW_PARSE",
-                        line,
-                        col,
-                        format!("readable_slice max_len {m} must be < 2^62"),
-                    ));
-                }
+                parse_lt_2p62(tokens[3], "readable_slice max_len")?;
                 bounded_arg_indices.insert(l);
             }
             "writable_table" => {
-                if tokens.len() != 5 {
-                    return Err(nssa_check_err(
-                        "E_SW_PARSE",
-                        line,
-                        col,
-                        "expected `@pre writable_table <ptr_arg> <cap_arg> <stride> <max_cap>`",
-                    ));
-                }
+                expect_len(
+                    5,
+                    "expected `@pre writable_table <ptr_arg> <cap_arg> <stride> <max_cap>`",
+                )?;
                 let _p = nssa_parse_arg_idx(tokens[1], line, col)?;
                 let c = nssa_parse_arg_idx(tokens[2], line, col)?;
                 let stride = nssa_parse_u64(tokens[3], line, col)?;
@@ -4380,14 +4335,7 @@ impl NssaStaticChecker {
                 bounded_arg_indices.insert(c);
             }
             "arg_bounds" | "arg_bound" => {
-                if tokens.len() != 4 {
-                    return Err(nssa_check_err(
-                        "E_SW_PARSE",
-                        line,
-                        col,
-                        "expected `@pre arg_bounds <arg_idx> <lo> <hi>`",
-                    ));
-                }
+                expect_len(4, "expected `@pre arg_bounds <arg_idx> <lo> <hi>`")?;
                 let a = nssa_parse_arg_idx(tokens[1], line, col)?;
                 let lo = nssa_parse_u64(tokens[2], line, col)?;
                 let hi = nssa_parse_u64(tokens[3], line, col)?;
@@ -4721,45 +4669,24 @@ impl NssaStaticChecker {
 
     fn parse_buf_store(&mut self, rest: &str, line: usize, col: usize) -> Result<(), CliError> {
         let rest = rest.strip_prefix("volatile.").unwrap_or(rest);
-        let (width_tok, ops) = rest.split_once(char::is_whitespace).ok_or_else(|| {
-            nssa_check_err(
-                "E_SW_PARSE",
-                line,
-                col,
-                format!("invalid store syntax `{rest}`"),
-            )
-        })?;
-        match width_tok.trim() {
-            "u8" | "u16" | "u32" | "u64" => {}
-            other => {
-                return Err(nssa_check_err(
-                    "E_SW_PARSE",
-                    line,
-                    col,
-                    format!("unsupported store width `{other}`"),
-                ));
-            }
-        }
-        let parts: Vec<&str> = ops.split(',').collect();
-        if parts.len() != 3 {
-            return Err(nssa_check_err(
-                "E_SW_PARSE",
-                line,
-                col,
-                "buf.store expects `<base>, <idx>, <val>`",
-            ));
-        }
+        let parts = nssa_parse_buf_op_parts(
+            rest,
+            "store",
+            3,
+            "buf.store expects `<base>, <idx>, <val>`",
+            line,
+            col,
+        )?;
         let (base_var, _base_sec, _) = self.resolve_operand(parts[0], line, col)?;
         let (_idx_var, idx_sec, _) = self.resolve_operand(parts[1], line, col)?;
         let (_val_var, val_sec, _) = self.resolve_operand(parts[2], line, col)?;
         if idx_sec {
-            self.record_hazard(
-                "H_CT_SECRET_TABLE_LOOKUP",
-                "warning",
+            self.record_secret_index_hazard(
+                "store",
+                parts[1],
+                "use a public index and branchless masking for constant-time memory stores",
                 line,
                 col,
-                format!("secret-dependent memory store index `{}`", parts[1].trim()),
-                "use a public index and branchless masking for constant-time memory stores",
             );
         }
         if val_sec {
@@ -4869,44 +4796,23 @@ impl NssaStaticChecker {
             .or_else(|| rhs.strip_prefix("buf.load."))
         {
             let rest = rest.strip_prefix("volatile.").unwrap_or(rest);
-            let (width_tok, ops) = rest.split_once(char::is_whitespace).ok_or_else(|| {
-                nssa_check_err(
-                    "E_SW_PARSE",
-                    line,
-                    col,
-                    format!("invalid load syntax `{rest}`"),
-                )
-            })?;
-            match width_tok.trim() {
-                "u8" | "u16" | "u32" | "u64" => {}
-                other => {
-                    return Err(nssa_check_err(
-                        "E_SW_PARSE",
-                        line,
-                        col,
-                        format!("unsupported load width `{other}`"),
-                    ));
-                }
-            }
-            let parts: Vec<&str> = ops.split(',').collect();
-            if parts.len() != 2 {
-                return Err(nssa_check_err(
-                    "E_SW_PARSE",
-                    line,
-                    col,
-                    "buf.load expects `<base>, <idx>`",
-                ));
-            }
+            let parts = nssa_parse_buf_op_parts(
+                rest,
+                "load",
+                2,
+                "buf.load expects `<base>, <idx>`",
+                line,
+                col,
+            )?;
             let (base_var, base_sec, _) = self.resolve_operand(parts[0], line, col)?;
             let (_idx_var, idx_sec, _) = self.resolve_operand(parts[1], line, col)?;
             if idx_sec {
-                self.record_hazard(
-                    "H_CT_SECRET_TABLE_LOOKUP",
-                    "warning",
+                self.record_secret_index_hazard(
+                    "load",
+                    parts[1],
+                    "avoid secret-indexed table lookups; use constant-scan or bitsliced arithmetic",
                     line,
                     col,
-                    format!("secret-dependent memory load index `{}`", parts[1].trim()),
-                    "avoid secret-indexed table lookups; use constant-scan or bitsliced arithmetic",
                 );
             }
             let from_secret_buf = base_var
@@ -5210,68 +5116,73 @@ impl NssaStaticChecker {
             hazards: self.hazards,
         })
     }
+    fn record_secret_index_hazard(
+        &mut self,
+        op: &str,
+        idx_expr: &str,
+        hint: &str,
+        line: usize,
+        col: usize,
+    ) {
+        self.record_hazard(
+            "H_CT_SECRET_TABLE_LOOKUP",
+            "warning",
+            line,
+            col,
+            format!("secret-dependent memory {op} index `{}`", idx_expr.trim()),
+            hint,
+        );
+    }
+}
+
+fn nssa_parse_buf_op_parts<'a>(
+    rest: &'a str,
+    op_kind: &str,
+    expected_arity: usize,
+    arity_msg: &str,
+    line: usize,
+    col: usize,
+) -> Result<Vec<&'a str>, CliError> {
+    let (width_tok, ops) = rest.split_once(char::is_whitespace).ok_or_else(|| {
+        nssa_check_err(
+            "E_SW_PARSE",
+            line,
+            col,
+            format!("invalid {op_kind} syntax `{rest}`"),
+        )
+    })?;
+    if !matches!(width_tok.trim(), "u8" | "u16" | "u32" | "u64") {
+        return Err(nssa_check_err(
+            "E_SW_PARSE",
+            line,
+            col,
+            format!("unsupported {op_kind} width `{}`", width_tok.trim()),
+        ));
+    }
+    let parts: Vec<&str> = ops.split(',').collect();
+    if parts.len() != expected_arity {
+        return Err(nssa_check_err("E_SW_PARSE", line, col, arity_msg));
+    }
+    Ok(parts)
 }
 
 fn cmd_check(args: &[String]) -> Result<(), CliError> {
     let started = Instant::now();
     let mut nssa_path: Option<PathBuf> = None;
-    let mut format = OutputFormat::Text;
-    let mut i = 0usize;
-
-    while i < args.len() {
-        match args[i].as_str() {
-            "--json" => {
-                format = OutputFormat::Json;
-                i += 1;
-            }
-            "--nssa" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--nssa requires a file path"))?;
-                if nssa_path.is_some() {
-                    return Err(CliError::usage(
-                        "duplicate .nssa path argument for `noble check`",
-                    ));
-                }
-                nssa_path = Some(PathBuf::from(val));
-                i += 2;
-            }
-            "-h" | "--help" => {
-                eprintln!("usage: noble check <FILE.nssa> [--json]");
-                return Err(CliError {
-                    code: "E_NOBLE_CLI_HELP",
-                    message: "see usage for `noble check`".to_string(),
-                    exit_code: 0,
-                });
-            }
-            other => {
-                if let Some(val) = other.strip_prefix("--nssa=") {
-                    if val.is_empty() {
-                        return Err(CliError::usage("--nssa= requires a non-empty file path"));
-                    }
-                    if nssa_path.is_some() {
-                        return Err(CliError::usage(
-                            "duplicate .nssa path argument for `noble check`",
-                        ));
-                    }
-                    nssa_path = Some(PathBuf::from(val));
-                    i += 1;
-                } else if other.starts_with('-') {
-                    return Err(CliError::usage(format!(
-                        "unknown argument `{other}` for `noble check`"
-                    )));
-                } else {
-                    if nssa_path.is_some() {
-                        return Err(CliError::usage(
-                            "unexpected extra positional argument for `noble check`",
-                        ));
-                    }
-                    nssa_path = Some(PathBuf::from(other));
-                    i += 1;
-                }
-            }
-        }
-    }
+    let flags = vec![("--nssa", CliFlagTarget::path("a file path", &mut nssa_path))];
+    let CliParseOutcome::Parsed(format) = parse_cli_flags(
+        args,
+        "noble check",
+        flags,
+        CliPositionalPath::FlagAlias {
+            label: ".nssa path",
+            flag: "--nssa",
+        },
+    )?
+    else {
+        eprintln!("usage: noble check <FILE.nssa> [--json]");
+        return Err(CliError::help("noble check"));
+    };
 
     let path =
         nssa_path.ok_or_else(|| CliError::usage("usage: noble check <FILE.nssa> [--json]"))?;
@@ -5410,25 +5321,35 @@ fn print_delta_usage() {
 }
 
 fn cmd_delta(args: &[String]) -> Result<(), CliError> {
-    let Some(sub) = args.first().map(String::as_str) else {
-        print_delta_usage();
-        return Err(CliError::usage("missing subcommand for `noble delta`"));
-    };
-    let rest = &args[1..];
-    match sub {
-        "-h" | "--help" | "help" => {
-            print_delta_usage();
-            Ok(())
-        }
-        "encode" => cmd_delta_encode(rest),
-        "verify" => cmd_delta_verify(rest),
-        other => {
-            print_delta_usage();
-            Err(CliError::usage(format!(
-                "unknown subcommand `{other}` for `noble delta` (expected `encode` or `verify`)"
-            )))
-        }
+    dispatch_subcommand_table(
+        args,
+        "noble delta",
+        "encode | verify",
+        print_delta_usage,
+        &[("encode", cmd_delta_encode), ("verify", cmd_delta_verify)],
+    )
+}
+
+fn set_unique_slot<T>(
+    slot: &mut Option<T>,
+    flag: &str,
+    empty: bool,
+    empty_kind: &str,
+    cmd_name: &str,
+    make: impl FnOnce() -> T,
+) -> Result<(), CliError> {
+    if empty {
+        return Err(CliError::usage(format!(
+            "{flag} requires a non-empty {empty_kind} for `{cmd_name}`"
+        )));
     }
+    if slot.is_some() {
+        return Err(CliError::usage(format!(
+            "duplicate {flag} argument for `{cmd_name}`"
+        )));
+    }
+    *slot = Some(make());
+    Ok(())
 }
 
 fn set_unique_path(
@@ -5437,18 +5358,9 @@ fn set_unique_path(
     val: &str,
     cmd_name: &str,
 ) -> Result<(), CliError> {
-    if val.is_empty() {
-        return Err(CliError::usage(format!(
-            "{flag} requires a non-empty path for `{cmd_name}`"
-        )));
-    }
-    if slot.is_some() {
-        return Err(CliError::usage(format!(
-            "duplicate {flag} argument for `{cmd_name}`"
-        )));
-    }
-    *slot = Some(PathBuf::from(val));
-    Ok(())
+    set_unique_slot(slot, flag, val.is_empty(), "path", cmd_name, || {
+        PathBuf::from(val)
+    })
 }
 
 fn next_flag_value<'a>(
@@ -5678,11 +5590,7 @@ fn cmd_delta_encode(args: &[String]) -> Result<(), CliError> {
         parse_cli_flags(args, "noble delta encode", flags, CliPositionalPath::None)?
     else {
         print_delta_usage();
-        return Err(CliError {
-            code: "E_NOBLE_CLI_HELP",
-            message: "see usage for `noble delta encode`".to_string(),
-            exit_code: 0,
-        });
+        return Err(CliError::help("noble delta encode"));
     };
 
     let base_path = base_path.ok_or_else(|| {
@@ -5838,11 +5746,7 @@ fn cmd_delta_verify(args: &[String]) -> Result<(), CliError> {
         parse_cli_flags(args, "noble delta verify", flags, CliPositionalPath::None)?
     else {
         print_delta_usage();
-        return Err(CliError {
-            code: "E_NOBLE_CLI_HELP",
-            message: "see usage for `noble delta verify`".to_string(),
-            exit_code: 0,
-        });
+        return Err(CliError::help("noble delta verify"));
     };
 
     let base_path = base_path.ok_or_else(|| {
@@ -6096,11 +6000,7 @@ fn cmd_init(args: &[String]) -> Result<(), CliError> {
                 eprintln!(
                     "usage: noble init <DIR> [--name <PKG>] [--template kernel|stdlib-ffi] [--force] [--json]"
                 );
-                return Err(CliError {
-                    code: "E_NOBLE_CLI_HELP",
-                    message: "see usage for `noble init`".to_string(),
-                    exit_code: 0,
-                });
+                return Err(CliError::help("noble init"));
             }
             "--name" => {
                 let val = args
@@ -6354,11 +6254,7 @@ fn cmd_export_ffi(args: &[String]) -> Result<(), CliError> {
         eprintln!(
             "usage: noble export-ffi --out-dir <DIR> [--kernels all|<csv>] [--verify] [--json]"
         );
-        return Err(CliError {
-            code: "E_NOBLE_CLI_HELP",
-            message: "see usage for `noble export-ffi`".to_string(),
-            exit_code: 0,
-        });
+        return Err(CliError::help("noble export-ffi"));
     };
 
     let out_dir = out_dir.ok_or_else(|| {
@@ -7866,18 +7762,9 @@ fn set_unique_string(
     val: &str,
     cmd_name: &str,
 ) -> Result<(), CliError> {
-    if val.trim().is_empty() {
-        return Err(CliError::usage(format!(
-            "{flag} requires a non-empty value for `{cmd_name}`"
-        )));
-    }
-    if slot.is_some() {
-        return Err(CliError::usage(format!(
-            "duplicate {flag} argument for `{cmd_name}`"
-        )));
-    }
-    *slot = Some(val.to_string());
-    Ok(())
+    set_unique_slot(slot, flag, val.trim().is_empty(), "value", cmd_name, || {
+        val.to_string()
+    })
 }
 
 fn cmd_valence_export(args: &[String]) -> Result<(), CliError> {
@@ -7983,30 +7870,7 @@ fn cmd_valence_export(args: &[String]) -> Result<(), CliError> {
     let rendered = encode_json_pretty(&cache)?;
 
     if let Some(out) = &out_path {
-        if let Ok(meta) = fs::symlink_metadata(out) {
-            if meta.file_type().is_symlink() {
-                return Err(CliError::fail(
-                    "E_NOBLE_SYMLINK_REJECTED",
-                    format!("refusing to write symlink destination `{}`", out.display()),
-                ));
-            }
-        }
-        if let Some(parent) = out.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    CliError::fail(
-                        "E_NOBLE_IO_WRITE",
-                        format!("failed creating parent dir `{}`: {e}", parent.display()),
-                    )
-                })?;
-            }
-        }
-        fs::write(out, format!("{rendered}\n")).map_err(|e| {
-            CliError::fail(
-                "E_NOBLE_IO_WRITE",
-                format!("failed writing `{}`: {e}", out.display()),
-            )
-        })?;
+        write_regular_file_checked(out, format!("{rendered}\n").as_bytes())?;
     }
 
     match format {
@@ -8037,35 +7901,14 @@ fn cmd_valence_export(args: &[String]) -> Result<(), CliError> {
 }
 
 fn cmd_dispatch_prove(explicit_bin_dir: Option<&Path>, args: &[String]) -> Result<u8, CliError> {
-    let (bin_dir_override, rest) = extract_leading_bin_dir(explicit_bin_dir, args)?;
-    match rest.first().map(String::as_str) {
-        Some("witness") | Some("--witness") => cmd_dispatch(
-            SiblingBinary::NobleWitnessCheck,
-            &[],
-            bin_dir_override.as_deref(),
-            &rest[1..],
-        ),
+    dispatch_routed_sibling(explicit_bin_dir, args, |first| match first {
+        Some("witness" | "--witness") => (SiblingBinary::NobleWitnessCheck, 1),
         Some(
             "verify-option-b-export" | "verify-lms-manifest" | "verify-receipt" | "verify-npkg",
-        ) => cmd_dispatch(
-            SiblingBinary::NobleWitnessCheck,
-            &[],
-            bin_dir_override.as_deref(),
-            rest,
-        ),
-        Some("pcc") | Some("--pcc") => cmd_dispatch(
-            SiblingBinary::NoblePcc,
-            &[],
-            bin_dir_override.as_deref(),
-            &rest[1..],
-        ),
-        _ => cmd_dispatch(
-            SiblingBinary::NoblePcc,
-            &[],
-            bin_dir_override.as_deref(),
-            rest,
-        ),
-    }
+        ) => (SiblingBinary::NobleWitnessCheck, 0),
+        Some("pcc" | "--pcc") => (SiblingBinary::NoblePcc, 1),
+        _ => (SiblingBinary::NoblePcc, 0),
+    })
 }
 
 fn load_ouroboros_kernels_for_cli(
@@ -8121,23 +7964,14 @@ fn load_ouroboros_kernels_for_cli(
 }
 
 fn write_regular_file_checked(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(CliError::fail(
-                "E_NOBLE_SYMLINK_REJECTED",
-                format!("refusing to write symlink destination `{}`", path.display()),
-            ));
-        }
-    }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| {
-                CliError::fail(
-                    "E_NOBLE_IO_WRITE",
-                    format!("failed creating `{}`: {e}", parent.display()),
-                )
-            })?;
-        }
+    reject_symlink_if_exists(path, "destination")?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| {
+            CliError::fail(
+                "E_NOBLE_IO_WRITE",
+                format!("failed creating `{}`: {e}", parent.display()),
+            )
+        })?;
     }
     fs::write(path, bytes).map_err(|e| {
         CliError::fail(
@@ -8775,17 +8609,20 @@ fn format_chunked_u8_let_tails_for_lean(bytes: &[u8]) -> String {
     let chunks: Vec<&[u8]> = bytes.chunks(128).collect();
     let groups: Vec<&[&[u8]]> = chunks.chunks(16).collect();
     if groups.len() <= 1 {
-        let mut out = String::from("[");
-        for (ci, c) in chunks.iter().enumerate() {
-            if ci > 0 {
-                out.push_str(", ");
-            }
-            out.push_str(&format_flat_u8_list_for_lean(c));
-        }
-        out.push(']');
-        return out;
+        let joined: Vec<String> = chunks
+            .iter()
+            .map(|c| format_flat_u8_list_for_lean(c))
+            .collect();
+        return format!("[{}]", joined.join(", "));
     }
 
+    let push_cons_group = |out: &mut String, grp: &[&[u8]], tail: &str| {
+        for c in grp {
+            out.push_str(&format_flat_u8_list_for_lean(c));
+            out.push_str(" :: ");
+        }
+        out.push_str(tail);
+    };
     let mut out = String::with_capacity(bytes.len().saturating_mul(7).saturating_add(512));
     for gi in (1..groups.len()).rev() {
         let tail_ref = if gi + 1 == groups.len() {
@@ -8794,19 +8631,11 @@ fn format_chunked_u8_let_tails_for_lean(bytes: &[u8]) -> String {
             format!("t{}", gi + 1)
         };
         out.push_str(&format!("  let t{gi} : List (List UInt8) :=\n    "));
-        for c in groups[gi] {
-            out.push_str(&format_flat_u8_list_for_lean(c));
-            out.push_str(" :: ");
-        }
-        out.push_str(&tail_ref);
+        push_cons_group(&mut out, groups[gi], &tail_ref);
         out.push('\n');
     }
     out.push_str("  ");
-    for c in groups[0] {
-        out.push_str(&format_flat_u8_list_for_lean(c));
-        out.push_str(" :: ");
-    }
-    out.push_str("t1");
+    push_cons_group(&mut out, groups[0], "t1");
     out
 }
 
@@ -12302,187 +12131,142 @@ fn run_lms_verify_differential_suite(
         vectors_checked = vectors_checked.saturating_add(1);
     }
 
-    // 2. Forged signature (1-bit flip in y[0]) -> -33 & E_LMS_ROOT_MISMATCH.
-    {
-        let mut forged_sig = base_sig_q0.clone();
-        forged_sig[40] ^= 0x01;
-        let pk = LmsPublicKey::from_bytes(&pk_bytes).map_err(|e| {
-            CliError::fail("E_PROMOTE_DIFFERENTIAL_MISMATCH", format!("forged pk: {e}"))
-        })?;
-        let sig = LmsSignature::from_bytes(&forged_sig).map_err(|e| {
+    let run_neg_verify = |label: &str,
+                          pk_raw: &[u8],
+                          sig_raw: &[u8],
+                          msg: &[u8],
+                          expected_code: &str,
+                          expected_rc: i64|
+     -> Result<(), CliError> {
+        let pk = LmsPublicKey::from_bytes(pk_raw).map_err(|e| {
             CliError::fail(
                 "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!("forged sig parse: {e}"),
+                format!("{label} pk: {e}"),
             )
         })?;
-        match verify_lms_signature(&pk, &sig, &msg_short) {
-            Err(e) if e.code == E_LMS_ROOT_MISMATCH => {}
+        let sig = LmsSignature::from_bytes(sig_raw).map_err(|e| {
+            CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("{label} sig parse: {e}"),
+            )
+        })?;
+        match verify_lms_signature(&pk, &sig, msg) {
+            Err(e) if e.code == expected_code => {}
             other => {
                 return Err(CliError::fail(
                     "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                    format!("lms_forged_sig: expected E_LMS_ROOT_MISMATCH, got {other:?}"),
+                    format!("{label}: expected {expected_code}, got {other:?}"),
                 ));
             }
         }
         run_case(
-            "lms_forged_sig",
+            label,
+            OP_VERIFY,
+            u64::try_from(msg.len()).unwrap_or(0),
+            pk_raw,
+            sig_raw,
+            msg,
+            expected_rc,
+        )
+    };
+    let run_neg_parse = |label: &str,
+                         parse_err_code: Option<&str>,
+                         expected_code: &str,
+                         pk_raw: &[u8],
+                         sig_raw: &[u8],
+                         expected_rc: i64|
+     -> Result<(), CliError> {
+        if parse_err_code != Some(expected_code) {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("{label}: expected {expected_code}, got {parse_err_code:?}"),
+            ));
+        }
+        run_case(
+            label,
             OP_VERIFY,
             u64::try_from(msg_short.len()).unwrap_or(0),
-            &pk_bytes,
-            &forged_sig,
+            pk_raw,
+            sig_raw,
             &msg_short,
-            -33,
-        )?;
-        vectors_checked = vectors_checked.saturating_add(1);
-    }
+            expected_rc,
+        )
+    };
+
+    // 2. Forged signature (1-bit flip in y[0]) -> -33 & E_LMS_ROOT_MISMATCH.
+    let mut forged_sig = base_sig_q0.clone();
+    forged_sig[40] ^= 0x01;
+    run_neg_verify(
+        "lms_forged_sig",
+        &pk_bytes,
+        &forged_sig,
+        &msg_short,
+        E_LMS_ROOT_MISMATCH,
+        -33,
+    )?;
 
     // 3. Tampered message (1-bit flip in msg[0]) -> -33 & E_LMS_ROOT_MISMATCH.
-    {
-        let mut bad_msg = msg_short.clone();
-        bad_msg[0] ^= 0x80;
-        let pk = LmsPublicKey::from_bytes(&pk_bytes).map_err(|e| {
-            CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!("tampered msg pk: {e}"),
-            )
-        })?;
-        let sig = LmsSignature::from_bytes(&base_sig_q0).map_err(|e| {
-            CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!("tampered msg sig: {e}"),
-            )
-        })?;
-        match verify_lms_signature(&pk, &sig, &bad_msg) {
-            Err(e) if e.code == E_LMS_ROOT_MISMATCH => {}
-            other => {
-                return Err(CliError::fail(
-                    "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                    format!("lms_tampered_msg: expected E_LMS_ROOT_MISMATCH, got {other:?}"),
-                ));
-            }
-        }
-        run_case(
-            "lms_tampered_msg",
-            OP_VERIFY,
-            u64::try_from(bad_msg.len()).unwrap_or(0),
-            &pk_bytes,
-            &base_sig_q0,
-            &bad_msg,
-            -33,
-        )?;
-        vectors_checked = vectors_checked.saturating_add(1);
-    }
+    let mut bad_msg = msg_short.clone();
+    bad_msg[0] ^= 0x80;
+    run_neg_verify(
+        "lms_tampered_msg",
+        &pk_bytes,
+        &base_sig_q0,
+        &bad_msg,
+        E_LMS_ROOT_MISMATCH,
+        -33,
+    )?;
 
     // 4. Bad pubkey typecode -> -2 & E_LMS_BAD_PUBKEY_TYPE.
-    {
-        let mut bad_pk = pk_bytes.clone();
-        bad_pk[3] ^= 0x01;
-        match LmsPublicKey::from_bytes(&bad_pk) {
-            Err(e) if e.code == E_LMS_BAD_PUBKEY_TYPE => {}
-            other => {
-                return Err(CliError::fail(
-                    "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                    format!("lms_bad_pubkey_type: expected E_LMS_BAD_PUBKEY_TYPE, got {other:?}"),
-                ));
-            }
-        }
-        run_case(
-            "lms_bad_pubkey_type",
-            OP_VERIFY,
-            u64::try_from(msg_short.len()).unwrap_or(0),
-            &bad_pk,
-            &base_sig_q0,
-            &msg_short,
-            -2,
-        )?;
-        vectors_checked = vectors_checked.saturating_add(1);
-    }
+    let mut bad_pk = pk_bytes.clone();
+    bad_pk[3] ^= 0x01;
+    let bad_pk_code = LmsPublicKey::from_bytes(&bad_pk).err().map(|e| e.code);
+    run_neg_parse(
+        "lms_bad_pubkey_type",
+        bad_pk_code,
+        E_LMS_BAD_PUBKEY_TYPE,
+        &bad_pk,
+        &base_sig_q0,
+        -2,
+    )?;
 
     // 5. Bad signature typecode -> -3 & E_LMS_BAD_SIG_TYPE.
-    {
-        let mut bad_sig = base_sig_q0.clone();
-        bad_sig[7] ^= 0x01;
-        match LmsSignature::from_bytes(&bad_sig) {
-            Err(e) if e.code == E_LMS_BAD_SIG_TYPE => {}
-            other => {
-                return Err(CliError::fail(
-                    "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                    format!("lms_bad_sig_type: expected E_LMS_BAD_SIG_TYPE, got {other:?}"),
-                ));
-            }
-        }
-        run_case(
-            "lms_bad_sig_type",
-            OP_VERIFY,
-            u64::try_from(msg_short.len()).unwrap_or(0),
-            &pk_bytes,
-            &bad_sig,
-            &msg_short,
-            -3,
-        )?;
-        vectors_checked = vectors_checked.saturating_add(1);
-    }
+    let mut bad_sig = base_sig_q0.clone();
+    bad_sig[7] ^= 0x01;
+    let bad_sig_code = LmsSignature::from_bytes(&bad_sig).err().map(|e| e.code);
+    run_neg_parse(
+        "lms_bad_sig_type",
+        bad_sig_code,
+        E_LMS_BAD_SIG_TYPE,
+        &pk_bytes,
+        &bad_sig,
+        -3,
+    )?;
 
     // 6. Out-of-range leaf index q = 32 (>= 2^5) -> -4 & E_LMS_OOB_LEAF.
-    {
-        let mut oob_sig = base_sig_q0.clone();
-        oob_sig[0..4].copy_from_slice(&32u32.to_be_bytes());
-        match LmsSignature::from_bytes(&oob_sig) {
-            Err(e) if e.code == E_LMS_OOB_LEAF => {}
-            other => {
-                return Err(CliError::fail(
-                    "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                    format!("lms_oob_leaf_q32: expected E_LMS_OOB_LEAF, got {other:?}"),
-                ));
-            }
-        }
-        run_case(
-            "lms_oob_leaf_q32",
-            OP_VERIFY,
-            u64::try_from(msg_short.len()).unwrap_or(0),
-            &pk_bytes,
-            &oob_sig,
-            &msg_short,
-            -4,
-        )?;
-        vectors_checked = vectors_checked.saturating_add(1);
-    }
+    let mut oob_sig = base_sig_q0.clone();
+    oob_sig[0..4].copy_from_slice(&32u32.to_be_bytes());
+    let oob_sig_code = LmsSignature::from_bytes(&oob_sig).err().map(|e| e.code);
+    run_neg_parse(
+        "lms_oob_leaf_q32",
+        oob_sig_code,
+        E_LMS_OOB_LEAF,
+        &pk_bytes,
+        &oob_sig,
+        -4,
+    )?;
 
     // 7. Oversized msg_len = 1025 (> 1024) -> -1 & E_LMS_MSG_TOO_LONG.
-    {
-        let oversized = vec![0x5au8; 1025];
-        let pk = LmsPublicKey::from_bytes(&pk_bytes).map_err(|e| {
-            CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!("oversized pk: {e}"),
-            )
-        })?;
-        let sig = LmsSignature::from_bytes(&base_sig_q0).map_err(|e| {
-            CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!("oversized sig: {e}"),
-            )
-        })?;
-        match verify_lms_signature(&pk, &sig, &oversized) {
-            Err(e) if e.code == E_LMS_MSG_TOO_LONG => {}
-            other => {
-                return Err(CliError::fail(
-                    "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                    format!("lms_oversized_msg: expected E_LMS_MSG_TOO_LONG, got {other:?}"),
-                ));
-            }
-        }
-        run_case(
-            "lms_oversized_msg",
-            OP_VERIFY,
-            1025,
-            &pk_bytes,
-            &base_sig_q0,
-            &oversized,
-            -1,
-        )?;
-        vectors_checked = vectors_checked.saturating_add(1);
-    }
+    let oversized = vec![0x5au8; 1025];
+    run_neg_verify(
+        "lms_oversized_msg",
+        &pk_bytes,
+        &base_sig_q0,
+        &oversized,
+        E_LMS_MSG_TOO_LONG,
+        -1,
+    )?;
+    vectors_checked = vectors_checked.saturating_add(6);
 
     // 8. Unknown op = 99 (!= 1) -> -44.
     {

@@ -1330,24 +1330,27 @@ fn parse_post_clause(
     ))
 }
 
+const NSSA_BINOP_TABLE: &[(&str, &str)] = &[
+    ("i64.add", "add"),
+    ("i64.sub", "sub"),
+    ("i64.mul", "mul"),
+    ("i64.and", "band"),
+    ("i64.or", "bor"),
+    ("i64.xor", "bxor"),
+    ("i64.shl", "shl"),
+    ("i64.shr", "shr"),
+    ("i64.eq", "eq"),
+    ("i64.ne", "ne"),
+    ("i64.ult", "ult"),
+    ("i64.ule", "ule"),
+    ("i64.slt", "slt"),
+    ("i64.sle", "sle"),
+];
+
 fn parse_nssa_binop_name(op: &str) -> Option<&'static str> {
-    match op {
-        "i64.add" => Some("add"),
-        "i64.sub" => Some("sub"),
-        "i64.mul" => Some("mul"),
-        "i64.and" => Some("band"),
-        "i64.or" => Some("bor"),
-        "i64.xor" => Some("bxor"),
-        "i64.shl" => Some("shl"),
-        "i64.shr" => Some("shr"),
-        "i64.eq" => Some("eq"),
-        "i64.ne" => Some("ne"),
-        "i64.ult" => Some("ult"),
-        "i64.ule" => Some("ule"),
-        "i64.slt" => Some("slt"),
-        "i64.sle" => Some("sle"),
-        _ => None,
-    }
+    NSSA_BINOP_TABLE
+        .iter()
+        .find_map(|&(src, dst)| (src == op).then_some(dst))
 }
 
 fn fold_stmt_list(stmts: Vec<SwBreakStmtAst>) -> SwBreakStmtAst {
@@ -1725,24 +1728,17 @@ pub struct AnnotatedNssaSpec {
 }
 
 fn contains_ident_token(haystack: &str, token: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let tok = token.as_bytes();
-    if tok.is_empty() || bytes.len() < tok.len() {
+    if token.is_empty() || haystack.len() < token.len() {
         return false;
     }
+    let bytes = haystack.as_bytes();
     let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'%';
-    let mut i = 0usize;
-    while i + tok.len() <= bytes.len() {
-        if &bytes[i..i + tok.len()] == tok {
-            let left_ok = i == 0 || !is_word(bytes[i - 1]);
-            let right_ok = i + tok.len() == bytes.len() || !is_word(bytes[i + tok.len()]);
-            if left_ok && right_ok {
-                return true;
-            }
-        }
-        i = i.saturating_add(1);
-    }
-    false
+    haystack.match_indices(token).any(|(pos, _)| {
+        let left_ok = pos == 0 || !is_word(bytes[pos - 1]);
+        let right = pos + token.len();
+        let right_ok = right == bytes.len() || !is_word(bytes[right]);
+        left_ok && right_ok
+    })
 }
 
 fn parse_optional_bound_directive(raw: &str) -> Result<(u64, u64), VcGenRefineError> {
@@ -2065,15 +2061,17 @@ impl AnnotatedNssaSpec {
                         brace_depth = brace_depth.checked_add(1).ok_or_else(|| {
                             VcGenRefineError::new(E_VCGEN_SPEC_MISMATCH, "brace nesting overflow")
                         })?;
-                        if let Some(lidx) = opened_loop_idx.take() {
-                            active_loop_stack.push((lidx, brace_depth));
-                        }
+                        opened_loop_idx
+                            .take()
+                            .into_iter()
+                            .for_each(|lidx| active_loop_stack.push((lidx, brace_depth)));
                     }
                     '}' => {
-                        if let Some(&(_, loop_depth)) = active_loop_stack.last() {
-                            if loop_depth == brace_depth {
-                                active_loop_stack.pop();
-                            }
+                        if active_loop_stack
+                            .last()
+                            .is_some_and(|&(_, loop_depth)| loop_depth == brace_depth)
+                        {
+                            active_loop_stack.pop();
                         }
                         brace_depth = brace_depth.checked_sub(1).ok_or_else(|| {
                             VcGenRefineError::new(
