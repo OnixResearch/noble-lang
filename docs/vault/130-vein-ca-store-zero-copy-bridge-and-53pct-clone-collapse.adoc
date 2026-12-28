@@ -1,0 +1,46 @@
+= Vein Native CA Store (`--ca-store`), Zero-Copy Noble `DiskBlobStore` Wiring & 52.8% Clone-Cluster Collapse
+:scope: noble
+:status: verified
+:date: 2026-12-28
+:milestone: vein-ca-store-and-subtractive-waves
+
+== 1. Summary & Architectural Outcome
+
+Combined three upstream Rising-Tide upgrades in `OnixResearch/vein` (`df164a9`, `5bb8ad7`, `6d89dcfd`) with four parallel subtractive refactoring waves across `OnixResearch/noble-lang` (`2bee9edc..2aef9fab`), cutting `crates/noble-lower` structural clone clusters by **52.8%** (`1,603 -> 756`, `-847` clusters) and the 6-crate workspace by **42.8%** (`1,213 -> 694`, `-519` clusters) while holding `0` unverified Rust TCB LOC, `0` line-packing violations, and `23/23` TCB hygiene gates strictly green.
+
+Key architectural & security outcomes:
+
+* **Upstream `OnixResearch/vein` Native CA Store (`6d89dcfd`):** Added a zero-new-dependency, pure-core + symlink-hostile disk CA store backend (`--ca-store <DIR>` / `$VEIN_CA_STORE`) using Noble `DiskBlobStore`'s exact `<store>/blobs/<64-hex-blake3>.blob` path convention, BLAKE3-verified on every read (`CaBlobDigest` newtype, `vein/extractions/<key>.ref` O(1) per-file deduplicated extraction cache, `vein/refs/<kind>.json` atomic `vein-ca-store-ref/v1` pointers for `fleet-index`, `valence-cache`, `drift-probes`, and `store-promotions` with `(mtime, len, ino)` hot-reload in `vein daemon`). Verified `14/14` new CA store tests, `668/668` `vein-core --lib`, `0` clippy warnings (`-D warnings`).
+* **Upstream `OnixResearch/vein` Extractor Hardening (`df164a9`, `5bb8ad7`):** Widened `--parameterize` to closure literals and literal-parameterized sub-block extraction, fixed context-aware `&mut` deref parens (`0` `unused_parens` warnings under `RUSTFLAGS="-D warnings"`), and added sound `&[T]`/`Vec<T>` indexing & `.as_slice()` inference (`662` unit + `12/12` fixpoint + `164` CLI tests PASS).
+* **Zero-Copy `noble store reflect` <-> `DiskBlobStore` Bridge (`fa3a94b0`):** Wired `crates/noble-tools/src/bin/noble.rs` (`discover_candidates_via_vein` / `cmd_store_reflect`) and Node 10 of `workflows/noble-self-dogfood-100x-rsi.ncl` (`VEIN_CA_STORE="$OUT_ROOT/reflect-store"`) to invoke `vein --ca-store <store_dir> --emit-store-promotions` and read/BLAKE3-verify the promotion JSON blob directly from `noble_store_core::local_disk::DiskBlobStore::open_existing(store_dir.join("blobs"))` — failing closed on tampered or missing CAS blobs (`E_VEIN_CA_STORE_BLOB_TAMPERED` / `E_VEIN_CA_STORE_BLOB_MISSING`, never falling back to stdout). Verified by live E2E + tamper controls in `crates/noble-tools/tests/store_reflective_ablation_e2e.rs` (`3/3` PASS).
+* **Multi-Wave Subtractive Collapse (`2bee9edc..2aef9fab`):**
+  * `crates/noble-lower`: `1,603 -> 756` clusters (**`-847`**, `-52.8%`), `22 -> 18` structural type clusters (`-4`), `4,387,211 -> 4,147,133` non-whitespace bytes (**`-240,078` B**), `max_code_line = 156 <= 160`, `line_packing_violations = 0`.
+  * 6-crate workspace (`noble-tools`, `noble-ci-gates`, `noble-store-core`, `noble-embed`, `noble-verify-ext`, `xtask`): `1,213 -> 694` clusters (**`-519`**, `-42.8%`), `4,548,925` non-whitespace bytes, `max_code_line = 144 <= 160`, `line_packing_violations = 0`.
+  * Eliminated duplicate `enum Reg` in `levenshtein_superopt.rs` (reusing `x86_typed::Gpr`), unified `DogfoodGateError = crate::view::ViewError`, and delegated `xtask/src/hygiene.rs::{count_prod_loc, strip_rust_comments_keep_strings}` to `noble_ci_gates::{tcb_footprint, source_strip}`.
+
+== 2. Delivered Commit Sequence (`2bee9edc..2aef9fab`)
+
+1. **`2bee9edc` & `abffed44` (Live `vein --fixpoint` dogfood):** Applied verified multi-pass convergence across `noble-lower`, `noble-ci-gates`, `noble-verify-ext`, `noble-tools`, and `xtask` (`0` rollbacks).
+2. **`34b636ae` & `86886f39` (`noble-lower` Wave A):** Collapsed `composed_root` page-table setup, `store_world_emit`/`fastpath_image`/`propagate_hash` guards (`-428` LOC), and `nssa_fast_codegen`/`simd_kit`/`unikernel`/GPU clones (`-24` clusters).
+3. **`d4a4cc5f`, `f608be51` & `78364e11` (Wave B):** Collapsed AArch64/regalloc/superopt/`noble_synth_check` (`-71` clusters, `-397` LOC), GPU/RSI/groupoid/unikernel/`adler32_avx512`/multi-ISA (`-63` owned clusters, `-390` LOC; bit-identical 987 B `adler32_avx512` pin updated in `xtask/src/proof_sync.rs`), and `noble-tools`/`noble-ci-gates`/`noble-verify-ext` (`-77` clusters, `-324` LOC).
+4. **`fa3a94b0`, `d850c5f8`, `12cdb991` & `fd410fe2` (Wave C — pushed at `fd410fe2`):** Wired `vein --ca-store` zero-copy `DiskBlobStore` verification + `noble-tools` (`-41` clusters), collapsed `nssa_fast_codegen`/`simd_kit`/`wasm_emit::decode_insts`/`crossover_search`/`bp_o1_dispatch`/`build_ffi` (`-105` touching clusters, `-460` LOC), collapsed `pure_noble_os`/`spirv_coopmat`/`shared_ra` kits/regalloc (`-95` touching clusters, `-239` LOC), and collapsed `xtask/src/{hygiene,vermilion,verify_verus}` + `noble-ci-gates` + `noble-verify-ext` (`-81` clusters, `-647` LOC).
+5. **`7b0eec63`, `7756f590`, `408d9935` & `2aef9fab` (Wave D):** Collapsed `pure_noble_os/{elf_layout,os_images,asm_r5_hw,composed_root}`, `lower_noble_native`, `flat_dag_bridge`, and `levenshtein_superopt` (`46 -> 0` strictly-owned clusters, `-1` type cluster), GPU/PTX/SPIR-V/ZK-AIR/RISC-V/PGO/MIR (`-70` owned clusters, `-12,806` nws B), `xtask/src/{lean_checks,proof_sync,npkg_diff_fuzz,verus_pins}` (`51 -> 5` touching clusters, `-452` LOC), and `noble-tools`/`verus_ast_gate` (`-97` clusters, `-1` type cluster).
+
+== 3. Verification & Ratchet Summary
+
+[cols="2,3",options="header"]
+|===
+| Gate / Suite | Verified Result
+
+| `cargo --offline check --workspace --tests` | **PASS** (zero errors, zero new warnings in all touched crates).
+| `cargo --offline xtask check-tcb-hygiene` | **23/23 PASS** (`unverified_tcb_prod_loc = 0`, `noble_pcc_prod_loc = 0`, `audited_os_syscall_shell_prod_loc = 957`, `line_packing = 0`).
+| `cargo --offline xtask ratchet-scorecard --check-monotonic-against origin/main` | **24/24 PASS** (zero unclaimed headroom; all discrete choke points at ideal).
+| `noble-ci-gates check-tcb-rule-ledger` | **PASS** (`31` rules, `84` symbols, `111` tests, `58` bedrock files, `tcb_lock_verified = true`).
+| `cargo --offline xtask check-tools-wiring` | **9/9 PASS** (incl. `nickel typecheck workflows/noble-self-dogfood-100x-rsi.ncl`).
+| Live `vein --ca-store` Dogfood (`crates/noble-lower`) | Cold `0/92` -> Warm **`92/92` hits**, deduplicated to `85` extraction blobs + `1` `store-promotions` blob (`870,292` B) in Noble `DiskBlobStore` layout.
+| Bit-Exact Artifact & Hardware Suites | `build-pure-noble-os` **6/6** bit-identical ELF hashes (`r5_composed = 14,243 B`), `adler32_avx512_test` **5/5** (6,000 Zen 5 guarded calls), `levenshtein_superopt_test` **2/2**, `flat_dag_lowering_e2e` **13/13**, `store_reflective_ablation_e2e` **3/3**, `noble-ci-gates` **29/29**, `nssa_gpu_compiler_tests` **27/27**, `borealis_qwen3_nfat_v3` **2/2** (58 shaders `spirv-val`), `zk_air_tests` **9/9**, `riscv64_lower_npkg_tests` **6/6**, `show_export_and_parallel_kernel` **6/6**, `proof_sync_gate_e2e` **5/5**.
+|===
+
+== 4. Upstream Friction Audit
+
+* Upstream Friction: `OnixResearch/vein`: lacked closure-literal/sub-block parameterization, warning-free `&mut` deref parens, and Noble-compatible CA object store -> fixed & pushed upstream in `df164a9`, `5bb8ad7`, and `6d89dcfd27940b594160d86123ba075677e07bbd`; `kiln`: `aspen3` fleet cluster has `quorum: false` (`leader_id: null`, `503 fleet_cluster_not_leader`) -> logged as external infra blocker.
