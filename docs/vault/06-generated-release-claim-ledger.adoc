@@ -57,16 +57,18 @@ mint `ReplayedKernelClaim` or `AdmittedOsImage`. Do not edit by hand; regenerate
 === ModelTheorem
 
 |===
-| Claim ID | Entry Symbol | Observation Model | Composition Theorem | Provenance | Proposition | Checker Closure | Assumptions
-| `032dce37a4df231d` | `NoblePddbAeadSpec` | `abstract-crash-recovery-model` | `none` | `declarative-display-only` | NoblePddbAeadSpec (9 theorems: crash-safe AEAD + durable nonce reservation model; fixture-only SSA) | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | durable-nvme-reservation-journal-required-for-prod
+| Claim ID | Entry | Observation Model | Composition Theorem | Provenance | Proposition | Checker Closure | Assumptions
+
 | `0695e07d335ec4d8` | `NoblePtBootInitBridge` | `x86_64-mmu-tlb-model` | `none` | `declarative-display-only` | NoblePtBootInitBridge (5 theorems: PVH W^X + guard page + lendMut/invlpg + IRQ preservation) | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | x86_64-mmu-cr0-wp-nxe; pvh-identity-pt-load; single-core-if=0
 | `9d530d02de3a223f` | `NobleBlockParamBvSem` | `x86_64-bv64-decoded-opcodes` | `none` | `declarative-display-only` | NobleBlockParamBvSem (9 theorems: total 64-bit sdiv/srem/shr BV semantics + decoded x86-64 opcode validator) | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | x86_64-isa-idiv-shr-semantics
+| `032dce37a4df231d` | `NoblePddbAeadSpec` | `abstract-crash-recovery-model` | `none` | `declarative-display-only` | NoblePddbAeadSpec (9 theorems: crash-safe AEAD + durable nonce reservation model; fixture-only SSA) | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | durable-nvme-reservation-journal-required-for-prod
 |===
 
 === SourceProperty
 
 |===
-| Claim ID | Entry Symbol | Observation Model | Composition Theorem | Provenance | Proposition | Checker Closure | Assumptions
+| Claim ID | Entry | Observation Model | Composition Theorem | Provenance | Proposition | Checker Closure | Assumptions
+
 | `2f54fd00605dd259` | `os_nvme_queue_exec` | `noble-storeworld-ssa` | `none` | `declarative-display-only` | NobleNvmeConnectedE2E (18 theorems: exact evalStoreWorldProg submit-full/accept/error-cqe/stale-cqe + 4 constructive witnesses) | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | single-core-if=0; nvme-controller-phase-compliance; wx-4kib-pvh-loader
 | `a31a21e0e19f67e8` | `os_gpu_compositor_exec` | `noble-storeworld-ssa` | `none` | `declarative-display-only` | NobleGpuConnectedE2E (6 frozen evalStoreWorldProg cases: create_oob/denied/accept, composite_denied/accept, invalid_op + 6 constructive witnesses) | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | single-core-if=0; ring0-authenticated-caller-cap; wx-4kib-pvh-loader
 |===
@@ -74,22 +76,25 @@ mint `ReplayedKernelClaim` or `AdmittedOsImage`. Do not edit by hand; regenerate
 === ByteRefinement
 
 |===
-| Claim ID | Entry Symbol | Observation Model | Composition Theorem | Provenance | Proposition | Checker Closure | Assumptions
-| `13f3204a1f4aa684` | `os_gpu_compositor_exec` | `x86_64-sysv-pvh` | `NobleGpuConnectedE2E.os_gpu_compositor_connected_e2e_certified` | `declarative-display-only` | x86-64 PVH RX bytes (4070 B @ 0x0020e000, stack<=872 B) composed via rfl consumer bridge with os_gpu_compositor_exec | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | single-core-if=0; ring0-authenticated-caller-cap; wx-4kib-pvh-loader
+| Claim ID | Entry | Observation Model | Composition Theorem | Provenance | Proposition | Checker Closure | Assumptions
+
 | `410267d64ada6f76` | `os_nvme_queue_exec` | `x86_64-sysv-pvh` | `consumer_sw_pcc_sound_connected_e2e` | `declarative-display-only` | x86-64 PVH RX bytes (3433 B @ 0x0020d000, stack<=856 B) composed via rfl consumer bridge with os_nvme_queue_exec | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | single-core-if=0; nvme-controller-phase-compliance; wx-4kib-pvh-loader
+| `13f3204a1f4aa684` | `os_gpu_compositor_exec` | `x86_64-sysv-pvh` | `NobleGpuConnectedE2E.os_gpu_compositor_connected_e2e_certified` | `declarative-display-only` | x86-64 PVH RX bytes (4070 B @ 0x0020e000, stack<=872 B) composed via rfl consumer bridge with os_gpu_compositor_exec | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | single-core-if=0; ring0-authenticated-caller-cap; wx-4kib-pvh-loader
 |===
 
 === ImageComposition
 
 |===
-| Claim ID | Entry Symbol | Observation Model | Composition Theorem | Provenance | Proposition | Checker Closure | Assumptions
+| Claim ID | Entry | Observation Model | Composition Theorem | Provenance | Proposition | Checker Closure | Assumptions
+
 | `69756a2bf71044c9` | `r5_hw_pure_noble_os_pvh_elf` | `elf64-loader-view-static-pvh` | `noble_pcc_core::pvh_pt_audit::audit_r5_boot_image` | `declarative-display-only` | R5-HW Pure-Noble PVH ELF (90112 B, 0 C lines, Verus audit_r5_boot_image PASS, uncovered RX 58007 B <= 58007 B) | `noble-pcc:verify-release-profile+Verus-audit_r5_boot_image+LoaderImage<StaticPvh>` | pvh-loader-honors-pt-load; wx-4kib-pvh-loader; initial-embedded-mappings-only
 |===
 
 === ObservedRun
 
 |===
-| Claim ID | Entry Symbol | Observation Model | Composition Theorem | Provenance | Proposition | Checker Closure | Assumptions
-| `040ea8f3e6072743` | `r5_hw_pure_noble_os_pvh_elf` | `live-qemu-kvm-observed` | `none` | `declarative-display-only` | Live QEMU/KVM R5-HW run: 2-boot NVMe persistence, SIGKILL torn-write recovery, 307200/307200 GPU pixels, PIT IRQ0 monotonic | `observed-run:r5-live-nvme-gpu-hw-receipt` | empirical-kvm-run-not-a-proof
+| Claim ID | Entry | Observation Model | Composition Theorem | Provenance | Proposition | Checker Closure | Assumptions
+
 | `5734c89e2e6d3250` | `os_nvme_queue_exec` | `live-zen5-silicon-observed` | `none` | `declarative-display-only` | Live Zen 5 silicon run: full_sq_rc=-97, stale_phase_rc=1, error_cqe_rc=-96 (drained=16) | `observed-run:p2-nvme-e2e-spec-receipt` | empirical-hardware-run-not-a-proof
+| `040ea8f3e6072743` | `r5_hw_pure_noble_os_pvh_elf` | `live-qemu-kvm-observed` | `none` | `declarative-display-only` | Live QEMU/KVM R5-HW run: 2-boot NVMe persistence, SIGKILL torn-write recovery, 307200/307200 GPU pixels, PIT IRQ0 monotonic | `observed-run:r5-live-nvme-gpu-hw-receipt` | empirical-kvm-run-not-a-proof
 |===

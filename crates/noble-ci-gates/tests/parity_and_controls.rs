@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use noble_ci_gates::find_repo_root;
 use noble_ci_gates::mjs_ratchet::{
-    check_mjs_against_closure, check_mjs_count, DEFAULT_MJS_CEILING,
+    check_mjs_against_closure, check_mjs_count, load_website_closure_paths, DEFAULT_MJS_CEILING,
 };
 use noble_ci_gates::pcc_safety_diagnose::build_diagnostic_lean_source;
 use noble_ci_gates::tcb_footprint::build_tcb_footprint_report;
@@ -69,7 +69,11 @@ fn require_tool(name: &str) -> PathBuf {
     }
     if let Ok(home) = std::env::var("HOME") {
         if !home.is_empty() {
-            candidates.push(PathBuf::from(&home).join(".cargo-target/release").join(name));
+            candidates.push(
+                PathBuf::from(&home)
+                    .join(".cargo-target/release")
+                    .join(name),
+            );
             candidates.push(PathBuf::from(&home).join(".cargo-target/debug").join(name));
         }
     }
@@ -101,7 +105,12 @@ fn write_file(path: &Path, content: &str) {
 fn tcb_footprint_report_live_repo_and_cli_modes() {
     let report = build_tcb_footprint_report(&repo_root()).expect("live TCB footprint must pass");
     assert_eq!(report.schema, "noble-tcb-footprint-report/v2");
-    assert!(!report.option_b_receipt_dependencies.totals.noble_pcc_depends_on_noble_ssa);
+    assert!(
+        !report
+            .option_b_receipt_dependencies
+            .totals
+            .noble_pcc_depends_on_noble_ssa
+    );
     assert!(
         !report
             .option_b_receipt_dependencies
@@ -123,7 +132,11 @@ fn tcb_footprint_report_live_repo_and_cli_modes() {
     );
 
     let out_json = run_gates(&["tcb-footprint-report", "--json"]);
-    assert!(out_json.status.success(), "stderr={}", String::from_utf8_lossy(&out_json.stderr));
+    assert!(
+        out_json.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_json.stderr)
+    );
     let parsed: Value = serde_json::from_slice(&out_json.stdout).expect("valid JSON");
     assert_eq!(parsed["schema"], "noble-tcb-footprint-report/v2");
 
@@ -148,8 +161,12 @@ fn tcb_footprint_report_fails_closed_on_tcb_dependency_regression_or_missing_fil
         &tmp.join("crates/noble-witness-check/Cargo.toml"),
         "[package]\nname = \"noble-witness-check\"\n[dependencies]\n",
     );
-    let err = build_tcb_footprint_report(&tmp).expect_err("reintroducing noble-ssa must fail closed");
-    assert!(err.contains("TCB cutover regression"), "unexpected err: {err}");
+    let err =
+        build_tcb_footprint_report(&tmp).expect_err("reintroducing noble-ssa must fail closed");
+    assert!(
+        err.contains("TCB cutover regression"),
+        "unexpected err: {err}"
+    );
 
     write_file(
         &tmp.join("crates/noble-pcc/Cargo.toml"),
@@ -159,12 +176,19 @@ fn tcb_footprint_report_fails_closed_on_tcb_dependency_regression_or_missing_fil
         &tmp.join("crates/noble-witness-check/Cargo.toml"),
         "[package]\nname = \"noble-witness-check\"\n[dependencies]\nnoble-pcc-core = { path = \"../noble-pcc-core\" }\n",
     );
-    let err2 =
-        build_tcb_footprint_report(&tmp).expect_err("reintroducing noble-pcc-core must fail closed");
-    assert!(err2.contains("TCB split regression"), "unexpected err: {err2}");
+    let err2 = build_tcb_footprint_report(&tmp)
+        .expect_err("reintroducing noble-pcc-core must fail closed");
+    assert!(
+        err2.contains("TCB split regression"),
+        "unexpected err: {err2}"
+    );
 
     let empty = make_temp_dir("fp-empty");
-    let out = run_gates(&["tcb-footprint-report", "--repo-root", empty.to_str().expect("utf8")]);
+    let out = run_gates(&[
+        "tcb-footprint-report",
+        "--repo-root",
+        empty.to_str().expect("utf8"),
+    ]);
     assert!(!out.status.success());
 
     let _ = fs::remove_dir_all(&tmp);
@@ -185,30 +209,54 @@ fn tcb_rule_ledger_live_repo_passes() {
     assert!(summary.tests_verified > 0);
 
     let out = run_gates(&["check-tcb-rule-ledger"]);
-    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
     assert_eq!(parsed["status"], "passed");
     assert_eq!(parsed["tcb_lock_verified"], true);
 }
 
 #[test]
-fn tcb_rule_ledger_fails_closed_on_corrupted_json_unsupported_schema_host_paths_and_missing_files() {
+fn tcb_rule_ledger_fails_closed_on_corrupted_json_unsupported_schema_host_paths_and_missing_files()
+{
     // Missing files
     let empty = make_temp_dir("rl-empty");
     let fail = verify_tcb_rule_ledger(&empty).expect_err("empty repo must fail closed");
     assert_eq!(fail.status, "failed");
-    assert!(fail.errors.iter().any(|e| e.contains("missing required file docs/tcb-rule-ledger.json")));
-    assert!(fail.errors.iter().any(|e| e.contains("missing required file docs/tcb.lock")));
+    assert!(fail
+        .errors
+        .iter()
+        .any(|e| e.contains("missing required file docs/tcb-rule-ledger.json")));
+    assert!(fail
+        .errors
+        .iter()
+        .any(|e| e.contains("missing required file docs/tcb.lock")));
 
     // Corrupted JSON + host-local path leak
     let bad = make_temp_dir("rl-bad");
     let leak_path = format!("{}{}{}", "/", "home/", "alice/secret");
-    write_file(&bad.join("docs/tcb-rule-ledger.json"), &format!("{{ not valid json {leak_path}"));
-    write_file(&bad.join("docs/tcb.lock"), r#"{"schema":"noble-tcb-lock/v999"}"#);
-    let fail2 = verify_tcb_rule_ledger(&bad).expect_err("corrupted ledger + unsupported lock schema must fail");
-    assert!(fail2.errors.iter().any(|e| e.contains("forbidden host-local path")));
+    write_file(
+        &bad.join("docs/tcb-rule-ledger.json"),
+        &format!("{{ not valid json {leak_path}"),
+    );
+    write_file(
+        &bad.join("docs/tcb.lock"),
+        r#"{"schema":"noble-tcb-lock/v999"}"#,
+    );
+    let fail2 = verify_tcb_rule_ledger(&bad)
+        .expect_err("corrupted ledger + unsupported lock schema must fail");
+    assert!(fail2
+        .errors
+        .iter()
+        .any(|e| e.contains("forbidden host-local path")));
     assert!(fail2.errors.iter().any(|e| e.contains("invalid JSON")));
-    assert!(fail2.errors.iter().any(|e| e.contains("expected schema \"noble-tcb-lock/v1\"")));
+    assert!(fail2
+        .errors
+        .iter()
+        .any(|e| e.contains("expected schema \"noble-tcb-lock/v1\"")));
 
     // Unsupported ledger schema
     let bad_schema = make_temp_dir("rl-schema");
@@ -216,7 +264,10 @@ fn tcb_rule_ledger_fails_closed_on_corrupted_json_unsupported_schema_host_paths_
         &bad_schema.join("docs/tcb-rule-ledger.json"),
         r#"{"schema":"noble-tcb-rule-ledger/v99","rules":[],"bedrock_loc_firewalls":[]}"#,
     );
-    write_file(&bad_schema.join("docs/tcb.lock"), r#"{"schema":"noble-tcb-lock/v1"}"#);
+    write_file(
+        &bad_schema.join("docs/tcb.lock"),
+        r#"{"schema":"noble-tcb-lock/v1"}"#,
+    );
     let out = run_gates(&[
         "check-tcb-rule-ledger",
         "--repo-root",
@@ -267,9 +318,15 @@ fn pcc_safety_diagnose_fails_closed_on_missing_inputs_and_binaries() {
     ]);
     assert!(!out_missing_oleans.status.success());
     let stderr = String::from_utf8_lossy(&out_missing_oleans.stderr);
-    assert!(stderr.contains(".olean"), "expected missing olean error, got: {stderr}");
+    assert!(
+        stderr.contains(".olean"),
+        "expected missing olean error, got: {stderr}"
+    );
 
-    assert!(build_diagnostic_lean_source("namespace X\ndef a := 1\ntheorem t : True := trivial\n").is_some());
+    assert!(
+        build_diagnostic_lean_source("namespace X\ndef a := 1\ntheorem t : True := trivial\n")
+            .is_some()
+    );
     assert!(build_diagnostic_lean_source("no namespace here").is_none());
 
     let _ = fs::remove_dir_all(&empty);
@@ -368,14 +425,15 @@ fn full_parser_refinement_valid_and_negative_controls() {
     ]);
     assert!(!out_depth.status.success());
     let depth_json: Value = serde_json::from_slice(&out_depth.stdout).expect("valid JSON");
-    assert_eq!(depth_json["failures"][0]["code"], "E_MODULE_PROOF_STATUS_CHANGED");
+    assert_eq!(
+        depth_json["failures"][0]["code"],
+        "E_MODULE_PROOF_STATUS_CHANGED"
+    );
 
     // Negative control C: overstated T1 claim -> E_FULL_PARSER_T1_CLAIM_UNSUPPORTED
     // Tested BOTH with `--check` AND standalone `--strict-release-claim` (soundness fix vs JS!).
-    let rel_src = fs::read_to_string(
-        repo_root().join("crates/noble-tools/src/release_bundle.rs"),
-    )
-    .expect("read release bundle source");
+    let rel_src = fs::read_to_string(repo_root().join("crates/noble-tools/src/release_bundle.rs"))
+        .expect("read release bundle source");
     let bad_rel = tmp.join("bad_rel.rs");
     write_file(
         &bad_rel,
@@ -393,7 +451,10 @@ fn full_parser_refinement_valid_and_negative_controls() {
             "--release-script",
             bad_rel.to_str().expect("utf8"),
         ]);
-        assert!(!out_rel.status.success(), "{mode_flag} must fail closed on overstated T1 claim");
+        assert!(
+            !out_rel.status.success(),
+            "{mode_flag} must fail closed on overstated T1 claim"
+        );
         let rel_json: Value = serde_json::from_slice(&out_rel.stdout).expect("valid JSON");
         assert_eq!(rel_json["result"], "fail");
         assert_eq!(
@@ -417,7 +478,10 @@ fn full_parser_refinement_valid_and_negative_controls() {
     ]);
     assert!(!out_missing.status.success());
     let miss_json: Value = serde_json::from_slice(&out_missing.stdout).expect("valid JSON");
-    assert_eq!(miss_json["failures"][0]["code"], "E_RELEASE_SCRIPT_UNREADABLE");
+    assert_eq!(
+        miss_json["failures"][0]["code"],
+        "E_RELEASE_SCRIPT_UNREADABLE"
+    );
 
     // Negative control E: missing or tierless transport file MUST fail closed (never default to AUTHENTICATED_BYTES)
     let missing_transport = tmp.join("missing_transport.rs");
@@ -444,7 +508,10 @@ fn full_parser_refinement_valid_and_negative_controls() {
         .contains("E_TRANSPORT_SCRIPT_UNREADABLE"));
 
     let bad_transport = tmp.join("corrupt_transport.rs");
-    write_file(&bad_transport, "// corrupted transport without tier constant\n");
+    write_file(
+        &bad_transport,
+        "// corrupted transport without tier constant\n",
+    );
     let out_bad_tr = run_gates(&[
         "check-full-parser-refinement",
         "--check",
@@ -510,7 +577,10 @@ fn verify_release_claims_dossier_tamper_and_schema_controls() {
     // 5b. Unsupported artifact schema
     let mut v_schema: Value = serde_json::from_str(&raw).expect("parse");
     v_schema["schema"] = Value::String("noble-frozen-spec-dossier-artifact/v99".to_string());
-    write_file(&tmp.join("bad_schema.json"), &serde_json::to_string(&v_schema).expect("ser"));
+    write_file(
+        &tmp.join("bad_schema.json"),
+        &serde_json::to_string(&v_schema).expect("ser"),
+    );
     assert!(verify_frozen_dossier_file(
         &tmp,
         "bad_schema.json",
@@ -525,7 +595,10 @@ fn verify_release_claims_dossier_tamper_and_schema_controls() {
     // 5c. Tampered dossier content without updating dossier_blake3
     let mut v_tamper: Value = serde_json::from_str(&raw).expect("parse");
     v_tamper["dossier"]["title"] = Value::String("TAMPERED TITLE".to_string());
-    write_file(&tmp.join("tampered.json"), &serde_json::to_string(&v_tamper).expect("ser"));
+    write_file(
+        &tmp.join("tampered.json"),
+        &serde_json::to_string(&v_tamper).expect("ser"),
+    );
     assert!(verify_frozen_dossier_file(
         &tmp,
         "tampered.json",
@@ -540,7 +613,10 @@ fn verify_release_claims_dossier_tamper_and_schema_controls() {
     // 5d. Surviving mutant (kill_rate < 1)
     let mut v_mut: Value = serde_json::from_str(&raw).expect("parse");
     v_mut["dossier"]["mutation_kill_summary"]["kill_rate"] = serde_json::json!(0.5);
-    write_file(&tmp.join("mutant.json"), &serde_json::to_string(&v_mut).expect("ser"));
+    write_file(
+        &tmp.join("mutant.json"),
+        &serde_json::to_string(&v_mut).expect("ser"),
+    );
     assert!(verify_frozen_dossier_file(
         &tmp,
         "mutant.json",
@@ -601,14 +677,11 @@ fn verify_release_claims_dossier_tamper_and_schema_controls() {
 
 #[test]
 fn mjs_ratchet_enforces_website_closure_ceiling() {
-    assert_eq!(DEFAULT_MJS_CEILING, 29);
-    let at_ceiling: Vec<String> = (0..DEFAULT_MJS_CEILING)
-        .map(|i| format!("tools/f{i}.mjs"))
-        .collect();
+    assert_eq!(DEFAULT_MJS_CEILING, 0);
+    let at_ceiling: Vec<String> = Vec::new();
     assert!(check_mjs_count(&at_ceiling, DEFAULT_MJS_CEILING).is_ok());
 
-    let mut over = at_ceiling;
-    over.push("scripts/forbidden.mjs".to_string());
+    let over = vec!["scripts/forbidden.mjs".to_string()];
     let err = check_mjs_count(&over, DEFAULT_MJS_CEILING).expect_err("must reject above ceiling");
     assert!(err.contains("E_MJS_RATCHET_EXCEEDED"));
 
@@ -618,11 +691,47 @@ fn mjs_ratchet_enforces_website_closure_ceiling() {
         "tools/site.mjs".to_string(),
         "tools/noble-spec-dossier/blake3.mjs".to_string(),
     ];
-    let err_closure = check_mjs_against_closure(&bad, &allowed, DEFAULT_MJS_CEILING)
+    let err_closure = check_mjs_against_closure(&bad, &allowed, 2)
         .expect_err("must reject non-website .mjs outside closure");
     assert!(err_closure.contains("E_MJS_OUTSIDE_WEBSITE_CLOSURE"));
 
-    // Live repository check: exact 28-file audited website closure (under ceiling 29)
+    // Empty closure rejects any .mjs file even when explicit ceiling allows it
+    let empty_allowed: BTreeSet<String> = BTreeSet::new();
+    let err_empty = check_mjs_against_closure(&over, &empty_allowed, 1)
+        .expect_err("must reject any .mjs under empty closure");
+    assert!(err_empty.contains("E_MJS_OUTSIDE_WEBSITE_CLOSURE"));
+
+    // Fixture closure loader controls: valid non-empty, tampered total mismatch, missing summary
+    let tmp = make_temp_dir("mjs-closure");
+    let valid_closure = tmp.join("valid-closure.json");
+    write_file(
+        &valid_closure,
+        r#"{"schema":"noble-website-js-closure/v1","summary":{"total_mjs_files":1},"files":[{"path":"tools/site.mjs"}]}"#,
+    );
+    let loaded =
+        load_website_closure_paths(&valid_closure).expect("valid non-empty closure must load");
+    assert_eq!(loaded, allowed);
+
+    let mismatch_closure = tmp.join("mismatch-closure.json");
+    write_file(
+        &mismatch_closure,
+        r#"{"schema":"noble-website-js-closure/v1","summary":{"total_mjs_files":2},"files":[{"path":"tools/site.mjs"}]}"#,
+    );
+    let err_mismatch = load_website_closure_paths(&mismatch_closure)
+        .expect_err("tampered total_mjs_files must fail closed");
+    assert!(err_mismatch.contains("E_MJS_CLOSURE_SCHEMA"));
+
+    let missing_summary = tmp.join("missing-summary.json");
+    write_file(
+        &missing_summary,
+        r#"{"schema":"noble-website-js-closure/v1","files":[]}"#,
+    );
+    let err_missing = load_website_closure_paths(&missing_summary)
+        .expect_err("missing summary.total_mjs_files must fail closed");
+    assert!(err_missing.contains("E_MJS_CLOSURE_SCHEMA"));
+    let _ = fs::remove_dir_all(&tmp);
+
+    // Live repository check: zero tracked .mjs files under zero-headroom ceiling 0
     let out = run_gates(&["mjs-ratchet"]);
     assert!(
         out.status.success(),
@@ -630,9 +739,9 @@ fn mjs_ratchet_enforces_website_closure_ceiling() {
         String::from_utf8_lossy(&out.stderr)
     );
     let live: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
-    assert_eq!(live["tracked_mjs_count"], 28);
-    assert_eq!(live["ceiling"], 29);
-    assert_eq!(live["headroom"], 1);
+    assert_eq!(live["tracked_mjs_count"], 0);
+    assert_eq!(live["ceiling"], 0);
+    assert_eq!(live["headroom"], 0);
     assert_eq!(live["website_closure_verified"], true);
-    assert_eq!(live["website_closure_size"], 28);
+    assert_eq!(live["website_closure_size"], 0);
 }

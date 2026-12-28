@@ -14,8 +14,8 @@ use serde_json::Value;
 
 use crate::cli_arg_val;
 
-/// Default downward `.mjs` file ceiling (exact audited website JS closure: 29 files).
-pub const DEFAULT_MJS_CEILING: usize = 29;
+/// Default downward `.mjs` file ceiling (zero tracked `.mjs` files).
+pub const DEFAULT_MJS_CEILING: usize = 0;
 pub const WEBSITE_JS_CLOSURE_REL: &str = "docs/website-js-closure.json";
 pub const WEBSITE_JS_CLOSURE_SCHEMA: &str = "noble-website-js-closure/v1";
 
@@ -30,7 +30,9 @@ pub struct MjsRatchetReport {
 /// Evaluate the `.mjs` stop-adding ratchet against an explicit list of paths.
 pub fn check_mjs_count(paths: &[String], ceiling: usize) -> Result<MjsRatchetReport, String> {
     let count = paths.len();
-    if noble_verified_cores::ratchet_core::check_downward_ratchet(count as u64, ceiling as u64).is_err() {
+    if noble_verified_cores::ratchet_core::check_downward_ratchet(count as u64, ceiling as u64)
+        .is_err()
+    {
         return Err(format!(
             "E_MJS_RATCHET_EXCEEDED: tracked .mjs file count is {count}, exceeding ceiling {ceiling} (+{}). Port new tooling to Rust instead of adding .mjs files.",
             count - ceiling
@@ -84,20 +86,16 @@ pub fn load_website_closure_paths(closure_path: &Path) -> Result<BTreeSet<String
             ));
         }
     }
-    if let Some(declared_total) = val
+    let declared_total = val
         .get("summary")
         .and_then(|s| s.get("total_mjs_files"))
         .and_then(Value::as_u64)
-    {
-        if declared_total as usize != allowed.len() {
-            return Err(format!(
-                "E_MJS_CLOSURE_SCHEMA: summary.total_mjs_files ({declared_total}) != files.len() ({})",
-                allowed.len()
-            ));
-        }
-    }
-    if allowed.is_empty() {
-        return Err("E_MJS_CLOSURE_SCHEMA: website closure is empty".to_string());
+        .ok_or_else(|| "E_MJS_CLOSURE_SCHEMA: missing `summary.total_mjs_files`".to_string())?;
+    if declared_total as usize != allowed.len() {
+        return Err(format!(
+            "E_MJS_CLOSURE_SCHEMA: summary.total_mjs_files ({declared_total}) != files.len() ({})",
+            allowed.len()
+        ));
     }
     Ok(allowed)
 }
@@ -202,4 +200,3 @@ pub fn run_mjs_ratchet_cli(repo_root: &Path, args: &[String]) -> Result<(), Stri
     );
     Ok(())
 }
-
