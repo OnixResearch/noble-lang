@@ -438,14 +438,14 @@ pub fn declared_const_names(src: &str) -> BTreeSet<String> {
     names
 }
 
-fn count_spec_fns(src: &str) -> usize {
+fn count_spec_fns_shared(src: &str, param_0: &'static str) -> usize {
     // `\b(?:pub\s+)?(?:open\s+|closed\s+)?spec\s+fn\s+([A-Za-z0-9_]+)`
     let chars: Vec<char> = src.chars().collect();
     let n = chars.len();
     let mut count = 0usize;
     let mut i = 0usize;
     while i < n {
-        if let Some(after_spec) = match_word_at(&chars, i, "spec") {
+        if let Some(after_spec) = match_word_at(&chars, i, param_0) {
             let p = skip_ws(&chars, after_spec);
             if p > after_spec {
                 if let Some(after_fn) = match_word_at(&chars, p, "fn") {
@@ -467,33 +467,12 @@ fn count_spec_fns(src: &str) -> usize {
     count
 }
 
+fn count_spec_fns(src: &str) -> usize {
+    self::count_spec_fns_shared(src, "spec")
+}
+
 fn count_proof_fns(src: &str) -> usize {
-    // `\b(?:pub\s+)?proof\s+fn\s+([A-Za-z0-9_]+)`
-    let chars: Vec<char> = src.chars().collect();
-    let n = chars.len();
-    let mut count = 0usize;
-    let mut i = 0usize;
-    while i < n {
-        if let Some(after_proof) = match_word_at(&chars, i, "proof") {
-            let p = skip_ws(&chars, after_proof);
-            if p > after_proof {
-                if let Some(after_fn) = match_word_at(&chars, p, "fn") {
-                    let ns = skip_ws(&chars, after_fn);
-                    if ns > after_fn && ns < n && is_ident_cont(chars[ns]) {
-                        let mut ne = ns;
-                        while ne < n && is_ident_cont(chars[ne]) {
-                            ne += 1;
-                        }
-                        count += 1;
-                        i = ne;
-                        continue;
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    count
+    self::count_spec_fns_shared(src, "proof")
 }
 
 fn count_exec_fns(src: &str) -> usize {

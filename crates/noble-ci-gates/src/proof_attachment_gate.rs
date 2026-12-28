@@ -681,13 +681,13 @@ fn parse_verus_clauses_from_flat(tokens: &[FlatTok]) -> (Vec<Vec<FlatTok>>, Vec<
     (requires_clauses, ensures_clauses)
 }
 
-fn attrs_has_verus_keep_ghost(attrs: &[Attribute]) -> bool {
+fn attrs_has_verus_keep_ghost_shared(attrs: &[Attribute], param_0: &'static str) -> bool {
     for attr in attrs {
         if attr.path().is_ident("cfg") {
             let flat = flatten_tokens(attr.meta.to_token_stream());
             let mut idents = BTreeSet::new();
             collect_idents_from_flat(&flat, &mut idents);
-            if idents.contains("verus_keep_ghost") && !idents.contains("not") {
+            if idents.contains(param_0) && !idents.contains("not") {
                 return true;
             }
         }
@@ -695,18 +695,12 @@ fn attrs_has_verus_keep_ghost(attrs: &[Attribute]) -> bool {
     false
 }
 
+fn attrs_has_verus_keep_ghost(attrs: &[Attribute]) -> bool {
+    self::attrs_has_verus_keep_ghost_shared(attrs, "verus_keep_ghost")
+}
+
 fn attrs_is_cfg_test(attrs: &[Attribute]) -> bool {
-    for attr in attrs {
-        if attr.path().is_ident("cfg") {
-            let flat = flatten_tokens(attr.meta.to_token_stream());
-            let mut idents = BTreeSet::new();
-            collect_idents_from_flat(&flat, &mut idents);
-            if idents.contains("test") && !idents.contains("not") {
-                return true;
-            }
-        }
-    }
-    false
+    self::attrs_has_verus_keep_ghost_shared(attrs, "test")
 }
 
 fn extract_verus_spec_clauses_from_attrs(

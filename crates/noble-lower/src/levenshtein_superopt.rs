@@ -81,7 +81,11 @@ impl Reg {
 
     #[inline]
     const fn hi_bit(self) -> u8 {
-        if self.is_ext() { 1 } else { 0 }
+        if self.is_ext() {
+            1
+        } else {
+            0
+        }
     }
 }
 
@@ -149,11 +153,7 @@ impl Asm {
 
     #[inline]
     fn rex(&mut self, w: bool, r: bool, x: bool, b: bool) {
-        let val = 0x40
-            | (u8::from(w) << 3)
-            | (u8::from(r) << 2)
-            | (u8::from(x) << 1)
-            | u8::from(b);
+        let val = 0x40 | (u8::from(w) << 3) | (u8::from(r) << 2) | (u8::from(x) << 1) | u8::from(b);
         self.b(val);
     }
 
@@ -164,7 +164,7 @@ impl Asm {
 
     #[inline]
     fn sib(&mut self, scale_bits: u8, idx: u8, base: u8) {
-        self.b(((scale_bits & 3) << 6) | ((idx & 7) << 3) | (base & 7));
+        Self::modrm(self, scale_bits, idx, base)
     }
 
     fn emit_mem_disp(&mut self, reg_field: u8, base: Reg, disp: i32) {
@@ -1218,4 +1218,3 @@ pub fn reference_levenshtein(x: &[u8], y: &[u8]) -> usize {
     }
     prev[m]
 }
-
