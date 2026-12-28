@@ -35,9 +35,7 @@ use super::mir::{
 use super::parallel_copy::{resolve_parallel_copies, CopyLoc, ParallelMove, ResolvedMove};
 use super::regalloc::{allocate_registers, AssignedLoc, RegAllocPolicy, RegAllocResult};
 use super::spill::MAX_SHARED_RA_FRAME_BYTES;
-use super::superopt::{
-    compute_mir_blake3, superoptimize_mir, SuperoptRewriteWitness,
-};
+use super::superopt::{compute_mir_blake3, superoptimize_mir, SuperoptRewriteWitness};
 use super::{compile_mir_with_kit, SharedRaError};
 
 /// Closed typed x86-64 AVX2 + extended-scalar instruction enum (ZERO `Raw(Vec<u8>)`).
@@ -295,7 +293,8 @@ fn try_decode_imul_mem_imm32(bytes: &[u8]) -> Option<(SimdKitInst, usize)> {
             if pos + 4 > bytes.len() {
                 return None;
             }
-            let d = i32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
+            let d =
+                i32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
             pos += 4;
             DispKind::Disp32(d)
         }
@@ -321,10 +320,11 @@ fn try_decode_imul_mem_imm32(bytes: &[u8]) -> Option<(SimdKitInst, usize)> {
 pub fn encode_simd_stream(insts: &[SimdKitInst]) -> Result<Vec<u8>, SharedRaError> {
     let mut out = Vec::with_capacity(insts.len() * 6);
     for inst in insts {
-        inst.encode(&mut out).map_err(|e| SharedRaError::EncodeFailed {
-            isa: TargetIsa::X86_64,
-            detail: format!("SimdKitInst encode failed: {e}"),
-        })?;
+        inst.encode(&mut out)
+            .map_err(|e| SharedRaError::EncodeFailed {
+                isa: TargetIsa::X86_64,
+                detail: format!("SimdKitInst encode failed: {e}"),
+            })?;
     }
     Ok(out)
 }
@@ -485,13 +485,18 @@ pub struct SimdVectorizedArtifact {
 enum VectorLaneVal {
     Const(u64),
     ByteOff,
-    Load { arg_idx: usize, endian: MirEndian },
+    Load {
+        arg_idx: usize,
+        endian: MirEndian,
+    },
     BinLane {
         op: VectorLaneOp,
         a_arg: usize,
         b_arg: usize,
     },
-    BswapLane { a_arg: usize },
+    BswapLane {
+        a_arg: usize,
+    },
 }
 
 /// Detect whether `func` is a single-loop 4-lane independent `u64` array kernel eligible for
@@ -543,16 +548,13 @@ pub fn detect_vectorizable_u64_loop(func: &MirFunc) -> Option<DetectedVectorLoop
         return None;
     }
     let reachable: BTreeSet<BlockId> = func.reachable_rpo().into_iter().collect();
-    let expected_blocks: BTreeSet<BlockId> = [entry_id, hdr_id, body_id, exit_id]
-        .into_iter()
-        .collect();
+    let expected_blocks: BTreeSet<BlockId> =
+        [entry_id, hdr_id, body_id, exit_id].into_iter().collect();
     if reachable != expected_blocks {
         return None;
     }
 
-    let arg_idx_of = |v: VReg| -> Option<usize> {
-        func.entry_vregs.iter().position(|&ev| ev == v)
-    };
+    let arg_idx_of = |v: VReg| -> Option<usize> { func.entry_vregs.iter().position(|&ev| ev == v) };
     let entry_set: BTreeSet<VReg> = func.entry_vregs.iter().copied().collect();
     let count_arg_idx = arg_idx_of(lp.count_vreg)?;
     if entry_set.contains(&lp.iter_vreg) {
@@ -1162,7 +1164,11 @@ pub fn emit_vectorized_u64_loop_avx2(
             disp: DispKind::Disp8(24),
             src: Gpr::Rdx,
         }));
-        asm.push(SimdKitInst::vmovdqu_load(Ymm::Ymm3, Gpr::Rsp, DispKind::Zero));
+        asm.push(SimdKitInst::vmovdqu_load(
+            Ymm::Ymm3,
+            Gpr::Rsp,
+            DispKind::Zero,
+        ));
     }
 
     // `rcx = 0` (byte offset), `rdi = (count & !3) << 3` (vector byte limit); `rsi = count << 3`.
@@ -1393,13 +1399,12 @@ pub fn compile_mir_avx2_vectorized_with_ct(
 ) -> Result<SimdVectorizedArtifact, SharedRaError> {
     let pre_mir_blake3 = compute_mir_blake3(func);
     let (opt_mir, witness) = superoptimize_mir(func, facts_env)?;
-    let detected = detect_vectorizable_u64_loop(&opt_mir).ok_or_else(|| {
-        SharedRaError::UnsupportedOp {
+    let detected =
+        detect_vectorizable_u64_loop(&opt_mir).ok_or_else(|| SharedRaError::UnsupportedOp {
             op: "avx2_vectorize",
             detail: "MIR function does not match a 4-lane independent u64 vectorizable loop"
                 .to_string(),
-        }
-    })?;
+        })?;
     if ct_class == KernelCtClass::ConstantTime {
         let mut guard_vregs = vec![
             opt_mir.entry_vregs[detected.dst_arg_idx],
@@ -1608,8 +1613,16 @@ fn ext_emit_edge_copies(
     }
     let mut moves = Vec::with_capacity(target_blk.params.len());
     for (&param, &arg) in target_blk.params.iter().zip(edge.args.iter()) {
-        let dst_loc = alloc.assignments.get(&param).copied().unwrap_or(AssignedLoc::Dead);
-        let src_loc = alloc.assignments.get(&arg).copied().unwrap_or(AssignedLoc::Dead);
+        let dst_loc = alloc
+            .assignments
+            .get(&param)
+            .copied()
+            .unwrap_or(AssignedLoc::Dead);
+        let src_loc = alloc
+            .assignments
+            .get(&arg)
+            .copied()
+            .unwrap_or(AssignedLoc::Dead);
         let dst = match dst_loc {
             AssignedLoc::Reg(p) => CopyLoc::Reg(p),
             AssignedLoc::Spill(off) => CopyLoc::Spill(off),
@@ -1623,7 +1636,10 @@ fn ext_emit_edge_copies(
         };
         moves.push(ParallelMove { dst, src });
     }
-    let resolved = resolve_parallel_copies(&moves, PhysReg::gpr(EXT_SCRATCH_A.enc(), EXT_SCRATCH_A.name()))?;
+    let resolved = resolve_parallel_copies(
+        &moves,
+        PhysReg::gpr(EXT_SCRATCH_A.enc(), EXT_SCRATCH_A.name()),
+    )?;
     for step in resolved {
         match step {
             ResolvedMove::Copy { dst, src } => ext_emit_copy_move(asm, dst, src)?,
@@ -1695,7 +1711,9 @@ pub fn compile_mir_extended_scalar_superopt(
     let epilogue_label = asm.new_label();
 
     for &p in &alloc.frame.callee_saved_regs {
-        asm.push(SimdKitInst::base(RegAllocInst::PushReg(ext_gpr_from_phys(p)?)));
+        asm.push(SimdKitInst::base(RegAllocInst::PushReg(ext_gpr_from_phys(
+            p,
+        )?)));
     }
     if alloc.frame.uses_frame_pointer {
         asm.push(SimdKitInst::base(RegAllocInst::PushReg(Gpr::Rbp)));
@@ -1708,7 +1726,11 @@ pub fn compile_mir_extended_scalar_superopt(
 
     let mut entry_moves = Vec::with_capacity(opt_mir.entry_vregs.len());
     for (idx, &vreg) in opt_mir.entry_vregs.iter().enumerate() {
-        let dst_loc = alloc.assignments.get(&vreg).copied().unwrap_or(AssignedLoc::Dead);
+        let dst_loc = alloc
+            .assignments
+            .get(&vreg)
+            .copied()
+            .unwrap_or(AssignedLoc::Dead);
         let dst = match dst_loc {
             AssignedLoc::Reg(p) => CopyLoc::Reg(p),
             AssignedLoc::Spill(off) => CopyLoc::Spill(off),
@@ -1730,7 +1752,11 @@ pub fn compile_mir_extended_scalar_superopt(
     }
 
     let loc_of = |v: VReg| -> AssignedLoc {
-        alloc.assignments.get(&v).copied().unwrap_or(AssignedLoc::Dead)
+        alloc
+            .assignments
+            .get(&v)
+            .copied()
+            .unwrap_or(AssignedLoc::Dead)
     };
 
     // Count per-VReg defs and uses to safely fuse single-def/single-use block-tail `Cmp + CondBranch`.
@@ -1762,19 +1788,18 @@ pub fn compile_mir_extended_scalar_superopt(
         }
     }
 
-    let ext_materialize =
-        |asm: &mut TypedAsmProgram<SimdKitInst>,
-         loc: AssignedLoc,
-         scratch: Gpr|
-         -> Result<Gpr, SharedRaError> {
-            match loc {
-                AssignedLoc::Reg(p) => ext_gpr_from_phys(p),
-                other => {
-                    ext_emit_load_loc(asm, scratch, other)?;
-                    Ok(scratch)
-                }
+    let ext_materialize = |asm: &mut TypedAsmProgram<SimdKitInst>,
+                           loc: AssignedLoc,
+                           scratch: Gpr|
+     -> Result<Gpr, SharedRaError> {
+        match loc {
+            AssignedLoc::Reg(p) => ext_gpr_from_phys(p),
+            other => {
+                ext_emit_load_loc(asm, scratch, other)?;
+                Ok(scratch)
             }
-        };
+        }
+    };
 
     let ext_emit_alu_ri =
         |asm: &mut TypedAsmProgram<SimdKitInst>, op: AluOp, dst: Gpr, imm: i32| {
@@ -1795,76 +1820,67 @@ pub fn compile_mir_extended_scalar_superopt(
             }
         };
 
-    let ext_emit_cmp_maybe_swap =
-        |asm: &mut TypedAsmProgram<SimdKitInst>,
-         lloc: AssignedLoc,
-         rloc: AssignedLoc|
-         -> Result<bool, SharedRaError> {
-            let emit_cmp_ri = |asm: &mut TypedAsmProgram<SimdKitInst>, lhs: Gpr, imm: i32| {
-                if let Ok(imm8) = i8::try_from(imm) {
-                    asm.push(SimdKitInst::base(RegAllocInst::CmpRI8 { lhs, imm8 }));
-                } else {
-                    asm.push(SimdKitInst::base(RegAllocInst::CmpRI32 { lhs, imm32: imm }));
-                }
-            };
-            let emit_cmp_spill = |asm: &mut TypedAsmProgram<SimdKitInst>,
-                                  off: u32,
-                                  imm: i32|
-             -> Result<(), SharedRaError> {
-                let disp = SpillDisp::from_offset(off).map_err(|e| SharedRaError::EncodeFailed {
-                    isa: TargetIsa::X86_64,
-                    detail: format!("cmp spill offset {off}: {e}"),
-                })?;
-                if let Ok(imm8) = i8::try_from(imm) {
-                    asm.push(SimdKitInst::base(RegAllocInst::CmpSpillImm8 { disp, imm8 }));
-                } else {
-                    asm.push(SimdKitInst::base(RegAllocInst::CmpSpillImm32 {
-                        disp,
-                        imm32: imm,
-                    }));
-                }
-                Ok(())
-            };
-            match (lloc, rloc) {
-                (AssignedLoc::Spill(off), AssignedLoc::Const(c))
-                    if i32::try_from(c as i64).is_ok() =>
-                {
-                    emit_cmp_spill(asm, off, (c as i64) as i32)?;
-                    Ok(false)
-                }
-                (AssignedLoc::Reg(lp), AssignedLoc::Const(c))
-                    if i32::try_from(c as i64).is_ok() =>
-                {
-                    emit_cmp_ri(asm, ext_gpr_from_phys(lp)?, (c as i64) as i32);
-                    Ok(false)
-                }
-                (AssignedLoc::Const(c), AssignedLoc::Spill(off))
-                    if i32::try_from(c as i64).is_ok() =>
-                {
-                    emit_cmp_spill(asm, off, (c as i64) as i32)?;
-                    Ok(true)
-                }
-                (AssignedLoc::Const(c), AssignedLoc::Reg(rp))
-                    if i32::try_from(c as i64).is_ok() =>
-                {
-                    emit_cmp_ri(asm, ext_gpr_from_phys(rp)?, (c as i64) as i32);
-                    Ok(true)
-                }
-                _ => {
-                    let lr = ext_materialize(asm, lloc, EXT_SCRATCH_A)?;
-                    match rloc {
-                        AssignedLoc::Const(c) if i32::try_from(c as i64).is_ok() => {
-                            emit_cmp_ri(asm, lr, (c as i64) as i32);
-                        }
-                        _ => {
-                            let rr = ext_materialize(asm, rloc, EXT_SCRATCH_B)?;
-                            asm.push(SimdKitInst::base(RegAllocInst::CmpRR { lhs: lr, rhs: rr }));
-                        }
-                    }
-                    Ok(false)
-                }
+    let ext_emit_cmp_maybe_swap = |asm: &mut TypedAsmProgram<SimdKitInst>,
+                                   lloc: AssignedLoc,
+                                   rloc: AssignedLoc|
+     -> Result<bool, SharedRaError> {
+        let emit_cmp_ri = |asm: &mut TypedAsmProgram<SimdKitInst>, lhs: Gpr, imm: i32| {
+            if let Ok(imm8) = i8::try_from(imm) {
+                asm.push(SimdKitInst::base(RegAllocInst::CmpRI8 { lhs, imm8 }));
+            } else {
+                asm.push(SimdKitInst::base(RegAllocInst::CmpRI32 { lhs, imm32: imm }));
             }
         };
+        let emit_cmp_spill = |asm: &mut TypedAsmProgram<SimdKitInst>,
+                              off: u32,
+                              imm: i32|
+         -> Result<(), SharedRaError> {
+            let disp = SpillDisp::from_offset(off).map_err(|e| SharedRaError::EncodeFailed {
+                isa: TargetIsa::X86_64,
+                detail: format!("cmp spill offset {off}: {e}"),
+            })?;
+            if let Ok(imm8) = i8::try_from(imm) {
+                asm.push(SimdKitInst::base(RegAllocInst::CmpSpillImm8 { disp, imm8 }));
+            } else {
+                asm.push(SimdKitInst::base(RegAllocInst::CmpSpillImm32 {
+                    disp,
+                    imm32: imm,
+                }));
+            }
+            Ok(())
+        };
+        match (lloc, rloc) {
+            (AssignedLoc::Spill(off), AssignedLoc::Const(c)) if i32::try_from(c as i64).is_ok() => {
+                emit_cmp_spill(asm, off, (c as i64) as i32)?;
+                Ok(false)
+            }
+            (AssignedLoc::Reg(lp), AssignedLoc::Const(c)) if i32::try_from(c as i64).is_ok() => {
+                emit_cmp_ri(asm, ext_gpr_from_phys(lp)?, (c as i64) as i32);
+                Ok(false)
+            }
+            (AssignedLoc::Const(c), AssignedLoc::Spill(off)) if i32::try_from(c as i64).is_ok() => {
+                emit_cmp_spill(asm, off, (c as i64) as i32)?;
+                Ok(true)
+            }
+            (AssignedLoc::Const(c), AssignedLoc::Reg(rp)) if i32::try_from(c as i64).is_ok() => {
+                emit_cmp_ri(asm, ext_gpr_from_phys(rp)?, (c as i64) as i32);
+                Ok(true)
+            }
+            _ => {
+                let lr = ext_materialize(asm, lloc, EXT_SCRATCH_A)?;
+                match rloc {
+                    AssignedLoc::Const(c) if i32::try_from(c as i64).is_ok() => {
+                        emit_cmp_ri(asm, lr, (c as i64) as i32);
+                    }
+                    _ => {
+                        let rr = ext_materialize(asm, rloc, EXT_SCRATCH_B)?;
+                        asm.push(SimdKitInst::base(RegAllocInst::CmpRR { lhs: lr, rhs: rr }));
+                    }
+                }
+                Ok(false)
+            }
+        }
+    };
 
     let ext_cmp_cc = |op: MirBinOp, swapped: bool| -> CondCode {
         match (op, swapped) {
@@ -2357,7 +2373,11 @@ pub fn compile_mir_extended_scalar_superopt(
                         }
                         MirBinOp::Udiv | MirBinOp::Urem => {
                             return Err(SharedRaError::UnsupportedOp {
-                                op: if *op == MirBinOp::Udiv { "Udiv" } else { "Urem" },
+                                op: if *op == MirBinOp::Udiv {
+                                    "Udiv"
+                                } else {
+                                    "Urem"
+                                },
                                 detail: "non-power-of-two Udiv/Urem unsupported in leaf SIMD kit"
                                     .to_string(),
                             });
@@ -2399,15 +2419,12 @@ pub fn compile_mir_extended_scalar_superopt(
                             if *endian == MirEndian::Big {
                                 match width {
                                     MirWidth::U8 => {}
-                                    MirWidth::U16 => {
-                                        asm.push(SimdKitInst::base(RegAllocInst::Bswap16Reg(target)))
-                                    }
-                                    MirWidth::U32 => {
-                                        asm.push(SimdKitInst::base(RegAllocInst::Bswap32Reg(target)))
-                                    }
-                                    MirWidth::U64 => {
-                                        asm.push(SimdKitInst::base(RegAllocInst::Bswap64Reg(target)))
-                                    }
+                                    MirWidth::U16 => asm
+                                        .push(SimdKitInst::base(RegAllocInst::Bswap16Reg(target))),
+                                    MirWidth::U32 => asm
+                                        .push(SimdKitInst::base(RegAllocInst::Bswap32Reg(target))),
+                                    MirWidth::U64 => asm
+                                        .push(SimdKitInst::base(RegAllocInst::Bswap64Reg(target))),
                                 }
                             }
                             ext_emit_store_loc(&mut asm, target, dloc)?;
@@ -2416,30 +2433,30 @@ pub fn compile_mir_extended_scalar_superopt(
                     }
                     let ir = ext_materialize(&mut asm, idx_loc, EXT_SCRATCH_B)?;
                     match width {
-                        MirWidth::U8 => asm.push(SimdKitInst::base(
-                            RegAllocInst::LoadMemIdxSubCompact {
+                        MirWidth::U8 => {
+                            asm.push(SimdKitInst::base(RegAllocInst::LoadMemIdxSubCompact {
                                 width: SubWidth::U8,
                                 dst: target,
                                 base: br,
                                 idx: ir,
-                            },
-                        )),
-                        MirWidth::U16 => asm.push(SimdKitInst::base(
-                            RegAllocInst::LoadMemIdxSubCompact {
+                            }))
+                        }
+                        MirWidth::U16 => {
+                            asm.push(SimdKitInst::base(RegAllocInst::LoadMemIdxSubCompact {
                                 width: SubWidth::U16,
                                 dst: target,
                                 base: br,
                                 idx: ir,
-                            },
-                        )),
-                        MirWidth::U32 => asm.push(SimdKitInst::base(
-                            RegAllocInst::LoadMemIdxSubCompact {
+                            }))
+                        }
+                        MirWidth::U32 => {
+                            asm.push(SimdKitInst::base(RegAllocInst::LoadMemIdxSubCompact {
                                 width: SubWidth::U32,
                                 dst: target,
                                 base: br,
                                 idx: ir,
-                            },
-                        )),
+                            }))
+                        }
                         MirWidth::U64 => asm.push(SimdKitInst::base(RegAllocInst::LoadMemIdx {
                             dst: target,
                             base: br,
@@ -2509,30 +2526,30 @@ pub fn compile_mir_extended_scalar_superopt(
                     }
                     let ir = ext_materialize(&mut asm, idx_loc, EXT_SCRATCH_B)?;
                     match width {
-                        MirWidth::U8 => asm.push(SimdKitInst::base(
-                            RegAllocInst::StoreMemIdxSubCompact {
+                        MirWidth::U8 => {
+                            asm.push(SimdKitInst::base(RegAllocInst::StoreMemIdxSubCompact {
                                 width: SubWidth::U8,
                                 base: br,
                                 idx: ir,
                                 src: vr,
-                            },
-                        )),
-                        MirWidth::U16 => asm.push(SimdKitInst::base(
-                            RegAllocInst::StoreMemIdxSubCompact {
+                            }))
+                        }
+                        MirWidth::U16 => {
+                            asm.push(SimdKitInst::base(RegAllocInst::StoreMemIdxSubCompact {
                                 width: SubWidth::U16,
                                 base: br,
                                 idx: ir,
                                 src: vr,
-                            },
-                        )),
-                        MirWidth::U32 => asm.push(SimdKitInst::base(
-                            RegAllocInst::StoreMemIdxSubCompact {
+                            }))
+                        }
+                        MirWidth::U32 => {
+                            asm.push(SimdKitInst::base(RegAllocInst::StoreMemIdxSubCompact {
                                 width: SubWidth::U32,
                                 base: br,
                                 idx: ir,
                                 src: vr,
-                            },
-                        )),
+                            }))
+                        }
                         MirWidth::U64 => asm.push(SimdKitInst::base(RegAllocInst::StoreMemIdx {
                             base: br,
                             idx: ir,
@@ -2638,7 +2655,9 @@ pub fn compile_mir_extended_scalar_superopt(
         asm.push(SimdKitInst::base(RegAllocInst::PopReg(Gpr::Rbp)));
     }
     for &p in alloc.frame.callee_saved_regs.iter().rev() {
-        asm.push(SimdKitInst::base(RegAllocInst::PopReg(ext_gpr_from_phys(p)?)));
+        asm.push(SimdKitInst::base(RegAllocInst::PopReg(ext_gpr_from_phys(
+            p,
+        )?)));
     }
     asm.push(SimdKitInst::base(RegAllocInst::Ret));
 
@@ -2903,6 +2922,112 @@ pub struct CellHoldReport {
     pub cpuid_features: Vec<&'static str>,
 }
 
+struct RamAccessRecord {
+    base: VReg,
+    idx: VReg,
+    width: MirWidth,
+    endian: MirEndian,
+    is_write: bool,
+    count_vreg: VReg,
+}
+
+#[derive(Default)]
+struct HoldableRamTracker {
+    cell_map: BTreeMap<(VReg, VReg, MirWidth, MirEndian), usize>,
+    cells: Vec<HeldScalarCell>,
+    range_map: BTreeMap<(VReg, Option<VReg>, u64, u64), usize>,
+    ranges: Vec<LoopAccessRangeMir>,
+}
+
+impl HoldableRamTracker {
+    fn record_range(
+        &mut self,
+        base: VReg,
+        offset_vreg: Option<VReg>,
+        stride: u64,
+        access_width: u64,
+        is_write: bool,
+        is_sec: bool,
+    ) {
+        let rkey = (base, offset_vreg, stride, access_width);
+        if let Some(&r_idx) = self.range_map.get(&rkey) {
+            self.ranges[r_idx].is_written |= is_write;
+            self.ranges[r_idx].is_secret_offset |= is_sec;
+        } else {
+            let rid = self.ranges.len() as u32;
+            self.range_map.insert(rkey, self.ranges.len());
+            self.ranges.push(LoopAccessRangeMir {
+                range_id: rid,
+                base_vreg: base,
+                offset_vreg,
+                stride,
+                access_width,
+                is_written: is_write,
+                is_secret_offset: is_sec,
+            });
+        }
+    }
+
+    fn record_access(
+        &mut self,
+        access: RamAccessRecord,
+        loop_mutated: &BTreeSet<VReg>,
+        affine_strides: &BTreeMap<VReg, u64>,
+        secret_vregs: &BTreeSet<VReg>,
+    ) -> bool {
+        if loop_mutated.contains(&access.base) {
+            return false;
+        }
+        let is_sec = secret_vregs.contains(&access.base)
+            || secret_vregs.contains(&access.idx)
+            || secret_vregs.contains(&access.count_vreg);
+        let access_width = access.width.byte_len() as u64;
+        if !loop_mutated.contains(&access.idx) {
+            let key = (access.base, access.idx, access.width, access.endian);
+            if let Some(&c_idx) = self.cell_map.get(&key) {
+                self.cells[c_idx].is_loaded |= !access.is_write;
+                self.cells[c_idx].is_stored |= access.is_write;
+                self.cells[c_idx].is_secret_offset |= is_sec;
+            } else {
+                let cid = self.cells.len() as u32;
+                self.cell_map.insert(key, self.cells.len());
+                self.cells.push(HeldScalarCell {
+                    cell_id: cid,
+                    base_vreg: access.base,
+                    idx_vreg: access.idx,
+                    width: access.width,
+                    endian: access.endian,
+                    is_loaded: !access.is_write,
+                    is_stored: access.is_write,
+                    is_secret_offset: is_sec,
+                    promoted_vreg: None,
+                });
+            }
+            self.record_range(
+                access.base,
+                Some(access.idx),
+                0,
+                access_width,
+                access.is_write,
+                is_sec,
+            );
+            true
+        } else if let Some(&stride) = affine_strides.get(&access.idx) {
+            self.record_range(
+                access.base,
+                None,
+                stride,
+                access_width,
+                access.is_write,
+                is_sec,
+            );
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Detect whether `func` contains a counted inner loop with loop-invariant RAM scalar cells
 /// eligible for Rattle-style register promotion (`hold`) guarded by pre-wrap `wide/apart` checks.
 pub fn detect_holdable_loop_cells(
@@ -2938,9 +3063,7 @@ pub fn detect_holdable_loop_cells(
         let body_blk = func.blocks.get(body_id.index())?;
         let exit_blk = func.blocks.get(exit_id.index())?;
 
-        if !hdr_blk.params.is_empty()
-            || !body_blk.params.is_empty()
-            || !exit_blk.params.is_empty()
+        if !hdr_blk.params.is_empty() || !body_blk.params.is_empty() || !exit_blk.params.is_empty()
         {
             continue;
         }
@@ -3008,10 +3131,7 @@ pub fn detect_holdable_loop_cells(
         let mut valid_body = true;
 
         // Track unique cells keyed by `(base_vreg, idx_vreg, width, endian)` and all access ranges.
-        let mut cell_map: BTreeMap<(VReg, VReg, MirWidth, MirEndian), usize> = BTreeMap::new();
-        let mut cells: Vec<HeldScalarCell> = Vec::new();
-        let mut range_map: BTreeMap<(VReg, Option<VReg>, u64, u64), usize> = BTreeMap::new();
-        let mut ranges: Vec<LoopAccessRangeMir> = Vec::new();
+        let mut tracker = HoldableRamTracker::default();
 
         for inst in &body_blk.insts {
             match *inst {
@@ -3083,67 +3203,19 @@ pub fn detect_holdable_loop_cells(
                 } => {
                     known_consts.remove(&dst);
                     affine_strides.remove(&dst);
-                    if loop_mutated.contains(&base) {
-                        valid_body = false;
-                        break;
-                    }
-                    let is_sec = secret_vregs.contains(&base)
-                        || secret_vregs.contains(&idx)
-                        || secret_vregs.contains(&lp.count_vreg);
-                    if !loop_mutated.contains(&idx) {
-                        let key = (base, idx, width, endian);
-                        if let Some(&c_idx) = cell_map.get(&key) {
-                            cells[c_idx].is_loaded = true;
-                            cells[c_idx].is_secret_offset |= is_sec;
-                        } else {
-                            let cid = cells.len() as u32;
-                            cell_map.insert(key, cells.len());
-                            cells.push(HeldScalarCell {
-                                cell_id: cid,
-                                base_vreg: base,
-                                idx_vreg: idx,
-                                width,
-                                endian,
-                                is_loaded: true,
-                                is_stored: false,
-                                is_secret_offset: is_sec,
-                                promoted_vreg: None,
-                            });
-                        }
-                        let rkey = (base, Some(idx), 0u64, width.byte_len() as u64);
-                        if let Some(&r_idx) = range_map.get(&rkey) {
-                            ranges[r_idx].is_secret_offset |= is_sec;
-                        } else {
-                            let rid = ranges.len() as u32;
-                            range_map.insert(rkey, ranges.len());
-                            ranges.push(LoopAccessRangeMir {
-                                range_id: rid,
-                                base_vreg: base,
-                                offset_vreg: Some(idx),
-                                stride: 0,
-                                access_width: width.byte_len() as u64,
-                                is_written: false,
-                                is_secret_offset: is_sec,
-                            });
-                        }
-                    } else if let Some(&stride) = affine_strides.get(&idx) {
-                        let rkey = (base, None, stride, width.byte_len() as u64);
-                        if let Some(&r_idx) = range_map.get(&rkey) {
-                            ranges[r_idx].is_secret_offset |= is_sec;
-                        } else {
-                            let rid = ranges.len() as u32;
-                            range_map.insert(rkey, ranges.len());
-                            ranges.push(LoopAccessRangeMir {
-                                range_id: rid,
-                                base_vreg: base,
-                                offset_vreg: None,
-                                stride,
-                                access_width: width.byte_len() as u64,
-                                is_written: false,
-                                is_secret_offset: is_sec,
-                            });
-                        }
-                    } else {
+                    if !tracker.record_access(
+                        RamAccessRecord {
+                            base,
+                            idx,
+                            width,
+                            endian,
+                            is_write: false,
+                            count_vreg: lp.count_vreg,
+                        },
+                        &loop_mutated,
+                        &affine_strides,
+                        secret_vregs,
+                    ) {
                         valid_body = false;
                         break;
                     }
@@ -3156,69 +3228,19 @@ pub fn detect_holdable_loop_cells(
                     idx,
                     val: _,
                 } => {
-                    if loop_mutated.contains(&base) {
-                        valid_body = false;
-                        break;
-                    }
-                    let is_sec = secret_vregs.contains(&base)
-                        || secret_vregs.contains(&idx)
-                        || secret_vregs.contains(&lp.count_vreg);
-                    if !loop_mutated.contains(&idx) {
-                        let key = (base, idx, width, endian);
-                        if let Some(&c_idx) = cell_map.get(&key) {
-                            cells[c_idx].is_stored = true;
-                            cells[c_idx].is_secret_offset |= is_sec;
-                        } else {
-                            let cid = cells.len() as u32;
-                            cell_map.insert(key, cells.len());
-                            cells.push(HeldScalarCell {
-                                cell_id: cid,
-                                base_vreg: base,
-                                idx_vreg: idx,
-                                width,
-                                endian,
-                                is_loaded: false,
-                                is_stored: true,
-                                is_secret_offset: is_sec,
-                                promoted_vreg: None,
-                            });
-                        }
-                        let rkey = (base, Some(idx), 0u64, width.byte_len() as u64);
-                        if let Some(&r_idx) = range_map.get(&rkey) {
-                            ranges[r_idx].is_written = true;
-                            ranges[r_idx].is_secret_offset |= is_sec;
-                        } else {
-                            let rid = ranges.len() as u32;
-                            range_map.insert(rkey, ranges.len());
-                            ranges.push(LoopAccessRangeMir {
-                                range_id: rid,
-                                base_vreg: base,
-                                offset_vreg: Some(idx),
-                                stride: 0,
-                                access_width: width.byte_len() as u64,
-                                is_written: true,
-                                is_secret_offset: is_sec,
-                            });
-                        }
-                    } else if let Some(&stride) = affine_strides.get(&idx) {
-                        let rkey = (base, None, stride, width.byte_len() as u64);
-                        if let Some(&r_idx) = range_map.get(&rkey) {
-                            ranges[r_idx].is_written = true;
-                            ranges[r_idx].is_secret_offset |= is_sec;
-                        } else {
-                            let rid = ranges.len() as u32;
-                            range_map.insert(rkey, ranges.len());
-                            ranges.push(LoopAccessRangeMir {
-                                range_id: rid,
-                                base_vreg: base,
-                                offset_vreg: None,
-                                stride,
-                                access_width: width.byte_len() as u64,
-                                is_written: true,
-                                is_secret_offset: is_sec,
-                            });
-                        }
-                    } else {
+                    if !tracker.record_access(
+                        RamAccessRecord {
+                            base,
+                            idx,
+                            width,
+                            endian,
+                            is_write: true,
+                            count_vreg: lp.count_vreg,
+                        },
+                        &loop_mutated,
+                        &affine_strides,
+                        secret_vregs,
+                    ) {
                         valid_body = false;
                         break;
                     }
@@ -3233,6 +3255,9 @@ pub fn detect_holdable_loop_cells(
                 }
             }
         }
+
+        let cells = tracker.cells;
+        let ranges = tracker.ranges;
 
         if !valid_body || !iter_updated || cells.is_empty() || cells.len() > MAX_HELD_SCALAR_CELLS {
             continue;
@@ -3466,10 +3491,9 @@ pub fn apply_loop_cell_holding(
             dst: max_u64_v,
             imm: u64::MAX,
         });
-        out.blocks[cur_blk.index()].insts.push(MirInst::Const {
-            dst: one_v,
-            imm: 1,
-        });
+        out.blocks[cur_blk.index()]
+            .insts
+            .push(MirInst::Const { dst: one_v, imm: 1 });
         out.blocks[cur_blk.index()].insts.push(MirInst::BinOp {
             op: MirBinOp::Sub,
             dst: fewer_v,
@@ -3617,7 +3641,8 @@ pub fn apply_loop_cell_holding(
     }
 
     // All pre-wrap guards passed! Enter `fast_prologue`.
-    out.blocks[cur_blk.index()].terminator = MirTerminator::Jump(BlockArgEdge::plain(fast_prologue));
+    out.blocks[cur_blk.index()].terminator =
+        MirTerminator::Jump(BlockArgEdge::plain(fast_prologue));
 
     // Allocate promoted register VReg per held cell and emit clean prologue loads & epilogue stores.
     let mut held_cells = plan.cells;
@@ -3641,21 +3666,26 @@ pub fn apply_loop_cell_holding(
             });
         }
         if cell.is_stored {
-            out.blocks[fast_epilogue.index()].insts.push(MirInst::Store {
-                region: MirMemRegion::Ram,
-                width: cell.width,
-                endian: cell.endian,
-                base: cell.base_vreg,
-                idx: cell.idx_vreg,
-                val: promoted,
-            });
+            out.blocks[fast_epilogue.index()]
+                .insts
+                .push(MirInst::Store {
+                    region: MirMemRegion::Ram,
+                    width: cell.width,
+                    endian: cell.endian,
+                    base: cell.base_vreg,
+                    idx: cell.idx_vreg,
+                    val: promoted,
+                });
         }
     }
-    out.blocks[fast_prologue.index()].insts.push(MirInst::Const {
-        dst: plan.iter_vreg,
-        imm: 0,
-    });
-    out.blocks[fast_prologue.index()].terminator = MirTerminator::Jump(BlockArgEdge::plain(fast_hdr));
+    out.blocks[fast_prologue.index()]
+        .insts
+        .push(MirInst::Const {
+            dst: plan.iter_vreg,
+            imm: 0,
+        });
+    out.blocks[fast_prologue.index()].terminator =
+        MirTerminator::Jump(BlockArgEdge::plain(fast_hdr));
     out.blocks[fast_epilogue.index()].terminator =
         MirTerminator::Jump(BlockArgEdge::plain(plan.exit_block));
 
@@ -3692,10 +3722,9 @@ pub fn apply_loop_cell_holding(
                 idx,
             } => {
                 if let Some(&(promoted, _)) = cell_lookup.get(&(base, idx, width, endian)) {
-                    out.blocks[fast_body.index()].insts.push(MirInst::Copy {
-                        dst,
-                        src: promoted,
-                    });
+                    out.blocks[fast_body.index()]
+                        .insts
+                        .push(MirInst::Copy { dst, src: promoted });
                     eliminated_loop_loads = eliminated_loop_loads.saturating_add(1);
                 } else {
                     out.blocks[fast_body.index()].insts.push(MirInst::Load {

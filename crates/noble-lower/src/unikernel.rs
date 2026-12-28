@@ -1424,90 +1424,6 @@ pub fn validate_pvh_unikernel_elf_with_limit(
     )
 }
 
-fn validate_pvh_unikernel_elf_4slot(
-    elf_bytes: &[u8],
-    expected_4slots: [&[u8]; 4],
-    diagnostic_mode: UnikernelDiagnosticMode,
-    max_elf_bytes: usize,
-) -> Result<UnikernelElfAudit, PccElfError> {
-    validate_pvh_unikernel_elf_inner(
-        elf_bytes,
-        ExpectedVerifiedSlots::Four(expected_4slots),
-        diagnostic_mode,
-        max_elf_bytes,
-    )
-}
-
-fn validate_pvh_unikernel_elf_6slot(
-    elf_bytes: &[u8],
-    expected_6slots: [&[u8]; 6],
-    diagnostic_mode: UnikernelDiagnosticMode,
-    max_elf_bytes: usize,
-) -> Result<UnikernelElfAudit, PccElfError> {
-    validate_pvh_unikernel_elf_inner(
-        elf_bytes,
-        ExpectedVerifiedSlots::Six(expected_6slots),
-        diagnostic_mode,
-        max_elf_bytes,
-    )
-}
-
-fn validate_pvh_unikernel_elf_7slot(
-    elf_bytes: &[u8],
-    expected_7slots: [&[u8]; 7],
-    diagnostic_mode: UnikernelDiagnosticMode,
-    max_elf_bytes: usize,
-) -> Result<UnikernelElfAudit, PccElfError> {
-    validate_pvh_unikernel_elf_inner(
-        elf_bytes,
-        ExpectedVerifiedSlots::Seven(expected_7slots),
-        diagnostic_mode,
-        max_elf_bytes,
-    )
-}
-
-fn validate_pvh_unikernel_elf_9slot(
-    elf_bytes: &[u8],
-    expected_9slots: [&[u8]; 9],
-    diagnostic_mode: UnikernelDiagnosticMode,
-    max_elf_bytes: usize,
-) -> Result<UnikernelElfAudit, PccElfError> {
-    validate_pvh_unikernel_elf_inner(
-        elf_bytes,
-        ExpectedVerifiedSlots::Nine(expected_9slots),
-        diagnostic_mode,
-        max_elf_bytes,
-    )
-}
-
-fn validate_pvh_unikernel_elf_10slot(
-    elf_bytes: &[u8],
-    expected_10slots: [&[u8]; 10],
-    diagnostic_mode: UnikernelDiagnosticMode,
-    max_elf_bytes: usize,
-) -> Result<UnikernelElfAudit, PccElfError> {
-    validate_pvh_unikernel_elf_inner(
-        elf_bytes,
-        ExpectedVerifiedSlots::Ten(expected_10slots),
-        diagnostic_mode,
-        max_elf_bytes,
-    )
-}
-
-fn validate_pvh_unikernel_elf_18slot(
-    elf_bytes: &[u8],
-    expected_18slots: [&[u8]; 18],
-    diagnostic_mode: UnikernelDiagnosticMode,
-    max_elf_bytes: usize,
-) -> Result<UnikernelElfAudit, PccElfError> {
-    validate_pvh_unikernel_elf_inner(
-        elf_bytes,
-        ExpectedVerifiedSlots::Eighteen(expected_18slots),
-        diagnostic_mode,
-        max_elf_bytes,
-    )
-}
-
 fn validate_pvh_unikernel_elf_inner(
     elf_bytes: &[u8],
     expected_slots: ExpectedVerifiedSlots<'_>,
@@ -6984,9 +6900,9 @@ fn build_unikernel_from_payloads(
 
         // Post-link pure safe Rust ELF64 audit (PVH note, strict W^X, size cap, verified bytes!)
         let elf_audit = if let Some(ref ek18) = eighteen_kernels {
-            validate_pvh_unikernel_elf_18slot(
+            validate_pvh_unikernel_elf_inner(
                 &elf_bytes,
-                [
+                ExpectedVerifiedSlots::Eighteen([
                     ek18.base.resp_index.text_bytes.as_slice(),
                     ek18.base.fnv1a.text_bytes.as_slice(),
                     ek18.base.bytes_eq.text_bytes.as_slice(),
@@ -7005,14 +6921,14 @@ fn build_unikernel_from_payloads(
                     ek18.os_kv_engine.text_bytes.as_slice(),
                     ek18.os_virtio_blk_ring.text_bytes.as_slice(),
                     ek18.os_shell_parse.text_bytes.as_slice(),
-                ],
+                ]),
                 diagnostic_mode,
                 mode.max_elf_bytes(),
             )?
         } else if let Some(ref tk) = ten_kernels {
-            validate_pvh_unikernel_elf_10slot(
+            validate_pvh_unikernel_elf_inner(
                 &elf_bytes,
-                [
+                ExpectedVerifiedSlots::Ten([
                     tk.base.resp_index.text_bytes.as_slice(),
                     tk.base.fnv1a.text_bytes.as_slice(),
                     tk.base.bytes_eq.text_bytes.as_slice(),
@@ -7023,14 +6939,14 @@ fn build_unikernel_from_payloads(
                     tk.base.virtio_tx_submit.text_bytes.as_slice(),
                     tk.base.resp_cmd_router.text_bytes.as_slice(),
                     tk.pvh_tcp_arp_tx.text_bytes.as_slice(),
-                ],
+                ]),
                 diagnostic_mode,
                 mode.max_elf_bytes(),
             )?
         } else if let Some(ref nk) = nine_kernels {
-            validate_pvh_unikernel_elf_9slot(
+            validate_pvh_unikernel_elf_inner(
                 &elf_bytes,
-                [
+                ExpectedVerifiedSlots::Nine([
                     nk.resp_index.text_bytes.as_slice(),
                     nk.fnv1a.text_bytes.as_slice(),
                     nk.bytes_eq.text_bytes.as_slice(),
@@ -7040,14 +6956,14 @@ fn build_unikernel_from_payloads(
                     nk.virtio_tx_reclaim.text_bytes.as_slice(),
                     nk.virtio_tx_submit.text_bytes.as_slice(),
                     nk.resp_cmd_router.text_bytes.as_slice(),
-                ],
+                ]),
                 diagnostic_mode,
                 mode.max_elf_bytes(),
             )?
         } else if let Some(ref svk) = seven_kernels {
-            validate_pvh_unikernel_elf_7slot(
+            validate_pvh_unikernel_elf_inner(
                 &elf_bytes,
-                [
+                ExpectedVerifiedSlots::Seven([
                     svk.resp_index.text_bytes.as_slice(),
                     svk.fnv1a.text_bytes.as_slice(),
                     svk.bytes_eq.text_bytes.as_slice(),
@@ -7055,33 +6971,33 @@ fn build_unikernel_from_payloads(
                     svk.virtio_consume.text_bytes.as_slice(),
                     svk.virtio_recycle.text_bytes.as_slice(),
                     svk.resp_cmd_router.text_bytes.as_slice(),
-                ],
+                ]),
                 diagnostic_mode,
                 mode.max_elf_bytes(),
             )?
         } else if let Some(ref sk) = six_kernels {
-            validate_pvh_unikernel_elf_6slot(
+            validate_pvh_unikernel_elf_inner(
                 &elf_bytes,
-                [
+                ExpectedVerifiedSlots::Six([
                     sk.resp_index.text_bytes.as_slice(),
                     sk.fnv1a.text_bytes.as_slice(),
                     sk.bytes_eq.text_bytes.as_slice(),
                     sk.cksum.text_bytes.as_slice(),
                     sk.virtio_consume.text_bytes.as_slice(),
                     sk.virtio_recycle.text_bytes.as_slice(),
-                ],
+                ]),
                 diagnostic_mode,
                 mode.max_elf_bytes(),
             )?
         } else if let Some(ref fk) = four_kernels {
-            validate_pvh_unikernel_elf_4slot(
+            validate_pvh_unikernel_elf_inner(
                 &elf_bytes,
-                [
+                ExpectedVerifiedSlots::Four([
                     fk.resp_index.text_bytes.as_slice(),
                     fk.fnv1a.text_bytes.as_slice(),
                     fk.bytes_eq.text_bytes.as_slice(),
                     fk.cksum.text_bytes.as_slice(),
-                ],
+                ]),
                 diagnostic_mode,
                 mode.max_elf_bytes(),
             )?

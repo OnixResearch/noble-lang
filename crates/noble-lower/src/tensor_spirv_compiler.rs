@@ -24,9 +24,7 @@ use crate::spirv_qwen3_borealis::{
     OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_LOGICAL, OP_ULESS_THAN, SC_INPUT, SC_PUSH_CONSTANT,
     SC_STORAGE_BUFFER, SC_WORKGROUP,
 };
-use crate::spirv_qwen3_superopt::{
-    emit_load_8x_vec4_x_and_sum, XLoadCtx,
-};
+use crate::spirv_qwen3_superopt::{emit_load_8x_vec4_x_and_sum, XLoadCtx};
 use crate::tensor_kernels::{SpirvModuleArtifact, TensorKernelError};
 
 // Universal model-generic compiler-emitted NFAT v3 arch IDs (`30..=34`)
@@ -195,19 +193,11 @@ pub enum NobleTensorOp {
         schedule: GemvSchedule,
     },
     /// On-GPU Softmax + Top-K expert router (`num_experts <= 256`, dynamic `top_k` & renormalization).
-    MoeTopKRouter {
-        max_experts: u32,
-    },
+    MoeTopKRouter { max_experts: u32 },
     /// NeoX half-split RoPE + KV write, parameterized by `head_dim ∈ {64, 128}` and `apply_qk_norm`.
-    RopeKv {
-        head_dim: u32,
-        apply_qk_norm: bool,
-    },
+    RopeKv { head_dim: u32, apply_qk_norm: bool },
     /// Workgroup-parallel FlashDecoding GQA attention (`head_dim ∈ {64, 128}`, `flash_splits = 8`).
-    GqaFlashDecode {
-        head_dim: u32,
-        flash_splits: u32,
-    },
+    GqaFlashDecode { head_dim: u32, flash_splits: u32 },
     /// Register-cached zero-loop `vec4` RMSNorm for exact `specialized_n` (`N % 512 == 0`),
     /// supporting both `Bf16` and `Fp16` weights.
     RmsNormRegVec4 {
@@ -496,6 +486,40 @@ fn emit_param_uvec4_q4_dot(
 /// - Push constants (4x u32): `[N, K, flags, slot_idx]` where:
 ///   - `flags & 1 != 0`: `add_residual` (`Y[row] += val`)
 ///   - `flags & 2 != 0`: multiply result by `ExpertWeights[slot_idx]` (used on MoE `down_proj`!)
+fn emit_spirv_u32_const(
+    g: &mut IdGen,
+    insts: &mut Vec<Qwen3SpirvInst>,
+    id_u32: u32,
+    word: u32,
+) -> u32 {
+    let result_id = g.id();
+    insts.push(Qwen3SpirvInst::OpConstant {
+        result_type: id_u32,
+        result_id,
+        word,
+    });
+    result_id
+}
+
+fn emit_spirv_binary(
+    g: &mut IdGen,
+    insts: &mut Vec<Qwen3SpirvInst>,
+    opcode: u16,
+    result_type: u32,
+    lhs: u32,
+    rhs: u32,
+) -> u32 {
+    let result_id = g.id();
+    insts.push(Qwen3SpirvInst::OpBinary {
+        opcode,
+        result_type,
+        result_id,
+        lhs,
+        rhs,
+    });
+    result_id
+}
+
 fn compile_quant_gemv_impl(
     entry_name: &str,
     quant: QuantSpec,
@@ -558,7 +582,9 @@ fn compile_quant_gemv_impl(
     let var_eids = if moe_gathered { Some(g.id()) } else { None };
     let var_ewts = if moe_gathered { Some(g.id()) } else { None };
 
-    let mut iface = vec![var_wg_id, var_lid, var_pc, var_x, var_w, var_s, var_b, var_y];
+    let mut iface = vec![
+        var_wg_id, var_lid, var_pc, var_x, var_w, var_s, var_b, var_y,
+    ];
     if let (Some(ve), Some(vw)) = (var_eids, var_ewts) {
         iface.push(ve);
         iface.push(vw);
@@ -567,15 +593,23 @@ fn compile_quant_gemv_impl(
     insts.push(Qwen3SpirvInst::OpCapability(CAP_SHADER));
     insts.push(Qwen3SpirvInst::OpCapability(CAP_GROUP_NON_UNIFORM));
     if lanes == 32 {
-        insts.push(Qwen3SpirvInst::OpCapability(CAP_GROUP_NON_UNIFORM_ARITHMETIC));
+        insts.push(Qwen3SpirvInst::OpCapability(
+            CAP_GROUP_NON_UNIFORM_ARITHMETIC,
+        ));
     } else {
         insts.push(Qwen3SpirvInst::OpCapability(CAP_GROUP_NON_UNIFORM_SHUFFLE));
     }
     insts.extend([
         Qwen3SpirvInst::OpCapability(CAP_VULKAN_MEMORY_MODEL),
         Qwen3SpirvInst::OpExtension("SPV_KHR_vulkan_memory_model".into()),
-        Qwen3SpirvInst::OpExtInstImport { result_id: id_glsl, name: "GLSL.std.450".into() },
-        Qwen3SpirvInst::OpMemoryModel { addressing: ADDR_LOGICAL, memory: MEM_VULKAN },
+        Qwen3SpirvInst::OpExtInstImport {
+            result_id: id_glsl,
+            name: "GLSL.std.450".into(),
+        },
+        Qwen3SpirvInst::OpMemoryModel {
+            addressing: ADDR_LOGICAL,
+            memory: MEM_VULKAN,
+        },
         Qwen3SpirvInst::OpEntryPoint {
             exec_model: EXEC_GLCOMPUTE,
             entry_id: id_main,
@@ -587,25 +621,109 @@ fn compile_quant_gemv_impl(
             mode: MODE_LOCAL_SIZE,
             literals: vec![32, schedule.workgroup_y, 1],
         },
-        Qwen3SpirvInst::OpDecorate { target: var_wg_id, decoration: DEC_BUILTIN, literals: vec![BUILTIN_WORKGROUP_ID] },
-        Qwen3SpirvInst::OpDecorate { target: var_lid, decoration: DEC_BUILTIN, literals: vec![BUILTIN_LOCAL_INVOCATION_ID] },
-        Qwen3SpirvInst::OpDecorate { target: id_ra_u32, decoration: DEC_ARRAY_STRIDE, literals: vec![4] },
-        Qwen3SpirvInst::OpDecorate { target: id_ra_f32, decoration: DEC_ARRAY_STRIDE, literals: vec![4] },
-        Qwen3SpirvInst::OpDecorate { target: id_ra_uvec4, decoration: DEC_ARRAY_STRIDE, literals: vec![16] },
-        Qwen3SpirvInst::OpDecorate { target: id_ra_vec4, decoration: DEC_ARRAY_STRIDE, literals: vec![16] },
-        Qwen3SpirvInst::OpDecorate { target: id_sb_u32, decoration: DEC_BLOCK, literals: vec![] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_sb_u32, member: 0, decoration: DEC_OFFSET, literals: vec![0] },
-        Qwen3SpirvInst::OpDecorate { target: id_sb_f32, decoration: DEC_BLOCK, literals: vec![] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_sb_f32, member: 0, decoration: DEC_OFFSET, literals: vec![0] },
-        Qwen3SpirvInst::OpDecorate { target: id_sb_uvec4, decoration: DEC_BLOCK, literals: vec![] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_sb_uvec4, member: 0, decoration: DEC_OFFSET, literals: vec![0] },
-        Qwen3SpirvInst::OpDecorate { target: id_sb_vec4, decoration: DEC_BLOCK, literals: vec![] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_sb_vec4, member: 0, decoration: DEC_OFFSET, literals: vec![0] },
-        Qwen3SpirvInst::OpDecorate { target: id_pc_st, decoration: DEC_BLOCK, literals: vec![] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_pc_st, member: 0, decoration: DEC_OFFSET, literals: vec![0] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_pc_st, member: 1, decoration: DEC_OFFSET, literals: vec![4] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_pc_st, member: 2, decoration: DEC_OFFSET, literals: vec![8] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_pc_st, member: 3, decoration: DEC_OFFSET, literals: vec![12] },
+        Qwen3SpirvInst::OpDecorate {
+            target: var_wg_id,
+            decoration: DEC_BUILTIN,
+            literals: vec![BUILTIN_WORKGROUP_ID],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: var_lid,
+            decoration: DEC_BUILTIN,
+            literals: vec![BUILTIN_LOCAL_INVOCATION_ID],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_ra_u32,
+            decoration: DEC_ARRAY_STRIDE,
+            literals: vec![4],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_ra_f32,
+            decoration: DEC_ARRAY_STRIDE,
+            literals: vec![4],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_ra_uvec4,
+            decoration: DEC_ARRAY_STRIDE,
+            literals: vec![16],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_ra_vec4,
+            decoration: DEC_ARRAY_STRIDE,
+            literals: vec![16],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_sb_u32,
+            decoration: DEC_BLOCK,
+            literals: vec![],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_sb_u32,
+            member: 0,
+            decoration: DEC_OFFSET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_sb_f32,
+            decoration: DEC_BLOCK,
+            literals: vec![],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_sb_f32,
+            member: 0,
+            decoration: DEC_OFFSET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_sb_uvec4,
+            decoration: DEC_BLOCK,
+            literals: vec![],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_sb_uvec4,
+            member: 0,
+            decoration: DEC_OFFSET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_sb_vec4,
+            decoration: DEC_BLOCK,
+            literals: vec![],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_sb_vec4,
+            member: 0,
+            decoration: DEC_OFFSET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_pc_st,
+            decoration: DEC_BLOCK,
+            literals: vec![],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_pc_st,
+            member: 0,
+            decoration: DEC_OFFSET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_pc_st,
+            member: 1,
+            decoration: DEC_OFFSET,
+            literals: vec![4],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_pc_st,
+            member: 2,
+            decoration: DEC_OFFSET,
+            literals: vec![8],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_pc_st,
+            member: 3,
+            decoration: DEC_OFFSET,
+            literals: vec![12],
+        },
     ]);
     let mut sb_vars = vec![var_x, var_w, var_s, var_b, var_y];
     if let (Some(ve), Some(vw)) = (var_eids, var_ewts) {
@@ -613,48 +731,154 @@ fn compile_quant_gemv_impl(
         sb_vars.push(vw);
     }
     for (bind, var) in sb_vars.into_iter().enumerate() {
-        insts.push(Qwen3SpirvInst::OpDecorate { target: var, decoration: DEC_DESC_SET, literals: vec![0] });
-        insts.push(Qwen3SpirvInst::OpDecorate { target: var, decoration: DEC_BINDING, literals: vec![bind as u32] });
+        insts.push(Qwen3SpirvInst::OpDecorate {
+            target: var,
+            decoration: DEC_DESC_SET,
+            literals: vec![0],
+        });
+        insts.push(Qwen3SpirvInst::OpDecorate {
+            target: var,
+            decoration: DEC_BINDING,
+            literals: vec![bind as u32],
+        });
     }
 
     insts.extend([
         Qwen3SpirvInst::OpTypeVoid(id_void),
         Qwen3SpirvInst::OpTypeBool(id_bool),
-        Qwen3SpirvInst::OpTypeInt { result_id: id_u32, width: 32, signedness: 0 },
-        Qwen3SpirvInst::OpTypeFloat { result_id: id_f32, width: 32 },
-        Qwen3SpirvInst::OpTypeVector { result_id: id_vec2, component: id_f32, count: 2 },
-        Qwen3SpirvInst::OpTypeVector { result_id: id_uvec3, component: id_u32, count: 3 },
-        Qwen3SpirvInst::OpTypeVector { result_id: id_uvec4, component: id_u32, count: 4 },
-        Qwen3SpirvInst::OpTypeVector { result_id: id_vec4, component: id_f32, count: 4 },
-        Qwen3SpirvInst::OpTypeFunction { result_id: id_fn, ret: id_void, params: vec![] },
-        Qwen3SpirvInst::OpTypeRuntimeArray { result_id: id_ra_u32, element: id_u32 },
-        Qwen3SpirvInst::OpTypeRuntimeArray { result_id: id_ra_f32, element: id_f32 },
-        Qwen3SpirvInst::OpTypeRuntimeArray { result_id: id_ra_uvec4, element: id_uvec4 },
-        Qwen3SpirvInst::OpTypeRuntimeArray { result_id: id_ra_vec4, element: id_vec4 },
-        Qwen3SpirvInst::OpTypeStruct { result_id: id_sb_u32, members: vec![id_ra_u32] },
-        Qwen3SpirvInst::OpTypeStruct { result_id: id_sb_f32, members: vec![id_ra_f32] },
-        Qwen3SpirvInst::OpTypeStruct { result_id: id_sb_uvec4, members: vec![id_ra_uvec4] },
-        Qwen3SpirvInst::OpTypeStruct { result_id: id_sb_vec4, members: vec![id_ra_vec4] },
-        Qwen3SpirvInst::OpTypeStruct { result_id: id_pc_st, members: vec![id_u32, id_u32, id_u32, id_u32] },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_in_uvec3, storage_class: SC_INPUT, pointee: id_uvec3 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_in_u32, storage_class: SC_INPUT, pointee: id_u32 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_pc_st, storage_class: SC_PUSH_CONSTANT, pointee: id_pc_st },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_pc_u32, storage_class: SC_PUSH_CONSTANT, pointee: id_u32 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_sb_u32_st, storage_class: SC_STORAGE_BUFFER, pointee: id_sb_u32 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_sb_u32, storage_class: SC_STORAGE_BUFFER, pointee: id_u32 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_sb_f32_st, storage_class: SC_STORAGE_BUFFER, pointee: id_sb_f32 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_sb_f32, storage_class: SC_STORAGE_BUFFER, pointee: id_f32 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_sb_uvec4_st, storage_class: SC_STORAGE_BUFFER, pointee: id_sb_uvec4 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_sb_uvec4, storage_class: SC_STORAGE_BUFFER, pointee: id_uvec4 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_sb_vec4_st, storage_class: SC_STORAGE_BUFFER, pointee: id_sb_vec4 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_sb_vec4, storage_class: SC_STORAGE_BUFFER, pointee: id_vec4 },
+        Qwen3SpirvInst::OpTypeInt {
+            result_id: id_u32,
+            width: 32,
+            signedness: 0,
+        },
+        Qwen3SpirvInst::OpTypeFloat {
+            result_id: id_f32,
+            width: 32,
+        },
+        Qwen3SpirvInst::OpTypeVector {
+            result_id: id_vec2,
+            component: id_f32,
+            count: 2,
+        },
+        Qwen3SpirvInst::OpTypeVector {
+            result_id: id_uvec3,
+            component: id_u32,
+            count: 3,
+        },
+        Qwen3SpirvInst::OpTypeVector {
+            result_id: id_uvec4,
+            component: id_u32,
+            count: 4,
+        },
+        Qwen3SpirvInst::OpTypeVector {
+            result_id: id_vec4,
+            component: id_f32,
+            count: 4,
+        },
+        Qwen3SpirvInst::OpTypeFunction {
+            result_id: id_fn,
+            ret: id_void,
+            params: vec![],
+        },
+        Qwen3SpirvInst::OpTypeRuntimeArray {
+            result_id: id_ra_u32,
+            element: id_u32,
+        },
+        Qwen3SpirvInst::OpTypeRuntimeArray {
+            result_id: id_ra_f32,
+            element: id_f32,
+        },
+        Qwen3SpirvInst::OpTypeRuntimeArray {
+            result_id: id_ra_uvec4,
+            element: id_uvec4,
+        },
+        Qwen3SpirvInst::OpTypeRuntimeArray {
+            result_id: id_ra_vec4,
+            element: id_vec4,
+        },
+        Qwen3SpirvInst::OpTypeStruct {
+            result_id: id_sb_u32,
+            members: vec![id_ra_u32],
+        },
+        Qwen3SpirvInst::OpTypeStruct {
+            result_id: id_sb_f32,
+            members: vec![id_ra_f32],
+        },
+        Qwen3SpirvInst::OpTypeStruct {
+            result_id: id_sb_uvec4,
+            members: vec![id_ra_uvec4],
+        },
+        Qwen3SpirvInst::OpTypeStruct {
+            result_id: id_sb_vec4,
+            members: vec![id_ra_vec4],
+        },
+        Qwen3SpirvInst::OpTypeStruct {
+            result_id: id_pc_st,
+            members: vec![id_u32, id_u32, id_u32, id_u32],
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_in_uvec3,
+            storage_class: SC_INPUT,
+            pointee: id_uvec3,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_in_u32,
+            storage_class: SC_INPUT,
+            pointee: id_u32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_pc_st,
+            storage_class: SC_PUSH_CONSTANT,
+            pointee: id_pc_st,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_pc_u32,
+            storage_class: SC_PUSH_CONSTANT,
+            pointee: id_u32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_u32_st,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_sb_u32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_u32,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_u32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_f32_st,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_sb_f32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_f32,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_f32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_uvec4_st,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_sb_uvec4,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_uvec4,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_uvec4,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_vec4_st,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_sb_vec4,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_vec4,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_vec4,
+        },
     ]);
 
-    let mut mk_u = |w: u32| -> u32 {
-        let id = g.id();
-        insts.push(Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: id, word: w });
-        id
-    };
+    let mut mk_u = |w: u32| emit_spirv_u32_const(&mut g, &mut insts, id_u32, w);
     let c0 = mk_u(0);
     let c1 = mk_u(1);
     let c2 = mk_u(2);
@@ -681,23 +905,71 @@ fn compile_quant_gemv_impl(
     let cf0 = g.id();
     let cf1 = g.id();
     insts.extend([
-        Qwen3SpirvInst::OpConstant { result_type: id_f32, result_id: cf0, word: 0 },
-        Qwen3SpirvInst::OpConstant { result_type: id_f32, result_id: cf1, word: 1.0_f32.to_bits() },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_f32,
+            result_id: cf0,
+            word: 0,
+        },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_f32,
+            result_id: cf1,
+            word: 1.0_f32.to_bits(),
+        },
     ]);
 
     insts.extend([
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_in_uvec3, result_id: var_wg_id, storage_class: SC_INPUT },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_in_uvec3, result_id: var_lid, storage_class: SC_INPUT },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_pc_st, result_id: var_pc, storage_class: SC_PUSH_CONSTANT },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_sb_vec4_st, result_id: var_x, storage_class: SC_STORAGE_BUFFER },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_sb_uvec4_st, result_id: var_w, storage_class: SC_STORAGE_BUFFER },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_sb_u32_st, result_id: var_s, storage_class: SC_STORAGE_BUFFER },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_sb_u32_st, result_id: var_b, storage_class: SC_STORAGE_BUFFER },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_sb_f32_st, result_id: var_y, storage_class: SC_STORAGE_BUFFER },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_in_uvec3,
+            result_id: var_wg_id,
+            storage_class: SC_INPUT,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_in_uvec3,
+            result_id: var_lid,
+            storage_class: SC_INPUT,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_pc_st,
+            result_id: var_pc,
+            storage_class: SC_PUSH_CONSTANT,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_vec4_st,
+            result_id: var_x,
+            storage_class: SC_STORAGE_BUFFER,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_uvec4_st,
+            result_id: var_w,
+            storage_class: SC_STORAGE_BUFFER,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_u32_st,
+            result_id: var_s,
+            storage_class: SC_STORAGE_BUFFER,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_u32_st,
+            result_id: var_b,
+            storage_class: SC_STORAGE_BUFFER,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_f32_st,
+            result_id: var_y,
+            storage_class: SC_STORAGE_BUFFER,
+        },
     ]);
     if let (Some(ve), Some(vw)) = (var_eids, var_ewts) {
-        insts.push(Qwen3SpirvInst::OpVariable { result_type: id_ptr_sb_u32_st, result_id: ve, storage_class: SC_STORAGE_BUFFER });
-        insts.push(Qwen3SpirvInst::OpVariable { result_type: id_ptr_sb_f32_st, result_id: vw, storage_class: SC_STORAGE_BUFFER });
+        insts.push(Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_u32_st,
+            result_id: ve,
+            storage_class: SC_STORAGE_BUFFER,
+        });
+        insts.push(Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_f32_st,
+            result_id: vw,
+            storage_class: SC_STORAGE_BUFFER,
+        });
     }
 
     let lbl_entry = g.id();
@@ -732,57 +1004,192 @@ fn compile_quant_gemv_impl(
     let arg3_val = g.id();
 
     insts.extend([
-        Qwen3SpirvInst::OpFunction { result_type: id_void, result_id: id_main, control: 0, fn_type: id_fn },
+        Qwen3SpirvInst::OpFunction {
+            result_type: id_void,
+            result_id: id_main,
+            control: 0,
+            fn_type: id_fn,
+        },
         Qwen3SpirvInst::OpLabel(lbl_entry),
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_in_u32, result_id: p_wgy, base: var_wg_id, indexes: vec![c1] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: wg_y, ptr: p_wgy },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_in_u32, result_id: p_lx, base: var_lid, indexes: vec![c0] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: lx, ptr: p_lx },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_in_u32, result_id: p_ly, base: var_lid, indexes: vec![c1] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: ly, ptr: p_ly },
-        Qwen3SpirvInst::OpBinary { opcode: OP_BITWISE_AND, result_type: id_u32, result_id: lane, lhs: lx, rhs: c_lane_mask },
-        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_RIGHT_LOGICAL, result_type: id_u32, result_id: lg_in_sg, lhs: lx, rhs: c_lane_shift },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IMUL, result_type: id_u32, result_id: ly_mul, lhs: ly, rhs: c_lgs_per_sg },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: lg_local, lhs: ly_mul, rhs: lg_in_sg },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IMUL, result_type: id_u32, result_id: wgy_mul, lhs: wg_y, rhs: c_lgs_per_wg },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: lg_global, lhs: wgy_mul, rhs: lg_local },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_n, base: var_pc, indexes: vec![c0] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: n_val, ptr: p_n },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_k, base: var_pc, indexes: vec![c1] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: k_val, ptr: p_k },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_flags, base: var_pc, indexes: vec![c2] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: flags_val, ptr: p_flags },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_arg3, base: var_pc, indexes: vec![c3] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: arg3_val, ptr: p_arg3 },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_in_u32,
+            result_id: p_wgy,
+            base: var_wg_id,
+            indexes: vec![c1],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: wg_y,
+            ptr: p_wgy,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_in_u32,
+            result_id: p_lx,
+            base: var_lid,
+            indexes: vec![c0],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: lx,
+            ptr: p_lx,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_in_u32,
+            result_id: p_ly,
+            base: var_lid,
+            indexes: vec![c1],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: ly,
+            ptr: p_ly,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_BITWISE_AND,
+            result_type: id_u32,
+            result_id: lane,
+            lhs: lx,
+            rhs: c_lane_mask,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_RIGHT_LOGICAL,
+            result_type: id_u32,
+            result_id: lg_in_sg,
+            lhs: lx,
+            rhs: c_lane_shift,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IMUL,
+            result_type: id_u32,
+            result_id: ly_mul,
+            lhs: ly,
+            rhs: c_lgs_per_sg,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: lg_local,
+            lhs: ly_mul,
+            rhs: lg_in_sg,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IMUL,
+            result_type: id_u32,
+            result_id: wgy_mul,
+            lhs: wg_y,
+            rhs: c_lgs_per_wg,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: lg_global,
+            lhs: wgy_mul,
+            rhs: lg_local,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_pc_u32,
+            result_id: p_n,
+            base: var_pc,
+            indexes: vec![c0],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: n_val,
+            ptr: p_n,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_pc_u32,
+            result_id: p_k,
+            base: var_pc,
+            indexes: vec![c1],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: k_val,
+            ptr: p_k,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_pc_u32,
+            result_id: p_flags,
+            base: var_pc,
+            indexes: vec![c2],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: flags_val,
+            ptr: p_flags,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_pc_u32,
+            result_id: p_arg3,
+            base: var_pc,
+            indexes: vec![c3],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: arg3_val,
+            ptr: p_arg3,
+        },
     ]);
 
     let row_base = match rows_per_lg {
         1 => lg_global,
-        2 => {
-            let r = g.id();
-            insts.push(Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_LEFT_LOGICAL, result_type: id_u32, result_id: r, lhs: lg_global, rhs: c1 });
-            r
-        }
-        _ => {
-            let r = g.id();
-            insts.push(Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_LEFT_LOGICAL, result_type: id_u32, result_id: r, lhs: lg_global, rhs: c2 });
-            r
-        }
+        2 => emit_spirv_binary(
+            &mut g,
+            &mut insts,
+            OP_SHIFT_LEFT_LOGICAL,
+            id_u32,
+            lg_global,
+            c1,
+        ),
+        _ => emit_spirv_binary(
+            &mut g,
+            &mut insts,
+            OP_SHIFT_LEFT_LOGICAL,
+            id_u32,
+            lg_global,
+            c2,
+        ),
     };
 
     let row_ok = g.id();
     insts.extend([
-        Qwen3SpirvInst::OpBinary { opcode: OP_ULESS_THAN, result_type: id_bool, result_id: row_ok, lhs: row_base, rhs: n_val },
-        Qwen3SpirvInst::OpSelectionMerge { merge: lbl_done, control: 0 },
-        Qwen3SpirvInst::OpBranchConditional { cond: row_ok, t: lbl_in, f: lbl_done },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_ULESS_THAN,
+            result_type: id_bool,
+            result_id: row_ok,
+            lhs: row_base,
+            rhs: n_val,
+        },
+        Qwen3SpirvInst::OpSelectionMerge {
+            merge: lbl_done,
+            control: 0,
+        },
+        Qwen3SpirvInst::OpBranchConditional {
+            cond: row_ok,
+            t: lbl_in,
+            f: lbl_done,
+        },
     ]);
 
     let k_uvec4 = g.id();
     let k_groups = g.id();
     insts.extend([
         Qwen3SpirvInst::OpLabel(lbl_in),
-        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_RIGHT_LOGICAL, result_type: id_u32, result_id: k_uvec4, lhs: k_val, rhs: c5 },
-        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_RIGHT_LOGICAL, result_type: id_u32, result_id: k_groups, lhs: k_val, rhs: c_g_log2 },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_RIGHT_LOGICAL,
+            result_type: id_u32,
+            result_id: k_uvec4,
+            lhs: k_val,
+            rhs: c5,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_RIGHT_LOGICAL,
+            result_type: id_u32,
+            result_id: k_groups,
+            lhs: k_val,
+            rhs: c_g_log2,
+        },
     ]);
 
     // For MoE gathered expert mode, compute expert_row_base = ExpertIds[slot_idx] * N and load routing weight
@@ -796,14 +1203,56 @@ fn compile_quant_gemv_impl(
         let use_wt = g.id();
         let eff_wt = g.id();
         insts.extend([
-            Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_sb_u32, result_id: p_eid, base: ve, indexes: vec![c0, arg3_val] },
-            Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: eid, ptr: p_eid },
-            Qwen3SpirvInst::OpBinary { opcode: OP_IMUL, result_type: id_u32, result_id: e_row, lhs: eid, rhs: n_val },
-            Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_sb_f32, result_id: p_ew, base: vw, indexes: vec![c0, arg3_val] },
-            Qwen3SpirvInst::OpLoad { result_type: id_f32, result_id: ew, ptr: p_ew },
-            Qwen3SpirvInst::OpBinary { opcode: OP_BITWISE_AND, result_type: id_u32, result_id: scale_bit, lhs: flags_val, rhs: c2 },
-            Qwen3SpirvInst::OpBinary { opcode: OP_INOT_EQUAL, result_type: id_bool, result_id: use_wt, lhs: scale_bit, rhs: c0 },
-            Qwen3SpirvInst::OpSelect { result_type: id_f32, result_id: eff_wt, cond: use_wt, obj1: ew, obj2: cf1 },
+            Qwen3SpirvInst::OpAccessChain {
+                result_type: id_ptr_sb_u32,
+                result_id: p_eid,
+                base: ve,
+                indexes: vec![c0, arg3_val],
+            },
+            Qwen3SpirvInst::OpLoad {
+                result_type: id_u32,
+                result_id: eid,
+                ptr: p_eid,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_IMUL,
+                result_type: id_u32,
+                result_id: e_row,
+                lhs: eid,
+                rhs: n_val,
+            },
+            Qwen3SpirvInst::OpAccessChain {
+                result_type: id_ptr_sb_f32,
+                result_id: p_ew,
+                base: vw,
+                indexes: vec![c0, arg3_val],
+            },
+            Qwen3SpirvInst::OpLoad {
+                result_type: id_f32,
+                result_id: ew,
+                ptr: p_ew,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_BITWISE_AND,
+                result_type: id_u32,
+                result_id: scale_bit,
+                lhs: flags_val,
+                rhs: c2,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_INOT_EQUAL,
+                result_type: id_bool,
+                result_id: use_wt,
+                lhs: scale_bit,
+                rhs: c0,
+            },
+            Qwen3SpirvInst::OpSelect {
+                result_type: id_f32,
+                result_id: eff_wt,
+                cond: use_wt,
+                obj1: ew,
+                obj2: cf1,
+            },
         ]);
         (Some(e_row), Some(eff_wt))
     } else {
@@ -818,22 +1267,30 @@ fn compile_quant_gemv_impl(
         let rid = if r == 0 {
             row_base
         } else {
-            let id = g.id();
-            insts.push(Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: id, lhs: row_base, rhs: off });
-            id
+            emit_spirv_binary(&mut g, &mut insts, OP_IADD, id_u32, row_base, off)
         };
         let eff_row = if let Some(ero) = exp_row_off {
-            let id = g.id();
-            insts.push(Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: id, lhs: ero, rhs: rid });
-            id
+            emit_spirv_binary(&mut g, &mut insts, OP_IADD, id_u32, ero, rid)
         } else {
             rid
         };
         let wb = g.id();
         let gb = g.id();
         insts.extend([
-            Qwen3SpirvInst::OpBinary { opcode: OP_IMUL, result_type: id_u32, result_id: wb, lhs: eff_row, rhs: k_uvec4 },
-            Qwen3SpirvInst::OpBinary { opcode: OP_IMUL, result_type: id_u32, result_id: gb, lhs: eff_row, rhs: k_groups },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_IMUL,
+                result_type: id_u32,
+                result_id: wb,
+                lhs: eff_row,
+                rhs: k_uvec4,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_IMUL,
+                result_type: id_u32,
+                result_id: gb,
+                lhs: eff_row,
+                rhs: k_groups,
+            },
         ]);
         row_ids.push(rid);
         w_bases.push(wb);
@@ -848,14 +1305,36 @@ fn compile_quant_gemv_impl(
     let cmp_k = g.id();
 
     insts.push(Qwen3SpirvInst::OpLabel(lbl_hdr));
-    insts.push(Qwen3SpirvInst::OpPhi { result_type: id_u32, result_id: phi_k, pairs: vec![(lane, lbl_in), (k_next, lbl_cont)] });
+    insts.push(Qwen3SpirvInst::OpPhi {
+        result_type: id_u32,
+        result_id: phi_k,
+        pairs: vec![(lane, lbl_in), (k_next, lbl_cont)],
+    });
     for r in 0..rows_per_lg {
-        insts.push(Qwen3SpirvInst::OpPhi { result_type: id_f32, result_id: phi_accs[r], pairs: vec![(cf0, lbl_in), (acc_nexts[r], lbl_cont)] });
+        insts.push(Qwen3SpirvInst::OpPhi {
+            result_type: id_f32,
+            result_id: phi_accs[r],
+            pairs: vec![(cf0, lbl_in), (acc_nexts[r], lbl_cont)],
+        });
     }
     insts.extend([
-        Qwen3SpirvInst::OpBinary { opcode: OP_ULESS_THAN, result_type: id_bool, result_id: cmp_k, lhs: phi_k, rhs: k_uvec4 },
-        Qwen3SpirvInst::OpLoopMerge { merge: lbl_merge, cont: lbl_cont, control: 0 },
-        Qwen3SpirvInst::OpBranchConditional { cond: cmp_k, t: lbl_body, f: lbl_merge },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_ULESS_THAN,
+            result_type: id_bool,
+            result_id: cmp_k,
+            lhs: phi_k,
+            rhs: k_uvec4,
+        },
+        Qwen3SpirvInst::OpLoopMerge {
+            merge: lbl_merge,
+            cont: lbl_cont,
+            control: 0,
+        },
+        Qwen3SpirvInst::OpBranchConditional {
+            cond: cmp_k,
+            t: lbl_body,
+            f: lbl_merge,
+        },
         Qwen3SpirvInst::OpLabel(lbl_body),
     ]);
 
@@ -863,11 +1342,22 @@ fn compile_quant_gemv_impl(
     let g_off = if g_shift == 0 {
         phi_k
     } else {
-        let id = g.id();
-        insts.push(Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_RIGHT_LOGICAL, result_type: id_u32, result_id: id, lhs: phi_k, rhs: c_g_shift });
-        id
+        emit_spirv_binary(
+            &mut g,
+            &mut insts,
+            OP_SHIFT_RIGHT_LOGICAL,
+            id_u32,
+            phi_k,
+            c_g_shift,
+        )
     };
-    insts.push(Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_LEFT_LOGICAL, result_type: id_u32, result_id: x_v4_base, lhs: phi_k, rhs: c3 });
+    insts.push(Qwen3SpirvInst::OpBinary {
+        opcode: OP_SHIFT_LEFT_LOGICAL,
+        result_type: id_u32,
+        result_id: x_v4_base,
+        lhs: phi_k,
+        rhs: c3,
+    });
 
     let x_ctx = XLoadCtx {
         id_u32,
@@ -887,7 +1377,15 @@ fn compile_quant_gemv_impl(
         id_glsl,
         scale_ctx: ScaleLoadCtx {
             scale_dtype: quant.scale_dtype,
-            bf16: Bf16LoadCtx { id_u32, id_f32, id_ptr_sb_u32, c0, c1, c4, c_hi_mask },
+            bf16: Bf16LoadCtx {
+                id_u32,
+                id_f32,
+                id_ptr_sb_u32,
+                c0,
+                c1,
+                c4,
+                c_hi_mask,
+            },
             id_bool,
             id_vec2,
             id_glsl,
@@ -903,8 +1401,20 @@ fn compile_quant_gemv_impl(
         let w_idx = g.id();
         let g_idx = g.id();
         insts.extend([
-            Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: w_idx, lhs: w_bases[r], rhs: phi_k },
-            Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: g_idx, lhs: g_bases[r], rhs: g_off },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_IADD,
+                result_type: id_u32,
+                result_id: w_idx,
+                lhs: w_bases[r],
+                rhs: phi_k,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_IADD,
+                result_type: id_u32,
+                result_id: g_idx,
+                lhs: g_bases[r],
+                rhs: g_off,
+            },
         ]);
         body_results.push(emit_param_uvec4_q4_dot(
             &mut g,
@@ -928,10 +1438,22 @@ fn compile_quant_gemv_impl(
         Qwen3SpirvInst::OpLabel(lbl_cont),
     ]);
     for r in 0..rows_per_lg {
-        insts.push(Qwen3SpirvInst::OpBinary { opcode: OP_FADD, result_type: id_f32, result_id: acc_nexts[r], lhs: body_results[r], rhs: cf0 });
+        insts.push(Qwen3SpirvInst::OpBinary {
+            opcode: OP_FADD,
+            result_type: id_f32,
+            result_id: acc_nexts[r],
+            lhs: body_results[r],
+            rhs: cf0,
+        });
     }
     insts.extend([
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: k_next, lhs: phi_k, rhs: c_lanes },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: k_next,
+            lhs: phi_k,
+            rhs: c_lanes,
+        },
         Qwen3SpirvInst::OpBranch(lbl_hdr),
     ]);
 
@@ -950,7 +1472,11 @@ fn compile_quant_gemv_impl(
             });
             s
         } else {
-            let masks: &[u32] = if lanes == 16 { &[c8, c4, c2, c1] } else { &[c4, c2, c1] };
+            let masks: &[u32] = if lanes == 16 {
+                &[c8, c4, c2, c1]
+            } else {
+                &[c4, c2, c1]
+            };
             let mut cur = acc;
             for &mask in masks {
                 let shuf = g.id();
@@ -962,15 +1488,19 @@ fn compile_quant_gemv_impl(
                     val: cur,
                     mask,
                 });
-                insts.push(Qwen3SpirvInst::OpBinary { opcode: OP_FADD, result_type: id_f32, result_id: sum, lhs: cur, rhs: shuf });
+                insts.push(Qwen3SpirvInst::OpBinary {
+                    opcode: OP_FADD,
+                    result_type: id_f32,
+                    result_id: sum,
+                    lhs: cur,
+                    rhs: shuf,
+                });
                 cur = sum;
             }
             cur
         };
         let final_v = if let Some(wt) = routing_wt {
-            let sc = g.id();
-            insts.push(Qwen3SpirvInst::OpBinary { opcode: OP_FMUL, result_type: id_f32, result_id: sc, lhs: r_val, rhs: wt });
-            sc
+            emit_spirv_binary(&mut g, &mut insts, OP_FMUL, id_f32, r_val, wt)
         } else {
             r_val
         };
@@ -981,21 +1511,44 @@ fn compile_quant_gemv_impl(
     let res_bit = g.id();
     let has_res = g.id();
     insts.extend([
-        Qwen3SpirvInst::OpBinary { opcode: OP_IEQUAL, result_type: id_bool, result_id: is_l0, lhs: lane, rhs: c0 },
-        Qwen3SpirvInst::OpSelectionMerge { merge: lbl_after_l0, control: 0 },
-        Qwen3SpirvInst::OpBranchConditional { cond: is_l0, t: lbl_l0, f: lbl_after_l0 },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IEQUAL,
+            result_type: id_bool,
+            result_id: is_l0,
+            lhs: lane,
+            rhs: c0,
+        },
+        Qwen3SpirvInst::OpSelectionMerge {
+            merge: lbl_after_l0,
+            control: 0,
+        },
+        Qwen3SpirvInst::OpBranchConditional {
+            cond: is_l0,
+            t: lbl_l0,
+            f: lbl_after_l0,
+        },
         Qwen3SpirvInst::OpLabel(lbl_l0),
-        Qwen3SpirvInst::OpBinary { opcode: OP_BITWISE_AND, result_type: id_u32, result_id: res_bit, lhs: flags_val, rhs: c1 },
-        Qwen3SpirvInst::OpBinary { opcode: OP_INOT_EQUAL, result_type: id_bool, result_id: has_res, lhs: res_bit, rhs: c0 },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_BITWISE_AND,
+            result_type: id_u32,
+            result_id: res_bit,
+            lhs: flags_val,
+            rhs: c1,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_INOT_EQUAL,
+            result_type: id_bool,
+            result_id: has_res,
+            lhs: res_bit,
+            rhs: c0,
+        },
     ]);
 
     for r in 0..rows_per_lg {
         let y_idx = if moe_gathered {
             row_ids[r]
         } else {
-            let id = g.id();
-            insts.push(Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: id, lhs: arg3_val, rhs: row_ids[r] });
-            id
+            emit_spirv_binary(&mut g, &mut insts, OP_IADD, id_u32, arg3_val, row_ids[r])
         };
         let ptr_y = g.id();
         let lbl_res = g.id();
@@ -1004,16 +1557,44 @@ fn compile_quant_gemv_impl(
         let old_y = g.id();
         let sum_y = g.id();
         insts.extend([
-            Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_sb_f32, result_id: ptr_y, base: var_y, indexes: vec![c0, y_idx] },
-            Qwen3SpirvInst::OpSelectionMerge { merge: lbl_rmerge, control: 0 },
-            Qwen3SpirvInst::OpBranchConditional { cond: has_res, t: lbl_res, f: lbl_ow },
+            Qwen3SpirvInst::OpAccessChain {
+                result_type: id_ptr_sb_f32,
+                result_id: ptr_y,
+                base: var_y,
+                indexes: vec![c0, y_idx],
+            },
+            Qwen3SpirvInst::OpSelectionMerge {
+                merge: lbl_rmerge,
+                control: 0,
+            },
+            Qwen3SpirvInst::OpBranchConditional {
+                cond: has_res,
+                t: lbl_res,
+                f: lbl_ow,
+            },
             Qwen3SpirvInst::OpLabel(lbl_res),
-            Qwen3SpirvInst::OpLoad { result_type: id_f32, result_id: old_y, ptr: ptr_y },
-            Qwen3SpirvInst::OpBinary { opcode: OP_FADD, result_type: id_f32, result_id: sum_y, lhs: old_y, rhs: reduced[r] },
-            Qwen3SpirvInst::OpStore { ptr: ptr_y, obj: sum_y },
+            Qwen3SpirvInst::OpLoad {
+                result_type: id_f32,
+                result_id: old_y,
+                ptr: ptr_y,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_FADD,
+                result_type: id_f32,
+                result_id: sum_y,
+                lhs: old_y,
+                rhs: reduced[r],
+            },
+            Qwen3SpirvInst::OpStore {
+                ptr: ptr_y,
+                obj: sum_y,
+            },
             Qwen3SpirvInst::OpBranch(lbl_rmerge),
             Qwen3SpirvInst::OpLabel(lbl_ow),
-            Qwen3SpirvInst::OpStore { ptr: ptr_y, obj: reduced[r] },
+            Qwen3SpirvInst::OpStore {
+                ptr: ptr_y,
+                obj: reduced[r],
+            },
             Qwen3SpirvInst::OpBranch(lbl_rmerge),
             Qwen3SpirvInst::OpLabel(lbl_rmerge),
         ]);
@@ -1081,60 +1662,190 @@ fn compile_moe_topk_router_impl(
         Qwen3SpirvInst::OpCapability(CAP_SHADER),
         Qwen3SpirvInst::OpCapability(CAP_VULKAN_MEMORY_MODEL),
         Qwen3SpirvInst::OpExtension("SPV_KHR_vulkan_memory_model".into()),
-        Qwen3SpirvInst::OpExtInstImport { result_id: id_glsl, name: "GLSL.std.450".into() },
-        Qwen3SpirvInst::OpMemoryModel { addressing: ADDR_LOGICAL, memory: MEM_VULKAN },
+        Qwen3SpirvInst::OpExtInstImport {
+            result_id: id_glsl,
+            name: "GLSL.std.450".into(),
+        },
+        Qwen3SpirvInst::OpMemoryModel {
+            addressing: ADDR_LOGICAL,
+            memory: MEM_VULKAN,
+        },
         Qwen3SpirvInst::OpEntryPoint {
             exec_model: EXEC_GLCOMPUTE,
             entry_id: id_main,
             name: entry_name.into(),
             interface_ids: vec![var_pc, var_logits, var_ids, var_wts, var_probs],
         },
-        Qwen3SpirvInst::OpExecutionMode { entry_id: id_main, mode: MODE_LOCAL_SIZE, literals: vec![1, 1, 1] },
-        Qwen3SpirvInst::OpDecorate { target: id_ra_u32, decoration: DEC_ARRAY_STRIDE, literals: vec![4] },
-        Qwen3SpirvInst::OpDecorate { target: id_ra_f32, decoration: DEC_ARRAY_STRIDE, literals: vec![4] },
-        Qwen3SpirvInst::OpDecorate { target: id_sb_u32, decoration: DEC_BLOCK, literals: vec![] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_sb_u32, member: 0, decoration: DEC_OFFSET, literals: vec![0] },
-        Qwen3SpirvInst::OpDecorate { target: id_sb_f32, decoration: DEC_BLOCK, literals: vec![] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_sb_f32, member: 0, decoration: DEC_OFFSET, literals: vec![0] },
-        Qwen3SpirvInst::OpDecorate { target: id_pc_st, decoration: DEC_BLOCK, literals: vec![] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_pc_st, member: 0, decoration: DEC_OFFSET, literals: vec![0] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_pc_st, member: 1, decoration: DEC_OFFSET, literals: vec![4] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_pc_st, member: 2, decoration: DEC_OFFSET, literals: vec![8] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_pc_st, member: 3, decoration: DEC_OFFSET, literals: vec![12] },
+        Qwen3SpirvInst::OpExecutionMode {
+            entry_id: id_main,
+            mode: MODE_LOCAL_SIZE,
+            literals: vec![1, 1, 1],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_ra_u32,
+            decoration: DEC_ARRAY_STRIDE,
+            literals: vec![4],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_ra_f32,
+            decoration: DEC_ARRAY_STRIDE,
+            literals: vec![4],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_sb_u32,
+            decoration: DEC_BLOCK,
+            literals: vec![],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_sb_u32,
+            member: 0,
+            decoration: DEC_OFFSET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_sb_f32,
+            decoration: DEC_BLOCK,
+            literals: vec![],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_sb_f32,
+            member: 0,
+            decoration: DEC_OFFSET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_pc_st,
+            decoration: DEC_BLOCK,
+            literals: vec![],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_pc_st,
+            member: 0,
+            decoration: DEC_OFFSET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_pc_st,
+            member: 1,
+            decoration: DEC_OFFSET,
+            literals: vec![4],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_pc_st,
+            member: 2,
+            decoration: DEC_OFFSET,
+            literals: vec![8],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_pc_st,
+            member: 3,
+            decoration: DEC_OFFSET,
+            literals: vec![12],
+        },
     ]);
     for (bind, var) in [var_logits, var_ids, var_wts].into_iter().enumerate() {
-        insts.push(Qwen3SpirvInst::OpDecorate { target: var, decoration: DEC_DESC_SET, literals: vec![0] });
-        insts.push(Qwen3SpirvInst::OpDecorate { target: var, decoration: DEC_BINDING, literals: vec![bind as u32] });
+        insts.push(Qwen3SpirvInst::OpDecorate {
+            target: var,
+            decoration: DEC_DESC_SET,
+            literals: vec![0],
+        });
+        insts.push(Qwen3SpirvInst::OpDecorate {
+            target: var,
+            decoration: DEC_BINDING,
+            literals: vec![bind as u32],
+        });
     }
 
     insts.extend([
         Qwen3SpirvInst::OpTypeVoid(id_void),
         Qwen3SpirvInst::OpTypeBool(id_bool),
-        Qwen3SpirvInst::OpTypeInt { result_id: id_u32, width: 32, signedness: 0 },
-        Qwen3SpirvInst::OpTypeFloat { result_id: id_f32, width: 32 },
-        Qwen3SpirvInst::OpTypeFunction { result_id: id_fn, ret: id_void, params: vec![] },
-        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c_max_e, word: max_experts },
-        Qwen3SpirvInst::OpTypeArray { result_id: id_arr_probs, element: id_f32, length_id: c_max_e },
-        Qwen3SpirvInst::OpTypeRuntimeArray { result_id: id_ra_u32, element: id_u32 },
-        Qwen3SpirvInst::OpTypeRuntimeArray { result_id: id_ra_f32, element: id_f32 },
-        Qwen3SpirvInst::OpTypeStruct { result_id: id_sb_u32, members: vec![id_ra_u32] },
-        Qwen3SpirvInst::OpTypeStruct { result_id: id_sb_f32, members: vec![id_ra_f32] },
-        Qwen3SpirvInst::OpTypeStruct { result_id: id_pc_st, members: vec![id_u32, id_u32, id_u32, id_u32] },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_pc_st, storage_class: SC_PUSH_CONSTANT, pointee: id_pc_st },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_pc_u32, storage_class: SC_PUSH_CONSTANT, pointee: id_u32 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_sb_u32_st, storage_class: SC_STORAGE_BUFFER, pointee: id_sb_u32 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_sb_u32, storage_class: SC_STORAGE_BUFFER, pointee: id_u32 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_sb_f32_st, storage_class: SC_STORAGE_BUFFER, pointee: id_sb_f32 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_sb_f32, storage_class: SC_STORAGE_BUFFER, pointee: id_f32 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_wg_arr, storage_class: SC_WORKGROUP, pointee: id_arr_probs },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_wg_f, storage_class: SC_WORKGROUP, pointee: id_f32 },
+        Qwen3SpirvInst::OpTypeInt {
+            result_id: id_u32,
+            width: 32,
+            signedness: 0,
+        },
+        Qwen3SpirvInst::OpTypeFloat {
+            result_id: id_f32,
+            width: 32,
+        },
+        Qwen3SpirvInst::OpTypeFunction {
+            result_id: id_fn,
+            ret: id_void,
+            params: vec![],
+        },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_u32,
+            result_id: c_max_e,
+            word: max_experts,
+        },
+        Qwen3SpirvInst::OpTypeArray {
+            result_id: id_arr_probs,
+            element: id_f32,
+            length_id: c_max_e,
+        },
+        Qwen3SpirvInst::OpTypeRuntimeArray {
+            result_id: id_ra_u32,
+            element: id_u32,
+        },
+        Qwen3SpirvInst::OpTypeRuntimeArray {
+            result_id: id_ra_f32,
+            element: id_f32,
+        },
+        Qwen3SpirvInst::OpTypeStruct {
+            result_id: id_sb_u32,
+            members: vec![id_ra_u32],
+        },
+        Qwen3SpirvInst::OpTypeStruct {
+            result_id: id_sb_f32,
+            members: vec![id_ra_f32],
+        },
+        Qwen3SpirvInst::OpTypeStruct {
+            result_id: id_pc_st,
+            members: vec![id_u32, id_u32, id_u32, id_u32],
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_pc_st,
+            storage_class: SC_PUSH_CONSTANT,
+            pointee: id_pc_st,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_pc_u32,
+            storage_class: SC_PUSH_CONSTANT,
+            pointee: id_u32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_u32_st,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_sb_u32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_u32,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_u32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_f32_st,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_sb_f32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_f32,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_f32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_wg_arr,
+            storage_class: SC_WORKGROUP,
+            pointee: id_arr_probs,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_wg_f,
+            storage_class: SC_WORKGROUP,
+            pointee: id_f32,
+        },
     ]);
 
-    let mut mk_u = |w: u32| -> u32 {
-        let id = g.id();
-        insts.push(Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: id, word: w });
-        id
-    };
+    let mut mk_u = |w: u32| emit_spirv_u32_const(&mut g, &mut insts, id_u32, w);
     let c0 = mk_u(0);
     let c1 = mk_u(1);
     let c2 = mk_u(2);
@@ -1142,14 +1853,46 @@ fn compile_moe_topk_router_impl(
     let cf1 = g.id();
     let cf_neg_big = g.id();
     insts.extend([
-        Qwen3SpirvInst::OpConstant { result_type: id_f32, result_id: cf0, word: 0 },
-        Qwen3SpirvInst::OpConstant { result_type: id_f32, result_id: cf1, word: 1.0_f32.to_bits() },
-        Qwen3SpirvInst::OpConstant { result_type: id_f32, result_id: cf_neg_big, word: (-1.0e30_f32).to_bits() },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_pc_st, result_id: var_pc, storage_class: SC_PUSH_CONSTANT },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_sb_f32_st, result_id: var_logits, storage_class: SC_STORAGE_BUFFER },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_sb_u32_st, result_id: var_ids, storage_class: SC_STORAGE_BUFFER },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_sb_f32_st, result_id: var_wts, storage_class: SC_STORAGE_BUFFER },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_wg_arr, result_id: var_probs, storage_class: SC_WORKGROUP },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_f32,
+            result_id: cf0,
+            word: 0,
+        },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_f32,
+            result_id: cf1,
+            word: 1.0_f32.to_bits(),
+        },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_f32,
+            result_id: cf_neg_big,
+            word: (-1.0e30_f32).to_bits(),
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_pc_st,
+            result_id: var_pc,
+            storage_class: SC_PUSH_CONSTANT,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_f32_st,
+            result_id: var_logits,
+            storage_class: SC_STORAGE_BUFFER,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_u32_st,
+            result_id: var_ids,
+            storage_class: SC_STORAGE_BUFFER,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_f32_st,
+            result_id: var_wts,
+            storage_class: SC_STORAGE_BUFFER,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_wg_arr,
+            result_id: var_probs,
+            storage_class: SC_WORKGROUP,
+        },
     ]);
 
     let lbl_entry = g.id();
@@ -1182,14 +1925,46 @@ fn compile_moe_topk_router_impl(
     let norm_flag = g.id();
 
     insts.extend([
-        Qwen3SpirvInst::OpFunction { result_type: id_void, result_id: id_main, control: 0, fn_type: id_fn },
+        Qwen3SpirvInst::OpFunction {
+            result_type: id_void,
+            result_id: id_main,
+            control: 0,
+            fn_type: id_fn,
+        },
         Qwen3SpirvInst::OpLabel(lbl_entry),
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_ne, base: var_pc, indexes: vec![c0] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: num_e, ptr: p_ne },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_tk, base: var_pc, indexes: vec![c1] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: top_k, ptr: p_tk },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_norm, base: var_pc, indexes: vec![c2] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: norm_flag, ptr: p_norm },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_pc_u32,
+            result_id: p_ne,
+            base: var_pc,
+            indexes: vec![c0],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: num_e,
+            ptr: p_ne,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_pc_u32,
+            result_id: p_tk,
+            base: var_pc,
+            indexes: vec![c1],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: top_k,
+            ptr: p_tk,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_pc_u32,
+            result_id: p_norm,
+            base: var_pc,
+            indexes: vec![c2],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: norm_flag,
+            ptr: p_norm,
+        },
         Qwen3SpirvInst::OpBranch(lbl_m_hdr),
     ]);
 
@@ -1203,18 +1978,61 @@ fn compile_moe_topk_router_impl(
     let v_l1 = g.id();
     insts.extend([
         Qwen3SpirvInst::OpLabel(lbl_m_hdr),
-        Qwen3SpirvInst::OpPhi { result_type: id_u32, result_id: phi_i1, pairs: vec![(c0, lbl_entry), (i1_n, lbl_m_cont)] },
-        Qwen3SpirvInst::OpPhi { result_type: id_f32, result_id: phi_mx, pairs: vec![(cf_neg_big, lbl_entry), (mx_n, lbl_m_cont)] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_ULESS_THAN, result_type: id_bool, result_id: cmp1, lhs: phi_i1, rhs: num_e },
-        Qwen3SpirvInst::OpLoopMerge { merge: lbl_m_merge, cont: lbl_m_cont, control: 0 },
-        Qwen3SpirvInst::OpBranchConditional { cond: cmp1, t: lbl_m_body, f: lbl_m_merge },
+        Qwen3SpirvInst::OpPhi {
+            result_type: id_u32,
+            result_id: phi_i1,
+            pairs: vec![(c0, lbl_entry), (i1_n, lbl_m_cont)],
+        },
+        Qwen3SpirvInst::OpPhi {
+            result_type: id_f32,
+            result_id: phi_mx,
+            pairs: vec![(cf_neg_big, lbl_entry), (mx_n, lbl_m_cont)],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_ULESS_THAN,
+            result_type: id_bool,
+            result_id: cmp1,
+            lhs: phi_i1,
+            rhs: num_e,
+        },
+        Qwen3SpirvInst::OpLoopMerge {
+            merge: lbl_m_merge,
+            cont: lbl_m_cont,
+            control: 0,
+        },
+        Qwen3SpirvInst::OpBranchConditional {
+            cond: cmp1,
+            t: lbl_m_body,
+            f: lbl_m_merge,
+        },
         Qwen3SpirvInst::OpLabel(lbl_m_body),
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_sb_f32, result_id: p_l1, base: var_logits, indexes: vec![c0, phi_i1] },
-        Qwen3SpirvInst::OpLoad { result_type: id_f32, result_id: v_l1, ptr: p_l1 },
-        Qwen3SpirvInst::OpExtInst { result_type: id_f32, result_id: mx_n, ext_set: id_glsl, inst: GLSL_FMAX, operands: vec![phi_mx, v_l1] },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_sb_f32,
+            result_id: p_l1,
+            base: var_logits,
+            indexes: vec![c0, phi_i1],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_f32,
+            result_id: v_l1,
+            ptr: p_l1,
+        },
+        Qwen3SpirvInst::OpExtInst {
+            result_type: id_f32,
+            result_id: mx_n,
+            ext_set: id_glsl,
+            inst: GLSL_FMAX,
+            operands: vec![phi_mx, v_l1],
+        },
         Qwen3SpirvInst::OpBranch(lbl_m_cont),
         Qwen3SpirvInst::OpLabel(lbl_m_cont),
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: i1_n, lhs: phi_i1, rhs: c1 },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: i1_n,
+            lhs: phi_i1,
+            rhs: c1,
+        },
         Qwen3SpirvInst::OpBranch(lbl_m_hdr),
         Qwen3SpirvInst::OpLabel(lbl_m_merge),
         Qwen3SpirvInst::OpBranch(lbl_e_hdr),
@@ -1233,29 +2051,95 @@ fn compile_moe_topk_router_impl(
     let p_pr = g.id();
     insts.extend([
         Qwen3SpirvInst::OpLabel(lbl_e_hdr),
-        Qwen3SpirvInst::OpPhi { result_type: id_u32, result_id: phi_i2, pairs: vec![(c0, lbl_m_merge), (i2_n, lbl_e_cont)] },
-        Qwen3SpirvInst::OpPhi { result_type: id_f32, result_id: phi_sum, pairs: vec![(cf0, lbl_m_merge), (sum_n, lbl_e_cont)] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_ULESS_THAN, result_type: id_bool, result_id: cmp2, lhs: phi_i2, rhs: num_e },
-        Qwen3SpirvInst::OpLoopMerge { merge: lbl_e_merge, cont: lbl_e_cont, control: 0 },
-        Qwen3SpirvInst::OpBranchConditional { cond: cmp2, t: lbl_e_body, f: lbl_e_merge },
+        Qwen3SpirvInst::OpPhi {
+            result_type: id_u32,
+            result_id: phi_i2,
+            pairs: vec![(c0, lbl_m_merge), (i2_n, lbl_e_cont)],
+        },
+        Qwen3SpirvInst::OpPhi {
+            result_type: id_f32,
+            result_id: phi_sum,
+            pairs: vec![(cf0, lbl_m_merge), (sum_n, lbl_e_cont)],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_ULESS_THAN,
+            result_type: id_bool,
+            result_id: cmp2,
+            lhs: phi_i2,
+            rhs: num_e,
+        },
+        Qwen3SpirvInst::OpLoopMerge {
+            merge: lbl_e_merge,
+            cont: lbl_e_cont,
+            control: 0,
+        },
+        Qwen3SpirvInst::OpBranchConditional {
+            cond: cmp2,
+            t: lbl_e_body,
+            f: lbl_e_merge,
+        },
         Qwen3SpirvInst::OpLabel(lbl_e_body),
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_sb_f32, result_id: p_l2, base: var_logits, indexes: vec![c0, phi_i2] },
-        Qwen3SpirvInst::OpLoad { result_type: id_f32, result_id: v_l2, ptr: p_l2 },
-        Qwen3SpirvInst::OpBinary { opcode: OP_FSUB, result_type: id_f32, result_id: diff, lhs: v_l2, rhs: phi_mx },
-        Qwen3SpirvInst::OpExtInst { result_type: id_f32, result_id: ev, ext_set: id_glsl, inst: GLSL_EXP, operands: vec![diff] },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_wg_f, result_id: p_pr, base: var_probs, indexes: vec![phi_i2] },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_sb_f32,
+            result_id: p_l2,
+            base: var_logits,
+            indexes: vec![c0, phi_i2],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_f32,
+            result_id: v_l2,
+            ptr: p_l2,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_FSUB,
+            result_type: id_f32,
+            result_id: diff,
+            lhs: v_l2,
+            rhs: phi_mx,
+        },
+        Qwen3SpirvInst::OpExtInst {
+            result_type: id_f32,
+            result_id: ev,
+            ext_set: id_glsl,
+            inst: GLSL_EXP,
+            operands: vec![diff],
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_wg_f,
+            result_id: p_pr,
+            base: var_probs,
+            indexes: vec![phi_i2],
+        },
         Qwen3SpirvInst::OpStore { ptr: p_pr, obj: ev },
-        Qwen3SpirvInst::OpBinary { opcode: OP_FADD, result_type: id_f32, result_id: sum_n, lhs: phi_sum, rhs: ev },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_FADD,
+            result_type: id_f32,
+            result_id: sum_n,
+            lhs: phi_sum,
+            rhs: ev,
+        },
         Qwen3SpirvInst::OpBranch(lbl_e_cont),
         Qwen3SpirvInst::OpLabel(lbl_e_cont),
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: i2_n, lhs: phi_i2, rhs: c1 },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: i2_n,
+            lhs: phi_i2,
+            rhs: c1,
+        },
         Qwen3SpirvInst::OpBranch(lbl_e_hdr),
         Qwen3SpirvInst::OpLabel(lbl_e_merge),
     ]);
 
     let inv_sum = g.id();
     insts.extend([
-        Qwen3SpirvInst::OpBinary { opcode: OP_FDIV, result_type: id_f32, result_id: inv_sum, lhs: cf1, rhs: phi_sum },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_FDIV,
+            result_type: id_f32,
+            result_id: inv_sum,
+            lhs: cf1,
+            rhs: phi_sum,
+        },
         Qwen3SpirvInst::OpBranch(lbl_k_hdr),
     ]);
 
@@ -1267,11 +2151,33 @@ fn compile_moe_topk_router_impl(
     let cmp_k = g.id();
     insts.extend([
         Qwen3SpirvInst::OpLabel(lbl_k_hdr),
-        Qwen3SpirvInst::OpPhi { result_type: id_u32, result_id: phi_k, pairs: vec![(c0, lbl_e_merge), (k_n, lbl_k_cont)] },
-        Qwen3SpirvInst::OpPhi { result_type: id_f32, result_id: phi_ksum, pairs: vec![(cf0, lbl_e_merge), (ksum_n, lbl_k_cont)] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_ULESS_THAN, result_type: id_bool, result_id: cmp_k, lhs: phi_k, rhs: top_k },
-        Qwen3SpirvInst::OpLoopMerge { merge: lbl_k_merge, cont: lbl_k_cont, control: 0 },
-        Qwen3SpirvInst::OpBranchConditional { cond: cmp_k, t: lbl_k_body, f: lbl_k_merge },
+        Qwen3SpirvInst::OpPhi {
+            result_type: id_u32,
+            result_id: phi_k,
+            pairs: vec![(c0, lbl_e_merge), (k_n, lbl_k_cont)],
+        },
+        Qwen3SpirvInst::OpPhi {
+            result_type: id_f32,
+            result_id: phi_ksum,
+            pairs: vec![(cf0, lbl_e_merge), (ksum_n, lbl_k_cont)],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_ULESS_THAN,
+            result_type: id_bool,
+            result_id: cmp_k,
+            lhs: phi_k,
+            rhs: top_k,
+        },
+        Qwen3SpirvInst::OpLoopMerge {
+            merge: lbl_k_merge,
+            cont: lbl_k_cont,
+            control: 0,
+        },
+        Qwen3SpirvInst::OpBranchConditional {
+            cond: cmp_k,
+            t: lbl_k_body,
+            f: lbl_k_merge,
+        },
         Qwen3SpirvInst::OpLabel(lbl_k_body),
         Qwen3SpirvInst::OpBranch(lbl_s_hdr),
     ]);
@@ -1288,21 +2194,80 @@ fn compile_moe_topk_router_impl(
     let is_gt = g.id();
     insts.extend([
         Qwen3SpirvInst::OpLabel(lbl_s_hdr),
-        Qwen3SpirvInst::OpPhi { result_type: id_u32, result_id: phi_j, pairs: vec![(c0, lbl_k_body), (j_n, lbl_s_cont)] },
-        Qwen3SpirvInst::OpPhi { result_type: id_f32, result_id: phi_bv, pairs: vec![(cf_neg_big, lbl_k_body), (bv_n, lbl_s_cont)] },
-        Qwen3SpirvInst::OpPhi { result_type: id_u32, result_id: phi_bi, pairs: vec![(c0, lbl_k_body), (bi_n, lbl_s_cont)] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_ULESS_THAN, result_type: id_bool, result_id: cmp_j, lhs: phi_j, rhs: num_e },
-        Qwen3SpirvInst::OpLoopMerge { merge: lbl_s_merge, cont: lbl_s_cont, control: 0 },
-        Qwen3SpirvInst::OpBranchConditional { cond: cmp_j, t: lbl_s_body, f: lbl_s_merge },
+        Qwen3SpirvInst::OpPhi {
+            result_type: id_u32,
+            result_id: phi_j,
+            pairs: vec![(c0, lbl_k_body), (j_n, lbl_s_cont)],
+        },
+        Qwen3SpirvInst::OpPhi {
+            result_type: id_f32,
+            result_id: phi_bv,
+            pairs: vec![(cf_neg_big, lbl_k_body), (bv_n, lbl_s_cont)],
+        },
+        Qwen3SpirvInst::OpPhi {
+            result_type: id_u32,
+            result_id: phi_bi,
+            pairs: vec![(c0, lbl_k_body), (bi_n, lbl_s_cont)],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_ULESS_THAN,
+            result_type: id_bool,
+            result_id: cmp_j,
+            lhs: phi_j,
+            rhs: num_e,
+        },
+        Qwen3SpirvInst::OpLoopMerge {
+            merge: lbl_s_merge,
+            cont: lbl_s_cont,
+            control: 0,
+        },
+        Qwen3SpirvInst::OpBranchConditional {
+            cond: cmp_j,
+            t: lbl_s_body,
+            f: lbl_s_merge,
+        },
         Qwen3SpirvInst::OpLabel(lbl_s_body),
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_wg_f, result_id: p_pj, base: var_probs, indexes: vec![phi_j] },
-        Qwen3SpirvInst::OpLoad { result_type: id_f32, result_id: v_pj, ptr: p_pj },
-        Qwen3SpirvInst::OpBinary { opcode: OP_FORD_GREATER_THAN, result_type: id_bool, result_id: is_gt, lhs: v_pj, rhs: phi_bv },
-        Qwen3SpirvInst::OpSelect { result_type: id_f32, result_id: bv_n, cond: is_gt, obj1: v_pj, obj2: phi_bv },
-        Qwen3SpirvInst::OpSelect { result_type: id_u32, result_id: bi_n, cond: is_gt, obj1: phi_j, obj2: phi_bi },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_wg_f,
+            result_id: p_pj,
+            base: var_probs,
+            indexes: vec![phi_j],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_f32,
+            result_id: v_pj,
+            ptr: p_pj,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_FORD_GREATER_THAN,
+            result_type: id_bool,
+            result_id: is_gt,
+            lhs: v_pj,
+            rhs: phi_bv,
+        },
+        Qwen3SpirvInst::OpSelect {
+            result_type: id_f32,
+            result_id: bv_n,
+            cond: is_gt,
+            obj1: v_pj,
+            obj2: phi_bv,
+        },
+        Qwen3SpirvInst::OpSelect {
+            result_type: id_u32,
+            result_id: bi_n,
+            cond: is_gt,
+            obj1: phi_j,
+            obj2: phi_bi,
+        },
         Qwen3SpirvInst::OpBranch(lbl_s_cont),
         Qwen3SpirvInst::OpLabel(lbl_s_cont),
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: j_n, lhs: phi_j, rhs: c1 },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: j_n,
+            lhs: phi_j,
+            rhs: c1,
+        },
         Qwen3SpirvInst::OpBranch(lbl_s_hdr),
     ]);
 
@@ -1312,17 +2277,59 @@ fn compile_moe_topk_router_impl(
     let p_owt = g.id();
     insts.extend([
         Qwen3SpirvInst::OpLabel(lbl_s_merge),
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_wg_f, result_id: p_mask, base: var_probs, indexes: vec![phi_bi] },
-        Qwen3SpirvInst::OpStore { ptr: p_mask, obj: cf_neg_big },
-        Qwen3SpirvInst::OpBinary { opcode: OP_FMUL, result_type: id_f32, result_id: prob_k, lhs: phi_bv, rhs: inv_sum },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_sb_u32, result_id: p_oid, base: var_ids, indexes: vec![c0, phi_k] },
-        Qwen3SpirvInst::OpStore { ptr: p_oid, obj: phi_bi },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_sb_f32, result_id: p_owt, base: var_wts, indexes: vec![c0, phi_k] },
-        Qwen3SpirvInst::OpStore { ptr: p_owt, obj: prob_k },
-        Qwen3SpirvInst::OpBinary { opcode: OP_FADD, result_type: id_f32, result_id: ksum_n, lhs: phi_ksum, rhs: prob_k },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_wg_f,
+            result_id: p_mask,
+            base: var_probs,
+            indexes: vec![phi_bi],
+        },
+        Qwen3SpirvInst::OpStore {
+            ptr: p_mask,
+            obj: cf_neg_big,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_FMUL,
+            result_type: id_f32,
+            result_id: prob_k,
+            lhs: phi_bv,
+            rhs: inv_sum,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_sb_u32,
+            result_id: p_oid,
+            base: var_ids,
+            indexes: vec![c0, phi_k],
+        },
+        Qwen3SpirvInst::OpStore {
+            ptr: p_oid,
+            obj: phi_bi,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_sb_f32,
+            result_id: p_owt,
+            base: var_wts,
+            indexes: vec![c0, phi_k],
+        },
+        Qwen3SpirvInst::OpStore {
+            ptr: p_owt,
+            obj: prob_k,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_FADD,
+            result_type: id_f32,
+            result_id: ksum_n,
+            lhs: phi_ksum,
+            rhs: prob_k,
+        },
         Qwen3SpirvInst::OpBranch(lbl_k_cont),
         Qwen3SpirvInst::OpLabel(lbl_k_cont),
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: k_n, lhs: phi_k, rhs: c1 },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: k_n,
+            lhs: phi_k,
+            rhs: c1,
+        },
         Qwen3SpirvInst::OpBranch(lbl_k_hdr),
     ]);
 
@@ -1338,23 +2345,83 @@ fn compile_moe_topk_router_impl(
     let v_wn_s = g.id();
     insts.extend([
         Qwen3SpirvInst::OpLabel(lbl_k_merge),
-        Qwen3SpirvInst::OpBinary { opcode: OP_INOT_EQUAL, result_type: id_bool, result_id: do_norm, lhs: norm_flag, rhs: c0 },
-        Qwen3SpirvInst::OpBinary { opcode: OP_FDIV, result_type: id_f32, result_id: inv_ksum, lhs: cf1, rhs: phi_ksum },
-        Qwen3SpirvInst::OpSelect { result_type: id_f32, result_id: scale_f, cond: do_norm, obj1: inv_ksum, obj2: cf1 },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_INOT_EQUAL,
+            result_type: id_bool,
+            result_id: do_norm,
+            lhs: norm_flag,
+            rhs: c0,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_FDIV,
+            result_type: id_f32,
+            result_id: inv_ksum,
+            lhs: cf1,
+            rhs: phi_ksum,
+        },
+        Qwen3SpirvInst::OpSelect {
+            result_type: id_f32,
+            result_id: scale_f,
+            cond: do_norm,
+            obj1: inv_ksum,
+            obj2: cf1,
+        },
         Qwen3SpirvInst::OpBranch(lbl_n_hdr),
         Qwen3SpirvInst::OpLabel(lbl_n_hdr),
-        Qwen3SpirvInst::OpPhi { result_type: id_u32, result_id: phi_n, pairs: vec![(c0, lbl_k_merge), (n_next, lbl_n_cont)] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_ULESS_THAN, result_type: id_bool, result_id: cmp_n, lhs: phi_n, rhs: top_k },
-        Qwen3SpirvInst::OpLoopMerge { merge: lbl_n_merge, cont: lbl_n_cont, control: 0 },
-        Qwen3SpirvInst::OpBranchConditional { cond: cmp_n, t: lbl_n_body, f: lbl_n_merge },
+        Qwen3SpirvInst::OpPhi {
+            result_type: id_u32,
+            result_id: phi_n,
+            pairs: vec![(c0, lbl_k_merge), (n_next, lbl_n_cont)],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_ULESS_THAN,
+            result_type: id_bool,
+            result_id: cmp_n,
+            lhs: phi_n,
+            rhs: top_k,
+        },
+        Qwen3SpirvInst::OpLoopMerge {
+            merge: lbl_n_merge,
+            cont: lbl_n_cont,
+            control: 0,
+        },
+        Qwen3SpirvInst::OpBranchConditional {
+            cond: cmp_n,
+            t: lbl_n_body,
+            f: lbl_n_merge,
+        },
         Qwen3SpirvInst::OpLabel(lbl_n_body),
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_sb_f32, result_id: p_wn, base: var_wts, indexes: vec![c0, phi_n] },
-        Qwen3SpirvInst::OpLoad { result_type: id_f32, result_id: v_wn, ptr: p_wn },
-        Qwen3SpirvInst::OpBinary { opcode: OP_FMUL, result_type: id_f32, result_id: v_wn_s, lhs: v_wn, rhs: scale_f },
-        Qwen3SpirvInst::OpStore { ptr: p_wn, obj: v_wn_s },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_sb_f32,
+            result_id: p_wn,
+            base: var_wts,
+            indexes: vec![c0, phi_n],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_f32,
+            result_id: v_wn,
+            ptr: p_wn,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_FMUL,
+            result_type: id_f32,
+            result_id: v_wn_s,
+            lhs: v_wn,
+            rhs: scale_f,
+        },
+        Qwen3SpirvInst::OpStore {
+            ptr: p_wn,
+            obj: v_wn_s,
+        },
         Qwen3SpirvInst::OpBranch(lbl_n_cont),
         Qwen3SpirvInst::OpLabel(lbl_n_cont),
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: n_next, lhs: phi_n, rhs: c1 },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: n_next,
+            lhs: phi_n,
+            rhs: c1,
+        },
         Qwen3SpirvInst::OpBranch(lbl_n_hdr),
         Qwen3SpirvInst::OpLabel(lbl_n_merge),
         Qwen3SpirvInst::OpReturn,
@@ -1419,65 +2486,201 @@ fn compile_rope_kv_impl(
     insts.push(Qwen3SpirvInst::OpCapability(CAP_SHADER));
     if apply_qk_norm {
         insts.push(Qwen3SpirvInst::OpCapability(CAP_GROUP_NON_UNIFORM));
-        insts.push(Qwen3SpirvInst::OpCapability(CAP_GROUP_NON_UNIFORM_ARITHMETIC));
+        insts.push(Qwen3SpirvInst::OpCapability(
+            CAP_GROUP_NON_UNIFORM_ARITHMETIC,
+        ));
     }
     insts.extend([
         Qwen3SpirvInst::OpCapability(CAP_VULKAN_MEMORY_MODEL),
         Qwen3SpirvInst::OpExtension("SPV_KHR_vulkan_memory_model".into()),
-        Qwen3SpirvInst::OpExtInstImport { result_id: id_glsl, name: "GLSL.std.450".into() },
-        Qwen3SpirvInst::OpMemoryModel { addressing: ADDR_LOGICAL, memory: MEM_VULKAN },
+        Qwen3SpirvInst::OpExtInstImport {
+            result_id: id_glsl,
+            name: "GLSL.std.450".into(),
+        },
+        Qwen3SpirvInst::OpMemoryModel {
+            addressing: ADDR_LOGICAL,
+            memory: MEM_VULKAN,
+        },
         Qwen3SpirvInst::OpEntryPoint {
             exec_model: EXEC_GLCOMPUTE,
             entry_id: id_main,
             name: entry_name.into(),
             interface_ids: vec![var_wg_id, var_lid, var_pc, var_x, var_w, var_out],
         },
-        Qwen3SpirvInst::OpExecutionMode { entry_id: id_main, mode: MODE_LOCAL_SIZE, literals: vec![32, 1, 1] },
-        Qwen3SpirvInst::OpDecorate { target: var_wg_id, decoration: DEC_BUILTIN, literals: vec![BUILTIN_WORKGROUP_ID] },
-        Qwen3SpirvInst::OpDecorate { target: var_lid, decoration: DEC_BUILTIN, literals: vec![BUILTIN_LOCAL_INVOCATION_ID] },
-        Qwen3SpirvInst::OpDecorate { target: id_ra_f32, decoration: DEC_ARRAY_STRIDE, literals: vec![4] },
-        Qwen3SpirvInst::OpDecorate { target: id_ra_u32, decoration: DEC_ARRAY_STRIDE, literals: vec![4] },
-        Qwen3SpirvInst::OpDecorate { target: id_sb_f32, decoration: DEC_BLOCK, literals: vec![] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_sb_f32, member: 0, decoration: DEC_OFFSET, literals: vec![0] },
-        Qwen3SpirvInst::OpDecorate { target: id_sb_u32, decoration: DEC_BLOCK, literals: vec![] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_sb_u32, member: 0, decoration: DEC_OFFSET, literals: vec![0] },
-        Qwen3SpirvInst::OpDecorate { target: id_pc_st, decoration: DEC_BLOCK, literals: vec![] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_pc_st, member: 0, decoration: DEC_OFFSET, literals: vec![0] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_pc_st, member: 1, decoration: DEC_OFFSET, literals: vec![4] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_pc_st, member: 2, decoration: DEC_OFFSET, literals: vec![8] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_pc_st, member: 3, decoration: DEC_OFFSET, literals: vec![12] },
+        Qwen3SpirvInst::OpExecutionMode {
+            entry_id: id_main,
+            mode: MODE_LOCAL_SIZE,
+            literals: vec![32, 1, 1],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: var_wg_id,
+            decoration: DEC_BUILTIN,
+            literals: vec![BUILTIN_WORKGROUP_ID],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: var_lid,
+            decoration: DEC_BUILTIN,
+            literals: vec![BUILTIN_LOCAL_INVOCATION_ID],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_ra_f32,
+            decoration: DEC_ARRAY_STRIDE,
+            literals: vec![4],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_ra_u32,
+            decoration: DEC_ARRAY_STRIDE,
+            literals: vec![4],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_sb_f32,
+            decoration: DEC_BLOCK,
+            literals: vec![],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_sb_f32,
+            member: 0,
+            decoration: DEC_OFFSET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_sb_u32,
+            decoration: DEC_BLOCK,
+            literals: vec![],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_sb_u32,
+            member: 0,
+            decoration: DEC_OFFSET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_pc_st,
+            decoration: DEC_BLOCK,
+            literals: vec![],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_pc_st,
+            member: 0,
+            decoration: DEC_OFFSET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_pc_st,
+            member: 1,
+            decoration: DEC_OFFSET,
+            literals: vec![4],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_pc_st,
+            member: 2,
+            decoration: DEC_OFFSET,
+            literals: vec![8],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_pc_st,
+            member: 3,
+            decoration: DEC_OFFSET,
+            literals: vec![12],
+        },
     ]);
     for (bind, var) in [var_x, var_w, var_out].into_iter().enumerate() {
-        insts.push(Qwen3SpirvInst::OpDecorate { target: var, decoration: DEC_DESC_SET, literals: vec![0] });
-        insts.push(Qwen3SpirvInst::OpDecorate { target: var, decoration: DEC_BINDING, literals: vec![bind as u32] });
+        insts.push(Qwen3SpirvInst::OpDecorate {
+            target: var,
+            decoration: DEC_DESC_SET,
+            literals: vec![0],
+        });
+        insts.push(Qwen3SpirvInst::OpDecorate {
+            target: var,
+            decoration: DEC_BINDING,
+            literals: vec![bind as u32],
+        });
     }
 
     insts.extend([
         Qwen3SpirvInst::OpTypeVoid(id_void),
-        Qwen3SpirvInst::OpTypeInt { result_id: id_u32, width: 32, signedness: 0 },
-        Qwen3SpirvInst::OpTypeFloat { result_id: id_f32, width: 32 },
-        Qwen3SpirvInst::OpTypeVector { result_id: id_uvec3, component: id_u32, count: 3 },
-        Qwen3SpirvInst::OpTypeFunction { result_id: id_fn, ret: id_void, params: vec![] },
-        Qwen3SpirvInst::OpTypeRuntimeArray { result_id: id_ra_f32, element: id_f32 },
-        Qwen3SpirvInst::OpTypeRuntimeArray { result_id: id_ra_u32, element: id_u32 },
-        Qwen3SpirvInst::OpTypeStruct { result_id: id_sb_f32, members: vec![id_ra_f32] },
-        Qwen3SpirvInst::OpTypeStruct { result_id: id_sb_u32, members: vec![id_ra_u32] },
-        Qwen3SpirvInst::OpTypeStruct { result_id: id_pc_st, members: vec![id_u32, id_u32, id_u32, id_u32] },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_in_uvec3, storage_class: SC_INPUT, pointee: id_uvec3 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_in_u32, storage_class: SC_INPUT, pointee: id_u32 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_pc_st, storage_class: SC_PUSH_CONSTANT, pointee: id_pc_st },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_pc_u32, storage_class: SC_PUSH_CONSTANT, pointee: id_u32 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_sb_f32_st, storage_class: SC_STORAGE_BUFFER, pointee: id_sb_f32 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_sb_f32, storage_class: SC_STORAGE_BUFFER, pointee: id_f32 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_sb_u32_st, storage_class: SC_STORAGE_BUFFER, pointee: id_sb_u32 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_sb_u32, storage_class: SC_STORAGE_BUFFER, pointee: id_u32 },
+        Qwen3SpirvInst::OpTypeInt {
+            result_id: id_u32,
+            width: 32,
+            signedness: 0,
+        },
+        Qwen3SpirvInst::OpTypeFloat {
+            result_id: id_f32,
+            width: 32,
+        },
+        Qwen3SpirvInst::OpTypeVector {
+            result_id: id_uvec3,
+            component: id_u32,
+            count: 3,
+        },
+        Qwen3SpirvInst::OpTypeFunction {
+            result_id: id_fn,
+            ret: id_void,
+            params: vec![],
+        },
+        Qwen3SpirvInst::OpTypeRuntimeArray {
+            result_id: id_ra_f32,
+            element: id_f32,
+        },
+        Qwen3SpirvInst::OpTypeRuntimeArray {
+            result_id: id_ra_u32,
+            element: id_u32,
+        },
+        Qwen3SpirvInst::OpTypeStruct {
+            result_id: id_sb_f32,
+            members: vec![id_ra_f32],
+        },
+        Qwen3SpirvInst::OpTypeStruct {
+            result_id: id_sb_u32,
+            members: vec![id_ra_u32],
+        },
+        Qwen3SpirvInst::OpTypeStruct {
+            result_id: id_pc_st,
+            members: vec![id_u32, id_u32, id_u32, id_u32],
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_in_uvec3,
+            storage_class: SC_INPUT,
+            pointee: id_uvec3,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_in_u32,
+            storage_class: SC_INPUT,
+            pointee: id_u32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_pc_st,
+            storage_class: SC_PUSH_CONSTANT,
+            pointee: id_pc_st,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_pc_u32,
+            storage_class: SC_PUSH_CONSTANT,
+            pointee: id_u32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_f32_st,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_sb_f32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_f32,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_f32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_u32_st,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_sb_u32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_u32,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_u32,
+        },
     ]);
 
-    let mut mk_u = |w: u32| -> u32 {
-        let id = g.id();
-        insts.push(Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: id, word: w });
-        id
-    };
+    let mut mk_u = |w: u32| emit_spirv_u32_const(&mut g, &mut insts, id_u32, w);
     let c0 = mk_u(0);
     let c1 = mk_u(1);
     let c2 = mk_u(2);
@@ -1495,12 +2698,36 @@ fn compile_rope_kv_impl(
     });
 
     insts.extend([
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_in_uvec3, result_id: var_wg_id, storage_class: SC_INPUT },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_in_uvec3, result_id: var_lid, storage_class: SC_INPUT },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_pc_st, result_id: var_pc, storage_class: SC_PUSH_CONSTANT },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_sb_f32_st, result_id: var_x, storage_class: SC_STORAGE_BUFFER },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_sb_u32_st, result_id: var_w, storage_class: SC_STORAGE_BUFFER },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_sb_f32_st, result_id: var_out, storage_class: SC_STORAGE_BUFFER },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_in_uvec3,
+            result_id: var_wg_id,
+            storage_class: SC_INPUT,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_in_uvec3,
+            result_id: var_lid,
+            storage_class: SC_INPUT,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_pc_st,
+            result_id: var_pc,
+            storage_class: SC_PUSH_CONSTANT,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_f32_st,
+            result_id: var_x,
+            storage_class: SC_STORAGE_BUFFER,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_u32_st,
+            result_id: var_w,
+            storage_class: SC_STORAGE_BUFFER,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_f32_st,
+            result_id: var_out,
+            storage_class: SC_STORAGE_BUFFER,
+        },
     ]);
 
     let lbl_entry = g.id();
@@ -1523,25 +2750,108 @@ fn compile_rope_kv_impl(
     let out_h_off = g.id();
 
     insts.extend([
-        Qwen3SpirvInst::OpFunction { result_type: id_void, result_id: id_main, control: 0, fn_type: id_fn },
+        Qwen3SpirvInst::OpFunction {
+            result_type: id_void,
+            result_id: id_main,
+            control: 0,
+            fn_type: id_fn,
+        },
         Qwen3SpirvInst::OpLabel(lbl_entry),
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_in_u32, result_id: p_head, base: var_wg_id, indexes: vec![c0] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: head, ptr: p_head },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_in_u32, result_id: p_lane, base: var_lid, indexes: vec![c0] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: lane, ptr: p_lane },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IMUL, result_type: id_u32, result_id: h_off, lhs: head, rhs: c_hdim },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_pos, base: var_pc, indexes: vec![c0] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: pos_u, ptr: p_pos },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_eps, base: var_pc, indexes: vec![c1] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: eps_u, ptr: p_eps },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_nlt, base: var_pc, indexes: vec![c2] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: nlt_u, ptr: p_nlt },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_doff, base: var_pc, indexes: vec![c3] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: out_off, ptr: p_doff },
-        Qwen3SpirvInst::OpBitcast { result_type: id_f32, result_id: eps_f, val: eps_u },
-        Qwen3SpirvInst::OpBitcast { result_type: id_f32, result_id: nlt_f, val: nlt_u },
-        Qwen3SpirvInst::OpConvertUToF { result_type: id_f32, result_id: pos_f, val: pos_u },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: out_h_off, lhs: out_off, rhs: h_off },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_in_u32,
+            result_id: p_head,
+            base: var_wg_id,
+            indexes: vec![c0],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: head,
+            ptr: p_head,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_in_u32,
+            result_id: p_lane,
+            base: var_lid,
+            indexes: vec![c0],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: lane,
+            ptr: p_lane,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IMUL,
+            result_type: id_u32,
+            result_id: h_off,
+            lhs: head,
+            rhs: c_hdim,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_pc_u32,
+            result_id: p_pos,
+            base: var_pc,
+            indexes: vec![c0],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: pos_u,
+            ptr: p_pos,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_pc_u32,
+            result_id: p_eps,
+            base: var_pc,
+            indexes: vec![c1],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: eps_u,
+            ptr: p_eps,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_pc_u32,
+            result_id: p_nlt,
+            base: var_pc,
+            indexes: vec![c2],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: nlt_u,
+            ptr: p_nlt,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_pc_u32,
+            result_id: p_doff,
+            base: var_pc,
+            indexes: vec![c3],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: out_off,
+            ptr: p_doff,
+        },
+        Qwen3SpirvInst::OpBitcast {
+            result_type: id_f32,
+            result_id: eps_f,
+            val: eps_u,
+        },
+        Qwen3SpirvInst::OpBitcast {
+            result_type: id_f32,
+            result_id: nlt_f,
+            val: nlt_u,
+        },
+        Qwen3SpirvInst::OpConvertUToF {
+            result_type: id_f32,
+            result_id: pos_f,
+            val: pos_u,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: out_h_off,
+            lhs: out_off,
+            rhs: h_off,
+        },
     ]);
 
     // Build NeoX local dims: for d=64: [lane, lane+32]; for d=128: [lane, lane+32, lane+64, lane+96]
@@ -1550,15 +2860,19 @@ fn compile_rope_kv_impl(
         let lo = if p == 0 {
             lane
         } else {
-            let id = g.id();
-            insts.push(Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: id, lhs: lane, rhs: c32 });
-            id
+            emit_spirv_binary(&mut g, &mut insts, OP_IADD, id_u32, lane, c32)
         };
         dims.push(lo);
     }
     for p in 0..pairs_per_lane {
         let hi = g.id();
-        insts.push(Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: hi, lhs: dims[p], rhs: c_half });
+        insts.push(Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: hi,
+            lhs: dims[p],
+            rhs: c_half,
+        });
         dims.push(hi);
     }
 
@@ -1568,9 +2882,24 @@ fn compile_rope_kv_impl(
         let ptr = g.id();
         let val = g.id();
         insts.extend([
-            Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: xi, lhs: h_off, rhs: d },
-            Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_sb_f32, result_id: ptr, base: var_x, indexes: vec![c0, xi] },
-            Qwen3SpirvInst::OpLoad { result_type: id_f32, result_id: val, ptr },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_IADD,
+                result_type: id_u32,
+                result_id: xi,
+                lhs: h_off,
+                rhs: d,
+            },
+            Qwen3SpirvInst::OpAccessChain {
+                result_type: id_ptr_sb_f32,
+                result_id: ptr,
+                base: var_x,
+                indexes: vec![c0, xi],
+            },
+            Qwen3SpirvInst::OpLoad {
+                result_type: id_f32,
+                result_id: val,
+                ptr,
+            },
         ]);
         xv.push(val);
     }
@@ -1578,34 +2907,75 @@ fn compile_rope_kv_impl(
     if apply_qk_norm {
         let mut ss = 0u32;
         for (i, &x_elem) in xv.iter().enumerate() {
-            let sq = g.id();
-            insts.push(Qwen3SpirvInst::OpBinary { opcode: OP_FMUL, result_type: id_f32, result_id: sq, lhs: x_elem, rhs: x_elem });
-            if i == 0 {
-                ss = sq;
+            let sq = emit_spirv_binary(&mut g, &mut insts, OP_FMUL, id_f32, x_elem, x_elem);
+            ss = if i == 0 {
+                sq
             } else {
-                let ns = g.id();
-                insts.push(Qwen3SpirvInst::OpBinary { opcode: OP_FADD, result_type: id_f32, result_id: ns, lhs: ss, rhs: sq });
-                ss = ns;
-            }
+                emit_spirv_binary(&mut g, &mut insts, OP_FADD, id_f32, ss, sq)
+            };
         }
         let tot_ss = g.id();
         let mean = g.id();
         let mean_eps = g.id();
         let inv_rms = g.id();
         insts.extend([
-            Qwen3SpirvInst::OpGroupNonUniformFAdd { result_type: id_f32, result_id: tot_ss, exec_scope: c3, group_op: 0, val: ss },
-            Qwen3SpirvInst::OpBinary { opcode: OP_FMUL, result_type: id_f32, result_id: mean, lhs: tot_ss, rhs: cf_inv_hd },
-            Qwen3SpirvInst::OpBinary { opcode: OP_FADD, result_type: id_f32, result_id: mean_eps, lhs: mean, rhs: eps_f },
-            Qwen3SpirvInst::OpExtInst { result_type: id_f32, result_id: inv_rms, ext_set: id_glsl, inst: GLSL_INVERSE_SQRT, operands: vec![mean_eps] },
+            Qwen3SpirvInst::OpGroupNonUniformFAdd {
+                result_type: id_f32,
+                result_id: tot_ss,
+                exec_scope: c3,
+                group_op: 0,
+                val: ss,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_FMUL,
+                result_type: id_f32,
+                result_id: mean,
+                lhs: tot_ss,
+                rhs: cf_inv_hd,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_FADD,
+                result_type: id_f32,
+                result_id: mean_eps,
+                lhs: mean,
+                rhs: eps_f,
+            },
+            Qwen3SpirvInst::OpExtInst {
+                result_type: id_f32,
+                result_id: inv_rms,
+                ext_set: id_glsl,
+                inst: GLSL_INVERSE_SQRT,
+                operands: vec![mean_eps],
+            },
         ]);
-        let bf16 = Bf16LoadCtx { id_u32, id_f32, id_ptr_sb_u32, c0, c1, c4, c_hi_mask };
+        let bf16 = Bf16LoadCtx {
+            id_u32,
+            id_f32,
+            id_ptr_sb_u32,
+            c0,
+            c1,
+            c4,
+            c_hi_mask,
+        };
         for i in 0..elems_per_lane {
             let w_val = emit_load_bf16_as_f32(&mut g, &mut insts, bf16, var_w, dims[i]);
             let xn = g.id();
             let xw = g.id();
             insts.extend([
-                Qwen3SpirvInst::OpBinary { opcode: OP_FMUL, result_type: id_f32, result_id: xn, lhs: xv[i], rhs: inv_rms },
-                Qwen3SpirvInst::OpBinary { opcode: OP_FMUL, result_type: id_f32, result_id: xw, lhs: xn, rhs: w_val },
+                Qwen3SpirvInst::OpBinary {
+                    opcode: OP_FMUL,
+                    result_type: id_f32,
+                    result_id: xn,
+                    lhs: xv[i],
+                    rhs: inv_rms,
+                },
+                Qwen3SpirvInst::OpBinary {
+                    opcode: OP_FMUL,
+                    result_type: id_f32,
+                    result_id: xw,
+                    lhs: xn,
+                    rhs: w_val,
+                },
             ]);
             xv[i] = xw;
         }
@@ -1634,24 +3004,122 @@ fn compile_rope_kv_impl(
         let p_lo = g.id();
         let p_hi = g.id();
         insts.extend([
-            Qwen3SpirvInst::OpConvertUToF { result_type: id_f32, result_id: df, val: d_lo },
-            Qwen3SpirvInst::OpBinary { opcode: OP_FMUL, result_type: id_f32, result_id: ex_arg, lhs: df, rhs: nlt_f },
-            Qwen3SpirvInst::OpExtInst { result_type: id_f32, result_id: inv_freq, ext_set: id_glsl, inst: GLSL_EXP, operands: vec![ex_arg] },
-            Qwen3SpirvInst::OpBinary { opcode: OP_FMUL, result_type: id_f32, result_id: angle, lhs: pos_f, rhs: inv_freq },
-            Qwen3SpirvInst::OpExtInst { result_type: id_f32, result_id: c_val, ext_set: id_glsl, inst: GLSL_COS, operands: vec![angle] },
-            Qwen3SpirvInst::OpExtInst { result_type: id_f32, result_id: s_val, ext_set: id_glsl, inst: GLSL_SIN, operands: vec![angle] },
-            Qwen3SpirvInst::OpBinary { opcode: OP_FMUL, result_type: id_f32, result_id: a1, lhs: x_lo, rhs: c_val },
-            Qwen3SpirvInst::OpBinary { opcode: OP_FMUL, result_type: id_f32, result_id: a2, lhs: x_hi, rhs: s_val },
-            Qwen3SpirvInst::OpBinary { opcode: OP_FSUB, result_type: id_f32, result_id: r_lo, lhs: a1, rhs: a2 },
-            Qwen3SpirvInst::OpBinary { opcode: OP_FMUL, result_type: id_f32, result_id: b1, lhs: x_hi, rhs: c_val },
-            Qwen3SpirvInst::OpBinary { opcode: OP_FMUL, result_type: id_f32, result_id: b2, lhs: x_lo, rhs: s_val },
-            Qwen3SpirvInst::OpBinary { opcode: OP_FADD, result_type: id_f32, result_id: r_hi, lhs: b1, rhs: b2 },
-            Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: o_lo, lhs: out_h_off, rhs: d_lo },
-            Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_sb_f32, result_id: p_lo, base: var_out, indexes: vec![c0, o_lo] },
-            Qwen3SpirvInst::OpStore { ptr: p_lo, obj: r_lo },
-            Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: o_hi, lhs: out_h_off, rhs: d_hi },
-            Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_sb_f32, result_id: p_hi, base: var_out, indexes: vec![c0, o_hi] },
-            Qwen3SpirvInst::OpStore { ptr: p_hi, obj: r_hi },
+            Qwen3SpirvInst::OpConvertUToF {
+                result_type: id_f32,
+                result_id: df,
+                val: d_lo,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_FMUL,
+                result_type: id_f32,
+                result_id: ex_arg,
+                lhs: df,
+                rhs: nlt_f,
+            },
+            Qwen3SpirvInst::OpExtInst {
+                result_type: id_f32,
+                result_id: inv_freq,
+                ext_set: id_glsl,
+                inst: GLSL_EXP,
+                operands: vec![ex_arg],
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_FMUL,
+                result_type: id_f32,
+                result_id: angle,
+                lhs: pos_f,
+                rhs: inv_freq,
+            },
+            Qwen3SpirvInst::OpExtInst {
+                result_type: id_f32,
+                result_id: c_val,
+                ext_set: id_glsl,
+                inst: GLSL_COS,
+                operands: vec![angle],
+            },
+            Qwen3SpirvInst::OpExtInst {
+                result_type: id_f32,
+                result_id: s_val,
+                ext_set: id_glsl,
+                inst: GLSL_SIN,
+                operands: vec![angle],
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_FMUL,
+                result_type: id_f32,
+                result_id: a1,
+                lhs: x_lo,
+                rhs: c_val,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_FMUL,
+                result_type: id_f32,
+                result_id: a2,
+                lhs: x_hi,
+                rhs: s_val,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_FSUB,
+                result_type: id_f32,
+                result_id: r_lo,
+                lhs: a1,
+                rhs: a2,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_FMUL,
+                result_type: id_f32,
+                result_id: b1,
+                lhs: x_hi,
+                rhs: c_val,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_FMUL,
+                result_type: id_f32,
+                result_id: b2,
+                lhs: x_lo,
+                rhs: s_val,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_FADD,
+                result_type: id_f32,
+                result_id: r_hi,
+                lhs: b1,
+                rhs: b2,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_IADD,
+                result_type: id_u32,
+                result_id: o_lo,
+                lhs: out_h_off,
+                rhs: d_lo,
+            },
+            Qwen3SpirvInst::OpAccessChain {
+                result_type: id_ptr_sb_f32,
+                result_id: p_lo,
+                base: var_out,
+                indexes: vec![c0, o_lo],
+            },
+            Qwen3SpirvInst::OpStore {
+                ptr: p_lo,
+                obj: r_lo,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_IADD,
+                result_type: id_u32,
+                result_id: o_hi,
+                lhs: out_h_off,
+                rhs: d_hi,
+            },
+            Qwen3SpirvInst::OpAccessChain {
+                result_type: id_ptr_sb_f32,
+                result_id: p_hi,
+                base: var_out,
+                indexes: vec![c0, o_hi],
+            },
+            Qwen3SpirvInst::OpStore {
+                ptr: p_hi,
+                obj: r_hi,
+            },
         ]);
     }
 
@@ -1726,63 +3194,209 @@ fn compile_gqa_flash_decode_impl(
         Qwen3SpirvInst::OpCapability(CAP_GROUP_NON_UNIFORM_ARITHMETIC),
         Qwen3SpirvInst::OpCapability(CAP_VULKAN_MEMORY_MODEL),
         Qwen3SpirvInst::OpExtension("SPV_KHR_vulkan_memory_model".into()),
-        Qwen3SpirvInst::OpExtInstImport { result_id: id_glsl, name: "GLSL.std.450".into() },
-        Qwen3SpirvInst::OpMemoryModel { addressing: ADDR_LOGICAL, memory: MEM_VULKAN },
+        Qwen3SpirvInst::OpExtInstImport {
+            result_id: id_glsl,
+            name: "GLSL.std.450".into(),
+        },
+        Qwen3SpirvInst::OpMemoryModel {
+            addressing: ADDR_LOGICAL,
+            memory: MEM_VULKAN,
+        },
         Qwen3SpirvInst::OpEntryPoint {
             exec_model: EXEC_GLCOMPUTE,
             entry_id: id_main,
             name: entry_name.into(),
-            interface_ids: vec![var_wg_id, var_lid, var_pc, var_q, var_k, var_v, var_o, var_wg_m, var_wg_l, var_wg_o],
+            interface_ids: vec![
+                var_wg_id, var_lid, var_pc, var_q, var_k, var_v, var_o, var_wg_m, var_wg_l,
+                var_wg_o,
+            ],
         },
-        Qwen3SpirvInst::OpExecutionMode { entry_id: id_main, mode: MODE_LOCAL_SIZE, literals: vec![32, flash_splits, 1] },
-        Qwen3SpirvInst::OpDecorate { target: var_wg_id, decoration: DEC_BUILTIN, literals: vec![BUILTIN_WORKGROUP_ID] },
-        Qwen3SpirvInst::OpDecorate { target: var_lid, decoration: DEC_BUILTIN, literals: vec![BUILTIN_LOCAL_INVOCATION_ID] },
-        Qwen3SpirvInst::OpDecorate { target: id_ra_vec, decoration: DEC_ARRAY_STRIDE, literals: vec![vec_stride_bytes] },
-        Qwen3SpirvInst::OpDecorate { target: id_sb_vec, decoration: DEC_BLOCK, literals: vec![] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_sb_vec, member: 0, decoration: DEC_OFFSET, literals: vec![0] },
-        Qwen3SpirvInst::OpDecorate { target: id_pc_st, decoration: DEC_BLOCK, literals: vec![] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_pc_st, member: 0, decoration: DEC_OFFSET, literals: vec![0] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_pc_st, member: 1, decoration: DEC_OFFSET, literals: vec![4] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_pc_st, member: 2, decoration: DEC_OFFSET, literals: vec![8] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_pc_st, member: 3, decoration: DEC_OFFSET, literals: vec![12] },
+        Qwen3SpirvInst::OpExecutionMode {
+            entry_id: id_main,
+            mode: MODE_LOCAL_SIZE,
+            literals: vec![32, flash_splits, 1],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: var_wg_id,
+            decoration: DEC_BUILTIN,
+            literals: vec![BUILTIN_WORKGROUP_ID],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: var_lid,
+            decoration: DEC_BUILTIN,
+            literals: vec![BUILTIN_LOCAL_INVOCATION_ID],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_ra_vec,
+            decoration: DEC_ARRAY_STRIDE,
+            literals: vec![vec_stride_bytes],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_sb_vec,
+            decoration: DEC_BLOCK,
+            literals: vec![],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_sb_vec,
+            member: 0,
+            decoration: DEC_OFFSET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_pc_st,
+            decoration: DEC_BLOCK,
+            literals: vec![],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_pc_st,
+            member: 0,
+            decoration: DEC_OFFSET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_pc_st,
+            member: 1,
+            decoration: DEC_OFFSET,
+            literals: vec![4],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_pc_st,
+            member: 2,
+            decoration: DEC_OFFSET,
+            literals: vec![8],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_pc_st,
+            member: 3,
+            decoration: DEC_OFFSET,
+            literals: vec![12],
+        },
     ]);
     for (bind, var) in [var_q, var_k, var_v, var_o].into_iter().enumerate() {
-        insts.push(Qwen3SpirvInst::OpDecorate { target: var, decoration: DEC_DESC_SET, literals: vec![0] });
-        insts.push(Qwen3SpirvInst::OpDecorate { target: var, decoration: DEC_BINDING, literals: vec![bind as u32] });
+        insts.push(Qwen3SpirvInst::OpDecorate {
+            target: var,
+            decoration: DEC_DESC_SET,
+            literals: vec![0],
+        });
+        insts.push(Qwen3SpirvInst::OpDecorate {
+            target: var,
+            decoration: DEC_BINDING,
+            literals: vec![bind as u32],
+        });
     }
 
     insts.extend([
         Qwen3SpirvInst::OpTypeVoid(id_void),
         Qwen3SpirvInst::OpTypeBool(id_bool),
-        Qwen3SpirvInst::OpTypeInt { result_id: id_u32, width: 32, signedness: 0 },
-        Qwen3SpirvInst::OpTypeFloat { result_id: id_f32, width: 32 },
-        Qwen3SpirvInst::OpTypeVector { result_id: id_uvec3, component: id_u32, count: 3 },
-        Qwen3SpirvInst::OpTypeVector { result_id: id_vec, component: id_f32, count: vec_elems as u32 },
-        Qwen3SpirvInst::OpTypeFunction { result_id: id_fn, ret: id_void, params: vec![] },
-        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c_splits, word: flash_splits },
-        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c_wgo_len, word: flash_splits * 32 },
-        Qwen3SpirvInst::OpTypeArray { result_id: id_arr_f_splits, element: id_f32, length_id: c_splits },
-        Qwen3SpirvInst::OpTypeArray { result_id: id_arr_v_wgo, element: id_vec, length_id: c_wgo_len },
-        Qwen3SpirvInst::OpTypeRuntimeArray { result_id: id_ra_vec, element: id_vec },
-        Qwen3SpirvInst::OpTypeStruct { result_id: id_sb_vec, members: vec![id_ra_vec] },
-        Qwen3SpirvInst::OpTypeStruct { result_id: id_pc_st, members: vec![id_u32, id_u32, id_u32, id_u32] },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_in_uvec3, storage_class: SC_INPUT, pointee: id_uvec3 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_in_u32, storage_class: SC_INPUT, pointee: id_u32 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_pc_st, storage_class: SC_PUSH_CONSTANT, pointee: id_pc_st },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_pc_u32, storage_class: SC_PUSH_CONSTANT, pointee: id_u32 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_sb_vec_st, storage_class: SC_STORAGE_BUFFER, pointee: id_sb_vec },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_sb_vec, storage_class: SC_STORAGE_BUFFER, pointee: id_vec },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_wg_f_arr, storage_class: SC_WORKGROUP, pointee: id_arr_f_splits },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_wg_f, storage_class: SC_WORKGROUP, pointee: id_f32 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_wg_v_arr, storage_class: SC_WORKGROUP, pointee: id_arr_v_wgo },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_wg_v, storage_class: SC_WORKGROUP, pointee: id_vec },
+        Qwen3SpirvInst::OpTypeInt {
+            result_id: id_u32,
+            width: 32,
+            signedness: 0,
+        },
+        Qwen3SpirvInst::OpTypeFloat {
+            result_id: id_f32,
+            width: 32,
+        },
+        Qwen3SpirvInst::OpTypeVector {
+            result_id: id_uvec3,
+            component: id_u32,
+            count: 3,
+        },
+        Qwen3SpirvInst::OpTypeVector {
+            result_id: id_vec,
+            component: id_f32,
+            count: vec_elems as u32,
+        },
+        Qwen3SpirvInst::OpTypeFunction {
+            result_id: id_fn,
+            ret: id_void,
+            params: vec![],
+        },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_u32,
+            result_id: c_splits,
+            word: flash_splits,
+        },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_u32,
+            result_id: c_wgo_len,
+            word: flash_splits * 32,
+        },
+        Qwen3SpirvInst::OpTypeArray {
+            result_id: id_arr_f_splits,
+            element: id_f32,
+            length_id: c_splits,
+        },
+        Qwen3SpirvInst::OpTypeArray {
+            result_id: id_arr_v_wgo,
+            element: id_vec,
+            length_id: c_wgo_len,
+        },
+        Qwen3SpirvInst::OpTypeRuntimeArray {
+            result_id: id_ra_vec,
+            element: id_vec,
+        },
+        Qwen3SpirvInst::OpTypeStruct {
+            result_id: id_sb_vec,
+            members: vec![id_ra_vec],
+        },
+        Qwen3SpirvInst::OpTypeStruct {
+            result_id: id_pc_st,
+            members: vec![id_u32, id_u32, id_u32, id_u32],
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_in_uvec3,
+            storage_class: SC_INPUT,
+            pointee: id_uvec3,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_in_u32,
+            storage_class: SC_INPUT,
+            pointee: id_u32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_pc_st,
+            storage_class: SC_PUSH_CONSTANT,
+            pointee: id_pc_st,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_pc_u32,
+            storage_class: SC_PUSH_CONSTANT,
+            pointee: id_u32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_vec_st,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_sb_vec,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_vec,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_vec,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_wg_f_arr,
+            storage_class: SC_WORKGROUP,
+            pointee: id_arr_f_splits,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_wg_f,
+            storage_class: SC_WORKGROUP,
+            pointee: id_f32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_wg_v_arr,
+            storage_class: SC_WORKGROUP,
+            pointee: id_arr_v_wgo,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_wg_v,
+            storage_class: SC_WORKGROUP,
+            pointee: id_vec,
+        },
     ]);
 
-    let mut mk_u = |w: u32| -> u32 {
-        let id = g.id();
-        insts.push(Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: id, word: w });
-        id
-    };
+    let mut mk_u = |w: u32| emit_spirv_u32_const(&mut g, &mut insts, id_u32, w);
     let c0 = mk_u(0);
     let c1 = mk_u(1);
     let c2 = mk_u(2);
@@ -1796,22 +3410,74 @@ fn compile_gqa_flash_decode_impl(
     let cf1 = g.id();
     let cf_neg_big = g.id();
     insts.extend([
-        Qwen3SpirvInst::OpConstant { result_type: id_f32, result_id: cf0, word: 0 },
-        Qwen3SpirvInst::OpConstant { result_type: id_f32, result_id: cf1, word: 1.0_f32.to_bits() },
-        Qwen3SpirvInst::OpConstant { result_type: id_f32, result_id: cf_neg_big, word: (-1.0e30_f32).to_bits() },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_f32,
+            result_id: cf0,
+            word: 0,
+        },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_f32,
+            result_id: cf1,
+            word: 1.0_f32.to_bits(),
+        },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_f32,
+            result_id: cf_neg_big,
+            word: (-1.0e30_f32).to_bits(),
+        },
     ]);
 
     insts.extend([
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_in_uvec3, result_id: var_wg_id, storage_class: SC_INPUT },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_in_uvec3, result_id: var_lid, storage_class: SC_INPUT },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_pc_st, result_id: var_pc, storage_class: SC_PUSH_CONSTANT },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_sb_vec_st, result_id: var_q, storage_class: SC_STORAGE_BUFFER },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_sb_vec_st, result_id: var_k, storage_class: SC_STORAGE_BUFFER },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_sb_vec_st, result_id: var_v, storage_class: SC_STORAGE_BUFFER },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_sb_vec_st, result_id: var_o, storage_class: SC_STORAGE_BUFFER },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_wg_f_arr, result_id: var_wg_m, storage_class: SC_WORKGROUP },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_wg_f_arr, result_id: var_wg_l, storage_class: SC_WORKGROUP },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_wg_v_arr, result_id: var_wg_o, storage_class: SC_WORKGROUP },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_in_uvec3,
+            result_id: var_wg_id,
+            storage_class: SC_INPUT,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_in_uvec3,
+            result_id: var_lid,
+            storage_class: SC_INPUT,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_pc_st,
+            result_id: var_pc,
+            storage_class: SC_PUSH_CONSTANT,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_vec_st,
+            result_id: var_q,
+            storage_class: SC_STORAGE_BUFFER,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_vec_st,
+            result_id: var_k,
+            storage_class: SC_STORAGE_BUFFER,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_vec_st,
+            result_id: var_v,
+            storage_class: SC_STORAGE_BUFFER,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_vec_st,
+            result_id: var_o,
+            storage_class: SC_STORAGE_BUFFER,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_wg_f_arr,
+            result_id: var_wg_m,
+            storage_class: SC_WORKGROUP,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_wg_f_arr,
+            result_id: var_wg_l,
+            storage_class: SC_WORKGROUP,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_wg_v_arr,
+            result_id: var_wg_o,
+            storage_class: SC_WORKGROUP,
+        },
     ]);
 
     let lbl_entry = g.id();
@@ -1849,36 +3515,158 @@ fn compile_gqa_flash_decode_impl(
     let qv = g.id();
 
     insts.extend([
-        Qwen3SpirvInst::OpFunction { result_type: id_void, result_id: id_main, control: 0, fn_type: id_fn },
+        Qwen3SpirvInst::OpFunction {
+            result_type: id_void,
+            result_id: id_main,
+            control: 0,
+            fn_type: id_fn,
+        },
         Qwen3SpirvInst::OpLabel(lbl_entry),
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_in_u32, result_id: p_head, base: var_wg_id, indexes: vec![c0] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: head, ptr: p_head },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_in_u32, result_id: p_lane, base: var_lid, indexes: vec![c0] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: lane, ptr: p_lane },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_in_u32, result_id: p_sg, base: var_lid, indexes: vec![c1] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: sg, ptr: p_sg },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_seq, base: var_pc, indexes: vec![c0] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: seq_len, ptr: p_seq },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_kvs, base: var_pc, indexes: vec![c1] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: kv_stride, ptr: p_kvs },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_gqa, base: var_pc, indexes: vec![c2] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: gqa_shift, ptr: p_gqa },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_sc, base: var_pc, indexes: vec![c3] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: scale_u, ptr: p_sc },
-        Qwen3SpirvInst::OpBitcast { result_type: id_f32, result_id: scale_f, val: scale_u },
-        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_RIGHT_LOGICAL, result_type: id_u32, result_id: kv_stride_vec, lhs: kv_stride, rhs: c_vshift },
-        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_RIGHT_LOGICAL, result_type: id_u32, result_id: kv_head, lhs: head, rhs: gqa_shift },
-        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_LEFT_LOGICAL, result_type: id_u32, result_id: q_h_off, lhs: head, rhs: c5 },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: q_idx, lhs: q_h_off, rhs: lane },
-        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_LEFT_LOGICAL, result_type: id_u32, result_id: kv_h_off, lhs: kv_head, rhs: c5 },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: kv_h_vec, lhs: kv_h_off, rhs: lane },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_sb_vec, result_id: ptr_q, base: var_q, indexes: vec![c0, q_idx] },
-        Qwen3SpirvInst::OpLoad { result_type: id_vec, result_id: qv, ptr: ptr_q },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_in_u32,
+            result_id: p_head,
+            base: var_wg_id,
+            indexes: vec![c0],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: head,
+            ptr: p_head,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_in_u32,
+            result_id: p_lane,
+            base: var_lid,
+            indexes: vec![c0],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: lane,
+            ptr: p_lane,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_in_u32,
+            result_id: p_sg,
+            base: var_lid,
+            indexes: vec![c1],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: sg,
+            ptr: p_sg,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_pc_u32,
+            result_id: p_seq,
+            base: var_pc,
+            indexes: vec![c0],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: seq_len,
+            ptr: p_seq,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_pc_u32,
+            result_id: p_kvs,
+            base: var_pc,
+            indexes: vec![c1],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: kv_stride,
+            ptr: p_kvs,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_pc_u32,
+            result_id: p_gqa,
+            base: var_pc,
+            indexes: vec![c2],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: gqa_shift,
+            ptr: p_gqa,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_pc_u32,
+            result_id: p_sc,
+            base: var_pc,
+            indexes: vec![c3],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: scale_u,
+            ptr: p_sc,
+        },
+        Qwen3SpirvInst::OpBitcast {
+            result_type: id_f32,
+            result_id: scale_f,
+            val: scale_u,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_RIGHT_LOGICAL,
+            result_type: id_u32,
+            result_id: kv_stride_vec,
+            lhs: kv_stride,
+            rhs: c_vshift,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_RIGHT_LOGICAL,
+            result_type: id_u32,
+            result_id: kv_head,
+            lhs: head,
+            rhs: gqa_shift,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_LEFT_LOGICAL,
+            result_type: id_u32,
+            result_id: q_h_off,
+            lhs: head,
+            rhs: c5,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: q_idx,
+            lhs: q_h_off,
+            rhs: lane,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_LEFT_LOGICAL,
+            result_type: id_u32,
+            result_id: kv_h_off,
+            lhs: kv_head,
+            rhs: c5,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: kv_h_vec,
+            lhs: kv_h_off,
+            rhs: lane,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_sb_vec,
+            result_id: ptr_q,
+            base: var_q,
+            indexes: vec![c0, q_idx],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_vec,
+            result_id: qv,
+            ptr: ptr_q,
+        },
     ]);
     let mut qc = Vec::with_capacity(vec_elems);
     for c in 0..vec_elems {
         let id = g.id();
-        insts.push(Qwen3SpirvInst::OpCompositeExtract { result_type: id_f32, result_id: id, composite: qv, index: c as u32 });
+        insts.push(Qwen3SpirvInst::OpCompositeExtract {
+            result_type: id_f32,
+            result_id: id,
+            composite: qv,
+            index: c as u32,
+        });
         qc.push(id);
     }
     insts.push(Qwen3SpirvInst::OpBranch(lbl_hdr));
@@ -1895,17 +3683,47 @@ fn compile_gqa_flash_decode_impl(
 
     insts.extend([
         Qwen3SpirvInst::OpLabel(lbl_hdr),
-        Qwen3SpirvInst::OpPhi { result_type: id_u32, result_id: phi_t, pairs: vec![(sg, lbl_entry), (t_next, lbl_cont)] },
-        Qwen3SpirvInst::OpPhi { result_type: id_f32, result_id: phi_m, pairs: vec![(cf_neg_big, lbl_entry), (m_next, lbl_cont)] },
-        Qwen3SpirvInst::OpPhi { result_type: id_f32, result_id: phi_l, pairs: vec![(cf0, lbl_entry), (l_next, lbl_cont)] },
+        Qwen3SpirvInst::OpPhi {
+            result_type: id_u32,
+            result_id: phi_t,
+            pairs: vec![(sg, lbl_entry), (t_next, lbl_cont)],
+        },
+        Qwen3SpirvInst::OpPhi {
+            result_type: id_f32,
+            result_id: phi_m,
+            pairs: vec![(cf_neg_big, lbl_entry), (m_next, lbl_cont)],
+        },
+        Qwen3SpirvInst::OpPhi {
+            result_type: id_f32,
+            result_id: phi_l,
+            pairs: vec![(cf0, lbl_entry), (l_next, lbl_cont)],
+        },
     ]);
     for c in 0..vec_elems {
-        insts.push(Qwen3SpirvInst::OpPhi { result_type: id_f32, result_id: phi_o[c], pairs: vec![(cf0, lbl_entry), (o_next[c], lbl_cont)] });
+        insts.push(Qwen3SpirvInst::OpPhi {
+            result_type: id_f32,
+            result_id: phi_o[c],
+            pairs: vec![(cf0, lbl_entry), (o_next[c], lbl_cont)],
+        });
     }
     insts.extend([
-        Qwen3SpirvInst::OpBinary { opcode: OP_ULESS_THAN, result_type: id_bool, result_id: cmp_t, lhs: phi_t, rhs: seq_len },
-        Qwen3SpirvInst::OpLoopMerge { merge: lbl_merge, cont: lbl_cont, control: 0 },
-        Qwen3SpirvInst::OpBranchConditional { cond: cmp_t, t: lbl_body, f: lbl_merge },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_ULESS_THAN,
+            result_type: id_bool,
+            result_id: cmp_t,
+            lhs: phi_t,
+            rhs: seq_len,
+        },
+        Qwen3SpirvInst::OpLoopMerge {
+            merge: lbl_merge,
+            cont: lbl_cont,
+            control: 0,
+        },
+        Qwen3SpirvInst::OpBranchConditional {
+            cond: cmp_t,
+            t: lbl_body,
+            f: lbl_merge,
+        },
         Qwen3SpirvInst::OpLabel(lbl_body),
     ]);
 
@@ -1914,18 +3732,50 @@ fn compile_gqa_flash_decode_impl(
     let ptr_k = g.id();
     let kv = g.id();
     insts.extend([
-        Qwen3SpirvInst::OpBinary { opcode: OP_IMUL, result_type: id_u32, result_id: t_off, lhs: phi_t, rhs: kv_stride_vec },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: kv_idx, lhs: t_off, rhs: kv_h_vec },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_sb_vec, result_id: ptr_k, base: var_k, indexes: vec![c0, kv_idx] },
-        Qwen3SpirvInst::OpLoad { result_type: id_vec, result_id: kv, ptr: ptr_k },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IMUL,
+            result_type: id_u32,
+            result_id: t_off,
+            lhs: phi_t,
+            rhs: kv_stride_vec,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: kv_idx,
+            lhs: t_off,
+            rhs: kv_h_vec,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_sb_vec,
+            result_id: ptr_k,
+            base: var_k,
+            indexes: vec![c0, kv_idx],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_vec,
+            result_id: kv,
+            ptr: ptr_k,
+        },
     ]);
     let mut partial = cf0;
     for (c, &q_elem) in qc.iter().enumerate() {
         let kc = g.id();
         let nxt = g.id();
         insts.extend([
-            Qwen3SpirvInst::OpCompositeExtract { result_type: id_f32, result_id: kc, composite: kv, index: c as u32 },
-            Qwen3SpirvInst::OpExtInst { result_type: id_f32, result_id: nxt, ext_set: id_glsl, inst: GLSL_FMA, operands: vec![q_elem, kc, partial] },
+            Qwen3SpirvInst::OpCompositeExtract {
+                result_type: id_f32,
+                result_id: kc,
+                composite: kv,
+                index: c as u32,
+            },
+            Qwen3SpirvInst::OpExtInst {
+                result_type: id_f32,
+                result_id: nxt,
+                ext_set: id_glsl,
+                inst: GLSL_FMA,
+                operands: vec![q_elem, kc, partial],
+            },
         ]);
         partial = nxt;
     }
@@ -1939,30 +3789,110 @@ fn compile_gqa_flash_decode_impl(
     let ptr_v = g.id();
     let vv = g.id();
     insts.extend([
-        Qwen3SpirvInst::OpGroupNonUniformFAdd { result_type: id_f32, result_id: dot_raw, exec_scope: c3, group_op: 0, val: partial },
-        Qwen3SpirvInst::OpBinary { opcode: OP_FMUL, result_type: id_f32, result_id: score, lhs: dot_raw, rhs: scale_f },
-        Qwen3SpirvInst::OpExtInst { result_type: id_f32, result_id: m_next, ext_set: id_glsl, inst: GLSL_FMAX, operands: vec![phi_m, score] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_FSUB, result_type: id_f32, result_id: dm, lhs: phi_m, rhs: m_next },
-        Qwen3SpirvInst::OpExtInst { result_type: id_f32, result_id: alpha, ext_set: id_glsl, inst: GLSL_EXP, operands: vec![dm] },
-        Qwen3SpirvInst::OpBinary { opcode: OP_FSUB, result_type: id_f32, result_id: ds, lhs: score, rhs: m_next },
-        Qwen3SpirvInst::OpExtInst { result_type: id_f32, result_id: p_val, ext_set: id_glsl, inst: GLSL_EXP, operands: vec![ds] },
-        Qwen3SpirvInst::OpExtInst { result_type: id_f32, result_id: l_next, ext_set: id_glsl, inst: GLSL_FMA, operands: vec![phi_l, alpha, p_val] },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_sb_vec, result_id: ptr_v, base: var_v, indexes: vec![c0, kv_idx] },
-        Qwen3SpirvInst::OpLoad { result_type: id_vec, result_id: vv, ptr: ptr_v },
+        Qwen3SpirvInst::OpGroupNonUniformFAdd {
+            result_type: id_f32,
+            result_id: dot_raw,
+            exec_scope: c3,
+            group_op: 0,
+            val: partial,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_FMUL,
+            result_type: id_f32,
+            result_id: score,
+            lhs: dot_raw,
+            rhs: scale_f,
+        },
+        Qwen3SpirvInst::OpExtInst {
+            result_type: id_f32,
+            result_id: m_next,
+            ext_set: id_glsl,
+            inst: GLSL_FMAX,
+            operands: vec![phi_m, score],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_FSUB,
+            result_type: id_f32,
+            result_id: dm,
+            lhs: phi_m,
+            rhs: m_next,
+        },
+        Qwen3SpirvInst::OpExtInst {
+            result_type: id_f32,
+            result_id: alpha,
+            ext_set: id_glsl,
+            inst: GLSL_EXP,
+            operands: vec![dm],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_FSUB,
+            result_type: id_f32,
+            result_id: ds,
+            lhs: score,
+            rhs: m_next,
+        },
+        Qwen3SpirvInst::OpExtInst {
+            result_type: id_f32,
+            result_id: p_val,
+            ext_set: id_glsl,
+            inst: GLSL_EXP,
+            operands: vec![ds],
+        },
+        Qwen3SpirvInst::OpExtInst {
+            result_type: id_f32,
+            result_id: l_next,
+            ext_set: id_glsl,
+            inst: GLSL_FMA,
+            operands: vec![phi_l, alpha, p_val],
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_sb_vec,
+            result_id: ptr_v,
+            base: var_v,
+            indexes: vec![c0, kv_idx],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_vec,
+            result_id: vv,
+            ptr: ptr_v,
+        },
     ]);
     for c in 0..vec_elems {
         let vc = g.id();
         let oa = g.id();
         insts.extend([
-            Qwen3SpirvInst::OpCompositeExtract { result_type: id_f32, result_id: vc, composite: vv, index: c as u32 },
-            Qwen3SpirvInst::OpBinary { opcode: OP_FMUL, result_type: id_f32, result_id: oa, lhs: phi_o[c], rhs: alpha },
-            Qwen3SpirvInst::OpExtInst { result_type: id_f32, result_id: o_next[c], ext_set: id_glsl, inst: GLSL_FMA, operands: vec![p_val, vc, oa] },
+            Qwen3SpirvInst::OpCompositeExtract {
+                result_type: id_f32,
+                result_id: vc,
+                composite: vv,
+                index: c as u32,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_FMUL,
+                result_type: id_f32,
+                result_id: oa,
+                lhs: phi_o[c],
+                rhs: alpha,
+            },
+            Qwen3SpirvInst::OpExtInst {
+                result_type: id_f32,
+                result_id: o_next[c],
+                ext_set: id_glsl,
+                inst: GLSL_FMA,
+                operands: vec![p_val, vc, oa],
+            },
         ]);
     }
     insts.extend([
         Qwen3SpirvInst::OpBranch(lbl_cont),
         Qwen3SpirvInst::OpLabel(lbl_cont),
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: t_next, lhs: phi_t, rhs: c_splits },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: t_next,
+            lhs: phi_t,
+            rhs: c_splits,
+        },
         Qwen3SpirvInst::OpBranch(lbl_hdr),
     ]);
 
@@ -1975,29 +3905,99 @@ fn compile_gqa_flash_decode_impl(
     let ptr_wgl = g.id();
     insts.extend([
         Qwen3SpirvInst::OpLabel(lbl_merge),
-        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_LEFT_LOGICAL, result_type: id_u32, result_id: sg_sh5, lhs: sg, rhs: c5 },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: wg_o_idx, lhs: sg_sh5, rhs: lane },
-        Qwen3SpirvInst::OpCompositeConstruct { result_type: id_vec, result_id: ov_pack, constituents: phi_o },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_wg_v, result_id: ptr_wgo, base: var_wg_o, indexes: vec![wg_o_idx] },
-        Qwen3SpirvInst::OpStore { ptr: ptr_wgo, obj: ov_pack },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IEQUAL, result_type: id_bool, result_id: is_l0, lhs: lane, rhs: c0 },
-        Qwen3SpirvInst::OpSelectionMerge { merge: lbl_after_l0, control: 0 },
-        Qwen3SpirvInst::OpBranchConditional { cond: is_l0, t: lbl_l0, f: lbl_after_l0 },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_LEFT_LOGICAL,
+            result_type: id_u32,
+            result_id: sg_sh5,
+            lhs: sg,
+            rhs: c5,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: id_u32,
+            result_id: wg_o_idx,
+            lhs: sg_sh5,
+            rhs: lane,
+        },
+        Qwen3SpirvInst::OpCompositeConstruct {
+            result_type: id_vec,
+            result_id: ov_pack,
+            constituents: phi_o,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_wg_v,
+            result_id: ptr_wgo,
+            base: var_wg_o,
+            indexes: vec![wg_o_idx],
+        },
+        Qwen3SpirvInst::OpStore {
+            ptr: ptr_wgo,
+            obj: ov_pack,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IEQUAL,
+            result_type: id_bool,
+            result_id: is_l0,
+            lhs: lane,
+            rhs: c0,
+        },
+        Qwen3SpirvInst::OpSelectionMerge {
+            merge: lbl_after_l0,
+            control: 0,
+        },
+        Qwen3SpirvInst::OpBranchConditional {
+            cond: is_l0,
+            t: lbl_l0,
+            f: lbl_after_l0,
+        },
         Qwen3SpirvInst::OpLabel(lbl_l0),
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_wg_f, result_id: ptr_wgm, base: var_wg_m, indexes: vec![sg] },
-        Qwen3SpirvInst::OpStore { ptr: ptr_wgm, obj: phi_m },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_wg_f, result_id: ptr_wgl, base: var_wg_l, indexes: vec![sg] },
-        Qwen3SpirvInst::OpStore { ptr: ptr_wgl, obj: phi_l },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_wg_f,
+            result_id: ptr_wgm,
+            base: var_wg_m,
+            indexes: vec![sg],
+        },
+        Qwen3SpirvInst::OpStore {
+            ptr: ptr_wgm,
+            obj: phi_m,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_wg_f,
+            result_id: ptr_wgl,
+            base: var_wg_l,
+            indexes: vec![sg],
+        },
+        Qwen3SpirvInst::OpStore {
+            ptr: ptr_wgl,
+            obj: phi_l,
+        },
         Qwen3SpirvInst::OpBranch(lbl_after_l0),
         Qwen3SpirvInst::OpLabel(lbl_after_l0),
-        Qwen3SpirvInst::OpControlBarrier { exec_scope: c2, mem_scope: c2, semantics: c_bar },
+        Qwen3SpirvInst::OpControlBarrier {
+            exec_scope: c2,
+            mem_scope: c2,
+            semantics: c_bar,
+        },
     ]);
 
     let is_sg0 = g.id();
     insts.extend([
-        Qwen3SpirvInst::OpBinary { opcode: OP_IEQUAL, result_type: id_bool, result_id: is_sg0, lhs: sg, rhs: c0 },
-        Qwen3SpirvInst::OpSelectionMerge { merge: lbl_done, control: 0 },
-        Qwen3SpirvInst::OpBranchConditional { cond: is_sg0, t: lbl_sg0, f: lbl_done },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IEQUAL,
+            result_type: id_bool,
+            result_id: is_sg0,
+            lhs: sg,
+            rhs: c0,
+        },
+        Qwen3SpirvInst::OpSelectionMerge {
+            merge: lbl_done,
+            control: 0,
+        },
+        Qwen3SpirvInst::OpBranchConditional {
+            cond: is_sg0,
+            t: lbl_sg0,
+            f: lbl_done,
+        },
         Qwen3SpirvInst::OpLabel(lbl_sg0),
     ]);
 
@@ -2011,11 +4011,35 @@ fn compile_gqa_flash_decode_impl(
         let vl = g.id();
         let nm = g.id();
         insts.extend([
-            Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_wg_f, result_id: pm, base: var_wg_m, indexes: vec![cslot] },
-            Qwen3SpirvInst::OpLoad { result_type: id_f32, result_id: vm, ptr: pm },
-            Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_wg_f, result_id: pl, base: var_wg_l, indexes: vec![cslot] },
-            Qwen3SpirvInst::OpLoad { result_type: id_f32, result_id: vl, ptr: pl },
-            Qwen3SpirvInst::OpExtInst { result_type: id_f32, result_id: nm, ext_set: id_glsl, inst: GLSL_FMAX, operands: vec![m_max, vm] },
+            Qwen3SpirvInst::OpAccessChain {
+                result_type: id_ptr_wg_f,
+                result_id: pm,
+                base: var_wg_m,
+                indexes: vec![cslot],
+            },
+            Qwen3SpirvInst::OpLoad {
+                result_type: id_f32,
+                result_id: vm,
+                ptr: pm,
+            },
+            Qwen3SpirvInst::OpAccessChain {
+                result_type: id_ptr_wg_f,
+                result_id: pl,
+                base: var_wg_l,
+                indexes: vec![cslot],
+            },
+            Qwen3SpirvInst::OpLoad {
+                result_type: id_f32,
+                result_id: vl,
+                ptr: pl,
+            },
+            Qwen3SpirvInst::OpExtInst {
+                result_type: id_f32,
+                result_id: nm,
+                ext_set: id_glsl,
+                inst: GLSL_FMAX,
+                operands: vec![m_max, vm],
+            },
         ]);
         m_vals.push(vm);
         l_vals.push(vl);
@@ -2032,44 +4056,112 @@ fn compile_gqa_flash_decode_impl(
             lane
         } else {
             let id = g.id();
-            insts.push(Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: id, lhs: c_sg_offs[s], rhs: lane });
+            insts.push(Qwen3SpirvInst::OpBinary {
+                opcode: OP_IADD,
+                result_type: id_u32,
+                result_id: id,
+                lhs: c_sg_offs[s],
+                rhs: lane,
+            });
             id
         };
         let po = g.id();
         let vo = g.id();
         insts.extend([
-            Qwen3SpirvInst::OpBinary { opcode: OP_FSUB, result_type: id_f32, result_id: diff, lhs: m_vals[s], rhs: m_max },
-            Qwen3SpirvInst::OpExtInst { result_type: id_f32, result_id: w, ext_set: id_glsl, inst: GLSL_EXP, operands: vec![diff] },
-            Qwen3SpirvInst::OpExtInst { result_type: id_f32, result_id: lt_n, ext_set: id_glsl, inst: GLSL_FMA, operands: vec![l_vals[s], w, l_tot] },
-            Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_wg_v, result_id: po, base: var_wg_o, indexes: vec![o_idx] },
-            Qwen3SpirvInst::OpLoad { result_type: id_vec, result_id: vo, ptr: po },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_FSUB,
+                result_type: id_f32,
+                result_id: diff,
+                lhs: m_vals[s],
+                rhs: m_max,
+            },
+            Qwen3SpirvInst::OpExtInst {
+                result_type: id_f32,
+                result_id: w,
+                ext_set: id_glsl,
+                inst: GLSL_EXP,
+                operands: vec![diff],
+            },
+            Qwen3SpirvInst::OpExtInst {
+                result_type: id_f32,
+                result_id: lt_n,
+                ext_set: id_glsl,
+                inst: GLSL_FMA,
+                operands: vec![l_vals[s], w, l_tot],
+            },
+            Qwen3SpirvInst::OpAccessChain {
+                result_type: id_ptr_wg_v,
+                result_id: po,
+                base: var_wg_o,
+                indexes: vec![o_idx],
+            },
+            Qwen3SpirvInst::OpLoad {
+                result_type: id_vec,
+                result_id: vo,
+                ptr: po,
+            },
         ]);
         l_tot = lt_n;
         for (c, o_slot) in o_tot.iter_mut().enumerate() {
             let oc = g.id();
             let on = g.id();
             insts.extend([
-                Qwen3SpirvInst::OpCompositeExtract { result_type: id_f32, result_id: oc, composite: vo, index: c as u32 },
-                Qwen3SpirvInst::OpExtInst { result_type: id_f32, result_id: on, ext_set: id_glsl, inst: GLSL_FMA, operands: vec![oc, w, *o_slot] },
+                Qwen3SpirvInst::OpCompositeExtract {
+                    result_type: id_f32,
+                    result_id: oc,
+                    composite: vo,
+                    index: c as u32,
+                },
+                Qwen3SpirvInst::OpExtInst {
+                    result_type: id_f32,
+                    result_id: on,
+                    ext_set: id_glsl,
+                    inst: GLSL_FMA,
+                    operands: vec![oc, w, *o_slot],
+                },
             ]);
             *o_slot = on;
         }
     }
 
     let inv_l = g.id();
-    insts.push(Qwen3SpirvInst::OpBinary { opcode: OP_FDIV, result_type: id_f32, result_id: inv_l, lhs: cf1, rhs: l_tot });
+    insts.push(Qwen3SpirvInst::OpBinary {
+        opcode: OP_FDIV,
+        result_type: id_f32,
+        result_id: inv_l,
+        lhs: cf1,
+        rhs: l_tot,
+    });
     let mut final_comps = Vec::with_capacity(vec_elems);
     for &ot in &o_tot {
         let scaled = g.id();
-        insts.push(Qwen3SpirvInst::OpBinary { opcode: OP_FMUL, result_type: id_f32, result_id: scaled, lhs: ot, rhs: inv_l });
+        insts.push(Qwen3SpirvInst::OpBinary {
+            opcode: OP_FMUL,
+            result_type: id_f32,
+            result_id: scaled,
+            lhs: ot,
+            rhs: inv_l,
+        });
         final_comps.push(scaled);
     }
     let out_v = g.id();
     let ptr_out = g.id();
     insts.extend([
-        Qwen3SpirvInst::OpCompositeConstruct { result_type: id_vec, result_id: out_v, constituents: final_comps },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_sb_vec, result_id: ptr_out, base: var_o, indexes: vec![c0, q_idx] },
-        Qwen3SpirvInst::OpStore { ptr: ptr_out, obj: out_v },
+        Qwen3SpirvInst::OpCompositeConstruct {
+            result_type: id_vec,
+            result_id: out_v,
+            constituents: final_comps,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_sb_vec,
+            result_id: ptr_out,
+            base: var_o,
+            indexes: vec![c0, q_idx],
+        },
+        Qwen3SpirvInst::OpStore {
+            ptr: ptr_out,
+            obj: out_v,
+        },
         Qwen3SpirvInst::OpBranch(lbl_done),
         Qwen3SpirvInst::OpLabel(lbl_done),
         Qwen3SpirvInst::OpReturn,
@@ -2140,67 +4232,225 @@ fn compile_rmsnorm_reg_vec4_impl(
         Qwen3SpirvInst::OpCapability(CAP_GROUP_NON_UNIFORM_ARITHMETIC),
         Qwen3SpirvInst::OpCapability(CAP_VULKAN_MEMORY_MODEL),
         Qwen3SpirvInst::OpExtension("SPV_KHR_vulkan_memory_model".into()),
-        Qwen3SpirvInst::OpExtInstImport { result_id: id_glsl, name: "GLSL.std.450".into() },
-        Qwen3SpirvInst::OpMemoryModel { addressing: ADDR_LOGICAL, memory: MEM_VULKAN },
+        Qwen3SpirvInst::OpExtInstImport {
+            result_id: id_glsl,
+            name: "GLSL.std.450".into(),
+        },
+        Qwen3SpirvInst::OpMemoryModel {
+            addressing: ADDR_LOGICAL,
+            memory: MEM_VULKAN,
+        },
         Qwen3SpirvInst::OpEntryPoint {
             exec_model: EXEC_GLCOMPUTE,
             entry_id: id_main,
             name: entry_name.into(),
             interface_ids: vec![var_lid, var_pc, var_x, var_w, var_y, var_wg],
         },
-        Qwen3SpirvInst::OpExecutionMode { entry_id: id_main, mode: MODE_LOCAL_SIZE, literals: vec![128, 1, 1] },
-        Qwen3SpirvInst::OpDecorate { target: var_lid, decoration: DEC_BUILTIN, literals: vec![BUILTIN_LOCAL_INVOCATION_ID] },
-        Qwen3SpirvInst::OpDecorate { target: id_ra_vec4, decoration: DEC_ARRAY_STRIDE, literals: vec![16] },
-        Qwen3SpirvInst::OpDecorate { target: id_ra_uvec2, decoration: DEC_ARRAY_STRIDE, literals: vec![8] },
-        Qwen3SpirvInst::OpDecorate { target: id_sb_vec4, decoration: DEC_BLOCK, literals: vec![] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_sb_vec4, member: 0, decoration: DEC_OFFSET, literals: vec![0] },
-        Qwen3SpirvInst::OpDecorate { target: id_sb_uvec2, decoration: DEC_BLOCK, literals: vec![] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_sb_uvec2, member: 0, decoration: DEC_OFFSET, literals: vec![0] },
-        Qwen3SpirvInst::OpDecorate { target: id_pc_st, decoration: DEC_BLOCK, literals: vec![] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_pc_st, member: 0, decoration: DEC_OFFSET, literals: vec![0] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_pc_st, member: 1, decoration: DEC_OFFSET, literals: vec![4] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_pc_st, member: 2, decoration: DEC_OFFSET, literals: vec![8] },
-        Qwen3SpirvInst::OpMemberDecorate { struct_type: id_pc_st, member: 3, decoration: DEC_OFFSET, literals: vec![12] },
+        Qwen3SpirvInst::OpExecutionMode {
+            entry_id: id_main,
+            mode: MODE_LOCAL_SIZE,
+            literals: vec![128, 1, 1],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: var_lid,
+            decoration: DEC_BUILTIN,
+            literals: vec![BUILTIN_LOCAL_INVOCATION_ID],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_ra_vec4,
+            decoration: DEC_ARRAY_STRIDE,
+            literals: vec![16],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_ra_uvec2,
+            decoration: DEC_ARRAY_STRIDE,
+            literals: vec![8],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_sb_vec4,
+            decoration: DEC_BLOCK,
+            literals: vec![],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_sb_vec4,
+            member: 0,
+            decoration: DEC_OFFSET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_sb_uvec2,
+            decoration: DEC_BLOCK,
+            literals: vec![],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_sb_uvec2,
+            member: 0,
+            decoration: DEC_OFFSET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_pc_st,
+            decoration: DEC_BLOCK,
+            literals: vec![],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_pc_st,
+            member: 0,
+            decoration: DEC_OFFSET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_pc_st,
+            member: 1,
+            decoration: DEC_OFFSET,
+            literals: vec![4],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_pc_st,
+            member: 2,
+            decoration: DEC_OFFSET,
+            literals: vec![8],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_pc_st,
+            member: 3,
+            decoration: DEC_OFFSET,
+            literals: vec![12],
+        },
     ]);
     for (bind, var) in [var_x, var_w, var_y].into_iter().enumerate() {
-        insts.push(Qwen3SpirvInst::OpDecorate { target: var, decoration: DEC_DESC_SET, literals: vec![0] });
-        insts.push(Qwen3SpirvInst::OpDecorate { target: var, decoration: DEC_BINDING, literals: vec![bind as u32] });
+        insts.push(Qwen3SpirvInst::OpDecorate {
+            target: var,
+            decoration: DEC_DESC_SET,
+            literals: vec![0],
+        });
+        insts.push(Qwen3SpirvInst::OpDecorate {
+            target: var,
+            decoration: DEC_BINDING,
+            literals: vec![bind as u32],
+        });
     }
 
     insts.extend([
         Qwen3SpirvInst::OpTypeVoid(id_void),
         Qwen3SpirvInst::OpTypeBool(id_bool),
-        Qwen3SpirvInst::OpTypeInt { result_id: id_u32, width: 32, signedness: 0 },
-        Qwen3SpirvInst::OpTypeFloat { result_id: id_f32, width: 32 },
-        Qwen3SpirvInst::OpTypeVector { result_id: id_vec2, component: id_f32, count: 2 },
-        Qwen3SpirvInst::OpTypeVector { result_id: id_uvec2, component: id_u32, count: 2 },
-        Qwen3SpirvInst::OpTypeVector { result_id: id_uvec3, component: id_u32, count: 3 },
-        Qwen3SpirvInst::OpTypeVector { result_id: id_vec4, component: id_f32, count: 4 },
-        Qwen3SpirvInst::OpTypeFunction { result_id: id_fn, ret: id_void, params: vec![] },
-        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c4, word: 4 },
-        Qwen3SpirvInst::OpTypeArray { result_id: id_arr_f4, element: id_f32, length_id: c4 },
-        Qwen3SpirvInst::OpTypeRuntimeArray { result_id: id_ra_vec4, element: id_vec4 },
-        Qwen3SpirvInst::OpTypeRuntimeArray { result_id: id_ra_uvec2, element: id_uvec2 },
-        Qwen3SpirvInst::OpTypeStruct { result_id: id_sb_vec4, members: vec![id_ra_vec4] },
-        Qwen3SpirvInst::OpTypeStruct { result_id: id_sb_uvec2, members: vec![id_ra_uvec2] },
-        Qwen3SpirvInst::OpTypeStruct { result_id: id_pc_st, members: vec![id_u32, id_u32, id_u32, id_u32] },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_in_uvec3, storage_class: SC_INPUT, pointee: id_uvec3 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_in_u32, storage_class: SC_INPUT, pointee: id_u32 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_pc_st, storage_class: SC_PUSH_CONSTANT, pointee: id_pc_st },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_pc_u32, storage_class: SC_PUSH_CONSTANT, pointee: id_u32 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_sb_vec4_st, storage_class: SC_STORAGE_BUFFER, pointee: id_sb_vec4 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_sb_vec4, storage_class: SC_STORAGE_BUFFER, pointee: id_vec4 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_sb_uvec2_st, storage_class: SC_STORAGE_BUFFER, pointee: id_sb_uvec2 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_sb_uvec2, storage_class: SC_STORAGE_BUFFER, pointee: id_uvec2 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_wg_arr, storage_class: SC_WORKGROUP, pointee: id_arr_f4 },
-        Qwen3SpirvInst::OpTypePointer { result_id: id_ptr_wg_f, storage_class: SC_WORKGROUP, pointee: id_f32 },
+        Qwen3SpirvInst::OpTypeInt {
+            result_id: id_u32,
+            width: 32,
+            signedness: 0,
+        },
+        Qwen3SpirvInst::OpTypeFloat {
+            result_id: id_f32,
+            width: 32,
+        },
+        Qwen3SpirvInst::OpTypeVector {
+            result_id: id_vec2,
+            component: id_f32,
+            count: 2,
+        },
+        Qwen3SpirvInst::OpTypeVector {
+            result_id: id_uvec2,
+            component: id_u32,
+            count: 2,
+        },
+        Qwen3SpirvInst::OpTypeVector {
+            result_id: id_uvec3,
+            component: id_u32,
+            count: 3,
+        },
+        Qwen3SpirvInst::OpTypeVector {
+            result_id: id_vec4,
+            component: id_f32,
+            count: 4,
+        },
+        Qwen3SpirvInst::OpTypeFunction {
+            result_id: id_fn,
+            ret: id_void,
+            params: vec![],
+        },
+        Qwen3SpirvInst::OpConstant {
+            result_type: id_u32,
+            result_id: c4,
+            word: 4,
+        },
+        Qwen3SpirvInst::OpTypeArray {
+            result_id: id_arr_f4,
+            element: id_f32,
+            length_id: c4,
+        },
+        Qwen3SpirvInst::OpTypeRuntimeArray {
+            result_id: id_ra_vec4,
+            element: id_vec4,
+        },
+        Qwen3SpirvInst::OpTypeRuntimeArray {
+            result_id: id_ra_uvec2,
+            element: id_uvec2,
+        },
+        Qwen3SpirvInst::OpTypeStruct {
+            result_id: id_sb_vec4,
+            members: vec![id_ra_vec4],
+        },
+        Qwen3SpirvInst::OpTypeStruct {
+            result_id: id_sb_uvec2,
+            members: vec![id_ra_uvec2],
+        },
+        Qwen3SpirvInst::OpTypeStruct {
+            result_id: id_pc_st,
+            members: vec![id_u32, id_u32, id_u32, id_u32],
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_in_uvec3,
+            storage_class: SC_INPUT,
+            pointee: id_uvec3,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_in_u32,
+            storage_class: SC_INPUT,
+            pointee: id_u32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_pc_st,
+            storage_class: SC_PUSH_CONSTANT,
+            pointee: id_pc_st,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_pc_u32,
+            storage_class: SC_PUSH_CONSTANT,
+            pointee: id_u32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_vec4_st,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_sb_vec4,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_vec4,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_vec4,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_uvec2_st,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_sb_uvec2,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_uvec2,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_uvec2,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_wg_arr,
+            storage_class: SC_WORKGROUP,
+            pointee: id_arr_f4,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_wg_f,
+            storage_class: SC_WORKGROUP,
+            pointee: id_f32,
+        },
     ]);
 
-    let mut mk_u = |w: u32| -> u32 {
-        let id = g.id();
-        insts.push(Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: id, word: w });
-        id
-    };
+    let mut mk_u = |w: u32| emit_spirv_u32_const(&mut g, &mut insts, id_u32, w);
     let c0 = mk_u(0);
     let c1 = mk_u(1);
     let c2 = mk_u(2);
@@ -2208,20 +4458,50 @@ fn compile_rmsnorm_reg_vec4_impl(
     let c5 = mk_u(5);
     let c16 = mk_u(16);
     let c31 = mk_u(31);
-    let c_strides: Vec<u32> = (0..vecs_per_thread).map(|k| mk_u((k as u32) * 128)).collect();
+    let c_strides: Vec<u32> = (0..vecs_per_thread)
+        .map(|k| mk_u((k as u32) * 128))
+        .collect();
     let c_slots4 = [c0, c1, c2, c3];
     let c_bar = mk_u(BARRIER_WG_ACQREL);
     let c_hi_mask = mk_u(0xFFFF_0000);
     let cf0 = g.id();
-    insts.push(Qwen3SpirvInst::OpConstant { result_type: id_f32, result_id: cf0, word: 0 });
+    insts.push(Qwen3SpirvInst::OpConstant {
+        result_type: id_f32,
+        result_id: cf0,
+        word: 0,
+    });
 
     insts.extend([
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_in_uvec3, result_id: var_lid, storage_class: SC_INPUT },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_pc_st, result_id: var_pc, storage_class: SC_PUSH_CONSTANT },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_sb_vec4_st, result_id: var_x, storage_class: SC_STORAGE_BUFFER },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_sb_uvec2_st, result_id: var_w, storage_class: SC_STORAGE_BUFFER },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_sb_vec4_st, result_id: var_y, storage_class: SC_STORAGE_BUFFER },
-        Qwen3SpirvInst::OpVariable { result_type: id_ptr_wg_arr, result_id: var_wg, storage_class: SC_WORKGROUP },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_in_uvec3,
+            result_id: var_lid,
+            storage_class: SC_INPUT,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_pc_st,
+            result_id: var_pc,
+            storage_class: SC_PUSH_CONSTANT,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_vec4_st,
+            result_id: var_x,
+            storage_class: SC_STORAGE_BUFFER,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_uvec2_st,
+            result_id: var_w,
+            storage_class: SC_STORAGE_BUFFER,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_vec4_st,
+            result_id: var_y,
+            storage_class: SC_STORAGE_BUFFER,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_wg_arr,
+            result_id: var_wg,
+            storage_class: SC_WORKGROUP,
+        },
     ]);
 
     let lbl_entry = g.id();
@@ -2239,17 +4519,65 @@ fn compile_rmsnorm_reg_vec4_impl(
     let sg_id = g.id();
 
     insts.extend([
-        Qwen3SpirvInst::OpFunction { result_type: id_void, result_id: id_main, control: 0, fn_type: id_fn },
+        Qwen3SpirvInst::OpFunction {
+            result_type: id_void,
+            result_id: id_main,
+            control: 0,
+            fn_type: id_fn,
+        },
         Qwen3SpirvInst::OpLabel(lbl_entry),
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_in_u32, result_id: p_tid, base: var_lid, indexes: vec![c0] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: tid, ptr: p_tid },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_n, base: var_pc, indexes: vec![c0] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: n_val, ptr: p_n },
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_eps, base: var_pc, indexes: vec![c1] },
-        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: eps_u, ptr: p_eps },
-        Qwen3SpirvInst::OpBitcast { result_type: id_f32, result_id: eps_f, val: eps_u },
-        Qwen3SpirvInst::OpBinary { opcode: OP_BITWISE_AND, result_type: id_u32, result_id: lane, lhs: tid, rhs: c31 },
-        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_RIGHT_LOGICAL, result_type: id_u32, result_id: sg_id, lhs: tid, rhs: c5 },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_in_u32,
+            result_id: p_tid,
+            base: var_lid,
+            indexes: vec![c0],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: tid,
+            ptr: p_tid,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_pc_u32,
+            result_id: p_n,
+            base: var_pc,
+            indexes: vec![c0],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: n_val,
+            ptr: p_n,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_pc_u32,
+            result_id: p_eps,
+            base: var_pc,
+            indexes: vec![c1],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: id_u32,
+            result_id: eps_u,
+            ptr: p_eps,
+        },
+        Qwen3SpirvInst::OpBitcast {
+            result_type: id_f32,
+            result_id: eps_f,
+            val: eps_u,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_BITWISE_AND,
+            result_type: id_u32,
+            result_id: lane,
+            lhs: tid,
+            rhs: c31,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_RIGHT_LOGICAL,
+            result_type: id_u32,
+            result_id: sg_id,
+            lhs: tid,
+            rhs: c5,
+        },
     ]);
 
     let mut idxs = Vec::with_capacity(vecs_per_thread);
@@ -2259,15 +4587,22 @@ fn compile_rmsnorm_reg_vec4_impl(
         let idx = if k == 0 {
             tid
         } else {
-            let id = g.id();
-            insts.push(Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: id, lhs: tid, rhs: stride_c });
-            id
+            emit_spirv_binary(&mut g, &mut insts, OP_IADD, id_u32, tid, stride_c)
         };
         let ptr_x = g.id();
         let xv = g.id();
         insts.extend([
-            Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_sb_vec4, result_id: ptr_x, base: var_x, indexes: vec![c0, idx] },
-            Qwen3SpirvInst::OpLoad { result_type: id_vec4, result_id: xv, ptr: ptr_x },
+            Qwen3SpirvInst::OpAccessChain {
+                result_type: id_ptr_sb_vec4,
+                result_id: ptr_x,
+                base: var_x,
+                indexes: vec![c0, idx],
+            },
+            Qwen3SpirvInst::OpLoad {
+                result_type: id_vec4,
+                result_id: xv,
+                ptr: ptr_x,
+            },
         ]);
         idxs.push(idx);
         let mut regs = [0u32; 4];
@@ -2275,8 +4610,19 @@ fn compile_rmsnorm_reg_vec4_impl(
             let xc = g.id();
             let ss_n = g.id();
             insts.extend([
-                Qwen3SpirvInst::OpCompositeExtract { result_type: id_f32, result_id: xc, composite: xv, index: c as u32 },
-                Qwen3SpirvInst::OpExtInst { result_type: id_f32, result_id: ss_n, ext_set: id_glsl, inst: GLSL_FMA, operands: vec![xc, xc, ss] },
+                Qwen3SpirvInst::OpCompositeExtract {
+                    result_type: id_f32,
+                    result_id: xc,
+                    composite: xv,
+                    index: c as u32,
+                },
+                Qwen3SpirvInst::OpExtInst {
+                    result_type: id_f32,
+                    result_id: ss_n,
+                    ext_set: id_glsl,
+                    inst: GLSL_FMA,
+                    operands: vec![xc, xc, ss],
+                },
             ]);
             *slot = xc;
             ss = ss_n;
@@ -2288,16 +4634,47 @@ fn compile_rmsnorm_reg_vec4_impl(
     let is_l0 = g.id();
     let p_wg_s = g.id();
     insts.extend([
-        Qwen3SpirvInst::OpGroupNonUniformFAdd { result_type: id_f32, result_id: sg_sum, exec_scope: c3, group_op: 0, val: ss },
-        Qwen3SpirvInst::OpBinary { opcode: OP_IEQUAL, result_type: id_bool, result_id: is_l0, lhs: lane, rhs: c0 },
-        Qwen3SpirvInst::OpSelectionMerge { merge: lbl_after_sg, control: 0 },
-        Qwen3SpirvInst::OpBranchConditional { cond: is_l0, t: lbl_store_sg, f: lbl_after_sg },
+        Qwen3SpirvInst::OpGroupNonUniformFAdd {
+            result_type: id_f32,
+            result_id: sg_sum,
+            exec_scope: c3,
+            group_op: 0,
+            val: ss,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IEQUAL,
+            result_type: id_bool,
+            result_id: is_l0,
+            lhs: lane,
+            rhs: c0,
+        },
+        Qwen3SpirvInst::OpSelectionMerge {
+            merge: lbl_after_sg,
+            control: 0,
+        },
+        Qwen3SpirvInst::OpBranchConditional {
+            cond: is_l0,
+            t: lbl_store_sg,
+            f: lbl_after_sg,
+        },
         Qwen3SpirvInst::OpLabel(lbl_store_sg),
-        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_wg_f, result_id: p_wg_s, base: var_wg, indexes: vec![sg_id] },
-        Qwen3SpirvInst::OpStore { ptr: p_wg_s, obj: sg_sum },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: id_ptr_wg_f,
+            result_id: p_wg_s,
+            base: var_wg,
+            indexes: vec![sg_id],
+        },
+        Qwen3SpirvInst::OpStore {
+            ptr: p_wg_s,
+            obj: sg_sum,
+        },
         Qwen3SpirvInst::OpBranch(lbl_after_sg),
         Qwen3SpirvInst::OpLabel(lbl_after_sg),
-        Qwen3SpirvInst::OpControlBarrier { exec_scope: c2, mem_scope: c2, semantics: c_bar },
+        Qwen3SpirvInst::OpControlBarrier {
+            exec_scope: c2,
+            mem_scope: c2,
+            semantics: c_bar,
+        },
     ]);
 
     let mut tot = cf0;
@@ -2306,9 +4683,24 @@ fn compile_rmsnorm_reg_vec4_impl(
         let v_w = g.id();
         let nxt = g.id();
         insts.extend([
-            Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_wg_f, result_id: p_w, base: var_wg, indexes: vec![cslot] },
-            Qwen3SpirvInst::OpLoad { result_type: id_f32, result_id: v_w, ptr: p_w },
-            Qwen3SpirvInst::OpBinary { opcode: OP_FADD, result_type: id_f32, result_id: nxt, lhs: tot, rhs: v_w },
+            Qwen3SpirvInst::OpAccessChain {
+                result_type: id_ptr_wg_f,
+                result_id: p_w,
+                base: var_wg,
+                indexes: vec![cslot],
+            },
+            Qwen3SpirvInst::OpLoad {
+                result_type: id_f32,
+                result_id: v_w,
+                ptr: p_w,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_FADD,
+                result_type: id_f32,
+                result_id: nxt,
+                lhs: tot,
+                rhs: v_w,
+            },
         ]);
         tot = nxt;
     }
@@ -2317,10 +4709,32 @@ fn compile_rmsnorm_reg_vec4_impl(
     let mean_eps = g.id();
     let inv_rms = g.id();
     insts.extend([
-        Qwen3SpirvInst::OpConvertUToF { result_type: id_f32, result_id: nf, val: n_val },
-        Qwen3SpirvInst::OpBinary { opcode: OP_FDIV, result_type: id_f32, result_id: mean, lhs: tot, rhs: nf },
-        Qwen3SpirvInst::OpBinary { opcode: OP_FADD, result_type: id_f32, result_id: mean_eps, lhs: mean, rhs: eps_f },
-        Qwen3SpirvInst::OpExtInst { result_type: id_f32, result_id: inv_rms, ext_set: id_glsl, inst: GLSL_INVERSE_SQRT, operands: vec![mean_eps] },
+        Qwen3SpirvInst::OpConvertUToF {
+            result_type: id_f32,
+            result_id: nf,
+            val: n_val,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_FDIV,
+            result_type: id_f32,
+            result_id: mean,
+            lhs: tot,
+            rhs: nf,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_FADD,
+            result_type: id_f32,
+            result_id: mean_eps,
+            lhs: mean,
+            rhs: eps_f,
+        },
+        Qwen3SpirvInst::OpExtInst {
+            result_type: id_f32,
+            result_id: inv_rms,
+            ext_set: id_glsl,
+            inst: GLSL_INVERSE_SQRT,
+            operands: vec![mean_eps],
+        },
     ]);
 
     for (k, &idx) in idxs.iter().enumerate() {
@@ -2329,23 +4743,61 @@ fn compile_rmsnorm_reg_vec4_impl(
         let w01 = g.id();
         let w23 = g.id();
         insts.extend([
-            Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_sb_uvec2, result_id: ptr_w, base: var_w, indexes: vec![c0, idx] },
-            Qwen3SpirvInst::OpLoad { result_type: id_uvec2, result_id: wv, ptr: ptr_w },
-            Qwen3SpirvInst::OpCompositeExtract { result_type: id_u32, result_id: w01, composite: wv, index: 0 },
-            Qwen3SpirvInst::OpCompositeExtract { result_type: id_u32, result_id: w23, composite: wv, index: 1 },
+            Qwen3SpirvInst::OpAccessChain {
+                result_type: id_ptr_sb_uvec2,
+                result_id: ptr_w,
+                base: var_w,
+                indexes: vec![c0, idx],
+            },
+            Qwen3SpirvInst::OpLoad {
+                result_type: id_uvec2,
+                result_id: wv,
+                ptr: ptr_w,
+            },
+            Qwen3SpirvInst::OpCompositeExtract {
+                result_type: id_u32,
+                result_id: w01,
+                composite: wv,
+                index: 0,
+            },
+            Qwen3SpirvInst::OpCompositeExtract {
+                result_type: id_u32,
+                result_id: w23,
+                composite: wv,
+                index: 1,
+            },
         ]);
         let w_floats = match weight_dtype {
             QuantScaleDtype::Bf16 => {
                 let mut wf = [0u32; 4];
-                for (c, (w_src, is_hi)) in [(w01, false), (w01, true), (w23, false), (w23, true)].into_iter().enumerate() {
+                for (c, (w_src, is_hi)) in [(w01, false), (w01, true), (w23, false), (w23, true)]
+                    .into_iter()
+                    .enumerate()
+                {
                     let bits = g.id();
                     let val = g.id();
                     if is_hi {
-                        insts.push(Qwen3SpirvInst::OpBinary { opcode: OP_BITWISE_AND, result_type: id_u32, result_id: bits, lhs: w_src, rhs: c_hi_mask });
+                        insts.push(Qwen3SpirvInst::OpBinary {
+                            opcode: OP_BITWISE_AND,
+                            result_type: id_u32,
+                            result_id: bits,
+                            lhs: w_src,
+                            rhs: c_hi_mask,
+                        });
                     } else {
-                        insts.push(Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_LEFT_LOGICAL, result_type: id_u32, result_id: bits, lhs: w_src, rhs: c16 });
+                        insts.push(Qwen3SpirvInst::OpBinary {
+                            opcode: OP_SHIFT_LEFT_LOGICAL,
+                            result_type: id_u32,
+                            result_id: bits,
+                            lhs: w_src,
+                            rhs: c16,
+                        });
                     }
-                    insts.push(Qwen3SpirvInst::OpBitcast { result_type: id_f32, result_id: val, val: bits });
+                    insts.push(Qwen3SpirvInst::OpBitcast {
+                        result_type: id_f32,
+                        result_id: val,
+                        val: bits,
+                    });
                     wf[c] = val;
                 }
                 wf
@@ -2358,12 +4810,44 @@ fn compile_rmsnorm_reg_vec4_impl(
                 let f2 = g.id();
                 let f3 = g.id();
                 insts.extend([
-                    Qwen3SpirvInst::OpExtInst { result_type: id_vec2, result_id: p01, ext_set: id_glsl, inst: GLSL_UNPACK_HALF_2X16, operands: vec![w01] },
-                    Qwen3SpirvInst::OpExtInst { result_type: id_vec2, result_id: p23, ext_set: id_glsl, inst: GLSL_UNPACK_HALF_2X16, operands: vec![w23] },
-                    Qwen3SpirvInst::OpCompositeExtract { result_type: id_f32, result_id: f0, composite: p01, index: 0 },
-                    Qwen3SpirvInst::OpCompositeExtract { result_type: id_f32, result_id: f1, composite: p01, index: 1 },
-                    Qwen3SpirvInst::OpCompositeExtract { result_type: id_f32, result_id: f2, composite: p23, index: 0 },
-                    Qwen3SpirvInst::OpCompositeExtract { result_type: id_f32, result_id: f3, composite: p23, index: 1 },
+                    Qwen3SpirvInst::OpExtInst {
+                        result_type: id_vec2,
+                        result_id: p01,
+                        ext_set: id_glsl,
+                        inst: GLSL_UNPACK_HALF_2X16,
+                        operands: vec![w01],
+                    },
+                    Qwen3SpirvInst::OpExtInst {
+                        result_type: id_vec2,
+                        result_id: p23,
+                        ext_set: id_glsl,
+                        inst: GLSL_UNPACK_HALF_2X16,
+                        operands: vec![w23],
+                    },
+                    Qwen3SpirvInst::OpCompositeExtract {
+                        result_type: id_f32,
+                        result_id: f0,
+                        composite: p01,
+                        index: 0,
+                    },
+                    Qwen3SpirvInst::OpCompositeExtract {
+                        result_type: id_f32,
+                        result_id: f1,
+                        composite: p01,
+                        index: 1,
+                    },
+                    Qwen3SpirvInst::OpCompositeExtract {
+                        result_type: id_f32,
+                        result_id: f2,
+                        composite: p23,
+                        index: 0,
+                    },
+                    Qwen3SpirvInst::OpCompositeExtract {
+                        result_type: id_f32,
+                        result_id: f3,
+                        composite: p23,
+                        index: 1,
+                    },
                 ]);
                 [f0, f1, f2, f3]
             }
@@ -2373,17 +4857,41 @@ fn compile_rmsnorm_reg_vec4_impl(
             let xs = g.id();
             let yc = g.id();
             insts.extend([
-                Qwen3SpirvInst::OpBinary { opcode: OP_FMUL, result_type: id_f32, result_id: xs, lhs: x_regs[k][c], rhs: inv_rms },
-                Qwen3SpirvInst::OpBinary { opcode: OP_FMUL, result_type: id_f32, result_id: yc, lhs: xs, rhs: wf },
+                Qwen3SpirvInst::OpBinary {
+                    opcode: OP_FMUL,
+                    result_type: id_f32,
+                    result_id: xs,
+                    lhs: x_regs[k][c],
+                    rhs: inv_rms,
+                },
+                Qwen3SpirvInst::OpBinary {
+                    opcode: OP_FMUL,
+                    result_type: id_f32,
+                    result_id: yc,
+                    lhs: xs,
+                    rhs: wf,
+                },
             ]);
             y_comps.push(yc);
         }
         let yv = g.id();
         let ptr_y = g.id();
         insts.extend([
-            Qwen3SpirvInst::OpCompositeConstruct { result_type: id_vec4, result_id: yv, constituents: y_comps },
-            Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_sb_vec4, result_id: ptr_y, base: var_y, indexes: vec![c0, idx] },
-            Qwen3SpirvInst::OpStore { ptr: ptr_y, obj: yv },
+            Qwen3SpirvInst::OpCompositeConstruct {
+                result_type: id_vec4,
+                result_id: yv,
+                constituents: y_comps,
+            },
+            Qwen3SpirvInst::OpAccessChain {
+                result_type: id_ptr_sb_vec4,
+                result_id: ptr_y,
+                base: var_y,
+                indexes: vec![c0, idx],
+            },
+            Qwen3SpirvInst::OpStore {
+                ptr: ptr_y,
+                obj: yv,
+            },
         ]);
     }
 
@@ -2440,11 +4948,41 @@ pub fn compile_model_plan(
         Ok(())
     };
 
-    emit("noble_compiled_qkv", NobleTensorOp::QuantGemv { quant: spec.quant, schedule: qkv_schedule })?;
-    emit("noble_compiled_o_proj", NobleTensorOp::QuantGemv { quant: spec.quant, schedule: o_proj_schedule })?;
-    emit("noble_compiled_lm_head", NobleTensorOp::QuantGemv { quant: spec.quant, schedule: lm_head_schedule })?;
-    emit("noble_compiled_rope_kv", NobleTensorOp::RopeKv { head_dim: spec.head_dim, apply_qk_norm: spec.apply_qk_norm })?;
-    emit("noble_compiled_gqa_flash", NobleTensorOp::GqaFlashDecode { head_dim: spec.head_dim, flash_splits: 8 })?;
+    emit(
+        "noble_compiled_qkv",
+        NobleTensorOp::QuantGemv {
+            quant: spec.quant,
+            schedule: qkv_schedule,
+        },
+    )?;
+    emit(
+        "noble_compiled_o_proj",
+        NobleTensorOp::QuantGemv {
+            quant: spec.quant,
+            schedule: o_proj_schedule,
+        },
+    )?;
+    emit(
+        "noble_compiled_lm_head",
+        NobleTensorOp::QuantGemv {
+            quant: spec.quant,
+            schedule: lm_head_schedule,
+        },
+    )?;
+    emit(
+        "noble_compiled_rope_kv",
+        NobleTensorOp::RopeKv {
+            head_dim: spec.head_dim,
+            apply_qk_norm: spec.apply_qk_norm,
+        },
+    )?;
+    emit(
+        "noble_compiled_gqa_flash",
+        NobleTensorOp::GqaFlashDecode {
+            head_dim: spec.head_dim,
+            flash_splits: 8,
+        },
+    )?;
     if spec.hidden_size.is_multiple_of(512) {
         emit(
             "noble_compiled_rmsnorm",
@@ -2509,6 +5047,7 @@ pub fn compile_borealis_gqa_flash8_d64() -> Result<SpirvModuleArtifact, TensorKe
 }
 
 /// `arch_id = 34`: Single-source `.nssa.gpu` 1-pass register-cached `vec4` RMSNorm for `hidden_size = 4096`.
-pub fn compile_borealis_rmsnorm_reg_vec4_4096_bf16() -> Result<SpirvModuleArtifact, TensorKernelError> {
+pub fn compile_borealis_rmsnorm_reg_vec4_4096_bf16(
+) -> Result<SpirvModuleArtifact, TensorKernelError> {
     crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(34)
 }

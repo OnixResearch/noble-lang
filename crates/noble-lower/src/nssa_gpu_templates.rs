@@ -11,73 +11,263 @@ use std::fmt::Write as _;
 
 /// All 33 static `.nssa.gpu` source files on disk under `kernels/gpu/`.
 pub const STATIC_33_NSSA_GPU_SOURCES: &[(u32, &str)] = &[
-    (11, include_str!("../../../kernels/gpu/noble_qk_norm_rope_kv.nssa.gpu")),
-    (13, include_str!("../../../kernels/gpu/noble_swiglu.nssa.gpu")),
-    (14, include_str!("../../../kernels/gpu/noble_embed_q4.nssa.gpu")),
-    (16, include_str!("../../../kernels/gpu/noble_q4_gemv_uvec4_16lane_bf16.nssa.gpu")),
-    (19, include_str!("../../../kernels/gpu/noble_rmsnorm_vec4_bf16.nssa.gpu")),
-    (22, include_str!("../../../kernels/gpu/noble_gqa_attn_flash8_vec4.nssa.gpu")),
-    (23, include_str!("../../../kernels/gpu/noble_argmax_vec4_f32.nssa.gpu")),
-    (25, include_str!("../../../kernels/gpu/noble_q4_fused_gate_up_swiglu_1row_uvec4_bf16.nssa.gpu")),
-    (31, include_str!("../../../kernels/gpu/noble_moe_topk_router_f32.nssa.gpu")),
-    (32, include_str!("../../../kernels/gpu/noble_rope_kv_nonorm_d128.nssa.gpu")),
-    (35, include_str!("../../../kernels/gpu/noble_q2_gemv_uvec4_bf16.nssa.gpu")),
-    (36, include_str!("../../../kernels/gpu/noble_ternary158_gemv_uvec4_bf16.nssa.gpu")),
-    (37, include_str!("../../../kernels/gpu/noble_kv_quant_q4_write.nssa.gpu")),
-    (38, include_str!("../../../kernels/gpu/noble_gqa_attn_flash8_q4kv_d128.nssa.gpu")),
-    (39, include_str!("../../../kernels/gpu/noble_spec_verify_argmax_batch4_f32.nssa.gpu")),
-    (40, include_str!("../../../kernels/gpu/noble_q8_gemv_bf16.nssa.gpu")),
-    (41, include_str!("../../../kernels/gpu/noble_moe_fused_gate_up_swiglu_q4_uvec4_bf16.nssa.gpu")),
-    (42, include_str!("../../../kernels/gpu/noble_moe_fused_down_reduce_q4_uvec4_bf16.nssa.gpu")),
-    (43, include_str!("../../../kernels/gpu/noble_q4_gemm_batch_uvec4_bf16.nssa.gpu")),
-    (44, include_str!("../../../kernels/gpu/noble_rmsnorm_batch_vec4_bf16.nssa.gpu")),
-    (45, include_str!("../../../kernels/gpu/noble_gqa_attn_flash8_q4kv_batch_d128.nssa.gpu")),
-    (46, include_str!("../../../kernels/gpu/noble_moe_fused_gate_up_swiglu_q2_uvec4_bf16.nssa.gpu")),
-    (47, include_str!("../../../kernels/gpu/noble_moe_fused_down_reduce_q2_uvec4_bf16.nssa.gpu")),
-    (48, include_str!("../../../kernels/gpu/noble_q4_gemm_batch16_uvec4_bf16.nssa.gpu")),
-    (49, include_str!("../../../kernels/gpu/noble_bf16_gemv_vec4.nssa.gpu")),
-    (50, include_str!("../../../kernels/gpu/noble_mla_qk_rope_d192_kv_pack.nssa.gpu")),
-    (51, include_str!("../../../kernels/gpu/noble_mla_attn_flash8_d192_v128.nssa.gpu")),
-    (52, include_str!("../../../kernels/gpu/noble_mla_attn_flash8_q4kv_batch_d192_v128.nssa.gpu")),
-    (54, include_str!("../../../kernels/gpu/noble_mla_kv_norm_rope_latent_write.nssa.gpu")),
-    (55, include_str!("../../../kernels/gpu/noble_mla_q_absorb_rope_d576.nssa.gpu")),
-    (56, include_str!("../../../kernels/gpu/noble_mla_latent_attn_flash8_d576.nssa.gpu")),
-    (57, include_str!("../../../kernels/gpu/noble_mla_v_absorb_bf16.nssa.gpu")),
-    (58, include_str!("../../../kernels/gpu/noble_residual_rmsnorm_vec4_bf16.nssa.gpu")),
-    (59, include_str!("../../../kernels/gpu/noble_k_norm_rope_q4_write_fused.nssa.gpu")),
-    (60, include_str!("../../../kernels/gpu/noble_kv_q4_promote_slot.nssa.gpu")),
-    (61, include_str!("../../../kernels/gpu/noble_gqa_attn_flash8_q4kv_score_d128.nssa.gpu")),
-    (62, include_str!("../../../kernels/gpu/noble_moe_batched_gate_up_swiglu_q4_uvec4_bf16.nssa.gpu")),
-    (63, include_str!("../../../kernels/gpu/noble_moe_batched_down_reduce_q4_uvec4_bf16.nssa.gpu")),
-    (65, include_str!("../../../kernels/gpu/noble_moe_fused_gate_up_swiglu_q4_2row_uvec4_bf16.nssa.gpu")),
-    (66, include_str!("../../../kernels/gpu/noble_moe_fused_down_reduce_q4_16lane_uvec4_bf16.nssa.gpu")),
-    (67, include_str!("../../../kernels/gpu/noble_mla_v_absorb_2row_bf16.nssa.gpu")),
-    (70, include_str!("../../../kernels/gpu/noble_gqa_attn_4h_q4kv_batch_d128.nssa.gpu")),
-    (71, include_str!("../../../kernels/gpu/noble_flash2_gqa_4h_8t_q4kv_prefill_d128.nssa.gpu")),
-    (72, include_str!("../../../kernels/gpu/noble_bf16_gemm_batch_vec4.nssa.gpu")),
-    (73, include_str!("../../../kernels/gpu/noble_q8_gemm_batch_bf16.nssa.gpu")),
-    (74, include_str!("../../../kernels/gpu/noble_batch_qk_norm_rope_meta_d128.nssa.gpu")),
-    (75, include_str!("../../../kernels/gpu/noble_batch_k_norm_rope_q4_write_meta_d128.nssa.gpu")),
-    (76, include_str!("../../../kernels/gpu/noble_batch_v_quant_q4_write_meta.nssa.gpu")),
-    (77, include_str!("../../../kernels/gpu/noble_relu2_f32.nssa.gpu")),
-    (78, include_str!("../../../kernels/gpu/noble_layernorm_batch_vec4_bf16.nssa.gpu")),
-    (79, include_str!("../../../kernels/gpu/noble_mamba2_conv1d_silu_batch.nssa.gpu")),
-    (80, include_str!("../../../kernels/gpu/noble_mamba2_ssd_gated_rmsnorm_batch.nssa.gpu")),
-    (81, include_str!("../../../kernels/gpu/noble_moe_sigmoid_bias_topk_router_f32.nssa.gpu")),
-    (82, include_str!("../../../kernels/gpu/noble_moe_batched_relu2_fc1_q4_uvec4_bf16.nssa.gpu")),
-    (83, include_str!("../../../kernels/gpu/noble_rwkv7_token_shift_lerp_batch.nssa.gpu")),
-    (84, include_str!("../../../kernels/gpu/noble_rwkv7_wkv7_delta_gnorm_batch.nssa.gpu")),
-    (85, include_str!("../../../kernels/gpu/noble_rwkv7_layernorm_token_shift_batch.nssa.gpu")),
-    (86, include_str!("../../../kernels/gpu/noble_bf16_gemm_batch16_vec4.nssa.gpu")),
+    (
+        11,
+        include_str!("../../../kernels/gpu/noble_qk_norm_rope_kv.nssa.gpu"),
+    ),
+    (
+        13,
+        include_str!("../../../kernels/gpu/noble_swiglu.nssa.gpu"),
+    ),
+    (
+        14,
+        include_str!("../../../kernels/gpu/noble_embed_q4.nssa.gpu"),
+    ),
+    (
+        16,
+        include_str!("../../../kernels/gpu/noble_q4_gemv_uvec4_16lane_bf16.nssa.gpu"),
+    ),
+    (
+        19,
+        include_str!("../../../kernels/gpu/noble_rmsnorm_vec4_bf16.nssa.gpu"),
+    ),
+    (
+        22,
+        include_str!("../../../kernels/gpu/noble_gqa_attn_flash8_vec4.nssa.gpu"),
+    ),
+    (
+        23,
+        include_str!("../../../kernels/gpu/noble_argmax_vec4_f32.nssa.gpu"),
+    ),
+    (
+        25,
+        include_str!("../../../kernels/gpu/noble_q4_fused_gate_up_swiglu_1row_uvec4_bf16.nssa.gpu"),
+    ),
+    (
+        31,
+        include_str!("../../../kernels/gpu/noble_moe_topk_router_f32.nssa.gpu"),
+    ),
+    (
+        32,
+        include_str!("../../../kernels/gpu/noble_rope_kv_nonorm_d128.nssa.gpu"),
+    ),
+    (
+        35,
+        include_str!("../../../kernels/gpu/noble_q2_gemv_uvec4_bf16.nssa.gpu"),
+    ),
+    (
+        36,
+        include_str!("../../../kernels/gpu/noble_ternary158_gemv_uvec4_bf16.nssa.gpu"),
+    ),
+    (
+        37,
+        include_str!("../../../kernels/gpu/noble_kv_quant_q4_write.nssa.gpu"),
+    ),
+    (
+        38,
+        include_str!("../../../kernels/gpu/noble_gqa_attn_flash8_q4kv_d128.nssa.gpu"),
+    ),
+    (
+        39,
+        include_str!("../../../kernels/gpu/noble_spec_verify_argmax_batch4_f32.nssa.gpu"),
+    ),
+    (
+        40,
+        include_str!("../../../kernels/gpu/noble_q8_gemv_bf16.nssa.gpu"),
+    ),
+    (
+        41,
+        include_str!("../../../kernels/gpu/noble_moe_fused_gate_up_swiglu_q4_uvec4_bf16.nssa.gpu"),
+    ),
+    (
+        42,
+        include_str!("../../../kernels/gpu/noble_moe_fused_down_reduce_q4_uvec4_bf16.nssa.gpu"),
+    ),
+    (
+        43,
+        include_str!("../../../kernels/gpu/noble_q4_gemm_batch_uvec4_bf16.nssa.gpu"),
+    ),
+    (
+        44,
+        include_str!("../../../kernels/gpu/noble_rmsnorm_batch_vec4_bf16.nssa.gpu"),
+    ),
+    (
+        45,
+        include_str!("../../../kernels/gpu/noble_gqa_attn_flash8_q4kv_batch_d128.nssa.gpu"),
+    ),
+    (
+        46,
+        include_str!("../../../kernels/gpu/noble_moe_fused_gate_up_swiglu_q2_uvec4_bf16.nssa.gpu"),
+    ),
+    (
+        47,
+        include_str!("../../../kernels/gpu/noble_moe_fused_down_reduce_q2_uvec4_bf16.nssa.gpu"),
+    ),
+    (
+        48,
+        include_str!("../../../kernels/gpu/noble_q4_gemm_batch16_uvec4_bf16.nssa.gpu"),
+    ),
+    (
+        49,
+        include_str!("../../../kernels/gpu/noble_bf16_gemv_vec4.nssa.gpu"),
+    ),
+    (
+        50,
+        include_str!("../../../kernels/gpu/noble_mla_qk_rope_d192_kv_pack.nssa.gpu"),
+    ),
+    (
+        51,
+        include_str!("../../../kernels/gpu/noble_mla_attn_flash8_d192_v128.nssa.gpu"),
+    ),
+    (
+        52,
+        include_str!("../../../kernels/gpu/noble_mla_attn_flash8_q4kv_batch_d192_v128.nssa.gpu"),
+    ),
+    (
+        54,
+        include_str!("../../../kernels/gpu/noble_mla_kv_norm_rope_latent_write.nssa.gpu"),
+    ),
+    (
+        55,
+        include_str!("../../../kernels/gpu/noble_mla_q_absorb_rope_d576.nssa.gpu"),
+    ),
+    (
+        56,
+        include_str!("../../../kernels/gpu/noble_mla_latent_attn_flash8_d576.nssa.gpu"),
+    ),
+    (
+        57,
+        include_str!("../../../kernels/gpu/noble_mla_v_absorb_bf16.nssa.gpu"),
+    ),
+    (
+        58,
+        include_str!("../../../kernels/gpu/noble_residual_rmsnorm_vec4_bf16.nssa.gpu"),
+    ),
+    (
+        59,
+        include_str!("../../../kernels/gpu/noble_k_norm_rope_q4_write_fused.nssa.gpu"),
+    ),
+    (
+        60,
+        include_str!("../../../kernels/gpu/noble_kv_q4_promote_slot.nssa.gpu"),
+    ),
+    (
+        61,
+        include_str!("../../../kernels/gpu/noble_gqa_attn_flash8_q4kv_score_d128.nssa.gpu"),
+    ),
+    (
+        62,
+        include_str!(
+            "../../../kernels/gpu/noble_moe_batched_gate_up_swiglu_q4_uvec4_bf16.nssa.gpu"
+        ),
+    ),
+    (
+        63,
+        include_str!("../../../kernels/gpu/noble_moe_batched_down_reduce_q4_uvec4_bf16.nssa.gpu"),
+    ),
+    (
+        65,
+        include_str!(
+            "../../../kernels/gpu/noble_moe_fused_gate_up_swiglu_q4_2row_uvec4_bf16.nssa.gpu"
+        ),
+    ),
+    (
+        66,
+        include_str!(
+            "../../../kernels/gpu/noble_moe_fused_down_reduce_q4_16lane_uvec4_bf16.nssa.gpu"
+        ),
+    ),
+    (
+        67,
+        include_str!("../../../kernels/gpu/noble_mla_v_absorb_2row_bf16.nssa.gpu"),
+    ),
+    (
+        70,
+        include_str!("../../../kernels/gpu/noble_gqa_attn_4h_q4kv_batch_d128.nssa.gpu"),
+    ),
+    (
+        71,
+        include_str!("../../../kernels/gpu/noble_flash2_gqa_4h_8t_q4kv_prefill_d128.nssa.gpu"),
+    ),
+    (
+        72,
+        include_str!("../../../kernels/gpu/noble_bf16_gemm_batch_vec4.nssa.gpu"),
+    ),
+    (
+        73,
+        include_str!("../../../kernels/gpu/noble_q8_gemm_batch_bf16.nssa.gpu"),
+    ),
+    (
+        74,
+        include_str!("../../../kernels/gpu/noble_batch_qk_norm_rope_meta_d128.nssa.gpu"),
+    ),
+    (
+        75,
+        include_str!("../../../kernels/gpu/noble_batch_k_norm_rope_q4_write_meta_d128.nssa.gpu"),
+    ),
+    (
+        76,
+        include_str!("../../../kernels/gpu/noble_batch_v_quant_q4_write_meta.nssa.gpu"),
+    ),
+    (
+        77,
+        include_str!("../../../kernels/gpu/noble_relu2_f32.nssa.gpu"),
+    ),
+    (
+        78,
+        include_str!("../../../kernels/gpu/noble_layernorm_batch_vec4_bf16.nssa.gpu"),
+    ),
+    (
+        79,
+        include_str!("../../../kernels/gpu/noble_mamba2_conv1d_silu_batch.nssa.gpu"),
+    ),
+    (
+        80,
+        include_str!("../../../kernels/gpu/noble_mamba2_ssd_gated_rmsnorm_batch.nssa.gpu"),
+    ),
+    (
+        81,
+        include_str!("../../../kernels/gpu/noble_moe_sigmoid_bias_topk_router_f32.nssa.gpu"),
+    ),
+    (
+        82,
+        include_str!("../../../kernels/gpu/noble_moe_batched_relu2_fc1_q4_uvec4_bf16.nssa.gpu"),
+    ),
+    (
+        83,
+        include_str!("../../../kernels/gpu/noble_rwkv7_token_shift_lerp_batch.nssa.gpu"),
+    ),
+    (
+        84,
+        include_str!("../../../kernels/gpu/noble_rwkv7_wkv7_delta_gnorm_batch.nssa.gpu"),
+    ),
+    (
+        85,
+        include_str!("../../../kernels/gpu/noble_rwkv7_layernorm_token_shift_batch.nssa.gpu"),
+    ),
+    (
+        86,
+        include_str!("../../../kernels/gpu/noble_bf16_gemm_batch16_vec4.nssa.gpu"),
+    ),
 ];
+
+fn emit_q4_row_bounds(s: &mut String, rows_per_group: u32, eq_pad: &str) {
+    for r in 0..rows_per_group {
+        let _ = write!(
+            s,
+            "    %cr_{r}  {eq_pad}= const.u32 {r}
+    %rr_{r}  {eq_pad}= u32.add %row0, %cr_{r}
+    %ok_{r}  {eq_pad}= u32.ult %rr_{r}, %n_val
+    %row_{r} {eq_pad}= select %ok_{r}, %rr_{r}, %n_m1
+    %wb_{r}  {eq_pad}= u32.mul %row_{r}, %k_uvec
+    %gb_{r}  {eq_pad}= u32.mul %row_{r}, %k_groups\n",
+        );
+    }
+}
 
 /// Generate parameterized multi-row Q4 `uvec4` GEMV `.nssa.gpu` source sharing activation loads
 /// across `rows_per_group` output rows (`lanes_per_row ∈ {8, 16, 32}`, `rows_per_group ∈ {1, 2, 4}`).
-pub fn render_q4_gemv_uvec4_nssa(
-    entry: &str,
-    lanes_per_row: u32,
-    rows_per_group: u32,
-) -> String {
+pub fn render_q4_gemv_uvec4_nssa(entry: &str, lanes_per_row: u32, rows_per_group: u32) -> String {
     let lane_mask = lanes_per_row - 1;
     let lane_shift = lanes_per_row.trailing_zeros();
     let lgs_per_sg = 32 / lanes_per_row;
@@ -132,14 +322,7 @@ pub fn render_q4_gemv_uvec4_nssa(
     let _ = writeln!(s, "    %k_uvec   = u32.shr %k_val, %c5");
     let _ = writeln!(s, "    %k_groups = u32.shr %k_val, %c6");
     let _ = writeln!(s, "    %n_m1     = u32.sub %n_val, %c1");
-    for r in 0..rows_per_group {
-        let _ = writeln!(s, "    %cr_{r}   = const.u32 {r}");
-        let _ = writeln!(s, "    %rr_{r}   = u32.add %row0, %cr_{r}");
-        let _ = writeln!(s, "    %ok_{r}   = u32.ult %rr_{r}, %n_val");
-        let _ = writeln!(s, "    %row_{r}  = select %ok_{r}, %rr_{r}, %n_m1");
-        let _ = writeln!(s, "    %wb_{r}   = u32.mul %row_{r}, %k_uvec");
-        let _ = writeln!(s, "    %gb_{r}   = u32.mul %row_{r}, %k_groups");
-    }
+    emit_q4_row_bounds(&mut s, rows_per_group, " ");
 
     // Outer K loop sharing X across all rows_per_group
     let mut phi_hdr = String::from("%u: u32 = %lane");
@@ -149,25 +332,28 @@ pub fn render_q4_gemv_uvec4_nssa(
     let _ = writeln!(s, "    for ({phi_hdr}) bounded u32.ult %u, %k_uvec {{");
     let _ = writeln!(s, "        %g_off = u32.shr %u, %c1");
     for r in 0..rows_per_group {
-        let _ = writeln!(s, "        %wi_{r} = u32.add %wb_{r}, %u");
-        let _ = writeln!(s, "        %wv_{r} = buf.load %w[%wi_{r}]");
-        let _ = writeln!(s, "        %w0_{r} = vec.extract %wv_{r}, 0");
-        let _ = writeln!(s, "        %w1_{r} = vec.extract %wv_{r}, 1");
-        let _ = writeln!(s, "        %w2_{r} = vec.extract %wv_{r}, 2");
-        let _ = writeln!(s, "        %w3_{r} = vec.extract %wv_{r}, 3");
-        let _ = writeln!(s, "        %gi_{r} = u32.add %gb_{r}, %g_off");
-        let _ = writeln!(s, "        %sw_{r} = u32.shr %gi_{r}, %c1");
-        let _ = writeln!(s, "        %pa_{r} = u32.and %gi_{r}, %c1");
-        let _ = writeln!(s, "        %ip_{r} = u32.xor %pa_{r}, %c1");
-        let _ = writeln!(s, "        %bs_{r} = u32.shl %ip_{r}, %c4");
-        let _ = writeln!(s, "        %sp_{r} = buf.load %s[%sw_{r}]");
-        let _ = writeln!(s, "        %bp_{r} = buf.load %b[%sw_{r}]");
-        let _ = writeln!(s, "        %ss_{r} = u32.shl %sp_{r}, %bs_{r}");
-        let _ = writeln!(s, "        %sb_{r} = u32.and %ss_{r}, %c_hi");
-        let _ = writeln!(s, "        %sc_{r} = u32.bitcast_f32 %sb_{r}");
-        let _ = writeln!(s, "        %ts_{r} = u32.shl %bp_{r}, %bs_{r}");
-        let _ = writeln!(s, "        %tb_{r} = u32.and %ts_{r}, %c_hi");
-        let _ = writeln!(s, "        %bi_{r} = u32.bitcast_f32 %tb_{r}");
+        let _ = write!(
+            s,
+            "        %wi_{r} = u32.add %wb_{r}, %u
+        %wv_{r} = buf.load %w[%wi_{r}]
+        %w0_{r} = vec.extract %wv_{r}, 0
+        %w1_{r} = vec.extract %wv_{r}, 1
+        %w2_{r} = vec.extract %wv_{r}, 2
+        %w3_{r} = vec.extract %wv_{r}, 3
+        %gi_{r} = u32.add %gb_{r}, %g_off
+        %sw_{r} = u32.shr %gi_{r}, %c1
+        %pa_{r} = u32.and %gi_{r}, %c1
+        %ip_{r} = u32.xor %pa_{r}, %c1
+        %bs_{r} = u32.shl %ip_{r}, %c4
+        %sp_{r} = buf.load %s[%sw_{r}]
+        %bp_{r} = buf.load %b[%sw_{r}]
+        %ss_{r} = u32.shl %sp_{r}, %bs_{r}
+        %sb_{r} = u32.and %ss_{r}, %c_hi
+        %sc_{r} = u32.bitcast_f32 %sb_{r}
+        %ts_{r} = u32.shl %bp_{r}, %bs_{r}
+        %tb_{r} = u32.and %ts_{r}, %c_hi
+        %bi_{r} = u32.bitcast_f32 %tb_{r}\n",
+        );
     }
     let _ = writeln!(s, "        %xb = u32.shl %u, %c3");
     // Wave 25: Fully unroll wi = 0..4 (zero inner loop, zero 12x select/iter, parallel X+W issue, 0-ULP bit-exact!)
@@ -233,21 +419,49 @@ pub fn render_q4_gemv_uvec4_nssa(
             let _ = writeln!(s, "        %n7u_{wi}_{r} = u32.shr {wd}, %c28");
             let _ = writeln!(s, "        %n7f_{wi}_{r} = u32.to_f32 %n7u_{wi}_{r}");
             // 2-way ILP FMA chains (halves Apple G14D 4-cycle FMA dependency latency!)
-            let _ = writeln!(s, "        %d0_{wi}_{r} = f32.fma %n0f_{wi}_{r}, %x0_{wi}, {}", dq_prev[r as usize]);
+            let _ = writeln!(
+                s,
+                "        %d0_{wi}_{r} = f32.fma %n0f_{wi}_{r}, %x0_{wi}, {}",
+                dq_prev[r as usize]
+            );
             let _ = writeln!(s, "        %d1_{wi}_{r} = f32.mul %n1f_{wi}_{r}, %x1_{wi}");
-            let _ = writeln!(s, "        %d2_{wi}_{r} = f32.fma %n2f_{wi}_{r}, %x2_{wi}, %d0_{wi}_{r}");
-            let _ = writeln!(s, "        %d3_{wi}_{r} = f32.fma %n3f_{wi}_{r}, %x3_{wi}, %d1_{wi}_{r}");
-            let _ = writeln!(s, "        %d4_{wi}_{r} = f32.fma %n4f_{wi}_{r}, %x4_{wi}, %d2_{wi}_{r}");
-            let _ = writeln!(s, "        %d5_{wi}_{r} = f32.fma %n5f_{wi}_{r}, %x5_{wi}, %d3_{wi}_{r}");
-            let _ = writeln!(s, "        %d6_{wi}_{r} = f32.fma %n6f_{wi}_{r}, %x6_{wi}, %d4_{wi}_{r}");
-            let _ = writeln!(s, "        %d7_{wi}_{r} = f32.fma %n7f_{wi}_{r}, %x7_{wi}, %d5_{wi}_{r}");
-            let _ = writeln!(s, "        %dq_{wi}_{r} = f32.add %d6_{wi}_{r}, %d7_{wi}_{r}");
+            let _ = writeln!(
+                s,
+                "        %d2_{wi}_{r} = f32.fma %n2f_{wi}_{r}, %x2_{wi}, %d0_{wi}_{r}"
+            );
+            let _ = writeln!(
+                s,
+                "        %d3_{wi}_{r} = f32.fma %n3f_{wi}_{r}, %x3_{wi}, %d1_{wi}_{r}"
+            );
+            let _ = writeln!(
+                s,
+                "        %d4_{wi}_{r} = f32.fma %n4f_{wi}_{r}, %x4_{wi}, %d2_{wi}_{r}"
+            );
+            let _ = writeln!(
+                s,
+                "        %d5_{wi}_{r} = f32.fma %n5f_{wi}_{r}, %x5_{wi}, %d3_{wi}_{r}"
+            );
+            let _ = writeln!(
+                s,
+                "        %d6_{wi}_{r} = f32.fma %n6f_{wi}_{r}, %x6_{wi}, %d4_{wi}_{r}"
+            );
+            let _ = writeln!(
+                s,
+                "        %d7_{wi}_{r} = f32.fma %n7f_{wi}_{r}, %x7_{wi}, %d5_{wi}_{r}"
+            );
+            let _ = writeln!(
+                s,
+                "        %dq_{wi}_{r} = f32.add %d6_{wi}_{r}, %d7_{wi}_{r}"
+            );
             dq_prev[r as usize] = format!("%dq_{wi}_{r}");
         }
     }
-    for r in 0..rows_per_group {
-        let _ = writeln!(s, "        %ab_{r}   = f32.fma {}, %sc_{r}, %acc_{r}", dq_prev[r as usize]);
-        let _ = writeln!(s, "        %accn_{r} = f32.fma {xs_prev}, %bi_{r}, %ab_{r}");
+    for (r, dq) in dq_prev.iter().enumerate() {
+        let _ = write!(
+            s,
+            "        %ab_{r}   = f32.fma {dq}, %sc_{r}, %acc_{r}
+        %accn_{r} = f32.fma {xs_prev}, %bi_{r}, %ab_{r}\n",
+        );
     }
     let _ = writeln!(s, "        %u_n = u32.add %u, %c_lr");
     let mut out_next = String::from("%u_n");
@@ -269,7 +483,10 @@ pub fn render_q4_gemv_uvec4_nssa(
     for r in 0..rows_per_group {
         let mut cur = format!("%acc_{r}");
         for (si, xmask) in xor_steps.iter().enumerate() {
-            let _ = writeln!(s, "    %sh_{r}_{si} = subgroup.shuffle_xor.f32 {cur}, {xmask}");
+            let _ = writeln!(
+                s,
+                "    %sh_{r}_{si} = subgroup.shuffle_xor.f32 {cur}, {xmask}"
+            );
             let _ = writeln!(s, "    %rd_{r}_{si} = f32.add {cur}, %sh_{r}_{si}");
             cur = format!("%rd_{r}_{si}");
         }
@@ -361,14 +578,7 @@ pub fn render_q4_fused_gate_up_swiglu_nssa(
     let _ = writeln!(s, "    %k_uvec   = u32.shr %k_val, %c5");
     let _ = writeln!(s, "    %k_groups = u32.shr %k_val, %c6");
     let _ = writeln!(s, "    %n_m1     = u32.sub %n_val, %c1");
-    for r in 0..rows_per_group {
-        let _ = writeln!(s, "    %cr_{r}  = const.u32 {r}");
-        let _ = writeln!(s, "    %rr_{r}  = u32.add %row0, %cr_{r}");
-        let _ = writeln!(s, "    %ok_{r}  = u32.ult %rr_{r}, %n_val");
-        let _ = writeln!(s, "    %row_{r} = select %ok_{r}, %rr_{r}, %n_m1");
-        let _ = writeln!(s, "    %wb_{r}  = u32.mul %row_{r}, %k_uvec");
-        let _ = writeln!(s, "    %gb_{r}  = u32.mul %row_{r}, %k_groups");
-    }
+    emit_q4_row_bounds(&mut s, rows_per_group, "");
 
     let mut phi_hdr = String::from("%u: u32 = %lane");
     for r in 0..rows_per_group {
@@ -452,35 +662,89 @@ pub fn render_q4_fused_gate_up_swiglu_nssa(
             for (tag, wpre, is_u) in [("g", "wg", false), ("u", "wu", true)] {
                 let wd = format!("%{wpre}{wi}_{r}");
                 let _ = writeln!(s, "        %n0u{tag}_{wi}_{r} = u32.and {wd}, %c15");
-                let _ = writeln!(s, "        %n0f{tag}_{wi}_{r} = u32.to_f32 %n0u{tag}_{wi}_{r}");
+                let _ = writeln!(
+                    s,
+                    "        %n0f{tag}_{wi}_{r} = u32.to_f32 %n0u{tag}_{wi}_{r}"
+                );
                 let _ = writeln!(s, "        %n1s{tag}_{wi}_{r} = u32.shr {wd}, %c4");
-                let _ = writeln!(s, "        %n1u{tag}_{wi}_{r} = u32.and %n1s{tag}_{wi}_{r}, %c15");
-                let _ = writeln!(s, "        %n1f{tag}_{wi}_{r} = u32.to_f32 %n1u{tag}_{wi}_{r}");
+                let _ = writeln!(
+                    s,
+                    "        %n1u{tag}_{wi}_{r} = u32.and %n1s{tag}_{wi}_{r}, %c15"
+                );
+                let _ = writeln!(
+                    s,
+                    "        %n1f{tag}_{wi}_{r} = u32.to_f32 %n1u{tag}_{wi}_{r}"
+                );
                 let _ = writeln!(s, "        %n2s{tag}_{wi}_{r} = u32.shr {wd}, %c8");
-                let _ = writeln!(s, "        %n2u{tag}_{wi}_{r} = u32.and %n2s{tag}_{wi}_{r}, %c15");
-                let _ = writeln!(s, "        %n2f{tag}_{wi}_{r} = u32.to_f32 %n2u{tag}_{wi}_{r}");
+                let _ = writeln!(
+                    s,
+                    "        %n2u{tag}_{wi}_{r} = u32.and %n2s{tag}_{wi}_{r}, %c15"
+                );
+                let _ = writeln!(
+                    s,
+                    "        %n2f{tag}_{wi}_{r} = u32.to_f32 %n2u{tag}_{wi}_{r}"
+                );
                 let _ = writeln!(s, "        %n3s{tag}_{wi}_{r} = u32.shr {wd}, %c12");
-                let _ = writeln!(s, "        %n3u{tag}_{wi}_{r} = u32.and %n3s{tag}_{wi}_{r}, %c15");
-                let _ = writeln!(s, "        %n3f{tag}_{wi}_{r} = u32.to_f32 %n3u{tag}_{wi}_{r}");
+                let _ = writeln!(
+                    s,
+                    "        %n3u{tag}_{wi}_{r} = u32.and %n3s{tag}_{wi}_{r}, %c15"
+                );
+                let _ = writeln!(
+                    s,
+                    "        %n3f{tag}_{wi}_{r} = u32.to_f32 %n3u{tag}_{wi}_{r}"
+                );
                 let _ = writeln!(s, "        %n4s{tag}_{wi}_{r} = u32.shr {wd}, %c16");
-                let _ = writeln!(s, "        %n4u{tag}_{wi}_{r} = u32.and %n4s{tag}_{wi}_{r}, %c15");
-                let _ = writeln!(s, "        %n4f{tag}_{wi}_{r} = u32.to_f32 %n4u{tag}_{wi}_{r}");
+                let _ = writeln!(
+                    s,
+                    "        %n4u{tag}_{wi}_{r} = u32.and %n4s{tag}_{wi}_{r}, %c15"
+                );
+                let _ = writeln!(
+                    s,
+                    "        %n4f{tag}_{wi}_{r} = u32.to_f32 %n4u{tag}_{wi}_{r}"
+                );
                 let _ = writeln!(s, "        %n5s{tag}_{wi}_{r} = u32.shr {wd}, %c20");
-                let _ = writeln!(s, "        %n5u{tag}_{wi}_{r} = u32.and %n5s{tag}_{wi}_{r}, %c15");
-                let _ = writeln!(s, "        %n5f{tag}_{wi}_{r} = u32.to_f32 %n5u{tag}_{wi}_{r}");
+                let _ = writeln!(
+                    s,
+                    "        %n5u{tag}_{wi}_{r} = u32.and %n5s{tag}_{wi}_{r}, %c15"
+                );
+                let _ = writeln!(
+                    s,
+                    "        %n5f{tag}_{wi}_{r} = u32.to_f32 %n5u{tag}_{wi}_{r}"
+                );
                 let _ = writeln!(s, "        %n6s{tag}_{wi}_{r} = u32.shr {wd}, %c24");
-                let _ = writeln!(s, "        %n6u{tag}_{wi}_{r} = u32.and %n6s{tag}_{wi}_{r}, %c15");
-                let _ = writeln!(s, "        %n6f{tag}_{wi}_{r} = u32.to_f32 %n6u{tag}_{wi}_{r}");
+                let _ = writeln!(
+                    s,
+                    "        %n6u{tag}_{wi}_{r} = u32.and %n6s{tag}_{wi}_{r}, %c15"
+                );
+                let _ = writeln!(
+                    s,
+                    "        %n6f{tag}_{wi}_{r} = u32.to_f32 %n6u{tag}_{wi}_{r}"
+                );
                 let _ = writeln!(s, "        %n7u{tag}_{wi}_{r} = u32.shr {wd}, %c28");
-                let _ = writeln!(s, "        %n7f{tag}_{wi}_{r} = u32.to_f32 %n7u{tag}_{wi}_{r}");
+                let _ = writeln!(
+                    s,
+                    "        %n7f{tag}_{wi}_{r} = u32.to_f32 %n7u{tag}_{wi}_{r}"
+                );
                 let prev_vec = if is_u { &mut dqu_prev } else { &mut dqg_prev };
                 if wi == 0 {
-                    let _ = writeln!(s, "        %d0{tag}_{wi}_{r} = f32.mul %n0f{tag}_{wi}_{r}, %x0_{wi}");
-                    let _ = writeln!(s, "        %d1{tag}_{wi}_{r} = f32.mul %n1f{tag}_{wi}_{r}, %x1_{wi}");
+                    let _ = writeln!(
+                        s,
+                        "        %d0{tag}_{wi}_{r} = f32.mul %n0f{tag}_{wi}_{r}, %x0_{wi}"
+                    );
+                    let _ = writeln!(
+                        s,
+                        "        %d1{tag}_{wi}_{r} = f32.mul %n1f{tag}_{wi}_{r}, %x1_{wi}"
+                    );
                 } else {
                     let prev = &prev_vec[r as usize];
-                    let _ = writeln!(s, "        %d0{tag}_{wi}_{r} = f32.fma %n0f{tag}_{wi}_{r}, %x0_{wi}, {prev}");
-                    let _ = writeln!(s, "        %d1{tag}_{wi}_{r} = f32.mul %n1f{tag}_{wi}_{r}, %x1_{wi}");
+                    let _ = writeln!(
+                        s,
+                        "        %d0{tag}_{wi}_{r} = f32.fma %n0f{tag}_{wi}_{r}, %x0_{wi}, {prev}"
+                    );
+                    let _ = writeln!(
+                        s,
+                        "        %d1{tag}_{wi}_{r} = f32.mul %n1f{tag}_{wi}_{r}, %x1_{wi}"
+                    );
                 }
                 let _ = writeln!(s, "        %d2{tag}_{wi}_{r} = f32.fma %n2f{tag}_{wi}_{r}, %x2_{wi}, %d0{tag}_{wi}_{r}");
                 let _ = writeln!(s, "        %d3{tag}_{wi}_{r} = f32.fma %n3f{tag}_{wi}_{r}, %x3_{wi}, %d1{tag}_{wi}_{r}");
@@ -488,7 +752,10 @@ pub fn render_q4_fused_gate_up_swiglu_nssa(
                 let _ = writeln!(s, "        %d5{tag}_{wi}_{r} = f32.fma %n5f{tag}_{wi}_{r}, %x5_{wi}, %d3{tag}_{wi}_{r}");
                 let _ = writeln!(s, "        %d6{tag}_{wi}_{r} = f32.fma %n6f{tag}_{wi}_{r}, %x6_{wi}, %d4{tag}_{wi}_{r}");
                 let _ = writeln!(s, "        %d7{tag}_{wi}_{r} = f32.fma %n7f{tag}_{wi}_{r}, %x7_{wi}, %d5{tag}_{wi}_{r}");
-                let _ = writeln!(s, "        %dq{tag}_{wi}_{r} = f32.add %d6{tag}_{wi}_{r}, %d7{tag}_{wi}_{r}");
+                let _ = writeln!(
+                    s,
+                    "        %dq{tag}_{wi}_{r} = f32.add %d6{tag}_{wi}_{r}, %d7{tag}_{wi}_{r}"
+                );
                 if wi == 0 {
                     prev_vec.push(format!("%dq{tag}_{wi}_{r}"));
                 } else {
@@ -501,9 +768,15 @@ pub fn render_q4_fused_gate_up_swiglu_nssa(
         let dg_fin = &dqg_prev[r as usize];
         let du_fin = &dqu_prev[r as usize];
         let _ = writeln!(s, "        %abg_{r} = f32.fma {dg_fin}, %sgf_{r}, %ag_{r}");
-        let _ = writeln!(s, "        %agn_{r} = f32.fma {xs_prev}, %bgf_{r}, %abg_{r}");
+        let _ = writeln!(
+            s,
+            "        %agn_{r} = f32.fma {xs_prev}, %bgf_{r}, %abg_{r}"
+        );
         let _ = writeln!(s, "        %abu_{r} = f32.fma {du_fin}, %suf_{r}, %au_{r}");
-        let _ = writeln!(s, "        %aun_{r} = f32.fma {xs_prev}, %buf_{r}, %abu_{r}");
+        let _ = writeln!(
+            s,
+            "        %aun_{r} = f32.fma {xs_prev}, %buf_{r}, %abu_{r}"
+        );
     }
     let _ = writeln!(s, "        %u_n = u32.add %u, %c_lr");
     let mut out_next = String::from("%u_n");
@@ -549,7 +822,10 @@ pub fn render_q4_fused_gate_up_swiglu_nssa(
 pub fn render_rmsnorm_reg_vec4_nssa(entry: &str, specialized_n: u32) -> String {
     let vecs_per_thread = specialized_n / (128 * 4);
     let mut s = String::with_capacity(3000);
-    let _ = writeln!(s, "// Auto-instantiated .nssa.gpu Register-Cached vec4 RMSNorm: {entry} (N={specialized_n})");
+    let _ = writeln!(
+        s,
+        "// Auto-instantiated .nssa.gpu Register-Cached vec4 RMSNorm: {entry} (N={specialized_n})"
+    );
     let _ = writeln!(s, "gpu_kernel @{entry} local_size(128, 1, 1) {{");
     let _ = writeln!(s, "    @buf(0) %x : buf<vec4>");
     let _ = writeln!(s, "    @buf(1) %w : buf<uvec2>");
@@ -570,18 +846,21 @@ pub fn render_rmsnorm_reg_vec4_nssa(entry: &str, specialized_n: u32) -> String {
     let _ = writeln!(s, "    %cf0   = const.f32 0.0");
     let mut ss_cur = "%cf0".to_string();
     for k in 0..vecs_per_thread {
-        let _ = writeln!(s, "    %ck_{k}  = const.u32 {k}");
-        let _ = writeln!(s, "    %off_{k} = u32.mul %ck_{k}, %c128");
-        let _ = writeln!(s, "    %idx_{k} = u32.add %off_{k}, %tid");
-        let _ = writeln!(s, "    %xv_{k}  = buf.load %x[%idx_{k}]");
-        let _ = writeln!(s, "    %x0_{k}  = vec.extract %xv_{k}, 0");
-        let _ = writeln!(s, "    %x1_{k}  = vec.extract %xv_{k}, 1");
-        let _ = writeln!(s, "    %x2_{k}  = vec.extract %xv_{k}, 2");
-        let _ = writeln!(s, "    %x3_{k}  = vec.extract %xv_{k}, 3");
-        let _ = writeln!(s, "    %s0_{k}  = f32.fma %x0_{k}, %x0_{k}, {ss_cur}");
-        let _ = writeln!(s, "    %s1_{k}  = f32.fma %x1_{k}, %x1_{k}, %s0_{k}");
-        let _ = writeln!(s, "    %s2_{k}  = f32.fma %x2_{k}, %x2_{k}, %s1_{k}");
-        let _ = writeln!(s, "    %s3_{k}  = f32.fma %x3_{k}, %x3_{k}, %s2_{k}");
+        let _ = write!(
+            s,
+            "    %ck_{k}  = const.u32 {k}
+    %off_{k} = u32.mul %ck_{k}, %c128
+    %idx_{k} = u32.add %off_{k}, %tid
+    %xv_{k}  = buf.load %x[%idx_{k}]
+    %x0_{k}  = vec.extract %xv_{k}, 0
+    %x1_{k}  = vec.extract %xv_{k}, 1
+    %x2_{k}  = vec.extract %xv_{k}, 2
+    %x3_{k}  = vec.extract %xv_{k}, 3
+    %s0_{k}  = f32.fma %x0_{k}, %x0_{k}, {ss_cur}
+    %s1_{k}  = f32.fma %x1_{k}, %x1_{k}, %s0_{k}
+    %s2_{k}  = f32.fma %x2_{k}, %x2_{k}, %s1_{k}
+    %s3_{k}  = f32.fma %x3_{k}, %x3_{k}, %s2_{k}\n",
+        );
         ss_cur = format!("%s3_{k}");
     }
     let _ = writeln!(s, "    %sg_s  = subgroup.add.f32 {ss_cur}");
@@ -603,27 +882,30 @@ pub fn render_rmsnorm_reg_vec4_nssa(entry: &str, specialized_n: u32) -> String {
     let _ = writeln!(s, "    %me   = f32.add %mean, %eps");
     let _ = writeln!(s, "    %inv  = f32.rsqrt %me");
     for k in 0..vecs_per_thread {
-        let _ = writeln!(s, "    %wp_{k}  = buf.load %w[%idx_{k}]");
-        let _ = writeln!(s, "    %wp0_{k} = vec.extract %wp_{k}, 0");
-        let _ = writeln!(s, "    %wp1_{k} = vec.extract %wp_{k}, 1");
-        let _ = writeln!(s, "    %wb0_{k} = u32.shl %wp0_{k}, %c16");
-        let _ = writeln!(s, "    %wf0_{k} = u32.bitcast_f32 %wb0_{k}");
-        let _ = writeln!(s, "    %wb1_{k} = u32.and %wp0_{k}, %c_hi");
-        let _ = writeln!(s, "    %wf1_{k} = u32.bitcast_f32 %wb1_{k}");
-        let _ = writeln!(s, "    %wb2_{k} = u32.shl %wp1_{k}, %c16");
-        let _ = writeln!(s, "    %wf2_{k} = u32.bitcast_f32 %wb2_{k}");
-        let _ = writeln!(s, "    %wb3_{k} = u32.and %wp1_{k}, %c_hi");
-        let _ = writeln!(s, "    %wf3_{k} = u32.bitcast_f32 %wb3_{k}");
-        let _ = writeln!(s, "    %y0a_{k} = f32.mul %x0_{k}, %inv");
-        let _ = writeln!(s, "    %y0_{k}  = f32.mul %y0a_{k}, %wf0_{k}");
-        let _ = writeln!(s, "    %y1a_{k} = f32.mul %x1_{k}, %inv");
-        let _ = writeln!(s, "    %y1_{k}  = f32.mul %y1a_{k}, %wf1_{k}");
-        let _ = writeln!(s, "    %y2a_{k} = f32.mul %x2_{k}, %inv");
-        let _ = writeln!(s, "    %y2_{k}  = f32.mul %y2a_{k}, %wf2_{k}");
-        let _ = writeln!(s, "    %y3a_{k} = f32.mul %x3_{k}, %inv");
-        let _ = writeln!(s, "    %y3_{k}  = f32.mul %y3a_{k}, %wf3_{k}");
-        let _ = writeln!(s, "    %yv_{k}  = vec4.make %y0_{k}, %y1_{k}, %y2_{k}, %y3_{k}");
-        let _ = writeln!(s, "    buf.store %y[%idx_{k}], %yv_{k}");
+        let _ = write!(
+            s,
+            "    %wp_{k}  = buf.load %w[%idx_{k}]
+    %wp0_{k} = vec.extract %wp_{k}, 0
+    %wp1_{k} = vec.extract %wp_{k}, 1
+    %wb0_{k} = u32.shl %wp0_{k}, %c16
+    %wf0_{k} = u32.bitcast_f32 %wb0_{k}
+    %wb1_{k} = u32.and %wp0_{k}, %c_hi
+    %wf1_{k} = u32.bitcast_f32 %wb1_{k}
+    %wb2_{k} = u32.shl %wp1_{k}, %c16
+    %wf2_{k} = u32.bitcast_f32 %wb2_{k}
+    %wb3_{k} = u32.and %wp1_{k}, %c_hi
+    %wf3_{k} = u32.bitcast_f32 %wb3_{k}
+    %y0a_{k} = f32.mul %x0_{k}, %inv
+    %y0_{k}  = f32.mul %y0a_{k}, %wf0_{k}
+    %y1a_{k} = f32.mul %x1_{k}, %inv
+    %y1_{k}  = f32.mul %y1a_{k}, %wf1_{k}
+    %y2a_{k} = f32.mul %x2_{k}, %inv
+    %y2_{k}  = f32.mul %y2a_{k}, %wf2_{k}
+    %y3a_{k} = f32.mul %x3_{k}, %inv
+    %y3_{k}  = f32.mul %y3a_{k}, %wf3_{k}
+    %yv_{k}  = vec4.make %y0_{k}, %y1_{k}, %y2_{k}, %y3_{k}
+    buf.store %y[%idx_{k}], %yv_{k}\n",
+        );
     }
     let _ = writeln!(s, "}}");
     s
@@ -1605,20 +1887,61 @@ pub fn all_49_nssa_gpu_compute_sources() -> Vec<(u32, String)> {
         (10, render_rmsnorm_scalar_arch10_nssa()),
         (12, render_gqa_decode_arch12_nssa()),
         (15, render_argmax_scalar_arch15_nssa()),
-        (17, render_q4_gemv_uvec4_nssa("noble_q4_gemv_uvec4_2row_bf16", 16, 2)),
-        (18, render_q4_fused_gate_up_swiglu_nssa("noble_q4_fused_gate_up_swiglu_uvec4_bf16", 16, 2)),
-        (20, render_q4_gemv_uvec4_nssa("noble_q4_gemv_uvec4_4row_bf16", 16, 4)),
+        (
+            17,
+            render_q4_gemv_uvec4_nssa("noble_q4_gemv_uvec4_2row_bf16", 16, 2),
+        ),
+        (
+            18,
+            render_q4_fused_gate_up_swiglu_nssa("noble_q4_fused_gate_up_swiglu_uvec4_bf16", 16, 2),
+        ),
+        (
+            20,
+            render_q4_gemv_uvec4_nssa("noble_q4_gemv_uvec4_4row_bf16", 16, 4),
+        ),
         (21, render_q4_gemm_prefill4_arch21_nssa()),
-        (24, render_q4_gemv_uvec4_nssa("noble_q4_gemv_uvec4_32lane_bf16", 32, 1)),
-        (26, render_rmsnorm_reg_vec4_nssa("noble_rmsnorm_reg_vec4_bf16", 2560)),
-        (27, render_q4_gemv_uvec4_nssa("noble_q4_gemv_uvec4_8lane_bf16", 8, 1)),
-        (28, render_q4_fused_gate_up_swiglu_nssa("noble_q4_fused_gate_up_swiglu_8lane_uvec4_bf16", 8, 1)),
-        (29, render_q4_gemv_uvec4_nssa("noble_q4_gemv_uvec4_8lane_2row_bf16", 8, 2)),
+        (
+            24,
+            render_q4_gemv_uvec4_nssa("noble_q4_gemv_uvec4_32lane_bf16", 32, 1),
+        ),
+        (
+            26,
+            render_rmsnorm_reg_vec4_nssa("noble_rmsnorm_reg_vec4_bf16", 2560),
+        ),
+        (
+            27,
+            render_q4_gemv_uvec4_nssa("noble_q4_gemv_uvec4_8lane_bf16", 8, 1),
+        ),
+        (
+            28,
+            render_q4_fused_gate_up_swiglu_nssa(
+                "noble_q4_fused_gate_up_swiglu_8lane_uvec4_bf16",
+                8,
+                1,
+            ),
+        ),
+        (
+            29,
+            render_q4_gemv_uvec4_nssa("noble_q4_gemv_uvec4_8lane_2row_bf16", 8, 2),
+        ),
         (30, render_moe_q4_gemv_arch30_nssa()),
         (33, render_gqa_flash8_d64_arch33_nssa()),
-        (34, render_rmsnorm_reg_vec4_nssa("noble_rmsnorm_reg_vec4_4096_bf16", 4096)),
-        (64, render_rmsnorm_reg_vec4_nssa("noble_rmsnorm_reg_vec4_2048_bf16", 2048)),
-        (68, render_q4_fused_gate_up_swiglu_nssa("noble_q4_fused_gate_up_swiglu_8lane_2row_uvec4_bf16", 8, 2)),
+        (
+            34,
+            render_rmsnorm_reg_vec4_nssa("noble_rmsnorm_reg_vec4_4096_bf16", 4096),
+        ),
+        (
+            64,
+            render_rmsnorm_reg_vec4_nssa("noble_rmsnorm_reg_vec4_2048_bf16", 2048),
+        ),
+        (
+            68,
+            render_q4_fused_gate_up_swiglu_nssa(
+                "noble_q4_fused_gate_up_swiglu_8lane_2row_uvec4_bf16",
+                8,
+                2,
+            ),
+        ),
     ]);
     out.sort_by_key(|(id, _)| *id);
     out

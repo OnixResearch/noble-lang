@@ -2111,23 +2111,15 @@ fn recognize_idioms(
                     defs.remove(m);
                     bump_ver(*m, &mut def_ver);
                 }
-                let mut back_live = stmt_live_after.clone();
-                for _ in 0..16 {
-                    let mut b = back_live.clone();
-                    if let Some(cs) = countdown_slot {
-                        b.insert(cs);
-                    } else {
-                        b.insert(iter_slot);
-                        b.insert(count_slot);
-                    }
-                    let bin = compute_live_in(&body, &b, Some(stmt_live_after));
-                    let mut next = stmt_live_after.clone();
-                    next.extend(bin);
-                    if next == back_live {
-                        break;
-                    }
-                    back_live = next;
-                }
+                let (back_live, _) = compute_for_loop_head_live_iters(
+                    count_slot,
+                    iter_slot,
+                    countdown_slot,
+                    None,
+                    &body,
+                    stmt_live_after,
+                    16,
+                );
                 let nb = recognize_idioms(
                     body,
                     &is_u32,
@@ -3102,52 +3094,27 @@ fn licm_pass(
             } => {
                 // Compute converged loop-head live-in set BEFORE modifying body
                 let exit_live = la;
-                let mut head_live = exit_live.clone();
-                for _ in 0..32 {
-                    let mut back = head_live.clone();
-                    if let Some(cs) = countdown_slot {
-                        back.insert(cs);
-                    } else {
-                        back.insert(iter_slot);
-                        back.insert(count_slot);
-                    }
-                    let bin = compute_live_in(&body, &back, Some(exit_live));
-                    let mut next = exit_live.clone();
-                    next.extend(bin);
-                    if next == head_live {
-                        break;
-                    }
-                    head_live = next;
-                }
-                let mut loop_back = head_live.clone();
-                if let Some(cs) = countdown_slot {
-                    loop_back.insert(cs);
-                } else {
-                    loop_back.insert(iter_slot);
-                    loop_back.insert(count_slot);
-                }
+                let (loop_back, _) = compute_for_loop_back_live(
+                    count_slot,
+                    iter_slot,
+                    countdown_slot,
+                    None,
+                    &body,
+                    exit_live,
+                );
 
                 // First optimize inner loops with exact backedge/break liveness
                 let inner_opt = licm_pass(body, &loop_back, Some(exit_live), ctx);
 
                 // Recompute loop-head live-in on `inner_opt`
-                let mut loop_head_live = exit_live.clone();
-                for _ in 0..32 {
-                    let mut back = loop_head_live.clone();
-                    if let Some(cs) = countdown_slot {
-                        back.insert(cs);
-                    } else {
-                        back.insert(iter_slot);
-                        back.insert(count_slot);
-                    }
-                    let bin = compute_live_in(&inner_opt, &back, Some(exit_live));
-                    let mut next = exit_live.clone();
-                    next.extend(bin);
-                    if next == loop_head_live {
-                        break;
-                    }
-                    loop_head_live = next;
-                }
+                let (loop_head_live, _) = compute_for_loop_head_live(
+                    count_slot,
+                    iter_slot,
+                    countdown_slot,
+                    None,
+                    &inner_opt,
+                    exit_live,
+                );
 
                 let mut modified = BTreeSet::new();
                 collect_modified_slots(&inner_opt, &mut modified);
@@ -3866,30 +3833,14 @@ fn dce_block(
             } => {
                 let loop_exit_live = live.clone();
                 // Compute converged loop-head liveness FIRST without deleting body statements!
-                let mut head_live = loop_exit_live.clone();
-                for _ in 0..32 {
-                    let mut back_live = head_live.clone();
-                    if let Some(cs) = countdown_slot {
-                        back_live.insert(cs);
-                    } else {
-                        back_live.insert(iter_slot);
-                        back_live.insert(count_slot);
-                    }
-                    let body_in = compute_live_in(&body, &back_live, Some(&loop_exit_live));
-                    let mut next_head = loop_exit_live.clone();
-                    next_head.extend(body_in);
-                    if next_head == head_live {
-                        break;
-                    }
-                    head_live = next_head;
-                }
-                let mut final_back = head_live.clone();
-                if let Some(cs) = countdown_slot {
-                    final_back.insert(cs);
-                } else {
-                    final_back.insert(iter_slot);
-                    final_back.insert(count_slot);
-                }
+                let (final_back, _) = compute_for_loop_back_live(
+                    count_slot,
+                    iter_slot,
+                    countdown_slot,
+                    None,
+                    &body,
+                    &loop_exit_live,
+                );
                 let (new_body, body_in) = dce_block(body, &final_back, Some(&loop_exit_live), ctx);
                 live = loop_exit_live;
                 live.extend(body_in);
@@ -4007,12 +3958,7 @@ fn normalize_loops(
 
                 let mut body_live_out = after_i.clone();
                 body_live_out.extend(body_uses.iter().copied());
-                if let Some(cs) = eff_countdown {
-                    body_live_out.insert(cs);
-                } else {
-                    body_live_out.insert(iter_slot);
-                    body_live_out.insert(eff_count);
-                }
+                insert_for_loop_ctrl_slots(&mut body_live_out, eff_count, iter_slot, eff_countdown);
                 let nb = normalize_loops(body, &body_live_out, Some(after_i), ctx);
                 out.push(FastStmt::ForLoop {
                     count_slot: eff_count,
@@ -5047,23 +4993,14 @@ fn analyze_autovec_loops(
                 loop_facts.invalidate_set(&body_mods);
 
                 // Compute exact loop-head live-in set
-                let mut head_live = after_i.clone();
-                for _ in 0..32 {
-                    let mut back = head_live.clone();
-                    if let Some(cs) = countdown_slot {
-                        back.insert(cs);
-                    } else {
-                        back.insert(iter_slot);
-                        back.insert(count_slot);
-                    }
-                    let bin = compute_live_in(&body, &back, Some(after_i));
-                    let mut next = after_i.clone();
-                    next.extend(bin);
-                    if next == head_live {
-                        break;
-                    }
-                    head_live = next;
-                }
+                let (head_live, _) = compute_for_loop_head_live(
+                    count_slot,
+                    iter_slot,
+                    countdown_slot,
+                    None,
+                    &body,
+                    after_i,
+                );
 
                 let plan = if let Some(p) = recognize_byte_sum(
                     count_slot,
@@ -5114,12 +5051,12 @@ fn analyze_autovec_loops(
                 };
 
                 let mut body_live_out = head_live;
-                if let Some(cs) = countdown_slot {
-                    body_live_out.insert(cs);
-                } else {
-                    body_live_out.insert(iter_slot);
-                    body_live_out.insert(count_slot);
-                }
+                insert_for_loop_ctrl_slots(
+                    &mut body_live_out,
+                    count_slot,
+                    iter_slot,
+                    countdown_slot,
+                );
                 let mut inner_facts = loop_facts;
                 let nb = analyze_autovec_loops(
                     body,
@@ -5152,13 +5089,28 @@ fn analyze_autovec_loops(
     out
 }
 
-fn compute_for_loop_head_live(
+fn insert_for_loop_ctrl_slots(
+    live: &mut BTreeSet<usize>,
+    count_slot: usize,
+    iter_slot: usize,
+    countdown_slot: Option<usize>,
+) {
+    if let Some(cs) = countdown_slot {
+        live.insert(cs);
+    } else {
+        live.insert(iter_slot);
+        live.insert(count_slot);
+    }
+}
+
+fn compute_for_loop_head_live_iters(
     count_slot: usize,
     iter_slot: usize,
     countdown_slot: Option<usize>,
     autovec: Option<&AutoVecPlan>,
     body: &[FastStmt],
     exit_live: &BTreeSet<usize>,
+    max_iters: usize,
 ) -> (BTreeSet<usize>, Vec<usize>) {
     let mut av_uses = Vec::new();
     if let Some(plan) = autovec {
@@ -5168,14 +5120,9 @@ fn compute_for_loop_head_live(
     for &u in &av_uses {
         head_live.insert(u);
     }
-    for _ in 0..32 {
+    for _ in 0..max_iters {
         let mut back = head_live.clone();
-        if let Some(cs) = countdown_slot {
-            back.insert(cs);
-        } else {
-            back.insert(iter_slot);
-            back.insert(count_slot);
-        }
+        insert_for_loop_ctrl_slots(&mut back, count_slot, iter_slot, countdown_slot);
         let body_in = compute_live_in(body, &back, Some(exit_live));
         let mut next = exit_live.clone();
         for &u in &av_uses {
@@ -5188,6 +5135,25 @@ fn compute_for_loop_head_live(
         head_live = next;
     }
     (head_live, av_uses)
+}
+
+fn compute_for_loop_head_live(
+    count_slot: usize,
+    iter_slot: usize,
+    countdown_slot: Option<usize>,
+    autovec: Option<&AutoVecPlan>,
+    body: &[FastStmt],
+    exit_live: &BTreeSet<usize>,
+) -> (BTreeSet<usize>, Vec<usize>) {
+    compute_for_loop_head_live_iters(
+        count_slot,
+        iter_slot,
+        countdown_slot,
+        autovec,
+        body,
+        exit_live,
+        32,
+    )
 }
 
 fn compute_for_loop_back_live(
@@ -5206,12 +5172,7 @@ fn compute_for_loop_back_live(
         body,
         exit_live,
     );
-    if let Some(cs) = countdown_slot {
-        loop_back.insert(cs);
-    } else {
-        loop_back.insert(iter_slot);
-        loop_back.insert(count_slot);
-    }
+    insert_for_loop_ctrl_slots(&mut loop_back, count_slot, iter_slot, countdown_slot);
     (loop_back, av_uses)
 }
 
@@ -6022,6 +5983,12 @@ struct PeepRuleRec {
     rule_isa_req: u64,
 }
 
+#[derive(Clone, Copy)]
+enum RorxWidth {
+    W32,
+    W64,
+}
+
 struct X64Asm {
     items: Vec<AsmItem>,
     next_label: usize,
@@ -6647,129 +6614,69 @@ impl X64Asm {
         ]);
     }
 
-    /// BMI2 `rorx dst32, src32, imm8` (`dst = rotr32(src, imm8)`, zero-extended to 64!).
-    /// Encoding: `VEX.LZ.F2.0F3A.W0 F0 /r ib` (reg = dst, vvvv = 1111, rm = src).
-    fn rorx_r32(&mut self, dst: Reg, src: Reg, imm: u8) {
-        let k1 = u64::from(imm & 31);
+    /// Shared BMI2 `rorx` emitter (`VEX.LZ.F2.0F3A.W{0,1} F0 /r ib`).
+    fn emit_rorx_bmi2(&mut self, width: RorxWidth, dst: Reg, src: Reg, imm: u8) {
+        let (bits, mask, vex_w): (u8, u8, u8) = match width {
+            RorxWidth::W32 => (32, 31, 0x00),
+            RorxWidth::W64 => (64, 63, 0x80),
+        };
+        let imm_masked = imm & mask;
+        let k1 = u64::from(imm_masked);
         if self.peep_rules.is_some()
             && dst != Reg::Rsp
             && dst != SCRATCH
             && src != SCRATCH
-            && (1..32).contains(&k1)
+            && (1..u64::from(bits)).contains(&k1)
         {
             let d = dst.enc();
             let s = src.enc();
             let t = SCRATCH.enc();
-            let k2 = 32 - k1;
+            let k2 = u64::from(bits) - k1;
             let live_out = !(1u16 << t);
-            if d == s {
-                self.record_peep(PeepRuleRec {
-                    rule_kind: 3,
-                    subform: 0,
-                    live_out_regs: live_out,
-                    flags_live_out: 0,
-                    before: vec![
-                        PeepX86InsnRec::simple(2, 32, t, s, 0),
-                        PeepX86InsnRec::simple(7, 32, t, 0, k1),
-                        PeepX86InsnRec::simple(6, 32, s, 0, k2),
-                        PeepX86InsnRec::simple(8, 32, s, t, 0),
+            let (subform, before) = if d == s {
+                (
+                    0,
+                    vec![
+                        PeepX86InsnRec::simple(2, bits, t, s, 0),
+                        PeepX86InsnRec::simple(7, bits, t, 0, k1),
+                        PeepX86InsnRec::simple(6, bits, s, 0, k2),
+                        PeepX86InsnRec::simple(8, bits, s, t, 0),
                     ],
-                    after: Some(PeepX86InsnRec::simple(13, 32, d, s, k1)),
-                    rule_isa_req: 2,
-                });
+                )
             } else {
-                self.record_peep(PeepRuleRec {
-                    rule_kind: 3,
-                    subform: 1,
-                    live_out_regs: live_out,
-                    flags_live_out: 0,
-                    before: vec![
-                        PeepX86InsnRec::simple(2, 32, d, s, 0),
-                        PeepX86InsnRec::simple(7, 32, d, 0, k1),
-                        PeepX86InsnRec::simple(2, 32, t, s, 0),
-                        PeepX86InsnRec::simple(6, 32, t, 0, k2),
-                        PeepX86InsnRec::simple(8, 32, d, t, 0),
+                (
+                    1,
+                    vec![
+                        PeepX86InsnRec::simple(2, bits, d, s, 0),
+                        PeepX86InsnRec::simple(7, bits, d, 0, k1),
+                        PeepX86InsnRec::simple(2, bits, t, s, 0),
+                        PeepX86InsnRec::simple(6, bits, t, 0, k2),
+                        PeepX86InsnRec::simple(8, bits, d, t, 0),
                     ],
-                    after: Some(PeepX86InsnRec::simple(13, 32, d, s, k1)),
-                    rule_isa_req: 2,
-                });
-            }
+                )
+            };
+            self.record_peep(PeepRuleRec {
+                rule_kind: 3,
+                subform,
+                live_out_regs: live_out,
+                flags_live_out: 0,
+                before,
+                after: Some(PeepX86InsnRec::simple(13, bits, d, s, k1)),
+                rule_isa_req: 2,
+            });
         }
         let r_inv = u8::from(!dst.hi()) << 7;
         let x_inv = 1u8 << 6;
         let b_inv = u8::from(!src.hi()) << 5;
         let byte1 = r_inv | x_inv | b_inv | 0b00011; // 0F3A
-        let byte2 = (0x0F << 3) | 0b11; // W=0, ~vvvv=1111, L=0, pp=11 (F2)
+        let byte2 = vex_w | (0x0F << 3) | 0b11; // W, ~vvvv=1111, L=0, pp=11 (F2)
         self.emit(vec![
             0xC4,
             byte1,
             byte2,
             0xF0,
             0xC0 | (dst.low3() << 3) | src.low3(),
-            imm & 31,
-        ]);
-    }
-
-    /// BMI2 `rorx dst64, src64, imm8` (`dst = rotr64(src, imm8)`).
-    /// Encoding: `VEX.LZ.F2.0F3A.W1 F0 /r ib`.
-    fn rorx_r64(&mut self, dst: Reg, src: Reg, imm: u8) {
-        let k1 = u64::from(imm & 63);
-        if self.peep_rules.is_some()
-            && dst != Reg::Rsp
-            && dst != SCRATCH
-            && src != SCRATCH
-            && (1..64).contains(&k1)
-        {
-            let d = dst.enc();
-            let s = src.enc();
-            let t = SCRATCH.enc();
-            let k2 = 64 - k1;
-            let live_out = !(1u16 << t);
-            if d == s {
-                self.record_peep(PeepRuleRec {
-                    rule_kind: 3,
-                    subform: 0,
-                    live_out_regs: live_out,
-                    flags_live_out: 0,
-                    before: vec![
-                        PeepX86InsnRec::simple(2, 64, t, s, 0),
-                        PeepX86InsnRec::simple(7, 64, t, 0, k1),
-                        PeepX86InsnRec::simple(6, 64, s, 0, k2),
-                        PeepX86InsnRec::simple(8, 64, s, t, 0),
-                    ],
-                    after: Some(PeepX86InsnRec::simple(13, 64, d, s, k1)),
-                    rule_isa_req: 2,
-                });
-            } else {
-                self.record_peep(PeepRuleRec {
-                    rule_kind: 3,
-                    subform: 1,
-                    live_out_regs: live_out,
-                    flags_live_out: 0,
-                    before: vec![
-                        PeepX86InsnRec::simple(2, 64, d, s, 0),
-                        PeepX86InsnRec::simple(7, 64, d, 0, k1),
-                        PeepX86InsnRec::simple(2, 64, t, s, 0),
-                        PeepX86InsnRec::simple(6, 64, t, 0, k2),
-                        PeepX86InsnRec::simple(8, 64, d, t, 0),
-                    ],
-                    after: Some(PeepX86InsnRec::simple(13, 64, d, s, k1)),
-                    rule_isa_req: 2,
-                });
-            }
-        }
-        let r_inv = u8::from(!dst.hi()) << 7;
-        let x_inv = 1u8 << 6;
-        let b_inv = u8::from(!src.hi()) << 5;
-        let byte1 = r_inv | x_inv | b_inv | 0b00011; // 0F3A
-        let byte2 = 0x80 | (0x0F << 3) | 0b11; // W=1, ~vvvv=1111, L=0, pp=11 (F2)
-        self.emit(vec![
-            0xC4,
-            byte1,
-            byte2,
-            0xF0,
-            0xC0 | (dst.low3() << 3) | src.low3(),
-            imm & 63,
+            imm_masked,
         ]);
     }
 
@@ -7930,43 +7837,13 @@ impl<'a> Codegen<'a> {
                                 Some(la),
                                 loop_depth.saturating_add(1),
                             )?;
-                            match (
-                                self.plan.homes.get(iter_slot).copied(),
-                                self.plan.homes.get(count_slot).copied(),
-                            ) {
-                                (Some(Home::Reg(ir)), Some(Home::Reg(cr))) => {
-                                    self.asm.inc_r64(ir);
-                                    self.asm.cmp_r64_r64(ir, cr);
-                                    self.asm.jcc(Jcc::Ne, head_l);
-                                }
-                                (Some(Home::Reg(ir)), Some(Home::Stack(coff))) => {
-                                    self.asm.inc_r64(ir);
-                                    self.asm.load_stack(SCRATCH, coff);
-                                    self.asm.cmp_r64_r64(ir, SCRATCH);
-                                    self.asm.jcc(Jcc::Ne, head_l);
-                                }
-                                (Some(Home::Stack(ioff)), Some(Home::Reg(cr))) => {
-                                    self.asm.load_stack(SCRATCH, ioff);
-                                    self.asm.inc_r64(SCRATCH);
-                                    self.asm.store_stack(ioff, SCRATCH);
-                                    self.asm.cmp_r64_r64(SCRATCH, cr);
-                                    self.asm.jcc(Jcc::Ne, head_l);
-                                }
-                                (Some(Home::Stack(ioff)), Some(Home::Stack(coff))) => {
-                                    self.asm.load_stack(SCRATCH, ioff);
-                                    self.asm.inc_r64(SCRATCH);
-                                    self.asm.store_stack(ioff, SCRATCH);
-                                    self.asm.cmp_r64_mem(
-                                        SCRATCH,
-                                        MemAddr::BaseDisp {
-                                            base: Reg::Rsp,
-                                            disp: coff as i32,
-                                        },
-                                    );
-                                    self.asm.jcc(Jcc::Ne, head_l);
-                                }
-                                _ => {}
-                            }
+                            self.emit_cmp_iter_count_jcc(
+                                *iter_slot,
+                                *count_slot,
+                                true,
+                                Jcc::Ne,
+                                head_l,
+                            );
                             self.asm.bind(exit_l);
                         }
 
@@ -8404,43 +8281,7 @@ impl<'a> Codegen<'a> {
         self.asm.vzeroupper();
 
         // If AVX2 skipped all remaining iterations, jump directly to `exit_l`!
-        if let Some(cs) = countdown_slot {
-            let cr = self.load_home_to_reg(cs, SCRATCH);
-            self.asm.test_r64_r64(cr, cr);
-            self.asm.jcc(Jcc::E, exit_l);
-        } else {
-            match (
-                self.plan.homes.get(&iter_slot).copied(),
-                self.plan.homes.get(&count_slot).copied(),
-            ) {
-                (Some(Home::Reg(ir)), Some(Home::Reg(cr))) => {
-                    self.asm.cmp_r64_r64(ir, cr);
-                    self.asm.jcc(Jcc::Ae, exit_l);
-                }
-                (Some(Home::Reg(ir)), Some(Home::Stack(coff))) => {
-                    self.asm.load_stack(SCRATCH, coff);
-                    self.asm.cmp_r64_r64(ir, SCRATCH);
-                    self.asm.jcc(Jcc::Ae, exit_l);
-                }
-                (Some(Home::Stack(ioff)), Some(Home::Reg(cr))) => {
-                    self.asm.load_stack(SCRATCH, ioff);
-                    self.asm.cmp_r64_r64(SCRATCH, cr);
-                    self.asm.jcc(Jcc::Ae, exit_l);
-                }
-                (Some(Home::Stack(ioff)), Some(Home::Stack(coff))) => {
-                    self.asm.load_stack(SCRATCH, ioff);
-                    self.asm.cmp_r64_mem(
-                        SCRATCH,
-                        MemAddr::BaseDisp {
-                            base: Reg::Rsp,
-                            disp: coff as i32,
-                        },
-                    );
-                    self.asm.jcc(Jcc::Ae, exit_l);
-                }
-                _ => {}
-            }
-        }
+        self.emit_autovec_skip_to_exit_if_done(count_slot, iter_slot, countdown_slot, exit_l);
 
         self.asm.bind(scalar_l);
         Ok(())
@@ -8659,42 +8500,77 @@ impl<'a> Codegen<'a> {
         self.asm.vzeroupper();
 
         // If AVX2 consumed all iterations, jump directly to `exit_l`
+        self.emit_autovec_skip_to_exit_if_done(count_slot, iter_slot, countdown_slot, exit_l);
+    }
+
+    fn emit_autovec_skip_to_exit_if_done(
+        &mut self,
+        count_slot: usize,
+        iter_slot: usize,
+        countdown_slot: Option<usize>,
+        exit_l: usize,
+    ) {
         if let Some(cs) = countdown_slot {
-            let cr2 = self.load_home_to_reg(cs, SCRATCH);
-            self.asm.test_r64_r64(cr2, cr2);
+            let cr = self.load_home_to_reg(cs, SCRATCH);
+            self.asm.test_r64_r64(cr, cr);
             self.asm.jcc(Jcc::E, exit_l);
         } else {
-            match (
-                self.plan.homes.get(&iter_slot).copied(),
-                self.plan.homes.get(&count_slot).copied(),
-            ) {
-                (Some(Home::Reg(ir)), Some(Home::Reg(cr2))) => {
-                    self.asm.cmp_r64_r64(ir, cr2);
-                    self.asm.jcc(Jcc::Ae, exit_l);
+            self.emit_cmp_iter_count_jcc(iter_slot, count_slot, false, Jcc::Ae, exit_l);
+        }
+    }
+
+    fn emit_cmp_iter_count_jcc(
+        &mut self,
+        iter_slot: usize,
+        count_slot: usize,
+        inc_iter: bool,
+        jcc: Jcc,
+        target_label: usize,
+    ) {
+        match (
+            self.plan.homes.get(&iter_slot).copied(),
+            self.plan.homes.get(&count_slot).copied(),
+        ) {
+            (Some(Home::Reg(ir)), Some(Home::Reg(cr))) => {
+                if inc_iter {
+                    self.asm.inc_r64(ir);
                 }
-                (Some(Home::Reg(ir)), Some(Home::Stack(coff))) => {
-                    self.asm.load_stack(SCRATCH, coff);
-                    self.asm.cmp_r64_r64(ir, SCRATCH);
-                    self.asm.jcc(Jcc::Ae, exit_l);
-                }
-                (Some(Home::Stack(ioff)), Some(Home::Reg(cr2))) => {
-                    self.asm.load_stack(SCRATCH, ioff);
-                    self.asm.cmp_r64_r64(SCRATCH, cr2);
-                    self.asm.jcc(Jcc::Ae, exit_l);
-                }
-                (Some(Home::Stack(ioff)), Some(Home::Stack(coff))) => {
-                    self.asm.load_stack(SCRATCH, ioff);
-                    self.asm.cmp_r64_mem(
-                        SCRATCH,
-                        MemAddr::BaseDisp {
-                            base: Reg::Rsp,
-                            disp: coff as i32,
-                        },
-                    );
-                    self.asm.jcc(Jcc::Ae, exit_l);
-                }
-                _ => {}
+                self.asm.cmp_r64_r64(ir, cr);
+                self.asm.jcc(jcc, target_label);
             }
+            (Some(Home::Reg(ir)), Some(Home::Stack(coff))) => {
+                if inc_iter {
+                    self.asm.inc_r64(ir);
+                }
+                self.asm.load_stack(SCRATCH, coff);
+                self.asm.cmp_r64_r64(ir, SCRATCH);
+                self.asm.jcc(jcc, target_label);
+            }
+            (Some(Home::Stack(ioff)), Some(Home::Reg(cr))) => {
+                self.asm.load_stack(SCRATCH, ioff);
+                if inc_iter {
+                    self.asm.inc_r64(SCRATCH);
+                    self.asm.store_stack(ioff, SCRATCH);
+                }
+                self.asm.cmp_r64_r64(SCRATCH, cr);
+                self.asm.jcc(jcc, target_label);
+            }
+            (Some(Home::Stack(ioff)), Some(Home::Stack(coff))) => {
+                self.asm.load_stack(SCRATCH, ioff);
+                if inc_iter {
+                    self.asm.inc_r64(SCRATCH);
+                    self.asm.store_stack(ioff, SCRATCH);
+                }
+                self.asm.cmp_r64_mem(
+                    SCRATCH,
+                    MemAddr::BaseDisp {
+                        base: Reg::Rsp,
+                        disp: coff as i32,
+                    },
+                );
+                self.asm.jcc(jcc, target_label);
+            }
+            _ => {}
         }
     }
 
@@ -9127,12 +9003,14 @@ impl<'a> Codegen<'a> {
             }
             FastStmt::Ror32 { src, imm, .. } => {
                 if let Some(dr) = dst_r {
-                    self.asm.rorx_r32(dr, op_regs[src], *imm);
+                    self.asm
+                        .emit_rorx_bmi2(RorxWidth::W32, dr, op_regs[src], *imm);
                 }
             }
             FastStmt::Ror64 { src, imm, .. } => {
                 if let Some(dr) = dst_r {
-                    self.asm.rorx_r64(dr, op_regs[src], *imm);
+                    self.asm
+                        .emit_rorx_bmi2(RorxWidth::W64, dr, op_regs[src], *imm);
                 }
             }
             FastStmt::Alu32 { op, lhs, rhs, .. } => {
