@@ -397,3 +397,209 @@ fn noble_store_reflect_and_spec_why_provenance_roundtrip_and_tamper_control() {
 
     let _ = fs::remove_dir_all(&root_tmp);
 }
+
+#[test]
+fn noble_store_reflect_vein_ca_store_zero_copy_and_tamper_fail_closed() {
+    use noble_store_core::core::{BundleHash, CoreError, MAX_BUNDLE_BYTES};
+    use noble_store_core::local_disk::DiskBlobStore;
+
+    // Locate installed `vein` binary via PATH (or `$HOME/.local/bin/vein`).
+    let mut path_entries: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if let Some(home) = std::env::var_os("HOME") {
+        let local_bin = PathBuf::from(home).join(".local").join("bin");
+        if !path_entries.iter().any(|p| p == &local_bin) {
+            path_entries.push(local_bin);
+        }
+    }
+    let vein_dir = path_entries
+        .iter()
+        .find(|dir| dir.join("vein").is_file())
+        .cloned()
+        .expect("installed `vein` binary must be present on PATH or $HOME/.local/bin");
+    let joined_path = std::env::join_paths(&path_entries).expect("join PATH with vein dir");
+    assert!(vein_dir.join("vein").is_file());
+
+    let root_tmp = unique_test_dir("vein-ca-store");
+    let kernels_dir = root_tmp.join("kernels");
+    let store_dir = root_tmp.join("store");
+    fs::create_dir_all(&kernels_dir).expect("create kernels dir");
+    fs::write(kernels_dir.join("alpha.nssa"), REFLECT_KERNEL_A).expect("write alpha.nssa");
+    fs::write(kernels_dir.join("beta.nssa"), REFLECT_KERNEL_B).expect("write beta.nssa");
+    fs::write(kernels_dir.join("gamma.nssa"), REFLECT_KERNEL_C).expect("write gamma.nssa");
+
+    // 1. Run `noble store reflect` with real `vein --ca-store <store>` zero-copy wiring.
+    let reflect_out = Command::new(noble_bin())
+        .arg("store")
+        .arg("reflect")
+        .arg("--kernels-dir")
+        .arg(&kernels_dir)
+        .arg("--store-dir")
+        .arg(&store_dir)
+        .arg("--max-candidates")
+        .arg("8")
+        .arg("--json")
+        .env("PATH", &joined_path)
+        .output()
+        .expect("spawn noble store reflect with vein --ca-store");
+    assert!(
+        reflect_out.status.success(),
+        "`noble store reflect` with vein --ca-store failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        reflect_out.status,
+        String::from_utf8_lossy(&reflect_out.stdout),
+        String::from_utf8_lossy(&reflect_out.stderr)
+    );
+
+    let report: ReflectiveDiscoveryReport =
+        serde_json::from_slice(&reflect_out.stdout).expect("parse ReflectiveDiscoveryReport JSON");
+    assert_eq!(report.schema, STORE_REFLECTION_REPORT_SCHEMA_V1);
+    assert!(
+        report.vein_used,
+        "installed vein must set vein_used=true via --ca-store"
+    );
+    assert_eq!(
+        report.report_blake3,
+        compute_reflection_report_blake3(&report)
+    );
+    assert!(
+        report.disjoint_candidates_found >= 1,
+        "must discover at least 1 disjoint candidate"
+    );
+
+    // 2. Verify `<store>/vein/refs/store-promotions.json` and zero-copy `DiskBlobStore` read + BLAKE3 verification.
+    let ref_path = store_dir
+        .join("vein")
+        .join("refs")
+        .join("store-promotions.json");
+    assert!(
+        ref_path.is_file(),
+        "vein CA store ref `{}` must exist",
+        ref_path.display()
+    );
+    let ref_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&ref_path).expect("read store-promotions.json"))
+            .expect("parse store-promotions.json");
+    assert_eq!(ref_json["schema"].as_str(), Some("vein-ca-store-ref/v1"));
+    assert_eq!(ref_json["kind"].as_str(), Some("store-promotions"));
+    assert_eq!(
+        ref_json["artifact_schema"].as_str(),
+        Some("vein-store-promotions/v1")
+    );
+    let blob_hex = ref_json["blob_blake3"]
+        .as_str()
+        .expect("store-promotions.json must contain blob_blake3");
+    let blob_hash = BundleHash::parse_hex(blob_hex).expect("parse 64-hex blob_blake3");
+    let blob_path = store_dir.join("blobs").join(format!("{blob_hex}.blob"));
+    assert!(
+        blob_path.is_file(),
+        "CA blob `{}` written by vein must exist under <store>/blobs/",
+        blob_path.display()
+    );
+
+    let disk_store =
+        DiskBlobStore::open_existing(store_dir.join("blobs")).expect("open existing DiskBlobStore");
+    let verified_bytes = disk_store
+        .get_blob_if_present(&blob_hash, MAX_BUNDLE_BYTES)
+        .expect("DiskBlobStore must BLAKE3-verify vein's store-promotions blob")
+        .expect("store-promotions blob must be present in DiskBlobStore");
+    let promo_doc: serde_json::Value =
+        serde_json::from_slice(&verified_bytes).expect("parse verified store-promotions blob JSON");
+    assert_eq!(
+        promo_doc["schema"].as_str(),
+        Some("vein-store-promotions/v1")
+    );
+
+    // 3. Negative tamper control: corrupt 1 byte of the `.blob` file referenced by `vein/refs/store-promotions.json`.
+    let mut corrupted = fs::read(&blob_path).expect("read blob bytes before tamper");
+    assert!(!corrupted.is_empty(), "blob must be non-empty");
+    corrupted[0] ^= 0x01;
+    fs::write(&blob_path, &corrupted).expect("write tampered blob bytes");
+
+    let disk_tamper = disk_store.get_blob_if_present(&blob_hash, MAX_BUNDLE_BYTES);
+    assert!(
+        matches!(disk_tamper, Err(CoreError::BundleHashMismatch { .. })),
+        "DiskBlobStore MUST reject tampered blob with BundleHashMismatch, got {disk_tamper:?}"
+    );
+
+    let tampered_reflect = Command::new(noble_bin())
+        .arg("store")
+        .arg("reflect")
+        .arg("--kernels-dir")
+        .arg(&kernels_dir)
+        .arg("--store-dir")
+        .arg(&store_dir)
+        .arg("--json")
+        .env("PATH", &joined_path)
+        .output()
+        .expect("spawn noble store reflect against tampered CA blob");
+    assert!(
+        !tampered_reflect.status.success(),
+        "tampered vein CA-store blob MUST fail closed (never silently fall back), stdout:\n{}",
+        String::from_utf8_lossy(&tampered_reflect.stdout)
+    );
+    let tampered_stderr = String::from_utf8_lossy(&tampered_reflect.stderr);
+    assert!(
+        tampered_stderr.contains("E_VEIN_CA_STORE_BLOB_TAMPERED"),
+        "expected E_VEIN_CA_STORE_BLOB_TAMPERED on tampered CA blob, got stderr:\n{tampered_stderr}"
+    );
+
+    // 4. Negative missing-blob control: even if a `vein` process emits valid JSON to stdout,
+    // a ref pointing to a missing blob MUST fail closed (NEVER silently fall back to stdout!).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fake_bin_dir = root_tmp.join("fake-vein-bin");
+        let missing_store = root_tmp.join("store-missing-blob");
+        fs::create_dir_all(&fake_bin_dir).expect("create fake vein bin dir");
+        let fake_vein = fake_bin_dir.join("vein");
+        let missing_hash = "a".repeat(64);
+        let script = format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             STORE=\"\"\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = \"--ca-store\" ]; then STORE=\"$2\"; shift 2; else shift; fi\n\
+             done\n\
+             mkdir -p \"$STORE/blobs\" \"$STORE/vein/refs\"\n\
+             printf '{{\"schema\":\"vein-ca-store-ref/v1\",\"kind\":\"store-promotions\",\"artifact_schema\":\"vein-store-promotions/v1\",\"blob_blake3\":\"{missing_hash}\",\"byte_len\":42}}\\n' > \"$STORE/vein/refs/store-promotions.json\"\n\
+             printf '{{\"schema\":\"vein-store-promotions/v1\",\"candidate_count\":0,\"candidates\":[]}}\\n'\n"
+        );
+        fs::write(&fake_vein, script).expect("write fake vein shim");
+        let mut perms = fs::metadata(&fake_vein)
+            .expect("stat fake vein")
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_vein, perms).expect("chmod +x fake vein");
+
+        let mut fake_path_entries = vec![fake_bin_dir];
+        fake_path_entries.extend(path_entries.iter().cloned());
+        let fake_joined_path =
+            std::env::join_paths(&fake_path_entries).expect("join PATH with fake vein dir");
+
+        let missing_reflect = Command::new(noble_bin())
+            .arg("store")
+            .arg("reflect")
+            .arg("--kernels-dir")
+            .arg(&kernels_dir)
+            .arg("--store-dir")
+            .arg(&missing_store)
+            .arg("--json")
+            .env("PATH", &fake_joined_path)
+            .output()
+            .expect("spawn noble store reflect with missing CA blob");
+        assert!(
+            !missing_reflect.status.success(),
+            "missing CA-store blob MUST fail closed (never fall back to stdout), stdout:\n{}",
+            String::from_utf8_lossy(&missing_reflect.stdout)
+        );
+        let missing_stderr = String::from_utf8_lossy(&missing_reflect.stderr);
+        assert!(
+            missing_stderr.contains("E_VEIN_CA_STORE_BLOB_MISSING"),
+            "expected E_VEIN_CA_STORE_BLOB_MISSING on missing CA blob, got stderr:\n{missing_stderr}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root_tmp);
+}

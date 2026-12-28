@@ -251,6 +251,55 @@ pub(crate) fn read_regular_file_strict<E>(
     })
 }
 
+fn dogfood_coded_err(
+    code: &'static str,
+    context: &str,
+    sub_code: &str,
+    sub_msg: &str,
+) -> DogfoodGateError {
+    DogfoodGateError::new(code, format!("{context} ({sub_code}): {sub_msg}"))
+}
+
+fn check_dogfood_negative_control<T: fmt::Debug>(
+    result: Result<T, DogfoodGateError>,
+    label: &str,
+    expected_rc: i64,
+    predicate: impl FnOnce(&T) -> bool,
+    passed: &mut usize,
+    failures: &mut Vec<String>,
+) {
+    match result {
+        Ok(res) if predicate(&res) => *passed = passed.saturating_add(1),
+        Ok(res) => failures.push(format!("{label} expected {expected_rc}, got {res:?}")),
+        Err(e) => failures.push(format!("{label} error: {e}")),
+    }
+}
+
+fn assert_gatekeeper_denial(
+    prog: &StoreWorldSsaProgram,
+    manifest: &AgentEvalManifest,
+    policy: &mut AgentEvalPolicy,
+    caller_flags: u64,
+    expected_decision: i64,
+    expected_nonce: Option<u64>,
+    label: &str,
+    passed: &mut usize,
+    failures: &mut Vec<String>,
+) {
+    check_dogfood_negative_control(
+        run_nssa_agent_eval_admit(prog, manifest, policy, caller_flags),
+        label,
+        expected_decision,
+        |dec| {
+            !dec.allowed
+                && dec.decision == expected_decision
+                && expected_nonce.is_none_or(|n| dec.updated_last_seen_nonce == n)
+        },
+        passed,
+        failures,
+    );
+}
+
 fn load_and_parse_nssa_kernel(
     repo_root: &Path,
     rel_path: &str,
@@ -271,9 +320,11 @@ fn load_and_parse_nssa_kernel(
         )
     })?;
     let prog = parse_store_world_ssa(&source).map_err(|e| {
-        DogfoodGateError::new(
+        dogfood_coded_err(
             "E_DOGFOOD_KERNEL_PARSE",
-            format!("failed parsing `{rel_path}` ({}): {}", e.code, e.message),
+            &format!("failed parsing `{rel_path}`"),
+            &e.code,
+            &e.message,
         )
     })?;
     Ok((source, prog))
@@ -284,12 +335,11 @@ fn verify_kernel_regalloc_text_bytes(
     rel_path: &str,
 ) -> Result<(usize, String), DogfoodGateError> {
     let art = compile_store_world_ssa_regalloc(source, None).map_err(|e| {
-        DogfoodGateError::new(
+        dogfood_coded_err(
             "E_DOGFOOD_LOWER_FAIL",
-            format!(
-                "regalloc compilation failed for `{rel_path}` ({}): {}",
-                e.code, e.message
-            ),
+            &format!("regalloc compilation failed for `{rel_path}`"),
+            &e.code,
+            &e.message,
         )
     })?;
     Ok((art.text_bytes.len(), art.text_blake3))
@@ -711,9 +761,11 @@ pub fn canonical_nssa_alpha_hash(
         ));
     }
     let parsed = parse_store_world_ssa(nssa_source).map_err(|e| {
-        DogfoodGateError::new(
+        dogfood_coded_err(
             "E_DOGFOOD_ALPHA_PARSE",
-            format!("failed parsing .nssa source ({}): {}", e.code, e.message),
+            "failed parsing .nssa source",
+            &e.code,
+            &e.message,
         )
     })?;
     let prep_normalized_blake3 = prep.normalized_blake3.ok_or_else(|| {
@@ -1519,21 +1571,22 @@ fn run_hygiene_stage(repo_root: &Path) -> HygieneStageSummary {
         }
     }
 
-    match eval_hygiene_scan_kernel(&prog, clean_buf, (MAX_DOGFOOD_BUFFER_BYTES as u64) + 1, 1) {
-        Ok(res) if res.return_code == -1 => {
-            negative_controls_passed = negative_controls_passed.saturating_add(1);
-        }
-        Ok(res) => failures.push(format!("oversized len control expected -1, got {res:?}")),
-        Err(e) => failures.push(format!("oversized len control error: {e}")),
-    }
-
-    match eval_hygiene_scan_kernel(&prog, clean_buf, clean_buf.len() as u64, 2) {
-        Ok(res) if res.return_code == -2 => {
-            negative_controls_passed = negative_controls_passed.saturating_add(1);
-        }
-        Ok(res) => failures.push(format!("invalid mode control expected -2, got {res:?}")),
-        Err(e) => failures.push(format!("invalid mode control error: {e}")),
-    }
+    check_dogfood_negative_control(
+        eval_hygiene_scan_kernel(&prog, clean_buf, (MAX_DOGFOOD_BUFFER_BYTES as u64) + 1, 1),
+        "oversized len control",
+        -1,
+        |res| res.return_code == -1,
+        &mut negative_controls_passed,
+        &mut failures,
+    );
+    check_dogfood_negative_control(
+        eval_hygiene_scan_kernel(&prog, clean_buf, clean_buf.len() as u64, 2),
+        "invalid mode control",
+        -2,
+        |res| res.return_code == -2,
+        &mut negative_controls_passed,
+        &mut failures,
+    );
 
     HygieneStageSummary {
         ok: failures.is_empty(),
@@ -1686,20 +1739,22 @@ fn alpha_b(%p: i64, %q: i64) -> i64 {
 
     // Fail-closed negative controls: len > 65536 (-1), flags > 1 (-2).
     let sample = b"fn f(%a: i64) -> i64 { ret %a }";
-    match eval_alpha_hash_prep_kernel(&prog, sample, (MAX_DOGFOOD_BUFFER_BYTES as u64) + 1, 0) {
-        Ok(res) if res.return_code == -1 && res.parity_verified => {
-            negative_controls_passed = negative_controls_passed.saturating_add(1);
-        }
-        Ok(res) => failures.push(format!("alpha oversized control expected -1, got {res:?}")),
-        Err(e) => failures.push(format!("alpha oversized control error: {e}")),
-    }
-    match eval_alpha_hash_prep_kernel(&prog, sample, sample.len() as u64, 2) {
-        Ok(res) if res.return_code == -2 && res.parity_verified => {
-            negative_controls_passed = negative_controls_passed.saturating_add(1);
-        }
-        Ok(res) => failures.push(format!("alpha bad-flags control expected -2, got {res:?}")),
-        Err(e) => failures.push(format!("alpha bad-flags control error: {e}")),
-    }
+    check_dogfood_negative_control(
+        eval_alpha_hash_prep_kernel(&prog, sample, (MAX_DOGFOOD_BUFFER_BYTES as u64) + 1, 0),
+        "alpha oversized control",
+        -1,
+        |res| res.return_code == -1 && res.parity_verified,
+        &mut negative_controls_passed,
+        &mut failures,
+    );
+    check_dogfood_negative_control(
+        eval_alpha_hash_prep_kernel(&prog, sample, sample.len() as u64, 2),
+        "alpha bad-flags control",
+        -2,
+        |res| res.return_code == -2 && res.parity_verified,
+        &mut negative_controls_passed,
+        &mut failures,
+    );
 
     AlphaHashStageSummary {
         ok: failures.is_empty() && parity_100 && idempotence_ok && alpha_equiv_ok,
@@ -1807,96 +1862,55 @@ fn run_gatekeeper_stage(repo_root: &Path) -> GatekeeperStageSummary {
     }
 
     // Negative control 1: Replay of exact same manifest (nonce 11 <= last_seen 11) -> -12.
-    match run_nssa_agent_eval_admit(&prog, &valid_manifest, &mut pol_live, 0) {
-        Ok(dec) if !dec.allowed && dec.decision == -12 && dec.updated_last_seen_nonce == 11 => {
-            adversarial_denials_passed = adversarial_denials_passed.saturating_add(1);
-        }
-        Ok(dec) => failures.push(format!("replay nonce control expected -12, got {dec:?}")),
-        Err(e) => failures.push(format!("replay nonce control error: {e}")),
-    }
+    assert_gatekeeper_denial(
+        &prog,
+        &valid_manifest,
+        &mut pol_live,
+        0,
+        -12,
+        Some(11),
+        "replay nonce control",
+        &mut adversarial_denials_passed,
+        &mut failures,
+    );
 
-    // Negative control 2: Digest mismatch -> -6.
+    // Negative controls 2..8: digest mismatch (-6), capability escalation (-7), stack (-8),
+    // memory (-9), fuel (-10), ISA feature-mask mismatch (-11), reserved caller flags (-13).
     let mut bad_digest = valid_manifest.clone();
     bad_digest.artifact_blake3[0] ^= 0x01;
-    let mut pol = base_policy.clone();
-    match run_nssa_agent_eval_admit(&prog, &bad_digest, &mut pol, 0) {
-        Ok(dec) if !dec.allowed && dec.decision == -6 => {
-            adversarial_denials_passed = adversarial_denials_passed.saturating_add(1);
-        }
-        Ok(dec) => failures.push(format!("digest mismatch control expected -6, got {dec:?}")),
-        Err(e) => failures.push(format!("digest mismatch control error: {e}")),
-    }
-
-    // Negative control 3: Capability escalation -> -7.
     let mut bad_cap = valid_manifest.clone();
     bad_cap.req_rights = 0b1000_0001;
-    let mut pol = base_policy.clone();
-    match run_nssa_agent_eval_admit(&prog, &bad_cap, &mut pol, 0) {
-        Ok(dec) if !dec.allowed && dec.decision == -7 => {
-            adversarial_denials_passed = adversarial_denials_passed.saturating_add(1);
-        }
-        Ok(dec) => failures.push(format!("cap escalation control expected -7, got {dec:?}")),
-        Err(e) => failures.push(format!("cap escalation control error: {e}")),
-    }
-
-    // Negative control 4: Stack budget exceeded -> -8.
     let mut bad_stack = valid_manifest.clone();
     bad_stack.req_stack_bytes = base_policy.max_stack_bytes + 1;
-    let mut pol = base_policy.clone();
-    match run_nssa_agent_eval_admit(&prog, &bad_stack, &mut pol, 0) {
-        Ok(dec) if !dec.allowed && dec.decision == -8 => {
-            adversarial_denials_passed = adversarial_denials_passed.saturating_add(1);
-        }
-        Ok(dec) => failures.push(format!("stack exceeded control expected -8, got {dec:?}")),
-        Err(e) => failures.push(format!("stack exceeded control error: {e}")),
-    }
-
-    // Negative control 5: Memory budget exceeded -> -9.
     let mut bad_mem = valid_manifest.clone();
     bad_mem.req_mem_bytes = base_policy.max_mem_bytes + 1;
-    let mut pol = base_policy.clone();
-    match run_nssa_agent_eval_admit(&prog, &bad_mem, &mut pol, 0) {
-        Ok(dec) if !dec.allowed && dec.decision == -9 => {
-            adversarial_denials_passed = adversarial_denials_passed.saturating_add(1);
-        }
-        Ok(dec) => failures.push(format!("mem exceeded control expected -9, got {dec:?}")),
-        Err(e) => failures.push(format!("mem exceeded control error: {e}")),
-    }
-
-    // Negative control 6: Fuel budget exceeded -> -10.
     let mut bad_fuel = valid_manifest.clone();
     bad_fuel.req_fuel = base_policy.max_fuel + 1;
-    let mut pol = base_policy.clone();
-    match run_nssa_agent_eval_admit(&prog, &bad_fuel, &mut pol, 0) {
-        Ok(dec) if !dec.allowed && dec.decision == -10 => {
-            adversarial_denials_passed = adversarial_denials_passed.saturating_add(1);
-        }
-        Ok(dec) => failures.push(format!("fuel exceeded control expected -10, got {dec:?}")),
-        Err(e) => failures.push(format!("fuel exceeded control error: {e}")),
-    }
-
-    // Negative control 7: ISA feature-mask mismatch -> -11.
     let mut bad_isa = valid_manifest.clone();
     bad_isa.required_isa = 0b1000_0000;
-    let mut pol = base_policy.clone();
-    match run_nssa_agent_eval_admit(&prog, &bad_isa, &mut pol, 0) {
-        Ok(dec) if !dec.allowed && dec.decision == -11 => {
-            adversarial_denials_passed = adversarial_denials_passed.saturating_add(1);
-        }
-        Ok(dec) => failures.push(format!("isa mismatch control expected -11, got {dec:?}")),
-        Err(e) => failures.push(format!("isa mismatch control error: {e}")),
-    }
 
-    // Negative control 8: Reserved caller flags non-zero -> -13.
-    let mut pol = base_policy.clone();
-    match run_nssa_agent_eval_admit(&prog, &valid_manifest, &mut pol, 2) {
-        Ok(dec) if !dec.allowed && dec.decision == -13 => {
-            adversarial_denials_passed = adversarial_denials_passed.saturating_add(1);
-        }
-        Ok(dec) => failures.push(format!(
-            "bad policy flags control expected -13, got {dec:?}"
-        )),
-        Err(e) => failures.push(format!("bad policy flags control error: {e}")),
+    let denial_cases: [(&AgentEvalManifest, u64, i64, &str); 7] = [
+        (&bad_digest, 0, -6, "digest mismatch control"),
+        (&bad_cap, 0, -7, "cap escalation control"),
+        (&bad_stack, 0, -8, "stack exceeded control"),
+        (&bad_mem, 0, -9, "mem exceeded control"),
+        (&bad_fuel, 0, -10, "fuel exceeded control"),
+        (&bad_isa, 0, -11, "isa mismatch control"),
+        (&valid_manifest, 2, -13, "bad policy flags control"),
+    ];
+    for (manifest, flags, expected_decision, label) in denial_cases {
+        let mut pol = base_policy.clone();
+        assert_gatekeeper_denial(
+            &prog,
+            manifest,
+            &mut pol,
+            flags,
+            expected_decision,
+            None,
+            label,
+            &mut adversarial_denials_passed,
+            &mut failures,
+        );
     }
 
     GatekeeperStageSummary {

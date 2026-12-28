@@ -96,6 +96,83 @@ pub const UNPKG_VERSION: u32 = 1;
 pub const UNVERIFIED_UNPKG_INTEGRITY_ONLY_EVIDENCE: &str = "UNVERIFIED_UNPKG_INTEGRITY_ONLY";
 const NPKG_MAGIC_V3_BYTES: [u8; 8] = *b"NPKG\x03\x00\x00\x00";
 
+const fn npkg_elf_kind_lower(kind: NpkgElfKind) -> &'static str {
+    match kind {
+        NpkgElfKind::Exec => "et_exec",
+        NpkgElfKind::Dyn => "et_dyn",
+    }
+}
+
+fn ensure_unpkg(cond: bool, msg: impl FnOnce() -> String) -> Result<(), WorkflowError> {
+    if cond {
+        Ok(())
+    } else {
+        Err(WorkflowError::fail(E_UNPKG_CORRUPT, msg()))
+    }
+}
+
+fn check_unpkg_blake3(slice: &[u8], expected: [u8; 32], label: &str) -> Result<(), WorkflowError> {
+    ensure_unpkg(*blake3::hash(slice).as_bytes() == expected, || {
+        format!("{label} BLAKE3 mismatch")
+    })
+}
+
+fn invalid_artifact_err(label: &str, path: &Path, detail: impl fmt::Display) -> WorkflowError {
+    WorkflowError::fail(
+        E_NCLI_INVALID_ARTIFACT,
+        format!("{label} `{}`: {detail}", path.display()),
+    )
+}
+
+fn take_path_flag(
+    args: &[String],
+    i: &mut usize,
+    flag: &str,
+    slot: &mut Option<PathBuf>,
+) -> Result<(), WorkflowError> {
+    *slot = Some(PathBuf::from(next_arg(args, i, flag)?));
+    Ok(())
+}
+
+fn try_parse_eq_path_flags(
+    arg: &str,
+    i: &mut usize,
+    specs: &mut [(&[&str], &mut Option<PathBuf>)],
+) -> bool {
+    for (prefixes, slot) in specs.iter_mut() {
+        for prefix in *prefixes {
+            if let Some(v) = arg.strip_prefix(prefix) {
+                **slot = Some(PathBuf::from(v));
+                *i += 1;
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parse_positional_or_unknown_flag<'a, T>(
+    other: &'a str,
+    i: &mut usize,
+    slot: &mut Option<T>,
+    cmd_label: &str,
+    make_val: impl FnOnce(&'a str) -> T,
+) -> Result<(), WorkflowError> {
+    if other.starts_with('-') {
+        return Err(WorkflowError::usage(format!(
+            "unknown argument `{other}` for `{cmd_label}`"
+        )));
+    }
+    if slot.is_some() {
+        return Err(WorkflowError::usage(format!(
+            "unexpected extra positional argument for `{cmd_label}`"
+        )));
+    }
+    *slot = Some(make_val(other));
+    *i += 1;
+    Ok(())
+}
+
 /// Returns `true` iff `bytes` begins with the canonical 8-byte `.unpkg` wire magic.
 pub fn is_unpkg_magic(bytes: &[u8]) -> bool {
     bytes.len() >= UNPKG_MAGIC.len() && bytes[0..UNPKG_MAGIC.len()] == UNPKG_MAGIC
@@ -277,31 +354,37 @@ impl VerifiedUnpkgView {
     }
 }
 
-fn read_le_u32(bytes: &[u8], off: usize) -> Result<u32, WorkflowError> {
+fn read_fixed<const N: usize>(
+    bytes: &[u8],
+    off: usize,
+    what: &'static str,
+) -> Result<[u8; N], WorkflowError> {
     let slice = bytes
-        .get(off..off + 4)
-        .ok_or_else(|| WorkflowError::fail(E_UNPKG_CORRUPT, "truncated u32 in .unpkg header"))?;
-    let mut arr = [0u8; 4];
+        .get(off..off + N)
+        .ok_or_else(|| WorkflowError::fail(E_UNPKG_CORRUPT, format!("truncated {what}")))?;
+    let mut arr = [0u8; N];
     arr.copy_from_slice(slice);
-    Ok(u32::from_le_bytes(arr))
+    Ok(arr)
+}
+
+fn read_le_u32(bytes: &[u8], off: usize) -> Result<u32, WorkflowError> {
+    Ok(u32::from_le_bytes(read_fixed::<4>(
+        bytes,
+        off,
+        "u32 in .unpkg header",
+    )?))
 }
 
 fn read_le_u64(bytes: &[u8], off: usize) -> Result<u64, WorkflowError> {
-    let slice = bytes
-        .get(off..off + 8)
-        .ok_or_else(|| WorkflowError::fail(E_UNPKG_CORRUPT, "truncated u64 in .unpkg header"))?;
-    let mut arr = [0u8; 8];
-    arr.copy_from_slice(slice);
-    Ok(u64::from_le_bytes(arr))
+    Ok(u64::from_le_bytes(read_fixed::<8>(
+        bytes,
+        off,
+        "u64 in .unpkg header",
+    )?))
 }
 
 fn read_arr32(bytes: &[u8], off: usize) -> Result<[u8; 32], WorkflowError> {
-    let slice = bytes
-        .get(off..off + 32)
-        .ok_or_else(|| WorkflowError::fail(E_UNPKG_CORRUPT, "truncated 32B digest in .unpkg"))?;
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(slice);
-    Ok(arr)
+    read_fixed::<32>(bytes, off, "32B digest in .unpkg")
 }
 
 fn decode_unpkg_nul_str(field: &[u8], label: &'static str) -> Result<String, WorkflowError> {
@@ -311,18 +394,10 @@ fn decode_unpkg_nul_str(field: &[u8], label: &'static str) -> Result<String, Wor
             format!(".unpkg {label} missing NUL terminator"),
         )
     })?;
-    if nul_pos == 0 {
-        return Err(WorkflowError::fail(
-            E_UNPKG_CORRUPT,
-            format!(".unpkg {label} must be non-empty"),
-        ));
-    }
-    if field[nul_pos..].iter().any(|&b| b != 0) {
-        return Err(WorkflowError::fail(
-            E_UNPKG_CORRUPT,
-            format!(".unpkg {label} has non-zero trailing padding"),
-        ));
-    }
+    ensure_unpkg(nul_pos != 0, || format!(".unpkg {label} must be non-empty"))?;
+    ensure_unpkg(!field[nul_pos..].iter().any(|&b| b != 0), || {
+        format!(".unpkg {label} has non-zero trailing padding")
+    })?;
     let s = std::str::from_utf8(&field[..nul_pos]).map_err(|_| {
         WorkflowError::fail(
             E_UNPKG_CORRUPT,
@@ -339,12 +414,9 @@ fn checked_unpkg_slice<'a>(
     name: &'static str,
 ) -> Result<&'a [u8], WorkflowError> {
     if len == 0 {
-        if off != 0 {
-            return Err(WorkflowError::fail(
-                E_UNPKG_CORRUPT,
-                format!(".unpkg empty section `{name}` has non-zero offset {off}"),
-            ));
-        }
+        ensure_unpkg(off == 0, || {
+            format!(".unpkg empty section `{name}` has non-zero offset {off}")
+        })?;
         return Ok(&[]);
     }
     let start = usize::try_from(off).map_err(|_| {
@@ -386,12 +458,9 @@ pub fn verify_unpkg_structural_bytes(bytes: &[u8]) -> Result<VerifiedUnpkgView, 
         ));
     }
     let version = read_le_u32(bytes, 8)?;
-    if version != UNPKG_VERSION {
-        return Err(WorkflowError::fail(
-            E_UNPKG_CORRUPT,
-            format!("unsupported .unpkg version {version} (expected {UNPKG_VERSION})"),
-        ));
-    }
+    ensure_unpkg(version == UNPKG_VERSION, || {
+        format!("unsupported .unpkg version {version} (expected {UNPKG_VERSION})")
+    })?;
     let flags = read_le_u32(bytes, 12)?;
     if (flags & !NPKG_KNOWN_FLAGS_MASK) != 0 {
         return Err(WorkflowError::fail(
@@ -470,12 +539,9 @@ pub fn verify_unpkg_structural_bytes(bytes: &[u8]) -> Result<VerifiedUnpkgView, 
             format!("invalid .unpkg symtab_entry_size {symtab_entry_size}"),
         ));
     }
-    if symtab_count > NPKG_MAX_SYMBOLS {
-        return Err(WorkflowError::fail(
-            E_UNPKG_CORRUPT,
-            format!(".unpkg symtab_count {symtab_count} exceeds max {NPKG_MAX_SYMBOLS}"),
-        ));
-    }
+    ensure_unpkg(symtab_count <= NPKG_MAX_SYMBOLS, || {
+        format!(".unpkg symtab_count {symtab_count} exceeds max {NPKG_MAX_SYMBOLS}")
+    })?;
     if metadata_len == 0 || metadata_len > NPKG_MAX_METADATA_BYTES {
         return Err(WorkflowError::fail(
             E_UNPKG_CORRUPT,
@@ -546,12 +612,9 @@ pub fn verify_unpkg_structural_bytes(bytes: &[u8]) -> Result<VerifiedUnpkgView, 
     regions.sort_by_key(|&(start, end, _)| (start, end));
     let mut cursor = 0usize;
     for &(start, end, name) in &regions {
-        if start < cursor {
-            return Err(WorkflowError::fail(
-                E_UNPKG_CORRUPT,
-                format!("overlapping .unpkg section `{name}`"),
-            ));
-        }
+        ensure_unpkg(start >= cursor, || {
+            format!("overlapping .unpkg section `{name}`")
+        })?;
         if bytes[cursor..start].iter().any(|&b| b != 0) {
             return Err(WorkflowError::fail(
                 E_UNPKG_CORRUPT,
@@ -567,48 +630,15 @@ pub fn verify_unpkg_structural_bytes(bytes: &[u8]) -> Result<VerifiedUnpkgView, 
         ));
     }
 
-    if *blake3::hash(symtab_slice).as_bytes() != symtab_blake3 {
-        return Err(WorkflowError::fail(
-            E_UNPKG_CORRUPT,
-            "symtab BLAKE3 mismatch",
-        ));
-    }
-    if *blake3::hash(metadata_slice).as_bytes() != metadata_blake3 {
-        return Err(WorkflowError::fail(
-            E_UNPKG_CORRUPT,
-            "metadata BLAKE3 mismatch",
-        ));
-    }
-    if *blake3::hash(exec_text_slice).as_bytes() != exec_text_blake3 {
-        return Err(WorkflowError::fail(
-            E_UNPKG_CORRUPT,
-            "exec_text BLAKE3 mismatch",
-        ));
-    }
-    if *blake3::hash(payload_slice).as_bytes() != payload_blake3 {
-        return Err(WorkflowError::fail(
-            E_UNPKG_CORRUPT,
-            "payload BLAKE3 mismatch",
-        ));
-    }
-    if artifact_blake3 != payload_blake3 {
-        return Err(WorkflowError::fail(
-            E_UNPKG_CORRUPT,
-            "artifact_blake3 != payload_blake3",
-        ));
-    }
-    if *blake3::hash(witness_slice).as_bytes() != witness_blake3 {
-        return Err(WorkflowError::fail(
-            E_UNPKG_CORRUPT,
-            "witness BLAKE3 mismatch",
-        ));
-    }
-    if *blake3::hash(approval_slice).as_bytes() != approval_blake3 {
-        return Err(WorkflowError::fail(
-            E_UNPKG_CORRUPT,
-            "approval BLAKE3 mismatch",
-        ));
-    }
+    check_unpkg_blake3(symtab_slice, symtab_blake3, "symtab")?;
+    check_unpkg_blake3(metadata_slice, metadata_blake3, "metadata")?;
+    check_unpkg_blake3(exec_text_slice, exec_text_blake3, "exec_text")?;
+    check_unpkg_blake3(payload_slice, payload_blake3, "payload")?;
+    ensure_unpkg(artifact_blake3 == payload_blake3, || {
+        "artifact_blake3 != payload_blake3".to_string()
+    })?;
+    check_unpkg_blake3(witness_slice, witness_blake3, "witness")?;
+    check_unpkg_blake3(approval_slice, approval_blake3, "approval")?;
 
     let mut symbols = Vec::with_capacity(usize::try_from(symtab_count).unwrap_or(0));
     let mut seen_single: BTreeSet<String> = BTreeSet::new();
@@ -631,12 +661,9 @@ pub fn verify_unpkg_structural_bytes(bytes: &[u8]) -> Result<VerifiedUnpkgView, 
         let end = u64::from(exec_offset)
             .checked_add(u64::from(size_bytes))
             .ok_or_else(|| WorkflowError::fail(E_UNPKG_CORRUPT, "symbol span overflow"))?;
-        if size_bytes == 0 || end > exec_text_len {
-            return Err(WorkflowError::fail(
-                E_UNPKG_CORRUPT,
-                format!("symbol `{name}` span out of exec_text bounds"),
-            ));
-        }
+        ensure_unpkg(size_bytes != 0 && end <= exec_text_len, || {
+            format!("symbol `{name}` span out of exec_text bounds")
+        })?;
         if is_fat_multi_isa {
             if !seen_fat.insert((name.clone(), isa.clone())) {
                 return Err(WorkflowError::fail(
@@ -714,12 +741,11 @@ pub fn verify_unpkg_structural_bytes(bytes: &[u8]) -> Result<VerifiedUnpkgView, 
                 ));
             }
             let s_slice = checked_unpkg_slice(payload_slice, s_off, s_len, "nfat_slice")?;
-            if *blake3::hash(s_slice).as_bytes() != s_hash {
-                return Err(WorkflowError::fail(
-                    E_UNPKG_CORRUPT,
-                    format!("NFAT slice `{}` BLAKE3 mismatch", isa_profile.as_str()),
-                ));
-            }
+            check_unpkg_blake3(
+                s_slice,
+                s_hash,
+                &format!("NFAT slice `{}`", isa_profile.as_str()),
+            )?;
             let st = usize::try_from(s_off)
                 .map_err(|_| WorkflowError::fail(E_UNPKG_CORRUPT, "NFAT offset overflow"))?;
             let en = st
@@ -966,20 +992,20 @@ pub struct WorkflowError {
 }
 
 impl WorkflowError {
-    pub fn usage(message: impl Into<String>) -> Self {
-        Self {
-            code: E_NCLI_USAGE,
-            message: message.into(),
-            exit_code: 2,
-        }
-    }
-
-    pub fn fail(code: &'static str, message: impl Into<String>) -> Self {
+    fn with_exit(code: &'static str, message: impl Into<String>, exit_code: u8) -> Self {
         Self {
             code,
             message: message.into(),
-            exit_code: 1,
+            exit_code,
         }
+    }
+
+    pub fn usage(message: impl Into<String>) -> Self {
+        Self::with_exit(E_NCLI_USAGE, message, 2)
+    }
+
+    pub fn fail(code: &'static str, message: impl Into<String>) -> Self {
+        Self::with_exit(code, message, 1)
     }
 }
 
@@ -1300,6 +1326,39 @@ pub struct VerifiedCacheHit {
     pub record: CacheEntryRecord,
     pub npkg_bytes: Option<Vec<u8>>,
     pub nld1_bytes: Option<Vec<u8>>,
+}
+
+fn evaluate_contract_preserved_cutoff(
+    prior_key: &str,
+    prior_record: &CacheEntryRecord,
+    new_layer: &RecipeLayerIdentity,
+    contract_id: String,
+    candidate_stack_bound_bytes: u64,
+    preserved_note: &str,
+    widened_note: &str,
+    reverify_note: &str,
+) -> Result<EarlyCutoffVerdict, WorkflowError> {
+    verify_caller_import_compatibility(&prior_record.identity.contract_id, new_layer)
+        .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_ARTIFACT, e.message))?;
+    if candidate_stack_bound_bytes <= prior_record.stack_bound_bytes {
+        Ok(EarlyCutoffVerdict::CallerAdmittedTighterCallee {
+            prior_cache_key: prior_key.to_string(),
+            contract_id,
+            old_stack_bytes: prior_record.stack_bound_bytes,
+            new_stack_bytes: candidate_stack_bound_bytes,
+            reason: format!(
+                "caller_admitted_under_tighter_callee: {preserved_note} (stack {}B <= {}B)",
+                candidate_stack_bound_bytes, prior_record.stack_bound_bytes
+            ),
+        })
+    } else {
+        Ok(EarlyCutoffVerdict::FullReverifyRequired {
+            reason: format!(
+                "{widened_note} ({}B > {}B): {reverify_note}",
+                candidate_stack_bound_bytes, prior_record.stack_bound_bytes
+            ),
+        })
+    }
 }
 
 /// Content-addressed `.noble-cache/` directory manager with fail-closed disk tamper detection.
@@ -1704,62 +1763,30 @@ impl NobleCacheStore {
             SemanticCutoffDecision::ContractPreservedReuseCallers {
                 contract_id,
                 abi_id: _,
-            } => {
-                verify_caller_import_compatibility(
-                    &prior_hit.record.identity.contract_id,
-                    &new_layer,
-                )
-                .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_ARTIFACT, e.message))?;
-                if candidate_stack_bound_bytes <= prior_hit.record.stack_bound_bytes {
-                    Ok(EarlyCutoffVerdict::CallerAdmittedTighterCallee {
-                        prior_cache_key: prior_key.as_str().to_string(),
-                        contract_id,
-                        old_stack_bytes: prior_hit.record.stack_bound_bytes,
-                        new_stack_bytes: candidate_stack_bound_bytes,
-                        reason: format!(
-                            "caller_admitted_under_tighter_callee: contract_id & abi_id preserved (stack {}B <= {}B)",
-                            candidate_stack_bound_bytes, prior_hit.record.stack_bound_bytes
-                        ),
-                    })
-                } else {
-                    Ok(EarlyCutoffVerdict::FullReverifyRequired {
-                        reason: format!(
-                            "callee stack bound widened ({}B > {}B): caller admission requires re-verification",
-                            candidate_stack_bound_bytes, prior_hit.record.stack_bound_bytes
-                        ),
-                    })
-                }
-            }
+            } => evaluate_contract_preserved_cutoff(
+                prior_key.as_str(),
+                &prior_hit.record,
+                &new_layer,
+                contract_id,
+                candidate_stack_bound_bytes,
+                "contract_id & abi_id preserved",
+                "callee stack bound widened",
+                "caller admission requires re-verification",
+            ),
             SemanticCutoffDecision::ContractPreservedNewAbi {
                 contract_id,
                 old_abi_id: _,
                 new_abi_id: _,
-            } => {
-                verify_caller_import_compatibility(
-                    &prior_hit.record.identity.contract_id,
-                    &new_layer,
-                )
-                .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_ARTIFACT, e.message))?;
-                if candidate_stack_bound_bytes <= prior_hit.record.stack_bound_bytes {
-                    Ok(EarlyCutoffVerdict::CallerAdmittedTighterCallee {
-                        prior_cache_key: prior_key.as_str().to_string(),
-                        contract_id,
-                        old_stack_bytes: prior_hit.record.stack_bound_bytes,
-                        new_stack_bytes: candidate_stack_bound_bytes,
-                        reason: format!(
-                            "caller_admitted_under_tighter_callee: portable contract_id preserved across tighter ABI (stack {}B <= {}B)",
-                            candidate_stack_bound_bytes, prior_hit.record.stack_bound_bytes
-                        ),
-                    })
-                } else {
-                    Ok(EarlyCutoffVerdict::FullReverifyRequired {
-                        reason: format!(
-                            "callee stack bound widened across ABI change ({}B > {}B): re-verification required",
-                            candidate_stack_bound_bytes, prior_hit.record.stack_bound_bytes
-                        ),
-                    })
-                }
-            }
+            } => evaluate_contract_preserved_cutoff(
+                prior_key.as_str(),
+                &prior_hit.record,
+                &new_layer,
+                contract_id,
+                candidate_stack_bound_bytes,
+                "portable contract_id preserved across tighter ABI",
+                "callee stack bound widened across ABI change",
+                "re-verification required",
+            ),
             SemanticCutoffDecision::FullReverifyRequired { reason } => {
                 Ok(EarlyCutoffVerdict::FullReverifyRequired { reason })
             }
@@ -2104,50 +2131,45 @@ pub fn evaluate_admission_gate(
                 depth.as_str()
             ),
         )),
-        DiagnosticOverride::AllowUnreplayedAuthOnly => {
-            if matches!(
-                depth,
-                VerificationDepth::AuthenticatedUnreplayed | VerificationDepth::SpecVerified
-            ) {
-                Ok(AdmissionEvaluation {
-                    verification_depth: depth,
-                    proof_replayed,
-                    admitted: false,
-                    diagnostic_override: override_policy,
-                    reason: "diagnostic override `--allow-unreplayed-auth-only`: admitted=false; execution remains forbidden".to_string(),
-                })
-            } else {
-                Err(WorkflowError::fail(
-                    E_NCLI_UNVERIFIED_EXEC_FORBIDDEN,
-                    format!(
-                        "`--allow-unreplayed-auth-only` does not admit `{}` artifacts",
-                        depth.as_str()
-                    ),
-                ))
-            }
-        }
-        DiagnosticOverride::AllowCompilationVerifiedOnly => {
-            if matches!(
-                depth,
-                VerificationDepth::CompilationVerified | VerificationDepth::SpecVerified
-            ) {
-                Ok(AdmissionEvaluation {
-                    verification_depth: depth,
-                    proof_replayed,
-                    admitted: false,
-                    diagnostic_override: override_policy,
-                    reason: "diagnostic override `--allow-compilation-verified-only`: admitted=false; execution remains forbidden".to_string(),
-                })
-            } else {
-                Err(WorkflowError::fail(
-                    E_NCLI_UNVERIFIED_EXEC_FORBIDDEN,
-                    format!(
-                        "`--allow-compilation-verified-only` does not admit `{}` artifacts",
-                        depth.as_str()
-                    ),
-                ))
-            }
-        }
+        DiagnosticOverride::AllowUnreplayedAuthOnly => evaluate_diagnostic_override(
+            depth,
+            proof_replayed,
+            override_policy,
+            VerificationDepth::AuthenticatedUnreplayed,
+            "--allow-unreplayed-auth-only",
+        ),
+        DiagnosticOverride::AllowCompilationVerifiedOnly => evaluate_diagnostic_override(
+            depth,
+            proof_replayed,
+            override_policy,
+            VerificationDepth::CompilationVerified,
+            "--allow-compilation-verified-only",
+        ),
+    }
+}
+
+fn evaluate_diagnostic_override(
+    depth: VerificationDepth,
+    proof_replayed: bool,
+    override_policy: DiagnosticOverride,
+    permitted_depth: VerificationDepth,
+    flag: &str,
+) -> Result<AdmissionEvaluation, WorkflowError> {
+    if depth == permitted_depth || depth == VerificationDepth::SpecVerified {
+        Ok(AdmissionEvaluation {
+            verification_depth: depth,
+            proof_replayed,
+            admitted: false,
+            diagnostic_override: override_policy,
+            reason: format!(
+                "diagnostic override `{flag}`: admitted=false; execution remains forbidden"
+            ),
+        })
+    } else {
+        Err(WorkflowError::fail(
+            E_NCLI_UNVERIFIED_EXEC_FORBIDDEN,
+            format!("`{flag}` does not admit `{}` artifacts", depth.as_str()),
+        ))
     }
 }
 
@@ -2386,46 +2408,33 @@ fn load_workflow_build_input(
 
     if decode_as_nfd1 {
         let arena = FlatDagArena::decode_nfd1(&raw_bytes).map_err(|e| {
-            WorkflowError::fail(
-                E_NCLI_INVALID_ARTIFACT,
-                format!(
-                    "invalid .nfd1 `{}` ({}): {}",
-                    resolved_input.display(),
-                    e.code,
-                    e.message
-                ),
+            invalid_artifact_err(
+                "invalid .nfd1",
+                resolved_input,
+                format!("({}): {}", e.code, e.message),
             )
         })?;
         let dag_root_digest = arena.root_digest().to_hex().as_str().to_string();
         let prog = arena.to_store_world_prog().map_err(|e| {
-            WorkflowError::fail(
-                E_NCLI_INVALID_ARTIFACT,
-                format!(
-                    "non-program .nfd1 `{}` ({}): {}",
-                    resolved_input.display(),
-                    e.code,
-                    e.message
-                ),
+            invalid_artifact_err(
+                "non-program .nfd1",
+                resolved_input,
+                format!("({}): {}", e.code, e.message),
             )
         })?;
         let nssa_src =
             render_store_world_prog_as_nssa(&prog, DEFAULT_NFD1_VIEW_FN_NAME).map_err(|e| {
-                WorkflowError::fail(
-                    E_NCLI_INVALID_ARTIFACT,
-                    format!(
-                        "failed projecting .nfd1 `{}` to canonical .nssa: {e}",
-                        resolved_input.display()
-                    ),
+                invalid_artifact_err(
+                    "failed projecting .nfd1 to canonical .nssa",
+                    resolved_input,
+                    e,
                 )
             })?;
         let parsed = parse_nssa_for_view(&nssa_src).map_err(|e| {
-            WorkflowError::fail(
-                E_NCLI_INVALID_ARTIFACT,
-                format!(
-                    "projected .nssa from `{}` failed view parse: {}",
-                    resolved_input.display(),
-                    e.message
-                ),
+            invalid_artifact_err(
+                "projected .nssa failed view parse",
+                resolved_input,
+                e.message,
             )
         })?;
         Ok(LoadedBuildInput {
@@ -2517,24 +2526,12 @@ pub fn cmd_workflow_build(
                     BuildInputMode::ForceNfd1,
                 ));
             }
-            "--project" => {
-                project_dir = Some(PathBuf::from(next_arg(args, &mut i, "--project")?));
-            }
-            "--dossier" => {
-                dossier_path = Some(PathBuf::from(next_arg(args, &mut i, "--dossier")?));
-            }
-            "--cache-dir" => {
-                cache_dir = Some(PathBuf::from(next_arg(args, &mut i, "--cache-dir")?));
-            }
-            "--npkg" => {
-                npkg_path = Some(PathBuf::from(next_arg(args, &mut i, "--npkg")?));
-            }
-            "--nld1" => {
-                nld1_path = Some(PathBuf::from(next_arg(args, &mut i, "--nld1")?));
-            }
-            "--evidence" => {
-                evidence_path = Some(PathBuf::from(next_arg(args, &mut i, "--evidence")?));
-            }
+            "--project" => take_path_flag(args, &mut i, "--project", &mut project_dir)?,
+            "--dossier" => take_path_flag(args, &mut i, "--dossier", &mut dossier_path)?,
+            "--cache-dir" => take_path_flag(args, &mut i, "--cache-dir", &mut cache_dir)?,
+            "--npkg" => take_path_flag(args, &mut i, "--npkg", &mut npkg_path)?,
+            "--nld1" => take_path_flag(args, &mut i, "--nld1", &mut nld1_path)?,
+            "--evidence" => take_path_flag(args, &mut i, "--evidence", &mut evidence_path)?,
             "--target-isa" => {
                 target_isa = next_arg(args, &mut i, "--target-isa")?;
             }
@@ -2570,24 +2567,18 @@ pub fn cmd_workflow_build(
                     }
                     explicit_input = Some((PathBuf::from(v), BuildInputMode::ForceNfd1));
                     i += 1;
-                } else if let Some(v) = other.strip_prefix("--cache-dir=") {
-                    cache_dir = Some(PathBuf::from(v));
-                    i += 1;
-                } else if let Some(v) = other.strip_prefix("--dossier=") {
-                    dossier_path = Some(PathBuf::from(v));
-                    i += 1;
-                } else if let Some(v) = other.strip_prefix("--npkg=") {
-                    npkg_path = Some(PathBuf::from(v));
-                    i += 1;
-                } else if let Some(v) = other.strip_prefix("--nld1=") {
-                    nld1_path = Some(PathBuf::from(v));
-                    i += 1;
-                } else if let Some(v) = other.strip_prefix("--evidence=") {
-                    evidence_path = Some(PathBuf::from(v));
-                    i += 1;
-                } else if let Some(v) = other.strip_prefix("--project=") {
-                    project_dir = Some(PathBuf::from(v));
-                    i += 1;
+                } else if try_parse_eq_path_flags(
+                    other,
+                    &mut i,
+                    &mut [
+                        (&["--cache-dir="], &mut cache_dir),
+                        (&["--dossier="], &mut dossier_path),
+                        (&["--npkg="], &mut npkg_path),
+                        (&["--nld1="], &mut nld1_path),
+                        (&["--evidence="], &mut evidence_path),
+                        (&["--project="], &mut project_dir),
+                    ],
+                ) {
                 } else if let Some(v) = other.strip_prefix("--target-isa=") {
                     target_isa = v.to_string();
                     i += 1;
@@ -2596,18 +2587,14 @@ pub fn cmd_workflow_build(
                         WorkflowError::usage(format!("invalid integer `--stack-bound={v}`"))
                     })?;
                     i += 1;
-                } else if other.starts_with('-') {
-                    return Err(WorkflowError::usage(format!(
-                        "unknown argument `{other}` for `noble build`"
-                    )));
                 } else {
-                    if explicit_input.is_some() {
-                        return Err(WorkflowError::usage(
-                            "unexpected extra positional argument for `noble build`",
-                        ));
-                    }
-                    explicit_input = Some((PathBuf::from(other), BuildInputMode::Auto));
-                    i += 1;
+                    parse_positional_or_unknown_flag(
+                        other,
+                        &mut i,
+                        &mut explicit_input,
+                        "noble build",
+                        |p| (PathBuf::from(p), BuildInputMode::Auto),
+                    )?;
                 }
             }
         }
@@ -2683,12 +2670,8 @@ pub fn cmd_workflow_build(
     let nld1_bytes = match nld1_path.as_deref() {
         Some(p) => {
             let bytes = read_bounded_workflow_file(p, MAX_DELTA_WIRE_BYTES as u64)?;
-            let _decoded = decode_binary_delta_export(&bytes).map_err(|e| {
-                WorkflowError::fail(
-                    E_NCLI_INVALID_ARTIFACT,
-                    format!("invalid NLD1 `{}`: {}", p.display(), e.message),
-                )
-            })?;
+            let _decoded = decode_binary_delta_export(&bytes)
+                .map_err(|e| invalid_artifact_err("invalid NLD1", p, e.message))?;
             Some(bytes)
         }
         None => None,
@@ -2967,58 +2950,40 @@ fn parse_artifact_action_args(
                 exec_diag = ExecDiagnosticMode::UnsafeDiagnosticExec;
                 i += 1;
             }
-            "--npkg" => {
-                npkg_path = Some(PathBuf::from(next_arg(args, &mut i, "--npkg")?));
-            }
-            "--cache-dir" => {
-                cache_dir = Some(PathBuf::from(next_arg(args, &mut i, "--cache-dir")?));
-            }
+            "--npkg" => take_path_flag(args, &mut i, "--npkg", &mut npkg_path)?,
+            "--cache-dir" => take_path_flag(args, &mut i, "--cache-dir", &mut cache_dir)?,
             "--cache-key" => {
                 cache_key_arg = Some(next_arg(args, &mut i, "--cache-key")?);
             }
-            "--nld1" => {
-                nld1_path = Some(PathBuf::from(next_arg(args, &mut i, "--nld1")?));
-            }
-            "--base" => {
-                base_ndjson_path = Some(PathBuf::from(next_arg(args, &mut i, "--base")?));
-            }
+            "--nld1" => take_path_flag(args, &mut i, "--nld1", &mut nld1_path)?,
+            "--base" => take_path_flag(args, &mut i, "--base", &mut base_ndjson_path)?,
             "--target-decl" => {
                 target_decl = Some(next_arg(args, &mut i, "--target-decl")?);
             }
-            "--evidence" => {
-                evidence_path = Some(PathBuf::from(next_arg(args, &mut i, "--evidence")?));
-            }
+            "--evidence" => take_path_flag(args, &mut i, "--evidence", &mut evidence_path)?,
             other => {
-                if let Some(v) = other.strip_prefix("--npkg=") {
-                    npkg_path = Some(PathBuf::from(v));
-                    i += 1;
-                } else if let Some(v) = other.strip_prefix("--cache-dir=") {
-                    cache_dir = Some(PathBuf::from(v));
-                    i += 1;
+                if try_parse_eq_path_flags(
+                    other,
+                    &mut i,
+                    &mut [
+                        (&["--npkg="], &mut npkg_path),
+                        (&["--cache-dir="], &mut cache_dir),
+                        (&["--nld1="], &mut nld1_path),
+                        (&["--base="], &mut base_ndjson_path),
+                        (&["--evidence="], &mut evidence_path),
+                    ],
+                ) {
                 } else if let Some(v) = other.strip_prefix("--cache-key=") {
                     cache_key_arg = Some(v.to_string());
                     i += 1;
-                } else if let Some(v) = other.strip_prefix("--nld1=") {
-                    nld1_path = Some(PathBuf::from(v));
-                    i += 1;
-                } else if let Some(v) = other.strip_prefix("--base=") {
-                    base_ndjson_path = Some(PathBuf::from(v));
-                    i += 1;
-                } else if let Some(v) = other.strip_prefix("--evidence=") {
-                    evidence_path = Some(PathBuf::from(v));
-                    i += 1;
-                } else if other.starts_with('-') {
-                    return Err(WorkflowError::usage(format!(
-                        "unknown argument `{other}` for `{cmd_label}`"
-                    )));
                 } else {
-                    if npkg_path.is_some() {
-                        return Err(WorkflowError::usage(format!(
-                            "unexpected extra positional argument for `{cmd_label}`"
-                        )));
-                    }
-                    npkg_path = Some(PathBuf::from(other));
-                    i += 1;
+                    parse_positional_or_unknown_flag(
+                        other,
+                        &mut i,
+                        &mut npkg_path,
+                        cmd_label,
+                        PathBuf::from,
+                    )?;
                 }
             }
         }
@@ -3251,47 +3216,32 @@ pub fn cmd_workflow_pack(
                 i += 1;
             }
             "--in" | "--npkg" | "--unpkg" | "--nsto" => {
-                input_path = Some(PathBuf::from(next_arg(args, &mut i, "--in")?));
+                take_path_flag(args, &mut i, "--in", &mut input_path)?;
             }
-            "--out" => {
-                out_path = Some(PathBuf::from(next_arg(args, &mut i, "--out")?));
-            }
-            "--nld1-dir" => {
-                nld1_dir = Some(PathBuf::from(next_arg(args, &mut i, "--nld1-dir")?));
-            }
-            "--base-ndjson" => {
-                base_ndjson = Some(PathBuf::from(next_arg(args, &mut i, "--base-ndjson")?));
-            }
+            "--out" => take_path_flag(args, &mut i, "--out", &mut out_path)?,
+            "--nld1-dir" => take_path_flag(args, &mut i, "--nld1-dir", &mut nld1_dir)?,
+            "--base-ndjson" => take_path_flag(args, &mut i, "--base-ndjson", &mut base_ndjson)?,
             other => {
-                if let Some(v) = other
-                    .strip_prefix("--in=")
-                    .or_else(|| other.strip_prefix("--npkg="))
-                    .or_else(|| other.strip_prefix("--unpkg="))
-                    .or_else(|| other.strip_prefix("--nsto="))
-                {
-                    input_path = Some(PathBuf::from(v));
-                    i += 1;
-                } else if let Some(v) = other.strip_prefix("--out=") {
-                    out_path = Some(PathBuf::from(v));
-                    i += 1;
-                } else if let Some(v) = other.strip_prefix("--nld1-dir=") {
-                    nld1_dir = Some(PathBuf::from(v));
-                    i += 1;
-                } else if let Some(v) = other.strip_prefix("--base-ndjson=") {
-                    base_ndjson = Some(PathBuf::from(v));
-                    i += 1;
-                } else if other.starts_with('-') {
-                    return Err(WorkflowError::usage(format!(
-                        "unknown argument `{other}` for `noble pack`"
-                    )));
-                } else {
-                    if input_path.is_some() {
-                        return Err(WorkflowError::usage(
-                            "unexpected extra positional argument for `noble pack`",
-                        ));
-                    }
-                    input_path = Some(PathBuf::from(other));
-                    i += 1;
+                if !try_parse_eq_path_flags(
+                    other,
+                    &mut i,
+                    &mut [
+                        (
+                            &["--in=", "--npkg=", "--unpkg=", "--nsto="],
+                            &mut input_path,
+                        ),
+                        (&["--out="], &mut out_path),
+                        (&["--nld1-dir="], &mut nld1_dir),
+                        (&["--base-ndjson="], &mut base_ndjson),
+                    ],
+                ) {
+                    parse_positional_or_unknown_flag(
+                        other,
+                        &mut i,
+                        &mut input_path,
+                        "noble pack",
+                        PathBuf::from,
+                    )?;
                 }
             }
         }
@@ -3607,37 +3557,27 @@ pub fn cmd_workflow_pack_unpkg(
                 i += 1;
             }
             "--in" | "--unpkg" | "--npkg" => {
-                input_path = Some(PathBuf::from(next_arg(args, &mut i, "--in")?));
+                take_path_flag(args, &mut i, "--in", &mut input_path)?;
             }
             "--out" | "--output" => {
-                out_path = Some(PathBuf::from(next_arg(args, &mut i, "--out")?));
+                take_path_flag(args, &mut i, "--out", &mut out_path)?;
             }
             other => {
-                if let Some(v) = other
-                    .strip_prefix("--in=")
-                    .or_else(|| other.strip_prefix("--unpkg="))
-                    .or_else(|| other.strip_prefix("--npkg="))
-                {
-                    input_path = Some(PathBuf::from(v));
-                    i += 1;
-                } else if let Some(v) = other
-                    .strip_prefix("--out=")
-                    .or_else(|| other.strip_prefix("--output="))
-                {
-                    out_path = Some(PathBuf::from(v));
-                    i += 1;
-                } else if other.starts_with('-') {
-                    return Err(WorkflowError::usage(format!(
-                        "unknown argument `{other}` for `noble pack-unpkg`"
-                    )));
-                } else {
-                    if input_path.is_some() {
-                        return Err(WorkflowError::usage(
-                            "unexpected extra positional argument for `noble pack-unpkg`",
-                        ));
-                    }
-                    input_path = Some(PathBuf::from(other));
-                    i += 1;
+                if !try_parse_eq_path_flags(
+                    other,
+                    &mut i,
+                    &mut [
+                        (&["--in=", "--unpkg=", "--npkg="], &mut input_path),
+                        (&["--out=", "--output="], &mut out_path),
+                    ],
+                ) {
+                    parse_positional_or_unknown_flag(
+                        other,
+                        &mut i,
+                        &mut input_path,
+                        "noble pack-unpkg",
+                        PathBuf::from,
+                    )?;
                 }
             }
         }
@@ -3913,21 +3853,16 @@ pub fn cmd_workflow_inspect(args: &[String]) -> Result<(), WorkflowError> {
                 i += 1;
             }
             flag @ ("--npkg" | "--unpkg" | "--nssa" | "--cache-dir" | "--dossier") => {
-                target = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
+                take_path_flag(args, &mut i, flag, &mut target)?;
             }
             other => {
-                if other.starts_with('-') {
-                    return Err(WorkflowError::usage(format!(
-                        "unknown argument `{other}` for `noble inspect`"
-                    )));
-                }
-                if target.is_some() {
-                    return Err(WorkflowError::usage(
-                        "unexpected extra positional argument for `noble inspect`",
-                    ));
-                }
-                target = Some(PathBuf::from(other));
-                i += 1;
+                parse_positional_or_unknown_flag(
+                    other,
+                    &mut i,
+                    &mut target,
+                    "noble inspect",
+                    PathBuf::from,
+                )?;
             }
         }
     }
@@ -4020,10 +3955,7 @@ pub fn cmd_workflow_inspect(args: &[String]) -> Result<(), WorkflowError> {
             ));
         } else if is_unpkg_magic(&bytes) || has_unpkg_extension(&path) {
             let view = verify_unpkg_structural_bytes(&bytes)?;
-            let elf_kind = match view.elf_kind() {
-                NpkgElfKind::Exec => "et_exec",
-                NpkgElfKind::Dyn => "et_dyn",
-            };
+            let elf_kind = npkg_elf_kind_lower(view.elf_kind());
             json!({
                 "ok": true,
                 "command": "inspect",
@@ -4048,10 +3980,7 @@ pub fn cmd_workflow_inspect(args: &[String]) -> Result<(), WorkflowError> {
             let view = verify_npkg_v3_structural_bytes(&bytes)
                 .map_err(|e| WorkflowError::fail(e.code, format!("invalid .npkg v3: {e}")))?;
             let (depth, spec_id) = inspect_npkg_embedded_depth(view.metadata_slice());
-            let elf_kind = match view.elf_kind() {
-                NpkgElfKind::Exec => "et_exec",
-                NpkgElfKind::Dyn => "et_dyn",
-            };
+            let elf_kind = npkg_elf_kind_lower(view.elf_kind());
             json!({
                 "ok": true,
                 "command": "inspect",
@@ -4077,10 +4006,7 @@ pub fn cmd_workflow_inspect(args: &[String]) -> Result<(), WorkflowError> {
                 WorkflowError::fail(E_NCLI_INVALID_ARTIFACT, format!("invalid .npkg: {e}"))
             })?;
             let (depth, spec_id) = inspect_npkg_embedded_depth(view.metadata_slice());
-            let elf_kind = match view.elf_kind() {
-                NpkgElfKind::Exec => "et_exec",
-                NpkgElfKind::Dyn => "et_dyn",
-            };
+            let elf_kind = npkg_elf_kind_lower(view.elf_kind());
             json!({
                 "ok": true,
                 "command": "inspect",

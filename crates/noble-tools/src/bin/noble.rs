@@ -147,29 +147,48 @@ struct CliError {
 }
 
 impl CliError {
-    fn usage(message: impl Into<String>) -> Self {
-        Self {
-            code: "E_NOBLE_CLI_USAGE",
-            message: message.into(),
-            exit_code: 2,
-        }
-    }
-
-    fn fail(code: &'static str, message: impl Into<String>) -> Self {
+    fn with_exit(code: &'static str, message: impl Into<String>, exit_code: u8) -> Self {
         Self {
             code,
             message: message.into(),
-            exit_code: 1,
+            exit_code,
         }
     }
 
-    fn help(cmd: &str) -> Self {
-        Self {
-            code: "E_NOBLE_CLI_HELP",
-            message: format!("see usage for `{cmd}`"),
-            exit_code: 0,
-        }
+    fn usage(message: impl Into<String>) -> Self {
+        Self::with_exit("E_NOBLE_CLI_USAGE", message, 2)
     }
+
+    fn fail(code: &'static str, message: impl Into<String>) -> Self {
+        Self::with_exit(code, message, 1)
+    }
+
+    fn help(cmd: &str) -> Self {
+        Self::with_exit("E_NOBLE_CLI_HELP", format!("see usage for `{cmd}`"), 0)
+    }
+}
+
+fn ensure_cli_usage(cond: bool, msg: impl FnOnce() -> String) -> Result<(), CliError> {
+    if cond {
+        Ok(())
+    } else {
+        Err(CliError::usage(msg()))
+    }
+}
+
+fn cli_coded_err(code: &'static str, context: &str, sub_code: &str, sub_msg: &str) -> CliError {
+    CliError::fail(code, format!("{context} ({sub_code}): {sub_msg}"))
+}
+
+const fn npkg_elf_kind_upper(kind: NpkgElfKind) -> &'static str {
+    match kind {
+        NpkgElfKind::Exec => "ET_EXEC",
+        NpkgElfKind::Dyn => "ET_DYN",
+    }
+}
+
+fn strip_nssa_line_comment(line: &str) -> &str {
+    line.split_once("//").map_or(line, |(code, _)| code)
 }
 
 fn ensure_cli_ok(
@@ -182,6 +201,71 @@ fn ensure_cli_ok(
     } else {
         Err(CliError::fail(code, msg()))
     }
+}
+
+fn ensure_promote_return_eq(
+    label: &str,
+    expected_rc: i64,
+    orig_rc: u64,
+    prom_rc: u64,
+) -> Result<(), CliError> {
+    let expected_u64 = expected_rc as u64;
+    ensure_cli_ok(
+        orig_rc == expected_u64 && prom_rc == expected_u64,
+        "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+        || {
+            format!(
+                "{label}: return mismatch (expected={expected_rc}, original={}, promoted={})",
+                orig_rc as i64, prom_rc as i64
+            )
+        },
+    )
+}
+
+fn ensure_golden_tamper_rejected(
+    canonical: &str,
+    digest_hex: &str,
+    tampered_parse_err_code: impl FnOnce(&[u8]) -> Option<&'static str>,
+    expected_err_code: &'static str,
+    fail_code: &'static str,
+    field_name: &str,
+) -> Result<(), CliError> {
+    let mut bad_chars: Vec<char> = digest_hex.chars().collect();
+    bad_chars[0] = if bad_chars[0] == '0' { '1' } else { '0' };
+    let bad_hex: String = bad_chars.into_iter().collect();
+    let tampered = canonical.replace(digest_hex, &bad_hex);
+    ensure_cli_ok(
+        tampered_parse_err_code(tampered.as_bytes()) == Some(expected_err_code),
+        fail_code,
+        || format!("negative control failed: tampered {field_name} was not rejected"),
+    )
+}
+
+fn ensure_regular_file_type(meta: &fs::Metadata, path: &Path, desc: &str) -> Result<(), CliError> {
+    ensure_cli_ok(
+        meta.file_type().is_file(),
+        "E_NOBLE_NOT_REGULAR_FILE",
+        || format!("{desc}: `{}`", path.display()),
+    )
+}
+
+fn ensure_cmd_output_ok(
+    out: &std::process::Output,
+    code: &'static str,
+    prefix: &str,
+    include_stdout: bool,
+) -> Result<(), CliError> {
+    ensure_cli_ok(out.status.success(), code, || {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if include_stdout {
+            format!(
+                "{prefix}: stdout={} stderr={stderr}",
+                String::from_utf8_lossy(&out.stdout),
+            )
+        } else {
+            format!("{prefix}: {stderr}")
+        }
+    })
 }
 
 fn ensure_promote_eq<T: PartialEq + ?Sized>(
@@ -1382,19 +1466,14 @@ fn validate_golden_noble_recipe_v1() -> Result<String, CliError> {
     }
 
     // Negative control: 1-char tampered recipe_blake3 MUST fail closed with E_RECIPE_DIGEST_MISMATCH.
-    let mut bad_hex: Vec<char> = parsed.recipe_blake3.chars().collect();
-    bad_hex[0] = if bad_hex[0] == '0' { '1' } else { '0' };
-    let bad_digest: String = bad_hex.into_iter().collect();
-    let tampered = canonical.replace(&parsed.recipe_blake3, &bad_digest);
-    match NobleRecipeV1::from_json_bytes(tampered.as_bytes()) {
-        Err(err) if err.code == E_RECIPE_DIGEST_MISMATCH => {}
-        _ => {
-            return Err(CliError::fail(
-                "E_SCHEMA_GOLDEN_RECIPE_INVALID",
-                "negative control failed: tampered recipe_blake3 was not rejected",
-            ));
-        }
-    }
+    ensure_golden_tamper_rejected(
+        &canonical,
+        &parsed.recipe_blake3,
+        |b| NobleRecipeV1::from_json_bytes(b).err().map(|e| e.code),
+        E_RECIPE_DIGEST_MISMATCH,
+        "E_SCHEMA_GOLDEN_RECIPE_INVALID",
+        "recipe_blake3",
+    )?;
     Ok(parsed.recipe_blake3)
 }
 
@@ -1485,19 +1564,18 @@ fn validate_golden_npkg_recipe_provenance_v1() -> Result<String, CliError> {
     }
 
     // Negative control: 1-char tampered provenance_blake3 MUST fail closed.
-    let mut bad_chars: Vec<char> = prov.provenance_blake3.chars().collect();
-    bad_chars[0] = if bad_chars[0] == '0' { '1' } else { '0' };
-    let bad_hex: String = bad_chars.into_iter().collect();
-    let tampered = canonical.replace(&prov.provenance_blake3, &bad_hex);
-    match NpkgRecipeProvenanceV1::from_json_bytes(tampered.as_bytes()) {
-        Err(err) if err.code == E_NPKG_RECIPE_DIGEST_MISMATCH => {}
-        _ => {
-            return Err(CliError::fail(
-                "E_SCHEMA_GOLDEN_NPKG_PROV_INVALID",
-                "negative control failed: tampered provenance_blake3 was not rejected",
-            ));
-        }
-    }
+    ensure_golden_tamper_rejected(
+        &canonical,
+        &prov.provenance_blake3,
+        |b| {
+            NpkgRecipeProvenanceV1::from_json_bytes(b)
+                .err()
+                .map(|e| e.code)
+        },
+        E_NPKG_RECIPE_DIGEST_MISMATCH,
+        "E_SCHEMA_GOLDEN_NPKG_PROV_INVALID",
+        "provenance_blake3",
+    )?;
 
     Ok(prov.provenance_blake3)
 }
@@ -1564,19 +1642,18 @@ fn validate_golden_npkg_compact_witness_v1() -> Result<String, CliError> {
 
     // Negative control: 1-char tampered witness_blake3 MUST fail closed.
     let trace_json = trace.to_canonical_json();
-    let mut bad_chars: Vec<char> = trace.witness_blake3.chars().collect();
-    bad_chars[0] = if bad_chars[0] == '0' { '1' } else { '0' };
-    let bad_hex: String = bad_chars.into_iter().collect();
-    let tampered = trace_json.replace(&trace.witness_blake3, &bad_hex);
-    match NpkgCompactWitnessV1::from_json_bytes(tampered.as_bytes()) {
-        Err(err) if err.code == E_NPKG_WITNESS_DIGEST_MISMATCH => {}
-        _ => {
-            return Err(CliError::fail(
-                "E_SCHEMA_GOLDEN_COMPACT_WITNESS_INVALID",
-                "negative control failed: tampered witness_blake3 was not rejected",
-            ));
-        }
-    }
+    ensure_golden_tamper_rejected(
+        &trace_json,
+        &trace.witness_blake3,
+        |b| {
+            NpkgCompactWitnessV1::from_json_bytes(b)
+                .err()
+                .map(|e| e.code)
+        },
+        E_NPKG_WITNESS_DIGEST_MISMATCH,
+        "E_SCHEMA_GOLDEN_COMPACT_WITNESS_INVALID",
+        "witness_blake3",
+    )?;
 
     let mut h = blake3::Hasher::new();
     h.update(SCHEMA_NPKG_COMPACT_WITNESS_V1.as_bytes());
@@ -1598,15 +1675,11 @@ fn write_regular_file_no_symlink(path: &Path, bytes: &[u8], label: &str) -> Resu
                 ),
             ));
         }
-        if !meta.file_type().is_file() {
-            return Err(CliError::fail(
-                "E_NOBLE_NOT_REGULAR_FILE",
-                format!(
-                    "refusing to write non-regular file for {label}: `{}`",
-                    path.display()
-                ),
-            ));
-        }
+        ensure_regular_file_type(
+            &meta,
+            path,
+            &format!("refusing to write non-regular file for {label}"),
+        )?;
     }
     let mut open_opts = fs::OpenOptions::new();
     open_opts.write(true).create(true).truncate(true);
@@ -1651,12 +1724,7 @@ fn read_regular_file_bounded(
             format!("refusing to read symlink for {label}: `{}`", path.display()),
         ));
     }
-    if !meta.file_type().is_file() {
-        return Err(CliError::fail(
-            "E_NOBLE_NOT_REGULAR_FILE",
-            format!("{label} is not a regular file: `{}`", path.display()),
-        ));
-    }
+    ensure_regular_file_type(&meta, path, &format!("{label} is not a regular file"))?;
     if meta.len() > max_bytes {
         return Err(CliError::fail(
             "E_NOBLE_FILE_TOO_LARGE",
@@ -1687,15 +1755,11 @@ fn read_regular_file_bounded(
             format!("failed to fstat {label} `{}`: {e}", path.display()),
         )
     })?;
-    if !opened_meta.file_type().is_file() {
-        return Err(CliError::fail(
-            "E_NOBLE_NOT_REGULAR_FILE",
-            format!(
-                "{label} is not a regular file after open: `{}`",
-                path.display()
-            ),
-        ));
-    }
+    ensure_regular_file_type(
+        &opened_meta,
+        path,
+        &format!("{label} is not a regular file after open"),
+    )?;
     let cap = usize::try_from(meta.len()).unwrap_or(0);
     let mut buf = Vec::with_capacity(cap);
     let limit = max_bytes.saturating_add(1);
@@ -1781,10 +1845,7 @@ fn cmd_inspect_npkg(args: &[String]) -> Result<(), CliError> {
     } else {
         "single_isa_v3"
     };
-    let elf_kind_str = match view.elf_kind() {
-        NpkgElfKind::Exec => "ET_EXEC",
-        NpkgElfKind::Dyn => "ET_DYN",
-    };
+    let elf_kind_str = npkg_elf_kind_upper(view.elf_kind());
     const HONEST_NOTICE: &str = "Structural inspection ONLY — inspection is NOT authentication, replay, or execution admission. Run `noble verify` / `noble run` with a base checkpoint to replay embedded NLD1 proofs before execution.";
 
     let symbols_json: Vec<Value> = view
@@ -1948,10 +2009,7 @@ fn cmd_inspect_unpkg(args: &[String]) -> Result<(), CliError> {
     let bytes = read_regular_file_bounded(&path, NPKG_MAX_FILE_BYTES, "unpkg container")?;
     let view = verify_unpkg_structural_bytes(&bytes).map_err(map_workflow_err)?;
 
-    let elf_kind_str = match view.elf_kind() {
-        NpkgElfKind::Exec => "ET_EXEC",
-        NpkgElfKind::Dyn => "ET_DYN",
-    };
+    let elf_kind_str = npkg_elf_kind_upper(view.elf_kind());
     const UNPKG_NOTICE: &str = "UNVERIFIED .unpkg structural BLAKE3 integrity inspection ONLY — carries zero proofs, admitted=false, and is NEVER executed by `noble run`.";
 
     let symbols_json: Vec<Value> = view
@@ -2460,11 +2518,9 @@ fn parse_flag_value(
     }
     let eq_prefix = format!("{flag}=");
     if let Some(val) = cur.strip_prefix(&eq_prefix) {
-        if val.is_empty() {
-            return Err(CliError::usage(format!(
-                "{flag}= requires a non-empty value"
-            )));
-        }
+        ensure_cli_usage(!val.is_empty(), || {
+            format!("{flag}= requires a non-empty value")
+        })?;
         *idx += 1;
         return Ok(Some(val.to_string()));
     }
@@ -3625,15 +3681,12 @@ fn cmd_npkg_inspect_witness(args: &[String]) -> Result<(), CliError> {
     let npkg_bytes = read_regular_file_bounded(&npkg_file, NPKG_MAX_FILE_BYTES, "npkg container")?;
     let view = open_verified_npkg_view(&npkg_bytes, "npkg")?;
     let witness_bytes = view.witness_slice();
-    if witness_bytes.is_empty() {
-        return Err(CliError::fail(
-            "E_NPKG_WITNESS_MISSING",
-            format!(
-                ".npkg container `{}` has no embedded witness section",
-                npkg_file.display()
-            ),
-        ));
-    }
+    ensure_cli_ok(!witness_bytes.is_empty(), "E_NPKG_WITNESS_MISSING", || {
+        format!(
+            ".npkg container `{}` has no embedded witness section",
+            npkg_file.display()
+        )
+    })?;
 
     let compact = NpkgCompactWitnessV1::from_json_bytes(witness_bytes)
         .map_err(|e| CliError::fail(e.code, format!("invalid compact witness: {e}")))?;
@@ -4031,11 +4084,22 @@ fn nssa_check_err(code: &'static str, line: usize, col: usize, msg: impl Into<St
     CliError::fail(code, format!("line {line}:{col}: {}", msg.into()))
 }
 
+fn ensure_nssa_check_ok(
+    cond: bool,
+    code: &'static str,
+    line: usize,
+    col: usize,
+    msg: impl FnOnce() -> String,
+) -> Result<(), CliError> {
+    if cond {
+        Ok(())
+    } else {
+        Err(nssa_check_err(code, line, col, msg()))
+    }
+}
+
 fn nssa_strip_comment_with_col(raw: &str) -> (usize, &str) {
-    let code = match raw.find("//") {
-        Some(idx) => &raw[..idx],
-        None => raw,
-    };
+    let code = strip_nssa_line_comment(raw);
     let lead = code.bytes().take_while(|b| b.is_ascii_whitespace()).count();
     (lead.saturating_add(1), code.trim())
 }
@@ -4132,14 +4196,9 @@ fn nssa_parse_arg_idx(tok: &str, line: usize, col: usize) -> Result<usize, CliEr
             format!("@pre arg index {raw} out of range (0..4)"),
         )
     })?;
-    if idx >= 4 {
-        return Err(nssa_check_err(
-            "E_SW_PARSE",
-            line,
-            col,
-            format!("@pre arg index {idx} out of range (0..4)"),
-        ));
-    }
+    ensure_nssa_check_ok(idx < 4, "E_SW_PARSE", line, col, || {
+        format!("@pre arg index {idx} out of range (0..4)")
+    })?;
     Ok(idx)
 }
 
@@ -4236,14 +4295,13 @@ impl NssaStaticChecker {
 
     fn lookup_var(&self, name: &str, line: usize, col: usize) -> Result<String, CliError> {
         let key = nssa_validate_var(name, line, col)?;
-        if !self.defined.contains(&key) {
-            return Err(nssa_check_err(
-                "E_SW_UNINIT_VAR",
-                line,
-                col,
-                format!("read of unassigned SSA variable `{name}`"),
-            ));
-        }
+        ensure_nssa_check_ok(
+            self.defined.contains(&key),
+            "E_SW_UNINIT_VAR",
+            line,
+            col,
+            || format!("read of unassigned SSA variable `{name}`"),
+        )?;
         Ok(key)
     }
 
@@ -4432,14 +4490,9 @@ impl NssaStaticChecker {
                     "function header must specify `-> i64 {`",
                 )
             })?;
-        if ret_ty != "i64" {
-            return Err(nssa_check_err(
-                "E_SW_PARSE",
-                line_no,
-                col_no,
-                format!("StoreWorld functions must return `i64`, got `{ret_ty}`"),
-            ));
-        }
+        ensure_nssa_check_ok(ret_ty == "i64", "E_SW_PARSE", line_no, col_no, || {
+            format!("StoreWorld functions must return `i64`, got `{ret_ty}`")
+        })?;
         let params_str = rest[open_paren.saturating_add(1)..close_paren].trim();
         if params_str.is_empty() {
             return Err(nssa_check_err(
@@ -4743,14 +4796,9 @@ impl NssaStaticChecker {
         let mut any_secret = false;
         if !args_str.is_empty() {
             for raw_arg in args_str.split(',') {
-                if argc >= 4 {
-                    return Err(nssa_check_err(
-                        "E_SW_PARSE",
-                        line,
-                        col,
-                        format!("{kind} passes >4 args (System V ABI max is 4)"),
-                    ));
-                }
+                ensure_nssa_check_ok(argc < 4, "E_SW_PARSE", line, col, || {
+                    format!("{kind} passes >4 args (System V ABI max is 4)")
+                })?;
                 let (_, sec, _) = self.resolve_operand(raw_arg.trim(), line, col)?;
                 if sec {
                     any_secret = true;
@@ -5338,16 +5386,12 @@ fn set_unique_slot<T>(
     cmd_name: &str,
     make: impl FnOnce() -> T,
 ) -> Result<(), CliError> {
-    if empty {
-        return Err(CliError::usage(format!(
-            "{flag} requires a non-empty {empty_kind} for `{cmd_name}`"
-        )));
-    }
-    if slot.is_some() {
-        return Err(CliError::usage(format!(
-            "duplicate {flag} argument for `{cmd_name}`"
-        )));
-    }
+    ensure_cli_usage(!empty, || {
+        format!("{flag} requires a non-empty {empty_kind} for `{cmd_name}`")
+    })?;
+    ensure_cli_usage(slot.is_none(), || {
+        format!("duplicate {flag} argument for `{cmd_name}`")
+    })?;
     *slot = Some(make());
     Ok(())
 }
@@ -5519,11 +5563,9 @@ fn parse_cli_flags(
                 }
                 CliFlagTarget::UniqueU64 { expected, slot } => {
                     if let Some((val, _)) = match_value_flag(args, &mut i, flag, expected)? {
-                        if slot.is_some() {
-                            return Err(CliError::usage(format!(
-                                "duplicate {flag} argument for `{cmd_name}`"
-                            )));
-                        }
+                        ensure_cli_usage(slot.is_none(), || {
+                            format!("duplicate {flag} argument for `{cmd_name}`")
+                        })?;
                         **slot = Some(parse_u64_cli_arg(flag, val)?);
                         handled = true;
                         break;
@@ -6689,14 +6731,14 @@ fn cmd_guard_nssa(args: &[String]) -> Result<u8, CliError> {
         }
     }
 
-    let validated_cache = match &cache_path {
-        Some(p) => Some(load_validated_valence_cache_file(p)?),
-        None => None,
-    };
-    let validated_hints = match &hints_path {
-        Some(p) => Some(load_validated_distilled_hints_file(p)?),
-        None => None,
-    };
+    let validated_cache = cache_path
+        .as_deref()
+        .map(load_validated_valence_cache_file)
+        .transpose()?;
+    let validated_hints = hints_path
+        .as_deref()
+        .map(load_validated_distilled_hints_file)
+        .transpose()?;
 
     if use_stdin {
         if file_paths.len() > 1 || (stdin_label.is_some() && !file_paths.is_empty()) {
@@ -6989,28 +7031,23 @@ fn lower_for_build_verified(
         if let Some(s) = temp_scratch {
             let _ = fs::remove_dir_all(&s);
         }
-        if !run.status.success() {
-            return Err(CliError::fail(
-                "E_BUILD_VERIFIED_LOWER",
-                format!(
-                    "noble-lower compile-store-world-regalloc failed: {}{}",
-                    String::from_utf8_lossy(&run.stdout).trim(),
-                    String::from_utf8_lossy(&run.stderr).trim(),
-                ),
-            ));
-        }
+        ensure_cmd_output_ok(
+            &run,
+            "E_BUILD_VERIFIED_LOWER",
+            "noble-lower compile-store-world-regalloc failed",
+            true,
+        )?;
     }
 
     // In-process fallback using the same `noble_lower::store_world_regalloc` compiler crate.
     let art =
         noble_lower::store_world_regalloc::compile_store_world_ssa_regalloc(exec_source, None)
             .map_err(|e| {
-                CliError::fail(
+                cli_coded_err(
                     "E_BUILD_VERIFIED_LOWER",
-                    format!(
-                        "noble-lower regalloc lowering failed ({}): {}",
-                        e.code, e.message
-                    ),
+                    "noble-lower regalloc lowering failed",
+                    &e.code,
+                    &e.message,
                 )
             })?;
     let mut out_bin_str = None;
@@ -7102,14 +7139,14 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
         )
     })?;
 
-    let validated_cache = match &cache_path {
-        Some(p) => Some(load_validated_valence_cache_file(p)?),
-        None => None,
-    };
-    let validated_hints = match &hints_path {
-        Some(p) => Some(load_validated_distilled_hints_file(p)?),
-        None => None,
-    };
+    let validated_cache = cache_path
+        .as_deref()
+        .map(load_validated_valence_cache_file)
+        .transpose()?;
+    let validated_hints = hints_path
+        .as_deref()
+        .map(load_validated_distilled_hints_file)
+        .transpose()?;
 
     // Stage 1: <50ms guard-nssa + FastVC pre-check (fail-closed BEFORE codegen!)
     let guard_report = guard_nssa_with_fastvc_cache_and_hints(
@@ -7948,15 +7985,18 @@ fn load_ouroboros_kernels_for_cli(
                 })?;
                 map.insert(spec.node_id.to_string(), bytes);
                 loaded = loaded.saturating_add(1);
-            } else if explicit_repo_root.is_some() {
-                return Err(CliError::fail(
+            } else {
+                ensure_cli_ok(
+                    explicit_repo_root.is_none(),
                     "E_OUROBOROS_KERNEL_MISSING",
-                    format!(
-                        "missing canonical .nssa kernel `{}` under --repo-root `{}`",
-                        spec.kernel_rel_path,
-                        root.display()
-                    ),
-                ));
+                    || {
+                        format!(
+                            "missing canonical .nssa kernel `{}` under --repo-root `{}`",
+                            spec.kernel_rel_path,
+                            root.display()
+                        )
+                    },
+                )?;
             }
         }
     }
@@ -8318,9 +8358,9 @@ struct StoreLiveIndexEntry {
 
 fn parse_u64_cli_arg(flag: &str, raw: &str) -> Result<u64, CliError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(CliError::usage(format!("{flag} requires a u64 value")));
-    }
+    ensure_cli_usage(!trimmed.is_empty(), || {
+        format!("{flag} requires a u64 value")
+    })?;
     if let Some(hex) = trimmed
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
@@ -8340,11 +8380,9 @@ fn set_unique_u64_arg(
     flag: &str,
     raw: &str,
 ) -> Result<(), CliError> {
-    if slots[idx].is_some() {
-        return Err(CliError::usage(format!(
-            "duplicate {flag} argument for `noble store exec-live`"
-        )));
-    }
+    ensure_cli_usage(slots[idx].is_none(), || {
+        format!("duplicate {flag} argument for `noble store exec-live`")
+    })?;
     slots[idx] = Some(parse_u64_cli_arg(flag, raw)?);
     Ok(())
 }
@@ -8419,28 +8457,12 @@ fn write_file_atomic_checked(dest: &Path, bytes: &[u8]) -> Result<(), CliError> 
 fn compute_store_live_identities(
     prog: &noble_ssa_ast::StoreWorldSsaProgram,
 ) -> Result<([u8; 32], [u8; 32], [u8; 32]), CliError> {
-    let spec_id = decode_hex32_strict(prog.ssa_blake3()).map_err(|e| {
-        CliError::fail(
-            "E_STORE_IDENTITY",
-            format!("invalid ssa_blake3 digest: {e}"),
-        )
-    })?;
-
-    let mut contract_hasher = blake3::Hasher::new();
-    contract_hasher.update(b"noble-contract/v1\0");
-    contract_hasher.update(&spec_id);
-    contract_hasher.update(&(prog.arity() as u64).to_le_bytes());
-    contract_hasher.update(&(prog.num_slots() as u64).to_le_bytes());
-    contract_hasher.update(&(prog.ret_slot() as u64).to_le_bytes());
-    let contract_id = *contract_hasher.finalize().as_bytes();
-
-    let mut abi_hasher = blake3::Hasher::new();
-    abi_hasher.update(b"noble-abi/v1\0");
-    abi_hasher.update(&contract_id);
-    abi_hasher.update(b"x86_64-baseline\0sysv_amd64");
-    let abi_id = *abi_hasher.finalize().as_bytes();
-
-    Ok((spec_id, contract_id, abi_id))
+    noble_tools::rsi_store_loop::compute_store_world_4layer_identities(
+        prog,
+        None,
+        b"x86_64-baseline\0sysv_amd64",
+    )
+    .map_err(|e| CliError::fail("E_STORE_IDENTITY", e))
 }
 
 fn store_live_kernel_limits() -> KernelCheckLimits {
@@ -8548,17 +8570,15 @@ fn compile_and_export_lean_module(
                 format!("failed spawning `{}`: {e}", lean_bin.display()),
             )
         })?;
-    if !lean_out.status.success() {
-        return Err(CliError::fail(
-            "E_STORE_LEAN_COMPILE",
-            format!(
-                "lean failed compiling `{module_name}` ({}): stdout={} stderr={}",
-                lean_out.status,
-                String::from_utf8_lossy(&lean_out.stdout),
-                String::from_utf8_lossy(&lean_out.stderr),
-            ),
-        ));
-    }
+    ensure_cmd_output_ok(
+        &lean_out,
+        "E_STORE_LEAN_COMPILE",
+        &format!(
+            "lean failed compiling `{module_name}` ({})",
+            lean_out.status
+        ),
+        true,
+    )?;
 
     let mut cmd = Command::new(leanexport_bin);
     cmd.arg(module_name)
@@ -8574,16 +8594,12 @@ fn compile_and_export_lean_module(
             format!("failed spawning `{}`: {e}", leanexport_bin.display()),
         )
     })?;
-    if !exp_out.status.success() {
-        return Err(CliError::fail(
-            "E_STORE_LEANEXPORT_FAILED",
-            format!(
-                "leanexport failed for `{module_name}` ({}): {}",
-                exp_out.status,
-                String::from_utf8_lossy(&exp_out.stderr),
-            ),
-        ));
-    }
+    ensure_cmd_output_ok(
+        &exp_out,
+        "E_STORE_LEANEXPORT_FAILED",
+        &format!("leanexport failed for `{module_name}` ({})", exp_out.status),
+        false,
+    )?;
     String::from_utf8(exp_out.stdout).map_err(|e| {
         CliError::fail(
             "E_STORE_LEANEXPORT_UTF8",
@@ -8682,15 +8698,12 @@ fn load_or_init_store_live_lean_base(
         )?;
         (b, s)
     } else {
-        if !allow_build {
-            return Err(CliError::fail(
-                "E_STORE_BASE_MISSING",
-                format!(
-                    "cached Lean base artifacts missing under `{}` on warm cache lookup",
-                    base_dir.display()
-                ),
-            ));
-        }
+        ensure_cli_ok(allow_build, "E_STORE_BASE_MISSING", || {
+            format!(
+                "cached Lean base artifacts missing under `{}` on warm cache lookup",
+                base_dir.display()
+            )
+        })?;
         let (lean_bin, leanexport_bin) = find_lean_and_export_bins()?;
         fs::create_dir_all(&base_dir).map_err(|e| {
             CliError::fail(
@@ -9184,9 +9197,11 @@ fn run_store_live_exec_core(
         )
     })?;
     let prog = parse_store_world_ssa(&source).map_err(|e| {
-        CliError::fail(
+        cli_coded_err(
             "E_SW_PARSE",
-            format!("failed parsing .nssa kernel ({}): {}", e.code, e.message),
+            "failed parsing .nssa kernel",
+            &e.code,
+            &e.message,
         )
     })?;
     if !prog.callees().is_empty() || !prog.sw_callees().is_empty() || !prog.sw_imports().is_empty()
@@ -9315,12 +9330,11 @@ fn run_store_live_exec_core(
         // Cold path: compile `.nssa` -> x86-64 via `noble-lower`, build real `.npkg` v3 with
         // Lean 4.35 `NLD1` code-bound proof, verify Bao + Verus, and persist atomically!
         let art = compile_store_world_ssa_regalloc(&source, None).map_err(|e| {
-            CliError::fail(
+            cli_coded_err(
                 "E_STORE_LOWER_FAILED",
-                format!(
-                    "noble-lower regalloc compilation failed ({}): {}",
-                    e.code, e.message
-                ),
+                "noble-lower regalloc compilation failed",
+                &e.code,
+                &e.message,
             )
         })?;
         if art.text_bytes.is_empty() {
@@ -10214,10 +10228,7 @@ fn alpha_normalize_nssa_block(block_text: &str) -> String {
     let mut var_map: BTreeMap<String, usize> = BTreeMap::new();
     let mut out = String::with_capacity(block_text.len());
     for raw_line in block_text.lines() {
-        let code_line = match raw_line.find("//") {
-            Some(pos) => &raw_line[..pos],
-            None => raw_line,
-        };
+        let code_line = strip_nssa_line_comment(raw_line);
         let bytes = code_line.as_bytes();
         let mut idx = 0usize;
         let mut line_has_tok = false;
@@ -10280,10 +10291,7 @@ fn discover_candidates_via_ast_fallback(
         let mut current_fn = String::from("kernel");
 
         for (line_idx, raw_line) in lines.iter().enumerate() {
-            let code_line = match raw_line.find("//") {
-                Some(pos) => &raw_line[..pos],
-                None => raw_line,
-            };
+            let code_line = strip_nssa_line_comment(raw_line);
             let trimmed = code_line.trim();
             if let Some(rest) = trimmed.strip_prefix("fn ") {
                 let fn_name: String = rest
@@ -10388,37 +10396,296 @@ fn parse_vein_span(
     ))
 }
 
+const MAX_VEIN_CA_STORE_REF_BYTES: u64 = 64 * 1024;
+const MAX_VEIN_PROMOTIONS_BYTES: usize = noble_store_core::core::MAX_BUNDLE_BYTES;
+const VEIN_CA_STORE_REF_SCHEMA_V1: &str = "vein-ca-store-ref/v1";
+const VEIN_CA_STORE_REF_KIND_PROMOTIONS: &str = "store-promotions";
+const VEIN_STORE_PROMOTIONS_SCHEMA_V1: &str = "vein-store-promotions/v1";
+
+struct VeinDiscoveryOutcome {
+    groups: Vec<RawReflectionGroup>,
+    ca_store_blob_blake3: Option<String>,
+}
+
+struct ParsedVeinCaStoreRef {
+    hash: noble_store_core::core::BundleHash,
+    expected_byte_len: Option<u64>,
+}
+
+fn vein_promotions_ref_path(store_dir: &Path) -> PathBuf {
+    store_dir
+        .join("vein")
+        .join("refs")
+        .join("store-promotions.json")
+}
+
+fn check_vein_ca_store_ref_symlinks(store_dir: &Path) -> Result<PathBuf, CliError> {
+    let vein_dir = store_dir.join("vein");
+    let refs_dir = vein_dir.join("refs");
+    let ref_path = refs_dir.join("store-promotions.json");
+    reject_symlink_if_exists(store_dir, "store dir")?;
+    reject_symlink_if_exists(&vein_dir, "vein CA store dir")?;
+    reject_symlink_if_exists(&refs_dir, "vein CA store refs dir")?;
+    reject_symlink_if_exists(&ref_path, "vein CA store promotions ref")?;
+    Ok(ref_path)
+}
+
+fn parse_vein_ca_store_promotions_ref(ref_path: &Path) -> Result<ParsedVeinCaStoreRef, CliError> {
+    let raw = read_regular_file_bounded(
+        ref_path,
+        MAX_VEIN_CA_STORE_REF_BYTES,
+        "vein CA store promotions ref",
+    )?;
+    let val: Value = serde_json::from_slice(&raw).map_err(|e| {
+        CliError::fail(
+            "E_VEIN_CA_STORE_REF_INVALID",
+            format!(
+                "invalid vein CA store ref JSON `{}`: {e}",
+                ref_path.display()
+            ),
+        )
+    })?;
+    ensure_cli_ok(
+        val["schema"].as_str() == Some(VEIN_CA_STORE_REF_SCHEMA_V1),
+        "E_VEIN_CA_STORE_REF_INVALID",
+        || {
+            format!(
+                "vein CA store ref `{}` has invalid schema (expected `{VEIN_CA_STORE_REF_SCHEMA_V1}`)",
+                ref_path.display()
+            )
+        },
+    )?;
+    ensure_cli_ok(
+        val["kind"].as_str() == Some(VEIN_CA_STORE_REF_KIND_PROMOTIONS),
+        "E_VEIN_CA_STORE_REF_INVALID",
+        || {
+            format!(
+                "vein CA store ref `{}` has invalid kind (expected `{VEIN_CA_STORE_REF_KIND_PROMOTIONS}`)",
+                ref_path.display()
+            )
+        },
+    )?;
+    ensure_cli_ok(
+        val["artifact_schema"].as_str() == Some(VEIN_STORE_PROMOTIONS_SCHEMA_V1),
+        "E_VEIN_CA_STORE_REF_INVALID",
+        || {
+            format!(
+                "vein CA store ref `{}` has invalid artifact_schema (expected `{VEIN_STORE_PROMOTIONS_SCHEMA_V1}`)",
+                ref_path.display()
+            )
+        },
+    )?;
+    let blob_hex = val["blob_blake3"].as_str().ok_or_else(|| {
+        CliError::fail(
+            "E_VEIN_CA_STORE_REF_INVALID",
+            format!(
+                "vein CA store ref `{}` missing string `blob_blake3`",
+                ref_path.display()
+            ),
+        )
+    })?;
+    let hash = noble_store_core::core::BundleHash::parse_hex(blob_hex).map_err(|e| {
+        CliError::fail(
+            "E_VEIN_CA_STORE_REF_INVALID",
+            format!(
+                "vein CA store ref `{}` invalid `blob_blake3`: {e}",
+                ref_path.display()
+            ),
+        )
+    })?;
+    let expected_byte_len = match val.get("byte_len") {
+        None => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| {
+            CliError::fail(
+                "E_VEIN_CA_STORE_REF_INVALID",
+                format!(
+                    "vein CA store ref `{}` has non-integer `byte_len`",
+                    ref_path.display()
+                ),
+            )
+        })?),
+    };
+    Ok(ParsedVeinCaStoreRef {
+        hash,
+        expected_byte_len,
+    })
+}
+
+fn fetch_verified_vein_ca_blob(
+    store_dir: &Path,
+    parsed_ref: &ParsedVeinCaStoreRef,
+    require_blob_present: bool,
+) -> Result<Option<Vec<u8>>, CliError> {
+    use noble_store_core::core::CoreError;
+    use noble_store_core::local_disk::DiskBlobStore;
+
+    let blobs_dir = store_dir.join("blobs");
+    reject_symlink_if_exists(&blobs_dir, "store blobs dir")?;
+    if !require_blob_present && !blobs_dir.exists() {
+        return Ok(None);
+    }
+    let blob_store = DiskBlobStore::open_existing(blobs_dir).map_err(|e| {
+        CliError::fail(
+            "E_VEIN_CA_STORE_OPEN",
+            format!(
+                "failed opening DiskBlobStore under `{}`: {e}",
+                store_dir.display()
+            ),
+        )
+    })?;
+    let maybe_bytes = blob_store
+        .get_blob_if_present(&parsed_ref.hash, MAX_VEIN_PROMOTIONS_BYTES)
+        .map_err(|err| match err {
+            CoreError::BundleHashMismatch { expected, actual } => CliError::fail(
+                "E_VEIN_CA_STORE_BLOB_TAMPERED",
+                format!(
+                    "vein CA store promotions blob digest mismatch (expected {expected}, actual {actual})"
+                ),
+            ),
+            other => CliError::fail(
+                "E_VEIN_CA_STORE_OPEN",
+                format!("failed reading verified vein CA store blob: {other}"),
+            ),
+        })?;
+    let Some(bytes) = maybe_bytes else {
+        if require_blob_present {
+            return Err(CliError::fail(
+                "E_VEIN_CA_STORE_BLOB_MISSING",
+                format!(
+                    "vein CA store ref `{}` references missing blob `{}.blob`",
+                    vein_promotions_ref_path(store_dir).display(),
+                    parsed_ref.hash.to_hex()
+                ),
+            ));
+        }
+        return Ok(None);
+    };
+    if let Some(expected_len) = parsed_ref.expected_byte_len {
+        let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        ensure_cli_ok(
+            actual_len == expected_len,
+            "E_VEIN_CA_STORE_BLOB_TAMPERED",
+            || {
+                format!(
+                    "vein CA store promotions blob length mismatch (expected {expected_len}, actual {actual_len})"
+                )
+            },
+        )?;
+    }
+    Ok(Some(bytes))
+}
+
+fn verify_existing_vein_ca_store_blob_if_present(store_dir: &Path) -> Result<(), CliError> {
+    let ref_path = check_vein_ca_store_ref_symlinks(store_dir)?;
+    if !ref_path.exists() {
+        return Ok(());
+    }
+    let parsed_ref = parse_vein_ca_store_promotions_ref(&ref_path)?;
+    let _ = fetch_verified_vein_ca_blob(store_dir, &parsed_ref, false)?;
+    Ok(())
+}
+
+fn load_verified_vein_ca_store_promotions(store_dir: &Path) -> Result<(Value, String), CliError> {
+    let ref_path = check_vein_ca_store_ref_symlinks(store_dir)?;
+    ensure_cli_ok(ref_path.exists(), "E_VEIN_CA_STORE_REF_MISSING", || {
+        format!(
+            "vein --ca-store succeeded without writing expected ref `{}`",
+            ref_path.display()
+        )
+    })?;
+    let parsed_ref = parse_vein_ca_store_promotions_ref(&ref_path)?;
+    let bytes = fetch_verified_vein_ca_blob(store_dir, &parsed_ref, true)?.ok_or_else(|| {
+        CliError::fail(
+            "E_VEIN_CA_STORE_BLOB_MISSING",
+            format!(
+                "vein CA store blob `{}` missing after verification",
+                parsed_ref.hash.to_hex()
+            ),
+        )
+    })?;
+    let parsed: Value = serde_json::from_slice(&bytes).map_err(|e| {
+        CliError::fail(
+            "E_VEIN_CA_STORE_BLOB_INVALID",
+            format!(
+                "verified vein CA store blob `{}` is not valid JSON: {e}",
+                parsed_ref.hash.to_hex()
+            ),
+        )
+    })?;
+    Ok((parsed, parsed_ref.hash.to_hex()))
+}
+
+fn is_unrecognized_flag_stderr(stderr: &[u8], flag: &str) -> bool {
+    let text = String::from_utf8_lossy(stderr);
+    text.contains(flag)
+        && (text.contains("unexpected argument")
+            || text.contains("unrecognized")
+            || text.contains("unknown")
+            || text.contains("wasn't expected"))
+}
+
 fn discover_candidates_via_vein(
     vein_bin: &Path,
     kernels_dir: &Path,
-) -> Option<Vec<RawReflectionGroup>> {
+    store_dir: &Path,
+) -> Result<Option<VeinDiscoveryOutcome>, CliError> {
     use noble_store_core::reflective_ablation::{spans_overlap, StorePromotionCandidateSpan};
 
-    // Try `--emit-store-promotions` first (vein-store-promotions/v1), else standard `--blocks --json`.
-    let output = Command::new(vein_bin)
+    // Fail closed immediately if an existing CA-store ref points to a tampered `.blob` on disk.
+    verify_existing_vein_ca_store_blob_if_present(store_dir)?;
+
+    // Primary zero-copy path: `vein --ca-store <store_dir> --emit-store-promotions --lang noble --blocks <kernels_dir>`
+    // (no `--no-cache` so Vein reuses `<store_dir>/blobs/*.blob` + `<store_dir>/vein/extractions/*.ref`).
+    let ca_run = Command::new(vein_bin)
+        .arg("--ca-store")
+        .arg(store_dir)
         .arg("--emit-store-promotions")
-        .arg("--no-cache")
         .arg("--lang")
         .arg("noble")
         .arg("--blocks")
         .arg(kernels_dir)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .or_else(|| {
-            Command::new(vein_bin)
+        .output();
+
+    let (parsed, ca_store_blob_blake3) = match ca_run {
+        Ok(out) if out.status.success() => {
+            let (val, blob_hex) = load_verified_vein_ca_store_promotions(store_dir)?;
+            (val, Some(blob_hex))
+        }
+        Ok(out) if is_unrecognized_flag_stderr(&out.stderr, "--ca-store") => {
+            // Legacy fallback ONLY for older `vein` binaries that reject `--ca-store`.
+            let legacy_out = Command::new(vein_bin)
+                .arg("--emit-store-promotions")
                 .arg("--no-cache")
                 .arg("--lang")
                 .arg("noble")
                 .arg("--blocks")
-                .arg("--json")
                 .arg(kernels_dir)
                 .output()
                 .ok()
                 .filter(|o| o.status.success())
-        })?;
+                .or_else(|| {
+                    Command::new(vein_bin)
+                        .arg("--no-cache")
+                        .arg("--lang")
+                        .arg("noble")
+                        .arg("--blocks")
+                        .arg("--json")
+                        .arg(kernels_dir)
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                });
+            let Some(output) = legacy_out else {
+                return Ok(None);
+            };
+            let Ok(val) = serde_json::from_slice::<Value>(&output.stdout) else {
+                return Ok(None);
+            };
+            (val, None)
+        }
+        Ok(_) | Err(_) => return Ok(None),
+    };
 
-    let parsed: Value = serde_json::from_slice(&output.stdout).ok()?;
     let mut groups: Vec<RawReflectionGroup> = Vec::new();
     let mut seen_cluster_keys: BTreeSet<String> = BTreeSet::new();
 
@@ -10430,8 +10697,8 @@ fn discover_candidates_via_vein(
             let exact_kind = cluster["exact_kind"]
                 .as_str()
                 .or_else(|| {
-                    (parsed["schema"].as_str() == Some("vein-store-promotions/v1"))
-                        .then_some("vein-store-promotions/v1")
+                    (parsed["schema"].as_str() == Some(VEIN_STORE_PROMOTIONS_SCHEMA_V1))
+                        .then_some(VEIN_STORE_PROMOTIONS_SCHEMA_V1)
                 })
                 .unwrap_or("near-clone")
                 .to_string();
@@ -10533,7 +10800,10 @@ fn discover_candidates_via_vein(
         }
     }
 
-    Some(groups)
+    Ok(Some(VeinDiscoveryOutcome {
+        groups,
+        ca_store_blob_blake3,
+    }))
 }
 
 fn sanitize_candidate_name(raw_symbol: &str, canonical_blake3: &str) -> String {
@@ -10580,10 +10850,7 @@ fn span_lines_and_non_ws_bytes(
     let line_count = u64::try_from(slice.len()).unwrap_or(fallback_lines);
     let mut non_ws: u64 = 0;
     for line in slice {
-        let code_line = match line.find("//") {
-            Some(pos) => &line[..pos],
-            None => line.as_str(),
-        };
+        let code_line = strip_nssa_line_comment(line);
         let count = code_line
             .bytes()
             .filter(|b| !b.is_ascii_whitespace())
@@ -10668,13 +10935,31 @@ fn cmd_store_reflect(args: &[String]) -> Result<(), CliError> {
         }
     }
 
-    let (vein_used, raw_groups) = match find_binary_on_path("vein") {
-        Some(vein_bin) => match discover_candidates_via_vein(&vein_bin, &kernels_dir) {
-            Some(groups) if !groups.is_empty() => (true, groups),
-            Some(_) => (true, discover_candidates_via_ast_fallback(&file_lines)),
-            None => (false, discover_candidates_via_ast_fallback(&file_lines)),
-        },
-        None => (false, discover_candidates_via_ast_fallback(&file_lines)),
+    reject_symlink_if_exists(&store_dir, "store dir")?;
+
+    let (vein_used, vein_ca_store_blob_blake3, raw_groups) = match find_binary_on_path("vein") {
+        Some(vein_bin) => {
+            match discover_candidates_via_vein(&vein_bin, &kernels_dir, &store_dir)? {
+                Some(outcome) if !outcome.groups.is_empty() => {
+                    (true, outcome.ca_store_blob_blake3, outcome.groups)
+                }
+                Some(outcome) => (
+                    true,
+                    outcome.ca_store_blob_blake3,
+                    discover_candidates_via_ast_fallback(&file_lines),
+                ),
+                None => (
+                    false,
+                    None,
+                    discover_candidates_via_ast_fallback(&file_lines),
+                ),
+            }
+        }
+        None => (
+            false,
+            None,
+            discover_candidates_via_ast_fallback(&file_lines),
+        ),
     };
 
     struct ScoredCandidate {
@@ -10892,6 +11177,9 @@ fn cmd_store_reflect(args: &[String]) -> Result<(), CliError> {
                     c.spec_id
                 );
             }
+            if let Some(blob_hex) = vein_ca_store_blob_blake3.as_deref() {
+                println!("  vein_ca_blob  : {blob_hex}");
+            }
             println!("  report_blake3 : {}", report.report_blake3);
         }
     }
@@ -11041,15 +11329,12 @@ fn cmd_spec_why(args: &[String]) -> Result<(), CliError> {
         }
     }
 
-    if matches.is_empty() {
-        return Err(CliError::fail(
-            "E_WHY_PROVENANCE_NOT_FOUND",
-            format!(
-                "no provenance record matching `{query}` under `{}`",
-                prov_dir.display()
-            ),
-        ));
-    }
+    ensure_cli_ok(!matches.is_empty(), "E_WHY_PROVENANCE_NOT_FOUND", || {
+        format!(
+            "no provenance record matching `{query}` under `{}`",
+            prov_dir.display()
+        )
+    })?;
     if matches.len() > 1 {
         // Prefer exact spec_id or exact candidate_name match if unique among prefix matches.
         let exact: Vec<(PathBuf, ReflectiveWhyProvenance)> = matches
@@ -11539,10 +11824,7 @@ fn count_nssa_lines_and_non_ws_bytes(src: &str) -> (u64, u64) {
     let mut non_ws: u64 = 0;
     for line in src.lines() {
         lines = lines.saturating_add(1);
-        let code = match line.find("//") {
-            Some(pos) => &line[..pos],
-            None => line,
-        };
+        let code = strip_nssa_line_comment(line);
         let count = code.bytes().filter(|b| !b.is_ascii_whitespace()).count();
         non_ws = non_ws.saturating_add(u64::try_from(count).unwrap_or(0));
     }
@@ -11555,13 +11837,9 @@ fn promoted_source_calls_exact_callee(
     callee_ssa_blake3: &str,
 ) -> bool {
     let needle = format!("call_sw @{callee_name}#{callee_ssa_blake3}(");
-    promoted_src.lines().any(|line| {
-        let code = match line.find("//") {
-            Some(pos) => &line[..pos],
-            None => line,
-        };
-        code.contains(&needle)
-    })
+    promoted_src
+        .lines()
+        .any(|line| strip_nssa_line_comment(line).contains(&needle))
 }
 
 fn blake3_kat_bytes(len: usize) -> Vec<u8> {
@@ -12054,28 +12332,17 @@ fn run_lms_verify_differential_suite(
             callees,
             0,
         )?;
-        let expected_u64 = expected_rc as u64;
-        if orig_rc != expected_u64 || prom_rc != expected_u64 {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!(
-                    "{label}: return mismatch (expected={expected_rc}, original={}, promoted={})",
-                    orig_rc as i64, prom_rc as i64
-                ),
-            ));
-        }
-        if orig_regions[0].bytes[..cmp_ctx_len] != prom_regions[0].bytes[..cmp_ctx_len] {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!("{label}: ctx scratch buffer [0..{cmp_ctx_len}) diverged"),
-            ));
-        }
-        if orig_regions[1].bytes != io_snapshot || prom_regions[1].bytes != io_snapshot {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!("{label}: read-only io buffer was mutated"),
-            ));
-        }
+        ensure_promote_return_eq(label, expected_rc, orig_rc, prom_rc)?;
+        ensure_promote_eq(
+            &orig_regions[0].bytes[..cmp_ctx_len],
+            &prom_regions[0].bytes[..cmp_ctx_len],
+            || format!("{label}: ctx scratch buffer [0..{cmp_ctx_len}) diverged"),
+        )?;
+        ensure_cli_ok(
+            orig_regions[1].bytes == io_snapshot && prom_regions[1].bytes == io_snapshot,
+            "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+            || format!("{label}: read-only io buffer was mutated"),
+        )?;
         Ok(())
     };
 
@@ -13791,28 +14058,17 @@ fn run_tv_regalloc_differential_suite(
             callees,
             0,
         )?;
-        let expected_u64 = *expected_rc as u64;
-        if orig_rc != expected_u64 || prom_rc != expected_u64 {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!(
-                    "{label}: return mismatch (expected={expected_rc}, original={}, promoted={})",
-                    orig_rc as i64, prom_rc as i64
-                ),
-            ));
-        }
-        if orig_regions[1].bytes[..cmp_work_len] != prom_regions[1].bytes[..cmp_work_len] {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!("{label}: %work scratch/audit buffer [0..{cmp_work_len}) diverged"),
-            ));
-        }
-        if orig_regions[0].bytes != witness_snapshot || prom_regions[0].bytes != witness_snapshot {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!("{label}: read-only %witness buffer was mutated"),
-            ));
-        }
+        ensure_promote_return_eq(label, *expected_rc, orig_rc, prom_rc)?;
+        ensure_promote_eq(
+            &orig_regions[1].bytes[..cmp_work_len],
+            &prom_regions[1].bytes[..cmp_work_len],
+            || format!("{label}: %work scratch/audit buffer [0..{cmp_work_len}) diverged"),
+        )?;
+        ensure_cli_ok(
+            orig_regions[0].bytes == witness_snapshot && prom_regions[0].bytes == witness_snapshot,
+            "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+            || format!("{label}: read-only %witness buffer was mutated"),
+        )?;
         vectors_checked = vectors_checked.saturating_add(1);
     }
 
@@ -13900,31 +14156,17 @@ fn run_sql_btree_differential_suite(
             0,
         )?;
 
-        let expected_u64 = expected_rc as u64;
-        if orig_rc != expected_u64 || prom_rc != expected_u64 {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!(
-                    "{label}: return mismatch (expected={expected_rc}, original={}, promoted={})",
-                    orig_rc as i64, prom_rc as i64
-                ),
-            ));
-        }
-        if orig_regions[1].bytes != prom_regions[1].bytes {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!("{label}: %io buffer [0..{io_len}) diverged"),
-            ));
-        }
-        if prom_regions[1].bytes[48..io_len]
-            .iter()
-            .any(|&b| b != IO_SENTINEL)
-        {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
-                format!("{label}: promoted kernel leaked scratch bytes into %io[48..{io_len})"),
-            ));
-        }
+        ensure_promote_return_eq(label, expected_rc, orig_rc, prom_rc)?;
+        ensure_promote_eq(&orig_regions[1].bytes, &prom_regions[1].bytes, || {
+            format!("{label}: %io buffer [0..{io_len}) diverged")
+        })?;
+        ensure_cli_ok(
+            !prom_regions[1].bytes[48..io_len]
+                .iter()
+                .any(|&b| b != IO_SENTINEL),
+            "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+            || format!("{label}: promoted kernel leaked scratch bytes into %io[48..{io_len})"),
+        )?;
         if orig_regions[0].bytes != prom_regions[0].bytes {
             return Err(CliError::fail(
                 "E_PROMOTE_DIFFERENTIAL_MISMATCH",

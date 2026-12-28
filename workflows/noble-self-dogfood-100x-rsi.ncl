@@ -423,6 +423,7 @@ let reflect_mine_store_promotions_cmd =
   ++ "  NOBLE_BIN=\"$(resolve_bin \"\" noble)\"; "
   ++ "fi; "
   ++ "mkdir -p \"$OUT_ROOT/reflect-store\"; "
+  ++ "export VEIN_CA_STORE=\"$OUT_ROOT/reflect-store\"; "
   ++ "\"$NOBLE_BIN\" store reflect --kernels-dir kernels --store-dir \"$OUT_ROOT/reflect-store\" --json > \"$OUT_ROOT/store-reflection-report.json\"; "
   ++ "TOP_SPEC_ID=\"$(\"$PYTHON\" -c 'import json, sys; "
   ++ "r = json.load(open(sys.argv[1])); "

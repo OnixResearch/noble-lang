@@ -521,17 +521,22 @@ fn write_file_atomic_checked(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn compute_4layer_identities(
+/// Compute canonical 4-layer (`spec_id`, `contract_id`, `abi_id`) BLAKE3 identities
+/// for a parsed [`StoreWorldSsaProgram`].
+pub fn compute_store_world_4layer_identities(
     prog: &StoreWorldSsaProgram,
-    role: Stage1TcbRole,
+    role_domain: Option<&str>,
+    abi_profile_tag: &[u8],
 ) -> Result<([u8; 32], [u8; 32], [u8; 32]), String> {
     let spec_id = decode_hex32_strict(prog.ssa_blake3())
-        .map_err(|e| format!("E_RSI_SPEC_ID: invalid ssa_blake3 digest: {e}"))?;
+        .map_err(|e| format!("invalid ssa_blake3 digest: {e}"))?;
 
     let mut contract_hasher = blake3::Hasher::new();
     contract_hasher.update(b"noble-contract/v1\0");
     contract_hasher.update(&spec_id);
-    contract_hasher.update(role.as_str().as_bytes());
+    if let Some(role) = role_domain {
+        contract_hasher.update(role.as_bytes());
+    }
     contract_hasher.update(&(prog.arity() as u64).to_le_bytes());
     contract_hasher.update(&(prog.num_slots() as u64).to_le_bytes());
     contract_hasher.update(&(prog.ret_slot() as u64).to_le_bytes());
@@ -540,10 +545,22 @@ fn compute_4layer_identities(
     let mut abi_hasher = blake3::Hasher::new();
     abi_hasher.update(b"noble-abi/v1\0");
     abi_hasher.update(&contract_id);
-    abi_hasher.update(b"x86_64-avx2\0sysv_amd64_storeworld_4arg");
+    abi_hasher.update(abi_profile_tag);
     let abi_id = *abi_hasher.finalize().as_bytes();
 
     Ok((spec_id, contract_id, abi_id))
+}
+
+fn compute_4layer_identities(
+    prog: &StoreWorldSsaProgram,
+    role: Stage1TcbRole,
+) -> Result<([u8; 32], [u8; 32], [u8; 32]), String> {
+    compute_store_world_4layer_identities(
+        prog,
+        Some(role.as_str()),
+        b"x86_64-avx2\0sysv_amd64_storeworld_4arg",
+    )
+    .map_err(|e| format!("E_RSI_SPEC_ID: {e}"))
 }
 
 fn extract_4arg_buffer_sizes(prog: &StoreWorldSsaProgram) -> (usize, usize) {
@@ -604,6 +621,22 @@ fn write_u64_le(buf: &mut [u8], off: usize, v: u64) {
     }
 }
 
+fn make_cic_vector(
+    ctx_len: usize,
+    io_len: usize,
+    op: i64,
+    fill: impl FnOnce(&mut [u8]),
+) -> DstVector {
+    let mut io = vec![0u8; io_len];
+    fill(&mut io);
+    DstVector {
+        ctx_init: vec![0u8; ctx_len],
+        io,
+        op,
+        arg: 128,
+    }
+}
+
 fn make_cic_budget_vector(
     ctx_len: usize,
     io_len: usize,
@@ -612,17 +645,12 @@ fn make_cic_budget_vector(
     whnf: u32,
     univ: u32,
 ) -> DstVector {
-    let mut io = vec![0u8; io_len];
-    write_u64_le(&mut io, 0, fuel);
-    write_u64_le(&mut io, 8, arena);
-    write_u32_le(&mut io, 16, whnf);
-    write_u32_le(&mut io, 20, univ);
-    DstVector {
-        ctx_init: vec![0u8; ctx_len],
-        io,
-        op: 0,
-        arg: 128,
-    }
+    make_cic_vector(ctx_len, io_len, 0, |io| {
+        write_u64_le(io, 0, fuel);
+        write_u64_le(io, 8, arena);
+        write_u32_le(io, 16, whnf);
+        write_u32_le(io, 20, univ);
+    })
 }
 
 fn make_cic_overlay_vector(
@@ -636,20 +664,16 @@ fn make_cic_overlay_vector(
     overlay_nz: u32,
     shadows: u32,
 ) -> DstVector {
-    let mut io = vec![0u8; io_len];
-    write_u32_le(&mut io, 0, root_mono);
-    write_u32_le(&mut io, 4, has_sorry);
-    write_u32_le(&mut io, 8, has_native);
-    write_u32_le(&mut io, 12, mask);
-    write_u32_le(&mut io, 16, base_nz);
-    write_u32_le(&mut io, 20, overlay_nz);
-    write_u32_le(&mut io, 24, shadows);
-    DstVector {
-        ctx_init: vec![0u8; ctx_len],
-        io,
-        op: 1,
-        arg: 128,
-    }
+    make_cic_vector(ctx_len, io_len, 1, |io| {
+        for (idx, val) in [
+            root_mono, has_sorry, has_native, mask, base_nz, overlay_nz, shadows,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            write_u32_le(io, idx * 4, val);
+        }
+    })
 }
 
 fn make_cic_delta_vector(
@@ -662,19 +686,36 @@ fn make_cic_delta_vector(
     mean_eq: u32,
     stmt_eq: u32,
 ) -> DstVector {
-    let mut io = vec![0u8; io_len];
-    write_u64_le(&mut io, 0, code_len);
-    write_u32_le(&mut io, 8, exp_nz);
-    write_u32_le(&mut io, 12, mean_nz);
-    write_u32_le(&mut io, 16, code_eq);
-    write_u32_le(&mut io, 20, mean_eq);
-    write_u32_le(&mut io, 24, stmt_eq);
-    DstVector {
-        ctx_init: vec![0u8; ctx_len],
-        io,
-        op: 2,
-        arg: 128,
+    make_cic_vector(ctx_len, io_len, 2, |io| {
+        write_u64_le(io, 0, code_len);
+        for (idx, val) in [exp_nz, mean_nz, code_eq, mean_eq, stmt_eq]
+            .into_iter()
+            .enumerate()
+        {
+            write_u32_le(io, 8 + idx * 4, val);
+        }
+    })
+}
+
+fn dst_maybe_zero_hash32(rng: &mut SplitMix64, zero_denom: usize, fill: u8) -> [u8; 32] {
+    if rng.next_usize(zero_denom) == 0 {
+        [0u8; 32]
+    } else {
+        [fill; 32]
     }
+}
+
+fn dst_boundary_u64(rng: &mut SplitMix64, limit: u64, over_span: u64) -> u64 {
+    match rng.next_usize(4) {
+        0 => 0,
+        1 => 1 + (rng.next_u64() % limit),
+        2 => limit,
+        _ => limit + 1 + (rng.next_u64() % over_span),
+    }
+}
+
+fn dst_pick_u32(rng: &mut SplitMix64, choices: &[u32]) -> u32 {
+    choices[rng.next_usize(choices.len())]
 }
 
 fn make_encoded_vector(
@@ -1884,24 +1925,9 @@ fn generate_chaoscontrol_dst_vectors(
             Stage1TcbRole::CicPolicyGate => {
                 let op = (idx % 4) as i64;
                 if op == 0 {
-                    let fuel = match rng.next_usize(4) {
-                        0 => 0,
-                        1 => 1 + (rng.next_u64() % 16_777_216),
-                        2 => 16_777_216,
-                        _ => 16_777_217 + (rng.next_u64() % 1024),
-                    };
-                    let arena = match rng.next_usize(4) {
-                        0 => 0,
-                        1 => 1 + (rng.next_u64() % 1_048_576),
-                        2 => 1_048_576,
-                        _ => 1_048_577 + (rng.next_u64() % 1024),
-                    };
-                    let whnf = match rng.next_usize(4) {
-                        0 => 0,
-                        1 => 1 + (rng.next_u64() % 4096) as u32,
-                        2 => 4096,
-                        _ => 4097 + (rng.next_u64() % 64) as u32,
-                    };
+                    let fuel = dst_boundary_u64(&mut rng, 16_777_216, 1024);
+                    let arena = dst_boundary_u64(&mut rng, 1_048_576, 1024);
+                    let whnf = dst_boundary_u64(&mut rng, 4096, 64) as u32;
                     let univ = (rng.next_u64() % 96) as u32;
                     vectors.push(make_cic_budget_vector(
                         ctx_len, io_len, fuel, arena, whnf, univ,
@@ -1923,12 +1949,7 @@ fn generate_chaoscontrol_dst_vectors(
                         overlay_nz, shadows,
                     ));
                 } else if op == 2 {
-                    let code_len = match rng.next_usize(4) {
-                        0 => 0,
-                        1 => 1 + (rng.next_u64() % 16_777_216),
-                        2 => 16_777_216,
-                        _ => 16_777_217 + (rng.next_u64() % 1024),
-                    };
+                    let code_len = dst_boundary_u64(&mut rng, 16_777_216, 1024);
                     let exp_nz = u32::from(rng.next_usize(5) != 0);
                     let mean_nz = u32::from(rng.next_usize(5) != 0);
                     let code_eq = u32::from(rng.next_usize(5) != 0);
@@ -1993,11 +2014,7 @@ fn generate_chaoscontrol_dst_vectors(
                 ));
             }
             Stage1TcbRole::LmsEnvelopeGate => {
-                let h = match rng.next_usize(3) {
-                    0 => 5,
-                    1 => 10,
-                    _ => 7,
-                };
+                let h = u64::from(dst_pick_u32(&mut rng, &[5, 10, 7]));
                 let q = rng.next_u64() % 1100;
                 let mut art = [0u8; 32];
                 for chunk in art.chunks_mut(8) {
@@ -2149,11 +2166,7 @@ fn generate_chaoscontrol_dst_vectors(
                     code_bytes: 1
                         + (rng.next_u64() % u64::from(STAGE1_RESOURCE_MAX_CODE_BYTES)) as u32,
                     max_code_bytes: STAGE1_RESOURCE_MAX_CODE_BYTES,
-                    contract_id: if rng.next_usize(12) == 0 {
-                        [0u8; 32]
-                    } else {
-                        [0x5Au8; 32]
-                    },
+                    contract_id: dst_maybe_zero_hash32(&mut rng, 12, 0x5Au8),
                 };
                 vectors.push(make_encoded_vector(
                     ctx_len,
@@ -2205,11 +2218,7 @@ fn generate_chaoscontrol_dst_vectors(
                     nproc_cap: 1 + (rng.next_u64() % STAGE1_SANDBOX_MAX_NPROC),
                     lean_path_entry_count: if staged { 2 } else { 1 },
                     forbidden_env_count: u64::from(rng.next_usize(10) == 0),
-                    base_closure_blake3: if rng.next_usize(10) == 0 {
-                        [0u8; 32]
-                    } else {
-                        [0x11u8; 32]
-                    },
+                    base_closure_blake3: dst_maybe_zero_hash32(&mut rng, 10, 0x11u8),
                     seccomp_bpf_blake3: [0x22u8; 32],
                     sandbox_policy_blake3: [0x33u8; 32],
                     stage_manifest_blake3: [0x44u8; 32],
@@ -2234,12 +2243,7 @@ fn generate_chaoscontrol_dst_vectors(
                 } else {
                     STAGE1_WASM_T2_REQUIRED_MASK_VERIFIED_INTERP
                 };
-                let h = match rng.next_usize(4) {
-                    0 => 5,
-                    1 => 10,
-                    2 => 15,
-                    _ => 20,
-                };
+                let h = dst_pick_u32(&mut rng, &[5, 10, 15, 20]);
                 let input = Stage1WasmT2AdmitInput {
                     wasm_magic: if rng.next_usize(10) == 0 {
                         STAGE1_WASM_T2_MAGIC_LE ^ 0xFF
@@ -2274,11 +2278,7 @@ fn generate_chaoscontrol_dst_vectors(
                     lms_leaf_index_q: (rng.next_u64() % 64) as u32,
                     nanoda_stack_bytes: STAGE1_OPTION_B_NANODA_STACK_BYTES,
                     export_name_len: 1 + (rng.next_u64() % 64),
-                    spec_id: if rng.next_usize(12) == 0 {
-                        [0u8; 32]
-                    } else {
-                        [0x11u8; 32]
-                    },
+                    spec_id: dst_maybe_zero_hash32(&mut rng, 12, 0x11u8),
                     contract_id: [0x22u8; 32],
                     artifact_blake3: [0x33u8; 32],
                     lms_pubkey_blake3: [0x44u8; 32],
@@ -2345,11 +2345,7 @@ fn generate_chaoscontrol_dst_vectors(
                     base_closure_blake3: [0x44u8; 32],
                     export_blake3: [0x55u8; 32],
                     receipt_blake3: [0x66u8; 32],
-                    lean_toolchain_pin_sha256: if rng.next_usize(12) == 0 {
-                        [0u8; 32]
-                    } else {
-                        [0x77u8; 32]
-                    },
+                    lean_toolchain_pin_sha256: dst_maybe_zero_hash32(&mut rng, 12, 0x77u8),
                     semantics_pin_blake3: [0x88u8; 32],
                 };
                 vectors.push(make_encoded_vector(
@@ -2412,11 +2408,7 @@ fn generate_chaoscontrol_dst_vectors(
                     },
                     consumer_stmt_bound: u32::from(rng.next_usize(10) != 0),
                     dossier_frozen_flag: u32::from(rng.next_usize(10) != 0),
-                    spec_id: if rng.next_usize(12) == 0 {
-                        [0u8; 32]
-                    } else {
-                        [0x11u8; 32]
-                    },
+                    spec_id: dst_maybe_zero_hash32(&mut rng, 12, 0x11u8),
                     contract_id: [0x22u8; 32],
                     abi_id: [0x33u8; 32],
                     impl_cert_blake3: [0x44u8; 32],
@@ -2478,11 +2470,7 @@ fn generate_chaoscontrol_dst_vectors(
                         def_mask & rng.next_u64()
                     },
                     init_param_mask: 0x000F,
-                    sw_import_id: if rng.next_usize(12) == 0 {
-                        [0u8; 32]
-                    } else {
-                        [0x11u8; 32]
-                    },
+                    sw_import_id: dst_maybe_zero_hash32(&mut rng, 12, 0x11u8),
                     prog_merkle_blake3: [0x22u8; 32],
                     contract_blake3: [0x33u8; 32],
                     effects_blake3: [0x44u8; 32],
@@ -2556,11 +2544,7 @@ fn generate_chaoscontrol_dst_vectors(
                         total_obls
                     },
                     vermilion_zero_smt_modules: if zero_smt { 16 } else { 0 },
-                    claim_id: if rng.next_usize(12) == 0 {
-                        [0u8; 32]
-                    } else {
-                        [0x11u8; 32]
-                    },
+                    claim_id: dst_maybe_zero_hash32(&mut rng, 12, 0x11u8),
                     spec_id: [0x22u8; 32],
                     contract_id: [0x33u8; 32],
                     artifact_blake3: [0x44u8; 32],
@@ -2641,11 +2625,7 @@ fn generate_chaoscontrol_dst_vectors(
                     uleb_header_bytes: uleb_hdr,
                     base_closure_blake3: base,
                     expected_base_closure: exp_base,
-                    payload_blake3: if rng.next_usize(12) == 0 {
-                        [0u8; 32]
-                    } else {
-                        [0xBBu8; 32]
-                    },
+                    payload_blake3: dst_maybe_zero_hash32(&mut rng, 12, 0xBBu8),
                 };
                 vectors.push(make_encoded_vector(
                     ctx_len,
