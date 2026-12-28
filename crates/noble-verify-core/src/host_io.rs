@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use crate::option_b_dag::utf8_lossy_empty;
+use crate::option_b_dag::{decode_utf8_string, utf8_lossy_empty};
 use alloc::{
     borrow::ToOwned,
     string::{String, ToString},
@@ -121,11 +121,9 @@ pub trait HostIoPort {
     fn metadata(&self, path: &str) -> Result<HostPathMeta, HostIoError>;
     fn read_dir_names(&self, path: &str) -> Result<Vec<String>, HostIoError>;
     fn env_var(&self, key: &str) -> Option<String>;
-    fn path_dirs(&self) -> Vec<String>;
     fn process_id(&self) -> u32;
     fn next_temp_seq(&self) -> u64;
     fn available_parallelism(&self) -> usize;
-    fn is_linux_x86_64(&self) -> bool;
     fn run_cmd(&self, spec: &HostCmdSpec) -> Result<HostCmdOutput, HostIoError>;
     fn run_cmds_parallel(&self, specs: &[HostCmdSpec]) -> Vec<Result<HostCmdOutput, HostIoError>>;
     fn write_stdout(&self, text: &str);
@@ -358,6 +356,35 @@ pub fn join_path_list(paths: &[&str]) -> String {
         i = i + 1;
     }
     out
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn split_path_env(path_val: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let bs = path_val.as_bytes();
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant start <= i <= bs@.len(), decreases bs@.len() - i))]
+    while i < bs.len() {
+        if bs[i] == 0x3Au8 {
+            if i > start {
+                if let Some(seg) = decode_utf8_string(&bs[start..i]) {
+                    out.push(seg);
+                }
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < bs.len() {
+        if let Some(seg) = decode_utf8_string(&bs[start..bs.len()]) {
+            out.push(seg);
+        }
+    }
+    out
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const fn host_is_linux_x86_64() -> bool {
+    cfg!(all(target_os = "linux", target_arch = "x86_64"))
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Debug, PartialEq, Eq)]

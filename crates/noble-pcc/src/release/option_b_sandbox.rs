@@ -13,9 +13,9 @@ use noble_verify_core::{
         OptionBNoStdExprAst,
     },
     ports::{
-        concat_strs, path_file_name, path_join, path_parent, path_starts_with,
-        u64_to_decimal_string, HostCmdSpec, HostIoError, HostIoErrorKind, HostIoPort, HostPathMeta,
-        JsonWriter,
+        concat_strs, host_is_linux_x86_64, path_file_name, path_join, path_parent,
+        path_starts_with, u64_to_decimal_string, HostCmdSpec, HostIoError, HostIoErrorKind,
+        HostIoPort, HostPathMeta, JsonWriter,
     },
 };
 #[cfg(verus_keep_ghost)]
@@ -521,7 +521,7 @@ pub fn validate_crossing_output_dir<P: HostIoPort>(io: &P, d: &str, max: usize) 
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 fn ensure_bpf_file<P: HostIoPort>(io: &P, bpf: &str) -> RRes<()> {
-    if !io.is_linux_x86_64() {
+    if !host_is_linux_x86_64() {
         return Err(dn(E_SECCOMP, "linux".to_owned()));
     }
     if io.metadata(bpf).is_err() {

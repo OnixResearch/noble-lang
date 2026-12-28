@@ -374,7 +374,8 @@ impl AdmittedStoreWorldRuntime {
     pub fn symbol_rx_vaddr(&self, symbol: &str) -> Result<usize, DogfoodRuntimeError> {
         let info = self.lookup_symbol(symbol)?;
         self.exec_port
-            .sealed_entry_addr(&self.sealed, info.exec_offset)
+            .sealed_entry_ptr(&self.sealed, info.exec_offset)
+            .map(|p| p as usize)
             .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))
     }
 
@@ -394,20 +395,15 @@ impl AdmittedStoreWorldRuntime {
         arg3: i64,
     ) -> Result<i64, DogfoodRuntimeError> {
         let info = self.lookup_symbol(symbol)?;
+        let fn_ptr = self
+            .exec_port
+            .sealed_entry_ptr(&self.sealed, info.exec_offset)
+            .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))?;
         // SAFETY: `self.sealed` was admitted via `verify_npkg_v3_and_admit`, sealed RX with
         // I-cache coherency barrier, and `info.exec_offset < exec_bytes.len()`.
-        unsafe {
-            self.exec_port
-                .exec_store_world_4arg_ro0(
-                    &self.sealed,
-                    info.exec_offset,
-                    buf0.as_ptr(),
-                    buf1.as_mut_ptr(),
-                    arg2,
-                    arg3,
-                )
-                .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))
-        }
+        let func: extern "C" fn(*const u8, *mut u8, i64, i64) -> i64 =
+            unsafe { core::mem::transmute(fn_ptr) };
+        Ok(func(buf0.as_ptr(), buf1.as_mut_ptr(), arg2, arg3))
     }
 
     /// Invoke an admitted StoreWorld 4-arg symbol whose both buffers (`buf0`, `buf1`) are writable.
@@ -424,20 +420,15 @@ impl AdmittedStoreWorldRuntime {
         arg3: i64,
     ) -> Result<i64, DogfoodRuntimeError> {
         let info = self.lookup_symbol(symbol)?;
+        let fn_ptr = self
+            .exec_port
+            .sealed_entry_ptr(&self.sealed, info.exec_offset)
+            .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))?;
         // SAFETY: `self.sealed` was admitted via `verify_npkg_v3_and_admit`, sealed RX with
         // I-cache coherency barrier, and `info.exec_offset < exec_bytes.len()`.
-        unsafe {
-            self.exec_port
-                .exec_store_world_4arg(
-                    &self.sealed,
-                    info.exec_offset,
-                    buf0.as_mut_ptr(),
-                    buf1.as_mut_ptr(),
-                    arg2,
-                    arg3,
-                )
-                .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))
-        }
+        let func: extern "C" fn(*mut u8, *mut u8, i64, i64) -> i64 =
+            unsafe { core::mem::transmute(fn_ptr) };
+        Ok(func(buf0.as_mut_ptr(), buf1.as_mut_ptr(), arg2, arg3))
     }
 
     /// Invoke an admitted pure-scalar (zero-pointer) symbol taking up to 6 `i64` arguments.
@@ -456,13 +447,15 @@ impl AdmittedStoreWorldRuntime {
         a5: i64,
     ) -> Result<i64, DogfoodRuntimeError> {
         let info = self.lookup_symbol(symbol)?;
+        let fn_ptr = self
+            .exec_port
+            .sealed_entry_ptr(&self.sealed, info.exec_offset)
+            .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))?;
         // SAFETY: `self.sealed` was admitted via `verify_npkg_v3_and_admit`, sealed RX with
         // I-cache coherency barrier, and `info.exec_offset < exec_bytes.len()`.
-        unsafe {
-            self.exec_port
-                .exec_scalar_6arg(&self.sealed, info.exec_offset, a0, a1, a2, a3, a4, a5)
-                .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))
-        }
+        let func: extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64 =
+            unsafe { core::mem::transmute(fn_ptr) };
+        Ok(func(a0, a1, a2, a3, a4, a5))
     }
 
     /// Irreversibly revoke the sealed RX pages to `PROT_NONE` guard pages.

@@ -9,7 +9,7 @@ use noble_verify_core::{
     binary_delta_export::*,
     npkg_v3_core::*,
     option_b_dag::*,
-    ports::{concat_strs, path_join, HostIoPort},
+    ports::{concat_strs, path_join, split_path_env, HostIoPort},
 };
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -50,25 +50,12 @@ fn find_con_ron_bin<P: HostIoPort>(io: &P, exp: O<&str>) -> WRes<String> {
         }
     }
     if let Some(ps) = io.env_var("PATH") {
-        let bs = ps.as_str().as_bytes();
-        let mut start: usize = 0;
-        let mut i: usize = 0;
-        #[cfg_attr(verus_keep_ghost, verus_spec(invariant start <= i <= bs@.len(), decreases bs@.len() - i))]
-        while i < bs.len() {
-            if bs[i] == 0x3Au8 {
-                if i > start {
-                    if let Some(seg) = decode_utf8_string(&bs[start..i]) {
-                        ds.push(seg);
-                    }
-                }
-                start = i + 1;
-            }
-            i = i + 1;
-        }
-        if start < bs.len() {
-            if let Some(seg) = decode_utf8_string(&bs[start..bs.len()]) {
-                ds.push(seg);
-            }
+        let segs = split_path_env(ps.as_str());
+        let mut si: usize = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(invariant si <= segs@.len(), decreases segs@.len() - si))]
+        while si < segs.len() {
+            ds.push(segs[si].clone());
+            si = si + 1;
         }
     }
     let mut di: usize = 0;

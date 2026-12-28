@@ -3,9 +3,9 @@ use crate::{
     pretty_print_compact_json, run_verify_lms_manifest_cli, run_verify_receipt_cli,
     self_disclosure, WitnessCheckError,
 };
-use alloc::{borrow::ToOwned, string::String};
+use alloc::{borrow::ToOwned, string::String, vec::Vec};
 use noble_pcc::pcc_elf::{ToolchainSearchEnv, NOBLE_TOOLCHAIN_DIR_ENV};
-use noble_verify_core::ports::{concat_strs, HostIoPort, JsonWriter};
+use noble_verify_core::ports::{concat_strs, split_path_env, HostIoPort, JsonWriter};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -21,9 +21,13 @@ fn tc_env_from_port<P: HostIoPort>(io: &P) -> ToolchainSearchEnv {
         }
         None => None,
     };
+    let path_dirs = match io.env_var("PATH") {
+        Some(ps) => split_path_env(ps.as_str()),
+        None => Vec::new(),
+    };
     ToolchainSearchEnv {
         toolchain_dir,
-        path_dirs: io.path_dirs(),
+        path_dirs,
     }
 }
 

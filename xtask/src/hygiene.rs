@@ -40,7 +40,7 @@ pub const AUDITED_OS_SYSCALL_SHELL_FILES: &[&str] = &[
     "crates/noble-witness-check/bin/main.rs",
     "tools/noble-verify-abi/src/os_exec_memory.rs",
 ];
-pub const AUDITED_OS_SYSCALL_SHELL_PROD_LOC_CEILING: usize = 957;
+pub const AUDITED_OS_SYSCALL_SHELL_PROD_LOC_CEILING: usize = 722;
 const OS_SYSCALL_SHELL_FORBIDDEN_SYMBOLS: &[&str] = &[
     "blake3::",
     "sha256",
