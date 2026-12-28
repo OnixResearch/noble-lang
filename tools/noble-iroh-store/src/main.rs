@@ -32,7 +32,10 @@ use noble_iroh_store::fs_slot::{run_watch_sync_bounded, AtomicFsSlotTable};
 use noble_iroh_store::gossip_mesh::{
     GossipMeshConfig, GossipMeshNode, PeerExchangePolicy, SubscribedSpecBinding,
 };
-use noble_iroh_store::iroh_transport::{IrohPeerNode, IrohRemoteClient};
+use noble_iroh_store::iroh_transport::{
+    sync_world_over_quic_bao, IrohPeerNode, IrohRemoteClient, IrohWorldSyncServer,
+    NOBLE_WORLD_MERKLE_ALPN,
+};
 use noble_iroh_store::mantle_adapter::{MantleFsStore, MantleStoreConfig};
 use noble_iroh_store::mantle_compat::{
     compare_candidate_against_persisted_incumbent, MantleCrunchBridgeExport, MantlePayloadKind,
@@ -82,7 +85,8 @@ fn print_usage() {
            ouroboros-verify     Fail-closed audit of a deployed Ouroboros Store dir (--store-dir <DIR>) re-verifying all .npkg v3 CAS blobs, DAG Merkle root, cross-ISA manifest, and 4-way fixed-point receipt\n\
            world-commit         Commit a monotonic NMD1 Merkle-HAMT WorldRootSnapshot (optionally indexing --nfd1 subgraphs or MVCC --rollback-to) in --store-dir\n\
            world-pareto         Insert/resolve Pareto frontier candidates (--spec-id, --isa) or record E-graph equiv edges (--equiv-rhs) in --store-dir\n\
-           world-reconcile      Merkle subtree set-reconciliation from --remote-store-dir into --local-store-dir transferring ONLY missing verified blobs\n\n\
+           world-serve          Bind a loopback Iroh QUIC + 4 KiB Bao server (`noble-world-merkle/v1`) for --data-dir (optional --max-requests <N>)\n\
+           world-reconcile      Merkle subtree set-reconciliation from --remote-store-dir or live QUIC --peer-addr-json into --local-store-dir\n\n\
          Verification Modes (--verify-mode):\n\
            npkg         (DEFAULT) `noble-witness-check verify-npkg --require-replayed`\n\
            option-b     `noble-witness-check verify-option-b-export --nonvacuous-theorem ... --live-replay` (consumer-owned certification)\n",
@@ -3556,6 +3560,68 @@ fn cmd_world_pareto(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+async fn cmd_world_serve(args: &[String]) -> Result<(), String> {
+    use noble_store_core::core::Blake3Hex32;
+    use noble_store_core::local_disk::{AtomicWorldRootRef, ShardedDiskBlobStore};
+
+    let data_dir = PathBuf::from(
+        opt_flag(args, "--data-dir")
+            .or_else(|| opt_flag(args, "--store-dir"))
+            .ok_or_else(|| "missing required flag `--data-dir`".to_string())?,
+    );
+    let max_requests: Option<usize> = match opt_flag(args, "--max-requests") {
+        Some(raw) => Some(
+            raw.parse::<usize>()
+                .map_err(|e| format!("invalid --max-requests: {e}"))?,
+        ),
+        None => None,
+    };
+
+    let store =
+        Arc::new(ShardedDiskBlobStore::open(data_dir.join("blobs")).map_err(|e| e.to_string())?);
+    let root_ref = AtomicWorldRootRef::open(data_dir.clone()).map_err(|e| e.to_string())?;
+    let server = IrohWorldSyncServer::bind_loopback(store, root_ref)
+        .await
+        .map_err(|e| e.to_string())?;
+    let shutdown_listener = ShutdownListener::install();
+
+    let world_root = server.current_world_root().map_err(|e| e.to_string())?;
+    let endpoint_addr = server.endpoint_addr();
+    let endpoint_addr_json = serde_json::to_string(&endpoint_addr).map_err(|e| e.to_string())?;
+    let alpn = String::from_utf8_lossy(NOBLE_WORLD_MERKLE_ALPN).into_owned();
+
+    let info = serde_json::json!({
+        "status": "world_serving",
+        "alpn": alpn,
+        "endpoint_id": server.endpoint_id().to_string(),
+        "endpoint_addr": endpoint_addr,
+        "endpoint_addr_json": endpoint_addr_json,
+        "data_dir": data_dir.display().to_string(),
+        "world_root": world_root.as_ref().map(Blake3Hex32::to_hex),
+        "max_requests": max_requests,
+    });
+    println!(
+        "{}",
+        serde_json::to_string(&info).map_err(|e| e.to_string())?
+    );
+    io::stdout()
+        .flush()
+        .map_err(|e| format!("flush stdout failed: {e}"))?;
+
+    let mut accept_handle = server.spawn_accept_loop_bounded(max_requests);
+    let shutdown = shutdown_listener.wait();
+    tokio::pin!(shutdown);
+
+    tokio::select! {
+        _ = &mut shutdown => {
+            accept_handle.abort();
+        }
+        _ = &mut accept_handle => {}
+    }
+    server.close().await;
+    Ok(())
+}
+
 fn cmd_world_reconcile(args: &[String]) -> Result<(), String> {
     use noble_store_core::core::Blake3Hex32;
     use noble_store_core::local_disk::{AtomicWorldRootRef, ShardedDiskBlobStore};
@@ -3563,8 +3629,50 @@ fn cmd_world_reconcile(args: &[String]) -> Result<(), String> {
         diff_hamt_roots, load_world_root, reconcile_world_from_peer,
     };
 
-    let local_dir = PathBuf::from(req_flag(args, "--local-store-dir")?);
-    let remote_dir = PathBuf::from(req_flag(args, "--remote-store-dir")?);
+    let local_dir = PathBuf::from(
+        opt_flag(args, "--local-store-dir")
+            .or_else(|| opt_flag(args, "--data-dir"))
+            .ok_or_else(|| "missing required flag `--local-store-dir`".to_string())?,
+    );
+    let peer_addr_opt = opt_flag(args, "--peer-addr-json");
+    let remote_dir_opt =
+        opt_flag(args, "--remote-store-dir").or_else(|| opt_flag(args, "--remote-dir"));
+
+    if let Some(peer_raw) = peer_addr_opt {
+        if remote_dir_opt.is_some() {
+            return Err(
+                "conflicting flags: pass either `--peer-addr-json` or `--remote-store-dir`"
+                    .to_string(),
+            );
+        }
+        let peer_addr = parse_peer_addr(&peer_raw)?;
+        let mut local_store =
+            ShardedDiskBlobStore::open(local_dir.join("blobs")).map_err(|e| e.to_string())?;
+        let local_ref = AtomicWorldRootRef::open(local_dir.clone()).map_err(|e| e.to_string())?;
+        let report = sync_world_over_quic_bao(&mut local_store, &local_ref, peer_addr)?;
+        let out = serde_json::json!({
+            "status": "world_reconciled_quic_bao",
+            "local_store_dir": local_dir.display().to_string(),
+            "old_world_root": report.old_world_root.as_ref().map(Blake3Hex32::to_hex),
+            "new_world_root": report.new_world_root.to_hex(),
+            "new_generation": report.new_generation,
+            "blobs_transferred": report.blobs_transferred,
+            "bytes_transferred": report.bytes_transferred,
+            "nodes_visited": report.nodes_visited,
+            "wire_fetches": report.wire_fetches,
+            "subtrees_skipped": report.subtrees_skipped,
+            "bao_verified": report.bao_verified,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    let remote_dir = PathBuf::from(remote_dir_opt.ok_or_else(|| {
+        "missing required flag `--remote-store-dir` (or `--peer-addr-json`)".to_string()
+    })?);
     let dry_run = args.iter().any(|a| a == "--dry-run");
 
     let mut local_store =
@@ -3677,6 +3785,7 @@ async fn main() {
         "ouroboros-verify" => cmd_ouroboros_verify(rest),
         "world-commit" => cmd_world_commit(rest),
         "world-pareto" => cmd_world_pareto(rest),
+        "world-serve" => cmd_world_serve(rest).await,
         "world-reconcile" => cmd_world_reconcile(rest),
         "-h" | "--help" | "help" => {
             print_usage();

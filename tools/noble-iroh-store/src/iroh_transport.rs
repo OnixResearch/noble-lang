@@ -11,24 +11,37 @@
 //! `WorldStoreSyncEngine` + `AdmissionVerifierPort` before any slot admission.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use iroh::endpoint::presets;
+use iroh::endpoint::{presets, Connection};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
+use noble_store_core::merkle_world::reconcile_world_from_peer;
 use serde::{Deserialize, Serialize};
-use tokio::runtime::Handle;
-use tokio::sync::Semaphore;
+use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::core::{
-    reject_duplicate_json_keys, AbiId, AuthorId, BlobStorePort, BundleHash, CoreError,
-    DiscoveryPort, DocIndexEntry, DocIndexPort, DocKey, ImplBundle, MAX_BUNDLE_BYTES,
-    MAX_DOCS_PER_ABI,
+use crate::bao_stream_verify::{
+    encode_bao_stream, BaoEncodedStream, BaoStreamVerifier, E_BAO_LENGTH_MISMATCH,
 };
+use crate::core::{
+    reject_duplicate_json_keys, AbiId, AuthorId, Blake3Hex32, BlobStorePort, BundleHash,
+    ContractId, CoreError, DiscoveryPort, DocIndexEntry, DocIndexPort, DocKey, ImplBundle,
+    VerifiedImplSlot, MAX_BUNDLE_BYTES, MAX_DOCS_PER_ABI,
+};
+use crate::local_disk::{AtomicWorldRootRef, ShardedDiskBlobStore};
+use crate::storage_port::{ContractStoreEntry, SlotStoragePort, StoreError};
 
 /// ALPN protocol identifier for Noble's zero-trust world-store QUIC transport.
 pub const NOBLE_WORLD_STORE_ALPN: &[u8] = b"noble-world-store/v1";
+/// ALPN protocol identifier for Noble's Merkle-world + 4 KiB Bao subtree sync over QUIC.
+pub const NOBLE_WORLD_MERKLE_ALPN: &[u8] = b"noble-world-merkle/v1";
+
+/// Hard wire cap on a single JSON-encoded `WorldMerkleResponse` (including 4 KiB Bao framing).
+pub const MAX_WORLD_MERKLE_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REMOTE_BAO_CACHE_BLOBS: usize = 4096;
 
 /// Hard cap on concurrent inbound QUIC connections on `IrohPeerNode`.
 pub const MAX_PEER_NODE_CONCURRENT_CONNS: usize = 64;
@@ -200,7 +213,11 @@ impl IrohPeerNode {
 
     /// Insert arbitrary raw bytes under an arbitrary `DocIndexEntry` (used for
     /// hostile-peer tamper tests over real QUIC).
-    pub fn publish_raw_entry(&self, entry: DocIndexEntry, raw_bytes: Vec<u8>) -> Result<(), CoreError> {
+    pub fn publish_raw_entry(
+        &self,
+        entry: DocIndexEntry,
+        raw_bytes: Vec<u8>,
+    ) -> Result<(), CoreError> {
         let mut guard = self
             .state
             .write()
@@ -217,7 +234,8 @@ impl IrohPeerNode {
         let state = Arc::clone(&self.state);
         let conn_sem = Arc::new(Semaphore::new(MAX_PEER_NODE_CONCURRENT_CONNS));
         let stream_sem = Arc::new(Semaphore::new(MAX_PEER_NODE_CONCURRENT_STREAMS));
-        let peer_limiter = PerPeerStreamLimiter::new(MAX_STREAMS_PER_PEER, MAX_TRACKED_STREAM_PEERS);
+        let peer_limiter =
+            PerPeerStreamLimiter::new(MAX_STREAMS_PER_PEER, MAX_TRACKED_STREAM_PEERS);
         tokio::spawn(async move {
             let mut conn_tasks: JoinSet<()> = JoinSet::new();
             while let Some(incoming) = endpoint.accept().await {
@@ -240,8 +258,7 @@ impl IrohPeerNode {
                     let mut stream_tasks: JoinSet<()> = JoinSet::new();
                     while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                         while stream_tasks.try_join_next().is_some() {}
-                        let Ok(stream_permit) =
-                            Arc::clone(&stream_sem_conn).try_acquire_owned()
+                        let Ok(stream_permit) = Arc::clone(&stream_sem_conn).try_acquire_owned()
                         else {
                             continue;
                         };
@@ -776,3 +793,659 @@ impl BlobStorePort for IrohRemoteClient {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Live Iroh QUIC + 4 KiB Bao Subtree Sync for `merkle_world` (`NMD1`)
+// ---------------------------------------------------------------------------
+
+/// Request envelope sent over `NOBLE_WORLD_MERKLE_ALPN` QUIC bi-streams.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorldMerkleRequest {
+    GetWorldRoot,
+    GetBlobBao { hash_hex: String },
+}
+
+/// Response envelope returned over `NOBLE_WORLD_MERKLE_ALPN` QUIC bi-streams.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorldMerkleResponse {
+    WorldRoot { root_hex: Option<String> },
+    BlobBao { bao_json: String },
+    NotFound,
+}
+
+/// Summary report returned by [`sync_world_over_quic_bao`] after verified Merkle + Bao sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuicBaoSyncReport {
+    pub old_world_root: Option<Blake3Hex32>,
+    pub new_world_root: Blake3Hex32,
+    pub new_generation: u64,
+    pub blobs_transferred: usize,
+    pub bytes_transferred: usize,
+    pub nodes_visited: usize,
+    pub subtrees_skipped: usize,
+    pub wire_fetches: usize,
+    pub bao_verified: bool,
+}
+
+/// Real loopback-safe Iroh QUIC server exposing a local [`ShardedDiskBlobStore`] +
+/// [`AtomicWorldRootRef`] over `NOBLE_WORLD_MERKLE_ALPN` with 4 KiB Bao stream framing.
+#[derive(Clone)]
+pub struct IrohWorldSyncServer {
+    endpoint: Endpoint,
+    store: Arc<ShardedDiskBlobStore>,
+    world_root_ref: Arc<AtomicWorldRootRef>,
+    served_requests: Arc<AtomicUsize>,
+}
+
+impl IrohWorldSyncServer {
+    /// Bind a real `iroh::Endpoint` using `presets::Minimal` (offline / loopback safe).
+    pub async fn bind_loopback(
+        store: Arc<ShardedDiskBlobStore>,
+        world_root_ref: AtomicWorldRootRef,
+    ) -> Result<Self, CoreError> {
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .alpns(vec![NOBLE_WORLD_MERKLE_ALPN.to_vec()])
+            .bind()
+            .await
+            .map_err(|e| CoreError::Transport(format!("iroh world-sync bind failed: {e}")))?;
+        Ok(Self {
+            endpoint,
+            store,
+            world_root_ref: Arc::new(world_root_ref),
+            served_requests: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    pub fn endpoint_addr(&self) -> EndpointAddr {
+        self.endpoint.addr()
+    }
+
+    pub fn endpoint_id(&self) -> EndpointId {
+        self.endpoint.id()
+    }
+
+    pub fn current_world_root(&self) -> Result<Option<Blake3Hex32>, CoreError> {
+        self.world_root_ref.read_current()
+    }
+
+    pub fn served_requests(&self) -> usize {
+        self.served_requests.load(Ordering::Acquire)
+    }
+
+    /// Spawn an unbounded background QUIC accept loop with strict connection, global stream,
+    /// per-peer stream, and per-stream timeout bounds.
+    pub fn spawn_accept_loop(&self) -> JoinHandle<()> {
+        self.spawn_accept_loop_bounded(None)
+    }
+
+    /// Spawn a background QUIC accept loop that exits cleanly once `max_requests` bi-stream
+    /// requests have been handled (or runs indefinitely when `max_requests` is `None`).
+    pub fn spawn_accept_loop_bounded(&self, max_requests: Option<usize>) -> JoinHandle<()> {
+        let endpoint = self.endpoint.clone();
+        let store = Arc::clone(&self.store);
+        let world_root_ref = Arc::clone(&self.world_root_ref);
+        let served_requests = Arc::clone(&self.served_requests);
+        let conn_sem = Arc::new(Semaphore::new(MAX_PEER_NODE_CONCURRENT_CONNS));
+        let stream_sem = Arc::new(Semaphore::new(MAX_PEER_NODE_CONCURRENT_STREAMS));
+        let peer_limiter =
+            PerPeerStreamLimiter::new(MAX_STREAMS_PER_PEER, MAX_TRACKED_STREAM_PEERS);
+        let limit_reached = Arc::new(Notify::new());
+
+        tokio::spawn(async move {
+            if max_requests == Some(0) {
+                return;
+            }
+            let mut conn_tasks: JoinSet<()> = JoinSet::new();
+            loop {
+                let incoming = tokio::select! {
+                    _ = limit_reached.notified() => break,
+                    maybe_inc = endpoint.accept() => match maybe_inc {
+                        Some(inc) => inc,
+                        None => break,
+                    },
+                };
+                while conn_tasks.try_join_next().is_some() {}
+                let Ok(conn_permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                    drop(incoming);
+                    continue;
+                };
+                let store_conn = Arc::clone(&store);
+                let ref_conn = Arc::clone(&world_root_ref);
+                let served_conn = Arc::clone(&served_requests);
+                let stream_sem_conn = Arc::clone(&stream_sem);
+                let peer_limiter_conn = peer_limiter.clone();
+                let limit_conn = Arc::clone(&limit_reached);
+
+                conn_tasks.spawn(async move {
+                    let _conn_permit = conn_permit;
+                    let Ok(Ok(conn)) =
+                        tokio::time::timeout(WORLD_STORE_STREAM_TIMEOUT, incoming).await
+                    else {
+                        return;
+                    };
+                    let remote_id = conn.remote_id();
+                    let mut stream_tasks: JoinSet<()> = JoinSet::new();
+                    loop {
+                        let accepted = tokio::select! {
+                            _ = limit_conn.notified() => break,
+                            res = conn.accept_bi() => match res {
+                                Ok(pair) => pair,
+                                Err(_) => break,
+                            },
+                        };
+                        let (mut send, mut recv) = accepted;
+                        while stream_tasks.try_join_next().is_some() {}
+                        let Ok(stream_permit) = Arc::clone(&stream_sem_conn).try_acquire_owned()
+                        else {
+                            continue;
+                        };
+                        let Some(peer_guard) = peer_limiter_conn.try_acquire(remote_id) else {
+                            drop(stream_permit);
+                            continue;
+                        };
+                        let store_stream = Arc::clone(&store_conn);
+                        let ref_stream = Arc::clone(&ref_conn);
+                        let served_stream = Arc::clone(&served_conn);
+                        let limit_stream = Arc::clone(&limit_conn);
+
+                        stream_tasks.spawn(async move {
+                            let _stream_permit = stream_permit;
+                            let _peer_guard = peer_guard;
+                            match tokio::time::timeout(
+                                WORLD_STORE_STREAM_TIMEOUT,
+                                handle_world_merkle_bi_stream(
+                                    &store_stream,
+                                    &ref_stream,
+                                    &mut send,
+                                    &mut recv,
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) | Ok(Err(_)) | Err(_) => {}
+                            }
+                            let done = served_stream
+                                .fetch_add(1, Ordering::AcqRel)
+                                .saturating_add(1);
+                            if max_requests.is_some_and(|cap| done >= cap) {
+                                limit_stream.notify_waiters();
+                            }
+                        });
+                    }
+                    while stream_tasks.join_next().await.is_some() {}
+                });
+            }
+            while conn_tasks.join_next().await.is_some() {}
+            if max_requests.is_some() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    }
+
+    /// Gracefully close the underlying Iroh QUIC endpoint.
+    pub async fn close(self) {
+        self.endpoint.close().await;
+    }
+}
+
+async fn handle_world_merkle_bi_stream(
+    store: &ShardedDiskBlobStore,
+    world_root_ref: &AtomicWorldRootRef,
+    send: &mut iroh::endpoint::SendStream,
+    recv: &mut iroh::endpoint::RecvStream,
+) -> Result<(), CoreError> {
+    let mut len_buf = [0u8; 4];
+    recv.read_exact(&mut len_buf)
+        .await
+        .map_err(|e| CoreError::Transport(format!("read world-merkle req len failed: {e}")))?;
+    let req_len = u32::from_be_bytes(len_buf) as usize;
+    if req_len > MAX_REQUEST_BYTES {
+        return write_err_frame(send, b"request too large").await;
+    }
+    let req_buf = read_exact_chunked(recv, req_len).await?;
+    if let Err(e) = reject_duplicate_json_keys(&req_buf) {
+        return write_err_frame(send, e.to_string().as_bytes()).await;
+    }
+
+    let req: WorldMerkleRequest = match serde_json::from_slice(&req_buf) {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("bad world-merkle request JSON: {e}");
+            return write_err_frame(send, msg.as_bytes()).await;
+        }
+    };
+
+    let resp = match req {
+        WorldMerkleRequest::GetWorldRoot => match world_root_ref.read_current() {
+            Ok(root_opt) => WorldMerkleResponse::WorldRoot {
+                root_hex: root_opt.map(|d| d.to_hex()),
+            },
+            Err(e) => return write_err_frame(send, e.to_string().as_bytes()).await,
+        },
+        WorldMerkleRequest::GetBlobBao { hash_hex } => {
+            let digest = match Blake3Hex32::parse_hex(&hash_hex) {
+                Ok(d) => d,
+                Err(e) => return write_err_frame(send, e.to_string().as_bytes()).await,
+            };
+            match SlotStoragePort::get_blob(store, &digest) {
+                Ok(Some(bytes)) => {
+                    let bao_stream = match encode_bao_stream(&bytes) {
+                        Ok(s) => s,
+                        Err(e) => return write_err_frame(send, e.to_string().as_bytes()).await,
+                    };
+                    let bao_json = serde_json::to_string(&bao_stream).map_err(|e| {
+                        CoreError::Transport(format!("encode bao stream JSON failed: {e}"))
+                    })?;
+                    WorldMerkleResponse::BlobBao { bao_json }
+                }
+                Ok(None) => WorldMerkleResponse::NotFound,
+                Err(e) => return write_err_frame(send, e.to_string().as_bytes()).await,
+            }
+        }
+    };
+
+    let resp_bytes = serde_json::to_vec(&resp)
+        .map_err(|e| CoreError::Transport(format!("encode world-merkle resp failed: {e}")))?;
+    if resp_bytes.len() > MAX_WORLD_MERKLE_RESPONSE_BYTES {
+        return write_err_frame(send, b"world-merkle response exceeds hard cap").await;
+    }
+    write_frame(send, RESP_STATUS_OK, &resp_bytes).await
+}
+
+/// Fail-closed 4 KiB chunk-group Bao verification + full BLAKE3 digest binding for a
+/// JSON-encoded [`BaoEncodedStream`] fetched over QUIC.
+pub fn verify_bao_json_for_digest(
+    bao_json: &str,
+    expected_digest: &Blake3Hex32,
+) -> Result<Vec<u8>, StoreError> {
+    reject_duplicate_json_keys(bao_json.as_bytes()).map_err(StoreError::Core)?;
+    let stream: BaoEncodedStream = serde_json::from_str(bao_json).map_err(|e| {
+        StoreError::Storage(format!(
+            "parse BaoEncodedStream JSON for {}: {e}",
+            expected_digest.to_hex()
+        ))
+    })?;
+    let BaoEncodedStream {
+        root_hash,
+        total_len,
+        chunk_count,
+        packets,
+    } = stream;
+    if total_len > (MAX_BUNDLE_BYTES as u64) {
+        return Err(StoreError::BlobTooLarge {
+            actual: usize::try_from(total_len).unwrap_or(usize::MAX),
+            max: MAX_BUNDLE_BYTES,
+        });
+    }
+
+    let mut verifier = BaoStreamVerifier::new(root_hash, total_len).map_err(|e| {
+        StoreError::Storage(format!(
+            "Bao verifier init failed for {}: {e}",
+            expected_digest.to_hex()
+        ))
+    })?;
+    if chunk_count != verifier.chunk_count() {
+        return Err(StoreError::Storage(format!(
+            "{E_BAO_LENGTH_MISMATCH}: stream chunk_count ({chunk_count}) != expected ({})",
+            verifier.chunk_count()
+        )));
+    }
+    if (packets.len() as u64) != chunk_count {
+        return Err(StoreError::Storage(format!(
+            "{E_BAO_LENGTH_MISMATCH}: packet count ({}) != chunk_count ({chunk_count})",
+            packets.len()
+        )));
+    }
+    for packet in &packets {
+        verifier.verify_chunk(packet).map_err(|e| {
+            StoreError::Storage(format!(
+                "Bao 4 KiB chunk verification failed for {}: {e}",
+                expected_digest.to_hex()
+            ))
+        })?;
+    }
+    let payload = verifier.finish().map_err(|e| {
+        StoreError::Storage(format!(
+            "Bao stream finish failed for {}: {e}",
+            expected_digest.to_hex()
+        ))
+    })?;
+    let actual = Blake3Hex32::of_bytes(&payload);
+    if &actual != expected_digest {
+        return Err(StoreError::BlobDigestMismatch {
+            expected: expected_digest.clone(),
+            actual,
+        });
+    }
+    Ok(payload)
+}
+
+/// Real loopback-safe Iroh QUIC client for `NOBLE_WORLD_MERKLE_ALPN` with incremental
+/// fail-closed 4 KiB Bao verification and exact wire-fetch accounting.
+pub struct IrohWorldSyncClient {
+    endpoint: Endpoint,
+    peer_addr: EndpointAddr,
+    handle: Handle,
+    rpc_timeout: Duration,
+    blobs_fetched_over_wire: Arc<AtomicUsize>,
+    cached_conn: Arc<AsyncMutex<Option<Connection>>>,
+}
+
+impl IrohWorldSyncClient {
+    /// Bind a local client `iroh::Endpoint` (`presets::Minimal`) attached to the active runtime.
+    pub async fn bind_loopback(peer_addr: EndpointAddr) -> Result<Self, CoreError> {
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .bind()
+            .await
+            .map_err(|e| {
+                CoreError::Transport(format!("iroh world-sync client bind failed: {e}"))
+            })?;
+        Ok(Self {
+            endpoint,
+            peer_addr,
+            handle: Handle::current(),
+            rpc_timeout: WORLD_STORE_STREAM_TIMEOUT,
+            blobs_fetched_over_wire: Arc::new(AtomicUsize::new(0)),
+            cached_conn: Arc::new(AsyncMutex::new(None)),
+        })
+    }
+
+    pub fn with_rpc_timeout(mut self, timeout: Duration) -> Self {
+        self.rpc_timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+
+    pub fn blobs_fetched_over_wire(&self) -> usize {
+        self.blobs_fetched_over_wire.load(Ordering::Acquire)
+    }
+
+    pub async fn close(self) {
+        if let Some(conn) = self.cached_conn.lock().await.take() {
+            conn.close(0u32.into(), b"done");
+        }
+        self.endpoint.close().await;
+    }
+
+    async fn open_bi_stream(
+        &self,
+    ) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream), CoreError> {
+        let existing = self.cached_conn.lock().await.clone();
+        if let Some(conn) = existing {
+            if let Ok(pair) = conn.open_bi().await {
+                return Ok(pair);
+            }
+            let mut guard = self.cached_conn.lock().await;
+            *guard = None;
+        }
+        let conn = self
+            .endpoint
+            .connect(self.peer_addr.clone(), NOBLE_WORLD_MERKLE_ALPN)
+            .await
+            .map_err(|e| CoreError::Transport(format!("iroh world-merkle connect failed: {e}")))?;
+        let pair = conn
+            .open_bi()
+            .await
+            .map_err(|e| CoreError::Transport(format!("iroh world-merkle open_bi failed: {e}")))?;
+        let mut guard = self.cached_conn.lock().await;
+        *guard = Some(conn);
+        Ok(pair)
+    }
+
+    async fn rpc_world_merkle(
+        &self,
+        req: &WorldMerkleRequest,
+        max_resp_bytes: usize,
+    ) -> Result<WorldMerkleResponse, CoreError> {
+        let (mut send, mut recv) = self.open_bi_stream().await?;
+        let req_bytes = serde_json::to_vec(req)
+            .map_err(|e| CoreError::Transport(format!("encode world-merkle req failed: {e}")))?;
+        let req_len = u32::try_from(req_bytes.len())
+            .map_err(|_| CoreError::Transport("world-merkle req too large".to_string()))?;
+        send.write_all(&req_len.to_be_bytes())
+            .await
+            .map_err(|e| CoreError::Transport(format!("write world-merkle req len failed: {e}")))?;
+        send.write_all(&req_bytes).await.map_err(|e| {
+            CoreError::Transport(format!("write world-merkle req body failed: {e}"))
+        })?;
+        send.finish()
+            .map_err(|e| CoreError::Transport(format!("finish world-merkle req failed: {e}")))?;
+
+        let (status, payload) = read_bounded_payload(&mut recv, max_resp_bytes).await?;
+        if status != RESP_STATUS_OK {
+            let msg = String::from_utf8_lossy(&payload).to_string();
+            return Err(CoreError::Transport(format!("peer error: {msg}")));
+        }
+        reject_duplicate_json_keys(&payload)?;
+        serde_json::from_slice(&payload)
+            .map_err(|e| CoreError::MalformedJson(format!("world-merkle response JSON: {e}")))
+    }
+
+    /// Fetch the remote peer's committed 32-byte `world_root` digest over QUIC.
+    pub async fn fetch_remote_world_root_async(&self) -> Result<Option<Blake3Hex32>, CoreError> {
+        let resp = tokio::time::timeout(
+            self.rpc_timeout,
+            self.rpc_world_merkle(&WorldMerkleRequest::GetWorldRoot, MAX_REQUEST_BYTES),
+        )
+        .await
+        .map_err(|_| CoreError::Transport("peer timed out on GetWorldRoot".to_string()))??;
+        match resp {
+            WorldMerkleResponse::WorldRoot {
+                root_hex: Some(hex),
+            } => Ok(Some(Blake3Hex32::parse_hex(&hex)?)),
+            WorldMerkleResponse::WorldRoot { root_hex: None } => Ok(None),
+            other => Err(CoreError::Transport(format!(
+                "unexpected response to GetWorldRoot: {other:?}"
+            ))),
+        }
+    }
+
+    /// Synchronous wrapper for fetching the remote peer's 32-byte `world_root` digest.
+    pub fn fetch_remote_world_root(&self) -> Result<Option<Blake3Hex32>, CoreError> {
+        tokio::task::block_in_place(|| self.handle.block_on(self.fetch_remote_world_root_async()))
+    }
+
+    /// Fetch one content-addressed blob over QUIC with fail-closed 4 KiB Bao + BLAKE3 checks.
+    pub async fn fetch_blob_bao_verified_async(
+        &self,
+        digest: &Blake3Hex32,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        self.blobs_fetched_over_wire.fetch_add(1, Ordering::AcqRel);
+        let req = WorldMerkleRequest::GetBlobBao {
+            hash_hex: digest.to_hex(),
+        };
+        let resp = tokio::time::timeout(
+            self.rpc_timeout,
+            self.rpc_world_merkle(&req, MAX_WORLD_MERKLE_RESPONSE_BYTES),
+        )
+        .await
+        .map_err(|_| {
+            StoreError::Core(CoreError::Transport(format!(
+                "peer timed out on GetBlobBao {}",
+                digest.to_hex()
+            )))
+        })?
+        .map_err(StoreError::Core)?;
+
+        match resp {
+            WorldMerkleResponse::BlobBao { bao_json } => {
+                let verified = verify_bao_json_for_digest(&bao_json, digest)?;
+                Ok(Some(verified))
+            }
+            WorldMerkleResponse::NotFound => Ok(None),
+            other => Err(StoreError::Storage(format!(
+                "unexpected response to GetBlobBao {}: {other:?}",
+                digest.to_hex()
+            ))),
+        }
+    }
+
+    /// Synchronous wrapper fetching and Bao-verifying one blob over QUIC.
+    pub fn fetch_blob_bao_verified(
+        &self,
+        digest: &Blake3Hex32,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        tokio::task::block_in_place(|| {
+            self.handle
+                .block_on(self.fetch_blob_bao_verified_async(digest))
+        })
+    }
+
+    /// Borrow a read-only [`RemoteQuicBaoStorage`] adapter implementing [`SlotStoragePort`].
+    pub fn remote_storage(&self) -> RemoteQuicBaoStorage<'_> {
+        RemoteQuicBaoStorage::new(self)
+    }
+}
+
+/// Read-only [`SlotStoragePort`] backed by [`IrohWorldSyncClient`] + fail-closed 4 KiB
+/// [`BaoStreamVerifier`] and a bounded verified content-addressed cache so each missing blob
+/// is fetched over QUIC at most once during Merkle reconciliation.
+pub struct RemoteQuicBaoStorage<'a> {
+    client: &'a IrohWorldSyncClient,
+    verified_cache: Mutex<BTreeMap<Blake3Hex32, Vec<u8>>>,
+}
+
+impl<'a> RemoteQuicBaoStorage<'a> {
+    pub fn new(client: &'a IrohWorldSyncClient) -> Self {
+        Self {
+            client,
+            verified_cache: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn blobs_fetched_over_wire(&self) -> usize {
+        self.client.blobs_fetched_over_wire()
+    }
+}
+
+impl SlotStoragePort for RemoteQuicBaoStorage<'_> {
+    fn put_contract(&mut self, _entry: &ContractStoreEntry) -> Result<(), StoreError> {
+        Err(StoreError::Storage(
+            "RemoteQuicBaoStorage is read-only (put_contract forbidden)".to_string(),
+        ))
+    }
+
+    fn get_contract(
+        &self,
+        _contract_id: &ContractId,
+    ) -> Result<Option<ContractStoreEntry>, StoreError> {
+        Err(StoreError::Storage(
+            "RemoteQuicBaoStorage does not serve contracts".to_string(),
+        ))
+    }
+
+    fn put_blob_verified(
+        &mut self,
+        _expected_digest: &Blake3Hex32,
+        _bytes: &[u8],
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Storage(
+            "RemoteQuicBaoStorage is read-only (put_blob_verified forbidden)".to_string(),
+        ))
+    }
+
+    fn get_blob(&self, digest: &Blake3Hex32) -> Result<Option<Vec<u8>>, StoreError> {
+        if let Ok(cache) = self.verified_cache.lock() {
+            if let Some(cached) = cache.get(digest) {
+                return Ok(Some(cached.clone()));
+            }
+        }
+        let fetched = self.client.fetch_blob_bao_verified(digest)?;
+        if let Some(ref bytes) = fetched {
+            if let Ok(mut cache) = self.verified_cache.lock() {
+                if cache.len() < MAX_REMOTE_BAO_CACHE_BLOBS {
+                    cache.insert(digest.clone(), bytes.clone());
+                }
+            }
+        }
+        Ok(fetched)
+    }
+
+    fn read_active_slot(&self, _abi_id: &AbiId) -> Result<Option<VerifiedImplSlot>, StoreError> {
+        Err(StoreError::Storage(
+            "RemoteQuicBaoStorage does not serve active slots".to_string(),
+        ))
+    }
+
+    fn commit_slot_atomic(&mut self, _slot: VerifiedImplSlot) -> Result<(), StoreError> {
+        Err(StoreError::Storage(
+            "RemoteQuicBaoStorage is read-only (commit_slot_atomic forbidden)".to_string(),
+        ))
+    }
+}
+
+fn sync_world_over_quic_bao_with_handle(
+    handle: &Handle,
+    local_store: &mut ShardedDiskBlobStore,
+    local_ref: &AtomicWorldRootRef,
+    peer_addr: EndpointAddr,
+) -> Result<QuicBaoSyncReport, String> {
+    let old_world_root = local_ref.read_current().map_err(|e| e.to_string())?;
+    let client = handle
+        .block_on(IrohWorldSyncClient::bind_loopback(peer_addr))
+        .map_err(|e| e.to_string())?;
+
+    let sync_result = (|| -> Result<QuicBaoSyncReport, String> {
+        let remote_root = handle
+            .block_on(client.fetch_remote_world_root_async())
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "remote peer has no committed world_root".to_string())?;
+
+        let remote_storage = client.remote_storage();
+        let receipt = reconcile_world_from_peer(
+            local_store,
+            old_world_root.as_ref(),
+            &remote_storage,
+            &remote_root,
+        )
+        .map_err(|e| e.to_string())?;
+
+        local_ref
+            .swap_atomic(receipt.new_world_root())
+            .map_err(|e| e.to_string())?;
+
+        Ok(QuicBaoSyncReport {
+            old_world_root,
+            new_world_root: receipt.new_world_root().clone(),
+            new_generation: receipt.new_generation(),
+            blobs_transferred: receipt.blobs_transferred(),
+            bytes_transferred: receipt.bytes_transferred(),
+            nodes_visited: receipt.nodes_visited(),
+            subtrees_skipped: receipt.subtrees_skipped(),
+            wire_fetches: remote_storage.blobs_fetched_over_wire(),
+            bao_verified: true,
+        })
+    })();
+
+    handle.block_on(client.close());
+    sync_result
+}
+
+/// Fetch a remote peer's 32-byte `world_root` over live Iroh QUIC (`NOBLE_WORLD_MERKLE_ALPN`),
+/// run Merkle-HAMT subtree reconciliation with fail-closed 4 KiB Bao verification on every
+/// transferred blob, and atomically advance `local_ref` upon full verification.
+pub fn sync_world_over_quic_bao(
+    local_store: &mut ShardedDiskBlobStore,
+    local_ref: &AtomicWorldRootRef,
+    peer_addr: EndpointAddr,
+) -> Result<QuicBaoSyncReport, String> {
+    match Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| {
+                sync_world_over_quic_bao_with_handle(&handle, local_store, local_ref, peer_addr)
+            })
+        }
+        Ok(_) => Err(
+            "sync_world_over_quic_bao requires a multi-threaded Tokio runtime or synchronous caller"
+                .to_string(),
+        ),
+        Err(_) => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .map_err(|e| format!("create tokio runtime for QUIC Bao sync: {e}"))?;
+            sync_world_over_quic_bao_with_handle(rt.handle(), local_store, local_ref, peer_addr)
+        }
+    }
+}
