@@ -213,6 +213,21 @@ impl TryFrom<u64> for Goldilocks {
     }
 }
 
+macro_rules! field_pow_body {
+    ($self:ident, $exp:ident) => {{
+        let mut base = $self;
+        let mut acc = Self::ONE;
+        while $exp > 0 {
+            if ($exp & 1) == 1 {
+                acc = acc.mul(base);
+            }
+            base = base.mul(base);
+            $exp >>= 1;
+        }
+        acc
+    }};
+}
+
 impl Goldilocks {
     pub const ZERO: Self = Self(0);
     pub const ONE: Self = Self(1);
@@ -278,16 +293,7 @@ impl Goldilocks {
     }
 
     pub const fn pow(self, mut exp: u64) -> Self {
-        let mut base = self;
-        let mut acc = Self::ONE;
-        while exp > 0 {
-            if (exp & 1) == 1 {
-                acc = acc.mul(base);
-            }
-            base = base.mul(base);
-            exp >>= 1;
-        }
-        acc
+        field_pow_body!(self, exp)
     }
 
     /// Multiplicative inverse via Fermat's Little Theorem (`a^(p - 2) mod p`).
@@ -454,16 +460,7 @@ impl Fp2 {
     }
 
     pub const fn pow(self, mut exp: u64) -> Self {
-        let mut base = self;
-        let mut acc = Self::ONE;
-        while exp > 0 {
-            if (exp & 1) == 1 {
-                acc = acc.mul(base);
-            }
-            base = base.mul(base);
-            exp >>= 1;
-        }
-        acc
+        field_pow_body!(self, exp)
     }
 
     pub fn to_le_bytes(self) -> [u8; 16] {
@@ -711,13 +708,8 @@ fn bit_reverse_permute(buf: &mut [Goldilocks]) {
     }
 }
 
-/// In-place forward radix-2 Cooley-Tukey NTT over the Goldilocks base field.
-pub fn ntt_forward(values: &mut [Goldilocks]) -> Result<(), ZkAirError> {
+fn ntt_butterfly_in_place(values: &mut [Goldilocks], root: Goldilocks) {
     let n = values.len();
-    if n <= 1 {
-        return Ok(());
-    }
-    let root = Goldilocks::primitive_root_of_unity(n)?;
     bit_reverse_permute(values);
 
     let mut half = 1usize;
@@ -738,6 +730,16 @@ pub fn ntt_forward(values: &mut [Goldilocks]) -> Result<(), ZkAirError> {
         }
         half = step;
     }
+}
+
+/// In-place forward radix-2 Cooley-Tukey NTT over the Goldilocks base field.
+pub fn ntt_forward(values: &mut [Goldilocks]) -> Result<(), ZkAirError> {
+    let n = values.len();
+    if n <= 1 {
+        return Ok(());
+    }
+    let root = Goldilocks::primitive_root_of_unity(n)?;
+    ntt_butterfly_in_place(values, root);
     Ok(())
 }
 
@@ -751,26 +753,7 @@ pub fn ntt_inverse(values: &mut [Goldilocks]) -> Result<(), ZkAirError> {
     let inv_root = root.inv().ok_or_else(|| {
         ZkAirError::MalformedProofStructure("root of unity not invertible".into())
     })?;
-    bit_reverse_permute(values);
-
-    let mut half = 1usize;
-    while half < n {
-        let step = half * 2;
-        let w_step = inv_root.pow((n / step) as u64);
-        let mut start = 0usize;
-        while start < n {
-            let mut w = Goldilocks::ONE;
-            for k in 0..half {
-                let u = values[start + k];
-                let v = values[start + k + half].mul(w);
-                values[start + k] = u.add(v);
-                values[start + k + half] = u.sub(v);
-                w = w.mul(w_step);
-            }
-            start += step;
-        }
-        half = step;
-    }
+    ntt_butterfly_in_place(values, inv_root);
 
     let inv_n = Goldilocks::from_u64_mod(n as u64)
         .inv()
@@ -1145,24 +1128,22 @@ fn build_fixed_table_u8() -> [Goldilocks; LOGUP_TABLE_SIZE] {
     tbl
 }
 
-fn build_fixed_table_xor4() -> [Goldilocks; LOGUP_TABLE_SIZE] {
+fn build_fixed_table_nibble(encode: fn(u64, u64) -> u64) -> [Goldilocks; LOGUP_TABLE_SIZE] {
     let mut tbl = [Goldilocks::ZERO; LOGUP_TABLE_SIZE];
     for (i, slot) in tbl.iter_mut().enumerate() {
         let a = (i >> 4) as u64;
         let b = (i & 15) as u64;
-        *slot = Goldilocks(encode_xor4_entry(a, b, a ^ b));
+        *slot = Goldilocks(encode(a, b));
     }
     tbl
 }
 
+fn build_fixed_table_xor4() -> [Goldilocks; LOGUP_TABLE_SIZE] {
+    build_fixed_table_nibble(|a, b| encode_xor4_entry(a, b, a ^ b))
+}
+
 fn build_fixed_table_and4() -> [Goldilocks; LOGUP_TABLE_SIZE] {
-    let mut tbl = [Goldilocks::ZERO; LOGUP_TABLE_SIZE];
-    for (i, slot) in tbl.iter_mut().enumerate() {
-        let a = (i >> 4) as u64;
-        let b = (i & 15) as u64;
-        *slot = Goldilocks(encode_and4_entry(a, b, a & b));
-    }
-    tbl
+    build_fixed_table_nibble(|a, b| encode_and4_entry(a, b, a & b))
 }
 
 /// Evaluates the exact fixed public table polynomials `(T_u8(x), T_xor4(x), T_and4(x))` at any
@@ -1721,34 +1702,35 @@ pub fn validate_air_program(prog: &AirProgram) -> Result<(), ZkAirError> {
         )));
     }
 
+    let check_bound = |val: usize, limit: usize, msg: String| -> Result<(), ZkAirError> {
+        if val >= limit {
+            Err(ZkAirError::InvalidAirProgram(msg))
+        } else {
+            Ok(())
+        }
+    };
     let mut actual_has_ram = false;
     for (k, ins) in instrs.iter().enumerate() {
         let check_reg = |r: usize, role: &str| -> Result<(), ZkAirError> {
-            if r >= *num_regs {
-                Err(ZkAirError::InvalidAirProgram(format!(
-                    "instr[{k}] {role} register {r} >= num_regs ({num_regs})"
-                )))
-            } else {
-                Ok(())
-            }
+            check_bound(
+                r,
+                *num_regs,
+                format!("instr[{k}] {role} register {r} >= num_regs ({num_regs})"),
+            )
         };
         let check_fallthrough = || -> Result<(), ZkAirError> {
-            if k + 1 >= ni {
-                Err(ZkAirError::InvalidAirProgram(format!(
-                    "instr[{k}] falls through past end of program (len={ni})"
-                )))
-            } else {
-                Ok(())
-            }
+            check_bound(
+                k + 1,
+                ni,
+                format!("instr[{k}] falls through past end of program (len={ni})"),
+            )
         };
         let check_target = |tgt: usize| -> Result<(), ZkAirError> {
-            if tgt >= ni {
-                Err(ZkAirError::InvalidAirProgram(format!(
-                    "instr[{k}] jump target {tgt} >= instrs.len() ({ni})"
-                )))
-            } else {
-                Ok(())
-            }
+            check_bound(
+                tgt,
+                ni,
+                format!("instr[{k}] jump target {tgt} >= instrs.len() ({ni})"),
+            )
         };
 
         match *ins {
@@ -1780,18 +1762,22 @@ pub fn validate_air_program(prog: &AirProgram) -> Result<(), ZkAirError> {
                 check_reg(rhs, "rhs")?;
                 check_fallthrough()?;
             }
-            AirInstr::RamLoad { dst, base, idx } => {
+            AirInstr::RamLoad { dst, base, idx }
+            | AirInstr::RamStore {
+                base,
+                idx,
+                src: dst,
+            } => {
                 actual_has_ram = true;
-                check_reg(dst, "dst")?;
-                check_reg(base, "base")?;
-                check_reg(idx, "idx")?;
-                check_fallthrough()?;
-            }
-            AirInstr::RamStore { base, idx, src } => {
-                actual_has_ram = true;
-                check_reg(base, "base")?;
-                check_reg(idx, "idx")?;
-                check_reg(src, "src")?;
+                if matches!(ins, AirInstr::RamLoad { .. }) {
+                    check_reg(dst, "dst")?;
+                    check_reg(base, "base")?;
+                    check_reg(idx, "idx")?;
+                } else {
+                    check_reg(base, "base")?;
+                    check_reg(idx, "idx")?;
+                    check_reg(dst, "src")?;
+                }
                 check_fallthrough()?;
             }
             AirInstr::JumpIfZero { cond, target_pc } => {
@@ -2422,16 +2408,8 @@ pub fn generate_air_trace_ram(
                 next_regs[dst] = d_lo | (d_hi << 32);
             }
             AirInstr::Sub { dst, lhs, rhs } => {
-                let (a_lo, a_hi) = split_u64(regs[lhs]);
-                let (b_lo, b_hi) = split_u64(regs[rhs]);
-                let bor_lo = u64::from(a_lo < b_lo);
-                let d_lo = (a_lo + (bor_lo << 32)) - b_lo;
-                let bor_hi = u64::from(a_hi < b_hi + bor_lo);
-                let d_hi = (a_hi + (bor_hi << 32)) - b_hi - bor_lo;
-                row[COL_CARRY_LO] = Goldilocks(bor_lo);
-                row[COL_CARRY_HI] = Goldilocks(bor_hi);
-                write_u32_bytes(&mut row[lay.u8_cpu_off..lay.u8_cpu_off + 4], d_lo);
-                write_u32_bytes(&mut row[lay.u8_cpu_off + 4..lay.u8_cpu_off + 8], d_hi);
+                let (d_lo, d_hi, _) =
+                    record_sub_borrow_witness(&mut row, &lay, regs[lhs], regs[rhs]);
                 next_regs[dst] = d_lo | (d_hi << 32);
             }
             AirInstr::Mul { dst, lhs, rhs } => {
@@ -2463,46 +2441,25 @@ pub fn generate_air_trace_ram(
                 write_u24_bytes(&mut row[u + 27..u + 30], q_hi);
                 next_regs[dst] = d_lo | (d_hi << 32);
             }
-            AirInstr::Band { dst, lhs, rhs } => {
+            AirInstr::Band { dst, lhs, rhs }
+            | AirInstr::Bor { dst, lhs, rhs }
+            | AirInstr::Bxor { dst, lhs, rhs } => {
                 let a = regs[lhs];
                 let b = regs[rhs];
-                let c = a & b;
+                let (table_c, res) = match prog.instrs[pc] {
+                    AirInstr::Band { .. } => (a & b, a & b),
+                    AirInstr::Bor { .. } => (a & b, a | b),
+                    _ => (a ^ b, a ^ b),
+                };
                 write_u64_nibbles(&mut row[lay.bw_a_off..lay.bw_a_off + 16], a);
                 write_u64_nibbles(&mut row[lay.bw_b_off..lay.bw_b_off + 16], b);
-                write_u64_nibbles(&mut row[lay.bw_c_off..lay.bw_c_off + 16], c);
-                next_regs[dst] = c;
-            }
-            AirInstr::Bor { dst, lhs, rhs } => {
-                let a = regs[lhs];
-                let b = regs[rhs];
-                let c_and = a & b;
-                write_u64_nibbles(&mut row[lay.bw_a_off..lay.bw_a_off + 16], a);
-                write_u64_nibbles(&mut row[lay.bw_b_off..lay.bw_b_off + 16], b);
-                write_u64_nibbles(&mut row[lay.bw_c_off..lay.bw_c_off + 16], c_and);
-                next_regs[dst] = a | b;
-            }
-            AirInstr::Bxor { dst, lhs, rhs } => {
-                let a = regs[lhs];
-                let b = regs[rhs];
-                let c = a ^ b;
-                write_u64_nibbles(&mut row[lay.bw_a_off..lay.bw_a_off + 16], a);
-                write_u64_nibbles(&mut row[lay.bw_b_off..lay.bw_b_off + 16], b);
-                write_u64_nibbles(&mut row[lay.bw_c_off..lay.bw_c_off + 16], c);
-                next_regs[dst] = c;
+                write_u64_nibbles(&mut row[lay.bw_c_off..lay.bw_c_off + 16], table_c);
+                next_regs[dst] = res;
             }
             AirInstr::Shl { dst, lhs, rhs } => {
                 let a = regs[lhs];
                 let (a_lo, a_hi) = split_u64(a);
-                let (rhs_lo, _) = split_u64(regs[rhs]);
-                let s = rhs_lo & 63;
-                let rhs_q = rhs_lo >> 6;
-                let s_rem = s & 31;
-                let s5 = (s >> 5) & 1;
-                let p1 = 1u64 << (s & 1);
-                let p2 = p1 << (((s >> 1) & 1) * 2);
-                let p4 = p2 << (((s >> 2) & 1) * 4);
-                let p8 = p4 << (((s >> 3) & 1) * 8);
-                let p16 = p8 << (((s >> 4) & 1) * 16);
+                let (s, s_rem, s5, p16) = record_shift_prefix(&mut row, &lay, regs[rhs]);
                 let lo_prod = a_lo * p16;
                 let lo_shift = lo_prod & 0xFFFF_FFFF;
                 let carry = lo_prod >> 32;
@@ -2510,19 +2467,7 @@ pub fn generate_air_trace_ram(
                 let hi_shift = hi_prod & 0xFFFF_FFFF;
                 let overflow = hi_prod >> 32;
 
-                let sh = lay.shift_off;
-                for bit in 0..6 {
-                    row[sh + bit] = Goldilocks((s >> bit) & 1);
-                }
-                row[sh + SH_Q0] = Goldilocks((rhs_q >> 24) & 1);
-                row[sh + SH_Q1] = Goldilocks((rhs_q >> 25) & 1);
-                row[sh + SH_P2] = Goldilocks(p2);
-                row[sh + SH_P4] = Goldilocks(p4);
-                row[sh + SH_P8] = Goldilocks(p8);
-                row[sh + SH_P16] = Goldilocks(p16);
-
                 let u = lay.u8_cpu_off;
-                write_u24_bytes(&mut row[u..u + 3], rhs_q & 0xFF_FFFF);
                 write_u32_bytes(&mut row[u + 3..u + 7], lo_shift);
                 write_u32_bytes(&mut row[u + 7..u + 11], carry);
                 write_u32_bytes(&mut row[u + 11..u + 15], hi_shift);
@@ -2542,16 +2487,7 @@ pub fn generate_air_trace_ram(
             AirInstr::Shr { dst, lhs, rhs } => {
                 let a = regs[lhs];
                 let (a_lo, a_hi) = split_u64(a);
-                let (rhs_lo, _) = split_u64(regs[rhs]);
-                let s = rhs_lo & 63;
-                let rhs_q = rhs_lo >> 6;
-                let s_rem = s & 31;
-                let s5 = (s >> 5) & 1;
-                let p1 = 1u64 << (s & 1);
-                let p2 = p1 << (((s >> 1) & 1) * 2);
-                let p4 = p2 << (((s >> 2) & 1) * 4);
-                let p8 = p4 << (((s >> 3) & 1) * 8);
-                let p16 = p8 << (((s >> 4) & 1) * 16);
+                let (s, s_rem, s5, p16) = record_shift_prefix(&mut row, &lay, regs[rhs]);
                 let hi_shift = a_hi >> s_rem;
                 let rem_hi = a_hi & (p16 - 1);
                 let diff_hi = p16 - 1 - rem_hi;
@@ -2560,19 +2496,7 @@ pub fn generate_air_trace_ram(
                 let rem_lo = comb & (p16 - 1);
                 let diff_lo = p16 - 1 - rem_lo;
 
-                let sh = lay.shift_off;
-                for bit in 0..6 {
-                    row[sh + bit] = Goldilocks((s >> bit) & 1);
-                }
-                row[sh + SH_Q0] = Goldilocks((rhs_q >> 24) & 1);
-                row[sh + SH_Q1] = Goldilocks((rhs_q >> 25) & 1);
-                row[sh + SH_P2] = Goldilocks(p2);
-                row[sh + SH_P4] = Goldilocks(p4);
-                row[sh + SH_P8] = Goldilocks(p8);
-                row[sh + SH_P16] = Goldilocks(p16);
-
                 let u = lay.u8_cpu_off;
-                write_u24_bytes(&mut row[u..u + 3], rhs_q & 0xFF_FFFF);
                 write_u32_bytes(&mut row[u + 3..u + 7], hi_shift);
                 write_u32_bytes(&mut row[u + 7..u + 11], rem_hi);
                 write_u32_bytes(&mut row[u + 11..u + 15], diff_hi);
@@ -2609,75 +2533,23 @@ pub fn generate_air_trace_ram(
                 next_regs[dst] = res;
             }
             AirInstr::Ult { dst, lhs, rhs } => {
-                let (a_lo, a_hi) = split_u64(regs[lhs]);
-                let (b_lo, b_hi) = split_u64(regs[rhs]);
-                let bor_lo = u64::from(a_lo < b_lo);
-                let d_lo = (a_lo + (bor_lo << 32)) - b_lo;
-                let bor_hi = u64::from(a_hi < b_hi + bor_lo);
-                let d_hi = (a_hi + (bor_hi << 32)) - b_hi - bor_lo;
-                row[COL_CARRY_LO] = Goldilocks(bor_lo);
-                row[COL_CARRY_HI] = Goldilocks(bor_hi);
-                write_u32_bytes(&mut row[lay.u8_cpu_off..lay.u8_cpu_off + 4], d_lo);
-                write_u32_bytes(&mut row[lay.u8_cpu_off + 4..lay.u8_cpu_off + 8], d_hi);
+                let (_, _, bor_hi) =
+                    record_sub_borrow_witness(&mut row, &lay, regs[lhs], regs[rhs]);
                 next_regs[dst] = bor_hi;
             }
             AirInstr::Ule { dst, lhs, rhs } => {
                 // a <= b iff !(b < a)
-                let (b_lo, b_hi) = split_u64(regs[rhs]);
-                let (a_lo, a_hi) = split_u64(regs[lhs]);
-                let bor_lo = u64::from(b_lo < a_lo);
-                let d_lo = (b_lo + (bor_lo << 32)) - a_lo;
-                let bor_hi = u64::from(b_hi < a_hi + bor_lo);
-                let d_hi = (b_hi + (bor_hi << 32)) - a_hi - bor_lo;
-                row[COL_CARRY_LO] = Goldilocks(bor_lo);
-                row[COL_CARRY_HI] = Goldilocks(bor_hi);
-                write_u32_bytes(&mut row[lay.u8_cpu_off..lay.u8_cpu_off + 4], d_lo);
-                write_u32_bytes(&mut row[lay.u8_cpu_off + 4..lay.u8_cpu_off + 8], d_hi);
+                let (_, _, bor_hi) =
+                    record_sub_borrow_witness(&mut row, &lay, regs[rhs], regs[lhs]);
                 next_regs[dst] = 1 - bor_hi;
             }
             AirInstr::Slt { dst, lhs, rhs } => {
-                let (a_lo, a_hi) = split_u64(regs[lhs]);
-                let (b_lo, b_hi) = split_u64(regs[rhs]);
-                let msb_a = a_hi >> 31;
-                let msb_b = b_hi >> 31;
-                let a_hi_s = a_hi ^ TWO_POW_31;
-                let b_hi_s = b_hi ^ TWO_POW_31;
-                let bor_lo = u64::from(a_lo < b_lo);
-                let d_lo = (a_lo + (bor_lo << 32)) - b_lo;
-                let bor_hi = u64::from(a_hi_s < b_hi_s + bor_lo);
-                let d_hi = (a_hi_s + (bor_hi << 32)) - b_hi_s - bor_lo;
-                row[COL_CARRY_LO] = Goldilocks(bor_lo);
-                row[COL_CARRY_HI] = Goldilocks(bor_hi);
-                row[lay.signed_msb_off] = Goldilocks(msb_a);
-                row[lay.signed_msb_off + 1] = Goldilocks(msb_b);
-                let u = lay.u8_cpu_off;
-                write_u32_bytes(&mut row[u..u + 4], d_lo);
-                write_u32_bytes(&mut row[u + 4..u + 8], d_hi);
-                write_u32_bytes(&mut row[u + 8..u + 12], a_hi_s);
-                write_u32_bytes(&mut row[u + 12..u + 16], b_hi_s);
+                let bor_hi = record_signed_cmp_witness(&mut row, &lay, regs[lhs], regs[rhs], false);
                 next_regs[dst] = bor_hi;
             }
             AirInstr::Sle { dst, lhs, rhs } => {
                 // (a as i64) <= (b as i64) iff !((b as i64) < (a as i64))
-                let (a_lo, a_hi) = split_u64(regs[lhs]);
-                let (b_lo, b_hi) = split_u64(regs[rhs]);
-                let msb_a = a_hi >> 31;
-                let msb_b = b_hi >> 31;
-                let a_hi_s = a_hi ^ TWO_POW_31;
-                let b_hi_s = b_hi ^ TWO_POW_31;
-                let bor_lo = u64::from(b_lo < a_lo);
-                let d_lo = (b_lo + (bor_lo << 32)) - a_lo;
-                let bor_hi = u64::from(b_hi_s < a_hi_s + bor_lo);
-                let d_hi = (b_hi_s + (bor_hi << 32)) - a_hi_s - bor_lo;
-                row[COL_CARRY_LO] = Goldilocks(bor_lo);
-                row[COL_CARRY_HI] = Goldilocks(bor_hi);
-                row[lay.signed_msb_off] = Goldilocks(msb_a);
-                row[lay.signed_msb_off + 1] = Goldilocks(msb_b);
-                let u = lay.u8_cpu_off;
-                write_u32_bytes(&mut row[u..u + 4], d_lo);
-                write_u32_bytes(&mut row[u + 4..u + 8], d_hi);
-                write_u32_bytes(&mut row[u + 8..u + 12], a_hi_s);
-                write_u32_bytes(&mut row[u + 12..u + 16], b_hi_s);
+                let bor_hi = record_signed_cmp_witness(&mut row, &lay, regs[lhs], regs[rhs], true);
                 next_regs[dst] = 1 - bor_hi;
             }
             AirInstr::RamLoad { dst, base, idx } => {
@@ -3099,11 +2971,14 @@ fn build_aux_trace_rows(
 
     let mut aux_rows = vec![vec![Fp2::ZERO; lay.aux_width]; n];
     let mut s_logup = Fp2::ZERO;
-    let mut z_ram = if lay.has_ram {
-        compute_ram_init_final_prod(initial_ram, final_ram, active_len, ram_alpha, ram_gamma)
-    } else {
-        Fp2::ONE
-    };
+    let mut z_ram = maybe_ram_init_final_prod(
+        lay.has_ram,
+        initial_ram,
+        final_ram,
+        active_len,
+        ram_alpha,
+        ram_gamma,
+    );
 
     for i in 0..active_len {
         let row = &main_rows[i];
@@ -3307,13 +3182,9 @@ pub fn verify_trace_directly(prog: &AirProgram, trace: &AirTrace) -> Result<(), 
         }
         for i in 0..lay.u8_cpu_len {
             let v = row[lay.u8_cpu_off + i].as_u64();
-            if v >= 256 {
-                return Err(ZkAirError::TraceConstraintViolation {
-                    row: row_idx,
-                    detail: format!("u8_cpu[{i}] = {v} out of range 0..256"),
-                });
-            }
-            u8_query_counts[v as usize] += 1;
+            count_u8_range_slot(&mut u8_query_counts, row_idx, v, || {
+                format!("u8_cpu[{i}] = {v} out of range 0..256")
+            })?;
         }
         if lay.has_ram {
             let r = lay.ram_off;
@@ -3325,13 +3196,9 @@ pub fn verify_trace_directly(prog: &AirProgram, trace: &AirTrace) -> Result<(), 
                 RAM_WB3_X8,
             ] {
                 let v = row[r + off].as_u64();
-                if v >= 256 {
-                    return Err(ZkAirError::TraceConstraintViolation {
-                        row: row_idx,
-                        detail: format!("RAM U8 slot {off} = {v} out of range 0..256"),
-                    });
-                }
-                u8_query_counts[v as usize] += 1;
+                count_u8_range_slot(&mut u8_query_counts, row_idx, v, || {
+                    format!("RAM U8 slot {off} = {v} out of range 0..256")
+                })?;
             }
         }
         if lay.has_bitwise {
@@ -3451,58 +3318,9 @@ pub fn verify_trace_directly(prog: &AirProgram, trace: &AirTrace) -> Result<(), 
                 expect_hi[dst] = cur[lay.reg_hi_off + src];
                 expect_pc = pc + 1;
             }
-            AirInstr::Add { dst, lhs, rhs } => {
-                let c_lo = cur[COL_CARRY_LO];
-                let c_hi = cur[COL_CARRY_HI];
-                if !c_lo.mul(c_lo.sub(Goldilocks::ONE)).is_zero()
-                    || !c_hi.mul(c_hi.sub(Goldilocks::ONE)).is_zero()
-                {
-                    return Err(ZkAirError::TraceConstraintViolation {
-                        row: i,
-                        detail: "Add carry bit not boolean".to_string(),
-                    });
-                }
-                let d_lo = pack_u32_gf(&cur[lay.u8_cpu_off..lay.u8_cpu_off + 4]);
-                let d_hi = pack_u32_gf(&cur[lay.u8_cpu_off + 4..lay.u8_cpu_off + 8]);
-                if cur[lay.reg_lo_off + lhs].add(cur[lay.reg_lo_off + rhs])
-                    != d_lo.add(Goldilocks(TWO_POW_32).mul(c_lo))
-                    || cur[lay.reg_hi_off + lhs]
-                        .add(cur[lay.reg_hi_off + rhs])
-                        .add(c_lo)
-                        != d_hi.add(Goldilocks(TWO_POW_32).mul(c_hi))
-                {
-                    return Err(ZkAirError::TraceConstraintViolation {
-                        row: i,
-                        detail: "2-limb Add carry equation violated".to_string(),
-                    });
-                }
-                expect_lo[dst] = d_lo;
-                expect_hi[dst] = d_hi;
-                expect_pc = pc + 1;
-            }
-            AirInstr::Sub { dst, lhs, rhs } => {
-                let b_lo = cur[COL_CARRY_LO];
-                let b_hi = cur[COL_CARRY_HI];
-                if !b_lo.mul(b_lo.sub(Goldilocks::ONE)).is_zero()
-                    || !b_hi.mul(b_hi.sub(Goldilocks::ONE)).is_zero()
-                {
-                    return Err(ZkAirError::TraceConstraintViolation {
-                        row: i,
-                        detail: "Sub borrow bit not boolean".to_string(),
-                    });
-                }
-                let d_lo = pack_u32_gf(&cur[lay.u8_cpu_off..lay.u8_cpu_off + 4]);
-                let d_hi = pack_u32_gf(&cur[lay.u8_cpu_off + 4..lay.u8_cpu_off + 8]);
-                if cur[lay.reg_lo_off + lhs].add(Goldilocks(TWO_POW_32).mul(b_lo))
-                    != cur[lay.reg_lo_off + rhs].add(d_lo)
-                    || cur[lay.reg_hi_off + lhs].add(Goldilocks(TWO_POW_32).mul(b_hi))
-                        != cur[lay.reg_hi_off + rhs].add(d_hi).add(b_lo)
-                {
-                    return Err(ZkAirError::TraceConstraintViolation {
-                        row: i,
-                        detail: "2-limb Sub borrow equation violated".to_string(),
-                    });
-                }
+            AirInstr::Add { dst, lhs, rhs } | AirInstr::Sub { dst, lhs, rhs } => {
+                let is_sub = matches!(prog.instrs[pc], AirInstr::Sub { .. });
+                let (d_lo, d_hi) = verify_two_limb_add_or_sub(i, cur, &lay, lhs, rhs, is_sub)?;
                 expect_lo[dst] = d_lo;
                 expect_hi[dst] = d_hi;
                 expect_pc = pc + 1;
@@ -4504,20 +4322,16 @@ fn eval_batched_poly_at_point(
     let x_pow_n = x.pow(trace_len as u64);
     let mut acc = Fp2::ZERO;
     let mut idx = 0usize;
+    let mut next_coeff = || {
+        let coeff = beta_lo[idx].add(beta_hi[idx].mul_base(x_pow_n));
+        idx += 1;
+        coeff
+    };
     for &col_val in cur_main {
-        let coeff = beta_lo[idx].add(beta_hi[idx].mul_base(x_pow_n));
-        acc = acc.add(coeff.mul_base(col_val));
-        idx += 1;
+        acc = acc.add(next_coeff().mul_base(col_val));
     }
-    for &col_val in cur_aux {
-        let coeff = beta_lo[idx].add(beta_hi[idx].mul_base(x_pow_n));
-        acc = acc.add(coeff.mul(col_val));
-        idx += 1;
-    }
-    for &col_val in cur_quot {
-        let coeff = beta_lo[idx].add(beta_hi[idx].mul_base(x_pow_n));
-        acc = acc.add(coeff.mul(col_val));
-        idx += 1;
+    for &col_val in cur_aux.iter().chain(cur_quot.iter()) {
+        acc = acc.add(next_coeff().mul(col_val));
     }
     Ok(acc)
 }
@@ -4618,28 +4432,302 @@ impl ZkAirProof {
     }
 }
 
-fn serialize_row_bytes(row: &[Goldilocks]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(row.len() * 8);
+fn serialize_slice_bytes<T: Copy, const N: usize>(
+    row: &[T],
+    to_bytes: fn(T) -> [u8; N],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(row.len() * N);
     for &v in row {
-        out.extend_from_slice(&v.to_le_bytes());
+        out.extend_from_slice(&to_bytes(v));
     }
     out
+}
+
+fn serialize_row_bytes(row: &[Goldilocks]) -> Vec<u8> {
+    serialize_slice_bytes(row, Goldilocks::to_le_bytes)
 }
 
 fn serialize_u64_row_bytes(row: &[u64]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(row.len() * 8);
-    for &v in row {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
+    serialize_slice_bytes(row, u64::to_le_bytes)
 }
 
 fn serialize_fp2_row_bytes(row: &[Fp2]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(row.len() * 16);
-    for &v in row {
-        out.extend_from_slice(&v.to_le_bytes());
+    serialize_slice_bytes(row, Fp2::to_le_bytes)
+}
+
+fn transpose_cols_to_rows<T: Copy>(cols: &[Vec<T>], num_rows: usize) -> Vec<Vec<T>> {
+    let width = cols.len();
+    let mut rows = Vec::with_capacity(num_rows);
+    for j in 0..num_rows {
+        let mut r = Vec::with_capacity(width);
+        for col in cols {
+            r.push(col[j]);
+        }
+        rows.push(r);
     }
-    out
+    rows
+}
+
+fn merkle_tree_from_fp2_rows<R: AsRef<[Fp2]>>(rows: &[R]) -> Result<MerkleTree, ZkAirError> {
+    let mut leaves = Vec::with_capacity(rows.len());
+    for (j, r) in rows.iter().enumerate() {
+        leaves.push(hash_merkle_leaf(j, &serialize_fp2_row_bytes(r.as_ref())));
+    }
+    MerkleTree::from_leaf_hashes(leaves)
+}
+
+fn build_optional_table_lde(
+    enabled: bool,
+    table: &[Goldilocks; LOGUP_TABLE_SIZE],
+    n: usize,
+    blowup: usize,
+    d: usize,
+) -> Result<Vec<Goldilocks>, ZkAirError> {
+    if enabled {
+        build_table_column_lde(table, n, blowup)
+    } else {
+        Ok(vec![Goldilocks::ZERO; d])
+    }
+}
+
+fn squeeze_batch_challenges(
+    transcript: &mut FiatShamirTranscript,
+    total_cols: usize,
+) -> (Vec<Fp2>, Vec<Fp2>) {
+    let mut beta_lo = Vec::with_capacity(total_cols);
+    let mut beta_hi = Vec::with_capacity(total_cols);
+    for _ in 0..total_cols {
+        beta_lo.push(transcript.squeeze_fp2(b"batch_lo"));
+        beta_hi.push(transcript.squeeze_fp2(b"batch_hi"));
+    }
+    (beta_lo, beta_hi)
+}
+
+fn ensure_valid_trace_len(n: usize) -> Result<(), ZkAirError> {
+    if n < 512 || !n.is_power_of_two() {
+        return Err(ZkAirError::MalformedProofStructure(format!(
+            "trace_len {n} must be a power of two >= 512"
+        )));
+    }
+    Ok(())
+}
+
+fn record_sub_borrow_witness(
+    row: &mut [Goldilocks],
+    lay: &AirColumnLayout,
+    lhs_val: u64,
+    rhs_val: u64,
+) -> (u64, u64, u64) {
+    let (a_lo, a_hi) = split_u64(lhs_val);
+    let (b_lo, b_hi) = split_u64(rhs_val);
+    let bor_lo = u64::from(a_lo < b_lo);
+    let d_lo = (a_lo + (bor_lo << 32)) - b_lo;
+    let bor_hi = u64::from(a_hi < b_hi + bor_lo);
+    let d_hi = (a_hi + (bor_hi << 32)) - b_hi - bor_lo;
+    row[COL_CARRY_LO] = Goldilocks(bor_lo);
+    row[COL_CARRY_HI] = Goldilocks(bor_hi);
+    write_u32_bytes(&mut row[lay.u8_cpu_off..lay.u8_cpu_off + 4], d_lo);
+    write_u32_bytes(&mut row[lay.u8_cpu_off + 4..lay.u8_cpu_off + 8], d_hi);
+    (d_lo, d_hi, bor_hi)
+}
+
+fn record_signed_cmp_witness(
+    row: &mut [Goldilocks],
+    lay: &AirColumnLayout,
+    a_val: u64,
+    b_val: u64,
+    swap_cmp: bool,
+) -> u64 {
+    let (a_lo, a_hi) = split_u64(a_val);
+    let (b_lo, b_hi) = split_u64(b_val);
+    let msb_a = a_hi >> 31;
+    let msb_b = b_hi >> 31;
+    let a_hi_s = a_hi ^ TWO_POW_31;
+    let b_hi_s = b_hi ^ TWO_POW_31;
+    let (x_lo, x_hi, y_lo, y_hi) = if swap_cmp {
+        (b_lo, b_hi_s, a_lo, a_hi_s)
+    } else {
+        (a_lo, a_hi_s, b_lo, b_hi_s)
+    };
+    let bor_lo = u64::from(x_lo < y_lo);
+    let d_lo = (x_lo + (bor_lo << 32)) - y_lo;
+    let bor_hi = u64::from(x_hi < y_hi + bor_lo);
+    let d_hi = (x_hi + (bor_hi << 32)) - y_hi - bor_lo;
+    row[COL_CARRY_LO] = Goldilocks(bor_lo);
+    row[COL_CARRY_HI] = Goldilocks(bor_hi);
+    row[lay.signed_msb_off] = Goldilocks(msb_a);
+    row[lay.signed_msb_off + 1] = Goldilocks(msb_b);
+    let u = lay.u8_cpu_off;
+    write_u32_bytes(&mut row[u..u + 4], d_lo);
+    write_u32_bytes(&mut row[u + 4..u + 8], d_hi);
+    write_u32_bytes(&mut row[u + 8..u + 12], a_hi_s);
+    write_u32_bytes(&mut row[u + 12..u + 16], b_hi_s);
+    bor_hi
+}
+
+fn record_shift_prefix(
+    row: &mut [Goldilocks],
+    lay: &AirColumnLayout,
+    rhs_val: u64,
+) -> (u64, u64, u64, u64) {
+    let (rhs_lo, _) = split_u64(rhs_val);
+    let s = rhs_lo & 63;
+    let rhs_q = rhs_lo >> 6;
+    let s_rem = s & 31;
+    let s5 = (s >> 5) & 1;
+    let p1 = 1u64 << (s & 1);
+    let p2 = p1 << (((s >> 1) & 1) * 2);
+    let p4 = p2 << (((s >> 2) & 1) * 4);
+    let p8 = p4 << (((s >> 3) & 1) * 8);
+    let p16 = p8 << (((s >> 4) & 1) * 16);
+
+    let sh = lay.shift_off;
+    for bit in 0..6 {
+        row[sh + bit] = Goldilocks((s >> bit) & 1);
+    }
+    row[sh + SH_Q0] = Goldilocks((rhs_q >> 24) & 1);
+    row[sh + SH_Q1] = Goldilocks((rhs_q >> 25) & 1);
+    row[sh + SH_P2] = Goldilocks(p2);
+    row[sh + SH_P4] = Goldilocks(p4);
+    row[sh + SH_P8] = Goldilocks(p8);
+    row[sh + SH_P16] = Goldilocks(p16);
+
+    let u = lay.u8_cpu_off;
+    write_u24_bytes(&mut row[u..u + 3], rhs_q & 0xFF_FFFF);
+    (s, s_rem, s5, p16)
+}
+
+fn count_u8_range_slot(
+    u8_query_counts: &mut [u64; LOGUP_TABLE_SIZE],
+    row_idx: usize,
+    v: u64,
+    detail: impl FnOnce() -> String,
+) -> Result<(), ZkAirError> {
+    if v >= 256 {
+        return Err(ZkAirError::TraceConstraintViolation {
+            row: row_idx,
+            detail: detail(),
+        });
+    }
+    u8_query_counts[v as usize] += 1;
+    Ok(())
+}
+
+fn verify_two_limb_add_or_sub(
+    row_idx: usize,
+    cur: &[Goldilocks],
+    lay: &AirColumnLayout,
+    lhs: usize,
+    rhs: usize,
+    is_sub: bool,
+) -> Result<(Goldilocks, Goldilocks), ZkAirError> {
+    let cb_lo = cur[COL_CARRY_LO];
+    let cb_hi = cur[COL_CARRY_HI];
+    if !cb_lo.mul(cb_lo.sub(Goldilocks::ONE)).is_zero()
+        || !cb_hi.mul(cb_hi.sub(Goldilocks::ONE)).is_zero()
+    {
+        let detail = if is_sub {
+            "Sub borrow bit not boolean"
+        } else {
+            "Add carry bit not boolean"
+        };
+        return Err(ZkAirError::TraceConstraintViolation {
+            row: row_idx,
+            detail: detail.to_string(),
+        });
+    }
+    let d_lo = pack_u32_gf(&cur[lay.u8_cpu_off..lay.u8_cpu_off + 4]);
+    let d_hi = pack_u32_gf(&cur[lay.u8_cpu_off + 4..lay.u8_cpu_off + 8]);
+    let rad = Goldilocks(TWO_POW_32);
+    let eq_ok = if is_sub {
+        cur[lay.reg_lo_off + lhs].add(rad.mul(cb_lo)) == cur[lay.reg_lo_off + rhs].add(d_lo)
+            && cur[lay.reg_hi_off + lhs].add(rad.mul(cb_hi))
+                == cur[lay.reg_hi_off + rhs].add(d_hi).add(cb_lo)
+    } else {
+        cur[lay.reg_lo_off + lhs].add(cur[lay.reg_lo_off + rhs]) == d_lo.add(rad.mul(cb_lo))
+            && cur[lay.reg_hi_off + lhs]
+                .add(cur[lay.reg_hi_off + rhs])
+                .add(cb_lo)
+                == d_hi.add(rad.mul(cb_hi))
+    };
+    if !eq_ok {
+        let detail = if is_sub {
+            "2-limb Sub borrow equation violated"
+        } else {
+            "2-limb Add carry equation violated"
+        };
+        return Err(ZkAirError::TraceConstraintViolation {
+            row: row_idx,
+            detail: detail.to_string(),
+        });
+    }
+    Ok((d_lo, d_hi))
+}
+
+fn maybe_ram_init_final_prod(
+    has_ram: bool,
+    initial_ram: &[RamEntry],
+    final_ram: &[RamEntry],
+    active_len: usize,
+    ram_alpha: Fp2,
+    ram_gamma: Fp2,
+) -> Fp2 {
+    if has_ram {
+        compute_ram_init_final_prod(initial_ram, final_ram, active_len, ram_alpha, ram_gamma)
+    } else {
+        Fp2::ONE
+    }
+}
+
+struct StarkTranscriptHeader<'a> {
+    program_blake3: &'a [u8; 32],
+    arithmetic_domain: AirArithmeticDomain,
+    trace_len: usize,
+    active_len: usize,
+    params: &'a ZkAirSoundnessParams,
+    public_inputs: &'a [u64],
+    initial_ram: &'a [RamEntry],
+    public_outputs: &'a [u64],
+    final_ram: &'a [RamEntry],
+    trace_root: &'a [u8; 32],
+    has_ram: bool,
+}
+
+fn seed_stark_transcript_stage2(
+    hdr: &StarkTranscriptHeader<'_>,
+) -> (FiatShamirTranscript, Fp2, Fp2, Fp2) {
+    let mut transcript = FiatShamirTranscript::new();
+    transcript.absorb_bytes(b"program_blake3", hdr.program_blake3);
+    transcript.absorb_bytes(b"arithmetic_domain", hdr.arithmetic_domain.tag());
+    transcript.absorb_u64(b"trace_len", hdr.trace_len as u64);
+    transcript.absorb_u64(b"active_len", hdr.active_len as u64);
+    transcript.absorb_u64(b"blinding_rows", hdr.params.blinding_rows as u64);
+    transcript.absorb_u64(b"blowup", hdr.params.blowup_factor as u64);
+    transcript.absorb_u64(b"num_queries", hdr.params.num_queries as u64);
+    transcript.absorb_u64(
+        b"sz_domain_loss_bits",
+        hdr.params.schwartz_zippel_domain_loss_bits as u64,
+    );
+    transcript.absorb_u64(
+        b"conjectured_soundness_bits",
+        hdr.params.conjectured_soundness_bits as u64,
+    );
+    transcript.absorb_u64_slice(b"public_inputs", hdr.public_inputs);
+    transcript.absorb_ram_entries(b"initial_ram", hdr.initial_ram);
+    transcript.absorb_u64_slice(b"public_outputs", hdr.public_outputs);
+    transcript.absorb_ram_entries(b"final_ram", hdr.final_ram);
+    transcript.absorb_bytes(b"trace_root", hdr.trace_root);
+
+    let logup_gamma = transcript.squeeze_fp2(b"logup_gamma");
+    let (ram_alpha, ram_gamma) = if hdr.has_ram {
+        (
+            transcript.squeeze_fp2(b"ram_alpha"),
+            transcript.squeeze_fp2(b"ram_gamma"),
+        )
+    } else {
+        (Fp2::ONE, Fp2::ONE)
+    };
+    (transcript, logup_gamma, ram_alpha, ram_gamma)
 }
 
 /// Prove execution of an [`AirProgram`] on `(public_inputs, initial_mem)` (where `initial_mem[k]`
@@ -4713,11 +4801,7 @@ pub fn zk_prove_from_trace_with_seed(
     validate_air_program(prog)?;
     params.validate()?;
     let n = trace.rows.len();
-    if n < 512 || !n.is_power_of_two() {
-        return Err(ZkAirError::MalformedProofStructure(format!(
-            "trace_len {n} must be a power of two >= 512"
-        )));
-    }
+    ensure_valid_trace_len(n)?;
     let lay = prog.layout();
     let blowup = params.blowup_factor;
     let d = n * blowup;
@@ -4731,14 +4815,7 @@ pub fn zk_prove_from_trace_with_seed(
         }
         lde_cols.push(coset_lde(&col, blowup)?);
     }
-    let mut lde_rows: Vec<Vec<Goldilocks>> = Vec::with_capacity(d);
-    for j in 0..d {
-        let mut r = Vec::with_capacity(lay.main_width);
-        for col in &lde_cols {
-            r.push(col[j]);
-        }
-        lde_rows.push(r);
-    }
+    let lde_rows = transpose_cols_to_rows(&lde_cols, d);
 
     zk_prove_from_lde_rows(&LdeRowsProofInput {
         prog,
@@ -4813,11 +4890,7 @@ pub fn zk_prove_from_lde_rows(input: &LdeRowsProofInput<'_>) -> Result<ZkAirProo
     params.validate()?;
     validate_ram_entries(initial_ram, "initial")?;
     validate_ram_entries(final_ram, "final")?;
-    if n < 512 || !n.is_power_of_two() {
-        return Err(ZkAirError::MalformedProofStructure(format!(
-            "trace_len {n} must be a power of two >= 512"
-        )));
-    }
+    ensure_valid_trace_len(n)?;
     let proof_params =
         ZkAirSoundnessParams::for_proof(params.blowup_factor, params.num_queries, prog, n)?;
     if active_len + proof_params.blinding_rows != n || active_len < LOGUP_TABLE_SIZE {
@@ -4849,38 +4922,20 @@ pub fn zk_prove_from_lde_rows(input: &LdeRowsProofInput<'_>) -> Result<ZkAirProo
     let trace_root = trace_tree.root();
 
     // 2. Seed Fiat-Shamir transcript (128-bit Fp2 challenges) & absorb Stage 1 commitment.
-    let mut transcript = FiatShamirTranscript::new();
-    transcript.absorb_bytes(b"program_blake3", &prog.program_blake3);
-    transcript.absorb_bytes(b"arithmetic_domain", arithmetic_domain.tag());
-    transcript.absorb_u64(b"trace_len", n as u64);
-    transcript.absorb_u64(b"active_len", active_len as u64);
-    transcript.absorb_u64(b"blinding_rows", proof_params.blinding_rows as u64);
-    transcript.absorb_u64(b"blowup", blowup as u64);
-    transcript.absorb_u64(b"num_queries", proof_params.num_queries as u64);
-    transcript.absorb_u64(
-        b"sz_domain_loss_bits",
-        proof_params.schwartz_zippel_domain_loss_bits as u64,
-    );
-    transcript.absorb_u64(
-        b"conjectured_soundness_bits",
-        proof_params.conjectured_soundness_bits as u64,
-    );
-    transcript.absorb_u64_slice(b"public_inputs", public_inputs);
-    transcript.absorb_ram_entries(b"initial_ram", initial_ram);
-    transcript.absorb_u64_slice(b"public_outputs", &[public_output]);
-    transcript.absorb_ram_entries(b"final_ram", final_ram);
-    transcript.absorb_bytes(b"trace_root", &trace_root);
-
-    // Stage 2 challenges in Fp2 (128-bit)
-    let logup_gamma = transcript.squeeze_fp2(b"logup_gamma");
-    let (ram_alpha, ram_gamma) = if lay.has_ram {
-        (
-            transcript.squeeze_fp2(b"ram_alpha"),
-            transcript.squeeze_fp2(b"ram_gamma"),
-        )
-    } else {
-        (Fp2::ONE, Fp2::ONE)
-    };
+    let (mut transcript, logup_gamma, ram_alpha, ram_gamma) =
+        seed_stark_transcript_stage2(&StarkTranscriptHeader {
+            program_blake3: &prog.program_blake3,
+            arithmetic_domain,
+            trace_len: n,
+            active_len,
+            params: &proof_params,
+            public_inputs,
+            initial_ram,
+            public_outputs: &[public_output],
+            final_ram,
+            trace_root: &trace_root,
+            has_ram: lay.has_ram,
+        });
 
     // Build & commit Stage 2 auxiliary Fp2 LDE rows.
     let aux_lde_rows: Vec<Vec<Fp2>> = if let Some(over) = override_aux_lde_rows {
@@ -4913,22 +4968,10 @@ pub fn zk_prove_from_lde_rows(input: &LdeRowsProofInput<'_>) -> Result<ZkAirProo
             let col: Vec<Fp2> = aux_rows_h.iter().map(|r| r[c]).collect();
             aux_lde_cols.push(coset_lde_fp2(&col, blowup)?);
         }
-        let mut rows_d = Vec::with_capacity(d);
-        for j in 0..d {
-            let mut r = Vec::with_capacity(lay.aux_width);
-            for col in &aux_lde_cols {
-                r.push(col[j]);
-            }
-            rows_d.push(r);
-        }
-        rows_d
+        transpose_cols_to_rows(&aux_lde_cols, d)
     };
 
-    let mut aux_leaves: Vec<[u8; 32]> = Vec::with_capacity(d);
-    for (j, r) in aux_lde_rows.iter().enumerate() {
-        aux_leaves.push(hash_merkle_leaf(j, &serialize_fp2_row_bytes(r)));
-    }
-    let aux_tree = MerkleTree::from_leaf_hashes(aux_leaves)?;
+    let aux_tree = merkle_tree_from_fp2_rows(&aux_lde_rows)?;
     let aux_root = aux_tree.root();
     transcript.absorb_bytes(b"aux_root", &aux_root);
 
@@ -4946,22 +4989,17 @@ pub fn zk_prove_from_lde_rows(input: &LdeRowsProofInput<'_>) -> Result<ZkAirProo
     let tbl_xor4 = build_fixed_table_xor4();
     let tbl_and4 = build_fixed_table_and4();
     let tbl_u8_lde = build_table_column_lde(&tbl_u8, n, blowup)?;
-    let tbl_xor4_lde = if lay.has_bitwise {
-        build_table_column_lde(&tbl_xor4, n, blowup)?
-    } else {
-        vec![Goldilocks::ZERO; d]
-    };
-    let tbl_and4_lde = if lay.has_bitwise {
-        build_table_column_lde(&tbl_and4, n, blowup)?
-    } else {
-        vec![Goldilocks::ZERO; d]
-    };
+    let tbl_xor4_lde = build_optional_table_lde(lay.has_bitwise, &tbl_xor4, n, blowup, d)?;
+    let tbl_and4_lde = build_optional_table_lde(lay.has_bitwise, &tbl_and4, n, blowup, d)?;
 
-    let ram_init_final_prod = if lay.has_ram {
-        compute_ram_init_final_prod(initial_ram, final_ram, active_len, ram_alpha, ram_gamma)
-    } else {
-        Fp2::ONE
-    };
+    let ram_init_final_prod = maybe_ram_init_final_prod(
+        lay.has_ram,
+        initial_ram,
+        final_ram,
+        active_len,
+        ram_alpha,
+        ram_gamma,
+    );
 
     let comp_ctx = CompositionContext {
         prog,
@@ -5021,22 +5059,13 @@ pub fn zk_prove_from_lde_rows(input: &LdeRowsProofInput<'_>) -> Result<ZkAirProo
         xq = xq.mul(omega_d);
     }
 
-    let mut quot_leaves: Vec<[u8; 32]> = Vec::with_capacity(d);
-    for (j, chunks) in quotient_lde.iter().enumerate() {
-        quot_leaves.push(hash_merkle_leaf(j, &serialize_fp2_row_bytes(chunks)));
-    }
-    let quot_tree = MerkleTree::from_leaf_hashes(quot_leaves)?;
+    let quot_tree = merkle_tree_from_fp2_rows(&quotient_lde)?;
     let quotient_root = quot_tree.root();
     transcript.absorb_bytes(b"quotient_root", &quotient_root);
 
     // Dual-term batching challenges (beta_lo, beta_hi) in Fp2 for EVERY committed column!
     let total_cols = lay.main_width + lay.aux_width + 3;
-    let mut beta_lo = Vec::with_capacity(total_cols);
-    let mut beta_hi = Vec::with_capacity(total_cols);
-    for _ in 0..total_cols {
-        beta_lo.push(transcript.squeeze_fp2(b"batch_lo"));
-        beta_hi.push(transcript.squeeze_fp2(b"batch_hi"));
-    }
+    let (beta_lo, beta_hi) = squeeze_batch_challenges(&mut transcript, total_cols);
 
     let mut fri0_evals = Vec::with_capacity(d);
     let mut xb = shift;
@@ -5286,48 +5315,26 @@ pub fn zk_verify(prog: &AirProgram, proof: &ZkAirProof) -> Result<(), ZkAirError
     let total_cols = lay.main_width + lay.aux_width + 3;
 
     // 2. Replay 128-bit Fp2 Fiat-Shamir transcript identically to prover.
-    let mut transcript = FiatShamirTranscript::new();
-    transcript.absorb_bytes(b"program_blake3", &expected_prog_hash);
-    transcript.absorb_bytes(b"arithmetic_domain", arithmetic_domain.tag());
-    transcript.absorb_u64(b"trace_len", n as u64);
-    transcript.absorb_u64(b"active_len", act as u64);
-    transcript.absorb_u64(b"blinding_rows", soundness_params.blinding_rows as u64);
-    transcript.absorb_u64(b"blowup", blowup as u64);
-    transcript.absorb_u64(b"num_queries", soundness_params.num_queries as u64);
-    transcript.absorb_u64(
-        b"sz_domain_loss_bits",
-        soundness_params.schwartz_zippel_domain_loss_bits as u64,
-    );
-    transcript.absorb_u64(
-        b"conjectured_soundness_bits",
-        soundness_params.conjectured_soundness_bits as u64,
-    );
-    transcript.absorb_u64_slice(b"public_inputs", public_inputs);
-    transcript.absorb_ram_entries(b"initial_ram", initial_ram);
-    transcript.absorb_u64_slice(b"public_outputs", public_outputs);
-    transcript.absorb_ram_entries(b"final_ram", final_ram);
-    transcript.absorb_bytes(b"trace_root", trace_root);
-
-    let logup_gamma = transcript.squeeze_fp2(b"logup_gamma");
-    let (ram_alpha, ram_gamma) = if lay.has_ram {
-        (
-            transcript.squeeze_fp2(b"ram_alpha"),
-            transcript.squeeze_fp2(b"ram_gamma"),
-        )
-    } else {
-        (Fp2::ONE, Fp2::ONE)
-    };
+    let (mut transcript, logup_gamma, ram_alpha, ram_gamma) =
+        seed_stark_transcript_stage2(&StarkTranscriptHeader {
+            program_blake3: &expected_prog_hash,
+            arithmetic_domain: *arithmetic_domain,
+            trace_len: n,
+            active_len: act,
+            params: soundness_params,
+            public_inputs,
+            initial_ram,
+            public_outputs,
+            final_ram,
+            trace_root,
+            has_ram: lay.has_ram,
+        });
 
     transcript.absorb_bytes(b"aux_root", aux_root);
     let alpha_seed = transcript.squeeze_fp2(b"air_alpha_seed");
 
     transcript.absorb_bytes(b"quotient_root", quotient_root);
-    let mut beta_lo = Vec::with_capacity(total_cols);
-    let mut beta_hi = Vec::with_capacity(total_cols);
-    for _ in 0..total_cols {
-        beta_lo.push(transcript.squeeze_fp2(b"batch_lo"));
-        beta_hi.push(transcript.squeeze_fp2(b"batch_hi"));
-    }
+    let (beta_lo, beta_hi) = squeeze_batch_challenges(&mut transcript, total_cols);
 
     let mut fri_betas = Vec::with_capacity(expected_rounds);
     let mut expected_dom = d;
@@ -5371,11 +5378,14 @@ pub fn zk_verify(prog: &AirProgram, proof: &ZkAirProof) -> Result<(), ZkAirError
     let tbl_xor4 = build_fixed_table_xor4();
     let tbl_and4 = build_fixed_table_and4();
 
-    let ram_init_final_prod = if lay.has_ram {
-        compute_ram_init_final_prod(initial_ram, final_ram, act, ram_alpha, ram_gamma)
-    } else {
-        Fp2::ONE
-    };
+    let ram_init_final_prod = maybe_ram_init_final_prod(
+        lay.has_ram,
+        initial_ram,
+        final_ram,
+        act,
+        ram_alpha,
+        ram_gamma,
+    );
 
     let comp_ctx = CompositionContext {
         prog,

@@ -390,51 +390,16 @@ fn emit_param_uvec4_q4_dot(
             index: wi as u32,
         });
         for ni in 0..8 {
-            let nib = match ni {
-                0 => {
-                    let m = g.id();
-                    insts.push(Qwen3SpirvInst::OpBinary {
-                        opcode: OP_BITWISE_AND,
-                        result_type: ctx.id_u32,
-                        result_id: m,
-                        lhs: word,
-                        rhs: ctx.c15,
-                    });
-                    m
-                }
-                7 => {
-                    let s = g.id();
-                    insts.push(Qwen3SpirvInst::OpBinary {
-                        opcode: OP_SHIFT_RIGHT_LOGICAL,
-                        result_type: ctx.id_u32,
-                        result_id: s,
-                        lhs: word,
-                        rhs: ctx.shifts[6],
-                    });
-                    s
-                }
-                _ => {
-                    let s = g.id();
-                    let m = g.id();
-                    insts.extend([
-                        Qwen3SpirvInst::OpBinary {
-                            opcode: OP_SHIFT_RIGHT_LOGICAL,
-                            result_type: ctx.id_u32,
-                            result_id: s,
-                            lhs: word,
-                            rhs: ctx.shifts[ni - 1],
-                        },
-                        Qwen3SpirvInst::OpBinary {
-                            opcode: OP_BITWISE_AND,
-                            result_type: ctx.id_u32,
-                            result_id: m,
-                            lhs: s,
-                            rhs: ctx.c15,
-                        },
-                    ]);
-                    m
-                }
-            };
+            let nib = emit_spirv_extract_packed_field(
+                g,
+                insts,
+                ctx.id_u32,
+                word,
+                ni,
+                7,
+                &ctx.shifts,
+                ctx.c15,
+            );
             let qf = g.id();
             let dq_next = g.id();
             insts.extend([
@@ -486,7 +451,7 @@ fn emit_param_uvec4_q4_dot(
 /// - Push constants (4x u32): `[N, K, flags, slot_idx]` where:
 ///   - `flags & 1 != 0`: `add_residual` (`Y[row] += val`)
 ///   - `flags & 2 != 0`: multiply result by `ExpertWeights[slot_idx]` (used on MoE `down_proj`!)
-fn emit_spirv_u32_const(
+pub(crate) fn emit_spirv_u32_const(
     g: &mut IdGen,
     insts: &mut Vec<Qwen3SpirvInst>,
     id_u32: u32,
@@ -501,7 +466,7 @@ fn emit_spirv_u32_const(
     result_id
 }
 
-fn emit_spirv_binary(
+pub(crate) fn emit_spirv_binary(
     g: &mut IdGen,
     insts: &mut Vec<Qwen3SpirvInst>,
     opcode: u16,
@@ -518,6 +483,161 @@ fn emit_spirv_binary(
         rhs,
     });
     result_id
+}
+
+pub(crate) fn emit_spirv_binary_if_nz(
+    g: &mut IdGen,
+    insts: &mut Vec<Qwen3SpirvInst>,
+    cond_nonzero: bool,
+    opcode: u16,
+    result_type: u32,
+    lhs: u32,
+    rhs: u32,
+) -> u32 {
+    if cond_nonzero {
+        emit_spirv_binary(g, insts, opcode, result_type, lhs, rhs)
+    } else {
+        lhs
+    }
+}
+
+pub(crate) fn emit_spirv_extract_packed_field(
+    g: &mut IdGen,
+    insts: &mut Vec<Qwen3SpirvInst>,
+    id_u32: u32,
+    word: u32,
+    slot: usize,
+    last_slot: usize,
+    shifts: &[u32],
+    c_mask: u32,
+) -> u32 {
+    if slot == 0 {
+        emit_spirv_binary(g, insts, OP_BITWISE_AND, id_u32, word, c_mask)
+    } else if slot == last_slot {
+        emit_spirv_binary(
+            g,
+            insts,
+            OP_SHIFT_RIGHT_LOGICAL,
+            id_u32,
+            word,
+            shifts[slot - 1],
+        )
+    } else {
+        let shifted = emit_spirv_binary(
+            g,
+            insts,
+            OP_SHIFT_RIGHT_LOGICAL,
+            id_u32,
+            word,
+            shifts[slot - 1],
+        );
+        emit_spirv_binary(g, insts, OP_BITWISE_AND, id_u32, shifted, c_mask)
+    }
+}
+
+pub(crate) fn emit_spirv_shuffle_xor_reduce(
+    g: &mut IdGen,
+    insts: &mut Vec<Qwen3SpirvInst>,
+    id_f32: u32,
+    c3: u32,
+    masks: &[u32],
+    val: u32,
+) -> u32 {
+    let mut cur = val;
+    for &mask in masks {
+        let shuf = g.id();
+        let sum = g.id();
+        insts.extend([
+            Qwen3SpirvInst::OpGroupNonUniformShuffleXor {
+                result_type: id_f32,
+                result_id: shuf,
+                exec_scope: c3,
+                val: cur,
+                mask,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_FADD,
+                result_type: id_f32,
+                result_id: sum,
+                lhs: cur,
+                rhs: shuf,
+            },
+        ]);
+        cur = sum;
+    }
+    cur
+}
+
+pub(crate) fn ensure_spirv_param(
+    cond: bool,
+    msg: impl FnOnce() -> String,
+) -> Result<(), TensorKernelError> {
+    if !cond {
+        return Err(TensorKernelError::SpirvValidation(msg()));
+    }
+    Ok(())
+}
+
+pub(crate) fn emit_descriptor_set0_bindings(insts: &mut Vec<Qwen3SpirvInst>, vars: &[u32]) {
+    for (bind, &var) in vars.iter().enumerate() {
+        insts.push(Qwen3SpirvInst::OpDecorate {
+            target: var,
+            decoration: DEC_DESC_SET,
+            literals: vec![0],
+        });
+        insts.push(Qwen3SpirvInst::OpDecorate {
+            target: var,
+            decoration: DEC_BINDING,
+            literals: vec![bind as u32],
+        });
+    }
+}
+
+fn emit_spirv_phi_vec(
+    insts: &mut Vec<Qwen3SpirvInst>,
+    result_type: u32,
+    phi_ids: &[u32],
+    init_val: u32,
+    init_lbl: u32,
+    next_ids: &[u32],
+    cont_lbl: u32,
+) {
+    for (&result_id, &next_id) in phi_ids.iter().zip(next_ids.iter()) {
+        insts.push(Qwen3SpirvInst::OpPhi {
+            result_type,
+            result_id,
+            pairs: vec![(init_val, init_lbl), (next_id, cont_lbl)],
+        });
+    }
+}
+
+fn emit_extract_fma(
+    g: &mut IdGen,
+    insts: &mut Vec<Qwen3SpirvInst>,
+    id_f32: u32,
+    id_glsl: u32,
+    composite: u32,
+    index: u32,
+    operands: impl FnOnce(u32) -> Vec<u32>,
+) -> (u32, u32) {
+    let elem = g.id();
+    let fma_res = g.id();
+    insts.extend([
+        Qwen3SpirvInst::OpCompositeExtract {
+            result_type: id_f32,
+            result_id: elem,
+            composite,
+            index,
+        },
+        Qwen3SpirvInst::OpExtInst {
+            result_type: id_f32,
+            result_id: fma_res,
+            ext_set: id_glsl,
+            inst: GLSL_FMA,
+            operands: operands(elem),
+        },
+    ]);
+    (elem, fma_res)
 }
 
 fn compile_quant_gemv_impl(
@@ -730,18 +850,7 @@ fn compile_quant_gemv_impl(
         sb_vars.push(ve);
         sb_vars.push(vw);
     }
-    for (bind, var) in sb_vars.into_iter().enumerate() {
-        insts.push(Qwen3SpirvInst::OpDecorate {
-            target: var,
-            decoration: DEC_DESC_SET,
-            literals: vec![0],
-        });
-        insts.push(Qwen3SpirvInst::OpDecorate {
-            target: var,
-            decoration: DEC_BINDING,
-            literals: vec![bind as u32],
-        });
-    }
+    emit_descriptor_set0_bindings(&mut insts, &sb_vars);
 
     insts.extend([
         Qwen3SpirvInst::OpTypeVoid(id_void),
@@ -1264,11 +1373,8 @@ fn compile_quant_gemv_impl(
     let mut g_bases = Vec::with_capacity(rows_per_lg);
     let row_offs = [c0, c1, c2, c3];
     for (r, &off) in row_offs.iter().enumerate().take(rows_per_lg) {
-        let rid = if r == 0 {
-            row_base
-        } else {
-            emit_spirv_binary(&mut g, &mut insts, OP_IADD, id_u32, row_base, off)
-        };
+        let rid =
+            emit_spirv_binary_if_nz(&mut g, &mut insts, r != 0, OP_IADD, id_u32, row_base, off);
         let eff_row = if let Some(ero) = exp_row_off {
             emit_spirv_binary(&mut g, &mut insts, OP_IADD, id_u32, ero, rid)
         } else {
@@ -1310,13 +1416,9 @@ fn compile_quant_gemv_impl(
         result_id: phi_k,
         pairs: vec![(lane, lbl_in), (k_next, lbl_cont)],
     });
-    for r in 0..rows_per_lg {
-        insts.push(Qwen3SpirvInst::OpPhi {
-            result_type: id_f32,
-            result_id: phi_accs[r],
-            pairs: vec![(cf0, lbl_in), (acc_nexts[r], lbl_cont)],
-        });
-    }
+    emit_spirv_phi_vec(
+        &mut insts, id_f32, &phi_accs, cf0, lbl_in, &acc_nexts, lbl_cont,
+    );
     insts.extend([
         Qwen3SpirvInst::OpBinary {
             opcode: OP_ULESS_THAN,
@@ -1477,27 +1579,7 @@ fn compile_quant_gemv_impl(
             } else {
                 &[c4, c2, c1]
             };
-            let mut cur = acc;
-            for &mask in masks {
-                let shuf = g.id();
-                let sum = g.id();
-                insts.push(Qwen3SpirvInst::OpGroupNonUniformShuffleXor {
-                    result_type: id_f32,
-                    result_id: shuf,
-                    exec_scope: c3,
-                    val: cur,
-                    mask,
-                });
-                insts.push(Qwen3SpirvInst::OpBinary {
-                    opcode: OP_FADD,
-                    result_type: id_f32,
-                    result_id: sum,
-                    lhs: cur,
-                    rhs: shuf,
-                });
-                cur = sum;
-            }
-            cur
+            emit_spirv_shuffle_xor_reduce(&mut g, &mut insts, id_f32, c3, masks, acc)
         };
         let final_v = if let Some(wt) = routing_wt {
             emit_spirv_binary(&mut g, &mut insts, OP_FMUL, id_f32, r_val, wt)
@@ -1743,18 +1825,7 @@ fn compile_moe_topk_router_impl(
             literals: vec![12],
         },
     ]);
-    for (bind, var) in [var_logits, var_ids, var_wts].into_iter().enumerate() {
-        insts.push(Qwen3SpirvInst::OpDecorate {
-            target: var,
-            decoration: DEC_DESC_SET,
-            literals: vec![0],
-        });
-        insts.push(Qwen3SpirvInst::OpDecorate {
-            target: var,
-            decoration: DEC_BINDING,
-            literals: vec![bind as u32],
-        });
-    }
+    emit_descriptor_set0_bindings(&mut insts, &[var_logits, var_ids, var_wts]);
 
     insts.extend([
         Qwen3SpirvInst::OpTypeVoid(id_void),
@@ -2442,11 +2513,9 @@ fn compile_rope_kv_impl(
     head_dim: u32,
     apply_qk_norm: bool,
 ) -> Result<SpirvModuleArtifact, TensorKernelError> {
-    if !matches!(head_dim, 64 | 128) {
-        return Err(TensorKernelError::SpirvValidation(format!(
-            "unsupported RopeKv head_dim={head_dim} (expected 64 or 128)"
-        )));
-    }
+    ensure_spirv_param(matches!(head_dim, 64 | 128), || {
+        format!("unsupported RopeKv head_dim={head_dim} (expected 64 or 128)")
+    })?;
     let pairs_per_lane = (head_dim / 64) as usize; // 1 pair for d=64, 2 pairs for d=128
     let elems_per_lane = pairs_per_lane * 2;
     let half_dim = head_dim / 2;
@@ -2584,18 +2653,7 @@ fn compile_rope_kv_impl(
             literals: vec![12],
         },
     ]);
-    for (bind, var) in [var_x, var_w, var_out].into_iter().enumerate() {
-        insts.push(Qwen3SpirvInst::OpDecorate {
-            target: var,
-            decoration: DEC_DESC_SET,
-            literals: vec![0],
-        });
-        insts.push(Qwen3SpirvInst::OpDecorate {
-            target: var,
-            decoration: DEC_BINDING,
-            literals: vec![bind as u32],
-        });
-    }
+    emit_descriptor_set0_bindings(&mut insts, &[var_x, var_w, var_out]);
 
     insts.extend([
         Qwen3SpirvInst::OpTypeVoid(id_void),
@@ -2857,11 +2915,7 @@ fn compile_rope_kv_impl(
     // Build NeoX local dims: for d=64: [lane, lane+32]; for d=128: [lane, lane+32, lane+64, lane+96]
     let mut dims = Vec::with_capacity(elems_per_lane);
     for p in 0..pairs_per_lane {
-        let lo = if p == 0 {
-            lane
-        } else {
-            emit_spirv_binary(&mut g, &mut insts, OP_IADD, id_u32, lane, c32)
-        };
+        let lo = emit_spirv_binary_if_nz(&mut g, &mut insts, p != 0, OP_IADD, id_u32, lane, c32);
         dims.push(lo);
     }
     for p in 0..pairs_per_lane {
@@ -3135,11 +3189,10 @@ fn compile_gqa_flash_decode_impl(
     head_dim: u32,
     flash_splits: u32,
 ) -> Result<SpirvModuleArtifact, TensorKernelError> {
-    if !matches!(head_dim, 64 | 128) || !matches!(flash_splits, 4 | 8) {
-        return Err(TensorKernelError::SpirvValidation(format!(
-            "unsupported FlashDecode head_dim={head_dim} flash_splits={flash_splits}"
-        )));
-    }
+    ensure_spirv_param(
+        matches!(head_dim, 64 | 128) && matches!(flash_splits, 4 | 8),
+        || format!("unsupported FlashDecode head_dim={head_dim} flash_splits={flash_splits}"),
+    )?;
     let vec_elems = (head_dim / 32) as usize; // 2 for d=64, 4 for d=128
     let vec_stride_bytes = (vec_elems * 4) as u32;
     let vec_shift = (vec_elems as u32).trailing_zeros(); // 1 for vec2, 2 for vec4
@@ -3272,18 +3325,7 @@ fn compile_gqa_flash_decode_impl(
             literals: vec![12],
         },
     ]);
-    for (bind, var) in [var_q, var_k, var_v, var_o].into_iter().enumerate() {
-        insts.push(Qwen3SpirvInst::OpDecorate {
-            target: var,
-            decoration: DEC_DESC_SET,
-            literals: vec![0],
-        });
-        insts.push(Qwen3SpirvInst::OpDecorate {
-            target: var,
-            decoration: DEC_BINDING,
-            literals: vec![bind as u32],
-        });
-    }
+    emit_descriptor_set0_bindings(&mut insts, &[var_q, var_k, var_v, var_o]);
 
     insts.extend([
         Qwen3SpirvInst::OpTypeVoid(id_void),
@@ -3699,13 +3741,9 @@ fn compile_gqa_flash_decode_impl(
             pairs: vec![(cf0, lbl_entry), (l_next, lbl_cont)],
         },
     ]);
-    for c in 0..vec_elems {
-        insts.push(Qwen3SpirvInst::OpPhi {
-            result_type: id_f32,
-            result_id: phi_o[c],
-            pairs: vec![(cf0, lbl_entry), (o_next[c], lbl_cont)],
-        });
-    }
+    emit_spirv_phi_vec(
+        &mut insts, id_f32, &phi_o, cf0, lbl_entry, &o_next, lbl_cont,
+    );
     insts.extend([
         Qwen3SpirvInst::OpBinary {
             opcode: OP_ULESS_THAN,
@@ -3760,23 +3798,9 @@ fn compile_gqa_flash_decode_impl(
     ]);
     let mut partial = cf0;
     for (c, &q_elem) in qc.iter().enumerate() {
-        let kc = g.id();
-        let nxt = g.id();
-        insts.extend([
-            Qwen3SpirvInst::OpCompositeExtract {
-                result_type: id_f32,
-                result_id: kc,
-                composite: kv,
-                index: c as u32,
-            },
-            Qwen3SpirvInst::OpExtInst {
-                result_type: id_f32,
-                result_id: nxt,
-                ext_set: id_glsl,
-                inst: GLSL_FMA,
-                operands: vec![q_elem, kc, partial],
-            },
-        ]);
+        let (_, nxt) = emit_extract_fma(&mut g, &mut insts, id_f32, id_glsl, kv, c as u32, |kc| {
+            vec![q_elem, kc, partial]
+        });
         partial = nxt;
     }
 
@@ -4103,23 +4127,10 @@ fn compile_gqa_flash_decode_impl(
         ]);
         l_tot = lt_n;
         for (c, o_slot) in o_tot.iter_mut().enumerate() {
-            let oc = g.id();
-            let on = g.id();
-            insts.extend([
-                Qwen3SpirvInst::OpCompositeExtract {
-                    result_type: id_f32,
-                    result_id: oc,
-                    composite: vo,
-                    index: c as u32,
-                },
-                Qwen3SpirvInst::OpExtInst {
-                    result_type: id_f32,
-                    result_id: on,
-                    ext_set: id_glsl,
-                    inst: GLSL_FMA,
-                    operands: vec![oc, w, *o_slot],
-                },
-            ]);
+            let (_, on) =
+                emit_extract_fma(&mut g, &mut insts, id_f32, id_glsl, vo, c as u32, |oc| {
+                    vec![oc, w, *o_slot]
+                });
             *o_slot = on;
         }
     }
@@ -4318,18 +4329,7 @@ fn compile_rmsnorm_reg_vec4_impl(
             literals: vec![12],
         },
     ]);
-    for (bind, var) in [var_x, var_w, var_y].into_iter().enumerate() {
-        insts.push(Qwen3SpirvInst::OpDecorate {
-            target: var,
-            decoration: DEC_DESC_SET,
-            literals: vec![0],
-        });
-        insts.push(Qwen3SpirvInst::OpDecorate {
-            target: var,
-            decoration: DEC_BINDING,
-            literals: vec![bind as u32],
-        });
-    }
+    emit_descriptor_set0_bindings(&mut insts, &[var_x, var_w, var_y]);
 
     insts.extend([
         Qwen3SpirvInst::OpTypeVoid(id_void),
@@ -4584,11 +4584,8 @@ fn compile_rmsnorm_reg_vec4_impl(
     let mut x_regs = Vec::with_capacity(vecs_per_thread);
     let mut ss = cf0;
     for (k, &stride_c) in c_strides.iter().enumerate() {
-        let idx = if k == 0 {
-            tid
-        } else {
-            emit_spirv_binary(&mut g, &mut insts, OP_IADD, id_u32, tid, stride_c)
-        };
+        let idx =
+            emit_spirv_binary_if_nz(&mut g, &mut insts, k != 0, OP_IADD, id_u32, tid, stride_c);
         let ptr_x = g.id();
         let xv = g.id();
         insts.extend([
@@ -4607,23 +4604,10 @@ fn compile_rmsnorm_reg_vec4_impl(
         idxs.push(idx);
         let mut regs = [0u32; 4];
         for (c, slot) in regs.iter_mut().enumerate() {
-            let xc = g.id();
-            let ss_n = g.id();
-            insts.extend([
-                Qwen3SpirvInst::OpCompositeExtract {
-                    result_type: id_f32,
-                    result_id: xc,
-                    composite: xv,
-                    index: c as u32,
-                },
-                Qwen3SpirvInst::OpExtInst {
-                    result_type: id_f32,
-                    result_id: ss_n,
-                    ext_set: id_glsl,
-                    inst: GLSL_FMA,
-                    operands: vec![xc, xc, ss],
-                },
-            ]);
+            let (xc, ss_n) =
+                emit_extract_fma(&mut g, &mut insts, id_f32, id_glsl, xv, c as u32, |xc| {
+                    vec![xc, xc, ss]
+                });
             *slot = xc;
             ss = ss_n;
         }

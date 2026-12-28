@@ -266,18 +266,7 @@ pub fn evaluate_specialized_callee_trial(
 
     // Track per-block known constants along a single deterministic RPO pass (safe over-approx:
     // kill any vreg redefined inside a loop or join block).
-    let mut def_counts: BTreeMap<VReg, usize> = BTreeMap::new();
-    for &bid in &rpo {
-        let blk = &callee.blocks[bid.index()];
-        for &p in &blk.params {
-            *def_counts.entry(p).or_insert(0) += 1;
-        }
-        for inst in &blk.insts {
-            if let Some(d) = inst.def() {
-                *def_counts.entry(d).or_insert(0) += 1;
-            }
-        }
-    }
+    let def_counts = count_vreg_defs(callee, Some(&rpo));
 
     let mut raw_inst_count = 0u32;
     let mut specialized_inst_count = 0u32;
@@ -396,29 +385,27 @@ pub fn evaluate_specialized_callee_trial(
                 cond,
                 then_edge,
                 else_edge,
-            } => match env.get(cond).copied() {
-                Some(ArgKnowledge::KnownConst { value: 0 }) => {
+            } => {
+                let folded_target = match env.get(cond).copied() {
+                    Some(ArgKnowledge::KnownConst { value: 0 }) => Some(else_edge.target),
+                    Some(ArgKnowledge::KnownConst { value: _ })
+                    | Some(ArgKnowledge::KnownNonZero) => Some(then_edge.target),
+                    _ => None,
+                };
+                if let Some(target) = folded_target {
                     eliminated_branches = eliminated_branches.saturating_add(1);
-                    if reachable_specialized.insert(else_edge.target) {
-                        worklist.push(else_edge.target);
+                    if reachable_specialized.insert(target) {
+                        worklist.push(target);
                     }
-                }
-                Some(ArgKnowledge::KnownConst { value: _ }) | Some(ArgKnowledge::KnownNonZero) => {
-                    eliminated_branches = eliminated_branches.saturating_add(1);
-                    if reachable_specialized.insert(then_edge.target) {
-                        worklist.push(then_edge.target);
-                    }
-                }
-                _ => {
+                } else {
                     specialized_inst_count = specialized_inst_count.saturating_add(1);
-                    if reachable_specialized.insert(else_edge.target) {
-                        worklist.push(else_edge.target);
-                    }
-                    if reachable_specialized.insert(then_edge.target) {
-                        worklist.push(then_edge.target);
+                    for target in [else_edge.target, then_edge.target] {
+                        if reachable_specialized.insert(target) {
+                            worklist.push(target);
+                        }
                     }
                 }
-            },
+            }
             MirTerminator::Return { .. } | MirTerminator::Trap { .. } => {}
         }
     }
@@ -531,16 +518,13 @@ pub fn plan_inline_waves(
         for blk in &func.blocks {
             for inst in &blk.insts {
                 if let MirInst::Call { callee_hash, .. } = inst {
-                    let resolved = callee_hash_to_name
-                        .get(callee_hash)
-                        .cloned()
-                        .or_else(|| {
-                            if module_funcs.contains_key(callee_hash) {
-                                Some(callee_hash.clone())
-                            } else {
-                                None
-                            }
-                        });
+                    let resolved = callee_hash_to_name.get(callee_hash).cloned().or_else(|| {
+                        if module_funcs.contains_key(callee_hash) {
+                            Some(callee_hash.clone())
+                        } else {
+                            None
+                        }
+                    });
                     if let Some(cname) = resolved {
                         if seen.insert(cname.clone()) {
                             callee_names_map[idx].push(cname.clone());
@@ -618,10 +602,7 @@ pub fn plan_inline_waves(
     // Mark recursive SCCs (size > 1 or self-loop).
     let mut is_on_cycle = vec![false; n];
     for comp in &sccs {
-        let cyclic = comp.len() > 1
-            || comp
-                .first()
-                .is_some_and(|&v| adj[v].contains(&v));
+        let cyclic = comp.len() > 1 || comp.first().is_some_and(|&v| adj[v].contains(&v));
         if cyclic {
             for &v in comp {
                 is_on_cycle[v] = true;
@@ -723,15 +704,9 @@ pub struct PgoInlinedCompilation {
     pub metadata: PgoInlineBuildMetadata,
 }
 
-fn infer_caller_arg_knowledge(
-    caller: &MirFunc,
-    call_block: BlockId,
-    call_inst_idx: usize,
-    args: &[VReg],
-) -> Vec<ArgKnowledge> {
-    // Track single-def constants visible before `call_inst_idx` in `bb0` and `call_block`.
+fn count_vreg_defs(func: &MirFunc, blocks: Option<&[BlockId]>) -> BTreeMap<VReg, usize> {
     let mut def_counts: BTreeMap<VReg, usize> = BTreeMap::new();
-    for blk in &caller.blocks {
+    let mut tally = |blk: &MirBlock| {
         for &p in &blk.params {
             *def_counts.entry(p).or_insert(0) += 1;
         }
@@ -740,30 +715,53 @@ fn infer_caller_arg_knowledge(
                 *def_counts.entry(d).or_insert(0) += 1;
             }
         }
-    }
-    let mut consts: BTreeMap<VReg, u64> = BTreeMap::new();
-    for (idx, inst) in caller.blocks[BlockId::ENTRY.index()].insts.iter().enumerate() {
-        if call_block == BlockId::ENTRY && idx >= call_inst_idx {
-            break;
+    };
+    if let Some(order) = blocks {
+        for &bid in order {
+            tally(&func.blocks[bid.index()]);
         }
+    } else {
+        for blk in &func.blocks {
+            tally(blk);
+        }
+    }
+    def_counts
+}
+
+fn collect_single_def_consts(
+    insts: &[MirInst],
+    def_counts: &BTreeMap<VReg, usize>,
+    consts: &mut BTreeMap<VReg, u64>,
+) {
+    for inst in insts {
         if let MirInst::Const { dst, imm } = *inst {
             if def_counts.get(&dst).copied().unwrap_or(0) == 1 {
                 consts.insert(dst, imm);
             }
         }
     }
+}
+
+fn infer_caller_arg_knowledge(
+    caller: &MirFunc,
+    call_block: BlockId,
+    call_inst_idx: usize,
+    args: &[VReg],
+) -> Vec<ArgKnowledge> {
+    // Track single-def constants visible before `call_inst_idx` in `bb0` and `call_block`.
+    let def_counts = count_vreg_defs(caller, None);
+    let mut consts: BTreeMap<VReg, u64> = BTreeMap::new();
+    let entry_insts = &caller.blocks[BlockId::ENTRY.index()].insts;
+    let entry_limit = if call_block == BlockId::ENTRY {
+        call_inst_idx.min(entry_insts.len())
+    } else {
+        entry_insts.len()
+    };
+    collect_single_def_consts(&entry_insts[..entry_limit], &def_counts, &mut consts);
     if call_block != BlockId::ENTRY {
-        for inst in caller.blocks[call_block.index()]
-            .insts
-            .iter()
-            .take(call_inst_idx)
-        {
-            if let MirInst::Const { dst, imm } = *inst {
-                if def_counts.get(&dst).copied().unwrap_or(0) == 1 {
-                    consts.insert(dst, imm);
-                }
-            }
-        }
+        let block_insts = &caller.blocks[call_block.index()].insts;
+        let limit = call_inst_idx.min(block_insts.len());
+        collect_single_def_consts(&block_insts[..limit], &def_counts, &mut consts);
     }
     args.iter()
         .map(|a| match consts.get(a).copied() {
@@ -1107,7 +1105,8 @@ pub fn plan_and_apply_pgo_inlining<K: TargetBackendKit>(
                                 .get(callee_hash)
                                 .cloned()
                                 .unwrap_or_else(|| callee_hash.clone());
-                            next_site = Some((bid, inst_idx, resolved, args.clone(), blk.loop_depth));
+                            next_site =
+                                Some((bid, inst_idx, resolved, args.clone(), blk.loop_depth));
                             break 'scan;
                         }
                         seen_sites = seen_sites.saturating_add(1);
@@ -1121,102 +1120,68 @@ pub fn plan_and_apply_pgo_inlining<K: TargetBackendKit>(
                 break;
             };
 
-            let (profiled_count, prof_in_loop) = match profile.and_then(|p| {
-                p.site_count(caller_name, &callee_name, site_ordinal)
-            }) {
-                Some((cnt, in_lp)) => (Some(cnt), in_lp),
-                None => (None, false),
-            };
+            let (profiled_count, prof_in_loop) =
+                match profile.and_then(|p| p.site_count(caller_name, &callee_name, site_ordinal)) {
+                    Some((cnt, in_lp)) => (Some(cnt), in_lp),
+                    None => (None, false),
+                };
             let is_hot = call_loop_depth > 0
                 || prof_in_loop
-                || profile.is_some_and(|p| {
-                    profiled_count.is_some_and(|cnt| cnt >= p.hot_call_threshold)
-                });
+                || profile
+                    .is_some_and(|p| profiled_count.is_some_and(|cnt| cnt >= p.hot_call_threshold));
             let is_cold = profile.is_some_and(|p| {
                 profiled_count.is_some_and(|cnt| cnt <= p.cold_call_threshold && !is_hot)
             });
 
+            let mut record_refusal =
+                |callee: String,
+                 reason: InlineRefusalReason,
+                 trial: Option<&SpecializedTrialResult>| {
+                    decisions.push(InlineDecisionRecord {
+                        caller: caller_name.to_string(),
+                        callee,
+                        site_ordinal,
+                        inlined: false,
+                        refusal: Some(reason),
+                        profiled_count,
+                        is_hot,
+                        specialized_cost: trial.map(|t| t.specialized_inst_count),
+                        folded_ops: trial.map_or(0, |t| t.folded_ops),
+                        eliminated_branches: trial.map_or(0, |t| t.eliminated_branches),
+                    });
+                    total_sites_refused = total_sites_refused.saturating_add(1);
+                    site_ordinal = site_ordinal.saturating_add(1);
+                };
+
             if caller_inlines >= budget.max_inlines_per_caller {
-                decisions.push(InlineDecisionRecord {
-                    caller: caller_name.to_string(),
-                    callee: callee_name,
-                    site_ordinal,
-                    inlined: false,
-                    refusal: Some(InlineRefusalReason::CallerInlineLimitReached),
-                    profiled_count,
-                    is_hot,
-                    specialized_cost: None,
-                    folded_ops: 0,
-                    eliminated_branches: 0,
-                });
-                total_sites_refused = total_sites_refused.saturating_add(1);
-                site_ordinal = site_ordinal.saturating_add(1);
+                record_refusal(
+                    callee_name,
+                    InlineRefusalReason::CallerInlineLimitReached,
+                    None,
+                );
                 continue;
             }
 
             let Some(callee_mir) = working_funcs.get(&callee_name).cloned() else {
-                decisions.push(InlineDecisionRecord {
-                    caller: caller_name.to_string(),
-                    callee: callee_name,
-                    site_ordinal,
-                    inlined: false,
-                    refusal: Some(InlineRefusalReason::ExternalCallee),
-                    profiled_count,
-                    is_hot,
-                    specialized_cost: None,
-                    folded_ops: 0,
-                    eliminated_branches: 0,
-                });
-                total_sites_refused = total_sites_refused.saturating_add(1);
-                site_ordinal = site_ordinal.saturating_add(1);
+                record_refusal(callee_name, InlineRefusalReason::ExternalCallee, None);
                 continue;
             };
 
             if caller_name == callee_name
                 || (cycle_set.contains(caller_name) && cycle_set.contains(&callee_name))
             {
-                decisions.push(InlineDecisionRecord {
-                    caller: caller_name.to_string(),
-                    callee: callee_name,
-                    site_ordinal,
-                    inlined: false,
-                    refusal: Some(InlineRefusalReason::RecursiveCycle),
-                    profiled_count,
-                    is_hot,
-                    specialized_cost: None,
-                    folded_ops: 0,
-                    eliminated_branches: 0,
-                });
-                total_sites_refused = total_sites_refused.saturating_add(1);
-                site_ordinal = site_ordinal.saturating_add(1);
+                record_refusal(callee_name, InlineRefusalReason::RecursiveCycle, None);
                 continue;
             }
 
             if is_cold {
-                decisions.push(InlineDecisionRecord {
-                    caller: caller_name.to_string(),
-                    callee: callee_name,
-                    site_ordinal,
-                    inlined: false,
-                    refusal: Some(InlineRefusalReason::ColdCallSite),
-                    profiled_count,
-                    is_hot,
-                    specialized_cost: None,
-                    folded_ops: 0,
-                    eliminated_branches: 0,
-                });
-                total_sites_refused = total_sites_refused.saturating_add(1);
-                site_ordinal = site_ordinal.saturating_add(1);
+                record_refusal(callee_name, InlineRefusalReason::ColdCallSite, None);
                 continue;
             }
 
             // Run bounded argument-specialized cost trial (`MOST_TRIALS = 8`).
-            let arg_k = infer_caller_arg_knowledge(
-                &caller_snapshot,
-                call_bid,
-                call_inst_idx,
-                &call_args,
-            );
+            let arg_k =
+                infer_caller_arg_knowledge(&caller_snapshot, call_bid, call_inst_idx, &call_args);
             let trial = readings.trial_for(&callee_name, &callee_mir, &arg_k);
 
             let caller_est_size = caller_snapshot
@@ -1224,20 +1189,11 @@ pub fn plan_and_apply_pgo_inlining<K: TargetBackendKit>(
                 .saturating_mul(BYTES_PER_MIR_INST);
             let projected_size = caller_est_size.saturating_add(trial.estimated_size_bytes);
             if projected_size > budget.max_size_bytes {
-                decisions.push(InlineDecisionRecord {
-                    caller: caller_name.to_string(),
-                    callee: callee_name,
-                    site_ordinal,
-                    inlined: false,
-                    refusal: Some(InlineRefusalReason::SizeCapExceeded),
-                    profiled_count,
-                    is_hot,
-                    specialized_cost: Some(trial.specialized_inst_count),
-                    folded_ops: trial.folded_ops,
-                    eliminated_branches: trial.eliminated_branches,
-                });
-                total_sites_refused = total_sites_refused.saturating_add(1);
-                site_ordinal = site_ordinal.saturating_add(1);
+                record_refusal(
+                    callee_name,
+                    InlineRefusalReason::SizeCapExceeded,
+                    Some(&trial),
+                );
                 continue;
             }
 
@@ -1247,20 +1203,11 @@ pub fn plan_and_apply_pgo_inlining<K: TargetBackendKit>(
                 budget.default_cost_limit
             };
             if trial.specialized_inst_count > cost_limit {
-                decisions.push(InlineDecisionRecord {
-                    caller: caller_name.to_string(),
-                    callee: callee_name,
-                    site_ordinal,
-                    inlined: false,
-                    refusal: Some(InlineRefusalReason::CostExceedsBudget),
-                    profiled_count,
-                    is_hot,
-                    specialized_cost: Some(trial.specialized_inst_count),
-                    folded_ops: trial.folded_ops,
-                    eliminated_branches: trial.eliminated_branches,
-                });
-                total_sites_refused = total_sites_refused.saturating_add(1);
-                site_ordinal = site_ordinal.saturating_add(1);
+                record_refusal(
+                    callee_name,
+                    InlineRefusalReason::CostExceedsBudget,
+                    Some(&trial),
+                );
                 continue;
             }
 
@@ -1273,20 +1220,11 @@ pub fn plan_and_apply_pgo_inlining<K: TargetBackendKit>(
             ) {
                 Ok(m) => m,
                 Err(_) => {
-                    decisions.push(InlineDecisionRecord {
-                        caller: caller_name.to_string(),
-                        callee: callee_name,
-                        site_ordinal,
-                        inlined: false,
-                        refusal: Some(InlineRefusalReason::MirLimitExceeded),
-                        profiled_count,
-                        is_hot,
-                        specialized_cost: Some(trial.specialized_inst_count),
-                        folded_ops: trial.folded_ops,
-                        eliminated_branches: trial.eliminated_branches,
-                    });
-                    total_sites_refused = total_sites_refused.saturating_add(1);
-                    site_ordinal = site_ordinal.saturating_add(1);
+                    record_refusal(
+                        callee_name,
+                        InlineRefusalReason::MirLimitExceeded,
+                        Some(&trial),
+                    );
                     continue;
                 }
             };
@@ -1295,49 +1233,31 @@ pub fn plan_and_apply_pgo_inlining<K: TargetBackendKit>(
                 .active_inst_count()
                 .saturating_mul(BYTES_PER_MIR_INST);
             if post_size > budget.max_size_bytes {
-                decisions.push(InlineDecisionRecord {
-                    caller: caller_name.to_string(),
-                    callee: callee_name,
-                    site_ordinal,
-                    inlined: false,
-                    refusal: Some(InlineRefusalReason::SizeCapExceeded),
-                    profiled_count,
-                    is_hot,
-                    specialized_cost: Some(trial.specialized_inst_count),
-                    folded_ops: trial.folded_ops,
-                    eliminated_branches: trial.eliminated_branches,
-                });
-                total_sites_refused = total_sites_refused.saturating_add(1);
-                site_ordinal = site_ordinal.saturating_add(1);
+                record_refusal(
+                    callee_name,
+                    InlineRefusalReason::SizeCapExceeded,
+                    Some(&trial),
+                );
                 continue;
             }
 
             // Verify actual concrete `peak_stack_bytes` against `budget.max_frame_bytes` (`<= 32 KiB`).
             let post_liveness = analyze_liveness(&candidate_mir);
-            let frame_ok = match allocate_registers(&candidate_mir, &post_liveness, &reg_file, policy)
-            {
-                Ok(alloc) => {
-                    alloc.frame.frame_bytes <= budget.max_frame_bytes
-                        && alloc.frame.peak_stack_bytes <= budget.max_frame_bytes
-                }
-                Err(SharedRaError::FrameTooLarge { .. }) => false,
-                Err(e) => return Err(e),
-            };
+            let frame_ok =
+                match allocate_registers(&candidate_mir, &post_liveness, &reg_file, policy) {
+                    Ok(alloc) => {
+                        alloc.frame.frame_bytes <= budget.max_frame_bytes
+                            && alloc.frame.peak_stack_bytes <= budget.max_frame_bytes
+                    }
+                    Err(SharedRaError::FrameTooLarge { .. }) => false,
+                    Err(e) => return Err(e),
+                };
             if !frame_ok {
-                decisions.push(InlineDecisionRecord {
-                    caller: caller_name.to_string(),
-                    callee: callee_name,
-                    site_ordinal,
-                    inlined: false,
-                    refusal: Some(InlineRefusalReason::FrameCapExceeded),
-                    profiled_count,
-                    is_hot,
-                    specialized_cost: Some(trial.specialized_inst_count),
-                    folded_ops: trial.folded_ops,
-                    eliminated_branches: trial.eliminated_branches,
-                });
-                total_sites_refused = total_sites_refused.saturating_add(1);
-                site_ordinal = site_ordinal.saturating_add(1);
+                record_refusal(
+                    callee_name,
+                    InlineRefusalReason::FrameCapExceeded,
+                    Some(&trial),
+                );
                 continue;
             }
 
@@ -1361,11 +1281,12 @@ pub fn plan_and_apply_pgo_inlining<K: TargetBackendKit>(
         }
     }
 
-    let final_root = working_funcs
-        .remove(root_fn_name)
-        .ok_or_else(|| SharedRaError::InvalidMir {
-            detail: format!("root function `{root_fn_name}` vanished during inlining"),
-        })?;
+    let final_root =
+        working_funcs
+            .remove(root_fn_name)
+            .ok_or_else(|| SharedRaError::InvalidMir {
+                detail: format!("root function `{root_fn_name}` vanished during inlining"),
+            })?;
     let post_inline_mir_blake3 = compute_mir_blake3(&final_root);
 
     let metadata = PgoInlineBuildMetadata {

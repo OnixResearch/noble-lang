@@ -202,6 +202,38 @@ fn loop_head_live(
     }
 }
 
+fn live_transfer(
+    live_after: &BTreeSet<usize>,
+    def: Option<usize>,
+    uses: &[usize],
+) -> BTreeSet<usize> {
+    let mut out = live_after.clone();
+    if let Some(d) = def {
+        out.remove(&d);
+    }
+    out.extend(uses.iter().copied());
+    out
+}
+
+fn stmt_direct_def(stmt: &StoreWorldStmt) -> Option<usize> {
+    match stmt {
+        StoreWorldStmt::SetConst { dst, .. }
+        | StoreWorldStmt::Copy { dst, .. }
+        | StoreWorldStmt::BinOp { dst, .. }
+        | StoreWorldStmt::Load { dst, .. }
+        | StoreWorldStmt::LoadBE { dst, .. }
+        | StoreWorldStmt::Call { dst, .. }
+        | StoreWorldStmt::CallSW { dst, .. } => Some(*dst),
+        StoreWorldStmt::Nop
+        | StoreWorldStmt::Store { .. }
+        | StoreWorldStmt::StoreBE { .. }
+        | StoreWorldStmt::IfNz { .. }
+        | StoreWorldStmt::ForLoop { .. }
+        | StoreWorldStmt::BreakIf { .. }
+        | StoreWorldStmt::Pair(_, _) => None,
+    }
+}
+
 /// Slots live before `stmt` given those live after it and, inside a loop, those
 /// live at the innermost loop's exit (the target of `BreakIf`).
 pub(crate) fn live_before(
@@ -212,29 +244,14 @@ pub(crate) fn live_before(
 ) -> BTreeSet<usize> {
     match stmt {
         StoreWorldStmt::Nop => live_after.clone(),
-        StoreWorldStmt::SetConst { dst, imm: _ } => {
-            let mut out = live_after.clone();
-            out.remove(dst);
-            out
-        }
-        StoreWorldStmt::Copy { dst, src } => {
-            let mut out = live_after.clone();
-            out.remove(dst);
-            out.insert(*src);
-            out
-        }
+        StoreWorldStmt::SetConst { dst, imm: _ } => live_transfer(live_after, Some(*dst), &[]),
+        StoreWorldStmt::Copy { dst, src } => live_transfer(live_after, Some(*dst), &[*src]),
         StoreWorldStmt::BinOp {
             op: _,
             dst,
             lhs,
             rhs,
-        } => {
-            let mut out = live_after.clone();
-            out.remove(dst);
-            out.insert(*lhs);
-            out.insert(*rhs);
-            out
-        }
+        } => live_transfer(live_after, Some(*dst), &[*lhs, *rhs]),
         StoreWorldStmt::Load {
             rc: _,
             width: _,
@@ -248,13 +265,7 @@ pub(crate) fn live_before(
             dst,
             base,
             idx,
-        } => {
-            let mut out = live_after.clone();
-            out.remove(dst);
-            out.insert(*base);
-            out.insert(*idx);
-            out
-        }
+        } => live_transfer(live_after, Some(*dst), &[*base, *idx]),
         StoreWorldStmt::Store {
             rc: _,
             width: _,
@@ -268,13 +279,7 @@ pub(crate) fn live_before(
             base,
             idx,
             val,
-        } => {
-            let mut out = live_after.clone();
-            out.insert(*base);
-            out.insert(*idx);
-            out.insert(*val);
-            out
-        }
+        } => live_transfer(live_after, None, &[*base, *idx, *val]),
         StoreWorldStmt::Call {
             dst,
             callee_idx: _,
@@ -286,12 +291,7 @@ pub(crate) fn live_before(
             callee_idx: _,
             callee_hash: _,
             args,
-        } => {
-            let mut out = live_after.clone();
-            out.remove(dst);
-            out.extend(args.iter().copied());
-            out
-        }
+        } => live_transfer(live_after, Some(*dst), args),
         StoreWorldStmt::IfNz {
             cond,
             then_body,
@@ -333,39 +333,46 @@ pub(crate) fn live_before(
 
 /// Slots `stmt` may write as a lowering emits it.
 fn written_slots(stmt: &StoreWorldStmt, fold: ConstFold<'_>, out: &mut BTreeSet<usize>) {
-    match stmt {
-        StoreWorldStmt::SetConst { dst, .. }
-        | StoreWorldStmt::Copy { dst, .. }
-        | StoreWorldStmt::BinOp { dst, .. }
-        | StoreWorldStmt::Load { dst, .. }
-        | StoreWorldStmt::LoadBE { dst, .. }
-        | StoreWorldStmt::Call { dst, .. }
-        | StoreWorldStmt::CallSW { dst, .. } => {
-            out.insert(*dst);
+    let mut stack = vec![stmt];
+    while let Some(cur) = stack.pop() {
+        if let Some(dst) = stmt_direct_def(cur) {
+            out.insert(dst);
+            continue;
         }
-        StoreWorldStmt::IfNz {
-            cond,
-            then_body,
-            else_body,
-        } => match emitted_branch(*cond, then_body, else_body, fold) {
-            Some(taken) => written_slots(taken, fold, out),
-            None => {
-                written_slots(then_body, fold, out);
-                written_slots(else_body, fold, out);
+        match cur {
+            StoreWorldStmt::IfNz {
+                cond,
+                then_body,
+                else_body,
+            } => match emitted_branch(*cond, then_body, else_body, fold) {
+                Some(taken) => stack.push(taken),
+                None => {
+                    stack.push(else_body);
+                    stack.push(then_body);
+                }
+            },
+            StoreWorldStmt::ForLoop {
+                iter_slot, body, ..
+            } => {
+                out.insert(*iter_slot);
+                stack.push(body);
             }
-        },
-        StoreWorldStmt::ForLoop { iter_slot, body, .. } => {
-            out.insert(*iter_slot);
-            written_slots(body, fold, out);
+            StoreWorldStmt::Pair(a, b) => {
+                stack.push(b);
+                stack.push(a);
+            }
+            StoreWorldStmt::Nop
+            | StoreWorldStmt::SetConst { .. }
+            | StoreWorldStmt::Copy { .. }
+            | StoreWorldStmt::BinOp { .. }
+            | StoreWorldStmt::Load { .. }
+            | StoreWorldStmt::LoadBE { .. }
+            | StoreWorldStmt::Store { .. }
+            | StoreWorldStmt::StoreBE { .. }
+            | StoreWorldStmt::Call { .. }
+            | StoreWorldStmt::CallSW { .. }
+            | StoreWorldStmt::BreakIf { .. } => {}
         }
-        StoreWorldStmt::Pair(a, b) => {
-            written_slots(a, fold, out);
-            written_slots(b, fold, out);
-        }
-        StoreWorldStmt::Nop
-        | StoreWorldStmt::Store { .. }
-        | StoreWorldStmt::StoreBE { .. }
-        | StoreWorldStmt::BreakIf { .. } => {}
     }
 }
 
@@ -398,7 +405,8 @@ fn record_heads(
             Some(taken) => record_heads(taken, live_after, loop_exit_live, fold, ordinal, heads),
             None => {
                 let else_ordinal = ordinal.saturating_add(emitted_loops(then_body, fold));
-                let mut out = record_heads(then_body, live_after, loop_exit_live, fold, ordinal, heads);
+                let mut out =
+                    record_heads(then_body, live_after, loop_exit_live, fold, ordinal, heads);
                 out.extend(record_heads(
                     else_body,
                     live_after,
@@ -535,4 +543,3 @@ pub(crate) fn location_report(
         body: prog.body().clone(),
     })
 }
-

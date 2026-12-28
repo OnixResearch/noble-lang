@@ -232,39 +232,168 @@ impl Rv64Reg {
 /// `lhu`, `lwu`, `ld`, `sb`, `sh`, `sw`, `sd`, `ebreak`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Rv64Inst {
-    Add { rd: Rv64Reg, rs1: Rv64Reg, rs2: Rv64Reg },
-    Sub { rd: Rv64Reg, rs1: Rv64Reg, rs2: Rv64Reg },
-    Mul { rd: Rv64Reg, rs1: Rv64Reg, rs2: Rv64Reg },
-    And { rd: Rv64Reg, rs1: Rv64Reg, rs2: Rv64Reg },
-    Or { rd: Rv64Reg, rs1: Rv64Reg, rs2: Rv64Reg },
-    Xor { rd: Rv64Reg, rs1: Rv64Reg, rs2: Rv64Reg },
-    Sll { rd: Rv64Reg, rs1: Rv64Reg, rs2: Rv64Reg },
-    Srl { rd: Rv64Reg, rs1: Rv64Reg, rs2: Rv64Reg },
-    Slt { rd: Rv64Reg, rs1: Rv64Reg, rs2: Rv64Reg },
-    Sltu { rd: Rv64Reg, rs1: Rv64Reg, rs2: Rv64Reg },
-    Addi { rd: Rv64Reg, rs1: Rv64Reg, imm12: i16 },
-    Xori { rd: Rv64Reg, rs1: Rv64Reg, imm12: i16 },
-    Ori { rd: Rv64Reg, rs1: Rv64Reg, imm12: i16 },
-    Andi { rd: Rv64Reg, rs1: Rv64Reg, imm12: i16 },
-    Sltiu { rd: Rv64Reg, rs1: Rv64Reg, imm12: i16 },
-    Slli { rd: Rv64Reg, rs1: Rv64Reg, shamt: u8 },
-    Srli { rd: Rv64Reg, rs1: Rv64Reg, shamt: u8 },
-    Lui { rd: Rv64Reg, imm20: u32 },
-    Auipc { rd: Rv64Reg, imm20: u32 },
-    Lbu { rd: Rv64Reg, rs1: Rv64Reg, imm12: i16 },
-    Lhu { rd: Rv64Reg, rs1: Rv64Reg, imm12: i16 },
-    Lwu { rd: Rv64Reg, rs1: Rv64Reg, imm12: i16 },
-    Ld { rd: Rv64Reg, rs1: Rv64Reg, imm12: i16 },
-    Sb { rs1: Rv64Reg, rs2: Rv64Reg, imm12: i16 },
-    Sh { rs1: Rv64Reg, rs2: Rv64Reg, imm12: i16 },
-    Sw { rs1: Rv64Reg, rs2: Rv64Reg, imm12: i16 },
-    Sd { rs1: Rv64Reg, rs2: Rv64Reg, imm12: i16 },
-    Beq { rs1: Rv64Reg, rs2: Rv64Reg, byte_offset: i16 },
-    Bne { rs1: Rv64Reg, rs2: Rv64Reg, byte_offset: i16 },
-    Bltu { rs1: Rv64Reg, rs2: Rv64Reg, byte_offset: i16 },
-    Bgeu { rs1: Rv64Reg, rs2: Rv64Reg, byte_offset: i16 },
-    Jal { rd: Rv64Reg, byte_offset: i32 },
-    Jalr { rd: Rv64Reg, rs1: Rv64Reg, imm12: i16 },
+    Add {
+        rd: Rv64Reg,
+        rs1: Rv64Reg,
+        rs2: Rv64Reg,
+    },
+    Sub {
+        rd: Rv64Reg,
+        rs1: Rv64Reg,
+        rs2: Rv64Reg,
+    },
+    Mul {
+        rd: Rv64Reg,
+        rs1: Rv64Reg,
+        rs2: Rv64Reg,
+    },
+    And {
+        rd: Rv64Reg,
+        rs1: Rv64Reg,
+        rs2: Rv64Reg,
+    },
+    Or {
+        rd: Rv64Reg,
+        rs1: Rv64Reg,
+        rs2: Rv64Reg,
+    },
+    Xor {
+        rd: Rv64Reg,
+        rs1: Rv64Reg,
+        rs2: Rv64Reg,
+    },
+    Sll {
+        rd: Rv64Reg,
+        rs1: Rv64Reg,
+        rs2: Rv64Reg,
+    },
+    Srl {
+        rd: Rv64Reg,
+        rs1: Rv64Reg,
+        rs2: Rv64Reg,
+    },
+    Slt {
+        rd: Rv64Reg,
+        rs1: Rv64Reg,
+        rs2: Rv64Reg,
+    },
+    Sltu {
+        rd: Rv64Reg,
+        rs1: Rv64Reg,
+        rs2: Rv64Reg,
+    },
+    Addi {
+        rd: Rv64Reg,
+        rs1: Rv64Reg,
+        imm12: i16,
+    },
+    Xori {
+        rd: Rv64Reg,
+        rs1: Rv64Reg,
+        imm12: i16,
+    },
+    Ori {
+        rd: Rv64Reg,
+        rs1: Rv64Reg,
+        imm12: i16,
+    },
+    Andi {
+        rd: Rv64Reg,
+        rs1: Rv64Reg,
+        imm12: i16,
+    },
+    Sltiu {
+        rd: Rv64Reg,
+        rs1: Rv64Reg,
+        imm12: i16,
+    },
+    Slli {
+        rd: Rv64Reg,
+        rs1: Rv64Reg,
+        shamt: u8,
+    },
+    Srli {
+        rd: Rv64Reg,
+        rs1: Rv64Reg,
+        shamt: u8,
+    },
+    Lui {
+        rd: Rv64Reg,
+        imm20: u32,
+    },
+    Auipc {
+        rd: Rv64Reg,
+        imm20: u32,
+    },
+    Lbu {
+        rd: Rv64Reg,
+        rs1: Rv64Reg,
+        imm12: i16,
+    },
+    Lhu {
+        rd: Rv64Reg,
+        rs1: Rv64Reg,
+        imm12: i16,
+    },
+    Lwu {
+        rd: Rv64Reg,
+        rs1: Rv64Reg,
+        imm12: i16,
+    },
+    Ld {
+        rd: Rv64Reg,
+        rs1: Rv64Reg,
+        imm12: i16,
+    },
+    Sb {
+        rs1: Rv64Reg,
+        rs2: Rv64Reg,
+        imm12: i16,
+    },
+    Sh {
+        rs1: Rv64Reg,
+        rs2: Rv64Reg,
+        imm12: i16,
+    },
+    Sw {
+        rs1: Rv64Reg,
+        rs2: Rv64Reg,
+        imm12: i16,
+    },
+    Sd {
+        rs1: Rv64Reg,
+        rs2: Rv64Reg,
+        imm12: i16,
+    },
+    Beq {
+        rs1: Rv64Reg,
+        rs2: Rv64Reg,
+        byte_offset: i16,
+    },
+    Bne {
+        rs1: Rv64Reg,
+        rs2: Rv64Reg,
+        byte_offset: i16,
+    },
+    Bltu {
+        rs1: Rv64Reg,
+        rs2: Rv64Reg,
+        byte_offset: i16,
+    },
+    Bgeu {
+        rs1: Rv64Reg,
+        rs2: Rv64Reg,
+        byte_offset: i16,
+    },
+    Jal {
+        rd: Rv64Reg,
+        byte_offset: i32,
+    },
+    Jalr {
+        rd: Rv64Reg,
+        rs1: Rv64Reg,
+        imm12: i16,
+    },
     Ebreak,
 }
 
@@ -356,33 +485,36 @@ impl Rv64Inst {
     }
 }
 
-fn check_imm12(imm12: i16, op: &'static str) -> Result<u32, SharedRaError> {
-    if !(-2048..=2047).contains(&imm12) {
-        return Err(SharedRaError::EncodeFailed {
-            isa: TargetIsa::Riscv64,
-            detail: format!("{op} imm12 {imm12} outside -2048..=2047"),
-        });
+fn rv64_encode_err(detail: String) -> SharedRaError {
+    SharedRaError::EncodeFailed {
+        isa: TargetIsa::Riscv64,
+        detail,
     }
+}
+
+fn ensure_rv64_enc(cond: bool, detail: impl FnOnce() -> String) -> Result<(), SharedRaError> {
+    if !cond {
+        return Err(rv64_encode_err(detail()));
+    }
+    Ok(())
+}
+
+fn check_imm12(imm12: i16, op: &'static str) -> Result<u32, SharedRaError> {
+    ensure_rv64_enc((-2048..=2047).contains(&imm12), || {
+        format!("{op} imm12 {imm12} outside -2048..=2047")
+    })?;
     Ok((i32::from(imm12) as u32) & 0xfff)
 }
 
 fn check_shamt6(shamt: u8, op: &'static str) -> Result<u32, SharedRaError> {
-    if shamt > 63 {
-        return Err(SharedRaError::EncodeFailed {
-            isa: TargetIsa::Riscv64,
-            detail: format!("{op} shamt {shamt} > 63"),
-        });
-    }
+    ensure_rv64_enc(shamt <= 63, || format!("{op} shamt {shamt} > 63"))?;
     Ok(u32::from(shamt))
 }
 
 fn check_imm20(imm20: u32, op: &'static str) -> Result<u32, SharedRaError> {
-    if imm20 >= (1 << 20) {
-        return Err(SharedRaError::EncodeFailed {
-            isa: TargetIsa::Riscv64,
-            detail: format!("{op} imm20 0x{imm20:x} >= 2^20"),
-        });
-    }
+    ensure_rv64_enc(imm20 < (1 << 20), || {
+        format!("{op} imm20 0x{imm20:x} >= 2^20")
+    })?;
     Ok(imm20)
 }
 
@@ -415,12 +547,10 @@ fn enc_s(opcode: u32, funct3: u32, rs1: Rv64Reg, rs2: Rv64Reg, imm12_u: u32) -> 
 }
 
 fn enc_b(funct3: u32, rs1: Rv64Reg, rs2: Rv64Reg, byte_offset: i16) -> Result<u32, SharedRaError> {
-    if byte_offset & 1 != 0 || !(-4096..=4094).contains(&byte_offset) {
-        return Err(SharedRaError::EncodeFailed {
-            isa: TargetIsa::Riscv64,
-            detail: format!("RV64 B-type offset {byte_offset} unaligned or out of range"),
-        });
-    }
+    ensure_rv64_enc(
+        byte_offset & 1 == 0 && (-4096..=4094).contains(&byte_offset),
+        || format!("RV64 B-type offset {byte_offset} unaligned or out of range"),
+    )?;
     let u = i32::from(byte_offset) as u32;
     let bit12 = (u >> 12) & 1;
     let bits10_5 = (u >> 5) & 0x3f;
@@ -437,12 +567,10 @@ fn enc_b(funct3: u32, rs1: Rv64Reg, rs2: Rv64Reg, byte_offset: i16) -> Result<u3
 }
 
 fn enc_j(rd: Rv64Reg, byte_offset: i32) -> Result<u32, SharedRaError> {
-    if byte_offset & 1 != 0 || !(-1_048_576..=1_048_574).contains(&byte_offset) {
-        return Err(SharedRaError::EncodeFailed {
-            isa: TargetIsa::Riscv64,
-            detail: format!("RV64 J-type offset {byte_offset} unaligned or out of range"),
-        });
-    }
+    ensure_rv64_enc(
+        byte_offset & 1 == 0 && (-1_048_576..=1_048_574).contains(&byte_offset),
+        || format!("RV64 J-type offset {byte_offset} unaligned or out of range"),
+    )?;
     let u = byte_offset as u32;
     let bit20 = (u >> 20) & 1;
     let bits10_1 = (u >> 1) & 0x3ff;
@@ -930,11 +1058,27 @@ enum Rv64SymItem {
     Inst(Rv64Inst),
     Label(u32),
     Jump(u32),
-    BeqZero { rs1: Rv64Reg, target: u32 },
-    BneZero { rs1: Rv64Reg, target: u32 },
-    Bltu { rs1: Rv64Reg, rs2: Rv64Reg, target: u32 },
-    Bgeu { rs1: Rv64Reg, rs2: Rv64Reg, target: u32 },
-    CallRel { target_from_caller_base: i64 },
+    BeqZero {
+        rs1: Rv64Reg,
+        target: u32,
+    },
+    BneZero {
+        rs1: Rv64Reg,
+        target: u32,
+    },
+    Bltu {
+        rs1: Rv64Reg,
+        rs2: Rv64Reg,
+        target: u32,
+    },
+    Bgeu {
+        rs1: Rv64Reg,
+        rs2: Rv64Reg,
+        target: u32,
+    },
+    CallRel {
+        target_from_caller_base: i64,
+    },
 }
 
 struct Rv64AsmBuilder {
@@ -1068,12 +1212,13 @@ impl Rv64AsmBuilder {
                     cur += 4;
                 }
                 Rv64SymItem::Jump(target) => {
-                    let dst = *label_offsets.get(&target).ok_or_else(|| {
-                        SharedRaError::EncodeFailed {
-                            isa: TargetIsa::Riscv64,
-                            detail: format!("undefined RV64 label {target}"),
-                        }
-                    })?;
+                    let dst =
+                        *label_offsets
+                            .get(&target)
+                            .ok_or_else(|| SharedRaError::EncodeFailed {
+                                isa: TargetIsa::Riscv64,
+                                detail: format!("undefined RV64 label {target}"),
+                            })?;
                     let off = i32::try_from(dst as i64 - cur as i64).map_err(|_| {
                         SharedRaError::EncodeFailed {
                             isa: TargetIsa::Riscv64,
@@ -1090,14 +1235,14 @@ impl Rv64AsmBuilder {
                     target_from_caller_base,
                 } => {
                     let rel = target_from_caller_base - (cur as i64);
-                    if rel & 3 != 0 || !(-1_048_576..=1_048_574).contains(&rel) {
-                        return Err(SharedRaError::EncodeFailed {
-                            isa: TargetIsa::Riscv64,
-                            detail: format!(
+                    ensure_rv64_enc(
+                        rel & 3 == 0 && (-1_048_576..=1_048_574).contains(&rel),
+                        || {
+                            format!(
                                 "RV64 call_rel offset {rel} unaligned or exceeds JAL +-1 MiB range"
-                            ),
-                        });
-                    }
+                            )
+                        },
+                    )?;
                     insts.push(Rv64Inst::Jal {
                         rd: Rv64Reg::Ra,
                         byte_offset: rel as i32,
@@ -1105,125 +1250,136 @@ impl Rv64AsmBuilder {
                     cur += 4;
                 }
                 Rv64SymItem::BeqZero { rs1, target } => {
-                    let dst = label_offsets[&target];
-                    if relaxed[idx] {
-                        insts.push(Rv64Inst::Bne {
-                            rs1,
-                            rs2: Rv64Reg::Zero,
-                            byte_offset: 8,
-                        });
-                        let off = i32::try_from(dst as i64 - (cur + 4) as i64).map_err(|_| {
-                            SharedRaError::EncodeFailed {
-                                isa: TargetIsa::Riscv64,
-                                detail: "RV64 relaxed beq jal offset overflow".to_string(),
-                            }
-                        })?;
-                        insts.push(Rv64Inst::Jal {
-                            rd: Rv64Reg::Zero,
-                            byte_offset: off,
-                        });
-                        cur += 8;
-                    } else {
-                        let off = (dst as i64 - cur as i64) as i16;
-                        insts.push(Rv64Inst::Beq {
-                            rs1,
-                            rs2: Rv64Reg::Zero,
-                            byte_offset: off,
-                        });
-                        cur += 4;
-                    }
+                    emit_rv64_cond_branch(
+                        &mut insts,
+                        &mut cur,
+                        relaxed[idx],
+                        label_offsets[&target],
+                        rs1,
+                        Rv64Reg::Zero,
+                        Rv64CondKind::Beq,
+                    )?;
                 }
                 Rv64SymItem::BneZero { rs1, target } => {
-                    let dst = label_offsets[&target];
-                    if relaxed[idx] {
-                        insts.push(Rv64Inst::Beq {
-                            rs1,
-                            rs2: Rv64Reg::Zero,
-                            byte_offset: 8,
-                        });
-                        let off = i32::try_from(dst as i64 - (cur + 4) as i64).map_err(|_| {
-                            SharedRaError::EncodeFailed {
-                                isa: TargetIsa::Riscv64,
-                                detail: "RV64 relaxed bne jal offset overflow".to_string(),
-                            }
-                        })?;
-                        insts.push(Rv64Inst::Jal {
-                            rd: Rv64Reg::Zero,
-                            byte_offset: off,
-                        });
-                        cur += 8;
-                    } else {
-                        let off = (dst as i64 - cur as i64) as i16;
-                        insts.push(Rv64Inst::Bne {
-                            rs1,
-                            rs2: Rv64Reg::Zero,
-                            byte_offset: off,
-                        });
-                        cur += 4;
-                    }
+                    emit_rv64_cond_branch(
+                        &mut insts,
+                        &mut cur,
+                        relaxed[idx],
+                        label_offsets[&target],
+                        rs1,
+                        Rv64Reg::Zero,
+                        Rv64CondKind::Bne,
+                    )?;
                 }
                 Rv64SymItem::Bltu { rs1, rs2, target } => {
-                    let dst = label_offsets[&target];
-                    if relaxed[idx] {
-                        insts.push(Rv64Inst::Bgeu {
-                            rs1,
-                            rs2,
-                            byte_offset: 8,
-                        });
-                        let off = i32::try_from(dst as i64 - (cur + 4) as i64).map_err(|_| {
-                            SharedRaError::EncodeFailed {
-                                isa: TargetIsa::Riscv64,
-                                detail: "RV64 relaxed bltu jal offset overflow".to_string(),
-                            }
-                        })?;
-                        insts.push(Rv64Inst::Jal {
-                            rd: Rv64Reg::Zero,
-                            byte_offset: off,
-                        });
-                        cur += 8;
-                    } else {
-                        let off = (dst as i64 - cur as i64) as i16;
-                        insts.push(Rv64Inst::Bltu {
-                            rs1,
-                            rs2,
-                            byte_offset: off,
-                        });
-                        cur += 4;
-                    }
+                    emit_rv64_cond_branch(
+                        &mut insts,
+                        &mut cur,
+                        relaxed[idx],
+                        label_offsets[&target],
+                        rs1,
+                        rs2,
+                        Rv64CondKind::Bltu,
+                    )?;
                 }
                 Rv64SymItem::Bgeu { rs1, rs2, target } => {
-                    let dst = label_offsets[&target];
-                    if relaxed[idx] {
-                        insts.push(Rv64Inst::Bltu {
-                            rs1,
-                            rs2,
-                            byte_offset: 8,
-                        });
-                        let off = i32::try_from(dst as i64 - (cur + 4) as i64).map_err(|_| {
-                            SharedRaError::EncodeFailed {
-                                isa: TargetIsa::Riscv64,
-                                detail: "RV64 relaxed bgeu jal offset overflow".to_string(),
-                            }
-                        })?;
-                        insts.push(Rv64Inst::Jal {
-                            rd: Rv64Reg::Zero,
-                            byte_offset: off,
-                        });
-                        cur += 8;
-                    } else {
-                        let off = (dst as i64 - cur as i64) as i16;
-                        insts.push(Rv64Inst::Bgeu {
-                            rs1,
-                            rs2,
-                            byte_offset: off,
-                        });
-                        cur += 4;
-                    }
+                    emit_rv64_cond_branch(
+                        &mut insts,
+                        &mut cur,
+                        relaxed[idx],
+                        label_offsets[&target],
+                        rs1,
+                        rs2,
+                        Rv64CondKind::Bgeu,
+                    )?;
                 }
             }
         }
         Ok((insts, label_offsets))
     }
+}
+
+#[derive(Clone, Copy)]
+enum Rv64CondKind {
+    Beq,
+    Bne,
+    Bltu,
+    Bgeu,
+}
+
+impl Rv64CondKind {
+    fn op_name(self) -> &'static str {
+        match self {
+            Self::Beq => "beq",
+            Self::Bne => "bne",
+            Self::Bltu => "bltu",
+            Self::Bgeu => "bgeu",
+        }
+    }
+
+    fn invert(self) -> Self {
+        match self {
+            Self::Beq => Self::Bne,
+            Self::Bne => Self::Beq,
+            Self::Bltu => Self::Bgeu,
+            Self::Bgeu => Self::Bltu,
+        }
+    }
+
+    fn to_inst(self, rs1: Rv64Reg, rs2: Rv64Reg, byte_offset: i16) -> Rv64Inst {
+        match self {
+            Self::Beq => Rv64Inst::Beq {
+                rs1,
+                rs2,
+                byte_offset,
+            },
+            Self::Bne => Rv64Inst::Bne {
+                rs1,
+                rs2,
+                byte_offset,
+            },
+            Self::Bltu => Rv64Inst::Bltu {
+                rs1,
+                rs2,
+                byte_offset,
+            },
+            Self::Bgeu => Rv64Inst::Bgeu {
+                rs1,
+                rs2,
+                byte_offset,
+            },
+        }
+    }
+}
+
+fn emit_rv64_cond_branch(
+    insts: &mut Vec<Rv64Inst>,
+    cur: &mut usize,
+    is_relaxed: bool,
+    dst: usize,
+    rs1: Rv64Reg,
+    rs2: Rv64Reg,
+    kind: Rv64CondKind,
+) -> Result<(), SharedRaError> {
+    if is_relaxed {
+        insts.push(kind.invert().to_inst(rs1, rs2, 8));
+        let off = i32::try_from(dst as i64 - (*cur + 4) as i64).map_err(|_| {
+            rv64_encode_err(format!(
+                "RV64 relaxed {} jal offset overflow",
+                kind.op_name()
+            ))
+        })?;
+        insts.push(Rv64Inst::Jal {
+            rd: Rv64Reg::Zero,
+            byte_offset: off,
+        });
+        *cur += 8;
+    } else {
+        let off = (dst as i64 - *cur as i64) as i16;
+        insts.push(kind.to_inst(rs1, rs2, off));
+        *cur += 4;
+    }
+    Ok(())
 }
 
 fn emit_rv64_mov_reg(asm: &mut Rv64AsmBuilder, dst: Rv64Reg, src: Rv64Reg) {
@@ -1294,6 +1450,20 @@ fn emit_rv64_mov_imm64(asm: &mut Rv64AsmBuilder, dst: Rv64Reg, imm: u64) {
     }
 }
 
+fn rv64_spill_imm12(off: u32) -> Result<i16, SharedRaError> {
+    let imm12 = i16::try_from(off).map_err(|_| SharedRaError::FrameTooLarge {
+        frame_bytes: off as usize,
+        max_bytes: 2032,
+    })?;
+    if !(0..=2040).contains(&imm12) || (imm12 & 7) != 0 {
+        return Err(SharedRaError::FrameTooLarge {
+            frame_bytes: off as usize,
+            max_bytes: 2032,
+        });
+    }
+    Ok(imm12)
+}
+
 fn emit_rv64_load_loc(
     asm: &mut Rv64AsmBuilder,
     dst: Rv64Reg,
@@ -1305,16 +1475,7 @@ fn emit_rv64_load_loc(
             Ok(())
         }
         AssignedLoc::Spill(off) => {
-            let imm12 = i16::try_from(off).map_err(|_| SharedRaError::FrameTooLarge {
-                frame_bytes: off as usize,
-                max_bytes: 2032,
-            })?;
-            if !(0..=2040).contains(&imm12) || (imm12 & 7) != 0 {
-                return Err(SharedRaError::FrameTooLarge {
-                    frame_bytes: off as usize,
-                    max_bytes: 2032,
-                });
-            }
+            let imm12 = rv64_spill_imm12(off)?;
             asm.push(Rv64Inst::Ld {
                 rd: dst,
                 rs1: Rv64Reg::Sp,
@@ -1348,16 +1509,7 @@ fn emit_rv64_store_loc(
             Ok(())
         }
         AssignedLoc::Spill(off) => {
-            let imm12 = i16::try_from(off).map_err(|_| SharedRaError::FrameTooLarge {
-                frame_bytes: off as usize,
-                max_bytes: 2032,
-            })?;
-            if !(0..=2040).contains(&imm12) || (imm12 & 7) != 0 {
-                return Err(SharedRaError::FrameTooLarge {
-                    frame_bytes: off as usize,
-                    max_bytes: 2032,
-                });
-            }
+            let imm12 = rv64_spill_imm12(off)?;
             asm.push(Rv64Inst::Sd {
                 rs1: Rv64Reg::Sp,
                 rs2: src,
@@ -1407,6 +1559,41 @@ fn emit_rv64_copy_move(
     }
 }
 
+fn assigned_dst_copy_loc(alloc: &RegAllocResult, vreg: VReg) -> Option<CopyLoc> {
+    match alloc
+        .assignments
+        .get(&vreg)
+        .copied()
+        .unwrap_or(AssignedLoc::Dead)
+    {
+        AssignedLoc::Reg(p) => Some(CopyLoc::Reg(p)),
+        AssignedLoc::Spill(off) => Some(CopyLoc::Spill(off)),
+        AssignedLoc::Const(_) | AssignedLoc::Dead => None,
+    }
+}
+
+fn assigned_src_copy_loc(loc: AssignedLoc) -> CopyLoc {
+    match loc {
+        AssignedLoc::Reg(p) => CopyLoc::Reg(p),
+        AssignedLoc::Spill(off) => CopyLoc::Spill(off),
+        AssignedLoc::Const(c) => CopyLoc::Const(c),
+        AssignedLoc::Dead => CopyLoc::Const(0),
+    }
+}
+
+fn emit_rv64_parallel_copies(
+    asm: &mut Rv64AsmBuilder,
+    moves: &[ParallelMove],
+) -> Result<(), SharedRaError> {
+    let resolved = resolve_parallel_copies(moves, phys_from_rv64(SCRATCH_A))?;
+    for step in resolved {
+        match step {
+            ResolvedMove::Copy { dst, src } => emit_rv64_copy_move(asm, dst, src)?,
+        }
+    }
+    Ok(())
+}
+
 fn emit_rv64_edge_copies(
     asm: &mut Rv64AsmBuilder,
     func: &MirFunc,
@@ -1419,26 +1606,20 @@ fn emit_rv64_edge_copies(
     }
     let mut moves = Vec::with_capacity(target_blk.params.len());
     for (&param, &arg) in target_blk.params.iter().zip(edge.args.iter()) {
-        let dst = match alloc.assignments.get(&param).copied().unwrap_or(AssignedLoc::Dead) {
-            AssignedLoc::Reg(p) => CopyLoc::Reg(p),
-            AssignedLoc::Spill(off) => CopyLoc::Spill(off),
-            AssignedLoc::Const(_) | AssignedLoc::Dead => continue,
+        let Some(dst) = assigned_dst_copy_loc(alloc, param) else {
+            continue;
         };
-        let src = match alloc.assignments.get(&arg).copied().unwrap_or(AssignedLoc::Dead) {
-            AssignedLoc::Reg(p) => CopyLoc::Reg(p),
-            AssignedLoc::Spill(off) => CopyLoc::Spill(off),
-            AssignedLoc::Const(c) => CopyLoc::Const(c),
-            AssignedLoc::Dead => CopyLoc::Const(0),
-        };
-        moves.push(ParallelMove { dst, src });
+        let src_loc = alloc
+            .assignments
+            .get(&arg)
+            .copied()
+            .unwrap_or(AssignedLoc::Dead);
+        moves.push(ParallelMove {
+            dst,
+            src: assigned_src_copy_loc(src_loc),
+        });
     }
-    let resolved = resolve_parallel_copies(&moves, phys_from_rv64(SCRATCH_A))?;
-    for step in resolved {
-        match step {
-            ResolvedMove::Copy { dst, src } => emit_rv64_copy_move(asm, dst, src)?,
-        }
-    }
-    Ok(())
+    emit_rv64_parallel_copies(asm, &moves)
 }
 
 fn emit_rv64_load_be(asm: &mut Rv64AsmBuilder, width: MirWidth) {
@@ -1508,7 +1689,11 @@ fn emit_rv64_inst(
     inst: &MirInst,
 ) -> Result<(), SharedRaError> {
     let loc_of = |v: VReg| -> AssignedLoc {
-        alloc.assignments.get(&v).copied().unwrap_or(AssignedLoc::Dead)
+        alloc
+            .assignments
+            .get(&v)
+            .copied()
+            .unwrap_or(AssignedLoc::Dead)
     };
     match inst {
         MirInst::Nop => Ok(()),
@@ -1553,80 +1738,61 @@ fn emit_rv64_inst(
             // Direct I-type immediate folding for constant RHS when representable.
             if let AssignedLoc::Const(c) = rloc {
                 let c_signed = c as i64;
-                let folded = match op {
-                    MirBinOp::Add if (-2048..=2047).contains(&c_signed) => {
-                        asm.push(Rv64Inst::Addi {
-                            rd: SCRATCH_A,
-                            rs1: SCRATCH_A,
-                            imm12: c_signed as i16,
-                        });
-                        true
-                    }
-                    MirBinOp::Sub if (-2047..=2048).contains(&c_signed) => {
-                        asm.push(Rv64Inst::Addi {
-                            rd: SCRATCH_A,
-                            rs1: SCRATCH_A,
-                            imm12: (-c_signed) as i16,
-                        });
-                        true
-                    }
-                    MirBinOp::Band if (-2048..=2047).contains(&c_signed) => {
-                        asm.push(Rv64Inst::Andi {
-                            rd: SCRATCH_A,
-                            rs1: SCRATCH_A,
-                            imm12: c_signed as i16,
-                        });
-                        true
-                    }
-                    MirBinOp::Bor if (-2048..=2047).contains(&c_signed) => {
-                        asm.push(Rv64Inst::Ori {
-                            rd: SCRATCH_A,
-                            rs1: SCRATCH_A,
-                            imm12: c_signed as i16,
-                        });
-                        true
-                    }
-                    MirBinOp::Bxor if (-2048..=2047).contains(&c_signed) => {
-                        asm.push(Rv64Inst::Xori {
-                            rd: SCRATCH_A,
-                            rs1: SCRATCH_A,
-                            imm12: c_signed as i16,
-                        });
-                        true
-                    }
-                    MirBinOp::Shl => {
-                        let shamt = (c & 63) as u8;
-                        if shamt != 0 {
-                            asm.push(Rv64Inst::Slli {
-                                rd: SCRATCH_A,
-                                rs1: SCRATCH_A,
-                                shamt,
-                            });
-                        }
-                        true
-                    }
-                    MirBinOp::Shr => {
-                        let shamt = (c & 63) as u8;
-                        if shamt != 0 {
-                            asm.push(Rv64Inst::Srli {
-                                rd: SCRATCH_A,
-                                rs1: SCRATCH_A,
-                                shamt,
-                            });
-                        }
-                        true
-                    }
-                    MirBinOp::Ult if c <= 2047 => {
-                        asm.push(Rv64Inst::Sltiu {
-                            rd: SCRATCH_A,
-                            rs1: SCRATCH_A,
-                            imm12: c as i16,
-                        });
-                        true
-                    }
-                    _ => false,
+                let imm_inst = match op {
+                    MirBinOp::Add if (-2048..=2047).contains(&c_signed) => Some(Rv64Inst::Addi {
+                        rd: SCRATCH_A,
+                        rs1: SCRATCH_A,
+                        imm12: c_signed as i16,
+                    }),
+                    MirBinOp::Sub if (-2047..=2048).contains(&c_signed) => Some(Rv64Inst::Addi {
+                        rd: SCRATCH_A,
+                        rs1: SCRATCH_A,
+                        imm12: (-c_signed) as i16,
+                    }),
+                    MirBinOp::Band if (-2048..=2047).contains(&c_signed) => Some(Rv64Inst::Andi {
+                        rd: SCRATCH_A,
+                        rs1: SCRATCH_A,
+                        imm12: c_signed as i16,
+                    }),
+                    MirBinOp::Bor if (-2048..=2047).contains(&c_signed) => Some(Rv64Inst::Ori {
+                        rd: SCRATCH_A,
+                        rs1: SCRATCH_A,
+                        imm12: c_signed as i16,
+                    }),
+                    MirBinOp::Bxor if (-2048..=2047).contains(&c_signed) => Some(Rv64Inst::Xori {
+                        rd: SCRATCH_A,
+                        rs1: SCRATCH_A,
+                        imm12: c_signed as i16,
+                    }),
+                    MirBinOp::Ult if c <= 2047 => Some(Rv64Inst::Sltiu {
+                        rd: SCRATCH_A,
+                        rs1: SCRATCH_A,
+                        imm12: c as i16,
+                    }),
+                    _ => None,
                 };
-                if folded {
+                if let Some(inst) = imm_inst {
+                    asm.push(inst);
+                    return emit_rv64_store_loc(asm, SCRATCH_A, dloc);
+                }
+                if matches!(op, MirBinOp::Shl | MirBinOp::Shr) {
+                    let shamt = (c & 63) as u8;
+                    if shamt != 0 {
+                        let shift_inst = if matches!(op, MirBinOp::Shl) {
+                            Rv64Inst::Slli {
+                                rd: SCRATCH_A,
+                                rs1: SCRATCH_A,
+                                shamt,
+                            }
+                        } else {
+                            Rv64Inst::Srli {
+                                rd: SCRATCH_A,
+                                rs1: SCRATCH_A,
+                                shamt,
+                            }
+                        };
+                        asm.push(shift_inst);
+                    }
                     return emit_rv64_store_loc(asm, SCRATCH_A, dloc);
                 }
             }
@@ -1708,12 +1874,21 @@ fn emit_rv64_inst(
                     rs1: SCRATCH_A,
                     rs2: SCRATCH_B,
                 }),
-                MirBinOp::Ule => {
-                    asm.push(Rv64Inst::Sltu {
-                        rd: SCRATCH_A,
-                        rs1: SCRATCH_B,
-                        rs2: SCRATCH_A,
-                    });
+                MirBinOp::Ule | MirBinOp::Sle => {
+                    let cmp = if matches!(op, MirBinOp::Ule) {
+                        Rv64Inst::Sltu {
+                            rd: SCRATCH_A,
+                            rs1: SCRATCH_B,
+                            rs2: SCRATCH_A,
+                        }
+                    } else {
+                        Rv64Inst::Slt {
+                            rd: SCRATCH_A,
+                            rs1: SCRATCH_B,
+                            rs2: SCRATCH_A,
+                        }
+                    };
+                    asm.push(cmp);
                     asm.push(Rv64Inst::Xori {
                         rd: SCRATCH_A,
                         rs1: SCRATCH_A,
@@ -1725,18 +1900,6 @@ fn emit_rv64_inst(
                     rs1: SCRATCH_A,
                     rs2: SCRATCH_B,
                 }),
-                MirBinOp::Sle => {
-                    asm.push(Rv64Inst::Slt {
-                        rd: SCRATCH_A,
-                        rs1: SCRATCH_B,
-                        rs2: SCRATCH_A,
-                    });
-                    asm.push(Rv64Inst::Xori {
-                        rd: SCRATCH_A,
-                        rs1: SCRATCH_A,
-                        imm12: 1,
-                    });
-                }
             }
             emit_rv64_store_loc(asm, SCRATCH_A, dloc)
         }
@@ -1906,31 +2069,21 @@ fn emit_rv64_inst(
             }
             if !alloc.frame.uses_frame_pointer || alloc.frame.frame_bytes < 16 {
                 return Err(SharedRaError::AllocVerificationFailed {
-                    detail: "non-leaf RV64 function with Call must allocate ra save frame (>= 16 B)"
-                        .to_string(),
+                    detail:
+                        "non-leaf RV64 function with Call must allocate ra save frame (>= 16 B)"
+                            .to_string(),
                 });
             }
             *max_callee_peak_stack = (*max_callee_peak_stack).max(target.callee_peak_stack_bytes);
 
             let mut arg_moves = Vec::with_capacity(args.len());
             for (idx, &arg) in args.iter().enumerate() {
-                let src = match loc_of(arg) {
-                    AssignedLoc::Reg(p) => CopyLoc::Reg(p),
-                    AssignedLoc::Spill(off) => CopyLoc::Spill(off),
-                    AssignedLoc::Const(c) => CopyLoc::Const(c),
-                    AssignedLoc::Dead => CopyLoc::Const(0),
-                };
                 arg_moves.push(ParallelMove {
                     dst: CopyLoc::Reg(reg_file.arg_regs[idx]),
-                    src,
+                    src: assigned_src_copy_loc(loc_of(arg)),
                 });
             }
-            let resolved_args = resolve_parallel_copies(&arg_moves, phys_from_rv64(SCRATCH_A))?;
-            for step in resolved_args {
-                match step {
-                    ResolvedMove::Copy { dst, src } => emit_rv64_copy_move(asm, dst, src)?,
-                }
-            }
+            emit_rv64_parallel_copies(asm, &arg_moves)?;
             asm.call_rel(target.text_offset_from_caller_base);
             emit_rv64_store_loc(asm, Rv64Reg::A0, loc_of(*dst))
         }
@@ -2038,22 +2191,15 @@ fn emit_rv64_lowered_impl(
     // --- Entry parameter parallel copy (`a0..a7` -> allocated homes) ---
     let mut entry_moves = Vec::with_capacity(func.entry_vregs.len());
     for (idx, &vreg) in func.entry_vregs.iter().enumerate() {
-        let dst = match alloc.assignments.get(&vreg).copied().unwrap_or(AssignedLoc::Dead) {
-            AssignedLoc::Reg(p) => CopyLoc::Reg(p),
-            AssignedLoc::Spill(off) => CopyLoc::Spill(off),
-            AssignedLoc::Const(_) | AssignedLoc::Dead => continue,
+        let Some(dst) = assigned_dst_copy_loc(alloc, vreg) else {
+            continue;
         };
         entry_moves.push(ParallelMove {
             dst,
             src: CopyLoc::Reg(reg_file.arg_regs[idx]),
         });
     }
-    let resolved_entry = resolve_parallel_copies(&entry_moves, phys_from_rv64(SCRATCH_A))?;
-    for step in resolved_entry {
-        match step {
-            ResolvedMove::Copy { dst, src } => emit_rv64_copy_move(&mut asm, dst, src)?,
-        }
-    }
+    emit_rv64_parallel_copies(&mut asm, &entry_moves)?;
 
     let single_ret_vreg = emit_order.iter().all(|b| {
         !matches!(
@@ -2092,7 +2238,11 @@ fn emit_rv64_lowered_impl(
                 then_edge,
                 else_edge,
             } => {
-                let cond_loc = alloc.assignments.get(cond).copied().unwrap_or(AssignedLoc::Dead);
+                let cond_loc = alloc
+                    .assignments
+                    .get(cond)
+                    .copied()
+                    .unwrap_or(AssignedLoc::Dead);
                 let cond_reg = match cond_loc {
                     AssignedLoc::Reg(p) => rv64_from_phys(p)?,
                     other => {
@@ -2137,7 +2287,11 @@ fn emit_rv64_lowered_impl(
             }
             MirTerminator::Return { value } => {
                 if !single_ret_vreg {
-                    let loc = alloc.assignments.get(value).copied().unwrap_or(AssignedLoc::Dead);
+                    let loc = alloc
+                        .assignments
+                        .get(value)
+                        .copied()
+                        .unwrap_or(AssignedLoc::Dead);
                     emit_rv64_load_loc(&mut asm, Rv64Reg::A0, loc)?;
                 }
                 if next_block.is_some() {
@@ -2301,15 +2455,13 @@ impl TargetBackendKit for Riscv64LinkedBackendKit {
     }
 }
 
-/// Compile a parsed leaf `StoreWorldSsaProgram` via `shared_ra` + `Riscv64BackendKit`,
-/// producing native RV64IM bytes AND a `noble-store-world-locations/v2` report.
-pub fn compile_store_world_to_riscv64(
+fn compile_store_world_with_rv64_kit<K: TargetBackendKit>(
     prog: &StoreWorldSsaProgram,
+    kit: &K,
     policy: RegAllocPolicy,
 ) -> Result<SharedRaStoreWorldArtifact, SharedRaError> {
     let mir = MirFunc::from_store_world_program(prog)?;
-    let kit = Riscv64BackendKit;
-    let lowered = compile_mir_with_kit(&mir, &kit, policy, None)?;
+    let lowered = compile_mir_with_kit(&mir, kit, policy, None)?;
     let locations = build_locations_v2_report(
         prog,
         &mir,
@@ -2319,6 +2471,15 @@ pub fn compile_store_world_to_riscv64(
         &lowered.loop_offsets,
     )?;
     Ok(SharedRaStoreWorldArtifact { lowered, locations })
+}
+
+/// Compile a parsed leaf `StoreWorldSsaProgram` via `shared_ra` + `Riscv64BackendKit`,
+/// producing native RV64IM bytes AND a `noble-store-world-locations/v2` report.
+pub fn compile_store_world_to_riscv64(
+    prog: &StoreWorldSsaProgram,
+    policy: RegAllocPolicy,
+) -> Result<SharedRaStoreWorldArtifact, SharedRaError> {
+    compile_store_world_with_rv64_kit(prog, &Riscv64BackendKit, policy)
 }
 
 /// Parse and compile a `.nssa` `StoreWorld` source string via `shared_ra` + `Riscv64BackendKit`.
@@ -2341,18 +2502,8 @@ pub fn compile_store_world_linked_to_riscv64(
     callees: &Riscv64CalleeTable,
     policy: RegAllocPolicy,
 ) -> Result<SharedRaStoreWorldArtifact, SharedRaError> {
-    let mir = MirFunc::from_store_world_program(prog)?;
     let kit = Riscv64LinkedBackendKit::new(callees.clone());
-    let lowered = compile_mir_with_kit(&mir, &kit, policy, None)?;
-    let locations = build_locations_v2_report(
-        prog,
-        &mir,
-        &lowered.alloc_result,
-        &lowered.text_bytes,
-        lowered.epilogue_offset,
-        &lowered.loop_offsets,
-    )?;
-    Ok(SharedRaStoreWorldArtifact { lowered, locations })
+    compile_store_world_with_rv64_kit(prog, &kit, policy)
 }
 
 /// Self-contained linked RV64IM `.text` image combining compiled leaf callees followed
@@ -2603,66 +2754,46 @@ pub fn eval_rv64_bytes(
         let mut branch_taken = false;
 
         match inst {
-            Rv64Inst::Add { rd, rs1, rs2 } => {
-                let v = regs[rs1.enc() as usize].wrapping_add(regs[rs2.enc() as usize]);
+            Rv64Inst::Add { rd, rs1, rs2 }
+            | Rv64Inst::Sub { rd, rs1, rs2 }
+            | Rv64Inst::Mul { rd, rs1, rs2 }
+            | Rv64Inst::And { rd, rs1, rs2 }
+            | Rv64Inst::Or { rd, rs1, rs2 }
+            | Rv64Inst::Xor { rd, rs1, rs2 }
+            | Rv64Inst::Sll { rd, rs1, rs2 }
+            | Rv64Inst::Srl { rd, rs1, rs2 }
+            | Rv64Inst::Slt { rd, rs1, rs2 }
+            | Rv64Inst::Sltu { rd, rs1, rs2 } => {
+                let a = regs[rs1.enc() as usize];
+                let b = regs[rs2.enc() as usize];
+                let v = match inst {
+                    Rv64Inst::Add { .. } => a.wrapping_add(b),
+                    Rv64Inst::Sub { .. } => a.wrapping_sub(b),
+                    Rv64Inst::Mul { .. } => a.wrapping_mul(b),
+                    Rv64Inst::And { .. } => a & b,
+                    Rv64Inst::Or { .. } => a | b,
+                    Rv64Inst::Xor { .. } => a ^ b,
+                    Rv64Inst::Sll { .. } => a.wrapping_shl((b & 63) as u32),
+                    Rv64Inst::Srl { .. } => a.wrapping_shr((b & 63) as u32),
+                    Rv64Inst::Slt { .. } => u64::from((a as i64) < (b as i64)),
+                    _ => u64::from(a < b),
+                };
                 rv64_write_reg(&mut regs, rd, v);
             }
-            Rv64Inst::Sub { rd, rs1, rs2 } => {
-                let v = regs[rs1.enc() as usize].wrapping_sub(regs[rs2.enc() as usize]);
-                rv64_write_reg(&mut regs, rd, v);
-            }
-            Rv64Inst::Mul { rd, rs1, rs2 } => {
-                let v = regs[rs1.enc() as usize].wrapping_mul(regs[rs2.enc() as usize]);
-                rv64_write_reg(&mut regs, rd, v);
-            }
-            Rv64Inst::And { rd, rs1, rs2 } => {
-                let v = regs[rs1.enc() as usize] & regs[rs2.enc() as usize];
-                rv64_write_reg(&mut regs, rd, v);
-            }
-            Rv64Inst::Or { rd, rs1, rs2 } => {
-                let v = regs[rs1.enc() as usize] | regs[rs2.enc() as usize];
-                rv64_write_reg(&mut regs, rd, v);
-            }
-            Rv64Inst::Xor { rd, rs1, rs2 } => {
-                let v = regs[rs1.enc() as usize] ^ regs[rs2.enc() as usize];
-                rv64_write_reg(&mut regs, rd, v);
-            }
-            Rv64Inst::Sll { rd, rs1, rs2 } => {
-                let sh = (regs[rs2.enc() as usize] & 63) as u32;
-                let v = regs[rs1.enc() as usize].wrapping_shl(sh);
-                rv64_write_reg(&mut regs, rd, v);
-            }
-            Rv64Inst::Srl { rd, rs1, rs2 } => {
-                let sh = (regs[rs2.enc() as usize] & 63) as u32;
-                let v = regs[rs1.enc() as usize].wrapping_shr(sh);
-                rv64_write_reg(&mut regs, rd, v);
-            }
-            Rv64Inst::Slt { rd, rs1, rs2 } => {
-                let v = u64::from((regs[rs1.enc() as usize] as i64) < (regs[rs2.enc() as usize] as i64));
-                rv64_write_reg(&mut regs, rd, v);
-            }
-            Rv64Inst::Sltu { rd, rs1, rs2 } => {
-                let v = u64::from(regs[rs1.enc() as usize] < regs[rs2.enc() as usize]);
-                rv64_write_reg(&mut regs, rd, v);
-            }
-            Rv64Inst::Addi { rd, rs1, imm12 } => {
-                let v = regs[rs1.enc() as usize].wrapping_add(i64::from(imm12) as u64);
-                rv64_write_reg(&mut regs, rd, v);
-            }
-            Rv64Inst::Xori { rd, rs1, imm12 } => {
-                let v = regs[rs1.enc() as usize] ^ (i64::from(imm12) as u64);
-                rv64_write_reg(&mut regs, rd, v);
-            }
-            Rv64Inst::Ori { rd, rs1, imm12 } => {
-                let v = regs[rs1.enc() as usize] | (i64::from(imm12) as u64);
-                rv64_write_reg(&mut regs, rd, v);
-            }
-            Rv64Inst::Andi { rd, rs1, imm12 } => {
-                let v = regs[rs1.enc() as usize] & (i64::from(imm12) as u64);
-                rv64_write_reg(&mut regs, rd, v);
-            }
-            Rv64Inst::Sltiu { rd, rs1, imm12 } => {
-                let v = u64::from(regs[rs1.enc() as usize] < (i64::from(imm12) as u64));
+            Rv64Inst::Addi { rd, rs1, imm12 }
+            | Rv64Inst::Xori { rd, rs1, imm12 }
+            | Rv64Inst::Ori { rd, rs1, imm12 }
+            | Rv64Inst::Andi { rd, rs1, imm12 }
+            | Rv64Inst::Sltiu { rd, rs1, imm12 } => {
+                let a = regs[rs1.enc() as usize];
+                let imm = i64::from(imm12) as u64;
+                let v = match inst {
+                    Rv64Inst::Addi { .. } => a.wrapping_add(imm),
+                    Rv64Inst::Xori { .. } => a ^ imm,
+                    Rv64Inst::Ori { .. } => a | imm,
+                    Rv64Inst::Andi { .. } => a & imm,
+                    _ => u64::from(a < imm),
+                };
                 rv64_write_reg(&mut regs, rd, v);
             }
             Rv64Inst::Slli { rd, rs1, shamt } => {
@@ -2681,78 +2812,62 @@ pub fn eval_rv64_bytes(
                 let v = pc.wrapping_add(i64::from((imm20 << 12) as i32) as u64);
                 rv64_write_reg(&mut regs, rd, v);
             }
-            Rv64Inst::Lbu { rd, rs1, imm12 } => {
+            Rv64Inst::Lbu { rd, rs1, imm12 }
+            | Rv64Inst::Lhu { rd, rs1, imm12 }
+            | Rv64Inst::Lwu { rd, rs1, imm12 }
+            | Rv64Inst::Ld { rd, rs1, imm12 } => {
+                let width = match inst {
+                    Rv64Inst::Lbu { .. } => 1,
+                    Rv64Inst::Lhu { .. } => 2,
+                    Rv64Inst::Lwu { .. } => 4,
+                    _ => 8,
+                };
                 let addr = regs[rs1.enc() as usize].wrapping_add(i64::from(imm12) as u64);
-                let v = rv64_read_mem_le(mem, addr, 1);
+                let v = rv64_read_mem_le(mem, addr, width);
                 rv64_write_reg(&mut regs, rd, v);
             }
-            Rv64Inst::Lhu { rd, rs1, imm12 } => {
+            Rv64Inst::Sb { rs1, rs2, imm12 }
+            | Rv64Inst::Sh { rs1, rs2, imm12 }
+            | Rv64Inst::Sw { rs1, rs2, imm12 }
+            | Rv64Inst::Sd { rs1, rs2, imm12 } => {
+                let width = match inst {
+                    Rv64Inst::Sb { .. } => 1,
+                    Rv64Inst::Sh { .. } => 2,
+                    Rv64Inst::Sw { .. } => 4,
+                    _ => 8,
+                };
                 let addr = regs[rs1.enc() as usize].wrapping_add(i64::from(imm12) as u64);
-                let v = rv64_read_mem_le(mem, addr, 2);
-                rv64_write_reg(&mut regs, rd, v);
-            }
-            Rv64Inst::Lwu { rd, rs1, imm12 } => {
-                let addr = regs[rs1.enc() as usize].wrapping_add(i64::from(imm12) as u64);
-                let v = rv64_read_mem_le(mem, addr, 4);
-                rv64_write_reg(&mut regs, rd, v);
-            }
-            Rv64Inst::Ld { rd, rs1, imm12 } => {
-                let addr = regs[rs1.enc() as usize].wrapping_add(i64::from(imm12) as u64);
-                let v = rv64_read_mem_le(mem, addr, 8);
-                rv64_write_reg(&mut regs, rd, v);
-            }
-            Rv64Inst::Sb { rs1, rs2, imm12 } => {
-                let addr = regs[rs1.enc() as usize].wrapping_add(i64::from(imm12) as u64);
-                rv64_write_mem_le(mem, addr, regs[rs2.enc() as usize], 1);
-            }
-            Rv64Inst::Sh { rs1, rs2, imm12 } => {
-                let addr = regs[rs1.enc() as usize].wrapping_add(i64::from(imm12) as u64);
-                rv64_write_mem_le(mem, addr, regs[rs2.enc() as usize], 2);
-            }
-            Rv64Inst::Sw { rs1, rs2, imm12 } => {
-                let addr = regs[rs1.enc() as usize].wrapping_add(i64::from(imm12) as u64);
-                rv64_write_mem_le(mem, addr, regs[rs2.enc() as usize], 4);
-            }
-            Rv64Inst::Sd { rs1, rs2, imm12 } => {
-                let addr = regs[rs1.enc() as usize].wrapping_add(i64::from(imm12) as u64);
-                rv64_write_mem_le(mem, addr, regs[rs2.enc() as usize], 8);
+                rv64_write_mem_le(mem, addr, regs[rs2.enc() as usize], width);
             }
             Rv64Inst::Beq {
                 rs1,
                 rs2,
                 byte_offset,
-            } => {
-                if regs[rs1.enc() as usize] == regs[rs2.enc() as usize] {
-                    branch_taken = true;
-                    next_pc = pc.wrapping_add(i64::from(byte_offset) as u64);
-                }
             }
-            Rv64Inst::Bne {
+            | Rv64Inst::Bne {
+                rs1,
+                rs2,
+                byte_offset,
+            }
+            | Rv64Inst::Bltu {
+                rs1,
+                rs2,
+                byte_offset,
+            }
+            | Rv64Inst::Bgeu {
                 rs1,
                 rs2,
                 byte_offset,
             } => {
-                if regs[rs1.enc() as usize] != regs[rs2.enc() as usize] {
-                    branch_taken = true;
-                    next_pc = pc.wrapping_add(i64::from(byte_offset) as u64);
-                }
-            }
-            Rv64Inst::Bltu {
-                rs1,
-                rs2,
-                byte_offset,
-            } => {
-                if regs[rs1.enc() as usize] < regs[rs2.enc() as usize] {
-                    branch_taken = true;
-                    next_pc = pc.wrapping_add(i64::from(byte_offset) as u64);
-                }
-            }
-            Rv64Inst::Bgeu {
-                rs1,
-                rs2,
-                byte_offset,
-            } => {
-                if regs[rs1.enc() as usize] >= regs[rs2.enc() as usize] {
+                let lhs = regs[rs1.enc() as usize];
+                let rhs = regs[rs2.enc() as usize];
+                let taken = match inst {
+                    Rv64Inst::Beq { .. } => lhs == rhs,
+                    Rv64Inst::Bne { .. } => lhs != rhs,
+                    Rv64Inst::Bltu { .. } => lhs < rhs,
+                    _ => lhs >= rhs,
+                };
+                if taken {
                     branch_taken = true;
                     next_pc = pc.wrapping_add(i64::from(byte_offset) as u64);
                 }
@@ -2768,9 +2883,7 @@ pub fn eval_rv64_bytes(
             }
             Rv64Inst::Jalr { rd, rs1, imm12 } => {
                 let link = pc.wrapping_add(4);
-                let target = regs[rs1.enc() as usize]
-                    .wrapping_add(i64::from(imm12) as u64)
-                    & !1u64;
+                let target = regs[rs1.enc() as usize].wrapping_add(i64::from(imm12) as u64) & !1u64;
                 rv64_write_reg(&mut regs, rd, link);
                 in_order_cycles = in_order_cycles.saturating_add(inst.in_order_cycles(true));
                 if target == (cfg.ret_addr & !1u64) {

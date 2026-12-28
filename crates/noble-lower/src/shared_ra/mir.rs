@@ -860,30 +860,19 @@ impl SwMirBuilder {
                 dst,
                 base,
                 idx,
-            } => {
-                let d = self.slot_vreg(*dst)?;
-                let b = self.slot_vreg(*base)?;
-                let i = self.slot_vreg(*idx)?;
-                self.push_inst(
-                    cur,
-                    MirInst::Load {
-                        region: MirMemRegion::from_sw(*rc),
-                        width: MirWidth::from_load_width(*width),
-                        endian: MirEndian::Little,
-                        dst: d,
-                        base: b,
-                        idx: i,
-                    },
-                );
-                Ok(cur)
             }
-            StoreWorldStmt::LoadBE {
+            | StoreWorldStmt::LoadBE {
                 rc,
                 width,
                 dst,
                 base,
                 idx,
             } => {
+                let endian = if matches!(stmt, StoreWorldStmt::LoadBE { .. }) {
+                    MirEndian::Big
+                } else {
+                    MirEndian::Little
+                };
                 let d = self.slot_vreg(*dst)?;
                 let b = self.slot_vreg(*base)?;
                 let i = self.slot_vreg(*idx)?;
@@ -892,7 +881,7 @@ impl SwMirBuilder {
                     MirInst::Load {
                         region: MirMemRegion::from_sw(*rc),
                         width: MirWidth::from_load_width(*width),
-                        endian: MirEndian::Big,
+                        endian,
                         dst: d,
                         base: b,
                         idx: i,
@@ -906,30 +895,19 @@ impl SwMirBuilder {
                 base,
                 idx,
                 val,
-            } => {
-                let b = self.slot_vreg(*base)?;
-                let i = self.slot_vreg(*idx)?;
-                let v = self.slot_vreg(*val)?;
-                self.push_inst(
-                    cur,
-                    MirInst::Store {
-                        region: MirMemRegion::from_sw(*rc),
-                        width: MirWidth::from_store_width(*width),
-                        endian: MirEndian::Little,
-                        base: b,
-                        idx: i,
-                        val: v,
-                    },
-                );
-                Ok(cur)
             }
-            StoreWorldStmt::StoreBE {
+            | StoreWorldStmt::StoreBE {
                 rc,
                 width,
                 base,
                 idx,
                 val,
             } => {
+                let endian = if matches!(stmt, StoreWorldStmt::StoreBE { .. }) {
+                    MirEndian::Big
+                } else {
+                    MirEndian::Little
+                };
                 let b = self.slot_vreg(*base)?;
                 let i = self.slot_vreg(*idx)?;
                 let v = self.slot_vreg(*val)?;
@@ -938,7 +916,7 @@ impl SwMirBuilder {
                     MirInst::Store {
                         region: MirMemRegion::from_sw(*rc),
                         width: MirWidth::from_store_width(*width),
-                        endian: MirEndian::Big,
+                        endian,
                         base: b,
                         idx: i,
                         val: v,
@@ -951,30 +929,14 @@ impl SwMirBuilder {
                 callee_idx,
                 callee_hash,
                 args,
-            } => {
-                let d = self.slot_vreg(*dst)?;
-                let mut vargs = Vec::with_capacity(args.len());
-                for &a in args {
-                    vargs.push(self.slot_vreg(a)?);
-                }
-                self.push_inst(
-                    cur,
-                    MirInst::Call {
-                        dst: d,
-                        callee_idx: *callee_idx,
-                        callee_hash: callee_hash.as_str().to_string(),
-                        is_store_world: false,
-                        args: vargs,
-                    },
-                );
-                Ok(cur)
             }
-            StoreWorldStmt::CallSW {
+            | StoreWorldStmt::CallSW {
                 dst,
                 callee_idx,
                 callee_hash,
                 args,
             } => {
+                let is_store_world = matches!(stmt, StoreWorldStmt::CallSW { .. });
                 let d = self.slot_vreg(*dst)?;
                 let mut vargs = Vec::with_capacity(args.len());
                 for &a in args {
@@ -986,7 +948,7 @@ impl SwMirBuilder {
                         dst: d,
                         callee_idx: *callee_idx,
                         callee_hash: callee_hash.as_str().to_string(),
-                        is_store_world: true,
+                        is_store_world,
                         args: vargs,
                     },
                 );
@@ -1010,9 +972,15 @@ impl SwMirBuilder {
                     },
                 );
                 let then_end = self.lower_stmt(then_blk, then_body, break_target, loop_depth)?;
-                self.set_terminator(then_end, MirTerminator::Jump(BlockArgEdge::plain(merge_blk)));
+                self.set_terminator(
+                    then_end,
+                    MirTerminator::Jump(BlockArgEdge::plain(merge_blk)),
+                );
                 let else_end = self.lower_stmt(else_blk, else_body, break_target, loop_depth)?;
-                self.set_terminator(else_end, MirTerminator::Jump(BlockArgEdge::plain(merge_blk)));
+                self.set_terminator(
+                    else_end,
+                    MirTerminator::Jump(BlockArgEdge::plain(merge_blk)),
+                );
                 Ok(merge_blk)
             }
             StoreWorldStmt::ForLoop {
@@ -1042,7 +1010,13 @@ impl SwMirBuilder {
                 });
 
                 // Initialize `iter = 0` before entering the loop header.
-                self.push_inst(cur, MirInst::Const { dst: iter_v, imm: 0 });
+                self.push_inst(
+                    cur,
+                    MirInst::Const {
+                        dst: iter_v,
+                        imm: 0,
+                    },
+                );
                 let header_blk = self.new_block(inner_depth);
                 let body_entry_blk = self.new_block(inner_depth);
                 let exit_blk = self.new_block(loop_depth);
@@ -1163,7 +1137,11 @@ pub fn eval_mir_func(
 ) -> Result<MirEvalOutcome, SharedRaError> {
     if args.len() != func.arity {
         return Err(SharedRaError::InvalidMir {
-            detail: format!("eval_mir_func expected {} args, got {}", func.arity, args.len()),
+            detail: format!(
+                "eval_mir_func expected {} args, got {}",
+                func.arity,
+                args.len()
+            ),
         });
     }
     let mut regs = vec![0u64; func.num_vregs as usize];
@@ -1172,15 +1150,19 @@ pub fn eval_mir_func(
     }
     let mut cur = BlockId::ENTRY;
     let mut steps = 0usize;
+    let mut tick_step = || -> Result<(), SharedRaError> {
+        steps = steps.saturating_add(1);
+        if steps > step_budget {
+            return Err(SharedRaError::InvalidMir {
+                detail: format!("MIR evaluation exceeded step budget ({step_budget})"),
+            });
+        }
+        Ok(())
+    };
     loop {
         let blk = &func.blocks[cur.index()];
         for inst in &blk.insts {
-            steps = steps.saturating_add(1);
-            if steps > step_budget {
-                return Err(SharedRaError::InvalidMir {
-                    detail: format!("MIR evaluation exceeded step budget ({step_budget})"),
-                });
-            }
+            tick_step()?;
             match inst {
                 MirInst::Nop => {}
                 MirInst::Const { dst, imm } => {
@@ -1290,12 +1272,7 @@ pub fn eval_mir_func(
                 }
             }
         }
-        steps = steps.saturating_add(1);
-        if steps > step_budget {
-            return Err(SharedRaError::InvalidMir {
-                detail: format!("MIR evaluation exceeded step budget ({step_budget})"),
-            });
-        }
+        tick_step()?;
         match &blk.terminator {
             MirTerminator::Return { value } => {
                 return Ok(MirEvalOutcome::Returned(regs[value.index()]));

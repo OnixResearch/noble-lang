@@ -240,29 +240,107 @@ impl PtxCompiler {
         Ok(out)
     }
 
-    fn get_p(&self, name: &str) -> Result<String, TensorKernelError> {
-        match self.vars.get(name) {
-            Some(PtxVal::Pred(s)) => Ok(s.clone()),
-            _ => Err(TensorKernelError::SpirvValidation(format!(
-                "PTX backend: expected pred var '%{name}'"
+    fn get_reg_kind(&self, name: &str, kind: PtxRegKind) -> Result<String, TensorKernelError> {
+        let extracted = match (kind, self.vars.get(name)) {
+            (PtxRegKind::Pred, Some(PtxVal::Pred(s)))
+            | (PtxRegKind::U32, Some(PtxVal::U32(s)))
+            | (PtxRegKind::F32, Some(PtxVal::F32(s))) => Some(s.as_str()),
+            _ => None,
+        };
+        match extracted {
+            Some(s) => Ok(s.to_owned()),
+            None => Err(TensorKernelError::SpirvValidation(format!(
+                "PTX backend: expected {} var '%{name}'",
+                kind.label()
             ))),
         }
+    }
+
+    fn get_p(&self, name: &str) -> Result<String, TensorKernelError> {
+        self.get_reg_kind(name, PtxRegKind::Pred)
     }
 
     fn get_r(&self, name: &str) -> Result<String, TensorKernelError> {
-        match self.vars.get(name) {
-            Some(PtxVal::U32(s)) => Ok(s.clone()),
-            _ => Err(TensorKernelError::SpirvValidation(format!(
-                "PTX backend: expected u32 var '%{name}'"
-            ))),
-        }
+        self.get_reg_kind(name, PtxRegKind::U32)
     }
 
     fn get_f(&self, name: &str) -> Result<String, TensorKernelError> {
-        match self.vars.get(name) {
-            Some(PtxVal::F32(s)) => Ok(s.clone()),
-            _ => Err(TensorKernelError::SpirvValidation(format!(
-                "PTX backend: expected f32 var '%{name}'"
+        self.get_reg_kind(name, PtxRegKind::F32)
+    }
+
+    fn emit_u32_reg(&mut self, op: &str, operands: &str) -> String {
+        let r = self.alloc_r();
+        self.line(&format!("{op} {r}, {operands};"));
+        r
+    }
+
+    fn emit_f32_reg(&mut self, op: &str, operands: &str) -> String {
+        let f = self.alloc_f();
+        self.line(&format!("{op} {f}, {operands};"));
+        f
+    }
+
+    fn emit_u32_op(&mut self, op: &str, operands: &str) -> PtxVal {
+        PtxVal::U32(self.emit_u32_reg(op, operands))
+    }
+
+    fn emit_f32_op(&mut self, op: &str, operands: &str) -> PtxVal {
+        PtxVal::F32(self.emit_f32_reg(op, operands))
+    }
+
+    fn emit_vec2_load(&mut self, ld_op: &str, addr: &str, is_f32: bool) -> PtxVal {
+        if is_f32 {
+            let [a, b] = [self.alloc_f(), self.alloc_f()];
+            self.line(&format!("{ld_op}.v2.f32 {{{a}, {b}}}, [{addr}];"));
+            PtxVal::Vec2([a, b])
+        } else {
+            let [a, b] = [self.alloc_r(), self.alloc_r()];
+            self.line(&format!("{ld_op}.v2.u32 {{{a}, {b}}}, [{addr}];"));
+            PtxVal::UVec2([a, b])
+        }
+    }
+
+    fn emit_vec4_load(&mut self, ld_op: &str, addr: &str, is_f32: bool) -> PtxVal {
+        if is_f32 {
+            let [a, b, c, d] = [
+                self.alloc_f(),
+                self.alloc_f(),
+                self.alloc_f(),
+                self.alloc_f(),
+            ];
+            self.line(&format!("{ld_op}.v4.f32 {{{a}, {b}, {c}, {d}}}, [{addr}];"));
+            PtxVal::Vec4([a, b, c, d])
+        } else {
+            let [a, b, c, d] = [
+                self.alloc_r(),
+                self.alloc_r(),
+                self.alloc_r(),
+                self.alloc_r(),
+            ];
+            self.line(&format!("{ld_op}.v4.u32 {{{a}, {b}, {c}, {d}}}, [{addr}];"));
+            PtxVal::UVec4([a, b, c, d])
+        }
+    }
+
+    fn emit_typed_load(
+        &mut self,
+        ld_op: &str,
+        addr: &str,
+        ety: GpuType,
+        allow_subvec: bool,
+    ) -> Result<PtxVal, TensorKernelError> {
+        match ety {
+            GpuType::U32 => Ok(self.emit_u32_op(&format!("{ld_op}.u32"), &format!("[{addr}]"))),
+            GpuType::F32 => Ok(self.emit_f32_op(&format!("{ld_op}.f32"), &format!("[{addr}]"))),
+            GpuType::Vec4 => Ok(self.emit_vec4_load(ld_op, addr, true)),
+            GpuType::Vec2 if allow_subvec => Ok(self.emit_vec2_load(ld_op, addr, true)),
+            GpuType::UVec2 if allow_subvec => Ok(self.emit_vec2_load(ld_op, addr, false)),
+            GpuType::UVec4 if allow_subvec => Ok(self.emit_vec4_load(ld_op, addr, false)),
+            GpuType::Bool if allow_subvec => Err(TensorKernelError::SpirvValidation(
+                "PTX: cannot load bool buffer".into(),
+            )),
+            other => Err(TensorKernelError::SpirvValidation(format!(
+                "PTX: unsupported wg.load elem {other:?}"
             ))),
         }
     }
@@ -283,12 +361,8 @@ impl PtxCompiler {
 
     fn emit_addr_shared(&mut self, sym: &str, idx_r: &str, stride: u32) -> String {
         let base = self.alloc_rd();
-        let off = self.alloc_rd();
-        let addr = self.alloc_rd();
         self.line(&format!("mov.u64 {base}, {sym};"));
-        self.line(&format!("mul.wide.u32 {off}, {idx_r}, {stride};"));
-        self.line(&format!("add.u64 {addr}, {base}, {off};"));
-        addr
+        self.emit_addr_global(&base, idx_r, stride)
     }
 
     fn lower_stmts(&mut self, stmts: &[GpuStmt]) -> Result<(), TensorKernelError> {
@@ -453,16 +527,8 @@ impl PtxCompiler {
 
     fn lower_expr(&mut self, expr: &GpuExpr) -> Result<PtxVal, TensorKernelError> {
         match expr {
-            GpuExpr::ConstU32(w) => {
-                let r = self.alloc_r();
-                self.line(&format!("mov.u32 {r}, {w};"));
-                Ok(PtxVal::U32(r))
-            }
-            GpuExpr::ConstF32(bits) => {
-                let f = self.alloc_f();
-                self.line(&format!("mov.f32 {f}, 0f{bits:08X};"));
-                Ok(PtxVal::F32(f))
-            }
+            GpuExpr::ConstU32(w) => Ok(self.emit_u32_op("mov.u32", &w.to_string())),
+            GpuExpr::ConstF32(bits) => Ok(self.emit_f32_op("mov.f32", &format!("0f{bits:08X}"))),
             GpuExpr::Builtin(b) => {
                 let r = self.alloc_r();
                 match b {
@@ -499,9 +565,7 @@ impl PtxCompiler {
                 let src = self.pc_regs.get(*slot as usize).cloned().ok_or_else(|| {
                     TensorKernelError::SpirvValidation("PTX: push const slot out of range".into())
                 })?;
-                let f = self.alloc_f();
-                self.line(&format!("mov.b32 {f}, {src};"));
-                Ok(PtxVal::F32(f))
+                Ok(self.emit_f32_op("mov.b32", &src))
             }
             GpuExpr::BufLoad { buf, idx } => {
                 let (base_rd, ety) = self.buf_regs.get(buf).cloned().ok_or_else(|| {
@@ -514,49 +578,7 @@ impl PtxCompiler {
                 };
                 let idx_r = self.get_r(idx)?;
                 let addr = self.emit_addr_global(&base_rd, &idx_r, ety.byte_stride());
-                match ety {
-                    GpuType::U32 => {
-                        let r = self.alloc_r();
-                        self.line(&format!("{ld_op}.u32 {r}, [{addr}];"));
-                        Ok(PtxVal::U32(r))
-                    }
-                    GpuType::F32 => {
-                        let f = self.alloc_f();
-                        self.line(&format!("{ld_op}.f32 {f}, [{addr}];"));
-                        Ok(PtxVal::F32(f))
-                    }
-                    GpuType::Vec2 => {
-                        let a = self.alloc_f();
-                        let b = self.alloc_f();
-                        self.line(&format!("{ld_op}.v2.f32 {{{a}, {b}}}, [{addr}];"));
-                        Ok(PtxVal::Vec2([a, b]))
-                    }
-                    GpuType::Vec4 => {
-                        let a = self.alloc_f();
-                        let b = self.alloc_f();
-                        let c = self.alloc_f();
-                        let d = self.alloc_f();
-                        self.line(&format!("{ld_op}.v4.f32 {{{a}, {b}, {c}, {d}}}, [{addr}];"));
-                        Ok(PtxVal::Vec4([a, b, c, d]))
-                    }
-                    GpuType::UVec2 => {
-                        let a = self.alloc_r();
-                        let b = self.alloc_r();
-                        self.line(&format!("{ld_op}.v2.u32 {{{a}, {b}}}, [{addr}];"));
-                        Ok(PtxVal::UVec2([a, b]))
-                    }
-                    GpuType::UVec4 => {
-                        let a = self.alloc_r();
-                        let b = self.alloc_r();
-                        let c = self.alloc_r();
-                        let d = self.alloc_r();
-                        self.line(&format!("{ld_op}.v4.u32 {{{a}, {b}, {c}, {d}}}, [{addr}];"));
-                        Ok(PtxVal::UVec4([a, b, c, d]))
-                    }
-                    GpuType::Bool => Err(TensorKernelError::SpirvValidation(
-                        "PTX: cannot load bool buffer".into(),
-                    )),
-                }
+                self.emit_typed_load(ld_op, &addr, ety, true)
             }
             GpuExpr::WgLoad { arr, idx } => {
                 let (sym, ety) = self.wg_info.get(arr).cloned().ok_or_else(|| {
@@ -564,31 +586,7 @@ impl PtxCompiler {
                 })?;
                 let idx_r = self.get_r(idx)?;
                 let addr = self.emit_addr_shared(&sym, &idx_r, ety.byte_stride());
-                match ety {
-                    GpuType::U32 => {
-                        let r = self.alloc_r();
-                        self.line(&format!("ld.shared.u32 {r}, [{addr}];"));
-                        Ok(PtxVal::U32(r))
-                    }
-                    GpuType::F32 => {
-                        let f = self.alloc_f();
-                        self.line(&format!("ld.shared.f32 {f}, [{addr}];"));
-                        Ok(PtxVal::F32(f))
-                    }
-                    GpuType::Vec4 => {
-                        let a = self.alloc_f();
-                        let b = self.alloc_f();
-                        let c = self.alloc_f();
-                        let d = self.alloc_f();
-                        self.line(&format!(
-                            "ld.shared.v4.f32 {{{a}, {b}, {c}, {d}}}, [{addr}];"
-                        ));
-                        Ok(PtxVal::Vec4([a, b, c, d]))
-                    }
-                    other => Err(TensorKernelError::SpirvValidation(format!(
-                        "PTX: unsupported wg.load elem {other:?}"
-                    ))),
-                }
+                self.emit_typed_load("ld.shared", &addr, ety, false)
             }
             GpuExpr::U32Bin { op, lhs, rhs } => {
                 let a = self.get_r(lhs)?;
@@ -635,17 +633,17 @@ impl PtxCompiler {
                 let d = self.alloc_f();
                 match op {
                     F32UnaryOp::Neg => self.line(&format!("neg.f32 {d}, {x};")),
-                    F32UnaryOp::Exp => {
+                    F32UnaryOp::Exp | F32UnaryOp::Log => {
                         let t = self.alloc_f();
-                        // log2(e) = 1.4426950408889634 = 0x3FB8AA3B
-                        self.line(&format!("mul.f32 {t}, {x}, 0f3FB8AA3B;"));
-                        self.line(&format!("ex2.approx.f32 {d}, {t};"));
-                    }
-                    F32UnaryOp::Log => {
-                        let t = self.alloc_f();
-                        // ln(2) = 0.6931471805599453 = 0x3F317218
-                        self.line(&format!("lg2.approx.f32 {t}, {x};"));
-                        self.line(&format!("mul.f32 {d}, {t}, 0f3F317218;"));
+                        if matches!(op, F32UnaryOp::Exp) {
+                            // log2(e) = 1.4426950408889634 = 0x3FB8AA3B
+                            self.line(&format!("mul.f32 {t}, {x}, 0f3FB8AA3B;"));
+                            self.line(&format!("ex2.approx.f32 {d}, {t};"));
+                        } else {
+                            // ln(2) = 0.6931471805599453 = 0x3F317218
+                            self.line(&format!("lg2.approx.f32 {t}, {x};"));
+                            self.line(&format!("mul.f32 {d}, {t}, 0f3F317218;"));
+                        }
                     }
                     F32UnaryOp::Rsqrt => self.line(&format!("rsqrt.approx.f32 {d}, {x};")),
                     F32UnaryOp::Cos => self.line(&format!("cos.approx.f32 {d}, {x};")),
@@ -666,59 +664,40 @@ impl PtxCompiler {
                 Ok(PtxVal::Pred(p))
             }
             GpuExpr::F32Fma { a, b, c } => {
-                let fa = self.get_f(a)?;
-                let fb = self.get_f(b)?;
-                let fc = self.get_f(c)?;
-                let d = self.alloc_f();
-                self.line(&format!("fma.rn.f32 {d}, {fa}, {fb}, {fc};"));
-                Ok(PtxVal::F32(d))
+                let (fa, fb, fc) = (self.get_f(a)?, self.get_f(b)?, self.get_f(c)?);
+                Ok(self.emit_f32_op("fma.rn.f32", &format!("{fa}, {fb}, {fc}")))
             }
             GpuExpr::F32Clamp { x, lo, hi } => {
-                let fx = self.get_f(x)?;
-                let flo = self.get_f(lo)?;
-                let fhi = self.get_f(hi)?;
-                let t = self.alloc_f();
-                let d = self.alloc_f();
-                self.line(&format!("max.f32 {t}, {fx}, {flo};"));
-                self.line(&format!("min.f32 {d}, {t}, {fhi};"));
-                Ok(PtxVal::F32(d))
+                let (fx, flo, fhi) = (self.get_f(x)?, self.get_f(lo)?, self.get_f(hi)?);
+                let t = self.emit_f32_reg("max.f32", &format!("{fx}, {flo}"));
+                Ok(self.emit_f32_op("min.f32", &format!("{t}, {fhi}")))
             }
-            GpuExpr::U32ToF32(v) => {
+            GpuExpr::U32ToF32(v) | GpuExpr::U32BitcastF32(v) => {
+                let op = if matches!(expr, GpuExpr::U32ToF32(_)) {
+                    "cvt.rn.f32.u32"
+                } else {
+                    "mov.b32"
+                };
                 let r = self.get_r(v)?;
-                let f = self.alloc_f();
-                self.line(&format!("cvt.rn.f32.u32 {f}, {r};"));
-                Ok(PtxVal::F32(f))
+                Ok(self.emit_f32_op(op, &r))
             }
-            GpuExpr::F32ToU32(v) => {
+            GpuExpr::F32ToU32(v) | GpuExpr::F32BitcastU32(v) => {
+                let op = if matches!(expr, GpuExpr::F32ToU32(_)) {
+                    "cvt.rzi.u32.f32"
+                } else {
+                    "mov.b32"
+                };
                 let f = self.get_f(v)?;
-                let r = self.alloc_r();
-                self.line(&format!("cvt.rzi.u32.f32 {r}, {f};"));
-                Ok(PtxVal::U32(r))
-            }
-            GpuExpr::U32BitcastF32(v) => {
-                let r = self.get_r(v)?;
-                let f = self.alloc_f();
-                self.line(&format!("mov.b32 {f}, {r};"));
-                Ok(PtxVal::F32(f))
-            }
-            GpuExpr::F32BitcastU32(v) => {
-                let f = self.get_f(v)?;
-                let r = self.alloc_r();
-                self.line(&format!("mov.b32 {r}, {f};"));
-                Ok(PtxVal::U32(r))
+                Ok(self.emit_u32_op(op, &f))
             }
             GpuExpr::Select { cond, t_val, f_val } => {
                 let p = self.get_p(cond)?;
                 match (self.get_val(t_val)?, self.get_val(f_val)?) {
                     (PtxVal::U32(a), PtxVal::U32(b)) => {
-                        let d = self.alloc_r();
-                        self.line(&format!("selp.u32 {d}, {a}, {b}, {p};"));
-                        Ok(PtxVal::U32(d))
+                        Ok(self.emit_u32_op("selp.u32", &format!("{a}, {b}, {p}")))
                     }
                     (PtxVal::F32(a), PtxVal::F32(b)) => {
-                        let d = self.alloc_f();
-                        self.line(&format!("selp.f32 {d}, {a}, {b}, {p};"));
-                        Ok(PtxVal::F32(d))
+                        Ok(self.emit_f32_op("selp.f32", &format!("{a}, {b}, {p}")))
                     }
                     _ => Err(TensorKernelError::SpirvValidation(
                         "PTX: select requires matching u32/f32 operands".into(),
@@ -763,30 +742,51 @@ impl PtxCompiler {
                 }
                 Ok(PtxVal::F32(acc))
             }
-            GpuExpr::SubgroupShuffleXorF32 { val, mask } => {
-                let src = self.get_f(val)?;
+            GpuExpr::SubgroupShuffleXorF32 { val, mask }
+            | GpuExpr::SubgroupShuffleXorU32 { val, mask } => {
+                let is_f32 = matches!(expr, GpuExpr::SubgroupShuffleXorF32 { .. });
+                let src = if is_f32 {
+                    self.get_f(val)?
+                } else {
+                    self.get_r(val)?
+                };
                 let m = self.get_r(mask)?;
                 let am = self.alloc_r();
-                let r_in = self.alloc_r();
-                let r_out = self.alloc_r();
-                let dst = self.alloc_f();
-                self.line(&format!("activemask.b32 {am};"));
-                self.line(&format!("mov.b32 {r_in}, {src};"));
-                self.line(&format!(
-                    "shfl.sync.bfly.b32 {r_out}, {r_in}, {m}, 31, {am};"
-                ));
-                self.line(&format!("mov.b32 {dst}, {r_out};"));
-                Ok(PtxVal::F32(dst))
+                if is_f32 {
+                    let r_in = self.alloc_r();
+                    let r_out = self.alloc_r();
+                    let dst = self.alloc_f();
+                    self.line(&format!("activemask.b32 {am};"));
+                    self.line(&format!("mov.b32 {r_in}, {src};"));
+                    self.line(&format!(
+                        "shfl.sync.bfly.b32 {r_out}, {r_in}, {m}, 31, {am};"
+                    ));
+                    self.line(&format!("mov.b32 {dst}, {r_out};"));
+                    Ok(PtxVal::F32(dst))
+                } else {
+                    let dst = self.alloc_r();
+                    self.line(&format!("activemask.b32 {am};"));
+                    self.line(&format!("shfl.sync.bfly.b32 {dst}, {src}, {m}, 31, {am};"));
+                    Ok(PtxVal::U32(dst))
+                }
             }
-            GpuExpr::SubgroupShuffleXorU32 { val, mask } => {
-                let src = self.get_r(val)?;
-                let m = self.get_r(mask)?;
-                let am = self.alloc_r();
-                let dst = self.alloc_r();
-                self.line(&format!("activemask.b32 {am};"));
-                self.line(&format!("shfl.sync.bfly.b32 {dst}, {src}, {m}, 31, {am};"));
-                Ok(PtxVal::U32(dst))
-            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PtxRegKind {
+    Pred,
+    U32,
+    F32,
+}
+
+impl PtxRegKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pred => "pred",
+            Self::U32 => "u32",
+            Self::F32 => "f32",
         }
     }
 }
