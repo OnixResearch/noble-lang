@@ -1480,7 +1480,24 @@ pub fn validate_pvh_unikernel_elf_with_limit(
     diagnostic_mode: UnikernelDiagnosticMode,
     max_elf_bytes: usize,
 ) -> Result<UnikernelElfAudit, PccElfError> {
-    if noble_verified_cores::lower_core::check_pvh_unikernel_wx_and_note(true, false, elf_bytes.len() as u64, max_elf_bytes as u64).is_err() && (elf_bytes.is_empty() || elf_bytes.len() > max_elf_bytes) { return Err(PccElfError::new("E_PVH_ELF_SIZE", format!("PVH ELF size {} out of bounds (max {})", elf_bytes.len(), max_elf_bytes))); }
+    if noble_verified_cores::lower_core::check_pvh_unikernel_wx_and_note(
+        true,
+        false,
+        elf_bytes.len() as u64,
+        max_elf_bytes as u64,
+    )
+    .is_err()
+        && (elf_bytes.is_empty() || elf_bytes.len() > max_elf_bytes)
+    {
+        return Err(PccElfError::new(
+            "E_PVH_ELF_SIZE",
+            format!(
+                "PVH ELF size {} out of bounds (max {})",
+                elf_bytes.len(),
+                max_elf_bytes
+            ),
+        ));
+    }
     validate_pvh_unikernel_elf_inner(
         elf_bytes,
         ExpectedVerifiedSlots::Two {

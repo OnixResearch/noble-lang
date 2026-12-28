@@ -2793,7 +2793,14 @@ pub fn emit_spirv15_borealis_coopmat_q4_gemm_batch16_f32(
     for p in 0..2usize {
         for c in 0..4usize {
             let v = (p as u32) * 1088 + (c as u32);
-            sa_st_offs[p][c] = if v == 0 { id_c0 } else if v == 1 { id_c1 } else if v == 2 { id_c2 } else if v == 3 { id_c3 } else if v == 1088 { id_c1088 } else { mk_u(v) };
+            sa_st_offs[p][c] = match v {
+                0 => id_c0,
+                1 => id_c1,
+                2 => id_c2,
+                3 => id_c3,
+                1088 => id_c1088,
+                _ => mk_u(v),
+            };
         }
     }
     let mut sb_st_offs = [0u32; 16];

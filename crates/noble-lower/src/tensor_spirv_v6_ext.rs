@@ -398,7 +398,13 @@ pub fn compile_sub4bit_gemv_impl(
                         let s = g.id();
                         let m = g.id();
                         insts.extend([
-                            Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_RIGHT_LOGICAL, result_type: id_u32, result_id: s, lhs: word, rhs: shifts[bit_slot - 1] },
+                            Qwen3SpirvInst::OpBinary {
+                                opcode: OP_SHIFT_RIGHT_LOGICAL,
+                                result_type: id_u32,
+                                result_id: s,
+                                lhs: word,
+                                rhs: shifts[bit_slot - 1],
+                            },
                             Qwen3SpirvInst::OpBinary { opcode: OP_BITWISE_AND, result_type: id_u32, result_id: m, lhs: s, rhs: c3 },
                         ]);
                         m
