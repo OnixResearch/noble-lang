@@ -43,8 +43,8 @@
     }
   },
   "proof_floors": {
-    "compile_fail_proofs_min": 327,
-    "type_tripwires_min": 173,
+    "compile_fail_proofs_min": 334,
+    "type_tripwires_min": 177,
     "ouroboros_store_tcb_nodes_min": 64
   }
 }

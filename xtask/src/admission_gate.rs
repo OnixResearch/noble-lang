@@ -1545,9 +1545,41 @@ pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
     TypeTripwire {
         file: MERKLE_WORLD_FILE,
         item: "pub struct ParetoCandidate",
-        must_contain: &["inner: ParetoCandidateInput,"],
+        must_contain: &[
+            "spec_id: Blake3Hex32,",
+            "npkg_blob_blake3: Blake3Hex32,",
+            "admission_tier: ParetoAdmissionTier,",
+        ],
         must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
         why: "ParetoCandidate must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: MERKLE_WORLD_FILE,
+        item: "pub struct AdmittedParetoCandidate",
+        must_contain: &["candidate: ParetoCandidate,"],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "AdmittedParetoCandidate must keep its single private field so external callers cannot forge proof-admitted Pareto candidates",
+    },
+    TypeTripwire {
+        file: MERKLE_WORLD_FILE,
+        item: "pub fn from_npkg_v3_admitted",
+        must_contain: &["admitted: &NpkgV3Admitted<'_>", "npkg_bytes: &[u8]"],
+        must_not_contain: &[],
+        why: "AdmittedParetoCandidate construction must require live &NpkgV3Admitted and exact .npkg v3 bytes",
+    },
+    TypeTripwire {
+        file: MERKLE_WORLD_FILE,
+        item: "pub fn insert_pareto_candidate",
+        must_contain: &["candidate: AdmittedParetoCandidate"],
+        must_not_contain: &["candidate: ParetoCandidate"],
+        why: "production Pareto frontier insertion must require proof-carrying AdmittedParetoCandidate, never raw ParetoCandidate",
+    },
+    TypeTripwire {
+        file: MERKLE_WORLD_FILE,
+        item: "pub fn insert_candidate",
+        must_contain: &["candidate: AdmittedParetoCandidate"],
+        must_not_contain: &["candidate: ParetoCandidate"],
+        why: "ParetoFrontierTable::insert_candidate must require proof-carrying AdmittedParetoCandidate",
     },
     TypeTripwire {
         file: MERKLE_WORLD_FILE,
@@ -2044,7 +2076,17 @@ pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
     CompileFailProof {
         file: MERKLE_WORLD_FILE,
         code: "E0451",
-        min: 7,
+        min: 8,
+    },
+    CompileFailProof {
+        file: MERKLE_WORLD_FILE,
+        code: "E0308",
+        min: 5,
+    },
+    CompileFailProof {
+        file: MERKLE_WORLD_FILE,
+        code: "E0624",
+        min: 1,
     },
     CompileFailProof {
         file: "crates/noble-store-core/src/local_disk.rs",
@@ -2089,8 +2131,13 @@ const MINTS: &[(&str, &str, &[&str])] = &[
     (MERKLE_WORLD_FILE, "ParetoCandidate", &["validated"]),
     (
         MERKLE_WORLD_FILE,
+        "AdmittedParetoCandidate",
+        &["from_npkg_v3_admitted"],
+    ),
+    (
+        MERKLE_WORLD_FILE,
         "ParetoCandidateReceipt",
-        &["insert_pareto_candidate"],
+        &["insert_pareto_candidate_inner"],
     ),
     (
         MERKLE_WORLD_FILE,

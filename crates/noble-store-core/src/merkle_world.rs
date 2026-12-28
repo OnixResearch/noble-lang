@@ -29,6 +29,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
 
+use noble_verify_core::npkg_v3_core::{
+    verify_npkg_v3_structural_bytes, NpkgV3Admitted, NpkgV3StructuralView,
+};
+use noble_verify_core::store_linked::StoreCasNode;
 use noble_verify_ext::flat_ssa_dag::{DagDigest, DagNodeId, FlatDagArena, FlatDagNode};
 
 use crate::core::Blake3Hex32;
@@ -104,8 +108,13 @@ pub const E_MERKLE_WORLD_CORRUPT_PARETO: &str = "E_MERKLE_WORLD_CORRUPT_PARETO";
 pub const E_MERKLE_WORLD_EQUIV_CONFLICT: &str = "E_MERKLE_WORLD_EQUIV_CONFLICT";
 /// Fail-closed error code: HAMT leaf key disagrees with its nibble path or forms a diamond DAG.
 pub const E_MERKLE_WORLD_INVALID_PATH: &str = "E_MERKLE_WORLD_INVALID_PATH";
-/// Fail-closed error code: referenced executable artifact blob lacks `.npkg` v3 magic header.
+/// Fail-closed error code: referenced executable artifact blob lacks valid `.npkg` v3 structure.
 pub const E_MERKLE_WORLD_INVALID_NPKG: &str = "E_MERKLE_WORLD_INVALID_NPKG";
+/// Fail-closed error code: `.npkg` v3 bytes disagree with the supplied [`NpkgV3Admitted`] or
+/// [`StoreCasNode`] witness or stored proof table.
+pub const E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH: &str = "E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH";
+/// Fail-closed error code: candidate lacks proof-carrying [`NpkgV3Admitted`] provenance.
+pub const E_MERKLE_WORLD_UNADMITTED_CANDIDATE: &str = "E_MERKLE_WORLD_UNADMITTED_CANDIDATE";
 
 const NMD1_HEADER_LEN: usize = 13;
 
@@ -851,6 +860,15 @@ fn validate_transitive_payload_bytes(
                     ),
                 ));
             }
+            let _ = verify_npkg_v3_structural_bytes(bytes).map_err(|e| {
+                world_err(
+                    E_MERKLE_WORLD_INVALID_NPKG,
+                    format!(
+                        "referenced npkg blob `{}` failed Verus structural .npkg v3 check: {e}",
+                        digest.to_hex()
+                    ),
+                )
+            })?;
             Ok(())
         }
         TransitivePayloadKind::ProofBlob => {
@@ -948,11 +966,11 @@ fn extract_domain_transitive_payloads(
             let mut out = Vec::with_capacity(frontier.len().saturating_mul(2));
             for cand in frontier {
                 out.push(TransitivePayloadRef {
-                    digest: cand.inner.npkg_blob_blake3,
+                    digest: cand.npkg_blob_blake3,
                     kind: TransitivePayloadKind::NpkgV3Blob,
                 });
                 out.push(TransitivePayloadRef {
-                    digest: cand.inner.proof_blob_blake3,
+                    digest: cand.proof_blob_blake3,
                     kind: TransitivePayloadKind::ProofBlob,
                 });
             }
@@ -1803,13 +1821,62 @@ pub fn lookup_subgraph_proof<S: SlotStoragePort>(
 // Tier 2B: Proof-Carrying E-Graph & Materialized Pareto Views
 // ---------------------------------------------------------------------------
 
-/// Unvalidated candidate fields passed to [`ParetoCandidate::validated`].
+/// Closed admission provenance tier persisted on every [`ParetoCandidate`].
+///
+/// Mirrors [`StoreCasNode::is_proof_admitted`]:
+/// - [`Self::ProofAdmitted`] (`1`) is constructible ONLY via
+///   [`AdmittedParetoCandidate::from_npkg_v3_admitted`] from a live [`NpkgV3Admitted`] witness.
+/// - [`Self::StructuralUnadmitted`] (`0`) is constructible ONLY via
+///   [`ParetoCandidate::from_store_cas_node_unadmitted`] and is NEVER returned by
+///   [`resolve_pareto_optimal`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum ParetoAdmissionTier {
+    StructuralUnadmitted = 0,
+    ProofAdmitted = 1,
+}
+
+impl ParetoAdmissionTier {
+    /// Canonical single-byte wire tag (`0 = StructuralUnadmitted`, `1 = ProofAdmitted`).
+    #[must_use]
+    pub const fn tag(self) -> u8 {
+        self as u8
+    }
+
+    /// Decode a canonical wire tag fail-closed.
+    #[must_use]
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::StructuralUnadmitted),
+            1 => Some(Self::ProofAdmitted),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` iff this candidate carries live [`NpkgV3Admitted`] provenance.
+    #[must_use]
+    pub const fn is_proof_admitted(self) -> bool {
+        matches!(self, Self::ProofAdmitted)
+    }
+
+    /// Stable diagnostic label for receipts and CLI output.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StructuralUnadmitted => "structural_unadmitted",
+            Self::ProofAdmitted => "proof_admitted",
+        }
+    }
+}
+
+/// Cost and security metrics supplied alongside a verified `.npkg` v3 witness when constructing a
+/// [`ParetoCandidate`] or [`AdmittedParetoCandidate`].
+///
+/// Cryptographic identities (`spec_id`, `npkg_blob_blake3`, `proof_blob_blake3`) are NEVER
+/// caller-supplied — they are derived strictly from the verified `.npkg` v3 container.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ParetoCandidateInput {
-    pub spec_id: Blake3Hex32,
+pub struct ParetoCandidateMetrics {
     pub isa_tag: String,
-    pub npkg_blob_blake3: Blake3Hex32,
-    pub proof_blob_blake3: Blake3Hex32,
     pub step_bound: u64,
     pub stack_bytes: u64,
     pub code_bytes: u64,
@@ -1817,32 +1884,67 @@ pub struct ParetoCandidateInput {
     pub dep_cut_mask: u64,
 }
 
-/// Validated, private-field verified implementation candidate for a `(spec_id, isa_tag)` Pareto
-/// frontier (`ZERO` `pub` fields, `ZERO` `Deserialize`, `ZERO` `Default`).
+/// Sealed, private-field implementation candidate for a `(spec_id, isa_tag)` Pareto frontier
+/// (`ZERO` `pub` fields, `ZERO` `Deserialize`, `ZERO` `Default`, `ZERO` raw-hash constructors).
 ///
+/// External callers cannot forge struct fields (`E0451`):
 /// ```compile_fail,E0451
 /// use noble_store_core::core::Blake3Hex32;
-/// use noble_store_core::merkle_world::{ParetoCandidate, ParetoCandidateInput};
+/// use noble_store_core::merkle_world::{ParetoAdmissionTier, ParetoCandidate};
 ///
 /// fn forge(h: Blake3Hex32) -> ParetoCandidate {
 ///     ParetoCandidate {
-///         inner: ParetoCandidateInput {
-///             spec_id: h.clone(),
-///             isa_tag: String::from("x86_64_baseline"),
-///             npkg_blob_blake3: h.clone(),
-///             proof_blob_blake3: h,
-///             step_bound: 10,
-///             stack_bytes: 0,
-///             code_bytes: 32,
-///             ct_level: 1,
-///             dep_cut_mask: 0,
-///         },
+///         spec_id: h.clone(),
+///         isa_tag: String::from("x86_64_baseline"),
+///         npkg_blob_blake3: h.clone(),
+///         proof_blob_blake3: h,
+///         step_bound: 10,
+///         stack_bytes: 0,
+///         code_bytes: 32,
+///         ct_level: 1,
+///         dep_cut_mask: 0,
+///         admission_tier: ParetoAdmissionTier::ProofAdmitted,
 ///     }
+/// }
+/// ```
+///
+/// External callers cannot call the private `validated` constructor directly (`E0624`):
+/// ```compile_fail,E0624
+/// use noble_store_core::core::Blake3Hex32;
+/// use noble_store_core::merkle_world::{
+///     ParetoAdmissionTier, ParetoCandidate, ParetoCandidateMetrics,
+/// };
+///
+/// fn forge_via_validated(h: Blake3Hex32) {
+///     let metrics = ParetoCandidateMetrics {
+///         isa_tag: String::from("x86_64_baseline"),
+///         step_bound: 10,
+///         stack_bytes: 0,
+///         code_bytes: 32,
+///         ct_level: 1,
+///         dep_cut_mask: 0,
+///     };
+///     let _ = ParetoCandidate::validated(
+///         h.clone(),
+///         h.clone(),
+///         h,
+///         metrics,
+///         ParetoAdmissionTier::ProofAdmitted,
+///     );
 /// }
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParetoCandidate {
-    inner: ParetoCandidateInput,
+    spec_id: Blake3Hex32,
+    isa_tag: String,
+    npkg_blob_blake3: Blake3Hex32,
+    proof_blob_blake3: Blake3Hex32,
+    step_bound: u64,
+    stack_bytes: u64,
+    code_bytes: u64,
+    ct_level: u8,
+    dep_cut_mask: u64,
+    admission_tier: ParetoAdmissionTier,
 }
 
 fn validate_isa_tag(isa_tag: &str) -> Result<(), StoreError> {
@@ -1867,20 +1969,59 @@ fn validate_isa_tag(isa_tag: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
+fn verify_npkg_bytes_match_admitted_view(
+    npkg_bytes: &[u8],
+    parsed: &NpkgV3StructuralView<'_>,
+    expected: &NpkgV3StructuralView<'_>,
+) -> Result<(), StoreError> {
+    let matches = (npkg_bytes.len() as u64) == expected.total_file_len()
+        && parsed.total_file_len() == expected.total_file_len()
+        && parsed.header_blake3() == expected.header_blake3()
+        && parsed.spec_id() == expected.spec_id()
+        && parsed.contract_id() == expected.contract_id()
+        && parsed.abi_id() == expected.abi_id()
+        && parsed.artifact_blake3() == expected.artifact_blake3()
+        && parsed.exec_text_blake3() == expected.exec_text_blake3()
+        && parsed.proof_table_blake3() == expected.proof_table_blake3()
+        && parsed.symtab_slice() == expected.symtab_slice()
+        && parsed.metadata_slice() == expected.metadata_slice()
+        && parsed.exec_text_slice() == expected.exec_text_slice()
+        && parsed.payload_slice() == expected.payload_slice()
+        && parsed.witness_slice() == expected.witness_slice()
+        && parsed.approval_slice() == expected.approval_slice()
+        && parsed.proof_table_slice() == expected.proof_table_slice();
+    if !matches {
+        return Err(world_err(
+            E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
+            "supplied .npkg v3 bytes do not match NpkgV3Admitted structural view",
+        ));
+    }
+    if expected.proof_table_slice().is_empty() {
+        return Err(world_err(
+            E_MERKLE_WORLD_INVALID_NPKG,
+            "NpkgV3Admitted container has empty embedded proof_table",
+        ));
+    }
+    Ok(())
+}
+
 impl ParetoCandidate {
-    /// Validate and construct a [`ParetoCandidate`] fail-closed.
-    pub fn validated(input: ParetoCandidateInput) -> Result<Self, StoreError> {
-        let ParetoCandidateInput {
-            spec_id,
+    /// Private single minting helper for [`ParetoCandidate`].
+    fn validated(
+        spec_id: Blake3Hex32,
+        npkg_blob_blake3: Blake3Hex32,
+        proof_blob_blake3: Blake3Hex32,
+        metrics: ParetoCandidateMetrics,
+        admission_tier: ParetoAdmissionTier,
+    ) -> Result<Self, StoreError> {
+        let ParetoCandidateMetrics {
             isa_tag,
-            npkg_blob_blake3,
-            proof_blob_blake3,
             step_bound,
             stack_bytes,
             code_bytes,
             ct_level,
             dep_cut_mask,
-        } = input;
+        } = metrics;
         validate_isa_tag(&isa_tag)?;
         if step_bound == 0 {
             return Err(world_err(
@@ -1901,63 +2042,131 @@ impl ParetoCandidate {
             ));
         }
         Ok(Self {
-            inner: ParetoCandidateInput {
-                spec_id,
-                isa_tag,
-                npkg_blob_blake3,
-                proof_blob_blake3,
-                step_bound,
-                stack_bytes,
-                code_bytes,
-                ct_level,
-                dep_cut_mask,
-            },
+            spec_id,
+            isa_tag,
+            npkg_blob_blake3,
+            proof_blob_blake3,
+            step_bound,
+            stack_bytes,
+            code_bytes,
+            ct_level,
+            dep_cut_mask,
+            admission_tier,
         })
+    }
+
+    /// Construct an explicitly **UNADMITTED** structural-only [`ParetoCandidate`] from a
+    /// [`StoreCasNode`] and its matching `.npkg` v3 bytes.
+    ///
+    /// Hard-sets [`ParetoAdmissionTier::StructuralUnadmitted`] even if `cas_node.is_proof_admitted()`
+    /// is `true`: proof-admitted candidates MUST be minted solely via
+    /// [`AdmittedParetoCandidate::from_npkg_v3_admitted`]. Structural-unadmitted candidates
+    /// CANNOT be passed to [`insert_pareto_candidate`], can NEVER dominate a `ProofAdmitted`
+    /// candidate, and are NEVER returned by [`resolve_pareto_optimal`].
+    pub fn from_store_cas_node_unadmitted(
+        cas_node: &StoreCasNode,
+        npkg_bytes: &[u8],
+        metrics: ParetoCandidateMetrics,
+    ) -> Result<Self, StoreError> {
+        let parsed = verify_npkg_v3_structural_bytes(npkg_bytes).map_err(|e| {
+            world_err(
+                E_MERKLE_WORLD_INVALID_NPKG,
+                format!("structural .npkg v3 verification failed: {e}"),
+            )
+        })?;
+        let caps: Vec<u64> = cas_node.entries().iter().map(|e| e.cap_mask()).collect();
+        let recomputed = StoreCasNode::from_npkg_v3_structural_unadmitted(
+            npkg_bytes,
+            cas_node.deps().to_vec(),
+            &caps,
+        )
+        .map_err(|e| {
+            world_err(
+                E_MERKLE_WORLD_INVALID_NPKG,
+                format!("StoreCasNode structural reconstruction failed: {e}"),
+            )
+        })?;
+        if recomputed.artifact_blake3() != cas_node.artifact_blake3()
+            || recomputed.code_blake3() != cas_node.code_blake3()
+            || recomputed.code_len() != cas_node.code_len()
+            || recomputed.isa() != cas_node.isa()
+        {
+            return Err(world_err(
+                E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
+                "supplied .npkg v3 bytes do not match StoreCasNode digest/length/ISA",
+            ));
+        }
+        if parsed.proof_table_slice().is_empty() {
+            return Err(world_err(
+                E_MERKLE_WORLD_INVALID_NPKG,
+                "structural .npkg v3 container has empty embedded proof_table",
+            ));
+        }
+        let spec_id = Blake3Hex32::from_bytes(*parsed.spec_id());
+        let npkg_blob_blake3 = Blake3Hex32::of_bytes(npkg_bytes);
+        let proof_blob_blake3 = Blake3Hex32::from_bytes(*parsed.proof_table_blake3());
+        Self::validated(
+            spec_id,
+            npkg_blob_blake3,
+            proof_blob_blake3,
+            metrics,
+            ParetoAdmissionTier::StructuralUnadmitted,
+        )
     }
 
     #[must_use]
     pub const fn spec_id(&self) -> &Blake3Hex32 {
-        &self.inner.spec_id
+        &self.spec_id
     }
 
     #[must_use]
     pub fn isa_tag(&self) -> &str {
-        &self.inner.isa_tag
+        &self.isa_tag
     }
 
     #[must_use]
     pub const fn npkg_blob_blake3(&self) -> &Blake3Hex32 {
-        &self.inner.npkg_blob_blake3
+        &self.npkg_blob_blake3
     }
 
     #[must_use]
     pub const fn proof_blob_blake3(&self) -> &Blake3Hex32 {
-        &self.inner.proof_blob_blake3
+        &self.proof_blob_blake3
     }
 
     #[must_use]
     pub const fn step_bound(&self) -> u64 {
-        self.inner.step_bound
+        self.step_bound
     }
 
     #[must_use]
     pub const fn stack_bytes(&self) -> u64 {
-        self.inner.stack_bytes
+        self.stack_bytes
     }
 
     #[must_use]
     pub const fn code_bytes(&self) -> u64 {
-        self.inner.code_bytes
+        self.code_bytes
     }
 
     #[must_use]
     pub const fn ct_level(&self) -> u8 {
-        self.inner.ct_level
+        self.ct_level
     }
 
     #[must_use]
     pub const fn dep_cut_mask(&self) -> u64 {
-        self.inner.dep_cut_mask
+        self.dep_cut_mask
+    }
+
+    #[must_use]
+    pub const fn admission_tier(&self) -> ParetoAdmissionTier {
+        self.admission_tier
+    }
+
+    #[must_use]
+    pub const fn is_proof_admitted(&self) -> bool {
+        self.admission_tier.is_proof_admitted()
     }
 
     /// Strict Pareto dominance predicate: `self` dominates `other` on the same `(spec_id, isa_tag)`.
@@ -1967,22 +2176,173 @@ impl ParetoCandidate {
     }
 }
 
+/// Sealed proof-carrying Pareto candidate witness constructible SOLELY from a live
+/// [`NpkgV3Admitted`] via [`AdmittedParetoCandidate::from_npkg_v3_admitted`].
+///
+/// Private field prevents external forgery (`E0451`):
+/// ```compile_fail,E0451
+/// use noble_store_core::merkle_world::{AdmittedParetoCandidate, ParetoCandidate};
+///
+/// fn forge(candidate: ParetoCandidate) -> AdmittedParetoCandidate {
+///     AdmittedParetoCandidate { candidate }
+/// }
+/// ```
+///
+/// Rejects `&NpkgV3CodeBound` in place of `&NpkgV3Admitted` (`E0308`):
+/// ```compile_fail,E0308
+/// use noble_store_core::merkle_world::{AdmittedParetoCandidate, ParetoCandidateMetrics};
+/// use noble_verify_core::npkg_v3_core::NpkgV3CodeBound;
+///
+/// fn reject_code_bound(cb: &NpkgV3CodeBound<'_>, raw: &[u8], m: ParetoCandidateMetrics) {
+///     let _ = AdmittedParetoCandidate::from_npkg_v3_admitted(cb, raw, m);
+/// }
+/// ```
+///
+/// Rejects `&NpkgV3IntegrityAdmitted` in place of `&NpkgV3Admitted` (`E0308`):
+/// ```compile_fail,E0308
+/// use noble_store_core::merkle_world::{AdmittedParetoCandidate, ParetoCandidateMetrics};
+/// use noble_verify_core::npkg_v3_core::NpkgV3IntegrityAdmitted;
+///
+/// fn reject_integrity_only(a: &NpkgV3IntegrityAdmitted<'_>, raw: &[u8], m: ParetoCandidateMetrics) {
+///     let _ = AdmittedParetoCandidate::from_npkg_v3_admitted(a, raw, m);
+/// }
+/// ```
+///
+/// Rejects `&StoreCasNode` in place of `&NpkgV3Admitted` (`E0308`):
+/// ```compile_fail,E0308
+/// use noble_store_core::merkle_world::{AdmittedParetoCandidate, ParetoCandidateMetrics};
+/// use noble_verify_core::store_linked::StoreCasNode;
+///
+/// fn reject_store_cas_node(n: &StoreCasNode, raw: &[u8], m: ParetoCandidateMetrics) {
+///     let _ = AdmittedParetoCandidate::from_npkg_v3_admitted(n, raw, m);
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmittedParetoCandidate {
+    candidate: ParetoCandidate,
+}
+
+impl AdmittedParetoCandidate {
+    /// Mint a proof-admitted [`AdmittedParetoCandidate`] directly from a live [`NpkgV3Admitted`]
+    /// witness and its exact `.npkg` v3 container bytes.
+    ///
+    /// Derives `spec_id`, `npkg_blob_blake3`, and `proof_blob_blake3` cryptographically from
+    /// `admitted` + `npkg_bytes` after verifying exact structural and byte-slice equality.
+    pub fn from_npkg_v3_admitted(
+        admitted: &NpkgV3Admitted<'_>,
+        npkg_bytes: &[u8],
+        metrics: ParetoCandidateMetrics,
+    ) -> Result<Self, StoreError> {
+        let view = admitted.view();
+        if !(view.admitted() && view.spec_verified() && view.code_bound() && view.authenticated()) {
+            return Err(world_err(
+                E_MERKLE_WORLD_UNADMITTED_CANDIDATE,
+                "NpkgV3Admitted witness lacks full code-bound spec-verified admission flags",
+            ));
+        }
+        let parsed = verify_npkg_v3_structural_bytes(npkg_bytes).map_err(|e| {
+            world_err(
+                E_MERKLE_WORLD_INVALID_NPKG,
+                format!("admitted .npkg v3 structural check failed: {e}"),
+            )
+        })?;
+        let expected = view.structure();
+        verify_npkg_bytes_match_admitted_view(npkg_bytes, &parsed, expected)?;
+        let spec_id = Blake3Hex32::from_bytes(*expected.spec_id());
+        let npkg_blob_blake3 = Blake3Hex32::of_bytes(npkg_bytes);
+        let proof_blob_blake3 = Blake3Hex32::from_bytes(*expected.proof_table_blake3());
+        let candidate = ParetoCandidate::validated(
+            spec_id,
+            npkg_blob_blake3,
+            proof_blob_blake3,
+            metrics,
+            ParetoAdmissionTier::ProofAdmitted,
+        )?;
+        Ok(Self { candidate })
+    }
+
+    #[must_use]
+    pub const fn candidate(&self) -> &ParetoCandidate {
+        &self.candidate
+    }
+
+    #[must_use]
+    pub fn into_candidate(self) -> ParetoCandidate {
+        self.candidate
+    }
+
+    #[must_use]
+    pub const fn spec_id(&self) -> &Blake3Hex32 {
+        self.candidate.spec_id()
+    }
+
+    #[must_use]
+    pub fn isa_tag(&self) -> &str {
+        self.candidate.isa_tag()
+    }
+
+    #[must_use]
+    pub const fn npkg_blob_blake3(&self) -> &Blake3Hex32 {
+        self.candidate.npkg_blob_blake3()
+    }
+
+    #[must_use]
+    pub const fn proof_blob_blake3(&self) -> &Blake3Hex32 {
+        self.candidate.proof_blob_blake3()
+    }
+
+    #[must_use]
+    pub const fn step_bound(&self) -> u64 {
+        self.candidate.step_bound()
+    }
+
+    #[must_use]
+    pub const fn stack_bytes(&self) -> u64 {
+        self.candidate.stack_bytes()
+    }
+
+    #[must_use]
+    pub const fn code_bytes(&self) -> u64 {
+        self.candidate.code_bytes()
+    }
+
+    #[must_use]
+    pub const fn ct_level(&self) -> u8 {
+        self.candidate.ct_level()
+    }
+
+    #[must_use]
+    pub const fn dep_cut_mask(&self) -> u64 {
+        self.candidate.dep_cut_mask()
+    }
+
+    #[must_use]
+    pub const fn admission_tier(&self) -> ParetoAdmissionTier {
+        self.candidate.admission_tier()
+    }
+}
+
 /// Strict Pareto dominance relation: `a` dominates `b` on the same `(spec_id, isa_tag)` iff
-/// `a` is `<=` in `(step_bound, stack_bytes, code_bytes)` and `>=` in `ct_level` with at least
-/// one strict improvement.
+/// `a` is `<=` in `(step_bound, stack_bytes, code_bytes)` and `>=` in `(ct_level, admission_tier)`
+/// with at least one strict improvement.
+///
+/// Guarantees a [`ParetoAdmissionTier::StructuralUnadmitted`] candidate can NEVER dominate or
+/// evict a [`ParetoAdmissionTier::ProofAdmitted`] candidate.
 #[must_use]
 pub fn pareto_dominates(a: &ParetoCandidate, b: &ParetoCandidate) -> bool {
-    if a.inner.spec_id != b.inner.spec_id || a.inner.isa_tag != b.inner.isa_tag {
+    if a.spec_id != b.spec_id || a.isa_tag != b.isa_tag {
         return false;
     }
-    let no_worse = a.inner.step_bound <= b.inner.step_bound
-        && a.inner.stack_bytes <= b.inner.stack_bytes
-        && a.inner.code_bytes <= b.inner.code_bytes
-        && a.inner.ct_level >= b.inner.ct_level;
-    let strictly_better = a.inner.step_bound < b.inner.step_bound
-        || a.inner.stack_bytes < b.inner.stack_bytes
-        || a.inner.code_bytes < b.inner.code_bytes
-        || a.inner.ct_level > b.inner.ct_level;
+    let no_worse = a.step_bound <= b.step_bound
+        && a.stack_bytes <= b.stack_bytes
+        && a.code_bytes <= b.code_bytes
+        && a.ct_level >= b.ct_level
+        && a.admission_tier >= b.admission_tier;
+    let strictly_better = a.step_bound < b.step_bound
+        || a.stack_bytes < b.stack_bytes
+        || a.code_bytes < b.code_bytes
+        || a.ct_level > b.ct_level
+        || a.admission_tier > b.admission_tier;
     no_worse && strictly_better
 }
 
@@ -2036,14 +2396,14 @@ fn encode_pareto_frontier(
             .saturating_add(4)
             .saturating_add(isa_bytes.len())
             .saturating_add(4)
-            .saturating_add(candidates.len().saturating_mul(97)),
+            .saturating_add(candidates.len().saturating_mul(98)),
     );
     payload.extend_from_slice(spec_id.as_bytes());
     payload.extend_from_slice(&isa_len.to_le_bytes());
     payload.extend_from_slice(isa_bytes);
     payload.extend_from_slice(&count.to_le_bytes());
     for cand in candidates {
-        let ParetoCandidateInput {
+        let ParetoCandidate {
             spec_id: c_spec,
             isa_tag: c_isa,
             npkg_blob_blake3,
@@ -2053,7 +2413,8 @@ fn encode_pareto_frontier(
             code_bytes,
             ct_level,
             dep_cut_mask,
-        } = &cand.inner;
+            admission_tier,
+        } = cand;
         if c_spec != spec_id || c_isa != isa_tag {
             return Err(world_err(
                 E_MERKLE_WORLD_KEY_MISMATCH,
@@ -2067,6 +2428,7 @@ fn encode_pareto_frontier(
         payload.extend_from_slice(&code_bytes.to_le_bytes());
         payload.push(*ct_level);
         payload.extend_from_slice(&dep_cut_mask.to_le_bytes());
+        payload.push(admission_tier.tag());
     }
     Ok(payload)
 }
@@ -2076,22 +2438,24 @@ fn cmp_pareto_candidates_canonical(
     b: &ParetoCandidate,
 ) -> core::cmp::Ordering {
     (
-        a.inner.step_bound,
-        a.inner.code_bytes,
-        a.inner.stack_bytes,
-        Reverse(a.inner.ct_level),
-        &a.inner.npkg_blob_blake3,
-        &a.inner.proof_blob_blake3,
-        a.inner.dep_cut_mask,
+        a.step_bound,
+        a.code_bytes,
+        a.stack_bytes,
+        Reverse(a.ct_level),
+        Reverse(a.admission_tier),
+        &a.npkg_blob_blake3,
+        &a.proof_blob_blake3,
+        a.dep_cut_mask,
     )
         .cmp(&(
-            b.inner.step_bound,
-            b.inner.code_bytes,
-            b.inner.stack_bytes,
-            Reverse(b.inner.ct_level),
-            &b.inner.npkg_blob_blake3,
-            &b.inner.proof_blob_blake3,
-            b.inner.dep_cut_mask,
+            b.step_bound,
+            b.code_bytes,
+            b.stack_bytes,
+            Reverse(b.ct_level),
+            Reverse(b.admission_tier),
+            &b.npkg_blob_blake3,
+            &b.proof_blob_blake3,
+            b.dep_cut_mask,
         ))
 }
 
@@ -2120,17 +2484,27 @@ fn decode_pareto_frontier_canonical(
         let code_bytes = rd.read_u64()?;
         let ct_level = rd.read_u8()?;
         let dep_cut_mask = rd.read_u64()?;
-        out.push(ParetoCandidate::validated(ParetoCandidateInput {
-            spec_id: spec_id.clone(),
-            isa_tag: isa_tag.clone(),
+        let tier_byte = rd.read_u8()?;
+        let admission_tier = ParetoAdmissionTier::from_tag(tier_byte).ok_or_else(|| {
+            world_err(
+                E_MERKLE_WORLD_CORRUPT_PARETO,
+                format!("invalid Pareto admission_tier tag 0x{tier_byte:02x}"),
+            )
+        })?;
+        out.push(ParetoCandidate::validated(
+            spec_id.clone(),
             npkg_blob_blake3,
             proof_blob_blake3,
-            step_bound,
-            stack_bytes,
-            code_bytes,
-            ct_level,
-            dep_cut_mask,
-        })?);
+            ParetoCandidateMetrics {
+                isa_tag: isa_tag.clone(),
+                step_bound,
+                stack_bytes,
+                code_bytes,
+                ct_level,
+                dep_cut_mask,
+            },
+            admission_tier,
+        )?);
     }
     rd.ensure_eof()?;
 
@@ -2204,7 +2578,7 @@ fn sort_pareto_frontier_canonical(candidates: &mut [ParetoCandidate]) {
 ///
 /// ```compile_fail,E0451
 /// use noble_store_core::core::Blake3Hex32;
-/// use noble_store_core::merkle_world::ParetoCandidateReceipt;
+/// use noble_store_core::merkle_world::{ParetoAdmissionTier, ParetoCandidateReceipt};
 ///
 /// fn forge(h: Blake3Hex32) -> ParetoCandidateReceipt {
 ///     ParetoCandidateReceipt {
@@ -2215,6 +2589,7 @@ fn sort_pareto_frontier_canonical(candidates: &mut [ParetoCandidate]) {
 ///         evicted_dominated_count: 0,
 ///         frontier_len: 1,
 ///         candidate_npkg_blake3: h,
+///         admission_tier: ParetoAdmissionTier::ProofAdmitted,
 ///     }
 /// }
 /// ```
@@ -2227,6 +2602,7 @@ pub struct ParetoCandidateReceipt {
     evicted_dominated_count: usize,
     frontier_len: usize,
     candidate_npkg_blake3: Blake3Hex32,
+    admission_tier: ParetoAdmissionTier,
 }
 
 impl ParetoCandidateReceipt {
@@ -2264,42 +2640,78 @@ impl ParetoCandidateReceipt {
     pub const fn candidate_npkg_blake3(&self) -> &Blake3Hex32 {
         &self.candidate_npkg_blake3
     }
+
+    #[must_use]
+    pub const fn admission_tier(&self) -> ParetoAdmissionTier {
+        self.admission_tier
+    }
+
+    #[must_use]
+    pub const fn is_proof_admitted(&self) -> bool {
+        self.admission_tier.is_proof_admitted()
+    }
 }
 
-/// Insert `candidate` into the materialized Pareto frontier for `(spec_id, isa_tag)`, pruning
-/// any strictly dominated incumbents and updating `pareto_egraph_root`.
-///
-/// Verifies fail-closed that `npkg_blob_blake3` exists in `storage` with `.npkg` v3 magic
-/// (`NPKG\x03\x00\x00\x00`) and that `proof_blob_blake3` exists and is non-empty.
-pub fn insert_pareto_candidate<S: SlotStoragePort>(
+fn verify_pareto_candidate_blobs_in_storage<S: SlotStoragePort>(
+    storage: &S,
+    candidate: &ParetoCandidate,
+) -> Result<(), StoreError> {
+    let npkg_bytes = fetch_verified_blob(storage, &candidate.npkg_blob_blake3, "Pareto npkg v3")?;
+    validate_transitive_payload_bytes(
+        TransitivePayloadKind::NpkgV3Blob,
+        &npkg_bytes,
+        &candidate.npkg_blob_blake3,
+    )?;
+    let parsed = verify_npkg_v3_structural_bytes(&npkg_bytes).map_err(|e| {
+        world_err(
+            E_MERKLE_WORLD_INVALID_NPKG,
+            format!("stored .npkg v3 failed structural verification: {e}"),
+        )
+    })?;
+    if parsed.spec_id() != candidate.spec_id.as_bytes() {
+        return Err(world_err(
+            E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
+            "stored .npkg v3 spec_id disagrees with ParetoCandidate spec_id",
+        ));
+    }
+    if parsed.proof_table_blake3() != candidate.proof_blob_blake3.as_bytes() {
+        return Err(world_err(
+            E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
+            "stored .npkg v3 proof_table_blake3 disagrees with ParetoCandidate proof_blob_blake3",
+        ));
+    }
+    let proof_bytes = fetch_verified_blob(storage, &candidate.proof_blob_blake3, "proof")?;
+    validate_transitive_payload_bytes(
+        TransitivePayloadKind::ProofBlob,
+        &proof_bytes,
+        &candidate.proof_blob_blake3,
+    )?;
+    if proof_bytes.as_slice() != parsed.proof_table_slice() {
+        return Err(world_err(
+            E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
+            "stored proof blob bytes disagree with .npkg v3 embedded proof_table",
+        ));
+    }
+    Ok(())
+}
+
+fn insert_pareto_candidate_inner<S: SlotStoragePort>(
     storage: &mut S,
     pareto_root: Option<&Blake3Hex32>,
     candidate: ParetoCandidate,
 ) -> Result<ParetoCandidateReceipt, StoreError> {
-    verify_transitive_payload_in_storage(
-        storage,
-        &TransitivePayloadRef {
-            digest: candidate.inner.npkg_blob_blake3.clone(),
-            kind: TransitivePayloadKind::NpkgV3Blob,
-        },
-    )?;
-    verify_transitive_payload_in_storage(
-        storage,
-        &TransitivePayloadRef {
-            digest: candidate.inner.proof_blob_blake3.clone(),
-            kind: TransitivePayloadKind::ProofBlob,
-        },
-    )?;
+    verify_pareto_candidate_blobs_in_storage(storage, &candidate)?;
 
-    let frontier_key = pareto_frontier_key(&candidate.inner.spec_id, &candidate.inner.isa_tag);
-    let candidate_npkg_blake3 = candidate.inner.npkg_blob_blake3.clone();
+    let frontier_key = pareto_frontier_key(&candidate.spec_id, &candidate.isa_tag);
+    let candidate_npkg_blake3 = candidate.npkg_blob_blake3.clone();
+    let admission_tier = candidate.admission_tier;
 
     let existing_blob_opt = hamt_get(storage, pareto_root, &frontier_key)?;
     let mut frontier = match &existing_blob_opt {
         None => Vec::new(),
         Some(blob_hash) => {
             let raw = fetch_verified_blob(storage, blob_hash, "Pareto frontier")?;
-            decode_pareto_frontier(&raw, &candidate.inner.spec_id, &candidate.inner.isa_tag)?
+            decode_pareto_frontier(&raw, &candidate.spec_id, &candidate.isa_tag)?
         }
     };
 
@@ -2327,6 +2739,7 @@ pub fn insert_pareto_candidate<S: SlotStoragePort>(
             evicted_dominated_count: 0,
             frontier_len: frontier.len(),
             candidate_npkg_blake3,
+            admission_tier,
         });
     }
 
@@ -2339,8 +2752,8 @@ pub fn insert_pareto_candidate<S: SlotStoragePort>(
             max: MAX_PARETO_FRONTIER_ENTRIES,
         });
     }
-    let spec_id = candidate.inner.spec_id.clone();
-    let isa_tag = candidate.inner.isa_tag.clone();
+    let spec_id = candidate.spec_id.clone();
+    let isa_tag = candidate.isa_tag.clone();
     frontier.push(candidate);
     sort_pareto_frontier_canonical(&mut frontier);
 
@@ -2356,12 +2769,57 @@ pub fn insert_pareto_candidate<S: SlotStoragePort>(
         evicted_dominated_count,
         frontier_len: frontier.len(),
         candidate_npkg_blake3,
+        admission_tier,
     })
 }
 
+/// Insert a proof-carrying [`AdmittedParetoCandidate`] (minted exclusively from [`NpkgV3Admitted`])
+/// into the materialized Pareto frontier for `(spec_id, isa_tag)`, pruning any strictly dominated
+/// incumbents and updating `pareto_egraph_root`.
+///
+/// Rejects raw/unadmitted [`ParetoCandidate`] values at compile time (`E0308`):
+/// ```compile_fail,E0308
+/// use noble_store_core::merkle_world::{insert_pareto_candidate, ParetoCandidate};
+/// use noble_store_core::storage_port::InMemorySlotStorage;
+///
+/// fn reject_unadmitted(storage: &mut InMemorySlotStorage, cand: ParetoCandidate) {
+///     let _ = insert_pareto_candidate(storage, None, cand);
+/// }
+/// ```
+pub fn insert_pareto_candidate<S: SlotStoragePort>(
+    storage: &mut S,
+    pareto_root: Option<&Blake3Hex32>,
+    candidate: AdmittedParetoCandidate,
+) -> Result<ParetoCandidateReceipt, StoreError> {
+    insert_pareto_candidate_inner(storage, pareto_root, candidate.into_candidate())
+}
+
+/// Insert an explicitly **UNADMITTED** structural-only [`ParetoCandidate`] into the Pareto
+/// frontier HAMT (for offline structural indexing only).
+///
+/// Refuses any candidate claiming [`ParetoAdmissionTier::ProofAdmitted`] fail-closed
+/// (`E_MERKLE_WORLD_UNADMITTED_CANDIDATE`). Structural-unadmitted candidates can NEVER dominate a
+/// proof-admitted incumbent and are NEVER returned by [`resolve_pareto_optimal`].
+pub fn insert_pareto_candidate_unadmitted<S: SlotStoragePort>(
+    storage: &mut S,
+    pareto_root: Option<&Blake3Hex32>,
+    candidate: ParetoCandidate,
+) -> Result<ParetoCandidateReceipt, StoreError> {
+    if candidate.admission_tier != ParetoAdmissionTier::StructuralUnadmitted {
+        return Err(world_err(
+            E_MERKLE_WORLD_UNADMITTED_CANDIDATE,
+            "insert_pareto_candidate_unadmitted accepts StructuralUnadmitted candidates only; use insert_pareto_candidate with AdmittedParetoCandidate",
+        ));
+    }
+    insert_pareto_candidate_inner(storage, pareto_root, candidate)
+}
+
 /// O(1) HAMT lookup returning the minimum-`step_bound` (tie-break `code_bytes`, `stack_bytes`,
-/// higher `ct_level`) verified candidate satisfying `stack_bytes <= max_stack_bytes` and
-/// `ct_level >= min_ct_level`.
+/// higher `ct_level`) **proof-admitted** candidate satisfying `stack_bytes <= max_stack_bytes`
+/// and `ct_level >= min_ct_level`.
+///
+/// Structural-unadmitted candidates ([`ParetoAdmissionTier::StructuralUnadmitted`]) are NEVER
+/// returned by this function.
 pub fn resolve_pareto_optimal<S: SlotStoragePort>(
     storage: &S,
     pareto_root: Option<&Blake3Hex32>,
@@ -2379,7 +2837,11 @@ pub fn resolve_pareto_optimal<S: SlotStoragePort>(
     let frontier = decode_pareto_frontier(&raw, spec_id, isa_tag)?;
     let best = frontier
         .into_iter()
-        .filter(|c| c.inner.stack_bytes <= max_stack_bytes && c.inner.ct_level >= min_ct_level)
+        .filter(|c| {
+            c.admission_tier.is_proof_admitted()
+                && c.stack_bytes <= max_stack_bytes
+                && c.ct_level >= min_ct_level
+        })
         .min_by(cmp_pareto_candidates_canonical);
     Ok(best)
 }
@@ -2406,12 +2868,40 @@ impl ParetoFrontierTable {
         self.root.as_ref()
     }
 
+    /// Insert a proof-carrying [`AdmittedParetoCandidate`] into this Pareto frontier table.
+    ///
+    /// Rejects raw/unadmitted [`ParetoCandidate`] values at compile time (`E0308`):
+    /// ```compile_fail,E0308
+    /// use noble_store_core::merkle_world::{ParetoCandidate, ParetoFrontierTable};
+    /// use noble_store_core::storage_port::InMemorySlotStorage;
+    ///
+    /// fn reject_table_unadmitted(
+    ///     table: &mut ParetoFrontierTable,
+    ///     storage: &mut InMemorySlotStorage,
+    ///     cand: ParetoCandidate,
+    /// ) {
+    ///     let _ = table.insert_candidate(storage, cand);
+    /// }
+    /// ```
     pub fn insert_candidate<S: SlotStoragePort>(
+        &mut self,
+        storage: &mut S,
+        candidate: AdmittedParetoCandidate,
+    ) -> Result<ParetoCandidateReceipt, StoreError> {
+        let receipt = insert_pareto_candidate(storage, self.root.as_ref(), candidate)?;
+        self.root = Some(receipt.new_pareto_root.clone());
+        Ok(receipt)
+    }
+
+    /// Insert an explicitly **UNADMITTED** structural-only [`ParetoCandidate`] into this table.
+    ///
+    /// Never dominates proof-admitted incumbents and is never returned by [`Self::resolve_optimal`].
+    pub fn insert_candidate_unadmitted<S: SlotStoragePort>(
         &mut self,
         storage: &mut S,
         candidate: ParetoCandidate,
     ) -> Result<ParetoCandidateReceipt, StoreError> {
-        let receipt = insert_pareto_candidate(storage, self.root.as_ref(), candidate)?;
+        let receipt = insert_pareto_candidate_unadmitted(storage, self.root.as_ref(), candidate)?;
         self.root = Some(receipt.new_pareto_root.clone());
         Ok(receipt)
     }

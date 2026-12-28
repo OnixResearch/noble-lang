@@ -3357,9 +3357,11 @@ fn cmd_world_pareto(args: &[String]) -> Result<(), String> {
     use noble_store_core::core::Blake3Hex32;
     use noble_store_core::local_disk::{AtomicWorldRootRef, ShardedDiskBlobStore};
     use noble_store_core::merkle_world::{
-        commit_world_root, insert_pareto_candidate, load_world_root, record_equiv_edge,
-        resolve_pareto_optimal, ParetoCandidate, ParetoCandidateInput, WorldRootCommitInput,
+        commit_world_root, insert_pareto_candidate_unadmitted, load_world_root, record_equiv_edge,
+        resolve_pareto_optimal, ParetoCandidate, ParetoCandidateMetrics, WorldRootCommitInput,
     };
+    use noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes;
+    use noble_verify_core::store_linked::StoreCasNode;
 
     let store_dir = PathBuf::from(req_flag(args, "--store-dir")?);
     let spec_id =
@@ -3407,6 +3409,8 @@ fn cmd_world_pareto(args: &[String]) -> Result<(), String> {
                 "code_bytes": cand.code_bytes(),
                 "ct_level": cand.ct_level(),
                 "dep_cut_mask": cand.dep_cut_mask(),
+                "admission_tier": cand.admission_tier().as_str(),
+                "proof_admitted": cand.is_proof_admitted(),
             }),
             None => serde_json::json!({
                 "status": "pareto_resolved",
@@ -3487,7 +3491,7 @@ fn cmd_world_pareto(args: &[String]) -> Result<(), String> {
     }
 
     let isa_tag = req_flag(args, "--isa")?;
-    let npkg_blob_blake3 = match opt_flag(args, "--npkg-file") {
+    let (npkg_blob_blake3, npkg_bytes) = match opt_flag(args, "--npkg-file") {
         Some(path_str) => {
             let bytes = read_bounded_regular_file(
                 Path::new(&path_str),
@@ -3497,28 +3501,60 @@ fn cmd_world_pareto(args: &[String]) -> Result<(), String> {
             store
                 .put_blob_verified(&digest, &bytes)
                 .map_err(|e| e.to_string())?;
-            digest
+            (digest, bytes)
         }
         None => {
-            Blake3Hex32::parse_hex(&req_flag(args, "--npkg-blake3")?).map_err(|e| e.to_string())?
-        }
-    };
-    let proof_blob_blake3 = match opt_flag(args, "--proof-file") {
-        Some(path_str) => {
-            let bytes = read_bounded_regular_file(
-                Path::new(&path_str),
-                noble_iroh_store::core::MAX_BUNDLE_BYTES as u64,
-            )?;
-            let digest = Blake3Hex32::of_bytes(&bytes);
-            store
-                .put_blob_verified(&digest, &bytes)
+            let digest = Blake3Hex32::parse_hex(&req_flag(args, "--npkg-blake3")?)
                 .map_err(|e| e.to_string())?;
-            digest
-        }
-        None => {
-            Blake3Hex32::parse_hex(&req_flag(args, "--proof-blake3")?).map_err(|e| e.to_string())?
+            let bytes = store
+                .get_blob(&digest)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| {
+                    format!(
+                        "E_MERKLE_WORLD_BLOB_NOT_FOUND: npkg blob `{}` not in store",
+                        digest.to_hex()
+                    )
+                })?;
+            (digest, bytes)
         }
     };
+    let parsed_npkg = verify_npkg_v3_structural_bytes(&npkg_bytes)
+        .map_err(|e| format!("E_MERKLE_WORLD_INVALID_NPKG: {e}"))?;
+    let container_spec_id = Blake3Hex32::from_bytes(*parsed_npkg.spec_id());
+    if container_spec_id != spec_id {
+        return Err(format!(
+            "E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH: --spec-id `{}` disagrees with .npkg v3 container spec_id `{}`",
+            spec_id.to_hex(),
+            container_spec_id.to_hex()
+        ));
+    }
+    let embedded_proof_digest = Blake3Hex32::from_bytes(*parsed_npkg.proof_table_blake3());
+    store
+        .put_blob_verified(&embedded_proof_digest, parsed_npkg.proof_table_slice())
+        .map_err(|e| e.to_string())?;
+    if let Some(path_str) = opt_flag(args, "--proof-file") {
+        let bytes = read_bounded_regular_file(
+            Path::new(&path_str),
+            noble_iroh_store::core::MAX_BUNDLE_BYTES as u64,
+        )?;
+        let digest = Blake3Hex32::of_bytes(&bytes);
+        if digest != embedded_proof_digest {
+            return Err(format!(
+                "E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH: --proof-file digest `{}` disagrees with .npkg v3 embedded proof_table `{}`",
+                digest.to_hex(),
+                embedded_proof_digest.to_hex()
+            ));
+        }
+    } else if let Some(hex_str) = opt_flag(args, "--proof-blake3") {
+        let digest = Blake3Hex32::parse_hex(&hex_str).map_err(|e| e.to_string())?;
+        if digest != embedded_proof_digest {
+            return Err(format!(
+                "E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH: --proof-blake3 `{}` disagrees with .npkg v3 embedded proof_table `{}`",
+                digest.to_hex(),
+                embedded_proof_digest.to_hex()
+            ));
+        }
+    }
     let step_bound: u64 = req_flag(args, "--step-bound")?
         .parse()
         .map_err(|e| format!("invalid --step-bound: {e}"))?;
@@ -3537,23 +3573,26 @@ fn cmd_world_pareto(args: &[String]) -> Result<(), String> {
         .parse()
         .map_err(|e| format!("invalid --dep-cut-mask: {e}"))?;
 
-    let cand = ParetoCandidate::validated(ParetoCandidateInput {
-        spec_id,
-        isa_tag,
-        npkg_blob_blake3,
-        proof_blob_blake3,
-        step_bound,
-        stack_bytes,
-        code_bytes,
-        ct_level,
-        dep_cut_mask,
-    })
+    let cas_node = StoreCasNode::from_npkg_v3_structural_unadmitted(&npkg_bytes, Vec::new(), &[])
+        .map_err(|e| format!("E_MERKLE_WORLD_INVALID_NPKG: {e}"))?;
+    let cand = ParetoCandidate::from_store_cas_node_unadmitted(
+        &cas_node,
+        &npkg_bytes,
+        ParetoCandidateMetrics {
+            isa_tag,
+            step_bound,
+            stack_bytes,
+            code_bytes,
+            ct_level,
+            dep_cut_mask,
+        },
+    )
     .map_err(|e| e.to_string())?;
 
     let cur_pareto = current_snap
         .as_ref()
         .and_then(|s| s.pareto_egraph_root().cloned());
-    let p_receipt = insert_pareto_candidate(&mut store, cur_pareto.as_ref(), cand)
+    let p_receipt = insert_pareto_candidate_unadmitted(&mut store, cur_pareto.as_ref(), cand)
         .map_err(|e| e.to_string())?;
 
     let spec_root = current_snap
@@ -3591,6 +3630,10 @@ fn cmd_world_pareto(args: &[String]) -> Result<(), String> {
         "status": "pareto_candidate_processed",
         "world_root_blake3": next_snap.world_root_blake3().to_hex(),
         "generation": next_snap.generation(),
+        "npkg_blob_blake3": npkg_blob_blake3.to_hex(),
+        "proof_blob_blake3": embedded_proof_digest.to_hex(),
+        "admission_tier": p_receipt.admission_tier().as_str(),
+        "proof_admitted": p_receipt.is_proof_admitted(),
         "admitted_to_frontier": p_receipt.admitted_to_frontier(),
         "evicted_dominated_count": p_receipt.evicted_dominated_count(),
         "frontier_len": p_receipt.frontier_len(),

@@ -9,11 +9,12 @@
 //! 2. Any 1-byte wire tamper (in Bao chunk data OR forged re-encoded Bao stream) fails closed
 //!    BEFORE returning bytes or advancing Peer B's `AtomicWorldRootRef`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use iroh::endpoint::presets;
 use iroh::Endpoint;
@@ -27,10 +28,383 @@ use noble_iroh_store::local_disk::{AtomicWorldRootRef, ShardedDiskBlobStore};
 use noble_iroh_store::storage_port::SlotStoragePort;
 use noble_store_core::merkle_world::{
     commit_world_root, encode_nmd1_node, insert_pareto_candidate, load_world_root,
-    resolve_pareto_optimal, ParetoCandidate, ParetoCandidateInput, WorldNodeKind,
+    resolve_pareto_optimal, AdmittedParetoCandidate, ParetoCandidateMetrics, WorldNodeKind,
     WorldRootCommitInput, E_MERKLE_WORLD_BLOB_NOT_FOUND, E_MERKLE_WORLD_INVALID_GENERATION,
-    E_MERKLE_WORLD_MVCC_DIVERGED, E_MERKLE_WORLD_MVCC_DOWNGRADE, NPKG_V3_MAGIC,
+    E_MERKLE_WORLD_MVCC_DIVERGED, E_MERKLE_WORLD_MVCC_DOWNGRADE,
 };
+use noble_verify_core::lean_kernel_nostd::{
+    checkpoint_base_env, derive_delta_meaning_closure_blake3, BaseCheckpointRoots,
+    BaseEnvCheckpoint, DeltaCodeBinding, KernelCheckLimits,
+};
+use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
+use noble_verify_core::npkg_v3_core::{
+    verify_npkg_v3_and_admit, verify_npkg_v3_structural_bytes, NpkgV3AdmissionPolicy, NpkgV3Auth,
+};
+use noble_verify_core::option_b_dag::{ByteListLayout, OptionBNoStdExprAst};
+use noble_verify_ext::{
+    build_npkg_v3_bytes, encode_delta_from_text_export, NpkgV3BuildInputs, NpkgV3BuildSymbol,
+};
+
+const WORLD_SYNC_LEAN_BASE_SRC: &str = r#"
+def paretoSem (xs : List UInt8) : Prop := xs = xs
+theorem paretoSem_ok (xs : List UInt8) : paretoSem xs := rfl
+def paretoAnchor : List UInt8 := [0x00, 0x01]
+theorem paretoAnchor_ok : paretoSem paretoAnchor := paretoSem_ok paretoAnchor
+"#;
+
+struct WorldSyncAdmitFixture {
+    base_ndjson: String,
+    checkpoint: BaseEnvCheckpoint,
+    meaning_pin: [u8; 32],
+    limits: KernelCheckLimits,
+    next_in: u32,
+    next_ie: u32,
+    list_u8_ty_ie: u32,
+    list_nil_u8_ie: u32,
+    list_cons_u8_ie: u32,
+    ofnat_u8_ie: u32,
+    uint8_inst_ofnat_ie: u32,
+    pareto_sem_ie: u32,
+    pareto_sem_ok_ie: u32,
+}
+
+fn find_lean435_bin_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("NOBLE_LEAN_BIN_DIR") {
+        let p = PathBuf::from(dir);
+        if p.join("lean").is_file() && p.join("leanexport").is_file() {
+            return p;
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for entry in std::env::split_paths(&path_var) {
+            if entry.join("lean").is_file() && entry.join("leanexport").is_file() {
+                return entry;
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(std::path::Path::new("/nix").join("store")) {
+        let mut candidates: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with("-noble-lean-release-4.35.0"))
+            })
+            .map(|p| p.join("bin"))
+            .filter(|b| b.join("lean").is_file() && b.join("leanexport").is_file())
+            .collect();
+        candidates.sort();
+        if let Some(found) = candidates.into_iter().next() {
+            return found;
+        }
+    }
+    panic!(
+        "Lean 4.35 (`lean` + `leanexport`) not found via NOBLE_LEAN_BIN_DIR, PATH, or /nix/store"
+    );
+}
+
+fn world_sync_stmt() -> OptionBNoStdExprAst {
+    OptionBNoStdExprAst::app(
+        OptionBNoStdExprAst::Const("paretoSem".to_string()),
+        OptionBNoStdExprAst::Const("NobleCode".to_string()),
+    )
+}
+
+fn encode_world_sync_nld1(fix: &WorldSyncAdmitFixture, code: &[u8]) -> Vec<u8> {
+    let mut full = fix.base_ndjson.clone();
+    let code_in = fix.next_in;
+    let ns_in = fix.next_in + 1;
+    let thm_in = fix.next_in + 2;
+    full.push_str(&format!(
+        "{{\"in\":{code_in},\"str\":{{\"pre\":0,\"str\":\"NobleCode\"}}}}\n"
+    ));
+    full.push_str(&format!(
+        "{{\"in\":{ns_in},\"str\":{{\"pre\":0,\"str\":\"NoblePareto\"}}}}\n"
+    ));
+    full.push_str(&format!(
+        "{{\"in\":{thm_in},\"str\":{{\"pre\":{ns_in},\"str\":\"code_ok\"}}}}\n"
+    ));
+    let mut next_ie = fix.next_ie;
+    let mut tail_ie = fix.list_nil_u8_ie;
+    for &b in code.iter().rev() {
+        let lit_ie = next_ie;
+        next_ie += 1;
+        full.push_str(&format!("{{\"ie\":{lit_ie},\"natVal\":\"{b}\"}}\n"));
+        let ofnat_lit = next_ie;
+        next_ie += 1;
+        full.push_str(&format!(
+            "{{\"ie\":{ofnat_lit},\"app\":{{\"fn\":{},\"arg\":{lit_ie}}}}}\n",
+            fix.ofnat_u8_ie
+        ));
+        let inst_lit = next_ie;
+        next_ie += 1;
+        full.push_str(&format!(
+            "{{\"ie\":{inst_lit},\"app\":{{\"fn\":{},\"arg\":{lit_ie}}}}}\n",
+            fix.uint8_inst_ofnat_ie
+        ));
+        let elem_ie = next_ie;
+        next_ie += 1;
+        full.push_str(&format!(
+            "{{\"ie\":{elem_ie},\"app\":{{\"fn\":{ofnat_lit},\"arg\":{inst_lit}}}}}\n"
+        ));
+        let cons_elem = next_ie;
+        next_ie += 1;
+        full.push_str(&format!(
+            "{{\"ie\":{cons_elem},\"app\":{{\"fn\":{},\"arg\":{elem_ie}}}}}\n",
+            fix.list_cons_u8_ie
+        ));
+        let cons_full = next_ie;
+        next_ie += 1;
+        full.push_str(&format!(
+            "{{\"ie\":{cons_full},\"app\":{{\"fn\":{cons_elem},\"arg\":{tail_ie}}}}}\n"
+        ));
+        tail_ie = cons_full;
+    }
+    let code_const_ie = next_ie;
+    next_ie += 1;
+    full.push_str(&format!(
+        "{{\"ie\":{code_const_ie},\"const\":{{\"name\":{code_in},\"us\":[]}}}}\n"
+    ));
+    let thm_ty_ie = next_ie;
+    next_ie += 1;
+    full.push_str(&format!(
+        "{{\"ie\":{thm_ty_ie},\"app\":{{\"fn\":{},\"arg\":{code_const_ie}}}}}\n",
+        fix.pareto_sem_ie
+    ));
+    let thm_val_ie = next_ie;
+    full.push_str(&format!(
+        "{{\"ie\":{thm_val_ie},\"app\":{{\"fn\":{},\"arg\":{code_const_ie}}}}}\n",
+        fix.pareto_sem_ok_ie
+    ));
+    full.push_str(&format!(
+        "{{\"def\":{{\"name\":{code_in},\"type\":{},\"value\":{tail_ie},\"levelParams\":[],\"safety\":\"safe\"}}}}\n",
+        fix.list_u8_ty_ie
+    ));
+    full.push_str(&format!(
+        "{{\"thm\":{{\"name\":{thm_in},\"type\":{thm_ty_ie},\"value\":{thm_val_ie},\"levelParams\":[]}}}}\n"
+    ));
+    encode_delta_from_text_export(
+        &full,
+        fix.checkpoint.base_decl_names(),
+        fix.checkpoint.closure_blake3(),
+    )
+    .expect("encode code-bound NLD1 delta")
+}
+
+fn world_sync_fixture() -> &'static WorldSyncAdmitFixture {
+    static FIX: OnceLock<WorldSyncAdmitFixture> = OnceLock::new();
+    FIX.get_or_init(|| {
+        let bin_dir = find_lean435_bin_dir();
+        let pid = std::process::id();
+        let tmp_dir = std::env::temp_dir().join(format!("noble-world-sync-lean-base-{pid}"));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create lean tmp dir");
+        let lean_path = tmp_dir.join("ParetoBase.lean");
+        let olean_path = tmp_dir.join("ParetoBase.olean");
+        fs::write(&lean_path, WORLD_SYNC_LEAN_BASE_SRC).expect("write ParetoBase.lean");
+        let path_env = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let compile = std::process::Command::new(bin_dir.join("lean"))
+            .env("PATH", &path_env)
+            .env("LEAN_PATH", &tmp_dir)
+            .arg("-R")
+            .arg(&tmp_dir)
+            .arg("-o")
+            .arg(&olean_path)
+            .arg(&lean_path)
+            .output()
+            .expect("run lean 4.35");
+        assert!(
+            compile.status.success(),
+            "lean 4.35 failed:\n{}\n{}",
+            String::from_utf8_lossy(&compile.stdout),
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let export = std::process::Command::new(bin_dir.join("leanexport"))
+            .env("PATH", &path_env)
+            .env("LEAN_PATH", &tmp_dir)
+            .arg("ParetoBase")
+            .arg("--")
+            .arg("paretoAnchor_ok")
+            .arg("paretoSem_ok")
+            .output()
+            .expect("run leanexport 4.35");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        assert!(
+            export.status.success(),
+            "leanexport 4.35 failed:\n{}",
+            String::from_utf8_lossy(&export.stderr)
+        );
+        let mut base_ndjson = String::from_utf8(export.stdout).expect("utf8 leanexport");
+        if !base_ndjson.ends_with('\n') {
+            base_ndjson.push('\n');
+        }
+
+        let mut max_in = 0u32;
+        let mut max_ie = 0u32;
+        let mut names: BTreeMap<u32, String> = BTreeMap::new();
+        let mut apps: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+        let mut consts: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut anchor_def: Option<(u32, u32)> = None;
+        let mut anchor_thm_val: Option<u32> = None;
+        for line in base_ndjson.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).expect("parse ndjson line");
+            if let Some(id) = v.get("in").and_then(serde_json::Value::as_u64) {
+                let id = id as u32;
+                max_in = max_in.max(id);
+                if let Some(s) = v.get("str") {
+                    let pre = s["pre"].as_u64().expect("pre") as u32;
+                    let seg = s["str"].as_str().expect("str");
+                    let full_name = if pre == 0 {
+                        seg.to_string()
+                    } else {
+                        format!("{}.{seg}", names.get(&pre).map_or("", String::as_str))
+                    };
+                    names.insert(id, full_name);
+                } else if let Some(n) = v.get("num") {
+                    let pre = n["pre"].as_u64().expect("pre") as u32;
+                    let num = n["i"].as_u64().expect("num");
+                    let full_name = if pre == 0 {
+                        num.to_string()
+                    } else {
+                        format!("{}.{num}", names.get(&pre).map_or("", String::as_str))
+                    };
+                    names.insert(id, full_name);
+                }
+            } else if let Some(id) = v.get("ie").and_then(serde_json::Value::as_u64) {
+                let id = id as u32;
+                max_ie = max_ie.max(id);
+                if let Some(app) = v.get("app") {
+                    apps.insert(
+                        id,
+                        (
+                            app["fn"].as_u64().expect("fn") as u32,
+                            app["arg"].as_u64().expect("arg") as u32,
+                        ),
+                    );
+                } else if let Some(c) = v.get("const") {
+                    consts.insert(id, c["name"].as_u64().expect("cname") as u32);
+                }
+            } else if let Some(def) = v.get("def") {
+                let nm_id = def["name"].as_u64().expect("def name") as u32;
+                if names.get(&nm_id).map(String::as_str) == Some("paretoAnchor") {
+                    anchor_def = Some((
+                        def["type"].as_u64().expect("ty") as u32,
+                        def["value"].as_u64().expect("val") as u32,
+                    ));
+                }
+            } else if let Some(thm) = v.get("thm") {
+                let nm_id = thm["name"].as_u64().expect("thm name") as u32;
+                if names.get(&nm_id).map(String::as_str) == Some("paretoAnchor_ok") {
+                    anchor_thm_val = Some(thm["value"].as_u64().expect("tval") as u32);
+                }
+            }
+        }
+        let (list_u8_ty_ie, anchor_val_ie) = anchor_def.expect("paretoAnchor def in base");
+        let (cons0_fn, tail1_ie) = apps[&anchor_val_ie];
+        let (list_cons_u8_ie, elem0_ie) = apps[&cons0_fn];
+        let (_, list_nil_u8_ie) = apps[&tail1_ie];
+        let (ofnat_lit0_ie, inst_lit0_ie) = apps[&elem0_ie];
+        let (ofnat_u8_ie, _) = apps[&ofnat_lit0_ie];
+        let (uint8_inst_ofnat_ie, _) = apps[&inst_lit0_ie];
+        let (pareto_sem_ok_ie, _) = apps[&anchor_thm_val.expect("paretoAnchor_ok")];
+        let pareto_sem_ie = *consts
+            .iter()
+            .find(|(_, &nm)| names.get(&nm).map(String::as_str) == Some("paretoSem"))
+            .expect("paretoSem const ie")
+            .0;
+
+        let limits = KernelCheckLimits {
+            max_steps: 20_000_000,
+            max_depth: 512,
+            max_expr_nodes: 1_000_000,
+            max_decls: 100_000,
+        };
+        let checkpoint = checkpoint_base_env(
+            base_ndjson.as_bytes(),
+            BaseCheckpointRoots::AllDeclsInDag,
+            64 * 1024 * 1024,
+            &limits,
+        )
+        .expect("checkpoint base env");
+        let mut fix = WorldSyncAdmitFixture {
+            base_ndjson,
+            checkpoint,
+            meaning_pin: [0u8; 32],
+            limits,
+            next_in: max_in + 1,
+            next_ie: max_ie + 1,
+            list_u8_ty_ie,
+            list_nil_u8_ie,
+            list_cons_u8_ie,
+            ofnat_u8_ie,
+            uint8_inst_ofnat_ie,
+            pareto_sem_ie,
+            pareto_sem_ok_ie,
+        };
+        let spec_nld1 = encode_world_sync_nld1(&fix, &[]);
+        fix.meaning_pin = derive_delta_meaning_closure_blake3(
+            &fix.checkpoint,
+            &spec_nld1,
+            &world_sync_stmt(),
+            "NobleCode",
+            ByteListLayout::FlatU8,
+            limits,
+        )
+        .expect("derive meaning pin");
+        fix
+    })
+}
+
+fn host_isa_profile() -> (NpkgCoreIsaProfile, u16) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        (NpkgCoreIsaProfile::Aarch64Neon, 183u16)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        (NpkgCoreIsaProfile::X86_64Baseline, 62u16)
+    }
+}
+
+fn mock_elf64_for_code(e_machine: u16, code: &[u8]) -> Vec<u8> {
+    let text_off = 4096usize;
+    let mut buf = vec![0u8; text_off + code.len()];
+    buf[0..4].copy_from_slice(b"\x7fELF");
+    buf[4] = 2;
+    buf[5] = 1;
+    buf[6] = 1;
+    buf[16..18].copy_from_slice(&3u16.to_le_bytes());
+    buf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[24..32].copy_from_slice(&(text_off as u64).to_le_bytes());
+    buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    buf[56..58].copy_from_slice(&2u16.to_le_bytes());
+    let p0 = 64usize;
+    buf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
+    buf[p0 + 4..p0 + 8].copy_from_slice(&4u32.to_le_bytes());
+    buf[p0 + 32..p0 + 40].copy_from_slice(&176u64.to_le_bytes());
+    buf[p0 + 40..p0 + 48].copy_from_slice(&176u64.to_le_bytes());
+    buf[p0 + 48..p0 + 56].copy_from_slice(&4096u64.to_le_bytes());
+    let p1 = p0 + 56;
+    let clen = code.len() as u64;
+    buf[p1..p1 + 4].copy_from_slice(&1u32.to_le_bytes());
+    buf[p1 + 4..p1 + 8].copy_from_slice(&5u32.to_le_bytes());
+    buf[p1 + 8..p1 + 16].copy_from_slice(&(text_off as u64).to_le_bytes());
+    buf[p1 + 16..p1 + 24].copy_from_slice(&(text_off as u64).to_le_bytes());
+    buf[p1 + 24..p1 + 32].copy_from_slice(&(text_off as u64).to_le_bytes());
+    buf[p1 + 32..p1 + 40].copy_from_slice(&clen.to_le_bytes());
+    buf[p1 + 40..p1 + 48].copy_from_slice(&clen.to_le_bytes());
+    buf[p1 + 48..p1 + 56].copy_from_slice(&4096u64.to_le_bytes());
+    buf[text_off..text_off + code.len()].copy_from_slice(code);
+    buf
+}
 
 static WORLD_SYNC_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -50,47 +424,102 @@ fn spec_digest_for(idx: u64) -> Blake3Hex32 {
 }
 
 fn npkg_bytes_for(idx: u64) -> Vec<u8> {
-    let mut bytes = Vec::from(NPKG_V3_MAGIC);
-    bytes.extend_from_slice(format!("npkg-{idx:04}").as_bytes());
-    bytes
-}
-
-fn proof_bytes_for(idx: u64) -> Vec<u8> {
-    format!("proof-{idx:04}").into_bytes()
-}
-
-fn make_pareto_candidate(idx: u64) -> ParetoCandidate {
-    let npkg = npkg_bytes_for(idx);
-    let proof = proof_bytes_for(idx);
-    ParetoCandidate::validated(ParetoCandidateInput {
-        spec_id: spec_digest_for(idx),
-        isa_tag: "x86_64_avx2".to_string(),
-        npkg_blob_blake3: Blake3Hex32::of_bytes(&npkg),
-        proof_blob_blake3: Blake3Hex32::of_bytes(&proof),
-        step_bound: 1000 + idx,
-        stack_bytes: 256,
-        code_bytes: 512,
-        ct_level: 2,
-        dep_cut_mask: 0,
+    let fix = world_sync_fixture();
+    let (isa_profile, e_machine) = host_isa_profile();
+    let spec_id = spec_digest_for(idx);
+    let code = (idx as u32).to_le_bytes();
+    let nld1 = encode_world_sync_nld1(fix, &code);
+    let elf_payload = mock_elf64_for_code(e_machine, &code);
+    let sym = NpkgV3BuildSymbol {
+        name: "world_sync_kernel",
+        exec_offset: 0,
+        size_bytes: code.len() as u32,
+        stack_bound_bytes: 0,
+        isa_profile,
+        spec_id: *spec_id.as_bytes(),
+        target_root: "NoblePareto.code_ok",
+        nld1_bytes: &nld1,
+    };
+    build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: *spec_id.as_bytes(),
+        contract_id: *blake3::hash(format!("world-sync-contract-{idx:04}").as_bytes()).as_bytes(),
+        abi_id: *blake3::hash(format!("world-sync-abi-{idx:04}").as_bytes()).as_bytes(),
+        metadata_bytes: format!("world-sync-{idx:04}").as_bytes(),
+        exec_text_bytes: &code,
+        payload_bytes: &elf_payload,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &[sym],
     })
-    .expect("valid ParetoCandidate")
+    .expect("build real .npkg v3 container")
+}
+
+fn make_pareto_candidate(idx: u64) -> (Vec<u8>, AdmittedParetoCandidate) {
+    let fix = world_sync_fixture();
+    let (isa_profile, _) = host_isa_profile();
+    let npkg = npkg_bytes_for(idx);
+    let view = verify_npkg_v3_structural_bytes(&npkg).expect("structural parse");
+    let auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+        expected_spec_id: Some(*view.spec_id()),
+        expected_exec_text_blake3: Some(*view.exec_text_blake3()),
+        expected_artifact_blake3: Some(*view.artifact_blake3()),
+    };
+    let key = (
+        isa_profile.as_str().to_string(),
+        "world_sync_kernel".to_string(),
+    );
+    let mut expected_statements = BTreeMap::new();
+    expected_statements.insert(key.clone(), world_sync_stmt());
+    let mut symbol_bindings = BTreeMap::new();
+    symbol_bindings.insert(
+        key,
+        DeltaCodeBinding {
+            code_def: "NobleCode".to_string(),
+            code_layout: ByteListLayout::FlatU8,
+            meaning_closure_blake3: fix.meaning_pin,
+        },
+    );
+    let policy = NpkgV3AdmissionPolicy {
+        base_checkpoint: &fix.checkpoint,
+        expected_symbol_spec_ids: None,
+        expected_statements: &expected_statements,
+        symbol_bindings: &symbol_bindings,
+        limits: fix.limits,
+    };
+    let admitted = verify_npkg_v3_and_admit(&npkg, &auth, &policy).expect("admit npkg v3");
+    let cand = AdmittedParetoCandidate::from_npkg_v3_admitted(
+        &admitted,
+        &npkg,
+        ParetoCandidateMetrics {
+            isa_tag: "x86_64_avx2".to_string(),
+            step_bound: 1000 + idx,
+            stack_bytes: 256,
+            code_bytes: 512,
+            ct_level: 2,
+            dep_cut_mask: 0,
+        },
+    )
+    .expect("valid AdmittedParetoCandidate");
+    (npkg, cand)
 }
 
 fn store_and_make_pareto_candidate<S: SlotStoragePort>(
     storage: &mut S,
     idx: u64,
-) -> ParetoCandidate {
-    let npkg = npkg_bytes_for(idx);
+) -> AdmittedParetoCandidate {
+    let (npkg, cand) = make_pareto_candidate(idx);
+    let view = verify_npkg_v3_structural_bytes(&npkg).expect("parse npkg v3");
     let npkg_digest = Blake3Hex32::of_bytes(&npkg);
     storage
         .put_blob_verified(&npkg_digest, &npkg)
         .expect("store npkg v3");
-    let proof = proof_bytes_for(idx);
-    let proof_digest = Blake3Hex32::of_bytes(&proof);
+    let proof_digest = Blake3Hex32::from_bytes(*view.proof_table_blake3());
     storage
-        .put_blob_verified(&proof_digest, &proof)
-        .expect("store proof");
-    make_pareto_candidate(idx)
+        .put_blob_verified(&proof_digest, view.proof_table_slice())
+        .expect("store embedded proof_table");
+    cand
 }
 
 #[derive(Clone, Copy)]
@@ -306,7 +735,7 @@ async fn live_quic_bao_merkle_subtree_sync_skips_unchanged_subtrees() {
         )
         .expect("resolve Pareto candidate on Peer B")
         .expect("expected Pareto candidate to be present on Peer B");
-        let expected = make_pareto_candidate(idx);
+        let (_, expected) = make_pareto_candidate(idx);
         assert_eq!(resolved.step_bound(), expected.step_bound());
         assert_eq!(resolved.npkg_blob_blake3(), expected.npkg_blob_blake3());
         assert!(

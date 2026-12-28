@@ -60,16 +60,18 @@ pub use proof_commit_store::{
 pub use merkle_world::{
     check_dep_cut_unaffected, commit_world_root, decode_nmd1_any, decode_nmd1_node,
     diff_hamt_roots, encode_nmd1_node, equiv_edge_key, hamt_collect_reachable, hamt_get,
-    hamt_insert, hamt_remove, index_flat_dag_subgraphs, insert_pareto_candidate, load_world_root,
-    lookup_equiv_edge, lookup_subgraph_proof, pareto_dominates, pareto_frontier_key,
-    reconcile_world_from_peer, record_equiv_edge, resolve_pareto_optimal, world_collect_reachable,
-    world_node_identity, EquivEdgeReceipt, EquivEdgeRecord, MerkleDiffPlan, MerkleHamtIndex,
-    ParetoCandidate, ParetoCandidateInput, ParetoCandidateReceipt, ParetoFrontierTable,
+    hamt_insert, hamt_remove, index_flat_dag_subgraphs, insert_pareto_candidate,
+    insert_pareto_candidate_unadmitted, load_world_root, lookup_equiv_edge, lookup_subgraph_proof,
+    pareto_dominates, pareto_frontier_key, reconcile_world_from_peer, record_equiv_edge,
+    resolve_pareto_optimal, world_collect_reachable, world_node_identity, AdmittedParetoCandidate,
+    EquivEdgeReceipt, EquivEdgeRecord, MerkleDiffPlan, MerkleHamtIndex, ParetoAdmissionTier,
+    ParetoCandidate, ParetoCandidateMetrics, ParetoCandidateReceipt, ParetoFrontierTable,
     ReconcileReceipt, SubgraphIndexReceipt, WorldNodeKind, WorldRootCommitInput, WorldRootSnapshot,
-    E_MERKLE_WORLD_CORRUPT_PARETO, E_MERKLE_WORLD_EQUIV_CONFLICT, E_MERKLE_WORLD_INVALID_NPKG,
-    E_MERKLE_WORLD_INVALID_PATH, E_MERKLE_WORLD_LIMIT_EXCEEDED, E_MERKLE_WORLD_MVCC_DIVERGED,
-    E_MERKLE_WORLD_MVCC_DOWNGRADE, MAX_HAMT_DEPTH, MAX_MVCC_ANCESTRY_STEPS, MAX_PARETO_CT_LEVEL,
-    NMD1_MAGIC, NPKG_V3_MAGIC,
+    E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH, E_MERKLE_WORLD_CORRUPT_PARETO,
+    E_MERKLE_WORLD_EQUIV_CONFLICT, E_MERKLE_WORLD_INVALID_NPKG, E_MERKLE_WORLD_INVALID_PATH,
+    E_MERKLE_WORLD_LIMIT_EXCEEDED, E_MERKLE_WORLD_MVCC_DIVERGED, E_MERKLE_WORLD_MVCC_DOWNGRADE,
+    E_MERKLE_WORLD_UNADMITTED_CANDIDATE, MAX_HAMT_DEPTH, MAX_MVCC_ANCESTRY_STEPS,
+    MAX_PARETO_CT_LEVEL, NMD1_MAGIC, NPKG_V3_MAGIC,
 };
 
 #[cfg(feature = "std")]
