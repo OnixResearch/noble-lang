@@ -957,19 +957,8 @@ fn flatten_store_world_stmt(
             dst,
             base,
             idx,
-        } => {
-            out.push(FastStmt::Load {
-                width: *width,
-                be: false,
-                volatile: *rc == MemRegionClass::MmioVolatile,
-                dst: *dst,
-                base: *base,
-                idx: Some((*idx, 1)),
-                disp: 0,
-            });
-            Ok(())
         }
-        StoreWorldStmt::LoadBE {
+        | StoreWorldStmt::LoadBE {
             rc,
             width,
             dst,
@@ -978,7 +967,7 @@ fn flatten_store_world_stmt(
         } => {
             out.push(FastStmt::Load {
                 width: *width,
-                be: true,
+                be: matches!(stmt, StoreWorldStmt::LoadBE { .. }),
                 volatile: *rc == MemRegionClass::MmioVolatile,
                 dst: *dst,
                 base: *base,
@@ -993,19 +982,8 @@ fn flatten_store_world_stmt(
             base,
             idx,
             val,
-        } => {
-            out.push(FastStmt::Store {
-                width: *width,
-                be: false,
-                volatile: *rc == MemRegionClass::MmioVolatile,
-                base: *base,
-                idx: Some((*idx, 1)),
-                disp: 0,
-                val: *val,
-            });
-            Ok(())
         }
-        StoreWorldStmt::StoreBE {
+        | StoreWorldStmt::StoreBE {
             rc,
             width,
             base,
@@ -1014,7 +992,7 @@ fn flatten_store_world_stmt(
         } => {
             out.push(FastStmt::Store {
                 width: *width,
-                be: true,
+                be: matches!(stmt, StoreWorldStmt::StoreBE { .. }),
                 volatile: *rc == MemRegionClass::MmioVolatile,
                 base: *base,
                 idx: Some((*idx, 1)),
@@ -1103,11 +1081,7 @@ fn unroll_constant_loops(
                 out.push(FastStmt::SetConst { dst, imm });
             }
             FastStmt::Copy { dst, src } => {
-                if let Some(&v) = consts.get(&src) {
-                    consts.insert(dst, v);
-                } else {
-                    consts.remove(&dst);
-                }
+                propagate_map_val(consts, dst, src);
                 out.push(FastStmt::Copy { dst, src });
             }
             FastStmt::ForLoop {
@@ -1642,21 +1616,7 @@ fn propagate_and_fold(stmts: Vec<FastStmt>, env: &mut PropEnv, ctx: &mut OptCtx)
                 disp,
             } => {
                 let nb = env.resolve_copy(base);
-                let mut ndisp = disp;
-                let mut nidx = idx.map(|(i, sc)| (env.resolve_copy(i), sc));
-                if let Some((i_slot, scale)) = nidx {
-                    if let Some(&iv) = env.consts.get(&i_slot) {
-                        let scaled = iv.wrapping_mul(u64::from(scale));
-                        if let Some(add_d) = fits_i32(scaled) {
-                            if let Some(sum) = ndisp.checked_add(add_d) {
-                                ndisp = sum;
-                                nidx = None;
-                                ctx.stats.addr_modes_folded =
-                                    ctx.stats.addr_modes_folded.saturating_add(1);
-                            }
-                        }
-                    }
-                }
+                let (nidx, ndisp) = fold_const_index_disp(idx, disp, env, ctx);
                 env.invalidate(dst);
                 out.push(FastStmt::Load {
                     width,
@@ -1679,21 +1639,7 @@ fn propagate_and_fold(stmts: Vec<FastStmt>, env: &mut PropEnv, ctx: &mut OptCtx)
             } => {
                 let nb = env.resolve_copy(base);
                 let nv = env.resolve_copy(val);
-                let mut ndisp = disp;
-                let mut nidx = idx.map(|(i, sc)| (env.resolve_copy(i), sc));
-                if let Some((i_slot, scale)) = nidx {
-                    if let Some(&iv) = env.consts.get(&i_slot) {
-                        let scaled = iv.wrapping_mul(u64::from(scale));
-                        if let Some(add_d) = fits_i32(scaled) {
-                            if let Some(sum) = ndisp.checked_add(add_d) {
-                                ndisp = sum;
-                                nidx = None;
-                                ctx.stats.addr_modes_folded =
-                                    ctx.stats.addr_modes_folded.saturating_add(1);
-                            }
-                        }
-                    }
-                }
+                let (nidx, ndisp) = fold_const_index_disp(idx, disp, env, ctx);
                 out.push(FastStmt::Store {
                     width,
                     be,
@@ -2044,6 +1990,32 @@ fn recognize_idioms(
     let get_ver = |slot: usize, ver: &BTreeMap<usize, usize>| -> usize {
         ver.get(&slot).copied().unwrap_or(0)
     };
+    let fold_addr_mode = |idx: &mut Option<(usize, u8)>,
+                          disp: &mut i32,
+                          defs: &BTreeMap<usize, DefInfo>,
+                          op_ver: &BTreeMap<usize, (usize, usize)>,
+                          def_ver: &BTreeMap<usize, usize>,
+                          ctx: &mut OptCtx| {
+        let Some((i_slot, 1)) = *idx else {
+            return;
+        };
+        if let Some(DefInfo::ShlImm { src, k }) = defs.get(&i_slot).cloned() {
+            if matches!(k, 1 | 2 | 3)
+                && op_ver.get(&i_slot).map(|&(lv, _)| lv) == Some(get_ver(src, def_ver))
+            {
+                *idx = Some((src, 1u8 << k));
+                ctx.stats.addr_modes_folded = ctx.stats.addr_modes_folded.saturating_add(1);
+            }
+        } else if let Some(DefInfo::AddImm { lhs, imm }) = defs.get(&i_slot).cloned() {
+            if op_ver.get(&i_slot).map(|&(lv, _)| lv) == Some(get_ver(lhs, def_ver)) {
+                if let Some(new_d) = disp.checked_add(imm) {
+                    *idx = Some((lhs, 1));
+                    *disp = new_d;
+                    ctx.stats.addr_modes_folded = ctx.stats.addr_modes_folded.saturating_add(1);
+                }
+            }
+        }
+    };
 
     for (stmt_idx, stmt) in stmts.into_iter().enumerate() {
         let stmt_live_after = &live_after_vec[stmt_idx];
@@ -2155,21 +2127,9 @@ fn recognize_idioms(
             }
             FastStmt::Copy { dst, src } => {
                 defs.remove(&dst);
-                if let Some(&c) = consts.get(&src) {
-                    consts.insert(dst, c);
-                } else {
-                    consts.remove(&dst);
-                }
-                if is_u32.contains(&src) {
-                    is_u32.insert(dst);
-                } else {
-                    is_u32.remove(&dst);
-                }
-                if is_bool.contains(&src) {
-                    is_bool.insert(dst);
-                } else {
-                    is_bool.remove(&dst);
-                }
+                propagate_map_val(&mut consts, dst, src);
+                copy_flag(&mut is_u32, dst, src);
+                copy_flag(&mut is_bool, dst, src);
                 bump_ver(dst, &mut def_ver);
                 work.push(FastStmt::Copy { dst, src });
             }
@@ -2183,35 +2143,15 @@ fn recognize_idioms(
                 mut disp,
             } => {
                 // Addressing-mode folding on `idx`:
-                if let Some((i_slot, 1)) = idx {
-                    if let Some(DefInfo::ShlImm { src, k }) = defs.get(&i_slot).cloned() {
-                        if matches!(k, 1 | 2 | 3)
-                            && op_ver.get(&i_slot).map(|&(lv, _)| lv)
-                                == Some(get_ver(src, &def_ver))
-                        {
-                            idx = Some((src, 1u8 << k));
-                            ctx.stats.addr_modes_folded =
-                                ctx.stats.addr_modes_folded.saturating_add(1);
-                        }
-                    } else if let Some(DefInfo::AddImm { lhs, imm }) = defs.get(&i_slot).cloned() {
-                        if op_ver.get(&i_slot).map(|&(lv, _)| lv) == Some(get_ver(lhs, &def_ver)) {
-                            if let Some(new_d) = disp.checked_add(imm) {
-                                idx = Some((lhs, 1));
-                                disp = new_d;
-                                ctx.stats.addr_modes_folded =
-                                    ctx.stats.addr_modes_folded.saturating_add(1);
-                            }
-                        }
-                    }
-                }
+                fold_addr_mode(&mut idx, &mut disp, &defs, &op_ver, &def_ver, ctx);
                 defs.remove(&dst);
                 consts.remove(&dst);
                 is_bool.remove(&dst);
-                if matches!(width, LoadWidth::U8 | LoadWidth::U16 | LoadWidth::U32) {
-                    is_u32.insert(dst);
-                } else {
-                    is_u32.remove(&dst);
-                }
+                set_flag(
+                    &mut is_u32,
+                    dst,
+                    matches!(width, LoadWidth::U8 | LoadWidth::U16 | LoadWidth::U32),
+                );
                 bump_ver(dst, &mut def_ver);
                 work.push(FastStmt::Load {
                     width,
@@ -2232,27 +2172,7 @@ fn recognize_idioms(
                 mut disp,
                 val,
             } => {
-                if let Some((i_slot, 1)) = idx {
-                    if let Some(DefInfo::ShlImm { src, k }) = defs.get(&i_slot).cloned() {
-                        if matches!(k, 1 | 2 | 3)
-                            && op_ver.get(&i_slot).map(|&(lv, _)| lv)
-                                == Some(get_ver(src, &def_ver))
-                        {
-                            idx = Some((src, 1u8 << k));
-                            ctx.stats.addr_modes_folded =
-                                ctx.stats.addr_modes_folded.saturating_add(1);
-                        }
-                    } else if let Some(DefInfo::AddImm { lhs, imm }) = defs.get(&i_slot).cloned() {
-                        if op_ver.get(&i_slot).map(|&(lv, _)| lv) == Some(get_ver(lhs, &def_ver)) {
-                            if let Some(new_d) = disp.checked_add(imm) {
-                                idx = Some((lhs, 1));
-                                disp = new_d;
-                                ctx.stats.addr_modes_folded =
-                                    ctx.stats.addr_modes_folded.saturating_add(1);
-                            }
-                        }
-                    }
-                }
+                fold_addr_mode(&mut idx, &mut disp, &defs, &op_ver, &def_ver, ctx);
                 work.push(FastStmt::Store {
                     width,
                     be,
@@ -2650,11 +2570,7 @@ fn recognize_idioms(
                         );
                         op_ver.insert(dst, (lv, rv));
                         consts.remove(&dst);
-                        if is_u32.contains(&x_slot) {
-                            is_u32.insert(dst);
-                        } else {
-                            is_u32.remove(&dst);
-                        }
+                        copy_flag(&mut is_u32, dst, x_slot);
                         bump_ver(dst, &mut def_ver);
                         work.push(FastStmt::AndNot {
                             dst,
@@ -2745,11 +2661,7 @@ fn recognize_idioms(
                         defs.insert(dst, DefInfo::AndNot { not_lhs: a, rhs: b });
                         op_ver.insert(dst, (lv, rv));
                         consts.remove(&dst);
-                        if is_u32.contains(&b) {
-                            is_u32.insert(dst);
-                        } else {
-                            is_u32.remove(&dst);
-                        }
+                        copy_flag(&mut is_u32, dst, b);
                         bump_ver(dst, &mut def_ver);
                         work.push(FastStmt::AndNot {
                             dst,
@@ -2959,44 +2871,20 @@ fn recognize_idioms(
                     ScalarBinOp::Band => {
                         defs.insert(dst, DefInfo::BandReg { lhs, rhs });
                         op_ver.insert(dst, (lv, rv));
-                        if is_u32.contains(&lhs) || is_u32.contains(&rhs) {
-                            is_u32.insert(dst);
-                        } else {
-                            is_u32.remove(&dst);
-                        }
-                        if is_bool.contains(&lhs) || is_bool.contains(&rhs) {
-                            is_bool.insert(dst);
-                        } else {
-                            is_bool.remove(&dst);
-                        }
+                        combine_flag(&mut is_u32, dst, lhs, rhs, true);
+                        combine_flag(&mut is_bool, dst, lhs, rhs, true);
                     }
                     ScalarBinOp::Bor => {
                         defs.insert(dst, DefInfo::BorReg { lhs, rhs });
                         op_ver.insert(dst, (lv, rv));
-                        if is_u32.contains(&lhs) && is_u32.contains(&rhs) {
-                            is_u32.insert(dst);
-                        } else {
-                            is_u32.remove(&dst);
-                        }
-                        if is_bool.contains(&lhs) && is_bool.contains(&rhs) {
-                            is_bool.insert(dst);
-                        } else {
-                            is_bool.remove(&dst);
-                        }
+                        combine_flag(&mut is_u32, dst, lhs, rhs, false);
+                        combine_flag(&mut is_bool, dst, lhs, rhs, false);
                     }
                     ScalarBinOp::Bxor => {
                         defs.insert(dst, DefInfo::BxorReg { lhs, rhs });
                         op_ver.insert(dst, (lv, rv));
-                        if is_u32.contains(&lhs) && is_u32.contains(&rhs) {
-                            is_u32.insert(dst);
-                        } else {
-                            is_u32.remove(&dst);
-                        }
-                        if is_bool.contains(&lhs) && is_bool.contains(&rhs) {
-                            is_bool.insert(dst);
-                        } else {
-                            is_bool.remove(&dst);
-                        }
+                        combine_flag(&mut is_u32, dst, lhs, rhs, false);
+                        combine_flag(&mut is_bool, dst, lhs, rhs, false);
                     }
                     ScalarBinOp::Eq
                     | ScalarBinOp::Ne
@@ -4470,14 +4358,7 @@ fn recognize_swar_scan(
         }
         match &pre[idx] {
             FastStmt::BreakIf { cond } => {
-                let mut cu = Vec::new();
-                cond.uses(&mut cu);
-                if cu.iter().any(|u| {
-                    pre_mods.contains(u)
-                        || *u == p_slot
-                        || *u == iter_slot
-                        || Some(*u) == countdown_slot
-                }) {
+                if !cond_is_loop_invariant(cond, &pre_mods, p_slot, iter_slot, countdown_slot) {
                     return None;
                 }
                 pre_breaks.push(*cond);
@@ -4683,22 +4564,15 @@ fn match_byte_cond(
             lhs,
             rhs,
         } => {
-            if let Some(&(base, disp)) = u8_loads.get(&lhs) {
-                if !body_mods.contains(&rhs) {
-                    let target = match loop_facts.const_vals.get(&rhs).copied() {
-                        Some(v) if v <= 255 => AutoVecTarget::ConstByte(v as u8),
-                        _ => AutoVecTarget::SlotByte(rhs),
-                    };
-                    return Some((vec![AutoVecScanStream { base, disp, target }], None));
-                }
-            }
-            if let Some(&(base, disp)) = u8_loads.get(&rhs) {
-                if !body_mods.contains(&lhs) {
-                    let target = match loop_facts.const_vals.get(&lhs).copied() {
-                        Some(v) if v <= 255 => AutoVecTarget::ConstByte(v as u8),
-                        _ => AutoVecTarget::SlotByte(lhs),
-                    };
-                    return Some((vec![AutoVecScanStream { base, disp, target }], None));
+            for (load_slot, other_slot) in [(lhs, rhs), (rhs, lhs)] {
+                if let Some(&(base, disp)) = u8_loads.get(&load_slot) {
+                    if !body_mods.contains(&other_slot) {
+                        let target = match loop_facts.const_vals.get(&other_slot).copied() {
+                            Some(v) if v <= 255 => AutoVecTarget::ConstByte(v as u8),
+                            _ => AutoVecTarget::SlotByte(other_slot),
+                        };
+                        return Some((vec![AutoVecScanStream { base, disp, target }], None));
+                    }
                 }
             }
             None
@@ -4868,14 +4742,13 @@ fn recognize_byte_scan(
                         matched_streams = Some(st);
                         matched_pred_slot = pslot;
                     } else {
-                        let mut cu = Vec::new();
-                        cond.uses(&mut cu);
-                        if cu.iter().any(|u| {
-                            nomatch_defs.contains(u)
-                                || *u == cursor_slot
-                                || *u == iter_slot
-                                || Some(*u) == countdown_slot
-                        }) {
+                        if !cond_is_loop_invariant(
+                            cond,
+                            &nomatch_defs,
+                            cursor_slot,
+                            iter_slot,
+                            countdown_slot,
+                        ) {
                             return None;
                         }
                         pre_breaks.push(*cond);
@@ -4897,14 +4770,13 @@ fn recognize_byte_scan(
                             .is_some_and(|(st2, _)| Some(&st2) == matched_streams.as_ref()),
                     };
                     if !is_same_match_pred {
-                        let mut cu = Vec::new();
-                        cond.uses(&mut cu);
-                        if cu.iter().any(|u| {
-                            nomatch_defs.contains(u)
-                                || *u == cursor_slot
-                                || *u == iter_slot
-                                || Some(*u) == countdown_slot
-                        }) {
+                        if !cond_is_loop_invariant(
+                            cond,
+                            &nomatch_defs,
+                            cursor_slot,
+                            iter_slot,
+                            countdown_slot,
+                        ) {
                             return None;
                         }
                         pre_breaks.push(*cond);
@@ -5523,28 +5395,22 @@ impl InterferenceBuilder {
                 FastStmt::BinOp { op, dst, lhs, rhs } => {
                     self.add_def_interference(*dst, la, None);
                     // Prefer reusing dying operand in 2-operand x86 ALU ops!
-                    if !la.contains(lhs) {
-                        self.add_affinity(*dst, *lhs, w.saturating_mul(3));
-                    }
-                    if is_commutative(*op) && !la.contains(rhs) {
-                        self.add_affinity(*dst, *rhs, w.saturating_mul(3));
+                    self.add_dying_affinity(*dst, *lhs, la, w);
+                    if is_commutative(*op) {
+                        self.add_dying_affinity(*dst, *rhs, la, w);
                     }
                 }
                 FastStmt::BinOpImm { dst, lhs, .. }
                 | FastStmt::BitNot { dst, src: lhs }
                 | FastStmt::Alu32Mem { dst, lhs, .. } => {
                     self.add_def_interference(*dst, la, None);
-                    if !la.contains(lhs) {
-                        self.add_affinity(*dst, *lhs, w.saturating_mul(3));
-                    }
+                    self.add_dying_affinity(*dst, *lhs, la, w);
                 }
                 FastStmt::Alu32 { op, dst, lhs, rhs } => {
                     self.add_def_interference(*dst, la, None);
-                    if !la.contains(lhs) {
-                        self.add_affinity(*dst, *lhs, w.saturating_mul(3));
-                    }
-                    if !matches!(op, Alu32Op::Sub) && !la.contains(rhs) {
-                        self.add_affinity(*dst, *rhs, w.saturating_mul(3));
+                    self.add_dying_affinity(*dst, *lhs, la, w);
+                    if !matches!(op, Alu32Op::Sub) {
+                        self.add_dying_affinity(*dst, *rhs, la, w);
                     }
                 }
                 FastStmt::AddCarry {
@@ -5563,12 +5429,8 @@ impl InterferenceBuilder {
                     self.add_edge(*dst_sum, *dst_carry);
                     self.add_def_interference(*dst_sum, la, None);
                     self.add_def_interference(*dst_carry, la, None);
-                    if !la.contains(lhs) {
-                        self.add_affinity(*dst_sum, *lhs, w.saturating_mul(3));
-                    }
-                    if !la.contains(rhs) {
-                        self.add_affinity(*dst_sum, *rhs, w.saturating_mul(3));
-                    }
+                    self.add_dying_affinity(*dst_sum, *lhs, la, w);
+                    self.add_dying_affinity(*dst_sum, *rhs, la, w);
                 }
                 FastStmt::IfNz {
                     then_body,
@@ -5628,6 +5490,106 @@ impl InterferenceBuilder {
             }
         }
     }
+
+    fn add_dying_affinity(&mut self, dst: usize, operand: usize, la: &BTreeSet<usize>, w: u64) {
+        if !la.contains(&operand) {
+            self.add_affinity(dst, operand, w.saturating_mul(3));
+        }
+    }
+}
+
+fn propagate_map_val<V: Copy>(map: &mut BTreeMap<usize, V>, dst: usize, src: usize) {
+    match map.get(&src).copied() {
+        Some(v) => {
+            map.insert(dst, v);
+        }
+        None => {
+            map.remove(&dst);
+        }
+    }
+}
+
+fn set_flag(set: &mut BTreeSet<usize>, slot: usize, present: bool) {
+    if present {
+        set.insert(slot);
+    } else {
+        set.remove(&slot);
+    }
+}
+
+fn copy_flag(set: &mut BTreeSet<usize>, dst: usize, src: usize) {
+    set_flag(set, dst, set.contains(&src));
+}
+
+fn combine_flag(set: &mut BTreeSet<usize>, dst: usize, lhs: usize, rhs: usize, is_or: bool) {
+    let present = if is_or {
+        set.contains(&lhs) || set.contains(&rhs)
+    } else {
+        set.contains(&lhs) && set.contains(&rhs)
+    };
+    set_flag(set, dst, present);
+}
+
+fn fold_const_index_disp(
+    idx: Option<(usize, u8)>,
+    disp: i32,
+    env: &PropEnv,
+    ctx: &mut OptCtx,
+) -> (Option<(usize, u8)>, i32) {
+    let mut ndisp = disp;
+    let mut nidx = idx.map(|(i, sc)| (env.resolve_copy(i), sc));
+    if let Some((i_slot, scale)) = nidx {
+        if let Some(&iv) = env.consts.get(&i_slot) {
+            let scaled = iv.wrapping_mul(u64::from(scale));
+            if let Some(add_d) = fits_i32(scaled) {
+                if let Some(sum) = ndisp.checked_add(add_d) {
+                    ndisp = sum;
+                    nidx = None;
+                    ctx.stats.addr_modes_folded = ctx.stats.addr_modes_folded.saturating_add(1);
+                }
+            }
+        }
+    }
+    (nidx, ndisp)
+}
+
+fn cond_is_loop_invariant(
+    cond: &CondExpr,
+    forbidden: &BTreeSet<usize>,
+    cursor_slot: usize,
+    iter_slot: usize,
+    countdown_slot: Option<usize>,
+) -> bool {
+    let mut cu = Vec::new();
+    cond.uses(&mut cu);
+    !cu.iter().any(|u| {
+        forbidden.contains(u) || *u == cursor_slot || *u == iter_slot || Some(*u) == countdown_slot
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Avx2RrrOp {
+    Pcmpeqb,
+    Pand,
+    Por,
+    Pxor,
+    Psadbw,
+    Paddq,
+    Paddd,
+}
+
+impl Avx2RrrOp {
+    const fn opcode(self) -> u8 {
+        match self {
+            Self::Pcmpeqb => 0x74,
+            Self::Pand => 0xDB,
+            Self::Por => 0xEB,
+            Self::Pxor => 0xEF,
+            Self::Psadbw => 0xF6,
+            Self::Paddq => 0xD4,
+            Self::Paddd => 0xFE,
+        }
+    }
 }
 
 fn run_touches_stack(run: &[FastStmt], homes: &BTreeMap<usize, Home>) -> bool {
@@ -5670,8 +5632,9 @@ fn collect_belady_backup_slots(
                     else_body,
                     ..
                 } => {
-                    collect_belady_backup_slots(then_body, la, break_live, homes, out);
-                    collect_belady_backup_slots(else_body, la, break_live, homes, out);
+                    for branch in [then_body, else_body] {
+                        collect_belady_backup_slots(branch, la, break_live, homes, out);
+                    }
                 }
                 FastStmt::ForLoop {
                     count_slot,
@@ -6322,14 +6285,21 @@ impl X64Asm {
         }
     }
 
+    fn emit_rex_w_unary(&mut self, opcode: u8, modrm_hi: u8, dst: Reg, tail: Option<u8>) {
+        let mut b = vec![
+            Self::rex(true, false, false, dst.hi()),
+            opcode,
+            modrm_hi | dst.low3(),
+        ];
+        if let Some(imm) = tail {
+            b.push(imm);
+        }
+        self.emit(b);
+    }
+
     fn adc_r64_imm0(&mut self, dst: Reg) {
         // `adc dst64, 0` (`REX.W 83 /2 00`) — 4 bytes, 1 cycle latency, zero partial-reg merge!
-        self.emit(vec![
-            Self::rex(true, false, false, dst.hi()),
-            0x83,
-            0xD0 | dst.low3(),
-            0x00,
-        ]);
+        self.emit_rex_w_unary(0x83, 0xD0, dst, Some(0x00));
     }
 
     fn sub_r64_imm(&mut self, dst: Reg, imm: i32) {
@@ -6343,27 +6313,15 @@ impl X64Asm {
     }
 
     fn inc_r64(&mut self, dst: Reg) {
-        self.emit(vec![
-            Self::rex(true, false, false, dst.hi()),
-            0xFF,
-            0xC0 | dst.low3(),
-        ]);
+        self.emit_rex_w_unary(0xFF, 0xC0, dst, None);
     }
 
     fn dec_r64(&mut self, dst: Reg) {
-        self.emit(vec![
-            Self::rex(true, false, false, dst.hi()),
-            0xFF,
-            0xC8 | dst.low3(),
-        ]);
+        self.emit_rex_w_unary(0xFF, 0xC8, dst, None);
     }
 
     fn not_r64(&mut self, dst: Reg) {
-        self.emit(vec![
-            Self::rex(true, false, false, dst.hi()),
-            0xF7,
-            0xD0 | dst.low3(),
-        ]);
+        self.emit_rex_w_unary(0xF7, 0xD0, dst, None);
     }
 
     fn imul_r64_r64(&mut self, dst: Reg, src: Reg) {
@@ -6390,46 +6348,24 @@ impl X64Asm {
         self.emit(b);
     }
 
-    fn shl_r64_imm(&mut self, dst: Reg, k: u8) {
+    fn shift_r64_imm(&mut self, modrm_hi: u8, dst: Reg, k: u8) {
         let k = k & 63;
         if k == 0 {
             return;
         }
         if k == 1 {
-            self.emit(vec![
-                Self::rex(true, false, false, dst.hi()),
-                0xD1,
-                0xE0 | dst.low3(),
-            ]);
+            self.emit_rex_w_unary(0xD1, modrm_hi, dst, None);
         } else {
-            self.emit(vec![
-                Self::rex(true, false, false, dst.hi()),
-                0xC1,
-                0xE0 | dst.low3(),
-                k,
-            ]);
+            self.emit_rex_w_unary(0xC1, modrm_hi, dst, Some(k));
         }
     }
 
+    fn shl_r64_imm(&mut self, dst: Reg, k: u8) {
+        self.shift_r64_imm(0xE0, dst, k);
+    }
+
     fn shr_r64_imm(&mut self, dst: Reg, k: u8) {
-        let k = k & 63;
-        if k == 0 {
-            return;
-        }
-        if k == 1 {
-            self.emit(vec![
-                Self::rex(true, false, false, dst.hi()),
-                0xD1,
-                0xE8 | dst.low3(),
-            ]);
-        } else {
-            self.emit(vec![
-                Self::rex(true, false, false, dst.hi()),
-                0xC1,
-                0xE8 | dst.low3(),
-                k,
-            ]);
-        }
+        self.shift_r64_imm(0xE8, dst, k);
     }
 
     fn lea_r64(&mut self, dst: Reg, mem: MemAddr) {
@@ -6680,38 +6616,73 @@ impl X64Asm {
         ]);
     }
 
-    /// BMI2 `shlx dst64, src64, cnt64` (`VEX.LZ.66.0F38.W1 F7 /r`, reg=dst, vvvv=cnt, rm=src).
-    fn shlx_r64(&mut self, dst: Reg, src: Reg, cnt: Reg) {
-        let r_inv = u8::from(!dst.hi()) << 7;
-        let x_inv = 1u8 << 6;
-        let b_inv = u8::from(!src.hi()) << 5;
-        let byte1 = r_inv | x_inv | b_inv | 0b00010; // 0F38
-        let vvvv_inv = ((!cnt.enc()) & 0x0F) << 3;
-        let byte2 = 0x80 | vvvv_inv | 0b01; // W=1, L=0, pp=01 (66)
-        self.emit(vec![
+    fn vex_rrr(
+        &mut self,
+        map: u8,
+        w: bool,
+        l256: bool,
+        pp: u8,
+        vvvv: u8,
+        opcode: u8,
+        reg: u8,
+        rm: u8,
+        imm: Option<u8>,
+    ) {
+        let byte1 = (u8::from(reg < 8) << 7) | (1u8 << 6) | (u8::from(rm < 8) << 5) | (map & 0x1F);
+        let byte2 =
+            (u8::from(w) << 7) | (((!vvvv) & 0x0F) << 3) | (u8::from(l256) << 2) | (pp & 0b11);
+        let mut b = vec![
             0xC4,
             byte1,
             byte2,
+            opcode,
+            0xC0 | ((reg & 7) << 3) | (rm & 7),
+        ];
+        if let Some(iv) = imm {
+            b.push(iv);
+        }
+        self.emit(b);
+    }
+
+    fn vex_0f_mem(&mut self, l256: bool, pp: u8, opcode: u8, reg: u8, mem: MemAddr) {
+        let (x, b_bit) = Self::mem_xb(mem);
+        let byte1 =
+            (u8::from(reg < 8) << 7) | (u8::from(!x) << 6) | (u8::from(!b_bit) << 5) | 0b00001;
+        let byte2 = (0x0F << 3) | (u8::from(l256) << 2) | (pp & 0b11);
+        let mut buf = Vec::with_capacity(10);
+        buf.extend_from_slice(&[0xC4, byte1, byte2, opcode]);
+        Self::encode_mem_tail(&mut buf, reg & 7, mem);
+        self.emit(buf);
+    }
+
+    /// BMI2 `shlx dst64, src64, cnt64` (`VEX.LZ.66.0F38.W1 F7 /r`, reg=dst, vvvv=cnt, rm=src).
+    fn shlx_r64(&mut self, dst: Reg, src: Reg, cnt: Reg) {
+        self.vex_rrr(
+            0b00010,
+            true,
+            false,
+            0b01,
+            cnt.enc(),
             0xF7,
-            0xC0 | (dst.low3() << 3) | src.low3(),
-        ]);
+            dst.enc(),
+            src.enc(),
+            None,
+        );
     }
 
     /// BMI2 `shrx dst64, src64, cnt64` (`VEX.LZ.F2.0F38.W1 F7 /r`, reg=dst, vvvv=cnt, rm=src).
     fn shrx_r64(&mut self, dst: Reg, src: Reg, cnt: Reg) {
-        let r_inv = u8::from(!dst.hi()) << 7;
-        let x_inv = 1u8 << 6;
-        let b_inv = u8::from(!src.hi()) << 5;
-        let byte1 = r_inv | x_inv | b_inv | 0b00010; // 0F38
-        let vvvv_inv = ((!cnt.enc()) & 0x0F) << 3;
-        let byte2 = 0x80 | vvvv_inv | 0b11; // W=1, L=0, pp=11 (F2)
-        self.emit(vec![
-            0xC4,
-            byte1,
-            byte2,
+        self.vex_rrr(
+            0b00010,
+            true,
+            false,
+            0b11,
+            cnt.enc(),
             0xF7,
-            0xC0 | (dst.low3() << 3) | src.low3(),
-        ]);
+            dst.enc(),
+            src.enc(),
+            None,
+        );
     }
 
     // ------------------------------------------------------------------------
@@ -6751,188 +6722,56 @@ impl X64Asm {
 
     /// `vmovq xmm, r64` (`VEX.128.66.0F.W1 6E /r`).
     fn vmovq_xmm_r64(&mut self, xmm: u8, gpr: Reg) {
-        let r_inv = u8::from(xmm < 8) << 7;
-        let x_inv = 1u8 << 6;
-        let b_inv = u8::from(!gpr.hi()) << 5;
-        let byte1 = r_inv | x_inv | b_inv | 0b00001; // 0F
-        let byte2 = 0x80 | (0x0F << 3) | 0b01; // W=1, ~vvvv=1111, L=0, pp=66
-        self.emit(vec![
-            0xC4,
-            byte1,
-            byte2,
-            0x6E,
-            0xC0 | ((xmm & 7) << 3) | gpr.low3(),
-        ]);
+        self.vex_rrr(0b00001, true, false, 0b01, 0, 0x6E, xmm, gpr.enc(), None);
     }
 
     /// `vmovq r64, xmm` (`VEX.128.66.0F.W1 7E /r`).
     fn vmovq_r64_xmm(&mut self, gpr: Reg, xmm: u8) {
-        let r_inv = u8::from(xmm < 8) << 7;
-        let x_inv = 1u8 << 6;
-        let b_inv = u8::from(!gpr.hi()) << 5;
-        let byte1 = r_inv | x_inv | b_inv | 0b00001; // 0F
-        let byte2 = 0x80 | (0x0F << 3) | 0b01; // W=1, ~vvvv=1111, L=0, pp=66
-        self.emit(vec![
-            0xC4,
-            byte1,
-            byte2,
-            0x7E,
-            0xC0 | ((xmm & 7) << 3) | gpr.low3(),
-        ]);
+        self.vex_rrr(0b00001, true, false, 0b01, 0, 0x7E, xmm, gpr.enc(), None);
     }
 
     /// `vmovq xmm, m64` (`VEX.128.F3.0F.WIG 7E /r`).
     fn vmovq_xmm_mem(&mut self, xmm: u8, mem: MemAddr) {
-        let (x, b_bit) = Self::mem_xb(mem);
-        let r_inv = u8::from(xmm < 8) << 7;
-        let x_inv = u8::from(!x) << 6;
-        let b_inv = u8::from(!b_bit) << 5;
-        let byte1 = r_inv | x_inv | b_inv | 0b00001; // 0F
-        let byte2 = (0x0F << 3) | 0b10; // W=0, ~vvvv=1111, L=0, pp=F3
-        let mut buf = Vec::with_capacity(10);
-        buf.push(0xC4);
-        buf.push(byte1);
-        buf.push(byte2);
-        buf.push(0x7E);
-        Self::encode_mem_tail(&mut buf, xmm & 7, mem);
-        self.emit(buf);
+        self.vex_0f_mem(false, 0b10, 0x7E, xmm, mem);
     }
 
     /// `vpbroadcastb ymm_dst, xmm_src` (`VEX.256.66.0F38.W0 78 /r`).
     fn vpbroadcastb_ymm_xmm(&mut self, dst: u8, src: u8) {
-        let r_inv = u8::from(dst < 8) << 7;
-        let x_inv = 1u8 << 6;
-        let b_inv = u8::from(src < 8) << 5;
-        let byte1 = r_inv | x_inv | b_inv | 0b00010; // 0F38
-        let byte2 = (0x0F << 3) | (1 << 2) | 0b01; // W=0, ~vvvv=1111, L=1, pp=66
-        self.emit(vec![
-            0xC4,
-            byte1,
-            byte2,
-            0x78,
-            0xC0 | ((dst & 7) << 3) | (src & 7),
-        ]);
+        self.vex_rrr(0b00010, false, true, 0b01, 0, 0x78, dst, src, None);
     }
 
     /// `vmovdqu ymm_dst, m256` (`VEX.256.F3.0F.WIG 6F /r`).
     fn vmovdqu_ymm_mem(&mut self, dst: u8, mem: MemAddr) {
-        let (x, b_bit) = Self::mem_xb(mem);
-        let r_inv = u8::from(dst < 8) << 7;
-        let x_inv = u8::from(!x) << 6;
-        let b_inv = u8::from(!b_bit) << 5;
-        let byte1 = r_inv | x_inv | b_inv | 0b00001; // 0F
-        let byte2 = (0x0F << 3) | (1 << 2) | 0b10; // W=0, ~vvvv=1111, L=1, pp=F3
-        let mut buf = Vec::with_capacity(10);
-        buf.push(0xC4);
-        buf.push(byte1);
-        buf.push(byte2);
-        buf.push(0x6F);
-        Self::encode_mem_tail(&mut buf, dst & 7, mem);
-        self.emit(buf);
+        self.vex_0f_mem(true, 0b10, 0x6F, dst, mem);
     }
 
-    /// Generic 3-operand VEX `.66.0F.WIG` ALU (`vpcmpeqb`/`vpand`/`vpor`/`vpxor`/`vpsadbw`/`vpaddq`/`vpaddd`).
-    fn vex_66_0f_rrr(&mut self, opcode: u8, l256: bool, dst: u8, src1: u8, src2: u8) {
-        let r_inv = u8::from(dst < 8) << 7;
-        let x_inv = 1u8 << 6;
-        let b_inv = u8::from(src2 < 8) << 5;
-        let byte1 = r_inv | x_inv | b_inv | 0b00001; // 0F
-        let vvvv_inv = ((!src1) & 0x0F) << 3;
-        let byte2 = vvvv_inv | (u8::from(l256) << 2) | 0b01; // W=0, pp=66
-        self.emit(vec![
-            0xC4,
-            byte1,
-            byte2,
-            opcode,
-            0xC0 | ((dst & 7) << 3) | (src2 & 7),
-        ]);
-    }
-
-    fn vpcmpeqb_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
-        self.vex_66_0f_rrr(0x74, true, dst, src1, src2);
-    }
-
-    fn vpand_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
-        self.vex_66_0f_rrr(0xDB, true, dst, src1, src2);
-    }
-
-    fn vpor_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
-        self.vex_66_0f_rrr(0xEB, true, dst, src1, src2);
-    }
-
-    fn vpxor_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
-        self.vex_66_0f_rrr(0xEF, true, dst, src1, src2);
-    }
-
-    fn vpsadbw_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
-        self.vex_66_0f_rrr(0xF6, true, dst, src1, src2);
-    }
-
-    fn vpaddq_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
-        self.vex_66_0f_rrr(0xD4, true, dst, src1, src2);
-    }
-
-    fn vpaddq_xmm(&mut self, dst: u8, src1: u8, src2: u8) {
-        self.vex_66_0f_rrr(0xD4, false, dst, src1, src2);
-    }
-
-    fn vpaddd_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
-        self.vex_66_0f_rrr(0xFE, true, dst, src1, src2);
-    }
-
-    fn vpaddd_xmm(&mut self, dst: u8, src1: u8, src2: u8) {
-        self.vex_66_0f_rrr(0xFE, false, dst, src1, src2);
+    fn vex_alu_rrr(&mut self, op: Avx2RrrOp, is_ymm: bool, dst: u8, src1: u8, src2: u8) {
+        self.vex_rrr(
+            0b00001,
+            false,
+            is_ymm,
+            0b01,
+            src1,
+            op.opcode(),
+            dst,
+            src2,
+            None,
+        );
     }
 
     /// `vpmovmskb r32_dst, ymm_src` (`VEX.256.66.0F.WIG D7 /r`).
     fn vpmovmskb_r32_ymm(&mut self, dst: Reg, src: u8) {
-        let r_inv = u8::from(!dst.hi()) << 7;
-        let x_inv = 1u8 << 6;
-        let b_inv = u8::from(src < 8) << 5;
-        let byte1 = r_inv | x_inv | b_inv | 0b00001; // 0F
-        let byte2 = (0x0F << 3) | (1 << 2) | 0b01; // W=0, ~vvvv=1111, L=1, pp=66
-        self.emit(vec![
-            0xC4,
-            byte1,
-            byte2,
-            0xD7,
-            0xC0 | (dst.low3() << 3) | (src & 7),
-        ]);
+        self.vex_rrr(0b00001, false, true, 0b01, 0, 0xD7, dst.enc(), src, None);
     }
 
     /// `vextracti128 xmm_dst, ymm_src, imm8` (`VEX.256.66.0F3A.W0 39 /r ib`).
     fn vextracti128(&mut self, dst: u8, src: u8, imm: u8) {
-        let r_inv = u8::from(src < 8) << 7;
-        let x_inv = 1u8 << 6;
-        let b_inv = u8::from(dst < 8) << 5;
-        let byte1 = r_inv | x_inv | b_inv | 0b00011; // 0F3A
-        let byte2 = (0x0F << 3) | (1 << 2) | 0b01; // W=0, ~vvvv=1111, L=1, pp=66
-        self.emit(vec![
-            0xC4,
-            byte1,
-            byte2,
-            0x39,
-            0xC0 | ((src & 7) << 3) | (dst & 7),
-            imm,
-        ]);
+        self.vex_rrr(0b00011, false, true, 0b01, 0, 0x39, src, dst, Some(imm));
     }
 
     /// `vpsrldq xmm_dst, xmm_src, imm8` (`VEX.128.66.0F.WIG 73 /3 ib`).
     fn vpsrldq_xmm(&mut self, dst: u8, src: u8, imm: u8) {
-        let r_inv = 1u8 << 7;
-        let x_inv = 1u8 << 6;
-        let b_inv = u8::from(src < 8) << 5;
-        let byte1 = r_inv | x_inv | b_inv | 0b00001; // 0F
-        let vvvv_inv = ((!dst) & 0x0F) << 3;
-        let byte2 = vvvv_inv | 0b01; // W=0, L=0, pp=66
-        self.emit(vec![
-            0xC4,
-            byte1,
-            byte2,
-            0x73,
-            0xC0 | (3 << 3) | (src & 7),
-            imm,
-        ]);
+        self.vex_rrr(0b00001, false, false, 0b01, dst, 0x73, 3, src, Some(imm));
     }
 
     /// `setcc dst8` followed by `movzx dst32, dst8` (zero-extends to 64 bits).
@@ -6952,68 +6791,42 @@ impl X64Asm {
         self.emit(b);
     }
 
-    fn load_mem(&mut self, width: LoadWidth, dst: Reg, mem: MemAddr) {
+    fn emit_mem_op(
+        &mut self,
+        prefix66: bool,
+        rex_w: bool,
+        force_rex: bool,
+        opcodes: &[u8],
+        reg: Reg,
+        mem: MemAddr,
+    ) {
         let (x, b_bit) = Self::mem_xb(mem);
         let mut buf = Vec::with_capacity(10);
-        match width {
-            LoadWidth::U8 => {
-                // movzx dst32, byte ptr [mem]
-                Self::push_rex_if_needed(&mut buf, false, dst.hi(), x, b_bit, false);
-                buf.push(0x0F);
-                buf.push(0xB6);
-                Self::encode_mem_tail(&mut buf, dst.low3(), mem);
-            }
-            LoadWidth::U16 => {
-                // movzx dst32, word ptr [mem]
-                Self::push_rex_if_needed(&mut buf, false, dst.hi(), x, b_bit, false);
-                buf.push(0x0F);
-                buf.push(0xB7);
-                Self::encode_mem_tail(&mut buf, dst.low3(), mem);
-            }
-            LoadWidth::U32 => {
-                // mov dst32, dword ptr [mem] (zero-extends to 64)
-                Self::push_rex_if_needed(&mut buf, false, dst.hi(), x, b_bit, false);
-                buf.push(0x8B);
-                Self::encode_mem_tail(&mut buf, dst.low3(), mem);
-            }
-            LoadWidth::U64 => {
-                // mov dst64, qword ptr [mem]
-                buf.push(Self::rex(true, dst.hi(), x, b_bit));
-                buf.push(0x8B);
-                Self::encode_mem_tail(&mut buf, dst.low3(), mem);
-            }
+        if prefix66 {
+            buf.push(0x66);
         }
+        Self::push_rex_if_needed(&mut buf, rex_w, reg.hi(), x, b_bit, force_rex);
+        buf.extend_from_slice(opcodes);
+        Self::encode_mem_tail(&mut buf, reg.low3(), mem);
         self.emit(buf);
     }
 
-    fn store_mem(&mut self, width: StoreWidth, mem: MemAddr, val: Reg) {
-        let (x, b_bit) = Self::mem_xb(mem);
-        let mut buf = Vec::with_capacity(10);
+    fn load_mem(&mut self, width: LoadWidth, dst: Reg, mem: MemAddr) {
         match width {
-            StoreWidth::U8 => {
-                let force_rex = val.enc() >= 4;
-                Self::push_rex_if_needed(&mut buf, false, val.hi(), x, b_bit, force_rex);
-                buf.push(0x88);
-                Self::encode_mem_tail(&mut buf, val.low3(), mem);
-            }
-            StoreWidth::U16 => {
-                buf.push(0x66);
-                Self::push_rex_if_needed(&mut buf, false, val.hi(), x, b_bit, false);
-                buf.push(0x89);
-                Self::encode_mem_tail(&mut buf, val.low3(), mem);
-            }
-            StoreWidth::U32 => {
-                Self::push_rex_if_needed(&mut buf, false, val.hi(), x, b_bit, false);
-                buf.push(0x89);
-                Self::encode_mem_tail(&mut buf, val.low3(), mem);
-            }
-            StoreWidth::U64 => {
-                buf.push(Self::rex(true, val.hi(), x, b_bit));
-                buf.push(0x89);
-                Self::encode_mem_tail(&mut buf, val.low3(), mem);
-            }
+            LoadWidth::U8 => self.emit_mem_op(false, false, false, &[0x0F, 0xB6], dst, mem),
+            LoadWidth::U16 => self.emit_mem_op(false, false, false, &[0x0F, 0xB7], dst, mem),
+            LoadWidth::U32 => self.emit_mem_op(false, false, false, &[0x8B], dst, mem),
+            LoadWidth::U64 => self.emit_mem_op(false, true, true, &[0x8B], dst, mem),
         }
-        self.emit(buf);
+    }
+
+    fn store_mem(&mut self, width: StoreWidth, mem: MemAddr, val: Reg) {
+        match width {
+            StoreWidth::U8 => self.emit_mem_op(false, false, val.enc() >= 4, &[0x88], val, mem),
+            StoreWidth::U16 => self.emit_mem_op(true, false, false, &[0x89], val, mem),
+            StoreWidth::U32 => self.emit_mem_op(false, false, false, &[0x89], val, mem),
+            StoreWidth::U64 => self.emit_mem_op(false, true, true, &[0x89], val, mem),
+        }
     }
 
     fn bswap_for_width(&mut self, reg: Reg, byte_len: usize) {
@@ -8158,8 +7971,8 @@ impl<'a> Codegen<'a> {
                 disp: d0 + 32,
             },
         );
-        self.asm.vpcmpeqb_ymm(2, 2, 0);
-        self.asm.vpcmpeqb_ymm(3, 3, 0);
+        self.asm.vex_alu_rrr(Avx2RrrOp::Pcmpeqb, true, 2, 2, 0);
+        self.asm.vex_alu_rrr(Avx2RrrOp::Pcmpeqb, true, 3, 3, 0);
         if let Some(rb2) = r_b2 {
             self.asm.vmovdqu_ymm_mem(
                 4,
@@ -8179,12 +7992,12 @@ impl<'a> Codegen<'a> {
                     disp: d1 + 32,
                 },
             );
-            self.asm.vpcmpeqb_ymm(4, 4, 1);
-            self.asm.vpcmpeqb_ymm(5, 5, 1);
-            self.asm.vpand_ymm(2, 2, 4);
-            self.asm.vpand_ymm(3, 3, 5);
+            self.asm.vex_alu_rrr(Avx2RrrOp::Pcmpeqb, true, 4, 4, 1);
+            self.asm.vex_alu_rrr(Avx2RrrOp::Pcmpeqb, true, 5, 5, 1);
+            self.asm.vex_alu_rrr(Avx2RrrOp::Pand, true, 2, 2, 4);
+            self.asm.vex_alu_rrr(Avx2RrrOp::Pand, true, 3, 3, 5);
         }
-        self.asm.vpor_ymm(4, 2, 3);
+        self.asm.vex_alu_rrr(Avx2RrrOp::Por, true, 4, 2, 3);
         self.asm.vpmovmskb_r32_ymm(SCRATCH, 4);
         self.asm.test_r32_r32(SCRATCH, SCRATCH);
         self.asm.jcc(Jcc::Ne, avx_hit64);
@@ -8206,7 +8019,7 @@ impl<'a> Codegen<'a> {
                 disp: d0,
             },
         );
-        self.asm.vpcmpeqb_ymm(2, 2, 0);
+        self.asm.vex_alu_rrr(Avx2RrrOp::Pcmpeqb, true, 2, 2, 0);
         if let Some(rb2) = r_b2 {
             self.asm.vmovdqu_ymm_mem(
                 4,
@@ -8217,8 +8030,8 @@ impl<'a> Codegen<'a> {
                     disp: d1,
                 },
             );
-            self.asm.vpcmpeqb_ymm(4, 4, 1);
-            self.asm.vpand_ymm(2, 2, 4);
+            self.asm.vex_alu_rrr(Avx2RrrOp::Pcmpeqb, true, 4, 4, 1);
+            self.asm.vex_alu_rrr(Avx2RrrOp::Pand, true, 2, 2, 4);
         }
         self.asm.vpmovmskb_r32_ymm(SCRATCH, 2);
         self.asm.test_r32_r32(SCRATCH, SCRATCH);
@@ -8251,27 +8064,7 @@ impl<'a> Codegen<'a> {
         if let Some(Home::Stack(off)) = cursor_home {
             self.asm.store_stack(off, r_p);
         }
-        if let Some(cs) = countdown_slot {
-            match self.plan.homes.get(&cs).copied() {
-                Some(Home::Reg(cr)) => self.asm.sub_r64_r64(cr, SCRATCH),
-                Some(Home::Stack(off)) => {
-                    self.asm.load_stack(r_chunks, off);
-                    self.asm.sub_r64_r64(r_chunks, SCRATCH);
-                    self.asm.store_stack(off, r_chunks);
-                }
-                None => {}
-            }
-        } else if iter_slot != cursor_slot {
-            match self.plan.homes.get(&iter_slot).copied() {
-                Some(Home::Reg(ir)) => self.asm.add_r64_r64(ir, SCRATCH),
-                Some(Home::Stack(off)) => {
-                    self.asm.load_stack(r_chunks, off);
-                    self.asm.add_r64_r64(r_chunks, SCRATCH);
-                    self.asm.store_stack(off, r_chunks);
-                }
-                None => {}
-            }
-        }
+        self.emit_autovec_advance_counters(countdown_slot, iter_slot, cursor_slot, r_chunks);
 
         // Restore borrowed GPRs + `vzeroupper`
         self.asm.bind(avx_restore);
@@ -8352,9 +8145,14 @@ impl<'a> Codegen<'a> {
         self.asm.shr_r64_imm(r_chunks, 5); // >= 1
         self.asm.vmovq_xmm_r64(8, r_chunks); // save chunk count for counter update
 
-        self.asm.vpxor_ymm(0, 0, 0);
-        self.asm.vpxor_ymm(1, 1, 1);
-        self.asm.vpxor_ymm(2, 2, 2);
+        let add_op = if is_u32 {
+            Avx2RrrOp::Paddd
+        } else {
+            Avx2RrrOp::Paddq
+        };
+        self.asm.vex_alu_rrr(Avx2RrrOp::Pxor, true, 0, 0, 0);
+        self.asm.vex_alu_rrr(Avx2RrrOp::Pxor, true, 1, 1, 1);
+        self.asm.vex_alu_rrr(Avx2RrrOp::Pxor, true, 2, 2, 2);
 
         let sum64 = self.asm.new_label();
         let sum32 = self.asm.new_label();
@@ -8382,25 +8180,16 @@ impl<'a> Codegen<'a> {
                 disp: disp + 32,
             },
         );
-        self.asm.vpsadbw_ymm(3, 3, 0);
-        self.asm.vpsadbw_ymm(4, 4, 0);
-        if is_u32 {
-            self.asm.vpaddd_ymm(1, 1, 3);
-            self.asm.vpaddd_ymm(2, 2, 4);
-        } else {
-            self.asm.vpaddq_ymm(1, 1, 3);
-            self.asm.vpaddq_ymm(2, 2, 4);
-        }
+        self.asm.vex_alu_rrr(Avx2RrrOp::Psadbw, true, 3, 3, 0);
+        self.asm.vex_alu_rrr(Avx2RrrOp::Psadbw, true, 4, 4, 0);
+        self.asm.vex_alu_rrr(add_op, true, 1, 1, 3);
+        self.asm.vex_alu_rrr(add_op, true, 2, 2, 4);
         self.asm.add_r64_imm(r_p, 64);
         self.asm.sub_r64_imm(r_chunks, 2);
         self.asm.alu_r64_imm(7, r_chunks, 2);
         self.asm.jcc(Jcc::Ae, sum64);
 
-        if is_u32 {
-            self.asm.vpaddd_ymm(1, 1, 2);
-        } else {
-            self.asm.vpaddq_ymm(1, 1, 2);
-        }
+        self.asm.vex_alu_rrr(add_op, true, 1, 1, 2);
 
         self.asm.bind(sum32);
         self.asm.test_r64_r64(r_chunks, r_chunks);
@@ -8414,26 +8203,16 @@ impl<'a> Codegen<'a> {
                 disp,
             },
         );
-        self.asm.vpsadbw_ymm(3, 3, 0);
-        if is_u32 {
-            self.asm.vpaddd_ymm(1, 1, 3);
-        } else {
-            self.asm.vpaddq_ymm(1, 1, 3);
-        }
+        self.asm.vex_alu_rrr(Avx2RrrOp::Psadbw, true, 3, 3, 0);
+        self.asm.vex_alu_rrr(add_op, true, 1, 1, 3);
         self.asm.add_r64_imm(r_p, 32);
 
         // Horizontal reduction -> SCRATCH
         self.asm.bind(sum_reduce);
         self.asm.vextracti128(2, 1, 1);
-        if is_u32 {
-            self.asm.vpaddd_xmm(1, 1, 2);
-            self.asm.vpsrldq_xmm(2, 1, 8);
-            self.asm.vpaddd_xmm(1, 1, 2);
-        } else {
-            self.asm.vpaddq_xmm(1, 1, 2);
-            self.asm.vpsrldq_xmm(2, 1, 8);
-            self.asm.vpaddq_xmm(1, 1, 2);
-        }
+        self.asm.vex_alu_rrr(add_op, false, 1, 1, 2);
+        self.asm.vpsrldq_xmm(2, 1, 8);
+        self.asm.vex_alu_rrr(add_op, false, 1, 1, 2);
         self.asm.vmovq_r64_xmm(SCRATCH, 1);
         if shift_imm > 0 {
             self.asm.shl_r64_imm(SCRATCH, shift_imm);
@@ -8471,27 +8250,7 @@ impl<'a> Codegen<'a> {
         }
         self.asm.vmovq_r64_xmm(SCRATCH, 8);
         self.asm.shl_r64_imm(SCRATCH, 5); // skipped_bytes
-        if let Some(cs) = countdown_slot {
-            match self.plan.homes.get(&cs).copied() {
-                Some(Home::Reg(cr_reg)) => self.asm.sub_r64_r64(cr_reg, SCRATCH),
-                Some(Home::Stack(off)) => {
-                    self.asm.load_stack(r_chunks, off);
-                    self.asm.sub_r64_r64(r_chunks, SCRATCH);
-                    self.asm.store_stack(off, r_chunks);
-                }
-                None => {}
-            }
-        } else if iter_slot != cursor_slot {
-            match self.plan.homes.get(&iter_slot).copied() {
-                Some(Home::Reg(ir)) => self.asm.add_r64_r64(ir, SCRATCH),
-                Some(Home::Stack(off)) => {
-                    self.asm.load_stack(r_chunks, off);
-                    self.asm.add_r64_r64(r_chunks, SCRATCH);
-                    self.asm.store_stack(off, r_chunks);
-                }
-                None => {}
-            }
-        }
+        self.emit_autovec_advance_counters(countdown_slot, iter_slot, cursor_slot, r_chunks);
 
         // Restore borrowed GPRs + `vzeroupper`
         for (i, &reg) in borrowed.iter().enumerate() {
@@ -8501,6 +8260,38 @@ impl<'a> Codegen<'a> {
 
         // If AVX2 consumed all iterations, jump directly to `exit_l`
         self.emit_autovec_skip_to_exit_if_done(count_slot, iter_slot, countdown_slot, exit_l);
+    }
+
+    fn emit_autovec_advance_counters(
+        &mut self,
+        countdown_slot: Option<usize>,
+        iter_slot: usize,
+        cursor_slot: usize,
+        tmp: Reg,
+    ) {
+        let (slot, is_sub) = if let Some(cs) = countdown_slot {
+            (cs, true)
+        } else if iter_slot != cursor_slot {
+            (iter_slot, false)
+        } else {
+            return;
+        };
+        let apply = |asm: &mut X64Asm, dst: Reg| {
+            if is_sub {
+                asm.sub_r64_r64(dst, SCRATCH);
+            } else {
+                asm.add_r64_r64(dst, SCRATCH);
+            }
+        };
+        match self.plan.homes.get(&slot).copied() {
+            Some(Home::Reg(r)) => apply(&mut self.asm, r),
+            Some(Home::Stack(off)) => {
+                self.asm.load_stack(tmp, off);
+                apply(&mut self.asm, tmp);
+                self.asm.store_stack(off, tmp);
+            }
+            None => {}
+        }
     }
 
     fn emit_autovec_skip_to_exit_if_done(
@@ -8583,6 +8374,86 @@ impl<'a> Codegen<'a> {
             self.asm.mov_r64_r64(dst, lhs);
             op(&mut self.asm, dst, rhs);
         }
+    }
+
+    fn emit_imm64_alu_fallback(
+        &mut self,
+        dr: Reg,
+        lr: Reg,
+        imm: u64,
+        op: fn(&mut X64Asm, Reg, Reg),
+    ) {
+        self.asm.mov_r64_imm64(SCRATCH, imm);
+        self.asm.mov_r64_r64(dr, lr);
+        op(&mut self.asm, dr, SCRATCH);
+    }
+
+    fn emit_bitwise_imm(
+        &mut self,
+        dr: Reg,
+        lr: Reg,
+        imm: u64,
+        imm_ext: u8,
+        fallback_op: fn(&mut X64Asm, Reg, Reg),
+    ) {
+        if let Some(i32v) = fits_i32(imm) {
+            self.asm.mov_r64_r64(dr, lr);
+            self.asm.alu_r64_imm(imm_ext, dr, i32v);
+        } else {
+            self.emit_imm64_alu_fallback(dr, lr, imm, fallback_op);
+        }
+    }
+
+    fn alloc_carry_pair_regs(
+        &mut self,
+        cache: &mut BeladyCache,
+        dst_sum: usize,
+        dst_carry: usize,
+        lhs: (usize, Reg),
+        rhs: (usize, Reg),
+        carry_in: Option<Reg>,
+        nu_after: &BTreeMap<usize, usize>,
+        la: &BTreeSet<usize>,
+    ) -> Result<(Reg, Reg), CallError> {
+        let (lhs_slot, lr) = lhs;
+        let (rhs_slot, rr) = rhs;
+        let pref = if lhs_slot == dst_sum || !la.contains(&lhs_slot) {
+            Some(lr)
+        } else if rhs_slot == dst_sum || !la.contains(&rhs_slot) {
+            Some(rr)
+        } else {
+            None
+        };
+        let mut sum_pin: Vec<Reg> = carry_in.into_iter().collect();
+        if la.contains(&lhs_slot) && dst_sum != lhs_slot {
+            sum_pin.push(lr);
+        }
+        if la.contains(&rhs_slot) && dst_sum != rhs_slot {
+            sum_pin.push(rr);
+        }
+        let sr = cache.alloc_write(
+            dst_sum,
+            pref,
+            &sum_pin,
+            nu_after,
+            la,
+            self.plan,
+            &mut self.asm,
+            self.stats,
+        )?;
+        let mut c_pin = sum_pin;
+        c_pin.push(sr);
+        let cr = cache.alloc_write(
+            dst_carry,
+            None,
+            &c_pin,
+            nu_after,
+            la,
+            self.plan,
+            &mut self.asm,
+            self.stats,
+        )?;
+        Ok((sr, cr))
     }
 
     fn emit_add_carry_regs(&mut self, sr: Reg, cr: Reg, lr: Reg, rr: Reg) {
@@ -8777,42 +8648,15 @@ impl<'a> Codegen<'a> {
                 } => {
                     let lr = op_regs[lhs];
                     let rr = op_regs[rhs];
-                    let pref = if lhs == dst_sum || !la.contains(lhs) {
-                        Some(lr)
-                    } else if rhs == dst_sum || !la.contains(rhs) {
-                        Some(rr)
-                    } else {
-                        None
-                    };
-                    // Allow reusing `lr`/`rr` for `dst_sum` if dying or same slot
-                    let mut sum_pin = Vec::new();
-                    if la.contains(lhs) && *dst_sum != *lhs {
-                        sum_pin.push(lr);
-                    }
-                    if la.contains(rhs) && *dst_sum != *rhs {
-                        sum_pin.push(rr);
-                    }
-                    let sr = cache.alloc_write(
+                    let (sr, cr) = self.alloc_carry_pair_regs(
+                        &mut cache,
                         *dst_sum,
-                        pref,
-                        &sum_pin,
-                        nu_after,
-                        la,
-                        self.plan,
-                        &mut self.asm,
-                        self.stats,
-                    )?;
-                    let mut c_pin = sum_pin;
-                    c_pin.push(sr);
-                    let cr = cache.alloc_write(
                         *dst_carry,
+                        (*lhs, lr),
+                        (*rhs, rr),
                         None,
-                        &c_pin,
                         nu_after,
                         la,
-                        self.plan,
-                        &mut self.asm,
-                        self.stats,
                     )?;
                     self.emit_add_carry_regs(sr, cr, lr, rr);
                 }
@@ -8826,41 +8670,15 @@ impl<'a> Codegen<'a> {
                     let lr = op_regs[lhs];
                     let rr = op_regs[rhs];
                     let cin = op_regs[carry_in];
-                    let pref = if lhs == dst_sum || !la.contains(lhs) {
-                        Some(lr)
-                    } else if rhs == dst_sum || !la.contains(rhs) {
-                        Some(rr)
-                    } else {
-                        None
-                    };
-                    let mut sum_pin = vec![cin];
-                    if la.contains(lhs) && *dst_sum != *lhs {
-                        sum_pin.push(lr);
-                    }
-                    if la.contains(rhs) && *dst_sum != *rhs {
-                        sum_pin.push(rr);
-                    }
-                    let sr = cache.alloc_write(
+                    let (sr, cr) = self.alloc_carry_pair_regs(
+                        &mut cache,
                         *dst_sum,
-                        pref,
-                        &sum_pin,
-                        nu_after,
-                        la,
-                        self.plan,
-                        &mut self.asm,
-                        self.stats,
-                    )?;
-                    let mut c_pin = sum_pin;
-                    c_pin.push(sr);
-                    let cr = cache.alloc_write(
                         *dst_carry,
-                        None,
-                        &c_pin,
+                        (*lhs, lr),
+                        (*rhs, rr),
+                        Some(cin),
                         nu_after,
                         la,
-                        self.plan,
-                        &mut self.asm,
-                        self.stats,
                     )?;
                     self.emit_add_carry_chain_regs(sr, cr, lr, rr, cin);
                 }
@@ -9222,9 +9040,7 @@ impl<'a> Codegen<'a> {
                                     );
                                 }
                             } else {
-                                self.asm.mov_r64_imm64(SCRATCH, *imm);
-                                self.asm.mov_r64_r64(dr, lr);
-                                self.asm.add_r64_r64(dr, SCRATCH);
+                                self.emit_imm64_alu_fallback(dr, lr, *imm, X64Asm::add_r64_r64);
                             }
                         }
                         ScalarBinOp::Sub => {
@@ -9244,51 +9060,28 @@ impl<'a> Codegen<'a> {
                                     self.asm.sub_r64_imm(dr, i32v);
                                 }
                             } else {
-                                self.asm.mov_r64_imm64(SCRATCH, *imm);
-                                self.asm.mov_r64_r64(dr, lr);
-                                self.asm.sub_r64_r64(dr, SCRATCH);
+                                self.emit_imm64_alu_fallback(dr, lr, *imm, X64Asm::sub_r64_r64);
                             }
                         }
                         ScalarBinOp::Mul => {
                             if let Some(i32v) = fits_i32(*imm) {
                                 self.asm.imul_r64_r64_imm(dr, lr, i32v);
                             } else {
-                                self.asm.mov_r64_imm64(SCRATCH, *imm);
-                                self.asm.mov_r64_r64(dr, lr);
-                                self.asm.imul_r64_r64(dr, SCRATCH);
+                                self.emit_imm64_alu_fallback(dr, lr, *imm, X64Asm::imul_r64_r64);
                             }
                         }
                         ScalarBinOp::Band => {
                             if *imm == 0xffff_ffff {
                                 self.asm.mov_r32_r32(dr, lr);
-                            } else if let Some(i32v) = fits_i32(*imm) {
-                                self.asm.mov_r64_r64(dr, lr);
-                                self.asm.alu_r64_imm(4, dr, i32v);
                             } else {
-                                self.asm.mov_r64_imm64(SCRATCH, *imm);
-                                self.asm.mov_r64_r64(dr, lr);
-                                self.asm.and_r64_r64(dr, SCRATCH);
+                                self.emit_bitwise_imm(dr, lr, *imm, 4, X64Asm::and_r64_r64);
                             }
                         }
                         ScalarBinOp::Bor => {
-                            if let Some(i32v) = fits_i32(*imm) {
-                                self.asm.mov_r64_r64(dr, lr);
-                                self.asm.alu_r64_imm(1, dr, i32v);
-                            } else {
-                                self.asm.mov_r64_imm64(SCRATCH, *imm);
-                                self.asm.mov_r64_r64(dr, lr);
-                                self.asm.or_r64_r64(dr, SCRATCH);
-                            }
+                            self.emit_bitwise_imm(dr, lr, *imm, 1, X64Asm::or_r64_r64);
                         }
                         ScalarBinOp::Bxor => {
-                            if let Some(i32v) = fits_i32(*imm) {
-                                self.asm.mov_r64_r64(dr, lr);
-                                self.asm.alu_r64_imm(6, dr, i32v);
-                            } else {
-                                self.asm.mov_r64_imm64(SCRATCH, *imm);
-                                self.asm.mov_r64_r64(dr, lr);
-                                self.asm.xor_r64_r64(dr, SCRATCH);
-                            }
+                            self.emit_bitwise_imm(dr, lr, *imm, 6, X64Asm::xor_r64_r64);
                         }
                         ScalarBinOp::Shl => {
                             let k = (*imm & 63) as u8;
@@ -9346,18 +9139,7 @@ impl<'a> Codegen<'a> {
                 ..
             } => {
                 if let Some(dr) = dst_r {
-                    let mem = match idx {
-                        Some((i_slot, sc)) => MemAddr::BaseIdxDisp {
-                            base: op_regs[base],
-                            idx: op_regs[i_slot],
-                            scale: *sc,
-                            disp: *disp,
-                        },
-                        None => MemAddr::BaseDisp {
-                            base: op_regs[base],
-                            disp: *disp,
-                        },
-                    };
+                    let mem = resolve_mem_addr(*base, *idx, *disp, op_regs);
                     self.asm.load_mem(*width, dr, mem);
                     if *be {
                         self.asm.bswap_for_width(dr, width.byte_len());
@@ -9373,18 +9155,7 @@ impl<'a> Codegen<'a> {
                 val,
                 ..
             } => {
-                let mem = match idx {
-                    Some((i_slot, sc)) => MemAddr::BaseIdxDisp {
-                        base: op_regs[base],
-                        idx: op_regs[i_slot],
-                        scale: *sc,
-                        disp: *disp,
-                    },
-                    None => MemAddr::BaseDisp {
-                        base: op_regs[base],
-                        disp: *disp,
-                    },
-                };
+                let mem = resolve_mem_addr(*base, *idx, *disp, op_regs);
                 let vr = op_regs[val];
                 if *be && width.byte_len() > 1 {
                     self.asm.mov_r64_r64(SCRATCH, vr);
@@ -9400,6 +9171,26 @@ impl<'a> Codegen<'a> {
             | FastStmt::ForLoop { .. }
             | FastStmt::BreakIf { .. } => {}
         }
+    }
+}
+
+fn resolve_mem_addr(
+    base: usize,
+    idx: Option<(usize, u8)>,
+    disp: i32,
+    op_regs: &BTreeMap<usize, Reg>,
+) -> MemAddr {
+    match idx {
+        Some((i_slot, scale)) => MemAddr::BaseIdxDisp {
+            base: op_regs[&base],
+            idx: op_regs[&i_slot],
+            scale,
+            disp,
+        },
+        None => MemAddr::BaseDisp {
+            base: op_regs[&base],
+            disp,
+        },
     }
 }
 
@@ -9999,20 +9790,24 @@ impl TvCfgBuilder {
         (start, len)
     }
 
+    fn push_simple_tgt_op(&mut self, kind: u16, dst_or_slot: u16, src1: u16) {
+        self.tgt_ops.push(TvCfgTgtOp {
+            kind,
+            bin_op: 0,
+            dst_or_slot,
+            src1,
+            src2_or_dst2: 0,
+            par_src2: 0,
+            imm: 0,
+        });
+    }
+
     fn emit_spill(&mut self, slot: u16, src_reg: u16) {
         let val = self.abs_env[usize::from(src_reg)];
         debug_assert!(val.0 != 0 && slot < 32);
         self.abs_env[14 + usize::from(slot)] = val;
         self.max_used_slots = self.max_used_slots.max(slot + 1);
-        self.tgt_ops.push(TvCfgTgtOp {
-            kind: 2,
-            bin_op: 0,
-            dst_or_slot: slot,
-            src1: src_reg,
-            src2_or_dst2: 0,
-            par_src2: 0,
-            imm: 0,
-        });
+        self.push_simple_tgt_op(2, slot, src_reg);
     }
 
     fn emit_reload(&mut self, dst_reg: u16, slot: u16) {
@@ -10020,15 +9815,7 @@ impl TvCfgBuilder {
         debug_assert!(val.0 != 0 && slot < 32);
         self.abs_env[usize::from(dst_reg)] = val;
         self.max_used_slots = self.max_used_slots.max(slot + 1);
-        self.tgt_ops.push(TvCfgTgtOp {
-            kind: 3,
-            bin_op: 0,
-            dst_or_slot: dst_reg,
-            src1: slot,
-            src2_or_dst2: 0,
-            par_src2: 0,
-            imm: 0,
-        });
+        self.push_simple_tgt_op(3, dst_reg, slot);
     }
 
     fn emit_pure_mov(&mut self, dst: u16, src: u16) {
@@ -10038,15 +9825,7 @@ impl TvCfgBuilder {
         let val = self.abs_env[usize::from(src)];
         debug_assert!(val.0 != 0);
         self.abs_env[usize::from(dst)] = val;
-        self.tgt_ops.push(TvCfgTgtOp {
-            kind: 0,
-            bin_op: 0,
-            dst_or_slot: dst,
-            src1: src,
-            src2_or_dst2: 0,
-            par_src2: 0,
-            imm: 0,
-        });
+        self.push_simple_tgt_op(0, dst, src);
     }
 
     fn emit_parcopy2(&mut self, dst1: u16, src1: u16, dst2: u16, src2: u16) {

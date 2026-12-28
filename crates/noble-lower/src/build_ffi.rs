@@ -5,14 +5,14 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use noble_ssa::ir::{blake3_domain, sanitize_ident};
 use crate::lower_llvm_gpu::{X86_64_DATALAYOUT, X86_64_TRIPLE};
-use noble_ssa::ssa_surface::{lower_noble_ssa_to_native_llvm, NobleSsaArtifacts};
 use crate::verify_elf::{
     collect_exec_sections, extract_elf64_section, hash_elf_text_bytes,
     verify_elf_bytes_with_expectations, SectionDigest, VerifyElfExpectations, ELF_RECEIPT_KIND,
     ELF_TEXT_SECTION,
 };
+use noble_ssa::ir::{blake3_domain, sanitize_ident};
+use noble_ssa::ssa_surface::{lower_noble_ssa_to_native_llvm, NobleSsaArtifacts};
 
 pub use crate::verify_elf::{NobleFfiCert, NobleFfiCertPayload, LEAN_NOALIAS_THEOREM};
 const ELF_NOTE_OWNER: &str = "NOBLE";
@@ -32,39 +32,29 @@ pub enum FfiScalarTy {
     F64,
 }
 
+#[derive(Clone, Copy)]
+struct FfiScalarMeta {
+    c: &'static str,
+    rust: &'static str,
+    ctypes: &'static str,
+    py: &'static str,
+}
+
 impl FfiScalarTy {
-    fn c_type(self) -> &'static str {
+    const fn meta(self) -> FfiScalarMeta {
         match self {
-            Self::I64 => "int64_t",
-            Self::F64 => "double",
-        }
-    }
-
-    fn rust_type(self) -> &'static str {
-        match self {
-            Self::I64 => "i64",
-            Self::F64 => "f64",
-        }
-    }
-
-    fn ctypes_scalar(self) -> &'static str {
-        match self {
-            Self::I64 => "ctypes.c_int64",
-            Self::F64 => "ctypes.c_double",
-        }
-    }
-
-    fn py_hint(self) -> &'static str {
-        match self {
-            Self::I64 => "int",
-            Self::F64 => "float",
-        }
-    }
-
-    fn py_cast(self) -> &'static str {
-        match self {
-            Self::I64 => "int",
-            Self::F64 => "float",
+            Self::I64 => FfiScalarMeta {
+                c: "int64_t",
+                rust: "i64",
+                ctypes: "ctypes.c_int64",
+                py: "int",
+            },
+            Self::F64 => FfiScalarMeta {
+                c: "double",
+                rust: "f64",
+                ctypes: "ctypes.c_double",
+                py: "float",
+            },
         }
     }
 }
@@ -360,6 +350,19 @@ pub fn parse_ffi_signature(fn_src: &str) -> Result<FfiFnSignature, String> {
     let mut loop_scopes: Vec<(usize, String, String)> = Vec::new();
     let mut pending_iterate: Option<(String, String)> = None;
 
+    let mut record_min_len = |buf: &str, req: u64| {
+        buf_min_len
+            .entry(buf.to_string())
+            .and_modify(|m| *m = (*m).max(req))
+            .or_insert(req);
+    };
+    let mut push_unguarded = |buf: &str, detail: String| {
+        buf_unguarded_reasons
+            .entry(buf.to_string())
+            .or_default()
+            .push(format!("buffer `{}` {detail}", sanitize_param_ident(buf)));
+    };
+
     for idx in 0..body_toks.len() {
         match body_toks[idx].as_str() {
             "{" => {
@@ -404,22 +407,15 @@ pub fn parse_ffi_signature(fn_src: &str) -> Result<FfiFnSignature, String> {
                                     if let Some(req) =
                                         u64::try_from(k).ok().and_then(|v| v.checked_add(1))
                                     {
-                                        buf_min_len
-                                            .entry(b.clone())
-                                            .and_modify(|m| *m = (*m).max(req))
-                                            .or_insert(req);
+                                        record_min_len(b, req);
                                     } else {
-                                        buf_unguarded_reasons.entry(b.clone()).or_default().push(
-                                            format!("buffer `{}` constant index `{k}` overflows length bound", sanitize_param_ident(b)),
+                                        push_unguarded(
+                                            b,
+                                            format!("constant index `{k}` overflows length bound"),
                                         );
                                     }
                                 } else {
-                                    buf_unguarded_reasons.entry(b.clone()).or_default().push(
-                                        format!(
-                                            "buffer `{}` has negative constant index `{k}`",
-                                            sanitize_param_ident(b)
-                                        ),
-                                    );
+                                    push_unguarded(b, format!("has negative constant index `{k}`"));
                                 }
                             } else if tok.starts_with('%') {
                                 if let Some((_, cnt_tok, _)) =
@@ -432,48 +428,33 @@ pub fn parse_ffi_signature(fn_src: &str) -> Result<FfiFnSignature, String> {
                                         buf_len_params.entry(b.clone()).or_default().insert(s_idx);
                                     } else if let Some(c) = parse_i64_literal(cnt_tok) {
                                         if c > 0 {
-                                            let req = c as u64;
-                                            buf_min_len
-                                                .entry(b.clone())
-                                                .and_modify(|m| *m = (*m).max(req))
-                                                .or_insert(req);
+                                            record_min_len(b, c as u64);
                                         }
                                         // c <= 0 executes 0 loop iterations -> no buffer access
                                     } else {
-                                        buf_unguarded_reasons.entry(b.clone()).or_default().push(
+                                        push_unguarded(
+                                            b,
                                             format!(
-                                                "buffer `{}` loop index `{tok}` uses non-parameter bound `{cnt_tok}`",
-                                                sanitize_param_ident(b)
+                                                "loop index `{tok}` uses non-parameter bound `{cnt_tok}`"
                                             ),
                                         );
                                     }
                                 } else {
-                                    buf_unguarded_reasons.entry(b.clone()).or_default().push(
+                                    push_unguarded(
+                                        b,
                                         format!(
-                                            "buffer `{}` has unguarded dynamic index `{tok}` not provably bounded by a checked length parameter",
-                                            sanitize_param_ident(b)
+                                            "has unguarded dynamic index `{tok}` not provably bounded by a checked length parameter"
                                         ),
                                     );
                                 }
                             } else {
-                                buf_unguarded_reasons
-                                    .entry(b.clone())
-                                    .or_default()
-                                    .push(format!(
-                                        "buffer `{}` has unrecognized index operand `{tok}`",
-                                        sanitize_param_ident(b)
-                                    ));
+                                push_unguarded(
+                                    b,
+                                    format!("has unrecognized index operand `{tok}`"),
+                                );
                             }
                         }
-                        None => {
-                            buf_unguarded_reasons
-                                .entry(b.clone())
-                                .or_default()
-                                .push(format!(
-                                    "buffer `{}` access missing index operand",
-                                    sanitize_param_ident(b)
-                                ));
-                        }
+                        None => push_unguarded(b, "access missing index operand".to_string()),
                     }
                 }
             }
@@ -725,10 +706,10 @@ pub fn render_c_header(lib_name: &str, sigs: &[FfiFnSignature], cert: &NobleFfiC
     for sig in sigs {
         let mut params = Vec::new();
         for b in &sig.buf_params {
-            params.push(format!("{}* __restrict {}", b.elem_ty.c_type(), b.name));
+            params.push(format!("{}* __restrict {}", b.elem_ty.meta().c, b.name));
         }
         for s in &sig.scalar_params {
-            params.push(format!("{} {}", s.ty.c_type(), s.name));
+            params.push(format!("{} {}", s.ty.meta().c, s.name));
         }
         let param_str = if params.is_empty() {
             "void".to_string()
@@ -743,7 +724,7 @@ pub fn render_c_header(lib_name: &str, sigs: &[FfiFnSignature], cert: &NobleFfiC
         }
         out.push_str(&format!(
             "{} {}({});\n",
-            sig.ret_ty.c_type(),
+            sig.ret_ty.meta().c,
             sig.name,
             param_str
         ));
@@ -991,18 +972,21 @@ pub fn render_rust_wrapper(lib_name: &str, sigs: &[FfiFnSignature], cert: &Noble
     );
 
     for sig in sigs {
-        let mut ffi_params = Vec::new();
-        for b in &sig.buf_params {
-            ffi_params.push(format!("{}: *mut {}", b.name, b.elem_ty.rust_type()));
-        }
-        for s in &sig.scalar_params {
-            ffi_params.push(format!("{}: {}", s.name, s.ty.rust_type()));
-        }
+        let mut ffi_params: Vec<String> = sig
+            .buf_params
+            .iter()
+            .map(|b| format!("{}: *mut {}", b.name, b.elem_ty.meta().rust))
+            .collect();
+        ffi_params.extend(
+            sig.scalar_params
+                .iter()
+                .map(|s| format!("{}: {}", s.name, s.ty.meta().rust)),
+        );
         out.push_str(&format!(
             "        pub fn {}({}) -> {};\n",
             sig.name,
             ffi_params.join(", "),
-            sig.ret_ty.rust_type()
+            sig.ret_ty.meta().rust
         ));
     }
     out.push_str("    }\n}\n\n");
@@ -1012,14 +996,14 @@ pub fn render_rust_wrapper(lib_name: &str, sigs: &[FfiFnSignature], cert: &Noble
         let mut call_args = Vec::new();
 
         for b in &sig.buf_params {
-            pub_params.push(format!("{}: &mut [{}]", b.name, b.elem_ty.rust_type()));
+            pub_params.push(format!("{}: &mut [{}]", b.name, b.elem_ty.meta().rust));
             call_args.push(format!("{}.as_mut_ptr()", b.name));
         }
         for (idx, s) in sig.scalar_params.iter().enumerate() {
             if sig.length_scalar_idx == Some(idx) {
                 call_args.push("__noble_len".to_string());
             } else {
-                pub_params.push(format!("{}: {}", s.name, s.ty.rust_type()));
+                pub_params.push(format!("{}: {}", s.name, s.ty.meta().rust));
                 call_args.push(s.name.clone());
             }
         }
@@ -1045,7 +1029,7 @@ pub fn render_rust_wrapper(lib_name: &str, sigs: &[FfiFnSignature], cert: &Noble
                 cert_b3 = cert.cert_blake3,
                 reason = reason,
                 params = pub_params.join(", "),
-                ret_ty = sig.ret_ty.rust_type(),
+                ret_ty = sig.ret_ty.meta().rust,
             ));
         } else {
             if sig.buf_params.is_empty() {
@@ -1068,7 +1052,7 @@ pub fn render_rust_wrapper(lib_name: &str, sigs: &[FfiFnSignature], cert: &Noble
                  pub fn {}({}) -> {} {{\n",
                 sig.name,
                 pub_params.join(", "),
-                sig.ret_ty.rust_type()
+                sig.ret_ty.meta().rust
             ));
         }
 
@@ -1272,10 +1256,10 @@ pub fn render_python_wrapper(
     for sig in sigs {
         let mut argtypes = Vec::new();
         for b in &sig.buf_params {
-            argtypes.push(format!("ctypes.POINTER({})", b.elem_ty.ctypes_scalar()));
+            argtypes.push(format!("ctypes.POINTER({})", b.elem_ty.meta().ctypes));
         }
         for s in &sig.scalar_params {
-            argtypes.push(s.ty.ctypes_scalar().to_string());
+            argtypes.push(s.ty.meta().ctypes.to_string());
         }
         out.push_str(&format!(
             "        self._lib.{fn_name}.argtypes = [{args}]\n\
@@ -1283,31 +1267,45 @@ pub fn render_python_wrapper(
             fn_name = sig.name,
             args = argtypes.join(", "),
             pad = "        ",
-            ret = sig.ret_ty.ctypes_scalar(),
+            ret = sig.ret_ty.meta().ctypes,
         ));
     }
 
-    for sig in sigs {
-        let mut method_params = vec!["self".to_string()];
-        let mut call_args = Vec::new();
-        for b in &sig.buf_params {
-            method_params.push(format!("{}: Any", b.name));
-            call_args.push(format!("_buf_{}", b.name));
+    let format_py_params = |sig: &FfiFnSignature, include_self: bool| -> Vec<String> {
+        let mut params = Vec::new();
+        if include_self {
+            params.push("self".to_string());
         }
+        params.extend(sig.buf_params.iter().map(|b| format!("{}: Any", b.name)));
         for (idx, s) in sig.scalar_params.iter().enumerate() {
             if sig.length_scalar_idx == Some(idx) {
-                method_params.push(format!("{}: int | None = None", s.name));
+                params.push(format!("{}: int | None = None", s.name));
+            } else {
+                params.push(format!("{}: {}", s.name, s.ty.meta().py));
+            }
+        }
+        params
+    };
+
+    for sig in sigs {
+        let method_params = format_py_params(sig, true);
+        let mut call_args: Vec<String> = sig
+            .buf_params
+            .iter()
+            .map(|b| format!("_buf_{}", b.name))
+            .collect();
+        for (idx, s) in sig.scalar_params.iter().enumerate() {
+            if sig.length_scalar_idx == Some(idx) {
                 call_args.push(format!("ctypes.c_int64(_count_{})", s.name));
             } else {
-                method_params.push(format!("{}: {}", s.name, s.ty.py_hint()));
-                call_args.push(format!("{}({})", s.ty.ctypes_scalar(), s.name));
+                call_args.push(format!("{}({})", s.ty.meta().ctypes, s.name));
             }
         }
         out.push_str(&format!(
             "\n    def {}({}) -> {}:\n",
             sig.name,
             method_params.join(", "),
-            sig.ret_ty.py_hint()
+            sig.ret_ty.meta().py
         ));
 
         for b in &sig.buf_params {
@@ -1388,7 +1386,7 @@ pub fn render_python_wrapper(
 
         out.push_str(&format!(
             "        return {cast}(self._lib.{fn_name}({args}))\n",
-            cast = sig.ret_ty.py_cast(),
+            cast = sig.ret_ty.meta().py,
             fn_name = sig.name,
             args = call_args.join(", "),
         ));
@@ -1407,20 +1405,13 @@ pub fn render_python_wrapper(
     ));
 
     for sig in sigs {
-        let mut fn_params = Vec::new();
-        let mut fwd_args = Vec::new();
-        for b in &sig.buf_params {
-            fn_params.push(format!("{}: Any", b.name));
-            fwd_args.push(b.name.clone());
-        }
-        for (idx, s) in sig.scalar_params.iter().enumerate() {
-            if sig.length_scalar_idx == Some(idx) {
-                fn_params.push(format!("{}: int | None = None", s.name));
-            } else {
-                fn_params.push(format!("{}: {}", s.name, s.ty.py_hint()));
-            }
-            fwd_args.push(s.name.clone());
-        }
+        let fn_params = format_py_params(sig, false);
+        let fwd_args: Vec<&str> = sig
+            .buf_params
+            .iter()
+            .map(|b| b.name.as_str())
+            .chain(sig.scalar_params.iter().map(|s| s.name.as_str()))
+            .collect();
         out.push_str(&format!(
             concat!(
                 "\n\ndef {fn_name}({params}) -> {ret}:\n",
@@ -1428,7 +1419,7 @@ pub fn render_python_wrapper(
             ),
             fn_name = sig.name,
             params = fn_params.join(", "),
-            ret = sig.ret_ty.py_hint(),
+            ret = sig.ret_ty.meta().py,
             fwd = fwd_args.join(", "),
         ));
     }
@@ -1468,14 +1459,8 @@ pub fn run_build_ffi(args: &BuildFfiArgs) -> Result<serde_json::Value, String> {
         return Err("invalid --lib-name: must contain alphanumeric characters".into());
     }
 
-    let llvm21_bin_dir = env_or(
-        "NOBLE_LLVM21_BIN_DIR",
-        "",
-    );
-    let clang_bin = env_or(
-        "NOBLE_CLANG_BIN",
-        "clang",
-    );
+    let llvm21_bin_dir = env_or("NOBLE_LLVM21_BIN_DIR", "");
+    let clang_bin = env_or("NOBLE_CLANG_BIN", "clang");
     let alive_tv_bin = std::env::var("ALIVE_TV_BIN")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -1484,9 +1469,7 @@ pub fn run_build_ffi(args: &BuildFfiArgs) -> Result<serde_json::Value, String> {
                 .ok()
                 .filter(|s| !s.trim().is_empty())
         })
-        .unwrap_or_else(|| {
-            "alive-tv".to_string()
-        });
+        .unwrap_or_else(|| "alive-tv".to_string());
 
     let opt_bin = format!("{llvm21_bin_dir}/opt");
     let llc_bin = format!("{llvm21_bin_dir}/llc");
@@ -1684,83 +1667,119 @@ pub fn run_build_ffi(args: &BuildFfiArgs) -> Result<serde_json::Value, String> {
             Ok(json)
         };
 
-    let link_shared = |note_obj: &Path| -> Result<Vec<u8>, String> {
-        let (src, _sout, serr) = run_cmd_capture(
-            &clang_bin,
-            &[
-                "-shared",
-                "-fPIC",
-                obj_path.to_str().unwrap_or_default(),
-                note_obj.to_str().unwrap_or_default(),
-                "-o",
-                so_path.to_str().unwrap_or_default(),
-            ],
+    struct ConvergedElfArtifact {
+        cert: NobleFfiCert,
+        cert_json: String,
+        bytes: Vec<u8>,
+        link_passes: u32,
+        text_size: u64,
+        text_blake3: String,
+        exec_blake3: String,
+    }
+
+    let extract_elf_digests =
+        |bytes: &[u8],
+         label: &str|
+         -> Result<(u64, String, BTreeMap<String, SectionDigest>, String), String> {
+            let text = extract_elf64_section(bytes, ELF_TEXT_SECTION)
+                .map_err(|e| format!("{label} .text extraction failed: {e}"))?;
+            let text_size = text.data.len() as u64;
+            let text_blake3 = hash_elf_text_bytes(text.data);
+            let (exec_sections, exec_blake3) = collect_exec_sections(bytes)
+                .map_err(|e| format!("{label} exec-sections extraction failed: {e}"))?;
+            Ok((text_size, text_blake3, exec_sections, exec_blake3))
+        };
+
+    let placeholder_cert = make_cert("0".repeat(64), 0, BTreeMap::new(), "0".repeat(64))?;
+
+    let link_and_converge = |link_flags: &[&str],
+                             link_err_label: &str,
+                             extract_label: &str,
+                             out_path: &Path,
+                             asm_p: &Path,
+                             note_obj_p: &Path|
+     -> Result<ConvergedElfArtifact, String> {
+        let link_once = |note_obj: &Path| -> Result<Vec<u8>, String> {
+            let mut cmd_args: Vec<&str> = link_flags.to_vec();
+            cmd_args.push(obj_path.to_str().unwrap_or_default());
+            cmd_args.push(note_obj.to_str().unwrap_or_default());
+            cmd_args.push("-o");
+            cmd_args.push(out_path.to_str().unwrap_or_default());
+            let (rc, _out, err) = run_cmd_capture(&clang_bin, &cmd_args)?;
+            if rc != 0 {
+                return Err(format!("{link_err_label} failed: {err}"));
+            }
+            std::fs::read(out_path).map_err(|e| e.to_string())
+        };
+
+        let _ = assemble_cert_note(&placeholder_cert, asm_p, note_obj_p)?;
+        let pass1_bytes = link_once(note_obj_p)?;
+        let (mut text_size, mut text_blake3, mut exec_sections, mut exec_blake3) =
+            extract_elf_digests(&pass1_bytes, &format!("Pass 1 {extract_label}"))?;
+
+        let mut cert = make_cert(
+            text_blake3.clone(),
+            text_size,
+            exec_sections.clone(),
+            exec_blake3.clone(),
         )?;
-        if src != 0 {
-            return Err(format!("clang -shared link failed: {serr}"));
+        let mut cert_json = assemble_cert_note(&cert, asm_p, note_obj_p)?;
+        let mut bytes = link_once(note_obj_p)?;
+        let mut link_passes: u32 = 2;
+
+        for _ in 0..4 {
+            let (cur_size, cur_blake3, cur_exec_sections, cur_exec_blake3) =
+                extract_elf_digests(&bytes, &format!("Pass {link_passes} {extract_label}"))?;
+            if cur_size == cert.text_size_bytes
+                && cur_blake3 == cert.text_blake3
+                && cur_exec_sections == cert.exec_sections
+                && cur_exec_blake3 == cert.exec_sections_blake3
+            {
+                break;
+            }
+            text_size = cur_size;
+            text_blake3 = cur_blake3;
+            exec_sections = cur_exec_sections;
+            exec_blake3 = cur_exec_blake3;
+            cert = make_cert(
+                text_blake3.clone(),
+                text_size,
+                exec_sections.clone(),
+                exec_blake3.clone(),
+            )?;
+            cert_json = assemble_cert_note(&cert, asm_p, note_obj_p)?;
+            bytes = link_once(note_obj_p)?;
+            link_passes += 1;
         }
-        std::fs::read(&so_path).map_err(|e| e.to_string())
+
+        Ok(ConvergedElfArtifact {
+            cert,
+            cert_json,
+            bytes,
+            link_passes,
+            text_size,
+            text_blake3,
+            exec_blake3,
+        })
     };
 
-    // Pass 1: link with placeholder receipt to measure exact linked `.text` & all execution-relevant sections.
-    let placeholder_cert = make_cert("0".repeat(64), 0, BTreeMap::new(), "0".repeat(64))?;
-    let _ = assemble_cert_note(&placeholder_cert, &cert_asm_path, &cert_obj_path)?;
-    let pass1_so_bytes = link_shared(&cert_obj_path)?;
-    let pass1_text = extract_elf64_section(&pass1_so_bytes, ELF_TEXT_SECTION)
-        .map_err(|e| format!("Pass 1 ELF .text extraction failed: {e}"))?;
-    let mut target_text_size = pass1_text.data.len() as u64;
-    let mut target_text_blake3 = hash_elf_text_bytes(pass1_text.data);
-    let (mut target_exec_sections, mut target_exec_blake3) = collect_exec_sections(&pass1_so_bytes)
-        .map_err(|e| format!("Pass 1 ELF exec-sections extraction failed: {e}"))?;
-
-    // Pass 2 (+ bounded fixed-point stabilization when note length shifts section offsets).
-    let mut cert = make_cert(
-        target_text_blake3.clone(),
-        target_text_size,
-        target_exec_sections.clone(),
-        target_exec_blake3.clone(),
+    let shared_art = link_and_converge(
+        &["-shared", "-fPIC"],
+        "clang -shared link",
+        "ELF",
+        &so_path,
+        &cert_asm_path,
+        &cert_obj_path,
     )?;
-    let mut cert_json = assemble_cert_note(&cert, &cert_asm_path, &cert_obj_path)?;
-    let mut so_bytes = link_shared(&cert_obj_path)?;
-    let mut link_passes: u32 = 2;
-
-    for _ in 0..4 {
-        let cur_text = extract_elf64_section(&so_bytes, ELF_TEXT_SECTION)
-            .map_err(|e| format!("Pass {link_passes} ELF .text extraction failed: {e}"))?;
-        let cur_size = cur_text.data.len() as u64;
-        let cur_blake3 = hash_elf_text_bytes(cur_text.data);
-        let (cur_exec_sections, cur_exec_blake3) = collect_exec_sections(&so_bytes)
-            .map_err(|e| format!("Pass {link_passes} ELF exec-sections extraction failed: {e}"))?;
-        if cur_size == cert.text_size_bytes
-            && cur_blake3 == cert.text_blake3
-            && cur_exec_sections == cert.exec_sections
-            && cur_exec_blake3 == cert.exec_sections_blake3
-        {
-            break;
-        }
-        target_text_size = cur_size;
-        target_text_blake3 = cur_blake3;
-        target_exec_sections = cur_exec_sections;
-        target_exec_blake3 = cur_exec_blake3;
-        cert = make_cert(
-            target_text_blake3.clone(),
-            target_text_size,
-            target_exec_sections.clone(),
-            target_exec_blake3.clone(),
-        )?;
-        cert_json = assemble_cert_note(&cert, &cert_asm_path, &cert_obj_path)?;
-        so_bytes = link_shared(&cert_obj_path)?;
-        link_passes += 1;
-    }
+    let cert = shared_art.cert;
+    let cert_json = shared_art.cert_json;
+    let so_bytes = shared_art.bytes;
+    let link_passes = shared_art.link_passes;
 
     // Fail-closed self-verification of final `lib<name>.so` covering `.text`, ALL execution-relevant
     // sections, per-function Alive2 scope consistency, and expected receipt/exec hashes!
-    let final_text = extract_elf64_section(&so_bytes, ELF_TEXT_SECTION)
-        .map_err(|e| format!("final ELF .text extraction failed: {e}"))?;
-    let final_text_blake3 = hash_elf_text_bytes(final_text.data);
-    let final_text_size = final_text.data.len() as u64;
-    let (final_exec_sections, final_exec_blake3) = collect_exec_sections(&so_bytes)
-        .map_err(|e| format!("final ELF exec-sections extraction failed: {e}"))?;
+    let (final_text_size, final_text_blake3, final_exec_sections, final_exec_blake3) =
+        extract_elf_digests(&so_bytes, "final ELF")?;
     if final_text_blake3 != cert.text_blake3
         || final_text_size != cert.text_size_bytes
         || final_exec_sections != cert.exec_sections
@@ -1789,71 +1808,19 @@ pub fn run_build_ffi(args: &BuildFfiArgs) -> Result<serde_json::Value, String> {
     let obj_cert_obj_path = args.out_dir.join(format!("{lib_name}.obj_cert.o"));
     let certified_obj_path = args.out_dir.join(format!("{lib_name}.certified.o"));
 
-    let link_relocatable = |note_obj: &Path| -> Result<Vec<u8>, String> {
-        let (r_rc, _r_out, r_err) = run_cmd_capture(
-            &clang_bin,
-            &[
-                "-r",
-                "-nostdlib",
-                obj_path.to_str().unwrap_or_default(),
-                note_obj.to_str().unwrap_or_default(),
-                "-o",
-                certified_obj_path.to_str().unwrap_or_default(),
-            ],
-        )?;
-        if r_rc != 0 {
-            return Err(format!("relocatable link for certified .o failed: {r_err}"));
-        }
-        std::fs::read(&certified_obj_path).map_err(|e| e.to_string())
-    };
-
-    // Pass 1 relocatable link with placeholder receipt -> extract exact sections of `<name>.certified.o`.
-    let _ = assemble_cert_note(&placeholder_cert, &obj_cert_asm_path, &obj_cert_obj_path)?;
-    let pass1_obj_bytes = link_relocatable(&obj_cert_obj_path)?;
-    let pass1_obj_text = extract_elf64_section(&pass1_obj_bytes, ELF_TEXT_SECTION)
-        .map_err(|e| format!("Pass 1 certified .o .text extraction failed: {e}"))?;
-    let mut obj_text_size = pass1_obj_text.data.len() as u64;
-    let mut obj_text_blake3 = hash_elf_text_bytes(pass1_obj_text.data);
-    let (mut obj_exec_sections, mut obj_exec_blake3) = collect_exec_sections(&pass1_obj_bytes)
-        .map_err(|e| format!("Pass 1 certified .o exec-sections extraction failed: {e}"))?;
-
-    // Pass 2 relocatable link (+ fixed-point stabilization).
-    let mut obj_cert = make_cert(
-        obj_text_blake3.clone(),
-        obj_text_size,
-        obj_exec_sections.clone(),
-        obj_exec_blake3.clone(),
+    let obj_art = link_and_converge(
+        &["-r", "-nostdlib"],
+        "relocatable link for certified .o",
+        "certified .o",
+        &certified_obj_path,
+        &obj_cert_asm_path,
+        &obj_cert_obj_path,
     )?;
-    let _ = assemble_cert_note(&obj_cert, &obj_cert_asm_path, &obj_cert_obj_path)?;
-    let mut certified_obj_bytes = link_relocatable(&obj_cert_obj_path)?;
-
-    for _ in 0..4 {
-        let cur_text = extract_elf64_section(&certified_obj_bytes, ELF_TEXT_SECTION)
-            .map_err(|e| format!("certified .o .text extraction failed: {e}"))?;
-        let cur_size = cur_text.data.len() as u64;
-        let cur_blake3 = hash_elf_text_bytes(cur_text.data);
-        let (cur_exec_sections, cur_exec_blake3) = collect_exec_sections(&certified_obj_bytes)
-            .map_err(|e| format!("certified .o exec-sections extraction failed: {e}"))?;
-        if cur_size == obj_cert.text_size_bytes
-            && cur_blake3 == obj_cert.text_blake3
-            && cur_exec_sections == obj_cert.exec_sections
-            && cur_exec_blake3 == obj_cert.exec_sections_blake3
-        {
-            break;
-        }
-        obj_text_size = cur_size;
-        obj_text_blake3 = cur_blake3;
-        obj_exec_sections = cur_exec_sections;
-        obj_exec_blake3 = cur_exec_blake3;
-        obj_cert = make_cert(
-            obj_text_blake3.clone(),
-            obj_text_size,
-            obj_exec_sections.clone(),
-            obj_exec_blake3.clone(),
-        )?;
-        let _ = assemble_cert_note(&obj_cert, &obj_cert_asm_path, &obj_cert_obj_path)?;
-        certified_obj_bytes = link_relocatable(&obj_cert_obj_path)?;
-    }
+    let obj_cert = obj_art.cert;
+    let certified_obj_bytes = obj_art.bytes;
+    let obj_text_size = obj_art.text_size;
+    let obj_text_blake3 = obj_art.text_blake3;
+    let obj_exec_blake3 = obj_art.exec_blake3;
 
     verify_elf_bytes_with_expectations(
         &certified_obj_bytes,
@@ -1927,4 +1894,3 @@ pub fn run_build_ffi(args: &BuildFfiArgs) -> Result<serde_json::Value, String> {
         "elapsed_ms": t0.elapsed().as_millis() as u64,
     }))
 }
-

@@ -250,67 +250,27 @@ impl BinaryOp {
 
     #[inline]
     fn eval_slice(self, lhs: &[i64], rhs: &[i64], out: &mut [i64]) {
+        #[inline(always)]
+        fn apply(lhs: &[i64], rhs: &[i64], out: &mut [i64], f: impl Fn(i64, i64) -> i64) {
+            for ((o, &a), &b) in out.iter_mut().zip(lhs.iter()).zip(rhs.iter()) {
+                *o = f(a, b);
+            }
+        }
         match self {
-            Self::Add => {
-                for ((o, &a), &b) in out.iter_mut().zip(lhs.iter()).zip(rhs.iter()) {
-                    *o = a.wrapping_add(b);
-                }
-            }
-            Self::Sub => {
-                for ((o, &a), &b) in out.iter_mut().zip(lhs.iter()).zip(rhs.iter()) {
-                    *o = a.wrapping_sub(b);
-                }
-            }
-            Self::Mul => {
-                for ((o, &a), &b) in out.iter_mut().zip(lhs.iter()).zip(rhs.iter()) {
-                    *o = a.wrapping_mul(b);
-                }
-            }
-            Self::Xor => {
-                for ((o, &a), &b) in out.iter_mut().zip(lhs.iter()).zip(rhs.iter()) {
-                    *o = a ^ b;
-                }
-            }
-            Self::And => {
-                for ((o, &a), &b) in out.iter_mut().zip(lhs.iter()).zip(rhs.iter()) {
-                    *o = a & b;
-                }
-            }
-            Self::Or => {
-                for ((o, &a), &b) in out.iter_mut().zip(lhs.iter()).zip(rhs.iter()) {
-                    *o = a | b;
-                }
-            }
-            Self::Shl => {
-                for ((o, &a), &b) in out.iter_mut().zip(lhs.iter()).zip(rhs.iter()) {
-                    *o = a.wrapping_shl((b & 63) as u32);
-                }
-            }
-            Self::Shr => {
-                for ((o, &a), &b) in out.iter_mut().zip(lhs.iter()).zip(rhs.iter()) {
-                    *o = ((a as u64).wrapping_shr((b & 63) as u32)) as i64;
-                }
-            }
-            Self::Lt => {
-                for ((o, &a), &b) in out.iter_mut().zip(lhs.iter()).zip(rhs.iter()) {
-                    *o = i64::from(a < b);
-                }
-            }
-            Self::Gt => {
-                for ((o, &a), &b) in out.iter_mut().zip(lhs.iter()).zip(rhs.iter()) {
-                    *o = i64::from(a > b);
-                }
-            }
-            Self::Ult => {
-                for ((o, &a), &b) in out.iter_mut().zip(lhs.iter()).zip(rhs.iter()) {
-                    *o = i64::from((a as u64) < (b as u64));
-                }
-            }
-            Self::Eq => {
-                for ((o, &a), &b) in out.iter_mut().zip(lhs.iter()).zip(rhs.iter()) {
-                    *o = i64::from(a == b);
-                }
-            }
+            Self::Add => apply(lhs, rhs, out, i64::wrapping_add),
+            Self::Sub => apply(lhs, rhs, out, i64::wrapping_sub),
+            Self::Mul => apply(lhs, rhs, out, i64::wrapping_mul),
+            Self::Xor => apply(lhs, rhs, out, |a, b| a ^ b),
+            Self::And => apply(lhs, rhs, out, |a, b| a & b),
+            Self::Or => apply(lhs, rhs, out, |a, b| a | b),
+            Self::Shl => apply(lhs, rhs, out, |a, b| a.wrapping_shl((b & 63) as u32)),
+            Self::Shr => apply(lhs, rhs, out, |a, b| {
+                ((a as u64).wrapping_shr((b & 63) as u32)) as i64
+            }),
+            Self::Lt => apply(lhs, rhs, out, |a, b| i64::from(a < b)),
+            Self::Gt => apply(lhs, rhs, out, |a, b| i64::from(a > b)),
+            Self::Ult => apply(lhs, rhs, out, |a, b| i64::from((a as u64) < (b as u64))),
+            Self::Eq => apply(lhs, rhs, out, |a, b| i64::from(a == b)),
         }
     }
 }
@@ -490,22 +450,15 @@ fn resolve_var_cost(mode: SearchMode, prior: Option<&SearchPrior>, name: &str) -
     match mode {
         SearchMode::Unguided => 1.0,
         SearchMode::PriorGuided => match prior {
-            Some(p) if !p.var_costs.is_empty() => {
-                if let Some(&v) = p.var_costs.get(name) {
-                    return clamp_prior_cost(v);
-                }
-                if let Some(stripped) = name.strip_prefix('%') {
-                    if let Some(&v) = p.var_costs.get(stripped) {
-                        return clamp_prior_cost(v);
-                    }
-                } else {
-                    let prefixed = format!("%{name}");
-                    if let Some(&v) = p.var_costs.get(&prefixed) {
-                        return clamp_prior_cost(v);
-                    }
-                }
-                DEFAULT_MISSING_PRIOR_COST
-            }
+            Some(p) if !p.var_costs.is_empty() => p
+                .var_costs
+                .get(name)
+                .copied()
+                .or_else(|| match name.strip_prefix('%') {
+                    Some(stripped) => p.var_costs.get(stripped).copied(),
+                    None => p.var_costs.get(&format!("%{name}")).copied(),
+                })
+                .map_or(DEFAULT_MISSING_PRIOR_COST, clamp_prior_cost),
             _ => 1.0,
         },
     }
@@ -540,78 +493,44 @@ fn is_nontrivial_bool_vec(v: &[i64]) -> bool {
     false
 }
 
-/// Topological post-order DAG emission to valid `noble-ssa/0` without duplicating shared nodes.
-fn emit_ssa_dag(
-    fn_name: &str,
-    param_names: &[String],
-    arena: &[ExprNode],
-    root_id: usize,
-) -> String {
-    let mut emitted: HashMap<usize, String> = HashMap::new();
-    let mut used_names: HashSet<String> = param_names.iter().cloned().collect();
-    let mut lines: Vec<String> = Vec::new();
-    let mut next_tmp: usize = 0;
+struct SsaDagEmitter<'a> {
+    param_names: &'a [String],
+    arena: &'a [ExprNode],
+    emitted: HashMap<usize, String>,
+    used_names: HashSet<String>,
+    lines: Vec<String>,
+    next_tmp: usize,
+}
 
-    fn fresh_tmp(next_tmp: &mut usize, used_names: &mut HashSet<String>) -> String {
+impl<'a> SsaDagEmitter<'a> {
+    fn fresh_tmp(&mut self) -> String {
         loop {
-            let cand = format!("%t{}", *next_tmp);
-            *next_tmp += 1;
-            if used_names.insert(cand.clone()) {
+            let cand = format!("%t{}", self.next_tmp);
+            self.next_tmp += 1;
+            if self.used_names.insert(cand.clone()) {
                 return cand;
             }
         }
     }
 
-    fn emit_node(
-        node_id: usize,
-        param_names: &[String],
-        arena: &[ExprNode],
-        emitted: &mut HashMap<usize, String>,
-        used_names: &mut HashSet<String>,
-        lines: &mut Vec<String>,
-        next_tmp: &mut usize,
-    ) -> String {
-        if let Some(existing) = emitted.get(&node_id) {
+    fn emit_node(&mut self, node_id: usize) -> String {
+        if let Some(existing) = self.emitted.get(&node_id) {
             return existing.clone();
         }
-        let repr = match arena[node_id].kind {
-            ExprKind::Param(idx) => param_names[idx].clone(),
+        let repr = match self.arena[node_id].kind {
+            ExprKind::Param(idx) => self.param_names[idx].clone(),
             ExprKind::Const(c) => c.to_string(),
             ExprKind::Unary { op, arg } => {
-                let a = emit_node(
-                    arg,
-                    param_names,
-                    arena,
-                    emitted,
-                    used_names,
-                    lines,
-                    next_tmp,
-                );
-                let dst = fresh_tmp(next_tmp, used_names);
-                lines.push(format!("  {dst} = {} {a}", op.name()));
+                let a = self.emit_node(arg);
+                let dst = self.fresh_tmp();
+                self.lines.push(format!("  {dst} = {} {a}", op.name()));
                 dst
             }
             ExprKind::Binary { op, lhs, rhs } => {
-                let l = emit_node(
-                    lhs,
-                    param_names,
-                    arena,
-                    emitted,
-                    used_names,
-                    lines,
-                    next_tmp,
-                );
-                let r = emit_node(
-                    rhs,
-                    param_names,
-                    arena,
-                    emitted,
-                    used_names,
-                    lines,
-                    next_tmp,
-                );
-                let dst = fresh_tmp(next_tmp, used_names);
-                lines.push(format!("  {dst} = {} {l}, {r}", op.name()));
+                let l = self.emit_node(lhs);
+                let r = self.emit_node(rhs);
+                let dst = self.fresh_tmp();
+                self.lines.push(format!("  {dst} = {} {l}, {r}", op.name()));
                 dst
             }
             ExprKind::If {
@@ -619,53 +538,37 @@ fn emit_ssa_dag(
                 then_br,
                 else_br,
             } => {
-                let c = emit_node(
-                    cond,
-                    param_names,
-                    arena,
-                    emitted,
-                    used_names,
-                    lines,
-                    next_tmp,
-                );
-                let t = emit_node(
-                    then_br,
-                    param_names,
-                    arena,
-                    emitted,
-                    used_names,
-                    lines,
-                    next_tmp,
-                );
-                let e = emit_node(
-                    else_br,
-                    param_names,
-                    arena,
-                    emitted,
-                    used_names,
-                    lines,
-                    next_tmp,
-                );
-                let dst = fresh_tmp(next_tmp, used_names);
-                lines.push(format!(
+                let c = self.emit_node(cond);
+                let t = self.emit_node(then_br);
+                let e = self.emit_node(else_br);
+                let dst = self.fresh_tmp();
+                self.lines.push(format!(
                     "  {dst} = if {c} {{ yield {t} }} else {{ yield {e} }}"
                 ));
                 dst
             }
         };
-        emitted.insert(node_id, repr.clone());
+        self.emitted.insert(node_id, repr.clone());
         repr
     }
+}
 
-    let out_val = emit_node(
-        root_id,
+/// Topological post-order DAG emission to valid `noble-ssa/0` without duplicating shared nodes.
+fn emit_ssa_dag(
+    fn_name: &str,
+    param_names: &[String],
+    arena: &[ExprNode],
+    root_id: usize,
+) -> String {
+    let mut emitter = SsaDagEmitter {
         param_names,
         arena,
-        &mut emitted,
-        &mut used_names,
-        &mut lines,
-        &mut next_tmp,
-    );
+        emitted: HashMap::new(),
+        used_names: param_names.iter().cloned().collect(),
+        lines: Vec::new(),
+        next_tmp: 0,
+    };
+    let out_val = emitter.emit_node(root_id);
 
     let params_sig = param_names
         .iter()
@@ -673,7 +576,7 @@ fn emit_ssa_dag(
         .collect::<Vec<_>>()
         .join(", ");
     let mut src = format!("fn {fn_name}({params_sig}) -> i64 {{\n");
-    for line in lines {
+    for line in emitter.lines {
         src.push_str(&line);
         src.push('\n');
     }
@@ -727,37 +630,78 @@ impl<'a> SearchEngine<'a> {
         }
     }
 
-    fn compact_node_heap(&mut self) {
-        let keep = (self.max_heap / 2).max(1);
-        let mut entries: Vec<HeapEntry> = self.node_heap.drain().collect();
+    fn compact_min_heap<T: Ord>(
+        heap: &mut BinaryHeap<T>,
+        max_heap: usize,
+        cutoff: &mut f64,
+        cost_of: impl Fn(&T) -> f64,
+        cmp_asc: impl Fn(&T, &T) -> std::cmp::Ordering,
+    ) {
+        let keep = (max_heap / 2).max(1);
+        let mut entries: Vec<T> = heap.drain().collect();
         if entries.len() > keep {
-            entries.select_nth_unstable_by(keep, |a, b| {
+            entries.select_nth_unstable_by(keep, cmp_asc);
+            entries.truncate(keep);
+            if let Some(max_kept) = entries.iter().map(cost_of).reduce(f64::max) {
+                *cutoff = (*cutoff).min(max_kept);
+            }
+        }
+        *heap = BinaryHeap::from(entries);
+    }
+
+    fn compact_node_heap(&mut self) {
+        Self::compact_min_heap(
+            &mut self.node_heap,
+            self.max_heap,
+            &mut self.heap_cost_cutoff,
+            |e| e.cost,
+            |a, b| {
                 a.cost
                     .total_cmp(&b.cost)
                     .then_with(|| a.seq.cmp(&b.seq))
                     .then_with(|| a.node_id.cmp(&b.node_id))
-            });
-            entries.truncate(keep);
-            if let Some(max_kept) = entries.iter().map(|e| e.cost).reduce(f64::max) {
-                self.heap_cost_cutoff = self.heap_cost_cutoff.min(max_kept);
-            }
-        }
-        self.node_heap = BinaryHeap::from(entries);
+            },
+        );
     }
 
     fn compact_cursor_heap(&mut self) {
-        let keep = (self.max_heap / 2).max(1);
-        let mut entries: Vec<CursorEntry> = self.cursor_heap.drain().collect();
-        if entries.len() > keep {
-            entries.select_nth_unstable_by(keep, |a, b| {
-                a.cost.total_cmp(&b.cost).then_with(|| a.seq.cmp(&b.seq))
-            });
-            entries.truncate(keep);
-            if let Some(max_kept) = entries.iter().map(|e| e.cost).reduce(f64::max) {
-                self.heap_cost_cutoff = self.heap_cost_cutoff.min(max_kept);
-            }
-        }
-        self.cursor_heap = BinaryHeap::from(entries);
+        Self::compact_min_heap(
+            &mut self.cursor_heap,
+            self.max_heap,
+            &mut self.heap_cost_cutoff,
+            |e| e.cost,
+            |a, b| a.cost.total_cmp(&b.cost).then_with(|| a.seq.cmp(&b.seq)),
+        );
+    }
+
+    #[inline]
+    fn node_metrics(&self, id: usize) -> (usize, f64, usize) {
+        let n = &self.arena[id];
+        (n.depth, n.cost, n.ast_size)
+    }
+
+    fn eval_and_submit_binary(
+        &mut self,
+        op: BinaryOp,
+        lhs: usize,
+        rhs: usize,
+        child_ast_size: usize,
+        child_depth: usize,
+        child_cost: f64,
+        is_bool: bool,
+    ) -> Option<usize> {
+        op.eval_slice(
+            &self.arena[lhs].eval_vec,
+            &self.arena[rhs].eval_vec,
+            &mut self.scratch_eval,
+        );
+        self.submit_scratch_candidate(
+            ExprKind::Binary { op, lhs, rhs },
+            child_ast_size,
+            child_depth,
+            child_cost,
+            is_bool,
+        )
     }
 
     fn build_result(
@@ -967,10 +911,7 @@ impl<'a> SearchEngine<'a> {
         match entry.kind {
             CursorKind::Unary { e_id, op_idx } => {
                 let (uop, op_cost) = self.unary_ops[op_idx];
-                let (e_depth, e_cost, e_ast_size) = {
-                    let e = &self.arena[e_id];
-                    (e.depth, e.cost, e.ast_size)
-                };
+                let (e_depth, e_cost, e_ast_size) = self.node_metrics(e_id);
                 if op_idx + 1 < self.unary_ops.len() {
                     let next_op_cost = self.unary_ops[op_idx + 1].1;
                     self.push_cursor(
@@ -999,10 +940,7 @@ impl<'a> SearchEngine<'a> {
                 let (bop, op_cost) = self.binary_ops[op_idx];
                 let is_comm = bop.is_commutative();
                 let is_bool = bop.is_bool_op();
-                let (e_depth, e_cost, e_ast_size) = {
-                    let e = &self.arena[e_id];
-                    (e.depth, e.cost, e.ast_size)
-                };
+                let (e_depth, e_cost, e_ast_size) = self.node_metrics(e_id);
 
                 // Lazily chain next binary op for `e_id` only when this op reaches the frontier.
                 if bi == 0 && op_idx + 1 < self.binary_ops.len() {
@@ -1020,27 +958,17 @@ impl<'a> SearchEngine<'a> {
                 }
 
                 let other_id = self.accepted_bank[bi];
-                let (other_depth, other_cost, other_ast_size) = {
-                    let o = &self.arena[other_id];
-                    (o.depth, o.cost, o.ast_size)
-                };
+                let (other_depth, other_cost, other_ast_size) = self.node_metrics(other_id);
                 let child_depth = e_depth.max(other_depth) + 1;
                 if child_depth <= self.max_depth {
                     let child_cost = e_cost + other_cost + op_cost;
                     let child_ast_size = e_ast_size + other_ast_size + 1;
 
                     // (e, other)
-                    bop.eval_slice(
-                        &self.arena[e_id].eval_vec,
-                        &self.arena[other_id].eval_vec,
-                        &mut self.scratch_eval,
-                    );
-                    if let Some(win) = self.submit_scratch_candidate(
-                        ExprKind::Binary {
-                            op: bop,
-                            lhs: e_id,
-                            rhs: other_id,
-                        },
+                    if let Some(win) = self.eval_and_submit_binary(
+                        bop,
+                        e_id,
+                        other_id,
                         child_ast_size,
                         child_depth,
                         child_cost,
@@ -1054,17 +982,10 @@ impl<'a> SearchEngine<'a> {
 
                     // (other, e) for non-commutative ops when other != e
                     if !is_comm && other_id != e_id {
-                        bop.eval_slice(
-                            &self.arena[other_id].eval_vec,
-                            &self.arena[e_id].eval_vec,
-                            &mut self.scratch_eval,
-                        );
-                        if let Some(win) = self.submit_scratch_candidate(
-                            ExprKind::Binary {
-                                op: bop,
-                                lhs: other_id,
-                                rhs: e_id,
-                            },
+                        if let Some(win) = self.eval_and_submit_binary(
+                            bop,
+                            other_id,
+                            e_id,
                             child_ast_size,
                             child_depth,
                             child_cost,
@@ -1177,19 +1098,10 @@ impl<'a> SearchEngine<'a> {
         let idx = range.start;
         let max_excl = range.end;
         let icost = self.if_cost.unwrap_or(1.0);
-        let (c_depth, c_cost, c_ast_size) = {
-            let c = &self.arena[c_id];
-            (c.depth, c.cost, c.ast_size)
-        };
-        let (fixed_depth, fixed_cost, fixed_ast_size) = {
-            let f = &self.arena[fixed_id];
-            (f.depth, f.cost, f.ast_size)
-        };
+        let (c_depth, c_cost, c_ast_size) = self.node_metrics(c_id);
+        let (fixed_depth, fixed_cost, fixed_ast_size) = self.node_metrics(fixed_id);
         let other_id = self.accepted_bank[idx];
-        let (other_depth, other_cost, other_ast_size) = {
-            let o = &self.arena[other_id];
-            (o.depth, o.cost, o.ast_size)
-        };
+        let (other_depth, other_cost, other_ast_size) = self.node_metrics(other_id);
         let child_depth = c_depth.max(fixed_depth).max(other_depth) + 1;
         if child_depth <= self.max_depth {
             let child_cost = c_cost + fixed_cost + other_cost + icost;

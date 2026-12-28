@@ -30,8 +30,8 @@ use crate::x86_typed::{
     ShiftOp, TypedAsmProgram, X86EncodeError, X86ExtEncodeError,
 };
 use noble_ssa::block_params::{
-    BpBinOp, BpInstKind, BpOperand, FlatLoweredFn, FlatTerminator, ValidatedBlockParamFn,
-    lower_block_params_to_parallel_copies,
+    lower_block_params_to_parallel_copies, BpBinOp, BpInstKind, BpOperand, FlatLoweredFn,
+    FlatTerminator, ValidatedBlockParamFn,
 };
 use serde::{Deserialize, Serialize};
 
@@ -214,17 +214,17 @@ impl X86Emitter {
         }
     }
 
-    /// Emit `jmp rel32` targeting `target_label`.
-    fn emit_jmp(&mut self, target_label: &str) -> Result<(), BpDispatchError> {
+    /// Emit `jmp rel32` (`cc = None`) or `jcc rel32` (`cc = Some(cc)`) targeting `target_label`.
+    fn emit_branch(
+        &mut self,
+        cc: Option<CondCode>,
+        target_label: &str,
+    ) -> Result<(), BpDispatchError> {
         let target = self.block_label(target_label)?;
-        self.asm.jmp(target);
-        Ok(())
-    }
-
-    /// Emit `jne rel32` targeting `target_label`.
-    fn emit_jne(&mut self, target_label: &str) -> Result<(), BpDispatchError> {
-        let target = self.block_label(target_label)?;
-        self.asm.jcc(CondCode::Ne, target);
+        match cc {
+            None => self.asm.jmp(target),
+            Some(cond) => self.asm.jcc(cond, target),
+        }
         Ok(())
     }
 
@@ -327,12 +327,11 @@ fn assign_stack_slots(flat: &FlatLoweredFn) -> (BTreeMap<String, i32>, u32) {
 pub fn lower_bp_fn_to_x86_64(
     validated: &ValidatedBlockParamFn,
 ) -> Result<CompiledBpX86Fn, BpDispatchError> {
-    let flat = lower_block_params_to_parallel_copies(validated.func()).map_err(|e| {
-        BpDispatchError {
+    let flat =
+        lower_block_params_to_parallel_copies(validated.func()).map_err(|e| BpDispatchError {
             code: e.code,
             message: e.message,
-        }
-    })?;
+        })?;
     let param_count = u32::try_from(flat.params.len()).unwrap_or(u32::MAX);
     if noble_verified_cores::lower_core::check_dispatch_and_propagate_hash(
         param_count,
@@ -485,7 +484,7 @@ pub fn lower_flat_fn_to_x86_64(flat: &FlatLoweredFn) -> Result<CompiledBpX86Fn, 
         // Lower terminator.
         match &block.term {
             FlatTerminator::Br { target } => {
-                em.emit_jmp(target)?;
+                em.emit_branch(None, target)?;
             }
             FlatTerminator::Cbr {
                 cond,
@@ -494,8 +493,8 @@ pub fn lower_flat_fn_to_x86_64(flat: &FlatLoweredFn) -> Result<CompiledBpX86Fn, 
             } => {
                 em.emit_load_operand(Gpr::Rax, cond)?;
                 em.emit_base(RegAllocInst::TestSelf(Gpr::Rax));
-                em.emit_jne(then_target)?;
-                em.emit_jmp(else_target)?;
+                em.emit_branch(Some(CondCode::Ne), then_target)?;
+                em.emit_branch(None, else_target)?;
             }
             FlatTerminator::Ret { value } => {
                 em.emit_load_operand(Gpr::Rax, value)?;
@@ -602,6 +601,15 @@ pub fn execute_x86_64_bp_code(
             slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
         ]))
     };
+    let expect_modrm = |modrm: u8, expected: u8, what: &str| -> Result<(), BpDispatchError> {
+        if modrm != expected {
+            return Err(BpDispatchError::new(
+                E_BP_EXEC_INVALID_OPCODE,
+                format!("{what} modrm 0x{modrm:02x}"),
+            ));
+        }
+        Ok(())
+    };
 
     loop {
         if steps >= step_budget {
@@ -668,18 +676,13 @@ pub fn execute_x86_64_bp_code(
                         let modrm = *code.get(ip + 2).ok_or_else(|| {
                             BpDispatchError::new(E_BP_EXEC_OOB_IP, "truncated setcc")
                         })?;
-                        if modrm != 0xC0 {
-                            return Err(BpDispatchError::new(
-                                E_BP_EXEC_INVALID_OPCODE,
-                                format!("unexpected setcc modrm 0x{modrm:02x}"),
-                            ));
-                        }
+                        expect_modrm(modrm, 0xC0, "unexpected setcc")?;
                         let cond = match b1 {
-                            0x94 => zf,               // sete
-                            0x95 => !zf,              // setne
-                            0x9C => sf != of,         // setl
-                            0x9D => sf == of,         // setge
-                            0x9E => zf || (sf != of), // setle
+                            0x94 => zf,                // sete
+                            0x95 => !zf,               // setne
+                            0x9C => sf != of,          // setl
+                            0x9D => sf == of,          // setge
+                            0x9E => zf || (sf != of),  // setle
                             0x9F => !zf && (sf == of), // setg
                             _ => false,
                         };
@@ -756,12 +759,7 @@ pub fn execute_x86_64_bp_code(
                         let modrm = *code.get(ip + 2).ok_or_else(|| {
                             BpDispatchError::new(E_BP_EXEC_OOB_IP, "truncated sub rsp")
                         })?;
-                        if modrm != 0xEC {
-                            return Err(BpDispatchError::new(
-                                E_BP_EXEC_INVALID_OPCODE,
-                                format!("unsupported 0x81 modrm 0x{modrm:02x}"),
-                            ));
-                        }
+                        expect_modrm(modrm, 0xEC, "unsupported 0x81")?;
                         let imm = read_i32(code, ip + 3)?;
                         regs[4] = regs[4].wrapping_sub(i64::from(imm));
                         ip += 7;
@@ -955,38 +953,37 @@ impl ContractDescriptor {
             requires_isa_mask: old_isa,
         } = old;
 
+        let check_non_increasing =
+            |what: &str, new_v: u64, old_v: u64| -> Result<(), BpDispatchError> {
+                if new_v > old_v {
+                    return Err(BpDispatchError::new(
+                        E_SLOT_SUBSUMPTION_VIOLATION,
+                        format!("hot-swap {what} growth: {new_v} > {old_v}"),
+                    ));
+                }
+                Ok(())
+            };
+        let check_mask_subset =
+            |what: &str, new_m: u64, old_m: u64| -> Result<(), BpDispatchError> {
+                if (new_m & !old_m) != 0 {
+                    return Err(BpDispatchError::new(
+                        E_SLOT_SUBSUMPTION_VIOLATION,
+                        format!("hot-swap {what} escalation: new=0x{new_m:x} old=0x{old_m:x}"),
+                    ));
+                }
+                Ok(())
+            };
+
         if new_spec != old_spec {
             return Err(BpDispatchError::new(
                 E_SLOT_SUBSUMPTION_VIOLATION,
                 "hot-swap spec_id mismatch: new implementation does not satisfy the same pure spec",
             ));
         }
-        if new_stack > old_stack {
-            return Err(BpDispatchError::new(
-                E_SLOT_SUBSUMPTION_VIOLATION,
-                format!("hot-swap stack growth: {new_stack} > {old_stack}"),
-            ));
-        }
-        if new_steps > old_steps {
-            return Err(BpDispatchError::new(
-                E_SLOT_SUBSUMPTION_VIOLATION,
-                format!("hot-swap step budget growth: {new_steps} > {old_steps}"),
-            ));
-        }
-        if (*new_caps & !*old_caps) != 0 {
-            return Err(BpDispatchError::new(
-                E_SLOT_SUBSUMPTION_VIOLATION,
-                format!(
-                    "hot-swap capability escalation: new=0x{new_caps:x} old=0x{old_caps:x}"
-                ),
-            ));
-        }
-        if (*new_isa & !*old_isa) != 0 {
-            return Err(BpDispatchError::new(
-                E_SLOT_SUBSUMPTION_VIOLATION,
-                format!("hot-swap ISA requirement escalation: new=0x{new_isa:x} old=0x{old_isa:x}"),
-            ));
-        }
+        check_non_increasing("stack", u64::from(*new_stack), u64::from(*old_stack))?;
+        check_non_increasing("step budget", *new_steps, *old_steps)?;
+        check_mask_subset("capability", *new_caps, *old_caps)?;
+        check_mask_subset("ISA requirement", u64::from(*new_isa), u64::from(*old_isa))?;
         Ok(())
     }
 }
@@ -1141,8 +1138,7 @@ impl ImplCert {
         let code_blake3 = range.blake3();
         let code_offset = range.offset();
         let code_len = range.len();
-        let impl_cert_blake3 =
-            Self::compute_digest(&contract, &code_blake3, code_offset, code_len);
+        let impl_cert_blake3 = Self::compute_digest(&contract, &code_blake3, code_offset, code_len);
         Self {
             contract,
             code_blake3,
@@ -1238,7 +1234,12 @@ fn encode_direct_call_stub(
         RegAllocInst::Int3,
         RegAllocInst::Int3,
     ])
-    .map_err(|e| BpDispatchError::new(E_SLOT_REL32_OVERFLOW, format!("LAP stub encode failed: {e}")))?;
+    .map_err(|e| {
+        BpDispatchError::new(
+            E_SLOT_REL32_OVERFLOW,
+            format!("LAP stub encode failed: {e}"),
+        )
+    })?;
     let mut out = [0u8; SLOT_STUB_SIZE];
     out.copy_from_slice(&bytes);
     Ok(out)
@@ -1326,6 +1327,37 @@ impl ContractSlotTable {
         self.slots.is_empty()
     }
 
+    fn check_bound_image(
+        &self,
+        image_blake3: [u8; 32],
+        msg: &'static str,
+    ) -> Result<(), BpDispatchError> {
+        if image_blake3 != self.bound_image_blake3 {
+            return Err(BpDispatchError::new(E_SLOT_IMAGE_MISMATCH, msg));
+        }
+        Ok(())
+    }
+
+    fn slot_stub_offset(&self, slot: u16) -> Result<u32, BpDispatchError> {
+        self.stub_base_offset
+            .checked_add(u32::from(slot) * (SLOT_STUB_SIZE as u32))
+            .ok_or_else(|| BpDispatchError::new(E_SLOT_REL32_OVERFLOW, "stub_base_offset overflow"))
+    }
+
+    fn check_direct_stub_template(
+        stub: &[u8],
+        slot_index: u16,
+        detail: &str,
+    ) -> Result<(), BpDispatchError> {
+        if stub[0] != 0xE8 || stub[5] != 0xC3 {
+            return Err(BpDispatchError::new(
+                E_SLOT_INDIRECT_GADGET_DETECTED,
+                format!("slot {slot_index} {detail}"),
+            ));
+        }
+        Ok(())
+    }
+
     /// Register a verified `ImplCert` + bound [`VerifiedImageRange`] at load time, returning its
     /// fixed `u16` slot. Fails closed with `E_SLOT_IMAGE_MISMATCH` if `range` comes from a
     /// different image than the one this table is bound to.
@@ -1334,12 +1366,10 @@ impl ContractSlotTable {
         cert: ImplCert,
         range: &VerifiedImageRange,
     ) -> Result<u16, BpDispatchError> {
-        if range.image_blake3() != self.bound_image_blake3 {
-            return Err(BpDispatchError::new(
-                E_SLOT_IMAGE_MISMATCH,
-                "VerifiedImageRange does not belong to this ContractSlotTable's bound image",
-            ));
-        }
+        self.check_bound_image(
+            range.image_blake3(),
+            "VerifiedImageRange does not belong to this ContractSlotTable's bound image",
+        )?;
         if self.slots.len() >= MAX_SLOTS {
             return Err(BpDispatchError::new(
                 E_SLOT_TABLE_FULL,
@@ -1347,7 +1377,10 @@ impl ContractSlotTable {
             ));
         }
         cert.verify_range(range)?;
-        if self.contract_to_slot.contains_key(&cert.contract.contract_id) {
+        if self
+            .contract_to_slot
+            .contains_key(&cert.contract.contract_id)
+        {
             return Err(BpDispatchError::new(
                 E_SLOT_DUPLICATE_CONTRACT,
                 "contract_id already registered in dispatch table",
@@ -1355,12 +1388,7 @@ impl ContractSlotTable {
         }
 
         let slot_index = self.slots.len() as u16;
-        let stub_offset = self
-            .stub_base_offset
-            .checked_add(u32::from(slot_index) * (SLOT_STUB_SIZE as u32))
-            .ok_or_else(|| {
-                BpDispatchError::new(E_SLOT_REL32_OVERFLOW, "stub_base_offset overflow")
-            })?;
+        let stub_offset = self.slot_stub_offset(slot_index)?;
         let stub_bytes = encode_direct_call_stub(stub_offset, range.offset())?;
 
         let contract_id = cert.contract.contract_id;
@@ -1376,9 +1404,12 @@ impl ContractSlotTable {
 
     /// Resolve a 32-byte BLAKE3 `contract_id` ONCE at load time into its fixed `u16` slot index.
     pub fn resolve_slot(&self, contract_id: &[u8; 32]) -> Result<u16, BpDispatchError> {
-        self.contract_to_slot.get(contract_id).copied().ok_or_else(|| {
-            BpDispatchError::new(E_SLOT_NOT_FOUND, "contract_id not found in dispatch table")
-        })
+        self.contract_to_slot
+            .get(contract_id)
+            .copied()
+            .ok_or_else(|| {
+                BpDispatchError::new(E_SLOT_NOT_FOUND, "contract_id not found in dispatch table")
+            })
     }
 
     /// $O(1)$ runtime dispatch lookup by fixed `u16` slot index (direct array indexing).
@@ -1402,12 +1433,10 @@ impl ContractSlotTable {
         new_cert: ImplCert,
         new_range: &VerifiedImageRange,
     ) -> Result<HotSwapReceipt, BpDispatchError> {
-        if new_range.image_blake3() != self.bound_image_blake3 {
-            return Err(BpDispatchError::new(
-                E_SLOT_IMAGE_MISMATCH,
-                "hot-swap VerifiedImageRange does not belong to this ContractSlotTable's bound image",
-            ));
-        }
+        self.check_bound_image(
+            new_range.image_blake3(),
+            "hot-swap VerifiedImageRange does not belong to this ContractSlotTable's bound image",
+        )?;
         let idx = slot as usize;
         if idx >= self.slots.len() {
             return Err(BpDispatchError::new(
@@ -1420,12 +1449,7 @@ impl ContractSlotTable {
         new_cert.verify_range(new_range)?;
         new_cert.contract.subsumes(&self.slots[idx].cert.contract)?;
 
-        let stub_offset = self
-            .stub_base_offset
-            .checked_add(u32::from(slot) * (SLOT_STUB_SIZE as u32))
-            .ok_or_else(|| {
-                BpDispatchError::new(E_SLOT_REL32_OVERFLOW, "stub_base_offset overflow")
-            })?;
+        let stub_offset = self.slot_stub_offset(slot)?;
         let new_stub_bytes = encode_direct_call_stub(stub_offset, new_range.offset())?;
         let old_table_blake3 = self.table_blake3();
 
@@ -1465,19 +1489,12 @@ impl ContractSlotTable {
         slot_index: u16,
         image: &VerifiedExecutableImage,
     ) -> Result<AdmittedDispatchEntry, BpDispatchError> {
-        if image.image_blake3() != self.bound_image_blake3 {
-            return Err(BpDispatchError::new(
-                E_SLOT_IMAGE_MISMATCH,
-                "verify_stub_resolution image does not match ContractSlotTable bound image",
-            ));
-        }
+        self.check_bound_image(
+            image.image_blake3(),
+            "verify_stub_resolution image does not match ContractSlotTable bound image",
+        )?;
         let entry = self.dispatch_slot(slot_index)?;
-        let stub_offset = self
-            .stub_base_offset
-            .checked_add(u32::from(slot_index) * (SLOT_STUB_SIZE as u32))
-            .ok_or_else(|| {
-                BpDispatchError::new(E_SLOT_REL32_OVERFLOW, "stub_base_offset overflow")
-            })?;
+        let stub_offset = self.slot_stub_offset(slot_index)?;
         let stub_start = stub_offset as usize;
         let stub_end = stub_start.checked_add(SLOT_STUB_SIZE).ok_or_else(|| {
             BpDispatchError::new(E_SLOT_IMAGE_RANGE_OOB, "stub byte range overflow")
@@ -1499,12 +1516,11 @@ impl ContractSlotTable {
                 ),
             ));
         }
-        if actual_stub[0] != 0xE8 || actual_stub[5] != 0xC3 {
-            return Err(BpDispatchError::new(
-                E_SLOT_INDIRECT_GADGET_DETECTED,
-                format!("slot {slot_index} mapped stub is not a direct call rel32 + ret"),
-            ));
-        }
+        Self::check_direct_stub_template(
+            actual_stub,
+            slot_index,
+            "mapped stub is not a direct call rel32 + ret",
+        )?;
         let rel32 = i32::from_le_bytes([
             actual_stub[1],
             actual_stub[2],
@@ -1574,15 +1590,11 @@ impl ContractSlotTable {
     pub fn audit_zero_indirect_gadgets(&self) -> Result<usize, BpDispatchError> {
         for entry in &self.slots {
             let b = &entry.stub_bytes;
-            if b[0] != 0xE8 || b[5] != 0xC3 {
-                return Err(BpDispatchError::new(
-                    E_SLOT_INDIRECT_GADGET_DETECTED,
-                    format!(
-                        "slot {} stub does not match direct call rel32 + ret template",
-                        entry.slot_index
-                    ),
-                ));
-            }
+            Self::check_direct_stub_template(
+                b,
+                entry.slot_index,
+                "stub does not match direct call rel32 + ret template",
+            )?;
             for win in b.windows(2) {
                 if win[0] == 0xFF {
                     let reg_ext = (win[1] >> 3) & 0x07;
@@ -1605,4 +1617,3 @@ impl ContractSlotTable {
 // ---------------------------------------------------------------------------
 // Unit Tests (>= 12 comprehensive tests)
 // ---------------------------------------------------------------------------
-

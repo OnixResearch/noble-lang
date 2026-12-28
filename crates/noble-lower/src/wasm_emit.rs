@@ -124,56 +124,63 @@ pub fn decode_uleb128_u32(bytes: &[u8]) -> Result<(u32, usize), WasmEmitError> {
     ))
 }
 
-/// Encode a signed 32-bit integer in canonical WebAssembly SLEB128 (1..=5 bytes).
-pub fn encode_sleb128_i32(mut value: i32, out: &mut Vec<u8>) {
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        let sign_bit = (byte & 0x40) != 0;
-        if (value == 0 && !sign_bit) || (value == -1 && sign_bit) {
-            out.push(byte);
-            break;
-        }
-        out.push(byte | 0x80);
-    }
-}
-
-/// Strictly decode a WebAssembly 1.0 signed 32-bit SLEB128 integer.
-pub fn decode_sleb128_i32(bytes: &[u8]) -> Result<(i32, usize), WasmEmitError> {
-    let mut acc: u32 = 0;
+/// Strictly decode a signed LEB128 integer of `bits` (`32` or `64`) bits.
+fn decode_sleb128_bits(
+    bytes: &[u8],
+    bits: u32,
+    max_bytes: usize,
+    label: &str,
+) -> Result<(u64, usize), WasmEmitError> {
+    let last_idx = max_bytes - 1;
+    let last_shift = (last_idx as u32) * 7;
+    let used_top_bits = bits - last_shift;
+    let val_mask = (1u8 << used_top_bits) - 1;
+    let sign_mask = 0x7fu8 & !((1u8 << (used_top_bits - 1)) - 1);
+    let mut acc: u64 = 0;
     let mut shift: u32 = 0;
     for (idx, &b) in bytes.iter().enumerate() {
-        let low = u32::from(b & 0x7f);
-        if idx == 4 {
+        let low = u64::from(b & 0x7f);
+        if idx == last_idx {
             if (b & 0x80) != 0 {
                 return Err(WasmEmitError::new(
                     "E_WASM_SLEB128_OVERFLOW",
-                    "SLEB128 i32 exceeds 5 bytes",
+                    format!("SLEB128 {label} exceeds {max_bytes} bytes"),
                 ));
             }
-            let sign_bits = b & 0x78;
-            if sign_bits != 0x00 && sign_bits != 0x78 {
+            let sign_bits = b & sign_mask;
+            if sign_bits != 0x00 && sign_bits != sign_mask {
                 return Err(WasmEmitError::new(
                     "E_WASM_SLEB128_OVERFLOW",
-                    format!("5th SLEB128 i32 byte 0x{b:02x} has invalid sign-extension bits"),
+                    format!("{max_bytes}th SLEB128 {label} byte 0x{b:02x} has invalid sign-extension bits"),
                 ));
             }
-            acc |= (low & 0x0f) << 28;
-            return Ok((acc as i32, 5));
+            acc |= (low & u64::from(val_mask)) << last_shift;
+            return Ok((acc, max_bytes));
         }
         acc |= low << shift;
         shift += 7;
         if (b & 0x80) == 0 {
-            if shift < 32 && (b & 0x40) != 0 {
-                acc |= !0u32 << shift;
+            if shift < bits && (b & 0x40) != 0 {
+                acc |= !0u64 << shift;
             }
-            return Ok((acc as i32, idx + 1));
+            return Ok((acc, idx + 1));
         }
     }
     Err(WasmEmitError::new(
         "E_WASM_TRUNCATED",
-        "unexpected EOF while decoding SLEB128 i32",
+        format!("unexpected EOF while decoding SLEB128 {label}"),
     ))
+}
+
+/// Encode a signed 32-bit integer in canonical WebAssembly SLEB128 (1..=5 bytes).
+pub fn encode_sleb128_i32(value: i32, out: &mut Vec<u8>) {
+    encode_sleb128_i64(i64::from(value), out);
+}
+
+/// Strictly decode a WebAssembly 1.0 signed 32-bit SLEB128 integer.
+pub fn decode_sleb128_i32(bytes: &[u8]) -> Result<(i32, usize), WasmEmitError> {
+    let (raw, consumed) = decode_sleb128_bits(bytes, 32, 5, "i32")?;
+    Ok((raw as u32 as i32, consumed))
 }
 
 /// Encode a signed 64-bit integer in canonical WebAssembly SLEB128 (1..=10 bytes).
@@ -193,40 +200,8 @@ pub fn encode_sleb128_i64(mut value: i64, out: &mut Vec<u8>) {
 /// Strictly decode a WebAssembly 1.0 signed 64-bit SLEB128 integer (matching
 /// `NobleCoreWasmModuleSem.decodeSleb128_i64`).
 pub fn decode_sleb128_i64(bytes: &[u8]) -> Result<(i64, usize), WasmEmitError> {
-    let mut acc: u64 = 0;
-    let mut shift: u32 = 0;
-    for (idx, &b) in bytes.iter().enumerate() {
-        let low = u64::from(b & 0x7f);
-        if idx == 9 {
-            if (b & 0x80) != 0 {
-                return Err(WasmEmitError::new(
-                    "E_WASM_SLEB128_OVERFLOW",
-                    "SLEB128 i64 exceeds 10 bytes",
-                ));
-            }
-            let sign_bits = b & 0x7e;
-            if sign_bits != 0x00 && sign_bits != 0x7e {
-                return Err(WasmEmitError::new(
-                    "E_WASM_SLEB128_OVERFLOW",
-                    format!("10th SLEB128 i64 byte 0x{b:02x} has invalid sign-extension bits"),
-                ));
-            }
-            acc |= (low & 0x01) << 63;
-            return Ok((acc as i64, 10));
-        }
-        acc |= low << shift;
-        shift += 7;
-        if (b & 0x80) == 0 {
-            if shift < 64 && (b & 0x40) != 0 {
-                acc |= !0u64 << shift;
-            }
-            return Ok((acc as i64, idx + 1));
-        }
-    }
-    Err(WasmEmitError::new(
-        "E_WASM_TRUNCATED",
-        "unexpected EOF while decoding SLEB128 i64",
-    ))
+    let (raw, consumed) = decode_sleb128_bits(bytes, 64, 10, "i64")?;
+    Ok((raw as i64, consumed))
 }
 
 fn encode_utf8_name(name: &str, out: &mut Vec<u8>) -> Result<(), WasmEmitError> {
@@ -411,9 +386,7 @@ impl WasmMemLimits {
             }
             return Err(WasmEmitError::new(
                 "E_WASM_MEMORY_PAGES_EXCEEDED",
-                format!(
-                    "memory max_pages {max_p} exceeds WASM 1.0 4 GiB ceiling {WASM_MAX_PAGES}"
-                ),
+                format!("memory max_pages {max_p} exceeds WASM 1.0 4 GiB ceiling {WASM_MAX_PAGES}"),
             ));
         }
         if let Some(mx) = max_pages {
@@ -913,87 +886,59 @@ impl WasmInst {
             }
             Self::Else => out.push(0x05),
             Self::End => out.push(0x0b),
-            Self::Br(depth) => {
-                out.push(0x0c);
-                encode_uleb128_u32(depth, out);
-            }
-            Self::BrIf(depth) => {
-                out.push(0x0d);
-                encode_uleb128_u32(depth, out);
+            Self::Br(imm)
+            | Self::BrIf(imm)
+            | Self::Call(imm)
+            | Self::LocalGet(imm)
+            | Self::LocalSet(imm)
+            | Self::LocalTee(imm) => {
+                let op = match self {
+                    Self::Br(_) => 0x0c,
+                    Self::BrIf(_) => 0x0d,
+                    Self::Call(_) => 0x10,
+                    Self::LocalGet(_) => 0x20,
+                    Self::LocalSet(_) => 0x21,
+                    Self::LocalTee(_) => 0x22,
+                    _ => unreachable!(),
+                };
+                out.push(op);
+                encode_uleb128_u32(imm, out);
             }
             Self::Return => out.push(0x0f),
-            Self::Call(idx) => {
-                out.push(0x10);
-                encode_uleb128_u32(idx, out);
-            }
             Self::Drop => out.push(0x1a),
             Self::Select => out.push(0x1b),
-            Self::LocalGet(idx) => {
-                out.push(0x20);
-                encode_uleb128_u32(idx, out);
-            }
-            Self::LocalSet(idx) => {
-                out.push(0x21);
-                encode_uleb128_u32(idx, out);
-            }
-            Self::LocalTee(idx) => {
-                out.push(0x22);
-                encode_uleb128_u32(idx, out);
-            }
-            Self::I32Load(ma) => {
-                out.push(0x28);
-                ma.encode(out);
-            }
-            Self::I64Load(ma) => {
-                out.push(0x29);
-                ma.encode(out);
-            }
-            Self::I32Load8U(ma) => {
-                out.push(0x2d);
-                ma.encode(out);
-            }
-            Self::I32Load16U(ma) => {
-                out.push(0x2f);
-                ma.encode(out);
-            }
-            Self::I64Load8U(ma) => {
-                out.push(0x31);
-                ma.encode(out);
-            }
-            Self::I64Load16U(ma) => {
-                out.push(0x33);
-                ma.encode(out);
-            }
-            Self::I64Load32U(ma) => {
-                out.push(0x35);
-                ma.encode(out);
-            }
-            Self::I32Store(ma) => {
-                out.push(0x36);
-                ma.encode(out);
-            }
-            Self::I64Store(ma) => {
-                out.push(0x37);
-                ma.encode(out);
-            }
-            Self::I32Store8(ma) => {
-                out.push(0x3a);
-                ma.encode(out);
-            }
-            Self::I32Store16(ma) => {
-                out.push(0x3b);
-                ma.encode(out);
-            }
-            Self::I64Store8(ma) => {
-                out.push(0x3c);
-                ma.encode(out);
-            }
-            Self::I64Store16(ma) => {
-                out.push(0x3d);
-                ma.encode(out);
-            }
-            Self::I64Store32(ma) => {
-                out.push(0x3e);
+            Self::I32Load(ma)
+            | Self::I64Load(ma)
+            | Self::I32Load8U(ma)
+            | Self::I32Load16U(ma)
+            | Self::I64Load8U(ma)
+            | Self::I64Load16U(ma)
+            | Self::I64Load32U(ma)
+            | Self::I32Store(ma)
+            | Self::I64Store(ma)
+            | Self::I32Store8(ma)
+            | Self::I32Store16(ma)
+            | Self::I64Store8(ma)
+            | Self::I64Store16(ma)
+            | Self::I64Store32(ma) => {
+                let op = match self {
+                    Self::I32Load(_) => 0x28,
+                    Self::I64Load(_) => 0x29,
+                    Self::I32Load8U(_) => 0x2d,
+                    Self::I32Load16U(_) => 0x2f,
+                    Self::I64Load8U(_) => 0x31,
+                    Self::I64Load16U(_) => 0x33,
+                    Self::I64Load32U(_) => 0x35,
+                    Self::I32Store(_) => 0x36,
+                    Self::I64Store(_) => 0x37,
+                    Self::I32Store8(_) => 0x3a,
+                    Self::I32Store16(_) => 0x3b,
+                    Self::I64Store8(_) => 0x3c,
+                    Self::I64Store16(_) => 0x3d,
+                    Self::I64Store32(_) => 0x3e,
+                    _ => unreachable!(),
+                };
+                out.push(op);
                 ma.encode(out);
             }
             Self::MemorySize => {
@@ -1090,9 +1035,9 @@ pub fn decode_insts(bytes: &[u8]) -> Result<Vec<WasmInst>, WasmEmitError> {
                 WasmInst::Block(WasmBlockType::decode_byte(bt)?)
             }
             0x03 => {
-                let &bt = rest.first().ok_or_else(|| {
-                    WasmEmitError::new("E_WASM_TRUNCATED", "truncated loop type")
-                })?;
+                let &bt = rest
+                    .first()
+                    .ok_or_else(|| WasmEmitError::new("E_WASM_TRUNCATED", "truncated loop type"))?;
                 pos += 1;
                 depth += 1;
                 if depth > MAX_WASM_DECODE_DEPTH {
@@ -1143,108 +1088,43 @@ pub fn decode_insts(bytes: &[u8]) -> Result<Vec<WasmInst>, WasmEmitError> {
                 depth -= 1;
                 continue;
             }
-            0x0c => {
-                let (d, c) = decode_uleb128_u32(rest)?;
+            0x0c | 0x0d | 0x10 | 0x20 | 0x21 | 0x22 => {
+                let (imm, c) = decode_uleb128_u32(rest)?;
                 pos += c;
-                WasmInst::Br(d)
-            }
-            0x0d => {
-                let (d, c) = decode_uleb128_u32(rest)?;
-                pos += c;
-                WasmInst::BrIf(d)
+                match op {
+                    0x0c => WasmInst::Br(imm),
+                    0x0d => WasmInst::BrIf(imm),
+                    0x10 => WasmInst::Call(imm),
+                    0x20 => WasmInst::LocalGet(imm),
+                    0x21 => WasmInst::LocalSet(imm),
+                    0x22 => WasmInst::LocalTee(imm),
+                    _ => unreachable!(),
+                }
             }
             0x0f => WasmInst::Return,
-            0x10 => {
-                let (idx, c) = decode_uleb128_u32(rest)?;
-                pos += c;
-                WasmInst::Call(idx)
-            }
             0x1a => WasmInst::Drop,
             0x1b => WasmInst::Select,
-            0x20 => {
-                let (idx, c) = decode_uleb128_u32(rest)?;
-                pos += c;
-                WasmInst::LocalGet(idx)
-            }
-            0x21 => {
-                let (idx, c) = decode_uleb128_u32(rest)?;
-                pos += c;
-                WasmInst::LocalSet(idx)
-            }
-            0x22 => {
-                let (idx, c) = decode_uleb128_u32(rest)?;
-                pos += c;
-                WasmInst::LocalTee(idx)
-            }
-            0x28 => {
+            0x28 | 0x29 | 0x2d | 0x2f | 0x31 | 0x33 | 0x35 | 0x36 | 0x37 | 0x3a | 0x3b | 0x3c
+            | 0x3d | 0x3e => {
                 let (ma, c) = WasmMemArg::decode(rest)?;
                 pos += c;
-                WasmInst::I32Load(ma)
-            }
-            0x29 => {
-                let (ma, c) = WasmMemArg::decode(rest)?;
-                pos += c;
-                WasmInst::I64Load(ma)
-            }
-            0x2d => {
-                let (ma, c) = WasmMemArg::decode(rest)?;
-                pos += c;
-                WasmInst::I32Load8U(ma)
-            }
-            0x2f => {
-                let (ma, c) = WasmMemArg::decode(rest)?;
-                pos += c;
-                WasmInst::I32Load16U(ma)
-            }
-            0x31 => {
-                let (ma, c) = WasmMemArg::decode(rest)?;
-                pos += c;
-                WasmInst::I64Load8U(ma)
-            }
-            0x33 => {
-                let (ma, c) = WasmMemArg::decode(rest)?;
-                pos += c;
-                WasmInst::I64Load16U(ma)
-            }
-            0x35 => {
-                let (ma, c) = WasmMemArg::decode(rest)?;
-                pos += c;
-                WasmInst::I64Load32U(ma)
-            }
-            0x36 => {
-                let (ma, c) = WasmMemArg::decode(rest)?;
-                pos += c;
-                WasmInst::I32Store(ma)
-            }
-            0x37 => {
-                let (ma, c) = WasmMemArg::decode(rest)?;
-                pos += c;
-                WasmInst::I64Store(ma)
-            }
-            0x3a => {
-                let (ma, c) = WasmMemArg::decode(rest)?;
-                pos += c;
-                WasmInst::I32Store8(ma)
-            }
-            0x3b => {
-                let (ma, c) = WasmMemArg::decode(rest)?;
-                pos += c;
-                WasmInst::I32Store16(ma)
-            }
-            0x3c => {
-                let (ma, c) = WasmMemArg::decode(rest)?;
-                pos += c;
-                WasmInst::I64Store8(ma)
-            }
-            0x3d => {
-                let (ma, c) = WasmMemArg::decode(rest)?;
-                pos += c;
-                WasmInst::I64Store16(ma)
-            }
-            0x3e => {
-                let (ma, c) = WasmMemArg::decode(rest)?;
-                pos += c;
-                WasmInst::I64Store32(ma)
+                match op {
+                    0x28 => WasmInst::I32Load(ma),
+                    0x29 => WasmInst::I64Load(ma),
+                    0x2d => WasmInst::I32Load8U(ma),
+                    0x2f => WasmInst::I32Load16U(ma),
+                    0x31 => WasmInst::I64Load8U(ma),
+                    0x33 => WasmInst::I64Load16U(ma),
+                    0x35 => WasmInst::I64Load32U(ma),
+                    0x36 => WasmInst::I32Store(ma),
+                    0x37 => WasmInst::I64Store(ma),
+                    0x3a => WasmInst::I32Store8(ma),
+                    0x3b => WasmInst::I32Store16(ma),
+                    0x3c => WasmInst::I64Store8(ma),
+                    0x3d => WasmInst::I64Store16(ma),
+                    0x3e => WasmInst::I64Store32(ma),
+                    _ => unreachable!(),
+                }
             }
             0x3f => {
                 let &mem_idx = rest.first().ok_or_else(|| {
@@ -1450,7 +1330,10 @@ impl WasmFuncBody {
             inst.encode(&mut payload);
         }
         let body_len = u32::try_from(payload.len()).map_err(|_| {
-            WasmEmitError::new("E_WASM_ULEB128_OVERFLOW", "code body byte length exceeds u32")
+            WasmEmitError::new(
+                "E_WASM_ULEB128_OVERFLOW",
+                "code body byte length exceeds u32",
+            )
         })?;
         encode_uleb128_u32(body_len, out);
         out.extend_from_slice(&payload);
@@ -1471,7 +1354,10 @@ impl WasmFuncBody {
 
         let (decl_cnt, mut pos) = decode_uleb128_u32(payload)?;
         let decl_len = usize::try_from(decl_cnt).map_err(|_| {
-            WasmEmitError::new("E_WASM_ULEB128_OVERFLOW", "local decl count overflows usize")
+            WasmEmitError::new(
+                "E_WASM_ULEB128_OVERFLOW",
+                "local decl count overflows usize",
+            )
         })?;
         let mut locals = Vec::with_capacity(decl_len.min(1024));
         for _ in 0..decl_len {
@@ -1481,7 +1367,13 @@ impl WasmFuncBody {
         }
         let instructions = decode_insts(&payload[pos..])?;
         check_guarded_i32_wrap_i64(&instructions)?;
-        Ok((Self { locals, instructions }, end))
+        Ok((
+            Self {
+                locals,
+                instructions,
+            },
+            end,
+        ))
     }
 }
 
@@ -1556,10 +1448,10 @@ impl WasmModuleBuilder {
                     ));
                 }
                 let assigned = self.imported_func_count;
-                self.imported_func_count = self
-                    .imported_func_count
-                    .checked_add(1)
-                    .ok_or_else(|| WasmEmitError::new("E_WASM_INVALID_INDEX", "func idx overflow"))?;
+                self.imported_func_count =
+                    self.imported_func_count.checked_add(1).ok_or_else(|| {
+                        WasmEmitError::new("E_WASM_INVALID_INDEX", "func idx overflow")
+                    })?;
                 self.imports.push(entry);
                 Ok(assigned)
             }
@@ -1649,24 +1541,7 @@ impl WasmModuleBuilder {
         let total_mems = self
             .imported_mem_count
             .saturating_add(u32::try_from(self.memories.len()).unwrap_or(u32::MAX));
-        match kind {
-            WasmExportKind::Func => {
-                if index >= total_funcs {
-                    return Err(WasmEmitError::new(
-                        "E_WASM_INVALID_INDEX",
-                        format!("export func `{name}` index {index} >= total funcs {total_funcs}"),
-                    ));
-                }
-            }
-            WasmExportKind::Memory => {
-                if index >= total_mems {
-                    return Err(WasmEmitError::new(
-                        "E_WASM_INVALID_INDEX",
-                        format!("export memory `{name}` index {index} >= total memories {total_mems}"),
-                    ));
-                }
-            }
-        }
+        check_export_index(&name, kind, index, total_funcs, total_mems, true)?;
         self.exports.push(WasmExport { name, kind, index });
         Ok(())
     }
@@ -1693,81 +1568,139 @@ impl WasmModuleBuilder {
         out.extend_from_slice(&WASM_MAGIC);
         out.extend_from_slice(&WASM_VERSION);
 
-        if !types.is_empty() {
-            let mut payload = Vec::new();
-            let count = u32::try_from(types.len()).map_err(|_| {
-                WasmEmitError::new("E_WASM_ULEB128_OVERFLOW", "type count exceeds u32")
-            })?;
-            encode_uleb128_u32(count, &mut payload);
-            for ft in types {
-                ft.encode(&mut payload)?;
-            }
-            encode_section(WasmSectionId::Type, &payload, &mut out)?;
-        }
-
-        if !imports.is_empty() {
-            let mut payload = Vec::new();
-            let count = u32::try_from(imports.len()).map_err(|_| {
-                WasmEmitError::new("E_WASM_ULEB128_OVERFLOW", "import count exceeds u32")
-            })?;
-            encode_uleb128_u32(count, &mut payload);
-            for imp in imports {
-                imp.encode(&mut payload)?;
-            }
-            encode_section(WasmSectionId::Import, &payload, &mut out)?;
-        }
-
-        if !funcs.is_empty() {
-            let mut payload = Vec::new();
-            let count = u32::try_from(funcs.len()).map_err(|_| {
-                WasmEmitError::new("E_WASM_ULEB128_OVERFLOW", "func count exceeds u32")
-            })?;
-            encode_uleb128_u32(count, &mut payload);
-            for &tidx in funcs {
-                encode_uleb128_u32(tidx, &mut payload);
-            }
-            encode_section(WasmSectionId::Function, &payload, &mut out)?;
-        }
-
-        if !memories.is_empty() {
-            let mut payload = Vec::new();
-            let count = u32::try_from(memories.len()).map_err(|_| {
-                WasmEmitError::new("E_WASM_ULEB128_OVERFLOW", "memory count exceeds u32")
-            })?;
-            encode_uleb128_u32(count, &mut payload);
-            for &lim in memories {
-                lim.encode(&mut payload);
-            }
-            encode_section(WasmSectionId::Memory, &payload, &mut out)?;
-        }
-
-        if !exports.is_empty() {
-            let mut payload = Vec::new();
-            let count = u32::try_from(exports.len()).map_err(|_| {
-                WasmEmitError::new("E_WASM_ULEB128_OVERFLOW", "export count exceeds u32")
-            })?;
-            encode_uleb128_u32(count, &mut payload);
-            for ex in exports {
-                ex.encode(&mut payload)?;
-            }
-            encode_section(WasmSectionId::Export, &payload, &mut out)?;
-        }
-
-        if !codes.is_empty() {
-            let mut payload = Vec::new();
-            let count = u32::try_from(codes.len()).map_err(|_| {
-                WasmEmitError::new("E_WASM_ULEB128_OVERFLOW", "code count exceeds u32")
-            })?;
-            encode_uleb128_u32(count, &mut payload);
-            for cb in codes {
-                cb.encode_payload(&mut payload)?;
-            }
-            encode_section(WasmSectionId::Code, &payload, &mut out)?;
-        }
+        encode_vec_section(WasmSectionId::Type, types, "type", &mut out, |ft, p| {
+            ft.encode(p)
+        })?;
+        encode_vec_section(
+            WasmSectionId::Import,
+            imports,
+            "import",
+            &mut out,
+            |imp, p| imp.encode(p),
+        )?;
+        encode_vec_section(
+            WasmSectionId::Function,
+            funcs,
+            "func",
+            &mut out,
+            |&tidx, p| {
+                encode_uleb128_u32(tidx, p);
+                Ok(())
+            },
+        )?;
+        encode_vec_section(
+            WasmSectionId::Memory,
+            memories,
+            "memory",
+            &mut out,
+            |&lim, p| {
+                lim.encode(p);
+                Ok(())
+            },
+        )?;
+        encode_vec_section(
+            WasmSectionId::Export,
+            exports,
+            "export",
+            &mut out,
+            |ex, p| ex.encode(p),
+        )?;
+        encode_vec_section(WasmSectionId::Code, codes, "code", &mut out, |cb, p| {
+            cb.encode_payload(p)
+        })?;
 
         let _ = validate_wasm_module_bytes(&out, import_policy)?;
         Ok(out)
     }
+}
+
+fn check_export_index(
+    name: &str,
+    kind: WasmExportKind,
+    index: u32,
+    total_funcs: u32,
+    total_mems: u32,
+    include_total_label: bool,
+) -> Result<(), WasmEmitError> {
+    let (kind_name, total_label, limit) = match kind {
+        WasmExportKind::Func => ("func", "total funcs ", total_funcs),
+        WasmExportKind::Memory => ("memory", "total memories ", total_mems),
+    };
+    if index >= limit {
+        let prefix = if include_total_label { total_label } else { "" };
+        return Err(WasmEmitError::new(
+            "E_WASM_INVALID_INDEX",
+            format!("export {kind_name} `{name}` index {index} >= {prefix}{limit}"),
+        ));
+    }
+    Ok(())
+}
+
+fn wasm_mem_inst(is_u8: bool, is_store: bool, offset: u32) -> WasmInst {
+    let ma = WasmMemArg {
+        align_log2: if is_u8 { 0 } else { 3 },
+        offset,
+    };
+    match (is_store, is_u8) {
+        (false, true) => WasmInst::I64Load8U(ma),
+        (false, false) => WasmInst::I64Load(ma),
+        (true, true) => WasmInst::I64Store8(ma),
+        (true, false) => WasmInst::I64Store(ma),
+    }
+}
+
+fn apply_memory_mode(
+    builder: &mut WasmModuleBuilder,
+    mode: &WasmMemoryMode,
+    export_names: &mut Vec<String>,
+) -> Result<WasmMemLimits, WasmEmitError> {
+    match mode {
+        WasmMemoryMode::Defined {
+            limits,
+            export_name,
+        } => {
+            let mem_idx = builder.add_memory(*limits)?;
+            builder.add_export(export_name.clone(), WasmExportKind::Memory, mem_idx)?;
+            export_names.push(export_name.clone());
+            Ok(*limits)
+        }
+        WasmMemoryMode::Imported {
+            module,
+            field,
+            limits,
+        } => {
+            let _ = builder.add_import(WasmImportEntry {
+                module: module.clone(),
+                field: field.clone(),
+                desc: WasmImportDesc::Memory(*limits),
+            })?;
+            Ok(*limits)
+        }
+    }
+}
+
+fn encode_vec_section<T>(
+    id: WasmSectionId,
+    items: &[T],
+    label: &str,
+    out: &mut Vec<u8>,
+    mut encode_item: impl FnMut(&T, &mut Vec<u8>) -> Result<(), WasmEmitError>,
+) -> Result<(), WasmEmitError> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let mut payload = Vec::new();
+    let count = u32::try_from(items.len()).map_err(|_| {
+        WasmEmitError::new(
+            "E_WASM_ULEB128_OVERFLOW",
+            format!("{label} count exceeds u32"),
+        )
+    })?;
+    encode_uleb128_u32(count, &mut payload);
+    for item in items {
+        encode_item(item, &mut payload)?;
+    }
+    encode_section(id, &payload, out)
 }
 
 fn encode_section(
@@ -1912,7 +1845,8 @@ pub fn validate_wasm_module_bytes(
         }
     }
 
-    let total_mems = imported_mems.saturating_add(u32::try_from(memories.len()).unwrap_or(u32::MAX));
+    let total_mems =
+        imported_mems.saturating_add(u32::try_from(memories.len()).unwrap_or(u32::MAX));
     if total_mems > 1 {
         return Err(WasmEmitError::new(
             "E_WASM_MULTIPLE_MEMORIES",
@@ -1934,7 +1868,10 @@ pub fn validate_wasm_module_bytes(
         if usize::try_from(tidx).map_or(true, |i| i >= types.len()) {
             return Err(WasmEmitError::new(
                 "E_WASM_INVALID_INDEX",
-                format!("function type_idx {tidx} out of bounds (types={})", types.len()),
+                format!(
+                    "function type_idx {tidx} out of bounds (types={})",
+                    types.len()
+                ),
             ));
         }
     }
@@ -1948,27 +1885,7 @@ pub fn validate_wasm_module_bytes(
                 format!("duplicate export `{}`", ex.name),
             ));
         }
-        match ex.kind {
-            WasmExportKind::Func => {
-                if ex.index >= total_funcs {
-                    return Err(WasmEmitError::new(
-                        "E_WASM_INVALID_INDEX",
-                        format!("export func `{}` index {} >= {}", ex.name, ex.index, total_funcs),
-                    ));
-                }
-            }
-            WasmExportKind::Memory => {
-                if ex.index >= total_mems {
-                    return Err(WasmEmitError::new(
-                        "E_WASM_INVALID_INDEX",
-                        format!(
-                            "export memory `{}` index {} >= {}",
-                            ex.name, ex.index, total_mems
-                        ),
-                    ));
-                }
-            }
-        }
+        check_export_index(&ex.name, ex.kind, ex.index, total_funcs, total_mems, false)?;
     }
 
     Ok(WasmDecodedModule {
@@ -1998,7 +1915,10 @@ where
     if pos != payload.len() {
         return Err(WasmEmitError::new(
             "E_WASM_TRAILING_BYTES",
-            format!("{} trailing byte(s) inside section payload", payload.len() - pos),
+            format!(
+                "{} trailing byte(s) inside section payload",
+                payload.len() - pos
+            ),
         ));
     }
     Ok(items)
@@ -2168,12 +2088,7 @@ impl StoreWorldWasmLowerer {
 
     /// Emit pre-wrap mathematical linear-memory bounds check + guarded `i32.wrap_i64`,
     /// leaving a proven-in-bounds `i32` byte address on the WASM operand stack.
-    fn emit_checked_linear_addr(
-        &mut self,
-        base_slot: u32,
-        idx_slot: u32,
-        width_bytes: u64,
-    ) {
+    fn emit_checked_linear_addr(&mut self, base_slot: u32, idx_slot: u32, width_bytes: u64) {
         // 1. Reject base >= 2^32 (no 64->32 wrap/aliasing).
         self.insts.push(WasmInst::LocalGet(base_slot));
         self.insts.push(WasmInst::I64Const(32));
@@ -2291,7 +2206,15 @@ impl StoreWorldWasmLowerer {
                 dst,
                 base,
                 idx,
+            }
+            | StoreWorldStmt::LoadBE {
+                rc,
+                width,
+                dst,
+                base,
+                idx,
             } => {
+                let is_be = matches!(stmt, StoreWorldStmt::LoadBE { .. });
                 if *rc != MemRegionClass::Ram {
                     return Err(WasmEmitError::new(
                         "E_WASM_UNSUPPORTED_MMIO",
@@ -2301,7 +2224,8 @@ impl StoreWorldWasmLowerer {
                 let d = Self::slot_u32(*dst, num_slots)?;
                 let b = Self::slot_u32(*base, num_slots)?;
                 let i = Self::slot_u32(*idx, num_slots)?;
-                self.emit_checked_linear_addr(b, i, width.byte_len() as u64);
+                let nbytes = width.byte_len();
+                self.emit_checked_linear_addr(b, i, nbytes as u64);
                 let load_inst = match width {
                     LoadWidth::U8 => WasmInst::I64Load8U(WasmMemArg::unaligned(0)),
                     LoadWidth::U16 => WasmInst::I64Load16U(WasmMemArg::unaligned(0)),
@@ -2309,50 +2233,11 @@ impl StoreWorldWasmLowerer {
                     LoadWidth::U64 => WasmInst::I64Load(WasmMemArg::unaligned(0)),
                 };
                 self.insts.push(load_inst);
+                if is_be && nbytes > 1 {
+                    self.insts.push(WasmInst::LocalSet(self.tmp_val));
+                    self.emit_bswap_from_local(self.tmp_val, nbytes);
+                }
                 self.insts.push(WasmInst::LocalSet(d));
-                Ok(())
-            }
-            StoreWorldStmt::LoadBE {
-                rc,
-                width,
-                dst,
-                base,
-                idx,
-            } => {
-                if *rc != MemRegionClass::Ram {
-                    return Err(WasmEmitError::new(
-                        "E_WASM_UNSUPPORTED_MMIO",
-                        "MMIO volatile loads are not supported on T2_PORTABLE_BYTECODE linear memory",
-                    ));
-                }
-                let d = Self::slot_u32(*dst, num_slots)?;
-                let b = Self::slot_u32(*base, num_slots)?;
-                let i = Self::slot_u32(*idx, num_slots)?;
-                self.emit_checked_linear_addr(b, i, width.byte_len() as u64);
-                match width {
-                    LoadWidth::U8 => {
-                        self.insts.push(WasmInst::I64Load8U(WasmMemArg::unaligned(0)));
-                        self.insts.push(WasmInst::LocalSet(d));
-                    }
-                    LoadWidth::U16 => {
-                        self.insts.push(WasmInst::I64Load16U(WasmMemArg::unaligned(0)));
-                        self.insts.push(WasmInst::LocalSet(self.tmp_val));
-                        self.emit_bswap_from_local(self.tmp_val, 2);
-                        self.insts.push(WasmInst::LocalSet(d));
-                    }
-                    LoadWidth::U32 => {
-                        self.insts.push(WasmInst::I64Load32U(WasmMemArg::unaligned(0)));
-                        self.insts.push(WasmInst::LocalSet(self.tmp_val));
-                        self.emit_bswap_from_local(self.tmp_val, 4);
-                        self.insts.push(WasmInst::LocalSet(d));
-                    }
-                    LoadWidth::U64 => {
-                        self.insts.push(WasmInst::I64Load(WasmMemArg::unaligned(0)));
-                        self.insts.push(WasmInst::LocalSet(self.tmp_val));
-                        self.emit_bswap_from_local(self.tmp_val, 8);
-                        self.insts.push(WasmInst::LocalSet(d));
-                    }
-                }
                 Ok(())
             }
             StoreWorldStmt::Store {
@@ -2361,7 +2246,15 @@ impl StoreWorldWasmLowerer {
                 base,
                 idx,
                 val,
+            }
+            | StoreWorldStmt::StoreBE {
+                rc,
+                width,
+                base,
+                idx,
+                val,
             } => {
+                let is_be = matches!(stmt, StoreWorldStmt::StoreBE { .. });
                 if *rc != MemRegionClass::Ram {
                     return Err(WasmEmitError::new(
                         "E_WASM_UNSUPPORTED_MMIO",
@@ -2371,8 +2264,13 @@ impl StoreWorldWasmLowerer {
                 let b = Self::slot_u32(*base, num_slots)?;
                 let i = Self::slot_u32(*idx, num_slots)?;
                 let v = Self::slot_u32(*val, num_slots)?;
-                self.emit_checked_linear_addr(b, i, width.byte_len() as u64);
-                self.insts.push(WasmInst::LocalGet(v));
+                let nbytes = width.byte_len();
+                self.emit_checked_linear_addr(b, i, nbytes as u64);
+                if is_be && nbytes > 1 {
+                    self.emit_bswap_from_local(v, nbytes);
+                } else {
+                    self.insts.push(WasmInst::LocalGet(v));
+                }
                 let store_inst = match width {
                     StoreWidth::U8 => WasmInst::I64Store8(WasmMemArg::unaligned(0)),
                     StoreWidth::U16 => WasmInst::I64Store16(WasmMemArg::unaligned(0)),
@@ -2382,43 +2280,6 @@ impl StoreWorldWasmLowerer {
                 self.insts.push(store_inst);
                 Ok(())
             }
-            StoreWorldStmt::StoreBE {
-                rc,
-                width,
-                base,
-                idx,
-                val,
-            } => {
-                if *rc != MemRegionClass::Ram {
-                    return Err(WasmEmitError::new(
-                        "E_WASM_UNSUPPORTED_MMIO",
-                        "MMIO volatile stores are not supported on T2_PORTABLE_BYTECODE linear memory",
-                    ));
-                }
-                let b = Self::slot_u32(*base, num_slots)?;
-                let i = Self::slot_u32(*idx, num_slots)?;
-                let v = Self::slot_u32(*val, num_slots)?;
-                self.emit_checked_linear_addr(b, i, width.byte_len() as u64);
-                match width {
-                    StoreWidth::U8 => {
-                        self.insts.push(WasmInst::LocalGet(v));
-                        self.insts.push(WasmInst::I64Store8(WasmMemArg::unaligned(0)));
-                    }
-                    StoreWidth::U16 => {
-                        self.emit_bswap_from_local(v, 2);
-                        self.insts.push(WasmInst::I64Store16(WasmMemArg::unaligned(0)));
-                    }
-                    StoreWidth::U32 => {
-                        self.emit_bswap_from_local(v, 4);
-                        self.insts.push(WasmInst::I64Store32(WasmMemArg::unaligned(0)));
-                    }
-                    StoreWidth::U64 => {
-                        self.emit_bswap_from_local(v, 8);
-                        self.insts.push(WasmInst::I64Store(WasmMemArg::unaligned(0)));
-                    }
-                }
-                Ok(())
-            }
             StoreWorldStmt::Call {
                 dst: _,
                 callee_idx,
@@ -2426,7 +2287,9 @@ impl StoreWorldWasmLowerer {
                 args: _,
             } => Err(WasmEmitError::new(
                 "E_WASM_UNSUPPORTED_CALL",
-                format!("unresolved built-in Call(callee_idx={callee_idx}) in standalone WASM lowering"),
+                format!(
+                    "unresolved built-in Call(callee_idx={callee_idx}) in standalone WASM lowering"
+                ),
             )),
             StoreWorldStmt::CallSW {
                 dst: _,
@@ -2556,9 +2419,8 @@ pub fn lower_store_world_to_wasm(
     let num_slots_u32 = u32::try_from(num_slots).map_err(|_| {
         WasmEmitError::new("E_WASM_INVALID_INDEX", "StoreWorld num_slots exceeds u32")
     })?;
-    let arity_u32 = u32::try_from(arity).map_err(|_| {
-        WasmEmitError::new("E_WASM_INVALID_INDEX", "StoreWorld arity exceeds u32")
-    })?;
+    let arity_u32 = u32::try_from(arity)
+        .map_err(|_| WasmEmitError::new("E_WASM_INVALID_INDEX", "StoreWorld arity exceeds u32"))?;
     let ret_slot_u32 = u32::try_from(prog.ret_slot()).map_err(|_| {
         WasmEmitError::new("E_WASM_INVALID_INDEX", "StoreWorld ret_slot exceeds u32")
     })?;
@@ -2596,27 +2458,7 @@ pub fn lower_store_world_to_wasm(
 
     let mut builder = WasmModuleBuilder::new(policy);
     let mut export_names = Vec::new();
-    match &opts.memory_mode {
-        WasmMemoryMode::Defined {
-            limits,
-            export_name,
-        } => {
-            let mem_idx = builder.add_memory(*limits)?;
-            builder.add_export(export_name.clone(), WasmExportKind::Memory, mem_idx)?;
-            export_names.push(export_name.clone());
-        }
-        WasmMemoryMode::Imported {
-            module,
-            field,
-            limits,
-        } => {
-            let _ = builder.add_import(WasmImportEntry {
-                module: module.clone(),
-                field: field.clone(),
-                desc: WasmImportDesc::Memory(*limits),
-            })?;
-        }
-    }
+    let _ = apply_memory_mode(&mut builder, &opts.memory_mode, &mut export_names)?;
 
     let func_type = WasmFuncType {
         params: vec![WasmValType::I64; arity],
@@ -2750,7 +2592,17 @@ fn tokenize_nssa_module(src: &str) -> Vec<NssaModTok> {
                 let c = bytes[i];
                 if matches!(
                     c,
-                    b' ' | b'\t' | b'\r' | b'\n' | b'(' | b')' | b'{' | b'}' | b',' | b':' | b'=' | b';'
+                    b' ' | b'\t'
+                        | b'\r'
+                        | b'\n'
+                        | b'('
+                        | b')'
+                        | b'{'
+                        | b'}'
+                        | b','
+                        | b':'
+                        | b'='
+                        | b';'
                 ) {
                     break;
                 }
@@ -2804,31 +2656,106 @@ struct NssaModBinOpMeta {
 
 fn lookup_nssa_mod_binop(op: &str) -> Option<NssaModBinOpMeta> {
     let meta = match op {
-        "i64.add" => NssaModBinOpMeta { inst: WasmInst::I64Add, is_cmp: false },
-        "i64.sub" => NssaModBinOpMeta { inst: WasmInst::I64Sub, is_cmp: false },
-        "i64.mul" => NssaModBinOpMeta { inst: WasmInst::I64Mul, is_cmp: false },
-        "i64.div_s" => NssaModBinOpMeta { inst: WasmInst::I64DivS, is_cmp: false },
-        "i64.div_u" => NssaModBinOpMeta { inst: WasmInst::I64DivU, is_cmp: false },
-        "i64.rem_s" => NssaModBinOpMeta { inst: WasmInst::I64RemS, is_cmp: false },
-        "i64.rem_u" => NssaModBinOpMeta { inst: WasmInst::I64RemU, is_cmp: false },
-        "i64.and" => NssaModBinOpMeta { inst: WasmInst::I64And, is_cmp: false },
-        "i64.or" => NssaModBinOpMeta { inst: WasmInst::I64Or, is_cmp: false },
-        "i64.xor" => NssaModBinOpMeta { inst: WasmInst::I64Xor, is_cmp: false },
-        "i64.shl" => NssaModBinOpMeta { inst: WasmInst::I64Shl, is_cmp: false },
-        "i64.shr" | "i64.shr_u" => NssaModBinOpMeta { inst: WasmInst::I64ShrU, is_cmp: false },
-        "i64.shr_s" => NssaModBinOpMeta { inst: WasmInst::I64ShrS, is_cmp: false },
-        "i64.eq" => NssaModBinOpMeta { inst: WasmInst::I64Eq, is_cmp: true },
-        "i64.ne" => NssaModBinOpMeta { inst: WasmInst::I64Ne, is_cmp: true },
-        "i64.lt" | "i64.lt_s" => NssaModBinOpMeta { inst: WasmInst::I64LtS, is_cmp: true },
-        "i64.lt_u" | "i64.ult" => NssaModBinOpMeta { inst: WasmInst::I64LtU, is_cmp: true },
-        "i64.gt" | "i64.gt_s" => NssaModBinOpMeta { inst: WasmInst::I64GtS, is_cmp: true },
-        "i64.gt_u" | "i64.ugt" => NssaModBinOpMeta { inst: WasmInst::I64GtU, is_cmp: true },
-        "i64.le" | "i64.le_s" => NssaModBinOpMeta { inst: WasmInst::I64LeS, is_cmp: true },
-        "i64.le_u" | "i64.ule" => NssaModBinOpMeta { inst: WasmInst::I64LeU, is_cmp: true },
-        "i64.ge" | "i64.ge_s" => NssaModBinOpMeta { inst: WasmInst::I64GeS, is_cmp: true },
-        "i64.ge_u" | "i64.uge" => NssaModBinOpMeta { inst: WasmInst::I64GeU, is_cmp: true },
-        "i64.slt" => NssaModBinOpMeta { inst: WasmInst::I64LtS, is_cmp: true },
-        "i64.sle" => NssaModBinOpMeta { inst: WasmInst::I64LeS, is_cmp: true },
+        "i64.add" => NssaModBinOpMeta {
+            inst: WasmInst::I64Add,
+            is_cmp: false,
+        },
+        "i64.sub" => NssaModBinOpMeta {
+            inst: WasmInst::I64Sub,
+            is_cmp: false,
+        },
+        "i64.mul" => NssaModBinOpMeta {
+            inst: WasmInst::I64Mul,
+            is_cmp: false,
+        },
+        "i64.div_s" => NssaModBinOpMeta {
+            inst: WasmInst::I64DivS,
+            is_cmp: false,
+        },
+        "i64.div_u" => NssaModBinOpMeta {
+            inst: WasmInst::I64DivU,
+            is_cmp: false,
+        },
+        "i64.rem_s" => NssaModBinOpMeta {
+            inst: WasmInst::I64RemS,
+            is_cmp: false,
+        },
+        "i64.rem_u" => NssaModBinOpMeta {
+            inst: WasmInst::I64RemU,
+            is_cmp: false,
+        },
+        "i64.and" => NssaModBinOpMeta {
+            inst: WasmInst::I64And,
+            is_cmp: false,
+        },
+        "i64.or" => NssaModBinOpMeta {
+            inst: WasmInst::I64Or,
+            is_cmp: false,
+        },
+        "i64.xor" => NssaModBinOpMeta {
+            inst: WasmInst::I64Xor,
+            is_cmp: false,
+        },
+        "i64.shl" => NssaModBinOpMeta {
+            inst: WasmInst::I64Shl,
+            is_cmp: false,
+        },
+        "i64.shr" | "i64.shr_u" => NssaModBinOpMeta {
+            inst: WasmInst::I64ShrU,
+            is_cmp: false,
+        },
+        "i64.shr_s" => NssaModBinOpMeta {
+            inst: WasmInst::I64ShrS,
+            is_cmp: false,
+        },
+        "i64.eq" => NssaModBinOpMeta {
+            inst: WasmInst::I64Eq,
+            is_cmp: true,
+        },
+        "i64.ne" => NssaModBinOpMeta {
+            inst: WasmInst::I64Ne,
+            is_cmp: true,
+        },
+        "i64.lt" | "i64.lt_s" => NssaModBinOpMeta {
+            inst: WasmInst::I64LtS,
+            is_cmp: true,
+        },
+        "i64.lt_u" | "i64.ult" => NssaModBinOpMeta {
+            inst: WasmInst::I64LtU,
+            is_cmp: true,
+        },
+        "i64.gt" | "i64.gt_s" => NssaModBinOpMeta {
+            inst: WasmInst::I64GtS,
+            is_cmp: true,
+        },
+        "i64.gt_u" | "i64.ugt" => NssaModBinOpMeta {
+            inst: WasmInst::I64GtU,
+            is_cmp: true,
+        },
+        "i64.le" | "i64.le_s" => NssaModBinOpMeta {
+            inst: WasmInst::I64LeS,
+            is_cmp: true,
+        },
+        "i64.le_u" | "i64.ule" => NssaModBinOpMeta {
+            inst: WasmInst::I64LeU,
+            is_cmp: true,
+        },
+        "i64.ge" | "i64.ge_s" => NssaModBinOpMeta {
+            inst: WasmInst::I64GeS,
+            is_cmp: true,
+        },
+        "i64.ge_u" | "i64.uge" => NssaModBinOpMeta {
+            inst: WasmInst::I64GeU,
+            is_cmp: true,
+        },
+        "i64.slt" => NssaModBinOpMeta {
+            inst: WasmInst::I64LtS,
+            is_cmp: true,
+        },
+        "i64.sle" => NssaModBinOpMeta {
+            inst: WasmInst::I64LeS,
+            is_cmp: true,
+        },
         _ => return None,
     };
     Some(meta)
@@ -2953,11 +2880,15 @@ impl NssaModParser {
             .map_or(1, |t| t.line)
     }
 
+    fn parse_err(line: usize, msg: impl fmt::Display) -> WasmEmitError {
+        WasmEmitError::new("E_WASM_PARSE_NSSA", format!("Line {line}: {msg}"))
+    }
+
     fn next_tok(&mut self) -> Result<NssaModTok, WasmEmitError> {
         let Some(t) = self.toks.get(self.pos).cloned() else {
-            return Err(WasmEmitError::new(
-                "E_WASM_PARSE_NSSA",
-                format!("Line {}: unexpected EOF in Noble-SSA module", self.cur_line()),
+            return Err(Self::parse_err(
+                self.cur_line(),
+                "unexpected EOF in Noble-SSA module",
             ));
         };
         self.pos += 1;
@@ -2967,9 +2898,9 @@ impl NssaModParser {
     fn expect(&mut self, expected: &str) -> Result<NssaModTok, WasmEmitError> {
         let t = self.next_tok()?;
         if t.text != expected {
-            return Err(WasmEmitError::new(
-                "E_WASM_PARSE_NSSA",
-                format!("Line {}: expected `{expected}`, got `{}`", t.line, t.text),
+            return Err(Self::parse_err(
+                t.line,
+                format_args!("expected `{expected}`, got `{}`", t.text),
             ));
         }
         Ok(t)
@@ -2989,9 +2920,9 @@ impl NssaModParser {
                 .iter()
                 .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
         if !valid {
-            return Err(WasmEmitError::new(
-                "E_WASM_PARSE_NSSA",
-                format!("Line {line}: invalid Noble-SSA function name `{name}`"),
+            return Err(Self::parse_err(
+                line,
+                format_args!("invalid Noble-SSA function name `{name}`"),
             ));
         }
         Ok(())
@@ -3005,9 +2936,9 @@ impl NssaModParser {
                 .iter()
                 .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
         if !valid {
-            return Err(WasmEmitError::new(
-                "E_WASM_PARSE_NSSA",
-                format!("Line {line}: invalid Noble-SSA identifier `{name}`"),
+            return Err(Self::parse_err(
+                line,
+                format_args!("invalid Noble-SSA identifier `{name}`"),
             ));
         }
         Ok(())
@@ -3017,19 +2948,12 @@ impl NssaModParser {
         let s = tok.text.as_str();
         if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
             let u = u64::from_str_radix(hex, 16).map_err(|_| {
-                WasmEmitError::new(
-                    "E_WASM_PARSE_NSSA",
-                    format!("Line {}: invalid 64-bit hex literal `{s}`", tok.line),
-                )
+                Self::parse_err(tok.line, format_args!("invalid 64-bit hex literal `{s}`"))
             })?;
             return Ok(u as i64);
         }
-        s.parse::<i64>().map_err(|_| {
-            WasmEmitError::new(
-                "E_WASM_PARSE_NSSA",
-                format!("Line {}: invalid i64 literal `{s}`", tok.line),
-            )
-        })
+        s.parse::<i64>()
+            .map_err(|_| Self::parse_err(tok.line, format_args!("invalid i64 literal `{s}`")))
     }
 
     fn parse_operand(
@@ -3039,9 +2963,9 @@ impl NssaModParser {
         let tok = self.next_tok()?;
         if tok.text.starts_with('%') {
             let Some(&id) = env.get(&tok.text) else {
-                return Err(WasmEmitError::new(
-                    "E_WASM_PARSE_NSSA",
-                    format!("Line {}: undefined SSA variable `{}`", tok.line, tok.text),
+                return Err(Self::parse_err(
+                    tok.line,
+                    format_args!("undefined SSA variable `{}`", tok.text),
                 ));
             };
             Ok(NssaModOperand::Var(id))
@@ -3059,9 +2983,9 @@ impl NssaModParser {
     ) -> Result<usize, WasmEmitError> {
         Self::validate_ssa_ident(name, line)?;
         if !self.defined.insert(name.to_string()) {
-            return Err(WasmEmitError::new(
-                "E_WASM_PARSE_NSSA",
-                format!("Line {line}: SSA variable `{name}` defined more than once"),
+            return Err(Self::parse_err(
+                line,
+                format_args!("SSA variable `{name}` defined more than once"),
             ));
         }
         let id = self.vars.len();
@@ -3084,17 +3008,17 @@ impl NssaModParser {
         expected: NssaModParamKind,
     ) -> Result<usize, WasmEmitError> {
         let Some(&(id, kind)) = self.bufs.get(&tok.text) else {
-            return Err(WasmEmitError::new(
-                "E_WASM_PARSE_NSSA",
-                format!("Line {}: unknown buffer parameter `{}`", tok.line, tok.text),
+            return Err(Self::parse_err(
+                tok.line,
+                format_args!("unknown buffer parameter `{}`", tok.text),
             ));
         };
         if kind != expected {
-            return Err(WasmEmitError::new(
-                "E_WASM_PARSE_NSSA",
-                format!(
-                    "Line {}: buffer `{}` kind mismatch (expected {:?}, got {:?})",
-                    tok.line, tok.text, expected, kind
+            return Err(Self::parse_err(
+                tok.line,
+                format_args!(
+                    "buffer `{}` kind mismatch (expected {:?}, got {:?})",
+                    tok.text, expected, kind
                 ),
             ));
         }
@@ -3107,15 +3031,15 @@ impl NssaModParser {
         expected_u8: bool,
     ) -> Result<NssaModSliceBinding, WasmEmitError> {
         let Some(&sb) = self.slices.get(&tok.text) else {
-            return Err(WasmEmitError::new(
-                "E_WASM_PARSE_NSSA",
-                format!("Line {}: unknown slice binding `{}`", tok.line, tok.text),
+            return Err(Self::parse_err(
+                tok.line,
+                format_args!("unknown slice binding `{}`", tok.text),
             ));
         };
         if sb.is_u8 != expected_u8 {
-            return Err(WasmEmitError::new(
-                "E_WASM_PARSE_NSSA",
-                format!("Line {}: slice `{}` width mismatch", tok.line, tok.text),
+            return Err(Self::parse_err(
+                tok.line,
+                format_args!("slice `{}` width mismatch", tok.text),
             ));
         }
         Ok(sb)
@@ -3214,7 +3138,10 @@ impl NssaModParser {
         if ret_ty.text != "i64" {
             return Err(WasmEmitError::new(
                 "E_WASM_PARSE_NSSA",
-                format!("Line {}: unsupported return type `{}`", ret_ty.line, ret_ty.text),
+                format!(
+                    "Line {}: unsupported return type `{}`",
+                    ret_ty.line, ret_ty.text
+                ),
             ));
         }
 
@@ -3292,22 +3219,15 @@ impl NssaModParser {
             ));
         }
 
-        let Some(final_dst) = dst_id else {
-            return Err(WasmEmitError::new(
-                "E_WASM_PARSE_NSSA",
-                format!(
-                    "Line {}: `iterate` with accumulator must bind `%dst = iterate ...`",
-                    iter_tok.line
-                ),
-            ));
-        };
+        let final_dst = dst_id.ok_or_else(|| {
+            Self::parse_err(
+                iter_tok.line,
+                "`iterate` with accumulator must bind `%dst = iterate ...`",
+            )
+        })?;
         let (body, result) = self.parse_block(&body_env, BlockEndMode::Yield)?;
-        let Some(yield_op) = result else {
-            return Err(WasmEmitError::new(
-                "E_WASM_PARSE_NSSA",
-                format!("Line {}: missing `yield` in `iterate` body", iter_tok.line),
-            ));
-        };
+        let yield_op = result
+            .ok_or_else(|| Self::parse_err(iter_tok.line, "missing `yield` in `iterate` body"))?;
         Ok(NssaModStmt::ForLoop {
             iter_var,
             bound,
@@ -3318,7 +3238,10 @@ impl NssaModParser {
         })
     }
 
-    fn parse_for_stmt(&mut self, env: &BTreeMap<String, usize>) -> Result<NssaModStmt, WasmEmitError> {
+    fn parse_for_stmt(
+        &mut self,
+        env: &BTreeMap<String, usize>,
+    ) -> Result<NssaModStmt, WasmEmitError> {
         self.expect("for")?;
         let iter_tok = self.next_tok()?;
         let iter_var = self.define_var(&iter_tok.text, WasmValType::I64, false, iter_tok.line)?;
@@ -3326,7 +3249,10 @@ impl NssaModParser {
         if sep.text != "=" && sep.text != "in" {
             return Err(WasmEmitError::new(
                 "E_WASM_PARSE_NSSA",
-                format!("Line {}: expected `=` or `in` in `for` loop, got `{}`", sep.line, sep.text),
+                format!(
+                    "Line {}: expected `=` or `in` in `for` loop, got `{}`",
+                    sep.line, sep.text
+                ),
             ));
         }
         let start_tok = self.next_tok()?;
@@ -3391,7 +3317,10 @@ impl NssaModParser {
                 if end_mode != BlockEndMode::Ret {
                     return Err(WasmEmitError::new(
                         "E_WASM_PARSE_NSSA",
-                        format!("Line {}: unexpected `{}` inside nested block", rt.line, rt.text),
+                        format!(
+                            "Line {}: unexpected `{}` inside nested block",
+                            rt.line, rt.text
+                        ),
                     ));
                 }
                 result = Some(self.parse_operand(&env)?);
@@ -3405,7 +3334,11 @@ impl NssaModParser {
                 let buf_tok = self.next_tok()?;
                 let buf_id = self.resolve_buf(
                     &buf_tok,
-                    if is_u8 { NssaModParamKind::BufU8 } else { NssaModParamKind::BufU64 },
+                    if is_u8 {
+                        NssaModParamKind::BufU8
+                    } else {
+                        NssaModParamKind::BufU64
+                    },
                 )?;
                 self.expect(",")?;
                 let idx = self.parse_operand(&env)?;
@@ -3465,19 +3398,21 @@ impl NssaModParser {
             if tok_str.starts_with('%') {
                 let dst_tok = self.next_tok()?;
                 self.expect("=")?;
-                let Some(rhs) = self.peek().map(ToOwned::to_owned) else {
-                    return Err(WasmEmitError::new(
-                        "E_WASM_PARSE_NSSA",
-                        format!("Line {}: unexpected EOF after `=`", dst_tok.line),
-                    ));
-                };
+                let rhs = self
+                    .peek()
+                    .map(ToOwned::to_owned)
+                    .ok_or_else(|| Self::parse_err(dst_tok.line, "unexpected EOF after `=`"))?;
                 if rhs == "slice.view.u8" || rhs == "slice.view" {
                     let op_tok = self.next_tok()?;
                     let is_u8 = op_tok.text == "slice.view.u8";
                     let buf_tok = self.next_tok()?;
                     let buf_id = self.resolve_buf(
                         &buf_tok,
-                        if is_u8 { NssaModParamKind::BufU8 } else { NssaModParamKind::BufU64 },
+                        if is_u8 {
+                            NssaModParamKind::BufU8
+                        } else {
+                            NssaModParamKind::BufU64
+                        },
                     )?;
                     self.expect(",")?;
                     let off = self.parse_operand(&env)?;
@@ -3495,19 +3430,28 @@ impl NssaModParser {
                         let safe_len_id = self.alloc_temp(WasmValType::I64);
                         stmts.push(NssaModStmt::Bin {
                             dst: off_neg_id,
-                            meta: NssaModBinOpMeta { inst: WasmInst::I64LtS, is_cmp: true },
+                            meta: NssaModBinOpMeta {
+                                inst: WasmInst::I64LtS,
+                                is_cmp: true,
+                            },
                             lhs: off,
                             rhs: zero_imm,
                         });
                         stmts.push(NssaModStmt::Bin {
                             dst: len_neg_id,
-                            meta: NssaModBinOpMeta { inst: WasmInst::I64LtS, is_cmp: true },
+                            meta: NssaModBinOpMeta {
+                                inst: WasmInst::I64LtS,
+                                is_cmp: true,
+                            },
                             lhs: len,
                             rhs: zero_imm,
                         });
                         stmts.push(NssaModStmt::Bin {
                             dst: bad_id,
-                            meta: NssaModBinOpMeta { inst: WasmInst::I64Or, is_cmp: false },
+                            meta: NssaModBinOpMeta {
+                                inst: WasmInst::I64Or,
+                                is_cmp: false,
+                            },
                             lhs: NssaModOperand::Var(off_neg_id),
                             rhs: NssaModOperand::Var(len_neg_id),
                         });
@@ -3527,7 +3471,10 @@ impl NssaModParser {
                             else_stmts: Vec::new(),
                             else_yield: len,
                         });
-                        (NssaModOperand::Var(safe_off_id), NssaModOperand::Var(safe_len_id))
+                        (
+                            NssaModOperand::Var(safe_off_id),
+                            NssaModOperand::Var(safe_len_id),
+                        )
                     } else {
                         (off, len)
                     };
@@ -3566,7 +3513,8 @@ impl NssaModParser {
                 if rhs == "slice.len.u8" || rhs == "slice.len" {
                     let op_tok = self.next_tok()?;
                     let is_u8 = op_tok.text == "slice.len.u8";
-                    let dst_id = self.define_var(&dst_tok.text, WasmValType::I64, false, dst_tok.line)?;
+                    let dst_id =
+                        self.define_var(&dst_tok.text, WasmValType::I64, false, dst_tok.line)?;
                     let sl_tok = self.next_tok()?;
                     let sb = self.resolve_slice(&sl_tok, is_u8)?;
                     stmts.push(NssaModStmt::Copy {
@@ -3579,11 +3527,16 @@ impl NssaModParser {
                 if rhs == "buf.load.u8" || rhs == "buf.load" {
                     let op_tok = self.next_tok()?;
                     let is_u8 = op_tok.text == "buf.load.u8";
-                    let dst_id = self.define_var(&dst_tok.text, WasmValType::I64, false, dst_tok.line)?;
+                    let dst_id =
+                        self.define_var(&dst_tok.text, WasmValType::I64, false, dst_tok.line)?;
                     let buf_tok = self.next_tok()?;
                     let buf_id = self.resolve_buf(
                         &buf_tok,
-                        if is_u8 { NssaModParamKind::BufU8 } else { NssaModParamKind::BufU64 },
+                        if is_u8 {
+                            NssaModParamKind::BufU8
+                        } else {
+                            NssaModParamKind::BufU64
+                        },
                     )?;
                     self.expect(",")?;
                     let idx = self.parse_operand(&env)?;
@@ -3599,7 +3552,8 @@ impl NssaModParser {
                 if rhs == "slice.load.u8" || rhs == "slice.load" {
                     let op_tok = self.next_tok()?;
                     let is_u8 = op_tok.text == "slice.load.u8";
-                    let dst_id = self.define_var(&dst_tok.text, WasmValType::I64, false, dst_tok.line)?;
+                    let dst_id =
+                        self.define_var(&dst_tok.text, WasmValType::I64, false, dst_tok.line)?;
                     let sl_tok = self.next_tok()?;
                     let sb = self.resolve_slice(&sl_tok, is_u8)?;
                     self.expect(",")?;
@@ -3616,15 +3570,16 @@ impl NssaModParser {
                 }
                 if rhs == "if" {
                     self.next_tok()?;
-                    let dst_id = self.define_var(&dst_tok.text, WasmValType::I64, false, dst_tok.line)?;
+                    let dst_id =
+                        self.define_var(&dst_tok.text, WasmValType::I64, false, dst_tok.line)?;
                     let cond = self.parse_operand(&env)?;
                     let (then_stmts, then_res) = self.parse_block(&env, BlockEndMode::Yield)?;
                     self.expect("else")?;
                     let (else_stmts, else_res) = self.parse_block(&env, BlockEndMode::Yield)?;
                     let (Some(then_yield), Some(else_yield)) = (then_res, else_res) else {
-                        return Err(WasmEmitError::new(
-                            "E_WASM_PARSE_NSSA",
-                            format!("Line {}: missing `yield` in `if`/`else` expression", dst_tok.line),
+                        return Err(Self::parse_err(
+                            dst_tok.line,
+                            "missing `yield` in `if`/`else` expression",
                         ));
                     };
                     stmts.push(NssaModStmt::Ite {
@@ -3639,13 +3594,15 @@ impl NssaModParser {
                     continue;
                 }
                 if rhs == "iterate" {
-                    let dst_id = self.define_var(&dst_tok.text, WasmValType::I64, false, dst_tok.line)?;
+                    let dst_id =
+                        self.define_var(&dst_tok.text, WasmValType::I64, false, dst_tok.line)?;
                     let stmt = self.parse_iterate_stmt(&env, Some(dst_id))?;
                     stmts.push(stmt);
                     env.insert(dst_tok.text, dst_id);
                     continue;
                 }
-                let dst_id = self.define_var(&dst_tok.text, WasmValType::I64, false, dst_tok.line)?;
+                let dst_id =
+                    self.define_var(&dst_tok.text, WasmValType::I64, false, dst_tok.line)?;
                 let op_tok = self.next_tok()?;
                 let mut args = vec![self.parse_operand(&env)?];
                 while self.peek() == Some(",") {
@@ -3692,7 +3649,10 @@ impl NssaModParser {
             let bad = self.next_tok()?;
             return Err(WasmEmitError::new(
                 "E_WASM_PARSE_NSSA",
-                format!("Line {}: unexpected token `{}` in Noble-SSA block", bad.line, bad.text),
+                format!(
+                    "Line {}: unexpected token `{}` in Noble-SSA block",
+                    bad.line, bad.text
+                ),
             ));
         }
 
@@ -3726,9 +3686,9 @@ impl<'a> NssaModFuncCodegen<'a> {
         let mut param_types = Vec::with_capacity(f.params.len());
         for &(id, vt) in &f.params {
             local_idx[id] = next_idx;
-            next_idx = next_idx
-                .checked_add(1)
-                .ok_or_else(|| WasmEmitError::new("E_WASM_INVALID_INDEX", "local index overflow"))?;
+            next_idx = next_idx.checked_add(1).ok_or_else(|| {
+                WasmEmitError::new("E_WASM_INVALID_INDEX", "local index overflow")
+            })?;
             param_types.push(vt);
         }
         let mut non_param_types = Vec::new();
@@ -3888,7 +3848,12 @@ impl<'a> NssaModFuncCodegen<'a> {
 
     /// Push a proven-in-bounds `i32` effective byte address onto the stack, returning any
     /// constant memarg offset. Every `i32.wrap_i64` uses canonical `emit_guarded_i32_wrap_i64`.
-    fn emit_effective_addr(&mut self, base: NssaModOperand, idx: NssaModOperand, shift: u32) -> u32 {
+    fn emit_effective_addr(
+        &mut self,
+        base: NssaModOperand,
+        idx: NssaModOperand,
+        shift: u32,
+    ) -> u32 {
         let max_idx: i64 = if shift == 3 { 0x1fff_ffff } else { 0xffff_ffff };
         let elem_size: i64 = 1i64 << shift;
         if let NssaModOperand::Imm(v) = idx {
@@ -3978,11 +3943,7 @@ impl<'a> NssaModFuncCodegen<'a> {
             } => {
                 let shift = if *is_u8 { 0 } else { 3 };
                 let off = self.emit_effective_addr(*base, *idx, shift);
-                if *is_u8 {
-                    self.insts.push(WasmInst::I64Load8U(WasmMemArg { align_log2: 0, offset: off }));
-                } else {
-                    self.insts.push(WasmInst::I64Load(WasmMemArg { align_log2: 3, offset: off }));
-                }
+                self.insts.push(wasm_mem_inst(*is_u8, false, off));
                 self.insts.push(WasmInst::LocalSet(self.local_idx[*dst]));
             }
             NssaModStmt::BufStore {
@@ -3994,11 +3955,7 @@ impl<'a> NssaModFuncCodegen<'a> {
                 let shift = if *is_u8 { 0 } else { 3 };
                 let off = self.emit_effective_addr(*base, *idx, shift);
                 self.emit_i64_op(*val);
-                if *is_u8 {
-                    self.insts.push(WasmInst::I64Store8(WasmMemArg { align_log2: 0, offset: off }));
-                } else {
-                    self.insts.push(WasmInst::I64Store(WasmMemArg { align_log2: 3, offset: off }));
-                }
+                self.insts.push(wasm_mem_inst(*is_u8, true, off));
             }
             NssaModStmt::SliceLoad {
                 dst,
@@ -4009,13 +3966,10 @@ impl<'a> NssaModFuncCodegen<'a> {
             } => {
                 let shift = if *is_u8 { 0 } else { 3 };
                 self.emit_slice_in_bounds_cond(*base, *idx, *len, shift);
-                self.insts.push(WasmInst::If(WasmBlockType::Val(WasmValType::I64)));
+                self.insts
+                    .push(WasmInst::If(WasmBlockType::Val(WasmValType::I64)));
                 let off = self.emit_effective_addr(*base, *idx, shift);
-                if *is_u8 {
-                    self.insts.push(WasmInst::I64Load8U(WasmMemArg { align_log2: 0, offset: off }));
-                } else {
-                    self.insts.push(WasmInst::I64Load(WasmMemArg { align_log2: 3, offset: off }));
-                }
+                self.insts.push(wasm_mem_inst(*is_u8, false, off));
                 self.insts.push(WasmInst::Else);
                 self.insts.push(WasmInst::I64Const(0));
                 self.insts.push(WasmInst::End);
@@ -4033,11 +3987,7 @@ impl<'a> NssaModFuncCodegen<'a> {
                 self.insts.push(WasmInst::If(WasmBlockType::Empty));
                 let off = self.emit_effective_addr(*base, *idx, shift);
                 self.emit_i64_op(*val);
-                if *is_u8 {
-                    self.insts.push(WasmInst::I64Store8(WasmMemArg { align_log2: 0, offset: off }));
-                } else {
-                    self.insts.push(WasmInst::I64Store(WasmMemArg { align_log2: 3, offset: off }));
-                }
+                self.insts.push(wasm_mem_inst(*is_u8, true, off));
                 self.insts.push(WasmInst::End);
             }
             NssaModStmt::Ite {
@@ -4051,7 +4001,8 @@ impl<'a> NssaModFuncCodegen<'a> {
                 self.emit_i64_op(*cond);
                 self.insts.push(WasmInst::I64Const(0));
                 self.insts.push(WasmInst::I64Ne);
-                self.insts.push(WasmInst::If(WasmBlockType::Val(WasmValType::I64)));
+                self.insts
+                    .push(WasmInst::If(WasmBlockType::Val(WasmValType::I64)));
                 self.emit_stmts(then_stmts);
                 self.emit_i64_op(*then_yield);
                 self.insts.push(WasmInst::Else);
@@ -4085,7 +4036,8 @@ impl<'a> NssaModFuncCodegen<'a> {
                 final_dst,
             } => {
                 self.insts.push(WasmInst::I64Const(0));
-                self.insts.push(WasmInst::LocalSet(self.local_idx[*iter_var]));
+                self.insts
+                    .push(WasmInst::LocalSet(self.local_idx[*iter_var]));
                 if let Some((acc_id, init_op)) = *acc_init {
                     self.emit_i64_op(init_op);
                     self.insts.push(WasmInst::LocalSet(self.local_idx[acc_id]));
@@ -4094,7 +4046,8 @@ impl<'a> NssaModFuncCodegen<'a> {
                 self.insts.push(WasmInst::Block(WasmBlockType::Empty));
                 self.insts.push(WasmInst::Loop(WasmBlockType::Empty));
 
-                self.insts.push(WasmInst::LocalGet(self.local_idx[*iter_var]));
+                self.insts
+                    .push(WasmInst::LocalGet(self.local_idx[*iter_var]));
                 self.emit_i64_op(*bound);
                 self.insts.push(WasmInst::I64GeS);
                 self.insts.push(WasmInst::BrIf(1));
@@ -4106,10 +4059,12 @@ impl<'a> NssaModFuncCodegen<'a> {
                     self.insts.push(WasmInst::LocalSet(self.local_idx[acc_id]));
                 }
 
-                self.insts.push(WasmInst::LocalGet(self.local_idx[*iter_var]));
+                self.insts
+                    .push(WasmInst::LocalGet(self.local_idx[*iter_var]));
                 self.insts.push(WasmInst::I64Const(1));
                 self.insts.push(WasmInst::I64Add);
-                self.insts.push(WasmInst::LocalSet(self.local_idx[*iter_var]));
+                self.insts
+                    .push(WasmInst::LocalSet(self.local_idx[*iter_var]));
                 self.insts.push(WasmInst::Br(0));
 
                 self.insts.push(WasmInst::End);
@@ -4169,29 +4124,7 @@ pub fn compile_nssa_module_with_policy(
 
     let mut builder = WasmModuleBuilder::new(policy.clone());
     let mut export_names = Vec::new();
-    let memory_limits = match &opts.memory_mode {
-        WasmMemoryMode::Defined {
-            limits,
-            export_name,
-        } => {
-            let mem_idx = builder.add_memory(*limits)?;
-            builder.add_export(export_name.clone(), WasmExportKind::Memory, mem_idx)?;
-            export_names.push(export_name.clone());
-            *limits
-        }
-        WasmMemoryMode::Imported {
-            module,
-            field,
-            limits,
-        } => {
-            let _ = builder.add_import(WasmImportEntry {
-                module: module.clone(),
-                field: field.clone(),
-                desc: WasmImportDesc::Memory(*limits),
-            })?;
-            *limits
-        }
-    };
+    let memory_limits = apply_memory_mode(&mut builder, &opts.memory_mode, &mut export_names)?;
 
     for f in &fns {
         let (func_type, body) = NssaModFuncCodegen::compile(f)?;
@@ -4239,4 +4172,3 @@ pub fn compile_nssa_module_sources_to_wasm(
     let combined = sources.join("\n\n");
     compile_nssa_module_to_wasm(&combined, opts)
 }
-
