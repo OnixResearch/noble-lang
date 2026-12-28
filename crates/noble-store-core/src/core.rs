@@ -414,6 +414,36 @@ impl DocKey {
     }
 }
 
+macro_rules! define_coded_error {
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident,
+        display = $fmt:literal
+    ) => {
+        $(#[$meta])*
+        $vis struct $name {
+            pub code: &'static str,
+            pub message: ::alloc::string::String,
+        }
+
+        impl $name {
+            pub fn new(code: &'static str, message: impl Into<::alloc::string::String>) -> Self {
+                Self {
+                    code,
+                    message: message.into(),
+                }
+            }
+        }
+
+        impl ::core::fmt::Display for $name {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                write!(f, $fmt, self.code, self.message)
+            }
+        }
+    };
+}
+pub(crate) use define_coded_error;
+
 /// Core validation, admission, selection, and wire-parsing errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreError {
@@ -503,6 +533,34 @@ fn skip_ws(b: &[u8], pos: &mut usize) {
     }
 }
 
+fn scan_json_container_sep(
+    b: &[u8],
+    pos: &mut usize,
+    close: u8,
+    container: &'static str,
+) -> Result<bool, CoreError> {
+    skip_ws(b, pos);
+    if *pos >= b.len() {
+        return Err(CoreError::MalformedJson(format!(
+            "unterminated JSON {container}"
+        )));
+    }
+    match b[*pos] {
+        b',' => {
+            *pos = pos.saturating_add(1);
+            Ok(true)
+        }
+        byte if byte == close => {
+            *pos = pos.saturating_add(1);
+            Ok(false)
+        }
+        _ => Err(CoreError::MalformedJson(format!(
+            "expected `,` or `{}` in JSON {container}",
+            close as char
+        ))),
+    }
+}
+
 fn scan_json_value(b: &[u8], pos: &mut usize, depth: usize) -> Result<(), CoreError> {
     if depth > MAX_JSON_DEPTH {
         return Err(CoreError::MalformedJson(
@@ -536,23 +594,8 @@ fn scan_json_value(b: &[u8], pos: &mut usize, depth: usize) -> Result<(), CoreEr
                 }
                 *pos = pos.saturating_add(1);
                 scan_json_value(b, pos, depth.saturating_add(1))?;
-                skip_ws(b, pos);
-                if *pos >= b.len() {
-                    return Err(CoreError::MalformedJson(
-                        "unterminated JSON object".to_string(),
-                    ));
-                }
-                match b[*pos] {
-                    b',' => *pos = pos.saturating_add(1),
-                    b'}' => {
-                        *pos = pos.saturating_add(1);
-                        return Ok(());
-                    }
-                    _ => {
-                        return Err(CoreError::MalformedJson(
-                            "expected `,` or `}` in JSON object".to_string(),
-                        ))
-                    }
+                if !scan_json_container_sep(b, pos, b'}', "object")? {
+                    return Ok(());
                 }
             }
         }
@@ -565,23 +608,8 @@ fn scan_json_value(b: &[u8], pos: &mut usize, depth: usize) -> Result<(), CoreEr
             }
             loop {
                 scan_json_value(b, pos, depth.saturating_add(1))?;
-                skip_ws(b, pos);
-                if *pos >= b.len() {
-                    return Err(CoreError::MalformedJson(
-                        "unterminated JSON array".to_string(),
-                    ));
-                }
-                match b[*pos] {
-                    b',' => *pos = pos.saturating_add(1),
-                    b']' => {
-                        *pos = pos.saturating_add(1);
-                        return Ok(());
-                    }
-                    _ => {
-                        return Err(CoreError::MalformedJson(
-                            "expected `,` or `]` in JSON array".to_string(),
-                        ))
-                    }
+                if !scan_json_container_sep(b, pos, b']', "array")? {
+                    return Ok(());
                 }
             }
         }
@@ -1923,27 +1951,12 @@ pub enum SelectionBasis {
     },
 }
 
-/// Closed reason a candidate failed Step 1 (Eligibility).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EligibilityRejection {
-    pub code: &'static str,
-    pub message: String,
-}
-
-impl EligibilityRejection {
-    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
-}
-
-impl fmt::Display for EligibilityRejection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
-    }
-}
+define_coded_error!(
+    /// Closed reason a candidate failed Step 1 (Eligibility).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct EligibilityRejection,
+    display = "{}: {}"
+);
 
 /// Step 1 & Step 2 caller policy governing candidate eligibility and preference ordering.
 #[derive(Debug, Clone, PartialEq, Eq)]

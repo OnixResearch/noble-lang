@@ -20,7 +20,6 @@
 //!   slots, `WxPageSlot`s, generations, and `table_blake3` 100% untouched.
 
 use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
-use core::fmt;
 
 use noble_pcc_elf_core::wx_hotswap_core::{
     wx_begin_stage, wx_can_execute, wx_commit_hotswap, PagePermState, WxHotswapError, WxPageSlot,
@@ -103,23 +102,13 @@ impl PvhNstoHotswapErrorKind {
     }
 }
 
-/// Fail-closed structured error returned by [`BareMetalNstoDagDispatcher`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PvhNstoHotswapError {
-    pub kind: PvhNstoHotswapErrorKind,
-    pub code: &'static str,
-    pub message: String,
-}
+crate::define_coded_error!(
+    /// Fail-closed structured error returned by [`BareMetalNstoDagDispatcher`].
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct PvhNstoHotswapError(PvhNstoHotswapErrorKind);
+);
 
 impl PvhNstoHotswapError {
-    pub fn new(kind: PvhNstoHotswapErrorKind, message: impl Into<String>) -> Self {
-        Self {
-            kind,
-            code: kind.code(),
-            message: message.into(),
-        }
-    }
-
     pub fn from_wx(err: WxHotswapError, ctx: &str) -> Self {
         Self::new(
             PvhNstoHotswapErrorKind::WxCore(err),
@@ -136,14 +125,6 @@ impl PvhNstoHotswapError {
         Self::new(PvhNstoHotswapErrorKind::StoreCore(kind), message)
     }
 }
-
-impl fmt::Display for PvhNstoHotswapError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
-    }
-}
-
-impl core::error::Error for PvhNstoHotswapError {}
 
 /// Hexagonal port abstracting bare-metal PVH W^X page staging, TLB shootdown, and
 /// pre-commit hardware synchronization (enabling deterministic crash & fault injection
@@ -1000,23 +981,19 @@ impl BareMetalNstoDagDispatcher {
         callers
     }
 
-    /// Perform live zero-downtime generational hot-swap (`RwNx -> RxClean -> TLB flushed -> Active`,
-    /// revoking old slot to `PagePermState::Revoked`) under Verus monotone subsumption (`c_new ⊑ c_old`),
-    /// non-self-eviction (`check_hotswap_dep_not_evicted`), and global DAG acyclicity.
-    ///
-    /// Atomic rollback: ANY failure leaves ALL active slots and `table_blake3` completely untouched!
-    pub fn hot_swap_tighter_callee(
-        &mut self,
-        req: &PvhNstoHotSwapRequest<'_>,
-        wx_port: &mut dyn PvhWxTransitionPort,
-    ) -> Result<PvhNstoHotSwapReceipt, PvhNstoHotswapError> {
+    fn validate_hotswap_target(
+        &self,
+        slot_idx: usize,
+        expected_old_artifact_blake3: &[u8; 32],
+        spec_id: &[u8; 32],
+        spec_mismatch_msg: &'static str,
+    ) -> Result<(&StoreCasNode, &PvhActiveModuleMeta, [u8; 32]), PvhNstoHotswapError> {
         if self.revoked_history.len() >= MAX_REVOKED_SLOT_HISTORY {
             return Err(PvhNstoHotswapError::new(
                 PvhNstoHotswapErrorKind::RevokedHistoryFull,
                 "PVH revoked slot history reached MAX_REVOKED_SLOT_HISTORY",
             ));
         }
-        let slot_idx = req.dep_slot_index;
         let old_slot = self.core_table.slot(slot_idx).ok_or_else(|| {
             PvhNstoHotswapError::new(
                 PvhNstoHotswapErrorKind::InvalidSlotIndex,
@@ -1029,20 +1006,143 @@ impl BareMetalNstoDagDispatcher {
                 format!("PVH module metadata {slot_idx} missing"),
             )
         })?;
-
-        let old_key = old_slot.node().artifact_blake3();
-        if !ct_root_eq(&old_key, &req.expected_old_artifact_blake3) {
+        let old_node = old_slot.node();
+        let old_key = old_node.artifact_blake3();
+        if !ct_root_eq(&old_key, expected_old_artifact_blake3) {
             return Err(PvhNstoHotswapError::new(
                 PvhNstoHotswapErrorKind::OldPinMismatch,
                 "active slot artifact_blake3 disagrees with expected_old_artifact_blake3",
             ));
         }
-        if !ct_root_eq(&old_meta.spec_id, &req.spec_id) {
+        if !ct_root_eq(&old_meta.spec_id, spec_id) {
             return Err(PvhNstoHotswapError::new(
                 PvhNstoHotswapErrorKind::SpecIdMismatch,
-                "hot-swap candidate drifted Layer-1 spec_id",
+                spec_mismatch_msg,
             ));
         }
+        Ok((old_node, old_meta, old_key))
+    }
+
+    fn ensure_hotswap_artifact_unique(
+        &self,
+        slot_idx: usize,
+        new_key: &[u8; 32],
+        label: &str,
+    ) -> Result<(), PvhNstoHotswapError> {
+        if let Some(&existing) = self.digest_to_slot.get(new_key) {
+            if existing != slot_idx {
+                return Err(PvhNstoHotswapError::new(
+                    PvhNstoHotswapErrorKind::DuplicateArtifact,
+                    format!("{label} artifact already active at slot {existing}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_staged_hotswap(
+        &mut self,
+        slot_idx: usize,
+        slot_keys: ([u8; 32], [u8; 32], WxPageSlot),
+        wx_stage: (&StoreCasNode, &[u8], &SealPermit, &IcacheFlushWitness, u64),
+        staged: (
+            ArtifactBaseTableCore,
+            [u64; PVH_MAX_NSTO_SLOTS],
+            u64,
+            u64,
+            Vec<u64>,
+            Vec<u64>,
+        ),
+        meta_and_ctx: (
+            Option<RefinementCalleeContract>,
+            Option<[u8; 32]>,
+            &'static str,
+            &'static str,
+        ),
+        wx_port: &mut dyn PvhWxTransitionPort,
+    ) -> Result<PvhNstoHotSwapReceipt, PvhNstoHotswapError> {
+        let (old_key, new_key, old_wx_slot) = slot_keys;
+        let (new_artifact, new_exec_bytes, seal_permit, flush_witness, new_base_vaddr) = wx_stage;
+        let (
+            staged_table,
+            candidate_masks,
+            new_local_stack,
+            new_local_insn_bound,
+            cand_inc_stacks,
+            cand_inc_insns,
+        ) = staged;
+        let (updated_contract, upgrade_cert_blake3, gen_overflow_ctx, commit_ctx) = meta_and_ctx;
+        let next_gen = old_wx_slot.generation().checked_add(1u64).ok_or_else(|| {
+            PvhNstoHotswapError::from_wx(WxHotswapError::GenerationOverflow, gen_overflow_ctx)
+        })?;
+        let (ready_wx, page_backing) = self.stage_seal_and_flush_wx(
+            new_artifact,
+            new_exec_bytes,
+            seal_permit,
+            flush_witness,
+            new_base_vaddr,
+            next_gen,
+            wx_port,
+        )?;
+        wx_port.on_before_commit(old_wx_slot, ready_wx)?;
+
+        let (new_active_wx, revoked_old_wx) = wx_commit_hotswap(old_wx_slot, ready_wx)
+            .map_err(|e| PvhNstoHotswapError::from_wx(e, commit_ctx))?;
+        wx_can_execute(new_active_wx)
+            .map_err(|e| PvhNstoHotswapError::from_wx(e, "post-commit wx_can_execute failed"))?;
+
+        let preserved_caller_slots = self.dependent_callers(slot_idx);
+        let new_table_b3 = staged_table.table_blake3();
+
+        // Atomic commit: only after EVERY Verus check and hardware barrier succeeds!
+        self.core_table = staged_table;
+        self.revoked_history.push(revoked_old_wx);
+        self.apply_inclusive_bounds(&cand_inc_stacks, &cand_inc_insns);
+        if let Some(meta_mut) = self.modules.get_mut(slot_idx) {
+            meta_mut.local_max_stack_bytes = new_local_stack;
+            meta_mut.local_insn_bound = new_local_insn_bound;
+            meta_mut.wx_slot = new_active_wx;
+            meta_mut.page_backing = page_backing;
+            if let Some(contract) = updated_contract {
+                meta_mut.callee_contract = Some(contract);
+            }
+        }
+        if !ct_root_eq(&old_key, &new_key) {
+            let _ = self.digest_to_slot.remove(&old_key);
+        }
+        self.digest_to_slot.insert(new_key, slot_idx);
+        self.slot_dep_masks = candidate_masks;
+
+        Ok(PvhNstoHotSwapReceipt {
+            dep_slot_index: slot_idx,
+            new_active: new_active_wx,
+            revoked_old: revoked_old_wx,
+            old_artifact_blake3: old_key,
+            new_artifact_blake3: new_key,
+            early_cutoff: PVH_CALLER_ADMITTED_UNDER_TIGHTER_CALLEE,
+            preserved_caller_slots,
+            upgrade_cert_blake3,
+            table_blake3: new_table_b3,
+        })
+    }
+
+    /// Perform live zero-downtime generational hot-swap (`RwNx -> RxClean -> TLB flushed -> Active`,
+    /// revoking old slot to `PagePermState::Revoked`) under Verus monotone subsumption (`c_new ⊑ c_old`),
+    /// non-self-eviction (`check_hotswap_dep_not_evicted`), and global DAG acyclicity.
+    ///
+    /// Atomic rollback: ANY failure leaves ALL active slots and `table_blake3` completely untouched!
+    pub fn hot_swap_tighter_callee(
+        &mut self,
+        req: &PvhNstoHotSwapRequest<'_>,
+        wx_port: &mut dyn PvhWxTransitionPort,
+    ) -> Result<PvhNstoHotSwapReceipt, PvhNstoHotswapError> {
+        let slot_idx = req.dep_slot_index;
+        let (_, old_meta, old_key) = self.validate_hotswap_target(
+            slot_idx,
+            &req.expected_old_artifact_blake3,
+            &req.spec_id,
+            "hot-swap candidate drifted Layer-1 spec_id",
+        )?;
         if req.new_local_insn_bound > old_meta.local_insn_bound {
             return Err(PvhNstoHotswapError::new(
                 PvhNstoHotswapErrorKind::InsnBoundWidened,
@@ -1064,20 +1164,14 @@ impl BareMetalNstoDagDispatcher {
 
         let old_inclusive_stack = old_meta.inclusive_stack_bytes;
         let old_inclusive_insn = old_meta.inclusive_insn_bound;
+        let old_wx_slot = old_meta.wx_slot;
 
         let new_artifact = req.new_cas_node.clone();
         new_artifact
             .verify_pins(Some(&req.expected_new_artifact_blake3), None, None)
             .map_err(PvhNstoHotswapError::from_store)?;
         let new_key = new_artifact.artifact_blake3();
-        if let Some(&existing) = self.digest_to_slot.get(&new_key) {
-            if existing != slot_idx {
-                return Err(PvhNstoHotswapError::new(
-                    PvhNstoHotswapErrorKind::DuplicateArtifact,
-                    format!("hot-swap artifact already active at slot {existing}"),
-                ));
-            }
-        }
+        self.ensure_hotswap_artifact_unique(slot_idx, &new_key, "hot-swap")?;
 
         // Verus non-self-eviction check (`check_hotswap_dep_not_evicted`).
         let candidate_masks = self.check_hotswap_deps_and_acyclic(
@@ -1104,64 +1198,34 @@ impl BareMetalNstoDagDispatcher {
                 (old_inclusive_stack, old_inclusive_insn),
                 "zero-reproof PVH",
             )?;
-        let next_gen = old_meta
-            .wx_slot
-            .generation()
-            .checked_add(1u64)
-            .ok_or_else(|| {
-                PvhNstoHotswapError::from_wx(
-                    WxHotswapError::GenerationOverflow,
-                    "hot-swap generation overflow",
-                )
-            })?;
 
         // Full Verus `wx_hotswap_core` lifecycle (`RwNx -> RxClean -> witnessed TLB flush -> wx_commit_hotswap`).
-        let (ready_wx, page_backing) = self.stage_seal_and_flush_wx(
-            &new_artifact,
-            req.new_exec_bytes,
-            req.seal_permit,
-            req.flush_witness,
-            req.new_base_vaddr,
-            next_gen,
+        self.commit_staged_hotswap(
+            slot_idx,
+            (old_key, new_key, old_wx_slot),
+            (
+                &new_artifact,
+                req.new_exec_bytes,
+                req.seal_permit,
+                req.flush_witness,
+                req.new_base_vaddr,
+            ),
+            (
+                staged_table,
+                candidate_masks,
+                new_local_stack,
+                req.new_local_insn_bound,
+                cand_inc_stacks,
+                cand_inc_insns,
+            ),
+            (
+                None,
+                None,
+                "hot-swap generation overflow",
+                "wx_commit_hotswap failed",
+            ),
             wx_port,
-        )?;
-        wx_port.on_before_commit(old_meta.wx_slot, ready_wx)?;
-
-        let (new_active_wx, revoked_old_wx) = wx_commit_hotswap(old_meta.wx_slot, ready_wx)
-            .map_err(|e| PvhNstoHotswapError::from_wx(e, "wx_commit_hotswap failed"))?;
-        wx_can_execute(new_active_wx)
-            .map_err(|e| PvhNstoHotswapError::from_wx(e, "post-commit wx_can_execute failed"))?;
-
-        let preserved_caller_slots = self.dependent_callers(slot_idx);
-        let new_table_b3 = staged_table.table_blake3();
-
-        // Atomic commit: only after EVERY Verus check and hardware barrier succeeds!
-        self.core_table = staged_table;
-        self.revoked_history.push(revoked_old_wx);
-        self.apply_inclusive_bounds(&cand_inc_stacks, &cand_inc_insns);
-        if let Some(meta_mut) = self.modules.get_mut(slot_idx) {
-            meta_mut.local_max_stack_bytes = new_local_stack;
-            meta_mut.local_insn_bound = req.new_local_insn_bound;
-            meta_mut.wx_slot = new_active_wx;
-            meta_mut.page_backing = page_backing;
-        }
-        if !ct_root_eq(&old_key, &new_key) {
-            let _ = self.digest_to_slot.remove(&old_key);
-        }
-        self.digest_to_slot.insert(new_key, slot_idx);
-        self.slot_dep_masks = candidate_masks;
-
-        Ok(PvhNstoHotSwapReceipt {
-            dep_slot_index: slot_idx,
-            new_active: new_active_wx,
-            revoked_old: revoked_old_wx,
-            old_artifact_blake3: old_key,
-            new_artifact_blake3: new_key,
-            early_cutoff: PVH_CALLER_ADMITTED_UNDER_TIGHTER_CALLEE,
-            preserved_caller_slots,
-            upgrade_cert_blake3: None,
-            table_blake3: new_table_b3,
-        })
+        )
     }
 
     /// Perform live zero-downtime zero-reproof callee hot-swap authorized by contravariant-input /
@@ -1172,39 +1236,13 @@ impl BareMetalNstoDagDispatcher {
         req: &PvhNstoSubtypeHotSwapRequest<'_>,
         wx_port: &mut dyn PvhWxTransitionPort,
     ) -> Result<PvhNstoHotSwapReceipt, PvhNstoHotswapError> {
-        if self.revoked_history.len() >= MAX_REVOKED_SLOT_HISTORY {
-            return Err(PvhNstoHotswapError::new(
-                PvhNstoHotswapErrorKind::RevokedHistoryFull,
-                "PVH revoked slot history reached MAX_REVOKED_SLOT_HISTORY",
-            ));
-        }
         let slot_idx = req.dep_slot_index;
-        let old_slot = self.core_table.slot(slot_idx).ok_or_else(|| {
-            PvhNstoHotswapError::new(
-                PvhNstoHotswapErrorKind::InvalidSlotIndex,
-                format!("PVH slot {slot_idx} does not exist"),
-            )
-        })?;
-        let old_meta = self.modules.get(slot_idx).ok_or_else(|| {
-            PvhNstoHotswapError::new(
-                PvhNstoHotswapErrorKind::InvalidSlotIndex,
-                format!("PVH module metadata {slot_idx} missing"),
-            )
-        })?;
-
-        let old_key = old_slot.node().artifact_blake3();
-        if !ct_root_eq(&old_key, &req.expected_old_artifact_blake3) {
-            return Err(PvhNstoHotswapError::new(
-                PvhNstoHotswapErrorKind::OldPinMismatch,
-                "active slot artifact_blake3 disagrees with expected_old_artifact_blake3",
-            ));
-        }
-        if !ct_root_eq(&old_meta.spec_id, &req.spec_id) {
-            return Err(PvhNstoHotswapError::new(
-                PvhNstoHotswapErrorKind::SpecIdMismatch,
-                "subtype hot-swap candidate drifted Layer-1 spec_id",
-            ));
-        }
+        let (old_node, old_meta, old_key) = self.validate_hotswap_target(
+            slot_idx,
+            &req.expected_old_artifact_blake3,
+            &req.spec_id,
+            "subtype hot-swap candidate drifted Layer-1 spec_id",
+        )?;
         let old_contract = old_meta.callee_contract.as_ref().ok_or_else(|| {
             PvhNstoHotswapError::new(
                 PvhNstoHotswapErrorKind::RefinementContractMissing,
@@ -1241,8 +1279,7 @@ impl BareMetalNstoDagDispatcher {
         }
 
         // P0-4: Verify `old_slot` actually exports `cert.old_contract_id()`!
-        let old_cid_present = old_slot
-            .node()
+        let old_cid_present = old_node
             .entries()
             .iter()
             .any(|e| ct_root_eq(&e.contract_id(), &cert.old_contract_id()));
@@ -1264,13 +1301,15 @@ impl BareMetalNstoDagDispatcher {
 
         let old_inclusive_stack = old_meta.inclusive_stack_bytes;
         let old_inclusive_insn = old_meta.inclusive_insn_bound;
+        let old_wx_slot = old_meta.wx_slot;
+        let old_isa = old_node.isa();
 
         // 2. Verify candidate Store-Native .npkg v3 CAS node & contract/bounds bindings.
         let new_artifact = req.new_cas_node.clone();
         new_artifact
             .verify_pins(Some(&req.expected_new_artifact_blake3), None, None)
             .map_err(PvhNstoHotswapError::from_store)?;
-        if new_artifact.isa() != old_slot.node().isa() {
+        if new_artifact.isa() != old_isa {
             return Err(PvhNstoHotswapError::new(
                 PvhNstoHotswapErrorKind::StoreCore(StoreDagErrorKind::HotswapIsaMismatch),
                 "subtype hot-swap candidate ISA disagrees with active slot ISA",
@@ -1296,14 +1335,7 @@ impl BareMetalNstoDagDispatcher {
         }
 
         let new_key = new_artifact.artifact_blake3();
-        if let Some(&existing) = self.digest_to_slot.get(&new_key) {
-            if existing != slot_idx {
-                return Err(PvhNstoHotswapError::new(
-                    PvhNstoHotswapErrorKind::DuplicateArtifact,
-                    format!("subtype hot-swap artifact already active at slot {existing}"),
-                ));
-            }
-        }
+        self.ensure_hotswap_artifact_unique(slot_idx, &new_key, "subtype hot-swap")?;
 
         // 3. Verus non-self-eviction, global DAG acyclicity, and non-widening inclusive bounds.
         let candidate_masks = self.check_hotswap_deps_and_acyclic(
@@ -1337,63 +1369,32 @@ impl BareMetalNstoDagDispatcher {
             .map_err(PvhNstoHotswapError::from_store)?;
 
         // 5. Full Verus `wx_hotswap_core` lifecycle with monotone generation advance.
-        let next_gen = old_meta
-            .wx_slot
-            .generation()
-            .checked_add(1u64)
-            .ok_or_else(|| {
-                PvhNstoHotswapError::from_wx(
-                    WxHotswapError::GenerationOverflow,
-                    "subtype hot-swap generation overflow",
-                )
-            })?;
-        let (ready_wx, page_backing) = self.stage_seal_and_flush_wx(
-            &new_artifact,
-            req.new_exec_bytes,
-            req.seal_permit,
-            req.flush_witness,
-            req.new_base_vaddr,
-            next_gen,
+        self.commit_staged_hotswap(
+            slot_idx,
+            (old_key, new_key, old_wx_slot),
+            (
+                &new_artifact,
+                req.new_exec_bytes,
+                req.seal_permit,
+                req.flush_witness,
+                req.new_base_vaddr,
+            ),
+            (
+                staged_table,
+                candidate_masks,
+                new_local_stack,
+                req.new_local_insn_bound,
+                cand_inc_stacks,
+                cand_inc_insns,
+            ),
+            (
+                Some(req.new_callee_contract.clone()),
+                Some(cert.certificate_blake3()),
+                "subtype hot-swap generation overflow",
+                "subtype wx_commit_hotswap failed",
+            ),
             wx_port,
-        )?;
-        wx_port.on_before_commit(old_meta.wx_slot, ready_wx)?;
-
-        let (new_active_wx, revoked_old_wx) = wx_commit_hotswap(old_meta.wx_slot, ready_wx)
-            .map_err(|e| PvhNstoHotswapError::from_wx(e, "subtype wx_commit_hotswap failed"))?;
-        wx_can_execute(new_active_wx)
-            .map_err(|e| PvhNstoHotswapError::from_wx(e, "post-commit wx_can_execute failed"))?;
-
-        let preserved_caller_slots = self.dependent_callers(slot_idx);
-        let new_table_b3 = staged_table.table_blake3();
-
-        // Atomic commit.
-        self.core_table = staged_table;
-        self.revoked_history.push(revoked_old_wx);
-        self.apply_inclusive_bounds(&cand_inc_stacks, &cand_inc_insns);
-        if let Some(meta_mut) = self.modules.get_mut(slot_idx) {
-            meta_mut.local_max_stack_bytes = new_local_stack;
-            meta_mut.local_insn_bound = req.new_local_insn_bound;
-            meta_mut.wx_slot = new_active_wx;
-            meta_mut.page_backing = page_backing;
-            meta_mut.callee_contract = Some(req.new_callee_contract.clone());
-        }
-        if !ct_root_eq(&old_key, &new_key) {
-            let _ = self.digest_to_slot.remove(&old_key);
-        }
-        self.digest_to_slot.insert(new_key, slot_idx);
-        self.slot_dep_masks = candidate_masks;
-
-        Ok(PvhNstoHotSwapReceipt {
-            dep_slot_index: slot_idx,
-            new_active: new_active_wx,
-            revoked_old: revoked_old_wx,
-            old_artifact_blake3: old_key,
-            new_artifact_blake3: new_key,
-            early_cutoff: PVH_CALLER_ADMITTED_UNDER_TIGHTER_CALLEE,
-            preserved_caller_slots,
-            upgrade_cert_blake3: Some(cert.certificate_blake3()),
-            table_blake3: new_table_b3,
-        })
+        )
     }
 }
 

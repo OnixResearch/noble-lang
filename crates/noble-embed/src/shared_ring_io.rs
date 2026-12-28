@@ -32,8 +32,7 @@
 //!   validation, or receipt code, ZERO `Deserialize` on validated/verified types, ZERO
 //!   `unwrap()`/`panic!()` in production paths.
 
-use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
-use core::fmt;
+use alloc::{boxed::Box, format, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use noble_pcc_elf_core::extent_math::is_valid_pow2_align;
@@ -250,31 +249,11 @@ impl SharedRingErrorKind {
     }
 }
 
-/// Fail-closed structured error for shared-ring and `virtio-vsock` operations.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct SharedRingError {
-    pub kind: SharedRingErrorKind,
-    pub code: &'static str,
-    pub message: String,
-}
-
-impl SharedRingError {
-    pub fn new(kind: SharedRingErrorKind, message: impl Into<String>) -> Self {
-        Self {
-            kind,
-            code: kind.code(),
-            message: message.into(),
-        }
-    }
-}
-
-impl fmt::Display for SharedRingError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
-    }
-}
-
-impl core::error::Error for SharedRingError {}
+crate::define_coded_error!(
+    /// Fail-closed structured error for shared-ring and `virtio-vsock` operations.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+    pub struct SharedRingError(SharedRingErrorKind);
+);
 
 /// Validated power-of-two ring capacity (`16..=4096`) backed by Verus-verified
 /// [`is_valid_pow2_align`].
@@ -583,22 +562,35 @@ impl DescriptorSlot {
     }
 }
 
-/// Constant-time 8-byte comparison preventing timing leaks on tag checks.
-fn ct_eq_8(a: &[u8; 8], b: &[u8; 8]) -> bool {
+/// Constant-time fixed-length comparison preventing timing leaks on tag and MAC checks.
+fn ensure_ct_eq<const N: usize>(
+    a: &[u8; N],
+    b: &[u8; N],
+    kind: SharedRingErrorKind,
+    msg: &'static str,
+) -> Result<(), SharedRingError> {
     let mut diff = 0u8;
-    for i in 0..8 {
+    for i in 0..N {
         diff |= a[i] ^ b[i];
     }
-    diff == 0
+    if diff != 0 {
+        return Err(SharedRingError::new(kind, msg));
+    }
+    Ok(())
 }
 
-/// Constant-time 32-byte comparison preventing timing leaks on BLAKE3 frame MAC checks.
-fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= a[i] ^ b[i];
+fn ensure_allowed_flags(
+    flags: u16,
+    allowed_mask: u16,
+    label: &'static str,
+) -> Result<(), SharedRingError> {
+    if (flags & !allowed_mask) != 0 {
+        return Err(SharedRingError::new(
+            SharedRingErrorKind::UnknownFlags,
+            format!("{label} has unknown flag bits: 0x{flags:04x}"),
+        ));
     }
-    diff == 0
+    Ok(())
 }
 
 /// Compute the canonical 8-byte domain-separated BLAKE3 tag prefix binding EVERY descriptor
@@ -701,12 +693,7 @@ pub fn validate_descriptor_for_arena(
         seq,
     } = slot;
 
-    if (flags & !DESC_FLAG_ALLOWED_MASK) != 0 {
-        return Err(SharedRingError::new(
-            SharedRingErrorKind::UnknownFlags,
-            format!("descriptor has unknown flag bits: 0x{flags:04x}"),
-        ));
-    }
+    ensure_allowed_flags(flags, DESC_FLAG_ALLOWED_MASK, "descriptor")?;
 
     let op = RingKernelOp::from_u16(opcode).map_err(|kind| {
         SharedRingError::new(kind, format!("unknown descriptor opcode {opcode}"))
@@ -755,34 +742,22 @@ pub fn validate_descriptor_for_arena(
 
     let has_tag = (flags & DESC_FLAG_AUTHENTICATED_TAG) != 0;
     match policy {
-        RingSecurityPolicy::RequireAuthenticatedTag => {
-            if !has_tag {
-                return Err(SharedRingError::new(
-                    SharedRingErrorKind::MissingAuthenticationTag,
-                    "policy requires DESC_FLAG_AUTHENTICATED_TAG on every descriptor",
-                ));
-            }
-            let expected =
-                compute_descriptor_tag_prefix(offset, len, flags, opcode, aux_param, slice);
-            if !ct_eq_8(&tag_blake3_prefix, &expected) {
-                return Err(SharedRingError::new(
-                    SharedRingErrorKind::PayloadTagMismatch,
-                    "descriptor tag_blake3_prefix mismatch (payload or header tampered)",
-                ));
-            }
+        RingSecurityPolicy::RequireAuthenticatedTag if !has_tag => {
+            return Err(SharedRingError::new(
+                SharedRingErrorKind::MissingAuthenticationTag,
+                "policy requires DESC_FLAG_AUTHENTICATED_TAG on every descriptor",
+            ));
         }
-        RingSecurityPolicy::VerifyTagIfPresent => {
-            if has_tag {
-                let expected =
-                    compute_descriptor_tag_prefix(offset, len, flags, opcode, aux_param, slice);
-                if !ct_eq_8(&tag_blake3_prefix, &expected) {
-                    return Err(SharedRingError::new(
-                        SharedRingErrorKind::PayloadTagMismatch,
-                        "descriptor tag_blake3_prefix mismatch (payload or header tampered)",
-                    ));
-                }
-            }
-        }
+        RingSecurityPolicy::RequireAuthenticatedTag | RingSecurityPolicy::VerifyTagIfPresent => {}
+    }
+    if has_tag {
+        let expected = compute_descriptor_tag_prefix(offset, len, flags, opcode, aux_param, slice);
+        ensure_ct_eq(
+            &tag_blake3_prefix,
+            &expected,
+            SharedRingErrorKind::PayloadTagMismatch,
+            "descriptor tag_blake3_prefix mismatch (payload or header tampered)",
+        )?;
     }
 
     Ok(ValidatedDescriptor {
@@ -1927,12 +1902,7 @@ pub fn encode_vsock_frame(
     payload: &[u8],
     max_payload_bytes: u32,
 ) -> Result<Vec<u8>, SharedRingError> {
-    if (flags & !VSOCK_FLAG_ALLOWED_MASK) != 0 {
-        return Err(SharedRingError::new(
-            SharedRingErrorKind::UnknownFlags,
-            format!("vsock frame has unknown flag bits: 0x{flags:04x}"),
-        ));
-    }
+    ensure_allowed_flags(flags, VSOCK_FLAG_ALLOWED_MASK, "vsock frame")?;
     let effective_max = max_payload_bytes.min(VSOCK_MAX_FRAME_PAYLOAD_BYTES);
     let payload_len = u32::try_from(payload.len()).map_err(|_| {
         SharedRingError::new(
@@ -1999,12 +1969,7 @@ pub fn parse_vsock_frame_header(
         SharedRingError::new(kind, format!("vsock frame unknown opcode {raw_op}"))
     })?;
     let flags = u16::from_le_bytes([raw_header[8], raw_header[9]]);
-    if (flags & !VSOCK_FLAG_ALLOWED_MASK) != 0 {
-        return Err(SharedRingError::new(
-            SharedRingErrorKind::UnknownFlags,
-            format!("vsock frame has unknown flag bits: 0x{flags:04x}"),
-        ));
-    }
+    ensure_allowed_flags(flags, VSOCK_FLAG_ALLOWED_MASK, "vsock frame")?;
     let reserved = u16::from_le_bytes([raw_header[10], raw_header[11]]);
     if reserved != 0 {
         return Err(SharedRingError::new(
@@ -2108,12 +2073,12 @@ pub fn decode_and_verify_vsock_frame(
     }
     let payload_slice = &wire[VSOCK_FRAME_HEADER_BYTES..expected_total];
     let expected_auth = compute_vsock_frame_auth(&prefix, payload_slice);
-    if !ct_eq_32(&auth_blake3, &expected_auth) {
-        return Err(SharedRingError::new(
-            SharedRingErrorKind::VsockFrameAuthMismatch,
-            "vsock frame BLAKE3 authentication mismatch",
-        ));
-    }
+    ensure_ct_eq(
+        &auth_blake3,
+        &expected_auth,
+        SharedRingErrorKind::VsockFrameAuthMismatch,
+        "vsock frame BLAKE3 authentication mismatch",
+    )?;
     Ok(VerifiedVsockFrame {
         op,
         flags,
@@ -2180,10 +2145,10 @@ pub mod vsock_uds {
     use std::path::Path;
 
     use super::{
-        compute_vsock_frame_auth, ct_eq_32, dispatch_vsock_request_frame,
-        encode_vsock_connect_line, encode_vsock_frame, encode_vsock_ok_line,
-        parse_vsock_connect_line, parse_vsock_frame_header, parse_vsock_ok_line, CompletionSlot,
-        RingKernelOp, SharedRingError, SharedRingErrorKind, VerifiedVsockFrame, VsockFrameHeader,
+        compute_vsock_frame_auth, dispatch_vsock_request_frame, encode_vsock_connect_line,
+        encode_vsock_frame, encode_vsock_ok_line, ensure_ct_eq, parse_vsock_connect_line,
+        parse_vsock_frame_header, parse_vsock_ok_line, CompletionSlot, RingKernelOp,
+        SharedRingError, SharedRingErrorKind, VerifiedVsockFrame, VsockFrameHeader,
         VSOCK_FLAG_REQUEST, VSOCK_FRAME_HEADER_BYTES, VSOCK_MAX_HANDSHAKE_LINE_BYTES,
     };
 
@@ -2244,12 +2209,12 @@ pub mod vsock_uds {
                 .map_err(|e| map_io_err("reading vsock frame payload", e))?;
         }
         let expected_auth = compute_vsock_frame_auth(&prefix, &payload);
-        if !ct_eq_32(&auth_blake3, &expected_auth) {
-            return Err(SharedRingError::new(
-                SharedRingErrorKind::VsockFrameAuthMismatch,
-                "vsock stream frame BLAKE3 authentication mismatch",
-            ));
-        }
+        ensure_ct_eq(
+            &auth_blake3,
+            &expected_auth,
+            SharedRingErrorKind::VsockFrameAuthMismatch,
+            "vsock stream frame BLAKE3 authentication mismatch",
+        )?;
         Ok(VerifiedVsockFrame {
             op,
             flags,

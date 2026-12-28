@@ -31,7 +31,65 @@ extern crate std;
 #[cfg(feature = "std")]
 use alloc::{borrow::ToOwned, collections::BTreeMap, format, string::ToString};
 use alloc::{string::String, vec::Vec};
+#[cfg(feature = "std")]
 use core::fmt;
+
+macro_rules! define_coded_error {
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident;
+    ) => {
+        $(#[$meta])*
+        $vis struct $name {
+            pub code: &'static str,
+            pub message: ::alloc::string::String,
+        }
+
+        impl $name {
+            pub fn new(code: &'static str, message: impl Into<::alloc::string::String>) -> Self {
+                Self {
+                    code,
+                    message: message.into(),
+                }
+            }
+        }
+
+        $crate::define_coded_error!(@traits $name);
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident ($kind:ty);
+    ) => {
+        $(#[$meta])*
+        $vis struct $name {
+            pub kind: $kind,
+            pub code: &'static str,
+            pub message: ::alloc::string::String,
+        }
+
+        impl $name {
+            pub fn new(kind: $kind, message: impl Into<::alloc::string::String>) -> Self {
+                Self {
+                    kind,
+                    code: kind.code(),
+                    message: message.into(),
+                }
+            }
+        }
+
+        $crate::define_coded_error!(@traits $name);
+    };
+    (@traits $name:ident) => {
+        impl ::core::fmt::Display for $name {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                write!(f, "{}: {}", self.code, self.message)
+            }
+        }
+
+        impl ::core::error::Error for $name {}
+    };
+}
+pub(crate) use define_coded_error;
 
 pub mod baremetal_hotswap;
 #[cfg(feature = "std")]
@@ -150,29 +208,11 @@ const DT_INIT_ARRAY: i64 = 25;
 #[cfg(feature = "std")]
 const DT_FINI_ARRAY: i64 = 26;
 
-/// Fail-closed structured error returned by `noble-embed` admission checks.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EmbedError {
-    pub code: &'static str,
-    pub message: String,
-}
-
-impl EmbedError {
-    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
-}
-
-impl fmt::Display for EmbedError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
-    }
-}
-
-impl core::error::Error for EmbedError {}
+define_coded_error!(
+    /// Fail-closed structured error returned by `noble-embed` admission checks.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct EmbedError;
+);
 
 /// Strict duplicate-key-rejecting JSON object parser (mirrors `noble_ssa::nssa_call_ir::parse_strict_json_object`).
 #[cfg(feature = "std")]
@@ -622,37 +662,26 @@ pub(crate) fn read_exact_bytes<const N: usize>(
 }
 
 #[cfg(feature = "std")]
-pub(crate) fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, EmbedError> {
-    Ok(u16::from_le_bytes(read_exact_bytes(
-        bytes,
-        off,
-        "E_EMBED_ELF_TRUNCATED",
-        "u16 offset overflow",
-        "ELF truncated reading u16",
-    )?))
+macro_rules! define_read_le {
+    ($fn_name:ident, $ty:ident) => {
+        pub(crate) fn $fn_name(bytes: &[u8], off: usize) -> Result<$ty, EmbedError> {
+            Ok($ty::from_le_bytes(read_exact_bytes(
+                bytes,
+                off,
+                "E_EMBED_ELF_TRUNCATED",
+                concat!(stringify!($ty), " offset overflow"),
+                concat!("ELF truncated reading ", stringify!($ty)),
+            )?))
+        }
+    };
 }
 
 #[cfg(feature = "std")]
-pub(crate) fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, EmbedError> {
-    Ok(u32::from_le_bytes(read_exact_bytes(
-        bytes,
-        off,
-        "E_EMBED_ELF_TRUNCATED",
-        "u32 offset overflow",
-        "ELF truncated reading u32",
-    )?))
-}
-
+define_read_le!(read_u16_le, u16);
 #[cfg(feature = "std")]
-pub(crate) fn read_u64_le(bytes: &[u8], off: usize) -> Result<u64, EmbedError> {
-    Ok(u64::from_le_bytes(read_exact_bytes(
-        bytes,
-        off,
-        "E_EMBED_ELF_TRUNCATED",
-        "u64 offset overflow",
-        "ELF truncated reading u64",
-    )?))
-}
+define_read_le!(read_u32_le, u32);
+#[cfg(feature = "std")]
+define_read_le!(read_u64_le, u64);
 
 #[cfg(feature = "std")]
 pub(crate) fn read_i64_le(bytes: &[u8], off: usize) -> Result<i64, EmbedError> {

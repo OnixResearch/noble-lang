@@ -21,8 +21,7 @@
 //! - Old active slots are atomically transitioned to `PagePermState::Revoked` (`P=0` guard page)
 //!   on commit and can NEVER be executed again.
 
-use alloc::{format, string::String, vec, vec::Vec};
-use core::fmt;
+use alloc::{format, vec, vec::Vec};
 
 use noble_pcc_elf_core::wx_hotswap_core::{
     wx_begin_stage, wx_can_execute, wx_commit_hotswap, PagePermState, WxHotswapError, WxPageSlot,
@@ -120,24 +119,14 @@ fn ensure_baremetal_code_bounds(
     Ok(())
 }
 
-/// Fail-closed structured error returned by [`BareMetalAdmissionLoader`] and
-/// [`BareMetalWxDispatcher`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BareMetalHotswapError {
-    pub kind: BareMetalHotswapErrorKind,
-    pub code: &'static str,
-    pub message: String,
-}
+crate::define_coded_error!(
+    /// Fail-closed structured error returned by [`BareMetalAdmissionLoader`] and
+    /// [`BareMetalWxDispatcher`].
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct BareMetalHotswapError(BareMetalHotswapErrorKind);
+);
 
 impl BareMetalHotswapError {
-    pub fn new(kind: BareMetalHotswapErrorKind, message: impl Into<String>) -> Self {
-        Self {
-            kind,
-            code: kind.code(),
-            message: message.into(),
-        }
-    }
-
     fn from_wx_core(err: WxHotswapError, context: &str) -> Self {
         Self::new(
             BareMetalHotswapErrorKind::WxCore(err),
@@ -145,14 +134,6 @@ impl BareMetalHotswapError {
         )
     }
 }
-
-impl fmt::Display for BareMetalHotswapError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
-    }
-}
-
-impl core::error::Error for BareMetalHotswapError {}
 
 /// Closed witness provenance recording how a [`VerifiedBareMetalCodeImage`] was authenticated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

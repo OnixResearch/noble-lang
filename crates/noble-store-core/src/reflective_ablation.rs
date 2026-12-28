@@ -16,7 +16,6 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use core::fmt;
 
 use noble_verify_ext::reflective_promotion_core::{
     verify_dependency_cut_ablation, verify_reflective_promotion_gain, verify_why_provenance_record,
@@ -74,28 +73,12 @@ pub const E_PROMOTION_RECEIPT_SAVINGS_INVALID: &str = "E_PROMOTION_RECEIPT_SAVIN
 /// Fail-closed error code: promotion receipt differential parity check not passed.
 pub const E_PROMOTION_RECEIPT_PARITY_FAILED: &str = "E_PROMOTION_RECEIPT_PARITY_FAILED";
 
-/// Structured fail-closed error returned by reflective provenance and ablation verifiers.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReflectiveAblationError {
-    pub code: &'static str,
-    pub message: String,
-}
-
-impl ReflectiveAblationError {
-    /// Construct a new structured error with a closed error code.
-    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
-}
-
-impl fmt::Display for ReflectiveAblationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "[{}] {}", self.code, self.message)
-    }
-}
+crate::core::define_coded_error!(
+    /// Structured fail-closed error returned by reflective provenance and ablation verifiers.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ReflectiveAblationError,
+    display = "[{}] {}"
+);
 
 /// Persisted `$ why` provenance record explaining why a store node candidate exists,
 /// what invariant it protects, and what breaks if it is removed or tampered.
