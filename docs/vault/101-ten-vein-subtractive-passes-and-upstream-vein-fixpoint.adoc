@@ -1,0 +1,49 @@
+= Ten Recursive Vein Subtractive Passes (-183 Clusters, -80.3 KB Non-WS) & Upstream Vein `--fixpoint`
+:scope: noble
+:status: verified
+:date: 2026-12-27
+:milestone: ten-vein-passes-and-upstream-vein-fixpoint
+
+== 1. Summary & Architectural Outcome
+
+Executed 10 atomic, strictly subtractive Vein deduplication passes (`e138978a..85a659e0`) across `crates/noble-lower`, `crates/noble-tools`, `crates/noble-embed`, `crates/noble-store-core`, `crates/noble-ci-gates`, and `crates/noble-verify-ext`, while simultaneously implementing and shipping iterative fixed-point extraction (`--fixpoint` / `--max-passes <N>`) upstream in `OnixResearch/vein` (`acb03d663b925109bf570c8ae89c86a0f48f0566`) under the Cross-Repo Rising-Tide Mandate.
+
+Key architectural & security outcomes:
+
+* **Full `crates/noble-lower` Deduplication:** Dropped from `1,383 -> 1,255` clusters (`-128` clusters in these 10 passes; `-348` cumulative from `1,603`), `20 -> 19` structural type clusters (`-3` cumulative from `22`), and `4,281,659 -> 4,209,942` non-whitespace bytes (`-71,717` B in these 10 passes; `-177,269` B cumulative from `4,387,211`), holding `line_packing_violations = 0` and `max_code_line = 159 <= 160` (`ratchet = PASS`).
+* **7-Crate Workspace Deduplication (`noble-store-core`, `noble-embed`, `noble-verify-ext`, `noble-spec-dossier`, `noble-tools`, `noble-ci-gates`, `xtask`):** Dropped from `1,132 -> 1,077` clusters (`-55` clusters) and `4,902,089 -> 4,893,459` non-whitespace bytes (`-8,630` B), holding `line_packing_violations = 0` and `max_code_line = 144 <= 160` (`ratchet = PASS`).
+* **Security Choke-Point Collapse (Pass 7):** Deleted both remaining local `read_regular_file_bounded` copies in `crates/noble-tools/src/self_dogfood_gate.rs` and `crates/noble-tools/src/two_level_guard.rs`, funneling them through `noble_store_core::fs_slot` (`O_NOFOLLOW | O_NONBLOCK` + ancestor symlink rejection).
+* **Upstream `OnixResearch/vein --fixpoint`:** Added native iterative fixed-point extraction (`--fixpoint`, `--max-passes <N>` default `16`, fail-closed requiring `--apply` and `--max-passes >= 1`, fresh post-pass indexing, line-shift-invariant BLAKE3 `blocked_keys` anti-loop rollback protection, BLAKE3 snapshot convergence guard, and human + `--json` receipts; `7/7` new fixpoint integration tests + `164/164` CLI unit tests + `0` clippy warnings).
+
+== 2. Delivered 10 Passes (`e138978a..85a659e0`)
+
+1. **`e138978a` (Pass 1 — `vc_cert_solver` & `native_refine_bridge`):** Collapsed 54+ length-prefixed BLAKE3 digest blocks, 25 `solve_farkas_lia` `Unknown` blocks, 8 Verus-outcome blocks, 5 loop-inv sub-LIA blocks, and Phase-I/II simplex loops (`-240` net LOC).
+2. **`6de75714` (Pass 2 — `spirv_coopmat` & `zk_air_emit`):** Collapsed SPIR-V constant/tile/dequant helpers (`58/58` Borealis shaders pass `spirv-val`) and 20 `eval_composition_at_point` loops + 18 `AirProgram` BLAKE3 blocks (`-5,917` nws B, `7/7` `zk_air_tests` PASS).
+3. **`b5881f86` (Pass 3 — `shared_ra` & `store_world_regalloc`/`superopt`):** Collapsed `A64AsmBuilder::finalize_with_callees` fixups, `StrengthReduce` witness verification + BLAKE3 hashing in `shared_ra/superopt.rs`, and unified `compute_uevar_mustdef` (`-3,743` nws B).
+4. **`f1f50d0b` (Pass 4 — `pure_noble_os`, `unikernel`, `multi_target_npkg`):** Unified `emit_boot_verify_with_spec` and all 4 static W^X page-table populators (`6/6` bit-identical `build-pure-noble-os` ELF hashes + Gate 20 `r5_composed = 14243 B`), plus `generate_verified_payload_asm` and `multi_target_npkg` canonical-digest helpers (`-31,916` nws B).
+5. **`9de0a61d` (Pass 5 — `nssa_fast_codegen` & `crossover_search`):** Unified backward liveness across 5 callers, commutative 2-op lowering, and `IfBranch`/`IfNewBool` cursor search (`-179` LOC, `-2,944` nws B, `6,700/6,700` live parity calls PASS).
+6. **`b24b79e2` (Pass 6 — `noble_synth_check`, `shared_ra/kits/x86_64`, `store_world_superopt`, `vcgen_synth`):** Shared `PeepholeInst` / `forward_bb_value_numbering` / `backward_dead_def_elim`, unified 4-way `collect_written_slots`, and collapsed `noble_synth_check` dossier/vector/CLI helpers (`-551` net LOC, `39/39` tests + `noble-synth-check 200/200` PASS).
+7. **`273e559c` (Pass 7 — `noble-tools`):** Migrated `self_dogfood_gate` & `two_level_guard` file reads onto `noble_store_core::fs_slot`, and collapsed `valence_bridge`, `release_bundle`, and `bin/noble.rs` CLI/FastVC clones (`-3,766` nws B, `47/47` E2E tests PASS).
+8. **`f5ab3514` (Pass 8 — `noble-embed` & `noble-store-core`):** Introduced `#![no_std]` `define_coded_error!` macros across 6 error types plus LE readers, `shared_ring_io`, `pvh_nsto_hotswap`, and `core.rs` JSON scanner (`-28` LOC, `95/95` tests/doctests + `--no-default-features` PASS).
+9. **`f1501de1` (Pass 9 — `noble-ci-gates` & `noble-verify-ext`):** Unified `run_cmd_checked` & `ensure_file_exists`, collapsed `full_parser_refinement` / `baseline_manifest` (`-24` ci-gates clusters), and eliminated 100% of in-file clones in `#![no_std]` `vcgen_refine_pipeline.rs` (`-102` LOC, `29/29` `noble-ci-gates` PASS).
+10. **`85a659e0` (Pass 10 — `noble-lower` AVX2/Call/Unikernel):** Shared `build_pic_elf64_so_bytes`, collapsed AVX2/AVX-512/RESP PCC pipelines & C11 unikernel duplication (`-1,009` net LOC, `13 -> 0` multi-owned clusters), and extended `x86_typed_differential` structural audit to EOF of `store_world_regalloc.rs` (`10/10` PASS).
+
+== 3. Verification & Ratchet Summary
+
+[cols="2,3",options="header"]
+|===
+| Gate / Suite | Verified Result
+
+| `cargo --offline check --workspace --tests` + `--no-default-features` | **PASS** (`noble-embed`, `noble-store-core`, `noble-verify-ext` `#![no_std]` clean).
+| `cargo --offline xtask check-tcb-hygiene` | **23/23 PASS** (`unverified_tcb_prod_loc = 0`, `noble_pcc_prod_loc = 0`, `line_packing = 0`).
+| `cargo --offline xtask ratchet-scorecard --check-monotonic-against origin/main` | **24/24 PASS** (zero headroom, all discrete choke points at ideal).
+| `noble-ci-gates check-tcb-rule-ledger` | **PASS** (`31` rules, `84` symbols, `111` tests, `58` bedrock files, `tcb_lock_verified = true`).
+| `cargo --offline xtask check-tools-wiring` | **PASS**.
+| Vein 7-Crate Scorecard | **`clusters: 1,132 -> 1,077` (`-55`)**, `non_ws_bytes = 4,893,459` (`-8,630 B`), `line_packing_violations = 0`, **`ratchet = PASS`**.
+| Vein `crates/noble-lower` Scorecard | **`clusters: 1,383 -> 1,255` (`-128`)**, `type_clusters: 20 -> 19`, `non_ws_bytes = 4,209,942` (`-71,717 B`), `line_packing_violations = 0`, **`ratchet = PASS`**.
+| Targeted Suites | `x86_typed_differential` `10/10`, `noble-ci-gates` `29/29`, `noble-tools` `47/47`, `noble-store-core` `66/66`, `noble-embed` `29/29`, `pure_noble_os` `6/6` bit-identical ELFs, live Zen 5 `PROT_NONE` AVX2 fuzzing PASS.
+|===
+
+== 4. Upstream Friction Audit
+
+* Upstream Friction: OnixResearch/vein: lacked native iterative fixed-point extraction (`--fixpoint` / `--max-passes`) -> `acb03d663b925109bf570c8ae89c86a0f48f0566` (pushed to `main`, `7/7` new fixpoint tests PASS); kiln: `kiln_claim` on host remained `503 fleet_cluster_not_leader` (term 121, no leader known) -> logged as external infra blocker.
