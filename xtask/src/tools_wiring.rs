@@ -43,6 +43,12 @@ pub const REQUIRED_WORKFLOW_COMMANDS: &[&str] = &[
     "store index-nfd1",
     "store world-status",
     "spec why",
+    "world-serve",
+    "world-reconcile",
+    "merkle_world_100x_e2e",
+    "world_quic_bao_sync_e2e",
+    "json_eq_bool_branches",
+    "settled_merge",
 ];
 
 pub const REQUIRED_WORKFLOW_NODES: &[&str] = &[
@@ -54,6 +60,7 @@ pub const REQUIRED_WORKFLOW_NODES: &[&str] = &[
     "promote_hotswap_and_distill_hints",
     "ablate_dep_cut_invariant",
     "reflect_mine_store_promotions",
+    "sync_world_quic_bao_and_admitted_pareto",
     "fail_closed_rsi_denied",
     "merge_self_rsi_receipt",
 ];

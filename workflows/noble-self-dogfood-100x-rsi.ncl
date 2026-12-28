@@ -2,14 +2,14 @@
 # End-to-End Closed-Loop Self-Optimization of Noble's Own Verifier, Crypto, Translation-Validator
 # (TV), Dogfood, and Gatekeeper `.nssa` Hot Paths.
 #
-# Topology (12 nodes: 10 atomic shell stages, 1 native Condition gate, 1 native Merge collector):
+# Topology (13 nodes: 11 atomic shell stages, 1 native json_eq Condition gate, 1 native Settled Merge):
 #
 #   freeze_self_specs_and_dogfood_gate (Node 0) ----------------------------------------+
 #     -> fastvc_and_valence_prefilter (Node 1) -----------------------------------------+
 #     -> compiler_tv_evolve_hott_and_lower (Node 2) ------------------------------------+
 #     -> native_npkg_v3_dogfood_d1_d2_d3 (Node 3) --------------------------------------+
-#     -> execd_pku_eval_and_market_hotswap (Node 4)                                     |
-#     -> condition_pareto_and_soundness (Node 5)                                        |
+#     -> execd_pku_eval_and_market_hotswap (Node 4, JSON stdout)                        |
+#     -> condition_pareto_and_soundness (Node 5, json_eq:/all_passed=true|false)        |
 #          |                              |                                             |
 #       [passed]                       [denied]                                         |
 #          |                              |                                             |
@@ -21,12 +21,14 @@
 #     ablate_dep_cut_invariant (Node 9: noble store ablate) ----------------------------+
 #          |                                                                            |
 #          v                                                                            |
-#     reflect_mine_store_promotions (Node 10: noble store reflect + noble spec why) ----+
-#          |                                                                            |
-#          v                                                                            |
-#     autonomous_verified_store_optimize_loop (Node 11: noble store optimize-loop)      |
-#          |                                                                            |
-#          +-----------------------------> merge_self_rsi_receipt (Node 8) <------------+
+#     reflect_mine_store_promotions (Node 10: noble store reflect + index-nfd1) --------+
+#          |                                       |  (concurrent Lattice 692bb20f siblings)
+#          v                                       v                                    |
+#     autonomous_verified_store_optimize_loop   sync_world_quic_bao_and_admitted_pareto |
+#     (Node 11: noble store optimize-loop)      (Node 12: world-serve + world-reconcile |
+#          |                                     + NpkgV3Admitted Pareto E2E)           |
+#          +---------------------------------------+--> merge_self_rsi_receipt (Node 8, |
+#                                                       merge_policy="settled") <-------+
 #
 # Soundness & Trust Boundary Invariant:
 #   - Every stage executes real fail-closed Rust commands (ZERO permissive defaults
@@ -53,8 +55,9 @@ let shell_node = common.compact_shell_node in
 let merge_node = common.compact_merge_node in
 let condition_node = common.compact_condition_node in
 let shell = common.shell in
-let merge = common.merge 180 in
+let settled_merge = common.settled_merge 180 in
 let condition = common.condition 180 in
+let json_eq_bool_branches = common.json_eq_bool_branches in
 
 let prologue =
   "set -eu; "
@@ -262,11 +265,7 @@ let execd_pku_eval_and_market_hotswap_cmd =
   ++ "fi; "
   ++ "printf '{\"schema\":\"noble-self-rsi-pareto-eval/v1\",\"trust_role\":\"untrusted_self_rsi_orchestrator\",\"independent_kernel_verified\":false,\"execution_admitted\":false,\"execd_pku_eval_gate\":\"%s\",\"market_hotswap_gate\":\"%s\",\"tcb_hygiene_gate\":\"%s\",\"pareto_monotonicity_gate\":\"%s\",\"all_passed\":%s}\\n' "
   ++ "  \"$EXECD_STATUS\" \"$HOTSWAP_STATUS\" \"$HYGIENE_STATUS\" \"$PARETO_STATUS\" \"$([ \"$EVAL_OK\" -eq 1 ] && echo true || echo false)\" > \"$OUT_ROOT/execd-pku-pareto-eval.json\"; "
-  ++ "if [ \"$EVAL_OK\" -eq 1 ]; then "
-  ++ "  echo \"self-rsi-pareto-eval:passed\"; "
-  ++ "else "
-  ++ "  echo \"self-rsi-pareto-eval:denied\"; "
-  ++ "fi"
+  ++ "cat \"$OUT_ROOT/execd-pku-pareto-eval.json\""
 in
 
 let promote_hotswap_and_distill_hints_cmd =
@@ -431,13 +430,90 @@ let autonomous_verified_store_optimize_loop_cmd =
   ++ "echo \"self-rsi:autonomous_verified_store_optimize_loop:passed\""
 in
 
+let sync_world_quic_bao_and_admitted_pareto_cmd =
+  prologue
+  ++ "test -f \"$OUT_ROOT/world-status-receipt.json\"; "
+  ++ "NOBLE_BIN=\"$(resolve_bin \"${NOBLE_BIN:-}\" noble || true)\"; "
+  ++ "if [ -z \"$NOBLE_BIN\" ]; then "
+  ++ "  \"$CARGO\" build --offline -p noble-tools --bin noble >/dev/null; "
+  ++ "  NOBLE_BIN=\"$(resolve_bin \"\" noble)\"; "
+  ++ "fi; "
+  ++ "IROH_STORE_BIN=\"$(resolve_tool_bin \"${NOBLE_IROH_STORE_BIN:-}\" noble-iroh-store tools/noble-iroh-store || true)\"; "
+  ++ "if [ -z \"$IROH_STORE_BIN\" ]; then "
+  ++ "  \"$CARGO\" --offline build --manifest-path tools/noble-iroh-store/Cargo.toml --bin noble-iroh-store >/dev/null; "
+  ++ "  IROH_STORE_BIN=\"$(resolve_tool_bin \"\" noble-iroh-store tools/noble-iroh-store)\"; "
+  ++ "fi; "
+  ++ "rm -rf \"$OUT_ROOT/peer-b-store\"; mkdir -p \"$OUT_ROOT/peer-b-store\"; "
+  ++ "\"$PYTHON\" - \"$IROH_STORE_BIN\" \"$NOBLE_BIN\" \"$OUT_ROOT/reflect-store\" \"$OUT_ROOT/peer-b-store\" \"$OUT_ROOT/world-status-receipt.json\" \"$OUT_ROOT/quic-bao-sync-receipt.json\" <<'PY'\n"
+  ++ "import json, os, subprocess, sys\n"
+  ++ "iroh_bin, noble_bin, peer_a, peer_b, peer_a_ws_path, out_path = sys.argv[1:7]\n"
+  ++ "peer_a_ws = json.load(open(peer_a_ws_path))\n"
+  ++ "srv = subprocess.Popen([iroh_bin, 'world-serve', '--data-dir', peer_a], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)\n"
+  ++ "try:\n"
+  ++ "    ready_line = srv.stdout.readline()\n"
+  ++ "    if not ready_line:\n"
+  ++ "        raise RuntimeError(f'world-serve exited early: {srv.stderr.read()}')\n"
+  ++ "    ready = json.loads(ready_line)\n"
+  ++ "    if ready.get('status') != 'world_serving' or not ready.get('endpoint_addr_json'):\n"
+  ++ "        raise RuntimeError(f'unexpected world-serve ready banner: {ready}')\n"
+  ++ "    addr_path = os.path.join(peer_b, 'peer-a-addr.json')\n"
+  ++ "    with open(addr_path, 'w', encoding='utf-8') as fh:\n"
+  ++ "        fh.write(ready['endpoint_addr_json'])\n"
+  ++ "    r1 = json.loads(subprocess.check_output([iroh_bin, 'world-reconcile', '--local-store-dir', peer_b, '--peer-addr-json', addr_path], text=True))\n"
+  ++ "    r2 = json.loads(subprocess.check_output([iroh_bin, 'world-reconcile', '--local-store-dir', peer_b, '--peer-addr-json', addr_path], text=True))\n"
+  ++ "    peer_b_ws = json.loads(subprocess.check_output([noble_bin, 'store', 'world-status', '--store-dir', peer_b, '--json'], text=True))\n"
+  ++ "finally:\n"
+  ++ "    srv.terminate()\n"
+  ++ "    try:\n"
+  ++ "        srv.wait(timeout=5)\n"
+  ++ "    except subprocess.TimeoutExpired:\n"
+  ++ "        srv.kill()\n"
+  ++ "        srv.wait(timeout=5)\n"
+  ++ "ok = (\n"
+  ++ "    r1.get('status') == 'world_reconciled_quic_bao'\n"
+  ++ "    and r1.get('bao_verified') is True\n"
+  ++ "    and r1.get('blobs_transferred', 0) >= 1\n"
+  ++ "    and r1.get('new_world_root') == peer_a_ws.get('world_root')\n"
+  ++ "    and r1.get('new_generation') == peer_a_ws.get('generation')\n"
+  ++ "    and r2.get('status') == 'world_reconciled_quic_bao'\n"
+  ++ "    and r2.get('blobs_transferred') == 0\n"
+  ++ "    and r2.get('new_world_root') == peer_a_ws.get('world_root')\n"
+  ++ "    and peer_b_ws.get('world_root') == peer_a_ws.get('world_root')\n"
+  ++ "    and peer_b_ws.get('generation') == peer_a_ws.get('generation')\n"
+  ++ "    and peer_b_ws.get('spec_subgraph_root') == peer_a_ws.get('spec_subgraph_root')\n"
+  ++ "    and peer_b_ws.get('vein_promotions_blob') == peer_a_ws.get('vein_promotions_blob')\n"
+  ++ "    and peer_b_ws.get('reachable_blobs') == peer_a_ws.get('reachable_blobs')\n"
+  ++ ")\n"
+  ++ "receipt = {\n"
+  ++ "    'schema': 'noble-self-rsi-quic-bao-sync/v1',\n"
+  ++ "    'trust_role': 'live_loopback_quic_bao_sync_gate',\n"
+  ++ "    'execution_admitted': False,\n"
+  ++ "    'all_passed': ok,\n"
+  ++ "    'world_root': peer_b_ws.get('world_root'),\n"
+  ++ "    'generation': peer_b_ws.get('generation'),\n"
+  ++ "    'reachable_blobs': peer_b_ws.get('reachable_blobs'),\n"
+  ++ "    'initial_sync_blobs_transferred': r1.get('blobs_transferred'),\n"
+  ++ "    'idempotent_resync_blobs_transferred': r2.get('blobs_transferred'),\n"
+  ++ "    'bao_verified': r1.get('bao_verified'),\n"
+  ++ "}\n"
+  ++ "with open(out_path, 'w', encoding='utf-8') as fh:\n"
+  ++ "    json.dump(receipt, fh, indent=2)\n"
+  ++ "sys.exit(0 if ok else 1)\n"
+  ++ "PY\n"
+  ++ "\"$CARGO\" --offline test -p noble-store-core --test merkle_world_100x_e2e > \"$OUT_ROOT/admitted-pareto-e2e.log\" 2>&1; "
+  ++ "grep -Eq 'test result: ok\\. [1-9][0-9]* passed; 0 failed' \"$OUT_ROOT/admitted-pareto-e2e.log\"; "
+  ++ "\"$CARGO\" --offline test --manifest-path tools/noble-iroh-store/Cargo.toml --test world_quic_bao_sync_e2e > \"$OUT_ROOT/world-quic-bao-sync-e2e.log\" 2>&1; "
+  ++ "grep -Eq 'test result: ok\\. [1-9][0-9]* passed; 0 failed' \"$OUT_ROOT/world-quic-bao-sync-e2e.log\"; "
+  ++ "echo \"self-rsi:sync_world_quic_bao_and_admitted_pareto:passed\""
+in
+
 (
 {
   meta = {
     name = "noble-self-dogfood-100x-rsi",
-    description = "Noble Self-Dogfooding 100x RSI Foundry DAG: freeze_self_specs_and_dogfood_gate (noble dogfood-gate incl. two-level-guard + 18/18 Spec-Breaker dossiers + 12-target canonical spec_id freeze) -> fastvc_and_valence_prefilter (<50 ms FastVC + valence.verification-cache.v1 early cutoff + valence.distilled-hints.v1 lookup) -> compiler_tv_evolve_hott_and_lower (noble-lower evolve-passes + rep-transport-rsi + opt-path-groupoid + multi-route Pareto lowering) -> native_npkg_v3_dogfood_d1_d2_d3 -> execd_pku_eval_and_market_hotswap (noble-exec rsi-eval PKU/CA-Fabric + noble-iroh-store rsi-market-hotswap 4-round W^X hot-swap + TCB hygiene + Pareto monotonicity) -> native Condition -> (promote_hotswap_and_distill_hints via proof_oracle::run_distill -> ablate_dep_cut_invariant via noble store ablate -> reflect_mine_store_promotions via noble store reflect + noble spec why -> autonomous_verified_store_optimize_loop via noble store optimize-loop | fail_closed_rsi_denied) -> native Merge.",
+    description = "Noble Self-Dogfooding 100x RSI Foundry DAG (Lattice 692bb20f: json_eq + MergePolicy::Settled + concurrent ready siblings): freeze_self_specs_and_dogfood_gate -> fastvc_and_valence_prefilter -> compiler_tv_evolve_hott_and_lower -> native_npkg_v3_dogfood_d1_d2_d3 -> execd_pku_eval_and_market_hotswap -> json_eq:/all_passed=true|false Condition -> (promote_hotswap_and_distill_hints -> ablate_dep_cut_invariant -> reflect_mine_store_promotions -> [autonomous_verified_store_optimize_loop || sync_world_quic_bao_and_admitted_pareto] | fail_closed_rsi_denied) -> settled Merge.",
     created = "2026-12-21T18:20:00Z",
-    modified = "2026-12-26T03:15:00Z",
+    modified = "2026-12-28T18:45:00Z",
   },
   nodes = [
     shell_node     0  "freeze_self_specs_and_dogfood_gate"      0  0 0,
@@ -448,7 +524,7 @@ in
     condition_node 5  "condition_pareto_and_soundness"          20 ["passed", "denied"] 5 0,
     shell_node     6  "promote_hotswap_and_distill_hints"       23 6 0,
     shell_node     7  "fail_closed_rsi_denied"                  27 6 1,
-    merge_node     8  "merge_self_rsi_receipt"                  31 [
+    merge_node     8  "merge_self_rsi_receipt"                  60 [
       "freeze_self_specs_and_dogfood_gate",
       "fastvc_and_valence_prefilter",
       "compiler_tv_evolve_hott_and_lower",
@@ -457,10 +533,12 @@ in
       "ablate_dep_cut_invariant",
       "reflect_mine_store_promotions",
       "autonomous_verified_store_optimize_loop",
+      "sync_world_quic_bao_and_admitted_pareto",
     ] 10 0,
     shell_node     9  "ablate_dep_cut_invariant"                40 7 0,
     shell_node     10 "reflect_mine_store_promotions"           44 8 0,
     shell_node     11 "autonomous_verified_store_optimize_loop" 48 9 0,
+    shell_node     12 "sync_world_quic_bao_and_admitted_pareto" 52 9 1,
   ],
   edges = [
     { source = 1,  target = 4  },
@@ -473,28 +551,27 @@ in
     { source = 24, target = 40 },
     { source = 41, target = 44 },
     { source = 45, target = 48 },
-    { source = 1,  target = 31 },
-    { source = 5,  target = 32 },
-    { source = 9,  target = 33 },
-    { source = 13, target = 34 },
-    { source = 24, target = 35 },
-    { source = 41, target = 36 },
-    { source = 45, target = 37 },
-    { source = 49, target = 38 },
+    { source = 45, target = 52 },
+    { source = 1,  target = 60 },
+    { source = 5,  target = 61 },
+    { source = 9,  target = 62 },
+    { source = 13, target = 63 },
+    { source = 24, target = 64 },
+    { source = 41, target = 65 },
+    { source = 45, target = 66 },
+    { source = 49, target = 67 },
+    { source = 53, target = 68 },
   ],
   configs = [
-    shell     0  180 freeze_self_specs_and_dogfood_gate_cmd,
-    shell     1  120 fastvc_and_valence_prefilter_cmd,
-    shell     2  300 compiler_tv_evolve_hott_and_lower_cmd,
-    shell     3  540 native_npkg_v3_dogfood_d1_d2_d3_cmd,
-    shell     4  360 execd_pku_eval_and_market_hotswap_cmd,
-    condition 5  [
-      { label = "passed", predicate = "contains:self-rsi-pareto-eval:passed" },
-      { label = "denied", predicate = "contains:self-rsi-pareto-eval:denied" },
-    ],
-    shell     6  240 promote_hotswap_and_distill_hints_cmd,
-    shell     7  15  fail_closed_rsi_denied_cmd,
-    merge     8  "collect" [
+    shell         0  180 freeze_self_specs_and_dogfood_gate_cmd,
+    shell         1  120 fastvc_and_valence_prefilter_cmd,
+    shell         2  300 compiler_tv_evolve_hott_and_lower_cmd,
+    shell         3  540 native_npkg_v3_dogfood_d1_d2_d3_cmd,
+    shell         4  360 execd_pku_eval_and_market_hotswap_cmd,
+    condition     5  (json_eq_bool_branches "/all_passed" "passed" "denied"),
+    shell         6  240 promote_hotswap_and_distill_hints_cmd,
+    shell         7  15  fail_closed_rsi_denied_cmd,
+    settled_merge 8  [
       "freeze_self_specs_and_dogfood_gate",
       "fastvc_and_valence_prefilter",
       "compiler_tv_evolve_hott_and_lower",
@@ -503,10 +580,12 @@ in
       "ablate_dep_cut_invariant",
       "reflect_mine_store_promotions",
       "autonomous_verified_store_optimize_loop",
+      "sync_world_quic_bao_and_admitted_pareto",
     ],
-    shell     9  300 ablate_dep_cut_invariant_cmd,
-    shell     10 180 reflect_mine_store_promotions_cmd,
-    shell     11 300 autonomous_verified_store_optimize_loop_cmd,
+    shell         9  300 ablate_dep_cut_invariant_cmd,
+    shell         10 180 reflect_mine_store_promotions_cmd,
+    shell         11 300 autonomous_verified_store_optimize_loop_cmd,
+    shell         12 300 sync_world_quic_bao_and_admitted_pareto_cmd,
   ],
 } | Workflow
 )

@@ -1,8 +1,9 @@
 # Shared typed Lattice workflow primitives for Noble Nickel DAGs.
 #
-# Single canonical source of truth for Lattice workflow contracts (`Port`, `Node`,
-# `Edge`, `EnvVar`, `ConditionBranch`, `NodeConfig`, `Meta`, `Workflow`) and pure
-# node/config constructors shared across `workflows/*.ncl`.
+# Single canonical source of truth aligned with upstream Lattice `692bb20f`
+# `contracts/workflow.ncl` (`Port`, `Node`, `Edge`, `EnvVar`, `ConditionBranch`,
+# `RetryPolicy`, `NodeConfig`, `Meta`, `Workflow`), typed `json_eq` predicates,
+# `MergePolicy::Settled`, and pure node/config constructors shared across `workflows/*.ncl`.
 let mk_port = fun p_id p_label p_type =>
   { id = p_id, label = p_label, type_tag = p_type }
 in
@@ -46,10 +47,10 @@ in
   Node = {
     id | Number,
     label | String,
-    x | Number,
-    y | Number,
-    input_ports | Array Port,
-    output_ports | Array Port,
+    x | Number | default = 0,
+    y | Number | default = 0,
+    input_ports | Array Port | default = [],
+    output_ports | Array Port | default = [],
   },
 
   Edge = {
@@ -67,24 +68,40 @@ in
     predicate | String,
   },
 
+  RetryPolicy = {
+    max_attempts | Number,
+    initial_interval_ms | Number,
+    backoff_coefficient | Number,
+    max_interval_ms | Number,
+    jitter | Bool,
+    non_retryable_error_codes | Array String | default = [],
+  },
+
   NodeConfig = {
     node_id | Number,
     kind | String,
-    command | String,
-    cwd | Array String,
-    env | Array EnvVar,
-    timeout_secs | Number,
-    pipe_stdin | Bool,
-    merge_policy | String | optional,
-    merge_required_inputs | Array String | optional,
-    condition_branches | Array ConditionBranch | optional,
+    runtime_kind | String | default = "",
+    runtime_key | String | default = "",
+    effect_policy | String | default = "",
+    cache_policy | String | default = "",
+    retry_policy | String | default = "",
+    artifact_policy | String | default = "",
+    command | String | default = "",
+    cwd | Array String | default = [],
+    env | Array EnvVar | default = [],
+    timeout_secs | Number | default = 60,
+    pipe_stdin | Bool | default = true,
+    merge_policy | String | default = "",
+    merge_required_inputs | Array String | default = [],
+    condition_branches | Array ConditionBranch | default = [],
+    retry | optional | RetryPolicy,
   },
 
   Meta = {
     name | String,
     description | String,
-    created | String,
-    modified | String,
+    created | String | default = "1970-01-01T00:00:00+00:00",
+    modified | String | default = "1970-01-01T00:00:00+00:00",
   },
 
   Workflow = {
@@ -92,6 +109,9 @@ in
     nodes | Array Node,
     edges | Array Edge,
     configs | Array NodeConfig,
+    triggers | Array Dyn | default = [],
+    hooks | Array Dyn | default = [],
+    matrix_fanouts | Array Dyn | default = [],
   },
 
   port = mk_port,
@@ -181,11 +201,29 @@ in
       merge_required_inputs = inputs,
     },
 
+  settled_merge = fun default_timeout nid inputs =>
+    (mk_config nid "merge" "" [] default_timeout true)
+    & {
+      merge_policy = "settled",
+      merge_required_inputs = inputs,
+    },
+
   condition = fun default_timeout nid branches =>
     (mk_config nid "condition" "" [] default_timeout true)
     & {
       condition_branches = branches,
     },
+
+  json_eq_branch = fun lbl pointer json_val =>
+    {
+      label = lbl,
+      predicate = "json_eq:" ++ pointer ++ "=" ++ json_val,
+    },
+
+  json_eq_bool_branches = fun pointer pass_lbl fail_lbl => [
+    { label = pass_lbl, predicate = "json_eq:" ++ pointer ++ "=true" },
+    { label = fail_lbl, predicate = "json_eq:" ++ pointer ++ "=false" },
+  ],
 
   compact_config = fun nid kind_str cmd timeout =>
     mk_config nid kind_str cmd [] timeout true,
