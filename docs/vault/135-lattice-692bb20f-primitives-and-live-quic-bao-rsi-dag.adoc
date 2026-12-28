@@ -1,0 +1,41 @@
+= Lattice `692bb20f` Primitives (`json_eq`, `MergePolicy::Settled`, Concurrent Siblings) & Live Multi-Peer QUIC+Bao `NMD1` Self-RSI DAG
+:scope: noble
+:status: verified
+:date: 2026-12-28
+:milestone: lattice-692bb20f-primitives-and-live-quic-bao-rsi-dag
+
+== 1. Summary & Architectural Outcome
+
+Adopted upstream Lattice `692bb20f`'s canonical `contracts/workflow.ncl` schema parity, typed `json_eq` predicates, `MergePolicy::Settled`, and concurrent ready-sibling execution inside `workflows/lib/common.ncl` and `workflows/noble-self-dogfood-100x-rsi.ncl`, and verified the upgraded **13-node / 20-edge** Self-RSI DAG live end-to-end (`3516bc90`).
+
+* **Canonical Lattice `692bb20f` Workflow Library (`workflows/lib/common.ncl`):**
+  * Aligned `Port`, `Node`, `Edge`, `EnvVar`, `ConditionBranch`, `RetryPolicy`, `NodeConfig`, `Meta`, and `Workflow` (`triggers`, `hooks`, `matrix_fanouts` defaults) with upstream Lattice `692bb20f` `contracts/workflow.ncl`.
+  * Exported first-class control-flow constructors: `json_eq_branch`, `json_eq_bool_branches`, and `settled_merge`.
+  * Verified **11/11** `workflows/*.ncl` pass both `nickel typecheck` and `lattice import --check`.
+* **Upgraded 13-Node Self-RSI DAG (`workflows/noble-self-dogfood-100x-rsi.ncl`):**
+  * **Node 4 -> Node 5 (`condition_pareto_and_soundness`):** Replaced brittle substring matching (`contains:`) with structured JSON stdout on Node 4 and native Lattice `692bb20f` typed `json_eq:/all_passed=true` / `json_eq:/all_passed=false`.
+  * **Concurrent Siblings Node 11 || Node 12 (`sync_world_quic_bao_and_admitted_pareto`):** Node 12 fans out concurrently alongside Node 11 (`autonomous_verified_store_optimize_loop`) from Node 10 (`reflect_mine_store_promotions`), spawning loopback `noble-iroh-store world-serve` on Peer A (`generation = 2`, `1,867` reachable blobs), reconciling Peer B via live Iroh TLS 1.3 QUIC + 4 KiB Bao (`world-reconcile --peer-addr-json`), verifying bit-identical `world-status` (`world_root`, `generation`, `spec_subgraph_root`, `vein_promotions_blob`, `reachable_blobs`), running an idempotent second pass asserting `0` blobs transferred (live confirmation of Lean `merkle_equal_root_zero_transfer`), and running `merkle_world_100x_e2e` (`17/17`) + `world_quic_bao_sync_e2e` (`4/4`) for `NpkgV3Admitted` Pareto enforcement.
+  * **Node 8 (`merge_self_rsi_receipt`):** Upgraded from `"collect"` to Lattice `692bb20f`'s native `MergePolicy::Settled` (`settled_merge`) joining all 9 active upstream stages.
+  * **Anti-Drift Gate (`xtask/src/tools_wiring.rs`):** Permanently locked `sync_world_quic_bao_and_admitted_pareto`, `world-serve`, `world-reconcile`, `merkle_world_100x_e2e`, `world_quic_bao_sync_e2e`, `json_eq_bool_branches`, and `settled_merge` into `check-tools-wiring` (`19` CLI stages across `11` nodes).
+
+== 2. Live Verification Results
+
+[cols="2,3",options="header"]
+|===
+| Gate / Suite | Verified Result
+
+| Live 13-Node Lattice `692bb20f` Self-RSI DAG (`noble-self-dogfood-100x-rsi`) | **PASS** — `status: succeeded`, `12/12` active nodes (`fail_closed_rsi_denied` skipped on `json_eq:/all_passed=true`), `0` failures, `7m48s` (`+4s` over 12-node sequential run due to concurrent Node 11 \|\| Node 12 execution).
+| Live Multi-Peer QUIC+Bao Sync (`quic-bao-sync-receipt.json`) | **PASS** — `bao_verified: true`, `generation: 2`, `reachable_blobs: 1,867`, `initial_sync_blobs_transferred: 1,867`, `idempotent_resync_blobs_transferred: 0`, bit-identical `world_root` & `vein_promotions_blob`.
+| Autonomous RSI Loop (`autonomous-rsi-loop-receipt.json`) | **PASS** — `tcb_cic_policy_gate` `3,070 B -> 1,114 B` (`-1,956 B`), stack `536 B -> 208 B`, hostile mutant killed in `1,487 us` (`lean_invoked: false`), `hotswap_new_generation: 2`, `old_generation_revoked: true`.
+| `check-tools-wiring` + `check-tcb-hygiene` + `ratchet-scorecard` + `vein_audit_controls` | **PASS** — `9/9` tools-wiring (`19` stages / `11` nodes), `23/23` hygiene, `25/25` monotonic vs `origin/main` (`compile_fail = 334`, `type_tripwires = 177`, `workflows_ncl = 12`, `workflows_nested_ncl = 1`), `5/5` `vein_audit_controls`, `10/10` `xtask`.
+|===
+
+== 3. Subtractive Hardening Scorecard & Upstream Friction
+
+* **Choke point collapsed:** Replaced brittle string-substring Condition routing (`contains:`) with typed `json_eq:/all_passed=true|false`, unified `workflows/lib/common.ncl` onto Lattice `692bb20f` `contracts/workflow.ncl` parity, and closed the live peer-to-peer QUIC+Bao + `NpkgV3Admitted` verification gap inside the canonical Self-RSI DAG.
+* **Invariant shifted left:** Typed JSON pointer evaluation (`json_eq`), deterministic `MergePolicy::Settled` joins, and `check-tools-wiring` enforcement of all 19 workflow stages across 11 nodes (zero new workflow files, zero new crate manifests).
+* **Ratchet locked:** `workflows_ncl = 12`, `workflows_nested_ncl = 1`, `compile_fail_proofs_min = 334`, `type_tripwires_min = 177` (`25/25` monotonic vs `origin/main`, zero unclaimed headroom).
+* **Net TCB diff:** `0` unverified Rust TCB LOC (`noble-pcc` = `0`, `unverified_tcb_prod_loc` = `0`, `audited_os_syscall_shell_prod_loc` = `957 <= 957`, `max_code_line = 159 <= 160`, `line_packing = 0`).
+* **Next highest-leverage target:** Migrate the remaining 10 `workflows/*.ncl` Condition/Merge nodes onto `common.json_eq_bool_branches` / `common.settled_merge` and evaluate `lattice pre-commit` staged-blob caching for zero-friction local hygiene gating.
+
+Upstream Friction: OnixResearch/kiln: local fleet cluster quorum=false (503 fleet_cluster_not_leader)
