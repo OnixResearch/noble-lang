@@ -2413,8 +2413,14 @@ fn plan_allocation_inner(
 // Every instruction is constructed as a typed `RegAllocInst` (NO `Raw` constructor)
 // and encoded in a single pass through `RegAllocInst::encode` (`crate::x86_typed`).
 
-fn fits_i32(v: u64) -> Option<i32> {
-    i32::try_from(v as i64).ok()
+pub(crate) fn fits_i32(v: u64) -> Option<i32> {
+    let signed = i64::from_ne_bytes(v.to_ne_bytes());
+    let imm = i32::try_from(signed).ok()?;
+    if u64::from_ne_bytes(i64::from(imm).to_ne_bytes()) == v {
+        Some(imm)
+    } else {
+        None
+    }
 }
 
 fn map_encode_error(err: X86EncodeError) -> CallError {
@@ -3224,11 +3230,14 @@ pub(crate) fn emit_alu_reg_dst_common<E: CommonSlotEmitter>(
     emit_ri: impl FnOnce(&mut E, Gpr, i32),
     emit_rr: impl Fn(&mut E, Gpr, Gpr),
 ) -> Result<bool, CallError> {
-    let imm_pair = match (lhs_loc, rhs_loc) {
-        (_, CommonSlotLoc::Const(c)) => fits_i32(c).map(|imm| (lhs, imm)),
-        (CommonSlotLoc::Const(c), _) if commutative => fits_i32(c).map(|imm| (rhs, imm)),
+    let imm_pair = match rhs_loc {
+        CommonSlotLoc::Const(c) => fits_i32(c).map(|imm| (lhs, imm)),
         _ => None,
-    };
+    }
+    .or_else(|| match lhs_loc {
+        CommonSlotLoc::Const(c) if commutative => fits_i32(c).map(|imm| (rhs, imm)),
+        _ => None,
+    });
     if let Some((src_slot, imm)) = imm_pair {
         emit_load_slot_into_common(e, src_slot, dr)?;
         emit_ri(e, dr, imm);
@@ -3771,15 +3780,14 @@ impl<'a> RegallocEmitter<'a> {
         }
 
         self.load_slot_into(lhs, Gpr::Rax)?;
-        match rhs_loc {
-            SlotLoc::Const(c) if fits_i32(c).is_some() => {
-                let imm = fits_i32(c).unwrap_or(0);
-                emit_alu_ri_if_effectful(&mut self.asm, op, alu_op, Gpr::Rax, imm);
-            }
-            _ => {
-                let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
-                emit_alu_rr(&mut self.asm, alu_op, Gpr::Rax, rr);
-            }
+        if let Some(imm) = match rhs_loc {
+            SlotLoc::Const(c) => fits_i32(c),
+            _ => None,
+        } {
+            emit_alu_ri_if_effectful(&mut self.asm, op, alu_op, Gpr::Rax, imm);
+        } else {
+            let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
+            emit_alu_rr(&mut self.asm, alu_op, Gpr::Rax, rr);
         }
         self.store_reg_to_slot(dst, Gpr::Rax)
     }

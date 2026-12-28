@@ -603,3 +603,199 @@ fn noble_store_reflect_vein_ca_store_zero_copy_and_tamper_fail_closed() {
 
     let _ = fs::remove_dir_all(&root_tmp);
 }
+
+#[cfg(unix)]
+#[test]
+fn noble_store_reflect_rejects_symlinks_vein_failure_and_tampered_ref_json() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let mut path_entries: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if let Some(home) = std::env::var_os("HOME") {
+        let local_bin = PathBuf::from(home).join(".local").join("bin");
+        if !path_entries.iter().any(|p| p == &local_bin) {
+            path_entries.push(local_bin);
+        }
+    }
+    let joined_path = std::env::join_paths(&path_entries).expect("join PATH");
+
+    let root_tmp = unique_test_dir("reflect-p1-9-p2-1");
+    let kernels_dir = root_tmp.join("kernels");
+    fs::create_dir_all(&kernels_dir).expect("create kernels dir");
+    fs::write(kernels_dir.join("alpha.nssa"), REFLECT_KERNEL_A).expect("write alpha.nssa");
+    fs::write(kernels_dir.join("beta.nssa"), REFLECT_KERNEL_B).expect("write beta.nssa");
+
+    // 1. P1-9: Symlinked `vein/` dir MUST fail closed (never fall back to AST exit 0).
+    let decoy_dir = root_tmp.join("decoy-target");
+    fs::create_dir_all(&decoy_dir).expect("create decoy dir");
+    let sym_vein_store = root_tmp.join("store-sym-vein");
+    fs::create_dir_all(&sym_vein_store).expect("create store-sym-vein");
+    symlink(&decoy_dir, sym_vein_store.join("vein")).expect("symlink vein/");
+    let out_sym_vein = Command::new(noble_bin())
+        .arg("store")
+        .arg("reflect")
+        .arg("--kernels-dir")
+        .arg(&kernels_dir)
+        .arg("--store-dir")
+        .arg(&sym_vein_store)
+        .arg("--json")
+        .env("PATH", &joined_path)
+        .output()
+        .expect("spawn noble store reflect on symlinked vein/");
+    assert!(
+        !out_sym_vein.status.success(),
+        "symlinked vein/ MUST fail closed, stdout:\n{}",
+        String::from_utf8_lossy(&out_sym_vein.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_sym_vein.stderr).contains("E_NOBLE_SYMLINK_REJECTED"),
+        "expected E_NOBLE_SYMLINK_REJECTED for symlinked vein/, got:\n{}",
+        String::from_utf8_lossy(&out_sym_vein.stderr)
+    );
+
+    // 2. P1-9: Symlinked `vein/refs/` dir MUST fail closed.
+    let sym_refs_store = root_tmp.join("store-sym-refs");
+    fs::create_dir_all(sym_refs_store.join("vein")).expect("create store-sym-refs/vein");
+    symlink(&decoy_dir, sym_refs_store.join("vein").join("refs")).expect("symlink vein/refs");
+    let out_sym_refs = Command::new(noble_bin())
+        .arg("store")
+        .arg("reflect")
+        .arg("--kernels-dir")
+        .arg(&kernels_dir)
+        .arg("--store-dir")
+        .arg(&sym_refs_store)
+        .arg("--json")
+        .env("PATH", &joined_path)
+        .output()
+        .expect("spawn noble store reflect on symlinked vein/refs/");
+    assert!(
+        !out_sym_refs.status.success(),
+        "symlinked vein/refs/ MUST fail closed, stdout:\n{}",
+        String::from_utf8_lossy(&out_sym_refs.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_sym_refs.stderr).contains("E_NOBLE_SYMLINK_REJECTED"),
+        "expected E_NOBLE_SYMLINK_REJECTED for symlinked vein/refs/, got:\n{}",
+        String::from_utf8_lossy(&out_sym_refs.stderr)
+    );
+
+    // 3. P1-9: Non-zero `vein --ca-store` exit MUST fail closed (NOT swallowed into AST fallback).
+    let fail_bin_dir = root_tmp.join("fail-vein-bin");
+    fs::create_dir_all(&fail_bin_dir).expect("create fail-vein-bin");
+    let fail_vein = fail_bin_dir.join("vein");
+    fs::write(
+        &fail_vein,
+        "#!/bin/sh\necho 'simulated vein tamper failure' >&2\nexit 2\n",
+    )
+    .expect("write failing vein shim");
+    fs::set_permissions(&fail_vein, fs::Permissions::from_mode(0o755))
+        .expect("chmod +x failing vein");
+    let fail_path = std::env::join_paths([fail_bin_dir]).expect("join failing vein PATH");
+    let fail_store = root_tmp.join("store-vein-exit2");
+    let out_vein_fail = Command::new(noble_bin())
+        .arg("store")
+        .arg("reflect")
+        .arg("--kernels-dir")
+        .arg(&kernels_dir)
+        .arg("--store-dir")
+        .arg(&fail_store)
+        .arg("--json")
+        .env("PATH", &fail_path)
+        .output()
+        .expect("spawn noble store reflect with failing vein");
+    assert!(
+        !out_vein_fail.status.success(),
+        "non-zero vein exit MUST fail closed, stdout:\n{}",
+        String::from_utf8_lossy(&out_vein_fail.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_vein_fail.stderr).contains("E_STORE_REFLECT_VEIN_FAILED"),
+        "expected E_STORE_REFLECT_VEIN_FAILED on non-zero vein exit, got:\n{}",
+        String::from_utf8_lossy(&out_vein_fail.stderr)
+    );
+
+    // 4. P2-1: Tampered `vein/refs/store-promotions.json` (duplicate keys, missing byte_len,
+    // unknown field, and mismatched byte_len) MUST fail closed.
+    let blob_bytes =
+        br#"{"schema":"vein-store-promotions/v1","candidate_count":0,"candidates":[]}"#;
+    let blob_hex = blake3::hash(blob_bytes).to_hex().to_string();
+    let blob_len = blob_bytes.len();
+    let prefix = concat!(
+        r#"{"schema":"vein-ca-store-ref/v1","#,
+        r#""kind":"store-promotions","#,
+        r#""artifact_schema":"vein-store-promotions/v1","#,
+    );
+    let cases: [(&str, String, &str); 4] = [
+        (
+            "dup-keys",
+            format!(
+                r#"{prefix}"blob_blake3":"{blob_hex}","blob_blake3":"{blob_hex}","byte_len":{blob_len}}}"#
+            ),
+            "E_WITNESS_DUPLICATE_JSON_KEY",
+        ),
+        (
+            "missing-byte-len",
+            format!(r#"{prefix}"blob_blake3":"{blob_hex}"}}"#),
+            "E_VEIN_CA_STORE_REF_INVALID",
+        ),
+        (
+            "unknown-field",
+            format!(
+                r#"{prefix}"blob_blake3":"{blob_hex}","byte_len":{blob_len},"extra_untrusted":true}}"#
+            ),
+            "E_VEIN_CA_STORE_REF_INVALID",
+        ),
+        (
+            "wrong-byte-len",
+            format!(
+                r#"{prefix}"blob_blake3":"{blob_hex}","byte_len":{}}}"#,
+                blob_len + 1
+            ),
+            "E_VEIN_CA_STORE_BLOB_TAMPERED",
+        ),
+    ];
+
+    for (tag, ref_body, expected_code) in cases {
+        let case_store = root_tmp.join(format!("store-ref-{tag}"));
+        fs::create_dir_all(case_store.join("blobs")).expect("create case blobs dir");
+        fs::create_dir_all(case_store.join("vein").join("refs")).expect("create case refs dir");
+        fs::write(
+            case_store.join("blobs").join(format!("{blob_hex}.blob")),
+            blob_bytes,
+        )
+        .expect("write valid blob");
+        fs::write(
+            case_store
+                .join("vein")
+                .join("refs")
+                .join("store-promotions.json"),
+            ref_body,
+        )
+        .expect("write tampered store-promotions.json");
+
+        let out_case = Command::new(noble_bin())
+            .arg("store")
+            .arg("reflect")
+            .arg("--kernels-dir")
+            .arg(&kernels_dir)
+            .arg("--store-dir")
+            .arg(&case_store)
+            .arg("--json")
+            .env("PATH", &joined_path)
+            .output()
+            .expect("spawn noble store reflect on tampered ref");
+        assert!(
+            !out_case.status.success(),
+            "tampered ref case `{tag}` MUST fail closed, stdout:\n{}",
+            String::from_utf8_lossy(&out_case.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out_case.stderr);
+        assert!(
+            stderr.contains(expected_code),
+            "case `{tag}` expected `{expected_code}`, got stderr:\n{stderr}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root_tmp);
+}

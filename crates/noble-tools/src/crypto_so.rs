@@ -288,27 +288,30 @@ pub fn strip_lean_comments(src: &str) -> Result<String, String> {
     let mut i = 0usize;
     let mut block_depth = 0usize;
     while i < n {
-        match (block_depth, bytes.get(i..i + 2)) {
-            (d, Some(b"/-")) => {
-                block_depth = d + 1;
+        let pair = bytes.get(i..i + 2);
+        if block_depth > 0 {
+            if pair == Some(b"/-") {
+                block_depth = block_depth.saturating_add(1);
                 i += 2;
-            }
-            (d, Some(b"-/")) if d > 0 => {
-                block_depth = d - 1;
+            } else if pair == Some(b"-/") {
+                block_depth -= 1;
                 i += 2;
-            }
-            (d, _) if d > 0 => {
+            } else {
                 i += 1;
             }
-            (0, Some(b"--")) => {
-                i += bytes[i..].iter().position(|&b| b == b'\n').unwrap_or(n - i);
-            }
-            (0, _) => {
-                let ch = src[i..].chars().next().expect("valid utf8 boundary");
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-            _ => unreachable!(),
+        } else if pair == Some(b"/-") {
+            block_depth = 1;
+            i += 2;
+        } else if pair == Some(b"--") {
+            i += bytes[i..].iter().position(|&b| b == b'\n').unwrap_or(n - i);
+        } else {
+            let Some(ch) = src.get(i..).and_then(|tail| tail.chars().next()) else {
+                return Err(format!(
+                    "Invalid UTF-8 char boundary at byte offset {i} while stripping Lean comments"
+                ));
+            };
+            out.push(ch);
+            i += ch.len_utf8();
         }
     }
     if block_depth != 0 {

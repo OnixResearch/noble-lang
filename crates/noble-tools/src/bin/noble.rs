@@ -370,7 +370,7 @@ fn print_usage() {
            store reflect --kernels-dir <DIR> --store-dir <DIR> [--max-candidates <N>] [--commit-world-root] [--json]\n\
                Discover disjoint repeated .nssa store-promotion candidates (via vein or built-in AST fallback),\n\
                write BLAKE3-signed ReflectiveWhyProvenance records, and emit ReflectiveDiscoveryReport.\n\
-           store index-nfd1 --nssa <FILE> [--nssa <FILE>...] --store-dir <DIR> [--proof-blake3 <64-HEX>] [--json]\n\
+           store index-nfd1 --nssa <FILE> [--nssa <FILE>...] --store-dir <DIR> [--proof-blob <64-HEX>] [--json]\n\
                Lower .nssa kernel(s) into NFD1 FlatDagArena subgraphs, memoize them in the sharded CAS Merkle-HAMT,\n\
                and commit a monotonic MVCC WorldRootSnapshot to <DIR>/world_root.hex (execution_admitted=false).\n\
            store world-status --store-dir <DIR> [--json]\n\
@@ -10270,9 +10270,45 @@ struct VeinDiscoveryOutcome {
     ca_store_blob_blake3: Option<String>,
 }
 
+fn reject_symlinks_in_ancestors(path: &Path, label: &str) -> Result<(), CliError> {
+    noble_tools::rsi_store_loop::reject_symlinks_in_ancestors_tagged(
+        path,
+        label,
+        "E_NOBLE_SYMLINK_REJECTED",
+        "E_STORE_IO",
+    )
+    .map_err(|(code, msg)| CliError::fail(code, msg))
+}
+
+fn reject_symlink_or_non_dir_if_exists(path: &Path, label: &str) -> Result<(), CliError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure_not_symlink_meta(&meta, path, "traverse symlink", label)?;
+            ensure_cli_ok(meta.file_type().is_dir(), "E_STORE_IO", || {
+                format!("{label} `{}` must be a directory", path.display())
+            })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(CliError::fail(
+            "E_STORE_IO",
+            format!("failed inspecting {label} `{}`: {e}", path.display()),
+        )),
+    }
+}
+
 struct ParsedVeinCaStoreRef {
     hash: noble_store_core::core::BundleHash,
-    expected_byte_len: Option<u64>,
+    expected_byte_len: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VeinCaStorePromotionsRefRaw {
+    schema: String,
+    kind: String,
+    artifact_schema: String,
+    blob_blake3: String,
+    byte_len: u64,
 }
 
 fn vein_promotions_ref_path(store_dir: &Path) -> PathBuf {
@@ -10283,12 +10319,17 @@ fn vein_promotions_ref_path(store_dir: &Path) -> PathBuf {
 }
 
 fn check_vein_ca_store_ref_symlinks(store_dir: &Path) -> Result<PathBuf, CliError> {
+    reject_symlinks_in_ancestors(store_dir, "store dir")?;
+    reject_symlink_or_non_dir_if_exists(store_dir, "store dir")?;
+    let blobs_dir = store_dir.join("blobs");
     let vein_dir = store_dir.join("vein");
+    let extractions_dir = vein_dir.join("extractions");
     let refs_dir = vein_dir.join("refs");
     let ref_path = refs_dir.join("store-promotions.json");
-    reject_symlink_if_exists(store_dir, "store dir")?;
-    reject_symlink_if_exists(&vein_dir, "vein CA store dir")?;
-    reject_symlink_if_exists(&refs_dir, "vein CA store refs dir")?;
+    reject_symlink_or_non_dir_if_exists(&blobs_dir, "store blobs dir")?;
+    reject_symlink_or_non_dir_if_exists(&vein_dir, "vein CA store dir")?;
+    reject_symlink_or_non_dir_if_exists(&extractions_dir, "vein CA store extractions dir")?;
+    reject_symlink_or_non_dir_if_exists(&refs_dir, "vein CA store refs dir")?;
     reject_symlink_if_exists(&ref_path, "vein CA store promotions ref")?;
     Ok(ref_path)
 }
@@ -10299,7 +10340,17 @@ fn parse_vein_ca_store_promotions_ref(ref_path: &Path) -> Result<ParsedVeinCaSto
         MAX_VEIN_CA_STORE_REF_BYTES,
         "vein CA store promotions ref",
     )?;
-    let val: Value = serde_json::from_slice(&raw).map_err(|e| {
+    let raw_str = std::str::from_utf8(&raw).map_err(|e| {
+        CliError::fail(
+            "E_VEIN_CA_STORE_REF_INVALID",
+            format!(
+                "vein CA store ref `{}` is not valid UTF-8: {e}",
+                ref_path.display()
+            ),
+        )
+    })?;
+    reject_duplicate_json_keys(raw_str)?;
+    let parsed: VeinCaStorePromotionsRefRaw = serde_json::from_str(raw_str).map_err(|e| {
         CliError::fail(
             "E_VEIN_CA_STORE_REF_INVALID",
             format!(
@@ -10309,7 +10360,7 @@ fn parse_vein_ca_store_promotions_ref(ref_path: &Path) -> Result<ParsedVeinCaSto
         )
     })?;
     ensure_cli_ok(
-        val["schema"].as_str() == Some(VEIN_CA_STORE_REF_SCHEMA_V1),
+        parsed.schema == VEIN_CA_STORE_REF_SCHEMA_V1,
         "E_VEIN_CA_STORE_REF_INVALID",
         || {
             format!(
@@ -10319,7 +10370,7 @@ fn parse_vein_ca_store_promotions_ref(ref_path: &Path) -> Result<ParsedVeinCaSto
         },
     )?;
     ensure_cli_ok(
-        val["kind"].as_str() == Some(VEIN_CA_STORE_REF_KIND_PROMOTIONS),
+        parsed.kind == VEIN_CA_STORE_REF_KIND_PROMOTIONS,
         "E_VEIN_CA_STORE_REF_INVALID",
         || {
             format!(
@@ -10329,7 +10380,7 @@ fn parse_vein_ca_store_promotions_ref(ref_path: &Path) -> Result<ParsedVeinCaSto
         },
     )?;
     ensure_cli_ok(
-        val["artifact_schema"].as_str() == Some(VEIN_STORE_PROMOTIONS_SCHEMA_V1),
+        parsed.artifact_schema == VEIN_STORE_PROMOTIONS_SCHEMA_V1,
         "E_VEIN_CA_STORE_REF_INVALID",
         || {
             format!(
@@ -10338,16 +10389,7 @@ fn parse_vein_ca_store_promotions_ref(ref_path: &Path) -> Result<ParsedVeinCaSto
             )
         },
     )?;
-    let blob_hex = val["blob_blake3"].as_str().ok_or_else(|| {
-        CliError::fail(
-            "E_VEIN_CA_STORE_REF_INVALID",
-            format!(
-                "vein CA store ref `{}` missing string `blob_blake3`",
-                ref_path.display()
-            ),
-        )
-    })?;
-    let hash = noble_store_core::core::BundleHash::parse_hex(blob_hex).map_err(|e| {
+    let hash = noble_store_core::core::BundleHash::parse_hex(&parsed.blob_blake3).map_err(|e| {
         CliError::fail(
             "E_VEIN_CA_STORE_REF_INVALID",
             format!(
@@ -10356,21 +10398,9 @@ fn parse_vein_ca_store_promotions_ref(ref_path: &Path) -> Result<ParsedVeinCaSto
             ),
         )
     })?;
-    let expected_byte_len = match val.get("byte_len") {
-        None => None,
-        Some(v) => Some(v.as_u64().ok_or_else(|| {
-            CliError::fail(
-                "E_VEIN_CA_STORE_REF_INVALID",
-                format!(
-                    "vein CA store ref `{}` has non-integer `byte_len`",
-                    ref_path.display()
-                ),
-            )
-        })?),
-    };
     Ok(ParsedVeinCaStoreRef {
         hash,
-        expected_byte_len,
+        expected_byte_len: parsed.byte_len,
     })
 }
 
@@ -10382,7 +10412,7 @@ fn fetch_verified_vein_ca_blob(
     use noble_store_core::local_disk::DiskBlobStore;
 
     let blobs_dir = store_dir.join("blobs");
-    reject_symlink_if_exists(&blobs_dir, "store blobs dir")?;
+    reject_symlink_or_non_dir_if_exists(&blobs_dir, "store blobs dir")?;
     if !require_blob_present && !blobs_dir.exists() {
         return Ok(None);
     }
@@ -10418,18 +10448,17 @@ fn fetch_verified_vein_ca_blob(
         }
         return Ok(None);
     };
-    if let Some(expected_len) = parsed_ref.expected_byte_len {
-        let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        ensure_cli_ok(
-            actual_len == expected_len,
-            "E_VEIN_CA_STORE_BLOB_TAMPERED",
-            || {
-                format!(
-                    "vein CA store promotions blob length mismatch (expected {expected_len}, actual {actual_len})"
-                )
-            },
-        )?;
-    }
+    let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    ensure_cli_ok(
+        actual_len == parsed_ref.expected_byte_len,
+        "E_VEIN_CA_STORE_BLOB_TAMPERED",
+        || {
+            format!(
+                "vein CA store promotions blob length mismatch (expected {}, actual {actual_len})",
+                parsed_ref.expected_byte_len
+            )
+        },
+    )?;
     Ok(Some(bytes))
 }
 
@@ -10459,22 +10488,20 @@ fn load_verified_vein_ca_store_promotions(store_dir: &Path) -> Result<(Value, St
             format!("vein CA store blob `{ref_hex}` missing after verification"),
         )
     })?;
-    let parsed: Value = serde_json::from_slice(&bytes).map_err(|e| {
+    let blob_str = std::str::from_utf8(&bytes).map_err(|e| {
+        CliError::fail(
+            "E_VEIN_CA_STORE_BLOB_INVALID",
+            format!("verified vein CA store blob `{ref_hex}` is not valid UTF-8: {e}"),
+        )
+    })?;
+    reject_duplicate_json_keys(blob_str)?;
+    let parsed: Value = serde_json::from_str(blob_str).map_err(|e| {
         CliError::fail(
             "E_VEIN_CA_STORE_BLOB_INVALID",
             format!("verified vein CA store blob `{ref_hex}` is not valid JSON: {e}"),
         )
     })?;
     Ok((parsed, ref_hex))
-}
-
-fn is_unrecognized_flag_stderr(stderr: &[u8], flag: &str) -> bool {
-    let text = String::from_utf8_lossy(stderr);
-    text.contains(flag)
-        && (text.contains("unexpected argument")
-            || text.contains("unrecognized")
-            || text.contains("unknown")
-            || text.contains("wasn't expected"))
 }
 
 fn discover_candidates_via_vein(
@@ -10484,7 +10511,7 @@ fn discover_candidates_via_vein(
 ) -> Result<Option<VeinDiscoveryOutcome>, CliError> {
     use noble_store_core::reflective_ablation::StorePromotionCandidateSpan;
 
-    // Fail closed immediately if an existing CA-store ref points to a tampered `.blob` on disk.
+    // Fail closed immediately on store layout symlinks or tampered existing CA-store ref/blob.
     verify_existing_vein_ca_store_blob_if_present(store_dir)?;
 
     // Primary zero-copy path: `vein --ca-store <store_dir> --emit-store-promotions --lang noble --blocks <kernels_dir>`
@@ -10504,39 +10531,24 @@ fn discover_candidates_via_vein(
             let (val, blob_hex) = load_verified_vein_ca_store_promotions(store_dir)?;
             (val, Some(blob_hex))
         }
-        Ok(out) if is_unrecognized_flag_stderr(&out.stderr, "--ca-store") => {
-            // Legacy fallback ONLY for older `vein` binaries that reject `--ca-store`.
-            let legacy_out = Command::new(vein_bin)
-                .arg("--emit-store-promotions")
-                .arg("--no-cache")
-                .arg("--lang")
-                .arg("noble")
-                .arg("--blocks")
-                .arg(kernels_dir)
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .or_else(|| {
-                    Command::new(vein_bin)
-                        .arg("--no-cache")
-                        .arg("--lang")
-                        .arg("noble")
-                        .arg("--blocks")
-                        .arg("--json")
-                        .arg(kernels_dir)
-                        .output()
-                        .ok()
-                        .filter(|o| o.status.success())
-                });
-            let Some(output) = legacy_out else {
-                return Ok(None);
-            };
-            let Ok(val) = serde_json::from_slice::<Value>(&output.stdout) else {
-                return Ok(None);
-            };
-            (val, None)
+        Ok(out) => {
+            let stderr_text = String::from_utf8_lossy(&out.stderr);
+            return Err(CliError::fail(
+                "E_STORE_REFLECT_VEIN_FAILED",
+                format!(
+                    "vein --ca-store failed ({}): {}",
+                    out.status,
+                    stderr_text.trim()
+                ),
+            ));
         }
-        Ok(_) | Err(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(CliError::fail(
+                "E_STORE_REFLECT_VEIN_FAILED",
+                format!("failed spawning vein `{}`: {e}", vein_bin.display()),
+            ));
+        }
     };
 
     let mut groups: Vec<RawReflectionGroup> = Vec::new();
@@ -10784,7 +10796,7 @@ fn cmd_store_reflect(args: &[String]) -> Result<(), CliError> {
         }
     }
 
-    reject_symlink_if_exists(&store_dir, "store dir")?;
+    let _ = check_vein_ca_store_ref_symlinks(&store_dir)?;
 
     let (vein_used, vein_ca_store_blob_blake3, raw_groups) = match find_binary_on_path("vein") {
         Some(vein_bin) => {
@@ -11003,10 +11015,20 @@ fn cmd_store_reflect(args: &[String]) -> Result<(), CliError> {
     report.report_blake3 = compute_reflection_report_blake3(&report);
 
     let committed_world_snap = if commit_world_root_flag {
-        match vein_ca_store_blob_blake3.as_deref() {
-            Some(blob_hex) => Some(commit_vein_promotions_world_root(&store_dir, blob_hex)?),
-            None => None,
-        }
+        let blob_hex = vein_ca_store_blob_blake3.as_deref().ok_or_else(|| {
+            CliError::fail(
+                "E_STORE_REFLECT_WORLD_COMMIT_FAILED",
+                "`--commit-world-root` requires a verified vein CA-store promotions blob, \
+                 but none was produced",
+            )
+        })?;
+        let snap = commit_vein_promotions_world_root(&store_dir, blob_hex).map_err(|e| {
+            CliError::fail(
+                "E_STORE_REFLECT_WORLD_COMMIT_FAILED",
+                format!("world root commit failed ({}): {}", e.code, e.message),
+            )
+        })?;
+        Some(snap)
     } else {
         None
     };
@@ -15672,6 +15694,9 @@ fn commit_vein_promotions_world_root(
     let mut store =
         ShardedDiskBlobStore::open(store_dir.join("blobs")).map_err(map_world_core_err)?;
     let existing_snap = load_optional_world_root_snapshot(&store, &world_ref)?;
+    let parent_root = existing_snap
+        .as_ref()
+        .map(|s| s.world_root_blake3().clone());
 
     let commit_input = match existing_snap.as_ref() {
         Some(parent) => WorldRootCommitInput::next_from(
@@ -15687,7 +15712,7 @@ fn commit_vein_promotions_world_root(
 
     let committed = commit_world_root(&mut store, commit_input).map_err(map_world_store_err)?;
     world_ref
-        .swap_atomic(committed.world_root_blake3())
+        .compare_and_swap(parent_root.as_ref(), &committed)
         .map_err(map_world_core_err)?;
     Ok(committed)
 }
@@ -15700,10 +15725,12 @@ fn cmd_store_index_nfd1(args: &[String]) -> Result<(), CliError> {
     use noble_store_core::merkle_world::{
         commit_world_root, index_flat_dag_subgraphs, WorldRootCommitInput,
     };
+    use noble_store_core::storage_port::SlotStoragePort as _;
     use noble_verify_ext::flat_ssa_dag::FlatDagArena;
 
     let mut nssa_paths: Vec<PathBuf> = Vec::new();
     let mut store_dir: Option<PathBuf> = None;
+    let mut proof_blob_raw: Option<String> = None;
     let mut proof_blake3_raw: Option<String> = None;
 
     let format = {
@@ -15723,6 +15750,10 @@ fn cmd_store_index_nfd1(args: &[String]) -> Result<(), CliError> {
                 CliFlagTarget::path("a directory path", &mut store_dir),
             ),
             (
+                "--proof-blob",
+                CliFlagTarget::string("a 64-char hex BLAKE3 digest", &mut proof_blob_raw),
+            ),
+            (
                 "--proof-blake3",
                 CliFlagTarget::string("a 64-char hex BLAKE3 digest", &mut proof_blake3_raw),
             ),
@@ -15736,7 +15767,7 @@ fn cmd_store_index_nfd1(args: &[String]) -> Result<(), CliError> {
         else {
             println!(
                 "usage: noble store index-nfd1 --nssa <FILE> [--nssa <FILE>...] \
-                 --store-dir <DIR> [--proof-blake3 <64-HEX>] [--json]"
+                 --store-dir <DIR> [--proof-blob <64-HEX>] [--json]"
             );
             return Ok(());
         };
@@ -15746,21 +15777,51 @@ fn cmd_store_index_nfd1(args: &[String]) -> Result<(), CliError> {
     ensure_cli_usage(!nssa_paths.is_empty(), || {
         "`noble store index-nfd1` requires at least one `--nssa <FILE>`".to_string()
     })?;
+    ensure_cli_usage(
+        !(proof_blob_raw.is_some() && proof_blake3_raw.is_some()),
+        || {
+            "pass at most one of `--proof-blob` or `--proof-blake3` for `noble store index-nfd1`"
+                .to_string()
+        },
+    )?;
     let store_dir = store_dir
         .ok_or_else(|| CliError::usage("`noble store index-nfd1` requires `--store-dir <DIR>`"))?;
-    let explicit_proof_digest =
-        match proof_blake3_raw.as_deref() {
-            Some(hex) => Some(Blake3Hex32::parse_hex(hex).map_err(|e| {
-                CliError::usage(format!("invalid `--proof-blake3` hex `{hex}`: {e}"))
-            })?),
-            None => None,
-        };
+    let explicit_proof_digest = match proof_blob_raw.or(proof_blake3_raw).as_deref() {
+        Some(hex) => Some(
+            Blake3Hex32::parse_hex(hex)
+                .map_err(|e| CliError::usage(format!("invalid `--proof-blob` hex `{hex}`: {e}")))?,
+        ),
+        None => None,
+    };
 
+    reject_symlinks_in_ancestors(&store_dir, "store dir")?;
     reject_symlink_if_exists(&store_dir, "store dir")?;
     let world_ref = AtomicWorldRootRef::open(store_dir.clone()).map_err(map_world_core_err)?;
     let mut store =
         ShardedDiskBlobStore::open(store_dir.join("blobs")).map_err(map_world_core_err)?;
     let existing_snap = load_optional_world_root_snapshot(&store, &world_ref)?;
+    let parent_root = existing_snap
+        .as_ref()
+        .map(|s| s.world_root_blake3().clone());
+
+    if let Some(ref explicit_digest) = explicit_proof_digest {
+        let present = store
+            .get_blob(explicit_digest)
+            .map_err(map_world_store_err)?
+            .is_some();
+        ensure_cli_ok(present, "E_STORE_INDEX_NFD1_PROOF_MISSING", || {
+            format!(
+                "explicit proof blob `{}` does not exist in CAS store `{}`",
+                explicit_digest.to_hex(),
+                store_dir.display()
+            )
+        })?;
+    }
+    let proof_status = if explicit_proof_digest.is_some() {
+        "explicit_proof_blob"
+    } else {
+        "unverified_placeholder"
+    };
 
     let mut spec_subgraph_root = existing_snap
         .as_ref()
@@ -15805,7 +15866,18 @@ fn cmd_store_index_nfd1(args: &[String]) -> Result<(), CliError> {
                 let wire = arena
                     .encode_nfd1()
                     .map_err(|e| CliError::fail(e.code, e.message))?;
-                Blake3Hex32::of_bytes(&wire)
+                let wire_digest = Blake3Hex32::of_bytes(&wire);
+                let mut placeholder = Vec::with_capacity(144);
+                placeholder.extend_from_slice(b"NOBLE_NFD1_UNVERIFIED_INDEX_PLACEHOLDER_V1\n");
+                placeholder.extend_from_slice(b"execution_admitted=false\n");
+                placeholder.extend_from_slice(b"nfd1_wire_blake3=");
+                placeholder.extend_from_slice(wire_digest.to_hex().as_bytes());
+                placeholder.push(b'\n');
+                let placeholder_digest = Blake3Hex32::of_bytes(&placeholder);
+                store
+                    .put_blob_verified(&placeholder_digest, &placeholder)
+                    .map_err(map_world_store_err)?;
+                placeholder_digest
             }
         };
         let receipt = index_flat_dag_subgraphs(
@@ -15840,7 +15912,7 @@ fn cmd_store_index_nfd1(args: &[String]) -> Result<(), CliError> {
     };
     let committed = commit_world_root(&mut store, commit_input).map_err(map_world_store_err)?;
     world_ref
-        .swap_atomic(committed.world_root_blake3())
+        .compare_and_swap(parent_root.as_ref(), &committed)
         .map_err(map_world_core_err)?;
 
     let world_root_hex = committed.world_root_blake3().to_hex();
@@ -15854,6 +15926,7 @@ fn cmd_store_index_nfd1(args: &[String]) -> Result<(), CliError> {
         "newly_indexed_subgraphs": newly_indexed_subgraphs,
         "reused_subgraphs": reused_subgraphs,
         "spec_subgraph_root": spec_root_hex,
+        "proof_status": proof_status,
         "execution_admitted": false,
     });
 

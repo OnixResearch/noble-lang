@@ -63,6 +63,15 @@ pub const MAX_HAMT_REACHABLE_BLOBS: usize = 65_536;
 /// Maximum byte length of a validated ISA tag string.
 pub const MAX_ISA_TAG_BYTES: usize = 64;
 
+/// Maximum MVCC parent-chain ancestry steps traversed during reconciliation.
+pub const MAX_MVCC_ANCESTRY_STEPS: usize = 1024;
+
+/// Canonical 8-byte `.npkg` v3 executable container magic prefix (Gate 21).
+pub const NPKG_V3_MAGIC: [u8; 8] = *b"NPKG\x03\x00\x00\x00";
+
+/// Maximum valid constant-time security level (`0..=2`) for Pareto candidates.
+pub const MAX_PARETO_CT_LEVEL: u8 = 2;
+
 /// Fail-closed error code: `NMD1` wire magic/version prefix mismatch.
 pub const E_MERKLE_WORLD_MAGIC: &str = "E_MERKLE_WORLD_MAGIC";
 /// Fail-closed error code: unknown or mismatched [`WorldNodeKind`] tag.
@@ -83,6 +92,20 @@ pub const E_MERKLE_WORLD_INVALID_CANDIDATE: &str = "E_MERKLE_WORLD_INVALID_CANDI
 pub const E_MERKLE_WORLD_INVALID_GENERATION: &str = "E_MERKLE_WORLD_INVALID_GENERATION";
 /// Fail-closed error code: decoded frontier or equivalence record disagrees with lookup key.
 pub const E_MERKLE_WORLD_KEY_MISMATCH: &str = "E_MERKLE_WORLD_KEY_MISMATCH";
+/// Fail-closed error code: Byzantine peer attempted MVCC generation downgrade or equal-gen swap.
+pub const E_MERKLE_WORLD_MVCC_DOWNGRADE: &str = "E_MERKLE_WORLD_MVCC_DOWNGRADE";
+/// Fail-closed error code: remote world root does not descend from the local MVCC world root.
+pub const E_MERKLE_WORLD_MVCC_DIVERGED: &str = "E_MERKLE_WORLD_MVCC_DIVERGED";
+/// Fail-closed error code: HAMT diff/traversal or ancestry walk exceeded hard bound.
+pub const E_MERKLE_WORLD_LIMIT_EXCEEDED: &str = "E_MERKLE_WORLD_LIMIT_EXCEEDED";
+/// Fail-closed error code: non-canonical, empty, unsorted, duplicate, or dominated Pareto blob.
+pub const E_MERKLE_WORLD_CORRUPT_PARETO: &str = "E_MERKLE_WORLD_CORRUPT_PARETO";
+/// Fail-closed error code: conflicting equivalence edge already recorded for a spec pair.
+pub const E_MERKLE_WORLD_EQUIV_CONFLICT: &str = "E_MERKLE_WORLD_EQUIV_CONFLICT";
+/// Fail-closed error code: HAMT leaf key disagrees with its nibble path or forms a diamond DAG.
+pub const E_MERKLE_WORLD_INVALID_PATH: &str = "E_MERKLE_WORLD_INVALID_PATH";
+/// Fail-closed error code: referenced executable artifact blob lacks `.npkg` v3 magic header.
+pub const E_MERKLE_WORLD_INVALID_NPKG: &str = "E_MERKLE_WORLD_INVALID_NPKG";
 
 const NMD1_HEADER_LEN: usize = 13;
 
@@ -415,6 +438,36 @@ fn insert_slot_index(bitmap: u16, nibble: u8) -> usize {
     (bitmap & below_mask).count_ones() as usize
 }
 
+fn check_no_duplicate_children(children: &[Blake3Hex32]) -> Result<(), StoreError> {
+    for (i, child) in children.iter().enumerate() {
+        for other in &children[i.saturating_add(1)..] {
+            if child == other {
+                return Err(world_err(
+                    E_MERKLE_WORLD_INVALID_BITMAP,
+                    "HAMT internal node contains duplicate child digest",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_leaf_path_prefix(key: &Blake3Hex32, path_nibbles: &[u8]) -> Result<(), StoreError> {
+    for (depth, &expected_nib) in path_nibbles.iter().enumerate() {
+        let actual_nib = nibble_at(key, depth);
+        if actual_nib != expected_nib {
+            return Err(world_err(
+                E_MERKLE_WORLD_INVALID_PATH,
+                format!(
+                    "HAMT leaf key `{}` nibble 0x{actual_nib:x} at depth {depth} disagrees with path nibble 0x{expected_nib:x}",
+                    key.to_hex()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn store_hamt_node<S: SlotStoragePort>(
     storage: &mut S,
     node: &HamtNode,
@@ -433,6 +486,7 @@ fn store_hamt_node<S: SlotStoragePort>(
                     "HAMT internal bitmap disagrees with child count",
                 ));
             }
+            check_no_duplicate_children(children)?;
             let mut payload = Vec::with_capacity(2usize.saturating_add(children.len() * 32));
             payload.extend_from_slice(&bitmap.to_le_bytes());
             for child in children {
@@ -471,6 +525,7 @@ fn load_hamt_node<S: SlotStoragePort>(
                 children.push(rd.read_digest()?);
             }
             rd.ensure_eof()?;
+            check_no_duplicate_children(&children)?;
             Ok(HamtNode::Internal { bitmap, children })
         }
         other => Err(world_err(
@@ -496,7 +551,7 @@ fn hamt_insert_at<S: SlotStoragePort>(
             },
         );
     };
-    if depth >= MAX_HAMT_DEPTH {
+    if depth > MAX_HAMT_DEPTH {
         return Err(world_err(
             E_MERKLE_WORLD_MAX_DEPTH,
             format!("HAMT insert exceeded MAX_HAMT_DEPTH ({MAX_HAMT_DEPTH})"),
@@ -519,6 +574,12 @@ fn hamt_insert_at<S: SlotStoragePort>(
                         val: val.clone(),
                     },
                 );
+            }
+            if depth >= MAX_HAMT_DEPTH {
+                return Err(world_err(
+                    E_MERKLE_WORLD_MAX_DEPTH,
+                    format!("HAMT insert collision at MAX_HAMT_DEPTH ({MAX_HAMT_DEPTH})"),
+                ));
             }
             let existing_nib = nibble_at(&existing_key, depth);
             let new_nib = nibble_at(key, depth);
@@ -553,6 +614,12 @@ fn hamt_insert_at<S: SlotStoragePort>(
             mut bitmap,
             mut children,
         } => {
+            if depth >= MAX_HAMT_DEPTH {
+                return Err(world_err(
+                    E_MERKLE_WORLD_MAX_DEPTH,
+                    format!("HAMT internal node at MAX_HAMT_DEPTH ({MAX_HAMT_DEPTH})"),
+                ));
+            }
             let nib = nibble_at(key, depth);
             let bit = 1u16 << u32::from(nib);
             if let Some(idx) = child_index_for_nibble(bitmap, nib) {
@@ -677,12 +744,14 @@ pub fn hamt_get<S: SlotStoragePort>(
     let Some(mut cur) = root.cloned() else {
         return Ok(None);
     };
+    let mut path = [0u8; MAX_HAMT_DEPTH];
     for depth in 0..=MAX_HAMT_DEPTH {
         match load_hamt_node(storage, &cur)? {
             HamtNode::Leaf {
                 key: leaf_key,
                 val: leaf_val,
             } => {
+                validate_leaf_path_prefix(&leaf_key, &path[..depth])?;
                 return Ok((&leaf_key == key).then_some(leaf_val));
             }
             HamtNode::Internal { bitmap, children } => {
@@ -696,6 +765,7 @@ pub fn hamt_get<S: SlotStoragePort>(
                 let Some(idx) = child_index_for_nibble(bitmap, nib) else {
                     return Ok(None);
                 };
+                path[depth] = nib;
                 cur = children[idx].clone();
             }
         }
@@ -736,6 +806,236 @@ fn mark_reachable_digest(
     Ok(true)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorldHamtDomain {
+    SpecSubgraph,
+    ParetoEgraph,
+    EquivEdges,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransitivePayloadKind {
+    Nfd1Blob,
+    NpkgV3Blob,
+    ProofBlob,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TransitivePayloadRef {
+    digest: Blake3Hex32,
+    kind: TransitivePayloadKind,
+}
+
+fn validate_transitive_payload_bytes(
+    kind: TransitivePayloadKind,
+    bytes: &[u8],
+    digest: &Blake3Hex32,
+) -> Result<(), StoreError> {
+    match kind {
+        TransitivePayloadKind::Nfd1Blob => {
+            if bytes.is_empty() {
+                return Err(world_err(
+                    E_MERKLE_WORLD_TRUNCATED,
+                    format!("NFD1 blob `{}` is empty", digest.to_hex()),
+                ));
+            }
+            Ok(())
+        }
+        TransitivePayloadKind::NpkgV3Blob => {
+            if !bytes.starts_with(&NPKG_V3_MAGIC) {
+                return Err(world_err(
+                    E_MERKLE_WORLD_INVALID_NPKG,
+                    format!(
+                        "referenced npkg blob `{}` missing NPKG v3 magic prefix",
+                        digest.to_hex()
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        TransitivePayloadKind::ProofBlob => {
+            if bytes.is_empty() {
+                return Err(world_err(
+                    E_MERKLE_WORLD_INVALID_CANDIDATE,
+                    format!("referenced proof blob `{}` is empty", digest.to_hex()),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn verify_transitive_payload_in_storage<S: SlotStoragePort>(
+    storage: &S,
+    payload_ref: &TransitivePayloadRef,
+) -> Result<(), StoreError> {
+    let label = match payload_ref.kind {
+        TransitivePayloadKind::Nfd1Blob => "NFD1 arena",
+        TransitivePayloadKind::NpkgV3Blob => "Pareto npkg v3",
+        TransitivePayloadKind::ProofBlob => "proof",
+    };
+    let bytes = fetch_verified_blob(storage, &payload_ref.digest, label)?;
+    validate_transitive_payload_bytes(payload_ref.kind, &bytes, &payload_ref.digest)
+}
+
+fn decode_spec_nfd1_blob(
+    raw: &[u8],
+) -> Result<(Blake3Hex32, Blake3Hex32, Blake3Hex32), StoreError> {
+    let payload = decode_nmd1_node(raw, WorldNodeKind::SpecNfd1)?;
+    let mut rd = WireReader::new(payload);
+    let root_dag_digest = rd.read_digest()?;
+    let nfd1_blob_blake3 = rd.read_digest()?;
+    let proof_blob_blake3 = rd.read_digest()?;
+    rd.ensure_eof()?;
+    Ok((root_dag_digest, nfd1_blob_blake3, proof_blob_blake3))
+}
+
+fn decode_equiv_edge_for_key(
+    raw: &[u8],
+    expected_key: &Blake3Hex32,
+    edge_blob_blake3: Blake3Hex32,
+) -> Result<EquivEdgeRecord, StoreError> {
+    let payload = decode_nmd1_node(raw, WorldNodeKind::EquivEdge)?;
+    let mut rd = WireReader::new(payload);
+    let dec_lhs = rd.read_digest()?;
+    let dec_rhs = rd.read_digest()?;
+    let proof_blob = rd.read_digest()?;
+    let dep_cut_mask = rd.read_u64()?;
+    rd.ensure_eof()?;
+    if dec_lhs >= dec_rhs {
+        return Err(world_err(
+            E_MERKLE_WORLD_INVALID_CANDIDATE,
+            "EquivEdge endpoints must be strictly ordered (lhs < rhs, no self-loops)",
+        ));
+    }
+    if &equiv_edge_key(&dec_lhs, &dec_rhs) != expected_key {
+        return Err(world_err(
+            E_MERKLE_WORLD_KEY_MISMATCH,
+            "EquivEdge endpoints disagree with HAMT leaf key",
+        ));
+    }
+    Ok(EquivEdgeRecord {
+        lhs_spec: dec_lhs,
+        rhs_spec: dec_rhs,
+        proof_blob,
+        dep_cut_mask,
+        edge_blob_blake3,
+    })
+}
+
+fn extract_domain_transitive_payloads(
+    domain: WorldHamtDomain,
+    leaf_key: &Blake3Hex32,
+    leaf_val_digest: &Blake3Hex32,
+    leaf_val_bytes: &[u8],
+) -> Result<Vec<TransitivePayloadRef>, StoreError> {
+    match domain {
+        WorldHamtDomain::SpecSubgraph => {
+            let (_root_dag, nfd1_blob, proof_blob) = decode_spec_nfd1_blob(leaf_val_bytes)?;
+            Ok(vec![
+                TransitivePayloadRef {
+                    digest: nfd1_blob,
+                    kind: TransitivePayloadKind::Nfd1Blob,
+                },
+                TransitivePayloadRef {
+                    digest: proof_blob,
+                    kind: TransitivePayloadKind::ProofBlob,
+                },
+            ])
+        }
+        WorldHamtDomain::ParetoEgraph => {
+            let frontier = decode_pareto_frontier_for_key(leaf_val_bytes, leaf_key)?;
+            let mut out = Vec::with_capacity(frontier.len().saturating_mul(2));
+            for cand in frontier {
+                out.push(TransitivePayloadRef {
+                    digest: cand.inner.npkg_blob_blake3,
+                    kind: TransitivePayloadKind::NpkgV3Blob,
+                });
+                out.push(TransitivePayloadRef {
+                    digest: cand.inner.proof_blob_blake3,
+                    kind: TransitivePayloadKind::ProofBlob,
+                });
+            }
+            Ok(out)
+        }
+        WorldHamtDomain::EquivEdges => {
+            let edge =
+                decode_equiv_edge_for_key(leaf_val_bytes, leaf_key, leaf_val_digest.clone())?;
+            Ok(vec![TransitivePayloadRef {
+                digest: edge.proof_blob,
+                kind: TransitivePayloadKind::ProofBlob,
+            }])
+        }
+    }
+}
+
+fn collect_hamt_reachable_inner<S: SlotStoragePort>(
+    storage: &S,
+    root: &Blake3Hex32,
+    domain: Option<WorldHamtDomain>,
+    out: &mut BTreeSet<Blake3Hex32>,
+) -> Result<(), StoreError> {
+    let mut visited_nodes: BTreeSet<Blake3Hex32> = BTreeSet::new();
+    let mut stack: Vec<(Blake3Hex32, [u8; MAX_HAMT_DEPTH], usize)> =
+        vec![(root.clone(), [0u8; MAX_HAMT_DEPTH], 0)];
+    while let Some((cur, path, depth)) = stack.pop() {
+        if depth > MAX_HAMT_DEPTH {
+            return Err(world_err(
+                E_MERKLE_WORLD_MAX_DEPTH,
+                format!("HAMT reachable walk exceeded MAX_HAMT_DEPTH ({MAX_HAMT_DEPTH})"),
+            ));
+        }
+        if !visited_nodes.insert(cur.clone()) {
+            return Err(world_err(
+                E_MERKLE_WORLD_INVALID_PATH,
+                format!(
+                    "HAMT diamond-DAG shared node `{}` across distinct paths is forbidden",
+                    cur.to_hex()
+                ),
+            ));
+        }
+        let _ = mark_reachable_digest(out, cur.clone())?;
+        match load_hamt_node(storage, &cur)? {
+            HamtNode::Leaf { key, val } => {
+                validate_leaf_path_prefix(&key, &path[..depth])?;
+                let _ = mark_reachable_digest(out, val.clone())?;
+                if let Some(dom) = domain {
+                    let val_bytes = fetch_verified_blob(storage, &val, "HAMT leaf value")?;
+                    let transitive =
+                        extract_domain_transitive_payloads(dom, &key, &val, &val_bytes)?;
+                    for dep in transitive {
+                        verify_transitive_payload_in_storage(storage, &dep)?;
+                        let _ = mark_reachable_digest(out, dep.digest)?;
+                    }
+                }
+            }
+            HamtNode::Internal { bitmap, children } => {
+                if depth >= MAX_HAMT_DEPTH {
+                    return Err(world_err(
+                        E_MERKLE_WORLD_MAX_DEPTH,
+                        format!("HAMT internal node at MAX_HAMT_DEPTH ({MAX_HAMT_DEPTH})"),
+                    ));
+                }
+                let mut child_idx = 0usize;
+                let mut pairs: Vec<(u8, Blake3Hex32)> = Vec::with_capacity(children.len());
+                for nib in 0u8..16u8 {
+                    let bit = 1u16 << u32::from(nib);
+                    if (bitmap & bit) != 0 {
+                        pairs.push((nib, children[child_idx].clone()));
+                        child_idx = child_idx.saturating_add(1);
+                    }
+                }
+                for (nib, child) in pairs.into_iter().rev() {
+                    let mut next_path = path;
+                    next_path[depth] = nib;
+                    stack.push((child, next_path, depth.saturating_add(1)));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Pure Merkle mark-and-sweep reachability traversal over a HAMT root (zero directory scans!).
 ///
 /// Marks every reachable HAMT node blob AND every leaf value digest in `out`.
@@ -744,32 +1044,7 @@ pub fn hamt_collect_reachable<S: SlotStoragePort>(
     root: &Blake3Hex32,
     out: &mut BTreeSet<Blake3Hex32>,
 ) -> Result<(), StoreError> {
-    let mut stack: Vec<(Blake3Hex32, usize)> = vec![(root.clone(), 0)];
-    while let Some((cur, depth)) = stack.pop() {
-        if depth > MAX_HAMT_DEPTH {
-            return Err(world_err(
-                E_MERKLE_WORLD_MAX_DEPTH,
-                format!("HAMT reachable walk exceeded MAX_HAMT_DEPTH ({MAX_HAMT_DEPTH})"),
-            ));
-        }
-        if !mark_reachable_digest(out, cur.clone())? {
-            continue;
-        }
-        match load_hamt_node(storage, &cur)? {
-            HamtNode::Leaf { key: _, val } => {
-                let _ = mark_reachable_digest(out, val)?;
-            }
-            HamtNode::Internal {
-                bitmap: _,
-                children,
-            } => {
-                for child in children.into_iter().rev() {
-                    stack.push((child, depth.saturating_add(1)));
-                }
-            }
-        }
-    }
-    Ok(())
+    collect_hamt_reachable_inner(storage, root, None, out)
 }
 
 /// Persistent 16-way Merkle-HAMT handle wrapping an optional CAS root hash.
@@ -890,6 +1165,12 @@ impl WorldRootCommitInput {
                 "MVCC world generation overflow",
             )
         })?;
+        if generation.checked_add(1).is_none() {
+            return Err(world_err(
+                E_MERKLE_WORLD_INVALID_GENERATION,
+                "MVCC world generation u64::MAX is forbidden (commit lockout protection)",
+            ));
+        }
         Ok(Self {
             generation,
             parent_world_root: Some(parent.world_root_blake3.clone()),
@@ -1027,6 +1308,13 @@ pub fn commit_world_root<S: SlotStoragePort>(
         vein_promotions_blob,
     } = input;
 
+    if generation.checked_add(1).is_none() {
+        return Err(world_err(
+            E_MERKLE_WORLD_INVALID_GENERATION,
+            "world root generation u64::MAX is forbidden (commit lockout protection)",
+        ));
+    }
+
     match &parent_world_root {
         None => {
             if generation != 1 {
@@ -1109,6 +1397,40 @@ pub fn load_world_root<S: SlotStoragePort>(
             "world root generation 0 is invalid",
         ));
     }
+    if generation.checked_add(1).is_none() {
+        return Err(world_err(
+            E_MERKLE_WORLD_INVALID_GENERATION,
+            "world root generation u64::MAX is forbidden (commit lockout protection)",
+        ));
+    }
+    match &parent_world_root {
+        None => {
+            if generation != 1 {
+                return Err(world_err(
+                    E_MERKLE_WORLD_INVALID_GENERATION,
+                    format!(
+                        "genesis world root (parent=None) requires generation 1, got {generation}"
+                    ),
+                ));
+            }
+        }
+        Some(parent_hash) => {
+            if generation < 2 {
+                return Err(world_err(
+                    E_MERKLE_WORLD_INVALID_GENERATION,
+                    format!(
+                        "child world root (parent=Some) requires generation >= 2, got {generation}"
+                    ),
+                ));
+            }
+            if parent_hash == expected_root {
+                return Err(world_err(
+                    E_MERKLE_WORLD_INVALID_GENERATION,
+                    "world root cannot reference itself as parent_world_root",
+                ));
+            }
+        }
+    }
 
     Ok(WorldRootSnapshot {
         world_root_blake3: expected_root.clone(),
@@ -1121,7 +1443,9 @@ pub fn load_world_root<S: SlotStoragePort>(
     })
 }
 
-/// Collect all CAS blobs reachable from a [`WorldRootSnapshot`] (zero directory scans).
+/// Collect all CAS blobs reachable from a [`WorldRootSnapshot`] (zero directory scans),
+/// verifying transitive closure across HAMT nodes, leaf values, `.npkg` v3 artifacts,
+/// proof blobs, `NFD1` arenas, and `vein_promotions_blob` fail-closed.
 pub fn world_collect_reachable<S: SlotStoragePort>(
     storage: &S,
     world_root: &Blake3Hex32,
@@ -1130,15 +1454,16 @@ pub fn world_collect_reachable<S: SlotStoragePort>(
     let snap = load_world_root(storage, world_root)?;
     let _ = mark_reachable_digest(out, snap.world_root_blake3.clone())?;
     if let Some(ref root) = snap.spec_subgraph_root {
-        hamt_collect_reachable(storage, root, out)?;
+        collect_hamt_reachable_inner(storage, root, Some(WorldHamtDomain::SpecSubgraph), out)?;
     }
     if let Some(ref root) = snap.pareto_egraph_root {
-        hamt_collect_reachable(storage, root, out)?;
+        collect_hamt_reachable_inner(storage, root, Some(WorldHamtDomain::ParetoEgraph), out)?;
     }
     if let Some(ref root) = snap.equiv_edges_root {
-        hamt_collect_reachable(storage, root, out)?;
+        collect_hamt_reachable_inner(storage, root, Some(WorldHamtDomain::EquivEdges), out)?;
     }
     if let Some(ref blob) = snap.vein_promotions_blob {
+        verify_blob_exists(storage, blob, "vein_promotions_blob")?;
         let _ = mark_reachable_digest(out, blob.clone())?;
     }
     Ok(())
@@ -1402,7 +1727,8 @@ fn collect_arena_digests(arena: &FlatDagArena) -> Result<Vec<DagDigest>, StoreEr
 
 /// Walk every hash-consed node in `arena`, store the canonical `NFD1` wire blob and its
 /// `WorldNodeKind::SpecNfd1` descriptor in CAS, and memoize every subgraph `DagDigest ->
-/// proof_blob` in the `spec_subgraph_root` HAMT.
+/// spec_node_blob_blake3` in the `spec_subgraph_root` HAMT (anchoring both `nfd1_blob_blake3`
+/// and `proof_blob` in the transitive world closure).
 pub fn index_flat_dag_subgraphs<S: SlotStoragePort>(
     storage: &mut S,
     hamt_root: Option<&Blake3Hex32>,
@@ -1412,6 +1738,9 @@ pub fn index_flat_dag_subgraphs<S: SlotStoragePort>(
     let stored = put_flat_dag(storage, arena)?;
     let nfd1_blob_blake3 = stored.wire_blob_blake3().clone();
     let root_dag_digest = stored.root_digest();
+
+    let proof_bytes = fetch_verified_blob(storage, proof_blob, "subgraph proof_blob")?;
+    validate_transitive_payload_bytes(TransitivePayloadKind::ProofBlob, &proof_bytes, proof_blob)?;
 
     let mut spec_payload = Vec::with_capacity(96);
     spec_payload.extend_from_slice(root_dag_digest.as_bytes());
@@ -1430,7 +1759,7 @@ pub fn index_flat_dag_subgraphs<S: SlotStoragePort>(
         if hamt_get(storage, cur_root.as_ref(), &key)?.is_some() {
             reused_subgraphs = reused_subgraphs.saturating_add(1);
         } else {
-            let next = hamt_insert(storage, cur_root.as_ref(), &key, proof_blob)?;
+            let next = hamt_insert(storage, cur_root.as_ref(), &key, &spec_node_blob_blake3)?;
             cur_root = Some(next);
             newly_indexed_subgraphs = newly_indexed_subgraphs.saturating_add(1);
         }
@@ -1462,7 +1791,12 @@ pub fn lookup_subgraph_proof<S: SlotStoragePort>(
     subgraph_digest: DagDigest,
 ) -> Result<Option<Blake3Hex32>, StoreError> {
     let key = Blake3Hex32::from_bytes(*subgraph_digest.as_bytes());
-    hamt_get(storage, hamt_root, &key)
+    let Some(spec_node_blob) = hamt_get(storage, hamt_root, &key)? else {
+        return Ok(None);
+    };
+    let raw = fetch_verified_blob(storage, &spec_node_blob, "SpecNfd1")?;
+    let (_root_dag, _nfd1_blob, proof_blob) = decode_spec_nfd1_blob(&raw)?;
+    Ok(Some(proof_blob))
 }
 
 // ---------------------------------------------------------------------------
@@ -1558,6 +1892,12 @@ impl ParetoCandidate {
             return Err(world_err(
                 E_MERKLE_WORLD_INVALID_CANDIDATE,
                 "code_bytes must be > 0",
+            ));
+        }
+        if ct_level > MAX_PARETO_CT_LEVEL {
+            return Err(world_err(
+                E_MERKLE_WORLD_INVALID_CANDIDATE,
+                format!("ct_level {ct_level} exceeds maximum {MAX_PARETO_CT_LEVEL}"),
             ));
         }
         Ok(Self {
@@ -1672,6 +2012,12 @@ fn encode_pareto_frontier(
     isa_tag: &str,
     candidates: &[ParetoCandidate],
 ) -> Result<Vec<u8>, StoreError> {
+    if candidates.is_empty() {
+        return Err(world_err(
+            E_MERKLE_WORLD_CORRUPT_PARETO,
+            "cannot encode empty Pareto frontier",
+        ));
+    }
     check_pareto_frontier_cap(candidates.len())?;
     let isa_bytes = isa_tag.as_bytes();
     let isa_len = u32::try_from(isa_bytes.len()).map_err(|_| {
@@ -1725,29 +2071,45 @@ fn encode_pareto_frontier(
     Ok(payload)
 }
 
-fn decode_pareto_frontier(
+fn cmp_pareto_candidates_canonical(
+    a: &ParetoCandidate,
+    b: &ParetoCandidate,
+) -> core::cmp::Ordering {
+    (
+        a.inner.step_bound,
+        a.inner.code_bytes,
+        a.inner.stack_bytes,
+        Reverse(a.inner.ct_level),
+        &a.inner.npkg_blob_blake3,
+        &a.inner.proof_blob_blake3,
+        a.inner.dep_cut_mask,
+    )
+        .cmp(&(
+            b.inner.step_bound,
+            b.inner.code_bytes,
+            b.inner.stack_bytes,
+            Reverse(b.inner.ct_level),
+            &b.inner.npkg_blob_blake3,
+            &b.inner.proof_blob_blake3,
+            b.inner.dep_cut_mask,
+        ))
+}
+
+fn decode_pareto_frontier_canonical(
     raw: &[u8],
-    expected_spec_id: &Blake3Hex32,
-    expected_isa_tag: &str,
-) -> Result<Vec<ParetoCandidate>, StoreError> {
+) -> Result<(Blake3Hex32, String, Vec<ParetoCandidate>), StoreError> {
     let payload = decode_nmd1_node(raw, WorldNodeKind::CodeNpkgV3)?;
     let mut rd = WireReader::new(payload);
     let spec_id = rd.read_digest()?;
     let isa_tag = rd.read_len_prefixed_str(MAX_ISA_TAG_BYTES)?;
     validate_isa_tag(&isa_tag)?;
-    if &spec_id != expected_spec_id || isa_tag != expected_isa_tag {
+    let count = rd.read_u32()? as usize;
+    if count == 0 {
         return Err(world_err(
-            E_MERKLE_WORLD_KEY_MISMATCH,
-            format!(
-                "frontier header ({}, {}) disagrees with lookup ({}, {})",
-                spec_id.to_hex(),
-                isa_tag,
-                expected_spec_id.to_hex(),
-                expected_isa_tag
-            ),
+            E_MERKLE_WORLD_CORRUPT_PARETO,
+            "empty Pareto frontier (count == 0) is forbidden",
         ));
     }
-    let count = rd.read_u32()? as usize;
     check_pareto_frontier_cap(count)?;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
@@ -1771,30 +2133,70 @@ fn decode_pareto_frontier(
         })?);
     }
     rd.ensure_eof()?;
+
+    for pair in out.windows(2) {
+        if cmp_pareto_candidates_canonical(&pair[0], &pair[1]) != core::cmp::Ordering::Less {
+            return Err(world_err(
+                E_MERKLE_WORLD_CORRUPT_PARETO,
+                "Pareto frontier is not strictly sorted in canonical ascending order",
+            ));
+        }
+    }
+    for (i, a) in out.iter().enumerate() {
+        for (j, b) in out.iter().enumerate() {
+            if i != j && pareto_dominates(a, b) {
+                return Err(world_err(
+                    E_MERKLE_WORLD_CORRUPT_PARETO,
+                    "Pareto frontier contains a strictly dominated candidate",
+                ));
+            }
+        }
+    }
+    Ok((spec_id, isa_tag, out))
+}
+
+fn decode_pareto_frontier_for_key(
+    raw: &[u8],
+    expected_key: &Blake3Hex32,
+) -> Result<Vec<ParetoCandidate>, StoreError> {
+    let (spec_id, isa_tag, out) = decode_pareto_frontier_canonical(raw)?;
+    if &pareto_frontier_key(&spec_id, &isa_tag) != expected_key {
+        return Err(world_err(
+            E_MERKLE_WORLD_KEY_MISMATCH,
+            format!(
+                "frontier header ({}, {}) disagrees with HAMT key {}",
+                spec_id.to_hex(),
+                isa_tag,
+                expected_key.to_hex()
+            ),
+        ));
+    }
+    Ok(out)
+}
+
+fn decode_pareto_frontier(
+    raw: &[u8],
+    expected_spec_id: &Blake3Hex32,
+    expected_isa_tag: &str,
+) -> Result<Vec<ParetoCandidate>, StoreError> {
+    let (spec_id, isa_tag, out) = decode_pareto_frontier_canonical(raw)?;
+    if &spec_id != expected_spec_id || isa_tag != expected_isa_tag {
+        return Err(world_err(
+            E_MERKLE_WORLD_KEY_MISMATCH,
+            format!(
+                "frontier header ({}, {}) disagrees with lookup ({}, {})",
+                spec_id.to_hex(),
+                isa_tag,
+                expected_spec_id.to_hex(),
+                expected_isa_tag
+            ),
+        ));
+    }
     Ok(out)
 }
 
 fn sort_pareto_frontier_canonical(candidates: &mut [ParetoCandidate]) {
-    candidates.sort_by(|a, b| {
-        (
-            a.inner.step_bound,
-            a.inner.code_bytes,
-            a.inner.stack_bytes,
-            Reverse(a.inner.ct_level),
-            &a.inner.npkg_blob_blake3,
-            &a.inner.proof_blob_blake3,
-            a.inner.dep_cut_mask,
-        )
-            .cmp(&(
-                b.inner.step_bound,
-                b.inner.code_bytes,
-                b.inner.stack_bytes,
-                Reverse(b.inner.ct_level),
-                &b.inner.npkg_blob_blake3,
-                &b.inner.proof_blob_blake3,
-                b.inner.dep_cut_mask,
-            ))
-    });
+    candidates.sort_by(cmp_pareto_candidates_canonical);
 }
 
 /// Sealed receipt proving a [`ParetoCandidate`] was evaluated against the non-dominated
@@ -1866,11 +2268,29 @@ impl ParetoCandidateReceipt {
 
 /// Insert `candidate` into the materialized Pareto frontier for `(spec_id, isa_tag)`, pruning
 /// any strictly dominated incumbents and updating `pareto_egraph_root`.
+///
+/// Verifies fail-closed that `npkg_blob_blake3` exists in `storage` with `.npkg` v3 magic
+/// (`NPKG\x03\x00\x00\x00`) and that `proof_blob_blake3` exists and is non-empty.
 pub fn insert_pareto_candidate<S: SlotStoragePort>(
     storage: &mut S,
     pareto_root: Option<&Blake3Hex32>,
     candidate: ParetoCandidate,
 ) -> Result<ParetoCandidateReceipt, StoreError> {
+    verify_transitive_payload_in_storage(
+        storage,
+        &TransitivePayloadRef {
+            digest: candidate.inner.npkg_blob_blake3.clone(),
+            kind: TransitivePayloadKind::NpkgV3Blob,
+        },
+    )?;
+    verify_transitive_payload_in_storage(
+        storage,
+        &TransitivePayloadRef {
+            digest: candidate.inner.proof_blob_blake3.clone(),
+            kind: TransitivePayloadKind::ProofBlob,
+        },
+    )?;
+
     let frontier_key = pareto_frontier_key(&candidate.inner.spec_id, &candidate.inner.isa_tag);
     let candidate_npkg_blake3 = candidate.inner.npkg_blob_blake3.clone();
 
@@ -1960,20 +2380,7 @@ pub fn resolve_pareto_optimal<S: SlotStoragePort>(
     let best = frontier
         .into_iter()
         .filter(|c| c.inner.stack_bytes <= max_stack_bytes && c.inner.ct_level >= min_ct_level)
-        .min_by(|a, b| {
-            (
-                a.inner.step_bound,
-                a.inner.code_bytes,
-                a.inner.stack_bytes,
-                Reverse(a.inner.ct_level),
-            )
-                .cmp(&(
-                    b.inner.step_bound,
-                    b.inner.code_bytes,
-                    b.inner.stack_bytes,
-                    Reverse(b.inner.ct_level),
-                ))
-        });
+        .min_by(cmp_pareto_candidates_canonical);
     Ok(best)
 }
 
@@ -2176,6 +2583,9 @@ impl EquivEdgeReceipt {
 
 /// Record a proof-carrying E-graph equivalence edge `(lhs_spec == rhs_spec)` in CAS and update
 /// `equiv_edges_root`.
+///
+/// Rejects self-loops (`lhs_spec == rhs_spec`), missing/empty `proof_blob`, and conflicting
+/// overwrites of an already-recorded spec pair fail-closed.
 pub fn record_equiv_edge<S: SlotStoragePort>(
     storage: &mut S,
     equiv_root: Option<&Blake3Hex32>,
@@ -2184,11 +2594,54 @@ pub fn record_equiv_edge<S: SlotStoragePort>(
     proof_blob: &Blake3Hex32,
     dep_cut_mask: u64,
 ) -> Result<EquivEdgeReceipt, StoreError> {
+    if lhs_spec == rhs_spec {
+        return Err(world_err(
+            E_MERKLE_WORLD_INVALID_CANDIDATE,
+            "EquivEdge self-loop (lhs_spec == rhs_spec) is forbidden",
+        ));
+    }
+    verify_transitive_payload_in_storage(
+        storage,
+        &TransitivePayloadRef {
+            digest: proof_blob.clone(),
+            kind: TransitivePayloadKind::ProofBlob,
+        },
+    )?;
+
     let (canon_lhs, canon_rhs) = if lhs_spec <= rhs_spec {
         (lhs_spec.clone(), rhs_spec.clone())
     } else {
         (rhs_spec.clone(), lhs_spec.clone())
     };
+    let edge_key = equiv_edge_key(&canon_lhs, &canon_rhs);
+    if let Some(existing) = lookup_equiv_edge(storage, equiv_root, &canon_lhs, &canon_rhs)? {
+        if existing.proof_blob() == proof_blob && existing.dep_cut_mask() == dep_cut_mask {
+            let unchanged_root = equiv_root.cloned().ok_or_else(|| {
+                world_err(
+                    E_MERKLE_WORLD_BLOB_NOT_FOUND,
+                    "existing EquivEdge cannot occur on empty equiv_root",
+                )
+            })?;
+            return Ok(EquivEdgeReceipt {
+                new_equiv_root: unchanged_root,
+                edge_key,
+                edge_blob_blake3: existing.edge_blob_blake3,
+                lhs_spec: existing.lhs_spec,
+                rhs_spec: existing.rhs_spec,
+                proof_blob: existing.proof_blob,
+                dep_cut_mask: existing.dep_cut_mask,
+            });
+        }
+        return Err(world_err(
+            E_MERKLE_WORLD_EQUIV_CONFLICT,
+            format!(
+                "conflicting EquivEdge already recorded for ({}, {})",
+                canon_lhs.to_hex(),
+                canon_rhs.to_hex()
+            ),
+        ));
+    }
+
     let mut payload = Vec::with_capacity(104);
     payload.extend_from_slice(canon_lhs.as_bytes());
     payload.extend_from_slice(canon_rhs.as_bytes());
@@ -2196,7 +2649,6 @@ pub fn record_equiv_edge<S: SlotStoragePort>(
     payload.extend_from_slice(&dep_cut_mask.to_le_bytes());
 
     let edge_blob_blake3 = store_nmd1_blob(storage, WorldNodeKind::EquivEdge, &payload)?;
-    let edge_key = equiv_edge_key(&canon_lhs, &canon_rhs);
     let new_equiv_root = hamt_insert(storage, equiv_root, &edge_key, &edge_blob_blake3)?;
 
     Ok(EquivEdgeReceipt {
@@ -2217,6 +2669,12 @@ pub fn lookup_equiv_edge<S: SlotStoragePort>(
     lhs_spec: &Blake3Hex32,
     rhs_spec: &Blake3Hex32,
 ) -> Result<Option<EquivEdgeRecord>, StoreError> {
+    if lhs_spec == rhs_spec {
+        return Err(world_err(
+            E_MERKLE_WORLD_INVALID_CANDIDATE,
+            "EquivEdge self-loop lookup (lhs_spec == rhs_spec) is invalid",
+        ));
+    }
     let (canon_lhs, canon_rhs) = if lhs_spec <= rhs_spec {
         (lhs_spec, rhs_spec)
     } else {
@@ -2227,27 +2685,14 @@ pub fn lookup_equiv_edge<S: SlotStoragePort>(
         return Ok(None);
     };
     let raw = fetch_verified_blob(storage, &edge_blob_blake3, "EquivEdge")?;
-    let payload = decode_nmd1_node(&raw, WorldNodeKind::EquivEdge)?;
-    let mut rd = WireReader::new(payload);
-    let dec_lhs = rd.read_digest()?;
-    let dec_rhs = rd.read_digest()?;
-    let proof_blob = rd.read_digest()?;
-    let dep_cut_mask = rd.read_u64()?;
-    rd.ensure_eof()?;
-
-    if &dec_lhs != canon_lhs || &dec_rhs != canon_rhs {
+    let record = decode_equiv_edge_for_key(&raw, &key, edge_blob_blake3)?;
+    if &record.lhs_spec != canon_lhs || &record.rhs_spec != canon_rhs {
         return Err(world_err(
             E_MERKLE_WORLD_KEY_MISMATCH,
             "EquivEdge endpoints disagree with lookup key",
         ));
     }
-    Ok(Some(EquivEdgeRecord {
-        lhs_spec: dec_lhs,
-        rhs_spec: dec_rhs,
-        proof_blob,
-        dep_cut_mask,
-        edge_blob_blake3,
-    }))
+    Ok(Some(record))
 }
 
 // ---------------------------------------------------------------------------
@@ -2269,9 +2714,39 @@ fn enqueue_if_missing_locally<L: SlotStoragePort>(
     out: &mut Vec<Blake3Hex32>,
 ) -> Result<(), StoreError> {
     if local.get_blob(digest)?.is_none() && seen.insert(digest.clone()) {
+        if out.len() >= MAX_HAMT_REACHABLE_BLOBS {
+            return Err(world_err(
+                E_MERKLE_WORLD_LIMIT_EXCEEDED,
+                format!(
+                    "missing blob transfer plan exceeded MAX_HAMT_REACHABLE_BLOBS ({MAX_HAMT_REACHABLE_BLOBS})"
+                ),
+            ));
+        }
         out.push(digest.clone());
     }
     Ok(())
+}
+
+struct DiffHamtState {
+    visited_pairs: BTreeSet<(Option<Blake3Hex32>, Blake3Hex32)>,
+    visited_remote_nodes: BTreeSet<Blake3Hex32>,
+    seen_missing: BTreeSet<Blake3Hex32>,
+    missing_blobs: Vec<Blake3Hex32>,
+    nodes_visited: usize,
+    subtrees_skipped: usize,
+}
+
+impl DiffHamtState {
+    fn new() -> Self {
+        Self {
+            visited_pairs: BTreeSet::new(),
+            visited_remote_nodes: BTreeSet::new(),
+            seen_missing: BTreeSet::new(),
+            missing_blobs: Vec::new(),
+            nodes_visited: 0,
+            subtrees_skipped: 0,
+        }
+    }
 }
 
 fn diff_hamt_step<L: SlotStoragePort, R: SlotStoragePort>(
@@ -2279,11 +2754,10 @@ fn diff_hamt_step<L: SlotStoragePort, R: SlotStoragePort>(
     local_node: Option<&Blake3Hex32>,
     remote_storage: &R,
     remote_node: &Blake3Hex32,
+    domain: Option<WorldHamtDomain>,
     depth: usize,
-    seen_missing: &mut BTreeSet<Blake3Hex32>,
-    missing_blobs: &mut Vec<Blake3Hex32>,
-    nodes_visited: &mut usize,
-    subtrees_skipped: &mut usize,
+    path: &mut [u8; MAX_HAMT_DEPTH],
+    state: &mut DiffHamtState,
 ) -> Result<(), StoreError> {
     if depth > MAX_HAMT_DEPTH {
         return Err(world_err(
@@ -2292,24 +2766,93 @@ fn diff_hamt_step<L: SlotStoragePort, R: SlotStoragePort>(
         ));
     }
     if local_node == Some(remote_node) {
-        *subtrees_skipped = subtrees_skipped.saturating_add(1);
+        state.subtrees_skipped = state.subtrees_skipped.saturating_add(1);
         return Ok(());
     }
-    *nodes_visited = nodes_visited.saturating_add(1);
+    if !state
+        .visited_pairs
+        .insert((local_node.cloned(), remote_node.clone()))
+    {
+        return Ok(());
+    }
+    if !state.visited_remote_nodes.insert(remote_node.clone()) {
+        return Err(world_err(
+            E_MERKLE_WORLD_INVALID_PATH,
+            format!(
+                "HAMT diamond-DAG shared node `{}` across distinct paths is forbidden",
+                remote_node.to_hex()
+            ),
+        ));
+    }
+    if state.nodes_visited >= MAX_HAMT_REACHABLE_BLOBS {
+        return Err(world_err(
+            E_MERKLE_WORLD_LIMIT_EXCEEDED,
+            format!(
+                "HAMT diff nodes_visited exceeded MAX_HAMT_REACHABLE_BLOBS ({MAX_HAMT_REACHABLE_BLOBS})"
+            ),
+        ));
+    }
+    state.nodes_visited = state.nodes_visited.saturating_add(1);
 
     let remote_decoded = load_hamt_node(remote_storage, remote_node)?;
-    enqueue_if_missing_locally(local_storage, remote_node, seen_missing, missing_blobs)?;
+    enqueue_if_missing_locally(
+        local_storage,
+        remote_node,
+        &mut state.seen_missing,
+        &mut state.missing_blobs,
+    )?;
 
     match remote_decoded {
-        HamtNode::Leaf { key: _, val } => {
-            if remote_storage.get_blob(&val)?.is_some() {
-                enqueue_if_missing_locally(local_storage, &val, seen_missing, missing_blobs)?;
+        HamtNode::Leaf { key, val } => {
+            validate_leaf_path_prefix(&key, &path[..depth])?;
+            let val_bytes = match local_storage.get_blob(&val)? {
+                Some(local_bytes) => {
+                    verify_blob_digest(&val, &local_bytes)?;
+                    local_bytes
+                }
+                None => {
+                    let remote_bytes =
+                        fetch_verified_blob(remote_storage, &val, "HAMT leaf value")?;
+                    enqueue_if_missing_locally(
+                        local_storage,
+                        &val,
+                        &mut state.seen_missing,
+                        &mut state.missing_blobs,
+                    )?;
+                    remote_bytes
+                }
+            };
+            if let Some(dom) = domain {
+                let transitive = extract_domain_transitive_payloads(dom, &key, &val, &val_bytes)?;
+                for dep in transitive {
+                    match local_storage.get_blob(&dep.digest)? {
+                        Some(local_bytes) => {
+                            verify_blob_digest(&dep.digest, &local_bytes)?;
+                            validate_transitive_payload_bytes(dep.kind, &local_bytes, &dep.digest)?;
+                        }
+                        None => {
+                            verify_transitive_payload_in_storage(remote_storage, &dep)?;
+                            enqueue_if_missing_locally(
+                                local_storage,
+                                &dep.digest,
+                                &mut state.seen_missing,
+                                &mut state.missing_blobs,
+                            )?;
+                        }
+                    }
+                }
             }
         }
         HamtNode::Internal {
             bitmap: r_bm,
             children: r_children,
         } => {
+            if depth >= MAX_HAMT_DEPTH {
+                return Err(world_err(
+                    E_MERKLE_WORLD_MAX_DEPTH,
+                    format!("HAMT internal node at MAX_HAMT_DEPTH ({MAX_HAMT_DEPTH})"),
+                ));
+            }
             let local_internal = match local_node {
                 Some(l_hash) => match local_storage.get_blob(l_hash)? {
                     Some(_) => match load_hamt_node(local_storage, l_hash)? {
@@ -2332,21 +2875,54 @@ fn diff_hamt_step<L: SlotStoragePort, R: SlotStoragePort>(
                 let l_child = local_internal.as_ref().and_then(|(l_bm, l_kids)| {
                     child_index_for_nibble(*l_bm, nib).map(|idx| &l_kids[idx])
                 });
+                path[depth] = nib;
                 diff_hamt_step(
                     local_storage,
                     l_child,
                     remote_storage,
                     r_child,
+                    domain,
                     depth.saturating_add(1),
-                    seen_missing,
-                    missing_blobs,
-                    nodes_visited,
-                    subtrees_skipped,
+                    path,
+                    state,
                 )?;
             }
         }
     }
     Ok(())
+}
+
+fn diff_hamt_roots_with_domain<L: SlotStoragePort, R: SlotStoragePort>(
+    local_storage: &L,
+    local_root: Option<&Blake3Hex32>,
+    remote_storage: &R,
+    remote_root: Option<&Blake3Hex32>,
+    domain: Option<WorldHamtDomain>,
+) -> Result<MerkleDiffPlan, StoreError> {
+    let Some(r_root) = remote_root else {
+        return Ok(MerkleDiffPlan {
+            missing_blobs: Vec::new(),
+            nodes_visited: 0,
+            subtrees_skipped: 0,
+        });
+    };
+    let mut state = DiffHamtState::new();
+    let mut path = [0u8; MAX_HAMT_DEPTH];
+    diff_hamt_step(
+        local_storage,
+        local_root,
+        remote_storage,
+        r_root,
+        domain,
+        0,
+        &mut path,
+        &mut state,
+    )?;
+    Ok(MerkleDiffPlan {
+        missing_blobs: state.missing_blobs,
+        nodes_visited: state.nodes_visited,
+        subtrees_skipped: state.subtrees_skipped,
+    })
 }
 
 /// Compute the minimal Merkle subtree diff between `local_root` and `remote_root`.
@@ -2359,33 +2935,7 @@ pub fn diff_hamt_roots<L: SlotStoragePort, R: SlotStoragePort>(
     remote_storage: &R,
     remote_root: Option<&Blake3Hex32>,
 ) -> Result<MerkleDiffPlan, StoreError> {
-    let Some(r_root) = remote_root else {
-        return Ok(MerkleDiffPlan {
-            missing_blobs: Vec::new(),
-            nodes_visited: 0,
-            subtrees_skipped: 0,
-        });
-    };
-    let mut seen_missing = BTreeSet::new();
-    let mut missing_blobs = Vec::new();
-    let mut nodes_visited = 0usize;
-    let mut subtrees_skipped = 0usize;
-    diff_hamt_step(
-        local_storage,
-        local_root,
-        remote_storage,
-        r_root,
-        0,
-        &mut seen_missing,
-        &mut missing_blobs,
-        &mut nodes_visited,
-        &mut subtrees_skipped,
-    )?;
-    Ok(MerkleDiffPlan {
-        missing_blobs,
-        nodes_visited,
-        subtrees_skipped,
-    })
+    diff_hamt_roots_with_domain(local_storage, local_root, remote_storage, remote_root, None)
 }
 
 /// Sealed receipt proving a peer world root was reconciled by transferring ONLY missing blobs
@@ -2393,9 +2943,9 @@ pub fn diff_hamt_roots<L: SlotStoragePort, R: SlotStoragePort>(
 ///
 /// ```compile_fail,E0451
 /// use noble_store_core::core::Blake3Hex32;
-/// use noble_store_core::merkle_world::ReconcileReceipt;
+/// use noble_store_core::merkle_world::{ReconcileReceipt, WorldRootSnapshot};
 ///
-/// fn forge(h: Blake3Hex32) -> ReconcileReceipt {
+/// fn forge(h: Blake3Hex32, snap: WorldRootSnapshot) -> ReconcileReceipt {
 ///     ReconcileReceipt {
 ///         blobs_transferred: 0,
 ///         bytes_transferred: 0,
@@ -2403,6 +2953,7 @@ pub fn diff_hamt_roots<L: SlotStoragePort, R: SlotStoragePort>(
 ///         subtrees_skipped: 1,
 ///         new_world_root: h,
 ///         new_generation: 1,
+///         new_world_snapshot: snap,
 ///     }
 /// }
 /// ```
@@ -2414,6 +2965,7 @@ pub struct ReconcileReceipt {
     subtrees_skipped: usize,
     new_world_root: Blake3Hex32,
     new_generation: u64,
+    new_world_snapshot: WorldRootSnapshot,
 }
 
 impl ReconcileReceipt {
@@ -2446,10 +2998,108 @@ impl ReconcileReceipt {
     pub const fn new_generation(&self) -> u64 {
         self.new_generation
     }
+
+    #[must_use]
+    pub const fn new_world_snapshot(&self) -> &WorldRootSnapshot {
+        &self.new_world_snapshot
+    }
 }
 
-/// Reconcile `local` up to `remote_root` from `remote`, transferring ONLY missing blobs and
-/// verifying every blob fail-closed via [`SlotStoragePort::put_blob_verified`].
+fn verify_mvcc_ancestry<L: SlotStoragePort, R: SlotStoragePort>(
+    local: &L,
+    local_snap: &WorldRootSnapshot,
+    remote: &R,
+    remote_snap: &WorldRootSnapshot,
+) -> Result<Vec<Blake3Hex32>, StoreError> {
+    if remote_snap.generation <= local_snap.generation {
+        return Err(world_err(
+            E_MERKLE_WORLD_MVCC_DOWNGRADE,
+            format!(
+                "refusing MVCC downgrade/equal generation: remote gen {} <= local gen {}",
+                remote_snap.generation, local_snap.generation
+            ),
+        ));
+    }
+    let steps_needed = remote_snap.generation.saturating_sub(local_snap.generation);
+    if steps_needed > (MAX_MVCC_ANCESTRY_STEPS as u64) {
+        return Err(world_err(
+            E_MERKLE_WORLD_LIMIT_EXCEEDED,
+            format!(
+                "MVCC ancestry gap ({steps_needed}) exceeds MAX_MVCC_ANCESTRY_STEPS ({MAX_MVCC_ANCESTRY_STEPS})"
+            ),
+        ));
+    }
+
+    let mut intermediate_parents: Vec<Blake3Hex32> = Vec::new();
+    let mut visited: BTreeSet<Blake3Hex32> = BTreeSet::new();
+    visited.insert(remote_snap.world_root_blake3.clone());
+    let mut cur = remote_snap.clone();
+
+    while cur.generation > local_snap.generation {
+        let parent_hash = cur.parent_world_root.as_ref().ok_or_else(|| {
+            world_err(
+                E_MERKLE_WORLD_MVCC_DIVERGED,
+                format!(
+                    "remote world root {} (gen {}) terminated without anchoring to local root {} (gen {})",
+                    remote_snap.world_root_blake3.to_hex(),
+                    remote_snap.generation,
+                    local_snap.world_root_blake3.to_hex(),
+                    local_snap.generation
+                ),
+            )
+        })?;
+        if !visited.insert(parent_hash.clone()) {
+            return Err(world_err(
+                E_MERKLE_WORLD_MVCC_DIVERGED,
+                "cycle detected in remote MVCC parent ancestry",
+            ));
+        }
+        let expected_parent_gen = cur.generation.saturating_sub(1);
+        if parent_hash == &local_snap.world_root_blake3 {
+            if expected_parent_gen != local_snap.generation {
+                return Err(world_err(
+                    E_MERKLE_WORLD_MVCC_DIVERGED,
+                    format!(
+                        "parent generation discontinuity at local anchor: expected {}, got {}",
+                        local_snap.generation, expected_parent_gen
+                    ),
+                ));
+            }
+            return Ok(intermediate_parents);
+        }
+        let parent_snap = if local.get_blob(parent_hash)?.is_some() {
+            load_world_root(local, parent_hash)?
+        } else {
+            intermediate_parents.push(parent_hash.clone());
+            load_world_root(remote, parent_hash)?
+        };
+        if parent_snap.generation != expected_parent_gen {
+            return Err(world_err(
+                E_MERKLE_WORLD_MVCC_DIVERGED,
+                format!(
+                    "non-contiguous MVCC parent generation: expected {}, got {}",
+                    expected_parent_gen, parent_snap.generation
+                ),
+            ));
+        }
+        cur = parent_snap;
+    }
+
+    Err(world_err(
+        E_MERKLE_WORLD_MVCC_DIVERGED,
+        format!(
+            "remote world root {} (gen {}) diverged from local root {} (gen {})",
+            remote_snap.world_root_blake3.to_hex(),
+            remote_snap.generation,
+            local_snap.world_root_blake3.to_hex(),
+            local_snap.generation
+        ),
+    ))
+}
+
+/// Reconcile `local` up to `remote_root` from `remote`, enforcing strict MVCC ancestry,
+/// transferring ONLY missing blobs (including all transitive `.npkg` v3, proof, and `NFD1`
+/// payloads), and verifying every blob fail-closed via [`SlotStoragePort::put_blob_verified`].
 pub fn reconcile_world_from_peer<L: SlotStoragePort, R: SlotStoragePort>(
     local: &mut L,
     local_root: Option<&Blake3Hex32>,
@@ -2465,8 +3115,9 @@ pub fn reconcile_world_from_peer<L: SlotStoragePort, R: SlotStoragePort>(
             bytes_transferred: 0,
             nodes_visited: 0,
             subtrees_skipped: 1,
-            new_world_root: verified_local.world_root_blake3,
+            new_world_root: verified_local.world_root_blake3.clone(),
             new_generation: verified_local.generation,
+            new_world_snapshot: verified_local,
         });
     }
 
@@ -2475,25 +3126,33 @@ pub fn reconcile_world_from_peer<L: SlotStoragePort, R: SlotStoragePort>(
         None => None,
     };
 
+    let intermediate_parents = match &local_snap {
+        Some(ls) => verify_mvcc_ancestry(local, ls, remote, &remote_snap)?,
+        None => Vec::new(),
+    };
+
     let mut seen = BTreeSet::new();
     let mut transfer_order = Vec::new();
     let mut nodes_visited = 0usize;
     let mut subtrees_skipped = 0usize;
 
-    let tree_pairs = [
+    let tree_specs = [
         (
+            WorldHamtDomain::SpecSubgraph,
             local_snap
                 .as_ref()
                 .and_then(|s| s.spec_subgraph_root.as_ref()),
             remote_snap.spec_subgraph_root.as_ref(),
         ),
         (
+            WorldHamtDomain::ParetoEgraph,
             local_snap
                 .as_ref()
                 .and_then(|s| s.pareto_egraph_root.as_ref()),
             remote_snap.pareto_egraph_root.as_ref(),
         ),
         (
+            WorldHamtDomain::EquivEdges,
             local_snap
                 .as_ref()
                 .and_then(|s| s.equiv_edges_root.as_ref()),
@@ -2501,21 +3160,35 @@ pub fn reconcile_world_from_peer<L: SlotStoragePort, R: SlotStoragePort>(
         ),
     ];
 
-    for (l_tree, r_tree) in tree_pairs {
-        let plan = diff_hamt_roots(local, l_tree, remote, r_tree)?;
+    for (domain, l_tree, r_tree) in tree_specs {
+        let plan = diff_hamt_roots_with_domain(local, l_tree, remote, r_tree, Some(domain))?;
         nodes_visited = nodes_visited.saturating_add(plan.nodes_visited);
         subtrees_skipped = subtrees_skipped.saturating_add(plan.subtrees_skipped);
         for digest in plan.missing_blobs {
             if seen.insert(digest.clone()) {
+                if transfer_order.len() >= MAX_HAMT_REACHABLE_BLOBS {
+                    return Err(world_err(
+                        E_MERKLE_WORLD_LIMIT_EXCEEDED,
+                        format!(
+                            "reconcile transfer set exceeded MAX_HAMT_REACHABLE_BLOBS ({MAX_HAMT_REACHABLE_BLOBS})"
+                        ),
+                    ));
+                }
                 transfer_order.push(digest);
             }
         }
     }
 
     if let Some(ref vein_blob) = remote_snap.vein_promotions_blob {
-        enqueue_if_missing_locally(local, vein_blob, &mut seen, &mut transfer_order)?;
+        if local.get_blob(vein_blob)?.is_none() {
+            verify_blob_exists(remote, vein_blob, "vein_promotions_blob")?;
+            enqueue_if_missing_locally(local, vein_blob, &mut seen, &mut transfer_order)?;
+        }
     }
 
+    for parent_digest in intermediate_parents.into_iter().rev() {
+        enqueue_if_missing_locally(local, &parent_digest, &mut seen, &mut transfer_order)?;
+    }
     enqueue_if_missing_locally(local, remote_root, &mut seen, &mut transfer_order)?;
 
     let mut blobs_transferred = 0usize;
@@ -2533,7 +3206,8 @@ pub fn reconcile_world_from_peer<L: SlotStoragePort, R: SlotStoragePort>(
         bytes_transferred,
         nodes_visited,
         subtrees_skipped,
-        new_world_root: verified_after.world_root_blake3,
+        new_world_root: verified_after.world_root_blake3.clone(),
         new_generation: verified_after.generation,
+        new_world_snapshot: verified_after,
     })
 }

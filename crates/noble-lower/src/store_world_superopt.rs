@@ -37,8 +37,8 @@ use crate::store_world_regalloc::{
     compute_uevar_mustdef, emit_alu_reg_dst_common, emit_branch_bodies_with, emit_copy_common,
     emit_frame_prologue, emit_inc_iter_common, emit_load_slot_into_common, emit_mul_common,
     emit_set_const_common, emit_setcc_into_common, emit_shift_cl_common, emit_store_common,
-    emit_store_reg_to_slot_common, emit_test_cond_common, emit_zero_iter_common, flatten_pairs,
-    intervals_overlap, is_cmp_op, load_width_to_mem as load_width_to_mem_width,
+    emit_store_reg_to_slot_common, emit_test_cond_common, emit_zero_iter_common, fits_i32,
+    flatten_pairs, intervals_overlap, is_cmp_op, load_width_to_mem as load_width_to_mem_width,
     materialize_in_reg_common, parse_and_compile_store_world_ssa, require_leaf_store_world,
     resolve_const_or_stack_index_common, size_reduction_pct, slot_loc_checked,
     store_width_to_mem as store_width_to_mem_width, visit_if_bodies, visit_stmt_read_slots,
@@ -486,11 +486,6 @@ enum SimdLoopPlan {
         iter_slot: usize,
         chunks: usize,
     },
-}
-
-fn fits_i32(v: u64) -> Option<i32> {
-    let s = v as i64;
-    i32::try_from(s).ok()
 }
 
 fn fits_i8(v: i32) -> Option<i8> {
@@ -3803,50 +3798,58 @@ impl<'a> SuperoptEmitter<'a> {
         let sw1 = self.emit_cmp_slots_maybe_swap(l1, r1)?;
         let j1 = cmp_jcc_swapped(op1, sw1, is_or);
         let end_lbl = self.asm.new_label();
-        let branch_lbl = match (is_or, then_empty, else_empty) {
-            (false, false, true) | (true, true, false) => None,
-            _ => Some(self.asm.new_label()),
-        };
-        if let (true, false, false) = (is_or, then_empty, else_empty) {
-            let then_lbl = branch_lbl.expect("then_lbl");
-            let else_lbl = self.asm.new_label();
-            self.asm.jcc(j1, then_lbl);
-            let sw2 = self.emit_cmp_slots_maybe_swap(l2, r2)?;
-            self.asm.jcc(cmp_jcc_swapped(op2, sw2, false), else_lbl);
-            self.asm.bind_label(then_lbl);
-            self.emit_stmt(then_body)?;
-            self.asm.jmp(end_lbl);
-            self.asm.bind_label(else_lbl);
-            self.emit_stmt(else_body)?;
-            self.asm.bind_label(end_lbl);
-            return Ok(());
-        }
-        let j1_target = branch_lbl.unwrap_or(end_lbl);
-        self.asm.jcc(j1, j1_target);
-        let sw2 = self.emit_cmp_slots_maybe_swap(l2, r2)?;
-        let jump_if_true_2 = then_empty;
-        let j2_target = if !is_or && !then_empty && !else_empty {
-            j1_target
-        } else {
-            end_lbl
-        };
-        self.asm
-            .jcc(cmp_jcc_swapped(op2, sw2, jump_if_true_2), j2_target);
-        if else_empty {
-            if let Some(then_lbl) = branch_lbl {
+        match (is_or, then_empty, else_empty) {
+            (_, true, true) => return Ok(()),
+            (true, false, false) => {
+                let then_lbl = self.asm.new_label();
+                let else_lbl = self.asm.new_label();
+                self.asm.jcc(j1, then_lbl);
+                let sw2 = self.emit_cmp_slots_maybe_swap(l2, r2)?;
+                self.asm.jcc(cmp_jcc_swapped(op2, sw2, false), else_lbl);
                 self.asm.bind_label(then_lbl);
-            }
-            self.emit_stmt(then_body)?;
-        } else if then_empty {
-            if let Some(else_lbl) = branch_lbl {
+                self.emit_stmt(then_body)?;
+                self.asm.jmp(end_lbl);
                 self.asm.bind_label(else_lbl);
+                self.emit_stmt(else_body)?;
             }
-            self.emit_stmt(else_body)?;
-        } else {
-            self.emit_stmt(then_body)?;
-            self.asm.jmp(end_lbl);
-            self.asm.bind_label(branch_lbl.expect("else_lbl"));
-            self.emit_stmt(else_body)?;
+            (false, false, false) => {
+                let else_lbl = self.asm.new_label();
+                self.asm.jcc(j1, else_lbl);
+                let sw2 = self.emit_cmp_slots_maybe_swap(l2, r2)?;
+                self.asm.jcc(cmp_jcc_swapped(op2, sw2, false), else_lbl);
+                self.emit_stmt(then_body)?;
+                self.asm.jmp(end_lbl);
+                self.asm.bind_label(else_lbl);
+                self.emit_stmt(else_body)?;
+            }
+            (false, false, true) => {
+                self.asm.jcc(j1, end_lbl);
+                let sw2 = self.emit_cmp_slots_maybe_swap(l2, r2)?;
+                self.asm.jcc(cmp_jcc_swapped(op2, sw2, false), end_lbl);
+                self.emit_stmt(then_body)?;
+            }
+            (true, false, true) => {
+                let then_lbl = self.asm.new_label();
+                self.asm.jcc(j1, then_lbl);
+                let sw2 = self.emit_cmp_slots_maybe_swap(l2, r2)?;
+                self.asm.jcc(cmp_jcc_swapped(op2, sw2, false), end_lbl);
+                self.asm.bind_label(then_lbl);
+                self.emit_stmt(then_body)?;
+            }
+            (true, true, false) => {
+                self.asm.jcc(j1, end_lbl);
+                let sw2 = self.emit_cmp_slots_maybe_swap(l2, r2)?;
+                self.asm.jcc(cmp_jcc_swapped(op2, sw2, true), end_lbl);
+                self.emit_stmt(else_body)?;
+            }
+            (false, true, false) => {
+                let else_lbl = self.asm.new_label();
+                self.asm.jcc(j1, else_lbl);
+                let sw2 = self.emit_cmp_slots_maybe_swap(l2, r2)?;
+                self.asm.jcc(cmp_jcc_swapped(op2, sw2, true), end_lbl);
+                self.asm.bind_label(else_lbl);
+                self.emit_stmt(else_body)?;
+            }
         }
         self.asm.bind_label(end_lbl);
         Ok(())
@@ -3963,15 +3966,14 @@ impl<'a> SuperoptEmitter<'a> {
         }
 
         self.load_slot_into(lhs, Gpr::Rax)?;
-        match rhs_loc {
-            SlotLoc::Const(c) if fits_i32(c).is_some() => {
-                let imm = fits_i32(c).unwrap_or(0);
-                self.emit_alu_ri_if_effectful(op, alu_op, Gpr::Rax, imm);
-            }
-            _ => {
-                let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
-                emit_alu_rr_sized(&mut self.asm, both_u32_bitwise, alu_op, Gpr::Rax, rr);
-            }
+        if let Some(imm) = match rhs_loc {
+            SlotLoc::Const(c) => fits_i32(c),
+            _ => None,
+        } {
+            self.emit_alu_ri_if_effectful(op, alu_op, Gpr::Rax, imm);
+        } else {
+            let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
+            emit_alu_rr_sized(&mut self.asm, both_u32_bitwise, alu_op, Gpr::Rax, rr);
         }
         self.store_reg_to_slot(dst, Gpr::Rax)
     }

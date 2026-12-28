@@ -12,8 +12,13 @@
 //! - Text-hash candidate discovery followed by exact semantic matching (`LocalOfflineStore`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +36,7 @@ use crate::fs_slot::{
     resolve_out_dir_path, verify_existing_dir_no_symlinks, write_new_nofollow_temp_mode,
     AtomicFsSlotTable, ReadRegularFileError,
 };
+use crate::merkle_world::WorldRootSnapshot;
 use crate::storage_port::{
     check_bundle_max_bytes, verify_blob_digest, verify_frozen_contract_unchanged,
     verify_slot_commit_digest_check, ContractStoreEntry, InMemorySlotStorage, SlotStoragePort,
@@ -1351,6 +1357,77 @@ pub const WORLD_ROOT_FILENAME: &str = "world_root.hex";
 
 /// Maximum size in bytes of `<root>/world_root.hex` (64 hex chars + optional newline).
 const MAX_WORLD_ROOT_REF_BYTES: usize = 128;
+const WORLD_STORE_LOCK_FILENAME: &str = ".world-store.lock";
+const WORLD_STORE_LOCK_MAX_RETRIES: usize = 200;
+const WORLD_STORE_LOCK_RETRY_DELAY: Duration = Duration::from_millis(5);
+
+struct WorldStoreLock {
+    lock_path: PathBuf,
+}
+
+impl Drop for WorldStoreLock {
+    fn drop(&mut self) {
+        match fs::remove_file(&self.lock_path) {
+            Ok(()) | Err(_) => {}
+        }
+    }
+}
+
+impl WorldStoreLock {
+    fn acquire(lock_dir: &Path) -> Result<Self, CoreError> {
+        verify_existing_dir_no_symlinks(lock_dir)?;
+        let lock_path = lock_dir.join(WORLD_STORE_LOCK_FILENAME);
+        let payload = format!("{}\n", std::process::id());
+        for attempt in 0..=WORLD_STORE_LOCK_MAX_RETRIES {
+            reject_symlink_dest(&lock_path)?;
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                opts.custom_flags(crate::fs_slot::o_nofollow_flag())
+                    .mode(0o600);
+            }
+            match opts.open(&lock_path) {
+                Ok(mut file) => {
+                    if let Err(err) = file
+                        .write_all(payload.as_bytes())
+                        .and_then(|()| file.sync_all())
+                    {
+                        drop(file);
+                        match fs::remove_file(&lock_path) {
+                            Ok(()) | Err(_) => {}
+                        }
+                        return Err(CoreError::Transport(format!(
+                            "write world store lock `{}`: {err}",
+                            lock_path.display()
+                        )));
+                    }
+                    return Ok(Self { lock_path });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    reject_symlink_dest(&lock_path)?;
+                    if attempt == WORLD_STORE_LOCK_MAX_RETRIES {
+                        return Err(CoreError::Transport(format!(
+                            "E_WORLD_STORE_LOCK_TIMEOUT: timed out acquiring exclusive lock `{}` after {WORLD_STORE_LOCK_MAX_RETRIES} retries",
+                            lock_path.display()
+                        )));
+                    }
+                    std::thread::sleep(WORLD_STORE_LOCK_RETRY_DELAY);
+                }
+                Err(err) => {
+                    return Err(CoreError::Transport(format!(
+                        "create world store lock `{}`: {err}",
+                        lock_path.display()
+                    )));
+                }
+            }
+        }
+        Err(CoreError::Transport(format!(
+            "E_WORLD_STORE_LOCK_TIMEOUT: failed acquiring exclusive lock `{}`",
+            lock_path.display()
+        )))
+    }
+}
 
 fn read_verified_blob_at(
     path: &Path,
@@ -1496,10 +1573,23 @@ impl ShardedDiskBlobStore {
             let shard_l2 = shard_l1.join(&hex[2..4]);
             if verify_optional_shard_dir_no_symlink(&shard_l2)? {
                 let sharded = shard_l2.join(format!("{hex}.blob"));
-                if let Ok(meta) = fs::symlink_metadata(&sharded) {
-                    reject_if_symlink(&meta, &sharded, "at sharded blob path")?;
-                    if meta.is_file() {
+                match fs::symlink_metadata(&sharded) {
+                    Ok(meta) => {
+                        reject_if_symlink(&meta, &sharded, "at sharded blob path")?;
+                        if !meta.is_file() {
+                            return Err(CoreError::Transport(format!(
+                                "sharded blob path `{}` must be a regular non-symlink file",
+                                sharded.display()
+                            )));
+                        }
                         return Ok(true);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(CoreError::Transport(format!(
+                            "stat sharded blob `{}`: {e}",
+                            sharded.display()
+                        )));
                     }
                 }
             }
@@ -1528,6 +1618,17 @@ impl ShardedDiskBlobStore {
         self.flat.get_blob_if_present(hash, max_bytes)
     }
 
+    fn world_store_lock_dir(&self) -> Result<PathBuf, CoreError> {
+        let blobs_dir = self.flat.blobs_dir();
+        if blobs_dir.file_name() == Some(OsStr::new("blobs")) {
+            if let Some(parent) = blobs_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                verify_existing_dir_no_symlinks(parent)?;
+                return Ok(parent.to_path_buf());
+            }
+        }
+        Ok(blobs_dir.to_path_buf())
+    }
+
     /// Sweep unreferenced blobs across both 2-level sharded and flat layouts against a
     /// Merkle-reachable digest set computed by `world_collect_reachable` / `hamt_collect_reachable`.
     pub fn gc_unreachable_blobs(
@@ -1536,6 +1637,8 @@ impl ShardedDiskBlobStore {
     ) -> Result<GcReport, CoreError> {
         let root = self.flat.blobs_dir();
         verify_existing_dir_no_symlinks(root)?;
+        let lock_dir = self.world_store_lock_dir()?;
+        let _lock = WorldStoreLock::acquire(&lock_dir)?;
         let mut retained = 0usize;
         let mut deleted = 0usize;
         let mut stale_tmps = 0usize;
@@ -1688,8 +1791,18 @@ impl SlotStoragePort for ShardedDiskBlobStore {
 
 /// Crash-safe MVCC atomic pointer file `<root>/world_root.hex`.
 ///
-/// Snapshot publication and instant MVCC rollback both reduce to swapping a single 64-char
-/// lowercase hex BLAKE3 root digest via `O_NOFOLLOW` temp file + fsync + atomic rename.
+/// Snapshot publication, compare-and-swap, and instant MVCC rollback all require a sealed
+/// [`WorldRootSnapshot`] witness (minted solely by `commit_world_root` or `load_world_root`)
+/// and execute under an exclusive `O_NOFOLLOW` lockfile (`<root>/.world-store.lock`).
+///
+/// ```compile_fail,E0308
+/// use noble_store_core::core::Blake3Hex32;
+/// use noble_store_core::local_disk::AtomicWorldRootRef;
+///
+/// fn raw_digest_rejected(root_ref: &AtomicWorldRootRef, raw: &Blake3Hex32) {
+///     let _ = root_ref.swap_atomic(raw);
+/// }
+/// ```
 #[derive(Debug, Clone)]
 pub struct AtomicWorldRootRef {
     root_dir: PathBuf,
@@ -1746,30 +1859,43 @@ impl AtomicWorldRootRef {
         Ok(Some(digest))
     }
 
-    /// Atomically replace `<root>/world_root.hex` with `new_root`.
-    pub fn swap_atomic(&self, new_root: &Blake3Hex32) -> Result<(), CoreError> {
+    fn write_root_unlocked(&self, new_root: &WorldRootSnapshot) -> Result<(), CoreError> {
         verify_existing_dir_no_symlinks(&self.root_dir)?;
         reject_symlink_dest(&self.root_file_path)?;
-        let payload = format!("{}\n", new_root.to_hex());
+        let payload = format!("{}\n", new_root.world_root_blake3().to_hex());
         write_file_atomic_nofollow(&self.root_file_path, payload.as_bytes())
     }
 
-    /// Compare-and-swap `<root>/world_root.hex` iff current matches `expected_current`.
-    pub fn compare_and_swap(
-        &self,
-        expected_current: Option<&Blake3Hex32>,
-        new_root: &Blake3Hex32,
-    ) -> Result<bool, CoreError> {
-        let cur = self.read_current()?;
-        if cur.as_ref() != expected_current {
-            return Ok(false);
-        }
-        self.swap_atomic(new_root)?;
-        Ok(true)
+    /// Atomically replace `<root>/world_root.hex` with a verified [`WorldRootSnapshot`] under the
+    /// exclusive `<root>/.world-store.lock` lockfile.
+    pub fn swap_atomic(&self, new_root: &WorldRootSnapshot) -> Result<(), CoreError> {
+        let _lock = WorldStoreLock::acquire(&self.root_dir)?;
+        self.write_root_unlocked(new_root)
     }
 
-    /// Instant MVCC rollback: atomically point `<root>/world_root.hex` back to `target_root`.
-    pub fn rollback_to(&self, target_root: &Blake3Hex32) -> Result<(), CoreError> {
+    /// Compare-and-swap `<root>/world_root.hex` under the exclusive `<root>/.world-store.lock`
+    /// lockfile iff current matches `expected`; fails closed on mismatch.
+    pub fn compare_and_swap(
+        &self,
+        expected: Option<&Blake3Hex32>,
+        new_root: &WorldRootSnapshot,
+    ) -> Result<(), CoreError> {
+        let _lock = WorldStoreLock::acquire(&self.root_dir)?;
+        let cur = self.read_current()?;
+        if cur.as_ref() != expected {
+            return Err(CoreError::Transport(format!(
+                "E_WORLD_ROOT_CAS_MISMATCH: expected {}, current is {}",
+                expected.map_or_else(|| "None".to_string(), Blake3Hex32::to_hex),
+                cur.as_ref()
+                    .map_or_else(|| "None".to_string(), Blake3Hex32::to_hex),
+            )));
+        }
+        self.write_root_unlocked(new_root)
+    }
+
+    /// Instant MVCC rollback: atomically point `<root>/world_root.hex` back to a verified
+    /// [`WorldRootSnapshot`] under the exclusive `<root>/.world-store.lock` lockfile.
+    pub fn rollback_to(&self, target_root: &WorldRootSnapshot) -> Result<(), CoreError> {
         self.swap_atomic(target_root)
     }
 }

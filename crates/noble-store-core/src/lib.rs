@@ -66,7 +66,10 @@ pub use merkle_world::{
     world_node_identity, EquivEdgeReceipt, EquivEdgeRecord, MerkleDiffPlan, MerkleHamtIndex,
     ParetoCandidate, ParetoCandidateInput, ParetoCandidateReceipt, ParetoFrontierTable,
     ReconcileReceipt, SubgraphIndexReceipt, WorldNodeKind, WorldRootCommitInput, WorldRootSnapshot,
-    MAX_HAMT_DEPTH, NMD1_MAGIC,
+    E_MERKLE_WORLD_CORRUPT_PARETO, E_MERKLE_WORLD_EQUIV_CONFLICT, E_MERKLE_WORLD_INVALID_NPKG,
+    E_MERKLE_WORLD_INVALID_PATH, E_MERKLE_WORLD_LIMIT_EXCEEDED, E_MERKLE_WORLD_MVCC_DIVERGED,
+    E_MERKLE_WORLD_MVCC_DOWNGRADE, MAX_HAMT_DEPTH, MAX_MVCC_ANCESTRY_STEPS, MAX_PARETO_CT_LEVEL,
+    NMD1_MAGIC, NPKG_V3_MAGIC,
 };
 
 #[cfg(feature = "std")]

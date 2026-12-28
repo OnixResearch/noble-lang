@@ -1616,12 +1616,7 @@ impl MantleFsStore {
                 &manifest,
                 Some(MantlePayloadKind::RecipeRealization),
                 "recipe output chunk envelope",
-            )
-            .map_err(|err| {
-                MantleError::CasitaEnvelopeInvalid(format!(
-                    "chunked recipe output reassembly verification failed: {err}"
-                ))
-            })?
+            )?
         } else {
             let (_out_node, out_bytes) = self.read_typed_castore_envelope(
                 &ptr.output_castore_root,

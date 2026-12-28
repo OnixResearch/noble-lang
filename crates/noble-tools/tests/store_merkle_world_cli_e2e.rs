@@ -124,6 +124,11 @@ fn noble_store_index_nfd1_memoizes_shared_subgraphs_and_updates_world_status() {
     assert_eq!(idx1["schema"].as_str(), Some("noble-store-index-nfd1/v1"));
     assert_eq!(idx1["generation"].as_u64(), Some(1));
     assert_eq!(idx1["files_indexed"].as_u64(), Some(1));
+    assert_eq!(
+        idx1["proof_status"].as_str(),
+        Some("unverified_placeholder")
+    );
+    assert_eq!(idx1["execution_admitted"].as_bool(), Some(false));
     let total1 = idx1["total_nodes"].as_u64().expect("total_nodes u64");
     let new1 = idx1["newly_indexed_subgraphs"]
         .as_u64()
@@ -461,6 +466,136 @@ fn noble_store_reflect_commit_world_root_pins_vein_ca_blob() {
     assert!(
         status2["spec_subgraph_root"].is_string(),
         "spec_subgraph_root must be populated after index-nfd1"
+    );
+
+    let _ = fs::remove_dir_all(&root_tmp);
+}
+
+#[test]
+fn noble_store_index_nfd1_missing_proof_blob_and_reflect_commit_fail_closed() {
+    let root_tmp = unique_test_dir("index-nfd1-p2-7-p1-9");
+    let kernels_dir = root_tmp.join("kernels");
+    fs::create_dir_all(&kernels_dir).expect("create kernels dir");
+    let k1 = kernels_dir.join("alpha.nssa");
+    let k2 = kernels_dir.join("beta.nssa");
+    fs::write(&k1, KERNEL_SHARED_ALPHA).expect("write alpha.nssa");
+    fs::write(&k2, KERNEL_SHARED_BETA).expect("write beta.nssa");
+
+    // 1. P2-7: `noble store index-nfd1 --proof-blob <missing_64_hex>` MUST fail closed!
+    let store_missing_proof = root_tmp.join("store-missing-proof");
+    let missing_proof_hex = "d".repeat(64);
+    let missing_out = Command::new(noble_bin())
+        .arg("store")
+        .arg("index-nfd1")
+        .arg("--nssa")
+        .arg(&k1)
+        .arg("--store-dir")
+        .arg(&store_missing_proof)
+        .arg("--proof-blob")
+        .arg(&missing_proof_hex)
+        .arg("--json")
+        .output()
+        .expect("spawn noble store index-nfd1 with missing --proof-blob");
+    assert!(
+        !missing_out.status.success(),
+        "`noble store index-nfd1 --proof-blob <missing>` MUST fail closed, stdout:\n{}",
+        String::from_utf8_lossy(&missing_out.stdout)
+    );
+    let missing_stderr = String::from_utf8_lossy(&missing_out.stderr);
+    assert!(
+        missing_stderr.contains("E_STORE_INDEX_NFD1_PROOF_MISSING"),
+        "expected E_STORE_INDEX_NFD1_PROOF_MISSING, got stderr:\n{missing_stderr}"
+    );
+
+    // 2. P1-9: `noble store reflect --commit-world-root` when `vein` is absent MUST fail closed!
+    let store_offline_commit = root_tmp.join("store-offline-commit");
+    let offline_commit = Command::new(noble_bin())
+        .arg("store")
+        .arg("reflect")
+        .arg("--kernels-dir")
+        .arg(&kernels_dir)
+        .arg("--store-dir")
+        .arg(&store_offline_commit)
+        .arg("--commit-world-root")
+        .arg("--json")
+        .env("PATH", "/nonexistent-no-vein")
+        .output()
+        .expect("spawn offline noble store reflect --commit-world-root");
+    assert!(
+        !offline_commit.status.success(),
+        "`noble store reflect --commit-world-root` without vein CA blob MUST fail closed, stdout:\n{}",
+        String::from_utf8_lossy(&offline_commit.stdout)
+    );
+    let offline_stderr = String::from_utf8_lossy(&offline_commit.stderr);
+    assert!(
+        offline_stderr.contains("E_STORE_REFLECT_WORLD_COMMIT_FAILED"),
+        "expected E_STORE_REFLECT_WORLD_COMMIT_FAILED, got stderr:\n{offline_stderr}"
+    );
+
+    // 3. P1-9: `noble store reflect --commit-world-root` against a tampered committed world store
+    // MUST fail closed!
+    let mut path_entries: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if let Some(home) = std::env::var_os("HOME") {
+        let local_bin = PathBuf::from(home).join(".local").join("bin");
+        if !path_entries.iter().any(|p| p == &local_bin) {
+            path_entries.push(local_bin);
+        }
+    }
+    let joined_path = std::env::join_paths(&path_entries).expect("join PATH");
+    let store_tampered = root_tmp.join("store-tampered-world");
+    let ok_commit = Command::new(noble_bin())
+        .arg("store")
+        .arg("reflect")
+        .arg("--kernels-dir")
+        .arg(&kernels_dir)
+        .arg("--store-dir")
+        .arg(&store_tampered)
+        .arg("--commit-world-root")
+        .arg("--json")
+        .env("PATH", &joined_path)
+        .output()
+        .expect("spawn initial noble store reflect --commit-world-root");
+    assert!(
+        ok_commit.status.success(),
+        "initial reflect --commit-world-root failed: {}",
+        String::from_utf8_lossy(&ok_commit.stderr)
+    );
+    let world_hex = fs::read_to_string(store_tampered.join("world_root.hex"))
+        .expect("read world_root.hex")
+        .trim()
+        .to_string();
+    let world_blob = store_tampered
+        .join("blobs")
+        .join(&world_hex[0..2])
+        .join(&world_hex[2..4])
+        .join(format!("{world_hex}.blob"));
+    let mut bytes = fs::read(&world_blob).expect("read world root blob");
+    bytes[0] ^= 0x01;
+    fs::write(&world_blob, &bytes).expect("tamper world root blob");
+
+    let tampered_commit = Command::new(noble_bin())
+        .arg("store")
+        .arg("reflect")
+        .arg("--kernels-dir")
+        .arg(&kernels_dir)
+        .arg("--store-dir")
+        .arg(&store_tampered)
+        .arg("--commit-world-root")
+        .arg("--json")
+        .env("PATH", &joined_path)
+        .output()
+        .expect("spawn tampered noble store reflect --commit-world-root");
+    assert!(
+        !tampered_commit.status.success(),
+        "tampered world root store MUST fail closed on reflect --commit-world-root, stdout:\n{}",
+        String::from_utf8_lossy(&tampered_commit.stdout)
+    );
+    let tampered_stderr = String::from_utf8_lossy(&tampered_commit.stderr);
+    assert!(
+        tampered_stderr.contains("E_STORE_REFLECT_WORLD_COMMIT_FAILED"),
+        "expected E_STORE_REFLECT_WORLD_COMMIT_FAILED on tampered store, got stderr:\n{tampered_stderr}"
     );
 
     let _ = fs::remove_dir_all(&root_tmp);

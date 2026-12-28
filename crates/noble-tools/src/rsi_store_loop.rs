@@ -28,7 +28,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -501,12 +501,28 @@ fn read_regular_file_bounded(path: &Path, max_bytes: u64, label: &str) -> Result
     Ok(buf)
 }
 
+pub fn reject_symlinks_in_ancestors_tagged(
+    path: &Path,
+    label: &str,
+    symlink_code: &'static str,
+    io_code: &'static str,
+) -> Result<(), (&'static str, String)> {
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component);
+        reject_symlink_if_exists_tagged(&prefix, label, symlink_code, io_code)?;
+    }
+    Ok(())
+}
+
 pub fn write_file_atomic_checked_tagged(
     path: &Path,
     bytes: &[u8],
     symlink_code: &'static str,
     io_code: &'static str,
 ) -> Result<(), (&'static str, String)> {
+    const MAX_TEMP_ATTEMPTS: usize = 32;
+
     reject_symlink_if_exists_tagged(path, "target file", symlink_code, io_code)?;
     let parent = path.parent().ok_or_else(|| {
         (
@@ -515,18 +531,68 @@ pub fn write_file_atomic_checked_tagged(
         )
     })?;
     if !parent.as_os_str().is_empty() {
-        reject_symlink_if_exists_tagged(parent, "parent dir", symlink_code, io_code)?;
+        reject_symlinks_in_ancestors_tagged(parent, "parent dir", symlink_code, io_code)?;
         fs::create_dir_all(parent).map_err(|e| {
             (
                 io_code,
                 format!("failed creating directory `{}`: {e}", parent.display()),
             )
         })?;
+        reject_symlinks_in_ancestors_tagged(parent, "parent dir", symlink_code, io_code)?;
     }
-    let tmp = parent.join(format!(".tmp-{}.part", unique_ephemeral_tag()));
-    reject_symlink_if_exists_tagged(&tmp, "temp file", symlink_code, io_code)?;
-    fs::write(&tmp, bytes)
-        .map_err(|e| (io_code, format!("failed writing `{}`: {e}", tmp.display())))?;
+
+    let mut opened: Option<(PathBuf, fs::File)> = None;
+    for attempt in 0..MAX_TEMP_ATTEMPTS {
+        let candidate = parent.join(format!(".tmp-{}-{attempt}.part", unique_ephemeral_tag()));
+        reject_symlink_if_exists_tagged(&candidate, "temp file", symlink_code, io_code)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(noble_store_core::fs_slot::o_nofollow_flag());
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                opened = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err((
+                    io_code,
+                    format!(
+                        "failed creating exclusive temp file `{}`: {e}",
+                        candidate.display()
+                    ),
+                ));
+            }
+        }
+    }
+    let (tmp, mut file) = opened.ok_or_else(|| {
+        (
+            io_code,
+            format!(
+                "exhausted {MAX_TEMP_ATTEMPTS} unique temp file attempts under `{}`",
+                parent.display()
+            ),
+        )
+    })?;
+
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err((
+            io_code,
+            format!("failed writing and syncing `{}`: {e}", tmp.display()),
+        ));
+    }
+    drop(file);
+
+    if let Err(err) = reject_symlink_if_exists_tagged(path, "target file", symlink_code, io_code) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err((
@@ -538,6 +604,37 @@ pub fn write_file_atomic_checked_tagged(
             ),
         ));
     }
+
+    let dir_to_sync = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let mut dir_opts = fs::OpenOptions::new();
+    dir_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        dir_opts.custom_flags(noble_store_core::fs_slot::o_nofollow_flag());
+    }
+    let dir_handle = dir_opts.open(dir_to_sync).map_err(|e| {
+        (
+            io_code,
+            format!(
+                "failed opening parent dir `{}` for fsync: {e}",
+                dir_to_sync.display()
+            ),
+        )
+    })?;
+    dir_handle.sync_all().map_err(|e| {
+        (
+            io_code,
+            format!(
+                "failed fsyncing parent dir `{}` after rename: {e}",
+                dir_to_sync.display()
+            ),
+        )
+    })?;
     Ok(())
 }
 

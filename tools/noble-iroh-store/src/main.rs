@@ -268,15 +268,21 @@ async fn cmd_sync(_args: &[String]) -> Result<(), String> {
 }
 
 fn parse_peer_addr(raw: &str) -> Result<iroh::EndpointAddr, String> {
+    const MAX_PEER_ADDR_JSON_BYTES: u64 = 64 * 1024;
     let trimmed = raw.trim();
     if trimmed.starts_with('{') {
+        noble_iroh_store::core::reject_duplicate_json_keys(trimmed.as_bytes())
+            .map_err(|e| format!("invalid peer EndpointAddr JSON: {e}"))?;
         return serde_json::from_str(trimmed)
             .map_err(|e| format!("invalid peer EndpointAddr JSON: {e}"));
     }
     let path = PathBuf::from(trimmed);
-    if path.is_file() {
-        let content = fs::read_to_string(&path)
-            .map_err(|e| format!("read peer addr file `{trimmed}`: {e}"))?;
+    if fs::symlink_metadata(&path).is_ok() {
+        let raw_bytes = read_bounded_regular_file(&path, MAX_PEER_ADDR_JSON_BYTES)?;
+        noble_iroh_store::core::reject_duplicate_json_keys(&raw_bytes)
+            .map_err(|e| format!("invalid peer EndpointAddr JSON in `{trimmed}`: {e}"))?;
+        let content = std::str::from_utf8(&raw_bytes)
+            .map_err(|e| format!("non-UTF-8 peer addr file `{trimmed}`: {e}"))?;
         return serde_json::from_str(content.trim())
             .map_err(|e| format!("invalid peer EndpointAddr JSON in `{trimmed}`: {e}"));
     }
@@ -3252,7 +3258,7 @@ fn cmd_world_commit(args: &[String]) -> Result<(), String> {
     if let Some(rollback_hex) = opt_flag(args, "--rollback-to") {
         let target = Blake3Hex32::parse_hex(&rollback_hex).map_err(|e| e.to_string())?;
         let snap = load_world_root(&store, &target).map_err(|e| e.to_string())?;
-        root_ref.rollback_to(&target).map_err(|e| e.to_string())?;
+        root_ref.rollback_to(&snap).map_err(|e| e.to_string())?;
         let out = serde_json::json!({
             "status": "world_rolled_back",
             "store_dir": store_dir.display().to_string(),
@@ -3293,11 +3299,17 @@ fn cmd_world_commit(args: &[String]) -> Result<(), String> {
     let mut nfd1_blob_hex: Option<String> = None;
 
     if let Some(nfd1_path) = opt_flag(args, "--nfd1") {
-        let raw = fs::read(&nfd1_path).map_err(|e| format!("read --nfd1 `{nfd1_path}`: {e}"))?;
+        let raw = read_bounded_regular_file(
+            Path::new(&nfd1_path),
+            noble_iroh_store::core::MAX_BUNDLE_BYTES as u64,
+        )?;
         let arena = FlatDagArena::decode_nfd1(&raw).map_err(|e| e.to_string())?;
         let proof_blob = match opt_flag(args, "--proof-blob") {
             Some(hex) => Blake3Hex32::parse_hex(&hex).map_err(|e| e.to_string())?,
-            None => Blake3Hex32::of_bytes(&raw),
+            None => {
+                let canon = arena.encode_nfd1().map_err(|e| e.to_string())?;
+                Blake3Hex32::of_bytes(&canon)
+            }
         };
         let idx_receipt =
             index_flat_dag_subgraphs(&mut store, spec_root.as_ref(), &arena, &proof_blob)
@@ -3308,6 +3320,7 @@ fn cmd_world_commit(args: &[String]) -> Result<(), String> {
         nfd1_blob_hex = Some(idx_receipt.nfd1_blob_blake3().to_hex());
     }
 
+    let expected_prev = current_snap.as_ref().map(|s| s.world_root_blake3().clone());
     let input = match &current_snap {
         Some(parent) => {
             WorldRootCommitInput::next_from(parent, spec_root, pareto_root, equiv_root, vein_blob)
@@ -3317,7 +3330,7 @@ fn cmd_world_commit(args: &[String]) -> Result<(), String> {
     };
     let next_snap = commit_world_root(&mut store, input).map_err(|e| e.to_string())?;
     root_ref
-        .swap_atomic(next_snap.world_root_blake3())
+        .compare_and_swap(expected_prev.as_ref(), &next_snap)
         .map_err(|e| e.to_string())?;
 
     let out = serde_json::json!({
@@ -3438,6 +3451,7 @@ fn cmd_world_pareto(args: &[String]) -> Result<(), String> {
         let vein_blob = current_snap
             .as_ref()
             .and_then(|s| s.vein_promotions_blob().cloned());
+        let expected_prev = current_snap.as_ref().map(|s| s.world_root_blake3().clone());
         let input = match &current_snap {
             Some(parent) => WorldRootCommitInput::next_from(
                 parent,
@@ -3456,7 +3470,7 @@ fn cmd_world_pareto(args: &[String]) -> Result<(), String> {
         };
         let next_snap = commit_world_root(&mut store, input).map_err(|e| e.to_string())?;
         root_ref
-            .swap_atomic(next_snap.world_root_blake3())
+            .compare_and_swap(expected_prev.as_ref(), &next_snap)
             .map_err(|e| e.to_string())?;
         let out = serde_json::json!({
             "status": "equiv_edge_recorded",
@@ -3473,10 +3487,38 @@ fn cmd_world_pareto(args: &[String]) -> Result<(), String> {
     }
 
     let isa_tag = req_flag(args, "--isa")?;
-    let npkg_blob_blake3 =
-        Blake3Hex32::parse_hex(&req_flag(args, "--npkg-blake3")?).map_err(|e| e.to_string())?;
-    let proof_blob_blake3 =
-        Blake3Hex32::parse_hex(&req_flag(args, "--proof-blake3")?).map_err(|e| e.to_string())?;
+    let npkg_blob_blake3 = match opt_flag(args, "--npkg-file") {
+        Some(path_str) => {
+            let bytes = read_bounded_regular_file(
+                Path::new(&path_str),
+                noble_iroh_store::core::MAX_BUNDLE_BYTES as u64,
+            )?;
+            let digest = Blake3Hex32::of_bytes(&bytes);
+            store
+                .put_blob_verified(&digest, &bytes)
+                .map_err(|e| e.to_string())?;
+            digest
+        }
+        None => {
+            Blake3Hex32::parse_hex(&req_flag(args, "--npkg-blake3")?).map_err(|e| e.to_string())?
+        }
+    };
+    let proof_blob_blake3 = match opt_flag(args, "--proof-file") {
+        Some(path_str) => {
+            let bytes = read_bounded_regular_file(
+                Path::new(&path_str),
+                noble_iroh_store::core::MAX_BUNDLE_BYTES as u64,
+            )?;
+            let digest = Blake3Hex32::of_bytes(&bytes);
+            store
+                .put_blob_verified(&digest, &bytes)
+                .map_err(|e| e.to_string())?;
+            digest
+        }
+        None => {
+            Blake3Hex32::parse_hex(&req_flag(args, "--proof-blake3")?).map_err(|e| e.to_string())?
+        }
+    };
     let step_bound: u64 = req_flag(args, "--step-bound")?
         .parse()
         .map_err(|e| format!("invalid --step-bound: {e}"))?;
@@ -3523,6 +3565,7 @@ fn cmd_world_pareto(args: &[String]) -> Result<(), String> {
     let vein_blob = current_snap
         .as_ref()
         .and_then(|s| s.vein_promotions_blob().cloned());
+    let expected_prev = current_snap.as_ref().map(|s| s.world_root_blake3().clone());
     let input = match &current_snap {
         Some(parent) => WorldRootCommitInput::next_from(
             parent,
@@ -3541,7 +3584,7 @@ fn cmd_world_pareto(args: &[String]) -> Result<(), String> {
     };
     let next_snap = commit_world_root(&mut store, input).map_err(|e| e.to_string())?;
     root_ref
-        .swap_atomic(next_snap.world_root_blake3())
+        .compare_and_swap(expected_prev.as_ref(), &next_snap)
         .map_err(|e| e.to_string())?;
 
     let out = serde_json::json!({
@@ -3728,7 +3771,7 @@ fn cmd_world_reconcile(args: &[String]) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     local_ref
-        .swap_atomic(receipt.new_world_root())
+        .compare_and_swap(local_root.as_ref(), receipt.new_world_snapshot())
         .map_err(|e| e.to_string())?;
 
     let out = serde_json::json!({
