@@ -1,9 +1,11 @@
 # Shared typed Lattice workflow primitives for Noble Nickel DAGs.
 #
-# Single canonical source of truth aligned with upstream Lattice `692bb20f`
+# Single canonical source of truth aligned with upstream Lattice
 # `contracts/workflow.ncl` (`Port`, `Node`, `Edge`, `EnvVar`, `ConditionBranch`,
-# `RetryPolicy`, `NodeConfig`, `Meta`, `Workflow`), typed `json_eq` predicates,
-# `MergePolicy::Settled`, and pure node/config constructors shared across `workflows/*.ncl`.
+# `RetryPolicy`, `NodeConfig`, `Meta`, `Workflow`), typed `json_eq` + `else`
+# predicates, `MergePolicy::Collect` fan-in collectors (and `MergePolicy::Settled`
+# strictly for cleanup/`finally` joins), and pure node/config constructors shared
+# across `workflows/*.ncl`.
 let mk_port = fun p_id p_label p_type =>
   { id = p_id, label = p_label, type_tag = p_type }
 in
@@ -146,7 +148,7 @@ in
   merge_config = fun nid req_inputs =>
     (mk_config nid "merge" "" [] 60 false)
     & {
-      merge_policy = "settled",
+      merge_policy = "collect",
       merge_required_inputs = req_inputs,
     },
 
@@ -158,7 +160,7 @@ in
 
   fail_closed_branches = [
     { label = "pass", predicate = "json_eq:/passed=true" },
-    { label = "fail", predicate = "json_eq:/passed=false" },
+    { label = "fail", predicate = "else" },
   ],
 
   # Compact-grid (28x10) constructors (used by standalone DAG workflows).
@@ -201,6 +203,15 @@ in
       merge_required_inputs = inputs,
     },
 
+  collect_merge = fun default_timeout nid inputs =>
+    (mk_config nid "merge" "" [] default_timeout true)
+    & {
+      merge_policy = "collect",
+      merge_required_inputs = inputs,
+    },
+
+  # Strictly for cleanup/`finally` joins (takes 1 input and fires even on failed predecessors);
+  # NEVER use for fan-in evidence collection — use `collect_merge` instead.
   settled_merge = fun default_timeout nid inputs =>
     (mk_config nid "merge" "" [] default_timeout true)
     & {
@@ -214,15 +225,9 @@ in
       condition_branches = branches,
     },
 
-  json_eq_branch = fun lbl pointer json_val =>
-    {
-      label = lbl,
-      predicate = "json_eq:" ++ pointer ++ "=" ++ json_val,
-    },
-
   json_eq_bool_branches = fun pointer pass_lbl fail_lbl => [
     { label = pass_lbl, predicate = "json_eq:" ++ pointer ++ "=true" },
-    { label = fail_lbl, predicate = "json_eq:" ++ pointer ++ "=false" },
+    { label = fail_lbl, predicate = "else" },
   ],
 
   compact_config = fun nid kind_str cmd timeout =>

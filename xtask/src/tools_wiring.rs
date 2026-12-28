@@ -48,7 +48,7 @@ pub const REQUIRED_WORKFLOW_COMMANDS: &[&str] = &[
     "merkle_world_100x_e2e",
     "world_quic_bao_sync_e2e",
     "json_eq_bool_branches",
-    "settled_merge",
+    "collect_merge",
 ];
 
 pub const REQUIRED_WORKFLOW_NODES: &[&str] = &[
@@ -938,31 +938,72 @@ fn audit_formal_store_dag_composition_proofs(root: &Path) -> WiringCheckOutcome 
     }
 }
 
-/// Pure static audit of a workflow/library `.ncl` source enforcing Lattice `692bb20f`
-/// primitives (forbidding legacy `"collect"` merges and `"contains:"` condition predicates).
+/// Collapse arbitrary ASCII whitespace runs into single spaces so multi-line Nickel
+/// record fields (e.g. `predicate =\n  "contains:GATE_PASS"` or `merge_policy =\n  "settled"`)
+/// cannot bypass static workflow gates.
+fn normalize_whitespace(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut in_ws = false;
+    for ch in src.chars() {
+        if ch.is_ascii_whitespace() {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push(ch);
+            in_ws = false;
+        }
+    }
+    out
+}
+
+/// Pure static audit of a workflow/library `.ncl` source enforcing typed Lattice
+/// predicates (`json_eq:` + `else`, forbidding `"contains:"` across whole comment-stripped
+/// file text) and forbidding `MergePolicy::Settled` on fan-in collector merges (`merge_*` / `collect*`).
 pub fn audit_workflow_lattice_692_source(rel_path: &str, src: &str) -> Vec<String> {
     let code = strip_hash_line_comments(src);
+    let collapsed = normalize_whitespace(&code);
     let mut failures = Vec::new();
-    for (idx, line) in code.lines().enumerate() {
-        let trimmed = line.trim();
-        let line_no = idx + 1;
-        let has_legacy_collect_field =
-            trimmed.contains("merge_policy") && trimmed.contains("\"collect\"");
-        let has_legacy_collect_call = (trimmed.starts_with("merge ")
-            || trimmed.contains(" merge ")
-            || trimmed.contains("(merge "))
-            && trimmed.contains("\"collect\"");
-        if has_legacy_collect_field || has_legacy_collect_call {
+
+    if collapsed.contains("\"contains:") {
+        failures.push(format!(
+            "E_TOOLS_WIRING_LEGACY_PREDICATE_CONTAINS: `{rel_path}` uses legacy `\"contains:\"` condition predicate; use typed Lattice `json_eq:` + `else` (`fail_closed_branches` / `json_eq_bool_branches`)"
+        ));
+    }
+
+    let is_common_lib =
+        rel_path == "workflows/lib/common.ncl" || rel_path.ends_with("/workflows/lib/common.ncl");
+    if is_common_lib {
+        if let Some(after_mc) = collapsed.split("merge_config =").nth(1) {
+            let mc_slice = after_mc
+                .split("condition_config =")
+                .next()
+                .unwrap_or(after_mc);
+            if mc_slice.contains("\"settled\"") {
+                failures.push(format!(
+                    "E_TOOLS_WIRING_SETTLED_FANIN_COLLECTOR: `{rel_path}` `merge_config` must use `merge_policy = \"collect\"`, never `\"settled\"`"
+                ));
+            }
+        }
+        if !collapsed.contains("predicate = \"else\"") {
             failures.push(format!(
-                "E_TOOLS_WIRING_LEGACY_MERGE_COLLECT: `{rel_path}:{line_no}` uses legacy `\"collect\"` merge policy; use Lattice `692bb20f` `MergePolicy::Settled` (`settled_merge` / `merge_policy = \"settled\"`)"
+                "E_TOOLS_WIRING_MISSING_ELSE_FALLBACK: `{rel_path}` fail-closed branch helpers must terminate with `predicate = \"else\"`"
             ));
         }
-        if trimmed.contains("predicate") && trimmed.contains("\"contains:") {
+    } else {
+        let has_collector_merge = collapsed.contains("\"merge_") || collapsed.contains("\"collect");
+        let uses_settled_policy = collapsed.contains("settled_merge")
+            || collapsed.contains("merge_policy = \"settled\"")
+            || collapsed.contains("merge_policy=\"settled\"")
+            || (collapsed.contains("merge ") && collapsed.contains("\"settled\""));
+        if has_collector_merge && uses_settled_policy {
             failures.push(format!(
-                "E_TOOLS_WIRING_LEGACY_PREDICATE_CONTAINS: `{rel_path}:{line_no}` uses legacy `\"contains:\"` condition predicate; use typed Lattice `692bb20f` `json_eq:` (`json_eq_bool_branches` / `json_eq_branch`)"
+                "E_TOOLS_WIRING_SETTLED_FANIN_COLLECTOR: `{rel_path}` uses `MergePolicy::Settled` on a fan-in collector merge (`merge_*`/`collect*`); `settled` drops all but 1 input and fires on failed predecessors — use `collect_merge` / `merge_policy = \"collect\"` instead"
             ));
         }
     }
+
     failures
 }
 
@@ -1022,7 +1063,7 @@ pub fn audit_all_workflows_lattice_692_primitives(root: &Path) -> WiringCheckOut
         ok,
         detail: if ok {
             format!(
-                "all {} workflows/**/*.ncl files enforce Lattice 692bb20f MergePolicy::Settled & typed json_eq predicates (0 legacy collect/contains)",
+                "all {} workflows/**/*.ncl files enforce MergePolicy::Collect fan-in collectors & typed json_eq+else predicates (0 legacy contains / settled fan-in regressions)",
                 ncl_files.len()
             )
         } else {

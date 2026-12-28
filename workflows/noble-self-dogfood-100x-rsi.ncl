@@ -2,14 +2,14 @@
 # End-to-End Closed-Loop Self-Optimization of Noble's Own Verifier, Crypto, Translation-Validator
 # (TV), Dogfood, and Gatekeeper `.nssa` Hot Paths.
 #
-# Topology (13 nodes: 11 atomic shell stages, 1 native json_eq Condition gate, 1 native Settled Merge):
+# Topology (13 nodes: 11 atomic shell stages, 1 native json_eq+else Condition gate, 1 native Collect Merge):
 #
 #   freeze_self_specs_and_dogfood_gate (Node 0) ----------------------------------------+
 #     -> fastvc_and_valence_prefilter (Node 1) -----------------------------------------+
 #     -> compiler_tv_evolve_hott_and_lower (Node 2) ------------------------------------+
 #     -> native_npkg_v3_dogfood_d1_d2_d3 (Node 3) --------------------------------------+
 #     -> execd_pku_eval_and_market_hotswap (Node 4, JSON stdout)                        |
-#     -> condition_pareto_and_soundness (Node 5, json_eq:/all_passed=true|false)        |
+#     -> condition_pareto_and_soundness (Node 5, json_eq:/all_passed=true|else)         |
 #          |                              |                                             |
 #       [passed]                       [denied]                                         |
 #          |                              |                                             |
@@ -28,7 +28,7 @@
 #     (Node 11: noble store optimize-loop)      (Node 12: world-serve + world-reconcile |
 #          |                                     + NpkgV3Admitted Pareto E2E)           |
 #          +---------------------------------------+--> merge_self_rsi_receipt (Node 8, |
-#                                                       merge_policy="settled") <-------+
+#                                                       merge_policy="collect") <-------+
 #
 # Soundness & Trust Boundary Invariant:
 #   - Every stage executes real fail-closed Rust commands (ZERO permissive defaults
@@ -55,7 +55,7 @@ let shell_node = common.compact_shell_node in
 let merge_node = common.compact_merge_node in
 let condition_node = common.compact_condition_node in
 let shell = common.shell in
-let settled_merge = common.settled_merge 180 in
+let collect_merge = common.collect_merge 180 in
 let condition = common.condition 180 in
 let json_eq_bool_branches = common.json_eq_bool_branches in
 
@@ -511,7 +511,7 @@ in
 {
   meta = {
     name = "noble-self-dogfood-100x-rsi",
-    description = "Noble Self-Dogfooding 100x RSI Foundry DAG (Lattice 692bb20f: json_eq + MergePolicy::Settled + concurrent ready siblings): freeze_self_specs_and_dogfood_gate -> fastvc_and_valence_prefilter -> compiler_tv_evolve_hott_and_lower -> native_npkg_v3_dogfood_d1_d2_d3 -> execd_pku_eval_and_market_hotswap -> json_eq:/all_passed=true|false Condition -> (promote_hotswap_and_distill_hints -> ablate_dep_cut_invariant -> reflect_mine_store_promotions -> [autonomous_verified_store_optimize_loop || sync_world_quic_bao_and_admitted_pareto] | fail_closed_rsi_denied) -> settled Merge.",
+    description = "Noble Self-Dogfooding 100x RSI Foundry DAG (Lattice json_eq + else + MergePolicy::Collect + concurrent ready siblings): freeze_self_specs_and_dogfood_gate -> fastvc_and_valence_prefilter -> compiler_tv_evolve_hott_and_lower -> native_npkg_v3_dogfood_d1_d2_d3 -> execd_pku_eval_and_market_hotswap -> json_eq:/all_passed=true|else Condition -> (promote_hotswap_and_distill_hints -> ablate_dep_cut_invariant -> reflect_mine_store_promotions -> [autonomous_verified_store_optimize_loop || sync_world_quic_bao_and_admitted_pareto] | fail_closed_rsi_denied) -> collect Merge.",
     created = "2026-12-21T18:20:00Z",
     modified = "2026-12-28T18:45:00Z",
   },
@@ -571,7 +571,7 @@ in
     condition     5  (json_eq_bool_branches "/all_passed" "passed" "denied"),
     shell         6  240 promote_hotswap_and_distill_hints_cmd,
     shell         7  15  fail_closed_rsi_denied_cmd,
-    settled_merge 8  [
+    collect_merge 8  [
       "freeze_self_specs_and_dogfood_gate",
       "fastvc_and_valence_prefilter",
       "compiler_tv_evolve_hott_and_lower",

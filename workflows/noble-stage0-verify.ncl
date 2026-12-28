@@ -104,7 +104,7 @@ let run = fun n cmd => common.run_repo_shell n 600 cmd in
       ++ "test -n \"$ha\" && test \"$ha\" = \"$hb\"; "
       ++ "echo repro-ok"
     ),
-    common.settled_merge 600 4 ["freestanding", "cli", "parity", "repro"],
+    common.collect_merge 600 4 ["freestanding", "cli", "parity", "repro"],
     run 5 (
       "result=$(cat); "
       ++ "for tag in freestanding-ok cli-ok parity-ok repro-ok; do "

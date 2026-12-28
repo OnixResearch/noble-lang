@@ -45,7 +45,7 @@ let shell_node = common.compact_shell_node in
 let merge_node = common.compact_merge_node in
 let condition_node = common.compact_condition_node in
 let shell = common.shell in
-let settled_merge = common.settled_merge 60 in
+let collect_merge = common.collect_merge 60 in
 let condition = common.condition 60 in
 let json_eq_bool_branches = common.json_eq_bool_branches in
 
@@ -217,7 +217,7 @@ in
     shell 1 600 run_explore_cmd,
     shell 2 600 run_neg_control_cmd,
     shell 3 600 verify_replay_cmd,
-    settled_merge 4 [
+    collect_merge 4 [
       "run_chaoscontrol_explore",
       "run_planted_bug_neg_control",
       "verify_deterministic_replay",

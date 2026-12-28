@@ -114,30 +114,32 @@ fn p1_2_flake_store_dag_wiring_live_and_rejects_commented_out_theorems() {
         wf_live.failures
     );
 
-    // Repo-wide Lattice 692bb20f workflow primitive gate passes live and rejects regressions.
+    // Repo-wide Lattice workflow primitive gate passes live and rejects regressions.
     let lattice_live = audit_all_workflows_lattice_692_primitives(&root);
     assert!(
         lattice_live.ok,
-        "all workflows/**/*.ncl must enforce MergePolicy::Settled and json_eq: {:?}",
+        "all workflows/**/*.ncl must enforce MergePolicy::Collect fan-ins and json_eq+else: {:?}",
         lattice_live.failures
     );
-    let legacy_collect_hits =
-        audit_workflow_lattice_692_source("workflows/fake.ncl", "merge_policy = \"collect\",\n");
-    assert!(
-        legacy_collect_hits
-            .iter()
-            .any(|f| f.contains("E_TOOLS_WIRING_LEGACY_MERGE_COLLECT")),
-        "legacy merge_policy = \"collect\" must fail closed: {legacy_collect_hits:?}"
-    );
-    let legacy_merge_call_hits = audit_workflow_lattice_692_source(
+    let settled_fanin_hits = audit_workflow_lattice_692_source(
         "workflows/fake.ncl",
-        "    merge 4 \"collect\" [\"a\"],\n",
+        "merge_node 4 \"merge_dst_gates\" 16 [\"a\", \"b\"] 1 0,\nsettled_merge 4 [\"a\", \"b\"],\n",
     );
     assert!(
-        legacy_merge_call_hits
+        settled_fanin_hits
             .iter()
-            .any(|f| f.contains("E_TOOLS_WIRING_LEGACY_MERGE_COLLECT")),
-        "legacy `merge N \"collect\"` call must fail closed: {legacy_merge_call_hits:?}"
+            .any(|f| f.contains("E_TOOLS_WIRING_SETTLED_FANIN_COLLECTOR")),
+        "settled_merge on fan-in collector must fail closed: {settled_fanin_hits:?}"
+    );
+    let multiline_settled_hits = audit_workflow_lattice_692_source(
+        "workflows/fake.ncl",
+        "node 4 \"collect-gates\"\nmerge_policy =\n  \"settled\",\n",
+    );
+    assert!(
+        multiline_settled_hits
+            .iter()
+            .any(|f| f.contains("E_TOOLS_WIRING_SETTLED_FANIN_COLLECTOR")),
+        "multi-line merge_policy = \"settled\" on collect-* node must fail closed: {multiline_settled_hits:?}"
     );
     let legacy_contains_hits = audit_workflow_lattice_692_source(
         "workflows/fake.ncl",
@@ -147,11 +149,21 @@ fn p1_2_flake_store_dag_wiring_live_and_rejects_commented_out_theorems() {
         legacy_contains_hits
             .iter()
             .any(|f| f.contains("E_TOOLS_WIRING_LEGACY_PREDICATE_CONTAINS")),
-        "legacy `predicate = \"contains:...\"` must fail closed: {legacy_contains_hits:?}"
+        "single-line `predicate = \"contains:...\"` must fail closed: {legacy_contains_hits:?}"
+    );
+    let multiline_contains_hits = audit_workflow_lattice_692_source(
+        "workflows/fake.ncl",
+        "{\n  label = \"pass\",\n  predicate =\n    \"contains:GATE_PASS\",\n}\n",
+    );
+    assert!(
+        multiline_contains_hits
+            .iter()
+            .any(|f| f.contains("E_TOOLS_WIRING_LEGACY_PREDICATE_CONTAINS")),
+        "multi-line `predicate =\\n  \"contains:GATE_PASS\"` must fail closed: {multiline_contains_hits:?}"
     );
     let comment_only_hits = audit_workflow_lattice_692_source(
         "workflows/fake.ncl",
-        "# merge_policy = \"collect\" predicate = \"contains:PASS\"\nmerge_policy = \"settled\",\n",
+        "# merge_policy = \"settled\" predicate = \"contains:PASS\"\nmerge_policy = \"collect\",\n",
     );
     assert!(
         comment_only_hits.is_empty(),

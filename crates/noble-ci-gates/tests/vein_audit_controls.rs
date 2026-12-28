@@ -296,26 +296,24 @@ fn lattice_vein_workflows_typecheck_evaluate_and_enforce_fail_closed_gates() {
             let configs = dag["configs"].as_array().expect("configs array");
             let has_merge = configs.iter().any(|c| {
                 c["kind"] == "merge"
-                    && c["merge_policy"] == "settled"
+                    && c["merge_policy"] == "collect"
                     && c["merge_required_inputs"]
                         .as_array()
                         .is_some_and(|a| !a.is_empty())
             });
-            assert!(has_merge, "{rel} missing native settled merge node");
+            assert!(has_merge, "{rel} missing native collect merge node");
             let has_fail_closed_cond = configs.iter().any(|c| {
                 c["kind"] == "condition"
                     && c["condition_branches"].as_array().is_some_and(|branches| {
                         branches
                             .iter()
                             .any(|b| b["predicate"] == "json_eq:/passed=true")
-                            && branches
-                                .iter()
-                                .any(|b| b["predicate"] == "json_eq:/passed=false")
+                            && branches.last().is_some_and(|b| b["predicate"] == "else")
                     })
             });
             assert!(
                 has_fail_closed_cond,
-                "{rel} missing fail-closed json_eq condition node (/passed=true|false)"
+                "{rel} missing fail-closed json_eq+else condition node (/passed=true | else)"
             );
         }
     }

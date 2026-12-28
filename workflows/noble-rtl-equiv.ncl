@@ -52,7 +52,7 @@ let shell_node = common.compact_shell_node in
 let merge_node = common.compact_merge_node in
 let condition_node = common.compact_condition_node in
 let shell = common.shell in
-let settled_merge = common.settled_merge 180 in
+let collect_merge = common.collect_merge 180 in
 let condition = common.condition 180 in
 let json_eq_bool_branches = common.json_eq_bool_branches in
 let chacha_qr_wires =
@@ -1344,7 +1344,7 @@ in
     shell 2 420 post_pnr_nextpnr_equiv_cmd,
     shell 3 420 bitstream_decompile_equiv_cmd,
     shell 4 180 mutant_negative_control_cmd,
-    settled_merge 5 [
+    collect_merge 5 [
       "pre_synth",
       "post_synth_ecp5",
       "post_pnr_nextpnr",
