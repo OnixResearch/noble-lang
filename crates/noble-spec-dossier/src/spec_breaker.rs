@@ -452,6 +452,18 @@ fn row_explicitly_bounds_mutation(row: &Value) -> bool {
     })
 }
 
+fn format_mutant_text(m: &Value) -> String {
+    format!(
+        "{} {} {}",
+        m.get("id").and_then(Value::as_str).unwrap_or(""),
+        m.get("description").and_then(Value::as_str).unwrap_or(""),
+        m.get("killed_by")
+            .and_then(|k| k.get("test_name"))
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    )
+}
+
 fn contains_any(haystack_lower: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| haystack_lower.contains(n))
 }
@@ -465,6 +477,102 @@ fn is_narrow_domain_field(field: &str) -> bool {
             "sub_op", "opcode", "nsid", "slot", "qsize", "strict",
         ],
     )
+}
+
+struct CanonicalLayerAudit<'a> {
+    canon_field: &'a str,
+    domain: &'a str,
+    missing_id: &'a str,
+    missing_title: &'a str,
+    missing_loophole: &'a str,
+    missing_question: &'a str,
+    mismatch_id: &'a str,
+    mismatch_title: &'a str,
+    mismatch_loophole: &'a str,
+    mismatch_question: &'a str,
+    invalid_id: &'a str,
+    invalid_title: &'a str,
+    invalid_loophole: &'a str,
+    invalid_question: &'a str,
+    bound_evidence: Option<(&'a str, &'a str)>,
+}
+
+fn verify_canonical_layer_payload(
+    outer: &Value,
+    declared_val: Value,
+    spec: &CanonicalLayerAudit<'_>,
+    hash_matches: impl FnOnce(&str) -> bool,
+    schema_ok: impl FnOnce(&Map<String, Value>) -> bool,
+    integrity_verified: &mut bool,
+    findings: &mut Vec<AuditFinding>,
+) {
+    let raw_opt = outer
+        .get(spec.canon_field)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let Some(raw) = raw_opt else {
+        let mut evidence = Map::new();
+        evidence.insert("declared".to_string(), declared_val);
+        evidence.insert(
+            spec.canon_field.to_string(),
+            outer.get(spec.canon_field).cloned().unwrap_or(Value::Null),
+        );
+        push_integrity_finding(
+            integrity_verified,
+            findings,
+            spec.missing_id,
+            spec.missing_title,
+            spec.missing_loophole,
+            Value::Object(evidence),
+            spec.missing_question,
+        );
+        return;
+    };
+    let recomputed = blake3_domain(spec.domain, raw.as_bytes())
+        .map(|h| h.into_inner())
+        .unwrap_or_default();
+    if !hash_matches(&recomputed) {
+        push_integrity_finding(
+            integrity_verified,
+            findings,
+            spec.mismatch_id,
+            spec.mismatch_title,
+            spec.mismatch_loophole,
+            json!({
+                "declared": declared_val.clone(),
+                "recomputed": recomputed,
+            }),
+            spec.mismatch_question,
+        );
+    }
+    let parsed = parse_json_safe(Some(raw));
+    if !parsed
+        .as_ref()
+        .and_then(Value::as_object)
+        .is_some_and(schema_ok)
+    {
+        let mut evidence = Map::new();
+        evidence.insert("declared".to_string(), declared_val);
+        if let Some((evidence_key, json_key)) = spec.bound_evidence {
+            evidence.insert(
+                evidence_key.to_string(),
+                parsed
+                    .as_ref()
+                    .and_then(|v| v.get(json_key))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+        }
+        push_integrity_finding(
+            integrity_verified,
+            findings,
+            spec.invalid_id,
+            spec.invalid_title,
+            spec.invalid_loophole,
+            Value::Object(evidence),
+            spec.invalid_question,
+        );
+    }
 }
 
 /// Runs all 6 adversarial red-team analyzers against a parsed dossier object.
@@ -585,188 +693,120 @@ pub fn audit_dossier_object(
         }
     }
 
-    let spec_canon_raw = outer
-        .get("spec_canonical_json")
+    let spec_domain = if identity.get("spec_domain").and_then(Value::as_str) == Some(DOMAIN_SPEC_V2)
+        || dossier.get("schema").and_then(Value::as_str) == Some(DOMAIN_DOSSIER_V2)
+        || dossier
+            .get("behavioral_spec_binding")
+            .is_some_and(|v| !v.is_null())
+    {
+        DOMAIN_SPEC_V2
+    } else {
+        DOMAIN_SPEC_V1
+    };
+    let declared_spec = identity
+        .get("spec_id")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty());
-    match spec_canon_raw {
-        None => {
-            push_integrity_finding(
-                &mut integrity_verified,
-                &mut findings,
-                "SB_INT_003_MISSING_SPEC_CANONICAL_JSON",
-                "Missing required Layer 1 spec_canonical_json payload",
-                "Omitting outer spec_canonical_json silently bypasses Layer 1 spec_id integrity verification.",
-                json!({
-                    "declared": identity.get("spec_id").cloned().unwrap_or(Value::Null),
-                    "spec_canonical_json": outer.get("spec_canonical_json").cloned().unwrap_or(Value::Null),
-                }),
-                "Regenerate this dossier so Layer 1 spec_canonical_json is explicitly bound and verified.",
-            );
-        }
-        Some(spec_raw) => {
-            let spec_domain = if identity.get("spec_domain").and_then(Value::as_str)
-                == Some(DOMAIN_SPEC_V2)
-                || dossier.get("schema").and_then(Value::as_str) == Some(DOMAIN_DOSSIER_V2)
-                || dossier
-                    .get("behavioral_spec_binding")
-                    .is_some_and(|v| !v.is_null())
-            {
-                DOMAIN_SPEC_V2
-            } else {
-                DOMAIN_SPEC_V1
-            };
-            let recomputed_spec = blake3_domain(spec_domain, spec_raw.as_bytes())
-                .map(|h| h.into_inner())
-                .unwrap_or_default();
-            let declared_spec = identity
-                .get("spec_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if recomputed_spec != declared_spec {
-                push_integrity_finding(
-                    &mut integrity_verified,
-                    &mut findings,
-                    "SB_INT_003_SPEC_ID_MISMATCH",
-                    "Layer 1 spec_id does not match spec_canonical_json",
-                    "Spec AST tampered relative to identity.spec_id.",
-                    json!({
-                        "declared": identity.get("spec_id").cloned().unwrap_or(Value::Null),
-                        "recomputed": recomputed_spec,
-                    }),
-                    "Verify why Layer 1 spec_id does not match spec_canonical_json before sign-off.",
-                );
-            }
-            let parsed_spec = parse_json_safe(Some(spec_raw));
-            let spec_schema_ok = parsed_spec
-                .as_ref()
-                .and_then(Value::as_object)
-                .is_some_and(|o| {
-                    o.get("pure_spec_ast").is_some_and(Value::is_object)
-                        && o.get("spec_sem_id")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| !s.is_empty())
-                });
-            if !spec_schema_ok {
-                push_integrity_finding(
-                    &mut integrity_verified,
-                    &mut findings,
-                    "SB_INT_003_INVALID_SPEC_CANONICAL_JSON",
-                    "Layer 1 spec_canonical_json failed schema validation",
-                    "Malformed spec_canonical_json allows bypassing Layer 1 behavioral AST inspection.",
-                    json!({ "declared": identity.get("spec_id").cloned().unwrap_or(Value::Null) }),
-                    "Fix spec_canonical_json so it decodes to an object with pure_spec_ast and spec_sem_id.",
-                );
-            }
-        }
-    }
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    verify_canonical_layer_payload(
+        outer,
+        identity.get("spec_id").cloned().unwrap_or(Value::Null),
+        &CanonicalLayerAudit {
+            canon_field: "spec_canonical_json",
+            domain: spec_domain,
+            missing_id: "SB_INT_003_MISSING_SPEC_CANONICAL_JSON",
+            missing_title: "Missing required Layer 1 spec_canonical_json payload",
+            missing_loophole: "Omitting outer spec_canonical_json silently bypasses Layer 1 spec_id integrity verification.",
+            missing_question: "Regenerate this dossier so Layer 1 spec_canonical_json is explicitly bound and verified.",
+            mismatch_id: "SB_INT_003_SPEC_ID_MISMATCH",
+            mismatch_title: "Layer 1 spec_id does not match spec_canonical_json",
+            mismatch_loophole: "Spec AST tampered relative to identity.spec_id.",
+            mismatch_question: "Verify why Layer 1 spec_id does not match spec_canonical_json before sign-off.",
+            invalid_id: "SB_INT_003_INVALID_SPEC_CANONICAL_JSON",
+            invalid_title: "Layer 1 spec_canonical_json failed schema validation",
+            invalid_loophole: "Malformed spec_canonical_json allows bypassing Layer 1 behavioral AST inspection.",
+            invalid_question: "Fix spec_canonical_json so it decodes to an object with pure_spec_ast and spec_sem_id.",
+            bound_evidence: None,
+        },
+        |recomputed| recomputed == declared_spec,
+        |o| {
+            o.get("pure_spec_ast").is_some_and(Value::is_object)
+                && o.get("spec_sem_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+        },
+        &mut integrity_verified,
+        &mut findings,
+    );
 
-    let contract_canon_raw = outer
-        .get("contract_canonical_json")
+    let declared_contract = identity
+        .get("contract_id")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty());
-    match contract_canon_raw {
-        None => {
-            push_integrity_finding(
-                &mut integrity_verified,
-                &mut findings,
-                "SB_INT_004_MISSING_CONTRACT_CANONICAL_JSON",
-                "Missing required Layer 2 contract_canonical_json payload",
-                "Omitting outer contract_canonical_json silently bypasses Layer 2 contract_id integrity verification.",
-                json!({
-                    "declared": identity.get("contract_id").cloned().unwrap_or(Value::Null),
-                    "contract_canonical_json": outer.get("contract_canonical_json").cloned().unwrap_or(Value::Null),
-                }),
-                "Regenerate this dossier so Layer 2 contract_canonical_json is explicitly bound and verified.",
-            );
-        }
-        Some(contract_raw) => {
-            let recomputed_contract = blake3_domain(DOMAIN_CONTRACT, contract_raw.as_bytes())
-                .map(|h| h.into_inner())
-                .unwrap_or_default();
-            let declared_contract = identity
-                .get("contract_id")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    verify_canonical_layer_payload(
+        outer,
+        identity.get("contract_id").cloned().unwrap_or(Value::Null),
+        &CanonicalLayerAudit {
+            canon_field: "contract_canonical_json",
+            domain: DOMAIN_CONTRACT,
+            missing_id: "SB_INT_004_MISSING_CONTRACT_CANONICAL_JSON",
+            missing_title: "Missing required Layer 2 contract_canonical_json payload",
+            missing_loophole: "Omitting outer contract_canonical_json silently bypasses Layer 2 contract_id integrity verification.",
+            missing_question: "Regenerate this dossier so Layer 2 contract_canonical_json is explicitly bound and verified.",
+            mismatch_id: "SB_INT_004_CONTRACT_ID_MISMATCH",
+            mismatch_title: "Layer 2 contract_id does not match contract_canonical_json",
+            mismatch_loophole: "Contract types/ownership/capabilities tampered relative to identity.contract_id.",
+            mismatch_question: "Verify why Layer 2 contract_id does not match contract_canonical_json.",
+            invalid_id: "SB_INT_004_INVALID_CONTRACT_CANONICAL_JSON",
+            invalid_title: "Layer 2 contract_canonical_json failed schema or spec_id binding check",
+            invalid_loophole: "Malformed or unlinked contract_canonical_json bypasses Layer 2 contract verification.",
+            invalid_question: "Fix contract_canonical_json so it binds identity.spec_id with valid types and ownership.",
+            bound_evidence: Some(("bound_spec_id", "spec_id")),
+        },
+        |recomputed| recomputed == declared_contract,
+        |o| {
+            o.get("spec_id")
                 .and_then(Value::as_str)
                 .unwrap_or("")
-                .to_ascii_lowercase();
-            if recomputed_contract != declared_contract {
-                push_integrity_finding(
-                    &mut integrity_verified,
-                    &mut findings,
-                    "SB_INT_004_CONTRACT_ID_MISMATCH",
-                    "Layer 2 contract_id does not match contract_canonical_json",
-                    "Contract types/ownership/capabilities tampered relative to identity.contract_id.",
-                    json!({
-                        "declared": identity.get("contract_id").cloned().unwrap_or(Value::Null),
-                        "recomputed": recomputed_contract,
-                    }),
-                    "Verify why Layer 2 contract_id does not match contract_canonical_json.",
-                );
-            }
-            let parsed_contract = parse_json_safe(Some(contract_raw));
-            let expected_spec = identity
-                .get("spec_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let contract_schema_ok = parsed_contract
-                .as_ref()
-                .and_then(Value::as_object)
-                .is_some_and(|o| {
-                    o.get("spec_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_ascii_lowercase()
-                        == expected_spec
-                        && o.get("types").is_some_and(Value::is_object)
-                        && o.get("ownership").is_some_and(Value::is_object)
-                });
-            if !contract_schema_ok {
-                push_integrity_finding(
-                    &mut integrity_verified,
-                    &mut findings,
-                    "SB_INT_004_INVALID_CONTRACT_CANONICAL_JSON",
-                    "Layer 2 contract_canonical_json failed schema or spec_id binding check",
-                    "Malformed or unlinked contract_canonical_json bypasses Layer 2 contract verification.",
-                    json!({
-                        "declared": identity.get("contract_id").cloned().unwrap_or(Value::Null),
-                        "bound_spec_id": parsed_contract.as_ref().and_then(|c| c.get("spec_id")).cloned().unwrap_or(Value::Null),
-                    }),
-                    "Fix contract_canonical_json so it binds identity.spec_id with valid types and ownership.",
-                );
-            }
-        }
-    }
+                .to_ascii_lowercase()
+                == declared_spec
+                && o.get("types").is_some_and(Value::is_object)
+                && o.get("ownership").is_some_and(Value::is_object)
+        },
+        &mut integrity_verified,
+        &mut findings,
+    );
 
-    let abi_canon_raw = outer
-        .get("abi_canonical_json")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty());
     let first_abi_val = identity
         .get("abi_ids")
         .and_then(Value::as_array)
         .and_then(|a| a.first());
-    match abi_canon_raw {
-        None => {
-            push_integrity_finding(
-                &mut integrity_verified,
-                &mut findings,
-                "SB_INT_005_MISSING_ABI_CANONICAL_JSON",
-                "Missing required Layer 3 abi_canonical_json payload",
-                "Omitting outer abi_canonical_json silently bypasses Layer 3 abi_id integrity verification.",
-                json!({
-                    "declared": first_abi_val.and_then(|a| a.get("abi_id")).cloned().unwrap_or(Value::Null),
-                    "abi_canonical_json": outer.get("abi_canonical_json").cloned().unwrap_or(Value::Null),
-                }),
-                "Regenerate this dossier so Layer 3 abi_canonical_json is explicitly bound and verified.",
-            );
-        }
-        Some(abi_raw) => {
-            let recomputed_abi = blake3_domain(DOMAIN_ABI, abi_raw.as_bytes())
-                .map(|h| h.into_inner())
-                .unwrap_or_default();
-            let abi_match = identity
+    verify_canonical_layer_payload(
+        outer,
+        first_abi_val
+            .and_then(|a| a.get("abi_id"))
+            .cloned()
+            .unwrap_or(Value::Null),
+        &CanonicalLayerAudit {
+            canon_field: "abi_canonical_json",
+            domain: DOMAIN_ABI,
+            missing_id: "SB_INT_005_MISSING_ABI_CANONICAL_JSON",
+            missing_title: "Missing required Layer 3 abi_canonical_json payload",
+            missing_loophole: "Omitting outer abi_canonical_json silently bypasses Layer 3 abi_id integrity verification.",
+            missing_question: "Regenerate this dossier so Layer 3 abi_canonical_json is explicitly bound and verified.",
+            mismatch_id: "SB_INT_005_ABI_ID_MISMATCH",
+            mismatch_title: "Layer 3 abi_id does not match abi_canonical_json",
+            mismatch_loophole: "ABI stack/clobber bounds tampered relative to identity.abi_ids.",
+            mismatch_question: "Verify why Layer 3 abi_id does not match abi_canonical_json.",
+            invalid_id: "SB_INT_005_INVALID_ABI_CANONICAL_JSON",
+            invalid_title: "Layer 3 abi_canonical_json failed schema or contract_id binding check",
+            invalid_loophole: "Malformed or unlinked abi_canonical_json bypasses Layer 3 ABI verification.",
+            invalid_question: "Fix abi_canonical_json so it binds identity.contract_id with valid target, calling_conv, and max_stack_bytes.",
+            bound_evidence: Some(("bound_contract_id", "contract_id")),
+        },
+        |recomputed| {
+            identity
                 .get("abi_ids")
                 .and_then(Value::as_array)
                 .is_some_and(|arr| {
@@ -775,62 +815,27 @@ pub fn audit_dossier_object(
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_ascii_lowercase()
-                            == recomputed_abi
+                            == recomputed
                     })
-                });
-            if !abi_match {
-                push_integrity_finding(
-                    &mut integrity_verified,
-                    &mut findings,
-                    "SB_INT_005_ABI_ID_MISMATCH",
-                    "Layer 3 abi_id does not match abi_canonical_json",
-                    "ABI stack/clobber bounds tampered relative to identity.abi_ids.",
-                    json!({
-                        "declared": first_abi_val.and_then(|a| a.get("abi_id")).cloned().unwrap_or(Value::Null),
-                        "recomputed": recomputed_abi,
-                    }),
-                    "Verify why Layer 3 abi_id does not match abi_canonical_json.",
-                );
-            }
-            let parsed_abi = parse_json_safe(Some(abi_raw));
-            let expected_contract = identity
-                .get("contract_id")
+                })
+        },
+        |o| {
+            o.get("contract_id")
                 .and_then(Value::as_str)
                 .unwrap_or("")
-                .to_ascii_lowercase();
-            let abi_schema_ok = parsed_abi
-                .as_ref()
-                .and_then(Value::as_object)
-                .is_some_and(|o| {
-                    o.get("contract_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_ascii_lowercase()
-                        == expected_contract
-                        && o.get("target")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| !s.is_empty())
-                        && o.get("calling_conv")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| !s.is_empty())
-                        && o.get("max_stack_bytes").and_then(Value::as_u64).is_some()
-                });
-            if !abi_schema_ok {
-                push_integrity_finding(
-                    &mut integrity_verified,
-                    &mut findings,
-                    "SB_INT_005_INVALID_ABI_CANONICAL_JSON",
-                    "Layer 3 abi_canonical_json failed schema or contract_id binding check",
-                    "Malformed or unlinked abi_canonical_json bypasses Layer 3 ABI verification.",
-                    json!({
-                        "declared": first_abi_val.and_then(|a| a.get("abi_id")).cloned().unwrap_or(Value::Null),
-                        "bound_contract_id": parsed_abi.as_ref().and_then(|a| a.get("contract_id")).cloned().unwrap_or(Value::Null),
-                    }),
-                    "Fix abi_canonical_json so it binds identity.contract_id with valid target, calling_conv, and max_stack_bytes.",
-                );
-            }
-        }
-    }
+                .to_ascii_lowercase()
+                == declared_contract
+                && o.get("target")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                && o.get("calling_conv")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                && o.get("max_stack_bytes").and_then(Value::as_u64).is_some()
+        },
+        &mut integrity_verified,
+        &mut findings,
+    );
 
     for v in oracle_vectors {
         if let Some(obj) = v.as_object() {
@@ -901,17 +906,7 @@ pub fn audit_dossier_object(
 
     let all_mutant_text = mut_results
         .iter()
-        .map(|m| {
-            format!(
-                "{} {} {}",
-                m.get("id").and_then(Value::as_str).unwrap_or(""),
-                m.get("description").and_then(Value::as_str).unwrap_or(""),
-                m.get("killed_by")
-                    .and_then(|k| k.get("test_name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-            )
-        })
+        .map(format_mutant_text)
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase();
@@ -1879,17 +1874,7 @@ pub fn red_team_dossier_object(outer: &Value, dossier_path: &str) -> Result<RedT
     let mut_text = mut_results
         .iter()
         .filter(|m| m.get("killed").and_then(Value::as_bool) == Some(true))
-        .map(|m| {
-            format!(
-                "{} {} {}",
-                m.get("id").and_then(Value::as_str).unwrap_or(""),
-                m.get("description").and_then(Value::as_str).unwrap_or(""),
-                m.get("killed_by")
-                    .and_then(|k| k.get("test_name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-            )
-        })
+        .map(format_mutant_text)
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase();

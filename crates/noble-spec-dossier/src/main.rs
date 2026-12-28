@@ -55,6 +55,37 @@ fn fail_json(code: &str, msg: impl AsRef<str>, exit: u8) -> ExitCode {
     ExitCode::from(exit)
 }
 
+struct CliFailure {
+    code: String,
+    message: String,
+    exit: u8,
+}
+
+impl CliFailure {
+    fn new(code: impl Into<String>, message: impl Into<String>, exit: u8) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            exit,
+        }
+    }
+
+    fn usage(message: impl Into<String>) -> Self {
+        Self::new("E_USAGE", message, 2)
+    }
+
+    fn io(message: impl Into<String>) -> Self {
+        Self::new("E_IO", message, 2)
+    }
+}
+
+fn finish_cmd(res: Result<ExitCode, CliFailure>) -> ExitCode {
+    match res {
+        Ok(code) => code,
+        Err(err) => fail_json(&err.code, err.message, err.exit),
+    }
+}
+
 fn print_pretty_json<T: Serialize>(value: &T) {
     println!(
         "{}",
@@ -139,27 +170,16 @@ fn parse_verify_args(args: &[String]) -> Result<VerifyCliArgs, String> {
     })
 }
 
-fn cmd_verify(args: &[String]) -> ExitCode {
-    let parsed = match parse_verify_args(args) {
-        Ok(a) => a,
-        Err(e) => return fail_json("E_USAGE", e, 2),
-    };
+fn cmd_verify(args: &[String]) -> Result<ExitCode, CliFailure> {
+    let parsed = parse_verify_args(args).map_err(CliFailure::usage)?;
 
     let approval_val: Option<Value> = if let Some(ref ap) = parsed.approval_path {
-        let raw = match fs::read_to_string(ap) {
-            Ok(s) => s,
-            Err(e) => {
-                return fail_json(
-                    "E_IO",
-                    format!("Failed to read approval `{}`: {e}", ap.display()),
-                    2,
-                );
-            }
-        };
-        match parse_canon_json(&raw) {
-            Ok(c) => Some(c.to_serde_value()),
-            Err(e) => return fail_json(e.code.as_str(), e.message, 1),
-        }
+        let raw = fs::read_to_string(ap).map_err(|e| {
+            CliFailure::io(format!("Failed to read approval `{}`: {e}", ap.display()))
+        })?;
+        let canon =
+            parse_canon_json(&raw).map_err(|e| CliFailure::new(e.code.as_str(), e.message, 1))?;
+        Some(canon.to_serde_value())
     } else {
         None
     };
@@ -178,11 +198,11 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     match result {
         Ok(verified) => {
             print_pretty_json(&json!({ "ok": true, "verified": verified }));
-            ExitCode::SUCCESS
+            Ok(ExitCode::SUCCESS)
         }
         Err(failure) => {
             print_pretty_json(&json!({ "ok": false, "failure": failure }));
-            ExitCode::from(1)
+            Ok(ExitCode::from(1))
         }
     }
 }
@@ -228,19 +248,13 @@ fn parse_verify_all_args(args: &[String]) -> Result<VerifyAllCliArgs, String> {
     })
 }
 
-fn cmd_verify_all(args: &[String]) -> ExitCode {
-    let parsed = match parse_verify_all_args(args) {
-        Ok(a) => a,
-        Err(e) => return fail_json("E_USAGE", e, 2),
-    };
+fn cmd_verify_all(args: &[String]) -> Result<ExitCode, CliFailure> {
+    let parsed = parse_verify_all_args(args).map_err(CliFailure::usage)?;
 
     let dir = parsed
         .dossiers_dir
         .unwrap_or_else(|| default_dossiers_dir(&parsed.repo_root));
-    let files = match collect_all_dossier_files(&dir) {
-        Ok(f) => f,
-        Err(e) => return fail_json("E_IO", e, 2),
-    };
+    let files = collect_all_dossier_files(&dir).map_err(CliFailure::io)?;
 
     let opts = VerifyDossierOptions {
         repo_root: &parsed.repo_root,
@@ -291,11 +305,11 @@ fn cmd_verify_all(args: &[String]) -> ExitCode {
         "results": entries,
     }));
 
-    if failed == 0 {
+    Ok(if failed == 0 {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
-    }
+    })
 }
 
 struct CanonCliArgs {
@@ -329,44 +343,33 @@ fn parse_canon_args(args: &[String]) -> Result<CanonCliArgs, String> {
     })
 }
 
-fn cmd_canon(args: &[String]) -> ExitCode {
-    let parsed = match parse_canon_args(args) {
-        Ok(a) => a,
-        Err(e) => return fail_json("E_USAGE", e, 2),
-    };
+fn cmd_canon(args: &[String]) -> Result<ExitCode, CliFailure> {
+    let parsed = parse_canon_args(args).map_err(CliFailure::usage)?;
 
     let raw = if parsed.use_stdin {
         let mut buf = String::new();
-        if let Err(e) = io::stdin().read_to_string(&mut buf) {
-            return fail_json("E_IO", e.to_string(), 2);
-        }
+        io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| CliFailure::io(e.to_string()))?;
         buf
     } else if let Some(path) = parsed.input_path {
-        match fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(e) => {
-                return fail_json(
-                    "E_IO",
-                    format!("Failed reading `{}`: {e}", path.display()),
-                    2,
-                );
-            }
-        }
+        fs::read_to_string(&path)
+            .map_err(|e| CliFailure::io(format!("Failed reading `{}`: {e}", path.display())))?
     } else {
-        return fail_json("E_USAGE", "canon requires --input <FILE> or --stdin", 2);
+        return Err(CliFailure::usage(
+            "canon requires --input <FILE> or --stdin",
+        ));
     };
 
-    let canon = match canonicalize_json_str(&raw) {
-        Ok(c) => c,
-        Err(err) => return fail_json(err.code.as_str(), err.message, 1),
-    };
+    let canon = canonicalize_json_str(&raw)
+        .map_err(|err| CliFailure::new(err.code.as_str(), err.message, 1))?;
 
     let raw_b3 = blake3_hex(canon.as_bytes());
     let domain_b3 = match parsed.domain {
-        Some(ref dom) => match blake3_domain(dom, canon.as_bytes()) {
-            Ok(h) => Some(h),
-            Err(err) => return fail_json(err.code.as_str(), err.message, 1),
-        },
+        Some(ref dom) => Some(
+            blake3_domain(dom, canon.as_bytes())
+                .map_err(|err| CliFailure::new(err.code.as_str(), err.message, 1))?,
+        ),
         None => None,
     };
 
@@ -376,7 +379,7 @@ fn cmd_canon(args: &[String]) -> ExitCode {
         "domain": parsed.domain,
         "domain_blake3": domain_b3,
     }));
-    ExitCode::SUCCESS
+    Ok(ExitCode::SUCCESS)
 }
 
 struct SpecBreakerCliArgs {
@@ -429,62 +432,49 @@ fn parse_spec_breaker_args(args: &[String]) -> Result<SpecBreakerCliArgs, String
     Ok(out)
 }
 
-fn cmd_spec_breaker(args: &[String]) -> ExitCode {
-    let parsed = match parse_spec_breaker_args(args) {
-        Ok(a) => a,
-        Err(e) => return fail_json("E_SPEC_BREAKER_USAGE", e, 2),
-    };
+fn cmd_spec_breaker(args: &[String]) -> Result<ExitCode, CliFailure> {
+    let parsed =
+        parse_spec_breaker_args(args).map_err(|e| CliFailure::new("E_SPEC_BREAKER_USAGE", e, 2))?;
+    let sb_fatal = |e: String| CliFailure::new("E_SPEC_BREAKER_FATAL", e, 2);
 
     let dir = parsed
         .dossiers_dir
         .unwrap_or_else(|| default_dossiers_dir(&default_repo_root()));
 
     if parsed.self_test {
-        return match run_spec_breaker_self_test(&dir, true) {
-            Ok(summary) => {
-                print_pretty_json(&summary);
-                if summary.passed {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::from(1)
-                }
-            }
-            Err(e) => fail_json("E_SPEC_BREAKER_FATAL", e, 2),
-        };
+        let summary = run_spec_breaker_self_test(&dir, true).map_err(sb_fatal)?;
+        print_pretty_json(&summary);
+        return Ok(if summary.passed {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        });
     }
 
     if parsed.red_team {
-        let Some(path) = parsed.dossier else {
-            return fail_json(
+        let path = parsed.dossier.ok_or_else(|| {
+            CliFailure::new(
                 "E_SPEC_BREAKER_USAGE",
                 "usage: noble-spec-dossier spec-breaker --dossier <FILE.json> --red-team [--fail-on-exploit] [--json]",
                 2,
-            );
-        };
-        return match red_team_dossier_file(&path) {
-            Ok(report) => {
-                print_pretty_json(&report);
-                if parsed.fail_on_exploit && report.surviving_exploits_count > 0 {
-                    ExitCode::from(1)
-                } else {
-                    ExitCode::SUCCESS
-                }
-            }
-            Err(e) => fail_json("E_SPEC_BREAKER_FATAL", e, 2),
-        };
+            )
+        })?;
+        let report = red_team_dossier_file(&path).map_err(sb_fatal)?;
+        print_pretty_json(&report);
+        return Ok(
+            if parsed.fail_on_exploit && report.surviving_exploits_count > 0 {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            },
+        );
     }
 
     if parsed.all {
-        let files = match list_committed_dossiers(&dir) {
-            Ok(f) => f,
-            Err(e) => return fail_json("E_SPEC_BREAKER_FATAL", e, 2),
-        };
+        let files = list_committed_dossiers(&dir).map_err(sb_fatal)?;
         let mut reports = Vec::with_capacity(files.len());
         for f in &files {
-            match audit_dossier_file(f) {
-                Ok(r) => reports.push(r),
-                Err(e) => return fail_json("E_SPEC_BREAKER_FATAL", e, 2),
-            }
+            reports.push(audit_dossier_file(f).map_err(sb_fatal)?);
         }
         let all_integrity = reports.iter().all(|r| r.integrity_verified);
         let total_blocking: usize = reports.iter().map(|r| r.blocking_findings_count).sum();
@@ -496,35 +486,33 @@ fn cmd_spec_breaker(args: &[String]) -> ExitCode {
             "total_blocking_findings": total_blocking,
             "reports": reports,
         }));
-        return if all_integrity && total_blocking == 0 {
+        return Ok(if all_integrity && total_blocking == 0 {
             ExitCode::SUCCESS
         } else {
             ExitCode::from(1)
-        };
+        });
     }
 
-    let Some(path) = parsed.dossier else {
-        return fail_json(
+    let path = parsed.dossier.ok_or_else(|| {
+        CliFailure::new(
             "E_SPEC_BREAKER_USAGE",
             "usage: noble-spec-dossier spec-breaker (--dossier <FILE.json> [--red-team] | --all | --self-test) [--json] [--max-score <0..100>]",
             2,
-        );
-    };
+        )
+    })?;
 
-    match audit_dossier_file(&path) {
-        Ok(report) => {
-            print_pretty_json(&report);
-            let over_budget = parsed
-                .max_score
-                .is_some_and(|m| report.vulnerability_score > m);
-            if !report.integrity_verified || report.blocking_findings_count > 0 || over_budget {
-                ExitCode::from(1)
-            } else {
-                ExitCode::SUCCESS
-            }
-        }
-        Err(e) => fail_json("E_SPEC_BREAKER_FATAL", e, 2),
-    }
+    let report = audit_dossier_file(&path).map_err(sb_fatal)?;
+    print_pretty_json(&report);
+    let over_budget = parsed
+        .max_score
+        .is_some_and(|m| report.vulnerability_score > m);
+    Ok(
+        if !report.integrity_verified || report.blocking_findings_count > 0 || over_budget {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        },
+    )
 }
 
 fn parse_render_md_args(args: &[String]) -> Result<PathBuf, String> {
@@ -541,22 +529,13 @@ fn parse_render_md_args(args: &[String]) -> Result<PathBuf, String> {
     dossier.ok_or_else(|| "render-md requires --dossier <FILE>".to_string())
 }
 
-fn cmd_render_md(args: &[String]) -> ExitCode {
-    let path = match parse_render_md_args(args) {
-        Ok(p) => p,
-        Err(e) => return fail_json("E_USAGE", e, 2),
-    };
-
-    let raw = match fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(e) => return fail_json("E_IO", e.to_string(), 2),
-    };
-    let parsed: Value = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(e) => return fail_json("E_JSON", e.to_string(), 1),
-    };
+fn cmd_render_md(args: &[String]) -> Result<ExitCode, CliFailure> {
+    let path = parse_render_md_args(args).map_err(CliFailure::usage)?;
+    let raw = fs::read_to_string(&path).map_err(|e| CliFailure::io(e.to_string()))?;
+    let parsed: Value =
+        serde_json::from_str(&raw).map_err(|e| CliFailure::new("E_JSON", e.to_string(), 1))?;
     println!("{}", render_spec_dossier_markdown(&parsed));
-    ExitCode::SUCCESS
+    Ok(ExitCode::SUCCESS)
 }
 
 fn parse_standards_args(
@@ -581,11 +560,8 @@ fn parse_standards_args(
     Ok((repo_root, standards_dir))
 }
 
-fn cmd_verify_standards(args: &[String]) -> ExitCode {
-    let (repo_root, standards_dir) = match parse_standards_args(args, true) {
-        Ok(parsed) => parsed,
-        Err(e) => return fail_json("E_USAGE", e, 2),
-    };
+fn cmd_verify_standards(args: &[String]) -> Result<ExitCode, CliFailure> {
+    let (repo_root, standards_dir) = parse_standards_args(args, true).map_err(CliFailure::usage)?;
 
     let bindings = match verify_all_standards_in_library(&repo_root) {
         Ok(b) => b,
@@ -595,7 +571,7 @@ fn cmd_verify_standards(args: &[String]) -> ExitCode {
                 "error_code": err.code,
                 "error": err.message,
             }));
-            return ExitCode::from(1);
+            return Ok(ExitCode::from(1));
         }
     };
 
@@ -650,27 +626,20 @@ fn cmd_verify_standards(args: &[String]) -> ExitCode {
         "results": results,
     }));
 
-    if failed == 0 {
+    Ok(if failed == 0 {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
-    }
+    })
 }
 
-fn cmd_generate_standards(args: &[String]) -> ExitCode {
-    let (repo_root, standards_dir) = match parse_standards_args(args, false) {
-        Ok(parsed) => parsed,
-        Err(e) => return fail_json("E_USAGE", e, 2),
-    };
+fn cmd_generate_standards(args: &[String]) -> Result<ExitCode, CliFailure> {
+    let (repo_root, standards_dir) =
+        parse_standards_args(args, false).map_err(CliFailure::usage)?;
 
     let dir = standards_dir.unwrap_or_else(|| default_standards_dir(&repo_root));
-    if let Err(e) = fs::create_dir_all(&dir) {
-        return fail_json(
-            "E_IO",
-            format!("Failed creating `{}`: {e}", dir.display()),
-            2,
-        );
-    }
+    fs::create_dir_all(&dir)
+        .map_err(|e| CliFailure::io(format!("Failed creating `{}`: {e}", dir.display())))?;
 
     let opts = VerifyDossierOptions {
         repo_root: &repo_root,
@@ -687,21 +656,15 @@ fn cmd_generate_standards(args: &[String]) -> ExitCode {
                     "{}",
                     json!({ "error_code": "E_DOSSIER_STANDARD_SPEC_UNPROVED", "standard_id": std_id.as_str(), "error": e })
                 );
-                return ExitCode::from(1);
+                return Ok(ExitCode::from(1));
             }
         };
         let path = dir.join(std_id.default_dossier_filename());
-        let pretty = match serde_json::to_string_pretty(&artifact) {
-            Ok(s) => format!("{s}\n"),
-            Err(e) => return fail_json("E_JSON", e.to_string(), 1),
-        };
-        if let Err(e) = fs::write(&path, pretty) {
-            return fail_json(
-                "E_IO",
-                format!("Failed writing `{}`: {e}", path.display()),
-                2,
-            );
-        }
+        let pretty = serde_json::to_string_pretty(&artifact)
+            .map(|s| format!("{s}\n"))
+            .map_err(|e| CliFailure::new("E_JSON", e.to_string(), 1))?;
+        fs::write(&path, pretty)
+            .map_err(|e| CliFailure::io(format!("Failed writing `{}`: {e}", path.display())))?;
         match verify_release_dossier_file(&path, &opts) {
             Ok(v) => generated.push(json!({
                 "standard_id": std_id.as_str(),
@@ -715,7 +678,7 @@ fn cmd_generate_standards(args: &[String]) -> ExitCode {
                     "{}",
                     json!({ "error_code": f.code, "standard_id": std_id.as_str(), "error": f.diagnostic.message })
                 );
-                return ExitCode::from(1);
+                return Ok(ExitCode::from(1));
             }
         }
     }
@@ -725,7 +688,7 @@ fn cmd_generate_standards(args: &[String]) -> ExitCode {
         "generated_count": generated.len(),
         "standards": generated,
     }));
-    ExitCode::SUCCESS
+    Ok(ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {
@@ -735,13 +698,13 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     match sub {
-        "verify" => cmd_verify(&args[1..]),
-        "verify-all" => cmd_verify_all(&args[1..]),
-        "verify-standards" => cmd_verify_standards(&args[1..]),
-        "generate-standards" => cmd_generate_standards(&args[1..]),
-        "canon" => cmd_canon(&args[1..]),
-        "spec-breaker" => cmd_spec_breaker(&args[1..]),
-        "render-md" => cmd_render_md(&args[1..]),
+        "verify" => finish_cmd(cmd_verify(&args[1..])),
+        "verify-all" => finish_cmd(cmd_verify_all(&args[1..])),
+        "verify-standards" => finish_cmd(cmd_verify_standards(&args[1..])),
+        "generate-standards" => finish_cmd(cmd_generate_standards(&args[1..])),
+        "canon" => finish_cmd(cmd_canon(&args[1..])),
+        "spec-breaker" => finish_cmd(cmd_spec_breaker(&args[1..])),
+        "render-md" => finish_cmd(cmd_render_md(&args[1..])),
         "--help" | "-h" | "help" => {
             print_usage();
             ExitCode::SUCCESS

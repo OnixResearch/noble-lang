@@ -579,6 +579,50 @@ pub struct TcbRuleLedgerFailSummary {
     pub errors: Vec<String>,
 }
 
+fn verify_rule_entries(
+    rule: &Value,
+    rule_id: &str,
+    field: &str,
+    item_key: &str,
+    missing_item_label: &str,
+    reader: &mut RepoReader,
+    exists: impl Fn(&str, &str, &str) -> bool,
+    verified_count: &mut usize,
+    errors: &mut Vec<String>,
+) {
+    let Some(arr) = rule
+        .get(field)
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    else {
+        errors.push(format!(
+            "{LEDGER_REL}: rule {rule_id} must declare non-empty {field}"
+        ));
+        return;
+    };
+    for entry in arr {
+        let Some(path_str) = entry.get("path").and_then(Value::as_str) else {
+            errors.push(format!(
+                "{LEDGER_REL}: rule {rule_id} {field} missing file \"undefined\""
+            ));
+            continue;
+        };
+        let Some(text) = reader.read_repo_file(path_str) else {
+            errors.push(format!(
+                "{LEDGER_REL}: rule {rule_id} {field} missing file \"{path_str}\""
+            ));
+            continue;
+        };
+        match entry.get(item_key).and_then(Value::as_str) {
+            Some(name) if exists(path_str, &text, name) => *verified_count += 1,
+            other => errors.push(format!(
+                "{LEDGER_REL}: rule {rule_id} {missing_item_label} \"{}\" not found in \"{path_str}\"",
+                other.unwrap_or("undefined")
+            )),
+        }
+    }
+}
+
 /// Evaluate `docs/tcb-rule-ledger.json` and `docs/tcb.lock` under `repo_root`.
 pub fn verify_tcb_rule_ledger(
     repo_root: &Path,
@@ -683,70 +727,33 @@ pub fn verify_tcb_rule_ledger(
                         )),
                     }
 
-                    match rule.get("enforced_in").and_then(Value::as_array) {
-                        Some(arr) if !arr.is_empty() => {
-                            for entry in arr {
-                                let entry_path = entry.get("path").and_then(Value::as_str);
-                                let Some(path_str) = entry_path else {
-                                    errors.push(format!(
-                                        "{LEDGER_REL}: rule {rule_id} enforced_in missing file \"undefined\""
-                                    ));
-                                    continue;
-                                };
-                                let Some(text) = reader.read_repo_file(path_str) else {
-                                    errors.push(format!(
-                                        "{LEDGER_REL}: rule {rule_id} enforced_in missing file \"{path_str}\""
-                                    ));
-                                    continue;
-                                };
-                                match entry.get("symbol").and_then(Value::as_str) {
-                                    Some(sym) if symbol_exists_in_file(path_str, &text, sym) => {
-                                        symbols_verified += 1;
-                                    }
-                                    other => errors.push(format!(
-                                        "{LEDGER_REL}: rule {rule_id} symbol \"{}\" not found in \"{path_str}\"",
-                                        other.unwrap_or("undefined")
-                                    )),
-                                }
-                            }
-                        }
-                        _ => errors.push(format!(
-                            "{LEDGER_REL}: rule {rule_id} must declare non-empty enforced_in"
-                        )),
-                    }
+                    verify_rule_entries(
+                        rule,
+                        rule_id,
+                        "enforced_in",
+                        "symbol",
+                        "symbol",
+                        &mut reader,
+                        symbol_exists_in_file,
+                        &mut symbols_verified,
+                        &mut errors,
+                    );
 
-                    for field in ["positive_tests", "negative_exploit_tests"] {
-                        match rule.get(field).and_then(Value::as_array) {
-                            Some(arr) if !arr.is_empty() => {
-                                for entry in arr {
-                                    let entry_path = entry.get("path").and_then(Value::as_str);
-                                    let Some(path_str) = entry_path else {
-                                        errors.push(format!(
-                                            "{LEDGER_REL}: rule {rule_id} {field} missing file \"undefined\""
-                                        ));
-                                        continue;
-                                    };
-                                    let Some(text) = reader.read_repo_file(path_str) else {
-                                        errors.push(format!(
-                                            "{LEDGER_REL}: rule {rule_id} {field} missing file \"{path_str}\""
-                                        ));
-                                        continue;
-                                    };
-                                    match entry.get("test_name").and_then(Value::as_str) {
-                                        Some(tn) if test_exists_in_file(path_str, &text, tn) => {
-                                            tests_verified += 1;
-                                        }
-                                        other => errors.push(format!(
-                                            "{LEDGER_REL}: rule {rule_id} {field} test_name \"{}\" not found in \"{path_str}\"",
-                                            other.unwrap_or("undefined")
-                                        )),
-                                    }
-                                }
-                            }
-                            _ => errors.push(format!(
-                                "{LEDGER_REL}: rule {rule_id} must declare non-empty {field}"
-                            )),
-                        }
+                    for (field, missing_label) in [
+                        ("positive_tests", "positive_tests test_name"),
+                        ("negative_exploit_tests", "negative_exploit_tests test_name"),
+                    ] {
+                        verify_rule_entries(
+                            rule,
+                            rule_id,
+                            field,
+                            "test_name",
+                            missing_label,
+                            &mut reader,
+                            test_exists_in_file,
+                            &mut tests_verified,
+                            &mut errors,
+                        );
                     }
 
                     rules_verified += 1;

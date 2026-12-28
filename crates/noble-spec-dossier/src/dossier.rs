@@ -2464,6 +2464,70 @@ pub fn build_canonical_standard_dossier_artifact(
 // Markdown Renderer (`render_spec_dossier_markdown`)
 // ---------------------------------------------------------------------------
 
+fn md_field_str<'a>(
+    val: &'a Value,
+    key: &str,
+    fallback_key: Option<&str>,
+    default: &'a str,
+) -> &'a str {
+    val.get(key)
+        .or_else(|| fallback_key.and_then(|fk| val.get(fk)))
+        .and_then(Value::as_str)
+        .unwrap_or(default)
+}
+
+fn md_field_display(val: &Value, key: &str, fallback_key: Option<&str>) -> String {
+    val.get(key)
+        .or_else(|| fallback_key.and_then(|fk| val.get(fk)))
+        .map(Value::to_string)
+        .unwrap_or_default()
+}
+
+fn md_short_hash(s: &str) -> String {
+    s.chars().take(16).collect()
+}
+
+fn push_md_object_line(
+    lines: &mut Vec<String>,
+    dossier: &Value,
+    key: &str,
+    format_line: impl FnOnce(&Value) -> String,
+) {
+    if let Some(obj) = dossier.get(key).filter(|v| v.is_object()) {
+        lines.push(format_line(obj));
+    }
+}
+
+fn push_md_table_rows(
+    lines: &mut Vec<String>,
+    header_row: &str,
+    separator_row: &str,
+    rows: Option<&[Value]>,
+    format_row: impl Fn(&Value) -> String,
+) {
+    lines.push(header_row.to_string());
+    lines.push(separator_row.to_string());
+    if let Some(items) = rows {
+        for item in items {
+            lines.push(format_row(item));
+        }
+    }
+    lines.push(String::new());
+}
+
+fn push_md_table_section(
+    lines: &mut Vec<String>,
+    heading: &str,
+    header_row: &str,
+    separator_row: &str,
+    rows: Option<&[Value]>,
+    format_row: impl Fn(&Value) -> String,
+) {
+    lines.push(heading.to_string());
+    lines.push(String::new());
+    push_md_table_rows(lines, header_row, separator_row, rows, format_row);
+}
+
 pub fn render_spec_dossier_markdown(dossier_or_artifact: &Value) -> String {
     let dossier = dossier_or_artifact
         .get("dossier")
@@ -2531,48 +2595,35 @@ pub fn render_spec_dossier_markdown(dossier_or_artifact: &Value) -> String {
             "legacy_v1_config_only"
         }
     ));
-    if let Some(binding) = dossier
-        .get("behavioral_spec_binding")
-        .and_then(Value::as_object)
-    {
-        let lm = binding
-            .get("lean_module")
-            .and_then(Value::as_str)
-            .unwrap_or("inline");
+    push_md_object_line(&mut lines, dossier, "behavioral_spec_binding", |binding| {
+        let lm = md_field_str(binding, "lean_module", None, "inline");
         let def_count = binding
             .get("lean_defs")
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
-        let b3 = binding
-            .get("canonical_behavioral_spec_blake3")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let b3_short: String = b3.chars().take(16).collect();
-        lines.push(format!(
+        let b3_short = md_short_hash(md_field_str(
+            binding,
+            "canonical_behavioral_spec_blake3",
+            None,
+            "",
+        ));
+        format!(
             "- **Behavioral Spec Binding:** `{lm}` ({def_count} defs, `canonical_behavioral_spec_blake3={b3_short}…`)"
+        )
+    });
+    push_md_object_line(&mut lines, dossier, "standard_spec_binding", |std_b| {
+        let std_id = md_field_str(std_b, "standard_id", None, "unknown");
+        let thm = md_field_str(std_b, "standard_spec_theorem", None, "");
+        let thm_short = md_short_hash(md_field_str(
+            std_b,
+            "standard_spec_theorem_blake3",
+            None,
+            "",
         ));
-    }
-    if let Some(std_b) = dossier
-        .get("standard_spec_binding")
-        .and_then(Value::as_object)
-    {
-        let std_id = std_b
-            .get("standard_id")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        let thm = std_b
-            .get("standard_spec_theorem")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let thm_b3 = std_b
-            .get("standard_spec_theorem_blake3")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let thm_short: String = thm_b3.chars().take(16).collect();
-        lines.push(format!(
+        format!(
             "- **Standard Spec Binding:** `{std_id}` → `{thm}` (`standard_spec_theorem_blake3={thm_short}…`)"
-        ));
-    }
+        )
+    });
     let approval_detail = human_approval
         .approved_by
         .as_deref()
@@ -2597,63 +2648,41 @@ pub fn render_spec_dossier_markdown(dossier_or_artifact: &Value) -> String {
     lines.push(format!("> {req_text}"));
     lines.push(String::new());
 
-    lines.push("## 2. Ordered Decision Table".to_string());
-    lines.push(String::new());
-    lines.push("| Precedence | Outcome | Tag | Condition | State Mutation |".to_string());
-    lines.push("|---:|---|---:|---|---|".to_string());
-    if let Some(rows) = dossier.get("decision_table").and_then(Value::as_array) {
-        for row in rows {
-            let prec = row
-                .get("precedence")
-                .map(Value::to_string)
-                .unwrap_or_default();
-            let outcome = row
-                .get("outcome")
-                .or_else(|| row.get("case"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let tag = row
-                .get("tag")
-                .or_else(|| row.get("rc"))
-                .map(Value::to_string)
-                .unwrap_or_default();
-            let cond = row
-                .get("condition")
-                .or_else(|| row.get("guard"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let mut_str = row
-                .get("state_mutation")
-                .or_else(|| row.get("mutation"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            lines.push(format!(
-                "| {prec} | `{outcome}` | `{tag}` | {cond} | {mut_str} |"
-            ));
-        }
-    }
-    lines.push(String::new());
+    push_md_table_section(
+        &mut lines,
+        "## 2. Ordered Decision Table",
+        "| Precedence | Outcome | Tag | Condition | State Mutation |",
+        "|---:|---|---:|---|---|",
+        dossier
+            .get("decision_table")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice),
+        |row| {
+            let prec = md_field_display(row, "precedence", None);
+            let outcome = md_field_str(row, "outcome", Some("case"), "");
+            let tag = md_field_display(row, "tag", Some("rc"));
+            let cond = md_field_str(row, "condition", Some("guard"), "");
+            let mut_str = md_field_str(row, "state_mutation", Some("mutation"), "");
+            format!("| {prec} | `{outcome}` | `{tag}` | {cond} | {mut_str} |")
+        },
+    );
 
-    lines.push("## 3. Satisfiability Witnesses (Non-Vacuity)".to_string());
-    lines.push(String::new());
-    lines.push("| Outcome | Witness Name | Summary |".to_string());
-    lines.push("|---|---|---|".to_string());
-    if let Some(witnesses) = dossier
-        .get("satisfiability_witnesses")
-        .and_then(Value::as_array)
-    {
-        for w in witnesses {
-            let outcome = w
-                .get("outcome")
-                .or_else(|| w.get("case"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let name = w.get("name").and_then(Value::as_str).unwrap_or("");
-            let summary = w.get("summary").and_then(Value::as_str).unwrap_or("");
-            lines.push(format!("| `{outcome}` | `{name}` | {summary} |"));
-        }
-    }
-    lines.push(String::new());
+    push_md_table_section(
+        &mut lines,
+        "## 3. Satisfiability Witnesses (Non-Vacuity)",
+        "| Outcome | Witness Name | Summary |",
+        "|---|---|---|",
+        dossier
+            .get("satisfiability_witnesses")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice),
+        |w| {
+            let outcome = md_field_str(w, "outcome", Some("case"), "");
+            let name = md_field_str(w, "name", None, "");
+            let summary = md_field_str(w, "summary", None, "");
+            format!("| `{outcome}` | `{name}` | {summary} |")
+        },
+    );
 
     lines.push("## 4. Dual-Spec Differential Agreement".to_string());
     lines.push(String::new());
@@ -2702,60 +2731,49 @@ pub fn render_spec_dossier_markdown(dossier_or_artifact: &Value) -> String {
         "- **Mutation Evidence Scope:** `{MUTATION_EVIDENCE_SCOPE}` (`independent_human_review_required: true`)"
     ));
     lines.push(String::new());
-    lines.push("| Mutant | Description | Status | Killed By (Test / Clause) |".to_string());
-    lines.push("|---|---|---|---|".to_string());
-    if let Some(results) = mut_summary
-        .and_then(|m| m.get("results"))
-        .and_then(Value::as_array)
-    {
-        for m in results {
-            let id = m.get("id").and_then(Value::as_str).unwrap_or("");
-            let desc = m.get("description").and_then(Value::as_str).unwrap_or("");
+    push_md_table_rows(
+        &mut lines,
+        "| Mutant | Description | Status | Killed By (Test / Clause) |",
+        "|---|---|---|---|",
+        mut_summary
+            .and_then(|m| m.get("results"))
+            .and_then(Value::as_array)
+            .map(Vec::as_slice),
+        |m| {
+            let id = md_field_str(m, "id", None, "");
+            let desc = md_field_str(m, "description", None, "");
             let killed = m.get("killed").and_then(Value::as_bool) == Some(true);
-            let kb = if let Some(k) = m.get("killed_by").and_then(Value::as_object) {
-                let tn = k.get("test_name").and_then(Value::as_str).unwrap_or("");
-                let vc = k
-                    .get("violated_clause")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+            let kb = if let Some(k) = m.get("killed_by").filter(|v| v.is_object()) {
+                let tn = md_field_str(k, "test_name", None, "");
+                let vc = md_field_str(k, "violated_clause", None, "");
                 format!("`{tn}` (`{vc}`)")
             } else {
                 "SURVIVED".to_string()
             };
-            lines.push(format!(
+            format!(
                 "| `{id}` | {desc} | {} | {kb} |",
                 if killed { "KILLED" } else { "SURVIVED" }
-            ));
-        }
-    }
-    lines.push(String::new());
+            )
+        },
+    );
 
-    lines.push("## 6. External Oracle Test Vectors".to_string());
-    lines.push(String::new());
-    lines.push("| Vector | Expected Outcome | Return Value | Vector BLAKE3 |".to_string());
-    lines.push("|---|---|---:|---|".to_string());
-    if let Some(vecs) = dossier.get("oracle_vectors").and_then(Value::as_array) {
-        for v in vecs {
-            let name = v.get("name").and_then(Value::as_str).unwrap_or("");
-            let eo = v
-                .get("expected_outcome")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let ev = v
-                .get("expected_value")
-                .map(Value::to_string)
-                .unwrap_or_default();
-            let vb3: String = v
-                .get("vector_blake3")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .chars()
-                .take(16)
-                .collect();
-            lines.push(format!("| `{name}` | `{eo}` | `{ev}` | `{vb3}…` |"));
-        }
-    }
-    lines.push(String::new());
+    push_md_table_section(
+        &mut lines,
+        "## 6. External Oracle Test Vectors",
+        "| Vector | Expected Outcome | Return Value | Vector BLAKE3 |",
+        "|---|---|---:|---|",
+        dossier
+            .get("oracle_vectors")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice),
+        |v| {
+            let name = md_field_str(v, "name", None, "");
+            let eo = md_field_str(v, "expected_outcome", None, "");
+            let ev = md_field_display(v, "expected_value", None);
+            let vb3 = md_short_hash(md_field_str(v, "vector_blake3", None, ""));
+            format!("| `{name}` | `{eo}` | `{ev}` | `{vb3}…` |")
+        },
+    );
 
     lines.push("## 7. Capability Manifest, POD Store Invariant & OOM Success Region".to_string());
     lines.push(String::new());

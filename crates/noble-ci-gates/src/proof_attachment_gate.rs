@@ -2163,6 +2163,27 @@ fn validate_verus_entry_path(
     true
 }
 
+fn read_attached_file(
+    repo_root: &Path,
+    rel: &str,
+    field_name: Option<&str>,
+    entry_label: &str,
+    findings: &mut Vec<ProofAttachmentFinding>,
+) -> Option<String> {
+    let abs = repo_root.join(rel);
+    match fs::read_to_string(&abs) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            let msg = match field_name {
+                Some(field) => format!("{entry_label}: failed reading {field} `{rel}`: {e}"),
+                None => format!("{entry_label}: failed reading `{rel}`: {e}"),
+            };
+            push_finding(findings, "E_PROOF_UNATTACHED", rel, msg);
+            None
+        }
+    }
+}
+
 fn ensure_verus_file_cached(
     repo_root: &Path,
     rel: &str,
@@ -2174,18 +2195,9 @@ fn ensure_verus_file_cached(
     if verus_fn_cache.contains_key(rel) {
         return true;
     }
-    let abs = repo_root.join(rel);
-    let src = match fs::read_to_string(&abs) {
-        Ok(s) => s,
-        Err(e) => {
-            push_finding(
-                findings,
-                "E_PROOF_UNATTACHED",
-                rel,
-                format!("{entry_label}: failed reading {field_name} `{rel}`: {e}"),
-            );
-            return false;
-        }
+    let Some(src) = read_attached_file(repo_root, rel, Some(field_name), entry_label, findings)
+    else {
+        return false;
     };
     match extract_verus_file_fns(rel, &src) {
         Ok(fns) => {
@@ -2525,39 +2537,43 @@ fn verify_verus_attachment_for_entry(
                 continue;
             }
             any_call_found = true;
-            if site.in_debug_assert {
-                findings.push(ProofAttachmentFinding {
-                    code: "E_PROOF_ATTACHMENT_DEBUG_ASSERT".to_string(),
-                    path: caller_rel.clone(),
-                    detail: format!(
-                        "{entry_label}: Verus function `{}` in `{caller_rel}` is called inside `debug_assert*!` (compiled out in release builds)",
-                        site.fn_name
-                    ),
-                });
-            }
-            if site.all_args_constant {
-                findings.push(ProofAttachmentFinding {
-                    code: "E_PROOF_ATTACHMENT_CONSTANT_ARGS".to_string(),
-                    path: caller_rel.clone(),
-                    detail: format!(
-                        "{entry_label}: Verus function `{}` in `{caller_rel}` is called with compile-time constant-only arguments (requires at least one genuine runtime argument)",
-                        site.fn_name
-                    ),
-                });
-            }
             let effective_result_ignored =
                 site.result_ignored && !unit_return_prod_names.contains(&site.fn_name);
-            if effective_result_ignored {
-                findings.push(ProofAttachmentFinding {
-                    code: "E_PROOF_ATTACHMENT_IGNORED_RESULT".to_string(),
-                    path: caller_rel.clone(),
-                    detail: format!(
-                        "{entry_label}: return value of Verus function `{}` in `{caller_rel}` is discarded instead of enforced in control flow",
-                        site.fn_name
-                    ),
-                });
+            let mut has_violation = false;
+            for (triggered, code, prefix, suffix) in [
+                (
+                    site.in_debug_assert,
+                    "E_PROOF_ATTACHMENT_DEBUG_ASSERT",
+                    "Verus function",
+                    "is called inside `debug_assert*!` (compiled out in release builds)",
+                ),
+                (
+                    site.all_args_constant,
+                    "E_PROOF_ATTACHMENT_CONSTANT_ARGS",
+                    "Verus function",
+                    "is called with compile-time constant-only arguments (requires at least one genuine runtime argument)",
+                ),
+                (
+                    effective_result_ignored,
+                    "E_PROOF_ATTACHMENT_IGNORED_RESULT",
+                    "return value of Verus function",
+                    "is discarded instead of enforced in control flow",
+                ),
+            ] {
+                if triggered {
+                    has_violation = true;
+                    push_finding(
+                        findings,
+                        code,
+                        caller_rel,
+                        format!(
+                            "{entry_label}: {prefix} `{}` in `{caller_rel}` {suffix}",
+                            site.fn_name
+                        ),
+                    );
+                }
             }
-            if !site.in_debug_assert && !site.all_args_constant && !effective_result_ignored {
+            if !has_violation {
                 valid_call_count += 1;
             }
         }
@@ -2839,18 +2855,10 @@ pub fn check_proof_attachment_with_ledger(
                     );
                     continue;
                 }
-                let abs = repo_root.join(lf);
-                let lean_src = match fs::read_to_string(&abs) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        push_finding(
-                            &mut findings,
-                            "E_PROOF_UNATTACHED",
-                            lf,
-                            format!("{entry_label}: failed reading `{lf}`: {e}"),
-                        );
-                        continue;
-                    }
+                let Some(lean_src) =
+                    read_attached_file(repo_root, lf, None, &entry_label, &mut findings)
+                else {
+                    continue;
                 };
                 let cleaned = crate::source_strip::strip_comments(
                     &lean_src,
@@ -2946,18 +2954,10 @@ pub fn check_proof_attachment_with_ledger(
                     );
                     continue;
                 }
-                let abs = repo_root.join(io_file);
-                let io_src = match fs::read_to_string(&abs) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        push_finding(
-                            &mut findings,
-                            "E_PROOF_UNATTACHED",
-                            io_file,
-                            format!("{entry_label}: failed reading `{io_file}`: {e}"),
-                        );
-                        continue;
-                    }
+                let Some(io_src) =
+                    read_attached_file(repo_root, io_file, None, &entry_label, &mut findings)
+                else {
+                    continue;
                 };
                 match find_integration_test_body_idents(io_file, &io_src, io_test) {
                     Ok(None) => {

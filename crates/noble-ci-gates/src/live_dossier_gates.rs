@@ -2302,44 +2302,30 @@ fn composed_auth_nvme_spec_a(inp: &Value) -> Value {
         json!({ "kind": "none" })
     };
 
-    if event != 3 {
-        return json!({
-            "outcome": "bad_event",
-            "rc": -2,
-            "cap_check_ok": false,
-            "queue_child_invoked": false,
+    let reject = |outcome: &str, rc: i64, reached_queue: bool| {
+        json!({
+            "outcome": outcome,
+            "rc": rc,
+            "cap_check_ok": reached_queue,
+            "queue_child_invoked": reached_queue,
             "queue_accepted": false,
             "device_notified": "none",
-            "bridge_pre_root_write_footprint": bridge_pre_write,
+            "bridge_pre_root_write_footprint": &bridge_pre_write,
             "root_nvme_write_footprint": { "kind": "none" },
-            "state": unchanged_state,
-        });
-    }
-    if !booted {
-        return json!({
-            "outcome": "unbooted",
-            "rc": -30,
-            "cap_check_ok": false,
-            "queue_child_invoked": false,
-            "queue_accepted": false,
-            "device_notified": "none",
-            "bridge_pre_root_write_footprint": bridge_pre_write,
-            "root_nvme_write_footprint": { "kind": "none" },
-            "state": unchanged_state,
-        });
-    }
-    if sub_op != 1 && sub_op != 2 {
-        return json!({
-            "outcome": "invalid_sub_op",
-            "rc": -2,
-            "cap_check_ok": false,
-            "queue_child_invoked": false,
-            "queue_accepted": false,
-            "device_notified": "none",
-            "bridge_pre_root_write_footprint": bridge_pre_write,
-            "root_nvme_write_footprint": { "kind": "none" },
-            "state": unchanged_state,
-        });
+            "state": &unchanged_state,
+        })
+    };
+
+    if let Some((outcome, rc)) = if event != 3 {
+        Some(("bad_event", -2))
+    } else if !booted {
+        Some(("unbooted", -30))
+    } else if sub_op != 1 && sub_op != 2 {
+        Some(("invalid_sub_op", -2))
+    } else {
+        None
+    } {
+        return reject(outcome, rc, false);
     }
 
     let req_right: u64 = if sub_op == 1 && (opcode == 0 || opcode == 1) {
@@ -2350,17 +2336,7 @@ fn composed_auth_nvme_spec_a(inp: &Value) -> Value {
 
     let cap_alive = cap_slot_valid && cap_live && !cap_revoked && req_epoch == cap_epoch;
     if !cap_alive || cap_scheme != 5 {
-        return json!({
-            "outcome": "stale_or_revoked_cap",
-            "rc": -30,
-            "cap_check_ok": false,
-            "queue_child_invoked": false,
-            "queue_accepted": false,
-            "device_notified": "none",
-            "bridge_pre_root_write_footprint": bridge_pre_write,
-            "root_nvme_write_footprint": { "kind": "none" },
-            "state": unchanged_state,
-        });
+        return reject("stale_or_revoked_cap", -30, false);
     }
     if (cap_rights & req_right) != req_right {
         let outcome = if sub_op == 1 && opcode == 0 {
@@ -2368,17 +2344,7 @@ fn composed_auth_nvme_spec_a(inp: &Value) -> Value {
         } else {
             "insufficient_rights"
         };
-        return json!({
-            "outcome": outcome,
-            "rc": -30,
-            "cap_check_ok": false,
-            "queue_child_invoked": false,
-            "queue_accepted": false,
-            "device_notified": "none",
-            "bridge_pre_root_write_footprint": bridge_pre_write,
-            "root_nvme_write_footprint": { "kind": "none" },
-            "state": unchanged_state,
-        });
+        return reject(outcome, -30, false);
     }
 
     if sub_op == 1 {
@@ -2388,30 +2354,10 @@ fn composed_auth_nvme_spec_a(inp: &Value) -> Value {
         let nlb_ok = (1..=8).contains(&nlb);
         let lba_ok = slba <= max_lba && nlb <= max_lba - slba;
         if !(opcode_ok && nsid_ok && prp1_aligned && nlb_ok && lba_ok) {
-            return json!({
-                "outcome": "submit_bad_cmd",
-                "rc": -95,
-                "cap_check_ok": true,
-                "queue_child_invoked": true,
-                "queue_accepted": false,
-                "device_notified": "none",
-                "bridge_pre_root_write_footprint": bridge_pre_write,
-                "root_nvme_write_footprint": { "kind": "none" },
-                "state": unchanged_state,
-            });
+            return reject("submit_bad_cmd", -95, true);
         }
         if submitted.wrapping_sub(completed) >= 16 {
-            return json!({
-                "outcome": "submit_full",
-                "rc": -97,
-                "cap_check_ok": true,
-                "queue_child_invoked": true,
-                "queue_accepted": false,
-                "device_notified": "none",
-                "bridge_pre_root_write_footprint": bridge_pre_write,
-                "root_nvme_write_footprint": { "kind": "none" },
-                "state": unchanged_state,
-            });
+            return reject("submit_full", -97, true);
         }
         let slot = sq_tail & 15;
         let cid = submitted & 0xffff;
@@ -2451,17 +2397,7 @@ fn composed_auth_nvme_spec_a(inp: &Value) -> Value {
 
     let phase_bit = cqe_status & 1;
     if phase_bit != cq_phase {
-        return json!({
-            "outcome": "poll_stale_cqe",
-            "rc": 1,
-            "cap_check_ok": true,
-            "queue_child_invoked": true,
-            "queue_accepted": false,
-            "device_notified": "none",
-            "bridge_pre_root_write_footprint": bridge_pre_write,
-            "root_nvme_write_footprint": { "kind": "none" },
-            "state": unchanged_state,
-        });
+        return reject("poll_stale_cqe", 1, true);
     }
     let new_head = cq_head.wrapping_add(1) & 15;
     let new_phase = cq_phase ^ u64::from(new_head == 0);

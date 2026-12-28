@@ -485,90 +485,65 @@ fn build_job_list(repo_root: &Path) -> Result<Vec<JobSpec>, String> {
     Ok(jobs)
 }
 
+fn non_empty_str_field<'a>(item: &'a Value, primary: &str, fallback: &str) -> Option<&'a str> {
+    [primary, fallback].into_iter().find_map(|key| {
+        item.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+    })
+}
+
+fn collect_callee_entries(
+    arr: &[Value],
+    kernel_rel: &str,
+    route: LoweringRoute,
+    array_label: &str,
+    fallback_hash_key: &str,
+    callees: &mut Vec<String>,
+) -> Result<(), String> {
+    for (idx, item) in arr.iter().enumerate() {
+        let name = non_empty_str_field(item, "name", "canonical_name").ok_or_else(|| {
+            format!(
+                "E_CALLEE_MISSING_NAME: {kernel_rel} [{}] {array_label}[{idx}] lacks name/canonical_name",
+                route.as_str()
+            )
+        })?;
+        match non_empty_str_field(item, "raw_text_blake3", fallback_hash_key) {
+            Some(hash) => callees.push(format!("{name}#{hash}")),
+            None => callees.push(name.to_string()),
+        }
+    }
+    Ok(())
+}
+
 fn extract_callee_closure(
     route: LoweringRoute,
     kernel_rel: &str,
     receipt: &Value,
 ) -> Result<Vec<String>, String> {
     let mut callees = Vec::new();
-    match route {
-        LoweringRoute::RegallocLinked => {
-            if let Some(arr) = receipt.get("callee_placements").and_then(Value::as_array) {
-                for (idx, item) in arr.iter().enumerate() {
-                    let name = item
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| {
-                            item.get("canonical_name")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.trim().is_empty())
-                        })
-                        .ok_or_else(|| {
-                            format!(
-                                "E_CALLEE_MISSING_NAME: {kernel_rel} [regalloc_linked] callee_placements[{idx}] lacks name/canonical_name"
-                            )
-                        })?;
-                    let hash = item
-                        .get("raw_text_blake3")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| {
-                            item.get("callee_hash")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.trim().is_empty())
-                        })
-                        .unwrap_or("");
-                    if hash.is_empty() {
-                        callees.push(name.to_string());
-                    } else {
-                        callees.push(format!("{name}#{hash}"));
-                    }
-                }
-            }
-        }
-        LoweringRoute::Baseline | LoweringRoute::CallEmission => {
-            if let Some(arr) = receipt
-                .get("artifact")
-                .and_then(|a| a.get("witness"))
-                .and_then(|w| w.get("callees"))
-                .and_then(Value::as_array)
-            {
-                for (idx, item) in arr.iter().enumerate() {
-                    let name = item
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| {
-                            item.get("canonical_name")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.trim().is_empty())
-                        })
-                        .ok_or_else(|| {
-                            format!(
-                                "E_CALLEE_MISSING_NAME: {kernel_rel} [{}] witness.callees[{idx}] lacks name/canonical_name",
-                                route.as_str()
-                            )
-                        })?;
-                    let hash = item
-                        .get("raw_text_blake3")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| {
-                            item.get("text_blake3")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.trim().is_empty())
-                        })
-                        .unwrap_or("");
-                    if hash.is_empty() {
-                        callees.push(name.to_string());
-                    } else {
-                        callees.push(format!("{name}#{hash}"));
-                    }
-                }
-            }
-        }
-        LoweringRoute::RegallocLeaf | LoweringRoute::Superopt | LoweringRoute::Avx2 => {}
+    let source = match route {
+        LoweringRoute::RegallocLinked => receipt
+            .get("callee_placements")
+            .and_then(Value::as_array)
+            .map(|arr| (arr, "callee_placements", "callee_hash")),
+        LoweringRoute::Baseline | LoweringRoute::CallEmission => receipt
+            .get("artifact")
+            .and_then(|a| a.get("witness"))
+            .and_then(|w| w.get("callees"))
+            .and_then(Value::as_array)
+            .map(|arr| (arr, "witness.callees", "text_blake3")),
+        LoweringRoute::RegallocLeaf | LoweringRoute::Superopt | LoweringRoute::Avx2 => None,
+    };
+    if let Some((arr, array_label, fallback_hash_key)) = source {
+        collect_callee_entries(
+            arr,
+            kernel_rel,
+            route,
+            array_label,
+            fallback_hash_key,
+            &mut callees,
+        )?;
     }
     callees.sort();
     callees.dedup();
