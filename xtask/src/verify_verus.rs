@@ -7496,7 +7496,7 @@ const FORBIDDEN_WORDS: &[&str] = &[
 fn match_literal(chars: &[char], pos: usize, lit: &str) -> Option<usize> {
     let mut i = pos;
     for expected in lit.chars() {
-        if i >= chars.len() || chars[i] != expected {
+        if chars.get(i).copied() != Some(expected) {
             return None;
         }
         i += 1;
@@ -7504,7 +7504,7 @@ fn match_literal(chars: &[char], pos: usize, lit: &str) -> Option<usize> {
     Some(i)
 }
 
-fn match_word(chars: &[char], pos: usize, word: &str) -> Option<usize> {
+pub(crate) fn match_word(chars: &[char], pos: usize, word: &str) -> Option<usize> {
     if pos > 0 && is_ident_cont(chars[pos - 1]) {
         return None;
     }
@@ -7515,11 +7515,190 @@ fn match_word(chars: &[char], pos: usize, word: &str) -> Option<usize> {
     Some(end)
 }
 
-fn skip_ws(chars: &[char], mut pos: usize) -> usize {
-    while pos < chars.len() && chars[pos].is_whitespace() {
-        pos += 1;
+pub(crate) fn skip_ws(chars: &[char], pos: usize) -> usize {
+    chars[pos..]
+        .iter()
+        .position(|c| !c.is_whitespace())
+        .map_or(chars.len(), |d| pos + d)
+}
+
+pub(crate) enum PubVisibility {
+    NotPub,
+    Valid(usize),
+    Malformed,
+}
+
+pub(crate) fn skip_pub_visibility(chars: &[char], pos: usize) -> PubVisibility {
+    let Some(mut after_pub) = match_word(chars, pos, "pub") else {
+        return PubVisibility::NotPub;
+    };
+    if chars.get(after_pub).copied() == Some('(') {
+        let Some(rel_close) = chars[after_pub + 1..].iter().position(|&c| c == ')') else {
+            return PubVisibility::Malformed;
+        };
+        after_pub += rel_close + 2;
     }
-    pos
+    let after_ws = skip_ws(chars, after_pub);
+    if after_ws > after_pub {
+        PubVisibility::Valid(after_ws)
+    } else {
+        PubVisibility::Malformed
+    }
+}
+
+fn check_no_forbidden_path_redirect(src_no_test: &[char], norm_path: &Path) -> Result<(), String> {
+    if let Some(pos) = find_forbidden_path_redirect(src_no_test) {
+        let line_no = src_no_test[..pos].iter().filter(|&&c| c == '\n').count() + 1;
+        return Err(format!(
+            "ERROR [E_VERUS_PATH_REDIRECT_FORBIDDEN]: forbidden `#[path = ...]` module redirection at {}:{line_no}",
+            norm_path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn collect_nonempty_rs_files(
+    dirs: &[&Path],
+    label_dir: &Path,
+    sort: bool,
+) -> Result<Vec<PathBuf>, String> {
+    let mut all_files = Vec::new();
+    for dir in dirs {
+        if dir.is_dir() {
+            util::walk_files(dir, &mut all_files)?;
+        }
+    }
+    let mut rs_files: Vec<PathBuf> = all_files
+        .into_iter()
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs"))
+        .collect();
+    if sort {
+        rs_files.sort();
+    }
+    (!rs_files.is_empty()).then_some(rs_files).ok_or_else(|| {
+        format!(
+            "ERROR: no Rust source files found in {}",
+            label_dir.display()
+        )
+    })
+}
+
+fn build_verus_command(active_verus_bin: &Path, allow_unpinned: bool, out_dir: &Path) -> Command {
+    let mut cmd = Command::new(active_verus_bin);
+    if !allow_unpinned {
+        // Scrubbed environment: strips ambient PATH, LD_PRELOAD, LD_LIBRARY_PATH, RUSTFLAGS, VERUS_*.
+        cmd.env_clear()
+            .env(
+                "PATH",
+                format!("{PINNED_VERUS_LIBEXEC}:{PINNED_RUST_SYSROOT}/bin"),
+            )
+            .env("LD_LIBRARY_PATH", format!("{PINNED_RUST_SYSROOT}/lib"))
+            .env("VERUS_Z3_PATH", format!("{PINNED_VERUS_LIBEXEC}/z3"))
+            .env("HOME", out_dir)
+            .env("TMPDIR", out_dir);
+    }
+    cmd
+}
+
+fn run_verus_and_validate_json(
+    cmd: &mut Command,
+    active_verus_bin: &Path,
+    label: Option<&str>,
+    min_verified: u64,
+) -> Result<(Value, u64), String> {
+    let spawn_ctx = label.map_or_else(String::new, |l| format!(" for {l}"));
+    let verus_output = cmd.output().map_err(|e| {
+        format!(
+            "failed to spawn Verus `{}`{spawn_ctx}: {e}",
+            active_verus_bin.display()
+        )
+    })?;
+    let verus_stdout = String::from_utf8_lossy(&verus_output.stdout).to_string();
+    let verus_stderr = String::from_utf8_lossy(&verus_output.stderr).to_string();
+    if !verus_output.status.success() {
+        if !verus_stdout.is_empty() {
+            eprintln!("{verus_stdout}");
+        }
+        if !verus_stderr.is_empty() {
+            eprintln!("{verus_stderr}");
+        }
+        let of_label = label.map_or_else(String::new, |l| format!(" of {l}"));
+        return Err(format!(
+            "ERROR: Verus verification{of_label} exited with status {}",
+            verus_output
+                .status
+                .code()
+                .map_or_else(|| "signal".to_string(), |c| c.to_string())
+        ));
+    }
+
+    let spaced = label.map_or_else(String::new, |l| format!("{l} "));
+    let report: Value = serde_json::from_str(&verus_stdout).map_err(|e| {
+        format!("ERROR: failed to parse {spaced}Verus JSON output: {e}\n{verus_stdout}")
+    })?;
+    let vr = report
+        .get("verification-results")
+        .ok_or_else(|| format!("ERROR: {spaced}Verus JSON missing `verification-results`"))?;
+    let entire_crate = vr.get("is-verifying-entire-crate").and_then(Value::as_bool);
+    let success = vr.get("success").and_then(Value::as_bool);
+    let encountered_err = vr.get("encountered-error").and_then(Value::as_bool);
+    let encountered_vir_err = vr.get("encountered-vir-error").and_then(Value::as_bool);
+    let error_count = vr.get("errors").and_then(Value::as_u64);
+    let verified_count = vr.get("verified").and_then(Value::as_u64);
+
+    println!(
+        "Verus {spaced}JSON summary: entire_crate={} success={} verified={} errors={} encountered_error={} encountered_vir_error={}",
+        entire_crate.map_or_else(|| "null".to_string(), |b| b.to_string()),
+        success.map_or_else(|| "null".to_string(), |b| b.to_string()),
+        verified_count.map_or_else(|| "null".to_string(), |n| n.to_string()),
+        error_count.map_or_else(|| "null".to_string(), |n| n.to_string()),
+        encountered_err.map_or_else(|| "null".to_string(), |b| b.to_string()),
+        encountered_vir_err.map_or_else(|| "null".to_string(), |b| b.to_string()),
+    );
+
+    if entire_crate != Some(true) {
+        return Err(format!(
+            "ERROR: Verus did not verify entire {spaced}crate (is-verifying-entire-crate={entire_crate:?})"
+        ));
+    }
+    if success != Some(true) || encountered_err != Some(false) || encountered_vir_err != Some(false)
+    {
+        let of_label = label.map_or_else(String::new, |l| format!(" of {l}"));
+        return Err(format!(
+            "ERROR: Verus verification{of_label} did not cleanly succeed (success={success:?}, encountered_error={encountered_err:?}, encountered_vir_error={encountered_vir_err:?})"
+        ));
+    }
+    if error_count != Some(0) {
+        return Err(format!(
+            "ERROR: Verus {spaced}reported {error_count:?} errors (must be 0)"
+        ));
+    }
+    let verified = verified_count.unwrap_or(0);
+    if verified < min_verified {
+        return Err(format!(
+            "ERROR: Verus {spaced}verified {verified} items (expected >= {min_verified})"
+        ));
+    }
+    Ok((report, verified))
+}
+
+fn check_all_func_details_zero_failed_notes(report: &Value, label: &str) -> Result<(), String> {
+    let func_details = report
+        .get("func-details")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("ERROR: {label} Verus JSON missing `func-details`"))?;
+    for (fn_name, detail) in func_details {
+        let failed_notes = detail
+            .get("failed_proof_notes")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if failed_notes != 0 {
+            return Err(format!(
+                "ERROR: {label} Verus obligation '{fn_name}' reported {failed_notes} failed proof note(s)"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn line_has_forbidden_token(line: &str) -> Option<String> {
@@ -8003,6 +8182,11 @@ fn blank_allowed_unconditional_child_path_mod(
 /// Find `#!?\[\s*path\s*=` or `\bcfg_attr\s*\([^)]*,\s*path\s*=` in `chars`.
 fn find_forbidden_path_redirect(chars: &[char]) -> Option<usize> {
     let n = chars.len();
+    let is_path_assign = |pos: usize| {
+        let p = skip_ws(chars, pos);
+        match_word(chars, p, "path")
+            .is_some_and(|after| chars.get(skip_ws(chars, after)) == Some(&'='))
+    };
     let mut i = 0usize;
     while i < n {
         if chars[i] == '#' {
@@ -8010,14 +8194,8 @@ fn find_forbidden_path_redirect(chars: &[char]) -> Option<usize> {
             if p < n && chars[p] == '!' {
                 p += 1;
             }
-            if p < n && chars[p] == '[' {
-                let p = skip_ws(chars, p + 1);
-                if let Some(after_path) = match_word(chars, p, "path") {
-                    let eq = skip_ws(chars, after_path);
-                    if eq < n && chars[eq] == '=' {
-                        return Some(i);
-                    }
-                }
+            if p < n && chars[p] == '[' && is_path_assign(p + 1) {
+                return Some(i);
             }
         }
         if let Some(after_ca) = match_word(chars, i, "cfg_attr") {
@@ -8025,14 +8203,8 @@ fn find_forbidden_path_redirect(chars: &[char]) -> Option<usize> {
             if open < n && chars[open] == '(' {
                 let mut q = open + 1;
                 while q < n && chars[q] != ')' {
-                    if chars[q] == ',' {
-                        let p = skip_ws(chars, q + 1);
-                        if let Some(after_path) = match_word(chars, p, "path") {
-                            let eq = skip_ws(chars, after_path);
-                            if eq < n && chars[eq] == '=' {
-                                return Some(i);
-                            }
-                        }
+                    if chars[q] == ',' && is_path_assign(q + 1) {
+                        return Some(i);
                     }
                     q += 1;
                 }
@@ -8141,6 +8313,7 @@ fn find_cfg_openings(chars: &[char]) -> Vec<(usize, usize, CfgOpenKind)> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < n {
+        let mut found: Option<(usize, CfgOpenKind)> = None;
         if chars[i] == '#' {
             let mut p = skip_ws(chars, i + 1);
             let mut is_inner = false;
@@ -8150,32 +8323,25 @@ fn find_cfg_openings(chars: &[char]) -> Vec<(usize, usize, CfgOpenKind)> {
             }
             if p < n && chars[p] == '[' {
                 let p = skip_ws(chars, p + 1);
-                if let Some(after) = match_word(chars, p, "cfg_attr") {
-                    let open = skip_ws(chars, after);
-                    if open < n && chars[open] == '(' {
-                        out.push((i, open, CfgOpenKind::CfgAttr { is_inner }));
-                        i = open + 1;
-                        continue;
-                    }
-                } else if let Some(after) = match_word(chars, p, "cfg") {
-                    let open = skip_ws(chars, after);
-                    if open < n && chars[open] == '(' {
-                        out.push((i, open, CfgOpenKind::Cfg));
-                        i = open + 1;
-                        continue;
-                    }
+                found = match_word(chars, p, "cfg_attr")
+                    .map(|a| (a, CfgOpenKind::CfgAttr { is_inner }))
+                    .or_else(|| match_word(chars, p, "cfg").map(|a| (a, CfgOpenKind::Cfg)));
+            }
+        }
+        if found.is_none() {
+            if let Some(after) = match_word(chars, i, "cfg") {
+                let bang = skip_ws(chars, after);
+                if bang < n && chars[bang] == '!' {
+                    found = Some((bang + 1, CfgOpenKind::CfgMacro));
                 }
             }
         }
-        if let Some(after) = match_word(chars, i, "cfg") {
-            let bang = skip_ws(chars, after);
-            if bang < n && chars[bang] == '!' {
-                let open = skip_ws(chars, bang + 1);
-                if open < n && chars[open] == '(' {
-                    out.push((i, open, CfgOpenKind::CfgMacro));
-                    i = open + 1;
-                    continue;
-                }
+        if let Some((after_head, kind)) = found {
+            let open = skip_ws(chars, after_head);
+            if open < n && chars[open] == '(' {
+                out.push((i, open, kind));
+                i = open + 1;
+                continue;
             }
         }
         i += 1;
@@ -8266,12 +8432,12 @@ fn check_module_parity_and_cfg_audit(
                 }
             }
         }
-        if elf_mods.is_empty() {
-            return Err(format!(
+        (!elf_mods.is_empty()).then_some(()).ok_or_else(|| {
+            format!(
                 "ERROR [E_VERUS_MODULE_PARITY]: no pub mod declarations found in {}",
                 elf_core_lib.display()
-            ));
-        }
+            )
+        })?;
 
         let core_raw = fs::read_to_string(&core_lib)
             .map_err(|e| format!("failed to read {}: {e}", core_lib.display()))?;
@@ -8354,13 +8520,7 @@ fn check_module_parity_and_cfg_audit(
             }
         }
 
-        if let Some(pos) = find_forbidden_path_redirect(&src_no_test) {
-            let line_no = src_no_test[..pos].iter().filter(|&&c| c == '\n').count() + 1;
-            return Err(format!(
-                "ERROR [E_VERUS_PATH_REDIRECT_FORBIDDEN]: forbidden `#[path = ...]` module redirection at {}:{line_no}",
-                norm_path.display()
-            ));
-        }
+        check_no_forbidden_path_redirect(&src_no_test, &norm_path)?;
 
         let is_crate_root = norm_path == core_lib || norm_path == elf_core_lib;
         let display_path = norm_path.display().to_string();
@@ -8400,21 +8560,10 @@ fn check_pub_fn_completeness(repo_root: &Path, required_funcs: &[String]) -> Res
 fn match_top_level_pub_fn(line: &str) -> Option<String> {
     let chars: Vec<char> = line.chars().collect();
     let n = chars.len();
-    let mut after_pub = match_word(&chars, 0, "pub")?;
-    if after_pub < n && chars[after_pub] == '(' {
-        after_pub += 1;
-        while after_pub < n && chars[after_pub] != ')' {
-            after_pub += 1;
-        }
-        if after_pub >= n {
-            return None;
-        }
-        after_pub += 1;
-    }
-    let mut pos = skip_ws(&chars, after_pub);
-    if pos == after_pub {
-        return None;
-    }
+    let mut pos = match skip_pub_visibility(&chars, 0) {
+        PubVisibility::Valid(next) => next,
+        PubVisibility::NotPub | PubVisibility::Malformed => return None,
+    };
     if let Some(after_const) = match_word(&chars, pos, "const") {
         let next = skip_ws(&chars, after_const);
         if next > after_const {
@@ -8583,21 +8732,11 @@ fn execute_verify_verus(opts: &VerifyVerusOptions) -> Result<String, String> {
     };
 
     // Collect all *.rs files under crates/noble-pcc-core/src and crates/noble-pcc-elf-core/src
-    let mut all_files = Vec::new();
-    util::walk_files(&core_src_dir, &mut all_files)?;
-    if elf_core_src_dir.is_dir() {
-        util::walk_files(&elf_core_src_dir, &mut all_files)?;
-    }
-    let rs_files: Vec<PathBuf> = all_files
-        .into_iter()
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs"))
-        .collect();
-    if rs_files.is_empty() {
-        return Err(format!(
-            "ERROR: no Rust source files found in {}",
-            core_src_dir.display()
-        ));
-    }
+    let rs_files = collect_nonempty_rs_files(
+        &[core_src_dir.as_path(), elf_core_src_dir.as_path()],
+        &core_src_dir,
+        false,
+    )?;
 
     // Static hygiene audits
     check_forbidden_tokens(&rs_files)?;
@@ -8607,100 +8746,18 @@ fn execute_verify_verus(opts: &VerifyVerusOptions) -> Result<String, String> {
     let out_guard = util::TempDirGuard::new("noble-verus-out")?;
     let out_dir = out_guard.path();
 
-    let mut cmd = Command::new(&active_verus_bin);
-    if !opts.allow_unpinned {
-        // Scrubbed environment: strips ambient PATH, LD_PRELOAD, LD_LIBRARY_PATH, RUSTFLAGS, VERUS_*.
-        cmd.env_clear()
-            .env(
-                "PATH",
-                format!("{PINNED_VERUS_LIBEXEC}:{PINNED_RUST_SYSROOT}/bin"),
-            )
-            .env("LD_LIBRARY_PATH", format!("{PINNED_RUST_SYSROOT}/lib"))
-            .env("VERUS_Z3_PATH", format!("{PINNED_VERUS_LIBEXEC}/z3"))
-            .env("HOME", out_dir)
-            .env("TMPDIR", out_dir);
-    }
-    let verus_output = cmd
-        .args([
-            "--no-cheating",
-            "--output-json",
-            "--time-expanded",
-            "--crate-type=lib",
-            "--out-dir",
-        ])
-        .arg(out_dir)
-        .arg(&core_lib_rs)
-        .output()
-        .map_err(|e| {
-            format!(
-                "failed to spawn Verus `{}`: {e}",
-                active_verus_bin.display()
-            )
-        })?;
-
-    let verus_stdout = String::from_utf8_lossy(&verus_output.stdout).to_string();
-    let verus_stderr = String::from_utf8_lossy(&verus_output.stderr).to_string();
-    if !verus_output.status.success() {
-        if !verus_stdout.is_empty() {
-            eprintln!("{verus_stdout}");
-        }
-        if !verus_stderr.is_empty() {
-            eprintln!("{verus_stderr}");
-        }
-        return Err(format!(
-            "ERROR: Verus verification exited with status {}",
-            verus_output
-                .status
-                .code()
-                .map_or_else(|| "signal".to_string(), |c| c.to_string())
-        ));
-    }
-
-    let report: Value = serde_json::from_str(&verus_stdout)
-        .map_err(|e| format!("ERROR: failed to parse Verus JSON output: {e}\n{verus_stdout}"))?;
-    let vr = report
-        .get("verification-results")
-        .ok_or_else(|| "ERROR: Verus JSON missing `verification-results`".to_string())?;
-    let entire_crate = vr.get("is-verifying-entire-crate").and_then(Value::as_bool);
-    let success = vr.get("success").and_then(Value::as_bool);
-    let encountered_err = vr.get("encountered-error").and_then(Value::as_bool);
-    let encountered_vir_err = vr.get("encountered-vir-error").and_then(Value::as_bool);
-    let error_count = vr.get("errors").and_then(Value::as_u64);
-    let verified_count = vr.get("verified").and_then(Value::as_u64);
-
-    println!(
-        "Verus JSON summary: entire_crate={} success={} verified={} errors={} encountered_error={} encountered_vir_error={}",
-        entire_crate.map_or_else(|| "null".to_string(), |b| b.to_string()),
-        success.map_or_else(|| "null".to_string(), |b| b.to_string()),
-        verified_count.map_or_else(|| "null".to_string(), |n| n.to_string()),
-        error_count.map_or_else(|| "null".to_string(), |n| n.to_string()),
-        encountered_err.map_or_else(|| "null".to_string(), |b| b.to_string()),
-        encountered_vir_err.map_or_else(|| "null".to_string(), |b| b.to_string()),
-    );
-
-    if entire_crate != Some(true) {
-        return Err(format!(
-            "ERROR: Verus did not verify entire crate (is-verifying-entire-crate={entire_crate:?})"
-        ));
-    }
-    if success != Some(true) || encountered_err != Some(false) || encountered_vir_err != Some(false)
-    {
-        return Err(format!(
-            "ERROR: Verus verification did not cleanly succeed (success={success:?}, encountered_error={encountered_err:?}, encountered_vir_error={encountered_vir_err:?})"
-        ));
-    }
-    if error_count != Some(0) {
-        return Err(format!(
-            "ERROR: Verus reported {error_count:?} errors (must be 0)"
-        ));
-    }
-    let verified = verified_count.unwrap_or(0);
-    if verified < opts.min_verified {
-        return Err(format!(
-            "ERROR: Verus verified {verified} items (expected >= {})",
-            opts.min_verified
-        ));
-    }
+    let mut cmd = build_verus_command(&active_verus_bin, opts.allow_unpinned, out_dir);
+    cmd.args([
+        "--no-cheating",
+        "--output-json",
+        "--time-expanded",
+        "--crate-type=lib",
+        "--out-dir",
+    ])
+    .arg(out_dir)
+    .arg(&core_lib_rs);
+    let (report, verified) =
+        run_verus_and_validate_json(&mut cmd, &active_verus_bin, None, opts.min_verified)?;
 
     // 100% production pub fn completeness check
     check_pub_fn_completeness(&opts.repo_root, &opts.required_funcs)?;
@@ -8711,23 +8768,19 @@ fn execute_verify_verus(opts: &VerifyVerusOptions) -> Result<String, String> {
         .and_then(Value::as_object)
         .ok_or_else(|| "ERROR: Verus JSON missing `func-details` object".to_string())?;
     for fn_name in &opts.required_funcs {
-        match func_details.get(fn_name) {
-            None => {
-                return Err(format!(
-                    "ERROR: required Verus obligation '{fn_name}' check failed (missing)"
-                ));
-            }
-            Some(detail) => {
-                let failed_notes = detail
-                    .get("failed_proof_notes")
-                    .and_then(Value::as_array)
-                    .map_or(0, Vec::len);
-                if failed_notes != 0 {
-                    return Err(format!(
-                        "ERROR: required Verus obligation '{fn_name}' check failed (failed_notes)"
-                    ));
-                }
-            }
+        let Some(detail) = func_details.get(fn_name) else {
+            return Err(format!(
+                "ERROR: required Verus obligation '{fn_name}' check failed (missing)"
+            ));
+        };
+        let failed_notes = detail
+            .get("failed_proof_notes")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if failed_notes != 0 {
+            return Err(format!(
+                "ERROR: required Verus obligation '{fn_name}' check failed (failed_notes)"
+            ));
         }
     }
 
@@ -8814,77 +8867,15 @@ fn verify_noble_verified_cores_crate(
         ));
     }
 
-    let mut all_files = Vec::new();
-    util::walk_files(&vc_src_dir, &mut all_files)?;
-    let mut rs_files: Vec<PathBuf> = all_files
-        .into_iter()
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs"))
-        .collect();
-    rs_files.sort();
-    if rs_files.is_empty() {
-        return Err(format!(
-            "ERROR: no Rust source files found in {}",
-            vc_src_dir.display()
-        ));
-    }
-
-    // 1. Static forbidden token scan (exact same anti-cheat rules as noble-pcc-core)
-    check_forbidden_tokens(&rs_files)?;
-
-    // 2. Recursive #[cfg(...)] / #[path] audit + syn/proc_macro2 AST hygiene audit
-    for path in &rs_files {
-        let norm_path = normalize_path(path);
-        let raw = fs::read_to_string(&norm_path)
-            .map_err(|e| format!("failed to read {}: {e}", norm_path.display()))?;
-        let (src_no_test_s, stripped_s) = verus_pins::strip_test_modules(&raw, None)?;
-        let src_no_test: Vec<char> = src_no_test_s.chars().collect();
-        let stripped: Vec<char> = stripped_s.chars().collect();
-
-        if let Some(pos) = find_forbidden_path_redirect(&src_no_test) {
-            let line_no = src_no_test[..pos].iter().filter(|&&c| c == '\n').count() + 1;
-            return Err(format!(
-                "ERROR [E_VERUS_PATH_REDIRECT_FORBIDDEN]: forbidden `#[path = ...]` module redirection at {}:{line_no}",
-                norm_path.display()
-            ));
-        }
-
-        let is_crate_root = norm_path == vc_lib_rs;
-        let display_path = norm_path.display().to_string();
-        audit_cfg_rules_in_stripped_source(&stripped, is_crate_root, &display_path)?;
-
-        let rel = norm_path
-            .strip_prefix(repo_root)
-            .unwrap_or(&norm_path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let hygiene =
-            noble_ci_gates::verus_ast_gate::audit_single_source_hygiene(&rel, &raw, is_crate_root)?;
-        if !hygiene.forbidden_token_findings.is_empty() || !hygiene.cfg_bypass_findings.is_empty() {
-            return Err(format!(
-                "ERROR [E_VERUS_AST_AUDIT_FAILED]: noble-verified-cores hygiene violation in {rel}: tokens={:?}, cfg={:?}",
-                hygiene.forbidden_token_findings, hygiene.cfg_bypass_findings
-            ));
-        }
-    }
+    // 1-2. Static forbidden token scan + recursive #[cfg]/#[path] + AST hygiene audit
+    let vc_lib_rs = audit_verus_crate_sources(repo_root, "noble-verified-cores")?;
 
     // 3. Run pinned Verus with `--no-cheating --output-json` in scrubbed environment
     let out_guard = util::TempDirGuard::new("noble-verus-cores-out")?;
     let out_dir = out_guard.path();
 
-    let mut cmd = Command::new(active_verus_bin);
-    if !allow_unpinned {
-        cmd.env_clear()
-            .env(
-                "PATH",
-                format!("{PINNED_VERUS_LIBEXEC}:{PINNED_RUST_SYSROOT}/bin"),
-            )
-            .env("LD_LIBRARY_PATH", format!("{PINNED_RUST_SYSROOT}/lib"))
-            .env("VERUS_Z3_PATH", format!("{PINNED_VERUS_LIBEXEC}/z3"))
-            .env("HOME", out_dir)
-            .env("TMPDIR", out_dir);
-    }
-    cmd.env("CARGO_PKG_VERSION", "0.1.0");
-    let verus_output = cmd
+    let mut cmd = build_verus_command(active_verus_bin, allow_unpinned, out_dir);
+    cmd.env("CARGO_PKG_VERSION", "0.1.0")
         .args([
             "--no-cheating",
             "--output-json",
@@ -8893,99 +8884,16 @@ fn verify_noble_verified_cores_crate(
             "--out-dir",
         ])
         .arg(out_dir)
-        .arg(&vc_lib_rs)
-        .output()
-        .map_err(|e| {
-            format!(
-                "failed to spawn Verus `{}` for noble-verified-cores: {e}",
-                active_verus_bin.display()
-            )
-        })?;
-
-    let verus_stdout = String::from_utf8_lossy(&verus_output.stdout).to_string();
-    let verus_stderr = String::from_utf8_lossy(&verus_output.stderr).to_string();
-    if !verus_output.status.success() {
-        if !verus_stdout.is_empty() {
-            eprintln!("{verus_stdout}");
-        }
-        if !verus_stderr.is_empty() {
-            eprintln!("{verus_stderr}");
-        }
-        return Err(format!(
-            "ERROR: Verus verification of noble-verified-cores exited with status {}",
-            verus_output
-                .status
-                .code()
-                .map_or_else(|| "signal".to_string(), |c| c.to_string())
-        ));
-    }
-
-    let report: Value = serde_json::from_str(&verus_stdout).map_err(|e| {
-        format!(
-            "ERROR: failed to parse noble-verified-cores Verus JSON output: {e}\n{verus_stdout}"
-        )
-    })?;
-    let vr = report.get("verification-results").ok_or_else(|| {
-        "ERROR: noble-verified-cores Verus JSON missing `verification-results`".to_string()
-    })?;
-    let entire_crate = vr.get("is-verifying-entire-crate").and_then(Value::as_bool);
-    let success = vr.get("success").and_then(Value::as_bool);
-    let encountered_err = vr.get("encountered-error").and_then(Value::as_bool);
-    let encountered_vir_err = vr.get("encountered-vir-error").and_then(Value::as_bool);
-    let error_count = vr.get("errors").and_then(Value::as_u64);
-    let verified_count = vr.get("verified").and_then(Value::as_u64);
-
-    println!(
-        "Verus noble-verified-cores JSON summary: entire_crate={} success={} verified={} errors={} encountered_error={} encountered_vir_error={}",
-        entire_crate.map_or_else(|| "null".to_string(), |b| b.to_string()),
-        success.map_or_else(|| "null".to_string(), |b| b.to_string()),
-        verified_count.map_or_else(|| "null".to_string(), |n| n.to_string()),
-        error_count.map_or_else(|| "null".to_string(), |n| n.to_string()),
-        encountered_err.map_or_else(|| "null".to_string(), |b| b.to_string()),
-        encountered_vir_err.map_or_else(|| "null".to_string(), |b| b.to_string()),
-    );
-
-    if entire_crate != Some(true) {
-        return Err(format!(
-            "ERROR: Verus did not verify entire noble-verified-cores crate (is-verifying-entire-crate={entire_crate:?})"
-        ));
-    }
-    if success != Some(true) || encountered_err != Some(false) || encountered_vir_err != Some(false)
-    {
-        return Err(format!(
-            "ERROR: Verus verification of noble-verified-cores did not cleanly succeed (success={success:?}, encountered_error={encountered_err:?}, encountered_vir_error={encountered_vir_err:?})"
-        ));
-    }
-    if error_count != Some(0) {
-        return Err(format!(
-            "ERROR: Verus noble-verified-cores reported {error_count:?} errors (must be 0)"
-        ));
-    }
-    let verified = verified_count.unwrap_or(0);
-    if verified < MIN_VERIFIED_CORES_COUNT {
-        return Err(format!(
-            "ERROR: Verus noble-verified-cores verified {verified} items (expected >= {MIN_VERIFIED_CORES_COUNT})"
-        ));
-    }
+        .arg(&vc_lib_rs);
+    let (report, verified) = run_verus_and_validate_json(
+        &mut cmd,
+        active_verus_bin,
+        Some("noble-verified-cores"),
+        MIN_VERIFIED_CORES_COUNT,
+    )?;
 
     // 4. Confirm zero failed proof notes across all func-details in noble-verified-cores
-    let func_details = report
-        .get("func-details")
-        .and_then(Value::as_object)
-        .ok_or_else(|| {
-            "ERROR: noble-verified-cores Verus JSON missing `func-details`".to_string()
-        })?;
-    for (fn_name, detail) in func_details {
-        let failed_notes = detail
-            .get("failed_proof_notes")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
-        if failed_notes != 0 {
-            return Err(format!(
-                "ERROR: noble-verified-cores Verus obligation '{fn_name}' reported {failed_notes} failed proof note(s)"
-            ));
-        }
-    }
+    check_all_func_details_zero_failed_notes(&report, "noble-verified-cores")?;
 
     Ok(Some(verified))
 }
@@ -8997,19 +8905,7 @@ fn audit_verus_crate_sources(repo_root: &Path, crate_dir_name: &str) -> Result<P
         &lib_rs,
         &format!("ERROR: missing {crate_dir_name} crate root"),
     )?;
-    let mut all_files = Vec::new();
-    util::walk_files(&src_dir, &mut all_files)?;
-    let mut rs_files: Vec<PathBuf> = all_files
-        .into_iter()
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs"))
-        .collect();
-    rs_files.sort();
-    if rs_files.is_empty() {
-        return Err(format!(
-            "ERROR: no Rust source files found in {}",
-            src_dir.display()
-        ));
-    }
+    let rs_files = collect_nonempty_rs_files(&[src_dir.as_path()], &src_dir, true)?;
     check_forbidden_tokens(&rs_files)?;
     for path in &rs_files {
         let norm_path = normalize_path(path);
@@ -9018,13 +8914,7 @@ fn audit_verus_crate_sources(repo_root: &Path, crate_dir_name: &str) -> Result<P
         let (src_no_test_s, stripped_s) = verus_pins::strip_test_modules(&raw, None)?;
         let src_no_test: Vec<char> = src_no_test_s.chars().collect();
         let stripped: Vec<char> = stripped_s.chars().collect();
-        if let Some(pos) = find_forbidden_path_redirect(&src_no_test) {
-            let line_no = src_no_test[..pos].iter().filter(|&&c| c == '\n').count() + 1;
-            return Err(format!(
-                "ERROR [E_VERUS_PATH_REDIRECT_FORBIDDEN]: forbidden `#[path = ...]` module redirection at {}:{line_no}",
-                norm_path.display()
-            ));
-        }
+        check_no_forbidden_path_redirect(&src_no_test, &norm_path)?;
         let is_crate_root = norm_path == lib_rs;
         let display_path = norm_path.display().to_string();
         audit_cfg_rules_in_stripped_source(&stripped, is_crate_root, &display_path)?;
@@ -9108,18 +8998,7 @@ fn run_pinned_verus_crate(
     extra_env: &[(String, String)],
     min_verified: u64,
 ) -> Result<u64, String> {
-    let mut cmd = Command::new(active_verus_bin);
-    if !allow_unpinned {
-        cmd.env_clear()
-            .env(
-                "PATH",
-                format!("{PINNED_VERUS_LIBEXEC}:{PINNED_RUST_SYSROOT}/bin"),
-            )
-            .env("LD_LIBRARY_PATH", format!("{PINNED_RUST_SYSROOT}/lib"))
-            .env("VERUS_Z3_PATH", format!("{PINNED_VERUS_LIBEXEC}/z3"))
-            .env("HOME", out_dir)
-            .env("TMPDIR", out_dir);
-    }
+    let mut cmd = build_verus_command(active_verus_bin, allow_unpinned, out_dir);
     cmd.env("CARGO_PKG_VERSION", "0.1.0");
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -9137,87 +9016,9 @@ fn run_pinned_verus_crate(
         cmd.arg(arg);
     }
     cmd.arg(lib_rs);
-    let verus_output = cmd.output().map_err(|e| {
-        format!(
-            "failed to spawn Verus `{}` for {label}: {e}",
-            active_verus_bin.display()
-        )
-    })?;
-    let verus_stdout = String::from_utf8_lossy(&verus_output.stdout).to_string();
-    let verus_stderr = String::from_utf8_lossy(&verus_output.stderr).to_string();
-    if !verus_output.status.success() {
-        if !verus_stdout.is_empty() {
-            eprintln!("{verus_stdout}");
-        }
-        if !verus_stderr.is_empty() {
-            eprintln!("{verus_stderr}");
-        }
-        return Err(format!(
-            "ERROR: Verus verification of {label} exited with status {}",
-            verus_output
-                .status
-                .code()
-                .map_or_else(|| "signal".to_string(), |c| c.to_string())
-        ));
-    }
-    let report: Value = serde_json::from_str(&verus_stdout).map_err(|e| {
-        format!("ERROR: failed to parse {label} Verus JSON output: {e}\n{verus_stdout}")
-    })?;
-    let vr = report
-        .get("verification-results")
-        .ok_or_else(|| format!("ERROR: {label} Verus JSON missing `verification-results`"))?;
-    let entire_crate = vr.get("is-verifying-entire-crate").and_then(Value::as_bool);
-    let success = vr.get("success").and_then(Value::as_bool);
-    let encountered_err = vr.get("encountered-error").and_then(Value::as_bool);
-    let encountered_vir_err = vr.get("encountered-vir-error").and_then(Value::as_bool);
-    let error_count = vr.get("errors").and_then(Value::as_u64);
-    let verified_count = vr.get("verified").and_then(Value::as_u64);
-    println!(
-        "Verus {label} JSON summary: entire_crate={} success={} verified={} errors={} encountered_error={} encountered_vir_error={}",
-        entire_crate.map_or_else(|| "null".to_string(), |b| b.to_string()),
-        success.map_or_else(|| "null".to_string(), |b| b.to_string()),
-        verified_count.map_or_else(|| "null".to_string(), |n| n.to_string()),
-        error_count.map_or_else(|| "null".to_string(), |n| n.to_string()),
-        encountered_err.map_or_else(|| "null".to_string(), |b| b.to_string()),
-        encountered_vir_err.map_or_else(|| "null".to_string(), |b| b.to_string()),
-    );
-    if entire_crate != Some(true) {
-        return Err(format!(
-            "ERROR: Verus did not verify entire {label} crate (is-verifying-entire-crate={entire_crate:?})"
-        ));
-    }
-    if success != Some(true) || encountered_err != Some(false) || encountered_vir_err != Some(false)
-    {
-        return Err(format!(
-            "ERROR: Verus verification of {label} did not cleanly succeed (success={success:?}, encountered_error={encountered_err:?}, encountered_vir_error={encountered_vir_err:?})"
-        ));
-    }
-    if error_count != Some(0) {
-        return Err(format!(
-            "ERROR: Verus {label} reported {error_count:?} errors (must be 0)"
-        ));
-    }
-    let verified = verified_count.unwrap_or(0);
-    if verified < min_verified {
-        return Err(format!(
-            "ERROR: Verus {label} verified {verified} items (expected >= {min_verified})"
-        ));
-    }
-    let func_details = report
-        .get("func-details")
-        .and_then(Value::as_object)
-        .ok_or_else(|| format!("ERROR: {label} Verus JSON missing `func-details`"))?;
-    for (fn_name, detail) in func_details {
-        let failed_notes = detail
-            .get("failed_proof_notes")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
-        if failed_notes != 0 {
-            return Err(format!(
-                "ERROR: {label} Verus obligation '{fn_name}' reported {failed_notes} failed proof note(s)"
-            ));
-        }
-    }
+    let (report, verified) =
+        run_verus_and_validate_json(&mut cmd, active_verus_bin, Some(label), min_verified)?;
+    check_all_func_details_zero_failed_notes(&report, label)?;
     Ok(verified)
 }
 

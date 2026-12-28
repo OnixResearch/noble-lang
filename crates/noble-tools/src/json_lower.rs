@@ -143,9 +143,7 @@ fn tokenize_noble_core(source: &str) -> Result<Vec<Token>, String> {
             continue;
         }
         if ch == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
-            while i < n && bytes[i] != b'\n' {
-                i += 1;
-            }
+            i += bytes[i..].iter().position(|&b| b == b'\n').unwrap_or(n - i);
             continue;
         }
         if i + 1 < n {
@@ -333,9 +331,7 @@ impl Parser {
                     let mut args = Vec::new();
                     while self.peek(0).map(|x| x.value.as_str()) != Some(")") {
                         args.push(self.parse_expr()?);
-                        if self.peek(0).map(|x| x.value.as_str()) == Some(",") {
-                            self.next()?;
-                        }
+                        self.consume_optional_comma()?;
                     }
                     self.expect(")")?;
                     Ok(RawExpr::Call {
@@ -350,53 +346,44 @@ impl Parser {
         }
     }
 
-    fn parse_mul(&mut self) -> Result<RawExpr, String> {
-        let mut left = self.parse_primary()?;
-        while self.peek(0).map(|t| t.value.as_str()) == Some("*") {
-            let op = self.next()?.value;
-            let right = self.parse_primary()?;
-            left = RawExpr::Binop {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
+    fn consume_optional_comma(&mut self) -> Result<(), String> {
+        if self.peek(0).map(|x| x.value.as_str()) == Some(",") {
+            self.next()?;
         }
-        Ok(left)
+        Ok(())
     }
 
-    fn parse_add(&mut self) -> Result<RawExpr, String> {
-        let mut left = self.parse_mul()?;
-        while matches!(self.peek(0).map(|t| t.value.as_str()), Some("+" | "-")) {
-            let op = self.next()?.value;
-            let right = self.parse_mul()?;
-            left = RawExpr::Binop {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
+    fn parse_typed_field_list(&mut self, close: &str) -> Result<Vec<FieldDecl>, String> {
+        let mut fields = Vec::new();
+        while self.peek(0).map(|x| x.value.as_str()) != Some(close) {
+            let name = self.next()?.value;
+            self.expect(":")?;
+            let ty = self.next()?.value;
+            self.consume_optional_comma()?;
+            fields.push(FieldDecl { name, ty });
         }
-        Ok(left)
+        self.expect(close)?;
+        Ok(fields)
     }
 
-    fn parse_shift(&mut self) -> Result<RawExpr, String> {
-        let mut left = self.parse_add()?;
-        while matches!(self.peek(0).map(|t| t.value.as_str()), Some("<<" | ">>")) {
+    fn parse_prec(&mut self, level: usize) -> Result<RawExpr, String> {
+        const PRECEDENCE: &[&[&str]] = &[
+            &["==", "!=", "<", "<=", ">", ">="],
+            &["|"],
+            &["<<", ">>"],
+            &["+", "-"],
+            &["*"],
+        ];
+        let Some(&ops) = PRECEDENCE.get(level) else {
+            return self.parse_primary();
+        };
+        let mut left = self.parse_prec(level + 1)?;
+        while self
+            .peek(0)
+            .is_some_and(|t| ops.contains(&t.value.as_str()))
+        {
             let op = self.next()?.value;
-            let right = self.parse_add()?;
-            left = RawExpr::Binop {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_bitor(&mut self) -> Result<RawExpr, String> {
-        let mut left = self.parse_shift()?;
-        while self.peek(0).map(|t| t.value.as_str()) == Some("|") {
-            let op = self.next()?.value;
-            let right = self.parse_shift()?;
+            let right = self.parse_prec(level + 1)?;
             left = RawExpr::Binop {
                 op,
                 left: Box::new(left),
@@ -407,20 +394,7 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<RawExpr, String> {
-        let mut left = self.parse_bitor()?;
-        while matches!(
-            self.peek(0).map(|t| t.value.as_str()),
-            Some("==" | "!=" | "<" | "<=" | ">" | ">=")
-        ) {
-            let op = self.next()?.value;
-            let right = self.parse_bitor()?;
-            left = RawExpr::Binop {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
+        self.parse_prec(0)
     }
 
     fn parse_block(&mut self) -> Result<Vec<RawStmt>, String> {
@@ -518,20 +492,7 @@ impl Parser {
                     self.expect("struct")?;
                     let name = self.next()?.value;
                     self.expect("{")?;
-                    let mut fields = Vec::new();
-                    while self.peek(0).map(|x| x.value.as_str()) != Some("}") {
-                        let fname = self.next()?.value;
-                        self.expect(":")?;
-                        let fty = self.next()?.value;
-                        if self.peek(0).map(|x| x.value.as_str()) == Some(",") {
-                            self.next()?;
-                        }
-                        fields.push(FieldDecl {
-                            name: fname,
-                            ty: fty,
-                        });
-                    }
-                    self.expect("}")?;
+                    let fields = self.parse_typed_field_list("}")?;
                     module.pod_structs.push(PodStructDecl { name, fields });
                 }
                 "enum" => {
@@ -541,26 +502,13 @@ impl Parser {
                     let mut variants = Vec::new();
                     while self.peek(0).map(|x| x.value.as_str()) != Some("}") {
                         let vname = self.next()?.value;
-                        let mut fields = Vec::new();
-                        if self.peek(0).map(|x| x.value.as_str()) == Some("(") {
+                        let fields = if self.peek(0).map(|x| x.value.as_str()) == Some("(") {
                             self.next()?;
-                            while self.peek(0).map(|x| x.value.as_str()) != Some(")") {
-                                let fname = self.next()?.value;
-                                self.expect(":")?;
-                                let fty = self.next()?.value;
-                                if self.peek(0).map(|x| x.value.as_str()) == Some(",") {
-                                    self.next()?;
-                                }
-                                fields.push(FieldDecl {
-                                    name: fname,
-                                    ty: fty,
-                                });
-                            }
-                            self.expect(")")?;
-                        }
-                        if self.peek(0).map(|x| x.value.as_str()) == Some(",") {
-                            self.next()?;
-                        }
+                            self.parse_typed_field_list(")")?
+                        } else {
+                            Vec::new()
+                        };
+                        self.consume_optional_comma()?;
                         variants.push(EnumVariantDecl {
                             name: vname,
                             fields,
@@ -573,20 +521,7 @@ impl Parser {
                     self.next()?;
                     let name = self.next()?.value;
                     self.expect("(")?;
-                    let mut params = Vec::new();
-                    while self.peek(0).map(|x| x.value.as_str()) != Some(")") {
-                        let pname = self.next()?.value;
-                        self.expect(":")?;
-                        let pty = self.next()?.value;
-                        if self.peek(0).map(|x| x.value.as_str()) == Some(",") {
-                            self.next()?;
-                        }
-                        params.push(FieldDecl {
-                            name: pname,
-                            ty: pty,
-                        });
-                    }
-                    self.expect(")")?;
+                    let params = self.parse_typed_field_list(")")?;
                     self.expect("->")?;
                     let ret_ty = self.next()?.value;
                     let body = self.parse_block()?;
@@ -742,8 +677,16 @@ fn find_ast_structural_diff(actual: &Value, expected: &Value, path: &str) -> Opt
             e_keys.sort();
             a_keys.sort();
             if e_keys != a_keys {
-                let es = e_keys.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(",");
-                let ac = a_keys.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(",");
+                let es = e_keys
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let ac = a_keys
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",");
                 return Some(format!("{path}.keys: expected [{es}], got [{ac}]"));
             }
             for k in e_keys {
@@ -912,7 +855,9 @@ pub fn run_ci_regression_check() -> Result<Value, String> {
         return Err("failed to produce mutated JSON source".to_string());
     }
     match lower_core_to_noble_ssa(&mutated) {
-        Ok(_) => Err("mutated source (`if len == 0` -> `if len == 1`) unexpectedly lowered!".to_string()),
+        Ok(_) => {
+            Err("mutated source (`if len == 0` -> `if len == 1`) unexpectedly lowered!".to_string())
+        }
         Err(err) => {
             if !err.contains("E_JSON_UNSUPPORTED_SOURCE_MUTATION") {
                 return Err(format!(

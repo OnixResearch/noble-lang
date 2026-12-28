@@ -179,25 +179,31 @@ pub enum ModuleCrateOwner {
 }
 
 impl ModuleCrateOwner {
-    pub const fn crate_src_dir(self) -> &'static str {
+    const fn meta(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Self::ElfCore => "crates/noble-pcc-elf-core/src",
-            Self::PccCore => "crates/noble-pcc-core/src",
+            Self::ElfCore => (
+                "crates/noble-pcc-elf-core/src",
+                "crates/noble-pcc-elf-core/src/lib.rs",
+                "noble-pcc-elf-core.vir.bin",
+            ),
+            Self::PccCore => (
+                "crates/noble-pcc-core/src",
+                "crates/noble-pcc-core/src/lib.rs",
+                "noble-pcc-core.vir.bin",
+            ),
         }
+    }
+
+    pub const fn crate_src_dir(self) -> &'static str {
+        self.meta().0
     }
 
     pub const fn lib_rs_rel(self) -> &'static str {
-        match self {
-            Self::ElfCore => "crates/noble-pcc-elf-core/src/lib.rs",
-            Self::PccCore => "crates/noble-pcc-core/src/lib.rs",
-        }
+        self.meta().1
     }
 
     pub const fn vir_filename(self) -> &'static str {
-        match self {
-            Self::ElfCore => "noble-pcc-elf-core.vir.bin",
-            Self::PccCore => "noble-pcc-core.vir.bin",
-        }
+        self.meta().2
     }
 }
 
@@ -300,6 +306,16 @@ struct RungHintsMeasurement {
     smt_winner_count: usize,
 }
 
+impl RungHintsMeasurement {
+    fn empty(state: &'static str) -> Self {
+        Self {
+            state,
+            counts: BTreeMap::new(),
+            smt_winner_count: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CheckJsonSummary {
     pub complete: bool,
@@ -364,29 +380,9 @@ fn strip_simple_c_comments(src: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn match_word_at(chars: &[char], pos: usize, word: &str) -> Option<usize> {
-    if pos > 0 && is_ident_cont(chars[pos - 1]) {
-        return None;
-    }
-    let mut i = pos;
-    for expected in word.chars() {
-        if i >= chars.len() || chars[i] != expected {
-            return None;
-        }
-        i += 1;
-    }
-    if i < chars.len() && is_ident_cont(chars[i]) {
-        return None;
-    }
-    Some(i)
-}
-
-fn skip_ws(chars: &[char], mut pos: usize) -> usize {
-    while pos < chars.len() && chars[pos].is_whitespace() {
-        pos += 1;
-    }
-    pos
-}
+use crate::verify_verus::{
+    match_word as match_word_at, skip_pub_visibility, skip_ws, PubVisibility,
+};
 
 /// Return `const` item names declared in Rust source (excluding comments).
 pub fn declared_const_names(src: &str) -> BTreeSet<String> {
@@ -397,23 +393,10 @@ pub fn declared_const_names(src: &str) -> BTreeSet<String> {
         let n = chars.len();
         let mut i = skip_ws(&chars, 0);
         // Optional `pub(?:\([^)]*\))?\s+`
-        if let Some(mut after_pub) = match_word_at(&chars, i, "pub") {
-            if after_pub < n && chars[after_pub] == '(' {
-                after_pub += 1;
-                while after_pub < n && chars[after_pub] != ')' {
-                    after_pub += 1;
-                }
-                if after_pub >= n {
-                    continue;
-                }
-                after_pub += 1;
-            }
-            let after_ws = skip_ws(&chars, after_pub);
-            if after_ws > after_pub {
-                i = after_ws;
-            } else {
-                continue;
-            }
+        match skip_pub_visibility(&chars, i) {
+            PubVisibility::NotPub => {}
+            PubVisibility::Valid(next) => i = next,
+            PubVisibility::Malformed => continue,
         }
         let Some(after_const) = match_word_at(&chars, i, "const") else {
             continue;
@@ -744,39 +727,19 @@ fn collect_audited_functions_for_twin_check(
 fn read_rung_hints(mod_dir: &Path, obligations: &[Value]) -> RungHintsMeasurement {
     let path = mod_dir.join(".vermilion").join("rung-hints.json");
     if !path.is_file() {
-        return RungHintsMeasurement {
-            state: "absent",
-            counts: BTreeMap::new(),
-            smt_winner_count: 0,
-        };
+        return RungHintsMeasurement::empty("absent");
     }
     let Ok(raw) = fs::read_to_string(&path) else {
-        return RungHintsMeasurement {
-            state: "invalid",
-            counts: BTreeMap::new(),
-            smt_winner_count: 0,
-        };
+        return RungHintsMeasurement::empty("invalid");
     };
     let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return RungHintsMeasurement {
-            state: "invalid",
-            counts: BTreeMap::new(),
-            smt_winner_count: 0,
-        };
+        return RungHintsMeasurement::empty("invalid");
     };
     let Some(obj) = val.as_object() else {
-        return RungHintsMeasurement {
-            state: "invalid",
-            counts: BTreeMap::new(),
-            smt_winner_count: 0,
-        };
+        return RungHintsMeasurement::empty("invalid");
     };
     if !obj.values().all(Value::is_string) {
-        return RungHintsMeasurement {
-            state: "invalid",
-            counts: BTreeMap::new(),
-            smt_winner_count: 0,
-        };
+        return RungHintsMeasurement::empty("invalid");
     }
 
     let hashes: Vec<Option<&str>> = obligations
@@ -859,202 +822,156 @@ pub fn module_entry(repo_root: &Path, results_dir: &Path, module: &str) -> Value
     let meta_path = results_dir.join(format!("{stem}.meta.json"));
     let artifacts_present = meta_path.is_file();
 
-    let mut lowering_exit_code: Option<i64> = None;
-    let mut gen_exit_code: Option<i64> = None;
-    let mut check_exit_code: Option<i64> = None;
-    let mut audit_exit_code: Option<i64> = None;
-    let mut lowered_functions: usize = 0;
-    let mut zero_obligation_consts: usize = 0;
-    let mut obligation_bearing_functions: usize = 0;
-    let mut refused_functions: usize = 0;
-    let mut total_obligations: usize = 0;
-    let mut passed_obligations: usize = 0;
-    let mut failed_obligations: usize = 0;
-    let mut audited_verified_functions_count: usize = 0;
-    let mut audited_verified_obligations_count: usize = 0;
-    let mut functions_with_obligations: usize = 0;
-    let mut audit_passed = false;
-    let mut check_complete = false;
-    let mut rung_hints_state = "absent";
-    let mut smt_rung_winner_obligations: usize = 0;
-    let mut rung_winner_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut verified_functions: Vec<Value> = Vec::new();
-    let mut unverified_functions: Vec<Value> = Vec::new();
-    let mut refusals: Vec<Value> = Vec::new();
-    let mut coverage_failures: Vec<String> = Vec::new();
+    struct ModuleEntryState {
+        canonical: String,
+        rel: String,
+        artifacts_present: bool,
+        spec_fns_count: usize,
+        proof_fns_count: usize,
+        exec_fns_count: usize,
+        lowering_exit_code: Option<i64>,
+        gen_exit_code: Option<i64>,
+        check_exit_code: Option<i64>,
+        audit_exit_code: Option<i64>,
+        lowered_functions: usize,
+        zero_obligation_consts: usize,
+        obligation_bearing_functions: usize,
+        refused_functions: usize,
+        total_obligations: usize,
+        passed_obligations: usize,
+        failed_obligations: usize,
+        audited_verified_functions_count: usize,
+        audited_verified_obligations_count: usize,
+        functions_with_obligations: usize,
+        audit_passed: bool,
+        check_complete: bool,
+        rung_hints_state: &'static str,
+        smt_rung_winner_obligations: usize,
+        rung_winner_counts: BTreeMap<String, usize>,
+        verified_functions: Vec<Value>,
+        unverified_functions: Vec<Value>,
+        refusals: Vec<Value>,
+        coverage_failures: Vec<String>,
+    }
 
-    let build_entry = |coverage_ok: bool,
-                       coverage_failures: Vec<String>,
-                       lowering_exit_code: Option<i64>,
-                       gen_exit_code: Option<i64>,
-                       check_exit_code: Option<i64>,
-                       audit_exit_code: Option<i64>,
-                       lowered_functions: usize,
-                       zero_obligation_consts: usize,
-                       obligation_bearing_functions: usize,
-                       refused_functions: usize,
-                       total_obligations: usize,
-                       passed_obligations: usize,
-                       failed_obligations: usize,
-                       audited_verified_functions_count: usize,
-                       audited_verified_obligations_count: usize,
-                       functions_with_obligations: usize,
-                       audit_passed: bool,
-                       check_complete: bool,
-                       rung_hints_state: &str,
-                       smt_rung_winner_obligations: usize,
-                       rung_winner_counts: BTreeMap<String, usize>,
-                       verified_functions: Vec<Value>,
-                       unverified_functions: Vec<Value>,
-                       refusals: Vec<Value>| {
-        json!({
-            "module": canonical,
-            "module_path": rel,
-            "artifacts_present": artifacts_present,
-            "source_counts": {
-                "spec_fns": spec_fns_count,
-                "proof_fns": proof_fns_count,
-                "exec_fns": exec_fns_count,
-            },
-            "lowering_exit_code": lowering_exit_code,
-            "gen_exit_code": gen_exit_code,
-            "check_exit_code": check_exit_code,
-            "audit_exit_code": audit_exit_code,
-            "lowered_functions": lowered_functions,
-            "zero_obligation_consts": zero_obligation_consts,
-            "obligation_bearing_functions": obligation_bearing_functions,
-            "refused_functions": refused_functions,
-            "total_obligations": total_obligations,
-            "passed_obligations": passed_obligations,
-            "failed_obligations": failed_obligations,
-            "audited_verified_functions_count": audited_verified_functions_count,
-            "audited_verified_obligations_count": audited_verified_obligations_count,
-            "functions_with_obligations": functions_with_obligations,
-            "audit_passed": audit_passed,
-            "check_complete": check_complete,
-            "rung_hints_state": rung_hints_state,
-            "smt_rung_winner_obligations": smt_rung_winner_obligations,
-            "rung_winner_counts": rung_winner_counts,
-            "verified_functions": verified_functions,
-            "unverified_functions": unverified_functions,
-            "refusals": refusals,
-            "coverage_ok": coverage_ok,
-            "coverage_failures": coverage_failures,
-        })
+    impl ModuleEntryState {
+        fn into_json(self, coverage_ok: bool) -> Value {
+            json!({
+                "module": self.canonical,
+                "module_path": self.rel,
+                "artifacts_present": self.artifacts_present,
+                "source_counts": {
+                    "spec_fns": self.spec_fns_count,
+                    "proof_fns": self.proof_fns_count,
+                    "exec_fns": self.exec_fns_count,
+                },
+                "lowering_exit_code": self.lowering_exit_code,
+                "gen_exit_code": self.gen_exit_code,
+                "check_exit_code": self.check_exit_code,
+                "audit_exit_code": self.audit_exit_code,
+                "lowered_functions": self.lowered_functions,
+                "zero_obligation_consts": self.zero_obligation_consts,
+                "obligation_bearing_functions": self.obligation_bearing_functions,
+                "refused_functions": self.refused_functions,
+                "total_obligations": self.total_obligations,
+                "passed_obligations": self.passed_obligations,
+                "failed_obligations": self.failed_obligations,
+                "audited_verified_functions_count": self.audited_verified_functions_count,
+                "audited_verified_obligations_count": self.audited_verified_obligations_count,
+                "functions_with_obligations": self.functions_with_obligations,
+                "audit_passed": self.audit_passed,
+                "check_complete": self.check_complete,
+                "rung_hints_state": self.rung_hints_state,
+                "smt_rung_winner_obligations": self.smt_rung_winner_obligations,
+                "rung_winner_counts": self.rung_winner_counts,
+                "verified_functions": self.verified_functions,
+                "unverified_functions": self.unverified_functions,
+                "refusals": self.refusals,
+                "coverage_ok": coverage_ok,
+                "coverage_failures": self.coverage_failures,
+            })
+        }
+    }
+
+    let mut st = ModuleEntryState {
+        canonical,
+        rel,
+        artifacts_present,
+        spec_fns_count,
+        proof_fns_count,
+        exec_fns_count,
+        lowering_exit_code: None,
+        gen_exit_code: None,
+        check_exit_code: None,
+        audit_exit_code: None,
+        lowered_functions: 0,
+        zero_obligation_consts: 0,
+        obligation_bearing_functions: 0,
+        refused_functions: 0,
+        total_obligations: 0,
+        passed_obligations: 0,
+        failed_obligations: 0,
+        audited_verified_functions_count: 0,
+        audited_verified_obligations_count: 0,
+        functions_with_obligations: 0,
+        audit_passed: false,
+        check_complete: false,
+        rung_hints_state: "absent",
+        smt_rung_winner_obligations: 0,
+        rung_winner_counts: BTreeMap::new(),
+        verified_functions: Vec::new(),
+        unverified_functions: Vec::new(),
+        refusals: Vec::new(),
+        coverage_failures: Vec::new(),
     };
 
-    if !artifacts_present {
-        coverage_failures.push("missing_module_artifacts".to_string());
-        return build_entry(
-            false,
-            coverage_failures,
-            lowering_exit_code,
-            gen_exit_code,
-            check_exit_code,
-            audit_exit_code,
-            lowered_functions,
-            zero_obligation_consts,
-            obligation_bearing_functions,
-            refused_functions,
-            total_obligations,
-            passed_obligations,
-            failed_obligations,
-            audited_verified_functions_count,
-            audited_verified_obligations_count,
-            functions_with_obligations,
-            audit_passed,
-            check_complete,
-            rung_hints_state,
-            smt_rung_winner_obligations,
-            rung_winner_counts,
-            verified_functions,
-            unverified_functions,
-            refusals,
-        );
+    if !st.artifacts_present {
+        st.coverage_failures
+            .push("missing_module_artifacts".to_string());
+        return st.into_json(false);
     }
 
     let meta_val = fs::read_to_string(&meta_path)
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-    let Some(meta_obj) = meta_val.as_ref().and_then(Value::as_object) else {
-        coverage_failures.push("invalid_module_metadata".to_string());
-        return build_entry(
-            false,
-            coverage_failures,
-            lowering_exit_code,
-            gen_exit_code,
-            check_exit_code,
-            audit_exit_code,
-            lowered_functions,
-            zero_obligation_consts,
-            obligation_bearing_functions,
-            refused_functions,
-            total_obligations,
-            passed_obligations,
-            failed_obligations,
-            audited_verified_functions_count,
-            audited_verified_obligations_count,
-            functions_with_obligations,
-            audit_passed,
-            check_complete,
-            rung_hints_state,
-            smt_rung_winner_obligations,
-            rung_winner_counts,
-            verified_functions,
-            unverified_functions,
-            refusals,
-        );
-    };
-    let Some(mod_dir_str) = meta_obj.get("mod_dir").and_then(Value::as_str) else {
-        coverage_failures.push("invalid_module_metadata".to_string());
-        return build_entry(
-            false,
-            coverage_failures,
-            lowering_exit_code,
-            gen_exit_code,
-            check_exit_code,
-            audit_exit_code,
-            lowered_functions,
-            zero_obligation_consts,
-            obligation_bearing_functions,
-            refused_functions,
-            total_obligations,
-            passed_obligations,
-            failed_obligations,
-            audited_verified_functions_count,
-            audited_verified_obligations_count,
-            functions_with_obligations,
-            audit_passed,
-            check_complete,
-            rung_hints_state,
-            smt_rung_winner_obligations,
-            rung_winner_counts,
-            verified_functions,
-            unverified_functions,
-            refusals,
-        );
+    let Some((meta_obj, mod_dir_str)) =
+        meta_val
+            .as_ref()
+            .and_then(Value::as_object)
+            .and_then(|obj| {
+                obj.get("mod_dir")
+                    .and_then(Value::as_str)
+                    .map(|dir| (obj, dir))
+            })
+    else {
+        st.coverage_failures
+            .push("invalid_module_metadata".to_string());
+        return st.into_json(false);
     };
     let mod_dir = PathBuf::from(mod_dir_str);
 
-    if meta_obj.get("module").and_then(Value::as_str) != Some(canonical.as_str()) {
-        coverage_failures.push("module_identity_mismatch".to_string());
+    if meta_obj.get("module").and_then(Value::as_str) != Some(st.canonical.as_str()) {
+        st.coverage_failures
+            .push("module_identity_mismatch".to_string());
     }
-    lowering_exit_code = opt_int(meta_obj.get("lowering_exit"));
-    gen_exit_code = opt_int(meta_obj.get("gen_exit"));
-    check_exit_code = opt_int(meta_obj.get("check_exit"));
-    audit_exit_code = opt_int(meta_obj.get("audit_exit"));
+    st.lowering_exit_code = opt_int(meta_obj.get("lowering_exit"));
+    st.gen_exit_code = opt_int(meta_obj.get("gen_exit"));
+    st.check_exit_code = opt_int(meta_obj.get("check_exit"));
+    st.audit_exit_code = opt_int(meta_obj.get("audit_exit"));
 
     let mod_ir = mod_dir.join(format!("{stem}.ir.sexp"));
     if mod_ir.is_file() {
         if let Ok(ir_text) = read_text_lossy(&mod_ir) {
-            lowered_functions = ir_text.matches("(function (id ").count();
+            st.lowered_functions = ir_text.matches("(function (id ").count();
             let empty_consts: Vec<String> = find_empty_body_ir_fns(&ir_text)
                 .into_iter()
                 .filter(|name| const_names.contains(name))
                 .collect();
-            zero_obligation_consts = empty_consts.len();
-            obligation_bearing_functions = lowered_functions.saturating_sub(zero_obligation_consts);
-            refused_functions = ir_text.matches("(refused (id ").count();
+            st.zero_obligation_consts = empty_consts.len();
+            st.obligation_bearing_functions = st
+                .lowered_functions
+                .saturating_sub(st.zero_obligation_consts);
+            st.refused_functions = ir_text.matches("(refused (id ").count();
         }
     }
 
@@ -1068,7 +985,7 @@ pub fn module_entry(repo_root: &Path, results_dir: &Path, module: &str) -> Value
                     obligations = arr.clone();
                 }
                 if let Some(refused_arr) = manifest.get("refused").and_then(Value::as_array) {
-                    refusals = refused_arr
+                    st.refusals = refused_arr
                         .iter()
                         .map(|r| {
                             json!({
@@ -1099,7 +1016,7 @@ pub fn module_entry(repo_root: &Path, results_dir: &Path, module: &str) -> Value
                 {
                     chk_ok = false;
                 }
-                check_complete = chk_ok;
+                st.check_complete = chk_ok;
 
                 let mut by_fn: BTreeMap<String, (usize, usize)> = BTreeMap::new();
                 for o in &obligations {
@@ -1111,19 +1028,20 @@ pub fn module_entry(repo_root: &Path, results_dir: &Path, module: &str) -> Value
                     let name = o.get("name").and_then(Value::as_str).unwrap_or("");
                     let counts = by_fn.entry(ns).or_insert((0, 0));
                     counts.0 += 1;
-                    if !check_complete || check_summary.failed_obligations.contains(name) {
+                    if !st.check_complete || check_summary.failed_obligations.contains(name) {
                         counts.1 += 1;
                     }
                 }
 
-                total_obligations = obligations.len();
-                functions_with_obligations = by_fn.len();
-                if check_complete {
-                    failed_obligations = check_summary.failed_obligations.len();
-                    passed_obligations = total_obligations.saturating_sub(failed_obligations);
+                st.total_obligations = obligations.len();
+                st.functions_with_obligations = by_fn.len();
+                if st.check_complete {
+                    st.failed_obligations = check_summary.failed_obligations.len();
+                    st.passed_obligations =
+                        st.total_obligations.saturating_sub(st.failed_obligations);
                 } else {
-                    failed_obligations = total_obligations;
-                    passed_obligations = 0;
+                    st.failed_obligations = st.total_obligations;
+                    st.passed_obligations = 0;
                 }
 
                 let mut verified_fns_raw: Vec<(String, usize)> = Vec::new();
@@ -1152,12 +1070,12 @@ pub fn module_entry(repo_root: &Path, results_dir: &Path, module: &str) -> Value
                     }
                 }
 
-                let audit_ok = !verified_fns_raw.is_empty() && audit_exit_code == Some(0);
-                audit_passed = audit_ok;
+                let audit_ok = !verified_fns_raw.is_empty() && st.audit_exit_code == Some(0);
+                st.audit_passed = audit_ok;
                 if audit_ok {
-                    audited_verified_functions_count = verified_fns_raw.len();
-                    audited_verified_obligations_count = verified_obls_sum;
-                    verified_functions = verified_fns_raw
+                    st.audited_verified_functions_count = verified_fns_raw.len();
+                    st.audited_verified_obligations_count = verified_obls_sum;
+                    st.verified_functions = verified_fns_raw
                         .into_iter()
                         .map(|(f, obls)| json!({ "function": f, "obligations": obls }))
                         .collect();
@@ -1176,80 +1094,49 @@ pub fn module_entry(repo_root: &Path, results_dir: &Path, module: &str) -> Value
                     }
                 }
                 unverified_fns_raw.sort_by(|a, b| a.0.cmp(&b.0));
-                unverified_functions = unverified_fns_raw.into_iter().map(|(_, v)| v).collect();
+                st.unverified_functions = unverified_fns_raw.into_iter().map(|(_, v)| v).collect();
             }
         }
     }
 
     let hints = read_rung_hints(&mod_dir, &obligations);
-    rung_hints_state = hints.state;
-    smt_rung_winner_obligations = hints.smt_winner_count;
-    rung_winner_counts = hints.counts;
+    st.rung_hints_state = hints.state;
+    st.smt_rung_winner_obligations = hints.smt_winner_count;
+    st.rung_winner_counts = hints.counts;
 
-    if lowering_exit_code != Some(0) {
-        coverage_failures.push("lowering_failed".to_string());
+    let failure_checks: [(bool, &str); 12] = [
+        (st.lowering_exit_code != Some(0), "lowering_failed"),
+        (st.lowered_functions == 0, "no_lowered_functions"),
+        (st.gen_exit_code != Some(0), "vc_generation_failed"),
+        (st.check_exit_code != Some(0), "kernel_check_failed"),
+        (!st.check_complete, "kernel_check_incomplete"),
+        (st.audit_exit_code != Some(0), "twin_audit_failed"),
+        (st.total_obligations == 0, "empty_obligation_coverage"),
+        (st.failed_obligations > 0, "failed_obligations"),
+        (
+            st.audited_verified_functions_count == 0,
+            "no_audited_functions",
+        ),
+        (
+            st.obligation_bearing_functions != st.functions_with_obligations,
+            "incomplete_function_coverage",
+        ),
+        (
+            st.audited_verified_obligations_count != st.total_obligations,
+            "unaudited_obligations",
+        ),
+        (
+            st.refused_functions > 0 || !st.refusals.is_empty(),
+            "refused_functions",
+        ),
+    ];
+    for (failed, code) in failure_checks {
+        if failed {
+            st.coverage_failures.push(code.to_string());
+        }
     }
-    if lowered_functions == 0 {
-        coverage_failures.push("no_lowered_functions".to_string());
-    }
-    if gen_exit_code != Some(0) {
-        coverage_failures.push("vc_generation_failed".to_string());
-    }
-    if check_exit_code != Some(0) {
-        coverage_failures.push("kernel_check_failed".to_string());
-    }
-    if !check_complete {
-        coverage_failures.push("kernel_check_incomplete".to_string());
-    }
-    if audit_exit_code != Some(0) {
-        coverage_failures.push("twin_audit_failed".to_string());
-    }
-    if total_obligations == 0 {
-        coverage_failures.push("empty_obligation_coverage".to_string());
-    }
-    if failed_obligations > 0 {
-        coverage_failures.push("failed_obligations".to_string());
-    }
-    if audited_verified_functions_count == 0 {
-        coverage_failures.push("no_audited_functions".to_string());
-    }
-    if obligation_bearing_functions != functions_with_obligations {
-        coverage_failures.push("incomplete_function_coverage".to_string());
-    }
-    if audited_verified_obligations_count != total_obligations {
-        coverage_failures.push("unaudited_obligations".to_string());
-    }
-    if refused_functions > 0 || !refusals.is_empty() {
-        coverage_failures.push("refused_functions".to_string());
-    }
-    let coverage_ok = coverage_failures.is_empty();
-
-    build_entry(
-        coverage_ok,
-        coverage_failures,
-        lowering_exit_code,
-        gen_exit_code,
-        check_exit_code,
-        audit_exit_code,
-        lowered_functions,
-        zero_obligation_consts,
-        obligation_bearing_functions,
-        refused_functions,
-        total_obligations,
-        passed_obligations,
-        failed_obligations,
-        audited_verified_functions_count,
-        audited_verified_obligations_count,
-        functions_with_obligations,
-        audit_passed,
-        check_complete,
-        rung_hints_state,
-        smt_rung_winner_obligations,
-        rung_winner_counts,
-        verified_functions,
-        unverified_functions,
-        refusals,
-    )
+    let coverage_ok = st.coverage_failures.is_empty();
+    st.into_json(coverage_ok)
 }
 
 pub fn build_report(

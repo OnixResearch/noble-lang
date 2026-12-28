@@ -33,11 +33,28 @@ fn werr(code: &'static str, msg: impl Into<String>) -> WitnessCheckError {
 
 fn decode_strict_hex_32(hex: &str, field: &str) -> Result<[u8; 32], WitnessCheckError> {
     if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return Err(werr("E_WITNESS_INVALID_HEX", format!("field `{field}` must be 64 lowercase hex chars, got len {}", hex.len())));
+        return Err(werr(
+            "E_WITNESS_INVALID_HEX",
+            format!(
+                "field `{field}` must be 64 lowercase hex chars, got len {}",
+                hex.len()
+            ),
+        ));
     }
-    let raw = decode_hex(hex).map_err(|e| werr("E_WITNESS_INVALID_HEX", format!("field `{field}` hex decode failed: {e}")))?;
+    let raw = decode_hex(hex).map_err(|e| {
+        werr(
+            "E_WITNESS_INVALID_HEX",
+            format!("field `{field}` hex decode failed: {e}"),
+        )
+    })?;
     if raw.len() != 32 {
-        return Err(werr("E_WITNESS_INVALID_HEX", format!("field `{field}` decoded to {} bytes (expected 32)", raw.len())));
+        return Err(werr(
+            "E_WITNESS_INVALID_HEX",
+            format!(
+                "field `{field}` decoded to {} bytes (expected 32)",
+                raw.len()
+            ),
+        ));
     }
     let mut out = [0u8; 32];
     out.copy_from_slice(&raw);
@@ -64,14 +81,24 @@ pub const DEFAULT_MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_NSSA_INPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HINTS_JSON_BYTES: usize = 4 * 1024 * 1024;
 
-fn read_file_bounded(path: &str, max_bytes: usize, flag_label: &str) -> Result<Vec<u8>, WitnessCheckError> {
+fn read_file_bounded(
+    path: &str,
+    max_bytes: usize,
+    flag_label: &str,
+) -> Result<Vec<u8>, WitnessCheckError> {
     let file = fs::File::open(path)
         .map_err(|e| werr("E_IO", format!("failed opening {flag_label} `{path}`: {e}")))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| werr("E_IO", format!("fstat failed for {flag_label} `{path}`: {e}")))?;
+    let meta = file.metadata().map_err(|e| {
+        werr(
+            "E_IO",
+            format!("fstat failed for {flag_label} `{path}`: {e}"),
+        )
+    })?;
     if !meta.is_file() {
-        return Err(werr("E_IO", format!("{flag_label} `{path}` must be a regular file")));
+        return Err(werr(
+            "E_IO",
+            format!("{flag_label} `{path}` must be a regular file"),
+        ));
     }
     let mut buf = Vec::new();
     let limit = (max_bytes as u64).saturating_add(1);
@@ -238,13 +265,14 @@ fn map_vcgen_err(err: VcGenRefineError) -> WitnessCheckError {
     WitnessCheckError::new(err.code, err.message)
 }
 
-fn extract_bound_directive_from_source(source: &str) -> Result<Option<(u64, u64)>, WitnessCheckError> {
+fn extract_bound_directive_from_source(
+    source: &str,
+) -> Result<Option<(u64, u64)>, WitnessCheckError> {
     for raw_line in source.lines() {
-        let no_comment = match raw_line.split_once("//") {
-            Some((before, _)) => before,
-            None => raw_line,
-        };
-        let line = no_comment.trim();
+        let line = raw_line
+            .split_once("//")
+            .map_or(raw_line, |(before, _)| before)
+            .trim();
         if let Some(rest) = line.strip_prefix("@bound ") {
             let compact: String = rest.chars().filter(|c| !c.is_ascii_whitespace()).collect();
             let Some((lhs, rhs)) = compact.split_once("*S+") else {
@@ -253,12 +281,18 @@ fn extract_bound_directive_from_source(source: &str) -> Result<Option<(u64, u64)
                     format!("malformed `@bound` directive `{rest}` (expected `<A> * S + <B>`)"),
                 ));
             };
-            let a = lhs
-                .parse::<u64>()
-                .map_err(|_| werr(E_VCGEN_BOUND_MISMATCH, format!("invalid `@bound` slope `{lhs}`")))?;
-            let b = rhs
-                .parse::<u64>()
-                .map_err(|_| werr(E_VCGEN_BOUND_MISMATCH, format!("invalid `@bound` offset `{rhs}`")))?;
+            let a = lhs.parse::<u64>().map_err(|_| {
+                werr(
+                    E_VCGEN_BOUND_MISMATCH,
+                    format!("invalid `@bound` slope `{lhs}`"),
+                )
+            })?;
+            let b = rhs.parse::<u64>().map_err(|_| {
+                werr(
+                    E_VCGEN_BOUND_MISMATCH,
+                    format!("invalid `@bound` offset `{rhs}`"),
+                )
+            })?;
             return Ok(Some((a, b)));
         }
     }
@@ -513,10 +547,16 @@ fn check_cli_flags(rest: &[String], value_flags: &[&str]) -> Result<(), WitnessC
         let tok = rest[idx].as_str();
         if value_flags.contains(&tok) {
             if !seen.insert(tok) {
-                return Err(werr("E_USAGE", format!("certify-native-refine: duplicate flag `{tok}`")));
+                return Err(werr(
+                    "E_USAGE",
+                    format!("certify-native-refine: duplicate flag `{tok}`"),
+                ));
             }
             if idx + 1 >= rest.len() {
-                return Err(werr("E_USAGE", format!("certify-native-refine: flag `{tok}` requires a value")));
+                return Err(werr(
+                    "E_USAGE",
+                    format!("certify-native-refine: flag `{tok}` requires a value"),
+                ));
             }
             idx = idx.saturating_add(2);
         } else {
@@ -553,8 +593,12 @@ pub fn run_certify_native_refine_cli(
         cli_arg_val_checked(rest, flag).map_err(|e| werr("E_USAGE", e.message))
     };
     let req_str = |flag: &str| -> Result<String, WitnessCheckError> {
-        opt_str(flag)?
-            .ok_or_else(|| werr("E_USAGE", format!("certify-native-refine requires {flag} <VALUE>")))
+        opt_str(flag)?.ok_or_else(|| {
+            werr(
+                "E_USAGE",
+                format!("certify-native-refine requires {flag} <VALUE>"),
+            )
+        })
     };
 
     let nssa_path = req_str("--nssa")?;
@@ -562,8 +606,10 @@ pub fn run_certify_native_refine_cli(
     let hints_path = req_str("--hints-json")?;
     let export_path = opt_str("--export-ndjson")?;
     let out_receipt_path = opt_str("--out-receipt")?;
-    let bound_a = parse_opt_u64_checked(rest, "--bound-a").map_err(|e| werr("E_USAGE", e.message))?;
-    let bound_b = parse_opt_u64_checked(rest, "--bound-b").map_err(|e| werr("E_USAGE", e.message))?;
+    let bound_a =
+        parse_opt_u64_checked(rest, "--bound-a").map_err(|e| werr("E_USAGE", e.message))?;
+    let bound_b =
+        parse_opt_u64_checked(rest, "--bound-b").map_err(|e| werr("E_USAGE", e.message))?;
     let bound_max_s = parse_opt_u64_checked(rest, "--bound-max-s")
         .map_err(|e| werr("E_USAGE", e.message))?
         .unwrap_or(DEFAULT_BOUND_MAX_S);
@@ -573,13 +619,25 @@ pub fn run_certify_native_refine_cli(
     let expected_bound_hex = opt_str("--expected-certified-bound-blake3")?;
 
     let nssa_bytes = read_file_bounded(&nssa_path, MAX_NSSA_INPUT_BYTES, "--nssa")?;
-    let nssa_source = String::from_utf8(nssa_bytes)
-        .map_err(|e| werr("E_IO", format!("--nssa `{nssa_path}` is not valid UTF-8: {e}")))?;
+    let nssa_source = String::from_utf8(nssa_bytes).map_err(|e| {
+        werr(
+            "E_IO",
+            format!("--nssa `{nssa_path}` is not valid UTF-8: {e}"),
+        )
+    })?;
     let hints_bytes = read_file_bounded(&hints_path, MAX_HINTS_JSON_BYTES, "--hints-json")?;
-    let hints_json = String::from_utf8(hints_bytes)
-        .map_err(|e| werr("E_IO", format!("--hints-json `{hints_path}` is not valid UTF-8: {e}")))?;
+    let hints_json = String::from_utf8(hints_bytes).map_err(|e| {
+        werr(
+            "E_IO",
+            format!("--hints-json `{hints_path}` is not valid UTF-8: {e}"),
+        )
+    })?;
     let export_bytes = match export_path {
-        Some(p) => Some(read_file_bounded(&p, DEFAULT_MAX_EXPORT_BYTES, "--export-ndjson")?),
+        Some(p) => Some(read_file_bounded(
+            &p,
+            DEFAULT_MAX_EXPORT_BYTES,
+            "--export-ndjson",
+        )?),
         None => None,
     };
 
@@ -598,8 +656,12 @@ pub fn run_certify_native_refine_cli(
     if let Some(out_path) = out_receipt_path {
         let json = serde_json::to_string_pretty(&verdict)
             .map_err(|e| werr("E_IO", format!("failed serializing receipt JSON: {e}")))?;
-        fs::write(&out_path, json)
-            .map_err(|e| werr("E_IO", format!("failed writing --out-receipt `{out_path}`: {e}")))?;
+        fs::write(&out_path, json).map_err(|e| {
+            werr(
+                "E_IO",
+                format!("failed writing --out-receipt `{out_path}`: {e}"),
+            )
+        })?;
     }
 
     Ok(verdict)

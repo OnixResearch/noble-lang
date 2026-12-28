@@ -590,7 +590,102 @@ fn is_forbidden_witness_type(ident: &str) -> bool {
     EXACT_WITNESS_PREFIXES.iter().any(|p| ident.starts_with(p))
 }
 
-pub fn scan_witness_deserialize(src: &str) -> Vec<String> {
+pub fn skip_ascii_ws(bytes: &[u8], pos: usize) -> usize {
+    bytes[pos..]
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(bytes.len(), |d| pos + d)
+}
+
+fn match_ws_separated_tokens(s: &str, mut pos: usize, tokens: &[&str]) -> Option<usize> {
+    let bytes = s.as_bytes();
+    for tok in tokens {
+        pos = skip_ascii_ws(bytes, pos);
+        if !s[pos..].starts_with(tok) {
+            return None;
+        }
+        pos += tok.len();
+    }
+    Some(pos)
+}
+
+fn require_non_empty<T>(items: &[T], msg: impl FnOnce() -> String) -> Result<(), String> {
+    if items.is_empty() {
+        Err(msg())
+    } else {
+        Ok(())
+    }
+}
+
+fn scan_files_for_matching_lines(
+    root: &Path,
+    files: &[PathBuf],
+    gate: &str,
+    pred: impl Fn(&str) -> bool,
+    hits: &mut Vec<String>,
+) -> Result<(), String> {
+    for f in files {
+        let text = fs::read_to_string(f)
+            .map_err(|e| format!("{gate} failed reading {}: {e}", f.display()))?;
+        for (idx, line) in text.lines().enumerate() {
+            if pred(line) {
+                hits.push(format!("{}:{}: {}", rel_str(root, f), idx + 1, line.trim()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn count_workflow_ncl_files(root: &Path, err_prefix: &str) -> Result<usize, String> {
+    let wf_dir = root.join("workflows");
+    let mut workflow_ncls = 0usize;
+    if wf_dir.is_dir() {
+        for entry in fs::read_dir(&wf_dir)
+            .map_err(|e| format!("{err_prefix}read_dir {} failed: {e}", wf_dir.display()))?
+        {
+            let entry = entry.map_err(|e| format!("{err_prefix}read_dir entry failed: {e}"))?;
+            if entry.path().extension().and_then(|s| s.to_str()) == Some("ncl") {
+                workflow_ncls += 1;
+            }
+        }
+    }
+    Ok(workflow_ncls)
+}
+
+fn push_retired_symbol_hits(
+    rel: &str,
+    src: &str,
+    symbols: &[&str],
+    code: &str,
+    desc: &str,
+    violations: &mut Vec<String>,
+) {
+    for sym in symbols {
+        if src.contains(sym) {
+            violations.push(format!("{code}: `{rel}` references {desc} `{sym}`"));
+        }
+    }
+}
+
+fn lean_ident_str(kind: &LeanTokKind) -> Option<&str> {
+    match kind {
+        LeanTokKind::Ident(s) | LeanTokKind::GuillemetIdent(s) => Some(s.as_str()),
+        LeanTokKind::AtLBracket
+        | LeanTokKind::LBracket
+        | LeanTokKind::RBracket
+        | LeanTokKind::LParen
+        | LeanTokKind::RParen
+        | LeanTokKind::LBrace
+        | LeanTokKind::RBrace
+        | LeanTokKind::Comma
+        | LeanTokKind::Dot
+        | LeanTokKind::Newline
+        | LeanTokKind::Literal
+        | LeanTokKind::Other(_) => None,
+    }
+}
+
+fn scan_witness_deserialize(src: &str) -> Vec<String> {
     let mut hits = Vec::new();
     let bytes = src.as_bytes();
     let mut search_from = 0usize;
@@ -612,10 +707,7 @@ pub fn scan_witness_deserialize(src: &str) -> Vec<String> {
             continue;
         }
 
-        let mut pos = close_paren + 2;
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
+        let mut pos = skip_ascii_ws(bytes, close_paren + 2);
 
         // Skip zero or more intervening `#[...]` attributes.
         while pos + 1 < bytes.len() && bytes[pos] == b'#' && bytes[pos + 1] == b'[' {
@@ -623,10 +715,7 @@ pub fn scan_witness_deserialize(src: &str) -> Vec<String> {
                 pos = bytes.len();
                 break;
             };
-            pos = pos + 2 + end_bracket_rel + 1;
-            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-                pos += 1;
-            }
+            pos = skip_ascii_ws(bytes, pos + 2 + end_bracket_rel + 1);
         }
 
         // Expect `pub` + whitespace + (`struct` | `enum`) + whitespace + `<Ident>`.
@@ -635,9 +724,7 @@ pub fn scan_witness_deserialize(src: &str) -> Vec<String> {
         }
         pos += 3;
         let ws1_start = pos;
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
+        pos = skip_ascii_ws(bytes, pos);
         if pos == ws1_start {
             continue;
         }
@@ -649,9 +736,7 @@ pub fn scan_witness_deserialize(src: &str) -> Vec<String> {
             continue;
         }
         let ws2_start = pos;
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
+        pos = skip_ascii_ws(bytes, pos);
         if pos == ws2_start {
             continue;
         }
@@ -727,20 +812,13 @@ fn gate4_zero_join_dom_html(root: &Path) -> Result<String, String> {
         return Err("gate4 scanned zero files under tools/noble-wasm-unikernel/join/".to_string());
     }
     let mut hits = Vec::new();
-    for f in files {
-        let text = fs::read_to_string(&f)
-            .map_err(|e| format!("gate4 failed reading {}: {e}", f.display()))?;
-        for (idx, line) in text.lines().enumerate() {
-            if line_has_forbidden_dom_html(line) {
-                hits.push(format!(
-                    "{}:{}: {}",
-                    rel_str(root, &f),
-                    idx + 1,
-                    line.trim()
-                ));
-            }
-        }
-    }
+    scan_files_for_matching_lines(
+        root,
+        &files,
+        "gate4",
+        line_has_forbidden_dom_html,
+        &mut hits,
+    )?;
     fail_on_hits(
         &hits,
         "",
@@ -828,17 +906,11 @@ fn extract_flake_tk_modules(flake_src: &str) -> Vec<String> {
         if idx > 0 && (is_ascii_ident_byte(bytes[idx - 1]) || bytes[idx - 1] == b'-') {
             continue;
         }
-        let mut pos = idx + 4;
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
+        let mut pos = skip_ascii_ws(bytes, idx + 4);
         if pos >= bytes.len() || bytes[pos] != b'=' {
             continue;
         }
-        pos += 1;
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
+        pos = skip_ascii_ws(bytes, pos + 1);
         if pos >= bytes.len() || bytes[pos] != b'"' {
             continue;
         }
@@ -855,10 +927,7 @@ fn extract_flake_tk_modules(flake_src: &str) -> Vec<String> {
         if mod_end - mod_start < 2 || pos >= bytes.len() || bytes[pos] != b'"' {
             continue;
         }
-        pos += 1;
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
+        pos = skip_ascii_ws(bytes, pos + 1);
         if pos < bytes.len() && bytes[pos] == b';' {
             mods.insert(flake_src[mod_start..mod_end].to_string());
         }
@@ -1059,20 +1128,13 @@ fn gate8_zero_synthetic_verified(root: &Path) -> Result<String, String> {
         if files.is_empty() {
             return Err(format!("gate8 scanned zero files under {dir_rel}"));
         }
-        for f in files {
-            let text = fs::read_to_string(&f)
-                .map_err(|e| format!("gate8 failed reading {}: {e}", f.display()))?;
-            for (idx, line) in text.lines().enumerate() {
-                if line_has_synthetic_verified(line) {
-                    hits.push(format!(
-                        "{}:{}: {}",
-                        rel_str(root, &f),
-                        idx + 1,
-                        line.trim()
-                    ));
-                }
-            }
-        }
+        scan_files_for_matching_lines(
+            root,
+            &files,
+            "gate8",
+            line_has_synthetic_verified,
+            &mut hits,
+        )?;
     }
     fail_on_hits(
         &hits,
@@ -1107,182 +1169,11 @@ fn gate9_agents_md_size(root: &Path) -> Result<String, String> {
 // Gate 10: Downward production-LOC ceiling ratchet on crates/noble-pcc/src/
 // ============================================================================
 
-fn find_char_subslice(haystack: &[char], needle: &[char], from: usize) -> Option<usize> {
-    if needle.is_empty() || from + needle.len() > haystack.len() {
-        return None;
-    }
-    haystack[from..]
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|rel| from + rel)
-}
-
 /// Rust-aware production-LOC counter (excludes `#[cfg(test)]` items via comment/string/raw-string
 /// lexing, matching `scripts/check-tcb-hygiene.sh` bit-for-bit).
 pub fn count_prod_loc(src: &str) -> (usize, usize) {
-    let chars: Vec<char> = src.chars().collect();
-    let n = chars.len();
-    let mut code_chars = chars.clone();
-    let mut i = 0usize;
-
-    while i < n {
-        let ch = chars[i];
-        if ch == '/' && i + 1 < n && chars[i + 1] == '/' {
-            while i < n && chars[i] != '\n' {
-                code_chars[i] = ' ';
-                i += 1;
-            }
-            continue;
-        }
-        if ch == '/' && i + 1 < n && chars[i + 1] == '*' {
-            let mut depth = 1usize;
-            code_chars[i] = ' ';
-            code_chars[i + 1] = ' ';
-            i += 2;
-            while i < n && depth > 0 {
-                if chars[i] == '/' && i + 1 < n && chars[i + 1] == '*' {
-                    depth += 1;
-                    code_chars[i] = ' ';
-                    code_chars[i + 1] = ' ';
-                    i += 2;
-                } else if chars[i] == '*' && i + 1 < n && chars[i + 1] == '/' {
-                    depth -= 1;
-                    code_chars[i] = ' ';
-                    code_chars[i + 1] = ' ';
-                    i += 2;
-                } else {
-                    if chars[i] != '\n' {
-                        code_chars[i] = ' ';
-                    }
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if ch == 'r' || (ch == 'b' && i + 1 < n && chars[i + 1] == 'r') {
-            let mut j = i + if ch == 'b' { 2 } else { 1 };
-            let mut hashes = 0usize;
-            while j < n && chars[j] == '#' {
-                hashes += 1;
-                j += 1;
-            }
-            if j < n
-                && chars[j] == '"'
-                && (i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_'))
-            {
-                for slot in &mut code_chars[i..=j] {
-                    *slot = ' ';
-                }
-                i = j + 1;
-                let mut end_seq = Vec::with_capacity(1 + hashes);
-                end_seq.push('"');
-                for _ in 0..hashes {
-                    end_seq.push('#');
-                }
-                let stop = match find_char_subslice(&chars, &end_seq, i) {
-                    Some(end_pos) => end_pos + end_seq.len(),
-                    None => n,
-                };
-                for k in i..stop {
-                    if chars[k] != '\n' {
-                        code_chars[k] = ' ';
-                    }
-                }
-                i = stop;
-                continue;
-            }
-        }
-        if ch == '"' {
-            code_chars[i] = ' ';
-            i += 1;
-            while i < n {
-                let c = chars[i];
-                if c == '\\' && i + 1 < n {
-                    if chars[i] != '\n' {
-                        code_chars[i] = ' ';
-                    }
-                    if chars[i + 1] != '\n' {
-                        code_chars[i + 1] = ' ';
-                    }
-                    i += 2;
-                } else if c == '"' {
-                    code_chars[i] = ' ';
-                    i += 1;
-                    break;
-                } else {
-                    if c != '\n' {
-                        code_chars[i] = ' ';
-                    }
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if ch == '\'' && i + 2 < n {
-            if chars[i + 1] == '\\' {
-                let mut k = i + 2;
-                while k < n && chars[k] != '\n' && chars[k] != '\'' {
-                    k += 1;
-                }
-                if k < n && chars[k] == '\'' {
-                    for slot in &mut code_chars[i..=k] {
-                        *slot = ' ';
-                    }
-                    i = k + 1;
-                    continue;
-                }
-            } else if chars[i + 2] == '\'' {
-                code_chars[i] = ' ';
-                code_chars[i + 1] = ' ';
-                code_chars[i + 2] = ' ';
-                i += 3;
-                continue;
-            }
-        }
-        i += 1;
-    }
-
-    let cleaned: String = code_chars.into_iter().collect();
-    let total = src.lines().count();
-    let mut prod = 0usize;
-    let mut in_cfg_test = false;
-    let mut awaiting_item = false;
-    let mut brace_depth: isize = 0;
-
-    for clean in cleaned.lines() {
-        let cs = clean.trim();
-        if !in_cfg_test && !awaiting_item {
-            if cs.starts_with("#[cfg(test)]") {
-                awaiting_item = true;
-                continue;
-            }
-            prod += 1;
-            continue;
-        }
-        let opens = clean.bytes().filter(|&b| b == b'{').count() as isize;
-        let closes = clean.bytes().filter(|&b| b == b'}').count() as isize;
-        if awaiting_item {
-            if opens > 0 {
-                in_cfg_test = true;
-                awaiting_item = false;
-                brace_depth = opens - closes;
-                if brace_depth <= 0 {
-                    in_cfg_test = false;
-                    brace_depth = 0;
-                }
-            } else if cs.ends_with(';') {
-                awaiting_item = false;
-            }
-        } else if in_cfg_test {
-            brace_depth += opens - closes;
-            if brace_depth <= 0 {
-                in_cfg_test = false;
-                brace_depth = 0;
-            }
-        }
-    }
-
-    (total, prod)
+    let counts = noble_ci_gates::tcb_footprint::count_rust_loc(src);
+    (counts.total_loc, counts.prod_loc)
 }
 
 fn measure_crate_src_prod_loc(root: &Path, rel_dir: &str) -> Result<(usize, usize, usize), String> {
@@ -1418,18 +1309,7 @@ pub(crate) fn measure_tools_and_workflow_counts(
             }
         }
     }
-    let wf_dir = root.join("workflows");
-    let mut workflow_ncls = 0usize;
-    if wf_dir.is_dir() {
-        for entry in fs::read_dir(&wf_dir)
-            .map_err(|e| format!("read_dir {} failed: {e}", wf_dir.display()))?
-        {
-            let entry = entry.map_err(|e| format!("read_dir entry failed: {e}"))?;
-            if entry.path().extension().and_then(|s| s.to_str()) == Some("ncl") {
-                workflow_ncls += 1;
-            }
-        }
-    }
+    let workflow_ncls = count_workflow_ncl_files(root, "")?;
     Ok((top_dirs, crate_manifests, workflow_ncls))
 }
 
@@ -1958,36 +1838,10 @@ fn scan_rust_zero_posix_tokens(prod: &str) -> Vec<String> {
     let mut from = 0usize;
     while let Some(rel) = prod[from..].find("#[") {
         let start = from + rel;
-        let mut pos = start + 2;
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        if prod[pos..].starts_with("cfg") {
-            pos += 3;
-            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-                pos += 1;
-            }
-            if pos < bytes.len() && bytes[pos] == b'(' {
-                pos += 1;
-                while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-                    pos += 1;
-                }
-                if prod[pos..].starts_with("unix") {
-                    pos += 4;
-                    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-                        pos += 1;
-                    }
-                    if pos < bytes.len() && bytes[pos] == b')' {
-                        pos += 1;
-                        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-                            pos += 1;
-                        }
-                        if pos < bytes.len() && bytes[pos] == b']' {
-                            hits.push(prod[start..=pos].to_string());
-                        }
-                    }
-                }
-            }
+        if let Some(end) =
+            match_ws_separated_tokens(prod, start + 2, &["cfg", "(", "unix", ")", "]"])
+        {
+            hits.push(prod[start..end].to_string());
         }
         from = start + 2;
     }
@@ -2199,75 +2053,11 @@ fn gate12_js_website_closure(root: &Path) -> Result<String, String> {
 // ============================================================================
 
 fn strip_rust_comments_keep_strings(src: &str) -> String {
-    let chars: Vec<char> = src.chars().collect();
-    let n = chars.len();
-    let mut out = String::with_capacity(src.len());
-    let mut i = 0usize;
-
-    while i < n {
-        let ch = chars[i];
-        if ch == '/' && i + 1 < n && chars[i + 1] == '/' {
-            while i < n && chars[i] != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if ch == '/' && i + 1 < n && chars[i + 1] == '*' {
-            let (end, newlines) =
-                scan_nested_block_comment_end(&chars, i + 2, ['/', '*'], ['*', '/'], '\n');
-            out.extend(std::iter::repeat_n('\n', newlines));
-            i = end;
-            continue;
-        }
-        if ch == 'r' || (ch == 'b' && i + 1 < n && chars[i + 1] == 'r') {
-            let mut j = i + if ch == 'b' { 2 } else { 1 };
-            let mut hashes = 0usize;
-            while j < n && chars[j] == '#' {
-                hashes += 1;
-                j += 1;
-            }
-            if j < n
-                && chars[j] == '"'
-                && (i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_'))
-            {
-                let mut end_seq = Vec::with_capacity(1 + hashes);
-                end_seq.push('"');
-                for _ in 0..hashes {
-                    end_seq.push('#');
-                }
-                let stop = match find_char_subslice(&chars, &end_seq, j + 1) {
-                    Some(end_pos) => end_pos + end_seq.len(),
-                    None => n,
-                };
-                for &c in &chars[i..stop] {
-                    out.push(c);
-                }
-                i = stop;
-                continue;
-            }
-        }
-        if ch == '"' {
-            let mut j = i + 1;
-            while j < n {
-                if chars[j] == '\\' && j + 1 < n {
-                    j += 2;
-                } else if chars[j] == '"' {
-                    j += 1;
-                    break;
-                } else {
-                    j += 1;
-                }
-            }
-            for &c in &chars[i..j] {
-                out.push(c);
-            }
-            i = j;
-            continue;
-        }
-        out.push(ch);
-        i += 1;
-    }
-    out
+    noble_ci_gates::source_strip::strip_comments(
+        src,
+        noble_ci_gates::source_strip::CommentSyntax::Rust,
+        noble_ci_gates::source_strip::StringMaskMode::Preserve,
+    )
 }
 
 fn is_nix_drv_char(b: u8) -> bool {
@@ -2652,11 +2442,8 @@ fn tokenize_lean_segment(
         // Raw string literal: r"..." or r#"..."# (not preceded by ident char).
         if c == 'r' && (i == 0 || !is_lean_tok_ident_char(chars[i - 1])) {
             let mut j = i + 1;
-            let mut hashes = 0usize;
-            while j < n && chars[j] == '#' {
-                hashes += 1;
-                j += 1;
-            }
+            let hashes = chars[j..].iter().take_while(|&&ch| ch == '#').count();
+            j += hashes;
             if j < n && chars[j] == '"' {
                 let start_line = *line;
                 j += 1;
@@ -2665,18 +2452,12 @@ fn tokenize_lean_segment(
                     if ch == '\n' {
                         *line += 1;
                     }
-                    if ch == '"' {
-                        let mut matched = 0usize;
-                        while matched < hashes
-                            && j + 1 + matched < n
-                            && chars[j + 1 + matched] == '#'
-                        {
-                            matched += 1;
-                        }
-                        if matched == hashes {
-                            j += matched + 1;
-                            break;
-                        }
+                    if ch == '"'
+                        && j + 1 + hashes <= n
+                        && chars[j + 1..j + 1 + hashes].iter().all(|&h| h == '#')
+                    {
+                        j += hashes + 1;
+                        break;
                     }
                     j += 1;
                 }
@@ -2736,11 +2517,10 @@ fn tokenize_lean_segment(
             let mut j = i + 1;
             if j < n && chars[j] == '\\' {
                 j += 1;
-                let mut steps = 0usize;
-                while j < n && chars[j] != '\n' && chars[j] != '\'' && steps < 8 {
-                    j += 1;
-                    steps += 1;
-                }
+                j += chars[j..n.min(j + 8)]
+                    .iter()
+                    .take_while(|&&ch| ch != '\n' && ch != '\'')
+                    .count();
                 if j < n && chars[j] == '\'' {
                     out.push(LeanCodeToken {
                         line: *line,
@@ -2870,43 +2650,17 @@ fn check_attribute_item(item: &[LeanCodeToken], findings: &mut Vec<LeanBypassFin
     }
     let first_line = item[k].line;
     let mut segments: Vec<&str> = Vec::new();
-    match &item[k].kind {
-        LeanTokKind::Ident(s) | LeanTokKind::GuillemetIdent(s) => {
-            segments.push(s.as_str());
-            k += 1;
-        }
-        LeanTokKind::AtLBracket
-        | LeanTokKind::LBracket
-        | LeanTokKind::RBracket
-        | LeanTokKind::LParen
-        | LeanTokKind::RParen
-        | LeanTokKind::LBrace
-        | LeanTokKind::RBrace
-        | LeanTokKind::Comma
-        | LeanTokKind::Dot
-        | LeanTokKind::Newline
-        | LeanTokKind::Literal
-        | LeanTokKind::Other(_) => return,
-    }
+    let Some(first_seg) = lean_ident_str(&item[k].kind) else {
+        return;
+    };
+    segments.push(first_seg);
+    k += 1;
     while k + 1 < item.len() && matches!(item[k].kind, LeanTokKind::Dot) {
-        match &item[k + 1].kind {
-            LeanTokKind::Ident(s) | LeanTokKind::GuillemetIdent(s) => {
-                segments.push(s.as_str());
-                k += 2;
-            }
-            LeanTokKind::AtLBracket
-            | LeanTokKind::LBracket
-            | LeanTokKind::RBracket
-            | LeanTokKind::LParen
-            | LeanTokKind::RParen
-            | LeanTokKind::LBrace
-            | LeanTokKind::RBrace
-            | LeanTokKind::Comma
-            | LeanTokKind::Dot
-            | LeanTokKind::Newline
-            | LeanTokKind::Literal
-            | LeanTokKind::Other(_) => break,
-        }
+        let Some(next_seg) = lean_ident_str(&item[k + 1].kind) else {
+            break;
+        };
+        segments.push(next_seg);
+        k += 2;
     }
     if let Some(&last_seg) = segments.last() {
         if let Some(attr_kind) = classify_bypass_attr_segment(last_seg) {
@@ -3326,9 +3080,9 @@ fn lean_module_name_from_proofs_path(proofs_dir: &Path, path: &Path) -> Result<S
         })?;
         parts.push(s);
     }
-    if parts.is_empty() {
-        return Err(format!("empty Lean module name for {}", path.display()));
-    }
+    require_non_empty(&parts, || {
+        format!("empty Lean module name for {}", path.display())
+    })?;
     Ok(parts.join("."))
 }
 
@@ -3372,12 +3126,12 @@ fn gate15_lean_anti_bypass_and_import_graph(root: &Path) -> Result<String, Strin
     walk_files(&proofs_dir, &mut all_files)?;
     all_files.retain(|p| p.extension().and_then(|s| s.to_str()) == Some("lean"));
     all_files.sort();
-    if all_files.is_empty() {
-        return Err(format!(
+    require_non_empty(&all_files, || {
+        format!(
             "gate15 scanned zero .lean files under {}",
             proofs_dir.display()
-        ));
-    }
+        )
+    })?;
 
     let partial_allowlist: BTreeMap<&str, usize> =
         PARTIAL_DECL_TACTIC_ALLOWLIST.iter().copied().collect();
@@ -3639,22 +3393,7 @@ fn gate19_tools_sprawl_ratchet(root: &Path) -> Result<String, String> {
         TOOLS_CRATE_MANIFEST_CEILING,
     )?;
 
-    let wf_dir = root.join("workflows");
-    let mut workflow_ncls = 0usize;
-    if wf_dir.is_dir() {
-        for entry in fs::read_dir(&wf_dir).map_err(|e| {
-            format!(
-                "E_WORKFLOW_SPRAWL_REGRESSION: read_dir {} failed: {e}",
-                wf_dir.display()
-            )
-        })? {
-            let entry = entry
-                .map_err(|e| format!("E_WORKFLOW_SPRAWL_REGRESSION: read_dir entry failed: {e}"))?;
-            if entry.path().extension().and_then(|s| s.to_str()) == Some("ncl") {
-                workflow_ncls += 1;
-            }
-        }
-    }
+    let workflow_ncls = count_workflow_ncl_files(root, "E_WORKFLOW_SPRAWL_REGRESSION: ")?;
     if workflow_ncls > WORKFLOW_NCL_CEILING {
         return Err(format!(
             "E_WORKFLOW_SPRAWL_REGRESSION: workflows/*.ncl count {workflow_ncls} exceeds downward ceiling {WORKFLOW_NCL_CEILING}"
@@ -3767,22 +3506,24 @@ fn gate21_single_executable_container_ratchet(root: &Path) -> Result<String, Str
         if is_code_dir && is_code_ext {
             checked_code_files += 1;
             if let Ok(src) = fs::read_to_string(path) {
-                for sym in RETIRED_SECONDARY_CONTAINER_SYMBOLS {
-                    if src.contains(sym) {
-                        violations.push(format!(
-                            "E_SECONDARY_CONTAINER_SYMBOL_FORBIDDEN: `{rel}` references retired symbol `{sym}`"
-                        ));
-                    }
-                }
+                push_retired_symbol_hits(
+                    &rel,
+                    &src,
+                    RETIRED_SECONDARY_CONTAINER_SYMBOLS,
+                    "E_SECONDARY_CONTAINER_SYMBOL_FORBIDDEN",
+                    "retired symbol",
+                    &mut violations,
+                );
                 let is_prod_rust_src = ext == "rs" && rel.contains("/src/");
                 if is_prod_rust_src {
-                    for sym in RETIRED_STANDALONE_SO_SRC_SYMBOLS {
-                        if src.contains(sym) {
-                            violations.push(format!(
-                                "E_STANDALONE_SO_SYMBOL_FORBIDDEN: `{rel}` references retired standalone `.so` symbol `{sym}` (use `.npkg` v3 only)"
-                            ));
-                        }
-                    }
+                    push_retired_symbol_hits(
+                        &rel,
+                        &src,
+                        RETIRED_STANDALONE_SO_SRC_SYMBOLS,
+                        "E_STANDALONE_SO_SYMBOL_FORBIDDEN",
+                        "retired standalone `.so` symbol (use `.npkg` v3 only):",
+                        &mut violations,
+                    );
                 }
             }
         }

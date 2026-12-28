@@ -116,11 +116,8 @@ fn scan_raw_string(src: &str, start: usize, allow_byte_prefix: bool) -> Option<R
     if has_preceding_ident_char(src, start) {
         return None;
     }
-    let mut hashes = 0usize;
-    while k < n && b[k] == b'#' {
-        hashes += 1;
-        k += 1;
-    }
+    let hashes = b[k..].iter().take_while(|&&ch| ch == b'#').count();
+    k += hashes;
     // Lean 4 raw string literals always require at least one `#` (`r#"..."#`).
     if !allow_byte_prefix && hashes == 0 {
         return None;
@@ -131,18 +128,15 @@ fn scan_raw_string(src: &str, start: usize, allow_byte_prefix: bool) -> Option<R
     let open_quote = k;
     k += 1;
     while k < n {
-        if b[k] == b'"' {
-            let mut matched = 0usize;
-            while matched < hashes && k + 1 + matched < n && b[k + 1 + matched] == b'#' {
-                matched += 1;
-            }
-            if matched == hashes {
-                return Some(RawStringSpan {
-                    open_quote,
-                    close_quote: Some(k),
-                    end: k + 1 + matched,
-                });
-            }
+        if b[k] == b'"'
+            && k + 1 + hashes <= n
+            && b[k + 1..k + 1 + hashes].iter().all(|&ch| ch == b'#')
+        {
+            return Some(RawStringSpan {
+                open_quote,
+                close_quote: Some(k),
+                end: k + 1 + hashes,
+            });
         }
         k += 1;
     }
@@ -173,11 +167,10 @@ fn scan_char_literal_end(src: &str, start: usize, allow_byte_prefix: bool) -> Op
         // Consume the first escaped byte unconditionally so `'\''` and `'\\'`
         // do not terminate early on the escaped delimiter itself.
         k += 1;
-        let mut steps = 1usize;
-        while k < n && b[k] != b'\n' && b[k] != b'\'' && steps < 12 {
-            k += 1;
-            steps += 1;
-        }
+        k += b[k..n.min(k + 11)]
+            .iter()
+            .take_while(|&&ch| ch != b'\n' && ch != b'\'')
+            .count();
         if k < n && b[k] == b'\'' {
             return Some(k + 1);
         }

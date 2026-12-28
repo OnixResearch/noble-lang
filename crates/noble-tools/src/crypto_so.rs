@@ -666,25 +666,23 @@ fn read_slice(buf: &[u8], off: usize, len: usize) -> Result<&[u8], String> {
     buf.get(off..end)
         .ok_or_else(|| format!("E_ELF_OOB: slice [{off}..{end}) exceeds len {}", buf.len()))
 }
+fn read_array_le<const N: usize>(buf: &[u8], off: usize) -> Result<[u8; N], String> {
+    let s = read_slice(buf, off, N)?;
+    let mut out = [0u8; N];
+    out.copy_from_slice(s);
+    Ok(out)
+}
 fn read_u16_le(buf: &[u8], off: usize) -> Result<u16, String> {
-    let s = read_slice(buf, off, 2)?;
-    Ok(u16::from_le_bytes([s[0], s[1]]))
+    Ok(u16::from_le_bytes(read_array_le(buf, off)?))
 }
 fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, String> {
-    let s = read_slice(buf, off, 4)?;
-    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    Ok(u32::from_le_bytes(read_array_le(buf, off)?))
 }
 fn read_u64_le(buf: &[u8], off: usize) -> Result<u64, String> {
-    let s = read_slice(buf, off, 8)?;
-    Ok(u64::from_le_bytes([
-        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-    ]))
+    Ok(u64::from_le_bytes(read_array_le(buf, off)?))
 }
 fn read_i64_le(buf: &[u8], off: usize) -> Result<i64, String> {
-    let s = read_slice(buf, off, 8)?;
-    Ok(i64::from_le_bytes([
-        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-    ]))
+    Ok(i64::from_le_bytes(read_array_le(buf, off)?))
 }
 
 fn u64_to_usize_checked(v: u64, label: &str) -> Result<usize, String> {
@@ -1358,12 +1356,12 @@ pub fn verify_so_matches_lean_proofs(
         let lean_plan = sym["lean_plan"].as_str();
         let lean_abs = resolve_confined_manifest_path(repo_root, lean_rel)?;
         let lean_bytes = extract_lean_chunks(&lean_abs, lean_def)?;
-        if lean_bytes.len() != f_size {
-            return Err(format!(
+        (lean_bytes.len() == f_size).then_some(()).ok_or_else(|| {
+            format!(
                 "Symbol '{name}' size ({f_size}) != Lean proof '{lean_def}' ({})",
                 lean_bytes.len()
-            ));
-        }
+            )
+        })?;
         let proved_stack = extract_lean_static_stack_bound(&lean_abs, lean_prog, lean_plan)?;
         let declared_stack = sym["stack_bound_bytes"].as_u64().unwrap_or(0);
         if declared_stack < proved_stack {
@@ -1704,15 +1702,15 @@ fn check_command_output(
     label: &str,
 ) -> Result<std::process::Output, String> {
     let out = out.map_err(|e| format!("failed spawning {label}: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "{label} failed (exit={:?}):\n{}\n{}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr),
-        ));
+    if out.status.success() {
+        return Ok(out);
     }
-    Ok(out)
+    Err(format!(
+        "{label} failed (exit={:?}):\n{}\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    ))
 }
 
 fn run_checked_command(cmd: &mut Command, label: &str) -> Result<std::process::Output, String> {
@@ -2161,28 +2159,19 @@ fn run_parser_negative_controls() -> Result<(), String> {
     if parsed != [0x53, 0xc3] {
         return Err(format!("expected [0x53, 0xc3], got {parsed:?}"));
     }
-    let bad1 =
-        extract_lean_chunks_from_source("def bad : List (List UInt8) := [[0x100]]", "bad", "test");
-    if !bad1
-        .as_ref()
-        .is_err_and(|e| e.contains("Malformed UInt8 hex literal"))
-    {
-        return Err(format!(
-            "expected Malformed UInt8 hex literal error, got {bad1:?}"
-        ));
-    }
-    let bad2 = extract_lean_chunks_from_source(
-        "def bad2 : List (List UInt8) := [[0x53, foo]]",
-        "bad2",
-        "test",
-    );
-    if !bad2
-        .as_ref()
-        .is_err_and(|e| e.contains("Malformed UInt8 hex literal"))
-    {
-        return Err(format!(
-            "expected Malformed UInt8 hex literal error, got {bad2:?}"
-        ));
+    for (src, def_name) in [
+        ("def bad : List (List UInt8) := [[0x100]]", "bad"),
+        ("def bad2 : List (List UInt8) := [[0x53, foo]]", "bad2"),
+    ] {
+        let res = extract_lean_chunks_from_source(src, def_name, "test");
+        if !res
+            .as_ref()
+            .is_err_and(|e| e.contains("Malformed UInt8 hex literal"))
+        {
+            return Err(format!(
+                "expected Malformed UInt8 hex literal error, got {res:?}"
+            ));
+        }
     }
     Ok(())
 }
@@ -2294,11 +2283,11 @@ fn verify_npkg_and_atomic_swap(
         }));
     }
     let inspect: Value = serde_json::from_slice(&insp.stdout).map_err(|e| e.to_string())?;
-    if inspect["status"].as_str() != Some("self_consistent_unverified")
-        || inspect["admitted"].as_bool() != Some(false)
-    {
-        return Err(format!("unexpected iroh inspect-slot status: {inspect}"));
-    }
+    let inspect_ok = inspect["status"].as_str() == Some("self_consistent_unverified")
+        && inspect["admitted"].as_bool() == Some(false);
+    inspect_ok
+        .then_some(())
+        .ok_or_else(|| format!("unexpected iroh inspect-slot status: {inspect}"))?;
     if inspect["abi_id"].as_str() != Some(expected_abi_id) {
         return Ok(json!({
             "swapped": false,
@@ -2769,57 +2758,40 @@ pub fn run_iroh_hotswap_e2e(
 
         let slot_dir = work_dir.join("active-slots");
         let staging_dir = work_dir.join("verify-staging");
+        let run_swap = |bundle_path: &Path| {
+            verify_npkg_and_atomic_swap(
+                bundle_path,
+                &slot_dir,
+                &abi_id,
+                &pubkey_json_path,
+                &witness_bin,
+                &iroh_bin,
+                &staging_dir,
+            )
+        };
+        let install_and_verify = |bundle_path: &Path, err_ctx: &str| -> Result<(), String> {
+            let swap = run_swap(bundle_path)?;
+            (swap["swapped"].as_bool() == Some(true))
+                .then_some(())
+                .ok_or_else(|| format!("{err_ctx}: {swap}"))?;
+            run_npkg_zero_copy_kats(
+                &kats_bin,
+                Path::new(swap["slot_npkg_path"].as_str().unwrap_or("")),
+                None,
+            )?;
+            Ok(())
+        };
 
-        let swap1 = verify_npkg_and_atomic_swap(
-            &rev1_bundle_path,
-            &slot_dir,
-            &abi_id,
-            &pubkey_json_path,
-            &witness_bin,
-            &iroh_bin,
-            &staging_dir,
-        )?;
-        if swap1["swapped"].as_bool() != Some(true) {
-            return Err(format!("rev1.npkg install failed: {swap1}"));
-        }
-        run_npkg_zero_copy_kats(
-            &kats_bin,
-            Path::new(swap1["slot_npkg_path"].as_str().unwrap_or("")),
-            None,
-        )?;
+        install_and_verify(&rev1_bundle_path, "rev1.npkg install failed")?;
 
-        let swap_tamper = verify_npkg_and_atomic_swap(
-            &tampered_bundle_path,
-            &slot_dir,
-            &abi_id,
-            &pubkey_json_path,
-            &witness_bin,
-            &iroh_bin,
-            &staging_dir,
-        )?;
-        if swap_tamper["swapped"].as_bool() != Some(false)
-            || swap_tamper["rejected"].as_bool() != Some(true)
-        {
-            return Err(format!("1-bit tampered .npkg MUST NOT swap: {swap_tamper}"));
-        }
+        let swap_tamper = run_swap(&tampered_bundle_path)?;
+        let tamper_rejected = swap_tamper["swapped"].as_bool() == Some(false)
+            && swap_tamper["rejected"].as_bool() == Some(true);
+        tamper_rejected
+            .then_some(())
+            .ok_or_else(|| format!("1-bit tampered .npkg MUST NOT swap: {swap_tamper}"))?;
 
-        let swap2 = verify_npkg_and_atomic_swap(
-            &rev2_bundle_path,
-            &slot_dir,
-            &abi_id,
-            &pubkey_json_path,
-            &witness_bin,
-            &iroh_bin,
-            &staging_dir,
-        )?;
-        if swap2["swapped"].as_bool() != Some(true) {
-            return Err(format!("rev2.npkg hot-swap failed: {swap2}"));
-        }
-        run_npkg_zero_copy_kats(
-            &kats_bin,
-            Path::new(swap2["slot_npkg_path"].as_str().unwrap_or("")),
-            None,
-        )?;
+        install_and_verify(&rev2_bundle_path, "rev2.npkg hot-swap failed")?;
 
         Ok(json!({
             "schema": "noble-iroh-crypto-npkg-hotswap-receipt/v2",

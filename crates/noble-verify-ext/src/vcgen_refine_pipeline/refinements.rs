@@ -402,13 +402,14 @@ fn format_lean_pred(pred: &CanonRefinePred) -> String {
             )
         }
         CanonRefinePred::Not(inner) => format!("(¬ {})", format_lean_pred(inner)),
-        CanonRefinePred::And(items) => {
+        CanonRefinePred::And(items) | CanonRefinePred::Or(items) => {
+            let sep = if matches!(pred, CanonRefinePred::And(_)) {
+                " ∧ "
+            } else {
+                " ∨ "
+            };
             let parts: Vec<String> = items.iter().map(format_lean_pred).collect();
-            format!("({})", parts.join(" ∧ "))
-        }
-        CanonRefinePred::Or(items) => {
-            let parts: Vec<String> = items.iter().map(format_lean_pred).collect();
-            format!("({})", parts.join(" ∨ "))
+            format!("({})", parts.join(sep))
         }
     }
 }
@@ -663,34 +664,66 @@ impl AbstractFactEnv {
         }
     }
 
+    fn extract_bitmask_eq_pair(
+        lhs: &CanonRefineExpr,
+        rhs: &CanonRefineExpr,
+    ) -> Option<(String, u64, u64)> {
+        match (lhs, rhs) {
+            (
+                CanonRefineExpr::BinOp {
+                    op: RefineArithOp::Band,
+                    lhs: bl,
+                    rhs: br,
+                },
+                CanonRefineExpr::Imm(val),
+            )
+            | (
+                CanonRefineExpr::Imm(val),
+                CanonRefineExpr::BinOp {
+                    op: RefineArithOp::Band,
+                    lhs: bl,
+                    rhs: br,
+                },
+            ) => match (bl.as_ref(), br.as_ref()) {
+                (v_expr, CanonRefineExpr::Imm(mask)) | (CanonRefineExpr::Imm(mask), v_expr) => {
+                    Self::key_of_expr(v_expr).map(|k| (k, *mask, *val))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn assume_var_cmp_imm(&mut self, key: &str, op: CanonCmpOp, c: u64, imm_on_left: bool) {
+        let ci = i128::from(c);
+        let f = self.fact_mut(key);
+        match (op, imm_on_left) {
+            (CanonCmpOp::Eq, _) => {
+                f.lo = f.lo.max(ci);
+                f.hi = f.hi.min(ci);
+                f.must_be_one |= c;
+                f.must_be_zero |= !c;
+            }
+            (CanonCmpOp::Ne, _) => {
+                if f.excluded.len() < MAX_REFINE_EXCLUDED_VALS {
+                    f.excluded.insert(ci);
+                }
+            }
+            (CanonCmpOp::Le, false) => f.hi = f.hi.min(ci),
+            (CanonCmpOp::Lt, false) => f.hi = f.hi.min(ci.saturating_sub(1)),
+            (CanonCmpOp::Le, true) => f.lo = f.lo.max(ci),
+            (CanonCmpOp::Lt, true) => f.lo = f.lo.max(ci.saturating_add(1)),
+        }
+        f.tighten_endpoints();
+        if f.is_contradiction() {
+            self.unreachable = true;
+        }
+    }
+
     fn assume_cmp(&mut self, op: CanonCmpOp, lhs: &CanonRefineExpr, rhs: &CanonRefineExpr) {
         // Pattern 1: `(x & mask) == val` (or symmetric `val == (x & mask)`).
         if op == CanonCmpOp::Eq {
-            let bit_pair = match (lhs, rhs) {
-                (
-                    CanonRefineExpr::BinOp {
-                        op: RefineArithOp::Band,
-                        lhs: bl,
-                        rhs: br,
-                    },
-                    CanonRefineExpr::Imm(val),
-                )
-                | (
-                    CanonRefineExpr::Imm(val),
-                    CanonRefineExpr::BinOp {
-                        op: RefineArithOp::Band,
-                        lhs: bl,
-                        rhs: br,
-                    },
-                ) => match (bl.as_ref(), br.as_ref()) {
-                    (v_expr, CanonRefineExpr::Imm(mask)) | (CanonRefineExpr::Imm(mask), v_expr) => {
-                        Self::key_of_expr(v_expr).map(|k| (k, *mask, *val))
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some((key, mask, val)) = bit_pair {
+            if let Some((key, mask, val)) = Self::extract_bitmask_eq_pair(lhs, rhs) {
                 if (val & !mask) != 0 {
                     self.unreachable = true;
                     return;
@@ -707,59 +740,11 @@ impl AbstractFactEnv {
 
         // Pattern 2: var <op> imm or imm <op> var.
         if let (Some(key), CanonRefineExpr::Imm(c)) = (Self::key_of_expr(lhs), rhs) {
-            let ci = i128::from(*c);
-            let f = self.fact_mut(&key);
-            match op {
-                CanonCmpOp::Eq => {
-                    f.lo = f.lo.max(ci);
-                    f.hi = f.hi.min(ci);
-                    f.must_be_one |= *c;
-                    f.must_be_zero |= !*c;
-                }
-                CanonCmpOp::Ne => {
-                    if f.excluded.len() < MAX_REFINE_EXCLUDED_VALS {
-                        f.excluded.insert(ci);
-                    }
-                }
-                CanonCmpOp::Le => {
-                    f.hi = f.hi.min(ci);
-                }
-                CanonCmpOp::Lt => {
-                    f.hi = f.hi.min(ci.saturating_sub(1));
-                }
-            }
-            f.tighten_endpoints();
-            if f.is_contradiction() {
-                self.unreachable = true;
-            }
+            self.assume_var_cmp_imm(&key, op, *c, false);
             return;
         }
         if let (CanonRefineExpr::Imm(c), Some(key)) = (lhs, Self::key_of_expr(rhs)) {
-            let ci = i128::from(*c);
-            let f = self.fact_mut(&key);
-            match op {
-                CanonCmpOp::Eq => {
-                    f.lo = f.lo.max(ci);
-                    f.hi = f.hi.min(ci);
-                    f.must_be_one |= *c;
-                    f.must_be_zero |= !*c;
-                }
-                CanonCmpOp::Ne => {
-                    if f.excluded.len() < MAX_REFINE_EXCLUDED_VALS {
-                        f.excluded.insert(ci);
-                    }
-                }
-                CanonCmpOp::Le => {
-                    f.lo = f.lo.max(ci);
-                }
-                CanonCmpOp::Lt => {
-                    f.lo = f.lo.max(ci.saturating_add(1));
-                }
-            }
-            f.tighten_endpoints();
-            if f.is_contradiction() {
-                self.unreachable = true;
-            }
+            self.assume_var_cmp_imm(&key, op, *c, true);
             return;
         }
 
@@ -883,21 +868,14 @@ impl AbstractFactEnv {
         match target {
             CanonRefinePred::BoolLit(true) => EntailmentVerdict::Proven,
             CanonRefinePred::BoolLit(false) => EntailmentVerdict::Unproved,
-            CanonRefinePred::And(items) => {
-                if items
-                    .iter()
-                    .all(|p| self.entails(p) == EntailmentVerdict::Proven)
-                {
-                    EntailmentVerdict::Proven
+            CanonRefinePred::And(items) | CanonRefinePred::Or(items) => {
+                let is_proven = |p: &CanonRefinePred| self.entails(p) == EntailmentVerdict::Proven;
+                let ok = if matches!(target, CanonRefinePred::And(_)) {
+                    items.iter().all(is_proven)
                 } else {
-                    EntailmentVerdict::Unproved
-                }
-            }
-            CanonRefinePred::Or(items) => {
-                if items
-                    .iter()
-                    .any(|p| self.entails(p) == EntailmentVerdict::Proven)
-                {
+                    items.iter().any(is_proven)
+                };
+                if ok {
                     EntailmentVerdict::Proven
                 } else {
                     EntailmentVerdict::Unproved
@@ -923,31 +901,7 @@ impl AbstractFactEnv {
         }
         // Check bitmask equality `(x & mask) == val`.
         if op == CanonCmpOp::Eq {
-            let bit_pair = match (lhs, rhs) {
-                (
-                    CanonRefineExpr::BinOp {
-                        op: RefineArithOp::Band,
-                        lhs: bl,
-                        rhs: br,
-                    },
-                    CanonRefineExpr::Imm(val),
-                )
-                | (
-                    CanonRefineExpr::Imm(val),
-                    CanonRefineExpr::BinOp {
-                        op: RefineArithOp::Band,
-                        lhs: bl,
-                        rhs: br,
-                    },
-                ) => match (bl.as_ref(), br.as_ref()) {
-                    (v_expr, CanonRefineExpr::Imm(mask)) | (CanonRefineExpr::Imm(mask), v_expr) => {
-                        Self::key_of_expr(v_expr).map(|k| (k, *mask, *val))
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some((key, mask, val)) = bit_pair {
+            if let Some((key, mask, val)) = Self::extract_bitmask_eq_pair(lhs, rhs) {
                 if let Some(f) = self.facts.get(&key) {
                     if (val & !mask) == 0
                         && (f.must_be_one & mask) == val
@@ -1365,6 +1319,94 @@ struct BodyCheckContext<'a> {
     fresh_gen: &'a mut FreshBinderGen,
 }
 
+fn require_entails(
+    env: &AbstractFactEnv,
+    goal: &CanonRefinePred,
+    err_msg: impl FnOnce() -> String,
+) -> Result<(), VcGenRefineError> {
+    if env.entails(goal) != EntailmentVerdict::Proven {
+        return Err(VcGenRefineError::new(E_REFINE_INVARIANT_FORGERY, err_msg()));
+    }
+    Ok(())
+}
+
+fn require_verified_struct_var(
+    ctx: &BodyCheckContext<'_>,
+    var_name: &str,
+    expected_name: &str,
+    missing_msg: impl FnOnce() -> String,
+    mismatch_msg: impl FnOnce(&str) -> String,
+) -> Result<(), VcGenRefineError> {
+    let Some(got_sname) = ctx.struct_vars.get(var_name) else {
+        return Err(VcGenRefineError::new(
+            E_REFINE_INVARIANT_FORGERY,
+            missing_msg(),
+        ));
+    };
+    if got_sname != expected_name {
+        return Err(VcGenRefineError::new(
+            E_REFINE_INVARIANT_FORGERY,
+            mismatch_msg(got_sname),
+        ));
+    }
+    Ok(())
+}
+
+fn check_struct_invariants(
+    env: &AbstractFactEnv,
+    ctx: &mut BodyCheckContext<'_>,
+    lhs: &str,
+    sname: &str,
+    canon_struct: &CanonicalPodStruct,
+    fields: &BTreeMap<String, CanonRefineExpr>,
+    origin: RefinementObligationOrigin,
+    subject_prefix: &str,
+) -> Result<(), VcGenRefineError> {
+    for inv in canon_struct.canon_invariants() {
+        let goal = instantiate_struct_inv_with_fields(inv, fields);
+        require_entails(env, &goal, || {
+            format!(
+                "{subject_prefix} violates struct `@inv`: `{}`",
+                format_canon_pred(&goal)
+            )
+        })?;
+        ctx.site_obligations
+            .push(make_vc_obligation(origin, format!("{lhs}@{sname}"), goal)?);
+    }
+    Ok(())
+}
+
+fn bind_verified_struct_fields(
+    env: &mut AbstractFactEnv,
+    var: &str,
+    canon_struct: &CanonicalPodStruct,
+    field_eqs: Option<&BTreeMap<String, CanonRefineExpr>>,
+) {
+    for (fname, fty) in canon_struct.fields() {
+        let fkey = format!("{var}.{fname}");
+        env.bind_prim(&fkey, fty.base_prim());
+        let field_ref = CanonRefineExpr::FieldRef {
+            base: CanonFieldBase::Var(var.to_string()),
+            field: fname.clone(),
+        };
+        let fpred = instantiate_canon_pred(fty.canon_pred(), &field_ref);
+        env.assume_pred(&fpred);
+        if let Some(arg_expr) = field_eqs.and_then(|eqs| eqs.get(fname)) {
+            env.assume_pred(&CanonRefinePred::Cmp {
+                op: CanonCmpOp::Eq,
+                lhs: field_ref,
+                rhs: arg_expr.clone(),
+            });
+        }
+    }
+}
+
+fn strip_line_comment(raw: &str) -> &str {
+    raw.split_once("//")
+        .map_or(raw, |(before, _)| before)
+        .trim()
+}
+
 fn check_body_block(
     lines: &[String],
     pos: &mut usize,
@@ -1443,40 +1485,36 @@ fn check_body_block(
             match ctx.return_type {
                 ResolvedParamType::Scalar(ret_ty) => {
                     let goal = instantiate_canon_pred(ret_ty.canon_pred(), &ret_expr);
-                    if env.entails(&goal) != EntailmentVerdict::Proven {
-                        return Err(VcGenRefineError::new(
-                            E_REFINE_INVARIANT_FORGERY,
-                            format!(
-                                "fn `{}` return value `{}` fails to prove return refinement `{}`",
-                                ctx.fn_name,
-                                ret_raw.trim(),
-                                format_canon_pred(&goal)
-                            ),
-                        ));
-                    }
+                    require_entails(env, &goal, || {
+                        format!(
+                            "fn `{}` return value `{}` fails to prove return refinement `{}`",
+                            ctx.fn_name,
+                            ret_raw.trim(),
+                            format_canon_pred(&goal)
+                        )
+                    })?;
                 }
                 ResolvedParamType::PodStruct(ret_struct) => {
                     let ret_var = ret_raw.trim();
-                    let Some(var_sname) = ctx.struct_vars.get(ret_var) else {
-                        return Err(VcGenRefineError::new(
-                            E_REFINE_INVARIANT_FORGERY,
+                    require_verified_struct_var(
+                        ctx,
+                        ret_var,
+                        ret_struct.name(),
+                        || {
                             format!(
                                 "fn `{}` cannot forge POD struct `{}` from non-struct value `{ret_var}`",
                                 ctx.fn_name,
                                 ret_struct.name()
-                            ),
-                        ));
-                    };
-                    if var_sname != ret_struct.name() {
-                        return Err(VcGenRefineError::new(
-                            E_REFINE_INVARIANT_FORGERY,
+                            )
+                        },
+                        |var_sname| {
                             format!(
                                 "fn `{}` POD struct return type mismatch: got `{var_sname}`, expected `{}`",
                                 ctx.fn_name,
                                 ret_struct.name()
-                            ),
-                        ));
-                    }
+                            )
+                        },
+                    )?;
                 }
             }
             return Ok(BranchExit::AlwaysReturns);
@@ -1546,63 +1584,31 @@ fn check_body_block(
                         ));
                     };
                     let goal = instantiate_canon_pred(fty.canon_pred(), arg_expr);
-                    if env.entails(&goal) != EntailmentVerdict::Proven {
-                        return Err(VcGenRefineError::new(
-                            E_REFINE_INVARIANT_FORGERY,
-                            format!(
-                                "forged POD field `{sname}.{fname}`: argument `{}` fails refinement `{}`",
-                                format_canon_expr(arg_expr),
-                                format_canon_pred(&goal)
-                            ),
-                        ));
-                    }
+                    require_entails(env, &goal, || {
+                        format!(
+                            "forged POD field `{sname}.{fname}`: argument `{}` fails refinement `{}`",
+                            format_canon_expr(arg_expr),
+                            format_canon_pred(&goal)
+                        )
+                    })?;
                     ctx.site_obligations.push(make_vc_obligation(
                         RefinementObligationOrigin::PodConstructorFieldCheck,
                         format!("{lhs}.{fname}"),
                         goal,
                     )?);
                 }
-                for inv in canon_struct.canon_invariants() {
-                    let goal = instantiate_struct_inv_with_fields(inv, &provided);
-                    if env.entails(&goal) != EntailmentVerdict::Proven {
-                        return Err(VcGenRefineError::new(
-                            E_REFINE_INVARIANT_FORGERY,
-                            format!(
-                                "POD constructor `{sname}` violates struct `@inv`: `{}`",
-                                format_canon_pred(&goal)
-                            ),
-                        ));
-                    }
-                    ctx.site_obligations.push(make_vc_obligation(
-                        RefinementObligationOrigin::PodConstructorStructInvCheck,
-                        format!("{lhs}@{sname}"),
-                        goal,
-                    )?);
-                }
+                check_struct_invariants(
+                    env,
+                    ctx,
+                    &lhs,
+                    &sname,
+                    &canon_struct,
+                    &provided,
+                    RefinementObligationOrigin::PodConstructorStructInvCheck,
+                    &format!("POD constructor `{sname}`"),
+                )?;
                 // Bind verified field facts for `lhs.<field>` into `env`.
-                for (fname, fty) in canon_struct.fields() {
-                    let fkey = format!("{lhs}.{fname}");
-                    env.bind_prim(&fkey, fty.base_prim());
-                    let fpred = instantiate_canon_pred(
-                        fty.canon_pred(),
-                        &CanonRefineExpr::FieldRef {
-                            base: CanonFieldBase::Var(lhs.clone()),
-                            field: fname.clone(),
-                        },
-                    );
-                    env.assume_pred(&fpred);
-                    if let Some(arg_expr) = provided.get(fname) {
-                        let eq_pred = CanonRefinePred::Cmp {
-                            op: CanonCmpOp::Eq,
-                            lhs: CanonRefineExpr::FieldRef {
-                                base: CanonFieldBase::Var(lhs.clone()),
-                                field: fname.clone(),
-                            },
-                            rhs: arg_expr.clone(),
-                        };
-                        env.assume_pred(&eq_pred);
-                    }
-                }
+                bind_verified_struct_fields(env, &lhs, &canon_struct, Some(&provided));
                 ctx.struct_vars.insert(lhs, sname);
                 continue;
             }
@@ -1643,16 +1649,13 @@ fn check_body_block(
                     ));
                 };
                 let field_goal = instantiate_canon_pred(fty.canon_pred(), &new_val);
-                if env.entails(&field_goal) != EntailmentVerdict::Proven {
-                    return Err(VcGenRefineError::new(
-                        E_REFINE_INVARIANT_FORGERY,
-                        format!(
-                            "forged POD update `{svar}.{field_name}`: value `{}` fails refinement `{}`",
-                            format_canon_expr(&new_val),
-                            format_canon_pred(&field_goal)
-                        ),
-                    ));
-                }
+                require_entails(env, &field_goal, || {
+                    format!(
+                        "forged POD update `{svar}.{field_name}`: value `{}` fails refinement `{}`",
+                        format_canon_expr(&new_val),
+                        format_canon_pred(&field_goal)
+                    )
+                })?;
                 ctx.site_obligations.push(make_vc_obligation(
                     RefinementObligationOrigin::PodUpdaterFieldCheck,
                     format!("{lhs}.{field_name}"),
@@ -1672,46 +1675,18 @@ fn check_body_block(
                         );
                     }
                 }
-                for inv in canon_struct.canon_invariants() {
-                    let inv_goal = instantiate_struct_inv_with_fields(inv, &updated_fields);
-                    if env.entails(&inv_goal) != EntailmentVerdict::Proven {
-                        return Err(VcGenRefineError::new(
-                            E_REFINE_INVARIANT_FORGERY,
-                            format!(
-                                "POD update `{svar}.{field_name}` violates struct `@inv`: `{}`",
-                                format_canon_pred(&inv_goal)
-                            ),
-                        ));
-                    }
-                    ctx.site_obligations.push(make_vc_obligation(
-                        RefinementObligationOrigin::PodUpdaterStructInvCheck,
-                        format!("{lhs}@{sname}"),
-                        inv_goal,
-                    )?);
-                }
+                check_struct_invariants(
+                    env,
+                    ctx,
+                    &lhs,
+                    &sname,
+                    &canon_struct,
+                    &updated_fields,
+                    RefinementObligationOrigin::PodUpdaterStructInvCheck,
+                    &format!("POD update `{svar}.{field_name}`"),
+                )?;
                 // Bind verified fields onto `lhs`.
-                for (fn_i, ft_i) in canon_struct.fields() {
-                    let fkey = format!("{lhs}.{fn_i}");
-                    env.bind_prim(&fkey, ft_i.base_prim());
-                    let fp = instantiate_canon_pred(
-                        ft_i.canon_pred(),
-                        &CanonRefineExpr::FieldRef {
-                            base: CanonFieldBase::Var(lhs.clone()),
-                            field: fn_i.clone(),
-                        },
-                    );
-                    env.assume_pred(&fp);
-                    if let Some(expr_i) = updated_fields.get(fn_i) {
-                        env.assume_pred(&CanonRefinePred::Cmp {
-                            op: CanonCmpOp::Eq,
-                            lhs: CanonRefineExpr::FieldRef {
-                                base: CanonFieldBase::Var(lhs.clone()),
-                                field: fn_i.clone(),
-                            },
-                            rhs: expr_i.clone(),
-                        });
-                    }
-                }
+                bind_verified_struct_fields(env, &lhs, &canon_struct, Some(&updated_fields));
                 ctx.struct_vars.insert(lhs, sname);
                 continue;
             }
@@ -1803,15 +1778,12 @@ fn check_body_block(
                         ResolvedParamType::Scalar(target_ty) => {
                             let arg_expr = operand_to_canon_expr(arg_raw)?;
                             let goal = instantiate_canon_pred(target_ty.canon_pred(), &arg_expr);
-                            if env.entails(&goal) != EntailmentVerdict::Proven {
-                                return Err(VcGenRefineError::new(
-                                    E_REFINE_INVARIANT_FORGERY,
-                                    format!(
-                                        "call_sw `{callee_name}` arg #{idx} (`{arg_raw}`) fails refinement `{}`",
-                                        format_canon_pred(&goal)
-                                    ),
-                                ));
-                            }
+                            require_entails(env, &goal, || {
+                                format!(
+                                    "call_sw `{callee_name}` arg #{idx} (`{arg_raw}`) fails refinement `{}`",
+                                    format_canon_pred(&goal)
+                                )
+                            })?;
                             ctx.site_obligations.push(make_vc_obligation(
                                 RefinementObligationOrigin::CallSiteArgCheck,
                                 format!("{callee_name}.arg{idx}"),
@@ -1820,24 +1792,23 @@ fn check_body_block(
                         }
                         ResolvedParamType::PodStruct(expected_struct) => {
                             let arg_var = arg_raw.trim();
-                            let Some(got_sname) = ctx.struct_vars.get(arg_var) else {
-                                return Err(VcGenRefineError::new(
-                                    E_REFINE_INVARIANT_FORGERY,
+                            require_verified_struct_var(
+                                ctx,
+                                arg_var,
+                                expected_struct.name(),
+                                || {
                                     format!(
                                         "call_sw `{callee_name}` arg #{idx} (`{arg_var}`) is not a verified POD struct `{}`",
                                         expected_struct.name()
-                                    ),
-                                ));
-                            };
-                            if got_sname != expected_struct.name() {
-                                return Err(VcGenRefineError::new(
-                                    E_REFINE_INVARIANT_FORGERY,
+                                    )
+                                },
+                                |got_sname| {
                                     format!(
                                         "call_sw `{callee_name}` arg #{idx} struct mismatch: got `{got_sname}`, expected `{}`",
                                         expected_struct.name()
-                                    ),
-                                ));
-                            }
+                                    )
+                                },
+                            )?;
                         }
                     }
                 }
@@ -1852,18 +1823,7 @@ fn check_body_block(
                         env.assume_pred(&ret_pred);
                     }
                     ResolvedParamType::PodStruct(ret_struct) => {
-                        for (fn_i, ft_i) in ret_struct.fields() {
-                            let fkey = format!("{lhs}.{fn_i}");
-                            env.bind_prim(&fkey, ft_i.base_prim());
-                            let fp = instantiate_canon_pred(
-                                ft_i.canon_pred(),
-                                &CanonRefineExpr::FieldRef {
-                                    base: CanonFieldBase::Var(lhs.clone()),
-                                    field: fn_i.clone(),
-                                },
-                            );
-                            env.assume_pred(&fp);
-                        }
+                        bind_verified_struct_fields(env, &lhs, ret_struct, None);
                         ctx.struct_vars.insert(lhs, ret_struct.name().to_string());
                     }
                 }
@@ -1949,11 +1909,7 @@ pub fn desugar_and_check_refinement_module(
     while idx < lines.len() {
         let raw = lines[idx];
         idx = idx.saturating_add(1);
-        let no_comment = match raw.split_once("//") {
-            Some((before, _)) => before,
-            None => raw,
-        };
-        let line = no_comment.trim();
+        let line = strip_line_comment(raw);
         if line.is_empty() {
             continue;
         }
@@ -1988,11 +1944,7 @@ pub fn desugar_and_check_refinement_module(
             while idx < lines.len() {
                 let braw = lines[idx];
                 idx = idx.saturating_add(1);
-                let bnc = match braw.split_once("//") {
-                    Some((b, _)) => b,
-                    None => braw,
-                };
-                let bl = bnc.trim();
+                let bl = strip_line_comment(braw);
                 if bl.is_empty() {
                     continue;
                 }
