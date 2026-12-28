@@ -21,9 +21,12 @@ use noble_ssa::nssa_call_ir::{CallError, CalleeRegistry};
 use serde::Serialize;
 
 use crate::nssa_fast_codegen::{compile_store_world_ssa_fast, FastCompiledArtifact};
+use crate::store_world_emit::ensure_sw as ensure_fastpath;
 
 use super::asm_bridge::assemble_pvh_trampoline;
-use super::elf_layout::{read_u16_le, read_u32_le, read_u64_le, write_u16_le, write_u32_le, write_u64_le};
+use super::elf_layout::{
+    read_u16_le, read_u32_le, read_u64_le, write_u16_le, write_u32_le, write_u64_le,
+};
 use super::layout::*;
 use super::PureNobleOsCalleeSummary;
 
@@ -195,50 +198,76 @@ pub fn compute_fastpath_receipt_digest(receipt: &PureNobleFastpathAuditReceipt) 
     hasher.finalize().to_hex().to_string()
 }
 
+fn ensure_rx_region_eq(
+    rx_slice: &[u8],
+    start: usize,
+    expected: &[u8],
+    code: &'static str,
+    desc: &str,
+) -> Result<(), CallError> {
+    ensure_fastpath(
+        rx_slice.get(start..start + expected.len()) == Some(expected),
+        code,
+        || format!("PT_LOAD[0] {desc} bytes mismatch"),
+    )
+}
+
+fn map_fastpath_pt_range(
+    rw_segment: &mut [u8],
+    pt_off: usize,
+    range: std::ops::Range<usize>,
+    flags: u64,
+) {
+    for i in range {
+        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
+        write_u64_le(rw_segment, pt_off + i * 8, paddr | flags);
+    }
+}
+
 /// Compile `kernels/os/os_virtio_fastpath.nssa` directly to x86-64 machine bytes via
 /// `nssa_fast_codegen::compile_store_world_ssa_fast` (zero C11, zero Clang, zero `ld.lld`).
 pub fn compile_os_virtio_fastpath_x86() -> Result<FastCompiledArtifact, CallError> {
     let reg = CalleeRegistry::with_builtin_proved_kernels();
     let art = compile_store_world_ssa_fast(OS_VIRTIO_FASTPATH_SSA, &reg)?;
-    if art.text_bytes.is_empty() || art.text_bytes.len() > FASTPATH_MAX_KERNEL_BYTES {
-        return Err(CallError::new(
-            "E_PURE_FASTPATH_SIZE",
+    ensure_fastpath(
+        !art.text_bytes.is_empty() && art.text_bytes.len() <= FASTPATH_MAX_KERNEL_BYTES,
+        "E_PURE_FASTPATH_SIZE",
+        || {
             format!(
                 "os_virtio_fastpath_exec compiled size {} B outside 1..={} B",
                 art.text_bytes.len(),
                 FASTPATH_MAX_KERNEL_BYTES
-            ),
-        ));
-    }
-    if art.text_bytes.last() != Some(&0xC3) {
-        return Err(CallError::new(
-            "E_PURE_FASTPATH_EPILOGUE",
-            "os_virtio_fastpath_exec compiled machine code must terminate in 0xC3 (ret)",
-        ));
-    }
-    if EXPECTED_OS_VIRTIO_FASTPATH_LEN != 0
-        && art.text_bytes.len() != EXPECTED_OS_VIRTIO_FASTPATH_LEN
-    {
-        return Err(CallError::new(
-            "E_PURE_FASTPATH_LEN_DRIFT",
+            )
+        },
+    )?;
+    ensure_fastpath(
+        art.text_bytes.last() == Some(&0xC3),
+        "E_PURE_FASTPATH_EPILOGUE",
+        || "os_virtio_fastpath_exec compiled machine code must terminate in 0xC3 (ret)".to_string(),
+    )?;
+    ensure_fastpath(
+        EXPECTED_OS_VIRTIO_FASTPATH_LEN == 0
+            || art.text_bytes.len() == EXPECTED_OS_VIRTIO_FASTPATH_LEN,
+        "E_PURE_FASTPATH_LEN_DRIFT",
+        || {
             format!(
                 "os_virtio_fastpath_exec len {} != pinned Lean-proved {}",
                 art.text_bytes.len(),
                 EXPECTED_OS_VIRTIO_FASTPATH_LEN
-            ),
-        ));
-    }
-    if !EXPECTED_OS_VIRTIO_FASTPATH_RAW_TEXT_BLAKE3.is_empty()
-        && art.raw_text_blake3 != EXPECTED_OS_VIRTIO_FASTPATH_RAW_TEXT_BLAKE3
-    {
-        return Err(CallError::new(
-            "E_PURE_FASTPATH_HASH_DRIFT",
+            )
+        },
+    )?;
+    ensure_fastpath(
+        EXPECTED_OS_VIRTIO_FASTPATH_RAW_TEXT_BLAKE3.is_empty()
+            || art.raw_text_blake3 == EXPECTED_OS_VIRTIO_FASTPATH_RAW_TEXT_BLAKE3,
+        "E_PURE_FASTPATH_HASH_DRIFT",
+        || {
             format!(
                 "os_virtio_fastpath_exec raw_text_blake3 `{}` != pinned `{}`",
                 art.raw_text_blake3, EXPECTED_OS_VIRTIO_FASTPATH_RAW_TEXT_BLAKE3
-            ),
-        ));
-    }
+            )
+        },
+    )?;
     Ok(art)
 }
 
@@ -278,11 +307,7 @@ fn populate_fastpath_strict_ro_pt_and_gdt(rw_segment: &mut [u8]) {
     // Page 0 (0x0020_C000): PML4 -> PDPT
     write_u64_le(rw_segment, 0, PDPT_VADDR | PTE_PRESENT | PTE_WRITABLE);
     // Page 1 (0x0020_D000): PDPT -> PD
-    write_u64_le(
-        rw_segment,
-        PAGE_SIZE,
-        PD_VADDR | PTE_PRESENT | PTE_WRITABLE,
-    );
+    write_u64_le(rw_segment, PAGE_SIZE, PD_VADDR | PTE_PRESENT | PTE_WRITABLE);
     // Page 2 (0x0020_E000): PD
     // Entry 0: 0x0000_0000..0x0020_0000 (2 MiB identity page, RW+NX for PVH boot info)
     write_u64_le(
@@ -300,35 +325,25 @@ fn populate_fastpath_strict_ro_pt_and_gdt(rw_segment: &mut [u8]) {
     // Page 3 (0x0020_F000): 4 KiB PT for 0x0020_0000..0x0040_0000
     let pt_off = 3 * PAGE_SIZE;
     // Pages 0..12 (0x0020_0000..0x0020_C000): strict hardware R+X (P=1, RW=0, NX=0)
-    for i in 0..12usize {
-        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
-        write_u64_le(rw_segment, pt_off + i * 8, paddr | PTE_PRESENT);
-    }
+    map_fastpath_pt_range(rw_segment, pt_off, 0..12, PTE_PRESENT);
     // Pages 12..16 (0x0020_C000..0x0021_0000): PML4/PDPT/PD/PT mapped strictly RO+NX (P=1, RW=0, NX=1)
-    for i in 12..16usize {
-        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
-        write_u64_le(rw_segment, pt_off + i * 8, paddr | PTE_PRESENT | PTE_NX);
-    }
+    map_fastpath_pt_range(rw_segment, pt_off, 12..16, PTE_PRESENT | PTE_NX);
     // Pages 16..27 (0x0021_0000..0x0021_B000): GDT + os_world + io_buf + reserved RW+NX
-    for i in 16..27usize {
-        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
-        write_u64_le(
-            rw_segment,
-            pt_off + i * 8,
-            paddr | PTE_PRESENT | PTE_WRITABLE | PTE_NX,
-        );
-    }
+    map_fastpath_pt_range(
+        rw_segment,
+        pt_off,
+        16..27,
+        PTE_PRESENT | PTE_WRITABLE | PTE_NX,
+    );
     // Page 27 (0x0021_B000): UNMAPPED P=0 hardware stack guard page
     write_u64_le(rw_segment, pt_off + 27 * 8, 0);
     // Pages 28..32 (0x0021_C000..0x0022_0000): 16 KiB Ring-0 stack, strict RW+NX
-    for i in 28..32usize {
-        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
-        write_u64_le(
-            rw_segment,
-            pt_off + i * 8,
-            paddr | PTE_PRESENT | PTE_WRITABLE | PTE_NX,
-        );
-    }
+    map_fastpath_pt_range(
+        rw_segment,
+        pt_off,
+        28..32,
+        PTE_PRESENT | PTE_WRITABLE | PTE_NX,
+    );
 
     // Page 4 (0x0021_0000): 64-bit GDT + GDTR descriptor
     let gdt_off = 4 * PAGE_SIZE;
@@ -345,30 +360,28 @@ pub fn emit_fastpath_pvh_elf64(
     verified_kernel: &[u8],
     fastpath_kernel: &[u8],
 ) -> Result<Vec<u8>, CallError> {
-    if trampoline.len() > MAX_TRAMPOLINE_BYTES || trampoline.len() > PVH_NOTE_OFFSET_IN_RX {
-        return Err(CallError::new(
-            "E_PURE_FASTPATH_LAYOUT",
-            format!("trampoline size {} exceeds page-0 budget", trampoline.len()),
-        ));
-    }
-    if KERNEL_TEXT_OFFSET_IN_RX + verified_kernel.len() > FASTPATH_KERNEL_OFFSET_IN_RX {
-        return Err(CallError::new(
-            "E_PURE_FASTPATH_LAYOUT",
-            "pure Noble kernel overlaps fastpath kernel slot",
-        ));
-    }
-    if fastpath_kernel.is_empty()
-        || FASTPATH_KERNEL_OFFSET_IN_RX + fastpath_kernel.len() > RX_LOAD_SIZE
-    {
-        return Err(CallError::new(
-            "E_PURE_FASTPATH_LAYOUT",
+    ensure_fastpath(
+        trampoline.len() <= MAX_TRAMPOLINE_BYTES && trampoline.len() <= PVH_NOTE_OFFSET_IN_RX,
+        "E_PURE_FASTPATH_LAYOUT",
+        || format!("trampoline size {} exceeds page-0 budget", trampoline.len()),
+    )?;
+    ensure_fastpath(
+        KERNEL_TEXT_OFFSET_IN_RX + verified_kernel.len() <= FASTPATH_KERNEL_OFFSET_IN_RX,
+        "E_PURE_FASTPATH_LAYOUT",
+        || "pure Noble kernel overlaps fastpath kernel slot".to_string(),
+    )?;
+    ensure_fastpath(
+        !fastpath_kernel.is_empty()
+            && FASTPATH_KERNEL_OFFSET_IN_RX + fastpath_kernel.len() <= RX_LOAD_SIZE,
+        "E_PURE_FASTPATH_LAYOUT",
+        || {
             format!(
                 "fastpath kernel size {} overflows PT_LOAD[0] ({})",
                 fastpath_kernel.len(),
                 RX_LOAD_SIZE
-            ),
-        ));
-    }
+            )
+        },
+    )?;
 
     let mut elf = vec![0u8; PURE_OS_ELF_TOTAL_BYTES];
 
@@ -465,28 +478,29 @@ pub fn audit_pure_noble_fastpath_pvh_elf(
     expected_pure_kernel: &[u8],
     expected_fastpath_kernel: &[u8],
 ) -> Result<(R5BootFacts, LoaderViewRxAccounting), CallError> {
-    if expected_trampoline.is_empty() || expected_trampoline.len() > MAX_TRAMPOLINE_BYTES {
-        return Err(CallError::new(
-            "E_PURE_FASTPATH_TRAMPOLINE_SIZE",
+    ensure_fastpath(
+        !expected_trampoline.is_empty() && expected_trampoline.len() <= MAX_TRAMPOLINE_BYTES,
+        "E_PURE_FASTPATH_TRAMPOLINE_SIZE",
+        || {
             format!(
                 "trampoline length {} outside 1..={}",
                 expected_trampoline.len(),
                 MAX_TRAMPOLINE_BYTES
-            ),
-        ));
-    }
-    if expected_fastpath_kernel.is_empty()
-        || expected_fastpath_kernel.len() > FASTPATH_MAX_KERNEL_BYTES
-    {
-        return Err(CallError::new(
-            "E_PURE_FASTPATH_SIZE",
+            )
+        },
+    )?;
+    ensure_fastpath(
+        !expected_fastpath_kernel.is_empty()
+            && expected_fastpath_kernel.len() <= FASTPATH_MAX_KERNEL_BYTES,
+        "E_PURE_FASTPATH_SIZE",
+        || {
             format!(
                 "fastpath kernel length {} outside 1..={}",
                 expected_fastpath_kernel.len(),
                 FASTPATH_MAX_KERNEL_BYTES
-            ),
-        ));
-    }
+            )
+        },
+    )?;
     let layout = fastpath_pvh_boot_layout(expected_fastpath_kernel.len());
 
     // 1. Verus-verified static PVH ELF64 + 4-level page-table audit (both standard & strict RO-PT).
@@ -496,18 +510,18 @@ pub fn audit_pure_noble_fastpath_pvh_elf(
             format!("Verus audit_static_pvh_boot_image failed: {e:?}"),
         )
     })?;
-    let strict_facts = audit_static_pvh_boot_image_strict_ro_pt(elf_bytes, &layout).map_err(|e| {
-        CallError::new(
-            "E_PURE_FASTPATH_VERUS_RO_PT",
-            format!("Verus audit_static_pvh_boot_image_strict_ro_pt failed: {e:?}"),
-        )
-    })?;
-    if facts != strict_facts {
-        return Err(CallError::new(
-            "E_PURE_FASTPATH_VERUS_MISMATCH",
-            "Verus standard and strict RO-PT boot facts diverged",
-        ));
-    }
+    let strict_facts =
+        audit_static_pvh_boot_image_strict_ro_pt(elf_bytes, &layout).map_err(|e| {
+            CallError::new(
+                "E_PURE_FASTPATH_VERUS_RO_PT",
+                format!("Verus audit_static_pvh_boot_image_strict_ro_pt failed: {e:?}"),
+            )
+        })?;
+    ensure_fastpath(
+        facts == strict_facts,
+        "E_PURE_FASTPATH_VERUS_MISMATCH",
+        || "Verus standard and strict RO-PT boot facts diverged".to_string(),
+    )?;
 
     // 2. Recompute authoritative loader-view PF_X PT_LOAD accounting strictly from program headers.
     let e_phoff = read_u64_le(elf_bytes, 32)? as usize;
@@ -515,12 +529,11 @@ pub fn audit_pure_noble_fastpath_pvh_elf(
     let e_phentsize = read_u16_le(elf_bytes, 54)? as usize;
     let e_phnum = read_u16_le(elf_bytes, 56)? as usize;
     let e_shnum = read_u16_le(elf_bytes, 60)?;
-    if e_shoff != 0 || e_shnum != 0 {
-        return Err(CallError::new(
-            "E_PURE_FASTPATH_SECTIONS",
-            "loader-view PVH ELF must have zero section headers",
-        ));
-    }
+    ensure_fastpath(
+        e_shoff == 0 && e_shnum == 0,
+        "E_PURE_FASTPATH_SECTIONS",
+        || "loader-view PVH ELF must have zero section headers".to_string(),
+    )?;
 
     let mut pt_load_rx_segments = 0usize;
     let mut pt_load_wx_segments = 0usize;
@@ -529,11 +542,12 @@ pub fn audit_pure_noble_fastpath_pvh_elf(
     let mut rx_seg_filesz = 0usize;
 
     for idx in 0..e_phnum {
-        let ph = e_phoff
-            .checked_add(idx.checked_mul(e_phentsize).ok_or_else(|| {
-                CallError::new("E_PURE_FASTPATH_PHDR", "phdr offset overflow")
-            })?)
-            .ok_or_else(|| CallError::new("E_PURE_FASTPATH_PHDR", "phdr offset overflow"))?;
+        let ph =
+            e_phoff
+                .checked_add(idx.checked_mul(e_phentsize).ok_or_else(|| {
+                    CallError::new("E_PURE_FASTPATH_PHDR", "phdr offset overflow")
+                })?)
+                .ok_or_else(|| CallError::new("E_PURE_FASTPATH_PHDR", "phdr offset overflow"))?;
         let p_type = read_u32_le(elf_bytes, ph)?;
         let p_flags = read_u32_le(elf_bytes, ph + 4)?;
         let p_offset = read_u64_le(elf_bytes, ph + 8)? as usize;
@@ -544,12 +558,9 @@ pub fn audit_pure_noble_fastpath_pvh_elf(
             if (p_flags & PF_W) != 0 {
                 pt_load_wx_segments += 1;
             }
-            if p_filesz != p_memsz {
-                return Err(CallError::new(
-                    "E_PURE_FASTPATH_RX_BSS",
-                    "executable PT_LOAD has non-file-backed memsz",
-                ));
-            }
+            ensure_fastpath(p_filesz == p_memsz, "E_PURE_FASTPATH_RX_BSS", || {
+                "executable PT_LOAD has non-file-backed memsz".to_string()
+            })?;
             pt_load_rx_segments += 1;
             total_pt_load_rx_bytes = total_pt_load_rx_bytes
                 .checked_add(p_memsz)
@@ -559,14 +570,15 @@ pub fn audit_pure_noble_fastpath_pvh_elf(
         }
     }
 
-    if pt_load_rx_segments != 1 || pt_load_wx_segments != 0 {
-        return Err(CallError::new(
-            "E_PURE_FASTPATH_RX_SEGMENTS",
+    ensure_fastpath(
+        pt_load_rx_segments == 1 && pt_load_wx_segments == 0,
+        "E_PURE_FASTPATH_RX_SEGMENTS",
+        || {
             format!(
                 "expected 1 RX PT_LOAD and 0 W+X PT_LOADs, got rx={pt_load_rx_segments} wx={pt_load_wx_segments}"
-            ),
-        ));
-    }
+            )
+        },
+    )?;
 
     let rx_slice = elf_bytes
         .get(rx_seg_file_off..rx_seg_file_off + rx_seg_filesz)
@@ -581,24 +593,27 @@ pub fn audit_pure_noble_fastpath_pvh_elf(
     let fp_start = FASTPATH_KERNEL_OFFSET_IN_RX;
     let fp_end = fp_start + expected_fastpath_kernel.len();
 
-    if rx_slice.get(0..tramp_end) != Some(expected_trampoline) {
-        return Err(CallError::new(
-            "E_PURE_FASTPATH_TRAMPOLINE_MISMATCH",
-            "PT_LOAD[0] trampoline bytes mismatch",
-        ));
-    }
-    if rx_slice.get(kern_start..kern_end) != Some(expected_pure_kernel) {
-        return Err(CallError::new(
-            "E_PURE_FASTPATH_KERNEL_MISMATCH",
-            "PT_LOAD[0] Pure Noble kernel bytes mismatch",
-        ));
-    }
-    if rx_slice.get(fp_start..fp_end) != Some(expected_fastpath_kernel) {
-        return Err(CallError::new(
-            "E_PURE_FASTPATH_BODY_MISMATCH",
-            "PT_LOAD[0] os_virtio_fastpath_exec bytes mismatch",
-        ));
-    }
+    ensure_rx_region_eq(
+        rx_slice,
+        0,
+        expected_trampoline,
+        "E_PURE_FASTPATH_TRAMPOLINE_MISMATCH",
+        "trampoline",
+    )?;
+    ensure_rx_region_eq(
+        rx_slice,
+        kern_start,
+        expected_pure_kernel,
+        "E_PURE_FASTPATH_KERNEL_MISMATCH",
+        "Pure Noble kernel",
+    )?;
+    ensure_rx_region_eq(
+        rx_slice,
+        fp_start,
+        expected_fastpath_kernel,
+        "E_PURE_FASTPATH_BODY_MISMATCH",
+        "os_virtio_fastpath_exec",
+    )?;
 
     // Verify EVERY remaining byte in PT_LOAD[0] is strictly 0xCC (int3 trap sled).
     let slack_ranges = [
@@ -628,18 +643,17 @@ pub fn audit_pure_noble_fastpath_pvh_elf(
     let verified_rx_bytes = expected_pure_kernel.len() + expected_fastpath_kernel.len();
     let unverified_rx_bytes = expected_trampoline.len();
     let pvh_note_bytes = PVH_NOTE_SIZE;
-    let accounted_total = verified_rx_bytes
-        + unverified_rx_bytes
-        + pvh_note_bytes
-        + int3_trap_sled_bytes;
-    if accounted_total != total_pt_load_rx_bytes {
-        return Err(CallError::new(
-            "E_PURE_FASTPATH_ACCOUNTING_GAP",
+    let accounted_total =
+        verified_rx_bytes + unverified_rx_bytes + pvh_note_bytes + int3_trap_sled_bytes;
+    ensure_fastpath(
+        accounted_total == total_pt_load_rx_bytes,
+        "E_PURE_FASTPATH_ACCOUNTING_GAP",
+        || {
             format!(
                 "loader-view RX conservation failed: accounted {accounted_total} != PT_LOAD RX {total_pt_load_rx_bytes}"
-            ),
-        ));
-    }
+            )
+        },
+    )?;
 
     let active_code_rx_bytes = verified_rx_bytes + unverified_rx_bytes;
     let verified_rx_pct = (verified_rx_bytes as f64) * 100.0 / (active_code_rx_bytes as f64);

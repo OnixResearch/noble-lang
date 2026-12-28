@@ -545,25 +545,27 @@ fn emit_sw_stmt(
                 .get(*callee_idx)
                 .map(String::as_str)
                 .unwrap_or(entry.raw_text_blake3.as_str());
-            if expected_hash != callee_hash.as_str() {
-                return Err(CallError::new(
-                    "E_STORE_WORLD_CALLEE_HASH_MISMATCH",
+            ensure_sw(
+                expected_hash == callee_hash.as_str(),
+                "E_STORE_WORLD_CALLEE_HASH_MISMATCH",
+                || {
                     format!(
                         "call site hash `{callee_hash}` != link entry expected hash `{expected_hash}`"
-                    ),
-                ));
-            }
-            if args.len() != entry.arity || args.len() > 4 {
-                return Err(CallError::new(
-                    "E_STORE_WORLD_ARITY_MISMATCH",
+                    )
+                },
+            )?;
+            ensure_sw(
+                args.len() == entry.arity && args.len() <= 4,
+                "E_STORE_WORLD_ARITY_MISMATCH",
+                || {
                     format!(
                         "call to `{}` passes {} args, contract expects {}",
                         entry.name,
                         args.len(),
                         entry.arity
-                    ),
-                ));
-            }
+                    )
+                },
+            )?;
             let arg_regs = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx];
             for (&arg_slot, &reg) in args.iter().zip(arg_regs.iter()) {
                 emit_load_slot(asm, reg, arg_slot)?;
@@ -612,17 +614,17 @@ fn emit_sw_stmt(
             iter_slot,
             body,
         } => {
-            if iter_slot == count_slot
-                || !crate::store_world_regalloc::sw_slot_not_written(*count_slot, body)
-                || !crate::store_world_regalloc::sw_slot_not_written(*iter_slot, body)
-            {
-                return Err(CallError::new(
-                    "E_STORE_WORLD_EMIT",
+            ensure_sw(
+                iter_slot != count_slot
+                    && crate::store_world_regalloc::sw_slot_not_written(*count_slot, body)
+                    && crate::store_world_regalloc::sw_slot_not_written(*iter_slot, body),
+                "E_STORE_WORLD_EMIT",
+                || {
                     format!(
                         "forLoop requires distinct unwritten countSlot ({count_slot}) and iterSlot ({iter_slot})"
-                    ),
-                ));
-            }
+                    )
+                },
+            )?;
             let loop_start = asm.new_label();
             let loop_exit = asm.new_label();
             asm.push(StoreWorldTypedInst::Base(RegAllocInst::XorSelf32 {
@@ -1859,44 +1861,82 @@ fn strip_sw_comment(line: &str) -> &str {
     }
 }
 
+pub(crate) fn ensure_sw(
+    cond: bool,
+    code: &'static str,
+    msg: impl FnOnce() -> String,
+) -> Result<(), CallError> {
+    if cond {
+        Ok(())
+    } else {
+        Err(CallError::new(code, msg()))
+    }
+}
+
+fn sw_parse_err(line_no: usize, msg: impl std::fmt::Display) -> CallError {
+    CallError::new("E_SW_PARSE", format!("line {line_no}: {msg}"))
+}
+
+fn ensure_sw_parse(
+    cond: bool,
+    line_no: usize,
+    msg: impl FnOnce() -> String,
+) -> Result<(), CallError> {
+    ensure_sw(cond, "E_SW_PARSE", || format!("line {line_no}: {}", msg()))
+}
+
+fn ensure_pre_tokens(
+    tokens: &[&str],
+    expected: usize,
+    line_no: usize,
+    syntax: impl std::fmt::Display,
+) -> Result<(), CallError> {
+    ensure_sw_parse(tokens.len() == expected, line_no, || {
+        format!("expected `@pre {syntax}`")
+    })
+}
+
+fn ensure_pre_bound_lt_2_62(
+    val: u64,
+    line_no: usize,
+    label: impl std::fmt::Display,
+) -> Result<(), CallError> {
+    ensure_sw_parse(val < (1u64 << 62), line_no, || {
+        format!("{label} {val} must be < 2^62")
+    })
+}
+
 fn validate_sw_ident(name: &str, line_no: usize) -> Result<String, CallError> {
     let trimmed = name.trim();
     let mut chars = trimmed.chars();
-    let Some(first) = chars.next() else {
-        return Err(CallError::new(
-            "E_SW_PARSE",
-            format!("line {line_no}: empty function identifier"),
-        ));
-    };
-    if !(first.is_ascii_alphabetic() || first == '_')
-        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        return Err(CallError::new(
-            "E_SW_PARSE",
-            format!("line {line_no}: invalid function identifier `{trimmed}`"),
-        ));
-    }
+    let first = chars
+        .next()
+        .ok_or_else(|| sw_parse_err(line_no, "empty function identifier"))?;
+    ensure_sw_parse(
+        (first.is_ascii_alphabetic() || first == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_'),
+        line_no,
+        || format!("invalid function identifier `{trimmed}`"),
+    )?;
     Ok(trimmed.to_string())
 }
 
 fn validate_sw_var(name: &str, line_no: usize) -> Result<String, CallError> {
     let trimmed = name.trim();
-    let Some(rest) = trimmed.strip_prefix('%') else {
-        return Err(CallError::new(
-            "E_SW_PARSE",
-            format!("line {line_no}: expected SSA variable starting with `%`, got `{trimmed}`"),
-        ));
-    };
-    if rest.is_empty()
-        || !rest
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
-    {
-        return Err(CallError::new(
-            "E_SW_PARSE",
-            format!("line {line_no}: invalid SSA variable name `{trimmed}`"),
-        ));
-    }
+    let rest = trimmed.strip_prefix('%').ok_or_else(|| {
+        sw_parse_err(
+            line_no,
+            format!("expected SSA variable starting with `%`, got `{trimmed}`"),
+        )
+    })?;
+    ensure_sw_parse(
+        !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.'),
+        line_no,
+        || format!("invalid SSA variable name `{trimmed}`"),
+    )?;
     Ok(trimmed.to_string())
 }
 
@@ -2153,38 +2193,27 @@ impl<'a> LinkInputSwParser<'a> {
         line_no: usize,
     ) -> Result<(), CallError> {
         let tokens: Vec<&str> = rest.split_whitespace().collect();
-        let Some(&kind) = tokens.first() else {
-            return Err(CallError::new(
-                "E_SW_PARSE",
-                format!("line {line_no}: empty `@pre` directive"),
-            ));
-        };
+        let &kind = tokens
+            .first()
+            .ok_or_else(|| sw_parse_err(line_no, "empty `@pre` directive"))?;
         let parse_arg_idx = |tok: &str| -> Result<usize, CallError> {
             let v = parse_sw_u64_imm(tok, line_no)? as usize;
-            if v >= 4 {
-                return Err(CallError::new(
-                    "E_SW_PARSE",
-                    format!("line {line_no}: @pre arg index {v} out of range (0..4)"),
-                ));
-            }
+            ensure_sw_parse(v < 4, line_no, || {
+                format!("@pre arg index {v} out of range (0..4)")
+            })?;
             Ok(v)
         };
         match kind {
             "readable_const" | "writable_const" => {
-                if tokens.len() != 3 {
-                    return Err(CallError::new(
-                        "E_SW_PARSE",
-                        format!("line {line_no}: expected `@pre {kind} <arg_idx> <bytes>`"),
-                    ));
-                }
+                ensure_pre_tokens(
+                    &tokens,
+                    3,
+                    line_no,
+                    format_args!("{kind} <arg_idx> <bytes>"),
+                )?;
                 let a = parse_arg_idx(tokens[1])?;
                 let n = parse_sw_u64_imm(tokens[2], line_no)?;
-                if n >= (1u64 << 62) {
-                    return Err(CallError::new(
-                        "E_SW_PARSE",
-                        format!("line {line_no}: {kind} size {n} must be < 2^62"),
-                    ));
-                }
+                ensure_pre_bound_lt_2_62(n, line_no, format_args!("{kind} size"))?;
                 if kind == "readable_const" {
                     entry_pre.readable_const.push((a, n));
                 } else {
@@ -2192,34 +2221,25 @@ impl<'a> LinkInputSwParser<'a> {
                 }
             }
             "readable_slice" => {
-                if tokens.len() != 4 {
-                    return Err(CallError::new(
-                        "E_SW_PARSE",
-                        format!(
-                            "line {line_no}: expected `@pre readable_slice <ptr_arg> <len_arg> <max_len>`"
-                        ),
-                    ));
-                }
+                ensure_pre_tokens(
+                    &tokens,
+                    4,
+                    line_no,
+                    "readable_slice <ptr_arg> <len_arg> <max_len>",
+                )?;
                 let p = parse_arg_idx(tokens[1])?;
                 let l = parse_arg_idx(tokens[2])?;
                 let m = parse_sw_u64_imm(tokens[3], line_no)?;
-                if m >= (1u64 << 62) {
-                    return Err(CallError::new(
-                        "E_SW_PARSE",
-                        format!("line {line_no}: readable_slice max_len {m} must be < 2^62"),
-                    ));
-                }
+                ensure_pre_bound_lt_2_62(m, line_no, "readable_slice max_len")?;
                 entry_pre.readable_slices.push((p, l, m));
             }
             "writable_table" => {
-                if tokens.len() != 5 {
-                    return Err(CallError::new(
-                        "E_SW_PARSE",
-                        format!(
-                            "line {line_no}: expected `@pre writable_table <ptr_arg> <cap_arg> <stride> <max_cap>`"
-                        ),
-                    ));
-                }
+                ensure_pre_tokens(
+                    &tokens,
+                    5,
+                    line_no,
+                    "writable_table <ptr_arg> <cap_arg> <stride> <max_cap>",
+                )?;
                 let ptr_arg = parse_arg_idx(tokens[1])?;
                 let cap_arg = parse_arg_idx(tokens[2])?;
                 let elem_stride = parse_sw_u64_imm(tokens[3], line_no)?;
@@ -2234,45 +2254,32 @@ impl<'a> LinkInputSwParser<'a> {
                 entry_pre.writable_tables.push(ext);
             }
             "arg_bounds" | "arg_bound" => {
-                if tokens.len() != 4 {
-                    return Err(CallError::new(
-                        "E_SW_PARSE",
-                        format!("line {line_no}: expected `@pre arg_bounds <arg_idx> <lo> <hi>`"),
-                    ));
-                }
+                ensure_pre_tokens(&tokens, 4, line_no, "arg_bounds <arg_idx> <lo> <hi>")?;
                 let a = parse_arg_idx(tokens[1])?;
                 let lo = parse_sw_u64_imm(tokens[2], line_no)?;
                 let hi = parse_sw_u64_imm(tokens[3], line_no)?;
-                if lo > hi {
-                    return Err(CallError::new(
-                        "E_SW_PARSE",
-                        format!("line {line_no}: arg_bounds lo ({lo}) > hi ({hi})"),
-                    ));
-                }
+                ensure_sw_parse(lo <= hi, line_no, || {
+                    format!("arg_bounds lo ({lo}) > hi ({hi})")
+                })?;
                 entry_pre.arg_bounds.push((a, lo, hi));
             }
             "has_world_token" => {
-                if tokens.len() != 2 {
-                    return Err(CallError::new(
-                        "E_SW_PARSE",
-                        format!("line {line_no}: expected `@pre has_world_token <true|false>`"),
-                    ));
-                }
+                ensure_pre_tokens(&tokens, 2, line_no, "has_world_token <true|false>")?;
                 entry_pre.has_world_token = match tokens[1] {
                     "true" => true,
                     "false" => false,
                     other => {
-                        return Err(CallError::new(
-                            "E_SW_PARSE",
-                            format!("line {line_no}: expected true|false, got `{other}`"),
+                        return Err(sw_parse_err(
+                            line_no,
+                            format!("expected true|false, got `{other}`"),
                         ));
                     }
                 };
             }
             other => {
-                return Err(CallError::new(
-                    "E_SW_PARSE",
-                    format!("line {line_no}: unsupported `@pre` directive `{other}`"),
+                return Err(sw_parse_err(
+                    line_no,
+                    format!("unsupported `@pre` directive `{other}`"),
                 ));
             }
         }
@@ -2298,54 +2305,31 @@ impl<'a> LinkInputSwParser<'a> {
             .ok_or_else(|| CallError::new("E_SW_PARSE", "empty StoreWorld .nssa source"))?;
         self.pos += 1;
 
-        let rest = header.strip_prefix("fn ").ok_or_else(|| {
-            CallError::new(
-                "E_SW_PARSE",
-                format!("line {line_no}: expected `fn <name>(...) -> i64 {{`"),
-            )
+        let rest = header
+            .strip_prefix("fn ")
+            .ok_or_else(|| sw_parse_err(line_no, "expected `fn <name>(...) -> i64 {`"))?;
+        let open_paren = rest
+            .find('(')
+            .ok_or_else(|| sw_parse_err(line_no, "missing `(` in fn header"))?;
+        let close_paren = rest
+            .find(')')
+            .ok_or_else(|| sw_parse_err(line_no, "missing `)` in fn header"))?;
+        ensure_sw_parse(close_paren >= open_paren, line_no, || {
+            "malformed parameter list in fn header".to_string()
         })?;
-        let open_paren = rest.find('(').ok_or_else(|| {
-            CallError::new(
-                "E_SW_PARSE",
-                format!("line {line_no}: missing `(` in fn header"),
-            )
-        })?;
-        let close_paren = rest.find(')').ok_or_else(|| {
-            CallError::new(
-                "E_SW_PARSE",
-                format!("line {line_no}: missing `)` in fn header"),
-            )
-        })?;
-        if close_paren < open_paren {
-            return Err(CallError::new(
-                "E_SW_PARSE",
-                format!("line {line_no}: malformed parameter list in fn header"),
-            ));
-        }
         let fn_name = validate_sw_ident(&rest[..open_paren], line_no)?;
         let after_paren = rest[close_paren + 1..].trim();
-        let ret_part = after_paren.strip_suffix('{').ok_or_else(|| {
-            CallError::new(
-                "E_SW_PARSE",
-                format!("line {line_no}: function header must end with `{{`"),
-            )
-        })?;
+        let ret_part = after_paren
+            .strip_suffix('{')
+            .ok_or_else(|| sw_parse_err(line_no, "function header must end with `{`"))?;
         let ret_ty = ret_part
             .trim()
             .strip_prefix("->")
             .map(str::trim)
-            .ok_or_else(|| {
-                CallError::new(
-                    "E_SW_PARSE",
-                    format!("line {line_no}: function header must specify `-> i64 {{`"),
-                )
-            })?;
-        if ret_ty != "i64" {
-            return Err(CallError::new(
-                "E_SW_PARSE",
-                format!("line {line_no}: StoreWorld functions must return `i64`, got `{ret_ty}`"),
-            ));
-        }
+            .ok_or_else(|| sw_parse_err(line_no, "function header must specify `-> i64 {`"))?;
+        ensure_sw_parse(ret_ty == "i64", line_no, || {
+            format!("StoreWorld functions must return `i64`, got `{ret_ty}`")
+        })?;
 
         let (max_params, param_range_label, param_limit_msg) = match self.param_limit {
             SwLinkParamLimit::Max4 => {
@@ -2358,20 +2342,14 @@ impl<'a> LinkInputSwParser<'a> {
             ),
         };
         let params_str = rest[open_paren + 1..close_paren].trim();
-        if params_str.is_empty() {
-            return Err(CallError::new(
-                "E_SW_PARSE",
-                format!("line {line_no}: function must declare {param_range_label} parameters"),
-            ));
-        }
+        ensure_sw_parse(!params_str.is_empty(), line_no, || {
+            format!("function must declare {param_range_label} parameters")
+        })?;
         let mut arity = 0usize;
         for (slot_idx, raw_param) in params_str.split(',').enumerate() {
-            if slot_idx >= max_params {
-                return Err(CallError::new(
-                    "E_SW_PARSE",
-                    format!("line {line_no}: {param_limit_msg}"),
-                ));
-            }
+            ensure_sw_parse(slot_idx < max_params, line_no, || {
+                param_limit_msg.to_string()
+            })?;
             arity = slot_idx + 1;
             let p = raw_param.trim();
             let name = if let Some(v) = p.strip_prefix("buf.u8 ") {
@@ -2380,26 +2358,22 @@ impl<'a> LinkInputSwParser<'a> {
                 v.trim()
             } else if let Some((v, ty)) = p.split_once(':') {
                 let ty = ty.trim();
-                if ty != "i64" {
-                    return Err(CallError::new(
-                        "E_SW_PARSE",
-                        format!("line {line_no}: unsupported parameter type `{ty}`"),
-                    ));
-                }
+                ensure_sw_parse(ty == "i64", line_no, || {
+                    format!("unsupported parameter type `{ty}`")
+                })?;
                 v.trim()
             } else {
-                return Err(CallError::new(
-                    "E_SW_PARSE",
-                    format!("line {line_no}: invalid parameter syntax `{p}`"),
+                return Err(sw_parse_err(
+                    line_no,
+                    format!("invalid parameter syntax `{p}`"),
                 ));
             };
             let vname = validate_sw_var(name, line_no)?;
-            if self.slots.insert(vname.clone(), slot_idx).is_some() {
-                return Err(CallError::new(
-                    "E_SW_PARSE",
-                    format!("line {line_no}: duplicate parameter `{vname}`"),
-                ));
-            }
+            ensure_sw_parse(
+                self.slots.insert(vname.clone(), slot_idx).is_none(),
+                line_no,
+                || format!("duplicate parameter `{vname}`"),
+            )?;
             self.defined.insert(vname);
         }
         self.next_slot = self.next_slot.max(arity);
@@ -2421,12 +2395,9 @@ impl<'a> LinkInputSwParser<'a> {
         })?;
 
         let num_slots = self.next_slot.max(arity).max(4);
-        if num_slots > MAX_SW_SLOTS {
-            return Err(CallError::new(
-                "E_SW_PARSE",
-                format!("function uses {num_slots} slots (exceeds cap {MAX_SW_SLOTS})"),
-            ));
-        }
+        ensure_sw(num_slots <= MAX_SW_SLOTS, "E_SW_PARSE", || {
+            format!("function uses {num_slots} slots (exceeds cap {MAX_SW_SLOTS})")
+        })?;
         let frame_bytes = num_slots
             .checked_mul(8)
             .map(|b| b.div_ceil(16) * 16)
@@ -2472,58 +2443,47 @@ impl<'a> LinkInputSwParser<'a> {
                 return Ok((stmts, ret_slot));
             }
             if line.starts_with("} else") {
-                if is_top_level {
-                    return Err(CallError::new(
-                        "E_SW_TRAILING_SOURCE",
-                        format!(
-                            "line {line_no}: unexpected trailing source after top-level `}}`: `{line}`"
-                        ),
-                    ));
-                }
+                ensure_sw(!is_top_level, "E_SW_TRAILING_SOURCE", || {
+                    format!(
+                        "line {line_no}: unexpected trailing source after top-level `}}`: `{line}`"
+                    )
+                })?;
                 self.pos -= 1;
                 return Ok((stmts, ret_slot));
             }
             if line.starts_with('}') {
-                if is_top_level {
-                    return Err(CallError::new(
-                        "E_SW_TRAILING_SOURCE",
-                        format!(
-                            "line {line_no}: unexpected trailing source after top-level `}}`: `{line}`"
-                        ),
-                    ));
-                }
-                return Err(CallError::new(
-                    "E_SW_PARSE",
-                    format!("line {line_no}: unexpected tokens after `}}`: `{line}`"),
+                ensure_sw(!is_top_level, "E_SW_TRAILING_SOURCE", || {
+                    format!(
+                        "line {line_no}: unexpected trailing source after top-level `}}`: `{line}`"
+                    )
+                })?;
+                return Err(sw_parse_err(
+                    line_no,
+                    format!("unexpected tokens after `}}`: `{line}`"),
                 ));
             }
 
-            if is_top_level && ret_slot.is_some() {
-                return Err(CallError::new(
-                    "E_SW_UNREACHABLE_AFTER_RET",
+            ensure_sw(
+                !(is_top_level && ret_slot.is_some()),
+                "E_SW_UNREACHABLE_AFTER_RET",
+                || {
                     format!(
                         "line {line_no}: statement `{line}` after terminal `ret` is unreachable"
-                    ),
-                ));
-            }
+                    )
+                },
+            )?;
 
             if let Some(arg) = line.strip_prefix("ret ") {
-                if !is_top_level {
-                    return Err(CallError::new(
-                        "E_SW_PARSE",
-                        format!("line {line_no}: `ret` is only permitted at function top level"),
-                    ));
-                }
+                ensure_sw_parse(is_top_level, line_no, || {
+                    "`ret` is only permitted at function top level".to_string()
+                })?;
                 let s = self.resolve_operand(arg, line_no, &mut stmts)?;
                 ret_slot = Some(s);
                 continue;
             }
-            if line == "ret" {
-                return Err(CallError::new(
-                    "E_SW_PARSE",
-                    format!("line {line_no}: `ret` requires a return operand"),
-                ));
-            }
+            ensure_sw_parse(line != "ret", line_no, || {
+                "`ret` requires a return operand".to_string()
+            })?;
 
             if let Some(rest) = line.strip_prefix("if ") {
                 let stmt = self.parse_if_stmt(rest, line_no, &mut stmts)?;
@@ -2535,19 +2495,13 @@ impl<'a> LinkInputSwParser<'a> {
                 stmts.push(stmt);
                 continue;
             }
-            if line == "break_if" {
-                return Err(CallError::new(
-                    "E_SW_PARSE",
-                    format!("line {line_no}: `break_if` requires a condition operand"),
-                ));
-            }
+            ensure_sw_parse(line != "break_if", line_no, || {
+                "`break_if` requires a condition operand".to_string()
+            })?;
             if let Some(arg) = line.strip_prefix("break_if ") {
-                if self.loop_depth == 0 {
-                    return Err(CallError::new(
-                        "E_SW_BREAK_OUTSIDE_LOOP",
-                        format!("line {line_no}: `break_if` is only permitted inside a `for` loop"),
-                    ));
-                }
+                ensure_sw(self.loop_depth > 0, "E_SW_BREAK_OUTSIDE_LOOP", || {
+                    format!("line {line_no}: `break_if` is only permitted inside a `for` loop")
+                })?;
                 let cond_slot = self.resolve_operand(arg, line_no, &mut stmts)?;
                 stmts.push(StoreWorldStmt::BreakIf { cond_slot });
                 continue;
@@ -2682,15 +2636,12 @@ impl<'a> LinkInputSwParser<'a> {
         }
         match kind {
             SwCallKind::Builtin => {
-                if arg_slots.len() > 4 {
-                    return Err(CallError::new(
-                        "E_CALL_ARITY_MISMATCH",
-                        format!(
-                            "line {line_no}: call passes {} args (System V ABI max is 4)",
-                            arg_slots.len()
-                        ),
-                    ));
-                }
+                ensure_sw(arg_slots.len() <= 4, "E_CALL_ARITY_MISMATCH", || {
+                    format!(
+                        "line {line_no}: call passes {} args (System V ABI max is 4)",
+                        arg_slots.len()
+                    )
+                })?;
                 let (callee_idx, callee_hash) =
                     self.resolve_builtin_callee(hash_selector.trim(), arg_slots.len())?;
                 let dst = self.define_var(lhs, line_no)?;
@@ -2702,15 +2653,16 @@ impl<'a> LinkInputSwParser<'a> {
                 })
             }
             SwCallKind::StoreWorld => {
-                if arg_slots.is_empty() || arg_slots.len() > 4 {
-                    return Err(CallError::new(
-                        "E_SW_CALLEE_ARITY_MISMATCH",
+                ensure_sw(
+                    !arg_slots.is_empty() && arg_slots.len() <= 4,
+                    "E_SW_CALLEE_ARITY_MISMATCH",
+                    || {
                         format!(
                             "line {line_no}: call_sw passes {} args (System V ABI requires 1..=4)",
                             arg_slots.len()
-                        ),
-                    ));
-                }
+                        )
+                    },
+                )?;
                 let (callee_idx, callee_hash) =
                     self.resolve_sw_link_callee(hash_selector.trim(), arg_slots.len(), line_no)?;
                 let dst = self.define_var(lhs, line_no)?;
@@ -2753,19 +2705,16 @@ impl<'a> LinkInputSwParser<'a> {
             "u32" => SwBufWidth::U32,
             "u64" => SwBufWidth::U64,
             other => {
-                return Err(CallError::new(
-                    "E_SW_PARSE",
-                    format!("line {line_no}: unsupported {op_kind} width `{other}`"),
+                return Err(sw_parse_err(
+                    line_no,
+                    format!("unsupported {op_kind} width `{other}`"),
                 ));
             }
         };
         let parts: Vec<&str> = ops.split(',').collect();
-        if parts.len() != expected_parts {
-            return Err(CallError::new(
-                "E_SW_PARSE",
-                format!("line {line_no}: {syntax_hint}"),
-            ));
-        }
+        ensure_sw_parse(parts.len() == expected_parts, line_no, || {
+            syntax_hint.to_string()
+        })?;
         let base = self.resolve_operand(parts[0], line_no, stmts)?;
         let idx = self.resolve_operand(parts[1], line_no, stmts)?;
         match op {
@@ -2831,12 +2780,9 @@ impl<'a> LinkInputSwParser<'a> {
             )
         })?;
         let parts: Vec<&str> = ops.split(',').collect();
-        if parts.len() != 2 {
-            return Err(CallError::new(
-                "E_SW_PARSE",
-                format!("line {line_no}: `i64.{op_name}` expects two comma-separated operands"),
-            ));
-        }
+        ensure_sw_parse(parts.len() == 2, line_no, || {
+            format!("`i64.{op_name}` expects two comma-separated operands")
+        })?;
         let lhs = self.resolve_operand(parts[0], line_no, stmts)?;
         let rhs = self.resolve_operand(parts[1], line_no, stmts)?;
         let (op, a, b) = match op_name.trim() {
@@ -2859,9 +2805,9 @@ impl<'a> LinkInputSwParser<'a> {
             "gt" | "sgt" => (ScalarBinOp::Slt, rhs, lhs),
             "ge" | "sge" => (ScalarBinOp::Sle, rhs, lhs),
             other => {
-                return Err(CallError::new(
-                    "E_SW_PARSE",
-                    format!("line {line_no}: unsupported binary op `i64.{other}`"),
+                return Err(sw_parse_err(
+                    line_no,
+                    format!("unsupported binary op `i64.{other}`"),
                 ));
             }
         };
@@ -3018,12 +2964,9 @@ fn layout_ordered_link_callees(
     let mut callee_text_blobs = Vec::with_capacity(ordered.len());
 
     for (idx, (entry_idx, entry)) in ordered.into_iter().enumerate() {
-        if entry_idx != idx {
-            return Err(CallError::new(
-                "E_STORE_WORLD_EMIT",
-                format!("non-contiguous unified callee index {entry_idx} (expected {idx})"),
-            ));
-        }
+        ensure_sw(entry_idx == idx, "E_STORE_WORLD_EMIT", || {
+            format!("non-contiguous unified callee index {entry_idx} (expected {idx})")
+        })?;
         match entry {
             OrderedLinkCallee::Builtin(c) => {
                 let rec = reg.find_by_name(&c.canonical_name).ok_or_else(|| {
@@ -3348,35 +3291,24 @@ fn emit_linked_store_world_artifact(
         expected_call_hashes,
         callee_text_blobs,
     } = input;
-    if arity > 4 {
-        return Err(CallError::new(
-            "E_STORE_WORLD_ARITY_EXCEEDED",
-            format!(
-                "function `{fn_name}` has arity {arity}, exceeding canonical 4-arg StoreWorld stack-slot emitter limit (use SysV6 regalloc/fast/superopt backend)"
-            ),
-        ));
-    }
-    if num_slots < 4 {
-        return Err(CallError::new(
-            "E_STORE_WORLD_EMIT",
-            format!("num_slots ({num_slots}) must be >= 4"),
-        ));
-    }
-    if !frame_bytes.is_multiple_of(16)
-        || frame_bytes < num_slots * 8
-        || frame_bytes >= (1usize << 31)
-    {
-        return Err(CallError::new(
-            "E_STORE_WORLD_EMIT",
-            format!("invalid frame_bytes {frame_bytes} for {num_slots} slots"),
-        ));
-    }
-    if ret_slot >= num_slots {
-        return Err(CallError::new(
-            "E_STORE_WORLD_EMIT",
-            format!("ret_slot {ret_slot} out of bounds for {num_slots} slots"),
-        ));
-    }
+    ensure_sw(arity <= 4, "E_STORE_WORLD_ARITY_EXCEEDED", || {
+        format!(
+            "function `{fn_name}` has arity {arity}, exceeding canonical 4-arg StoreWorld stack-slot emitter limit (use SysV6 regalloc/fast/superopt backend)"
+        )
+    })?;
+    ensure_sw(num_slots >= 4, "E_STORE_WORLD_EMIT", || {
+        format!("num_slots ({num_slots}) must be >= 4")
+    })?;
+    ensure_sw(
+        frame_bytes.is_multiple_of(16)
+            && frame_bytes >= num_slots * 8
+            && frame_bytes < (1usize << 31),
+        "E_STORE_WORLD_EMIT",
+        || format!("invalid frame_bytes {frame_bytes} for {num_slots} slots"),
+    )?;
+    ensure_sw(ret_slot < num_slots, "E_STORE_WORLD_EMIT", || {
+        format!("ret_slot {ret_slot} out of bounds for {num_slots} slots")
+    })?;
 
     // Pass 2: Build typed instruction stream (System V Prologue + Body + Epilogue) and finish
     // symbolic layout BEFORE emitting or hashing any machine bytes.

@@ -18,8 +18,9 @@ use super::asm_bridge::{
     TrampolineAsm,
 };
 use super::elf_layout::{
-    emit_pvh_elf64_with_spec, read_u16_le, read_u32_le, read_u64_le, write_u16_le, write_u32_le,
-    write_u64_le, PvhElf64LayoutSpec,
+    emit_pvh_elf64_with_spec, nos4_idt_target,
+    populate_nos_static_wx_page_tables_gdt_idt_cfg_with_spec, read_u16_le, read_u32_le,
+    read_u64_le, NosStaticWxPageTablesSpec, PvhElf64LayoutSpec,
 };
 use super::layout::*;
 use crate::store_world_emit::{
@@ -485,85 +486,21 @@ pub(super) fn populate_composed_root_wx_page_tables_gdt_idt(
     layout: &ComposedRootLayout,
     idt_stubs_off: usize,
 ) {
-    debug_assert_eq!(rw_segment.len(), layout.rw_load_filesz);
-
-    // Page 0: PML4 -> PDPT
-    write_u64_le(
-        rw_segment,
-        0,
-        layout.pdpt_vaddr | PTE_PRESENT | PTE_WRITABLE,
-    );
-    // Page 1: PDPT -> PD
-    write_u64_le(
-        rw_segment,
-        PAGE_SIZE,
-        layout.pd_vaddr | PTE_PRESENT | PTE_WRITABLE,
-    );
-    // Page 2: PD (0..2 MiB RW+NX 2 MiB; 2..4 MiB -> 4 KiB PT)
-    write_u64_le(
-        rw_segment,
-        2 * PAGE_SIZE,
-        PTE_PRESENT | PTE_WRITABLE | PTE_PS_2M | PTE_NX,
-    );
-    write_u64_le(
-        rw_segment,
-        2 * PAGE_SIZE + 8,
-        layout.pt_vaddr | PTE_PRESENT | PTE_WRITABLE,
-    );
-
-    // Page 3: 4 KiB PT for 0x0020_0000..0x0040_0000
-    let pt_off = 3 * PAGE_SIZE;
-    // RX pages: strict hardware R+X (P=1, RW=0, NX=0)
-    for i in 0..layout.rx_load_pages {
-        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
-        write_u64_le(rw_segment, pt_off + i * 8, paddr | PTE_PRESENT);
-    }
-    // RW pages below stack guard: strict hardware R+W+NX
-    for i in layout.rx_load_pages..layout.stack_guard_page_idx {
-        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
-        write_u64_le(
-            rw_segment,
-            pt_off + i * 8,
-            paddr | PTE_PRESENT | PTE_WRITABLE | PTE_NX,
-        );
-    }
-    // Unmapped P=0 stack guard page
-    write_u64_le(rw_segment, pt_off + layout.stack_guard_page_idx * 8, 0);
-    // 16 KiB Ring-0 stack: strict R+W+NX
-    for i in (layout.stack_guard_page_idx + 1)..(layout.rx_load_pages + layout.rw_load_mem_pages) {
-        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
-        write_u64_le(
-            rw_segment,
-            pt_off + i * 8,
-            paddr | PTE_PRESENT | PTE_WRITABLE | PTE_NX,
-        );
-    }
-
-    // Page 4: 64-bit GDT + GDTR + IDTR + 32-vector 64-bit IDT
-    let gdt_off = 4 * PAGE_SIZE;
-    write_u64_le(rw_segment, gdt_off, 0x0000_0000_0000_0000);
-    write_u64_le(rw_segment, gdt_off + 8, 0x00af_9a00_0000_ffff);
-    write_u64_le(rw_segment, gdt_off + 16, 0x00cf_9200_0000_ffff);
-    write_u16_le(rw_segment, gdt_off + 24, 23);
-    write_u64_le(rw_segment, gdt_off + 26, layout.gdt_vaddr);
-    write_u16_le(
-        rw_segment,
-        gdt_off + 0x28,
-        (NOS4_IDT_VECTORS * 16 - 1) as u16,
-    );
-    write_u64_le(rw_segment, gdt_off + 0x2a, layout.idt_vaddr);
-
-    for vec in 0..NOS4_IDT_VECTORS {
-        let handler_vaddr = RX_LOAD_VADDR + (idt_stubs_off + nos4_idt_stub_delta(vec)) as u64;
-        let off = gdt_off + 0x100 + vec * 16;
-        write_u16_le(rw_segment, off, (handler_vaddr & 0xffff) as u16);
-        write_u16_le(rw_segment, off + 2, 0x0008);
-        rw_segment[off + 4] = 0x00;
-        rw_segment[off + 5] = 0x8e;
-        write_u16_le(rw_segment, off + 6, ((handler_vaddr >> 16) & 0xffff) as u16);
-        write_u32_le(rw_segment, off + 8, (handler_vaddr >> 32) as u32);
-        write_u32_le(rw_segment, off + 12, 0);
-    }
+    let spec = NosStaticWxPageTablesSpec {
+        rw_load_filesz: layout.rw_load_filesz,
+        pdpt_vaddr: layout.pdpt_vaddr,
+        pd_vaddr: layout.pd_vaddr,
+        pt_vaddr: layout.pt_vaddr,
+        rx_load_pages: layout.rx_load_pages,
+        stack_guard_page_idx: layout.stack_guard_page_idx,
+        rw_load_mem_pages: layout.rw_load_mem_pages,
+        gdt_vaddr: layout.gdt_vaddr,
+        idt_vaddr: layout.idt_vaddr,
+        idt_vectors: NOS4_IDT_VECTORS,
+    };
+    populate_nos_static_wx_page_tables_gdt_idt_cfg_with_spec(rw_segment, &spec, None, |vec| {
+        nos4_idt_target(idt_stubs_off, vec)
+    });
 }
 
 pub(super) fn emit_composed_root_pvh_elf64(

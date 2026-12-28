@@ -17,9 +17,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::proof_scope::RefinementError;
 use noble_pcc::cli::cli_arg_val_checked;
 use noble_pcc::pcc_elf::{current_effective_uid, PccElfError};
-use crate::proof_scope::RefinementError;
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::canonical_store_lock_path;
 
@@ -92,7 +92,10 @@ impl PropagateWorkspaceLock {
                 Err(e) => {
                     return Err(RefinementError::new(
                         "E_PCC_TEMP_IO",
-                        format!("failed acquiring manifest lock {}: {e}", lock_path.display()),
+                        format!(
+                            "failed acquiring manifest lock {}: {e}",
+                            lock_path.display()
+                        ),
                     ));
                 }
             }
@@ -166,8 +169,7 @@ pub fn parse_propagate_hash_args(rest: &[String]) -> Result<PropagateHashArgs, P
         ));
     }
     let parse_req = |flag: &str, msg: &str| -> Result<String, PccElfError> {
-        cli_arg_val_checked(rest, flag)?
-            .ok_or_else(|| PccElfError::new("E_USAGE", msg))
+        cli_arg_val_checked(rest, flag)?.ok_or_else(|| PccElfError::new("E_USAGE", msg))
     };
     let ns_path = PathBuf::from(parse_req("--ns", "propagate-hash requires --ns <NS.json>")?);
     let from_hash = parse_req("--from", "propagate-hash requires --from <H_OLD>")?;
@@ -282,6 +284,262 @@ pub struct FileDiff {
     pub modified_lines: Vec<FileLineDiff>,
 }
 
+fn io_err(action: &str, path: &Path, err: impl std::fmt::Display) -> RefinementError {
+    RefinementError::new("E_IO", format!("{action} {}: {err}", path.display()))
+}
+
+fn ensure_prop(
+    cond: bool,
+    code: &'static str,
+    msg: impl FnOnce() -> String,
+) -> Result<(), RefinementError> {
+    (!cond)
+        .then(|| RefinementError::new(code, msg()))
+        .map_or(Ok(()), Err)
+}
+
+fn expect_normal_component<'a>(
+    comp: std::path::Component<'a>,
+    code: &'static str,
+    label: &str,
+    path: &Path,
+    root_canon: &Path,
+) -> Result<&'a std::ffi::OsStr, RefinementError> {
+    match comp {
+        std::path::Component::Normal(seg) => Ok(seg),
+        _ => Err(RefinementError::new(
+            code,
+            format!(
+                "non-normal path component in {label}{} beneath {}",
+                path.display(),
+                root_canon.display()
+            ),
+        )),
+    }
+}
+
+fn ns_invalid(path: &Path, detail: impl std::fmt::Display) -> RefinementError {
+    RefinementError::new(
+        "E_NAMESPACE_INVALID",
+        format!(
+            "invalid namespace manifest JSON {}: {detail}",
+            path.display()
+        ),
+    )
+}
+
+fn symlink_meta_checked(path: &Path, action: &str) -> Result<std::fs::Metadata, RefinementError> {
+    std::fs::symlink_metadata(path).map_err(|e| io_err(action, path, e))
+}
+
+fn canonicalize_checked(path: &Path, action: &str) -> Result<PathBuf, RefinementError> {
+    std::fs::canonicalize(path).map_err(|e| io_err(action, path, e))
+}
+
+fn strip_root_prefix<'a>(
+    path: &'a Path,
+    root_canon: &Path,
+    code: &'static str,
+    label: &str,
+) -> Result<&'a Path, RefinementError> {
+    path.strip_prefix(root_canon).map_err(|_| {
+        RefinementError::new(
+            code,
+            format!(
+                "{label} {} escapes canonical source directory {}",
+                path.display(),
+                root_canon.display()
+            ),
+        )
+    })
+}
+
+fn stat_real_dir(path: &Path, kind_label: &str) -> Result<std::fs::Metadata, RefinementError> {
+    let meta = symlink_meta_checked(path, &format!("failed stating {kind_label}"))?;
+    ensure_prop(
+        !meta.file_type().is_symlink() && meta.is_dir(),
+        E_PROPAGATE_SYMLINK_FORBIDDEN,
+        || {
+            format!(
+                "{kind_label} {} is a symlink or non-directory",
+                path.display()
+            )
+        },
+    )?;
+    Ok(meta)
+}
+
+fn resolve_confined_path(
+    raw_path: &Path,
+    required_root: Option<&Path>,
+    path_label: &str,
+    parent_action: &str,
+) -> Result<(PathBuf, OsString, PathBuf), RefinementError> {
+    if let Some(root_canon) = required_root {
+        if raw_path.starts_with(root_canon) {
+            verify_no_symlink_components_under_root(root_canon, raw_path)?;
+        }
+    }
+    let parent_raw = raw_path.parent().ok_or_else(|| {
+        RefinementError::new(
+            "E_IO",
+            format!(
+                "{path_label} {} has no parent directory",
+                raw_path.display()
+            ),
+        )
+    })?;
+    let parent = if parent_raw.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent_raw
+    };
+    let parent_canon = canonicalize_checked(parent, parent_action)?;
+    let file_name = raw_path
+        .file_name()
+        .ok_or_else(|| {
+            RefinementError::new(
+                "E_IO",
+                format!("{path_label} {} has no file name", raw_path.display()),
+            )
+        })?
+        .to_os_string();
+    let bound_path = parent_canon.join(&file_name);
+    if let Some(root_canon) = required_root {
+        ensure_prop(
+            parent_canon.starts_with(root_canon) && bound_path.starts_with(root_canon),
+            E_PROPAGATE_SYMLINK_FORBIDDEN,
+            || {
+                format!(
+                    "target {} escapes canonical source directory {}",
+                    bound_path.display(),
+                    root_canon.display()
+                )
+            },
+        )?;
+        verify_no_symlink_components_under_root(root_canon, &bound_path)?;
+    }
+    Ok((parent_canon, file_name, bound_path))
+}
+
+fn open_regular_file_nofollow(
+    path: &Path,
+    open_action: &str,
+    eloop_action: &str,
+    stat_action: &str,
+    non_regular_label: &str,
+) -> Result<(std::fs::File, std::fs::Metadata), RefinementError> {
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.custom_flags(unix_o_nofollow_required()?);
+    }
+    let file = open_opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if is_eloop_io_error(&e) {
+            return RefinementError::new(
+                E_PROPAGATE_SYMLINK_FORBIDDEN,
+                format!(
+                    "refusing to follow symlink while {eloop_action} {}: {e}",
+                    path.display()
+                ),
+            );
+        }
+        io_err(open_action, path, e)
+    })?;
+    let fd_meta = file.metadata().map_err(|e| io_err(stat_action, path, e))?;
+    ensure_prop(fd_meta.is_file(), E_PROPAGATE_SYMLINK_FORBIDDEN, || {
+        format!(
+            "{non_regular_label} {} is not a regular file",
+            path.display()
+        )
+    })?;
+    Ok((file, fd_meta))
+}
+
+#[cfg(unix)]
+fn ensure_dest_identity(
+    path: &Path,
+    expected: (u64, u64),
+    actual: (u64, u64),
+    stage: &str,
+) -> Result<(), RefinementError> {
+    ensure_prop(
+        actual == expected,
+        E_PROPAGATE_DEST_IDENTITY_CHANGED,
+        || {
+            format!(
+                "destination {} changed (dev, ino) from {:?} to {:?} {stage}",
+                path.display(),
+                expected,
+                actual
+            )
+        },
+    )
+}
+
+#[cfg(unix)]
+fn ensure_dest_mode(
+    path: &Path,
+    expected: u32,
+    actual: u32,
+    stage: &str,
+) -> Result<(), RefinementError> {
+    let exp = expected & 0o7777;
+    let act = actual & 0o7777;
+    ensure_prop(act == exp, E_PROPAGATE_DEST_PERMS_CHANGED, || {
+        format!(
+            "destination {} changed permissions from {:04o} to {:04o} {stage}",
+            path.display(),
+            exp,
+            act
+        )
+    })
+}
+
+fn should_skip_walk_dir(name: &std::ffi::OsStr) -> bool {
+    let name_s = name.to_string_lossy();
+    name_s.starts_with('.') || name_s == "target" || name_s == "node_modules"
+}
+
+fn check_no_lockfile_in_dir(
+    root_canon: &Path,
+    dir: &Path,
+    relation: &str,
+) -> Result<(), RefinementError> {
+    let lock_path = dir.join(PROPAGATE_WORKSPACE_LOCK_FILENAME);
+    match std::fs::symlink_metadata(&lock_path) {
+        Ok(_) => Err(RefinementError::new(
+            E_PROPAGATE_OVERLAPPING_WORKSPACE,
+            format!(
+                "refusing propagate-hash --apply on {}: overlapping active workspace lock detected in {relation} directory {} ({})",
+                root_canon.display(),
+                dir.display(),
+                lock_path.display()
+            ),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(RefinementError::new(
+            E_PROPAGATE_OVERLAPPING_WORKSPACE,
+            format!("failed checking {relation} workspace lock {}: {e}", lock_path.display()),
+        )),
+    }
+}
+
+fn decode_utf8_bound(bound: &BoundRegularFile, label: &str) -> Result<String, RefinementError> {
+    String::from_utf8(bound.bytes.clone()).map_err(|e| {
+        RefinementError::new(
+            "E_IO",
+            format!(
+                "{label} {} is not valid UTF-8: {e}",
+                bound.bound_path.display()
+            ),
+        )
+    })
+}
+
 /// Computes a strictly injective, canonical `/`-delimited relative path for propagation receipts
 /// (`R47-P2-5`):
 /// - Requires `bound_path` to be strictly beneath `root_canon` (`strip_prefix` non-empty).
@@ -294,93 +552,62 @@ fn canonical_relative_receipt_path(
     root_canon: &Path,
     bound_path: &Path,
 ) -> Result<String, RefinementError> {
-    let rel = bound_path.strip_prefix(root_canon).map_err(|_| {
-        RefinementError::new(
-            E_PROPAGATE_AMBIGUOUS_PATH,
-            format!(
-                "bound path {} escapes canonical source directory {}",
-                bound_path.display(),
-                root_canon.display()
-            ),
-        )
-    })?;
+    let rel = strip_root_prefix(
+        bound_path,
+        root_canon,
+        E_PROPAGATE_AMBIGUOUS_PATH,
+        "bound path",
+    )?;
     let mut parts: Vec<&str> = Vec::new();
     for comp in rel.components() {
-        let seg = match comp {
-            std::path::Component::Normal(os) => os.to_str().ok_or_else(|| {
-                RefinementError::new(
-                    E_PROPAGATE_AMBIGUOUS_PATH,
-                    format!(
-                        "non-UTF-8 path component in {} beneath {} cannot be represented injectively in receipt",
-                        bound_path.display(),
-                        root_canon.display()
-                    ),
-                )
-            })?,
-            _ => {
-                return Err(RefinementError::new(
-                    E_PROPAGATE_AMBIGUOUS_PATH,
-                    format!(
-                        "non-normal path component in {} beneath {}",
-                        bound_path.display(),
-                        root_canon.display()
-                    ),
-                ));
-            }
-        };
-        if seg.is_empty() || seg.contains('/') || seg.contains('\\') {
-            return Err(RefinementError::new(
+        let os =
+            expect_normal_component(comp, E_PROPAGATE_AMBIGUOUS_PATH, "", bound_path, root_canon)?;
+        let seg = os.to_str().ok_or_else(|| {
+            RefinementError::new(
                 E_PROPAGATE_AMBIGUOUS_PATH,
+                format!(
+                    "non-UTF-8 path component in {} beneath {} cannot be represented injectively in receipt",
+                    bound_path.display(),
+                    root_canon.display()
+                ),
+            )
+        })?;
+        ensure_prop(
+            !seg.is_empty() && !seg.contains('/') && !seg.contains('\\'),
+            E_PROPAGATE_AMBIGUOUS_PATH,
+            || {
                 format!(
                     "ambiguous path component `{seg}` in {} contains `/` or `\\` separator",
                     bound_path.display()
-                ),
-            ));
-        }
+                )
+            },
+        )?;
         parts.push(seg);
     }
-    if parts.is_empty() {
-        return Err(RefinementError::new(
-            E_PROPAGATE_AMBIGUOUS_PATH,
-            format!(
-                "bound path {} equals canonical source directory {}",
-                bound_path.display(),
-                root_canon.display()
-            ),
-        ));
-    }
+    ensure_prop(!parts.is_empty(), E_PROPAGATE_AMBIGUOUS_PATH, || {
+        format!(
+            "bound path {} equals canonical source directory {}",
+            bound_path.display(),
+            root_canon.display()
+        )
+    })?;
     Ok(parts.join("/"))
 }
 
 /// Canonicalizes `dir_path` into a verified real directory root (`R42-P2-D`).
 fn canonicalize_propagate_root_dir(dir_path: &Path) -> Result<PathBuf, RefinementError> {
-    let root_canon = std::fs::canonicalize(dir_path).map_err(|e| {
-        RefinementError::new(
-            "E_IO",
-            format!(
-                "failed canonicalizing source directory {}: {e}",
-                dir_path.display()
-            ),
-        )
-    })?;
-    let meta = std::fs::symlink_metadata(&root_canon).map_err(|e| {
-        RefinementError::new(
-            "E_IO",
-            format!(
-                "failed stating canonical source directory {}: {e}",
-                root_canon.display()
-            ),
-        )
-    })?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(RefinementError::new(
-            "E_IO",
+    let root_canon = canonicalize_checked(dir_path, "failed canonicalizing source directory")?;
+    let meta = symlink_meta_checked(&root_canon, "failed stating canonical source directory")?;
+    ensure_prop(
+        !meta.file_type().is_symlink() && meta.is_dir(),
+        "E_IO",
+        || {
             format!(
                 "source directory {} is not a real directory",
                 root_canon.display()
-            ),
-        ));
-    }
+            )
+        },
+    )?;
     Ok(root_canon)
 }
 
@@ -391,71 +618,57 @@ fn verify_no_symlink_components_under_root(
     root_canon: &Path,
     target: &Path,
 ) -> Result<(), RefinementError> {
-    let rel = target.strip_prefix(root_canon).map_err(|_| {
-        RefinementError::new(
-            E_PROPAGATE_SYMLINK_FORBIDDEN,
-            format!(
-                "target path {} escapes canonical source directory {}",
-                target.display(),
-                root_canon.display()
-            ),
-        )
-    })?;
-    if rel.as_os_str().is_empty() {
-        return Err(RefinementError::new(
-            E_PROPAGATE_SYMLINK_FORBIDDEN,
+    let rel = strip_root_prefix(
+        target,
+        root_canon,
+        E_PROPAGATE_SYMLINK_FORBIDDEN,
+        "target path",
+    )?;
+    ensure_prop(
+        !rel.as_os_str().is_empty(),
+        E_PROPAGATE_SYMLINK_FORBIDDEN,
+        || {
             format!(
                 "target path {} equals source directory root {}",
                 target.display(),
                 root_canon.display()
-            ),
-        ));
-    }
+            )
+        },
+    )?;
     let mut cur = root_canon.to_path_buf();
     let comps: Vec<_> = rel.components().collect();
     for (idx, comp) in comps.iter().enumerate() {
-        match comp {
-            std::path::Component::Normal(seg) => cur.push(seg),
-            _ => {
-                return Err(RefinementError::new(
-                    E_PROPAGATE_SYMLINK_FORBIDDEN,
-                    format!(
-                        "non-normal path component in {} beneath {}",
-                        target.display(),
-                        root_canon.display()
-                    ),
-                ));
-            }
-        }
-        let meta = std::fs::symlink_metadata(&cur).map_err(|e| {
-            RefinementError::new(
-                "E_IO",
-                format!("failed stating path component {}: {e}", cur.display()),
-            )
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(RefinementError::new(
-                E_PROPAGATE_SYMLINK_FORBIDDEN,
+        cur.push(expect_normal_component(
+            *comp,
+            E_PROPAGATE_SYMLINK_FORBIDDEN,
+            "",
+            target,
+            root_canon,
+        )?);
+        let meta = symlink_meta_checked(&cur, "failed stating path component")?;
+        ensure_prop(
+            !meta.file_type().is_symlink(),
+            E_PROPAGATE_SYMLINK_FORBIDDEN,
+            || {
                 format!(
                     "refusing to traverse or modify symlink {} beneath {}",
                     cur.display(),
                     root_canon.display()
-                ),
-            ));
-        }
+                )
+            },
+        )?;
         let is_last = idx + 1 == comps.len();
         if is_last {
-            if !meta.is_file() {
-                return Err(RefinementError::new(
-                    E_PROPAGATE_SYMLINK_FORBIDDEN,
-                    format!("target {} is not a regular file", cur.display()),
-                ));
-            }
-        } else if !meta.is_dir() {
-            return Err(RefinementError::new(
-                E_PROPAGATE_SYMLINK_FORBIDDEN,
-                format!("intermediate component {} is not a directory", cur.display()),
-            ));
+            ensure_prop(meta.is_file(), E_PROPAGATE_SYMLINK_FORBIDDEN, || {
+                format!("target {} is not a regular file", cur.display())
+            })?;
+        } else {
+            ensure_prop(meta.is_dir(), E_PROPAGATE_SYMLINK_FORBIDDEN, || {
+                format!(
+                    "intermediate component {} is not a directory",
+                    cur.display()
+                )
+            })?;
         }
     }
     Ok(())
@@ -581,19 +794,74 @@ fn is_eloop_io_error(e: &std::io::Error) -> bool {
 #[cfg(unix)]
 fn dir_dev_ino(path: &Path) -> Result<(u64, u64), RefinementError> {
     use std::os::unix::fs::MetadataExt as _;
-    let meta = std::fs::symlink_metadata(path).map_err(|e| {
-        RefinementError::new(
-            "E_IO",
-            format!("failed stating directory {}: {e}", path.display()),
-        )
-    })?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(RefinementError::new(
-            E_PROPAGATE_SYMLINK_FORBIDDEN,
-            format!("directory {} is a symlink or non-directory", path.display()),
-        ));
-    }
+    let meta = stat_real_dir(path, "directory")?;
     Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(unix)]
+fn verify_dir_entry_safety(
+    dir: &Path,
+    is_ancestor: bool,
+    expected_uid: Option<u32>,
+) -> Result<(), RefinementError> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let kind_label = if is_ancestor {
+        "ancestor directory"
+    } else {
+        "parent directory"
+    };
+    let meta = stat_real_dir(dir, kind_label)?;
+    let mode = meta.mode();
+    if is_ancestor {
+        ensure_prop(
+            (mode & 0o022) == 0 || (mode & 0o1000) != 0,
+            E_PROPAGATE_UNSAFE_PARENT_DIR,
+            || {
+                format!(
+                    "refusing apply/rollback beneath non-sticky group- or world-writable ancestor directory {} (mode {:04o})",
+                    dir.display(),
+                    mode & 0o7777
+                )
+            },
+        )?;
+    } else {
+        ensure_prop((mode & 0o022) == 0, E_PROPAGATE_UNSAFE_PARENT_DIR, || {
+            format!(
+                "refusing apply/rollback in group- or world-writable directory {} (mode {:04o})",
+                dir.display(),
+                mode & 0o7777
+            )
+        })?;
+        ensure_prop((mode & 0o6000) == 0, E_PROPAGATE_UNSAFE_PARENT_DIR, || {
+            format!(
+                "refusing propagate in setuid/setgid directory {} (mode {:04o}) that alters group inheritance",
+                dir.display(),
+                mode & 0o7777
+            )
+        })?;
+    }
+    if let Some(uid) = expected_uid {
+        let owner_ok = meta.uid() == uid || (is_ancestor && meta.uid() == 0);
+        ensure_prop(owner_ok, E_PROPAGATE_UNSAFE_PARENT_DIR, || {
+            if is_ancestor {
+                format!(
+                    "refusing apply/rollback beneath ancestor directory {} owned by uid {} (expected 0 or effective uid {})",
+                    dir.display(),
+                    meta.uid(),
+                    uid
+                )
+            } else {
+                format!(
+                    "refusing apply/rollback in directory {} owned by uid {} (expected effective uid {})",
+                    dir.display(),
+                    meta.uid(),
+                    uid
+                )
+            }
+        })?;
+    }
+    Ok(())
 }
 
 /// Verifies that the staging/target parent directory chain cannot have entries substituted by
@@ -612,138 +880,39 @@ fn verify_safe_parent_dir_chain(
     required_root_canon: Option<&Path>,
     expected_uid: Option<u32>,
 ) -> Result<(), RefinementError> {
-    use std::os::unix::fs::MetadataExt as _;
-
     let top_dir = required_root_canon.unwrap_or(parent_canon);
     let mut managed_dirs: Vec<PathBuf> = Vec::new();
     if let Some(root_canon) = required_root_canon {
-        let rel = parent_canon.strip_prefix(root_canon).map_err(|_| {
-            RefinementError::new(
-                E_PROPAGATE_SYMLINK_FORBIDDEN,
-                format!(
-                    "parent directory {} escapes canonical source directory {}",
-                    parent_canon.display(),
-                    root_canon.display()
-                ),
-            )
-        })?;
+        let rel = strip_root_prefix(
+            parent_canon,
+            root_canon,
+            E_PROPAGATE_SYMLINK_FORBIDDEN,
+            "parent directory",
+        )?;
         let mut cur = root_canon.to_path_buf();
         managed_dirs.push(cur.clone());
         for comp in rel.components() {
-            match comp {
-                std::path::Component::Normal(seg) => {
-                    cur.push(seg);
-                    managed_dirs.push(cur.clone());
-                }
-                _ => {
-                    return Err(RefinementError::new(
-                        E_PROPAGATE_SYMLINK_FORBIDDEN,
-                        format!(
-                            "non-normal path component in parent {} beneath {}",
-                            parent_canon.display(),
-                            root_canon.display()
-                        ),
-                    ));
-                }
-            }
+            let seg = expect_normal_component(
+                comp,
+                E_PROPAGATE_SYMLINK_FORBIDDEN,
+                "parent ",
+                parent_canon,
+                root_canon,
+            )?;
+            cur.push(seg);
+            managed_dirs.push(cur.clone());
         }
     } else {
         managed_dirs.push(parent_canon.to_path_buf());
     }
 
     for dir in &managed_dirs {
-        let meta = std::fs::symlink_metadata(dir).map_err(|e| {
-            RefinementError::new(
-                "E_IO",
-                format!("failed stating parent directory {}: {e}", dir.display()),
-            )
-        })?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(RefinementError::new(
-                E_PROPAGATE_SYMLINK_FORBIDDEN,
-                format!(
-                    "parent directory {} is a symlink or non-directory",
-                    dir.display()
-                ),
-            ));
-        }
-        let mode = meta.mode();
-        if (mode & 0o022) != 0 {
-            return Err(RefinementError::new(
-                E_PROPAGATE_UNSAFE_PARENT_DIR,
-                format!(
-                    "refusing apply/rollback in group- or world-writable directory {} (mode {:04o})",
-                    dir.display(),
-                    mode & 0o7777
-                ),
-            ));
-        }
-        if (mode & 0o6000) != 0 {
-            return Err(RefinementError::new(
-                E_PROPAGATE_UNSAFE_PARENT_DIR,
-                format!(
-                    "refusing propagate in setuid/setgid directory {} (mode {:04o}) that alters group inheritance",
-                    dir.display(),
-                    mode & 0o7777
-                ),
-            ));
-        }
-        if let Some(uid) = expected_uid {
-            if meta.uid() != uid {
-                return Err(RefinementError::new(
-                    E_PROPAGATE_UNSAFE_PARENT_DIR,
-                    format!(
-                        "refusing apply/rollback in directory {} owned by uid {} (expected effective uid {})",
-                        dir.display(),
-                        meta.uid(),
-                        uid
-                    ),
-                ));
-            }
-        }
+        verify_dir_entry_safety(dir, false, expected_uid)?;
     }
 
     let mut cur_anc = top_dir.parent();
     while let Some(anc) = cur_anc {
-        let meta = std::fs::symlink_metadata(anc).map_err(|e| {
-            RefinementError::new(
-                "E_IO",
-                format!("failed stating ancestor directory {}: {e}", anc.display()),
-            )
-        })?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(RefinementError::new(
-                E_PROPAGATE_SYMLINK_FORBIDDEN,
-                format!(
-                    "ancestor directory {} is a symlink or non-directory",
-                    anc.display()
-                ),
-            ));
-        }
-        let mode = meta.mode();
-        if (mode & 0o022) != 0 && (mode & 0o1000) == 0 {
-            return Err(RefinementError::new(
-                E_PROPAGATE_UNSAFE_PARENT_DIR,
-                format!(
-                    "refusing apply/rollback beneath non-sticky group- or world-writable ancestor directory {} (mode {:04o})",
-                    anc.display(),
-                    mode & 0o7777
-                ),
-            ));
-        }
-        if let Some(uid) = expected_uid {
-            if meta.uid() != 0 && meta.uid() != uid {
-                return Err(RefinementError::new(
-                    E_PROPAGATE_UNSAFE_PARENT_DIR,
-                    format!(
-                        "refusing apply/rollback beneath ancestor directory {} owned by uid {} (expected 0 or effective uid {})",
-                        anc.display(),
-                        meta.uid(),
-                        uid
-                    ),
-                ));
-            }
-        }
+        verify_dir_entry_safety(anc, true, expected_uid)?;
         cur_anc = anc.parent();
     }
 
@@ -770,37 +939,40 @@ fn verify_regular_file_mode_and_owner_safe(
     expected_uid: u32,
 ) -> Result<(), RefinementError> {
     let mode = mode_bits & 0o7777;
-    if orig_uid != expected_uid {
-        return Err(RefinementError::new(
-            E_PROPAGATE_GROUP_ACCESS_WIDENING,
+    ensure_prop(
+        orig_uid == expected_uid,
+        E_PROPAGATE_GROUP_ACCESS_WIDENING,
+        || {
             format!(
                 "refusing atomic replacement of {} owned by uid {} (expected effective uid {})",
                 path.display(),
                 orig_uid,
                 expected_uid
-            ),
-        ));
-    }
-    if (mode & 0o7000) != 0 {
-        return Err(RefinementError::new(
-            E_PROPAGATE_GROUP_ACCESS_WIDENING,
+            )
+        },
+    )?;
+    ensure_prop(
+        (mode & 0o7000) == 0,
+        E_PROPAGATE_GROUP_ACCESS_WIDENING,
+        || {
             format!(
                 "refusing atomic replacement of {} with special mode bits {:04o}",
                 path.display(),
                 mode
-            ),
-        ));
-    }
-    if (mode & 0o077) != 0 {
-        return Err(RefinementError::new(
-            E_PROPAGATE_NON_OWNER_MODE_FORBIDDEN,
+            )
+        },
+    )?;
+    ensure_prop(
+        (mode & 0o077) == 0,
+        E_PROPAGATE_NON_OWNER_MODE_FORBIDDEN,
+        || {
             format!(
-                "refusing atomic replacement of non-owner-accessible target {} (mode {:04o}): safe-Rust (#![forbid(unsafe_code)]) propagate-hash --apply cannot inspect or copy POSIX.1e access ACLs on non-owner-accessible files; restrict target files to owner-only permissions (e.g., 0600) before applying",
-                path.display(),
-                mode
-            ),
-        ));
-    }
+            "refusing atomic replacement of non-owner-accessible target {} (mode {:04o}): safe-Rust (#![forbid(unsafe_code)]) propagate-hash --apply cannot inspect or copy POSIX.1e access ACLs on non-owner-accessible files; restrict target files to owner-only permissions (e.g., 0600) before applying",
+            path.display(),
+            mode
+        )
+        },
+    )?;
     Ok(())
 }
 
@@ -833,149 +1005,58 @@ fn open_bound_regular_file_no_symlink(
     required_root: Option<&Path>,
     expected_uid: Option<u32>,
 ) -> Result<BoundRegularFile, RefinementError> {
-    if let Some(root_canon) = required_root {
-        if raw_path.starts_with(root_canon) {
-            verify_no_symlink_components_under_root(root_canon, raw_path)?;
-        }
-    }
-
-    let parent_raw = raw_path.parent().ok_or_else(|| {
-        RefinementError::new(
-            "E_IO",
-            format!("path {} has no parent directory", raw_path.display()),
-        )
-    })?;
-    let parent = if parent_raw.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent_raw
-    };
-    let parent_canon = std::fs::canonicalize(parent).map_err(|e| {
-        RefinementError::new(
-            "E_IO",
-            format!(
-                "failed canonicalizing parent directory {}: {e}",
-                parent.display()
-            ),
-        )
-    })?;
-    let file_name = raw_path
-        .file_name()
-        .ok_or_else(|| {
-            RefinementError::new(
-                "E_IO",
-                format!("path {} has no file name", raw_path.display()),
-            )
-        })?
-        .to_os_string();
-    let bound_path = parent_canon.join(&file_name);
-
-    if let Some(root_canon) = required_root {
-        if !parent_canon.starts_with(root_canon) || !bound_path.starts_with(root_canon) {
-            return Err(RefinementError::new(
-                E_PROPAGATE_SYMLINK_FORBIDDEN,
-                format!(
-                    "target {} escapes canonical source directory {}",
-                    bound_path.display(),
-                    root_canon.display()
-                ),
-            ));
-        }
-        verify_no_symlink_components_under_root(root_canon, &bound_path)?;
-    }
+    let (parent_canon, file_name, bound_path) = resolve_confined_path(
+        raw_path,
+        required_root,
+        "path",
+        "failed canonicalizing parent directory",
+    )?;
 
     #[cfg(unix)]
     verify_safe_parent_dir_chain(&parent_canon, required_root, expected_uid)?;
     #[cfg(not(unix))]
     let _ = expected_uid;
 
-    let sym_meta = std::fs::symlink_metadata(&bound_path).map_err(|e| {
-        RefinementError::new(
-            "E_IO",
-            format!("failed stating bound file {}: {e}", bound_path.display()),
-        )
-    })?;
-    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
-        return Err(RefinementError::new(
-            E_PROPAGATE_SYMLINK_FORBIDDEN,
+    let sym_meta = symlink_meta_checked(&bound_path, "failed stating bound file")?;
+    ensure_prop(
+        !sym_meta.file_type().is_symlink() && sym_meta.is_file(),
+        E_PROPAGATE_SYMLINK_FORBIDDEN,
+        || {
             format!(
                 "refusing to read symlinked or non-regular file {}",
                 bound_path.display()
-            ),
-        ));
-    }
+            )
+        },
+    )?;
 
-    let mut open_opts = std::fs::OpenOptions::new();
-    open_opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let o_nofollow = unix_o_nofollow_required()?;
-        open_opts.custom_flags(o_nofollow);
-    }
-    let mut file = open_opts.open(&bound_path).map_err(|e| {
-        #[cfg(unix)]
-        if is_eloop_io_error(&e) {
-            return RefinementError::new(
-                E_PROPAGATE_SYMLINK_FORBIDDEN,
-                format!(
-                    "refusing to follow symlink while opening {}: {e}",
-                    bound_path.display()
-                ),
-            );
-        }
-        RefinementError::new(
-            "E_IO",
-            format!("failed opening bound file {}: {e}", bound_path.display()),
-        )
-    })?;
-
-    let fd_meta = file.metadata().map_err(|e| {
-        RefinementError::new(
-            "E_IO",
-            format!(
-                "failed stating open descriptor for {}: {e}",
-                bound_path.display()
-            ),
-        )
-    })?;
-    if !fd_meta.is_file() {
-        return Err(RefinementError::new(
-            E_PROPAGATE_SYMLINK_FORBIDDEN,
-            format!(
-                "open descriptor for {} is not a regular file",
-                bound_path.display()
-            ),
-        ));
-    }
+    let (mut file, fd_meta) = open_regular_file_nofollow(
+        &bound_path,
+        "failed opening bound file",
+        "opening",
+        "failed stating open descriptor for",
+        "open descriptor for",
+    )?;
 
     #[cfg(unix)]
     let (dev, ino, uid, mode) = {
         use std::os::unix::fs::MetadataExt as _;
         let sym_id = (sym_meta.dev(), sym_meta.ino());
         let fd_id = (fd_meta.dev(), fd_meta.ino());
-        if fd_id != sym_id {
-            return Err(RefinementError::new(
-                E_PROPAGATE_DEST_IDENTITY_CHANGED,
-                format!(
-                    "file {} changed identity between lstat ({:?}) and open ({:?})",
-                    bound_path.display(),
-                    sym_id,
-                    fd_id
-                ),
-            ));
-        }
+        ensure_prop(fd_id == sym_id, E_PROPAGATE_DEST_IDENTITY_CHANGED, || {
+            format!(
+                "file {} changed identity between lstat ({:?}) and open ({:?})",
+                bound_path.display(),
+                sym_id,
+                fd_id
+            )
+        })?;
         (fd_meta.dev(), fd_meta.ino(), fd_meta.uid(), fd_meta.mode())
     };
     let perms = fd_meta.permissions();
 
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|e| {
-        RefinementError::new(
-            "E_IO",
-            format!("failed reading bound file {}: {e}", bound_path.display()),
-        )
-    })?;
+    file.read_to_end(&mut bytes)
+        .map_err(|e| io_err("failed reading bound file", &bound_path, e))?;
 
     Ok(BoundRegularFile {
         parent_canon,
@@ -1058,259 +1139,128 @@ fn write_regular_file_atomic_no_symlink(
     expected_dest_mode: Option<u32>,
     expected_dest_blake3: Option<&str>,
 ) -> Result<AtomicReplaceOutcome, RefinementError> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
     let expected_uid = current_propagate_effective_uid()?;
-
-    if let Some(root_canon) = required_root_canon {
-        if target_path.starts_with(root_canon) {
-            verify_no_symlink_components_under_root(root_canon, target_path)?;
-        }
-    }
-
-    let parent_raw = target_path.parent().ok_or_else(|| {
-        RefinementError::new(
-            "E_IO",
-            format!("target path {} has no parent directory", target_path.display()),
-        )
-    })?;
-    let parent = if parent_raw.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent_raw
-    };
-    let parent_canon = std::fs::canonicalize(parent).map_err(|e| {
-        RefinementError::new(
-            "E_IO",
-            format!(
-                "failed canonicalizing parent directory {}: {e}",
-                parent.display()
-            ),
-        )
-    })?;
-    let file_name = target_path.file_name().ok_or_else(|| {
-        RefinementError::new(
-            "E_IO",
-            format!("target path {} has no file name", target_path.display()),
-        )
-    })?;
-    let safe_target = parent_canon.join(file_name);
-
-    if let Some(root_canon) = required_root_canon {
-        if !parent_canon.starts_with(root_canon) || !safe_target.starts_with(root_canon) {
-            return Err(RefinementError::new(
-                E_PROPAGATE_SYMLINK_FORBIDDEN,
-                format!(
-                    "target {} escapes canonical source directory {}",
-                    safe_target.display(),
-                    root_canon.display()
-                ),
-            ));
-        }
-        verify_no_symlink_components_under_root(root_canon, &safe_target)?;
-    }
+    let (parent_canon, file_name, safe_target) = resolve_confined_path(
+        target_path,
+        required_root_canon,
+        "target path",
+        "failed canonicalizing parent directory",
+    )?;
 
     // R45-P1-1 & R46-P1-2 & R46-P2-1: Verify owner-only, non-group/world-writable, non-setgid
     // parent directory chain BEFORE stating/creating any temp file!
-    #[cfg(unix)]
     verify_safe_parent_dir_chain(&parent_canon, required_root_canon, Some(expected_uid))?;
-    #[cfg(unix)]
     let expected_parent_id = dir_dev_ino(&parent_canon)?;
 
-    let target_meta = std::fs::symlink_metadata(&safe_target).map_err(|e| {
-        RefinementError::new(
-            "E_IO",
-            format!("failed stating target file {}: {e}", safe_target.display()),
-        )
-    })?;
-    if target_meta.file_type().is_symlink() || !target_meta.is_file() {
-        return Err(RefinementError::new(
-            E_PROPAGATE_SYMLINK_FORBIDDEN,
+    let target_meta = symlink_meta_checked(&safe_target, "failed stating target file")?;
+    ensure_prop(
+        !target_meta.file_type().is_symlink() && target_meta.is_file(),
+        E_PROPAGATE_SYMLINK_FORBIDDEN,
+        || {
             format!(
                 "refusing to write non-regular or symlinked target {}",
                 safe_target.display()
-            ),
-        ));
-    }
+            )
+        },
+    )?;
 
-    let canon_target = std::fs::canonicalize(&safe_target).map_err(|e| {
-        RefinementError::new(
-            "E_IO",
-            format!(
-                "failed canonicalizing target file {}: {e}",
-                safe_target.display()
-            ),
-        )
-    })?;
-    if canon_target != safe_target {
-        return Err(RefinementError::new(
-            E_PROPAGATE_SYMLINK_FORBIDDEN,
+    let canon_target = canonicalize_checked(&safe_target, "failed canonicalizing target file")?;
+    ensure_prop(
+        canon_target == safe_target,
+        E_PROPAGATE_SYMLINK_FORBIDDEN,
+        || {
             format!(
                 "canonical path {} disagrees with confined target {}",
                 canon_target.display(),
                 safe_target.display()
-            ),
-        ));
-    }
+            )
+        },
+    )?;
 
     let orig_perms = target_meta.permissions();
-
-    let (orig_dev_ino, orig_uid, staged_mode) = {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-        let cur_id = (target_meta.dev(), target_meta.ino());
-        if let Some(exp_id) = expected_dest_identity {
-            if cur_id != exp_id {
-                return Err(RefinementError::new(
-                    E_PROPAGATE_DEST_IDENTITY_CHANGED,
-                    format!(
-                        "destination {} changed (dev, ino) from {:?} to {:?} before staging",
-                        safe_target.display(),
-                        exp_id,
-                        cur_id
-                    ),
-                ));
-            }
-        }
-        let orig_uid = target_meta.uid();
-        let orig_mode = target_meta.mode() & 0o7777;
-        // R47-P1-2: Reject ANY destination permission drift before staging!
-        if let Some(exp_mode_raw) = expected_dest_mode {
-            let exp_mode = exp_mode_raw & 0o7777;
-            if orig_mode != exp_mode {
-                return Err(RefinementError::new(
-                    E_PROPAGATE_DEST_PERMS_CHANGED,
-                    format!(
-                        "destination {} changed permissions from {:04o} to {:04o} before staging",
-                        safe_target.display(),
-                        exp_mode,
-                        orig_mode
-                    ),
-                ));
-            }
-        }
-        if let Some(exp_perms) = explicit_perms {
-            let desired_mode = exp_perms.mode() & 0o7777;
-            if desired_mode != orig_mode {
-                return Err(RefinementError::new(
-                    E_PROPAGATE_DEST_PERMS_CHANGED,
-                    format!(
-                        "destination {} current permissions {:04o} disagree with planned permissions {:04o} before staging",
-                        safe_target.display(),
-                        orig_mode,
-                        desired_mode
-                    ),
-                ));
-            }
-        }
-        // R47-P1-1: Fail closed unless destination is owned by `expected_uid`, has zero special
-        // bits (`0o7000`), and is strictly owner-only (`(mode & 0o077) == 0`).
-        verify_regular_file_mode_and_owner_safe(&safe_target, orig_uid, orig_mode, expected_uid)?;
-        (cur_id, orig_uid, orig_mode & 0o700)
-    };
+    let orig_dev_ino = (target_meta.dev(), target_meta.ino());
+    if let Some(exp_id) = expected_dest_identity {
+        ensure_dest_identity(&safe_target, exp_id, orig_dev_ino, "before staging")?;
+    }
+    let orig_uid = target_meta.uid();
+    let orig_mode = target_meta.mode() & 0o7777;
+    // R47-P1-2: Reject ANY destination permission drift before staging!
+    if let Some(exp_mode_raw) = expected_dest_mode {
+        ensure_dest_mode(&safe_target, exp_mode_raw, orig_mode, "before staging")?;
+    }
+    if let Some(exp_perms) = explicit_perms {
+        let desired_mode = exp_perms.mode() & 0o7777;
+        ensure_prop(
+            desired_mode == orig_mode,
+            E_PROPAGATE_DEST_PERMS_CHANGED,
+            || {
+                format!(
+                "destination {} current permissions {:04o} disagree with planned permissions {:04o} before staging",
+                safe_target.display(),
+                orig_mode,
+                desired_mode
+            )
+            },
+        )?;
+    }
+    // R47-P1-1: Fail closed unless destination is owned by `expected_uid`, has zero special
+    // bits (`0o7000`), and is strictly owner-only (`(mode & 0o077) == 0`).
+    verify_regular_file_mode_and_owner_safe(&safe_target, orig_uid, orig_mode, expected_uid)?;
+    let staged_mode = orig_mode & 0o700;
 
     // R47-P2-1: Pre-staging `O_NOFOLLOW` destination content BLAKE3 verification so concurrent
     // in-place edits between planning and apply fail closed instead of silently being overwritten!
     if let Some(expected_digest) = expected_dest_blake3 {
-        let mut read_opts = std::fs::OpenOptions::new();
-        read_opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            let o_nofollow = unix_o_nofollow_required()?;
-            read_opts.custom_flags(o_nofollow);
-        }
-        let mut cur_file = read_opts.open(&safe_target).map_err(|e| {
-            #[cfg(unix)]
-            if is_eloop_io_error(&e) {
-                return RefinementError::new(
-                    E_PROPAGATE_SYMLINK_FORBIDDEN,
-                    format!(
-                        "refusing to follow symlink while verifying destination {}: {e}",
-                        safe_target.display()
-                    ),
-                );
-            }
-            RefinementError::new(
-                "E_IO",
-                format!(
-                    "failed opening destination {} for pre-stage digest verification: {e}",
-                    safe_target.display()
-                ),
-            )
-        })?;
-        let cur_fd_meta = cur_file.metadata().map_err(|e| {
-            RefinementError::new(
-                "E_IO",
-                format!(
-                    "failed stating open destination descriptor {}: {e}",
-                    safe_target.display()
-                ),
-            )
-        })?;
-        if !cur_fd_meta.is_file() {
-            return Err(RefinementError::new(
-                E_PROPAGATE_SYMLINK_FORBIDDEN,
-                format!(
-                    "open destination descriptor {} is not a regular file",
-                    safe_target.display()
-                ),
-            ));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            let cur_fd_id = (cur_fd_meta.dev(), cur_fd_meta.ino());
-            let required_id = expected_dest_identity.unwrap_or(orig_dev_ino);
-            if cur_fd_id != required_id {
-                return Err(RefinementError::new(
-                    E_PROPAGATE_DEST_IDENTITY_CHANGED,
-                    format!(
-                        "destination {} changed (dev, ino) from {:?} to {:?} during pre-stage digest check",
-                        safe_target.display(),
-                        required_id,
-                        cur_fd_id
-                    ),
-                ));
-            }
-            let cur_fd_mode = cur_fd_meta.mode() & 0o7777;
-            if cur_fd_mode != staged_mode {
-                return Err(RefinementError::new(
-                    E_PROPAGATE_DEST_PERMS_CHANGED,
-                    format!(
-                        "destination {} changed permissions from {:04o} to {:04o} during pre-stage digest check",
-                        safe_target.display(),
-                        staged_mode,
-                        cur_fd_mode
-                    ),
-                ));
-            }
-            verify_regular_file_mode_and_owner_safe(
-                &safe_target,
-                cur_fd_meta.uid(),
-                cur_fd_mode,
-                expected_uid,
-            )?;
-        }
+        let (mut cur_file, cur_fd_meta) = open_regular_file_nofollow(
+            &safe_target,
+            "failed opening destination for pre-stage digest verification:",
+            "verifying destination",
+            "failed stating open destination descriptor",
+            "open destination descriptor",
+        )?;
+        let required_id = expected_dest_identity.unwrap_or(orig_dev_ino);
+        ensure_dest_identity(
+            &safe_target,
+            required_id,
+            (cur_fd_meta.dev(), cur_fd_meta.ino()),
+            "during pre-stage digest check",
+        )?;
+        let cur_fd_mode = cur_fd_meta.mode() & 0o7777;
+        ensure_dest_mode(
+            &safe_target,
+            staged_mode,
+            cur_fd_mode,
+            "during pre-stage digest check",
+        )?;
+        verify_regular_file_mode_and_owner_safe(
+            &safe_target,
+            cur_fd_meta.uid(),
+            cur_fd_mode,
+            expected_uid,
+        )?;
         let mut cur_bytes = Vec::new();
         cur_file.read_to_end(&mut cur_bytes).map_err(|e| {
-            RefinementError::new(
-                "E_IO",
-                format!(
-                    "failed reading destination {} for pre-stage digest verification: {e}",
-                    safe_target.display()
-                ),
+            io_err(
+                "failed reading destination for pre-stage digest verification:",
+                &safe_target,
+                e,
             )
         })?;
         let actual_digest = blake3_domain(PROPAGATE_DEST_BYTES_DOMAIN, &cur_bytes);
-        if actual_digest != expected_digest {
-            return Err(RefinementError::new(
-                E_PROPAGATE_DEST_CONTENT_CHANGED,
+        ensure_prop(
+            actual_digest == expected_digest,
+            E_PROPAGATE_DEST_CONTENT_CHANGED,
+            || {
                 format!(
                     "destination {} content changed before staging (expected blake3 {}, observed {})",
                     safe_target.display(),
                     expected_digest,
                     actual_digest
-                ),
-            ));
-        }
+                )
+            },
+        )?;
     }
 
     let file_name_str = file_name.to_string_lossy();
@@ -1320,273 +1270,173 @@ fn write_regular_file_atomic_no_symlink(
         PROP_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     let mut open_opts = std::fs::OpenOptions::new();
-    open_opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let o_nofollow = unix_o_nofollow_required()?;
-        open_opts.mode(0o600).custom_flags(o_nofollow);
-    }
-    let mut tmp_file = open_opts.open(&tmp_path).map_err(|e| {
-        RefinementError::new(
-            "E_IO",
-            format!("failed creating temp file {}: {e}", tmp_path.display()),
-        )
+    open_opts
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(unix_o_nofollow_required()?);
+    let mut tmp_file = open_opts
+        .open(&tmp_path)
+        .map_err(|e| io_err("failed creating temp file", &tmp_path, e))?;
+
+    let tmp_meta = tmp_file.metadata().map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        io_err("failed stating open temp file", &tmp_path, e)
     })?;
+    let effective_uid = tmp_meta.uid();
+    let expected_tmp_id = (tmp_meta.dev(), tmp_meta.ino());
 
-    #[cfg(unix)]
-    let (effective_uid, expected_tmp_id) = {
-        use std::os::unix::fs::MetadataExt as _;
-        let tmp_meta = tmp_file.metadata().map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_path);
-            RefinementError::new(
-                "E_IO",
-                format!("failed stating open temp file {}: {e}", tmp_path.display()),
-            )
-        })?;
-        (tmp_meta.uid(), (tmp_meta.dev(), tmp_meta.ino()))
-    };
-    let cleanup_tmp = || {
-        remove_tmp_if_same_inode(&tmp_path, expected_tmp_id);
-    };
-
-    // R45-P1-1 & R47-P1-1: Verify parent directory chain and effective UID of the newly created
-    // `0o600` temp inode BEFORE writing/setting permissions!
-    #[cfg(unix)]
-    {
-        if effective_uid != expected_uid {
-            cleanup_tmp();
-            return Err(RefinementError::new(
-                E_PROPAGATE_UNSAFE_PARENT_DIR,
+    let stage_and_rename = || -> Result<(), RefinementError> {
+        // R45-P1-1 & R47-P1-1: Verify parent directory chain and effective UID of the newly
+        // created `0o600` temp inode BEFORE writing/setting permissions!
+        ensure_prop(
+            effective_uid == expected_uid,
+            E_PROPAGATE_UNSAFE_PARENT_DIR,
+            || {
                 format!(
                     "new temp file {} has uid {} disagreeing with effective uid {}",
                     tmp_path.display(),
                     effective_uid,
                     expected_uid
-                ),
-            ));
-        }
-        if let Err(err) =
-            verify_safe_parent_dir_chain(&parent_canon, required_root_canon, Some(effective_uid))
-        {
-            cleanup_tmp();
-            return Err(err);
-        }
-        if let Err(err) = verify_regular_file_mode_and_owner_safe(
+                )
+            },
+        )?;
+        verify_safe_parent_dir_chain(&parent_canon, required_root_canon, Some(effective_uid))?;
+        verify_regular_file_mode_and_owner_safe(
             &safe_target,
             orig_uid,
             staged_mode,
             effective_uid,
-        ) {
-            cleanup_tmp();
-            return Err(err);
-        }
-    }
+        )?;
 
-    // R45-P1-1: Write bytes, restore exact verified owner-only permissions STRICTLY through the
-    // open `File` fd (`fchmod`, NEVER pathname `std::fs::set_permissions`), and `sync_all()` while
-    // `tmp_file` is open!
-    let staged_perms = {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::Permissions::from_mode(staged_mode & 0o700)
-    };
+        // R45-P1-1: Write bytes, restore exact verified owner-only permissions STRICTLY through
+        // the open `File` fd (`fchmod`, NEVER pathname `std::fs::set_permissions`), and
+        // `sync_all()` while `tmp_file` is open!
+        let staged_perms = std::fs::Permissions::from_mode(staged_mode & 0o700);
+        tmp_file
+            .write_all(bytes)
+            .and_then(|()| tmp_file.set_permissions(staged_perms))
+            .and_then(|()| tmp_file.sync_all())
+            .map_err(|e| {
+                io_err(
+                    "failed writing/restoring permissions/syncing temp file",
+                    &tmp_path,
+                    e,
+                )
+            })?;
 
-    if let Err(e) = tmp_file
-        .write_all(bytes)
-        .and_then(|()| tmp_file.set_permissions(staged_perms))
-        .and_then(|()| tmp_file.sync_all())
-    {
-        cleanup_tmp();
-        return Err(RefinementError::new(
-            "E_IO",
-            format!(
-                "failed writing/restoring permissions/syncing temp file {}: {e}",
-                tmp_path.display()
-            ),
-        ));
-    }
-
-    // R45-P1-1 & R47-P1-1 & R47-P1-2: Confirm open temp fd carries the exact verified owner-only
-    // mode, re-verify parent directory safety and `(dev, ino)`, AND confirm `&tmp_path` still
-    // resolves (without following symlinks) to our exact open `tmp_file` `(dev, ino)` right
-    // before atomic rename!
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        match tmp_file.metadata() {
-            Ok(fd_m) if (fd_m.mode() & 0o7777) == (staged_mode & 0o700) => {}
-            Ok(fd_m) => {
-                cleanup_tmp();
-                return Err(RefinementError::new(
-                    E_PROPAGATE_DEST_PERMS_CHANGED,
-                    format!(
-                        "staged temp file {} mode {:04o} disagrees with verified owner-only mode {:04o}",
-                        tmp_path.display(),
-                        fd_m.mode() & 0o7777,
-                        staged_mode & 0o700
-                    ),
-                ));
-            }
-            Err(e) => {
-                cleanup_tmp();
-                return Err(RefinementError::new(
-                    "E_IO",
-                    format!(
-                        "failed fstat on staged temp file {} before rename: {e}",
-                        tmp_path.display()
-                    ),
-                ));
-            }
-        }
-        if let Err(err) =
-            verify_safe_parent_dir_chain(&parent_canon, required_root_canon, Some(effective_uid))
-        {
-            cleanup_tmp();
-            return Err(err);
-        }
-        match dir_dev_ino(&parent_canon) {
-            Ok(cur_id) if cur_id == expected_parent_id => {}
-            Ok(_) => {
-                cleanup_tmp();
-                return Err(RefinementError::new(
-                    E_PROPAGATE_SYMLINK_FORBIDDEN,
-                    format!(
-                        "parent directory {} changed (dev, ino) before atomic rename",
-                        parent_canon.display()
-                    ),
-                ));
-            }
-            Err(err) => {
-                cleanup_tmp();
-                return Err(err);
-            }
-        }
-        match std::fs::symlink_metadata(&tmp_path) {
-            Ok(m)
-                if !m.file_type().is_symlink()
-                    && m.is_file()
-                    && (m.dev(), m.ino()) == expected_tmp_id => {}
-            Ok(_) => {
-                return Err(RefinementError::new(
-                    E_PROPAGATE_SYMLINK_FORBIDDEN,
-                    format!(
-                        "staging temp path {} changed inode or became a symlink before rename",
-                        tmp_path.display()
-                    ),
-                ));
-            }
-            Err(e) => {
-                return Err(RefinementError::new(
-                    "E_IO",
-                    format!(
-                        "failed re-stating temp file {} before rename: {e}",
-                        tmp_path.display()
-                    ),
-                ));
-            }
-        }
-    }
-    drop(tmp_file);
-
-    if let Some(root_canon) = required_root_canon {
-        if let Err(err) = verify_no_symlink_components_under_root(root_canon, &safe_target) {
-            cleanup_tmp();
-            return Err(err);
-        }
-    }
-    let dest_meta = match std::fs::symlink_metadata(&safe_target) {
-        Ok(m) => m,
-        Err(e) => {
-            cleanup_tmp();
-            return Err(RefinementError::new(
-                "E_IO",
+        // R45-P1-1 & R47-P1-1 & R47-P1-2: Confirm open temp fd carries the exact verified
+        // owner-only mode, re-verify parent directory safety and `(dev, ino)`, AND confirm
+        // `&tmp_path` still resolves (without following symlinks) to our exact open `tmp_file`
+        // `(dev, ino)` right before atomic rename!
+        let fd_m = tmp_file.metadata().map_err(|e| {
+            io_err(
+                "failed fstat on staged temp file before rename:",
+                &tmp_path,
+                e,
+            )
+        })?;
+        ensure_prop(
+            (fd_m.mode() & 0o7777) == (staged_mode & 0o700),
+            E_PROPAGATE_DEST_PERMS_CHANGED,
+            || {
                 format!(
-                    "failed re-stating target {} before rename: {e}",
-                    safe_target.display()
-                ),
-            ));
-        }
-    };
-    if dest_meta.file_type().is_symlink() || !dest_meta.is_file() {
-        cleanup_tmp();
-        return Err(RefinementError::new(
+                    "staged temp file {} mode {:04o} disagrees with verified owner-only mode {:04o}",
+                    tmp_path.display(),
+                    fd_m.mode() & 0o7777,
+                    staged_mode & 0o700
+                )
+            },
+        )?;
+        verify_safe_parent_dir_chain(&parent_canon, required_root_canon, Some(effective_uid))?;
+        ensure_prop(
+            dir_dev_ino(&parent_canon)? == expected_parent_id,
             E_PROPAGATE_SYMLINK_FORBIDDEN,
-            format!(
-                "target {} became a symlink or non-regular file before rename",
-                safe_target.display()
-            ),
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let cur_dest_id = (dest_meta.dev(), dest_meta.ino());
-        let required_dest_id = expected_dest_identity.unwrap_or(orig_dev_ino);
-        if cur_dest_id != required_dest_id {
-            cleanup_tmp();
-            return Err(RefinementError::new(
-                E_PROPAGATE_DEST_IDENTITY_CHANGED,
+            || {
                 format!(
-                    "destination {} changed (dev, ino) from {:?} to {:?} immediately before rename",
-                    safe_target.display(),
-                    required_dest_id,
-                    cur_dest_id
-                ),
-            ));
+                    "parent directory {} changed (dev, ino) before atomic rename",
+                    parent_canon.display()
+                )
+            },
+        )?;
+        let tmp_stat =
+            symlink_meta_checked(&tmp_path, "failed re-stating temp file before rename:")?;
+        ensure_prop(
+            !tmp_stat.file_type().is_symlink()
+                && tmp_stat.is_file()
+                && (tmp_stat.dev(), tmp_stat.ino()) == expected_tmp_id,
+            E_PROPAGATE_SYMLINK_FORBIDDEN,
+            || {
+                format!(
+                    "staging temp path {} changed inode or became a symlink before rename",
+                    tmp_path.display()
+                )
+            },
+        )?;
+        drop(tmp_file);
+
+        if let Some(root_canon) = required_root_canon {
+            verify_no_symlink_components_under_root(root_canon, &safe_target)?;
         }
+        let dest_meta =
+            symlink_meta_checked(&safe_target, "failed re-stating target before rename:")?;
+        ensure_prop(
+            !dest_meta.file_type().is_symlink() && dest_meta.is_file(),
+            E_PROPAGATE_SYMLINK_FORBIDDEN,
+            || {
+                format!(
+                    "target {} became a symlink or non-regular file before rename",
+                    safe_target.display()
+                )
+            },
+        )?;
+        let required_dest_id = expected_dest_identity.unwrap_or(orig_dev_ino);
+        ensure_dest_identity(
+            &safe_target,
+            required_dest_id,
+            (dest_meta.dev(), dest_meta.ino()),
+            "immediately before rename",
+        )?;
         // R47-P1-2: Reject ANY destination permission drift immediately before `fs::rename`!
         let final_dest_mode = dest_meta.mode() & 0o7777;
         if let Some(exp_mode_raw) = expected_dest_mode {
-            let exp_mode = exp_mode_raw & 0o7777;
-            if final_dest_mode != exp_mode {
-                cleanup_tmp();
-                return Err(RefinementError::new(
-                    E_PROPAGATE_DEST_PERMS_CHANGED,
-                    format!(
-                        "destination {} changed permissions from {:04o} to {:04o} immediately before rename",
-                        safe_target.display(),
-                        exp_mode,
-                        final_dest_mode
-                    ),
-                ));
-            }
+            ensure_dest_mode(
+                &safe_target,
+                exp_mode_raw,
+                final_dest_mode,
+                "immediately before rename",
+            )?;
         }
-        if final_dest_mode != staged_mode {
-            cleanup_tmp();
-            return Err(RefinementError::new(
-                E_PROPAGATE_DEST_PERMS_CHANGED,
+        ensure_prop(
+            final_dest_mode == staged_mode,
+            E_PROPAGATE_DEST_PERMS_CHANGED,
+            || {
                 format!(
-                    "destination {} permissions {:04o} disagree with staged mode {:04o} immediately before rename",
-                    safe_target.display(),
-                    final_dest_mode,
-                    staged_mode
-                ),
-            ));
-        }
-        if let Err(err) = verify_regular_file_mode_and_owner_safe(
+                "destination {} permissions {:04o} disagree with staged mode {:04o} immediately before rename",
+                safe_target.display(),
+                final_dest_mode,
+                staged_mode
+            )
+            },
+        )?;
+        verify_regular_file_mode_and_owner_safe(
             &safe_target,
             dest_meta.uid(),
             final_dest_mode,
             effective_uid,
-        ) {
-            cleanup_tmp();
-            return Err(err);
-        }
+        )?;
+        std::fs::rename(&tmp_path, &safe_target)
+            .map_err(|e| io_err("failed atomically replacing", &safe_target, e))
+    };
+
+    if let Err(err) = stage_and_rename() {
+        remove_tmp_if_same_inode(&tmp_path, expected_tmp_id);
+        return Err(err);
     }
-
-    std::fs::rename(&tmp_path, &safe_target).map_err(|e| {
-        cleanup_tmp();
-        RefinementError::new(
-            "E_IO",
-            format!("failed atomically replacing {}: {e}", safe_target.display()),
-        )
-    })?;
-
-    let new_identity = Some(expected_tmp_id);
 
     Ok(AtomicReplaceOutcome {
         orig_perms,
-        new_identity,
+        new_identity: Some(expected_tmp_id),
     })
 }
 
@@ -1611,97 +1461,33 @@ fn acquire_propagate_workspace_lock(
 ///    active `.noble-propagate-workspace.noble-store.lock`.
 fn check_no_overlapping_workspace_locks(root_canon: &Path) -> Result<(), RefinementError> {
     for anc in root_canon.ancestors().skip(1) {
-        let anc_lock = anc.join(PROPAGATE_WORKSPACE_LOCK_FILENAME);
-        match std::fs::symlink_metadata(&anc_lock) {
-            Ok(_) => {
-                return Err(RefinementError::new(
-                    E_PROPAGATE_OVERLAPPING_WORKSPACE,
-                    format!(
-                        "refusing propagate-hash --apply on {}: overlapping active workspace lock detected in ancestor directory {} ({})",
-                        root_canon.display(),
-                        anc.display(),
-                        anc_lock.display()
-                    ),
-                ));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(RefinementError::new(
-                    E_PROPAGATE_OVERLAPPING_WORKSPACE,
-                    format!(
-                        "failed checking ancestor workspace lock {}: {e}",
-                        anc_lock.display()
-                    ),
-                ));
-            }
-        }
+        check_no_lockfile_in_dir(root_canon, anc, "ancestor")?;
     }
 
     let mut stack = vec![root_canon.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let dir_meta = std::fs::symlink_metadata(&dir).map_err(|e| {
-            RefinementError::new(
-                "E_IO",
-                format!("failed stating directory {}: {e}", dir.display()),
-            )
-        })?;
+        let dir_meta = symlink_meta_checked(&dir, "failed stating directory")?;
         if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() || !dir.starts_with(root_canon) {
             continue;
         }
         if dir != root_canon {
-            let sub_lock = dir.join(PROPAGATE_WORKSPACE_LOCK_FILENAME);
-            match std::fs::symlink_metadata(&sub_lock) {
-                Ok(_) => {
-                    return Err(RefinementError::new(
-                        E_PROPAGATE_OVERLAPPING_WORKSPACE,
-                        format!(
-                            "refusing propagate-hash --apply on {}: overlapping active workspace lock detected in descendant directory {} ({})",
-                            root_canon.display(),
-                            dir.display(),
-                            sub_lock.display()
-                        ),
-                    ));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(RefinementError::new(
-                        E_PROPAGATE_OVERLAPPING_WORKSPACE,
-                        format!(
-                            "failed checking descendant workspace lock {}: {e}",
-                            sub_lock.display()
-                        ),
-                    ));
-                }
-            }
+            check_no_lockfile_in_dir(root_canon, &dir, "descendant")?;
         }
-        let entries = std::fs::read_dir(&dir).map_err(|e| {
-            RefinementError::new(
-                "E_IO",
-                format!("failed reading directory {}: {e}", dir.display()),
-            )
-        })?;
+        let entries =
+            std::fs::read_dir(&dir).map_err(|e| io_err("failed reading directory", &dir, e))?;
         for entry in entries {
             let entry = entry.map_err(|e| {
                 RefinementError::new("E_IO", format!("failed iterating directory entry: {e}"))
             })?;
             let p = entry.path();
-            let meta = std::fs::symlink_metadata(&p).map_err(|e| {
-                RefinementError::new("E_IO", format!("failed stating {}: {e}", p.display()))
-            })?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
+            let meta = symlink_meta_checked(&p, "failed stating")?;
+            if meta.file_type().is_symlink()
+                || !meta.is_dir()
+                || should_skip_walk_dir(&entry.file_name())
+            {
                 continue;
             }
-            let name = entry.file_name();
-            let name_s = name.to_string_lossy();
-            if name_s.starts_with('.') || name_s == "target" || name_s == "node_modules" {
-                continue;
-            }
-            let sub_canon = std::fs::canonicalize(&p).map_err(|e| {
-                RefinementError::new(
-                    "E_IO",
-                    format!("failed canonicalizing subdirectory {}: {e}", p.display()),
-                )
-            })?;
+            let sub_canon = canonicalize_checked(&p, "failed canonicalizing subdirectory")?;
             if sub_canon.starts_with(root_canon) && sub_canon != root_canon {
                 stack.push(sub_canon);
             }
@@ -1729,49 +1515,23 @@ fn parse_strict_namespace_manifest(
                     path.display()
                 ),
             ),
-            other => RefinementError::new(
-                "E_NAMESPACE_INVALID",
-                format!("invalid namespace manifest JSON {}: {other}", path.display()),
-            ),
+            other => ns_invalid(path, other),
         })?;
-    let root_map = strict_val.as_object().ok_or_else(|| {
-        RefinementError::new(
-            "E_NAMESPACE_INVALID",
-            format!(
-                "invalid namespace manifest JSON {}: root must be a JSON object",
-                path.display()
-            ),
-        )
-    })?;
-    let bindings_map = match root_map.get("bindings") {
-        Some(Value::Object(map)) => map,
-        _ => {
-            return Err(RefinementError::new(
-                "E_NAMESPACE_INVALID",
-                format!(
-                    "invalid namespace manifest JSON {}: `bindings` must be a JSON object",
-                    path.display()
-                ),
-            ));
-        }
+    let root_map = strict_val
+        .as_object()
+        .ok_or_else(|| ns_invalid(path, "root must be a JSON object"))?;
+    let Some(Value::Object(bindings_map)) = root_map.get("bindings") else {
+        return Err(ns_invalid(path, "`bindings` must be a JSON object"));
     };
     for (name, binding_val) in bindings_map {
-        if !binding_val.is_object() {
-            return Err(RefinementError::new(
-                "E_NAMESPACE_INVALID",
-                format!(
-                    "invalid namespace manifest JSON {}: binding `{name}` must be a JSON object (positional arrays are forbidden)",
-                    path.display()
-                ),
-            ));
-        }
+        ensure_prop(binding_val.is_object(), "E_NAMESPACE_INVALID", || {
+            format!(
+                "invalid namespace manifest JSON {}: binding `{name}` must be a JSON object (positional arrays are forbidden)",
+                path.display()
+            )
+        })?;
     }
-    serde_json::from_value::<NamespaceManifest>(strict_val).map_err(|e| {
-        RefinementError::new(
-            "E_NAMESPACE_INVALID",
-            format!("invalid namespace manifest JSON {}: {e}", path.display()),
-        )
-    })
+    serde_json::from_value::<NamespaceManifest>(strict_val).map_err(|e| ns_invalid(path, e))
 }
 
 /// Discovers regular `.nssa` files strictly beneath canonical `root_canon` without EVER following
@@ -1788,69 +1548,47 @@ fn collect_nssa_files_sorted(
     let mut out = Vec::new();
     let mut stack = vec![root_canon.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let dir_meta = std::fs::symlink_metadata(&dir).map_err(|e| {
-            RefinementError::new(
-                "E_IO",
-                format!("failed stating directory {}: {e}", dir.display()),
-            )
-        })?;
+        let dir_meta = symlink_meta_checked(&dir, "failed stating directory")?;
         if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() || !dir.starts_with(root_canon) {
             continue;
         }
-        let entries = std::fs::read_dir(&dir).map_err(|e| {
-            RefinementError::new(
-                "E_IO",
-                format!("failed reading directory {}: {e}", dir.display()),
-            )
-        })?;
+        let entries =
+            std::fs::read_dir(&dir).map_err(|e| io_err("failed reading directory", &dir, e))?;
         for entry in entries {
             let entry = entry.map_err(|e| {
                 RefinementError::new("E_IO", format!("failed iterating directory entry: {e}"))
             })?;
             let p = entry.path();
             let name = entry.file_name();
-            if check_descendant_locks
-                && dir != root_canon
-                && name == PROPAGATE_WORKSPACE_LOCK_FILENAME
-            {
-                return Err(RefinementError::new(
-                    E_PROPAGATE_OVERLAPPING_WORKSPACE,
+            ensure_prop(
+                !(check_descendant_locks
+                    && dir != root_canon
+                    && name == PROPAGATE_WORKSPACE_LOCK_FILENAME),
+                E_PROPAGATE_OVERLAPPING_WORKSPACE,
+                || {
                     format!(
                         "refusing propagate-hash --apply on {}: overlapping active workspace lock detected in descendant directory {} ({})",
                         root_canon.display(),
                         dir.display(),
                         p.display()
-                    ),
-                ));
-            }
-            let meta = std::fs::symlink_metadata(&p).map_err(|e| {
-                RefinementError::new("E_IO", format!("failed stating {}: {e}", p.display()))
-            })?;
+                    )
+                },
+            )?;
+            let meta = symlink_meta_checked(&p, "failed stating")?;
             // NEVER follow symlinks (files OR directories) during propagation discovery!
             if meta.file_type().is_symlink() {
                 continue;
             }
-            let name_s = name.to_string_lossy();
             if meta.is_dir() {
-                if name_s.starts_with('.') || name_s == "target" || name_s == "node_modules" {
+                if should_skip_walk_dir(&name) {
                     continue;
                 }
-                let sub_canon = std::fs::canonicalize(&p).map_err(|e| {
-                    RefinementError::new(
-                        "E_IO",
-                        format!("failed canonicalizing subdirectory {}: {e}", p.display()),
-                    )
-                })?;
+                let sub_canon = canonicalize_checked(&p, "failed canonicalizing subdirectory")?;
                 if sub_canon.starts_with(root_canon) {
                     stack.push(sub_canon);
                 }
             } else if meta.is_file() && p.extension().and_then(|e| e.to_str()) == Some("nssa") {
-                let file_canon = std::fs::canonicalize(&p).map_err(|e| {
-                    RefinementError::new(
-                        "E_IO",
-                        format!("failed canonicalizing file {}: {e}", p.display()),
-                    )
-                })?;
+                let file_canon = canonicalize_checked(&p, "failed canonicalizing file")?;
                 if file_canon.starts_with(root_canon) && file_canon == p {
                     out.push(file_canon);
                 }
@@ -2205,45 +1943,14 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
     //    `[overlap check -> read manifest -> discover/read sources -> plan -> preflight -> write sources -> write manifest / rollback]`
     //    critical section!
     let my_uid = current_propagate_effective_uid()?;
-    let ns_parent_raw = args.ns_path.parent().ok_or_else(|| {
-        RefinementError::new(
-            "E_IO",
-            format!(
-                "namespace manifest path {} has no parent directory",
-                args.ns_path.display()
-            ),
-        )
-    })?;
-    let ns_parent = if ns_parent_raw.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        ns_parent_raw
-    };
-    let ns_parent_canon = std::fs::canonicalize(ns_parent).map_err(|e| {
-        RefinementError::new(
-            "E_IO",
-            format!(
-                "failed canonicalizing namespace manifest parent directory {}: {e}",
-                ns_parent.display()
-            ),
-        )
-    })?;
-    let ns_file_name = args
-        .ns_path
-        .file_name()
-        .ok_or_else(|| {
-            RefinementError::new(
-                "E_IO",
-                format!(
-                    "namespace manifest path {} has no file name",
-                    args.ns_path.display()
-                ),
-            )
-        })?
-        .to_os_string();
+    let (ns_parent_canon, _ns_file_name, ns_canonical_target) = resolve_confined_path(
+        &args.ns_path,
+        None,
+        "namespace manifest path",
+        "failed canonicalizing namespace manifest parent directory",
+    )?;
     #[cfg(unix)]
     verify_safe_parent_dir_chain(&ns_parent_canon, Some(&ns_parent_canon), Some(my_uid))?;
-    let ns_canonical_target = ns_parent_canon.join(&ns_file_name);
 
     let root_canon = canonicalize_propagate_root_dir(&args.dir_path)?;
     #[cfg(unix)]
@@ -2260,8 +1967,7 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
                 ),
             ));
         }
-        let lock =
-            acquire_propagate_workspace_lock(&root_canon, 100, Duration::from_millis(20))?;
+        let lock = acquire_propagate_workspace_lock(&root_canon, 100, Duration::from_millis(20))?;
         check_no_overlapping_workspace_locks(&root_canon)?;
         Some(lock)
     } else {
@@ -2295,15 +2001,7 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
         Some(my_uid),
     )?;
 
-    let ns_raw = String::from_utf8(ns_bound.bytes.clone()).map_err(|e| {
-        RefinementError::new(
-            "E_IO",
-            format!(
-                "namespace manifest {} is not valid UTF-8: {e}",
-                ns_bound.bound_path.display()
-            ),
-        )
-    })?;
+    let ns_raw = decode_utf8_bound(&ns_bound, "namespace manifest")?;
     let mut manifest = parse_strict_namespace_manifest(&ns_raw, &ns_bound.bound_path)?;
     // R48-P2-1: Reject any unsupported namespace manifest schema fail-closed!
     if manifest.schema != NAMESPACE_MANIFEST_SCHEMA {
@@ -2368,15 +2066,7 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
     for file_path in &nssa_files {
         let bound = open_bound_regular_file_no_symlink(file_path, Some(&root_canon), Some(my_uid))?;
         let rel_path = canonical_relative_receipt_path(&root_canon, &bound.bound_path)?;
-        let orig = String::from_utf8(bound.bytes.clone()).map_err(|e| {
-            RefinementError::new(
-                "E_IO",
-                format!(
-                    "source file {} is not valid UTF-8: {e}",
-                    bound.bound_path.display()
-                ),
-            )
-        })?;
+        let orig = decode_utf8_bound(&bound, "source file")?;
         let (rewritten, replacements, modified_lines) =
             rewrite_nssa_source(&orig, &from_hex, &to_hex)?;
         if !replacements.is_empty() {
@@ -2570,4 +2260,3 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
 // ---------------------------------------------------------------------------
 // Unit Tests
 // ---------------------------------------------------------------------------
-

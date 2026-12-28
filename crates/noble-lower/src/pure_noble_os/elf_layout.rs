@@ -701,17 +701,17 @@ pub fn audit_pure_noble_os_pvh_elf(
 // 4B. NOS-4 Static 4-Level W^X Page Tables + GDT + 64-bit IDT + PVH ELF64
 // ============================================================================
 
-struct NosStaticWxPageTablesSpec {
-    rw_load_filesz: usize,
-    pdpt_vaddr: u64,
-    pd_vaddr: u64,
-    pt_vaddr: u64,
-    rx_load_pages: usize,
-    stack_guard_page_idx: usize,
-    rw_load_mem_pages: usize,
-    gdt_vaddr: u64,
-    idt_vaddr: u64,
-    idt_vectors: usize,
+pub(super) struct NosStaticWxPageTablesSpec {
+    pub(super) rw_load_filesz: usize,
+    pub(super) pdpt_vaddr: u64,
+    pub(super) pd_vaddr: u64,
+    pub(super) pt_vaddr: u64,
+    pub(super) rx_load_pages: usize,
+    pub(super) stack_guard_page_idx: usize,
+    pub(super) rw_load_mem_pages: usize,
+    pub(super) gdt_vaddr: u64,
+    pub(super) idt_vaddr: u64,
+    pub(super) idt_vectors: usize,
 }
 
 const NOS4_WX_PT_SPEC: NosStaticWxPageTablesSpec = NosStaticWxPageTablesSpec {
@@ -766,11 +766,11 @@ const R5_WX_PT_SPEC: NosStaticWxPageTablesSpec = NosStaticWxPageTablesSpec {
     idt_vectors: R5_IDT_VECTORS,
 };
 
-fn nos4_idt_target(idt_stubs_off: usize, vec: usize) -> u64 {
+pub(super) fn nos4_idt_target(idt_stubs_off: usize, vec: usize) -> u64 {
     RX_LOAD_VADDR + (idt_stubs_off + nos4_idt_stub_delta(vec)) as u64
 }
 
-fn populate_nos_static_wx_page_tables_gdt_idt_cfg_with_spec(
+pub(super) fn populate_nos_static_wx_page_tables_gdt_idt_cfg_with_spec(
     rw_segment: &mut [u8],
     spec: &NosStaticWxPageTablesSpec,
     cfg_page: Option<&[u8; PAGE_SIZE]>,
