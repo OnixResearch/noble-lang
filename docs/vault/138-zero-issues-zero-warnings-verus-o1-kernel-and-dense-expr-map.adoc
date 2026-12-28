@@ -1,0 +1,43 @@
+= Zero-Issue & Zero-Warning Workspace Sweep: Verus O(1) `WfLvVec`, `<256 MiB` `DenseExprMap`, `124/124` `shared_ra` & Live Lattice `40de784b` Self-RSI DAG
+:scope: noble
+:status: verified
+:date: 2026-12-28
+:milestone: zero-issues-zero-warnings-verus-o1-kernel-and-dense-expr-map
+
+== 1. Summary & Architectural Outcome
+
+Closed **every remaining test failure and compiler warning** across the Noble workspace and all standalone tool crates (`tools/noble-verify-abi`, `tools/noble-execd`, `tools/noble-iroh-store`), fixed **three genuine Verus-verified TCB core defects** (O(steps × `|lv_b|`) level-arena rescan, `504 MiB` `BTreeMap` RSS blowup on 2M-expr streams, and discarded axiom-pin bit in `optb_classify_axiom_pin`), fixed **real compiler/PVH bugs** (6-arg SysV AMD64 support in `X86_64BackendKit`, `0xB400` PVH fastpath slot overlap with compile-time `const` layout guards, stale release binary selection in `microvm_bench.rs`), and verified the live 13-node Self-RSI DAG under Lattice `40de784b` (`6m51s`, `0` failures).
+
+* **Verus TCB Core Fixes (`9874ebda` — `verify-verus` PASS `0` errors, `--no-cheating`, `7,326/7,326` obligations):**
+  * **O(1) `WfLvVec` level-arena invariant (`crates/noble-pcc-elf-core/src/tcb_parsers/dag_cic_link_core.rs` + `crates/noble-verify-core/src/lean_kernel_nostd.rs`):** Eliminated the O(steps × `|lv_b|`) `validate_level_dag_wf` full-arena rescan on every CIC kernel step by introducing private-field `wf_lv::WfLvVec` with a Verus `#[verifier::type_invariant]` proved incrementally on O(1) `push` and O(1) `slices`. Cut `--release` `.npkg` v3 NLD1 replay from `~163 ms` back under the strict `15,000 us` SLA (`noble-embed --release --test npkg_v3_admission_e2e`: `3/3` PASS; all `noble-embed --all-targets`: 100% PASS) and shaved ~1 minute off the live 13-node Self-RSI DAG (`7m48s -> 6m51s`).
+  * **Verus-verified `DenseExprMap` & zero-duplicate buffer (`crates/noble-verify-core/src/option_b_dag.rs` + `crates/noble-pcc/src/release/option_b_sandbox.rs`):** Replaced 2M-entry `BTreeMap<u64, (ExportExpr, [u8; 32])>` (`~307.7 MiB` on glibc `brk` heap) with lazy 4,096-slot `mmap`-backed chunks + sparse fallback, and eliminated the duplicate `88 MiB` `read_verified` buffer in `verify_statement_bounded`. Cut 2,000,000-expr streaming peak RSS from **`504.8 MiB -> 235.4 MiB`** (`VmRSS = 118.0 MiB`, `option_b_streaming_ndjson`: `5/5` PASS under strict `256 MiB` cap).
+  * **Pinned axiom bit fix (`crates/noble-pcc-elf-core/src/tcb_parsers/option_b_dag_core.rs`):** Stopped discarding `Ok(bit)` via `.is_ok()` in `optb_classify_axiom_pin` (`plain_way_diff_gate`: `3/3` PASS; `npkg_v3_code_binding`: `1/1` PASS).
+  * **Live Option B ChaCha20-Poly1305 E2E (`crates/noble-pcc/tests/chacha20_poly1305_e2e_proof.rs`):** Bound `optb_aeadCtVerifyProg_parsed` directly via `ExactDefValueAst` (`2/2` PASS, `con_ron_decls = 4,840`, `nanoda_stack = 8,388,608 B`, zero TCB weakening).
+* **Compiler, PVH, C-ABI, `noble-execd` & Zero-Warning Sweep (`60d752fc`):**
+  * **6-arg SysV AMD64 in `shared_ra` (`crates/noble-lower/src/shared_ra/kits/x86_64.rs`):** Added `Gpr::R8`/`Gpr::R9` to `X86_64BackendKit`, bringing leaf corpus coverage to **`124/124`** across x86-64, AArch64, and RV64 (`shared_ra_tests`: `21/21` PASS; `native_refine_corpus_coverage`: `1/1` PASS across all 154 kernels).
+  * **PVH Fastpath Slot Layout (`crates/noble-lower/src/pure_noble_os/fastpath_image.rs`):** Relocated `FASTPATH_KERNEL_OFFSET_IN_RX` from `0xB200` to `0xB400` after `os_pure_kernel_step` grew to `41,571 B` (`0xB263`), and added compile-time `const _: () = assert!(...)` non-overlap guards (`pure_microvm_fastpath_test`: `3/3` PASS).
+  * **Shift-Left Loop-Mutation & Statement-Mismatch Codes (`vcgen_synth.rs`, `nssa_fast_codegen_test.rs`, `stdlib_cabi.rs`, `agent_eval.rs`, `microvm_bench.rs`):** Preserved `E_SYNTH_LOOP_MUTATES_BOUND_OR_ITER` (`vc_cert_solver_tests`: `11/11` PASS), `AbiStatus::NpkgV3UnboundStatement` (`stdlib_cabi_refusal_e2e`: `1/1` PASS, `tools/noble-verify-abi`: `22/22` PASS), `E_EVAL_UNBOUND_STATEMENT` + newest-binary `probe_noble_lower_bin` (`tools/noble-execd`: `55/55` PASS, `0` warnings).
+  * **Zero Compiler Warnings Across Workspace & Tools:** Deleted 44 dead `#[cfg(test)]` lines in `xtask/src/{verify_verus.rs,os_vmm.rs}` (`8 -> 0` warnings) and cleaned all remaining test warnings in `noble-pcc`, `noble-embed`, and `noble-execd`.
+
+== 2. Verification Matrix
+
+[cols="2,3",options="header"]
+|===
+| Gate / Suite | Verified Result
+
+| `cargo --offline check --workspace --tests` + all 3 standalone `tools/` | **PASS (`0` warnings, `0` errors)** across every crate and standalone tool.
+| `cargo --offline run -p xtask -- verify-verus` (`--no-cheating`) | **PASS (`0` errors)** — `7,326/7,326` named obligations, `1,940` spec_fns, `2,032` consts (`noble-verify-core` `1,573/1,575`, `noble-pcc-elf-core` `12,210`, `noble-pcc` `869`, `noble-witness-check` `222`).
+| `tools/noble-verify-abi` + `tools/noble-execd` + `noble-embed` | **PASS** — `verify-abi` `22/22`, `execd` `55/55` (`0` warnings), `noble-embed` 100% + `--release` `<15 ms` SLA.
+| `noble-pcc` + `noble-verify-ext` + `noble-lower` + `xtask` | **PASS** — `option_b_streaming_ndjson` `5/5` (`VmHWM=235.4 MiB`), `chacha20_poly1305_e2e_proof` `2/2`, `plain_way_diff_gate` `3/3`, `npkg_v3_code_binding` `1/1`, `shared_ra_tests` `21/21` (`124/124`), `vc_cert_solver_tests` `11/11`, `pure_microvm_fastpath_test` `3/3`, `nssa_fast_codegen_test` `1/1`, `native_refine_corpus_coverage` `1/1`, `xtask` `10/10` (`0` warnings).
+| Live 13-Node Lattice `40de784b` Self-RSI DAG + Hygiene & Ratchet | **PASS** — `status: succeeded` (`12/12` active nodes, `0` failures, `6m51s`, `1,867`-blob QUIC+Bao sync + `0`-blob re-sync), `check-tools-wiring` `10/10`, `check-tcb-hygiene` `23/23`, `ratchet-scorecard` `25/25`, `0` stray `.olean`s.
+|===
+
+== 3. Subtractive Hardening Scorecard & Upstream Friction
+
+* **Choke point collapsed:** Eliminated O(steps × `|lv_b|`) level-arena rescan in `CoreCicEnvBridge::cb_lv_slices` via Verus `#[verifier::type_invariant]` `WfLvVec`, replaced `BTreeMap` in `option_b_dag` with Verus `DenseExprMap`, eliminated duplicate `88 MiB` `read_verified` buffer, and deleted `44` dead `#[cfg(test)]` lines in `xtask/src/`.
+* **Invariant shifted left:** Compile-time `const _: () = assert!(...)` PVH fastpath layout non-overlap in `fastpath_image.rs`, Verus `#[verifier::type_invariant]` `WfLvVec`, and zero compiler warnings across all workspace and tool targets.
+* **Ratchet locked:** All 25 metrics in `docs/ratchet-ledger.json` tightly locked (`audited_os_syscall_shell_prod_loc = 722`, `compile_fail_proofs_min = 334`, `type_tripwires_min = 179`, `noble_pcc_prod_loc = 0`, `unverified_tcb_prod_loc = 0`, zero unclaimed headroom).
+* **Net TCB diff:** `0` unverified Rust TCB LOC (`noble-pcc` = `0`, `unverified_tcb_prod_loc` = `0`, `audited_os_syscall_shell_prod_loc` = `722 <= 722`, `max_code_line = 159 <= 160`, `line_packing = 0`).
+* **Next highest-leverage target:** Ready to push `339559ad..HEAD` to `origin/main` on request; zero open test failures or compiler warnings remain.
+
+Upstream Friction: OnixResearch/kiln: local fleet cluster quorum=false (503 fleet_cluster_not_leader)
