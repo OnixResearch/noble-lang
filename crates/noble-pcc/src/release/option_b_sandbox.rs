@@ -1725,6 +1725,17 @@ fn verify_sealed<P: HostIoPort>(
     st: Statement<'_>,
     pb: &OptionBPinnedBaseClosure,
 ) -> RRes<VerifiedOptionBExport> {
+    verify_sealed_with_bytes(io, s, None, st, pb)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn verify_sealed_with_bytes<P: HostIoPort>(
+    io: &P,
+    s: &SealedExportFile,
+    opt_raw: Option<&[u8]>,
+    st: Statement<'_>,
+    pb: &OptionBPinnedBaseClosure,
+) -> RRes<VerifiedOptionBExport> {
     use OptionBExpectedDefValue::*;
     let (b, pr, au, dp) = match st {
         Statement::External(b, p) => (
@@ -1748,8 +1759,21 @@ fn verify_sealed<P: HostIoPort>(
     {
         return Err(dn(E_MAD, "a".to_owned()));
     }
-    let raw = s.read_verified(io)?;
-    let d = parse_dag_bytes(raw.as_slice())?;
+    let d = match opt_raw {
+        Some(raw) => {
+            let rb = blake3_hash_256(raw);
+            if raw.len() as u64 != s.byte_len()
+                || !noble_pcc_elf_core::pqc_lms_core::ct_root_eq(&rb, &s.export_blake3())
+            {
+                return Err(dn(E_SEAL, "h".to_owned()));
+            }
+            parse_dag_bytes(raw)?
+        }
+        None => {
+            let raw = s.read_verified(io)?;
+            parse_dag_bytes(raw.as_slice())?
+        }
+    };
     let fv = op(d.format_version(), E_EXP, "v")?.to_owned();
     let bs = verify_dag_pins(&d, pb)?.authorized;
     let ns = d.names();
@@ -1972,7 +1996,7 @@ fn verify_statement_bounded<P: HostIoPort>(
     pb: &OptionBPinnedBaseClosure,
 ) -> RRes<VerifiedOptionBExport> {
     let sef = SealedExportFile::from_bytes(io, raw, max)?;
-    match verify_sealed(io, &sef, stmt, pb) {
+    match verify_sealed_with_bytes(io, &sef, Some(raw), stmt, pb) {
         Ok(v) => Ok(v),
         Err(e) => {
             sef.cleanup(io);

@@ -18,8 +18,9 @@ use noble_pcc::pqc_lms::{
     LMS_SHAKE_M32_H5,
 };
 use noble_pcc::release::boundary_ledger::{
-    verify_boundary_ledger_json, BoundaryAuditLedger, BoundaryObligationContext, LegacyStatementToken, PreflightEvidence, VerifiedPreflightToken,
-    ResidualTcbDisclosure, VerificationTier, VermilionCoreBoundarySummary, BOUNDARY_LEDGER_SCHEMA,
+    verify_boundary_ledger_json, BoundaryAuditLedger, BoundaryObligationContext,
+    LegacyStatementToken, PreflightEvidence, ResidualTcbDisclosure, VerificationTier,
+    VerifiedPreflightToken, VermilionCoreBoundarySummary, BOUNDARY_LEDGER_SCHEMA,
     E_BOUNDARY_LEDGER_DIGEST_MISMATCH,
 };
 use noble_pcc::release::option_b_sandbox::{
@@ -37,15 +38,16 @@ use noble_pcc::release::{
     PinnedToolchain, ReleaseChecker, ReleasePolicy, UntrustedReceipt, RELEASE_NANODA_STACK_BYTES,
     RELEASE_RECEIPT_SCHEMA, RELEASE_TRUST_MODEL,
 };
-use noble_ssa_ast::{BuiltinCalleeResolver, LoadWidth, ScalarBinOp};
 use noble_ssa_ast::{
-    parse_store_world_ssa_with_resolver, MemRegionClass, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
-    StoreWorldStmt, WritableTableExtent,
+    parse_store_world_ssa_with_resolver, MemRegionClass, StoreWidth, StoreWorldEntryPre,
+    StoreWorldSsaProgram, StoreWorldStmt, WritableTableExtent,
 };
+use noble_ssa_ast::{BuiltinCalleeResolver, LoadWidth, ScalarBinOp};
 
 const AEAD_CT_VERIFY_ARTIFACT_LEN: usize = 436;
 const AEAD_CT_VERIFY_MAX_STACK_BYTES: u64 = 136;
-const OPTB_AEAD_CT_VERIFY_PROG_EQ_THM: &str = "optb_aeadCtVerifyProg_eq";
+const OPTB_AEAD_CT_VERIFY_PROG_DEF: &str = "optb_aeadCtVerifyProg_parsed";
+const OPTB_AEAD_CT_VERIFY_TARGET_THM: &str = "optb_aead_ct_verify_sw_pcc_sound";
 
 const LMS_D_PBLC: [u8; 2] = [0x80, 0x80];
 const LMS_D_MESG: [u8; 2] = [0x81, 0x81];
@@ -745,7 +747,9 @@ fn render_store_world_stmt_lean(stmt: &StoreWorldStmt, out: &mut String) {
             out.push(')');
         }
         StoreWorldStmt::BreakIf { cond_slot } => {
-            out.push_str(&format!("(NobleBoundedBreakSem.SWBreakStmt.breakIf {cond_slot})"));
+            out.push_str(&format!(
+                "(NobleBoundedBreakSem.SWBreakStmt.breakIf {cond_slot})"
+            ));
         }
         StoreWorldStmt::Pair(s1, s2) => {
             out.push_str("(X86_64StoreWorldSem.StoreWorldStmt.pair ");
@@ -850,74 +854,6 @@ fn store_world_entry_pre_to_optb_ast(pre: &StoreWorldEntryPre) -> OptionBExprAst
             bool_ast(*has_world_token),
         ],
     )
-}
-
-fn expected_aead_prog_eq_ast(prog: &StoreWorldSsaProgram) -> OptionBExprAst {
-    let parsed_prog_ast = store_world_prog_to_optb_ast(prog);
-    let bv64 = || app(c("BitVec"), vec![nat_lit("64")]);
-    let nil_link = app(c("List.nil"), vec![c("X86_64CallLinkSem.LinkEntry")]);
-    let spec_ty = prod_ty(bv64(), c("NobleMemSem.Mem"));
-    let forall_e = |ty: OptionBExprAst, body: OptionBExprAst| OptionBExprAst::ForallE {
-        ty: Box::new(ty),
-        body: Box::new(body),
-    };
-    let eval_lhs = app(
-        c("X86_64StoreWorldSem.evalStoreWorldProg"),
-        vec![
-            c("NobleChaCha20Poly1305E2E.aeadCtVerifyProg"),
-            nil_link.clone(),
-            OptionBExprAst::BVar(4),
-            OptionBExprAst::BVar(3),
-            OptionBExprAst::BVar(2),
-            OptionBExprAst::BVar(1),
-            OptionBExprAst::BVar(0),
-        ],
-    );
-    let eval_rhs = app(
-        c("X86_64StoreWorldSem.evalStoreWorldProg"),
-        vec![
-            parsed_prog_ast.clone(),
-            nil_link.clone(),
-            OptionBExprAst::BVar(4),
-            OptionBExprAst::BVar(3),
-            OptionBExprAst::BVar(2),
-            OptionBExprAst::BVar(1),
-            OptionBExprAst::BVar(0),
-        ],
-    );
-    let eval_eq = forall_e(
-        bv64(),
-        forall_e(
-            bv64(),
-            forall_e(
-                bv64(),
-                forall_e(
-                    bv64(),
-                    forall_e(
-                        c("NobleMemSem.Mem"),
-                        app(c("Eq"), vec![spec_ty, eval_lhs, eval_rhs]),
-                    ),
-                ),
-            ),
-        ),
-    );
-    let step_lhs = app(
-        c("X86_64StoreWorldSem.swStepBound"),
-        vec![
-            c("NobleChaCha20Poly1305E2E.aeadCtVerifyProg"),
-            nil_link.clone(),
-            OptionBExprAst::BVar(0),
-        ],
-    );
-    let step_rhs = app(
-        c("X86_64StoreWorldSem.swStepBound"),
-        vec![parsed_prog_ast, nil_link, OptionBExprAst::BVar(0)],
-    );
-    let step_eq = forall_e(
-        c("X86_64MemSem.MemAbiInitState"),
-        app(c("Eq"), vec![c("Nat"), step_lhs, step_rhs]),
-    );
-    app(c("And"), vec![eval_eq, step_eq])
 }
 
 fn render_aead_prog_eq_lean(prog: &StoreWorldSsaProgram) -> String {
@@ -1142,31 +1078,55 @@ private theorem optb_swStepBound_congr
   unfold X86_64StoreWorldSem.swStepBound
   rw [← optb_stepList_flat, ← optb_stepList_flat, hflat]
 
+def {OPTB_AEAD_CT_VERIFY_PROG_DEF} : X86_64StoreWorldSem.StoreWorldProg :=
+  X86_64StoreWorldSem.StoreWorldProg.mk {num_slots} {frame_bytes} {body_lean} {ret_slot} {req_world}
+
 private theorem optb_aeadCtVerifyProg_flat_eq :
     optb_flat NobleChaCha20Poly1305E2E.aeadCtVerifyProg.body =
-    optb_flat {body_lean} := rfl
+    optb_flat {OPTB_AEAD_CT_VERIFY_PROG_DEF}.body := rfl
 
-theorem {OPTB_AEAD_CT_VERIFY_PROG_EQ_THM} :
-    (∀ (rdi rsi rdx rcx : BitVec 64) (mem : NobleMemSem.Mem),
-      X86_64StoreWorldSem.evalStoreWorldProg NobleChaCha20Poly1305E2E.aeadCtVerifyProg [] rdi rsi rdx rcx mem =
-      X86_64StoreWorldSem.evalStoreWorldProg
-        (X86_64StoreWorldSem.StoreWorldProg.mk {num_slots} {frame_bytes} {body_lean} {ret_slot} {req_world})
-        [] rdi rsi rdx rcx mem) ∧
-    (∀ (init : X86_64MemSem.MemAbiInitState),
-      X86_64StoreWorldSem.swStepBound NobleChaCha20Poly1305E2E.aeadCtVerifyProg [] init =
-      X86_64StoreWorldSem.swStepBound
-        (X86_64StoreWorldSem.StoreWorldProg.mk {num_slots} {frame_bytes} {body_lean} {ret_slot} {req_world})
-        [] init) :=
-  ⟨fun rdi rsi rdx rcx mem =>
-     optb_evalProg_congr
-       NobleChaCha20Poly1305E2E.aeadCtVerifyProg
-       (X86_64StoreWorldSem.StoreWorldProg.mk {num_slots} {frame_bytes} {body_lean} {ret_slot} {req_world})
-       rfl optb_aeadCtVerifyProg_flat_eq rdi rsi rdx rcx mem,
-   fun init =>
-     optb_swStepBound_congr
-       NobleChaCha20Poly1305E2E.aeadCtVerifyProg
-       (X86_64StoreWorldSem.StoreWorldProg.mk {num_slots} {frame_bytes} {body_lean} {ret_slot} {req_world})
-       optb_aeadCtVerifyProg_flat_eq init⟩
+theorem {OPTB_AEAD_CT_VERIFY_TARGET_THM}
+    (init : X86_64MemSem.MemAbiInitState) (writable : List NobleMemSem.MemRange) (stackLimit : Nat)
+    (stackMem0 : NobleMemSem.Mem)
+    (halign : init.rsp0.toNat % 16 = 8)
+    (hstack : 136 ≤ stackLimit)
+    (hdisj : X86_64CallLinkSem.StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (hpre : X86_64StoreWorldSem.SWEntryPreSat NobleChaCha20Poly1305E2E.aeadCtVerifyEntryPre init writable) :
+    let spec := X86_64StoreWorldSem.evalStoreWorldProg {OPTB_AEAD_CT_VERIFY_PROG_DEF} [] init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → X86_64CallLinkSem.CallerSavedHavoc),
+    ∃ (steps : Nat) (post : X86_64CallLinkSem.CallLinkState),
+      X86_64StoreWorldSem.ExecStoreWorldLinked NobleChaCha20Poly1305E2E.aeadCtVerifyChunks.flatten [] havoc steps
+        (X86_64CallLinkSem.initCallLinkState init writable stackLimit stackMem0) post ∧
+      steps ≤ X86_64StoreWorldSem.swStepBound {OPTB_AEAD_CT_VERIFY_PROG_DEF} [] init ∧
+      post.halted = true ∧
+      post.rax = spec.1 ∧
+      (∀ a, post.mem a = spec.2 a) ∧
+      NobleMemSem.memFramePreserved init.mem0 post.mem writable ∧
+      post.rbx = init.rbx0 ∧
+      post.rbp = init.rbp0 ∧
+      post.r12 = init.r12_0 ∧
+      post.r13 = init.r13_0 ∧
+      post.r14 = init.r14_0 ∧
+      post.r15 = init.r15_0 ∧
+      post.rsp = init.rsp0 + 8#64 ∧
+      post.retPc = init.retAddr ∧
+      post.maxStackUsed ≤ 136 := by
+  dsimp only
+  intro havoc
+  have heval :=
+    optb_evalProg_congr
+      NobleChaCha20Poly1305E2E.aeadCtVerifyProg
+      {OPTB_AEAD_CT_VERIFY_PROG_DEF}
+      rfl optb_aeadCtVerifyProg_flat_eq init.rdi init.rsi init.rdx init.rcx init.mem0
+  have hstep :=
+    optb_swStepBound_congr
+      NobleChaCha20Poly1305E2E.aeadCtVerifyProg
+      {OPTB_AEAD_CT_VERIFY_PROG_DEF}
+      optb_aeadCtVerifyProg_flat_eq init
+  have hmain := NobleChaCha20Poly1305E2E.aead_ct_verify_sw_pcc_sound
+    init writable stackLimit stackMem0 halign hstack hdisj hpre havoc
+  rw [← heval, ← hstep]
+  exact hmain
 "#
     )
 }
@@ -1191,7 +1151,10 @@ fn expected_aead_sw_pcc_sound_nonvacuous_ast() -> OptionBExprAst {
         acc
     };
     let init_field = |field: &str, expr: OptionBExprAst| {
-        app(c(&format!("X86_64MemSem.MemAbiInitState.{field}")), vec![expr])
+        app(
+            c(&format!("X86_64MemSem.MemAbiInitState.{field}")),
+            vec![expr],
+        )
     };
 
     let list_mr = app(c("List"), vec![c("NobleMemSem.MemRange")]);
@@ -1292,7 +1255,9 @@ fn load_frozen_v2_dossier_spec_id(dossier_rel_path: &str) -> [u8; 32] {
         Some("noble-frozen-spec-dossier-artifact/v2"),
         "frozen dossier artifact schema must be v2"
     );
-    let dossier = v.get("dossier").expect("frozen artifact must contain dossier object");
+    let dossier = v
+        .get("dossier")
+        .expect("frozen artifact must contain dossier object");
     assert_eq!(
         dossier.get("schema").and_then(|s| s.as_str()),
         Some("noble-spec-dossier/v2"),
@@ -1303,7 +1268,10 @@ fn load_frozen_v2_dossier_spec_id(dossier_rel_path: &str) -> [u8; 32] {
         .and_then(|b| b.get("lean_module"))
         .and_then(|s| s.as_str())
         .expect("frozen v2 dossier must declare behavioral_spec_binding.lean_module");
-    assert!(!lean_mod.is_empty(), "behavioral_spec_binding.lean_module must be non-empty");
+    assert!(
+        !lean_mod.is_empty(),
+        "behavioral_spec_binding.lean_module must be non-empty"
+    );
     let spec_id_hex = dossier
         .get("identity")
         .and_then(|id| id.get("spec_id"))
@@ -1318,17 +1286,15 @@ fn aead_target_binding(parsed: &StoreWorldSsaProgram) -> OptionBTargetBinding {
     let spec_id = load_frozen_v2_dossier_spec_id(
         "tools/noble-spec-dossier/dossiers/rfc8439-chacha20-poly1305.v2.json",
     );
-    let contract_id =
-        *blake3::hash(b"noble-contract/v1:rfc8439-ct-verify:tags64-out64").as_bytes();
-    let abi_id =
-        *blake3::hash(b"noble-abi/v1:x86_64-sysv-store-world:stack136").as_bytes();
+    let contract_id = *blake3::hash(b"noble-contract/v1:rfc8439-ct-verify:tags64-out64").as_bytes();
+    let abi_id = *blake3::hash(b"noble-abi/v1:x86_64-sysv-store-world:stack136").as_bytes();
     OptionBTargetBinding {
         spec_id,
         contract_id,
         abi_id,
         candidate_ssa_blake3,
         artifact_blake3,
-        theorem_name: "NobleChaCha20Poly1305E2E.aead_ct_verify_sw_pcc_sound".to_string(),
+        theorem_name: OPTB_AEAD_CT_VERIFY_TARGET_THM.to_string(),
         expected_defs: vec![
             OptionBExpectedDef {
                 name: "NobleChaCha20Poly1305E2E.aeadCtVerifyChunks".to_string(),
@@ -1345,10 +1311,10 @@ fn aead_target_binding(parsed: &StoreWorldSsaProgram) -> OptionBTargetBinding {
                 ),
             },
             OptionBExpectedDef {
-                name: OPTB_AEAD_CT_VERIFY_PROG_EQ_THM.to_string(),
-                expected: OptionBExpectedDefValue::CompanionTheoremAst(
-                    expected_aead_prog_eq_ast(parsed),
-                ),
+                name: OPTB_AEAD_CT_VERIFY_PROG_DEF.to_string(),
+                expected: OptionBExpectedDefValue::ExactDefValueAst(store_world_prog_to_optb_ast(
+                    parsed,
+                )),
             },
             OptionBExpectedDef {
                 name: "NobleChaCha20Poly1305E2E.aead_ct_verify_sw_pcc_sound_nonvacuous".to_string(),
@@ -1408,10 +1374,7 @@ fn expected_aead_sw_pcc_sound_ast() -> OptionBExprAst {
             vec![
                 app(
                     c("List.flatten"),
-                    vec![
-                        c("UInt8"),
-                        c("NobleChaCha20Poly1305E2E.aeadCtVerifyChunks"),
-                    ],
+                    vec![c("UInt8"), c("NobleChaCha20Poly1305E2E.aeadCtVerifyChunks")],
                 ),
                 nil_callee,
                 OptionBExprAst::BVar(2),
@@ -1433,7 +1396,7 @@ fn expected_aead_sw_pcc_sound_ast() -> OptionBExprAst {
             app(
                 c("X86_64StoreWorldSem.swStepBound"),
                 vec![
-                    c("NobleChaCha20Poly1305E2E.aeadCtVerifyProg"),
+                    c(OPTB_AEAD_CT_VERIFY_PROG_DEF),
                     nil_link.clone(),
                     OptionBExprAst::BVar(11),
                 ],
@@ -1517,7 +1480,7 @@ fn expected_aead_sw_pcc_sound_ast() -> OptionBExprAst {
     let eval_spec_val = app(
         c("X86_64StoreWorldSem.evalStoreWorldProg"),
         vec![
-            c("NobleChaCha20Poly1305E2E.aeadCtVerifyProg"),
+            c(OPTB_AEAD_CT_VERIFY_PROG_DEF),
             nil_link,
             init_field("rdi", 7),
             init_field("rsi", 7),
@@ -1541,13 +1504,19 @@ fn expected_aead_sw_pcc_sound_ast() -> OptionBExprAst {
                 c("Nat"),
                 c("Nat"),
                 app(c("instHMod"), vec![c("Nat"), c("Nat.instMod")]),
-                app(c("BitVec.toNat"), vec![nat_lit("64"), init_field("rsp0", 3)]),
+                app(
+                    c("BitVec.toNat"),
+                    vec![nat_lit("64"), init_field("rsp0", 3)],
+                ),
                 nat_lit("16"),
             ],
         ),
         nat_lit("8"),
     );
-    let hstack_ty = le_nat(nat_u64(AEAD_CT_VERIFY_MAX_STACK_BYTES), OptionBExprAst::BVar(2));
+    let hstack_ty = le_nat(
+        nat_u64(AEAD_CT_VERIFY_MAX_STACK_BYTES),
+        OptionBExprAst::BVar(2),
+    );
     let hdisj_ty = app(
         c("X86_64CallLinkSem.StackMemDisjoint"),
         vec![
@@ -1576,10 +1545,7 @@ fn expected_aead_sw_pcc_sound_ast() -> OptionBExprAst {
                     c("NobleMemSem.Mem"),
                     forall_e(
                         halign_ty,
-                        forall_e(
-                            hstack_ty,
-                            forall_e(hdisj_ty, forall_e(hpre_ty, let_spec)),
-                        ),
+                        forall_e(hstack_ty, forall_e(hdisj_ty, forall_e(hpre_ty, let_spec))),
                     ),
                 ),
             ),
@@ -1591,9 +1557,13 @@ fn expected_aead_sw_pcc_sound_ast() -> OptionBExprAst {
 fn chacha20_poly1305_ssa_identity_preflight_and_negative_controls() {
     let root = repo_root();
     let ssa_path = root.join("kernels/crypto/rfc8439_ct_verify.nssa");
-    let ssa_src = fs::read_to_string(&ssa_path).expect("read kernels/crypto/rfc8439_ct_verify.nssa");
-    let parsed = parse_store_world_ssa_with_resolver(&ssa_src, &BuiltinCalleeResolver::with_builtin_proved_kernels())
-        .expect("parse kernels/crypto/rfc8439_ct_verify.nssa as StoreWorldSsaProgram");
+    let ssa_src =
+        fs::read_to_string(&ssa_path).expect("read kernels/crypto/rfc8439_ct_verify.nssa");
+    let parsed = parse_store_world_ssa_with_resolver(
+        &ssa_src,
+        &BuiltinCalleeResolver::with_builtin_proved_kernels(),
+    )
+    .expect("parse kernels/crypto/rfc8439_ct_verify.nssa as StoreWorldSsaProgram");
     assert_eq!(parsed.fn_name(), "rfc8439_ct_verify_exec");
     assert_eq!(parsed.num_slots(), 16);
     assert_eq!(parsed.frame_bytes(), 128);
@@ -1622,8 +1592,12 @@ fn chacha20_poly1305_ssa_identity_preflight_and_negative_controls() {
     assert_ne!(pinned_base.closure_blake3(), [0u8; 32]);
 
     let expected_ast = expected_aead_sw_pcc_sound_ast();
-    let toolchain = PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), DEFAULT_LEAN_BIN, &LeanTrustOptions::default())
-        .expect("verify pinned Lean 4.35 triple-kernel toolchain");
+    let toolchain = PinnedToolchain::verify(
+        &noble_os_port::StdHostIoPort::new(),
+        DEFAULT_LEAN_BIN,
+        &LeanTrustOptions::default(),
+    )
+    .expect("verify pinned Lean 4.35 triple-kernel toolchain");
 
     let signer_good = TestLmsSigner::from_seed([0x31u8; 16], [0x42u8; 32]);
     let signer_other = TestLmsSigner::from_seed([0x53u8; 16], [0x64u8; 32]);
@@ -1638,7 +1612,8 @@ fn chacha20_poly1305_ssa_identity_preflight_and_negative_controls() {
         AEAD_CT_VERIFY_MAX_STACK_BYTES,
     );
 
-    let err_wrong_pk = certify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
+    let err_wrong_pk = certify_option_b_export(
+        &noble_os_port::StdHostIoPort::new(),
         toolchain.clone(),
         60_000,
         OptionBExportCertifyRequest {
@@ -1656,7 +1631,8 @@ fn chacha20_poly1305_ssa_identity_preflight_and_negative_controls() {
 
     let mut tampered_manifest = manifest.clone();
     tampered_manifest.max_stack_bytes = 256;
-    let err_tampered = certify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
+    let err_tampered = certify_option_b_export(
+        &noble_os_port::StdHostIoPort::new(),
         toolchain,
         60_000,
         OptionBExportCertifyRequest {
@@ -1675,13 +1651,17 @@ fn chacha20_poly1305_ssa_identity_preflight_and_negative_controls() {
 
 #[test]
 fn live_chacha20_poly1305_certify_option_b_boundary_ledger_and_tamper_controls() {
-    let base_policy =
-        OptionBSandboxPolicy::default_hardened(&noble_os_port::StdHostIoPort::new()).expect("default hardened Option B sandbox policy");
+    let base_policy = OptionBSandboxPolicy::default_hardened(&noble_os_port::StdHostIoPort::new())
+        .expect("default hardened Option B sandbox policy");
     let policy = base_policy
         .with_quotas(600, 16 * 1024 * 1024 * 1024, 600_000, 128 * 1024 * 1024)
         .expect("hardened Option B quotas for RFC 8439 ChaCha20-Poly1305 AEAD proof");
-    let toolchain = PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), DEFAULT_LEAN_BIN, &LeanTrustOptions::default())
-        .expect("verify pinned Lean 4.35 triple-kernel toolchain");
+    let toolchain = PinnedToolchain::verify(
+        &noble_os_port::StdHostIoPort::new(),
+        DEFAULT_LEAN_BIN,
+        &LeanTrustOptions::default(),
+    )
+    .expect("verify pinned Lean 4.35 triple-kernel toolchain");
 
     let root = repo_root();
     let proof_dir = root.join("verification/gpu-lower/proofs");
@@ -1725,8 +1705,11 @@ fn live_chacha20_poly1305_certify_option_b_boundary_ledger_and_tamper_controls()
 
     let ssa_src = fs::read_to_string(root.join("kernels/crypto/rfc8439_ct_verify.nssa"))
         .expect("read kernels/crypto/rfc8439_ct_verify.nssa");
-    let parsed = parse_store_world_ssa_with_resolver(&ssa_src, &BuiltinCalleeResolver::with_builtin_proved_kernels())
-        .expect("parse kernels/crypto/rfc8439_ct_verify.nssa");
+    let parsed = parse_store_world_ssa_with_resolver(
+        &ssa_src,
+        &BuiltinCalleeResolver::with_builtin_proved_kernels(),
+    )
+    .expect("parse kernels/crypto/rfc8439_ct_verify.nssa");
     let binding = aead_target_binding(&parsed);
     let expected_ast = expected_aead_sw_pcc_sound_ast();
     let pinned_base = OptionBPinnedBaseClosure::compiled_in_store_world();
@@ -1746,7 +1729,7 @@ fn live_chacha20_poly1305_certify_option_b_boundary_ledger_and_tamper_controls()
         binding.theorem_name.as_str(),
         "NobleChaCha20Poly1305E2E.aeadCtVerifyChunks",
         "NobleChaCha20Poly1305E2E.aeadCtVerifyEntryPre",
-        OPTB_AEAD_CT_VERIFY_PROG_EQ_THM,
+        OPTB_AEAD_CT_VERIFY_PROG_DEF,
         "NobleChaCha20Poly1305E2E.aead_ct_verify_sw_pcc_sound_nonvacuous",
         OPTB_BINDING_DEF_SPEC_ID,
         OPTB_BINDING_DEF_CONTRACT_ID,
@@ -1755,7 +1738,8 @@ fn live_chacha20_poly1305_certify_option_b_boundary_ledger_and_tamper_controls()
         OPTB_BINDING_DEF_ARTIFACT,
     ];
 
-    let probe_export = elaborate_and_export_in_sandbox(&noble_os_port::StdHostIoPort::new(), 
+    let probe_export = elaborate_and_export_in_sandbox(
+        &noble_os_port::StdHostIoPort::new(),
         &policy,
         &toolchain,
         "NobleChaCha20Poly1305E2E",
@@ -1764,9 +1748,14 @@ fn live_chacha20_poly1305_certify_option_b_boundary_ledger_and_tamper_controls()
         Some(staged_base.path().to_str().unwrap()),
     )
     .expect("probe sandbox elaboration & export for NobleChaCha20Poly1305E2E");
-    let probe_verified =
-        verify_option_b_export(&noble_os_port::StdHostIoPort::new(), probe_export.raw_ndjson(), &binding, &expected_ast, &pinned_base)
-            .expect("verify probe ExportDag + 4-decl consumer binding");
+    let probe_verified = verify_option_b_export(
+        &noble_os_port::StdHostIoPort::new(),
+        probe_export.raw_ndjson(),
+        &binding,
+        &expected_ast,
+        &pinned_base,
+    )
+    .expect("verify probe ExportDag + 4-decl consumer binding");
     let exact_ast_blake3 = probe_verified.target_theorem_ast_blake3();
 
     let signer = TestLmsSigner::from_seed([0x6Bu8; 16], [0xB6u8; 32]);
@@ -1783,7 +1772,8 @@ fn live_chacha20_poly1305_certify_option_b_boundary_ledger_and_tamper_controls()
         .expect("verify signed ChaCha20-Poly1305 LMS SpecProfileManifest");
 
     // 2. Live end-to-end admission through top-level public `certify_option_b` façade!
-    let receipt = certify_option_b(&noble_os_port::StdHostIoPort::new(), 
+    let receipt = certify_option_b(
+        &noble_os_port::StdHostIoPort::new(),
         toolchain.clone(),
         300_000,
         OptionBCertifyRequest {
@@ -1807,12 +1797,16 @@ fn live_chacha20_poly1305_certify_option_b_boundary_ledger_and_tamper_controls()
     assert_eq!(receipt.subject_kind(), "option_b_verified_export");
     assert_eq!(receipt.trust_model(), RELEASE_TRUST_MODEL);
     assert_eq!(receipt.artifact_blake3(), expected_artifact_hex);
-    assert_eq!(receipt.nanoda_stack_size_bytes(), RELEASE_NANODA_STACK_BYTES);
+    assert_eq!(
+        receipt.nanoda_stack_size_bytes(),
+        RELEASE_NANODA_STACK_BYTES
+    );
     assert!(receipt.con_ron_declarations_checked() > 1000);
 
     // 3. Round-trip ReleaseReceipt -> JSON -> UntrustedReceipt::revalidate_against
     let receipt_json = receipt.to_json_string();
-    let untrusted_receipt: UntrustedReceipt = UntrustedReceipt::from_json_str(&receipt_json).expect("decode UntrustedReceipt JSON");
+    let untrusted_receipt: UntrustedReceipt =
+        UntrustedReceipt::from_json_str(&receipt_json).expect("decode UntrustedReceipt JSON");
     let expected_claim_id = decode_hex32_exact(receipt.claim_id());
     let validated = untrusted_receipt
         .revalidate_against(
@@ -1847,7 +1841,9 @@ fn live_chacha20_poly1305_certify_option_b_boundary_ledger_and_tamper_controls()
             ssa_blake3: binding.candidate_ssa_blake3,
             target_theorem: binding.theorem_name.clone(),
             verification_tier: VerificationTier::T1NativeBytes,
-            preflight: PreflightEvidence::Checked(VerifiedPreflightToken::from_verified_receipt(&receipt)),
+            preflight: PreflightEvidence::Checked(VerifiedPreflightToken::from_verified_receipt(
+                &receipt,
+            )),
         },
         VermilionCoreBoundarySummary::none_reported(),
         ResidualTcbDisclosure {
@@ -1873,8 +1869,10 @@ fn live_chacha20_poly1305_certify_option_b_boundary_ledger_and_tamper_controls()
     assert_eq!(verified_ledger.ledger_blake3(), ledger.ledger_blake3());
     assert!(verified_ledger.is_offline_digest_verified_only());
 
-    let tampered_ledger_json =
-        ledger_json.replace("\"unverified_text_bytes\": 0", "\"unverified_text_bytes\": 1");
+    let tampered_ledger_json = ledger_json.replace(
+        "\"unverified_text_bytes\": 0",
+        "\"unverified_text_bytes\": 1",
+    );
     let ledger_tamper_err = verify_boundary_ledger_json(&tampered_ledger_json)
         .expect_err("1-byte tampered BoundaryAuditLedger JSON MUST fail closed");
     assert_eq!(ledger_tamper_err.code, E_BOUNDARY_LEDGER_DIGEST_MISMATCH);
@@ -1897,15 +1895,18 @@ fn live_chacha20_poly1305_certify_option_b_boundary_ledger_and_tamper_controls()
     };
     let checker = ReleaseChecker::new(toolchain, 300_000, None);
     let err_tampered_byte = checker
-        .certify_option_b_export(&noble_os_port::StdHostIoPort::new(), OptionBExportCertifyRequest {
-            raw_ndjson: probe_export.raw_ndjson(),
-            binding: &tampered_byte_binding,
-            expected_theorem_ast: &expected_ast,
-            pinned_base: &pinned_base,
-            untrusted_manifest: &good_manifest,
-            pinned_lms_pubkey: &pubkey,
-            admitted_sw_imports: &[],
-        })
+        .certify_option_b_export(
+            &noble_os_port::StdHostIoPort::new(),
+            OptionBExportCertifyRequest {
+                raw_ndjson: probe_export.raw_ndjson(),
+                binding: &tampered_byte_binding,
+                expected_theorem_ast: &expected_ast,
+                pinned_base: &pinned_base,
+                untrusted_manifest: &good_manifest,
+                pinned_lms_pubkey: &pubkey,
+                admitted_sw_imports: &[],
+            },
+        )
         .expect_err("1-bit tampered machine-byte artifact MUST fail closed");
     assert_eq!(
         err_tampered_byte.code, "E_OPTB_BINDING_MISMATCH",
@@ -1923,15 +1924,18 @@ fn live_chacha20_poly1305_certify_option_b_boundary_ledger_and_tamper_controls()
         AEAD_CT_VERIFY_MAX_STACK_BYTES,
     );
     let err_bad_ast = checker
-        .certify_option_b_export(&noble_os_port::StdHostIoPort::new(), OptionBExportCertifyRequest {
-            raw_ndjson: probe_export.raw_ndjson(),
-            binding: &binding,
-            expected_theorem_ast: &expected_ast,
-            pinned_base: &pinned_base,
-            untrusted_manifest: &bad_ast_manifest,
-            pinned_lms_pubkey: &pubkey,
-            admitted_sw_imports: &[],
-        })
+        .certify_option_b_export(
+            &noble_os_port::StdHostIoPort::new(),
+            OptionBExportCertifyRequest {
+                raw_ndjson: probe_export.raw_ndjson(),
+                binding: &binding,
+                expected_theorem_ast: &expected_ast,
+                pinned_base: &pinned_base,
+                untrusted_manifest: &bad_ast_manifest,
+                pinned_lms_pubkey: &pubkey,
+                admitted_sw_imports: &[],
+            },
+        )
         .expect_err("tampered LMS manifest target_theorem_ast_blake3 MUST fail closed");
     assert_eq!(err_bad_ast.code, "E_RELEASE_OPTB_MANIFEST_MISMATCH");
 

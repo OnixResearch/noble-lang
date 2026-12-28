@@ -76,7 +76,12 @@ fn pinned_toolchain_if_available() -> Option<PinnedToolchain> {
     if !lean_bin.exists() || !Path::new("/run/current-system/sw/bin/bwrap").exists() {
         return None;
     }
-    PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), lean_bin.to_str().unwrap(), &LeanTrustOptions::default()).ok()
+    PinnedToolchain::verify(
+        &noble_os_port::StdHostIoPort::new(),
+        lean_bin.to_str().unwrap(),
+        &LeanTrustOptions::default(),
+    )
+    .ok()
 }
 
 #[test]
@@ -91,8 +96,14 @@ fn streaming_ndjson_rejects_duplicate_keys_top_and_nested() {
         ("nested ie.const dup", "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n{\"in\":1,\"str\":{\"pre\":0,\"str\":\"A\"}}\n{\"ie\":0,\"const\":{\"name\":1,\"us\":[],\"us\":[]}}\n"),
     ];
     for (label, payload) in cases {
-        let err = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), payload.as_bytes(), &f.binding, &f.expected_prop, &pinned_base)
-            .expect_err("duplicate key payload must fail closed");
+        let err = verify_option_b_export(
+            &noble_os_port::StdHostIoPort::new(),
+            payload.as_bytes(),
+            &f.binding,
+            &f.expected_prop,
+            &pinned_base,
+        )
+        .expect_err("duplicate key payload must fail closed");
         assert_eq!(err.code, "E_OPTB_EXPORT_INVALID", "{label}: {err:?}");
         assert!(
             err.message.contains("duplicate JSON key"),
@@ -115,8 +126,14 @@ fn streaming_ndjson_rejects_forged_propext_false() {
         "{\"inductive\":{\"types\":[{\"name\":1,\"type\":0,\"levelParams\":[],\"all\":[1]}],\"ctors\":[],\"recs\":[]}}\n",
         "{\"axiom\":{\"name\":2,\"type\":1,\"levelParams\":[]}}\n",
     );
-    let err = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), forged.as_bytes(), &f.binding, &f.expected_prop, &pinned_base)
-        .expect_err("forged `axiom propext : False` must fail closed");
+    let err = verify_option_b_export(
+        &noble_os_port::StdHostIoPort::new(),
+        forged.as_bytes(),
+        &f.binding,
+        &f.expected_prop,
+        &pinned_base,
+    )
+    .expect_err("forged `axiom propext : False` must fail closed");
     assert_eq!(err.code, "E_OPTB_UNPINNED_BASE_DECL", "got {err:?}");
     assert!(
         err.message.contains("propext"),
@@ -133,15 +150,36 @@ fn streaming_ndjson_rejects_non_object_trailing_garbage_bad_escapes_and_oversize
     let cases: &[(&str, &[u8])] = &[
         ("non-object array", b"[1, 2, 3]\n"),
         ("non-object scalar", b"42\n"),
-        ("trailing garbage", b"{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}} garbage\n"),
-        ("lone high surrogate", b"{\"meta\":{\"format\":{\"version\":\"\\uD800\"}}}\n"),
-        ("lone low surrogate", b"{\"meta\":{\"format\":{\"version\":\"\\uDC00\"}}}\n"),
-        ("unescaped ctrl char", b"{\"meta\":{\"format\":{\"version\":\"3.1\x010\"}}}\n"),
-        ("trailing comma", b"{\"meta\":{\"format\":{\"version\":\"3.1.0\"},}}\n"),
+        (
+            "trailing garbage",
+            b"{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}} garbage\n",
+        ),
+        (
+            "lone high surrogate",
+            b"{\"meta\":{\"format\":{\"version\":\"\\uD800\"}}}\n",
+        ),
+        (
+            "lone low surrogate",
+            b"{\"meta\":{\"format\":{\"version\":\"\\uDC00\"}}}\n",
+        ),
+        (
+            "unescaped ctrl char",
+            b"{\"meta\":{\"format\":{\"version\":\"3.1\x010\"}}}\n",
+        ),
+        (
+            "trailing comma",
+            b"{\"meta\":{\"format\":{\"version\":\"3.1.0\"},}}\n",
+        ),
     ];
     for (label, payload) in cases {
-        let err = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), payload, &f.binding, &f.expected_prop, &pinned_base)
-            .expect_err("malformed payload must fail closed");
+        let err = verify_option_b_export(
+            &noble_os_port::StdHostIoPort::new(),
+            payload,
+            &f.binding,
+            &f.expected_prop,
+            &pinned_base,
+        )
+        .expect_err("malformed payload must fail closed");
         assert_eq!(err.code, "E_OPTB_EXPORT_INVALID", "{label}: {err:?}");
     }
 
@@ -172,9 +210,14 @@ fn streaming_ndjson_rejects_non_object_trailing_garbage_bad_escapes_and_oversize
         }
     }
     let oversize = MAX_OPTB_NDJSON_LINE_BYTES + 128;
-    let mut reader = OversizedLineReader { emitted: 0, target: oversize };
-    let mut raw_oversize = Vec::new();
-    reader.read_to_end(&mut raw_oversize).expect("read oversized");
+    let mut reader = OversizedLineReader {
+        emitted: 0,
+        target: oversize,
+    };
+    let mut raw_oversize = Vec::with_capacity(oversize);
+    reader
+        .read_to_end(&mut raw_oversize)
+        .expect("read oversized");
     let err = verify_option_b_export_bytes_bounded(
         &noble_os_port::StdHostIoPort::new(),
         &raw_oversize,
@@ -185,7 +228,11 @@ fn streaming_ndjson_rejects_non_object_trailing_garbage_bad_escapes_and_oversize
     )
     .expect_err("oversized NDJSON line (> 16 MiB) must fail closed");
     assert_eq!(err.code, "E_OPTB_EXPORT_INVALID", "got {err:?}");
-    assert!(err.message.contains("byte limit"), "message={}", err.message);
+    assert!(
+        err.message.contains("byte limit"),
+        "message={}",
+        err.message
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -195,9 +242,17 @@ fn read_proc_self_rss_kib() -> (u64, u64) {
     let mut hwm = 0u64;
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("VmRSS:") {
-            rss = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            rss = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
         } else if let Some(rest) = line.strip_prefix("VmHWM:") {
-            hwm = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            hwm = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
         }
     }
     (rss, hwm)
@@ -222,14 +277,16 @@ impl Read for LargeSyntheticNdjsonStream {
         while written < out.len() {
             if self.prefix_off < self.prefix.len() {
                 let n = (self.prefix.len() - self.prefix_off).min(out.len() - written);
-                out[written..written + n].copy_from_slice(&self.prefix[self.prefix_off..self.prefix_off + n]);
+                out[written..written + n]
+                    .copy_from_slice(&self.prefix[self.prefix_off..self.prefix_off + n]);
                 self.prefix_off += n;
                 written += n;
                 continue;
             }
             if self.cur_off < self.cur_line.len() {
                 let n = (self.cur_line.len() - self.cur_off).min(out.len() - written);
-                out[written..written + n].copy_from_slice(&self.cur_line[self.cur_off..self.cur_off + n]);
+                out[written..written + n]
+                    .copy_from_slice(&self.cur_line[self.cur_off..self.cur_off + n]);
                 self.cur_off += n;
                 written += n;
                 continue;
@@ -239,14 +296,18 @@ impl Read for LargeSyntheticNdjsonStream {
                 let id = self.next_ie;
                 let prev = id - 1;
                 use std::io::Write as _;
-                let _ = writeln!(self.cur_line, "{{\"ie\":{id},\"app\":{{\"fn\":{prev},\"arg\":0}}}}");
+                let _ = writeln!(
+                    self.cur_line,
+                    "{{\"ie\":{id},\"app\":{{\"fn\":{prev},\"arg\":0}}}}"
+                );
                 self.cur_off = 0;
                 self.next_ie += 1;
                 continue;
             }
             if self.suffix_off < self.suffix.len() {
                 let n = (self.suffix.len() - self.suffix_off).min(out.len() - written);
-                out[written..written + n].copy_from_slice(&self.suffix[self.suffix_off..self.suffix_off + n]);
+                out[written..written + n]
+                    .copy_from_slice(&self.suffix[self.suffix_off..self.suffix_off + n]);
                 self.suffix_off += n;
                 written += n;
                 continue;
@@ -289,9 +350,15 @@ fn streaming_ndjson_real_export_axiom_merkle_parity_and_sealed_file() {
         ssa = hex32(&f.candidate_ssa_blake3),
         art = hex32(&f.artifact_blake3),
     );
-    let policy = OptionBSandboxPolicy::default_hardened(&noble_os_port::StdHostIoPort::new()).expect("default hardened policy");
-    let roots = ["stream_uses_axioms", "stream_quot_sound", "stream_choice_use"];
-    let sealed_sandbox = elaborate_and_export_in_sandbox_sealed(&noble_os_port::StdHostIoPort::new(), 
+    let policy = OptionBSandboxPolicy::default_hardened(&noble_os_port::StdHostIoPort::new())
+        .expect("default hardened policy");
+    let roots = [
+        "stream_uses_axioms",
+        "stream_quot_sound",
+        "stream_choice_use",
+    ];
+    let sealed_sandbox = elaborate_and_export_in_sandbox_sealed(
+        &noble_os_port::StdHostIoPort::new(),
         &policy,
         &toolchain,
         "NobleStreamMerkleParity",
@@ -356,7 +423,7 @@ fn streaming_ndjson_large_stream_bounded_rss_under_256_mib() {
         suffix,
         suffix_off: 0,
     };
-    let mut raw_stream = Vec::new();
+    let mut raw_stream = Vec::with_capacity(96 * 1024 * 1024);
     stream.read_to_end(&mut raw_stream).expect("read stream");
 
     let err = verify_option_b_export_bytes_bounded(

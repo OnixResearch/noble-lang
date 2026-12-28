@@ -6,38 +6,34 @@ extern crate alloc;
 
 mod npkg_v3_e2e {
     use noble_embed::npkg_v3::*;
-    use noble_verify_core::npkg_v3_core::{
-        NpkgV3AdmissionPolicy, NpkgV3Auth, NpkgV3ReplayPolicy,
-    };
+    use noble_verify_core::npkg_v3_core::{NpkgV3AdmissionPolicy, NpkgV3Auth, NpkgV3ReplayPolicy};
     use noble_verify_core::ports::ExecMemoryPort;
 
-        use alloc::collections::BTreeSet;
+    use alloc::collections::BTreeSet;
     use alloc::string::ToString;
     use noble_code_bind_fixture::{CodeBindFixture, X86_ROOT, X86_ZERO_RET_FORMS};
     use noble_verify_core::npkg_v3_core::{
-        verify_npkg_v3_structural_bytes,
-        E_NPKG_V3_CODE_BINDING_MISMATCH,
-        E_NPKG_V3_REPLAY_FAILED,
+        verify_npkg_v3_structural_bytes, E_NPKG_V3_CODE_BINDING_MISMATCH, E_NPKG_V3_REPLAY_FAILED,
     };
-    use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
     use noble_verify_core::ports::{SimulatedWxMemoryPort, WxPageState};
     use noble_verify_core::{
-        checkpoint_base_env,
-        BaseCheckpointRoots,
-        KernelCheckLimits,
-        NpkgCoreIsaProfile,
-        NpkgElfKind,
-        NpkgFatLayoutMode,
+        checkpoint_base_env, BaseCheckpointRoots, KernelCheckLimits, NpkgCoreIsaProfile,
+        NpkgElfKind, NpkgFatLayoutMode,
     };
     use noble_verify_ext::encode_delta_from_text_export;
+    use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 
     #[test]
     fn embed_v3_enforces_default_spec_verified_and_blocks_rx_before_replay() {
         // Default policy refuses unreplayed auth fail-closed
-        let def_err =
-            enforce_embed_default_spec_verified_policy(EmbedReleaseAdmissionPolicy::RequireSpecVerified)
-                .expect_err("default embed policy must reject unreplayed auth");
-        assert_eq!(def_err.code, EMBED_E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT);
+        let def_err = enforce_embed_default_spec_verified_policy(
+            EmbedReleaseAdmissionPolicy::RequireSpecVerified,
+        )
+        .expect_err("default embed policy must reject unreplayed auth");
+        assert_eq!(
+            def_err.code,
+            EMBED_E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT
+        );
         enforce_embed_default_spec_verified_policy(
             EmbedReleaseAdmissionPolicy::AllowUnreplayedAuthOnly,
         )
@@ -101,7 +97,9 @@ mod npkg_v3_e2e {
         .expect("valid v3");
 
         let expected_stmt_ast = noble_verify_core::option_b_dag::OptionBNoStdExprAst::ForallE {
-            ty: alloc::boxed::Box::new(noble_verify_core::option_b_dag::OptionBNoStdExprAst::Sort(0)),
+            ty: alloc::boxed::Box::new(noble_verify_core::option_b_dag::OptionBNoStdExprAst::Sort(
+                0,
+            )),
             body: alloc::boxed::Box::new(
                 noble_verify_core::option_b_dag::OptionBNoStdExprAst::ForallE {
                     ty: alloc::boxed::Box::new(
@@ -158,9 +156,7 @@ mod npkg_v3_e2e {
         // Negative (audit C2/H1): `∀ P, P → P` matches the statement but says nothing about the
         // 16 RET bytes, and the keyless auth checked no byte pin. Replay succeeds; sealing never.
         let stmt_view = noble_verify_core::npkg_v3_core::verify_npkg_v3_and_replay_nld1(
-            &valid_v3,
-            &auth,
-            &policy,
+            &valid_v3, &auth, &policy,
         )
         .expect("statement-only replay inspection");
         assert!(stmt_view.statement_bound());
@@ -226,10 +222,8 @@ mod npkg_v3_e2e {
                 expected_artifact_blake3: Some(*st.artifact_blake3()),
             }
         };
-        let (bound_stmts, bindings) = fx.x86_policy_maps(&[(
-            NpkgCoreIsaProfile::X86_64Avx2.as_str(),
-            "noble_embed_v3_fn",
-        )]);
+        let (bound_stmts, bindings) =
+            fx.x86_policy_maps(&[(NpkgCoreIsaProfile::X86_64Avx2.as_str(), "noble_embed_v3_fn")]);
         let bound_policy = NpkgV3AdmissionPolicy {
             base_checkpoint: &fx.checkpoint,
             expected_symbol_spec_ids: None,
@@ -248,7 +242,10 @@ mod npkg_v3_e2e {
         assert!(!binding.independent_kernel_verified());
         assert_eq!(binding.replayed_symbol_count(), 1);
         assert!(port.allocated_bytes() > 0);
-        assert_eq!(port.region_state(sealed.region_id()).unwrap(), WxPageState::RxClean);
+        assert_eq!(
+            port.region_state(sealed.region_id()).unwrap(),
+            WxPageState::RxClean
+        );
 
         // Negative (H1): the same code-bound package without a byte pin is unauthenticated.
         let mut unauth_port = SimulatedWxMemoryPort::new(64 * 1024);
@@ -274,9 +271,13 @@ mod npkg_v3_e2e {
         // Negative: forged theorem root MUST fail BEFORE any RW alloc or RX seal!
         let forged_v3 = build_bound(code, code, "EmbedV3Forged");
         let mut bad_port = SimulatedWxMemoryPort::new(64 * 1024);
-        let forged_err =
-            verify_npkg_v3_and_seal_rx(&mut bad_port, &forged_v3, &pinned(&forged_v3), &bound_policy)
-                .expect_err("forged v3 must never seal RX");
+        let forged_err = verify_npkg_v3_and_seal_rx(
+            &mut bad_port,
+            &forged_v3,
+            &pinned(&forged_v3),
+            &bound_policy,
+        )
+        .expect_err("forged v3 must never seal RX");
         assert_eq!(forged_err.code, E_NPKG_V3_REPLAY_FAILED);
         assert_eq!(bad_port.allocated_bytes(), 0);
     }
@@ -309,9 +310,14 @@ mod npkg_v3_e2e {
         assert_eq!(binding.replayed_symbol_count(), 2);
 
         let exec_text = structural.exec_text_slice();
-        let mapped = port.read_sealed_bytes(sealed.region_id()).expect("sealed bytes");
+        let mapped = port
+            .read_sealed_bytes(sealed.region_id())
+            .expect("sealed bytes");
         assert_eq!(mapped.len(), exec_text.len());
-        assert_ne!(mapped, exec_text, "the other ISA's bytes must not be mapped");
+        assert_ne!(
+            mapped, exec_text,
+            "the other ISA's bytes must not be mapped"
+        );
         let native = structural.native_exec_image().expect("native image");
         assert_eq!(mapped, &native[..]);
         assert_eq!(&sealed.code_blake3(), blake3::hash(&native).as_bytes());
@@ -344,36 +350,31 @@ mod spec_hotswap_e2e {
     use noble_embed::npkg_v3::*;
     use noble_embed::spec_hotswap::*;
     use noble_verify_core::npkg_v3_core::{NpkgV3AdmissionPolicy, NpkgV3Auth};
-    use noble_verify_core::ports::{ExecMemoryPort, SealedExecRegion};
+    use noble_verify_core::ports::ExecMemoryPort;
     use noble_verify_ext::vcgen_refine_pipeline::refinements::RefinementCalleeContract;
 
-        use alloc::{collections::BTreeMap, vec};
+    use alloc::{collections::BTreeMap, vec};
     use std::time::Instant;
 
-    use noble_pcc_elf_core::wx_hotswap_core::{wx_seal_rx_after_verify, PagePermState};
+    use noble_pcc_elf_core::wx_hotswap_core::PagePermState;
 
+    use noble_code_bind_fixture::{CodeBindFixture, X86_ROOT, X86_ZERO_RET_FORMS};
     use noble_store_core::nsto_subtype_edges::parse_canonical_refined_type;
     use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
-    use noble_code_bind_fixture::{CodeBindFixture, X86_ROOT, X86_ZERO_RET_FORMS};
     use noble_verify_core::npkg_v3_core::{
-        verify_npkg_v3_structural_bytes,
-        ReleaseKeyCustodyProfile,
-        E_NPKG_V3_BINDING_REQUIRED,
-        E_NPKG_V3_CODE_BINDING_MISMATCH,
-        E_NPKG_V3_REPLAY_FAILED,
-        E_NPKG_V3_UNAUTHENTICATED,
-        E_NPKG_V3_UNBOUND_STATEMENT,
-        E_RELEASE_DEV_KEY_FORBIDDEN,
+        verify_npkg_v3_structural_bytes, ReleaseKeyCustodyProfile, E_NPKG_V3_BINDING_REQUIRED,
+        E_NPKG_V3_CODE_BINDING_MISMATCH, E_NPKG_V3_REPLAY_FAILED, E_NPKG_V3_UNAUTHENTICATED,
+        E_NPKG_V3_UNBOUND_STATEMENT, E_RELEASE_DEV_KEY_FORBIDDEN,
     };
-    use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
     use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
     use noble_verify_core::ports::WxPageState;
     use noble_verify_core::pqc_lms::{
         shake256, LmsPublicKey, LmsSignature, LMOTS_P, LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5,
         LMS_TREE_HEIGHT,
     };
-    use noble_verify_ext::vcgen_refine_pipeline::refinements::RefinePrimType;
     use noble_verify_core::DeltaCodeBinding;
+    use noble_verify_ext::vcgen_refine_pipeline::refinements::RefinePrimType;
+    use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 
     const D_PBLC: [u8; 2] = [0x80, 0x80];
     const D_MESG: [u8; 2] = [0x81, 0x81];
@@ -529,8 +530,8 @@ mod spec_hotswap_e2e {
 
     fn build_hotswap_fixture() -> HotSwapFixture {
         let code = CodeBindFixture::get();
-        let (expected_stmts, bindings) = code
-            .x86_policy_maps(&[(NpkgCoreIsaProfile::X86_64Avx2.as_str(), HOTSWAP_SYMBOL)]);
+        let (expected_stmts, bindings) =
+            code.x86_policy_maps(&[(NpkgCoreIsaProfile::X86_64Avx2.as_str(), HOTSWAP_SYMBOL)]);
         HotSwapFixture {
             code,
             expected_stmts,
@@ -678,7 +679,8 @@ mod spec_hotswap_e2e {
     }
 
     #[test]
-    fn spec_handle_live_wx_hotswap_code_bound_replay_tamper_rejection_zero_rx_leaks_and_monotonic_rollback() {
+    fn spec_handle_live_wx_hotswap_code_bound_replay_tamper_rejection_zero_rx_leaks_and_monotonic_rollback(
+    ) {
         let _lean_fx_dir = std::env::temp_dir();
         let fx = build_hotswap_fixture();
         let spec_id = FrozenSpecId::from_bytes([0x7a; 32]);
@@ -756,10 +758,15 @@ mod spec_hotswap_e2e {
         // previous 2 ms target timed a trivial `∀ P, P → P` delta that proved nothing about the
         // code; this bound is a regression guard with headroom for slow CI hosts, not a claim.
         let replay_t0 = Instant::now();
-        let (_replayed_binding, _admitted) = verify_npkg_v3_embed_admitted(&v2_npkg, &v2_auth, &policy)
-            .expect("live v2 NLD1 admission");
+        let (_replayed_binding, _admitted) =
+            verify_npkg_v3_embed_admitted(&v2_npkg, &v2_auth, &policy)
+                .expect("live v2 NLD1 admission");
         let replay_elapsed = replay_t0.elapsed();
-        let max_replay_us: u128 = if cfg!(debug_assertions) { 100_000 } else { 15_000 };
+        let max_replay_us: u128 = if cfg!(debug_assertions) {
+            250_000
+        } else {
+            15_000
+        };
         assert!(
             replay_elapsed.as_micros() < max_replay_us,
             "code-bound embedded NLD1 replay took {} us (limit {} us)",
@@ -1000,7 +1007,8 @@ mod spec_hotswap_e2e {
             X86_ROOT,
             0x36,
         );
-        let wide_stack_stream = encode_spec_bao_stream(&wide_stack_npkg).expect("encode wide stack");
+        let wide_stack_stream =
+            encode_spec_bao_stream(&wide_stack_npkg).expect("encode wide stack");
         let c_wide_stack = make_contract("self <= 200", "self <= 40", 128, 150);
         let err_wide_stack = handle
             .hotswap_from_bao_stream(
@@ -1117,16 +1125,4 @@ mod spec_hotswap_e2e {
             Some(RevocableRxState::GuardUnmapped)
         );
     }
-
-    /// Seals raw bytes straight through the port. This test exercises
-    /// `commit_wx_and_revoke_old`, not admission, so it needs no `.npkg`.
-    fn seal_raw_rx_for_commit_test(
-        mem: &mut RevocableInMemoryExecPort,
-        code: &[u8],
-    ) -> SealedExecRegion {
-        let region = mem.alloc_rw_pages(code.len()).expect("alloc RW");
-        mem.write_code(region, 0, code).expect("write code");
-        mem.seal_rx_and_flush(region).expect("seal RX")
-    }
-
 }

@@ -2771,11 +2771,14 @@ pub trait CoreCicEnvBridge<'a, H: CoreDagHasher, S, VL, ML, VN, V3, VB>:
     fn cb_base_hdr(&self) -> Option<CicBaseHdrRef<'a>>;
     fn cb_base_lv(&self) -> Option<&'a CoreFrozenLevelArena<VL, ML>>;
     fn cb_base_ex(&self) -> Option<&'a CoreFrozenExprArena<VN, V3, VB>>;
+    fn cb_lv_new_delta(&self, base_len: usize) -> VL;
+    fn cb_lv_len(&self, v: &VL) -> usize;
+    fn cb_lv_push(&self, v: &mut VL, nd: LevelNode);
     #[cfg_attr(verus_keep_ghost, verus_spec(res =>
         ensures
             spec_level_dag_wf(res.lv_b@, res.lv_d@),
     ))]
-    fn cb_lv_slices<'b>(&self, b: &'b [LevelNode], d: &'b [LevelNode]) -> CoreLvSlices<'b>;
+    fn cb_lv_slices<'b>(&self, b: Option<&'b VL>, d: &'b VL) -> CoreLvSlices<'b>;
 }
 
 /// Pure `#![no_std]` Verus-verified CIC kernel checker lifted from `lean_kernel_nostd::KC`.
@@ -2888,7 +2891,6 @@ where
     T: CoreUnfoldObserverBridge,
     O: Copy
         + CoreStrOps<S>
-        + CoreVecOps<VL, LevelNode>
         + CoreMapOps<ML, LevelNode, u32>
         + CoreVecOps<VN, CicExprNodeCore>
         + CoreVecOps<V3, u32>
@@ -2920,7 +2922,24 @@ where
             g.env_lk(cic_link_builtin_name(5usize)),
         ];
         let s = cic_ks_from_base(l, em, g.cb_base_hdr(), ov, ns);
-        let lv = CoreLayeredLevelArena::new(&ops, g.cb_base_lv(), l.max_expr_nodes);
+        let base_lv = g.cb_base_lv();
+        let (lv_nodes, lv_intern) = match base_lv {
+            Some(b) => (g.cb_lv_new_delta(g.cb_lv_len(&b.nodes)), ops.m_new()),
+            None => {
+                let mut ns_lv = g.cb_lv_new_delta(0usize);
+                let mut it_lv = ops.m_new();
+                let z = crate::lean_kernel_level_core::level_node_zero();
+                g.cb_lv_push(&mut ns_lv, z);
+                let _ = ops.m_insert_fresh(&mut it_lv, z, 0u32);
+                (ns_lv, it_lv)
+            }
+        };
+        let lv = CoreLayeredLevelArena {
+            base: base_lv,
+            nodes: lv_nodes,
+            intern: lv_intern,
+            max: l.max_expr_nodes,
+        };
         let ex = CoreLayeredExprArena::new(&ops, g.cb_base_ex(), l.max_expr_nodes);
         let lm = ops.m_new();
         let emp = ops.m_new();
@@ -2965,10 +2984,11 @@ where
             spec_level_dag_wf(res.lv_b@, res.lv_d@),
     ))]
     pub fn view(&self) -> CicArenaView<'_> {
-        let lvs = self.g.cb_lv_slices(
-            self.lv.base_slice(&self.ops),
-            self.ops.v_slice(&self.lv.nodes),
-        );
+        let b_lv = match self.lv.base {
+            Some(b) => Some(&b.nodes),
+            None => None,
+        };
+        let lvs = self.g.cb_lv_slices(b_lv, &self.lv.nodes);
         CicArenaView {
             lv_b: lvs.lv_b,
             lv_d: lvs.lv_d,
@@ -2991,10 +3011,11 @@ where
             spec_level_dag_wf(res.1.lv_b@, res.1.lv_d@),
     ))]
     pub fn split_mut(&mut self) -> CicSplitMutOut<'_> {
-        let lvs = self.g.cb_lv_slices(
-            self.lv.base_slice(&self.ops),
-            self.ops.v_slice(&self.lv.nodes),
-        );
+        let b_lv = match self.lv.base {
+            Some(b) => Some(&b.nodes),
+            None => None,
+        };
+        let lvs = self.g.cb_lv_slices(b_lv, &self.lv.nodes);
         let v = CicArenaView {
             lv_b: lvs.lv_b,
             lv_d: lvs.lv_d,
@@ -3060,7 +3081,26 @@ where
 
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn lv_intern(&mut self, nd: LevelNode) -> Result<u32, CicExecCoreError> {
-        self.lv.alloc(&self.ops, nd)
+        if let Some(b) = self.lv.base {
+            if let Some(id) = self.ops.m_get(&b.intern, &nd) {
+                return Ok(*id);
+            }
+        }
+        if let Some(id) = self.ops.m_get(&self.lv.intern, &nd) {
+            return Ok(*id);
+        }
+        let base_len = match self.lv.base {
+            Some(b) => self.g.cb_lv_len(&b.nodes),
+            None => 0usize,
+        };
+        let dlen = self.g.cb_lv_len(&self.lv.nodes);
+        let id = match check_arena_alloc_capacity(base_len, dlen, self.lv.max) {
+            Ok(v) => v,
+            Err(_) => return Err(CicExecCoreError::AllocExceeded),
+        };
+        self.g.cb_lv_push(&mut self.lv.nodes, nd);
+        let _ = self.ops.m_insert_fresh(&mut self.lv.intern, nd, id);
+        Ok(id)
     }
 
     #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -3415,7 +3455,6 @@ where
     T: CoreUnfoldObserverBridge,
     O: Copy
         + CoreStrOps<S>
-        + CoreVecOps<VL, LevelNode>
         + CoreMapOps<ML, LevelNode, u32>
         + CoreVecOps<VN, CicExprNodeCore>
         + CoreVecOps<V3, u32>

@@ -855,6 +855,176 @@ impl Ex {
         }
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const EXPR_CHUNK_LEN_U64: u64 = 4096u64;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const EXPR_CHUNK_LEN: U = 4096usize;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const EXPR_MAX_DENSE_ID: u64 = 8_388_608u64;
+#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res@.len() == EXPR_CHUNK_LEN))]
+fn alloc_expr_chunk() -> V<O<(Ex, B3)>> {
+    let mut ch: V<O<(Ex, B3)>> = V::with_capacity(EXPR_CHUNK_LEN);
+    let mut i: U = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= EXPR_CHUNK_LEN,
+            ch@.len() == i,
+        decreases EXPR_CHUNK_LEN - i,
+    ))]
+    while i < EXPR_CHUNK_LEN {
+        ch.push(None);
+        i = i + 1;
+    }
+    ch
+}
+/// Chunked dense expression table (`4096`-slot / `256 KiB` `mmap`-backed pages) with a sparse
+/// overflow table for IDs `>= 8_388_608`, eliminating `BTreeMap` sequential-split bloat.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug)]
+pub struct DenseExprMap {
+    chunks: V<V<O<(Ex, B3)>>>,
+    sparse: V<(u64, (Ex, B3))>,
+    len: U,
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl DenseExprMap {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn new() -> Self {
+        Self {
+            chunks: V::new(),
+            sparse: V::new(),
+            len: 0,
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn len(&self) -> U {
+        self.len
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn get(&self, k: u64) -> O<&(Ex, B3)> {
+        if k < EXPR_MAX_DENSE_ID {
+            let ci = (k / EXPR_CHUNK_LEN_U64) as U;
+            let off = (k % EXPR_CHUNK_LEN_U64) as U;
+            if ci < self.chunks.len() {
+                let ch = &self.chunks[ci];
+                if off < ch.len() {
+                    match &ch[off] {
+                        Some(v) => return Some(v),
+                        None => return None,
+                    }
+                }
+            }
+            return None;
+        }
+        let mut i: U = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant i <= self.sparse@.len(),
+            decreases self.sparse@.len() - i,
+        ))]
+        while i < self.sparse.len() {
+            if self.sparse[i].0 == k {
+                return Some(&self.sparse[i].1);
+            }
+            i = i + 1;
+        }
+        None
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn contains(&self, k: u64) -> B {
+        self.get(k).is_some()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn insert_fresh(&mut self, k: u64, v: (Ex, B3)) -> B {
+        if k < EXPR_MAX_DENSE_ID {
+            let ci = (k / EXPR_CHUNK_LEN_U64) as U;
+            let off = (k % EXPR_CHUNK_LEN_U64) as U;
+            #[cfg_attr(verus_keep_ghost, verus_spec(
+                invariant
+                    ci < 2048usize,
+                    off < EXPR_CHUNK_LEN,
+                decreases if self.chunks@.len() <= ci { ci + 1 - self.chunks@.len() } else { 0 },
+            ))]
+            while self.chunks.len() <= ci {
+                self.chunks.push(V::new());
+            }
+            if self.chunks[ci].len() < EXPR_CHUNK_LEN {
+                let mut ch = alloc_expr_chunk();
+                ch[off] = Some(v);
+                self.chunks[ci] = ch;
+                self.len = self.len.saturating_add(1);
+                return true;
+            }
+            let was_none = self.chunks[ci][off].is_none();
+            self.chunks[ci][off] = Some(v);
+            if was_none {
+                self.len = self.len.saturating_add(1);
+            }
+            return was_none;
+        }
+        let mut i: U = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant i <= self.sparse@.len(),
+            decreases self.sparse@.len() - i,
+        ))]
+        while i < self.sparse.len() {
+            if self.sparse[i].0 == k {
+                self.sparse[i] = (k, v);
+                return false;
+            }
+            i = i + 1;
+        }
+        self.sparse.push((k, v));
+        self.len = self.len.saturating_add(1);
+        true
+    }
+}
+// NOTE: `get_mut` is unannotated because Verus does not support returning `&mut` from methods.
+impl DenseExprMap {
+    fn get_mut(&mut self, k: u64) -> O<&mut (Ex, B3)> {
+        if k < EXPR_MAX_DENSE_ID {
+            let ci = (k / EXPR_CHUNK_LEN_U64) as U;
+            let off = (k % EXPR_CHUNK_LEN_U64) as U;
+            return self
+                .chunks
+                .get_mut(ci)
+                .and_then(|ch| ch.get_mut(off))
+                .and_then(|slot| slot.as_mut());
+        }
+        let mut i: U = 0;
+        while i < self.sparse.len() {
+            if self.sparse[i].0 == k {
+                return Some(&mut self.sparse[i].1);
+            }
+            i = i + 1;
+        }
+        None
+    }
+}
+// NOTE: `CoreMapOps` is unannotated because `m_get_mut` returns `&mut`; all `DenseExprMap`
+// operations (`new`, `len`, `get`, `contains`, `insert_fresh`, `alloc_expr_chunk`) are verified.
+impl dce::CoreMapOps<DenseExprMap, u64, (Ex, B3)> for Ops {
+    fn m_new(&self) -> DenseExprMap {
+        DenseExprMap::new()
+    }
+    fn m_len(&self, m: &DenseExprMap) -> U {
+        m.len()
+    }
+    fn m_contains(&self, m: &DenseExprMap, k: &u64) -> B {
+        m.contains(*k)
+    }
+    fn m_insert_fresh(&self, m: &mut DenseExprMap, k: u64, v: (Ex, B3)) -> B {
+        m.insert_fresh(k, v)
+    }
+    fn m_insert(&self, m: &mut DenseExprMap, k: u64, v: (Ex, B3)) {
+        let _ = m.insert_fresh(k, v);
+    }
+    fn m_get<'a>(&self, m: &'a DenseExprMap, k: &u64) -> O<&'a (Ex, B3)> {
+        m.get(*k)
+    }
+    fn m_get_mut<'a>(&self, m: &'a mut DenseExprMap, k: &u64) -> O<&'a mut (Ex, B3)> {
+        m.get_mut(*k)
+    }
+}
 type CoreTab = dcl::CoreExportDagTables<
     Ops,
     String,
@@ -862,7 +1032,7 @@ type CoreTab = dcl::CoreExportDagTables<
     V3,
     V<Rr>,
     M<u64, (El, B3, u32)>,
-    M<u64, (Ex, B3)>,
+    DenseExprMap,
     M<u32, Ed>,
     M<u32, V3>,
     S3,

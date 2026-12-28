@@ -30,7 +30,7 @@ use noble_pcc::release::{
         AdmittedTargetModel, BridgeTransferredProperty, BridgedSourceModel, CallableCalleeWitness,
         CallerVisibleMemoryObligations, ConsumerAdmissionPolicy, ConsumerAuthorityToken,
         EntryPreconditionWitness, EstablishedProperties, EvidenceIdentities, ExecutionModel,
-        LeakagePolicyEvidence, LeakagePolicyKind, ProofScope, ProjectionChoice, PropertyProjection,
+        LeakagePolicyEvidence, LeakagePolicyKind, ProjectionChoice, ProofScope, PropertyProjection,
         PropertyStatus, ReleaseProfile, ResearchEvidence, ResourceObserverKind,
         SpecAgreementEvidence, StackInitialStateAssumption, TheoremRef, TrustedBridgeRule,
         E_ADAPTER_UNCONSTRAINED_RESOURCE_OBSERVER, E_ADAPTER_VACUOUS_ENTRY_PRECONDITION,
@@ -530,14 +530,26 @@ fn gate1_both_myers_builds_and_writable_kernel_reach_pilot_statement_and_proof_i
         .authorize(&kv_ev, ReleaseProfile::CallableCallee)
         .expect("kv_slot_commit authorized for CallableCallee");
 
+    let reg_slot = AdmissionSlotBinding::from_capability(&reg_cap).expect("reg slot binding");
+    let sup_slot = AdmissionSlotBinding::from_capability(&sup_cap).expect("sup slot binding");
     let kv_slot = AdmissionSlotBinding::from_capability(&kv_cap).expect("kv slot binding");
     let kv_callee = CallableCalleeWitness::from_capability(&kv_cap).expect("kv callee witness");
-    assert_eq!(kv_slot.identities().artifact_blake3, kv_stmt.artifact_blake3());
+    assert_eq!(
+        reg_slot.identities().artifact_blake3,
+        reg_stmt.artifact_blake3()
+    );
+    assert_eq!(
+        sup_slot.identities().artifact_blake3,
+        sup_stmt.artifact_blake3()
+    );
+    assert_eq!(
+        kv_slot.identities().artifact_blake3,
+        kv_stmt.artifact_blake3()
+    );
     assert_eq!(
         kv_callee.identities().artifact_blake3,
         kv_stmt.artifact_blake3()
     );
-
 }
 
 #[test]
@@ -646,8 +658,7 @@ fn gate2_model_only_rejected_while_admitted_and_bridged_pass_and_missing_fields_
         match drop_idx {
             0 => p.final_memory.output_bytes_match_source = PropertyStatus::NotEstablished,
             1 => {
-                p.final_memory.preservation_outside_write_footprint =
-                    PropertyStatus::NotEstablished
+                p.final_memory.preservation_outside_write_footprint = PropertyStatus::NotEstablished
             }
             2 => p.final_memory.private_frame_extent = PropertyStatus::NotEstablished,
             3 => p.final_memory.stack_safety = PropertyStatus::NotEstablished,
@@ -1029,8 +1040,8 @@ fn gate6_image_binding_elf64_and_tampered_source_hints_rejected_with_exact_codes
     let mut overlapping = frags.clone();
     overlapping[1].offset = frags[0].len - 2;
     overlapping[1].len += 2;
-    overlapping[1].bytes = rx[overlapping[1].offset as usize
-        ..(overlapping[1].offset + overlapping[1].len) as usize]
+    overlapping[1].bytes = rx
+        [overlapping[1].offset as usize..(overlapping[1].offset + overlapping[1].len) as usize]
         .to_vec();
     assert_eq!(
         ValidatedImageBinding::check(&rx, 64, &overlapping, epi)
@@ -1372,7 +1383,6 @@ fn gate8_witness_envelope_versioning_and_proof_index_multi_build_coexistence() {
             .code,
         E_WITNESS_MISSING_FIELD
     );
-
 }
 
 #[test]

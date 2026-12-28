@@ -19,7 +19,6 @@ use noble_pcc_elf_core::elf64_loader::{
     ET_DYN, EV_CURRENT,
 };
 
-use noble_verify_ext::encode_delta_from_text_export;
 use noble_verify_core::lean_kernel_nostd::{
     checkpoint_base_env, derive_delta_meaning_closure_blake3,
     verify_binary_delta_export_with_code_binding, BaseCheckpointRoots, BaseEnvCheckpoint,
@@ -31,26 +30,18 @@ use noble_verify_core::npkg_core::{
     NFAT_PAYLOAD_MAGIC, NFAT_SLICE_RECORD_SIZE,
 };
 use noble_verify_core::npkg_v3_core::{
-    verify_npkg_v3_and_admit,
-    verify_npkg_v3_and_replay_nld1,
-    verify_npkg_v3_structural_bytes,
-    NpkgExecArch,
-    NpkgV3Auth,
-    NpkgV3AdmissionPolicy,
-    NpkgV3ReplayPolicy,
-    ReleaseKeyCustodyProfile,
-    E_NPKG_V3_BINDING_REQUIRED,
-    E_NPKG_V3_EXEC_ARCH_ABSENT,
+    verify_npkg_v3_and_admit, verify_npkg_v3_and_replay_nld1, verify_npkg_v3_structural_bytes,
+    NpkgExecArch, NpkgV3AdmissionPolicy, NpkgV3Auth, NpkgV3ErrorKind, NpkgV3ReplayPolicy,
+    ReleaseKeyCustodyProfile, E_NPKG_V3_BINDING_REQUIRED, E_NPKG_V3_CODE_BINDING_MISMATCH,
+    E_NPKG_V3_EXEC_ARCH_ABSENT, E_NPKG_V3_MEANING_CLOSURE_MISMATCH, E_NPKG_V3_UNAUTHENTICATED,
     E_NPKG_V3_UNBOUND_STATEMENT,
-    E_NPKG_V3_CODE_BINDING_MISMATCH,
-    E_NPKG_V3_MEANING_CLOSURE_MISMATCH,
-    E_NPKG_V3_UNAUTHENTICATED,
 };
-use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use noble_verify_core::option_b_dag::{ByteListLayout, OptionBNoStdExprAst};
 use noble_verify_core::pqc_lms::{
     shake256_32, LmsPublicKey, LmsSignature, LMOTS_P, LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5,
 };
+use noble_verify_ext::encode_delta_from_text_export;
+use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 
 const X86_CODE: [u8; 3] = [0x31, 0xc0, 0xc3]; // xor eax, eax ; ret
 const A64_CODE: [u8; 8] = [0x00, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6]; // mov x0, #0 ; ret
@@ -89,7 +80,9 @@ fn lean_bin_dir() -> String {
     std::env::var_os("PATH")
         .and_then(|paths| std::env::split_paths(&paths).find(|dir| dir.join("lean").is_file()))
         .map(|dir| dir.to_string_lossy().into_owned())
-        .expect("Lean 4.35 not found: set NOBLE_LEAN_BIN_DIR or put `lean` and `leanexport` on PATH")
+        .expect(
+            "Lean 4.35 not found: set NOBLE_LEAN_BIN_DIR or put `lean` and `leanexport` on PATH",
+        )
 }
 
 struct TempDirGuard(PathBuf);
@@ -249,7 +242,11 @@ fn build_fixture() -> Fixture {
             "NobleCodeBind.a64Code",
         ],
     ));
-    let honest_nld1 = encode(&export_roots(&tmp.0, "CodeBindProof", &[X86_ROOT, A64_ROOT]));
+    let honest_nld1 = encode(&export_roots(
+        &tmp.0,
+        "CodeBindProof",
+        &[X86_ROOT, A64_ROOT],
+    ));
     let sabotaged_nld1 = encode(&export_roots(
         &tmp.0,
         "CodeBindSabotaged",
@@ -655,7 +652,10 @@ fn code_bound_fat_package_admits_only_exact_bytes_and_pinned_meaning() {
         .expect_err("no riscv64 code in this package");
     assert_eq!(err.code, E_NPKG_V3_EXEC_ARCH_ABSENT);
     if NpkgExecArch::native() == Some(NpkgExecArch::X86_64) {
-        assert_eq!(structure.native_exec_image().expect("native image"), x86_image);
+        assert_eq!(
+            structure.native_exec_image().expect("native image"),
+            x86_image
+        );
     }
 
     // 2. M1/M2: keep the valid proof, change one code byte, re-sign with the real key.
@@ -665,13 +665,13 @@ fn code_bound_fat_package_admits_only_exact_bytes_and_pinned_meaning() {
     let sig = signer.sign(&pkg);
     let err = verify_npkg_v3_and_admit(&pkg, &lms_auth(&pk, &sig), &policy).unwrap_err();
     assert_eq!(err.code, E_NPKG_V3_CODE_BINDING_MISMATCH, "{err}");
-    assert!(err.message.contains("x86_64"), "{err}");
+    assert_eq!(err.kind, NpkgV3ErrorKind::CodeBindingMismatch, "{err}");
     let a64_swapped = [0x20u8, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6]; // mov x0, #1 ; ret
     let pkg = fat_package(&X86_CODE, &a64_swapped, &fx.honest_nld1, &fx.honest_nld1);
     let sig = signer.sign(&pkg);
     let err = verify_npkg_v3_and_admit(&pkg, &lms_auth(&pk, &sig), &policy).unwrap_err();
     assert_eq!(err.code, E_NPKG_V3_CODE_BINDING_MISMATCH, "{err}");
-    assert!(err.message.contains("aarch64"), "{err}");
+    assert_eq!(err.kind, NpkgV3ErrorKind::CodeBindingMismatch, "{err}");
 
     // 3. C1 with a compromised key: same names, same statement, kernel-valid proof, but the
     //    package redefines `x86ZeroRet` so that `int3; ret` "returns zero".
@@ -725,7 +725,10 @@ fn code_bound_fat_package_admits_only_exact_bytes_and_pinned_meaning() {
     };
     let admitted =
         verify_npkg_v3_and_admit(&honest, &pinned, &policy).expect("pinned keyless admits");
-    assert_eq!(admitted.view().auth_verdict(), &NpkgAuthVerdict::KeylessBlake3Pin);
+    assert_eq!(
+        admitted.view().auth_verdict(),
+        &NpkgAuthVerdict::KeylessBlake3Pin
+    );
 
     // 4b. CRITICAL-1 FatMultiIsa split-brain attack: keep honest exec_text + honest NLD1 proofs,
     //     swap the NFAT x86_64 ELF64 slice in-place to malicious W^X-clean ELF64 code, recompute
@@ -776,7 +779,8 @@ fn code_bound_fat_package_admits_only_exact_bytes_and_pinned_meaning() {
         symbol_bindings: &partial,
         ..policy
     };
-    let err = verify_npkg_v3_and_admit(&honest, &lms_auth(&pk, &honest_sig), &partial_policy).unwrap_err();
+    let err = verify_npkg_v3_and_admit(&honest, &lms_auth(&pk, &honest_sig), &partial_policy)
+        .unwrap_err();
     assert_eq!(err.code, E_NPKG_V3_BINDING_REQUIRED);
     let no_stmts: BTreeMap<(String, String), OptionBNoStdExprAst> = BTreeMap::new();
     let unbound = NpkgV3AdmissionPolicy {
@@ -785,7 +789,7 @@ fn code_bound_fat_package_admits_only_exact_bytes_and_pinned_meaning() {
     };
     let err = verify_npkg_v3_and_admit(&honest, &lms_auth(&pk, &honest_sig), &unbound).unwrap_err();
     assert_eq!(err.code, E_NPKG_V3_UNBOUND_STATEMENT, "{err}");
-    assert!(err.message.contains("expected_statements"), "{err}");
+    assert_eq!(err.kind, NpkgV3ErrorKind::UnboundStatement, "{err}");
 
     // 6. Kernel-level: wrong layout, and a statement that never mentions the bound code def.
     let mut x86_policy = DeltaVerifyPolicy::for_target_root(X86_ROOT);
@@ -890,12 +894,8 @@ fn code_bound_fat_package_admits_only_exact_bytes_and_pinned_meaning() {
 
         // Replay-minted `VerifiedTheoremRef` from `BinaryDeltaKernelReport`.
         let stmt_b3 = *blake3::hash(b"NobleCodeBind.x86ZeroRet").as_bytes();
-        let vref = VerifiedTheoremRef::from_binary_delta_report(
-            &report,
-            "NobleCodeBind",
-            stmt_b3,
-        )
-        .expect("mint VerifiedTheoremRef from code-bound BinaryDeltaKernelReport");
+        let vref = VerifiedTheoremRef::from_binary_delta_report(&report, "NobleCodeBind", stmt_b3)
+            .expect("mint VerifiedTheoremRef from code-bound BinaryDeltaKernelReport");
         assert_eq!(vref.module(), "NobleCodeBind");
         assert_eq!(vref.theorem_name(), X86_ROOT);
         assert_eq!(vref.statement_blake3(), stmt_b3);

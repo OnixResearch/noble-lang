@@ -16,9 +16,7 @@ use noble_pcc_elf_core::tcb_parsers::{
 use noble_pcc_elf_core::{
     lean_kernel_arena_core::*,
     lean_kernel_ind_core::{driver::*, *},
-    lean_kernel_level_core::{
-        validate_level_dag_wf, LeanKernelLevelError as KLE, LevelNode as LN, LevelNodeKind,
-    },
+    lean_kernel_level_core::{LeanKernelLevelError as KLE, LevelNode as LN, LevelNodeKind},
     lean_kernel_whnf_core::{CoreReducibilityHint as Crh, WhnfCoreError as WCE},
 };
 #[cfg(verus_keep_ghost)]
@@ -44,7 +42,7 @@ type RC<T = ()> = Result<T, Cce>;
 type L = u32;
 type E = u32;
 type Caches = [M<E, E>; 3];
-type FLA = dce::CoreFrozenLevelArena<V<LN>, M<LN, L>>;
+type FLA = dce::CoreFrozenLevelArena<wf_lv::WfLvVec, M<LN, L>>;
 type FEA = dce::CoreFrozenExprArena<V<CN>, V3, V<u8>>;
 type CicBdl = dcl::CoreCicBundle<
     H,
@@ -521,7 +519,170 @@ fn opt_copy<T: Copy>(o: O<&T>) -> O<T> {
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-impl<'a> CoreCicEnvBridge<'a, H, String, V<LN>, M<LN, L>, V<CN>, V3, V<u8>> for Ew<Kes<'a>> {
+mod wf_lv {
+    use super::*;
+    #[cfg(verus_keep_ghost)]
+    use noble_pcc_elf_core::lean_kernel_level_core::{
+        spec_layered_get, spec_layered_len, spec_level_dag_wf,
+    };
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+        pub open spec fn spec_lv_node_ok(n: LN, idx: int) -> bool {
+            match n.kind {
+                LevelNodeKind::Zero => true,
+                LevelNodeKind::Param => true,
+                LevelNodeKind::Succ => (n.a as int) < idx,
+                LevelNodeKind::Max => (n.a as int) < idx && (n.b as int) < idx,
+                LevelNodeKind::IMax => (n.a as int) < idx && (n.b as int) < idx,
+            }
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub(super) struct WfLvVec {
+        nodes: V<LN>,
+        base_len: U,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+        impl WfLvVec {
+            #[verifier::type_invariant]
+            closed spec fn wf(self) -> bool {
+                ((self.base_len as int) == 0 && self.nodes@.len() > 0
+                    ==> self.nodes@[0].kind == LevelNodeKind::Zero)
+                    && forall|j: int| #![trigger self.nodes@[j]]
+                        0 <= j < self.nodes@.len()
+                            ==> spec_lv_node_ok(self.nodes@[j], (self.base_len as int) + j)
+            }
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    impl WfLvVec {
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub(super) fn new_delta(base_len: U) -> Self {
+            Self {
+                nodes: V::new(),
+                base_len,
+            }
+        }
+
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub(super) fn len(&self) -> U {
+            self.nodes.len()
+        }
+
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub(super) fn push(&mut self, nd: LN) {
+            let bl = self.base_len;
+            let mut cur = Self::new_delta(bl);
+            core::mem::swap(self, &mut cur);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                use_type_invariant(&cur);
+            }
+            let Self {
+                mut nodes,
+                base_len,
+            } = cur;
+            let len = nodes.len();
+            if len <= U::MAX - base_len {
+                let idx = base_len + len;
+                let ok = if idx == 0 {
+                    match nd.kind {
+                        LevelNodeKind::Zero => true,
+                        _ => false,
+                    }
+                } else {
+                    match nd.kind {
+                        LevelNodeKind::Zero | LevelNodeKind::Param => true,
+                        LevelNodeKind::Succ => (nd.a as U) < idx,
+                        LevelNodeKind::Max | LevelNodeKind::IMax => {
+                            (nd.a as U) < idx && (nd.b as U) < idx
+                        }
+                    }
+                };
+                if ok {
+                    nodes.push(nd);
+                }
+            }
+            *self = Self { nodes, base_len };
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(res =>
+        ensures
+            spec_level_dag_wf(res.lv_b@, res.lv_d@),
+    ))]
+    pub(super) fn slices<'b>(b: O<&'b WfLvVec>, d: &'b WfLvVec) -> dcl::CoreLvSlices<'b> {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(d);
+        }
+        match b {
+            Some(bv) => {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    use_type_invariant(bv);
+                }
+                if bv.base_len == 0 && bv.nodes.len() > 0 && d.base_len == bv.nodes.len() {
+                    let lv_b = bv.nodes.as_slice();
+                    let lv_d = d.nodes.as_slice();
+                    #[cfg(verus_keep_ghost)]
+                    proof! {
+                        assert(spec_layered_len(lv_b@, lv_d@) > 0);
+                        assert(spec_layered_get(lv_b@, lv_d@, 0) == bv.nodes@[0]);
+                        assert forall|i: int| #![trigger spec_layered_get(lv_b@, lv_d@, i)]
+                            0 <= i < spec_layered_len(lv_b@, lv_d@) implies {
+                                let n = spec_layered_get(lv_b@, lv_d@, i);
+                                spec_lv_node_ok(n, i)
+                            } by {
+                                if i < lv_b@.len() {
+                                    assert(spec_layered_get(lv_b@, lv_d@, i) == bv.nodes@[i]);
+                                } else {
+                                    let j = i - lv_b@.len();
+                                    assert(spec_layered_get(lv_b@, lv_d@, i) == d.nodes@[j]);
+                                    assert((d.base_len as int) + j == i);
+                                }
+                            }
+                    }
+                    return dcl::CoreLvSlices { lv_b, lv_d };
+                }
+            }
+            None => {
+                if d.base_len == 0 && d.nodes.len() > 0 {
+                    let lv_b: &'b [LN] = &[];
+                    let lv_d = d.nodes.as_slice();
+                    #[cfg(verus_keep_ghost)]
+                    proof! {
+                        assert(spec_layered_len(lv_b@, lv_d@) == d.nodes@.len());
+                        assert(spec_layered_get(lv_b@, lv_d@, 0) == d.nodes@[0]);
+                        assert forall|i: int| #![trigger spec_layered_get(lv_b@, lv_d@, i)]
+                            0 <= i < spec_layered_len(lv_b@, lv_d@) implies {
+                                let n = spec_layered_get(lv_b@, lv_d@, i);
+                                spec_lv_node_ok(n, i)
+                            } by {
+                                assert(spec_layered_get(lv_b@, lv_d@, i) == d.nodes@[i]);
+                            }
+                    }
+                    return dcl::CoreLvSlices { lv_b, lv_d };
+                }
+            }
+        }
+        let z: &'static [LN] = &[LN {
+            kind: LevelNodeKind::Zero,
+            a: 0u32,
+            b: 0u32,
+        }];
+        dcl::CoreLvSlices { lv_b: z, lv_d: &[] }
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<'a> CoreCicEnvBridge<'a, H, String, wf_lv::WfLvVec, M<LN, L>, V<CN>, V3, V<u8>>
+    for Ew<Kes<'a>>
+{
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn cb_is_delta_mode(&self) -> B {
         self.0.delta().is_some()
@@ -646,17 +807,24 @@ impl<'a> CoreCicEnvBridge<'a, H, String, V<LN>, M<LN, L>, V<CN>, V3, V<u8>> for 
         }
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    fn cb_lv_slices<'b>(&self, lv_b: &'b [LN], lv_d: &'b [LN]) -> dcl::CoreLvSlices<'b> {
-        if validate_level_dag_wf(lv_b, lv_d).is_ok() {
-            dcl::CoreLvSlices { lv_b, lv_d }
-        } else {
-            let z: &'static [LN] = &[LN {
-                kind: LevelNodeKind::Zero,
-                a: 0u32,
-                b: 0u32,
-            }];
-            dcl::CoreLvSlices { lv_b: z, lv_d: &[] }
-        }
+    fn cb_lv_new_delta(&self, base_len: U) -> wf_lv::WfLvVec {
+        wf_lv::WfLvVec::new_delta(base_len)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn cb_lv_len(&self, v: &wf_lv::WfLvVec) -> U {
+        v.len()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn cb_lv_push(&self, v: &mut wf_lv::WfLvVec, nd: LN) {
+        v.push(nd)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn cb_lv_slices<'b>(
+        &self,
+        b: O<&'b wf_lv::WfLvVec>,
+        d: &'b wf_lv::WfLvVec,
+    ) -> dcl::CoreLvSlices<'b> {
+        wf_lv::slices(b, d)
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -676,7 +844,7 @@ type CoreKc<'a, T> = dcl::CoreKernelChecker<
     Ew<Kes<'a>>,
     ObsW<T>,
     Ops,
-    V<LN>,
+    wf_lv::WfLvVec,
     M<LN, L>,
     V<CN>,
     V3,

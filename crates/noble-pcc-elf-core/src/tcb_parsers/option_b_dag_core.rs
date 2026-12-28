@@ -6627,13 +6627,17 @@ pub fn optb_classify_axiom_pin(
     expected_override: Option<&[u8; 32]>,
 ) -> (bool, bool, u8) {
     if let Some(exp) = expected_override {
-        let ok = crate::tcb_parsers::export_dag_parse_core::check_export_dag_axiom_whitelist_complete(
+        return match crate::tcb_parsers::export_dag_parse_core::check_export_dag_axiom_whitelist_complete(
             name,
             actual,
             exp,
-        )
-        .is_ok();
-        return (true, ok, 0u8);
+        ) {
+            Ok(bit) => (true, true, bit),
+            Err(
+                crate::tcb_parsers::export_dag_parse_core::ExportDagParseCoreError::InvalidHexDigest,
+            ) => (true, false, 0u8),
+            Err(_) => (false, false, 0u8),
+        };
     }
     match verify_pinned_axiom_name_and_digest(name, actual) {
         Ok(bit) => (true, true, bit),
