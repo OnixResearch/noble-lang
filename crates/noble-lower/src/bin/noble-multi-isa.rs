@@ -222,6 +222,66 @@ mod rv {
     pub const T6: u32 = 31;
 }
 
+macro_rules! impl_rv_ops {
+    (
+        r: [ $( $r_name:ident => ($f7:expr, $f3:expr) ),* $(,)? ],
+        i: [ $( $i_name:ident => ($if3:expr, $iop:expr) ),* $(,)? ],
+        sh: [ $( $sh_name:ident => $shf3:expr ),* $(,)? ],
+        s: [ $( $s_name:ident => $sf3:expr ),* $(,)? ],
+        br: [ $( $br_name:ident => $brf3:expr ),* $(,)? ],
+    ) => {
+        $(
+            fn $r_name(&mut self, rd: u32, rs1: u32, rs2: u32) {
+                self.r_type($f7, rs2, rs1, $f3, rd, 0x33);
+            }
+        )*
+        $(
+            fn $i_name(&mut self, rd: u32, rs1: u32, imm: i32) {
+                self.i_type(imm, rs1, $if3, rd, $iop);
+            }
+        )*
+        $(
+            fn $sh_name(&mut self, rd: u32, rs1: u32, shamt: u32) {
+                self.i_type((shamt & 0x3F) as i32, rs1, $shf3, rd, 0x13);
+            }
+        )*
+        $(
+            fn $s_name(&mut self, rs2: u32, rs1: u32, imm: i32) {
+                self.s_type(imm, rs2, rs1, $sf3);
+            }
+        )*
+        $(
+            fn $br_name(&mut self, rs1: u32, rs2: u32, label: &str) {
+                self.branch_fixup($brf3, rs1, rs2, label);
+            }
+        )*
+    };
+}
+
+macro_rules! impl_a64_ops {
+    (
+        reg3: [ $( $r_name:ident => $r_var:ident ),* $(,)? ],
+        imm12: [ $( $i_name:ident => $i_var:ident ),* $(,)? ],
+        mem: [ $( $m_name:ident => $m_var:ident ),* $(,)? ],
+    ) => {
+        $(
+            fn $r_name(&mut self, rd: A64Reg, rn: A64Reg, rm: A64Reg) {
+                self.inner.emit(A64Inst::$r_var { rd, rn, rm });
+            }
+        )*
+        $(
+            fn $i_name(&mut self, rd: A64Reg, rn: A64Reg, imm12: u16) {
+                self.inner.emit(A64Inst::$i_var { rd, rn, imm12 });
+            }
+        )*
+        $(
+            fn $m_name(&mut self, rt: A64Reg, rn: A64Reg, off: u16) {
+                self.inner.emit(A64Inst::$m_var { rt, rn, byte_offset: off });
+            }
+        )*
+    };
+}
+
 #[derive(Default)]
 struct RvAsm {
     code: Vec<u8>,
@@ -264,9 +324,7 @@ impl RvAsm {
     }
 
     fn r_type(&mut self, funct7: u32, rs2: u32, rs1: u32, funct3: u32, rd: u32, opcode: u32) {
-        self.emit(
-            (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode,
-        );
+        self.emit((funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode);
     }
 
     fn i_type(&mut self, imm: i32, rs1: u32, funct3: u32, rd: u32, opcode: u32) {
@@ -303,86 +361,51 @@ impl RvAsm {
             | 0x6F
     }
 
-    // ALU
-    fn add(&mut self, rd: u32, rs1: u32, rs2: u32) {
-        self.r_type(0x00, rs2, rs1, 0, rd, 0x33);
-    }
-    fn sub(&mut self, rd: u32, rs1: u32, rs2: u32) {
-        self.r_type(0x20, rs2, rs1, 0, rd, 0x33);
-    }
-    fn mul(&mut self, rd: u32, rs1: u32, rs2: u32) {
-        self.r_type(0x01, rs2, rs1, 0, rd, 0x33);
-    }
-    fn sll(&mut self, rd: u32, rs1: u32, rs2: u32) {
-        self.r_type(0x00, rs2, rs1, 1, rd, 0x33);
-    }
-    fn slt(&mut self, rd: u32, rs1: u32, rs2: u32) {
-        self.r_type(0x00, rs2, rs1, 2, rd, 0x33);
-    }
-    fn sltu(&mut self, rd: u32, rs1: u32, rs2: u32) {
-        self.r_type(0x00, rs2, rs1, 3, rd, 0x33);
-    }
-    fn xor(&mut self, rd: u32, rs1: u32, rs2: u32) {
-        self.r_type(0x00, rs2, rs1, 4, rd, 0x33);
-    }
-    fn srl(&mut self, rd: u32, rs1: u32, rs2: u32) {
-        self.r_type(0x00, rs2, rs1, 5, rd, 0x33);
-    }
-    fn or(&mut self, rd: u32, rs1: u32, rs2: u32) {
-        self.r_type(0x00, rs2, rs1, 6, rd, 0x33);
-    }
-    fn and(&mut self, rd: u32, rs1: u32, rs2: u32) {
-        self.r_type(0x00, rs2, rs1, 7, rd, 0x33);
-    }
-    fn addi(&mut self, rd: u32, rs1: u32, imm: i32) {
-        self.i_type(imm, rs1, 0, rd, 0x13);
-    }
-    fn sltiu(&mut self, rd: u32, rs1: u32, imm: i32) {
-        self.i_type(imm, rs1, 3, rd, 0x13);
-    }
-    fn xori(&mut self, rd: u32, rs1: u32, imm: i32) {
-        self.i_type(imm, rs1, 4, rd, 0x13);
-    }
-    fn ori(&mut self, rd: u32, rs1: u32, imm: i32) {
-        self.i_type(imm, rs1, 6, rd, 0x13);
-    }
-    fn andi(&mut self, rd: u32, rs1: u32, imm: i32) {
-        self.i_type(imm, rs1, 7, rd, 0x13);
-    }
-    fn slli(&mut self, rd: u32, rs1: u32, shamt: u32) {
-        self.i_type((shamt & 0x3F) as i32, rs1, 1, rd, 0x13);
-    }
-    fn srli(&mut self, rd: u32, rs1: u32, shamt: u32) {
-        self.i_type((shamt & 0x3F) as i32, rs1, 5, rd, 0x13);
-    }
+    // ALU, Loads, Stores, and Branches
+    impl_rv_ops!(
+        r: [
+            add => (0x00, 0),
+            sub => (0x20, 0),
+            mul => (0x01, 0),
+            sll => (0x00, 1),
+            slt => (0x00, 2),
+            sltu => (0x00, 3),
+            xor => (0x00, 4),
+            srl => (0x00, 5),
+            or => (0x00, 6),
+            and => (0x00, 7),
+        ],
+        i: [
+            addi => (0, 0x13),
+            sltiu => (3, 0x13),
+            xori => (4, 0x13),
+            ori => (6, 0x13),
+            andi => (7, 0x13),
+            lbu => (4, 0x03),
+            lhu => (5, 0x03),
+            lwu => (6, 0x03),
+            ld => (3, 0x03),
+        ],
+        sh: [
+            slli => 1,
+            srli => 5,
+        ],
+        s: [
+            sb => 0,
+            sh => 1,
+            sw => 2,
+            sd => 3,
+        ],
+        br: [
+            beq => 0,
+            bne => 1,
+            bltu => 6,
+            bgeu => 7,
+        ],
+    );
+
     fn mv(&mut self, rd: u32, rs: u32) {
         self.addi(rd, rs, 0);
-    }
-
-    // Loads / Stores
-    fn lbu(&mut self, rd: u32, rs1: u32, imm: i32) {
-        self.i_type(imm, rs1, 4, rd, 0x03);
-    }
-    fn lhu(&mut self, rd: u32, rs1: u32, imm: i32) {
-        self.i_type(imm, rs1, 5, rd, 0x03);
-    }
-    fn lwu(&mut self, rd: u32, rs1: u32, imm: i32) {
-        self.i_type(imm, rs1, 6, rd, 0x03);
-    }
-    fn ld(&mut self, rd: u32, rs1: u32, imm: i32) {
-        self.i_type(imm, rs1, 3, rd, 0x03);
-    }
-    fn sb(&mut self, rs2: u32, rs1: u32, imm: i32) {
-        self.s_type(imm, rs2, rs1, 0);
-    }
-    fn sh(&mut self, rs2: u32, rs1: u32, imm: i32) {
-        self.s_type(imm, rs2, rs1, 1);
-    }
-    fn sw(&mut self, rs2: u32, rs1: u32, imm: i32) {
-        self.s_type(imm, rs2, rs1, 2);
-    }
-    fn sd(&mut self, rs2: u32, rs1: u32, imm: i32) {
-        self.s_type(imm, rs2, rs1, 3);
     }
 
     // Control flow
@@ -396,40 +419,19 @@ impl RvAsm {
         self.jal_fixups.push((p, rd, label.to_string()));
     }
 
+    fn branch_fixup(&mut self, funct3: u32, rs1: u32, rs2: u32, label: &str) {
+        let p = self.pos();
+        self.emit(0);
+        self.branch_fixups
+            .push((p, funct3, rs1, rs2, label.to_string()));
+    }
+
     fn call(&mut self, label: &str) {
         self.jal_label(rv::RA, label);
     }
 
     fn j(&mut self, label: &str) {
         self.jal_label(rv::ZERO, label);
-    }
-
-    fn beq(&mut self, rs1: u32, rs2: u32, label: &str) {
-        let p = self.pos();
-        self.emit(0);
-        self.branch_fixups
-            .push((p, 0, rs1, rs2, label.to_string()));
-    }
-
-    fn bne(&mut self, rs1: u32, rs2: u32, label: &str) {
-        let p = self.pos();
-        self.emit(0);
-        self.branch_fixups
-            .push((p, 1, rs1, rs2, label.to_string()));
-    }
-
-    fn bltu(&mut self, rs1: u32, rs2: u32, label: &str) {
-        let p = self.pos();
-        self.emit(0);
-        self.branch_fixups
-            .push((p, 6, rs1, rs2, label.to_string()));
-    }
-
-    fn bgeu(&mut self, rs1: u32, rs2: u32, label: &str) {
-        let p = self.pos();
-        self.emit(0);
-        self.branch_fixups
-            .push((p, 7, rs1, rs2, label.to_string()));
     }
 
     /// Long-range `if rs1 == 0 goto label` (works across +/- 1 MiB).
@@ -490,7 +492,8 @@ impl RvAsm {
         for shift in [44u32, 33, 22, 11, 0] {
             let chunk = ((val >> shift) & 0x7FF) as i32;
             insns.push((11u32 << 20) | (rd << 15) | (1 << 12) | (rd << 7) | 0x13); // slli rd, rd, 11
-            insns.push((((chunk as u32) & 0xFFF) << 20) | (rd << 15) | (6 << 12) | (rd << 7) | 0x13);
+            insns
+                .push((((chunk as u32) & 0xFFF) << 20) | (rd << 15) | (6 << 12) | (rd << 7) | 0x13);
             // ori rd, rd, chunk
         }
         for (i, insn) in insns.into_iter().enumerate() {
@@ -499,33 +502,37 @@ impl RvAsm {
         }
     }
 
+    fn resolve_rel(
+        labels: &BTreeMap<String, usize>,
+        pos: usize,
+        label: &str,
+        kind: &str,
+        min_rel: isize,
+        max_rel: isize,
+    ) -> Result<i32, String> {
+        let target = *labels
+            .get(label)
+            .ok_or_else(|| format!("rv64 undefined {kind} label `{label}`"))?;
+        let rel = (target as isize) - (pos as isize);
+        if !(min_rel..=max_rel).contains(&rel) {
+            return Err(format!("rv64 {kind} out of range for `{label}`: {rel}"));
+        }
+        Ok(rel as i32)
+    }
+
     fn finalize(mut self, rx_base: u64) -> Result<Vec<u8>, String> {
         let rodata_start = align_up(self.code.len(), 16);
         self.code.resize(rodata_start, 0);
 
         for (pos, rd, label) in self.jal_fixups.clone() {
-            let target = *self
-                .labels
-                .get(&label)
-                .ok_or_else(|| format!("rv64 undefined jal label `{label}`"))?;
-            let rel = (target as isize) - (pos as isize);
-            if !(-1_048_576..=1_048_574).contains(&rel) {
-                return Err(format!("rv64 jal out of range for `{label}`: {rel}"));
-            }
-            let insn = Self::encode_j(rel as i32, rd);
+            let rel = Self::resolve_rel(&self.labels, pos, &label, "jal", -1_048_576, 1_048_574)?;
+            let insn = Self::encode_j(rel, rd);
             self.code[pos..pos + 4].copy_from_slice(&insn.to_le_bytes());
         }
 
         for (pos, funct3, rs1, rs2, label) in self.branch_fixups.clone() {
-            let target = *self
-                .labels
-                .get(&label)
-                .ok_or_else(|| format!("rv64 undefined branch label `{label}`"))?;
-            let rel = (target as isize) - (pos as isize);
-            if !(-4096..=4094).contains(&rel) {
-                return Err(format!("rv64 branch out of range for `{label}`: {rel}"));
-            }
-            let insn = Self::encode_b(rel as i32, rs2, rs1, funct3);
+            let rel = Self::resolve_rel(&self.labels, pos, &label, "branch", -4096, 4094)?;
+            let insn = Self::encode_b(rel, rs2, rs1, funct3);
             self.code[pos..pos + 4].copy_from_slice(&insn.to_le_bytes());
         }
 
@@ -585,26 +592,25 @@ fn emit_rv64_store_world_fn(
     Ok(())
 }
 
-fn rv_load_slot(asm: &mut RvAsm, slot: usize, dst: u32) {
+fn rv_slot_addr(asm: &mut RvAsm, slot: usize) -> (u32, i32) {
     let off = (slot * 8) as i64;
     if off <= 2040 {
-        asm.ld(dst, rv::S0, off as i32);
+        (rv::S0, off as i32)
     } else {
         asm.li(rv::T4, off as u64);
         asm.add(rv::T4, rv::S0, rv::T4);
-        asm.ld(dst, rv::T4, 0);
+        (rv::T4, 0)
     }
 }
 
+fn rv_load_slot(asm: &mut RvAsm, slot: usize, dst: u32) {
+    let (base, off) = rv_slot_addr(asm, slot);
+    asm.ld(dst, base, off);
+}
+
 fn rv_store_slot(asm: &mut RvAsm, slot: usize, src: u32) {
-    let off = (slot * 8) as i64;
-    if off <= 2040 {
-        asm.sd(src, rv::S0, off as i32);
-    } else {
-        asm.li(rv::T4, off as u64);
-        asm.add(rv::T4, rv::S0, rv::T4);
-        asm.sd(src, rv::T4, 0);
-    }
+    let (base, off) = rv_slot_addr(asm, slot);
+    asm.sd(src, base, off);
 }
 
 fn rv_emit_sw_stmt(
@@ -644,13 +650,13 @@ fn rv_emit_sw_stmt(
                     asm.sltu(rv::T0, rv::ZERO, rv::T0);
                 }
                 ScalarBinOp::Ult => asm.sltu(rv::T0, rv::T1, rv::T2),
-                ScalarBinOp::Ule => {
-                    asm.sltu(rv::T0, rv::T2, rv::T1);
-                    asm.xori(rv::T0, rv::T0, 1);
-                }
                 ScalarBinOp::Slt => asm.slt(rv::T0, rv::T1, rv::T2),
-                ScalarBinOp::Sle => {
-                    asm.slt(rv::T0, rv::T2, rv::T1);
+                ScalarBinOp::Ule | ScalarBinOp::Sle => {
+                    if matches!(op, ScalarBinOp::Ule) {
+                        asm.sltu(rv::T0, rv::T2, rv::T1);
+                    } else {
+                        asm.slt(rv::T0, rv::T2, rv::T1);
+                    }
                     asm.xori(rv::T0, rv::T0, 1);
                 }
             }
@@ -1615,45 +1621,29 @@ impl A64Asm {
         self.inner.emit(A64Inst::mov_sp_from(rn));
     }
 
-    fn add(&mut self, rd: A64Reg, rn: A64Reg, rm: A64Reg) {
-        self.inner.emit(A64Inst::AddReg { rd, rn, rm });
-    }
-
-    fn sub(&mut self, rd: A64Reg, rn: A64Reg, rm: A64Reg) {
-        self.inner.emit(A64Inst::SubReg { rd, rn, rm });
-    }
-
-    fn mul(&mut self, rd: A64Reg, rn: A64Reg, rm: A64Reg) {
-        self.inner.emit(A64Inst::Mul { rd, rn, rm });
-    }
-
-    fn and(&mut self, rd: A64Reg, rn: A64Reg, rm: A64Reg) {
-        self.inner.emit(A64Inst::AndReg { rd, rn, rm });
-    }
-
-    fn orr(&mut self, rd: A64Reg, rn: A64Reg, rm: A64Reg) {
-        self.inner.emit(A64Inst::OrrReg { rd, rn, rm });
-    }
-
-    fn eor(&mut self, rd: A64Reg, rn: A64Reg, rm: A64Reg) {
-        self.inner.emit(A64Inst::EorReg { rd, rn, rm });
-    }
-
-    fn lslv(&mut self, rd: A64Reg, rn: A64Reg, rm: A64Reg) {
-        self.inner.emit(A64Inst::LslReg { rd, rn, rm });
-    }
-
-    fn lsrv(&mut self, rd: A64Reg, rn: A64Reg, rm: A64Reg) {
-        self.inner.emit(A64Inst::LsrReg { rd, rn, rm });
-    }
-
-    fn add_imm(&mut self, rd: A64Reg, rn: A64Reg, imm12: u16) {
-        self.inner.emit(A64Inst::AddImm { rd, rn, imm12 });
-    }
-
-    fn sub_imm(&mut self, rd: A64Reg, rn: A64Reg, imm12: u16) {
-        self.inner.emit(A64Inst::SubImm { rd, rn, imm12 });
-    }
+    impl_a64_ops!(
+        reg3: [
+            add => AddReg,
+            sub => SubReg,
+            mul => Mul,
+            and => AndReg,
+            orr => OrrReg,
+            eor => EorReg,
+            lslv => LslReg,
+            lsrv => LsrReg,
+        ],
+        imm12: [
+            add_imm => AddImm,
+            sub_imm => SubImm,
+        ],
+        mem: [
+            ldrb => LdrU8,
+            ldrw => LdrU32,
+            ldr => LdrU64,
+            strb => StrU8,
+            str => StrU64,
+        ],
+    );
 
     fn cmp(&mut self, rn: A64Reg, rm: A64Reg) {
         self.inner.emit(A64Inst::cmp_reg(rn, rm));
@@ -1661,46 +1651,6 @@ impl A64Asm {
 
     fn cmp_imm(&mut self, rn: A64Reg, imm12: u16) {
         self.inner.emit(A64Inst::cmp_imm(rn, imm12));
-    }
-
-    fn ldrb(&mut self, rt: A64Reg, rn: A64Reg, off: u16) {
-        self.inner.emit(A64Inst::LdrU8 {
-            rt,
-            rn,
-            byte_offset: off,
-        });
-    }
-
-    fn ldrw(&mut self, rt: A64Reg, rn: A64Reg, off: u16) {
-        self.inner.emit(A64Inst::LdrU32 {
-            rt,
-            rn,
-            byte_offset: off,
-        });
-    }
-
-    fn ldr(&mut self, rt: A64Reg, rn: A64Reg, off: u16) {
-        self.inner.emit(A64Inst::LdrU64 {
-            rt,
-            rn,
-            byte_offset: off,
-        });
-    }
-
-    fn strb(&mut self, rt: A64Reg, rn: A64Reg, off: u16) {
-        self.inner.emit(A64Inst::StrU8 {
-            rt,
-            rn,
-            byte_offset: off,
-        });
-    }
-
-    fn str(&mut self, rt: A64Reg, rn: A64Reg, off: u16) {
-        self.inner.emit(A64Inst::StrU64 {
-            rt,
-            rn,
-            byte_offset: off,
-        });
     }
 
     fn stp_fp_lr_pre(&mut self) {
@@ -2659,22 +2609,19 @@ fn build_oreboot_x86_64_payload(kernels: &CanonicalKernels) -> Result<(Vec<u8>, 
     Ok((img, rx_bytes))
 }
 
-fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, String> {
-    let slice: [u8; 4] = buf
-        .get(off..off + 4)
+fn read_le_bytes<const N: usize>(buf: &[u8], off: usize) -> Result<[u8; N], String> {
+    buf.get(off..off + N)
         .ok_or_else(|| format!("E_OREBOOT_TRUNCATED: offset {off}"))?
         .try_into()
-        .map_err(|_| "E_OREBOOT_TRUNCATED".to_string())?;
-    Ok(u32::from_le_bytes(slice))
+        .map_err(|_| "E_OREBOOT_TRUNCATED".to_string())
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, String> {
+    Ok(u32::from_le_bytes(read_le_bytes::<4>(buf, off)?))
 }
 
 fn read_u64_le(buf: &[u8], off: usize) -> Result<u64, String> {
-    let slice: [u8; 8] = buf
-        .get(off..off + 8)
-        .ok_or_else(|| format!("E_OREBOOT_TRUNCATED: offset {off}"))?
-        .try_into()
-        .map_err(|_| "E_OREBOOT_TRUNCATED".to_string())?;
-    Ok(u64::from_le_bytes(slice))
+    Ok(u64::from_le_bytes(read_le_bytes::<8>(buf, off)?))
 }
 
 fn verify_oreboot_payload(img: &[u8]) -> Result<OrebootVerifyReport, String> {
@@ -3023,12 +2970,7 @@ impl TransferLedger {
 
     fn persist(&self) -> Result<(), String> {
         if let Some(ref path) = self.backing_path {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("E_MIGRATION_LEDGER_IO: mkdir failed: {e}"))?;
-                }
-            }
+            ensure_parent_dir(path, "E_MIGRATION_LEDGER_IO: mkdir failed")?;
             let encoded = serde_json::to_string_pretty(&self.state)
                 .map_err(|e| format!("E_MIGRATION_LEDGER_IO: serialize failed: {e}"))?;
             fs::write(path, encoded)
@@ -3062,7 +3004,11 @@ impl TransferLedger {
         }
 
         // 4. Single-use transfer_id + non-regressing epoch replay fence
-        if self.state.consumed_transfer_ids.contains(&envelope.transfer_id) {
+        if self
+            .state
+            .consumed_transfer_ids
+            .contains(&envelope.transfer_id)
+        {
             return Err(format!(
                 "E_MIGRATION_REPLAY_FORBIDDEN: transfer_id {} already consumed",
                 envelope.transfer_id
@@ -3076,7 +3022,9 @@ impl TransferLedger {
         }
 
         // 5. Record & durably persist BEFORE admitting execution
-        self.state.consumed_transfer_ids.insert(envelope.transfer_id);
+        self.state
+            .consumed_transfer_ids
+            .insert(envelope.transfer_id);
         self.state.max_epoch = envelope.epoch;
         self.persist()?;
 
@@ -3104,6 +3052,15 @@ struct BuildReceipt {
     wx_enforced: bool,
 }
 
+fn ensure_parent_dir(path: &Path, err_prefix: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("{err_prefix}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn parse_arg(args: &[String], flag: &str) -> Result<String, String> {
     args.windows(2)
         .find(|w| w[0] == flag)
@@ -3125,12 +3082,7 @@ fn run_cli() -> Result<(), String> {
                 "oreboot-x86_64" => build_oreboot_x86_64_payload(&kernels)?,
                 other => return Err(format!("unsupported target `{other}`")),
             };
-            if let Some(parent) = out_path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("create output dir failed: {e}"))?;
-                }
-            }
+            ensure_parent_dir(&out_path, "create output dir failed")?;
             fs::write(&out_path, &artifact).map_err(|e| format!("write output failed: {e}"))?;
             let receipt = BuildReceipt {
                 target,
@@ -3213,12 +3165,7 @@ fn run_cli() -> Result<(), String> {
             let env_json = env.to_json();
             let serialized =
                 serde_json::to_string_pretty(&env_json).map_err(|e| e.to_string())?;
-            if let Some(parent) = out_path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("create output dir failed: {e}"))?;
-                }
-            }
+            ensure_parent_dir(&out_path, "create output dir failed")?;
             fs::write(&out_path, &serialized).map_err(|e| format!("write envelope failed: {e}"))?;
             println!("{serialized}");
             Ok(())
@@ -3278,4 +3225,3 @@ fn main() -> ExitCode {
         }
     }
 }
-

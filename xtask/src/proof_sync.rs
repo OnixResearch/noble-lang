@@ -104,7 +104,7 @@ pub const EMBEDDED_BYTE_PROOF_PINS: &[EmbeddedByteProofPin] = &[
     EmbeddedByteProofPin {
         label: "adler32_avx512",
         emitter_rel: "crates/noble-lower/src/adler32_avx512.rs",
-        emitter_blake3: "ca361881cb6b61586f9de632fdf33d2e72c727502e0c505a84a7cab68582a1da",
+        emitter_blake3: "6b9ddecfb42536cf06bc043c1f4ee79823b88ae1ac7a885d44de3e12fd85bc2e",
         lean_rel: "verification/gpu-lower/proofs/NobleAdler32Avx512ByteProof.lean",
         lean_marker: "def adler32Avx512Bytes : List UInt8 :=",
         expected_len: 987,

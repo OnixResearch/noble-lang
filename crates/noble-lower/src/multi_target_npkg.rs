@@ -258,6 +258,34 @@ fn json_leaf<T: Serialize>(val: &T, ctx: &str) -> Result<String, MultiTargetNpkg
     })
 }
 
+enum MemOpJsonSlot {
+    LoadDst(usize),
+    StoreVal(usize),
+}
+
+fn hash_mem_stmt_canonical_json(
+    variant: &str,
+    rc: &impl Serialize,
+    width: &impl Serialize,
+    base: usize,
+    idx: usize,
+    slot: MemOpJsonSlot,
+    hasher: &mut blake3::Hasher,
+) -> Result<(), MultiTargetNpkgError> {
+    let rc_json = json_leaf(rc, &format!("{variant}.rc"))?;
+    let width_json = json_leaf(width, &format!("{variant}.width"))?;
+    let encoded = match slot {
+        MemOpJsonSlot::LoadDst(dst) => format!(
+            "{{\"{variant}\":{{\"base\":{base},\"dst\":{dst},\"idx\":{idx},\"rc\":{rc_json},\"width\":{width_json}}}}}"
+        ),
+        MemOpJsonSlot::StoreVal(val) => format!(
+            "{{\"{variant}\":{{\"base\":{base},\"idx\":{idx},\"rc\":{rc_json},\"val\":{val},\"width\":{width_json}}}}}"
+        ),
+    };
+    hasher.update(encoded.as_bytes());
+    Ok(())
+}
+
 fn hash_call_stmt_canonical_json(
     variant: &str,
     dst: usize,
@@ -330,64 +358,60 @@ fn hash_store_world_stmt_canonical_json(
                     dst,
                     base,
                     idx,
-                } => {
-                    let rc_json = json_leaf(rc, "Load.rc")?;
-                    let width_json = json_leaf(width, "Load.width")?;
-                    hasher.update(
-                        format!(
-                            "{{\"Load\":{{\"base\":{base},\"dst\":{dst},\"idx\":{idx},\"rc\":{rc_json},\"width\":{width_json}}}}}"
-                        )
-                        .as_bytes(),
-                    );
-                }
+                } => hash_mem_stmt_canonical_json(
+                    "Load",
+                    rc,
+                    width,
+                    *base,
+                    *idx,
+                    MemOpJsonSlot::LoadDst(*dst),
+                    hasher,
+                )?,
                 StoreWorldStmt::LoadBE {
                     rc,
                     width,
                     dst,
                     base,
                     idx,
-                } => {
-                    let rc_json = json_leaf(rc, "LoadBE.rc")?;
-                    let width_json = json_leaf(width, "LoadBE.width")?;
-                    hasher.update(
-                        format!(
-                            "{{\"LoadBE\":{{\"base\":{base},\"dst\":{dst},\"idx\":{idx},\"rc\":{rc_json},\"width\":{width_json}}}}}"
-                        )
-                        .as_bytes(),
-                    );
-                }
+                } => hash_mem_stmt_canonical_json(
+                    "LoadBE",
+                    rc,
+                    width,
+                    *base,
+                    *idx,
+                    MemOpJsonSlot::LoadDst(*dst),
+                    hasher,
+                )?,
                 StoreWorldStmt::Store {
                     rc,
                     width,
                     base,
                     idx,
                     val,
-                } => {
-                    let rc_json = json_leaf(rc, "Store.rc")?;
-                    let width_json = json_leaf(width, "Store.width")?;
-                    hasher.update(
-                        format!(
-                            "{{\"Store\":{{\"base\":{base},\"idx\":{idx},\"rc\":{rc_json},\"val\":{val},\"width\":{width_json}}}}}"
-                        )
-                        .as_bytes(),
-                    );
-                }
+                } => hash_mem_stmt_canonical_json(
+                    "Store",
+                    rc,
+                    width,
+                    *base,
+                    *idx,
+                    MemOpJsonSlot::StoreVal(*val),
+                    hasher,
+                )?,
                 StoreWorldStmt::StoreBE {
                     rc,
                     width,
                     base,
                     idx,
                     val,
-                } => {
-                    let rc_json = json_leaf(rc, "StoreBE.rc")?;
-                    let width_json = json_leaf(width, "StoreBE.width")?;
-                    hasher.update(
-                        format!(
-                            "{{\"StoreBE\":{{\"base\":{base},\"idx\":{idx},\"rc\":{rc_json},\"val\":{val},\"width\":{width_json}}}}}"
-                        )
-                        .as_bytes(),
-                    );
-                }
+                } => hash_mem_stmt_canonical_json(
+                    "StoreBE",
+                    rc,
+                    width,
+                    *base,
+                    *idx,
+                    MemOpJsonSlot::StoreVal(*val),
+                    hasher,
+                )?,
                 StoreWorldStmt::Call {
                     dst,
                     callee_idx,
@@ -571,15 +595,16 @@ fn make_slice(
     lap_roundtrip_verified: bool,
     rtl_metadata: Option<RtlVerilogMetadata>,
 ) -> Result<MultiTargetSlice, MultiTargetNpkgError> {
-    if payload_bytes.is_empty() {
-        return Err(MultiTargetNpkgError::new(
-            "E_MULTI_TARGET_EMPTY_SLICE",
+    ensure_cond(
+        !payload_bytes.is_empty(),
+        "E_MULTI_TARGET_EMPTY_SLICE",
+        || {
             format!(
                 "target `{}` produced empty payload bytes",
                 target.canonical_tag()
-            ),
-        ));
-    }
+            )
+        },
+    )?;
     let payload_len = payload_bytes.len();
     let payload_blake3 = blake3_domain(MULTI_TARGET_PAYLOAD_DOMAIN, &payload_bytes);
     let mut slice = MultiTargetSlice {
@@ -648,6 +673,34 @@ enum RtlEmitFrame<'a> {
     },
 }
 
+fn emit_rtl_comb_assign(
+    stats: &mut RtlWalkStats,
+    out: &mut String,
+    pad: &str,
+    dst: usize,
+    rhs: fmt::Arguments<'_>,
+) {
+    stats.comb_ops = stats.comb_ops.saturating_add(1);
+    let _ = writeln!(out, "{pad}slot[{dst}] = {rhs};");
+}
+
+fn emit_rtl_mem_op(
+    rc: &MemRegionClass,
+    op_kind: &str,
+    stats: &mut RtlWalkStats,
+    out: &mut String,
+    line: fmt::Arguments<'_>,
+) -> Result<(), MultiTargetNpkgError> {
+    ensure_cond(
+        !matches!(rc, MemRegionClass::MmioVolatile),
+        "E_MULTI_TARGET_UNSUPPORTED_OP",
+        || format!("clocked RTL synthesis rejects volatile MMIO {op_kind} (host-bus side effect)"),
+    )?;
+    stats.mem_ops = stats.mem_ops.saturating_add(1);
+    let _ = writeln!(out, "{line}");
+    Ok(())
+}
+
 fn emit_rtl_stmt(
     root: &StoreWorldStmt,
     indent: usize,
@@ -686,17 +739,14 @@ fn emit_rtl_stmt(
                 match stmt {
                     StoreWorldStmt::Nop => {}
                     StoreWorldStmt::SetConst { dst, imm } => {
-                        stats.comb_ops = stats.comb_ops.saturating_add(1);
-                        let _ = writeln!(out, "{pad}slot[{dst}] = 64'h{imm:016x};");
+                        emit_rtl_comb_assign(stats, out, &pad, *dst, format_args!("64'h{imm:016x}"));
                     }
                     StoreWorldStmt::Copy { dst, src } => {
-                        stats.comb_ops = stats.comb_ops.saturating_add(1);
-                        let _ = writeln!(out, "{pad}slot[{dst}] = slot[{src}];");
+                        emit_rtl_comb_assign(stats, out, &pad, *dst, format_args!("slot[{src}]"));
                     }
                     StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
-                        stats.comb_ops = stats.comb_ops.saturating_add(1);
                         let expr = verilog_binop_expr(*op, *lhs, *rhs);
-                        let _ = writeln!(out, "{pad}slot[{dst}] = {expr};");
+                        emit_rtl_comb_assign(stats, out, &pad, *dst, format_args!("{expr}"));
                     }
                     StoreWorldStmt::Load {
                         rc,
@@ -711,19 +761,15 @@ fn emit_rtl_stmt(
                         dst,
                         base,
                         idx,
-                    } => {
-                        if matches!(rc, MemRegionClass::MmioVolatile) {
-                            return Err(MultiTargetNpkgError::new(
-                                "E_MULTI_TARGET_UNSUPPORTED_OP",
-                                "clocked RTL synthesis rejects volatile MMIO loads (host-bus side effect)",
-                            ));
-                        }
-                        stats.mem_ops = stats.mem_ops.saturating_add(1);
-                        let _ = writeln!(
-                            out,
+                    } => emit_rtl_mem_op(
+                        rc,
+                        "loads",
+                        stats,
+                        out,
+                        format_args!(
                             "{pad}/* ram_load({width:?}) */ slot[{dst}] = ram_mem[(slot[{base}] + slot[{idx}]) & 12'hfff];"
-                        );
-                    }
+                        ),
+                    )?,
                     StoreWorldStmt::Store {
                         rc,
                         width,
@@ -737,19 +783,15 @@ fn emit_rtl_stmt(
                         base,
                         idx,
                         val,
-                    } => {
-                        if matches!(rc, MemRegionClass::MmioVolatile) {
-                            return Err(MultiTargetNpkgError::new(
-                                "E_MULTI_TARGET_UNSUPPORTED_OP",
-                                "clocked RTL synthesis rejects volatile MMIO stores (host-bus side effect)",
-                            ));
-                        }
-                        stats.mem_ops = stats.mem_ops.saturating_add(1);
-                        let _ = writeln!(
-                            out,
+                    } => emit_rtl_mem_op(
+                        rc,
+                        "stores",
+                        stats,
+                        out,
+                        format_args!(
                             "{pad}/* ram_store({width:?}) */ ram_mem[(slot[{base}] + slot[{idx}]) & 12'hfff] = slot[{val}];"
-                        );
-                    }
+                        ),
+                    )?,
                     StoreWorldStmt::Call { .. } | StoreWorldStmt::CallSW { .. } => {
                         return Err(MultiTargetNpkgError::new(
                             "E_MULTI_TARGET_UNSUPPORTED_OP",
@@ -1169,6 +1211,25 @@ pub fn lower_nfd1_to_multi_target_npkg_v3(
     lower_nfd1_to_multi_target_npkg_v3_with_export(nfd1_bytes, DEFAULT_NFD1_EXPORT_NAME)
 }
 
+fn ensure_cond(
+    cond: bool,
+    code: &'static str,
+    msg: impl FnOnce() -> String,
+) -> Result<(), MultiTargetNpkgError> {
+    if !cond {
+        return Err(MultiTargetNpkgError::new(code, msg()));
+    }
+    Ok(())
+}
+
+fn ensure_hex64(val: &str, code: &'static str, field: &str) -> Result<(), MultiTargetNpkgError> {
+    ensure_cond(
+        val.len() == 64 && val.bytes().all(|b| b.is_ascii_hexdigit()),
+        code,
+        || format!("malformed {field} `{val}`"),
+    )
+}
+
 /// Fail-closed structural, digest, cross-target `spec_id`, and tier-honesty verifier for a
 /// [`MultiTargetNpkgBundle`].
 ///
@@ -1191,50 +1252,42 @@ pub fn verify_multi_target_bundle(
         bundle_blake3,
     } = bundle;
 
-    if schema != MULTI_TARGET_NPKG_SCHEMA {
-        return Err(MultiTargetNpkgError::new(
-            "E_MULTI_TARGET_SCHEMA_MISMATCH",
-            format!("unexpected schema `{schema}`, expected `{MULTI_TARGET_NPKG_SCHEMA}`"),
-        ));
-    }
-    if compiler_trust_role != "untrusted_lowerer"
-        || *independent_kernel_verified
-        || *execution_admitted
-    {
-        return Err(MultiTargetNpkgError::new(
-            "E_MULTI_TARGET_DISHONEST_TRUST_ROLE",
-            "noble-lower multi-target bundles MUST remain untrusted_lowerer (not independently verified or execution-admitted)",
-        ));
-    }
-    if spec_sem_id != MULTI_TARGET_SPEC_SEM_ID {
-        return Err(MultiTargetNpkgError::new(
-            "E_MULTI_TARGET_SPEC_SEM_MISMATCH",
-            format!("unexpected spec_sem_id `{spec_sem_id}`"),
-        ));
-    }
-    if spec_id.len() != 64 || !spec_id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(MultiTargetNpkgError::new(
-            "E_MULTI_TARGET_SPEC_ID_MISMATCH",
-            format!("malformed spec_id `{spec_id}`"),
-        ));
-    }
-    if nssa_source_blake3.len() != 64 || !nssa_source_blake3.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return Err(MultiTargetNpkgError::new(
-            "E_MULTI_TARGET_BUNDLE_DIGEST_MISMATCH",
-            format!("malformed nssa_source_blake3 `{nssa_source_blake3}`"),
-        ));
-    }
-    if slices.len() != MultiTargetSliceKind::ALL.len() {
-        return Err(MultiTargetNpkgError::new(
-            "E_MULTI_TARGET_INCOMPLETE_SLICES",
+    ensure_cond(
+        schema == MULTI_TARGET_NPKG_SCHEMA,
+        "E_MULTI_TARGET_SCHEMA_MISMATCH",
+        || format!("unexpected schema `{schema}`, expected `{MULTI_TARGET_NPKG_SCHEMA}`"),
+    )?;
+    ensure_cond(
+        compiler_trust_role == "untrusted_lowerer"
+            && !*independent_kernel_verified
+            && !*execution_admitted,
+        "E_MULTI_TARGET_DISHONEST_TRUST_ROLE",
+        || {
+            "noble-lower multi-target bundles MUST remain untrusted_lowerer (not independently verified or execution-admitted)".to_string()
+        },
+    )?;
+    ensure_cond(
+        spec_sem_id == MULTI_TARGET_SPEC_SEM_ID,
+        "E_MULTI_TARGET_SPEC_SEM_MISMATCH",
+        || format!("unexpected spec_sem_id `{spec_sem_id}`"),
+    )?;
+    ensure_hex64(spec_id, "E_MULTI_TARGET_SPEC_ID_MISMATCH", "spec_id")?;
+    ensure_hex64(
+        nssa_source_blake3,
+        "E_MULTI_TARGET_BUNDLE_DIGEST_MISMATCH",
+        "nssa_source_blake3",
+    )?;
+    ensure_cond(
+        slices.len() == MultiTargetSliceKind::ALL.len(),
+        "E_MULTI_TARGET_INCOMPLETE_SLICES",
+        || {
             format!(
                 "expected {} slices, found {}",
                 MultiTargetSliceKind::ALL.len(),
                 slices.len()
-            ),
-        ));
-    }
+            )
+        },
+    )?;
 
     let mut seen = [false; 5];
     for slice in slices {
@@ -1263,111 +1316,108 @@ pub fn verify_multi_target_bundle(
             MultiTargetSliceKind::Wasm32 => 3,
             MultiTargetSliceKind::RtlVerilog => 4,
         };
-        if seen[slot_idx] {
-            return Err(MultiTargetNpkgError::new(
-                "E_MULTI_TARGET_DUPLICATE_SLICE",
-                format!("duplicate target slice `{}`", target.canonical_tag()),
-            ));
-        }
+        ensure_cond(!seen[slot_idx], "E_MULTI_TARGET_DUPLICATE_SLICE", || {
+            format!("duplicate target slice `{}`", target.canonical_tag())
+        })?;
         seen[slot_idx] = true;
 
-        if target_tag != target.canonical_tag() {
-            return Err(MultiTargetNpkgError::new(
-                "E_MULTI_TARGET_SLICE_MALFORMED",
+        ensure_cond(
+            target_tag == target.canonical_tag(),
+            "E_MULTI_TARGET_SLICE_MALFORMED",
+            || {
                 format!(
                     "target_tag `{target_tag}` mismatches target kind `{}`",
                     target.canonical_tag()
-                ),
-            ));
-        }
-        if abi_name.is_empty() {
-            return Err(MultiTargetNpkgError::new(
-                "E_MULTI_TARGET_SLICE_MALFORMED",
-                format!("target `{target_tag}` has empty abi_name"),
-            ));
-        }
-        if slice_spec_id != spec_id {
-            return Err(MultiTargetNpkgError::new(
-                "E_MULTI_TARGET_SPEC_ID_MISMATCH",
+                )
+            },
+        )?;
+        ensure_cond(
+            !abi_name.is_empty(),
+            "E_MULTI_TARGET_SLICE_MALFORMED",
+            || format!("target `{target_tag}` has empty abi_name"),
+        )?;
+        ensure_cond(
+            slice_spec_id == spec_id,
+            "E_MULTI_TARGET_SPEC_ID_MISMATCH",
+            || {
                 format!(
                     "target `{target_tag}` spec_id `{slice_spec_id}` != bundle spec_id `{spec_id}`"
-                ),
-            ));
-        }
-        if slice_fn_name != fn_name {
-            return Err(MultiTargetNpkgError::new(
-                "E_MULTI_TARGET_FN_NAME_MISMATCH",
+                )
+            },
+        )?;
+        ensure_cond(
+            slice_fn_name == fn_name,
+            "E_MULTI_TARGET_FN_NAME_MISMATCH",
+            || {
                 format!(
                     "target `{target_tag}` fn_name `{slice_fn_name}` != bundle fn_name `{fn_name}`"
-                ),
-            ));
-        }
-        if *verification_tier != target.expected_verification_tier() {
-            return Err(MultiTargetNpkgError::new(
-                "E_MULTI_TARGET_DISHONEST_TIER",
+                )
+            },
+        )?;
+        ensure_cond(
+            *verification_tier == target.expected_verification_tier(),
+            "E_MULTI_TARGET_DISHONEST_TIER",
+            || {
                 format!(
                     "target `{target_tag}` declared `{}` instead of `{}`",
                     verification_tier.canonical_name(),
                     target.expected_verification_tier().canonical_name()
-                ),
-            ));
-        }
-        if residual_assumptions.is_empty()
-            || residual_assumptions.iter().any(|r| r.trim().is_empty())
-        {
-            return Err(MultiTargetNpkgError::new(
-                "E_MULTI_TARGET_DISHONEST_TIER",
-                format!("target `{target_tag}` must disclose non-empty residual_assumptions"),
-            ));
-        }
+                )
+            },
+        )?;
+        ensure_cond(
+            !residual_assumptions.is_empty()
+                && !residual_assumptions.iter().any(|r| r.trim().is_empty()),
+            "E_MULTI_TARGET_DISHONEST_TIER",
+            || format!("target `{target_tag}` must disclose non-empty residual_assumptions"),
+        )?;
         let required_assumption = target.required_residual_assumption();
-        if !residual_assumptions
-            .iter()
-            .any(|r| r == required_assumption)
-        {
-            return Err(MultiTargetNpkgError::new(
-                "E_MULTI_TARGET_DISHONEST_TIER",
+        ensure_cond(
+            residual_assumptions
+                .iter()
+                .any(|r| r == required_assumption),
+            "E_MULTI_TARGET_DISHONEST_TIER",
+            || {
                 format!(
                     "target `{target_tag}` ({}) MUST disclose `{required_assumption}`",
                     verification_tier.canonical_name()
-                ),
-            ));
-        }
-        if payload_bytes.is_empty() || payload_bytes.len() != *payload_len {
-            return Err(MultiTargetNpkgError::new(
-                "E_MULTI_TARGET_SLICE_MALFORMED",
+                )
+            },
+        )?;
+        ensure_cond(
+            !payload_bytes.is_empty() && payload_bytes.len() == *payload_len,
+            "E_MULTI_TARGET_SLICE_MALFORMED",
+            || {
                 format!(
                     "target `{target_tag}` payload_bytes.len()={} != payload_len={payload_len}",
                     payload_bytes.len()
-                ),
-            ));
-        }
+                )
+            },
+        )?;
         let align = target.required_alignment_bytes();
-        if payload_bytes.len() % align != 0 {
-            return Err(MultiTargetNpkgError::new(
-                "E_MULTI_TARGET_SLICE_MALFORMED",
+        ensure_cond(
+            payload_bytes.len() % align == 0,
+            "E_MULTI_TARGET_SLICE_MALFORMED",
+            || {
                 format!(
                     "target `{target_tag}` payload len {} is not {align}-byte aligned",
                     payload_bytes.len()
-                ),
-            ));
-        }
+                )
+            },
+        )?;
         match target {
             MultiTargetSliceKind::Wasm32 => {
-                if rtl_metadata.is_some() {
-                    return Err(MultiTargetNpkgError::new(
-                        "E_MULTI_TARGET_SLICE_MALFORMED",
-                        "wasm32 slice must not carry rtl_metadata",
-                    ));
-                }
-                if payload_bytes.len() < WASM_MAGIC_HEADER.len()
-                    || payload_bytes[..8] != WASM_MAGIC_HEADER
-                {
-                    return Err(MultiTargetNpkgError::new(
-                        "E_MULTI_TARGET_SLICE_MALFORMED",
-                        "wasm32 slice missing canonical \\0asm\\x01\\0\\0\\0 header",
-                    ));
-                }
+                ensure_cond(
+                    rtl_metadata.is_none(),
+                    "E_MULTI_TARGET_SLICE_MALFORMED",
+                    || "wasm32 slice must not carry rtl_metadata".to_string(),
+                )?;
+                ensure_cond(
+                    payload_bytes.len() >= WASM_MAGIC_HEADER.len()
+                        && payload_bytes[..8] == WASM_MAGIC_HEADER,
+                    "E_MULTI_TARGET_SLICE_MALFORMED",
+                    || "wasm32 slice missing canonical \\0asm\\x01\\0\\0\\0 header".to_string(),
+                )?;
             }
             MultiTargetSliceKind::RtlVerilog => {
                 let Some(meta) = rtl_metadata else {
@@ -1382,54 +1432,52 @@ pub fn verify_multi_target_bundle(
                         "rtl slice payload is not valid UTF-8 Verilog",
                     )
                 })?;
-                if !verilog.contains(&format!("module {}", meta.module_name))
-                    || !verilog.contains("always @(posedge clk or negedge rst_n)")
-                    || !verilog.contains("endmodule")
-                {
-                    return Err(MultiTargetNpkgError::new(
-                        "E_MULTI_TARGET_SLICE_MALFORMED",
-                        "rtl slice missing clocked module/always/endmodule structure",
-                    ));
-                }
+                ensure_cond(
+                    verilog.contains(&format!("module {}", meta.module_name))
+                        && verilog.contains("always @(posedge clk or negedge rst_n)")
+                        && verilog.contains("endmodule"),
+                    "E_MULTI_TARGET_SLICE_MALFORMED",
+                    || "rtl slice missing clocked module/always/endmodule structure".to_string(),
+                )?;
             }
             MultiTargetSliceKind::X86_64
             | MultiTargetSliceKind::Aarch64
             | MultiTargetSliceKind::Riscv64 => {
-                if rtl_metadata.is_some() {
-                    return Err(MultiTargetNpkgError::new(
-                        "E_MULTI_TARGET_SLICE_MALFORMED",
-                        format!("native ISA slice `{target_tag}` must not carry rtl_metadata"),
-                    ));
-                }
+                ensure_cond(
+                    rtl_metadata.is_none(),
+                    "E_MULTI_TARGET_SLICE_MALFORMED",
+                    || format!("native ISA slice `{target_tag}` must not carry rtl_metadata"),
+                )?;
             }
         }
 
         let recomputed_payload_b3 = blake3_domain(MULTI_TARGET_PAYLOAD_DOMAIN, payload_bytes);
-        if &recomputed_payload_b3 != payload_blake3 {
-            return Err(MultiTargetNpkgError::new(
-                "E_MULTI_TARGET_SLICE_DIGEST_MISMATCH",
+        ensure_cond(
+            &recomputed_payload_b3 == payload_blake3,
+            "E_MULTI_TARGET_SLICE_DIGEST_MISMATCH",
+            || {
                 format!(
                     "target `{target_tag}` payload_blake3 mismatch: actual `{recomputed_payload_b3}` != declared `{payload_blake3}`"
-                ),
-            ));
-        }
+                )
+            },
+        )?;
         let recomputed_slice_b3 = compute_slice_blake3(slice)?;
-        if &recomputed_slice_b3 != slice_blake3 {
-            return Err(MultiTargetNpkgError::new(
-                "E_MULTI_TARGET_SLICE_DIGEST_MISMATCH",
+        ensure_cond(
+            &recomputed_slice_b3 == slice_blake3,
+            "E_MULTI_TARGET_SLICE_DIGEST_MISMATCH",
+            || {
                 format!(
                     "target `{target_tag}` slice_blake3 mismatch: actual `{recomputed_slice_b3}` != declared `{slice_blake3}`"
-                ),
-            ));
-        }
+                )
+            },
+        )?;
     }
 
-    if !seen.into_iter().all(|v| v) {
-        return Err(MultiTargetNpkgError::new(
-            "E_MULTI_TARGET_INCOMPLETE_SLICES",
-            "multi-target bundle missing one or more required target slices",
-        ));
-    }
+    ensure_cond(
+        seen.into_iter().all(|v| v),
+        "E_MULTI_TARGET_INCOMPLETE_SLICES",
+        || "multi-target bundle missing one or more required target slices".to_string(),
+    )?;
 
     let recomputed_bundle_b3 = compute_bundle_blake3(
         schema,
@@ -1440,15 +1488,15 @@ pub fn verify_multi_target_bundle(
         nssa_source_blake3,
         slices,
     )?;
-    if &recomputed_bundle_b3 != bundle_blake3 {
-        return Err(MultiTargetNpkgError::new(
-            "E_MULTI_TARGET_BUNDLE_DIGEST_MISMATCH",
+    ensure_cond(
+        &recomputed_bundle_b3 == bundle_blake3,
+        "E_MULTI_TARGET_BUNDLE_DIGEST_MISMATCH",
+        || {
             format!(
                 "bundle_blake3 mismatch: actual `{recomputed_bundle_b3}` != declared `{bundle_blake3}`"
-            ),
-        ));
-    }
-    Ok(())
+            )
+        },
+    )
 }
 
 /// Assembles a deterministic `NFAT` v3 binary multi-target slice table from a verified
@@ -1503,12 +1551,9 @@ pub fn assemble_nfat_v3_slices(
 }
 
 fn decode_hex32(hex: &str) -> Result<[u8; 32], MultiTargetNpkgError> {
-    if hex.len() != 64 {
-        return Err(MultiTargetNpkgError::new(
-            "E_MULTI_TARGET_DIGEST_FAILED",
-            format!("expected 64 hex chars, got {}", hex.len()),
-        ));
-    }
+    ensure_cond(hex.len() == 64, "E_MULTI_TARGET_DIGEST_FAILED", || {
+        format!("expected 64 hex chars, got {}", hex.len())
+    })?;
     let mut out = [0u8; 32];
     let bytes = hex.as_bytes();
     for i in 0..32 {

@@ -115,6 +115,62 @@ pub enum RepKind {
     PlainToXorMasked64,
 }
 
+struct RepKindSpec(
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    bool,
+    usize,
+    &'static str,
+    &'static str,
+    u8,
+    &'static str,
+    &'static str,
+);
+
+const REP_KIND_SPECS: [RepKindSpec; 3] = [
+    RepKindSpec(
+        "aos_to_soa_pair64",
+        "aos_pair64_32b",
+        "soa_pair64_32b",
+        "spec:rep_pair64_affine_xor_step.v1",
+        true,
+        32,
+        "rep_aos_pair64_step",
+        "rep_soa_pair64_step",
+        1,
+        KERNEL_AOS_PAIR64_NSSA,
+        KERNEL_SOA_PAIR64_NSSA,
+    ),
+    RepKindSpec(
+        "unpacked_2xu32_to_packed_u64",
+        "unpacked_2xu32_in_2xu64_16b",
+        "packed_u64_swar_16b",
+        "spec:rep_2xu32_bitwise_mix.v1",
+        false,
+        16,
+        "rep_unpacked_2xu32_mix",
+        "rep_packed_u64_mix",
+        2,
+        KERNEL_UNPACKED_2XU32_NSSA,
+        KERNEL_PACKED_U64_NSSA,
+    ),
+    RepKindSpec(
+        "plain_to_xor_masked64",
+        "plain_2xu64_16b",
+        "xor_masked_2xu64_16b",
+        "spec:rep_2xu64_gf2_blinded_mix.v1",
+        true,
+        16,
+        "rep_plain_u64_mix",
+        "rep_xormasked_u64_mix",
+        3,
+        KERNEL_PLAIN_U64_NSSA,
+        KERNEL_XORMASKED_U64_NSSA,
+    ),
+];
+
 impl RepKind {
     /// All 3 canonical representation equivalences in deterministic order.
     pub const ALL: [Self; 3] = [
@@ -123,78 +179,46 @@ impl RepKind {
         Self::PlainToXorMasked64,
     ];
 
+    const fn spec(self) -> &'static RepKindSpec {
+        &REP_KIND_SPECS[self as usize]
+    }
+
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::AosToSoaPair64 => "aos_to_soa_pair64",
-            Self::Unpacked2xU32ToPackedU64 => "unpacked_2xu32_to_packed_u64",
-            Self::PlainToXorMasked64 => "plain_to_xor_masked64",
-        }
+        self.spec().0
     }
 
     pub const fn source_repr_tag(self) -> &'static str {
-        match self {
-            Self::AosToSoaPair64 => "aos_pair64_32b",
-            Self::Unpacked2xU32ToPackedU64 => "unpacked_2xu32_in_2xu64_16b",
-            Self::PlainToXorMasked64 => "plain_2xu64_16b",
-        }
+        self.spec().1
     }
 
     pub const fn target_repr_tag(self) -> &'static str {
-        match self {
-            Self::AosToSoaPair64 => "soa_pair64_32b",
-            Self::Unpacked2xU32ToPackedU64 => "packed_u64_swar_16b",
-            Self::PlainToXorMasked64 => "xor_masked_2xu64_16b",
-        }
+        self.spec().2
     }
 
     pub const fn spec_id(self) -> &'static str {
-        match self {
-            Self::AosToSoaPair64 => "spec:rep_pair64_affine_xor_step.v1",
-            Self::Unpacked2xU32ToPackedU64 => "spec:rep_2xu32_bitwise_mix.v1",
-            Self::PlainToXorMasked64 => "spec:rep_2xu64_gf2_blinded_mix.v1",
-        }
+        self.spec().3
     }
 
     /// True iff `to_fun == inv_fun` (exact involution).
     pub const fn is_involution(self) -> bool {
-        match self {
-            Self::AosToSoaPair64 => true,
-            Self::Unpacked2xU32ToPackedU64 => false,
-            Self::PlainToXorMasked64 => true,
-        }
+        self.spec().4
     }
 
     /// Buffer footprint in bytes for both representations.
     pub const fn buf_len_bytes(self) -> usize {
-        match self {
-            Self::AosToSoaPair64 => 32,
-            Self::Unpacked2xU32ToPackedU64 => 16,
-            Self::PlainToXorMasked64 => 16,
-        }
+        self.spec().5
     }
 
     pub const fn source_kernel_name(self) -> &'static str {
-        match self {
-            Self::AosToSoaPair64 => "rep_aos_pair64_step",
-            Self::Unpacked2xU32ToPackedU64 => "rep_unpacked_2xu32_mix",
-            Self::PlainToXorMasked64 => "rep_plain_u64_mix",
-        }
+        self.spec().6
     }
 
     pub const fn target_kernel_name(self) -> &'static str {
-        match self {
-            Self::AosToSoaPair64 => "rep_soa_pair64_step",
-            Self::Unpacked2xU32ToPackedU64 => "rep_packed_u64_mix",
-            Self::PlainToXorMasked64 => "rep_xormasked_u64_mix",
-        }
+        self.spec().7
     }
 
     const fn tag_byte(self) -> u8 {
-        match self {
-            Self::AosToSoaPair64 => 1,
-            Self::Unpacked2xU32ToPackedU64 => 2,
-            Self::PlainToXorMasked64 => 3,
-        }
+        self.spec().8
     }
 
     /// Forward representation map `to_fun : A -> B` on fixed 32-byte carrier slices
@@ -211,22 +235,8 @@ impl RepKind {
                 out[24..32].copy_from_slice(&src[24..32]);
                 out
             }
-            Self::Unpacked2xU32ToPackedU64 => {
-                let lo = read_u64_le(src, 0) & 0xFFFF_FFFF;
-                let hi = read_u64_le(src, 8) & 0xFFFF_FFFF;
-                let packed = lo | (hi << 32);
-                let mut out = [0u8; 32];
-                write_u64_le(&mut out, 0, packed);
-                out
-            }
-            Self::PlainToXorMasked64 => {
-                let a = read_u64_le(src, 0);
-                let b = read_u64_le(src, 8);
-                let mut out = [0u8; 32];
-                write_u64_le(&mut out, 0, a ^ XOR_BLINDING_MASK_U64);
-                write_u64_le(&mut out, 8, b ^ XOR_BLINDING_MASK_U64);
-                out
-            }
+            Self::Unpacked2xU32ToPackedU64 => pack_2xu32_carrier(src, 0xFFFF_FFFF),
+            Self::PlainToXorMasked64 => apply_xor_mask_carrier(src, XOR_BLINDING_MASK_U64),
         }
     }
 
@@ -259,11 +269,7 @@ impl RepKind {
                 write_u64_le(&mut out, 8, hi);
                 out
             }
-            Self::PlainToXorMasked64 => {
-                let mut out = [0u8; 32];
-                out[0..16].copy_from_slice(&raw[0..16]);
-                out
-            }
+            Self::PlainToXorMasked64 => copy_carrier_prefix(raw, 16),
         }
     }
 
@@ -271,36 +277,43 @@ impl RepKind {
     pub fn canonicalize_domain_b(self, raw: &[u8; 32]) -> [u8; 32] {
         match self {
             Self::AosToSoaPair64 => *raw,
-            Self::Unpacked2xU32ToPackedU64 => {
-                let mut out = [0u8; 32];
-                out[0..8].copy_from_slice(&raw[0..8]);
-                out
-            }
-            Self::PlainToXorMasked64 => {
-                let mut out = [0u8; 32];
-                out[0..16].copy_from_slice(&raw[0..16]);
-                out
-            }
+            Self::Unpacked2xU32ToPackedU64 => copy_carrier_prefix(raw, 8),
+            Self::PlainToXorMasked64 => copy_carrier_prefix(raw, 16),
         }
     }
 
     /// Original `.nssa` kernel source in representation A.
     pub const fn source_nssa(self) -> &'static str {
-        match self {
-            Self::AosToSoaPair64 => KERNEL_AOS_PAIR64_NSSA,
-            Self::Unpacked2xU32ToPackedU64 => KERNEL_UNPACKED_2XU32_NSSA,
-            Self::PlainToXorMasked64 => KERNEL_PLAIN_U64_NSSA,
-        }
+        self.spec().9
     }
 
     /// Representation-transformed `.nssa` kernel source in representation B.
     pub const fn target_nssa(self) -> &'static str {
-        match self {
-            Self::AosToSoaPair64 => KERNEL_SOA_PAIR64_NSSA,
-            Self::Unpacked2xU32ToPackedU64 => KERNEL_PACKED_U64_NSSA,
-            Self::PlainToXorMasked64 => KERNEL_XORMASKED_U64_NSSA,
-        }
+        self.spec().10
     }
+}
+
+fn copy_carrier_prefix(src: &[u8; 32], len: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[..len].copy_from_slice(&src[..len]);
+    out
+}
+
+fn pack_2xu32_carrier(src: &[u8; 32], hi_mask: u64) -> [u8; 32] {
+    let lo = read_u64_le(src, 0) & 0xFFFF_FFFF;
+    let hi = read_u64_le(src, 8) & hi_mask;
+    let mut out = [0u8; 32];
+    write_u64_le(&mut out, 0, lo | (hi << 32));
+    out
+}
+
+fn apply_xor_mask_carrier(src: &[u8; 32], mask: u64) -> [u8; 32] {
+    let a = read_u64_le(src, 0);
+    let b = read_u64_le(src, 8);
+    let mut out = [0u8; 32];
+    write_u64_le(&mut out, 0, a ^ mask);
+    write_u64_le(&mut out, 8, b ^ mask);
+    out
 }
 
 /// Candidate representation transform submitted to [`RepEquivWitness::verify_candidate`],
@@ -341,15 +354,8 @@ impl RepTransformCandidate {
     fn apply_to_fun(self, src: &[u8; 32]) -> [u8; 32] {
         match self {
             Self::Sound(kind) => kind.apply_to_fun(src),
-            Self::MutantLossyTruncateHi16 => {
-                // Deliberately lossy: drops upper 16 bits of `hi`!
-                let lo = read_u64_le(src, 0) & 0xFFFF_FFFF;
-                let hi_trunc = read_u64_le(src, 8) & 0x0000_FFFF;
-                let packed = lo | (hi_trunc << 32);
-                let mut out = [0u8; 32];
-                write_u64_le(&mut out, 0, packed);
-                out
-            }
+            // Deliberately lossy: drops upper 16 bits of `hi`!
+            Self::MutantLossyTruncateHi16 => pack_2xu32_carrier(src, 0x0000_FFFF),
             Self::MutantAosDropLaneY1 => {
                 let mut out = RepKind::AosToSoaPair64.apply_to_fun(src);
                 out[24..32].fill(0);
@@ -364,15 +370,9 @@ impl RepTransformCandidate {
             Self::Sound(kind) => kind.apply_inv_fun(dst),
             Self::MutantLossyTruncateHi16 => RepKind::Unpacked2xU32ToPackedU64.apply_inv_fun(dst),
             Self::MutantAosDropLaneY1 => RepKind::AosToSoaPair64.apply_inv_fun(dst),
+            // Deliberately asymmetric mask on inverse!
             Self::MutantXorMaskMismatch => {
-                // Deliberately asymmetric mask on inverse!
-                let bad_mask = XOR_BLINDING_MASK_U64 ^ 0x01;
-                let a = read_u64_le(dst, 0);
-                let b = read_u64_le(dst, 8);
-                let mut out = [0u8; 32];
-                write_u64_le(&mut out, 0, a ^ bad_mask);
-                write_u64_le(&mut out, 8, b ^ bad_mask);
-                out
+                apply_xor_mask_carrier(dst, XOR_BLINDING_MASK_U64 ^ 0x01)
             }
         }
     }
@@ -439,38 +439,33 @@ impl RepEquivWitness {
             let x = rep_kind.canonicalize_domain_a(&raw);
             let y_from_x = candidate.apply_to_fun(&x);
             let x_roundtrip = candidate.apply_inv_fun(&y_from_x);
-            if x_roundtrip != x {
-                return Err(RepTransportError::new(
-                    E_REP_EQUIV_NOT_BIJECTIVE,
-                    format!(
-                        "candidate `{}` failed left-inverse law inv(to(x)) == x at vector #{idx}",
-                        candidate.as_str()
-                    ),
-                ));
-            }
+            ensure_bijective_eq(
+                candidate,
+                idx,
+                "failed left-inverse law inv(to(x)) == x",
+                &x_roundtrip,
+                &x,
+            )?;
 
             let y = rep_kind.canonicalize_domain_b(&raw);
             let x_from_y = candidate.apply_inv_fun(&y);
             let y_roundtrip = candidate.apply_to_fun(&x_from_y);
-            if y_roundtrip != y {
-                return Err(RepTransportError::new(
-                    E_REP_EQUIV_NOT_BIJECTIVE,
-                    format!(
-                        "candidate `{}` failed right-inverse law to(inv(y)) == y at vector #{idx}",
-                        candidate.as_str()
-                    ),
-                ));
-            }
+            ensure_bijective_eq(
+                candidate,
+                idx,
+                "failed right-inverse law to(inv(y)) == y",
+                &y_roundtrip,
+                &y,
+            )?;
 
-            if rep_kind.is_involution() && candidate.apply_to_fun(&x) != candidate.apply_inv_fun(&x)
-            {
-                return Err(RepTransportError::new(
-                    E_REP_EQUIV_NOT_BIJECTIVE,
-                    format!(
-                        "candidate `{}` violated exact involution invariant to_fun == inv_fun at vector #{idx}",
-                        candidate.as_str()
-                    ),
-                ));
+            if rep_kind.is_involution() {
+                ensure_bijective_eq(
+                    candidate,
+                    idx,
+                    "violated exact involution invariant to_fun == inv_fun",
+                    &candidate.apply_to_fun(&x),
+                    &candidate.apply_inv_fun(&x),
+                )?;
             }
             Ok(())
         };
@@ -598,16 +593,37 @@ impl RepEquivWitness {
             prng_vectors_checked: *prng_vectors_checked,
             seed: *seed,
         });
-        if *witness_blake3 != expected {
-            return Err(RepTransportError::new(
-                E_REP_TRANSPORT_DIGEST_MISMATCH,
-                format!(
-                    "RepEquivWitness digest mismatch: stored={witness_blake3}, computed={expected}"
-                ),
-            ));
-        }
-        Ok(())
+        verify_digest_eq("RepEquivWitness", witness_blake3, &expected)
     }
+}
+
+fn ensure_bijective_eq(
+    candidate: RepTransformCandidate,
+    idx: usize,
+    reason: &str,
+    actual: &[u8; 32],
+    expected: &[u8; 32],
+) -> Result<(), RepTransportError> {
+    if actual != expected {
+        return Err(RepTransportError::new(
+            E_REP_EQUIV_NOT_BIJECTIVE,
+            format!(
+                "candidate `{}` {reason} at vector #{idx}",
+                candidate.as_str()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_digest_eq(label: &str, stored: &str, expected: &str) -> Result<(), RepTransportError> {
+    if stored != expected {
+        return Err(RepTransportError::new(
+            E_REP_TRANSPORT_DIGEST_MISMATCH,
+            format!("{label} digest mismatch: stored={stored}, computed={expected}"),
+        ));
+    }
+    Ok(())
 }
 
 struct RepEquivDigestInput<'a> {
@@ -921,15 +937,7 @@ impl RepTransportRsiReceipt {
             total_bijectivity_vectors_checked: *total_bijectivity_vectors_checked,
             total_ssa_commutation_vectors_checked: *total_ssa_commutation_vectors_checked,
         });
-        if *receipt_blake3 != expected {
-            return Err(RepTransportError::new(
-                E_REP_TRANSPORT_DIGEST_MISMATCH,
-                format!(
-                    "RepTransportRsiReceipt digest mismatch: stored={receipt_blake3}, computed={expected}"
-                ),
-            ));
-        }
-        Ok(())
+        verify_digest_eq("RepTransportRsiReceipt", receipt_blake3, &expected)
     }
 }
 
@@ -1087,26 +1095,22 @@ pub fn run_all_rep_transport_rsi_pairs(
         pairs_compiled.push(compiled);
     }
 
-    let total_baseline_code_bytes: usize = pair_summaries
-        .iter()
-        .map(|p| p.baseline_code_bytes)
-        .sum();
+    let total_baseline_code_bytes: usize =
+        pair_summaries.iter().map(|p| p.baseline_code_bytes).sum();
     let total_transformed_code_bytes: usize = pair_summaries
         .iter()
         .map(|p| p.transformed_code_bytes)
         .sum();
-    let total_baseline_insn_count: usize = pair_summaries
-        .iter()
-        .map(|p| p.baseline_insn_count)
-        .sum();
+    let total_baseline_insn_count: usize =
+        pair_summaries.iter().map(|p| p.baseline_insn_count).sum();
     let total_transformed_insn_count: usize = pair_summaries
         .iter()
         .map(|p| p.transformed_insn_count)
         .sum();
-    let total_code_bytes_saved = (total_baseline_code_bytes as isize)
-        .saturating_sub(total_transformed_code_bytes as isize);
-    let total_insn_count_saved = (total_baseline_insn_count as isize)
-        .saturating_sub(total_transformed_insn_count as isize);
+    let total_code_bytes_saved =
+        (total_baseline_code_bytes as isize).saturating_sub(total_transformed_code_bytes as isize);
+    let total_insn_count_saved =
+        (total_baseline_insn_count as isize).saturating_sub(total_transformed_insn_count as isize);
     let total_ssa_commutation_vectors_checked: usize = pair_summaries
         .iter()
         .map(|p| p.ssa_commutation_vectors_checked)
@@ -1392,6 +1396,11 @@ fn deterministic_edge_carriers() -> [[u8; 32]; 10] {
             0xFFFF_0000_FFFF_0000,
         ),
         make(1 << 63, 1 << 31, 1 << 16, 1),
-        make(0x1111_2222_3333_4444, 0x5555_6666_7777_8888, 0x9999_AAAA_BBBB_CCCC, 0xDDDD_EEEE_FFFF_0001),
+        make(
+            0x1111_2222_3333_4444,
+            0x5555_6666_7777_8888,
+            0x9999_AAAA_BBBB_CCCC,
+            0xDDDD_EEEE_FFFF_0001,
+        ),
     ]
 }

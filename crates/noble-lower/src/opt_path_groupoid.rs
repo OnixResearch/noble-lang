@@ -288,16 +288,36 @@ impl OptNodeId {
             node_blake3,
         } = self;
         let expected = compute_opt_node_blake3(spec_id, repr_tag, code_blake3);
-        if *node_blake3 != expected {
-            return Err(OptPathError::new(
-                E_OPT_PATH_DIGEST_MISMATCH,
-                format!(
-                    "OptNodeId digest mismatch for spec `{spec_id}`: stored={node_blake3}, computed={expected}"
-                ),
-            ));
-        }
-        Ok(())
+        verify_digest_eq(
+            &format!("OptNodeId digest mismatch for spec `{spec_id}`"),
+            node_blake3,
+            &expected,
+        )
     }
+}
+
+fn verify_digest_eq(context: &str, stored: &str, expected: &str) -> Result<(), OptPathError> {
+    if stored != expected {
+        return Err(OptPathError::new(
+            E_OPT_PATH_DIGEST_MISMATCH,
+            format!("{context}: stored={stored}, computed={expected}"),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_same_spec(src: &OptNodeId, dst: &OptNodeId, context: &str) -> Result<(), OptPathError> {
+    if src.spec_id() != dst.spec_id() {
+        return Err(OptPathError::new(
+            E_OPT_PATH_SPEC_MISMATCH,
+            format!(
+                "{context}: src=`{}`, dst=`{}`",
+                src.spec_id(),
+                dst.spec_id()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -574,16 +594,7 @@ impl VerifiedOptEdge {
         } = self;
         src.verify_digest()?;
         dst.verify_digest()?;
-        if src.spec_id() != dst.spec_id() {
-            return Err(OptPathError::new(
-                E_OPT_PATH_SPEC_MISMATCH,
-                format!(
-                    "edge `{edge_label}` spec mismatch: src=`{}`, dst=`{}`",
-                    src.spec_id(),
-                    dst.spec_id()
-                ),
-            ));
-        }
+        ensure_same_spec(src, dst, &format!("edge `{edge_label}` spec mismatch"))?;
         let expected = compute_opt_edge_blake3(&EdgeDigestInput {
             edge_label,
             step_kind: *step_kind,
@@ -594,15 +605,11 @@ impl VerifiedOptEdge {
             dst_cost: *dst_cost,
             evidence,
         });
-        if *edge_blake3 != expected {
-            return Err(OptPathError::new(
-                E_OPT_PATH_DIGEST_MISMATCH,
-                format!(
-                    "VerifiedOptEdge `{edge_label}` digest mismatch: stored={edge_blake3}, computed={expected}"
-                ),
-            ));
-        }
-        Ok(())
+        verify_digest_eq(
+            &format!("VerifiedOptEdge `{edge_label}` digest mismatch"),
+            edge_blake3,
+            &expected,
+        )
     }
 }
 
@@ -614,16 +621,7 @@ fn validate_edge_endpoints(
 ) -> Result<(), OptPathError> {
     src.verify_digest()?;
     dst.verify_digest()?;
-    if src.spec_id() != dst.spec_id() {
-        return Err(OptPathError::new(
-            E_OPT_PATH_SPEC_MISMATCH,
-            format!(
-                "edge endpoints have incompatible spec_id: src=`{}`, dst=`{}`",
-                src.spec_id(),
-                dst.spec_id()
-            ),
-        ));
-    }
+    ensure_same_spec(src, dst, "edge endpoints have incompatible spec_id")?;
     if src_cost.ct_preserved && !dst_cost.ct_preserved {
         return Err(OptPathError::new(
             E_OPT_PATH_CT_REGRESSION,
@@ -693,15 +691,11 @@ impl SpecRefinementPropReceipt {
             homotopy_class_key_blake3,
             ct_preserved: *ct_preserved,
         });
-        if *prop_blake3 != expected {
-            return Err(OptPathError::new(
-                E_OPT_PATH_DIGEST_MISMATCH,
-                format!(
-                    "SpecRefinementPropReceipt digest mismatch: stored={prop_blake3}, computed={expected}"
-                ),
-            ));
-        }
-        Ok(())
+        verify_digest_eq(
+            "SpecRefinementPropReceipt digest mismatch",
+            prop_blake3,
+            &expected,
+        )
     }
 }
 
@@ -791,7 +785,8 @@ impl OptPath {
             ));
         }
 
-        let mut combined_edges = Vec::with_capacity(self.edges.len().saturating_add(next.edges.len()));
+        let mut combined_edges =
+            Vec::with_capacity(self.edges.len().saturating_add(next.edges.len()));
         combined_edges.extend(self.edges.iter().cloned());
         combined_edges.extend(next.edges.iter().cloned());
 
@@ -807,8 +802,12 @@ impl OptPath {
     /// Symbolic groupoid inverse `p^{-1} : dst -> src`, reversing step order and
     /// flipping each edge's [`StepDirection`] while preserving semantic equivalence.
     pub fn invert(&self) -> OptPath {
-        let inverted_edges: Vec<VerifiedOptEdge> =
-            self.edges.iter().rev().map(VerifiedOptEdge::invert).collect();
+        let inverted_edges: Vec<VerifiedOptEdge> = self
+            .edges
+            .iter()
+            .rev()
+            .map(VerifiedOptEdge::invert)
+            .collect();
         Self::build(
             self.dst.clone(),
             self.src.clone(),
@@ -921,16 +920,7 @@ impl OptPath {
 
         src.verify_digest()?;
         dst.verify_digest()?;
-        if src.spec_id() != dst.spec_id() {
-            return Err(OptPathError::new(
-                E_OPT_PATH_SPEC_MISMATCH,
-                format!(
-                    "OptPath endpoints disagree on spec_id: src=`{}`, dst=`{}`",
-                    src.spec_id(),
-                    dst.spec_id()
-                ),
-            ));
-        }
+        ensure_same_spec(src, dst, "OptPath endpoints disagree on spec_id")?;
 
         if edges.is_empty() {
             if src != dst {
@@ -968,28 +958,20 @@ impl OptPath {
         }
 
         let expected_canon = compute_canonical_path_blake3(src, dst, edges);
-        if *canonical_path_blake3 != expected_canon {
-            return Err(OptPathError::new(
-                E_OPT_PATH_DIGEST_MISMATCH,
-                format!(
-                    "OptPath canonical_path_blake3 mismatch: stored={canonical_path_blake3}, computed={expected_canon}"
-                ),
-            ));
-        }
+        verify_digest_eq(
+            "OptPath canonical_path_blake3 mismatch",
+            canonical_path_blake3,
+            &expected_canon,
+        )?;
 
         let dst_sem_class = dst.sem_class_id();
         let expected_homotopy =
             compute_homotopy_class_key_blake3(src.spec_id(), src.node_blake3(), &dst_sem_class);
-        if *homotopy_class_key_blake3 != expected_homotopy {
-            return Err(OptPathError::new(
-                E_OPT_PATH_DIGEST_MISMATCH,
-                format!(
-                    "OptPath homotopy_class_key_blake3 mismatch: stored={homotopy_class_key_blake3}, computed={expected_homotopy}"
-                ),
-            ));
-        }
-
-        Ok(())
+        verify_digest_eq(
+            "OptPath homotopy_class_key_blake3 mismatch",
+            homotopy_class_key_blake3,
+            &expected_homotopy,
+        )
     }
 }
 
@@ -1039,7 +1021,11 @@ impl ParetoWinner {
                 .iter()
                 .map(|e| e.edge_label().to_string())
                 .collect(),
-            step_kinds: path.edges().iter().map(VerifiedOptEdge::step_kind).collect(),
+            step_kinds: path
+                .edges()
+                .iter()
+                .map(VerifiedOptEdge::step_kind)
+                .collect(),
             cost: path.dst_cost(),
         }
     }
@@ -1116,15 +1102,11 @@ impl OptPathGroupoidReceipt {
             homotopic_paths_deduplicated: *homotopic_paths_deduplicated,
             classes,
         });
-        if *receipt_blake3 != expected {
-            return Err(OptPathError::new(
-                E_OPT_PATH_DIGEST_MISMATCH,
-                format!(
-                    "OptPathGroupoidReceipt digest mismatch: stored={receipt_blake3}, computed={expected}"
-                ),
-            ));
-        }
-        Ok(())
+        verify_digest_eq(
+            "OptPathGroupoidReceipt digest mismatch",
+            receipt_blake3,
+            &expected,
+        )
     }
 }
 
@@ -1309,20 +1291,21 @@ fn hash_path_cost(h: &mut blake3::Hasher, cost: PathCost) {
     h.update(&[u8::from(ct_preserved)]);
 }
 
-fn compute_opt_node_blake3(spec_id: &str, repr_tag: &str, code_blake3: &str) -> String {
+fn hash_domain_strs(domain: &str, fields: &[&str]) -> String {
     let mut h = blake3::Hasher::new();
-    hash_len_str(&mut h, OPT_NODE_DOMAIN);
-    hash_len_str(&mut h, spec_id);
-    hash_len_str(&mut h, repr_tag);
-    hash_len_str(&mut h, code_blake3);
+    hash_len_str(&mut h, domain);
+    for field in fields {
+        hash_len_str(&mut h, field);
+    }
     h.finalize().to_hex().to_string()
 }
 
+fn compute_opt_node_blake3(spec_id: &str, repr_tag: &str, code_blake3: &str) -> String {
+    hash_domain_strs(OPT_NODE_DOMAIN, &[spec_id, repr_tag, code_blake3])
+}
+
 fn compute_sem_class_id(spec_id: &str) -> String {
-    let mut h = blake3::Hasher::new();
-    hash_len_str(&mut h, OPT_SEM_CLASS_DOMAIN);
-    hash_len_str(&mut h, spec_id);
-    h.finalize().to_hex().to_string()
+    hash_domain_strs(OPT_SEM_CLASS_DOMAIN, &[spec_id])
 }
 
 struct EdgeDigestInput<'a> {
@@ -1427,12 +1410,10 @@ fn compute_homotopy_class_key_blake3(
     src_node_blake3: &str,
     dst_sem_class: &str,
 ) -> String {
-    let mut h = blake3::Hasher::new();
-    hash_len_str(&mut h, OPT_PATH_HOMOTOPY_DOMAIN);
-    hash_len_str(&mut h, spec_id);
-    hash_len_str(&mut h, src_node_blake3);
-    hash_len_str(&mut h, dst_sem_class);
-    h.finalize().to_hex().to_string()
+    hash_domain_strs(
+        OPT_PATH_HOMOTOPY_DOMAIN,
+        &[spec_id, src_node_blake3, dst_sem_class],
+    )
 }
 
 struct SpecPropDigestInput<'a> {

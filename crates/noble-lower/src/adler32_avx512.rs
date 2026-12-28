@@ -216,11 +216,19 @@ pub enum AdlerInst {
     /// `or r32, r32` (zero-extends to 64-bit)
     Or32RR { dst: CallerGpr, src: CallerGpr },
     /// `imul r32, r32, imm8` (zero-extends to 64-bit)
-    Imul32Imm8 { dst: CallerGpr, src: CallerGpr, imm: i8 },
+    Imul32Imm8 {
+        dst: CallerGpr,
+        src: CallerGpr,
+        imm: i8,
+    },
     /// `imul r64, r64`
     Imul64RR { dst: CallerGpr, src: CallerGpr },
     /// `lea r32, [base + disp32]` (zero-extends to 64-bit)
-    Lea32Disp32 { dst: CallerGpr, base: CallerGpr, disp: i32 },
+    Lea32Disp32 {
+        dst: CallerGpr,
+        base: CallerGpr,
+        disp: i32,
+    },
     /// `cmp r32, imm32`
     Cmp32Imm32 { lhs: CallerGpr, imm: u32 },
     /// `cmp r64, r64`
@@ -232,9 +240,17 @@ pub enum AdlerInst {
     /// `test r64, r64`
     Test64RR { lhs: CallerGpr, rhs: CallerGpr },
     /// `cmovcc r32, r32` (zero-extends to 64-bit)
-    Cmov32RR { cond: Cond, dst: CallerGpr, src: CallerGpr },
+    Cmov32RR {
+        cond: Cond,
+        dst: CallerGpr,
+        src: CallerGpr,
+    },
     /// `cmovcc r64, r64`
-    Cmov64RR { cond: Cond, dst: CallerGpr, src: CallerGpr },
+    Cmov64RR {
+        cond: Cond,
+        dst: CallerGpr,
+        src: CallerGpr,
+    },
     /// `jcc rel32` (`0F 8x rel32`)
     JccRel32 { cond: Cond, target: LabelId },
     /// `vmovq xmm, r64` (`C4 E1 F9 6E /r`)
@@ -246,11 +262,20 @@ pub enum AdlerInst {
     /// `vpsubb xmm, xmm, xmm` (2-byte VEX `66 0F F8`)
     VpsubbXmm { dst: VReg, src1: VReg, src2: VReg },
     /// `vinserti64x2 zmm, zmm, xmm, imm8` (EVEX `66 0F3A 38 /r ib`, W=1, L'L=10)
-    Vinserti64x2Zmm { dst: VReg, src1: VReg, src2: VReg, imm8: u8 },
+    Vinserti64x2Zmm {
+        dst: VReg,
+        src1: VReg,
+        src2: VReg,
+        imm8: u8,
+    },
     /// `vpxord zmm, zmm, zmm` (EVEX `66 0F EF /r`, W=0, L'L=10)
     VpxordZmm { dst: VReg, src1: VReg, src2: VReg },
     /// `vmovdqu8 zmm, [base + disp8_scaled * 64]` (EVEX `F2 0F 6F /r`, W=0, L'L=10)
-    Vmovdqu8ZmmLoad { dst: VReg, base: CallerGpr, disp64_units: u8 },
+    Vmovdqu8ZmmLoad {
+        dst: VReg,
+        base: CallerGpr,
+        disp64_units: u8,
+    },
     /// `vpsadbw zmm, zmm, zmm` (EVEX `66 0F F6 /r`, W=0, L'L=10)
     VpsadbwZmm { dst: VReg, src1: VReg, src2: VReg },
     /// `vpdpbusd zmm, zmm, zmm` (EVEX `66 0F38 50 /r`, W=0, L'L=10)
@@ -310,11 +335,8 @@ impl AdlerAsm {
 
     fn emit_rex(buf: &mut Vec<u8>, w: bool, r: bool, x: bool, b: bool) {
         if w || r || x || b {
-            let rex = 0x40
-                | (u8::from(w) << 3)
-                | (u8::from(r) << 2)
-                | (u8::from(x) << 1)
-                | u8::from(b);
+            let rex =
+                0x40 | (u8::from(w) << 3) | (u8::from(r) << 2) | (u8::from(x) << 1) | u8::from(b);
             buf.push(rex);
         }
     }
@@ -326,15 +348,7 @@ impl AdlerAsm {
     /// - `reg`: ModRM.reg register index (`0..=15`)
     /// - `vvvv`: EVEX.vvvv register index (`0..=15`, or `0` when unused)
     /// - `rm`:  ModRM.rm register index (`0..=15`)
-    fn emit_evex512(
-        buf: &mut Vec<u8>,
-        map: u8,
-        pp: u8,
-        w: bool,
-        reg: u8,
-        vvvv: u8,
-        rm: u8,
-    ) {
+    fn emit_evex512(buf: &mut Vec<u8>, map: u8, pp: u8, w: bool, reg: u8, vvvv: u8, rm: u8) {
         let r_inv = u8::from((reg & 8) == 0);
         let x_inv = 1u8; // no SIB index register >= 8
         let b_inv = u8::from((rm & 8) == 0);
@@ -347,6 +361,82 @@ impl AdlerAsm {
         buf.extend_from_slice(&[0x62, p0, p1, p2]);
     }
 
+    fn emit_gpr_modrm(
+        buf: &mut Vec<u8>,
+        w: bool,
+        opcodes: &[u8],
+        mod_bits: u8,
+        reg: CallerGpr,
+        rm: CallerGpr,
+    ) {
+        Self::emit_rex(buf, w, reg.is_ext(), false, rm.is_ext());
+        buf.extend_from_slice(opcodes);
+        buf.push(mod_bits | (reg.low3() << 3) | rm.low3());
+    }
+
+    fn emit_gpr_imm(
+        buf: &mut Vec<u8>,
+        w: bool,
+        opcode: u8,
+        modrm_base: u8,
+        reg: CallerGpr,
+        imm_bytes: &[u8],
+    ) {
+        Self::emit_rex(buf, w, false, false, reg.is_ext());
+        buf.extend_from_slice(&[opcode, modrm_base | reg.low3()]);
+        buf.extend_from_slice(imm_bytes);
+    }
+
+    fn emit_mov_imm(buf: &mut Vec<u8>, w: bool, dst: CallerGpr, imm_bytes: &[u8]) {
+        Self::emit_rex(buf, w, false, false, dst.is_ext());
+        buf.push(0xB8 + dst.low3());
+        buf.extend_from_slice(imm_bytes);
+    }
+
+    fn emit_vex_low(
+        buf: &mut Vec<u8>,
+        any_ext: bool,
+        msg: &str,
+        bytes: &[u8],
+    ) -> Result<(), CallError> {
+        if any_ext {
+            return Err(CallError::new("E_ADLER_ENCODE", msg));
+        }
+        buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn emit_vex2_rrr(
+        buf: &mut Vec<u8>,
+        pp_l: u8,
+        opcode: u8,
+        dst: VReg,
+        src1: VReg,
+        src2: VReg,
+        msg: &str,
+    ) -> Result<(), CallError> {
+        let p = 0x80 | (((!src1.code()) & 0x0F) << 3) | pp_l;
+        Self::emit_vex_low(
+            buf,
+            dst.is_ext() || src1.is_ext() || src2.is_ext(),
+            msg,
+            &[0xC5, p, opcode, 0xC0 | (dst.low3() << 3) | src2.low3()],
+        )
+    }
+
+    fn emit_evex512_rrr(
+        buf: &mut Vec<u8>,
+        map: u8,
+        w: bool,
+        opcode: u8,
+        dst: VReg,
+        src1: VReg,
+        src2: VReg,
+    ) {
+        Self::emit_evex512(buf, map, 1, w, dst.code(), src1.code(), src2.code());
+        buf.extend_from_slice(&[opcode, 0xC0 | (dst.low3() << 3) | src2.low3()]);
+    }
+
     fn encode_inst(
         inst: AdlerInst,
         buf: &mut Vec<u8>,
@@ -357,140 +447,90 @@ impl AdlerAsm {
             AdlerInst::Ret => buf.push(0xC3),
             AdlerInst::Vzeroupper => buf.extend_from_slice(&[0xC5, 0xF8, 0x77]),
             AdlerInst::MovImm32 { dst, imm } => {
-                Self::emit_rex(buf, false, false, false, dst.is_ext());
-                buf.push(0xB8 + dst.low3());
-                buf.extend_from_slice(&imm.to_le_bytes());
+                Self::emit_mov_imm(buf, false, dst, &imm.to_le_bytes())
             }
             AdlerInst::MovImm64 { dst, imm } => {
-                Self::emit_rex(buf, true, false, false, dst.is_ext());
-                buf.push(0xB8 + dst.low3());
-                buf.extend_from_slice(&imm.to_le_bytes());
+                Self::emit_mov_imm(buf, true, dst, &imm.to_le_bytes())
             }
             AdlerInst::MovImm64Sext32 { dst, imm } => {
-                Self::emit_rex(buf, true, false, false, dst.is_ext());
-                buf.push(0xC7);
-                buf.push(0xC0 | dst.low3());
-                buf.extend_from_slice(&imm.to_le_bytes());
+                Self::emit_gpr_imm(buf, true, 0xC7, 0xC0, dst, &imm.to_le_bytes())
             }
             AdlerInst::Mov32RR { dst, src } => {
-                Self::emit_rex(buf, false, src.is_ext(), false, dst.is_ext());
-                buf.push(0x89);
-                buf.push(0xC0 | (src.low3() << 3) | dst.low3());
+                Self::emit_gpr_modrm(buf, false, &[0x89], 0xC0, src, dst)
             }
             AdlerInst::Mov64RR { dst, src } => {
-                Self::emit_rex(buf, true, src.is_ext(), false, dst.is_ext());
-                buf.push(0x89);
-                buf.push(0xC0 | (src.low3() << 3) | dst.low3());
+                Self::emit_gpr_modrm(buf, true, &[0x89], 0xC0, src, dst)
             }
             AdlerInst::MovzxU8Mem { dst, base } => {
-                Self::emit_rex(buf, false, dst.is_ext(), false, base.is_ext());
-                buf.extend_from_slice(&[0x0F, 0xB6, (dst.low3() << 3) | base.low3()]);
+                Self::emit_gpr_modrm(buf, false, &[0x0F, 0xB6], 0x00, dst, base)
             }
             AdlerInst::And32Imm32 { dst, imm } => {
-                Self::emit_rex(buf, false, false, false, dst.is_ext());
-                buf.push(0x81);
-                buf.push(0xE0 | dst.low3());
-                buf.extend_from_slice(&imm.to_le_bytes());
+                Self::emit_gpr_imm(buf, false, 0x81, 0xE0, dst, &imm.to_le_bytes())
             }
             AdlerInst::Shr32Imm8 { dst, imm } => {
-                Self::emit_rex(buf, false, false, false, dst.is_ext());
-                buf.extend_from_slice(&[0xC1, 0xE8 | dst.low3(), imm]);
+                Self::emit_gpr_imm(buf, false, 0xC1, 0xE8, dst, &[imm])
             }
             AdlerInst::Shl32Imm8 { dst, imm } => {
-                Self::emit_rex(buf, false, false, false, dst.is_ext());
-                buf.extend_from_slice(&[0xC1, 0xE0 | dst.low3(), imm]);
+                Self::emit_gpr_imm(buf, false, 0xC1, 0xE0, dst, &[imm])
             }
             AdlerInst::Shr64Imm8 { dst, imm } => {
-                Self::emit_rex(buf, true, false, false, dst.is_ext());
-                buf.extend_from_slice(&[0xC1, 0xE8 | dst.low3(), imm]);
+                Self::emit_gpr_imm(buf, true, 0xC1, 0xE8, dst, &[imm])
             }
             AdlerInst::Shl64Imm8 { dst, imm } => {
-                Self::emit_rex(buf, true, false, false, dst.is_ext());
-                buf.extend_from_slice(&[0xC1, 0xE0 | dst.low3(), imm]);
+                Self::emit_gpr_imm(buf, true, 0xC1, 0xE0, dst, &[imm])
             }
             AdlerInst::Add32RR { dst, src } => {
-                Self::emit_rex(buf, false, src.is_ext(), false, dst.is_ext());
-                buf.extend_from_slice(&[0x01, 0xC0 | (src.low3() << 3) | dst.low3()]);
+                Self::emit_gpr_modrm(buf, false, &[0x01], 0xC0, src, dst)
             }
             AdlerInst::Add64RR { dst, src } => {
-                Self::emit_rex(buf, true, src.is_ext(), false, dst.is_ext());
-                buf.extend_from_slice(&[0x01, 0xC0 | (src.low3() << 3) | dst.low3()]);
+                Self::emit_gpr_modrm(buf, true, &[0x01], 0xC0, src, dst)
             }
             AdlerInst::Add64Imm8 { dst, imm } => {
-                Self::emit_rex(buf, true, false, false, dst.is_ext());
-                buf.extend_from_slice(&[0x83, 0xC0 | dst.low3(), imm as u8]);
+                Self::emit_gpr_imm(buf, true, 0x83, 0xC0, dst, &[imm as u8])
             }
             AdlerInst::Add64Imm32 { dst, imm } => {
-                Self::emit_rex(buf, true, false, false, dst.is_ext());
-                buf.push(0x81);
-                buf.push(0xC0 | dst.low3());
-                buf.extend_from_slice(&imm.to_le_bytes());
+                Self::emit_gpr_imm(buf, true, 0x81, 0xC0, dst, &imm.to_le_bytes())
             }
             AdlerInst::Sub64RR { dst, src } => {
-                Self::emit_rex(buf, true, src.is_ext(), false, dst.is_ext());
-                buf.extend_from_slice(&[0x29, 0xC0 | (src.low3() << 3) | dst.low3()]);
+                Self::emit_gpr_modrm(buf, true, &[0x29], 0xC0, src, dst)
             }
             AdlerInst::Sub64Imm8 { dst, imm } => {
-                Self::emit_rex(buf, true, false, false, dst.is_ext());
-                buf.extend_from_slice(&[0x83, 0xE8 | dst.low3(), imm as u8]);
+                Self::emit_gpr_imm(buf, true, 0x83, 0xE8, dst, &[imm as u8])
             }
             AdlerInst::Or32RR { dst, src } => {
-                Self::emit_rex(buf, false, src.is_ext(), false, dst.is_ext());
-                buf.extend_from_slice(&[0x09, 0xC0 | (src.low3() << 3) | dst.low3()]);
+                Self::emit_gpr_modrm(buf, false, &[0x09], 0xC0, src, dst)
             }
             AdlerInst::Imul32Imm8 { dst, src, imm } => {
-                Self::emit_rex(buf, false, dst.is_ext(), false, src.is_ext());
-                buf.extend_from_slice(&[0x6B, 0xC0 | (dst.low3() << 3) | src.low3(), imm as u8]);
+                Self::emit_gpr_modrm(buf, false, &[0x6B], 0xC0, dst, src);
+                buf.push(imm as u8);
             }
             AdlerInst::Imul64RR { dst, src } => {
-                Self::emit_rex(buf, true, dst.is_ext(), false, src.is_ext());
-                buf.extend_from_slice(&[0x0F, 0xAF, 0xC0 | (dst.low3() << 3) | src.low3()]);
+                Self::emit_gpr_modrm(buf, true, &[0x0F, 0xAF], 0xC0, dst, src)
             }
             AdlerInst::Lea32Disp32 { dst, base, disp } => {
-                Self::emit_rex(buf, false, dst.is_ext(), false, base.is_ext());
-                buf.push(0x8D);
-                buf.push(0x80 | (dst.low3() << 3) | base.low3());
+                Self::emit_gpr_modrm(buf, false, &[0x8D], 0x80, dst, base);
                 buf.extend_from_slice(&disp.to_le_bytes());
             }
             AdlerInst::Cmp32Imm32 { lhs, imm } => {
-                Self::emit_rex(buf, false, false, false, lhs.is_ext());
-                buf.push(0x81);
-                buf.push(0xF8 | lhs.low3());
-                buf.extend_from_slice(&imm.to_le_bytes());
+                Self::emit_gpr_imm(buf, false, 0x81, 0xF8, lhs, &imm.to_le_bytes())
             }
             AdlerInst::Cmp64RR { lhs, rhs } => {
-                Self::emit_rex(buf, true, rhs.is_ext(), false, lhs.is_ext());
-                buf.extend_from_slice(&[0x39, 0xC0 | (rhs.low3() << 3) | lhs.low3()]);
+                Self::emit_gpr_modrm(buf, true, &[0x39], 0xC0, rhs, lhs)
             }
             AdlerInst::Cmp64Imm8 { lhs, imm } => {
-                Self::emit_rex(buf, true, false, false, lhs.is_ext());
-                buf.extend_from_slice(&[0x83, 0xF8 | lhs.low3(), imm as u8]);
+                Self::emit_gpr_imm(buf, true, 0x83, 0xF8, lhs, &[imm as u8])
             }
             AdlerInst::Cmp64Imm32 { lhs, imm } => {
-                Self::emit_rex(buf, true, false, false, lhs.is_ext());
-                buf.push(0x81);
-                buf.push(0xF8 | lhs.low3());
-                buf.extend_from_slice(&imm.to_le_bytes());
+                Self::emit_gpr_imm(buf, true, 0x81, 0xF8, lhs, &imm.to_le_bytes())
             }
             AdlerInst::Test64RR { lhs, rhs } => {
-                Self::emit_rex(buf, true, rhs.is_ext(), false, lhs.is_ext());
-                buf.extend_from_slice(&[0x85, 0xC0 | (rhs.low3() << 3) | lhs.low3()]);
+                Self::emit_gpr_modrm(buf, true, &[0x85], 0xC0, rhs, lhs)
             }
             AdlerInst::Cmov32RR { cond, dst, src } => {
-                Self::emit_rex(buf, false, dst.is_ext(), false, src.is_ext());
-                buf.extend_from_slice(&[
-                    0x0F,
-                    0x40 | cond.cc(),
-                    0xC0 | (dst.low3() << 3) | src.low3(),
-                ]);
+                Self::emit_gpr_modrm(buf, false, &[0x0F, 0x40 | cond.cc()], 0xC0, dst, src)
             }
             AdlerInst::Cmov64RR { cond, dst, src } => {
-                Self::emit_rex(buf, true, dst.is_ext(), false, src.is_ext());
-                buf.extend_from_slice(&[
-                    0x0F,
-                    0x40 | cond.cc(),
-                    0xC0 | (dst.low3() << 3) | src.low3(),
-                ]);
+                Self::emit_gpr_modrm(buf, true, &[0x0F, 0x40 | cond.cc()], 0xC0, dst, src)
             }
             AdlerInst::JccRel32 { cond, target } => {
                 buf.push(0x0F);
@@ -513,62 +553,41 @@ impl AdlerAsm {
                     0xC0 | (dst.low3() << 3) | src.low3(),
                 ]);
             }
-            AdlerInst::VmovdGprFromXmm { dst, src } => {
-                if dst.is_ext() || src.is_ext() {
-                    return Err(CallError::new(
-                        "E_ADLER_ENCODE",
-                        "vmovd requires low registers (< 8)",
-                    ));
-                }
-                buf.extend_from_slice(&[
-                    0xC5,
-                    0xF9,
-                    0x7E,
-                    0xC0 | (src.low3() << 3) | dst.low3(),
-                ]);
-            }
-            AdlerInst::VpunpcklqdqXmm { dst, src1, src2 } => {
-                if dst.is_ext() || src1.is_ext() || src2.is_ext() {
-                    return Err(CallError::new(
-                        "E_ADLER_ENCODE",
-                        "vpunpcklqdq requires xmm0..xmm7",
-                    ));
-                }
-                let p = 0x80 | (((!src1.code()) & 0x0F) << 3) | 0x01;
-                buf.extend_from_slice(&[
-                    0xC5,
-                    p,
-                    0x6C,
-                    0xC0 | (dst.low3() << 3) | src2.low3(),
-                ]);
-            }
-            AdlerInst::VpsubbXmm { dst, src1, src2 } => {
-                if dst.is_ext() || src1.is_ext() || src2.is_ext() {
-                    return Err(CallError::new(
-                        "E_ADLER_ENCODE",
-                        "vpsubb requires xmm0..xmm7",
-                    ));
-                }
-                let p = 0x80 | (((!src1.code()) & 0x0F) << 3) | 0x01;
-                buf.extend_from_slice(&[
-                    0xC5,
-                    p,
-                    0xF8,
-                    0xC0 | (dst.low3() << 3) | src2.low3(),
-                ]);
-            }
+            AdlerInst::VmovdGprFromXmm { dst, src } => Self::emit_vex_low(
+                buf,
+                dst.is_ext() || src.is_ext(),
+                "vmovd requires low registers (< 8)",
+                &[0xC5, 0xF9, 0x7E, 0xC0 | (src.low3() << 3) | dst.low3()],
+            )?,
+            AdlerInst::VpunpcklqdqXmm { dst, src1, src2 } => Self::emit_vex2_rrr(
+                buf,
+                0x01,
+                0x6C,
+                dst,
+                src1,
+                src2,
+                "vpunpcklqdq requires xmm0..xmm7",
+            )?,
+            AdlerInst::VpsubbXmm { dst, src1, src2 } => Self::emit_vex2_rrr(
+                buf,
+                0x01,
+                0xF8,
+                dst,
+                src1,
+                src2,
+                "vpsubb requires xmm0..xmm7",
+            )?,
             AdlerInst::Vinserti64x2Zmm {
                 dst,
                 src1,
                 src2,
                 imm8,
             } => {
-                Self::emit_evex512(buf, 3, 1, true, dst.code(), src1.code(), src2.code());
-                buf.extend_from_slice(&[0x38, 0xC0 | (dst.low3() << 3) | src2.low3(), imm8]);
+                Self::emit_evex512_rrr(buf, 3, true, 0x38, dst, src1, src2);
+                buf.push(imm8);
             }
             AdlerInst::VpxordZmm { dst, src1, src2 } => {
-                Self::emit_evex512(buf, 1, 1, false, dst.code(), src1.code(), src2.code());
-                buf.extend_from_slice(&[0xEF, 0xC0 | (dst.low3() << 3) | src2.low3()]);
+                Self::emit_evex512_rrr(buf, 1, false, 0xEF, dst, src1, src2)
             }
             AdlerInst::Vmovdqu8ZmmLoad {
                 dst,
@@ -585,16 +604,13 @@ impl AdlerAsm {
                 }
             }
             AdlerInst::VpsadbwZmm { dst, src1, src2 } => {
-                Self::emit_evex512(buf, 1, 1, false, dst.code(), src1.code(), src2.code());
-                buf.extend_from_slice(&[0xF6, 0xC0 | (dst.low3() << 3) | src2.low3()]);
+                Self::emit_evex512_rrr(buf, 1, false, 0xF6, dst, src1, src2)
             }
             AdlerInst::VpdpbusdZmm { dst, src1, src2 } => {
-                Self::emit_evex512(buf, 2, 1, false, dst.code(), src1.code(), src2.code());
-                buf.extend_from_slice(&[0x50, 0xC0 | (dst.low3() << 3) | src2.low3()]);
+                Self::emit_evex512_rrr(buf, 2, false, 0x50, dst, src1, src2)
             }
             AdlerInst::VpadddZmm { dst, src1, src2 } => {
-                Self::emit_evex512(buf, 1, 1, false, dst.code(), src1.code(), src2.code());
-                buf.extend_from_slice(&[0xFE, 0xC0 | (dst.low3() << 3) | src2.low3()]);
+                Self::emit_evex512_rrr(buf, 1, false, 0xFE, dst, src1, src2)
             }
             AdlerInst::VpslldZmmImm8 { dst, src, imm8 } => {
                 // EVEX.512.66.0F.W0 72 /6 ib: vvvv = dst, rm = src
@@ -606,67 +622,49 @@ impl AdlerAsm {
                 Self::emit_evex512(buf, 3, 1, true, src.code(), 0, dst.code());
                 buf.extend_from_slice(&[0x3B, 0xC0 | (src.low3() << 3) | dst.low3(), imm8]);
             }
-            AdlerInst::VpadddYmm { dst, src1, src2 } => {
-                if dst.is_ext() || src1.is_ext() || src2.is_ext() {
-                    return Err(CallError::new(
-                        "E_ADLER_ENCODE",
-                        "vpaddd ymm requires ymm0..ymm7",
-                    ));
-                }
-                let p = 0x80 | (((!src1.code()) & 0x0F) << 3) | 0x05;
-                buf.extend_from_slice(&[
-                    0xC5,
-                    p,
-                    0xFE,
-                    0xC0 | (dst.low3() << 3) | src2.low3(),
-                ]);
-            }
-            AdlerInst::Vextracti128Xmm { dst, src, imm8 } => {
-                if dst.is_ext() || src.is_ext() {
-                    return Err(CallError::new(
-                        "E_ADLER_ENCODE",
-                        "vextracti128 requires ymm0..ymm7",
-                    ));
-                }
-                buf.extend_from_slice(&[
+            AdlerInst::VpadddYmm { dst, src1, src2 } => Self::emit_vex2_rrr(
+                buf,
+                0x05,
+                0xFE,
+                dst,
+                src1,
+                src2,
+                "vpaddd ymm requires ymm0..ymm7",
+            )?,
+            AdlerInst::Vextracti128Xmm { dst, src, imm8 } => Self::emit_vex_low(
+                buf,
+                dst.is_ext() || src.is_ext(),
+                "vextracti128 requires ymm0..ymm7",
+                &[
                     0xC4,
                     0xE3,
                     0x7D,
                     0x39,
                     0xC0 | (src.low3() << 3) | dst.low3(),
                     imm8,
-                ]);
-            }
-            AdlerInst::VpadddXmm { dst, src1, src2 } => {
-                if dst.is_ext() || src1.is_ext() || src2.is_ext() {
-                    return Err(CallError::new(
-                        "E_ADLER_ENCODE",
-                        "vpaddd xmm requires xmm0..xmm7",
-                    ));
-                }
-                let p = 0x80 | (((!src1.code()) & 0x0F) << 3) | 0x01;
-                buf.extend_from_slice(&[
-                    0xC5,
-                    p,
-                    0xFE,
-                    0xC0 | (dst.low3() << 3) | src2.low3(),
-                ]);
-            }
-            AdlerInst::VpshufdXmm { dst, src, imm8 } => {
-                if dst.is_ext() || src.is_ext() {
-                    return Err(CallError::new(
-                        "E_ADLER_ENCODE",
-                        "vpshufd requires xmm0..xmm7",
-                    ));
-                }
-                buf.extend_from_slice(&[
+                ],
+            )?,
+            AdlerInst::VpadddXmm { dst, src1, src2 } => Self::emit_vex2_rrr(
+                buf,
+                0x01,
+                0xFE,
+                dst,
+                src1,
+                src2,
+                "vpaddd xmm requires xmm0..xmm7",
+            )?,
+            AdlerInst::VpshufdXmm { dst, src, imm8 } => Self::emit_vex_low(
+                buf,
+                dst.is_ext() || src.is_ext(),
+                "vpshufd requires xmm0..xmm7",
+                &[
                     0xC5,
                     0xF9,
                     0x70,
                     0xC0 | (dst.low3() << 3) | src.low3(),
                     imm8,
-                ]);
-            }
+                ],
+            )?,
         }
         Ok(())
     }
@@ -712,8 +710,9 @@ impl AdlerAsm {
     }
 }
 
-/// Emit horizontal sum of all 16 `u32` lanes of `src` into 32-bit `dst_gpr` (clobbers `src`, `V5`).
-fn emit_hsum16_u32(asm: &mut AdlerAsm, src: VReg, dst_gpr: CallerGpr) {
+/// Emit horizontal sum of `u32` lanes of `src` into 32-bit `dst_gpr` (clobbers `src`, `V5`):
+/// all 16 lanes when `include_odd_lanes == true`, or the 8 even lanes (`vpsadbw` output) otherwise.
+fn emit_hsum_u32(asm: &mut AdlerAsm, src: VReg, dst_gpr: CallerGpr, include_odd_lanes: bool) {
     use AdlerInst as I;
     use VReg as V;
     asm.push(I::Vextracti64x4Ymm {
@@ -746,55 +745,29 @@ fn emit_hsum16_u32(asm: &mut AdlerAsm, src: VReg, dst_gpr: CallerGpr) {
         src1: src,
         src2: V::V5,
     });
-    asm.push(I::VpshufdXmm {
-        dst: V::V5,
-        src,
-        imm8: 0x55,
-    });
-    asm.push(I::VpadddXmm {
-        dst: src,
-        src1: src,
-        src2: V::V5,
-    });
+    if include_odd_lanes {
+        asm.push(I::VpshufdXmm {
+            dst: V::V5,
+            src,
+            imm8: 0x55,
+        });
+        asm.push(I::VpadddXmm {
+            dst: src,
+            src1: src,
+            src2: V::V5,
+        });
+    }
     asm.push(I::VmovdGprFromXmm { dst: dst_gpr, src });
 }
 
-/// Emit horizontal sum of the 8 even `u32` lanes of `src` (output of `vpsadbw` accumulation)
-/// into 32-bit `dst_gpr` (clobbers `src`, `V5`).
-fn emit_hsum8_even_u32(asm: &mut AdlerAsm, src: VReg, dst_gpr: CallerGpr) {
-    use AdlerInst as I;
-    use VReg as V;
-    asm.push(I::Vextracti64x4Ymm {
-        dst: V::V5,
-        src,
-        imm8: 1,
-    });
-    asm.push(I::VpadddYmm {
-        dst: src,
-        src1: src,
-        src2: V::V5,
-    });
-    asm.push(I::Vextracti128Xmm {
-        dst: V::V5,
-        src,
-        imm8: 1,
-    });
-    asm.push(I::VpadddXmm {
-        dst: src,
-        src1: src,
-        src2: V::V5,
-    });
-    asm.push(I::VpshufdXmm {
-        dst: V::V5,
-        src,
-        imm8: 0xEE,
-    });
-    asm.push(I::VpadddXmm {
-        dst: src,
-        src1: src,
-        src2: V::V5,
-    });
-    asm.push(I::VmovdGprFromXmm { dst: dst_gpr, src });
+fn emit_zero_zmm_regs(asm: &mut AdlerAsm, regs: &[VReg]) {
+    for &acc in regs {
+        asm.push(AdlerInst::VpxordZmm {
+            dst: acc,
+            src1: acc,
+            src2: acc,
+        });
+    }
 }
 
 /// Emit division-free base-`2^16` modulo-65521 reduction on `reg`:
@@ -1047,13 +1020,7 @@ pub fn emit_adler32_avx512_text() -> Result<Vec<u8>, CallError> {
     });
 
     // Zero the 7 vector accumulators: vs1(zmm2), vs1_acc(zmm3), vs2_0..3(zmm4..7), vs_0(zmm8).
-    for acc in [V::V2, V::V3, V::V4, V::V5, V::V6, V::V7, V::V8] {
-        asm.push(I::VpxordZmm {
-            dst: acc,
-            src1: acc,
-            src2: acc,
-        });
-    }
+    emit_zero_zmm_regs(&mut asm, &[V::V2, V::V3, V::V4, V::V5, V::V6, V::V7, V::V8]);
 
     // Align the 256-byte hot loop to 32 bytes for Zen 5 op-cache throughput.
     asm.align32();
@@ -1213,8 +1180,8 @@ pub fn emit_adler32_avx512_text() -> Result<Vec<u8>, CallError> {
         src2: V::V3,
     });
 
-    emit_hsum16_u32(&mut asm, V::V4, R::Rdx);
-    emit_hsum8_even_u32(&mut asm, V::V2, R::Rax);
+    emit_hsum_u32(&mut asm, V::V4, R::Rdx, true);
+    emit_hsum_u32(&mut asm, V::V2, R::Rax, false);
 
     // Update scalar s2 (r9), s1 (r8), rem (rcx), and fold mod 65521.
     asm.push(I::Shl64Imm8 {
@@ -1277,13 +1244,7 @@ pub fn emit_adler32_avx512_text() -> Result<Vec<u8>, CallError> {
         dst: R::R10,
         src: R::Rax,
     });
-    for acc in [V::V2, V::V3, V::V4] {
-        asm.push(I::VpxordZmm {
-            dst: acc,
-            src1: acc,
-            src2: acc,
-        });
-    }
+    emit_zero_zmm_regs(&mut asm, &[V::V2, V::V3, V::V4]);
 
     asm.bind(l_loop64);
     asm.push(I::Vmovdqu8ZmmLoad {
@@ -1335,8 +1296,8 @@ pub fn emit_adler32_avx512_text() -> Result<Vec<u8>, CallError> {
         src2: V::V3,
     });
 
-    emit_hsum16_u32(&mut asm, V::V4, R::Rdx);
-    emit_hsum8_even_u32(&mut asm, V::V2, R::Rax);
+    emit_hsum_u32(&mut asm, V::V4, R::Rdx, true);
+    emit_hsum_u32(&mut asm, V::V2, R::Rax, false);
 
     asm.push(I::Shl64Imm8 {
         dst: R::R10,
@@ -1445,4 +1406,3 @@ pub fn adler32_avx512_text_blake3() -> Result<String, CallError> {
     let text = emit_adler32_avx512_text()?;
     Ok(hash_pcc_text_bytes(&text))
 }
-

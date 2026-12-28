@@ -39,7 +39,7 @@ fn emit_scalar_body(
     let mut names: Vec<String> = Vec::with_capacity(graph.nodes.len());
     for (id, op) in graph.nodes.iter().enumerate() {
         let v = format!("%{out_var_prefix}{id}");
-        match (graph.profile, op) {
+        let (mnemonic, a, b) = match (graph.profile, op) {
             (_, &NodeOp::Input { slot }) => {
                 names.push(format!("%{input_prefix}{slot}"));
                 continue;
@@ -48,38 +48,27 @@ fn emit_scalar_body(
                 names.push(value.to_string());
                 continue;
             }
-            (GraphProfile::NgraphI64, &NodeOp::I64Add { a, b }) => {
-                body.push_str(&format!("  {v} = add i64 {}, {}\n", names[a], names[b]));
-            }
-            (GraphProfile::NgraphI64, &NodeOp::I64Sub { a, b }) => {
-                body.push_str(&format!("  {v} = sub i64 {}, {}\n", names[a], names[b]));
-            }
-            (GraphProfile::NgraphI64, &NodeOp::I64Mul { a, b }) => {
-                body.push_str(&format!("  {v} = mul i64 {}, {}\n", names[a], names[b]));
-            }
             (GraphProfile::NgraphF32, &NodeOp::ConstF32 { value }) => {
                 // LLVM IR specifies `float` hex literals via exact `double` IEEE-754 bit encoding.
                 let hex_bits = f64::from(value).to_bits();
                 names.push(format!("0x{hex_bits:016x}"));
                 continue;
             }
-            (GraphProfile::NgraphF32, &NodeOp::F32Add { a, b }) => {
-                // Strict IEEE-754 binary32 (no `fast` / `contract` flags) to respect NGRAPH-ERR-01.
-                body.push_str(&format!("  {v} = fadd float {}, {}\n", names[a], names[b]));
-            }
-            (GraphProfile::NgraphF32, &NodeOp::F32Sub { a, b }) => {
-                body.push_str(&format!("  {v} = fsub float {}, {}\n", names[a], names[b]));
-            }
-            (GraphProfile::NgraphF32, &NodeOp::F32Mul { a, b }) => {
-                body.push_str(&format!("  {v} = fmul float {}, {}\n", names[a], names[b]));
-            }
+            (GraphProfile::NgraphI64, &NodeOp::I64Add { a, b }) => ("add i64", a, b),
+            (GraphProfile::NgraphI64, &NodeOp::I64Sub { a, b }) => ("sub i64", a, b),
+            (GraphProfile::NgraphI64, &NodeOp::I64Mul { a, b }) => ("mul i64", a, b),
+            // Strict IEEE-754 binary32 (no `fast` / `contract` flags) to respect NGRAPH-ERR-01.
+            (GraphProfile::NgraphF32, &NodeOp::F32Add { a, b }) => ("fadd float", a, b),
+            (GraphProfile::NgraphF32, &NodeOp::F32Sub { a, b }) => ("fsub float", a, b),
+            (GraphProfile::NgraphF32, &NodeOp::F32Mul { a, b }) => ("fmul float", a, b),
             _ => {
                 return Err(format!(
                     "unsupported op at %{id} for {:?} LLVM lowering",
                     graph.profile
                 ));
             }
-        }
+        };
+        body.push_str(&format!("  {v} = {mnemonic} {}, {}\n", names[a], names[b]));
         names.push(v);
     }
     Ok((body, names[graph.outputs[0]].clone()))
@@ -190,116 +179,122 @@ entry:\n\
     ))
 }
 
-/// Emits canonical NVPTX64 GPU kernel LLVM IR (`ptx_kernel`) using explicit 64-bit global
-/// thread indexing (`zext i32 -> i64`, eliminating Wave S2 `u32`/`i32` overflow).
-/// Supports both `ngraph-i64/0` and `ngraph-f32/0`.
-pub fn emit_nvptx_kernel_ir(graph: &NGraph) -> Result<(String, String), String> {
-    let (ty, align) = llvm_elem_ty(graph.profile);
-    let entry_name = format!("noble_ptx_{}", graph.name);
-    let (body, ret_val) = emit_scalar_body(graph, "ld_", "v")?;
-    let mut params: Vec<String> = (0..graph.num_inputs)
-        .map(|i| format!("ptr %in_{i}"))
-        .collect();
-    params.push("ptr %out_0".to_string());
-    params.push("i64 %n".to_string());
+struct GpuKernelTarget {
+    entry_prefix: &'static str,
+    banner_label: &'static str,
+    datalayout: &'static str,
+    triple: &'static str,
+    decls: &'static str,
+    kernel_cc: &'static str,
+    ptr_ty: &'static str,
+    index_ir: &'static str,
+}
 
-    let mut loads = String::new();
-    for i in 0..graph.num_inputs {
-        loads.push_str(&format!(
-            "  %p_in_{i} = getelementptr inbounds {ty}, ptr %in_{i}, i64 %idx\n"
-        ));
-        loads.push_str(&format!(
-            "  %ld_{i} = load {ty}, ptr %p_in_{i}, align {align}\n"
-        ));
-    }
-
-    let ir = format!(
-        "; Noble {:?} -> NVPTX64 GPU kernel (source_blake3={})\n\
-target datalayout = \"e-i64:64-i128:128-v16:16-v32:32-n16:32:64\"\n\
-target triple = \"nvptx64-nvidia-cuda\"\n\n\
-declare i32 @llvm.nvvm.read.ptx.sreg.ctaid.x()\n\
+const NVPTX_KERNEL_TARGET: GpuKernelTarget = GpuKernelTarget {
+    entry_prefix: "noble_ptx_",
+    banner_label: "NVPTX64 GPU kernel",
+    datalayout: "e-i64:64-i128:128-v16:16-v32:32-n16:32:64",
+    triple: "nvptx64-nvidia-cuda",
+    decls: "declare i32 @llvm.nvvm.read.ptx.sreg.ctaid.x()\n\
 declare i32 @llvm.nvvm.read.ptx.sreg.ntid.x()\n\
-declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()\n\n\
-define ptx_kernel void @{entry_name}({}) {{\n\
-entry:\n\
-  %bx = call i32 @llvm.nvvm.read.ptx.sreg.ctaid.x()\n\
+declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()",
+    kernel_cc: "ptx_kernel",
+    ptr_ty: "ptr",
+    index_ir: "  %bx = call i32 @llvm.nvvm.read.ptx.sreg.ctaid.x()\n\
   %bd = call i32 @llvm.nvvm.read.ptx.sreg.ntid.x()\n\
   %tx = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()\n\
   %bx64 = zext i32 %bx to i64\n\
   %bd64 = zext i32 %bd to i64\n\
   %tx64 = zext i32 %tx to i64\n\
   %mulb = mul i64 %bx64, %bd64\n\
-  %idx = add i64 %mulb, %tx64\n\
+  %idx = add i64 %mulb, %tx64",
+};
+
+const AMDGPU_KERNEL_TARGET: GpuKernelTarget = GpuKernelTarget {
+    entry_prefix: "noble_amdgpu_",
+    banner_label: "AMDGPU CDNA2 kernel",
+    datalayout: "e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-p5:32:32-p6:32:32-\
+p7:160:256:256:32-p8:128:128:128:48-p9:192:256:256:32-i64:64-v16:16-v24:32-v32:32-\
+v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-v2048:2048-n32:64-S32-A5-G1-ni:7:8:9",
+    triple: "amdgcn-amd-amdhsa",
+    decls: "declare i32 @llvm.amdgcn.workgroup.id.x()\n\
+declare i32 @llvm.amdgcn.workitem.id.x()",
+    kernel_cc: "amdgpu_kernel",
+    ptr_ty: "ptr addrspace(1)",
+    index_ir: "  %wg = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+  %wi = call i32 @llvm.amdgcn.workitem.id.x()\n\
+  %wg64 = zext i32 %wg to i64\n\
+  %wi64 = zext i32 %wi to i64\n\
+  %mulb = mul i64 %wg64, 128\n\
+  %idx = add i64 %mulb, %wi64",
+};
+
+fn emit_gpu_kernel_ir(
+    graph: &NGraph,
+    target: &GpuKernelTarget,
+) -> Result<(String, String), String> {
+    let (ty, align) = llvm_elem_ty(graph.profile);
+    let entry_name = format!("{}{}", target.entry_prefix, graph.name);
+    let (body, ret_val) = emit_scalar_body(graph, "ld_", "v")?;
+    let ptr_ty = target.ptr_ty;
+    let mut params: Vec<String> = (0..graph.num_inputs)
+        .map(|i| format!("{ptr_ty} %in_{i}"))
+        .collect();
+    params.push(format!("{ptr_ty} %out_0"));
+    params.push("i64 %n".to_string());
+
+    let loads: String = (0..graph.num_inputs)
+        .map(|i| {
+            format!(
+                "  %p_in_{i} = getelementptr inbounds {ty}, {ptr_ty} %in_{i}, i64 %idx\n\
+  %ld_{i} = load {ty}, {ptr_ty} %p_in_{i}, align {align}\n"
+            )
+        })
+        .collect();
+
+    let ir = format!(
+        "; Noble {:?} -> {} (source_blake3={})\n\
+target datalayout = \"{}\"\n\
+target triple = \"{}\"\n\n\
+{}\n\n\
+define {} void @{entry_name}({}) {{\n\
+entry:\n\
+{}\n\
   %in_bounds = icmp ult i64 %idx, %n\n\
   br i1 %in_bounds, label %body, label %exit\n\
 body:\n\
 {loads}\
 {body}\
-  %p_out = getelementptr inbounds {ty}, ptr %out_0, i64 %idx\n\
-  store {ty} {ret_val}, ptr %p_out, align {align}\n\
+  %p_out = getelementptr inbounds {ty}, {ptr_ty} %out_0, i64 %idx\n\
+  store {ty} {ret_val}, {ptr_ty} %p_out, align {align}\n\
   br label %exit\n\
 exit:\n\
   ret void\n\
 }}\n",
         graph.profile,
+        target.banner_label,
         graph.source_blake3,
-        params.join(", ")
+        target.datalayout,
+        target.triple,
+        target.decls,
+        target.kernel_cc,
+        params.join(", "),
+        target.index_ir,
     );
     Ok((entry_name, ir))
+}
+
+/// Emits canonical NVPTX64 GPU kernel LLVM IR (`ptx_kernel`) using explicit 64-bit global
+/// thread indexing (`zext i32 -> i64`, eliminating Wave S2 `u32`/`i32` overflow).
+/// Supports both `ngraph-i64/0` and `ngraph-f32/0`.
+pub fn emit_nvptx_kernel_ir(graph: &NGraph) -> Result<(String, String), String> {
+    emit_gpu_kernel_ir(graph, &NVPTX_KERNEL_TARGET)
 }
 
 /// Emits canonical AMDGPU CDNA/RDNA kernel LLVM IR (`amdgpu_kernel`) compiled via
 /// `llc -march=amdgcn -mcpu=gfx90a`. Supports both `ngraph-i64/0` and `ngraph-f32/0`.
 pub fn emit_amdgpu_kernel_ir(graph: &NGraph) -> Result<(String, String), String> {
-    let (ty, align) = llvm_elem_ty(graph.profile);
-    let entry_name = format!("noble_amdgpu_{}", graph.name);
-    let (body, ret_val) = emit_scalar_body(graph, "ld_", "v")?;
-    let mut params: Vec<String> = (0..graph.num_inputs)
-        .map(|i| format!("ptr addrspace(1) %in_{i}"))
-        .collect();
-    params.push("ptr addrspace(1) %out_0".to_string());
-    params.push("i64 %n".to_string());
-
-    let mut loads = String::new();
-    for i in 0..graph.num_inputs {
-        loads.push_str(&format!(
-            "  %p_in_{i} = getelementptr inbounds {ty}, ptr addrspace(1) %in_{i}, i64 %idx\n"
-        ));
-        loads.push_str(&format!(
-            "  %ld_{i} = load {ty}, ptr addrspace(1) %p_in_{i}, align {align}\n"
-        ));
-    }
-
-    let ir = format!(
-        "; Noble {:?} -> AMDGPU CDNA2 kernel (source_blake3={})\n\
-target datalayout = \"e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-p5:32:32-p6:32:32-p7:160:256:256:32-p8:128:128:128:48-p9:192:256:256:32-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-v2048:2048-n32:64-S32-A5-G1-ni:7:8:9\"\n\
-target triple = \"amdgcn-amd-amdhsa\"\n\n\
-declare i32 @llvm.amdgcn.workgroup.id.x()\n\
-declare i32 @llvm.amdgcn.workitem.id.x()\n\n\
-define amdgpu_kernel void @{entry_name}({}) {{\n\
-entry:\n\
-  %wg = call i32 @llvm.amdgcn.workgroup.id.x()\n\
-  %wi = call i32 @llvm.amdgcn.workitem.id.x()\n\
-  %wg64 = zext i32 %wg to i64\n\
-  %wi64 = zext i32 %wi to i64\n\
-  %mulb = mul i64 %wg64, 128\n\
-  %idx = add i64 %mulb, %wi64\n\
-  %in_bounds = icmp ult i64 %idx, %n\n\
-  br i1 %in_bounds, label %body, label %exit\n\
-body:\n\
-{loads}\
-{body}\
-  %p_out = getelementptr inbounds {ty}, ptr addrspace(1) %out_0, i64 %idx\n\
-  store {ty} {ret_val}, ptr addrspace(1) %p_out, align {align}\n\
-  br label %exit\n\
-exit:\n\
-  ret void\n\
-}}\n",
-        graph.profile,
-        graph.source_blake3,
-        params.join(", ")
-    );
-    Ok((entry_name, ir))
+    emit_gpu_kernel_ir(graph, &AMDGPU_KERNEL_TARGET)
 }
 
 /// Emits a zero-dependency C11 CUDA Driver API runner (`dlopen("libcuda.so")`) executing a
@@ -519,21 +514,19 @@ int main(void) {{\n\
 pub fn emit_all_llvm_gpu(graph: &NGraph) -> Result<LlvmGpuArtifacts, String> {
     let scalar_fn = format!("{}_scalar", graph.name);
     let llvm_scalar_ir = emit_llvm_scalar_ir(graph, &scalar_fn)?;
-    let llvm_batch4_ir = if graph.profile == GraphProfile::NgraphI64 {
-        Some(emit_llvm_batch4_ir(
-            graph,
-            &format!("{}_batch4", graph.name),
-        )?)
+    let (llvm_batch4_ir, llvm_simd2_slp_ir) = if graph.profile == GraphProfile::NgraphI64 {
+        (
+            Some(emit_llvm_batch4_ir(
+                graph,
+                &format!("{}_batch4", graph.name),
+            )?),
+            Some(emit_llvm_simd2_slp_ir(
+                graph,
+                &format!("{}_simd2", graph.name),
+            )?),
+        )
     } else {
-        None
-    };
-    let llvm_simd2_slp_ir = if graph.profile == GraphProfile::NgraphI64 {
-        Some(emit_llvm_simd2_slp_ir(
-            graph,
-            &format!("{}_simd2", graph.name),
-        )?)
-    } else {
-        None
+        (None, None)
     };
     let (ptx_entry_name, nvptx_kernel_ir) = emit_nvptx_kernel_ir(graph)?;
     let (amdgpu_entry_name, amdgpu_kernel_ir) = emit_amdgpu_kernel_ir(graph)?;
