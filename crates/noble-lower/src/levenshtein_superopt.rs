@@ -27,6 +27,7 @@
 //!    `bt`/`adc`/`sbb` score probe on `(ph_{W-1}, mh_{W-1})`.
 
 use crate::nssa_call_emit::package_linked_pic_elf64_so;
+use crate::x86_typed::Gpr as Reg;
 use noble_ssa::nssa_call_ir::CallError;
 
 /// Exact ABI symbol exported by packaged shared objects.
@@ -40,54 +41,6 @@ pub const LEVENSHTEIN_SUPEROPT_ISA_REQUIRED: &str = "x86_64+bmi1+avx2";
 
 /// Static stack bound beyond the 8-byte return address (6 pushes = 48 B + 72 B frame = 120 B).
 pub const LEVENSHTEIN_SUPEROPT_STATIC_STACK_BYTES: usize = 120;
-
-/// 64-bit architectural general-purpose registers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-enum Reg {
-    Rax = 0,
-    Rcx = 1,
-    Rdx = 2,
-    Rbx = 3,
-    Rsp = 4,
-    Rbp = 5,
-    Rsi = 6,
-    Rdi = 7,
-    R8 = 8,
-    R9 = 9,
-    R10 = 10,
-    R11 = 11,
-    R12 = 12,
-    R13 = 13,
-    R14 = 14,
-    R15 = 15,
-}
-
-impl Reg {
-    #[inline]
-    const fn enc(self) -> u8 {
-        self as u8
-    }
-
-    #[inline]
-    const fn low3(self) -> u8 {
-        self.enc() & 7
-    }
-
-    #[inline]
-    const fn is_ext(self) -> bool {
-        self.enc() >= 8
-    }
-
-    #[inline]
-    const fn hi_bit(self) -> u8 {
-        if self.is_ext() {
-            1
-        } else {
-            0
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -207,18 +160,68 @@ impl Asm {
         }
     }
 
-    fn push(&mut self, r: Reg) {
+    fn emit_rex_b_op(&mut self, base_op: u8, r: Reg) {
         if r.is_ext() {
             self.b(0x41);
         }
-        self.b(0x50 + r.low3());
+        self.b(base_op + r.low3());
+    }
+
+    fn rex_w_rr(&mut self, opcodes: &[u8], reg: Reg, rm: Reg) {
+        self.rex(true, reg.is_ext(), false, rm.is_ext());
+        self.code.extend_from_slice(opcodes);
+        self.modrm(3, reg.low3(), rm.low3());
+    }
+
+    fn rex_w_ext_r(&mut self, opcodes: &[u8], ext: u8, dst: Reg) {
+        self.rex(true, false, false, dst.is_ext());
+        self.code.extend_from_slice(opcodes);
+        self.modrm(3, ext, dst.low3());
+    }
+
+    fn maybe_rex(&mut self, w: bool, r: bool, x: bool, b: bool) {
+        if w || r || x || b {
+            self.rex(w, r, x, b);
+        }
+    }
+
+    fn rex_mem_disp(&mut self, w: bool, opcodes: &[u8], reg: Reg, base: Reg, disp: i32) {
+        self.maybe_rex(w, reg.is_ext(), false, base.is_ext());
+        self.code.extend_from_slice(opcodes);
+        self.emit_mem_disp(reg.low3(), base, disp);
+    }
+
+    fn rex_mem_sib(
+        &mut self,
+        w: bool,
+        opcodes: &[u8],
+        reg: Reg,
+        base: Reg,
+        idx: Reg,
+        scale_bits: u8,
+        disp: i32,
+    ) {
+        self.maybe_rex(w, reg.is_ext(), idx.is_ext(), base.is_ext());
+        self.code.extend_from_slice(opcodes);
+        self.emit_mem_sib(reg.low3(), base, idx, scale_bits, disp);
+    }
+
+    fn rex_w_ext_ri8(&mut self, opcodes: &[u8], ext: u8, dst: Reg, imm8: u8) {
+        self.rex_w_ext_r(opcodes, ext, dst);
+        self.b(imm8);
+    }
+
+    fn rex_w_ext_ri32(&mut self, opcode: u8, ext: u8, dst: Reg, imm32: i32) {
+        self.rex_w_ext_r(&[opcode], ext, dst);
+        self.u32_le(imm32 as u32);
+    }
+
+    fn push(&mut self, r: Reg) {
+        self.emit_rex_b_op(0x50, r);
     }
 
     fn pop(&mut self, r: Reg) {
-        if r.is_ext() {
-            self.b(0x41);
-        }
-        self.b(0x58 + r.low3());
+        self.emit_rex_b_op(0x58, r);
     }
 
     fn ret(&mut self) {
@@ -226,24 +229,16 @@ impl Asm {
     }
 
     fn mov_rr(&mut self, dst: Reg, src: Reg) {
-        self.rex(true, src.is_ext(), false, dst.is_ext());
-        self.b(0x89);
-        self.modrm(3, src.low3(), dst.low3());
+        self.rex_w_rr(&[0x89], src, dst);
     }
 
     fn mov_r32_imm32(&mut self, dst: Reg, imm: u32) {
-        if dst.is_ext() {
-            self.b(0x41);
-        }
-        self.b(0xB8 + dst.low3());
+        self.emit_rex_b_op(0xB8, dst);
         self.u32_le(imm);
     }
 
     fn mov_r64_imm32s(&mut self, dst: Reg, imm: i32) {
-        self.rex(true, false, false, dst.is_ext());
-        self.b(0xC7);
-        self.modrm(3, 0, dst.low3());
-        self.u32_le(imm as u32);
+        self.rex_w_ext_ri32(0xC7, 0, dst, imm);
     }
 
     fn xor_zero(&mut self, r: Reg) {
@@ -255,63 +250,23 @@ impl Asm {
     }
 
     fn mov_load64(&mut self, dst: Reg, base: Reg, disp: i32) {
-        self.rex(true, dst.is_ext(), false, base.is_ext());
-        self.b(0x8B);
-        self.emit_mem_disp(dst.low3(), base, disp);
+        self.rex_mem_disp(true, &[0x8B], dst, base, disp);
     }
 
     fn mov_store64(&mut self, base: Reg, disp: i32, src: Reg) {
-        self.rex(true, src.is_ext(), false, base.is_ext());
-        self.b(0x89);
-        self.emit_mem_disp(src.low3(), base, disp);
-    }
-
-    fn mov_load64_sib(&mut self, dst: Reg, base: Reg, idx: Reg, scale_bits: u8, disp: i32) {
-        self.rex(true, dst.is_ext(), idx.is_ext(), base.is_ext());
-        self.b(0x8B);
-        self.emit_mem_sib(dst.low3(), base, idx, scale_bits, disp);
-    }
-
-    fn mov_store64_sib(&mut self, base: Reg, idx: Reg, scale_bits: u8, disp: i32, src: Reg) {
-        self.rex(true, src.is_ext(), idx.is_ext(), base.is_ext());
-        self.b(0x89);
-        self.emit_mem_sib(src.low3(), base, idx, scale_bits, disp);
-    }
-
-    fn movzx_u8_disp(&mut self, dst: Reg, base: Reg, disp: i32) {
-        if dst.is_ext() || base.is_ext() {
-            self.rex(false, dst.is_ext(), false, base.is_ext());
-        }
-        self.b(0x0F);
-        self.b(0xB6);
-        self.emit_mem_disp(dst.low3(), base, disp);
+        self.rex_mem_disp(true, &[0x89], src, base, disp);
     }
 
     fn movzx_u8_sib(&mut self, dst: Reg, base: Reg, idx: Reg) {
-        if dst.is_ext() || idx.is_ext() || base.is_ext() {
-            self.rex(false, dst.is_ext(), idx.is_ext(), base.is_ext());
-        }
-        self.b(0x0F);
-        self.b(0xB6);
-        self.emit_mem_sib(dst.low3(), base, idx, 0, 0);
-    }
-
-    fn lea_disp(&mut self, dst: Reg, base: Reg, disp: i32) {
-        self.rex(true, dst.is_ext(), false, base.is_ext());
-        self.b(0x8D);
-        self.emit_mem_disp(dst.low3(), base, disp);
+        self.rex_mem_sib(false, &[0x0F, 0xB6], dst, base, idx, 0, 0);
     }
 
     fn lea_sib(&mut self, dst: Reg, base: Reg, idx: Reg, scale_bits: u8, disp: i32) {
-        self.rex(true, dst.is_ext(), idx.is_ext(), base.is_ext());
-        self.b(0x8D);
-        self.emit_mem_sib(dst.low3(), base, idx, scale_bits, disp);
+        self.rex_mem_sib(true, &[0x8D], dst, base, idx, scale_bits, disp);
     }
 
     fn alu_rr(&mut self, opcode: u8, dst: Reg, src: Reg) {
-        self.rex(true, src.is_ext(), false, dst.is_ext());
-        self.b(opcode);
-        self.modrm(3, src.low3(), dst.low3());
+        self.rex_w_rr(&[opcode], src, dst);
     }
 
     fn add_rr(&mut self, dst: Reg, src: Reg) {
@@ -339,23 +294,8 @@ impl Asm {
         self.alu_rr(0x85, lhs, rhs);
     }
 
-    fn or_r_mem(&mut self, dst: Reg, base: Reg, disp: i32) {
-        self.rex(true, dst.is_ext(), false, base.is_ext());
-        self.b(0x0B);
-        self.emit_mem_disp(dst.low3(), base, disp);
-    }
-
-    fn or_mem_sib_r(&mut self, base: Reg, idx: Reg, scale_bits: u8, disp: i32, src: Reg) {
-        self.rex(true, src.is_ext(), idx.is_ext(), base.is_ext());
-        self.b(0x09);
-        self.emit_mem_sib(src.low3(), base, idx, scale_bits, disp);
-    }
-
     fn alu_ri8(&mut self, ext: u8, dst: Reg, imm8: i8) {
-        self.rex(true, false, false, dst.is_ext());
-        self.b(0x83);
-        self.modrm(3, ext, dst.low3());
-        self.b(imm8 as u8);
+        self.rex_w_ext_ri8(&[0x83], ext, dst, imm8 as u8);
     }
 
     fn add_ri8(&mut self, dst: Reg, imm8: i8) {
@@ -377,72 +317,27 @@ impl Asm {
         self.alu_ri8(7, dst, imm8);
     }
 
-    fn add_ri32(&mut self, dst: Reg, imm32: i32) {
-        self.rex(true, false, false, dst.is_ext());
-        self.b(0x81);
-        self.modrm(3, 0, dst.low3());
-        self.u32_le(imm32 as u32);
-    }
-
     fn not_r(&mut self, dst: Reg) {
-        self.rex(true, false, false, dst.is_ext());
-        self.b(0xF7);
-        self.modrm(3, 2, dst.low3());
+        self.rex_w_ext_r(&[0xF7], 2, dst);
     }
 
     fn inc_r(&mut self, dst: Reg) {
-        self.rex(true, false, false, dst.is_ext());
-        self.b(0xFF);
-        self.modrm(3, 0, dst.low3());
+        self.rex_w_ext_r(&[0xFF], 0, dst);
     }
 
     fn dec_r(&mut self, dst: Reg) {
-        self.rex(true, false, false, dst.is_ext());
-        self.b(0xFF);
-        self.modrm(3, 1, dst.low3());
-    }
-
-    fn shl_ri8(&mut self, dst: Reg, imm8: u8) {
-        self.rex(true, false, false, dst.is_ext());
-        self.b(0xC1);
-        self.modrm(3, 4, dst.low3());
-        self.b(imm8);
+        self.rex_w_ext_r(&[0xFF], 1, dst);
     }
 
     fn shr_ri8(&mut self, dst: Reg, imm8: u8) {
-        self.rex(true, false, false, dst.is_ext());
-        self.b(0xC1);
-        self.modrm(3, 5, dst.low3());
-        self.b(imm8);
-    }
-
-    fn imul_rr(&mut self, dst: Reg, src: Reg) {
-        self.rex(true, dst.is_ext(), false, src.is_ext());
-        self.b(0x0F);
-        self.b(0xAF);
-        self.modrm(3, dst.low3(), src.low3());
-    }
-
-    fn bt_rr(&mut self, val: Reg, bit_idx: Reg) {
-        self.rex(true, bit_idx.is_ext(), false, val.is_ext());
-        self.b(0x0F);
-        self.b(0xA3);
-        self.modrm(3, bit_idx.low3(), val.low3());
-    }
-
-    fn bt_ri8(&mut self, val: Reg, imm8: u8) {
-        self.rex(true, false, false, val.is_ext());
-        self.b(0x0F);
-        self.b(0xBA);
-        self.modrm(3, 4, val.low3());
-        self.b(imm8);
+        self.rex_w_ext_ri8(&[0xC1], 5, dst, imm8);
     }
 
     /// BMI1 `andn dst, src1, src2`: computes `dst = (~src1) & src2` (64-bit).
     fn andn_rrr(&mut self, dst: Reg, src1: Reg, src2: Reg) {
-        let r_inv = 1u8 ^ dst.hi_bit();
+        let r_inv = 1u8 ^ u8::from(dst.is_ext());
         let x_inv = 1u8;
-        let b_inv = 1u8 ^ src2.hi_bit();
+        let b_inv = 1u8 ^ u8::from(src2.is_ext());
         let b1 = (r_inv << 7) | (x_inv << 6) | (b_inv << 5) | 0x02;
         let vvvv_inv = (!src1.enc()) & 0x0F;
         let b2 = 0x80 | (vvvv_inv << 3);
@@ -470,8 +365,7 @@ impl Asm {
         self.code.extend_from_slice(&[0xC5, 0xF8, 0x77]);
     }
 
-    fn jmp(&mut self, target: Label) {
-        self.b(0xE9);
+    fn emit_rel32_fixup(&mut self, target: Label) {
         let imm_off = self.code.len();
         self.u32_le(0);
         let next_pc = self.code.len();
@@ -482,17 +376,15 @@ impl Asm {
         });
     }
 
+    fn jmp(&mut self, target: Label) {
+        self.b(0xE9);
+        self.emit_rel32_fixup(target);
+    }
+
     fn jcc(&mut self, cc: Cond, target: Label) {
         self.b(0x0F);
         self.b(cc as u8);
-        let imm_off = self.code.len();
-        self.u32_le(0);
-        let next_pc = self.code.len();
-        self.fixups.push(Fixup {
-            imm_off,
-            next_pc,
-            target,
-        });
+        self.emit_rel32_fixup(target);
     }
 
     fn finish(mut self) -> Result<Vec<u8>, CallError> {
@@ -534,8 +426,8 @@ fn emit_gen_word_from_v(
         a.andn_rrr(v_reg, pv_reg, v_reg); // mh = pv & xh
         a.or_rr(pv_reg, v_reg); // pv | xh
         a.not_r(pv_reg); // ~(pv | xh)
-        a.or_r_mem(pv_reg, Reg::R9, st_disp + 8); // ph
-        a.or_r_mem(Reg::R14, Reg::R9, st_disp + 8); // xv = eq | mv
+        a.rex_mem_disp(true, &[0x0B], pv_reg, Reg::R9, st_disp + 8); // ph
+        a.rex_mem_disp(true, &[0x0B], Reg::R14, Reg::R9, st_disp + 8); // xv = eq | mv
 
         // sp = (ph << 1) | phc_in; r11 = phc_out (full 64-bit write!)
         a.add_rr(pv_reg, pv_reg);
@@ -717,7 +609,7 @@ pub fn emit_levenshtein_superopt_text() -> Result<Vec<u8>, CallError> {
     a.cmp_ri8(Reg::Rdx, 1);
     a.jcc(Cond::Ne, l_m_ge_2);
 
-    a.movzx_u8_disp(Reg::R10, Reg::R8, 0);
+    a.rex_mem_disp(false, &[0x0F, 0xB6], Reg::R10, Reg::R8, 0);
     a.mov_rr(Reg::Rax, Reg::Rcx);
     a.xor_zero(Reg::R11);
     a.bind(l_m1_loop);
@@ -764,7 +656,7 @@ pub fn emit_levenshtein_superopt_text() -> Result<Vec<u8>, CallError> {
     a.xor_zero(Reg::R11);
     a.bind(l_w1_zero_x);
     a.movzx_u8_sib(Reg::Rbx, Reg::R8, Reg::R10);
-    a.mov_store64_sib(Reg::Rdi, Reg::Rbx, 3, 0, Reg::R11);
+    a.rex_mem_sib(true, &[0x89], Reg::R11, Reg::Rdi, Reg::Rbx, 3, 0);
     a.inc_r(Reg::R10);
     a.cmp_rr(Reg::R10, Reg::Rdx);
     a.jcc(Cond::B, l_w1_zero_x);
@@ -772,7 +664,7 @@ pub fn emit_levenshtein_superopt_text() -> Result<Vec<u8>, CallError> {
     a.xor_zero(Reg::R10);
     a.bind(l_w1_zero_y);
     a.movzx_u8_sib(Reg::Rbx, Reg::R9, Reg::R10);
-    a.mov_store64_sib(Reg::Rdi, Reg::Rbx, 3, 0, Reg::R11);
+    a.rex_mem_sib(true, &[0x89], Reg::R11, Reg::Rdi, Reg::Rbx, 3, 0);
     a.inc_r(Reg::R10);
     a.cmp_rr(Reg::R10, Reg::Rcx);
     a.jcc(Cond::B, l_w1_zero_y);
@@ -782,13 +674,13 @@ pub fn emit_levenshtein_superopt_text() -> Result<Vec<u8>, CallError> {
     a.bind(l_w1_full_zero);
     a.vpxor_ymm0_zero();
     a.mov_rr(Reg::R10, Reg::Rdi);
-    a.lea_disp(Reg::R11, Reg::Rdi, 2048);
+    a.rex_mem_disp(true, &[0x8D], Reg::R11, Reg::Rdi, 2048);
     a.bind(l_w1_zero_avx);
     a.vmovdqu_store_ymm0(Reg::R10, 0);
     a.vmovdqu_store_ymm0(Reg::R10, 32);
     a.vmovdqu_store_ymm0(Reg::R10, 64);
     a.vmovdqu_store_ymm0(Reg::R10, 96);
-    a.add_ri32(Reg::R10, 128);
+    a.rex_w_ext_ri32(0x81, 0, Reg::R10, 128);
     a.cmp_rr(Reg::R10, Reg::R11);
     a.jcc(Cond::B, l_w1_zero_avx);
     a.vzeroupper();
@@ -799,7 +691,7 @@ pub fn emit_levenshtein_superopt_text() -> Result<Vec<u8>, CallError> {
     a.xor_zero(Reg::R11);
     a.bind(l_w1_pop);
     a.movzx_u8_sib(Reg::Rbx, Reg::R8, Reg::R11);
-    a.or_mem_sib_r(Reg::Rdi, Reg::Rbx, 3, 0, Reg::R10);
+    a.rex_mem_sib(true, &[0x09], Reg::R10, Reg::Rdi, Reg::Rbx, 3, 0);
     a.add_rr(Reg::R10, Reg::R10);
     a.inc_r(Reg::R11);
     a.cmp_rr(Reg::R11, Reg::Rdx);
@@ -814,8 +706,8 @@ pub fn emit_levenshtein_superopt_text() -> Result<Vec<u8>, CallError> {
 
     a.align16();
     a.bind(l_w1_loop);
-    a.movzx_u8_disp(Reg::R10, Reg::R9, 0);
-    a.mov_load64_sib(Reg::R10, Reg::Rdi, Reg::R10, 3, 0); // r10 = eq
+    a.rex_mem_disp(false, &[0x0F, 0xB6], Reg::R10, Reg::R9, 0);
+    a.rex_mem_sib(true, &[0x8B], Reg::R10, Reg::Rdi, Reg::R10, 3, 0); // r10 = eq
     a.mov_rr(Reg::R11, Reg::R10);
     a.not_r(Reg::R11); // r11 = ~eq
     a.mov_rr(Reg::Rbx, Reg::R10);
@@ -834,9 +726,9 @@ pub fn emit_levenshtein_superopt_text() -> Result<Vec<u8>, CallError> {
     a.and_rr(Reg::Rsi, Reg::R10); // rsi = vn'
     a.andn_rrr(Reg::Rbx, Reg::Rbx, Reg::R11); // rbx = ~(sp | xv)
     a.or_rr(Reg::R8, Reg::Rbx); // r8 = vp'
-    a.bt_rr(Reg::Rbp, Reg::Rdx);
+    a.rex_w_rr(&[0x0F, 0xA3], Reg::Rdx, Reg::Rbp);
     a.adc_ri8(Reg::Rax, 0);
-    a.bt_rr(Reg::R12, Reg::Rdx);
+    a.rex_w_rr(&[0x0F, 0xA3], Reg::Rdx, Reg::R12);
     a.sbb_ri8(Reg::Rax, 0);
     a.inc_r(Reg::R9);
     a.cmp_rr(Reg::R9, Reg::Rcx);
@@ -859,13 +751,13 @@ pub fn emit_levenshtein_superopt_text() -> Result<Vec<u8>, CallError> {
     a.push(Reg::R15);
     a.sub_ri8(Reg::Rsp, 72);
 
-    a.lea_disp(Reg::R10, Reg::Rdx, 63);
+    a.rex_mem_disp(true, &[0x8D], Reg::R10, Reg::Rdx, 63);
     a.shr_ri8(Reg::R10, 6);
-    a.lea_disp(Reg::R11, Reg::Rdx, -1);
+    a.rex_mem_disp(true, &[0x8D], Reg::R11, Reg::Rdx, -1);
     a.and_ri8(Reg::R11, 63);
 
     a.mov_rr(Reg::R12, Reg::R10);
-    a.shl_ri8(Reg::R12, 11);
+    a.rex_w_ext_ri8(&[0xC1], 4, Reg::R12, 11);
     a.vpxor_ymm0_zero();
     a.mov_rr(Reg::Rax, Reg::Rdi);
     a.lea_sib(Reg::Rbx, Reg::Rdi, Reg::R12, 0, 0);
@@ -874,7 +766,7 @@ pub fn emit_levenshtein_superopt_text() -> Result<Vec<u8>, CallError> {
     a.vmovdqu_store_ymm0(Reg::Rax, 32);
     a.vmovdqu_store_ymm0(Reg::Rax, 64);
     a.vmovdqu_store_ymm0(Reg::Rax, 96);
-    a.add_ri32(Reg::Rax, 128);
+    a.rex_w_ext_ri32(0x81, 0, Reg::Rax, 128);
     a.cmp_rr(Reg::Rax, Reg::Rbx);
     a.jcc(Cond::B, l_mw_zero_avx);
     a.vzeroupper();
@@ -903,9 +795,9 @@ pub fn emit_levenshtein_superopt_text() -> Result<Vec<u8>, CallError> {
     a.sub_rr(Reg::Rdx, Reg::Rcx);
     a.mov_r32_imm32(Reg::R10, 1);
     a.bind(l_w4_pop_inner);
-    a.movzx_u8_disp(Reg::Rax, Reg::R8, 0);
-    a.shl_ri8(Reg::Rax, 5);
-    a.or_mem_sib_r(Reg::Rdi, Reg::Rax, 0, 0, Reg::R10);
+    a.rex_mem_disp(false, &[0x0F, 0xB6], Reg::Rax, Reg::R8, 0);
+    a.rex_w_ext_ri8(&[0xC1], 4, Reg::Rax, 5);
+    a.rex_mem_sib(true, &[0x09], Reg::R10, Reg::Rdi, Reg::Rax, 0, 0);
     a.add_rr(Reg::R10, Reg::R10);
     a.inc_r(Reg::R8);
     a.dec_r(Reg::Rcx);
@@ -930,10 +822,10 @@ pub fn emit_levenshtein_superopt_text() -> Result<Vec<u8>, CallError> {
     a.cmp_rr(Reg::Rsi, Reg::Rdi);
     a.jcc(Cond::Ae, l_w4_done);
 
-    a.movzx_u8_disp(Reg::Rbp, Reg::Rsi, 0);
+    a.rex_mem_disp(false, &[0x0F, 0xB6], Reg::Rbp, Reg::Rsi, 0);
     a.inc_r(Reg::Rsi);
     a.mov_store64(Reg::Rsp, 8, Reg::Rsi);
-    a.shl_ri8(Reg::Rbp, 5);
+    a.rex_w_ext_ri8(&[0xC1], 4, Reg::Rbp, 5);
     a.mov_load64(Reg::Rdi, Reg::Rsp, 0);
     a.add_rr(Reg::Rbp, Reg::Rdi);
 
@@ -996,9 +888,9 @@ pub fn emit_levenshtein_superopt_text() -> Result<Vec<u8>, CallError> {
     a.and_rr(Reg::R15, Reg::Rdi); // mv3'
     a.mov_load64(Reg::Rcx, Reg::Rsp, 24);
     a.mov_load64(Reg::Rax, Reg::Rsp, 32);
-    a.bt_rr(Reg::Rbx, Reg::Rcx);
+    a.rex_w_rr(&[0x0F, 0xA3], Reg::Rcx, Reg::Rbx);
     a.adc_ri8(Reg::Rax, 0);
-    a.bt_rr(Reg::Rdx, Reg::Rcx);
+    a.rex_w_rr(&[0x0F, 0xA3], Reg::Rcx, Reg::Rdx);
     a.sbb_ri8(Reg::Rax, 0);
     a.mov_store64(Reg::Rsp, 32, Reg::Rax);
     a.jmp(l_w4_row_loop);
@@ -1025,7 +917,7 @@ pub fn emit_levenshtein_superopt_text() -> Result<Vec<u8>, CallError> {
     a.lea_sib(Reg::Rax, Reg::R9, Reg::Rcx, 0, 0);
     a.mov_store64(Reg::Rsp, 24, Reg::Rax);
     a.lea_sib(Reg::R14, Reg::R10, Reg::R10, 0, 0);
-    a.shl_ri8(Reg::R14, 2);
+    a.rex_w_ext_ri8(&[0xC1], 4, Reg::R14, 2);
     a.mov_store64(Reg::Rsp, 32, Reg::R14);
     a.mov_store64(Reg::Rsp, 40, Reg::R10);
     a.mov_store64(Reg::Rsp, 48, Reg::R11);
@@ -1042,9 +934,9 @@ pub fn emit_levenshtein_superopt_text() -> Result<Vec<u8>, CallError> {
     a.sub_rr(Reg::Rdx, Reg::Rcx);
     a.mov_r32_imm32(Reg::R15, 1);
     a.bind(l_gen_pop_inner);
-    a.movzx_u8_disp(Reg::Rax, Reg::R8, 0);
-    a.imul_rr(Reg::Rax, Reg::R14);
-    a.or_mem_sib_r(Reg::Rdi, Reg::Rax, 0, 0, Reg::R15);
+    a.rex_mem_disp(false, &[0x0F, 0xB6], Reg::Rax, Reg::R8, 0);
+    a.rex_w_rr(&[0x0F, 0xAF], Reg::Rax, Reg::R14);
+    a.rex_mem_sib(true, &[0x09], Reg::R15, Reg::Rdi, Reg::Rax, 0, 0);
     a.add_rr(Reg::R15, Reg::R15);
     a.inc_r(Reg::R8);
     a.dec_r(Reg::Rcx);
@@ -1070,11 +962,11 @@ pub fn emit_levenshtein_superopt_text() -> Result<Vec<u8>, CallError> {
     a.cmp_rr(Reg::Rax, Reg::Rbx);
     a.jcc(Cond::Ae, l_gen_done);
 
-    a.movzx_u8_disp(Reg::R8, Reg::Rax, 0);
+    a.rex_mem_disp(false, &[0x0F, 0xB6], Reg::R8, Reg::Rax, 0);
     a.inc_r(Reg::Rax);
     a.mov_store64(Reg::Rsp, 16, Reg::Rax);
     a.mov_load64(Reg::Rcx, Reg::Rsp, 32);
-    a.imul_rr(Reg::R8, Reg::Rcx);
+    a.rex_w_rr(&[0x0F, 0xAF], Reg::R8, Reg::Rcx);
     a.mov_load64(Reg::Rdx, Reg::Rsp, 0);
     a.add_rr(Reg::R8, Reg::Rdx);
     a.mov_load64(Reg::R9, Reg::Rsp, 8);
@@ -1101,7 +993,7 @@ pub fn emit_levenshtein_superopt_text() -> Result<Vec<u8>, CallError> {
     a.and_rr(Reg::Rcx, Reg::Rbp);
     a.and_rr(Reg::Rdx, Reg::R15);
     a.mov_rr(Reg::R13, Reg::R12);
-    a.bt_ri8(Reg::R12, 0);
+    a.rex_w_ext_ri8(&[0x0F, 0xBA], 4, Reg::R12, 0);
     a.adc_rr(Reg::Rax, Reg::Rsi);
     a.adc_rr(Reg::Rbx, Reg::Rdi);
     a.adc_rr(Reg::Rcx, Reg::Rbp);
@@ -1132,7 +1024,7 @@ pub fn emit_levenshtein_superopt_text() -> Result<Vec<u8>, CallError> {
     a.mov_rr(Reg::Rbx, Reg::Rax);
     a.and_rr(Reg::Rbx, Reg::Rsi);
     a.mov_rr(Reg::Rcx, Reg::R12);
-    a.bt_ri8(Reg::R12, 0);
+    a.rex_w_ext_ri8(&[0x0F, 0xBA], 4, Reg::R12, 0);
     a.adc_rr(Reg::Rbx, Reg::Rsi);
     a.mov_r32_imm32(Reg::R12, 0);
     a.adc_ri8(Reg::R12, 0);
@@ -1166,9 +1058,9 @@ pub fn emit_levenshtein_superopt_text() -> Result<Vec<u8>, CallError> {
     a.bind(l_gen_score);
     a.mov_load64(Reg::Rcx, Reg::Rsp, 48);
     a.mov_load64(Reg::Rax, Reg::Rsp, 56);
-    a.bt_rr(Reg::R13, Reg::Rcx);
+    a.rex_w_rr(&[0x0F, 0xA3], Reg::Rcx, Reg::R13);
     a.adc_ri8(Reg::Rax, 0);
-    a.bt_rr(Reg::R14, Reg::Rcx);
+    a.rex_w_rr(&[0x0F, 0xA3], Reg::Rcx, Reg::R14);
     a.sbb_ri8(Reg::Rax, 0);
     a.mov_store64(Reg::Rsp, 56, Reg::Rax);
     a.jmp(l_gen_row_loop);

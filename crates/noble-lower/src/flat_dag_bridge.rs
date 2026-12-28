@@ -283,59 +283,48 @@ fn resolve_builtin_callee(
     })
 }
 
-fn build_load_stmt(
-    big_endian: bool,
-    rc: ast_types::MemRegionClass,
-    width: ast_types::LoadWidth,
-    slots: [usize; 3],
-) -> StoreWorldStmt {
-    let rc = convert_mem_region_class(rc);
-    let width = convert_load_width(width);
-    let [dst, base, idx] = slots;
-    if big_endian {
-        StoreWorldStmt::LoadBE {
-            rc,
-            width,
-            dst,
-            base,
-            idx,
-        }
-    } else {
-        StoreWorldStmt::Load {
-            rc,
-            width,
-            dst,
-            base,
-            idx,
-        }
-    }
+enum MemAccessOp {
+    Load(ast_types::LoadWidth),
+    LoadBe(ast_types::LoadWidth),
+    Store(ast_types::StoreWidth),
+    StoreBe(ast_types::StoreWidth),
 }
 
-fn build_store_stmt(
-    big_endian: bool,
+fn build_mem_stmt(
+    op: MemAccessOp,
     rc: ast_types::MemRegionClass,
-    width: ast_types::StoreWidth,
-    slots: [usize; 3],
+    [a, b, c]: [usize; 3],
 ) -> StoreWorldStmt {
     let rc = convert_mem_region_class(rc);
-    let width = convert_store_width(width);
-    let [base, idx, val] = slots;
-    if big_endian {
-        StoreWorldStmt::StoreBE {
+    match op {
+        MemAccessOp::Load(width) => StoreWorldStmt::Load {
             rc,
-            width,
-            base,
-            idx,
-            val,
-        }
-    } else {
-        StoreWorldStmt::Store {
+            width: convert_load_width(width),
+            dst: a,
+            base: b,
+            idx: c,
+        },
+        MemAccessOp::LoadBe(width) => StoreWorldStmt::LoadBE {
             rc,
-            width,
-            base,
-            idx,
-            val,
-        }
+            width: convert_load_width(width),
+            dst: a,
+            base: b,
+            idx: c,
+        },
+        MemAccessOp::Store(width) => StoreWorldStmt::Store {
+            rc,
+            width: convert_store_width(width),
+            base: a,
+            idx: b,
+            val: c,
+        },
+        MemAccessOp::StoreBe(width) => StoreWorldStmt::StoreBE {
+            rc,
+            width: convert_store_width(width),
+            base: a,
+            idx: b,
+            val: c,
+        },
     }
 }
 
@@ -415,28 +404,44 @@ fn convert_stmt_iterative(root: &ast_types::StoreWorldStmt) -> Result<StoreWorld
                     dst,
                     base,
                     idx,
-                } => values.push(build_load_stmt(false, *rc, *width, [*dst, *base, *idx])),
+                } => values.push(build_mem_stmt(
+                    MemAccessOp::Load(*width),
+                    *rc,
+                    [*dst, *base, *idx],
+                )),
                 ast_types::StoreWorldStmt::LoadBE {
                     rc,
                     width,
                     dst,
                     base,
                     idx,
-                } => values.push(build_load_stmt(true, *rc, *width, [*dst, *base, *idx])),
+                } => values.push(build_mem_stmt(
+                    MemAccessOp::LoadBe(*width),
+                    *rc,
+                    [*dst, *base, *idx],
+                )),
                 ast_types::StoreWorldStmt::Store {
                     rc,
                     width,
                     base,
                     idx,
                     val,
-                } => values.push(build_store_stmt(false, *rc, *width, [*base, *idx, *val])),
+                } => values.push(build_mem_stmt(
+                    MemAccessOp::Store(*width),
+                    *rc,
+                    [*base, *idx, *val],
+                )),
                 ast_types::StoreWorldStmt::StoreBE {
                     rc,
                     width,
                     base,
                     idx,
                     val,
-                } => values.push(build_store_stmt(true, *rc, *width, [*base, *idx, *val])),
+                } => values.push(build_mem_stmt(
+                    MemAccessOp::StoreBe(*width),
+                    *rc,
+                    [*base, *idx, *val],
+                )),
                 ast_types::StoreWorldStmt::Call {
                     dst,
                     callee_idx,
@@ -508,13 +513,13 @@ fn convert_stmt_iterative(root: &ast_types::StoreWorldStmt) -> Result<StoreWorld
         }
     }
 
-    if values.len() != 1 {
-        return Err(format!(
+    let [root]: [StoreWorldStmt; 1] = values.try_into().map_err(|v: Vec<StoreWorldStmt>| {
+        format!(
             "E_FLAT_DAG_BRIDGE_INTERNAL: expected 1 root statement after conversion, got {}",
-            values.len()
-        ));
-    }
-    pop_converted_stmt(&mut values, "root")
+            v.len()
+        )
+    })?;
+    Ok(root)
 }
 
 fn lift_reconstructed_to_ssa_program(

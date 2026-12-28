@@ -5,7 +5,7 @@ use noble_ssa::nssa_call_ir::CallError;
 
 use crate::x86_typed::{
     AluOp::*, BridgeCond, BridgeMem, CondCode::*, DataSegReg::*, DispKind::*, Gpr::*, MemWidth::*,
-    OsBridgeInst::*, PortIoWidth, ShiftOp::*, SibScale::*, StringOp::*, WordWidth::*,
+    OsBridgeInst::*, ShiftOp::*, SibScale::*, StringOp::*, WordWidth::*,
 };
 
 use super::asm_bridge::*;
@@ -2397,22 +2397,7 @@ pub(super) fn assemble_r5_hw_trampoline(
     })?;
 
     // COM1 init
-    a.inst(MovImm16 {
-        dst: Rdx,
-        imm16: 0x03f9,
-    })?;
-    for (dl, val) in [(0xf9u8, 0x00u8), (0xfb, 0x03), (0xfa, 0xc7), (0xfc, 0x03)] {
-        a.insts(&[
-            MovImm8 { dst: Rdx, imm8: dl },
-            MovImm8 {
-                dst: Rax,
-                imm8: val,
-            },
-            OutDx {
-                width: PortIoWidth::U8,
-            },
-        ])?;
-    }
+    a.emit_com1_uart_init()?;
 
     let jmp_boot_main = a.emit_jmp_rel32_placeholder()?;
 
@@ -2582,7 +2567,7 @@ pub(super) fn assemble_r5_hw_trampoline(
         })?;
         misses.push(a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?);
         // Check remaining bytes (cmd.len() is 7..12)
-        if cmd.len() >= 8 {
+        let (tail_start, disp_base) = if cmd.len() >= 8 {
             let w1 = u32::from_le_bytes([cmd[4], cmd[5], cmd[6], cmd[7]]);
             a.inst(CmpMemImm32 {
                 is_64: false,
@@ -2593,27 +2578,19 @@ pub(super) fn assemble_r5_hw_trampoline(
                 imm32: (w1) as i32,
             })?;
             misses.push(a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?);
-            for (k, &b) in cmd[8..].iter().enumerate() {
-                a.inst(CmpMem8Imm8 {
-                    mem: BridgeMem::BaseDisp {
-                        base: Rsi,
-                        disp: Disp8((16 + k) as i8),
-                    },
-                    imm8: b,
-                })?;
-                misses.push(a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?);
-            }
+            (8usize, 16usize)
         } else {
-            for (k, &b) in cmd[4..].iter().enumerate() {
-                a.inst(CmpMem8Imm8 {
-                    mem: BridgeMem::BaseDisp {
-                        base: Rsi,
-                        disp: Disp8((12 + k) as i8),
-                    },
-                    imm8: b,
-                })?;
-                misses.push(a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?);
-            }
+            (4usize, 12usize)
+        };
+        for (k, &b) in cmd[tail_start..].iter().enumerate() {
+            a.inst(CmpMem8Imm8 {
+                mem: BridgeMem::BaseDisp {
+                    base: Rsi,
+                    disp: Disp8((disp_base + k) as i8),
+                },
+                imm8: b,
+            })?;
+            misses.push(a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?);
         }
         a.emit_call_rel32_to(target_fn)?;
         a.emit_call_rel32_to(fn_drain_tx)?;

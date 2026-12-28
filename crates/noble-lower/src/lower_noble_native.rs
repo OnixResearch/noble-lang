@@ -6,13 +6,13 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use crate::lower_llvm_gpu::{X86_64_DATALAYOUT, X86_64_TRIPLE};
 use noble_ssa::affine_check::{
     audit_lowered_llvm_provenance, check_noble_buffer_linearity, AffineProofCertificate,
     LlvmProvenanceAudit,
 };
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_module::lower_nssa_module_to_llvm;
-use crate::lower_llvm_gpu::{X86_64_DATALAYOUT, X86_64_TRIPLE};
 
 pub use noble_ssa::ir::{AARCH64_DARWIN_DATALAYOUT, AARCH64_DARWIN_TRIPLE};
 
@@ -28,6 +28,13 @@ impl ScalarTy {
         match self {
             ScalarTy::I64 => "i64",
             ScalarTy::F64 => "double",
+        }
+    }
+
+    fn wrap_val(self, val: String) -> StackVal {
+        match self {
+            ScalarTy::I64 => StackVal::I64(val),
+            ScalarTy::F64 => StackVal::F64(val),
         }
     }
 
@@ -67,31 +74,26 @@ fn tokenize(src: &str) -> Vec<Token> {
         let stripped = line.split('#').next().unwrap_or(line);
         let stripped = stripped.split("//").next().unwrap_or(stripped);
         let mut cur = String::new();
+        let flush = |cur: &mut String, out: &mut Vec<Token>| {
+            if !cur.is_empty() {
+                out.push(Token::Word(std::mem::take(cur)));
+            }
+        };
         for ch in stripped.chars() {
             match ch {
                 '[' => {
-                    if !cur.is_empty() {
-                        out.push(Token::Word(std::mem::take(&mut cur)));
-                    }
+                    flush(&mut cur, &mut out);
                     out.push(Token::LBracket);
                 }
                 ']' => {
-                    if !cur.is_empty() {
-                        out.push(Token::Word(std::mem::take(&mut cur)));
-                    }
+                    flush(&mut cur, &mut out);
                     out.push(Token::RBracket);
                 }
-                c if c.is_whitespace() => {
-                    if !cur.is_empty() {
-                        out.push(Token::Word(std::mem::take(&mut cur)));
-                    }
-                }
+                c if c.is_whitespace() => flush(&mut cur, &mut out),
                 c => cur.push(c),
             }
         }
-        if !cur.is_empty() {
-            out.push(Token::Word(cur));
-        }
+        flush(&mut cur, &mut out);
     }
     out
 }
@@ -261,20 +263,21 @@ impl<'a> LlvmSsaBuilder<'a> {
         self.cur_block = lbl.to_string();
     }
 
-    fn pop_i64(stack: &mut Vec<StackVal>, op: &str) -> Result<String, String> {
-        match stack.pop() {
-            Some(StackVal::I64(v)) => Ok(v),
-            Some(other) => Err(format!("`{op}` expected i64, got {other:?}")),
-            None => Err(format!("stack underflow at `{op}`")),
+    fn pop_scalar(stack: &mut Vec<StackVal>, ty: ScalarTy, op: &str) -> Result<String, String> {
+        match (ty, stack.pop()) {
+            (ScalarTy::I64, Some(StackVal::I64(v))) | (ScalarTy::F64, Some(StackVal::F64(v))) => {
+                Ok(v)
+            }
+            (_, Some(other)) => {
+                let expected = if ty == ScalarTy::I64 { "i64" } else { "f64" };
+                Err(format!("`{op}` expected {expected}, got {other:?}"))
+            }
+            (_, None) => Err(format!("stack underflow at `{op}`")),
         }
     }
 
-    fn pop_f64(stack: &mut Vec<StackVal>, op: &str) -> Result<String, String> {
-        match stack.pop() {
-            Some(StackVal::F64(v)) => Ok(v),
-            Some(other) => Err(format!("`{op}` expected f64, got {other:?}")),
-            None => Err(format!("stack underflow at `{op}`")),
-        }
+    fn pop_i64(stack: &mut Vec<StackVal>, op: &str) -> Result<String, String> {
+        Self::pop_scalar(stack, ScalarTy::I64, op)
     }
 
     fn pop_quote(stack: &mut Vec<StackVal>, op: &str) -> Result<Vec<Expr>, String> {
@@ -282,6 +285,26 @@ impl<'a> LlvmSsaBuilder<'a> {
             Some(StackVal::Quote(q)) => Ok(q),
             Some(other) => Err(format!("`{op}` expected quotation, got {other:?}")),
             None => Err(format!("stack underflow at `{op}`")),
+        }
+    }
+
+    fn merge_ssa_scalar(
+        &mut self,
+        x: String,
+        y: String,
+        llvm_ty: &str,
+        prefix: &str,
+        blk_a: &str,
+        blk_b: &str,
+    ) -> String {
+        if x == y {
+            x
+        } else {
+            let phi = self.fresh_val(prefix);
+            self.emit_line(&format!(
+                "{phi} = phi {llvm_ty} [ {x}, %{blk_a} ], [ {y}, %{blk_b} ]"
+            ));
+            phi
         }
     }
 
@@ -293,28 +316,12 @@ impl<'a> LlvmSsaBuilder<'a> {
         blk_b: &str,
     ) -> Result<StackVal, String> {
         match (a, b) {
-            (StackVal::I64(x), StackVal::I64(y)) => {
-                if x == y {
-                    Ok(StackVal::I64(x))
-                } else {
-                    let phi = self.fresh_val("phi_");
-                    self.emit_line(&format!(
-                        "{phi} = phi i64 [ {x}, %{blk_a} ], [ {y}, %{blk_b} ]"
-                    ));
-                    Ok(StackVal::I64(phi))
-                }
-            }
-            (StackVal::F64(x), StackVal::F64(y)) => {
-                if x == y {
-                    Ok(StackVal::F64(x))
-                } else {
-                    let phi = self.fresh_val("fphi_");
-                    self.emit_line(&format!(
-                        "{phi} = phi double [ {x}, %{blk_a} ], [ {y}, %{blk_b} ]"
-                    ));
-                    Ok(StackVal::F64(phi))
-                }
-            }
+            (StackVal::I64(x), StackVal::I64(y)) => Ok(StackVal::I64(
+                self.merge_ssa_scalar(x, y, "i64", "phi_", blk_a, blk_b),
+            )),
+            (StackVal::F64(x), StackVal::F64(y)) => Ok(StackVal::F64(
+                self.merge_ssa_scalar(x, y, "double", "fphi_", blk_a, blk_b),
+            )),
             (StackVal::Pair(a1, a2), StackVal::Pair(b1, b2)) => {
                 let m1 = self.merge_stack_val(*a1, *b1, blk_a, blk_b)?;
                 let m2 = self.merge_stack_val(*a2, *b2, blk_a, blk_b)?;
@@ -330,27 +337,89 @@ impl<'a> LlvmSsaBuilder<'a> {
                     payload: p2,
                 },
             ) => {
-                let tag = if t1 == t2 {
-                    t1
-                } else {
-                    let tp = self.fresh_val("tag_phi_");
-                    self.emit_line(&format!(
-                        "{tp} = phi i1 [ {t1}, %{blk_a} ], [ {t2}, %{blk_b} ]"
-                    ));
-                    tp
-                };
-                let payload = if p1 == p2 {
-                    p1
-                } else {
-                    let pp = self.fresh_val("pay_phi_");
-                    self.emit_line(&format!(
-                        "{pp} = phi i64 [ {p1}, %{blk_a} ], [ {p2}, %{blk_b} ]"
-                    ));
-                    pp
-                };
+                let tag = self.merge_ssa_scalar(t1, t2, "i1", "tag_phi_", blk_a, blk_b);
+                let payload = self.merge_ssa_scalar(p1, p2, "i64", "pay_phi_", blk_a, blk_b);
                 Ok(StackVal::Sum { tag, payload })
             }
             (x, y) => Err(format!("branch stack type mismatch: {x:?} vs {y:?}")),
+        }
+    }
+
+    fn merge_branch_stacks(
+        &mut self,
+        mismatch_prefix: &str,
+        lbl_join: &str,
+        left_name: &str,
+        left_stack: Vec<StackVal>,
+        left_end_blk: &str,
+        right_name: &str,
+        right_stack: Vec<StackVal>,
+        right_end_blk: &str,
+    ) -> Result<Vec<StackVal>, String> {
+        if left_stack.len() != right_stack.len() {
+            return Err(format!(
+                "{mismatch_prefix} stack-effect mismatch: {left_name}={}, {right_name}={}",
+                left_stack.len(),
+                right_stack.len()
+            ));
+        }
+        self.emit_label(lbl_join);
+        left_stack
+            .into_iter()
+            .zip(right_stack)
+            .map(|(lv, rv)| self.merge_stack_val(lv, rv, left_end_blk, right_end_blk))
+            .collect()
+    }
+
+    fn try_compile_buffer_op(
+        &mut self,
+        word: &str,
+        stack: &mut Vec<StackVal>,
+    ) -> Result<bool, String> {
+        let (ty, prefix, kind, gep_pfx, ld_pfx, rest) =
+            if let Some(rest) = word.strip_prefix("fbuf") {
+                (ScalarTy::F64, "fbuf", "float buffer", "fgep_", "fld_", rest)
+            } else if let Some(rest) = word.strip_prefix("buf") {
+                (ScalarTy::I64, "buf", "buffer", "gep_", "ld_", rest)
+            } else {
+                return Ok(false);
+            };
+        let Some((idx_s, op)) = rest.split_once('.') else {
+            return Ok(false);
+        };
+        let Ok(buf_idx) = idx_s.parse::<usize>() else {
+            return Ok(false);
+        };
+        if buf_idx >= self.num_buffers {
+            return Err(format!(
+                "{kind} index `{prefix}{buf_idx}` out of bounds (num_buffers={})",
+                self.num_buffers
+            ));
+        }
+        let llvm_ty = ty.llvm_name();
+        match op {
+            "load" => {
+                let idx = Self::pop_i64(stack, word)?;
+                let ptr = self.fresh_val(gep_pfx);
+                let val = self.fresh_val(ld_pfx);
+                self.emit_line(&format!(
+                    "{ptr} = getelementptr inbounds {llvm_ty}, ptr %buf_{buf_idx}, i64 {idx}"
+                ));
+                self.emit_line(&format!("{val} = load {llvm_ty}, ptr {ptr}, align 8"));
+                stack.push(ty.wrap_val(val));
+                Ok(true)
+            }
+            "store" => {
+                let val = Self::pop_scalar(stack, ty, word)?;
+                let idx = Self::pop_i64(stack, word)?;
+                let ptr = self.fresh_val(gep_pfx);
+                self.emit_line(&format!(
+                    "{ptr} = getelementptr inbounds {llvm_ty}, ptr %buf_{buf_idx}, i64 {idx}"
+                ));
+                self.emit_line(&format!("store {llvm_ty} {val}, ptr {ptr}, align 8"));
+                Ok(true)
+            }
+            _ => Ok(false),
         }
     }
 
@@ -386,82 +455,9 @@ impl<'a> LlvmSsaBuilder<'a> {
             return Ok(());
         }
 
-        // Typed f64 buffer load/store: `fbuf0.load`, `fbuf0.store`, ...
-        if let Some(rest) = word.strip_prefix("fbuf") {
-            if let Some((idx_s, op)) = rest.split_once('.') {
-                if let Ok(buf_idx) = idx_s.parse::<usize>() {
-                    if buf_idx >= self.num_buffers {
-                        return Err(format!(
-                            "float buffer index `fbuf{buf_idx}` out of bounds (num_buffers={})",
-                            self.num_buffers
-                        ));
-                    }
-                    match op {
-                        "load" => {
-                            let idx = Self::pop_i64(stack, word)?;
-                            let ptr = self.fresh_val("fgep_");
-                            let val = self.fresh_val("fld_");
-                            self.emit_line(&format!(
-                                "{ptr} = getelementptr inbounds double, ptr %buf_{buf_idx}, i64 {idx}"
-                            ));
-                            self.emit_line(&format!("{val} = load double, ptr {ptr}, align 8"));
-                            stack.push(StackVal::F64(val));
-                            return Ok(());
-                        }
-                        "store" => {
-                            // Stack: `<idx> <f64_val> fbufN.store`
-                            let val = Self::pop_f64(stack, word)?;
-                            let idx = Self::pop_i64(stack, word)?;
-                            let ptr = self.fresh_val("fgep_");
-                            self.emit_line(&format!(
-                                "{ptr} = getelementptr inbounds double, ptr %buf_{buf_idx}, i64 {idx}"
-                            ));
-                            self.emit_line(&format!("store double {val}, ptr {ptr}, align 8"));
-                            return Ok(());
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-
-        // Typed buffer load/store: `buf0.load`, `buf0.store`, `buf1.load`, ...
-        if let Some(rest) = word.strip_prefix("buf") {
-            if let Some((idx_s, op)) = rest.split_once('.') {
-                if let Ok(buf_idx) = idx_s.parse::<usize>() {
-                    if buf_idx >= self.num_buffers {
-                        return Err(format!(
-                            "buffer index `buf{buf_idx}` out of bounds (num_buffers={})",
-                            self.num_buffers
-                        ));
-                    }
-                    match op {
-                        "load" => {
-                            let idx = Self::pop_i64(stack, word)?;
-                            let ptr = self.fresh_val("gep_");
-                            let val = self.fresh_val("ld_");
-                            self.emit_line(&format!(
-                                "{ptr} = getelementptr inbounds i64, ptr %buf_{buf_idx}, i64 {idx}"
-                            ));
-                            self.emit_line(&format!("{val} = load i64, ptr {ptr}, align 8"));
-                            stack.push(StackVal::I64(val));
-                            return Ok(());
-                        }
-                        "store" => {
-                            // Stack: `<idx> <val> bufN.store`
-                            let val = Self::pop_i64(stack, word)?;
-                            let idx = Self::pop_i64(stack, word)?;
-                            let ptr = self.fresh_val("gep_");
-                            self.emit_line(&format!(
-                                "{ptr} = getelementptr inbounds i64, ptr %buf_{buf_idx}, i64 {idx}"
-                            ));
-                            self.emit_line(&format!("store i64 {val}, ptr {ptr}, align 8"));
-                            return Ok(());
-                        }
-                        _ => {}
-                    }
-                }
-            }
+        // Typed buffer load/store: `fbuf0.load`/`fbuf0.store`, `buf0.load`/`buf0.store`, ...
+        if self.try_compile_buffer_op(word, stack)? {
+            return Ok(());
         }
 
         match word {
@@ -520,17 +516,11 @@ impl<'a> LlvmSsaBuilder<'a> {
             },
 
             // Zero-allocation Sum Types / ADTs (`inl` / `inr` / `[ left ] [ right ] case`)
-            "inl" => {
-                let payload = Self::pop_i64(stack, "inl")?;
+            "inl" | "inr" => {
+                let payload = Self::pop_i64(stack, word)?;
+                let tag = if word == "inl" { "0" } else { "1" };
                 stack.push(StackVal::Sum {
-                    tag: "0".to_string(),
-                    payload,
-                });
-            }
-            "inr" => {
-                let payload = Self::pop_i64(stack, "inr")?;
-                stack.push(StackVal::Sum {
-                    tag: "1".to_string(),
+                    tag: tag.to_string(),
                     payload,
                 });
             }
@@ -565,53 +555,36 @@ impl<'a> LlvmSsaBuilder<'a> {
                 let right_end_blk = self.cur_block.clone();
                 self.emit_line(&format!("br label %{lbl_join}"));
 
-                if left_stack.len() != right_stack.len() {
-                    return Err(format!(
-                        "`case` arm stack-effect mismatch: inl={}, inr={}",
-                        left_stack.len(),
-                        right_stack.len()
-                    ));
-                }
-
-                self.emit_label(&lbl_join);
-                let mut merged = Vec::with_capacity(left_stack.len());
-                for (lv, rv) in left_stack.into_iter().zip(right_stack) {
-                    merged.push(self.merge_stack_val(lv, rv, &left_end_blk, &right_end_blk)?);
-                }
-                *stack = merged;
+                *stack = self.merge_branch_stacks(
+                    "`case` arm",
+                    &lbl_join,
+                    "inl",
+                    left_stack,
+                    &left_end_blk,
+                    "inr",
+                    right_stack,
+                    &right_end_blk,
+                )?;
             }
 
             // Wrapping 64-bit arithmetic & bitwise ops (exact BitVec 64 semantics, zero UB)
-            "i64.add" | "+" => self.emit_binop(stack, "add", word)?,
-            "i64.sub" | "-" => self.emit_binop(stack, "sub", word)?,
-            "i64.mul" | "*" => self.emit_binop(stack, "mul", word)?,
-            "i64.and" => self.emit_binop(stack, "and", word)?,
-            "i64.or" => self.emit_binop(stack, "or", word)?,
-            "i64.xor" => self.emit_binop(stack, "xor", word)?,
-            "i64.shl" => {
-                let rhs = Self::pop_i64(stack, word)?;
-                let lhs = Self::pop_i64(stack, word)?;
-                let m = self.fresh_val("sh_");
-                let r = self.fresh_val("v_");
-                self.emit_line(&format!("{m} = and i64 {rhs}, 63"));
-                self.emit_line(&format!("{r} = shl i64 {lhs}, {m}"));
-                stack.push(StackVal::I64(r));
-            }
-            "i64.shr" => {
-                let rhs = Self::pop_i64(stack, word)?;
-                let lhs = Self::pop_i64(stack, word)?;
-                let m = self.fresh_val("sh_");
-                let r = self.fresh_val("v_");
-                self.emit_line(&format!("{m} = and i64 {rhs}, 63"));
-                self.emit_line(&format!("{r} = lshr i64 {lhs}, {m}"));
-                stack.push(StackVal::I64(r));
-            }
-            "i64.neg" => {
-                let a = Self::pop_i64(stack, word)?;
-                let r = self.fresh_val("v_");
-                self.emit_line(&format!("{r} = sub i64 0, {a}"));
-                stack.push(StackVal::I64(r));
-            }
+            "i64.add" | "+" => self.emit_scalar_binop(stack, ScalarTy::I64, "add", word)?,
+            "i64.sub" | "-" => self.emit_scalar_binop(stack, ScalarTy::I64, "sub", word)?,
+            "i64.mul" | "*" => self.emit_scalar_binop(stack, ScalarTy::I64, "mul", word)?,
+            "i64.and" => self.emit_scalar_binop(stack, ScalarTy::I64, "and", word)?,
+            "i64.or" => self.emit_scalar_binop(stack, ScalarTy::I64, "or", word)?,
+            "i64.xor" => self.emit_scalar_binop(stack, ScalarTy::I64, "xor", word)?,
+            "i64.shl" => self.emit_i64_shift(stack, "shl", word)?,
+            "i64.shr" => self.emit_i64_shift(stack, "lshr", word)?,
+            "i64.neg" => self.emit_unary(
+                stack,
+                ScalarTy::I64,
+                ScalarTy::I64,
+                "v_",
+                word,
+                "sub i64 0, ",
+                "",
+            )?,
 
             // Current loop induction variable (`iter.idx`) -> canonical `nuw nsw` index for auto-vectorization!
             "iter.idx" => {
@@ -624,43 +597,57 @@ impl<'a> LlvmSsaBuilder<'a> {
             }
 
             // IEEE-754 binary64 arithmetic, comparisons, and conversions
-            "f64.add" => self.emit_fbinop(stack, "fadd", word)?,
-            "f64.sub" => self.emit_fbinop(stack, "fsub", word)?,
-            "f64.mul" => self.emit_fbinop(stack, "fmul", word)?,
-            "f64.div" => self.emit_fbinop(stack, "fdiv", word)?,
-            "f64.neg" => {
-                let a = Self::pop_f64(stack, word)?;
-                let r = self.fresh_val("fv_");
-                self.emit_line(&format!("{r} = fneg double {a}"));
-                stack.push(StackVal::F64(r));
-            }
+            "f64.add" => self.emit_scalar_binop(stack, ScalarTy::F64, "fadd", word)?,
+            "f64.sub" => self.emit_scalar_binop(stack, ScalarTy::F64, "fsub", word)?,
+            "f64.mul" => self.emit_scalar_binop(stack, ScalarTy::F64, "fmul", word)?,
+            "f64.div" => self.emit_scalar_binop(stack, ScalarTy::F64, "fdiv", word)?,
+            "f64.neg" => self.emit_unary(
+                stack,
+                ScalarTy::F64,
+                ScalarTy::F64,
+                "fv_",
+                word,
+                "fneg double ",
+                "",
+            )?,
             "f64.abs" => {
-                let a = Self::pop_f64(stack, word)?;
-                let r = self.fresh_val("fv_");
                 self.uses_fabs = true;
-                self.emit_line(&format!("{r} = call double @llvm.fabs.f64(double {a})"));
-                stack.push(StackVal::F64(r));
+                self.emit_unary(
+                    stack,
+                    ScalarTy::F64,
+                    ScalarTy::F64,
+                    "fv_",
+                    word,
+                    "call double @llvm.fabs.f64(double ",
+                    ")",
+                )?;
             }
-            "f64.lt" => self.emit_fcmp(stack, "olt", word)?,
-            "f64.gt" => self.emit_fcmp(stack, "ogt", word)?,
-            "i64.to_f64" => {
-                let a = Self::pop_i64(stack, word)?;
-                let r = self.fresh_val("fv_");
-                self.emit_line(&format!("{r} = sitofp i64 {a} to double"));
-                stack.push(StackVal::F64(r));
-            }
-            "f64.to_i64" => {
-                let a = Self::pop_f64(stack, word)?;
-                let r = self.fresh_val("iv_");
-                self.emit_line(&format!("{r} = fptosi double {a} to i64"));
-                stack.push(StackVal::I64(r));
-            }
+            "f64.lt" => self.emit_scalar_cmp(stack, ScalarTy::F64, "olt", word)?,
+            "f64.gt" => self.emit_scalar_cmp(stack, ScalarTy::F64, "ogt", word)?,
+            "i64.to_f64" => self.emit_unary(
+                stack,
+                ScalarTy::I64,
+                ScalarTy::F64,
+                "fv_",
+                word,
+                "sitofp i64 ",
+                " to double",
+            )?,
+            "f64.to_i64" => self.emit_unary(
+                stack,
+                ScalarTy::F64,
+                ScalarTy::I64,
+                "iv_",
+                word,
+                "fptosi double ",
+                " to i64",
+            )?,
 
             // Comparisons returning i64 (0 or 1)
-            "i64.eq" => self.emit_cmp(stack, "eq", word)?,
-            "i64.lt" => self.emit_cmp(stack, "slt", word)?,
-            "i64.gt" => self.emit_cmp(stack, "sgt", word)?,
-            "i64.ult" => self.emit_cmp(stack, "ult", word)?,
+            "i64.eq" => self.emit_scalar_cmp(stack, ScalarTy::I64, "eq", word)?,
+            "i64.lt" => self.emit_scalar_cmp(stack, ScalarTy::I64, "slt", word)?,
+            "i64.gt" => self.emit_scalar_cmp(stack, ScalarTy::I64, "sgt", word)?,
+            "i64.ult" => self.emit_scalar_cmp(stack, ScalarTy::I64, "ult", word)?,
 
             // Conditional: `<cond> [ then ] [ else ] if`
             "if" => {
@@ -690,20 +677,16 @@ impl<'a> LlvmSsaBuilder<'a> {
                 let else_end_blk = self.cur_block.clone();
                 self.emit_line(&format!("br label %{lbl_join}"));
 
-                if then_stack.len() != else_stack.len() {
-                    return Err(format!(
-                        "`if` branch stack-effect mismatch: then={}, else={}",
-                        then_stack.len(),
-                        else_stack.len()
-                    ));
-                }
-
-                self.emit_label(&lbl_join);
-                let mut merged = Vec::with_capacity(then_stack.len());
-                for (tv, ev) in then_stack.into_iter().zip(else_stack) {
-                    merged.push(self.merge_stack_val(tv, ev, &then_end_blk, &else_end_blk)?);
-                }
-                *stack = merged;
+                *stack = self.merge_branch_stacks(
+                    "`if` branch",
+                    &lbl_join,
+                    "then",
+                    then_stack,
+                    &then_end_blk,
+                    "else",
+                    else_stack,
+                    &else_end_blk,
+                )?;
             }
 
             // Counted loop: `<state...> <count> [ body ] iterate`
@@ -812,11 +795,8 @@ impl<'a> LlvmSsaBuilder<'a> {
                         ));
                     }
                     let mut popped = Vec::with_capacity(sig.inputs.len());
-                    for ty in sig.inputs.iter().rev() {
-                        match ty {
-                            ScalarTy::I64 => popped.push(("i64", Self::pop_i64(stack, other)?)),
-                            ScalarTy::F64 => popped.push(("double", Self::pop_f64(stack, other)?)),
-                        }
+                    for &ty in sig.inputs.iter().rev() {
+                        popped.push((ty.llvm_name(), Self::pop_scalar(stack, ty, other)?));
                     }
                     popped.reverse();
                     let mut call_args: Vec<String> = (0..sig.num_buffers)
@@ -844,61 +824,74 @@ impl<'a> LlvmSsaBuilder<'a> {
         Ok(())
     }
 
-    fn emit_binop(
+    fn emit_i64_shift(
         &mut self,
         stack: &mut Vec<StackVal>,
         llvm_op: &str,
         word: &str,
     ) -> Result<(), String> {
-        let b = Self::pop_i64(stack, word)?;
-        let a = Self::pop_i64(stack, word)?;
+        let rhs = Self::pop_i64(stack, word)?;
+        let lhs = Self::pop_i64(stack, word)?;
+        let m = self.fresh_val("sh_");
         let r = self.fresh_val("v_");
-        self.emit_line(&format!("{r} = {llvm_op} i64 {a}, {b}"));
+        self.emit_line(&format!("{m} = and i64 {rhs}, 63"));
+        self.emit_line(&format!("{r} = {llvm_op} i64 {lhs}, {m}"));
         stack.push(StackVal::I64(r));
         Ok(())
     }
 
-    fn emit_fbinop(
+    fn emit_unary(
         &mut self,
         stack: &mut Vec<StackVal>,
+        in_ty: ScalarTy,
+        out_ty: ScalarTy,
+        res_pfx: &str,
+        word: &str,
+        rhs_prefix: &str,
+        rhs_suffix: &str,
+    ) -> Result<(), String> {
+        let a = Self::pop_scalar(stack, in_ty, word)?;
+        let r = self.fresh_val(res_pfx);
+        self.emit_line(&format!("{r} = {rhs_prefix}{a}{rhs_suffix}"));
+        stack.push(out_ty.wrap_val(r));
+        Ok(())
+    }
+
+    fn emit_scalar_binop(
+        &mut self,
+        stack: &mut Vec<StackVal>,
+        ty: ScalarTy,
         llvm_op: &str,
         word: &str,
     ) -> Result<(), String> {
-        let b = Self::pop_f64(stack, word)?;
-        let a = Self::pop_f64(stack, word)?;
-        let r = self.fresh_val("fv_");
-        self.emit_line(&format!("{r} = {llvm_op} double {a}, {b}"));
-        stack.push(StackVal::F64(r));
+        let b = Self::pop_scalar(stack, ty, word)?;
+        let a = Self::pop_scalar(stack, ty, word)?;
+        let r = self.fresh_val(if ty == ScalarTy::F64 { "fv_" } else { "v_" });
+        self.emit_line(&format!("{r} = {llvm_op} {} {a}, {b}", ty.llvm_name()));
+        stack.push(ty.wrap_val(r));
         Ok(())
     }
 
-    fn emit_cmp(
+    fn emit_scalar_cmp(
         &mut self,
         stack: &mut Vec<StackVal>,
+        ty: ScalarTy,
         pred: &str,
         word: &str,
     ) -> Result<(), String> {
-        let b = Self::pop_i64(stack, word)?;
-        let a = Self::pop_i64(stack, word)?;
-        let c = self.fresh_val("cmp_");
+        let b = Self::pop_scalar(stack, ty, word)?;
+        let a = Self::pop_scalar(stack, ty, word)?;
+        let (cmp_op, cmp_pfx) = if ty == ScalarTy::F64 {
+            ("fcmp", "fcmp_")
+        } else {
+            ("icmp", "cmp_")
+        };
+        let c = self.fresh_val(cmp_pfx);
         let r = self.fresh_val("zext_");
-        self.emit_line(&format!("{c} = icmp {pred} i64 {a}, {b}"));
-        self.emit_line(&format!("{r} = zext i1 {c} to i64"));
-        stack.push(StackVal::I64(r));
-        Ok(())
-    }
-
-    fn emit_fcmp(
-        &mut self,
-        stack: &mut Vec<StackVal>,
-        pred: &str,
-        word: &str,
-    ) -> Result<(), String> {
-        let b = Self::pop_f64(stack, word)?;
-        let a = Self::pop_f64(stack, word)?;
-        let c = self.fresh_val("fcmp_");
-        let r = self.fresh_val("zext_");
-        self.emit_line(&format!("{c} = fcmp {pred} double {a}, {b}"));
+        self.emit_line(&format!(
+            "{c} = {cmp_op} {pred} {} {a}, {b}",
+            ty.llvm_name()
+        ));
         self.emit_line(&format!("{r} = zext i1 {c} to i64"));
         stack.push(StackVal::I64(r));
         Ok(())
@@ -994,13 +987,13 @@ pub fn lower_noble_to_native_llvm_with_buffers(
     let mut builder = LlvmSsaBuilder::new(num_buffers, &empty_fns);
     builder.compile_exprs(&exprs, &mut stack)?;
 
-    if stack.len() != 1 {
-        return Err(format!(
+    let [ret_slot]: [StackVal; 1] = stack.try_into().map_err(|s: Vec<StackVal>| {
+        format!(
             "Noble native function `{fn_name}` must leave exactly 1 i64 result on stack (got {})",
-            stack.len()
-        ));
-    }
-    let ret_val = match stack.pop().unwrap() {
+            s.len()
+        )
+    })?;
+    let ret_val = match ret_slot {
         StackVal::I64(v) => v,
         other => {
             return Err(format!(
@@ -1021,7 +1014,11 @@ pub fn lower_noble_to_native_llvm_with_buffers(
         uses_loop_vec: builder.uses_loop_vec,
     };
     let x86_ir = render_llvm_module(X86_64_TRIPLE, X86_64_DATALAYOUT, &module_spec);
-    let arm_ir = render_llvm_module(AARCH64_DARWIN_TRIPLE, AARCH64_DARWIN_DATALAYOUT, &module_spec);
+    let arm_ir = render_llvm_module(
+        AARCH64_DARWIN_TRIPLE,
+        AARCH64_DARWIN_DATALAYOUT,
+        &module_spec,
+    );
     let llvm_audit = audit_lowered_llvm_provenance(&x86_ir, Some(&affine_cert))?;
 
     Ok(NobleNativeArtifacts {
@@ -1358,14 +1355,14 @@ pub fn lower_noble_module_to_native_llvm(
         let mut builder = LlvmSsaBuilder::new(def.num_buffers, &known_fns);
         builder.compile_exprs(&exprs, &mut stack)?;
 
-        if stack.len() != 1 {
-            return Err(format!(
+        let [ret_slot]: [StackVal; 1] = stack.try_into().map_err(|s: Vec<StackVal>| {
+            format!(
                 "Noble function `{}` must leave exactly 1 result on stack (got {})",
                 def.name,
-                stack.len()
-            ));
-        }
-        let ret_val = match (def.output, stack.pop().unwrap()) {
+                s.len()
+            )
+        })?;
+        let ret_val = match (def.output, ret_slot) {
             (ScalarTy::I64, StackVal::I64(v)) => v,
             (ScalarTy::F64, StackVal::F64(v)) => v,
             (exp, got) => {
@@ -1677,18 +1674,9 @@ __asm__(\n\
 /// streaming ELF (`--no-libc --stream-io`).
 pub fn run_build_nssa(args: &BuildNssaArgs) -> Result<serde_json::Value, String> {
     let t0 = Instant::now();
-    let llvm21_bin_dir = env_or(
-        "NOBLE_LLVM21_BIN_DIR",
-        "",
-    );
-    let clang_bin = env_or(
-        "NOBLE_CLANG_BIN",
-        "clang",
-    );
-    let lld_bin = env_or(
-        "NOBLE_LLD_BIN",
-        "ld.lld",
-    );
+    let llvm21_bin_dir = env_or("NOBLE_LLVM21_BIN_DIR", "");
+    let clang_bin = env_or("NOBLE_CLANG_BIN", "clang");
+    let lld_bin = env_or("NOBLE_LLD_BIN", "ld.lld");
 
     let src = std::fs::read_to_string(&args.nssa_path)
         .map_err(|e| format!("failed reading {}: {e}", args.nssa_path.display()))?;
@@ -1880,4 +1868,3 @@ pub fn run_build_nssa(args: &BuildNssaArgs) -> Result<serde_json::Value, String>
         "elapsed_ms": t0.elapsed().as_millis() as u64,
     }))
 }
-

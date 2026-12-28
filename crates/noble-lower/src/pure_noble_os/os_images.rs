@@ -16,23 +16,23 @@ use super::layout::*;
 use super::uefi_pe::{assemble_uefi_efi_main, audit_uefi_pe32_plus, emit_uefi_pe32_plus};
 use super::{
     BuildPureNobleOsArgs, CompiledPureNobleOsImage, PureNobleOsBuildReceipt,
+    PureNobleOsCalleeSummary,
 };
 
 // ============================================================================
 // 5. Public Entrypoints
 // ============================================================================
 
-/// Compile all 8 verified Pure Noble OS kernels and assemble the complete zero-C11,
-/// zero-Clang, zero-`ld.lld` PVH ELF64 image in memory (NOS-3 backwards-compatible mode).
-pub fn build_pure_noble_os_image() -> Result<CompiledPureNobleOsImage, CallError> {
-    let (verified_kernel_bytes, raw_linked_text_blake3, linked_text_blake3, callees) =
-        compile_pure_os_kernel_bytes()?;
-    let trampoline_bytes = assemble_pvh_trampoline()?;
-    let elf_bytes = emit_pvh_elf64(&trampoline_bytes, &verified_kernel_bytes)?;
-    audit_pure_noble_os_pvh_elf(&elf_bytes, &verified_kernel_bytes)?;
+fn base_compiled_image(
+    elf_bytes: Vec<u8>,
+    trampoline_bytes: Vec<u8>,
+    verified_kernel_bytes: Vec<u8>,
+    raw_linked_text_blake3: String,
+    linked_text_blake3: String,
+    callees: Vec<PureNobleOsCalleeSummary>,
+) -> CompiledPureNobleOsImage {
     let elf_blake3 = blake3::hash(&elf_bytes).to_hex().to_string();
-
-    Ok(CompiledPureNobleOsImage {
+    CompiledPureNobleOsImage {
         elf_bytes,
         trampoline_bytes,
         verified_kernel_bytes,
@@ -61,7 +61,37 @@ pub fn build_pure_noble_os_image() -> Result<CompiledPureNobleOsImage, CallError
         timer_irq_preemption_enabled: false,
         idt_vectors: 0,
         callees,
-    })
+    }
+}
+
+fn build_base_8kernel_image(
+    assemble_entry: fn() -> Result<Vec<u8>, CallError>,
+    emit_image: fn(&[u8], &[u8]) -> Result<Vec<u8>, CallError>,
+    audit_image: fn(&[u8], &[u8]) -> Result<(), CallError>,
+) -> Result<CompiledPureNobleOsImage, CallError> {
+    let (verified_kernel_bytes, raw_linked_text_blake3, linked_text_blake3, callees) =
+        compile_pure_os_kernel_bytes()?;
+    let trampoline_bytes = assemble_entry()?;
+    let elf_bytes = emit_image(&trampoline_bytes, &verified_kernel_bytes)?;
+    audit_image(&elf_bytes, &verified_kernel_bytes)?;
+    Ok(base_compiled_image(
+        elf_bytes,
+        trampoline_bytes,
+        verified_kernel_bytes,
+        raw_linked_text_blake3,
+        linked_text_blake3,
+        callees,
+    ))
+}
+
+/// Compile all 8 verified Pure Noble OS kernels and assemble the complete zero-C11,
+/// zero-Clang, zero-`ld.lld` PVH ELF64 image in memory (NOS-3 backwards-compatible mode).
+pub fn build_pure_noble_os_image() -> Result<CompiledPureNobleOsImage, CallError> {
+    build_base_8kernel_image(
+        assemble_pvh_trampoline,
+        emit_pvh_elf64,
+        audit_pure_noble_os_pvh_elf,
+    )
 }
 
 /// Compile all 10 verified Pure Noble OS kernels (`48,444 B` Lean-proved machine code) and assemble
@@ -89,38 +119,21 @@ pub fn build_pure_noble_os_virtio_image() -> Result<CompiledPureNobleOsImage, Ca
         &blk_ring_bytes,
         idt_stubs_off,
     )?;
-    let elf_blake3 = blake3::hash(&elf_bytes).to_hex().to_string();
 
-    Ok(CompiledPureNobleOsImage {
+    let mut img = base_compiled_image(
         elf_bytes,
         trampoline_bytes,
         verified_kernel_bytes,
-        net_frame_kernel_bytes: Some(net_frame_bytes),
-        blk_ring_kernel_bytes: Some(blk_ring_bytes),
-        blake3_auth_kernel_bytes: None,
-        cap_policy_kernel_bytes: None,
-        smp_sched_kernel_bytes: None,
-        aead_chacha_kernel_bytes: None,
-        merkle_cafs_kernel_bytes: None,
-        gossip_peer_kernel_bytes: None,
-        nvme_queue_kernel_bytes: None,
-        gpu_compositor_kernel_bytes: None,
         raw_linked_text_blake3,
         linked_text_blake3,
-        elf_blake3,
-        virtio_blk_driver_enabled: true,
-        virtio_net_mesh_enabled: true,
-        boot_rx_self_verify_enabled: false,
-        crypto_mesh_auth_enabled: false,
-        noble_core_policy_enabled: false,
-        code_over_wire_wx_enabled: false,
-        smp_sched_enabled: false,
-        nvme_driver_enabled: false,
-        gpu_framebuffer_enabled: false,
-        timer_irq_preemption_enabled: false,
-        idt_vectors: NOS4_IDT_VECTORS,
         callees,
-    })
+    );
+    img.net_frame_kernel_bytes = Some(net_frame_bytes);
+    img.blk_ring_kernel_bytes = Some(blk_ring_bytes);
+    img.virtio_blk_driver_enabled = true;
+    img.virtio_net_mesh_enabled = true;
+    img.idt_vectors = NOS4_IDT_VECTORS;
+    Ok(img)
 }
 
 /// Compile all 13 verified Pure Noble OS kernels (`62,988 B` Lean-proved machine code, `> 94%`
@@ -154,38 +167,29 @@ pub fn build_pure_noble_os_nos7_image() -> Result<CompiledPureNobleOsImage, Call
     };
     let elf_bytes = emit_nos7_pvh_elf64(&payloads)?;
     audit_nos7_pvh_elf(&elf_bytes, &payloads)?;
-    let elf_blake3 = blake3::hash(&elf_bytes).to_hex().to_string();
 
-    Ok(CompiledPureNobleOsImage {
+    let mut img = base_compiled_image(
         elf_bytes,
         trampoline_bytes,
         verified_kernel_bytes,
-        net_frame_kernel_bytes: Some(net_frame_bytes),
-        blk_ring_kernel_bytes: Some(blk_ring_bytes),
-        blake3_auth_kernel_bytes: Some(nos7_extra.blake3_auth),
-        cap_policy_kernel_bytes: Some(nos7_extra.cap_policy),
-        smp_sched_kernel_bytes: Some(nos7_extra.smp_sched),
-        aead_chacha_kernel_bytes: None,
-        merkle_cafs_kernel_bytes: None,
-        gossip_peer_kernel_bytes: None,
-        nvme_queue_kernel_bytes: None,
-        gpu_compositor_kernel_bytes: None,
         raw_linked_text_blake3,
         linked_text_blake3,
-        elf_blake3,
-        virtio_blk_driver_enabled: true,
-        virtio_net_mesh_enabled: true,
-        boot_rx_self_verify_enabled: true,
-        crypto_mesh_auth_enabled: true,
-        noble_core_policy_enabled: true,
-        code_over_wire_wx_enabled: true,
-        smp_sched_enabled: true,
-        nvme_driver_enabled: false,
-        gpu_framebuffer_enabled: false,
-        timer_irq_preemption_enabled: false,
-        idt_vectors: NOS4_IDT_VECTORS,
         callees,
-    })
+    );
+    img.net_frame_kernel_bytes = Some(net_frame_bytes);
+    img.blk_ring_kernel_bytes = Some(blk_ring_bytes);
+    img.blake3_auth_kernel_bytes = Some(nos7_extra.blake3_auth);
+    img.cap_policy_kernel_bytes = Some(nos7_extra.cap_policy);
+    img.smp_sched_kernel_bytes = Some(nos7_extra.smp_sched);
+    img.virtio_blk_driver_enabled = true;
+    img.virtio_net_mesh_enabled = true;
+    img.boot_rx_self_verify_enabled = true;
+    img.crypto_mesh_auth_enabled = true;
+    img.noble_core_policy_enabled = true;
+    img.code_over_wire_wx_enabled = true;
+    img.smp_sched_enabled = true;
+    img.idt_vectors = NOS4_IDT_VECTORS;
+    Ok(img)
 }
 
 /// Compile all 16 verified Pure Noble OS kernels (`75,205 B` Lean-proved machine code) and assemble
@@ -209,53 +213,46 @@ pub fn build_pure_noble_os_nos10_image() -> Result<CompiledPureNobleOsImage, Cal
     let (cfg_page, strs) = build_nos10_config_page(&verified_kernel_bytes)?;
     let (trampoline_bytes, idt_stubs_off) = assemble_nos10_trampoline(&strs)?;
     let payloads = Nos10ElfPayloads {
-        trampoline: &trampoline_bytes,
-        verified_kernel: &verified_kernel_bytes,
-        net_frame_kernel: &net_frame_bytes,
-        blk_ring_kernel: &blk_ring_bytes,
-        blake3_auth_kernel: &nos7_extra.blake3_auth,
-        cap_policy_kernel: &nos7_extra.cap_policy,
-        smp_sched_kernel: &nos7_extra.smp_sched,
+        base: Nos7ElfPayloads {
+            trampoline: &trampoline_bytes,
+            verified_kernel: &verified_kernel_bytes,
+            net_frame_kernel: &net_frame_bytes,
+            blk_ring_kernel: &blk_ring_bytes,
+            blake3_auth_kernel: &nos7_extra.blake3_auth,
+            cap_policy_kernel: &nos7_extra.cap_policy,
+            smp_sched_kernel: &nos7_extra.smp_sched,
+            cfg_page: &cfg_page,
+            idt_stubs_off,
+        },
         aead_chacha_kernel: &nos10_extra.aead_chacha,
         merkle_cafs_kernel: &nos10_extra.merkle_cafs,
         gossip_peer_kernel: &nos10_extra.gossip_peer,
-        cfg_page: &cfg_page,
-        idt_stubs_off,
     };
     let elf_bytes = emit_nos10_pvh_elf64(&payloads)?;
     audit_nos10_pvh_elf(&elf_bytes, &payloads)?;
-    let elf_blake3 = blake3::hash(&elf_bytes).to_hex().to_string();
 
-    Ok(CompiledPureNobleOsImage {
+    let mut img = base_compiled_image(
         elf_bytes,
         trampoline_bytes,
         verified_kernel_bytes,
-        net_frame_kernel_bytes: Some(net_frame_bytes),
-        blk_ring_kernel_bytes: Some(blk_ring_bytes),
-        blake3_auth_kernel_bytes: Some(nos7_extra.blake3_auth),
-        cap_policy_kernel_bytes: Some(nos7_extra.cap_policy),
-        smp_sched_kernel_bytes: Some(nos7_extra.smp_sched),
-        aead_chacha_kernel_bytes: Some(nos10_extra.aead_chacha),
-        merkle_cafs_kernel_bytes: Some(nos10_extra.merkle_cafs),
-        gossip_peer_kernel_bytes: Some(nos10_extra.gossip_peer),
-        nvme_queue_kernel_bytes: None,
-        gpu_compositor_kernel_bytes: None,
         raw_linked_text_blake3,
         linked_text_blake3,
-        elf_blake3,
-        virtio_blk_driver_enabled: false,
-        virtio_net_mesh_enabled: false,
-        boot_rx_self_verify_enabled: true,
-        crypto_mesh_auth_enabled: true,
-        noble_core_policy_enabled: true,
-        code_over_wire_wx_enabled: false,
-        smp_sched_enabled: true,
-        nvme_driver_enabled: false,
-        gpu_framebuffer_enabled: false,
-        timer_irq_preemption_enabled: false,
-        idt_vectors: NOS4_IDT_VECTORS,
         callees,
-    })
+    );
+    img.net_frame_kernel_bytes = Some(net_frame_bytes);
+    img.blk_ring_kernel_bytes = Some(blk_ring_bytes);
+    img.blake3_auth_kernel_bytes = Some(nos7_extra.blake3_auth);
+    img.cap_policy_kernel_bytes = Some(nos7_extra.cap_policy);
+    img.smp_sched_kernel_bytes = Some(nos7_extra.smp_sched);
+    img.aead_chacha_kernel_bytes = Some(nos10_extra.aead_chacha);
+    img.merkle_cafs_kernel_bytes = Some(nos10_extra.merkle_cafs);
+    img.gossip_peer_kernel_bytes = Some(nos10_extra.gossip_peer);
+    img.boot_rx_self_verify_enabled = true;
+    img.crypto_mesh_auth_enabled = true;
+    img.noble_core_policy_enabled = true;
+    img.smp_sched_enabled = true;
+    img.idt_vectors = NOS4_IDT_VECTORS;
+    Ok(img)
 }
 
 /// Compile all 11 verified Pure Noble OS kernels (`52,610 B` Lean-proved machine code) and assemble
@@ -288,80 +285,34 @@ pub fn build_pure_noble_os_r5_hw_image() -> Result<CompiledPureNobleOsImage, Cal
     };
     let elf_bytes = emit_r5_hw_pvh_elf64(&payloads)?;
     audit_r5_hw_pvh_elf(&elf_bytes, &payloads)?;
-    let elf_blake3 = blake3::hash(&elf_bytes).to_hex().to_string();
 
-    Ok(CompiledPureNobleOsImage {
+    let mut img = base_compiled_image(
         elf_bytes,
         trampoline_bytes,
         verified_kernel_bytes,
-        net_frame_kernel_bytes: None,
-        blk_ring_kernel_bytes: None,
-        blake3_auth_kernel_bytes: Some(r5_extra.blake3_auth),
-        cap_policy_kernel_bytes: None,
-        smp_sched_kernel_bytes: None,
-        aead_chacha_kernel_bytes: None,
-        merkle_cafs_kernel_bytes: None,
-        gossip_peer_kernel_bytes: None,
-        nvme_queue_kernel_bytes: Some(r5_extra.nvme_queue),
-        gpu_compositor_kernel_bytes: Some(r5_extra.gpu_compositor),
         raw_linked_text_blake3,
         linked_text_blake3,
-        elf_blake3,
-        virtio_blk_driver_enabled: false,
-        virtio_net_mesh_enabled: false,
-        boot_rx_self_verify_enabled: true,
-        crypto_mesh_auth_enabled: false,
-        noble_core_policy_enabled: false,
-        code_over_wire_wx_enabled: false,
-        smp_sched_enabled: false,
-        nvme_driver_enabled: true,
-        gpu_framebuffer_enabled: true,
-        timer_irq_preemption_enabled: true,
-        idt_vectors: R5_IDT_VECTORS,
         callees,
-    })
+    );
+    img.blake3_auth_kernel_bytes = Some(r5_extra.blake3_auth);
+    img.nvme_queue_kernel_bytes = Some(r5_extra.nvme_queue);
+    img.gpu_compositor_kernel_bytes = Some(r5_extra.gpu_compositor);
+    img.boot_rx_self_verify_enabled = true;
+    img.nvme_driver_enabled = true;
+    img.gpu_framebuffer_enabled = true;
+    img.timer_irq_preemption_enabled = true;
+    img.idt_vectors = R5_IDT_VECTORS;
+    Ok(img)
 }
 
 /// Compile the 8-kernel (`41,219 B`) Pure Noble OS kernel and emit a spec-valid, strict W^X
 /// x86-64 UEFI PE32+ executable (`*.efi`) directly in pure Rust (0 C11, 0 Clang, 0 `lld-link`).
 pub fn build_pure_noble_os_uefi_image() -> Result<CompiledPureNobleOsImage, CallError> {
-    let (verified_kernel_bytes, raw_linked_text_blake3, linked_text_blake3, callees) =
-        compile_pure_os_kernel_bytes()?;
-    let efi_main = assemble_uefi_efi_main()?;
-    let pe_bytes = emit_uefi_pe32_plus(&efi_main, &verified_kernel_bytes)?;
-    audit_uefi_pe32_plus(&pe_bytes, &verified_kernel_bytes)?;
-    let elf_blake3 = blake3::hash(&pe_bytes).to_hex().to_string();
-
-    Ok(CompiledPureNobleOsImage {
-        elf_bytes: pe_bytes,
-        trampoline_bytes: efi_main,
-        verified_kernel_bytes,
-        net_frame_kernel_bytes: None,
-        blk_ring_kernel_bytes: None,
-        blake3_auth_kernel_bytes: None,
-        cap_policy_kernel_bytes: None,
-        smp_sched_kernel_bytes: None,
-        aead_chacha_kernel_bytes: None,
-        merkle_cafs_kernel_bytes: None,
-        gossip_peer_kernel_bytes: None,
-        nvme_queue_kernel_bytes: None,
-        gpu_compositor_kernel_bytes: None,
-        raw_linked_text_blake3,
-        linked_text_blake3,
-        elf_blake3,
-        virtio_blk_driver_enabled: false,
-        virtio_net_mesh_enabled: false,
-        boot_rx_self_verify_enabled: false,
-        crypto_mesh_auth_enabled: false,
-        noble_core_policy_enabled: false,
-        code_over_wire_wx_enabled: false,
-        smp_sched_enabled: false,
-        nvme_driver_enabled: false,
-        gpu_framebuffer_enabled: false,
-        timer_irq_preemption_enabled: false,
-        idt_vectors: 0,
-        callees,
-    })
+    build_base_8kernel_image(
+        assemble_uefi_efi_main,
+        emit_uefi_pe32_plus,
+        audit_uefi_pe32_plus,
+    )
 }
 
 pub(super) fn write_image_and_receipt(
@@ -401,7 +352,8 @@ pub(super) fn write_image_and_receipt(
         + img.gpu_compositor_kernel_bytes.as_ref().map_or(0, Vec::len);
     let verified_total_len = img.verified_kernel_bytes.len() + extra_len;
     let total_code = (tramp_len + verified_total_len) as f64;
-    let verified_code_pct = (((verified_total_len as f64) / total_code) * 100_000.0).round() / 1000.0;
+    let verified_code_pct =
+        (((verified_total_len as f64) / total_code) * 100_000.0).round() / 1000.0;
 
     Ok(PureNobleOsBuildReceipt {
         status: "ok".to_string(),
@@ -456,24 +408,21 @@ pub fn run_build_pure_noble_os_with_virtio(
 pub fn run_build_pure_noble_os_nos7(
     args: &BuildPureNobleOsArgs,
 ) -> Result<PureNobleOsBuildReceipt, CallError> {
-    let img = build_pure_noble_os_nos7_image()?;
-    write_image_and_receipt(args, img)
+    write_image_and_receipt(args, build_pure_noble_os_nos7_image()?)
 }
 
 /// Build and write the standalone NOS-10 16-kernel (`75,205 B`) Pure Noble OS PVH ELF64 binary to disk.
 pub fn run_build_pure_noble_os_nos10(
     args: &BuildPureNobleOsArgs,
 ) -> Result<PureNobleOsBuildReceipt, CallError> {
-    let img = build_pure_noble_os_nos10_image()?;
-    write_image_and_receipt(args, img)
+    write_image_and_receipt(args, build_pure_noble_os_nos10_image()?)
 }
 
 /// Build and write the standalone zero-C11 Bare-Metal UEFI PE32+ (`*.efi`) image to disk.
 pub fn run_build_pure_noble_os_uefi(
     args: &BuildPureNobleOsArgs,
 ) -> Result<PureNobleOsBuildReceipt, CallError> {
-    let img = build_pure_noble_os_uefi_image()?;
-    write_image_and_receipt(args, img)
+    write_image_and_receipt(args, build_pure_noble_os_uefi_image()?)
 }
 
 /// Build and write the standalone Round 5 Track 3 (`--r5-hw`) 11-kernel (`52,610 B`) Pure Noble OS
@@ -481,8 +430,7 @@ pub fn run_build_pure_noble_os_uefi(
 pub fn run_build_pure_noble_os_r5_hw(
     args: &BuildPureNobleOsArgs,
 ) -> Result<PureNobleOsBuildReceipt, CallError> {
-    let img = build_pure_noble_os_r5_hw_image()?;
-    write_image_and_receipt(args, img)
+    write_image_and_receipt(args, build_pure_noble_os_r5_hw_image()?)
 }
 
 /// Build and write the standalone Pure Noble OS image to disk and return a structured receipt.
@@ -496,19 +444,19 @@ pub fn run_build_pure_noble_os_r5_hw(
 pub fn run_build_pure_noble_os(
     args: &BuildPureNobleOsArgs,
 ) -> Result<PureNobleOsBuildReceipt, CallError> {
-    if std::env::args().any(|a| a == "--r5-hw") {
-        return run_build_pure_noble_os_r5_hw(args);
+    type ModeRunner = fn(&BuildPureNobleOsArgs) -> Result<PureNobleOsBuildReceipt, CallError>;
+    const MODE_DISPATCH: [(&str, ModeRunner); 4] = [
+        ("--r5-hw", run_build_pure_noble_os_r5_hw),
+        ("--uefi", run_build_pure_noble_os_uefi),
+        ("--nos10", run_build_pure_noble_os_nos10),
+        ("--nos7", run_build_pure_noble_os_nos7),
+    ];
+    let cli_args: Vec<String> = std::env::args().collect();
+    for (flag, runner) in MODE_DISPATCH {
+        if cli_args.iter().any(|a| a == flag) {
+            return runner(args);
+        }
     }
-    if std::env::args().any(|a| a == "--uefi") {
-        return run_build_pure_noble_os_uefi(args);
-    }
-    if std::env::args().any(|a| a == "--nos10") {
-        return run_build_pure_noble_os_nos10(args);
-    }
-    if std::env::args().any(|a| a == "--nos7") {
-        return run_build_pure_noble_os_nos7(args);
-    }
-    let enable_virtio = std::env::args().any(|a| a == "--virtio" || a == "--nos4");
+    let enable_virtio = cli_args.iter().any(|a| a == "--virtio" || a == "--nos4");
     run_build_pure_noble_os_with_virtio(args, enable_virtio)
 }
-

@@ -22,91 +22,47 @@ pub(super) fn write_u16_le(buf: &mut [u8], off: usize, val: u16) {
     buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
 }
 
-pub(super) fn read_u16_le(buf: &[u8], off: usize) -> Result<u16, CallError> {
+fn read_le_array<const N: usize>(buf: &[u8], off: usize, kind: &str) -> Result<[u8; N], CallError> {
     let slice = buf
-        .get(off..off + 2)
-        .ok_or_else(|| CallError::new("E_PURE_OS_ELF_AUDIT", "truncated u16 read"))?;
-    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+        .get(off..off + N)
+        .ok_or_else(|| CallError::new("E_PURE_OS_ELF_AUDIT", format!("truncated {kind} read")))?;
+    let mut out = [0u8; N];
+    out.copy_from_slice(slice);
+    Ok(out)
+}
+
+pub(super) fn read_u16_le(buf: &[u8], off: usize) -> Result<u16, CallError> {
+    Ok(u16::from_le_bytes(read_le_array(buf, off, "u16")?))
 }
 
 pub(super) fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, CallError> {
-    let slice = buf
-        .get(off..off + 4)
-        .ok_or_else(|| CallError::new("E_PURE_OS_ELF_AUDIT", "truncated u32 read"))?;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    Ok(u32::from_le_bytes(read_le_array(buf, off, "u32")?))
 }
 
 pub(super) fn read_u64_le(buf: &[u8], off: usize) -> Result<u64, CallError> {
-    let slice = buf
-        .get(off..off + 8)
-        .ok_or_else(|| CallError::new("E_PURE_OS_ELF_AUDIT", "truncated u64 read"))?;
-    Ok(u64::from_le_bytes([
-        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-    ]))
+    Ok(u64::from_le_bytes(read_le_array(buf, off, "u64")?))
 }
 
+const NOS3_WX_PT_SPEC: NosStaticWxPageTablesSpec = NosStaticWxPageTablesSpec {
+    rw_load_filesz: RW_LOAD_FILESZ,
+    pdpt_vaddr: PDPT_VADDR,
+    pd_vaddr: PD_VADDR,
+    pt_vaddr: PT_VADDR,
+    rx_load_pages: 12,
+    stack_guard_page_idx: 27,
+    rw_load_mem_pages: 20,
+    gdt_vaddr: GDT_VADDR,
+    idt_vaddr: 0,
+    idt_vectors: 0,
+};
+
 pub(super) fn populate_static_wx_page_tables_and_gdt(rw_segment: &mut [u8]) {
-    debug_assert_eq!(rw_segment.len(), RW_LOAD_FILESZ);
-
-    // Page 0 of RW segment (0x0020_C000): PML4
-    // Entry 0 -> PDPT at 0x0020_D000 (P=1, RW=1, NX=0; strict W^X enforced at leaf PTEs)
-    write_u64_le(rw_segment, 0, PDPT_VADDR | PTE_PRESENT | PTE_WRITABLE);
-
-    // Page 1 of RW segment (0x0020_D000): PDPT
-    // Entry 0 -> PD at 0x0020_E000 (P=1, RW=1, NX=0)
-    write_u64_le(rw_segment, PAGE_SIZE, PD_VADDR | PTE_PRESENT | PTE_WRITABLE);
-
-    // Page 2 of RW segment (0x0020_E000): PD
-    // Entry 0: 0x0000_0000..0x0020_0000 (2 MiB identity page, P=1, RW=1, PS=1, NX=1) for PVH boot info
-    write_u64_le(
+    populate_nos_static_wx_page_tables_gdt_idt_cfg_with_spec(
         rw_segment,
-        2 * PAGE_SIZE,
-        PTE_PRESENT | PTE_WRITABLE | PTE_PS_2M | PTE_NX,
+        &NOS3_WX_PT_SPEC,
+        None,
+        |_| 0,
     );
-    // Entry 1: 0x0020_0000..0x0040_0000 -> 4 KiB PT at 0x0020_F000 (P=1, RW=1, NX=0)
-    write_u64_le(
-        rw_segment,
-        2 * PAGE_SIZE + 8,
-        PT_VADDR | PTE_PRESENT | PTE_WRITABLE,
-    );
-
-    // Page 3 of RW segment (0x0020_F000): 4 KiB PT for 0x0020_0000..0x0040_0000
-    let pt_off = 3 * PAGE_SIZE;
-    // Pages 0..12 (0x0020_0000..0x0020_C000): strict hardware R+X (P=1, RW=0, NX=0)
-    for i in 0..12usize {
-        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
-        write_u64_le(rw_segment, pt_off + i * 8, paddr | PTE_PRESENT);
-    }
-    // Pages 12..27 (0x0020_C000..0x0021_B000): strict hardware R+W+NX (P=1, RW=1, NX=1)
-    for i in 12..27usize {
-        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
-        write_u64_le(
-            rw_segment,
-            pt_off + i * 8,
-            paddr | PTE_PRESENT | PTE_WRITABLE | PTE_NX,
-        );
-    }
-    // Page 27 (0x0021_B000): UNMAPPED P=0 hardware stack guard page (remains 0)
-    write_u64_le(rw_segment, pt_off + 27 * 8, 0);
-
-    // Pages 28..32 (0x0021_C000..0x0022_0000): 16 KiB Ring-0 stack, strict R+W+NX
-    for i in 28..32usize {
-        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
-        write_u64_le(
-            rw_segment,
-            pt_off + i * 8,
-            paddr | PTE_PRESENT | PTE_WRITABLE | PTE_NX,
-        );
-    }
-
-    // Page 4 of RW segment (0x0021_0000): 64-bit GDT + GDTR descriptor
-    let gdt_off = 4 * PAGE_SIZE;
-    write_u64_le(rw_segment, gdt_off, 0x0000_0000_0000_0000); // 0x00: null
-    write_u64_le(rw_segment, gdt_off + 8, 0x00af_9a00_0000_ffff); // 0x08: 64-bit Ring-0 code (RX)
-    write_u64_le(rw_segment, gdt_off + 16, 0x00cf_9200_0000_ffff); // 0x10: 64-bit Ring-0 data (RW)
-                                                                   // GDTR at 0x0021_0018 (limit = 23, base = 0x0021_0000)
-    write_u16_le(rw_segment, gdt_off + 24, 23);
-    write_u64_le(rw_segment, gdt_off + 26, GDT_VADDR);
 }
 
 pub(crate) struct PvhElf64LayoutSpec<'a> {
@@ -201,6 +157,180 @@ pub(crate) fn emit_pvh_elf64_with_spec(
     elf
 }
 
+pub(super) fn audit_elf64_exec_header(
+    elf_bytes: &[u8],
+    err_code: &'static str,
+    ident_err: &str,
+    exec_err: &str,
+    entry_err: &str,
+) -> Result<(usize, usize, usize), CallError> {
+    if elf_bytes.len() < 64
+        || elf_bytes[0..4] != ELF_MAGIC
+        || elf_bytes[4] != ELFCLASS64
+        || elf_bytes[5] != ELFDATA2LSB
+        || elf_bytes[6] != EV_CURRENT
+    {
+        return Err(CallError::new(err_code, ident_err));
+    }
+    if read_u16_le(elf_bytes, 16)? != ET_EXEC || read_u16_le(elf_bytes, 18)? != EM_X86_64 {
+        return Err(CallError::new(err_code, exec_err));
+    }
+    if read_u64_le(elf_bytes, 24)? != RX_LOAD_VADDR {
+        return Err(CallError::new(err_code, entry_err));
+    }
+    let phoff = read_u64_le(elf_bytes, 32)? as usize;
+    let phentsize = read_u16_le(elf_bytes, 54)? as usize;
+    let phnum = read_u16_le(elf_bytes, 56)? as usize;
+    Ok((phoff, phentsize, phnum))
+}
+
+fn audit_phdr_geometry(
+    phentsize: usize,
+    phnum: usize,
+    exact_phnum: Option<usize>,
+    err_code: &'static str,
+    msg: impl FnOnce() -> String,
+) -> Result<(), CallError> {
+    let bad_count = match exact_phnum {
+        Some(expected) => phnum != expected,
+        None => phnum == 0,
+    };
+    if phentsize != 56 || bad_count {
+        return Err(CallError::new(err_code, msg()));
+    }
+    Ok(())
+}
+
+fn check_segment_file_bounds(
+    elf_len: usize,
+    p_offset: u64,
+    p_filesz: u64,
+    overflow_msg: &str,
+    bounds_msg: impl FnOnce() -> String,
+) -> Result<usize, CallError> {
+    let file_end = (p_offset as usize)
+        .checked_add(p_filesz as usize)
+        .ok_or_else(|| CallError::new("E_PURE_OS_ELF_AUDIT", overflow_msg))?;
+    if file_end > elf_len {
+        return Err(CallError::new("E_PURE_OS_ELF_AUDIT", bounds_msg()));
+    }
+    Ok(file_end)
+}
+
+fn audit_pt_load_wx(p_flags: u32, msg: impl FnOnce() -> String) -> Result<(), CallError> {
+    if (p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {
+        return Err(CallError::new("E_PURE_OS_WX_VIOLATION", msg()));
+    }
+    Ok(())
+}
+
+fn audit_pt_load_identity_4k(
+    p_vaddr: u64,
+    p_paddr: u64,
+    p_offset: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+    msg: impl FnOnce() -> String,
+) -> Result<(), CallError> {
+    if p_paddr != p_vaddr
+        || !p_vaddr.is_multiple_of(PAGE_SIZE as u64)
+        || !p_offset.is_multiple_of(PAGE_SIZE as u64)
+        || p_align != PAGE_SIZE as u64
+        || p_memsz < p_filesz
+    {
+        return Err(CallError::new("E_PURE_OS_ELF_AUDIT", msg()));
+    }
+    Ok(())
+}
+
+fn push_non_overlapping_load_range(
+    ranges: &mut Vec<(u64, u64)>,
+    lo: u64,
+    hi: u64,
+    msg: impl FnOnce() -> String,
+) -> Result<(), CallError> {
+    if ranges
+        .iter()
+        .any(|&(prev_lo, prev_hi)| lo < prev_hi && prev_lo < hi)
+    {
+        return Err(CallError::new("E_PURE_OS_ELF_AUDIT", msg()));
+    }
+    ranges.push((lo, hi));
+    Ok(())
+}
+
+pub(super) fn audit_pt_rx_pages(
+    pt_slice: &[u8],
+    rx_pages: usize,
+    err_code: &'static str,
+    msg: impl Fn(usize, u64) -> String,
+) -> Result<(), CallError> {
+    for i in 0..rx_pages {
+        let pte = read_u64_le(pt_slice, i * 8)?;
+        if (pte & PTE_PRESENT) == 0 || (pte & PTE_WRITABLE) != 0 || (pte & PTE_NX) != 0 {
+            return Err(CallError::new(err_code, msg(i, pte)));
+        }
+    }
+    Ok(())
+}
+
+fn audit_pt_rw_nx_pages(
+    pt_slice: &[u8],
+    pages: std::ops::Range<usize>,
+    msg: impl Fn(usize, u64) -> String,
+) -> Result<(), CallError> {
+    for i in pages {
+        let pte = read_u64_le(pt_slice, i * 8)?;
+        if (pte & PTE_PRESENT) == 0 || (pte & PTE_WRITABLE) == 0 || (pte & PTE_NX) == 0 {
+            return Err(CallError::new("E_PURE_OS_PAGETABLE_WX", msg(i, pte)));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn audit_pt_guard_page(
+    pt_slice: &[u8],
+    guard_idx: usize,
+    require_zero: bool,
+    msg: impl FnOnce(u64) -> String,
+) -> Result<(), CallError> {
+    let guard_pte = read_u64_le(pt_slice, guard_idx * 8)?;
+    let bad = if require_zero {
+        guard_pte != 0
+    } else {
+        (guard_pte & PTE_PRESENT) != 0
+    };
+    if bad {
+        return Err(CallError::new("E_PURE_OS_GUARD_PAGE", msg(guard_pte)));
+    }
+    Ok(())
+}
+
+pub(super) fn audit_idt_gates(
+    idt_slice: &[u8],
+    vectors: usize,
+    mut expected_target: impl FnMut(usize) -> u64,
+    msg: impl Fn(usize, u16, u8, u64) -> String,
+) -> Result<(), CallError> {
+    for vec in 0..vectors {
+        let gate = vec * 16;
+        let lo = u64::from(read_u16_le(idt_slice, gate)?);
+        let sel = read_u16_le(idt_slice, gate + 2)?;
+        let attr = idt_slice[gate + 5];
+        let mid = u64::from(read_u16_le(idt_slice, gate + 6)?);
+        let hi = u64::from(read_u32_le(idt_slice, gate + 8)?);
+        let target = lo | (mid << 16) | (hi << 32);
+        if sel != 0x0008 || attr != 0x8e || target != expected_target(vec) {
+            return Err(CallError::new(
+                "E_PURE_OS_IDT_AUDIT",
+                msg(vec, sel, attr, target),
+            ));
+        }
+    }
+    Ok(())
+}
+
 struct PvhElfAuditSpec<'a> {
     label: &'a str,
     separate_small_header_err: bool,
@@ -222,30 +352,17 @@ fn audit_pvh_elf_with_spec(elf_bytes: &[u8], spec: &PvhElfAuditSpec<'_>) -> Resu
             "ELF smaller than 64-byte header",
         ));
     }
-    if elf_bytes.len() < 64
-        || elf_bytes[0..4] != ELF_MAGIC
-        || elf_bytes[4] != ELFCLASS64
-        || elf_bytes[5] != ELFDATA2LSB
-        || elf_bytes[6] != EV_CURRENT
-        || read_u16_le(elf_bytes, 16)? != ET_EXEC
-        || read_u16_le(elf_bytes, 18)? != EM_X86_64
-        || read_u64_le(elf_bytes, 24)? != RX_LOAD_VADDR
-    {
-        return Err(CallError::new(
-            "E_PURE_OS_ELF_AUDIT",
-            format!("invalid {label} ELF64 header"),
-        ));
-    }
-
-    let phoff = read_u64_le(elf_bytes, 32)? as usize;
-    let phentsize = read_u16_le(elf_bytes, 54)? as usize;
-    let phnum = read_u16_le(elf_bytes, 56)? as usize;
-    if phentsize != 56 || phnum != 3 {
-        return Err(CallError::new(
-            "E_PURE_OS_ELF_AUDIT",
-            format!("unexpected {label} program header count"),
-        ));
-    }
+    let header_err = format!("invalid {label} ELF64 header");
+    let (phoff, phentsize, phnum) = audit_elf64_exec_header(
+        elf_bytes,
+        "E_PURE_OS_ELF_AUDIT",
+        &header_err,
+        &header_err,
+        &header_err,
+    )?;
+    audit_phdr_geometry(phentsize, phnum, Some(3), "E_PURE_OS_ELF_AUDIT", || {
+        format!("unexpected {label} program header count")
+    })?;
 
     let mut rx_file_off: Option<usize> = None;
     let mut rw_file_off: Option<usize> = None;
@@ -260,25 +377,22 @@ fn audit_pvh_elf_with_spec(elf_bytes: &[u8], spec: &PvhElfAuditSpec<'_>) -> Resu
         let p_paddr = read_u64_le(elf_bytes, base + 24)?;
         let p_filesz = read_u64_le(elf_bytes, base + 32)?;
         let p_memsz = read_u64_le(elf_bytes, base + 40)?;
-        let file_end = (p_offset as usize)
-            .checked_add(p_filesz as usize)
-            .ok_or_else(|| CallError::new("E_PURE_OS_ELF_AUDIT", "segment range overflow"))?;
-        if file_end > elf_bytes.len() {
-            let msg = if spec.prefix_bounds_and_note_err {
-                format!("{label} segment exceeds ELF bounds")
-            } else {
-                "segment exceeds ELF bounds".to_string()
-            };
-            return Err(CallError::new("E_PURE_OS_ELF_AUDIT", msg));
-        }
+        let file_end = check_segment_file_bounds(
+            elf_bytes.len(),
+            p_offset,
+            p_filesz,
+            "segment range overflow",
+            || {
+                if spec.prefix_bounds_and_note_err {
+                    format!("{label} segment exceeds ELF bounds")
+                } else {
+                    "segment exceeds ELF bounds".to_string()
+                }
+            },
+        )?;
 
         if p_type == PT_LOAD {
-            if (p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {
-                return Err(CallError::new(
-                    "E_PURE_OS_WX_VIOLATION",
-                    format!("{label} PT_LOAD[{idx}] violates W^X"),
-                ));
-            }
+            audit_pt_load_wx(p_flags, || format!("{label} PT_LOAD[{idx}] violates W^X"))?;
             if p_vaddr != p_paddr || p_memsz < p_filesz {
                 return Err(CallError::new(
                     "E_PURE_OS_ELF_AUDIT",
@@ -343,75 +457,46 @@ fn audit_pvh_elf_with_spec(elf_bytes: &[u8], spec: &PvhElfAuditSpec<'_>) -> Resu
         }
     }
 
-    let pt_off = rw_off + 3 * PAGE_SIZE;
-    for i in 0..spec.rx_load_pages {
-        let pte = read_u64_le(elf_bytes, pt_off + i * 8)?;
-        if (pte & PTE_PRESENT) == 0 || (pte & PTE_WRITABLE) != 0 || (pte & PTE_NX) != 0 {
-            return Err(CallError::new(
-                "E_PURE_OS_PAGETABLE_WX",
-                format!("{label} RX page {i} PTE 0x{pte:016x} failed strict P=1,RW=0,NX=0"),
-            ));
-        }
-    }
-    for i in spec.rx_load_pages..spec.stack_guard_page_idx {
-        let pte = read_u64_le(elf_bytes, pt_off + i * 8)?;
-        if (pte & PTE_PRESENT) == 0 || (pte & PTE_WRITABLE) == 0 || (pte & PTE_NX) == 0 {
-            return Err(CallError::new(
-                "E_PURE_OS_PAGETABLE_WX",
-                format!("{label} RW page {i} PTE 0x{pte:016x} failed strict P=1,RW=1,NX=1"),
-            ));
-        }
-    }
-    let guard_pte = read_u64_le(elf_bytes, pt_off + spec.stack_guard_page_idx * 8)?;
-    if (guard_pte & PTE_PRESENT) != 0 {
-        return Err(CallError::new(
-            "E_PURE_OS_GUARD_PAGE",
-            format!("{label} stack guard page PTE 0x{guard_pte:016x} MUST be unmapped (P=0)"),
-        ));
-    }
-    for i in (spec.stack_guard_page_idx + 1)..(spec.rx_load_pages + spec.rw_load_mem_pages) {
-        let pte = read_u64_le(elf_bytes, pt_off + i * 8)?;
-        if (pte & PTE_PRESENT) == 0 || (pte & PTE_WRITABLE) == 0 || (pte & PTE_NX) == 0 {
-            return Err(CallError::new(
-                "E_PURE_OS_PAGETABLE_WX",
-                format!("{label} stack page {i} PTE 0x{pte:016x} failed strict P=1,RW=1,NX=1"),
-            ));
-        }
-    }
+    let pt_slice = &elf_bytes[rw_off + 3 * PAGE_SIZE..];
+    audit_pt_rx_pages(
+        pt_slice,
+        spec.rx_load_pages,
+        "E_PURE_OS_PAGETABLE_WX",
+        |i, pte| format!("{label} RX page {i} PTE 0x{pte:016x} failed strict P=1,RW=0,NX=0"),
+    )?;
+    audit_pt_rw_nx_pages(
+        pt_slice,
+        spec.rx_load_pages..spec.stack_guard_page_idx,
+        |i, pte| format!("{label} RW page {i} PTE 0x{pte:016x} failed strict P=1,RW=1,NX=1"),
+    )?;
+    audit_pt_guard_page(pt_slice, spec.stack_guard_page_idx, false, |guard_pte| {
+        format!("{label} stack guard page PTE 0x{guard_pte:016x} MUST be unmapped (P=0)")
+    })?;
+    audit_pt_rw_nx_pages(
+        pt_slice,
+        (spec.stack_guard_page_idx + 1)..(spec.rx_load_pages + spec.rw_load_mem_pages),
+        |i, pte| format!("{label} stack page {i} PTE 0x{pte:016x} failed strict P=1,RW=1,NX=1"),
+    )?;
 
-    let idt_off = rw_off + 4 * PAGE_SIZE + 0x100;
-    for vec in 0..NOS4_IDT_VECTORS {
-        let gate = idt_off + vec * 16;
-        let lo = u64::from(read_u16_le(elf_bytes, gate)?);
-        let sel = read_u16_le(elf_bytes, gate + 2)?;
-        let attr = elf_bytes[gate + 5];
-        let mid = u64::from(read_u16_le(elf_bytes, gate + 6)?);
-        let hi = u64::from(read_u32_le(elf_bytes, gate + 8)?);
-        let target = lo | (mid << 16) | (hi << 32);
-        let expected_target =
-            RX_LOAD_VADDR + (spec.idt_stubs_off + nos4_idt_stub_delta(vec)) as u64;
-        if sel != 0x0008 || attr != 0x8e || target != expected_target {
-            return Err(CallError::new(
-                "E_PURE_OS_IDT_AUDIT",
-                format!(
-                    "{label} IDT vector {vec} invalid (sel=0x{sel:x}, attr=0x{attr:x}, target=0x{target:x})"
-                ),
-            ));
-        }
-    }
+    let idt_slice = &elf_bytes[rw_off + 4 * PAGE_SIZE + 0x100..];
+    audit_idt_gates(
+        idt_slice,
+        NOS4_IDT_VECTORS,
+        |vec| nos4_idt_target(spec.idt_stubs_off, vec),
+        |vec, sel, attr, target| {
+            format!(
+                "{label} IDT vector {vec} invalid (sel=0x{sel:x}, attr=0x{attr:x}, target=0x{target:x})"
+            )
+        },
+    )?;
 
     Ok(())
 }
 
-fn validate_pvh_trampoline_and_kernel_slots(
+fn validate_trampoline_budget(
     trampoline: &[u8],
     max_trampoline: usize,
     trampoline_label: &str,
-    verified_kernel: &[u8],
-    next_slot_offset: usize,
-    next_slot_err: &str,
-    extra_slots: &[(&[u8], usize)],
-    extra_slot_err: &str,
 ) -> Result<(), CallError> {
     if trampoline.len() > max_trampoline || trampoline.len() > PVH_NOTE_OFFSET_IN_RX {
         return Err(CallError::new(
@@ -422,15 +507,6 @@ fn validate_pvh_trampoline_and_kernel_slots(
             ),
         ));
     }
-    if KERNEL_TEXT_OFFSET_IN_RX + verified_kernel.len() > next_slot_offset {
-        return Err(CallError::new("E_PURE_OS_LAYOUT", next_slot_err));
-    }
-    if extra_slots
-        .iter()
-        .any(|&(bytes, limit)| bytes.len() > limit)
-    {
-        return Err(CallError::new("E_PURE_OS_LAYOUT", extra_slot_err));
-    }
     Ok(())
 }
 
@@ -438,12 +514,7 @@ pub(super) fn emit_pvh_elf64(
     trampoline: &[u8],
     verified_kernel: &[u8],
 ) -> Result<Vec<u8>, CallError> {
-    if trampoline.len() > MAX_TRAMPOLINE_BYTES || trampoline.len() > PVH_NOTE_OFFSET_IN_RX {
-        return Err(CallError::new(
-            "E_PURE_OS_LAYOUT",
-            format!("trampoline size {} exceeds page-0 budget", trampoline.len()),
-        ));
-    }
+    validate_trampoline_budget(trampoline, MAX_TRAMPOLINE_BYTES, "")?;
     if KERNEL_TEXT_OFFSET_IN_RX + verified_kernel.len() > RX_LOAD_SIZE {
         return Err(CallError::new(
             "E_PURE_OS_LAYOUT",
@@ -487,38 +558,16 @@ pub fn audit_pure_noble_os_pvh_elf(
             "ELF smaller than 64-byte header",
         ));
     }
-    if elf_bytes[0..4] != ELF_MAGIC
-        || elf_bytes[4] != ELFCLASS64
-        || elf_bytes[5] != ELFDATA2LSB
-        || elf_bytes[6] != EV_CURRENT
-    {
-        return Err(CallError::new(
-            "E_PURE_OS_ELF_AUDIT",
-            "invalid ELF64 little-endian identification header",
-        ));
-    }
-    if read_u16_le(elf_bytes, 16)? != ET_EXEC || read_u16_le(elf_bytes, 18)? != EM_X86_64 {
-        return Err(CallError::new(
-            "E_PURE_OS_ELF_AUDIT",
-            "expected ET_EXEC + EM_X86_64",
-        ));
-    }
-    if read_u64_le(elf_bytes, 24)? != RX_LOAD_VADDR {
-        return Err(CallError::new(
-            "E_PURE_OS_ELF_AUDIT",
-            "unexpected e_entry (expected 0x00200000)",
-        ));
-    }
-
-    let phoff = read_u64_le(elf_bytes, 32)? as usize;
-    let phentsize = read_u16_le(elf_bytes, 54)? as usize;
-    let phnum = read_u16_le(elf_bytes, 56)? as usize;
-    if phentsize != 56 || phnum == 0 {
-        return Err(CallError::new(
-            "E_PURE_OS_ELF_AUDIT",
-            "invalid program header table geometry",
-        ));
-    }
+    let (phoff, phentsize, phnum) = audit_elf64_exec_header(
+        elf_bytes,
+        "E_PURE_OS_ELF_AUDIT",
+        "invalid ELF64 little-endian identification header",
+        "expected ET_EXEC + EM_X86_64",
+        "unexpected e_entry (expected 0x00200000)",
+    )?;
+    audit_phdr_geometry(phentsize, phnum, None, "E_PURE_OS_ELF_AUDIT", || {
+        "invalid program header table geometry".to_string()
+    })?;
 
     let mut load_ranges: Vec<(u64, u64)> = Vec::new();
     let mut exec_ranges: Vec<(u64, u64, usize)> = Vec::new();
@@ -538,47 +587,34 @@ pub fn audit_pure_noble_os_pvh_elf(
         let p_memsz = read_u64_le(elf_bytes, base + 40)?;
         let p_align = read_u64_le(elf_bytes, base + 48)?;
 
-        let file_end = (p_offset as usize)
-            .checked_add(p_filesz as usize)
-            .ok_or_else(|| CallError::new("E_PURE_OS_ELF_AUDIT", "segment file range overflow"))?;
-        if file_end > elf_bytes.len() {
-            return Err(CallError::new(
-                "E_PURE_OS_ELF_AUDIT",
-                format!("segment {idx} exceeds ELF file bounds"),
-            ));
-        }
+        let file_end = check_segment_file_bounds(
+            elf_bytes.len(),
+            p_offset,
+            p_filesz,
+            "segment file range overflow",
+            || format!("segment {idx} exceeds ELF file bounds"),
+        )?;
 
         match p_type {
             PT_LOAD => {
-                if (p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {
-                    return Err(CallError::new(
-                        "E_PURE_OS_WX_VIOLATION",
-                        format!("PT_LOAD[{idx}] violates W^X (flags=0x{p_flags:x})"),
-                    ));
-                }
-                if p_vaddr != p_paddr
-                    || !p_vaddr.is_multiple_of(PAGE_SIZE as u64)
-                    || !p_offset.is_multiple_of(PAGE_SIZE as u64)
-                    || p_align != PAGE_SIZE as u64
-                    || p_memsz < p_filesz
-                {
-                    return Err(CallError::new(
-                        "E_PURE_OS_ELF_AUDIT",
-                        format!("PT_LOAD[{idx}] failed 4 KiB identity alignment/size check"),
-                    ));
-                }
+                audit_pt_load_wx(p_flags, || {
+                    format!("PT_LOAD[{idx}] violates W^X (flags=0x{p_flags:x})")
+                })?;
+                audit_pt_load_identity_4k(
+                    p_vaddr,
+                    p_paddr,
+                    p_offset,
+                    p_filesz,
+                    p_memsz,
+                    p_align,
+                    || format!("PT_LOAD[{idx}] failed 4 KiB identity alignment/size check"),
+                )?;
                 let v_end = p_vaddr
                     .checked_add(p_memsz)
                     .ok_or_else(|| CallError::new("E_PURE_OS_ELF_AUDIT", "vaddr overflow"))?;
-                for &(prev_lo, prev_hi) in &load_ranges {
-                    if p_vaddr < prev_hi && prev_lo < v_end {
-                        return Err(CallError::new(
-                            "E_PURE_OS_ELF_AUDIT",
-                            format!("PT_LOAD[{idx}] overlaps previous PT_LOAD"),
-                        ));
-                    }
-                }
-                load_ranges.push((p_vaddr, v_end));
+                push_non_overlapping_load_range(&mut load_ranges, p_vaddr, v_end, || {
+                    format!("PT_LOAD[{idx}] overlaps previous PT_LOAD")
+                })?;
                 if (p_flags & PF_X) != 0 {
                     exec_ranges.push((p_vaddr, p_vaddr + p_filesz, p_offset as usize));
                 } else if (p_flags & PF_W) != 0 && p_vaddr == PML4_VADDR {
@@ -658,41 +694,19 @@ pub fn audit_pure_noble_os_pvh_elf(
             "missing RW PT_LOAD segment at 0x0020C000 containing static page tables",
         )
     })?;
-    let pt_off = pt_base_off + 3 * PAGE_SIZE;
-    for i in 0..12usize {
-        let pte = read_u64_le(elf_bytes, pt_off + i * 8)?;
-        if (pte & PTE_PRESENT) == 0 || (pte & PTE_WRITABLE) != 0 || (pte & PTE_NX) != 0 {
-            return Err(CallError::new(
-                "E_PURE_OS_PAGETABLE_WX",
-                format!("RX page {i} PTE 0x{pte:016x} failed strict P=1,RW=0,NX=0 check"),
-            ));
-        }
-    }
-    for i in 12..27usize {
-        let pte = read_u64_le(elf_bytes, pt_off + i * 8)?;
-        if (pte & PTE_PRESENT) == 0 || (pte & PTE_WRITABLE) == 0 || (pte & PTE_NX) == 0 {
-            return Err(CallError::new(
-                "E_PURE_OS_PAGETABLE_WX",
-                format!("RW page {i} PTE 0x{pte:016x} failed strict P=1,RW=1,NX=1 check"),
-            ));
-        }
-    }
-    let guard_pte = read_u64_le(elf_bytes, pt_off + 27 * 8)?;
-    if (guard_pte & PTE_PRESENT) != 0 {
-        return Err(CallError::new(
-            "E_PURE_OS_GUARD_PAGE",
-            format!("stack guard page 0x0021B000 PTE 0x{guard_pte:016x} MUST be unmapped (P=0)"),
-        ));
-    }
-    for i in 28..32usize {
-        let pte = read_u64_le(elf_bytes, pt_off + i * 8)?;
-        if (pte & PTE_PRESENT) == 0 || (pte & PTE_WRITABLE) == 0 || (pte & PTE_NX) == 0 {
-            return Err(CallError::new(
-                "E_PURE_OS_PAGETABLE_WX",
-                format!("stack page {i} PTE 0x{pte:016x} failed strict P=1,RW=1,NX=1 check"),
-            ));
-        }
-    }
+    let pt_slice = &elf_bytes[pt_base_off + 3 * PAGE_SIZE..];
+    audit_pt_rx_pages(pt_slice, 12, "E_PURE_OS_PAGETABLE_WX", |i, pte| {
+        format!("RX page {i} PTE 0x{pte:016x} failed strict P=1,RW=0,NX=0 check")
+    })?;
+    audit_pt_rw_nx_pages(pt_slice, 12..27, |i, pte| {
+        format!("RW page {i} PTE 0x{pte:016x} failed strict P=1,RW=1,NX=1 check")
+    })?;
+    audit_pt_guard_page(pt_slice, 27, false, |guard_pte| {
+        format!("stack guard page 0x0021B000 PTE 0x{guard_pte:016x} MUST be unmapped (P=0)")
+    })?;
+    audit_pt_rw_nx_pages(pt_slice, 28..32, |i, pte| {
+        format!("stack page {i} PTE 0x{pte:016x} failed strict P=1,RW=1,NX=1 check")
+    })?;
 
     Ok(())
 }
@@ -802,63 +816,174 @@ pub(super) fn populate_nos_static_wx_page_tables_gdt_idt_cfg_with_spec(
 
     // Page 3: 4 KiB PT for 0x0020_0000..0x0040_0000
     let pt_off = 3 * PAGE_SIZE;
-    // Strict R+X (P=1, RW=0, NX=0)
-    for i in 0..spec.rx_load_pages {
-        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
-        write_u64_le(rw_segment, pt_off + i * 8, paddr | PTE_PRESENT);
-    }
-    // Strict R+W+NX (P=1, RW=1, NX=1)
-    for i in spec.rx_load_pages..spec.stack_guard_page_idx {
-        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
-        write_u64_le(
-            rw_segment,
-            pt_off + i * 8,
-            paddr | PTE_PRESENT | PTE_WRITABLE | PTE_NX,
-        );
+    let rw_nx_flags = PTE_PRESENT | PTE_WRITABLE | PTE_NX;
+    let stack_range =
+        (spec.stack_guard_page_idx + 1)..(spec.rx_load_pages + spec.rw_load_mem_pages);
+    for (pages, flags) in [
+        (0..spec.rx_load_pages, PTE_PRESENT),
+        (spec.rx_load_pages..spec.stack_guard_page_idx, rw_nx_flags),
+        (stack_range, rw_nx_flags),
+    ] {
+        for i in pages {
+            let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
+            write_u64_le(rw_segment, pt_off + i * 8, paddr | flags);
+        }
     }
     // UNMAPPED P=0 hardware stack guard page
     write_u64_le(rw_segment, pt_off + spec.stack_guard_page_idx * 8, 0);
 
-    // 16 KiB Ring-0 stack, strict R+W+NX
-    for i in (spec.stack_guard_page_idx + 1)..(spec.rx_load_pages + spec.rw_load_mem_pages) {
-        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
-        write_u64_le(
-            rw_segment,
-            pt_off + i * 8,
-            paddr | PTE_PRESENT | PTE_WRITABLE | PTE_NX,
-        );
-    }
-
-    // Page 4: 64-bit GDT + GDTR + IDTR + 64-bit IDT
+    // Page 4: 64-bit GDT + GDTR (+ optional IDTR + 64-bit IDT)
     let gdt_off = 4 * PAGE_SIZE;
     write_u64_le(rw_segment, gdt_off, 0x0000_0000_0000_0000); // 0x00: null
     write_u64_le(rw_segment, gdt_off + 8, 0x00af_9a00_0000_ffff); // 0x08: 64-bit Ring-0 code (RX)
     write_u64_le(rw_segment, gdt_off + 16, 0x00cf_9200_0000_ffff); // 0x10: 64-bit Ring-0 data (RW)
     write_u16_le(rw_segment, gdt_off + 24, 23);
     write_u64_le(rw_segment, gdt_off + 26, spec.gdt_vaddr);
-    write_u16_le(
-        rw_segment,
-        gdt_off + 0x28,
-        (spec.idt_vectors * 16 - 1) as u16,
-    );
-    write_u64_le(rw_segment, gdt_off + 0x2a, spec.idt_vaddr);
+    if spec.idt_vectors > 0 {
+        write_u16_le(
+            rw_segment,
+            gdt_off + 0x28,
+            (spec.idt_vectors * 16 - 1) as u16,
+        );
+        write_u64_le(rw_segment, gdt_off + 0x2a, spec.idt_vaddr);
 
-    for vec in 0..spec.idt_vectors {
-        let handler_vaddr = idt_target(vec);
-        let off = gdt_off + 0x100 + vec * 16;
-        write_u16_le(rw_segment, off, (handler_vaddr & 0xffff) as u16);
-        write_u16_le(rw_segment, off + 2, 0x0008); // 64-bit code selector
-        rw_segment[off + 4] = 0x00; // IST = 0
-        rw_segment[off + 5] = 0x8e; // Present | DPL=0 | 64-bit Interrupt Gate
-        write_u16_le(rw_segment, off + 6, ((handler_vaddr >> 16) & 0xffff) as u16);
-        write_u32_le(rw_segment, off + 8, (handler_vaddr >> 32) as u32);
-        write_u32_le(rw_segment, off + 12, 0);
+        for vec in 0..spec.idt_vectors {
+            let handler_vaddr = idt_target(vec);
+            let off = gdt_off + 0x100 + vec * 16;
+            write_u16_le(rw_segment, off, (handler_vaddr & 0xffff) as u16);
+            write_u16_le(rw_segment, off + 2, 0x0008); // 64-bit code selector
+            rw_segment[off + 4] = 0x00; // IST = 0
+            rw_segment[off + 5] = 0x8e; // Present | DPL=0 | 64-bit Interrupt Gate
+            write_u16_le(rw_segment, off + 6, ((handler_vaddr >> 16) & 0xffff) as u16);
+            write_u32_le(rw_segment, off + 8, (handler_vaddr >> 32) as u32);
+            write_u32_le(rw_segment, off + 12, 0);
+        }
     }
 
     // Optional Page 5: static config data page (RW+NX)
     if let Some(cfg_page) = cfg_page {
         rw_segment[5 * PAGE_SIZE..6 * PAGE_SIZE].copy_from_slice(cfg_page);
     }
+}
+
+struct NosPvhEmitConfig {
+    max_trampoline: usize,
+    trampoline_label: &'static str,
+    next_slot_offset: usize,
+    next_slot_err: &'static str,
+    extra_slot_err: &'static str,
+    elf_total_bytes: usize,
+    rx_load_size: usize,
+    rw_load_file_offset: u64,
+    rw_load_vaddr: u64,
+    rw_load_filesz: usize,
+    rw_load_memsz: usize,
+    wx_pt_spec: &'static NosStaticWxPageTablesSpec,
+}
+
+const NOS4_EMIT_CFG: NosPvhEmitConfig = NosPvhEmitConfig {
+    max_trampoline: MAX_NOS4_TRAMPOLINE_BYTES,
+    trampoline_label: "NOS-4 ",
+    next_slot_offset: NOS4_NET_FRAME_OFFSET_IN_RX,
+    next_slot_err: "os_pure_kernel overflows into os_net_frame page",
+    extra_slot_err: "extra Lean-proved kernel exceeds 4 KiB page slot",
+    elf_total_bytes: NOS4_ELF_TOTAL_BYTES,
+    rx_load_size: NOS4_RX_LOAD_SIZE,
+    rw_load_file_offset: NOS4_RW_LOAD_FILE_OFFSET,
+    rw_load_vaddr: NOS4_RW_LOAD_VADDR,
+    rw_load_filesz: NOS4_RW_LOAD_FILESZ,
+    rw_load_memsz: NOS4_RW_LOAD_MEMSZ,
+    wx_pt_spec: &NOS4_WX_PT_SPEC,
+};
+
+const NOS7_EMIT_CFG: NosPvhEmitConfig = NosPvhEmitConfig {
+    max_trampoline: MAX_NOS7_TRAMPOLINE_BYTES,
+    trampoline_label: "NOS-7 ",
+    next_slot_offset: NOS4_NET_FRAME_OFFSET_IN_RX,
+    next_slot_err: "os_pure_kernel overflows into os_net_frame page",
+    extra_slot_err: "NOS-7 extra Lean-proved kernel exceeds page slot",
+    elf_total_bytes: NOS7_ELF_TOTAL_BYTES,
+    rx_load_size: NOS7_RX_LOAD_SIZE,
+    rw_load_file_offset: NOS7_RW_LOAD_FILE_OFFSET,
+    rw_load_vaddr: NOS7_RW_LOAD_VADDR,
+    rw_load_filesz: NOS7_RW_LOAD_FILESZ,
+    rw_load_memsz: NOS7_RW_LOAD_MEMSZ,
+    wx_pt_spec: &NOS7_WX_PT_SPEC,
+};
+
+const NOS10_EMIT_CFG: NosPvhEmitConfig = NosPvhEmitConfig {
+    max_trampoline: MAX_NOS7_TRAMPOLINE_BYTES,
+    trampoline_label: "NOS-10 ",
+    next_slot_offset: NOS4_NET_FRAME_OFFSET_IN_RX,
+    next_slot_err: "os_pure_kernel overflows into os_net_frame page",
+    extra_slot_err: "NOS-10 extra Lean-proved kernel exceeds page slot",
+    elf_total_bytes: NOS10_ELF_TOTAL_BYTES,
+    rx_load_size: NOS10_RX_LOAD_SIZE,
+    rw_load_file_offset: NOS10_RW_LOAD_FILE_OFFSET,
+    rw_load_vaddr: NOS10_RW_LOAD_VADDR,
+    rw_load_filesz: NOS10_RW_LOAD_FILESZ,
+    rw_load_memsz: NOS10_RW_LOAD_MEMSZ,
+    wx_pt_spec: &NOS10_WX_PT_SPEC,
+};
+
+const R5_HW_EMIT_CFG: NosPvhEmitConfig = NosPvhEmitConfig {
+    max_trampoline: MAX_NOS7_TRAMPOLINE_BYTES,
+    trampoline_label: "R5-HW ",
+    next_slot_offset: R5_BLAKE3_AUTH_OFFSET_IN_RX,
+    next_slot_err: "os_pure_kernel overflows into os_blake3_auth page",
+    extra_slot_err: "R5-HW extra Lean-proved kernel exceeds 4 KiB page slot",
+    elf_total_bytes: R5_ELF_TOTAL_BYTES,
+    rx_load_size: R5_RX_LOAD_SIZE,
+    rw_load_file_offset: R5_RW_LOAD_FILE_OFFSET,
+    rw_load_vaddr: R5_RW_LOAD_VADDR,
+    rw_load_filesz: R5_RW_LOAD_FILESZ,
+    rw_load_memsz: R5_RW_LOAD_MEMSZ,
+    wx_pt_spec: &R5_WX_PT_SPEC,
+};
+
+fn emit_nos_pvh_elf64_with_config(
+    cfg: &NosPvhEmitConfig,
+    trampoline: &[u8],
+    verified_kernel: &[u8],
+    extra_slots: &[(usize, &[u8], usize)],
+    cfg_page: Option<&[u8; PAGE_SIZE]>,
+    idt_target: impl FnMut(usize) -> u64,
+) -> Result<Vec<u8>, CallError> {
+    validate_trampoline_budget(trampoline, cfg.max_trampoline, cfg.trampoline_label)?;
+    if KERNEL_TEXT_OFFSET_IN_RX + verified_kernel.len() > cfg.next_slot_offset {
+        return Err(CallError::new("E_PURE_OS_LAYOUT", cfg.next_slot_err));
+    }
+    if extra_slots
+        .iter()
+        .any(|&(_, bytes, limit)| bytes.len() > limit)
+    {
+        return Err(CallError::new("E_PURE_OS_LAYOUT", cfg.extra_slot_err));
+    }
+    let mut rx_payloads: Vec<(usize, &[u8])> = Vec::with_capacity(1 + extra_slots.len());
+    rx_payloads.push((KERNEL_TEXT_OFFSET_IN_RX, verified_kernel));
+    for &(off, bytes, _) in extra_slots {
+        rx_payloads.push((off, bytes));
+    }
+    Ok(emit_pvh_elf64_with_spec(
+        &PvhElf64LayoutSpec {
+            elf_total_bytes: cfg.elf_total_bytes,
+            rx_load_size: cfg.rx_load_size,
+            rw_load_file_offset: cfg.rw_load_file_offset,
+            rw_load_vaddr: cfg.rw_load_vaddr,
+            rw_load_filesz: cfg.rw_load_filesz,
+            rw_load_memsz: cfg.rw_load_memsz,
+            entry_bridge: trampoline,
+            rx_payloads: &rx_payloads,
+        },
+        |rw| {
+            populate_nos_static_wx_page_tables_gdt_idt_cfg_with_spec(
+                rw,
+                cfg.wx_pt_spec,
+                cfg_page,
+                idt_target,
+            )
+        },
+    ))
 }
 
 pub(super) fn emit_nos4_pvh_elf64(
@@ -868,41 +993,17 @@ pub(super) fn emit_nos4_pvh_elf64(
     blk_ring_kernel: &[u8],
     idt_stubs_off: usize,
 ) -> Result<Vec<u8>, CallError> {
-    validate_pvh_trampoline_and_kernel_slots(
+    emit_nos_pvh_elf64_with_config(
+        &NOS4_EMIT_CFG,
         trampoline,
-        MAX_NOS4_TRAMPOLINE_BYTES,
-        "NOS-4 ",
         verified_kernel,
-        NOS4_NET_FRAME_OFFSET_IN_RX,
-        "os_pure_kernel overflows into os_net_frame page",
-        &[(net_frame_kernel, PAGE_SIZE), (blk_ring_kernel, PAGE_SIZE)],
-        "extra Lean-proved kernel exceeds 4 KiB page slot",
-    )?;
-
-    Ok(emit_pvh_elf64_with_spec(
-        &PvhElf64LayoutSpec {
-            elf_total_bytes: NOS4_ELF_TOTAL_BYTES,
-            rx_load_size: NOS4_RX_LOAD_SIZE,
-            rw_load_file_offset: NOS4_RW_LOAD_FILE_OFFSET,
-            rw_load_vaddr: NOS4_RW_LOAD_VADDR,
-            rw_load_filesz: NOS4_RW_LOAD_FILESZ,
-            rw_load_memsz: NOS4_RW_LOAD_MEMSZ,
-            entry_bridge: trampoline,
-            rx_payloads: &[
-                (KERNEL_TEXT_OFFSET_IN_RX, verified_kernel),
-                (NOS4_NET_FRAME_OFFSET_IN_RX, net_frame_kernel),
-                (NOS4_BLK_RING_OFFSET_IN_RX, blk_ring_kernel),
-            ],
-        },
-        |rw| {
-            populate_nos_static_wx_page_tables_gdt_idt_cfg_with_spec(
-                rw,
-                &NOS4_WX_PT_SPEC,
-                None,
-                |vec| nos4_idt_target(idt_stubs_off, vec),
-            )
-        },
-    ))
+        &[
+            (NOS4_NET_FRAME_OFFSET_IN_RX, net_frame_kernel, PAGE_SIZE),
+            (NOS4_BLK_RING_OFFSET_IN_RX, blk_ring_kernel, PAGE_SIZE),
+        ],
+        None,
+        |vec| nos4_idt_target(idt_stubs_off, vec),
+    )
 }
 
 /// Fail-closed post-emission loader-view, W^X, 3-kernel BLAKE3, and 64-bit IDT self-audit for NOS-4.
@@ -966,51 +1067,84 @@ pub(super) struct Nos7ElfPayloads<'a> {
     pub(super) idt_stubs_off: usize,
 }
 
-pub(super) fn emit_nos7_pvh_elf64(p: &Nos7ElfPayloads<'_>) -> Result<Vec<u8>, CallError> {
-    validate_pvh_trampoline_and_kernel_slots(
-        p.trampoline,
-        MAX_NOS7_TRAMPOLINE_BYTES,
-        "NOS-7 ",
-        p.verified_kernel,
-        NOS4_NET_FRAME_OFFSET_IN_RX,
-        "os_pure_kernel overflows into os_net_frame page",
-        &[
-            (p.net_frame_kernel, PAGE_SIZE),
-            (p.blk_ring_kernel, PAGE_SIZE),
-            (p.blake3_auth_kernel, PAGE_SIZE),
-            (p.cap_policy_kernel, PAGE_SIZE),
-            (p.smp_sched_kernel, 2 * PAGE_SIZE),
-        ],
-        "NOS-7 extra Lean-proved kernel exceeds page slot",
-    )?;
+impl<'a> Nos7ElfPayloads<'a> {
+    fn extra_slots(&self) -> [(usize, &'a [u8], usize); 5] {
+        [
+            (
+                NOS4_NET_FRAME_OFFSET_IN_RX,
+                self.net_frame_kernel,
+                PAGE_SIZE,
+            ),
+            (NOS4_BLK_RING_OFFSET_IN_RX, self.blk_ring_kernel, PAGE_SIZE),
+            (
+                NOS7_BLAKE3_AUTH_OFFSET_IN_RX,
+                self.blake3_auth_kernel,
+                PAGE_SIZE,
+            ),
+            (
+                NOS7_CAP_POLICY_OFFSET_IN_RX,
+                self.cap_policy_kernel,
+                PAGE_SIZE,
+            ),
+            (
+                NOS7_SMP_SCHED_CODE_OFFSET_IN_RX,
+                self.smp_sched_kernel,
+                2 * PAGE_SIZE,
+            ),
+        ]
+    }
 
-    Ok(emit_pvh_elf64_with_spec(
-        &PvhElf64LayoutSpec {
-            elf_total_bytes: NOS7_ELF_TOTAL_BYTES,
-            rx_load_size: NOS7_RX_LOAD_SIZE,
-            rw_load_file_offset: NOS7_RW_LOAD_FILE_OFFSET,
-            rw_load_vaddr: NOS7_RW_LOAD_VADDR,
-            rw_load_filesz: NOS7_RW_LOAD_FILESZ,
-            rw_load_memsz: NOS7_RW_LOAD_MEMSZ,
-            entry_bridge: p.trampoline,
-            rx_payloads: &[
-                (KERNEL_TEXT_OFFSET_IN_RX, p.verified_kernel),
-                (NOS4_NET_FRAME_OFFSET_IN_RX, p.net_frame_kernel),
-                (NOS4_BLK_RING_OFFSET_IN_RX, p.blk_ring_kernel),
-                (NOS7_BLAKE3_AUTH_OFFSET_IN_RX, p.blake3_auth_kernel),
-                (NOS7_CAP_POLICY_OFFSET_IN_RX, p.cap_policy_kernel),
-                (NOS7_SMP_SCHED_CODE_OFFSET_IN_RX, p.smp_sched_kernel),
-            ],
-        },
-        |rw| {
-            populate_nos_static_wx_page_tables_gdt_idt_cfg_with_spec(
-                rw,
-                &NOS7_WX_PT_SPEC,
-                Some(p.cfg_page),
-                |vec| nos4_idt_target(p.idt_stubs_off, vec),
-            )
-        },
-    ))
+    fn audit_checks(&self) -> [(&'static str, usize, &'a [u8], &'static str); 6] {
+        [
+            (
+                "os_pure_kernel",
+                KERNEL_TEXT_OFFSET_IN_RX,
+                self.verified_kernel,
+                EXPECTED_PURE_OS_RAW_LINKED_TEXT_BLAKE3,
+            ),
+            (
+                "os_net_frame",
+                NOS4_NET_FRAME_OFFSET_IN_RX,
+                self.net_frame_kernel,
+                EXPECTED_OS_NET_FRAME_RAW_TEXT_BLAKE3,
+            ),
+            (
+                "os_virtio_blk_ring",
+                NOS4_BLK_RING_OFFSET_IN_RX,
+                self.blk_ring_kernel,
+                EXPECTED_OS_VIRTIO_BLK_RING_RAW_TEXT_BLAKE3,
+            ),
+            (
+                "os_blake3_auth",
+                NOS7_BLAKE3_AUTH_OFFSET_IN_RX,
+                self.blake3_auth_kernel,
+                EXPECTED_OS_BLAKE3_AUTH_RAW_TEXT_BLAKE3,
+            ),
+            (
+                "os_cap_policy",
+                NOS7_CAP_POLICY_OFFSET_IN_RX,
+                self.cap_policy_kernel,
+                EXPECTED_OS_CAP_POLICY_RAW_TEXT_BLAKE3,
+            ),
+            (
+                "os_smp_sched",
+                NOS7_SMP_SCHED_CODE_OFFSET_IN_RX,
+                self.smp_sched_kernel,
+                EXPECTED_OS_SMP_SCHED_RAW_TEXT_BLAKE3,
+            ),
+        ]
+    }
+}
+
+pub(super) fn emit_nos7_pvh_elf64(p: &Nos7ElfPayloads<'_>) -> Result<Vec<u8>, CallError> {
+    emit_nos_pvh_elf64_with_config(
+        &NOS7_EMIT_CFG,
+        p.trampoline,
+        p.verified_kernel,
+        &p.extra_slots(),
+        Some(p.cfg_page),
+        |vec| nos4_idt_target(p.idt_stubs_off, vec),
+    )
 }
 
 /// Fail-closed post-emission loader-view, W^X, 6-slot (13-kernel) BLAKE3, unseen-capsule-absent-from-RX,
@@ -1019,44 +1153,7 @@ pub(super) fn audit_nos7_pvh_elf(
     elf_bytes: &[u8],
     p: &Nos7ElfPayloads<'_>,
 ) -> Result<(), CallError> {
-    let checks: [(&str, usize, &[u8], &str); 6] = [
-        (
-            "os_pure_kernel",
-            KERNEL_TEXT_OFFSET_IN_RX,
-            p.verified_kernel,
-            EXPECTED_PURE_OS_RAW_LINKED_TEXT_BLAKE3,
-        ),
-        (
-            "os_net_frame",
-            NOS4_NET_FRAME_OFFSET_IN_RX,
-            p.net_frame_kernel,
-            EXPECTED_OS_NET_FRAME_RAW_TEXT_BLAKE3,
-        ),
-        (
-            "os_virtio_blk_ring",
-            NOS4_BLK_RING_OFFSET_IN_RX,
-            p.blk_ring_kernel,
-            EXPECTED_OS_VIRTIO_BLK_RING_RAW_TEXT_BLAKE3,
-        ),
-        (
-            "os_blake3_auth",
-            NOS7_BLAKE3_AUTH_OFFSET_IN_RX,
-            p.blake3_auth_kernel,
-            EXPECTED_OS_BLAKE3_AUTH_RAW_TEXT_BLAKE3,
-        ),
-        (
-            "os_cap_policy",
-            NOS7_CAP_POLICY_OFFSET_IN_RX,
-            p.cap_policy_kernel,
-            EXPECTED_OS_CAP_POLICY_RAW_TEXT_BLAKE3,
-        ),
-        (
-            "os_smp_sched",
-            NOS7_SMP_SCHED_CODE_OFFSET_IN_RX,
-            p.smp_sched_kernel,
-            EXPECTED_OS_SMP_SCHED_RAW_TEXT_BLAKE3,
-        ),
-    ];
+    let checks = p.audit_checks();
     audit_pvh_elf_with_spec(
         elf_bytes,
         &PvhElfAuditSpec {
@@ -1079,71 +1176,40 @@ pub(super) fn audit_nos7_pvh_elf(
 // ============================================================================
 
 pub(super) struct Nos10ElfPayloads<'a> {
-    pub(super) trampoline: &'a [u8],
-    pub(super) verified_kernel: &'a [u8],
-    pub(super) net_frame_kernel: &'a [u8],
-    pub(super) blk_ring_kernel: &'a [u8],
-    pub(super) blake3_auth_kernel: &'a [u8],
-    pub(super) cap_policy_kernel: &'a [u8],
-    pub(super) smp_sched_kernel: &'a [u8],
+    pub(super) base: Nos7ElfPayloads<'a>,
     pub(super) aead_chacha_kernel: &'a [u8],
     pub(super) merkle_cafs_kernel: &'a [u8],
     pub(super) gossip_peer_kernel: &'a [u8],
-    pub(super) cfg_page: &'a [u8; PAGE_SIZE],
-    pub(super) idt_stubs_off: usize,
 }
 
 pub(super) fn emit_nos10_pvh_elf64(p: &Nos10ElfPayloads<'_>) -> Result<Vec<u8>, CallError> {
-    validate_pvh_trampoline_and_kernel_slots(
-        p.trampoline,
-        MAX_NOS7_TRAMPOLINE_BYTES,
-        "NOS-10 ",
-        p.verified_kernel,
-        NOS4_NET_FRAME_OFFSET_IN_RX,
-        "os_pure_kernel overflows into os_net_frame page",
-        &[
-            (p.net_frame_kernel, PAGE_SIZE),
-            (p.blk_ring_kernel, PAGE_SIZE),
-            (p.blake3_auth_kernel, PAGE_SIZE),
-            (p.cap_policy_kernel, PAGE_SIZE),
-            (p.smp_sched_kernel, 2 * PAGE_SIZE),
-            (p.aead_chacha_kernel, PAGE_SIZE),
-            (p.merkle_cafs_kernel, 2 * PAGE_SIZE),
-            (p.gossip_peer_kernel, PAGE_SIZE),
-        ],
-        "NOS-10 extra Lean-proved kernel exceeds page slot",
-    )?;
-
-    Ok(emit_pvh_elf64_with_spec(
-        &PvhElf64LayoutSpec {
-            elf_total_bytes: NOS10_ELF_TOTAL_BYTES,
-            rx_load_size: NOS10_RX_LOAD_SIZE,
-            rw_load_file_offset: NOS10_RW_LOAD_FILE_OFFSET,
-            rw_load_vaddr: NOS10_RW_LOAD_VADDR,
-            rw_load_filesz: NOS10_RW_LOAD_FILESZ,
-            rw_load_memsz: NOS10_RW_LOAD_MEMSZ,
-            entry_bridge: p.trampoline,
-            rx_payloads: &[
-                (KERNEL_TEXT_OFFSET_IN_RX, p.verified_kernel),
-                (NOS4_NET_FRAME_OFFSET_IN_RX, p.net_frame_kernel),
-                (NOS4_BLK_RING_OFFSET_IN_RX, p.blk_ring_kernel),
-                (NOS7_BLAKE3_AUTH_OFFSET_IN_RX, p.blake3_auth_kernel),
-                (NOS7_CAP_POLICY_OFFSET_IN_RX, p.cap_policy_kernel),
-                (NOS7_SMP_SCHED_CODE_OFFSET_IN_RX, p.smp_sched_kernel),
-                (NOS10_AEAD_CHACHA_OFFSET_IN_RX, p.aead_chacha_kernel),
-                (NOS10_MERKLE_CAFS_OFFSET_IN_RX, p.merkle_cafs_kernel),
-                (NOS10_GOSSIP_PEER_OFFSET_IN_RX, p.gossip_peer_kernel),
-            ],
-        },
-        |rw| {
-            populate_nos_static_wx_page_tables_gdt_idt_cfg_with_spec(
-                rw,
-                &NOS10_WX_PT_SPEC,
-                Some(p.cfg_page),
-                |vec| nos4_idt_target(p.idt_stubs_off, vec),
-            )
-        },
-    ))
+    let mut slots = Vec::with_capacity(8);
+    slots.extend_from_slice(&p.base.extra_slots());
+    slots.extend_from_slice(&[
+        (
+            NOS10_AEAD_CHACHA_OFFSET_IN_RX,
+            p.aead_chacha_kernel,
+            PAGE_SIZE,
+        ),
+        (
+            NOS10_MERKLE_CAFS_OFFSET_IN_RX,
+            p.merkle_cafs_kernel,
+            2 * PAGE_SIZE,
+        ),
+        (
+            NOS10_GOSSIP_PEER_OFFSET_IN_RX,
+            p.gossip_peer_kernel,
+            PAGE_SIZE,
+        ),
+    ]);
+    emit_nos_pvh_elf64_with_config(
+        &NOS10_EMIT_CFG,
+        p.base.trampoline,
+        p.base.verified_kernel,
+        &slots,
+        Some(p.base.cfg_page),
+        |vec| nos4_idt_target(p.base.idt_stubs_off, vec),
+    )
 }
 
 /// Fail-closed post-emission loader-view, W^X, 9-slot (16-kernel) BLAKE3, and 64-bit IDT self-audit for NOS-10.
@@ -1151,43 +1217,9 @@ pub(super) fn audit_nos10_pvh_elf(
     elf_bytes: &[u8],
     p: &Nos10ElfPayloads<'_>,
 ) -> Result<(), CallError> {
-    let checks: [(&str, usize, &[u8], &str); 9] = [
-        (
-            "os_pure_kernel",
-            KERNEL_TEXT_OFFSET_IN_RX,
-            p.verified_kernel,
-            EXPECTED_PURE_OS_RAW_LINKED_TEXT_BLAKE3,
-        ),
-        (
-            "os_net_frame",
-            NOS4_NET_FRAME_OFFSET_IN_RX,
-            p.net_frame_kernel,
-            EXPECTED_OS_NET_FRAME_RAW_TEXT_BLAKE3,
-        ),
-        (
-            "os_virtio_blk_ring",
-            NOS4_BLK_RING_OFFSET_IN_RX,
-            p.blk_ring_kernel,
-            EXPECTED_OS_VIRTIO_BLK_RING_RAW_TEXT_BLAKE3,
-        ),
-        (
-            "os_blake3_auth",
-            NOS7_BLAKE3_AUTH_OFFSET_IN_RX,
-            p.blake3_auth_kernel,
-            EXPECTED_OS_BLAKE3_AUTH_RAW_TEXT_BLAKE3,
-        ),
-        (
-            "os_cap_policy",
-            NOS7_CAP_POLICY_OFFSET_IN_RX,
-            p.cap_policy_kernel,
-            EXPECTED_OS_CAP_POLICY_RAW_TEXT_BLAKE3,
-        ),
-        (
-            "os_smp_sched",
-            NOS7_SMP_SCHED_CODE_OFFSET_IN_RX,
-            p.smp_sched_kernel,
-            EXPECTED_OS_SMP_SCHED_RAW_TEXT_BLAKE3,
-        ),
+    let mut checks = Vec::with_capacity(9);
+    checks.extend_from_slice(&p.base.audit_checks());
+    checks.extend_from_slice(&[
         (
             "os_aead_chacha",
             NOS10_AEAD_CHACHA_OFFSET_IN_RX,
@@ -1206,7 +1238,7 @@ pub(super) fn audit_nos10_pvh_elf(
             p.gossip_peer_kernel,
             EXPECTED_OS_GOSSIP_PEER_RAW_TEXT_BLAKE3,
         ),
-    ];
+    ]);
     audit_pvh_elf_with_spec(
         elf_bytes,
         &PvhElfAuditSpec {
@@ -1217,7 +1249,7 @@ pub(super) fn audit_nos10_pvh_elf(
             rx_load_pages: NOS10_RX_LOAD_PAGES,
             stack_guard_page_idx: NOS10_STACK_GUARD_PAGE_IDX,
             rw_load_mem_pages: NOS10_RW_LOAD_MEM_PAGES,
-            idt_stubs_off: p.idt_stubs_off,
+            idt_stubs_off: p.base.idt_stubs_off,
             forbidden_rx_pattern: None,
             kernel_checks: &checks,
         },
@@ -1252,46 +1284,22 @@ pub(super) fn r5_hw_idt_target(p: &R5HwElfPayloads<'_>, vec: usize) -> u64 {
 }
 
 pub(super) fn emit_r5_hw_pvh_elf64(p: &R5HwElfPayloads<'_>) -> Result<Vec<u8>, CallError> {
-    validate_pvh_trampoline_and_kernel_slots(
+    emit_nos_pvh_elf64_with_config(
+        &R5_HW_EMIT_CFG,
         p.trampoline,
-        MAX_NOS7_TRAMPOLINE_BYTES,
-        "R5-HW ",
         p.verified_kernel,
-        R5_BLAKE3_AUTH_OFFSET_IN_RX,
-        "os_pure_kernel overflows into os_blake3_auth page",
         &[
-            (p.blake3_auth_kernel, PAGE_SIZE),
-            (p.nvme_queue_kernel, PAGE_SIZE),
-            (p.gpu_compositor_kernel, PAGE_SIZE),
+            (R5_BLAKE3_AUTH_OFFSET_IN_RX, p.blake3_auth_kernel, PAGE_SIZE),
+            (R5_NVME_QUEUE_OFFSET_IN_RX, p.nvme_queue_kernel, PAGE_SIZE),
+            (
+                R5_GPU_COMPOSITOR_OFFSET_IN_RX,
+                p.gpu_compositor_kernel,
+                PAGE_SIZE,
+            ),
         ],
-        "R5-HW extra Lean-proved kernel exceeds 4 KiB page slot",
-    )?;
-
-    Ok(emit_pvh_elf64_with_spec(
-        &PvhElf64LayoutSpec {
-            elf_total_bytes: R5_ELF_TOTAL_BYTES,
-            rx_load_size: R5_RX_LOAD_SIZE,
-            rw_load_file_offset: R5_RW_LOAD_FILE_OFFSET,
-            rw_load_vaddr: R5_RW_LOAD_VADDR,
-            rw_load_filesz: R5_RW_LOAD_FILESZ,
-            rw_load_memsz: R5_RW_LOAD_MEMSZ,
-            entry_bridge: p.trampoline,
-            rx_payloads: &[
-                (KERNEL_TEXT_OFFSET_IN_RX, p.verified_kernel),
-                (R5_BLAKE3_AUTH_OFFSET_IN_RX, p.blake3_auth_kernel),
-                (R5_NVME_QUEUE_OFFSET_IN_RX, p.nvme_queue_kernel),
-                (R5_GPU_COMPOSITOR_OFFSET_IN_RX, p.gpu_compositor_kernel),
-            ],
-        },
-        |rw| {
-            populate_nos_static_wx_page_tables_gdt_idt_cfg_with_spec(
-                rw,
-                &R5_WX_PT_SPEC,
-                Some(p.cfg_page),
-                |vec| r5_hw_idt_target(p, vec),
-            )
-        },
-    ))
+        Some(p.cfg_page),
+        |vec| r5_hw_idt_target(p, vec),
+    )
 }
 
 /// Fail-closed post-emission loader-view, W^X, 4-slot (11-kernel) BLAKE3, and 48-vector 64-bit IDT self-audit for R5-HW.
@@ -1312,38 +1320,16 @@ pub(super) fn audit_r5_hw_pvh_elf(
             ),
         ));
     }
-    if elf_bytes[0..4] != ELF_MAGIC
-        || elf_bytes[4] != ELFCLASS64
-        || elf_bytes[5] != ELFDATA2LSB
-        || elf_bytes[6] != EV_CURRENT
-    {
-        return Err(CallError::new(
-            "E_PURE_OS_ELF_HEADER",
-            "invalid ELF64 header",
-        ));
-    }
-    if read_u16_le(elf_bytes, 16)? != ET_EXEC || read_u16_le(elf_bytes, 18)? != EM_X86_64 {
-        return Err(CallError::new(
-            "E_PURE_OS_ELF_HEADER",
-            "R5-HW ELF must be static ET_EXEC + EM_X86_64",
-        ));
-    }
-    if read_u64_le(elf_bytes, 24)? != RX_LOAD_VADDR {
-        return Err(CallError::new(
-            "E_PURE_OS_ELF_HEADER",
-            "R5-HW ELF unexpected e_entry (expected RX_LOAD_VADDR)",
-        ));
-    }
-
-    let phoff = read_u64_le(elf_bytes, 32)? as usize;
-    let phentsize = read_u16_le(elf_bytes, 54)? as usize;
-    let phnum = read_u16_le(elf_bytes, 56)? as usize;
-    if phentsize != 56 || phnum != 3 {
-        return Err(CallError::new(
-            "E_PURE_OS_ELF_PHNUM",
-            format!("expected 3 program headers of 56 B, got {phnum} x {phentsize} B"),
-        ));
-    }
+    let (phoff, phentsize, phnum) = audit_elf64_exec_header(
+        elf_bytes,
+        "E_PURE_OS_ELF_HEADER",
+        "invalid ELF64 header",
+        "R5-HW ELF must be static ET_EXEC + EM_X86_64",
+        "R5-HW ELF unexpected e_entry (expected RX_LOAD_VADDR)",
+    )?;
+    audit_phdr_geometry(phentsize, phnum, Some(3), "E_PURE_OS_ELF_PHNUM", || {
+        format!("expected 3 program headers of 56 B, got {phnum} x {phentsize} B")
+    })?;
 
     let mut phys_load_ranges: Vec<(u64, u64)> = Vec::new();
     let mut exec_load_segs: Vec<(u64, u64, usize)> = Vec::new();
@@ -1369,48 +1355,37 @@ pub(super) fn audit_r5_hw_pvh_elf(
             ));
         }
 
-        let file_end = (p_offset as usize)
-            .checked_add(p_filesz as usize)
-            .ok_or_else(|| CallError::new("E_PURE_OS_ELF_AUDIT", "segment file range overflow"))?;
-        if file_end > elf_bytes.len() {
-            return Err(CallError::new(
-                "E_PURE_OS_ELF_AUDIT",
-                format!("segment {i} exceeds ELF file bounds"),
-            ));
-        }
+        let _file_end = check_segment_file_bounds(
+            elf_bytes.len(),
+            p_offset,
+            p_filesz,
+            "segment file range overflow",
+            || format!("segment {i} exceeds ELF file bounds"),
+        )?;
 
         if p_type == PT_LOAD {
-            if (p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {
-                return Err(CallError::new(
-                    "E_PURE_OS_WX_VIOLATION",
-                    format!("PT_LOAD[{i}] has W+X flags 0x{p_flags:x}"),
-                ));
-            }
-            if p_paddr != p_vaddr
-                || !p_vaddr.is_multiple_of(PAGE_SIZE as u64)
-                || !p_offset.is_multiple_of(PAGE_SIZE as u64)
-                || p_align != PAGE_SIZE as u64
-                || p_memsz < p_filesz
-            {
-                return Err(CallError::new(
-                    "E_PURE_OS_ELF_AUDIT",
+            audit_pt_load_wx(p_flags, || {
+                format!("PT_LOAD[{i}] has W+X flags 0x{p_flags:x}")
+            })?;
+            audit_pt_load_identity_4k(
+                p_vaddr,
+                p_paddr,
+                p_offset,
+                p_filesz,
+                p_memsz,
+                p_align,
+                || {
                     format!(
                         "PT_LOAD[{i}] failed identity p_paddr==p_vaddr / alignment / size check"
-                    ),
-                ));
-            }
+                    )
+                },
+            )?;
             let p_end = p_paddr.checked_add(p_memsz).ok_or_else(|| {
                 CallError::new("E_PURE_OS_ELF_AUDIT", "p_paddr + p_memsz overflow")
             })?;
-            for &(prev_lo, prev_hi) in &phys_load_ranges {
-                if p_paddr < prev_hi && prev_lo < p_end {
-                    return Err(CallError::new(
-                        "E_PURE_OS_ELF_AUDIT",
-                        format!("PT_LOAD[{i}] physical range overlaps previous PT_LOAD"),
-                    ));
-                }
-            }
-            phys_load_ranges.push((p_paddr, p_end));
+            push_non_overlapping_load_range(&mut phys_load_ranges, p_paddr, p_end, || {
+                format!("PT_LOAD[{i}] physical range overlaps previous PT_LOAD")
+            })?;
 
             let v_file_end = p_vaddr.checked_add(p_filesz).ok_or_else(|| {
                 CallError::new("E_PURE_OS_ELF_AUDIT", "p_vaddr + p_filesz overflow")
@@ -1466,44 +1441,26 @@ pub(super) fn audit_r5_hw_pvh_elf(
 
     // Verify strict 4 KiB W^X page tables + P=0 stack guard page via validated RW PT_LOAD
     let pt_bytes = resolve_vaddr_slice(&rw_load_segs, R5_PT_VADDR, PAGE_SIZE, "R5_PT")?;
-    for i in 0..R5_RX_LOAD_PAGES {
-        let pte = read_u64_le(pt_bytes, i * 8)?;
-        if (pte & PTE_PRESENT) == 0 || (pte & PTE_WRITABLE) != 0 || (pte & PTE_NX) != 0 {
-            return Err(CallError::new(
-                "E_PURE_OS_PT_WX",
-                format!("R5-HW RX page {i} PTE 0x{pte:016x} violates strict R+X"),
-            ));
-        }
-    }
-    let guard_pte = read_u64_le(pt_bytes, R5_STACK_GUARD_PAGE_IDX * 8)?;
-    if guard_pte != 0 {
-        return Err(CallError::new(
-            "E_PURE_OS_GUARD_PAGE",
-            format!("R5-HW stack guard page PTE 0x{guard_pte:016x} must be 0"),
-        ));
-    }
+    audit_pt_rx_pages(pt_bytes, R5_RX_LOAD_PAGES, "E_PURE_OS_PT_WX", |i, pte| {
+        format!("R5-HW RX page {i} PTE 0x{pte:016x} violates strict R+X")
+    })?;
+    audit_pt_guard_page(pt_bytes, R5_STACK_GUARD_PAGE_IDX, true, |guard_pte| {
+        format!("R5-HW stack guard page PTE 0x{guard_pte:016x} must be 0")
+    })?;
 
     // Verify all 48 64-bit IDT gates (0..31 exceptions + 32 PIT IRQ0 + 33..47 PIC) via validated RW PT_LOAD
     let idt_bytes =
         resolve_vaddr_slice(&rw_load_segs, R5_IDT_VADDR, R5_IDT_VECTORS * 16, "R5_IDT")?;
-    for vec in 0..R5_IDT_VECTORS {
-        let off = vec * 16;
-        let lo = u64::from(read_u16_le(idt_bytes, off)?);
-        let sel = read_u16_le(idt_bytes, off + 2)?;
-        let attr = idt_bytes[off + 5];
-        let mid = u64::from(read_u16_le(idt_bytes, off + 6)?);
-        let hi = u64::from(read_u32_le(idt_bytes, off + 8)?);
-        let target = lo | (mid << 16) | (hi << 32);
-        let expected_target = r5_hw_idt_target(p, vec);
-        if sel != 0x0008 || attr != 0x8e || target != expected_target {
-            return Err(CallError::new(
-                "E_PURE_OS_IDT_AUDIT",
-                format!(
-                    "R5-HW IDT vector {vec} invalid (sel=0x{sel:x}, attr=0x{attr:x}, target=0x{target:x})"
-                ),
-            ));
-        }
-    }
+    audit_idt_gates(
+        idt_bytes,
+        R5_IDT_VECTORS,
+        |vec| r5_hw_idt_target(p, vec),
+        |vec, sel, attr, target| {
+            format!(
+                "R5-HW IDT vector {vec} invalid (sel=0x{sel:x}, attr=0x{attr:x}, target=0x{target:x})"
+            )
+        },
+    )?;
 
     Ok(())
 }

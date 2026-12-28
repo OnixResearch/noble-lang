@@ -14,13 +14,13 @@ use crate::x86_typed::{
 };
 
 use super::asm_bridge::{
-    emit_nos4_com1_putc, emit_nos4_idt_stubs, emit_nos4_poweroff, nos4_idt_stub_delta,
-    TrampolineAsm,
+    emit_nos4_com1_putc, emit_nos4_idt_stubs, emit_nos4_poweroff, TrampolineAsm,
 };
 use super::elf_layout::{
+    audit_elf64_exec_header, audit_idt_gates, audit_pt_guard_page, audit_pt_rx_pages,
     emit_pvh_elf64_with_spec, nos4_idt_target,
-    populate_nos_static_wx_page_tables_gdt_idt_cfg_with_spec, read_u16_le, read_u32_le,
-    read_u64_le, NosStaticWxPageTablesSpec, PvhElf64LayoutSpec,
+    populate_nos_static_wx_page_tables_gdt_idt_cfg_with_spec, NosStaticWxPageTablesSpec,
+    PvhElf64LayoutSpec,
 };
 use super::layout::*;
 use crate::store_world_emit::{
@@ -168,6 +168,34 @@ pub(super) const COMPOSED_ROOT_CHILD_SOURCES: [(&str, &str); 3] = [
     ("os_nvme_queue", OS_NVME_QUEUE_SSA),
 ];
 
+struct ChildPinCheck {
+    module_label: &'static str,
+    fn_label: &'static str,
+    expected_len: usize,
+    len_err_code: &'static str,
+    expected_hash: &'static str,
+    hash_err_code: &'static str,
+}
+
+const COMPOSED_ROOT_PIN_CHECKS: [ChildPinCheck; 2] = [
+    ChildPinCheck {
+        module_label: "os_gpu_compositor_auth",
+        fn_label: "os_gpu_compositor_auth_exec",
+        expected_len: EXPECTED_OS_GPU_COMPOSITOR_AUTH_LEN,
+        len_err_code: "E_PURE_OS_GPU_AUTH_LEN_DRIFT",
+        expected_hash: EXPECTED_OS_GPU_COMPOSITOR_AUTH_RAW_TEXT_BLAKE3,
+        hash_err_code: "E_PURE_OS_GPU_AUTH_HASH_DRIFT",
+    },
+    ChildPinCheck {
+        module_label: "os_nvme_queue",
+        fn_label: "os_nvme_queue_exec",
+        expected_len: EXPECTED_OS_NVME_QUEUE_LEN,
+        len_err_code: "E_PURE_OS_NVME_QUEUE_LEN_DRIFT",
+        expected_hash: EXPECTED_OS_NVME_QUEUE_RAW_TEXT_BLAKE3,
+        hash_err_code: "E_PURE_OS_NVME_QUEUE_HASH_DRIFT",
+    },
+];
+
 /// Compile `os_cap_arena_exec`, `os_gpu_compositor_auth_exec`, and `os_nvme_queue_exec` into a
 /// strictly untrusted [`SwLinkInputTable`] and link `kernels/os/os_step_root_composed.nssa`.
 pub(super) fn compile_composed_root_os_kernel() -> Result<CompiledComposedRootKernel, CallError> {
@@ -179,43 +207,27 @@ pub(super) fn compile_composed_root_os_kernel() -> Result<CompiledComposedRootKe
     for (module_label, src) in COMPOSED_ROOT_CHILD_SOURCES {
         let parsed = parse_store_world_ssa(src, &reg)?;
         let art = compile_store_world_ssa_to_linked_elf(src, None)?;
-        if module_label == "os_gpu_compositor_auth" {
-            if art.linked_text_bytes.len() != EXPECTED_OS_GPU_COMPOSITOR_AUTH_LEN {
+        if let Some(pin) = COMPOSED_ROOT_PIN_CHECKS
+            .iter()
+            .find(|c| c.module_label == module_label)
+        {
+            if art.linked_text_bytes.len() != pin.expected_len {
                 return Err(CallError::new(
-                    "E_PURE_OS_GPU_AUTH_LEN_DRIFT",
+                    pin.len_err_code,
                     format!(
-                        "compiled os_gpu_compositor_auth_exec len {} != expected {}",
+                        "compiled {} len {} != expected {}",
+                        pin.fn_label,
                         art.linked_text_bytes.len(),
-                        EXPECTED_OS_GPU_COMPOSITOR_AUTH_LEN
+                        pin.expected_len
                     ),
                 ));
             }
-            if art.raw_linked_text_blake3 != EXPECTED_OS_GPU_COMPOSITOR_AUTH_RAW_TEXT_BLAKE3 {
+            if art.raw_linked_text_blake3 != pin.expected_hash {
                 return Err(CallError::new(
-                    "E_PURE_OS_GPU_AUTH_HASH_DRIFT",
+                    pin.hash_err_code,
                     format!(
-                        "compiled os_gpu_compositor_auth_exec hash `{}` != expected `{}`",
-                        art.raw_linked_text_blake3, EXPECTED_OS_GPU_COMPOSITOR_AUTH_RAW_TEXT_BLAKE3
-                    ),
-                ));
-            }
-        } else if module_label == "os_nvme_queue" {
-            if art.linked_text_bytes.len() != EXPECTED_OS_NVME_QUEUE_LEN {
-                return Err(CallError::new(
-                    "E_PURE_OS_NVME_QUEUE_LEN_DRIFT",
-                    format!(
-                        "compiled os_nvme_queue_exec len {} != expected {}",
-                        art.linked_text_bytes.len(),
-                        EXPECTED_OS_NVME_QUEUE_LEN
-                    ),
-                ));
-            }
-            if art.raw_linked_text_blake3 != EXPECTED_OS_NVME_QUEUE_RAW_TEXT_BLAKE3 {
-                return Err(CallError::new(
-                    "E_PURE_OS_NVME_QUEUE_HASH_DRIFT",
-                    format!(
-                        "compiled os_nvme_queue_exec hash `{}` != expected `{}`",
-                        art.raw_linked_text_blake3, EXPECTED_OS_NVME_QUEUE_RAW_TEXT_BLAKE3
+                        "compiled {} hash `{}` != expected `{}`",
+                        pin.fn_label, art.raw_linked_text_blake3, pin.expected_hash
                     ),
                 ));
             }
@@ -238,21 +250,22 @@ pub(super) fn compile_composed_root_os_kernel() -> Result<CompiledComposedRootKe
     let root_art =
         compile_store_world_ssa_with_link_inputs(OS_STEP_ROOT_COMPOSED_SSA, None, &link_table)?;
 
-    let mut callees = Vec::with_capacity(root_art.witness.callees.len());
-    for cw in &root_art.witness.callees {
-        let label = label_by_fn
-            .get(&cw.name)
-            .cloned()
-            .unwrap_or_else(|| cw.name.clone());
-        callees.push(ComposedRootCalleePlacement {
-            name: label,
+    let callees: Vec<ComposedRootCalleePlacement> = root_art
+        .witness
+        .callees
+        .iter()
+        .map(|cw| ComposedRootCalleePlacement {
+            name: label_by_fn
+                .get(&cw.name)
+                .cloned()
+                .unwrap_or_else(|| cw.name.clone()),
             fn_name: cw.name.clone(),
             vaddr: KERNEL_TEXT_VADDR + cw.target_offset as u64,
             target_offset_in_linked: cw.target_offset,
             byte_len: cw.byte_len,
             raw_text_blake3: cw.raw_text_blake3.clone(),
-        });
-    }
+        })
+        .collect();
     if callees.len() != 3 {
         return Err(CallError::new(
             "E_PURE_OS_COMPOSED_ROOT_CALLEES",
@@ -269,6 +282,34 @@ pub(super) fn compile_composed_root_os_kernel() -> Result<CompiledComposedRootKe
         raw_linked_text_blake3: root_art.raw_linked_text_blake3,
         linked_text_blake3: root_art.linked_text_blake3,
         callees,
+    })
+}
+
+fn emit_com1_uart_115200_init(a: &mut TrampolineAsm) -> Result<(), CallError> {
+    const COM1_INIT_SEQ: [(u8, u8); 7] = [
+        (0xf9, 0x00),
+        (0xfb, 0x80),
+        (0xf8, 0x01),
+        (0xf9, 0x00),
+        (0xfb, 0x03),
+        (0xfa, 0xc7),
+        (0xfc, 0x03),
+    ];
+    a.inst(MovImm16 {
+        dst: Rdx,
+        imm16: 0x03f9,
+    })?;
+    COM1_INIT_SEQ.into_iter().try_for_each(|(dl, val)| {
+        a.insts(&[
+            MovImm8 { dst: Rdx, imm8: dl },
+            MovImm8 {
+                dst: Rax,
+                imm8: val,
+            },
+            OutDx {
+                width: PortIoWidth::U8,
+            },
+        ])
     })
 }
 
@@ -335,30 +376,7 @@ pub(super) fn assemble_composed_root_pvh_bridge(
     ])?;
 
     // COM1 init (115200 8N1, polling mode)
-    a.inst(MovImm16 {
-        dst: Rdx,
-        imm16: 0x03f9,
-    })?;
-    for (dl, val) in [
-        (0xf9u8, 0x00u8),
-        (0xfb, 0x80),
-        (0xf8, 0x01),
-        (0xf9, 0x00),
-        (0xfb, 0x03),
-        (0xfa, 0xc7),
-        (0xfc, 0x03),
-    ] {
-        a.insts(&[
-            MovImm8 { dst: Rdx, imm8: dl },
-            MovImm8 {
-                dst: Rax,
-                imm8: val,
-            },
-            OutDx {
-                width: PortIoWidth::U8,
-            },
-        ])?;
-    }
+    emit_com1_uart_115200_init(&mut a)?;
     let jmp_boot_main = a.emit_jmp_rel32_placeholder()?;
 
     // 3. Minimal Hardware-Only Subroutines (COM1 putc, ACPI S5 poweroff, IDT fault stubs)
@@ -553,19 +571,8 @@ pub(super) fn audit_composed_root_pvh_elf(
             ),
         ));
     }
-    if elf_bytes[0..4] != ELF_MAGIC
-        || elf_bytes[4] != ELFCLASS64
-        || elf_bytes[5] != ELFDATA2LSB
-        || elf_bytes[6] != EV_CURRENT
-        || read_u16_le(elf_bytes, 16)? != ET_EXEC
-        || read_u16_le(elf_bytes, 18)? != EM_X86_64
-        || read_u64_le(elf_bytes, 24)? != RX_LOAD_VADDR
-    {
-        return Err(CallError::new(
-            "E_PURE_OS_ELF_HEADER",
-            "invalid composed-root PVH ELF64 header",
-        ));
-    }
+    let hdr_err = "invalid composed-root PVH ELF64 header";
+    let _ = audit_elf64_exec_header(elf_bytes, "E_PURE_OS_ELF_HEADER", hdr_err, hdr_err, hdr_err)?;
 
     let rx_off = RX_LOAD_FILE_OFFSET as usize;
     let kern_start = rx_off + KERNEL_TEXT_OFFSET_IN_RX;
@@ -578,41 +585,24 @@ pub(super) fn audit_composed_root_pvh_elf(
     }
 
     let rw_off = layout.rw_load_file_offset as usize;
-    let pt_off = rw_off + 3 * PAGE_SIZE;
-    for i in 0..layout.rx_load_pages {
-        let pte = read_u64_le(elf_bytes, pt_off + i * 8)?;
-        if (pte & PTE_PRESENT) == 0 || (pte & PTE_WRITABLE) != 0 || (pte & PTE_NX) != 0 {
-            return Err(CallError::new(
-                "E_PURE_OS_PT_WX",
-                format!("composed-root RX page {i} PTE 0x{pte:016x} violates strict R+X"),
-            ));
-        }
-    }
-    let guard_pte = read_u64_le(elf_bytes, pt_off + layout.stack_guard_page_idx * 8)?;
-    if guard_pte != 0 {
-        return Err(CallError::new(
-            "E_PURE_OS_GUARD_PAGE",
-            format!("composed-root stack guard page PTE 0x{guard_pte:016x} must be 0"),
-        ));
-    }
+    let pt_slice = &elf_bytes[rw_off + 3 * PAGE_SIZE..];
+    audit_pt_rx_pages(
+        pt_slice,
+        layout.rx_load_pages,
+        "E_PURE_OS_PT_WX",
+        |i, pte| format!("composed-root RX page {i} PTE 0x{pte:016x} violates strict R+X"),
+    )?;
+    audit_pt_guard_page(pt_slice, layout.stack_guard_page_idx, true, |guard_pte| {
+        format!("composed-root stack guard page PTE 0x{guard_pte:016x} must be 0")
+    })?;
 
-    let idt_off = rw_off + 4 * PAGE_SIZE + 0x100;
-    for vec in 0..NOS4_IDT_VECTORS {
-        let gate = idt_off + vec * 16;
-        let lo = u64::from(read_u16_le(elf_bytes, gate)?);
-        let sel = read_u16_le(elf_bytes, gate + 2)?;
-        let attr = elf_bytes[gate + 5];
-        let mid = u64::from(read_u16_le(elf_bytes, gate + 6)?);
-        let hi = u64::from(read_u32_le(elf_bytes, gate + 8)?);
-        let target = lo | (mid << 16) | (hi << 32);
-        let expected_target = RX_LOAD_VADDR + (idt_stubs_off + nos4_idt_stub_delta(vec)) as u64;
-        if sel != 0x0008 || attr != 0x8e || target != expected_target {
-            return Err(CallError::new(
-                "E_PURE_OS_IDT_AUDIT",
-                format!("composed-root IDT vector {vec} invalid"),
-            ));
-        }
-    }
+    let idt_slice = &elf_bytes[rw_off + 4 * PAGE_SIZE + 0x100..];
+    audit_idt_gates(
+        idt_slice,
+        NOS4_IDT_VECTORS,
+        |vec| nos4_idt_target(idt_stubs_off, vec),
+        |vec, _, _, _| format!("composed-root IDT vector {vec} invalid"),
+    )?;
 
     Ok(())
 }
