@@ -34,7 +34,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::hygiene::{
-    mask_rust_bytes, rust_byte_classes, strip_cfg_test_and_line_comments, ByteClass,
+    mask_rust_bytes, rel_str, rust_byte_classes, strip_cfg_test_and_line_comments, ByteClass,
 };
 
 /// An admission entry point and the refusal tests that must keep covering it.
@@ -3062,7 +3062,7 @@ pub fn load_sources(root: &Path, ledger: &Ledger<'_>) -> Result<BTreeMap<String,
     }
     let mut files = BTreeMap::new();
     for path in paths {
-        let rel = rel_path(root, &path);
+        let rel = rel_str(root, &path);
         let src = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         let names_guarded = [
@@ -3087,14 +3087,6 @@ pub fn load_sources(root: &Path, ledger: &Ledger<'_>) -> Result<BTreeMap<String,
     Ok(files)
 }
 
-/// Repo-relative path of `path`, with `/` separators.
-fn rel_path(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
-}
-
 /// Every `Cargo.toml` in the repository (root, `crates/`, `tools/`, `examples/`, `xtask/`),
 /// keyed by repo-relative path.
 pub fn load_manifests(root: &Path) -> Result<BTreeMap<String, String>, String> {
@@ -3113,7 +3105,7 @@ pub fn load_manifests(root: &Path) -> Result<BTreeMap<String, String>, String> {
     for path in paths {
         let src = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        out.insert(rel_path(root, &path), src);
+        out.insert(rel_str(root, &path), src);
     }
     Ok(out)
 }
@@ -3216,7 +3208,7 @@ pub fn load_non_rust_exec_sources(root: &Path) -> Result<BTreeMap<String, String
             continue;
         };
         if src.contains("PROT_EXEC") {
-            out.insert(rel_path(root, &path), src);
+            out.insert(rel_str(root, &path), src);
         }
     }
     Ok(out)

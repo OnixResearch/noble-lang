@@ -60,10 +60,10 @@ Quick Start:
 }
 
 fn target_dir(root: &Path) -> PathBuf {
-    match env::var("CARGO_TARGET_DIR") {
-        Ok(val) if !val.is_empty() => PathBuf::from(val),
-        _ => root.join("target"),
-    }
+    env::var_os("CARGO_TARGET_DIR")
+        .filter(|val| !val.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("target"))
 }
 
 fn run_release_bin(
@@ -88,19 +88,18 @@ fn run_release_bin(
     run_status(&prog, &all_args, None, &BTreeMap::new())
 }
 
-fn is_allowed_skill(candidate: &str) -> bool {
-    SKILL_ALLOWLIST.contains(&candidate)
+fn validate_skill_name(candidate: &str) -> Result<(), String> {
+    ensure(SKILL_ALLOWLIST.contains(&candidate), || {
+        format!(
+            "unknown skill '{candidate}'. Allowed: {}",
+            SKILL_ALLOWLIST.join(" ")
+        )
+    })
 }
 
-fn is_non_symlink_dir(path: &Path) -> bool {
+fn is_non_symlink_kind(path: &Path, expect_dir: bool) -> bool {
     fs::symlink_metadata(path)
-        .map(|m| !m.file_type().is_symlink() && m.is_dir())
-        .unwrap_or(false)
-}
-
-fn is_non_symlink_file(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .map(|m| !m.file_type().is_symlink() && if expect_dir { m.is_dir() } else { m.is_file() })
         .unwrap_or(false)
 }
 
@@ -118,9 +117,9 @@ fn skill_source_file(root: &Path, name: &str) -> Result<PathBuf, String> {
     let skills_root = root.join("skills");
     let skill_dir = skills_root.join(name);
     let skill_file = skill_dir.join("SKILL.md");
-    if !is_non_symlink_dir(&skills_root)
-        || !is_non_symlink_dir(&skill_dir)
-        || !is_non_symlink_file(&skill_file)
+    if !is_non_symlink_kind(&skills_root, true)
+        || !is_non_symlink_kind(&skill_dir, true)
+        || !is_non_symlink_kind(&skill_file, false)
     {
         return Err(format!(
             "bundled skill file missing or invalid (must be non-symlink regular file): skills/{name}/SKILL.md"
@@ -176,12 +175,12 @@ fn check_no_symlink_ancestors(raw_target: &str, err_code: &str) -> Result<(), St
         cur.push(comp);
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(format!(
+                ensure(!meta.file_type().is_symlink(), || {
+                    format!(
                         "{err_code}: refusing to traverse or install into symlink ancestor '{}' (target '{raw_target}')",
                         cur.display()
-                    ));
-                }
+                    )
+                })?;
                 ensure(meta.is_dir(), || {
                     format!(
                         "ancestor path exists and is not a directory: '{}' (target '{raw_target}')",
@@ -213,17 +212,45 @@ fn cmd_skill_list(root: &Path, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn ensure_absent_or_kind(path: &Path, expect_dir: bool, msg: &str) -> Result<(), String> {
+    ensure(
+        !path_exists_no_follow(path) || is_non_symlink_kind(path, expect_dir),
+        || format!("{msg}: '{}'", path.display()),
+    )
+}
+
+fn validate_safe_target_dir<'a>(
+    raw: &'a str,
+    invalid_code: &str,
+    symlink_code: &str,
+    option_label: &str,
+    symlink_msg_prefix: &str,
+    not_dir_label: &str,
+) -> Result<&'a Path, String> {
+    let clean_str = strip_trailing_slashes(raw);
+    ensure(!clean_str.starts_with('-'), || {
+        format!(
+            "{invalid_code}: refusing option-like {option_label} '{raw}' (prefix with './' for a literal relative directory)"
+        )
+    })?;
+    check_no_symlink_ancestors(clean_str, symlink_code)?;
+    let clean = Path::new(clean_str);
+    ensure(!is_symlink(clean), || {
+        format!("{symlink_code}: {symlink_msg_prefix} '{raw}'")
+    })?;
+    ensure(
+        !path_exists_no_follow(clean) || is_non_symlink_kind(clean, true),
+        || format!("{not_dir_label} exists and is not a directory: '{raw}'"),
+    )?;
+    Ok(clean)
+}
+
 fn cmd_skill_show(root: &Path, args: &[String]) -> Result<(), String> {
     if args.len() != 1 {
         return Err("usage: cargo xtask noble skill show <name>".to_string());
     }
     let name = args[0].as_str();
-    if !is_allowed_skill(name) {
-        return Err(format!(
-            "unknown skill '{name}'. Allowed: {}",
-            SKILL_ALLOWLIST.join(" ")
-        ));
-    }
+    validate_skill_name(name)?;
     let skill_file = skill_source_file(root, name)?;
     let content = fs::read_to_string(&skill_file)
         .map_err(|e| format!("failed to read {}: {e}", skill_file.display()))?;
@@ -251,21 +278,11 @@ fn cmd_skill_install(root: &Path, args: &[String]) -> Result<(), String> {
             let val = args
                 .get(i + 1)
                 .ok_or_else(|| "--skill requires a skill name argument".to_string())?;
-            if !is_allowed_skill(val) {
-                return Err(format!(
-                    "unknown skill '{val}'. Allowed: {}",
-                    SKILL_ALLOWLIST.join(" ")
-                ));
-            }
+            validate_skill_name(val)?;
             selected_skills.push(val.clone());
             i += 2;
         } else if let Some(sname) = arg.strip_prefix("--skill=") {
-            if !is_allowed_skill(sname) {
-                return Err(format!(
-                    "unknown skill '{sname}'. Allowed: {}",
-                    SKILL_ALLOWLIST.join(" ")
-                ));
-            }
+            validate_skill_name(sname)?;
             selected_skills.push(sname.to_string());
             i += 1;
         } else {
@@ -281,26 +298,14 @@ fn cmd_skill_install(root: &Path, args: &[String]) -> Result<(), String> {
         );
     }
 
-    let target_clean_str = strip_trailing_slashes(&target_dir_arg);
-    if target_clean_str.starts_with('-') {
-        return Err(format!(
-            "E_SKILL_INVALID_TARGET: refusing option-like target path '{target_dir_arg}' (prefix with './' for a literal relative directory)"
-        ));
-    }
-
-    check_no_symlink_ancestors(target_clean_str, "E_SKILL_SYMLINK_TARGET")?;
-
-    let target_clean = Path::new(target_clean_str);
-    if is_symlink(target_clean) {
-        return Err(format!(
-            "E_SKILL_SYMLINK_TARGET: refusing to install into symlink target '{target_dir_arg}'"
-        ));
-    }
-    if path_exists_no_follow(target_clean) && !is_non_symlink_dir(target_clean) {
-        return Err(format!(
-            "target path exists and is not a directory: '{target_dir_arg}'"
-        ));
-    }
+    let target_clean = validate_safe_target_dir(
+        &target_dir_arg,
+        "E_SKILL_INVALID_TARGET",
+        "E_SKILL_SYMLINK_TARGET",
+        "target path",
+        "refusing to install into symlink target",
+        "target path",
+    )?;
 
     if selected_skills.is_empty() {
         selected_skills = SKILL_ALLOWLIST.iter().map(|s| (*s).to_string()).collect();
@@ -319,24 +324,22 @@ fn cmd_skill_install(root: &Path, args: &[String]) -> Result<(), String> {
                 dest_dir.display()
             )
         })?;
-        if path_exists_no_follow(&dest_dir) && !is_non_symlink_dir(&dest_dir) {
-            return Err(format!(
-                "destination path exists and is not a directory: '{}'",
-                dest_dir.display()
-            ));
-        }
+        ensure_absent_or_kind(
+            &dest_dir,
+            true,
+            "destination path exists and is not a directory",
+        )?;
         ensure(!is_symlink(&dest_file), || {
             format!(
                 "E_SKILL_SYMLINK_TARGET: refusing to overwrite symlink file '{}'",
                 dest_file.display()
             )
         })?;
-        if path_exists_no_follow(&dest_file) && !is_non_symlink_file(&dest_file) {
-            return Err(format!(
-                "destination file exists and is not a regular file: '{}'",
-                dest_file.display()
-            ));
-        }
+        ensure_absent_or_kind(
+            &dest_file,
+            false,
+            "destination file exists and is not a regular file",
+        )?;
         plan.push((s.clone(), src_file, dest_dir, dest_file));
     }
 
@@ -346,16 +349,16 @@ fn cmd_skill_install(root: &Path, args: &[String]) -> Result<(), String> {
             target_clean.display()
         )
     })?;
-    if !is_non_symlink_dir(target_clean) {
-        return Err(format!(
+    ensure(is_non_symlink_kind(target_clean, true), || {
+        format!(
             "E_SKILL_SYMLINK_TARGET: target directory invalid after creation: '{target_dir_arg}'"
-        ));
-    }
+        )
+    })?;
 
     for (s, src_file, dest_dir, dest_file) in plan {
         fs::create_dir_all(&dest_dir)
             .map_err(|e| format!("failed to create '{}': {e}", dest_dir.display()))?;
-        ensure(is_non_symlink_dir(&dest_dir), || {
+        ensure(is_non_symlink_kind(&dest_dir, true), || {
             format!(
                 "E_SKILL_SYMLINK_TARGET: destination skill dir invalid: '{}'",
                 dest_dir.display()
@@ -398,6 +401,30 @@ fn cmd_skill(root: &Path, args: &[String]) -> Result<(), String> {
     }
 }
 
+fn run_candidate_or_cargo(
+    root: &Path,
+    candidates: &[PathBuf],
+    manifest_rel: &str,
+    release: bool,
+    args: &[&str],
+) -> Result<(), String> {
+    for cand in candidates {
+        if is_executable_file(cand) {
+            let prog = cand.to_string_lossy().to_string();
+            return run_status(&prog, args, None, &BTreeMap::new());
+        }
+    }
+    let manifest = root.join(manifest_rel);
+    let manifest_str = manifest.to_string_lossy().to_string();
+    let mut cargo_args = vec!["run", "--offline"];
+    if release {
+        cargo_args.push("--release");
+    }
+    cargo_args.extend_from_slice(&["--manifest-path", &manifest_str, "--"]);
+    cargo_args.extend_from_slice(args);
+    run_status("cargo", &cargo_args, None, &BTreeMap::new())
+}
+
 fn cmd_pack(root: &Path, args: &[String]) -> Result<(), String> {
     let tdir = target_dir(root);
     let candidates = [
@@ -406,24 +433,13 @@ fn cmd_pack(root: &Path, args: &[String]) -> Result<(), String> {
         tdir.join("noble-pack/release/noble-pack"),
     ];
     let str_args: Vec<&str> = args.iter().map(String::as_str).collect();
-    for cand in &candidates {
-        if is_executable_file(cand) {
-            let prog = cand.to_string_lossy().to_string();
-            return run_status(&prog, &str_args, None, &BTreeMap::new());
-        }
-    }
-    let manifest = root.join("tools/noble-pack/Cargo.toml");
-    let manifest_str = manifest.to_string_lossy().to_string();
-    let mut cargo_args = vec![
-        "run",
-        "--offline",
-        "--release",
-        "--manifest-path",
-        &manifest_str,
-        "--",
-    ];
-    cargo_args.extend_from_slice(&str_args);
-    run_status("cargo", &cargo_args, None, &BTreeMap::new())
+    run_candidate_or_cargo(
+        root,
+        &candidates,
+        "tools/noble-pack/Cargo.toml",
+        true,
+        &str_args,
+    )
 }
 
 fn cmd_pull(root: &Path, args: &[String]) -> Result<(), String> {
@@ -445,24 +461,14 @@ fn cmd_pull(root: &Path, args: &[String]) -> Result<(), String> {
     }
 
     if let Some(raw_out) = out_dir.filter(|s| !s.is_empty()) {
-        let out_clean_str = strip_trailing_slashes(&raw_out);
-        if out_clean_str.starts_with('-') {
-            return Err(format!(
-                "E_PULL_INVALID_OUT_DIR: refusing option-like --out-dir path '{raw_out}' (prefix with './' for a literal relative directory)"
-            ));
-        }
-        check_no_symlink_ancestors(out_clean_str, "E_PULL_SYMLINK_OUT_DIR")?;
-        let out_clean = Path::new(out_clean_str);
-        if is_symlink(out_clean) {
-            return Err(format!(
-                "E_PULL_SYMLINK_OUT_DIR: refusing to pull into symlink directory '{raw_out}'"
-            ));
-        }
-        if path_exists_no_follow(out_clean) && !is_non_symlink_dir(out_clean) {
-            return Err(format!(
-                "--out-dir exists and is not a directory: '{raw_out}'"
-            ));
-        }
+        let out_clean = validate_safe_target_dir(
+            &raw_out,
+            "E_PULL_INVALID_OUT_DIR",
+            "E_PULL_SYMLINK_OUT_DIR",
+            "--out-dir path",
+            "refusing to pull into symlink directory",
+            "--out-dir",
+        )?;
         fs::create_dir_all(out_clean)
             .map_err(|e| format!("failed to create --out-dir '{}': {e}", out_clean.display()))?;
     }
@@ -476,17 +482,13 @@ fn cmd_pull(root: &Path, args: &[String]) -> Result<(), String> {
     for a in args {
         pull_args.push(a.as_str());
     }
-    for cand in &candidates {
-        if is_executable_file(cand) {
-            let prog = cand.to_string_lossy().to_string();
-            return run_status(&prog, &pull_args, None, &BTreeMap::new());
-        }
-    }
-    let manifest = root.join("tools/noble-iroh-store/Cargo.toml");
-    let manifest_str = manifest.to_string_lossy().to_string();
-    let mut cargo_args = vec!["run", "--offline", "--manifest-path", &manifest_str, "--"];
-    cargo_args.extend_from_slice(&pull_args);
-    run_status("cargo", &cargo_args, None, &BTreeMap::new())
+    run_candidate_or_cargo(
+        root,
+        &candidates,
+        "tools/noble-iroh-store/Cargo.toml",
+        false,
+        &pull_args,
+    )
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {

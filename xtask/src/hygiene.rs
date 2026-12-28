@@ -369,11 +369,24 @@ const NIX_STORE_ALLOWLIST: &[(&str, usize)] = &[];
 
 pub const APPROVED_SCRIPT_ALLOWLIST: &[&str] = &[];
 
-fn rel_str(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+pub(crate) fn rel_str(root: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let cow = rel.to_string_lossy();
+    if cow.contains('\\') {
+        cow.replace('\\', "/")
+    } else {
+        cow.into_owned()
+    }
+}
+
+fn read_dir_paths(dir: &Path, err_prefix: &str) -> Result<Vec<PathBuf>, String> {
+    fs::read_dir(dir)
+        .map_err(|e| format!("{err_prefix}read_dir {} failed: {e}", dir.display()))?
+        .map(|res| {
+            res.map(|entry| entry.path())
+                .map_err(|e| format!("{err_prefix}read_dir {} entry failed: {e}", dir.display()))
+        })
+        .collect()
 }
 
 fn is_ascii_ident_byte(b: u8) -> bool {
@@ -396,16 +409,10 @@ fn collect_crate_src_rs(root: &Path) -> Result<Vec<PathBuf>, String> {
     let crates_dir = root.join("crates");
     let mut out = Vec::new();
     require_dir(&crates_dir, "required workspace crates directory missing")?;
-    let mut crate_dirs: Vec<PathBuf> = Vec::new();
-    for entry in fs::read_dir(&crates_dir)
-        .map_err(|e| format!("read_dir {} failed: {e}", crates_dir.display()))?
-    {
-        let entry =
-            entry.map_err(|e| format!("read_dir {} entry failed: {e}", crates_dir.display()))?;
-        if entry.path().is_dir() {
-            crate_dirs.push(entry.path());
-        }
-    }
+    let mut crate_dirs: Vec<PathBuf> = read_dir_paths(&crates_dir, "")?
+        .into_iter()
+        .filter(|p| p.is_dir())
+        .collect();
     crate_dirs.sort();
     for cdir in crate_dirs {
         let src_dir = cdir.join("src");
@@ -456,21 +463,14 @@ fn gate1_zero_allow(root: &Path) -> Result<String, String> {
                 "gate1 required path `{rel}` is neither file nor directory"
             ));
         }
-        for f in files {
-            let text = fs::read_to_string(&f)
-                .map_err(|e| format!("gate1 failed reading {}: {e}", f.display()))?;
-            scanned += 1;
-            for (idx, line) in text.lines().enumerate() {
-                if line.trim_start().starts_with(forbidden_prefix) {
-                    hits.push(format!(
-                        "{}:{}: {}",
-                        rel_str(root, &f),
-                        idx + 1,
-                        line.trim()
-                    ));
-                }
-            }
-        }
+        scanned += files.len();
+        scan_files_for_matching_lines(
+            root,
+            &files,
+            "gate1",
+            |line| line.trim_start().starts_with(forbidden_prefix),
+            &mut hits,
+        )?;
     }
     if scanned == 0 {
         return Err("gate1 scanned zero files".to_string());
@@ -569,15 +569,11 @@ const EXACT_WITNESS_PREFIXES: &[&str] = &[
 ];
 
 fn is_forbidden_witness_type(ident: &str) -> bool {
-    if let Some(rest) = ident.strip_prefix("Validated") {
-        if !rest.is_empty() {
-            return true;
-        }
-    }
-    if let Some(rest) = ident.strip_prefix("Checked") {
-        if !rest.is_empty() {
-            return true;
-        }
+    if ["Validated", "Checked"]
+        .iter()
+        .any(|p| ident.strip_prefix(p).is_some_and(|rest| !rest.is_empty()))
+    {
+        return true;
     }
     if let Some(rest) = ident.strip_prefix("Verified") {
         if VERIFIED_WITNESS_PREFIXES
@@ -590,11 +586,15 @@ fn is_forbidden_witness_type(ident: &str) -> bool {
     EXACT_WITNESS_PREFIXES.iter().any(|p| ident.starts_with(p))
 }
 
-pub fn skip_ascii_ws(bytes: &[u8], pos: usize) -> usize {
-    bytes[pos..]
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
+fn advance_while(bytes: &[u8], pos: usize, pred: fn(u8) -> bool) -> usize {
+    bytes
+        .get(pos..)
+        .and_then(|tail| tail.iter().position(|b| !pred(*b)))
         .map_or(bytes.len(), |d| pos + d)
+}
+
+pub fn skip_ascii_ws(bytes: &[u8], pos: usize) -> usize {
+    advance_while(bytes, pos, |b| b.is_ascii_whitespace())
 }
 
 fn match_ws_separated_tokens(s: &str, mut pos: usize, tokens: &[&str]) -> Option<usize> {
@@ -638,18 +638,13 @@ fn scan_files_for_matching_lines(
 
 fn count_workflow_ncl_files(root: &Path, err_prefix: &str) -> Result<usize, String> {
     let wf_dir = root.join("workflows");
-    let mut workflow_ncls = 0usize;
-    if wf_dir.is_dir() {
-        for entry in fs::read_dir(&wf_dir)
-            .map_err(|e| format!("{err_prefix}read_dir {} failed: {e}", wf_dir.display()))?
-        {
-            let entry = entry.map_err(|e| format!("{err_prefix}read_dir entry failed: {e}"))?;
-            if entry.path().extension().and_then(|s| s.to_str()) == Some("ncl") {
-                workflow_ncls += 1;
-            }
-        }
+    if !wf_dir.is_dir() {
+        return Ok(0);
     }
-    Ok(workflow_ncls)
+    Ok(read_dir_paths(&wf_dir, err_prefix)?
+        .into_iter()
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ncl"))
+        .count())
 }
 
 fn push_retired_symbol_hits(
@@ -741,9 +736,7 @@ fn scan_witness_deserialize(src: &str) -> Vec<String> {
             continue;
         }
         let ident_start = pos;
-        while pos < bytes.len() && is_ascii_ident_byte(bytes[pos]) {
-            pos += 1;
-        }
+        pos = advance_while(bytes, pos, is_ascii_ident_byte);
         let ident = &src[ident_start..pos];
         if !ident.is_empty() && is_forbidden_witness_type(ident) {
             hits.push(ident.to_string());
@@ -776,24 +769,19 @@ fn gate3_zero_witness_deserialize(root: &Path) -> Result<String, String> {
 // ============================================================================
 
 fn line_has_forbidden_dom_html(line: &str) -> bool {
-    for prop in [".innerHTML", ".outerHTML"] {
+    for (needle, follower) in [
+        (".innerHTML", '='),
+        (".outerHTML", '='),
+        ("insertAdjacentHTML", '('),
+    ] {
         let mut from = 0usize;
-        while let Some(rel) = line[from..].find(prop) {
-            let after = &line[from + rel + prop.len()..];
-            if after.trim_start().starts_with('=') {
+        while let Some(rel) = line[from..].find(needle) {
+            let after = &line[from + rel + needle.len()..];
+            if after.trim_start().starts_with(follower) {
                 return true;
             }
-            from += rel + prop.len();
+            from += rel + needle.len();
         }
-    }
-    let mut from = 0usize;
-    let fn_name = "insertAdjacentHTML";
-    while let Some(rel) = line[from..].find(fn_name) {
-        let after = &line[from + rel + fn_name.len()..];
-        if after.trim_start().starts_with('(') {
-            return true;
-        }
-        from += rel + fn_name.len();
     }
     false
 }
@@ -919,10 +907,7 @@ fn extract_flake_tk_modules(flake_src: &str) -> Vec<String> {
         if pos >= bytes.len() || !bytes[pos].is_ascii_uppercase() {
             continue;
         }
-        pos += 1;
-        while pos < bytes.len() && is_ascii_ident_byte(bytes[pos]) {
-            pos += 1;
-        }
+        pos = advance_while(bytes, pos + 1, is_ascii_ident_byte);
         let mod_end = pos;
         if mod_end - mod_start < 2 || pos >= bytes.len() || bytes[pos] != b'"' {
             continue;
@@ -972,14 +957,14 @@ pub fn check_flake_lean_sync(flake_src: &str, required_set: &BTreeSet<String>) -
             "E_FLAKE_SYNC: zero mkLeanTripleKernelCheck modules found in flake.nix".to_string(),
         );
     }
-    for mod_name in &flake_tk_mods {
+    hits.extend(flake_tk_mods.iter().filter_map(|mod_name| {
         let rel_path = format!("verification/gpu-lower/proofs/{mod_name}.lean");
-        if !required_set.contains(&rel_path) {
-            hits.push(format!(
+        (!required_set.contains(&rel_path)).then(|| {
+            format!(
                 "E_FLAKE_HYGIENE_DRIFT: flake.nix mkLeanTripleKernelCheck module `{mod_name}` missing from required_files"
-            ));
-        }
-    }
+            )
+        })
+    }));
     let tk_defs = extract_flake_tk_defs(flake_src);
     match extract_flake_checks_body(flake_src) {
         None => {
@@ -1025,12 +1010,7 @@ fn gate6_lean_proofs_and_flake_sync(root: &Path) -> Result<String, String> {
     let mut all_proof_files: BTreeSet<String> = required_set.clone();
     let proofs_dir = root.join("verification/gpu-lower/proofs");
     require_dir(&proofs_dir, "required Lean proofs directory missing")?;
-    let entries = fs::read_dir(&proofs_dir)
-        .map_err(|e| format!("read_dir {} failed: {e}", proofs_dir.display()))?;
-    for entry in entries {
-        let entry =
-            entry.map_err(|e| format!("read_dir {} entry failed: {e}", proofs_dir.display()))?;
-        let p = entry.path();
+    for p in read_dir_paths(&proofs_dir, "")? {
         if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("lean") {
             all_proof_files.insert(rel_str(root, &p));
         }
@@ -1264,19 +1244,20 @@ pub(crate) fn measure_audited_os_syscall_shell_prod_loc(root: &Path) -> Result<u
     Ok(total)
 }
 
-pub(crate) fn measure_tracked_mjs_and_scripts(root: &Path) -> Result<(usize, usize), String> {
-    let tracked_mjs = git_ls_files(root, &["*.mjs"])?;
-    let tracked_all = git_ls_files(root, &[])?;
-    let mut entries = Vec::with_capacity(tracked_all.len());
-    for rel in tracked_all {
+fn collect_tracked_first_lines(root: &Path) -> Result<Vec<(String, Option<String>)>, String> {
+    let tracked = git_ls_files(root, &[])?;
+    let mut entries = Vec::with_capacity(tracked.len());
+    for rel in tracked {
         let full = root.join(&rel);
-        let first_line = if full.is_file() {
-            read_first_line(&full)
-        } else {
-            None
-        };
+        let first_line = full.is_file().then(|| read_first_line(&full)).flatten();
         entries.push((rel, first_line));
     }
+    Ok(entries)
+}
+
+pub(crate) fn measure_tracked_mjs_and_scripts(root: &Path) -> Result<(usize, usize), String> {
+    let tracked_mjs = git_ls_files(root, &["*.mjs"])?;
+    let entries = collect_tracked_first_lines(root)?;
     let script_count = match check_script_ratchet_entries(&entries) {
         Ok(n) => n,
         Err(v) => APPROVED_SCRIPT_ALLOWLIST.len().saturating_add(v.len()),
@@ -1373,43 +1354,27 @@ fn measure_file_tcb_integrity(src: &str) -> (usize, usize, usize) {
     let mut in_doc_attr = false;
     let mut doc_bracket_depth = 0usize;
     while line_start <= bytes.len() {
-        let mut line_end = line_start;
-        while line_end < bytes.len() && bytes[line_end] != b'\n' {
-            line_end += 1;
-        }
+        let line_end = advance_while(bytes, line_start, |b| b != b'\n');
         let line_str = &src[line_start..line_end];
         let trimmed = line_str.trim();
 
-        let mut is_doc_line = false;
-        if in_doc_attr {
-            is_doc_line = true;
+        let starts_doc =
+            !in_doc_attr && (trimmed.starts_with("#[doc") || trimmed.starts_with("#![doc"));
+        let is_doc_line = in_doc_attr || starts_doc;
+        if is_doc_line {
+            if starts_doc {
+                doc_bracket_depth = 0;
+            }
             for idx in line_start..line_end {
                 if classes[idx] == ByteClass::Code {
-                    if bytes[idx] == b'[' {
-                        doc_bracket_depth += 1;
-                    } else if bytes[idx] == b']' {
-                        doc_bracket_depth = doc_bracket_depth.saturating_sub(1);
-                        if doc_bracket_depth == 0 {
-                            in_doc_attr = false;
-                        }
+                    match bytes[idx] {
+                        b'[' => doc_bracket_depth += 1,
+                        b']' => doc_bracket_depth = doc_bracket_depth.saturating_sub(1),
+                        _ => {}
                     }
                 }
             }
-        } else if trimmed.starts_with("#[doc") || trimmed.starts_with("#![doc") {
-            is_doc_line = true;
-            doc_bracket_depth = 0;
-            for idx in line_start..line_end {
-                if classes[idx] == ByteClass::Code {
-                    if bytes[idx] == b'[' {
-                        doc_bracket_depth += 1;
-                    } else if bytes[idx] == b']' {
-                        doc_bracket_depth = doc_bracket_depth.saturating_sub(1);
-                    }
-                }
-            }
-            if doc_bracket_depth > 0 {
-                in_doc_attr = true;
-            }
+            in_doc_attr = doc_bracket_depth > 0;
         }
 
         if !is_doc_line {
@@ -1472,41 +1437,23 @@ pub(crate) fn measure_tcb_integrity_metrics(
     let mut total_violations = 0usize;
     let mut max_code_line = 0usize;
 
-    for &rel_dir in UNVERIFIED_TCB_CRATE_SRC_DIRS {
-        let dir = root.join(rel_dir);
-        let mut files = Vec::new();
-        walk_files(&dir, &mut files)?;
-        for file in files {
-            if file.extension().and_then(|s| s.to_str()) != Some("rs") {
-                continue;
-            }
-            let src = fs::read_to_string(&file)
-                .map_err(|e| format!("failed reading {}: {e}", file.display()))?;
-            let (nw, v, ml) = measure_file_tcb_integrity(&src);
-            if rel_dir == "crates/noble-pcc/src" {
-                pcc_non_ws = pcc_non_ws.saturating_add(nw);
-            }
-            total_non_ws = total_non_ws.saturating_add(nw);
-            total_violations = total_violations.saturating_add(v);
-            if ml > max_code_line {
-                max_code_line = ml;
-            }
-        }
-    }
-    for &rel_dir in VERUS_VERIFIED_TCB_CRATE_SRC_DIRS {
-        let dir = root.join(rel_dir);
-        let mut files = Vec::new();
-        walk_files(&dir, &mut files)?;
-        for file in files {
-            if file.extension().and_then(|s| s.to_str()) != Some("rs") {
-                continue;
-            }
-            let src = fs::read_to_string(&file)
-                .map_err(|e| format!("failed reading {}: {e}", file.display()))?;
-            let (_nw, v, ml) = measure_file_tcb_integrity(&src);
-            total_violations = total_violations.saturating_add(v);
-            if ml > max_code_line {
-                max_code_line = ml;
+    for (count_non_ws, dirs) in [
+        (true, UNVERIFIED_TCB_CRATE_SRC_DIRS),
+        (false, VERUS_VERIFIED_TCB_CRATE_SRC_DIRS),
+    ] {
+        for &rel_dir in dirs {
+            for file in collect_rs_under(&root.join(rel_dir))? {
+                let src = fs::read_to_string(&file)
+                    .map_err(|e| format!("failed reading {}: {e}", file.display()))?;
+                let (nw, v, ml) = measure_file_tcb_integrity(&src);
+                if count_non_ws {
+                    if rel_dir == "crates/noble-pcc/src" {
+                        pcc_non_ws = pcc_non_ws.saturating_add(nw);
+                    }
+                    total_non_ws = total_non_ws.saturating_add(nw);
+                }
+                total_violations = total_violations.saturating_add(v);
+                max_code_line = max_code_line.max(ml);
             }
         }
     }
@@ -2034,13 +1981,13 @@ fn gate12_js_website_closure(root: &Path) -> Result<String, String> {
             tracked.len()
         ));
     }
-    if !outside.is_empty() {
-        return Err(format!(
+    ensure(outside.is_empty(), || {
+        format!(
             "E_MJS_OUTSIDE_WEBSITE_CLOSURE: {} tracked .mjs file(s) outside docs/website-js-closure.json: {}",
             outside.len(),
             outside.join(", ")
-        ));
-    }
+        )
+    })?;
     Ok(format!(
         "12/20 JavaScript stop-adding & website-closure ratchet clean ({} <= {MJS_CEILING} tracked .mjs files; 100% inside docs/website-js-closure.json ({} entries))",
         tracked.len(),
@@ -2065,7 +2012,7 @@ fn is_nix_drv_char(b: u8) -> bool {
 }
 
 fn is_nix_subpath_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'/' | b'=' | b'-')
+    is_nix_drv_char(b) || matches!(b, b'/' | b'=')
 }
 
 fn find_nix_store_paths(code: &str) -> Vec<String> {
@@ -2088,19 +2035,13 @@ fn find_nix_store_paths(code: &str) -> Vec<String> {
             continue;
         }
         let drv_start = hash_start + 33;
-        let mut pos = drv_start;
-        while pos < bytes.len() && is_nix_drv_char(bytes[pos]) {
-            pos += 1;
-        }
+        let mut pos = advance_while(bytes, drv_start, is_nix_drv_char);
         if pos == drv_start {
             from = hash_start;
             continue;
         }
         if pos < bytes.len() && bytes[pos] == b'/' {
-            pos += 1;
-            while pos < bytes.len() && is_nix_subpath_char(bytes[pos]) {
-                pos += 1;
-            }
+            pos = advance_while(bytes, pos + 1, is_nix_subpath_char);
         }
         matches.push(code[start..pos].to_string());
         from = pos;
@@ -2268,17 +2209,7 @@ pub fn check_script_ratchet_entries(
 }
 
 fn gate14_zero_bash_python_scripts(root: &Path) -> Result<String, String> {
-    let tracked = git_ls_files(root, &[])?;
-    let mut entries = Vec::with_capacity(tracked.len());
-    for rel in tracked {
-        let full = root.join(&rel);
-        let first_line = if full.is_file() {
-            read_first_line(&full)
-        } else {
-            None
-        };
-        entries.push((rel, first_line));
-    }
+    let entries = collect_tracked_first_lines(root)?;
     match check_script_ratchet_entries(&entries) {
         Ok(allowed_found) => Ok(format!(
             "14/20 Zero Bash/Python scripts ratchet clean ({allowed_found} <= {} approved allowlist scripts, 0 unallowlisted)",
@@ -2387,7 +2318,7 @@ struct LeanCodeToken {
 }
 
 fn is_lean_tok_ident_char(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '\'' | '?' | '!')
+    c.is_alphanumeric() || "_'?!".contains(c)
 }
 
 fn tokenize_lean_segment(
@@ -2768,20 +2699,16 @@ pub fn scan_lean_anti_bypass(src: &str) -> Vec<LeanBypassFinding> {
                 at_stmt_start = false;
                 i += 1;
             }
-            LeanTokKind::Ident(word) if word == "implemented_by" => {
+            LeanTokKind::Ident(word) if word == "implemented_by" || word == "builtin_init" => {
+                let attr = if word == "implemented_by" {
+                    LeanBypassAttrKind::ImplementedBy
+                } else {
+                    LeanBypassAttrKind::BuiltinInit
+                };
                 findings.push(LeanBypassFinding {
                     line: tok.line,
-                    kind: LeanBypassKind::BypassAttribute(LeanBypassAttrKind::ImplementedBy),
-                    detail: "implemented_by".to_string(),
-                });
-                at_stmt_start = false;
-                i += 1;
-            }
-            LeanTokKind::Ident(word) if word == "builtin_init" => {
-                findings.push(LeanBypassFinding {
-                    line: tok.line,
-                    kind: LeanBypassKind::BypassAttribute(LeanBypassAttrKind::BuiltinInit),
-                    detail: "builtin_init".to_string(),
+                    kind: LeanBypassKind::BypassAttribute(attr),
+                    detail: word.clone(),
                 });
                 at_stmt_start = false;
                 i += 1;
@@ -3247,19 +3174,19 @@ fn gate16_docs_sync(root: &Path) -> Result<String, String> {
 // ============================================================================
 
 fn gate17_admission_binding(root: &Path) -> Result<String, String> {
-    match crate::admission_gate::check_repo(root) {
-        Ok(summary) => Ok(format!(
-            "17/20 .npkg v3 admission binding clean ({summary})"
-        )),
-        Err(errs) => fail_with_violations(
+    let summary = crate::admission_gate::check_repo(root).or_else(|errs| {
+        fail_with_violations(
             &errs,
             "",
             format!(
                 ".npkg v3 admission binding gate failed ({} violation(s))",
                 errs.len()
             ),
-        ),
-    }
+        )
+    })?;
+    Ok(format!(
+        "17/20 .npkg v3 admission binding clean ({summary})"
+    ))
 }
 
 // ============================================================================
@@ -3314,13 +3241,23 @@ pub fn check_tools_sprawl_ceiling(
             "tools/*/Cargo.toml crate manifest count {tools_crate_manifest_count} > ceiling {crate_manifest_ceiling}"
         ));
     }
-    if !violations.is_empty() {
-        return Err(format!(
-            "E_TOOLS_SPRAWL_REGRESSION: {}",
-            violations.join("; ")
-        ));
-    }
-    Ok(())
+    ensure(violations.is_empty(), || {
+        format!("E_TOOLS_SPRAWL_REGRESSION: {}", violations.join("; "))
+    })
+}
+
+fn reject_tools_symlink(
+    root: &Path,
+    path: &Path,
+    meta: &fs::Metadata,
+    label: &str,
+) -> Result<(), String> {
+    ensure(!meta.file_type().is_symlink(), || {
+        format!(
+            "E_TOOLS_SPRAWL_REGRESSION: {label}: {}",
+            rel_str(root, path)
+        )
+    })
 }
 
 fn gate19_tools_sprawl_ratchet(root: &Path) -> Result<String, String> {
@@ -3331,12 +3268,15 @@ fn gate19_tools_sprawl_ratchet(root: &Path) -> Result<String, String> {
             tools_dir.display()
         )
     })?;
-    if tools_meta.file_type().is_symlink() || !tools_meta.is_dir() {
-        return Err(format!(
-            "E_TOOLS_SPRAWL_REGRESSION: {} must be a real non-symlink directory",
-            tools_dir.display()
-        ));
-    }
+    ensure(
+        !tools_meta.file_type().is_symlink() && tools_meta.is_dir(),
+        || {
+            format!(
+                "E_TOOLS_SPRAWL_REGRESSION: {} must be a real non-symlink directory",
+                tools_dir.display()
+            )
+        },
+    )?;
 
     let mut top_dirs: BTreeSet<String> = BTreeSet::new();
     let mut crate_manifests: BTreeSet<String> = BTreeSet::new();
@@ -3363,22 +3303,12 @@ fn gate19_tools_sprawl_ratchet(root: &Path) -> Result<String, String> {
                 path.display()
             )
         })?;
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "E_TOOLS_SPRAWL_REGRESSION: symlink encountered under tools/: {}",
-                rel_str(root, &path)
-            ));
-        }
+        reject_tools_symlink(root, &path, &meta, "symlink encountered under tools/")?;
         if meta.is_dir() {
             top_dirs.insert(name.clone());
             let manifest = path.join("Cargo.toml");
             if let Ok(m_meta) = fs::symlink_metadata(&manifest) {
-                if m_meta.file_type().is_symlink() {
-                    return Err(format!(
-                        "E_TOOLS_SPRAWL_REGRESSION: symlink Cargo.toml under tools/: {}",
-                        rel_str(root, &manifest)
-                    ));
-                }
+                reject_tools_symlink(root, &manifest, &m_meta, "symlink Cargo.toml under tools/")?;
                 if m_meta.is_file() {
                     crate_manifests.insert(name);
                 }
@@ -3608,19 +3538,18 @@ fn gate21_single_executable_container_ratchet(root: &Path) -> Result<String, Str
         ),
     ];
     for (rel, needles) in proof_anchors {
-        let p = root.join(rel);
-        match fs::read_to_string(&p) {
-            Ok(src) => {
-                for n in *needles {
-                    if !src.contains(n) {
-                        violations.push(format!(
-                            "E_SINGLE_CONTAINER_PROOF_UNATTACHED: `{rel}` missing required proof symbol `{n}`"
-                        ));
-                    }
-                }
+        let src = match fs::read_to_string(root.join(rel)) {
+            Ok(s) => s,
+            Err(e) => {
+                violations.push(format!("E_SINGLE_CONTAINER_IO: read `{rel}` failed: {e}"));
+                continue;
             }
-            Err(e) => violations.push(format!("E_SINGLE_CONTAINER_IO: read `{rel}` failed: {e}")),
-        }
+        };
+        violations.extend(needles.iter().filter(|n| !src.contains(*n)).map(|n| {
+            format!(
+                "E_SINGLE_CONTAINER_PROOF_UNATTACHED: `{rel}` missing required proof symbol `{n}`"
+            )
+        }));
     }
 
     if !violations.is_empty() {
@@ -3706,18 +3635,19 @@ pub fn run_check_tcb_hygiene(args: &[String]) -> Result<(), String> {
 }
 
 pub fn run_test_gate_coverage_controls(args: &[String]) -> Result<(), String> {
-    if let Some(first) = args.first() {
-        if first == "-h" || first == "--help" {
-            println!(
-                "\
+    if args
+        .first()
+        .is_some_and(|first| matches!(first.as_str(), "-h" | "--help"))
+    {
+        println!(
+            "\
 Usage: cargo xtask test-gate-coverage-controls [extra-libtest-args...]
 
 Runs the pure-Rust data-control regression suites for the two coverage gates:
   - xtask::vermilion::*   (roster completeness, per-module coverage, solver provenance)
   - xtask::verus_pins::*  (reviewed-property drift, roster gaps, unextractable sources)"
-            );
-            return Ok(());
-        }
+        );
+        return Ok(());
     }
 
     let root = repo_root()?;

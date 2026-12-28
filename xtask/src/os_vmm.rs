@@ -5,6 +5,8 @@ use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -78,6 +80,12 @@ enum R5Profile {
     AuthorizedNvmeSubmit,
 }
 
+struct R5ProfileMeta {
+    name: &'static str,
+    theorem: &'static str,
+    subject_kind: &'static str,
+}
+
 impl R5Profile {
     fn parse(raw: &str) -> Result<Self, String> {
         match raw {
@@ -89,27 +97,31 @@ impl R5Profile {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    const fn info(self) -> R5ProfileMeta {
         match self {
-            Self::ComposedAuthorizedNvme => "r5-hw-composed-authorized-nvme",
-            Self::AuthorizedNvmeSubmit => "r5-hw-authorized-nvme-submit",
+            Self::ComposedAuthorizedNvme => R5ProfileMeta {
+                name: "r5-hw-composed-authorized-nvme",
+                theorem: "NobleComposedNvmeAuthE2E.composed_nvme_auth_e2e_closed_certified",
+                subject_kind: "composed_nvme_auth_e2e",
+            },
+            Self::AuthorizedNvmeSubmit => R5ProfileMeta {
+                name: "r5-hw-authorized-nvme-submit",
+                theorem: "consumer_parametric_e2e_certified",
+                subject_kind: "composed_nvme_auth_parametric",
+            },
         }
+    }
+
+    fn as_str(self) -> &'static str {
+        self.info().name
     }
 
     fn expected_theorem(self) -> &'static str {
-        match self {
-            Self::ComposedAuthorizedNvme => {
-                "NobleComposedNvmeAuthE2E.composed_nvme_auth_e2e_closed_certified"
-            }
-            Self::AuthorizedNvmeSubmit => "consumer_parametric_e2e_certified",
-        }
+        self.info().theorem
     }
 
     fn expected_subject_kind(self) -> &'static str {
-        match self {
-            Self::ComposedAuthorizedNvme => "composed_nvme_auth_e2e",
-            Self::AuthorizedNvmeSubmit => "composed_nvme_auth_parametric",
-        }
+        self.info().subject_kind
     }
 }
 
@@ -221,17 +233,55 @@ Usage: cargo xtask test-r5-composed-nvme-kvm \\
 "
 }
 
+struct CommonChvFlags {
+    vmm_raw: String,
+    out_elf: PathBuf,
+    out_elf_explicit: bool,
+    rebuild: bool,
+}
+
+impl CommonChvFlags {
+    fn new(default_out: &Path) -> Self {
+        Self {
+            vmm_raw: "cloud-hypervisor".to_string(),
+            out_elf: default_out.to_path_buf(),
+            out_elf_explicit: false,
+            rebuild: false,
+        }
+    }
+
+    fn parse_or_unknown(&mut self, args: &[String], i: &mut usize) -> Result<(), String> {
+        if args[*i] == "--rebuild" {
+            self.rebuild = true;
+            *i += 1;
+            return Ok(());
+        }
+        if let Some(val) = take_flag_value(
+            args,
+            i,
+            "--vmm",
+            "--vmm requires an argument (cloud-hypervisor|qemu)",
+        )? {
+            self.vmm_raw = val.to_string();
+            return Ok(());
+        }
+        if let Some(val) = take_flag_value(args, i, "--out", "--out requires a file path")? {
+            self.out_elf = PathBuf::from(val);
+            self.out_elf_explicit = true;
+            return Ok(());
+        }
+        Err(format!("unknown option: {} (try --help)", args[*i]))
+    }
+}
+
 fn parse_noble_os_chv_args_with_defaults(
     args: &[String],
     default_disk: &Path,
     default_chv_out: &Path,
     default_qemu_out: &Path,
 ) -> Result<NobleOsChvArgs, String> {
-    let mut vmm_raw = "cloud-hypervisor".to_string();
-    let mut out_elf = default_chv_out.to_path_buf();
-    let mut out_elf_explicit = false;
+    let mut common = CommonChvFlags::new(default_chv_out);
     let mut no_net = false;
-    let mut rebuild = false;
     let mut disk_path = default_disk.to_string_lossy().into_owned();
     let mut no_disk = false;
 
@@ -242,9 +292,9 @@ fn parse_noble_os_chv_args_with_defaults(
             return Ok(NobleOsChvArgs {
                 help: true,
                 vmm: VmmTarget::CloudHypervisor,
-                out_elf,
+                out_elf: common.out_elf,
                 no_net,
-                rebuild,
+                rebuild: common.rebuild,
                 disk_path,
                 no_disk,
             });
@@ -258,31 +308,24 @@ fn parse_noble_os_chv_args_with_defaults(
             take_flag_value(args, &mut i, "--disk", "--disk requires a file path")?
         {
             disk_path = val.to_string();
-        } else if parse_common_chv_flag(
-            args,
-            &mut i,
-            &mut vmm_raw,
-            &mut out_elf,
-            &mut out_elf_explicit,
-            &mut rebuild,
-        )? {
-            // handled
         } else {
-            return Err(format!("unknown option: {arg} (try --help)"));
+            common.parse_or_unknown(args, &mut i)?;
         }
     }
 
-    let vmm = VmmTarget::parse(&vmm_raw)?;
-    if vmm == VmmTarget::Qemu && !out_elf_explicit {
-        out_elf = default_qemu_out.to_path_buf();
-    }
+    let vmm = VmmTarget::parse(&common.vmm_raw)?;
+    let out_elf = if vmm == VmmTarget::Qemu && !common.out_elf_explicit {
+        default_qemu_out.to_path_buf()
+    } else {
+        common.out_elf
+    };
 
     Ok(NobleOsChvArgs {
         help: false,
         vmm,
         out_elf,
         no_net,
-        rebuild,
+        rebuild: common.rebuild,
         disk_path,
         no_disk,
     })
@@ -309,36 +352,6 @@ fn take_flag_value<'a>(
     Ok(None)
 }
 
-fn parse_common_chv_flag(
-    args: &[String],
-    i: &mut usize,
-    vmm_raw: &mut String,
-    out_elf: &mut PathBuf,
-    out_elf_explicit: &mut bool,
-    rebuild: &mut bool,
-) -> Result<bool, String> {
-    if args[*i] == "--rebuild" {
-        *rebuild = true;
-        *i += 1;
-        return Ok(true);
-    }
-    if let Some(val) = take_flag_value(
-        args,
-        i,
-        "--vmm",
-        "--vmm requires an argument (cloud-hypervisor|qemu)",
-    )? {
-        *vmm_raw = val.to_string();
-        return Ok(true);
-    }
-    if let Some(val) = take_flag_value(args, i, "--out", "--out requires a file path")? {
-        *out_elf = PathBuf::from(val);
-        *out_elf_explicit = true;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
 #[cfg(test)]
 fn parse_noble_os_chv_args(args: &[String], default_disk: &str) -> Result<NobleOsChvArgs, String> {
     parse_noble_os_chv_args_with_defaults(
@@ -353,10 +366,7 @@ fn parse_pure_noble_os_chv_args_with_default(
     args: &[String],
     default_out: &Path,
 ) -> Result<PureNobleOsChvArgs, String> {
-    let mut vmm_raw = "cloud-hypervisor".to_string();
-    let mut out_elf = default_out.to_path_buf();
-    let mut out_elf_explicit = false;
-    let mut rebuild = false;
+    let mut common = CommonChvFlags::new(default_out);
 
     let mut i = 0;
     while i < args.len() {
@@ -365,29 +375,19 @@ fn parse_pure_noble_os_chv_args_with_default(
             return Ok(PureNobleOsChvArgs {
                 help: true,
                 vmm: VmmTarget::CloudHypervisor,
-                out_elf,
-                rebuild,
+                out_elf: common.out_elf,
+                rebuild: common.rebuild,
             });
-        } else if parse_common_chv_flag(
-            args,
-            &mut i,
-            &mut vmm_raw,
-            &mut out_elf,
-            &mut out_elf_explicit,
-            &mut rebuild,
-        )? {
-            // handled
-        } else {
-            return Err(format!("unknown option: {arg} (try --help)"));
         }
+        common.parse_or_unknown(args, &mut i)?;
     }
 
-    let vmm = VmmTarget::parse(&vmm_raw)?;
+    let vmm = VmmTarget::parse(&common.vmm_raw)?;
     Ok(PureNobleOsChvArgs {
         help: false,
         vmm,
-        out_elf,
-        rebuild,
+        out_elf: common.out_elf,
+        rebuild: common.rebuild,
     })
 }
 
@@ -518,15 +518,33 @@ fn path_with_pinned_rust() -> OsString {
     }
 }
 
+fn env_path_or(key: &str, default: PathBuf) -> PathBuf {
+    env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or(default)
+}
+
+fn resolve_vmm_bin(vmm: VmmTarget) -> Result<PathBuf, String> {
+    let (env_key, default, label) = match vmm {
+        VmmTarget::CloudHypervisor => (
+            "NOBLE_CLOUD_HYPERVISOR_BIN",
+            DEFAULT_CLOUD_HYPERVISOR_BIN,
+            "cloud-hypervisor",
+        ),
+        VmmTarget::Qemu => ("NOBLE_QEMU_BIN", DEFAULT_QEMU_BIN, "qemu-system-x86_64"),
+    };
+    let bin = PathBuf::from(env_or(env_key, default));
+    util::ensure(util::is_executable_file(&bin), || {
+        format!("{label} not found at {}", bin.display())
+    })?;
+    Ok(bin)
+}
+
 fn ensure_noble_lower(repo_root: &Path, rebuild: bool, log_tag: &str) -> Result<PathBuf, String> {
-    let target_dir = match env::var("CARGO_TARGET_DIR") {
-        Ok(v) if !v.is_empty() => PathBuf::from(v),
-        _ => repo_root.join("target"),
-    };
-    let mut noble_lower_bin = match env::var("NOBLE_LOWER_BIN") {
-        Ok(v) if !v.is_empty() => PathBuf::from(v),
-        _ => target_dir.join("release/noble-lower"),
-    };
+    let target_dir = env_path_or("CARGO_TARGET_DIR", repo_root.join("target"));
+    let mut noble_lower_bin =
+        env_path_or("NOBLE_LOWER_BIN", target_dir.join("release/noble-lower"));
 
     if rebuild || !util::is_executable_file(&noble_lower_bin) {
         eprintln!(
@@ -636,16 +654,6 @@ fn build_noble_os_vmm_args(
                         .to_string(),
                 );
             }
-            if !opts.no_disk {
-                args.push("--disk".to_string());
-                args.push(format!("path={},image_type=raw", opts.disk_path));
-                notices.push(format!(
-                    "[noble-os] Attaching VirtIO-blk disk: {}",
-                    opts.disk_path
-                ));
-            } else {
-                notices.push("[noble-os] No VirtIO-blk disk attached (--no-disk).".to_string());
-            }
         }
         VmmTarget::Qemu => {
             args.extend([
@@ -660,12 +668,14 @@ fn build_noble_os_vmm_args(
                 out_str,
             ]);
             if !opts.no_net {
-                args.push("-netdev".to_string());
-                args.push(format!(
-                    "user,id=n0,hostfwd=tcp:127.0.0.1:{qemu_shell_port}-:2323,hostfwd=tcp:127.0.0.1:{qemu_resp_port}-:6379"
-                ));
-                args.push("-device".to_string());
-                args.push("virtio-net-pci,disable-legacy=on,netdev=n0".to_string());
+                args.extend([
+                    "-netdev".to_string(),
+                    format!(
+                        "user,id=n0,hostfwd=tcp:127.0.0.1:{qemu_shell_port}-:2323,hostfwd=tcp:127.0.0.1:{qemu_resp_port}-:6379"
+                    ),
+                    "-device".to_string(),
+                    "virtio-net-pci,disable-legacy=on,netdev=n0".to_string(),
+                ]);
                 notices.push(format!(
                     "[noble-os] Booting in QEMU KVM (TCP shell: 127.0.0.1:{qemu_shell_port} | RESP2: 127.0.0.1:{qemu_resp_port})"
                 ));
@@ -674,19 +684,28 @@ fn build_noble_os_vmm_args(
                     "[noble-os] Booting in QEMU KVM (serial-only mode, --no-net).".to_string(),
                 );
             }
-            if !opts.no_disk {
-                args.push("-drive".to_string());
-                args.push(format!("file={},format=raw,if=none,id=d0", opts.disk_path));
-                args.push("-device".to_string());
-                args.push("virtio-blk-pci,drive=d0,disable-legacy=on".to_string());
-                notices.push(format!(
-                    "[noble-os] Attaching VirtIO-blk disk: {}",
-                    opts.disk_path
-                ));
-            } else {
-                notices.push("[noble-os] No VirtIO-blk disk attached (--no-disk).".to_string());
-            }
         }
+    }
+
+    if !opts.no_disk {
+        match opts.vmm {
+            VmmTarget::CloudHypervisor => args.extend([
+                "--disk".to_string(),
+                format!("path={},image_type=raw", opts.disk_path),
+            ]),
+            VmmTarget::Qemu => args.extend([
+                "-drive".to_string(),
+                format!("file={},format=raw,if=none,id=d0", opts.disk_path),
+                "-device".to_string(),
+                "virtio-blk-pci,drive=d0,disable-legacy=on".to_string(),
+            ]),
+        }
+        notices.push(format!(
+            "[noble-os] Attaching VirtIO-blk disk: {}",
+            opts.disk_path
+        ));
+    } else {
+        notices.push("[noble-os] No VirtIO-blk disk attached (--no-disk).".to_string());
     }
 
     NobleOsVmmSpec { args, notices }
@@ -736,19 +755,13 @@ fn ensure_sparse_disk_image(disk_path: &str) -> Result<(), String> {
                     })?;
                 }
             }
-            let file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
+            let mut open_opts = OpenOptions::new();
+            open_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            open_opts.mode(0o600);
+            let file = open_opts
                 .open(path)
                 .map_err(|e| format!("failed to create disk image {}: {e}", path.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(fs::Permissions::from_mode(0o600))
-                    .map_err(|e| {
-                        format!("failed to set disk image mode {}: {e}", path.display())
-                    })?;
-            }
             file.set_len(DISK_SIZE_BYTES)
                 .map_err(|e| format!("failed to size disk image {}: {e}", path.display()))?;
             eprintln!("[noble-os] Created 4 MiB sparse raw disk image: {disk_path}");
@@ -756,13 +769,12 @@ fn ensure_sparse_disk_image(disk_path: &str) -> Result<(), String> {
         Err(e) => {
             return Err(format!("failed to stat disk image {disk_path}: {e}"));
         }
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(format!(
-                    "--disk path must be a real regular non-symlink file: {disk_path}"
-                ));
-            }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(format!(
+                "--disk path must be a real regular non-symlink file: {disk_path}"
+            ));
         }
+        Ok(_) => {}
     }
     Ok(())
 }
@@ -781,10 +793,7 @@ fn reject_symlink_destination(path: &Path, label: &str) -> Result<(), String> {
 
 pub fn run_noble_os_chv(args: &[String]) -> Result<(), String> {
     let private_dir = util::TempDirGuard::new("noble-os-chv")?;
-    let default_disk = match env::var("NOBLE_OS_DISK") {
-        Ok(v) if !v.is_empty() => PathBuf::from(v),
-        _ => private_dir.path().join("disk.img"),
-    };
+    let default_disk = env_path_or("NOBLE_OS_DISK", private_dir.path().join("disk.img"));
     let default_chv_out = private_dir.path().join("noble-os-chv.elf");
     let default_qemu_out = private_dir.path().join("noble-os-qemu.elf");
     let opts = parse_noble_os_chv_args_with_defaults(
@@ -808,11 +817,6 @@ pub fn run_noble_os_chv(args: &[String]) -> Result<(), String> {
 
     let clang_bin = PathBuf::from(env_or("NOBLE_CLANG_BIN", DEFAULT_CLANG_BIN));
     let lld_bin = PathBuf::from(env_or("NOBLE_LLD_BIN", DEFAULT_LLD_BIN));
-    let cloud_hypervisor_bin = PathBuf::from(env_or(
-        "NOBLE_CLOUD_HYPERVISOR_BIN",
-        DEFAULT_CLOUD_HYPERVISOR_BIN,
-    ));
-    let qemu_bin = PathBuf::from(env_or("NOBLE_QEMU_BIN", DEFAULT_QEMU_BIN));
     let tap_name = env_or("NOBLE_OS_TAP", "tap0");
     let guest_mac = env_or("NOBLE_OS_MAC", "52:54:00:12:34:56");
     let qemu_shell_port = env_or("NOBLE_OS_QEMU_SHELL_PORT", "2323");
@@ -825,13 +829,11 @@ pub fn run_noble_os_chv(args: &[String]) -> Result<(), String> {
         "--vmm".to_string(),
         opts.vmm.as_str().to_string(),
     ];
-    if util::is_executable_file(&clang_bin) {
-        build_args.push("--clang".to_string());
-        build_args.push(clang_bin.to_string_lossy().into_owned());
-    }
-    if util::is_executable_file(&lld_bin) {
-        build_args.push("--lld".to_string());
-        build_args.push(lld_bin.to_string_lossy().into_owned());
+    for (flag, bin) in [("--clang", &clang_bin), ("--lld", &lld_bin)] {
+        if util::is_executable_file(bin) {
+            build_args.push(flag.to_string());
+            build_args.push(bin.to_string_lossy().into_owned());
+        }
     }
 
     eprintln!(
@@ -861,28 +863,12 @@ pub fn run_noble_os_chv(args: &[String]) -> Result<(), String> {
         &qemu_shell_port,
         &qemu_resp_port,
     );
-    let vmm_bin = match opts.vmm {
-        VmmTarget::CloudHypervisor => {
-            util::ensure(util::is_executable_file(&cloud_hypervisor_bin), || {
-                format!(
-                    "cloud-hypervisor not found at {}",
-                    cloud_hypervisor_bin.display()
-                )
-            })?;
-            &cloud_hypervisor_bin
-        }
-        VmmTarget::Qemu => {
-            util::ensure(util::is_executable_file(&qemu_bin), || {
-                format!("qemu-system-x86_64 not found at {}", qemu_bin.display())
-            })?;
-            &qemu_bin
-        }
-    };
+    let vmm_bin = resolve_vmm_bin(opts.vmm)?;
 
     for line in &spec.notices {
         eprintln!("{line}");
     }
-    exec_vmm(vmm_bin, &spec.args)
+    exec_vmm(&vmm_bin, &spec.args)
 }
 
 pub fn run_pure_noble_os_chv(args: &[String]) -> Result<(), String> {
@@ -897,11 +883,6 @@ pub fn run_pure_noble_os_chv(args: &[String]) -> Result<(), String> {
 
     let repo_root = util::repo_root()?;
     let noble_lower_bin = ensure_noble_lower(&repo_root, opts.rebuild, "pure-noble-os")?;
-    let cloud_hypervisor_bin = PathBuf::from(env_or(
-        "NOBLE_CLOUD_HYPERVISOR_BIN",
-        DEFAULT_CLOUD_HYPERVISOR_BIN,
-    ));
-    let qemu_bin = PathBuf::from(env_or("NOBLE_QEMU_BIN", DEFAULT_QEMU_BIN));
 
     eprintln!(
         "[pure-noble-os] Emitting 0-C11, 0-Clang, 0-ld.lld Pure Noble OS PVH ELF -> {} ...",
@@ -925,25 +906,16 @@ pub fn run_pure_noble_os_chv(args: &[String]) -> Result<(), String> {
     }
 
     let vmm_args = build_pure_noble_os_vmm_args(&opts);
+    let vmm_bin = resolve_vmm_bin(opts.vmm)?;
     match opts.vmm {
         VmmTarget::CloudHypervisor => {
-            util::ensure(util::is_executable_file(&cloud_hypervisor_bin), || {
-                format!(
-                    "cloud-hypervisor not found at {}",
-                    cloud_hypervisor_bin.display()
-                )
-            })?;
             eprintln!("[pure-noble-os] Booting in Cloud Hypervisor 54.0 (serial tty)...");
-            exec_vmm(&cloud_hypervisor_bin, &vmm_args)
         }
         VmmTarget::Qemu => {
-            util::ensure(util::is_executable_file(&qemu_bin), || {
-                format!("qemu-system-x86_64 not found at {}", qemu_bin.display())
-            })?;
             eprintln!("[pure-noble-os] Booting in QEMU 11.1.2 KVM (serial nographic)...");
-            exec_vmm(&qemu_bin, &vmm_args)
         }
     }
+    exec_vmm(&vmm_bin, &vmm_args)
 }
 
 struct WritableCleanupGuard {
@@ -1233,6 +1205,28 @@ fn build_r5_verify_release_profile_args(opts: &R5NvmeKvmArgs, elf_path: &Path) -
     args
 }
 
+fn require_existing_file_arg(opt: &Option<PathBuf>, req_desc: &str) -> Result<PathBuf, String> {
+    match opt {
+        Some(p) if p.is_file() => Ok(p.clone()),
+        other => {
+            let got = other
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            Err(format!("{req_desc} (got '{got}')"))
+        }
+    }
+}
+
+fn ensure_optional_file_arg(opt: &Option<PathBuf>, flag: &str) -> Result<(), String> {
+    if let Some(path) = opt {
+        util::ensure(path.is_file(), || {
+            format!("{flag} <path> does not exist (got '{}')", path.display())
+        })?;
+    }
+    Ok(())
+}
+
 pub fn run_test_r5_composed_nvme_kvm(args: &[String]) -> Result<(), String> {
     let opts = parse_r5_nvme_kvm_args(args)?;
     if opts.help {
@@ -1240,27 +1234,9 @@ pub fn run_test_r5_composed_nvme_kvm(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    let elf_path = match &opts.elf_path {
-        Some(p) if p.is_file() => p.clone(),
-        other => {
-            let got = other
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
-            return Err(format!(
-                "--elf <path> is required and must exist (got '{got}')"
-            ));
-        }
-    };
-
-    if let Some(ref receipt) = opts.admitted_receipt {
-        util::ensure(receipt.is_file(), || {
-            format!(
-                "--admitted-receipt <path> does not exist (got '{}')",
-                receipt.display()
-            )
-        })?;
-    }
+    let elf_path =
+        require_existing_file_arg(&opts.elf_path, "--elf <path> is required and must exist")?;
+    ensure_optional_file_arg(&opts.admitted_receipt, "--admitted-receipt")?;
 
     if let Some(ref pcc_bin) = opts.noble_pcc_bin {
         util::ensure(util::is_executable_file(pcc_bin), || {
@@ -1279,25 +1255,12 @@ pub fn run_test_r5_composed_nvme_kvm(args: &[String]) -> Result<(), String> {
     if opts.profile == R5Profile::AuthorizedNvmeSubmit
         && (opts.replay_admission || opts.verify_tamper_control)
     {
-        match &opts.candidate_nvme_ssa {
-            Some(p) if p.is_file() => {}
-            other => {
-                let got = other
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default();
-                return Err(format!(
-                    "--profile r5-hw-authorized-nvme-submit requires existing --candidate-nvme-ssa <path> (got '{got}')"
-                ));
-            }
-        }
-    } else if let Some(ref cand) = opts.candidate_nvme_ssa {
-        util::ensure(cand.is_file(), || {
-            format!(
-                "--candidate-nvme-ssa <path> does not exist (got '{}')",
-                cand.display()
-            )
-        })?;
+        let _ = require_existing_file_arg(
+            &opts.candidate_nvme_ssa,
+            "--profile r5-hw-authorized-nvme-submit requires existing --candidate-nvme-ssa <path>",
+        )?;
+    } else {
+        ensure_optional_file_arg(&opts.candidate_nvme_ssa, "--candidate-nvme-ssa")?;
     }
 
     if let Some(ref olean_dir) = opts.olean_dir {
@@ -1631,23 +1594,26 @@ pub fn run_test_r5_composed_nvme_kvm(args: &[String]) -> Result<(), String> {
         "qemu_trace_cq1_doorbell_count_eq_1".to_string(),
         Value::Bool(cq1_events.len() == 1),
     );
-    if opts.replay_admission {
-        checks.insert(
-            "admission_replayed_on_boot_copy".to_string(),
-            Value::Bool(admission_replayed_on_boot_copy),
-        );
-    }
-    if opts.admitted_receipt.is_some() {
-        checks.insert(
-            "external_receipt_digest_matched".to_string(),
-            Value::Bool(external_receipt_digest_matched == Some(true)),
-        );
-    }
-    if opts.verify_tamper_control {
-        checks.insert(
-            "tamper_control_rejected_root_1bit".to_string(),
-            Value::Bool(tamper_control_rejected_root_1bit == Some(true)),
-        );
+    for (enabled, key, ok) in [
+        (
+            opts.replay_admission,
+            "admission_replayed_on_boot_copy",
+            admission_replayed_on_boot_copy,
+        ),
+        (
+            opts.admitted_receipt.is_some(),
+            "external_receipt_digest_matched",
+            external_receipt_digest_matched == Some(true),
+        ),
+        (
+            opts.verify_tamper_control,
+            "tamper_control_rejected_root_1bit",
+            tamper_control_rejected_root_1bit == Some(true),
+        ),
+    ] {
+        if enabled {
+            checks.insert(key.to_string(), Value::Bool(ok));
+        }
     }
 
     let passed = checks.values().all(|v| v.as_bool() == Some(true));

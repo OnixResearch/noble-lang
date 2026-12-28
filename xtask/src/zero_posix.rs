@@ -12,6 +12,21 @@ pub const DEFAULT_FREESTANDING_CLANG: &str =
 
 const FORBIDDEN_POSIX_CRATES: [&str; 6] = ["libc", "nix", "rustix", "errno", "signal-hook", "uds"];
 
+const WORKSPACE_NOSTD_PKGS: [&str; 6] = [
+    "noble-pcc-elf-core",
+    "noble-pcc-core",
+    "noble-ssa-ast",
+    "noble-verify-core",
+    "noble-store-core",
+    "noble-embed",
+];
+
+const STANDALONE_NOSTD_TOOLS: [(&str, &str); 3] = [
+    ("noble-pack", "tools/noble-pack/Cargo.toml"),
+    ("noble-execd", "tools/noble-execd/Cargo.toml"),
+    ("noble-human-signer", "tools/noble-human-signer/Cargo.toml"),
+];
+
 fn usage() -> &'static str {
     "\
 Usage: cargo xtask check-zero-posix
@@ -54,6 +69,17 @@ fn extract_lock_quoted_items(s: &str) -> Vec<String> {
     out
 }
 
+fn flush_lock_package(
+    packages: &mut BTreeMap<String, Vec<String>>,
+    current: &mut Option<(String, Vec<String>)>,
+) {
+    if let Some((name, deps)) = current.take() {
+        if !name.is_empty() {
+            packages.entry(name).or_default().extend(deps);
+        }
+    }
+}
+
 /// Dependencies reachable from `root_packages` according to a Cargo.lock v4 file.
 /// This is a deterministic pure-Rust replacement for `cargo tree` inside hermetic
 /// build sandboxes where no Cargo registry cache exists.
@@ -71,11 +97,7 @@ pub fn cargo_lock_dependency_closure(
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if line == "[[package]]" {
-            if let Some((name, deps)) = current.take() {
-                if !name.is_empty() {
-                    packages.entry(name).or_default().extend(deps);
-                }
-            }
+            flush_lock_package(&mut packages, &mut current);
             current = Some((String::new(), Vec::new()));
             in_deps = false;
             deps_acc.clear();
@@ -112,18 +134,14 @@ pub fn cargo_lock_dependency_closure(
             }
         }
     }
-    if let Some((name, deps)) = current.take() {
-        if !name.is_empty() {
-            packages.entry(name).or_default().extend(deps);
-        }
-    }
+    flush_lock_package(&mut packages, &mut current);
     for root in root_packages {
-        if !packages.contains_key(*root) {
-            return Err(format!(
+        ensure(packages.contains_key(*root), || {
+            format!(
                 "Cargo.lock {} does not contain required package `{root}`",
                 lock_path.display()
-            ));
-        }
+            )
+        })?;
     }
     let mut visited = std::collections::BTreeSet::new();
     let mut stack: Vec<String> = root_packages.iter().map(|s| (*s).to_string()).collect();
@@ -264,10 +282,7 @@ fn line_has_forbidden_posix_crate(line: &str) -> bool {
             // Note: also reject hyphenated prefix like `foo-libc`
             let prev_not_hyphen = idx == 0 || bytes[idx - 1] != b'-';
             if prev_ok && prev_not_hyphen && after < bytes.len() {
-                let mut j = after;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
+                let j = crate::hygiene::skip_ascii_ws(bytes, after);
                 if j > after
                     && j + 1 < bytes.len()
                     && bytes[j] == b'v'
@@ -316,6 +331,13 @@ fn check_tree_zero_posix(root: &Path, label: &str, tree_args: &[&str]) -> Result
     Ok(())
 }
 
+fn run_nostd_cargo(root: &Path, subcmd: &str, extra_args: &[&str]) -> Result<(), String> {
+    let mut args = Vec::with_capacity(4 + extra_args.len());
+    args.extend_from_slice(&[subcmd, "--offline", "--frozen", "--no-default-features"]);
+    args.extend_from_slice(extra_args);
+    run_status("cargo", &args, Some(root), &BTreeMap::new())
+}
+
 pub fn run(args: &[String]) -> Result<(), String> {
     if let Some(first) = args.first() {
         if first == "-h" || first == "--help" {
@@ -327,6 +349,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     let root = repo_root()?;
     let env_empty = BTreeMap::new();
+    let mut ws_pkg_args: Vec<&str> = Vec::with_capacity(WORKSPACE_NOSTD_PKGS.len() * 2);
+    for pkg in WORKSPACE_NOSTD_PKGS {
+        ws_pkg_args.push("-p");
+        ws_pkg_args.push(pkg);
+    }
 
     println!(
         "=== [1/7] Workspace #![no_std]+alloc cores (6 crates) on x86_64-unknown-none, aarch64-unknown-none & riscv64gc-unknown-none-elf ==="
@@ -336,114 +363,45 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "aarch64-unknown-none",
         "riscv64gc-unknown-none-elf",
     ] {
-        run_status(
-            "cargo",
-            &[
-                "check",
-                "--offline",
-                "--frozen",
-                "-Z",
-                "build-std=core,alloc",
-                "--no-default-features",
-                "--target",
-                tgt,
-                "-p",
-                "noble-pcc-elf-core",
-                "-p",
-                "noble-pcc-core",
-                "-p",
-                "noble-ssa-ast",
-                "-p",
-                "noble-verify-core",
-                "-p",
-                "noble-store-core",
-                "-p",
-                "noble-embed",
-            ],
-            Some(&root),
-            &env_empty,
-        )?;
+        let mut check_args = vec!["-Z", "build-std=core,alloc", "--target", tgt];
+        check_args.extend_from_slice(&ws_pkg_args);
+        run_nostd_cargo(&root, "check", &check_args)?;
         println!("  PASS: workspace 6 #![no_std] crates on {tgt}");
     }
 
     println!(
         "=== [2/7] Standalone FCIS #![no_std]+alloc tool cores (3 tools) on x86_64-unknown-none & aarch64-unknown-none ==="
     );
-    for manifest in [
-        "tools/noble-pack/Cargo.toml",
-        "tools/noble-execd/Cargo.toml",
-        "tools/noble-human-signer/Cargo.toml",
-    ] {
+    for (_, manifest) in STANDALONE_NOSTD_TOOLS {
         for tgt in ["x86_64-unknown-none", "aarch64-unknown-none"] {
-            run_status(
-                "cargo",
+            run_nostd_cargo(
+                &root,
+                "check",
                 &[
-                    "check",
-                    "--offline",
-                    "--frozen",
                     "-Z",
                     "build-std=core,alloc",
-                    "--no-default-features",
                     "--manifest-path",
                     manifest,
                     "--lib",
                     "--target",
                     tgt,
                 ],
-                Some(&root),
-                &env_empty,
             )?;
         }
         println!("  PASS: {manifest} on x86_64-unknown-none & aarch64-unknown-none");
     }
 
     println!("=== [3/7] Zero-POSIX Cargo dependency tree ban (all 10 #![no_std] crates/tools) ===");
-    check_tree_zero_posix(
-        &root,
-        "workspace-6",
-        &[
-            "--no-default-features",
-            "-p",
-            "noble-pcc-elf-core",
-            "-p",
-            "noble-pcc-core",
-            "-p",
-            "noble-ssa-ast",
-            "-p",
-            "noble-verify-core",
-            "-p",
-            "noble-store-core",
-            "-p",
-            "noble-embed",
-        ],
-    )?;
-    check_tree_zero_posix(
-        &root,
-        "noble-pack",
-        &[
-            "--no-default-features",
-            "--manifest-path",
-            "tools/noble-pack/Cargo.toml",
-        ],
-    )?;
-    check_tree_zero_posix(
-        &root,
-        "noble-execd",
-        &[
-            "--no-default-features",
-            "--manifest-path",
-            "tools/noble-execd/Cargo.toml",
-        ],
-    )?;
-    check_tree_zero_posix(
-        &root,
-        "noble-human-signer",
-        &[
-            "--no-default-features",
-            "--manifest-path",
-            "tools/noble-human-signer/Cargo.toml",
-        ],
-    )?;
+    let mut ws_tree_args = vec!["--no-default-features"];
+    ws_tree_args.extend_from_slice(&ws_pkg_args);
+    check_tree_zero_posix(&root, "workspace-6", &ws_tree_args)?;
+    for (label, manifest) in STANDALONE_NOSTD_TOOLS {
+        check_tree_zero_posix(
+            &root,
+            label,
+            &["--no-default-features", "--manifest-path", manifest],
+        )?;
+    }
 
     println!(
         "=== [4/7] Freestanding C99 noble_npkg_core.h + bare-metal port (3 zero-POSIX targets) ==="
@@ -486,13 +444,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 
     println!("=== [5/7] Pure #![no_std] core unit tests (--no-default-features) ===");
-    run_status(
-        "cargo",
+    run_nostd_cargo(
+        &root,
+        "test",
         &[
-            "test",
-            "--offline",
-            "--frozen",
-            "--no-default-features",
             "-p",
             "noble-verify-core",
             "-p",
@@ -501,28 +456,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "noble-embed",
             "--lib",
         ],
-        Some(&root),
-        &env_empty,
     )?;
-    for manifest in [
-        "tools/noble-pack/Cargo.toml",
-        "tools/noble-execd/Cargo.toml",
-        "tools/noble-human-signer/Cargo.toml",
-    ] {
-        run_status(
-            "cargo",
-            &[
-                "test",
-                "--offline",
-                "--frozen",
-                "--no-default-features",
-                "--manifest-path",
-                manifest,
-                "--lib",
-            ],
-            Some(&root),
-            &env_empty,
-        )?;
+    for (_, manifest) in STANDALONE_NOSTD_TOOLS {
+        run_nostd_cargo(&root, "test", &["--manifest-path", manifest, "--lib"])?;
     }
 
     println!("=== [6/6] All 9 FCIS #![no_std] cores + 3-target freestanding C99 verified ===");

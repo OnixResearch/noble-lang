@@ -13,6 +13,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -224,6 +226,13 @@ fn usage() -> &'static str {
 
 struct WorkDirGuard(PathBuf);
 
+fn make_private_dir_builder() -> fs::DirBuilder {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder
+}
+
 impl WorkDirGuard {
     fn new(prefix: &str) -> Result<Self, String> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -241,24 +250,23 @@ impl WorkDirGuard {
         fs::create_dir_all(&base)
             .map_err(|e| format!("failed to create temp base {}: {e}", base.display()))?;
         let pid = std::process::id();
-        for attempt in 0u64..128 {
+        let builder = make_private_dir_builder();
+        let mut attempt = 0u64;
+        while attempt < 128 {
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let seq = SEQ.fetch_add(1, Ordering::Relaxed);
             let dir = base.join(format!("{prefix}-{pid}-{nanos}-{seq}-{attempt}"));
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
+            if let Err(e) = builder.create(&dir) {
+                if e.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(format!("failed to create work dir {}: {e}", dir.display()));
+                }
+            } else {
+                return Ok(Self(dir));
             }
-            match builder.create(&dir) {
-                Ok(()) => return Ok(Self(dir)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(format!("failed to create work dir {}: {e}", dir.display())),
-            }
+            attempt += 1;
         }
         Err(format!("exhausted retries creating work dir `{prefix}`"))
     }
@@ -290,27 +298,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--mode" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| format!("missing argument for --mode\n{}", usage()))?;
-                mode = Some(PqcCiMode::parse(val)?);
-                i += 2;
-            }
-            "--noble-lower" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| format!("missing argument for --noble-lower\n{}", usage()))?;
-                noble_lower = PathBuf::from(val);
-                i += 2;
-            }
-            "--lean-bin-dir" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| format!("missing argument for --lean-bin-dir\n{}", usage()))?;
-                lean_bin_dir = PathBuf::from(val);
-                i += 2;
+        let flag = args[i].as_str();
+        match flag {
+            "--mode" | "--noble-lower" | "--lean-bin-dir" => {
+                let val = util::next_flag_value(args, &mut i, || {
+                    format!("missing argument for {flag}\n{}", usage())
+                })?;
+                match flag {
+                    "--mode" => mode = Some(PqcCiMode::parse(val)?),
+                    "--noble-lower" => noble_lower = PathBuf::from(val),
+                    "--lean-bin-dir" => lean_bin_dir = PathBuf::from(val),
+                    _ => unreachable!(),
+                }
             }
             "-h" | "--help" => {
                 println!("{}", usage());
@@ -472,10 +471,7 @@ pub(crate) fn parse_chunks_bytes(
         let after_def = pos + 3;
         let next_ws = after_def < bytes.len() && bytes[after_def].is_ascii_whitespace();
         if prev_ok && next_ws {
-            let mut j = after_def;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
+            let j = crate::hygiene::skip_ascii_ws(bytes, after_def);
             if cleaned[j..].starts_with(def_name) {
                 let after_name = j + def_name.len();
                 let name_boundary = after_name == bytes.len() || !is_ident_char(bytes[after_name]);
@@ -490,12 +486,10 @@ pub(crate) fn parse_chunks_bytes(
         search_pos = after_def;
     }
 
-    let mut i = def_end.ok_or_else(|| {
+    let def_pos = def_end.ok_or_else(|| {
         format!("failed to find `def {def_name} : List (List UInt8) :=` in {lean_label}")
     })?;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
+    let mut i = crate::hygiene::skip_ascii_ws(bytes, def_pos);
     if i >= bytes.len() || bytes[i] != b'[' {
         return Err(format!(
             "expected '[' after `def {def_name}` in {lean_label}"
@@ -570,16 +564,8 @@ pub(crate) fn parse_chunks_bytes(
     Ok(out)
 }
 
-fn skip_ws(s: &str, mut i: usize) -> usize {
-    let b = s.as_bytes();
-    while i < b.len() && b[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    i
-}
-
 fn expect_lit(s: &str, i: usize, lit: &str) -> Option<usize> {
-    let j = skip_ws(s, i);
+    let j = crate::hygiene::skip_ascii_ws(s.as_bytes(), i);
     if s[j..].starts_with(lit) {
         Some(j + lit.len())
     } else {
@@ -1105,20 +1091,20 @@ pub(crate) fn extract_exported_theorems(
         cursor = cursor.trim_start();
         let mut skip_private = false;
         loop {
-            if let Some(after_priv) = cursor.strip_prefix("private") {
-                if after_priv.starts_with(char::is_whitespace) {
-                    skip_private = true;
-                    cursor = after_priv.trim_start();
-                    continue;
+            let mut matched_mod = false;
+            for (kw, is_priv) in [("private", true), ("protected", false)] {
+                if let Some(after) = cursor.strip_prefix(kw) {
+                    if after.starts_with(char::is_whitespace) {
+                        skip_private |= is_priv;
+                        cursor = after.trim_start();
+                        matched_mod = true;
+                        break;
+                    }
                 }
             }
-            if let Some(after_prot) = cursor.strip_prefix("protected") {
-                if after_prot.starts_with(char::is_whitespace) {
-                    cursor = after_prot.trim_start();
-                    continue;
-                }
+            if !matched_mod {
+                break;
             }
-            break;
         }
         if skip_private {
             continue;
@@ -1554,41 +1540,38 @@ fn prepend_path(bin_dir: &Path) -> String {
     }
 }
 
+fn strip_positive_decimal(s: &str) -> Option<&str> {
+    let n = s.bytes().take_while(u8::is_ascii_digit).count();
+    if n == 0 || s.starts_with('0') {
+        return None;
+    }
+    Some(&s[n..])
+}
+
 fn is_nanoda_positive_line(line: &str) -> bool {
     let Some(pos) = line.find("Checked ") else {
         return false;
     };
-    let rest = &line[pos + "Checked ".len()..];
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() || digits.starts_with('0') {
-        return false;
-    }
-    rest[digits.len()..].starts_with(" declarations with no errors")
+    strip_positive_decimal(&line[pos + "Checked ".len()..])
+        .is_some_and(|rest| rest.starts_with(" declarations with no errors"))
 }
 
 fn is_con_ron_hoist_line(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix("con-ron: ") else {
-        return false;
-    };
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() || digits.starts_with('0') {
-        return false;
-    }
-    let after = &rest[digits.len()..];
-    after.starts_with(" declaration hoisted ahead of the pinned Nat operations they ground: ")
-        || after
-            .starts_with(" declarations hoisted ahead of the pinned Nat operations they ground: ")
+    line.strip_prefix("con-ron: ")
+        .and_then(strip_positive_decimal)
+        .is_some_and(|after| {
+            after.starts_with(
+                " declaration hoisted ahead of the pinned Nat operations they ground: ",
+            ) || after.starts_with(
+                " declarations hoisted ahead of the pinned Nat operations they ground: ",
+            )
+        })
 }
 
 fn is_con_ron_accepted_line(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix("con-ron: accepted ") else {
-        return false;
-    };
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() || digits.starts_with('0') {
-        return false;
-    }
-    &rest[digits.len()..] == " declarations (--verified)"
+    line.strip_prefix("con-ron: accepted ")
+        .and_then(strip_positive_decimal)
+        == Some(" declarations (--verified)")
 }
 
 fn assert_files_byte_identical(a: &Path, b: &Path) -> Result<(), String> {
@@ -1868,13 +1851,13 @@ fn run_lean_triple_kernel(
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("olean"))
         .map(|p| p.display().to_string())
         .collect();
-    if !stray.is_empty() {
-        return Err(format!(
+    util::ensure(stray.is_empty(), || {
+        format!(
             "stray .olean files detected in {}: {}",
             proofs_dir.display(),
             stray.join(", ")
-        ));
-    }
+        )
+    })?;
 
     println!(
         "PASS: PQC-CI {} mode ({}/{} modules verified by Lean 4.35 + nanoda_bin 8 MiB + con-ron --verified + leanchecker-paranoid --fresh; 0 stray .olean)",
@@ -2084,34 +2067,39 @@ fn run_module_post_checks(
                 "  [generator] NobleRegMyersBytes and NobleRegMyersSource regenerate byte-identically",
             )?;
         }
-        "NobleLitFindComplete" => {
+        "NobleLitFindComplete" | "NobleSupMyersComplete" => {
+            let (image_kind, image_filename, gen_subdir, locations_rel, prefix, namespace) =
+                if module == "NobleLitFindComplete" {
+                    (
+                        "litfind",
+                        "litfind.bin",
+                        "litgenerated",
+                        "verification/search/literal_find.locations.json",
+                        "NobleLitFind",
+                        "NobleSearch.LiteralFind",
+                    )
+                } else {
+                    (
+                        "supmyers",
+                        "supmyers.bin",
+                        "supgenerated",
+                        "verification/levenshtein/supmyers.locations.json",
+                        "NobleSupMyers",
+                        "NobleByteLev.Myers.Sup",
+                    )
+                };
             verify_write_image_superopt(
                 root,
                 proofs_dir,
                 work_dir,
                 lean_bin,
                 lean_env,
-                "litfind",
-                "litfind.bin",
-                "litgenerated",
-                "verification/search/literal_find.locations.json",
-                "NobleLitFind",
-                "NobleSearch.LiteralFind",
-            )?;
-        }
-        "NobleSupMyersComplete" => {
-            verify_write_image_superopt(
-                root,
-                proofs_dir,
-                work_dir,
-                lean_bin,
-                lean_env,
-                "supmyers",
-                "supmyers.bin",
-                "supgenerated",
-                "verification/levenshtein/supmyers.locations.json",
-                "NobleSupMyers",
-                "NobleByteLev.Myers.Sup",
+                image_kind,
+                image_filename,
+                gen_subdir,
+                locations_rel,
+                prefix,
+                namespace,
             )?;
         }
         "NobleBlocksLevenshtein" => {
