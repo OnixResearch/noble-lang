@@ -823,7 +823,7 @@ struct RegallocLoopRecord {
 ///   of the slot without an intervening unconditional write (upward-exposed uses).
 /// - `must_def`: slots unconditionally written along every non-breaking path through `stmt`.
 /// - `may_break`: whether `stmt` may execute `BreakIf` targeting the enclosing loop.
-fn compute_uevar_mustdef_regalloc(
+pub(crate) fn compute_uevar_mustdef(
     stmt: &StoreWorldStmt,
 ) -> (BTreeSet<usize>, BTreeSet<usize>, bool) {
     let mut ue = BTreeSet::new();
@@ -839,16 +839,26 @@ fn compute_uevar_mustdef_regalloc(
             md.insert(*dst);
             (ue, md, false)
         }
-        StoreWorldStmt::BinOp { dst, lhs, rhs, .. } => {
-            ue.insert(*lhs);
-            ue.insert(*rhs);
-            md.insert(*dst);
-            (ue, md, false)
+        StoreWorldStmt::BinOp {
+            dst,
+            lhs: a,
+            rhs: b,
+            ..
         }
-        StoreWorldStmt::Load { dst, base, idx, .. }
-        | StoreWorldStmt::LoadBE { dst, base, idx, .. } => {
-            ue.insert(*base);
-            ue.insert(*idx);
+        | StoreWorldStmt::Load {
+            dst,
+            base: a,
+            idx: b,
+            ..
+        }
+        | StoreWorldStmt::LoadBE {
+            dst,
+            base: a,
+            idx: b,
+            ..
+        } => {
+            ue.insert(*a);
+            ue.insert(*b);
             md.insert(*dst);
             (ue, md, false)
         }
@@ -871,8 +881,8 @@ fn compute_uevar_mustdef_regalloc(
             (ue, md, true)
         }
         StoreWorldStmt::Pair(a, b) => {
-            let (mut ue_a, mut md_a, brk_a) = compute_uevar_mustdef_regalloc(a);
-            let (ue_b, md_b, brk_b) = compute_uevar_mustdef_regalloc(b);
+            let (mut ue_a, mut md_a, brk_a) = compute_uevar_mustdef(a);
+            let (ue_b, md_b, brk_b) = compute_uevar_mustdef(b);
             for r in ue_b {
                 if !md_a.contains(&r) {
                     ue_a.insert(r);
@@ -888,8 +898,8 @@ fn compute_uevar_mustdef_regalloc(
             then_body,
             else_body,
         } => {
-            let (ue_t, md_t, brk_t) = compute_uevar_mustdef_regalloc(then_body);
-            let (ue_e, md_e, brk_e) = compute_uevar_mustdef_regalloc(else_body);
+            let (ue_t, md_t, brk_t) = compute_uevar_mustdef(then_body);
+            let (ue_e, md_e, brk_e) = compute_uevar_mustdef(else_body);
             ue.insert(*cond);
             ue.extend(ue_t);
             ue.extend(ue_e);
@@ -907,7 +917,7 @@ fn compute_uevar_mustdef_regalloc(
             iter_slot,
             body,
         } => {
-            let (ue_b, _md_b, _brk_b) = compute_uevar_mustdef_regalloc(body);
+            let (ue_b, _md_b, _brk_b) = compute_uevar_mustdef(body);
             ue.insert(*count_slot);
             for r in ue_b {
                 if r != *iter_slot {
@@ -1120,7 +1130,7 @@ impl SlotAnalysis {
                         touched.push(s);
                     }
                 }
-                let (upward_exposed, _, _) = compute_uevar_mustdef_regalloc(body);
+                let (upward_exposed, _, _) = compute_uevar_mustdef(body);
                 self.loop_records.push(RegallocLoopRecord {
                     loop_start,
                     loop_end,

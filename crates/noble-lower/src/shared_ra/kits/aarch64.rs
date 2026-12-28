@@ -146,10 +146,22 @@ enum A64SymItem {
     Inst(A64Inst),
     Label(u32),
     Branch(u32),
-    BranchCond { cond: A64Cond, target: u32 },
-    Cbz { rt: A64Reg, target: u32 },
-    Cbnz { rt: A64Reg, target: u32 },
-    Call { callee_idx: usize, callee_hash: String },
+    BranchCond {
+        cond: A64Cond,
+        target: u32,
+    },
+    Cbz {
+        rt: A64Reg,
+        target: u32,
+    },
+    Cbnz {
+        rt: A64Reg,
+        target: u32,
+    },
+    Call {
+        callee_idx: usize,
+        callee_hash: String,
+    },
 }
 
 struct A64AsmBuilder {
@@ -202,6 +214,28 @@ impl A64AsmBuilder {
         });
     }
 
+    fn resolve_rel_offset(dst: usize, pc: usize, kind: &str) -> Result<i32, SharedRaError> {
+        i32::try_from(dst as i64 - pc as i64).map_err(|_| SharedRaError::EncodeFailed {
+            isa: TargetIsa::Aarch64,
+            detail: format!("AArch64 {kind} offset overflow"),
+        })
+    }
+
+    fn resolve_label_offset(
+        label_offsets: &BTreeMap<u32, usize>,
+        target: u32,
+        pc: usize,
+        kind: &str,
+    ) -> Result<i32, SharedRaError> {
+        let dst = *label_offsets
+            .get(&target)
+            .ok_or_else(|| SharedRaError::EncodeFailed {
+                isa: TargetIsa::Aarch64,
+                detail: format!("undefined AArch64 label {target}"),
+            })?;
+        Self::resolve_rel_offset(dst, pc, kind)
+    }
+
     fn finalize_with_callees(
         self,
         callee_offsets: &BTreeMap<usize, usize>,
@@ -233,85 +267,24 @@ impl A64AsmBuilder {
         let mut call_sites = Vec::new();
         let mut pc = 0usize;
         for item in &self.items {
-            match item {
-                A64SymItem::Label(_) => {}
-                A64SymItem::Inst(inst) => {
-                    insts.push(*inst);
-                    pc += 4;
-                }
-                A64SymItem::Branch(target) => {
-                    let dst = *label_offsets.get(target).ok_or_else(|| {
-                        SharedRaError::EncodeFailed {
-                            isa: TargetIsa::Aarch64,
-                            detail: format!("undefined AArch64 label {target}"),
-                        }
-                    })?;
-                    let off = i32::try_from(dst as i64 - pc as i64).map_err(|_| {
-                        SharedRaError::EncodeFailed {
-                            isa: TargetIsa::Aarch64,
-                            detail: "AArch64 branch offset overflow".to_string(),
-                        }
-                    })?;
-                    insts.push(A64Inst::B { byte_offset: off });
-                    pc += 4;
-                }
-                A64SymItem::BranchCond { cond, target } => {
-                    let dst = *label_offsets.get(target).ok_or_else(|| {
-                        SharedRaError::EncodeFailed {
-                            isa: TargetIsa::Aarch64,
-                            detail: format!("undefined AArch64 label {target}"),
-                        }
-                    })?;
-                    let off = i32::try_from(dst as i64 - pc as i64).map_err(|_| {
-                        SharedRaError::EncodeFailed {
-                            isa: TargetIsa::Aarch64,
-                            detail: "AArch64 bcond offset overflow".to_string(),
-                        }
-                    })?;
-                    insts.push(A64Inst::BCond {
-                        cond: *cond,
-                        byte_offset: off,
-                    });
-                    pc += 4;
-                }
-                A64SymItem::Cbz { rt, target } => {
-                    let dst = *label_offsets.get(target).ok_or_else(|| {
-                        SharedRaError::EncodeFailed {
-                            isa: TargetIsa::Aarch64,
-                            detail: format!("undefined AArch64 label {target}"),
-                        }
-                    })?;
-                    let off = i32::try_from(dst as i64 - pc as i64).map_err(|_| {
-                        SharedRaError::EncodeFailed {
-                            isa: TargetIsa::Aarch64,
-                            detail: "AArch64 cbz offset overflow".to_string(),
-                        }
-                    })?;
-                    insts.push(A64Inst::Cbz {
-                        rt: *rt,
-                        byte_offset: off,
-                    });
-                    pc += 4;
-                }
-                A64SymItem::Cbnz { rt, target } => {
-                    let dst = *label_offsets.get(target).ok_or_else(|| {
-                        SharedRaError::EncodeFailed {
-                            isa: TargetIsa::Aarch64,
-                            detail: format!("undefined AArch64 label {target}"),
-                        }
-                    })?;
-                    let off = i32::try_from(dst as i64 - pc as i64).map_err(|_| {
-                        SharedRaError::EncodeFailed {
-                            isa: TargetIsa::Aarch64,
-                            detail: "AArch64 cbnz offset overflow".to_string(),
-                        }
-                    })?;
-                    insts.push(A64Inst::Cbnz {
-                        rt: *rt,
-                        byte_offset: off,
-                    });
-                    pc += 4;
-                }
+            let inst = match item {
+                A64SymItem::Label(_) => continue,
+                A64SymItem::Inst(inst) => *inst,
+                A64SymItem::Branch(target) => A64Inst::B {
+                    byte_offset: Self::resolve_label_offset(&label_offsets, *target, pc, "branch")?,
+                },
+                A64SymItem::BranchCond { cond, target } => A64Inst::BCond {
+                    cond: *cond,
+                    byte_offset: Self::resolve_label_offset(&label_offsets, *target, pc, "bcond")?,
+                },
+                A64SymItem::Cbz { rt, target } => A64Inst::Cbz {
+                    rt: *rt,
+                    byte_offset: Self::resolve_label_offset(&label_offsets, *target, pc, "cbz")?,
+                },
+                A64SymItem::Cbnz { rt, target } => A64Inst::Cbnz {
+                    rt: *rt,
+                    byte_offset: Self::resolve_label_offset(&label_offsets, *target, pc, "cbnz")?,
+                },
                 A64SymItem::Call {
                     callee_idx,
                     callee_hash,
@@ -322,13 +295,7 @@ impl A64AsmBuilder {
                             detail: format!("missing placed offset for callee_idx {callee_idx}"),
                         }
                     })?;
-                    let off = i32::try_from(target_offset as i64 - pc as i64).map_err(|_| {
-                        SharedRaError::EncodeFailed {
-                            isa: TargetIsa::Aarch64,
-                            detail: "AArch64 BL branch offset overflow".to_string(),
-                        }
-                    })?;
-                    insts.push(A64Inst::Bl { byte_offset: off });
+                    let off = Self::resolve_rel_offset(target_offset, pc, "BL branch")?;
                     call_sites.push(Aarch64CallSite {
                         call_offset: pc,
                         callee_idx: *callee_idx,
@@ -336,9 +303,11 @@ impl A64AsmBuilder {
                         target_offset,
                         bl_byte_offset: off,
                     });
-                    pc += 4;
+                    A64Inst::Bl { byte_offset: off }
                 }
-            }
+            };
+            insts.push(inst);
+            pc += 4;
         }
         Ok((insts, label_offsets, call_sites))
     }
@@ -602,12 +571,22 @@ fn emit_a64_edge_copies(
     }
     let mut moves = Vec::with_capacity(target_blk.params.len());
     for (&param, &arg) in target_blk.params.iter().zip(edge.args.iter()) {
-        let dst = match alloc.assignments.get(&param).copied().unwrap_or(AssignedLoc::Dead) {
+        let dst = match alloc
+            .assignments
+            .get(&param)
+            .copied()
+            .unwrap_or(AssignedLoc::Dead)
+        {
             AssignedLoc::Reg(p) => CopyLoc::Reg(p),
             AssignedLoc::Spill(off) => CopyLoc::Spill(off),
             AssignedLoc::Const(_) | AssignedLoc::Dead => continue,
         };
-        let src = match alloc.assignments.get(&arg).copied().unwrap_or(AssignedLoc::Dead) {
+        let src = match alloc
+            .assignments
+            .get(&arg)
+            .copied()
+            .unwrap_or(AssignedLoc::Dead)
+        {
             AssignedLoc::Reg(p) => CopyLoc::Reg(p),
             AssignedLoc::Spill(off) => CopyLoc::Spill(off),
             AssignedLoc::Const(c) => CopyLoc::Const(c),
@@ -887,7 +866,12 @@ impl Aarch64BackendKit {
         // --- Entry parameter parallel-copy (`x0..x7` -> allocated homes) ---
         let mut entry_moves = Vec::with_capacity(func.entry_vregs.len());
         for (idx, &vreg) in func.entry_vregs.iter().enumerate() {
-            let dst = match alloc.assignments.get(&vreg).copied().unwrap_or(AssignedLoc::Dead) {
+            let dst = match alloc
+                .assignments
+                .get(&vreg)
+                .copied()
+                .unwrap_or(AssignedLoc::Dead)
+            {
                 AssignedLoc::Reg(p) => CopyLoc::Reg(p),
                 AssignedLoc::Spill(off) => CopyLoc::Spill(off),
                 AssignedLoc::Const(_) | AssignedLoc::Dead => continue,
@@ -939,7 +923,11 @@ impl Aarch64BackendKit {
                     then_edge,
                     else_edge,
                 } => {
-                    let cond_loc = alloc.assignments.get(cond).copied().unwrap_or(AssignedLoc::Dead);
+                    let cond_loc = alloc
+                        .assignments
+                        .get(cond)
+                        .copied()
+                        .unwrap_or(AssignedLoc::Dead);
                     let cond_reg = match cond_loc {
                         AssignedLoc::Reg(p) => a64_from_phys(p)?,
                         other => {
@@ -972,7 +960,11 @@ impl Aarch64BackendKit {
                 }
                 MirTerminator::Return { value } => {
                     if !single_ret_vreg {
-                        let loc = alloc.assignments.get(value).copied().unwrap_or(AssignedLoc::Dead);
+                        let loc = alloc
+                            .assignments
+                            .get(value)
+                            .copied()
+                            .unwrap_or(AssignedLoc::Dead);
                         emit_a64_load_loc(&mut asm, A64Reg::X0, loc)?;
                     }
                     if next_block.is_some() {
@@ -1058,12 +1050,11 @@ impl Aarch64BackendKit {
 
         // Append linked callee bodies with 16-byte `Nop` alignment padding.
         if !callee_map.is_empty() {
-            let nop_bytes = encode_stream(&[A64Inst::Nop]).map_err(|e| {
-                SharedRaError::EncodeFailed {
+            let nop_bytes =
+                encode_stream(&[A64Inst::Nop]).map_err(|e| SharedRaError::EncodeFailed {
                     isa: TargetIsa::Aarch64,
                     detail: format!("AArch64 Nop encode failed: {e}"),
-                }
-            })?;
+                })?;
             for c in callee_map.values() {
                 text_bytes.extend_from_slice(&c.text_bytes);
                 let pad = (16 - (c.text_bytes.len() % 16)) % 16;
@@ -1138,7 +1129,11 @@ impl Aarch64BackendKit {
         callees: Option<&BTreeMap<usize, &Aarch64LinkedCallee>>,
     ) -> Result<(), SharedRaError> {
         let loc_of = |v: VReg| -> AssignedLoc {
-            alloc.assignments.get(&v).copied().unwrap_or(AssignedLoc::Dead)
+            alloc
+                .assignments
+                .get(&v)
+                .copied()
+                .unwrap_or(AssignedLoc::Dead)
         };
         match inst {
             MirInst::Nop => Ok(()),
@@ -1223,7 +1218,9 @@ impl Aarch64BackendKit {
                     MirBinOp::Udiv | MirBinOp::Urem | MirBinOp::Rol => {
                         return Err(SharedRaError::UnsupportedOp {
                             op: "BinOp(Udiv/Urem/Rol)",
-                            detail: format!("AArch64 leaf kit requires superopt/x86 SIMD kit for {op:?}"),
+                            detail: format!(
+                                "AArch64 leaf kit requires superopt/x86 SIMD kit for {op:?}"
+                            ),
                         });
                     }
                     MirBinOp::Eq
@@ -1444,13 +1441,13 @@ impl Aarch64BackendKit {
                             .to_string(),
                     });
                 };
-                let callee = table.get(callee_idx).ok_or_else(|| {
-                    SharedRaError::InvalidMir {
+                let callee = table
+                    .get(callee_idx)
+                    .ok_or_else(|| SharedRaError::InvalidMir {
                         detail: format!(
                             "AArch64 call site references unknown callee_idx {callee_idx}"
                         ),
-                    }
-                })?;
+                    })?;
                 if callee.callee_hash != *callee_hash {
                     return Err(SharedRaError::InvalidMir {
                         detail: format!(

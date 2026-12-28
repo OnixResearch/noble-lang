@@ -27,7 +27,7 @@ use crate::shared_ra::kits::x86_64::{regalloc_inst_effect, RaInstEffect as InstE
 use crate::store_world_locations::{
     location_report, EmittedLoop, ImageFacts, LocationReport, SlotLocation,
 };
-use crate::store_world_regalloc::compile_store_world_regalloc;
+use crate::store_world_regalloc::{compile_store_world_regalloc, compute_uevar_mustdef};
 use crate::x86_typed::{
     AluOp, BranchRelaxPolicy, CondCode, DispKind, Gpr, LabelId, MemWidth, RegAllocInst, ShiftOp,
     SpillDisp, SuperoptTypedInst, TypedAsmItem, TypedAsmProgram, X86ExtEncodeError, Ymm,
@@ -2463,101 +2463,6 @@ struct LoopLivenessRecord {
     count_slot: usize,
     touched: BTreeSet<usize>,
     upward_exposed: BTreeSet<usize>,
-}
-
-/// Computes `(uevar, must_def, may_break)` via exact structured dataflow over `StoreWorldStmt`.
-fn compute_uevar_mustdef(stmt: &StoreWorldStmt) -> (BTreeSet<usize>, BTreeSet<usize>, bool) {
-    let mut ue = BTreeSet::new();
-    let mut md = BTreeSet::new();
-    match stmt {
-        StoreWorldStmt::Nop => (ue, md, false),
-        StoreWorldStmt::SetConst { dst, .. } => {
-            md.insert(*dst);
-            (ue, md, false)
-        }
-        StoreWorldStmt::Copy { dst, src } => {
-            ue.insert(*src);
-            md.insert(*dst);
-            (ue, md, false)
-        }
-        StoreWorldStmt::BinOp { dst, lhs, rhs, .. } => {
-            ue.insert(*lhs);
-            ue.insert(*rhs);
-            md.insert(*dst);
-            (ue, md, false)
-        }
-        StoreWorldStmt::Load { dst, base, idx, .. }
-        | StoreWorldStmt::LoadBE { dst, base, idx, .. } => {
-            ue.insert(*base);
-            ue.insert(*idx);
-            md.insert(*dst);
-            (ue, md, false)
-        }
-        StoreWorldStmt::Store { base, idx, val, .. }
-        | StoreWorldStmt::StoreBE { base, idx, val, .. } => {
-            ue.insert(*base);
-            ue.insert(*idx);
-            ue.insert(*val);
-            (ue, md, false)
-        }
-        StoreWorldStmt::Call { dst, args, .. } | StoreWorldStmt::CallSW { dst, args, .. } => {
-            for &a in args {
-                ue.insert(a);
-            }
-            md.insert(*dst);
-            (ue, md, false)
-        }
-        StoreWorldStmt::BreakIf { cond_slot } => {
-            ue.insert(*cond_slot);
-            (ue, md, true)
-        }
-        StoreWorldStmt::Pair(a, b) => {
-            let (mut ue_a, mut md_a, brk_a) = compute_uevar_mustdef(a);
-            let (ue_b, md_b, brk_b) = compute_uevar_mustdef(b);
-            for r in ue_b {
-                if !md_a.contains(&r) {
-                    ue_a.insert(r);
-                }
-            }
-            if !brk_a {
-                md_a.extend(md_b);
-            }
-            (ue_a, md_a, brk_a || brk_b)
-        }
-        StoreWorldStmt::IfNz {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            let (ue_t, md_t, brk_t) = compute_uevar_mustdef(then_body);
-            let (ue_e, md_e, brk_e) = compute_uevar_mustdef(else_body);
-            ue.insert(*cond);
-            ue.extend(ue_t);
-            ue.extend(ue_e);
-            if !brk_t && !brk_e {
-                for d in md_t {
-                    if md_e.contains(&d) {
-                        md.insert(d);
-                    }
-                }
-            }
-            (ue, md, brk_t || brk_e)
-        }
-        StoreWorldStmt::ForLoop {
-            count_slot,
-            iter_slot,
-            body,
-        } => {
-            let (ue_b, _md_b, _brk_b) = compute_uevar_mustdef(body);
-            ue.insert(*count_slot);
-            for r in ue_b {
-                if r != *iter_slot {
-                    ue.insert(r);
-                }
-            }
-            (ue, md, false)
-        }
-    }
 }
 
 struct LiveStats {
