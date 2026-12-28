@@ -13,14 +13,15 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use noble_ssa_ast::ast::StoreWorldStmt;
+use noble_tools::stdlib_ffi_pack::reject_duplicate_json_keys;
 use noble_tools::view::{
     render_nssa_file, render_nssa_view, ViewIdentityContext, ViewOptions, ViewStyle,
     E_NVIEW_INVALID_NSSA, E_NVIEW_INVALID_STYLE, NON_AUTHORITATIVE_VIEW_BANNER_PREFIX,
 };
 use noble_tools::workflow_cli::{
     derive_four_layer_identity, NobleCacheStore, VerificationDepth, E_NCLI_CACHE_TAMPERED,
-    E_NCLI_INVALID_ARTIFACT, E_NCLI_INVALID_NSSA, E_NCLI_UNVERIFIED_EXEC_FORBIDDEN,
-    E_NPKG_PROOF_REQUIRED, UNPKG_MAGIC,
+    E_NCLI_INVALID_ARTIFACT, E_NCLI_INVALID_NSSA, E_NCLI_IO, E_NCLI_UNVERIFIED_EXEC_FORBIDDEN,
+    E_NCLI_USAGE, E_NPKG_PROOF_REQUIRED, UNPKG_MAGIC,
 };
 use noble_verify_core::npkg_core::{
     NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode, NPKG_FLAG_ELF_DYN, NPKG_FLAG_HAS_EXEC_TEXT,
@@ -1450,5 +1451,291 @@ fn slot_inc(buf.u8 %slot, %delta: i64) -> i64 {
     assert!(
         non_prog_stderr.contains(E_FLAT_DAG_ROOT_TYPE_MISMATCH),
         "expected {E_FLAT_DAG_ROOT_TYPE_MISMATCH}, got: {non_prog_stderr}"
+    );
+}
+
+#[test]
+fn wave4_workflow_build_hardening_symlinks_closed_input_mode_and_project_discovery() {
+    let dir = TempDirGuard::create("wave4-workflow-hardening");
+    let cache_dir = dir.path().join(".noble-cache");
+
+    let nssa_src = "\
+@pre writable_const 0 64
+fn slot_inc(buf.u8 %slot, %delta: i64) -> i64 {
+  %c0 = const 0
+  %cur = buf.load_be.u64 %slot, %c0
+  %next = i64.add %cur, %delta
+  buf.store_be.u64 %slot, %c0, %next
+  ret %next
+}
+";
+    let real_dir = dir.path().join("real_inputs");
+    fs::create_dir_all(&real_dir).expect("create real_inputs dir");
+    let nssa_path = real_dir.join("kernel.nssa");
+    let nfd1_path = real_dir.join("kernel.nfd1");
+    fs::write(&nssa_path, nssa_src).expect("write kernel.nssa");
+
+    let enc = Command::new(noble_bin())
+        .args(["dag", "encode"])
+        .arg(&nssa_path)
+        .args(["--out"])
+        .arg(&nfd1_path)
+        .arg("--json")
+        .output()
+        .expect("encode kernel.nfd1");
+    assert!(
+        enc.status.success(),
+        "dag encode failed: {}",
+        String::from_utf8_lossy(&enc.stderr)
+    );
+    let nfd1_bytes = fs::read(&nfd1_path).expect("read kernel.nfd1 bytes");
+
+    // 1. P1-3: Ancestor symlink rejection in `noble-tools workflow build` (e.g. `linkdir/kernel.nfd1`).
+    #[cfg(unix)]
+    {
+        let link_dir = dir.path().join("linkdir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).expect("create ancestor symlink dir");
+        let via_ancestor_symlink = link_dir.join("kernel.nfd1");
+
+        let out_anc = Command::new(env!("CARGO_BIN_EXE_noble-tools"))
+            .args(["workflow", "build"])
+            .arg(&via_ancestor_symlink)
+            .args(["--cache-dir"])
+            .arg(&cache_dir)
+            .arg("--json")
+            .output()
+            .expect("run workflow build through ancestor symlink");
+        assert!(
+            !out_anc.status.success(),
+            "P1-3: ancestor symlink path MUST fail closed! stdout={} stderr={}",
+            String::from_utf8_lossy(&out_anc.stdout),
+            String::from_utf8_lossy(&out_anc.stderr)
+        );
+        let stderr_anc = String::from_utf8_lossy(&out_anc.stderr);
+        assert!(
+            stderr_anc.contains(E_NCLI_IO),
+            "expected {E_NCLI_IO} on ancestor symlink, got: {stderr_anc}"
+        );
+
+        let leaf_link = dir.path().join("leaf_link.nfd1");
+        std::os::unix::fs::symlink(&nfd1_path, &leaf_link).expect("create leaf symlink");
+        let out_leaf = Command::new(env!("CARGO_BIN_EXE_noble-tools"))
+            .args(["workflow", "build"])
+            .arg(&leaf_link)
+            .args(["--cache-dir"])
+            .arg(&cache_dir)
+            .arg("--json")
+            .output()
+            .expect("run workflow build on leaf symlink");
+        assert!(
+            !out_leaf.status.success(),
+            "P1-3: leaf symlink MUST fail closed"
+        );
+        assert!(
+            String::from_utf8_lossy(&out_leaf.stderr).contains(E_NCLI_IO),
+            "expected {E_NCLI_IO} on leaf symlink, got: {}",
+            String::from_utf8_lossy(&out_leaf.stderr)
+        );
+    }
+
+    // 2. P2-3: Closed BuildInputMode (`ForceNssa` never sniffs `.nfd1` ext or `NFD1` magic).
+    let out_force_nssa_ext = Command::new(env!("CARGO_BIN_EXE_noble-tools"))
+        .args(["workflow", "build", "--nssa"])
+        .arg(&nfd1_path)
+        .args(["--cache-dir"])
+        .arg(&cache_dir)
+        .arg("--json")
+        .output()
+        .expect("run workflow build --nssa <kernel.nfd1>");
+    assert!(
+        !out_force_nssa_ext.status.success(),
+        "P2-3: `--nssa <kernel.nfd1>` MUST fail closed as invalid .nssa!"
+    );
+    let stderr_ext = String::from_utf8_lossy(&out_force_nssa_ext.stderr);
+    assert!(
+        stderr_ext.contains(E_NCLI_INVALID_NSSA),
+        "expected {E_NCLI_INVALID_NSSA}, got: {stderr_ext}"
+    );
+
+    let fake_nssa_with_magic = real_dir.join("fake_magic.nssa");
+    fs::write(&fake_nssa_with_magic, &nfd1_bytes).expect("write fake .nssa with NFD1 magic");
+    let out_force_nssa_eq = Command::new(env!("CARGO_BIN_EXE_noble-tools"))
+        .args([
+            "workflow",
+            "build",
+            &format!("--nssa={}", fake_nssa_with_magic.display()),
+        ])
+        .args(["--cache-dir"])
+        .arg(&cache_dir)
+        .arg("--json")
+        .output()
+        .expect("run workflow build --nssa=<fake.nssa-with-nfd1-magic>");
+    assert!(
+        !out_force_nssa_eq.status.success(),
+        "P2-3: `--nssa=<fake.nssa-with-nfd1-magic>` MUST fail closed as invalid .nssa!"
+    );
+    let stderr_eq = String::from_utf8_lossy(&out_force_nssa_eq.stderr);
+    assert!(
+        stderr_eq.contains(E_NCLI_INVALID_NSSA),
+        "expected {E_NCLI_INVALID_NSSA}, got: {stderr_eq}"
+    );
+
+    // Mutually exclusive `--nssa` + `--nfd1` MUST fail closed with E_NCLI_USAGE.
+    let out_mutex = Command::new(noble_bin())
+        .args([
+            "build",
+            &format!("--nssa={}", nssa_path.display()),
+            &format!("--nfd1={}", nfd1_path.display()),
+        ])
+        .args(["--cache-dir"])
+        .arg(&cache_dir)
+        .arg("--json")
+        .output()
+        .expect("run noble build with both --nssa= and --nfd1=");
+    assert!(
+        !out_mutex.status.success(),
+        "P2-3: mutually exclusive --nssa and --nfd1 MUST fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&out_mutex.stderr).contains(E_NCLI_USAGE),
+        "expected {E_NCLI_USAGE}, got: {}",
+        String::from_utf8_lossy(&out_mutex.stderr)
+    );
+
+    // Positive controls for `--nssa=<valid>` and `--nfd1=<valid>`.
+    let ok_nssa_eq = Command::new(noble_bin())
+        .args(["build", &format!("--nssa={}", nssa_path.display())])
+        .args(["--cache-dir"])
+        .arg(&cache_dir)
+        .arg("--json")
+        .output()
+        .expect("run noble build --nssa=<valid>");
+    assert!(
+        ok_nssa_eq.status.success(),
+        "--nssa=<valid> failed: {}",
+        String::from_utf8_lossy(&ok_nssa_eq.stderr)
+    );
+    let j_nssa_eq: Value = serde_json::from_slice(&ok_nssa_eq.stdout).expect("parse nssa= json");
+    assert_eq!(j_nssa_eq["input_kind"], "nssa");
+
+    let ok_nfd1_eq = Command::new(noble_bin())
+        .args(["build", &format!("--nfd1={}", nfd1_path.display())])
+        .args(["--cache-dir"])
+        .arg(&cache_dir)
+        .arg("--json")
+        .output()
+        .expect("run noble build --nfd1=<valid>");
+    assert!(
+        ok_nfd1_eq.status.success(),
+        "--nfd1=<valid> failed: {}",
+        String::from_utf8_lossy(&ok_nfd1_eq.stderr)
+    );
+    let j_nfd1_eq: Value = serde_json::from_slice(&ok_nfd1_eq.stdout).expect("parse nfd1= json");
+    assert_eq!(j_nfd1_eq["input_kind"], "nfd1");
+
+    // 3. P3-1: Ambiguous `--project` with BOTH `a.nssa` and `b.nfd1` fails closed with E_NCLI_USAGE.
+    let mixed_proj = dir.path().join("mixed_project");
+    fs::create_dir_all(&mixed_proj).expect("create mixed_project");
+    fs::write(mixed_proj.join("a.nssa"), nssa_src).expect("write a.nssa");
+    fs::write(mixed_proj.join("b.nfd1"), &nfd1_bytes).expect("write b.nfd1");
+    let out_mixed = Command::new(noble_bin())
+        .args(["build", "--project"])
+        .arg(&mixed_proj)
+        .args(["--cache-dir"])
+        .arg(&cache_dir)
+        .arg("--json")
+        .output()
+        .expect("run noble build --project on mixed .nssa + .nfd1");
+    assert!(
+        !out_mixed.status.success(),
+        "P3-1: mixed .nssa + .nfd1 project dir MUST fail closed!"
+    );
+    let stderr_mixed = String::from_utf8_lossy(&out_mixed.stderr);
+    assert!(
+        stderr_mixed.contains(E_NCLI_USAGE),
+        "expected {E_NCLI_USAGE} on mixed project dir, got: {stderr_mixed}"
+    );
+
+    // P3-1: Symlinked `--project` dir MUST fail closed with E_NCLI_IO, and symlinked file entries MUST be skipped.
+    #[cfg(unix)]
+    {
+        let single_proj = dir.path().join("single_project");
+        fs::create_dir_all(&single_proj).expect("create single_project");
+        fs::write(single_proj.join("only.nssa"), nssa_src).expect("write only.nssa");
+        let link_proj = dir.path().join("link_project");
+        std::os::unix::fs::symlink(&single_proj, &link_proj).expect("create link_project symlink");
+
+        let out_link_proj = Command::new(noble_bin())
+            .args(["build", "--project"])
+            .arg(&link_proj)
+            .args(["--cache-dir"])
+            .arg(&cache_dir)
+            .arg("--json")
+            .output()
+            .expect("run noble build --project on symlinked project dir");
+        assert!(
+            !out_link_proj.status.success(),
+            "P3-1: symlinked --project dir MUST fail closed!"
+        );
+        let stderr_link_proj = String::from_utf8_lossy(&out_link_proj.stderr);
+        assert!(
+            stderr_link_proj.contains(E_NCLI_IO),
+            "expected {E_NCLI_IO} on symlinked project dir, got: {stderr_link_proj}"
+        );
+
+        let symlink_entry_proj = dir.path().join("symlink_entry_project");
+        fs::create_dir_all(&symlink_entry_proj).expect("create symlink_entry_project");
+        std::os::unix::fs::symlink(
+            single_proj.join("only.nssa"),
+            symlink_entry_proj.join("linked.nssa"),
+        )
+        .expect("create symlinked .nssa entry");
+        let out_sym_entry = Command::new(noble_bin())
+            .args(["build", "--project"])
+            .arg(&symlink_entry_proj)
+            .args(["--cache-dir"])
+            .arg(&cache_dir)
+            .arg("--json")
+            .output()
+            .expect("run noble build --project with only symlinked .nssa");
+        assert!(
+            !out_sym_entry.status.success(),
+            "P3-1: symlinked .nssa inside --project MUST NOT be discovered as regular file!"
+        );
+        assert!(
+            String::from_utf8_lossy(&out_sym_entry.stderr).contains(E_NCLI_USAGE),
+            "expected {E_NCLI_USAGE} when only symlinked entries exist, got: {}",
+            String::from_utf8_lossy(&out_sym_entry.stderr)
+        );
+    }
+}
+
+#[test]
+fn wave4_p3_3_reject_duplicate_json_keys_enforces_strict_rfc8259_unicode_hex() {
+    let signed_plus =
+        reject_duplicate_json_keys(r#"{"a":"\u+041"}"#, "E_JSON_INVALID", "E_JSON_DUP");
+    assert!(
+        matches!(signed_plus, Err(("E_JSON_INVALID", _))),
+        "P3-3: \\u+041 MUST be rejected directly by reject_duplicate_json_keys, got: {signed_plus:?}"
+    );
+
+    let signed_minus =
+        reject_duplicate_json_keys(r#"{"a":"\u-041"}"#, "E_JSON_INVALID", "E_JSON_DUP");
+    assert!(
+        matches!(signed_minus, Err(("E_JSON_INVALID", _))),
+        "P3-3: \\u-041 MUST be rejected directly by reject_duplicate_json_keys, got: {signed_minus:?}"
+    );
+
+    let valid_hex = reject_duplicate_json_keys(r#"{"a":"\u0041"}"#, "E_JSON_INVALID", "E_JSON_DUP");
+    assert!(
+        valid_hex.is_ok(),
+        "valid 4-hex-digit \\u0041 must succeed, got: {valid_hex:?}"
+    );
+
+    let dup_escaped =
+        reject_duplicate_json_keys(r#"{"a":1,"\u0061":2}"#, "E_JSON_INVALID", "E_JSON_DUP");
+    assert!(
+        matches!(dup_escaped, Err(("E_JSON_DUP", _))),
+        "escaped duplicate key must still return duplicate error, got: {dup_escaped:?}"
     );
 }

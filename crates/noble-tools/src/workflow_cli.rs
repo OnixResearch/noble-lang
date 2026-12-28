@@ -23,11 +23,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use noble_pcc_elf_core::tcb_parsers::wc_pin_ssa_core::CoreStr;
+use noble_store_core::fs_slot::{
+    read_regular_file_nofollow, reject_symlink_in_path, resolve_out_dir_path, ReadRegularFileError,
+};
 use noble_verify_core::binary_delta_export::{
     decode_binary_delta_export, MAX_DELTA_WIRE_BYTES, NLD1_SCHEMA_ID,
 };
@@ -1490,7 +1492,7 @@ impl NobleCacheStore {
             return Ok(None);
         }
         let entry_path = dir.join("entry.json");
-        let entry_raw = read_regular_file_nofollow(&entry_path, MAX_JSON_FILE_BYTES)
+        let entry_raw = read_bounded_workflow_file(&entry_path, MAX_JSON_FILE_BYTES)
             .map_err(|e| WorkflowError::fail(E_NCLI_CACHE_TAMPERED, e.message))?;
         let record = CacheEntryRecord::from_strict_json_bytes(&entry_raw)?;
         if &record.cache_key != key {
@@ -1507,7 +1509,7 @@ impl NobleCacheStore {
         let npkg_bytes = match &record.npkg_blake3 {
             Some(expected_hex) => {
                 let path = dir.join("artifact.npkg");
-                let bytes = read_regular_file_nofollow(&path, NPKG_MAX_FILE_BYTES)
+                let bytes = read_bounded_workflow_file(&path, NPKG_MAX_FILE_BYTES)
                     .map_err(|e| WorkflowError::fail(E_NCLI_CACHE_TAMPERED, e.message))?;
                 let actual_hex = encode_hex(blake3::hash(&bytes).as_bytes());
                 if &actual_hex != expected_hex || actual_hex != record.identity.artifact_blake3 {
@@ -1549,7 +1551,7 @@ impl NobleCacheStore {
         let nld1_bytes = match &record.nld1_blake3 {
             Some(expected_hex) => {
                 let path = dir.join("proof.nld1");
-                let bytes = read_regular_file_nofollow(&path, MAX_DELTA_WIRE_BYTES as u64)
+                let bytes = read_bounded_workflow_file(&path, MAX_DELTA_WIRE_BYTES as u64)
                     .map_err(|e| WorkflowError::fail(E_NCLI_CACHE_TAMPERED, e.message))?;
                 let actual_hex = encode_hex(blake3::hash(&bytes).as_bytes());
                 if &actual_hex != expected_hex {
@@ -1604,7 +1606,7 @@ impl NobleCacheStore {
                 reason: "no prior semantic cache entry for (spec_id, contract_id)".to_string(),
             });
         }
-        let sem_raw = read_regular_file_nofollow(&sem_path, MAX_JSON_FILE_BYTES)
+        let sem_raw = read_bounded_workflow_file(&sem_path, MAX_JSON_FILE_BYTES)
             .map_err(|e| WorkflowError::fail(E_NCLI_CACHE_TAMPERED, e.message))?;
         let sem_val: Value = serde_json::from_slice(&sem_raw).map_err(|e| {
             WorkflowError::fail(
@@ -1632,10 +1634,10 @@ impl NobleCacheStore {
 
         let prior_dir = self.entry_dir(&prior_key);
         let prior_text =
-            read_regular_file_nofollow(&prior_dir.join("text.bin"), NPKG_MAX_FILE_BYTES)
+            read_bounded_workflow_file(&prior_dir.join("text.bin"), NPKG_MAX_FILE_BYTES)
                 .map_err(|e| WorkflowError::fail(E_NCLI_CACHE_TAMPERED, e.message))?;
         let prior_manifest =
-            read_regular_file_nofollow(&prior_dir.join("manifest_spec.bin"), MAX_JSON_FILE_BYTES)
+            read_bounded_workflow_file(&prior_dir.join("manifest_spec.bin"), MAX_JSON_FILE_BYTES)
                 .map_err(|e| WorkflowError::fail(E_NCLI_CACHE_TAMPERED, e.message))?;
 
         let prior_text_hex = encode_hex(blake3::hash(&prior_text).as_bytes());
@@ -1901,7 +1903,7 @@ fn clamp_unauthenticated_depth(depth: VerificationDepth) -> VerificationDepth {
 }
 
 fn parse_external_evidence_file(path: &Path) -> Result<ExternalEvidenceSummary, WorkflowError> {
-    let raw = read_regular_file_nofollow(path, MAX_JSON_FILE_BYTES)?;
+    let raw = read_bounded_workflow_file(path, MAX_JSON_FILE_BYTES)?;
     let val: Value = serde_json::from_slice(&raw).map_err(|e| {
         WorkflowError::fail(
             E_NCLI_INVALID_ARTIFACT,
@@ -1939,7 +1941,7 @@ fn parse_external_evidence_file(path: &Path) -> Result<ExternalEvidenceSummary, 
 
 /// Extracts `spec_id` from a frozen spec dossier JSON (fail-closed if malformed).
 fn extract_dossier_spec_id(path: &Path) -> Result<String, WorkflowError> {
-    let raw = read_regular_file_nofollow(path, MAX_JSON_FILE_BYTES)?;
+    let raw = read_bounded_workflow_file(path, MAX_JSON_FILE_BYTES)?;
     let val: Value = serde_json::from_slice(&raw).map_err(|e| {
         WorkflowError::fail(
             E_NCLI_INVALID_DOSSIER,
@@ -1969,11 +1971,21 @@ fn extract_dossier_spec_id(path: &Path) -> Result<String, WorkflowError> {
     Ok(spec_id.to_string())
 }
 
-/// Deterministic zero-config discovery of `.nssa` kernel and optional frozen dossier in `project_dir`.
+/// Deterministic zero-config discovery of `.nssa`/`.nfd1` kernel and optional frozen dossier.
 fn discover_project_inputs(
     project_dir: &Path,
 ) -> Result<(PathBuf, Option<PathBuf>), WorkflowError> {
-    if !project_dir.is_dir() {
+    let resolved_dir = resolve_no_symlink_path(project_dir)?;
+    let dir_meta = fs::symlink_metadata(&resolved_dir).map_err(|e| {
+        WorkflowError::fail(
+            E_NCLI_IO,
+            format!(
+                "failed to stat project dir `{}`: {e}",
+                project_dir.display()
+            ),
+        )
+    })?;
+    if !dir_meta.is_dir() {
         return Err(WorkflowError::fail(
             E_NCLI_IO,
             format!(
@@ -1985,7 +1997,7 @@ fn discover_project_inputs(
     let mut nssa_files: Vec<PathBuf> = Vec::new();
     let mut nfd1_files: Vec<PathBuf> = Vec::new();
     let mut dossier_files: Vec<PathBuf> = Vec::new();
-    for entry in fs::read_dir(project_dir).map_err(|e| {
+    for entry in fs::read_dir(&resolved_dir).map_err(|e| {
         WorkflowError::fail(
             E_NCLI_IO,
             format!(
@@ -1995,10 +2007,13 @@ fn discover_project_inputs(
         )
     })? {
         let entry = entry.map_err(|e| WorkflowError::fail(E_NCLI_IO, e.to_string()))?;
-        let p = entry.path();
-        if !p.is_file() {
+        let file_type = entry
+            .file_type()
+            .map_err(|e| WorkflowError::fail(E_NCLI_IO, e.to_string()))?;
+        if file_type.is_symlink() || !file_type.is_file() {
             continue;
         }
+        let p = entry.path();
         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
         if name.ends_with(".nssa") {
             nssa_files.push(p);
@@ -2016,13 +2031,8 @@ fn discover_project_inputs(
     nfd1_files.sort();
     dossier_files.sort();
 
-    let candidates = if !nssa_files.is_empty() {
-        nssa_files
-    } else {
-        nfd1_files
-    };
-
-    if candidates.is_empty() {
+    let total_kernels = nssa_files.len().saturating_add(nfd1_files.len());
+    if total_kernels == 0 {
         return Err(WorkflowError::fail(
             E_NCLI_USAGE,
             format!(
@@ -2031,17 +2041,32 @@ fn discover_project_inputs(
             ),
         ));
     }
-    if candidates.len() > 1 {
+    if total_kernels > 1 {
         return Err(WorkflowError::fail(
             E_NCLI_USAGE,
             format!(
-                "multiple `.nssa`/`.nfd1` kernels found in `{}`; specify one explicitly",
-                project_dir.display()
+                "ambiguous project inputs in `{}` ({} `.nssa`, {} `.nfd1`); specify one explicitly",
+                project_dir.display(),
+                nssa_files.len(),
+                nfd1_files.len()
             ),
         ));
     }
+    let candidate = nssa_files
+        .into_iter()
+        .chain(nfd1_files)
+        .next()
+        .ok_or_else(|| {
+            WorkflowError::fail(
+                E_NCLI_USAGE,
+                format!(
+                    "no `.nssa` or `.nfd1` kernel found in `{}`",
+                    project_dir.display()
+                ),
+            )
+        })?;
     let dossier = dossier_files.into_iter().next();
-    Ok((candidates[0].clone(), dossier))
+    Ok((candidate, dossier))
 }
 
 /// Evaluates the fail-closed `spec_verified` admission gate (`r[NCLI-DEFAULT-01]`).
@@ -2172,7 +2197,7 @@ fn verify_nld1_payload(
     let base_closure_blake3 = encode_hex(&decoded.base_closure_blake3());
 
     if let Some(base_path) = base_ndjson_path {
-        let base_bytes = read_regular_file_nofollow(base_path, MAX_NDJSON_FILE_BYTES)?;
+        let base_bytes = read_bounded_workflow_file(base_path, MAX_NDJSON_FILE_BYTES)?;
         let resolved_root =
             target_decl.or_else(|| decoded.decls().last().map(|d| decoded.display_name(d.name)));
         let Some(root_name) = resolved_root else {
@@ -2231,7 +2256,7 @@ fn replay_npkg_v3_embedded_proofs(
 ) -> Result<Nld1ReplaySummary, WorkflowError> {
     let v3 = verify_npkg_v3_structural_bytes(npkg_bytes)
         .map_err(|e| WorkflowError::fail(e.code, e.message))?;
-    let base_raw = read_regular_file_nofollow(base_ndjson_path, MAX_NDJSON_FILE_BYTES)?;
+    let base_raw = read_bounded_workflow_file(base_ndjson_path, MAX_NDJSON_FILE_BYTES)?;
     let ckpt = noble_verify_core::lean_kernel_nostd::checkpoint_base_env(
         &base_raw,
         BaseCheckpointRoots::AllDeclsInDag,
@@ -2328,19 +2353,36 @@ struct LoadedBuildInput {
     parsed: ParsedNssaViewModel,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BuildInputMode {
+    Auto,
+    ForceNssa,
+    ForceNfd1,
+}
+
 fn load_workflow_build_input(
     resolved_input: &Path,
-    force_nfd1: bool,
+    input_mode: BuildInputMode,
 ) -> Result<LoadedBuildInput, WorkflowError> {
-    let max_read = MAX_NSSA_FILE_BYTES.max(MAX_FLAT_DAG_BYTES as u64);
-    let raw_bytes = read_regular_file_nofollow(resolved_input, max_read)?;
-    let has_nfd1_ext = resolved_input
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("nfd1"));
-    let has_nfd1_magic = raw_bytes.starts_with(FLAT_DAG_WIRE_MAGIC);
+    let max_read = match input_mode {
+        BuildInputMode::ForceNssa => MAX_NSSA_FILE_BYTES,
+        BuildInputMode::ForceNfd1 => MAX_FLAT_DAG_BYTES as u64,
+        BuildInputMode::Auto => MAX_NSSA_FILE_BYTES.max(MAX_FLAT_DAG_BYTES as u64),
+    };
+    let raw_bytes = read_bounded_workflow_file(resolved_input, max_read)?;
+    let decode_as_nfd1 = match input_mode {
+        BuildInputMode::ForceNfd1 => true,
+        BuildInputMode::ForceNssa => false,
+        BuildInputMode::Auto => {
+            let has_nfd1_ext = resolved_input
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("nfd1"));
+            has_nfd1_ext || raw_bytes.starts_with(FLAT_DAG_WIRE_MAGIC)
+        }
+    };
 
-    if force_nfd1 || has_nfd1_ext || has_nfd1_magic {
+    if decode_as_nfd1 {
         let arena = FlatDagArena::decode_nfd1(&raw_bytes).map_err(|e| {
             WorkflowError::fail(
                 E_NCLI_INVALID_ARTIFACT,
@@ -2426,8 +2468,7 @@ pub fn cmd_workflow_build(
     _explicit_bin_dir: Option<&Path>,
 ) -> Result<(), WorkflowError> {
     let started = Instant::now();
-    let mut nssa_path: Option<PathBuf> = None;
-    let mut force_nfd1 = false;
+    let mut explicit_input: Option<(PathBuf, BuildInputMode)> = None;
     let mut project_dir: Option<PathBuf> = None;
     let mut dossier_path: Option<PathBuf> = None;
     let mut cache_dir: Option<PathBuf> = None;
@@ -2453,21 +2494,26 @@ pub fn cmd_workflow_build(
                 i += 1;
             }
             "--nssa" => {
-                if nssa_path.is_some() {
+                if explicit_input.is_some() {
                     return Err(WorkflowError::usage(
-                        "duplicate input path for `noble build`",
+                        "duplicate or mutually exclusive input path for `noble build`",
                     ));
                 }
-                nssa_path = Some(PathBuf::from(next_arg(args, &mut i, "--nssa")?));
+                explicit_input = Some((
+                    PathBuf::from(next_arg(args, &mut i, "--nssa")?),
+                    BuildInputMode::ForceNssa,
+                ));
             }
             "--nfd1" => {
-                if nssa_path.is_some() {
+                if explicit_input.is_some() {
                     return Err(WorkflowError::usage(
-                        "duplicate input path for `noble build`",
+                        "duplicate or mutually exclusive input path for `noble build`",
                     ));
                 }
-                nssa_path = Some(PathBuf::from(next_arg(args, &mut i, "--nfd1")?));
-                force_nfd1 = true;
+                explicit_input = Some((
+                    PathBuf::from(next_arg(args, &mut i, "--nfd1")?),
+                    BuildInputMode::ForceNfd1,
+                ));
             }
             "--project" => {
                 project_dir = Some(PathBuf::from(next_arg(args, &mut i, "--project")?));
@@ -2500,14 +2546,27 @@ pub fn cmd_workflow_build(
                 verifier_closure = Some(next_arg(args, &mut i, "--verifier-closure")?);
             }
             other => {
-                if let Some(v) = other.strip_prefix("--nfd1=") {
-                    if nssa_path.is_some() {
+                if let Some(v) = other.strip_prefix("--nssa=") {
+                    if explicit_input.is_some() {
                         return Err(WorkflowError::usage(
-                            "duplicate input path for `noble build`",
+                            "duplicate or mutually exclusive input path for `noble build`",
                         ));
                     }
-                    nssa_path = Some(PathBuf::from(v));
-                    force_nfd1 = true;
+                    if v.is_empty() {
+                        return Err(WorkflowError::usage("--nssa= requires a path"));
+                    }
+                    explicit_input = Some((PathBuf::from(v), BuildInputMode::ForceNssa));
+                    i += 1;
+                } else if let Some(v) = other.strip_prefix("--nfd1=") {
+                    if explicit_input.is_some() {
+                        return Err(WorkflowError::usage(
+                            "duplicate or mutually exclusive input path for `noble build`",
+                        ));
+                    }
+                    if v.is_empty() {
+                        return Err(WorkflowError::usage("--nfd1= requires a path"));
+                    }
+                    explicit_input = Some((PathBuf::from(v), BuildInputMode::ForceNfd1));
                     i += 1;
                 } else if let Some(v) = other.strip_prefix("--cache-dir=") {
                     cache_dir = Some(PathBuf::from(v));
@@ -2540,33 +2599,42 @@ pub fn cmd_workflow_build(
                         "unknown argument `{other}` for `noble build`"
                     )));
                 } else {
-                    if nssa_path.is_some() {
+                    if explicit_input.is_some() {
                         return Err(WorkflowError::usage(
                             "unexpected extra positional argument for `noble build`",
                         ));
                     }
-                    nssa_path = Some(PathBuf::from(other));
+                    explicit_input = Some((PathBuf::from(other), BuildInputMode::Auto));
                     i += 1;
                 }
             }
         }
     }
 
-    let (resolved_nssa, discovered_dossier) = match (nssa_path, project_dir.as_deref()) {
-        (Some(p), _) => (p, dossier_path),
-        (None, Some(dir)) => {
-            let (found_nssa, found_dossier) = discover_project_inputs(dir)?;
-            (found_nssa, dossier_path.or(found_dossier))
-        }
-        (None, None) => {
-            let cwd = std::env::current_dir()
-                .map_err(|e| WorkflowError::fail(E_NCLI_IO, e.to_string()))?;
-            let (found_nssa, found_dossier) = discover_project_inputs(&cwd)?;
-            (found_nssa, dossier_path.or(found_dossier))
-        }
-    };
+    let (resolved_input, input_mode, discovered_dossier) =
+        match (explicit_input, project_dir.as_deref()) {
+            (Some((p, mode)), _) => (p, mode, dossier_path),
+            (None, Some(dir)) => {
+                let (found_input, found_dossier) = discover_project_inputs(dir)?;
+                (
+                    found_input,
+                    BuildInputMode::Auto,
+                    dossier_path.or(found_dossier),
+                )
+            }
+            (None, None) => {
+                let cwd = std::env::current_dir()
+                    .map_err(|e| WorkflowError::fail(E_NCLI_IO, e.to_string()))?;
+                let (found_input, found_dossier) = discover_project_inputs(&cwd)?;
+                (
+                    found_input,
+                    BuildInputMode::Auto,
+                    dossier_path.or(found_dossier),
+                )
+            }
+        };
 
-    let loaded_input = load_workflow_build_input(&resolved_nssa, force_nfd1)?;
+    let loaded_input = load_workflow_build_input(&resolved_input, input_mode)?;
     let LoadedBuildInput {
         input_kind,
         dag_root_digest,
@@ -2581,7 +2649,7 @@ pub fn cmd_workflow_build(
 
     let npkg_bytes = match npkg_path.as_deref() {
         Some(p) => {
-            let bytes = read_regular_file_nofollow(p, NPKG_MAX_FILE_BYTES)?;
+            let bytes = read_bounded_workflow_file(p, NPKG_MAX_FILE_BYTES)?;
             if is_unpkg_magic(&bytes) {
                 return Err(WorkflowError::fail(
                     E_UNPKG_NOT_NPKG,
@@ -2612,7 +2680,7 @@ pub fn cmd_workflow_build(
     };
     let nld1_bytes = match nld1_path.as_deref() {
         Some(p) => {
-            let bytes = read_regular_file_nofollow(p, MAX_DELTA_WIRE_BYTES as u64)?;
+            let bytes = read_bounded_workflow_file(p, MAX_DELTA_WIRE_BYTES as u64)?;
             let _decoded = decode_binary_delta_export(&bytes).map_err(|e| {
                 WorkflowError::fail(
                     E_NCLI_INVALID_ARTIFACT,
@@ -2675,7 +2743,7 @@ pub fn cmd_workflow_build(
     .into_bytes();
 
     let resolved_cache_dir = cache_dir.unwrap_or_else(|| {
-        resolved_nssa
+        resolved_input
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join(".noble-cache")
@@ -2751,7 +2819,7 @@ pub fn cmd_workflow_build(
                 "admitted": false,
                 "input_kind": input_kind.as_str(),
                 "dag_root_digest": dag_root_digest,
-                "nssa_path": resolved_nssa.display().to_string(),
+                "nssa_path": resolved_input.display().to_string(),
                 "dossier_path": discovered_dossier.as_ref().map(|p| p.display().to_string()),
                 "fn_name": parsed.fn_name,
                 "ssa_blake3": parsed.ssa_blake3,
@@ -2777,7 +2845,7 @@ pub fn cmd_workflow_build(
         WorkflowOutputFormat::Text => {
             println!(
                 "NOBLE BUILD OK: {} ({})",
-                resolved_nssa.display(),
+                resolved_input.display(),
                 parsed.fn_name
             );
             println!("  trust_role          : untrusted_cli_coordinator (receipt_minted=false)");
@@ -3064,7 +3132,7 @@ pub fn cmd_workflow_verify(
     };
 
     let effective_nld1 = match nld1_path.as_deref() {
-        Some(p) => Some(read_regular_file_nofollow(p, MAX_DELTA_WIRE_BYTES as u64)?),
+        Some(p) => Some(read_bounded_workflow_file(p, MAX_DELTA_WIRE_BYTES as u64)?),
         None => cached_nld1,
     };
     let explicit_nld1_summary = match effective_nld1.as_deref() {
@@ -3232,7 +3300,7 @@ pub fn cmd_workflow_pack(
             "usage: noble pack --in <ARTIFACT.npkg|.unpkg|.nsto> [--out <PATH.npkg|.unpkg>] [--nld1-dir <DIR>] [--base-ndjson <FILE>] [--strict-v3] [--json]",
         )
     })?;
-    let mut bytes = read_regular_file_nofollow(&src_path, NPKG_MAX_FILE_BYTES)?;
+    let mut bytes = read_bounded_workflow_file(&src_path, NPKG_MAX_FILE_BYTES)?;
     let output_is_unpkg = out_path.as_deref().is_some_and(has_unpkg_extension);
 
     let (container_kind, entry_count, proof_present, evidence_depth) = if output_is_unpkg {
@@ -3383,7 +3451,7 @@ pub fn cmd_workflow_pack(
                     ),
                 ));
             };
-            let nld1_bytes = read_regular_file_nofollow(&delta_path, MAX_DELTA_WIRE_BYTES as u64)?;
+            let nld1_bytes = read_bounded_workflow_file(&delta_path, MAX_DELTA_WIRE_BYTES as u64)?;
             let decoded = decode_binary_delta_export(&nld1_bytes).map_err(|e| {
                 WorkflowError::fail(
                     noble_verify_core::npkg_v3_core::E_NPKG_V3_PROOF_TAMPERED,
@@ -3599,7 +3667,7 @@ pub fn cmd_workflow_pack_unpkg(
         )));
     }
 
-    let raw_bytes = read_regular_file_nofollow(&src_path, NPKG_MAX_FILE_BYTES)?;
+    let raw_bytes = read_bounded_workflow_file(&src_path, NPKG_MAX_FILE_BYTES)?;
     let (unpkg_bytes, view) = rewrap_as_unpkg_bytes(&raw_bytes)?;
     let artifact_blake3 = encode_hex(blake3::hash(&unpkg_bytes).as_bytes());
 
@@ -3732,7 +3800,7 @@ pub fn cmd_workflow_run(
     let exec_text_blake3 = encode_hex(blake3::hash(exec_code_slice).as_bytes());
 
     let effective_nld1 = match nld1_path.as_deref() {
-        Some(p) => Some(read_regular_file_nofollow(p, MAX_DELTA_WIRE_BYTES as u64)?),
+        Some(p) => Some(read_bounded_workflow_file(p, MAX_DELTA_WIRE_BYTES as u64)?),
         None => cached_nld1,
     };
     let explicit_nld1_summary = match effective_nld1.as_deref() {
@@ -3889,7 +3957,7 @@ pub fn cmd_workflow_inspect(args: &[String]) -> Result<(), WorkflowError> {
             "entries": verified_rows,
         })
     } else if path.extension().and_then(|s| s.to_str()) == Some("nssa") {
-        let bytes = read_regular_file_nofollow(&path, MAX_NSSA_FILE_BYTES)?;
+        let bytes = read_bounded_workflow_file(&path, MAX_NSSA_FILE_BYTES)?;
         let src = String::from_utf8(bytes)
             .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_NSSA, e.to_string()))?;
         let parsed = parse_nssa_for_view(&src)
@@ -3922,7 +3990,7 @@ pub fn cmd_workflow_inspect(args: &[String]) -> Result<(), WorkflowError> {
         })
     } else if path.extension().and_then(|s| s.to_str()) == Some("json") {
         let spec_id = extract_dossier_spec_id(&path)?;
-        let bytes = read_regular_file_nofollow(&path, MAX_JSON_FILE_BYTES)?;
+        let bytes = read_bounded_workflow_file(&path, MAX_JSON_FILE_BYTES)?;
         let file_blake3 = encode_hex(blake3::hash(&bytes).as_bytes());
         json!({
             "ok": true,
@@ -3935,7 +4003,7 @@ pub fn cmd_workflow_inspect(args: &[String]) -> Result<(), WorkflowError> {
             "dossier_blake3": file_blake3,
         })
     } else {
-        let bytes = read_regular_file_nofollow(&path, NPKG_MAX_FILE_BYTES)?;
+        let bytes = read_bounded_workflow_file(&path, NPKG_MAX_FILE_BYTES)?;
         let artifact_blake3 = encode_hex(blake3::hash(&bytes).as_bytes());
         if bytes.starts_with(b"NSTO") {
             let _ = enforce_single_executable_container_magic(&bytes).map_err(|e| {
@@ -4100,7 +4168,7 @@ fn load_target_artifact(
         })?;
         let bytes = match npkg_path {
             Some(p) => {
-                let b = read_regular_file_nofollow(p, NPKG_MAX_FILE_BYTES)?;
+                let b = read_bounded_workflow_file(p, NPKG_MAX_FILE_BYTES)?;
                 let hex = encode_hex(blake3::hash(&b).as_bytes());
                 if hex != hit.record.identity.artifact_blake3 {
                     return Err(WorkflowError::fail(
@@ -4129,7 +4197,7 @@ fn load_target_artifact(
             "expected `<ARTIFACT.npkg>` (or `--cache-dir <DIR> --cache-key <HEX>`)",
         )
     })?;
-    let bytes = read_regular_file_nofollow(path, NPKG_MAX_FILE_BYTES)?;
+    let bytes = read_bounded_workflow_file(path, NPKG_MAX_FILE_BYTES)?;
     Ok((bytes, None, None))
 }
 
@@ -4239,60 +4307,33 @@ fn optional_json_hex64(
     }
 }
 
-/// Bounded, symlink-rejecting (`O_NOFOLLOW`) regular-file reader.
-fn read_regular_file_nofollow(path: &Path, max_bytes: u64) -> Result<Vec<u8>, WorkflowError> {
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x20000); // O_NOFOLLOW on Linux
-    }
-    let file = opts.open(path).map_err(|e| {
-        WorkflowError::fail(
+fn resolve_no_symlink_path(path: &Path) -> Result<PathBuf, WorkflowError> {
+    let resolved =
+        resolve_out_dir_path(path).map_err(|e| WorkflowError::fail(E_NCLI_IO, e.to_string()))?;
+    reject_symlink_in_path(&resolved, false)
+        .map_err(|e| WorkflowError::fail(E_NCLI_IO, e.to_string()))?;
+    Ok(resolved)
+}
+
+fn map_fs_read_err(path: &Path, cap: usize, err: ReadRegularFileError) -> WorkflowError {
+    match err {
+        ReadRegularFileError::SymlinkAttack(msg) => WorkflowError::fail(E_NCLI_IO, msg),
+        ReadRegularFileError::Other => WorkflowError::fail(
             E_NCLI_IO,
             format!(
-                "failed to open `{}` (symlinks forbidden): {e}",
+                "failed to read regular file `{}` within {cap} bytes",
                 path.display()
             ),
-        )
-    })?;
-    let meta = file.metadata().map_err(|e| {
-        WorkflowError::fail(
-            E_NCLI_IO,
-            format!("failed to stat `{}`: {e}", path.display()),
-        )
-    })?;
-    if !meta.is_file() {
-        return Err(WorkflowError::fail(
-            E_NCLI_IO,
-            format!("`{}` is not a regular file", path.display()),
-        ));
+        ),
     }
-    if meta.len() > max_bytes {
-        return Err(WorkflowError::fail(
-            E_NCLI_IO,
-            format!(
-                "`{}` exceeds {} byte cap ({} bytes)",
-                path.display(),
-                max_bytes,
-                meta.len()
-            ),
-        ));
-    }
-    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    let mut limited = file.take(max_bytes.saturating_add(1));
-    limited.read_to_end(&mut buf).map_err(|e| {
-        WorkflowError::fail(
-            E_NCLI_IO,
-            format!("failed to read `{}`: {e}", path.display()),
-        )
+}
+
+/// Bounded regular-file reader delegating to `noble_store_core::fs_slot`
+/// (rejects ancestor & leaf symlinks, FIFOs via `O_NONBLOCK`, non-regular files, and oversize reads).
+fn read_bounded_workflow_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, WorkflowError> {
+    let cap = usize::try_from(max_bytes).map_err(|_| {
+        WorkflowError::fail(E_NCLI_IO, format!("byte cap {max_bytes} exceeds usize"))
     })?;
-    if buf.len() as u64 > max_bytes {
-        return Err(WorkflowError::fail(
-            E_NCLI_IO,
-            format!("`{}` grew past {} byte cap", path.display(), max_bytes),
-        ));
-    }
-    Ok(buf)
+    let resolved = resolve_no_symlink_path(path)?;
+    read_regular_file_nofollow(&resolved, cap).map_err(|err| map_fs_read_err(path, cap, err))
 }

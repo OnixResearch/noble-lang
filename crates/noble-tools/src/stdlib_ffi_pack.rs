@@ -1712,6 +1712,9 @@ pub fn reject_duplicate_json_keys(
                                     .get(self.pos..end)
                                     .ok_or_else(|| self.invalid("truncated \\u escape"))?;
                                 self.pos = end;
+                                if !hex_slice.iter().all(u8::is_ascii_hexdigit) {
+                                    return Err(self.invalid("invalid \\u hex escape"));
+                                }
                                 let hex_str = std::str::from_utf8(hex_slice)
                                     .map_err(|_| self.invalid("non-ASCII \\u escape"))?;
                                 let code = u32::from_str_radix(hex_str, 16)
