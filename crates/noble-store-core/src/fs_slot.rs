@@ -183,12 +183,16 @@ pub struct AtomicFsSlotTable {
     last_io_error: Option<String>,
 }
 
+fn parent_dir_err(path: &Path) -> CoreError {
+    CoreError::Transport(format!(
+        "out_dir `{}` contains forbidden parent traversal `..` component (rejected fail-closed)",
+        path.display()
+    ))
+}
+
 pub fn reject_parent_dir_components(path: &Path) -> Result<(), CoreError> {
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(CoreError::Transport(format!(
-            "out_dir `{}` contains forbidden parent traversal `..` component (rejected fail-closed)",
-            path.display()
-        )));
+        return Err(parent_dir_err(path));
     }
     Ok(())
 }
@@ -204,12 +208,7 @@ pub fn resolve_out_dir_path(out_dir: &Path) -> Result<PathBuf, CoreError> {
     for component in out_dir.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir => {
-                return Err(CoreError::Transport(format!(
-                    "out_dir `{}` contains forbidden parent traversal `..` component (rejected fail-closed)",
-                    out_dir.display()
-                )));
-            }
+            Component::ParentDir => return Err(parent_dir_err(out_dir)),
             other => resolved.push(other),
         }
     }
@@ -221,13 +220,13 @@ pub(crate) fn reject_if_symlink(
     path: &Path,
     context: &str,
 ) -> Result<(), CoreError> {
-    if meta.file_type().is_symlink() {
-        return Err(CoreError::Transport(format!(
-            "symlink `{}` {context} (rejected fail-closed)",
-            path.display()
-        )));
+    if !meta.file_type().is_symlink() {
+        return Ok(());
     }
-    Ok(())
+    Err(CoreError::Transport(format!(
+        "symlink `{}` {context} (rejected fail-closed)",
+        path.display()
+    )))
 }
 
 pub fn reject_symlink_in_path(path: &Path, allow_missing_tail: bool) -> Result<(), CoreError> {
@@ -235,16 +234,21 @@ pub fn reject_symlink_in_path(path: &Path, allow_missing_tail: bool) -> Result<(
     let mut prefix = PathBuf::new();
     for component in path.components() {
         prefix.push(component);
-        match fs::symlink_metadata(&prefix) {
-            Ok(meta) => reject_if_symlink(&meta, &prefix, "found in out_dir path")?,
-            Err(e) if allow_missing_tail && e.kind() == std::io::ErrorKind::NotFound => break,
-            Err(e) => {
-                return Err(CoreError::Transport(format!(
-                    "stat out_dir component `{}`: {e}",
-                    prefix.display()
-                )));
-            }
+        let stat_opt = match fs::symlink_metadata(&prefix) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(e) if allow_missing_tail && e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
+        .map_err(|e| {
+            CoreError::Transport(format!(
+                "stat out_dir component `{}`: {e}",
+                prefix.display()
+            ))
+        })?;
+        let Some(meta) = stat_opt else {
+            break;
+        };
+        reject_if_symlink(&meta, &prefix, "found in out_dir path")?;
     }
     Ok(())
 }
@@ -261,6 +265,13 @@ pub fn verify_existing_dir_no_symlinks(dir: &Path) -> Result<(), CoreError> {
         )));
     }
     Ok(())
+}
+
+fn cleanup_temp_and_format_err(tmp_path: &Path, action: &str, err: std::io::Error) -> String {
+    match fs::remove_file(tmp_path) {
+        Ok(()) => format!("{action}: {err}"),
+        Err(cleanup_err) => format!("{action}: {err} (cleanup also failed: {cleanup_err})"),
+    }
 }
 
 pub fn write_new_nofollow_temp_mode(
@@ -286,16 +297,11 @@ pub fn write_new_nofollow_temp_mode(
         .map_err(|e| format!("create temp file `{}`: {e}", tmp_path.display()))?;
     if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
-        match fs::remove_file(tmp_path) {
-            Ok(()) => {}
-            Err(cleanup_err) => {
-                return Err(format!(
-                    "write temp file `{}`: {e} (cleanup also failed: {cleanup_err})",
-                    tmp_path.display()
-                ));
-            }
-        }
-        return Err(format!("write temp file `{}`: {e}", tmp_path.display()));
+        return Err(cleanup_temp_and_format_err(
+            tmp_path,
+            &format!("write temp file `{}`", tmp_path.display()),
+            e,
+        ));
     }
     Ok(())
 }
@@ -308,20 +314,14 @@ pub fn atomic_write_via_nofollow_temp_mode(
 ) -> Result<(), String> {
     write_new_nofollow_temp_mode(tmp_path, bytes, mode_override)?;
     if let Err(e) = fs::rename(tmp_path, dest_path) {
-        match fs::remove_file(tmp_path) {
-            Ok(()) => {}
-            Err(cleanup_err) => {
-                return Err(format!(
-                    "atomic rename `{}` -> `{}`: {e} (cleanup also failed: {cleanup_err})",
-                    tmp_path.display(),
-                    dest_path.display()
-                ));
-            }
-        }
-        return Err(format!(
-            "atomic rename `{}` -> `{}`: {e}",
-            tmp_path.display(),
-            dest_path.display()
+        return Err(cleanup_temp_and_format_err(
+            tmp_path,
+            &format!(
+                "atomic rename `{}` -> `{}`",
+                tmp_path.display(),
+                dest_path.display()
+            ),
+            e,
         ));
     }
     if let Some(parent_dir) = dest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -457,6 +457,28 @@ struct ParsedTransitiveDep {
     contract_compatible: bool,
 }
 
+impl ParsedTransitiveDep {
+    fn hash_into(&self, lh: &mut blake3::Hasher) {
+        let Self {
+            contract_id: dep_cid,
+            abi_id: dep_abi,
+            isa_required: dep_isa,
+            execution_model_blake3: dep_model_b3,
+            exec_fn: dep_exec,
+            peak_stack_bytes: dep_stack,
+            contract_compatible: dep_ok,
+        } = self;
+        lh.update(dep_cid.as_digest().as_bytes());
+        lh.update(dep_abi.as_digest().as_bytes());
+        lh.update(dep_isa.as_str().as_bytes());
+        lh.update(dep_model_b3.as_bytes());
+        lh.update(&(dep_exec.len() as u64).to_le_bytes());
+        lh.update(dep_exec.as_bytes());
+        lh.update(&dep_stack.to_le_bytes());
+        lh.update(&[u8::from(*dep_ok)]);
+    }
+}
+
 struct LayoutBindingDigestInput<'a> {
     abi_id: &'a AbiId,
     contract_id: &'a ContractId,
@@ -507,23 +529,7 @@ fn recompute_no_frag_layout_binding_blake3(input: &LayoutBindingDigestInput<'_>)
     lh.update(&peak_stack_bytes.to_le_bytes());
     lh.update(&(transitive_deps.len() as u64).to_le_bytes());
     for dep in *transitive_deps {
-        let ParsedTransitiveDep {
-            contract_id: dep_cid,
-            abi_id: dep_abi,
-            isa_required: dep_isa,
-            execution_model_blake3: dep_model_b3,
-            exec_fn: dep_exec,
-            peak_stack_bytes: dep_stack,
-            contract_compatible: dep_ok,
-        } = dep;
-        lh.update(dep_cid.as_digest().as_bytes());
-        lh.update(dep_abi.as_digest().as_bytes());
-        lh.update(dep_isa.as_str().as_bytes());
-        lh.update(dep_model_b3.as_bytes());
-        lh.update(&(dep_exec.len() as u64).to_le_bytes());
-        lh.update(dep_exec.as_bytes());
-        lh.update(&dep_stack.to_le_bytes());
-        lh.update(&[u8::from(*dep_ok)]);
+        dep.hash_into(&mut lh);
     }
     lh.update(&[0u8]);
     Blake3Hex32::from_bytes(*lh.finalize().as_bytes())
@@ -1035,6 +1041,22 @@ pub(crate) fn persist_verified_slot_to_dir(
     persist_verified_slot_to_dir_with_seq(out_dir, slot, installed_receipt, is_active_artifact, seq)
 }
 
+fn check_dest_not_symlink(path: &Path, label: &str, stat_label: &str) -> Result<bool, String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("stat {stat_label} `{}`: {e}", path.display())),
+    };
+    (!meta.file_type().is_symlink())
+        .then_some(true)
+        .ok_or_else(|| {
+            format!(
+                "{label} `{}` is a symlink (rejected fail-closed)",
+                path.display()
+            )
+        })
+}
+
 fn persist_verified_slot_to_dir_with_seq(
     out_dir: &Path,
     slot: &VerifiedImplSlot,
@@ -1049,24 +1071,11 @@ fn persist_verified_slot_to_dir_with_seq(
     let artifact_filename = format!("{abi_hex}.{art_hex}.artifact.bin");
     let artifact_dest = out_dir.join(&artifact_filename);
 
-    let artifact_existed_before = match fs::symlink_metadata(&artifact_dest) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "content-addressed artifact destination `{}` is a symlink (rejected fail-closed)",
-                    artifact_dest.display()
-                ));
-            }
-            true
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => {
-            return Err(format!(
-                "stat artifact destination `{}`: {e}",
-                artifact_dest.display()
-            ));
-        }
-    };
+    let artifact_existed_before = check_dest_not_symlink(
+        &artifact_dest,
+        "content-addressed artifact destination",
+        "artifact destination",
+    )?;
 
     // Step 1: Persist immutable content-addressed artifact first via create_new + O_NOFOLLOW.
     let artifact_tmp = out_dir.join(format!(".{abi_hex}.{art_hex}.artifact.bin.tmp.{pid}.{seq}"));
@@ -1158,22 +1167,11 @@ fn persist_verified_slot_to_dir_with_seq(
             .map_err(|e| format!("serialize slot receipt: {e}"))?;
 
         let receipt_dest = out_dir.join(format!("{abi_hex}.slot.json"));
-        match fs::symlink_metadata(&receipt_dest) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(format!(
-                    "slot receipt destination `{}` is a symlink (rejected fail-closed)",
-                    receipt_dest.display()
-                ));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(format!(
-                    "stat slot receipt destination `{}`: {e}",
-                    receipt_dest.display()
-                ));
-            }
-        }
+        let _ = check_dest_not_symlink(
+            &receipt_dest,
+            "slot receipt destination",
+            "slot receipt destination",
+        )?;
         let receipt_tmp = out_dir.join(format!(".{abi_hex}.slot.json.tmp.{pid}.{seq}"));
         atomic_write_via_nofollow_temp(&receipt_tmp, &receipt_dest, &receipt_bytes)
     })();

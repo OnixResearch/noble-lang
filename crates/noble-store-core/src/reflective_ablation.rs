@@ -17,6 +17,7 @@ use alloc::{
     vec::Vec,
 };
 
+use crate::core::Blake3Hex32;
 use noble_verify_ext::reflective_promotion_core::{
     verify_dependency_cut_ablation, verify_reflective_promotion_gain, verify_why_provenance_record,
     CoreReflectiveError, VerifiedDepCutAblationWitness, VerifiedPromotionGainWitness,
@@ -199,27 +200,31 @@ fn hash_bool(hasher: &mut blake3::Hasher, value: bool) {
 }
 
 fn is_valid_lower_hex64(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    Blake3Hex32::parse_hex(value).is_ok()
 }
 
 fn is_nonzero_lower_hex64(value: &str) -> bool {
-    is_valid_lower_hex64(value) && value.bytes().any(|b| b != b'0')
+    Blake3Hex32::parse_hex(value).is_ok_and(|d| d.as_bytes().iter().any(|&b| b != 0))
 }
 
 fn constant_time_str_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    if ab.len() != bb.len() {
-        return false;
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    ab.len() == bb.len() && ab.iter().zip(bb).fold(0u8, |acc, (&x, &y)| acc | (x ^ y)) == 0
+}
+
+fn ensure_digest_eq(
+    field: &str,
+    expected: &str,
+    found: &str,
+    code: &'static str,
+) -> Result<(), ReflectiveAblationError> {
+    if !constant_time_str_eq(expected, found) {
+        return Err(ReflectiveAblationError::new(
+            code,
+            format!("{field} mismatch (expected `{expected}`, found `{found}`)"),
+        ));
     }
-    let mut diff = 0u8;
-    for (x, y) in ab.iter().zip(bb.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    Ok(())
 }
 
 /// Return `true` iff two inclusive line spans overlap or nest within the same file.
@@ -419,15 +424,12 @@ pub fn verify_why_provenance_integrity(
         ));
     }
     let expected = compute_why_provenance_blake3(record);
-    if !constant_time_str_eq(&expected, &record.provenance_blake3) {
-        return Err(ReflectiveAblationError::new(
-            E_WHY_PROVENANCE_DIGEST_MISMATCH,
-            format!(
-                "provenance_blake3 mismatch (expected `{expected}`, found `{}`)",
-                record.provenance_blake3
-            ),
-        ));
-    }
+    ensure_digest_eq(
+        "provenance_blake3",
+        &expected,
+        &record.provenance_blake3,
+        E_WHY_PROVENANCE_DIGEST_MISMATCH,
+    )?;
     verify_why_provenance_record(
         is_nonzero_lower_hex64(&record.spec_id),
         is_nonzero_lower_hex64(&record.provenance_blake3),
@@ -545,15 +547,12 @@ pub fn verify_ablation_receipt_integrity(
         ));
     }
     let expected = compute_ablation_receipt_blake3(receipt);
-    if !constant_time_str_eq(&expected, &receipt.receipt_blake3) {
-        return Err(ReflectiveAblationError::new(
-            E_ABLATION_RECEIPT_INVALID,
-            format!(
-                "receipt_blake3 mismatch (expected `{expected}`, found `{}`)",
-                receipt.receipt_blake3
-            ),
-        ));
-    }
+    ensure_digest_eq(
+        "receipt_blake3",
+        &expected,
+        &receipt.receipt_blake3,
+        E_ABLATION_RECEIPT_INVALID,
+    )?;
     if !receipt.invariant_holds {
         return Err(ReflectiveAblationError::new(
             E_ABLATION_RECEIPT_INVALID,
@@ -798,14 +797,11 @@ pub fn verify_promotion_receipt_integrity(
         ));
     }
     let expected = compute_promotion_receipt_blake3(receipt);
-    if !constant_time_str_eq(&expected, &receipt.receipt_blake3) {
-        return Err(ReflectiveAblationError::new(
-            E_PROMOTION_RECEIPT_DIGEST_MISMATCH,
-            format!(
-                "receipt_blake3 mismatch (expected `{expected}`, found `{}`)",
-                receipt.receipt_blake3
-            ),
-        ));
-    }
+    ensure_digest_eq(
+        "receipt_blake3",
+        &expected,
+        &receipt.receipt_blake3,
+        E_PROMOTION_RECEIPT_DIGEST_MISMATCH,
+    )?;
     Ok(witness)
 }

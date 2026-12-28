@@ -85,14 +85,17 @@ pub fn normalize_tier(tier: &str) -> Option<&'static str> {
     }
 }
 
+fn json_value_to_string(v: &Value) -> String {
+    v.as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| v.to_string())
+}
+
 pub fn canonical_page_id(page: &Value) -> Result<u64, String> {
     if let Some(n) = page.as_u64() {
         return Ok(n);
     }
-    let s = match page {
-        Value::String(st) => st.clone(),
-        other => other.to_string(),
-    };
+    let s = json_value_to_string(page);
     let hex = domain_hash_str("noble-rx-page/v1", &s)?;
     u64::from_str_radix(&hex[..13], 16).map_err(|e| e.to_string())
 }
@@ -104,10 +107,7 @@ pub fn canonical_state_token(tok: &Value) -> Result<Option<u64>, String> {
     if let Some(n) = tok.as_u64() {
         return Ok(Some(n));
     }
-    let s = match tok {
-        Value::String(st) => st.clone(),
-        other => other.to_string(),
-    };
+    let s = json_value_to_string(tok);
     let hex = domain_hash_str("noble-state-origin/v1", &s)?;
     let n = u64::from_str_radix(&hex[..13], 16).map_err(|e| e.to_string())?;
     Ok(Some(n))
@@ -182,6 +182,26 @@ fn is_strictly_sorted_unique_u64(arr: &[Value]) -> bool {
     true
 }
 
+fn copy_non_null_keys(src: &Value, keys: &[&str], out: &mut Map<String, Value>) {
+    for &key in keys {
+        if let Some(v) = src.get(key).filter(|x| !x.is_null()) {
+            out.insert(key.to_string(), v.clone());
+        }
+    }
+}
+
+fn insert_opt_json<T: serde::Serialize>(map: &mut Map<String, Value>, key: &str, val: Option<T>) {
+    if let Some(v) = val {
+        map.insert(key.to_string(), json!(v));
+    }
+}
+
+fn set_json_field(val: &mut Value, key: &str, field_val: Value) {
+    if let Value::Object(m) = val {
+        m.insert(key.to_string(), field_val);
+    }
+}
+
 fn canonicalize_oom_for_wire(oom: Option<&Value>) -> Value {
     let Some(v) = oom else {
         return json!(0);
@@ -192,17 +212,17 @@ fn canonicalize_oom_for_wire(oom: Option<&Value>) -> Value {
     if let Some(n) = v.as_u64() {
         return json!(n);
     }
-    if let Some(obj) = v.as_object() {
+    if v.is_object() {
         let mut out = Map::new();
-        for key in [
-            "max_entry_bytes",
-            "min_free_arena_bytes",
-            "min_guaranteed_capacity",
-        ] {
-            if let Some(val) = obj.get(key).filter(|x| !x.is_null()) {
-                out.insert(key.to_string(), val.clone());
-            }
-        }
+        copy_non_null_keys(
+            v,
+            &[
+                "max_entry_bytes",
+                "min_free_arena_bytes",
+                "min_guaranteed_capacity",
+            ],
+            &mut out,
+        );
         if out.is_empty() {
             return json!(0);
         }
@@ -244,16 +264,16 @@ fn canonicalize_site_for_wire(s: &Value) -> Value {
         "call_overhead".to_string(),
         s.get("call_overhead").cloned().unwrap_or_else(|| json!(0)),
     );
-    for opt in [
-        "expected_spec_id",
-        "assumed_abi_id",
-        "step_grade",
-        "expected_repr_id",
-    ] {
-        if let Some(v) = s.get(opt).filter(|v| !v.is_null()) {
-            out.insert(opt.to_string(), v.clone());
-        }
-    }
+    copy_non_null_keys(
+        s,
+        &[
+            "expected_spec_id",
+            "assumed_abi_id",
+            "step_grade",
+            "expected_repr_id",
+        ],
+        &mut out,
+    );
     canon_value(&Value::Object(out))
 }
 
@@ -307,25 +327,27 @@ fn canonicalize_node_for_wire(n: &Value) -> Value {
     );
     out.insert("rank".to_string(), n["rank"].clone());
     out.insert("callee_assumptions".to_string(), Value::Array(sites));
-    for opt in [
-        "spec_id",
-        "artifact_blake3",
-        "receipt_blake3",
-        "step_grade",
-        "repr_id",
-    ] {
-        if let Some(v) = n.get(opt).filter(|v| !v.is_null()) {
-            out.insert(opt.to_string(), v.clone());
-        }
-    }
+    copy_non_null_keys(
+        n,
+        &[
+            "spec_id",
+            "artifact_blake3",
+            "receipt_blake3",
+            "step_grade",
+            "repr_id",
+        ],
+        &mut out,
+    );
     if let Some(rd) = n.get("repr_descriptor").filter(|v| !v.is_null()) {
         out.insert("repr_descriptor".to_string(), canon_value(rd));
     }
-    if let Some(rx_b) = n.get("rx_bytes").and_then(Value::as_u64) {
-        if rx_b != 0 {
-            out.insert("rx_bytes".to_string(), json!(rx_b));
-        }
-    }
+    insert_opt_json(
+        &mut out,
+        "rx_bytes",
+        n.get("rx_bytes")
+            .and_then(Value::as_u64)
+            .filter(|&b| b != 0),
+    );
     canon_value(&Value::Object(out))
 }
 
@@ -334,11 +356,7 @@ fn canonicalize_edge_for_wire(e: &Value) -> Value {
     out.insert("caller_idx".to_string(), e["caller_idx"].clone());
     out.insert("site_id".to_string(), e["site_id"].clone());
     out.insert("callee_idx".to_string(), e["callee_idx"].clone());
-    for opt in ["state_token", "subsumption_blake3"] {
-        if let Some(v) = e.get(opt).filter(|v| !v.is_null()) {
-            out.insert(opt.to_string(), v.clone());
-        }
-    }
+    copy_non_null_keys(e, &["state_token", "subsumption_blake3"], &mut out);
     canon_value(&Value::Object(out))
 }
 
@@ -379,11 +397,11 @@ pub fn extract_immutable_manifest_core(manifest: &Value) -> Result<Value, String
         "max_instances".to_string(),
         manifest["max_instances"].clone(),
     );
-    for opt in ["rx_page_size", "rx_byte_budget", "root_max_stack_bytes"] {
-        if let Some(v) = manifest.get(opt).filter(|v| !v.is_null()) {
-            out.insert(opt.to_string(), v.clone());
-        }
-    }
+    copy_non_null_keys(
+        manifest,
+        &["rx_page_size", "rx_byte_budget", "root_max_stack_bytes"],
+        &mut out,
+    );
     if let Some(aliases) = manifest
         .get("state_token_aliases")
         .and_then(Value::as_array)
@@ -404,14 +422,8 @@ pub fn compute_linkset_blake3(manifest: &Value) -> Result<(String, String), Stri
     Ok((hash, canonical_json))
 }
 
-pub fn to_admit_policy_json(
-    live_policy: &Value,
-    target_profile: Option<&Value>,
-) -> Result<Value, String> {
-    let raw_tiers = live_policy
-        .get("allowed_tiers")
-        .or_else(|| live_policy.get("allowedTiers"));
-    let tier_list: Vec<String> = match raw_tiers.and_then(Value::as_array) {
+fn parse_allowed_tiers_set(raw_tiers: Option<&Value>) -> Result<BTreeSet<String>, String> {
+    match raw_tiers.and_then(Value::as_array) {
         Some(arr) => {
             let mut set = BTreeSet::new();
             for item in arr {
@@ -420,10 +432,20 @@ pub fn to_admit_policy_json(
                     .ok_or_else(|| format!("Unknown verification tier in policy: {s}"))?;
                 set.insert(ct.to_string());
             }
-            set.into_iter().collect()
+            Ok(set)
         }
-        None => vec!["T1_NATIVE_BYTES".to_string()],
-    };
+        None => Ok(BTreeSet::from(["T1_NATIVE_BYTES".to_string()])),
+    }
+}
+
+pub fn to_admit_policy_json(
+    live_policy: &Value,
+    target_profile: Option<&Value>,
+) -> Result<Value, String> {
+    let raw_tiers = live_policy
+        .get("allowed_tiers")
+        .or_else(|| live_policy.get("allowedTiers"));
+    let tier_list: Vec<String> = parse_allowed_tiers_set(raw_tiers)?.into_iter().collect();
     let banned_checkers = sorted_unique_strings(
         live_policy
             .get("banned_checkers")
@@ -453,6 +475,27 @@ pub fn compute_policy_blake3(
 ) -> Result<String, String> {
     let admit_pol = to_admit_policy_json(live_policy, target_profile)?;
     domain_hash_json(DOMAIN_POLICY, &admit_pol)
+}
+
+fn check_oom_bound(
+    co: &Map<String, Value>,
+    ao: &Map<String, Value>,
+    field: &str,
+    require_ge: bool,
+) -> Result<(), String> {
+    if let Some(a_val) = ao.get(field).and_then(Value::as_u64) {
+        let c_val = co.get(field).and_then(Value::as_u64);
+        let violated = if require_ge {
+            c_val.is_none_or(|v| v < a_val)
+        } else {
+            c_val.is_none_or(|v| v > a_val)
+        };
+        if violated {
+            let op = if require_ge { "<" } else { ">" };
+            return Err(format!("callee {field} ({c_val:?}) {op} assumed ({a_val})"));
+        }
+    }
+    Ok(())
 }
 
 fn check_oom_subsumption(
@@ -491,30 +534,9 @@ fn check_oom_subsumption(
             Err("callee drops assumed structured OOM success region".to_string())
         }
         (Value::Object(co), Value::Object(ao)) => {
-            if let Some(a_cap) = ao.get("min_guaranteed_capacity").and_then(Value::as_u64) {
-                let c_cap = co.get("min_guaranteed_capacity").and_then(Value::as_u64);
-                if c_cap.is_none_or(|v| v < a_cap) {
-                    return Err(format!(
-                        "callee min_guaranteed_capacity ({c_cap:?}) < assumed ({a_cap})"
-                    ));
-                }
-            }
-            if let Some(a_max) = ao.get("max_entry_bytes").and_then(Value::as_u64) {
-                let c_max = co.get("max_entry_bytes").and_then(Value::as_u64);
-                if c_max.is_none_or(|v| v < a_max) {
-                    return Err(format!(
-                        "callee max_entry_bytes ({c_max:?}) < assumed ({a_max})"
-                    ));
-                }
-            }
-            if let Some(a_free) = ao.get("min_free_arena_bytes").and_then(Value::as_u64) {
-                let c_free = co.get("min_free_arena_bytes").and_then(Value::as_u64);
-                if c_free.is_none_or(|v| v > a_free) {
-                    return Err(format!(
-                        "callee min_free_arena_bytes ({c_free:?}) > assumed ({a_free})"
-                    ));
-                }
-            }
+            check_oom_bound(co, ao, "min_guaranteed_capacity", true)?;
+            check_oom_bound(co, ao, "max_entry_bytes", true)?;
+            check_oom_bound(co, ao, "min_free_arena_bytes", false)?;
             Ok(())
         }
         _ => Ok(()),
@@ -526,6 +548,58 @@ pub struct SubsumptionError {
     pub code: &'static str,
     pub reason: String,
     pub detail: Value,
+}
+
+impl SubsumptionError {
+    fn err<T>(code: &'static str, reason: String, detail: Value) -> Result<T, Self> {
+        Err(Self {
+            code,
+            reason,
+            detail,
+        })
+    }
+}
+
+fn check_callee_id_match(
+    callee: &Value,
+    field: &str,
+    expected: &str,
+    callee_key: &str,
+    assumed_key: &str,
+) -> Result<(), SubsumptionError> {
+    if callee[field].as_str() != Some(expected) {
+        return SubsumptionError::err(
+            "E_LINKSET_CONTRACT_MISMATCH",
+            format!(
+                "{field} mismatch: callee={:?} != assumed={expected}",
+                callee[field]
+            ),
+            json!({ callee_key: callee[field], assumed_key: expected }),
+        );
+    }
+    Ok(())
+}
+
+fn reject_disallowed_str_items(
+    items: &[&str],
+    allowed: &BTreeSet<&str>,
+    code: &'static str,
+    msg_prefix: &str,
+    detail_key: &str,
+) -> Result<(), SubsumptionError> {
+    let disallowed: Vec<&str> = items
+        .iter()
+        .copied()
+        .filter(|item| !allowed.contains(item))
+        .collect();
+    if !disallowed.is_empty() {
+        return SubsumptionError::err(
+            code,
+            format!("{msg_prefix}: {}", disallowed.join(", ")),
+            json!({ detail_key: disallowed }),
+        );
+    }
+    Ok(())
 }
 
 /// Rule C2: Edge subsumption `abi(callee) ⊑ assumed` + caller/callee fabric equality + delegated caps.
@@ -546,17 +620,17 @@ pub fn check_edge_subsumption(
         .unwrap_or_else(|| assumed_fabric.clone());
 
     if callee_fabric != caller_fabric || callee_fabric != assumed_fabric {
-        return Err(SubsumptionError {
-            code: "E_LINKSET_CROSS_FABRIC_CALL",
-            reason: format!(
+        return SubsumptionError::err(
+            "E_LINKSET_CROSS_FABRIC_CALL",
+            format!(
                 "Cross-fabric raw call rejected: caller={caller_fabric}, assumed={assumed_fabric}, callee={callee_fabric}"
             ),
-            detail: json!({
+            json!({
                 "caller_fabric": caller_fabric,
                 "assumed_fabric": assumed_fabric,
                 "callee_fabric": callee_fabric,
             }),
-        });
+        );
     }
 
     let exp_spec = assumed
@@ -564,37 +638,25 @@ pub fn check_edge_subsumption(
         .or_else(|| assumed.get("spec_id"))
         .and_then(Value::as_str);
     if let Some(es) = exp_spec {
-        if callee["spec_id"].as_str() != Some(es) {
-            return Err(SubsumptionError {
-                code: "E_LINKSET_CONTRACT_MISMATCH",
-                reason: format!(
-                    "spec_id mismatch: callee={:?} != assumed={es}",
-                    callee["spec_id"]
-                ),
-                detail: json!({ "callee_spec_id": callee["spec_id"], "assumed_spec_id": es }),
-            });
-        }
+        check_callee_id_match(callee, "spec_id", es, "callee_spec_id", "assumed_spec_id")?;
     } else if let Some(ec) = assumed.get("expected_contract_id").and_then(Value::as_str) {
-        if callee["contract_id"].as_str() != Some(ec) {
-            return Err(SubsumptionError {
-                code: "E_LINKSET_CONTRACT_MISMATCH",
-                reason: format!(
-                    "contract_id mismatch: callee={:?} != assumed={ec}",
-                    callee["contract_id"]
-                ),
-                detail: json!({ "callee_contract_id": callee["contract_id"], "assumed_contract_id": ec }),
-            });
-        }
+        check_callee_id_match(
+            callee,
+            "contract_id",
+            ec,
+            "callee_contract_id",
+            "assumed_contract_id",
+        )?;
     }
 
     if let Some(assumed_stack) = assumed.get("max_stack_bytes").and_then(Value::as_u64) {
         let callee_stack = callee["max_stack_bytes"].as_u64().unwrap_or(0);
         if callee_stack > assumed_stack {
-            return Err(SubsumptionError {
-                code: "E_LINKSET_STACK_EXCEEDED",
-                reason: format!("Callee stack {callee_stack} B > assumed {assumed_stack} B"),
-                detail: json!({ "callee_stack": callee_stack, "assumed_stack": assumed_stack }),
-            });
+            return SubsumptionError::err(
+                "E_LINKSET_STACK_EXCEEDED",
+                format!("Callee stack {callee_stack} B > assumed {assumed_stack} B"),
+                json!({ "callee_stack": callee_stack, "assumed_stack": assumed_stack }),
+            );
         }
     }
 
@@ -610,46 +672,39 @@ pub fn check_edge_subsumption(
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    let extra_clobbers: Vec<&str> = callee_clobbers
-        .into_iter()
-        .filter(|r| !assumed_clobbers.contains(r))
-        .collect();
-    if !extra_clobbers.is_empty() {
-        return Err(SubsumptionError {
-            code: "E_LINKSET_EXTRA_CLOBBER",
-            reason: format!(
-                "Callee clobbers forbidden register(s): {}",
-                extra_clobbers.join(", ")
-            ),
-            detail: json!({ "extra_clobbers": extra_clobbers }),
-        });
-    }
+    reject_disallowed_str_items(
+        &callee_clobbers,
+        &assumed_clobbers,
+        "E_LINKSET_EXTRA_CLOBBER",
+        "Callee clobbers forbidden register(s)",
+        "extra_clobbers",
+    )?;
 
     if let Some(assumed_step) = assumed.get("step_grade").and_then(Value::as_u64) {
         match callee.get("step_grade").and_then(Value::as_u64) {
             None => {
-                return Err(SubsumptionError {
-                    code: "E_LINKSET_ABSENT_STEP_GRADE",
-                    reason: format!(
+                return SubsumptionError::err(
+                    "E_LINKSET_ABSENT_STEP_GRADE",
+                    format!(
                         "Assumed ABI requires step_grade <= {assumed_step}, but callee supplies none (unconstrained top)"
                     ),
-                    detail: json!({
+                    json!({
                         "assumed_step_grade": assumed_step,
                         "callee_step_grade": null,
                         "kind": "absent_step_grade",
                     }),
-                });
+                );
             }
             Some(cs) if cs > assumed_step => {
-                return Err(SubsumptionError {
-                    code: "E_LINKSET_STEP_GRADE_EXCEEDED",
-                    reason: format!("Callee step_grade {cs} > assumed {assumed_step}"),
-                    detail: json!({
+                return SubsumptionError::err(
+                    "E_LINKSET_STEP_GRADE_EXCEEDED",
+                    format!("Callee step_grade {cs} > assumed {assumed_step}"),
+                    json!({
                         "assumed_step_grade": assumed_step,
                         "callee_step_grade": cs,
                         "kind": "step_grade_exceeded",
                     }),
-                });
+                );
             }
             Some(_) => {}
         }
@@ -666,40 +721,24 @@ pub fn check_edge_subsumption(
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    let extra_callee_caps: Vec<&str> = callee_caps
-        .iter()
-        .copied()
-        .filter(|c| !assumed_caps.contains(c))
-        .collect();
-    if !extra_callee_caps.is_empty() {
-        return Err(SubsumptionError {
-            code: "E_LINKSET_CAP_LEAK",
-            reason: format!(
-                "Callee requires undelegated capability(ies): {}",
-                extra_callee_caps.join(", ")
-            ),
-            detail: json!({ "extra_caps": extra_callee_caps }),
-        });
-    }
+    reject_disallowed_str_items(
+        &callee_caps,
+        &assumed_caps,
+        "E_LINKSET_CAP_LEAK",
+        "Callee requires undelegated capability(ies)",
+        "extra_caps",
+    )?;
     if let Some(c) = caller {
         if let Some(caller_caps_arr) = c.get("caps").and_then(Value::as_array) {
             let caller_caps: BTreeSet<&str> =
                 caller_caps_arr.iter().filter_map(Value::as_str).collect();
-            let undelegated: Vec<&str> = assumed_caps_vec
-                .iter()
-                .copied()
-                .filter(|cap| !caller_caps.contains(cap))
-                .collect();
-            if !undelegated.is_empty() {
-                return Err(SubsumptionError {
-                    code: "E_LINKSET_CAP_LEAK",
-                    reason: format!(
-                        "Call site attempts to delegate capability(ies) not held by caller: {}",
-                        undelegated.join(", ")
-                    ),
-                    detail: json!({ "undelegated_caps": undelegated }),
-                });
-            }
+            reject_disallowed_str_items(
+                &assumed_caps_vec,
+                &caller_caps,
+                "E_LINKSET_CAP_LEAK",
+                "Call site attempts to delegate capability(ies) not held by caller",
+                "undelegated_caps",
+            )?;
         }
     }
 
@@ -1062,7 +1101,7 @@ pub fn check_locked(manifest: &Value) -> Value {
         };
         if i > 0 {
             let prev = nodes[i - 1]["impl_id"].as_str().unwrap_or("");
-            if prev >= id {
+            if prev.cmp(id).is_ge() {
                 return fail_check(
                     "E_LINKSET_UNSORTED_NODES",
                     format!("Nodes not strictly sorted/unique by impl_id at index {i}"),
@@ -1340,98 +1379,114 @@ pub fn check_locked(manifest: &Value) -> Value {
         );
     }
 
+    let check_budget =
+        |actual: u64, limit: u64, code: &str, msg: String, detail: Value| -> Result<(), Value> {
+            if actual > limit {
+                Err(fail_check(code, msg, detail))
+            } else {
+                Ok(())
+            }
+        };
+
     let (distinct_rx_pages, total_rx_bytes) = match compute_rx_usage(nodes, rx_page_size) {
         Ok(u) => u,
         Err(e) => return fail_check("E_LINKSET_SCHEMA", e, json!({})),
     };
     let rx_page_budget = obj["rx_page_budget"].as_u64().unwrap_or(0);
-    if distinct_rx_pages > rx_page_budget {
-        return fail_check(
-            "E_LINKSET_RX_BUDGET_EXCEEDED",
-            format!(
-                "Distinct RX pages {distinct_rx_pages} exceeds rx_page_budget {rx_page_budget}"
-            ),
-            json!({ "distinct_rx_pages": distinct_rx_pages, "rx_page_budget": rx_page_budget }),
-        );
-    }
-    if let Some(rx_byte_budget) = obj.get("rx_byte_budget").and_then(Value::as_u64) {
-        if total_rx_bytes > rx_byte_budget {
-            return fail_check(
-                "E_LINKSET_RX_BUDGET_EXCEEDED",
-                format!("Total RX bytes {total_rx_bytes} exceeds rx_byte_budget {rx_byte_budget}"),
-                json!({ "total_distinct_rx_bytes": total_rx_bytes, "rx_byte_budget": rx_byte_budget }),
-            );
-        }
-    }
-
     let total_arena: u64 = nodes
         .iter()
         .map(|n| n.get("arena_bytes").and_then(Value::as_u64).unwrap_or(0))
         .sum();
     let heap_budget = obj["heap_budget"].as_u64().unwrap_or(0);
-    if total_arena > heap_budget {
-        return fail_check(
+
+    let budget_result: Result<u64, Value> = (|| {
+        check_budget(
+            distinct_rx_pages,
+            rx_page_budget,
+            "E_LINKSET_RX_BUDGET_EXCEEDED",
+            format!(
+                "Distinct RX pages {distinct_rx_pages} exceeds rx_page_budget {rx_page_budget}"
+            ),
+            json!({ "distinct_rx_pages": distinct_rx_pages, "rx_page_budget": rx_page_budget }),
+        )?;
+        if let Some(rx_byte_budget) = obj.get("rx_byte_budget").and_then(Value::as_u64) {
+            check_budget(
+                total_rx_bytes,
+                rx_byte_budget,
+                "E_LINKSET_RX_BUDGET_EXCEEDED",
+                format!("Total RX bytes {total_rx_bytes} exceeds rx_byte_budget {rx_byte_budget}"),
+                json!({ "total_distinct_rx_bytes": total_rx_bytes, "rx_byte_budget": rx_byte_budget }),
+            )?;
+        }
+        check_budget(
+            total_arena,
+            heap_budget,
             "E_LINKSET_HEAP_BUDGET_EXCEEDED",
             format!("Total arena bytes {total_arena} exceeds heap_budget {heap_budget}"),
             json!({ "total_arena_bytes": total_arena, "heap_budget": heap_budget }),
-        );
-    }
+        )?;
 
-    let mut order: Vec<usize> = (0..nodes.len()).collect();
-    order.sort_by_key(|&i| nodes[i]["rank"].as_u64().unwrap_or(0));
-    let mut peak_stack = vec![0u64; nodes.len()];
-    for u in order {
-        let node = &nodes[u];
-        let mut peak = node
-            .get("live_stack_bytes")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        if let Some(sites) = node["callee_assumptions"].as_array() {
-            for site in sites {
-                let sid = site["site_id"].as_u64().unwrap_or(0);
-                let edge = edge_by_site[&(u, sid)];
-                let callee_idx = edge["callee_idx"].as_u64().unwrap_or(0) as usize;
-                let call_total = site
-                    .get("caller_live_stack")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-                    + site
-                        .get("call_overhead")
+        let mut order: Vec<usize> = (0..nodes.len()).collect();
+        order.sort_by_key(|&i| nodes[i]["rank"].as_u64().unwrap_or(0));
+        let mut peak_stack = vec![0u64; nodes.len()];
+        for u in order {
+            let node = &nodes[u];
+            let mut peak = node
+                .get("live_stack_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if let Some(sites) = node["callee_assumptions"].as_array() {
+                for site in sites {
+                    let sid = site["site_id"].as_u64().unwrap_or(0);
+                    let edge = edge_by_site[&(u, sid)];
+                    let callee_idx = edge["callee_idx"].as_u64().unwrap_or(0) as usize;
+                    let call_total = site
+                        .get("caller_live_stack")
                         .and_then(Value::as_u64)
                         .unwrap_or(0)
-                    + peak_stack[callee_idx];
-                if call_total > peak {
-                    peak = call_total;
+                        + site
+                            .get("call_overhead")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                        + peak_stack[callee_idx];
+                    if call_total > peak {
+                        peak = call_total;
+                    }
                 }
             }
-        }
-        let max_s = node["max_stack_bytes"].as_u64().unwrap_or(0);
-        if peak > max_s {
-            return fail_check(
+            let max_s = node["max_stack_bytes"].as_u64().unwrap_or(0);
+            check_budget(
+                peak,
+                max_s,
                 "E_LINKSET_STACK_EXCEEDED",
                 format!(
                     "Node {} peak stack {peak} B exceeds max_stack_bytes {max_s} B",
                     node["impl_id"]
                 ),
                 json!({ "impl_id": node["impl_id"], "peak_stack": peak, "max_stack_bytes": max_s }),
-            );
+            )?;
+            peak_stack[u] = peak;
         }
-        peak_stack[u] = peak;
-    }
 
-    let root_peak = peak_stack[root_idx];
-    let root_node_max = nodes[root_idx]["max_stack_bytes"].as_u64().unwrap_or(0);
-    let root_max = obj
-        .get("root_max_stack_bytes")
-        .and_then(Value::as_u64)
-        .map_or(root_node_max, |r| r.min(root_node_max));
-    if root_peak > root_max {
-        return fail_check(
+        let root_peak = peak_stack[root_idx];
+        let root_node_max = nodes[root_idx]["max_stack_bytes"].as_u64().unwrap_or(0);
+        let root_max = obj
+            .get("root_max_stack_bytes")
+            .and_then(Value::as_u64)
+            .map_or(root_node_max, |r| r.min(root_node_max));
+        check_budget(
+            root_peak,
+            root_max,
             "E_LINKSET_STACK_EXCEEDED",
             format!("Root peak stack {root_peak} B exceeds root max_stack_bytes {root_max} B"),
             json!({ "root_idx": root_idx, "root_peak_stack": root_peak, "root_max_stack_bytes": root_max }),
-        );
-    }
+        )?;
+        Ok(root_peak)
+    })();
+    let root_peak = match budget_result {
+        Ok(p) => p,
+        Err(err) => return err,
+    };
 
     json!({
         "ok": true,
@@ -1519,37 +1574,44 @@ pub fn authorize_now(
         }
     }
 
+    let auth_fail = |code: &str, message: String, detail: Value| {
+        json!({
+            "ok": false,
+            "code": code,
+            "message": message,
+            "linkset_blake3": locked["linkset_blake3"],
+            "detail": detail,
+        })
+    };
+
     for n in nodes {
         let impl_id = n["impl_id"].as_str().unwrap_or("");
         let tier_raw = n["tier"].as_str().unwrap_or("");
         let tier = normalize_tier(tier_raw);
         if tier.is_none_or(|t| !allowed_tiers.contains(t)) {
-            return json!({
-                "ok": false,
-                "code": "E_LINKSET_TIER_DISALLOWED",
-                "message": format!("Node {impl_id} tier \"{tier_raw}\" disallowed by policy"),
-                "linkset_blake3": locked["linkset_blake3"],
-                "detail": { "impl_id": impl_id, "tier": tier_raw, "allowed_tiers": admit_pol["allowed_tiers"] },
-            });
+            return auth_fail(
+                "E_LINKSET_TIER_DISALLOWED",
+                format!("Node {impl_id} tier \"{tier_raw}\" disallowed by policy"),
+                json!({ "impl_id": impl_id, "tier": tier_raw, "allowed_tiers": admit_pol["allowed_tiers"] }),
+            );
         }
         let checker = n["checker_id"].as_str().unwrap_or("");
-        if banned_checkers.contains(checker) {
-            return json!({
-                "ok": false,
-                "code": "E_LINKSET_BANNED_CHECKER",
-                "message": format!("Node {impl_id} checker_id \"{checker}\" is banned under live policy"),
-                "linkset_blake3": locked["linkset_blake3"],
-                "detail": { "impl_id": impl_id, "checker_id": checker },
-            });
-        }
-        if revoked_impls.contains(impl_id) {
-            return json!({
-                "ok": false,
-                "code": "E_LINKSET_REVOKED_CERT",
-                "message": format!("Node {impl_id} impl_id is revoked under live policy"),
-                "linkset_blake3": locked["linkset_blake3"],
-                "detail": { "impl_id": impl_id },
-            });
+        if let Some((code, msg, detail)) = if banned_checkers.contains(checker) {
+            Some((
+                "E_LINKSET_BANNED_CHECKER",
+                format!("Node {impl_id} checker_id \"{checker}\" is banned under live policy"),
+                json!({ "impl_id": impl_id, "checker_id": checker }),
+            ))
+        } else if revoked_impls.contains(impl_id) {
+            Some((
+                "E_LINKSET_REVOKED_CERT",
+                format!("Node {impl_id} impl_id is revoked under live policy"),
+                json!({ "impl_id": impl_id }),
+            ))
+        } else {
+            None
+        } {
+            return auth_fail(code, msg, detail);
         }
         let missing_isa: Vec<&str> = n["isa_required"]
             .as_array()
@@ -1646,19 +1708,7 @@ fn parse_policy(policy: &Value) -> Result<NormPolicy, String> {
     let raw_tiers = policy
         .get("allowedTiers")
         .or_else(|| policy.get("allowed_tiers"));
-    let allowed_tiers: BTreeSet<String> = match raw_tiers.and_then(Value::as_array) {
-        Some(arr) => {
-            let mut s = BTreeSet::new();
-            for item in arr {
-                let raw = item.as_str().ok_or("tier must be string")?;
-                let ct = normalize_tier(raw)
-                    .ok_or_else(|| format!("Unknown verification tier in policy: {raw}"))?;
-                s.insert(ct.to_string());
-            }
-            s
-        }
-        None => BTreeSet::from(["T1_NATIVE_BYTES".to_string()]),
-    };
+    let allowed_tiers = parse_allowed_tiers_set(raw_tiers)?;
     let banned_checkers: BTreeSet<String> = sorted_unique_strings(
         policy
             .get("bannedCheckers")
@@ -1821,15 +1871,12 @@ fn normalize_assumed_abi(
         .or(from_map)
         .ok_or_else(|| format!("Call site \"{}\" missing assumed_abi", raw_site["site_id"]))?;
     let mut merged = Map::new();
-    if let Some(m) = from_map.and_then(Value::as_object) {
-        for (k, v) in m {
-            merged.insert(k.clone(), v.clone());
-        }
-    }
-    if let Some(s) = src.as_object() {
-        for (k, v) in s {
-            merged.insert(k.clone(), v.clone());
-        }
+    for obj in [from_map, Some(src)]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+    {
+        merged.extend(obj.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
     let mv = Value::Object(merged);
     let target_fabric = mv
@@ -1907,10 +1954,7 @@ fn normalize_impl_entry(
         let site_id = s
             .get("site_id")
             .or_else(|| s.get("siteId"))
-            .map(|v| match v {
-                Value::String(st) => st.clone(),
-                other => other.to_string(),
-            })
+            .map(json_value_to_string)
             .unwrap_or_default();
         let assumed_abi_id = s
             .get("assumed_abi_id")
@@ -1923,10 +1967,7 @@ fn normalize_impl_entry(
             .get("state_token")
             .or_else(|| s.get("stateToken"))
             .filter(|v| !v.is_null())
-            .map(|v| match v {
-                Value::String(st) => st.clone(),
-                other => other.to_string(),
-            });
+            .map(json_value_to_string);
         let call_overhead_bytes = s
             .get("call_overhead_bytes")
             .or_else(|| s.get("callOverheadBytes"))
@@ -2038,9 +2079,7 @@ fn normalize_impl_entry(
     };
 
     let mut as_value = base_val;
-    if let Some(m) = as_value.as_object_mut() {
-        m.insert("impl_id".to_string(), json!(impl_id));
-    }
+    set_json_field(&mut as_value, "impl_id", json!(impl_id));
 
     Ok(NormImpl {
         impl_id,
@@ -2067,6 +2106,41 @@ fn normalize_impl_entry(
         callee_assumptions: sites,
         as_value,
     })
+}
+
+fn json_array_or_map_values(val: Option<&Value>) -> Vec<Value> {
+    match val {
+        Some(Value::Array(arr)) => arr.clone(),
+        Some(Value::Object(map)) => map.values().cloned().collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn require_json_ok(val: &Value, context: &str) -> Result<(), String> {
+    (val["ok"].as_bool() == Some(true))
+        .then_some(())
+        .ok_or_else(|| format!("{context}: {val}"))
+}
+
+fn require_json_err_code(val: &Value, expected_code: &str) -> Result<(), String> {
+    match (val["ok"].as_bool(), val["code"].as_str()) {
+        (Some(false), Some(code)) if code == expected_code => Ok(()),
+        _ => Err(format!("expected {expected_code} locally, got {val}")),
+    }
+}
+
+fn read_json_arg_file(path: &str, label: &str) -> Result<Value, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("failed reading {path}: {e}"))?;
+    serde_json::from_str(&raw).map_err(|e| format!("invalid {label}: {e}"))
+}
+
+fn print_and_check_cli_result(res: &Value, subcmd: &str) -> Result<(), String> {
+    println!("{}", serde_json::to_string_pretty(res).unwrap_or_default());
+    if res["ok"].as_bool() == Some(true) {
+        Ok(())
+    } else {
+        Err(format!("linkset {subcmd} failed: {}", res["code"]))
+    }
 }
 
 pub fn solve_linkset(
@@ -2113,14 +2187,11 @@ fn solve_linkset_inner(
     .collect();
 
     // Canonicalize ABIs
-    let raw_abis: Vec<Value> = match registry_snapshot
-        .get("abis")
-        .or_else(|| registry_snapshot.get("contracts"))
-    {
-        Some(Value::Array(arr)) => arr.clone(),
-        Some(Value::Object(map)) => map.values().cloned().collect(),
-        _ => Vec::new(),
-    };
+    let raw_abis = json_array_or_map_values(
+        registry_snapshot
+            .get("abis")
+            .or_else(|| registry_snapshot.get("contracts")),
+    );
     let mut abi_map: BTreeMap<String, Value> = BTreeMap::new();
     for raw_abi in &raw_abis {
         let id = raw_abi["abi_id"].as_str().unwrap_or("").to_string();
@@ -2142,11 +2213,7 @@ fn solve_linkset_inner(
     }
 
     // Canonicalize impls
-    let raw_impls: Vec<Value> = match registry_snapshot.get("impls") {
-        Some(Value::Array(arr)) => arr.clone(),
-        Some(Value::Object(map)) => map.values().cloned().collect(),
-        _ => Vec::new(),
-    };
+    let raw_impls = json_array_or_map_values(registry_snapshot.get("impls"));
     let mut impl_map: BTreeMap<String, NormImpl> = BTreeMap::new();
     for raw in &raw_impls {
         let norm = normalize_impl_entry(raw, &abi_map, pol.call_overhead_bytes)?;
@@ -3039,12 +3106,16 @@ fn solve_linkset_inner(
             {
                 site_obj.insert("assumed_abi_id".to_string(), json!(aid));
             }
-            if let Some(sg) = a.get("step_grade").and_then(Value::as_u64) {
-                site_obj.insert("step_grade".to_string(), json!(sg));
-            }
-            if let Some(er) = a.get("repr_id").and_then(Value::as_str) {
-                site_obj.insert("expected_repr_id".to_string(), json!(er));
-            }
+            insert_opt_json(
+                &mut site_obj,
+                "step_grade",
+                a.get("step_grade").and_then(Value::as_u64),
+            );
+            insert_opt_json(
+                &mut site_obj,
+                "expected_repr_id",
+                a.get("repr_id").and_then(Value::as_str),
+            );
             canonical_sites.push(Value::Object(site_obj));
         }
 
@@ -3085,15 +3156,13 @@ fn solve_linkset_inner(
             "callee_assumptions".to_string(),
             Value::Array(canonical_sites),
         );
-        if let Some(ref ab) = n.artifact_blake3 {
-            node_obj.insert("artifact_blake3".to_string(), json!(ab));
-        }
-        if let Some(sg) = n.step_grade {
-            node_obj.insert("step_grade".to_string(), json!(sg));
-        }
-        if let Some(ref rid) = n.repr_id {
-            node_obj.insert("repr_id".to_string(), json!(rid));
-        }
+        insert_opt_json(
+            &mut node_obj,
+            "artifact_blake3",
+            n.artifact_blake3.as_deref(),
+        );
+        insert_opt_json(&mut node_obj, "step_grade", n.step_grade);
+        insert_opt_json(&mut node_obj, "repr_id", n.repr_id.as_deref());
         if let Some(ref rs) = n.repr_spec {
             if rs.get("dict_op_spec_ids").is_some_and(Value::is_object) {
                 node_obj.insert("repr_descriptor".to_string(), canon_value(rs));
@@ -3143,32 +3212,28 @@ fn solve_linkset_inner(
     if pol.rx_page_size != DEFAULT_RX_PAGE_SIZE {
         draft.insert("rx_page_size".to_string(), json!(pol.rx_page_size));
     }
-    if let Some(rb) = pol.rx_byte_budget {
-        draft.insert("rx_byte_budget".to_string(), json!(rb));
-    }
-    if let Some(rms) = root_abi.get("max_stack_bytes").and_then(Value::as_u64) {
-        draft.insert("root_max_stack_bytes".to_string(), json!(rms));
-    }
+    insert_opt_json(&mut draft, "rx_byte_budget", pol.rx_byte_budget);
+    insert_opt_json(
+        &mut draft,
+        "root_max_stack_bytes",
+        root_abi.get("max_stack_bytes").and_then(Value::as_u64),
+    );
 
     let core = extract_immutable_manifest_core(&Value::Object(draft))?;
     let (linkset_blake3, canonical_json) = compute_linkset_blake3(&core)?;
     let mut manifest = core;
-    if let Some(m) = manifest.as_object_mut() {
-        m.insert("linkset_blake3".to_string(), json!(linkset_blake3));
-    }
+    set_json_field(&mut manifest, "linkset_blake3", json!(linkset_blake3));
 
     let locked = check_locked(&manifest);
-    if locked["ok"].as_bool() != Some(true) {
-        return Err(format!(
-            "INTERNAL SOLVER INVARIANT VIOLATION: emitted manifest failed check_locked: {locked}"
-        ));
-    }
+    require_json_ok(
+        &locked,
+        "INTERNAL SOLVER INVARIANT VIOLATION: emitted manifest failed check_locked",
+    )?;
     let auth = authorize_now(&manifest, policy, Some(target_profile));
-    if auth["ok"].as_bool() != Some(true) {
-        return Err(format!(
-            "INTERNAL SOLVER INVARIANT VIOLATION: emitted manifest failed authorize_now: {auth}"
-        ));
-    }
+    require_json_ok(
+        &auth,
+        "INTERNAL SOLVER INVARIANT VIOLATION: emitted manifest failed authorize_now",
+    )?;
 
     let res_core = canon_value(&json!({
         "schema": DOMAIN_RESOLUTION,
@@ -3180,9 +3245,7 @@ fn solve_linkset_inner(
     }));
     let res_hash = domain_hash_json(DOMAIN_RESOLUTION, &res_core)?;
     let mut resolution_record = res_core;
-    if let Some(m) = resolution_record.as_object_mut() {
-        m.insert("resolution_blake3".to_string(), json!(res_hash));
-    }
+    set_json_field(&mut resolution_record, "resolution_blake3", json!(res_hash));
 
     Ok(json!({
         "ok": true,
@@ -3301,9 +3364,7 @@ pub fn run_verify_suite(_repo_root: &Path) -> Result<Value, String> {
     });
 
     let solved = solve_linkset(&root_abi, &registry, &target_profile, &policy);
-    if solved["ok"].as_bool() != Some(true) {
-        return Err(format!("baseline solve_linkset failed: {solved}"));
-    }
+    require_json_ok(&solved, "baseline solve_linkset failed")?;
     if solved["authorize_now"]["structural_policy_ok"].as_bool() != Some(true)
         || solved["authorize_now"]["admitted"].as_bool() != Some(false)
     {
@@ -3314,8 +3375,8 @@ pub fn run_verify_suite(_repo_root: &Path) -> Result<Value, String> {
     }
 
     let chk_ok = check_locked(&solved["manifest"]);
-    if chk_ok["ok"].as_bool() != Some(true) || chk_ok["linkset_blake3"] != solved["linkset_blake3"]
-    {
+    require_json_ok(&chk_ok, "offline check_locked failed on solved manifest")?;
+    if chk_ok["linkset_blake3"] != solved["linkset_blake3"] {
         return Err(format!(
             "offline check_locked failed on solved manifest: {chk_ok}"
         ));
@@ -3323,8 +3384,8 @@ pub fn run_verify_suite(_repo_root: &Path) -> Result<Value, String> {
 
     let admit_pol = to_admit_policy_json(&policy, Some(&target_profile))?;
     let adm_ok = authorize_now(&solved["manifest"], &admit_pol, Some(&target_profile));
-    if adm_ok["ok"].as_bool() != Some(true)
-        || adm_ok["structural_policy_ok"].as_bool() != Some(true)
+    require_json_ok(&adm_ok, "offline authorize_now drift")?;
+    if adm_ok["structural_policy_ok"].as_bool() != Some(true)
         || adm_ok["admitted"].as_bool() != Some(false)
         || adm_ok["policy_blake3"] != solved["authorize_now"]["policy_blake3"]
     {
@@ -3337,13 +3398,7 @@ pub fn run_verify_suite(_repo_root: &Path) -> Result<Value, String> {
     let (cf_hash, _) = compute_linkset_blake3(&cross_fab_manifest)?;
     cross_fab_manifest["linkset_blake3"] = json!(cf_hash);
     let cf_local = check_locked(&cross_fab_manifest);
-    if cf_local["ok"].as_bool() != Some(false)
-        || cf_local["code"].as_str() != Some("E_LINKSET_CROSS_FABRIC_CALL")
-    {
-        return Err(format!(
-            "expected E_LINKSET_CROSS_FABRIC_CALL locally, got {cf_local}"
-        ));
-    }
+    require_json_err_code(&cf_local, "E_LINKSET_CROSS_FABRIC_CALL")?;
 
     // Negative control 2: Revoked cert refused fail-closed by authorize_now
     let revoked_pol = to_admit_policy_json(
@@ -3354,13 +3409,7 @@ pub fn run_verify_suite(_repo_root: &Path) -> Result<Value, String> {
         Some(&target_profile),
     )?;
     let rev_local = authorize_now(&solved["manifest"], &revoked_pol, Some(&target_profile));
-    if rev_local["ok"].as_bool() != Some(false)
-        || rev_local["code"].as_str() != Some("E_LINKSET_REVOKED_CERT")
-    {
-        return Err(format!(
-            "expected E_LINKSET_REVOKED_CERT locally, got {rev_local}"
-        ));
-    }
+    require_json_err_code(&rev_local, "E_LINKSET_REVOKED_CERT")?;
 
     // 2. Live #![no_std] noble-verify-core::linked_admission verification (positive + negative)
     if BuiltinCalleeKind::Fnv1aHashU8.canonical_name() != "fnv1a_hash_u8" {
@@ -3469,17 +3518,8 @@ pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
             let path = args
                 .get(1)
                 .ok_or("usage: noble-tools linkset check <MANIFEST.json>")?;
-            let val: Value = serde_json::from_str(
-                &fs::read_to_string(path).map_err(|e| format!("failed reading {path}: {e}"))?,
-            )
-            .map_err(|e| format!("invalid JSON: {e}"))?;
-            let res = check_locked(&val);
-            println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
-            if res["ok"].as_bool() == Some(true) {
-                Ok(())
-            } else {
-                Err(format!("linkset check failed: {}", res["code"]))
-            }
+            let val = read_json_arg_file(path, "JSON")?;
+            print_and_check_cli_result(&check_locked(&val), "check")
         }
         "authorize" => {
             let m_path = args
@@ -3488,31 +3528,15 @@ pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
             let p_path = args
                 .get(2)
                 .ok_or("usage: noble-tools linkset authorize <MANIFEST.json> <POLICY.json>")?;
-            let manifest: Value = serde_json::from_str(
-                &fs::read_to_string(m_path).map_err(|e| format!("failed reading {m_path}: {e}"))?,
-            )
-            .map_err(|e| format!("invalid manifest JSON: {e}"))?;
-            let policy: Value = serde_json::from_str(
-                &fs::read_to_string(p_path).map_err(|e| format!("failed reading {p_path}: {e}"))?,
-            )
-            .map_err(|e| format!("invalid policy JSON: {e}"))?;
-            let res = authorize_now(&manifest, &policy, None);
-            println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
-            if res["ok"].as_bool() == Some(true) {
-                Ok(())
-            } else {
-                Err(format!("linkset authorize failed: {}", res["code"]))
-            }
+            let manifest = read_json_arg_file(m_path, "manifest JSON")?;
+            let policy = read_json_arg_file(p_path, "policy JSON")?;
+            print_and_check_cli_result(&authorize_now(&manifest, &policy, None), "authorize")
         }
         "solve" => {
             let input_path = args
                 .get(1)
                 .ok_or("usage: noble-tools linkset solve <INPUT.json>")?;
-            let input: Value = serde_json::from_str(
-                &fs::read_to_string(input_path)
-                    .map_err(|e| format!("failed reading {input_path}: {e}"))?,
-            )
-            .map_err(|e| format!("invalid solver input JSON: {e}"))?;
+            let input = read_json_arg_file(input_path, "solver input JSON")?;
             let root_abi = input["rootAbiId"]
                 .as_str()
                 .or_else(|| input["root_abi_id"].as_str())
@@ -3523,12 +3547,7 @@ pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
                 &input["targetProfile"],
                 &input["policy"],
             );
-            println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
-            if res["ok"].as_bool() == Some(true) {
-                Ok(())
-            } else {
-                Err(format!("linkset solve failed: {}", res["code"]))
-            }
+            print_and_check_cli_result(&res, "solve")
         }
         other => Err(format!(
             "unknown linkset subcommand '{other}' (expected: verify-suite, check, authorize, solve)"

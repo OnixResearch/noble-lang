@@ -21,10 +21,15 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use noble_lower::store_world_emit::compile_store_world_ssa_with_sw_store;
-use noble_lower::store_world_regalloc::compile_store_world_ssa_regalloc;
+use noble_lower::store_world_emit::{
+    compile_store_world_ssa_with_sw_store, StoreWorldCompiledOutput,
+};
+use noble_lower::store_world_regalloc::{
+    compile_store_world_ssa_regalloc, RegallocStoreWorldArtifact,
+};
 use noble_spec_dossier::spec_breaker::list_committed_dossiers;
-use noble_ssa_ast::parse_store_world_ssa;
+use noble_ssa_ast::{parse_store_world_ssa, StoreWorldSsaProgram};
+use noble_store_core::core::Blake3Hex32;
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -435,29 +440,16 @@ pub fn classify_level0_leak_token(token: &str) -> Option<Level0LeakClass> {
 /// (`[A-Za-z0-9_]+`), returning every detected Level-0 leak finding.
 #[must_use]
 pub fn scan_text_for_level0_leaks(text: &str, json_path: &str) -> Vec<Level0LeakFinding> {
-    let mut findings = Vec::new();
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
-            let start = i;
-            i = i.saturating_add(1);
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i = i.saturating_add(1);
-            }
-            let tok = &text[start..i];
-            if let Some(leak_class) = classify_level0_leak_token(tok) {
-                findings.push(Level0LeakFinding {
-                    leak_class,
-                    token: tok.to_string(),
-                    json_path: json_path.to_string(),
-                });
-            }
-        } else {
-            i = i.saturating_add(1);
-        }
-    }
-    findings
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|tok| !tok.is_empty())
+        .filter_map(|tok| {
+            classify_level0_leak_token(tok).map(|leak_class| Level0LeakFinding {
+                leak_class,
+                token: tok.to_string(),
+                json_path: json_path.to_string(),
+            })
+        })
+        .collect()
 }
 
 fn scan_json_value_for_level0_leaks(
@@ -495,7 +487,7 @@ fn scan_json_value_for_level0_leaks(
 }
 
 fn is_hex64(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    Blake3Hex32::parse_hex(s).is_ok()
 }
 
 /// Validate a single parsed Dual-Spec Dossier JSON object for BOTH:
@@ -700,7 +692,20 @@ fn validate_level0_abi_binding(
 pub fn audit_level1_spec_purity(repo_root: &Path) -> Level1PurityAuditResult {
     let dossiers_dir = repo_root.join("tools/noble-spec-dossier/dossiers");
     let paths: Vec<PathBuf> = match list_committed_dossiers(&dossiers_dir) {
-        Ok(p) => p,
+        Ok(p) if !p.is_empty() => p,
+        Ok(_) => {
+            return Level1PurityAuditResult {
+                ok: false,
+                dossiers_audited: 0,
+                level1_leaks_found: 0,
+                abi_bindings_verified: 0,
+                dossiers: Vec::new(),
+                failures: vec![format!(
+                    "no committed dossiers discovered in `{}`",
+                    dossiers_dir.display()
+                )],
+            };
+        }
         Err(msg) => {
             return Level1PurityAuditResult {
                 ok: false,
@@ -714,12 +719,6 @@ pub fn audit_level1_spec_purity(repo_root: &Path) -> Level1PurityAuditResult {
     };
 
     let mut failures = Vec::new();
-    if paths.is_empty() {
-        failures.push(format!(
-            "no committed dossiers discovered in `{}`",
-            dossiers_dir.display()
-        ));
-    }
 
     let mut dossiers = Vec::with_capacity(paths.len());
     let mut level1_leaks_found = 0usize;
@@ -858,13 +857,20 @@ pub fn enforce_cross_route_obs_eq(
     Ok(())
 }
 
-fn eval_mem_fill_contract_vectors(source: &str) -> Result<usize, TwoLevelGuardError> {
-    let prog = parse_store_world_ssa(source).map_err(|e| {
+fn parse_kernel_ssa(
+    source: &str,
+    kernel_name: &str,
+) -> Result<StoreWorldSsaProgram, TwoLevelGuardError> {
+    parse_store_world_ssa(source).map_err(|e| {
         TwoLevelGuardError::new(
             E_TWO_LEVEL_OBS_MISMATCH,
-            format!("failed parsing mem_fill.nssa ({}): {}", e.code, e.message),
+            format!("failed parsing {kernel_name} ({}): {}", e.code, e.message),
         )
-    })?;
+    })
+}
+
+fn eval_mem_fill_contract_vectors(source: &str) -> Result<usize, TwoLevelGuardError> {
+    let prog = parse_kernel_ssa(source, "mem_fill.nssa")?;
     let vectors: &[(usize, u64)] = &[(0, 0x5a), (16, 0xab), (64, 0x1ff)];
     for (idx, &(len, val)) in vectors.iter().enumerate() {
         let ro_init = vec![0x42u8; 8];
@@ -902,15 +908,7 @@ fn eval_mem_fill_contract_vectors(source: &str) -> Result<usize, TwoLevelGuardEr
 }
 
 fn eval_hygiene_scan_contract_vectors(source: &str) -> Result<usize, TwoLevelGuardError> {
-    let prog = parse_store_world_ssa(source).map_err(|e| {
-        TwoLevelGuardError::new(
-            E_TWO_LEVEL_OBS_MISMATCH,
-            format!(
-                "failed parsing noble_hygiene_scan.nssa ({}): {}",
-                e.code, e.message
-            ),
-        )
-    })?;
+    let prog = parse_kernel_ssa(source, "noble_hygiene_scan.nssa")?;
     let clean = b"#![forbid(unsafe_code)]\npub fn pure(x: u64) -> u64 { x }\n";
     let res_clean = run_nssa_hygiene_scan(&prog, clean, 1)
         .map_err(|e| TwoLevelGuardError::new(E_TWO_LEVEL_OBS_MISMATCH, e.to_string()))?;
@@ -938,15 +936,7 @@ fn eval_hygiene_scan_contract_vectors(source: &str) -> Result<usize, TwoLevelGua
 }
 
 fn eval_alpha_prep_contract_vectors(source: &str) -> Result<usize, TwoLevelGuardError> {
-    let prog = parse_store_world_ssa(source).map_err(|e| {
-        TwoLevelGuardError::new(
-            E_TWO_LEVEL_OBS_MISMATCH,
-            format!(
-                "failed parsing noble_alpha_hash_prep.nssa ({}): {}",
-                e.code, e.message
-            ),
-        )
-    })?;
+    let prog = parse_kernel_ssa(source, "noble_alpha_hash_prep.nssa")?;
     let sample = b"// comment\nfn f(%a: i64) -> i64 {\n  ret %a\n}\n";
     let sample_len = u64::try_from(sample.len()).unwrap_or(u64::MAX);
     let res0 = run_nssa_alpha_hash_prep(&prog, sample, 0)
@@ -982,6 +972,38 @@ fn eval_alpha_prep_contract_vectors(source: &str) -> Result<usize, TwoLevelGuard
         &ref1,
     )?;
     Ok(2)
+}
+
+fn record_guard_check(
+    passed: bool,
+    passed_count: &mut usize,
+    failures: &mut Vec<String>,
+    on_fail: impl FnOnce() -> String,
+) {
+    if passed {
+        *passed_count = passed_count.saturating_add(1);
+    } else {
+        failures.push(on_fail());
+    }
+}
+
+fn lower_kernel_for_two_level(
+    source: &str,
+    rel_path: &str,
+) -> Result<(StoreWorldCompiledOutput, RegallocStoreWorldArtifact), String> {
+    let canon = compile_store_world_ssa_with_sw_store(source, None, None).map_err(|e| {
+        format!(
+            "canonical StoreWorld lowering failed on `{rel_path}` ({}): {}",
+            e.code, e.message
+        )
+    })?;
+    let regalloc = compile_store_world_ssa_regalloc(source, None).map_err(|e| {
+        format!(
+            "regalloc lowering failed on `{rel_path}` ({}): {}",
+            e.code, e.message
+        )
+    })?;
+    Ok((canon, regalloc))
 }
 
 /// Lower representative `.nssa` kernels via TWO distinct Level-0 routes (canonical `StoreWorld`
@@ -1025,25 +1047,12 @@ pub fn verify_two_level_separation_on_kernels(repo_root: &Path) -> KernelSeparat
             }
         };
 
-        let canon = match compile_store_world_ssa_with_sw_store(&source, None, None) {
-            Ok(c) => c,
-            Err(e) => {
-                failures.push(format!(
-                    "canonical StoreWorld lowering failed on `{rel_path}` ({}): {}",
-                    e.code, e.message
-                ));
-                continue;
-            }
-        };
-        let regalloc = match compile_store_world_ssa_regalloc(&source, None) {
-            Ok(r) => r,
-            Err(e) => {
-                failures.push(format!(
-                    "regalloc lowering failed on `{rel_path}` ({}): {}",
-                    e.code, e.message
-                ));
-                continue;
-            }
+        let Ok((canon, regalloc)) =
+            lower_kernel_for_two_level(&source, rel_path).inspect_err(|msg| {
+                failures.push(msg.clone());
+            })
+        else {
+            continue;
         };
 
         let canon_ssa_b3 = canon.witness.ssa_blake3.clone().unwrap_or_default();
@@ -1069,13 +1078,16 @@ pub fn verify_two_level_separation_on_kernels(repo_root: &Path) -> KernelSeparat
         };
 
         let two_level_separated = strict_byte_distinct && strict_size_distinct && spec_obs_eq;
-        if two_level_separated {
-            kernels_separated = kernels_separated.saturating_add(1);
-        } else {
-            failures.push(format!(
-                "two-level separation check failed on `{rel_path}` (byte_distinct={strict_byte_distinct}, size_distinct={strict_size_distinct}, spec_obs_eq={spec_obs_eq})"
-            ));
-        }
+        record_guard_check(
+            two_level_separated,
+            &mut kernels_separated,
+            &mut failures,
+            || {
+                format!(
+                    "two-level separation check failed on `{rel_path}` (byte_distinct={strict_byte_distinct}, size_distinct={strict_size_distinct}, spec_obs_eq={spec_obs_eq})"
+                )
+            },
+        );
 
         kernels.push(KernelSeparationRecord {
             kernel_rel: rel_path.to_string(),
@@ -1219,14 +1231,11 @@ pub fn run_two_level_guard_self_test() -> TwoLevelSelfTestResult {
             .map(|e| e.code);
         let ok_case =
             actual_code == Some(E_TWO_LEVEL_SPEC_LEAK) && actual_class == Some(expected_class);
-        if ok_case {
-            rejected = rejected.saturating_add(1);
-        } else {
-            failures.push(format!(
-                "adversarial control `{name}` expected ({E_TWO_LEVEL_SPEC_LEAK}, {:?}), got ({actual_code:?}, {actual_class:?})",
-                expected_class
-            ));
-        }
+        record_guard_check(ok_case, &mut rejected, &mut failures, || {
+            format!(
+                "adversarial control `{name}` expected ({E_TWO_LEVEL_SPEC_LEAK}, {expected_class:?}), got ({actual_code:?}, {actual_class:?})"
+            )
+        });
         controls.push(AdversarialControlOutcome {
             name: name.to_string(),
             expected_code: E_TWO_LEVEL_SPEC_LEAK,
@@ -1242,53 +1251,43 @@ pub fn run_two_level_guard_self_test() -> TwoLevelSelfTestResult {
     if let Some(obj) = unbound_doc.as_object_mut() {
         obj.remove("abi_canonical_json");
     }
-    let unbound_code = audit_dossier_value_two_level("missing_level0_abi_binding", &unbound_doc)
-        .err()
-        .map(|e| e.code);
-    let unbound_ok = unbound_code == Some(E_TWO_LEVEL_ABI_UNBOUND);
-    if unbound_ok {
-        rejected = rejected.saturating_add(1);
-    } else {
-        failures.push(format!(
-            "adversarial control `missing_level0_abi_binding` expected {E_TWO_LEVEL_ABI_UNBOUND}, got {unbound_code:?}"
-        ));
+    let non_leak_controls: [(&str, &'static str, Option<&'static str>); 2] = [
+        (
+            "missing_level0_abi_binding",
+            E_TWO_LEVEL_ABI_UNBOUND,
+            audit_dossier_value_two_level("missing_level0_abi_binding", &unbound_doc)
+                .err()
+                .map(|e| e.code),
+        ),
+        (
+            "cross_route_obs_mismatch",
+            E_TWO_LEVEL_OBS_MISMATCH,
+            enforce_cross_route_obs_eq(
+                "selftest_kernel",
+                "divergent_route",
+                0,
+                &[1, 2, 3, 4],
+                0,
+                &[1, 2, 3, 5],
+            )
+            .err()
+            .map(|e| e.code),
+        ),
+    ];
+    for (name, expected_code, actual_code) in non_leak_controls {
+        let passed = actual_code == Some(expected_code);
+        record_guard_check(passed, &mut rejected, &mut failures, || {
+            format!("adversarial control `{name}` expected {expected_code}, got {actual_code:?}")
+        });
+        controls.push(AdversarialControlOutcome {
+            name: name.to_string(),
+            expected_code,
+            actual_code,
+            expected_leak_class: None,
+            actual_leak_class: None,
+            rejected_fail_closed: passed,
+        });
     }
-    controls.push(AdversarialControlOutcome {
-        name: "missing_level0_abi_binding".to_string(),
-        expected_code: E_TWO_LEVEL_ABI_UNBOUND,
-        actual_code: unbound_code,
-        expected_leak_class: None,
-        actual_leak_class: None,
-        rejected_fail_closed: unbound_ok,
-    });
-
-    // Cross-route observational mismatch -> E_TWO_LEVEL_OBS_MISMATCH.
-    let mismatch_code = enforce_cross_route_obs_eq(
-        "selftest_kernel",
-        "divergent_route",
-        0,
-        &[1, 2, 3, 4],
-        0,
-        &[1, 2, 3, 5],
-    )
-    .err()
-    .map(|e| e.code);
-    let mismatch_ok = mismatch_code == Some(E_TWO_LEVEL_OBS_MISMATCH);
-    if mismatch_ok {
-        rejected = rejected.saturating_add(1);
-    } else {
-        failures.push(format!(
-            "adversarial control `cross_route_obs_mismatch` expected {E_TWO_LEVEL_OBS_MISMATCH}, got {mismatch_code:?}"
-        ));
-    }
-    controls.push(AdversarialControlOutcome {
-        name: "cross_route_obs_mismatch".to_string(),
-        expected_code: E_TWO_LEVEL_OBS_MISMATCH,
-        actual_code: mismatch_code,
-        expected_leak_class: None,
-        actual_leak_class: None,
-        rejected_fail_closed: mismatch_ok,
-    });
 
     let total_controls = controls.len();
     let ok = failures.is_empty() && rejected == total_controls;
@@ -1307,8 +1306,7 @@ pub fn run_two_level_guard_self_test() -> TwoLevelSelfTestResult {
 // ---------------------------------------------------------------------------
 
 fn hash_lp_str(h: &mut blake3::Hasher, s: &str) {
-    let len = u64::try_from(s.len()).unwrap_or(u64::MAX);
-    h.update(&len.to_le_bytes());
+    hash_usize(h, s.len());
     h.update(s.as_bytes());
 }
 

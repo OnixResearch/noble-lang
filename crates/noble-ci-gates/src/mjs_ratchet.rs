@@ -112,13 +112,16 @@ pub fn check_mjs_against_closure(
         .map(String::as_str)
         .filter(|p| !allowed_closure.contains(*p))
         .collect();
-    if !forbidden.is_empty() {
-        return Err(format!(
-            "E_MJS_OUTSIDE_WEBSITE_CLOSURE: {} tracked .mjs file(s) are outside {}: {}",
-            forbidden.len(),
-            WEBSITE_JS_CLOSURE_REL,
-            forbidden.join(", ")
-        ));
+    match forbidden.as_slice() {
+        [] => {}
+        outside => {
+            return Err(format!(
+                "E_MJS_OUTSIDE_WEBSITE_CLOSURE: {} tracked .mjs file(s) are outside {}: {}",
+                outside.len(),
+                WEBSITE_JS_CLOSURE_REL,
+                outside.join(", ")
+            ));
+        }
     }
     report.closure_size = Some(allowed_closure.len());
     Ok(report)
