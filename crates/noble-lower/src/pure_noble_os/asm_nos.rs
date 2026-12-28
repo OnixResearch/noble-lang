@@ -325,28 +325,51 @@ pub(super) fn emit_nos7_str_helpers(
     ))
 }
 
-/// Emit NOS-7 boot self-verification (`os_blake3_auth_exec` `op=3` over 960 B of `os_pure_kernel_step`)
-/// plus fail-closed `BOOT_RX_TAMPER` poweroff and default `Noble Core` `os_cap_policy_exec` rule seeding.
+/// Optional Noble Core `os_cap_policy_exec` rule-seeding tail for boot verification.
+#[derive(Clone, Copy)]
+pub(super) struct BootPolicyInitSpec {
+    pub(super) rules_vaddr: u32,
+    pub(super) rules_end_vaddr: u32,
+    pub(super) policy_io_vaddr: u32,
+    pub(super) policy_table_vaddr: u32,
+    pub(super) cap_policy_vaddr: u64,
+}
+
+/// Shared specification for `emit_boot_verify_with_spec` (NOS-7, NOS-10, and R5-HW).
+#[derive(Clone, Copy)]
+pub(super) struct BootVerifySpec {
+    pub(super) mesh_key_vaddr: u32,
+    pub(super) boot_digest_vaddr: u32,
+    pub(super) auth_ctx_vaddr: u64,
+    pub(super) auth_pkt_vaddr: u64,
+    pub(super) blake3_auth_vaddr: u64,
+    pub(super) boot_tamper_cstr: u32,
+    pub(super) boot_ok_cstr: u32,
+    pub(super) policy_init: Option<BootPolicyInitSpec>,
+}
+
+/// Emit boot RX self-verification (`os_blake3_auth_exec` `op=3` over 960 B of `os_pure_kernel_step`),
+/// fail-closed `BOOT_RX_TAMPER` poweroff, and optional `os_cap_policy_exec` rule seeding.
 ///
 /// Pushes 1 reg (`rbx`) -> 16-byte stack aligned before every `call`.
-pub(super) fn emit_nos7_boot_verify_and_policy_init(
+pub(super) fn emit_boot_verify_with_spec(
     a: &mut TrampolineAsm,
     fn_print_cstr: usize,
     fn_poweroff: usize,
-    strs: &Nos7StrAddrs,
+    spec: &BootVerifySpec,
 ) -> Result<usize, CallError> {
     let fn_off = a.pos();
     a.inst(PushReg(Rbx))?;
 
-    // Copy 32 B mesh key (NOS7_CONFIG + 0x20) -> NOS7_AUTH_CTX + 0x00
+    // Copy 32 B mesh key -> AUTH_CTX + 0x00
     a.insts(&[
         MovImm32Z {
             dst: Rsi,
-            imm32: (NOS7_CONFIG_VADDR + NOS7_CFG_MESH_KEY_OFF as u64) as u32,
+            imm32: spec.mesh_key_vaddr,
         },
         MovImm32Z {
             dst: Rdi,
-            imm32: NOS7_AUTH_CTX_VADDR as u32,
+            imm32: spec.auth_ctx_vaddr as u32,
         },
         PushImm8(4),
         PopReg(Rcx),
@@ -357,15 +380,15 @@ pub(super) fn emit_nos7_boot_verify_and_policy_init(
         },
     ])?;
 
-    // Copy 32 B expected boot RX digest (NOS7_CONFIG + 0x00) -> NOS7_AUTH_CTX + 0x60
+    // Copy 32 B expected boot RX digest -> AUTH_CTX + 0x60
     a.insts(&[
         MovImm32Z {
             dst: Rsi,
-            imm32: (NOS7_CONFIG_VADDR + NOS7_CFG_BOOT_DIGEST_OFF as u64) as u32,
+            imm32: spec.boot_digest_vaddr,
         },
         MovImm32Z {
             dst: Rdi,
-            imm32: (NOS7_AUTH_CTX_VADDR + 96) as u32,
+            imm32: (spec.auth_ctx_vaddr + 96) as u32,
         },
         PushImm8(4),
         PopReg(Rcx),
@@ -376,8 +399,8 @@ pub(super) fn emit_nos7_boot_verify_and_policy_init(
         },
     ])?;
 
-    // Copy 960 B (120 qwords) of `os_pure_kernel_step` (0x0020_1000) -> NOS7_AUTH_PKT + 64
-    // (NOS7_AUTH_PKT[0..64) is zero from BSS clear, so selector=0 => compares against ctx[96..128)!)
+    // Copy 960 B (120 qwords) of `os_pure_kernel_step` (0x0020_1000) -> AUTH_PKT + 64
+    // (AUTH_PKT[0..64) is zero from BSS clear, so selector=0 => compares against ctx[96..128)!)
     a.insts(&[
         MovImm32Z {
             dst: Rsi,
@@ -385,7 +408,7 @@ pub(super) fn emit_nos7_boot_verify_and_policy_init(
         },
         MovImm32Z {
             dst: Rdi,
-            imm32: (NOS7_AUTH_PKT_VADDR + 64) as u32,
+            imm32: (spec.auth_pkt_vaddr + 64) as u32,
         },
         PushImm8((NOS7_BOOT_RX_HASH_LEN / 8) as i8),
         PopReg(Rcx),
@@ -400,11 +423,11 @@ pub(super) fn emit_nos7_boot_verify_and_policy_init(
     a.insts(&[
         MovImm32Z {
             dst: Rdi,
-            imm32: NOS7_AUTH_CTX_VADDR as u32,
+            imm32: spec.auth_ctx_vaddr as u32,
         },
         MovImm32Z {
             dst: Rsi,
-            imm32: NOS7_AUTH_PKT_VADDR as u32,
+            imm32: spec.auth_pkt_vaddr as u32,
         },
         PushImm8(3),
         PopReg(Rdx),
@@ -413,7 +436,7 @@ pub(super) fn emit_nos7_boot_verify_and_policy_init(
             imm32: NOS7_BOOT_RX_HASH_LEN as u32,
         },
     ])?;
-    a.emit_call_abs_vaddr(NOS7_BLAKE3_AUTH_VADDR)?;
+    a.emit_call_abs_vaddr(spec.blake3_auth_vaddr)?;
     a.inst(TestRR {
         width: U64,
         lhs: Rax,
@@ -424,70 +447,72 @@ pub(super) fn emit_nos7_boot_verify_and_policy_init(
     // Fail-closed tamper halt!
     a.inst(MovImm32Z {
         dst: Rsi,
-        imm32: strs.boot_tamper,
+        imm32: spec.boot_tamper_cstr,
     })?;
     a.emit_call_rel32_to(fn_print_cstr)?;
     a.emit_jmp_rel32_to(fn_poweroff)?;
 
-    // Print BOOT_RX_OK\n and seed 3 Noble Core `os_cap_policy_exec` rules via OP_ADD_RULE=1
+    // Print BOOT_RX_OK\n and optionally seed 3 Noble Core `os_cap_policy_exec` rules via OP_ADD_RULE=1
     a.patch_rel8_here(jz_ok)?;
     a.inst(MovImm32Z {
         dst: Rsi,
-        imm32: strs.boot_ok,
+        imm32: spec.boot_ok_cstr,
     })?;
     a.emit_call_rel32_to(fn_print_cstr)?;
 
-    a.inst(MovImm32Z {
-        dst: Rbx,
-        imm32: (NOS7_CONFIG_VADDR + NOS7_CFG_POLICY_RULES_OFF as u64) as u32,
-    })?;
-    let rule_lp = a.pos();
-    a.insts(&[
-        MovRR {
-            width: U64,
-            dst: Rsi,
-            src: Rbx,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS7_POLICY_IO_VADDR as u32,
-        },
-        PushImm8(5),
-        PopReg(Rcx),
-        StringInst {
-            rep: true,
-            op: Movs,
-            width: U64,
-        },
-        MovRR {
-            width: U64,
+    if let Some(policy) = spec.policy_init {
+        a.inst(MovImm32Z {
             dst: Rbx,
-            src: Rsi,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS7_POLICY_TABLE_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS7_POLICY_IO_VADDR as u32,
-        },
-        PushImm8(1),
-        PopReg(Rdx),
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rcx,
-            src: Rcx,
-        },
-    ])?;
-    a.emit_call_abs_vaddr(NOS7_CAP_POLICY_VADDR)?;
-    a.inst(CmpRI32 {
-        is_64: false,
-        lhs: Rbx,
-        imm32: ((NOS7_CONFIG_VADDR + (NOS7_CFG_POLICY_RULES_OFF + 120) as u64) as u32) as i32,
-    })?;
-    a.emit_jcc_rel8_to(BridgeCond::Cond(Ult), rule_lp)?;
+            imm32: policy.rules_vaddr,
+        })?;
+        let rule_lp = a.pos();
+        a.insts(&[
+            MovRR {
+                width: U64,
+                dst: Rsi,
+                src: Rbx,
+            },
+            MovImm32Z {
+                dst: Rdi,
+                imm32: policy.policy_io_vaddr,
+            },
+            PushImm8(5),
+            PopReg(Rcx),
+            StringInst {
+                rep: true,
+                op: Movs,
+                width: U64,
+            },
+            MovRR {
+                width: U64,
+                dst: Rbx,
+                src: Rsi,
+            },
+            MovImm32Z {
+                dst: Rdi,
+                imm32: policy.policy_table_vaddr,
+            },
+            MovImm32Z {
+                dst: Rsi,
+                imm32: policy.policy_io_vaddr,
+            },
+            PushImm8(1),
+            PopReg(Rdx),
+            AluRR {
+                width: W32,
+                op: Bxor,
+                dst: Rcx,
+                src: Rcx,
+            },
+        ])?;
+        a.emit_call_abs_vaddr(policy.cap_policy_vaddr)?;
+        a.inst(CmpRI32 {
+            is_64: false,
+            lhs: Rbx,
+            imm32: policy.rules_end_vaddr as i32,
+        })?;
+        a.emit_jcc_rel8_to(BridgeCond::Cond(Ult), rule_lp)?;
+    }
 
     a.insts(&[PopReg(Rbx), Ret])?;
     Ok(fn_off)
@@ -2389,8 +2414,29 @@ pub(super) fn assemble_nos7_trampoline(strs: &Nos7StrAddrs) -> Result<(Vec<u8>, 
                 &NOS7_HW_LAYOUT,
             )?;
             let fn_blk_xfer_4k = emit_nos4_blk_xfer_4k(a, fn_vring_kick, &NOS7_HW_LAYOUT)?;
-            let fn_boot_verify =
-                emit_nos7_boot_verify_and_policy_init(a, fn_print_cstr, core.fn_poweroff, strs)?;
+            let fn_boot_verify = emit_boot_verify_with_spec(
+                a,
+                fn_print_cstr,
+                core.fn_poweroff,
+                &BootVerifySpec {
+                    mesh_key_vaddr: (NOS7_CONFIG_VADDR + NOS7_CFG_MESH_KEY_OFF as u64) as u32,
+                    boot_digest_vaddr: (NOS7_CONFIG_VADDR + NOS7_CFG_BOOT_DIGEST_OFF as u64) as u32,
+                    auth_ctx_vaddr: NOS7_AUTH_CTX_VADDR,
+                    auth_pkt_vaddr: NOS7_AUTH_PKT_VADDR,
+                    blake3_auth_vaddr: NOS7_BLAKE3_AUTH_VADDR,
+                    boot_tamper_cstr: strs.boot_tamper,
+                    boot_ok_cstr: strs.boot_ok,
+                    policy_init: Some(BootPolicyInitSpec {
+                        rules_vaddr: (NOS7_CONFIG_VADDR + NOS7_CFG_POLICY_RULES_OFF as u64) as u32,
+                        rules_end_vaddr: (NOS7_CONFIG_VADDR
+                            + (NOS7_CFG_POLICY_RULES_OFF + 120) as u64)
+                            as u32,
+                        policy_io_vaddr: NOS7_POLICY_IO_VADDR as u32,
+                        policy_table_vaddr: NOS7_POLICY_TABLE_VADDR as u32,
+                        cap_policy_vaddr: NOS7_CAP_POLICY_VADDR,
+                    }),
+                },
+            )?;
             let fn_run_smp = emit_nos_run_smp_command_with_spec(
                 a,
                 fn_append_cstr,
@@ -2901,170 +2947,6 @@ pub(super) fn build_nos10_config_page(
     };
 
     Ok((page, addrs))
-}
-
-/// Emit NOS-10 boot RX self-verification (`os_blake3_auth_exec` `op=3`) + `os_cap_policy_exec` seeding.
-pub(super) fn emit_nos10_boot_verify_and_policy_init(
-    a: &mut TrampolineAsm,
-    fn_print_cstr: usize,
-    fn_poweroff: usize,
-    strs: &Nos10StrAddrs,
-) -> Result<usize, CallError> {
-    let fn_off = a.pos();
-    a.inst(PushReg(Rbx))?;
-
-    // Copy 32 B mesh key -> NOS10_AUTH_CTX + 0x00
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: (NOS10_CONFIG_VADDR + NOS7_CFG_MESH_KEY_OFF as u64) as u32,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_AUTH_CTX_VADDR as u32,
-        },
-        PushImm8(4),
-        PopReg(Rcx),
-        StringInst {
-            rep: true,
-            op: Movs,
-            width: U64,
-        },
-    ])?;
-
-    // Copy 32 B expected boot RX digest -> NOS10_AUTH_CTX + 0x60
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: (NOS10_CONFIG_VADDR + NOS7_CFG_BOOT_DIGEST_OFF as u64) as u32,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: (NOS10_AUTH_CTX_VADDR + 96) as u32,
-        },
-        PushImm8(4),
-        PopReg(Rcx),
-        StringInst {
-            rep: true,
-            op: Movs,
-            width: U64,
-        },
-    ])?;
-
-    // Copy 960 B of `os_pure_kernel_step` -> NOS10_AUTH_PKT + 64
-    a.insts(&[
-        MovImm32Z {
-            dst: Rsi,
-            imm32: KERNEL_TEXT_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: (NOS10_AUTH_PKT_VADDR + 64) as u32,
-        },
-        PushImm8((NOS7_BOOT_RX_HASH_LEN / 8) as i8),
-        PopReg(Rcx),
-        StringInst {
-            rep: true,
-            op: Movs,
-            width: U64,
-        },
-    ])?;
-
-    // Call Lean-proved `os_blake3_auth_exec(AUTH_CTX, AUTH_PKT, op=3, arg=960)`
-    a.insts(&[
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_AUTH_CTX_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_AUTH_PKT_VADDR as u32,
-        },
-        PushImm8(3),
-        PopReg(Rdx),
-        MovImm32Z {
-            dst: Rcx,
-            imm32: NOS7_BOOT_RX_HASH_LEN as u32,
-        },
-    ])?;
-    a.emit_call_abs_vaddr(NOS7_BLAKE3_AUTH_VADDR)?;
-    a.inst(TestRR {
-        width: U64,
-        lhs: Rax,
-        rhs: Rax,
-    })?;
-    let jz_ok = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Eq))?;
-
-    // Fail-closed tamper halt!
-    a.inst(MovImm32Z {
-        dst: Rsi,
-        imm32: strs.boot_tamper,
-    })?;
-    a.emit_call_rel32_to(fn_print_cstr)?;
-    a.emit_jmp_rel32_to(fn_poweroff)?;
-
-    // Print BOOT_RX_OK\n and seed 3 Noble Core `os_cap_policy_exec` rules
-    a.patch_rel8_here(jz_ok)?;
-    a.inst(MovImm32Z {
-        dst: Rsi,
-        imm32: strs.boot_ok,
-    })?;
-    a.emit_call_rel32_to(fn_print_cstr)?;
-
-    a.inst(MovImm32Z {
-        dst: Rbx,
-        imm32: (NOS10_CONFIG_VADDR + NOS7_CFG_POLICY_RULES_OFF as u64) as u32,
-    })?;
-    let rule_lp = a.pos();
-    a.insts(&[
-        MovRR {
-            width: U64,
-            dst: Rsi,
-            src: Rbx,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_POLICY_IO_VADDR as u32,
-        },
-        PushImm8(5),
-        PopReg(Rcx),
-        StringInst {
-            rep: true,
-            op: Movs,
-            width: U64,
-        },
-        MovRR {
-            width: U64,
-            dst: Rbx,
-            src: Rsi,
-        },
-        MovImm32Z {
-            dst: Rdi,
-            imm32: NOS10_POLICY_TABLE_VADDR as u32,
-        },
-        MovImm32Z {
-            dst: Rsi,
-            imm32: NOS10_POLICY_IO_VADDR as u32,
-        },
-        PushImm8(1),
-        PopReg(Rdx),
-        AluRR {
-            width: W32,
-            op: Bxor,
-            dst: Rcx,
-            src: Rcx,
-        },
-    ])?;
-    a.emit_call_abs_vaddr(NOS7_CAP_POLICY_VADDR)?;
-    a.inst(CmpRI32 {
-        is_64: false,
-        lhs: Rbx,
-        imm32: ((NOS10_CONFIG_VADDR + (NOS7_CFG_POLICY_RULES_OFF + 120) as u64) as u32) as i32,
-    })?;
-    a.emit_jcc_rel8_to(BridgeCond::Cond(Ult), rule_lp)?;
-
-    a.insts(&[PopReg(Rbx), Ret])?;
-    Ok(fn_off)
 }
 
 /// Command selector for parameterized NOS-10 self-test command emission.
@@ -3654,8 +3536,30 @@ pub(super) fn assemble_nos10_trampoline(
         |a, core| {
             let (fn_print_cstr, fn_append_cstr, fn_append_u64_dec, _) =
                 emit_nos7_str_helpers(a, core.fn_com1_putc)?;
-            let fn_boot_verify =
-                emit_nos10_boot_verify_and_policy_init(a, fn_print_cstr, core.fn_poweroff, strs)?;
+            let fn_boot_verify = emit_boot_verify_with_spec(
+                a,
+                fn_print_cstr,
+                core.fn_poweroff,
+                &BootVerifySpec {
+                    mesh_key_vaddr: (NOS10_CONFIG_VADDR + NOS7_CFG_MESH_KEY_OFF as u64) as u32,
+                    boot_digest_vaddr: (NOS10_CONFIG_VADDR + NOS7_CFG_BOOT_DIGEST_OFF as u64)
+                        as u32,
+                    auth_ctx_vaddr: NOS10_AUTH_CTX_VADDR,
+                    auth_pkt_vaddr: NOS10_AUTH_PKT_VADDR,
+                    blake3_auth_vaddr: NOS7_BLAKE3_AUTH_VADDR,
+                    boot_tamper_cstr: strs.boot_tamper,
+                    boot_ok_cstr: strs.boot_ok,
+                    policy_init: Some(BootPolicyInitSpec {
+                        rules_vaddr: (NOS10_CONFIG_VADDR + NOS7_CFG_POLICY_RULES_OFF as u64) as u32,
+                        rules_end_vaddr: (NOS10_CONFIG_VADDR
+                            + (NOS7_CFG_POLICY_RULES_OFF + 120) as u64)
+                            as u32,
+                        policy_io_vaddr: NOS10_POLICY_IO_VADDR as u32,
+                        policy_table_vaddr: NOS10_POLICY_TABLE_VADDR as u32,
+                        cap_policy_vaddr: NOS7_CAP_POLICY_VADDR,
+                    }),
+                },
+            )?;
             let fn_run_smp = emit_nos_run_smp_command_with_spec(
                 a,
                 fn_append_cstr,

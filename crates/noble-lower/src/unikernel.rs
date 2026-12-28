@@ -1076,21 +1076,19 @@ pub fn load_and_verify_pcc_kernel(
 
     // 3. Parse & validate `.note.noble.proof` v3 carrier embedded in the `.pcc.so`
     let note = read_mem_pcc_note_from_elf(elf_bytes).map_err(|e| {
-        PccElfError::new(
+        map_pcc_coded_err(
             "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
-            format!(
-                "{label}: missing or invalid `.note.noble.proof` carrier ({}: {})",
-                e.code, e.message
-            ),
+            format_args!("{label}: missing or invalid `.note.noble.proof` carrier"),
+            e.code,
+            &e.message,
         )
     })?;
     validate_mem_proof_note_carrier(&note).map_err(|e| {
-        PccElfError::new(
+        map_pcc_coded_err(
             "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
-            format!(
-                "{label}: `.note.noble.proof` carrier failed grammar check ({}: {})",
-                e.code, e.message
-            ),
+            format_args!("{label}: `.note.noble.proof` carrier failed grammar check"),
+            e.code,
+            &e.message,
         )
     })?;
 
@@ -1242,12 +1240,11 @@ pub fn load_and_verify_proved_extra_kernel(
 
     if let Ok(note) = read_mem_pcc_note_from_elf(elf_bytes) {
         validate_mem_proof_note_carrier(&note).map_err(|e| {
-            PccElfError::new(
+            map_pcc_coded_err(
                 "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
-                format!(
-                    "{label}: `.note.noble.proof` carrier failed grammar check ({}: {})",
-                    e.code, e.message
-                ),
+                format_args!("{label}: `.note.noble.proof` carrier failed grammar check"),
+                e.code,
+                &e.message,
             )
         })?;
         if note.schema != PCC_MEM_PROOF_SCHEMA_V3 || note.fn_name != fn_name {
@@ -2337,122 +2334,59 @@ fn generate_verified_payload_asm(params: &PayloadAsmParams<'_>) -> String {
             eighteen_kernels: None,
             diagnostic_mode,
         });
-        let cap_asm = format_asm_byte_array(
-            &ek18.os_cap_arena.text_bytes,
-            UNIKERNEL_VERIFIED_PAGE_BYTES,
-            0xCC,
-        );
-        let ring_asm = format_asm_byte_array(
-            &ek18.os_linear_ring.text_bytes,
-            UNIKERNEL_VERIFIED_PAGE_BYTES,
-            0xCC,
-        );
-        let cafs_asm = format_asm_byte_array(
-            &ek18.os_cafs_engine.text_bytes,
-            UNIKERNEL_VERIFIED_PAGE_BYTES,
-            0xCC,
-        );
-        let sip_asm = format_asm_byte_array(
-            &ek18.os_sip_exec.text_bytes,
-            UNIKERNEL_VERIFIED_PAGE_BYTES,
-            0xCC,
-        );
-        let mesh_asm = format_asm_byte_array(
-            &ek18.os_mesh_proto.text_bytes,
-            UNIKERNEL_VERIFIED_PAGE_BYTES,
-            0xCC,
-        );
-        let net_asm = format_asm_byte_array(
-            &ek18.os_net_frame.text_bytes,
-            UNIKERNEL_VERIFIED_PAGE_BYTES,
-            0xCC,
-        );
-        let kv_asm = format_asm_byte_array(
-            &ek18.os_kv_engine.text_bytes,
-            UNIKERNEL_VERIFIED_PAGE_BYTES,
-            0xCC,
-        );
-        let blk_asm = format_asm_byte_array(
-            &ek18.os_virtio_blk_ring.text_bytes,
-            UNIKERNEL_VERIFIED_PAGE_BYTES,
-            0xCC,
-        );
-        let shell_asm = format_asm_byte_array(
-            &ek18.os_shell_parse.text_bytes,
-            UNIKERNEL_VERIFIED_PAGE_BYTES,
-            0xCC,
-        );
-        return format!(
-            r#"{base_asm}
-.p2align 12
-.globl noble_os_cap_arena_verified_rx
-.type noble_os_cap_arena_verified_rx, @function
-noble_os_cap_arena_verified_rx:
-{cap_asm}
-.size noble_os_cap_arena_verified_rx, {page}
-
-.p2align 12
-.globl noble_os_linear_ring_verified_rx
-.type noble_os_linear_ring_verified_rx, @function
-noble_os_linear_ring_verified_rx:
-{ring_asm}
-.size noble_os_linear_ring_verified_rx, {page}
-
-.p2align 12
-.globl noble_os_cafs_engine_verified_rx
-.type noble_os_cafs_engine_verified_rx, @function
-noble_os_cafs_engine_verified_rx:
-{cafs_asm}
-.size noble_os_cafs_engine_verified_rx, {page}
-
-.p2align 12
-.globl noble_os_sip_exec_verified_rx
-.type noble_os_sip_exec_verified_rx, @function
-noble_os_sip_exec_verified_rx:
-{sip_asm}
-.size noble_os_sip_exec_verified_rx, {page}
-
-.p2align 12
-.globl noble_os_mesh_proto_verified_rx
-.type noble_os_mesh_proto_verified_rx, @function
-noble_os_mesh_proto_verified_rx:
-{mesh_asm}
-.size noble_os_mesh_proto_verified_rx, {page}
-
-.p2align 12
-.globl noble_os_net_frame_verified_rx
-.type noble_os_net_frame_verified_rx, @function
-noble_os_net_frame_verified_rx:
-{net_asm}
-.size noble_os_net_frame_verified_rx, {page}
-
-.p2align 12
-.globl noble_os_kv_engine_verified_rx
-.type noble_os_kv_engine_verified_rx, @function
-noble_os_kv_engine_verified_rx:
-{kv_asm}
-.size noble_os_kv_engine_verified_rx, {page}
-
-.p2align 12
-.globl noble_os_virtio_blk_ring_verified_rx
-.type noble_os_virtio_blk_ring_verified_rx, @function
-noble_os_virtio_blk_ring_verified_rx:
-{blk_asm}
-.size noble_os_virtio_blk_ring_verified_rx, {page}
-
-.p2align 12
-.globl noble_os_shell_parse_verified_rx
-.type noble_os_shell_parse_verified_rx, @function
-noble_os_shell_parse_verified_rx:
-{shell_asm}
-.size noble_os_shell_parse_verified_rx, {page}
-"#,
-            page = UNIKERNEL_VERIFIED_PAGE_BYTES,
-        );
+        let mut out = base_asm;
+        for (sym_name, bytes) in [
+            (
+                "noble_os_cap_arena_verified_rx",
+                ek18.os_cap_arena.text_bytes.as_slice(),
+            ),
+            (
+                "noble_os_linear_ring_verified_rx",
+                ek18.os_linear_ring.text_bytes.as_slice(),
+            ),
+            (
+                "noble_os_cafs_engine_verified_rx",
+                ek18.os_cafs_engine.text_bytes.as_slice(),
+            ),
+            (
+                "noble_os_sip_exec_verified_rx",
+                ek18.os_sip_exec.text_bytes.as_slice(),
+            ),
+            (
+                "noble_os_mesh_proto_verified_rx",
+                ek18.os_mesh_proto.text_bytes.as_slice(),
+            ),
+            (
+                "noble_os_net_frame_verified_rx",
+                ek18.os_net_frame.text_bytes.as_slice(),
+            ),
+            (
+                "noble_os_kv_engine_verified_rx",
+                ek18.os_kv_engine.text_bytes.as_slice(),
+            ),
+            (
+                "noble_os_virtio_blk_ring_verified_rx",
+                ek18.os_virtio_blk_ring.text_bytes.as_slice(),
+            ),
+            (
+                "noble_os_shell_parse_verified_rx",
+                ek18.os_shell_parse.text_bytes.as_slice(),
+            ),
+        ] {
+            out.push('\n');
+            out.push_str(&format_verified_rx_symbol(
+                sym_name,
+                bytes,
+                false,
+                UNIKERNEL_VERIFIED_PAGE_BYTES,
+                true,
+            ));
+        }
+        return out;
     }
 
     if let Some(tk) = ten_kernels {
-        let base_asm = generate_verified_payload_asm(&PayloadAsmParams {
+        let mut out = generate_verified_payload_asm(&PayloadAsmParams {
             k1: None,
             k5: None,
             resp_index: None,
@@ -2464,371 +2398,206 @@ noble_os_shell_parse_verified_rx:
             eighteen_kernels: None,
             diagnostic_mode,
         });
-        let mut tcp_arp_tx_bytes = tk.pvh_tcp_arp_tx.text_bytes.clone();
-        if diagnostic_mode.tampered_slot_index_10slot() == Some(9) && !tcp_arp_tx_bytes.is_empty() {
-            tcp_arp_tx_bytes[0] ^= 0x01;
-        }
-        let tcp_arp_tx_asm =
-            format_asm_byte_array(&tcp_arp_tx_bytes, UNIKERNEL_VERIFIED_PAGE_BYTES, 0xCC);
-        return format!(
-            r#"{base_asm}
-.p2align 12
-.globl noble_pvh_tcp_arp_tx_verified_rx
-.type noble_pvh_tcp_arp_tx_verified_rx, @function
-noble_pvh_tcp_arp_tx_verified_rx:
-{tcp_arp_tx_asm}
-.size noble_pvh_tcp_arp_tx_verified_rx, {page}
-"#,
-            page = UNIKERNEL_VERIFIED_PAGE_BYTES,
-        );
+        out.push('\n');
+        out.push_str(&format_verified_rx_symbol(
+            "noble_pvh_tcp_arp_tx_verified_rx",
+            &tk.pvh_tcp_arp_tx.text_bytes,
+            diagnostic_mode.tampered_slot_index_10slot() == Some(9),
+            UNIKERNEL_VERIFIED_PAGE_BYTES,
+            true,
+        ));
+        return out;
     }
 
     if let Some(nk) = nine_kernels {
-        let mut ri_bytes = nk.resp_index.text_bytes.clone();
-        let mut fnv_bytes = nk.fnv1a.text_bytes.clone();
-        let mut eq_bytes = nk.bytes_eq.text_bytes.clone();
-        let mut ck_bytes = nk.cksum.text_bytes.clone();
-        let mut vc_bytes = nk.virtio_consume.text_bytes.clone();
-        let mut vr_bytes = nk.virtio_recycle.text_bytes.clone();
-        let mut tx_rec_bytes = nk.virtio_tx_reclaim.text_bytes.clone();
-        let mut tx_sub_bytes = nk.virtio_tx_submit.text_bytes.clone();
-        let mut rcr_bytes = nk.resp_cmd_router.text_bytes.clone();
-        match diagnostic_mode.tampered_slot_index_9slot() {
-            Some(0) if !ri_bytes.is_empty() => ri_bytes[0] ^= 0x01,
-            Some(1) if !fnv_bytes.is_empty() => fnv_bytes[0] ^= 0x01,
-            Some(2) if !eq_bytes.is_empty() => eq_bytes[0] ^= 0x01,
-            Some(3) if !ck_bytes.is_empty() => ck_bytes[0] ^= 0x01,
-            Some(4) if !vc_bytes.is_empty() => vc_bytes[0] ^= 0x01,
-            Some(5) if !vr_bytes.is_empty() => vr_bytes[0] ^= 0x01,
-            Some(6) if !tx_rec_bytes.is_empty() => tx_rec_bytes[0] ^= 0x01,
-            Some(7) if !tx_sub_bytes.is_empty() => tx_sub_bytes[0] ^= 0x01,
-            Some(8) if !rcr_bytes.is_empty() => rcr_bytes[0] ^= 0x01,
-            _ => {}
-        }
-        let ri_asm = format_asm_byte_array(&ri_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
-        let fnv_asm = format_asm_byte_array(&fnv_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
-        let eq_asm = format_asm_byte_array(&eq_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
-        let ck_asm = format_asm_byte_array(&ck_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
-        let vc_asm = format_asm_byte_array(&vc_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
-        let vr_asm = format_asm_byte_array(&vr_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
-        let tx_rec_asm = format_asm_byte_array(&tx_rec_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
-        let tx_sub_asm = format_asm_byte_array(&tx_sub_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
-        let rcr_asm = format_asm_byte_array(&rcr_bytes, UNIKERNEL_VERIFIED_PAGE_BYTES, 0xCC);
-        return format!(
-            r#".section .text.noble_verified, "ax", @progbits
-.p2align 12
-.globl noble_resp_index_verified_rx
-.type noble_resp_index_verified_rx, @function
-noble_resp_index_verified_rx:
-{ri_asm}
-.size noble_resp_index_verified_rx, {slot}
-
-.globl noble_fnv1a_verified_rx
-.type noble_fnv1a_verified_rx, @function
-noble_fnv1a_verified_rx:
-{fnv_asm}
-.size noble_fnv1a_verified_rx, {slot}
-
-.globl noble_bytes_eq_verified_rx
-.type noble_bytes_eq_verified_rx, @function
-noble_bytes_eq_verified_rx:
-{eq_asm}
-.size noble_bytes_eq_verified_rx, {slot}
-
-.globl noble_cksum_verified_rx
-.type noble_cksum_verified_rx, @function
-noble_cksum_verified_rx:
-{ck_asm}
-.size noble_cksum_verified_rx, {slot}
-
-.globl noble_virtio_consume_verified_rx
-.type noble_virtio_consume_verified_rx, @function
-noble_virtio_consume_verified_rx:
-{vc_asm}
-.size noble_virtio_consume_verified_rx, {slot}
-
-.globl noble_virtio_recycle_verified_rx
-.type noble_virtio_recycle_verified_rx, @function
-noble_virtio_recycle_verified_rx:
-{vr_asm}
-.size noble_virtio_recycle_verified_rx, {slot}
-
-.globl noble_virtio_tx_reclaim_verified_rx
-.type noble_virtio_tx_reclaim_verified_rx, @function
-noble_virtio_tx_reclaim_verified_rx:
-{tx_rec_asm}
-.size noble_virtio_tx_reclaim_verified_rx, {slot}
-
-.globl noble_virtio_tx_submit_verified_rx
-.type noble_virtio_tx_submit_verified_rx, @function
-noble_virtio_tx_submit_verified_rx:
-{tx_sub_asm}
-.size noble_virtio_tx_submit_verified_rx, {slot}
-
-.p2align 12
-.globl noble_resp_cmd_router_verified_rx
-.type noble_resp_cmd_router_verified_rx, @function
-noble_resp_cmd_router_verified_rx:
-{rcr_asm}
-.size noble_resp_cmd_router_verified_rx, {page}
-"#,
-            slot = UNIKERNEL_VERIFIED_6SLOT_BYTES,
-            page = UNIKERNEL_VERIFIED_PAGE_BYTES,
+        return format_verified_rx_section(
+            UNIKERNEL_VERIFIED_6SLOT_BYTES,
+            diagnostic_mode.tampered_slot_index_9slot(),
+            &[
+                ("noble_resp_index_verified_rx", &nk.resp_index.text_bytes),
+                ("noble_fnv1a_verified_rx", &nk.fnv1a.text_bytes),
+                ("noble_bytes_eq_verified_rx", &nk.bytes_eq.text_bytes),
+                ("noble_cksum_verified_rx", &nk.cksum.text_bytes),
+                (
+                    "noble_virtio_consume_verified_rx",
+                    &nk.virtio_consume.text_bytes,
+                ),
+                (
+                    "noble_virtio_recycle_verified_rx",
+                    &nk.virtio_recycle.text_bytes,
+                ),
+                (
+                    "noble_virtio_tx_reclaim_verified_rx",
+                    &nk.virtio_tx_reclaim.text_bytes,
+                ),
+                (
+                    "noble_virtio_tx_submit_verified_rx",
+                    &nk.virtio_tx_submit.text_bytes,
+                ),
+            ],
+            None,
+            &[(
+                "noble_resp_cmd_router_verified_rx",
+                &nk.resp_cmd_router.text_bytes,
+            )],
         );
     }
 
     if let Some(svk) = seven_kernels {
-        let mut ri_bytes = svk.resp_index.text_bytes.clone();
-        let mut fnv_bytes = svk.fnv1a.text_bytes.clone();
-        let mut eq_bytes = svk.bytes_eq.text_bytes.clone();
-        let mut ck_bytes = svk.cksum.text_bytes.clone();
-        let mut vc_bytes = svk.virtio_consume.text_bytes.clone();
-        let mut vr_bytes = svk.virtio_recycle.text_bytes.clone();
-        let mut rcr_bytes = svk.resp_cmd_router.text_bytes.clone();
-        match diagnostic_mode.tampered_slot_index() {
-            Some(0) if !ri_bytes.is_empty() => ri_bytes[0] ^= 0x01,
-            Some(1) if !fnv_bytes.is_empty() => fnv_bytes[0] ^= 0x01,
-            Some(2) if !eq_bytes.is_empty() => eq_bytes[0] ^= 0x01,
-            Some(3) if !ck_bytes.is_empty() => ck_bytes[0] ^= 0x01,
-            Some(4) if !vc_bytes.is_empty() => vc_bytes[0] ^= 0x01,
-            Some(5) if !vr_bytes.is_empty() => vr_bytes[0] ^= 0x01,
-            Some(6) if !rcr_bytes.is_empty() => rcr_bytes[0] ^= 0x01,
-            _ => {}
-        }
-        let ri_asm = format_asm_byte_array(&ri_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
-        let fnv_asm = format_asm_byte_array(&fnv_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
-        let eq_asm = format_asm_byte_array(&eq_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
-        let ck_asm = format_asm_byte_array(&ck_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
-        let vc_asm = format_asm_byte_array(&vc_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
-        let vr_asm = format_asm_byte_array(&vr_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
-        let rcr_asm = format_asm_byte_array(&rcr_bytes, UNIKERNEL_VERIFIED_PAGE_BYTES, 0xCC);
-        let tail_pad = UNIKERNEL_VERIFIED_PAGE_BYTES - 6 * UNIKERNEL_VERIFIED_6SLOT_BYTES;
-        return format!(
-            r#".section .text.noble_verified, "ax", @progbits
-.p2align 12
-.globl noble_resp_index_verified_rx
-.type noble_resp_index_verified_rx, @function
-noble_resp_index_verified_rx:
-{ri_asm}
-.size noble_resp_index_verified_rx, {slot}
-
-.globl noble_fnv1a_verified_rx
-.type noble_fnv1a_verified_rx, @function
-noble_fnv1a_verified_rx:
-{fnv_asm}
-.size noble_fnv1a_verified_rx, {slot}
-
-.globl noble_bytes_eq_verified_rx
-.type noble_bytes_eq_verified_rx, @function
-noble_bytes_eq_verified_rx:
-{eq_asm}
-.size noble_bytes_eq_verified_rx, {slot}
-
-.globl noble_cksum_verified_rx
-.type noble_cksum_verified_rx, @function
-noble_cksum_verified_rx:
-{ck_asm}
-.size noble_cksum_verified_rx, {slot}
-
-.globl noble_virtio_consume_verified_rx
-.type noble_virtio_consume_verified_rx, @function
-noble_virtio_consume_verified_rx:
-{vc_asm}
-.size noble_virtio_consume_verified_rx, {slot}
-
-.globl noble_virtio_recycle_verified_rx
-.type noble_virtio_recycle_verified_rx, @function
-noble_virtio_recycle_verified_rx:
-{vr_asm}
-.size noble_virtio_recycle_verified_rx, {slot}
-
-  .fill {tail_pad}, 1, 0xcc
-
-.p2align 12
-.globl noble_resp_cmd_router_verified_rx
-.type noble_resp_cmd_router_verified_rx, @function
-noble_resp_cmd_router_verified_rx:
-{rcr_asm}
-.size noble_resp_cmd_router_verified_rx, {page}
-"#,
-            slot = UNIKERNEL_VERIFIED_6SLOT_BYTES,
-            tail_pad = tail_pad,
-            page = UNIKERNEL_VERIFIED_PAGE_BYTES,
+        return format_verified_rx_section(
+            UNIKERNEL_VERIFIED_6SLOT_BYTES,
+            diagnostic_mode.tampered_slot_index(),
+            &[
+                ("noble_resp_index_verified_rx", &svk.resp_index.text_bytes),
+                ("noble_fnv1a_verified_rx", &svk.fnv1a.text_bytes),
+                ("noble_bytes_eq_verified_rx", &svk.bytes_eq.text_bytes),
+                ("noble_cksum_verified_rx", &svk.cksum.text_bytes),
+                (
+                    "noble_virtio_consume_verified_rx",
+                    &svk.virtio_consume.text_bytes,
+                ),
+                (
+                    "noble_virtio_recycle_verified_rx",
+                    &svk.virtio_recycle.text_bytes,
+                ),
+            ],
+            Some(UNIKERNEL_VERIFIED_PAGE_BYTES - 6 * UNIKERNEL_VERIFIED_6SLOT_BYTES),
+            &[(
+                "noble_resp_cmd_router_verified_rx",
+                &svk.resp_cmd_router.text_bytes,
+            )],
         );
     }
+
     if let Some(sk) = six_kernels {
-        let mut ri_bytes = sk.resp_index.text_bytes.clone();
-        let mut fnv_bytes = sk.fnv1a.text_bytes.clone();
-        let mut eq_bytes = sk.bytes_eq.text_bytes.clone();
-        let mut ck_bytes = sk.cksum.text_bytes.clone();
-        let mut vc_bytes = sk.virtio_consume.text_bytes.clone();
-        let mut vr_bytes = sk.virtio_recycle.text_bytes.clone();
-        match diagnostic_mode.tampered_slot_index() {
-            Some(0) if !ri_bytes.is_empty() => ri_bytes[0] ^= 0x01,
-            Some(1) if !fnv_bytes.is_empty() => fnv_bytes[0] ^= 0x01,
-            Some(2) if !eq_bytes.is_empty() => eq_bytes[0] ^= 0x01,
-            Some(3) if !ck_bytes.is_empty() => ck_bytes[0] ^= 0x01,
-            Some(4) if !vc_bytes.is_empty() => vc_bytes[0] ^= 0x01,
-            Some(5) if !vr_bytes.is_empty() => vr_bytes[0] ^= 0x01,
-            _ => {}
-        }
-        let ri_asm = format_asm_byte_array(&ri_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
-        let fnv_asm = format_asm_byte_array(&fnv_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
-        let eq_asm = format_asm_byte_array(&eq_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
-        let ck_asm = format_asm_byte_array(&ck_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
-        let vc_asm = format_asm_byte_array(&vc_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
-        let vr_asm = format_asm_byte_array(&vr_bytes, UNIKERNEL_VERIFIED_6SLOT_BYTES, 0xCC);
-        let tail_pad = UNIKERNEL_VERIFIED_PAGE_BYTES - 6 * UNIKERNEL_VERIFIED_6SLOT_BYTES;
-        return format!(
-            r#".section .text.noble_verified, "ax", @progbits
-.p2align 12
-.globl noble_resp_index_verified_rx
-.type noble_resp_index_verified_rx, @function
-noble_resp_index_verified_rx:
-{ri_asm}
-.size noble_resp_index_verified_rx, {slot}
-
-.globl noble_fnv1a_verified_rx
-.type noble_fnv1a_verified_rx, @function
-noble_fnv1a_verified_rx:
-{fnv_asm}
-.size noble_fnv1a_verified_rx, {slot}
-
-.globl noble_bytes_eq_verified_rx
-.type noble_bytes_eq_verified_rx, @function
-noble_bytes_eq_verified_rx:
-{eq_asm}
-.size noble_bytes_eq_verified_rx, {slot}
-
-.globl noble_cksum_verified_rx
-.type noble_cksum_verified_rx, @function
-noble_cksum_verified_rx:
-{ck_asm}
-.size noble_cksum_verified_rx, {slot}
-
-.globl noble_virtio_consume_verified_rx
-.type noble_virtio_consume_verified_rx, @function
-noble_virtio_consume_verified_rx:
-{vc_asm}
-.size noble_virtio_consume_verified_rx, {slot}
-
-.globl noble_virtio_recycle_verified_rx
-.type noble_virtio_recycle_verified_rx, @function
-noble_virtio_recycle_verified_rx:
-{vr_asm}
-.size noble_virtio_recycle_verified_rx, {slot}
-
-  .fill {tail_pad}, 1, 0xcc
-"#,
-            slot = UNIKERNEL_VERIFIED_6SLOT_BYTES,
-            tail_pad = tail_pad,
+        return format_verified_rx_section(
+            UNIKERNEL_VERIFIED_6SLOT_BYTES,
+            diagnostic_mode.tampered_slot_index(),
+            &[
+                ("noble_resp_index_verified_rx", &sk.resp_index.text_bytes),
+                ("noble_fnv1a_verified_rx", &sk.fnv1a.text_bytes),
+                ("noble_bytes_eq_verified_rx", &sk.bytes_eq.text_bytes),
+                ("noble_cksum_verified_rx", &sk.cksum.text_bytes),
+                (
+                    "noble_virtio_consume_verified_rx",
+                    &sk.virtio_consume.text_bytes,
+                ),
+                (
+                    "noble_virtio_recycle_verified_rx",
+                    &sk.virtio_recycle.text_bytes,
+                ),
+            ],
+            Some(UNIKERNEL_VERIFIED_PAGE_BYTES - 6 * UNIKERNEL_VERIFIED_6SLOT_BYTES),
+            &[],
         );
     }
 
     if let Some(fk) = four_kernels {
-        let mut ri_bytes = fk.resp_index.text_bytes.clone();
-        let mut fnv_bytes = fk.fnv1a.text_bytes.clone();
-        let mut eq_bytes = fk.bytes_eq.text_bytes.clone();
-        let mut ck_bytes = fk.cksum.text_bytes.clone();
-        match diagnostic_mode.tampered_slot_index() {
-            Some(0) if !ri_bytes.is_empty() => ri_bytes[0] ^= 0x01,
-            Some(1) if !fnv_bytes.is_empty() => fnv_bytes[0] ^= 0x01,
-            Some(2) if !eq_bytes.is_empty() => eq_bytes[0] ^= 0x01,
-            Some(3) if !ck_bytes.is_empty() => ck_bytes[0] ^= 0x01,
-            _ => {}
-        }
-        let ri_asm = format_asm_byte_array(&ri_bytes, UNIKERNEL_VERIFIED_4SLOT_BYTES, 0xCC);
-        let fnv_asm = format_asm_byte_array(&fnv_bytes, UNIKERNEL_VERIFIED_4SLOT_BYTES, 0xCC);
-        let eq_asm = format_asm_byte_array(&eq_bytes, UNIKERNEL_VERIFIED_4SLOT_BYTES, 0xCC);
-        let ck_asm = format_asm_byte_array(&ck_bytes, UNIKERNEL_VERIFIED_4SLOT_BYTES, 0xCC);
-        return format!(
-            r#".section .text.noble_verified, "ax", @progbits
-.p2align 12
-.globl noble_resp_index_verified_rx
-.type noble_resp_index_verified_rx, @function
-noble_resp_index_verified_rx:
-{ri_asm}
-.size noble_resp_index_verified_rx, {slot}
-
-.globl noble_fnv1a_verified_rx
-.type noble_fnv1a_verified_rx, @function
-noble_fnv1a_verified_rx:
-{fnv_asm}
-.size noble_fnv1a_verified_rx, {slot}
-
-.globl noble_bytes_eq_verified_rx
-.type noble_bytes_eq_verified_rx, @function
-noble_bytes_eq_verified_rx:
-{eq_asm}
-.size noble_bytes_eq_verified_rx, {slot}
-
-.globl noble_cksum_verified_rx
-.type noble_cksum_verified_rx, @function
-noble_cksum_verified_rx:
-{ck_asm}
-.size noble_cksum_verified_rx, {slot}
-"#,
-            slot = UNIKERNEL_VERIFIED_4SLOT_BYTES
+        return format_verified_rx_section(
+            UNIKERNEL_VERIFIED_4SLOT_BYTES,
+            diagnostic_mode.tampered_slot_index(),
+            &[
+                ("noble_resp_index_verified_rx", &fk.resp_index.text_bytes),
+                ("noble_fnv1a_verified_rx", &fk.fnv1a.text_bytes),
+                ("noble_bytes_eq_verified_rx", &fk.bytes_eq.text_bytes),
+                ("noble_cksum_verified_rx", &fk.cksum.text_bytes),
+            ],
+            None,
+            &[],
         );
     }
 
     let k1 = k1.expect("k1 payload required in 2-slot mode");
     let k5 = k5.expect("k5 payload required in 2-slot mode");
+    let tamper_slot0 = (diagnostic_mode == UnikernelDiagnosticMode::TamperRxHash).then_some(0usize);
 
     if let Some(ri) = resp_index {
-        let mut ri_bytes = ri.text_bytes.clone();
-        if diagnostic_mode == UnikernelDiagnosticMode::TamperRxHash && !ri_bytes.is_empty() {
-            // Flip 1 single bit in the hardware-RX verified resp_index page while keeping expected
-            // BLAKE3 intact in .rodata so the live VM proves in-guest RX BLAKE3 tamper detection!
-            ri_bytes[0] ^= 0x01;
-        }
-        let ri_asm = format_asm_byte_array(&ri_bytes, UNIKERNEL_VERIFIED_SLOT_BYTES, 0xCC);
-        let k1_asm = format_asm_byte_array(&k1.text_bytes, UNIKERNEL_VERIFIED_SLOT_BYTES, 0xCC);
-        return format!(
-            r#".section .text.noble_verified, "ax", @progbits
-.p2align 12
-.globl noble_resp_index_verified_rx
-.type noble_resp_index_verified_rx, @function
-noble_resp_index_verified_rx:
-{ri_asm}
-.size noble_resp_index_verified_rx, {slot}
-
-.globl noble_k1_verified_rx
-.type noble_k1_verified_rx, @function
-noble_k1_verified_rx:
-{k1_asm}
-.size noble_k1_verified_rx, {slot}
-"#,
-            slot = UNIKERNEL_VERIFIED_SLOT_BYTES
+        return format_verified_rx_section(
+            UNIKERNEL_VERIFIED_SLOT_BYTES,
+            tamper_slot0,
+            &[
+                ("noble_resp_index_verified_rx", &ri.text_bytes),
+                ("noble_k1_verified_rx", &k1.text_bytes),
+            ],
+            None,
+            &[],
         );
     }
 
-    let mut k1_bytes = k1.text_bytes.clone();
-    if diagnostic_mode == UnikernelDiagnosticMode::TamperRxHash && !k1_bytes.is_empty() {
-        // Flip 1 single bit in the hardware-RX verified code page while keeping expected
-        // BLAKE3 intact in .rodata so the live VM proves in-guest RX BLAKE3 tamper detection!
-        k1_bytes[0] ^= 0x01;
-    }
-    let k1_asm = format_asm_byte_array(&k1_bytes, UNIKERNEL_VERIFIED_SLOT_BYTES, 0xCC);
-    let k5_asm = format_asm_byte_array(&k5.text_bytes, UNIKERNEL_VERIFIED_SLOT_BYTES, 0xCC);
-
-    format!(
-        r#".section .text.noble_verified, "ax", @progbits
-.p2align 12
-.globl noble_k1_verified_rx
-.type noble_k1_verified_rx, @function
-noble_k1_verified_rx:
-{k1_asm}
-.size noble_k1_verified_rx, {slot}
-
-.globl noble_k5_verified_rx
-.type noble_k5_verified_rx, @function
-noble_k5_verified_rx:
-{k5_asm}
-.size noble_k5_verified_rx, {slot}
-"#,
-        slot = UNIKERNEL_VERIFIED_SLOT_BYTES
+    format_verified_rx_section(
+        UNIKERNEL_VERIFIED_SLOT_BYTES,
+        tamper_slot0,
+        &[
+            ("noble_k1_verified_rx", &k1.text_bytes),
+            ("noble_k5_verified_rx", &k5.text_bytes),
+        ],
+        None,
+        &[],
     )
+}
+
+fn map_pcc_coded_err(
+    code: &'static str,
+    context: std::fmt::Arguments<'_>,
+    err_code: impl std::fmt::Display,
+    err_msg: impl std::fmt::Display,
+) -> PccElfError {
+    PccElfError::new(code, format!("{context} ({err_code}: {err_msg})"))
+}
+
+fn format_verified_rx_symbol(
+    sym_name: &str,
+    raw_bytes: &[u8],
+    tamper_first_byte: bool,
+    padded_size: usize,
+    page_align: bool,
+) -> String {
+    let mut bytes = raw_bytes.to_vec();
+    if tamper_first_byte && !bytes.is_empty() {
+        bytes[0] ^= 0x01;
+    }
+    let body_asm = format_asm_byte_array(&bytes, padded_size, 0xCC);
+    let align_prefix = if page_align { ".p2align 12\n" } else { "" };
+    format!(
+        "{align_prefix}.globl {sym_name}\n.type {sym_name}, @function\n{sym_name}:\n{body_asm}\n.size {sym_name}, {padded_size}\n"
+    )
+}
+
+fn format_verified_rx_section(
+    slot_size: usize,
+    tampered_slot: Option<usize>,
+    inline_slots: &[(&str, &[u8])],
+    tail_pad: Option<usize>,
+    page_aligned_slots: &[(&str, &[u8])],
+) -> String {
+    let mut out = String::from(".section .text.noble_verified, \"ax\", @progbits\n.p2align 12\n");
+    for (idx, (sym_name, bytes)) in inline_slots.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format_verified_rx_symbol(
+            sym_name,
+            bytes,
+            tampered_slot == Some(idx),
+            slot_size,
+            false,
+        ));
+    }
+    if let Some(pad) = tail_pad {
+        let _ = writeln!(out, "\n  .fill {pad}, 1, 0xcc");
+    }
+    for (offset, (sym_name, bytes)) in page_aligned_slots.iter().enumerate() {
+        let slot_idx = inline_slots.len() + offset;
+        out.push('\n');
+        out.push_str(&format_verified_rx_symbol(
+            sym_name,
+            bytes,
+            tampered_slot == Some(slot_idx),
+            UNIKERNEL_VERIFIED_PAGE_BYTES,
+            true,
+        ));
+    }
+    out
 }
 
 struct ConfigHeaderParams<'a> {
@@ -6211,21 +5980,19 @@ fn compile_embedded_regalloc_store_world_kernel(
 ) -> Result<VerifiedKernelPayload, PccElfError> {
     let reg = CalleeRegistry::with_builtin_proved_kernels();
     let parsed = parse_store_world_ssa(nssa_src, &reg).map_err(|e| {
-        PccElfError::new(
+        map_pcc_coded_err(
             "E_UNIKERNEL_BUILD_FAILED",
-            format!(
-                "failed parsing embedded {fn_name} ({}: {})",
-                e.code, e.message
-            ),
+            format_args!("failed parsing embedded {fn_name}"),
+            e.code,
+            &e.message,
         )
     })?;
     let art = compile_store_world_regalloc(&parsed).map_err(|e| {
-        PccElfError::new(
+        map_pcc_coded_err(
             "E_UNIKERNEL_BUILD_FAILED",
-            format!(
-                "failed regalloc-compiling embedded {fn_name} ({}: {})",
-                e.code, e.message
-            ),
+            format_args!("failed regalloc-compiling embedded {fn_name}"),
+            e.code,
+            &e.message,
         )
     })?;
     let elf_bytes = package_pic_text_as_elf64_so(fn_name, &art.text_bytes)?;
@@ -6240,12 +6007,11 @@ fn compile_embedded_os_store_world_kernel(
 ) -> Result<VerifiedKernelPayload, PccElfError> {
     let compiled =
         compile_store_world_ssa_with_sw_store(nssa_src, Some(fn_name), None).map_err(|e| {
-            PccElfError::new(
+            map_pcc_coded_err(
                 "E_UNIKERNEL_BUILD_FAILED",
-                format!(
-                    "failed compiling embedded {fn_name} ({}: {})",
-                    e.code, e.message
-                ),
+                format_args!("failed compiling embedded {fn_name}"),
+                e.code,
+                &e.message,
             )
         })?;
     load_and_verify_store_world_kernel(
@@ -6457,12 +6223,11 @@ pub fn run_build_noble_os(args: &BuildNobleOsArgs) -> Result<BuildUnikernelRecei
             None,
         )
         .map_err(|e| {
-            PccElfError::new(
+            map_pcc_coded_err(
                 "E_UNIKERNEL_BUILD_FAILED",
-                format!(
-                    "failed compiling embedded resp_cmd_router.nssa ({}: {})",
-                    e.code, e.message
-                ),
+                format_args!("failed compiling embedded resp_cmd_router.nssa"),
+                e.code,
+                &e.message,
             )
         })?;
         let expected = args

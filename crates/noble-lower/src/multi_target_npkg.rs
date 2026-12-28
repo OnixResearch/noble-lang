@@ -29,7 +29,7 @@ use serde::Serialize;
 
 use noble_ssa::identity::{canonical_blake3_domain, VerificationTier, DOMAIN_SPEC};
 use noble_ssa::ir::blake3_domain;
-use noble_ssa::nssa_call_ir::{CalleeRegistry, ScalarBinOp};
+use noble_ssa::nssa_call_ir::{CallError, CalleeRegistry, ScalarBinOp};
 use noble_ssa::nssa_store_world_ir::{
     parse_store_world_ssa, MemRegionClass, StoreWorldSsaProgram, StoreWorldStmt,
 };
@@ -230,6 +230,23 @@ enum SpecJsonFrame<'a> {
     Stmt(&'a StoreWorldStmt),
     Raw(&'static str),
     ForLoopTail { count_slot: usize, iter_slot: usize },
+}
+
+fn map_call_err(code: &'static str, context: &str, err: CallError) -> MultiTargetNpkgError {
+    MultiTargetNpkgError::new(code, format!("{context}: {}: {}", err.code, err.message))
+}
+
+fn compute_canonical_domain_digest<T: Serialize>(
+    domain: &str,
+    input: &T,
+    context: &str,
+) -> Result<String, MultiTargetNpkgError> {
+    canonical_blake3_domain(domain, input).map_err(|e| {
+        MultiTargetNpkgError::new(
+            "E_MULTI_TARGET_DIGEST_FAILED",
+            format!("{context}: {}: {}", e.code, e.message),
+        )
+    })
 }
 
 fn json_leaf<T: Serialize>(val: &T, ctx: &str) -> Result<String, MultiTargetNpkgError> {
@@ -505,12 +522,11 @@ fn compute_slice_blake3(slice: &MultiTargetSlice) -> Result<String, MultiTargetN
         lap_roundtrip_verified: *lap_roundtrip_verified,
         rtl_metadata: rtl_metadata.as_ref(),
     };
-    canonical_blake3_domain(MULTI_TARGET_SLICE_DOMAIN, &input).map_err(|e| {
-        MultiTargetNpkgError::new(
-            "E_MULTI_TARGET_DIGEST_FAILED",
-            format!("failed computing slice digest: {}: {}", e.code, e.message),
-        )
-    })
+    compute_canonical_domain_digest(
+        MULTI_TARGET_SLICE_DOMAIN,
+        &input,
+        "failed computing slice digest",
+    )
 }
 
 fn compute_bundle_blake3(
@@ -536,12 +552,11 @@ fn compute_bundle_blake3(
         nssa_source_blake3,
         slice_digests: pairs,
     };
-    canonical_blake3_domain(MULTI_TARGET_BUNDLE_DOMAIN, &input).map_err(|e| {
-        MultiTargetNpkgError::new(
-            "E_MULTI_TARGET_DIGEST_FAILED",
-            format!("failed computing bundle digest: {}: {}", e.code, e.message),
-        )
-    })
+    compute_canonical_domain_digest(
+        MULTI_TARGET_BUNDLE_DOMAIN,
+        &input,
+        "failed computing bundle digest",
+    )
 }
 
 fn make_slice(
@@ -972,9 +987,10 @@ fn lower_store_world_program_to_multi_target_npkg_v3(
 
     // 1. x86_64 (`T1_NATIVE_BYTES`, System V AMD64)
     let x86 = compile_store_world_regalloc(prog).map_err(|e| {
-        MultiTargetNpkgError::new(
+        map_call_err(
             "E_MULTI_TARGET_X86_LOWER_FAILED",
-            format!("x86_64 lowering failed: {}: {}", e.code, e.message),
+            "x86_64 lowering failed",
+            e,
         )
     })?;
     let x86_slice = make_slice(
@@ -1109,9 +1125,10 @@ pub fn lower_nssa_to_multi_target_npkg_v3(
 ) -> Result<MultiTargetNpkgBundle, MultiTargetNpkgError> {
     let reg = CalleeRegistry::with_builtin_proved_kernels();
     let prog = parse_store_world_ssa(nssa_src, &reg).map_err(|e| {
-        MultiTargetNpkgError::new(
+        map_call_err(
             "E_MULTI_TARGET_PARSE_FAILED",
-            format!("failed parsing .nssa source: {}: {}", e.code, e.message),
+            "failed parsing .nssa source",
+            e,
         )
     })?;
     let nssa_source_blake3 = blake3_domain(MULTI_TARGET_SSA_DOMAIN, nssa_src.as_bytes());
