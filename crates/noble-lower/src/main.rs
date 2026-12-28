@@ -100,7 +100,12 @@ use noble_lower::unikernel::{
 };
 use noble_lower::verify_elf::{verify_elf_file_with_expectations, VerifyElfExpectations};
 use noble_ssa::identity::VerificationTier;
-use noble_ssa::nssa_store_world_ir::parse_store_world_ssa;
+use noble_ssa::nssa_store_world_ir::{parse_store_world_ssa, MAX_STORE_WORLD_SSA_BYTES};
+use noble_store_core::fs_slot::{
+    read_regular_file_nofollow, reject_symlink_in_path, resolve_out_dir_path,
+    verify_existing_dir_no_symlinks, ReadRegularFileError,
+};
+use noble_store_core::local_disk::write_file_atomic_nofollow;
 use noble_verify_ext::flat_ssa_dag::MAX_FLAT_DAG_BYTES;
 use serde::{Deserialize, Serialize};
 
@@ -478,13 +483,43 @@ fn write_out_file_strict(path: &std::path::Path, bytes: &[u8]) -> Result<(), Str
     if path.as_os_str().is_empty() {
         return Err("output path must not be empty".to_string());
     }
-    if path.is_dir() {
-        return Err(format!(
-            "output path `{}` is a directory, not a file",
-            path.display()
-        ));
+    let resolved = resolve_out_dir_path(path)
+        .map_err(|e| format!("invalid output path `{}`: {e}", path.display()))?;
+    let parent = resolved.parent().ok_or_else(|| {
+        format!(
+            "output path `{}` has no parent directory",
+            resolved.display()
+        )
+    })?;
+    verify_existing_dir_no_symlinks(parent).map_err(|e| {
+        format!(
+            "invalid output parent directory `{}`: {e}",
+            parent.display()
+        )
+    })?;
+    reject_symlink_in_path(&resolved, true)
+        .map_err(|e| format!("symlink rejected for output path `{}`: {e}", path.display()))?;
+    match std::fs::symlink_metadata(&resolved) {
+        Ok(meta) if meta.is_dir() => {
+            return Err(format!(
+                "output path `{}` is a directory, not a file",
+                path.display()
+            ));
+        }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "output path `{}` is a symlink (rejected fail-closed)",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!("failed inspecting `{}`: {e}", path.display()));
+        }
     }
-    std::fs::write(path, bytes).map_err(|e| format!("failed writing `{}`: {e}", path.display()))
+    write_file_atomic_nofollow(&resolved, bytes)
+        .map_err(|e| format!("failed atomically writing `{}`: {e}", path.display()))
 }
 
 fn has_tv_suite_root(dir: &std::path::Path) -> bool {
@@ -1100,73 +1135,55 @@ fn run_opt_path_groupoid_cli(rest: &[String]) {
     }
 }
 
-fn read_bounded_regular_file(
+fn set_single_flag_once<T>(slot: &mut Option<T>, flag: &str, value: T) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate `{flag}` flag is not allowed"));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn read_input_file_nofollow(
     path: &std::path::Path,
     max_bytes: usize,
 ) -> Result<Vec<u8>, (&'static str, String)> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+    let resolved = resolve_out_dir_path(path).map_err(|e| {
         (
             "E_MULTI_TARGET_IO",
-            format!("failed inspecting `{}`: {e}", path.display()),
+            format!("invalid input path `{}`: {e}", path.display()),
         )
     })?;
-    let file_type = meta.file_type();
-    if file_type.is_symlink() || !file_type.is_file() {
-        return Err((
+    if let Some(parent) = resolved.parent() {
+        reject_symlink_in_path(parent, false).map_err(|e| {
+            (
+                "E_MULTI_TARGET_IO",
+                format!("symlink rejected in ancestor of `{}`: {e}", path.display()),
+            )
+        })?;
+    }
+    read_regular_file_nofollow(&resolved, max_bytes).map_err(|err| match err {
+        ReadRegularFileError::SymlinkAttack(msg) => ("E_MULTI_TARGET_IO", msg),
+        ReadRegularFileError::Other => (
             "E_MULTI_TARGET_IO",
             format!(
-                "input `{}` must be a regular file (symlinks and special files are rejected)",
+                "failed reading regular input file `{}` (must exist, be a regular non-symlink file, and be <= {max_bytes} bytes)",
                 path.display()
             ),
-        ));
-    }
-    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    if meta.len() > max_u64 {
-        return Err((
-            "E_MULTI_TARGET_NFD1_TOO_LARGE",
-            format!(
-                "NFD1 input `{}` size {} bytes exceeds MAX_FLAT_DAG_BYTES ({max_bytes})",
-                path.display(),
-                meta.len()
-            ),
-        ));
-    }
-    let file = std::fs::File::open(path).map_err(|e| {
+        ),
+    })
+}
+
+fn read_input_file_nofollow_utf8(
+    path: &std::path::Path,
+    max_bytes: usize,
+) -> Result<String, (&'static str, String)> {
+    let bytes = read_input_file_nofollow(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|e| {
         (
             "E_MULTI_TARGET_IO",
-            format!("failed opening `{}`: {e}", path.display()),
+            format!("input `{}` is not valid UTF-8: {e}", path.display()),
         )
-    })?;
-    let open_meta = file.metadata().map_err(|e| {
-        (
-            "E_MULTI_TARGET_IO",
-            format!("failed inspecting open handle `{}`: {e}", path.display()),
-        )
-    })?;
-    if !open_meta.file_type().is_file() {
-        return Err((
-            "E_MULTI_TARGET_IO",
-            format!("open handle `{}` is not a regular file", path.display()),
-        ));
-    }
-    let mut buf = Vec::new();
-    let limit = max_u64.saturating_add(1);
-    file.take(limit).read_to_end(&mut buf).map_err(|e| {
-        (
-            "E_MULTI_TARGET_IO",
-            format!("failed reading `{}`: {e}", path.display()),
-        )
-    })?;
-    if buf.len() > max_bytes {
-        return Err((
-            "E_MULTI_TARGET_NFD1_TOO_LARGE",
-            format!(
-                "NFD1 input `{}` exceeds MAX_FLAT_DAG_BYTES ({max_bytes})",
-                path.display()
-            ),
-        ));
-    }
-    Ok(buf)
+    })
 }
 
 fn run_pack_multi_target_cli(rest: &[String]) {
@@ -1191,33 +1208,45 @@ fn run_pack_multi_target_cli(rest: &[String]) {
             as_json = true;
             i += 1;
         } else if arg == "--ssa" || arg.starts_with("--ssa=") {
-            match parse_flag_value_strict(rest, &mut i, "--ssa") {
-                Ok(v) => ssa_path = Some(PathBuf::from(v)),
+            match parse_flag_value_strict(rest, &mut i, "--ssa")
+                .and_then(|v| set_single_flag_once(&mut ssa_path, "--ssa", PathBuf::from(v)))
+            {
+                Ok(()) => {}
                 Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
             }
         } else if arg == "--nfd1" || arg.starts_with("--nfd1=") {
-            match parse_flag_value_strict(rest, &mut i, "--nfd1") {
-                Ok(v) => nfd1_path = Some(PathBuf::from(v)),
+            match parse_flag_value_strict(rest, &mut i, "--nfd1")
+                .and_then(|v| set_single_flag_once(&mut nfd1_path, "--nfd1", PathBuf::from(v)))
+            {
+                Ok(()) => {}
                 Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
             }
         } else if arg == "--fn-name" || arg.starts_with("--fn-name=") {
-            match parse_flag_value_strict(rest, &mut i, "--fn-name") {
-                Ok(v) => fn_name_arg = Some(v),
+            match parse_flag_value_strict(rest, &mut i, "--fn-name")
+                .and_then(|v| set_single_flag_once(&mut fn_name_arg, "--fn-name", v))
+            {
+                Ok(()) => {}
                 Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
             }
         } else if arg == "--repo-root" || arg.starts_with("--repo-root=") {
-            match parse_flag_value_strict(rest, &mut i, "--repo-root") {
-                Ok(v) => repo_root_arg = Some(PathBuf::from(v)),
+            match parse_flag_value_strict(rest, &mut i, "--repo-root").and_then(|v| {
+                set_single_flag_once(&mut repo_root_arg, "--repo-root", PathBuf::from(v))
+            }) {
+                Ok(()) => {}
                 Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
             }
         } else if arg == "--out" || arg.starts_with("--out=") {
-            match parse_flag_value_strict(rest, &mut i, "--out") {
-                Ok(v) => out_path = Some(PathBuf::from(v)),
+            match parse_flag_value_strict(rest, &mut i, "--out")
+                .and_then(|v| set_single_flag_once(&mut out_path, "--out", PathBuf::from(v)))
+            {
+                Ok(()) => {}
                 Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
             }
         } else if arg == "--out-nfat" || arg.starts_with("--out-nfat=") {
-            match parse_flag_value_strict(rest, &mut i, "--out-nfat") {
-                Ok(v) => out_nfat_path = Some(PathBuf::from(v)),
+            match parse_flag_value_strict(rest, &mut i, "--out-nfat").and_then(|v| {
+                set_single_flag_once(&mut out_nfat_path, "--out-nfat", PathBuf::from(v))
+            }) {
+                Ok(()) => {}
                 Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
             }
         } else {
@@ -1235,10 +1264,19 @@ fn run_pack_multi_target_cli(rest: &[String]) {
             "--ssa and --nfd1 are mutually exclusive for pack-multi-target",
             2,
         ),
-        (None, Some(path)) => PackMultiTargetInput::Nfd1 {
-            path,
-            fn_name: fn_name_arg.unwrap_or_else(|| DEFAULT_NFD1_EXPORT_NAME.to_string()),
-        },
+        (None, Some(path)) => {
+            if repo_root_arg.is_some() {
+                emit_subcmd_error(
+                    "E_USAGE",
+                    "--repo-root cannot be combined with --nfd1 for pack-multi-target",
+                    2,
+                );
+            }
+            PackMultiTargetInput::Nfd1 {
+                path,
+                fn_name: fn_name_arg.unwrap_or_else(|| DEFAULT_NFD1_EXPORT_NAME.to_string()),
+            }
+        }
         (path, None) => {
             if fn_name_arg.is_some() {
                 emit_subcmd_error(
@@ -1256,7 +1294,7 @@ fn run_pack_multi_target_cli(rest: &[String]) {
 
     let (bundle, input_kind, nfd1_path_str) = match input {
         PackMultiTargetInput::Nfd1 { path, fn_name } => {
-            let nfd1_bytes = match read_bounded_regular_file(&path, MAX_FLAT_DAG_BYTES) {
+            let nfd1_bytes = match read_input_file_nofollow(&path, MAX_FLAT_DAG_BYTES) {
                 Ok(b) => b,
                 Err((code, msg)) => emit_subcmd_error(code, &msg, 1),
             };
@@ -1269,27 +1307,19 @@ fn run_pack_multi_target_cli(rest: &[String]) {
         }
         PackMultiTargetInput::Nssa { path, repo_root } => {
             let nssa_src = if let Some(ref p) = path {
-                match std::fs::read_to_string(p) {
+                match read_input_file_nofollow_utf8(p, MAX_STORE_WORLD_SSA_BYTES) {
                     Ok(s) => s,
-                    Err(e) => emit_subcmd_error(
-                        "E_MULTI_TARGET_IO",
-                        &format!("failed reading `{}`: {e}", p.display()),
-                        1,
-                    ),
+                    Err((code, msg)) => emit_subcmd_error(code, &msg, 1),
                 }
             } else if let Some(ref root) = repo_root {
                 let default_kernel = root.join("kernels/fleet/rising_tide_promotion_gate.nssa");
-                match std::fs::read_to_string(&default_kernel) {
+                match read_input_file_nofollow_utf8(&default_kernel, MAX_STORE_WORLD_SSA_BYTES) {
                     Ok(s) => s,
-                    Err(e) => emit_subcmd_error(
-                        "E_MULTI_TARGET_IO",
-                        &format!("failed reading `{}`: {e}", default_kernel.display()),
-                        1,
-                    ),
+                    Err((code, msg)) => emit_subcmd_error(code, &msg, 1),
                 }
             } else if let Ok(root) = resolve_repo_root_for_cli(None) {
                 let default_kernel = root.join("kernels/fleet/rising_tide_promotion_gate.nssa");
-                match std::fs::read_to_string(&default_kernel) {
+                match read_input_file_nofollow_utf8(&default_kernel, MAX_STORE_WORLD_SSA_BYTES) {
                     Ok(s) => s,
                     Err(_) => DEFAULT_MULTI_TARGET_NSSA_FALLBACK.to_string(),
                 }

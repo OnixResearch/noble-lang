@@ -16,9 +16,9 @@ use noble_lower::flat_dag_bridge::{
     TARGET_ARCH_X86_64_CANONICAL, TARGET_ARCH_X86_64_REGALLOC,
 };
 use noble_lower::multi_target_npkg::{
-    assemble_nfat_v3_slices, lower_nfd1_to_multi_target_npkg_v3,
+    assemble_nfat_v3_slices, compute_store_world_spec_id, lower_nfd1_to_multi_target_npkg_v3,
     lower_nfd1_to_multi_target_npkg_v3_with_export, lower_nssa_to_multi_target_npkg_v3,
-    verify_multi_target_bundle, MultiTargetSliceKind,
+    verify_multi_target_bundle, MultiTargetSliceKind, MULTI_TARGET_SPEC_SEM_ID,
 };
 use noble_lower::shared_ra::kits::riscv64::compile_store_world_ssa_to_riscv64;
 use noble_lower::shared_ra::regalloc::RegAllocPolicy;
@@ -27,8 +27,11 @@ use noble_lower::store_world_regalloc::compile_store_world_ssa_regalloc;
 use noble_lower::wasm_emit::{
     lower_store_world_source_to_wasm, validate_wasm_module_bytes, WasmEmitOptions, WasmImportPolicy,
 };
+use noble_ssa::identity::{canonical_blake3_domain, DOMAIN_SPEC};
 use noble_ssa::nssa_call_ir::CalleeRegistry;
-use noble_ssa::nssa_store_world_ir::parse_store_world_ssa as parse_noble_ssa_store_world;
+use noble_ssa::nssa_store_world_ir::{
+    parse_store_world_ssa as parse_noble_ssa_store_world, StoreWorldStmt as NobleStoreWorldStmt,
+};
 use noble_verify_ext::flat_ssa_dag::{
     FlatDagArena, E_FLAT_DAG_DIGEST_MISMATCH, E_FLAT_DAG_MAGIC, E_FLAT_DAG_ROOT_TYPE_MISMATCH,
     E_FLAT_DAG_TRAILING_BYTES, FLAT_DAG_NODE_DOMAIN, FLAT_DAG_WIRE_MAGIC,
@@ -38,6 +41,7 @@ use noble_verify_ext::noble_ssa_ast::{
     StoreWorldStmt,
 };
 use noble_verify_ext::refinement_types::{CanonicalRefinedType, RefinePrimType};
+use serde::Serialize;
 
 const REAL_OS_KERNELS: [&str; 5] = [
     "os_nvme_boot_init.nssa",
@@ -960,6 +964,369 @@ fn deep_left_skewed_sw_pair_spine_lifts_without_stack_overflow_on_2mib_thread() 
             assert_eq!(decoded.program.body().call_count(), 0);
         })
         .expect("spawn 2 MiB test thread");
+    handle
+        .join()
+        .expect("2 MiB thread must complete without stack overflow or panic");
+}
+
+#[test]
+fn verify_multi_target_bundle_rejects_residual_assumptions_lap_and_wasm_rtl_metadata_tamper() {
+    let src = read_os_kernel("os_nvme_boot_init.nssa");
+    let baseline = lower_nssa_to_multi_target_npkg_v3(&src).expect("lower baseline 5-target");
+    verify_multi_target_bundle(&baseline).expect("baseline verifies");
+
+    // 1. Tampering residual_assumptions without recomputing slice_blake3 fails digest check.
+    let mut tampered_assump = baseline.clone();
+    tampered_assump.slices[0]
+        .residual_assumptions
+        .push("InjectedExtraAssumption".to_string());
+    let err = verify_multi_target_bundle(&tampered_assump)
+        .expect_err("tampered residual_assumptions MUST fail slice digest check");
+    assert_eq!(err.code, "E_MULTI_TARGET_SLICE_DIGEST_MISMATCH");
+
+    // 2. Replacing required residual assumption fails tier honesty across ALL 5 targets.
+    for idx in 0..baseline.slices.len() {
+        let mut bad_tier = baseline.clone();
+        bad_tier.slices[idx].residual_assumptions = vec!["NonCanonicalDisclosure".to_string()];
+        let err = verify_multi_target_bundle(&bad_tier)
+            .expect_err("missing required per-target residual assumption MUST fail closed");
+        assert_eq!(
+            err.code, "E_MULTI_TARGET_DISHONEST_TIER",
+            "slice {} ({}) must reject missing required assumption",
+            idx, bad_tier.slices[idx].target_tag
+        );
+    }
+
+    // 3. Flipping lap_roundtrip_verified MUST fail slice digest check.
+    let mut tampered_lap = baseline.clone();
+    let a64_slice = tampered_lap
+        .slices
+        .iter_mut()
+        .find(|s| s.target == MultiTargetSliceKind::Aarch64)
+        .expect("aarch64 slice");
+    a64_slice.lap_roundtrip_verified = !a64_slice.lap_roundtrip_verified;
+    let err = verify_multi_target_bundle(&tampered_lap)
+        .expect_err("tampered lap_roundtrip_verified MUST fail slice digest check");
+    assert_eq!(err.code, "E_MULTI_TARGET_SLICE_DIGEST_MISMATCH");
+
+    // 4. Attaching rtl_metadata to Wasm32 MUST fail closed as malformed.
+    let mut wasm_with_rtl = baseline.clone();
+    let rtl_meta = baseline
+        .slices
+        .iter()
+        .find(|s| s.target == MultiTargetSliceKind::RtlVerilog)
+        .and_then(|s| s.rtl_metadata.clone())
+        .expect("rtl slice metadata");
+    let wasm_slice = wasm_with_rtl
+        .slices
+        .iter_mut()
+        .find(|s| s.target == MultiTargetSliceKind::Wasm32)
+        .expect("wasm32 slice");
+    wasm_slice.rtl_metadata = Some(rtl_meta);
+    let err = verify_multi_target_bundle(&wasm_with_rtl)
+        .expect_err("attaching rtl_metadata to Wasm32 MUST fail closed");
+    assert_eq!(err.code, "E_MULTI_TARGET_SLICE_MALFORMED");
+}
+
+#[test]
+fn compute_store_world_spec_id_iterative_matches_canonical_json_digest_bit_for_bit() {
+    #[derive(Serialize)]
+    struct ReferenceSpecPayload<'a> {
+        fn_name: &'a str,
+        arity: usize,
+        num_slots: usize,
+        ret_slot: usize,
+        pure_spec_ast: &'a NobleStoreWorldStmt,
+        spec_sem_id: &'a str,
+    }
+
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let rich_kernel = r#"
+@pre writable_const 0 128
+@pre readable_const 1 128
+fn spec_id_parity_all_ops(buf.u8 %dst, buf.u8 %src, %cnt: i64, %seed: i64) -> i64 {
+  %zero = const 0
+  %one = const 1
+  %mask = const 0x38
+  let mut %acc = copy %seed
+  if %cnt {
+    for %i in 0..%cnt {
+      %off = i64.and %i, %mask
+      %w_le = buf.load.u64 %src, %off
+      %w_be = buf.load_be.u64 %src, %off
+      %mix = i64.xor %w_le, %w_be
+      %acc = i64.add %acc, %mix
+      buf.store.u64 %dst, %off, %acc
+      buf.store_be.u64 %dst, %off, %mix
+      %stop = i64.eq %mix, %zero
+      break_if %stop
+    }
+  } else {
+    %acc = i64.add %acc, %one
+  }
+  ret %acc
+}
+"#;
+
+    let mut sources: Vec<String> = REAL_OS_KERNELS.iter().map(|k| read_os_kernel(k)).collect();
+    sources.push(rich_kernel.to_string());
+
+    for src in &sources {
+        let prog = parse_noble_ssa_store_world(src, &reg).expect("parse .nssa");
+        let iterative = compute_store_world_spec_id(&prog).expect("iterative spec_id");
+        let reference = canonical_blake3_domain(
+            DOMAIN_SPEC,
+            &ReferenceSpecPayload {
+                fn_name: prog.fn_name(),
+                arity: prog.arity(),
+                num_slots: prog.num_slots(),
+                ret_slot: prog.ret_slot(),
+                pure_spec_ast: prog.body(),
+                spec_sem_id: MULTI_TARGET_SPEC_SEM_ID,
+            },
+        )
+        .expect("reference canonical spec_id");
+        assert_eq!(
+            iterative,
+            reference,
+            "iterative spec_id must match canonical_blake3_domain bit-for-bit for `{}`",
+            prog.fn_name()
+        );
+    }
+}
+
+fn build_crafted_sw_nfd1(
+    arity: u32,
+    num_slots: u32,
+    frame_bytes: u32,
+    entry_pre_payload: Vec<u8>,
+) -> Vec<u8> {
+    const TAG_SW_SET_CONST: u8 = 0x21;
+    const TAG_SW_PROG_ROOT: u8 = 0x34;
+
+    let hash_node = |payload: &[u8]| -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(FLAT_DAG_NODE_DOMAIN.as_bytes());
+        h.update(&[0u8]);
+        h.update(payload);
+        *h.finalize().as_bytes()
+    };
+
+    // Node 0: SwSetConst { dst: 0, imm: 7 }
+    let mut set_const = Vec::with_capacity(13);
+    set_const.push(TAG_SW_SET_CONST);
+    set_const.extend_from_slice(&0u32.to_le_bytes());
+    set_const.extend_from_slice(&7u64.to_le_bytes());
+    let body_dig = hash_node(&set_const);
+
+    // Node 1: SwEntryPre (custom payload starting with TAG_SW_ENTRY_PRE = 0x30)
+    let entry_pre_dig = hash_node(&entry_pre_payload);
+
+    // Node 2: StoreWorldProgRoot
+    let mut root_wire = Vec::with_capacity(37);
+    let mut root_dig = Vec::with_capacity(93);
+    root_wire.push(TAG_SW_PROG_ROOT);
+    root_dig.push(TAG_SW_PROG_ROOT);
+    for word in [arity, num_slots, frame_bytes, 0u32] {
+        root_wire.extend_from_slice(&word.to_le_bytes());
+        root_dig.extend_from_slice(&word.to_le_bytes());
+    }
+    root_wire.extend_from_slice(&0u32.to_le_bytes()); // body = node 0
+    root_dig.extend_from_slice(&body_dig);
+    root_wire.extend_from_slice(&1u32.to_le_bytes()); // entry_pre = node 1
+    root_dig.extend_from_slice(&entry_pre_dig);
+    for _ in 0..3 {
+        root_wire.extend_from_slice(&0u32.to_le_bytes());
+        root_dig.extend_from_slice(&0u32.to_le_bytes());
+    }
+    let root_digest = hash_node(&root_dig);
+
+    let mut out = Vec::new();
+    out.extend_from_slice(FLAT_DAG_WIRE_MAGIC);
+    out.extend_from_slice(&3u32.to_le_bytes()); // node_count
+    out.extend_from_slice(&2u32.to_le_bytes()); // root_idx
+    out.extend_from_slice(&root_digest);
+    out.extend_from_slice(&set_const);
+    out.extend_from_slice(&entry_pre_payload);
+    out.extend_from_slice(&root_wire);
+    out
+}
+
+fn encode_sw_entry_pre_node(
+    readable_const: &[(u32, u64)],
+    writable_const: &[(u32, u64)],
+    readable_slices: &[(u32, u32, u64)],
+    writable_tables: &[(u32, u32, u64, u64)],
+    arg_bounds: &[(u32, u64, u64)],
+) -> Vec<u8> {
+    const TAG_SW_ENTRY_PRE: u8 = 0x30;
+    let mut buf = Vec::new();
+    buf.push(TAG_SW_ENTRY_PRE);
+    buf.push(1u8); // has_world_token = true
+    buf.extend_from_slice(
+        &u32::try_from(readable_const.len())
+            .expect("len")
+            .to_le_bytes(),
+    );
+    for &(a, n) in readable_const {
+        buf.extend_from_slice(&a.to_le_bytes());
+        buf.extend_from_slice(&n.to_le_bytes());
+    }
+    buf.extend_from_slice(
+        &u32::try_from(writable_const.len())
+            .expect("len")
+            .to_le_bytes(),
+    );
+    for &(a, n) in writable_const {
+        buf.extend_from_slice(&a.to_le_bytes());
+        buf.extend_from_slice(&n.to_le_bytes());
+    }
+    buf.extend_from_slice(
+        &u32::try_from(readable_slices.len())
+            .expect("len")
+            .to_le_bytes(),
+    );
+    for &(p, l, m) in readable_slices {
+        buf.extend_from_slice(&p.to_le_bytes());
+        buf.extend_from_slice(&l.to_le_bytes());
+        buf.extend_from_slice(&m.to_le_bytes());
+    }
+    buf.extend_from_slice(
+        &u32::try_from(writable_tables.len())
+            .expect("len")
+            .to_le_bytes(),
+    );
+    for &(p, c, stride, cap) in writable_tables {
+        buf.extend_from_slice(&p.to_le_bytes());
+        buf.extend_from_slice(&c.to_le_bytes());
+        buf.extend_from_slice(&stride.to_le_bytes());
+        buf.extend_from_slice(&cap.to_le_bytes());
+    }
+    buf.extend_from_slice(&u32::try_from(arg_bounds.len()).expect("len").to_le_bytes());
+    for &(a, lo, hi) in arg_bounds {
+        buf.extend_from_slice(&a.to_le_bytes());
+        buf.extend_from_slice(&lo.to_le_bytes());
+        buf.extend_from_slice(&hi.to_le_bytes());
+    }
+    buf
+}
+
+#[test]
+fn invalid_entry_pre_and_non_canonical_frame_bytes_via_nfd1_fail_closed() {
+    let empty_pre = encode_sw_entry_pre_node(&[], &[], &[], &[], &[]);
+
+    // Sanity: canonical frame_bytes=32 for num_slots=4 and valid entry_pre succeeds.
+    let valid_wire = build_crafted_sw_nfd1(1, 4, 32, empty_pre.clone());
+    decode_and_lift_nfd1_program(&valid_wire, "valid_entry").expect("canonical NFD1 lifts");
+
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "non-canonical frame_bytes=48 for num_slots=4",
+            build_crafted_sw_nfd1(1, 4, 48, empty_pre),
+        ),
+        (
+            "readable_const arg >= arity",
+            build_crafted_sw_nfd1(
+                1,
+                4,
+                32,
+                encode_sw_entry_pre_node(&[(1, 64)], &[], &[], &[], &[]),
+            ),
+        ),
+        (
+            "writable_const len >= 2^62",
+            build_crafted_sw_nfd1(
+                1,
+                4,
+                32,
+                encode_sw_entry_pre_node(&[], &[(0, 1u64 << 62)], &[], &[], &[]),
+            ),
+        ),
+        (
+            "readable_slices max_len >= 2^62",
+            build_crafted_sw_nfd1(
+                2,
+                4,
+                32,
+                encode_sw_entry_pre_node(&[], &[], &[(0, 1, 1u64 << 62)], &[], &[]),
+            ),
+        ),
+        (
+            "writable_tables ptr_arg >= arity",
+            build_crafted_sw_nfd1(
+                1,
+                4,
+                32,
+                encode_sw_entry_pre_node(&[], &[], &[], &[(1, 0, 8, 15)], &[]),
+            ),
+        ),
+        (
+            "writable_tables (max_cap + 1) >= 2^(62 - shift)",
+            build_crafted_sw_nfd1(
+                2,
+                4,
+                32,
+                encode_sw_entry_pre_node(&[], &[], &[], &[(0, 1, 8, (1u64 << 59) - 1)], &[]),
+            ),
+        ),
+        (
+            "arg_bounds lo > hi",
+            build_crafted_sw_nfd1(
+                1,
+                4,
+                32,
+                encode_sw_entry_pre_node(&[], &[], &[], &[], &[(0, 100, 50)]),
+            ),
+        ),
+    ];
+
+    for (label, wire) in cases {
+        let lift_err = decode_and_lift_nfd1_program(&wire, "bad_entry").expect_err(&format!(
+            "{label}: decode_and_lift_nfd1_program MUST fail closed"
+        ));
+        assert!(
+            lift_err.contains("E_FLAT_DAG_PROGRAM_INVALID") && lift_err.contains("E_SW_PARSE"),
+            "{label}: expected E_FLAT_DAG_PROGRAM_INVALID + E_SW_PARSE, got: {lift_err}"
+        );
+        let mt_err = lower_nfd1_to_multi_target_npkg_v3(&wire)
+            .expect_err(&format!("{label}: multi-target lowering MUST fail closed"));
+        assert_eq!(mt_err.code, "E_MULTI_TARGET_NFD1_DECODE_FAILED");
+    }
+}
+
+#[test]
+fn deep_left_skewed_sw_pair_spine_multi_target_no_stack_overflow_on_2mib_thread() {
+    const PAIR_DEPTH: usize = 3_500;
+    let deep_wire = build_deep_left_skewed_sw_pair_nfd1(PAIR_DEPTH);
+    let shallow_wire = build_deep_left_skewed_sw_pair_nfd1(32);
+
+    let handle = std::thread::Builder::new()
+        .name("nfd1-deep-multi-target-2mib".to_string())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let decoded = decode_and_lift_nfd1_program(&deep_wire, "deep_mt_entry")
+                .expect("deep spine lifts without stack overflow");
+            let spec_id = compute_store_world_spec_id(&decoded.program)
+                .expect("iterative spec_id must succeed on depth=3500 spine");
+            assert_eq!(spec_id.len(), 64);
+
+            // Exceeds MAX_RTL_STMT_NODES (4096): must reject cleanly without stack overflow.
+            let err = lower_nfd1_to_multi_target_npkg_v3(&deep_wire)
+                .expect_err("depth=3500 spine exceeds MAX_RTL_STMT_NODES and must fail cleanly");
+            assert_eq!(err.code, "E_MULTI_TARGET_UNSUPPORTED_OP");
+            assert!(
+                err.message.contains("4096"),
+                "expected MAX_RTL_STMT_NODES budget error, got: {}",
+                err.message
+            );
+
+            // Valid spine within MAX_RTL_STMT_NODES completes all 5 targets cleanly on 2 MiB stack.
+            let bundle = lower_nfd1_to_multi_target_npkg_v3(&shallow_wire)
+                .expect("depth=32 spine lowers across all 5 targets on 2 MiB stack");
+            verify_multi_target_bundle(&bundle).expect("depth=32 bundle verifies");
+            assert_eq!(bundle.slices.len(), 5);
+        })
+        .expect("spawn 2 MiB thread");
     handle
         .join()
         .expect("2 MiB thread must complete without stack overflow or panic");

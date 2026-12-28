@@ -733,3 +733,278 @@ fn cli_pack_multi_target_nfd1_bit_identical_and_fail_closed_e2e() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_pack_multi_target_rejects_symlink_outputs_and_ancestor_symlink_inputs() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = make_temp_dir("symlink-hardening");
+    let victim_dir = tmp.join("victim");
+    let real_in_dir = tmp.join("real_in");
+    std::fs::create_dir_all(&victim_dir).expect("create victim dir");
+    std::fs::create_dir_all(&real_in_dir).expect("create real_in dir");
+
+    let victim_out = victim_dir.join("victim_out.json");
+    let victim_nfat = victim_dir.join("victim_nfat.bin");
+    std::fs::write(&victim_out, b"VICTIM_OUT_SENTINEL").expect("write victim_out");
+    std::fs::write(&victim_nfat, b"VICTIM_NFAT_SENTINEL").expect("write victim_nfat");
+
+    let ssa_src = std::fs::read_to_string(repo_root().join("kernels/os/os_nvme_boot_init.nssa"))
+        .expect("read os_nvme_boot_init.nssa");
+    let ast_prog = parse_store_world_ssa(&ssa_src).expect("parse .nssa");
+    let arena = FlatDagArena::from_store_world_prog(&ast_prog).expect("lower to FlatDagArena");
+    let nfd1_wire = arena.encode_nfd1().expect("encode NFD1");
+
+    let valid_nfd1 = real_in_dir.join("valid.nfd1");
+    let valid_ssa = real_in_dir.join("valid.nssa");
+    std::fs::write(&valid_nfd1, &nfd1_wire).expect("write valid.nfd1");
+    std::fs::write(&valid_ssa, &ssa_src).expect("write valid.nssa");
+    let valid_nfd1_str = valid_nfd1.to_str().expect("UTF-8 nfd1 path");
+
+    // 1. Leaf symlink --out MUST fail closed without touching victim_out.
+    let link_out = tmp.join("link_out.json");
+    symlink(&victim_out, &link_out).expect("symlink --out");
+    let leaf_out_res = run_lower(&[
+        "pack-multi-target",
+        "--nfd1",
+        valid_nfd1_str,
+        "--out",
+        link_out.to_str().expect("UTF-8 link_out"),
+        "--json",
+    ]);
+    assert!(
+        !leaf_out_res.status.success(),
+        "leaf symlink --out MUST fail closed"
+    );
+    let leaf_out_err = String::from_utf8_lossy(&leaf_out_res.stderr);
+    assert!(
+        leaf_out_err.contains("E_IO"),
+        "expected E_IO for leaf symlink --out, got: {leaf_out_err}"
+    );
+    assert_eq!(
+        std::fs::read(&victim_out).expect("read victim_out"),
+        b"VICTIM_OUT_SENTINEL"
+    );
+
+    // 2. Leaf symlink --out-nfat MUST fail closed without touching victim_nfat.
+    let link_nfat = tmp.join("link_nfat.nfat");
+    symlink(&victim_nfat, &link_nfat).expect("symlink --out-nfat");
+    let leaf_nfat_res = run_lower(&[
+        "pack-multi-target",
+        "--nfd1",
+        valid_nfd1_str,
+        "--out-nfat",
+        link_nfat.to_str().expect("UTF-8 link_nfat"),
+        "--json",
+    ]);
+    assert!(
+        !leaf_nfat_res.status.success(),
+        "leaf symlink --out-nfat MUST fail closed"
+    );
+    let leaf_nfat_err = String::from_utf8_lossy(&leaf_nfat_res.stderr);
+    assert!(
+        leaf_nfat_err.contains("E_IO"),
+        "expected E_IO for leaf symlink --out-nfat, got: {leaf_nfat_err}"
+    );
+    assert_eq!(
+        std::fs::read(&victim_nfat).expect("read victim_nfat"),
+        b"VICTIM_NFAT_SENTINEL"
+    );
+
+    // 3. Ancestor symlink --out & --out-nfat MUST fail closed without writing inside victim_dir.
+    let sym_out_dir = tmp.join("sym_out_dir");
+    symlink(&victim_dir, &sym_out_dir).expect("symlink ancestor out dir");
+    let anc_out = sym_out_dir.join("escaped.json");
+    let anc_nfat = sym_out_dir.join("escaped.nfat");
+    let anc_out_res = run_lower(&[
+        "pack-multi-target",
+        "--nfd1",
+        valid_nfd1_str,
+        "--out",
+        anc_out.to_str().expect("UTF-8 anc_out"),
+        "--json",
+    ]);
+    assert!(
+        !anc_out_res.status.success(),
+        "ancestor symlink --out MUST fail closed"
+    );
+    assert!(!victim_dir.join("escaped.json").exists());
+
+    let anc_nfat_res = run_lower(&[
+        "pack-multi-target",
+        "--nfd1",
+        valid_nfd1_str,
+        "--out-nfat",
+        anc_nfat.to_str().expect("UTF-8 anc_nfat"),
+        "--json",
+    ]);
+    assert!(
+        !anc_nfat_res.status.success(),
+        "ancestor symlink --out-nfat MUST fail closed"
+    );
+    assert!(!victim_dir.join("escaped.nfat").exists());
+
+    // 4. Ancestor symlink --nfd1 AND leaf/ancestor symlink --ssa MUST fail closed.
+    let sym_in_dir = tmp.join("sym_in_dir");
+    symlink(&real_in_dir, &sym_in_dir).expect("symlink ancestor in dir");
+    let anc_nfd1 = sym_in_dir.join("valid.nfd1");
+    let anc_nfd1_res = run_lower(&[
+        "pack-multi-target",
+        "--nfd1",
+        anc_nfd1.to_str().expect("UTF-8 anc_nfd1"),
+        "--json",
+    ]);
+    assert!(
+        !anc_nfd1_res.status.success(),
+        "ancestor symlink --nfd1 MUST fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&anc_nfd1_res.stderr).contains("E_MULTI_TARGET_IO"),
+        "expected E_MULTI_TARGET_IO for ancestor symlink --nfd1"
+    );
+
+    let leaf_ssa_link = tmp.join("leaf_link.nssa");
+    symlink(&valid_ssa, &leaf_ssa_link).expect("symlink leaf --ssa");
+    for (label, ssa_arg) in [
+        ("leaf symlink --ssa", leaf_ssa_link),
+        ("ancestor symlink --ssa", sym_in_dir.join("valid.nssa")),
+    ] {
+        let res = run_lower(&[
+            "pack-multi-target",
+            "--ssa",
+            ssa_arg.to_str().expect("UTF-8 ssa_arg"),
+            "--json",
+        ]);
+        assert!(!res.status.success(), "{label} MUST fail closed");
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("E_MULTI_TARGET_IO"),
+            "expected E_MULTI_TARGET_IO for {label}, got: {stderr}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_pack_multi_target_rejects_duplicate_flags_and_nfd1_with_repo_root() {
+    let tmp = make_temp_dir("dup-flags");
+    let ssa_path = repo_root().join("kernels/os/os_nvme_boot_init.nssa");
+    let ssa_src = std::fs::read_to_string(&ssa_path).expect("read .nssa");
+    let ast_prog = parse_store_world_ssa(&ssa_src).expect("parse .nssa");
+    let arena = FlatDagArena::from_store_world_prog(&ast_prog).expect("lower to FlatDagArena");
+    let nfd1_path = tmp.join("dup_test.nfd1");
+    std::fs::write(&nfd1_path, arena.encode_nfd1().expect("encode NFD1")).expect("write .nfd1");
+
+    let nfd1_str = nfd1_path.to_str().expect("UTF-8 nfd1");
+    let ssa_str = ssa_path.to_str().expect("UTF-8 ssa");
+    let root = repo_root();
+    let root_str = root.to_str().expect("UTF-8 root");
+    let out_a = tmp.join("a.json");
+    let out_b = tmp.join("b.json");
+    let out_a_str = out_a.to_str().expect("UTF-8 out_a");
+    let out_b_str = out_b.to_str().expect("UTF-8 out_b");
+    let nfat_a = tmp.join("a.nfat");
+    let nfat_b = tmp.join("b.nfat");
+    let nfat_a_str = nfat_a.to_str().expect("UTF-8 nfat_a");
+    let nfat_b_str = nfat_b.to_str().expect("UTF-8 nfat_b");
+
+    let cases: Vec<(&str, Vec<&str>)> = vec![
+        (
+            "duplicate --nfd1",
+            vec![
+                "pack-multi-target",
+                "--nfd1",
+                nfd1_str,
+                "--nfd1",
+                nfd1_str,
+                "--json",
+            ],
+        ),
+        (
+            "duplicate --ssa",
+            vec![
+                "pack-multi-target",
+                "--ssa",
+                ssa_str,
+                "--ssa",
+                ssa_str,
+                "--json",
+            ],
+        ),
+        (
+            "duplicate --fn-name",
+            vec![
+                "pack-multi-target",
+                "--nfd1",
+                nfd1_str,
+                "--fn-name",
+                "foo",
+                "--fn-name",
+                "bar",
+                "--json",
+            ],
+        ),
+        (
+            "duplicate --out",
+            vec![
+                "pack-multi-target",
+                "--nfd1",
+                nfd1_str,
+                "--out",
+                out_a_str,
+                "--out",
+                out_b_str,
+                "--json",
+            ],
+        ),
+        (
+            "duplicate --out-nfat",
+            vec![
+                "pack-multi-target",
+                "--nfd1",
+                nfd1_str,
+                "--out-nfat",
+                nfat_a_str,
+                "--out-nfat",
+                nfat_b_str,
+                "--json",
+            ],
+        ),
+        (
+            "duplicate --repo-root",
+            vec![
+                "pack-multi-target",
+                "--repo-root",
+                root_str,
+                "--repo-root",
+                root_str,
+                "--json",
+            ],
+        ),
+        (
+            "--nfd1 with --repo-root",
+            vec![
+                "pack-multi-target",
+                "--nfd1",
+                nfd1_str,
+                "--repo-root",
+                root_str,
+                "--json",
+            ],
+        ),
+    ];
+
+    for (label, argv) in cases {
+        let out = run_lower(&argv);
+        assert!(!out.status.success(), "{label} MUST fail closed");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("E_USAGE"),
+            "{label}: expected E_USAGE, got: {stderr}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

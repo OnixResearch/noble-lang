@@ -131,6 +131,14 @@ impl MultiTargetSliceKind {
             Self::Aarch64 | Self::Riscv64 => 4,
         }
     }
+
+    pub const fn required_residual_assumption(self) -> &'static str {
+        match self {
+            Self::X86_64 | Self::Aarch64 | Self::Riscv64 => "OoOStepBoundOnly_NoCycleWcet",
+            Self::Wasm32 => "HostWasmJitOutsideLeanTcb",
+            Self::RtlVerilog => "PostSynthesisGateTimingOutsideLeanTcb",
+        }
+    }
 }
 
 /// Structured hardware synthesis metadata for the clocked IEEE 1364-2005 Verilog RTL slice.
@@ -192,26 +200,18 @@ pub struct MultiTargetNpkgBundle {
 }
 
 #[derive(Serialize)]
-struct CanonicalSpecPayload<'a> {
-    fn_name: &'a str,
-    arity: usize,
-    num_slots: usize,
-    ret_slot: usize,
-    pure_spec_ast: &'a StoreWorldStmt,
-    spec_sem_id: &'a str,
-}
-
-#[derive(Serialize)]
 struct CanonicalSliceDigestInput<'a> {
     spec_id: &'a str,
     target_tag: &'a str,
     abi_name: &'a str,
     fn_name: &'a str,
     verification_tier: VerificationTier,
+    residual_assumptions: &'a [String],
     payload_len: usize,
     payload_blake3: &'a str,
     static_stack_bound_bytes: usize,
     instruction_or_op_count: usize,
+    lap_roundtrip_verified: bool,
     rtl_metadata: Option<&'a RtlVerilogMetadata>,
 }
 
@@ -226,28 +226,251 @@ struct CanonicalBundleDigestInput<'a> {
     slice_digests: Vec<(&'a str, &'a str)>,
 }
 
+enum SpecJsonFrame<'a> {
+    Stmt(&'a StoreWorldStmt),
+    Raw(&'static str),
+    ForLoopTail { count_slot: usize, iter_slot: usize },
+}
+
+fn json_leaf<T: Serialize>(val: &T, ctx: &str) -> Result<String, MultiTargetNpkgError> {
+    serde_json::to_string(val).map_err(|e| {
+        MultiTargetNpkgError::new(
+            "E_MULTI_TARGET_SPEC_ID_FAILED",
+            format!("failed serializing canonical spec_id {ctx}: {e}"),
+        )
+    })
+}
+
+fn hash_call_stmt_canonical_json(
+    variant: &str,
+    dst: usize,
+    callee_idx: usize,
+    callee_hash: &impl Serialize,
+    args: &[usize],
+    hasher: &mut blake3::Hasher,
+) -> Result<(), MultiTargetNpkgError> {
+    let hash_json = json_leaf(callee_hash, "callee_hash")?;
+    hasher.update(format!("{{\"{variant}\":{{\"args\":[").as_bytes());
+    for (idx, arg) in args.iter().enumerate() {
+        if idx > 0 {
+            hasher.update(b",");
+        }
+        hasher.update(arg.to_string().as_bytes());
+    }
+    hasher.update(
+        format!("],\"callee_hash\":{hash_json},\"callee_idx\":{callee_idx},\"dst\":{dst}}}}}")
+            .as_bytes(),
+    );
+    Ok(())
+}
+
+/// Iteratively streams sorted-key canonical JSON of `StoreWorldStmt` into `hasher`, producing
+/// 100% bit-identical bytes to `canonical_json_bytes` with O(1) call-stack depth.
+fn hash_store_world_stmt_canonical_json(
+    root: &StoreWorldStmt,
+    hasher: &mut blake3::Hasher,
+) -> Result<(), MultiTargetNpkgError> {
+    let mut stack = vec![SpecJsonFrame::Stmt(root)];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            SpecJsonFrame::Raw(raw) => {
+                hasher.update(raw.as_bytes());
+            }
+            SpecJsonFrame::ForLoopTail {
+                count_slot,
+                iter_slot,
+            } => {
+                hasher.update(
+                    format!(",\"count_slot\":{count_slot},\"iter_slot\":{iter_slot}}}}}")
+                        .as_bytes(),
+                );
+            }
+            SpecJsonFrame::Stmt(stmt) => match stmt {
+                StoreWorldStmt::Nop => {
+                    hasher.update(b"\"Nop\"");
+                }
+                StoreWorldStmt::SetConst { dst, imm } => {
+                    hasher.update(
+                        format!("{{\"SetConst\":{{\"dst\":{dst},\"imm\":{imm}}}}}").as_bytes(),
+                    );
+                }
+                StoreWorldStmt::Copy { dst, src } => {
+                    hasher
+                        .update(format!("{{\"Copy\":{{\"dst\":{dst},\"src\":{src}}}}}").as_bytes());
+                }
+                StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
+                    let op_json = json_leaf(op, "BinOp.op")?;
+                    hasher.update(
+                        format!(
+                            "{{\"BinOp\":{{\"dst\":{dst},\"lhs\":{lhs},\"op\":{op_json},\"rhs\":{rhs}}}}}"
+                        )
+                        .as_bytes(),
+                    );
+                }
+                StoreWorldStmt::Load {
+                    rc,
+                    width,
+                    dst,
+                    base,
+                    idx,
+                } => {
+                    let rc_json = json_leaf(rc, "Load.rc")?;
+                    let width_json = json_leaf(width, "Load.width")?;
+                    hasher.update(
+                        format!(
+                            "{{\"Load\":{{\"base\":{base},\"dst\":{dst},\"idx\":{idx},\"rc\":{rc_json},\"width\":{width_json}}}}}"
+                        )
+                        .as_bytes(),
+                    );
+                }
+                StoreWorldStmt::LoadBE {
+                    rc,
+                    width,
+                    dst,
+                    base,
+                    idx,
+                } => {
+                    let rc_json = json_leaf(rc, "LoadBE.rc")?;
+                    let width_json = json_leaf(width, "LoadBE.width")?;
+                    hasher.update(
+                        format!(
+                            "{{\"LoadBE\":{{\"base\":{base},\"dst\":{dst},\"idx\":{idx},\"rc\":{rc_json},\"width\":{width_json}}}}}"
+                        )
+                        .as_bytes(),
+                    );
+                }
+                StoreWorldStmt::Store {
+                    rc,
+                    width,
+                    base,
+                    idx,
+                    val,
+                } => {
+                    let rc_json = json_leaf(rc, "Store.rc")?;
+                    let width_json = json_leaf(width, "Store.width")?;
+                    hasher.update(
+                        format!(
+                            "{{\"Store\":{{\"base\":{base},\"idx\":{idx},\"rc\":{rc_json},\"val\":{val},\"width\":{width_json}}}}}"
+                        )
+                        .as_bytes(),
+                    );
+                }
+                StoreWorldStmt::StoreBE {
+                    rc,
+                    width,
+                    base,
+                    idx,
+                    val,
+                } => {
+                    let rc_json = json_leaf(rc, "StoreBE.rc")?;
+                    let width_json = json_leaf(width, "StoreBE.width")?;
+                    hasher.update(
+                        format!(
+                            "{{\"StoreBE\":{{\"base\":{base},\"idx\":{idx},\"rc\":{rc_json},\"val\":{val},\"width\":{width_json}}}}}"
+                        )
+                        .as_bytes(),
+                    );
+                }
+                StoreWorldStmt::Call {
+                    dst,
+                    callee_idx,
+                    callee_hash,
+                    args,
+                } => {
+                    hash_call_stmt_canonical_json(
+                        "Call",
+                        *dst,
+                        *callee_idx,
+                        callee_hash,
+                        args,
+                        hasher,
+                    )?;
+                }
+                StoreWorldStmt::CallSW {
+                    dst,
+                    callee_idx,
+                    callee_hash,
+                    args,
+                } => {
+                    hash_call_stmt_canonical_json(
+                        "CallSW",
+                        *dst,
+                        *callee_idx,
+                        callee_hash,
+                        args,
+                        hasher,
+                    )?;
+                }
+                StoreWorldStmt::IfNz {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    hasher
+                        .update(format!("{{\"IfNz\":{{\"cond\":{cond},\"else_body\":").as_bytes());
+                    stack.push(SpecJsonFrame::Raw("}}"));
+                    stack.push(SpecJsonFrame::Stmt(then_body));
+                    stack.push(SpecJsonFrame::Raw(",\"then_body\":"));
+                    stack.push(SpecJsonFrame::Stmt(else_body));
+                }
+                StoreWorldStmt::ForLoop {
+                    count_slot,
+                    iter_slot,
+                    body,
+                } => {
+                    hasher.update(b"{\"ForLoop\":{\"body\":");
+                    stack.push(SpecJsonFrame::ForLoopTail {
+                        count_slot: *count_slot,
+                        iter_slot: *iter_slot,
+                    });
+                    stack.push(SpecJsonFrame::Stmt(body));
+                }
+                StoreWorldStmt::BreakIf { cond_slot } => {
+                    hasher.update(
+                        format!("{{\"BreakIf\":{{\"cond_slot\":{cond_slot}}}}}").as_bytes(),
+                    );
+                }
+                StoreWorldStmt::Pair(a, b) => {
+                    hasher.update(b"{\"Pair\":[");
+                    stack.push(SpecJsonFrame::Raw("]}"));
+                    stack.push(SpecJsonFrame::Stmt(b));
+                    stack.push(SpecJsonFrame::Raw(","));
+                    stack.push(SpecJsonFrame::Stmt(a));
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
 /// Computes the canonical target-agnostic Layer-1 `spec_id` =
-/// `BLAKE3("noble-spec/v1", canon{pure_spec_ast, spec_sem_id})` directly from the parsed AST.
+/// `BLAKE3("noble-spec/v1", canon{pure_spec_ast, spec_sem_id})` directly from the parsed AST
+/// via an iterative sorted-key JSON stream (O(1) call-stack depth on arbitrarily deep DAGs).
 pub fn compute_store_world_spec_id(
     prog: &StoreWorldSsaProgram,
 ) -> Result<String, MultiTargetNpkgError> {
-    let payload = CanonicalSpecPayload {
-        fn_name: prog.fn_name(),
-        arity: prog.arity(),
-        num_slots: prog.num_slots(),
-        ret_slot: prog.ret_slot(),
-        pure_spec_ast: prog.body(),
-        spec_sem_id: MULTI_TARGET_SPEC_SEM_ID,
-    };
-    canonical_blake3_domain(DOMAIN_SPEC, &payload).map_err(|e| {
-        MultiTargetNpkgError::new(
-            "E_MULTI_TARGET_SPEC_ID_FAILED",
-            format!(
-                "failed computing canonical spec_id: {}: {}",
-                e.code, e.message
-            ),
+    let fn_name_json = json_leaf(&prog.fn_name(), "fn_name")?;
+    let spec_sem_id_json = json_leaf(&MULTI_TARGET_SPEC_SEM_ID, "spec_sem_id")?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(DOMAIN_SPEC.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(
+        format!(
+            "{{\"arity\":{},\"fn_name\":{fn_name_json},\"num_slots\":{},\"pure_spec_ast\":",
+            prog.arity(),
+            prog.num_slots()
         )
-    })
+        .as_bytes(),
+    );
+    hash_store_world_stmt_canonical_json(prog.body(), &mut hasher)?;
+    hasher.update(
+        format!(
+            ",\"ret_slot\":{},\"spec_sem_id\":{spec_sem_id_json}}}",
+            prog.ret_slot()
+        )
+        .as_bytes(),
+    );
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 fn compute_slice_blake3(slice: &MultiTargetSlice) -> Result<String, MultiTargetNpkgError> {
@@ -258,14 +481,14 @@ fn compute_slice_blake3(slice: &MultiTargetSlice) -> Result<String, MultiTargetN
         spec_id,
         fn_name,
         verification_tier,
-        residual_assumptions: _,
+        residual_assumptions,
         payload_bytes: _,
         payload_len,
         payload_blake3,
         slice_blake3: _,
         static_stack_bound_bytes,
         instruction_or_op_count,
-        lap_roundtrip_verified: _,
+        lap_roundtrip_verified,
         rtl_metadata,
     } = slice;
     let input = CanonicalSliceDigestInput {
@@ -274,10 +497,12 @@ fn compute_slice_blake3(slice: &MultiTargetSlice) -> Result<String, MultiTargetN
         abi_name,
         fn_name,
         verification_tier: *verification_tier,
+        residual_assumptions,
         payload_len: *payload_len,
         payload_blake3,
         static_stack_bound_bytes: *static_stack_bound_bytes,
         instruction_or_op_count: *instruction_or_op_count,
+        lap_roundtrip_verified: *lap_roundtrip_verified,
         rtl_metadata: rtl_metadata.as_ref(),
     };
     canonical_blake3_domain(MULTI_TARGET_SLICE_DOMAIN, &input).map_err(|e| {
@@ -394,138 +619,196 @@ fn verilog_binop_expr(op: ScalarBinOp, lhs: usize, rhs: usize) -> String {
     }
 }
 
+enum RtlEmitFrame<'a> {
+    Stmt {
+        stmt: &'a StoreWorldStmt,
+        indent: usize,
+        loop_depth: usize,
+    },
+    ElseSeparator {
+        indent: usize,
+    },
+    EndBlock {
+        indent: usize,
+    },
+}
+
 fn emit_rtl_stmt(
-    stmt: &StoreWorldStmt,
+    root: &StoreWorldStmt,
     indent: usize,
     loop_depth: usize,
     stats: &mut RtlWalkStats,
     out: &mut String,
 ) -> Result<(), MultiTargetNpkgError> {
-    stats.nodes = stats.nodes.saturating_add(1);
-    if stats.nodes > MAX_RTL_STMT_NODES {
-        return Err(MultiTargetNpkgError::new(
-            "E_MULTI_TARGET_UNSUPPORTED_OP",
-            format!("RTL synthesis node budget ({MAX_RTL_STMT_NODES}) exceeded"),
-        ));
-    }
-    let pad = " ".repeat(indent);
-    match stmt {
-        StoreWorldStmt::Nop => {}
-        StoreWorldStmt::SetConst { dst, imm } => {
-            stats.comb_ops = stats.comb_ops.saturating_add(1);
-            let _ = writeln!(out, "{pad}slot[{dst}] = 64'h{imm:016x};");
-        }
-        StoreWorldStmt::Copy { dst, src } => {
-            stats.comb_ops = stats.comb_ops.saturating_add(1);
-            let _ = writeln!(out, "{pad}slot[{dst}] = slot[{src}];");
-        }
-        StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
-            stats.comb_ops = stats.comb_ops.saturating_add(1);
-            let expr = verilog_binop_expr(*op, *lhs, *rhs);
-            let _ = writeln!(out, "{pad}slot[{dst}] = {expr};");
-        }
-        StoreWorldStmt::Load {
-            rc,
-            width,
-            dst,
-            base,
-            idx,
-        }
-        | StoreWorldStmt::LoadBE {
-            rc,
-            width,
-            dst,
-            base,
-            idx,
-        } => {
-            if matches!(rc, MemRegionClass::MmioVolatile) {
-                return Err(MultiTargetNpkgError::new(
-                    "E_MULTI_TARGET_UNSUPPORTED_OP",
-                    "clocked RTL synthesis rejects volatile MMIO loads (host-bus side effect)",
-                ));
+    let mut stack = vec![RtlEmitFrame::Stmt {
+        stmt: root,
+        indent,
+        loop_depth,
+    }];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            RtlEmitFrame::ElseSeparator { indent } => {
+                let pad = " ".repeat(indent);
+                let _ = writeln!(out, "{pad}end else begin");
             }
-            stats.mem_ops = stats.mem_ops.saturating_add(1);
-            let _ = writeln!(
-                out,
-                "{pad}/* ram_load({width:?}) */ slot[{dst}] = ram_mem[(slot[{base}] + slot[{idx}]) & 12'hfff];"
-            );
-        }
-        StoreWorldStmt::Store {
-            rc,
-            width,
-            base,
-            idx,
-            val,
-        }
-        | StoreWorldStmt::StoreBE {
-            rc,
-            width,
-            base,
-            idx,
-            val,
-        } => {
-            if matches!(rc, MemRegionClass::MmioVolatile) {
-                return Err(MultiTargetNpkgError::new(
-                    "E_MULTI_TARGET_UNSUPPORTED_OP",
-                    "clocked RTL synthesis rejects volatile MMIO stores (host-bus side effect)",
-                ));
+            RtlEmitFrame::EndBlock { indent } => {
+                let pad = " ".repeat(indent);
+                let _ = writeln!(out, "{pad}end");
             }
-            stats.mem_ops = stats.mem_ops.saturating_add(1);
-            let _ = writeln!(
-                out,
-                "{pad}/* ram_store({width:?}) */ ram_mem[(slot[{base}] + slot[{idx}]) & 12'hfff] = slot[{val}];"
-            );
-        }
-        StoreWorldStmt::Call { .. } | StoreWorldStmt::CallSW { .. } => {
-            return Err(MultiTargetNpkgError::new(
-                "E_MULTI_TARGET_UNSUPPORTED_OP",
-                "clocked RTL synthesis requires leaf .nssa kernels (external Call/CallSW unsupported)",
-            ));
-        }
-        StoreWorldStmt::IfNz {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            stats.branches = stats.branches.saturating_add(1);
-            let _ = writeln!(out, "{pad}if (slot[{cond}] != 64'd0) begin");
-            emit_rtl_stmt(then_body, indent + 2, loop_depth, stats, out)?;
-            let _ = writeln!(out, "{pad}end else begin");
-            emit_rtl_stmt(else_body, indent + 2, loop_depth, stats, out)?;
-            let _ = writeln!(out, "{pad}end");
-        }
-        StoreWorldStmt::ForLoop {
-            count_slot,
-            iter_slot,
-            body,
-        } => {
-            let next_depth = loop_depth.saturating_add(1);
-            if next_depth > stats.max_loop_depth {
-                stats.max_loop_depth = next_depth;
+            RtlEmitFrame::Stmt {
+                stmt,
+                indent,
+                loop_depth,
+            } => {
+                stats.nodes = stats.nodes.saturating_add(1);
+                if stats.nodes > MAX_RTL_STMT_NODES {
+                    return Err(MultiTargetNpkgError::new(
+                        "E_MULTI_TARGET_UNSUPPORTED_OP",
+                        format!("RTL synthesis node budget ({MAX_RTL_STMT_NODES}) exceeded"),
+                    ));
+                }
+                let pad = " ".repeat(indent);
+                match stmt {
+                    StoreWorldStmt::Nop => {}
+                    StoreWorldStmt::SetConst { dst, imm } => {
+                        stats.comb_ops = stats.comb_ops.saturating_add(1);
+                        let _ = writeln!(out, "{pad}slot[{dst}] = 64'h{imm:016x};");
+                    }
+                    StoreWorldStmt::Copy { dst, src } => {
+                        stats.comb_ops = stats.comb_ops.saturating_add(1);
+                        let _ = writeln!(out, "{pad}slot[{dst}] = slot[{src}];");
+                    }
+                    StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
+                        stats.comb_ops = stats.comb_ops.saturating_add(1);
+                        let expr = verilog_binop_expr(*op, *lhs, *rhs);
+                        let _ = writeln!(out, "{pad}slot[{dst}] = {expr};");
+                    }
+                    StoreWorldStmt::Load {
+                        rc,
+                        width,
+                        dst,
+                        base,
+                        idx,
+                    }
+                    | StoreWorldStmt::LoadBE {
+                        rc,
+                        width,
+                        dst,
+                        base,
+                        idx,
+                    } => {
+                        if matches!(rc, MemRegionClass::MmioVolatile) {
+                            return Err(MultiTargetNpkgError::new(
+                                "E_MULTI_TARGET_UNSUPPORTED_OP",
+                                "clocked RTL synthesis rejects volatile MMIO loads (host-bus side effect)",
+                            ));
+                        }
+                        stats.mem_ops = stats.mem_ops.saturating_add(1);
+                        let _ = writeln!(
+                            out,
+                            "{pad}/* ram_load({width:?}) */ slot[{dst}] = ram_mem[(slot[{base}] + slot[{idx}]) & 12'hfff];"
+                        );
+                    }
+                    StoreWorldStmt::Store {
+                        rc,
+                        width,
+                        base,
+                        idx,
+                        val,
+                    }
+                    | StoreWorldStmt::StoreBE {
+                        rc,
+                        width,
+                        base,
+                        idx,
+                        val,
+                    } => {
+                        if matches!(rc, MemRegionClass::MmioVolatile) {
+                            return Err(MultiTargetNpkgError::new(
+                                "E_MULTI_TARGET_UNSUPPORTED_OP",
+                                "clocked RTL synthesis rejects volatile MMIO stores (host-bus side effect)",
+                            ));
+                        }
+                        stats.mem_ops = stats.mem_ops.saturating_add(1);
+                        let _ = writeln!(
+                            out,
+                            "{pad}/* ram_store({width:?}) */ ram_mem[(slot[{base}] + slot[{idx}]) & 12'hfff] = slot[{val}];"
+                        );
+                    }
+                    StoreWorldStmt::Call { .. } | StoreWorldStmt::CallSW { .. } => {
+                        return Err(MultiTargetNpkgError::new(
+                            "E_MULTI_TARGET_UNSUPPORTED_OP",
+                            "clocked RTL synthesis requires leaf .nssa kernels (external Call/CallSW unsupported)",
+                        ));
+                    }
+                    StoreWorldStmt::IfNz {
+                        cond,
+                        then_body,
+                        else_body,
+                    } => {
+                        stats.branches = stats.branches.saturating_add(1);
+                        let _ = writeln!(out, "{pad}if (slot[{cond}] != 64'd0) begin");
+                        let child_indent = indent.saturating_add(2);
+                        stack.push(RtlEmitFrame::EndBlock { indent });
+                        stack.push(RtlEmitFrame::Stmt {
+                            stmt: else_body,
+                            indent: child_indent,
+                            loop_depth,
+                        });
+                        stack.push(RtlEmitFrame::ElseSeparator { indent });
+                        stack.push(RtlEmitFrame::Stmt {
+                            stmt: then_body,
+                            indent: child_indent,
+                            loop_depth,
+                        });
+                    }
+                    StoreWorldStmt::ForLoop {
+                        count_slot,
+                        iter_slot,
+                        body,
+                    } => {
+                        let next_depth = loop_depth.saturating_add(1);
+                        if next_depth > stats.max_loop_depth {
+                            stats.max_loop_depth = next_depth;
+                        }
+                        let _ = writeln!(
+                            out,
+                            "{pad}for (slot[{iter_slot}] = 64'd0; slot[{iter_slot}] < slot[{count_slot}]; slot[{iter_slot}] = slot[{iter_slot}] + 64'd1) begin"
+                        );
+                        stack.push(RtlEmitFrame::EndBlock { indent });
+                        stack.push(RtlEmitFrame::Stmt {
+                            stmt: body,
+                            indent: indent.saturating_add(2),
+                            loop_depth: next_depth,
+                        });
+                    }
+                    StoreWorldStmt::BreakIf { cond_slot } => {
+                        if loop_depth == 0 {
+                            return Err(MultiTargetNpkgError::new(
+                                "E_MULTI_TARGET_UNSUPPORTED_OP",
+                                "break_if outside bounded ForLoop cannot be lowered to clocked RTL",
+                            ));
+                        }
+                        stats.branches = stats.branches.saturating_add(1);
+                        let _ = writeln!(
+                            out,
+                            "{pad}if (slot[{cond_slot}] != 64'd0) disable noble_loop_d{loop_depth};"
+                        );
+                    }
+                    StoreWorldStmt::Pair(a, b) => {
+                        stack.push(RtlEmitFrame::Stmt {
+                            stmt: b,
+                            indent,
+                            loop_depth,
+                        });
+                        stack.push(RtlEmitFrame::Stmt {
+                            stmt: a,
+                            indent,
+                            loop_depth,
+                        });
+                    }
+                }
             }
-            let _ = writeln!(
-                out,
-                "{pad}for (slot[{iter_slot}] = 64'd0; slot[{iter_slot}] < slot[{count_slot}]; slot[{iter_slot}] = slot[{iter_slot}] + 64'd1) begin"
-            );
-            emit_rtl_stmt(body, indent + 2, next_depth, stats, out)?;
-            let _ = writeln!(out, "{pad}end");
-        }
-        StoreWorldStmt::BreakIf { cond_slot } => {
-            if loop_depth == 0 {
-                return Err(MultiTargetNpkgError::new(
-                    "E_MULTI_TARGET_UNSUPPORTED_OP",
-                    "break_if outside bounded ForLoop cannot be lowered to clocked RTL",
-                ));
-            }
-            stats.branches = stats.branches.saturating_add(1);
-            let _ = writeln!(
-                out,
-                "{pad}if (slot[{cond_slot}] != 64'd0) disable noble_loop_d{loop_depth};"
-            );
-        }
-        StoreWorldStmt::Pair(a, b) => {
-            emit_rtl_stmt(a, indent, loop_depth, stats, out)?;
-            emit_rtl_stmt(b, indent, loop_depth, stats, out)?;
         }
     }
     Ok(())
@@ -664,6 +947,29 @@ fn lower_store_world_program_to_multi_target_npkg_v3(
     let fn_name = prog.fn_name().to_string();
     let arity = prog.arity();
 
+    // 5. clocked RTL Verilog (`T1_RTL_HARDWARE`, IEEE 1364-2005 synchronous module)
+    // Lower iteratively first so over-budget deep AST spines (> MAX_RTL_STMT_NODES) fail closed
+    // before invoking native ISA backends; slices remain ordered canonically below.
+    let (rtl_bytes, rtl_meta) = lower_store_world_to_clocked_rtl(prog, &spec_id)?;
+    let rtl_ops = rtl_meta
+        .comb_op_count
+        .saturating_add(rtl_meta.branch_count)
+        .saturating_add(rtl_meta.memory_op_count);
+    let rtl_slice = make_slice(
+        MultiTargetSliceKind::RtlVerilog,
+        "ieee1364_2005_clocked_valid_ready",
+        &spec_id,
+        &fn_name,
+        vec![MultiTargetSliceKind::RtlVerilog
+            .required_residual_assumption()
+            .to_string()],
+        rtl_bytes,
+        0,
+        rtl_ops,
+        false,
+        Some(rtl_meta),
+    )?;
+
     // 1. x86_64 (`T1_NATIVE_BYTES`, System V AMD64)
     let x86 = compile_store_world_regalloc(prog).map_err(|e| {
         MultiTargetNpkgError::new(
@@ -676,7 +982,9 @@ fn lower_store_world_program_to_multi_target_npkg_v3(
         "sysv_amd64",
         &spec_id,
         &fn_name,
-        vec!["OoOStepBoundOnly_NoCycleWcet".to_string()],
+        vec![MultiTargetSliceKind::X86_64
+            .required_residual_assumption()
+            .to_string()],
         x86.text_bytes,
         x86.static_stack_bound_bytes,
         x86.text_len,
@@ -703,7 +1011,9 @@ fn lower_store_world_program_to_multi_target_npkg_v3(
         "aapcs64",
         &spec_id,
         &fn_name,
-        vec!["OoOStepBoundOnly_NoCycleWcet".to_string()],
+        vec![MultiTargetSliceKind::Aarch64
+            .required_residual_assumption()
+            .to_string()],
         a64.bytes,
         a64_stack_bytes,
         a64_inst_count,
@@ -724,7 +1034,9 @@ fn lower_store_world_program_to_multi_target_npkg_v3(
         rv64.lowered.abi_name,
         &spec_id,
         &fn_name,
-        vec!["OoOStepBoundOnly_NoCycleWcet".to_string()],
+        vec![MultiTargetSliceKind::Riscv64
+            .required_residual_assumption()
+            .to_string()],
         rv64.lowered.text_bytes,
         rv64.lowered.peak_stack_bytes,
         rv64.lowered.inst_count,
@@ -751,31 +1063,14 @@ fn lower_store_world_program_to_multi_target_npkg_v3(
         "wasm32_mvp_linear_mem",
         &spec_id,
         &fn_name,
-        vec!["HostWasmJitOutsideLeanTcb".to_string()],
+        vec![MultiTargetSliceKind::Wasm32
+            .required_residual_assumption()
+            .to_string()],
         wasm.wasm_bytes,
         0,
         wasm_len,
         false,
         None,
-    )?;
-
-    // 5. clocked RTL Verilog (`T1_RTL_HARDWARE`, IEEE 1364-2005 synchronous module)
-    let (rtl_bytes, rtl_meta) = lower_store_world_to_clocked_rtl(prog, &spec_id)?;
-    let rtl_ops = rtl_meta
-        .comb_op_count
-        .saturating_add(rtl_meta.branch_count)
-        .saturating_add(rtl_meta.memory_op_count);
-    let rtl_slice = make_slice(
-        MultiTargetSliceKind::RtlVerilog,
-        "ieee1364_2005_clocked_valid_ready",
-        &spec_id,
-        &fn_name,
-        vec!["PostSynthesisGateTimingOutsideLeanTcb".to_string()],
-        rtl_bytes,
-        0,
-        rtl_ops,
-        false,
-        Some(rtl_meta),
     )?;
 
     let slices = vec![x86_slice, a64_slice, rv64_slice, wasm_slice, rtl_slice];
@@ -1000,10 +1295,25 @@ pub fn verify_multi_target_bundle(
                 ),
             ));
         }
-        if residual_assumptions.is_empty() {
+        if residual_assumptions.is_empty()
+            || residual_assumptions.iter().any(|r| r.trim().is_empty())
+        {
             return Err(MultiTargetNpkgError::new(
                 "E_MULTI_TARGET_DISHONEST_TIER",
                 format!("target `{target_tag}` must disclose non-empty residual_assumptions"),
+            ));
+        }
+        let required_assumption = target.required_residual_assumption();
+        if !residual_assumptions
+            .iter()
+            .any(|r| r == required_assumption)
+        {
+            return Err(MultiTargetNpkgError::new(
+                "E_MULTI_TARGET_DISHONEST_TIER",
+                format!(
+                    "target `{target_tag}` ({}) MUST disclose `{required_assumption}`",
+                    verification_tier.canonical_name()
+                ),
             ));
         }
         if payload_bytes.is_empty() || payload_bytes.len() != *payload_len {
@@ -1027,21 +1337,18 @@ pub fn verify_multi_target_bundle(
         }
         match target {
             MultiTargetSliceKind::Wasm32 => {
+                if rtl_metadata.is_some() {
+                    return Err(MultiTargetNpkgError::new(
+                        "E_MULTI_TARGET_SLICE_MALFORMED",
+                        "wasm32 slice must not carry rtl_metadata",
+                    ));
+                }
                 if payload_bytes.len() < WASM_MAGIC_HEADER.len()
                     || payload_bytes[..8] != WASM_MAGIC_HEADER
                 {
                     return Err(MultiTargetNpkgError::new(
                         "E_MULTI_TARGET_SLICE_MALFORMED",
                         "wasm32 slice missing canonical \\0asm\\x01\\0\\0\\0 header",
-                    ));
-                }
-                if !residual_assumptions
-                    .iter()
-                    .any(|r| r == "HostWasmJitOutsideLeanTcb")
-                {
-                    return Err(MultiTargetNpkgError::new(
-                        "E_MULTI_TARGET_DISHONEST_TIER",
-                        "wasm32 T2_PORTABLE_BYTECODE slice MUST disclose HostWasmJitOutsideLeanTcb",
                     ));
                 }
             }

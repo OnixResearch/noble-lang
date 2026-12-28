@@ -2928,6 +2928,82 @@ fn validate_sw_stmt_def_init_and_depth(
     Ok(())
 }
 
+fn validate_entry_pre(entry_pre: &StoreWorldEntryPre, arity: usize) -> Result<(), CallError> {
+    let StoreWorldEntryPre {
+        readable_const,
+        writable_const,
+        readable_slices,
+        writable_tables,
+        arg_bounds,
+        has_world_token: _,
+    } = entry_pre;
+    const MAX_EXTENT: u64 = 1u64 << 62;
+    let check_arg = |arg: usize, ctx: &str| -> Result<(), CallError> {
+        if arg >= 4 || arg >= arity {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("{ctx} arg index {arg} out of bounds for arity {arity} (must be < 4 and < arity)"),
+            ));
+        }
+        Ok(())
+    };
+    for &(arg, bytes) in readable_const {
+        check_arg(arg, "readable_const")?;
+        if bytes >= MAX_EXTENT {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("readable_const size {bytes} must be < 2^62"),
+            ));
+        }
+    }
+    for &(arg, bytes) in writable_const {
+        check_arg(arg, "writable_const")?;
+        if bytes >= MAX_EXTENT {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("writable_const size {bytes} must be < 2^62"),
+            ));
+        }
+    }
+    for &(ptr_arg, len_arg, max_len) in readable_slices {
+        check_arg(ptr_arg, "readable_slices.ptr_arg")?;
+        check_arg(len_arg, "readable_slices.len_arg")?;
+        if max_len >= MAX_EXTENT {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("readable_slices max_len {max_len} must be < 2^62"),
+            ));
+        }
+    }
+    for t in writable_tables {
+        let shift = t.stride_shift()?;
+        check_arg(t.ptr_arg, "writable_tables.ptr_arg")?;
+        check_arg(t.cap_arg, "writable_tables.cap_arg")?;
+        let max_slots = t.max_cap.checked_add(1).ok_or_else(|| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("writable_tables max_cap {} overflows u64 + 1", t.max_cap),
+            )
+        })?;
+        if max_slots >= (1u64 << (62usize.saturating_sub(shift))) {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("writable_tables (max_cap + 1) = {max_slots} must be < 2^(62 - {shift})"),
+            ));
+        }
+    }
+    for &(arg, lo, hi) in arg_bounds {
+        check_arg(arg, "arg_bounds")?;
+        if lo > hi {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("arg_bounds lo ({lo}) > hi ({hi})"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl TryFrom<RawStoreWorldSsaProgram> for StoreWorldSsaProgram {
     type Error = CallError;
 
@@ -2964,24 +3040,24 @@ impl TryFrom<RawStoreWorldSsaProgram> for StoreWorldSsaProgram {
                 format!("invalid slot layout num_slots={num_slots}, ret_slot={ret_slot}"),
             ));
         }
-        let min_frame_bytes = num_slots.checked_mul(8).ok_or_else(|| {
-            CallError::new(
-                "E_SW_PARSE",
-                format!("num_slots={num_slots} overflows byte frame calculation"),
-            )
-        })?;
-        if !frame_bytes.is_multiple_of(16)
-            || frame_bytes < min_frame_bytes
-            || frame_bytes > MAX_SW_FRAME_BYTES
-        {
+        let canonical_frame_bytes = num_slots
+            .checked_mul(8)
+            .and_then(|b| b.div_ceil(16).checked_mul(16))
+            .ok_or_else(|| {
+                CallError::new(
+                    "E_SW_PARSE",
+                    format!("num_slots={num_slots} overflows byte frame calculation"),
+                )
+            })?;
+        if frame_bytes != canonical_frame_bytes || frame_bytes > MAX_SW_FRAME_BYTES {
             return Err(CallError::new(
                 "E_SW_PARSE",
-                format!("invalid frame_bytes={frame_bytes} for num_slots={num_slots}"),
+                format!(
+                    "invalid frame_bytes={frame_bytes} for num_slots={num_slots} (expected canonical {canonical_frame_bytes})"
+                ),
             ));
         }
-        for t in &entry_pre.writable_tables {
-            let _ = t.stride_shift()?;
-        }
+        validate_entry_pre(&entry_pre, arity)?;
 
         // R9 P1 #1: Never trust deserialized builtin metadata (`canonical_name`, `origin.kind`,
         // `isa_required`, etc.); authenticate every builtin strictly by BLAKE3 against the
@@ -3068,9 +3144,7 @@ impl TryFrom<RawStoreWorldSsaProgram> for StoreWorldSsaProgram {
                     ),
                 ));
             }
-            for t in &imp.entry_pre.writable_tables {
-                let _ = t.stride_shift()?;
-            }
+            validate_entry_pre(&imp.entry_pre, imp.arity)?;
         }
         let total_callees =
             ((callees.len()).saturating_add(sw_callees.len())).saturating_add(sw_imports.len());
