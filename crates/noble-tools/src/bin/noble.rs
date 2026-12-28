@@ -89,7 +89,7 @@ use noble_verify_ext::recipe::{
     MAX_RECIPE_JSON_BYTES, NOBLE_RECIPE_SCHEMA_V1,
 };
 use noble_verify_ext::vcgen_refine_pipeline::AnnotatedNssaSpec;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 const SCHEMA_BUILD_VERIFIED_V1: &str = "noble.build-verified.v1";
@@ -654,11 +654,7 @@ fn cmd_version(args: &[String]) -> Result<(), CliError> {
     });
 
     match format {
-        OutputFormat::Json => {
-            let rendered = serde_json::to_string_pretty(&payload)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
-        }
+        OutputFormat::Json => emit_json_value(&payload)?,
         OutputFormat::Text => {
             println!("noble {NOBLE_VERSION}");
             println!(
@@ -690,12 +686,7 @@ fn cmd_spec(args: &[String]) -> Result<(), CliError> {
             SpecGuideFormat::Text => {
                 print!("{}", render_spec_guide_text(section));
             }
-            SpecGuideFormat::Json => {
-                let payload = render_spec_guide_json(section);
-                let rendered = serde_json::to_string_pretty(&payload)
-                    .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-                println!("{rendered}");
-            }
+            SpecGuideFormat::Json => emit_json_value(&render_spec_guide_json(section))?,
         },
     }
     Ok(())
@@ -745,9 +736,7 @@ fn cmd_schemas(args: &[String]) -> Result<(), CliError> {
                 "schema_count": schema_rows.len(),
                 "schemas": schema_rows,
             });
-            let rendered = serde_json::to_string_pretty(&out)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
+            emit_json_value(&out)?;
         }
         OutputFormat::Text => {
             println!(
@@ -1865,9 +1854,7 @@ fn cmd_inspect_npkg(args: &[String]) -> Result<(), CliError> {
                 "symbols": symbols_json,
                 "fat_slices": fat_slices_json,
             });
-            let rendered = serde_json::to_string_pretty(&out)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
+            emit_json_value(&out)?;
         }
         OutputFormat::Text => {
             println!("NPKG v3 Structural Inspection ({})", path.display());
@@ -2059,9 +2046,7 @@ fn cmd_inspect_unpkg(args: &[String]) -> Result<(), CliError> {
                 "symbols": symbols_json,
                 "fat_slices": fat_slices_json,
             });
-            let rendered = serde_json::to_string_pretty(&out)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
+            emit_json_value(&out)?;
         }
         OutputFormat::Text => {
             println!("UNPKG Structural Integrity Inspection ({})", path.display());
@@ -2358,9 +2343,7 @@ fn cmd_verify_manifest(args: &[String]) -> Result<(), CliError> {
                 "symbols": symbol_names,
                 "symbol_exec_offsets": symbol_offsets,
             });
-            let rendered = serde_json::to_string_pretty(&out)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
+            emit_json_value(&out)?;
         }
         OutputFormat::Text => {
             println!("VALID {SCHEMA_PINNED_SPEC_MANIFEST_V2}: {}", path.display());
@@ -2503,23 +2486,64 @@ fn parse_flag_value(
     Ok(None)
 }
 
-fn cmd_recipe_inspect(args: &[String]) -> Result<(), CliError> {
-    let mut recipe_path: Option<PathBuf> = None;
+fn encode_json_pretty<T: Serialize + ?Sized>(value: &T) -> Result<String, CliError> {
+    serde_json::to_string_pretty(value)
+        .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))
+}
+
+fn emit_json_value<T: Serialize + ?Sized>(value: &T) -> Result<(), CliError> {
+    let rendered = encode_json_pretty(value)?;
+    println!("{rendered}");
+    Ok(())
+}
+
+enum ValueFlagSlot<'a> {
+    Path(&'a mut Option<PathBuf>),
+    Str(&'a mut Option<String>),
+}
+
+fn parse_value_flags_and_json(
+    args: &[String],
+    cmd_name: &str,
+    mut slots: Vec<(&str, ValueFlagSlot<'_>)>,
+) -> Result<OutputFormat, CliError> {
     let mut format = OutputFormat::Text;
     let mut i = 0usize;
     while i < args.len() {
-        if let Some(val) = parse_flag_value(args, &mut i, "--recipe")? {
-            recipe_path = Some(PathBuf::from(val));
-        } else if args[i] == "--json" {
+        let mut matched = false;
+        for (flag, slot) in &mut slots {
+            if let Some(val) = parse_flag_value(args, &mut i, flag)? {
+                match slot {
+                    ValueFlagSlot::Path(dst) => **dst = Some(PathBuf::from(val)),
+                    ValueFlagSlot::Str(dst) => **dst = Some(val),
+                }
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            continue;
+        }
+        if args[i] == "--json" {
             format = OutputFormat::Json;
             i += 1;
         } else {
             return Err(CliError::usage(format!(
-                "unknown argument `{}` for `noble recipe inspect`",
+                "unknown argument `{}` for `{cmd_name}`",
                 args[i]
             )));
         }
     }
+    Ok(format)
+}
+
+fn cmd_recipe_inspect(args: &[String]) -> Result<(), CliError> {
+    let mut recipe_path: Option<PathBuf> = None;
+    let format = parse_value_flags_and_json(
+        args,
+        "noble recipe inspect",
+        vec![("--recipe", ValueFlagSlot::Path(&mut recipe_path))],
+    )?;
     let path = recipe_path
         .ok_or_else(|| CliError::usage("usage: noble recipe inspect --recipe <PATH> [--json]"))?;
 
@@ -2568,9 +2592,7 @@ fn cmd_recipe_inspect(args: &[String]) -> Result<(), CliError> {
                 "execution_admitted": false,
                 "notice": NOTICE,
             });
-            let rendered = serde_json::to_string_pretty(&out)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
+            emit_json_value(&out)?;
         }
         OutputFormat::Text => {
             println!("Noble Recipe Inspection ({})", path.display());
@@ -2598,23 +2620,14 @@ fn cmd_recipe_inspect(args: &[String]) -> Result<(), CliError> {
 fn cmd_recipe_cutoff(args: &[String]) -> Result<(), CliError> {
     let mut old_path: Option<PathBuf> = None;
     let mut new_path: Option<PathBuf> = None;
-    let mut format = OutputFormat::Text;
-    let mut i = 0usize;
-    while i < args.len() {
-        if let Some(val) = parse_flag_value(args, &mut i, "--old")? {
-            old_path = Some(PathBuf::from(val));
-        } else if let Some(val) = parse_flag_value(args, &mut i, "--new")? {
-            new_path = Some(PathBuf::from(val));
-        } else if args[i] == "--json" {
-            format = OutputFormat::Json;
-            i += 1;
-        } else {
-            return Err(CliError::usage(format!(
-                "unknown argument `{}` for `noble recipe cutoff`",
-                args[i]
-            )));
-        }
-    }
+    let format = parse_value_flags_and_json(
+        args,
+        "noble recipe cutoff",
+        vec![
+            ("--old", ValueFlagSlot::Path(&mut old_path)),
+            ("--new", ValueFlagSlot::Path(&mut new_path)),
+        ],
+    )?;
     let old_file = old_path.ok_or_else(|| {
         CliError::usage("usage: noble recipe cutoff --old <RECIPE_A> --new <RECIPE_B> [--json]")
     })?;
@@ -2646,9 +2659,7 @@ fn cmd_recipe_cutoff(args: &[String]) -> Result<(), CliError> {
                 "detail": detail,
                 "execution_admitted": false,
             });
-            let rendered = serde_json::to_string_pretty(&out)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
+            emit_json_value(&out)?;
         }
         OutputFormat::Text => {
             println!("Noble 4-Layer Semantic Early Cutoff");
@@ -2669,29 +2680,20 @@ fn cmd_recipe_verify(args: &[String]) -> Result<(), CliError> {
     let mut output_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut toolchain_blake3: Option<String> = None;
-    let mut format = OutputFormat::Text;
-    let mut i = 0usize;
-    while i < args.len() {
-        if let Some(val) = parse_flag_value(args, &mut i, "--recipe")? {
-            recipe_path = Some(PathBuf::from(val));
-        } else if let Some(val) = parse_flag_value(args, &mut i, "--input")? {
-            input_path = Some(PathBuf::from(val));
-        } else if let Some(val) = parse_flag_value(args, &mut i, "--output")? {
-            output_path = Some(PathBuf::from(val));
-        } else if let Some(val) = parse_flag_value(args, &mut i, "--out")? {
-            out_path = Some(PathBuf::from(val));
-        } else if let Some(val) = parse_flag_value(args, &mut i, "--toolchain-blake3")? {
-            toolchain_blake3 = Some(val);
-        } else if args[i] == "--json" {
-            format = OutputFormat::Json;
-            i += 1;
-        } else {
-            return Err(CliError::usage(format!(
-                "unknown argument `{}` for `noble recipe verify`",
-                args[i]
-            )));
-        }
-    }
+    let format = parse_value_flags_and_json(
+        args,
+        "noble recipe verify",
+        vec![
+            ("--recipe", ValueFlagSlot::Path(&mut recipe_path)),
+            ("--input", ValueFlagSlot::Path(&mut input_path)),
+            ("--output", ValueFlagSlot::Path(&mut output_path)),
+            ("--out", ValueFlagSlot::Path(&mut out_path)),
+            (
+                "--toolchain-blake3",
+                ValueFlagSlot::Str(&mut toolchain_blake3),
+            ),
+        ],
+    )?;
 
     let recipe_file = recipe_path.ok_or_else(|| {
         CliError::usage(
@@ -2835,9 +2837,7 @@ fn cmd_recipe_verify(args: &[String]) -> Result<(), CliError> {
                 "cutoff_detail": detail,
                 "execution_admitted": false,
             });
-            let rendered = serde_json::to_string_pretty(&out)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
+            emit_json_value(&out)?;
         }
         OutputFormat::Text => {
             println!("VERIFIED noble-recipe/v1 ({replayed_mode})");
@@ -2867,35 +2867,23 @@ fn cmd_recipe_replay_alpha(args: &[String]) -> Result<(), CliError> {
     let mut toolchain_blake3: Option<String> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut recipe_out_path: Option<PathBuf> = None;
-    let mut format = OutputFormat::Text;
-    let mut i = 0usize;
-    while i < args.len() {
-        if let Some(val) = parse_flag_value(args, &mut i, "--input")? {
-            input_path = Some(PathBuf::from(val));
-        } else if let Some(val) = parse_flag_value(args, &mut i, "--from")? {
-            from_ident = Some(val);
-        } else if let Some(val) = parse_flag_value(args, &mut i, "--to")? {
-            to_ident = Some(val);
-        } else if let Some(val) = parse_flag_value(args, &mut i, "--contract-id")? {
-            contract_id = Some(val);
-        } else if let Some(val) = parse_flag_value(args, &mut i, "--abi-id")? {
-            abi_id = Some(val);
-        } else if let Some(val) = parse_flag_value(args, &mut i, "--toolchain-blake3")? {
-            toolchain_blake3 = Some(val);
-        } else if let Some(val) = parse_flag_value(args, &mut i, "--out")? {
-            out_path = Some(PathBuf::from(val));
-        } else if let Some(val) = parse_flag_value(args, &mut i, "--recipe-out")? {
-            recipe_out_path = Some(PathBuf::from(val));
-        } else if args[i] == "--json" {
-            format = OutputFormat::Json;
-            i += 1;
-        } else {
-            return Err(CliError::usage(format!(
-                "unknown argument `{}` for `noble recipe replay-alpha`",
-                args[i]
-            )));
-        }
-    }
+    let format = parse_value_flags_and_json(
+        args,
+        "noble recipe replay-alpha",
+        vec![
+            ("--input", ValueFlagSlot::Path(&mut input_path)),
+            ("--from", ValueFlagSlot::Str(&mut from_ident)),
+            ("--to", ValueFlagSlot::Str(&mut to_ident)),
+            ("--contract-id", ValueFlagSlot::Str(&mut contract_id)),
+            ("--abi-id", ValueFlagSlot::Str(&mut abi_id)),
+            (
+                "--toolchain-blake3",
+                ValueFlagSlot::Str(&mut toolchain_blake3),
+            ),
+            ("--out", ValueFlagSlot::Path(&mut out_path)),
+            ("--recipe-out", ValueFlagSlot::Path(&mut recipe_out_path)),
+        ],
+    )?;
 
     let in_file = input_path.ok_or_else(|| {
         CliError::usage(
@@ -3013,9 +3001,7 @@ fn cmd_recipe_replay_alpha(args: &[String]) -> Result<(), CliError> {
                 "execution_admitted": false,
                 "recipe": recipe_val,
             });
-            let rendered = serde_json::to_string_pretty(&out)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
+            emit_json_value(&out)?;
         }
         OutputFormat::Text => {
             println!("ALPHA-RENAMED .nssa (noble-recipe/v1)");
@@ -3164,25 +3150,18 @@ fn cmd_npkg_diff(args: &[String]) -> Result<(), CliError> {
     let mut old_path: Option<PathBuf> = None;
     let mut new_path: Option<PathBuf> = None;
     let mut required_contract_id: Option<String> = None;
-    let mut format = OutputFormat::Text;
-    let mut i = 0usize;
-    while i < args.len() {
-        if let Some(val) = parse_flag_value(args, &mut i, "--old")? {
-            old_path = Some(PathBuf::from(val));
-        } else if let Some(val) = parse_flag_value(args, &mut i, "--new")? {
-            new_path = Some(PathBuf::from(val));
-        } else if let Some(val) = parse_flag_value(args, &mut i, "--required-contract-id")? {
-            required_contract_id = Some(val);
-        } else if args[i] == "--json" {
-            format = OutputFormat::Json;
-            i += 1;
-        } else {
-            return Err(CliError::usage(format!(
-                "unknown argument `{}` for `noble npkg diff`",
-                args[i]
-            )));
-        }
-    }
+    let format = parse_value_flags_and_json(
+        args,
+        "noble npkg diff",
+        vec![
+            ("--old", ValueFlagSlot::Path(&mut old_path)),
+            ("--new", ValueFlagSlot::Path(&mut new_path)),
+            (
+                "--required-contract-id",
+                ValueFlagSlot::Str(&mut required_contract_id),
+            ),
+        ],
+    )?;
     let old_file = old_path.ok_or_else(|| {
         CliError::usage(
             "usage: noble npkg diff --old <A.npkg> --new <B.npkg> [--required-contract-id <64-HEX>] [--json]",
@@ -3333,9 +3312,7 @@ fn cmd_npkg_diff(args: &[String]) -> Result<(), CliError> {
                 "execution_admitted": false,
                 "notice": NOTICE,
             });
-            let rendered = serde_json::to_string_pretty(&out)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
+            emit_json_value(&out)?;
         }
         OutputFormat::Text => {
             println!("Noble .npkg 4-Layer Semantic Diff");
@@ -3369,25 +3346,18 @@ fn cmd_npkg_reproduce(args: &[String]) -> Result<(), CliError> {
     let mut npkg_path: Option<PathBuf> = None;
     let mut source_path: Option<PathBuf> = None;
     let mut toolchain_blake3: Option<String> = None;
-    let mut format = OutputFormat::Text;
-    let mut i = 0usize;
-    while i < args.len() {
-        if let Some(val) = parse_flag_value(args, &mut i, "--npkg")? {
-            npkg_path = Some(PathBuf::from(val));
-        } else if let Some(val) = parse_flag_value(args, &mut i, "--source")? {
-            source_path = Some(PathBuf::from(val));
-        } else if let Some(val) = parse_flag_value(args, &mut i, "--toolchain-blake3")? {
-            toolchain_blake3 = Some(val);
-        } else if args[i] == "--json" {
-            format = OutputFormat::Json;
-            i += 1;
-        } else {
-            return Err(CliError::usage(format!(
-                "unknown argument `{}` for `noble npkg reproduce`",
-                args[i]
-            )));
-        }
-    }
+    let format = parse_value_flags_and_json(
+        args,
+        "noble npkg reproduce",
+        vec![
+            ("--npkg", ValueFlagSlot::Path(&mut npkg_path)),
+            ("--source", ValueFlagSlot::Path(&mut source_path)),
+            (
+                "--toolchain-blake3",
+                ValueFlagSlot::Str(&mut toolchain_blake3),
+            ),
+        ],
+    )?;
     let npkg_file = npkg_path.ok_or_else(|| {
         CliError::usage(
             "usage: noble npkg reproduce --npkg <PKG.npkg> --source <SRC.nssa> --toolchain-blake3 <64-HEX> [--json]",
@@ -3622,9 +3592,7 @@ fn cmd_npkg_reproduce(args: &[String]) -> Result<(), CliError> {
                 "execution_admitted": false,
                 "notice": NOTICE,
             });
-            let rendered = serde_json::to_string_pretty(&out)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
+            emit_json_value(&out)?;
         }
         OutputFormat::Text => {
             println!(
@@ -3678,21 +3646,11 @@ fn cmd_npkg_reproduce(args: &[String]) -> Result<(), CliError> {
 
 fn cmd_npkg_inspect_witness(args: &[String]) -> Result<(), CliError> {
     let mut npkg_path: Option<PathBuf> = None;
-    let mut format = OutputFormat::Text;
-    let mut i = 0usize;
-    while i < args.len() {
-        if let Some(val) = parse_flag_value(args, &mut i, "--npkg")? {
-            npkg_path = Some(PathBuf::from(val));
-        } else if args[i] == "--json" {
-            format = OutputFormat::Json;
-            i += 1;
-        } else {
-            return Err(CliError::usage(format!(
-                "unknown argument `{}` for `noble npkg inspect-witness`",
-                args[i]
-            )));
-        }
-    }
+    let format = parse_value_flags_and_json(
+        args,
+        "noble npkg inspect-witness",
+        vec![("--npkg", ValueFlagSlot::Path(&mut npkg_path))],
+    )?;
     let npkg_file = npkg_path.ok_or_else(|| {
         CliError::usage("usage: noble npkg inspect-witness --npkg <PKG.npkg> [--json]")
     })?;
@@ -3859,9 +3817,7 @@ fn cmd_npkg_inspect_witness(args: &[String]) -> Result<(), CliError> {
                 "detail": detail_json,
                 "notice": NOTICE,
             });
-            let rendered = serde_json::to_string_pretty(&out)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
+            emit_json_value(&out)?;
         }
         OutputFormat::Text => {
             println!(
@@ -5448,9 +5404,7 @@ fn cmd_check(args: &[String]) -> Result<(), CliError> {
                 "hazards": hazard_rows,
                 "elapsed_ms": elapsed_ms,
             });
-            let rendered = serde_json::to_string_pretty(&out)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
+            emit_json_value(&out)?;
         }
         OutputFormat::Text => {
             println!("NOBLE CHECK PASS: {} ({fn_name})", path.display());
@@ -5563,70 +5517,214 @@ fn take_unique_path_arg(
     set_unique_path(slot, flag, val, cmd_name)
 }
 
+enum CliFlagTarget<'a> {
+    UniquePath {
+        expected: &'static str,
+        slot: &'a mut Option<PathBuf>,
+    },
+    UniqueString {
+        expected: &'static str,
+        slot: &'a mut Option<String>,
+    },
+    UniqueU64 {
+        expected: &'static str,
+        slot: &'a mut Option<u64>,
+    },
+    Bool(&'a mut bool),
+    Custom {
+        expected: &'static str,
+        apply: Box<dyn FnMut(&str, bool) -> Result<(), CliError> + 'a>,
+    },
+}
+
+impl<'a> CliFlagTarget<'a> {
+    fn path(expected: &'static str, slot: &'a mut Option<PathBuf>) -> Self {
+        Self::UniquePath { expected, slot }
+    }
+
+    fn string(expected: &'static str, slot: &'a mut Option<String>) -> Self {
+        Self::UniqueString { expected, slot }
+    }
+
+    fn u64_arg(expected: &'static str, slot: &'a mut Option<u64>) -> Self {
+        Self::UniqueU64 { expected, slot }
+    }
+
+    fn custom(
+        expected: &'static str,
+        apply: impl FnMut(&str, bool) -> Result<(), CliError> + 'a,
+    ) -> Self {
+        Self::Custom {
+            expected,
+            apply: Box::new(apply),
+        }
+    }
+}
+
+enum CliParseOutcome {
+    Parsed(OutputFormat),
+    Help,
+}
+
+enum CliPositionalPath<'a> {
+    None,
+    Slot {
+        label: &'static str,
+        slot: &'a mut Option<PathBuf>,
+    },
+    FlagAlias {
+        label: &'static str,
+        flag: &'static str,
+    },
+}
+
+fn strip_flag_eq<'a>(arg: &'a str, flag: &str) -> Option<&'a str> {
+    arg.strip_prefix(flag)
+        .and_then(|rest| rest.strip_prefix('='))
+}
+
+fn match_value_flag<'a>(
+    args: &'a [String],
+    i: &mut usize,
+    flag: &str,
+    expected: &str,
+) -> Result<Option<(&'a str, bool)>, CliError> {
+    let cur = args[*i].as_str();
+    if cur == flag {
+        let val = next_flag_value(args, i, flag, expected)?;
+        return Ok(Some((val, false)));
+    }
+    if let Some(val) = strip_flag_eq(cur, flag) {
+        *i += 1;
+        return Ok(Some((val, true)));
+    }
+    Ok(None)
+}
+
+fn parse_cli_flags(
+    args: &[String],
+    cmd_name: &str,
+    mut flags: Vec<(&'static str, CliFlagTarget<'_>)>,
+    mut positional_path: CliPositionalPath<'_>,
+) -> Result<CliParseOutcome, CliError> {
+    let mut format = OutputFormat::Text;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let cur = args[i].as_str();
+        if cur == "--json" {
+            format = OutputFormat::Json;
+            i += 1;
+            continue;
+        }
+        if matches!(cur, "-h" | "--help") {
+            return Ok(CliParseOutcome::Help);
+        }
+
+        let mut handled = false;
+        for (flag, target) in &mut flags {
+            match target {
+                CliFlagTarget::Bool(dst) => {
+                    if cur == *flag {
+                        **dst = true;
+                        i += 1;
+                        handled = true;
+                        break;
+                    }
+                }
+                CliFlagTarget::UniquePath { expected, slot } => {
+                    if let Some((val, _)) = match_value_flag(args, &mut i, flag, expected)? {
+                        set_unique_path(slot, flag, val, cmd_name)?;
+                        handled = true;
+                        break;
+                    }
+                }
+                CliFlagTarget::UniqueString { expected, slot } => {
+                    if let Some((val, _)) = match_value_flag(args, &mut i, flag, expected)? {
+                        set_unique_string(slot, flag, val, cmd_name)?;
+                        handled = true;
+                        break;
+                    }
+                }
+                CliFlagTarget::UniqueU64 { expected, slot } => {
+                    if let Some((val, _)) = match_value_flag(args, &mut i, flag, expected)? {
+                        if slot.is_some() {
+                            return Err(CliError::usage(format!(
+                                "duplicate {flag} argument for `{cmd_name}`"
+                            )));
+                        }
+                        **slot = Some(parse_u64_cli_arg(flag, val)?);
+                        handled = true;
+                        break;
+                    }
+                }
+                CliFlagTarget::Custom { expected, apply } => {
+                    if let Some((val, is_eq)) = match_value_flag(args, &mut i, flag, expected)? {
+                        apply(val, is_eq)?;
+                        handled = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if handled {
+            continue;
+        }
+
+        if !cur.starts_with('-') {
+            match &mut positional_path {
+                CliPositionalPath::None => {}
+                CliPositionalPath::Slot { label, slot } => {
+                    set_unique_path(slot, label, cur, cmd_name)?;
+                    i += 1;
+                    continue;
+                }
+                CliPositionalPath::FlagAlias { label, flag } => {
+                    for (entry_flag, target) in &mut flags {
+                        if *entry_flag == *flag {
+                            if let CliFlagTarget::UniquePath { expected: _, slot } = target {
+                                set_unique_path(slot, label, cur, cmd_name)?;
+                                handled = true;
+                                break;
+                            }
+                        }
+                    }
+                    if handled {
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        return Err(CliError::usage(format!(
+            "unknown argument `{cur}` for `{cmd_name}`"
+        )));
+    }
+
+    Ok(CliParseOutcome::Parsed(format))
+}
+
 fn cmd_delta_encode(args: &[String]) -> Result<(), CliError> {
     let started = Instant::now();
     let mut base_path: Option<PathBuf> = None;
     let mut full_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
-    let mut format = OutputFormat::Text;
-    let mut i = 0usize;
 
-    while i < args.len() {
-        match args[i].as_str() {
-            "--base" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut base_path,
-                "--base",
-                "a file path",
-                "noble delta encode",
-            )?,
-            "--full" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut full_path,
-                "--full",
-                "a file path",
-                "noble delta encode",
-            )?,
-            "--out" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut out_path,
-                "--out",
-                "a file path",
-                "noble delta encode",
-            )?,
-            "--json" => {
-                format = OutputFormat::Json;
-                i += 1;
-            }
-            "-h" | "--help" => {
-                print_delta_usage();
-                return Err(CliError {
-                    code: "E_NOBLE_CLI_HELP",
-                    message: "see usage for `noble delta encode`".to_string(),
-                    exit_code: 0,
-                });
-            }
-            other => {
-                if let Some(val) = other.strip_prefix("--base=") {
-                    set_unique_path(&mut base_path, "--base", val, "noble delta encode")?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--full=") {
-                    set_unique_path(&mut full_path, "--full", val, "noble delta encode")?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--out=") {
-                    set_unique_path(&mut out_path, "--out", val, "noble delta encode")?;
-                    i += 1;
-                } else {
-                    return Err(CliError::usage(format!(
-                        "unknown argument `{other}` for `noble delta encode`"
-                    )));
-                }
-            }
-        }
-    }
+    let flags = vec![
+        ("--base", CliFlagTarget::path("a file path", &mut base_path)),
+        ("--full", CliFlagTarget::path("a file path", &mut full_path)),
+        ("--out", CliFlagTarget::path("a file path", &mut out_path)),
+    ];
+    let CliParseOutcome::Parsed(format) =
+        parse_cli_flags(args, "noble delta encode", flags, CliPositionalPath::None)?
+    else {
+        print_delta_usage();
+        return Err(CliError {
+            code: "E_NOBLE_CLI_HELP",
+            message: "see usage for `noble delta encode`".to_string(),
+            exit_code: 0,
+        });
+    };
 
     let base_path = base_path.ok_or_else(|| {
         CliError::usage(
@@ -5727,9 +5825,7 @@ fn cmd_delta_encode(args: &[String]) -> Result<(), CliError> {
                 "byte_reduction_x": byte_reduction_x,
                 "elapsed_ms": elapsed_ms,
             });
-            let rendered = serde_json::to_string_pretty(&out)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
+            emit_json_value(&out)?;
         }
         OutputFormat::Text => {
             println!("NOBLE DELTA ENCODE PASS: {}", out_path.display());
@@ -5752,84 +5848,43 @@ fn cmd_delta_verify(args: &[String]) -> Result<(), CliError> {
     let mut base_path: Option<PathBuf> = None;
     let mut delta_path: Option<PathBuf> = None;
     let mut target_decl: Option<String> = None;
-    let mut format = OutputFormat::Text;
-    let mut i = 0usize;
 
-    while i < args.len() {
-        match args[i].as_str() {
-            "--base" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut base_path,
-                "--base",
-                "a file path",
-                "noble delta verify",
-            )?,
-            "--delta" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut delta_path,
-                "--delta",
-                "a file path",
-                "noble delta verify",
-            )?,
-            "--target-decl" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--target-decl requires a declaration name"))?;
+    let flags = vec![
+        ("--base", CliFlagTarget::path("a file path", &mut base_path)),
+        (
+            "--delta",
+            CliFlagTarget::path("a file path", &mut delta_path),
+        ),
+        (
+            "--target-decl",
+            CliFlagTarget::custom("a declaration name", |val, is_eq| {
                 if val.is_empty() {
-                    return Err(CliError::usage(
-                        "--target-decl requires a non-empty declaration name",
-                    ));
+                    return Err(CliError::usage(if is_eq {
+                        "--target-decl= requires a non-empty declaration name"
+                    } else {
+                        "--target-decl requires a non-empty declaration name"
+                    }));
                 }
                 if target_decl.is_some() {
                     return Err(CliError::usage(
                         "duplicate --target-decl argument for `noble delta verify`",
                     ));
                 }
-                target_decl = Some(val.clone());
-                i += 2;
-            }
-            "--json" => {
-                format = OutputFormat::Json;
-                i += 1;
-            }
-            "-h" | "--help" => {
-                print_delta_usage();
-                return Err(CliError {
-                    code: "E_NOBLE_CLI_HELP",
-                    message: "see usage for `noble delta verify`".to_string(),
-                    exit_code: 0,
-                });
-            }
-            other => {
-                if let Some(val) = other.strip_prefix("--base=") {
-                    set_unique_path(&mut base_path, "--base", val, "noble delta verify")?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--delta=") {
-                    set_unique_path(&mut delta_path, "--delta", val, "noble delta verify")?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--target-decl=") {
-                    if val.is_empty() {
-                        return Err(CliError::usage(
-                            "--target-decl= requires a non-empty declaration name",
-                        ));
-                    }
-                    if target_decl.is_some() {
-                        return Err(CliError::usage(
-                            "duplicate --target-decl argument for `noble delta verify`",
-                        ));
-                    }
-                    target_decl = Some(val.to_string());
-                    i += 1;
-                } else {
-                    return Err(CliError::usage(format!(
-                        "unknown argument `{other}` for `noble delta verify`"
-                    )));
-                }
-            }
-        }
-    }
+                target_decl = Some(val.to_string());
+                Ok(())
+            }),
+        ),
+    ];
+    let CliParseOutcome::Parsed(format) =
+        parse_cli_flags(args, "noble delta verify", flags, CliPositionalPath::None)?
+    else {
+        print_delta_usage();
+        return Err(CliError {
+            code: "E_NOBLE_CLI_HELP",
+            message: "see usage for `noble delta verify`".to_string(),
+            exit_code: 0,
+        });
+    };
 
     let base_path = base_path.ok_or_else(|| {
         CliError::usage(
@@ -5913,9 +5968,7 @@ fn cmd_delta_verify(args: &[String]) -> Result<(), CliError> {
                 "base_checkpoint_ms": base_checkpoint_ms,
                 "total_ms": total_ms,
             });
-            let rendered = serde_json::to_string_pretty(&out)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
+            emit_json_value(&out)?;
         }
         OutputFormat::Text => {
             println!("NOBLE DELTA VERIFY PASS: {}", delta_path.display());
@@ -6217,8 +6270,7 @@ fn cmd_init(args: &[String]) -> Result<(), CliError> {
             ]
         });
     }
-    let noble_json_str = serde_json::to_string_pretty(&noble_json_obj)
-        .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
+    let noble_json_str = encode_json_pretty(&noble_json_obj)?;
 
     let readme_str = match template {
         InitTemplate::Kernel => format!(
@@ -6277,9 +6329,7 @@ fn cmd_init(args: &[String]) -> Result<(), CliError> {
                 "files": written_rel,
                 "admitted": false,
             });
-            let rendered = serde_json::to_string_pretty(&out)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
+            emit_json_value(&out)?;
         }
         OutputFormat::Text => {
             println!(
@@ -6319,69 +6369,38 @@ fn cmd_export_ffi(args: &[String]) -> Result<(), CliError> {
     let mut out_dir: Option<PathBuf> = None;
     let mut kernels_spec: Option<String> = None;
     let mut do_verify = false;
-    let mut format = OutputFormat::Text;
 
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
-                eprintln!(
-                    "usage: noble export-ffi --out-dir <DIR> [--kernels all|<csv>] [--verify] [--json]"
-                );
-                return Err(CliError {
-                    code: "E_NOBLE_CLI_HELP",
-                    message: "see usage for `noble export-ffi`".to_string(),
-                    exit_code: 0,
-                });
-            }
-            "--out-dir" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut out_dir,
-                "--out-dir",
-                "a directory path",
-                "noble export-ffi",
-            )?,
-            "--kernels" => {
-                let val = args.get(i + 1).ok_or_else(|| {
-                    CliError::usage("--kernels requires `all` or a comma-separated list")
-                })?;
+    let flags = vec![
+        (
+            "--out-dir",
+            CliFlagTarget::path("a directory path", &mut out_dir),
+        ),
+        (
+            "--kernels",
+            CliFlagTarget::custom("`all` or a comma-separated list", |val, _| {
                 if kernels_spec.is_some() {
                     return Err(CliError::usage(
                         "duplicate --kernels argument for `noble export-ffi`",
                     ));
                 }
-                kernels_spec = Some(val.clone());
-                i += 2;
-            }
-            "--verify" => {
-                do_verify = true;
-                i += 1;
-            }
-            "--json" => {
-                format = OutputFormat::Json;
-                i += 1;
-            }
-            other => {
-                if let Some(val) = other.strip_prefix("--out-dir=") {
-                    set_unique_path(&mut out_dir, "--out-dir", val, "noble export-ffi")?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--kernels=") {
-                    if kernels_spec.is_some() {
-                        return Err(CliError::usage(
-                            "duplicate --kernels argument for `noble export-ffi`",
-                        ));
-                    }
-                    kernels_spec = Some(val.to_string());
-                    i += 1;
-                } else {
-                    return Err(CliError::usage(format!(
-                        "unknown argument `{other}` for `noble export-ffi`"
-                    )));
-                }
-            }
-        }
-    }
+                kernels_spec = Some(val.to_string());
+                Ok(())
+            }),
+        ),
+        ("--verify", CliFlagTarget::Bool(&mut do_verify)),
+    ];
+    let CliParseOutcome::Parsed(format) =
+        parse_cli_flags(args, "noble export-ffi", flags, CliPositionalPath::None)?
+    else {
+        eprintln!(
+            "usage: noble export-ffi --out-dir <DIR> [--kernels all|<csv>] [--verify] [--json]"
+        );
+        return Err(CliError {
+            code: "E_NOBLE_CLI_HELP",
+            message: "see usage for `noble export-ffi`".to_string(),
+            exit_code: 0,
+        });
+    };
 
     let out_dir = out_dir.ok_or_else(|| {
         CliError::usage(
@@ -6497,9 +6516,7 @@ fn cmd_export_ffi(args: &[String]) -> Result<(), CliError> {
                 "kernel_count": kernel_rows.len(),
                 "kernels": kernel_rows,
             });
-            let rendered = serde_json::to_string_pretty(&out)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
+            emit_json_value(&out)?;
         }
         OutputFormat::Text => {
             println!(
@@ -6853,11 +6870,7 @@ fn cmd_guard_nssa(args: &[String]) -> Result<u8, CliError> {
         .map_err(|e| CliError::fail(e.code, e.message))?;
         let ok = report.ok;
         match format {
-            OutputFormat::Json => {
-                let rendered = serde_json::to_string_pretty(&report)
-                    .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-                println!("{rendered}");
-            }
+            OutputFormat::Json => emit_json_value(&report)?,
             OutputFormat::Text => print_guard_nssa_text(report),
         }
         return Ok(if ok { 0 } else { 1 });
@@ -6889,11 +6902,7 @@ fn cmd_guard_nssa(args: &[String]) -> Result<u8, CliError> {
         .map_err(|e| CliError::fail(e.code, e.message))?;
         let ok = report.ok;
         match format {
-            OutputFormat::Json => {
-                let rendered = serde_json::to_string_pretty(&report)
-                    .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-                println!("{rendered}");
-            }
+            OutputFormat::Json => emit_json_value(&report)?,
             OutputFormat::Text => print_guard_nssa_text(report),
         }
         return Ok(if ok { 0 } else { 1 });
@@ -6940,9 +6949,7 @@ fn cmd_guard_nssa(args: &[String]) -> Result<u8, CliError> {
                 "fastvc": run_fastvc,
                 "reports": reports,
             });
-            let rendered = serde_json::to_string_pretty(&payload)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
+            emit_json_value(&payload)?;
         }
         OutputFormat::Text => {
             for report in reports {
@@ -7191,77 +7198,40 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
     let mut hints_path: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut store_dir: Option<PathBuf> = None;
-    let mut format = OutputFormat::Text;
-    let mut i = 0usize;
 
-    while i < args.len() {
-        match args[i].as_str() {
-            "--cache" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut cache_path,
-                "--cache",
-                "a valence-cache.json path",
-                "noble build-verified",
-            )?,
-            "--hints" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut hints_path,
-                "--hints",
-                "a valence.distilled-hints.v1 JSON path",
-                "noble build-verified",
-            )?,
-            "--out-dir" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut out_dir,
-                "--out-dir",
-                "a directory path",
-                "noble build-verified",
-            )?,
-            "--store-dir" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut store_dir,
-                "--store-dir",
-                "a directory path",
-                "noble build-verified",
-            )?,
-            "--json" => {
-                format = OutputFormat::Json;
-                i += 1;
-            }
-            "-h" | "--help" => {
-                eprintln!(
-                    "usage: noble build-verified <FILE.nssa> [--cache <FILE>] [--hints <FILE>] [--out-dir <DIR>] [--store-dir <DIR>] [--json]"
-                );
-                return Ok(0);
-            }
-            other => {
-                if let Some(val) = other.strip_prefix("--cache=") {
-                    set_unique_path(&mut cache_path, "--cache", val, "noble build-verified")?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--hints=") {
-                    set_unique_path(&mut hints_path, "--hints", val, "noble build-verified")?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--out-dir=") {
-                    set_unique_path(&mut out_dir, "--out-dir", val, "noble build-verified")?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--store-dir=") {
-                    set_unique_path(&mut store_dir, "--store-dir", val, "noble build-verified")?;
-                    i += 1;
-                } else if other.starts_with('-') {
-                    return Err(CliError::usage(format!(
-                        "unknown argument `{other}` for `noble build-verified`"
-                    )));
-                } else {
-                    set_unique_path(&mut nssa_path, "<FILE.nssa>", other, "noble build-verified")?;
-                    i += 1;
-                }
-            }
-        }
-    }
+    let flags = vec![
+        (
+            "--cache",
+            CliFlagTarget::path("a valence-cache.json path", &mut cache_path),
+        ),
+        (
+            "--hints",
+            CliFlagTarget::path("a valence.distilled-hints.v1 JSON path", &mut hints_path),
+        ),
+        (
+            "--out-dir",
+            CliFlagTarget::path("a directory path", &mut out_dir),
+        ),
+        (
+            "--store-dir",
+            CliFlagTarget::path("a directory path", &mut store_dir),
+        ),
+    ];
+    let CliParseOutcome::Parsed(format) = parse_cli_flags(
+        args,
+        "noble build-verified",
+        flags,
+        CliPositionalPath::Slot {
+            label: "<FILE.nssa>",
+            slot: &mut nssa_path,
+        },
+    )?
+    else {
+        eprintln!(
+            "usage: noble build-verified <FILE.nssa> [--cache <FILE>] [--hints <FILE>] [--out-dir <DIR>] [--store-dir <DIR>] [--json]"
+        );
+        return Ok(0);
+    };
 
     let path = nssa_path.ok_or_else(|| {
         CliError::usage(
@@ -7329,11 +7299,7 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
             "elapsed_ms": elapsed_ms,
         });
         match format {
-            OutputFormat::Json => {
-                let rendered = serde_json::to_string_pretty(&payload)
-                    .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-                println!("{rendered}");
-            }
+            OutputFormat::Json => emit_json_value(&payload)?,
             OutputFormat::Text => {
                 println!("NOBLE BUILD-VERIFIED FAIL (guard_fastvc): {label} ({elapsed_ms:.2} ms)");
                 for diag in &guard_report.diagnostics {
@@ -7520,11 +7486,7 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
     });
 
     match format {
-        OutputFormat::Json => {
-            let rendered = serde_json::to_string_pretty(&payload)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
-        }
+        OutputFormat::Json => emit_json_value(&payload)?,
         OutputFormat::Text => {
             println!(
                 "NOBLE BUILD-VERIFIED PASS: {label} (fn={primary_fn_name}, cache={cache_status}, codegen_skipped={early_cutoff_hit}, {elapsed_ms:.2} ms)"
@@ -7585,50 +7547,23 @@ fn resolve_repo_root_for_gate(explicit: Option<&Path>) -> Result<PathBuf, CliErr
 
 fn cmd_dogfood_gate(args: &[String]) -> Result<u8, CliError> {
     let mut repo_root_arg: Option<PathBuf> = None;
-    let mut format = OutputFormat::Text;
-    let mut i = 0usize;
-
-    while i < args.len() {
-        match args[i].as_str() {
-            "--repo-root" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut repo_root_arg,
-                "--repo-root",
-                "a directory path",
-                "noble dogfood-gate",
-            )?,
-            "--json" => {
-                format = OutputFormat::Json;
-                i += 1;
-            }
-            "-h" | "--help" => {
-                eprintln!("usage: noble dogfood-gate [--repo-root <DIR>] [--json]");
-                return Ok(0);
-            }
-            other => {
-                if let Some(val) = other.strip_prefix("--repo-root=") {
-                    set_unique_path(&mut repo_root_arg, "--repo-root", val, "noble dogfood-gate")?;
-                    i += 1;
-                } else {
-                    return Err(CliError::usage(format!(
-                        "unknown argument `{other}` for `noble dogfood-gate`"
-                    )));
-                }
-            }
-        }
-    }
+    let flags = vec![(
+        "--repo-root",
+        CliFlagTarget::path("a directory path", &mut repo_root_arg),
+    )];
+    let CliParseOutcome::Parsed(format) =
+        parse_cli_flags(args, "noble dogfood-gate", flags, CliPositionalPath::None)?
+    else {
+        eprintln!("usage: noble dogfood-gate [--repo-root <DIR>] [--json]");
+        return Ok(0);
+    };
 
     let root = resolve_repo_root_for_gate(repo_root_arg.as_deref())?;
     let report = run_self_dogfood_gate(&root);
     let ok = report.ok;
 
     match format {
-        OutputFormat::Json => {
-            let rendered = serde_json::to_string_pretty(&report)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
-        }
+        OutputFormat::Json => emit_json_value(&report)?,
         OutputFormat::Text => {
             let SelfDogfoodGateReport {
                 schema,
@@ -7742,55 +7677,27 @@ fn cmd_dogfood_gate(args: &[String]) -> Result<u8, CliError> {
 
 fn cmd_two_level_guard(args: &[String]) -> Result<u8, CliError> {
     let mut repo_root_arg: Option<PathBuf> = None;
-    let mut format = OutputFormat::Text;
-    let mut i = 0usize;
-
-    while i < args.len() {
-        match args[i].as_str() {
-            "--repo-root" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut repo_root_arg,
-                "--repo-root",
-                "a directory path",
-                "noble two-level-guard",
-            )?,
-            "--json" => {
-                format = OutputFormat::Json;
-                i += 1;
-            }
-            "-h" | "--help" => {
-                eprintln!("usage: noble two-level-guard [--repo-root <DIR>] [--json]");
-                return Ok(0);
-            }
-            other => {
-                if let Some(val) = other.strip_prefix("--repo-root=") {
-                    set_unique_path(
-                        &mut repo_root_arg,
-                        "--repo-root",
-                        val,
-                        "noble two-level-guard",
-                    )?;
-                    i += 1;
-                } else {
-                    return Err(CliError::usage(format!(
-                        "unknown argument `{other}` for `noble two-level-guard`"
-                    )));
-                }
-            }
-        }
-    }
+    let flags = vec![(
+        "--repo-root",
+        CliFlagTarget::path("a directory path", &mut repo_root_arg),
+    )];
+    let CliParseOutcome::Parsed(format) = parse_cli_flags(
+        args,
+        "noble two-level-guard",
+        flags,
+        CliPositionalPath::None,
+    )?
+    else {
+        eprintln!("usage: noble two-level-guard [--repo-root <DIR>] [--json]");
+        return Ok(0);
+    };
 
     let root = resolve_repo_root_for_gate(repo_root_arg.as_deref())?;
     let report = run_two_level_spec_guard(&root);
     let ok = report.ok;
 
     match format {
-        OutputFormat::Json => {
-            let rendered = serde_json::to_string_pretty(&report)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
-        }
+        OutputFormat::Json => emit_json_value(&report)?,
         OutputFormat::Text => {
             let TwoLevelGuardReport {
                 schema,
@@ -7937,11 +7844,7 @@ fn cmd_spec_breaker_gate(args: &[String]) -> Result<u8, CliError> {
     let ok = report.ok;
 
     match format {
-        OutputFormat::Json => {
-            let rendered = serde_json::to_string_pretty(&report)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
-        }
+        OutputFormat::Json => emit_json_value(&report)?,
         OutputFormat::Text => {
             let SpecBreakerPreflightReport {
                 schema,
@@ -8026,120 +7929,46 @@ fn cmd_valence_export(args: &[String]) -> Result<(), CliError> {
     let mut evidence_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut repos = BTreeSet::new();
-    let mut format = OutputFormat::Text;
-    let mut i = 0usize;
 
-    while i < args.len() {
-        match args[i].as_str() {
-            "--nssa" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut nssa_path,
-                "--nssa",
-                "a file path",
-                "noble valence-export",
-            )?,
-            "--spec-id" => {
-                let val = next_flag_value(args, &mut i, "--spec-id", "a 64-hex BLAKE3 digest")?;
-                set_unique_string(&mut spec_id, "--spec-id", val, "noble valence-export")?;
-            }
-            "--contract-id" => {
-                let val = next_flag_value(args, &mut i, "--contract-id", "a 64-hex BLAKE3 digest")?;
-                set_unique_string(
-                    &mut contract_id,
-                    "--contract-id",
-                    val,
-                    "noble valence-export",
-                )?;
-            }
-            "--npkg" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut npkg_path,
-                "--npkg",
-                "a file path",
-                "noble valence-export",
-            )?,
-            "--evidence" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut evidence_path,
-                "--evidence",
-                "a file path",
-                "noble valence-export",
-            )?,
-            "--repo" => {
-                let val = next_flag_value(args, &mut i, "--repo", "a repository name")?;
+    let flags = vec![
+        ("--nssa", CliFlagTarget::path("a file path", &mut nssa_path)),
+        (
+            "--spec-id",
+            CliFlagTarget::string("a 64-hex BLAKE3 digest", &mut spec_id),
+        ),
+        (
+            "--contract-id",
+            CliFlagTarget::string("a 64-hex BLAKE3 digest", &mut contract_id),
+        ),
+        ("--npkg", CliFlagTarget::path("a file path", &mut npkg_path)),
+        (
+            "--evidence",
+            CliFlagTarget::path("a file path", &mut evidence_path),
+        ),
+        (
+            "--repo",
+            CliFlagTarget::custom("a repository name", |val, is_eq| {
                 if val.trim().is_empty() {
-                    return Err(CliError::usage(
-                        "--repo requires a non-empty repository name",
-                    ));
+                    return Err(CliError::usage(if is_eq {
+                        "--repo= requires a non-empty repository name"
+                    } else {
+                        "--repo requires a non-empty repository name"
+                    }));
                 }
                 repos.insert(val.trim().to_string());
-            }
-            "--out" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut out_path,
-                "--out",
-                "a file path",
-                "noble valence-export",
-            )?,
-            "--json" => {
-                format = OutputFormat::Json;
-                i += 1;
-            }
-            "-h" | "--help" => {
-                eprintln!(
-                    "usage: noble valence-export --nssa <FILE> --spec-id <HEX> --contract-id <HEX> [--npkg <PATH>] [--evidence <PATH>] [--repo <NAME>] [--out <PATH>] [--json]"
-                );
-                return Ok(());
-            }
-            other => {
-                if let Some(val) = other.strip_prefix("--nssa=") {
-                    set_unique_path(&mut nssa_path, "--nssa", val, "noble valence-export")?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--spec-id=") {
-                    set_unique_string(&mut spec_id, "--spec-id", val, "noble valence-export")?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--contract-id=") {
-                    set_unique_string(
-                        &mut contract_id,
-                        "--contract-id",
-                        val,
-                        "noble valence-export",
-                    )?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--npkg=") {
-                    set_unique_path(&mut npkg_path, "--npkg", val, "noble valence-export")?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--evidence=") {
-                    set_unique_path(
-                        &mut evidence_path,
-                        "--evidence",
-                        val,
-                        "noble valence-export",
-                    )?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--repo=") {
-                    if val.trim().is_empty() {
-                        return Err(CliError::usage(
-                            "--repo= requires a non-empty repository name",
-                        ));
-                    }
-                    repos.insert(val.trim().to_string());
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--out=") {
-                    set_unique_path(&mut out_path, "--out", val, "noble valence-export")?;
-                    i += 1;
-                } else {
-                    return Err(CliError::usage(format!(
-                        "unknown argument `{other}` for `noble valence-export`"
-                    )));
-                }
-            }
-        }
-    }
+                Ok(())
+            }),
+        ),
+        ("--out", CliFlagTarget::path("a file path", &mut out_path)),
+    ];
+    let CliParseOutcome::Parsed(format) =
+        parse_cli_flags(args, "noble valence-export", flags, CliPositionalPath::None)?
+    else {
+        eprintln!(
+            "usage: noble valence-export --nssa <FILE> --spec-id <HEX> --contract-id <HEX> [--npkg <PATH>] [--evidence <PATH>] [--repo <NAME>] [--out <PATH>] [--json]"
+        );
+        return Ok(());
+    };
 
     let nssa_path = nssa_path
         .ok_or_else(|| CliError::usage("`noble valence-export` requires --nssa <FILE>"))?;
@@ -8192,8 +8021,7 @@ fn cmd_valence_export(args: &[String]) -> Result<(), CliError> {
     )
     .map_err(map_valence_err)?;
 
-    let rendered = serde_json::to_string_pretty(&cache)
-        .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
+    let rendered = encode_json_pretty(&cache)?;
 
     if let Some(out) = &out_path {
         if let Ok(meta) = fs::symlink_metadata(out) {
@@ -8463,11 +8291,7 @@ fn cmd_ouroboros(args: &[String]) -> Result<(), CliError> {
                 "receipt_blake3": encode_hex(bundle.receipt.receipt_blake3()),
             });
             match format {
-                OutputFormat::Json => {
-                    let rendered = serde_json::to_string_pretty(&payload)
-                        .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-                    println!("{rendered}");
-                }
+                OutputFormat::Json => emit_json_value(&payload)?,
                 OutputFormat::Text => {
                     println!(
                         "NOBLE OUROBOROS STORE: nodes={} container=npkg/v3 kernels_from_disk={loaded}",
@@ -8540,11 +8364,7 @@ fn cmd_ouroboros(args: &[String]) -> Result<(), CliError> {
                 "receipt_blake3": encode_hex(bundle.receipt.receipt_blake3()),
             });
             match format {
-                OutputFormat::Json => {
-                    let rendered = serde_json::to_string_pretty(&payload)
-                        .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-                    println!("{rendered}");
-                }
+                OutputFormat::Json => emit_json_value(&payload)?,
                 OutputFormat::Text => {
                     println!(
                         "NOBLE OUROBOROS BOOTSTRAP: dir={} nodes={} blobs={} step_reduction=-{} parent_reproofs={} receipt_blake3={}",
@@ -8635,11 +8455,7 @@ fn cmd_ouroboros(args: &[String]) -> Result<(), CliError> {
                 "receipt_blake3": encode_hex(verified.receipt.receipt_blake3()),
             });
             match format {
-                OutputFormat::Json => {
-                    let rendered = serde_json::to_string_pretty(&payload)
-                        .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-                    println!("{rendered}");
-                }
+                OutputFormat::Json => emit_json_value(&payload)?,
                 OutputFormat::Text => {
                     println!(
                         "NOBLE OUROBOROS VERIFY: PASS dir={} nodes={} four_way_parity={} receipt_blake3={}",
@@ -10028,79 +9844,39 @@ fn cmd_store_exec_live(args: &[String]) -> Result<(), CliError> {
     let mut store_dir: Option<PathBuf> = None;
     let mut kernel_path: Option<PathBuf> = None;
     let mut arg_slots: [Option<u64>; 6] = [None; 6];
-    let mut format = OutputFormat::Text;
 
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--store-dir" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut store_dir,
+    let format = {
+        let [a0, a1, a2, a3, a4, a5] = &mut arg_slots;
+        let flags = vec![
+            (
                 "--store-dir",
-                "a directory path",
-                "noble store exec-live",
-            )?,
-            "--kernel" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut kernel_path,
+                CliFlagTarget::path("a directory path", &mut store_dir),
+            ),
+            (
                 "--kernel",
-                "a .nssa file path",
-                "noble store exec-live",
-            )?,
-            "--arg0" | "--arg1" | "--arg2" | "--arg3" | "--arg4" | "--arg5" => {
-                let flag = args[i].as_str();
-                let idx = usize::from(flag.as_bytes()[5] - b'0');
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage(format!("{flag} requires a u64 argument")))?;
-                set_unique_u64_arg(&mut arg_slots, idx, flag, val)?;
-                i += 2;
-            }
-            "--json" => {
-                format = OutputFormat::Json;
-                i += 1;
-            }
-            "-h" | "--help" => {
-                println!(
-                    "usage: noble store exec-live --store-dir <DIR> --kernel <PATH.nssa> [--arg0 <u64>] [--arg1 <u64>] [--arg2 <u64>] [--arg3 <u64>] [--arg4 <u64>] [--arg5 <u64>] [--json]"
-                );
-                return Ok(());
-            }
-            other => {
-                if let Some(val) = other.strip_prefix("--store-dir=") {
-                    set_unique_path(&mut store_dir, "--store-dir", val, "noble store exec-live")?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--kernel=") {
-                    set_unique_path(&mut kernel_path, "--kernel", val, "noble store exec-live")?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--arg0=") {
-                    set_unique_u64_arg(&mut arg_slots, 0, "--arg0", val)?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--arg1=") {
-                    set_unique_u64_arg(&mut arg_slots, 1, "--arg1", val)?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--arg2=") {
-                    set_unique_u64_arg(&mut arg_slots, 2, "--arg2", val)?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--arg3=") {
-                    set_unique_u64_arg(&mut arg_slots, 3, "--arg3", val)?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--arg4=") {
-                    set_unique_u64_arg(&mut arg_slots, 4, "--arg4", val)?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--arg5=") {
-                    set_unique_u64_arg(&mut arg_slots, 5, "--arg5", val)?;
-                    i += 1;
-                } else {
-                    return Err(CliError::usage(format!(
-                        "unknown argument `{other}` for `noble store exec-live`"
-                    )));
-                }
-            }
-        }
-    }
+                CliFlagTarget::path("a .nssa file path", &mut kernel_path),
+            ),
+            ("--arg0", CliFlagTarget::u64_arg("a u64 argument", a0)),
+            ("--arg1", CliFlagTarget::u64_arg("a u64 argument", a1)),
+            ("--arg2", CliFlagTarget::u64_arg("a u64 argument", a2)),
+            ("--arg3", CliFlagTarget::u64_arg("a u64 argument", a3)),
+            ("--arg4", CliFlagTarget::u64_arg("a u64 argument", a4)),
+            ("--arg5", CliFlagTarget::u64_arg("a u64 argument", a5)),
+        ];
+        let CliParseOutcome::Parsed(f) = parse_cli_flags(
+            args,
+            "noble store exec-live",
+            flags,
+            CliPositionalPath::None,
+        )?
+        else {
+            println!(
+                "usage: noble store exec-live --store-dir <DIR> --kernel <PATH.nssa> [--arg0 <u64>] [--arg1 <u64>] [--arg2 <u64>] [--arg3 <u64>] [--arg4 <u64>] [--arg5 <u64>] [--json]"
+            );
+            return Ok(());
+        };
+        f
+    };
 
     let store_dir = store_dir
         .ok_or_else(|| CliError::usage("`noble store exec-live` requires `--store-dir <DIR>`"))?;
@@ -10151,11 +9927,7 @@ fn cmd_store_exec_live(args: &[String]) -> Result<(), CliError> {
     });
 
     match format {
-        OutputFormat::Json => {
-            let rendered = serde_json::to_string_pretty(&payload)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
-        }
+        OutputFormat::Json => emit_json_value(&payload)?,
         OutputFormat::Text => {
             println!(
                 "NOBLE STORE EXEC-LIVE PASS: fn={} cache_hit={} exec_bytes={} B live={} ref={} parity_ok=true ({:.2} ms)",
@@ -10270,70 +10042,38 @@ fn cmd_store_ablate(args: &[String]) -> Result<(), CliError> {
     let mut store_dir: Option<PathBuf> = None;
     let mut kernel_path: Option<PathBuf> = None;
     let mut arg_slots: [Option<u64>; 6] = [None; 6];
-    let mut format = OutputFormat::Text;
 
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--store-dir" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut store_dir,
-                "--store-dir",
-                "a directory path",
-                "noble store ablate",
-            )?,
-            "--kernel" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut kernel_path,
-                "--kernel",
-                "a .nssa file path",
-                "noble store ablate",
-            )?,
-            "--args" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--args requires comma-separated u64 values"))?;
-                parse_csv_u64_args(val, &mut arg_slots)?;
-                i += 2;
-            }
-            "--json" => {
-                format = OutputFormat::Json;
-                i += 1;
-            }
-            "-h" | "--help" => {
-                println!(
-                    "usage: noble store ablate <KERNEL.nssa> --store-dir <DIR> [--args <a0,a1,...>] [--json]"
-                );
-                return Ok(());
-            }
-            other => {
-                if let Some(val) = other.strip_prefix("--store-dir=") {
-                    set_unique_path(&mut store_dir, "--store-dir", val, "noble store ablate")?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--kernel=") {
-                    set_unique_path(&mut kernel_path, "--kernel", val, "noble store ablate")?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--args=") {
-                    parse_csv_u64_args(val, &mut arg_slots)?;
-                    i += 1;
-                } else if other.starts_with('-') {
-                    return Err(CliError::usage(format!(
-                        "unknown argument `{other}` for `noble store ablate`"
-                    )));
-                } else {
-                    set_unique_path(
-                        &mut kernel_path,
-                        "<kernel.nssa>",
-                        other,
-                        "noble store ablate",
-                    )?;
-                    i += 1;
-                }
-            }
-        }
-    }
+    let flags = vec![
+        (
+            "--store-dir",
+            CliFlagTarget::path("a directory path", &mut store_dir),
+        ),
+        (
+            "--kernel",
+            CliFlagTarget::path("a .nssa file path", &mut kernel_path),
+        ),
+        (
+            "--args",
+            CliFlagTarget::custom("comma-separated u64 values", |val, _| {
+                parse_csv_u64_args(val, &mut arg_slots)
+            }),
+        ),
+    ];
+    let CliParseOutcome::Parsed(format) = parse_cli_flags(
+        args,
+        "noble store ablate",
+        flags,
+        CliPositionalPath::FlagAlias {
+            label: "<kernel.nssa>",
+            flag: "--kernel",
+        },
+    )?
+    else {
+        println!(
+            "usage: noble store ablate <KERNEL.nssa> --store-dir <DIR> [--args <a0,a1,...>] [--json]"
+        );
+        return Ok(());
+    };
 
     let store_dir = store_dir
         .ok_or_else(|| CliError::usage("`noble store ablate` requires `--store-dir <DIR>`"))?;
@@ -10564,11 +10304,7 @@ fn cmd_store_ablate(args: &[String]) -> Result<(), CliError> {
     }
 
     match format {
-        OutputFormat::Json => {
-            let rendered = serde_json::to_string_pretty(&receipt)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
-        }
+        OutputFormat::Json => emit_json_value(&receipt)?,
         OutputFormat::Text => {
             println!(
                 "NOBLE STORE ABLATE PASS: kernel={} cold_output={} invariant_holds={}",
@@ -11081,81 +10817,40 @@ fn cmd_store_reflect(args: &[String]) -> Result<(), CliError> {
     let mut kernels_dir: Option<PathBuf> = None;
     let mut store_dir: Option<PathBuf> = None;
     let mut max_candidates: usize = 32;
-    let mut format = OutputFormat::Text;
 
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--kernels-dir" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut kernels_dir,
-                "--kernels-dir",
-                "a directory path",
-                "noble store reflect",
-            )?,
-            "--store-dir" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut store_dir,
-                "--store-dir",
-                "a directory path",
-                "noble store reflect",
-            )?,
-            "--max-candidates" => {
-                let val = args.get(i + 1).ok_or_else(|| {
-                    CliError::usage("--max-candidates requires a positive integer")
-                })?;
-                max_candidates = val.parse::<usize>().map_err(|e| {
+    let flags = vec![
+        (
+            "--kernels-dir",
+            CliFlagTarget::path("a directory path", &mut kernels_dir),
+        ),
+        (
+            "--store-dir",
+            CliFlagTarget::path("a directory path", &mut store_dir),
+        ),
+        (
+            "--max-candidates",
+            CliFlagTarget::custom("a positive integer", |val, _| {
+                let parsed = val.parse::<usize>().map_err(|e| {
                     CliError::usage(format!("invalid --max-candidates `{val}`: {e}"))
                 })?;
-                if max_candidates == 0 || max_candidates > 1024 {
+                if parsed == 0 || parsed > 1024 {
                     return Err(CliError::usage(
                         "--max-candidates must be in range 1..=1024",
                     ));
                 }
-                i += 2;
-            }
-            "--json" => {
-                format = OutputFormat::Json;
-                i += 1;
-            }
-            "-h" | "--help" => {
-                println!(
-                    "usage: noble store reflect --kernels-dir <DIR> --store-dir <DIR> [--max-candidates <N>] [--json]"
-                );
-                return Ok(());
-            }
-            other => {
-                if let Some(val) = other.strip_prefix("--kernels-dir=") {
-                    set_unique_path(
-                        &mut kernels_dir,
-                        "--kernels-dir",
-                        val,
-                        "noble store reflect",
-                    )?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--store-dir=") {
-                    set_unique_path(&mut store_dir, "--store-dir", val, "noble store reflect")?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--max-candidates=") {
-                    max_candidates = val.parse::<usize>().map_err(|e| {
-                        CliError::usage(format!("invalid --max-candidates `{val}`: {e}"))
-                    })?;
-                    if max_candidates == 0 || max_candidates > 1024 {
-                        return Err(CliError::usage(
-                            "--max-candidates must be in range 1..=1024",
-                        ));
-                    }
-                    i += 1;
-                } else {
-                    return Err(CliError::usage(format!(
-                        "unknown argument `{other}` for `noble store reflect`"
-                    )));
-                }
-            }
-        }
-    }
+                max_candidates = parsed;
+                Ok(())
+            }),
+        ),
+    ];
+    let CliParseOutcome::Parsed(format) =
+        parse_cli_flags(args, "noble store reflect", flags, CliPositionalPath::None)?
+    else {
+        println!(
+            "usage: noble store reflect --kernels-dir <DIR> --store-dir <DIR> [--max-candidates <N>] [--json]"
+        );
+        return Ok(());
+    };
 
     let kernels_dir = kernels_dir
         .ok_or_else(|| CliError::usage("`noble store reflect` requires `--kernels-dir <DIR>`"))?;
@@ -11388,11 +11083,7 @@ fn cmd_store_reflect(args: &[String]) -> Result<(), CliError> {
     report.report_blake3 = compute_reflection_report_blake3(&report);
 
     match format {
-        OutputFormat::Json => {
-            let rendered = serde_json::to_string_pretty(&report)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
-        }
+        OutputFormat::Json => emit_json_value(&report)?,
         OutputFormat::Text => {
             println!(
                 "NOBLE STORE REFLECT: kernels_scanned={} vein_used={} disjoint_candidates={} provenance_written={}",
@@ -11611,11 +11302,7 @@ fn emit_spec_why_output(
     format: OutputFormat,
 ) -> Result<(), CliError> {
     match format {
-        OutputFormat::Json => {
-            let rendered = serde_json::to_string_pretty(record)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
-        }
+        OutputFormat::Json => emit_json_value(record)?,
         OutputFormat::Text => {
             println!("NOBLE SPEC WHY (BLAKE3-VERIFIED):");
             println!("  spec_id                  : {}", record.spec_id);
@@ -15583,94 +15270,45 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
     let mut callee_path: Option<PathBuf> = None;
     let mut store_dir: Option<PathBuf> = None;
     let mut profile: Option<PromoteDifferentialProfile> = None;
-    let mut format = OutputFormat::Text;
 
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--original" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut original_path,
-                "--original",
-                "a .nssa file path",
-                "noble store promote",
-            )?,
-            "--promoted" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut promoted_path,
-                "--promoted",
-                "a .nssa file path",
-                "noble store promote",
-            )?,
-            "--callee" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut callee_path,
-                "--callee",
-                "a .nssa file path",
-                "noble store promote",
-            )?,
-            "--store-dir" => take_unique_path_arg(
-                args,
-                &mut i,
-                &mut store_dir,
-                "--store-dir",
-                "a directory path",
-                "noble store promote",
-            )?,
-            "--profile" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--profile requires a profile name"))?;
+    let flags = vec![
+        (
+            "--original",
+            CliFlagTarget::path("a .nssa file path", &mut original_path),
+        ),
+        (
+            "--promoted",
+            CliFlagTarget::path("a .nssa file path", &mut promoted_path),
+        ),
+        (
+            "--callee",
+            CliFlagTarget::path("a .nssa file path", &mut callee_path),
+        ),
+        (
+            "--store-dir",
+            CliFlagTarget::path("a directory path", &mut store_dir),
+        ),
+        (
+            "--profile",
+            CliFlagTarget::custom("a profile name", |val, _| {
                 if profile.is_some() {
                     return Err(CliError::usage(
                         "duplicate `--profile` option for `noble store promote`",
                     ));
                 }
                 profile = Some(PromoteDifferentialProfile::parse(val)?);
-                i += 2;
-            }
-            "--json" => {
-                format = OutputFormat::Json;
-                i += 1;
-            }
-            "-h" | "--help" => {
-                println!(
-                    "usage: noble store promote --original <ORIG.nssa> --promoted <PROMOTED.nssa> --callee <CALLEE.nssa> --store-dir <DIR> [--profile <auto|blake3-streaming|lms-verify|json-utf8|tv-regalloc|sql-btree|sql-vdbe|generic>] [--json]"
-                );
-                return Ok(());
-            }
-            other => {
-                if let Some(val) = other.strip_prefix("--original=") {
-                    set_unique_path(&mut original_path, "--original", val, "noble store promote")?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--promoted=") {
-                    set_unique_path(&mut promoted_path, "--promoted", val, "noble store promote")?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--callee=") {
-                    set_unique_path(&mut callee_path, "--callee", val, "noble store promote")?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--store-dir=") {
-                    set_unique_path(&mut store_dir, "--store-dir", val, "noble store promote")?;
-                    i += 1;
-                } else if let Some(val) = other.strip_prefix("--profile=") {
-                    if profile.is_some() {
-                        return Err(CliError::usage(
-                            "duplicate `--profile` option for `noble store promote`",
-                        ));
-                    }
-                    profile = Some(PromoteDifferentialProfile::parse(val)?);
-                    i += 1;
-                } else {
-                    return Err(CliError::usage(format!(
-                        "unknown argument `{other}` for `noble store promote`"
-                    )));
-                }
-            }
-        }
-    }
+                Ok(())
+            }),
+        ),
+    ];
+    let CliParseOutcome::Parsed(format) =
+        parse_cli_flags(args, "noble store promote", flags, CliPositionalPath::None)?
+    else {
+        println!(
+            "usage: noble store promote --original <ORIG.nssa> --promoted <PROMOTED.nssa> --callee <CALLEE.nssa> --store-dir <DIR> [--profile <auto|blake3-streaming|lms-verify|json-utf8|tv-regalloc|sql-btree|sql-vdbe|generic>] [--json]"
+        );
+        return Ok(());
+    };
 
     let original_path = original_path.ok_or_else(|| {
         CliError::usage("`noble store promote` requires `--original <ORIG.nssa>`")
@@ -15942,11 +15580,7 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
     write_file_atomic_checked(&prov_path, &prov_bytes)?;
 
     match format {
-        OutputFormat::Json => {
-            let rendered = serde_json::to_string_pretty(&receipt)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
-        }
+        OutputFormat::Json => emit_json_value(&receipt)?,
         OutputFormat::Text => {
             println!(
                 "NOBLE STORE PROMOTE (VERIFIED): callee={} ssa_blake3={}",
@@ -16127,11 +15761,7 @@ fn cmd_store_optimize_loop(args: &[String]) -> Result<(), CliError> {
         .map_err(|msg| CliError::fail("E_STORE_OPTIMIZE_LOOP", msg))?;
 
     match format {
-        OutputFormat::Json => {
-            let rendered = serde_json::to_string_pretty(&receipt)
-                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
-            println!("{rendered}");
-        }
+        OutputFormat::Json => emit_json_value(&receipt)?,
         OutputFormat::Text => {
             println!(
                 "NOBLE STORE OPTIMIZE-LOOP (VERIFIED): role={} fn={} gen {} -> {}",
