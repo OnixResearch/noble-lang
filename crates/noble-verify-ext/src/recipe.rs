@@ -772,6 +772,20 @@ fn validate_nssa_ident(ident: &str, role: &str) -> Result<NssaIdentKind, RecipeE
     Ok(NssaIdentKind::PlainIdent)
 }
 
+fn alpha_rename_nssa_ident_block_shared(pos: &mut usize, bytes: &[u8]) {
+    while *pos < bytes.len()
+        && (bytes[*pos].is_ascii_alphanumeric() || bytes[*pos] == b'_' || bytes[*pos] == b'.')
+    {
+        *pos += 1;
+    }
+}
+
+fn alpha_rename_nssa_ident_block_shared_1(pos: &mut usize, bytes: &[u8]) {
+    while *pos < bytes.len() && (bytes[*pos].is_ascii_alphanumeric() || bytes[*pos] == b'_') {
+        *pos += 1;
+    }
+}
+
 /// Deterministic, token-boundary-safe `.nssa` identifier alpha-rename.
 ///
 /// Guarantees:
@@ -839,11 +853,7 @@ pub fn alpha_rename_nssa_ident(
         if b == b'@' {
             let start = pos;
             pos += 1;
-            while pos < bytes.len()
-                && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_' || bytes[pos] == b'.')
-            {
-                pos += 1;
-            }
+            alpha_rename_nssa_ident_block_shared(&mut pos, bytes);
             out.push_str(&src[start..pos]);
             continue;
         }
@@ -852,9 +862,7 @@ pub fn alpha_rename_nssa_ident(
         if b == b'#' {
             let start = pos;
             pos += 1;
-            while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
-                pos += 1;
-            }
+            alpha_rename_nssa_ident_block_shared_1(&mut pos, bytes);
             out.push_str(&src[start..pos]);
             continue;
         }
@@ -863,11 +871,7 @@ pub fn alpha_rename_nssa_ident(
         if b == b'%' {
             let start = pos;
             pos += 1;
-            while pos < bytes.len()
-                && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_' || bytes[pos] == b'.')
-            {
-                pos += 1;
-            }
+            alpha_rename_nssa_ident_block_shared(&mut pos, bytes);
             let tok = &src[start..pos];
             if from_kind == NssaIdentKind::SsaVar {
                 if tok == to_ident && from_ident != to_ident {
@@ -893,9 +897,7 @@ pub fn alpha_rename_nssa_ident(
             let preceded_by_dot = pos > 0 && bytes[pos - 1] == b'.';
             let start = pos;
             pos += 1;
-            while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
-                pos += 1;
-            }
+            alpha_rename_nssa_ident_block_shared_1(&mut pos, bytes);
             let followed_by_dot = bytes.get(pos) == Some(&b'.');
             let tok = &src[start..pos];
             if from_kind == NssaIdentKind::PlainIdent && !preceded_by_dot && !followed_by_dot {

@@ -620,6 +620,12 @@ fn is_ident_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+fn tokenize_refine_pred_block_shared(i: &mut usize, bytes: &[u8]) {
+    while *i < bytes.len() && is_ident_cont(bytes[*i]) {
+        *i = (*i).saturating_add(1);
+    }
+}
+
 fn tokenize_refine_pred(raw: &str) -> Result<Vec<Tok>, AstError> {
     let bytes = raw.as_bytes();
     let mut i = 0usize;
@@ -791,9 +797,7 @@ fn tokenize_refine_pred(raw: &str) -> Result<Vec<Tok>, AstError> {
                 if i + 1 < bytes.len() && is_ident_start(bytes[i + 1]) {
                     let start = i;
                     i = i.saturating_add(2);
-                    while i < bytes.len() && is_ident_cont(bytes[i]) {
-                        i = i.saturating_add(1);
-                    }
+                    tokenize_refine_pred_block_shared(&mut i, bytes);
                     let ident = &raw[start..i];
                     let bare = ident.strip_prefix('%').unwrap_or(ident);
                     if is_forbidden_pred_keyword(bare) {
@@ -849,9 +853,7 @@ fn tokenize_refine_pred(raw: &str) -> Result<Vec<Tok>, AstError> {
             _ if is_ident_start(b) => {
                 let start = i;
                 i = i.saturating_add(1);
-                while i < bytes.len() && is_ident_cont(bytes[i]) {
-                    i = i.saturating_add(1);
-                }
+                tokenize_refine_pred_block_shared(&mut i, bytes);
                 let ident = &raw[start..i];
                 if ident == "true" {
                     toks.push(Tok::True);

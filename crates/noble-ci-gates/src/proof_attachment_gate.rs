@@ -636,20 +636,24 @@ fn verus_header_returns_unit(header_flat: &[FlatTok]) -> bool {
     true
 }
 
+fn parse_verus_clauses_from_flat_block_shared(idx: &mut usize, tokens: &[FlatTok]) {
+    while *idx < tokens.len() {
+        if let FlatTok::Ident(s) = &tokens[*idx] {
+            if VERUS_CLAUSE_KEYWORDS.contains(&s.as_str()) {
+                break;
+            }
+        }
+        *idx += 1;
+    }
+}
+
 fn parse_verus_clauses_from_flat(tokens: &[FlatTok]) -> (Vec<Vec<FlatTok>>, Vec<Vec<FlatTok>>) {
     let mut requires_clauses = Vec::new();
     let mut ensures_clauses = Vec::new();
 
     // Skip optional `res =>` or `with ... =>` prefix inside `verus_spec(...)`
     let mut idx = 0usize;
-    while idx < tokens.len() {
-        if let FlatTok::Ident(s) = &tokens[idx] {
-            if VERUS_CLAUSE_KEYWORDS.contains(&s.as_str()) {
-                break;
-            }
-        }
-        idx += 1;
-    }
+    parse_verus_clauses_from_flat_block_shared(&mut idx, tokens);
 
     while idx < tokens.len() {
         let kw = match &tokens[idx] {
@@ -661,14 +665,7 @@ fn parse_verus_clauses_from_flat(tokens: &[FlatTok]) -> (Vec<Vec<FlatTok>>, Vec<
         };
         let body_start = idx + 1;
         let mut body_end = body_start;
-        while body_end < tokens.len() {
-            if let FlatTok::Ident(s) = &tokens[body_end] {
-                if VERUS_CLAUSE_KEYWORDS.contains(&s.as_str()) {
-                    break;
-                }
-            }
-            body_end += 1;
-        }
+        parse_verus_clauses_from_flat_block_shared(&mut body_end, tokens);
         let body_slice = &tokens[body_start..body_end];
         if kw == "requires" {
             requires_clauses.extend(split_flat_commas(body_slice));

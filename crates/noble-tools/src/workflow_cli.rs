@@ -101,18 +101,20 @@ pub fn is_unpkg_magic(bytes: &[u8]) -> bool {
     bytes.len() >= UNPKG_MAGIC.len() && bytes[0..UNPKG_MAGIC.len()] == UNPKG_MAGIC
 }
 
-/// Returns `true` iff `path` has a `.unpkg` extension (case-insensitive).
-pub fn has_unpkg_extension(path: &Path) -> bool {
+fn has_unpkg_extension_shared(path: &Path, param_0: &'static str) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("unpkg"))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(param_0))
+}
+
+/// Returns `true` iff `path` has a `.unpkg` extension (case-insensitive).
+pub fn has_unpkg_extension(path: &Path) -> bool {
+    self::has_unpkg_extension_shared(path, "unpkg")
 }
 
 /// Returns `true` iff `path` has a `.npkg` extension (case-insensitive).
 pub fn has_npkg_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("npkg"))
+    self::has_unpkg_extension_shared(path, "npkg")
 }
 
 /// Verified symbol entry from an unverified `.unpkg` container.
