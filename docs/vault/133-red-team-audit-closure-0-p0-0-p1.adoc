@@ -1,0 +1,53 @@
+= Red-Team Audit Closure (`0` P0 / `0` P1), Upstream `vein` CA-Store Hardening & `327` `compile_fail` Ratchet
+:scope: noble
+:status: verified
+:date: 2026-12-28
+:milestone: red-team-audit-closure-0-p0-0-p1
+
+== 1. Summary & Architectural Outcome
+
+Closed **all 4 P0**, **all 10 P1**, and all targeted **P2/P3** findings surfaced by the 4-auditor red-team review of `NMD1` Merkle World, sharded CAS, live Iroh QUIC + 4 KiB Bao sync, `noble store` CLI / RSI workflow, Gate 17/22/23 static gates, `NobleStoreDagCompositionProof.lean`, and upstream `OnixResearch/vein` (`78a0dd3`).
+
+All 4 critical P0 attack classes are eliminated by construction and backed by fail-closed regression tests:
+
+* **P0-1 (Byzantine MVCC Downgrade/Wipe & `u64::MAX` Lockout):** `load_world_root` now enforces `parent.is_none() => generation == 1`, `parent.is_some() => generation >= 2 && parent != self`, and rejects `generation == u64::MAX`. `reconcile_world_from_peer` requires strict monotonic generation (`remote > local`, `E_MERKLE_WORLD_MVCC_DOWNGRADE`) and bounded contiguous ancestry back to `local_root` (`E_MERKLE_WORLD_MVCC_DIVERGED`). All `AtomicWorldRootRef` writers now require a verified `&WorldRootSnapshot` (zero raw `&Blake3Hex32` shims; `compile_fail,E0308` proof locked in Gate 17) and use locked `compare_and_swap`.
+* **P0-2 & P0-3 (Transitive Payload Reconciliation & GC Reachability + Fail-Closed Missing Leaf):** Unified domain-aware traversal across `reconcile_world_from_peer` and `world_collect_reachable` covers `SpecNfd1` (`nfd1_blob_blake3` + `proof_blob`), `ParetoFrontier` (`npkg_blob_blake3` requiring `NPKG\x03\x00\x00\x00` + `proof_blob_blake3`), `EquivEdge` (`proof_blob`), and `vein_promotions_blob`. Missing leaf or transitive blobs now fail closed (`E_MERKLE_WORLD_BLOB_NOT_FOUND`) in both sync and GC reachability (preventing live-blob deletion).
+* **P0-4 (HAMT Diamond-DAG CPU Hang & Remote Bao RAM Bomb):** `decode_hamt_node` rejects duplicate internal child digests, `diff_hamt_step` memoizes visited `(local, remote)` pairs + rejects shared remote diamond nodes (`E_MERKLE_WORLD_INVALID_PATH`) with `MAX_HAMT_REACHABLE_BLOBS` caps, and `RemoteQuicBaoStorage` enforces `MAX_REMOTE_BAO_CACHE_BYTES = 64 MiB` and `MAX_REMOTE_SYNC_FETCH_BYTES = 128 MiB`.
+
+All 10 P1 findings are closed across `noble-lang` and upstream `OnixResearch/vein`:
+
+* **P1-1 (Loopback-Only Iroh Endpoint):** All 4 `bind_loopback` constructors chain `.clear_ip_transports().bind_addr((Ipv4Addr::LOCALHOST, 0))` and fail closed if any bound IP is non-loopback.
+* **P1-2 (`flake.nix` + `tools_wiring.rs`):** Registered all 13 Section 7 theorems (including new bitwise `&&&` bridge theorems `dep_cut_unaffected_iff_land_eq_zero` and `dep_cut_unaffected_u64_iff`) plus `store_first_admitted_iff` in `lean-tk-store-dag-composition` (`39/39` theorems covered) and enforced them with comment-stripped checks in `xtask/src/tools_wiring.rs`.
+* **P1-3 (Gate 17 `admission_gate.rs` Hardening):** Masked both comments and string literals before `find_whole_word`, hardened backward multi-line/same-line outer `#[...]` attribute scanning, fixed multi-line `impl ... for` splitting, replaced `"pub "` check with identifier-level `pub` scanning, added `Deserialize`/`Default` import-alias checks, and registered all 7 `merkle_world.rs` sealed structs in `MINTS` + Gate 3.
+* **P1-4 (Gate 6 & Gate 23 Lean Lexers):** Fixed `util::scan_lean_code` block-comment token gluing (`by/-c-/sorry` -> `by sorry`) and unified Gate 6 and Gate 23 onto the single-pass `noble_ci_gates::source_strip` Lean lexer handling `'"'`, `r#"..."#`, nested `/- ... -/`, and interpolated `s!"...{sorry}..."`.
+* **P1-5..P1-9 (Locking, HAMT Depth-16, Pareto/Equiv Integrity, `noble store reflect`):** Added `#![forbid(unsafe_code)]` RAII `O_NOFOLLOW | create_new(true)` `WorldStoreLock` guarding `AtomicWorldRootRef` CAS and `gc_unreachable_blobs`; fixed `hamt_insert_at` depth-16 update off-by-one; hardened `decode_pareto_frontier` (non-empty, strictly sorted, duplicate-free, non-dominated, total tie-break); enforced `.npkg` v3 magic + proof blob existence in `insert_pareto_candidate` and non-reflexive non-overwriting `record_equiv_edge`; hardened `noble store reflect` / `index-nfd1` / `rsi_store_loop.rs` (`O_NOFOLLOW`, upfront symlink checks, fail-closed `E_STORE_REFLECT_VEIN_FAILED` & `E_STORE_REFLECT_WORLD_COMMIT_FAILED`, strict duplicate-key & required `byte_len` CA ref checks).
+* **P1-10 + P2-1/P2-6 (Upstream `OnixResearch/vein` `78a0dd3`):** Hardened `vein-cli::daemon` (`symlink_metadata` fail-closed stamping, single-fd `O_NOFOLLOW` load+stamp eliminating startup TOCTOU, backing `.blob` tamper watch, fail-closed RPC reload errors without wiping state), `vein-cli::ca_store` (`O_NOFOLLOW`, absolutized `reject_symlinks`, parent-dir `fsync`), and `vein-core::ca_store` (private fields + `compile_fail` doctest, `deny_unknown_fields`, Unicode-safe duplicate-key JSON rejection).
+
+== 2. Delivered Commits & Ratchet Delta
+
+* **`OnixResearch/vein` `78a0dd3` (pushed to `origin/main`):** Upstream CA store & daemon security hardening (`clippy --all-targets -- -D warnings` clean; `683` core + `8` proptest + `1` `compile_fail` + `179` cli + `20` integration tests PASS).
+* **`OnixResearch/noble-lang` `039a98ac`:** `crates/noble-store-core`, `tools/noble-iroh-store`, `crates/noble-tools`, and `crates/noble-lower` (`P0-1..P0-4`, `P1-1/5/6/7/8/9`, `P2-A/B/1/5/7`, `P3-1/2`; zero `.expect()` left in `store_world_superopt.rs` / `crypto_so.rs`).
+* **`OnixResearch/noble-lang` `a0d96d59`:** `NobleStoreDagCompositionProof.lean` bitwise bridge theorems (`39/39` theorems triple-kernel verified), `flake.nix`, `xtask` Gate 6/17/19/22/23 + `xtask/tests/audit_closure_controls.rs`, `workflows/noble-self-dogfood-100x-rsi.ncl` Node 10 assertions, and `docs/ratchet-ledger.json` (`compile_fail_proofs_min: 324 -> 327`, new `workflows_nested_ncl = 1`).
+
+== 3. Verification Matrix
+
+[cols="2,3",options="header"]
+|===
+| Gate / Suite | Verified Result
+
+| Lean 4.35 Triple-Kernel (`NobleStoreDagCompositionProof.lean`, `39/39` theorems) | **PASS** — `COLLECT_AXIOMS_EXHAUSTIVE_OK` (`⊆ [propext, Classical.choice, Quot.sound]`, `0 sorryAx`), `nanoda_bin` 8 MiB (`3,558` decls), `con-ron --verified --jobs=1` (`3,190` decls), `leanchecker-paranoid --fresh`, `0` stray `.olean`s.
+| `cargo --offline check --workspace --tests` + `--no-default-features` | **PASS** (`noble-store-core`, `noble-verify-ext` `#![no_std]` clean).
+| `noble-store-core` unit/E2E/doc + `noble-iroh-store` QUIC+Bao E2E | **PASS** (`69/69` unit/E2E incl. `17/17` `merkle_world_100x_e2e`, `22/22` doc tests, `4/4` `world_quic_bao_sync_e2e`).
+| `noble-tools` CLI/Reflective E2E + `noble-ci-gates` + `xtask` tests | **PASS** (`4/4` `store_reflective_ablation_e2e`, `4/4` `store_merkle_world_cli_e2e`, `noble-ci-gates` all targets, `10/10` `xtask` incl. `4/4` `audit_closure_controls`).
+| `cargo xtask check-tools-wiring` + `check-tcb-hygiene` + `ratchet-scorecard` | **PASS** (`9/9` tools-wiring, `23/23` TCB hygiene, `25/25` monotonic vs `origin/main`, `compile_fail = 327`, `workflows_nested_ncl = 1`, `max_code_line = 159 <= 160`, `line_packing = 0`).
+|===
+
+== 4. Subtractive Hardening Scorecard & Upstream Friction
+
+* **Choke point collapsed:** Eliminated raw `&Blake3Hex32` MVCC root pointer writes (`AtomicWorldRootRef` now accepts only verified `&WorldRootSnapshot`), collapsed fragmented Lean/Rust gate scanners onto single-pass lexers, and unified `reconcile_world_from_peer` + `world_collect_reachable` onto one transitive payload closure.
+* **Invariant shifted left:** `AtomicWorldRootRef` raw-hash forgery (`compile_fail,E0308`), `CaStoreRef` struct-literal forgery (`compile_fail` in `vein-core`), 7 `merkle_world.rs` `MINTS` + Gate 3 entries, and bitwise `dep_cut_unaffected_u64_iff` in Lean 4.35.
+* **Ratchet locked:** `compile_fail_proofs_min: 324 -> 327`, `workflows_nested_ncl: 1` (zero unclaimed headroom, `25/25` monotonic vs `origin/main`).
+* **Net TCB diff:** `0` unverified Rust TCB LOC (`noble-pcc` = `0`, `unverified_tcb_prod_loc` = `0`, `audited_os_syscall_shell_prod_loc` = `957 <= 957`, `0` new `unsafe`/`#[allow]`/`#[cfg(test)]`).
+* **Next highest-leverage target:** Run live Lattice DAG `workflows/noble-self-dogfood-100x-rsi.ncl` end-to-end against upgraded `vein` `78a0dd3` + hardened `NMD1`/`NFD1` store, and wire cross-crate `noble-store-core` proof-carrying `NpkgV3Admitted` verification directly into `insert_pareto_candidate`.
+
+Upstream Friction: OnixResearch/vein: CA store daemon symlink/TOCTOU/tamper gaps -> 78a0dd3 (pushed to origin/main); OnixResearch/kiln: local fleet cluster quorum=false (503 fleet_cluster_not_leader)
