@@ -133,24 +133,15 @@ pub enum ZkAirError {
     /// Direct trace algebraic, LogUp, or RAM consistency violation detected before/during proving.
     TraceConstraintViolation { row: usize, detail: String },
     /// Claimed `program_blake3` does not match the verifier's compiled AIR program digest.
-    ProgramHashMismatch {
-        expected: [u8; 32],
-        found: [u8; 32],
-    },
+    ProgramHashMismatch { expected: [u8; 32], found: [u8; 32] },
     /// Public input/output/RAM arity, alignment, or uniqueness violation.
     PublicShapeMismatch(String),
     /// Proof structure malformed (wrong layer count, query count, duplicate queries, or domain size).
     MalformedProofStructure(String),
     /// Fiat-Shamir transcript challenge binding mismatch.
-    TranscriptChallengeMismatch {
-        expected: [u8; 32],
-        found: [u8; 32],
-    },
+    TranscriptChallengeMismatch { expected: [u8; 32], found: [u8; 32] },
     /// BLAKE3 Merkle authentication path failed root verification.
-    MerklePathMismatch {
-        tree: String,
-        leaf_index: usize,
-    },
+    MerklePathMismatch { tree: String, leaf_index: usize },
     /// Opened trace/aux/quotient row failed composition identity or FRI layer-0 `P_batch(x)` binding.
     CompositionMismatch {
         query_index: usize,
@@ -258,7 +249,11 @@ impl Goldilocks {
     pub const fn add(self, rhs: Self) -> Self {
         let sum = (self.0 as u128) + (rhs.0 as u128);
         let p = GOLDILOCKS_P as u128;
-        Self(if sum >= p { (sum - p) as u64 } else { sum as u64 })
+        Self(if sum >= p {
+            (sum - p) as u64
+        } else {
+            sum as u64
+        })
     }
 
     pub const fn sub(self, rhs: Self) -> Self {
@@ -675,9 +670,8 @@ impl ZkAirSoundnessParams {
             || *query_proximity_bits != expected.query_proximity_bits
             || *schwartz_zippel_domain_loss_bits == 0
             || *conjectured_soundness_bits
-                != (*query_proximity_bits).min(
-                    (*challenge_field_bits).saturating_sub(*schwartz_zippel_domain_loss_bits),
-                )
+                != (*query_proximity_bits)
+                    .min((*challenge_field_bits).saturating_sub(*schwartz_zippel_domain_loss_bits))
         {
             return Err(ZkAirError::InvalidSoundnessParams(
                 "soundness parameter fields are inconsistent with canonical 128-bit Fp2 ZK-STARK disclosure"
@@ -754,9 +748,9 @@ pub fn ntt_inverse(values: &mut [Goldilocks]) -> Result<(), ZkAirError> {
         return Ok(());
     }
     let root = Goldilocks::primitive_root_of_unity(n)?;
-    let inv_root = root
-        .inv()
-        .ok_or_else(|| ZkAirError::MalformedProofStructure("root of unity not invertible".into()))?;
+    let inv_root = root.inv().ok_or_else(|| {
+        ZkAirError::MalformedProofStructure("root of unity not invertible".into())
+    })?;
     bit_reverse_permute(values);
 
     let mut half = 1usize;
@@ -1570,9 +1564,7 @@ impl AirProgram {
                 }
                 AirInstr::Shl { .. } => 20usize.saturating_add(reg_frame_skip1),
                 AirInstr::Shr { .. } => 22usize.saturating_add(reg_frame_skip1),
-                AirInstr::Eq { .. } | AirInstr::Ne { .. } => {
-                    9usize.saturating_add(reg_frame_skip1)
-                }
+                AirInstr::Eq { .. } | AirInstr::Ne { .. } => 9usize.saturating_add(reg_frame_skip1),
                 AirInstr::Ult { .. } | AirInstr::Ule { .. } => {
                     7usize.saturating_add(reg_frame_skip1)
                 }
@@ -1606,6 +1598,13 @@ impl AirProgram {
     /// Recompute the canonical domain-separated BLAKE3 digest binding the `.nssa` source hash
     /// and the exact lowered AIR instruction schedule.
     pub fn recompute_program_blake3(&self) -> [u8; 32] {
+        fn hash_u64(h: &mut blake3::Hasher, v: u64) {
+            h.update(&v.to_le_bytes());
+        }
+        fn hash_lp_bytes(h: &mut blake3::Hasher, bytes: &[u8]) {
+            hash_u64(h, bytes.len() as u64);
+            h.update(bytes);
+        }
         let Self {
             fn_name,
             arity,
@@ -1619,137 +1618,47 @@ impl AirProgram {
         } = self;
         let mut h = blake3::Hasher::new();
         h.update(PROG_DOMAIN);
-        h.update(&(fn_name.len() as u64).to_le_bytes());
-        h.update(fn_name.as_bytes());
-        h.update(&(*arity as u64).to_le_bytes());
-        h.update(&(*num_regs as u64).to_le_bytes());
+        hash_lp_bytes(&mut h, fn_name.as_bytes());
+        hash_u64(&mut h, *arity as u64);
+        hash_u64(&mut h, *num_regs as u64);
         h.update(&[u8::from(*has_ram)]);
-        h.update(&(*ret_slot as u64).to_le_bytes());
-        h.update(&(*halt_pc as u64).to_le_bytes());
-        h.update(&(nssa_ssa_blake3.len() as u64).to_le_bytes());
-        h.update(nssa_ssa_blake3.as_bytes());
-        h.update(&(instrs.len() as u64).to_le_bytes());
+        hash_u64(&mut h, *ret_slot as u64);
+        hash_u64(&mut h, *halt_pc as u64);
+        hash_lp_bytes(&mut h, nssa_ssa_blake3.as_bytes());
+        hash_u64(&mut h, instrs.len() as u64);
         for ins in instrs {
-            match *ins {
-                AirInstr::SetConst { dst, imm } => {
-                    h.update(&[1u8]);
-                    h.update(&(dst as u64).to_le_bytes());
-                    h.update(&imm.to_le_bytes());
-                }
-                AirInstr::Copy { dst, src } => {
-                    h.update(&[2u8]);
-                    h.update(&(dst as u64).to_le_bytes());
-                    h.update(&(src as u64).to_le_bytes());
-                }
-                AirInstr::Add { dst, lhs, rhs } => {
-                    h.update(&[3u8]);
-                    h.update(&(dst as u64).to_le_bytes());
-                    h.update(&(lhs as u64).to_le_bytes());
-                    h.update(&(rhs as u64).to_le_bytes());
-                }
-                AirInstr::Sub { dst, lhs, rhs } => {
-                    h.update(&[4u8]);
-                    h.update(&(dst as u64).to_le_bytes());
-                    h.update(&(lhs as u64).to_le_bytes());
-                    h.update(&(rhs as u64).to_le_bytes());
-                }
-                AirInstr::Mul { dst, lhs, rhs } => {
-                    h.update(&[5u8]);
-                    h.update(&(dst as u64).to_le_bytes());
-                    h.update(&(lhs as u64).to_le_bytes());
-                    h.update(&(rhs as u64).to_le_bytes());
-                }
-                AirInstr::Band { dst, lhs, rhs } => {
-                    h.update(&[6u8]);
-                    h.update(&(dst as u64).to_le_bytes());
-                    h.update(&(lhs as u64).to_le_bytes());
-                    h.update(&(rhs as u64).to_le_bytes());
-                }
-                AirInstr::Bor { dst, lhs, rhs } => {
-                    h.update(&[7u8]);
-                    h.update(&(dst as u64).to_le_bytes());
-                    h.update(&(lhs as u64).to_le_bytes());
-                    h.update(&(rhs as u64).to_le_bytes());
-                }
-                AirInstr::Bxor { dst, lhs, rhs } => {
-                    h.update(&[8u8]);
-                    h.update(&(dst as u64).to_le_bytes());
-                    h.update(&(lhs as u64).to_le_bytes());
-                    h.update(&(rhs as u64).to_le_bytes());
-                }
-                AirInstr::Shl { dst, lhs, rhs } => {
-                    h.update(&[9u8]);
-                    h.update(&(dst as u64).to_le_bytes());
-                    h.update(&(lhs as u64).to_le_bytes());
-                    h.update(&(rhs as u64).to_le_bytes());
-                }
-                AirInstr::Shr { dst, lhs, rhs } => {
-                    h.update(&[10u8]);
-                    h.update(&(dst as u64).to_le_bytes());
-                    h.update(&(lhs as u64).to_le_bytes());
-                    h.update(&(rhs as u64).to_le_bytes());
-                }
-                AirInstr::Eq { dst, lhs, rhs } => {
-                    h.update(&[11u8]);
-                    h.update(&(dst as u64).to_le_bytes());
-                    h.update(&(lhs as u64).to_le_bytes());
-                    h.update(&(rhs as u64).to_le_bytes());
-                }
-                AirInstr::Ne { dst, lhs, rhs } => {
-                    h.update(&[12u8]);
-                    h.update(&(dst as u64).to_le_bytes());
-                    h.update(&(lhs as u64).to_le_bytes());
-                    h.update(&(rhs as u64).to_le_bytes());
-                }
-                AirInstr::Ult { dst, lhs, rhs } => {
-                    h.update(&[13u8]);
-                    h.update(&(dst as u64).to_le_bytes());
-                    h.update(&(lhs as u64).to_le_bytes());
-                    h.update(&(rhs as u64).to_le_bytes());
-                }
-                AirInstr::Ule { dst, lhs, rhs } => {
-                    h.update(&[14u8]);
-                    h.update(&(dst as u64).to_le_bytes());
-                    h.update(&(lhs as u64).to_le_bytes());
-                    h.update(&(rhs as u64).to_le_bytes());
-                }
-                AirInstr::Slt { dst, lhs, rhs } => {
-                    h.update(&[15u8]);
-                    h.update(&(dst as u64).to_le_bytes());
-                    h.update(&(lhs as u64).to_le_bytes());
-                    h.update(&(rhs as u64).to_le_bytes());
-                }
-                AirInstr::Sle { dst, lhs, rhs } => {
-                    h.update(&[16u8]);
-                    h.update(&(dst as u64).to_le_bytes());
-                    h.update(&(lhs as u64).to_le_bytes());
-                    h.update(&(rhs as u64).to_le_bytes());
-                }
+            let (tag, count, words) = match *ins {
+                AirInstr::SetConst { dst, imm } => (1u8, 2usize, [dst as u64, imm, 0]),
+                AirInstr::Copy { dst, src } => (2, 2, [dst as u64, src as u64, 0]),
+                AirInstr::Add { dst, lhs, rhs } => (3, 3, [dst as u64, lhs as u64, rhs as u64]),
+                AirInstr::Sub { dst, lhs, rhs } => (4, 3, [dst as u64, lhs as u64, rhs as u64]),
+                AirInstr::Mul { dst, lhs, rhs } => (5, 3, [dst as u64, lhs as u64, rhs as u64]),
+                AirInstr::Band { dst, lhs, rhs } => (6, 3, [dst as u64, lhs as u64, rhs as u64]),
+                AirInstr::Bor { dst, lhs, rhs } => (7, 3, [dst as u64, lhs as u64, rhs as u64]),
+                AirInstr::Bxor { dst, lhs, rhs } => (8, 3, [dst as u64, lhs as u64, rhs as u64]),
+                AirInstr::Shl { dst, lhs, rhs } => (9, 3, [dst as u64, lhs as u64, rhs as u64]),
+                AirInstr::Shr { dst, lhs, rhs } => (10, 3, [dst as u64, lhs as u64, rhs as u64]),
+                AirInstr::Eq { dst, lhs, rhs } => (11, 3, [dst as u64, lhs as u64, rhs as u64]),
+                AirInstr::Ne { dst, lhs, rhs } => (12, 3, [dst as u64, lhs as u64, rhs as u64]),
+                AirInstr::Ult { dst, lhs, rhs } => (13, 3, [dst as u64, lhs as u64, rhs as u64]),
+                AirInstr::Ule { dst, lhs, rhs } => (14, 3, [dst as u64, lhs as u64, rhs as u64]),
+                AirInstr::Slt { dst, lhs, rhs } => (15, 3, [dst as u64, lhs as u64, rhs as u64]),
+                AirInstr::Sle { dst, lhs, rhs } => (16, 3, [dst as u64, lhs as u64, rhs as u64]),
                 AirInstr::RamLoad { dst, base, idx } => {
-                    h.update(&[17u8]);
-                    h.update(&(dst as u64).to_le_bytes());
-                    h.update(&(base as u64).to_le_bytes());
-                    h.update(&(idx as u64).to_le_bytes());
+                    (17, 3, [dst as u64, base as u64, idx as u64])
                 }
                 AirInstr::RamStore { base, idx, src } => {
-                    h.update(&[18u8]);
-                    h.update(&(base as u64).to_le_bytes());
-                    h.update(&(idx as u64).to_le_bytes());
-                    h.update(&(src as u64).to_le_bytes());
+                    (18, 3, [base as u64, idx as u64, src as u64])
                 }
                 AirInstr::JumpIfZero { cond, target_pc } => {
-                    h.update(&[19u8]);
-                    h.update(&(cond as u64).to_le_bytes());
-                    h.update(&(target_pc as u64).to_le_bytes());
+                    (19, 2, [cond as u64, target_pc as u64, 0])
                 }
-                AirInstr::Jump { target_pc } => {
-                    h.update(&[20u8]);
-                    h.update(&(target_pc as u64).to_le_bytes());
-                }
-                AirInstr::Halt { ret_slot } => {
-                    h.update(&[21u8]);
-                    h.update(&(ret_slot as u64).to_le_bytes());
-                }
+                AirInstr::Jump { target_pc } => (20, 1, [target_pc as u64, 0, 0]),
+                AirInstr::Halt { ret_slot } => (21, 1, [ret_slot as u64, 0, 0]),
+            };
+            h.update(&[tag]);
+            for &w in &words[..count] {
+                hash_u64(&mut h, w);
             }
         }
         *h.finalize().as_bytes()
@@ -1801,7 +1710,11 @@ pub fn validate_air_program(prog: &AirProgram) -> Result<(), ZkAirError> {
             "AirProgram halt_pc ({halt_pc}) >= instrs.len() ({ni})"
         )));
     }
-    if instrs[*halt_pc] != (AirInstr::Halt { ret_slot: *ret_slot }) {
+    if instrs[*halt_pc]
+        != (AirInstr::Halt {
+            ret_slot: *ret_slot,
+        })
+    {
         return Err(ZkAirError::InvalidAirProgram(format!(
             "AirProgram instrs[halt_pc={halt_pc}] is {:?}, expected Halt {{ ret_slot: {ret_slot} }}",
             instrs[*halt_pc]
@@ -2354,6 +2267,61 @@ pub fn generate_air_trace(
 }
 
 /// Execute an [`AirProgram`] with arbitrary sparse 8-byte aligned initial/final RAM entries
+fn checked_ram_addr(
+    op_name: &str,
+    base: usize,
+    base_val: u64,
+    idx_val: u64,
+) -> Result<(u64, u64, u64, u64), ZkAirError> {
+    let (base_lo, base_hi) = split_u64(base_val);
+    let (idx_lo, idx_hi) = split_u64(idx_val);
+    let sum_lo = base_lo + idx_lo;
+    let c_lo = sum_lo >> 32;
+    let addr_lo = sum_lo & 0xFFFF_FFFF;
+    let sum_hi = base_hi + idx_hi + c_lo;
+    let c_hi = sum_hi >> 32;
+    let addr_hi = sum_hi & 0xFFFF_FFFF;
+    if addr_hi != 0 || (addr_lo % 8) != 0 {
+        return Err(ZkAirError::BufferOffsetOutOfBounds {
+            base,
+            byte_offset: addr_lo | (addr_hi << 32),
+            cells_per_buffer: CELLS_PER_BUFFER,
+            detail: format!(
+                "{op_name} effective address 0x{:x} must be 8-byte aligned and < 2^32",
+                addr_lo | (addr_hi << 32)
+            ),
+        });
+    }
+    Ok((addr_lo, addr_lo >> 3, c_lo, c_hi))
+}
+
+fn record_ram_witness(
+    row: &mut [Goldilocks],
+    lay: &AirColumnLayout,
+    exec_ram_events: &mut Vec<RawRamEvent>,
+    addr_carry: (u64, u64, u64, u64),
+    ts: u64,
+    val: u64,
+    is_write: bool,
+) {
+    let (addr_lo, word_addr, c_lo, c_hi) = addr_carry;
+    let (vlo, vhi) = split_u64(val);
+    row[COL_CARRY_LO] = Goldilocks(c_lo);
+    row[COL_CARRY_HI] = Goldilocks(c_hi);
+    write_u32_bytes(&mut row[lay.u8_cpu_off..lay.u8_cpu_off + 4], addr_lo);
+    write_u32_bytes(&mut row[lay.u8_cpu_off + 4..lay.u8_cpu_off + 8], word_addr);
+    row[lay.ram_off + RAM_WB3_X8] = Goldilocks(8 * ((word_addr >> 24) & 0xFF));
+    row[lay.ram_off + RAM_E_ADDR] = Goldilocks(addr_lo);
+    row[lay.ram_off + RAM_E_VLO] = Goldilocks(vlo);
+    row[lay.ram_off + RAM_E_VHI] = Goldilocks(vhi);
+    exec_ram_events.push(RawRamEvent {
+        addr: addr_lo,
+        ts,
+        val,
+        is_write,
+    });
+}
+
 /// and explicit `(blinding_rows, blinding_seed)`.
 pub fn generate_air_trace_ram(
     prog: &AirProgram,
@@ -2386,9 +2354,7 @@ pub fn generate_air_trace_ram(
                 base: 0,
                 byte_offset: addr,
                 cells_per_buffer: CELLS_PER_BUFFER,
-                detail: format!(
-                    "final RAM address 0x{addr:x} must be 8-byte aligned and < 2^32"
-                ),
+                detail: format!("final RAM address 0x{addr:x} must be 8-byte aligned and < 2^32"),
             });
         }
         if !final_addr_set.insert(addr) {
@@ -2715,82 +2681,34 @@ pub fn generate_air_trace_ram(
                 next_regs[dst] = 1 - bor_hi;
             }
             AirInstr::RamLoad { dst, base, idx } => {
-                let (base_lo, base_hi) = split_u64(regs[base]);
-                let (idx_lo, idx_hi) = split_u64(regs[idx]);
-                let sum_lo = base_lo + idx_lo;
-                let c_lo = sum_lo >> 32;
-                let addr_lo = sum_lo & 0xFFFF_FFFF;
-                let sum_hi = base_hi + idx_hi + c_lo;
-                let c_hi = sum_hi >> 32;
-                let addr_hi = sum_hi & 0xFFFF_FFFF;
-                if addr_hi != 0 || (addr_lo % 8) != 0 {
-                    return Err(ZkAirError::BufferOffsetOutOfBounds {
-                        base,
-                        byte_offset: addr_lo | (addr_hi << 32),
-                        cells_per_buffer: CELLS_PER_BUFFER,
-                        detail: format!(
-                            "RamLoad effective address 0x{:x} must be 8-byte aligned and < 2^32",
-                            addr_lo | (addr_hi << 32)
-                        ),
-                    });
-                }
-                let word_addr = addr_lo >> 3;
+                let (addr_lo, word_addr, c_lo, c_hi) =
+                    checked_ram_addr("RamLoad", base, regs[base], regs[idx])?;
                 let val = ram_map.get(&addr_lo).copied().unwrap_or(0);
-                let (vlo, vhi) = split_u64(val);
-                row[COL_CARRY_LO] = Goldilocks(c_lo);
-                row[COL_CARRY_HI] = Goldilocks(c_hi);
-                write_u32_bytes(&mut row[lay.u8_cpu_off..lay.u8_cpu_off + 4], addr_lo);
-                write_u32_bytes(&mut row[lay.u8_cpu_off + 4..lay.u8_cpu_off + 8], word_addr);
-                row[lay.ram_off + RAM_WB3_X8] = Goldilocks(8 * ((word_addr >> 24) & 0xFF));
-                row[lay.ram_off + RAM_E_ADDR] = Goldilocks(addr_lo);
-                row[lay.ram_off + RAM_E_VLO] = Goldilocks(vlo);
-                row[lay.ram_off + RAM_E_VHI] = Goldilocks(vhi);
-                exec_ram_events.push(RawRamEvent {
-                    addr: addr_lo,
-                    ts: (step as u64) + 1,
+                record_ram_witness(
+                    &mut row,
+                    &lay,
+                    &mut exec_ram_events,
+                    (addr_lo, word_addr, c_lo, c_hi),
+                    (step as u64) + 1,
                     val,
-                    is_write: false,
-                });
+                    false,
+                );
                 next_regs[dst] = val;
             }
             AirInstr::RamStore { base, idx, src } => {
-                let (base_lo, base_hi) = split_u64(regs[base]);
-                let (idx_lo, idx_hi) = split_u64(regs[idx]);
-                let sum_lo = base_lo + idx_lo;
-                let c_lo = sum_lo >> 32;
-                let addr_lo = sum_lo & 0xFFFF_FFFF;
-                let sum_hi = base_hi + idx_hi + c_lo;
-                let c_hi = sum_hi >> 32;
-                let addr_hi = sum_hi & 0xFFFF_FFFF;
-                if addr_hi != 0 || (addr_lo % 8) != 0 {
-                    return Err(ZkAirError::BufferOffsetOutOfBounds {
-                        base,
-                        byte_offset: addr_lo | (addr_hi << 32),
-                        cells_per_buffer: CELLS_PER_BUFFER,
-                        detail: format!(
-                            "RamStore effective address 0x{:x} must be 8-byte aligned and < 2^32",
-                            addr_lo | (addr_hi << 32)
-                        ),
-                    });
-                }
-                let word_addr = addr_lo >> 3;
+                let (addr_lo, word_addr, c_lo, c_hi) =
+                    checked_ram_addr("RamStore", base, regs[base], regs[idx])?;
                 let val = regs[src];
-                let (vlo, vhi) = split_u64(val);
-                row[COL_CARRY_LO] = Goldilocks(c_lo);
-                row[COL_CARRY_HI] = Goldilocks(c_hi);
-                write_u32_bytes(&mut row[lay.u8_cpu_off..lay.u8_cpu_off + 4], addr_lo);
-                write_u32_bytes(&mut row[lay.u8_cpu_off + 4..lay.u8_cpu_off + 8], word_addr);
-                row[lay.ram_off + RAM_WB3_X8] = Goldilocks(8 * ((word_addr >> 24) & 0xFF));
-                row[lay.ram_off + RAM_E_ADDR] = Goldilocks(addr_lo);
-                row[lay.ram_off + RAM_E_VLO] = Goldilocks(vlo);
-                row[lay.ram_off + RAM_E_VHI] = Goldilocks(vhi);
                 ram_map.insert(addr_lo, val);
-                exec_ram_events.push(RawRamEvent {
-                    addr: addr_lo,
-                    ts: (step as u64) + 1,
+                record_ram_witness(
+                    &mut row,
+                    &lay,
+                    &mut exec_ram_events,
+                    (addr_lo, word_addr, c_lo, c_hi),
+                    (step as u64) + 1,
                     val,
-                    is_write: true,
-                });
+                    true,
+                );
             }
             AirInstr::JumpIfZero { cond, target_pc } => {
                 let (c_lo, c_hi) = split_u64(regs[cond]);
@@ -2837,10 +2755,7 @@ pub fn generate_air_trace_ram(
         .collect();
 
     let total_ram_events = exec_ram_events.len() + initial_ram.len() + final_ram.len();
-    let min_active = raw_rows
-        .len()
-        .max(LOGUP_TABLE_SIZE)
-        .max(total_ram_events);
+    let min_active = raw_rows.len().max(LOGUP_TABLE_SIZE).max(total_ram_events);
     let target_len = (min_active + blinding_rows).max(512).next_power_of_two();
     let active_len = target_len - blinding_rows;
 
@@ -2941,7 +2856,11 @@ fn row_is_xor_selector(prog: &AirProgram, lay: &AirColumnLayout, row: &[Goldiloc
     sum
 }
 
-fn row_ram_flags(prog: &AirProgram, lay: &AirColumnLayout, row: &[Goldilocks]) -> (Goldilocks, Goldilocks) {
+fn row_ram_flags(
+    prog: &AirProgram,
+    lay: &AirColumnLayout,
+    row: &[Goldilocks],
+) -> (Goldilocks, Goldilocks) {
     let mut is_load = Goldilocks::ZERO;
     let mut is_store = Goldilocks::ZERO;
     for (k, ins) in prog.instrs.iter().enumerate() {
@@ -3017,7 +2936,13 @@ fn populate_logup_multiplicities(
         }
         if lay.has_ram {
             let r = lay.ram_off;
-            for &off in &[RAM_DIFF_B0, RAM_DIFF_B1, RAM_DIFF_B2, RAM_DIFF_B3, RAM_WB3_X8] {
+            for &off in &[
+                RAM_DIFF_B0,
+                RAM_DIFF_B1,
+                RAM_DIFF_B2,
+                RAM_DIFF_B3,
+                RAM_WB3_X8,
+            ] {
                 let v = row[r + off].as_u64();
                 if v < 256 {
                     counts_u8[v as usize] += 1;
@@ -3211,7 +3136,9 @@ fn build_aux_trace_rows(
                 let da = logup_gamma.sub(Fp2::from_base(bw_entries[2 * p]));
                 let db = logup_gamma.sub(Fp2::from_base(bw_entries[2 * p + 1]));
                 let inv_prod = da.mul(db).inv().ok_or_else(|| {
-                    ZkAirError::MalformedProofStructure("LogUp bitwise denominator zero".to_string())
+                    ZkAirError::MalformedProofStructure(
+                        "LogUp bitwise denominator zero".to_string(),
+                    )
                 })?;
                 let h_val = da.add(db).mul(inv_prod);
                 aux_rows[i][lay.aux_bw_off + p] = h_val;
@@ -3390,7 +3317,13 @@ pub fn verify_trace_directly(prog: &AirProgram, trace: &AirTrace) -> Result<(), 
         }
         if lay.has_ram {
             let r = lay.ram_off;
-            for &off in &[RAM_DIFF_B0, RAM_DIFF_B1, RAM_DIFF_B2, RAM_DIFF_B3, RAM_WB3_X8] {
+            for &off in &[
+                RAM_DIFF_B0,
+                RAM_DIFF_B1,
+                RAM_DIFF_B2,
+                RAM_DIFF_B3,
+                RAM_WB3_X8,
+            ] {
                 let v = row[r + off].as_u64();
                 if v >= 256 {
                     return Err(ZkAirError::TraceConstraintViolation {
@@ -3471,7 +3404,9 @@ pub fn verify_trace_directly(prog: &AirProgram, trace: &AirTrace) -> Result<(), 
     let mut exec_ram_multiset: BTreeMap<(u64, u64, u64, u64, u64), usize> = BTreeMap::new();
     for e in &trace.initial_ram {
         let (vlo, vhi) = split_u64(e.val);
-        *exec_ram_multiset.entry((e.addr, 0, vlo, vhi, 1)).or_insert(0) += 1;
+        *exec_ram_multiset
+            .entry((e.addr, 0, vlo, vhi, 1))
+            .or_insert(0) += 1;
     }
     for e in &trace.final_ram {
         let (vlo, vhi) = split_u64(e.val);
@@ -3501,15 +3436,16 @@ pub fn verify_trace_directly(prog: &AirProgram, trace: &AirTrace) -> Result<(), 
         let cur_u64 = |r: usize| -> u64 {
             cur[lay.reg_lo_off + r].as_u64() | (cur[lay.reg_hi_off + r].as_u64() << 32)
         };
+        let mut set_expect_u64 = |dst: usize, res: u64| -> usize {
+            let (lo, hi) = split_u64(res);
+            expect_lo[dst] = Goldilocks(lo);
+            expect_hi[dst] = Goldilocks(hi);
+            pc + 1
+        };
         let expect_pc;
 
         match prog.instrs[pc] {
-            AirInstr::SetConst { dst, imm } => {
-                let (lo, hi) = split_u64(imm);
-                expect_lo[dst] = Goldilocks(lo);
-                expect_hi[dst] = Goldilocks(hi);
-                expect_pc = pc + 1;
-            }
+            AirInstr::SetConst { dst, imm } => expect_pc = set_expect_u64(dst, imm),
             AirInstr::Copy { dst, src } => {
                 expect_lo[dst] = cur[lay.reg_lo_off + src];
                 expect_hi[dst] = cur[lay.reg_hi_off + src];
@@ -3572,89 +3508,53 @@ pub fn verify_trace_directly(prog: &AirProgram, trace: &AirTrace) -> Result<(), 
                 expect_pc = pc + 1;
             }
             AirInstr::Mul { dst, lhs, rhs } => {
-                let res = cur_u64(lhs).wrapping_mul(cur_u64(rhs));
-                let (lo, hi) = split_u64(res);
-                expect_lo[dst] = Goldilocks(lo);
-                expect_hi[dst] = Goldilocks(hi);
-                expect_pc = pc + 1;
+                expect_pc = set_expect_u64(dst, cur_u64(lhs).wrapping_mul(cur_u64(rhs)));
             }
             AirInstr::Band { dst, lhs, rhs } => {
-                let res = cur_u64(lhs) & cur_u64(rhs);
-                let (lo, hi) = split_u64(res);
-                expect_lo[dst] = Goldilocks(lo);
-                expect_hi[dst] = Goldilocks(hi);
-                expect_pc = pc + 1;
+                expect_pc = set_expect_u64(dst, cur_u64(lhs) & cur_u64(rhs));
             }
             AirInstr::Bor { dst, lhs, rhs } => {
-                let res = cur_u64(lhs) | cur_u64(rhs);
-                let (lo, hi) = split_u64(res);
-                expect_lo[dst] = Goldilocks(lo);
-                expect_hi[dst] = Goldilocks(hi);
-                expect_pc = pc + 1;
+                expect_pc = set_expect_u64(dst, cur_u64(lhs) | cur_u64(rhs));
             }
             AirInstr::Bxor { dst, lhs, rhs } => {
-                let res = cur_u64(lhs) ^ cur_u64(rhs);
-                let (lo, hi) = split_u64(res);
-                expect_lo[dst] = Goldilocks(lo);
-                expect_hi[dst] = Goldilocks(hi);
-                expect_pc = pc + 1;
+                expect_pc = set_expect_u64(dst, cur_u64(lhs) ^ cur_u64(rhs));
             }
             AirInstr::Shl { dst, lhs, rhs } => {
-                let res = cur_u64(lhs).wrapping_shl((cur_u64(rhs) & 63) as u32);
-                let (lo, hi) = split_u64(res);
-                expect_lo[dst] = Goldilocks(lo);
-                expect_hi[dst] = Goldilocks(hi);
-                expect_pc = pc + 1;
+                expect_pc =
+                    set_expect_u64(dst, cur_u64(lhs).wrapping_shl((cur_u64(rhs) & 63) as u32));
             }
             AirInstr::Shr { dst, lhs, rhs } => {
-                let res = cur_u64(lhs).wrapping_shr((cur_u64(rhs) & 63) as u32);
-                let (lo, hi) = split_u64(res);
-                expect_lo[dst] = Goldilocks(lo);
-                expect_hi[dst] = Goldilocks(hi);
-                expect_pc = pc + 1;
+                expect_pc =
+                    set_expect_u64(dst, cur_u64(lhs).wrapping_shr((cur_u64(rhs) & 63) as u32));
             }
             AirInstr::Eq { dst, lhs, rhs } => {
-                let res = u64::from(cur_u64(lhs) == cur_u64(rhs));
-                expect_lo[dst] = Goldilocks(res);
-                expect_hi[dst] = Goldilocks::ZERO;
-                expect_pc = pc + 1;
+                expect_pc = set_expect_u64(dst, u64::from(cur_u64(lhs) == cur_u64(rhs)));
             }
             AirInstr::Ne { dst, lhs, rhs } => {
-                let res = u64::from(cur_u64(lhs) != cur_u64(rhs));
-                expect_lo[dst] = Goldilocks(res);
-                expect_hi[dst] = Goldilocks::ZERO;
-                expect_pc = pc + 1;
+                expect_pc = set_expect_u64(dst, u64::from(cur_u64(lhs) != cur_u64(rhs)));
             }
             AirInstr::Ult { dst, lhs, rhs } => {
-                let res = u64::from(cur_u64(lhs) < cur_u64(rhs));
-                expect_lo[dst] = Goldilocks(res);
-                expect_hi[dst] = Goldilocks::ZERO;
-                expect_pc = pc + 1;
+                expect_pc = set_expect_u64(dst, u64::from(cur_u64(lhs) < cur_u64(rhs)));
             }
             AirInstr::Ule { dst, lhs, rhs } => {
-                let res = u64::from(cur_u64(lhs) <= cur_u64(rhs));
-                expect_lo[dst] = Goldilocks(res);
-                expect_hi[dst] = Goldilocks::ZERO;
-                expect_pc = pc + 1;
+                expect_pc = set_expect_u64(dst, u64::from(cur_u64(lhs) <= cur_u64(rhs)));
             }
             AirInstr::Slt { dst, lhs, rhs } => {
-                let res = u64::from((cur_u64(lhs) as i64) < (cur_u64(rhs) as i64));
-                expect_lo[dst] = Goldilocks(res);
-                expect_hi[dst] = Goldilocks::ZERO;
-                expect_pc = pc + 1;
+                expect_pc = set_expect_u64(
+                    dst,
+                    u64::from((cur_u64(lhs) as i64) < (cur_u64(rhs) as i64)),
+                );
             }
             AirInstr::Sle { dst, lhs, rhs } => {
-                let res = u64::from((cur_u64(lhs) as i64) <= (cur_u64(rhs) as i64));
-                expect_lo[dst] = Goldilocks(res);
-                expect_hi[dst] = Goldilocks::ZERO;
-                expect_pc = pc + 1;
+                expect_pc = set_expect_u64(
+                    dst,
+                    u64::from((cur_u64(lhs) as i64) <= (cur_u64(rhs) as i64)),
+                );
             }
             AirInstr::RamLoad { dst, base, idx } => {
                 let addr = cur_u64(base).wrapping_add(cur_u64(idx));
                 let r = lay.ram_off;
-                if addr >= TWO_POW_32
-                    || (addr % 8) != 0
-                    || cur[r + RAM_E_ADDR] != Goldilocks(addr)
+                if addr >= TWO_POW_32 || (addr % 8) != 0 || cur[r + RAM_E_ADDR] != Goldilocks(addr)
                 {
                     return Err(ZkAirError::TraceConstraintViolation {
                         row: i,
@@ -3864,7 +3764,12 @@ struct CompositionContext<'a> {
     alpha_seed: Fp2,
 }
 
-fn eval_z_blind(x: Goldilocks, omega_blind_start: Goldilocks, omega_n: Goldilocks, blinding_rows: usize) -> Goldilocks {
+fn eval_z_blind(
+    x: Goldilocks,
+    omega_blind_start: Goldilocks,
+    omega_n: Goldilocks,
+    blinding_rows: usize,
+) -> Goldilocks {
     let mut prod = Goldilocks::ONE;
     let mut w = omega_blind_start;
     for _ in 0..blinding_rows {
@@ -4023,9 +3928,8 @@ fn eval_composition_at_point(
 
         acc_b = acc_b.add(next_alpha().mul_base(Goldilocks::ONE.sub(cur_act).mul(nxt_act)));
         acc_b = acc_b.add(next_alpha().mul_base(same.add(newa).sub(nxt_act)));
-        acc_b = acc_b.add(
-            next_alpha().mul_base(same.mul(nxt[r + RAM_S_ADDR].sub(cur[r + RAM_S_ADDR]))),
-        );
+        acc_b = acc_b
+            .add(next_alpha().mul_base(same.mul(nxt[r + RAM_S_ADDR].sub(cur[r + RAM_S_ADDR]))));
         acc_b = acc_b.add(
             next_alpha().mul_base(
                 same.mul(
@@ -4038,12 +3942,16 @@ fn eval_composition_at_point(
         );
         let nxt_is_read = Goldilocks::ONE.sub(nxt[r + RAM_S_WR]);
         acc_b = acc_b.add(
-            next_alpha()
-                .mul_base(same.mul(nxt_is_read).mul(nxt[r + RAM_S_VLO].sub(cur[r + RAM_S_VLO]))),
+            next_alpha().mul_base(
+                same.mul(nxt_is_read)
+                    .mul(nxt[r + RAM_S_VLO].sub(cur[r + RAM_S_VLO])),
+            ),
         );
         acc_b = acc_b.add(
-            next_alpha()
-                .mul_base(same.mul(nxt_is_read).mul(nxt[r + RAM_S_VHI].sub(cur[r + RAM_S_VHI]))),
+            next_alpha().mul_base(
+                same.mul(nxt_is_read)
+                    .mul(nxt[r + RAM_S_VHI].sub(cur[r + RAM_S_VHI])),
+            ),
         );
         acc_b = acc_b.add(
             next_alpha().mul_base(
@@ -4072,6 +3980,24 @@ fn eval_composition_at_point(
     let two31 = Goldilocks(TWO_POW_31);
     let two32 = Goldilocks(TWO_POW_32);
 
+    fn push_sub_borrow_constraints(
+        cur: &[Goldilocks],
+        u: usize,
+        a: (Goldilocks, Goldilocks),
+        b: (Goldilocks, Goldilocks),
+        carry: (Goldilocks, Goldilocks),
+        two32: Goldilocks,
+        push_b: &mut impl FnMut(Goldilocks),
+    ) -> (Goldilocks, Goldilocks) {
+        let d_lo = pack_u32_gf(&cur[u..u + 4]);
+        let d_hi = pack_u32_gf(&cur[u + 4..u + 8]);
+        push_b(carry.0.mul(carry.0.sub(Goldilocks::ONE)));
+        push_b(carry.1.mul(carry.1.sub(Goldilocks::ONE)));
+        push_b(a.0.add(two32.mul(carry.0)).sub(b.0).sub(d_lo));
+        push_b(a.1.add(two32.mul(carry.1)).sub(b.1).sub(d_hi).sub(carry.0));
+        (d_lo, d_hi)
+    }
+
     for (k, ins) in prog.instrs.iter().enumerate() {
         let s = cur_sels[k];
         let k_gf = Goldilocks(k as u64);
@@ -4081,36 +4007,31 @@ fn eval_composition_at_point(
             acc_b = acc_b.add(next_alpha().mul_base(s.mul(expr)));
         };
 
-        match *ins {
+        let written_reg = match *ins {
             AirInstr::SetConst { dst, imm } => {
                 let (lo, hi) = split_u64(imm);
                 push_b(nxt_lo[dst].sub(Goldilocks(lo)));
                 push_b(nxt_hi[dst].sub(Goldilocks(hi)));
                 push_b(nxt_pc.sub(kp1_gf));
-                for r in 0..nr {
-                    if r != dst {
-                        push_b(nxt_lo[r].sub(cur_lo[r]));
-                        push_b(nxt_hi[r].sub(cur_hi[r]));
-                    }
-                }
+                Some(dst)
             }
             AirInstr::Copy { dst, src } => {
                 push_b(nxt_lo[dst].sub(cur_lo[src]));
                 push_b(nxt_hi[dst].sub(cur_hi[src]));
                 push_b(nxt_pc.sub(kp1_gf));
-                for r in 0..nr {
-                    if r != dst {
-                        push_b(nxt_lo[r].sub(cur_lo[r]));
-                        push_b(nxt_hi[r].sub(cur_hi[r]));
-                    }
-                }
+                Some(dst)
             }
             AirInstr::Add { dst, lhs, rhs } => {
                 let d_lo = pack_u32_gf(&cur[u..u + 4]);
                 let d_hi = pack_u32_gf(&cur[u + 4..u + 8]);
                 push_b(cur_carry_lo.mul(cur_carry_lo.sub(Goldilocks::ONE)));
                 push_b(cur_carry_hi.mul(cur_carry_hi.sub(Goldilocks::ONE)));
-                push_b(cur_lo[lhs].add(cur_lo[rhs]).sub(d_lo).sub(two32.mul(cur_carry_lo)));
+                push_b(
+                    cur_lo[lhs]
+                        .add(cur_lo[rhs])
+                        .sub(d_lo)
+                        .sub(two32.mul(cur_carry_lo)),
+                );
                 push_b(
                     cur_hi[lhs]
                         .add(cur_hi[rhs])
@@ -4121,40 +4042,22 @@ fn eval_composition_at_point(
                 push_b(nxt_lo[dst].sub(d_lo));
                 push_b(nxt_hi[dst].sub(d_hi));
                 push_b(nxt_pc.sub(kp1_gf));
-                for r in 0..nr {
-                    if r != dst {
-                        push_b(nxt_lo[r].sub(cur_lo[r]));
-                        push_b(nxt_hi[r].sub(cur_hi[r]));
-                    }
-                }
+                Some(dst)
             }
             AirInstr::Sub { dst, lhs, rhs } => {
-                let d_lo = pack_u32_gf(&cur[u..u + 4]);
-                let d_hi = pack_u32_gf(&cur[u + 4..u + 8]);
-                push_b(cur_carry_lo.mul(cur_carry_lo.sub(Goldilocks::ONE)));
-                push_b(cur_carry_hi.mul(cur_carry_hi.sub(Goldilocks::ONE)));
-                push_b(
-                    cur_lo[lhs]
-                        .add(two32.mul(cur_carry_lo))
-                        .sub(cur_lo[rhs])
-                        .sub(d_lo),
-                );
-                push_b(
-                    cur_hi[lhs]
-                        .add(two32.mul(cur_carry_hi))
-                        .sub(cur_hi[rhs])
-                        .sub(d_hi)
-                        .sub(cur_carry_lo),
+                let (d_lo, d_hi) = push_sub_borrow_constraints(
+                    cur,
+                    u,
+                    (cur_lo[lhs], cur_hi[lhs]),
+                    (cur_lo[rhs], cur_hi[rhs]),
+                    (cur_carry_lo, cur_carry_hi),
+                    two32,
+                    &mut push_b,
                 );
                 push_b(nxt_lo[dst].sub(d_lo));
                 push_b(nxt_hi[dst].sub(d_hi));
                 push_b(nxt_pc.sub(kp1_gf));
-                for r in 0..nr {
-                    if r != dst {
-                        push_b(nxt_lo[r].sub(cur_lo[r]));
-                        push_b(nxt_hi[r].sub(cur_hi[r]));
-                    }
-                }
+                Some(dst)
             }
             AirInstr::Mul { dst, lhs, rhs } => {
                 let a0 = cur[u].add(cur[u + 1].mul(Goldilocks(256)));
@@ -4183,12 +4086,7 @@ fn eval_composition_at_point(
                 push_b(nxt_lo[dst].sub(d_lo));
                 push_b(nxt_hi[dst].sub(d_hi));
                 push_b(nxt_pc.sub(kp1_gf));
-                for r in 0..nr {
-                    if r != dst {
-                        push_b(nxt_lo[r].sub(cur_lo[r]));
-                        push_b(nxt_hi[r].sub(cur_hi[r]));
-                    }
-                }
+                Some(dst)
             }
             AirInstr::Band { dst, lhs, rhs } | AirInstr::Bxor { dst, lhs, rhs } => {
                 push_b(cur_lo[lhs].sub(pack_8nib_gf(&cur[lay.bw_a_off..lay.bw_a_off + 8])));
@@ -4198,12 +4096,7 @@ fn eval_composition_at_point(
                 push_b(nxt_lo[dst].sub(pack_8nib_gf(&cur[lay.bw_c_off..lay.bw_c_off + 8])));
                 push_b(nxt_hi[dst].sub(pack_8nib_gf(&cur[lay.bw_c_off + 8..lay.bw_c_off + 16])));
                 push_b(nxt_pc.sub(kp1_gf));
-                for r in 0..nr {
-                    if r != dst {
-                        push_b(nxt_lo[r].sub(cur_lo[r]));
-                        push_b(nxt_hi[r].sub(cur_hi[r]));
-                    }
-                }
+                Some(dst)
             }
             AirInstr::Bor { dst, lhs, rhs } => {
                 let a_lo_p = pack_8nib_gf(&cur[lay.bw_a_off..lay.bw_a_off + 8]);
@@ -4220,12 +4113,7 @@ fn eval_composition_at_point(
                 push_b(nxt_lo[dst].sub(a_lo_p.add(b_lo_p).sub(c_lo_p)));
                 push_b(nxt_hi[dst].sub(a_hi_p.add(b_hi_p).sub(c_hi_p)));
                 push_b(nxt_pc.sub(kp1_gf));
-                for r in 0..nr {
-                    if r != dst {
-                        push_b(nxt_lo[r].sub(cur_lo[r]));
-                        push_b(nxt_hi[r].sub(cur_hi[r]));
-                    }
-                }
+                Some(dst)
             }
             AirInstr::Shl { dst, lhs, rhs } => {
                 let sh = lay.shift_off;
@@ -4281,12 +4169,7 @@ fn eval_composition_at_point(
                 push_b(nxt_lo[dst].sub(one_m_s5.mul(lo_shift)));
                 push_b(nxt_hi[dst].sub(one_m_s5.mul(hi_shift).add(s5.mul(lo_shift))));
                 push_b(nxt_pc.sub(kp1_gf));
-                for r in 0..nr {
-                    if r != dst {
-                        push_b(nxt_lo[r].sub(cur_lo[r]));
-                        push_b(nxt_hi[r].sub(cur_hi[r]));
-                    }
-                }
+                Some(dst)
             }
             AirInstr::Shr { dst, lhs, rhs } => {
                 let sh = lay.shift_off;
@@ -4344,14 +4227,17 @@ fn eval_composition_at_point(
                 push_b(nxt_lo[dst].sub(one_m_s5.mul(lo_shift).add(s5.mul(hi_shift))));
                 push_b(nxt_hi[dst].sub(one_m_s5.mul(hi_shift)));
                 push_b(nxt_pc.sub(kp1_gf));
-                for r in 0..nr {
-                    if r != dst {
-                        push_b(nxt_lo[r].sub(cur_lo[r]));
-                        push_b(nxt_hi[r].sub(cur_hi[r]));
-                    }
-                }
+                Some(dst)
             }
-            AirInstr::Eq { dst, lhs, rhs } => {
+            AirInstr::Eq { dst, lhs, rhs } | AirInstr::Ne { dst, lhs, rhs } => {
+                let is_ne = matches!(
+                    *ins,
+                    AirInstr::Ne {
+                        dst: _,
+                        lhs: _,
+                        rhs: _
+                    }
+                );
                 let d_lo = cur_lo[lhs].sub(cur_lo[rhs]);
                 let d_hi = cur_hi[lhs].sub(cur_hi[rhs]);
                 push_b(d_lo.mul(cur_inv_lo).sub(Goldilocks::ONE.sub(cur_eq_lo)));
@@ -4360,162 +4246,90 @@ fn eval_composition_at_point(
                 push_b(d_hi.mul(cur_inv_hi).sub(Goldilocks::ONE.sub(cur_eq_hi)));
                 push_b(d_hi.mul(cur_eq_hi));
                 push_b(cur_eq_hi.mul(cur_eq_hi.sub(Goldilocks::ONE)));
-                push_b(nxt_lo[dst].sub(cur_eq_lo.mul(cur_eq_hi)));
+                let eq_prod = cur_eq_lo.mul(cur_eq_hi);
+                let cmp_out = if is_ne {
+                    Goldilocks::ONE.sub(eq_prod)
+                } else {
+                    eq_prod
+                };
+                push_b(nxt_lo[dst].sub(cmp_out));
                 push_b(nxt_hi[dst]);
                 push_b(nxt_pc.sub(kp1_gf));
-                for r in 0..nr {
-                    if r != dst {
-                        push_b(nxt_lo[r].sub(cur_lo[r]));
-                        push_b(nxt_hi[r].sub(cur_hi[r]));
-                    }
-                }
+                Some(dst)
             }
-            AirInstr::Ne { dst, lhs, rhs } => {
-                let d_lo = cur_lo[lhs].sub(cur_lo[rhs]);
-                let d_hi = cur_hi[lhs].sub(cur_hi[rhs]);
-                push_b(d_lo.mul(cur_inv_lo).sub(Goldilocks::ONE.sub(cur_eq_lo)));
-                push_b(d_lo.mul(cur_eq_lo));
-                push_b(cur_eq_lo.mul(cur_eq_lo.sub(Goldilocks::ONE)));
-                push_b(d_hi.mul(cur_inv_hi).sub(Goldilocks::ONE.sub(cur_eq_hi)));
-                push_b(d_hi.mul(cur_eq_hi));
-                push_b(cur_eq_hi.mul(cur_eq_hi.sub(Goldilocks::ONE)));
-                push_b(nxt_lo[dst].sub(Goldilocks::ONE.sub(cur_eq_lo.mul(cur_eq_hi))));
+            AirInstr::Ult { dst, lhs, rhs } | AirInstr::Ule { dst, lhs, rhs } => {
+                let is_ule = matches!(
+                    *ins,
+                    AirInstr::Ule {
+                        dst: _,
+                        lhs: _,
+                        rhs: _
+                    }
+                );
+                let (a, b) = if is_ule {
+                    ((cur_lo[rhs], cur_hi[rhs]), (cur_lo[lhs], cur_hi[lhs]))
+                } else {
+                    ((cur_lo[lhs], cur_hi[lhs]), (cur_lo[rhs], cur_hi[rhs]))
+                };
+                let _ = push_sub_borrow_constraints(
+                    cur,
+                    u,
+                    a,
+                    b,
+                    (cur_carry_lo, cur_carry_hi),
+                    two32,
+                    &mut push_b,
+                );
+                let cmp_out = if is_ule {
+                    Goldilocks::ONE.sub(cur_carry_hi)
+                } else {
+                    cur_carry_hi
+                };
+                push_b(nxt_lo[dst].sub(cmp_out));
                 push_b(nxt_hi[dst]);
                 push_b(nxt_pc.sub(kp1_gf));
-                for r in 0..nr {
-                    if r != dst {
-                        push_b(nxt_lo[r].sub(cur_lo[r]));
-                        push_b(nxt_hi[r].sub(cur_hi[r]));
-                    }
-                }
+                Some(dst)
             }
-            AirInstr::Ult { dst, lhs, rhs } => {
-                let d_lo = pack_u32_gf(&cur[u..u + 4]);
-                let d_hi = pack_u32_gf(&cur[u + 4..u + 8]);
-                push_b(cur_carry_lo.mul(cur_carry_lo.sub(Goldilocks::ONE)));
-                push_b(cur_carry_hi.mul(cur_carry_hi.sub(Goldilocks::ONE)));
-                push_b(
-                    cur_lo[lhs]
-                        .add(two32.mul(cur_carry_lo))
-                        .sub(cur_lo[rhs])
-                        .sub(d_lo),
-                );
-                push_b(
-                    cur_hi[lhs]
-                        .add(two32.mul(cur_carry_hi))
-                        .sub(cur_hi[rhs])
-                        .sub(d_hi)
-                        .sub(cur_carry_lo),
-                );
-                push_b(nxt_lo[dst].sub(cur_carry_hi));
-                push_b(nxt_hi[dst]);
-                push_b(nxt_pc.sub(kp1_gf));
-                for r in 0..nr {
-                    if r != dst {
-                        push_b(nxt_lo[r].sub(cur_lo[r]));
-                        push_b(nxt_hi[r].sub(cur_hi[r]));
+            AirInstr::Slt { dst, lhs, rhs } | AirInstr::Sle { dst, lhs, rhs } => {
+                let is_sle = matches!(
+                    *ins,
+                    AirInstr::Sle {
+                        dst: _,
+                        lhs: _,
+                        rhs: _
                     }
-                }
-            }
-            AirInstr::Ule { dst, lhs, rhs } => {
-                let d_lo = pack_u32_gf(&cur[u..u + 4]);
-                let d_hi = pack_u32_gf(&cur[u + 4..u + 8]);
-                push_b(cur_carry_lo.mul(cur_carry_lo.sub(Goldilocks::ONE)));
-                push_b(cur_carry_hi.mul(cur_carry_hi.sub(Goldilocks::ONE)));
-                push_b(
-                    cur_lo[rhs]
-                        .add(two32.mul(cur_carry_lo))
-                        .sub(cur_lo[lhs])
-                        .sub(d_lo),
                 );
-                push_b(
-                    cur_hi[rhs]
-                        .add(two32.mul(cur_carry_hi))
-                        .sub(cur_hi[lhs])
-                        .sub(d_hi)
-                        .sub(cur_carry_lo),
-                );
-                push_b(nxt_lo[dst].sub(Goldilocks::ONE.sub(cur_carry_hi)));
-                push_b(nxt_hi[dst]);
-                push_b(nxt_pc.sub(kp1_gf));
-                for r in 0..nr {
-                    if r != dst {
-                        push_b(nxt_lo[r].sub(cur_lo[r]));
-                        push_b(nxt_hi[r].sub(cur_hi[r]));
-                    }
-                }
-            }
-            AirInstr::Slt { dst, lhs, rhs } => {
                 let msb_a = cur[lay.signed_msb_off];
                 let msb_b = cur[lay.signed_msb_off + 1];
-                let d_lo = pack_u32_gf(&cur[u..u + 4]);
-                let d_hi = pack_u32_gf(&cur[u + 4..u + 8]);
                 let a_hi_s = pack_u32_gf(&cur[u + 8..u + 12]);
                 let b_hi_s = pack_u32_gf(&cur[u + 12..u + 16]);
                 push_b(msb_a.mul(msb_a.sub(Goldilocks::ONE)));
                 push_b(msb_b.mul(msb_b.sub(Goldilocks::ONE)));
                 push_b(cur_hi[lhs].add(two31).sub(a_hi_s).sub(two32.mul(msb_a)));
                 push_b(cur_hi[rhs].add(two31).sub(b_hi_s).sub(two32.mul(msb_b)));
-                push_b(cur_carry_lo.mul(cur_carry_lo.sub(Goldilocks::ONE)));
-                push_b(cur_carry_hi.mul(cur_carry_hi.sub(Goldilocks::ONE)));
-                push_b(
-                    cur_lo[lhs]
-                        .add(two32.mul(cur_carry_lo))
-                        .sub(cur_lo[rhs])
-                        .sub(d_lo),
+                let (a, b) = if is_sle {
+                    ((cur_lo[rhs], b_hi_s), (cur_lo[lhs], a_hi_s))
+                } else {
+                    ((cur_lo[lhs], a_hi_s), (cur_lo[rhs], b_hi_s))
+                };
+                let _ = push_sub_borrow_constraints(
+                    cur,
+                    u,
+                    a,
+                    b,
+                    (cur_carry_lo, cur_carry_hi),
+                    two32,
+                    &mut push_b,
                 );
-                push_b(
-                    a_hi_s
-                        .add(two32.mul(cur_carry_hi))
-                        .sub(b_hi_s)
-                        .sub(d_hi)
-                        .sub(cur_carry_lo),
-                );
-                push_b(nxt_lo[dst].sub(cur_carry_hi));
+                let cmp_out = if is_sle {
+                    Goldilocks::ONE.sub(cur_carry_hi)
+                } else {
+                    cur_carry_hi
+                };
+                push_b(nxt_lo[dst].sub(cmp_out));
                 push_b(nxt_hi[dst]);
                 push_b(nxt_pc.sub(kp1_gf));
-                for r in 0..nr {
-                    if r != dst {
-                        push_b(nxt_lo[r].sub(cur_lo[r]));
-                        push_b(nxt_hi[r].sub(cur_hi[r]));
-                    }
-                }
-            }
-            AirInstr::Sle { dst, lhs, rhs } => {
-                let msb_a = cur[lay.signed_msb_off];
-                let msb_b = cur[lay.signed_msb_off + 1];
-                let d_lo = pack_u32_gf(&cur[u..u + 4]);
-                let d_hi = pack_u32_gf(&cur[u + 4..u + 8]);
-                let a_hi_s = pack_u32_gf(&cur[u + 8..u + 12]);
-                let b_hi_s = pack_u32_gf(&cur[u + 12..u + 16]);
-                push_b(msb_a.mul(msb_a.sub(Goldilocks::ONE)));
-                push_b(msb_b.mul(msb_b.sub(Goldilocks::ONE)));
-                push_b(cur_hi[lhs].add(two31).sub(a_hi_s).sub(two32.mul(msb_a)));
-                push_b(cur_hi[rhs].add(two31).sub(b_hi_s).sub(two32.mul(msb_b)));
-                push_b(cur_carry_lo.mul(cur_carry_lo.sub(Goldilocks::ONE)));
-                push_b(cur_carry_hi.mul(cur_carry_hi.sub(Goldilocks::ONE)));
-                push_b(
-                    cur_lo[rhs]
-                        .add(two32.mul(cur_carry_lo))
-                        .sub(cur_lo[lhs])
-                        .sub(d_lo),
-                );
-                push_b(
-                    b_hi_s
-                        .add(two32.mul(cur_carry_hi))
-                        .sub(a_hi_s)
-                        .sub(d_hi)
-                        .sub(cur_carry_lo),
-                );
-                push_b(nxt_lo[dst].sub(Goldilocks::ONE.sub(cur_carry_hi)));
-                push_b(nxt_hi[dst]);
-                push_b(nxt_pc.sub(kp1_gf));
-                for r in 0..nr {
-                    if r != dst {
-                        push_b(nxt_lo[r].sub(cur_lo[r]));
-                        push_b(nxt_hi[r].sub(cur_hi[r]));
-                    }
-                }
+                Some(dst)
             }
             AirInstr::RamLoad { dst, base, idx } => {
                 let r_off = lay.ram_off;
@@ -4541,12 +4355,7 @@ fn eval_composition_at_point(
                 push_b(nxt_lo[dst].sub(cur[r_off + RAM_E_VLO]));
                 push_b(nxt_hi[dst].sub(cur[r_off + RAM_E_VHI]));
                 push_b(nxt_pc.sub(kp1_gf));
-                for r in 0..nr {
-                    if r != dst {
-                        push_b(nxt_lo[r].sub(cur_lo[r]));
-                        push_b(nxt_hi[r].sub(cur_hi[r]));
-                    }
-                }
+                Some(dst)
             }
             AirInstr::RamStore { base, idx, src } => {
                 let r_off = lay.ram_off;
@@ -4572,10 +4381,7 @@ fn eval_composition_at_point(
                 push_b(cur[r_off + RAM_E_VLO].sub(cur_lo[src]));
                 push_b(cur[r_off + RAM_E_VHI].sub(cur_hi[src]));
                 push_b(nxt_pc.sub(kp1_gf));
-                for r in 0..nr {
-                    push_b(nxt_lo[r].sub(cur_lo[r]));
-                    push_b(nxt_hi[r].sub(cur_hi[r]));
-                }
+                None
             }
             AirInstr::JumpIfZero { cond, target_pc } => {
                 let c_lo = cur_lo[cond];
@@ -4590,24 +4396,21 @@ fn eval_composition_at_point(
                 let is_zero = cur_eq_lo.mul(cur_eq_hi);
                 let delta = tgt.sub(kp1_gf);
                 push_b(nxt_pc.sub(kp1_gf.add(is_zero.mul(delta))));
-                for r in 0..nr {
-                    push_b(nxt_lo[r].sub(cur_lo[r]));
-                    push_b(nxt_hi[r].sub(cur_hi[r]));
-                }
+                None
             }
             AirInstr::Jump { target_pc } => {
                 push_b(nxt_pc.sub(Goldilocks(target_pc as u64)));
-                for r in 0..nr {
-                    push_b(nxt_lo[r].sub(cur_lo[r]));
-                    push_b(nxt_hi[r].sub(cur_hi[r]));
-                }
+                None
             }
             AirInstr::Halt { ret_slot: _ } => {
                 push_b(nxt_pc.sub(k_gf));
-                for r in 0..nr {
-                    push_b(nxt_lo[r].sub(cur_lo[r]));
-                    push_b(nxt_hi[r].sub(cur_hi[r]));
-                }
+                None
+            }
+        };
+        for r in 0..nr {
+            if written_reg != Some(r) {
+                push_b(nxt_lo[r].sub(cur_lo[r]));
+                push_b(nxt_hi[r].sub(cur_hi[r]));
             }
         }
     }
@@ -4634,9 +4437,8 @@ fn eval_composition_at_point(
         let first_read = cur[r + RAM_S_ACTIVE].mul(Goldilocks::ONE.sub(cur[r + RAM_S_WR]));
         acc_c = acc_c.add(next_alpha().mul_base(first_read.mul(cur[r + RAM_S_VLO])));
         acc_c = acc_c.add(next_alpha().mul_base(first_read.mul(cur[r + RAM_S_VHI])));
-        acc_c = acc_c.add(
-            next_alpha().mul(aux_cur[lay.aux_z_ram_col].sub(ctx.ram_init_final_prod)),
-        );
+        acc_c =
+            acc_c.add(next_alpha().mul(aux_cur[lay.aux_z_ram_col].sub(ctx.ram_init_final_prod)));
     }
 
     // ------------------------------------------------------------------------
@@ -5016,7 +4818,8 @@ pub fn zk_prove_from_lde_rows(input: &LdeRowsProofInput<'_>) -> Result<ZkAirProo
             "trace_len {n} must be a power of two >= 512"
         )));
     }
-    let proof_params = ZkAirSoundnessParams::for_proof(params.blowup_factor, params.num_queries, prog, n)?;
+    let proof_params =
+        ZkAirSoundnessParams::for_proof(params.blowup_factor, params.num_queries, prog, n)?;
     if active_len + proof_params.blinding_rows != n || active_len < LOGUP_TABLE_SIZE {
         return Err(ZkAirError::MalformedProofStructure(format!(
             "invalid active_len={active_len} for trace_len={n}, blinding_rows={}",
@@ -5025,9 +4828,9 @@ pub fn zk_prove_from_lde_rows(input: &LdeRowsProofInput<'_>) -> Result<ZkAirProo
     }
     let lay = prog.layout();
     let blowup = proof_params.blowup_factor;
-    let d = n.checked_mul(blowup).ok_or_else(|| {
-        ZkAirError::MalformedProofStructure("LDE domain overflow".to_string())
-    })?;
+    let d = n
+        .checked_mul(blowup)
+        .ok_or_else(|| ZkAirError::MalformedProofStructure("LDE domain overflow".to_string()))?;
     if lde_rows.len() != d || lde_rows.iter().any(|r| r.len() != lay.main_width) {
         return Err(ZkAirError::MalformedProofStructure(format!(
             "lde_rows must have shape {d}x{}",
@@ -5461,9 +5264,9 @@ pub fn zk_verify(prog: &AirProgram, proof: &ZkAirProof) -> Result<(), ZkAirError
     }
 
     let blowup = soundness_params.blowup_factor;
-    let d = n.checked_mul(blowup).ok_or_else(|| {
-        ZkAirError::MalformedProofStructure("LDE domain overflow".to_string())
-    })?;
+    let d = n
+        .checked_mul(blowup)
+        .ok_or_else(|| ZkAirError::MalformedProofStructure("LDE domain overflow".to_string()))?;
     let expected_rounds = (2 * n).trailing_zeros() as usize;
     if fri_layers.len() != expected_rounds {
         return Err(ZkAirError::MalformedProofStructure(format!(
@@ -5690,13 +5493,18 @@ pub fn zk_verify(prog: &AirProgram, proof: &ZkAirProof) -> Result<(), ZkAirError
             .collect::<Result<_, _>>()?;
 
         let x_idx = shift.mul(omega_d.pow(*lde_index as u64));
-        let tables = eval_fixed_tables_at_point(
-            x_idx, n, omega_n, inv_n, &tbl_u8, &tbl_xor4, &tbl_and4,
-        )?;
+        let tables =
+            eval_fixed_tables_at_point(x_idx, n, omega_n, inv_n, &tbl_u8, &tbl_xor4, &tbl_and4)?;
 
         // Independently recompute Q(x_idx) and check Q(x_idx) == Q_0 + x^N Q_1 + x^{2N} Q_2!
         let expected_q = eval_composition_at_point(
-            &comp_ctx, x_idx, &cur_gf, &nxt_gf, aux_row, next_aux_row, &tables,
+            &comp_ctx,
+            x_idx,
+            &cur_gf,
+            &nxt_gf,
+            aux_row,
+            next_aux_row,
+            &tables,
         )?;
         let xn = x_idx.pow(n as u64);
         let x2n = xn.mul(xn);
