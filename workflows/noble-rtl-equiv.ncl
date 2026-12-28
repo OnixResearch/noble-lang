@@ -625,12 +625,12 @@ def decompile_unpacked_config(unpacked_cfg_path, pnr_json_path, out_v_path, pnr_
                 m = re.match(r"X(\d+)/Y(\d+)/SLICE([ABCD])\.K([01])", cell["attributes"]["NEXTPNR_BEL"])
                 if m and conns.get("F"):
                     bname = f"bel_comb_X{m.group(1)}_Y{m.group(2)}_{m.group(3)}{m.group(4)}"
-                    pnr["netnames"][bname] = {"hide_name": 0, "bits": conns["F"], "attributes": {}}
+                    pnr["netnames"][bname] = {"hide_name": 0, "bits": conns["F"], "attributes": dict()}
             elif cell["type"] == "TRELLIS_FF":
                 m = re.match(r"X(\d+)/Y(\d+)/SLICE([ABCD])\.FF([01])", cell["attributes"]["NEXTPNR_BEL"])
                 if m and cell["connections"].get("Q"):
                     bname = f"bel_ff_X{m.group(1)}_Y{m.group(2)}_{m.group(3)}{m.group(4)}"
-                    pnr["netnames"][bname] = {"hide_name": 0, "bits": cell["connections"]["Q"], "attributes": {}}
+                    pnr["netnames"][bname] = {"hide_name": 0, "bits": cell["connections"]["Q"], "attributes": dict()}
         with open(pnr_bel_json_path, "w", encoding="utf-8") as f:
             json.dump(pnr_doc, f)
 
