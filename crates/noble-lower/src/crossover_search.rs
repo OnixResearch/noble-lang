@@ -1104,171 +1104,153 @@ impl<'a> SearchEngine<'a> {
                 e_id,
                 bi,
                 max_bi_excl,
-            } => {
-                let icost = self.if_cost.unwrap_or(1.0);
-                let (c_depth, c_cost, c_ast_size) = {
-                    let c = &self.arena[c_id];
-                    (c.depth, c.cost, c.ast_size)
-                };
-                let (e_depth, e_cost, e_ast_size) = {
-                    let e = &self.arena[e_id];
-                    (e.depth, e.cost, e.ast_size)
-                };
-                let other_id = self.accepted_bank[bi];
-                let (other_depth, other_cost, other_ast_size) = {
-                    let o = &self.arena[other_id];
-                    (o.depth, o.cost, o.ast_size)
-                };
-                let child_depth = c_depth.max(e_depth).max(other_depth) + 1;
-                if child_depth <= self.max_depth {
-                    let child_cost = c_cost + e_cost + other_cost + icost;
-                    let child_ast_size = c_ast_size + e_ast_size + other_ast_size + 1;
-
-                    // if(c, e, other)
-                    eval_if_slice(
-                        &self.arena[c_id].eval_vec,
-                        &self.arena[e_id].eval_vec,
-                        &self.arena[other_id].eval_vec,
-                        &mut self.scratch_eval,
-                    );
-                    if let Some(win) = self.submit_scratch_candidate(
-                        ExprKind::If {
-                            cond: c_id,
-                            then_br: e_id,
-                            else_br: other_id,
-                        },
-                        child_ast_size,
-                        child_depth,
-                        child_cost,
-                        false,
-                    ) {
-                        return Some(win);
-                    }
-                    if self.timed_out {
-                        return None;
-                    }
-
-                    // if(c, other, e)
-                    eval_if_slice(
-                        &self.arena[c_id].eval_vec,
-                        &self.arena[other_id].eval_vec,
-                        &self.arena[e_id].eval_vec,
-                        &mut self.scratch_eval,
-                    );
-                    if let Some(win) = self.submit_scratch_candidate(
-                        ExprKind::If {
-                            cond: c_id,
-                            then_br: other_id,
-                            else_br: e_id,
-                        },
-                        child_ast_size,
-                        child_depth,
-                        child_cost,
-                        false,
-                    ) {
-                        return Some(win);
-                    }
-                    if self.timed_out {
-                        return None;
-                    }
-                }
-
-                let mut next_bi = bi + 1;
-                while next_bi < max_bi_excl {
-                    let next_other = self.accepted_bank[next_bi];
-                    if c_depth.max(e_depth).max(self.arena[next_other].depth) < self.max_depth {
-                        let next_cost = c_cost + e_cost + self.arena[next_other].cost + icost;
-                        self.push_cursor(
-                            next_cost,
-                            CursorKind::IfBranch {
-                                c_id,
-                                e_id,
-                                bi: next_bi,
-                                max_bi_excl,
-                            },
-                        );
-                        break;
-                    }
-                    next_bi += 1;
-                }
-                None
-            }
+            } => self.step_if_cursor(
+                c_id,
+                e_id,
+                bi..max_bi_excl,
+                IfCursorMode::BothOrders,
+                |next_bi| CursorKind::IfBranch {
+                    c_id,
+                    e_id,
+                    bi: next_bi,
+                    max_bi_excl,
+                },
+            ),
             CursorKind::IfNewBool {
                 c_id,
                 t_id,
                 ti,
                 fi,
                 max_fi_excl,
-            } => {
-                let icost = self.if_cost.unwrap_or(1.0);
-                let (c_depth, c_cost, c_ast_size) = {
-                    let c = &self.arena[c_id];
-                    (c.depth, c.cost, c.ast_size)
-                };
-                let (t_depth, t_cost, t_ast_size) = {
-                    let t = &self.arena[t_id];
-                    (t.depth, t.cost, t.ast_size)
-                };
-                let f_id = self.accepted_bank[fi];
-                let (f_depth, f_cost, f_ast_size) = {
-                    let f = &self.arena[f_id];
-                    (f.depth, f.cost, f.ast_size)
-                };
-                let child_depth = c_depth.max(t_depth).max(f_depth) + 1;
-                if child_depth <= self.max_depth {
-                    let child_cost = c_cost + t_cost + f_cost + icost;
-                    let child_ast_size = c_ast_size + t_ast_size + f_ast_size + 1;
-                    eval_if_slice(
-                        &self.arena[c_id].eval_vec,
-                        &self.arena[t_id].eval_vec,
-                        &self.arena[f_id].eval_vec,
-                        &mut self.scratch_eval,
-                    );
-                    if let Some(win) = self.submit_scratch_candidate(
-                        ExprKind::If {
-                            cond: c_id,
-                            then_br: t_id,
-                            else_br: f_id,
-                        },
-                        child_ast_size,
-                        child_depth,
-                        child_cost,
-                        false,
-                    ) {
-                        return Some(win);
-                    }
-                    if self.timed_out {
-                        return None;
-                    }
-                }
-
-                let mut next_fi = fi + 1;
-                while next_fi < max_fi_excl {
-                    if next_fi == ti {
-                        next_fi += 1;
-                        continue;
-                    }
-                    let next_f = self.accepted_bank[next_fi];
-                    if c_depth.max(t_depth).max(self.arena[next_f].depth) < self.max_depth {
-                        let next_cost = c_cost + t_cost + self.arena[next_f].cost + icost;
-                        self.push_cursor(
-                            next_cost,
-                            CursorKind::IfNewBool {
-                                c_id,
-                                t_id,
-                                ti,
-                                fi: next_fi,
-                                max_fi_excl,
-                            },
-                        );
-                        break;
-                    }
-                    next_fi += 1;
-                }
-                None
-            }
+            } => self.step_if_cursor(
+                c_id,
+                t_id,
+                fi..max_fi_excl,
+                IfCursorMode::FixedThen { skip_idx: ti },
+                |next_fi| CursorKind::IfNewBool {
+                    c_id,
+                    t_id,
+                    ti,
+                    fi: next_fi,
+                    max_fi_excl,
+                },
+            ),
         }
     }
+
+    fn eval_and_submit_if(
+        &mut self,
+        cond: usize,
+        then_br: usize,
+        else_br: usize,
+        child_ast_size: usize,
+        child_depth: usize,
+        child_cost: f64,
+    ) -> Option<usize> {
+        eval_if_slice(
+            &self.arena[cond].eval_vec,
+            &self.arena[then_br].eval_vec,
+            &self.arena[else_br].eval_vec,
+            &mut self.scratch_eval,
+        );
+        self.submit_scratch_candidate(
+            ExprKind::If {
+                cond,
+                then_br,
+                else_br,
+            },
+            child_ast_size,
+            child_depth,
+            child_cost,
+            false,
+        )
+    }
+
+    fn step_if_cursor(
+        &mut self,
+        c_id: usize,
+        fixed_id: usize,
+        range: std::ops::Range<usize>,
+        mode: IfCursorMode,
+        make_next: impl FnOnce(usize) -> CursorKind,
+    ) -> Option<usize> {
+        let idx = range.start;
+        let max_excl = range.end;
+        let icost = self.if_cost.unwrap_or(1.0);
+        let (c_depth, c_cost, c_ast_size) = {
+            let c = &self.arena[c_id];
+            (c.depth, c.cost, c.ast_size)
+        };
+        let (fixed_depth, fixed_cost, fixed_ast_size) = {
+            let f = &self.arena[fixed_id];
+            (f.depth, f.cost, f.ast_size)
+        };
+        let other_id = self.accepted_bank[idx];
+        let (other_depth, other_cost, other_ast_size) = {
+            let o = &self.arena[other_id];
+            (o.depth, o.cost, o.ast_size)
+        };
+        let child_depth = c_depth.max(fixed_depth).max(other_depth) + 1;
+        if child_depth <= self.max_depth {
+            let child_cost = c_cost + fixed_cost + other_cost + icost;
+            let child_ast_size = c_ast_size + fixed_ast_size + other_ast_size + 1;
+
+            if let Some(win) = self.eval_and_submit_if(
+                c_id,
+                fixed_id,
+                other_id,
+                child_ast_size,
+                child_depth,
+                child_cost,
+            ) {
+                return Some(win);
+            }
+            if self.timed_out {
+                return None;
+            }
+            if matches!(mode, IfCursorMode::BothOrders) {
+                if let Some(win) = self.eval_and_submit_if(
+                    c_id,
+                    other_id,
+                    fixed_id,
+                    child_ast_size,
+                    child_depth,
+                    child_cost,
+                ) {
+                    return Some(win);
+                }
+                if self.timed_out {
+                    return None;
+                }
+            }
+        }
+
+        let skip_idx = match mode {
+            IfCursorMode::BothOrders => None,
+            IfCursorMode::FixedThen { skip_idx } => Some(skip_idx),
+        };
+        let mut next_idx = idx + 1;
+        while next_idx < max_excl {
+            if Some(next_idx) == skip_idx {
+                next_idx += 1;
+                continue;
+            }
+            let next_other = self.accepted_bank[next_idx];
+            if c_depth.max(fixed_depth).max(self.arena[next_other].depth) < self.max_depth {
+                let next_cost = c_cost + fixed_cost + self.arena[next_other].cost + icost;
+                self.push_cursor(next_cost, make_next(next_idx));
+                break;
+            }
+            next_idx += 1;
+        }
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+enum IfCursorMode {
+    BothOrders,
+    FixedThen { skip_idx: usize },
 }
 
 /// Runs the shared verifier-backed bottom-up OE search in either `unguided` or `prior_guided` mode.
@@ -1458,4 +1440,3 @@ pub fn run_crossover_search(req: &CrossoverSearchRequest) -> Result<CrossoverSea
 
     Ok(engine.build_result(None, false))
 }
-
