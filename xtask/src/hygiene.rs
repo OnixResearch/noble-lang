@@ -421,6 +421,16 @@ fn collect_crate_src_rs(root: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(out)
 }
 
+fn fail_on_hits(hits: &[String], line_prefix: &str, err_msg: &str) -> Result<(), String> {
+    if !hits.is_empty() {
+        for h in hits {
+            eprintln!("{line_prefix}{h}");
+        }
+        return Err(err_msg.to_string());
+    }
+    Ok(())
+}
+
 // ============================================================================
 // Gate 1: Zero #[allow(...)] in hardened TCB/compiler/tool/test + xtask modules
 // ============================================================================
@@ -465,15 +475,11 @@ fn gate1_zero_allow(root: &Path) -> Result<String, String> {
     if scanned == 0 {
         return Err("gate1 scanned zero files".to_string());
     }
-    if !hits.is_empty() {
-        for h in &hits {
-            eprintln!("{h}");
-        }
-        return Err(
-            "Found forbidden #[allow(...)] attribute in hardened TCB/compiler Rust modules"
-                .to_string(),
-        );
-    }
+    fail_on_hits(
+        &hits,
+        "",
+        "Found forbidden #[allow(...)] attribute in hardened TCB/compiler Rust modules",
+    )?;
     Ok(
         "1/20 Zero #[allow(...)] attributes in hardened TCB/compiler/xtask Rust modules"
             .to_string(),
@@ -676,12 +682,7 @@ fn gate3_zero_witness_deserialize(root: &Path) -> Result<String, String> {
             hits.push(format!("{rel}: {ty} derives Deserialize"));
         }
     }
-    if !hits.is_empty() {
-        for h in &hits {
-            eprintln!("{h}");
-        }
-        return Err("Proof-witness Deserialize scan failed".to_string());
-    }
+    fail_on_hits(&hits, "", "Proof-witness Deserialize scan failed")?;
     Ok("3/20 Zero Deserialize derives on proof-witness types".to_string())
 }
 
@@ -740,15 +741,11 @@ fn gate4_zero_join_dom_html(root: &Path) -> Result<String, String> {
             }
         }
     }
-    if !hits.is_empty() {
-        for h in &hits {
-            eprintln!("{h}");
-        }
-        return Err(
-            "Found forbidden DOM HTML interpolation in tools/noble-wasm-unikernel/join/"
-                .to_string(),
-        );
-    }
+    fail_on_hits(
+        &hits,
+        "",
+        "Found forbidden DOM HTML interpolation in tools/noble-wasm-unikernel/join/",
+    )?;
     Ok("4/20 Zero innerHTML/outerHTML/insertAdjacentHTML in /join/ peer UI".to_string())
 }
 
@@ -989,12 +986,11 @@ fn gate6_lean_proofs_and_flake_sync(root: &Path) -> Result<String, String> {
         }
     }
 
-    if !hits.is_empty() {
-        for h in &hits {
-            eprintln!("{h}");
-        }
-        return Err("Canonical Lean sorry/admit/native_decide/bv_decide scan failed".to_string());
-    }
+    fail_on_hits(
+        &hits,
+        "",
+        "Canonical Lean sorry/admit/native_decide/bv_decide scan failed",
+    )?;
     Ok(
         "6/20 Zero non-comment sorry/admit/native_decide/bv_decide across ALL Lean proofs in verification/gpu-lower/proofs/"
             .to_string(),
@@ -1078,15 +1074,11 @@ fn gate8_zero_synthetic_verified(root: &Path) -> Result<String, String> {
             }
         }
     }
-    if !hits.is_empty() {
-        for h in &hits {
-            eprintln!("{h}");
-        }
-        return Err(
-            "Untrusted noble-lower/noble-research must NEVER fabricate independent_kernel_verified: true"
-                .to_string(),
-        );
-    }
+    fail_on_hits(
+        &hits,
+        "",
+        "Untrusted noble-lower/noble-research must NEVER fabricate independent_kernel_verified: true",
+    )?;
     Ok(
         "8/20 Zero synthetic independent_kernel_verified: true in untrusted crates/noble-lower/src/"
             .to_string(),
@@ -1709,6 +1701,38 @@ fn ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+/// Scans a nested 2-token block comment (`/* ... */` or `/- ... -/`) starting at
+/// `after_open` (immediately after the opening delimiter), returning the index just past the
+/// matching closing delimiter (or `tokens.len()` if unterminated) and the number of newline
+/// tokens inside the comment.
+pub(crate) fn scan_nested_block_comment_end<T: Copy + PartialEq>(
+    tokens: &[T],
+    after_open: usize,
+    open: [T; 2],
+    close: [T; 2],
+    newline: T,
+) -> (usize, usize) {
+    let n = tokens.len();
+    let mut depth = 1usize;
+    let mut j = after_open;
+    let mut newlines = 0usize;
+    while j < n && depth > 0 {
+        if j + 1 < n && tokens[j] == open[0] && tokens[j + 1] == open[1] {
+            depth += 1;
+            j += 2;
+        } else if j + 1 < n && tokens[j] == close[0] && tokens[j + 1] == close[1] {
+            depth -= 1;
+            j += 2;
+        } else {
+            if tokens[j] == newline {
+                newlines += 1;
+            }
+            j += 1;
+        }
+    }
+    (j, newlines)
+}
+
 /// Classifies every byte of `src` as code, comment or literal. It understands `//` and nested
 /// `/* */` comments, `"..."` with escapes, raw strings (`r#"..."#`, also `b`/`c`-prefixed),
 /// and tells char literals (`'{'`, `'\''`, `'\u{7b}'`) from lifetimes and labels (`'a`), so a
@@ -1733,21 +1757,10 @@ pub(crate) fn rust_byte_classes(src: &str) -> Vec<ByteClass> {
             continue;
         }
         if c == b'/' && i + 1 < n && b[i + 1] == b'*' {
-            let mut depth = 1usize;
-            let mut j = i + 2;
-            while j < n && depth > 0 {
-                if b[j] == b'/' && j + 1 < n && b[j + 1] == b'*' {
-                    depth += 1;
-                    j += 2;
-                } else if b[j] == b'*' && j + 1 < n && b[j + 1] == b'/' {
-                    depth -= 1;
-                    j += 2;
-                } else {
-                    j += 1;
-                }
-            }
-            fill(&mut out, i, j, ByteClass::Comment);
-            i = j;
+            let (end, _) =
+                scan_nested_block_comment_end(b, i + 2, [b'/', b'*'], [b'*', b'/'], b'\n');
+            fill(&mut out, i, end, ByteClass::Comment);
+            i = end;
             continue;
         }
         // Raw strings: `r"`, `r#"`, `br#"`, `cr#"` (the prefix must start a token).
@@ -2060,12 +2073,7 @@ fn gate11_zero_posix(root: &Path) -> Result<String, String> {
         }
     }
 
-    if !errors.is_empty() {
-        for e in &errors {
-            eprintln!("{e}");
-        }
-        return Err("Zero-POSIX core source/header scan failed".to_string());
-    }
+    fail_on_hits(&errors, "", "Zero-POSIX core source/header scan failed")?;
 
     let lock_closure = crate::zero_posix::check_cargo_lock_zero_posix(
         &root.join("Cargo.lock"),
@@ -2205,22 +2213,10 @@ fn strip_rust_comments_keep_strings(src: &str) -> String {
             continue;
         }
         if ch == '/' && i + 1 < n && chars[i + 1] == '*' {
-            let mut depth = 1usize;
-            i += 2;
-            while i < n && depth > 0 {
-                if chars[i] == '/' && i + 1 < n && chars[i + 1] == '*' {
-                    depth += 1;
-                    i += 2;
-                } else if chars[i] == '*' && i + 1 < n && chars[i + 1] == '/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    if chars[i] == '\n' {
-                        out.push('\n');
-                    }
-                    i += 1;
-                }
-            }
+            let (end, newlines) =
+                scan_nested_block_comment_end(&chars, i + 2, ['/', '*'], ['*', '/'], '\n');
+            out.extend(std::iter::repeat_n('\n', newlines));
+            i = end;
             continue;
         }
         if ch == 'r' || (ch == 'b' && i + 1 < n && chars[i + 1] == 'r') {
@@ -2398,12 +2394,11 @@ fn gate13_hardcoded_nix_store(root: &Path) -> Result<String, String> {
         }
     }
 
-    if !errors.is_empty() {
-        for e in &errors {
-            eprintln!("E_HARDCODED_NIX_STORE: {e}");
-        }
-        return Err("Hardcoded /nix/store/ pure-sandbox ratchet failed".to_string());
-    }
+    fail_on_hits(
+        &errors,
+        "E_HARDCODED_NIX_STORE: ",
+        "Hardcoded /nix/store/ pure-sandbox ratchet failed",
+    )?;
 
     Ok(format!(
         "13/20 Hardcoded /nix/store/ pure-sandbox ratchet clean (0 unallowlisted /nix/store/<hash> paths, 0 in crates/noble-pcc/src/, 0 POSIX/coreutils store paths ({total_hits} <= {allowlist_total} legacy/pinned hits across {matched_files}/{} allowlisted files))",
@@ -3451,15 +3446,11 @@ fn gate15_lean_anti_bypass_and_import_graph(root: &Path) -> Result<String, Strin
         ));
     }
 
-    if !errors.is_empty() {
-        for e in &errors {
-            eprintln!("{e}");
-        }
-        return Err(
-            "Whole-library Lean anti-bypass & import-graph lint failed (supplementary CI defense-in-depth alongside triple-kernel Lean 4.35 replay)"
-                .to_string(),
-        );
-    }
+    fail_on_hits(
+        &errors,
+        "",
+        "Whole-library Lean anti-bypass & import-graph lint failed (supplementary CI defense-in-depth alongside triple-kernel Lean 4.35 replay)",
+    )?;
 
     Ok(format!(
         "15/20 Whole-library Lean anti-bypass & import-graph lint clean ({} .lean files, 0 bypass attrs/unsafe/init, {allowlisted_partial_total} <= {partial_allowlist_total} allowlisted tactic partial decls, {} local import edges, 0 broken imports, 0 cycles, import-graph roots={}, unregistered-unimported={}, isolated={}; supplementary CI defense-in-depth alongside triple-kernel Lean 4.35 + nanoda_bin 8 MiB + con-ron + leanchecker-paranoid)",

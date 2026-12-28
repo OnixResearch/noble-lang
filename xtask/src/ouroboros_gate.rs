@@ -30,6 +30,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::hygiene::scan_nested_block_comment_end;
 use crate::util::{
     contains_bounded_word, contains_nix_attr_word, extract_flake_checks_body,
     extract_nix_attr_brace_block, fail_with_violations, strip_hash_line_comments,
@@ -280,20 +281,33 @@ pub fn gate23_ouroboros_self_host_ratchet(root: &Path) -> Result<String, String>
     }
 }
 
+fn read_required_file(
+    root: &Path,
+    rel: &str,
+    err_code: &str,
+    violations: &mut Vec<String>,
+) -> Option<String> {
+    match fs::read_to_string(root.join(rel)) {
+        Ok(text) => Some(text),
+        Err(e) => {
+            violations.push(format!("{err_code}: failed reading `{rel}`: {e}"));
+            None
+        }
+    }
+}
+
 // ============================================================================
 // Pillar 1: Lean 4.35 Ouroboros Proof Pillar
 // ============================================================================
 
 fn audit_lean_ouroboros_pillar(root: &Path, violations: &mut Vec<String>) -> usize {
-    let path = root.join(LEAN_OUROBOROS_FILE_REL);
-    let src = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) => {
-            violations.push(format!(
-                "E_OUROBOROS_LEAN_MISSING: failed reading `{LEAN_OUROBOROS_FILE_REL}`: {e}"
-            ));
-            return 0;
-        }
+    let Some(src) = read_required_file(
+        root,
+        LEAN_OUROBOROS_FILE_REL,
+        "E_OUROBOROS_LEAN_MISSING",
+        violations,
+    ) else {
+        return 0;
     };
 
     let code = strip_lean_comments_and_strings(&src);
@@ -613,15 +627,9 @@ fn audit_prod_caller_dir(
 // ============================================================================
 
 fn audit_flake_ouroboros_pillar(root: &Path, violations: &mut Vec<String>) {
-    let flake_path = root.join(FLAKE_NIX_REL);
-    let src = match fs::read_to_string(&flake_path) {
-        Ok(text) => text,
-        Err(e) => {
-            violations.push(format!(
-                "E_OUROBOROS_FLAKE_IO: failed reading `{FLAKE_NIX_REL}`: {e}"
-            ));
-            return;
-        }
+    let Some(src) = read_required_file(root, FLAKE_NIX_REL, "E_OUROBOROS_FLAKE_IO", violations)
+    else {
+        return;
     };
 
     let cleaned = strip_hash_line_comments(&src);
@@ -663,15 +671,13 @@ fn audit_flake_ouroboros_pillar(root: &Path, violations: &mut Vec<String>) {
 // ============================================================================
 
 fn audit_workflow_dag_pillar(root: &Path, violations: &mut Vec<String>) -> usize {
-    let wf_path = root.join(WORKFLOW_DDC_BOOTSTRAP_REL);
-    let src = match fs::read_to_string(&wf_path) {
-        Ok(text) => text,
-        Err(e) => {
-            violations.push(format!(
-                "E_OUROBOROS_WORKFLOW_IO: failed reading `{WORKFLOW_DDC_BOOTSTRAP_REL}`: {e}"
-            ));
-            return 0;
-        }
+    let Some(src) = read_required_file(
+        root,
+        WORKFLOW_DDC_BOOTSTRAP_REL,
+        "E_OUROBOROS_WORKFLOW_IO",
+        violations,
+    ) else {
+        return 0;
     };
 
     for &forbidden_path in FORBIDDEN_HOST_PATHS {
@@ -759,23 +765,11 @@ fn strip_lean_comments_and_strings(src: &str) -> String {
         }
         // Nested block comment `/- ... -/`.
         if ch == '/' && i + 1 < n && chars[i + 1] == '-' {
-            let mut depth = 1usize;
-            i += 2;
-            while i < n && depth > 0 {
-                if chars[i] == '/' && i + 1 < n && chars[i + 1] == '-' {
-                    depth += 1;
-                    i += 2;
-                } else if chars[i] == '-' && i + 1 < n && chars[i + 1] == '/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    if chars[i] == '\n' {
-                        out.push('\n');
-                    }
-                    i += 1;
-                }
-            }
+            let (end, newlines) =
+                scan_nested_block_comment_end(&chars, i + 2, ['/', '-'], ['-', '/'], '\n');
+            out.extend(std::iter::repeat_n('\n', newlines));
             out.push(' ');
+            i = end;
             continue;
         }
         // String literal `"..."`.
@@ -858,23 +852,11 @@ fn strip_rust_comments(src: &str, mask_strings: bool) -> String {
         }
         // Nested block comment.
         if ch == '/' && i + 1 < n && chars[i + 1] == '*' {
-            let mut depth = 1usize;
-            i += 2;
-            while i < n && depth > 0 {
-                if chars[i] == '/' && i + 1 < n && chars[i + 1] == '*' {
-                    depth += 1;
-                    i += 2;
-                } else if chars[i] == '*' && i + 1 < n && chars[i + 1] == '/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    if chars[i] == '\n' {
-                        out.push('\n');
-                    }
-                    i += 1;
-                }
-            }
+            let (end, newlines) =
+                scan_nested_block_comment_end(&chars, i + 2, ['/', '*'], ['*', '/'], '\n');
+            out.extend(std::iter::repeat_n('\n', newlines));
             out.push(' ');
+            i = end;
             continue;
         }
         // Raw string literal: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`.
@@ -930,54 +912,21 @@ fn strip_rust_comments(src: &str, mask_strings: bool) -> String {
                 continue;
             }
         }
-        // Byte/C string literal prefix `b"..."` / `c"..."`.
-        if (ch == 'b' || ch == 'c')
+        // Quoted string literal: `"..."`, `b"..."`, `c"..."`.
+        let prefixed_str = (ch == 'b' || ch == 'c')
             && i + 1 < n
             && chars[i + 1] == '"'
-            && (i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_'))
-        {
+            && (i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_'));
+        if ch == '"' || prefixed_str {
             if !mask_strings {
                 out.push(ch);
-                out.push('"');
+                if prefixed_str {
+                    out.push('"');
+                }
             } else {
                 out.push(' ');
             }
-            i += 2;
-            while i < n {
-                let c = chars[i];
-                if c == '\\' {
-                    if !mask_strings {
-                        out.push(c);
-                        if i + 1 < n {
-                            out.push(chars[i + 1]);
-                        }
-                    }
-                    i += if i + 1 < n { 2 } else { 1 };
-                    continue;
-                }
-                if !mask_strings {
-                    out.push(c);
-                } else if c == '\n' {
-                    out.push('\n');
-                }
-                i += 1;
-                if c == '"' {
-                    break;
-                }
-            }
-            if mask_strings {
-                out.push(' ');
-            }
-            continue;
-        }
-        // Normal string literal `"..."`.
-        if ch == '"' {
-            if !mask_strings {
-                out.push(ch);
-            } else {
-                out.push(' ');
-            }
-            i += 1;
+            i += if prefixed_str { 2 } else { 1 };
             while i < n {
                 let c = chars[i];
                 if c == '\\' {

@@ -1699,6 +1699,79 @@ fn prepare_homogeneous_v3_pack_metadata(
     Ok((meta_out, Some(scratch_dir)))
 }
 
+fn check_command_output(
+    out: std::io::Result<std::process::Output>,
+    label: &str,
+) -> Result<std::process::Output, String> {
+    let out = out.map_err(|e| format!("failed spawning {label}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{label} failed (exit={:?}):\n{}\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        ));
+    }
+    Ok(out)
+}
+
+fn run_checked_command(cmd: &mut Command, label: &str) -> Result<std::process::Output, String> {
+    check_command_output(cmd.output(), label)
+}
+
+fn push_opt_path_arg(args: &mut Vec<String>, flag: &str, path: Option<&Path>) {
+    if let Some(p) = path {
+        args.push(flag.to_string());
+        args.push(p.to_string_lossy().into_owned());
+    }
+}
+
+fn emit_json_report(report: &Value, out_json: Option<&Path>) -> Result<(), String> {
+    let payload = format!(
+        "{}\n",
+        serde_json::to_string_pretty(report).map_err(|e| e.to_string())?
+    );
+    if let Some(out_p) = out_json {
+        if let Some(parent) = out_p.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(out_p, &payload).map_err(|e| e.to_string())?;
+    }
+    print!("{payload}");
+    Ok(())
+}
+
+enum CliFlagTarget<'a> {
+    Path(&'a mut Option<PathBuf>),
+    Text(&'a mut String),
+    ClearBool(&'a mut bool),
+}
+
+fn parse_cli_flags(
+    args: &[String],
+    sub_label: &str,
+    specs: &mut [(&str, CliFlagTarget<'_>)],
+) -> Result<(), String> {
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let Some((_, target)) = specs.iter_mut().find(|(flag, _)| *flag == arg.as_str()) else {
+            return Err(format!("unknown crypto-so {sub_label} argument: {arg}"));
+        };
+        match target {
+            CliFlagTarget::Path(slot) => {
+                let val = iter.next().ok_or_else(|| format!("{arg} needs value"))?;
+                **slot = Some(PathBuf::from(val));
+            }
+            CliFlagTarget::Text(slot) => {
+                let val = iter.next().ok_or_else(|| format!("{arg} needs value"))?;
+                **slot = val.clone();
+            }
+            CliFlagTarget::ClearBool(slot) => **slot = false,
+        }
+    }
+    Ok(())
+}
+
 pub fn pack_lib_noble_crypto_npkg_with_nld1(
     repo_root: &Path,
     so_path: &Path,
@@ -1726,37 +1799,17 @@ pub fn pack_lib_noble_crypto_npkg_with_nld1(
         "--metadata".to_string(),
         effective_manifest_path.to_string_lossy().into_owned(),
     ];
-    if let Some(proof_dir) = resolved_nld1_dir {
-        args.push("--nld1-dir".to_string());
-        args.push(proof_dir.to_string_lossy().into_owned());
-    }
-    if let Some(w) = witness_path {
-        args.push("--witness".to_string());
-        args.push(w.to_string_lossy().into_owned());
-    }
-    if let Some(a) = approval_path {
-        args.push("--approval".to_string());
-        args.push(a.to_string_lossy().into_owned());
-    }
+    push_opt_path_arg(&mut args, "--nld1-dir", resolved_nld1_dir.as_deref());
+    push_opt_path_arg(&mut args, "--witness", witness_path);
+    push_opt_path_arg(&mut args, "--approval", approval_path);
     args.push("--output".to_string());
     args.push(out_path.to_string_lossy().into_owned());
 
-    let out = Command::new(&pack_bin)
-        .args(&args)
-        .output()
-        .map_err(|e| format!("failed spawning noble-pack: {e}"));
+    let raw_out = Command::new(&pack_bin).args(&args).output();
     if let Some(sdir) = meta_scratch_dir {
         let _ = fs::remove_dir_all(&sdir);
     }
-    let out = out?;
-    if !out.status.success() {
-        return Err(format!(
-            "noble-pack pack failed (exit={:?}): {}\n{}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr),
-        ));
-    }
+    let out = check_command_output(raw_out, "noble-pack pack")?;
     let pack_info: Value = serde_json::from_slice(&out.stdout)
         .map_err(|e| format!("noble-pack pack emitted non-JSON: {e}"))?;
     let npkg_bytes = fs::read(out_path)
@@ -2142,8 +2195,8 @@ fn compile_npkg_zero_copy_kats_bin(
     let src = repo_root.join("tools/noble-crypto-so/npkg_zero_copy_kats.c");
     let inc_dir = repo_root.join("tools/noble-pack/include");
     let out_bin = scratch_dir.join("npkg_zero_copy_kats");
-    let cc = Command::new(&clang)
-        .args([
+    let _ = run_checked_command(
+        Command::new(&clang).args([
             "-std=c99",
             "-O2",
             "-Wall",
@@ -2153,15 +2206,9 @@ fn compile_npkg_zero_copy_kats_bin(
             &src.to_string_lossy(),
             "-o",
             &out_bin.to_string_lossy(),
-        ])
-        .output()
-        .map_err(|e| format!("failed spawning clang: {e}"))?;
-    if !cc.status.success() {
-        return Err(format!(
-            "clang compile npkg_zero_copy_kats.c failed:\n{}",
-            String::from_utf8_lossy(&cc.stderr)
-        ));
-    }
+        ]),
+        "clang compile npkg_zero_copy_kats.c",
+    )?;
     Ok(out_bin)
 }
 
@@ -2171,21 +2218,8 @@ fn run_npkg_zero_copy_kats(
     tamper_tmp_dir: Option<&Path>,
 ) -> Result<Value, String> {
     let mut args = vec![npkg_path.to_string_lossy().into_owned()];
-    if let Some(td) = tamper_tmp_dir {
-        args.push("--tamper-tmp-dir".to_string());
-        args.push(td.to_string_lossy().into_owned());
-    }
-    let out = Command::new(kats_bin)
-        .args(&args)
-        .output()
-        .map_err(|e| format!("failed running npkg_zero_copy_kats: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "npkg_zero_copy_kats failed:\n{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
+    push_opt_path_arg(&mut args, "--tamper-tmp-dir", tamper_tmp_dir);
+    let out = run_checked_command(Command::new(kats_bin).args(&args), "npkg_zero_copy_kats")?;
     let receipt: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
     if receipt["passed"].as_bool() != Some(true)
         || receipt["kernels_verified"].as_u64() != Some(14)
@@ -2206,8 +2240,8 @@ fn run_zen5_prot_none_fuzz(
     let clang = find_clang_bin()?;
     let src = repo_root.join("tools/noble-crypto-so/zen5_prot_none_fuzz.c");
     let bin = scratch_dir.join("zen5_prot_none_fuzz");
-    let cc = Command::new(&clang)
-        .args([
+    let _ = run_checked_command(
+        Command::new(&clang).args([
             "-std=c99",
             "-O2",
             "-Wall",
@@ -2217,26 +2251,10 @@ fn run_zen5_prot_none_fuzz(
             "-ldl",
             "-o",
             &bin.to_string_lossy(),
-        ])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !cc.status.success() {
-        return Err(format!(
-            "clang compile zen5_prot_none_fuzz.c failed:\n{}",
-            String::from_utf8_lossy(&cc.stderr)
-        ));
-    }
-    let run = Command::new(&bin)
-        .arg(so_path)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !run.status.success() {
-        return Err(format!(
-            "zen5_prot_none_fuzz failed:\n{}\n{}",
-            String::from_utf8_lossy(&run.stdout),
-            String::from_utf8_lossy(&run.stderr)
-        ));
-    }
+        ]),
+        "clang compile zen5_prot_none_fuzz.c",
+    )?;
+    let run = run_checked_command(Command::new(&bin).arg(so_path), "zen5_prot_none_fuzz")?;
     let receipt: Value = serde_json::from_slice(&run.stdout).map_err(|e| e.to_string())?;
     if receipt["passed"].as_bool() != Some(true)
         || receipt["total_live_calls"].as_u64().unwrap_or(0) < 9500
@@ -2509,14 +2527,7 @@ fn run_iroh_reject_invalid_witness(
     let _ = serve.kill();
     let _ = serve.wait();
 
-    let pull = pull.map_err(|e| format!("failed spawning iroh pull: {e}"))?;
-    if !pull.status.success() {
-        return Err(format!(
-            "iroh pull (reject) failed: {}\n{}",
-            String::from_utf8_lossy(&pull.stdout),
-            String::from_utf8_lossy(&pull.stderr),
-        ));
-    }
+    let pull = check_command_output(pull, "iroh pull (reject)")?;
     let pull_json: Value = serde_json::from_slice(&pull.stdout).map_err(|e| e.to_string())?;
     if pull_json["status"].as_str() != Some("pull_complete")
         || pull_json["candidates_seen"].as_u64() != Some(1)
@@ -2665,8 +2676,8 @@ pub fn run_iroh_hotswap_e2e(
                               step: u64,
                               out_path: &Path|
          -> Result<Value, String> {
-            let out = Command::new(&iroh_bin)
-                .args([
+            let out = run_checked_command(
+                Command::new(&iroh_bin).args([
                     "publish",
                     "--spec-id",
                     manifest["spec_id"].as_str().unwrap_or(""),
@@ -2689,16 +2700,9 @@ pub fn run_iroh_hotswap_e2e(
                     &empty_witness_path.to_string_lossy(),
                     "--out",
                     &out_path.to_string_lossy(),
-                ])
-                .output()
-                .map_err(|e| e.to_string())?;
-            if !out.status.success() {
-                return Err(format!(
-                    "noble-iroh-store publish failed: {}\n{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr),
-                ));
-            }
+                ]),
+                "noble-iroh-store publish",
+            )?;
             serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
         };
 
@@ -2930,23 +2934,16 @@ pub fn run_verify_and_smoke(
             None,
         )?;
 
-        let static_run = Command::new(&witness_bin)
-            .args([
+        let static_run = run_checked_command(
+            Command::new(&witness_bin).args([
                 "verify-npkg",
                 "--npkg",
                 &npkg.npkg_path.to_string_lossy(),
                 "--pubkey-json",
                 &pubkey_json_path.to_string_lossy(),
-            ])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !static_run.status.success() {
-            return Err(format!(
-                "verify-npkg static failed: {}\n{}",
-                String::from_utf8_lossy(&static_run.stdout),
-                String::from_utf8_lossy(&static_run.stderr)
-            ));
-        }
+            ]),
+            "verify-npkg static",
+        )?;
         let static_verdict: Value =
             serde_json::from_slice(&static_run.stdout).map_err(|e| e.to_string())?;
         assert_authenticated_unreplayed_verdict(
@@ -3026,23 +3023,16 @@ pub fn run_verify_and_smoke(
             ),
         )
         .map_err(|e| e.to_string())?;
-        let keyless_run = Command::new(&witness_bin)
-            .args([
+        let keyless_run = run_checked_command(
+            Command::new(&witness_bin).args([
                 "verify-npkg",
                 "--npkg",
                 &npkg.npkg_path.to_string_lossy(),
                 "--pinned-spec-manifest",
                 &pins_path.to_string_lossy(),
-            ])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !keyless_run.status.success() {
-            return Err(format!(
-                "verify-npkg keyless failed: {}\n{}",
-                String::from_utf8_lossy(&keyless_run.stdout),
-                String::from_utf8_lossy(&keyless_run.stderr)
-            ));
-        }
+            ]),
+            "verify-npkg keyless",
+        )?;
         let keyless_verdict: Value =
             serde_json::from_slice(&keyless_run.stdout).map_err(|e| e.to_string())?;
         assert_authenticated_unreplayed_verdict(
@@ -3080,8 +3070,8 @@ pub fn run_verify_and_smoke(
                 Some(&ed.join("approval.json")),
                 None,
             )?;
-            let live = Command::new(&witness_bin)
-                .args([
+            let live = run_checked_command(
+                Command::new(&witness_bin).args([
                     "verify-npkg",
                     "--npkg",
                     &packed.npkg_path.to_string_lossy(),
@@ -3090,16 +3080,9 @@ pub fn run_verify_and_smoke(
                     "--symbol-exports-dir",
                     &ev.exports_dir.to_string_lossy(),
                     "--require-replayed",
-                ])
-                .output()
-                .map_err(|e| e.to_string())?;
-            if !live.status.success() {
-                return Err(format!(
-                    "verify-npkg evidence replay failed: {}\n{}",
-                    String::from_utf8_lossy(&live.stdout),
-                    String::from_utf8_lossy(&live.stderr)
-                ));
-            }
+                ]),
+                "verify-npkg evidence replay",
+            )?;
             let live_v: Value = serde_json::from_slice(&live.stdout).map_err(|e| e.to_string())?;
             assert_statement_checked_unadmitted_verdict(
                 &live_v,
@@ -3142,17 +3125,7 @@ pub fn run_verify_and_smoke(
 
     let _ = fs::remove_dir_all(&scratch_dir);
     let report = result?;
-    let payload = format!(
-        "{}\n",
-        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-    );
-    if let Some(out_p) = out_json {
-        if let Some(parent) = out_p.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        fs::write(out_p, &payload).map_err(|e| e.to_string())?;
-    }
-    print!("{payload}");
+    emit_json_report(&report, out_json)?;
     Ok(report)
 }
 
@@ -3165,30 +3138,17 @@ pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
             let mut approval_path: Option<PathBuf> = None;
             let mut nld1_dir: Option<PathBuf> = None;
             let mut emit_npkg = true;
-            let mut i = 1usize;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--out-dir" => {
-                        i += 1;
-                        out_dir = Some(PathBuf::from(args.get(i).ok_or("--out-dir needs value")?));
-                    }
-                    "--witness" => {
-                        i += 1;
-                        witness_path = Some(PathBuf::from(args.get(i).ok_or("--witness needs value")?));
-                    }
-                    "--approval" => {
-                        i += 1;
-                        approval_path = Some(PathBuf::from(args.get(i).ok_or("--approval needs value")?));
-                    }
-                    "--nld1-dir" => {
-                        i += 1;
-                        nld1_dir = Some(PathBuf::from(args.get(i).ok_or("--nld1-dir needs value")?));
-                    }
-                    "--no-npkg" => emit_npkg = false,
-                    other => return Err(format!("unknown crypto-so build argument: {other}")),
-                }
-                i += 1;
-            }
+            parse_cli_flags(
+                args,
+                "build",
+                &mut [
+                    ("--out-dir", CliFlagTarget::Path(&mut out_dir)),
+                    ("--witness", CliFlagTarget::Path(&mut witness_path)),
+                    ("--approval", CliFlagTarget::Path(&mut approval_path)),
+                    ("--nld1-dir", CliFlagTarget::Path(&mut nld1_dir)),
+                    ("--no-npkg", CliFlagTarget::ClearBool(&mut emit_npkg)),
+                ],
+            )?;
             let out_dir = out_dir.ok_or("usage: noble-tools crypto-so build --out-dir <DIR> [--nld1-dir <DIR>] [--witness <FILE>] [--approval <FILE>] [--no-npkg]")?;
             let built = build_lib_noble_crypto(
                 repo_root,
@@ -3240,31 +3200,19 @@ pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
             let mut out_json: Option<PathBuf> = None;
             let mut evidence_dir: Option<PathBuf> = None;
             let mut independent_pubkey: Option<PathBuf> = None;
-            let mut i = 1usize;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--stage" => {
-                        i += 1;
-                        stage = args.get(i).ok_or("--stage needs value")?.clone();
-                    }
-                    "--out-json" => {
-                        i += 1;
-                        out_json = Some(PathBuf::from(args.get(i).ok_or("--out-json needs value")?));
-                    }
-                    "--evidence-dir" => {
-                        i += 1;
-                        evidence_dir = Some(PathBuf::from(args.get(i).ok_or("--evidence-dir needs value")?));
-                    }
-                    "--independent-pubkey-json" => {
-                        i += 1;
-                        independent_pubkey = Some(PathBuf::from(
-                            args.get(i).ok_or("--independent-pubkey-json needs value")?,
-                        ));
-                    }
-                    other => return Err(format!("unknown crypto-so verify-and-smoke argument: {other}")),
-                }
-                i += 1;
-            }
+            parse_cli_flags(
+                args,
+                "verify-and-smoke",
+                &mut [
+                    ("--stage", CliFlagTarget::Text(&mut stage)),
+                    ("--out-json", CliFlagTarget::Path(&mut out_json)),
+                    ("--evidence-dir", CliFlagTarget::Path(&mut evidence_dir)),
+                    (
+                        "--independent-pubkey-json",
+                        CliFlagTarget::Path(&mut independent_pubkey),
+                    ),
+                ],
+            )?;
             let _ = run_verify_and_smoke(
                 repo_root,
                 &stage,
@@ -3277,31 +3225,16 @@ pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
         "iroh-hotswap" => {
             let mut out_json: Option<PathBuf> = None;
             let mut run_iroh = true;
-            let mut i = 1usize;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--out-json" => {
-                        i += 1;
-                        out_json = Some(PathBuf::from(args.get(i).ok_or("--out-json needs value")?));
-                    }
-                    "--no-iroh" => run_iroh = false,
-                    other => return Err(format!("unknown crypto-so iroh-hotswap argument: {other}")),
-                }
-                i += 1;
-            }
+            parse_cli_flags(
+                args,
+                "iroh-hotswap",
+                &mut [
+                    ("--out-json", CliFlagTarget::Path(&mut out_json)),
+                    ("--no-iroh", CliFlagTarget::ClearBool(&mut run_iroh)),
+                ],
+            )?;
             let report = run_iroh_hotswap_e2e(repo_root, run_iroh, None)?;
-            let payload = format!(
-                "{}\n",
-                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-            );
-            if let Some(p) = out_json {
-                if let Some(parent) = p.parent() {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                fs::write(p, &payload).map_err(|e| e.to_string())?;
-            }
-            print!("{payload}");
-            Ok(())
+            emit_json_report(&report, out_json.as_deref())
         }
         "inspect-chunks" => {
             let mut out = Vec::with_capacity(KERNEL_SPECS.len());
