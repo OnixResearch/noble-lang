@@ -361,9 +361,14 @@ fn print_usage() {
            store ablate <PATH.nssa> --store-dir <DIR> [--args <a0,a1,...>] [--json]\n\
                Prove live dependency-cut invariance (irrelevant-input ablation with Lean stripped + required-dep\n\
                tamper/deletion fail-closed controls) and persist DependencyCutAblationReceipt.\n\
-           store reflect --kernels-dir <DIR> --store-dir <DIR> [--max-candidates <N>] [--json]\n\
+           store reflect --kernels-dir <DIR> --store-dir <DIR> [--max-candidates <N>] [--commit-world-root] [--json]\n\
                Discover disjoint repeated .nssa store-promotion candidates (via vein or built-in AST fallback),\n\
                write BLAKE3-signed ReflectiveWhyProvenance records, and emit ReflectiveDiscoveryReport.\n\
+           store index-nfd1 --nssa <FILE> [--nssa <FILE>...] --store-dir <DIR> [--proof-blake3 <64-HEX>] [--json]\n\
+               Lower .nssa kernel(s) into NFD1 FlatDagArena subgraphs, memoize them in the sharded CAS Merkle-HAMT,\n\
+               and commit a monotonic MVCC WorldRootSnapshot to <DIR>/world_root.hex (execution_admitted=false).\n\
+           store world-status --store-dir <DIR> [--json]\n\
+               Load and BLAKE3-verify the current MVCC WorldRootSnapshot and count Merkle-reachable CAS blobs.\n\
            store promote --original <ORIG.nssa> --promoted <PROMOTED.nssa> --callee <CALLEE.nssa> --store-dir <DIR> [--json]\n\
                Verify a subtractive call_sw store-node promotion (exact callee ssa_blake3 binding, positive\n\
                non-ws byte reduction, and 100% differential parity) and persist receipt + `$ why` provenance.\n\
@@ -674,6 +679,14 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
             }
             Some("optimize-loop") => {
                 cmd_store_optimize_loop(&rest[1..])?;
+                Ok(0)
+            }
+            Some("index-nfd1") => {
+                cmd_store_index_nfd1(&rest[1..])?;
+                Ok(0)
+            }
+            Some("world-status") => {
+                cmd_store_world_status(&rest[1..])?;
                 Ok(0)
             }
             _ => cmd_dispatch(
@@ -10821,6 +10834,7 @@ fn cmd_store_reflect(args: &[String]) -> Result<(), CliError> {
     let mut kernels_dir: Option<PathBuf> = None;
     let mut store_dir: Option<PathBuf> = None;
     let mut max_candidates: usize = 32;
+    let mut commit_world_root_flag = false;
 
     let flags = vec![
         (
@@ -10846,12 +10860,17 @@ fn cmd_store_reflect(args: &[String]) -> Result<(), CliError> {
                 Ok(())
             }),
         ),
+        (
+            "--commit-world-root",
+            CliFlagTarget::Bool(&mut commit_world_root_flag),
+        ),
     ];
     let CliParseOutcome::Parsed(format) =
         parse_cli_flags(args, "noble store reflect", flags, CliPositionalPath::None)?
     else {
         println!(
-            "usage: noble store reflect --kernels-dir <DIR> --store-dir <DIR> [--max-candidates <N>] [--json]"
+            "usage: noble store reflect --kernels-dir <DIR> --store-dir <DIR> \
+             [--max-candidates <N>] [--commit-world-root] [--json]"
         );
         return Ok(());
     };
@@ -11098,6 +11117,15 @@ fn cmd_store_reflect(args: &[String]) -> Result<(), CliError> {
     };
     report.report_blake3 = compute_reflection_report_blake3(&report);
 
+    let committed_world_snap = if commit_world_root_flag {
+        match vein_ca_store_blob_blake3.as_deref() {
+            Some(blob_hex) => Some(commit_vein_promotions_world_root(&store_dir, blob_hex)?),
+            None => None,
+        }
+    } else {
+        None
+    };
+
     match format {
         OutputFormat::Json => emit_json_value(&report)?,
         OutputFormat::Text => {
@@ -11121,6 +11149,13 @@ fn cmd_store_reflect(args: &[String]) -> Result<(), CliError> {
             }
             if let Some(blob_hex) = vein_ca_store_blob_blake3.as_deref() {
                 println!("  vein_ca_blob  : {blob_hex}");
+            }
+            if let Some(snap) = committed_world_snap.as_ref() {
+                println!(
+                    "  world_root    : {} (gen={})",
+                    snap.world_root_blake3().to_hex(),
+                    snap.generation()
+                );
             }
             println!("  report_blake3 : {}", report.report_blake3);
         }
@@ -15673,6 +15708,387 @@ fn cmd_store_optimize_loop(args: &[String]) -> Result<(), CliError> {
                 receipt.gen2_live_vectors_verified
             );
             println!("  receipt_blake3      : {}", receipt.receipt_blake3);
+        }
+    }
+    Ok(())
+}
+
+const SCHEMA_STORE_INDEX_NFD1_V1: &str = "noble-store-index-nfd1/v1";
+const SCHEMA_STORE_WORLD_STATUS_V1: &str = "noble-store-world-status/v1";
+
+fn map_world_core_err(err: noble_store_core::core::CoreError) -> CliError {
+    use noble_store_core::core::CoreError;
+    match err {
+        CoreError::BundleHashMismatch { expected, actual } => CliError::fail(
+            "E_STORE_WORLD_BLOB_TAMPERED",
+            format!("CAS blob BLAKE3 digest mismatch (expected {expected}, actual {actual})"),
+        ),
+        other => CliError::fail("E_STORE_WORLD_IO", other.to_string()),
+    }
+}
+
+fn map_world_store_err(err: noble_store_core::storage_port::StoreError) -> CliError {
+    use noble_store_core::storage_port::StoreError;
+    match err {
+        StoreError::BlobDigestMismatch { expected, actual } => CliError::fail(
+            "E_STORE_WORLD_BLOB_TAMPERED",
+            format!(
+                "CAS blob BLAKE3 digest mismatch (expected {}, actual {})",
+                expected.to_hex(),
+                actual.to_hex()
+            ),
+        ),
+        StoreError::Storage(msg) => CliError::fail("E_STORE_WORLD_STORAGE", msg),
+        other => CliError::fail("E_STORE_WORLD", other.to_string()),
+    }
+}
+
+fn load_optional_world_root_snapshot(
+    store: &noble_store_core::local_disk::ShardedDiskBlobStore,
+    world_ref: &noble_store_core::local_disk::AtomicWorldRootRef,
+) -> Result<Option<noble_store_core::merkle_world::WorldRootSnapshot>, CliError> {
+    let Some(root_digest) = world_ref.read_current().map_err(map_world_core_err)? else {
+        return Ok(None);
+    };
+    let snap = noble_store_core::merkle_world::load_world_root(store, &root_digest)
+        .map_err(map_world_store_err)?;
+    Ok(Some(snap))
+}
+
+fn commit_vein_promotions_world_root(
+    store_dir: &Path,
+    vein_blob_hex: &str,
+) -> Result<noble_store_core::merkle_world::WorldRootSnapshot, CliError> {
+    use noble_store_core::core::Blake3Hex32;
+    use noble_store_core::local_disk::{AtomicWorldRootRef, ShardedDiskBlobStore};
+    use noble_store_core::merkle_world::{commit_world_root, WorldRootCommitInput};
+
+    let vein_blob_digest = Blake3Hex32::parse_hex(vein_blob_hex).map_err(map_world_core_err)?;
+    reject_symlink_if_exists(store_dir, "store dir")?;
+    let world_ref =
+        AtomicWorldRootRef::open(store_dir.to_path_buf()).map_err(map_world_core_err)?;
+    let mut store =
+        ShardedDiskBlobStore::open(store_dir.join("blobs")).map_err(map_world_core_err)?;
+    let existing_snap = load_optional_world_root_snapshot(&store, &world_ref)?;
+
+    let commit_input = match existing_snap.as_ref() {
+        Some(parent) => WorldRootCommitInput::next_from(
+            parent,
+            parent.spec_subgraph_root().cloned(),
+            parent.pareto_egraph_root().cloned(),
+            parent.equiv_edges_root().cloned(),
+            Some(vein_blob_digest),
+        )
+        .map_err(map_world_store_err)?,
+        None => WorldRootCommitInput::genesis(None, None, None, Some(vein_blob_digest)),
+    };
+
+    let committed = commit_world_root(&mut store, commit_input).map_err(map_world_store_err)?;
+    world_ref
+        .swap_atomic(committed.world_root_blake3())
+        .map_err(map_world_core_err)?;
+    Ok(committed)
+}
+
+fn cmd_store_index_nfd1(args: &[String]) -> Result<(), CliError> {
+    use noble_ssa_ast::builtins::BuiltinCalleeResolver;
+    use noble_ssa_ast::parser::parse_store_world_ssa_with_resolver;
+    use noble_store_core::core::Blake3Hex32;
+    use noble_store_core::local_disk::{AtomicWorldRootRef, ShardedDiskBlobStore};
+    use noble_store_core::merkle_world::{
+        commit_world_root, index_flat_dag_subgraphs, WorldRootCommitInput,
+    };
+    use noble_verify_ext::flat_ssa_dag::FlatDagArena;
+
+    let mut nssa_paths: Vec<PathBuf> = Vec::new();
+    let mut store_dir: Option<PathBuf> = None;
+    let mut proof_blake3_raw: Option<String> = None;
+
+    let format = {
+        let flags = vec![
+            (
+                "--nssa",
+                CliFlagTarget::custom("a .nssa file path", |val, _| {
+                    ensure_cli_usage(!val.is_empty(), || {
+                        "`--nssa` requires a non-empty .nssa file path".to_string()
+                    })?;
+                    nssa_paths.push(PathBuf::from(val));
+                    Ok(())
+                }),
+            ),
+            (
+                "--store-dir",
+                CliFlagTarget::path("a directory path", &mut store_dir),
+            ),
+            (
+                "--proof-blake3",
+                CliFlagTarget::string("a 64-char hex BLAKE3 digest", &mut proof_blake3_raw),
+            ),
+        ];
+        let CliParseOutcome::Parsed(f) = parse_cli_flags(
+            args,
+            "noble store index-nfd1",
+            flags,
+            CliPositionalPath::None,
+        )?
+        else {
+            println!(
+                "usage: noble store index-nfd1 --nssa <FILE> [--nssa <FILE>...] \
+                 --store-dir <DIR> [--proof-blake3 <64-HEX>] [--json]"
+            );
+            return Ok(());
+        };
+        f
+    };
+
+    ensure_cli_usage(!nssa_paths.is_empty(), || {
+        "`noble store index-nfd1` requires at least one `--nssa <FILE>`".to_string()
+    })?;
+    let store_dir = store_dir
+        .ok_or_else(|| CliError::usage("`noble store index-nfd1` requires `--store-dir <DIR>`"))?;
+    let explicit_proof_digest =
+        match proof_blake3_raw.as_deref() {
+            Some(hex) => Some(Blake3Hex32::parse_hex(hex).map_err(|e| {
+                CliError::usage(format!("invalid `--proof-blake3` hex `{hex}`: {e}"))
+            })?),
+            None => None,
+        };
+
+    reject_symlink_if_exists(&store_dir, "store dir")?;
+    let world_ref = AtomicWorldRootRef::open(store_dir.clone()).map_err(map_world_core_err)?;
+    let mut store =
+        ShardedDiskBlobStore::open(store_dir.join("blobs")).map_err(map_world_core_err)?;
+    let existing_snap = load_optional_world_root_snapshot(&store, &world_ref)?;
+
+    let mut spec_subgraph_root = existing_snap
+        .as_ref()
+        .and_then(|s| s.spec_subgraph_root().cloned());
+    let pareto_egraph_root = existing_snap
+        .as_ref()
+        .and_then(|s| s.pareto_egraph_root().cloned());
+    let equiv_edges_root = existing_snap
+        .as_ref()
+        .and_then(|s| s.equiv_edges_root().cloned());
+    let vein_promotions_blob = existing_snap
+        .as_ref()
+        .and_then(|s| s.vein_promotions_blob().cloned());
+
+    let resolver = BuiltinCalleeResolver::with_builtin_proved_kernels();
+    let mut total_nodes: usize = 0;
+    let mut newly_indexed_subgraphs: usize = 0;
+    let mut reused_subgraphs: usize = 0;
+
+    for nssa_path in &nssa_paths {
+        let raw = read_regular_file_bounded(nssa_path, MAX_GUARD_NSSA_BYTES, ".nssa input")?;
+        let source = String::from_utf8(raw).map_err(|e| {
+            CliError::fail(
+                "E_STORE_INDEX_INVALID_NSSA",
+                format!("`{}` is not valid UTF-8: {e}", nssa_path.display()),
+            )
+        })?;
+        let prog = parse_store_world_ssa_with_resolver(&source, &resolver).map_err(|e| {
+            CliError::fail(
+                "E_STORE_INDEX_INVALID_NSSA",
+                format!(
+                    "failed to parse `{}` as StoreWorld .nssa: {e}",
+                    nssa_path.display()
+                ),
+            )
+        })?;
+        let arena = FlatDagArena::from_store_world_prog(&prog)
+            .map_err(|e| CliError::fail(e.code, e.message))?;
+        let proof_digest = match &explicit_proof_digest {
+            Some(d) => d.clone(),
+            None => {
+                let wire = arena
+                    .encode_nfd1()
+                    .map_err(|e| CliError::fail(e.code, e.message))?;
+                Blake3Hex32::of_bytes(&wire)
+            }
+        };
+        let receipt = index_flat_dag_subgraphs(
+            &mut store,
+            spec_subgraph_root.as_ref(),
+            &arena,
+            &proof_digest,
+        )
+        .map_err(map_world_store_err)?;
+        spec_subgraph_root = Some(receipt.new_hamt_root().clone());
+        total_nodes = total_nodes.saturating_add(receipt.total_subgraphs());
+        newly_indexed_subgraphs =
+            newly_indexed_subgraphs.saturating_add(receipt.newly_indexed_subgraphs());
+        reused_subgraphs = reused_subgraphs.saturating_add(receipt.reused_subgraphs());
+    }
+
+    let commit_input = match existing_snap.as_ref() {
+        Some(parent) => WorldRootCommitInput::next_from(
+            parent,
+            spec_subgraph_root,
+            pareto_egraph_root,
+            equiv_edges_root,
+            vein_promotions_blob,
+        )
+        .map_err(map_world_store_err)?,
+        None => WorldRootCommitInput::genesis(
+            spec_subgraph_root,
+            pareto_egraph_root,
+            equiv_edges_root,
+            vein_promotions_blob,
+        ),
+    };
+    let committed = commit_world_root(&mut store, commit_input).map_err(map_world_store_err)?;
+    world_ref
+        .swap_atomic(committed.world_root_blake3())
+        .map_err(map_world_core_err)?;
+
+    let world_root_hex = committed.world_root_blake3().to_hex();
+    let spec_root_hex = committed.spec_subgraph_root().map(Blake3Hex32::to_hex);
+    let payload = json!({
+        "schema": SCHEMA_STORE_INDEX_NFD1_V1,
+        "world_root": world_root_hex,
+        "generation": committed.generation(),
+        "files_indexed": nssa_paths.len(),
+        "total_nodes": total_nodes,
+        "newly_indexed_subgraphs": newly_indexed_subgraphs,
+        "reused_subgraphs": reused_subgraphs,
+        "spec_subgraph_root": spec_root_hex,
+        "execution_admitted": false,
+    });
+
+    match format {
+        OutputFormat::Json => emit_json_value(&payload)?,
+        OutputFormat::Text => {
+            println!(
+                "NOBLE STORE INDEX-NFD1: gen={} files={} total_nodes={} new={} reused={}",
+                committed.generation(),
+                nssa_paths.len(),
+                total_nodes,
+                newly_indexed_subgraphs,
+                reused_subgraphs
+            );
+            println!(
+                "  world_root         : {}",
+                committed.world_root_blake3().to_hex()
+            );
+            if let Some(ref root) = spec_root_hex {
+                println!("  spec_subgraph_root : {root}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_store_world_status(args: &[String]) -> Result<(), CliError> {
+    use noble_store_core::core::Blake3Hex32;
+    use noble_store_core::local_disk::{AtomicWorldRootRef, ShardedDiskBlobStore};
+    use noble_store_core::merkle_world::{load_world_root, world_collect_reachable};
+    use noble_store_core::storage_port::SlotStoragePort;
+
+    let mut store_dir: Option<PathBuf> = None;
+
+    let format = {
+        let flags = vec![(
+            "--store-dir",
+            CliFlagTarget::path("a directory path", &mut store_dir),
+        )];
+        let CliParseOutcome::Parsed(f) = parse_cli_flags(
+            args,
+            "noble store world-status",
+            flags,
+            CliPositionalPath::None,
+        )?
+        else {
+            println!("usage: noble store world-status --store-dir <DIR> [--json]");
+            return Ok(());
+        };
+        f
+    };
+
+    let store_dir = store_dir.ok_or_else(|| {
+        CliError::usage("`noble store world-status` requires `--store-dir <DIR>`")
+    })?;
+    reject_symlink_if_exists(&store_dir, "store dir")?;
+
+    let world_ref =
+        AtomicWorldRootRef::open_existing(store_dir.clone()).map_err(map_world_core_err)?;
+    let store =
+        ShardedDiskBlobStore::open_existing(store_dir.join("blobs")).map_err(map_world_core_err)?;
+    let root_digest = world_ref
+        .read_current()
+        .map_err(map_world_core_err)?
+        .ok_or_else(|| {
+            CliError::fail(
+                "E_STORE_WORLD_ROOT_MISSING",
+                format!(
+                    "no committed world root pointer found at `{}`",
+                    world_ref.path().display()
+                ),
+            )
+        })?;
+    let snap = load_world_root(&store, &root_digest).map_err(map_world_store_err)?;
+
+    let mut reachable: BTreeSet<Blake3Hex32> = BTreeSet::new();
+    world_collect_reachable(&store, snap.world_root_blake3(), &mut reachable)
+        .map_err(map_world_store_err)?;
+    if let Some(vein_blob) = snap.vein_promotions_blob() {
+        let present = store.get_blob(vein_blob).map_err(map_world_store_err)?;
+        ensure_cli_ok(present.is_some(), "E_STORE_WORLD_BLOB_MISSING", || {
+            format!(
+                "vein_promotions_blob `{}` missing from CAS store",
+                vein_blob.to_hex()
+            )
+        })?;
+    }
+
+    let world_root_hex = snap.world_root_blake3().to_hex();
+    let parent_hex = snap.parent_world_root().map(Blake3Hex32::to_hex);
+    let spec_root_hex = snap.spec_subgraph_root().map(Blake3Hex32::to_hex);
+    let pareto_root_hex = snap.pareto_egraph_root().map(Blake3Hex32::to_hex);
+    let equiv_root_hex = snap.equiv_edges_root().map(Blake3Hex32::to_hex);
+    let vein_blob_hex = snap.vein_promotions_blob().map(Blake3Hex32::to_hex);
+
+    let payload = json!({
+        "schema": SCHEMA_STORE_WORLD_STATUS_V1,
+        "world_root": world_root_hex,
+        "generation": snap.generation(),
+        "parent_world_root": parent_hex,
+        "spec_subgraph_root": spec_root_hex,
+        "pareto_egraph_root": pareto_root_hex,
+        "equiv_edges_root": equiv_root_hex,
+        "vein_promotions_blob": vein_blob_hex,
+        "reachable_blobs": reachable.len(),
+        "execution_admitted": false,
+    });
+
+    match format {
+        OutputFormat::Json => emit_json_value(&payload)?,
+        OutputFormat::Text => {
+            println!(
+                "NOBLE STORE WORLD-STATUS: gen={} reachable_blobs={}",
+                snap.generation(),
+                reachable.len()
+            );
+            println!("  world_root           : {world_root_hex}");
+            println!(
+                "  parent_world_root    : {}",
+                parent_hex.as_deref().unwrap_or("<none>")
+            );
+            println!(
+                "  spec_subgraph_root   : {}",
+                spec_root_hex.as_deref().unwrap_or("<none>")
+            );
+            println!(
+                "  pareto_egraph_root   : {}",
+                pareto_root_hex.as_deref().unwrap_or("<none>")
+            );
+            println!(
+                "  equiv_edges_root     : {}",
+                equiv_root_hex.as_deref().unwrap_or("<none>")
+            );
+            println!(
+                "  vein_promotions_blob : {}",
+                vein_blob_hex.as_deref().unwrap_or("<none>")
+            );
         }
     }
     Ok(())
