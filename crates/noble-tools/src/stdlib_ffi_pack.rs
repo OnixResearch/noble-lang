@@ -43,6 +43,8 @@ use noble_verify_core::pqc_lms::encode_hex;
 use noble_verify_ext::recipe::compute_alpha_canonical_ssa_blake3;
 use serde::{Deserialize, Serialize};
 
+use crate::valence_bridge::hash_length_prefixed;
+
 /// Frozen manifest schema identifier for the drop-in stdlib FFI pack.
 pub const FFI_PACK_SCHEMA_V1: &str = "noble-stdlib-ffi-pack/v1";
 
@@ -986,20 +988,15 @@ fn write_binding_record(
     })
 }
 
-fn update_hasher_str(h: &mut blake3::Hasher, s: &str) {
-    h.update(&(s.len() as u64).to_le_bytes());
-    h.update(s.as_bytes());
-}
-
 fn update_hasher_binding(h: &mut blake3::Hasher, rec: &FfiPackBindingRecord) {
     let FfiPackBindingRecord {
         filename,
         byte_len,
         blake3,
     } = rec;
-    update_hasher_str(h, filename);
+    hash_length_prefixed(h, filename.as_bytes());
     h.update(&byte_len.to_le_bytes());
-    update_hasher_str(h, blake3);
+    hash_length_prefixed(h, blake3.as_bytes());
 }
 
 fn update_hasher_kernel(h: &mut blake3::Hasher, rec: &FfiPackKernelRecord) {
@@ -1019,22 +1016,22 @@ fn update_hasher_kernel(h: &mut blake3::Hasher, rec: &FfiPackKernelRecord) {
         proof_module,
         residual_assumptions,
     } = rec;
-    update_hasher_str(h, name);
-    update_hasher_str(h, symbol);
-    update_hasher_str(h, bin_rel_path);
-    update_hasher_str(h, source_rel_path);
-    update_hasher_str(h, spec_id);
-    update_hasher_str(h, contract_id);
-    update_hasher_str(h, abi_id);
-    update_hasher_str(h, artifact_blake3);
+    hash_length_prefixed(h, name.as_bytes());
+    hash_length_prefixed(h, symbol.as_bytes());
+    hash_length_prefixed(h, bin_rel_path.as_bytes());
+    hash_length_prefixed(h, source_rel_path.as_bytes());
+    hash_length_prefixed(h, spec_id.as_bytes());
+    hash_length_prefixed(h, contract_id.as_bytes());
+    hash_length_prefixed(h, abi_id.as_bytes());
+    hash_length_prefixed(h, artifact_blake3.as_bytes());
     h.update(&byte_len.to_le_bytes());
     h.update(&stack_bound_bytes.to_le_bytes());
-    update_hasher_str(h, isa_required);
-    update_hasher_str(h, verification_tier);
+    hash_length_prefixed(h, isa_required.as_bytes());
+    hash_length_prefixed(h, verification_tier.as_bytes());
     match proof_module {
         Some(m) => {
             h.update(&[1u8]);
-            update_hasher_str(h, m);
+            hash_length_prefixed(h, m.as_bytes());
         }
         None => {
             h.update(&[0u8]);
@@ -1042,7 +1039,7 @@ fn update_hasher_kernel(h: &mut blake3::Hasher, rec: &FfiPackKernelRecord) {
     }
     h.update(&(residual_assumptions.len() as u64).to_le_bytes());
     for item in residual_assumptions {
-        update_hasher_str(h, item);
+        hash_length_prefixed(h, item.as_bytes());
     }
 }
 
@@ -1073,14 +1070,14 @@ pub fn compute_manifest_content_blake3(manifest: &FfiPackManifest) -> String {
 
     let mut h = blake3::Hasher::new();
     h.update(MANIFEST_DIGEST_DOMAIN);
-    update_hasher_str(&mut h, schema);
-    update_hasher_str(&mut h, producer_trust_role);
+    hash_length_prefixed(&mut h, schema.as_bytes());
+    hash_length_prefixed(&mut h, producer_trust_role.as_bytes());
     h.update(&[u8::from(*independent_kernel_verified)]);
     h.update(&[u8::from(*admitted)]);
-    update_hasher_str(&mut h, notice);
-    update_hasher_str(&mut h, so_filename);
+    hash_length_prefixed(&mut h, notice.as_bytes());
+    hash_length_prefixed(&mut h, so_filename.as_bytes());
     h.update(&so_byte_len.to_le_bytes());
-    update_hasher_str(&mut h, so_blake3);
+    hash_length_prefixed(&mut h, so_blake3.as_bytes());
     update_hasher_binding(&mut h, header);
     update_hasher_binding(&mut h, rust);
     update_hasher_binding(&mut h, python);

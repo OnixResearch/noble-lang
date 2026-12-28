@@ -39,6 +39,7 @@ use noble_verify_ext::vcgen_refine_pipeline::AnnotatedNssaSpec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::view::strip_line_comment;
 use crate::workflow_cli::{is_unpkg_magic, verify_unpkg_structural_bytes};
 
 /// Schema identifier for `<5ms` `.nssa` shift-left guard reports.
@@ -771,7 +772,7 @@ fn require_field_eq(
     Ok(())
 }
 
-fn hash_length_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+pub(crate) fn hash_length_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     hasher.update(&len.to_le_bytes());
     hasher.update(bytes);
@@ -819,13 +820,6 @@ pub fn compute_distilled_hint_id(
         kind.as_str().as_bytes(),
         hint_text.as_bytes(),
     ])
-}
-
-fn strip_line_comment(raw: &str) -> &str {
-    match raw.find("//") {
-        Some(idx) => &raw[..idx],
-        None => raw,
-    }
 }
 
 fn scan_store_world_fn_header(source: &str) -> (usize, bool, bool) {
@@ -1578,18 +1572,15 @@ pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> F
         if let Some(rest) = text.strip_prefix("@pre ") {
             let toks: Vec<&str> = rest.split_whitespace().collect();
             match toks.first().copied() {
-                Some("readable_const") if toks.len() == 3 => {
+                Some(kind @ ("readable_const" | "writable_const")) if toks.len() == 3 => {
                     if let (Ok(arg), Some(bytes)) =
                         (toks[1].parse::<usize>(), parse_nssa_u64_imm(toks[2]))
                     {
-                        readable_const_by_arg.insert(arg, bytes);
-                    }
-                }
-                Some("writable_const") if toks.len() == 3 => {
-                    if let (Ok(arg), Some(bytes)) =
-                        (toks[1].parse::<usize>(), parse_nssa_u64_imm(toks[2]))
-                    {
-                        writable_const_by_arg.insert(arg, bytes);
+                        if kind == "readable_const" {
+                            readable_const_by_arg.insert(arg, bytes);
+                        } else {
+                            writable_const_by_arg.insert(arg, bytes);
+                        }
                     }
                 }
                 Some("readable_slice") if toks.len() == 4 => {

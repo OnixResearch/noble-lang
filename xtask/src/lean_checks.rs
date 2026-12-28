@@ -50,7 +50,7 @@ fn parse_positive_u64(raw: &str) -> Option<u64> {
 }
 
 fn is_hex_64(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -306,10 +306,9 @@ fn verify_mean_bean_checked(
                 "--expected-sha256 must be exactly 64 hex characters",
             ));
         }
-        let expected_lower = expected_sha256.to_ascii_lowercase();
-        if ctx.sha256 != expected_lower {
+        if ctx.sha256 != expected_sha256 {
             let msg = format!(
-                "binary SHA-256 mismatch (actual={}, expected={expected_lower})",
+                "binary SHA-256 mismatch (actual={}, expected={expected_sha256})",
                 ctx.sha256
             );
             return Err(ctx.fail("sha256_mismatch", &msg));

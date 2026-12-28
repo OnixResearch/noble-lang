@@ -428,6 +428,23 @@ pub fn find_in_path(bin: &str) -> Option<PathBuf> {
     None
 }
 
+fn build_command(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    extra_env: &BTreeMap<String, String>,
+) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
 /// Run a subprocess inheriting stdio and failing closed on non-zero exit.
 pub fn run_status(
     program: &str,
@@ -435,17 +452,10 @@ pub fn run_status(
     cwd: Option<&Path>,
     extra_env: &BTreeMap<String, String>,
 ) -> Result<(), String> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::inherit())
+    let mut cmd = build_command(program, args, cwd, extra_env);
+    cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
     let status = cmd
         .status()
         .map_err(|e| format!("failed to spawn `{program}`: {e}"))?;
@@ -468,15 +478,8 @@ pub fn run_capture(
     cwd: Option<&Path>,
     extra_env: &BTreeMap<String, String>,
 ) -> Result<Output, String> {
-    let mut cmd = Command::new(program);
-    cmd.args(args);
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-    cmd.output()
+    build_command(program, args, cwd, extra_env)
+        .output()
         .map_err(|e| format!("failed to spawn `{program}`: {e}"))
 }
 

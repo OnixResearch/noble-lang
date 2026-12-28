@@ -21,6 +21,8 @@ use noble_verify_core::pqc_lms::encode_hex;
 use noble_verify_ext::recipe::{compute_alpha_canonical_ssa_blake3, validate_blake3_hex64};
 use serde_json::{json, Value};
 
+use crate::crypto_so::is_ascii_ident;
+
 /// Hard file size ceiling for `.nssa` viewer input (2 MiB).
 pub const MAX_VIEW_NSSA_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum structured block nesting depth accepted by the read-only viewer.
@@ -477,15 +479,6 @@ fn strip_percent(raw: &str) -> &str {
     raw.strip_prefix('%').unwrap_or(raw)
 }
 
-fn is_valid_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
 fn validate_nssa_var(raw: &str, line_no: usize) -> Result<String, ViewError> {
     let trimmed = raw.trim();
     let Some(ident) = trimmed.strip_prefix('%') else {
@@ -494,7 +487,7 @@ fn validate_nssa_var(raw: &str, line_no: usize) -> Result<String, ViewError> {
             format!("expected `%`-prefixed canonical .nssa variable, got `{trimmed}`"),
         ));
     };
-    if !is_valid_ident(ident) {
+    if !is_ascii_ident(ident) {
         return Err(nssa_err(
             line_no,
             format!("invalid .nssa variable identifier `{trimmed}`"),
@@ -531,7 +524,7 @@ fn parse_operand(raw: &str, line_no: usize) -> Result<ViewOperand, ViewError> {
     }
 }
 
-fn strip_line_comment(raw: &str) -> &str {
+pub(crate) fn strip_line_comment(raw: &str) -> &str {
     match raw.find("//") {
         Some(idx) => &raw[..idx],
         None => raw,
@@ -742,24 +735,24 @@ impl NssaViewParser {
             self.pos += 1;
 
             if line == "}" {
-                if !pending_invariants.is_empty() || !pending_decreases.is_empty() {
-                    return Err(nssa_err(
-                        line_no,
-                        "dangling `@inv`/`@decreases` annotation without following `for` loop",
-                    ));
-                }
+                reject_pending_loop_annots(
+                    &pending_invariants,
+                    &pending_decreases,
+                    line_no,
+                    "dangling `@inv`/`@decreases` annotation without following `for` loop",
+                )?;
                 if !is_top_level {
                     self.nesting = self.nesting.saturating_sub(1);
                 }
                 return Ok((stmts, saw_ret, BlockClose::Brace));
             }
             if let Some(after) = line.strip_prefix('}') {
-                if !pending_invariants.is_empty() || !pending_decreases.is_empty() {
-                    return Err(nssa_err(
-                        line_no,
-                        "dangling `@inv`/`@decreases` annotation before block close",
-                    ));
-                }
+                reject_pending_loop_annots(
+                    &pending_invariants,
+                    &pending_decreases,
+                    line_no,
+                    "dangling `@inv`/`@decreases` annotation before block close",
+                )?;
                 let close = parse_close_brace(mode, &line, after.trim(), line_no)?;
                 if !is_top_level {
                     self.nesting = self.nesting.saturating_sub(1);
@@ -790,12 +783,12 @@ impl NssaViewParser {
                 let for_stmt = self.parse_for_stmt(rest, invariants, decreases, line_no)?;
                 stmts.push(for_stmt);
             } else {
-                if !pending_invariants.is_empty() || !pending_decreases.is_empty() {
-                    return Err(nssa_err(
-                        line_no,
-                        "`@inv`/`@decreases` inside a block must immediately precede a `for` loop",
-                    ));
-                }
+                reject_pending_loop_annots(
+                    &pending_invariants,
+                    &pending_decreases,
+                    line_no,
+                    "`@inv`/`@decreases` inside a block must immediately precede a `for` loop",
+                )?;
                 if let Some(rest) = line.strip_prefix("if ") {
                     let if_stmt = self.parse_if_stmt(rest, line_no)?;
                     stmts.push(if_stmt);
@@ -914,14 +907,7 @@ impl NssaViewParser {
         rest: &str,
         line_no: usize,
     ) -> Result<ViewStmt, ViewError> {
-        let (vol, after_vol) = match rest.strip_prefix("volatile.") {
-            Some(tail) => (ViewVolatility::Volatile, tail),
-            None => (ViewVolatility::Normal, rest),
-        };
-        let (width_tok, ops) = after_vol
-            .split_once(char::is_whitespace)
-            .ok_or_else(|| nssa_err(line_no, format!("invalid buf.store syntax `{rest}`")))?;
-        let width = ViewMemWidth::parse(width_tok.trim(), line_no)?;
+        let (vol, width, ops) = parse_mem_access_prefix(rest, "buf.store", line_no)?;
         let parts: Vec<&str> = ops.split(',').collect();
         if parts.len() != 3 {
             return Err(nssa_err(
@@ -1045,7 +1031,7 @@ impl NssaViewParser {
         let target_clean = target.strip_prefix('@').unwrap_or(target);
         let (callee_name, callee_hash) = match target_clean.split_once('#') {
             Some((name, hash)) => {
-                if !is_valid_ident(name) || hash.is_empty() {
+                if !is_ascii_ident(name) || hash.is_empty() {
                     return Err(nssa_err(
                         line_no,
                         format!("invalid hashed call target `{target}`"),
@@ -1054,7 +1040,7 @@ impl NssaViewParser {
                 (name.to_string(), Some(hash.to_string()))
             }
             None => {
-                if !is_valid_ident(target_clean) {
+                if !is_ascii_ident(target_clean) {
                     return Err(nssa_err(
                         line_no,
                         format!("invalid call target identifier `{target}`"),
@@ -1085,15 +1071,36 @@ impl NssaViewParser {
     }
 }
 
-fn parse_load_rhs(order: ViewByteOrder, rest: &str, line_no: usize) -> Result<ViewRhs, ViewError> {
+fn reject_pending_loop_annots(
+    pending_invariants: &[String],
+    pending_decreases: &[String],
+    line_no: usize,
+    msg: &str,
+) -> Result<(), ViewError> {
+    if !pending_invariants.is_empty() || !pending_decreases.is_empty() {
+        return Err(nssa_err(line_no, msg));
+    }
+    Ok(())
+}
+
+fn parse_mem_access_prefix<'a>(
+    rest: &'a str,
+    op_label: &str,
+    line_no: usize,
+) -> Result<(ViewVolatility, ViewMemWidth, &'a str), ViewError> {
     let (vol, after_vol) = match rest.strip_prefix("volatile.") {
         Some(tail) => (ViewVolatility::Volatile, tail),
         None => (ViewVolatility::Normal, rest),
     };
     let (width_tok, ops) = after_vol
         .split_once(char::is_whitespace)
-        .ok_or_else(|| nssa_err(line_no, format!("invalid buf.load syntax `{rest}`")))?;
+        .ok_or_else(|| nssa_err(line_no, format!("invalid {op_label} syntax `{rest}`")))?;
     let width = ViewMemWidth::parse(width_tok.trim(), line_no)?;
+    Ok((vol, width, ops))
+}
+
+fn parse_load_rhs(order: ViewByteOrder, rest: &str, line_no: usize) -> Result<ViewRhs, ViewError> {
+    let (vol, width, ops) = parse_mem_access_prefix(rest, "buf.load", line_no)?;
     let parts: Vec<&str> = ops.split(',').collect();
     if parts.len() != 2 {
         return Err(nssa_err(
@@ -1113,21 +1120,7 @@ fn parse_load_rhs(order: ViewByteOrder, rest: &str, line_no: usize) -> Result<Vi
 }
 
 fn parse_type_annotation(rest: &str, line_no: usize) -> Result<TypeAnnotation, ViewError> {
-    if let Some((lhs, rhs)) = rest.split_once('=') {
-        let name = lhs.trim();
-        let def = rhs.trim();
-        if name.is_empty() || def.is_empty() {
-            return Err(nssa_err(
-                line_no,
-                format!("malformed `@type` annotation `{rest}`"),
-            ));
-        }
-        return Ok(TypeAnnotation {
-            name: name.to_string(),
-            definition: def.to_string(),
-        });
-    }
-    if let Some((lhs, rhs)) = rest.split_once(':') {
+    if let Some((lhs, rhs)) = rest.split_once('=').or_else(|| rest.split_once(':')) {
         let name = lhs.trim();
         let def = rhs.trim();
         if name.is_empty() || def.is_empty() {
@@ -1176,7 +1169,7 @@ fn parse_fn_header(
         ));
     }
     let fn_name = header_no_brace[..open_paren].trim();
-    if !is_valid_ident(fn_name) {
+    if !is_ascii_ident(fn_name) {
         return Err(nssa_err(
             line_no,
             format!("invalid canonical .nssa function name `{fn_name}`"),
@@ -1534,53 +1527,91 @@ fn push_indent(out: &mut String, depth: usize) {
     }
 }
 
-fn render_rust_binop(op: ViewBinOp, lhs: &ViewOperand, rhs: &ViewOperand) -> String {
+fn render_binop(
+    syntax: BlockSyntax,
+    op: ViewBinOp,
+    lhs: &ViewOperand,
+    rhs: &ViewOperand,
+) -> String {
     let l = lhs.render_clean();
     let r = rhs.render_clean();
-    match op {
-        ViewBinOp::Add => format!("{l}.wrapping_add({r})"),
-        ViewBinOp::Sub => format!("{l}.wrapping_sub({r})"),
-        ViewBinOp::Mul => format!("{l}.wrapping_mul({r})"),
-        ViewBinOp::And => format!("({l} & {r})"),
-        ViewBinOp::Or => format!("({l} | {r})"),
-        ViewBinOp::Xor => format!("({l} ^ {r})"),
-        ViewBinOp::Shl => format!("{l}.wrapping_shl(({r}) as u32)"),
-        ViewBinOp::Shr => format!("(({l} as u64).wrapping_shr(({r}) as u32)) as i64"),
-        ViewBinOp::Eq => format!("({l} == {r}) as i64"),
-        ViewBinOp::Ne => format!("({l} != {r}) as i64"),
-        ViewBinOp::Ult => format!("(({l} as u64) < ({r} as u64)) as i64"),
-        ViewBinOp::Ule => format!("(({l} as u64) <= ({r} as u64)) as i64"),
-        ViewBinOp::Ugt => format!("(({l} as u64) > ({r} as u64)) as i64"),
-        ViewBinOp::Uge => format!("(({l} as u64) >= ({r} as u64)) as i64"),
-        ViewBinOp::Slt => format!("({l} < {r}) as i64"),
-        ViewBinOp::Sle => format!("({l} <= {r}) as i64"),
-        ViewBinOp::Sgt => format!("({l} > {r}) as i64"),
-        ViewBinOp::Sge => format!("({l} >= {r}) as i64"),
+    let cmp_sym = match op {
+        ViewBinOp::Eq => Some(("==", false)),
+        ViewBinOp::Ne => Some(("!=", false)),
+        ViewBinOp::Slt => Some(("<", false)),
+        ViewBinOp::Sle => Some(("<=", false)),
+        ViewBinOp::Sgt => Some((">", false)),
+        ViewBinOp::Sge => Some((">=", false)),
+        ViewBinOp::Ult => Some(("<", true)),
+        ViewBinOp::Ule => Some(("<=", true)),
+        ViewBinOp::Ugt => Some((">", true)),
+        ViewBinOp::Uge => Some((">=", true)),
+        ViewBinOp::Add
+        | ViewBinOp::Sub
+        | ViewBinOp::Mul
+        | ViewBinOp::And
+        | ViewBinOp::Or
+        | ViewBinOp::Xor
+        | ViewBinOp::Shl
+        | ViewBinOp::Shr => None,
+    };
+    if let Some((sym, unsigned)) = cmp_sym {
+        return match (syntax, unsigned) {
+            (BlockSyntax::Rust, false) => format!("({l} {sym} {r}) as i64"),
+            (BlockSyntax::Rust, true) => format!("(({l} as u64) {sym} ({r} as u64)) as i64"),
+            (BlockSyntax::C, false) => format!("(int64_t)({l} {sym} {r})"),
+            (BlockSyntax::C, true) => format!("(int64_t)((uint64_t){l} {sym} (uint64_t){r})"),
+        };
+    }
+    match (syntax, op) {
+        (_, ViewBinOp::And) => format!("({l} & {r})"),
+        (_, ViewBinOp::Or) => format!("({l} | {r})"),
+        (_, ViewBinOp::Xor) => format!("({l} ^ {r})"),
+        (BlockSyntax::Rust, ViewBinOp::Add) => format!("{l}.wrapping_add({r})"),
+        (BlockSyntax::Rust, ViewBinOp::Sub) => format!("{l}.wrapping_sub({r})"),
+        (BlockSyntax::Rust, ViewBinOp::Mul) => format!("{l}.wrapping_mul({r})"),
+        (BlockSyntax::Rust, ViewBinOp::Shl) => format!("{l}.wrapping_shl(({r}) as u32)"),
+        (BlockSyntax::Rust, ViewBinOp::Shr) => {
+            format!("(({l} as u64).wrapping_shr(({r}) as u32)) as i64")
+        }
+        (BlockSyntax::C, ViewBinOp::Add) => format!("(int64_t)((uint64_t){l} + (uint64_t){r})"),
+        (BlockSyntax::C, ViewBinOp::Sub) => format!("(int64_t)((uint64_t){l} - (uint64_t){r})"),
+        (BlockSyntax::C, ViewBinOp::Mul) => format!("(int64_t)((uint64_t){l} * (uint64_t){r})"),
+        (BlockSyntax::C, ViewBinOp::Shl) => {
+            format!("(int64_t)((uint64_t){l} << ((uint64_t){r} & 63U))")
+        }
+        (BlockSyntax::C, ViewBinOp::Shr) => {
+            format!("(int64_t)((uint64_t){l} >> ((uint64_t){r} & 63U))")
+        }
+        (
+            _,
+            ViewBinOp::Eq
+            | ViewBinOp::Ne
+            | ViewBinOp::Ult
+            | ViewBinOp::Ule
+            | ViewBinOp::Ugt
+            | ViewBinOp::Uge
+            | ViewBinOp::Slt
+            | ViewBinOp::Sle
+            | ViewBinOp::Sgt
+            | ViewBinOp::Sge,
+        ) => unreachable!(),
     }
 }
 
-fn render_c_binop(op: ViewBinOp, lhs: &ViewOperand, rhs: &ViewOperand) -> String {
-    let l = lhs.render_clean();
-    let r = rhs.render_clean();
-    match op {
-        ViewBinOp::Add => format!("(int64_t)((uint64_t){l} + (uint64_t){r})"),
-        ViewBinOp::Sub => format!("(int64_t)((uint64_t){l} - (uint64_t){r})"),
-        ViewBinOp::Mul => format!("(int64_t)((uint64_t){l} * (uint64_t){r})"),
-        ViewBinOp::And => format!("({l} & {r})"),
-        ViewBinOp::Or => format!("({l} | {r})"),
-        ViewBinOp::Xor => format!("({l} ^ {r})"),
-        ViewBinOp::Shl => format!("(int64_t)((uint64_t){l} << ((uint64_t){r} & 63U))"),
-        ViewBinOp::Shr => format!("(int64_t)((uint64_t){l} >> ((uint64_t){r} & 63U))"),
-        ViewBinOp::Eq => format!("(int64_t)({l} == {r})"),
-        ViewBinOp::Ne => format!("(int64_t)({l} != {r})"),
-        ViewBinOp::Ult => format!("(int64_t)((uint64_t){l} < (uint64_t){r})"),
-        ViewBinOp::Ule => format!("(int64_t)((uint64_t){l} <= (uint64_t){r})"),
-        ViewBinOp::Ugt => format!("(int64_t)((uint64_t){l} > (uint64_t){r})"),
-        ViewBinOp::Uge => format!("(int64_t)((uint64_t){l} >= (uint64_t){r})"),
-        ViewBinOp::Slt => format!("(int64_t)({l} < {r})"),
-        ViewBinOp::Sle => format!("(int64_t)({l} <= {r})"),
-        ViewBinOp::Sgt => format!("(int64_t)({l} > {r})"),
-        ViewBinOp::Sge => format!("(int64_t)({l} >= {r})"),
+fn push_loop_annots(
+    syntax: BlockSyntax,
+    out: &mut String,
+    depth: usize,
+    tag: &str,
+    items: &[String],
+) {
+    for item in items {
+        push_indent(out, depth);
+        match syntax {
+            BlockSyntax::Rust => out.push_str(&format!("// {tag} {item}\n")),
+            BlockSyntax::C => out.push_str(&format!("/* {tag} {item} */\n")),
+        }
     }
 }
 
@@ -1588,10 +1619,7 @@ fn render_rhs(syntax: BlockSyntax, rhs: &ViewRhs) -> String {
     match rhs {
         ViewRhs::Const(lit) => lit.clone(),
         ViewRhs::Copy(op) => op.render_clean(),
-        ViewRhs::BinOp { op, lhs, rhs } => match syntax {
-            BlockSyntax::Rust => render_rust_binop(*op, lhs, rhs),
-            BlockSyntax::C => render_c_binop(*op, lhs, rhs),
-        },
+        ViewRhs::BinOp { op, lhs, rhs } => render_binop(syntax, *op, lhs, rhs),
         ViewRhs::Load {
             order,
             vol,
@@ -1762,20 +1790,8 @@ fn render_block(
                 decreases,
                 body,
             } => {
-                for inv in invariants {
-                    push_indent(out, depth);
-                    match syntax {
-                        BlockSyntax::Rust => out.push_str(&format!("// @inv {inv}\n")),
-                        BlockSyntax::C => out.push_str(&format!("/* @inv {inv} */\n")),
-                    }
-                }
-                for dec in decreases {
-                    push_indent(out, depth);
-                    match syntax {
-                        BlockSyntax::Rust => out.push_str(&format!("// @decreases {dec}\n")),
-                        BlockSyntax::C => out.push_str(&format!("/* @decreases {dec} */\n")),
-                    }
-                }
+                push_loop_annots(syntax, out, depth, "@inv", invariants);
+                push_loop_annots(syntax, out, depth, "@decreases", decreases);
                 let iter = strip_percent(iter_var);
                 push_indent(out, depth);
                 match syntax {

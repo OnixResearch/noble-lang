@@ -321,7 +321,7 @@ pub fn strip_lean_comments(src: &str) -> Result<String, String> {
     Ok(out)
 }
 
-fn is_lean_ident(s: &str) -> bool {
+pub(crate) fn is_ascii_ident(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -366,7 +366,7 @@ fn extract_lean_chunks_clean(
             }
             let mut combined = Vec::new();
             for part in parts {
-                if !is_lean_ident(part) {
+                if !is_ascii_ident(part) {
                     return Err(format!(
                         "Unexpected chunk reference '{part}' in '{def_name}' ({source_label})"
                     ));
@@ -1592,6 +1592,16 @@ pub struct PackedNpkg {
     pub pack_info: Value,
 }
 
+fn require_nld1_dir(dir: PathBuf, label: &str) -> Result<Option<PathBuf>, String> {
+    if !dir.is_dir() {
+        return Err(format!(
+            "E_NPKG_PROOF_REQUIRED: {label} `{}` does not exist or is not a directory",
+            dir.display()
+        ));
+    }
+    Ok(Some(dir))
+}
+
 /// Resolve a real per-symbol NLD1 proof directory for `noble-pack pack --nld1-dir`.
 ///
 /// Precedence: explicit `--nld1-dir` -> `<evidence-dir>/{nld1,proofs}` -> `NOBLE_NLD1_DIR`.
@@ -1601,13 +1611,7 @@ pub fn resolve_nld1_proof_dir(
     evidence_dir: Option<&Path>,
 ) -> Result<Option<PathBuf>, String> {
     if let Some(dir) = explicit {
-        if !dir.is_dir() {
-            return Err(format!(
-                "E_NPKG_PROOF_REQUIRED: --nld1-dir `{}` does not exist or is not a directory",
-                dir.display()
-            ));
-        }
-        return Ok(Some(dir.to_path_buf()));
+        return require_nld1_dir(dir.to_path_buf(), "--nld1-dir");
     }
     if let Some(ed) = evidence_dir {
         for sub in ["nld1", "proofs"] {
@@ -1620,14 +1624,7 @@ pub fn resolve_nld1_proof_dir(
     if let Ok(raw) = env::var("NOBLE_NLD1_DIR") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            let dir = PathBuf::from(trimmed);
-            if !dir.is_dir() {
-                return Err(format!(
-                    "E_NPKG_PROOF_REQUIRED: NOBLE_NLD1_DIR `{}` does not exist or is not a directory",
-                    dir.display()
-                ));
-            }
-            return Ok(Some(dir));
+            return require_nld1_dir(PathBuf::from(trimmed), "NOBLE_NLD1_DIR");
         }
     }
     Ok(None)

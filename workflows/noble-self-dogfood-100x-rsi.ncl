@@ -47,102 +47,14 @@
 #
 # Zero host-local absolute paths; all inputs/outputs are repo-relative or env-configured.
 
-let Port = { id | Number, label | String, type_tag | String } in
-let Node = {
-  id | Number,
-  label | String,
-  x | Number,
-  y | Number,
-  input_ports | Array Port,
-  output_ports | Array Port,
-} in
-let Edge = { source | Number, target | Number } in
-let EnvVar = { key | String, value | String } in
-let ConditionBranch = { label | String, predicate | String } in
-let NodeConfig = {
-  node_id | Number,
-  kind | String,
-  command | String,
-  cwd | Array String,
-  env | Array EnvVar,
-  timeout_secs | Number,
-  pipe_stdin | Bool,
-  condition_branches | Array ConditionBranch | optional,
-  merge_policy | String | optional,
-  merge_required_inputs | Array String | optional,
-} in
-let Meta = { name | String, description | String, created | String, modified | String } in
-let Workflow = {
-  meta | Meta,
-  nodes | Array Node,
-  edges | Array Edge,
-  configs | Array NodeConfig,
-} in
-
-let shell_node = fun node_id node_label first_port column row =>
-  {
-    id = node_id,
-    label = node_label,
-    x = column * 28,
-    y = row * 10,
-    input_ports = [ { id = first_port, label = "stdin", type_tag = "string" } ],
-    output_ports = [
-      { id = first_port + 1, label = "stdout", type_tag = "string" },
-      { id = first_port + 2, label = "stderr", type_tag = "string" },
-      { id = first_port + 3, label = "exit", type_tag = "exitcode" },
-    ],
-  }
-in
-
-let merge_node = fun node_id node_label first_port input_labels column row =>
-  let n = std.array.length input_labels in
-  {
-    id = node_id,
-    label = node_label,
-    x = column * 28,
-    y = row * 10,
-    input_ports =
-      std.array.map_with_index
-        (fun i input => { id = first_port + i, label = input, type_tag = "any" })
-        input_labels,
-    output_ports = [ { id = first_port + n, label = "merged", type_tag = "any" } ],
-  }
-in
-
-let condition_node = fun node_id node_label first_port branch_labels column row =>
-  {
-    id = node_id,
-    label = node_label,
-    x = column * 28,
-    y = row * 10,
-    input_ports = [ { id = first_port, label = "in", type_tag = "string" } ],
-    output_ports =
-      std.array.map_with_index
-        (fun i lbl => { id = first_port + 1 + i, label = lbl, type_tag = "string" })
-        branch_labels,
-  }
-in
-
-let base_config = fun nid => {
-  node_id = nid,
-  command = "",
-  cwd = [],
-  env = [],
-  timeout_secs = 180,
-  pipe_stdin = true,
-} in
-
-let shell = fun nid timeout cmd =>
-  base_config nid & { kind = "shell", timeout_secs | force = timeout, command | force = cmd }
-in
-
-let merge = fun nid policy inputs =>
-  base_config nid & { kind = "merge", merge_policy = policy, merge_required_inputs = inputs }
-in
-
-let condition = fun nid branches =>
-  base_config nid & { kind = "condition", condition_branches = branches }
-in
+let common = import "lib/common.ncl" in
+let Workflow = common.Workflow in
+let shell_node = common.compact_shell_node in
+let merge_node = common.compact_merge_node in
+let condition_node = common.compact_condition_node in
+let shell = common.shell in
+let merge = common.merge 180 in
+let condition = common.condition 180 in
 
 let prologue =
   "set -eu; "

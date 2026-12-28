@@ -46,101 +46,24 @@
 #   - Static timing closure enforced (`fmax_mhz >= target_fmax_mhz`, zero `--timing-allow-fail`).
 #   - Zero host-local absolute user/scratch paths; zero hardcoded `/nix/store/` paths.
 
-let Port = { id | Number, label | String, type_tag | String } in
-let Node = {
-  id | Number,
-  label | String,
-  x | Number,
-  y | Number,
-  input_ports | Array Port,
-  output_ports | Array Port,
-} in
-let Edge = { source | Number, target | Number } in
-let EnvVar = { key | String, value | String } in
-let ConditionBranch = { label | String, predicate | String } in
-let NodeConfig = {
-  node_id | Number,
-  kind | String,
-  command | String,
-  cwd | Array String,
-  env | Array EnvVar,
-  timeout_secs | Number,
-  pipe_stdin | Bool,
-  condition_branches | Array ConditionBranch | optional,
-  merge_policy | String | optional,
-  merge_required_inputs | Array String | optional,
-} in
-let Meta = { name | String, description | String, created | String, modified | String } in
-let Workflow = {
-  meta | Meta,
-  nodes | Array Node,
-  edges | Array Edge,
-  configs | Array NodeConfig,
-} in
-
-let shell_node = fun node_id node_label first_port column row =>
-  {
-    id = node_id,
-    label = node_label,
-    x = column * 28,
-    y = row * 10,
-    input_ports = [ { id = first_port, label = "stdin", type_tag = "string" } ],
-    output_ports = [
-      { id = first_port + 1, label = "stdout", type_tag = "string" },
-      { id = first_port + 2, label = "stderr", type_tag = "string" },
-      { id = first_port + 3, label = "exit", type_tag = "exitcode" },
-    ],
-  }
+let common = import "lib/common.ncl" in
+let Workflow = common.Workflow in
+let shell_node = common.compact_shell_node in
+let merge_node = common.compact_merge_node in
+let condition_node = common.compact_condition_node in
+let shell = common.shell in
+let merge = common.merge 180 in
+let condition = common.condition 180 in
+let chacha_qr_wires =
+  "w:s1_valid w:s1_last w:s1_a w:s1_b w:s1_c w:s1_d "
+  ++ "w:s2_valid w:s2_last w:s2_a w:s2_b w:s2_c w:s2_d "
+  ++ "w:s3_valid w:s3_last w:s3_a w:s3_b w:s3_c w:s3_d "
+  ++ "w:out_valid w:out_last w:out_a w:out_b w:out_c w:out_d"
 in
-
-let merge_node = fun node_id node_label first_port input_labels column row =>
-  let n = std.array.length input_labels in
-  {
-    id = node_id,
-    label = node_label,
-    x = column * 28,
-    y = row * 10,
-    input_ports =
-      std.array.map_with_index
-        (fun i input => { id = first_port + i, label = input, type_tag = "any" })
-        input_labels,
-    output_ports = [ { id = first_port + n, label = "merged", type_tag = "any" } ],
-  }
-in
-
-let condition_node = fun node_id node_label first_port branch_labels column row =>
-  {
-    id = node_id,
-    label = node_label,
-    x = column * 28,
-    y = row * 10,
-    input_ports = [ { id = first_port, label = "in", type_tag = "string" } ],
-    output_ports =
-      std.array.map_with_index
-        (fun i lbl => { id = first_port + 1 + i, label = lbl, type_tag = "string" })
-        branch_labels,
-  }
-in
-
-let base_config = fun nid => {
-  node_id = nid,
-  command = "",
-  cwd = [],
-  env = [],
-  timeout_secs = 180,
-  pipe_stdin = true,
-} in
-
-let shell = fun nid timeout cmd =>
-  base_config nid & { kind = "shell", timeout_secs | force = timeout, command | force = cmd }
-in
-
-let merge = fun nid policy inputs =>
-  base_config nid & { kind = "merge", merge_policy = policy, merge_required_inputs = inputs }
-in
-
-let condition = fun nid branches =>
-  base_config nid & { kind = "condition", condition_branches = branches }
+let fpga_residual_note =
+  "Physical FPGA silicon fabrication, power/thermal/EM side-channels, "
+  ++ "SRAM SEU radiation faults, and pinned external EDA/verifier binaries "
+  ++ "remain outside the formal equivalence proof boundary."
 in
 
 let prologue =
@@ -283,7 +206,7 @@ KERNELS = [
      "w:s1_valid w:s1_match w:s1_last w:acc w:s2_valid w:s2_count w:s2_last w:out_valid w:out_data w:out_last",
      "std"),
     ("noble_chacha20_qr_rtl",
-     "w:s1_valid w:s1_last w:s1_a w:s1_b w:s1_c w:s1_d w:s2_valid w:s2_last w:s2_a w:s2_b w:s2_c w:s2_d w:s3_valid w:s3_last w:s3_a w:s3_b w:s3_c w:s3_d w:out_valid w:out_last w:out_a w:out_b w:out_c w:out_d",
+     "%{chacha_qr_wires}",
      "std"),
 ]
 
@@ -929,7 +852,7 @@ KERNELS = [
      "w:s1_valid w:s1_match w:s1_last w:acc w:s2_valid w:s2_count w:s2_last w:out_valid w:out_data w:out_last",
      "std"),
     ("noble_chacha20_qr_rtl",
-     "w:s1_valid w:s1_last w:s1_a w:s1_b w:s1_c w:s1_d w:s2_valid w:s2_last w:s2_a w:s2_b w:s2_c w:s2_d w:s3_valid w:s3_last w:s3_a w:s3_b w:s3_c w:s3_d w:out_valid w:out_last w:out_a w:out_b w:out_c w:out_d",
+     "%{chacha_qr_wires}",
      "std"),
 ]
 
@@ -1310,7 +1233,7 @@ if os.environ.get("NOBLE_RTL_EMIT_RECEIPT", "") == "1":
             "microarchitectural_side_channels",
             "pinned_external_verifier_binaries",
         ],
-        "residual_assumption_notes": "Physical FPGA silicon fabrication, power/thermal/EM side-channels, SRAM SEU radiation faults, and pinned external EDA/verifier binaries remain outside the formal equivalence proof boundary.",
+        "residual_assumption_notes": "%{fpga_residual_note}",
         "equivalence_chain": [
             "Lean 4.35 NobleRtlNetlistExtract.lean == tools/noble-rtl/golden_netlists.v",
             f"golden_netlists.v == tools/noble-rtl/noble_kernels_rtl.v ({vs['pre_synth_equiv_passed']}/4 pre-synth)",

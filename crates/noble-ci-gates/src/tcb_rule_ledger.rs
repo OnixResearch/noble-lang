@@ -65,23 +65,22 @@ fn strip_lean_attr_prefixes(mut s: &str) -> &str {
     }
 }
 
+fn strip_word_prefix<'a>(s: &'a str, target: &str) -> Option<&'a str> {
+    let rest = s.strip_prefix(target)?;
+    rest.chars()
+        .next()
+        .is_none_or(|c| !is_ident_char(c))
+        .then_some(rest)
+}
+
 fn strip_optional_qualified_prefix<'a>(s: &'a str, target: &str) -> Option<&'a str> {
-    if let Some(rest) = s.strip_prefix(target) {
-        let boundary_ok = rest.chars().next().is_none_or(|c| !is_ident_char(c));
-        if boundary_ok {
-            return Some(rest);
-        }
+    if let Some(rest) = strip_word_prefix(s, target) {
+        return Some(rest);
     }
     let dot_idx = s.find('.')?;
     let prefix = &s[..dot_idx];
     if !prefix.is_empty() && prefix.chars().all(is_ident_char) {
-        let after_dot = &s[dot_idx + 1..];
-        if let Some(rest) = after_dot.strip_prefix(target) {
-            let boundary_ok = rest.chars().next().is_none_or(|c| !is_ident_char(c));
-            if boundary_ok {
-                return Some(rest);
-            }
-        }
+        return strip_word_prefix(&s[dot_idx + 1..], target);
     }
     None
 }
@@ -386,7 +385,11 @@ fn parse_cargo_lock_packages(lock_text: &str) -> Vec<LockPkg> {
     packages
 }
 
-fn extract_rust_const_string(src: &str, const_name: &str) -> Option<String> {
+fn find_pub_const_after_colon<'a, T>(
+    src: &'a str,
+    const_name: &str,
+    parse_rhs: impl Fn(&'a str) -> Option<T>,
+) -> Option<T> {
     let mut offset = 0usize;
     while let Some(pos) = src[offset..].find("pub") {
         let abs = offset + pos;
@@ -404,90 +407,49 @@ fn extract_rust_const_string(src: &str, const_name: &str) -> Option<String> {
         if !after_const.starts_with(char::is_whitespace) {
             continue;
         }
-        let Some(after_name) = after_const.trim_start().strip_prefix(const_name) else {
+        let Some(after_name) = strip_word_prefix(after_const.trim_start(), const_name) else {
             continue;
         };
-        if after_name.chars().next().is_some_and(is_ident_char) {
-            continue;
-        }
         let Some(after_colon) = after_name.trim_start().strip_prefix(':') else {
             continue;
         };
-        let trimmed_ty = after_colon.trim_start();
-        let Some(after_type) = trimmed_ty
-            .strip_prefix("&'static str")
-            .or_else(|| trimmed_ty.strip_prefix("&str"))
-        else {
-            continue;
-        };
-        let Some(after_eq) = after_type.trim_start().strip_prefix('=') else {
-            continue;
-        };
-        let val_part = after_eq.trim_start();
-        let Some(after_open) = val_part.strip_prefix('"') else {
-            continue;
-        };
-        let Some(close_q) = after_open.find('"') else {
-            continue;
-        };
-        let trailing = after_open[close_q + 1..].trim_start();
-        if trailing.starts_with(';') {
-            return Some(after_open[..close_q].to_string());
+        if let Some(val) = parse_rhs(after_colon.trim_start()) {
+            return Some(val);
         }
     }
     None
 }
 
+fn extract_rust_const_string(src: &str, const_name: &str) -> Option<String> {
+    find_pub_const_after_colon(src, const_name, |trimmed_ty| {
+        let after_type = trimmed_ty
+            .strip_prefix("&'static str")
+            .or_else(|| trimmed_ty.strip_prefix("&str"))?;
+        let val_part = after_type.trim_start().strip_prefix('=')?.trim_start();
+        let after_open = val_part.strip_prefix('"')?;
+        let close_q = after_open.find('"')?;
+        after_open[close_q + 1..]
+            .trim_start()
+            .starts_with(';')
+            .then(|| after_open[..close_q].to_string())
+    })
+}
+
 fn extract_rust_const_int(src: &str, const_name: &str) -> Option<u64> {
-    let mut offset = 0usize;
-    while let Some(pos) = src[offset..].find("pub") {
-        let abs = offset + pos;
-        offset = abs + 3;
-        if abs > 0 && is_ident_char(char::from(src.as_bytes()[abs - 1])) {
-            continue;
-        }
-        let after_pub = &src[abs + 3..];
-        if !after_pub.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let Some(after_const) = after_pub.trim_start().strip_prefix("const") else {
-            continue;
-        };
-        if !after_const.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let Some(after_name) = after_const.trim_start().strip_prefix(const_name) else {
-            continue;
-        };
-        if after_name.chars().next().is_some_and(is_ident_char) {
-            continue;
-        }
-        let Some(after_colon) = after_name.trim_start().strip_prefix(':') else {
-            continue;
-        };
-        let ty_part = after_colon.trim_start();
-        let after_ty = if let Some(r) = ty_part.strip_prefix("u32") {
-            r
-        } else if let Some(r) = ty_part.strip_prefix("u64") {
-            r
-        } else if let Some(r) = ty_part.strip_prefix("usize") {
-            r
-        } else {
-            continue;
-        };
-        let Some(after_eq) = after_ty.trim_start().strip_prefix('=') else {
-            continue;
-        };
-        let Some(semi) = after_eq.find(';') else {
-            continue;
-        };
+    find_pub_const_after_colon(src, const_name, |ty_part| {
+        let after_ty = ty_part
+            .strip_prefix("u32")
+            .or_else(|| ty_part.strip_prefix("u64"))
+            .or_else(|| ty_part.strip_prefix("usize"))?;
+        let after_eq = after_ty.trim_start().strip_prefix('=')?;
+        let semi = after_eq.find(';')?;
         let raw = after_eq[..semi].trim().replace('_', "");
         if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-            return u64::from_str_radix(hex, 16).ok();
+            u64::from_str_radix(hex, 16).ok()
+        } else {
+            raw.parse::<u64>().ok()
         }
-        return raw.parse::<u64>().ok();
-    }
-    None
+    })
 }
 
 fn contains_axiom_pin_pair(src: &str, axiom: &str, pin: &str) -> bool {
@@ -623,6 +585,53 @@ fn verify_rule_entries(
     }
 }
 
+fn parse_json_doc(rel: &str, raw: Option<&String>, errors: &mut Vec<String>) -> Option<Value> {
+    match raw {
+        Some(text) => match serde_json::from_str(text) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                errors.push(format!("{rel}: invalid JSON: {e}"));
+                None
+            }
+        },
+        None => None,
+    }
+}
+
+fn check_expected_schema(doc: &Value, rel: &str, expected: &str, errors: &mut Vec<String>) {
+    let schema = doc.get("schema");
+    if schema.and_then(Value::as_str) != Some(expected) {
+        errors.push(format!(
+            "{rel}: expected schema \"{expected}\", got {}",
+            schema
+                .map(Value::to_string)
+                .unwrap_or_else(|| "undefined".to_string())
+        ));
+    }
+}
+
+fn collect_json_strings(arr: &[Value], out: &mut BTreeSet<String>) {
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            out.insert(s.to_string());
+        }
+    }
+}
+
+fn check_pinned_str_const(
+    tc_val: &Value,
+    const_name: &str,
+    src_text: &str,
+    src_rel: &str,
+    errors: &mut Vec<String>,
+) {
+    let actual = extract_rust_const_string(src_text, const_name);
+    let expected = tc_val.get(const_name).and_then(Value::as_str);
+    if actual.is_none() || actual.as_deref() != expected {
+        errors.push(format!("{LOCK_REL}: {const_name} drifted from {src_rel}"));
+    }
+}
+
 /// Evaluate `docs/tcb-rule-ledger.json` and `docs/tcb.lock` under `repo_root`.
 pub fn verify_tcb_rule_ledger(
     repo_root: &Path,
@@ -656,27 +665,8 @@ pub fn verify_tcb_rule_ledger(
         errors.push(format!("missing required file {LOCK_REL}"));
     }
 
-    let ledger: Option<Value> = match ledger_raw {
-        Some(ref raw) => match serde_json::from_str(raw) {
-            Ok(v) => Some(v),
-            Err(e) => {
-                errors.push(format!("{LEDGER_REL}: invalid JSON: {e}"));
-                None
-            }
-        },
-        None => None,
-    };
-
-    let tcb_lock: Option<Value> = match lock_raw {
-        Some(ref raw) => match serde_json::from_str(raw) {
-            Ok(v) => Some(v),
-            Err(e) => {
-                errors.push(format!("{LOCK_REL}: invalid JSON: {e}"));
-                None
-            }
-        },
-        None => None,
-    };
+    let ledger = parse_json_doc(LEDGER_REL, ledger_raw.as_ref(), &mut errors);
+    let tcb_lock = parse_json_doc(LOCK_REL, lock_raw.as_ref(), &mut errors);
 
     // 2. Verify docs/tcb-rule-ledger.json rules & bedrock LOC firewalls
     let mut rules_verified = 0usize;
@@ -688,15 +678,12 @@ pub fn verify_tcb_rule_ledger(
     let mut lean_minimal_defs_total_loc = 0usize;
 
     if let Some(ref ledger_val) = ledger {
-        let schema = ledger_val.get("schema");
-        if schema.and_then(Value::as_str) != Some("noble-tcb-rule-ledger/v1") {
-            errors.push(format!(
-                "{LEDGER_REL}: expected schema \"noble-tcb-rule-ledger/v1\", got {}",
-                schema
-                    .map(Value::to_string)
-                    .unwrap_or_else(|| "undefined".to_string())
-            ));
-        }
+        check_expected_schema(
+            ledger_val,
+            LEDGER_REL,
+            "noble-tcb-rule-ledger/v1",
+            &mut errors,
+        );
 
         match ledger_val.get("rules").and_then(Value::as_array) {
             Some(rules) if rules.len() == 31 => {
@@ -876,26 +863,14 @@ pub fn verify_tcb_rule_ledger(
     let tcb_lock_errors_before = errors.len();
 
     if let Some(ref lock_val) = tcb_lock {
-        let schema = lock_val.get("schema");
-        if schema.and_then(Value::as_str) != Some("noble-tcb-lock/v1") {
-            errors.push(format!(
-                "{LOCK_REL}: expected schema \"noble-tcb-lock/v1\", got {}",
-                schema
-                    .map(Value::to_string)
-                    .unwrap_or_else(|| "undefined".to_string())
-            ));
-        }
+        check_expected_schema(lock_val, LOCK_REL, "noble-tcb-lock/v1", &mut errors);
 
         let mut forbidden_deps = BTreeSet::new();
         if let Some(arr) = lock_val
             .get("forbidden_transitive_deps")
             .and_then(Value::as_array)
         {
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    forbidden_deps.insert(s.to_string());
-                }
-            }
+            collect_json_strings(arr, &mut forbidden_deps);
         }
         if forbidden_deps.is_empty() {
             errors.push(format!(
@@ -936,11 +911,7 @@ pub fn verify_tcb_rule_ledger(
                             let mut expected_deps = BTreeSet::new();
                             for field in ["direct_workspace_deps", "direct_external_deps"] {
                                 if let Some(arr) = wc.get(field).and_then(Value::as_array) {
-                                    for item in arr {
-                                        if let Some(s) = item.as_str() {
-                                            expected_deps.insert(s.to_string());
-                                        }
-                                    }
+                                    collect_json_strings(arr, &mut expected_deps);
                                 }
                             }
                             for dep in &actual_deps {
@@ -1240,25 +1211,20 @@ pub fn verify_tcb_rule_ledger(
                     ));
                 }
 
-                let actual_trust_model =
-                    extract_rust_const_string(&custody_text, "RELEASE_TRUST_MODEL");
-                let expected_trust_model =
-                    tc_val.get("RELEASE_TRUST_MODEL").and_then(Value::as_str);
-                if actual_trust_model.is_none()
-                    || actual_trust_model.as_deref() != expected_trust_model
-                {
-                    errors.push(format!(
-                        "{LOCK_REL}: RELEASE_TRUST_MODEL drifted from crates/noble-pcc/src/release/custody.rs"
-                    ));
-                }
-
-                let actual_lms_label = extract_rust_const_string(&lms_text, "LMS_ALGORITHM_LABEL");
-                let expected_lms_label = tc_val.get("LMS_ALGORITHM_LABEL").and_then(Value::as_str);
-                if actual_lms_label.is_none() || actual_lms_label.as_deref() != expected_lms_label {
-                    errors.push(format!(
-                        "{LOCK_REL}: LMS_ALGORITHM_LABEL drifted from crates/noble-verify-core/src/pqc_lms.rs"
-                    ));
-                }
+                check_pinned_str_const(
+                    tc_val,
+                    "RELEASE_TRUST_MODEL",
+                    &custody_text,
+                    "crates/noble-pcc/src/release/custody.rs",
+                    &mut errors,
+                );
+                check_pinned_str_const(
+                    tc_val,
+                    "LMS_ALGORITHM_LABEL",
+                    &lms_text,
+                    "crates/noble-verify-core/src/pqc_lms.rs",
+                    &mut errors,
+                );
 
                 for int_const in [
                     "LMS_SHAKE_M32_H5",

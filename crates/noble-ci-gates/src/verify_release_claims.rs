@@ -172,22 +172,11 @@ fn canonicalize_value(value: &Value) -> Result<Value, String> {
     }
 }
 
-fn is_hex64(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 fn hex_to_32_bytes(hex: &str) -> Result<[u8; 32], String> {
-    if !is_hex64(hex) {
-        return Err(format!(
-            "Expected 64-char lowercase hex BLAKE3 digest, got: {hex}"
-        ));
-    }
-    let mut out = [0u8; 32];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
-            .map_err(|e| format!("invalid hex in {hex}: {e}"))?;
-    }
-    Ok(out)
+    noble_pcc_elf_core::tcb_parsers::npkg_res_cli_core::decode_hex32_strict_bytes_core(
+        hex.as_bytes(),
+    )
+    .map_err(|_| format!("Expected 64-char lowercase hex BLAKE3 digest, got: {hex}"))
 }
 
 fn push_len_prefixed(hasher: &mut blake3::Hasher, s: &str) {

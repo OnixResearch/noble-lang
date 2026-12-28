@@ -8,31 +8,13 @@
 #   4. verify_reproducible_hash : two independent deterministic builds hashed via self-hosted blake3
 #   5. collect (merge) -> coverage -> gate (condition) -> success / failure
 
-let Port = { id | Number, label | String, type_tag | String } in
-let Node = {
-  id | Number, label | String, x | Number, y | Number,
-  input_ports | Array Port, output_ports | Array Port,
-} in
-let Config = {
-  node_id | Number, kind | String, command | String, cwd | Array String,
-  env | Array { key | String, value | String }, timeout_secs | Number, pipe_stdin | Bool,
-  merge_policy | String | optional, merge_required_inputs | Array String | optional,
-  condition_branches | Array { label | String, predicate | String } | optional,
-} in
-let Workflow = {
-  meta | { name | String, description | String, created | String, modified | String },
-  nodes | Array Node, edges | Array { source | Number, target | Number }, configs | Array Config,
-} in
-let port = fun n name ty => { id = n, label = name, type_tag = ty } in
-let node = fun n name col row inputs outputs => {
-  id = n, label = name, x = col * 28, y = row * 10, input_ports = inputs, output_ports = outputs,
-} in
-let shell = fun n name col row p => node n name col row [port p "stdin" "string"]
-  [port (p + 1) "stdout" "string", port (p + 2) "stderr" "string", port (p + 3) "exit" "exitcode"] in
-let config = fun n ty cmd => {
-  node_id = n, kind = ty, command = cmd, cwd = [], env = [], timeout_secs = 600, pipe_stdin = true,
-} in
-let run = fun n cmd => config n "shell" ("set -eu; cd \"${NOBLE_REPO_ROOT:-$PWD}\"; " ++ cmd) in
+let common = import "lib/common.ncl" in
+let Workflow = common.Workflow in
+let port = common.port in
+let node = common.compact_node in
+let shell = fun n name col row p => common.compact_shell_node n name p col row in
+let config = fun n ty cmd => common.compact_config n ty cmd 600 in
+let run = fun n cmd => common.run_repo_shell n 600 cmd in
 ({
   meta = {
     name = "noble-stage0-verify",

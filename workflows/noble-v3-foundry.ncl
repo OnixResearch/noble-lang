@@ -32,6 +32,10 @@ let foundry_env = [
 let run_stage = fun node_id timeout pipe_stdin script =>
   shared.shell_config node_id foundry_env timeout pipe_stdin script
 in
+let iroh_cli =
+  "cargo --offline run --release --quiet "
+  ++ "--manifest-path tools/noble-iroh-store/Cargo.toml --bin noble-iroh-store --"
+in
 
 (
   {
@@ -78,19 +82,20 @@ in
         printf 'dossier-foundry-bridge-11-of-11-ok\n'
       "%,
 
-      # Stage 1: Verify live autonomous foundry closed loop across ALL 11/11 canonical standards (77/77 attacks rejected), W^X hot-swap & fail-closed CLI refusal.
+      # Stage 1: Verify live autonomous foundry closed loop across ALL 11/11 canonical standards
+      # (77/77 attacks rejected), W^X hot-swap & fail-closed CLI refusal.
       run_stage 1 1200 false m%"
         set -eu
         cd "${NOBLE_REPO_ROOT:-.}"
         export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/noble-v3-foundry}"
         cargo --offline test --manifest-path tools/noble-iroh-store/Cargo.toml -- foundry_daemon >&2
         # Real code-bound x86-64 ISA-refinement Foundry cycle across ALL 11/11 canonical standards (77 fail-closed attacks).
-        CLI_OUT="$(cargo --offline run --release --quiet --manifest-path tools/noble-iroh-store/Cargo.toml --bin noble-iroh-store -- foundry-run --standard all --repo-root .)"
+        CLI_OUT="$(%{iroh_cli} foundry-run --standard all --repo-root .)"
         printf '%s\n' "$CLI_OUT" | grep -Fq '"standards_verified": 11'
         printf '%s\n' "$CLI_OUT" | grep -Fq '"total_attacks_rejected": 77'
         printf '%s\n' "$CLI_OUT" | grep -Fq '"all_isa_refinement_replayed": true'
         # Unknown/unproved standards must still refuse fail-closed.
-        if CLI_ERR="$(cargo --offline run --release --quiet --manifest-path tools/noble-iroh-store/Cargo.toml --bin noble-iroh-store -- foundry-run --standard unknown_unproved_std --repo-root . 2>&1)"; then
+        if CLI_ERR="$(%{iroh_cli} foundry-run --standard unknown_unproved_std --repo-root . 2>&1)"; then
           printf 'foundry-run unexpectedly succeeded for unknown_unproved_std without code-bound proofs\n' >&2
           exit 1
         fi
@@ -98,7 +103,7 @@ in
         # Compositional .nsto DAG linking + zero-reproof BLAKE3 leaf hot-swap (473 B AVX2 -> 427 B AVX-512 EVEX).
         DAG_TMP="$(mktemp -d "${TMPDIR:-/tmp}/noble-v3-dag-XXXXXX")"
         trap 'rm -rf "$DAG_TMP"' EXIT
-        DAG_OUT="$(cargo --offline run --release --quiet --manifest-path tools/noble-iroh-store/Cargo.toml --bin noble-iroh-store -- hotswap-leaf --store-dir "$DAG_TMP" --repo-root . --standard blake3 --json)"
+        DAG_OUT="$(%{iroh_cli} hotswap-leaf --store-dir "$DAG_TMP" --repo-root . --standard blake3 --json)"
         printf '%s\n' "$DAG_OUT" | grep -Fq '"parent_reproved": false'
         printf '%s\n' "$DAG_OUT" | grep -Fq '"early_cutoff": "caller_admitted_under_tighter_callee"'
         printf '%s\n' "$DAG_OUT" | grep -Fq '"verus_zero_reproof_hotswap_verified": true'

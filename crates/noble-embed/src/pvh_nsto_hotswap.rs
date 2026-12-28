@@ -315,14 +315,17 @@ struct PvhActiveModuleMeta {
 }
 
 fn node_local_max_stack(node: &StoreCasNode) -> u64 {
-    let mut max_stack = 0u64;
-    for e in node.entries() {
-        let s = u64::from(e.stack_bound_bytes());
-        if s > max_stack {
-            max_stack = s;
-        }
-    }
-    max_stack
+    node.entries()
+        .iter()
+        .map(|e| u64::from(e.stack_bound_bytes()))
+        .max()
+        .unwrap_or(0)
+}
+
+fn node_exports_contract(node: &StoreCasNode, contract_id: &[u8; 32]) -> bool {
+    node.entries()
+        .iter()
+        .any(|e| ct_root_eq(&e.contract_id(), contract_id))
 }
 
 fn validate_callee_contract_binding(
@@ -336,11 +339,7 @@ fn validate_callee_contract_binding(
             format!("compute RefinementCalleeContract canonical_contract_id: {e}"),
         )
     })?;
-    let exported = node
-        .entries()
-        .iter()
-        .any(|e| ct_root_eq(&e.contract_id(), &cid));
-    if !exported {
+    if !node_exports_contract(node, &cid) {
         return Err(PvhNstoHotswapError::new(
             PvhNstoHotswapErrorKind::ContractIdMismatch,
             "RefinementCalleeContract canonical_contract_id does not match any exported .npkg v3 CAS entry",
@@ -1279,11 +1278,7 @@ impl BareMetalNstoDagDispatcher {
         }
 
         // P0-4: Verify `old_slot` actually exports `cert.old_contract_id()`!
-        let old_cid_present = old_node
-            .entries()
-            .iter()
-            .any(|e| ct_root_eq(&e.contract_id(), &cert.old_contract_id()));
-        if !old_cid_present {
+        if !node_exports_contract(old_node, &cert.old_contract_id()) {
             return Err(PvhNstoHotswapError::new(
                 PvhNstoHotswapErrorKind::ContractIdMismatch,
                 "active PVH slot does not export RefinementUpgradeCertificate.old_contract_id",
@@ -1315,23 +1310,17 @@ impl BareMetalNstoDagDispatcher {
                 "subtype hot-swap candidate ISA disagrees with active slot ISA",
             ));
         }
-        let new_cid_present = new_artifact
-            .entries()
-            .iter()
-            .any(|e| ct_root_eq(&e.contract_id(), &cert.new_contract_id()));
-        if !new_cid_present {
+        if !node_exports_contract(&new_artifact, &cert.new_contract_id()) {
             return Err(PvhNstoHotswapError::new(
                 PvhNstoHotswapErrorKind::ContractIdMismatch,
                 "candidate CAS entries do not export RefinementUpgradeCertificate.new_contract_id",
             ));
         }
-        for new_e in new_artifact.entries() {
-            if u64::from(new_e.stack_bound_bytes()) > req.new_callee_contract.max_stack_bytes {
-                return Err(PvhNstoHotswapError::new(
-                    PvhNstoHotswapErrorKind::SubtypeVarianceViolation,
-                    "subtype hot-swap entry stack_bound_bytes exceeds new_callee_contract.max_stack_bytes",
-                ));
-            }
+        if node_local_max_stack(&new_artifact) > req.new_callee_contract.max_stack_bytes {
+            return Err(PvhNstoHotswapError::new(
+                PvhNstoHotswapErrorKind::SubtypeVarianceViolation,
+                "subtype hot-swap entry stack_bound_bytes exceeds new_callee_contract.max_stack_bytes",
+            ));
         }
 
         let new_key = new_artifact.artifact_blake3();
