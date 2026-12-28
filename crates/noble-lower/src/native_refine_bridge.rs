@@ -152,39 +152,37 @@ pub fn compute_locations_v2_blake3(locations: &LocationReport) -> String {
 
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"noble-locations-v2-bridge/v1\0");
-    hash_str(&mut hasher, schema);
-    hash_str(&mut hasher, trust_role);
-    hash_str(&mut hasher, lowering);
-    hash_str(&mut hasher, fn_name);
-    hash_str(&mut hasher, ssa_blake3);
-    hash_str(&mut hasher, raw_text_blake3);
-    hasher.update(&(*text_bytes as u64).to_le_bytes());
-    hasher.update(&(saved_callee_regs.len() as u64).to_le_bytes());
+    hash_lp_str(&mut hasher, schema);
+    hash_lp_str(&mut hasher, trust_role);
+    hash_lp_str(&mut hasher, lowering);
+    hash_lp_str(&mut hasher, fn_name);
+    hash_lp_str(&mut hasher, ssa_blake3);
+    hash_lp_str(&mut hasher, raw_text_blake3);
+    hash_u64(&mut hasher, *text_bytes as u64);
+    hash_u64(&mut hasher, saved_callee_regs.len() as u64);
     for reg in saved_callee_regs {
-        hash_str(&mut hasher, reg);
+        hash_lp_str(&mut hasher, reg);
     }
     hasher.update(&[u8::from(*frame_pointer)]);
-    hasher.update(&(*frame_bytes as u64).to_le_bytes());
-    hasher.update(&(*arity as u64).to_le_bytes());
-    hasher.update(&(*num_slots as u64).to_le_bytes());
-    hasher.update(&(*ret_slot as u64).to_le_bytes());
-    hasher.update(&(*epilogue_offset as u64).to_le_bytes());
-    hasher.update(&(slots.len() as u64).to_le_bytes());
+    hash_u64(&mut hasher, *frame_bytes as u64);
+    hash_u64(&mut hasher, *arity as u64);
+    hash_u64(&mut hasher, *num_slots as u64);
+    hash_u64(&mut hasher, *ret_slot as u64);
+    hash_u64(&mut hasher, *epilogue_offset as u64);
+    hash_u64(&mut hasher, slots.len() as u64);
     for entry in slots {
         let SlotLocationEntry { slot, location } = entry;
-        hasher.update(&(*slot as u64).to_le_bytes());
+        hash_u64(&mut hasher, *slot as u64);
         match location {
             SlotLocation::Reg { reg } => {
                 hasher.update(&[1]);
-                hash_str(&mut hasher, reg);
+                hash_lp_str(&mut hasher, reg);
             }
             SlotLocation::Stack { rbp_offset } => {
-                hasher.update(&[2]);
-                hasher.update(&rbp_offset.to_le_bytes());
+                hash_tag_bytes(&mut hasher, 2, &rbp_offset.to_le_bytes());
             }
             SlotLocation::Const { value } => {
-                hasher.update(&[3]);
-                hasher.update(&value.to_le_bytes());
+                hash_tag_bytes(&mut hasher, 3, &value.to_le_bytes());
             }
             SlotLocation::Folded => {
                 hasher.update(&[4]);
@@ -194,7 +192,7 @@ pub fn compute_locations_v2_blake3(locations: &LocationReport) -> String {
             }
         }
     }
-    hasher.update(&(loops.len() as u64).to_le_bytes());
+    hash_u64(&mut hasher, loops.len() as u64);
     for lp in loops {
         let LoopHeadReport {
             ordinal,
@@ -206,30 +204,61 @@ pub fn compute_locations_v2_blake3(locations: &LocationReport) -> String {
             exit_live_slots,
             written_slots,
         } = lp;
-        hasher.update(&(*ordinal as u64).to_le_bytes());
-        hasher.update(&(*head_offset as u64).to_le_bytes());
-        hasher.update(&(*exit_offset as u64).to_le_bytes());
-        hasher.update(&(*iter_slot as u64).to_le_bytes());
-        hasher.update(&(*count_slot as u64).to_le_bytes());
+        hash_u64(&mut hasher, *ordinal as u64);
+        hash_u64(&mut hasher, *head_offset as u64);
+        hash_u64(&mut hasher, *exit_offset as u64);
+        hash_u64(&mut hasher, *iter_slot as u64);
+        hash_u64(&mut hasher, *count_slot as u64);
         hash_usize_slice(&mut hasher, live_slots);
         hash_usize_slice(&mut hasher, exit_live_slots);
         hash_usize_slice(&mut hasher, written_slots);
     }
     let body_json = serde_json::to_vec(body).unwrap_or_default();
-    hasher.update(&(body_json.len() as u64).to_le_bytes());
-    hasher.update(&body_json);
+    hash_lp_bytes(&mut hasher, &body_json);
     hasher.finalize().to_hex().to_string()
 }
 
-fn hash_str(hasher: &mut blake3::Hasher, s: &str) {
-    hasher.update(&(s.len() as u64).to_le_bytes());
-    hasher.update(s.as_bytes());
+pub(crate) fn hash_lp_bytes(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    hasher.update(&(bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+pub(crate) fn hash_lp_str(hasher: &mut blake3::Hasher, s: &str) {
+    hash_lp_bytes(hasher, s.as_bytes());
+}
+
+pub(crate) fn hash_u64(hasher: &mut blake3::Hasher, v: u64) {
+    hasher.update(&v.to_le_bytes());
+}
+
+pub(crate) fn hash_tag_bytes(hasher: &mut blake3::Hasher, tag: u8, bytes: &[u8]) {
+    hasher.update(&[tag]);
+    hasher.update(bytes);
+}
+
+pub(crate) fn hash_tags_bytes(hasher: &mut blake3::Hasher, tags: &[u8], bytes: &[u8]) {
+    hasher.update(tags);
+    hasher.update(bytes);
+}
+
+pub(crate) fn hash_tags_u32s(hasher: &mut blake3::Hasher, tags: &[u8], vals: &[u32]) {
+    hasher.update(tags);
+    for &v in vals {
+        hasher.update(&v.to_le_bytes());
+    }
+}
+
+pub(crate) fn hash_tag_u16s(hasher: &mut blake3::Hasher, tag: u8, vals: &[u16]) {
+    hasher.update(&[tag]);
+    for &v in vals {
+        hasher.update(&v.to_le_bytes());
+    }
 }
 
 fn hash_usize_slice(hasher: &mut blake3::Hasher, items: &[usize]) {
-    hasher.update(&(items.len() as u64).to_le_bytes());
+    hash_u64(hasher, items.len() as u64);
     for item in items {
-        hasher.update(&(*item as u64).to_le_bytes());
+        hash_u64(hasher, *item as u64);
     }
 }
 
@@ -354,7 +383,14 @@ fn parse_gpr_name(name: &str) -> Option<Gpr> {
 fn decode_lap_and_offsets(
     lowering: &str,
     text_bytes: &[u8],
-) -> Result<(Vec<(usize, usize, SuperoptTypedInst)>, Option<Vec<RegAllocInst>>, bool), String> {
+) -> Result<
+    (
+        Vec<(usize, usize, SuperoptTypedInst)>,
+        Option<Vec<RegAllocInst>>,
+        bool,
+    ),
+    String,
+> {
     if lowering != "superopt" {
         if let Ok(reg_insts) = decode_stream_regalloc(text_bytes) {
             let mut reencoded = Vec::with_capacity(text_bytes.len());
@@ -398,7 +434,11 @@ fn decode_lap_and_offsets(
     Ok((items, reg_opt, roundtrip_ok))
 }
 
-fn check_rsp_imm_delta(inst: &SuperoptTypedInst, expected_op: AluOp, expected_bytes: usize) -> bool {
+fn check_rsp_imm_delta(
+    inst: &SuperoptTypedInst,
+    expected_op: AluOp,
+    expected_bytes: usize,
+) -> bool {
     let Ok(expected_i32) = i32::try_from(expected_bytes) else {
         return false;
     };
@@ -489,7 +529,10 @@ fn audit_locations_v2(
     for (idx, entry) in locations.slots.iter().enumerate() {
         if entry.slot != idx {
             slot_table_complete = false;
-            issues.push(format!("slot entry[{idx}] has out-of-order slot {}", entry.slot));
+            issues.push(format!(
+                "slot entry[{idx}] has out-of-order slot {}",
+                entry.slot
+            ));
         }
         slot_map.insert(entry.slot, &entry.location);
         match &entry.location {
@@ -619,7 +662,11 @@ fn audit_locations_v2(
         if pro_ok && locations.frame_bytes > 0 {
             let push_rbp_ok = matches!(
                 items.get(cursor),
-                Some((_, _, SuperoptTypedInst::Base(RegAllocInst::PushReg(Gpr::Rbp))))
+                Some((
+                    _,
+                    _,
+                    SuperoptTypedInst::Base(RegAllocInst::PushReg(Gpr::Rbp))
+                ))
             );
             let mov_rbp_rsp_ok = matches!(
                 items.get(cursor + 1),
@@ -632,9 +679,9 @@ fn audit_locations_v2(
                     })
                 ))
             );
-            let sub_rsp_ok = items
-                .get(cursor + 2)
-                .is_some_and(|(_, _, inst)| check_rsp_imm_delta(inst, AluOp::Sub, locations.frame_bytes));
+            let sub_rsp_ok = items.get(cursor + 2).is_some_and(|(_, _, inst)| {
+                check_rsp_imm_delta(inst, AluOp::Sub, locations.frame_bytes)
+            });
             if !(push_rbp_ok && mov_rbp_rsp_ok && sub_rsp_ok) {
                 pro_ok = false;
                 issues.push(format!(
@@ -771,6 +818,26 @@ fn check_const_extent_oob(prog: &StoreWorldSsaProgram) -> Option<String> {
     walk_const_bounds(prog.body(), &mut consts, &read_ext, &write_ext).err()
 }
 
+fn check_const_access_extent(
+    extents: &BTreeMap<usize, u64>,
+    consts: &[Option<u64>],
+    base: usize,
+    idx: usize,
+    width_bytes: u64,
+    op_kind: &str,
+    extent_kind: &str,
+) -> Result<(), String> {
+    if let (Some(&extent), Some(off)) = (extents.get(&base), consts.get(idx).copied().flatten()) {
+        if off.checked_add(width_bytes).is_none_or(|end| end > extent) {
+            return Err(format!(
+                "E_PCC_PROG_SAFETY_FAILED: constant {op_kind} at offset {off}..{} exceeds {extent_kind} extent {extent} on slot {base}",
+                off.saturating_add(width_bytes)
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn walk_const_bounds(
     stmt: &StoreWorldStmt,
     consts: &mut [Option<u64>],
@@ -829,17 +896,15 @@ fn walk_const_bounds(
             base,
             idx,
         } => {
-            if let (Some(&extent), Some(off)) =
-                (read_ext.get(base), consts.get(*idx).copied().flatten())
-            {
-                let w = width.byte_len() as u64;
-                if off.checked_add(w).is_none_or(|end| end > extent) {
-                    return Err(format!(
-                        "E_PCC_PROG_SAFETY_FAILED: constant load at offset {off}..{} exceeds readable_const extent {extent} on slot {base}",
-                        off.saturating_add(w)
-                    ));
-                }
-            }
+            check_const_access_extent(
+                read_ext,
+                consts,
+                *base,
+                *idx,
+                width.byte_len() as u64,
+                "load",
+                "readable_const",
+            )?;
             if let Some(slot) = consts.get_mut(*dst) {
                 *slot = None;
             }
@@ -858,20 +923,15 @@ fn walk_const_bounds(
             base,
             idx,
             val: _,
-        } => {
-            if let (Some(&extent), Some(off)) =
-                (write_ext.get(base), consts.get(*idx).copied().flatten())
-            {
-                let w = width.byte_len() as u64;
-                if off.checked_add(w).is_none_or(|end| end > extent) {
-                    return Err(format!(
-                        "E_PCC_PROG_SAFETY_FAILED: constant store at offset {off}..{} exceeds writable_const extent {extent} on slot {base}",
-                        off.saturating_add(w)
-                    ));
-                }
-            }
-            Ok(())
-        }
+        } => check_const_access_extent(
+            write_ext,
+            consts,
+            *base,
+            *idx,
+            width.byte_len() as u64,
+            "store",
+            "writable_const",
+        ),
         StoreWorldStmt::IfNz {
             cond: _,
             then_body,
@@ -1027,8 +1087,7 @@ pub fn analyze_locations_v2_for_native_refine_ext(
             }
         }
         Err(err) => {
-            let locations_v2_check =
-                audit_locations_v2(locations, text_bytes, &text_blake3, None);
+            let locations_v2_check = audit_locations_v2(locations, text_bytes, &text_blake3, None);
             NativeRefineBridgeReport {
                 schema: NATIVE_REFINE_BRIDGE_SCHEMA,
                 compiler_trust_role: COMPILER_TRUST_ROLE_UNTRUSTED,
@@ -1270,7 +1329,7 @@ pub fn compute_rewrite_trace_blake3(trace: &RewriteTraceLog) -> String {
 
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"noble-rewrite-trace-log/v1\0");
-    hash_str(&mut hasher, isa.as_str());
+    hash_lp_str(&mut hasher, isa.as_str());
     hasher.update(&(*rounds_executed as u64).to_le_bytes());
     hasher.update(&(*step_budget as u64).to_le_bytes());
     hasher.update(&(*inst_count_before as u64).to_le_bytes());
@@ -1300,7 +1359,7 @@ pub fn compute_rewrite_trace_blake3(trace: &RewriteTraceLog) -> String {
             bytes_after_window,
         } = entry;
         hasher.update(&(*step_index as u64).to_le_bytes());
-        hash_str(&mut hasher, rule.as_str());
+        hash_lp_str(&mut hasher, rule.as_str());
         hasher.update(&lean_rule_id.to_le_bytes());
         hasher.update(&(*site_inst_offset as u64).to_le_bytes());
         hasher.update(&(*pat_insts as u64).to_le_bytes());
@@ -1326,7 +1385,9 @@ pub fn emit_proof_carrying_rewrite_opt_bytes(
     let opt = optimize_x86_stream(&reg_insts, DEFAULT_REWRITE_STEP_BUDGET, secret_regs_for_ct)
         .map_err(|e| format!("E_REWRITE_OPT_FAILED: {e}"))?;
     if !opt.trace.lap_roundtrip_verified {
-        return Err("E_REWRITE_OPT_LAP_ROUNDTRIP: optimized stream failed LAP roundtrip".to_string());
+        return Err(
+            "E_REWRITE_OPT_LAP_ROUNDTRIP: optimized stream failed LAP roundtrip".to_string(),
+        );
     }
     if !opt.trace.step_bound_non_increasing || !opt.trace.byte_len_non_increasing {
         return Err(
@@ -1337,7 +1398,8 @@ pub fn emit_proof_carrying_rewrite_opt_bytes(
     let optimized_text_blake3 = blake3::hash(&opt.bytes).to_hex().to_string();
     let rewrite_trace_blake3 = compute_rewrite_trace_blake3(&opt.trace);
     let locations_blake3 = compute_locations_v2_blake3(locations);
-    let applied_lean_rule_ids: Vec<u16> = opt.trace.entries.iter().map(|e| e.lean_rule_id).collect();
+    let applied_lean_rule_ids: Vec<u16> =
+        opt.trace.entries.iter().map(|e| e.lean_rule_id).collect();
 
     Ok(ProofCarryingRewriteOptEmission {
         schema: REWRITE_OPT_EMISSION_SCHEMA,
@@ -1397,8 +1459,7 @@ pub enum CfgWitnessPhysReg {
 }
 
 impl CfgWitnessPhysReg {
-    pub const ALL_CALLEE_SAVED: [Self; 5] =
-        [Self::Rbx, Self::R12, Self::R13, Self::R14, Self::R15];
+    pub const ALL_CALLEE_SAVED: [Self; 5] = [Self::Rbx, Self::R12, Self::R13, Self::R14, Self::R15];
 
     pub const ABI_ARG_REGS: [Self; 6] = [
         Self::Rdi,
@@ -1675,6 +1736,22 @@ pub struct CfgRegAllocWitnessData {
     pub witness_blake3: String,
 }
 
+fn hash_cfg_block_origin(
+    hasher: &mut blake3::Hasher,
+    origin: &CfgBlockOrigin,
+    from_tag: u8,
+    inserted_tag: u8,
+) {
+    match origin {
+        CfgBlockOrigin::From { src_block } => {
+            hash_tags_u32s(hasher, &[from_tag], &[*src_block]);
+        }
+        CfgBlockOrigin::Inserted { src_anchor, rank } => {
+            hash_tags_u32s(hasher, &[inserted_tag], &[*src_anchor, *rank]);
+        }
+    }
+}
+
 /// Compute a deterministic domain-separated BLAKE3 digest over every field of a
 /// [`CfgRegAllocWitnessData`] payload (zero `..` struct wildcards, Inv #16).
 pub fn compute_cfg_regalloc_witness_blake3(
@@ -1688,8 +1765,8 @@ pub fn compute_cfg_regalloc_witness_blake3(
 ) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"noble-cfg-regalloc-witness/v1\0");
-    hash_str(&mut hasher, fn_name);
-    hash_str(&mut hasher, ssa_blake3);
+    hash_lp_str(&mut hasher, fn_name);
+    hash_lp_str(&mut hasher, ssa_blake3);
     hasher.update(&peak_stack_bytes.to_le_bytes());
 
     let CfgWitnessSourceCfg {
@@ -1699,57 +1776,41 @@ pub fn compute_cfg_regalloc_witness_blake3(
     } = source_cfg;
     hasher.update(&arity.to_le_bytes());
     hasher.update(&src_entry.to_le_bytes());
-    hasher.update(&(src_blocks.len() as u64).to_le_bytes());
+    hash_u64(&mut hasher, src_blocks.len() as u64);
     for blk in src_blocks {
         let CfgWitnessSrcBlock { ops, term } = blk;
-        hasher.update(&(ops.len() as u64).to_le_bytes());
+        hash_u64(&mut hasher, ops.len() as u64);
         for op in ops {
             match op {
                 CfgWitnessSrcOp::Const { dst, imm } => {
-                    hasher.update(&[1]);
-                    hasher.update(&dst.to_le_bytes());
-                    hasher.update(&imm.to_le_bytes());
+                    hash_tag_bytes(&mut hasher, 1, &dst.to_le_bytes());
+                    hash_u64(&mut hasher, *imm);
                 }
                 CfgWitnessSrcOp::Copy { dst, src } => {
-                    hasher.update(&[2]);
-                    hasher.update(&dst.to_le_bytes());
-                    hasher.update(&src.to_le_bytes());
+                    hash_tags_u32s(&mut hasher, &[2], &[*dst, *src])
                 }
                 CfgWitnessSrcOp::BinOp {
                     bin_op,
                     dst,
                     lhs,
                     rhs,
-                } => {
-                    hasher.update(&[3, bin_op.tag_u8()]);
-                    hasher.update(&dst.to_le_bytes());
-                    hasher.update(&lhs.to_le_bytes());
-                    hasher.update(&rhs.to_le_bytes());
-                }
+                } => hash_tags_u32s(&mut hasher, &[3, bin_op.tag_u8()], &[*dst, *lhs, *rhs]),
             }
         }
         match term {
-            CfgWitnessSrcTerm::Jmp { target } => {
-                hasher.update(&[10]);
-                hasher.update(&target.to_le_bytes());
-            }
+            CfgWitnessSrcTerm::Jmp { target } => hash_tags_u32s(&mut hasher, &[10], &[*target]),
             CfgWitnessSrcTerm::Branch {
                 cmp,
                 lhs,
                 rhs,
                 then_blk,
                 else_blk,
-            } => {
-                hasher.update(&[11, cmp.tag_u8()]);
-                hasher.update(&lhs.to_le_bytes());
-                hasher.update(&rhs.to_le_bytes());
-                hasher.update(&then_blk.to_le_bytes());
-                hasher.update(&else_blk.to_le_bytes());
-            }
-            CfgWitnessSrcTerm::Ret { val } => {
-                hasher.update(&[12]);
-                hasher.update(&val.to_le_bytes());
-            }
+            } => hash_tags_u32s(
+                &mut hasher,
+                &[11, cmp.tag_u8()],
+                &[*lhs, *rhs, *then_blk, *else_blk],
+            ),
+            CfgWitnessSrcTerm::Ret { val } => hash_tags_u32s(&mut hasher, &[12], &[*val]),
         }
     }
 
@@ -1758,26 +1819,23 @@ pub fn compute_cfg_regalloc_witness_blake3(
         blocks: tgt_blocks,
     } = target_cfg;
     hasher.update(&tgt_entry.to_le_bytes());
-    hasher.update(&(tgt_blocks.len() as u64).to_le_bytes());
+    hash_u64(&mut hasher, tgt_blocks.len() as u64);
     for blk in tgt_blocks {
         let CfgWitnessTgtBlock { ops, term } = blk;
-        hasher.update(&(ops.len() as u64).to_le_bytes());
+        hash_u64(&mut hasher, ops.len() as u64);
         for op in ops {
             match op {
                 CfgWitnessTgtOp::MovReg { dst, src } => {
                     hasher.update(&[20, dst.tag_u8(), src.tag_u8()]);
                 }
                 CfgWitnessTgtOp::MovImm { dst, imm } => {
-                    hasher.update(&[21, dst.tag_u8()]);
-                    hasher.update(&imm.to_le_bytes());
+                    hash_tags_bytes(&mut hasher, &[21, dst.tag_u8()], &imm.to_le_bytes())
                 }
                 CfgWitnessTgtOp::Spill { slot, src } => {
-                    hasher.update(&[22, src.tag_u8()]);
-                    hasher.update(&slot.to_le_bytes());
+                    hash_tags_u32s(&mut hasher, &[22, src.tag_u8()], &[*slot])
                 }
                 CfgWitnessTgtOp::Reload { dst, slot } => {
-                    hasher.update(&[23, dst.tag_u8()]);
-                    hasher.update(&slot.to_le_bytes());
+                    hash_tags_u32s(&mut hasher, &[23, dst.tag_u8()], &[*slot])
                 }
                 CfgWitnessTgtOp::BinOp {
                     bin_op,
@@ -1785,14 +1843,19 @@ pub fn compute_cfg_regalloc_witness_blake3(
                     lhs,
                     rhs,
                 } => {
-                    hasher.update(&[24, bin_op.tag_u8(), dst.tag_u8(), lhs.tag_u8(), rhs.tag_u8()]);
+                    hasher.update(&[
+                        24,
+                        bin_op.tag_u8(),
+                        dst.tag_u8(),
+                        lhs.tag_u8(),
+                        rhs.tag_u8(),
+                    ]);
                 }
             }
         }
         match term {
             CfgWitnessTgtTerm::Jmp { target } => {
-                hasher.update(&[30]);
-                hasher.update(&target.to_le_bytes());
+                hash_tags_u32s(&mut hasher, &[30], &[*target]);
             }
             CfgWitnessTgtTerm::Branch {
                 cmp,
@@ -1801,9 +1864,11 @@ pub fn compute_cfg_regalloc_witness_blake3(
                 then_blk,
                 else_blk,
             } => {
-                hasher.update(&[31, cmp.tag_u8(), lhs.tag_u8(), rhs.tag_u8()]);
-                hasher.update(&then_blk.to_le_bytes());
-                hasher.update(&else_blk.to_le_bytes());
+                hash_tags_u32s(
+                    &mut hasher,
+                    &[31, cmp.tag_u8(), lhs.tag_u8(), rhs.tag_u8()],
+                    &[*then_blk, *else_blk],
+                );
             }
             CfgWitnessTgtTerm::Ret => {
                 hasher.update(&[32]);
@@ -1811,22 +1876,12 @@ pub fn compute_cfg_regalloc_witness_blake3(
         }
     }
 
-    hasher.update(&(origins.len() as u64).to_le_bytes());
+    hash_u64(&mut hasher, origins.len() as u64);
     for origin in origins {
-        match origin {
-            CfgBlockOrigin::From { src_block } => {
-                hasher.update(&[40]);
-                hasher.update(&src_block.to_le_bytes());
-            }
-            CfgBlockOrigin::Inserted { src_anchor, rank } => {
-                hasher.update(&[41]);
-                hasher.update(&src_anchor.to_le_bytes());
-                hasher.update(&rank.to_le_bytes());
-            }
-        }
+        hash_cfg_block_origin(&mut hasher, origin, 40, 41);
     }
 
-    hasher.update(&(block_entries.len() as u64).to_le_bytes());
+    hash_u64(&mut hasher, block_entries.len() as u64);
     for be in block_entries {
         let CfgBlockEntryEquations {
             target_block,
@@ -1834,18 +1889,8 @@ pub fn compute_cfg_regalloc_witness_blake3(
             entries,
         } = be;
         hasher.update(&target_block.to_le_bytes());
-        match origin {
-            CfgBlockOrigin::From { src_block } => {
-                hasher.update(&[50]);
-                hasher.update(&src_block.to_le_bytes());
-            }
-            CfgBlockOrigin::Inserted { src_anchor, rank } => {
-                hasher.update(&[51]);
-                hasher.update(&src_anchor.to_le_bytes());
-                hasher.update(&rank.to_le_bytes());
-            }
-        }
-        hasher.update(&(entries.len() as u64).to_le_bytes());
+        hash_cfg_block_origin(&mut hasher, origin, 50, 51);
+        hash_u64(&mut hasher, entries.len() as u64);
         for eq in entries {
             let CfgWitnessLocEq { loc, val } = eq;
             match loc {
@@ -1853,21 +1898,18 @@ pub fn compute_cfg_regalloc_witness_blake3(
                     hasher.update(&[60, reg.tag_u8()]);
                 }
                 CfgWitnessLoc::Slot { idx } => {
-                    hasher.update(&[61]);
-                    hasher.update(&idx.to_le_bytes());
+                    hash_tags_u32s(&mut hasher, &[61], &[*idx]);
                 }
             }
             match val {
                 CfgWitnessValRef::SrcVar { var } => {
-                    hasher.update(&[70]);
-                    hasher.update(&var.to_le_bytes());
+                    hash_tags_u32s(&mut hasher, &[70], &[*var]);
                 }
                 CfgWitnessValRef::SavedCs { reg } => {
                     hasher.update(&[71, reg.tag_u8()]);
                 }
                 CfgWitnessValRef::ConstVal { imm } => {
-                    hasher.update(&[72]);
-                    hasher.update(&imm.to_le_bytes());
+                    hash_tag_bytes(&mut hasher, 72, &imm.to_le_bytes());
                 }
             }
         }
@@ -1961,7 +2003,12 @@ fn extract_source_cfg_from_mir(mir: &MirFunc) -> Result<CfgWitnessSourceCfg, Str
                         blk.id.0
                     ));
                 }
-                (false, CfgWitnessSrcTerm::Jmp { target: edge.target.0 })
+                (
+                    false,
+                    CfgWitnessSrcTerm::Jmp {
+                        target: edge.target.0,
+                    },
+                )
             }
             MirTerminator::Return { value } => (false, CfgWitnessSrcTerm::Ret { val: value.0 }),
             MirTerminator::CondBranch {
@@ -1975,13 +2022,7 @@ fn extract_source_cfg_from_mir(mir: &MirFunc) -> Result<CfgWitnessSourceCfg, Str
                         blk.id.0
                     ));
                 }
-                let Some(MirInst::BinOp {
-                    op,
-                    dst,
-                    lhs,
-                    rhs,
-                }) = non_nop.last().copied()
-                else {
+                let Some(MirInst::BinOp { op, dst, lhs, rhs }) = non_nop.last().copied() else {
                     return Err(format!(
                         "E_CFG_WITNESS_UNFUSED_BRANCH: bb{} CondBranch must follow a scalar comparison BinOp",
                         blk.id.0
@@ -2040,12 +2081,7 @@ fn extract_source_cfg_from_mir(mir: &MirFunc) -> Result<CfgWitnessSourceCfg, Str
                         src: src.0,
                     });
                 }
-                MirInst::BinOp {
-                    op,
-                    dst,
-                    lhs,
-                    rhs,
-                } => {
+                MirInst::BinOp { op, dst, lhs, rhs } => {
                     let Some(bin_op) = map_mir_bin_op(*op) else {
                         return Err(format!(
                             "E_CFG_WITNESS_UNSUPPORTED_OP: bb{} uses unsupported BinOp {op:?}",
@@ -2151,43 +2187,10 @@ fn step_abs_env_inserted(
                 );
             }
             CfgWitnessTgtOp::Spill { slot, src } => {
-                let end_bytes = slot
-                    .checked_add(1)
-                    .and_then(|n| n.checked_mul(8))
-                    .ok_or_else(|| "E_CFG_WITNESS_STACK_OVERFLOW".to_string())?;
-                if end_bytes > peak_stack_bytes {
-                    return Err(format!(
-                        "E_CFG_WITNESS_STACK_BOUND: spill slot {slot} ({end_bytes}B) > peak {peak_stack_bytes}B"
-                    ));
-                }
-                let sv = cur
-                    .get(&CfgWitnessLoc::Reg { reg: *src })
-                    .copied()
-                    .ok_or_else(|| {
-                        format!(
-                            "E_CFG_WITNESS_UNDEF_READ: inserted Spill reads undefined {}",
-                            src.name()
-                        )
-                    })?;
-                cur.insert(CfgWitnessLoc::Slot { idx: *slot }, sv);
+                step_abs_env_spill(&mut cur, *slot, *src, peak_stack_bytes, "inserted Spill")?;
             }
             CfgWitnessTgtOp::Reload { dst, slot } => {
-                let end_bytes = slot
-                    .checked_add(1)
-                    .and_then(|n| n.checked_mul(8))
-                    .ok_or_else(|| "E_CFG_WITNESS_STACK_OVERFLOW".to_string())?;
-                if end_bytes > peak_stack_bytes {
-                    return Err(format!(
-                        "E_CFG_WITNESS_STACK_BOUND: reload slot {slot} ({end_bytes}B) > peak {peak_stack_bytes}B"
-                    ));
-                }
-                let sv = cur
-                    .get(&CfgWitnessLoc::Slot { idx: *slot })
-                    .copied()
-                    .ok_or_else(|| {
-                        format!("E_CFG_WITNESS_UNINIT_SLOT: inserted Reload reads uninitialized slot {slot}")
-                    })?;
-                cur.insert(CfgWitnessLoc::Reg { reg: *dst }, sv);
+                step_abs_env_reload(&mut cur, *dst, *slot, peak_stack_bytes, "inserted Reload")?;
             }
             CfgWitnessTgtOp::BinOp { .. } => {
                 return Err(
@@ -2198,6 +2201,62 @@ fn step_abs_env_inserted(
         }
     }
     Ok(cur)
+}
+
+fn check_cfg_stack_slot_bound(
+    slot: u32,
+    peak_stack_bytes: u32,
+    op_kind: &str,
+) -> Result<(), String> {
+    let end_bytes = slot
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(8))
+        .ok_or_else(|| "E_CFG_WITNESS_STACK_OVERFLOW".to_string())?;
+    if end_bytes > peak_stack_bytes {
+        return Err(format!(
+            "E_CFG_WITNESS_STACK_BOUND: {op_kind} slot {slot} ({end_bytes}B) > peak {peak_stack_bytes}B"
+        ));
+    }
+    Ok(())
+}
+
+fn step_abs_env_spill(
+    cur: &mut BTreeMap<CfgWitnessLoc, CfgWitnessValRef>,
+    slot: u32,
+    src: CfgWitnessPhysReg,
+    peak_stack_bytes: u32,
+    label: &str,
+) -> Result<(), String> {
+    check_cfg_stack_slot_bound(slot, peak_stack_bytes, "spill")?;
+    let sv = cur
+        .get(&CfgWitnessLoc::Reg { reg: src })
+        .copied()
+        .ok_or_else(|| {
+            format!(
+                "E_CFG_WITNESS_UNDEF_READ: {label} reads undefined {}",
+                src.name()
+            )
+        })?;
+    cur.insert(CfgWitnessLoc::Slot { idx: slot }, sv);
+    Ok(())
+}
+
+fn step_abs_env_reload(
+    cur: &mut BTreeMap<CfgWitnessLoc, CfgWitnessValRef>,
+    dst: CfgWitnessPhysReg,
+    slot: u32,
+    peak_stack_bytes: u32,
+    label: &str,
+) -> Result<(), String> {
+    check_cfg_stack_slot_bound(slot, peak_stack_bytes, "reload")?;
+    let sv = cur
+        .get(&CfgWitnessLoc::Slot { idx: slot })
+        .copied()
+        .ok_or_else(|| {
+            format!("E_CFG_WITNESS_UNINIT_SLOT: {label} reads uninitialized slot {slot}")
+        })?;
+    cur.insert(CfgWitnessLoc::Reg { reg: dst }, sv);
+    Ok(())
 }
 
 fn step_abs_env_from_src(
@@ -2211,40 +2270,10 @@ fn step_abs_env_from_src(
     for top in tgt_ops {
         match top {
             CfgWitnessTgtOp::Spill { slot, src } => {
-                let end_bytes = slot
-                    .checked_add(1)
-                    .and_then(|n| n.checked_mul(8))
-                    .ok_or_else(|| "E_CFG_WITNESS_STACK_OVERFLOW".to_string())?;
-                if end_bytes > peak_stack_bytes {
-                    return Err(format!(
-                        "E_CFG_WITNESS_STACK_BOUND: spill slot {slot} ({end_bytes}B) > peak {peak_stack_bytes}B"
-                    ));
-                }
-                let sv = cur
-                    .get(&CfgWitnessLoc::Reg { reg: *src })
-                    .copied()
-                    .ok_or_else(|| {
-                        format!("E_CFG_WITNESS_UNDEF_READ: spill reads undefined {}", src.name())
-                    })?;
-                cur.insert(CfgWitnessLoc::Slot { idx: *slot }, sv);
+                step_abs_env_spill(&mut cur, *slot, *src, peak_stack_bytes, "spill")?;
             }
             CfgWitnessTgtOp::Reload { dst, slot } => {
-                let end_bytes = slot
-                    .checked_add(1)
-                    .and_then(|n| n.checked_mul(8))
-                    .ok_or_else(|| "E_CFG_WITNESS_STACK_OVERFLOW".to_string())?;
-                if end_bytes > peak_stack_bytes {
-                    return Err(format!(
-                        "E_CFG_WITNESS_STACK_BOUND: reload slot {slot} ({end_bytes}B) > peak {peak_stack_bytes}B"
-                    ));
-                }
-                let sv = cur
-                    .get(&CfgWitnessLoc::Slot { idx: *slot })
-                    .copied()
-                    .ok_or_else(|| {
-                        format!("E_CFG_WITNESS_UNINIT_SLOT: reload reads uninitialized slot {slot}")
-                    })?;
-                cur.insert(CfgWitnessLoc::Reg { reg: *dst }, sv);
+                step_abs_env_reload(&mut cur, *dst, *slot, peak_stack_bytes, "reload")?;
             }
             CfgWitnessTgtOp::BinOp {
                 bin_op,
@@ -2259,7 +2288,9 @@ fn step_abs_env_from_src(
                     rhs: s_rhs,
                 }) = src_ops.get(s_idx)
                 else {
-                    return Err("E_CFG_WITNESS_SRC_OP_MISMATCH: unexpected target BinOp".to_string());
+                    return Err(
+                        "E_CFG_WITNESS_SRC_OP_MISMATCH: unexpected target BinOp".to_string()
+                    );
                 };
                 if bin_op != s_op
                     || cur.get(&CfgWitnessLoc::Reg { reg: *lhs })
@@ -2654,7 +2685,11 @@ pub fn emit_cfg_regalloc_witness_from_mir(
                 CfgBlockOrigin::Inserted {
                     src_anchor: _,
                     rank: _,
-                } => step_abs_env_inserted(cur_entry, &target_cfg.blocks[t_idx].ops, peak_stack_bytes)?,
+                } => step_abs_env_inserted(
+                    cur_entry,
+                    &target_cfg.blocks[t_idx].ops,
+                    peak_stack_bytes,
+                )?,
                 CfgBlockOrigin::From { src_block } => step_abs_env_from_src(
                     cur_entry,
                     &source_cfg.blocks[src_block as usize].ops,
@@ -2695,13 +2730,18 @@ pub fn emit_cfg_regalloc_witness_from_mir(
         }
     }
     if !converged {
-        return Err("E_CFG_WITNESS_FIXPOINT: equation inference did not converge within 64 rounds".to_string());
+        return Err(
+            "E_CFG_WITNESS_FIXPOINT: equation inference did not converge within 64 rounds"
+                .to_string(),
+        );
     }
 
     let mut block_entries = Vec::with_capacity(n_tgt);
     for t_idx in 0..n_tgt {
         let env = entry_envs[t_idx].as_ref().ok_or_else(|| {
-            format!("E_CFG_WITNESS_UNREACHABLE_BLOCK: target block tBlk {t_idx} unreachable from entry")
+            format!(
+                "E_CFG_WITNESS_UNREACHABLE_BLOCK: target block tBlk {t_idx} unreachable from entry"
+            )
         })?;
         let entries: Vec<CfgWitnessLocEq> = env
             .iter()
@@ -2738,4 +2778,3 @@ pub fn emit_cfg_regalloc_witness_from_mir(
         witness_blake3,
     })
 }
-
