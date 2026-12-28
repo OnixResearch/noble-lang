@@ -30,6 +30,376 @@ fn cli_arg_val(args: &[String], flag: &str) -> Option<String> {
     }
     None
 }
+
+fn cli_nonempty_val(args: &[String], flag: &str) -> Option<String> {
+    cli_arg_val(args, flag).filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
+}
+
+fn cli_nonempty_path(args: &[String], flag: &str) -> Option<PathBuf> {
+    cli_nonempty_val(args, flag).map(PathBuf::from)
+}
+
+fn cli_nonempty_ssa_path(args: &[String]) -> Option<PathBuf> {
+    cli_nonempty_val(args, "--ssa")
+        .or_else(|| cli_nonempty_val(args, "--nssa"))
+        .map(PathBuf::from)
+}
+
+fn matches_flag(arg: &str, flag: &str) -> bool {
+    arg == flag || arg.strip_prefix(flag).is_some_and(|s| s.starts_with('='))
+}
+
+fn parse_single_flag_once<T>(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+    slot: &mut Option<T>,
+    convert: impl FnOnce(String) -> T,
+) {
+    if let Err(e) = parse_flag_value_strict(args, idx, flag)
+        .and_then(|v| set_single_flag_once(slot, flag, convert(v)))
+    {
+        emit_subcmd_error("E_USAGE", &e, 2);
+    }
+}
+
+struct CommonReportFlags {
+    repo_root: Option<PathBuf>,
+    out_path: Option<PathBuf>,
+    as_json: bool,
+}
+
+fn parse_common_report_flags(
+    rest: &[String],
+    subcmd: &str,
+    allow_repo_root: bool,
+) -> Option<CommonReportFlags> {
+    let opts = if allow_repo_root {
+        "[--repo-root <DIR>] [--json] [--out <FILE>]"
+    } else {
+        "[--json] [--out <FILE>]"
+    };
+    let mut repo_root: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut as_json = false;
+    let mut i = 0usize;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if arg == "--help" || arg == "-h" {
+            println!("Usage: noble-lower {subcmd} {opts}");
+            return None;
+        } else if arg == "--json" {
+            as_json = true;
+            i += 1;
+        } else if allow_repo_root && matches_flag(arg, "--repo-root") {
+            let v = parse_flag_value_strict(rest, &mut i, "--repo-root")
+                .unwrap_or_else(|e| emit_subcmd_error("E_USAGE", &e, 2));
+            repo_root = Some(PathBuf::from(v));
+        } else if matches_flag(arg, "--out") {
+            let v = parse_flag_value_strict(rest, &mut i, "--out")
+                .unwrap_or_else(|e| emit_subcmd_error("E_USAGE", &e, 2));
+            out_path = Some(PathBuf::from(v));
+        } else {
+            emit_subcmd_error(
+                "E_USAGE",
+                &format!("unknown argument `{arg}` for {subcmd} (expected {opts})"),
+                2,
+            );
+        }
+    }
+    Some(CommonReportFlags {
+        repo_root,
+        out_path,
+        as_json,
+    })
+}
+
+fn write_opt_strict_or_exit(path: Option<&std::path::Path>, bytes: &[u8]) {
+    if let Some(p) = path {
+        if let Err(e) = write_out_file_strict(p, bytes) {
+            emit_subcmd_error("E_IO", &e, 1);
+        }
+    }
+}
+
+fn serialize_and_write_strict<T: Serialize>(
+    value: &T,
+    out_path: Option<&std::path::Path>,
+) -> String {
+    let pretty = serde_json::to_string_pretty(value)
+        .unwrap_or_else(|e| emit_subcmd_error("E_SERIALIZE", &e.to_string(), 1));
+    write_opt_strict_or_exit(out_path, pretty.as_bytes());
+    pretty
+}
+
+fn exit_json_coded_error(
+    code: impl AsRef<str>,
+    error: impl std::fmt::Display,
+    exit_code: i32,
+) -> ! {
+    println!(
+        "{}",
+        serde_json::json!({
+            "status": "error",
+            "code": code.as_ref(),
+            "error": error.to_string(),
+        })
+    );
+    std::process::exit(exit_code);
+}
+
+fn exit_json_plain_error(error: impl std::fmt::Display, exit_code: i32) -> ! {
+    println!(
+        "{}",
+        serde_json::json!({ "status": "error", "error": error.to_string() })
+    );
+    std::process::exit(exit_code);
+}
+
+fn exit_flagged_json_error(
+    flag_key: &str,
+    status: &str,
+    error_code: &str,
+    error: impl std::fmt::Display,
+    pretty: bool,
+    exit_code: i32,
+) -> ! {
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "status".to_string(),
+        serde_json::Value::String(status.to_string()),
+    );
+    obj.insert(flag_key.to_string(), serde_json::Value::Bool(false));
+    obj.insert(
+        "error_code".to_string(),
+        serde_json::Value::String(error_code.to_string()),
+    );
+    obj.insert(
+        "error".to_string(),
+        serde_json::Value::String(error.to_string()),
+    );
+    let val = serde_json::Value::Object(obj);
+    if pretty {
+        println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+    } else {
+        println!("{val}");
+    }
+    std::process::exit(exit_code);
+}
+
+fn exit_a64_error(status: &str, code: &str, error: impl std::fmt::Display, exit_code: i32) -> ! {
+    println!(
+        "{}",
+        serde_json::json!({
+            "status": status,
+            "compiler_trust_role": "untrusted",
+            "error_code": code,
+            "error": error.to_string(),
+        })
+    );
+    std::process::exit(exit_code);
+}
+
+fn read_string_or_coded_exit(path: &std::path::Path, io_code: &str, verb: &str) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|e| {
+        exit_json_coded_error(io_code, format!("{verb} {}: {e}", path.display()), 1)
+    })
+}
+
+fn format_json_lossy<T: Serialize>(val: &T, pretty: bool) -> String {
+    if pretty {
+        serde_json::to_string_pretty(val).unwrap_or_default()
+    } else {
+        serde_json::to_string(val).unwrap_or_default()
+    }
+}
+
+fn require_coded_usage(cond: bool, error: &str) {
+    if !cond {
+        exit_json_coded_error("E_USAGE", error, 2);
+    }
+}
+
+fn load_sw_callee_store_opt(path: Option<&std::path::Path>) -> Option<StoreWorldCalleeStore> {
+    path.map(|p| {
+        StoreWorldCalleeStore::load_from_path(p)
+            .unwrap_or_else(|e| exit_json_coded_error(e.code, &e.message, 1))
+    })
+}
+
+fn write_file_or_coded_exit(
+    path: &std::path::Path,
+    bytes: &[u8],
+    create_parents: bool,
+    io_code: &str,
+    verb: &str,
+) {
+    if create_parents {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+    }
+    std::fs::write(path, bytes).unwrap_or_else(|e| {
+        exit_json_coded_error(io_code, format!("{verb} {}: {e}", path.display()), 1)
+    });
+}
+
+fn write_opt_file_or_coded_exit(path: Option<&std::path::Path>, bytes: &[u8], io_code: &str) {
+    if let Some(p) = path {
+        write_file_or_coded_exit(p, bytes, true, io_code, "failed writing");
+    }
+}
+
+fn write_opt_json_or_coded_exit<T: Serialize>(
+    path: Option<&std::path::Path>,
+    val: &T,
+    pretty: bool,
+    io_code: &str,
+) {
+    if let Some(p) = path {
+        let json = format_json_lossy(val, pretty);
+        write_file_or_coded_exit(p, json.as_bytes(), true, io_code, "failed writing");
+    }
+}
+
+fn write_a64_opt_file(path: Option<&std::path::Path>, bytes: &[u8]) {
+    let Some(p) = path else {
+        return;
+    };
+    std::fs::write(p, bytes).unwrap_or_else(|err| {
+        exit_a64_error(
+            "error",
+            "E_A64_LOWER_IO",
+            format!("failed to write `{}`: {err}", p.display()),
+            1,
+        )
+    });
+}
+
+fn read_stdin_or_plain_exit() -> String {
+    let mut buf = String::new();
+    if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
+        exit_json_plain_error(e, 2);
+    }
+    buf
+}
+
+fn req_positional_path(rest: &[String], usage_err: &str) -> PathBuf {
+    rest.first()
+        .filter(|s| !s.starts_with("--"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| exit_json_plain_error(usage_err, 2))
+}
+
+fn req_plain_flag(rest: &[String], flag: &str, usage_err: &str) -> String {
+    cli_arg_val(rest, flag).unwrap_or_else(|| exit_json_plain_error(usage_err, 2))
+}
+
+fn parse_opt_u32_flag(rest: &[String], flag: &str) -> Option<u32> {
+    cli_arg_val(rest, flag).map(|raw| {
+        raw.parse::<u32>().unwrap_or_else(|e| {
+            exit_json_coded_error("E_USAGE", format!("invalid {flag} `{raw}`: {e}"), 2)
+        })
+    })
+}
+
+fn resolve_tool_bin(rest: &[String], flag: &str, env_var: &str, default: &str) -> PathBuf {
+    PathBuf::from(
+        cli_arg_val(rest, flag)
+            .or_else(|| std::env::var(env_var).ok())
+            .unwrap_or_else(|| default.to_string()),
+    )
+}
+
+fn emit_json_or_plain_exit<T: Serialize>(res: Result<T, String>, pretty: bool) {
+    match res {
+        Ok(val) => println!("{}", format_json_lossy(&val, pretty)),
+        Err(e) => exit_json_plain_error(e, 1),
+    }
+}
+
+fn exit_flagged_err_parts<E>(
+    flag_key: &str,
+    pretty: bool,
+    exit_code: i32,
+    err: &E,
+    parts: impl FnOnce(&E) -> (&str, &str),
+) -> ! {
+    let (code, msg) = parts(err);
+    exit_flagged_json_error(flag_key, "rejected", code, msg, pretty, exit_code)
+}
+
+fn emit_flagged_result<T: Serialize, E>(
+    res: Result<T, E>,
+    flag_key: &str,
+    parts: impl FnOnce(&E) -> (&str, &str),
+) {
+    match res {
+        Ok(receipt) => println!("{}", format_json_lossy(&receipt, true)),
+        Err(err) => exit_flagged_err_parts(flag_key, true, 1, &err, parts),
+    }
+}
+
+fn parse_opt_built_flag<T, E>(
+    rest: &[String],
+    flags: &[&str],
+    default: T,
+    parse: impl FnOnce(&str) -> Result<T, E>,
+    err_parts: impl FnOnce(&E) -> (&str, &str),
+) -> T {
+    match flags.iter().find_map(|f| cli_arg_val(rest, f)) {
+        Some(raw) => parse(&raw)
+            .unwrap_or_else(|err| exit_flagged_err_parts("built", false, 2, &err, err_parts)),
+        None => default,
+    }
+}
+
+fn require_built(cond: bool, error_code: &str, error: &str) {
+    if !cond {
+        exit_flagged_json_error("built", "error", error_code, error, false, 2);
+    }
+}
+
+fn run_emit_pcc_cli<R: Serialize, E>(
+    subcmd: &str,
+    rest: &[String],
+    run: impl FnOnce(PathBuf, String, PathBuf) -> Result<R, E>,
+    err_parts: impl FnOnce(&E) -> (&str, &str),
+) {
+    let ssa_path = cli_nonempty_path(rest, "--ssa").unwrap_or_else(|| {
+        exit_flagged_json_error(
+            "compiled",
+            "error",
+            "E_USAGE",
+            format!("{subcmd} requires --ssa <PATH> --fn <FN_NAME> --out-elf <PATH>"),
+            false,
+            2,
+        )
+    });
+    let fn_name = cli_nonempty_val(rest, "--fn").unwrap_or_else(|| {
+        exit_flagged_json_error(
+            "compiled",
+            "error",
+            "E_USAGE",
+            format!("{subcmd} requires --fn <FN_NAME>"),
+            false,
+            2,
+        )
+    });
+    let out_elf_path = cli_nonempty_path(rest, "--out-elf").unwrap_or_else(|| {
+        exit_flagged_json_error(
+            "compiled",
+            "error",
+            "E_USAGE",
+            format!("{subcmd} requires --out-elf <PATH>"),
+            false,
+            2,
+        )
+    });
+    emit_flagged_result(run(ssa_path, fn_name, out_elf_path), "compiled", err_parts);
+}
 use noble_isa_lap::x86_typed::decode_stream_regalloc;
 use noble_lower::crossover_search::{
     default_budget_ms, default_fn_name, default_max_depth, default_max_heap, default_max_nodes,
@@ -527,6 +897,13 @@ fn has_tv_suite_root(dir: &std::path::Path) -> bool {
         && dir.join("kernels/verify/tv_cfg_regalloc.nssa").is_file()
 }
 
+fn find_tv_suite_ancestor(start: &std::path::Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .find(|anc| has_tv_suite_root(anc))
+        .map(std::path::Path::to_path_buf)
+}
+
 fn resolve_repo_root_for_cli(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     if let Some(dir) = explicit {
         if !dir.is_dir() {
@@ -537,17 +914,10 @@ fn resolve_repo_root_for_cli(explicit: Option<PathBuf>) -> Result<PathBuf, Strin
         }
         return Ok(dir);
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        for anc in cwd.ancestors() {
-            if has_tv_suite_root(anc) {
-                return Ok(anc.to_path_buf());
-            }
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors() {
-            if has_tv_suite_root(anc) {
-                return Ok(anc.to_path_buf());
+    for candidate in [std::env::current_dir(), std::env::current_exe()] {
+        if let Ok(path) = candidate {
+            if let Some(root) = find_tv_suite_ancestor(&path) {
+                return Ok(root);
             }
         }
     }
@@ -559,7 +929,11 @@ fn resolve_repo_root_for_cli(explicit: Option<PathBuf>) -> Result<PathBuf, Strin
             return Ok(manifest_root.to_path_buf());
         }
     }
-    Err("unable to locate Noble repository root containing kernels/verify/tv_*.nssa; pass --repo-root <DIR>".to_string())
+    Err(concat!(
+        "unable to locate Noble repository root containing kernels/verify/tv_*.nssa; ",
+        "pass --repo-root <DIR>"
+    )
+    .to_string())
 }
 
 fn count_decoded_x86_insts(bytes: &[u8]) -> usize {
@@ -569,76 +943,38 @@ fn count_decoded_x86_insts(bytes: &[u8]) -> usize {
 }
 
 fn run_evolve_passes_cli(rest: &[String]) {
-    let mut repo_root_arg: Option<PathBuf> = None;
-    let mut out_path: Option<PathBuf> = None;
-    let mut as_json = false;
-    let mut i = 0usize;
-    while i < rest.len() {
-        let arg = rest[i].as_str();
-        if arg == "--help" || arg == "-h" {
-            println!(
-                "Usage: noble-lower evolve-passes [--repo-root <DIR>] [--json] [--out <FILE>]"
-            );
-            return;
-        } else if arg == "--json" {
-            as_json = true;
-            i += 1;
-        } else if arg == "--repo-root" || arg.starts_with("--repo-root=") {
-            match parse_flag_value_strict(rest, &mut i, "--repo-root") {
-                Ok(v) => repo_root_arg = Some(PathBuf::from(v)),
-                Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
-            }
-        } else if arg == "--out" || arg.starts_with("--out=") {
-            match parse_flag_value_strict(rest, &mut i, "--out") {
-                Ok(v) => out_path = Some(PathBuf::from(v)),
-                Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
-            }
-        } else {
-            emit_subcmd_error(
-                "E_USAGE",
-                &format!(
-                    "unknown argument `{arg}` for evolve-passes (expected [--repo-root <DIR>] [--json] [--out <FILE>])"
-                ),
-                2,
-            );
-        }
-    }
+    let Some(flags) = parse_common_report_flags(rest, "evolve-passes", true) else {
+        return;
+    };
 
-    let repo_root = match resolve_repo_root_for_cli(repo_root_arg) {
-        Ok(r) => r,
-        Err(e) => emit_subcmd_error("E_EVOLVE_REPO_ROOT", &e, 1),
-    };
-    let suite = match SelfTvValidatorSuite::load_from_repo_root(&repo_root) {
-        Ok(s) => s,
-        Err(e) => emit_subcmd_error(e.code, &e.to_string(), 1),
-    };
-    let corpus = match load_default_evolution_corpus(&repo_root) {
-        Ok(c) => c,
-        Err(e) => emit_subcmd_error(e.code, &e.to_string(), 1),
-    };
-    let output = match run_self_evolving_pass_campaign(&suite, &corpus) {
-        Ok(o) => o,
-        Err(e) => emit_subcmd_error(e.code, &e.to_string(), 1),
-    };
-    if let Err(e) = output.receipt.verify_receipt_blake3() {
-        emit_subcmd_error(e.code, &e.to_string(), 1);
-    }
+    let repo_root = resolve_repo_root_for_cli(flags.repo_root)
+        .unwrap_or_else(|e| emit_subcmd_error("E_EVOLVE_REPO_ROOT", &e, 1));
+    let suite = SelfTvValidatorSuite::load_from_repo_root(&repo_root)
+        .unwrap_or_else(|e| emit_subcmd_error(e.code, &e.to_string(), 1));
+    let corpus = load_default_evolution_corpus(&repo_root)
+        .unwrap_or_else(|e| emit_subcmd_error(e.code, &e.to_string(), 1));
+    let output = run_self_evolving_pass_campaign(&suite, &corpus)
+        .unwrap_or_else(|e| emit_subcmd_error(e.code, &e.to_string(), 1));
+    output
+        .receipt
+        .verify_receipt_blake3()
+        .unwrap_or_else(|e| emit_subcmd_error(e.code, &e.to_string(), 1));
 
-    let pretty = match serde_json::to_string_pretty(&output.receipt) {
-        Ok(s) => s,
-        Err(e) => emit_subcmd_error("E_SERIALIZE", &e.to_string(), 1),
-    };
-    if let Some(ref p) = out_path {
-        if let Err(e) = write_out_file_strict(p, pretty.as_bytes()) {
-            emit_subcmd_error("E_IO", &e, 1);
-        }
-    }
-    if as_json {
+    let pretty = serialize_and_write_strict(&output.receipt, flags.out_path.as_deref());
+    if flags.as_json {
         println!("{pretty}");
     } else {
         let r = &output.receipt;
         println!(
-            "evolve-passes (schema={}, trust_role={}, execution_admitted={})\n  corpus_kernels: {}\n  text_bytes: {}B -> {}B (saved {:+}B / {:.2}%)\n  inst_count: {} -> {} (saved {:+})\n  mutants_killed: {}/{} ({:.1}%)\n  pareto_entries: {}\n  receipt_blake3: {}",
+            concat!(
+                "evolve-passes (schema={}, trust_role={}, execution_admitted={})\n",
+                "  corpus_kernels: {}\n",
+                "  text_bytes: {}B -> {}B (saved {:+}B / {:.2}%)\n",
+                "  inst_count: {} -> {} (saved {:+})\n",
+                "  mutants_killed: {}/{} ({:.1}%)\n",
+                "  pareto_entries: {}\n",
+                "  receipt_blake3: {}"
+            ),
             r.schema,
             r.trust_role,
             r.execution_admitted,
@@ -660,56 +996,31 @@ fn run_evolve_passes_cli(rest: &[String]) {
 }
 
 fn run_rep_transport_rsi_cli(rest: &[String]) {
-    let mut out_path: Option<PathBuf> = None;
-    let mut as_json = false;
-    let mut i = 0usize;
-    while i < rest.len() {
-        let arg = rest[i].as_str();
-        if arg == "--help" || arg == "-h" {
-            println!("Usage: noble-lower rep-transport-rsi [--json] [--out <FILE>]");
-            return;
-        } else if arg == "--json" {
-            as_json = true;
-            i += 1;
-        } else if arg == "--out" || arg.starts_with("--out=") {
-            match parse_flag_value_strict(rest, &mut i, "--out") {
-                Ok(v) => out_path = Some(PathBuf::from(v)),
-                Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
-            }
-        } else {
-            emit_subcmd_error(
-                "E_USAGE",
-                &format!(
-                    "unknown argument `{arg}` for rep-transport-rsi (expected [--json] [--out <FILE>])"
-                ),
-                2,
-            );
-        }
-    }
+    let Some(flags) = parse_common_report_flags(rest, "rep-transport-rsi", false) else {
+        return;
+    };
 
     let (receipt, _compiled_pairs) =
-        match run_all_rep_transport_rsi_pairs(2_048, 128, 0x517C_C1B7_2722_0A95) {
-            Ok(res) => res,
-            Err(e) => emit_subcmd_error(e.code, &e.to_string(), 1),
-        };
-    if let Err(e) = receipt.verify_receipt_blake3() {
-        emit_subcmd_error(e.code, &e.to_string(), 1);
-    }
+        run_all_rep_transport_rsi_pairs(2_048, 128, 0x517C_C1B7_2722_0A95)
+            .unwrap_or_else(|e| emit_subcmd_error(e.code, &e.to_string(), 1));
+    receipt
+        .verify_receipt_blake3()
+        .unwrap_or_else(|e| emit_subcmd_error(e.code, &e.to_string(), 1));
 
-    let pretty = match serde_json::to_string_pretty(&receipt) {
-        Ok(s) => s,
-        Err(e) => emit_subcmd_error("E_SERIALIZE", &e.to_string(), 1),
-    };
-    if let Some(ref p) = out_path {
-        if let Err(e) = write_out_file_strict(p, pretty.as_bytes()) {
-            emit_subcmd_error("E_IO", &e, 1);
-        }
-    }
-    if as_json {
+    let pretty = serialize_and_write_strict(&receipt, flags.out_path.as_deref());
+    if flags.as_json {
         println!("{pretty}");
     } else {
         println!(
-            "rep-transport-rsi (schema={}, trust_role={}, execution_admitted={})\n  pairs: {}\n  code_bytes: {}B -> {}B (saved {:+}B)\n  insn_count: {} -> {} (saved {:+})\n  bijectivity_vectors_checked: {}\n  ssa_commutation_vectors_checked: {}\n  receipt_blake3: {}",
+            concat!(
+                "rep-transport-rsi (schema={}, trust_role={}, execution_admitted={})\n",
+                "  pairs: {}\n",
+                "  code_bytes: {}B -> {}B (saved {:+}B)\n",
+                "  insn_count: {} -> {} (saved {:+})\n",
+                "  bijectivity_vectors_checked: {}\n",
+                "  ssa_commutation_vectors_checked: {}\n",
+                "  receipt_blake3: {}"
+            ),
             receipt.schema,
             receipt.trust_role,
             receipt.execution_admitted,
@@ -1053,64 +1364,26 @@ fn build_opt_path_groupoid_receipt(
 }
 
 fn run_opt_path_groupoid_cli(rest: &[String]) {
-    let mut repo_root_arg: Option<PathBuf> = None;
-    let mut out_path: Option<PathBuf> = None;
-    let mut as_json = false;
-    let mut i = 0usize;
-    while i < rest.len() {
-        let arg = rest[i].as_str();
-        if arg == "--help" || arg == "-h" {
-            println!(
-                "Usage: noble-lower opt-path-groupoid [--repo-root <DIR>] [--json] [--out <FILE>]"
-            );
-            return;
-        } else if arg == "--json" {
-            as_json = true;
-            i += 1;
-        } else if arg == "--repo-root" || arg.starts_with("--repo-root=") {
-            match parse_flag_value_strict(rest, &mut i, "--repo-root") {
-                Ok(v) => repo_root_arg = Some(PathBuf::from(v)),
-                Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
-            }
-        } else if arg == "--out" || arg.starts_with("--out=") {
-            match parse_flag_value_strict(rest, &mut i, "--out") {
-                Ok(v) => out_path = Some(PathBuf::from(v)),
-                Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
-            }
-        } else {
-            emit_subcmd_error(
-                "E_USAGE",
-                &format!(
-                    "unknown argument `{arg}` for opt-path-groupoid (expected [--repo-root <DIR>] [--json] [--out <FILE>])"
-                ),
-                2,
-            );
-        }
-    }
-
-    let repo_root = match resolve_repo_root_for_cli(repo_root_arg) {
-        Ok(r) => r,
-        Err(e) => emit_subcmd_error("E_OPT_PATH_REPO_ROOT", &e, 1),
-    };
-    let receipt = match build_opt_path_groupoid_receipt(&repo_root) {
-        Ok(r) => r,
-        Err((code, detail)) => emit_subcmd_error(&code, &detail, 1),
+    let Some(flags) = parse_common_report_flags(rest, "opt-path-groupoid", true) else {
+        return;
     };
 
-    let pretty = match serde_json::to_string_pretty(&receipt) {
-        Ok(s) => s,
-        Err(e) => emit_subcmd_error("E_SERIALIZE", &e.to_string(), 1),
-    };
-    if let Some(ref p) = out_path {
-        if let Err(e) = write_out_file_strict(p, pretty.as_bytes()) {
-            emit_subcmd_error("E_IO", &e, 1);
-        }
-    }
-    if as_json {
+    let repo_root = resolve_repo_root_for_cli(flags.repo_root)
+        .unwrap_or_else(|e| emit_subcmd_error("E_OPT_PATH_REPO_ROOT", &e, 1));
+    let receipt = build_opt_path_groupoid_receipt(&repo_root)
+        .unwrap_or_else(|(code, detail)| emit_subcmd_error(&code, &detail, 1));
+
+    let pretty = serialize_and_write_strict(&receipt, flags.out_path.as_deref());
+    if flags.as_json {
         println!("{pretty}");
     } else {
         println!(
-            "opt-path-groupoid (schema={}, trust_role={}, execution_admitted={})\n  homotopy_classes: {}\n  paths_ingested: {} (unique={}, homotopic_dedup={})\n  receipt_blake3: {}",
+            concat!(
+                "opt-path-groupoid (schema={}, trust_role={}, execution_admitted={})\n",
+                "  homotopy_classes: {}\n",
+                "  paths_ingested: {} (unique={}, homotopic_dedup={})\n",
+                "  receipt_blake3: {}"
+            ),
             receipt.schema,
             receipt.trust_role,
             receipt.execution_admitted,
@@ -1207,48 +1480,30 @@ fn run_pack_multi_target_cli(rest: &[String]) {
         } else if arg == "--json" {
             as_json = true;
             i += 1;
-        } else if arg == "--ssa" || arg.starts_with("--ssa=") {
-            match parse_flag_value_strict(rest, &mut i, "--ssa")
-                .and_then(|v| set_single_flag_once(&mut ssa_path, "--ssa", PathBuf::from(v)))
-            {
-                Ok(()) => {}
-                Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
-            }
-        } else if arg == "--nfd1" || arg.starts_with("--nfd1=") {
-            match parse_flag_value_strict(rest, &mut i, "--nfd1")
-                .and_then(|v| set_single_flag_once(&mut nfd1_path, "--nfd1", PathBuf::from(v)))
-            {
-                Ok(()) => {}
-                Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
-            }
-        } else if arg == "--fn-name" || arg.starts_with("--fn-name=") {
-            match parse_flag_value_strict(rest, &mut i, "--fn-name")
-                .and_then(|v| set_single_flag_once(&mut fn_name_arg, "--fn-name", v))
-            {
-                Ok(()) => {}
-                Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
-            }
-        } else if arg == "--repo-root" || arg.starts_with("--repo-root=") {
-            match parse_flag_value_strict(rest, &mut i, "--repo-root").and_then(|v| {
-                set_single_flag_once(&mut repo_root_arg, "--repo-root", PathBuf::from(v))
-            }) {
-                Ok(()) => {}
-                Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
-            }
-        } else if arg == "--out" || arg.starts_with("--out=") {
-            match parse_flag_value_strict(rest, &mut i, "--out")
-                .and_then(|v| set_single_flag_once(&mut out_path, "--out", PathBuf::from(v)))
-            {
-                Ok(()) => {}
-                Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
-            }
-        } else if arg == "--out-nfat" || arg.starts_with("--out-nfat=") {
-            match parse_flag_value_strict(rest, &mut i, "--out-nfat").and_then(|v| {
-                set_single_flag_once(&mut out_nfat_path, "--out-nfat", PathBuf::from(v))
-            }) {
-                Ok(()) => {}
-                Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
-            }
+        } else if matches_flag(arg, "--ssa") {
+            parse_single_flag_once(rest, &mut i, "--ssa", &mut ssa_path, PathBuf::from);
+        } else if matches_flag(arg, "--nfd1") {
+            parse_single_flag_once(rest, &mut i, "--nfd1", &mut nfd1_path, PathBuf::from);
+        } else if matches_flag(arg, "--fn-name") {
+            parse_single_flag_once(rest, &mut i, "--fn-name", &mut fn_name_arg, |v| v);
+        } else if matches_flag(arg, "--repo-root") {
+            parse_single_flag_once(
+                rest,
+                &mut i,
+                "--repo-root",
+                &mut repo_root_arg,
+                PathBuf::from,
+            );
+        } else if matches_flag(arg, "--out") {
+            parse_single_flag_once(rest, &mut i, "--out", &mut out_path, PathBuf::from);
+        } else if matches_flag(arg, "--out-nfat") {
+            parse_single_flag_once(
+                rest,
+                &mut i,
+                "--out-nfat",
+                &mut out_nfat_path,
+                PathBuf::from,
+            );
         } else {
             emit_subcmd_error(
                 "E_USAGE",
@@ -1281,7 +1536,10 @@ fn run_pack_multi_target_cli(rest: &[String]) {
             if fn_name_arg.is_some() {
                 emit_subcmd_error(
                     "E_USAGE",
-                    "--fn-name is only supported with --nfd1 (for .nssa inputs the function name comes from the .nssa source)",
+                    concat!(
+                        "--fn-name is only supported with --nfd1 ",
+                        "(for .nssa inputs the function name comes from the .nssa source)"
+                    ),
                     2,
                 );
             }
@@ -1294,58 +1552,38 @@ fn run_pack_multi_target_cli(rest: &[String]) {
 
     let (bundle, input_kind, nfd1_path_str) = match input {
         PackMultiTargetInput::Nfd1 { path, fn_name } => {
-            let nfd1_bytes = match read_input_file_nofollow(&path, MAX_FLAT_DAG_BYTES) {
-                Ok(b) => b,
-                Err((code, msg)) => emit_subcmd_error(code, &msg, 1),
-            };
-            let bundle = match lower_nfd1_to_multi_target_npkg_v3_with_export(&nfd1_bytes, &fn_name)
-            {
-                Ok(b) => b,
-                Err(e) => emit_subcmd_error(e.code, &e.to_string(), 1),
-            };
+            let nfd1_bytes = read_input_file_nofollow(&path, MAX_FLAT_DAG_BYTES)
+                .unwrap_or_else(|(code, msg)| emit_subcmd_error(code, &msg, 1));
+            let bundle = lower_nfd1_to_multi_target_npkg_v3_with_export(&nfd1_bytes, &fn_name)
+                .unwrap_or_else(|e| emit_subcmd_error(e.code, &e.to_string(), 1));
             (bundle, "nfd1", Some(path.display().to_string()))
         }
         PackMultiTargetInput::Nssa { path, repo_root } => {
             let nssa_src = if let Some(ref p) = path {
-                match read_input_file_nofollow_utf8(p, MAX_STORE_WORLD_SSA_BYTES) {
-                    Ok(s) => s,
-                    Err((code, msg)) => emit_subcmd_error(code, &msg, 1),
-                }
+                read_input_file_nofollow_utf8(p, MAX_STORE_WORLD_SSA_BYTES)
+                    .unwrap_or_else(|(code, msg)| emit_subcmd_error(code, &msg, 1))
             } else if let Some(ref root) = repo_root {
                 let default_kernel = root.join("kernels/fleet/rising_tide_promotion_gate.nssa");
-                match read_input_file_nofollow_utf8(&default_kernel, MAX_STORE_WORLD_SSA_BYTES) {
-                    Ok(s) => s,
-                    Err((code, msg)) => emit_subcmd_error(code, &msg, 1),
-                }
+                read_input_file_nofollow_utf8(&default_kernel, MAX_STORE_WORLD_SSA_BYTES)
+                    .unwrap_or_else(|(code, msg)| emit_subcmd_error(code, &msg, 1))
             } else if let Ok(root) = resolve_repo_root_for_cli(None) {
                 let default_kernel = root.join("kernels/fleet/rising_tide_promotion_gate.nssa");
-                match read_input_file_nofollow_utf8(&default_kernel, MAX_STORE_WORLD_SSA_BYTES) {
-                    Ok(s) => s,
-                    Err(_) => DEFAULT_MULTI_TARGET_NSSA_FALLBACK.to_string(),
-                }
+                read_input_file_nofollow_utf8(&default_kernel, MAX_STORE_WORLD_SSA_BYTES)
+                    .unwrap_or_else(|_| DEFAULT_MULTI_TARGET_NSSA_FALLBACK.to_string())
             } else {
                 DEFAULT_MULTI_TARGET_NSSA_FALLBACK.to_string()
             };
-            let bundle = match lower_nssa_to_multi_target_npkg_v3(&nssa_src) {
-                Ok(b) => b,
-                Err(e) => emit_subcmd_error(e.code, &e.to_string(), 1),
-            };
+            let bundle = lower_nssa_to_multi_target_npkg_v3(&nssa_src)
+                .unwrap_or_else(|e| emit_subcmd_error(e.code, &e.to_string(), 1));
             (bundle, "nssa", None)
         }
     };
 
-    if let Err(e) = verify_multi_target_bundle(&bundle) {
-        emit_subcmd_error(e.code, &e.to_string(), 1);
-    }
-    let nfat_bytes = match assemble_nfat_v3_slices(&bundle) {
-        Ok(b) => b,
-        Err(e) => emit_subcmd_error(e.code, &e.to_string(), 1),
-    };
-    if let Some(ref p) = out_nfat_path {
-        if let Err(e) = write_out_file_strict(p, &nfat_bytes) {
-            emit_subcmd_error("E_IO", &e, 1);
-        }
-    }
+    verify_multi_target_bundle(&bundle)
+        .unwrap_or_else(|e| emit_subcmd_error(e.code, &e.to_string(), 1));
+    let nfat_bytes = assemble_nfat_v3_slices(&bundle)
+        .unwrap_or_else(|e| emit_subcmd_error(e.code, &e.to_string(), 1));
+    write_opt_strict_or_exit(out_nfat_path.as_deref(), &nfat_bytes);
 
     let MultiTargetNpkgBundle {
         schema,
@@ -1431,15 +1669,7 @@ fn run_pack_multi_target_cli(rest: &[String]) {
         slices: slice_summaries,
     };
 
-    let pretty = match serde_json::to_string_pretty(&report) {
-        Ok(s) => s,
-        Err(e) => emit_subcmd_error("E_SERIALIZE", &e.to_string(), 1),
-    };
-    if let Some(ref p) = out_path {
-        if let Err(e) = write_out_file_strict(p, pretty.as_bytes()) {
-            emit_subcmd_error("E_IO", &e, 1);
-        }
-    }
+    let pretty = serialize_and_write_strict(&report, out_path.as_deref());
     if as_json {
         println!("{pretty}");
     } else {
@@ -1451,7 +1681,13 @@ fn run_pack_multi_target_cli(rest: &[String]) {
             println!("  nfd1_path: {p}");
         }
         println!(
-            "  fn_name: {} (arity={})\n  spec_id: {}\n  slices: {} ({})\n  nfat_v{}: {}B (blake3={})\n  bundle_blake3: {}",
+            concat!(
+                "  fn_name: {} (arity={})\n",
+                "  spec_id: {}\n",
+                "  slices: {} ({})\n",
+                "  nfat_v{}: {}B (blake3={})\n",
+                "  bundle_blake3: {}"
+            ),
             report.fn_name,
             report.arity,
             report.spec_id,
@@ -1484,13 +1720,14 @@ fn run_publish_store_cli(args: &[String]) {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--store-dir" => {
+            "--store-dir" | "--npkg" => {
+                let slot = if args[i] == "--store-dir" {
+                    &mut store_dir
+                } else {
+                    &mut npkg_path
+                };
                 i += 1;
-                store_dir = args.get(i).map(PathBuf::from);
-            }
-            "--npkg" => {
-                i += 1;
-                npkg_path = args.get(i).map(PathBuf::from);
+                *slot = args.get(i).map(PathBuf::from);
             }
             "--verify-roundtrip" => verify_roundtrip = true,
             "--json" => json_mode = true,
@@ -1573,6 +1810,954 @@ fn run_publish_store_cli(args: &[String]) {
     }
 }
 
+fn run_compile_store_world_superopt_cli(rest: &[String]) {
+    let ssa_path = cli_nonempty_ssa_path(rest).unwrap_or_else(|| {
+        exit_json_coded_error(
+            "E_USAGE",
+            concat!(
+                "compile-store-world-superopt requires --ssa <FILE.nssa> ",
+                "[--out-elf <OUT.so>] [--out-bin <RAW.bin>] [--out-witness <WITNESS.json>] ",
+                "[--out-locations <LOCATIONS.json>] [--out-json <RECEIPT.json>] [--fn-name <SYM>]"
+            ),
+            2,
+        )
+    });
+    let out_elf = cli_arg_val(rest, "--out-elf").map(PathBuf::from);
+    let out_bin = cli_arg_val(rest, "--out-bin").map(PathBuf::from);
+    let out_witness = cli_arg_val(rest, "--out-witness").map(PathBuf::from);
+    let out_locations = cli_arg_val(rest, "--out-locations").map(PathBuf::from);
+    let out_json = cli_arg_val(rest, "--out-json").map(PathBuf::from);
+    let fn_name_override = cli_arg_val(rest, "--fn-name");
+
+    let ssa_src = read_string_or_coded_exit(&ssa_path, "E_SUPEROPT_IO", "failed reading");
+    let artifact = compile_store_world_ssa_superopt(&ssa_src, fn_name_override.as_deref())
+        .unwrap_or_else(|e| exit_json_coded_error(e.code, &e.message, 1));
+    let baseline = compile_store_world_ssa_to_linked_elf(&ssa_src, fn_name_override.as_deref())
+        .unwrap_or_else(|e| exit_json_coded_error(e.code, &e.message, 1));
+
+    write_opt_file_or_coded_exit(out_elf.as_deref(), &artifact.elf_bytes, "E_SUPEROPT_IO");
+    write_opt_file_or_coded_exit(out_bin.as_deref(), &artifact.text_bytes, "E_SUPEROPT_IO");
+    write_opt_json_or_coded_exit(
+        out_witness.as_deref(),
+        &artifact.witness,
+        true,
+        "E_SUPEROPT_IO",
+    );
+    write_opt_json_or_coded_exit(
+        out_locations.as_deref(),
+        &artifact.locations,
+        false,
+        "E_SUPEROPT_IO",
+    );
+
+    let cli_out = build_superopt_cli_output(
+        &artifact,
+        baseline.caller_len,
+        baseline.frame_bytes,
+        SuperoptCliOutputs {
+            elf_path: out_elf.as_ref().map(|p| p.display().to_string()),
+            bin_path: out_bin.as_ref().map(|p| p.display().to_string()),
+            witness_path: out_witness.as_ref().map(|p| p.display().to_string()),
+            locations_path: out_locations.as_ref().map(|p| p.display().to_string()),
+        },
+    );
+    let out_str = serde_json::to_string_pretty(&cli_out).unwrap_or_default();
+    write_opt_file_or_coded_exit(out_json.as_deref(), out_str.as_bytes(), "E_SUPEROPT_IO");
+    println!("{out_str}");
+}
+
+fn run_compile_wasm_cli(rest: &[String]) {
+    let ssa_path = cli_nonempty_ssa_path(rest).unwrap_or_else(|| {
+        exit_json_coded_error(
+            "E_USAGE",
+            concat!(
+                "compile-wasm requires --ssa <FILE.nssa> --out <OUT.wasm> ",
+                "[--min-pages N] [--max-pages N]"
+            ),
+            2,
+        )
+    });
+    let out_wasm = cli_nonempty_path(rest, "--out")
+        .or_else(|| cli_nonempty_path(rest, "--out-wasm"))
+        .unwrap_or_else(|| {
+            exit_json_coded_error("E_USAGE", "compile-wasm requires --out <OUT.wasm>", 2)
+        });
+    let min_pages = parse_opt_u32_flag(rest, "--min-pages").unwrap_or(1);
+    let max_pages = parse_opt_u32_flag(rest, "--max-pages").or(Some(4));
+    let src = read_string_or_coded_exit(&ssa_path, "E_IO", "read");
+    let opts = noble_lower::wasm_emit::WasmEmitOptions::defined_memory(min_pages, max_pages)
+        .unwrap_or_else(|e| exit_json_coded_error(e.code, &e.message, 1));
+    let art = noble_lower::wasm_emit::lower_store_world_source_to_wasm(&src, &opts)
+        .unwrap_or_else(|e| exit_json_coded_error(e.code, &e.message, 1));
+    noble_lower::wasm_emit::validate_wasm_module_bytes(
+        &art.wasm_bytes,
+        &noble_lower::wasm_emit::WasmImportPolicy::deny_all(),
+    )
+    .unwrap_or_else(|e| exit_json_coded_error(e.code, &e.message, 1));
+    write_file_or_coded_exit(&out_wasm, &art.wasm_bytes, true, "E_IO", "write");
+    println!(
+        "{}",
+        serde_json::json!({
+            "status": "ok",
+            "fn_name": art.metadata.fn_name,
+            "ssa_blake3": art.metadata.ssa_blake3,
+            "out_wasm": out_wasm.display().to_string(),
+            "wasm_bytes": art.wasm_bytes.len(),
+            "wasm_raw_blake3": art.metadata.wasm_raw_blake3,
+            "wasm_artifact_blake3": art.metadata.wasm_artifact_blake3,
+            "verification_tier": art.metadata.verification_tier.canonical_name(),
+            "host_wasm_jit_outside_lean_tcb": art.metadata.host_wasm_jit_outside_lean_tcb
+        })
+    );
+}
+
+fn run_compile_store_world_regalloc_cli(rest: &[String]) {
+    let ssa_path = cli_nonempty_ssa_path(rest).unwrap_or_else(|| {
+        exit_json_coded_error(
+            "E_USAGE",
+            concat!(
+                "compile-store-world-regalloc requires --ssa <FILE.nssa> ",
+                "[--canonical-linked-pcc] [--callee-link-table <TABLE.json>] ",
+                "[--callee-store <STORE.json>] [--out-elf <OUT.so>] [--out-bin <RAW.bin>] ",
+                "[--out-alloc-map <MAP.json>] [--out-locations <LOCATIONS.json>] ",
+                "[--out-json <RECEIPT.json>] [--fn-name <SYM>]"
+            ),
+            2,
+        )
+    });
+    let canonical_linked_pcc = rest.iter().any(|a| a == "--canonical-linked-pcc");
+    let callee_link_table_path = cli_nonempty_path(rest, "--callee-link-table");
+    let callee_store_path = cli_nonempty_path(rest, "--callee-store");
+    require_coded_usage(
+        !(callee_link_table_path.is_some() && callee_store_path.is_some()),
+        concat!(
+            "compile-store-world-regalloc accepts at most one of ",
+            "--callee-link-table or --callee-store"
+        ),
+    );
+    let out_elf = cli_arg_val(rest, "--out-elf").map(PathBuf::from);
+    let out_bin = cli_arg_val(rest, "--out-bin").map(PathBuf::from);
+    let out_alloc_map = cli_arg_val(rest, "--out-alloc-map").map(PathBuf::from);
+    let out_locations = cli_arg_val(rest, "--out-locations").map(PathBuf::from);
+    let out_json = cli_arg_val(rest, "--out-json").map(PathBuf::from);
+    let fn_name_override = cli_arg_val(rest, "--fn-name");
+
+    let ssa_src = read_string_or_coded_exit(&ssa_path, "E_REGALLOC_IO", "failed reading");
+
+    if canonical_linked_pcc || callee_link_table_path.is_some() || callee_store_path.is_some() {
+        require_coded_usage(
+            out_locations.is_none(),
+            concat!(
+                "compile-store-world-regalloc --out-locations supports leaf builds only ",
+                "(no --canonical-linked-pcc, --callee-link-table or --callee-store)"
+            ),
+        );
+        let emit_mode = if canonical_linked_pcc {
+            RegallocEmitMode::CanonicalLinkedPcc
+        } else {
+            RegallocEmitMode::OptimizedLeaf
+        };
+        let (artifact, baseline_caller_len, baseline_linked_text_len, baseline_frame_bytes) =
+            if let Some(ref table_path) = callee_link_table_path {
+                let link_table = load_sw_link_input_table_from_path(table_path)
+                    .unwrap_or_else(|e| exit_json_coded_error(e.code, &e.message, 1));
+                let art = compile_store_world_regalloc_ssa_with_link_table(
+                    &ssa_src,
+                    fn_name_override.as_deref(),
+                    &link_table,
+                    RegallocCalleeAbiKind::StackStoreWorld,
+                    emit_mode,
+                )
+                .unwrap_or_else(|e| exit_json_coded_error(e.code, &e.message, 1));
+                let baseline = compile_store_world_ssa_with_link_inputs(
+                    &ssa_src,
+                    fn_name_override.as_deref(),
+                    &link_table,
+                )
+                .unwrap_or_else(|e| exit_json_coded_error(e.code, &e.message, 1));
+                (
+                    art,
+                    baseline.caller_len,
+                    baseline.linked_text_len,
+                    baseline.frame_bytes,
+                )
+            } else {
+                let sw_store = load_sw_callee_store_opt(callee_store_path.as_deref());
+                let art = compile_store_world_regalloc_ssa_with_store(
+                    &ssa_src,
+                    fn_name_override.as_deref(),
+                    sw_store.as_ref(),
+                    emit_mode,
+                )
+                .unwrap_or_else(|e| exit_json_coded_error(e.code, &e.message, 1));
+                let baseline = if sw_store.is_some() {
+                    compile_store_world_ssa_with_sw_store(
+                        &ssa_src,
+                        fn_name_override.as_deref(),
+                        sw_store.as_ref(),
+                    )
+                } else {
+                    compile_store_world_ssa_to_linked_elf(&ssa_src, fn_name_override.as_deref())
+                }
+                .unwrap_or_else(|e| exit_json_coded_error(e.code, &e.message, 1));
+                (
+                    art,
+                    baseline.caller_len,
+                    baseline.linked_text_len,
+                    baseline.frame_bytes,
+                )
+            };
+
+        write_opt_file_or_coded_exit(out_elf.as_deref(), &artifact.elf_bytes, "E_REGALLOC_IO");
+        write_opt_file_or_coded_exit(
+            out_bin.as_deref(),
+            &artifact.linked_text_bytes,
+            "E_REGALLOC_IO",
+        );
+        if let Some(ref linked_map) = artifact.linked_alloc_map {
+            write_opt_json_or_coded_exit(
+                out_alloc_map.as_deref(),
+                linked_map,
+                true,
+                "E_REGALLOC_IO",
+            );
+        } else {
+            write_opt_json_or_coded_exit(
+                out_alloc_map.as_deref(),
+                &artifact.alloc_map,
+                true,
+                "E_REGALLOC_IO",
+            );
+        }
+
+        let cli_out = build_regalloc_linked_cli_output(
+            &artifact,
+            baseline_caller_len,
+            baseline_linked_text_len,
+            baseline_frame_bytes,
+            RegallocCliOutputs {
+                elf_path: out_elf.as_ref().map(|p| p.display().to_string()),
+                bin_path: out_bin.as_ref().map(|p| p.display().to_string()),
+                alloc_map_path: out_alloc_map.as_ref().map(|p| p.display().to_string()),
+                locations_path: None,
+            },
+        );
+        let out_str = serde_json::to_string_pretty(&cli_out).unwrap_or_default();
+        write_opt_file_or_coded_exit(out_json.as_deref(), out_str.as_bytes(), "E_REGALLOC_IO");
+        println!("{out_str}");
+        return;
+    }
+
+    let artifact = compile_store_world_ssa_regalloc(&ssa_src, fn_name_override.as_deref())
+        .unwrap_or_else(|e| exit_json_coded_error(e.code, &e.message, 1));
+    let baseline = compile_store_world_ssa_to_linked_elf(&ssa_src, fn_name_override.as_deref())
+        .unwrap_or_else(|e| exit_json_coded_error(e.code, &e.message, 1));
+
+    write_opt_file_or_coded_exit(out_elf.as_deref(), &artifact.elf_bytes, "E_REGALLOC_IO");
+    write_opt_file_or_coded_exit(out_bin.as_deref(), &artifact.text_bytes, "E_REGALLOC_IO");
+    write_opt_json_or_coded_exit(
+        out_alloc_map.as_deref(),
+        &artifact.alloc_map,
+        true,
+        "E_REGALLOC_IO",
+    );
+    write_opt_json_or_coded_exit(
+        out_locations.as_deref(),
+        &artifact.locations,
+        false,
+        "E_REGALLOC_IO",
+    );
+
+    let cli_out = build_regalloc_cli_output(
+        &artifact,
+        baseline.caller_len,
+        baseline.frame_bytes,
+        RegallocCliOutputs {
+            elf_path: out_elf.as_ref().map(|p| p.display().to_string()),
+            bin_path: out_bin.as_ref().map(|p| p.display().to_string()),
+            alloc_map_path: out_alloc_map.as_ref().map(|p| p.display().to_string()),
+            locations_path: out_locations.as_ref().map(|p| p.display().to_string()),
+        },
+    );
+    let out_str = serde_json::to_string_pretty(&cli_out).unwrap_or_default();
+    write_opt_file_or_coded_exit(out_json.as_deref(), out_str.as_bytes(), "E_REGALLOC_IO");
+    println!("{out_str}");
+}
+
+fn run_compile_store_world_cli(rest: &[String]) {
+    let ssa_path = cli_nonempty_ssa_path(rest);
+    let program_raw = cli_nonempty_val(rest, "--program");
+    require_coded_usage(
+        ssa_path.is_some() != program_raw.is_some(),
+        concat!(
+            "compile-store-world requires exactly one of --ssa <FILE.nssa> or ",
+            "--program <wire_echo_be|kv_wire_tx> [--callee-store <DIR_OR_JSON>] ",
+            "[--out-elf <OUT.so>] [--out-witness <WITNESS.json>] [--out-bin <RAW.bin>] ",
+            "[--out-json <RECEIPT.json>] [--fn-name <SYM>]"
+        ),
+    );
+    let callee_store_path = cli_arg_val(rest, "--callee-store").map(PathBuf::from);
+    let out_elf = cli_arg_val(rest, "--out-elf").map(PathBuf::from);
+    let out_witness = cli_arg_val(rest, "--out-witness").map(PathBuf::from);
+    let out_bin = cli_arg_val(rest, "--out-bin").map(PathBuf::from);
+    let out_json = cli_arg_val(rest, "--out-json").map(PathBuf::from);
+    let fn_name_override = cli_arg_val(rest, "--fn-name");
+
+    let sw_store = load_sw_callee_store_opt(callee_store_path.as_deref());
+
+    let artifact = if let Some(ref sp) = ssa_path {
+        let ssa_src = read_string_or_coded_exit(sp, "E_STORE_WORLD_IO", "failed reading");
+        compile_store_world_ssa_with_sw_store(
+            &ssa_src,
+            fn_name_override.as_deref(),
+            sw_store.as_ref(),
+        )
+        .unwrap_or_else(|e| exit_json_coded_error(e.code, &e.message, 1))
+    } else {
+        let kind = StoreWorldProgramKind::parse_cli(program_raw.as_deref().unwrap_or(""))
+            .unwrap_or_else(|e| exit_json_coded_error(e.code, &e.message, 2));
+        compile_store_world_program(kind, fn_name_override.as_deref())
+            .unwrap_or_else(|e| exit_json_coded_error(e.code, &e.message, 1))
+    };
+    write_opt_file_or_coded_exit(out_elf.as_deref(), &artifact.elf_bytes, "E_STORE_WORLD_IO");
+    write_opt_file_or_coded_exit(
+        out_bin.as_deref(),
+        &artifact.linked_text_bytes,
+        "E_STORE_WORLD_IO",
+    );
+    write_opt_json_or_coded_exit(
+        out_witness.as_deref(),
+        &artifact.witness,
+        true,
+        "E_STORE_WORLD_IO",
+    );
+    let receipt = serde_json::json!({
+        "schema": "noble-lower-compile-store-world/v1",
+        "status": "ok",
+        "trust_role": "untrusted_compiler_zero_lean_emission",
+        "artifact": artifact,
+        "diagnostic_linked_text_hex": store_world_text_hex_diagnostic(&artifact),
+        "outputs": {
+            "elf_path": out_elf.as_ref().map(|p| p.display().to_string()),
+            "bin_path": out_bin.as_ref().map(|p| p.display().to_string()),
+            "witness_path": out_witness.as_ref().map(|p| p.display().to_string()),
+        }
+    });
+    let receipt_str = serde_json::to_string_pretty(&receipt).unwrap_or_default();
+    write_opt_file_or_coded_exit(
+        out_json.as_deref(),
+        receipt_str.as_bytes(),
+        "E_STORE_WORLD_IO",
+    );
+    println!("{receipt_str}");
+}
+
+fn run_compile_linked_call_cli(rest: &[String]) {
+    let nssa_path = cli_arg_val(rest, "--nssa")
+        .or_else(|| cli_arg_val(rest, "--ssa"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            exit_json_coded_error(
+                "E_USAGE",
+                concat!(
+                    "compile-linked-call requires --nssa <FILE.nssa> --out-elf <OUT.so> ",
+                    "--out-witness <WITNESS.json> [--contract-impl <CONTRACT>=<IMPL>] ",
+                    "[--callee-store <STORE.json>] [--out-json <RECEIPT.json>]"
+                ),
+                2,
+            )
+        });
+    let out_elf = cli_arg_val(rest, "--out-elf").map(PathBuf::from);
+    let out_witness = cli_arg_val(rest, "--out-witness").map(PathBuf::from);
+    let out_json = cli_arg_val(rest, "--out-json").map(PathBuf::from);
+    let callee_store = cli_arg_val(rest, "--callee-store").map(PathBuf::from);
+    let contract_impls = parse_contract_impl_flags(rest)
+        .unwrap_or_else(|msg| exit_json_coded_error("E_USAGE", msg, 2));
+
+    let source = read_string_or_coded_exit(&nssa_path, "E_CALL_IO", "failed reading");
+    let reg = CalleeRegistry::with_builtin_and_store(callee_store.as_deref())
+        .unwrap_or_else(|e| exit_json_coded_error(e.code, &e.message, 1));
+    let parsed = parse_nssa_call_fn_with_contract_impls(&source, &reg, &contract_impls)
+        .unwrap_or_else(|e| exit_json_coded_error(e.code, &e.message, 1));
+    let artifact = compile_and_link_scalar_call(&parsed)
+        .unwrap_or_else(|e| exit_json_coded_error(e.code, &e.message, 1));
+    write_opt_file_or_coded_exit(out_elf.as_deref(), &artifact.elf_bytes, "E_CALL_IO");
+    write_opt_json_or_coded_exit(out_witness.as_deref(), &artifact.witness, true, "E_CALL_IO");
+    let receipt = serde_json::json!({
+        "schema": "noble-lower-compile-linked-call/v1",
+        "status": "ok",
+        "trust_role": "untrusted_compiler_zero_lean_emission",
+        "source_path": nssa_path.display().to_string(),
+        "artifact": artifact,
+        "diagnostic_linked_text_hex": linked_text_hex_diagnostic(&artifact),
+        "outputs": {
+            "elf_path": out_elf.as_ref().map(|p| p.display().to_string()),
+            "witness_path": out_witness.as_ref().map(|p| p.display().to_string()),
+        }
+    });
+    let receipt_str = serde_json::to_string_pretty(&receipt).unwrap_or_default();
+    if let Some(ref p) = out_json {
+        write_file_or_coded_exit(
+            p,
+            receipt_str.as_bytes(),
+            false,
+            "E_CALL_IO",
+            "failed writing",
+        );
+    }
+    println!("{receipt_str}");
+}
+
+fn run_eval_linked_call_cli(rest: &[String]) {
+    let nssa_path = cli_arg_val(rest, "--nssa")
+        .or_else(|| cli_arg_val(rest, "--ssa"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            exit_json_coded_error(
+                "E_USAGE",
+                concat!(
+                    "eval-linked-call requires --nssa <FILE.nssa> --mem-hex <HEX> ",
+                    "--args <a0,a1,a2,a3> [--callee-store <STORE.json>]"
+                ),
+                2,
+            )
+        });
+    let mem_hex = cli_arg_val(rest, "--mem-hex").unwrap_or_default();
+    let args_raw = cli_arg_val(rest, "--args").unwrap_or_default();
+    let callee_store = cli_arg_val(rest, "--callee-store").map(PathBuf::from);
+    let contract_impls = parse_contract_impl_flags(rest)
+        .unwrap_or_else(|msg| exit_json_coded_error("E_USAGE", msg, 2));
+    let mut call_args = [0u64; 4];
+    for (idx, tok) in args_raw.split(',').enumerate() {
+        if idx >= 4 {
+            break;
+        }
+        let t = tok.trim();
+        if !t.is_empty() {
+            let parsed_u64 = if let Some(h) = t.strip_prefix("0x") {
+                u64::from_str_radix(h, 16)
+            } else {
+                t.parse::<u64>()
+            };
+            call_args[idx] = parsed_u64.unwrap_or_else(|_| {
+                exit_json_coded_error("E_CALL_CLI", format!("invalid arg `{t}`"), 2)
+            });
+        }
+    }
+    let source = read_string_or_coded_exit(&nssa_path, "E_CALL_IO", "failed reading");
+    let mut mem =
+        hex_to_bytes(&mem_hex).unwrap_or_else(|e| exit_json_coded_error(e.code, &e.message, 1));
+    let reg = CalleeRegistry::with_builtin_and_store(callee_store.as_deref())
+        .unwrap_or_else(|e| exit_json_coded_error(e.code, &e.message, 1));
+    let parsed = parse_nssa_call_fn_with_contract_impls(&source, &reg, &contract_impls)
+        .unwrap_or_else(|e| exit_json_coded_error(e.code, &e.message, 1));
+    let ret = eval_scalar_call_fn(&parsed, call_args, &mut mem)
+        .unwrap_or_else(|e| exit_json_coded_error(e.code, &e.message, 1));
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "status": "ok",
+            "fn_name": parsed.fn_name,
+            "depth": parsed.depth,
+            "ret_u64": ret,
+            "ret_u64_str": ret.to_string(),
+            "ret_hex": format!("0x{ret:016x}"),
+        }))
+        .unwrap_or_default()
+    );
+}
+
+fn run_linked_callee_registry_cli(rest: &[String]) {
+    let callee_store = cli_arg_val(rest, "--callee-store").map(PathBuf::from);
+    let reg = CalleeRegistry::with_builtin_and_store(callee_store.as_deref())
+        .unwrap_or_else(|e| exit_json_coded_error(e.code, &e.message, 1));
+    let entries: Vec<_> = reg
+        .all()
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "canonical_name": r.canonical_name,
+                "depth": r.depth,
+                "lean_contract_ident": r.lean_contract_ident,
+                "ssa_blake3": r.ssa_blake3,
+                "raw_text_blake3": r.raw_text_blake3,
+                "text_blake3": r.text_blake3,
+                "byte_len": r.text_bytes.len(),
+                "arity": r.arity,
+                "static_stack_bytes": r.static_stack_bytes,
+                "memory_effect": r.memory_effect,
+            })
+        })
+        .collect();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema": "noble-nssa1-callee-registry/v1",
+            "count": entries.len(),
+            "callees": entries,
+        }))
+        .unwrap_or_default()
+    );
+}
+
+fn run_build_ffi_cli(rest: &[String]) {
+    let nssa_path = req_positional_path(rest, "build-ffi requires <INPUT.nssa>");
+    let out_dir = PathBuf::from(req_plain_flag(
+        rest,
+        "--out-dir",
+        "build-ffi requires --out-dir <DIR>",
+    ));
+    let lib_name = cli_arg_val(rest, "--lib-name");
+    let fargs = BuildFfiArgs {
+        nssa_path,
+        out_dir,
+        lib_name,
+    };
+    emit_json_or_plain_exit(run_build_ffi(&fargs), true);
+}
+
+fn run_merkle_hash_cli(rest: &[String]) {
+    let nssa_path = req_positional_path(rest, "merkle-hash requires <FILE.nssa>");
+    let src = std::fs::read_to_string(&nssa_path).unwrap_or_else(|e| {
+        exit_json_plain_error(format!("failed reading {}: {e}", nssa_path.display()), 1)
+    });
+    emit_json_or_plain_exit(hash_nssa_source(&src), true);
+}
+
+fn run_build_nssa_cli(rest: &[String]) {
+    let nssa_path = req_positional_path(rest, "build-nssa requires <FILE.nssa>");
+    let entry_name = req_plain_flag(rest, "--entry", "build-nssa requires --entry <FN>");
+    let out_dir = PathBuf::from(req_plain_flag(
+        rest,
+        "--out-dir",
+        "build-nssa requires --out-dir <DIR>",
+    ));
+    let nargs = BuildNssaArgs {
+        nssa_path,
+        entry_name,
+        out_dir,
+        no_libc: cli_has_flag(rest, "--no-libc"),
+        stream_io: cli_has_flag(rest, "--stream-io"),
+        debug_dwarf: cli_has_flag(rest, "--debug-dwarf"),
+    };
+    emit_json_or_plain_exit(run_build_nssa(&nargs), true);
+}
+
+fn run_crossover_search_cli(rest: &[String]) {
+    let input = if let Some(req_path) = cli_arg_val(rest, "--request") {
+        std::fs::read_to_string(&req_path)
+            .unwrap_or_else(|e| exit_json_plain_error(format!("failed reading {req_path}: {e}"), 2))
+    } else if cli_has_flag(rest, "--request") {
+        exit_json_plain_error("crossover-search --request requires <REQ.json>", 2);
+    } else {
+        read_stdin_or_plain_exit()
+    };
+    let req: CrossoverSearchRequest = serde_json::from_str(&input).unwrap_or_else(|e| {
+        exit_json_plain_error(format!("invalid crossover-search request: {e}"), 2)
+    });
+    emit_json_or_plain_exit(run_crossover_search(&req), false);
+}
+
+fn run_emit_literal_find_avx2_cli(rest: &[String]) {
+    let ssa_path = cli_nonempty_path(rest, "--ssa").unwrap_or_else(|| {
+        exit_flagged_json_error(
+            "compiled",
+            "error",
+            "E_USAGE",
+            concat!(
+                "emit-literal-find-avx2 requires --ssa <FILE.nssa> ",
+                "[--fn-name <SYM>] [--out-elf <OUT.so>] [--out-bin <RAW.bin>]"
+            ),
+            false,
+            2,
+        )
+    });
+    let eargs = EmitLiteralFindAvx2Args {
+        ssa_path,
+        fn_name: cli_nonempty_val(rest, "--fn-name"),
+        out_elf: cli_nonempty_path(rest, "--out-elf"),
+        out_bin: cli_nonempty_path(rest, "--out-bin"),
+    };
+    emit_flagged_result(run_emit_literal_find_avx2(&eargs), "compiled", |e| {
+        (e.code.as_ref(), &e.message)
+    });
+}
+
+fn run_build_unikernel_cli(rest: &[String]) {
+    let fnv1a_pcc_path = cli_nonempty_path(rest, "--fnv1a-pcc");
+    let fnv1a_expected_blake3 = cli_nonempty_val(rest, "--fnv1a-expected-blake3");
+    let fnv1a_fn_name =
+        cli_arg_val(rest, "--fnv1a-fn").unwrap_or_else(|| DEFAULT_FNV1A_FN.to_string());
+    let bytes_eq_pcc_path = cli_nonempty_path(rest, "--bytes-eq-pcc");
+    let bytes_eq_expected_blake3 = cli_nonempty_val(rest, "--bytes-eq-expected-blake3");
+    let bytes_eq_fn_name =
+        cli_arg_val(rest, "--bytes-eq-fn").unwrap_or_else(|| DEFAULT_BYTES_EQ_FN.to_string());
+    let cksum_pcc_path = cli_nonempty_path(rest, "--cksum-pcc");
+    let cksum_expected_blake3 = cli_nonempty_val(rest, "--cksum-expected-blake3");
+    let cksum_fn_name =
+        cli_arg_val(rest, "--cksum-fn").unwrap_or_else(|| DEFAULT_CKSUM_FN.to_string());
+    let virtio_consume_pcc_path = cli_nonempty_path(rest, "--virtio-consume-pcc");
+    let virtio_consume_expected_blake3 = cli_nonempty_val(rest, "--virtio-consume-expected-blake3");
+    let virtio_consume_fn_name = cli_arg_val(rest, "--virtio-consume-fn")
+        .unwrap_or_else(|| DEFAULT_VIRTIO_CONSUME_FN.to_string());
+    let virtio_recycle_pcc_path = cli_nonempty_path(rest, "--virtio-recycle-pcc");
+    let virtio_recycle_expected_blake3 = cli_nonempty_val(rest, "--virtio-recycle-expected-blake3");
+    let virtio_recycle_fn_name = cli_arg_val(rest, "--virtio-recycle-fn")
+        .unwrap_or_else(|| DEFAULT_VIRTIO_RECYCLE_FN.to_string());
+    let virtio_tx_reclaim_pcc_path = cli_nonempty_path(rest, "--virtio-tx-reclaim-pcc");
+    let virtio_tx_reclaim_expected_blake3 =
+        cli_nonempty_val(rest, "--virtio-tx-reclaim-expected-blake3");
+    let virtio_tx_reclaim_fn_name = cli_arg_val(rest, "--virtio-tx-reclaim-fn")
+        .unwrap_or_else(|| DEFAULT_VIRTIO_TX_RECLAIM_FN.to_string());
+    let virtio_tx_submit_pcc_path = cli_nonempty_path(rest, "--virtio-tx-submit-pcc");
+    let virtio_tx_submit_expected_blake3 =
+        cli_nonempty_val(rest, "--virtio-tx-submit-expected-blake3");
+    let virtio_tx_submit_fn_name = cli_arg_val(rest, "--virtio-tx-submit-fn")
+        .unwrap_or_else(|| DEFAULT_VIRTIO_TX_SUBMIT_FN.to_string());
+    let resp_cmd_router_pcc_path = cli_nonempty_path(rest, "--resp-cmd-router-elf")
+        .or_else(|| cli_nonempty_path(rest, "--resp-cmd-router-pcc"));
+    let resp_cmd_router_expected_blake3 =
+        cli_nonempty_val(rest, "--resp-cmd-router-expected-blake3");
+    let resp_cmd_router_fn_name = cli_arg_val(rest, "--resp-cmd-router-fn")
+        .unwrap_or_else(|| DEFAULT_RESP_CMD_ROUTER_FN.to_string());
+    let is_4kernel_cli = fnv1a_pcc_path.is_some()
+        || bytes_eq_pcc_path.is_some()
+        || cksum_pcc_path.is_some()
+        || virtio_consume_pcc_path.is_some()
+        || virtio_recycle_pcc_path.is_some()
+        || virtio_tx_reclaim_pcc_path.is_some()
+        || virtio_tx_submit_pcc_path.is_some()
+        || resp_cmd_router_pcc_path.is_some();
+
+    let k1_pcc_path = cli_nonempty_path(rest, "--k1-pcc");
+    let k1_expected_blake3 = cli_nonempty_val(rest, "--k1-expected-blake3");
+    let k5_pcc_path = cli_nonempty_path(rest, "--k5-pcc");
+    let k5_expected_blake3 = cli_nonempty_val(rest, "--k5-expected-blake3");
+
+    if !is_4kernel_cli {
+        require_built(
+            k1_pcc_path.is_some(),
+            "E_UNIKERNEL_USAGE",
+            concat!(
+                "build-unikernel requires --k1-pcc <PATH> --k1-expected-blake3 <HEX> ",
+                "--k5-pcc <PATH> --k5-expected-blake3 <HEX> --output <PATH> ",
+                "[--mode <selftest|resp-server>] [--diagnostic-mode ",
+                "<normal|wx-write-fault|wx-write-fault-page1|guard-read-fault|",
+                "tamper-rx-hash|stub-indexer|stub-cksum|stub-virtio-consume|",
+                "stub-cmd-router|tamper-resp-cmd-router>] ",
+                "[--clang <PATH>] [--lld <PATH>]"
+            ),
+        );
+        require_built(
+            k1_expected_blake3.is_some(),
+            "E_UNIKERNEL_USAGE",
+            "build-unikernel requires --k1-expected-blake3 <HEX>",
+        );
+        require_built(
+            k5_pcc_path.is_some(),
+            "E_UNIKERNEL_USAGE",
+            "build-unikernel requires --k5-pcc <PATH>",
+        );
+        require_built(
+            k5_expected_blake3.is_some(),
+            "E_UNIKERNEL_USAGE",
+            "build-unikernel requires --k5-expected-blake3 <HEX>",
+        );
+    }
+    let output_path = cli_nonempty_path(rest, "--output").unwrap_or_else(|| {
+        exit_flagged_json_error(
+            "built",
+            "error",
+            "E_UNIKERNEL_USAGE",
+            "build-unikernel requires --output <PATH>",
+            false,
+            2,
+        )
+    });
+    let k1_fn_name = cli_arg_val(rest, "--k1-fn").unwrap_or_else(|| DEFAULT_K1_FN.to_string());
+    let k5_fn_name = cli_arg_val(rest, "--k5-fn").unwrap_or_else(|| DEFAULT_K5_FN.to_string());
+    let resp_index_pcc_path = cli_arg_val(rest, "--resp-index-pcc").map(PathBuf::from);
+    let resp_index_expected_blake3 = cli_arg_val(rest, "--resp-index-expected-blake3");
+    let resp_index_fn_name =
+        cli_arg_val(rest, "--resp-index-fn").unwrap_or_else(|| DEFAULT_RESP_INDEX_FN.to_string());
+    let guest_ip = parse_opt_built_flag(
+        rest,
+        &["--guest-ip"],
+        DEFAULT_GUEST_IP,
+        parse_ipv4_octets,
+        |e| (e.code.as_ref(), &e.message),
+    );
+    let gateway_ip = parse_opt_built_flag(
+        rest,
+        &["--gateway-ip"],
+        DEFAULT_GATEWAY_IP,
+        parse_ipv4_octets,
+        |e| (e.code.as_ref(), &e.message),
+    );
+    let mode = parse_opt_built_flag(
+        rest,
+        &["--mode"],
+        UnikernelMode::SelfTest,
+        UnikernelMode::parse_cli,
+        |e| (e.code.as_ref(), &e.message),
+    );
+    let diagnostic_mode = parse_opt_built_flag(
+        rest,
+        &["--diagnostic-mode", "--diagnostic"],
+        UnikernelDiagnosticMode::Normal,
+        UnikernelDiagnosticMode::parse_cli,
+        |e| (e.code.as_ref(), &e.message),
+    );
+    let clang_bin = resolve_tool_bin(rest, "--clang", "NOBLE_CLANG_BIN", DEFAULT_CLANG_BIN);
+    let lld_bin = resolve_tool_bin(rest, "--lld", "NOBLE_LLD_BIN", DEFAULT_LLD_BIN);
+    let uargs = BuildUnikernelArgs {
+        k1_pcc_path,
+        k1_expected_blake3,
+        k1_fn_name,
+        k5_pcc_path,
+        k5_expected_blake3,
+        k5_fn_name,
+        resp_index_pcc_path,
+        resp_index_expected_blake3,
+        resp_index_fn_name,
+        fnv1a_pcc_path,
+        fnv1a_expected_blake3,
+        fnv1a_fn_name,
+        bytes_eq_pcc_path,
+        bytes_eq_expected_blake3,
+        bytes_eq_fn_name,
+        cksum_pcc_path,
+        cksum_expected_blake3,
+        cksum_fn_name,
+        virtio_consume_pcc_path,
+        virtio_consume_expected_blake3,
+        virtio_consume_fn_name,
+        virtio_recycle_pcc_path,
+        virtio_recycle_expected_blake3,
+        virtio_recycle_fn_name,
+        virtio_tx_reclaim_pcc_path,
+        virtio_tx_reclaim_expected_blake3,
+        virtio_tx_reclaim_fn_name,
+        virtio_tx_submit_pcc_path,
+        virtio_tx_submit_expected_blake3,
+        virtio_tx_submit_fn_name,
+        resp_cmd_router_pcc_path,
+        resp_cmd_router_expected_blake3,
+        resp_cmd_router_fn_name,
+        guest_ip,
+        gateway_ip,
+        output_path,
+        mode,
+        diagnostic_mode,
+        clang_bin,
+        lld_bin,
+    };
+    emit_flagged_result(run_build_unikernel(&uargs), "built", |e| {
+        (e.code.as_ref(), &e.message)
+    });
+}
+
+fn run_build_noble_os_cli(rest: &[String]) {
+    let output_path = cli_nonempty_path(rest, "--out")
+        .or_else(|| cli_nonempty_path(rest, "--output"))
+        .unwrap_or_else(|| {
+            exit_flagged_json_error(
+                "built",
+                "error",
+                "E_UNIKERNEL_USAGE",
+                concat!(
+                    "build-noble-os requires --out <ELF> [--vmm cloud-hypervisor|qemu] ",
+                    "[--ip <A.B.C.D>] [--gateway <A.B.C.D>] ",
+                    "[--resp-cmd-router-pcc <PATH> | --resp-cmd-router-elf <PATH> | ",
+                    "--cmd-router-elf <PATH>] [--diagnostic-mode <MODE>] ",
+                    "[--clang <PATH>] [--lld <PATH>]"
+                ),
+                false,
+                2,
+            )
+        });
+    let vmm = parse_opt_built_flag(
+        rest,
+        &["--vmm"],
+        NobleOsVmmTarget::CloudHypervisor,
+        NobleOsVmmTarget::parse_cli,
+        |e| (e.code.as_ref(), &e.message),
+    );
+    let guest_ip = parse_opt_built_flag(
+        rest,
+        &["--ip", "--guest-ip"],
+        None,
+        |s| parse_ipv4_octets(s).map(Some),
+        |e| (e.code.as_ref(), &e.message),
+    );
+    let gateway_ip = parse_opt_built_flag(
+        rest,
+        &["--gateway", "--gateway-ip"],
+        None,
+        |s| parse_ipv4_octets(s).map(Some),
+        |e| (e.code.as_ref(), &e.message),
+    );
+    let diagnostic_mode = parse_opt_built_flag(
+        rest,
+        &["--diagnostic-mode", "--diagnostic"],
+        UnikernelDiagnosticMode::Normal,
+        UnikernelDiagnosticMode::parse_cli,
+        |e| (e.code.as_ref(), &e.message),
+    );
+    let resp_cmd_router_pcc_path = cli_nonempty_path(rest, "--resp-cmd-router-pcc")
+        .or_else(|| cli_nonempty_path(rest, "--resp-cmd-router-elf"))
+        .or_else(|| cli_nonempty_path(rest, "--cmd-router-elf"));
+    let os_args = BuildNobleOsArgs {
+        output_path,
+        vmm,
+        guest_ip,
+        gateway_ip,
+        resp_index_pcc_path: cli_nonempty_path(rest, "--resp-index-pcc"),
+        resp_index_expected_blake3: cli_nonempty_val(rest, "--resp-index-expected-blake3"),
+        fnv1a_pcc_path: cli_nonempty_path(rest, "--fnv1a-pcc"),
+        fnv1a_expected_blake3: cli_nonempty_val(rest, "--fnv1a-expected-blake3"),
+        bytes_eq_pcc_path: cli_nonempty_path(rest, "--bytes-eq-pcc"),
+        bytes_eq_expected_blake3: cli_nonempty_val(rest, "--bytes-eq-expected-blake3"),
+        cksum_pcc_path: cli_nonempty_path(rest, "--cksum-pcc"),
+        cksum_expected_blake3: cli_nonempty_val(rest, "--cksum-expected-blake3"),
+        virtio_consume_pcc_path: cli_nonempty_path(rest, "--virtio-consume-pcc"),
+        virtio_consume_expected_blake3: cli_nonempty_val(rest, "--virtio-consume-expected-blake3"),
+        virtio_recycle_pcc_path: cli_nonempty_path(rest, "--virtio-recycle-pcc"),
+        virtio_recycle_expected_blake3: cli_nonempty_val(rest, "--virtio-recycle-expected-blake3"),
+        virtio_tx_reclaim_pcc_path: cli_nonempty_path(rest, "--virtio-tx-reclaim-pcc"),
+        virtio_tx_reclaim_expected_blake3: cli_nonempty_val(
+            rest,
+            "--virtio-tx-reclaim-expected-blake3",
+        ),
+        virtio_tx_submit_pcc_path: cli_nonempty_path(rest, "--virtio-tx-submit-pcc"),
+        virtio_tx_submit_expected_blake3: cli_nonempty_val(
+            rest,
+            "--virtio-tx-submit-expected-blake3",
+        ),
+        resp_cmd_router_pcc_path,
+        resp_cmd_router_expected_blake3: cli_nonempty_val(
+            rest,
+            "--resp-cmd-router-expected-blake3",
+        ),
+        diagnostic_mode,
+        clang_bin: resolve_tool_bin(rest, "--clang", "NOBLE_CLANG_BIN", DEFAULT_CLANG_BIN),
+        lld_bin: resolve_tool_bin(rest, "--lld", "NOBLE_LLD_BIN", DEFAULT_LLD_BIN),
+    };
+    emit_flagged_result(run_build_noble_os(&os_args), "built", |e| {
+        (e.code.as_ref(), &e.message)
+    });
+}
+
+fn run_build_pure_noble_os_cli(rest: &[String]) {
+    let output_path = cli_nonempty_path(rest, "--out")
+        .or_else(|| cli_nonempty_path(rest, "--output"))
+        .unwrap_or_else(|| {
+            exit_flagged_json_error(
+                "built",
+                "error",
+                "E_PURE_OS_USAGE",
+                "build-pure-noble-os requires --out <ELF>",
+                false,
+                2,
+            )
+        });
+    let has_nvme_ssa_flag = rest.iter().any(|a| matches_flag(a, "--nvme-queue-ssa"));
+    let nvme_queue_ssa = if has_nvme_ssa_flag {
+        Some(
+            cli_nonempty_path(rest, "--nvme-queue-ssa").unwrap_or_else(|| {
+                exit_flagged_json_error(
+                    "built",
+                    "error",
+                    "E_PURE_OS_USAGE",
+                    "--nvme-queue-ssa requires <PATH.nssa>",
+                    false,
+                    2,
+                )
+            }),
+        )
+    } else {
+        None
+    };
+    let is_r5_hw_composed = cli_has_flag(rest, "--r5-hw-composed");
+    require_built(
+        !(nvme_queue_ssa.is_some() && !is_r5_hw_composed),
+        "E_PURE_OS_USAGE",
+        "--nvme-queue-ssa is only supported with --r5-hw-composed",
+    );
+    let pure_args = BuildPureNobleOsArgs {
+        output_path,
+        nvme_queue_ssa,
+    };
+    if is_r5_hw_composed {
+        emit_flagged_result(
+            run_build_pure_noble_os_r5_composed(&pure_args),
+            "built",
+            |e| (e.code.as_ref(), &e.message),
+        );
+        return;
+    }
+    let res = if cli_has_flag(rest, "--r5-hw") {
+        run_build_pure_noble_os_r5_hw(&pure_args)
+    } else {
+        run_build_pure_noble_os(&pure_args)
+    };
+    emit_flagged_result(res, "built", |e| (e.code.as_ref(), &e.message));
+}
+
+fn run_compile_aarch64_cli(rest: &[String]) {
+    let kernel_arg = cli_nonempty_val(rest, "--kernel");
+    let ssa_arg = cli_nonempty_val(rest, "--ssa");
+    let out_bin = cli_nonempty_path(rest, "--out-bin");
+    let out_json = cli_nonempty_path(rest, "--out-json");
+
+    let lowered = match (kernel_arg, ssa_arg) {
+        (Some(kname), None) => BuiltinAarch64Kernel::parse_strict(&kname)
+            .and_then(emit_builtin_aarch64_kernel)
+            .unwrap_or_else(|err| exit_a64_error("rejected", err.code(), err, 1)),
+        (None, Some(ssa_path)) => {
+            let ssa_src = std::fs::read_to_string(&ssa_path).unwrap_or_else(|err| {
+                exit_a64_error(
+                    "error",
+                    "E_A64_LOWER_IO",
+                    format!("failed to read `{ssa_path}`: {err}"),
+                    1,
+                )
+            });
+            let reg = CalleeRegistry::with_builtin_proved_kernels();
+            let prog = noble_ssa::nssa_store_world_ir::parse_store_world_ssa(&ssa_src, &reg)
+                .unwrap_or_else(|err| exit_a64_error("rejected", "E_A64_LOWER_PARSE", err, 1));
+            lower_nssa_to_aarch64(&prog)
+                .unwrap_or_else(|err| exit_a64_error("rejected", err.code(), err, 1))
+        }
+        _ => exit_a64_error(
+            "error",
+            "E_A64_LOWER_USAGE",
+            concat!(
+                "compile-aarch64 requires exactly one of --kernel <name> or ",
+                "--ssa <file.nssa> [--out-bin <path>] [--out-json <path>]"
+            ),
+            2,
+        ),
+    };
+
+    write_a64_opt_file(out_bin.as_deref(), &lowered.bytes);
+    let report = lowered.to_compile_report();
+    let pretty = serde_json::to_string_pretty(&report).unwrap_or_default();
+    write_a64_opt_file(out_json.as_deref(), pretty.as_bytes());
+    println!("{pretty}");
+}
+
+fn run_json_request_cli(args: &[String]) {
+    let input = if args.len() == 3 && args[1] == "--request" {
+        std::fs::read_to_string(&args[2]).unwrap_or_else(|e| exit_json_plain_error(e, 2))
+    } else {
+        read_stdin_or_plain_exit()
+    };
+    let req: LowerRequest = serde_json::from_str(&input)
+        .unwrap_or_else(|e| exit_json_plain_error(format!("invalid request: {e}"), 2));
+    emit_json_or_plain_exit(dispatch(req), false);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && args[1] == "--version" {
@@ -1583,39 +2768,23 @@ fn main() {
         println!("{}", noble_lower_usage_text());
         return;
     }
-    if args.get(1).map(String::as_str) == Some("evolve-passes") {
-        run_evolve_passes_cli(&args[2..]);
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("rep-transport-rsi") {
-        run_rep_transport_rsi_cli(&args[2..]);
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("opt-path-groupoid") {
-        run_opt_path_groupoid_cli(&args[2..]);
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("pack-multi-target") {
-        run_pack_multi_target_cli(&args[2..]);
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("publish-store") {
-        run_publish_store_cli(&args[2..]);
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("synth-check-nvme") {
-        noble_synth_check::main();
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("propagate-hash") {
-        noble_lower::propagate_hash::run_propagate_hash_cli(&args[2..]);
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("refinement-store")
-        && args.get(2).map(String::as_str) == Some("propagate-hash")
-    {
-        noble_lower::propagate_hash::run_propagate_hash_cli(&args[3..]);
-        return;
+    let rest = args.get(2..).unwrap_or(&[]);
+    match args.get(1).map(String::as_str) {
+        Some("evolve-passes") => return run_evolve_passes_cli(rest),
+        Some("rep-transport-rsi") => return run_rep_transport_rsi_cli(rest),
+        Some("opt-path-groupoid") => return run_opt_path_groupoid_cli(rest),
+        Some("pack-multi-target") => return run_pack_multi_target_cli(rest),
+        Some("publish-store") => return run_publish_store_cli(rest),
+        Some("synth-check-nvme") => return noble_synth_check::main(),
+        Some("propagate-hash") => {
+            return noble_lower::propagate_hash::run_propagate_hash_cli(rest);
+        }
+        Some("refinement-store") if args.get(2).map(String::as_str) == Some("propagate-hash") => {
+            return noble_lower::propagate_hash::run_propagate_hash_cli(
+                args.get(3..).unwrap_or(&[]),
+            );
+        }
+        _ => {}
     }
     if let Some(code) = try_dispatch_pcc_cli(&noble_os_port::StdHostIoPort::new(), &args) {
         if code != 0 {
@@ -1623,2434 +2792,96 @@ fn main() {
         }
         return;
     }
-    if args.get(1).map(String::as_str) == Some("compile-store-world-superopt") {
-        let rest = &args[2..];
-        let ssa_path = cli_arg_val(rest, "--ssa")
-            .or_else(|| cli_arg_val(rest, "--nssa"))
-            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
-            .map(PathBuf::from);
-        let Some(ssa_path) = ssa_path else {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "status": "error",
-                    "code": "E_USAGE",
-                    "error": "compile-store-world-superopt requires --ssa <FILE.nssa> [--out-elf <OUT.so>] [--out-bin <RAW.bin>] [--out-witness <WITNESS.json>] [--out-locations <LOCATIONS.json>] [--out-json <RECEIPT.json>] [--fn-name <SYM>]"
-                })
-            );
-            std::process::exit(2);
-        };
-        let out_elf = cli_arg_val(rest, "--out-elf").map(PathBuf::from);
-        let out_bin = cli_arg_val(rest, "--out-bin").map(PathBuf::from);
-        let out_witness = cli_arg_val(rest, "--out-witness").map(PathBuf::from);
-        let out_locations = cli_arg_val(rest, "--out-locations").map(PathBuf::from);
-        let out_json = cli_arg_val(rest, "--out-json").map(PathBuf::from);
-        let fn_name_override = cli_arg_val(rest, "--fn-name");
-
-        let ssa_src = match std::fs::read_to_string(&ssa_path) {
-            Ok(s) => s,
-            Err(e) => {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "error",
-                        "code": "E_SUPEROPT_IO",
-                        "error": format!("failed reading {}: {e}", ssa_path.display())
-                    })
-                );
-                std::process::exit(1);
-            }
-        };
-
-        let artifact = match compile_store_world_ssa_superopt(&ssa_src, fn_name_override.as_deref())
-        {
-            Ok(a) => a,
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status": "error", "code": err.code, "error": err.message})
-                );
-                std::process::exit(1);
-            }
-        };
-        let baseline = match compile_store_world_ssa_to_linked_elf(
-            &ssa_src,
-            fn_name_override.as_deref(),
-        ) {
-            Ok(b) => b,
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status": "error", "code": err.code, "error": err.message})
-                );
-                std::process::exit(1);
-            }
-        };
-
-        if let Some(ref p) = out_elf {
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-            }
-            if let Err(e) = std::fs::write(p, &artifact.elf_bytes) {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "error",
-                        "code": "E_SUPEROPT_IO",
-                        "error": format!("failed writing {}: {e}", p.display())
-                    })
-                );
-                std::process::exit(1);
-            }
-        }
-        if let Some(ref p) = out_bin {
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-            }
-            if let Err(e) = std::fs::write(p, &artifact.text_bytes) {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "error",
-                        "code": "E_SUPEROPT_IO",
-                        "error": format!("failed writing {}: {e}", p.display())
-                    })
-                );
-                std::process::exit(1);
-            }
-        }
-        if let Some(ref p) = out_witness {
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-            }
-            let witness_json = serde_json::to_string_pretty(&artifact.witness).unwrap_or_default();
-            if let Err(e) = std::fs::write(p, &witness_json) {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "error",
-                        "code": "E_SUPEROPT_IO",
-                        "error": format!("failed writing {}: {e}", p.display())
-                    })
-                );
-                std::process::exit(1);
-            }
-        }
-        if let Some(ref p) = out_locations {
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-            }
-            let locations_json = serde_json::to_string(&artifact.locations).unwrap_or_default();
-            if let Err(e) = std::fs::write(p, &locations_json) {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "error",
-                        "code": "E_SUPEROPT_IO",
-                        "error": format!("failed writing {}: {e}", p.display())
-                    })
-                );
-                std::process::exit(1);
-            }
-        }
-
-        let cli_out = build_superopt_cli_output(
-            &artifact,
-            baseline.caller_len,
-            baseline.frame_bytes,
-            SuperoptCliOutputs {
-                elf_path: out_elf.as_ref().map(|p| p.display().to_string()),
-                bin_path: out_bin.as_ref().map(|p| p.display().to_string()),
-                witness_path: out_witness.as_ref().map(|p| p.display().to_string()),
-                locations_path: out_locations.as_ref().map(|p| p.display().to_string()),
-            },
-        );
-        let out_str = serde_json::to_string_pretty(&cli_out).unwrap_or_default();
-        if let Some(ref p) = out_json {
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-            }
-            if let Err(e) = std::fs::write(p, &out_str) {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "error",
-                        "code": "E_SUPEROPT_IO",
-                        "error": format!("failed writing {}: {e}", p.display())
-                    })
-                );
-                std::process::exit(1);
-            }
-        }
-        println!("{out_str}");
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("compile-wasm") {
-        let rest = &args[2..];
-        let ssa_path = cli_arg_val(rest, "--ssa")
-            .or_else(|| cli_arg_val(rest, "--nssa"))
-            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
-            .map(PathBuf::from);
-        let out_wasm = cli_arg_val(rest, "--out")
-            .or_else(|| cli_arg_val(rest, "--out-wasm"))
-            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
-            .map(PathBuf::from);
-        let Some(ssa_path) = ssa_path else {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "status": "error",
-                    "code": "E_USAGE",
-                    "error": "compile-wasm requires --ssa <FILE.nssa> --out <OUT.wasm> [--min-pages N] [--max-pages N]"
-                })
-            );
-            std::process::exit(2);
-        };
-        let Some(out_wasm) = out_wasm else {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "status": "error",
-                    "code": "E_USAGE",
-                    "error": "compile-wasm requires --out <OUT.wasm>"
-                })
-            );
-            std::process::exit(2);
-        };
-        let min_pages: u32 = match cli_arg_val(rest, "--min-pages") {
-            Some(raw) => match raw.parse::<u32>() {
-                Ok(v) => v,
-                Err(e) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "status": "error",
-                            "code": "E_USAGE",
-                            "error": format!("invalid --min-pages `{raw}`: {e}")
-                        })
-                    );
-                    std::process::exit(2);
-                }
-            },
-            None => 1,
-        };
-        let max_pages: Option<u32> = match cli_arg_val(rest, "--max-pages") {
-            Some(raw) => match raw.parse::<u32>() {
-                Ok(v) => Some(v),
-                Err(e) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "status": "error",
-                            "code": "E_USAGE",
-                            "error": format!("invalid --max-pages `{raw}`: {e}")
-                        })
-                    );
-                    std::process::exit(2);
-                }
-            },
-            None => Some(4),
-        };
-        let src = match std::fs::read_to_string(&ssa_path) {
-            Ok(s) => s,
-            Err(e) => {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "error",
-                        "code": "E_IO",
-                        "error": format!("read {}: {e}", ssa_path.display())
-                    })
-                );
-                std::process::exit(1);
-            }
-        };
-        let opts =
-            match noble_lower::wasm_emit::WasmEmitOptions::defined_memory(min_pages, max_pages) {
-                Ok(o) => o,
-                Err(e) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "status": "error",
-                            "code": e.code,
-                            "error": e.message
-                        })
-                    );
-                    std::process::exit(1);
-                }
-            };
-        let art = match noble_lower::wasm_emit::lower_store_world_source_to_wasm(&src, &opts) {
-            Ok(a) => a,
-            Err(e) => {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "error",
-                        "code": e.code,
-                        "error": e.message
-                    })
-                );
-                std::process::exit(1);
-            }
-        };
-        if let Err(e) = noble_lower::wasm_emit::validate_wasm_module_bytes(
-            &art.wasm_bytes,
-            &noble_lower::wasm_emit::WasmImportPolicy::deny_all(),
-        ) {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "status": "error",
-                    "code": e.code,
-                    "error": e.message
-                })
-            );
-            std::process::exit(1);
-        }
-        if let Some(parent) = out_wasm.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-        }
-        if let Err(e) = std::fs::write(&out_wasm, &art.wasm_bytes) {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "status": "error",
-                    "code": "E_IO",
-                    "error": format!("write {}: {e}", out_wasm.display())
-                })
-            );
-            std::process::exit(1);
-        }
-        println!(
-            "{}",
-            serde_json::json!({
-                "status": "ok",
-                "fn_name": art.metadata.fn_name,
-                "ssa_blake3": art.metadata.ssa_blake3,
-                "out_wasm": out_wasm.display().to_string(),
-                "wasm_bytes": art.wasm_bytes.len(),
-                "wasm_raw_blake3": art.metadata.wasm_raw_blake3,
-                "wasm_artifact_blake3": art.metadata.wasm_artifact_blake3,
-                "verification_tier": art.metadata.verification_tier.canonical_name(),
-                "host_wasm_jit_outside_lean_tcb": art.metadata.host_wasm_jit_outside_lean_tcb
-            })
-        );
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("compile-store-world-regalloc") {
-        let rest = &args[2..];
-        let ssa_path = cli_arg_val(rest, "--ssa")
-            .or_else(|| cli_arg_val(rest, "--nssa"))
-            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
-            .map(PathBuf::from);
-        let Some(ssa_path) = ssa_path else {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "status": "error",
-                    "code": "E_USAGE",
-                    "error": "compile-store-world-regalloc requires --ssa <FILE.nssa> [--canonical-linked-pcc] [--callee-link-table <TABLE.json>] [--callee-store <STORE.json>] [--out-elf <OUT.so>] [--out-bin <RAW.bin>] [--out-alloc-map <MAP.json>] [--out-locations <LOCATIONS.json>] [--out-json <RECEIPT.json>] [--fn-name <SYM>]"
-                })
-            );
-            std::process::exit(2);
-        };
-        let canonical_linked_pcc = rest.iter().any(|a| a == "--canonical-linked-pcc");
-        let callee_link_table_path = cli_arg_val(rest, "--callee-link-table")
-            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
-            .map(PathBuf::from);
-        let callee_store_path = cli_arg_val(rest, "--callee-store")
-            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
-            .map(PathBuf::from);
-        if callee_link_table_path.is_some() && callee_store_path.is_some() {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "status": "error",
-                    "code": "E_USAGE",
-                    "error": "compile-store-world-regalloc accepts at most one of --callee-link-table or --callee-store"
-                })
-            );
-            std::process::exit(2);
-        }
-        let out_elf = cli_arg_val(rest, "--out-elf").map(PathBuf::from);
-        let out_bin = cli_arg_val(rest, "--out-bin").map(PathBuf::from);
-        let out_alloc_map = cli_arg_val(rest, "--out-alloc-map").map(PathBuf::from);
-        let out_locations = cli_arg_val(rest, "--out-locations").map(PathBuf::from);
-        let out_json = cli_arg_val(rest, "--out-json").map(PathBuf::from);
-        let fn_name_override = cli_arg_val(rest, "--fn-name");
-
-        let ssa_src = match std::fs::read_to_string(&ssa_path) {
-            Ok(s) => s,
-            Err(e) => {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "error",
-                        "code": "E_REGALLOC_IO",
-                        "error": format!("failed reading {}: {e}", ssa_path.display())
-                    })
-                );
-                std::process::exit(1);
-            }
-        };
-
-        if canonical_linked_pcc || callee_link_table_path.is_some() || callee_store_path.is_some() {
-            if out_locations.is_some() {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "error",
-                        "code": "E_USAGE",
-                        "error": "compile-store-world-regalloc --out-locations supports leaf builds only (no --canonical-linked-pcc, --callee-link-table or --callee-store)"
-                    })
-                );
-                std::process::exit(2);
-            }
-            let emit_mode = if canonical_linked_pcc {
-                RegallocEmitMode::CanonicalLinkedPcc
-            } else {
-                RegallocEmitMode::OptimizedLeaf
-            };
-            let (artifact, baseline_caller_len, baseline_linked_text_len, baseline_frame_bytes) =
-                if let Some(ref table_path) = callee_link_table_path {
-                    let link_table = match load_sw_link_input_table_from_path(table_path) {
-                        Ok(t) => t,
-                        Err(err) => {
-                            println!(
-                                "{}",
-                                serde_json::json!({"status": "error", "code": err.code, "error": err.message})
-                            );
-                            std::process::exit(1);
-                        }
-                    };
-                    let art = match compile_store_world_regalloc_ssa_with_link_table(
-                        &ssa_src,
-                        fn_name_override.as_deref(),
-                        &link_table,
-                        RegallocCalleeAbiKind::StackStoreWorld,
-                        emit_mode,
-                    ) {
-                        Ok(a) => a,
-                        Err(err) => {
-                            println!(
-                                "{}",
-                                serde_json::json!({"status": "error", "code": err.code, "error": err.message})
-                            );
-                            std::process::exit(1);
-                        }
-                    };
-                    let baseline = match compile_store_world_ssa_with_link_inputs(
-                        &ssa_src,
-                        fn_name_override.as_deref(),
-                        &link_table,
-                    ) {
-                        Ok(b) => b,
-                        Err(err) => {
-                            println!(
-                                "{}",
-                                serde_json::json!({"status": "error", "code": err.code, "error": err.message})
-                            );
-                            std::process::exit(1);
-                        }
-                    };
-                    (
-                        art,
-                        baseline.caller_len,
-                        baseline.linked_text_len,
-                        baseline.frame_bytes,
-                    )
-                } else if let Some(ref store_path) = callee_store_path {
-                    let sw_store = match StoreWorldCalleeStore::load_from_path(store_path) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            println!(
-                                "{}",
-                                serde_json::json!({"status": "error", "code": err.code, "error": err.message})
-                            );
-                            std::process::exit(1);
-                        }
-                    };
-                    let art = match compile_store_world_regalloc_ssa_with_store(
-                        &ssa_src,
-                        fn_name_override.as_deref(),
-                        Some(&sw_store),
-                        emit_mode,
-                    ) {
-                        Ok(a) => a,
-                        Err(err) => {
-                            println!(
-                                "{}",
-                                serde_json::json!({"status": "error", "code": err.code, "error": err.message})
-                            );
-                            std::process::exit(1);
-                        }
-                    };
-                    let baseline = match compile_store_world_ssa_with_sw_store(
-                        &ssa_src,
-                        fn_name_override.as_deref(),
-                        Some(&sw_store),
-                    ) {
-                        Ok(b) => b,
-                        Err(err) => {
-                            println!(
-                                "{}",
-                                serde_json::json!({"status": "error", "code": err.code, "error": err.message})
-                            );
-                            std::process::exit(1);
-                        }
-                    };
-                    (
-                        art,
-                        baseline.caller_len,
-                        baseline.linked_text_len,
-                        baseline.frame_bytes,
-                    )
-                } else {
-                    let art = match compile_store_world_regalloc_ssa_with_store(
-                        &ssa_src,
-                        fn_name_override.as_deref(),
-                        None,
-                        emit_mode,
-                    ) {
-                        Ok(a) => a,
-                        Err(err) => {
-                            println!(
-                                "{}",
-                                serde_json::json!({"status": "error", "code": err.code, "error": err.message})
-                            );
-                            std::process::exit(1);
-                        }
-                    };
-                    let baseline = match compile_store_world_ssa_to_linked_elf(
-                        &ssa_src,
-                        fn_name_override.as_deref(),
-                    ) {
-                        Ok(b) => b,
-                        Err(err) => {
-                            println!(
-                                "{}",
-                                serde_json::json!({"status": "error", "code": err.code, "error": err.message})
-                            );
-                            std::process::exit(1);
-                        }
-                    };
-                    (
-                        art,
-                        baseline.caller_len,
-                        baseline.linked_text_len,
-                        baseline.frame_bytes,
-                    )
-                };
-
-            if let Some(ref p) = out_elf {
-                if let Some(parent) = p.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                }
-                if let Err(e) = std::fs::write(p, &artifact.elf_bytes) {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "status": "error",
-                            "code": "E_REGALLOC_IO",
-                            "error": format!("failed writing {}: {e}", p.display())
-                        })
-                    );
-                    std::process::exit(1);
-                }
-            }
-            if let Some(ref p) = out_bin {
-                if let Some(parent) = p.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                }
-                if let Err(e) = std::fs::write(p, &artifact.linked_text_bytes) {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "status": "error",
-                            "code": "E_REGALLOC_IO",
-                            "error": format!("failed writing {}: {e}", p.display())
-                        })
-                    );
-                    std::process::exit(1);
-                }
-            }
-            if let Some(ref p) = out_alloc_map {
-                if let Some(parent) = p.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                }
-                let map_json = if let Some(ref linked_map) = artifact.linked_alloc_map {
-                    serde_json::to_string_pretty(linked_map).unwrap_or_default()
-                } else {
-                    serde_json::to_string_pretty(&artifact.alloc_map).unwrap_or_default()
-                };
-                if let Err(e) = std::fs::write(p, &map_json) {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "status": "error",
-                            "code": "E_REGALLOC_IO",
-                            "error": format!("failed writing {}: {e}", p.display())
-                        })
-                    );
-                    std::process::exit(1);
-                }
-            }
-
-            let cli_out = build_regalloc_linked_cli_output(
-                &artifact,
-                baseline_caller_len,
-                baseline_linked_text_len,
-                baseline_frame_bytes,
-                RegallocCliOutputs {
-                    elf_path: out_elf.as_ref().map(|p| p.display().to_string()),
-                    bin_path: out_bin.as_ref().map(|p| p.display().to_string()),
-                    alloc_map_path: out_alloc_map.as_ref().map(|p| p.display().to_string()),
-                    locations_path: None,
-                },
-            );
-            let out_str = serde_json::to_string_pretty(&cli_out).unwrap_or_default();
-            if let Some(ref p) = out_json {
-                if let Some(parent) = p.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                }
-                if let Err(e) = std::fs::write(p, &out_str) {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "status": "error",
-                            "code": "E_REGALLOC_IO",
-                            "error": format!("failed writing {}: {e}", p.display())
-                        })
-                    );
-                    std::process::exit(1);
-                }
-            }
-            println!("{out_str}");
-            return;
-        }
-
-        let artifact = match compile_store_world_ssa_regalloc(&ssa_src, fn_name_override.as_deref())
-        {
-            Ok(a) => a,
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status": "error", "code": err.code, "error": err.message})
-                );
-                std::process::exit(1);
-            }
-        };
-        let baseline = match compile_store_world_ssa_to_linked_elf(
-            &ssa_src,
-            fn_name_override.as_deref(),
-        ) {
-            Ok(b) => b,
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status": "error", "code": err.code, "error": err.message})
-                );
-                std::process::exit(1);
-            }
-        };
-
-        if let Some(ref p) = out_elf {
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-            }
-            if let Err(e) = std::fs::write(p, &artifact.elf_bytes) {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "error",
-                        "code": "E_REGALLOC_IO",
-                        "error": format!("failed writing {}: {e}", p.display())
-                    })
-                );
-                std::process::exit(1);
-            }
-        }
-        if let Some(ref p) = out_bin {
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-            }
-            if let Err(e) = std::fs::write(p, &artifact.text_bytes) {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "error",
-                        "code": "E_REGALLOC_IO",
-                        "error": format!("failed writing {}: {e}", p.display())
-                    })
-                );
-                std::process::exit(1);
-            }
-        }
-        if let Some(ref p) = out_alloc_map {
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-            }
-            let map_json = serde_json::to_string_pretty(&artifact.alloc_map).unwrap_or_default();
-            if let Err(e) = std::fs::write(p, &map_json) {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "error",
-                        "code": "E_REGALLOC_IO",
-                        "error": format!("failed writing {}: {e}", p.display())
-                    })
-                );
-                std::process::exit(1);
-            }
-        }
-        if let Some(ref p) = out_locations {
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-            }
-            let locations_json = serde_json::to_string(&artifact.locations).unwrap_or_default();
-            if let Err(e) = std::fs::write(p, &locations_json) {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "error",
-                        "code": "E_REGALLOC_IO",
-                        "error": format!("failed writing {}: {e}", p.display())
-                    })
-                );
-                std::process::exit(1);
-            }
-        }
-
-        let cli_out = build_regalloc_cli_output(
-            &artifact,
-            baseline.caller_len,
-            baseline.frame_bytes,
-            RegallocCliOutputs {
-                elf_path: out_elf.as_ref().map(|p| p.display().to_string()),
-                bin_path: out_bin.as_ref().map(|p| p.display().to_string()),
-                alloc_map_path: out_alloc_map.as_ref().map(|p| p.display().to_string()),
-                locations_path: out_locations.as_ref().map(|p| p.display().to_string()),
-            },
-        );
-        let out_str = serde_json::to_string_pretty(&cli_out).unwrap_or_default();
-        if let Some(ref p) = out_json {
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-            }
-            if let Err(e) = std::fs::write(p, &out_str) {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "error",
-                        "code": "E_REGALLOC_IO",
-                        "error": format!("failed writing {}: {e}", p.display())
-                    })
-                );
-                std::process::exit(1);
-            }
-        }
-        println!("{out_str}");
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("compile-store-world") {
-        let rest = &args[2..];
-        let ssa_path = cli_arg_val(rest, "--ssa")
-            .or_else(|| cli_arg_val(rest, "--nssa"))
-            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
-            .map(PathBuf::from);
-        let program_raw =
-            cli_arg_val(rest, "--program").filter(|p| !p.trim().is_empty() && !p.starts_with("--"));
-        if ssa_path.is_some() == program_raw.is_some() {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "status": "error",
-                    "code": "E_USAGE",
-                    "error": "compile-store-world requires exactly one of --ssa <FILE.nssa> or --program <wire_echo_be|kv_wire_tx> [--callee-store <DIR_OR_JSON>] [--out-elf <OUT.so>] [--out-witness <WITNESS.json>] [--out-bin <RAW.bin>] [--out-json <RECEIPT.json>] [--fn-name <SYM>]"
-                })
-            );
-            std::process::exit(2);
-        }
-        let callee_store_path = cli_arg_val(rest, "--callee-store").map(PathBuf::from);
-        let out_elf = cli_arg_val(rest, "--out-elf").map(PathBuf::from);
-        let out_witness = cli_arg_val(rest, "--out-witness").map(PathBuf::from);
-        let out_bin = cli_arg_val(rest, "--out-bin").map(PathBuf::from);
-        let out_json = cli_arg_val(rest, "--out-json").map(PathBuf::from);
-        let fn_name_override = cli_arg_val(rest, "--fn-name");
-
-        let sw_store = match callee_store_path {
-            Some(ref p) => match StoreWorldCalleeStore::load_from_path(p) {
-                Ok(s) => Some(s),
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status": "error", "code": err.code, "error": err.message})
-                    );
-                    std::process::exit(1);
-                }
-            },
-            None => None,
-        };
-
-        let artifact = if let Some(ref sp) = ssa_path {
-            let ssa_src = match std::fs::read_to_string(sp) {
-                Ok(s) => s,
-                Err(e) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status": "error", "code": "E_STORE_WORLD_IO", "error": format!("failed reading {}: {e}", sp.display())})
-                    );
-                    std::process::exit(1);
-                }
-            };
-            match compile_store_world_ssa_with_sw_store(
-                &ssa_src,
-                fn_name_override.as_deref(),
-                sw_store.as_ref(),
-            ) {
-                Ok(a) => a,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status": "error", "code": err.code, "error": err.message})
-                    );
-                    std::process::exit(1);
-                }
-            }
-        } else {
-            let kind = match StoreWorldProgramKind::parse_cli(program_raw.as_deref().unwrap_or(""))
-            {
-                Ok(k) => k,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status": "error", "code": err.code, "error": err.message})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            match compile_store_world_program(kind, fn_name_override.as_deref()) {
-                Ok(a) => a,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status": "error", "code": err.code, "error": err.message})
-                    );
-                    std::process::exit(1);
-                }
-            }
-        };
-        if let Some(ref p) = out_elf {
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-            }
-            if let Err(e) = std::fs::write(p, &artifact.elf_bytes) {
-                println!(
-                    "{}",
-                    serde_json::json!({"status": "error", "code": "E_STORE_WORLD_IO", "error": format!("failed writing {}: {e}", p.display())})
-                );
-                std::process::exit(1);
-            }
-        }
-        if let Some(ref p) = out_bin {
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-            }
-            if let Err(e) = std::fs::write(p, &artifact.linked_text_bytes) {
-                println!(
-                    "{}",
-                    serde_json::json!({"status": "error", "code": "E_STORE_WORLD_IO", "error": format!("failed writing {}: {e}", p.display())})
-                );
-                std::process::exit(1);
-            }
-        }
-        if let Some(ref p) = out_witness {
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-            }
-            let wjson = serde_json::to_string_pretty(&artifact.witness).unwrap_or_default();
-            if let Err(e) = std::fs::write(p, &wjson) {
-                println!(
-                    "{}",
-                    serde_json::json!({"status": "error", "code": "E_STORE_WORLD_IO", "error": format!("failed writing {}: {e}", p.display())})
-                );
-                std::process::exit(1);
-            }
-        }
-        let receipt = serde_json::json!({
-            "schema": "noble-lower-compile-store-world/v1",
-            "status": "ok",
-            "trust_role": "untrusted_compiler_zero_lean_emission",
-            "artifact": artifact,
-            "diagnostic_linked_text_hex": store_world_text_hex_diagnostic(&artifact),
-            "outputs": {
-                "elf_path": out_elf.as_ref().map(|p| p.display().to_string()),
-                "bin_path": out_bin.as_ref().map(|p| p.display().to_string()),
-                "witness_path": out_witness.as_ref().map(|p| p.display().to_string()),
-            }
-        });
-        let receipt_str = serde_json::to_string_pretty(&receipt).unwrap_or_default();
-        if let Some(ref p) = out_json {
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-            }
-            if let Err(e) = std::fs::write(p, &receipt_str) {
-                println!(
-                    "{}",
-                    serde_json::json!({"status": "error", "code": "E_STORE_WORLD_IO", "error": format!("failed writing {}: {e}", p.display())})
-                );
-                std::process::exit(1);
-            }
-        }
-        println!("{receipt_str}");
-        return;
-    }
-    if matches!(
-        args.get(1).map(String::as_str),
-        Some("compile-linked-call") | Some("lower-call")
-    ) {
-        let rest = &args[2..];
-        let nssa_path = match cli_arg_val(rest, "--nssa").or_else(|| cli_arg_val(rest, "--ssa")) {
-            Some(p) => PathBuf::from(p),
-            None => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","code":"E_USAGE","error":"compile-linked-call requires --nssa <FILE.nssa> --out-elf <OUT.so> --out-witness <WITNESS.json> [--contract-impl <CONTRACT>=<IMPL>] [--callee-store <STORE.json>] [--out-json <RECEIPT.json>]"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let out_elf = cli_arg_val(rest, "--out-elf").map(PathBuf::from);
-        let out_witness = cli_arg_val(rest, "--out-witness").map(PathBuf::from);
-        let out_json = cli_arg_val(rest, "--out-json").map(PathBuf::from);
-        let callee_store = cli_arg_val(rest, "--callee-store").map(PathBuf::from);
-        let contract_impls = match parse_contract_impl_flags(rest) {
-            Ok(m) => m,
-            Err(msg) => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","code":"E_USAGE","error":msg})
-                );
-                std::process::exit(2);
-            }
-        };
-
-        let source = match std::fs::read_to_string(&nssa_path) {
-            Ok(s) => s,
-            Err(e) => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","code":"E_CALL_IO","error": format!("failed reading {}: {e}", nssa_path.display())})
-                );
-                std::process::exit(1);
-            }
-        };
-        let reg = match CalleeRegistry::with_builtin_and_store(callee_store.as_deref()) {
-            Ok(r) => r,
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","code":err.code,"error":err.message})
-                );
-                std::process::exit(1);
-            }
-        };
-        let parsed = match parse_nssa_call_fn_with_contract_impls(&source, &reg, &contract_impls) {
-            Ok(p) => p,
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","code":err.code,"error":err.message})
-                );
-                std::process::exit(1);
-            }
-        };
-        let artifact = match compile_and_link_scalar_call(&parsed) {
-            Ok(a) => a,
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","code":err.code,"error":err.message})
-                );
-                std::process::exit(1);
-            }
-        };
-        if let Some(ref p) = out_elf {
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-            }
-            if let Err(e) = std::fs::write(p, &artifact.elf_bytes) {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","code":"E_CALL_IO","error": format!("failed writing {}: {e}", p.display())})
-                );
-                std::process::exit(1);
-            }
-        }
-        if let Some(ref p) = out_witness {
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-            }
-            let wjson = serde_json::to_string_pretty(&artifact.witness).unwrap_or_default();
-            if let Err(e) = std::fs::write(p, &wjson) {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","code":"E_CALL_IO","error": format!("failed writing {}: {e}", p.display())})
-                );
-                std::process::exit(1);
-            }
-        }
-        let receipt = serde_json::json!({
-            "schema": "noble-lower-compile-linked-call/v1",
-            "status": "ok",
-            "trust_role": "untrusted_compiler_zero_lean_emission",
-            "source_path": nssa_path.display().to_string(),
-            "artifact": artifact,
-            "diagnostic_linked_text_hex": linked_text_hex_diagnostic(&artifact),
-            "outputs": {
-                "elf_path": out_elf.as_ref().map(|p| p.display().to_string()),
-                "witness_path": out_witness.as_ref().map(|p| p.display().to_string()),
-            }
-        });
-        let receipt_str = serde_json::to_string_pretty(&receipt).unwrap_or_default();
-        if let Some(ref p) = out_json {
-            if let Err(e) = std::fs::write(p, &receipt_str) {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","code":"E_CALL_IO","error": format!("failed writing {}: {e}", p.display())})
-                );
-                std::process::exit(1);
-            }
-        }
-        println!("{receipt_str}");
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("eval-linked-call") {
-        let rest = &args[2..];
-        let nssa_path = match cli_arg_val(rest, "--nssa").or_else(|| cli_arg_val(rest, "--ssa")) {
-            Some(p) => PathBuf::from(p),
-            None => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","code":"E_USAGE","error":"eval-linked-call requires --nssa <FILE.nssa> --mem-hex <HEX> --args <a0,a1,a2,a3> [--callee-store <STORE.json>]"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let mem_hex = cli_arg_val(rest, "--mem-hex").unwrap_or_default();
-        let args_raw = cli_arg_val(rest, "--args").unwrap_or_default();
-        let callee_store = cli_arg_val(rest, "--callee-store").map(PathBuf::from);
-        let contract_impls = match parse_contract_impl_flags(rest) {
-            Ok(m) => m,
-            Err(msg) => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","code":"E_USAGE","error":msg})
-                );
-                std::process::exit(2);
-            }
-        };
-        let mut call_args = [0u64; 4];
-        for (idx, tok) in args_raw.split(',').enumerate() {
-            if idx >= 4 {
-                break;
-            }
-            let t = tok.trim();
-            if !t.is_empty() {
-                let parsed_u64 = if let Some(h) = t.strip_prefix("0x") {
-                    u64::from_str_radix(h, 16)
-                } else {
-                    t.parse::<u64>()
-                };
-                match parsed_u64 {
-                    Ok(v) => call_args[idx] = v,
-                    Err(_) => {
-                        println!(
-                            "{}",
-                            serde_json::json!({"status":"error","code":"E_CALL_CLI","error": format!("invalid arg `{t}`")})
-                        );
-                        std::process::exit(2);
-                    }
-                }
-            }
-        }
-        let source = match std::fs::read_to_string(&nssa_path) {
-            Ok(s) => s,
-            Err(e) => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","code":"E_CALL_IO","error": format!("failed reading {}: {e}", nssa_path.display())})
-                );
-                std::process::exit(1);
-            }
-        };
-        let mut mem = match hex_to_bytes(&mem_hex) {
-            Ok(m) => m,
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","code":err.code,"error":err.message})
-                );
-                std::process::exit(1);
-            }
-        };
-        let reg = match CalleeRegistry::with_builtin_and_store(callee_store.as_deref()) {
-            Ok(r) => r,
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","code":err.code,"error":err.message})
-                );
-                std::process::exit(1);
-            }
-        };
-        let parsed = match parse_nssa_call_fn_with_contract_impls(&source, &reg, &contract_impls) {
-            Ok(p) => p,
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","code":err.code,"error":err.message})
-                );
-                std::process::exit(1);
-            }
-        };
-        match eval_scalar_call_fn(&parsed, call_args, &mut mem) {
-            Ok(ret) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "status": "ok",
-                        "fn_name": parsed.fn_name,
-                        "depth": parsed.depth,
-                        "ret_u64": ret,
-                        "ret_u64_str": ret.to_string(),
-                        "ret_hex": format!("0x{ret:016x}"),
-                    }))
-                    .unwrap_or_default()
-                );
-            }
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","code":err.code,"error":err.message})
-                );
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("linked-callee-registry") {
-        let rest = &args[2..];
-        let callee_store = cli_arg_val(rest, "--callee-store").map(PathBuf::from);
-        let reg = match CalleeRegistry::with_builtin_and_store(callee_store.as_deref()) {
-            Ok(r) => r,
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","code":err.code,"error":err.message})
-                );
-                std::process::exit(1);
-            }
-        };
-        let entries: Vec<_> = reg
-            .all()
-            .iter()
-            .map(|r| {
-                serde_json::json!({
-                    "canonical_name": r.canonical_name,
-                    "depth": r.depth,
-                    "lean_contract_ident": r.lean_contract_ident,
-                    "ssa_blake3": r.ssa_blake3,
-                    "raw_text_blake3": r.raw_text_blake3,
-                    "text_blake3": r.text_blake3,
-                    "byte_len": r.text_bytes.len(),
-                    "arity": r.arity,
-                    "static_stack_bytes": r.static_stack_bytes,
-                    "memory_effect": r.memory_effect,
-                })
-            })
-            .collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "schema": "noble-nssa1-callee-registry/v1",
-                "count": entries.len(),
-                "callees": entries,
-            }))
-            .unwrap_or_default()
-        );
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("build-ffi") {
-        let rest = &args[2..];
-        let nssa_path = match rest.first().filter(|s| !s.starts_with("--")) {
-            Some(p) => PathBuf::from(p),
-            None => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","error":"build-ffi requires <INPUT.nssa>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let out_dir = match cli_arg_val(rest, "--out-dir") {
-            Some(p) => PathBuf::from(p),
-            None => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","error":"build-ffi requires --out-dir <DIR>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let lib_name = cli_arg_val(rest, "--lib-name");
-        let fargs = BuildFfiArgs {
-            nssa_path,
-            out_dir,
-            lib_name,
-        };
-        match run_build_ffi(&fargs) {
-            Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
-            Err(e) => {
-                println!("{}", serde_json::json!({"status": "error", "error": e}));
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("merkle-hash") {
-        let rest = &args[2..];
-        let nssa_path = match rest.first().filter(|s| !s.starts_with("--")) {
-            Some(p) => PathBuf::from(p),
-            None => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","error":"merkle-hash requires <FILE.nssa>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let src = match std::fs::read_to_string(&nssa_path) {
-            Ok(s) => s,
-            Err(e) => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","error": format!("failed reading {}: {e}", nssa_path.display())})
-                );
-                std::process::exit(1);
-            }
-        };
-        match hash_nssa_source(&src) {
-            Ok(report) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).unwrap_or_default()
-                );
-            }
-            Err(e) => {
-                println!("{}", serde_json::json!({"status": "error", "error": e}));
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("build-nssa") {
-        let rest = &args[2..];
-        let nssa_path = match rest.first().filter(|s| !s.starts_with("--")) {
-            Some(p) => PathBuf::from(p),
-            None => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","error":"build-nssa requires <FILE.nssa>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let entry_name = match cli_arg_val(rest, "--entry") {
-            Some(e) => e,
-            None => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","error":"build-nssa requires --entry <FN>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let out_dir = match cli_arg_val(rest, "--out-dir") {
-            Some(p) => PathBuf::from(p),
-            None => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","error":"build-nssa requires --out-dir <DIR>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let no_libc = cli_has_flag(rest, "--no-libc");
-        let stream_io = cli_has_flag(rest, "--stream-io");
-        let debug_dwarf = cli_has_flag(rest, "--debug-dwarf");
-        let nargs = BuildNssaArgs {
-            nssa_path,
-            entry_name,
-            out_dir,
-            no_libc,
-            stream_io,
-            debug_dwarf,
-        };
-        match run_build_nssa(&nargs) {
-            Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
-            Err(e) => {
-                println!("{}", serde_json::json!({"status": "error", "error": e}));
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
     // (Retired research-only lsp / check / rwkv7 subcommands with crates/noble-research)
-    if args.get(1).map(String::as_str) == Some("crossover-search") {
-        let rest = &args[2..];
-        let input = if let Some(req_path) = cli_arg_val(rest, "--request") {
-            match std::fs::read_to_string(&req_path) {
-                Ok(s) => s,
-                Err(e) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status": "error", "error": format!("failed reading {req_path}: {e}")})
-                    );
-                    std::process::exit(2);
-                }
-            }
-        } else if cli_has_flag(rest, "--request") {
-            println!(
-                "{}",
-                serde_json::json!({"status": "error", "error": "crossover-search --request requires <REQ.json>"})
-            );
-            std::process::exit(2);
-        } else {
-            let mut buf = String::new();
-            if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
-                println!(
-                    "{}",
-                    serde_json::json!({"status": "error", "error": e.to_string()})
-                );
-                std::process::exit(2);
-            }
-            buf
-        };
-        let req: CrossoverSearchRequest = match serde_json::from_str(&input) {
-            Ok(r) => r,
-            Err(e) => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status": "error", "error": format!("invalid crossover-search request: {e}")})
-                );
-                std::process::exit(2);
-            }
-        };
-        match run_crossover_search(&req) {
-            Ok(res) => println!("{}", serde_json::to_string(&res).unwrap_or_default()),
-            Err(e) => {
-                println!("{}", serde_json::json!({"status": "error", "error": e}));
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("emit-avx2-pcc") {
-        let rest = &args[2..];
-        let ssa_path = match cli_arg_val(rest, "--ssa") {
-            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-            _ => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-avx2-pcc requires --ssa <PATH> --fn <FN_NAME> --out-elf <PATH>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let fn_name = match cli_arg_val(rest, "--fn") {
-            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => p,
-            _ => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-avx2-pcc requires --fn <FN_NAME>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let out_elf_path = match cli_arg_val(rest, "--out-elf") {
-            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-            _ => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-avx2-pcc requires --out-elf <PATH>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let eargs = EmitAvx2PccArgs {
-            ssa_path,
-            fn_name,
-            out_elf_path,
-        };
-        match run_emit_avx2_pcc(&eargs) {
-            Ok(receipt) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&receipt).unwrap_or_default()
-                );
-            }
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "status": "rejected",
-                        "compiled": false,
-                        "error_code": err.code,
-                        "error": err.message,
-                    }))
-                    .unwrap_or_default()
-                );
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("emit-literal-find-avx2") {
-        let rest = &args[2..];
-        let flag = |name: &str| {
-            cli_arg_val(rest, name).filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
-        };
-        let Some(ssa_path) = flag("--ssa").map(PathBuf::from) else {
-            println!(
-                "{}",
-                serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-literal-find-avx2 requires --ssa <FILE.nssa> [--fn-name <SYM>] [--out-elf <OUT.so>] [--out-bin <RAW.bin>]"})
-            );
-            std::process::exit(2);
-        };
-        let eargs = EmitLiteralFindAvx2Args {
-            ssa_path,
-            fn_name: flag("--fn-name"),
-            out_elf: flag("--out-elf").map(PathBuf::from),
-            out_bin: flag("--out-bin").map(PathBuf::from),
-        };
-        match run_emit_literal_find_avx2(&eargs) {
-            Ok(receipt) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&receipt).unwrap_or_default()
-                );
-            }
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "status": "rejected",
-                        "compiled": false,
-                        "error_code": err.code,
-                        "error": err.message,
-                    }))
-                    .unwrap_or_default()
-                );
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("emit-resp-index-pcc") {
-        let rest = &args[2..];
-        let ssa_path = match cli_arg_val(rest, "--ssa") {
-            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-            _ => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-resp-index-pcc requires --ssa <PATH> --fn <FN_NAME> --out-elf <PATH>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let fn_name = match cli_arg_val(rest, "--fn") {
-            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => p,
-            _ => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-resp-index-pcc requires --fn <FN_NAME>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let out_elf_path = match cli_arg_val(rest, "--out-elf") {
-            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-            _ => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-resp-index-pcc requires --out-elf <PATH>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let eargs = EmitRespIndexPccArgs {
-            ssa_path,
-            fn_name,
-            out_elf_path,
-        };
-        match run_emit_resp_index_pcc(&eargs) {
-            Ok(receipt) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&receipt).unwrap_or_default()
-                );
-            }
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "status": "rejected",
-                        "compiled": false,
-                        "error_code": err.code,
-                        "error": err.message,
-                    }))
-                    .unwrap_or_default()
-                );
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("emit-avx512-pcc") {
-        let rest = &args[2..];
-        let ssa_path = match cli_arg_val(rest, "--ssa") {
-            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-            _ => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-avx512-pcc requires --ssa <PATH> --fn <FN_NAME> --out-elf <PATH>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let fn_name = match cli_arg_val(rest, "--fn") {
-            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => p,
-            _ => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-avx512-pcc requires --fn <FN_NAME>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let out_elf_path = match cli_arg_val(rest, "--out-elf") {
-            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-            _ => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-avx512-pcc requires --out-elf <PATH>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let eargs = EmitAvx512PccArgs {
-            ssa_path,
-            fn_name,
-            out_elf_path,
-        };
-        match run_emit_avx512_pcc(&eargs) {
-            Ok(receipt) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&receipt).unwrap_or_default()
-                );
-            }
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "status": "rejected",
-                        "compiled": false,
-                        "error_code": err.code,
-                        "error": err.message,
-                    }))
-                    .unwrap_or_default()
-                );
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("emit-fnv1a-pcc") {
-        let rest = &args[2..];
-        let ssa_path = match cli_arg_val(rest, "--ssa") {
-            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-            _ => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-fnv1a-pcc requires --ssa <PATH> --fn <FN_NAME> --out-elf <PATH>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let fn_name = match cli_arg_val(rest, "--fn") {
-            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => p,
-            _ => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-fnv1a-pcc requires --fn <FN_NAME>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let out_elf_path = match cli_arg_val(rest, "--out-elf") {
-            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-            _ => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-fnv1a-pcc requires --out-elf <PATH>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        match run_emit_fnv1a_pcc(&EmitFnv1aPccArgs {
-            ssa_path,
-            fn_name,
-            out_elf_path,
-        }) {
-            Ok(receipt) => println!(
-                "{}",
-                serde_json::to_string_pretty(&receipt).unwrap_or_default()
-            ),
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "status": "rejected",
-                        "compiled": false,
-                        "error_code": err.code,
-                        "error": err.message,
-                    }))
-                    .unwrap_or_default()
-                );
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("emit-rfc1071-cksum-pcc") {
-        let rest = &args[2..];
-        let ssa_path = match cli_arg_val(rest, "--ssa") {
-            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-            _ => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-rfc1071-cksum-pcc requires --ssa <PATH> --fn <FN_NAME> --out-elf <PATH>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let fn_name = match cli_arg_val(rest, "--fn") {
-            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => p,
-            _ => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-rfc1071-cksum-pcc requires --fn <FN_NAME>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let out_elf_path = match cli_arg_val(rest, "--out-elf") {
-            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-            _ => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-rfc1071-cksum-pcc requires --out-elf <PATH>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        match run_emit_rfc1071_cksum_pcc(&EmitRfc1071CksumPccArgs {
-            ssa_path,
-            fn_name,
-            out_elf_path,
-        }) {
-            Ok(receipt) => println!(
-                "{}",
-                serde_json::to_string_pretty(&receipt).unwrap_or_default()
-            ),
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "status": "rejected",
-                        "compiled": false,
-                        "error_code": err.code,
-                        "error": err.message,
-                    }))
-                    .unwrap_or_default()
-                );
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("emit-bytes-eq-pcc") {
-        let rest = &args[2..];
-        let ssa_path = match cli_arg_val(rest, "--ssa") {
-            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-            _ => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-bytes-eq-pcc requires --ssa <PATH> --fn <FN_NAME> --out-elf <PATH>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let fn_name = match cli_arg_val(rest, "--fn") {
-            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => p,
-            _ => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-bytes-eq-pcc requires --fn <FN_NAME>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let out_elf_path = match cli_arg_val(rest, "--out-elf") {
-            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-            _ => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-bytes-eq-pcc requires --out-elf <PATH>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        match run_emit_bytes_eq_pcc(&EmitBytesEqPccArgs {
-            ssa_path,
-            fn_name,
-            out_elf_path,
-        }) {
-            Ok(receipt) => println!(
-                "{}",
-                serde_json::to_string_pretty(&receipt).unwrap_or_default()
-            ),
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "status": "rejected",
-                        "compiled": false,
-                        "error_code": err.code,
-                        "error": err.message,
-                    }))
-                    .unwrap_or_default()
-                );
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-    if matches!(
-        args.get(1).map(String::as_str),
-        Some("build-unikernel" | "build-pvh-unikernel")
-    ) {
-        let rest = &args[2..];
-        let fnv1a_pcc_path = cli_arg_val(rest, "--fnv1a-pcc")
-            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
-            .map(PathBuf::from);
-        let fnv1a_expected_blake3 = cli_arg_val(rest, "--fnv1a-expected-blake3")
-            .filter(|h| !h.trim().is_empty() && !h.starts_with("--"));
-        let fnv1a_fn_name =
-            cli_arg_val(rest, "--fnv1a-fn").unwrap_or_else(|| DEFAULT_FNV1A_FN.to_string());
-        let bytes_eq_pcc_path = cli_arg_val(rest, "--bytes-eq-pcc")
-            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
-            .map(PathBuf::from);
-        let bytes_eq_expected_blake3 = cli_arg_val(rest, "--bytes-eq-expected-blake3")
-            .filter(|h| !h.trim().is_empty() && !h.starts_with("--"));
-        let bytes_eq_fn_name =
-            cli_arg_val(rest, "--bytes-eq-fn").unwrap_or_else(|| DEFAULT_BYTES_EQ_FN.to_string());
-        let cksum_pcc_path = cli_arg_val(rest, "--cksum-pcc")
-            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
-            .map(PathBuf::from);
-        let cksum_expected_blake3 = cli_arg_val(rest, "--cksum-expected-blake3")
-            .filter(|h| !h.trim().is_empty() && !h.starts_with("--"));
-        let cksum_fn_name =
-            cli_arg_val(rest, "--cksum-fn").unwrap_or_else(|| DEFAULT_CKSUM_FN.to_string());
-        let virtio_consume_pcc_path = cli_arg_val(rest, "--virtio-consume-pcc")
-            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
-            .map(PathBuf::from);
-        let virtio_consume_expected_blake3 = cli_arg_val(rest, "--virtio-consume-expected-blake3")
-            .filter(|h| !h.trim().is_empty() && !h.starts_with("--"));
-        let virtio_consume_fn_name = cli_arg_val(rest, "--virtio-consume-fn")
-            .unwrap_or_else(|| DEFAULT_VIRTIO_CONSUME_FN.to_string());
-        let virtio_recycle_pcc_path = cli_arg_val(rest, "--virtio-recycle-pcc")
-            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
-            .map(PathBuf::from);
-        let virtio_recycle_expected_blake3 = cli_arg_val(rest, "--virtio-recycle-expected-blake3")
-            .filter(|h| !h.trim().is_empty() && !h.starts_with("--"));
-        let virtio_recycle_fn_name = cli_arg_val(rest, "--virtio-recycle-fn")
-            .unwrap_or_else(|| DEFAULT_VIRTIO_RECYCLE_FN.to_string());
-        let virtio_tx_reclaim_pcc_path = cli_arg_val(rest, "--virtio-tx-reclaim-pcc")
-            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
-            .map(PathBuf::from);
-        let virtio_tx_reclaim_expected_blake3 =
-            cli_arg_val(rest, "--virtio-tx-reclaim-expected-blake3")
-                .filter(|h| !h.trim().is_empty() && !h.starts_with("--"));
-        let virtio_tx_reclaim_fn_name = cli_arg_val(rest, "--virtio-tx-reclaim-fn")
-            .unwrap_or_else(|| DEFAULT_VIRTIO_TX_RECLAIM_FN.to_string());
-        let virtio_tx_submit_pcc_path = cli_arg_val(rest, "--virtio-tx-submit-pcc")
-            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
-            .map(PathBuf::from);
-        let virtio_tx_submit_expected_blake3 =
-            cli_arg_val(rest, "--virtio-tx-submit-expected-blake3")
-                .filter(|h| !h.trim().is_empty() && !h.starts_with("--"));
-        let virtio_tx_submit_fn_name = cli_arg_val(rest, "--virtio-tx-submit-fn")
-            .unwrap_or_else(|| DEFAULT_VIRTIO_TX_SUBMIT_FN.to_string());
-        let resp_cmd_router_pcc_path = cli_arg_val(rest, "--resp-cmd-router-elf")
-            .or_else(|| cli_arg_val(rest, "--resp-cmd-router-pcc"))
-            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
-            .map(PathBuf::from);
-        let resp_cmd_router_expected_blake3 =
-            cli_arg_val(rest, "--resp-cmd-router-expected-blake3")
-                .filter(|h| !h.trim().is_empty() && !h.starts_with("--"));
-        let resp_cmd_router_fn_name = cli_arg_val(rest, "--resp-cmd-router-fn")
-            .unwrap_or_else(|| DEFAULT_RESP_CMD_ROUTER_FN.to_string());
-        let is_4kernel_cli = fnv1a_pcc_path.is_some()
-            || bytes_eq_pcc_path.is_some()
-            || cksum_pcc_path.is_some()
-            || virtio_consume_pcc_path.is_some()
-            || virtio_recycle_pcc_path.is_some()
-            || virtio_tx_reclaim_pcc_path.is_some()
-            || virtio_tx_submit_pcc_path.is_some()
-            || resp_cmd_router_pcc_path.is_some();
-
-        let k1_pcc_path = cli_arg_val(rest, "--k1-pcc")
-            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
-            .map(PathBuf::from);
-        let k1_expected_blake3 = cli_arg_val(rest, "--k1-expected-blake3")
-            .filter(|h| !h.trim().is_empty() && !h.starts_with("--"));
-        let k5_pcc_path = cli_arg_val(rest, "--k5-pcc")
-            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
-            .map(PathBuf::from);
-        let k5_expected_blake3 = cli_arg_val(rest, "--k5-expected-blake3")
-            .filter(|h| !h.trim().is_empty() && !h.starts_with("--"));
-
-        if !is_4kernel_cli {
-            if k1_pcc_path.is_none() {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","built":false,"error_code":"E_UNIKERNEL_USAGE","error":"build-unikernel requires --k1-pcc <PATH> --k1-expected-blake3 <HEX> --k5-pcc <PATH> --k5-expected-blake3 <HEX> --output <PATH> [--mode <selftest|resp-server>] [--diagnostic-mode <normal|wx-write-fault|wx-write-fault-page1|guard-read-fault|tamper-rx-hash|stub-indexer|stub-cksum|stub-virtio-consume|stub-cmd-router|tamper-resp-cmd-router>] [--clang <PATH>] [--lld <PATH>]"})
-                );
-                std::process::exit(2);
-            }
-            if k1_expected_blake3.is_none() {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","built":false,"error_code":"E_UNIKERNEL_USAGE","error":"build-unikernel requires --k1-expected-blake3 <HEX>"})
-                );
-                std::process::exit(2);
-            }
-            if k5_pcc_path.is_none() {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","built":false,"error_code":"E_UNIKERNEL_USAGE","error":"build-unikernel requires --k5-pcc <PATH>"})
-                );
-                std::process::exit(2);
-            }
-            if k5_expected_blake3.is_none() {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","built":false,"error_code":"E_UNIKERNEL_USAGE","error":"build-unikernel requires --k5-expected-blake3 <HEX>"})
-                );
-                std::process::exit(2);
-            }
-        }
-        let output_path = match cli_arg_val(rest, "--output") {
-            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-            _ => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","built":false,"error_code":"E_UNIKERNEL_USAGE","error":"build-unikernel requires --output <PATH>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let k1_fn_name = cli_arg_val(rest, "--k1-fn").unwrap_or_else(|| DEFAULT_K1_FN.to_string());
-        let k5_fn_name = cli_arg_val(rest, "--k5-fn").unwrap_or_else(|| DEFAULT_K5_FN.to_string());
-        let resp_index_pcc_path = cli_arg_val(rest, "--resp-index-pcc").map(PathBuf::from);
-        let resp_index_expected_blake3 = cli_arg_val(rest, "--resp-index-expected-blake3");
-        let resp_index_fn_name = cli_arg_val(rest, "--resp-index-fn")
-            .unwrap_or_else(|| DEFAULT_RESP_INDEX_FN.to_string());
-        let guest_ip = match cli_arg_val(rest, "--guest-ip") {
-            Some(raw) => match parse_ipv4_octets(&raw) {
-                Ok(ip) => ip,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"rejected","built":false,"error_code":err.code,"error":err.message})
-                    );
-                    std::process::exit(2);
-                }
+    match args.get(1).map(String::as_str) {
+        Some("compile-store-world-superopt") => run_compile_store_world_superopt_cli(rest),
+        Some("compile-wasm") => run_compile_wasm_cli(rest),
+        Some("compile-store-world-regalloc") => run_compile_store_world_regalloc_cli(rest),
+        Some("compile-store-world") => run_compile_store_world_cli(rest),
+        Some("compile-linked-call" | "lower-call") => run_compile_linked_call_cli(rest),
+        Some("eval-linked-call") => run_eval_linked_call_cli(rest),
+        Some("linked-callee-registry") => run_linked_callee_registry_cli(rest),
+        Some("build-ffi") => run_build_ffi_cli(rest),
+        Some("merkle-hash") => run_merkle_hash_cli(rest),
+        Some("build-nssa") => run_build_nssa_cli(rest),
+        Some("crossover-search") => run_crossover_search_cli(rest),
+        Some("emit-avx2-pcc") => run_emit_pcc_cli(
+            "emit-avx2-pcc",
+            rest,
+            |ssa_path, fn_name, out_elf_path| {
+                run_emit_avx2_pcc(&EmitAvx2PccArgs {
+                    ssa_path,
+                    fn_name,
+                    out_elf_path,
+                })
             },
-            None => DEFAULT_GUEST_IP,
-        };
-        let gateway_ip = match cli_arg_val(rest, "--gateway-ip") {
-            Some(raw) => match parse_ipv4_octets(&raw) {
-                Ok(ip) => ip,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"rejected","built":false,"error_code":err.code,"error":err.message})
-                    );
-                    std::process::exit(2);
-                }
+            |e| (e.code.as_ref(), &e.message),
+        ),
+        Some("emit-literal-find-avx2") => run_emit_literal_find_avx2_cli(rest),
+        Some("emit-resp-index-pcc") => run_emit_pcc_cli(
+            "emit-resp-index-pcc",
+            rest,
+            |ssa_path, fn_name, out_elf_path| {
+                run_emit_resp_index_pcc(&EmitRespIndexPccArgs {
+                    ssa_path,
+                    fn_name,
+                    out_elf_path,
+                })
             },
-            None => DEFAULT_GATEWAY_IP,
-        };
-        let mode = match cli_arg_val(rest, "--mode") {
-            Some(raw) => match UnikernelMode::parse_cli(&raw) {
-                Ok(m) => m,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"rejected","built":false,"error_code":err.code,"error":err.message})
-                    );
-                    std::process::exit(2);
-                }
+            |e| (e.code.as_ref(), &e.message),
+        ),
+        Some("emit-avx512-pcc") => run_emit_pcc_cli(
+            "emit-avx512-pcc",
+            rest,
+            |ssa_path, fn_name, out_elf_path| {
+                run_emit_avx512_pcc(&EmitAvx512PccArgs {
+                    ssa_path,
+                    fn_name,
+                    out_elf_path,
+                })
             },
-            None => UnikernelMode::SelfTest,
-        };
-        let diagnostic_mode = match cli_arg_val(rest, "--diagnostic-mode")
-            .or_else(|| cli_arg_val(rest, "--diagnostic"))
-        {
-            Some(raw) => match UnikernelDiagnosticMode::parse_cli(&raw) {
-                Ok(m) => m,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"rejected","built":false,"error_code":err.code,"error":err.message})
-                    );
-                    std::process::exit(2);
-                }
+            |e| (e.code.as_ref(), &e.message),
+        ),
+        Some("emit-fnv1a-pcc") => run_emit_pcc_cli(
+            "emit-fnv1a-pcc",
+            rest,
+            |ssa_path, fn_name, out_elf_path| {
+                run_emit_fnv1a_pcc(&EmitFnv1aPccArgs {
+                    ssa_path,
+                    fn_name,
+                    out_elf_path,
+                })
             },
-            None => UnikernelDiagnosticMode::Normal,
-        };
-        let clang_bin = PathBuf::from(
-            cli_arg_val(rest, "--clang")
-                .or_else(|| std::env::var("NOBLE_CLANG_BIN").ok())
-                .unwrap_or_else(|| DEFAULT_CLANG_BIN.to_string()),
-        );
-        let lld_bin = PathBuf::from(
-            cli_arg_val(rest, "--lld")
-                .or_else(|| std::env::var("NOBLE_LLD_BIN").ok())
-                .unwrap_or_else(|| DEFAULT_LLD_BIN.to_string()),
-        );
-        let uargs = BuildUnikernelArgs {
-            k1_pcc_path,
-            k1_expected_blake3,
-            k1_fn_name,
-            k5_pcc_path,
-            k5_expected_blake3,
-            k5_fn_name,
-            resp_index_pcc_path,
-            resp_index_expected_blake3,
-            resp_index_fn_name,
-            fnv1a_pcc_path,
-            fnv1a_expected_blake3,
-            fnv1a_fn_name,
-            bytes_eq_pcc_path,
-            bytes_eq_expected_blake3,
-            bytes_eq_fn_name,
-            cksum_pcc_path,
-            cksum_expected_blake3,
-            cksum_fn_name,
-            virtio_consume_pcc_path,
-            virtio_consume_expected_blake3,
-            virtio_consume_fn_name,
-            virtio_recycle_pcc_path,
-            virtio_recycle_expected_blake3,
-            virtio_recycle_fn_name,
-            virtio_tx_reclaim_pcc_path,
-            virtio_tx_reclaim_expected_blake3,
-            virtio_tx_reclaim_fn_name,
-            virtio_tx_submit_pcc_path,
-            virtio_tx_submit_expected_blake3,
-            virtio_tx_submit_fn_name,
-            resp_cmd_router_pcc_path,
-            resp_cmd_router_expected_blake3,
-            resp_cmd_router_fn_name,
-            guest_ip,
-            gateway_ip,
-            output_path,
-            mode,
-            diagnostic_mode,
-            clang_bin,
-            lld_bin,
-        };
-        match run_build_unikernel(&uargs) {
-            Ok(receipt) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&receipt).unwrap_or_default()
-                );
-            }
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "status": "rejected",
-                        "built": false,
-                        "error_code": err.code,
-                        "error": err.message,
-                    }))
-                    .unwrap_or_default()
-                );
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("build-noble-os") {
-        let rest = &args[2..];
-        let output_path = match cli_arg_val(rest, "--out").or_else(|| cli_arg_val(rest, "--output"))
-        {
-            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-            _ => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","built":false,"error_code":"E_UNIKERNEL_USAGE","error":"build-noble-os requires --out <ELF> [--vmm cloud-hypervisor|qemu] [--ip <A.B.C.D>] [--gateway <A.B.C.D>] [--resp-cmd-router-pcc <PATH> | --resp-cmd-router-elf <PATH> | --cmd-router-elf <PATH>] [--diagnostic-mode <MODE>] [--clang <PATH>] [--lld <PATH>]"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let vmm = match cli_arg_val(rest, "--vmm") {
-            Some(raw) => match NobleOsVmmTarget::parse_cli(&raw) {
-                Ok(v) => v,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"rejected","built":false,"error_code":err.code,"error":err.message})
-                    );
-                    std::process::exit(2);
-                }
+            |e| (e.code.as_ref(), &e.message),
+        ),
+        Some("emit-rfc1071-cksum-pcc") => run_emit_pcc_cli(
+            "emit-rfc1071-cksum-pcc",
+            rest,
+            |ssa_path, fn_name, out_elf_path| {
+                run_emit_rfc1071_cksum_pcc(&EmitRfc1071CksumPccArgs {
+                    ssa_path,
+                    fn_name,
+                    out_elf_path,
+                })
             },
-            None => NobleOsVmmTarget::CloudHypervisor,
-        };
-        let guest_ip = match cli_arg_val(rest, "--ip").or_else(|| cli_arg_val(rest, "--guest-ip")) {
-            Some(raw) => match parse_ipv4_octets(&raw) {
-                Ok(ip) => Some(ip),
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"rejected","built":false,"error_code":err.code,"error":err.message})
-                    );
-                    std::process::exit(2);
-                }
+            |e| (e.code.as_ref(), &e.message),
+        ),
+        Some("emit-bytes-eq-pcc") => run_emit_pcc_cli(
+            "emit-bytes-eq-pcc",
+            rest,
+            |ssa_path, fn_name, out_elf_path| {
+                run_emit_bytes_eq_pcc(&EmitBytesEqPccArgs {
+                    ssa_path,
+                    fn_name,
+                    out_elf_path,
+                })
             },
-            None => None,
-        };
-        let gateway_ip = match cli_arg_val(rest, "--gateway")
-            .or_else(|| cli_arg_val(rest, "--gateway-ip"))
-        {
-            Some(raw) => match parse_ipv4_octets(&raw) {
-                Ok(ip) => Some(ip),
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"rejected","built":false,"error_code":err.code,"error":err.message})
-                    );
-                    std::process::exit(2);
-                }
-            },
-            None => None,
-        };
-        let diagnostic_mode = match cli_arg_val(rest, "--diagnostic-mode")
-            .or_else(|| cli_arg_val(rest, "--diagnostic"))
-        {
-            Some(raw) => match UnikernelDiagnosticMode::parse_cli(&raw) {
-                Ok(m) => m,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"rejected","built":false,"error_code":err.code,"error":err.message})
-                    );
-                    std::process::exit(2);
-                }
-            },
-            None => UnikernelDiagnosticMode::Normal,
-        };
-        let opt_path = |flag: &str| {
-            cli_arg_val(rest, flag)
-                .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
-                .map(PathBuf::from)
-        };
-        let opt_hex = |flag: &str| {
-            cli_arg_val(rest, flag).filter(|h| !h.trim().is_empty() && !h.starts_with("--"))
-        };
-        let resp_cmd_router_pcc_path = opt_path("--resp-cmd-router-pcc")
-            .or_else(|| opt_path("--resp-cmd-router-elf"))
-            .or_else(|| opt_path("--cmd-router-elf"));
-        let clang_bin = PathBuf::from(
-            cli_arg_val(rest, "--clang")
-                .or_else(|| std::env::var("NOBLE_CLANG_BIN").ok())
-                .unwrap_or_else(|| DEFAULT_CLANG_BIN.to_string()),
-        );
-        let lld_bin = PathBuf::from(
-            cli_arg_val(rest, "--lld")
-                .or_else(|| std::env::var("NOBLE_LLD_BIN").ok())
-                .unwrap_or_else(|| DEFAULT_LLD_BIN.to_string()),
-        );
-        let os_args = BuildNobleOsArgs {
-            output_path,
-            vmm,
-            guest_ip,
-            gateway_ip,
-            resp_index_pcc_path: opt_path("--resp-index-pcc"),
-            resp_index_expected_blake3: opt_hex("--resp-index-expected-blake3"),
-            fnv1a_pcc_path: opt_path("--fnv1a-pcc"),
-            fnv1a_expected_blake3: opt_hex("--fnv1a-expected-blake3"),
-            bytes_eq_pcc_path: opt_path("--bytes-eq-pcc"),
-            bytes_eq_expected_blake3: opt_hex("--bytes-eq-expected-blake3"),
-            cksum_pcc_path: opt_path("--cksum-pcc"),
-            cksum_expected_blake3: opt_hex("--cksum-expected-blake3"),
-            virtio_consume_pcc_path: opt_path("--virtio-consume-pcc"),
-            virtio_consume_expected_blake3: opt_hex("--virtio-consume-expected-blake3"),
-            virtio_recycle_pcc_path: opt_path("--virtio-recycle-pcc"),
-            virtio_recycle_expected_blake3: opt_hex("--virtio-recycle-expected-blake3"),
-            virtio_tx_reclaim_pcc_path: opt_path("--virtio-tx-reclaim-pcc"),
-            virtio_tx_reclaim_expected_blake3: opt_hex("--virtio-tx-reclaim-expected-blake3"),
-            virtio_tx_submit_pcc_path: opt_path("--virtio-tx-submit-pcc"),
-            virtio_tx_submit_expected_blake3: opt_hex("--virtio-tx-submit-expected-blake3"),
-            resp_cmd_router_pcc_path,
-            resp_cmd_router_expected_blake3: opt_hex("--resp-cmd-router-expected-blake3"),
-            diagnostic_mode,
-            clang_bin,
-            lld_bin,
-        };
-        match run_build_noble_os(&os_args) {
-            Ok(receipt) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&receipt).unwrap_or_default()
-                );
-            }
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "status": "rejected",
-                        "built": false,
-                        "error_code": err.code,
-                        "error": err.message,
-                    }))
-                    .unwrap_or_default()
-                );
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("build-pure-noble-os") {
-        let rest = &args[2..];
-        let output_path = match cli_arg_val(rest, "--out").or_else(|| cli_arg_val(rest, "--output"))
-        {
-            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-            _ => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","built":false,"error_code":"E_PURE_OS_USAGE","error":"build-pure-noble-os requires --out <ELF>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let has_nvme_ssa_flag = rest
-            .iter()
-            .any(|a| a == "--nvme-queue-ssa" || a.starts_with("--nvme-queue-ssa="));
-        let nvme_queue_ssa = if has_nvme_ssa_flag {
-            match cli_arg_val(rest, "--nvme-queue-ssa") {
-                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => Some(PathBuf::from(p)),
-                _ => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","built":false,"error_code":"E_PURE_OS_USAGE","error":"--nvme-queue-ssa requires <PATH.nssa>"})
-                    );
-                    std::process::exit(2);
-                }
-            }
-        } else {
-            None
-        };
-        let is_r5_hw_composed = cli_has_flag(rest, "--r5-hw-composed");
-        if nvme_queue_ssa.is_some() && !is_r5_hw_composed {
-            println!(
-                "{}",
-                serde_json::json!({"status":"error","built":false,"error_code":"E_PURE_OS_USAGE","error":"--nvme-queue-ssa is only supported with --r5-hw-composed"})
-            );
-            std::process::exit(2);
-        }
-        let pure_args = BuildPureNobleOsArgs {
-            output_path,
-            nvme_queue_ssa,
-        };
-        if is_r5_hw_composed {
-            match run_build_pure_noble_os_r5_composed(&pure_args) {
-                Ok(receipt) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&receipt).unwrap_or_default()
-                    );
-                }
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "status": "rejected",
-                            "built": false,
-                            "error_code": err.code,
-                            "error": err.message,
-                        }))
-                        .unwrap_or_default()
-                    );
-                    std::process::exit(1);
-                }
-            }
-            return;
-        }
-        let res = if cli_has_flag(rest, "--r5-hw") {
-            run_build_pure_noble_os_r5_hw(&pure_args)
-        } else {
-            run_build_pure_noble_os(&pure_args)
-        };
-        match res {
-            Ok(receipt) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&receipt).unwrap_or_default()
-                );
-            }
-            Err(err) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "status": "rejected",
-                        "built": false,
-                        "error_code": err.code,
-                        "error": err.message,
-                    }))
-                    .unwrap_or_default()
-                );
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("compile-aarch64") {
-        let rest = &args[2..];
-        let kernel_arg =
-            cli_arg_val(rest, "--kernel").filter(|v| !v.trim().is_empty() && !v.starts_with("--"));
-        let ssa_arg =
-            cli_arg_val(rest, "--ssa").filter(|v| !v.trim().is_empty() && !v.starts_with("--"));
-        let out_bin = cli_arg_val(rest, "--out-bin")
-            .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
-            .map(PathBuf::from);
-        let out_json = cli_arg_val(rest, "--out-json")
-            .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
-            .map(PathBuf::from);
-
-        let lowered = match (kernel_arg, ssa_arg) {
-            (Some(kname), None) => match BuiltinAarch64Kernel::parse_strict(&kname)
-                .and_then(emit_builtin_aarch64_kernel)
-            {
-                Ok(k) => k,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "status": "rejected",
-                            "compiler_trust_role": "untrusted",
-                            "error_code": err.code(),
-                            "error": err.to_string(),
-                        })
-                    );
-                    std::process::exit(1);
-                }
-            },
-            (None, Some(ssa_path)) => {
-                let ssa_src = match std::fs::read_to_string(&ssa_path) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        println!(
-                            "{}",
-                            serde_json::json!({
-                                "status": "error",
-                                "compiler_trust_role": "untrusted",
-                                "error_code": "E_A64_LOWER_IO",
-                                "error": format!("failed to read `{ssa_path}`: {err}"),
-                            })
-                        );
-                        std::process::exit(1);
-                    }
-                };
-                let reg = CalleeRegistry::with_builtin_proved_kernels();
-                let prog =
-                    match noble_ssa::nssa_store_world_ir::parse_store_world_ssa(&ssa_src, &reg) {
-                        Ok(p) => p,
-                        Err(err) => {
-                            println!(
-                                "{}",
-                                serde_json::json!({
-                                    "status": "rejected",
-                                    "compiler_trust_role": "untrusted",
-                                    "error_code": "E_A64_LOWER_PARSE",
-                                    "error": err.to_string(),
-                                })
-                            );
-                            std::process::exit(1);
-                        }
-                    };
-                match lower_nssa_to_aarch64(&prog) {
-                    Ok(k) => k,
-                    Err(err) => {
-                        println!(
-                            "{}",
-                            serde_json::json!({
-                                "status": "rejected",
-                                "compiler_trust_role": "untrusted",
-                                "error_code": err.code(),
-                                "error": err.to_string(),
-                            })
-                        );
-                        std::process::exit(1);
-                    }
-                }
-            }
-            _ => {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "error",
-                        "compiler_trust_role": "untrusted",
-                        "error_code": "E_A64_LOWER_USAGE",
-                        "error": "compile-aarch64 requires exactly one of --kernel <name> or --ssa <file.nssa> [--out-bin <path>] [--out-json <path>]",
-                    })
-                );
-                std::process::exit(2);
-            }
-        };
-
-        if let Some(bin_path) = out_bin {
-            if let Err(err) = std::fs::write(&bin_path, &lowered.bytes) {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "error",
-                        "compiler_trust_role": "untrusted",
-                        "error_code": "E_A64_LOWER_IO",
-                        "error": format!("failed to write `{}`: {err}", bin_path.display()),
-                    })
-                );
-                std::process::exit(1);
-            }
-        }
-        let report = lowered.to_compile_report();
-        let pretty = serde_json::to_string_pretty(&report).unwrap_or_default();
-        if let Some(json_path) = out_json {
-            if let Err(err) = std::fs::write(&json_path, &pretty) {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "error",
-                        "compiler_trust_role": "untrusted",
-                        "error_code": "E_A64_LOWER_IO",
-                        "error": format!("failed to write `{}`: {err}", json_path.display()),
-                    })
-                );
-                std::process::exit(1);
-            }
-        }
-        println!("{pretty}");
-        return;
-    }
-    let input = if args.len() == 3 && args[1] == "--request" {
-        match std::fs::read_to_string(&args[2]) {
-            Ok(s) => s,
-            Err(e) => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status": "error", "error": e.to_string()})
-                );
-                std::process::exit(2);
-            }
-        }
-    } else {
-        let mut buf = String::new();
-        if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
-            println!(
-                "{}",
-                serde_json::json!({"status": "error", "error": e.to_string()})
-            );
-            std::process::exit(2);
-        }
-        buf
-    };
-
-    let req: LowerRequest = match serde_json::from_str(&input) {
-        Ok(r) => r,
-        Err(e) => {
-            println!(
-                "{}",
-                serde_json::json!({"status": "error", "error": format!("invalid request: {e}")})
-            );
-            std::process::exit(2);
-        }
-    };
-
-    match dispatch(req) {
-        Ok(val) => println!("{}", serde_json::to_string(&val).unwrap_or_default()),
-        Err(e) => {
-            println!("{}", serde_json::json!({"status": "error", "error": e}));
-            std::process::exit(1);
-        }
+            |e| (e.code.as_ref(), &e.message),
+        ),
+        Some("build-unikernel" | "build-pvh-unikernel") => run_build_unikernel_cli(rest),
+        Some("build-noble-os") => run_build_noble_os_cli(rest),
+        Some("build-pure-noble-os") => run_build_pure_noble_os_cli(rest),
+        Some("compile-aarch64") => run_compile_aarch64_cli(rest),
+        _ => run_json_request_cli(&args),
     }
 }
