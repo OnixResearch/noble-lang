@@ -13,6 +13,8 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use crate::blake3_core::spec_hasher_wf;
 use crate::blake3_core::{blake3_hash_256, Blake3CoreHasher};
 #[cfg(verus_keep_ghost)]
 use crate::elf64_loader::spec_u32_le;
@@ -50,6 +52,8 @@ use crate::nld1_nfat_core::{
 #[cfg(verus_keep_ghost)]
 use crate::npkg_header_core::v3::spec_npkg_v3_magic_ok;
 use crate::npkg_header_core::v3::validate_single_executable_container_magic;
+#[cfg(verus_keep_ghost)]
+use crate::npkg_v3_seal_core::spec_npkg_v3_symbol_in_exec_bounds;
 use crate::ouroboros_binding_core::OuroborosBindingError;
 #[cfg(verus_keep_ghost)]
 use crate::pqc_lms_core::{
@@ -67,6 +71,8 @@ use crate::tcb_parsers::npkg_res_cli_core::{
     parse_isa_relaxed_bytes, parse_isa_strict_bytes, NpkgCoreIsaProfile, NpkgElfKind,
     NpkgFatLayoutMode,
 };
+#[cfg(verus_keep_ghost)]
+use crate::tcb_parsers::npkg_v3_parse_core::spec_is_valid_isa_wire_id;
 use crate::tcb_parsers::npkg_v3_parse_core::{
     parse_npkg_v3_sym_entry, read_bytes_32, verify_npkg_v3_elf64_carrier,
     verify_npkg_v3_nfat_slice_span, verify_npkg_v3_proof_entry_hashes, NpkgV3ErrorKind,
@@ -74,6 +80,8 @@ use crate::tcb_parsers::npkg_v3_parse_core::{
 };
 use crate::tcb_parsers::nssa_parser_core::validate_utf8_bytes;
 use crate::tcb_parsers::option_b_dag_core::ExportDeclKind;
+#[cfg(verus_keep_ghost)]
+use crate::tcb_parsers::store_lms_delta_core::spec_dec_bytes;
 use crate::tcb_parsers::store_lms_delta_core::{
     encode_npkg_lms_signing_message_v3_core, is_dev_ci_hss_pubkey_core, is_dev_ci_lms_pubkey_core,
     verify_npkg_v3_isa_code_slice_core, DecodedSimpleDeclTail, Nld1StreamDecoder,
@@ -114,9 +122,9 @@ pub const PCC_NAME_UINT8_INST_OFNAT: u8 = 14u8;
 pub const PCC_LET_NONE: u32 = u32::MAX;
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const MAX_CODE_DECODE_STEPS: usize = 4_000_000usize;
+pub const MAX_CODE_DECODE_STEPS: usize = 4_000_000usize;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const MAX_CODE_DECODE_BYTES: usize = 1024usize * 1024usize;
+pub const MAX_CODE_DECODE_BYTES: usize = 1024usize * 1024usize;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 const MAX_LET_RESOLVE_STEPS: usize = 4_096usize;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -135,8 +143,11 @@ pub const PCC_MAX_SUBST_UNFOLD_STEPS: usize = 1_000_000usize;
     verus_spec(res =>
         ensures
             match res {
-                Ok(new_total) => new_total <= PCC_MAX_TOTAL_RENDERED_NAME_BYTES,
-                Err(_) => true,
+                Ok(new_total) =>
+                    new_total <= PCC_MAX_TOTAL_RENDERED_NAME_BYTES
+                        && new_total >= total_bytes
+                        && new_total - total_bytes <= PCC_MAX_RENDERED_NAME_BYTES,
+                Err(e) => e == PccSelfCicError::ProofTampered,
             }
     )
 )]
@@ -204,10 +215,22 @@ pub fn pcc_self_check_rendered_name_cap(
         ensures
             match res {
                 Ok(b) =>
-                    b == 0u8
+                    (b == 0u8
                         || b == AXIOM_BIT_PROPEXT
                         || b == AXIOM_BIT_CLASSICAL_CHOICE
-                        || b == AXIOM_BIT_QUOT_SOUND,
+                        || b == AXIOM_BIT_QUOT_SOUND)
+                        && !spec_is_reserved_carrier(dname@)
+                        && !(reject_forbidden_kind && spec_is_forbidden_delta_kind(decl.kind))
+                        && (decl.kind != DriverDeclKind::Axiom ==> b == 0u8)
+                        && (decl.kind == DriverDeclKind::Axiom ==>
+                            spec_axiom_base_carrier_valid(
+                                b,
+                                carriers.0,
+                                carriers.1,
+                                carriers.2,
+                                carriers.3,
+                                carriers.4,
+                            )),
                 Err(_) => true,
             }
     )
@@ -265,7 +288,11 @@ pub fn pcc_self_validate_delta_decl_policy(
     verus_keep_ghost,
     verus_spec(res =>
         ensures
-            res.is_ok() ==> raw@.len() == old(out)@.len(),
+            res.is_ok() ==> {
+                &&& raw@.len() == old(out)@.len()
+                &&& (forall|k: int| 0 <= k < raw@.len() ==>
+                    spec_remapped_level_matches(raw@[k], base_lvl_len, final(out)@[k]))
+            },
             final(out)@.len() == old(out)@.len(),
     )
 )]
@@ -287,6 +314,8 @@ pub fn pcc_self_remap_delta_levels(
                 n == raw@.len(),
                 n == out@.len(),
                 out@.len() == old(out)@.len(),
+                forall|k: int| 0 <= k < i as int ==>
+                    spec_remapped_level_matches(raw@[k], base_lvl_len, out@[k]),
             decreases n - i,
         )
     )]
@@ -328,7 +357,27 @@ pub fn pcc_self_checked_span_u32(
 
 /// Validates a Genesis code-definition declaration (`Def`, monomorphic, value present, type
 /// `List UInt8` or `List (List UInt8)`), returning `(val_eid, is_chunked)`.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Ok((val_eid, is_chunked)) =>
+                    code_decl.kind == DriverDeclKind::Def
+                        && code_decl.lp_len == 0u32
+                        && code_decl.value_expr == Some(val_eid)
+                        && spec_is_list_ty(
+                            exprs@,
+                            const_us@,
+                            name_tags@,
+                            base_only@,
+                            code_decl.type_expr,
+                            is_chunked,
+                        ),
+                Err(e) => e == PccSelfCicError::CodeByteInvalid,
+            }
+    )
+)]
 pub fn pcc_self_classify_code_def(
     code_decl: PccSelfRawDecl,
     exprs: &[PccSelfRawExpr],
@@ -354,7 +403,23 @@ pub fn pcc_self_classify_code_def(
 }
 
 /// Finishes decoding one `NLD1` declaration record (`type_expr` + tail) into `PccSelfRawDecl`.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            spec_dec_bytes(*final(dec)) == spec_dec_bytes(*old(dec)),
+            match res {
+                Ok(r) =>
+                    r.name_idx == name_idx
+                        && r.kind == spec_map_export_decl_kind(ekind)
+                        && r.lp_start == lp_start
+                        && r.lp_len == lp_len,
+                Err(e) =>
+                    e == PccSelfCicError::ProofTampered
+                        || (kt == DECL_TAG_IND && e == PccSelfCicError::UnpinnedNested),
+            }
+    )
+)]
 pub fn pcc_self_decode_decl_record(
     dec: &mut Nld1StreamDecoder<'_>,
     kt: u8,
@@ -380,7 +445,13 @@ pub fn pcc_self_decode_decl_record(
 }
 
 /// Writes the type + optional value digests of one meaning-closure declaration into `h`.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+        ensures
+            spec_hasher_wf(*old(h)) ==> spec_hasher_wf(*final(h)),
+    )
+)]
 pub fn pcc_self_hash_meaning_closure_tail(
     h: &mut Blake3CoreHasher,
     type_b3: &[u8; 32],
@@ -468,60 +539,60 @@ const STMT_DOMAIN_NUL: [u8; 23] = [
 ];
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const B_SORRY_AX: [u8; 7] = [0x73, 0x6f, 0x72, 0x72, 0x79, 0x41, 0x78];
+pub const B_SORRY_AX: [u8; 7] = [0x73, 0x6f, 0x72, 0x72, 0x79, 0x41, 0x78];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const B_OF_REDUCE_BOOL: [u8; 17] = [
+pub const B_OF_REDUCE_BOOL: [u8; 17] = [
     0x4c, 0x65, 0x61, 0x6e, 0x2e, 0x6f, 0x66, 0x52, 0x65, 0x64, 0x75, 0x63, 0x65, 0x42, 0x6f, 0x6f,
     0x6c,
 ];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const B_OF_REDUCE_NAT: [u8; 16] = [
+pub const B_OF_REDUCE_NAT: [u8; 16] = [
     0x4c, 0x65, 0x61, 0x6e, 0x2e, 0x6f, 0x66, 0x52, 0x65, 0x64, 0x75, 0x63, 0x65, 0x4e, 0x61, 0x74,
 ];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const B_TRUST_COMPILER: [u8; 18] = [
+pub const B_TRUST_COMPILER: [u8; 18] = [
     0x4c, 0x65, 0x61, 0x6e, 0x2e, 0x74, 0x72, 0x75, 0x73, 0x74, 0x43, 0x6f, 0x6d, 0x70, 0x69, 0x6c,
     0x65, 0x72,
 ];
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const B_PROPEXT: [u8; 7] = [0x70, 0x72, 0x6f, 0x70, 0x65, 0x78, 0x74];
+pub const B_PROPEXT: [u8; 7] = [0x70, 0x72, 0x6f, 0x70, 0x65, 0x78, 0x74];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const B_CLASSICAL_CHOICE: [u8; 16] = [
+pub const B_CLASSICAL_CHOICE: [u8; 16] = [
     0x43, 0x6c, 0x61, 0x73, 0x73, 0x69, 0x63, 0x61, 0x6c, 0x2e, 0x63, 0x68, 0x6f, 0x69, 0x63, 0x65,
 ];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const B_QUOT_SOUND: [u8; 10] = [0x51, 0x75, 0x6f, 0x74, 0x2e, 0x73, 0x6f, 0x75, 0x6e, 0x64];
+pub const B_QUOT_SOUND: [u8; 10] = [0x51, 0x75, 0x6f, 0x74, 0x2e, 0x73, 0x6f, 0x75, 0x6e, 0x64];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const B_IFF: [u8; 3] = [0x49, 0x66, 0x66];
+pub const B_IFF: [u8; 3] = [0x49, 0x66, 0x66];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const B_EQ: [u8; 2] = [0x45, 0x71];
+pub const B_EQ: [u8; 2] = [0x45, 0x71];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const B_EQ_REFL: [u8; 7] = [0x45, 0x71, 0x2e, 0x72, 0x65, 0x66, 0x6c];
+pub const B_EQ_REFL: [u8; 7] = [0x45, 0x71, 0x2e, 0x72, 0x65, 0x66, 0x6c];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const B_NONEMPTY: [u8; 8] = [0x4e, 0x6f, 0x6e, 0x65, 0x6d, 0x70, 0x74, 0x79];
+pub const B_NONEMPTY: [u8; 8] = [0x4e, 0x6f, 0x6e, 0x65, 0x6d, 0x70, 0x74, 0x79];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const B_QUOT: [u8; 4] = [0x51, 0x75, 0x6f, 0x74];
+pub const B_QUOT: [u8; 4] = [0x51, 0x75, 0x6f, 0x74];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const B_QUOT_MK: [u8; 7] = [0x51, 0x75, 0x6f, 0x74, 0x2e, 0x6d, 0x6b];
+pub const B_QUOT_MK: [u8; 7] = [0x51, 0x75, 0x6f, 0x74, 0x2e, 0x6d, 0x6b];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const B_QUOT_LIFT: [u8; 9] = [0x51, 0x75, 0x6f, 0x74, 0x2e, 0x6c, 0x69, 0x66, 0x74];
+pub const B_QUOT_LIFT: [u8; 9] = [0x51, 0x75, 0x6f, 0x74, 0x2e, 0x6c, 0x69, 0x66, 0x74];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const B_QUOT_IND: [u8; 8] = [0x51, 0x75, 0x6f, 0x74, 0x2e, 0x69, 0x6e, 0x64];
+pub const B_QUOT_IND: [u8; 8] = [0x51, 0x75, 0x6f, 0x74, 0x2e, 0x69, 0x6e, 0x64];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const B_LIST: [u8; 4] = [0x4c, 0x69, 0x73, 0x74];
+pub const B_LIST: [u8; 4] = [0x4c, 0x69, 0x73, 0x74];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const B_LIST_NIL: [u8; 8] = [0x4c, 0x69, 0x73, 0x74, 0x2e, 0x6e, 0x69, 0x6c];
+pub const B_LIST_NIL: [u8; 8] = [0x4c, 0x69, 0x73, 0x74, 0x2e, 0x6e, 0x69, 0x6c];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const B_LIST_CONS: [u8; 9] = [0x4c, 0x69, 0x73, 0x74, 0x2e, 0x63, 0x6f, 0x6e, 0x73];
+pub const B_LIST_CONS: [u8; 9] = [0x4c, 0x69, 0x73, 0x74, 0x2e, 0x63, 0x6f, 0x6e, 0x73];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const B_UINT8: [u8; 5] = [0x55, 0x49, 0x6e, 0x74, 0x38];
+pub const B_UINT8: [u8; 5] = [0x55, 0x49, 0x6e, 0x74, 0x38];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const B_OFNAT: [u8; 11] = [
+pub const B_OFNAT: [u8; 11] = [
     0x4f, 0x66, 0x4e, 0x61, 0x74, 0x2e, 0x6f, 0x66, 0x4e, 0x61, 0x74,
 ];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const B_UINT8_INST_OFNAT: [u8; 15] = [
+pub const B_UINT8_INST_OFNAT: [u8; 15] = [
     0x55, 0x49, 0x6e, 0x74, 0x38, 0x2e, 0x69, 0x6e, 0x73, 0x74, 0x4f, 0x66, 0x4e, 0x61, 0x74,
 ];
 
@@ -611,40 +682,95 @@ pub enum PccSelfCicError {
 /// Minimal `#![no_std]` expression-arena host trait for Verus-verified substitution & unfolding.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub trait PccExprArena {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn expr_slice(&self) -> &[CicExprNode];
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn expr_get(&self, idx: usize) -> Option<CicExprNode>;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn expr_push(&mut self, node: CicExprNode) -> Result<u32, PccSelfCicError>;
 }
 
 /// Minimal `#![no_std]` host trait for Verus-verified `List UInt8` code-def decoding.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub trait PccCodeDecodeHost {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn str_bytes(&self, str_idx: u32) -> &[u8];
+    #[cfg_attr(
+        verus_keep_ghost,
+        verus_spec(res =>
+            ensures
+                res.is_err() ==> res == Err(PccSelfCicError::CodeByteInvalid),
+        )
+    )]
     fn push_let_frame(&mut self, frame: PccLetFrame) -> Result<u32, PccSelfCicError>;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn get_let_frame(&self, idx: u32) -> Option<PccLetFrame>;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn push_work(&mut self, eid: u32, env: u32, chunked: bool);
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn pop_work(&mut self) -> Option<(u32, u32, bool)>;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn push_out_byte(&mut self, b: u8);
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn out_len(&self) -> usize;
 }
 
 /// Minimal `#![no_std]` host trait for Verus-verified iterative `NLD1 -> CicExprNode` lowering.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub trait PccLowerHost {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn expr_slice(&self) -> &[CicExprNode];
+    #[cfg_attr(
+        verus_keep_ghost,
+        verus_spec(res =>
+            ensures
+                res.is_err() ==> res == Err(PccSelfCicError::LowerFailed),
+        )
+    )]
     fn expr_push_raw(&mut self, node: CicExprNode) -> Result<u32, PccSelfCicError>;
+    #[cfg_attr(
+        verus_keep_ghost,
+        verus_spec(res =>
+            ensures
+                res.is_err() ==> res == Err(PccSelfCicError::LowerFailed),
+        )
+    )]
     fn intern_or_push(&mut self, node: CicExprNode) -> Result<u32, PccSelfCicError>;
+    #[cfg_attr(
+        verus_keep_ghost,
+        verus_spec(res =>
+            ensures
+                res.is_err() ==> res == Err(PccSelfCicError::LowerFailed),
+        )
+    )]
     fn delta_lvls_len(&self) -> Result<u32, PccSelfCicError>;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn level_get(&self, lvl_id: u32) -> Option<LevelNode>;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn find_succ_lvl(&self, inner: u32) -> Option<u32>;
+    #[cfg_attr(
+        verus_keep_ghost,
+        verus_spec(res =>
+            ensures
+                res.is_err() ==> res == Err(PccSelfCicError::LowerFailed),
+        )
+    )]
     fn push_delta_lvl(&mut self, node: LevelNode) -> Result<u32, PccSelfCicError>;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn sort_cache_get(&self, lvl_id: u32) -> Option<u32>;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn sort_cache_set(&mut self, lvl_id: u32, expr_id: u32);
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn map_eid_get(&self, eid: u32) -> Option<u32>;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn map_eid_set(&mut self, eid: u32, id: u32);
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn lookup_const(&self, name_idx: u32) -> Option<(u32, u32)>;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn lookup_proj_tid(&self, name_idx: u32) -> Option<u32>;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn push_lower_work(&mut self, eid: u32, ready: bool);
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn pop_lower_work(&mut self) -> Option<(u32, bool)>;
 }
 
@@ -653,6 +779,161 @@ verus! {
     /// Pointwise byte-sequence equality specification predicate.
     pub open spec fn spec_bytes_eq(a: Seq<u8>, b: Seq<u8>) -> bool {
         a.len() == b.len() && forall|i: int| 0 <= i < a.len() ==> a[i] == b[i]
+    }
+
+    /// True iff `name` is one of the 4 forbidden Lean native-execution/sorry constants.
+    pub open spec fn spec_is_forbidden_native(name: Seq<u8>) -> bool {
+        spec_bytes_eq(name, B_SORRY_AX@)
+            || spec_bytes_eq(name, B_OF_REDUCE_BOOL@)
+            || spec_bytes_eq(name, B_OF_REDUCE_NAT@)
+            || spec_bytes_eq(name, B_TRUST_COMPILER@)
+    }
+
+    /// True iff `name` is a reserved base axiom carrier forbidden in deltas.
+    pub open spec fn spec_is_reserved_carrier(name: Seq<u8>) -> bool {
+        spec_bytes_eq(name, B_QUOT@)
+            || spec_bytes_eq(name, B_QUOT_MK@)
+            || spec_bytes_eq(name, B_QUOT_LIFT@)
+            || spec_bytes_eq(name, B_QUOT_IND@)
+            || spec_bytes_eq(name, B_EQ@)
+            || spec_bytes_eq(name, B_EQ_REFL@)
+            || spec_bytes_eq(name, B_IFF@)
+            || spec_bytes_eq(name, B_NONEMPTY@)
+    }
+
+    /// Exact specification of known-symbol classification (`0..=14`).
+    pub open spec fn spec_classify_known_name(name: Seq<u8>) -> u8 {
+        if spec_bytes_eq(name, B_PROPEXT@) {
+            PCC_NAME_PROPEXT
+        } else if spec_bytes_eq(name, B_CLASSICAL_CHOICE@) {
+            PCC_NAME_CLASSICAL_CHOICE
+        } else if spec_bytes_eq(name, B_QUOT_SOUND@) {
+            PCC_NAME_QUOT_SOUND
+        } else if spec_bytes_eq(name, B_IFF@) {
+            PCC_NAME_IFF
+        } else if spec_bytes_eq(name, B_EQ@) {
+            PCC_NAME_EQ
+        } else if spec_bytes_eq(name, B_NONEMPTY@) {
+            PCC_NAME_NONEMPTY
+        } else if spec_bytes_eq(name, B_QUOT@) {
+            PCC_NAME_QUOT
+        } else if spec_bytes_eq(name, B_QUOT_MK@) {
+            PCC_NAME_QUOT_MK
+        } else if spec_bytes_eq(name, B_LIST@) {
+            PCC_NAME_LIST
+        } else if spec_bytes_eq(name, B_LIST_NIL@) {
+            PCC_NAME_LIST_NIL
+        } else if spec_bytes_eq(name, B_LIST_CONS@) {
+            PCC_NAME_LIST_CONS
+        } else if spec_bytes_eq(name, B_UINT8@) {
+            PCC_NAME_UINT8
+        } else if spec_bytes_eq(name, B_OFNAT@) {
+            PCC_NAME_OFNAT
+        } else if spec_bytes_eq(name, B_UINT8_INST_OFNAT@) {
+            PCC_NAME_UINT8_INST_OFNAT
+        } else {
+            PCC_NAME_OTHER
+        }
+    }
+
+    /// Exact specification mirror of `pcc_self_map_export_decl_kind`.
+    pub open spec fn spec_map_export_decl_kind(k: ExportDeclKind) -> DriverDeclKind {
+        match k {
+            ExportDeclKind::Axiom => DriverDeclKind::Axiom,
+            ExportDeclKind::Def => DriverDeclKind::Def,
+            ExportDeclKind::Thm => DriverDeclKind::Thm,
+            ExportDeclKind::Opaque => DriverDeclKind::Opaque,
+            ExportDeclKind::Quot => DriverDeclKind::Quot,
+            ExportDeclKind::Ind => DriverDeclKind::Ind,
+            ExportDeclKind::Ctor => DriverDeclKind::Ctor,
+            ExportDeclKind::Rec => DriverDeclKind::Rec,
+        }
+    }
+
+    /// Exact specification mirror of `pcc_self_convert_delta_level`.
+    pub open spec fn spec_convert_delta_level(lv: DeltaLevel) -> LevelNode {
+        match lv {
+            DeltaLevel::Succ(a) => LevelNode { kind: LevelNodeKind::Succ, a, b: 0u32 },
+            DeltaLevel::Max(a, b) => LevelNode { kind: LevelNodeKind::Max, a, b },
+            DeltaLevel::IMax(a, b) => LevelNode { kind: LevelNodeKind::IMax, a, b },
+            DeltaLevel::Param(p) => LevelNode { kind: LevelNodeKind::Param, a: p, b: 0u32 },
+        }
+    }
+
+    /// Exact specification mirror of `pcc_self_convert_nld1_expr`.
+    pub open spec fn spec_convert_nld1_expr(
+        raw: DecodedNld1ExprEntry,
+        us_start: u32,
+    ) -> Option<PccSelfRawExpr> {
+        match raw {
+            DecodedNld1ExprEntry::BVar(v) =>
+                if v > (u32::MAX as u64) {
+                    None
+                } else {
+                    Some(PccSelfRawExpr::BVar(v as u32))
+                },
+            DecodedNld1ExprEntry::Sort(l) => Some(PccSelfRawExpr::Sort(l)),
+            DecodedNld1ExprEntry::ConstHeader(name, ulen) =>
+                if ulen > (u32::MAX as usize) {
+                    None
+                } else {
+                    Some(PccSelfRawExpr::Const {
+                        name,
+                        us_start,
+                        us_len: ulen as u32,
+                    })
+                },
+            DecodedNld1ExprEntry::App(f, a) => Some(PccSelfRawExpr::App { f, a }),
+            DecodedNld1ExprEntry::Lam(_, bi, ty, body) =>
+                Some(PccSelfRawExpr::Lam { bi, ty, body }),
+            DecodedNld1ExprEntry::ForallE(_, bi, ty, body) =>
+                Some(PccSelfRawExpr::Forall { bi, ty, body }),
+            DecodedNld1ExprEntry::LetE(_, ty, val, body, nondep) =>
+                Some(PccSelfRawExpr::Let { nondep, ty, val, body }),
+            DecodedNld1ExprEntry::NatLit(si) => Some(PccSelfRawExpr::NatLit(si)),
+            DecodedNld1ExprEntry::StrLit(si) => Some(PccSelfRawExpr::StrLit(si)),
+            DecodedNld1ExprEntry::Proj(ty_name, idx, st) =>
+                if idx > (u32::MAX as u64) {
+                    None
+                } else {
+                    Some(PccSelfRawExpr::Proj {
+                        ty_name,
+                        idx: idx as u32,
+                        st,
+                    })
+                },
+        }
+    }
+
+    /// Exact specification mirror of `pcc_self_expr_name_idx`.
+    pub open spec fn spec_expr_name_idx(ex: PccSelfRawExpr) -> Option<u32> {
+        match ex {
+            PccSelfRawExpr::Const { name, us_start: _, us_len: _ } => Some(name),
+            PccSelfRawExpr::Proj { ty_name, idx: _, st: _ } => Some(ty_name),
+            PccSelfRawExpr::BVar(_)
+            | PccSelfRawExpr::Sort(_)
+            | PccSelfRawExpr::App { f: _, a: _ }
+            | PccSelfRawExpr::Lam { bi: _, ty: _, body: _ }
+            | PccSelfRawExpr::Forall { bi: _, ty: _, body: _ }
+            | PccSelfRawExpr::Let { nondep: _, ty: _, val: _, body: _ }
+            | PccSelfRawExpr::NatLit(_)
+            | PccSelfRawExpr::StrLit(_) => None,
+        }
+    }
+
+    /// Exact specification mirror of `pcc_self_expr_str_idx`.
+    pub open spec fn spec_expr_str_idx(ex: PccSelfRawExpr) -> Option<u32> {
+        match ex {
+            PccSelfRawExpr::NatLit(si) | PccSelfRawExpr::StrLit(si) => Some(si),
+            PccSelfRawExpr::BVar(_)
+            | PccSelfRawExpr::Sort(_)
+            | PccSelfRawExpr::Const { name: _, us_start: _, us_len: _ }
+            | PccSelfRawExpr::App { f: _, a: _ }
+            | PccSelfRawExpr::Lam { bi: _, ty: _, body: _ }
+            | PccSelfRawExpr::Forall { bi: _, ty: _, body: _ }
+            | PccSelfRawExpr::Let { nondep: _, ty: _, val: _, body: _ }
+            | PccSelfRawExpr::Proj { ty_name: _, idx: _, st: _ } => None,
+        }
     }
 }
 
@@ -689,7 +970,10 @@ fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Returns `true` iff `name` is one of the 4 forbidden Lean native-execution/sorry constants.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res => ensures res <==> spec_is_forbidden_native(name@))
+)]
 pub fn pcc_self_is_forbidden_native(name: &[u8]) -> bool {
     eq_bytes(name, &B_SORRY_AX)
         || eq_bytes(name, &B_OF_REDUCE_BOOL)
@@ -698,7 +982,10 @@ pub fn pcc_self_is_forbidden_native(name: &[u8]) -> bool {
 }
 
 /// Returns `true` iff `name` is a reserved base axiom carrier forbidden in deltas.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res => ensures res <==> spec_is_reserved_carrier(name@))
+)]
 pub fn pcc_self_is_reserved_carrier(name: &[u8]) -> bool {
     eq_bytes(name, &B_QUOT)
         || eq_bytes(name, &B_QUOT_MK)
@@ -711,7 +998,14 @@ pub fn pcc_self_is_reserved_carrier(name: &[u8]) -> bool {
 }
 
 /// Classifies a rendered NLD1 name into a compact known-symbol tag (`0..=14`).
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res == spec_classify_known_name(name@),
+            res <= PCC_NAME_UINT8_INST_OFNAT,
+    )
+)]
 pub fn pcc_self_classify_known_name(name: &[u8]) -> u8 {
     if eq_bytes(name, &B_PROPEXT) {
         PCC_NAME_PROPEXT
@@ -747,7 +1041,10 @@ pub fn pcc_self_classify_known_name(name: &[u8]) -> u8 {
 }
 
 /// Maps `ExportDeclKind` to `DriverDeclKind`.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res => ensures res == spec_map_export_decl_kind(k))
+)]
 pub fn pcc_self_map_export_decl_kind(k: ExportDeclKind) -> DriverDeclKind {
     match k {
         ExportDeclKind::Axiom => DriverDeclKind::Axiom,
@@ -762,7 +1059,10 @@ pub fn pcc_self_map_export_decl_kind(k: ExportDeclKind) -> DriverDeclKind {
 }
 
 /// Converts a decoded `DeltaLevel` into a `LevelNode`.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res => ensures res == spec_convert_delta_level(lv))
+)]
 pub fn pcc_self_convert_delta_level(lv: DeltaLevel) -> LevelNode {
     match lv {
         DeltaLevel::Succ(a) => level_node_succ(a),
@@ -773,7 +1073,10 @@ pub fn pcc_self_convert_delta_level(lv: DeltaLevel) -> LevelNode {
 }
 
 /// Converts a `DecodedNld1ExprEntry` into a POD `PccSelfRawExpr` (bounds-checking `u32` fields).
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res => ensures res == spec_convert_nld1_expr(raw, us_start))
+)]
 pub fn pcc_self_convert_nld1_expr(
     raw: DecodedNld1ExprEntry,
     us_start: u32,
@@ -825,7 +1128,14 @@ pub fn pcc_self_convert_nld1_expr(
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            spec_dec_bytes(*final(dec)) == spec_dec_bytes(*old(dec)),
+            res.is_err() ==> res == Err(PccSelfCicError::ProofTampered),
+    )
+)]
 fn skip_nld1_name_list(
     dec: &mut Nld1StreamDecoder<'_>,
     count: usize,
@@ -833,7 +1143,15 @@ fn skip_nld1_name_list(
 ) -> Result<(), PccSelfCicError> {
     let mut tmp = [0u32; 1];
     let mut i: usize = 0usize;
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= count, decreases count - i))]
+    #[cfg_attr(
+        verus_keep_ghost,
+        verus_spec(
+            invariant
+                i <= count,
+                spec_dec_bytes(*dec) == spec_dec_bytes(*old(dec)),
+            decreases count - i,
+        )
+    )]
     while i < count {
         if dec.read_idxs(1usize, 1u32, nl, false, &mut tmp).is_err() {
             return Err(PccSelfCicError::ProofTampered);
@@ -844,7 +1162,19 @@ fn skip_nld1_name_list(
 }
 
 /// Decodes one `NLD1` declaration tail (`Ind`/`Rec`/simple) with zero heap allocation.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            spec_dec_bytes(*final(dec)) == spec_dec_bytes(*old(dec)),
+            match res {
+                Ok(v) => (kt == DECL_TAG_IND || kt == DECL_TAG_REC) ==> v.is_none(),
+                Err(e) =>
+                    e == PccSelfCicError::ProofTampered
+                        || (kt == DECL_TAG_IND && e == PccSelfCicError::UnpinnedNested),
+            }
+    )
+)]
 pub fn pcc_self_decode_decl_tail(
     dec: &mut Nld1StreamDecoder<'_>,
     kt: u8,
@@ -881,7 +1211,15 @@ pub fn pcc_self_decode_decl_tail(
             Err(_) => return Err(PccSelfCicError::ProofTampered),
         };
         let mut i: usize = 0usize;
-        #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= rl, decreases rl - i))]
+        #[cfg_attr(
+            verus_keep_ghost,
+            verus_spec(
+                invariant
+                    i <= rl,
+                    spec_dec_bytes(*dec) == spec_dec_bytes(*old(dec)),
+                decreases rl - i,
+            )
+        )]
         while i < rl {
             if dec.next_rec_rule().is_err() {
                 return Err(PccSelfCicError::ProofTampered);
@@ -902,7 +1240,10 @@ pub fn pcc_self_decode_decl_tail(
 }
 
 /// Returns the referenced `name_idx` if `ex` is `Const` or `Proj`.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res => ensures res == spec_expr_name_idx(ex))
+)]
 pub fn pcc_self_expr_name_idx(ex: PccSelfRawExpr) -> Option<u32> {
     match ex {
         PccSelfRawExpr::Const {
@@ -940,7 +1281,10 @@ pub fn pcc_self_expr_name_idx(ex: PccSelfRawExpr) -> Option<u32> {
 }
 
 /// Returns the referenced `str_idx` if `ex` is `NatLit` or `StrLit`.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res => ensures res == spec_expr_str_idx(ex))
+)]
 pub fn pcc_self_expr_str_idx(ex: PccSelfRawExpr) -> Option<u32> {
     match ex {
         PccSelfRawExpr::NatLit(si) | PccSelfRawExpr::StrLit(si) => Some(si),
@@ -1021,6 +1365,309 @@ verus! {
                 _ => false,
             }
     }
+
+    /// True iff `ex` is a `BVar` node.
+    pub open spec fn spec_raw_expr_is_bvar(ex: PccSelfRawExpr) -> bool {
+        match ex {
+            PccSelfRawExpr::BVar(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Exact name-tag lookup with `PCC_NAME_OTHER` fallback.
+    pub open spec fn spec_name_tag_at(name_tags: Seq<u8>, name_idx: u32) -> u8 {
+        if (name_idx as int) < name_tags.len() {
+            name_tags[name_idx as int]
+        } else {
+            PCC_NAME_OTHER
+        }
+    }
+
+    /// True iff `levels[lid - 1]` is `Succ(0)`.
+    pub open spec fn spec_level_is_succ0(levels: Seq<LevelNode>, lid: u32) -> bool {
+        lid > 0u32
+            && ((lid - 1u32) as int) < levels.len()
+            && levels[(lid - 1u32) as int].kind == LevelNodeKind::Succ
+            && levels[(lid - 1u32) as int].a == 0u32
+    }
+
+    /// True iff `levels[lid - 1]` is `Param(lp)`.
+    pub open spec fn spec_level_is_param(levels: Seq<LevelNode>, lid: u32, lp: u32) -> bool {
+        lid > 0u32
+            && ((lid - 1u32) as int) < levels.len()
+            && levels[(lid - 1u32) as int].kind == LevelNodeKind::Param
+            && levels[(lid - 1u32) as int].a == lp
+    }
+
+    /// True iff `exprs[id]` is a 0-universe-arg `Const` matching `want_tag`.
+    pub open spec fn spec_is_const0(
+        exprs: Seq<PccSelfRawExpr>,
+        name_tags: Seq<u8>,
+        id: u32,
+        want_tag: u8,
+    ) -> bool {
+        (id as int) < exprs.len()
+            && match exprs[id as int] {
+                PccSelfRawExpr::Const { name, us_start: _, us_len } =>
+                    us_len == 0u32 && spec_name_tag_at(name_tags, name) == want_tag,
+                _ => false,
+            }
+    }
+
+    /// True iff `exprs[id]` is a 1-universe-arg `Const` matching `want_tag` with `Param(lp)`.
+    pub open spec fn spec_is_const1_param(
+        exprs: Seq<PccSelfRawExpr>,
+        const_us: Seq<u32>,
+        levels: Seq<LevelNode>,
+        name_tags: Seq<u8>,
+        id: u32,
+        want_tag: u8,
+        lp: u32,
+    ) -> bool {
+        (id as int) < exprs.len()
+            && match exprs[id as int] {
+                PccSelfRawExpr::Const { name, us_start, us_len } =>
+                    us_len == 1u32
+                        && spec_name_tag_at(name_tags, name) == want_tag
+                        && (us_start as int) < const_us.len()
+                        && spec_level_is_param(levels, const_us[us_start as int], lp),
+                _ => false,
+            }
+    }
+
+    /// True iff `exprs[id]` is a 1-universe-arg `Const` matching `want_tag` with `Succ(0)`.
+    pub open spec fn spec_is_const1_succ0(
+        exprs: Seq<PccSelfRawExpr>,
+        const_us: Seq<u32>,
+        levels: Seq<LevelNode>,
+        name_tags: Seq<u8>,
+        id: u32,
+        want_tag: u8,
+    ) -> bool {
+        (id as int) < exprs.len()
+            && match exprs[id as int] {
+                PccSelfRawExpr::Const { name, us_start, us_len } =>
+                    us_len == 1u32
+                        && spec_name_tag_at(name_tags, name) == want_tag
+                        && (us_start as int) < const_us.len()
+                        && spec_level_is_succ0(levels, const_us[us_start as int]),
+                _ => false,
+            }
+    }
+
+    /// True iff the required base carriers are present for the given permitted `axiom_bit`.
+    pub open spec fn spec_axiom_base_carrier_valid(
+        axiom_bit: u8,
+        has_iff: bool,
+        has_eq: bool,
+        has_nonempty: bool,
+        has_quot: bool,
+        has_quot_mk: bool,
+    ) -> bool {
+        if axiom_bit == AXIOM_BIT_PROPEXT {
+            has_iff && has_eq
+        } else if axiom_bit == AXIOM_BIT_CLASSICAL_CHOICE {
+            has_nonempty
+        } else if axiom_bit == AXIOM_BIT_QUOT_SOUND {
+            has_eq && has_quot && has_quot_mk
+        } else {
+            false
+        }
+    }
+
+    /// True iff `n` has all child level indices in bounds of `lm` and `param_bytes` fits in `u32`.
+    pub open spec fn spec_level_node_hashable(
+        n: LevelNode,
+        param_bytes: Seq<u8>,
+        lm: Seq<[u8; 32]>,
+    ) -> bool {
+        match n.kind {
+            LevelNodeKind::Zero => true,
+            LevelNodeKind::Succ => (n.a as int) < lm.len(),
+            LevelNodeKind::Max | LevelNodeKind::IMax =>
+                (n.a as int) < lm.len() && (n.b as int) < lm.len(),
+            LevelNodeKind::Param => param_bytes.len() <= u32::MAX as int,
+        }
+    }
+
+    /// True iff `ex` has all child expr/level/const_us indices in bounds and byte slices fit `u32`.
+    pub open spec fn spec_expr_node_hashable(
+        ex: PccSelfRawExpr,
+        const_us: Seq<u32>,
+        name_bytes: Seq<u8>,
+        str_bytes: Seq<u8>,
+        lm: Seq<[u8; 32]>,
+        em: Seq<[u8; 32]>,
+    ) -> bool {
+        match ex {
+            PccSelfRawExpr::BVar(_) => true,
+            PccSelfRawExpr::Sort(l) => (l as int) < lm.len(),
+            PccSelfRawExpr::Const { name: _, us_start, us_len } =>
+                name_bytes.len() <= u32::MAX as int
+                    && (us_start as int) + (us_len as int) <= const_us.len()
+                    && (forall|idx: int|
+                        (us_start as int) <= idx
+                            && idx < (us_start as int) + (us_len as int) ==>
+                            (#[trigger] const_us[idx] as int) < lm.len()),
+            PccSelfRawExpr::App { f, a } => (f as int) < em.len() && (a as int) < em.len(),
+            PccSelfRawExpr::Lam { bi: _, ty, body }
+            | PccSelfRawExpr::Forall { bi: _, ty, body } =>
+                (ty as int) < em.len() && (body as int) < em.len(),
+            PccSelfRawExpr::Let { nondep: _, ty, val, body } =>
+                (ty as int) < em.len() && (val as int) < em.len() && (body as int) < em.len(),
+            PccSelfRawExpr::NatLit(_) | PccSelfRawExpr::StrLit(_) =>
+                str_bytes.len() <= u32::MAX as int,
+            PccSelfRawExpr::Proj { ty_name: _, idx: _, st } =>
+                name_bytes.len() <= u32::MAX as int && (st as int) < em.len(),
+        }
+    }
+
+    /// True iff `exprs[eid]` is a base-only `Const` whose name tag equals `want_tag`.
+    pub open spec fn spec_is_base_const_tag(
+        exprs: Seq<PccSelfRawExpr>,
+        name_tags: Seq<u8>,
+        is_base_only: Seq<bool>,
+        eid: u32,
+        want_tag: u8,
+    ) -> bool {
+        (eid as int) < exprs.len()
+            && match exprs[eid as int] {
+                PccSelfRawExpr::Const { name, us_start: _, us_len: _ } =>
+                    (name as int) < name_tags.len()
+                        && (name as int) < is_base_only.len()
+                        && name_tags[name as int] == want_tag
+                        && is_base_only[name as int],
+                _ => false,
+            }
+    }
+
+    /// True iff `exprs[eid]` is the base-only `List` head constant (at universe 0 or monomorphic).
+    pub open spec fn spec_is_list_head_core(
+        exprs: Seq<PccSelfRawExpr>,
+        const_us: Seq<u32>,
+        name_tags: Seq<u8>,
+        is_base_only: Seq<bool>,
+        eid: u32,
+    ) -> bool {
+        (eid as int) < exprs.len()
+            && match exprs[eid as int] {
+                PccSelfRawExpr::Const { name, us_start, us_len } =>
+                    (name as int) < name_tags.len()
+                        && (name as int) < is_base_only.len()
+                        && name_tags[name as int] == PCC_NAME_LIST
+                        && is_base_only[name as int]
+                        && (us_len == 0u32
+                            || (us_len == 1u32
+                                && (us_start as int) < const_us.len()
+                                && const_us[us_start as int] == 0u32)),
+                _ => false,
+            }
+    }
+
+    /// True iff `exprs[eid]` has shape `UInt8` (`!chunked`) or `List UInt8` (`chunked`).
+    pub open spec fn spec_is_list_elem_ty(
+        exprs: Seq<PccSelfRawExpr>,
+        const_us: Seq<u32>,
+        name_tags: Seq<u8>,
+        is_base_only: Seq<bool>,
+        eid: u32,
+        chunked: bool,
+    ) -> bool {
+        if !chunked {
+            spec_is_base_const_tag(exprs, name_tags, is_base_only, eid, PCC_NAME_UINT8)
+        } else {
+            (eid as int) < exprs.len()
+                && match exprs[eid as int] {
+                    PccSelfRawExpr::App { f, a } =>
+                        spec_is_list_head_core(exprs, const_us, name_tags, is_base_only, f)
+                            && spec_is_base_const_tag(
+                                exprs,
+                                name_tags,
+                                is_base_only,
+                                a,
+                                PCC_NAME_UINT8,
+                            ),
+                    _ => false,
+                }
+        }
+    }
+
+    /// True iff `exprs[eid]` has shape `List UInt8` (`!chunked`) or `List (List UInt8)` (`chunked`).
+    pub open spec fn spec_is_list_ty(
+        exprs: Seq<PccSelfRawExpr>,
+        const_us: Seq<u32>,
+        name_tags: Seq<u8>,
+        is_base_only: Seq<bool>,
+        eid: u32,
+        chunked: bool,
+    ) -> bool {
+        (eid as int) < exprs.len()
+            && match exprs[eid as int] {
+                PccSelfRawExpr::App { f, a } =>
+                    spec_is_list_head_core(exprs, const_us, name_tags, is_base_only, f)
+                        && spec_is_list_elem_ty(
+                            exprs,
+                            const_us,
+                            name_tags,
+                            is_base_only,
+                            a,
+                            chunked,
+                        ),
+                _ => false,
+            }
+    }
+
+    /// Mathematical remapped index of a delta level child above `base_lvl_len`.
+    pub open spec fn spec_remap_level_idx(idx: u32, base_lvl_len: u32) -> int {
+        if idx == 0u32 {
+            0
+        } else {
+            (base_lvl_len as int) + (idx as int) - 1
+        }
+    }
+
+    /// True iff `out` is the exact checked remap of delta `LevelNode` `n` above `base_lvl_len`.
+    pub open spec fn spec_remapped_level_matches(
+        n: LevelNode,
+        base_lvl_len: u32,
+        out: LevelNode,
+    ) -> bool {
+        out.kind == n.kind
+            && match n.kind {
+                LevelNodeKind::Zero | LevelNodeKind::Param => out == n,
+                LevelNodeKind::Succ =>
+                    out.a as int == spec_remap_level_idx(n.a, base_lvl_len) && out.b == 0u32,
+                LevelNodeKind::Max | LevelNodeKind::IMax =>
+                    out.a as int == spec_remap_level_idx(n.a, base_lvl_len)
+                        && out.b as int == spec_remap_level_idx(n.b, base_lvl_len),
+            }
+    }
+
+    /// Exact specification mirror of `pcc_self_app_codomain`.
+    pub open spec fn spec_app_codomain(exprs: Seq<CicExprNode>, fi: u32) -> u32 {
+        if (fi as int) >= exprs.len() {
+            0u32
+        } else {
+            match exprs[fi as int] {
+                CicExprNode { kind: CicExprKind::Const, a: _, b: _, c }
+                | CicExprNode { kind: CicExprKind::App, a: _, b: _, c } =>
+                    if (c as int) >= exprs.len() {
+                        0u32
+                    } else {
+                        match exprs[c as int] {
+                            CicExprNode {
+                                kind: CicExprKind::ForallE,
+                                a: _,
+                                b: body_ty,
+                                c: _,
+                            } => body_ty,
+                            CicExprNode { kind: _, a: _, b: _, c: _ } => 0u32,
+                        }
+                    },
+                CicExprNode { kind: _, a: _, b: _, c: _ } => 0u32,
+            }
+        }
+    }
 }
 
 #[cfg_attr(
@@ -1042,7 +1689,10 @@ fn expr_at(exprs: &[PccSelfRawExpr], id: u32) -> Option<PccSelfRawExpr> {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res => ensures res == spec_name_tag_at(name_tags@, name_idx))
+)]
 fn name_tag_at(name_tags: &[u8], name_idx: u32) -> u8 {
     let idx = name_idx as usize;
     if idx < name_tags.len() {
@@ -1052,7 +1702,13 @@ fn name_tag_at(name_tags: &[u8], name_idx: u32) -> u8 {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res <==> ((id as int) < exprs@.len() && exprs@[id as int] == PccSelfRawExpr::Sort(0u32)),
+    )
+)]
 fn is_sort0(exprs: &[PccSelfRawExpr], id: u32) -> bool {
     match expr_at(exprs, id) {
         Some(PccSelfRawExpr::Sort(l)) => l == 0u32,
@@ -1060,7 +1716,13 @@ fn is_sort0(exprs: &[PccSelfRawExpr], id: u32) -> bool {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res <==> ((id as int) < exprs@.len() && exprs@[id as int] == PccSelfRawExpr::BVar(want)),
+    )
+)]
 fn is_bvar(exprs: &[PccSelfRawExpr], id: u32, want: u32) -> bool {
     match expr_at(exprs, id) {
         Some(PccSelfRawExpr::BVar(v)) => v == want,
@@ -1068,7 +1730,10 @@ fn is_bvar(exprs: &[PccSelfRawExpr], id: u32, want: u32) -> bool {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res => ensures res <==> spec_level_is_succ0(levels@, lid))
+)]
 fn is_succ0(levels: &[LevelNode], lid: u32) -> bool {
     if lid == 0u32 {
         return false;
@@ -1083,7 +1748,10 @@ fn is_succ0(levels: &[LevelNode], lid: u32) -> bool {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res => ensures res <==> spec_level_is_param(levels@, lid, lp))
+)]
 fn is_param(levels: &[LevelNode], lid: u32, lp: u32) -> bool {
     if lid == 0u32 {
         return false;
@@ -1098,7 +1766,23 @@ fn is_param(levels: &[LevelNode], lid: u32, lp: u32) -> bool {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Some((f, a)) =>
+                    (id as int) < exprs@.len()
+                        && exprs@[id as int] == PccSelfRawExpr::App { f, a },
+                None =>
+                    (id as int) >= exprs@.len()
+                        || match exprs@[id as int] {
+                            PccSelfRawExpr::App { f: _, a: _ } => false,
+                            _ => true,
+                        },
+            }
+    )
+)]
 fn as_app(exprs: &[PccSelfRawExpr], id: u32) -> Option<(u32, u32)> {
     match expr_at(exprs, id) {
         Some(PccSelfRawExpr::App { f, a }) => Some((f, a)),
@@ -1126,7 +1810,10 @@ fn as_pi(exprs: &[PccSelfRawExpr], id: u32, want_bi: u8) -> Option<(u32, u32)> {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res => ensures res <==> spec_is_const0(exprs@, name_tags@, id, want_tag))
+)]
 fn is_const0(exprs: &[PccSelfRawExpr], name_tags: &[u8], id: u32, want_tag: u8) -> bool {
     match expr_at(exprs, id) {
         Some(PccSelfRawExpr::Const {
@@ -1138,7 +1825,13 @@ fn is_const0(exprs: &[PccSelfRawExpr], name_tags: &[u8], id: u32, want_tag: u8) 
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res <==> spec_is_const1_param(exprs@, const_us@, levels@, name_tags@, id, want_tag, lp),
+    )
+)]
 fn is_const1_param(
     exprs: &[PccSelfRawExpr],
     const_us: &[u32],
@@ -1167,7 +1860,13 @@ fn is_const1_param(
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res <==> spec_is_const1_succ0(exprs@, const_us@, levels@, name_tags@, id, want_tag),
+    )
+)]
 fn is_const1_succ0(
     exprs: &[PccSelfRawExpr],
     const_us: &[u32],
@@ -1195,7 +1894,20 @@ fn is_const1_succ0(
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res ==> {
+                &&& (id as int) < exprs@.len()
+                &&& match exprs@[id as int] {
+                    PccSelfRawExpr::App { f: _, a } =>
+                        (a as int) < exprs@.len() && exprs@[a as int] == PccSelfRawExpr::BVar(arg_bv),
+                    _ => false,
+                }
+            }
+    )
+)]
 fn is_quot_mk_app(
     exprs: &[PccSelfRawExpr],
     const_us: &[u32],
@@ -1453,7 +2165,20 @@ pub fn pcc_self_verify_permitted_axiom_shape(
 
 /// Validates required base-checkpoint carriers for one permitted axiom bit, returning the
 /// name of any missing/forged carrier on failure.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() <==> spec_axiom_base_carrier_valid(
+                axiom_bit,
+                has_iff,
+                has_eq,
+                has_nonempty,
+                has_quot,
+                has_quot_mk,
+            ),
+    )
+)]
 pub fn pcc_self_validate_axiom_base_carrier(
     axiom_bit: u8,
     has_iff: bool,
@@ -1498,6 +2223,8 @@ pub fn pcc_self_validate_axiom_base_carrier(
     verus_spec(res =>
         ensures
             res.is_ok() <==> s@.len() <= u32::MAX as int,
+            res.is_err() ==> res == Err(PccSelfCicError::ProofTampered),
+            spec_hasher_wf(*old(h)) ==> spec_hasher_wf(*final(h)),
     )
 )]
 pub fn pcc_self_hash_lp_bytes(h: &mut Blake3CoreHasher, s: &[u8]) -> Result<(), PccSelfCicError> {
@@ -1522,13 +2249,8 @@ pub fn pcc_self_hash_lp_bytes(h: &mut Blake3CoreHasher, s: &[u8]) -> Result<(), 
     verus_keep_ghost,
     verus_spec(res =>
         ensures
-            res.is_ok() ==> match n.kind {
-                LevelNodeKind::Zero => true,
-                LevelNodeKind::Succ => (n.a as int) < lm@.len(),
-                LevelNodeKind::Max | LevelNodeKind::IMax =>
-                    (n.a as int) < lm@.len() && (n.b as int) < lm@.len(),
-                LevelNodeKind::Param => param_bytes@.len() <= u32::MAX as int,
-            },
+            res.is_ok() <==> spec_level_node_hashable(n, param_bytes@, lm@),
+            res.is_err() ==> res == Err(PccSelfCicError::ProofTampered),
     )
 )]
 pub fn pcc_self_hash_level_node(
@@ -1573,7 +2295,21 @@ pub fn pcc_self_hash_level_node(
 
 /// Computes the canonical `noble-pcc-self-stmt/v1` BLAKE3 digest for one `PccSelfRawExpr`,
 /// failing closed on any out-of-bounds level/expr/universe-arg index or oversized byte slice.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() ==> spec_expr_node_hashable(
+                ex,
+                const_us@,
+                name_bytes@,
+                str_bytes@,
+                lm@,
+                em@,
+            ),
+            res.is_err() ==> res == Err(PccSelfCicError::ProofTampered),
+    )
+)]
 pub fn pcc_self_hash_expr_node(
     ex: PccSelfRawExpr,
     const_us: &[u32],
@@ -1628,6 +2364,9 @@ pub fn pcc_self_hash_expr_node(
                         i <= len,
                         start + len == end,
                         end <= const_us@.len(),
+                        forall|idx: int|
+                            (start as int) <= idx && idx < (start as int) + (i as int) ==>
+                                (#[trigger] const_us@[idx] as int) < lm@.len(),
                     decreases len - i,
                 )
             )]
@@ -1722,8 +2461,12 @@ pub fn pcc_self_hash_expr_node(
     verus_spec(res =>
         ensures
             match res {
-                Ok((_, _, n)) => n <= 8usize,
-                Err(_) => true,
+                Ok((h, args, n)) =>
+                    n <= 8usize
+                        && (n > 0usize ==> (cur_start as int) < exprs@.len())
+                        && (n == 1usize ==>
+                            exprs@[cur_start as int] == PccSelfRawExpr::App { f: h, a: args@[0] }),
+                Err(e) => e == PccSelfCicError::SpineTooLong,
             }
     )
 )]
@@ -1737,7 +2480,16 @@ pub fn pcc_self_app_spine(
     let mut fuel: usize = 9usize;
     #[cfg_attr(
         verus_keep_ghost,
-        verus_spec(invariant len <= 8usize && fuel <= 9usize, decreases fuel)
+        verus_spec(
+            invariant
+                len <= 8usize,
+                fuel <= 9usize,
+                len == 0usize ==> cur == cur_start,
+                len > 0usize ==> (cur_start as int) < exprs@.len(),
+                len == 1usize ==>
+                    exprs@[cur_start as int] == (PccSelfRawExpr::App { f: cur, a: rev@[0] }),
+            decreases fuel,
+        )
     )]
     while fuel > 0usize {
         fuel = fuel - 1usize;
@@ -1757,7 +2509,13 @@ pub fn pcc_self_app_spine(
     let mut i: usize = 0usize;
     #[cfg_attr(
         verus_keep_ghost,
-        verus_spec(invariant i <= len && len <= 8usize, decreases len - i)
+        verus_spec(
+            invariant
+                i <= len,
+                len <= 8usize,
+                forall|k: int| 0 <= k < i as int ==> (#[trigger] args@[k]) == rev@[len as int - 1 - k],
+            decreases len - i,
+        )
     )]
     while i < len {
         args[i] = rev[len - 1usize - i];
@@ -1767,7 +2525,13 @@ pub fn pcc_self_app_spine(
 }
 
 /// Checks whether `eid` is a base-only `Const` whose name matches `want_tag`.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res <==> spec_is_base_const_tag(exprs@, name_tags@, is_base_only@, eid, want_tag),
+    )
+)]
 pub fn pcc_self_is_base_const_tag(
     exprs: &[PccSelfRawExpr],
     name_tags: &[u8],
@@ -1791,7 +2555,13 @@ pub fn pcc_self_is_base_const_tag(
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res <==> spec_is_list_head_core(exprs@, const_us@, name_tags@, is_base_only@, eid),
+    )
+)]
 fn is_list_head_core(
     exprs: &[PccSelfRawExpr],
     const_us: &[u32],
@@ -1826,7 +2596,28 @@ fn is_list_head_core(
 }
 
 /// Checks whether `eid` is `UInt8` (when `!chunked`) or `List UInt8` (when `chunked`).
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res ==> spec_is_list_elem_ty(
+                exprs@,
+                const_us@,
+                name_tags@,
+                is_base_only@,
+                eid,
+                chunked,
+            ),
+            !chunked ==> (res <==> spec_is_list_elem_ty(
+                exprs@,
+                const_us@,
+                name_tags@,
+                is_base_only@,
+                eid,
+                false,
+            )),
+    )
+)]
 pub fn pcc_self_is_list_elem_ty(
     exprs: &[PccSelfRawExpr],
     const_us: &[u32],
@@ -1855,7 +2646,13 @@ pub fn pcc_self_is_list_elem_ty(
 }
 
 /// Checks whether `eid` is `List UInt8` (when `!chunked`) or `List (List UInt8)` (when `chunked`).
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res ==> spec_is_list_ty(exprs@, const_us@, name_tags@, is_base_only@, eid, chunked),
+    )
+)]
 pub fn pcc_self_is_list_ty(
     exprs: &[PccSelfRawExpr],
     const_us: &[u32],
@@ -1900,6 +2697,11 @@ verus! {
             }
     }
 
+    /// True iff `b` admits a canonical ASCII decimal byte literal (`"0"`..`"255"`).
+    pub open spec fn spec_has_canonical_u8_decimal(b: u8) -> bool {
+        exists|lit: Seq<u8>| spec_is_canonical_u8_decimal(lit, b)
+    }
+
     /// Constructive refutation: `""`, `"00"`, and `"256"` are never canonical `u8` decimals.
     pub proof fn lemma_refute_invalid_u8_decimals()
         ensures
@@ -1918,7 +2720,9 @@ verus! {
         ensures
             match res {
                 Ok(v) => spec_is_canonical_u8_decimal(b@, v),
-                Err(_) => forall|v: u8| !spec_is_canonical_u8_decimal(b@, v),
+                Err(e) =>
+                    e == PccSelfCicError::CodeByteInvalid
+                        && forall|v: u8| !spec_is_canonical_u8_decimal(b@, v),
             }
     )
 )]
@@ -1965,7 +2769,17 @@ pub fn pcc_self_parse_u8_decimal(b: &[u8]) -> Result<u8, PccSelfCicError> {
     Ok(val as u8)
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Ok((cur, _env)) =>
+                    (cur as int) < exprs@.len() ==> !spec_raw_expr_is_bvar(exprs@[cur as int]),
+                Err(e) => e == PccSelfCicError::CodeByteInvalid,
+            }
+    )
+)]
 fn resolve_let_core<H: PccCodeDecodeHost>(
     host: &H,
     exprs: &[PccSelfRawExpr],
@@ -2012,7 +2826,18 @@ fn resolve_let_core<H: PccCodeDecodeHost>(
     Err(PccSelfCicError::CodeByteInvalid)
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Ok(b) => spec_has_canonical_u8_decimal(b),
+                Err(e) =>
+                    e == PccSelfCicError::CodeByteInvalid
+                        || e == PccSelfCicError::SpineTooLong,
+            }
+    )
+)]
 fn decode_u8_elem_core<H: PccCodeDecodeHost>(
     host: &H,
     exprs: &[PccSelfRawExpr],
@@ -2051,11 +2876,31 @@ fn decode_u8_elem_core<H: PccCodeDecodeHost>(
     if !eq_bytes(host.str_bytes(isi), lit_bytes) {
         return Err(PccSelfCicError::CodeByteInvalid);
     }
-    pcc_self_parse_u8_decimal(lit_bytes)
+    let b = pcc_self_parse_u8_decimal(lit_bytes)?;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(spec_is_canonical_u8_decimal(lit_bytes@, b));
+    }
+    Ok(b)
 }
 
 /// Decodes a Lean `List UInt8` or `List (List UInt8)` code-def expression into raw bytes.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Ok(()) => exists|decoded: Seq<u8>|
+                    decoded.len() <= MAX_CODE_DECODE_BYTES
+                        && decoded.len() <= MAX_CODE_DECODE_STEPS
+                        && (forall|k: int| 0 <= k < decoded.len() ==>
+                            spec_has_canonical_u8_decimal(#[trigger] decoded[k])),
+                Err(e) =>
+                    e == PccSelfCicError::CodeByteInvalid
+                        || e == PccSelfCicError::SpineTooLong,
+            }
+    )
+)]
 pub fn pcc_self_decode_code_def_core<H: PccCodeDecodeHost>(
     host: &mut H,
     exprs: &[PccSelfRawExpr],
@@ -2067,9 +2912,23 @@ pub fn pcc_self_decode_code_def_core<H: PccCodeDecodeHost>(
 ) -> Result<(), PccSelfCicError> {
     host.push_work(val_eid, PCC_LET_NONE, chunked);
     let mut step: usize = 0usize;
+    let mut emitted: usize = 0usize;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost mut ghost_decoded: Seq<u8> = Seq::<u8>::empty();
+    }
     #[cfg_attr(
         verus_keep_ghost,
-        verus_spec(invariant step <= MAX_CODE_DECODE_STEPS, decreases MAX_CODE_DECODE_STEPS - step)
+        verus_spec(
+            invariant
+                step <= MAX_CODE_DECODE_STEPS,
+                emitted <= step,
+                emitted <= MAX_CODE_DECODE_BYTES,
+                ghost_decoded.len() == emitted as int,
+                forall|k: int| 0 <= k < ghost_decoded.len() ==>
+                    spec_has_canonical_u8_decimal(#[trigger] ghost_decoded[k]),
+            decreases MAX_CODE_DECODE_STEPS - step,
+        )
     )]
     while step < MAX_CODE_DECODE_STEPS {
         let (raw_id, raw_env, cur_chunked) = match host.pop_work() {
@@ -2129,11 +2988,16 @@ pub fn pcc_self_decode_code_def_core<H: PccCodeDecodeHost>(
             if cur_chunked {
                 host.push_work(args[1], lenv, false);
             } else {
-                if host.out_len() >= MAX_CODE_DECODE_BYTES {
+                if host.out_len() >= MAX_CODE_DECODE_BYTES || emitted >= MAX_CODE_DECODE_BYTES {
                     return Err(PccSelfCicError::CodeByteInvalid);
                 }
                 let b = decode_u8_elem_core(host, exprs, name_tags, base_only, args[1], lenv)?;
                 host.push_out_byte(b);
+                emitted = emitted + 1usize;
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    ghost_decoded = ghost_decoded.push(b);
+                }
             }
             continue;
         }
@@ -2144,7 +3008,16 @@ pub fn pcc_self_decode_code_def_core<H: PccCodeDecodeHost>(
 
 /// Remaps one delta `LevelNode`'s non-zero child level indices above `base_lvl_len` using
 /// checked arithmetic (zero wraparound). `Param.a` is a name index and is never remapped.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Ok(out) => spec_remapped_level_matches(n, base_lvl_len, out),
+                Err(e) => e == PccSelfCicError::LowerFailed,
+            }
+    )
+)]
 pub fn pcc_self_remap_delta_level(
     n: LevelNode,
     base_lvl_len: u32,
@@ -2204,7 +3077,10 @@ pub fn pcc_self_remap_delta_level(
 }
 
 /// Computes the codomain expression ID of an applied `CicExprNode` function expression.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res => ensures res == spec_app_codomain(exprs@, fi))
+)]
 pub fn pcc_self_app_codomain(exprs: &[CicExprNode], fi: u32) -> u32 {
     let idx = fi as usize;
     if idx >= exprs.len() {
@@ -2295,7 +3171,17 @@ pub fn pcc_self_pi_out_lvl<H: PccLowerHost>(host: &H, bi: u32) -> u8 {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            inner == u32::MAX ==> res == Err(PccSelfCicError::LowerFailed),
+            match res {
+                Ok(lvl_id) => lvl_id > inner,
+                Err(e) => e == PccSelfCicError::LowerFailed,
+            }
+    )
+)]
 fn ensure_succ_lvl_core<H: PccLowerHost>(
     host: &mut H,
     inner: u32,
@@ -2317,10 +3203,26 @@ fn ensure_succ_lvl_core<H: PccLowerHost>(
     if total == u32::MAX {
         return Err(PccSelfCicError::LowerFailed);
     }
-    host.push_delta_lvl(level_node_succ(inner))
+    let pushed = host.push_delta_lvl(level_node_succ(inner))?;
+    if pushed <= inner {
+        return Err(PccSelfCicError::LowerFailed);
+    }
+    Ok(pushed)
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Ok(lvl_id) =>
+                    (depth == 0u8 ==> lvl_id == 0u32)
+                        && (depth == 1u8 ==> lvl_id >= 1u32)
+                        && (depth >= 2u8 ==> lvl_id >= 2u32),
+                Err(e) => e == PccSelfCicError::LowerFailed,
+            }
+    )
+)]
 fn ensure_nat_lvl_core<H: PccLowerHost>(
     host: &mut H,
     depth: u8,
@@ -2352,14 +3254,25 @@ fn ensure_nat_lvl_core<H: PccLowerHost>(
     ensure_succ_lvl_core(host, l1, base_lvl_len)
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Ok(expr_id) => (expr_id as int) < usize::MAX as int,
+                Err(e) => e == PccSelfCicError::LowerFailed,
+            }
+    )
+)]
 fn ensure_sort_core<H: PccLowerHost>(
     host: &mut H,
     lvl_id: u32,
     base_lvl_len: u32,
 ) -> Result<u32, PccSelfCicError> {
     if let Some(id) = host.sort_cache_get(lvl_id) {
-        return Ok(id);
+        if (id as usize) < host.expr_slice().len() {
+            return Ok(id);
+        }
     }
     let succ_lvl_id = ensure_succ_lvl_core(host, lvl_id, base_lvl_len)?;
     let succ_expr_id = host.expr_push_raw(CicExprNode {
@@ -2374,12 +3287,27 @@ fn ensure_sort_core<H: PccLowerHost>(
         b: succ_expr_id,
         c: 0u32,
     })?;
+    if (cur_expr_id as usize) >= host.expr_slice().len() {
+        return Err(PccSelfCicError::LowerFailed);
+    }
     host.sort_cache_set(lvl_id, cur_expr_id);
     Ok(cur_expr_id)
 }
 
 /// Iteratively lowers one `PccSelfRawExpr` DAG root into interned `CicExprNode` entries.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Ok(id) => (id as int) < usize::MAX as int,
+                Err(e) =>
+                    e == PccSelfCicError::LowerFailed
+                        || e == PccSelfCicError::UnknownConst
+                        || e == PccSelfCicError::UnknownProj,
+            }
+    )
+)]
 pub fn pcc_self_lower_expr_core<H: PccLowerHost>(
     host: &mut H,
     raw_exprs: &[PccSelfRawExpr],
@@ -2572,7 +3500,13 @@ pub fn pcc_self_lower_expr_core<H: PccLowerHost>(
         host.map_eid_set(eid, id);
     }
     match host.map_eid_get(root) {
-        Some(id) => Ok(id),
+        Some(id) => {
+            if (id as usize) < host.expr_slice().len() {
+                Ok(id)
+            } else {
+                Err(PccSelfCicError::LowerFailed)
+            }
+        }
         None => Err(PccSelfCicError::LowerFailed),
     }
 }
@@ -3141,7 +4075,9 @@ verus! {
     verus_keep_ghost,
     verus_spec(res =>
         ensures
-            res.is_ok() ==> spec_expr_closed(exprs@, eid, cutoff, fuel as nat),
+            *final(step_budget) <= *old(step_budget),
+            res.is_ok() ==> (*final(step_budget) < *old(step_budget)
+                && spec_expr_closed(exprs@, eid, cutoff, fuel as nat)),
         decreases fuel,
     )
 )]
@@ -3198,7 +4134,29 @@ pub fn pcc_self_check_expr_closed(
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(decreases fuel))]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            *final(step_budget) <= *old(step_budget),
+            final(memo_depth)@.len() == old(memo_depth)@.len(),
+            final(memo_val)@.len() == old(memo_val)@.len(),
+            (depth > 64u32 || fuel == 0u32 || *old(step_budget) == 0usize) ==>
+                res == Err(PccSelfCicError::DriverError),
+            match res {
+                Ok(out) =>
+                    depth <= 64u32
+                        && fuel > 0u32
+                        && *old(step_budget) > 0usize
+                        && (((eid as int) < old(memo_depth)@.len()
+                            && (eid as int) < old(memo_val)@.len()) ==>
+                            (final(memo_depth)@[eid as int] == depth
+                                && final(memo_val)@[eid as int] == out)),
+                Err(_) => true,
+            },
+        decreases fuel,
+    )
+)]
 fn subst_bvar0_rec<A: PccExprArena>(
     arena: &mut A,
     eid: u32,
@@ -3218,7 +4176,10 @@ fn subst_bvar0_rec<A: PccExprArena>(
         && memo_val[idx] != u32::MAX
         && memo_depth[idx] == depth
     {
-        return Ok(memo_val[idx]);
+        let mv = memo_val[idx];
+        if (mv as usize) < arena.expr_slice().len() {
+            return Ok(mv);
+        }
     }
     *step_budget = *step_budget - 1usize;
     let next_fuel = fuel - 1u32;
@@ -3402,7 +4363,30 @@ fn subst_bvar0_rec<A: PccExprArena>(
 /// `PccExprArena`: verifies `repl` is closed (`cutoff = 0`) upfront via
 /// [`pcc_self_check_expr_closed`] before substituting (`depth <= 64`, explicit `fuel` and
 /// `step_budget`; shifts free `BVar > depth` and substitutes `.c` on `ForallE`/`Lam`).
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            *final(step_budget) <= *old(step_budget),
+            final(memo_depth)@.len() == old(memo_depth)@.len(),
+            final(memo_val)@.len() == old(memo_val)@.len(),
+            (depth > 64u32 || fuel == 0u32 || *old(step_budget) == 0usize) ==> res.is_err(),
+            match res {
+                Ok(out) =>
+                    depth <= 64u32
+                        && fuel > 0u32
+                        && *final(step_budget) < *old(step_budget)
+                        && (exists|init_exprs: Seq<CicExprNode>|
+                            (repl as int) < init_exprs.len()
+                                && spec_expr_closed(init_exprs, repl, 0u32, fuel as nat))
+                        && (((eid as int) < old(memo_depth)@.len()
+                            && (eid as int) < old(memo_val)@.len()) ==>
+                            (final(memo_depth)@[eid as int] == depth
+                                && final(memo_val)@[eid as int] == out)),
+                Err(_) => true,
+            }
+    )
+)]
 pub fn pcc_self_subst_bvar0_core<A: PccExprArena>(
     arena: &mut A,
     eid: u32,
@@ -3426,12 +4410,26 @@ pub fn pcc_self_subst_bvar0_core<A: PccExprArena>(
     )
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Some(v) => exists|i: int| 0 <= i < def_vals@.len() && def_vals@[i] == (cid, v),
+                None => forall|i: int| 0 <= i < def_vals@.len() ==> def_vals@[i].0 != cid,
+            }
+    )
+)]
 fn lookup_def_val(def_vals: &[(u32, u32)], cid: u32) -> Option<u32> {
     let mut i: usize = 0usize;
     #[cfg_attr(
         verus_keep_ghost,
-        verus_spec(invariant i <= def_vals@.len(), decreases def_vals@.len() - i)
+        verus_spec(
+            invariant
+                i <= def_vals@.len(),
+                forall|j: int| 0 <= j < i as int ==> def_vals@[j].0 != cid,
+            decreases def_vals@.len() - i,
+        )
     )]
     while i < def_vals.len() {
         if def_vals[i].0 == cid {
@@ -3467,7 +4465,18 @@ pub enum PccSelfDeclStep {
 }
 
 /// Returns an empty zero-initialized `CicDeclEntry` slot for delta environment preallocation.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.name == 0u32
+                && res.kind == DriverDeclKind::Axiom
+                && res.level_params_len == 0u32
+                && res.type_expr == 0u32
+                && res.value_expr.is_none()
+                && !res.axiom_permitted,
+    )
+)]
 pub const fn pcc_self_empty_decl_entry() -> CicDeclEntry {
     CicDeclEntry {
         name: 0u32,
@@ -3486,7 +4495,24 @@ pub const fn pcc_self_empty_decl_entry() -> CicDeclEntry {
 }
 
 /// Constructs a delta `CicDeclEntry` for replay checking.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.name == did
+                && res.kind == kind
+                && res.level_params_len == lp_len
+                && res.type_expr == type_id
+                && res.value_expr == val_id
+                && res.axiom_permitted == axiom_permitted
+                && !res.quot_eq_single_ctor
+                && !res.ind_mutual_scc_valid
+                && !res.ind_ctors_strictly_positive
+                && res.ctor_parent_ind == 0u32
+                && !res.is_struct_proj_target
+                && !res.rec_rules_valid,
+    )
+)]
 pub const fn pcc_self_make_decl_entry(
     did: u32,
     kind: DriverDeclKind,
@@ -3512,7 +4538,31 @@ pub const fn pcc_self_make_decl_entry(
 }
 
 /// Extracts all 9 header digests from a validated `.npkg` v3 buffer into `NpkgLmsSigningInputsV3`.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Some(inp) =>
+                    bytes@.len() >= 448
+                        && inp.spec_id@ =~= bytes@.subrange(16, 48)
+                        && inp.contract_id@ =~= bytes@.subrange(48, 80)
+                        && inp.abi_id@ =~= bytes@.subrange(80, 112)
+                        && inp.artifact_blake3@ =~= bytes@.subrange(112, 144)
+                        && inp.symtab_blake3@ =~= bytes@.subrange(256, 288)
+                        && inp.metadata_blake3@ =~= bytes@.subrange(288, 320)
+                        && inp.exec_text_blake3@ =~= bytes@.subrange(352, 384)
+                        && inp.witness_blake3@ =~= bytes@.subrange(384, 416)
+                        && inp.approval_blake3@ =~= bytes@.subrange(416, 448)
+                        && inp.proof_table_blake3 == proof_table_blake3
+                        && inp.layout == layout
+                        && inp.elf_kind == elf_kind
+                        && inp.version == version
+                        && inp.verification_depth == verification_depth,
+                None => bytes@.len() < 448,
+            }
+    )
+)]
 pub fn pcc_self_extract_v3_signing_inputs(
     bytes: &[u8],
     proof_table_blake3: [u8; 32],
@@ -3549,7 +4599,15 @@ pub fn pcc_self_extract_v3_signing_inputs(
 }
 
 /// Writes the Genesis meaning-closure domain + code-def header into `h`.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() <==> code_def_name@.len() <= u32::MAX as int,
+            res.is_err() ==> res == Err(PccSelfCicError::ProofTampered),
+            spec_hasher_wf(*old(h)) ==> spec_hasher_wf(*final(h)),
+    )
+)]
 pub fn pcc_self_hash_meaning_closure_head(
     h: &mut Blake3CoreHasher,
     code_def_name: &[u8],
@@ -3565,7 +4623,15 @@ pub fn pcc_self_hash_meaning_closure_head(
 }
 
 /// Writes one meaning-closure declaration header (`decl:`, name, kind tag, lp count) into `h`.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() <==> decl_name@.len() <= u32::MAX as int,
+            res.is_err() ==> res == Err(PccSelfCicError::ProofTampered),
+            spec_hasher_wf(*old(h)) ==> spec_hasher_wf(*final(h)),
+    )
+)]
 pub fn pcc_self_hash_meaning_closure_decl_head(
     h: &mut Blake3CoreHasher,
     decl_name: &[u8],
@@ -3592,7 +4658,33 @@ pub fn pcc_self_hash_meaning_closure_decl_head(
 /// Checks one delta declaration via `check_decl_fuel_driver`, minting a non-forgeable
 /// [`PccSelfCheckedDeclWitness`] on success, or falling back to `pcc_self_begin_dep_app_thm`
 /// for monomorphic theorems whose proof requires delta unfolding.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Ok(PccSelfDeclStep::Done(w)) =>
+                    spec_cic_expr_arena_wf(base_levels@, delta_levels@, exprs@)
+                        && spec_level_dag_wf(base_levels@, delta_levels@)
+                        && spec_checked_decl_witness_used_dep_app(w) == false
+                        && spec_checked_decl_witness_decl_name_b3(w) == decl_name_b3
+                        && spec_checked_decl_witness_summary(w).name == entry.name
+                        && spec_checked_decl_witness_summary(w).kind == entry.kind
+                        && spec_checked_decl_witness_summary(w).permitted_axiom_bit == axiom_bit
+                        && spec_checked_decl_witness_summary(w).is_monomorphic
+                            == (entry.level_params_len == 0u32),
+                Ok(PccSelfDeclStep::NeedDepApp { cod, arg_id, budget: _ }) =>
+                    spec_cic_expr_arena_wf(base_levels@, delta_levels@, exprs@)
+                        && spec_level_dag_wf(base_levels@, delta_levels@)
+                        && entry.kind == DriverDeclKind::Thm
+                        && entry.level_params_len == 0u32
+                        && entry.value_expr.is_some()
+                        && (cod as int) < exprs@.len()
+                        && (arg_id as int) < exprs@.len(),
+                Err(_) => true,
+            }
+    )
+)]
 pub fn pcc_self_check_decl_or_begin_dep_app(
     base_levels: &[LevelNode],
     delta_levels: &[LevelNode],
@@ -3768,7 +4860,20 @@ fn find_decl_idx_in_slice(env: &[CicDeclEntry], target_id: u32) -> Option<usize>
     None
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res <==> exists|i: int|
+                0 <= i
+                    && i < (if (prefix_len as int) <= witnesses@.len() {
+                        prefix_len as int
+                    } else {
+                        witnesses@.len() as int
+                    })
+                    && spec_checked_decl_witness_summary(witnesses@[i]).name == name,
+    )
+)]
 fn witnesses_prefix_contains_name(
     witnesses: &[PccSelfCheckedDeclWitness],
     prefix_len: usize,
@@ -3782,7 +4887,19 @@ fn witnesses_prefix_contains_name(
     let mut i: usize = 0usize;
     #[cfg_attr(
         verus_keep_ghost,
-        verus_spec(invariant i <= lim && lim <= witnesses@.len(), decreases lim - i)
+        verus_spec(
+            invariant
+                i <= lim,
+                lim <= witnesses@.len(),
+                lim as int == (if (prefix_len as int) <= witnesses@.len() {
+                    prefix_len as int
+                } else {
+                    witnesses@.len() as int
+                }),
+                forall|j: int| 0 <= j < i as int ==>
+                    spec_checked_decl_witness_summary(witnesses@[j]).name != name,
+            decreases lim - i,
+        )
     )]
     while i < lim {
         if witnesses[i].summary.name == name {
@@ -3793,12 +4910,23 @@ fn witnesses_prefix_contains_name(
     false
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res <==> exists|i: int| 0 <= i < ids@.len() && ids@[i] == target,
+    )
+)]
 fn slice_contains_u32_local(ids: &[u32], target: u32) -> bool {
     let mut i: usize = 0usize;
     #[cfg_attr(
         verus_keep_ghost,
-        verus_spec(invariant i <= ids@.len(), decreases ids@.len() - i)
+        verus_spec(
+            invariant
+                i <= ids@.len(),
+                forall|j: int| 0 <= j < i as int ==> ids@[j] != target,
+            decreases ids@.len() - i,
+        )
     )]
     while i < ids.len() {
         if ids[i] == target {
@@ -4236,9 +5364,160 @@ pub enum AdmitErrorKind {
     RxGapUnverified,
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+    /// Exact specification mirror of `AdmitErrorKind::code`.
+    pub open spec fn spec_admit_error_code(k: AdmitErrorKind) -> &'static str {
+        match k {
+            AdmitErrorKind::LegacyUnreplayedRetired => "E_NPKG_LEGACY_UNREPLAYED_RETIRED",
+            AdmitErrorKind::MissingEmbeddedNld1 => "E_NPKG_V3_MISSING_EMBEDDED_NLD1",
+            AdmitErrorKind::UnverifiedForbidden => "E_NPKG_V3_UNVERIFIED_FORBIDDEN",
+            AdmitErrorKind::ProofTampered => "E_NPKG_V3_PROOF_TAMPERED",
+            AdmitErrorKind::ArtifactBindingMismatch => "E_NPKG_V3_ARTIFACT_BINDING_MISMATCH",
+            AdmitErrorKind::SpecIdMismatch => "E_NPKG_V3_SPEC_ID_MISMATCH",
+            AdmitErrorKind::ReplayFailed => "E_NPKG_V3_REPLAY_FAILED",
+            AdmitErrorKind::UnboundStatement => E_PCC_NPKG_V3_UNBOUND_STATEMENT,
+            AdmitErrorKind::BindingRequired => E_PCC_NPKG_V3_BINDING_REQUIRED,
+            AdmitErrorKind::CodeBindingMismatch => E_PCC_NPKG_V3_CODE_BINDING_MISMATCH,
+            AdmitErrorKind::CodeNotReferenced => E_PCC_NPKG_V3_CODE_NOT_REFERENCED,
+            AdmitErrorKind::MeaningClosureMismatch => E_PCC_NPKG_V3_MEANING_CLOSURE_MISMATCH,
+            AdmitErrorKind::SecondaryContainerForbidden => E_PCC_SECONDARY_CONTAINER_FORBIDDEN,
+            AdmitErrorKind::LmsSignatureInvalid => "E_NPKG_V3_LMS_SIGNATURE_INVALID",
+            AdmitErrorKind::DevKeyForbidden => E_PCC_RELEASE_DEV_KEY_FORBIDDEN,
+            AdmitErrorKind::Unauthenticated => E_PCC_NPKG_V3_UNAUTHENTICATED,
+            AdmitErrorKind::StructuralInvalid => "E_NPKG_V3_STRUCTURAL_INVALID",
+            AdmitErrorKind::ElfWxViolation => "E_NPKG_V3_ELF_WX_VIOLATION",
+            AdmitErrorKind::RxGapUnverified => "E_NPKG_V3_RX_GAP_UNVERIFIED",
+        }
+    }
+
+    /// Exact specification mirror of `AdmitErrorKind::from_v3_kind`.
+    pub open spec fn spec_admit_error_from_v3_kind(k: NpkgV3ErrorKind) -> AdmitErrorKind {
+        match k {
+            NpkgV3ErrorKind::LegacyUnreplayedRetired => AdmitErrorKind::LegacyUnreplayedRetired,
+            NpkgV3ErrorKind::MissingEmbeddedNld1 => AdmitErrorKind::MissingEmbeddedNld1,
+            NpkgV3ErrorKind::UnverifiedForbidden => AdmitErrorKind::UnverifiedForbidden,
+            NpkgV3ErrorKind::ProofTampered => AdmitErrorKind::ProofTampered,
+            NpkgV3ErrorKind::ArtifactBindingMismatch => AdmitErrorKind::ArtifactBindingMismatch,
+            NpkgV3ErrorKind::SpecIdMismatch => AdmitErrorKind::SpecIdMismatch,
+            NpkgV3ErrorKind::ReplayFailed => AdmitErrorKind::ReplayFailed,
+            NpkgV3ErrorKind::UnboundStatement => AdmitErrorKind::UnboundStatement,
+            NpkgV3ErrorKind::BindingRequired => AdmitErrorKind::BindingRequired,
+            NpkgV3ErrorKind::CodeBindingMismatch => AdmitErrorKind::CodeBindingMismatch,
+            NpkgV3ErrorKind::CodeNotReferenced => AdmitErrorKind::CodeNotReferenced,
+            NpkgV3ErrorKind::MeaningClosureMismatch => AdmitErrorKind::MeaningClosureMismatch,
+            NpkgV3ErrorKind::LmsSignatureInvalid => AdmitErrorKind::LmsSignatureInvalid,
+            NpkgV3ErrorKind::DevKeyForbidden => AdmitErrorKind::DevKeyForbidden,
+            NpkgV3ErrorKind::Unauthenticated => AdmitErrorKind::Unauthenticated,
+            NpkgV3ErrorKind::UnreplayedForbiddenByDefault
+            | NpkgV3ErrorKind::StructuralInvalid
+            | NpkgV3ErrorKind::ExecArchAbsent
+            | NpkgV3ErrorKind::IntegrityOnlyNotIsaRefinement => AdmitErrorKind::StructuralInvalid,
+        }
+    }
+
+    /// Exact specification mirror of `AdmitErrorKind::from_ouroboros`.
+    pub open spec fn spec_admit_error_from_ouroboros(err: OuroborosBindingError) -> AdmitErrorKind {
+        match err {
+            OuroborosBindingError::NonNpkgV3Container =>
+                AdmitErrorKind::SecondaryContainerForbidden,
+            OuroborosBindingError::EmptyShippedCode | OuroborosBindingError::CodeBytesMismatch =>
+                AdmitErrorKind::CodeBindingMismatch,
+            OuroborosBindingError::CodeDefNotReferenced => AdmitErrorKind::CodeNotReferenced,
+            OuroborosBindingError::MeaningClosureMismatch => AdmitErrorKind::MeaningClosureMismatch,
+            OuroborosBindingError::DevKeyNotRejected => AdmitErrorKind::DevKeyForbidden,
+            OuroborosBindingError::UnanchoredCircularBootstrap
+            | OuroborosBindingError::GenerationNotMonotone
+            | OuroborosBindingError::SpecIdMismatch
+            | OuroborosBindingError::StackWidened
+            | OuroborosBindingError::StackExceedsAbiCap
+            | OuroborosBindingError::CtLevelDowngraded
+            | OuroborosBindingError::CtLevelBelowMinimum
+            | OuroborosBindingError::StepBoundRegressed
+            | OuroborosBindingError::NotSelfAdmitted
+            | OuroborosBindingError::Stage0NonZeroRc
+            | OuroborosBindingError::VerusSelfNonZeroRc
+            | OuroborosBindingError::X86NonZeroRc
+            | OuroborosBindingError::WasmNonZeroRc
+            | OuroborosBindingError::CrossIsaDigestDivergence
+            | OuroborosBindingError::ManifestMinNodesZero
+            | OuroborosBindingError::ManifestInsufficientNodes
+            | OuroborosBindingError::ManifestNodeCountMismatch
+            | OuroborosBindingError::ManifestNodesNotAdmitted
+            | OuroborosBindingError::ManifestMerkleRootMismatch => AdmitErrorKind::ReplayFailed,
+        }
+    }
+}
+
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res => ensures res == spec_admit_error_from_v3_kind(k))
+)]
+const fn admit_error_from_v3_kind_core(k: NpkgV3ErrorKind) -> AdmitErrorKind {
+    match k {
+        NpkgV3ErrorKind::LegacyUnreplayedRetired => AdmitErrorKind::LegacyUnreplayedRetired,
+        NpkgV3ErrorKind::MissingEmbeddedNld1 => AdmitErrorKind::MissingEmbeddedNld1,
+        NpkgV3ErrorKind::UnverifiedForbidden => AdmitErrorKind::UnverifiedForbidden,
+        NpkgV3ErrorKind::ProofTampered => AdmitErrorKind::ProofTampered,
+        NpkgV3ErrorKind::ArtifactBindingMismatch => AdmitErrorKind::ArtifactBindingMismatch,
+        NpkgV3ErrorKind::SpecIdMismatch => AdmitErrorKind::SpecIdMismatch,
+        NpkgV3ErrorKind::ReplayFailed => AdmitErrorKind::ReplayFailed,
+        NpkgV3ErrorKind::UnboundStatement => AdmitErrorKind::UnboundStatement,
+        NpkgV3ErrorKind::BindingRequired => AdmitErrorKind::BindingRequired,
+        NpkgV3ErrorKind::CodeBindingMismatch => AdmitErrorKind::CodeBindingMismatch,
+        NpkgV3ErrorKind::CodeNotReferenced => AdmitErrorKind::CodeNotReferenced,
+        NpkgV3ErrorKind::MeaningClosureMismatch => AdmitErrorKind::MeaningClosureMismatch,
+        NpkgV3ErrorKind::LmsSignatureInvalid => AdmitErrorKind::LmsSignatureInvalid,
+        NpkgV3ErrorKind::DevKeyForbidden => AdmitErrorKind::DevKeyForbidden,
+        NpkgV3ErrorKind::Unauthenticated => AdmitErrorKind::Unauthenticated,
+        NpkgV3ErrorKind::UnreplayedForbiddenByDefault
+        | NpkgV3ErrorKind::StructuralInvalid
+        | NpkgV3ErrorKind::ExecArchAbsent
+        | NpkgV3ErrorKind::IntegrityOnlyNotIsaRefinement => AdmitErrorKind::StructuralInvalid,
+    }
+}
+
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res => ensures res == spec_admit_error_from_ouroboros(err))
+)]
+const fn admit_error_from_ouroboros_core(err: OuroborosBindingError) -> AdmitErrorKind {
+    match err {
+        OuroborosBindingError::NonNpkgV3Container => AdmitErrorKind::SecondaryContainerForbidden,
+        OuroborosBindingError::EmptyShippedCode | OuroborosBindingError::CodeBytesMismatch => {
+            AdmitErrorKind::CodeBindingMismatch
+        }
+        OuroborosBindingError::CodeDefNotReferenced => AdmitErrorKind::CodeNotReferenced,
+        OuroborosBindingError::MeaningClosureMismatch => AdmitErrorKind::MeaningClosureMismatch,
+        OuroborosBindingError::DevKeyNotRejected => AdmitErrorKind::DevKeyForbidden,
+        OuroborosBindingError::UnanchoredCircularBootstrap
+        | OuroborosBindingError::GenerationNotMonotone
+        | OuroborosBindingError::SpecIdMismatch
+        | OuroborosBindingError::StackWidened
+        | OuroborosBindingError::StackExceedsAbiCap
+        | OuroborosBindingError::CtLevelDowngraded
+        | OuroborosBindingError::CtLevelBelowMinimum
+        | OuroborosBindingError::StepBoundRegressed
+        | OuroborosBindingError::NotSelfAdmitted
+        | OuroborosBindingError::Stage0NonZeroRc
+        | OuroborosBindingError::VerusSelfNonZeroRc
+        | OuroborosBindingError::X86NonZeroRc
+        | OuroborosBindingError::WasmNonZeroRc
+        | OuroborosBindingError::CrossIsaDigestDivergence
+        | OuroborosBindingError::ManifestMinNodesZero
+        | OuroborosBindingError::ManifestInsufficientNodes
+        | OuroborosBindingError::ManifestNodeCountMismatch
+        | OuroborosBindingError::ManifestNodesNotAdmitted
+        | OuroborosBindingError::ManifestMerkleRootMismatch => AdmitErrorKind::ReplayFailed,
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl AdmitErrorKind {
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(
+        verus_keep_ghost,
+        verus_spec(res => ensures res == spec_admit_error_code(self))
+    )]
     pub const fn code(self) -> &'static str {
         match self {
             Self::LegacyUnreplayedRetired => "E_NPKG_LEGACY_UNREPLAYED_RETIRED",
@@ -4265,59 +5544,12 @@ impl AdmitErrorKind {
 
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub const fn from_v3_kind(k: NpkgV3ErrorKind) -> Self {
-        match k {
-            NpkgV3ErrorKind::LegacyUnreplayedRetired => Self::LegacyUnreplayedRetired,
-            NpkgV3ErrorKind::MissingEmbeddedNld1 => Self::MissingEmbeddedNld1,
-            NpkgV3ErrorKind::UnverifiedForbidden => Self::UnverifiedForbidden,
-            NpkgV3ErrorKind::ProofTampered => Self::ProofTampered,
-            NpkgV3ErrorKind::ArtifactBindingMismatch => Self::ArtifactBindingMismatch,
-            NpkgV3ErrorKind::SpecIdMismatch => Self::SpecIdMismatch,
-            NpkgV3ErrorKind::ReplayFailed => Self::ReplayFailed,
-            NpkgV3ErrorKind::UnboundStatement => Self::UnboundStatement,
-            NpkgV3ErrorKind::BindingRequired => Self::BindingRequired,
-            NpkgV3ErrorKind::CodeBindingMismatch => Self::CodeBindingMismatch,
-            NpkgV3ErrorKind::CodeNotReferenced => Self::CodeNotReferenced,
-            NpkgV3ErrorKind::MeaningClosureMismatch => Self::MeaningClosureMismatch,
-            NpkgV3ErrorKind::LmsSignatureInvalid => Self::LmsSignatureInvalid,
-            NpkgV3ErrorKind::DevKeyForbidden => Self::DevKeyForbidden,
-            NpkgV3ErrorKind::Unauthenticated => Self::Unauthenticated,
-            NpkgV3ErrorKind::UnreplayedForbiddenByDefault
-            | NpkgV3ErrorKind::StructuralInvalid
-            | NpkgV3ErrorKind::ExecArchAbsent
-            | NpkgV3ErrorKind::IntegrityOnlyNotIsaRefinement => Self::StructuralInvalid,
-        }
+        admit_error_from_v3_kind_core(k)
     }
 
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub const fn from_ouroboros(err: OuroborosBindingError) -> Self {
-        match err {
-            OuroborosBindingError::NonNpkgV3Container => Self::SecondaryContainerForbidden,
-            OuroborosBindingError::EmptyShippedCode | OuroborosBindingError::CodeBytesMismatch => {
-                Self::CodeBindingMismatch
-            }
-            OuroborosBindingError::CodeDefNotReferenced => Self::CodeNotReferenced,
-            OuroborosBindingError::MeaningClosureMismatch => Self::MeaningClosureMismatch,
-            OuroborosBindingError::DevKeyNotRejected => Self::DevKeyForbidden,
-            OuroborosBindingError::UnanchoredCircularBootstrap
-            | OuroborosBindingError::GenerationNotMonotone
-            | OuroborosBindingError::SpecIdMismatch
-            | OuroborosBindingError::StackWidened
-            | OuroborosBindingError::StackExceedsAbiCap
-            | OuroborosBindingError::CtLevelDowngraded
-            | OuroborosBindingError::CtLevelBelowMinimum
-            | OuroborosBindingError::StepBoundRegressed
-            | OuroborosBindingError::NotSelfAdmitted
-            | OuroborosBindingError::Stage0NonZeroRc
-            | OuroborosBindingError::VerusSelfNonZeroRc
-            | OuroborosBindingError::X86NonZeroRc
-            | OuroborosBindingError::WasmNonZeroRc
-            | OuroborosBindingError::CrossIsaDigestDivergence
-            | OuroborosBindingError::ManifestMinNodesZero
-            | OuroborosBindingError::ManifestInsufficientNodes
-            | OuroborosBindingError::ManifestNodeCountMismatch
-            | OuroborosBindingError::ManifestNodesNotAdmitted
-            | OuroborosBindingError::ManifestMerkleRootMismatch => Self::ReplayFailed,
-        }
+        admit_error_from_ouroboros_core(err)
     }
 }
 
@@ -4360,16 +5592,40 @@ pub struct ExpectedStatement {
     canonical_stmt_blake3: [u8; 32],
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+    /// Ghost accessor for `ExpectedStatement::canonical_stmt_blake3`.
+    pub closed spec fn spec_expected_statement_blake3(s: ExpectedStatement) -> [u8; 32] {
+        s.canonical_stmt_blake3
+    }
+}
+
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            spec_expected_statement_blake3(res) == canonical_stmt_blake3,
+    )
+)]
+const fn expected_statement_from_blake3_core(
+    canonical_stmt_blake3: [u8; 32],
+) -> ExpectedStatement {
+    ExpectedStatement {
+        canonical_stmt_blake3,
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl ExpectedStatement {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub const fn from_canonical_blake3(canonical_stmt_blake3: [u8; 32]) -> Self {
-        Self {
-            canonical_stmt_blake3,
-        }
+        expected_statement_from_blake3_core(canonical_stmt_blake3)
     }
 
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(
+        verus_keep_ghost,
+        verus_spec(res => ensures *res == spec_expected_statement_blake3(*self))
+    )]
     pub const fn canonical_blake3(&self) -> &[u8; 32] {
         &self.canonical_stmt_blake3
     }
@@ -4560,7 +5816,21 @@ fn is_zero_32(d: &[u8; 32]) -> bool {
 }
 
 /// Returns `true` iff `auth` is either keyless or carries a non-dev-CI LMS/HSS public key.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match *auth {
+                AdmitAuth::KeylessPinnedSpec {
+                    expected_spec_id: _,
+                    expected_exec_text_blake3: _,
+                    expected_artifact_blake3: _,
+                } => res == true,
+                AdmitAuth::LmsV3 { pubkey_bytes: _, sig_bytes: _ }
+                | AdmitAuth::HssL2V3 { pubkey_bytes: _, sig_bytes: _ } => true,
+            }
+    )
+)]
 pub fn pcc_self_auth_dev_key_rejected(auth: &AdmitAuth<'_>) -> bool {
     match *auth {
         AdmitAuth::KeylessPinnedSpec {
@@ -5061,7 +6331,74 @@ pub fn pcc_self_verify_nfat_payload_core(
     Ok(())
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg(verus_keep_ghost)]
+verus! {
+    /// Exact injective tag encoding of `DriverDeclKind` (`0..=7`).
+    pub open spec fn spec_decl_kind_tag(kind: DriverDeclKind) -> u8 {
+        match kind {
+            DriverDeclKind::Axiom => 0u8,
+            DriverDeclKind::Def => 1u8,
+            DriverDeclKind::Thm => 2u8,
+            DriverDeclKind::Opaque => 3u8,
+            DriverDeclKind::Quot => 4u8,
+            DriverDeclKind::Ind => 5u8,
+            DriverDeclKind::Ctor => 6u8,
+            DriverDeclKind::Rec => 7u8,
+        }
+    }
+
+    /// True iff `base_env` contains an entry matching `(opt_id, want, eq_ctor)`.
+    pub open spec fn spec_has_base_entry(
+        base_env: Seq<CicDeclEntry>,
+        opt_id: Option<u32>,
+        want: DriverDeclKind,
+        eq_ctor: bool,
+    ) -> bool {
+        match opt_id {
+            None => false,
+            Some(id) => exists|i: int|
+                0 <= i < base_env.len()
+                    && base_env[i].name == id
+                    && base_env[i].kind == want
+                    && (!eq_ctor || base_env[i].quot_eq_single_ctor),
+        }
+    }
+
+    /// True iff `kind` is an unverified inductive/quotient/ctor/recursor delta kind.
+    pub open spec fn spec_is_forbidden_delta_kind(kind: DriverDeclKind) -> bool {
+        match kind {
+            DriverDeclKind::Quot
+            | DriverDeclKind::Ind
+            | DriverDeclKind::Ctor
+            | DriverDeclKind::Rec => true,
+            DriverDeclKind::Axiom
+            | DriverDeclKind::Def
+            | DriverDeclKind::Thm
+            | DriverDeclKind::Opaque => false,
+        }
+    }
+
+    /// True iff `kind` is a value-bearing delta declaration (`Def | Thm | Opaque`).
+    pub open spec fn spec_is_value_decl_kind(kind: DriverDeclKind) -> bool {
+        match kind {
+            DriverDeclKind::Def | DriverDeclKind::Thm | DriverDeclKind::Opaque => true,
+            DriverDeclKind::Axiom
+            | DriverDeclKind::Quot
+            | DriverDeclKind::Ind
+            | DriverDeclKind::Ctor
+            | DriverDeclKind::Rec => false,
+        }
+    }
+}
+
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res == spec_decl_kind_tag(kind),
+            res <= 7u8,
+    )
+)]
 const fn decl_kind_tag(kind: DriverDeclKind) -> u8 {
     match kind {
         DriverDeclKind::Axiom => 0u8,
@@ -5075,7 +6412,10 @@ const fn decl_kind_tag(kind: DriverDeclKind) -> u8 {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res => ensures res <==> spec_has_base_entry(base_env@, opt_id, want, eq_ctor))
+)]
 fn has_base_entry(
     base_env: &[CicDeclEntry],
     opt_id: Option<u32>,
@@ -5090,12 +6430,31 @@ fn has_base_entry(
     let mut i: usize = 0usize;
     #[cfg_attr(
         verus_keep_ghost,
-        verus_spec(invariant i <= base_env@.len(), decreases base_env@.len() - i)
+        verus_spec(
+            invariant
+                i <= base_env@.len(),
+                opt_id == Some(id),
+                want_tag == spec_decl_kind_tag(want),
+                forall|j: int| 0 <= j < i as int ==>
+                    !(base_env@[j].name == id
+                        && base_env@[j].kind == want
+                        && (!eq_ctor || base_env@[j].quot_eq_single_ctor)),
+            decreases base_env@.len() - i,
+        )
     )]
     while i < base_env.len() {
         let e = base_env[i];
         if e.name == id && decl_kind_tag(e.kind) == want_tag && (!eq_ctor || e.quot_eq_single_ctor)
         {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(opt_id == Some(id));
+                assert(e.kind == want);
+                assert(base_env@[i as int].name == id);
+                assert(base_env@[i as int].kind == want);
+                assert(!eq_ctor || base_env@[i as int].quot_eq_single_ctor);
+                assert(spec_has_base_entry(base_env@, opt_id, want, eq_ctor));
+            }
             return true;
         }
         i = i + 1usize;
@@ -5104,7 +6463,17 @@ fn has_base_entry(
 }
 
 /// Checks presence & kind of the 5 Lean 4.35 base axiom carrier declarations in `base_env`.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.0 <==> spec_has_base_entry(base_env@, iff_id, DriverDeclKind::Ind, false),
+            res.1 <==> spec_has_base_entry(base_env@, eq_id, DriverDeclKind::Ind, true),
+            res.2 <==> spec_has_base_entry(base_env@, ne_id, DriverDeclKind::Ind, false),
+            res.3 <==> spec_has_base_entry(base_env@, q_id, DriverDeclKind::Quot, false),
+            res.4 <==> spec_has_base_entry(base_env@, qmk_id, DriverDeclKind::Quot, false),
+    )
+)]
 pub fn pcc_self_has_base_carriers(
     base_env: &[CicDeclEntry],
     iff_id: Option<u32>,
@@ -5123,7 +6492,10 @@ pub fn pcc_self_has_base_carriers(
 }
 
 /// Returns `true` iff `kind` is an unverified inductive/quotient/ctor/recursor delta kind.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res => ensures res <==> spec_is_forbidden_delta_kind(kind))
+)]
 pub const fn pcc_self_is_forbidden_delta_kind(kind: DriverDeclKind) -> bool {
     match kind {
         DriverDeclKind::Quot | DriverDeclKind::Ind | DriverDeclKind::Ctor | DriverDeclKind::Rec => {
@@ -5137,7 +6509,10 @@ pub const fn pcc_self_is_forbidden_delta_kind(kind: DriverDeclKind) -> bool {
 }
 
 /// Returns `true` iff `kind` is a value-bearing delta declaration (`Def | Thm | Opaque`).
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res => ensures res <==> spec_is_value_decl_kind(kind))
+)]
 pub const fn pcc_self_is_value_decl_kind(kind: DriverDeclKind) -> bool {
     match kind {
         DriverDeclKind::Def | DriverDeclKind::Thm | DriverDeclKind::Opaque => true,
@@ -5152,7 +6527,27 @@ pub const fn pcc_self_is_value_decl_kind(kind: DriverDeclKind) -> bool {
 /// Parses and validates one 128-byte `.npkg` v3 symbol table entry (NUL-terminated UTF-8 ISA,
 /// strict-vs-relaxed ISA profile, `parse_npkg_v3_sym_entry`, and UTF-8 symbol name).
 /// Returns `(name_len, isa_len, isa_profile, exec_offset, size_bytes, stack_bound_bytes)`.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Ok((name_len, isa_len, _prof, exec_offset, size_bytes, _stack_bound)) =>
+                    e@.len() == 128
+                        && name_len <= 64usize
+                        && isa_len < 48usize
+                        && e@[80 + isa_len as int] == 0u8
+                        && (forall|idx: int| 80 <= idx && idx < 80 + (isa_len as int) ==>
+                            (#[trigger] e@[idx]) != 0u8)
+                        && spec_npkg_v3_symbol_in_exec_bounds(
+                            exec_offset as usize,
+                            size_bytes as usize,
+                            exec_len as usize,
+                        ),
+                Err(_) => true,
+            }
+    )
+)]
 pub fn pcc_self_parse_v3_sym_entry_core(
     e: &[u8],
     total_file_len: u64,
@@ -5168,7 +6563,13 @@ pub fn pcc_self_parse_v3_sym_entry_core(
     #[cfg_attr(
         verus_keep_ghost,
         verus_spec(
-            invariant k <= 48usize && isa_nul <= 48usize && e@.len() >= 128usize,
+            invariant
+                k <= 48usize,
+                isa_nul <= 48usize,
+                e@.len() >= 128usize,
+                isa_nul < 48usize ==> (isa_nul == k && e@[80 + isa_nul as int] == 0u8),
+                forall|idx: int| 80 <= idx && idx < 80 + (k as int) ==>
+                    (#[trigger] e@[idx]) != 0u8,
             decreases 48usize - k,
         )
     )]
@@ -5655,7 +7056,24 @@ pub fn pcc_self_check_csr_acyclic(
 
 /// Bounded, memoized, fail-closed delta-definition unfolding inside a `PccExprArena`
 /// (`rem` recursion budget + `step_budget`; returns `Err` on budget exhaustion or OOB).
-#[cfg_attr(verus_keep_ghost, verus_spec(decreases rem))]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            *final(step_budget) <= *old(step_budget),
+            final(memo)@.len() == old(memo)@.len(),
+            (rem == 0u32 || *old(step_budget) == 0usize) ==>
+                res == Err(PccSelfCicError::DriverError),
+            match res {
+                Ok(out) =>
+                    rem > 0u32
+                        && *old(step_budget) > 0usize
+                        && ((eid as int) < old(memo)@.len() ==> final(memo)@[eid as int] == out),
+                Err(_) => true,
+            },
+        decreases rem,
+    )
+)]
 pub fn pcc_self_unfold_delta_defs_core<A: PccExprArena>(
     arena: &mut A,
     def_vals: &[(u32, u32)],
@@ -5669,7 +7087,10 @@ pub fn pcc_self_unfold_delta_defs_core<A: PccExprArena>(
     }
     let idx = eid as usize;
     if idx < memo.len() && memo[idx] != u32::MAX {
-        return Ok(memo[idx]);
+        let mv = memo[idx];
+        if (mv as usize) < arena.expr_slice().len() {
+            return Ok(mv);
+        }
     }
     *step_budget = *step_budget - 1usize;
     let n = match arena.expr_get(idx) {
@@ -5734,7 +7155,25 @@ pub fn pcc_self_unfold_delta_defs_core<A: PccExprArena>(
 /// Runs bounded, memoized delta-def unfolding on both post-substitution `inst` and `type_id`
 /// under a shared `step_budget` (with `unfold_memo_inst` / `unfold_memo_ty` sized to the
 /// post-substitution arena length so 100% of substituted nodes hit the memo table).
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            *final(step_budget) <= *old(step_budget),
+            final(unfold_memo_inst)@.len() == old(unfold_memo_inst)@.len(),
+            final(unfold_memo_ty)@.len() == old(unfold_memo_ty)@.len(),
+            *old(step_budget) == 0usize ==> res == Err(PccSelfCicError::DriverError),
+            match res {
+                Ok((u_inst, u_ty)) =>
+                    *old(step_budget) > 0usize
+                        && ((inst as int) < old(unfold_memo_inst)@.len() ==>
+                            final(unfold_memo_inst)@[inst as int] == u_inst)
+                        && ((type_id as int) < old(unfold_memo_ty)@.len() ==>
+                            final(unfold_memo_ty)@[type_id as int] == u_ty),
+                Err(_) => true,
+            }
+    )
+)]
 pub fn pcc_self_dep_app_unfold_pair<A: PccExprArena>(
     arena: &mut A,
     def_vals: &[(u32, u32)],

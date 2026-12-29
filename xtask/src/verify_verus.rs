@@ -26,7 +26,7 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 13288;
+pub const MIN_VERIFIED_COUNT: u64 = 13291;
 pub const MIN_VERIFIED_CORES_COUNT: u64 = 118;
 pub const MIN_VERIFIED_SSA_AST_COUNT: u64 = 153;
 pub const MIN_VERIFIED_VERIFY_CORE_COUNT: u64 = 1622;

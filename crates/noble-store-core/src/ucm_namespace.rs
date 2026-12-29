@@ -22,6 +22,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 
+use noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes;
+
 use crate::core::Blake3Hex32;
 use crate::merkle_world::NPKG_V3_MAGIC;
 use crate::storage_port::{SlotStoragePort, StoreError};
@@ -59,6 +61,11 @@ pub const MAX_UCM_CLOSURE_BLOBS: usize = 512;
 
 /// Hard bound on BFS worklist visits during transitive dependency traversals.
 pub const MAX_UCM_TRAVERSAL_STEPS: usize = 16_384;
+
+const MIN_TERM_ENTRY_WIRE_BYTES: usize = 111;
+const MIN_PATCH_ENTRY_WIRE_BYTES: usize = 69;
+const MIN_CALLEE_ROOT_WIRE_BYTES: usize = 32;
+const MIN_DEPENDENT_WIRE_BYTES: usize = 5;
 
 /// Fail-closed error code: malformed dotted namespace path.
 pub const E_UCM_INVALID_PATH: &str = "E_UCM_INVALID_PATH";
@@ -221,6 +228,18 @@ impl TermBinding {
                 ),
             ));
         }
+        let mut prev_callee: Option<&Blake3Hex32> = None;
+        for root in callee_roots {
+            if let Some(prev) = prev_callee {
+                if root <= prev {
+                    return Err(ucm_err(
+                        E_UCM_WIRE_NON_CANONICAL,
+                        "term callee_roots must be strictly ascending and unique",
+                    ));
+                }
+            }
+            prev_callee = Some(root);
+        }
         if doc_summary.len() > MAX_UCM_DOC_SUMMARY_BYTES {
             return Err(ucm_err(
                 E_UCM_CAPACITY_EXCEEDED,
@@ -235,7 +254,7 @@ impl TermBinding {
 }
 
 /// Recorded term update patch capturing alpha-equivalence early cutoff and reverse-dep frontier.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PatchEntry {
     pub old_root: Blake3Hex32,
     pub new_root: Blake3Hex32,
@@ -246,11 +265,23 @@ pub struct PatchEntry {
 impl PatchEntry {
     fn validate(&self) -> Result<(), StoreError> {
         let Self {
-            old_root: _,
-            new_root: _,
-            alpha_equivalent: _,
+            old_root,
+            new_root,
+            alpha_equivalent,
             affected_dependents,
         } = self;
+        if *alpha_equivalent != (old_root == new_root) {
+            return Err(ucm_err(
+                E_UCM_WIRE_NON_CANONICAL,
+                "patch alpha_equivalent flag disagrees with (old_root == new_root)",
+            ));
+        }
+        if *alpha_equivalent && !affected_dependents.is_empty() {
+            return Err(ucm_err(
+                E_UCM_WIRE_NON_CANONICAL,
+                "alpha-equivalent patch must have empty affected_dependents",
+            ));
+        }
         if affected_dependents.len() > MAX_UCM_AFFECTED_DEPENDENTS {
             return Err(ucm_err(
                 E_UCM_CAPACITY_EXCEEDED,
@@ -260,8 +291,18 @@ impl PatchEntry {
                 ),
             ));
         }
+        let mut prev_dep: Option<&str> = None;
         for dep in affected_dependents {
-            let _ = UcmPath::parse(dep)?;
+            let parsed = UcmPath::parse(dep)?;
+            if let Some(prev) = prev_dep {
+                if parsed.as_str() <= prev {
+                    return Err(ucm_err(
+                        E_UCM_WIRE_NON_CANONICAL,
+                        "patch affected_dependents must be strictly ascending and unique",
+                    ));
+                }
+            }
+            prev_dep = Some(dep.as_str());
         }
         Ok(())
     }
@@ -300,6 +341,12 @@ impl NamespaceSnapshot {
             return Err(ucm_err(
                 E_UCM_GENERATION_REGRESSION,
                 "snapshot with parent_snapshot must have generation >= 1",
+            ));
+        }
+        if parent_snapshot.is_none() && *generation != 0 {
+            return Err(ucm_err(
+                E_UCM_WIRE_NON_CANONICAL,
+                "genesis snapshot without parent_snapshot must have generation == 0",
             ));
         }
         if terms.len() > MAX_UCM_TERMS {
@@ -372,47 +419,8 @@ impl NamespaceSnapshot {
         }
         let generation = cursor.read_u64_le()?;
         let parent_snapshot = cursor.read_opt_digest()?;
-
-        let term_count = cursor.read_u32_le_as_usize()?;
-        if term_count > MAX_UCM_TERMS {
-            return Err(ucm_err(
-                E_UCM_CAPACITY_EXCEEDED,
-                format!("decoded terms count {term_count} exceeds {MAX_UCM_TERMS}"),
-            ));
-        }
-        let mut terms: BTreeMap<String, TermBinding> = BTreeMap::new();
-        let mut prev_key: Option<String> = None;
-        for _ in 0..term_count {
-            let path_raw = cursor.read_str(MAX_UCM_PATH_BYTES)?;
-            let path = UcmPath::parse(&path_raw)?;
-            if let Some(ref prev) = prev_key {
-                if path.as_str() <= prev.as_str() {
-                    return Err(ucm_err(
-                        E_UCM_WIRE_NON_CANONICAL,
-                        format!(
-                            "term key `{}` is duplicate or out of strict ascending order after `{prev}`",
-                            path.as_str()
-                        ),
-                    ));
-                }
-            }
-            let binding = decode_term_binding(&mut cursor)?;
-            prev_key = Some(path.as_str().to_string());
-            terms.insert(path.as_str().to_string(), binding);
-        }
-
-        let patch_count = cursor.read_u32_le_as_usize()?;
-        if patch_count > MAX_UCM_PATCHES {
-            return Err(ucm_err(
-                E_UCM_CAPACITY_EXCEEDED,
-                format!("decoded patches count {patch_count} exceeds {MAX_UCM_PATCHES}"),
-            ));
-        }
-        let mut patches: Vec<PatchEntry> = Vec::with_capacity(patch_count);
-        for _ in 0..patch_count {
-            let patch = decode_patch_entry(&mut cursor)?;
-            patches.push(patch);
-        }
+        let terms = decode_terms_map(&mut cursor)?;
+        let patches = decode_patches_vec(&mut cursor)?;
 
         if cursor.remaining() != 0 {
             return Err(ucm_err(
@@ -511,9 +519,17 @@ pub struct SnapshotDiff {
     pub renamed_same_hash: Vec<RenamedTerm>,
 }
 
+/// Pure read-only preview of an update's alpha-equivalence and reverse-dependency frontier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateFrontierPreview {
+    pub old_root: Blake3Hex32,
+    pub alpha_equivalent: bool,
+    pub affected_dependents: Vec<String>,
+}
+
 /// Remote pull closure plan pairing a term's `NFD1` DAG closure with its `.npkg` v3 artifact.
 ///
-/// Honest trust boundary: `execution_admitted` is ALWAYS `false` and kept private so
+/// Honest trust boundary: `execution_admitted` is ALWAYS `false` and all fields are private so
 /// remote closure verification can NEVER be forged into an execution admission witness.
 ///
 /// ```compile_fail,E0451
@@ -533,11 +549,11 @@ pub struct SnapshotDiff {
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteClosurePlan {
-    pub term_path: String,
-    pub dag_blob: Blake3Hex32,
-    pub dag_root: Blake3Hex32,
-    pub npkg_v3_blob: Blake3Hex32,
-    pub closure_blobs: Vec<Blake3Hex32>,
+    term_path: String,
+    dag_blob: Blake3Hex32,
+    dag_root: Blake3Hex32,
+    npkg_v3_blob: Blake3Hex32,
+    closure_blobs: Vec<Blake3Hex32>,
     execution_admitted: bool,
 }
 
@@ -550,21 +566,7 @@ impl RemoteClosurePlan {
         npkg_v3_blob: Blake3Hex32,
         closure_blobs: Vec<Blake3Hex32>,
     ) -> Result<Self, StoreError> {
-        if closure_blobs.is_empty() || closure_blobs.len() > MAX_UCM_CLOSURE_BLOBS {
-            return Err(ucm_err(
-                E_UCM_CLOSURE_INVALID,
-                format!(
-                    "closure_blobs count {} outside 1..={MAX_UCM_CLOSURE_BLOBS}",
-                    closure_blobs.len()
-                ),
-            ));
-        }
-        if !closure_blobs.contains(&dag_blob) || !closure_blobs.contains(&npkg_v3_blob) {
-            return Err(ucm_err(
-                E_UCM_CLOSURE_INVALID,
-                "closure_blobs must include both dag_blob and npkg_v3_blob",
-            ));
-        }
+        validate_closure_blob_list(&closure_blobs, &dag_blob, &npkg_v3_blob)?;
         Ok(Self {
             term_path: term_path.as_str().to_string(),
             dag_blob,
@@ -575,12 +577,74 @@ impl RemoteClosurePlan {
         })
     }
 
+    /// Borrow the canonical dotted term path covered by this plan.
+    #[must_use]
+    pub fn term_path(&self) -> &str {
+        self.term_path.as_str()
+    }
+
+    /// Borrow the primary `NFD1` DAG blob digest.
+    #[must_use]
+    pub const fn dag_blob(&self) -> &Blake3Hex32 {
+        &self.dag_blob
+    }
+
+    /// Borrow the expected `NFD1` DAG root digest.
+    #[must_use]
+    pub const fn dag_root(&self) -> &Blake3Hex32 {
+        &self.dag_root
+    }
+
+    /// Borrow the primary `.npkg` v3 container blob digest.
+    #[must_use]
+    pub const fn npkg_v3_blob(&self) -> &Blake3Hex32 {
+        &self.npkg_v3_blob
+    }
+
+    /// Borrow the deduplicated list of content-addressed closure blob digests.
+    #[must_use]
+    pub fn closure_blobs(&self) -> &[Blake3Hex32] {
+        self.closure_blobs.as_slice()
+    }
+
     /// Always returns `false`: RX sealing remains strictly gated by Gate 17
     /// typed Gate 17 `.npkg` v3 admission.
     #[must_use]
     pub const fn execution_admitted(&self) -> bool {
         self.execution_admitted
     }
+}
+
+fn validate_closure_blob_list(
+    closure_blobs: &[Blake3Hex32],
+    dag_blob: &Blake3Hex32,
+    npkg_v3_blob: &Blake3Hex32,
+) -> Result<(), StoreError> {
+    if closure_blobs.is_empty() || closure_blobs.len() > MAX_UCM_CLOSURE_BLOBS {
+        return Err(ucm_err(
+            E_UCM_CLOSURE_INVALID,
+            format!(
+                "closure_blobs count {} outside 1..={MAX_UCM_CLOSURE_BLOBS}",
+                closure_blobs.len()
+            ),
+        ));
+    }
+    let mut seen: BTreeSet<&Blake3Hex32> = BTreeSet::new();
+    for digest in closure_blobs {
+        if !seen.insert(digest) {
+            return Err(ucm_err(
+                E_UCM_CLOSURE_INVALID,
+                format!("duplicate digest `{}` in closure_blobs", digest.to_hex()),
+            ));
+        }
+    }
+    if !seen.contains(dag_blob) || !seen.contains(npkg_v3_blob) {
+        return Err(ucm_err(
+            E_UCM_CLOSURE_INVALID,
+            "closure_blobs must include both dag_blob and npkg_v3_blob",
+        ));
+    }
+    Ok(())
 }
 
 /// Persist a [`NamespaceSnapshot`] into `storage` via [`SlotStoragePort::put_blob_verified`],
@@ -592,6 +656,13 @@ pub fn put_snapshot<S: SlotStoragePort>(
     snapshot.validate()?;
     if let Some(ref parent_digest) = snapshot.parent_snapshot {
         if let Some(parent_bytes) = storage.get_blob(parent_digest)? {
+            let actual = Blake3Hex32::of_bytes(&parent_bytes);
+            if &actual != parent_digest {
+                return Err(StoreError::BlobDigestMismatch {
+                    expected: parent_digest.clone(),
+                    actual,
+                });
+            }
             let parent = NamespaceSnapshot::decode_wire(&parent_bytes)?;
             if snapshot.generation <= parent.generation {
                 return Err(ucm_err(
@@ -728,6 +799,30 @@ pub fn update_term(
     Ok((next_snap, patch))
 }
 
+/// Pure read-only preview of updating `path` to `new_root` without mutating or cloning `snap`.
+pub fn preview_update_frontier(
+    snap: &NamespaceSnapshot,
+    path: &UcmPath,
+    new_root: &Blake3Hex32,
+) -> Result<Option<UpdateFrontierPreview>, StoreError> {
+    snap.validate()?;
+    let Some(existing) = snap.terms.get(path.as_str()) else {
+        return Ok(None);
+    };
+    let old_root = existing.dag_root.clone();
+    let alpha_equivalent = &old_root == new_root;
+    let affected_dependents = if alpha_equivalent {
+        Vec::new()
+    } else {
+        compute_reverse_dep_frontier(snap, path.as_str(), &old_root)?
+    };
+    Ok(Some(UpdateFrontierPreview {
+        old_root,
+        alpha_equivalent,
+        affected_dependents,
+    }))
+}
+
 /// Zero-cost namespace rename preserving the exact `dag_blob` and `dag_root` without recompilation.
 pub fn move_term(
     snap: &NamespaceSnapshot,
@@ -735,12 +830,6 @@ pub fn move_term(
     new_path: &UcmPath,
 ) -> Result<NamespaceSnapshot, StoreError> {
     snap.validate()?;
-    if snap.terms.contains_key(new_path.as_str()) {
-        return Err(ucm_err(
-            E_UCM_TERM_ALREADY_EXISTS,
-            format!("destination path `{}` already exists", new_path.as_str()),
-        ));
-    }
     let binding = match snap.terms.get(old_path.as_str()) {
         Some(existing) => existing.clone(),
         None => {
@@ -750,6 +839,12 @@ pub fn move_term(
             ));
         }
     };
+    if snap.terms.contains_key(new_path.as_str()) {
+        return Err(ucm_err(
+            E_UCM_TERM_ALREADY_EXISTS,
+            format!("destination path `{}` already exists", new_path.as_str()),
+        ));
+    }
     let parent_digest = snap.snapshot_digest()?;
     let next_gen = next_generation(snap.generation)?;
     let mut terms = snap.terms.clone();
@@ -770,6 +865,15 @@ pub fn alias_term(
     alias_path: &UcmPath,
 ) -> Result<NamespaceSnapshot, StoreError> {
     snap.validate()?;
+    let binding = match snap.terms.get(src_path.as_str()) {
+        Some(existing) => existing.clone(),
+        None => {
+            return Err(ucm_err(
+                E_UCM_TERM_NOT_FOUND,
+                format!("source path `{}` does not exist", src_path.as_str()),
+            ));
+        }
+    };
     if snap.terms.contains_key(alias_path.as_str()) {
         return Err(ucm_err(
             E_UCM_TERM_ALREADY_EXISTS,
@@ -782,15 +886,6 @@ pub fn alias_term(
             format!("namespace reached maximum {MAX_UCM_TERMS} terms"),
         ));
     }
-    let binding = match snap.terms.get(src_path.as_str()) {
-        Some(existing) => existing.clone(),
-        None => {
-            return Err(ucm_err(
-                E_UCM_TERM_NOT_FOUND,
-                format!("source path `{}` does not exist", src_path.as_str()),
-            ));
-        }
-    };
     let parent_digest = snap.snapshot_digest()?;
     let next_gen = next_generation(snap.generation)?;
     let mut terms = snap.terms.clone();
@@ -946,18 +1041,22 @@ fn pair_same_hash_renames(
     raw_removed: &[(&String, &TermBinding)],
     raw_added: &[(&String, &TermBinding)],
 ) -> (Vec<String>, Vec<String>, Vec<RenamedTerm>) {
+    let mut added_by_root: BTreeMap<&Blake3Hex32, VecDeque<usize>> = BTreeMap::new();
+    for (idx, &(_, new_bind)) in raw_added.iter().enumerate() {
+        added_by_root
+            .entry(&new_bind.dag_root)
+            .or_default()
+            .push_back(idx);
+    }
+
     let mut matched_added: BTreeSet<usize> = BTreeSet::new();
     let mut renamed_same_hash: Vec<RenamedTerm> = Vec::new();
     let mut removed: Vec<String> = Vec::new();
 
     for &(old_path, old_bind) in raw_removed {
-        let found = raw_added
-            .iter()
-            .enumerate()
-            .find(|&(idx, (_, new_bind))| {
-                !matched_added.contains(&idx) && new_bind.dag_root == old_bind.dag_root
-            })
-            .map(|(idx, _)| idx);
+        let found = added_by_root
+            .get_mut(&old_bind.dag_root)
+            .and_then(VecDeque::pop_front);
         match found {
             Some(idx) => {
                 matched_added.insert(idx);
@@ -1051,12 +1150,6 @@ fn merge_single_path(
         }
         return Ok(());
     }
-    if let (Some(ob), Some(tb)) = (o, t) {
-        if ob.dag_root == tb.dag_root {
-            let resolved = merge_same_root_binding(ob, tb);
-            return insert_bounded_term(merged_terms, path, resolved);
-        }
-    }
     if o == b {
         if let Some(binding) = t {
             insert_bounded_term(merged_terms, path, binding.clone())?;
@@ -1068,6 +1161,23 @@ fn merge_single_path(
             insert_bounded_term(merged_terms, path, binding.clone())?;
         }
         return Ok(());
+    }
+    if let (Some(ob), Some(tb)) = (o, t) {
+        if ob.dag_root == tb.dag_root {
+            match merge_same_root_binding(ob, tb)? {
+                Ok(resolved) => return insert_bounded_term(merged_terms, path, resolved),
+                Err(reason) => {
+                    conflicts.push(MergeConflict {
+                        path: path.to_string(),
+                        base_root: b.map(|x| x.dag_root.clone()),
+                        ours_root: Some(ob.dag_root.clone()),
+                        theirs_root: Some(tb.dag_root.clone()),
+                        reason,
+                    });
+                    return Ok(());
+                }
+            }
+        }
     }
     let reason = match (o, t) {
         (Some(_), Some(_)) => "divergent dag_root on both branches".to_string(),
@@ -1090,9 +1200,10 @@ fn merge_patch_logs(
     ours: &[PatchEntry],
     theirs: &[PatchEntry],
 ) -> Result<Vec<PatchEntry>, StoreError> {
+    let mut seen: BTreeSet<&PatchEntry> = BTreeSet::new();
     let mut patches: Vec<PatchEntry> = Vec::new();
     for p in base.iter().chain(ours.iter()).chain(theirs.iter()) {
-        if patches.contains(p) {
+        if !seen.insert(p) {
             continue;
         }
         if patches.len() >= MAX_UCM_PATCHES {
@@ -1135,9 +1246,11 @@ pub fn build_remote_closure_plan<S: SlotStoragePort>(
     }
 
     let mut blob_set: BTreeSet<Blake3Hex32> = BTreeSet::new();
+    let mut npkg_blobs: BTreeSet<Blake3Hex32> = BTreeSet::new();
     insert_bounded_blob(&mut blob_set, root_binding.dag_blob.clone())?;
     insert_bounded_blob(&mut blob_set, npkg_v3_blob.clone())?;
-    collect_callee_closure_blobs(&by_root, root_binding, &mut blob_set)?;
+    npkg_blobs.insert(npkg_v3_blob.clone());
+    collect_callee_closure_blobs(&by_root, root_binding, &mut blob_set, &mut npkg_blobs)?;
 
     let closure_blobs: Vec<Blake3Hex32> = blob_set.into_iter().collect();
     let plan = RemoteClosurePlan::new(
@@ -1148,6 +1261,10 @@ pub fn build_remote_closure_plan<S: SlotStoragePort>(
         closure_blobs,
     )?;
     let _ = verify_remote_closure_blobs(storage, &plan)?;
+    for dep_npkg in &npkg_blobs {
+        let raw = fetch_verified_closure_blob(storage, dep_npkg)?;
+        verify_npkg_v3_container_bytes(&raw)?;
+    }
     Ok(plan)
 }
 
@@ -1169,6 +1286,7 @@ fn collect_callee_closure_blobs<'a>(
     by_root: &BTreeMap<&'a Blake3Hex32, Vec<&'a TermBinding>>,
     root_binding: &'a TermBinding,
     blob_set: &mut BTreeSet<Blake3Hex32>,
+    npkg_blobs: &mut BTreeSet<Blake3Hex32>,
 ) -> Result<(), StoreError> {
     let mut visited_roots: BTreeSet<Blake3Hex32> = BTreeSet::new();
     let mut queue: VecDeque<&TermBinding> = VecDeque::new();
@@ -1189,12 +1307,19 @@ fn collect_callee_closure_blobs<'a>(
                 continue;
             }
             let Some(callee_bindings) = by_root.get(callee_root) else {
-                continue;
+                return Err(ucm_err(
+                    E_UCM_CLOSURE_BLOB_MISSING,
+                    format!(
+                        "callee root `{}` cannot be resolved in namespace snapshot",
+                        callee_root.to_hex()
+                    ),
+                ));
             };
             for cb in callee_bindings {
                 insert_bounded_blob(blob_set, cb.dag_blob.clone())?;
                 if let Some(ref dep_npkg) = cb.npkg_v3_blob {
                     insert_bounded_blob(blob_set, dep_npkg.clone())?;
+                    npkg_blobs.insert(dep_npkg.clone());
                 }
                 queue.push_back(cb);
             }
@@ -1203,71 +1328,78 @@ fn collect_callee_closure_blobs<'a>(
     Ok(())
 }
 
+fn fetch_verified_closure_blob<S: SlotStoragePort>(
+    storage: &S,
+    digest: &Blake3Hex32,
+) -> Result<Vec<u8>, StoreError> {
+    let bytes = match storage.get_blob(digest)? {
+        Some(raw) => raw,
+        None => {
+            return Err(ucm_err(
+                E_UCM_CLOSURE_BLOB_MISSING,
+                format!("closure blob `{}` missing from storage", digest.to_hex()),
+            ));
+        }
+    };
+    let actual = Blake3Hex32::of_bytes(&bytes);
+    if &actual != digest {
+        return Err(StoreError::BlobDigestMismatch {
+            expected: digest.clone(),
+            actual,
+        });
+    }
+    Ok(bytes)
+}
+
 /// Fail-closed integrity check for a [`RemoteClosurePlan`] against `storage`.
 ///
-/// Verifies every blob in `plan.closure_blobs` exists in `storage` with an exact BLAKE3 match
-/// and enforces that `plan.npkg_v3_blob` starts with canonical `.npkg` v3 magic
-/// (`NPKG\x03\x00\x00\x00`, Gate 21). Returns the number of verified blobs.
+/// Verifies every blob in `plan.closure_blobs()` exists in `storage` with an exact BLAKE3 match
+/// and enforces Verus structural `.npkg` v3 validation (`verify_npkg_v3_structural_bytes`) on
+/// `plan.npkg_v3_blob()` and any `.npkg` container blob in the closure. Returns the number of
+/// verified blobs.
 pub fn verify_remote_closure_blobs<S: SlotStoragePort>(
     storage: &S,
     plan: &RemoteClosurePlan,
 ) -> Result<usize, StoreError> {
-    let _ = UcmPath::parse(&plan.term_path)?;
+    let _ = UcmPath::parse(plan.term_path())?;
     if plan.execution_admitted() {
         return Err(ucm_err(
             E_UCM_CLOSURE_INVALID,
             "remote closure plan cannot carry execution_admitted=true",
         ));
     }
-    if plan.closure_blobs.is_empty() || plan.closure_blobs.len() > MAX_UCM_CLOSURE_BLOBS {
-        return Err(ucm_err(
-            E_UCM_CLOSURE_INVALID,
-            format!(
-                "closure_blobs count {} outside 1..={MAX_UCM_CLOSURE_BLOBS}",
-                plan.closure_blobs.len()
-            ),
-        ));
-    }
-    if !plan.closure_blobs.contains(&plan.dag_blob)
-        || !plan.closure_blobs.contains(&plan.npkg_v3_blob)
-    {
-        return Err(ucm_err(
-            E_UCM_CLOSURE_INVALID,
-            "closure_blobs must include both dag_blob and npkg_v3_blob",
-        ));
-    }
+    validate_closure_blob_list(plan.closure_blobs(), plan.dag_blob(), plan.npkg_v3_blob())?;
 
     let mut verified_count = 0usize;
-    for digest in &plan.closure_blobs {
-        let bytes = match storage.get_blob(digest)? {
-            Some(raw) => raw,
-            None => {
-                return Err(ucm_err(
-                    E_UCM_CLOSURE_BLOB_MISSING,
-                    format!("closure blob `{}` missing from storage", digest.to_hex()),
-                ));
-            }
-        };
-        let actual = Blake3Hex32::of_bytes(&bytes);
-        if &actual != digest {
-            return Err(StoreError::BlobDigestMismatch {
-                expected: digest.clone(),
-                actual,
-            });
-        }
-        if digest == &plan.npkg_v3_blob && !is_npkg_v3_magic(&bytes) {
-            return Err(ucm_err(
-                E_UCM_INVALID_NPKG_V3,
-                format!(
-                    "blob `{}` does not start with canonical .npkg v3 magic (NPKG\\x03\\x00\\x00\\x00)",
-                    digest.to_hex()
-                ),
-            ));
+    for digest in plan.closure_blobs() {
+        let bytes = fetch_verified_closure_blob(storage, digest)?;
+        if digest == plan.npkg_v3_blob()
+            || bytes.starts_with(b"NPKG")
+            || bytes.starts_with(b"UNPK")
+        {
+            verify_npkg_v3_container_bytes(&bytes)?;
         }
         verified_count = verified_count.saturating_add(1);
     }
 
     Ok(verified_count)
+}
+
+/// Fail-closed Verus structural verification for a `.npkg` v3 executable container blob.
+pub fn verify_npkg_v3_container_bytes(bytes: &[u8]) -> Result<(), StoreError> {
+    if !is_npkg_v3_magic(bytes) {
+        return Err(ucm_err(
+            E_UCM_INVALID_NPKG_V3,
+            "blob does not start with canonical .npkg v3 magic (NPKG\\x03\\x00\\x00\\x00)",
+        ));
+    }
+    let _ = verify_npkg_v3_structural_bytes(bytes).map_err(|e| {
+        ucm_err(
+            E_UCM_INVALID_NPKG_V3,
+            format!("blob failed Verus structural .npkg v3 check: {e}"),
+        )
+    })?;
+    Ok(())
 }
 
 /// Returns `true` iff `bytes` begins with canonical `.npkg` v3 magic (`NPKG\x03\x00\x00\x00`).
@@ -1303,23 +1435,75 @@ fn insert_bounded_term(
     Ok(())
 }
 
-fn merge_same_root_binding(ours: &TermBinding, theirs: &TermBinding) -> TermBinding {
-    TermBinding {
+fn merge_optional_digest(
+    ours: Option<&Blake3Hex32>,
+    theirs: Option<&Blake3Hex32>,
+    label: &str,
+) -> Result<Option<Blake3Hex32>, String> {
+    match (ours, theirs) {
+        (Some(a), Some(b)) if a != b => Err(format!("conflicting {label} on same dag_root")),
+        (Some(a), _) => Ok(Some(a.clone())),
+        (None, Some(b)) => Ok(Some(b.clone())),
+        (None, None) => Ok(None),
+    }
+}
+
+fn merge_same_root_binding(
+    ours: &TermBinding,
+    theirs: &TermBinding,
+) -> Result<Result<TermBinding, String>, StoreError> {
+    if ours.dag_blob != theirs.dag_blob || ours.signature_digest != theirs.signature_digest {
+        return Ok(Err(
+            "same dag_root but divergent dag_blob or signature_digest".to_string(),
+        ));
+    }
+    let spec_id = match merge_optional_digest(
+        ours.spec_id.as_ref(),
+        theirs.spec_id.as_ref(),
+        "spec_id",
+    ) {
+        Ok(v) => v,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let npkg_v3_blob = match merge_optional_digest(
+        ours.npkg_v3_blob.as_ref(),
+        theirs.npkg_v3_blob.as_ref(),
+        "npkg_v3_blob",
+    ) {
+        Ok(v) => v,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let doc_summary = if ours.doc_summary.is_empty() {
+        theirs.doc_summary.clone()
+    } else if theirs.doc_summary.is_empty() || ours.doc_summary == theirs.doc_summary {
+        ours.doc_summary.clone()
+    } else {
+        return Ok(Err(
+            "conflicting non-empty doc_summary on same dag_root".to_string(),
+        ));
+    };
+    let mut merged_callees: BTreeSet<Blake3Hex32> = BTreeSet::new();
+    for root in ours.callee_roots.iter().chain(theirs.callee_roots.iter()) {
+        merged_callees.insert(root.clone());
+    }
+    if merged_callees.len() > MAX_UCM_CALLEE_ROOTS {
+        return Err(ucm_err(
+            E_UCM_CAPACITY_EXCEEDED,
+            format!(
+                "merged callee_roots count {} exceeds {MAX_UCM_CALLEE_ROOTS}",
+                merged_callees.len()
+            ),
+        ));
+    }
+    Ok(Ok(TermBinding {
         dag_blob: ours.dag_blob.clone(),
         dag_root: ours.dag_root.clone(),
         signature_digest: ours.signature_digest.clone(),
-        spec_id: ours.spec_id.clone().or_else(|| theirs.spec_id.clone()),
-        npkg_v3_blob: ours
-            .npkg_v3_blob
-            .clone()
-            .or_else(|| theirs.npkg_v3_blob.clone()),
-        callee_roots: ours.callee_roots.clone(),
-        doc_summary: if ours.doc_summary.is_empty() {
-            theirs.doc_summary.clone()
-        } else {
-            ours.doc_summary.clone()
-        },
-    }
+        spec_id,
+        npkg_v3_blob,
+        callee_roots: merged_callees.into_iter().collect(),
+        doc_summary,
+    }))
 }
 
 fn compute_reverse_dep_frontier(
@@ -1556,6 +1740,84 @@ impl<'a> WireReader<'a> {
     }
 }
 
+fn check_wire_min_remaining(
+    count: usize,
+    min_item_bytes: usize,
+    remaining: usize,
+    label: &str,
+) -> Result<(), StoreError> {
+    let min_needed = count.saturating_mul(min_item_bytes);
+    if min_needed > remaining {
+        return Err(ucm_err(
+            E_UCM_WIRE_TRUNCATED,
+            format!(
+                "wire {label} count {count} requires at least {min_needed} bytes, only {remaining} remain"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn decode_terms_map(
+    cursor: &mut WireReader<'_>,
+) -> Result<BTreeMap<String, TermBinding>, StoreError> {
+    let term_count = cursor.read_u32_le_as_usize()?;
+    if term_count > MAX_UCM_TERMS {
+        return Err(ucm_err(
+            E_UCM_CAPACITY_EXCEEDED,
+            format!("decoded terms count {term_count} exceeds {MAX_UCM_TERMS}"),
+        ));
+    }
+    check_wire_min_remaining(
+        term_count,
+        MIN_TERM_ENTRY_WIRE_BYTES,
+        cursor.remaining(),
+        "terms",
+    )?;
+    let mut terms: BTreeMap<String, TermBinding> = BTreeMap::new();
+    let mut prev_key: Option<String> = None;
+    for _ in 0..term_count {
+        let path_raw = cursor.read_str(MAX_UCM_PATH_BYTES)?;
+        let path = UcmPath::parse(&path_raw)?;
+        if let Some(ref prev) = prev_key {
+            if path.as_str() <= prev.as_str() {
+                return Err(ucm_err(
+                    E_UCM_WIRE_NON_CANONICAL,
+                    format!(
+                        "term key `{}` is duplicate or out of strict ascending order after `{prev}`",
+                        path.as_str()
+                    ),
+                ));
+            }
+        }
+        let binding = decode_term_binding(cursor)?;
+        prev_key = Some(path.as_str().to_string());
+        terms.insert(path.as_str().to_string(), binding);
+    }
+    Ok(terms)
+}
+
+fn decode_patches_vec(cursor: &mut WireReader<'_>) -> Result<Vec<PatchEntry>, StoreError> {
+    let patch_count = cursor.read_u32_le_as_usize()?;
+    if patch_count > MAX_UCM_PATCHES {
+        return Err(ucm_err(
+            E_UCM_CAPACITY_EXCEEDED,
+            format!("decoded patches count {patch_count} exceeds {MAX_UCM_PATCHES}"),
+        ));
+    }
+    check_wire_min_remaining(
+        patch_count,
+        MIN_PATCH_ENTRY_WIRE_BYTES,
+        cursor.remaining(),
+        "patches",
+    )?;
+    let mut patches: Vec<PatchEntry> = Vec::with_capacity(patch_count);
+    for _ in 0..patch_count {
+        patches.push(decode_patch_entry(cursor)?);
+    }
+    Ok(patches)
+}
+
 fn decode_term_binding(cursor: &mut WireReader<'_>) -> Result<TermBinding, StoreError> {
     let dag_blob = cursor.read_digest()?;
     let dag_root = cursor.read_digest()?;
@@ -1569,6 +1831,12 @@ fn decode_term_binding(cursor: &mut WireReader<'_>) -> Result<TermBinding, Store
             format!("decoded callee_roots count {callee_count} exceeds {MAX_UCM_CALLEE_ROOTS}"),
         ));
     }
+    check_wire_min_remaining(
+        callee_count,
+        MIN_CALLEE_ROOT_WIRE_BYTES,
+        cursor.remaining(),
+        "callee_roots",
+    )?;
     let mut callee_roots: Vec<Blake3Hex32> = Vec::with_capacity(callee_count);
     for _ in 0..callee_count {
         callee_roots.push(cursor.read_digest()?);
@@ -1598,6 +1866,12 @@ fn decode_patch_entry(cursor: &mut WireReader<'_>) -> Result<PatchEntry, StoreEr
             ),
         ));
     }
+    check_wire_min_remaining(
+        dep_count,
+        MIN_DEPENDENT_WIRE_BYTES,
+        cursor.remaining(),
+        "affected_dependents",
+    )?;
     let mut affected_dependents: Vec<String> = Vec::with_capacity(dep_count);
     for _ in 0..dep_count {
         let raw_dep = cursor.read_str(MAX_UCM_PATH_BYTES)?;

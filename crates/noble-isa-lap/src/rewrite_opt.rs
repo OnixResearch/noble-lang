@@ -1794,16 +1794,6 @@ fn a64_build_branch_target_map(insts: &[A64Inst]) -> Option<Vec<bool>> {
     Some(targets)
 }
 
-fn a64_no_interior_branch_target_fast(is_target: &[bool], site: usize, pat_len: usize) -> bool {
-    let end = site + pat_len;
-    for &t in &is_target[(site + 1)..end] {
-        if t {
-            return false;
-        }
-    }
-    true
-}
-
 /// Conservative forward check proving ARMv8-A `NZCV` flags are unconditionally overwritten or
 /// discarded (`Ret`) from `start_idx` onward. Derived 100% from [`a64_inst_spec`].
 fn a64_nzcv_dead_from(insts: &[A64Inst], start_idx: usize) -> bool {
@@ -2753,7 +2743,7 @@ pub fn optimize_a64_stream(
                 let Some(targets) = target_map.as_deref() else {
                     continue;
                 };
-                if !a64_no_interior_branch_target_fast(targets, i, cand.pat_len) {
+                if !x86_no_interior_branch_target_fast(targets, i, cand.pat_len) {
                     continue;
                 }
             }

@@ -3,18 +3,134 @@
 //! End-to-end tests for `#![no_std]` + `alloc` Unison-grade store-first UCM namespace core
 //! (`noble_store_core::ucm_namespace`).
 
+use std::collections::BTreeSet;
+
 use noble_store_core::core::Blake3Hex32;
 use noble_store_core::merkle_world::NPKG_V3_MAGIC;
 use noble_store_core::storage_port::{InMemorySlotStorage, SlotStoragePort, StoreError};
 use noble_store_core::ucm_namespace::{
     add_term, alias_term, build_remote_closure_plan, diff_snapshots, find_terms, get_snapshot,
-    merge_snapshots, move_term, put_snapshot, update_term, verify_remote_closure_blobs,
-    MergeOutcome, NamespaceSnapshot, RemoteClosurePlan, TermBinding, TermQuery, UcmPath,
-    E_UCM_CLOSURE_BLOB_MISSING, E_UCM_GENERATION_REGRESSION, E_UCM_INVALID_NPKG_V3,
-    E_UCM_INVALID_PATH, E_UCM_INVALID_QUERY, E_UCM_TERM_ALREADY_EXISTS, E_UCM_TERM_NOT_FOUND,
-    E_UCM_WIRE_MAGIC, E_UCM_WIRE_NON_CANONICAL, E_UCM_WIRE_TOO_LARGE, E_UCM_WIRE_TRAILING_BYTES,
-    E_UCM_WIRE_TRUNCATED, MAX_UCM_SNAPSHOT_BYTES, NUCM_MAGIC,
+    merge_snapshots, move_term, preview_update_frontier, put_snapshot, update_term,
+    verify_remote_closure_blobs, MergeOutcome, NamespaceSnapshot, PatchEntry, RemoteClosurePlan,
+    TermBinding, TermQuery, UcmPath, E_UCM_CLOSURE_BLOB_MISSING, E_UCM_CLOSURE_INVALID,
+    E_UCM_GENERATION_REGRESSION, E_UCM_INVALID_NPKG_V3, E_UCM_INVALID_PATH, E_UCM_INVALID_QUERY,
+    E_UCM_TERM_ALREADY_EXISTS, E_UCM_TERM_NOT_FOUND, E_UCM_WIRE_MAGIC, E_UCM_WIRE_NON_CANONICAL,
+    E_UCM_WIRE_TOO_LARGE, E_UCM_WIRE_TRAILING_BYTES, E_UCM_WIRE_TRUNCATED, MAX_UCM_SNAPSHOT_BYTES,
+    NUCM_MAGIC,
 };
+use noble_verify_core::lean_kernel_nostd::{
+    checkpoint_base_env, BaseCheckpointRoots, KernelCheckLimits,
+};
+use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
+use noble_verify_ext::encode_delta_from_text_export;
+use noble_verify_ext::npkg_v3_builder::{
+    build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol,
+};
+
+fn build_minimal_nld1_delta(root_name: &str) -> Vec<u8> {
+    let base_ndjson = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"NobleBaseId\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
+        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"ie\":1,\"bvar\":0}\n",
+        "{\"ie\":2,\"bvar\":1}\n",
+        "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n",
+        "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":0}}\n",
+        "{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":1}}\n",
+        "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":2,\"type\":0}}\n",
+        "{\"thm\":{\"levelParams\":[],\"name\":1,\"type\":4,\"value\":6}}\n"
+    );
+    let checkpoint = checkpoint_base_env(
+        base_ndjson.as_bytes(),
+        BaseCheckpointRoots::AllDeclsInDag,
+        1024 * 1024,
+        &KernelCheckLimits::default_nostd(),
+    )
+    .expect("checkpoint base env");
+    let base_decl_names: BTreeSet<String> = ["NobleBaseId".to_string()].into_iter().collect();
+    let mut full = String::from(base_ndjson);
+    let mut prev_id: u32 = 0;
+    for (step, seg) in root_name.split('.').enumerate() {
+        let next_id = 10u32 + (step as u32);
+        full.push_str(&format!(
+            "{{\"in\":{next_id},\"str\":{{\"pre\":{prev_id},\"str\":\"{seg}\"}}}}\n"
+        ));
+        prev_id = next_id;
+    }
+    full.push_str("{\"ie\":7,\"const\":{\"name\":1,\"us\":[]}}\n");
+    full.push_str(&format!(
+        "{{\"thm\":{{\"levelParams\":[],\"name\":{prev_id},\"type\":4,\"value\":7}}}}\n"
+    ));
+    encode_delta_from_text_export(&full, &base_decl_names, checkpoint.closure_blake3())
+        .expect("encode NLD1 delta")
+}
+
+fn build_valid_structural_npkg_v3(tag: &str) -> Vec<u8> {
+    let code = [0x90u8, 0x90u8, 0x90u8, 0xc3u8];
+    let text_off = 4096usize;
+    let mut elf = vec![0u8; text_off + code.len()];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2;
+    elf[5] = 1;
+    elf[6] = 1;
+    elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+    elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[24..32].copy_from_slice(&(text_off as u64).to_le_bytes());
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    elf[56..58].copy_from_slice(&2u16.to_le_bytes());
+    let p0 = 64usize;
+    elf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
+    elf[p0 + 4..p0 + 8].copy_from_slice(&4u32.to_le_bytes());
+    elf[p0 + 32..p0 + 40].copy_from_slice(&176u64.to_le_bytes());
+    elf[p0 + 40..p0 + 48].copy_from_slice(&176u64.to_le_bytes());
+    elf[p0 + 48..p0 + 56].copy_from_slice(&4096u64.to_le_bytes());
+    let p1 = p0 + 56;
+    let clen = code.len() as u64;
+    elf[p1..p1 + 4].copy_from_slice(&1u32.to_le_bytes());
+    elf[p1 + 4..p1 + 8].copy_from_slice(&5u32.to_le_bytes());
+    elf[p1 + 8..p1 + 16].copy_from_slice(&(text_off as u64).to_le_bytes());
+    elf[p1 + 16..p1 + 24].copy_from_slice(&(text_off as u64).to_le_bytes());
+    elf[p1 + 24..p1 + 32].copy_from_slice(&(text_off as u64).to_le_bytes());
+    elf[p1 + 32..p1 + 40].copy_from_slice(&clen.to_le_bytes());
+    elf[p1 + 40..p1 + 48].copy_from_slice(&clen.to_le_bytes());
+    elf[p1 + 48..p1 + 56].copy_from_slice(&4096u64.to_le_bytes());
+    elf[text_off..text_off + code.len()].copy_from_slice(&code);
+
+    let spec = *digest_of(&format!("spec:{tag}")).as_bytes();
+    let contract = *digest_of(&format!("contract:{tag}")).as_bytes();
+    let abi = *digest_of(&format!("abi:{tag}")).as_bytes();
+    let target_root = format!("Noble.Test.{tag}");
+    let nld1 = build_minimal_nld1_delta(&target_root);
+    let sym = NpkgV3BuildSymbol {
+        name: "noble_test_fn",
+        exec_offset: 0,
+        size_bytes: code.len() as u32,
+        stack_bound_bytes: 0,
+        isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
+        spec_id: spec,
+        target_root: &target_root,
+        nld1_bytes: &nld1,
+    };
+    build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: spec,
+        contract_id: contract,
+        abi_id: abi,
+        metadata_bytes: tag.as_bytes(),
+        exec_text_bytes: &code,
+        payload_bytes: &elf,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &[sym],
+    })
+    .expect("build structural .npkg v3")
+}
 
 fn digest_of(tag: &str) -> Blake3Hex32 {
     Blake3Hex32::of_bytes(tag.as_bytes())
@@ -381,12 +497,13 @@ fn remote_closure_plan_verifies_blake3_and_enforces_npkg_v3_only() {
 
     let callee_bytes = b"NFD1\x01\x00\x00\x00callee-dag-payload";
     let caller_bytes = b"NFD1\x01\x00\x00\x00caller-dag-payload";
-    let mut npkg_v3_bytes = NPKG_V3_MAGIC.to_vec();
-    npkg_v3_bytes.extend_from_slice(b"verified-proof-carrying-payload");
+    let npkg_v3_bytes = build_valid_structural_npkg_v3("caller_v3");
+    let callee_npkg_bytes = build_valid_structural_npkg_v3("callee_v3");
 
     let callee_blob = Blake3Hex32::of_bytes(callee_bytes);
     let caller_blob = Blake3Hex32::of_bytes(caller_bytes);
     let npkg_blob = Blake3Hex32::of_bytes(&npkg_v3_bytes);
+    let callee_npkg_blob = Blake3Hex32::of_bytes(&callee_npkg_bytes);
 
     storage
         .put_blob_verified(&callee_blob, callee_bytes)
@@ -397,6 +514,9 @@ fn remote_closure_plan_verifies_blake3_and_enforces_npkg_v3_only() {
     storage
         .put_blob_verified(&npkg_blob, &npkg_v3_bytes)
         .expect("put npkg v3");
+    storage
+        .put_blob_verified(&callee_npkg_blob, &callee_npkg_bytes)
+        .expect("put callee npkg v3");
 
     let p_callee = UcmPath::parse("lib.callee").expect("path");
     let p_caller = UcmPath::parse("lib.caller").expect("path");
@@ -413,7 +533,7 @@ fn remote_closure_plan_verifies_blake3_and_enforces_npkg_v3_only() {
             dag_root: callee_root.clone(),
             signature_digest: digest_of("sig:1"),
             spec_id: None,
-            npkg_v3_blob: None,
+            npkg_v3_blob: Some(callee_npkg_blob.clone()),
             callee_roots: Vec::new(),
             doc_summary: "callee".to_string(),
         },
@@ -428,7 +548,7 @@ fn remote_closure_plan_verifies_blake3_and_enforces_npkg_v3_only() {
             signature_digest: digest_of("sig:2"),
             spec_id: None,
             npkg_v3_blob: Some(npkg_blob.clone()),
-            callee_roots: vec![callee_root],
+            callee_roots: vec![callee_root.clone()],
             doc_summary: "caller".to_string(),
         },
     )
@@ -437,37 +557,236 @@ fn remote_closure_plan_verifies_blake3_and_enforces_npkg_v3_only() {
     let plan = build_remote_closure_plan(&storage, &s2, &p_caller, npkg_blob.clone())
         .expect("build remote closure");
     assert!(!plan.execution_admitted());
-    assert_eq!(plan.closure_blobs.len(), 3);
-    assert!(plan.closure_blobs.contains(&callee_blob));
-    assert!(plan.closure_blobs.contains(&caller_blob));
-    assert!(plan.closure_blobs.contains(&npkg_blob));
-    assert_eq!(verify_remote_closure_blobs(&storage, &plan).expect("verify"), 3);
+    assert_eq!(plan.term_path(), "lib.caller");
+    assert_eq!(plan.dag_blob(), &caller_blob);
+    assert_eq!(plan.dag_root(), &caller_root);
+    assert_eq!(plan.npkg_v3_blob(), &npkg_blob);
+    assert_eq!(plan.closure_blobs().len(), 4);
+    assert!(plan.closure_blobs().contains(&callee_blob));
+    assert!(plan.closure_blobs().contains(&callee_npkg_blob));
+    assert!(plan.closure_blobs().contains(&caller_blob));
+    assert!(plan.closure_blobs().contains(&npkg_blob));
+    assert_eq!(verify_remote_closure_blobs(&storage, &plan).expect("verify"), 4);
 
-    // Negative control 1: non-.npkg-v3 container (e.g. UNPK or NPKG v2) rejected fail-closed
-    let bad_container = b"UNPK\x01\x00\x00\x00unverified-container";
-    let bad_digest = Blake3Hex32::of_bytes(bad_container);
+    // Negative control 1 (P1-3): magic-only fake NPKG v3 rejected fail-closed by Verus structural check
+    let mut fake_npkg = NPKG_V3_MAGIC.to_vec();
+    fake_npkg.extend_from_slice(b"magic-only-not-structural-v3");
+    let fake_digest = Blake3Hex32::of_bytes(&fake_npkg);
     storage
-        .put_blob_verified(&bad_digest, bad_container)
-        .expect("store bad container");
+        .put_blob_verified(&fake_digest, &fake_npkg)
+        .expect("store fake npkg");
     assert_storage_err_code(
-        build_remote_closure_plan(&storage, &s2, &p_caller, bad_digest)
-            .expect_err("must reject non-.npkg-v3"),
+        build_remote_closure_plan(&storage, &s2, &p_caller, fake_digest.clone())
+            .expect_err("must reject magic-only fake .npkg v3"),
         E_UCM_INVALID_NPKG_V3,
     );
 
-    // Negative control 2: missing closure blob in target store rejected fail-closed
+    // Negative control 1b (P1-3): transitive callee with bad .npkg v3 rejected fail-closed
+    let s1_bad_dep = add_term(
+        &s0,
+        &p_callee,
+        TermBinding {
+            dag_blob: callee_blob.clone(),
+            dag_root: callee_root.clone(),
+            signature_digest: digest_of("sig:1"),
+            spec_id: None,
+            npkg_v3_blob: Some(fake_digest),
+            callee_roots: Vec::new(),
+            doc_summary: "callee".to_string(),
+        },
+    )
+    .expect("add bad callee");
+    let s2_bad_dep = add_term(
+        &s1_bad_dep,
+        &p_caller,
+        TermBinding {
+            dag_blob: caller_blob.clone(),
+            dag_root: caller_root.clone(),
+            signature_digest: digest_of("sig:2"),
+            spec_id: None,
+            npkg_v3_blob: Some(npkg_blob.clone()),
+            callee_roots: vec![callee_root],
+            doc_summary: "caller".to_string(),
+        },
+    )
+    .expect("add caller");
+    assert_storage_err_code(
+        build_remote_closure_plan(&storage, &s2_bad_dep, &p_caller, npkg_blob.clone())
+            .expect_err("must reject bad transitive callee .npkg v3"),
+        E_UCM_INVALID_NPKG_V3,
+    );
+
+    // Negative control 2 (P1-3): unresolved callee_root fails closed with E_UCM_CLOSURE_BLOB_MISSING
+    let s_dangling = add_term(
+        &s0,
+        &p_caller,
+        TermBinding {
+            dag_blob: caller_blob.clone(),
+            dag_root: caller_root.clone(),
+            signature_digest: digest_of("sig:2"),
+            spec_id: None,
+            npkg_v3_blob: Some(npkg_blob.clone()),
+            callee_roots: vec![digest_of("root:missing_callee")],
+            doc_summary: "dangling".to_string(),
+        },
+    )
+    .expect("add dangling");
+    assert_storage_err_code(
+        build_remote_closure_plan(&storage, &s_dangling, &p_caller, npkg_blob.clone())
+            .expect_err("must reject unresolved callee_root"),
+        E_UCM_CLOSURE_BLOB_MISSING,
+    );
+
+    // Negative control 3 (P1-2): duplicate digests in RemoteClosurePlan::new rejected fail-closed
+    assert_storage_err_code(
+        RemoteClosurePlan::new(
+            &p_caller,
+            caller_blob.clone(),
+            caller_root.clone(),
+            npkg_blob.clone(),
+            vec![caller_blob.clone(), npkg_blob.clone(), caller_blob.clone()],
+        )
+        .expect_err("must reject duplicate closure digests"),
+        E_UCM_CLOSURE_INVALID,
+    );
+
+    // Negative control 4: missing closure blob in target store rejected fail-closed
     let empty_target = InMemorySlotStorage::new();
     let bad_plan = RemoteClosurePlan::new(
         &p_caller,
         caller_blob,
         caller_root,
         npkg_blob,
-        plan.closure_blobs.clone(),
+        plan.closure_blobs().to_vec(),
     )
     .expect("construct plan");
     assert!(!bad_plan.execution_admitted());
     assert_storage_err_code(
         verify_remote_closure_blobs(&empty_target, &bad_plan).expect_err("missing blob"),
         E_UCM_CLOSURE_BLOB_MISSING,
+    );
+}
+
+#[test]
+fn audit_p1_1_p2_1_p2_2_p2_4_p3_3_namespace_hardening_controls() {
+    // P1-1: single-side metadata update on same dag_root takes the changed side cleanly
+    let base0 = NamespaceSnapshot::empty();
+    let p_item = UcmPath::parse("pkg.item").expect("path");
+    let mut b_base = make_binding("item_v1", "s1", None, Vec::new());
+    b_base.doc_summary = "original doc".to_string();
+    let base = add_term(&base0, &p_item, b_base.clone()).expect("base");
+
+    let mut b_theirs = b_base.clone();
+    b_theirs.doc_summary = "updated on theirs".to_string();
+    let (theirs_meta, _) = update_term(&base, &p_item, b_theirs.clone()).expect("theirs");
+    match merge_snapshots(&base, &base, &theirs_meta).expect("merge o==b") {
+        MergeOutcome::Clean(snap) => {
+            assert_eq!(
+                snap.terms.get("pkg.item").expect("item").doc_summary,
+                "updated on theirs"
+            );
+        }
+        MergeOutcome::Conflicts(c) => panic!("expected clean take-theirs, got {c:?}"),
+    }
+
+    // P1-1: both sides modify same dag_root with conflicting spec_id/doc_summary -> Conflicts
+    let mut b_ours_conflict = b_base.clone();
+    b_ours_conflict.spec_id = Some(digest_of("spec:a"));
+    b_ours_conflict.doc_summary = "ours doc".to_string();
+    let (ours_c, _) = update_term(&base, &p_item, b_ours_conflict).expect("ours c");
+
+    let mut b_theirs_conflict = b_base.clone();
+    b_theirs_conflict.spec_id = Some(digest_of("spec:b"));
+    b_theirs_conflict.doc_summary = "theirs doc".to_string();
+    let (theirs_c, _) = update_term(&base, &p_item, b_theirs_conflict).expect("theirs c");
+
+    match merge_snapshots(&base, &ours_c, &theirs_c).expect("merge conflict") {
+        MergeOutcome::Clean(_) => panic!("conflicting spec_id on same root must conflict"),
+        MergeOutcome::Conflicts(c) => assert_eq!(c.len(), 1),
+    }
+
+    // P1-1: both sides add different callee_roots on same dag_root -> union-dedup-sorted
+    let r1 = digest_of("callee:1");
+    let r2 = digest_of("callee:2");
+    let mut b_o_cal = b_base.clone();
+    b_o_cal.callee_roots = vec![r1.clone()];
+    let (ours_cal, _) = update_term(&base, &p_item, b_o_cal).expect("ours cal");
+    let mut b_t_cal = b_base.clone();
+    b_t_cal.callee_roots = vec![r2.clone()];
+    let (theirs_cal, _) = update_term(&base, &p_item, b_t_cal).expect("theirs cal");
+    let mut expected_callees = vec![r1, r2];
+    expected_callees.sort();
+    match merge_snapshots(&base, &ours_cal, &theirs_cal).expect("union callees") {
+        MergeOutcome::Clean(snap) => {
+            assert_eq!(
+                snap.terms.get("pkg.item").expect("item").callee_roots,
+                expected_callees
+            );
+        }
+        MergeOutcome::Conflicts(c) => panic!("expected callee union, got {c:?}"),
+    }
+
+    // P2-1: wire pre-alloc DoS (huge term_count / patch_count on tiny buffer) -> E_UCM_WIRE_TRUNCATED
+    let mut dos_buf = Vec::new();
+    dos_buf.extend_from_slice(&NUCM_MAGIC);
+    dos_buf.extend_from_slice(&0u64.to_le_bytes());
+    dos_buf.push(0x00); // parent = None
+    dos_buf.extend_from_slice(&4000u32.to_le_bytes()); // term_count = 4000, 0 bytes remaining
+    assert_storage_err_code(
+        NamespaceSnapshot::decode_wire(&dos_buf).expect_err("wire pre-alloc DoS"),
+        E_UCM_WIRE_TRUNCATED,
+    );
+
+    // P2-2: unsorted callee_roots, bad PatchEntry alpha_equivalent, gen>0 with None parent
+    let mut unsorted = vec![digest_of("z"), digest_of("a")];
+    unsorted.sort();
+    unsorted.reverse();
+    let bad_binding = make_binding("unsorted", "s", None, unsorted);
+    assert_storage_err_code(
+        bad_binding.validate().expect_err("unsorted callees"),
+        E_UCM_WIRE_NON_CANONICAL,
+    );
+
+    let bad_gen_snap = NamespaceSnapshot {
+        generation: 1,
+        parent_snapshot: None,
+        terms: std::collections::BTreeMap::new(),
+        patches: Vec::new(),
+    };
+    assert_storage_err_code(
+        bad_gen_snap.validate().expect_err("gen=1 with None parent"),
+        E_UCM_WIRE_NON_CANONICAL,
+    );
+
+    let bad_patch_snap = NamespaceSnapshot {
+        generation: 0,
+        parent_snapshot: None,
+        terms: std::collections::BTreeMap::new(),
+        patches: vec![PatchEntry {
+            old_root: digest_of("same"),
+            new_root: digest_of("same"),
+            alpha_equivalent: true,
+            affected_dependents: vec!["pkg.dep".to_string()],
+        }],
+    };
+    assert_storage_err_code(
+        bad_patch_snap
+            .validate()
+            .expect_err("alpha_eq patch with non-empty dependents"),
+        E_UCM_WIRE_NON_CANONICAL,
+    );
+
+    // P2-4: pure preview_update_frontier without mutating snapshot
+    let preview = preview_update_frontier(&base, &p_item, &digest_of("root:new_impl"))
+        .expect("preview")
+        .expect("present");
+    assert!(!preview.alpha_equivalent);
+    assert_eq!(preview.old_root, b_base.dag_root);
+
+    // P3-3: move_term checks source missing BEFORE destination existing
+    let missing_src = UcmPath::parse("pkg.missing").expect("path");
+    assert_storage_err_code(
+        move_term(&base, &missing_src, &p_item).expect_err("source missing first"),
+        E_UCM_TERM_NOT_FOUND,
     );
 }

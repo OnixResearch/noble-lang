@@ -202,11 +202,7 @@ if [ -s "$tmp_dir/rs_files.nul" ]; then
     rel="$1"
     blob="$NOBLE_OCTET_TMP/blob.rs"
     git show ":$rel" > "$blob"
-    case "$rel" in
-      -*) target="./$rel" ;;
-      *) target="$rel" ;;
-    esac
-    cargo-octet guard "$target" --stdin --fail-on-errors < "$blob"
+    cargo-octet guard --stdin --fail-on-errors -- "$rel" < "$blob"
   ' _ < "$tmp_dir/rs_files.nul"
 fi
 echo "octet-guard: PASS"

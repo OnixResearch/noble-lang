@@ -1,0 +1,39 @@
+= Octet `--` Upstream Fix, AArch64 Vein Collapse (-92% Clusters), 100% Verus `pcc_self_cic_core` Specs & Audited Live `noble ucm`
+:scope: noble
+:kind: receipt
+:milestone: octet-dashdash-aarch64-collapse-verus-specs-and-live-ucm
+:date: 2026-12-29
+
+== Summary
+
+Executed a 5-track parallel wave after pushing `OnixResearch/lattice` (`65cff94a`) and `OnixResearch/noble-lang` (`910241a0`): landed POSIX `--` support upstream in `OnixResearch/octet` (`1c71cda0`), collapsed Vein's #1 repo clone target in `crates/noble-isa-lap/src/aarch64_typed.rs` (`-92%` clusters, `16 -> 0` Octet `no_panic` errors), raised `pcc_self_cic_core.rs` Verus functional `ensures` coverage to `100%` logic coverage (`99/102` direct `verus_spec` + 3 one-line receiverless delegators, `+34` `spec fn`s, exact `13,291` 0-headroom floor), and completed an adversarial red-team audit + full 15-finding remediation + live `watch`/`seed`/`sync-push`/`sync-pull` expansion of `noble ucm`.
+
+== Delivered Changes
+
+1. *Upstream `OnixResearch/octet` (`1c71cda0`, pushed to `origin/main`):*
+   * Added POSIX `--` end-of-options separator support to `cargo-octet guard` (`10/10` guard unit, `74/74` cli, `13/13` `guard_wave46` PASS; installed `~/.local/bin/cargo-octet`).
+   * Updated `workflows/pre-commit.ncl` to invoke `cargo-octet guard --stdin --fail-on-errors -- "$rel"` directly, deleting the temporary leading-`-` `./` workaround.
+2. *Vein #1 `NEXT_TARGET` Subtractive Collapse (`crates/noble-isa-lap/src/aarch64_typed.rs`):*
+   * Eliminated all 16 `unreachable!()` panics (`cargo-octet guard`: `16 -> 0` errors), unified 13 `while` spec lookup loops into `const fn find_spec<T: Copy>`, merged `DP_REG_SPECS` + `DP2SRC_SPECS` into `THREE_REG_SPECS`, decomposed `decode_word` (`360L -> 4` cohesive stage decoders), unified branch fixups and `SwEmitCtx`, and removed the `..` struct wildcard in `decode_stream`.
+   * Cut `-281` LOC (`3,006 -> 2,725`), `-10,622` B raw (`-2,460` B non-ws), and collapsed Vein clusters in `aarch64_typed.rs` from `25 -> 2` (`-92%`) while preserving `lap-constructor-audit` `A64=58/58` (`0` violations), `5,359` roundtrip + `3,287` Lean 4.35 differential cases, and `9/9` `rewrite_opt_e2e`.
+3. *100% Functional Verus `ensures` Coverage (`crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs`, `xtask/src/verify_verus.rs`, `scripts/verus-reviewed-properties.json`):*
+   * Raised direct `verus_spec(... ensures ...)` coverage from `36/99` (`36.4%`) to `99/102` (`97.1%`, `100%` logic coverage via 3 one-line receiverless delegators to `verus_spec`-verified helpers), adding `+34` `spec fn`s (`1,959 -> 1,993`) and `+23` pinned `pub const`s (`2,061 -> 2,084`).
+   * Tightened `MIN_VERIFIED_COUNT` from `13,288 -> 13,291` (**0 headroom across all 7 Verus crates**; `7/7` `verify-verus` `PASS [PINNED-CLOSURE]`, `0` errors).
+4. *Adversarial Audit Closure + Live `noble ucm` (`crates/noble-store-core/src/ucm_namespace.rs`, `crates/noble-tools/src/ucm_cli.rs`):*
+   * Closed all `15` findings (`0 P0, 5 P1, 7 P2, 3 P3`) from the independent red-team audit of `910241a0`: fixed 3-way merge precedence & conflict symmetry (`P1-1`), memory-first zero-pollution `remote-verify` & duplicate rejection (`P1-2`), fail-closed unresolved `callee_roots` + Verus `verify_npkg_v3_structural_bytes` on primary & transitive `.npkg` v3 blobs (`P1-3`), `O_NOFOLLOW` + `create_new(true)` `BranchHeadLock` + CAS branch commits (`P1-4`), `update` metadata preservation (`P1-5`), wire pre-allocation DoS & canonicality bounds (`P2-1..P2-2`), full-path symlink checks (`P2-3`), 7-field `ScratchCacheRecord` tamper check + `deny_unknown_fields` (`P2-4`), strict `BranchName` (`P2-5`), per-subcommand flag masks & `MAX_BUNDLE_BYTES` (`P2-6`), alias-aware `view #<hash>` (`P2-7`), private `RemoteClosurePlan` getters & $O(N \log N)$ merge/diff (`P3-1..P3-3`).
+   * Shipped 4 live Unison-grade commands: `noble ucm watch` (hash-cached scratch watcher + optional `--auto-update` CAS commit), `noble ucm seed` (atomic bulk kernel ingestion into `NMD1`/`NFD1`), and `noble ucm sync-push` / `sync-pull` (hash-verified Merkle delta set-reconciliation with monotonic CAS advance and `execution_admitted: false`).
+
+== Verification Receipts
+
+* `OnixResearch/lattice` (`65cff94a` pushed): `89/89` `pre_commit` tests PASS.
+* `OnixResearch/octet` (`1c71cda0` pushed): `10/10` guard + `74/74` cli + `13/13` `guard_wave46` PASS.
+* `cargo --offline run -p xtask -- verify-verus`: `PASS [PINNED-CLOSURE]` (`7/7` crates, `0` errors, `13,291` exact 0-headroom floor, `7,406` obligations, `1,993` `spec_fns`, `2,084` consts).
+* `tools/noble-pcc-self`: `21/21` PASS (`5/5` `compile_fail`); `tools/noble-verify-abi`: `23/23` PASS.
+* `noble-isa-lap` + `noble-lower` AArch64 suite + `lap-constructor-audit`: `A64=58/58` (`0` violations), `5,359` roundtrip + `3,287` Lean 4.35 diff cases PASS, `0` `cargo-octet` errors.
+* `noble-store-core` `ucm_namespace_e2e` (`7/7` + `2/2` `compile_fail`) & `noble-tools` `ucm_cli_e2e` (`5/5`): PASS (`0` `cargo-octet` findings, `0` Vein line-packing).
+* `cargo --offline run -p xtask -- readme --check`: `18/18` PASS; `check-tcb-hygiene`: `23/23` PASS; `ratchet-scorecard --check-monotonic-against origin/main`: `25/25` PASS; repo `vein --scorecard`: `line_packing_violations=0`, `ratchet=PASS`.
+* Live `git commit` exercised end-to-end through `lattice@65cff94a` (`lattice pre-commit --fix`) + `cargo-octet@1c71cda0` (`--`), then pushed to `origin/main`.
+
+== Upstream Friction
+
+* Upstream Friction: OnixResearch/octet: `cargo-octet guard` lacked POSIX `--` end-of-options separator -> fixed upstream and pushed in `1c71cda04b1d0a3d42b3298242aba4315cb090f3` (`97/97` targeted tests PASS, installed `~/.local/bin/cargo-octet`, consumer `workflows/pre-commit.ncl` updated end-to-end).
