@@ -1,0 +1,41 @@
+= Zero Vein Line-Packing Across All `crates/**` (`112 -> 0`) & Gate 10 Expanded to All 7 Verus TCB Crates
+:scope: noble
+:status: verified
+:date: 2026-12-28
+:milestone: zero-vein-line-packing-all-7-verus-tcb-crates
+
+== 1. Summary & Architectural Outcome
+
+Closed the Gate 10 anti-line-packing audit blindspot (`VERUS_VERIFIED_TCB_CRATE_SRC_DIRS` previously covered only 4 of the 7 Verus-verified TCB crates) by eliminating **all `112 -> 0` Vein line-integrity violations across 100% of `crates/**`** (`max_code_line_length_observed: 660 -> 160`, `line_packing_violations = 0` across `15,589,900` non-whitespace bytes) with **zero semantic or Verus reviewed-property drift** (`7,326/7,326` functions, `1,940` spec_fns, `2,032` consts, `status: "match"`), and expanding Gate 10 in `xtask/src/hygiene.rs` to continuously audit **all 7 Verus-verified TCB crates**.
+
+* **Vein Line-Integrity Burn-Down (`112 -> 0` across 22 files in `crates/**`):**
+  * `crates/noble-pcc-core/src/{lib,pvh_pt_audit,unit_proofs_pcc}.rs`: `61 -> 0` (`lib.rs` `660`-char re-export line formatted via `rustfmt --skip-children`; `pvh_pt_audit.rs` & `unit_proofs_pcc.rs` pure-whitespace wrapped with `0` non-whitespace diff).
+  * `crates/noble-pcc-elf-core/src/{lib,tcb_parsers/{nssa_parser_core,option_b_dag_core,release_checker_core}}.rs`: `17 -> 0` (`lib.rs` 6-mod single-line pack formatted via `rustfmt --skip-children`; 3 parser files pure-whitespace wrapped with `0` non-whitespace diff).
+  * `crates/noble-verified-cores/src/*.rs` (10 files): `29 -> 0` (`verus_spec` postcondition lines pure-whitespace wrapped with `0` non-whitespace diff).
+  * `crates/noble-ssa/src/{block_params,identity,os_roles,pcc_ssa,sw_merkle_bridge}.rs`: `5 -> 0` (standard `rustfmt --edition 2021`).
+* **Gate 10 Coverage Expansion (`xtask/src/hygiene.rs`):**
+  * Expanded `VERUS_VERIFIED_TCB_CRATE_SRC_DIRS` from 4 to **all 7 Verus-verified TCB crates** (`noble-pcc-core`, `noble-pcc-elf-core`, `noble-verified-cores`, `noble-verify-core`, `noble-ssa-ast`, `noble-pcc`, `noble-witness-check`), permanently enforcing `line_packing = 0` and `max_code_line <= 160` across 100% of TCB Rust/Verus source.
+* **Red-Team Audit Finding Surfaced in `tools/noble-pcc-self/src/` (Next Dedicated Slice):**
+  * Running `vein --scorecard --config .vein.toml .` across the full repo surfaced `91` `E_VEIN_LINE_PACKING` + `2` `E_VEIN_MULTI_ITEM_LINE` violations in `tools/noble-pcc-self/src/` (`nld1_cic.rs`, `npkg_v3.rs`, `types.rs`, `lib.rs`, `auth.rs`, `self_fixedpoint.rs`). Un-packing those files with standard `rustfmt` revealed `3,890` real prod LOC masked under Gate 23's `1,500`-LOC facade ceiling — mostly duplicated NLD1 CIC / `.npkg` v3 parsing logic already present in Verus-verified `noble-pcc-elf-core`.
+
+== 2. Verification Matrix
+
+[cols="2,3",options="header"]
+|===
+| Gate / Suite | Verified Result
+
+| `vein --scorecard --config .vein.toml crates` | **PASS** — `line_packing_violations = 0` (`112 -> 0`), `max_code_line_length_observed = 160` (`660 -> 160`), `ratchet = PASS` across `15,589,900` non-ws bytes.
+| `cargo --offline run -p xtask -- verify-verus` (`--no-cheating`) | **PASS [PINNED-CLOSURE]** (`0` errors) — `noble-pcc-core` `13,073`, `noble-verified-cores` `118`, `noble-pcc-elf-core` `12,210`, `noble-ssa-ast` `153`, `noble-verify-core` `1,622/1,624`, `noble-pcc` `869`, `noble-witness-check` `222`; `verus-reviewed-properties`: `status: "match"` (`7,326` functions, `1,940` spec_fns, `2,032` consts, `0` drift).
+| `check-tcb-hygiene` + `ratchet-scorecard --check-monotonic-against origin/main` | **PASS** — `23/23` hygiene gates (Gate 10 now auditing all 7 Verus TCB crates: `line_packing = 0, max_code_line = 160 <= 160`), `25/25` monotonic metrics.
+| Workspace + Standalone Tools (`--all-targets`) + `xtask` Tests | **PASS (0 warnings, 0 errors)** across workspace, `noble-verify-abi`, `noble-execd`, `noble-iroh-store`; `xtask` `10/10` PASS.
+|===
+
+== 3. Subtractive Hardening Scorecard & Upstream Friction
+
+* **Choke point collapsed:** Eliminated all `112 -> 0` Vein line-integrity violations across 22 files in `crates/**` (`max_code_line: 660 -> 160`) and closed the Gate 10 anti-line-packing blindspot across the 3 previously uncovered Verus bedrock crates (`noble-pcc-core`, `noble-pcc-elf-core`, `noble-verified-cores`).
+* **Invariant shifted left:** Gate 10 (`VERUS_VERIFIED_TCB_CRATE_SRC_DIRS`) now permanently rejects any `> 160`-char code line or multi-statement line-packing across **7/7** Verus-verified TCB crates at CI/pre-merge time (`0` Verus pin drift across `7,326` functions).
+* **Ratchet locked:** All `25/25` metrics in `docs/ratchet-ledger.json` tightly locked (`tcb_line_packing_violations = 0` now enforced across 7/7 Verus TCB crates, `audited_os_syscall_shell_prod_loc = 533`, `compile_fail_proofs_min = 335`, `type_tripwires_min = 180`).
+* **Net TCB diff:** `0` unverified Rust TCB LOC (`noble-pcc = 0`, `unverified_tcb_prod_loc = 0`, `audited_os_syscall_shell_prod_loc = 533 <= 533`, `0` non-whitespace diff across all wrapped Verus proofs).
+* **Next highest-leverage target:** Deduplicate `tools/noble-pcc-self/src/` (`nld1_cic.rs` / `npkg_v3.rs`) onto Verus-verified `noble-pcc-elf-core` so it legitimately stays `< 1,500` **un-packed `rustfmt`** prod LOC with `0` Vein line-packing violations (bringing the **entire repository** to `vein --scorecard` `0` violations) and add `tools/noble-pcc-self/src` to Gate 10.
+
+Upstream Friction: OnixResearch/kiln: local fleet cluster quorum=false (503 fleet_cluster_not_leader)
