@@ -179,7 +179,7 @@ The first three crates (<!-- gen:loc.bare-metal-core -->244,828<!-- /gen --> lin
 
 Two smaller entry points exist for audits and constrained deployments:
 
-- [`tools/noble-pcc-self/`](tools/noble-pcc-self/) is a `#![no_std]` `.npkg` v3 admitter facade of <!-- gen:loc.noble-pcc-self-code -->1,490<!-- /gen --> lines of code, not counting comments or blank lines, that depends only on `noble-pcc-elf-core`.
+- [`tools/noble-pcc-self/`](tools/noble-pcc-self/) is a `#![no_std]` `.npkg` v3 admitter facade of <!-- gen:loc.noble-pcc-self-code -->1,493<!-- /gen --> lines of code, not counting comments or blank lines, that depends only on `noble-pcc-elf-core`.
 - [`tools/noble-stage0-check/`](tools/noble-stage0-check/) is a freestanding ISO C89 checker for `.npkg` containers and their proofs, with no libc dependency.
 
 Outside the TCB:
@@ -195,7 +195,7 @@ The external verifier binaries are pinned by BLAKE3 in [`flake.nix`](flake.nix) 
 
 | Check | Result | Reproduce |
 |---|---|---|
-| Verus proofs of the `#![no_std]` core | 2,637 + 118 items verified, 0 errors; <!-- gen:verus.obligations-verified -->7,326/7,326<!-- /gen --> pinned obligations, <!-- gen:verus.spec-fns -->1,940<!-- /gen --> `spec_fns`, <!-- gen:verus.consts -->2,032<!-- /gen --> `pub const`s | `cargo xtask verify-verus` |
+| Verus proofs of the `#![no_std]` core | 2,637 + 118 items verified, 0 errors; <!-- gen:verus.obligations-verified -->7,377/7,377<!-- /gen --> pinned obligations, <!-- gen:verus.spec-fns -->1,940<!-- /gen --> `spec_fns`, <!-- gen:verus.consts -->2,055<!-- /gen --> `pub const`s | `cargo xtask verify-verus` |
 | Lean 4.35 proofs | <!-- gen:lean.files -->276<!-- /gen --> `.lean` files; no `sorry`, `native_decide` or `bv_decide`; axioms limited to `propext`, `Classical.choice` and `Quot.sound` | `nix flake check --offline -L` |
 | Static TCB hygiene | 17/17 gates | `cargo xtask check-tcb-hygiene` |
 | Bare-metal build of the core | 7/7 gates | `cargo xtask check-zero-posix` |

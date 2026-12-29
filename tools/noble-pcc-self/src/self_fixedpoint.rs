@@ -19,8 +19,20 @@ pub const CIC_ERR_WIRE_INVALID: i64 = 120;
 pub const CIC_ERR_UNPINNED_NESTED: i64 = 121;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FourWayCicVerdict { pub stage0_rc: i64, pub rust_ok: bool, pub x86_rc: i64, pub wasm_rc: i64, pub x86_digest: u64, pub wasm_digest: u64 }
+pub struct FourWayCicVerdict {
+    pub stage0_rc: i64,
+    pub rust_ok: bool,
+    pub x86_rc: i64,
+    pub wasm_rc: i64,
+    pub x86_digest: u64,
+    pub wasm_digest: u64,
+}
 
 impl FourWayCicVerdict {
-    pub const fn is_exact_parity(&self) -> bool { self.stage0_rc == self.x86_rc && self.x86_rc == self.wasm_rc && ((self.stage0_rc == CIC_OK) == self.rust_ok) && self.x86_digest == self.wasm_digest }
+    pub const fn is_exact_parity(&self) -> bool {
+        self.stage0_rc == self.x86_rc
+            && self.x86_rc == self.wasm_rc
+            && ((self.stage0_rc == CIC_OK) == self.rust_ok)
+            && self.x86_digest == self.wasm_digest
+    }
 }

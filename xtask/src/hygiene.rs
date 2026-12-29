@@ -33,6 +33,7 @@ const VERUS_VERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[
     "crates/noble-ssa-ast/src",
     "crates/noble-pcc/src",
     "crates/noble-witness-check/src",
+    "tools/noble-pcc-self/src",
 ];
 /// Irreducible POSIX/Linux OS syscall shell files isolated outside the `#![no_std]` Verus-verified
 /// TCB libraries (`HostIoPort`, CLI dispatchers, `mmap`/`mprotect` RX seal). Openly disclosed,

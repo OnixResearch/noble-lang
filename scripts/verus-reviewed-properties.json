@@ -10706,6 +10706,190 @@
       "sha256": "95a997c6b88dc89f75861f04d8046028c05d1948006167d476af24f8668cea11",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_report_custody_core.rs"
     },
+    "lib::tcb_parsers::pcc_self_cic_core::E_PCC_NPKG_V3_BINDING_REQUIRED": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const E_PCC_NPKG_V3_BINDING_REQUIRED: &'static str = \"E_NPKG_V3_BINDING_REQUIRED\";",
+      "sha256": "0e7db4ed0f6174756a201122b393d96fafe60a496f7084d73df18ae00d0164b6",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::E_PCC_NPKG_V3_CODE_BINDING_MISMATCH": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const E_PCC_NPKG_V3_CODE_BINDING_MISMATCH: &'static str = \"E_NPKG_V3_CODE_BINDING_MISMATCH\";",
+      "sha256": "12568bdb46ce961fdead953a8179fc08fbda22aa4df2c4e36a1b33800940fe2e",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::E_PCC_NPKG_V3_CODE_NOT_REFERENCED": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const E_PCC_NPKG_V3_CODE_NOT_REFERENCED: &'static str = \"E_NPKG_V3_CODE_NOT_REFERENCED\";",
+      "sha256": "75dc80b334c6f3bce059ecca3bc63aa025296614cbc4165abdbaa6ab58ffac29",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::E_PCC_NPKG_V3_MEANING_CLOSURE_MISMATCH": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const E_PCC_NPKG_V3_MEANING_CLOSURE_MISMATCH: &'static str = \"E_NPKG_V3_MEANING_CLOSURE_MISMATCH\";",
+      "sha256": "0e399ef03afdcd8360b9065e86b89f04ffdca357405c790d0f9bf401883451a9",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::E_PCC_NPKG_V3_UNBOUND_STATEMENT": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const E_PCC_NPKG_V3_UNBOUND_STATEMENT: &'static str = \"E_NPKG_V3_UNBOUND_STATEMENT\";",
+      "sha256": "5e203bc7d34bd9d059f80dfb1810c6f4d56369de8d7f51531e3c835e651527e2",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::E_PCC_RELEASE_DEV_KEY_FORBIDDEN": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const E_PCC_RELEASE_DEV_KEY_FORBIDDEN: &'static str = \"E_RELEASE_DEV_KEY_FORBIDDEN\";",
+      "sha256": "237f4165231a4a54adfe1a81bbc3bcceda8ac1d91933b5f257681ec6f785ef63",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::E_PCC_SECONDARY_CONTAINER_FORBIDDEN": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const E_PCC_SECONDARY_CONTAINER_FORBIDDEN: &'static str = \"E_SECONDARY_CONTAINER_FORBIDDEN\";",
+      "sha256": "07423280c21aba3c8f2efc0ce126d4fa893e6fffec6cc2fea42b10565b9c0653",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::PCC_LET_NONE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PCC_LET_NONE: u32 = u32::MAX;",
+      "sha256": "1035f565d6e8eaf91ddc88c773e83f5965a052456a52d4a451cc4bcc2d7bec90",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::PCC_NAME_CLASSICAL_CHOICE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PCC_NAME_CLASSICAL_CHOICE: u8 = 2u8;",
+      "sha256": "bdbfee068960c2812d41d0a6d60ac4e6dea19214f029fc892604dad04c1d4ef8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::PCC_NAME_EQ": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PCC_NAME_EQ: u8 = 5u8;",
+      "sha256": "cdb2b7bb9c3b43de9c29a795d16cd03d2eab9a2dfa56582174b62d7714253fac",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::PCC_NAME_IFF": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PCC_NAME_IFF: u8 = 4u8;",
+      "sha256": "438f99baba8c1af846584433313f987826dcd06ab8bbc0df15fd5f9891527543",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::PCC_NAME_LIST": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PCC_NAME_LIST: u8 = 9u8;",
+      "sha256": "4ab3c95bfe15b9314ac980755f9cfbe9c148ecf05b0c03107155bdf8827a849c",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::PCC_NAME_LIST_CONS": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PCC_NAME_LIST_CONS: u8 = 11u8;",
+      "sha256": "9b55368d7ec0dc562b292a13683cdbcab919ad0e5b7a71198b63820bd83287e2",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::PCC_NAME_LIST_NIL": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PCC_NAME_LIST_NIL: u8 = 10u8;",
+      "sha256": "5388a2fc787e2430ac471032246d708edd5974f635ee44425dc9a10606aa7b7c",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::PCC_NAME_NONEMPTY": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PCC_NAME_NONEMPTY: u8 = 6u8;",
+      "sha256": "fe97e14c50787fa3263d241d43b294f8edef3335187ef6a8c6cd42244b0ef86e",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::PCC_NAME_OFNAT": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PCC_NAME_OFNAT: u8 = 13u8;",
+      "sha256": "7278c9a361e28df8f6a46b79f1cb40b1b7de746422dc9c524dc2befea5cdb468",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::PCC_NAME_OTHER": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PCC_NAME_OTHER: u8 = 0u8;",
+      "sha256": "a0b113592065bbd5d4bc9b91e83e044ecd24e5a0aeda12038764983838e20c3e",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::PCC_NAME_PROPEXT": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PCC_NAME_PROPEXT: u8 = 1u8;",
+      "sha256": "319aa1e4dd88fe18279beda47e75cc3cc7aab3bba0e1ac185cfedf1fa5e3dece",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::PCC_NAME_QUOT": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PCC_NAME_QUOT: u8 = 7u8;",
+      "sha256": "d8f031110f4567eaccec874ce4d9ee0a8b4aa9a20004552d384f5232525a9847",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::PCC_NAME_QUOT_MK": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PCC_NAME_QUOT_MK: u8 = 8u8;",
+      "sha256": "3be02790b9f102b09e79193f9c951204e34440b3d65842a8fb6e93abfc9aa6c4",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::PCC_NAME_QUOT_SOUND": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PCC_NAME_QUOT_SOUND: u8 = 3u8;",
+      "sha256": "75478806d336801bbb75a5ca4f1fda5496c26b274bf31a282b5d5144bd7d5efd",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::PCC_NAME_UINT8": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PCC_NAME_UINT8: u8 = 12u8;",
+      "sha256": "8bf1e842a89e5a2ac1a4a977e2d54984e79f8c924d647d2a3f00e99279b243a2",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::PCC_NAME_UINT8_INST_OFNAT": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PCC_NAME_UINT8_INST_OFNAT: u8 = 14u8;",
+      "sha256": "6441fe44a6f03c4dfcd4c72972fa385429511f43f4ebbcf46bf0b152e04ffca4",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
     "lib::tcb_parsers::pilot_port_res_core::E_ELF_DYNAMIC_FORBIDDEN": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
@@ -74003,6 +74187,669 @@
       "sha256": "734440c9a301a1745dde17d89922342601e3c47f881ed31fa605796fe23faadb",
       "signature": "pub fn write_u64_decimal_into(val: u64, out: &mut [u8], pos: usize) -> UsizeErrRes",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_report_custody_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::AdmitErrorKind::code": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "07a2992033292170f66a1c59ddfa979feef11756a44b9ff3c1e2da05cb272b8e",
+      "signature": "pub const fn code(self) -> &'static str",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::AdmitErrorKind::from_ouroboros": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "c919457ceaf1e35b9fe50291a2b43e091d737522381aa3d4b2e3b64a62779ae8",
+      "signature": "pub const fn from_ouroboros(err: OuroborosBindingError) -> Self",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::AdmitErrorKind::from_v3_kind": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "9564dd87017dc4894a65f2f0d5e4f2269a574fcdc64140a482858f708b198e9f",
+      "signature": "pub const fn from_v3_kind(k: NpkgV3ErrorKind) -> Self",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::ExpectedStatement::canonical_blake3": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "57fd1bff8709ab1824d6d43d769e750ee22feff6c743ae05445bb151f472dff2",
+      "signature": "pub const fn canonical_blake3(&self) -> &[u8; 32]",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::ExpectedStatement::from_canonical_blake3": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "9e74f3f413cfdb0e09d53f019e01668dfe3cb2040bfefb897cc3010ed36b85ad",
+      "signature": "pub const fn from_canonical_blake3(canonical_stmt_blake3: [u8; 32]) -> Self",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_app_codomain": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "28658f60e780e643e97cd0fee48f1b66c8276a84cb8721835d85e0955e468873",
+      "signature": "pub fn pcc_self_app_codomain(exprs: &[CicExprNode], fi: u32) -> u32",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_app_spine": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures match res { Ok((_, _, n)) => n <= 8usize, Err(_) => true, } ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "6e3986d9194fd11936605b1fa30fd2eb6fa9e0f2b00734d52db57436548380be",
+      "signature": "pub fn pcc_self_app_spine( exprs: &[PccSelfRawExpr], cur_start: u32, ) -> Result<(u32, [u32; 8], usize), PccSelfCicError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_begin_dep_app_thm": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec( requires spec_cic_expr_arena_wf(base_levels@, delta_levels@, exprs@), ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "6bec4dc9765203edbf2aed8ce75325f32afc1496c178596dae4ea62700f521a4",
+      "signature": "pub fn pcc_self_begin_dep_app_thm( base_levels: &[LevelNode], delta_levels: &[LevelNode], exprs: &[CicExprNode], prev_env: &[CicDeclEntry], env_cfg: CicEnvConfig, type_id: u32, val_id: u32, limits: DriverLimits, fuel: u32, ) -> Result<(u32, u32, DriverBudgetState), PccSelfCicError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_check_csr_acyclic": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "96900c3eb722a7fc05bf79f0eb2b4bb0800827e9ec0d79a6f74b804151dd31cb",
+      "signature": "pub fn pcc_self_check_csr_acyclic( n: usize, adj_offsets: &[usize], adj_edges: &[usize], colors: &mut [u8], dfs_u: &mut [usize], dfs_ei: &mut [usize], ) -> Result<(), PccSelfCicError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_check_decl_or_begin_dep_app": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec( requires spec_cic_expr_arena_wf(base_levels@, delta_levels@, exprs@), ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "ca8395b64838a2e0cd9acd1182ab8ee74c17789ca0d24bfe9391d6100886f3b0",
+      "signature": "pub fn pcc_self_check_decl_or_begin_dep_app( base_levels: &[LevelNode], delta_levels: &[LevelNode], exprs: &[CicExprNode], prev_env: &[CicDeclEntry], env_cfg: CicEnvConfig, entry: CicDeclEntry, axiom_bit: u8, limits: DriverLimits, fuel: u32, ) -> Result<PccDeclCheckStep, PccSelfCicError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_check_v3_container_magic": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "e3bdfeb0931cfd48d020e8801458733618e31a9a9743518b9a189e3da7f50671",
+      "signature": "pub fn pcc_self_check_v3_container_magic(npkg_bytes: &[u8]) -> Result<(), AdmitErrorKind>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_classify_known_name": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "067a1a13116c442836f12de163346fe1cc4abb5e0cd3c9c54f6086bb31c4dc24",
+      "signature": "pub fn pcc_self_classify_known_name(name: &[u8]) -> u8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_convert_delta_level": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "49a34d80f7e37918b88087581d88d563fd7a681f188aeab569d2cb195e9b1172",
+      "signature": "pub fn pcc_self_convert_delta_level(lv: DeltaLevel) -> LevelNode",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_convert_nld1_expr": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "200ff1700d196b79517e3c272400dcd8f45b54b60a6faabf3dabdb4f44e4836e",
+      "signature": "pub fn pcc_self_convert_nld1_expr( raw: DecodedNld1ExprEntry, us_start: u32, ) -> Option<PccSelfRawExpr>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_decode_code_def_core": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "379e4b682956651585a472876fdb260ec391bd330352e7c53e0e1e5e6712310c",
+      "signature": "pub fn pcc_self_decode_code_def_core<H: PccCodeDecodeHost>( host: &mut H, exprs: &[PccSelfRawExpr], const_us: &[u32], name_tags: &[u8], base_only: &[bool], val_eid: u32, chunked: bool, ) -> Result<(), PccSelfCicError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_decode_decl_tail": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "bd63171e4d9fd033ce13b053b5741c5ba3063c84aa46fd7b5bd06a5f1d39b5b7",
+      "signature": "pub fn pcc_self_decode_decl_tail( dec: &mut Nld1StreamDecoder<'_>, kt: u8, nl: u32, ) -> Result<Option<u32>, PccSelfCicError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_empty_decl_entry": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "c9df1113300f2f0ab7648d4e2e36f04a46d1f30cdbaff98dd7c73d1acd6d64ed",
+      "signature": "pub const fn pcc_self_empty_decl_entry() -> CicDeclEntry",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_expr_children": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.1 <= 3usize))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "6b71e2960cd5d03eb5404ad78f217f4c619a62b549ed2bdbf582ed0ff495f251",
+      "signature": "pub fn pcc_self_expr_children(ex: PccSelfRawExpr) -> ([u32; 3], usize)",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_expr_name_idx": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "96c9bbf51f8a183403bb2692e9554c3d19aca3e21ae0873f939acc1eaa5dc422",
+      "signature": "pub fn pcc_self_expr_name_idx(ex: PccSelfRawExpr) -> Option<u32>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_expr_str_idx": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "0e8d8178da02a0eae170c5c401f09decb06addd00a2c7c950a9ca2966bb74c97",
+      "signature": "pub fn pcc_self_expr_str_idx(ex: PccSelfRawExpr) -> Option<u32>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_extract_v3_signing_inputs": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "643fc706d04c7bedf0d26ec5f1d82304edf88b217b6b0ef936412fdb3d85214a",
+      "signature": "pub fn pcc_self_extract_v3_signing_inputs( bytes: &[u8], proof_table_blake3: [u8; 32], layout: NpkgFatLayoutMode, elf_kind: NpkgElfKind, version: u32, verification_depth: u32, ) -> Option<NpkgLmsSigningInputsV3>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_finalize_delta_replay": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec( requires spec_cic_expr_arena_wf(base_levels@, delta_levels@, exprs@), ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "6cd03c4b23a4435cc6295012b48515270915732d142cb5e5743ff454b43eca60",
+      "signature": "pub fn pcc_self_finalize_delta_replay( base_levels: &[LevelNode], delta_levels: &[LevelNode], exprs: &[CicExprNode], base_env: &[CicDeclEntry], full_env: &[CicDeclEntry], env_cfg: CicEnvConfig, used_dep_thm: bool, target_id: u32, is_thm: bool, level_params_empty: bool, stmt_b3: &[u8; 32], expected_stmt_b3: &[u8; 32], base_closure_b3: &[u8; 32], delta_base_closure_b3: &[u8; 32], base_decl_count: u64, delta_base_decl_count: u64, sorted_base_ids: &[u32], sorted_delta_ids: &[u32], base_permitted_axiom_mask: u8, summaries: &[VerifiedDeclSummary], limits: DriverLimits, fuel: u32, base_expr_len: usize, delta_expr_len: usize, ) -> Result<VerifiedDeltaReceipt, PccSelfCicError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_finish_dep_app_thm": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec( requires spec_cic_expr_arena_wf(base_levels@, delta_levels@, exprs@), spec_level_dag_wf(base_levels@, delta_levels@), ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "f6a5f71507a21a06258c393bf8add897a145c6ac384850da4d545a6eb4466cad",
+      "signature": "pub fn pcc_self_finish_dep_app_thm( base_levels: &[LevelNode], delta_levels: &[LevelNode], exprs: &[CicExprNode], u_inst: u32, u_ty: u32, budget: DriverBudgetState, did: u32, fuel: u32, ) -> Result<VerifiedDeclSummary, PccSelfCicError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_has_base_carriers": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "2bf1b882cf5cfed3cd615036bfee1394b1ecb81e85a0a784b8095014ad29af05",
+      "signature": "pub fn pcc_self_has_base_carriers( base_env: &[CicDeclEntry], iff_id: Option<u32>, eq_id: Option<u32>, ne_id: Option<u32>, q_id: Option<u32>, qmk_id: Option<u32>, ) -> (bool, bool, bool, bool, bool)",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_hash_expr_node": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "2a093df660bd83abaa3451ca8de39876facfa689e278ac2a687d586c96ea89d6",
+      "signature": "pub fn pcc_self_hash_expr_node( ex: PccSelfRawExpr, const_us: &[u32], name_bytes: &[u8], str_bytes: &[u8], lm: &[[u8; 32]], em: &[[u8; 32]], ) -> [u8; 32]",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_hash_level_node": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "bc2d90941ed8d259184c7f150af748b9c2016bdd20ebb397377c8b146e7e58f8",
+      "signature": "pub fn pcc_self_hash_level_node(n: LevelNode, param_bytes: &[u8], lm: &[[u8; 32]]) -> [u8; 32]",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_hash_lp_bytes": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "8ecfb4f88096736275000fcf1e02bea386e1b5872224fce30122ebfb65e05c5d",
+      "signature": "pub fn pcc_self_hash_lp_bytes(h: &mut Blake3CoreHasher, s: &[u8])",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_hash_meaning_closure_decl_head": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b1b56804077ce0a74a3deca8010acc3d64f4612cd164d6b811ed6030caed632a",
+      "signature": "pub fn pcc_self_hash_meaning_closure_decl_head( h: &mut Blake3CoreHasher, decl_name: &[u8], kind: DriverDeclKind, lp_count: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_hash_meaning_closure_head": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "7d38337b954f3c5f73385190efd8a9ebcccc15380ef998ec77390bd1b77cbcd2",
+      "signature": "pub fn pcc_self_hash_meaning_closure_head( h: &mut Blake3CoreHasher, code_def_name: &[u8], code_ty_b3: &[u8; 32], closure_len: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_is_base_const_tag": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "3e2a27d7a381622bb696f06b346aecc9070afc0b27f02e89fd5e8143734765ab",
+      "signature": "pub fn pcc_self_is_base_const_tag( exprs: &[PccSelfRawExpr], name_tags: &[u8], is_base_only: &[bool], eid: u32, want_tag: u8, ) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_is_forbidden_delta_kind": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "c9b3aa25550838ed998c1346d061801b4bd025a322e6a520580d8e2154c696f3",
+      "signature": "pub const fn pcc_self_is_forbidden_delta_kind(kind: DriverDeclKind) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_is_forbidden_native": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "1489f944fedd64f17026c7a98ec1b9921221e13b0e664b2f0d46ea3084a3b599",
+      "signature": "pub fn pcc_self_is_forbidden_native(name: &[u8]) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_is_list_elem_ty": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "704da8a423a956721354325cbcf4092a56844850ec245abd49a90c7415411961",
+      "signature": "pub fn pcc_self_is_list_elem_ty( exprs: &[PccSelfRawExpr], const_us: &[u32], name_tags: &[u8], is_base_only: &[bool], eid: u32, chunked: bool, ) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_is_list_ty": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "fc17c1f9cb4eb51cc880cec260f9806b0e8edcfa015420355ce5a9f6362ec711",
+      "signature": "pub fn pcc_self_is_list_ty( exprs: &[PccSelfRawExpr], const_us: &[u32], name_tags: &[u8], is_base_only: &[bool], eid: u32, chunked: bool, ) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_is_reserved_carrier": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "62705ce173b04690b1afb7c4cf7acaa7949c181bdc63009696653647caf676d9",
+      "signature": "pub fn pcc_self_is_reserved_carrier(name: &[u8]) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_is_value_decl_kind": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "fcbd6fb0a263ca1b64606bd872ec4e3a163a6dc12cdb1f20cd52e4b756baffe6",
+      "signature": "pub const fn pcc_self_is_value_decl_kind(kind: DriverDeclKind) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_lower_expr_core": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "ac90568a81d3c002734395556cd88964f3db024b8c909c4df88165f1e61a1a8f",
+      "signature": "pub fn pcc_self_lower_expr_core<H: PccLowerHost>( host: &mut H, raw_exprs: &[PccSelfRawExpr], base_lvl_len: u32, base_cfg: CicEnvConfig, root: u32, ) -> Result<u32, PccSelfCicError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_make_decl_entry": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "3ce93ecb1060eaafa87974fd55694412787a3da3c57284566128f5a4d42a7a5b",
+      "signature": "pub const fn pcc_self_make_decl_entry( did: u32, kind: DriverDeclKind, lp_len: u32, type_id: u32, val_id: Option<u32>, axiom_permitted: bool, ) -> CicDeclEntry",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_map_export_decl_kind": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "e2411d2fb72d6bd1a08d441fc3123011644c1c08fa0659c27cb6ae7cf3723d53",
+      "signature": "pub fn pcc_self_map_export_decl_kind(k: ExportDeclKind) -> DriverDeclKind",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_parse_u8_decimal": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "94faa08f9383e70aad37f21895df27eb58e417b802a3f68eb6758989e4db298e",
+      "signature": "pub fn pcc_self_parse_u8_decimal(b: &[u8]) -> Result<u8, PccSelfCicError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_parse_v3_sym_entry_core": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "0c3cc326cf31f051e2283090bf7a72054e0bab98e2c17e4c98620199aacaf6ea",
+      "signature": "pub fn pcc_self_parse_v3_sym_entry_core( e: &[u8], total_file_len: u64, exec_off: u64, exec_len: u64, is_fat: bool, ) -> Result<(usize, usize, NpkgCoreIsaProfile, u32, u32, u32), AdmitErrorKind>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_pi_out_lvl": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "d5a316c9e8e36a2835a86e8d51eb0b0737376614c66dd353a92226e89e3a5280",
+      "signature": "pub fn pcc_self_pi_out_lvl(exprs: &[CicExprNode], bi: u32) -> u32",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_remap_delta_level": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "5d7dfe2d41d147441cad0fbaf2058b0a7218b59b429caabd83b0338544633bdc",
+      "signature": "pub fn pcc_self_remap_delta_level(n: LevelNode, base_lvl_len: u32) -> LevelNode",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_subst_bvar0_core": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(decreases fuel))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "973b1f348bc9a5b858f8a9955e727c40f55d26c210382dc606ec9d1d12d88ea5",
+      "signature": "pub fn pcc_self_subst_bvar0_core<A: PccExprArena>( arena: &mut A, eid: u32, repl: u32, depth: u32, fuel: u32, ) -> u32",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_unfold_delta_defs_core": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(decreases rem))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "8e35280a2d116762fb20a630d60da54674ecb6c44dcacd9d1740741c4fe804e6",
+      "signature": "pub fn pcc_self_unfold_delta_defs_core<A: PccExprArena>( arena: &mut A, def_vals: &[(u32, u32)], eid: u32, rem: u32, ) -> u32",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_validate_axiom_base_carrier": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "ae1f499c7c9d3cc786194783a23c60b4b9d97b87377d1ae66e0ee420f452af68",
+      "signature": "pub fn pcc_self_validate_axiom_base_carrier( axiom_bit: u8, has_iff: bool, has_eq: bool, has_nonempty: bool, has_quot: bool, has_quot_mk: bool, ) -> Result<(), &'static str>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_verify_nfat_payload_core": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "71e3bfe65369c78680a1f9feb56285bb7dd5377691de7fce99445af1b0094729",
+      "signature": "pub fn pcc_self_verify_nfat_payload_core( payload: &[u8], is_exec: bool, exec_text: &[u8], sym_spans: &[NpkgV3SymExecSpan], ) -> Result<(), AdmitErrorKind>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_verify_permitted_axiom_shape": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures match res { Ok(b) => b == AXIOM_BIT_PROPEXT || b == AXIOM_BIT_CLASSICAL_CHOICE || b == AXIOM_BIT_QUOT_SOUND, Err(_) => true, } ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "e064faf32ace48b00d27a182616a9d82b1b7ee831d805f9a485d7027fb3eef0b",
+      "signature": "pub fn pcc_self_verify_permitted_axiom_shape( name_tag: u8, lps: &[u32], type_expr: u32, levels: &[LevelNode], exprs: &[PccSelfRawExpr], const_us: &[u32], name_tags: &[u8], ) -> Result<u8, PccSelfCicError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_verify_single_isa_payload_core": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "36c3f1b8d47e4db43816d17036fda22effae48ff4741a74e5fdda35b8f7365e8",
+      "signature": "pub fn pcc_self_verify_single_isa_payload_core( payload: &[u8], is_exec: bool, isa_wire_id: u32, exec_text: &[u8], ) -> Result<(), AdmitErrorKind>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_verify_v3_auth_core": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "61d323bde5779abe25decab32b779ffd58448034873c008cd418dd5b95a6142f",
+      "signature": "pub fn pcc_self_verify_v3_auth_core( inputs: &NpkgLmsSigningInputsV3, auth: &AdmitAuth<'_>, ) -> Result<MinimalAuthVerdict, AdmitErrorKind>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
+    },
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_verify_v3_proof_entry_core": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "a9638d573c51b684147e9e0ddd2480fc9dae64d79568a1f8e2b7469e0810cca1",
+      "signature": "pub fn pcc_self_verify_v3_proof_entry_core( e: &[u8], expected_spec_id: &[u8; 32], contract_id: &[u8; 32], abi_id: &[u8; 32], rx_slice: &[u8], nld1_slice: &[u8], ) -> Result<([u8; 32], [u8; 32], [u8; 32]), AdmitErrorKind>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs"
     },
     "lib::tcb_parsers::pilot_port_res_core::CoreBeBoxCornerEval::corner_ge": {
       "attributes": [

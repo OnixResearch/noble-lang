@@ -25,6 +25,7 @@ pub mod pcc_claim_spec_core;
 pub mod pcc_elf_cli_core;
 pub mod pcc_receipt_ledger_core;
 pub mod pcc_report_custody_core;
+pub mod pcc_self_cic_core;
 pub mod pilot_port_res_core;
 pub mod reflective_promotion_core;
 pub mod release_checker_core;

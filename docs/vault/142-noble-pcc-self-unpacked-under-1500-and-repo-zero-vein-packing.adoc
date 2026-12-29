@@ -1,0 +1,46 @@
+= Un-Packed `tools/noble-pcc-self` (`3,890 -> 1,493` LOC), Verus `pcc_self_cic_core` (`+51` Obligations), & Repo-Wide Zero Vein Line-Packing
+:scope: noble
+:status: verified
+:date: 2026-12-28
+:milestone: noble-pcc-self-unpacked-under-1500-and-repo-zero-vein-packing
+
+== 1. Summary & Architectural Outcome
+
+Closed the final Vein line-integrity pocket in the entire Noble repository (`tools/noble-pcc-self/src/`, which previously packed `3,890` `rustfmt` prod LOC onto `< 1,500` lines via `91` `E_VEIN_LINE_PACKING` + `2` `E_VEIN_MULTI_ITEM_LINE` violations) by lifting its duplicated unverified `.npkg` v3, `NFAT`, SP 800-208 auth, `NLD1` CIC axiom-shape, `List UInt8` code-def decoder, iterative CIC lowering, CSR acyclicity, and dependent-app theorem engines into **Verus-verified `crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs`** and re-using existing Verus-verified `Nld1StreamDecoder`, `npkg_v3_parse_core`, `npkg_res_cli_core`, and `store_lms_delta_core`.
+
+* **Genuine Un-Packed `rustfmt --edition 2021` Reduction (`3,890 -> 1,493` prod LOC, `-61.6%`):**
+  * `tools/noble-pcc-self/src/auth.rs`: `170 -> 22` prod LOC (`NpkgLmsSigningInputsV3`, `encode_npkg_lms_signing_message_v3_core`, `pcc_self_verify_v3_auth_core`).
+  * `tools/noble-pcc-self/src/npkg_v3.rs`: `873 -> 175` prod LOC (`npkg_v3_parse_core`, `pcc_self_extract_v3_signing_inputs`, `pcc_self_parse_v3_sym_entry_core`, `pcc_self_verify_nfat_payload_core`, `pcc_self_verify_single_isa_payload_core`, `pcc_self_verify_v3_proof_entry_core`).
+  * `tools/noble-pcc-self/src/nld1_cic.rs`: `2,068 -> 764` prod LOC (`Nld1StreamDecoder`, zero-`Rc` flat `PccLetFrame` arena, `pcc_self_cic_core` Verus engines).
+  * `tools/noble-pcc-self/src/types.rs`: `477 -> 290` prod LOC (re-exporting Verus-verified `AdmitErrorKind`, `AdmitAuth`, `MinimalAuthVerdict`, `ExpectedStatement`, `NpkgCoreIsaProfile`, `NpkgElfKind`, `NpkgFatLayoutMode`, preserving all 5 `compile_fail` `GenesisAdmitted` forgery proofs).
+  * `tools/noble-pcc-self/src/lib.rs`: `298 -> 211` prod LOC (shared `replay_all_symbols` helper + `pcc_self_check_v3_container_magic`).
+  * `tools/noble-pcc-self/src/self_fixedpoint.rs`: `31` prod LOC.
+  * `tools/noble-pcc-self/Cargo.toml` `[dependencies]` remains **strictly `noble-pcc-elf-core` only** (`#![no_std]`, `#![forbid(unsafe_code)]`, `0 #[allow(...)]`).
+* **Real Wire-Format Drift Caught & Eliminated by Deduplication:**
+  * Deduplicating `decode_nld1_wire` onto Verus-verified `Nld1StreamDecoder` caught a latent wire-format mismatch in the old hand-rolled decoder and two `Ind` test fixtures in `tools/noble-pcc-self/tests/minimal_admitter_parity.rs` (2 separate bool bytes instead of the canonical 1-byte `flags` bitmask used by both `binary_delta_table_core` and Stage0 C89 `stage0_cic.c`).
+* **Gate 10 & Repo-Wide Vein Line-Integrity Lock (`0` Violations Across 19+ MB):**
+  * Added `"tools/noble-pcc-self/src"` to `VERUS_VERIFIED_TCB_CRATE_SRC_DIRS` in `xtask/src/hygiene.rs` (Gate 10 now audits all 7 Verus TCB crates plus `tools/noble-pcc-self/src`).
+  * `vein --scorecard --config .vein.toml .` across all `19,076,932` non-whitespace bytes reports **`line_packing_violations = 0`**, **`max_code_line_length_observed = 160`**, **`ratchet = PASS`**.
+
+== 2. Verification Receipts
+
+* **Full 7-Crate Verus Proof Closure (`cargo --offline run -p xtask -- verify-verus`, `--no-cheating`, `entire_crate=true`):**
+  * `PASS [PINNED-CLOSURE]`: `noble-pcc-core` `13,229` verified (`0` errors, `+156` items from `pcc_self_cic_core`), `noble-verified-cores` `118` verified, `noble-ssa-ast` `153` verified, `noble-verify-core` `1,622/1,624` verified, `noble-pcc` `869` verified, `noble-witness-check` `222` verified; **`7,377/7,377`** named production obligations (`+51`), **`1,940`** `spec_fns`, **`2,055`** `pub const`s (`+23`), strict `verus-ast-audit` (`0` truncated pins).
+* **TCB Hygiene & Monotonic Ratchets:**
+  * `cargo --offline run -p xtask -- check-tcb-hygiene`: **`23/23` PASS** (`ALL_TCB_HYGIENE_GATES_PASSED`, including Gate 10 with `tools/noble-pcc-self/src`, Gate 16 synced `README.md` & `docs/SCOPE_CARD.md`, Gate 22 `25/25` ledger, Gate 23 Ouroboros `< 1,500` un-packed LOC).
+  * `cargo --offline run -p xtask -- ratchet-scorecard --check-monotonic-against origin/main`: **`25/25` PASS**.
+* **Test & Build Suites (`0` warnings, `0` errors):**
+  * `tools/noble-pcc-self`: `genesis_code_bound_e2e` (`3/3` PASS), `minimal_admitter_parity` (`7/7` PASS including `minimal_tcb_loc_and_zero_dep_gate`), `--doc` (`5/5` `compile_fail` forgery proofs PASS).
+  * `tools/noble-verify-abi`: full suite PASS (`abi_conformance` `7/7`, `stdlib_cabi_refusal_e2e`, `d8_compose_all_53_dogfood_kernels_in_live_store_dag_and_hotswap_on_zen5`, `live_zen5_wx_parent_trampoline_blake3_avx2_to_avx512_evex_zero_reproof_hotswap`).
+  * `cargo --offline test -p xtask`: PASS.
+  * `cargo --offline check --workspace --tests` + `tools/{noble-execd,noble-iroh-store}`: PASS (`0` warnings).
+
+== 3. Subtractive Hardening Scorecard
+
+* **Choke point collapsed:** Eliminated duplicated unverified `NLD1`/`.npkg` v3/auth/NFAT/CIC parsers and all `93` Vein line-packing/multi-item violations in `tools/noble-pcc-self/src/` (`3,890 -> 1,493` genuine un-packed `rustfmt` prod LOC, `0` Vein line-packing violations across `19,076,932` repo non-ws bytes).
+* **Invariant shifted left:** Lifted `AdmitErrorKind`, `AdmitAuth`, `MinimalAuthVerdict`, `ExpectedStatement`, `NLD1` axiom-shape/code-def/lowering/CSR-acyclicity/dep-app engines, and `.npkg` v3 symtab/NFAT/auth/proof-entry verification into Verus-verified `crates/noble-pcc-elf-core/src/tcb_parsers/pcc_self_cic_core.rs` (`+51` pinned obligations, `+156` Verus-verified items, `0` errors).
+* **Ratchet locked:** Expanded Gate 10 (`VERUS_VERIFIED_TCB_CRATE_SRC_DIRS`) to include `tools/noble-pcc-self/src`; locked `7,377/7,377` Verus obligations & `2,055` consts in `scripts/verus-reviewed-properties.json`, `README.md`, and `docs/SCOPE_CARD.md`; `check-tcb-hygiene` `23/23` PASS; `ratchet-scorecard` `25/25` PASS.
+* **Net TCB diff:** `-2,397` un-packed prod LOC in `tools/noble-pcc-self/src/` (`3,890 -> 1,493`), `0` unverified Rust TCB LOC (`0 <= 0`), `533 <= 533` irreducible OS syscall shell LOC, `0` repo-wide Vein line-packing violations (`max_code_line <= 160`).
+* **Next highest-leverage target:** Tighten `tools/noble-pcc-self` Gate 23 ceiling or burn down Vein's top structural duplication cluster in `crates/noble-isa-lap/src/aarch64_typed.rs` (`202` members, `~804` removable LOC) / `tools/noble-verify-abi` C99/Rust boundary.
+
+Upstream Friction: OnixResearch/kiln: local fleet cluster quorum=false (503 fleet_cluster_not_leader)

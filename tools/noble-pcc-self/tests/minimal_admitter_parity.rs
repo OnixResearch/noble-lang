@@ -890,11 +890,11 @@ fn exploit_regression_cic_forgery_and_delta_order() {
         match kind {
             4 => p.push(0), // Quot(QuotKind::Type)
             5 => {
-                // Ind: np=0, ni=0, all=[fake_name], ctors=[], is_rec=false, is_refl=false, num_nested=0
+                // Ind: np=0, ni=0, all=[fake_name], ctors=[], flags=0 (is_rec=0, is_refl=0), num_nested=0
                 push_var_u32(&mut p, 0); push_var_u32(&mut p, 0);
                 push_var_u32(&mut p, 1); push_var_u32(&mut p, 2);
                 push_var_u32(&mut p, 0);
-                p.push(0); p.push(0); push_var_u32(&mut p, 0);
+                p.push(0); push_var_u32(&mut p, 0);
             }
             6 => {
                 // Ctor: parent=4 ("P"), cidx=0, np=0, nf=0
@@ -2091,7 +2091,7 @@ fn three_way_differential_parity_zen5_prot_none() {
                 5 => {
                     push_var_u32(&mut pf, 0); push_var_u32(&mut pf, 0);
                     push_var_u32(&mut pf, 1); push_var_u32(&mut pf, 2);
-                    push_var_u32(&mut pf, 0); pf.push(0); pf.push(0); push_var_u32(&mut pf, 0);
+                    push_var_u32(&mut pf, 0); pf.push(0); push_var_u32(&mut pf, 0);
                 }
                 6 => { push_var_u32(&mut pf, 4); push_var_u32(&mut pf, 0); push_var_u32(&mut pf, 0); push_var_u32(&mut pf, 0); }
                 7 => {
