@@ -29,9 +29,11 @@ use alloc::{format, vec::Vec};
 
 use noble_pcc_elf_core::ouroboros_binding_core::verify_genesis_delta_code_binding;
 use noble_pcc_elf_core::pqc_lms_core::ct_root_eq;
-use noble_pcc_elf_core::tcb_parsers::pcc_self_cic_core::pcc_self_check_v3_container_magic;
+use noble_pcc_elf_core::tcb_parsers::pcc_self_cic_core::{
+    pcc_self_auth_dev_key_rejected, pcc_self_check_v3_container_magic,
+};
 
-use crate::auth::{is_dev_ci_pubkey_wire, verify_v3_auth};
+use crate::auth::verify_v3_auth;
 use crate::nld1_cic::{extract_genesis_code_binding, replay_nld1_with_driver_decoded, DecodedNld1};
 use crate::npkg_v3::{verify_npkg_v3_structure, ParsedProofEntry, VerifiedV3Structure};
 use crate::types::{
@@ -184,21 +186,7 @@ pub fn canonical_admit_code_bound_genesis(
     pcc_self_check_v3_container_magic(npkg_bytes)
         .map_err(|k| AdmitError::new(k, format!("container magic: {}", k.code())))?;
     let (structure, auth_verdict) = canonical_verify_v3_envelope(npkg_bytes, auth)?;
-    let dev_key_rejected = match *auth {
-        AdmitAuth::KeylessPinnedSpec {
-            expected_spec_id: _,
-            expected_exec_text_blake3: _,
-            expected_artifact_blake3: _,
-        } => true,
-        AdmitAuth::LmsV3 {
-            pubkey_bytes,
-            sig_bytes: _,
-        }
-        | AdmitAuth::HssL2V3 {
-            pubkey_bytes,
-            sig_bytes: _,
-        } => !is_dev_ci_pubkey_wire(pubkey_bytes),
-    };
+    let dev_key_rejected = pcc_self_auth_dev_key_rejected(auth);
     let replayed_all = replay_all_symbols(&structure.proof_entries, policy)?;
     if replayed_all.len() != code_bindings.len() {
         return deny(

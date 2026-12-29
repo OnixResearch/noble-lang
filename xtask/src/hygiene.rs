@@ -1386,12 +1386,40 @@ fn count_top_level_items_on_code_line(code_line: &str) -> usize {
     count
 }
 
+fn strip_leading_outer_attrs(mut s: &str) -> Option<&str> {
+    loop {
+        s = s.trim_start();
+        if !s.starts_with("#[") {
+            return Some(s);
+        }
+        let bytes = s.as_bytes();
+        let mut depth = 0usize;
+        let mut idx = 1usize;
+        while idx < bytes.len() {
+            match bytes[idx] {
+                b'[' => depth = depth.saturating_add(1),
+                b']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        s = &s[idx + 1..];
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            idx = idx.saturating_add(1);
+        }
+        if depth != 0 {
+            return None;
+        }
+    }
+}
+
 fn is_single_line_mod_reexport(code_line: &str) -> bool {
-    let trimmed = code_line.trim();
-    let Some(after_mod) = trimmed
-        .strip_prefix("pub mod ")
-        .or_else(|| trimmed.split("pub mod ").nth(1))
-    else {
+    let Some(rest_after_attrs) = strip_leading_outer_attrs(code_line) else {
+        return false;
+    };
+    let Some(after_mod) = rest_after_attrs.strip_prefix("pub mod ") else {
         return false;
     };
     let Some((mod_name, rest)) = after_mod.split_once(';') else {
@@ -1405,6 +1433,162 @@ fn is_single_line_mod_reexport(code_line: &str) -> bool {
     rest.trim() == expected_reexport
 }
 
+fn doc_attr_starts_at(bytes: &[u8], classes: &[ByteClass], idx: usize) -> bool {
+    if idx >= bytes.len() || classes[idx] != ByteClass::Code || bytes[idx] != b'#' {
+        return false;
+    }
+    let mut p = idx.saturating_add(1);
+    if p < bytes.len() && classes[p] == ByteClass::Code && bytes[p] == b'!' {
+        p = p.saturating_add(1);
+    }
+    while p < bytes.len() && classes[p] == ByteClass::Code && bytes[p].is_ascii_whitespace() {
+        p = p.saturating_add(1);
+    }
+    if p >= bytes.len() || classes[p] != ByteClass::Code || bytes[p] != b'[' {
+        return false;
+    }
+    p = p.saturating_add(1);
+    while p < bytes.len() && classes[p] == ByteClass::Code && bytes[p].is_ascii_whitespace() {
+        p = p.saturating_add(1);
+    }
+    if p.saturating_add(3) > bytes.len() {
+        return false;
+    }
+    if &bytes[p..p + 3] != b"doc"
+        || classes[p] != ByteClass::Code
+        || classes[p + 1] != ByteClass::Code
+        || classes[p + 2] != ByteClass::Code
+    {
+        return false;
+    }
+    let after = p + 3;
+    after == bytes.len() || !is_ascii_ident_byte(bytes[after])
+}
+
+struct DocAttrMaskState {
+    in_doc_attr: bool,
+    bracket_depth: usize,
+    saw_open: bool,
+}
+
+impl DocAttrMaskState {
+    fn step(&mut self, class: ByteClass, b: u8) {
+        if class != ByteClass::Code {
+            return;
+        }
+        match b {
+            b'[' => {
+                self.bracket_depth = self.bracket_depth.saturating_add(1);
+                self.saw_open = true;
+            }
+            b']' => {
+                self.bracket_depth = self.bracket_depth.saturating_sub(1);
+                if self.saw_open && self.bracket_depth == 0 {
+                    self.in_doc_attr = false;
+                    self.saw_open = false;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn step_delim_stack(delim_stack: &mut Vec<u8>, b: u8, stmt_semicolons: &mut usize) {
+    const MAX_DELIM_DEPTH: usize = 256;
+    match b {
+        b'[' | b'{' if delim_stack.len() < MAX_DELIM_DEPTH => delim_stack.push(b),
+        b']' if delim_stack.last() == Some(&b'[') => {
+            delim_stack.pop();
+        }
+        b'}' if delim_stack.last() == Some(&b'{') => {
+            delim_stack.pop();
+        }
+        b';' if delim_stack.last() != Some(&b'[') => {
+            *stmt_semicolons = stmt_semicolons.saturating_add(1);
+        }
+        _ => {}
+    }
+}
+
+fn scan_integrity_line(
+    src: &str,
+    classes: &[ByteClass],
+    line_start: usize,
+    line_end: usize,
+    max_stmt_semicolons: usize,
+    doc_state: &mut DocAttrMaskState,
+    delim_stack: &mut Vec<u8>,
+) -> (usize, usize, usize) {
+    let bytes = src.as_bytes();
+    let mut non_ws_bytes = 0usize;
+    let mut has_code = false;
+    let mut has_literal = false;
+    let mut has_doc_attr_on_line = doc_state.in_doc_attr;
+    let mut in_lit_span = false;
+    let mut stmt_semicolons = 0usize;
+    let mut code_only = String::new();
+    let mut collapsed_code = String::new();
+
+    for idx in line_start..line_end {
+        if !doc_state.in_doc_attr && doc_attr_starts_at(bytes, classes, idx) {
+            doc_state.in_doc_attr = true;
+            doc_state.bracket_depth = 0;
+            doc_state.saw_open = false;
+            has_doc_attr_on_line = true;
+            in_lit_span = false;
+            code_only.push(' ');
+        }
+        if doc_state.in_doc_attr {
+            doc_state.step(classes[idx], bytes[idx]);
+            continue;
+        }
+        let b = bytes[idx];
+        match classes[idx] {
+            ByteClass::Code => {
+                in_lit_span = false;
+                if !b.is_ascii_whitespace() {
+                    non_ws_bytes = non_ws_bytes.saturating_add(1);
+                    has_code = true;
+                }
+                step_delim_stack(delim_stack, b, &mut stmt_semicolons);
+                code_only.push(b as char);
+                collapsed_code.push(b as char);
+            }
+            ByteClass::Literal => {
+                if !b.is_ascii_whitespace() {
+                    non_ws_bytes = non_ws_bytes.saturating_add(1);
+                }
+                has_literal = true;
+                code_only.push(' ');
+                if !in_lit_span {
+                    collapsed_code.push_str("\"\"");
+                    in_lit_span = true;
+                }
+            }
+            ByteClass::Comment => {
+                in_lit_span = false;
+                code_only.push(' ');
+            }
+        }
+    }
+
+    if !has_code {
+        return (non_ws_bytes, 0, 0);
+    }
+    let eff_len = if !has_literal && !has_doc_attr_on_line {
+        src[line_start..line_end].trim_end().chars().count()
+    } else {
+        collapsed_code.trim_end().chars().count()
+    };
+    let mut violations = usize::from(eff_len > TCB_MAX_CODE_LINE_LEN);
+    let packed_stmts =
+        stmt_semicolons > max_stmt_semicolons && !is_single_line_mod_reexport(&code_only);
+    if count_top_level_items_on_code_line(&code_only) >= 2 || packed_stmts {
+        violations = violations.saturating_add(1);
+    }
+    (non_ws_bytes, violations, eff_len)
+}
+
 fn measure_file_tcb_integrity_with_limit(
     src: &str,
     max_stmt_semicolons: usize,
@@ -1414,111 +1598,28 @@ fn measure_file_tcb_integrity_with_limit(
     let mut non_ws_bytes = 0usize;
     let mut violations = 0usize;
     let mut max_code_len = 0usize;
-    let mut bracket_depth = 0usize;
+    let mut delim_stack: Vec<u8> = Vec::with_capacity(16);
+    let mut doc_state = DocAttrMaskState {
+        in_doc_attr: false,
+        bracket_depth: 0,
+        saw_open: false,
+    };
 
     let mut line_start = 0usize;
-    let mut in_doc_attr = false;
-    let mut doc_bracket_depth = 0usize;
     while line_start <= bytes.len() {
         let line_end = advance_while(bytes, line_start, |b| b != b'\n');
-        let line_str = &src[line_start..line_end];
-        let trimmed = line_str.trim();
-
-        let starts_doc =
-            !in_doc_attr && (trimmed.starts_with("#[doc") || trimmed.starts_with("#![doc"));
-        let is_doc_line = in_doc_attr || starts_doc;
-        if is_doc_line {
-            let mut saw_open = in_doc_attr;
-            if starts_doc {
-                doc_bracket_depth = 0;
-            }
-            for idx in line_start..line_end {
-                if classes[idx] == ByteClass::Code {
-                    match bytes[idx] {
-                        b'[' => {
-                            doc_bracket_depth += 1;
-                            saw_open = true;
-                        }
-                        b']' => {
-                            doc_bracket_depth = doc_bracket_depth.saturating_sub(1);
-                            if saw_open && doc_bracket_depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            in_doc_attr = doc_bracket_depth > 0;
-        }
-
-        if !is_doc_line {
-            let mut has_code = false;
-            let mut has_literal = false;
-            let mut in_lit_span = false;
-            let mut stmt_semicolons = 0usize;
-            let mut code_only = String::new();
-            let mut collapsed_code = String::new();
-            for idx in line_start..line_end {
-                match classes[idx] {
-                    ByteClass::Code => {
-                        in_lit_span = false;
-                        let b = bytes[idx];
-                        if !b.is_ascii_whitespace() {
-                            non_ws_bytes += 1;
-                            has_code = true;
-                        }
-                        match b {
-                            b'[' => bracket_depth = bracket_depth.saturating_add(1),
-                            b']' => bracket_depth = bracket_depth.saturating_sub(1),
-                            b';' if bracket_depth == 0 => {
-                                stmt_semicolons = stmt_semicolons.saturating_add(1);
-                            }
-                            _ => {}
-                        }
-                        code_only.push(b as char);
-                        collapsed_code.push(b as char);
-                    }
-                    ByteClass::Literal => {
-                        let b = bytes[idx];
-                        if !b.is_ascii_whitespace() {
-                            non_ws_bytes += 1;
-                        }
-                        has_literal = true;
-                        code_only.push(' ');
-                        if !in_lit_span {
-                            collapsed_code.push_str("\"\"");
-                            in_lit_span = true;
-                        }
-                    }
-                    ByteClass::Comment => {
-                        in_lit_span = false;
-                        code_only.push(' ');
-                    }
-                }
-            }
-            if has_code {
-                // On literal-free lines, measure the full trimmed line; on lines containing a
-                // string/char literal, measure with each literal span collapsed to `""` so long
-                // diagnostic strings stay allowed while code packing alongside a literal is caught.
-                let eff_len = if !has_literal {
-                    line_str.trim_end().chars().count()
-                } else {
-                    collapsed_code.trim_end().chars().count()
-                };
-                if eff_len > max_code_len {
-                    max_code_len = eff_len;
-                }
-                if eff_len > TCB_MAX_CODE_LINE_LEN {
-                    violations += 1;
-                }
-                let packed_stmts = stmt_semicolons > max_stmt_semicolons
-                    && !is_single_line_mod_reexport(&code_only);
-                if count_top_level_items_on_code_line(&code_only) >= 2 || packed_stmts {
-                    violations += 1;
-                }
-            }
-        }
+        let (nw, v, eff_len) = scan_integrity_line(
+            src,
+            &classes,
+            line_start,
+            line_end,
+            max_stmt_semicolons,
+            &mut doc_state,
+            &mut delim_stack,
+        );
+        non_ws_bytes = non_ws_bytes.saturating_add(nw);
+        violations = violations.saturating_add(v);
+        max_code_len = max_code_len.max(eff_len);
 
         if line_end == bytes.len() {
             break;
@@ -1533,10 +1634,192 @@ pub fn measure_file_tcb_integrity(src: &str) -> (usize, usize, usize) {
     measure_file_tcb_integrity_with_limit(src, 1)
 }
 
-fn is_verus_ghost_unit_proof_file(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|name| name.starts_with("unit_proofs_") && name.ends_with(".rs"))
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CodeTok<'a> {
+    Ident(&'a str),
+    Punct(u8),
+}
+
+fn tokenize_rust_code(src: &str) -> Vec<CodeTok<'_>> {
+    let classes = rust_byte_classes(src);
+    let bytes = src.as_bytes();
+    let mut toks = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if classes[i] != ByteClass::Code {
+            i = i.saturating_add(1);
+            continue;
+        }
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i = i.saturating_add(1);
+        } else if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && classes[i] == ByteClass::Code && is_ascii_ident_byte(bytes[i])
+            {
+                i = i.saturating_add(1);
+            }
+            toks.push(CodeTok::Ident(&src[start..i]));
+        } else {
+            toks.push(CodeTok::Punct(b));
+            i = i.saturating_add(1);
+        }
+    }
+    toks
+}
+
+fn scan_outer_attr_tokens(toks: &[CodeTok<'_>], start: usize) -> (usize, bool) {
+    let attr_start = start.saturating_add(2);
+    let mut j = attr_start;
+    let mut depth = 1usize;
+    while j < toks.len() && depth > 0 {
+        match toks[j] {
+            CodeTok::Punct(b'[') => depth = depth.saturating_add(1),
+            CodeTok::Punct(b']') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        j = j.saturating_add(1);
+    }
+    let inner = &toks[attr_start..j.saturating_sub(1)];
+    let is_ghost = inner
+        == [
+            CodeTok::Ident("cfg"),
+            CodeTok::Punct(b'('),
+            CodeTok::Ident("verus_keep_ghost"),
+            CodeTok::Punct(b')'),
+        ];
+    (j, is_ghost)
+}
+
+/// Returns `true` iff `lib_src` declares `mod <mod_stem>;` (or `pub mod <mod_stem>;`)
+/// strictly under `#[cfg(verus_keep_ghost)]` at top level and contains no non-ghost-gated
+/// module declaration for `<mod_stem>`.
+fn lib_rs_declares_verus_keep_ghost_mod(lib_src: &str, mod_stem: &str) -> bool {
+    let toks = tokenize_rust_code(lib_src);
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut saw_ghost_cfg = false;
+    let mut found_ghost_mod = false;
+
+    while i < toks.len() {
+        if brace_depth == 0
+            && toks.get(i) == Some(&CodeTok::Punct(b'#'))
+            && toks.get(i + 1) == Some(&CodeTok::Punct(b'['))
+        {
+            let (next_i, is_ghost) = scan_outer_attr_tokens(&toks, i);
+            saw_ghost_cfg |= is_ghost;
+            i = next_i;
+            continue;
+        }
+
+        if brace_depth == 0
+            && toks[i] == CodeTok::Ident("mod")
+            && toks.get(i + 1) == Some(&CodeTok::Ident(mod_stem))
+            && toks.get(i + 2) == Some(&CodeTok::Punct(b';'))
+        {
+            if !saw_ghost_cfg {
+                return false;
+            }
+            found_ghost_mod = true;
+            saw_ghost_cfg = false;
+            i = i.saturating_add(3);
+            continue;
+        }
+
+        match toks[i] {
+            CodeTok::Punct(b'{') => brace_depth = brace_depth.saturating_add(1),
+            CodeTok::Punct(b'}') => {
+                brace_depth = brace_depth.saturating_sub(1);
+                if brace_depth == 0 {
+                    saw_ghost_cfg = false;
+                }
+            }
+            CodeTok::Punct(b';') if brace_depth == 0 => saw_ghost_cfg = false,
+            _ => {}
+        }
+        i = i.saturating_add(1);
+    }
+
+    found_ghost_mod
+}
+
+/// Returns `true` iff `src` contains at least one `verus! { ... }` block and zero `fn <ident>`
+/// declarations outside `verus! { ... }` blocks.
+fn all_fns_inside_verus_macro(src: &str) -> bool {
+    let toks = tokenize_rust_code(src);
+    let mut brace_depth = 0usize;
+    let mut verus_entry_depth: Option<usize> = None;
+    let mut saw_verus_block = false;
+    let mut i = 0usize;
+
+    while i < toks.len() {
+        if toks[i] == CodeTok::Ident("verus")
+            && toks.get(i + 1) == Some(&CodeTok::Punct(b'!'))
+            && toks.get(i + 2) == Some(&CodeTok::Punct(b'{'))
+        {
+            brace_depth = brace_depth.saturating_add(1);
+            if verus_entry_depth.is_none() {
+                verus_entry_depth = Some(brace_depth);
+            }
+            saw_verus_block = true;
+            i = i.saturating_add(3);
+            continue;
+        }
+
+        match toks[i] {
+            CodeTok::Punct(b'{') => {
+                brace_depth = brace_depth.saturating_add(1);
+            }
+            CodeTok::Punct(b'}') => {
+                if verus_entry_depth == Some(brace_depth) {
+                    verus_entry_depth = None;
+                }
+                brace_depth = brace_depth.saturating_sub(1);
+            }
+            CodeTok::Ident("fn") => {
+                if let Some(CodeTok::Ident(_)) = toks.get(i + 1) {
+                    if verus_entry_depth.is_none() {
+                        return false;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i = i.saturating_add(1);
+    }
+
+    saw_verus_block
+}
+
+/// Returns `true` iff `file` is a verified Verus ghost unit-proof module eligible for the
+/// multi-byte setup-statement allowance (`max_stmt_semicolons = 5`):
+/// 1. Enclosing directory `rel_dir` is strictly in `VERUS_VERIFIED_TCB_CRATE_SRC_DIRS`
+///    (never `UNVERIFIED_TCB_CRATE_SRC_DIRS` or `LINE_PACKING_AUDITED_NON_VERUS_DIRS`).
+/// 2. Direct child named `unit_proofs_*.rs`.
+/// 3. Strictly `#[cfg(verus_keep_ghost)]`-gated in `<rel_dir>/lib.rs` (zero release `rustc`
+///    compilation).
+/// 4. Contains `verus! { ... }` and zero `fn` declarations outside `verus! { ... }`.
+pub fn is_verus_ghost_unit_proof_file(root: &Path, rel_dir: &str, file: &Path, src: &str) -> bool {
+    if !VERUS_VERIFIED_TCB_CRATE_SRC_DIRS.contains(&rel_dir) {
+        return false;
+    }
+    let dir_path = root.join(rel_dir);
+    if file.parent() != Some(dir_path.as_path()) {
+        return false;
+    }
+    let Some(name) = file.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if !(name.starts_with("unit_proofs_") && name.ends_with(".rs")) {
+        return false;
+    }
+    let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Ok(lib_src) = fs::read_to_string(dir_path.join("lib.rs")) else {
+        return false;
+    };
+    lib_rs_declares_verus_keep_ghost_mod(&lib_src, stem) && all_fns_inside_verus_macro(src)
 }
 
 pub(crate) fn measure_tcb_integrity_metrics(
@@ -1547,16 +1830,18 @@ pub(crate) fn measure_tcb_integrity_metrics(
     let mut total_violations = 0usize;
     let mut max_code_line = 0usize;
 
-    for (count_non_ws, dirs) in [
-        (true, UNVERIFIED_TCB_CRATE_SRC_DIRS),
-        (false, VERUS_VERIFIED_TCB_CRATE_SRC_DIRS),
-        (false, LINE_PACKING_AUDITED_NON_VERUS_DIRS),
+    for (count_non_ws, allow_verus_ghost_unit_proofs, dirs) in [
+        (true, false, UNVERIFIED_TCB_CRATE_SRC_DIRS),
+        (false, true, VERUS_VERIFIED_TCB_CRATE_SRC_DIRS),
+        (false, false, LINE_PACKING_AUDITED_NON_VERUS_DIRS),
     ] {
         for &rel_dir in dirs {
             for file in collect_rs_under(&root.join(rel_dir))? {
                 let src = fs::read_to_string(&file)
                     .map_err(|e| format!("failed reading {}: {e}", file.display()))?;
-                let max_semis = if is_verus_ghost_unit_proof_file(&file) {
+                let max_semis = if allow_verus_ghost_unit_proofs
+                    && is_verus_ghost_unit_proof_file(root, rel_dir, &file, &src)
+                {
                     5
                 } else {
                     1

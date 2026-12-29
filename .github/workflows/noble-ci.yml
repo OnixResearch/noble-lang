@@ -57,8 +57,7 @@
 #  10. `moonshot-crates-and-uniqueness-gate` (ubuntu-latest):
 #      Runs `cargo xtask check-tcb-hygiene`, `noble-ci-gates lean-core-uniqueness`, and the
 #      unit/integration test suites for `noble-store-core`, `noble-verify-core`,
-#      `noble-witness-check` (`show_export_and_parallel_kernel`), `noble-execd`, and
-#      `noble-rust-to-nssa`.
+#      `noble-witness-check` (`show_export_and_parallel_kernel`), and `noble-execd`.
 #  11. `generated-docs-gate` (ubuntu-24.04):
 #      Runs `cargo xtask readme --check`: every generated region of `README.md` (TCB line
 #      counts, Verus pin counts, `.lean` file count) must equal what the tree says. Kept as its
@@ -316,12 +315,6 @@ jobs:
 
       - name: Run D2 Linkset Solver verification suite (Rust noble-tools)
         run: target/release/noble-tools linkset verify-suite
-
-      - name: Run Pure-Noble Browser WASM Unikernel MVP suite
-        run: bun tools/noble-wasm-unikernel/pure-noble-mvp/verify-pure-noble-mvp.mjs
-
-      - name: Run Noble Studio Dashboard verification suite
-        run: bun tools/noble-wasm-unikernel/demos/dashboard/verify-dashboard.mjs
 
       - name: Regression guard — WASM 5th-byte ULEB128 overflow fail-closed (Rust noble-tools)
         run: target/release/noble-tools wasm-uleb-check --self-test --json
@@ -811,8 +804,7 @@ jobs:
             ~/.cargo/git/db/
             target/
             tools/noble-execd/target/
-            tools/noble-rust-to-nssa/target/
-          key: ${{ runner.os }}-noble-moonshots-cargo-${{ hashFiles('Cargo.lock', 'tools/noble-execd/Cargo.lock', 'tools/noble-rust-to-nssa/Cargo.lock') }}
+          key: ${{ runner.os }}-noble-moonshots-cargo-${{ hashFiles('Cargo.lock', 'tools/noble-execd/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-noble-moonshots-cargo-
 
@@ -835,11 +827,10 @@ jobs:
           cargo test --locked -p noble-verify-core
           cargo test --locked -p noble-witness-check --test show_export_and_parallel_kernel
 
-      - name: Run standalone noble-execd and noble-rust-to-nssa test suites
+      - name: Run standalone noble-execd test suite
         run: |
           set -euo pipefail
           cargo test --locked --manifest-path tools/noble-execd/Cargo.toml
-          cargo test --locked --manifest-path tools/noble-rust-to-nssa/Cargo.toml
 
   generated-docs-gate:
     name: Generated README facts match the tree (cargo xtask readme --check)

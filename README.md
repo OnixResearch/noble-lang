@@ -141,7 +141,7 @@ Limits to keep in mind:
 - **The Fleet theorems are about models.** The Fleet proof modules prove properties of Lean `eval…` functions written to mirror the `kernels/fleet/` sources. Nothing in Lean connects those functions to the `.nssa` programs or their bytes; the correspondence rests on differential tests. Their security laws check fields the caller supplies (signature flags, nonces, digests, provenance masks), so quorum, attestation and anti-lockout claims still need a proof about whatever produces those fields.
 - **The parser theorems fix the harness registers.** `dns_universal` and `http_universal` quantify over the input bytes and stack memory, but the entry harness fixes every other register and flag. They do not rule out reads of an uninitialized register, and ABI restoration is shown for those constants only.
 - **The SQLite refinement proofs use their own x86 model.** `NobleSqliteBehavioralRefineProof.lean` defines a 30-opcode decoder in which shifts clear CF and `ret` halts. Every carry-flag reader in the three proved images follows a `cmp`, so the results stand, but the model is extra trusted semantics.
-- **Some kernels are unproved.** [`kernels/crypto/adler32_swar.nssa`](kernels/crypto/adler32_swar.nssa) has known-answer tests and no Lean proof, and the [Levenshtein kernels](#byte-levenshtein-benchmark) are not release-certified.
+- **Some lowering paths remain unproved.** [`kernels/crypto/adler32_swar.nssa`](kernels/crypto/adler32_swar.nssa) is triple-kernel proved at the algorithmic/RFC 1950 level (`NobleAdler32SwarProof.lean`) and on AVX-512 VNNI bytes (`NobleAdler32Avx512ByteProof.lean`), while its 1,288 B scalar SWAR x86-64 lowering remains unproved in Lean; the [Levenshtein kernels](#byte-levenshtein-benchmark) are also not release-certified.
 
 Every result also assumes things outside the Lean and Verus proofs:
 
@@ -168,18 +168,18 @@ Full proof replay on a hosted system trusts five Rust crates. The workspace forb
 
 | Crate | Role | Production LOC |
 |---|---|---:|
-| [`noble-pcc-elf-core`](crates/noble-pcc-elf-core/) | `#![no_std]`, no external dependencies, verified with Verus. ELF64 loader view, `.npkg` parsing, the embedded Lean kernel, BLAKE3 and LMS/HSS. | <!-- gen:loc.noble-pcc-elf-core -->234,168<!-- /gen --> |
+| [`noble-pcc-elf-core`](crates/noble-pcc-elf-core/) | `#![no_std]`, no external dependencies, verified with Verus. ELF64 loader view, `.npkg` parsing, the embedded Lean kernel, BLAKE3 and LMS/HSS. | <!-- gen:loc.noble-pcc-elf-core -->235,004<!-- /gen --> |
 | [`noble-ssa-ast`](crates/noble-ssa-ast/) | `#![no_std]` `.nssa` parser, AST and Merkle hashing. Depends only on `blake3`. | <!-- gen:loc.noble-ssa-ast -->2,366<!-- /gen --> |
 | [`noble-verify-core`](crates/noble-verify-core/) | `#![no_std]` `.npkg` verifier, LMS/HSS, the Lean kernel driver and the frozen schemas. | <!-- gen:loc.noble-verify-core -->14,122<!-- /gen --> |
 | [`noble-witness-check`](crates/noble-witness-check/) | Standalone verifier CLI. Does not depend on the compiler. | <!-- gen:loc.noble-witness-check -->4,276<!-- /gen --> |
-| [`noble-pcc`](crates/noble-pcc/) | Consumer-side certification, the sandbox and the three-kernel runner. CI holds it under a ceiling of <!-- gen:loc.noble-pcc-ceiling -->0<!-- /gen --> lines. | <!-- gen:loc.noble-pcc -->11,858<!-- /gen --> |
-| **Total** | | **<!-- gen:loc.tcb-total -->266,790<!-- /gen -->** |
+| [`noble-pcc`](crates/noble-pcc/) | Consumer-side certification, the sandbox and the three-kernel runner. CI holds it under a ceiling of <!-- gen:loc.noble-pcc-ceiling -->0<!-- /gen --> unverified lines. | <!-- gen:loc.noble-pcc -->11,858<!-- /gen --> |
+| **Total** | | **<!-- gen:loc.tcb-total -->267,626<!-- /gen -->** |
 
-The first three crates (<!-- gen:loc.bare-metal-core -->250,656<!-- /gen --> lines) also build for bare-metal targets. Replay additionally depends on the pinned Lean base semantics: `NobleBaseDefs.lean` is <!-- gen:loc.lean-base-defs -->639<!-- /gen --> lines, the core base modules <!-- gen:loc.lean-base-core -->48,336<!-- /gen --> and their transitive import closure <!-- gen:loc.lean-base-closure -->73,695<!-- /gen -->.
+The first three crates (<!-- gen:loc.bare-metal-core -->251,492<!-- /gen --> lines) also build for bare-metal targets. Replay additionally depends on the pinned Lean base semantics: `NobleBaseDefs.lean` is <!-- gen:loc.lean-base-defs -->639<!-- /gen --> lines, the core base modules <!-- gen:loc.lean-base-core -->48,336<!-- /gen --> and their transitive import closure <!-- gen:loc.lean-base-closure -->73,695<!-- /gen -->.
 
 Two smaller entry points exist for audits and constrained deployments:
 
-- [`tools/noble-pcc-self/`](tools/noble-pcc-self/) is a `#![no_std]` `.npkg` v3 admitter facade of <!-- gen:loc.noble-pcc-self-code -->1,497<!-- /gen --> lines of code, not counting comments or blank lines, that depends only on `noble-pcc-elf-core`.
+- [`tools/noble-pcc-self/`](tools/noble-pcc-self/) is a `#![no_std]` `.npkg` v3 admitter facade of <!-- gen:loc.noble-pcc-self-code -->1,494<!-- /gen --> lines of code, not counting comments or blank lines, that depends only on `noble-pcc-elf-core`.
 - [`tools/noble-stage0-check/`](tools/noble-stage0-check/) is a freestanding ISO C89 checker for `.npkg` containers and their proofs, with no libc dependency.
 
 Outside the TCB:
@@ -195,7 +195,7 @@ The external verifier binaries are pinned by BLAKE3 in [`flake.nix`](flake.nix) 
 
 | Check | Result | Reproduce |
 |---|---|---|
-| Verus proofs of the `#![no_std]` core | 13,268 + 118 + 153 + 1,622 + 869 + 222 items verified, 0 errors; <!-- gen:verus.obligations-verified -->7,398/7,398<!-- /gen --> pinned obligations, <!-- gen:verus.spec-fns -->1,951<!-- /gen --> `spec_fns`, <!-- gen:verus.consts -->2,061<!-- /gen --> `pub const`s | `cargo xtask verify-verus` |
+| Verus proofs of the `#![no_std]` core | 13,288 + 118 + 153 + 1,622 + 869 + 222 items verified, 0 errors; <!-- gen:verus.obligations-verified -->7,406/7,406<!-- /gen --> pinned obligations, <!-- gen:verus.spec-fns -->1,959<!-- /gen --> `spec_fns`, <!-- gen:verus.consts -->2,061<!-- /gen --> `pub const`s | `cargo xtask verify-verus` |
 | Lean 4.35 proofs | <!-- gen:lean.files -->276<!-- /gen --> `.lean` files; no `sorry`, `native_decide` or `bv_decide`; axioms limited to `propext`, `Classical.choice` and `Quot.sound` | `nix flake check --offline -L` |
 | Static TCB hygiene | 23/23 gates | `cargo xtask check-tcb-hygiene` |
 | Bare-metal build of the core | 7/7 gates | `cargo xtask check-zero-posix` |

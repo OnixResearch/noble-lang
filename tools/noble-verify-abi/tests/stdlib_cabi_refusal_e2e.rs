@@ -413,6 +413,55 @@ mod stdlib_cabi_refusal_e2e {
         assert_eq!(vout.admitted, 0);
     }
 
+    #[test]
+    fn minimal_admit_lms_and_hss_reject_nonzero_keyless_pin_pointers_r2_p2_6() {
+        use noble_verify_abi::{
+            noble_verify_abi_admit_npkg_v3_minimal, NobleMinimalAdmitOut,
+            NOBLE_MINIMAL_AUTH_HSS_L2_V3, NOBLE_MINIMAL_AUTH_LMS_V3,
+        };
+        let dummy_npkg = [0x4eu8; 64];
+        let dummy_base = [0x4eu8; 64];
+        let dummy_pk = [0x11u8; 56];
+        let dummy_sig = [0x22u8; 64];
+        let pin = [0xabu8; 32];
+
+        for mode in [NOBLE_MINIMAL_AUTH_LMS_V3, NOBLE_MINIMAL_AUTH_HSS_L2_V3] {
+            for (spec_ptr, exec_ptr, art_ptr) in [
+                (pin.as_ptr(), core::ptr::null(), core::ptr::null()),
+                (core::ptr::null(), pin.as_ptr(), core::ptr::null()),
+                (core::ptr::null(), core::ptr::null(), pin.as_ptr()),
+                (pin.as_ptr(), pin.as_ptr(), pin.as_ptr()),
+            ] {
+                let mut out = NobleMinimalAdmitOut::zeroed();
+                let rc = unsafe {
+                    noble_verify_abi_admit_npkg_v3_minimal(
+                        dummy_npkg.as_ptr(),
+                        dummy_npkg.len(),
+                        dummy_base.as_ptr(),
+                        dummy_base.len(),
+                        mode,
+                        spec_ptr,
+                        exec_ptr,
+                        art_ptr,
+                        dummy_pk.as_ptr(),
+                        dummy_pk.len(),
+                        dummy_sig.as_ptr(),
+                        dummy_sig.len(),
+                        core::ptr::null(),
+                        0,
+                        &mut out,
+                    )
+                };
+                assert_eq!(
+                    rc,
+                    AbiStatus::InvalidArg.as_i32(),
+                    "mode {mode} must reject non-NULL keyless pin pointers with InvalidArg"
+                );
+                assert_eq!(out.admitted, 0);
+            }
+        }
+    }
+
     /// Render a statement AST in the `stmt_json_parser` format.
     fn stmt_to_json(ast: &noble_verify_core::option_b_dag::OptionBNoStdExprAst) -> String {
         use noble_verify_core::option_b_dag::OptionBNoStdExprAst as A;

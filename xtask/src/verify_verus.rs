@@ -26,13 +26,13 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 13268;
-pub const MIN_VERIFIED_CORES_COUNT: u64 = 7;
-pub const MIN_VERIFIED_SSA_AST_COUNT: u64 = 145;
-pub const MIN_VERIFIED_VERIFY_CORE_COUNT: u64 = 1540;
-pub const MIN_VERIFIED_VERIFY_CORE_OS_PORT_COUNT: u64 = 1542;
-pub const MIN_VERIFIED_PCC_COUNT: u64 = 860;
-pub const MIN_VERIFIED_WITNESS_CHECK_COUNT: u64 = 220;
+pub const MIN_VERIFIED_COUNT: u64 = 13288;
+pub const MIN_VERIFIED_CORES_COUNT: u64 = 118;
+pub const MIN_VERIFIED_SSA_AST_COUNT: u64 = 153;
+pub const MIN_VERIFIED_VERIFY_CORE_COUNT: u64 = 1622;
+pub const MIN_VERIFIED_VERIFY_CORE_OS_PORT_COUNT: u64 = 1624;
+pub const MIN_VERIFIED_PCC_COUNT: u64 = 869;
+pub const MIN_VERIFIED_WITNESS_CHECK_COUNT: u64 = 222;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
 /// vstd/builtin libraries, macro shared objects, and pinned Rust 1.95.0 compiler closure.
@@ -91,7 +91,7 @@ pub const PINNED_CLOSURE_SHA256: &[(&str, &str)] = &[
     ),
 ];
 
-/// Complete 690-item named production obligation roster for `noble-pcc-core` & `noble-pcc-elf-core`.
+/// Complete 7406-item named production obligation roster for `noble-pcc-core` & `noble-pcc-elf-core`.
 pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::elf64_loader::read_u16_le",
     "lib::elf64_loader::read_u32_le",
@@ -7423,22 +7423,29 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::tcb_parsers::pcc_self_cic_core::AdmitErrorKind::from_v3_kind",
     "lib::tcb_parsers::pcc_self_cic_core::ExpectedStatement::canonical_blake3",
     "lib::tcb_parsers::pcc_self_cic_core::ExpectedStatement::from_canonical_blake3",
+    "lib::tcb_parsers::pcc_self_cic_core::PccSelfCheckedDeclWitness::decl_name_b3",
+    "lib::tcb_parsers::pcc_self_cic_core::PccSelfCheckedDeclWitness::summary",
+    "lib::tcb_parsers::pcc_self_cic_core::PccSelfCheckedDeclWitness::used_dep_app",
     "lib::tcb_parsers::pcc_self_cic_core::lemma_csr_topological_rank_implies_no_cycle",
+    "lib::tcb_parsers::pcc_self_cic_core::lemma_nfat_isa_wire_valid_iff",
     "lib::tcb_parsers::pcc_self_cic_core::lemma_refute_csr_self_loop_and_two_cycle",
     "lib::tcb_parsers::pcc_self_cic_core::lemma_refute_invalid_u8_decimals",
     "lib::tcb_parsers::pcc_self_cic_core::lemma_refute_native_flat_payload_without_elf",
     "lib::tcb_parsers::pcc_self_cic_core::lemma_refute_nfat_invalid_isa_wire_id",
     "lib::tcb_parsers::pcc_self_cic_core::lemma_refute_non_v3_container_magics",
+    "lib::tcb_parsers::pcc_self_cic_core::lemma_refute_open_bvar_expr_closed",
     "lib::tcb_parsers::pcc_self_cic_core::lemma_refute_proof_entry_truncated_nld1",
     "lib::tcb_parsers::pcc_self_cic_core::lemma_refute_self_loop_level_dag",
     "lib::tcb_parsers::pcc_self_cic_core::lemma_refute_unpermitted_axiom_tag_or_arity",
     "lib::tcb_parsers::pcc_self_cic_core::lemma_refute_zero_pin_keyless_auth",
     "lib::tcb_parsers::pcc_self_cic_core::pcc_self_app_codomain",
     "lib::tcb_parsers::pcc_self_cic_core::pcc_self_app_spine",
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_auth_dev_key_rejected",
     "lib::tcb_parsers::pcc_self_cic_core::pcc_self_begin_dep_app_thm",
     "lib::tcb_parsers::pcc_self_cic_core::pcc_self_check_cic_expr_arena_wf",
     "lib::tcb_parsers::pcc_self_cic_core::pcc_self_check_csr_acyclic",
     "lib::tcb_parsers::pcc_self_cic_core::pcc_self_check_decl_or_begin_dep_app",
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_check_expr_closed",
     "lib::tcb_parsers::pcc_self_cic_core::pcc_self_check_not_dev_ci_digest",
     "lib::tcb_parsers::pcc_self_cic_core::pcc_self_check_rendered_name_cap",
     "lib::tcb_parsers::pcc_self_cic_core::pcc_self_check_v3_container_magic",
@@ -7450,7 +7457,7 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::tcb_parsers::pcc_self_cic_core::pcc_self_decode_code_def_core",
     "lib::tcb_parsers::pcc_self_cic_core::pcc_self_decode_decl_record",
     "lib::tcb_parsers::pcc_self_cic_core::pcc_self_decode_decl_tail",
-    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_dep_app_subst_and_unfold",
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_dep_app_unfold_pair",
     "lib::tcb_parsers::pcc_self_cic_core::pcc_self_empty_decl_entry",
     "lib::tcb_parsers::pcc_self_cic_core::pcc_self_expr_children",
     "lib::tcb_parsers::pcc_self_cic_core::pcc_self_expr_name_idx",
@@ -7473,6 +7480,7 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::tcb_parsers::pcc_self_cic_core::pcc_self_is_list_ty",
     "lib::tcb_parsers::pcc_self_cic_core::pcc_self_is_reserved_carrier",
     "lib::tcb_parsers::pcc_self_cic_core::pcc_self_is_value_decl_kind",
+    "lib::tcb_parsers::pcc_self_cic_core::pcc_self_isa_from_wire_id",
     "lib::tcb_parsers::pcc_self_cic_core::pcc_self_lower_expr_core",
     "lib::tcb_parsers::pcc_self_cic_core::pcc_self_make_decl_entry",
     "lib::tcb_parsers::pcc_self_cic_core::pcc_self_map_export_decl_kind",

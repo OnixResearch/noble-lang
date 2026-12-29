@@ -13,7 +13,7 @@ use xtask::hooks::{
     LEGACY_VEIN_BEGIN_MARKER, LEGACY_VEIN_END_MARKER, LEGACY_VEIN_FIXPOINT_BEGIN_MARKER,
     LEGACY_VEIN_FIXPOINT_END_MARKER, PRE_COMMIT_WORKFLOW_REL,
 };
-use xtask::hygiene::measure_file_tcb_integrity;
+use xtask::hygiene::{is_verus_ghost_unit_proof_file, measure_file_tcb_integrity};
 use xtask::util::repo_root;
 
 #[test]
@@ -211,6 +211,49 @@ fn parse_fixpoint_status_enum_and_json_scorecard_and_stage_path_filtering() {
         r#"{"line_packing_violations":0,"max_code_line_length_observed":10,"ratchet_passed":null}"#
     )
     .is_err());
+
+    // R2-P3-2: applied outcome with `verified: false` or missing `verified` must fail closed.
+    let unverified_fp_json = r#"{
+        "fixpoint_status": "converged",
+        "passes_executed": 1,
+        "total_plans_applied": 1,
+        "total_plans_rolled_back": 0,
+        "initial_non_ws_bytes": 1000,
+        "final_non_ws_bytes": 950,
+        "plan": {
+            "actions": [
+                { "id": "p1-act1", "edits": [{ "repo": "xtask", "path": "src/hooks.rs" }] }
+            ]
+        },
+        "outcomes": [
+            { "id": "p1-act1", "status": "applied", "verified": false }
+        ]
+    }"#;
+    assert!(
+        parse_fixpoint_json(unverified_fp_json).is_err(),
+        "applied outcome with verified=false must be rejected"
+    );
+
+    let missing_verified_fp_json = r#"{
+        "fixpoint_status": "converged",
+        "passes_executed": 1,
+        "total_plans_applied": 1,
+        "total_plans_rolled_back": 0,
+        "initial_non_ws_bytes": 1000,
+        "final_non_ws_bytes": 950,
+        "plan": {
+            "actions": [
+                { "id": "p1-act1", "edits": [{ "repo": "xtask", "path": "src/hooks.rs" }] }
+            ]
+        },
+        "outcomes": [
+            { "id": "p1-act1", "status": "applied" }
+        ]
+    }"#;
+    assert!(
+        parse_fixpoint_json(missing_verified_fp_json).is_err(),
+        "applied outcome without verified=true must be rejected"
+    );
 }
 
 #[test]
@@ -280,5 +323,109 @@ fn gate10_integrity_catches_literal_line_packing_and_multi_statement_lines() {
     assert_eq!(
         viol_arr, 0,
         "array repeat/type semicolons inside [...] must not false-positive"
+    );
+
+    // R2-P1-1: #[doc = ""] same-line bypass must mask ONLY the doc attribute, not trailing code.
+    let doc_bypass = "#[doc = \"\"] pub fn a() { let x = 1; let y = 2; } pub fn b() {}\n";
+    let (nw_doc, viol_doc, _) = measure_file_tcb_integrity(doc_bypass);
+    assert!(
+        viol_doc >= 1,
+        "#[doc = \"\"] prefix must not bypass line-packing detection"
+    );
+    assert!(
+        nw_doc > 0,
+        "code following #[doc = \"\"] on the same line must count non_ws_bytes"
+    );
+
+    let standalone_doc = format!("#[doc = \"{}\"]\n", "d".repeat(220));
+    let (nw_sdoc, viol_sdoc, _) = measure_file_tcb_integrity(&standalone_doc);
+    assert_eq!(nw_sdoc, 0, "standalone #[doc = \"...\"] has 0 code bytes");
+    assert_eq!(viol_sdoc, 0, "standalone #[doc = \"...\"] must not fail");
+
+    let multiline_doc_bypass =
+        "#[doc = \"line1\nline2\"] pub fn a() { let x = 1; let y = 2; } pub fn b() {}\n";
+    let (nw_mdoc, viol_mdoc, _) = measure_file_tcb_integrity(multiline_doc_bypass);
+    assert!(nw_mdoc > 0, "code after multi-line #[doc] close must count");
+    assert!(
+        viol_mdoc >= 1,
+        "packed code after multi-line #[doc] close must fail"
+    );
+
+    // R2-P2-2: is_single_line_mod_reexport must reject arbitrary code before `pub mod`.
+    let mod_bypass = "const A:u8=1;const B:u8=2;pub mod m; pub use m::*;\n";
+    let (_, viol_mod_bypass, _) = measure_file_tcb_integrity(mod_bypass);
+    assert!(
+        viol_mod_bypass >= 1,
+        "prefix statements before `pub mod m; pub use m::*;` must be caught"
+    );
+    let mod_attr_ok = "#[cfg(verus_keep_ghost)] pub mod m; pub use m::*;\n";
+    let (_, viol_mod_ok, _) = measure_file_tcb_integrity(mod_attr_ok);
+    assert_eq!(
+        viol_mod_ok, 0,
+        "attribute-prefixed `pub mod m; pub use m::*;` remains allowed"
+    );
+
+    // R2-P3-1: block statements nested inside `[...]` must still count `;`.
+    let nested_block_in_array = "let _ = [{ a(); b(); c(); d(); 0 }];\n";
+    let (_, viol_nested, _) = measure_file_tcb_integrity(nested_block_in_array);
+    assert!(
+        viol_nested >= 1,
+        "block statements inside `[{{ ... }}]` must be caught by delimiter stack"
+    );
+}
+
+#[test]
+fn gate10_verus_ghost_unit_proof_allowance_is_strictly_scoped_and_fail_closed() {
+    let root = repo_root().expect("repo_root");
+
+    // Genuine #[cfg(verus_keep_ghost)] Verus witness modules in VERUS_VERIFIED_TCB_CRATE_SRC_DIRS pass.
+    for rel in [
+        "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+        "crates/noble-pcc-core/src/unit_proofs_pcc.rs",
+        "crates/noble-pcc-core/src/unit_proofs_pvh.rs",
+    ] {
+        let full = root.join(rel);
+        let src = fs::read_to_string(&full).expect("read real unit_proofs file");
+        assert!(
+            is_verus_ghost_unit_proof_file(&root, "crates/noble-pcc-core/src", &full, &src),
+            "expected real Verus ghost unit-proof module {rel} to qualify"
+        );
+    }
+
+    // Non-Verus audited facade dir (`tools/noble-pcc-self/src`) must NEVER qualify.
+    let fake_self_path = root.join("tools/noble-pcc-self/src/unit_proofs_fake.rs");
+    assert!(
+        !is_verus_ghost_unit_proof_file(
+            &root,
+            "tools/noble-pcc-self/src",
+            &fake_self_path,
+            "verus! { proof fn p() {} }\n",
+        ),
+        "LINE_PACKING_AUDITED_NON_VERUS_DIRS must never qualify for max_stmt_semicolons=5"
+    );
+
+    // Un-gated `unit_proofs_unlisted.rs` in a Verus crate must NOT qualify.
+    let unlisted_path = root.join("crates/noble-pcc-core/src/unit_proofs_unlisted.rs");
+    assert!(
+        !is_verus_ghost_unit_proof_file(
+            &root,
+            "crates/noble-pcc-core/src",
+            &unlisted_path,
+            "verus! { proof fn p() {} }\n",
+        ),
+        "module not declared #[cfg(verus_keep_ghost)] in lib.rs must be rejected"
+    );
+
+    // Even for a real ghost-gated path, any executable `fn` outside `verus! { ... }` must be rejected.
+    let real_path = root.join("crates/noble-pcc-core/src/unit_proofs_pcc.rs");
+    let mixed_exec_src = "pub fn sneaky_exec() { a(); b(); c(); }\nverus! { proof fn p() {} }\n";
+    assert!(
+        !is_verus_ghost_unit_proof_file(
+            &root,
+            "crates/noble-pcc-core/src",
+            &real_path,
+            mixed_exec_src,
+        ),
+        "fn declaration outside verus! block must fail closed"
     );
 }

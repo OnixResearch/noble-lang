@@ -13,8 +13,8 @@ use noble_pcc_elf_core::tcb_parsers::binary_delta_table_core::{
     DecodedNld1ExprEntry, DeltaNameEntry,
 };
 use noble_pcc_elf_core::tcb_parsers::pcc_self_cic_core::{
-    self as cic, PccCodeDecodeHost, PccDeclCheckStep, PccExprArena, PccLetFrame, PccLowerHost,
-    PccSelfCicError, PccSelfRawDecl, PccSelfRawExpr,
+    self as cic, PccCodeDecodeHost, PccExprArena, PccLetFrame, PccLowerHost, PccSelfCicError,
+    PccSelfDeclStep, PccSelfRawDecl, PccSelfRawExpr,
 };
 use noble_pcc_elf_core::tcb_parsers::store_lms_delta_core::Nld1StreamDecoder;
 
@@ -81,6 +81,9 @@ struct LowerCtx<'a> {
     work: Vec<(u32, bool)>,
 }
 impl PccExprArena for LowerCtx<'_> {
+    fn expr_slice(&self) -> &[CicExprNode] {
+        &self.exprs
+    }
     fn expr_get(&self, idx: usize) -> Option<CicExprNode> {
         self.exprs.get(idx).copied()
     }
@@ -172,14 +175,6 @@ fn rf(msg: impl Into<String>) -> AdmitError {
 }
 fn cb(msg: impl Into<String>) -> AdmitError {
     AdmitError::new(AdmitErrorKind::CodeBindingMismatch, msg)
-}
-fn decl_lps<'a>(decoded: &'a DecodedNld1, d: &PccSelfRawDecl) -> Result<&'a [u32], AdmitError> {
-    let (st, _, end) = cic::pcc_self_checked_span_u32(d.lp_start as usize, d.lp_len as usize)
-        .map_err(|_| pt("lp range overflow"))?;
-    decoded
-        .decl_lps
-        .get(st as usize..end)
-        .ok_or_else(|| pt("lp range OOB"))
 }
 
 pub fn verify_nld1_permitted_axioms(decoded: &DecodedNld1) -> Result<u8, AdmitError> {
@@ -527,10 +522,10 @@ pub fn extract_genesis_code_binding(
             continue;
         }
         pending_exprs.push(decl.type_expr);
-        if matches!(decl.kind, DriverDeclKind::Def | DriverDeclKind::Opaque) {
-            if let Some(v) = decl.value_expr {
-                pending_exprs.push(v);
-            }
+        if let (DriverDeclKind::Def | DriverDeclKind::Opaque, Some(v)) =
+            (decl.kind, decl.value_expr)
+        {
+            pending_exprs.push(v);
         }
     }
 
@@ -545,7 +540,13 @@ pub fn extract_genesis_code_binding(
     .map_err(|_| pt("meaning closure head"))?;
     for dname in &closure {
         let decl = delta_by_name[dname];
-        let lps = decl_lps(decoded, decl)?;
+        let (st, _, end) =
+            cic::pcc_self_checked_span_u32(decl.lp_start as usize, decl.lp_len as usize)
+                .map_err(|_| pt("lp range overflow"))?;
+        let lps = decoded
+            .decl_lps
+            .get(st as usize..end)
+            .ok_or_else(|| pt("lp range OOB"))?;
         cic::pcc_self_hash_meaning_closure_decl_head(
             &mut h,
             decoded.names_rendered[decl.name_idx as usize].as_bytes(),
@@ -676,10 +677,11 @@ pub(crate) fn replay_nld1_with_driver_decoded(
         base.base_decl_names.get("Quot").copied(),
         base.base_decl_names.get("Quot.mk").copied(),
     );
-    let (mut summaries, mut target_info, mut def_vals, mut used_dep_thm) =
-        (Vec::with_capacity(n), None, Vec::<(u32, u32)>::new(), false);
+    let (mut witnesses, mut target_info, mut def_vals) =
+        (Vec::with_capacity(n), None, Vec::<(u32, u32)>::new());
     for (idx, (d, &did)) in decoded.decls.iter().zip(delta_ids.iter()).enumerate() {
         let dname = decoded.names_rendered[d.name_idx as usize].as_str();
+        let dname_b3 = blake3_hash_256(dname.as_bytes());
         let axiom_bit = cic::pcc_self_validate_delta_decl_policy(
             *d,
             dname.as_bytes(),
@@ -716,33 +718,39 @@ pub(crate) fn replay_nld1_with_driver_decoded(
         };
         let entry =
             cic::pcc_self_make_decl_entry(did, d.kind, d.lp_len, type_id, val_id, axiom_bit != 0);
-        let summary = match cic::pcc_self_check_decl_or_begin_dep_app(
+        let witness = match cic::pcc_self_check_decl_or_begin_dep_app(
             &base.base_levels,
             &ctx.delta_levels,
             &ctx.exprs,
             &env[n - idx..],
             base.env_cfg,
             entry,
+            dname_b3,
             axiom_bit,
             limits,
             fuel,
         )
         .map_err(|e| rf(format!("decl `{dname}`: {e:?}")))?
         {
-            PccDeclCheckStep::Verified(s) => s,
-            PccDeclCheckStep::NeedDepApp {
+            PccSelfDeclStep::Done(w) => w,
+            PccSelfDeclStep::NeedDepApp {
                 cod,
                 arg_id,
                 budget,
             } => {
-                used_dep_thm = true;
-                let cap = ctx.exprs.len();
-                let (mut md, mut mv) = (vec![0u32; cap], vec![u32::MAX; cap]);
-                let (mut um1, mut um2) = (vec![u32::MAX; cap], vec![u32::MAX; cap]);
-                let (u_inst, u_ty) = cic::pcc_self_dep_app_subst_and_unfold(
-                    &mut ctx, &def_vals, cod, arg_id, type_id, &mut md, &mut mv, &mut um1, &mut um2,
+                let mut sb = cic::PCC_MAX_SUBST_UNFOLD_STEPS;
+                let cap0 = ctx.exprs.len();
+                let (mut md, mut mv) = (vec![0u32; cap0], vec![u32::MAX; cap0]);
+                let inst = cic::pcc_self_subst_bvar0_core(
+                    &mut ctx, cod, arg_id, 0u32, 256u32, &mut sb, &mut md, &mut mv,
                 )
-                .map_err(|e| rf(format!("dep subst/unfold: {e:?}")))?;
+                .map_err(|e| rf(format!("dep subst: {e:?}")))?;
+                let cap1 = ctx.exprs.len();
+                let (mut um1, mut um2) = (vec![u32::MAX; cap1], vec![u32::MAX; cap1]);
+                let (u_inst, u_ty) = cic::pcc_self_dep_app_unfold_pair(
+                    &mut ctx, &def_vals, inst, type_id, &mut sb, &mut um1, &mut um2,
+                )
+                .map_err(|e| rf(format!("dep unfold: {e:?}")))?;
                 let raw_val = val_id.ok_or_else(|| rf("dep thm missing value"))?;
                 cic::pcc_self_finish_dep_app_thm(
                     &base.base_levels,
@@ -756,15 +764,14 @@ pub(crate) fn replay_nld1_with_driver_decoded(
                     u_ty,
                     budget,
                     did,
+                    dname_b3,
                     fuel,
                 )
                 .map_err(|e| rf(format!("dep thm fin: {e:?}")))?
             }
         };
-        if matches!(d.kind, DriverDeclKind::Def) {
-            if let Some(v) = val_id {
-                def_vals.push((did, v));
-            }
+        if let (DriverDeclKind::Def, Some(v)) = (d.kind, val_id) {
+            def_vals.push((did, v));
         }
         env[n - 1 - idx] = entry;
         ctx.decl_type_by_id.insert(did, type_id);
@@ -775,11 +782,13 @@ pub(crate) fn replay_nld1_with_driver_decoded(
                 d.type_expr,
             ));
         }
-        summaries.push(summary);
+        witnesses.push(witness);
     }
 
     let (is_thm, level_params_empty, raw_ty) = target_info.ok_or_else(|| rf("target absent"))?;
     let stmt_b3 = compute_canonical_expr_blake3(&decoded, raw_ty)?;
+    let target_name_b3 = blake3_hash_256(target_root.as_bytes());
+    witnesses.reverse();
     let mut sorted_base_ids: Vec<u32> = base.base_decl_names.values().copied().collect();
     sorted_base_ids.sort_unstable();
     delta_ids.sort_unstable();
@@ -791,8 +800,8 @@ pub(crate) fn replay_nld1_with_driver_decoded(
         &base.base_env,
         &env,
         base.env_cfg,
-        used_dep_thm,
         target_id,
+        &target_name_b3,
         is_thm,
         level_params_empty,
         &stmt_b3,
@@ -804,7 +813,7 @@ pub(crate) fn replay_nld1_with_driver_decoded(
         &sorted_base_ids,
         &delta_ids,
         base.base_permitted_axiom_mask,
-        &summaries,
+        &witnesses,
         limits,
         fuel,
         base_expr_len,

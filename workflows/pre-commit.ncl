@@ -5,13 +5,17 @@
 # pre-commit gate into one typed Lattice Nickel DAG:
 #   - In-process `lattice pre-commit hygiene` (host paths, lockfile SSH, secrets, vault policy)
 #   - In-process `lattice pre-commit classify` diff-routing:
-#       * `*.rs`                                                   -> `vein pre-commit` + scoped fixpoint
-#                                                                     Vein (`xtask pre-commit-vein-fixpoint`)
-#                                                                     + fail-closed `cargo-octet guard`
-#       * `*.rs`, `Cargo.toml`, `:/Cargo.toml`, `*.c/.h/.S/.s/.asm` -> Gate 17 (`check-admission-binding`,
+#       * `*.rs`, `.vein.toml`                                     -> `vein pre-commit` + `--apply-only` fixpoint
+#                                                                     Vein (`xtask pre-commit-vein-fixpoint --apply-only`)
+#                                                                     + fail-closed `cargo-octet guard` + staged-worktree
+#                                                                     `vein-staged-scorecard-gate` (`--check` + scorecard)
+#       * `*.rs`, `Cargo.toml`, `:/Cargo.toml`, all 10 Gate 17
+#         non-Rust exts (`*.c/.h/.cc/.cpp/.hpp/.py/.ts/.js/.mjs/.go`)
+#         + `*.S/.s/.asm`                                          -> Gate 17 (`check-admission-binding`,
 #                                                                     staged shadow worktree)
 #       * `*.rs`, `docs/ratchet-ledger.json`, `workflows/:.ncl`,
-#         `tools/`, `Cargo.toml`, `:/Cargo.toml`, `*.mjs/.sh/.py`  -> Gate 22 monotonic ratchet
+#         `tools/`, `scripts/`, `Cargo.toml`, `:/Cargo.toml`,
+#         `*.mjs/.sh/.py`                                          -> Gate 22 monotonic ratchet
 #                                                                     (`ratchet-scorecard --check-monotonic-against HEAD`,
 #                                                                     staged shadow worktree)
 #       * `*.nssa`                                                 -> shift-left `noble guard-nssa --stdin --fastvc`
@@ -93,6 +97,7 @@ let check_admission = 11 in
 let check_ratchet = 12 in
 let check_nssa = 13 in
 let check_vault = 14 in
+let check_vein_staged = 15 in
 let merge_settled = 20 in
 
 (
@@ -111,8 +116,9 @@ let merge_settled = 20 in
       route_node route_ratchet "route-ratchet" 220 320 "run_ratchet",
       route_node route_nssa "route-nssa" 220 420 "run_nssa",
       route_node route_vault "route-vault" 220 520 "run_vault",
-      routed_shell_node check_vein_rust "vein-fixpoint-and-rust-gates" 480 120,
-      routed_shell_node check_admission "admission-binding-gate" 480 220,
+      routed_shell_node check_vein_rust "vein-fixpoint-and-rust-gates" 480 80,
+      routed_shell_node check_vein_staged "vein-staged-scorecard-gate" 480 160,
+      routed_shell_node check_admission "admission-binding-gate" 480 240,
       routed_shell_node check_ratchet "ratchet-monotonic-gate" 480 320,
       routed_shell_node check_nssa "guard-nssa-fastvc-gate" 480 420,
       routed_shell_node check_vault "mneme-vault-hygiene-gate" 480 520,
@@ -128,6 +134,7 @@ let merge_settled = 20 in
           port 203 "ratchet" "string",
           port 204 "nssa" "string",
           port 205 "vault" "string",
+          port 206 "vein_staged_scorecard" "string",
         ],
         output_ports = [
           port 209 "merged" "string",
@@ -141,6 +148,7 @@ let merge_settled = 20 in
       common.edge (classify * 10 + 1) (route_nssa * 10),
       common.edge (classify * 10 + 1) (route_vault * 10),
       common.edge (route_rust * 10 + 1) (check_vein_rust * 10),
+      common.edge (route_rust * 10 + 1) (check_vein_staged * 10),
       common.edge (route_admission * 10 + 1) (check_admission * 10),
       common.edge (route_ratchet * 10 + 1) (check_ratchet * 10),
       common.edge (route_nssa * 10 + 1) (check_nssa * 10),
@@ -151,13 +159,14 @@ let merge_settled = 20 in
       common.edge (check_ratchet * 10 + 1) 203,
       common.edge (check_nssa * 10 + 1) 204,
       common.edge (check_vault * 10 + 1) 205,
+      common.edge (check_vein_staged * 10 + 1) 206,
     ],
     configs = [
       shell_cfg
         classify
         []
         30
-        "lattice pre-commit classify --rule rust=*.rs --rule admission=*.rs,Cargo.toml,:/Cargo.toml,*.c,*.h,*.S,*.s,*.asm --rule ratchet=*.rs,docs/ratchet-ledger.json,workflows/:.ncl,tools/,Cargo.toml,:/Cargo.toml,*.mjs,*.sh,*.py --rule nssa=*.nssa --rule vault=docs/vault/:.adoc",
+        "lattice pre-commit classify --rule rust=*.rs,.vein.toml --rule admission=*.rs,Cargo.toml,:/Cargo.toml,*.c,*.h,*.cc,*.cpp,*.hpp,*.py,*.ts,*.js,*.mjs,*.go,*.S,*.s,*.asm --rule ratchet=*.rs,docs/ratchet-ledger.json,workflows/:.ncl,tools/,scripts/,Cargo.toml,:/Cargo.toml,*.mjs,*.sh,*.py --rule nssa=*.nssa --rule vault=docs/vault/:.adoc",
       shell_cfg
         hygiene
         []
@@ -183,7 +192,7 @@ if ! command -v cargo-octet >/dev/null 2>&1; then
   exit 1
 fi
 vein pre-commit
-cargo --offline run --quiet -p xtask -- pre-commit-vein-fixpoint
+cargo --offline run --quiet -p xtask -- pre-commit-vein-fixpoint --apply-only
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
 export NOBLE_OCTET_TMP="$tmp_dir"
@@ -193,10 +202,26 @@ if [ -s "$tmp_dir/rs_files.nul" ]; then
     rel="$1"
     blob="$NOBLE_OCTET_TMP/blob.rs"
     git show ":$rel" > "$blob"
-    cargo-octet guard "$rel" --stdin --fail-on-errors < "$blob"
+    case "$rel" in
+      -*) target="./$rel" ;;
+      *) target="$rel" ;;
+    esac
+    cargo-octet guard "$target" --stdin --fail-on-errors < "$blob"
   ' _ < "$tmp_dir/rs_files.nul"
 fi
 echo "octet-guard: PASS"
+"%,
+      shell_cfg
+        check_vein_staged
+        staged_worktree_env
+        300
+        m%"
+set -eu
+if ! command -v vein >/dev/null 2>&1; then
+  echo "pre-commit: vein not found on PATH (required for staged Vein scorecard gate)" >&2
+  exit 1
+fi
+cargo --offline run --quiet -p xtask -- pre-commit-vein-fixpoint --check
 "%,
       shell_cfg
         check_admission
@@ -259,6 +284,7 @@ cargo --offline run --quiet -p xtask -- sync-mneme-vault --check-hygiene-only
           "ratchet",
           "nssa",
           "vault",
+          "vein_staged_scorecard",
         ],
       },
     ],

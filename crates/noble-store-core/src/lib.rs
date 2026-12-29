@@ -34,6 +34,7 @@ pub mod proof_commit_store;
 pub mod reflective_ablation;
 pub mod spec_market;
 pub mod storage_port;
+pub mod ucm_namespace;
 
 pub use flat_dag_store::{
     get_flat_dag, get_refined_type_dag, get_store_world_prog_dag, put_flat_dag,

@@ -1,0 +1,42 @@
+= Round-2 Audit Zero-P0/P1 Closure (`lattice@26f611a4`, Gate 10, Verus Witness) & `noble ucm` Store-First Namespace CLI
+:scope: noble
+:kind: receipt
+:milestone: round2-audit-closure-and-noble-ucm
+:date: 2026-12-29
+
+== Summary
+
+Closed every Round-2 adversarial re-audit finding (`R2-P0-1`, `R2-P1-1..5`, `R2-P2-1..8`, `R2-P3-1..4`) across upstream `OnixResearch/lattice`, Noble's unified Lattice pre-commit DAG, Gate 10 anti-line-packing, and Verus `pcc_self_cic_core` + `tools/noble-pcc-self` + `tools/noble-verify-abi`, while shipping **Noble UCM (`noble ucm`)** — Unison-style store-first `NMD1`/`NFD1` namespace branches, zero-cost rename/alias, `update`/`patch` reverse-dependency propagation, 3-way hash-addressed merge, hash-cached scratchpad loop, signature/hash search, and hash-verified `.npkg` v3 remote closure packing.
+
+== Round-2 Audit Closure
+
+=== Track A — Upstream Lattice, Pre-Commit DAG, Gate 10 & CI
+* **`R2-P0-1` (Upstream `OnixResearch/lattice` `26f611a4`):** Fixed `src/pre_commit.rs` via shared `node_uses_shadow_worktree` so global `--staged-sandbox` stays suppressed during `--fix` while explicit per-node `LATTICE_STAGED_WORKTREE=1` is preserved on BOTH Pass 1 (`fix_mode == true`, including `T_old == T_new`) and Pass 2 (`T_new`). Verified with `59/59` unit + `30/30` integration tests (incl. `pre_commit_fix_preserves_explicit_node_staged_worktree_and_blocks_toctou`) and installed `~/.local/bin/lattice`.
+* **`R2-P1-1`, `R2-P2-2`, `R2-P2-3`, `R2-P3-1` (Gate 10 `xtask/src/hygiene.rs`):** Replaced whole-line `#[doc` skipping with byte-level `DocAttrMaskState` masking only the attribute bytes themselves; hardened `is_single_line_mod_reexport` to strip only leading balanced `#[...]` attributes; hardened `is_verus_ghost_unit_proof_file` to require `VERUS_VERIFIED_TCB_CRATE_SRC_DIRS`, `#[cfg(verus_keep_ghost)]` module gating in `lib.rs`, and zero `fn` declarations outside `verus!`; replaced `bracket_depth` with a delimiter stack (`[`, `{`) catching `[{ a(); b(); }]`; synced remaining `22/22` labels to `23/23`.
+* **`R2-P1-2`, `R2-P1-3`, `R2-P2-1`, `R2-P2-8`, `R2-P3-2`, `R2-P3-3` (`workflows/pre-commit.ncl`, `xtask/src/hooks.rs`, `.github/workflows/noble-ci.yml`):** Expanded `--rule admission` to all 10 Gate 17 `NON_RUST_EXTS`, added `.vein.toml` to `--rule rust` and `scripts/` to `--rule ratchet`; added dedicated `LATTICE_STAGED_WORKTREE=1` node `vein-staged-scorecard-gate` (`14 nodes, 18 edges`, `5/5` sim branches) running `pre-commit-vein-fixpoint --check` on exact staged blobs while `vein-fixpoint-and-rust-gates` runs `--apply-only`; added `--locked` to `VEIN_VERIFY_CMD` and synced `tools/noble-pack/Cargo.lock`; required `outcome["verified"] == Some(true)` in `extract_applied_edit_paths`; guarded leading-`-` filenames for `cargo-octet guard`; removed retired `.mjs` / `tools/noble-rust-to-nssa` steps from `.github/workflows/noble-ci.yml`.
+
+=== Track B — Verus `pcc_self_cic_core`, `noble-pcc-self` & `noble-verify-abi`
+* **`R2-P1-4` (Non-Forgeable `PccSelfCheckedDeclWitness`):** Replaced raw `used_dep_thm: bool` + `VerifiedDeclSummary` in `pcc_self_finalize_delta_replay` with private-field `PccSelfCheckedDeclWitness` (`compile_fail` non-forgery doctest), verifying `&full_env[delta_len..] == base_env`, witness-to-env binding, unconditional checking of every non-dep delta decl, and full Verus `ensures`.
+* **`R2-P1-5` (Non-Vacuous NFAT & CIC Specs):** Coupled `spec_nfat_isa_wire_valid`, `spec_nfat_isa_from_wire_id`, `spec_nfat_payload_covers_isa`, and `lemma_refute_nfat_invalid_isa_wire_id`; strengthened `ensures` on `pcc_self_verify_nfat_payload_core`, `pcc_self_begin_dep_app_thm`, `pcc_self_finish_dep_app_thm`, `pcc_self_finalize_delta_replay`, and `pcc_self_verify_permitted_axiom_shape`.
+* **`R2-P2-4..P2-7`, `R2-P3-1..P3-2`:** Sized `unfold_memo_inst` post-substitution (`pcc_self_dep_app_unfold_pair`); enforced capture-avoiding `pcc_self_check_expr_closed` upfront inside `pcc_self_subst_bvar0_core`; rejected non-NULL keyless pin pointers in LMS/HSS C-ABI modes (`tools/noble-verify-abi/src/admit_minimal_bridge.rs`); tightened ALL 7 Verus crate floors in `xtask/src/verify_verus.rs` to exact 0 headroom (`13288`, `118`, `153`, `1622`/`1624`, `869`, `222`); fixed `Param.a` remapping in `pcc_self_remap_delta_level`; aligned `README.md:144,175` and `docs/SCOPE_CARD.md`.
+
+== Noble UCM (`noble ucm`) — Store-First Namespace & Remote Closure
+
+* **`crates/noble-store-core/src/ucm_namespace.rs` (`#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `0` warnings):** Private-field `UcmPath`, `TermBinding`, `PatchEntry`, `NamespaceSnapshot` (`NUCM\x01\x00\x00\x00` canonical wire codec strictly for namespace metadata), `MergeOutcome`, `TermQuery`, and `RemoteClosurePlan` (`execution_admitted` permanently `false`, `compile_fail,E0451` doctests). Supports `put_snapshot`/`get_snapshot`, `add_term`, `update_term` (cycle-safe transitive reverse-dependency frontier + alpha-equivalent early cutoff), zero-cost `move_term`/`alias_term`, `find_terms`, `diff_snapshots` (`renamed_same_hash`), 3-way `merge_snapshots`, and `.npkg` v3 BLAKE3 closure verification.
+* **`crates/noble-tools/src/ucm_cli.rs` + `src/bin/noble.rs`:** Wired 12 subcommands (`init`, `add`, `update`, `move`, `alias`, `view`, `find`, `diff`, `merge`, `scratch`, `remote-pack`, `remote-verify`) with symlink-free atomic branch heads and hash-keyed O(1) scratchpad cache.
+
+== Verification Receipts
+
+* `OnixResearch/lattice` (`26f611a4`): `59/59` `pre_commit` unit + `30/30` `test_pre_commit_hook` integration tests PASS.
+* `cargo --offline run -p xtask -- verify-verus`: `PASS [PINNED-CLOSURE]` (`7/7` crates, `0` errors, `13,288` exact floor, `7,406` obligations, `1,959` `spec_fns`, `2,061` consts, `0` headroom across all 7 crates).
+* `tools/noble-pcc-self`: `21/21` PASS (`5/5` `compile_fail` doctests; `1,494 < 1,500` `rustfmt` prod LOC).
+* `tools/noble-verify-abi`: `24/24` PASS.
+* `noble-store-core` `ucm_namespace_e2e` (`6/6` + `2/2` `compile_fail` doctests) & `noble-tools` `ucm_cli_e2e` (`3/3`): PASS (`0` `cargo-octet` findings, `0` Vein line-packing).
+* `cargo --offline test -p xtask`: `18/18` PASS (`0` `src/` unit tests).
+* `cargo --offline run -p xtask -- readme --check`: `18/18` regions PASS.
+* `cargo --offline run -p xtask -- check-tcb-hygiene`: `23/23` PASS; `ratchet-scorecard --check-monotonic-against origin/main`: `25/25` PASS.
+* Live `git commit` exercised end-to-end through `.git/hooks/pre-commit` (`lattice pre-commit --fix` -> `workflows/pre-commit.ncl`, `14 nodes / 18 edges`, with live `LATTICE_STAGED_WORKTREE=1` shadow-worktree isolation on all 5 read-only gates).
+
+== Upstream Friction
+
+* Upstream Friction: OnixResearch/lattice: `fix_mode` disabled per-node `LATTICE_STAGED_WORKTREE=1` shadow isolation -> fixed locally in `26f611a4ddfe92fa6aa8d3fb7eb028e95e0d294a` (`89/89` tests PASS, installed `~/.local/bin/lattice`); OnixResearch/octet: `cargo-octet guard` lacks `--` end-of-options separator -> mitigated via leading-`-` `./` prefix in `workflows/pre-commit.ncl`.

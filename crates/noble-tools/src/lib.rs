@@ -28,6 +28,7 @@ pub mod show_export;
 pub mod spec_guide;
 pub mod stdlib_ffi_pack;
 pub mod two_level_guard;
+pub mod ucm_cli;
 pub mod valence_bridge;
 pub mod view;
 pub mod wasm_uleb_check;

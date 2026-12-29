@@ -1140,3 +1140,148 @@ fn verus_ouroboros_binding_core_direct_witness_and_refutations() {
         Err(OuroborosBindingError::CrossIsaDigestDivergence)
     );
 }
+
+#[test]
+fn r2_p2_5_subst_bvar0_rejects_open_repl_and_r2_p3_2_param_level_remap() {
+    use noble_pcc_elf_core::lean_kernel_level_core::{level_node_param, level_node_succ};
+    use noble_pcc_elf_core::tcb_parsers::pcc_self_cic_core::{
+        pcc_self_check_expr_closed, pcc_self_remap_delta_level, pcc_self_subst_bvar0_core,
+        PccExprArena, PccSelfCicError,
+    };
+
+    // R2-P3-2: Param.a is a name index and MUST NOT overflow when remapping with base_lvl_len > 0.
+    let huge_param = level_node_param(u32::MAX);
+    assert_eq!(pcc_self_remap_delta_level(huge_param, 10), Ok(huge_param));
+    assert_eq!(
+        pcc_self_remap_delta_level(level_node_succ(u32::MAX), 10),
+        Err(PccSelfCicError::LowerFailed)
+    );
+
+    // R2-P2-5: pcc_self_check_expr_closed + capture-avoiding pcc_self_subst_bvar0_core.
+    struct VecArena(Vec<CicExprNode>);
+    impl PccExprArena for VecArena {
+        fn expr_slice(&self) -> &[CicExprNode] {
+            &self.0
+        }
+        fn expr_get(&self, idx: usize) -> Option<CicExprNode> {
+            self.0.get(idx).copied()
+        }
+        fn expr_push(&mut self, node: CicExprNode) -> Result<u32, PccSelfCicError> {
+            let id = u32::try_from(self.0.len()).map_err(|_| PccSelfCicError::DriverError)?;
+            self.0.push(node);
+            Ok(id)
+        }
+    }
+
+    let mut arena = VecArena(vec![
+        CicExprNode { kind: CicExprKind::Sort, a: 0, b: 0, c: 0 },     // 0: Prop
+        CicExprNode { kind: CicExprKind::Const, a: 1, b: 0, c: 0 },    // 1: closed Const
+        CicExprNode { kind: CicExprKind::BVar, a: 0, b: 0, c: 0 },     // 2: open BVar(0)
+        CicExprNode { kind: CicExprKind::BVar, a: 1, b: 0, c: 0 },     // 3: BVar(1)
+        CicExprNode { kind: CicExprKind::Lam, a: 0, b: 2, c: 0 },      // 4: λ x, BVar(0) (closed)
+        CicExprNode { kind: CicExprKind::Lam, a: 0, b: 3, c: 0 },      // 5: λ x, BVar(1) (open)
+    ]);
+
+    let mut budget = 1024usize;
+    assert_eq!(pcc_self_check_expr_closed(&arena.0, 1, 0, 16, &mut budget), Ok(()));
+    assert_eq!(pcc_self_check_expr_closed(&arena.0, 4, 0, 16, &mut budget), Ok(()));
+    assert_eq!(
+        pcc_self_check_expr_closed(&arena.0, 2, 0, 16, &mut budget),
+        Err(PccSelfCicError::DriverError)
+    );
+    assert_eq!(
+        pcc_self_check_expr_closed(&arena.0, 5, 0, 16, &mut budget),
+        Err(PccSelfCicError::DriverError)
+    );
+
+    let (mut md, mut mv) = (vec![0u32; 16], vec![u32::MAX; 16]);
+    // Open `repl` (id 2 = BVar(0)) MUST fail closed even when substituting under binder (id 5).
+    assert_eq!(
+        pcc_self_subst_bvar0_core(&mut arena, 5, 2, 0, 32, &mut budget, &mut md, &mut mv),
+        Err(PccSelfCicError::DriverError)
+    );
+    // Closed `repl` (id 1 = Const) succeeds.
+    let (mut md2, mut mv2) = (vec![0u32; 16], vec![u32::MAX; 16]);
+    let res = pcc_self_subst_bvar0_core(&mut arena, 5, 1, 0, 32, &mut budget, &mut md2, &mut mv2);
+    assert!(res.is_ok(), "closed repl must succeed: {res:?}");
+}
+
+#[test]
+fn r2_p1_4_helper_dep_app_does_not_bypass_non_dep_target_checking() {
+    use noble_pcc_self::nld1_cic::replay_nld1_with_driver;
+
+    let base = genesis_base_checkpoint();
+    let code = [0x90u8; 8];
+
+    // Helper dep_app theorem followed by a valid non-dep target theorem: MUST PASS.
+    let mut b_ok = Nld1Builder::new();
+    let list_u8_ty = b_ok.expr_list_u8_type();
+    let code_val = b_ok.expr_list_u8_literal(&code);
+    b_ok.add_def("code_bytes", list_u8_ty, code_val);
+    let prop = b_ok.expr_sort(0);
+    let pred_ty = b_ok.expr_forall(list_u8_ty, prop);
+    let refines_c = b_ok.expr_const("Refines", &[]);
+    b_ok.add_def("meaning_pred", pred_ty, refines_c);
+    let mp_c = b_ok.expr_const("meaning_pred", &[]);
+    let code_c = b_ok.expr_const("code_bytes", &[]);
+    let helper_ty = b_ok.expr_app(mp_c, code_c);
+    let prove_ref = b_ok.expr_const("prove_refines", &[]);
+    let helper_val = b_ok.expr_app(prove_ref, code_c);
+    b_ok.add_thm("helper_dep_thm", helper_ty, helper_val);
+
+    let p_ty = b_ok.expr_const("P", &[]);
+    let f_c = b_ok.expr_const("f", &[]);
+    let p_c = b_ok.expr_const("p", &[]);
+    let fp = b_ok.expr_app(f_c, p_c);
+    b_ok.add_thm("non_dep_target", p_ty, fp);
+    let wire_ok = b_ok.seal();
+    let dec_ok = decode_nld1_wire(&wire_ok).expect("decode valid mixed nld1");
+    let stmt_ok = ExpectedStatement::from_canonical_blake3(
+        compute_canonical_expr_blake3(&dec_ok, p_ty).expect("stmt hash"),
+    );
+    let (receipt, _) = replay_nld1_with_driver(
+        &base,
+        &wire_ok,
+        "non_dep_target",
+        &stmt_ok,
+        default_limits(),
+        64,
+    )
+    .expect("mixed dep_app helper + valid non-dep target must pass");
+    assert_eq!(receipt.delta_checked_theorems, 2);
+
+    // Helper dep_app theorem followed by an ILL-TYPED non-dep target theorem: MUST FAIL CLOSED.
+    let mut b_bad = Nld1Builder::new();
+    let list_u8_ty = b_bad.expr_list_u8_type();
+    let code_val = b_bad.expr_list_u8_literal(&code);
+    b_bad.add_def("code_bytes", list_u8_ty, code_val);
+    let prop = b_bad.expr_sort(0);
+    let pred_ty = b_bad.expr_forall(list_u8_ty, prop);
+    let refines_c = b_bad.expr_const("Refines", &[]);
+    b_bad.add_def("meaning_pred", pred_ty, refines_c);
+    let mp_c = b_bad.expr_const("meaning_pred", &[]);
+    let code_c = b_bad.expr_const("code_bytes", &[]);
+    let helper_ty = b_bad.expr_app(mp_c, code_c);
+    let prove_ref = b_bad.expr_const("prove_refines", &[]);
+    let helper_val = b_bad.expr_app(prove_ref, code_c);
+    b_bad.add_thm("helper_dep_thm", helper_ty, helper_val);
+
+    let p_ty = b_bad.expr_const("P", &[]);
+    let f_c = b_bad.expr_const("f", &[]); // f : P -> P, NOT P!
+    b_bad.add_thm("bad_non_dep_target", p_ty, f_c);
+    let wire_bad = b_bad.seal();
+    let dec_bad = decode_nld1_wire(&wire_bad).expect("decode bad mixed nld1");
+    let stmt_bad = ExpectedStatement::from_canonical_blake3(
+        compute_canonical_expr_blake3(&dec_bad, p_ty).expect("stmt hash"),
+    );
+    let err = replay_nld1_with_driver(
+        &base,
+        &wire_bad,
+        "bad_non_dep_target",
+        &stmt_bad,
+        default_limits(),
+        64,
+    )
+    .expect_err("ill-typed non-dep target MUST fail closed even after helper dep_app");
+    assert_eq!(err.kind, AdmitErrorKind::ReplayFailed);
+}

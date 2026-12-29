@@ -420,7 +420,7 @@ pub fn gate22_monotonic_ratchet_tightness(root: &Path) -> Result<String, String>
         |t| format!("next_target={} ({} -> {})", t.name, t.actual, t.ideal),
     );
     Ok(format!(
-        "22/22 Zero-headroom monotonic ratchet ledger clean ({} metrics tightly locked; {next_hint})",
+        "22/23 Zero-headroom monotonic ratchet ledger clean ({} metrics tightly locked; {next_hint})",
         scorecard.metrics.len()
     ))
 }

@@ -36,7 +36,7 @@ pub const PRE_COMMIT_WORKFLOW_REL: &str = "workflows/pre-commit.ncl";
 pub const OFFLINE_CHECK_ONLY_CRATES: &[&str] = &["tools/noble-chaoscontrol-dst"];
 
 const DEFAULT_MAX_PASSES: usize = 8;
-const VEIN_VERIFY_CMD: &str = "cargo --offline check --manifest-path Cargo.toml";
+const VEIN_VERIFY_CMD: &str = "cargo --offline --locked check --manifest-path Cargo.toml";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FixpointHookMode {
@@ -81,6 +81,8 @@ struct FixpointHookOptions {
     max_passes: usize,
     restage: bool,
     include_verus_extract: bool,
+    no_scorecard: bool,
+    apply_only: bool,
     show_help: bool,
 }
 
@@ -411,6 +413,8 @@ fn parse_fixpoint_args(args: &[String]) -> Result<FixpointHookOptions, String> {
         max_passes: DEFAULT_MAX_PASSES,
         restage: true,
         include_verus_extract: false,
+        no_scorecard: false,
+        apply_only: false,
         show_help: false,
     };
 
@@ -422,6 +426,11 @@ fn parse_fixpoint_args(args: &[String]) -> Result<FixpointHookOptions, String> {
             "--check" => opts.mode = FixpointHookMode::CheckOnly,
             "--no-restage" => opts.restage = false,
             "--include-verus-extract" => opts.include_verus_extract = true,
+            "--no-scorecard" => opts.no_scorecard = true,
+            "--apply-only" => {
+                opts.apply_only = true;
+                opts.no_scorecard = true;
+            }
             "--max-passes" => {
                 idx = idx.saturating_add(1);
                 let Some(raw) = args.get(idx) else {
@@ -439,7 +448,8 @@ fn parse_fixpoint_args(args: &[String]) -> Result<FixpointHookOptions, String> {
                 return Err(format!(
                     "unknown argument `{other}` for `cargo xtask pre-commit-vein-fixpoint`\n\
                      usage: cargo xtask pre-commit-vein-fixpoint [--apply|--check] \
-                     [--max-passes N] [--no-restage] [--include-verus-extract]"
+                     [--apply-only] [--no-scorecard] [--max-passes N] [--no-restage] \
+                     [--include-verus-extract]"
                 ));
             }
         }
@@ -558,6 +568,25 @@ fn staged_rust_files(root: &Path) -> Result<Vec<String>, String> {
     )
 }
 
+fn is_vein_config_staged(root: &Path) -> Result<bool, String> {
+    let paths = git_nul_paths(
+        root,
+        &[
+            "-c",
+            "diff.renames=false",
+            "diff",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=ACMT",
+            "-z",
+            "--",
+            ".vein.toml",
+        ],
+    )?;
+    Ok(!paths.is_empty())
+}
+
 /// Return the sorted union of unstaged tracked modifications AND untracked non-ignored files
 /// inside `scope_rel` (NUL-delimited, `core.quotepath=false`, zero `.trim()`).
 pub fn unstaged_files_in_scope(root: &Path, scope_rel: &str) -> Result<Vec<String>, String> {
@@ -586,9 +615,21 @@ fn extract_applied_edit_paths(val: &Value) -> Result<BTreeSet<String>, String> {
     if let Some(outcomes) = val.get("outcomes").and_then(Value::as_array) {
         for outcome in outcomes {
             if outcome.get("status").and_then(Value::as_str) == Some("applied") {
-                if let Some(id) = outcome.get("id").and_then(Value::as_str) {
-                    applied_ids.insert(id.to_owned());
+                if outcome.get("verified").and_then(Value::as_bool) != Some(true) {
+                    let id_desc = outcome
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("<missing-id>");
+                    return Err(format!(
+                        "vein --fixpoint reported applied outcome `{id_desc}` without `verified: true`"
+                    ));
                 }
+                let Some(id) = outcome.get("id").and_then(Value::as_str) else {
+                    return Err(
+                        "vein --fixpoint reported applied outcome with missing `id`".to_string()
+                    );
+                };
+                applied_ids.insert(id.to_owned());
             }
         }
     }
@@ -965,15 +1006,32 @@ fn process_touched_crate(
         return Ok(());
     }
     if is_offline_check_only_crate(crate_rel) {
+        if opts.apply_only {
+            println!(
+                "pre-commit-vein-fixpoint: `{crate_rel}` is offline-check-only; \
+                 deferring dry-run + scorecard to staged-worktree gate"
+            );
+            return Ok(());
+        }
         return run_vein_dry_run_check(root, vein_bin, crate_rel, "offline-check-only crate");
     }
     match opts.mode {
         FixpointHookMode::CheckOnly => {
+            if opts.apply_only {
+                return Ok(());
+            }
             run_vein_dry_run_check(root, vein_bin, crate_rel, "check-only mode")
         }
         FixpointHookMode::Apply => {
             let unstaged = unstaged_files_in_scope(root, crate_rel)?;
             if !unstaged.is_empty() {
+                if opts.apply_only {
+                    println!(
+                        "pre-commit-vein-fixpoint: `{crate_rel}` has unstaged/untracked working-tree \
+                         files; deferring dry-run + scorecard to staged-worktree gate"
+                    );
+                    return Ok(());
+                }
                 run_vein_dry_run_check(
                     root,
                     vein_bin,
@@ -993,8 +1051,17 @@ pub fn run_pre_commit_vein_fixpoint(args: &[String]) -> Result<(), String> {
     if opts.show_help {
         println!(
             "Usage: cargo xtask pre-commit-vein-fixpoint [--apply|--check] \
-             [--max-passes N] [--no-restage] [--include-verus-extract]\n\
+             [--apply-only] [--no-scorecard] [--max-passes N] [--no-restage] \
+             [--include-verus-extract]\n\
              Runs scoped fixpoint Vein convergence + anti-line-packing scorecard on staged Rust crates."
+        );
+        return Ok(());
+    }
+
+    if opts.apply_only && opts.mode == FixpointHookMode::CheckOnly {
+        println!(
+            "pre-commit-vein-fixpoint: --apply-only skipped in check-only mode \
+             (staged-worktree gate enforces --check + scorecard)"
         );
         return Ok(());
     }
@@ -1004,7 +1071,14 @@ pub fn run_pre_commit_vein_fixpoint(args: &[String]) -> Result<(), String> {
         .ok_or_else(|| "pre-commit-vein-fixpoint: `vein` binary not found on PATH".to_string())?;
 
     let staged_rs = staged_rust_files(&root)?;
+    let vein_config_staged = is_vein_config_staged(&root)?;
     if staged_rs.is_empty() {
+        if vein_config_staged && !opts.apply_only && !opts.no_scorecard {
+            let mut config_probe = BTreeSet::new();
+            config_probe.insert("xtask".to_string());
+            run_vein_scorecard(&root, &vein_bin, &config_probe)?;
+            return Ok(());
+        }
         println!("pre-commit-vein-fixpoint: 0 staged .rs files; skip fixpoint extraction");
         return Ok(());
     }
@@ -1016,6 +1090,12 @@ pub fn run_pre_commit_vein_fixpoint(args: &[String]) -> Result<(), String> {
         }
     }
     if touched_crates.is_empty() {
+        if vein_config_staged && !opts.apply_only && !opts.no_scorecard {
+            let mut config_probe = BTreeSet::new();
+            config_probe.insert("xtask".to_string());
+            run_vein_scorecard(&root, &vein_bin, &config_probe)?;
+            return Ok(());
+        }
         println!(
             "pre-commit-vein-fixpoint: {} staged .rs file(s) outside Cargo crates; skip",
             staged_rs.len()
@@ -1027,6 +1107,8 @@ pub fn run_pre_commit_vein_fixpoint(args: &[String]) -> Result<(), String> {
         process_touched_crate(&root, &vein_bin, crate_rel, &opts)?;
     }
 
-    run_vein_scorecard(&root, &vein_bin, &touched_crates)?;
+    if !opts.no_scorecard {
+        run_vein_scorecard(&root, &vein_bin, &touched_crates)?;
+    }
     Ok(())
 }

@@ -10,7 +10,7 @@ Usage: cargo xtask <command> [args...]
 Pure-Rust automation replacing all repository bash and Python scripts.
 
 Hygiene, TCB & CLI:
-  check-tcb-hygiene            Static TCB, downward LOC, zero-POSIX, JS, script, Lean, admission-binding, proof-attachment, sprawl, single-container & monotonic ratchet gates (22/22)
+  check-tcb-hygiene            Static TCB, downward LOC, zero-POSIX, JS, script, Lean, admission-binding, proof-attachment, sprawl, single-container & monotonic ratchet gates (23/23)
   check-proof-sync             Gate 20 alone: fast (<50 ms) cross-file cryptographic proof-sync drift gate
   check-tools-wiring           Static anti-drift audit of flake.nix HoTT checks, self-RSI DAG, CLIs & optional --build-tools
   check-admission-binding      Gate 17 alone: typed .npkg v3 admission ledger (fast; used by pre-commit)

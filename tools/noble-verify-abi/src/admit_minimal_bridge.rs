@@ -770,6 +770,9 @@ pub unsafe extern "C" fn noble_verify_abi_admit_npkg_v3_minimal(
                 }
             }
             NOBLE_MINIMAL_AUTH_LMS_V3 => {
+                if exp_spec.is_some() || exp_exec.is_some() || exp_art.is_some() {
+                    return Err(AbiStatus::InvalidArg);
+                }
                 let pubkey_bytes = pubkey_opt.ok_or(AbiStatus::NullArg)?;
                 let sig_bytes = sig_opt.ok_or(AbiStatus::NullArg)?;
                 AdmitAuth::LmsV3 {
@@ -778,6 +781,9 @@ pub unsafe extern "C" fn noble_verify_abi_admit_npkg_v3_minimal(
                 }
             }
             NOBLE_MINIMAL_AUTH_HSS_L2_V3 => {
+                if exp_spec.is_some() || exp_exec.is_some() || exp_art.is_some() {
+                    return Err(AbiStatus::InvalidArg);
+                }
                 let pubkey_bytes = pubkey_opt.ok_or(AbiStatus::NullArg)?;
                 let sig_bytes = sig_opt.ok_or(AbiStatus::NullArg)?;
                 AdmitAuth::HssL2V3 {
