@@ -1,0 +1,40 @@
+= Irreducible `533`-LOC Audited OS Syscall Shell Floor (`553 -> 533`, `-56.3%` Total Burn-Down)
+:scope: noble
+:status: verified
+:date: 2026-12-28
+:milestone: irreducible-533-loc-audited-os-shell-floor
+
+== 1. Summary & Architectural Outcome
+
+Audited the remaining `553` LOC across all four openly disclosed POSIX/Linux OS syscall shell files (`crates/noble-os-port/src/lib.rs`, `tools/noble-verify-abi/src/os_exec_memory.rs`, `crates/noble-pcc/bin/main.rs`, `crates/noble-witness-check/bin/main.rs`), removed the final non-irreducible redundancy in `StdHostIoPort` (`284 -> 264` LOC, `-20` LOC), synced `docs/SCOPE_CARD.md`, and locked **`audited_os_syscall_shell_prod_loc = 533 <= 533`** (**`-56.3%` cumulative burn-down** from the original `1,220`-LOC baseline: `1,220 -> 957 -> 722 -> 553 -> 533`).
+
+* **Final Genuine Subtractions (`crates/noble-os-port/src/lib.rs`: `284 -> 264` LOC, `-20` LOC):**
+  * Collapsed `create_dir_prim` into Verus-verified `FsOp::CreateDir(&str, bool, Option<u32>)` inside `crates/noble-verify-core/src/host_io.rs`, shrinking the `HostIoPrimitives` hexagonal port surface to **12 orthogonal OS syscall primitives**.
+  * Replaced the drift-prone synthetic `elapsed += 10` subprocess timeout counter with exact wall-clock deadline comparison (`start.elapsed() < Duration::from_millis(spec.timeout_ms.max(1))`).
+  * Switched unbounded `read_file_prim(..., None)` to `std::fs::read` (single pre-sized read) and factored `other_err()` to remove 5 duplicated `HostIoError::from_kind(HostIoErrorKind::Other)` closures.
+* **Irreducible POSIX / Hardware Syscall Floor (`533` LOC Breakdown):**
+  * `crates/noble-pcc/bin/main.rs` (`11` LOC) + `crates/noble-witness-check/bin/main.rs` (`12` LOC) = `23` LOC: irreducible CLI `main()` entry shims.
+  * `tools/noble-verify-abi/src/os_exec_memory.rs` (`246` LOC): irreducible `extern "C"` (`mmap`/`mprotect`/`munmap`/`sysconf`), 3-architecture hardware I-cache coherency inline assembly (`DC CVAU`/`IC IVAU`/`ISB`, PIC-safe `CPUID`+`LFENCE`, `__clear_cache`), live Verus `check_cabi_and_os_exec_mem_gate`, and thin 1-to-1 syscall adapters delegating 100% of W^X region state/bounds to Verus-verified `WxRegionTable`.
+  * `crates/noble-os-port/src/lib.rs` (`264` LOC): irreducible 12-primitive `#![forbid(unsafe_code)]` POSIX `std::fs` / `std::process` / `std::env` / `std::thread` / `std::io` adapter implementing `HostIoPrimitives`.
+
+== 2. Verification Matrix
+
+[cols="2,3",options="header"]
+|===
+| Gate / Suite | Verified Result
+
+| `cargo --offline run -p xtask -- verify-verus` (`--no-cheating`) | **PASS [PINNED-CLOSURE]** (`0` errors) — `noble-pcc-core` `13,073`, `noble-verified-cores` `118`, `noble-pcc-elf-core` `12,210`, `noble-ssa-ast` `153`, `noble-verify-core` `1,622/1,624`, `noble-pcc` `869`, `noble-witness-check` `222`, `7,326/7,326` named obligations.
+| `noble-os-port` + `noble-verify-core --doc` + `noble-witness-check` + `xtask` | **PASS** — `noble-os-port` `2/2`, `noble-verify-core --doc` `24/24`, `noble-witness-check` `100%`, `xtask` `10/10`.
+| Workspace + Standalone Tools (`--all-targets` & `#![no_std]`) | **PASS (0 warnings, 0 errors)** across workspace, `noble-verify-abi`, `noble-execd`, `noble-iroh-store`, and `#![no_std]` TCB crates.
+| `check-tcb-hygiene` + `ratchet-scorecard --check-monotonic-against origin/main` | **PASS** — `23/23` hygiene gates, `25/25` monotonic metrics (`audited_os_syscall_shell_prod_loc = 533 <= 533`, `compile_fail_proofs_min = 335`, `type_tripwires_min = 180`, `unverified_tcb_prod_loc = 0`, `noble_pcc_prod_loc = 0`, `line_packing = 0`, `max_code_line = 159 <= 160`).
+|===
+
+== 3. Subtractive Hardening Scorecard & Upstream Friction
+
+* **Choke point collapsed:** Collapsed `HostIoPrimitives` from 13 to 12 orthogonal OS syscall primitives (`create_dir_prim` merged into `FsOp::CreateDir`) and replaced synthetic `elapsed += 10` polling with monotonic wall-clock `start.elapsed() < lim` in `crates/noble-os-port/src/lib.rs` (`284 -> 264` LOC).
+* **Invariant shifted left:** All remaining directory-creation chmod policy and `create_new` cleanup invariants remain Verus-verified in `#![no_std]` `crates/noble-verify-core/src/host_io.rs`, while `docs/SCOPE_CARD.md` is synced to `533 <= 533`.
+* **Ratchet locked:** `audited_os_syscall_shell_prod_loc: 553 -> 533` (`-20` LOC; `-687` LOC / `-56.3%` cumulative from `1,220`), `compile_fail_proofs_min = 335`, `type_tripwires_min = 180` (`25/25` monotonic vs `origin/main`, zero unclaimed headroom).
+* **Net TCB diff:** `-20` LOC in audited OS syscall shell (`0` unverified Rust TCB LOC, `noble-pcc = 0`, `audited_os_syscall_shell_prod_loc = 533 <= 533`, `max_code_line = 159 <= 160`, `line_packing = 0`).
+* **Next highest-leverage target:** Audited OS syscall shell is now at its honest irreducible POSIX/hardware floor (`533` LOC); next high-leverage work shifts to verified `.nssa` kernel expansion or formalizing remaining cold-path tools (`tools/` crate manifest ratchet `9 <= 9`).
+
+Upstream Friction: OnixResearch/kiln: local fleet cluster quorum=false (503 fleet_cluster_not_leader)
