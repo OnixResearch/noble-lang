@@ -252,7 +252,8 @@ pub fn check_rewrite_preserves_target_and_shrinks(
         ensures
             res.is_ok() <==> ((old_pc as int) + (old_imm as int) == (new_pc as int) + (new_imm as int)),
             res == Ok::<(), IsaLapCoreError>(()) <==> ((old_pc as int) + (old_imm as int) == (new_pc as int) + (new_imm as int)),
-            res == Err::<(), IsaLapCoreError>(IsaLapCoreError::PcRelativeOffsetDrift) <==> ((old_pc as int) + (old_imm as int) != (new_pc as int) + (new_imm as int)),
+            res == Err::<(), IsaLapCoreError>(IsaLapCoreError::PcRelativeOffsetDrift)
+                <==> ((old_pc as int) + (old_imm as int) != (new_pc as int) + (new_imm as int)),
     )
 )]
 pub fn check_pc_rel_target_preserved(

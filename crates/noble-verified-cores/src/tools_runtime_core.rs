@@ -55,7 +55,8 @@ pub open spec fn spec_human_signer_ok(
         ensures
             res.is_ok() <==> spec_execd_ok(admitted, sandbox_active, frame_bytes, max_frame_bytes),
             res == Ok::<(), ToolsRuntimeCoreError>(()) <==> spec_execd_ok(admitted, sandbox_active, frame_bytes, max_frame_bytes),
-            res == Err::<(), ToolsRuntimeCoreError>(ToolsRuntimeCoreError::ExecdSandboxOrRpcDenied) <==> !spec_execd_ok(admitted, sandbox_active, frame_bytes, max_frame_bytes),
+            res == Err::<(), ToolsRuntimeCoreError>(ToolsRuntimeCoreError::ExecdSandboxOrRpcDenied)
+                <==> !spec_execd_ok(admitted, sandbox_active, frame_bytes, max_frame_bytes),
     )
 )]
 pub fn check_execd_sandbox_and_rpc_gate(
@@ -78,7 +79,8 @@ pub fn check_execd_sandbox_and_rpc_gate(
         ensures
             res.is_ok() <==> spec_iroh_ok(bao_root_ok, peer_quota_ok, chunk_bytes, max_chunk_bytes),
             res == Ok::<(), ToolsRuntimeCoreError>(()) <==> spec_iroh_ok(bao_root_ok, peer_quota_ok, chunk_bytes, max_chunk_bytes),
-            res == Err::<(), ToolsRuntimeCoreError>(ToolsRuntimeCoreError::IrohBaoOrMeshViolation) <==> !spec_iroh_ok(bao_root_ok, peer_quota_ok, chunk_bytes, max_chunk_bytes),
+            res == Err::<(), ToolsRuntimeCoreError>(ToolsRuntimeCoreError::IrohBaoOrMeshViolation)
+                <==> !spec_iroh_ok(bao_root_ok, peer_quota_ok, chunk_bytes, max_chunk_bytes),
     )
 )]
 pub fn check_iroh_bao_and_gossip_gate(
@@ -123,7 +125,8 @@ pub fn check_pack_bundle_v3_gate(
         ensures
             res.is_ok() <==> (buf_len > 0u64 && buf_len <= max_buf_len && sealed_rx && !writable),
             res == Ok::<(), ToolsRuntimeCoreError>(()) <==> (buf_len > 0u64 && buf_len <= max_buf_len && sealed_rx && !writable),
-            res == Err::<(), ToolsRuntimeCoreError>(ToolsRuntimeCoreError::CabiOrOsExecMemDenied) <==> !(buf_len > 0u64 && buf_len <= max_buf_len && sealed_rx && !writable),
+            res == Err::<(), ToolsRuntimeCoreError>(ToolsRuntimeCoreError::CabiOrOsExecMemDenied)
+                <==> !(buf_len > 0u64 && buf_len <= max_buf_len && sealed_rx && !writable),
     )
 )]
 pub fn check_cabi_and_os_exec_mem_gate(
@@ -168,7 +171,8 @@ pub fn check_firewall_egress_and_policy_gate(
         ensures
             res.is_ok() <==> spec_human_signer_ok(next_leaf, max_leaves, journal_synced, leaf_unused),
             res == Ok::<(), ToolsRuntimeCoreError>(()) <==> spec_human_signer_ok(next_leaf, max_leaves, journal_synced, leaf_unused),
-            res == Err::<(), ToolsRuntimeCoreError>(ToolsRuntimeCoreError::HumanSignerLeafReuseOrJournalError) <==> !spec_human_signer_ok(next_leaf, max_leaves, journal_synced, leaf_unused),
+            res == Err::<(), ToolsRuntimeCoreError>(ToolsRuntimeCoreError::HumanSignerLeafReuseOrJournalError)
+                <==> !spec_human_signer_ok(next_leaf, max_leaves, journal_synced, leaf_unused),
     )
 )]
 pub fn check_human_signer_ceremony_gate(

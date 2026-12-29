@@ -65,7 +65,8 @@ pub open spec fn spec_xtask_release_ok(
         ensures
             res.is_ok() <==> spec_tools_gate_ok(linkset_ok, guard_ok, valence_ok, dogfood_ok),
             res == Ok::<(), WorkflowXtaskCoreError>(()) <==> spec_tools_gate_ok(linkset_ok, guard_ok, valence_ok, dogfood_ok),
-            res == Err::<(), WorkflowXtaskCoreError>(WorkflowXtaskCoreError::ToolsGateFailed) <==> !spec_tools_gate_ok(linkset_ok, guard_ok, valence_ok, dogfood_ok),
+            res == Err::<(), WorkflowXtaskCoreError>(WorkflowXtaskCoreError::ToolsGateFailed)
+                <==> !spec_tools_gate_ok(linkset_ok, guard_ok, valence_ok, dogfood_ok),
     )
 )]
 pub fn check_tools_linkset_and_dogfood_gate(
@@ -88,7 +89,8 @@ pub fn check_tools_linkset_and_dogfood_gate(
         ensures
             res.is_ok() <==> spec_rtl_rsi_ok(rtl_ok, sandbox_ok, pareto_improved, proofs_ok),
             res == Ok::<(), WorkflowXtaskCoreError>(()) <==> spec_rtl_rsi_ok(rtl_ok, sandbox_ok, pareto_improved, proofs_ok),
-            res == Err::<(), WorkflowXtaskCoreError>(WorkflowXtaskCoreError::RtlOrRsiLoopRejected) <==> !spec_rtl_rsi_ok(rtl_ok, sandbox_ok, pareto_improved, proofs_ok),
+            res == Err::<(), WorkflowXtaskCoreError>(WorkflowXtaskCoreError::RtlOrRsiLoopRejected)
+                <==> !spec_rtl_rsi_ok(rtl_ok, sandbox_ok, pareto_improved, proofs_ok),
     )
 )]
 pub fn check_rtl_foundry_and_rsi_loop_gate(
@@ -111,7 +113,8 @@ pub fn check_rtl_foundry_and_rsi_loop_gate(
         ensures
             res.is_ok() <==> spec_xtask_hygiene_ok(hygiene_passed, hygiene_total, admission_violations, verus_errors),
             res == Ok::<(), WorkflowXtaskCoreError>(()) <==> spec_xtask_hygiene_ok(hygiene_passed, hygiene_total, admission_violations, verus_errors),
-            res == Err::<(), WorkflowXtaskCoreError>(WorkflowXtaskCoreError::XtaskHygieneOrAdmissionFailed) <==> !spec_xtask_hygiene_ok(hygiene_passed, hygiene_total, admission_violations, verus_errors),
+            res == Err::<(), WorkflowXtaskCoreError>(WorkflowXtaskCoreError::XtaskHygieneOrAdmissionFailed)
+                <==> !spec_xtask_hygiene_ok(hygiene_passed, hygiene_total, admission_violations, verus_errors),
     )
 )]
 pub fn check_xtask_hygiene_and_admission_gate(
@@ -134,7 +137,8 @@ pub fn check_xtask_hygiene_and_admission_gate(
         ensures
             res.is_ok() <==> spec_xtask_release_ok(readme_synced, vault_clean, tools_wired, bundle_ok),
             res == Ok::<(), WorkflowXtaskCoreError>(()) <==> spec_xtask_release_ok(readme_synced, vault_clean, tools_wired, bundle_ok),
-            res == Err::<(), WorkflowXtaskCoreError>(WorkflowXtaskCoreError::XtaskReleaseOrWiringFailed) <==> !spec_xtask_release_ok(readme_synced, vault_clean, tools_wired, bundle_ok),
+            res == Err::<(), WorkflowXtaskCoreError>(WorkflowXtaskCoreError::XtaskReleaseOrWiringFailed)
+                <==> !spec_xtask_release_ok(readme_synced, vault_clean, tools_wired, bundle_ok),
     )
 )]
 pub fn check_xtask_release_vault_and_wiring_gate(

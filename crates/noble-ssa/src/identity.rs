@@ -283,11 +283,16 @@ pub fn compute_spec_id(
         ));
     }
     let mut payload = Map::new();
-    payload.insert("pure_spec_ast".to_string(), canonicalize_json_value(pure_spec_ast));
-    payload.insert("spec_sem_id".to_string(), Value::String(spec_sem_id.to_string()));
-    let canonical_json = serde_json::to_string(&Value::Object(payload)).map_err(|e| {
-        IdentityError::new(E_IDENTITY_INVALID, format!("spec JSON error: {e}"))
-    })?;
+    payload.insert(
+        "pure_spec_ast".to_string(),
+        canonicalize_json_value(pure_spec_ast),
+    );
+    payload.insert(
+        "spec_sem_id".to_string(),
+        Value::String(spec_sem_id.to_string()),
+    );
+    let canonical_json = serde_json::to_string(&Value::Object(payload))
+        .map_err(|e| IdentityError::new(E_IDENTITY_INVALID, format!("spec JSON error: {e}")))?;
     let spec_id = blake3_domain(DOMAIN_SPEC, canonical_json.as_bytes());
     Ok(SpecIdentity {
         spec_id,
@@ -331,13 +336,15 @@ fn prune_sparse_grade_value(v: &Value) -> Option<Value> {
 pub fn normalize_sparse_grades(grades: &Value) -> Result<Value, IdentityError> {
     match grades {
         Value::Null => Ok(Value::Object(Map::new())),
-        Value::Object(_) => Ok(
-            prune_sparse_grade_value(grades).unwrap_or_else(|| Value::Object(Map::new())),
-        ),
-        Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => Err(IdentityError::new(
-            E_IDENTITY_INVALID,
-            "sparse_grades must be a JSON object or null",
-        )),
+        Value::Object(_) => {
+            Ok(prune_sparse_grade_value(grades).unwrap_or_else(|| Value::Object(Map::new())))
+        }
+        Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => {
+            Err(IdentityError::new(
+                E_IDENTITY_INVALID,
+                "sparse_grades must be a JSON object or null",
+            ))
+        }
     }
 }
 
@@ -402,14 +409,16 @@ pub fn compute_contract_id(input: &ContractInput) -> Result<ContractIdentity, Id
         Value::Array(norm_caps.iter().cloned().map(Value::String).collect()),
     );
     payload.insert("oom_success_region".to_string(), norm_oom.clone());
-    payload.insert("ownership".to_string(), canonicalize_json_value(&input.ownership));
+    payload.insert(
+        "ownership".to_string(),
+        canonicalize_json_value(&input.ownership),
+    );
     payload.insert("sparse_grades".to_string(), norm_grades.clone());
     payload.insert("spec_id".to_string(), Value::String(input.spec_id.clone()));
     payload.insert("types".to_string(), canonicalize_json_value(&input.types));
 
-    let canonical_json = serde_json::to_string(&Value::Object(payload)).map_err(|e| {
-        IdentityError::new(E_IDENTITY_INVALID, format!("contract JSON error: {e}"))
-    })?;
+    let canonical_json = serde_json::to_string(&Value::Object(payload))
+        .map_err(|e| IdentityError::new(E_IDENTITY_INVALID, format!("contract JSON error: {e}")))?;
     let contract_id = blake3_domain(DOMAIN_CONTRACT, canonical_json.as_bytes());
     Ok(ContractIdentity {
         contract_id,
@@ -487,9 +496,8 @@ pub fn compute_abi_id(input: &AbiInput) -> Result<AbiIdentity, IdentityError> {
     );
     payload.insert("target".to_string(), Value::String(input.target.clone()));
 
-    let canonical_json = serde_json::to_string(&Value::Object(payload)).map_err(|e| {
-        IdentityError::new(E_IDENTITY_INVALID, format!("abi JSON error: {e}"))
-    })?;
+    let canonical_json = serde_json::to_string(&Value::Object(payload))
+        .map_err(|e| IdentityError::new(E_IDENTITY_INVALID, format!("abi JSON error: {e}")))?;
     let abi_id = blake3_domain(DOMAIN_ABI, canonical_json.as_bytes());
     Ok(AbiIdentity {
         abi_id,
@@ -545,9 +553,8 @@ pub fn compute_repr_id(desc: &ReprDescriptor) -> Result<String, IdentityError> {
     );
     payload.insert("dict_op_spec_ids".to_string(), Value::Object(dict_obj));
     payload.insert("layout".to_string(), canonicalize_json_value(&desc.layout));
-    let canonical_json = serde_json::to_string(&Value::Object(payload)).map_err(|e| {
-        IdentityError::new(E_IDENTITY_INVALID, format!("repr JSON error: {e}"))
-    })?;
+    let canonical_json = serde_json::to_string(&Value::Object(payload))
+        .map_err(|e| IdentityError::new(E_IDENTITY_INVALID, format!("repr JSON error: {e}")))?;
     Ok(blake3_domain(DOMAIN_REPR, canonical_json.as_bytes()))
 }
 
@@ -590,7 +597,15 @@ pub struct ImplCert {
 
 /// Layer 4: Builds and validates a canonical `impl_cert` with honest T1/T2/T3 disclosures.
 pub fn build_impl_cert(input: &ImplCertInput) -> Result<ImplCert, IdentityError> {
-    if noble_verified_cores::ssa_core::check_ssa_identity_layer_binding(true, true, is_hex_64(&input.abi_id), is_hex_64(&input.artifact_blake3)).is_err() && !is_hex_64(&input.abi_id) {
+    if noble_verified_cores::ssa_core::check_ssa_identity_layer_binding(
+        true,
+        true,
+        is_hex_64(&input.abi_id),
+        is_hex_64(&input.artifact_blake3),
+    )
+    .is_err()
+        && !is_hex_64(&input.abi_id)
+    {
         return Err(IdentityError::new(
             E_IDENTITY_INVALID,
             "build_impl_cert requires a 64-hex-char abi_id",
@@ -602,9 +617,7 @@ pub fn build_impl_cert(input: &ImplCertInput) -> Result<ImplCert, IdentityError>
             "build_impl_cert requires a 64-hex-char artifact_blake3",
         ));
     }
-    if input.core_sem_id.is_empty()
-        || input.target_sem_id.is_empty()
-        || input.checker_id.is_empty()
+    if input.core_sem_id.is_empty() || input.target_sem_id.is_empty() || input.checker_id.is_empty()
     {
         return Err(IdentityError::new(
             E_IDENTITY_INVALID,
@@ -717,4 +730,3 @@ pub fn build_impl_cert(input: &ImplCertInput) -> Result<ImplCert, IdentityError>
 // ---------------------------------------------------------------------------
 // Cross-Language Golden Vector Unit Tests (Bit-for-Bit Parity with JS!)
 // ---------------------------------------------------------------------------
-

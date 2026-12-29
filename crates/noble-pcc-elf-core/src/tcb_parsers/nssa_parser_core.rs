@@ -756,7 +756,8 @@ pub fn classify_nssa_line(bytes: &[u8], lo: usize, hi: usize) -> NssaLineKind {
     if slice_starts_with(bytes, lo, hi, &[0x72u8, 0x65u8, 0x74u8, 0x20u8]) || (hi - lo == 3 && slice_starts_with(bytes, lo, hi, &[0x72u8, 0x65u8, 0x74u8])) {
         return NssaLineKind::RetStmt;
     }
-    if slice_starts_with(bytes, lo, hi, &[0x62u8, 0x72u8, 0x65u8, 0x61u8, 0x6bu8, 0x5fu8, 0x69u8, 0x66u8, 0x20u8]) || (hi - lo == 8 && slice_starts_with(bytes, lo, hi, &[0x62u8, 0x72u8, 0x65u8, 0x61u8, 0x6bu8, 0x5fu8, 0x69u8, 0x66u8])) {
+    if slice_starts_with(bytes, lo, hi, &[0x62u8, 0x72u8, 0x65u8, 0x61u8, 0x6bu8, 0x5fu8, 0x69u8, 0x66u8, 0x20u8])
+        || (hi - lo == 8 && slice_starts_with(bytes, lo, hi, &[0x62u8, 0x72u8, 0x65u8, 0x61u8, 0x6bu8, 0x5fu8, 0x69u8, 0x66u8])) {
         return NssaLineKind::BreakIfStmt;
     }
     NssaLineKind::OtherStmt

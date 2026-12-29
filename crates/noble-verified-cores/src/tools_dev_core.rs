@@ -68,7 +68,8 @@ pub fn check_rust_to_nssa_lowering_gate(
         ensures
             res.is_ok() <==> spec_chaos_dst_ok(steps, max_steps, slot_consistent, cafs_intact),
             res == Ok::<(), ToolsDevCoreError>(()) <==> spec_chaos_dst_ok(steps, max_steps, slot_consistent, cafs_intact),
-            res == Err::<(), ToolsDevCoreError>(ToolsDevCoreError::ChaosDstInvariantFailed) <==> !spec_chaos_dst_ok(steps, max_steps, slot_consistent, cafs_intact),
+            res == Err::<(), ToolsDevCoreError>(ToolsDevCoreError::ChaosDstInvariantFailed)
+                <==> !spec_chaos_dst_ok(steps, max_steps, slot_consistent, cafs_intact),
     )
 )]
 pub fn check_chaos_dst_seed_and_slot_gate(
@@ -91,7 +92,8 @@ pub fn check_chaos_dst_seed_and_slot_gate(
         ensures
             res.is_ok() <==> (workers > 0u32 && workers <= max_workers && step_idx <= max_steps),
             res == Ok::<(), ToolsDevCoreError>(()) <==> (workers > 0u32 && workers <= max_workers && step_idx <= max_steps),
-            res == Err::<(), ToolsDevCoreError>(ToolsDevCoreError::StepperBudgetExceeded) <==> !(workers > 0u32 && workers <= max_workers && step_idx <= max_steps),
+            res == Err::<(), ToolsDevCoreError>(ToolsDevCoreError::StepperBudgetExceeded)
+                <==> !(workers > 0u32 && workers <= max_workers && step_idx <= max_steps),
     )
 )]
 pub fn check_stepper_eval_and_rwkv_gate(

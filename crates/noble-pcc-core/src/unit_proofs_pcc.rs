@@ -776,19 +776,26 @@ pub fn witness_cafs_geometry_validation_overlap_rejection_and_crash_safe_append(
     };
     let _r77 = validate_superblock(&sb, 128u64);
     assert(_r77.is_ok());
-    let _r78 = validate_superblock(&CaFsSuperblock { magic: 0u64, version: sb.version, total_blocks: sb.total_blocks, data_start_block: sb.data_start_block, next_free_block: sb.next_free_block, entry_count: sb.entry_count }, 128u64);
+    let _r78 = validate_superblock(&CaFsSuperblock { magic: 0u64, version: sb.version, total_blocks: sb.total_blocks,
+        data_start_block: sb.data_start_block, next_free_block: sb.next_free_block, entry_count: sb.entry_count }, 128u64);
     assert(_r78 == Err(CaFsError::BadMagic));
-    let _r79 = validate_superblock(&CaFsSuperblock { magic: sb.magic, version: 2u32, total_blocks: sb.total_blocks, data_start_block: sb.data_start_block, next_free_block: sb.next_free_block, entry_count: sb.entry_count }, 128u64);
+    let _r79 = validate_superblock(&CaFsSuperblock { magic: sb.magic, version: 2u32, total_blocks: sb.total_blocks,
+        data_start_block: sb.data_start_block, next_free_block: sb.next_free_block, entry_count: sb.entry_count }, 128u64);
     assert(_r79 == Err(CaFsError::BadVersion));
     let _r80 = validate_superblock(&sb, 127u64);
     assert(_r80 == Err(CaFsError::InvalidBlockGeometry));
-    let _r81 = validate_superblock(&CaFsSuperblock { magic: sb.magic, version: sb.version, total_blocks: sb.total_blocks, data_start_block: 7u64, next_free_block: sb.next_free_block, entry_count: sb.entry_count }, 128u64);
+    let _r81 = validate_superblock(&CaFsSuperblock { magic: sb.magic, version: sb.version, total_blocks: sb.total_blocks,
+        data_start_block: 7u64, next_free_block: sb.next_free_block, entry_count: sb.entry_count }, 128u64);
     assert(_r81 == Err(CaFsError::InvalidBlockGeometry));
-    let _r82 = validate_superblock(&CaFsSuperblock { magic: sb.magic, version: sb.version, total_blocks: sb.total_blocks, data_start_block: sb.data_start_block, next_free_block: 7u64, entry_count: sb.entry_count }, 128u64);
+    let _r82 = validate_superblock(&CaFsSuperblock { magic: sb.magic, version: sb.version, total_blocks: sb.total_blocks,
+        data_start_block: sb.data_start_block, next_free_block: 7u64, entry_count: sb.entry_count }, 128u64);
     assert(_r82 == Err(CaFsError::InvalidBlockGeometry));
-    let _r83 = validate_superblock(&CaFsSuperblock { magic: sb.magic, version: sb.version, total_blocks: sb.total_blocks, data_start_block: sb.data_start_block, next_free_block: 129u64, entry_count: sb.entry_count }, 128u64);
+    let _r83 = validate_superblock(&CaFsSuperblock { magic: sb.magic, version: sb.version, total_blocks: sb.total_blocks,
+        data_start_block: sb.data_start_block, next_free_block: 129u64, entry_count: sb.entry_count }, 128u64);
     assert(_r83 == Err(CaFsError::InvalidBlockGeometry));
-    let _r84 = validate_superblock(&CaFsSuperblock { magic: sb.magic, version: sb.version, total_blocks: sb.total_blocks, data_start_block: sb.data_start_block, next_free_block: sb.next_free_block, entry_count: (CAFS_MAX_ENTRIES as u32) + 1u32 }, 128u64);
+    let _r84 = validate_superblock(&CaFsSuperblock { magic: sb.magic, version: sb.version, total_blocks: sb.total_blocks,
+        data_start_block: sb.data_start_block, next_free_block: sb.next_free_block,
+        entry_count: (CAFS_MAX_ENTRIES as u32) + 1u32 }, 128u64);
     assert(_r84 == Err(CaFsError::EntryCountExceedsMax));
 
     let e0 = CaFsFileExtent { active: true, start_block: 8u64, block_count: 2u64, byte_len: 5000u64 };
@@ -873,21 +880,33 @@ pub fn witness_cafs_geometry_validation_overlap_rejection_and_crash_safe_append(
     // NoSpaceLeft, DirectoryFull, FileTooLarge, and [P2-15] superblock checks fail closed
     let _r93 = plan_append_extent(&sb, (128u64 - 14u64) * CAFS_BLOCK_SIZE + 1u64);
     assert(_r93.is_err());
-    let _r94 = plan_append_extent(&CaFsSuperblock { magic: sb.magic, version: sb.version, total_blocks: sb.total_blocks, data_start_block: sb.data_start_block, next_free_block: sb.next_free_block, entry_count: CAFS_MAX_ENTRIES as u32 }, 16u64);
+    let _r94 = plan_append_extent(&CaFsSuperblock { magic: sb.magic, version: sb.version, total_blocks: sb.total_blocks,
+        data_start_block: sb.data_start_block, next_free_block: sb.next_free_block, entry_count: CAFS_MAX_ENTRIES as u32 },
+        16u64);
     assert(_r94.is_err());
     let _r95 = plan_append_extent(&sb, u64::MAX);
     assert(_r95.is_err());
-    let _r96 = validate_cafs_extents(&valid_entries, &CaFsSuperblock { magic: sb.magic, version: sb.version, total_blocks: sb.total_blocks, data_start_block: sb.data_start_block, next_free_block: sb.next_free_block, entry_count: 2u32 });
+    let _r96 = validate_cafs_extents(&valid_entries, &CaFsSuperblock { magic: sb.magic, version: sb.version,
+        total_blocks: sb.total_blocks, data_start_block: sb.data_start_block, next_free_block: sb.next_free_block,
+        entry_count: 2u32 });
     assert(_r96.is_err());
-    let _r97 = validate_cafs_extents(&valid_entries, &CaFsSuperblock { magic: 0u64, version: sb.version, total_blocks: sb.total_blocks, data_start_block: sb.data_start_block, next_free_block: sb.next_free_block, entry_count: sb.entry_count });
+    let _r97 = validate_cafs_extents(&valid_entries, &CaFsSuperblock { magic: 0u64, version: sb.version,
+        total_blocks: sb.total_blocks, data_start_block: sb.data_start_block, next_free_block: sb.next_free_block,
+        entry_count: sb.entry_count });
     assert(_r97.is_err());
-    let _r98 = validate_cafs_extents(&valid_entries, &CaFsSuperblock { magic: sb.magic, version: sb.version, total_blocks: sb.total_blocks, data_start_block: sb.data_start_block, next_free_block: 129u64, entry_count: sb.entry_count });
+    let _r98 = validate_cafs_extents(&valid_entries, &CaFsSuperblock { magic: sb.magic, version: sb.version,
+        total_blocks: sb.total_blocks, data_start_block: sb.data_start_block, next_free_block: 129u64,
+        entry_count: sb.entry_count });
     assert(_r98.is_err());
-    let _r99 = plan_append_extent(&CaFsSuperblock { magic: 0u64, version: sb.version, total_blocks: sb.total_blocks, data_start_block: sb.data_start_block, next_free_block: sb.next_free_block, entry_count: sb.entry_count }, 16u64);
+    let _r99 = plan_append_extent(&CaFsSuperblock { magic: 0u64, version: sb.version, total_blocks: sb.total_blocks,
+        data_start_block: sb.data_start_block, next_free_block: sb.next_free_block, entry_count: sb.entry_count }, 16u64);
     assert(_r99.is_err());
-    let _r100 = plan_append_extent(&CaFsSuperblock { magic: sb.magic, version: sb.version, total_blocks: sb.total_blocks, data_start_block: sb.data_start_block, next_free_block: 129u64, entry_count: sb.entry_count }, 16u64);
+    let _r100 = plan_append_extent(&CaFsSuperblock { magic: sb.magic, version: sb.version, total_blocks: sb.total_blocks,
+        data_start_block: sb.data_start_block, next_free_block: 129u64, entry_count: sb.entry_count }, 16u64);
     assert(_r100.is_err());
-    let _r101 = plan_append_extent(&CaFsSuperblock { magic: sb.magic, version: sb.version, total_blocks: sb.total_blocks, data_start_block: sb.data_start_block, next_free_block: sb.next_free_block, entry_count: (CAFS_MAX_ENTRIES as u32) + 1u32 }, 16u64);
+    let _r101 = plan_append_extent(&CaFsSuperblock { magic: sb.magic, version: sb.version, total_blocks: sb.total_blocks,
+        data_start_block: sb.data_start_block, next_free_block: sb.next_free_block,
+        entry_count: (CAFS_MAX_ENTRIES as u32) + 1u32 }, 16u64);
     assert(_r101.is_err());
 }
 
@@ -965,18 +984,28 @@ pub fn witness_sip_loader_admission_wx_disjointness_and_conflicts() {
     }
 
     // Contract shape, base alignment/overflow, code/world overlap, and existing arena conflict rejections
-    let _r106 = validate_sip_admission(&SipContract { code_len: 0u64, world_arena_pages: c.world_arena_pages, max_stack_bytes: c.max_stack_bytes, required_caps: c.required_caps, step_budget: c.step_budget }, 0x30_0000u64, 0x40_0000u64, &existing);
+    let _r106 = validate_sip_admission(&SipContract { code_len: 0u64, world_arena_pages: c.world_arena_pages,
+        max_stack_bytes: c.max_stack_bytes, required_caps: c.required_caps, step_budget: c.step_budget }, 0x30_0000u64,
+        0x40_0000u64, &existing);
     assert(_r106.is_err());
-    let _r107 = validate_sip_admission(&SipContract { code_len: 4097u64, world_arena_pages: c.world_arena_pages, max_stack_bytes: c.max_stack_bytes, required_caps: c.required_caps, step_budget: c.step_budget }, 0x30_0000u64, 0x40_0000u64, &existing);
+    let _r107 = validate_sip_admission(&SipContract { code_len: 4097u64, world_arena_pages: c.world_arena_pages,
+        max_stack_bytes: c.max_stack_bytes, required_caps: c.required_caps, step_budget: c.step_budget }, 0x30_0000u64,
+        0x40_0000u64, &existing);
     assert(_r107.is_err());
-    let _r108 = validate_sip_admission(&SipContract { code_len: c.code_len, world_arena_pages: 0u32, max_stack_bytes: c.max_stack_bytes, required_caps: c.required_caps, step_budget: c.step_budget }, 0x30_0000u64, 0x40_0000u64, &existing);
+    let _r108 = validate_sip_admission(&SipContract { code_len: c.code_len, world_arena_pages: 0u32,
+        max_stack_bytes: c.max_stack_bytes, required_caps: c.required_caps, step_budget: c.step_budget }, 0x30_0000u64,
+        0x40_0000u64, &existing);
     assert(_r108.is_err());
-    let _r109 = validate_sip_admission(&SipContract { code_len: c.code_len, world_arena_pages: 65u32, max_stack_bytes: c.max_stack_bytes, required_caps: c.required_caps, step_budget: c.step_budget }, 0x30_0000u64, 0x40_0000u64, &existing);
+    let _r109 = validate_sip_admission(&SipContract { code_len: c.code_len, world_arena_pages: 65u32,
+        max_stack_bytes: c.max_stack_bytes, required_caps: c.required_caps, step_budget: c.step_budget }, 0x30_0000u64,
+        0x40_0000u64, &existing);
     assert(_r109.is_err());
     proof {
         assert((0x20u32 & !0x1Fu32) != 0u32) by (bit_vector);
     }
-    let _r110 = validate_sip_admission(&SipContract { code_len: c.code_len, world_arena_pages: c.world_arena_pages, max_stack_bytes: c.max_stack_bytes, required_caps: 0x20u32, step_budget: c.step_budget }, 0x30_0000u64, 0x40_0000u64, &existing);
+    let _r110 = validate_sip_admission(&SipContract { code_len: c.code_len, world_arena_pages: c.world_arena_pages,
+        max_stack_bytes: c.max_stack_bytes, required_caps: 0x20u32, step_budget: c.step_budget }, 0x30_0000u64, 0x40_0000u64,
+        &existing);
     assert(_r110.is_err());
 
     let _r111 = validate_sip_admission(&c, 0u64, 0x40_0000u64, &existing);
@@ -1074,33 +1103,52 @@ pub fn witness_sip_loader_hotswap_subsumption_and_split_brain_rejection() {
     let _r126 = check_hotswap_subsumption(&old_c, &smallest);
     assert(_r126.is_ok());
 
-    let _r127 = check_hotswap_subsumption(&old_c, &SipContract { code_len: old_c.code_len, world_arena_pages: old_c.world_arena_pages, max_stack_bytes: old_c.max_stack_bytes, required_caps: rx_caps, step_budget: old_c.step_budget });
+    let _r127 = check_hotswap_subsumption(&old_c, &SipContract { code_len: old_c.code_len,
+        world_arena_pages: old_c.world_arena_pages, max_stack_bytes: old_c.max_stack_bytes, required_caps: rx_caps,
+        step_budget: old_c.step_budget });
     assert(_r127.is_err());
-    let _r128 = check_hotswap_subsumption(&old_c, &SipContract { code_len: old_c.code_len, world_arena_pages: old_c.world_arena_pages, max_stack_bytes: old_c.max_stack_bytes, required_caps: rw_del, step_budget: old_c.step_budget });
+    let _r128 = check_hotswap_subsumption(&old_c, &SipContract { code_len: old_c.code_len,
+        world_arena_pages: old_c.world_arena_pages, max_stack_bytes: old_c.max_stack_bytes, required_caps: rw_del,
+        step_budget: old_c.step_budget });
     assert(_r128.is_err());
-    let _r129 = check_hotswap_subsumption(&old_c, &SipContract { code_len: old_c.code_len, world_arena_pages: old_c.world_arena_pages, max_stack_bytes: old_c.max_stack_bytes, required_caps: CAP_RIGHT_ALL, step_budget: old_c.step_budget });
+    let _r129 = check_hotswap_subsumption(&old_c, &SipContract { code_len: old_c.code_len,
+        world_arena_pages: old_c.world_arena_pages, max_stack_bytes: old_c.max_stack_bytes, required_caps: CAP_RIGHT_ALL,
+        step_budget: old_c.step_budget });
     assert(_r129.is_err());
 
-    let _r130 = validate_sip_contract(&SipContract { code_len: old_c.code_len, world_arena_pages: old_c.world_arena_pages, max_stack_bytes: 0u32, required_caps: old_c.required_caps, step_budget: old_c.step_budget });
+    let _r130 = validate_sip_contract(&SipContract { code_len: old_c.code_len, world_arena_pages: old_c.world_arena_pages,
+        max_stack_bytes: 0u32, required_caps: old_c.required_caps, step_budget: old_c.step_budget });
     assert(_r130 == Err(SipLoaderError::InvalidStackBound));
-    let _r131 = validate_sip_contract(&SipContract { code_len: old_c.code_len, world_arena_pages: old_c.world_arena_pages, max_stack_bytes: SIP_MAX_STACK_BYTES + 1u32, required_caps: old_c.required_caps, step_budget: old_c.step_budget });
+    let _r131 = validate_sip_contract(&SipContract { code_len: old_c.code_len, world_arena_pages: old_c.world_arena_pages,
+        max_stack_bytes: SIP_MAX_STACK_BYTES + 1u32, required_caps: old_c.required_caps, step_budget: old_c.step_budget });
     assert(_r131 == Err(SipLoaderError::InvalidStackBound));
-    let _r132 = validate_sip_contract(&SipContract { code_len: old_c.code_len, world_arena_pages: old_c.world_arena_pages, max_stack_bytes: old_c.max_stack_bytes, required_caps: old_c.required_caps, step_budget: 0u64 });
+    let _r132 = validate_sip_contract(&SipContract { code_len: old_c.code_len, world_arena_pages: old_c.world_arena_pages,
+        max_stack_bytes: old_c.max_stack_bytes, required_caps: old_c.required_caps, step_budget: 0u64 });
     assert(_r132 == Err(SipLoaderError::InvalidStepBudget));
-    let _r133 = validate_sip_contract(&SipContract { code_len: old_c.code_len, world_arena_pages: old_c.world_arena_pages, max_stack_bytes: old_c.max_stack_bytes, required_caps: old_c.required_caps, step_budget: u64::MAX });
+    let _r133 = validate_sip_contract(&SipContract { code_len: old_c.code_len, world_arena_pages: old_c.world_arena_pages,
+        max_stack_bytes: old_c.max_stack_bytes, required_caps: old_c.required_caps, step_budget: u64::MAX });
     assert(_r133 == Err(SipLoaderError::InvalidStepBudget));
 
-    let _r134 = check_hotswap_subsumption(&old_c, &SipContract { code_len: old_c.code_len, world_arena_pages: old_c.world_arena_pages, max_stack_bytes: 8193u32, required_caps: old_c.required_caps, step_budget: old_c.step_budget });
+    let _r134 = check_hotswap_subsumption(&old_c, &SipContract { code_len: old_c.code_len,
+        world_arena_pages: old_c.world_arena_pages, max_stack_bytes: 8193u32, required_caps: old_c.required_caps,
+        step_budget: old_c.step_budget });
     assert(_r134.is_err());
-    let _r135 = check_hotswap_subsumption(&old_c, &SipContract { code_len: old_c.code_len, world_arena_pages: old_c.world_arena_pages, max_stack_bytes: old_c.max_stack_bytes, required_caps: old_c.required_caps, step_budget: 10_001u64 });
+    let _r135 = check_hotswap_subsumption(&old_c, &SipContract { code_len: old_c.code_len,
+        world_arena_pages: old_c.world_arena_pages, max_stack_bytes: old_c.max_stack_bytes, required_caps: old_c.required_caps,
+        step_budget: 10_001u64 });
     assert(_r135.is_err());
-    let _r136 = check_hotswap_subsumption(&old_c, &SipContract { code_len: old_c.code_len, world_arena_pages: 5u32, max_stack_bytes: old_c.max_stack_bytes, required_caps: old_c.required_caps, step_budget: old_c.step_budget });
+    let _r136 = check_hotswap_subsumption(&old_c, &SipContract { code_len: old_c.code_len, world_arena_pages: 5u32,
+        max_stack_bytes: old_c.max_stack_bytes, required_caps: old_c.required_caps, step_budget: old_c.step_budget });
     assert(_r136.is_err());
-    let _r137 = check_hotswap_subsumption(&old_c, &SipContract { code_len: 0u64, world_arena_pages: old_c.world_arena_pages, max_stack_bytes: old_c.max_stack_bytes, required_caps: old_c.required_caps, step_budget: old_c.step_budget });
+    let _r137 = check_hotswap_subsumption(&old_c, &SipContract { code_len: 0u64, world_arena_pages: old_c.world_arena_pages,
+        max_stack_bytes: old_c.max_stack_bytes, required_caps: old_c.required_caps, step_budget: old_c.step_budget });
     assert(_r137.is_err());
-    let _r138 = check_hotswap_subsumption(&old_c, &SipContract { code_len: old_c.code_len, world_arena_pages: old_c.world_arena_pages, max_stack_bytes: old_c.max_stack_bytes, required_caps: 0x40u32, step_budget: old_c.step_budget });
+    let _r138 = check_hotswap_subsumption(&old_c, &SipContract { code_len: old_c.code_len,
+        world_arena_pages: old_c.world_arena_pages, max_stack_bytes: old_c.max_stack_bytes, required_caps: 0x40u32,
+        step_budget: old_c.step_budget });
     assert(_r138.is_err());
-    let _r139 = check_hotswap_subsumption(&SipContract { code_len: old_c.code_len, world_arena_pages: 0u32, max_stack_bytes: old_c.max_stack_bytes, required_caps: old_c.required_caps, step_budget: old_c.step_budget }, &smaller);
+    let _r139 = check_hotswap_subsumption(&SipContract { code_len: old_c.code_len, world_arena_pages: 0u32,
+        max_stack_bytes: old_c.max_stack_bytes, required_caps: old_c.required_caps, step_budget: old_c.step_budget }, &smaller);
     assert(_r139.is_err());
 
     // Exhaustive 4x4 migration state machine verification
@@ -1255,11 +1303,15 @@ fn helper_mesh_proto_negative_controls() {
     // Encode fails closed without mutating `untouched`
     let mut untouched: [u8; 24] = [0x55u8; 24];
     let ghost snap_u = untouched@;
-    let _r173 = encode_mesh_header(&MeshHeader { op: hdr.op, src_node: hdr.src_node, dst_node: hdr.dst_node, hop_count: 9u8, cap_rights: hdr.cap_rights, seq: hdr.seq, payload_len: hdr.payload_len }, &mut untouched);
+    let _r173 = encode_mesh_header(&MeshHeader { op: hdr.op, src_node: hdr.src_node, dst_node: hdr.dst_node, hop_count: 9u8,
+        cap_rights: hdr.cap_rights, seq: hdr.seq, payload_len: hdr.payload_len }, &mut untouched);
     assert(_r173.is_err());
-    let _r174 = encode_mesh_header(&MeshHeader { op: hdr.op, src_node: hdr.src_node, dst_node: hdr.dst_node, hop_count: hdr.hop_count, cap_rights: 0x20u32, seq: hdr.seq, payload_len: hdr.payload_len }, &mut untouched);
+    let _r174 = encode_mesh_header(&MeshHeader { op: hdr.op, src_node: hdr.src_node, dst_node: hdr.dst_node,
+        hop_count: hdr.hop_count, cap_rights: 0x20u32, seq: hdr.seq, payload_len: hdr.payload_len }, &mut untouched);
     assert(_r174.is_err());
-    let _r175 = encode_mesh_header(&MeshHeader { op: hdr.op, src_node: hdr.src_node, dst_node: hdr.dst_node, hop_count: hdr.hop_count, cap_rights: hdr.cap_rights, seq: hdr.seq, payload_len: MESH_MAX_PAYLOAD_BYTES + 1u32 }, &mut untouched);
+    let _r175 = encode_mesh_header(&MeshHeader { op: hdr.op, src_node: hdr.src_node, dst_node: hdr.dst_node,
+        hop_count: hdr.hop_count, cap_rights: hdr.cap_rights, seq: hdr.seq, payload_len: MESH_MAX_PAYLOAD_BYTES + 1u32 },
+        &mut untouched);
     assert(_r175.is_err());
     assert(untouched@ == snap_u);
 
@@ -1990,15 +2042,19 @@ fn helper_store_link_trampolines_base_and_hotswap() {
         assert((0b1111u64 & !0b0111u64) != 0u64) by (bit_vector);
     }
     let upgraded: [StoreCasEntryRecord; 3] = [
-        StoreCasEntryRecord { contract_id: e0.contract_id, slot_index: 0u32, body_offset: 96u32, body_len: 12u32, stack_bound_bytes: 64u32, cap_mask: 0b0011u64 },
-        StoreCasEntryRecord { contract_id: e1.contract_id, slot_index: 1u32, body_offset: 112u32, body_len: 12u32, stack_bound_bytes: 64u32, cap_mask: 0b0001u64 },
-        StoreCasEntryRecord { contract_id: ContractId256 { w0: 3u64, w1: 0u64, w2: 0u64, w3: 0u64 }, slot_index: 2u32, body_offset: 128u32, body_len: 8u32, stack_bound_bytes: 32u32, cap_mask: 0b0001u64 },
+        StoreCasEntryRecord { contract_id: e0.contract_id, slot_index: 0u32, body_offset: 96u32, body_len: 12u32,
+            stack_bound_bytes: 64u32, cap_mask: 0b0011u64 },
+        StoreCasEntryRecord { contract_id: e1.contract_id, slot_index: 1u32, body_offset: 112u32, body_len: 12u32,
+            stack_bound_bytes: 64u32, cap_mask: 0b0001u64 },
+        StoreCasEntryRecord { contract_id: ContractId256 { w0: 3u64, w1: 0u64, w2: 0u64, w3: 0u64 }, slot_index: 2u32,
+            body_offset: 128u32, body_len: 8u32, stack_bound_bytes: 32u32, cap_mask: 0b0001u64 },
     ];
     let r_up = check_store_hotswap_subsumption(&upgraded, &entries);
     assert(r_up.is_ok());
 
     let bad_cap: [StoreCasEntryRecord; 2] = [
-        StoreCasEntryRecord { contract_id: e0.contract_id, slot_index: 0u32, body_offset: 96u32, body_len: 12u32, stack_bound_bytes: 64u32, cap_mask: 0b1111u64 },
+        StoreCasEntryRecord { contract_id: e0.contract_id, slot_index: 0u32, body_offset: 96u32, body_len: 12u32,
+            stack_bound_bytes: 64u32, cap_mask: 0b1111u64 },
         e1,
     ];
     let r_bc = check_store_hotswap_subsumption(&bad_cap, &entries);
@@ -3043,11 +3099,23 @@ pub fn witness_ceremony_journal_core_forward_burn_and_anti_reuse_rejection() {
             }));
 
     // Gap > 1, rollback, and chain link tamper MUST fail closed
-    let _r430 = decide_ceremony_forward_burn(CeremonyRecoveryInput { journal_next_leaf: 5u32, state_next_leaf: one_step.state_next_leaf, max_leaves: one_step.max_leaves, has_tail_entry: one_step.has_tail_entry, tail_reserved_leaf: one_step.tail_reserved_leaf, state_chain_matches_journal: one_step.state_chain_matches_journal, tail_prev_chain_matches_state: one_step.tail_prev_chain_matches_state, tail_chain_matches_journal: one_step.tail_chain_matches_journal });
+    let _r430 = decide_ceremony_forward_burn(CeremonyRecoveryInput { journal_next_leaf: 5u32,
+        state_next_leaf: one_step.state_next_leaf, max_leaves: one_step.max_leaves, has_tail_entry: one_step.has_tail_entry,
+        tail_reserved_leaf: one_step.tail_reserved_leaf, state_chain_matches_journal: one_step.state_chain_matches_journal,
+        tail_prev_chain_matches_state: one_step.tail_prev_chain_matches_state,
+        tail_chain_matches_journal: one_step.tail_chain_matches_journal });
     assert(_r430.is_err());
-    let _r431 = decide_ceremony_forward_burn(CeremonyRecoveryInput { state_next_leaf: 5u32, journal_next_leaf: 4u32, max_leaves: one_step.max_leaves, has_tail_entry: one_step.has_tail_entry, tail_reserved_leaf: one_step.tail_reserved_leaf, state_chain_matches_journal: one_step.state_chain_matches_journal, tail_prev_chain_matches_state: one_step.tail_prev_chain_matches_state, tail_chain_matches_journal: one_step.tail_chain_matches_journal });
+    let _r431 = decide_ceremony_forward_burn(CeremonyRecoveryInput { state_next_leaf: 5u32, journal_next_leaf: 4u32,
+        max_leaves: one_step.max_leaves, has_tail_entry: one_step.has_tail_entry, tail_reserved_leaf: one_step.tail_reserved_leaf,
+        state_chain_matches_journal: one_step.state_chain_matches_journal,
+        tail_prev_chain_matches_state: one_step.tail_prev_chain_matches_state,
+        tail_chain_matches_journal: one_step.tail_chain_matches_journal });
     assert(_r431.is_err());
-    let _r432 = decide_ceremony_forward_burn(CeremonyRecoveryInput { tail_prev_chain_matches_state: false, state_next_leaf: one_step.state_next_leaf, journal_next_leaf: one_step.journal_next_leaf, max_leaves: one_step.max_leaves, has_tail_entry: one_step.has_tail_entry, tail_reserved_leaf: one_step.tail_reserved_leaf, state_chain_matches_journal: one_step.state_chain_matches_journal, tail_chain_matches_journal: one_step.tail_chain_matches_journal });
+    let _r432 = decide_ceremony_forward_burn(CeremonyRecoveryInput { tail_prev_chain_matches_state: false,
+        state_next_leaf: one_step.state_next_leaf, journal_next_leaf: one_step.journal_next_leaf, max_leaves: one_step.max_leaves,
+        has_tail_entry: one_step.has_tail_entry, tail_reserved_leaf: one_step.tail_reserved_leaf,
+        state_chain_matches_journal: one_step.state_chain_matches_journal,
+        tail_chain_matches_journal: one_step.tail_chain_matches_journal });
     assert(_r432.is_err());
 
     // 2-level HSS 1-step forward-burn across level-1 rollover

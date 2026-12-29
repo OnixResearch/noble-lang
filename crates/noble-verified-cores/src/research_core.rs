@@ -65,7 +65,8 @@ pub fn check_certify_and_equiv_gate(
         ensures
             res.is_ok() <==> spec_rwkv_tensor_ok(dim, layers, max_dim, max_abs_err_ulps, max_allowed_ulps),
             res == Ok::<(), ResearchCoreError>(()) <==> spec_rwkv_tensor_ok(dim, layers, max_dim, max_abs_err_ulps, max_allowed_ulps),
-            res == Err::<(), ResearchCoreError>(ResearchCoreError::TensorShapeOrErrorBoundExceeded) <==> !spec_rwkv_tensor_ok(dim, layers, max_dim, max_abs_err_ulps, max_allowed_ulps),
+            res == Err::<(), ResearchCoreError>(ResearchCoreError::TensorShapeOrErrorBoundExceeded)
+                <==> !spec_rwkv_tensor_ok(dim, layers, max_dim, max_abs_err_ulps, max_allowed_ulps),
     )
 )]
 pub fn check_rwkv_tensor_shape_and_error_bound(

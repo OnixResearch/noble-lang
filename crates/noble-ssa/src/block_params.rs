@@ -513,7 +513,10 @@ fn parse_branch_target(raw: &str, line_no: usize) -> Result<BpBranchTarget, Bloc
             ));
         }
         let label = parse_label_name(s[..open].trim(), line_no)?;
-        let args = parse_operand_list(&s[open.saturating_add(1)..(s.len()).saturating_sub(1)], line_no)?;
+        let args = parse_operand_list(
+            &s[open.saturating_add(1)..(s.len()).saturating_sub(1)],
+            line_no,
+        )?;
         Ok(BpBranchTarget { label, args })
     } else {
         let label = parse_label_name(s, line_no)?;
@@ -603,11 +606,17 @@ fn parse_fn_header(
             format!("line {line_no}: invalid function name `{fn_name}`"),
         ));
     }
-    let params = parse_param_list(&sig_part[open.saturating_add(1)..(sig_part.len()).saturating_sub(1)], line_no)?;
+    let params = parse_param_list(
+        &sig_part[open.saturating_add(1)..(sig_part.len()).saturating_sub(1)],
+        line_no,
+    )?;
     Ok((fn_name.to_string(), params, ret_ty))
 }
 
-fn parse_block_header(line: &str, line_no: usize) -> Result<(String, Vec<BpParam>), BlockParamError> {
+fn parse_block_header(
+    line: &str,
+    line_no: usize,
+) -> Result<(String, Vec<BpParam>), BlockParamError> {
     let Some(head) = line.strip_suffix(':') else {
         return Err(BlockParamError::new(
             E_BP_PARSE_ERROR,
@@ -623,7 +632,10 @@ fn parse_block_header(line: &str, line_no: usize) -> Result<(String, Vec<BpParam
             ));
         }
         let label = parse_label_name(head[..open].trim(), line_no)?;
-        let params = parse_param_list(&head[open.saturating_add(1)..(head.len()).saturating_sub(1)], line_no)?;
+        let params = parse_param_list(
+            &head[open.saturating_add(1)..(head.len()).saturating_sub(1)],
+            line_no,
+        )?;
         Ok((label, params))
     } else {
         let label = parse_label_name(head, line_no)?;
@@ -1019,9 +1031,12 @@ pub fn validate_block_param_fn(
     }
 
     // 1. Collect function parameters and check duplicates.
-    let max_defs = params
-        .len()
-        .saturating_add(blocks.iter().map(|b| b.params.len().saturating_add(b.insts.len())).sum());
+    let max_defs = params.len().saturating_add(
+        blocks
+            .iter()
+            .map(|b| b.params.len().saturating_add(b.insts.len()))
+            .sum(),
+    );
     let mut def_sites: BTreeMap<String, DefSite> = BTreeMap::new();
     let mut var_types: BTreeMap<String, BpType> = BTreeMap::new();
     for BpParam { name, ty } in params {
@@ -1086,7 +1101,13 @@ pub fn validate_block_param_fn(
                     format!("block `{label}`: duplicate SSA definition `{dst}`"),
                 ));
             }
-            def_sites.insert(dst.clone(), DefSite::Inst { block_idx, inst_idx });
+            def_sites.insert(
+                dst.clone(),
+                DefSite::Inst {
+                    block_idx,
+                    inst_idx,
+                },
+            );
             let dst_ty = match kind {
                 BpInstKind::Const { value: _ } => BpType::I64,
                 BpInstKind::Mov { src } => match src {
@@ -1393,9 +1414,8 @@ fn encode_branch_target(
         ));
     };
     encode_u32(buf, bb_id);
-    let args_len = u32::try_from(args.len()).map_err(|_| {
-        BlockParamError::new(E_BP_PARSE_ERROR, "branch argument count exceeds u32")
-    })?;
+    let args_len = u32::try_from(args.len())
+        .map_err(|_| BlockParamError::new(E_BP_PARSE_ERROR, "branch argument count exceeds u32"))?;
     encode_u32(buf, args_len);
     let mut rendered_args = Vec::with_capacity(args.len());
     for arg in args {
@@ -1410,7 +1430,18 @@ pub fn block_param_hash_report(
     func: &BlockParamFn,
 ) -> Result<BlockParamHashReport, BlockParamError> {
     let validated = validate_block_param_fn(func)?;
-    if noble_verified_cores::ssa_core::check_block_param_arity_and_types(func.params.len() as u32, func.params.len() as u32, true).is_err() { return Err(BlockParamError::new("E_BP_MISMATCH", "block param parity check failed")); }
+    if noble_verified_cores::ssa_core::check_block_param_arity_and_types(
+        func.params.len() as u32,
+        func.params.len() as u32,
+        true,
+    )
+    .is_err()
+    {
+        return Err(BlockParamError::new(
+            "E_BP_MISMATCH",
+            "block param parity check failed",
+        ));
+    }
     let BlockParamFn {
         name: _,
         params,
@@ -1424,9 +1455,8 @@ pub fn block_param_hash_report(
         .iter()
         .enumerate()
         .map(|(canon_idx, &orig_idx)| {
-            let id = u32::try_from(canon_idx).map_err(|_| {
-                BlockParamError::new(E_BP_PARSE_ERROR, "block count exceeds u32")
-            })?;
+            let id = u32::try_from(canon_idx)
+                .map_err(|_| BlockParamError::new(E_BP_PARSE_ERROR, "block count exceeds u32"))?;
             Ok((blocks[orig_idx].label.clone(), id))
         })
         .collect::<Result<_, BlockParamError>>()?;
@@ -1434,14 +1464,16 @@ pub fn block_param_hash_report(
     let mut bytes: Vec<u8> = Vec::with_capacity(256);
     bytes.extend_from_slice(MAGIC_HEADER);
     bytes.push(ret_ty.tag());
-    let params_len = u32::try_from(params.len()).map_err(|_| {
-        BlockParamError::new(E_BP_PARSE_ERROR, "parameter count exceeds u32")
-    })?;
+    let params_len = u32::try_from(params.len())
+        .map_err(|_| BlockParamError::new(E_BP_PARSE_ERROR, "parameter count exceeds u32"))?;
     encode_u32(&mut bytes, params_len);
 
-    let max_canon_vars = params
-        .len()
-        .saturating_add(blocks.iter().map(|b| b.params.len().saturating_add(b.insts.len())).sum());
+    let max_canon_vars = params.len().saturating_add(
+        blocks
+            .iter()
+            .map(|b| b.params.len().saturating_add(b.insts.len()))
+            .sum(),
+    );
     let mut canon_vars: BTreeMap<String, u32> = BTreeMap::new();
     let mut next_var: u32 = 0;
 
@@ -1464,9 +1496,8 @@ pub fn block_param_hash_report(
         ret_ty.as_str()
     ));
 
-    let reachable_len = u32::try_from(reachable_order.len()).map_err(|_| {
-        BlockParamError::new(E_BP_PARSE_ERROR, "reachable block count exceeds u32")
-    })?;
+    let reachable_len = u32::try_from(reachable_order.len())
+        .map_err(|_| BlockParamError::new(E_BP_PARSE_ERROR, "reachable block count exceeds u32"))?;
     encode_u32(&mut bytes, reachable_len);
 
     for (canon_bb_id, &orig_idx) in reachable_order.iter().enumerate() {
@@ -1497,10 +1528,7 @@ pub fn block_param_hash_report(
         if rendered_bparams.is_empty() {
             ir_lines.push(format!("bb{canon_bb_id}:"));
         } else {
-            ir_lines.push(format!(
-                "bb{canon_bb_id}({}):",
-                rendered_bparams.join(", ")
-            ));
+            ir_lines.push(format!("bb{canon_bb_id}({}):", rendered_bparams.join(", ")));
         }
 
         let insts_len = u32::try_from(insts.len()).map_err(|_| {
@@ -1550,12 +1578,8 @@ pub fn block_param_hash_report(
         match term {
             BpTerminator::Br { target } => {
                 bytes.push(TAG_TERM_BR);
-                let rt = encode_branch_target(
-                    &mut bytes,
-                    target,
-                    &label_to_canon_block,
-                    &canon_vars,
-                )?;
+                let rt =
+                    encode_branch_target(&mut bytes, target, &label_to_canon_block, &canon_vars)?;
                 ir_lines.push(format!("  br {rt}"));
             }
             BpTerminator::Cbr {
@@ -2210,4 +2234,3 @@ pub fn eval_flat_lowered_fn(
 // ---------------------------------------------------------------------------
 // Comprehensive Unit Tests (`>= 12` tests)
 // ---------------------------------------------------------------------------
-

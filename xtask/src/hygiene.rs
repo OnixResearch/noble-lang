@@ -23,8 +23,12 @@ pub const PCC_NON_WS_BYTES_CEILING: usize = 0;
 pub const UNVERIFIED_TCB_NON_WS_BYTES_CEILING: usize = 0;
 const UNVERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[];
 /// Fully Verus-verified (`verus --no-cheating`, `entire_crate=true`) `#![no_std]` TCB crates
-/// whose source files remain continuously audited for anti-line-packing (`max_code_line <= 160`).
+/// whose source files remain continuously audited for anti-line-packing
+/// (`max_code_line <= 160`, `line_packing == 0`).
 const VERUS_VERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[
+    "crates/noble-pcc-core/src",
+    "crates/noble-pcc-elf-core/src",
+    "crates/noble-verified-cores/src",
     "crates/noble-verify-core/src",
     "crates/noble-ssa-ast/src",
     "crates/noble-pcc/src",

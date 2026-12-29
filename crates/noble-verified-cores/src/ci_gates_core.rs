@@ -87,7 +87,8 @@ pub fn check_baseline_manifest_parity(
         ensures
             res.is_ok() <==> spec_lap_and_parser_clean(forbidden_raw_count, catchall_count, allow_count),
             res == Ok::<(), CiGatesCoreError>(()) <==> spec_lap_and_parser_clean(forbidden_raw_count, catchall_count, allow_count),
-            res == Err::<(), CiGatesCoreError>(CiGatesCoreError::LapOrParserAuditFailed) <==> !spec_lap_and_parser_clean(forbidden_raw_count, catchall_count, allow_count),
+            res == Err::<(), CiGatesCoreError>(CiGatesCoreError::LapOrParserAuditFailed)
+                <==> !spec_lap_and_parser_clean(forbidden_raw_count, catchall_count, allow_count),
     )
 )]
 pub fn check_parser_refinement_and_lap_audit(
@@ -109,7 +110,8 @@ pub fn check_parser_refinement_and_lap_audit(
         ensures
             res.is_ok() <==> spec_routes_and_dups_clean(dup_decl_count, unbound_routes, uncovered_routes),
             res == Ok::<(), CiGatesCoreError>(()) <==> spec_routes_and_dups_clean(dup_decl_count, unbound_routes, uncovered_routes),
-            res == Err::<(), CiGatesCoreError>(CiGatesCoreError::LeanDupOrRouteUnbound) <==> !spec_routes_and_dups_clean(dup_decl_count, unbound_routes, uncovered_routes),
+            res == Err::<(), CiGatesCoreError>(CiGatesCoreError::LeanDupOrRouteUnbound)
+                <==> !spec_routes_and_dups_clean(dup_decl_count, unbound_routes, uncovered_routes),
     )
 )]
 pub fn check_lean_dup_and_route_binding(
@@ -153,7 +155,8 @@ pub fn check_dossier_and_release_claims_gate(
         ensures
             res.is_ok() <==> spec_tcb_ledger_ok(actual_loc, ceiling_loc, rules_failed, lock_ok),
             res == Ok::<(), CiGatesCoreError>(()) <==> spec_tcb_ledger_ok(actual_loc, ceiling_loc, rules_failed, lock_ok),
-            res == Err::<(), CiGatesCoreError>(CiGatesCoreError::TcbFootprintOrLedgerFailed) <==> !spec_tcb_ledger_ok(actual_loc, ceiling_loc, rules_failed, lock_ok),
+            res == Err::<(), CiGatesCoreError>(CiGatesCoreError::TcbFootprintOrLedgerFailed)
+                <==> !spec_tcb_ledger_ok(actual_loc, ceiling_loc, rules_failed, lock_ok),
     )
 )]
 pub fn check_tcb_footprint_and_ledger_ratchet(

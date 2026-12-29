@@ -71,7 +71,9 @@ fn blake3_domain_bytes(domain: &str, data: &[u8]) -> [u8; 32] {
 
 fn push_len_u32(val: usize, label: &str, out: &mut Vec<u8>) -> Result<(), OsTypeError> {
     let narrow = u32::try_from(val).map_err(|_| {
-        OsTypeError::InvalidRoleRule(format!("canonical encoding length {label}={val} exceeds u32"))
+        OsTypeError::InvalidRoleRule(format!(
+            "canonical encoding length {label}={val} exceeds u32"
+        ))
     })?;
     out.extend_from_slice(&narrow.to_le_bytes());
     Ok(())
@@ -237,8 +239,8 @@ impl SwImportId {
     ) -> Result<DerivedImportParts, OsTypeError> {
         contract.validate_against_program(child_prog)?;
         owned_effects.validate()?;
-        let canonical_child_prog_blake3 =
-            compute_portable_store_world_prog_blake3(child_prog).map_err(|e| {
+        let canonical_child_prog_blake3 = compute_portable_store_world_prog_blake3(child_prog)
+            .map_err(|e| {
                 OsTypeError::InvalidRoleRule(format!(
                     "failed computing portable StoreWorld program hash: {e}"
                 ))
@@ -549,7 +551,10 @@ impl PermitProductionSpec {
                             "PermitProductionSpec required_op_const arg_idx {op_arg_idx} >= arity {arity}"
                         )));
                     }
-                    if !matches!(param_kinds.get(*op_arg_idx), Some(ParamContractKind::Scalar)) {
+                    if !matches!(
+                        param_kinds.get(*op_arg_idx),
+                        Some(ParamContractKind::Scalar)
+                    ) {
                         return Err(OsTypeError::InvalidRoleRule(format!(
                             "PermitProductionSpec required_op_const arg_idx {op_arg_idx} must be Scalar"
                         )));
@@ -605,7 +610,10 @@ impl PermitProductionSpec {
                             "PermitProductionSpec required_op_const arg_idx {op_arg_idx} >= arity {arity}"
                         )));
                     }
-                    if !matches!(param_kinds.get(*op_arg_idx), Some(ParamContractKind::Scalar)) {
+                    if !matches!(
+                        param_kinds.get(*op_arg_idx),
+                        Some(ParamContractKind::Scalar)
+                    ) {
                         return Err(OsTypeError::InvalidRoleRule(format!(
                             "PermitProductionSpec required_op_const arg_idx {op_arg_idx} must be Scalar"
                         )));
@@ -1004,7 +1012,8 @@ impl OwnedEffectSet {
         let sorted_regions: BTreeSet<&ProtectedRegionSpec> = owned_regions.iter().collect();
         let sorted_exported: BTreeSet<&PermitKind> = exported_permits.iter().collect();
         let sorted_consumed: BTreeSet<&PermitKind> = consumed_permits.iter().collect();
-        let sorted_auths: BTreeSet<&str> = required_authorities.iter().map(String::as_str).collect();
+        let sorted_auths: BTreeSet<&str> =
+            required_authorities.iter().map(String::as_str).collect();
 
         let mut buf = Vec::with_capacity(128);
         buf.push(u8::from(*allows_mmio_volatile));
@@ -1133,9 +1142,8 @@ impl ExactImportCatalog {
             ));
         }
         let parts = SwImportId::derive_with_parts(child_prog, &contract, &owned_effects)?;
-        let legacy_v1_ssa = Blake3Hex::parse(child_prog.ssa_blake3()).map_err(|e| {
-            OsTypeError::InvalidRoleRule(format!("invalid child ssa_blake3: {e}"))
-        })?;
+        let legacy_v1_ssa = Blake3Hex::parse(child_prog.ssa_blake3())
+            .map_err(|e| OsTypeError::InvalidRoleRule(format!("invalid child ssa_blake3: {e}")))?;
         let entry = SwImportEntry {
             import_id: parts.import_id,
             diagnostic_label: label,
@@ -1187,7 +1195,11 @@ impl ExactImportCatalog {
 
     /// Record a known legacy v1 machine-code hash (`raw_text_blake3` / `text_blake3`) strictly
     /// for explicit wrong-domain rejection diagnostics.
-    pub fn record_legacy_wrong_domain_hash(&mut self, digest: Blake3Hex, domain_label: &'static str) {
+    pub fn record_legacy_wrong_domain_hash(
+        &mut self,
+        digest: Blake3Hex,
+        domain_label: &'static str,
+    ) {
         self.wrong_domain_digests
             .insert(digest.as_str().to_string(), domain_label);
     }
@@ -1263,10 +1275,19 @@ pub struct ArenaSubregion {
 /// Role of each entry parameter (`0..arity`) of an OS node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParamRole {
-    Scalar { min: u64, max: u64 },
-    ScratchBuffer { len_bytes: u64, writable: bool },
+    Scalar {
+        min: u64,
+        max: u64,
+    },
+    ScratchBuffer {
+        len_bytes: u64,
+        writable: bool,
+    },
     ProtectedRegion(ProtectedRegionSpec),
-    WorldArena { len_bytes: u64, subregions: Vec<ArenaSubregion> },
+    WorldArena {
+        len_bytes: u64,
+        subregions: Vec<ArenaSubregion>,
+    },
 }
 
 /// Required protected sink binding for a [`NodeRole::Composite`].
@@ -1540,7 +1561,10 @@ pub struct U64Range {
 }
 
 impl U64Range {
-    pub const TOP: Self = Self { lo: 0, hi: u64::MAX };
+    pub const TOP: Self = Self {
+        lo: 0,
+        hi: u64::MAX,
+    };
 
     pub const fn exact(v: u64) -> Self {
         Self { lo: v, hi: v }
@@ -1883,12 +1907,7 @@ impl<'a> CheckContext<'a> {
         env.buffer_epochs.insert(base_id, ep);
     }
 
-    fn invalidate_mailbox_overlap(
-        env: &mut FlowEnv,
-        base_id: u32,
-        write_lo: u128,
-        write_hi: u128,
-    ) {
+    fn invalidate_mailbox_overlap(env: &mut FlowEnv, base_id: u32, write_lo: u128, write_hi: u128) {
         env.mailbox_permits.retain(|m| {
             if m.base_id != base_id {
                 return true;
@@ -1981,14 +2000,14 @@ impl<'a> CheckContext<'a> {
                     | (_, Some(PermitLifecycle::InvalidatedByFailure)) => {
                         PermitLifecycle::InvalidatedByFailure
                     }
-                    (Some(PermitLifecycle::CheckedLive(ga)), Some(PermitLifecycle::CheckedLive(gb)))
-                        if ga == gb =>
-                    {
-                        PermitLifecycle::CheckedLive(ga.clone())
-                    }
-                    (Some(PermitLifecycle::CheckedLive(ga)), Some(PermitLifecycle::CheckedLive(_))) => {
-                        PermitLifecycle::CheckedLive(ga.clone())
-                    }
+                    (
+                        Some(PermitLifecycle::CheckedLive(ga)),
+                        Some(PermitLifecycle::CheckedLive(gb)),
+                    ) if ga == gb => PermitLifecycle::CheckedLive(ga.clone()),
+                    (
+                        Some(PermitLifecycle::CheckedLive(ga)),
+                        Some(PermitLifecycle::CheckedLive(_)),
+                    ) => PermitLifecycle::CheckedLive(ga.clone()),
                     _ => PermitLifecycle::Unchecked,
                 };
                 (pid, joined)
@@ -2026,7 +2045,11 @@ impl<'a> CheckContext<'a> {
         let mailbox_word_ranges: BTreeMap<(u32, u64), U64Range> = a
             .mailbox_word_ranges
             .iter()
-            .filter_map(|(&key, &ra)| b.mailbox_word_ranges.get(&key).map(|&rb| (key, ra.join(rb))))
+            .filter_map(|(&key, &ra)| {
+                b.mailbox_word_ranges
+                    .get(&key)
+                    .map(|&rb| (key, ra.join(rb)))
+            })
             .collect();
 
         let mut joined = FlowEnv {
@@ -2263,11 +2286,9 @@ impl<'a> CheckContext<'a> {
                 slice_start: _,
                 slice_end: _,
                 offset_range: _,
-            } => {
-                Err(OsTypeError::ProvenanceViolation(format!(
-                    "pointer arithmetic on opaque protected-region handle `{region_id}` is forbidden"
-                )))
-            }
+            } => Err(OsTypeError::ProvenanceViolation(format!(
+                "pointer arithmetic on opaque protected-region handle `{region_id}` is forbidden"
+            ))),
             ValueProvenance::ScratchPtr {
                 base_id,
                 writable,
@@ -2364,7 +2385,9 @@ impl<'a> CheckContext<'a> {
                                     })
                                 }
                                 ArenaSubregionKind::Protected(spec) => {
-                                    if self.owns_protected_region(&spec.authority_id, &spec.region_id) {
+                                    if self
+                                        .owns_protected_region(&spec.authority_id, &spec.region_id)
+                                    {
                                         Ok(ValueProvenance::ProtectedPtr {
                                             base_id: *base_id,
                                             region_id: spec.region_id.clone(),
@@ -2553,7 +2576,10 @@ impl<'a> CheckContext<'a> {
             match op {
                 ScalarBinOp::Ult => {
                     if c > 0 {
-                        if let Some(r) = lr.intersect(U64Range { lo: 0, hi: c.saturating_sub(1) }) {
+                        if let Some(r) = lr.intersect(U64Range {
+                            lo: 0,
+                            hi: c.saturating_sub(1),
+                        }) {
                             fact.then_scalar.push(ScalarRefine {
                                 slot: lhs_idx,
                                 expected_value_id: lhs.value_id,
@@ -2606,7 +2632,10 @@ impl<'a> CheckContext<'a> {
                 }
                 ScalarBinOp::Ule if c > 0 => {
                     // c <= rhs => else has rhs < c
-                    if let Some(r) = rr.intersect(U64Range { lo: 0, hi: c.saturating_sub(1) }) {
+                    if let Some(r) = rr.intersect(U64Range {
+                        lo: 0,
+                        hi: c.saturating_sub(1),
+                    }) {
                         fact.else_scalar.push(ScalarRefine {
                             slot: rhs_idx,
                             expected_value_id: rhs.value_id,
@@ -3063,8 +3092,7 @@ impl<'a> CheckContext<'a> {
         // 1. Validate every argument's provenance, region ownership, bounds (before wrap!), and
         //    collect buffer views for pairwise disjoint writable borrow checking.
         let mut views: Vec<(usize, u32, bool, u128, u128)> = Vec::with_capacity(args.len());
-        for (i, (&arg_slot, param_kind)) in
-            args.iter().zip(contract.param_kinds.iter()).enumerate()
+        for (i, (&arg_slot, param_kind)) in args.iter().zip(contract.param_kinds.iter()).enumerate()
         {
             let prov = &env.slots[arg_slot].prov;
             match param_kind {
@@ -3078,13 +3106,23 @@ impl<'a> CheckContext<'a> {
                     }
                 },
                 ParamContractKind::ReadableBuffer { byte_len } => {
-                    let (base_id, lo, hi) =
-                        extract_buffer_call_view(prov, *byte_len, false, entry.diagnostic_label(), i)?;
+                    let (base_id, lo, hi) = extract_buffer_call_view(
+                        prov,
+                        *byte_len,
+                        false,
+                        entry.diagnostic_label(),
+                        i,
+                    )?;
                     views.push((i, base_id, false, lo, hi));
                 }
                 ParamContractKind::WritableBuffer { byte_len } => {
-                    let (base_id, lo, hi) =
-                        extract_buffer_call_view(prov, *byte_len, true, entry.diagnostic_label(), i)?;
+                    let (base_id, lo, hi) = extract_buffer_call_view(
+                        prov,
+                        *byte_len,
+                        true,
+                        entry.diagnostic_label(),
+                        i,
+                    )?;
                     views.push((i, base_id, true, lo, hi));
                 }
                 ParamContractKind::ProtectedRegion(req_spec) => match prov {
@@ -3380,29 +3418,31 @@ impl<'a> CheckContext<'a> {
         env: &mut FlowEnv,
     ) -> Result<(), OsTypeError> {
         let permit_slot = args[spec.permit_arg_idx];
-        let (permit_id, kind, authority_import_id, authority_id, producer_call_site) =
-            match &env.slots[permit_slot].prov {
-                ValueProvenance::Permit {
-                    permit_id,
-                    kind,
-                    authority_import_id,
-                    authority_id,
-                    source_call_site,
-                    checked_success: _,
-                } => (
-                    *permit_id,
-                    kind.clone(),
-                    *authority_import_id,
-                    authority_id.clone(),
-                    *source_call_site,
-                ),
-                other => {
-                    return Err(OsTypeError::ForgedPermit(format!(
+        let (permit_id, kind, authority_import_id, authority_id, producer_call_site) = match &env
+            .slots[permit_slot]
+            .prov
+        {
+            ValueProvenance::Permit {
+                permit_id,
+                kind,
+                authority_import_id,
+                authority_id,
+                source_call_site,
+                checked_success: _,
+            } => (
+                *permit_id,
+                kind.clone(),
+                *authority_import_id,
+                authority_id.clone(),
+                *source_call_site,
+            ),
+            other => {
+                return Err(OsTypeError::ForgedPermit(format!(
                         "protected sink `{sink_label}` arg {} requires affine {:?} permit from authority `{}`, got forged non-permit value ({other:?})",
                         spec.permit_arg_idx, spec.required_kind, spec.required_authority_id
                     )));
-                }
-            };
+            }
+        };
 
         if kind != spec.required_kind {
             return Err(OsTypeError::ForgedPermit(format!(
@@ -3630,8 +3670,11 @@ impl<'a> CheckContext<'a> {
             }
 
             if pass >= 1 {
-                for (slot_idx, (prev_s, next_s)) in
-                    cur_entry.slots.iter().zip(next_entry.slots.iter_mut()).enumerate()
+                for (slot_idx, (prev_s, next_s)) in cur_entry
+                    .slots
+                    .iter()
+                    .zip(next_entry.slots.iter_mut())
+                    .enumerate()
                 {
                     if slot_idx == iter_slot {
                         continue;
@@ -4037,11 +4080,7 @@ fn add_permit_cmp_effects(
     }
 }
 
-fn add_direct_branch_permit_effects(
-    permit_id: u64,
-    pred: SuccessPredicate,
-    fact: &mut CondFact,
-) {
+fn add_direct_branch_permit_effects(permit_id: u64, pred: SuccessPredicate, fact: &mut CondFact) {
     match pred {
         SuccessPredicate::ReturnEqZero => {
             fact.then_permit
@@ -4128,7 +4167,8 @@ fn check_math_bounds(
     label: &str,
 ) -> Result<(u128, u128), OsTypeError> {
     let access_lo = (u128::from(base_off.lo)).saturating_add(u128::from(idx.lo));
-    let access_hi = ((u128::from(base_off.hi)).saturating_add(u128::from(idx.hi))).saturating_add(u128::from(width_bytes));
+    let access_hi = ((u128::from(base_off.hi)).saturating_add(u128::from(idx.hi)))
+        .saturating_add(u128::from(width_bytes));
     if access_hi > u128::from(u64::MAX) {
         return Err(OsTypeError::OffsetWrapOrOob(format!(
             "`{label}` memory access offset+width [{access_lo}..{access_hi}) wraps u64"
@@ -4529,7 +4569,13 @@ pub fn check_os_node(
     role: &ProfileNodeRule,
     imports: &ExactImportCatalog,
 ) -> Result<CheckedOsNode, OsTypeError> {
-    if noble_verified_cores::ssa_core::check_os_role_capability_rights(1, u64::from(!role.node_name.trim().is_empty()), !role.node_name.trim().is_empty()).is_err() {
+    if noble_verified_cores::ssa_core::check_os_role_capability_rights(
+        1,
+        u64::from(!role.node_name.trim().is_empty()),
+        !role.node_name.trim().is_empty(),
+    )
+    .is_err()
+    {
         return Err(OsTypeError::InvalidRoleRule(
             "ProfileNodeRule.node_name must be non-empty".to_string(),
         ));
@@ -4659,16 +4705,16 @@ pub fn check_os_node(
         };
 
     // Validate param_roles against ast.entry_pre() and construct initial provenance environment.
-    let mut world_arena_entries: Vec<(u32, WorldArenaLayout)> = Vec::with_capacity(role.param_roles.len());
+    let mut world_arena_entries: Vec<(u32, WorldArenaLayout)> =
+        Vec::with_capacity(role.param_roles.len());
     let mut initial_slots: Vec<SlotState> = Vec::with_capacity(ast.num_slots());
     let mut initial_epoch_entries: Vec<(u32, u64)> = Vec::with_capacity(role.param_roles.len());
     let mut next_value_id = 1u64;
     let mut primitive_region_present = false;
 
     for (idx, prole) in role.param_roles.iter().enumerate() {
-        let idx_u32 = u32::try_from(idx).map_err(|_| {
-            OsTypeError::InvalidRoleRule(format!("param index {idx} exceeds u32"))
-        })?;
+        let idx_u32 = u32::try_from(idx)
+            .map_err(|_| OsTypeError::InvalidRoleRule(format!("param index {idx} exceeds u32")))?;
         let base_id = idx_u32.saturating_add(1);
         let prov = match prole {
             ParamRole::Scalar { min, max } => {
@@ -4974,9 +5020,11 @@ pub fn check_os_node(
         .map_err(|e| OsTypeError::InvalidRoleRule(format!("invalid ast ssa_blake3: {e}")))?;
 
     let exclusive_region_cap = match ctx.owned_primitive_region {
-        Some((auth_id, reg_spec)) => {
-            Some(mint_region_capability(auth_id, reg_spec, portable_prog_blake3)?)
-        }
+        Some((auth_id, reg_spec)) => Some(mint_region_capability(
+            auth_id,
+            reg_spec,
+            portable_prog_blake3,
+        )?),
         None => None,
     };
 
@@ -5014,4 +5062,3 @@ pub fn check_os_node(
 // ============================================================================
 // Comprehensive Unit Tests & Astra Track 1A Mandatory Fail-Closed Kill Tests
 // ============================================================================
-

@@ -1740,7 +1740,8 @@ proof fn lemma_global_ro_page_table_frames(
         forall|k: int| 0 <= k < leaf_count ==> #[trigger] spec_leaf_valid(leaves[k]),
         forall|va: u64| spec_outcome_safe_and_covered(#[trigger] spec_x86_64_walk_va(elf, root_paddr, va), va, leaves, leaf_count),
         forall|fp: int| #[trigger] spec_is_reachable_pt_frame(elf, root_paddr, fp) ==> spec_table_frames_contains_paddr(table_frames, frame_count, fp),
-        forall|l: int, t: int| 0 <= l < leaf_count && 0 <= t < frame_count && leaves[l].eff_rw ==> #[trigger] spec_leaf_disjoint_from_table_frame(leaves[l], table_frames[t].paddr),
+        forall|l: int, t: int| 0 <= l < leaf_count && 0 <= t < frame_count && leaves[l].eff_rw
+            ==> #[trigger] spec_leaf_disjoint_from_table_frame(leaves[l], table_frames[t].paddr),
     ensures
         forall|va: u64| match #[trigger] spec_x86_64_walk_va(elf, root_paddr, va) {
             SpecWalkOutcome::Mapped(tr) => spec_paddr_in_pt_frame(elf, root_paddr, tr.paddr) ==> !tr.eff_rw,
@@ -2110,7 +2111,8 @@ fn check_static_sections(elf: &[u8], hdr: &Elf64HeaderInfo) -> Result<(), BootEr
             assert(ELF64_SHENTSIZE == 64u16);
             assert((s as int) * 64 + 64 <= (shnum as int) * 64);
         }
-        let sh_type_off = shoff_usize.saturating_add(match s.checked_mul(ELF64_SHENTSIZE as usize) { Some(v) => v, None => return Err(BootError::ForbiddenSectionHeader) }).saturating_add(4);
+        let sh_type_off = shoff_usize.saturating_add(match s.checked_mul(ELF64_SHENTSIZE as usize) { Some(v) => v, None =>
+            return Err(BootError::ForbiddenSectionHeader) }).saturating_add(4);
         let sh_type = match read_u32_le(elf, sh_type_off) {
             Some(v) => v,
             None => return Err(BootError::ForbiddenSectionHeader),
@@ -2369,7 +2371,8 @@ fn find_unique_xen_phys32_note(elf: &[u8], hdr: &Elf64HeaderInfo) -> Result<u32,
             assert(ELF64_PHENTSIZE == 56u16);
             assert((i as int) * 56 + 56 <= (phnum as int) * 56);
         }
-        let ph_off = phoff_usize.saturating_add(match i.checked_mul(ELF64_PHENTSIZE as usize) { Some(v) => v, None => return Err(BootError::TooManyPtLoadSegments) });
+        let ph_off = phoff_usize.saturating_add(match i.checked_mul(ELF64_PHENTSIZE as usize) { Some(v) => v, None =>
+            return Err(BootError::TooManyPtLoadSegments) });
         let p_type = match read_u32_le(elf, ph_off) {
             Some(v) => v,
             None => return Err(BootError::MalformedNoteSegment),
@@ -2739,7 +2742,8 @@ fn walk_pt_level(
         decreases PT_ENTRIES - i1,
     ))]
     while i1 < PT_ENTRIES {
-        let e1 = match read_u64_le(elf, pt_foff.saturating_add(match i1.checked_mul(8) { Some(v) => v, None => return Err(BootError::TablePageNotFileBacked) })) {
+        let e1 = match read_u64_le(elf, pt_foff.saturating_add(match i1.checked_mul(8) { Some(v) => v, None =>
+            return Err(BootError::TablePageNotFileBacked) })) {
             Some(v) => v,
             None => return Err(BootError::TablePageNotFileBacked),
         };
@@ -3012,7 +3016,8 @@ fn walk_pd_level(
         decreases PT_ENTRIES - i2,
     ))]
     while i2 < PT_ENTRIES {
-        let e2 = match read_u64_le(elf, pd_foff.saturating_add(match i2.checked_mul(8) { Some(v) => v, None => return Err(BootError::TablePageNotFileBacked) })) {
+        let e2 = match read_u64_le(elf, pd_foff.saturating_add(match i2.checked_mul(8) { Some(v) => v, None =>
+            return Err(BootError::TablePageNotFileBacked) })) {
             Some(v) => v,
             None => return Err(BootError::TablePageNotFileBacked),
         };
@@ -3353,7 +3358,8 @@ fn walk_pdpt_level(
         decreases PT_ENTRIES - i3,
     ))]
     while i3 < PT_ENTRIES {
-        let e3 = match read_u64_le(elf, pdpt_foff.saturating_add(match i3.checked_mul(8) { Some(v) => v, None => return Err(BootError::TablePageNotFileBacked) })) {
+        let e3 = match read_u64_le(elf, pdpt_foff.saturating_add(match i3.checked_mul(8) { Some(v) => v, None =>
+            return Err(BootError::TablePageNotFileBacked) })) {
             Some(v) => v,
             None => return Err(BootError::TablePageNotFileBacked),
         };
@@ -3599,7 +3605,8 @@ fn walk_pml4_root(
         decreases PT_ENTRIES - i4,
     ))]
     while i4 < PT_ENTRIES {
-        let e4 = match read_u64_le(elf, pml4_foff.saturating_add(match i4.checked_mul(8) { Some(v) => v, None => return Err(BootError::TablePageNotFileBacked) })) {
+        let e4 = match read_u64_le(elf, pml4_foff.saturating_add(match i4.checked_mul(8) { Some(v) => v, None =>
+            return Err(BootError::TablePageNotFileBacked) })) {
             Some(v) => v,
             None => return Err(BootError::TablePageNotFileBacked),
         };
@@ -4180,7 +4187,8 @@ fn check_r5_required_exec_translations(
         decreases R5_RX_PAGE_COUNT - page_idx,
     ))]
     while page_idx < R5_RX_PAGE_COUNT {
-        let page_va = u64::saturating_add(R5_BOOT_ENTRY, match page_idx.checked_mul(PAGE_SIZE) { Some(v) => v, None => return Err(BootError::RequiredExecMappingInvalid) });
+        let page_va = u64::saturating_add(R5_BOOT_ENTRY, match page_idx.checked_mul(PAGE_SIZE) { Some(v) => v, None =>
+            return Err(BootError::RequiredExecMappingInvalid) });
         #[cfg(verus_keep_ghost)]
         proof! {
             lemma_r5_rx_page_aligned_canonical(page_va);
@@ -4298,7 +4306,8 @@ fn collect_and_validate_pt_loads(
             assert(ELF64_PHENTSIZE == 56u16);
             assert((i as int) * 56 + 56 <= (phnum as int) * 56);
         }
-        let ph_off = phoff_usize.saturating_add(match i.checked_mul(ELF64_PHENTSIZE as usize) { Some(v) => v, None => return Err(BootError::TooManyPtLoadSegments) });
+        let ph_off = phoff_usize.saturating_add(match i.checked_mul(ELF64_PHENTSIZE as usize) { Some(v) => v, None =>
+            return Err(BootError::TooManyPtLoadSegments) });
         let p_type = match read_u32_le(elf, ph_off) {
             Some(v) => v,
             None => return Err(BootError::ElfHeaderInvalid(ElfCoreError::PhdrTableOutOfBounds)),
@@ -4470,8 +4479,10 @@ fn check_exec_leaves_covered_by_layout(
                         && iv_spec.start_vaddr < iv_spec.end_vaddr
                         && iv_spec.end_vaddr <= STATIC_PVH_LOW_RAM_LIMIT);
                 }
-                let first_page: u64 = match (iv.start_vaddr / PAGE_SIZE).checked_mul(PAGE_SIZE) { Some(v) => v, None => return Err(BootError::UnexpectedExecutableMapping) };
-                let last_page: u64 = match (iv.end_vaddr.saturating_sub(1) / PAGE_SIZE).checked_mul(PAGE_SIZE) { Some(v) => v, None => return Err(BootError::UnexpectedExecutableMapping) };
+                let first_page: u64 = match (iv.start_vaddr / PAGE_SIZE).checked_mul(PAGE_SIZE) { Some(v) => v, None =>
+                    return Err(BootError::UnexpectedExecutableMapping) };
+                let last_page: u64 = match (iv.end_vaddr.saturating_sub(1) / PAGE_SIZE).checked_mul(PAGE_SIZE) { Some(v) =>
+                    v, None => return Err(BootError::UnexpectedExecutableMapping) };
                 if first_page <= leaf.va_base && leaf.va_base <= last_page {
                     covered = true;
                     #[cfg(verus_keep_ghost)]
@@ -5100,7 +5111,8 @@ fn check_interval_exec_translations(
         decreases page_count - page_idx,
     ))]
     while page_idx < page_count {
-        let page_va = first_page.saturating_add(match page_idx.checked_mul(PAGE_SIZE) { Some(v) => v, None => return Err(BootError::RequiredExecMappingInvalid) });
+        let page_va = first_page.saturating_add(match page_idx.checked_mul(PAGE_SIZE) { Some(v) => v, None =>
+            return Err(BootError::RequiredExecMappingInvalid) });
         #[cfg(verus_keep_ghost)]
         proof! {
             assert((page_va as int) % (PAGE_SIZE as int) == 0);
@@ -5332,7 +5344,8 @@ fn audit_static_pvh_embedded_page_tables(
     if forbid_writable_pt_frames {
         check_no_writable_page_table_frames(&leaves_buf, counters.leaf_count, &table_frames, counters.table_pages_visited as usize)?;
         #[cfg(verus_keep_ghost)]
-        proof! { lemma_global_ro_page_table_frames(elf@, layout.pml4_vaddr as int, leaves_buf@, counters.leaf_count as int, table_frames@, counters.table_pages_visited as int); }
+        proof! { lemma_global_ro_page_table_frames(elf@, layout.pml4_vaddr as int, leaves_buf@, counters.leaf_count as int,
+            table_frames@, counters.table_pages_visited as int); }
     }
 
     #[cfg(verus_keep_ghost)]
@@ -5394,7 +5407,8 @@ fn audit_static_pvh_embedded_page_tables(
                         SpecWalkOutcome::Mapped(tr) => tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx, _ => false,
                     })
                 && (forall|va: u64| match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
-                    SpecWalkOutcome::Mapped(tr) => !tr.eff_nx ==> (!tr.is_2m && spec_va_in_layout_exec_pages(*layout, va) && tr.paddr == va as int && !tr.eff_rw),
+                    SpecWalkOutcome::Mapped(tr) => !tr.eff_nx
+                        ==> (!tr.is_2m && spec_va_in_layout_exec_pages(*layout, va) && tr.paddr == va as int && !tr.eff_rw),
                     _ => true,
                 })
                 && (forall|va: u64| match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
@@ -5403,7 +5417,8 @@ fn audit_static_pvh_embedded_page_tables(
                 && (forall|va_exec: u64, va_write: u64| match (
                     #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va_exec),
                     #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va_write),
-                ) { (SpecWalkOutcome::Mapped(t_exec), SpecWalkOutcome::Mapped(t_write)) => (!t_exec.eff_nx && t_write.eff_rw) ==> t_exec.paddr != t_write.paddr, _ => true })
+                ) { (SpecWalkOutcome::Mapped(t_exec), SpecWalkOutcome::Mapped(t_write)) => (!t_exec.eff_nx && t_write.eff_rw)
+                    ==> t_exec.paddr != t_write.paddr, _ => true })
                 && (forbid_writable_pt_frames ==> (forall|va: u64| match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
                     SpecWalkOutcome::Mapped(tr) => spec_paddr_in_pt_frame(elf@, layout.pml4_vaddr as int, tr.paddr) ==> !tr.eff_rw, _ => true,
                 }))
@@ -5474,7 +5489,8 @@ fn audit_static_pvh_boot_image_impl(
                         SpecWalkOutcome::Mapped(tr) => tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx, _ => false,
                     })
                 && (forall|va: u64| match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
-                    SpecWalkOutcome::Mapped(tr) => !tr.eff_nx ==> (!tr.is_2m && spec_va_in_layout_exec_pages(*layout, va) && tr.paddr == va as int && !tr.eff_rw),
+                    SpecWalkOutcome::Mapped(tr) => !tr.eff_nx
+                        ==> (!tr.is_2m && spec_va_in_layout_exec_pages(*layout, va) && tr.paddr == va as int && !tr.eff_rw),
                     _ => true,
                 })
                 && (forall|va: u64| match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
@@ -5483,7 +5499,8 @@ fn audit_static_pvh_boot_image_impl(
                 && (forall|va_exec: u64, va_write: u64| match (
                     #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va_exec),
                     #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va_write),
-                ) { (SpecWalkOutcome::Mapped(t_exec), SpecWalkOutcome::Mapped(t_write)) => (!t_exec.eff_nx && t_write.eff_rw) ==> t_exec.paddr != t_write.paddr, _ => true })
+                ) { (SpecWalkOutcome::Mapped(t_exec), SpecWalkOutcome::Mapped(t_write)) => (!t_exec.eff_nx && t_write.eff_rw)
+                    ==> t_exec.paddr != t_write.paddr, _ => true })
                 && facts.boot_entry_vaddr == layout.entry_vaddr && facts.xen_phys32_entry == layout.entry_vaddr as u32
                 && (facts.xen_phys32_entry as u64) == layout.entry_vaddr && facts.pml4_vaddr == layout.pml4_vaddr
                 && facts.guard_vaddr == layout.guard_vaddr && facts.table_pages_visited >= 1u16 && facts.initial_embedded_mappings_only,
@@ -5523,7 +5540,8 @@ pub fn audit_static_pvh_boot_image(
                         SpecWalkOutcome::Mapped(tr) => tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx, _ => false,
                     })
                 && (forall|va: u64| match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
-                    SpecWalkOutcome::Mapped(tr) => !tr.eff_nx ==> (!tr.is_2m && spec_va_in_layout_exec_pages(*layout, va) && tr.paddr == va as int && !tr.eff_rw),
+                    SpecWalkOutcome::Mapped(tr) => !tr.eff_nx
+                        ==> (!tr.is_2m && spec_va_in_layout_exec_pages(*layout, va) && tr.paddr == va as int && !tr.eff_rw),
                     _ => true,
                 })
                 && (forall|va: u64| match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
@@ -5532,7 +5550,8 @@ pub fn audit_static_pvh_boot_image(
                 && (forall|va_exec: u64, va_write: u64| match (
                     #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va_exec),
                     #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va_write),
-                ) { (SpecWalkOutcome::Mapped(t_exec), SpecWalkOutcome::Mapped(t_write)) => (!t_exec.eff_nx && t_write.eff_rw) ==> t_exec.paddr != t_write.paddr, _ => true })
+                ) { (SpecWalkOutcome::Mapped(t_exec), SpecWalkOutcome::Mapped(t_write)) => (!t_exec.eff_nx && t_write.eff_rw)
+                    ==> t_exec.paddr != t_write.paddr, _ => true })
                 && (forall|va: u64| match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
                     SpecWalkOutcome::Mapped(tr) => spec_paddr_in_pt_frame(elf@, layout.pml4_vaddr as int, tr.paddr) ==> !tr.eff_rw, _ => true,
                 })

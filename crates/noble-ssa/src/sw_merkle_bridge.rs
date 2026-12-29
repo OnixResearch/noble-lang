@@ -19,9 +19,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::nssa_call_ir::{
-    Blake3Hex, CallError, CalleeOrigin, ResolvedCallee,
-};
+use crate::nssa_call_ir::{Blake3Hex, CallError, CalleeOrigin, ResolvedCallee};
 use crate::nssa_merkle::{blake3_domain_raw, hex_encode, MERKLE_SCHEMA};
 use crate::nssa_store_world_ir::{
     ResolvedStoreWorldCallee, ResolvedSwImport, StoreWorldEntryPre, StoreWorldSsaProgram,
@@ -111,7 +109,10 @@ pub struct ExportAliasSideTable {
     pub root_export_alias: String,
     pub aliases: BTreeMap<String, Blake3Hex>,
     pub callee_diagnostic_labels: BTreeMap<usize, String>,
-    #[serde(default = "crate::serde_default_none", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default = "crate::serde_default_none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub source_path_hint: Option<String>,
 }
 
@@ -140,7 +141,18 @@ impl StoreWorldMerkleNode {
     /// structured header field (`arity`, `num_slots`, `ret_slot`, `entry_pre_blake3`,
     /// `callee_edges`, `body_blake3`) matches the exact canonical bytes and body hash.
     pub fn verify_digest(&self) -> Result<(), CallError> {
-        if noble_verified_cores::ssa_core::check_pcc_ssa_surface_and_bridge(true, true, !self.merkle_blake3.as_str().is_empty()).is_err() { return Err(CallError::new("E_SW_MERKLE_INVALID", "Verus bridge check failed")); }
+        if noble_verified_cores::ssa_core::check_pcc_ssa_surface_and_bridge(
+            true,
+            true,
+            !self.merkle_blake3.as_str().is_empty(),
+        )
+        .is_err()
+        {
+            return Err(CallError::new(
+                "E_SW_MERKLE_INVALID",
+                "Verus bridge check failed",
+            ));
+        }
         let Self {
             schema,
             node_kind,
@@ -703,8 +715,16 @@ pub fn hash_store_world_as_merkle_v2_with_alias(
         .callees()
         .iter()
         .map(|c| (c.callee_idx, c.canonical_name.clone()))
-        .chain(prog.sw_imports().iter().map(|imp| (imp.callee_idx, imp.diagnostic_label.clone())))
-        .chain(prog.sw_callees().iter().map(|swc| (swc.callee_idx, swc.canonical_name.clone())))
+        .chain(
+            prog.sw_imports()
+                .iter()
+                .map(|imp| (imp.callee_idx, imp.diagnostic_label.clone())),
+        )
+        .chain(
+            prog.sw_callees()
+                .iter()
+                .map(|swc| (swc.callee_idx, swc.canonical_name.clone())),
+        )
         .collect();
 
     let callee_edges: Vec<StoreWorldMerkleEdge> = edges_by_idx.values().cloned().collect();
@@ -758,4 +778,3 @@ pub fn hash_store_world_as_merkle_v2_with_alias(
     node.verify_digest()?;
     Ok(node)
 }
-

@@ -273,7 +273,8 @@ pub fn check_dag_ct_non_widening(
         ensures
             res.is_ok() <==> spec_subtype_variance_ok(parent_in_max, child_in_max, parent_out_min, child_out_min),
             res == Ok::<(), StoreCoreError>(()) <==> (spec_subtype_variance_ok(parent_in_max, child_in_max, parent_out_min, child_out_min)),
-            res == Err::<(), StoreCoreError>(StoreCoreError::SubtypeVarianceViolation) <==> !(spec_subtype_variance_ok(parent_in_max, child_in_max, parent_out_min, child_out_min)),
+            res == Err::<(), StoreCoreError>(StoreCoreError::SubtypeVarianceViolation)
+                <==> !(spec_subtype_variance_ok(parent_in_max, child_in_max, parent_out_min, child_out_min)),
     )
 )]
 pub fn check_subtype_variance(
@@ -297,7 +298,8 @@ pub fn check_subtype_variance(
         ensures
             res.is_ok() <==> spec_triple_kernel_ready(lean_ok, nanoda_ok, con_ron_ok, paranoid_ok, has_sorry),
             res == Ok::<(), StoreCoreError>(()) <==> spec_triple_kernel_ready(lean_ok, nanoda_ok, con_ron_ok, paranoid_ok, has_sorry),
-            res == Err::<(), StoreCoreError>(StoreCoreError::TripleKernelIncomplete) <==> !spec_triple_kernel_ready(lean_ok, nanoda_ok, con_ron_ok, paranoid_ok, has_sorry),
+            res == Err::<(), StoreCoreError>(StoreCoreError::TripleKernelIncomplete)
+                <==> !spec_triple_kernel_ready(lean_ok, nanoda_ok, con_ron_ok, paranoid_ok, has_sorry),
     )
 )]
 pub fn check_triple_kernel_publication_ready(
@@ -368,7 +370,8 @@ pub fn check_blob_size_and_freeze(
         ensures
             res.is_ok() <==> (verified && (active_gen as int) + 1 <= u64::MAX as int && next_gen == active_gen + 1),
             res == Ok::<(), StoreCoreError>(()) <==> (verified && (active_gen as int) + 1 <= u64::MAX as int && next_gen == active_gen + 1),
-            res == Err::<(), StoreCoreError>(StoreCoreError::InvalidHotswapGeneration) <==> !(verified && (active_gen as int) + 1 <= u64::MAX as int && next_gen == active_gen + 1),
+            res == Err::<(), StoreCoreError>(StoreCoreError::InvalidHotswapGeneration)
+                <==> !(verified && (active_gen as int) + 1 <= u64::MAX as int && next_gen == active_gen + 1),
     )
 )]
 pub fn check_slot_hotswap_generation(
@@ -467,8 +470,11 @@ pub fn check_store_first_execution_admitted(
                 Err(StoreCoreError::LeafContractIdentityMismatch) => !same_spec_id || !same_abi_id,
                 Err(StoreCoreError::LeafDepEvicted) => same_spec_id && same_abi_id && dep_evicted,
                 Err(StoreCoreError::StackBoundWidened) => same_spec_id && same_abi_id && !dep_evicted && new_leaf_stack > old_leaf_stack,
-                Err(StoreCoreError::CtPolicyDowngrade) => same_spec_id && same_abi_id && !dep_evicted && new_leaf_stack <= old_leaf_stack && new_leaf_ct < old_leaf_ct,
-                Err(StoreCoreError::InvalidHotswapGeneration) => same_spec_id && same_abi_id && !dep_evicted && new_leaf_stack <= old_leaf_stack && new_leaf_ct >= old_leaf_ct && !((active_gen as int) + 1 <= u64::MAX as int && next_gen == active_gen + 1),
+                Err(StoreCoreError::CtPolicyDowngrade) => same_spec_id && same_abi_id && !dep_evicted
+                    && new_leaf_stack <= old_leaf_stack && new_leaf_ct < old_leaf_ct,
+                Err(StoreCoreError::InvalidHotswapGeneration) => same_spec_id && same_abi_id && !dep_evicted
+                    && new_leaf_stack <= old_leaf_stack && new_leaf_ct >= old_leaf_ct
+                    && !((active_gen as int) + 1 <= u64::MAX as int && next_gen == active_gen + 1),
                 Err(_) => false,
             },
     )
@@ -512,7 +518,8 @@ pub fn check_zero_reproof_leaf_hotswap(
         ensures
             res.is_ok() <==> spec_bao_chunk_bounds_ok(chunk_index, total_chunks, chunk_len, total_len, chunk_group_bytes),
             res == Ok::<(), StoreCoreError>(()) <==> spec_bao_chunk_bounds_ok(chunk_index, total_chunks, chunk_len, total_len, chunk_group_bytes),
-            res == Err::<(), StoreCoreError>(StoreCoreError::BaoChunkBoundsInvalid) <==> !spec_bao_chunk_bounds_ok(chunk_index, total_chunks, chunk_len, total_len, chunk_group_bytes),
+            res == Err::<(), StoreCoreError>(StoreCoreError::BaoChunkBoundsInvalid)
+                <==> !spec_bao_chunk_bounds_ok(chunk_index, total_chunks, chunk_len, total_len, chunk_group_bytes),
     )
 )]
 pub fn check_bao_chunk_bounds(

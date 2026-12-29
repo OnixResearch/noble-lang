@@ -130,7 +130,8 @@ pub fn check_embed_wx_hotswap_transition(
         ensures
             res.is_ok() <==> spec_icache_witness_ok(sealed, seal_digest_match, seal_len, flush_len),
             res == Ok::<(), EmbedCoreError>(()) <==> spec_icache_witness_ok(sealed, seal_digest_match, seal_len, flush_len),
-            res == Err::<(), EmbedCoreError>(EmbedCoreError::IcacheWitnessMismatch) <==> !spec_icache_witness_ok(sealed, seal_digest_match, seal_len, flush_len),
+            res == Err::<(), EmbedCoreError>(EmbedCoreError::IcacheWitnessMismatch)
+                <==> !spec_icache_witness_ok(sealed, seal_digest_match, seal_len, flush_len),
     )
 )]
 pub fn check_icache_witness_matches_seal(
@@ -193,7 +194,8 @@ pub fn check_npkg_v3_replay_before_rx(
         ensures
             res.is_ok() <==> (tail_nonzero_bytes == 0u64 && !stack_widened && !contract_poisoned),
             res == Ok::<(), EmbedCoreError>(()) <==> (tail_nonzero_bytes == 0u64 && !stack_widened && !contract_poisoned),
-            res == Err::<(), EmbedCoreError>(EmbedCoreError::TailPaddingOrContractViolation) <==> !(tail_nonzero_bytes == 0u64 && !stack_widened && !contract_poisoned),
+            res == Err::<(), EmbedCoreError>(EmbedCoreError::TailPaddingOrContractViolation)
+                <==> !(tail_nonzero_bytes == 0u64 && !stack_widened && !contract_poisoned),
     )
 )]
 pub fn check_pvh_nsto_tail_padding_zero(
@@ -215,7 +217,8 @@ pub fn check_pvh_nsto_tail_padding_zero(
         ensures
             res.is_ok() <==> spec_ring_policy_ok(capacity, doorbell_stride, frame_len, max_frame_len),
             res == Ok::<(), EmbedCoreError>(()) <==> spec_ring_policy_ok(capacity, doorbell_stride, frame_len, max_frame_len),
-            res == Err::<(), EmbedCoreError>(EmbedCoreError::InvalidRingOrDoorbell) <==> !spec_ring_policy_ok(capacity, doorbell_stride, frame_len, max_frame_len),
+            res == Err::<(), EmbedCoreError>(EmbedCoreError::InvalidRingOrDoorbell)
+                <==> !spec_ring_policy_ok(capacity, doorbell_stride, frame_len, max_frame_len),
     )
 )]
 pub fn check_shared_ring_capacity_and_doorbell(

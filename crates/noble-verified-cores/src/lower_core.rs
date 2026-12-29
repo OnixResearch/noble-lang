@@ -59,7 +59,8 @@ pub open spec fn spec_pvh_wx_ok(
         ensures
             res.is_ok() <==> spec_frame_and_align_ok(stack_bytes, max_stack_bytes, code_len, align),
             res == Ok::<(), LowerCoreError>(()) <==> spec_frame_and_align_ok(stack_bytes, max_stack_bytes, code_len, align),
-            res == Err::<(), LowerCoreError>(LowerCoreError::FrameOrIsaAlignViolation) <==> !spec_frame_and_align_ok(stack_bytes, max_stack_bytes, code_len, align),
+            res == Err::<(), LowerCoreError>(LowerCoreError::FrameOrIsaAlignViolation)
+                <==> !spec_frame_and_align_ok(stack_bytes, max_stack_bytes, code_len, align),
     )
 )]
 pub fn check_codegen_frame_and_isa_align(
@@ -82,7 +83,8 @@ pub fn check_codegen_frame_and_isa_align(
         ensures
             res.is_ok() <==> spec_regalloc_superopt_ok(spills, max_spills, after_insns, before_insns, ct_ok),
             res == Ok::<(), LowerCoreError>(()) <==> spec_regalloc_superopt_ok(spills, max_spills, after_insns, before_insns, ct_ok),
-            res == Err::<(), LowerCoreError>(LowerCoreError::RegAllocOrSuperoptViolation) <==> !spec_regalloc_superopt_ok(spills, max_spills, after_insns, before_insns, ct_ok),
+            res == Err::<(), LowerCoreError>(LowerCoreError::RegAllocOrSuperoptViolation)
+                <==> !spec_regalloc_superopt_ok(spills, max_spills, after_insns, before_insns, ct_ok),
     )
 )]
 pub fn check_regalloc_and_superopt_budget(

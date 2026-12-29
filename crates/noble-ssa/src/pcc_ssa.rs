@@ -35,7 +35,6 @@ pub fn pcc_elf_error_to_verify_json(
     })
 }
 
-
 // ============================================================================
 // Memory + Loop `noble-ssa` AST & Parser (`NobleMemSem`)
 // ============================================================================
@@ -355,8 +354,7 @@ fn eval_const_binop(op: PccMemBinOp, a: u64, a_wrap: bool, b: u64, b_wrap: bool)
         }
         PccMemBinOp::Shl => {
             let sh = u32::from((b & 63).to_le_bytes()[0]);
-            let math_overflow =
-                b >= 64 || (a != 0 && (u128::from(a) << sh) > u128::from(u64::MAX));
+            let math_overflow = b >= 64 || (a != 0 && (u128::from(a) << sh) > u128::from(u64::MAX));
             (a.wrapping_shl(sh), a_wrap || b_wrap || math_overflow)
         }
         PccMemBinOp::Shr => {
@@ -457,9 +455,7 @@ fn eval_bounded_binop(
             | PccMemBinOp::Xor
             | PccMemBinOp::Shl
             | PccMemBinOp::Shr,
-            Some(
-                k @ (BoundedIdxKind::ParamOffset { .. } | BoundedIdxKind::LoopIvOffset { .. }),
-            ),
+            Some(k @ (BoundedIdxKind::ParamOffset { .. } | BoundedIdxKind::LoopIvOffset { .. })),
             Some(BoundedIdxKind::Const {
                 value: 0,
                 wrapped: false,
@@ -471,15 +467,11 @@ fn eval_bounded_binop(
                 value: 0,
                 wrapped: false,
             }),
-            Some(
-                k @ (BoundedIdxKind::ParamOffset { .. } | BoundedIdxKind::LoopIvOffset { .. }),
-            ),
+            Some(k @ (BoundedIdxKind::ParamOffset { .. } | BoundedIdxKind::LoopIvOffset { .. })),
         ) => Some(k),
         (
             PccMemBinOp::Mul,
-            Some(
-                k @ (BoundedIdxKind::ParamOffset { .. } | BoundedIdxKind::LoopIvOffset { .. }),
-            ),
+            Some(k @ (BoundedIdxKind::ParamOffset { .. } | BoundedIdxKind::LoopIvOffset { .. })),
             Some(BoundedIdxKind::Const {
                 value: 1,
                 wrapped: false,
@@ -491,9 +483,7 @@ fn eval_bounded_binop(
                 value: 1,
                 wrapped: false,
             }),
-            Some(
-                k @ (BoundedIdxKind::ParamOffset { .. } | BoundedIdxKind::LoopIvOffset { .. }),
-            ),
+            Some(k @ (BoundedIdxKind::ParamOffset { .. } | BoundedIdxKind::LoopIvOffset { .. })),
         ) => Some(k),
         _ => None,
     }
@@ -621,7 +611,10 @@ fn tokenize_pcc_mem_ssa(src: &str) -> Result<Vec<String>, PccElfError> {
                 i = i.saturating_add(1);
                 continue;
             }
-            if i.saturating_add(1) < bytes.len() && (&bytes[i..i.saturating_add(2)] == b"->" || &bytes[i..i.saturating_add(2)] == b"..") {
+            if i.saturating_add(1) < bytes.len()
+                && (&bytes[i..i.saturating_add(2)] == b"->"
+                    || &bytes[i..i.saturating_add(2)] == b"..")
+            {
                 toks.push(code[i..i.saturating_add(2)].to_string());
                 i = i.saturating_add(2);
                 continue;
@@ -639,7 +632,10 @@ fn tokenize_pcc_mem_ssa(src: &str) -> Result<Vec<String>, PccElfError> {
                 {
                     break;
                 }
-                if i.saturating_add(1) < bytes.len() && (&bytes[i..i.saturating_add(2)] == b"->" || &bytes[i..i.saturating_add(2)] == b"..") {
+                if i.saturating_add(1) < bytes.len()
+                    && (&bytes[i..i.saturating_add(2)] == b"->"
+                        || &bytes[i..i.saturating_add(2)] == b"..")
+                {
                     break;
                 }
                 i = i.saturating_add(1);
@@ -675,7 +671,10 @@ impl<'a> PccMemSsaParser<'a> {
             .toks
             .get(self.pos)
             .ok_or_else(|| {
-                PccElfError::new("E_PCC_SSA_PARSE", "unexpected end of noble-ssa memory input")
+                PccElfError::new(
+                    "E_PCC_SSA_PARSE",
+                    "unexpected end of noble-ssa memory input",
+                )
             })?
             .clone();
         self.pos = self.pos.saturating_add(1);
@@ -967,7 +966,8 @@ impl<'a> PccMemSsaParser<'a> {
                     let eff_base = (u128::from(off_u64)).saturating_add(u128::from(offset));
                     match u64::try_from(eff_base) {
                         Ok(eff_u64) if !off_wrapped && !overflow => {
-                            p.max_const_slice_base_elems = p.max_const_slice_base_elems.max(eff_u64);
+                            p.max_const_slice_base_elems =
+                                p.max_const_slice_base_elems.max(eff_u64);
                             PccMemAccessOrigin::ScalarParam {
                                 param_id: idx_pid,
                                 offset_elems: eff_u64,
@@ -998,7 +998,8 @@ impl<'a> PccMemSsaParser<'a> {
                     let eff_base = (u128::from(off_u64)).saturating_add(u128::from(offset));
                     match u64::try_from(eff_base) {
                         Ok(eff_u64) if !off_wrapped && !overflow => {
-                            p.max_const_slice_base_elems = p.max_const_slice_base_elems.max(eff_u64);
+                            p.max_const_slice_base_elems =
+                                p.max_const_slice_base_elems.max(eff_u64);
                             PccMemAccessOrigin::LoopIv {
                                 bound,
                                 offset_elems: eff_u64,
@@ -1073,10 +1074,7 @@ impl<'a> PccMemSsaParser<'a> {
         expected_u8: bool,
     ) -> Result<SliceBinding, PccElfError> {
         let binding = slices.get(name).cloned().ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_SSA_PARSE",
-                format!("unknown slice binding `{name}`"),
-            )
+            PccElfError::new("E_PCC_SSA_PARSE", format!("unknown slice binding `{name}`"))
         })?;
         if binding.is_u8 != expected_u8 {
             return Err(PccElfError::new(
@@ -1597,9 +1595,9 @@ impl<'a> PccMemSsaParser<'a> {
                         PccMemStmt::Neg { dst: dst_id, arg }
                     }
                     (
-                        bin_name @ ("i64.add" | "i64.sub" | "i64.mul" | "i64.xor"
-                        | "i64.and" | "i64.or" | "i64.shl" | "i64.shr" | "i64.lt"
-                        | "i64.eq" | "i64.ne" | "i64.le" | "i64.gt" | "i64.ge"),
+                        bin_name @ ("i64.add" | "i64.sub" | "i64.mul" | "i64.xor" | "i64.and"
+                        | "i64.or" | "i64.shl" | "i64.shr" | "i64.lt" | "i64.eq"
+                        | "i64.ne" | "i64.le" | "i64.gt" | "i64.ge"),
                         [a, b],
                     ) => {
                         let bin_op = match bin_name {
@@ -1974,7 +1972,15 @@ pub fn parse_pcc_mem_ssa_function(
     ssa_source: &str,
     expected_fn_name: &str,
 ) -> Result<PccMemFunction, PccElfError> {
-    if noble_verified_cores::ssa_core::check_pcc_ssa_surface_and_bridge(!expected_fn_name.is_empty(), true, true).is_err() { return Err(PccElfError::new("E_PCC_SSA_INVALID", "empty fn name")); }
+    if noble_verified_cores::ssa_core::check_pcc_ssa_surface_and_bridge(
+        !expected_fn_name.is_empty(),
+        true,
+        true,
+    )
+    .is_err()
+    {
+        return Err(PccElfError::new("E_PCC_SSA_INVALID", "empty fn name"));
+    }
     if ssa_source.len() > MAX_PCC_SSA_BYTES {
         return Err(PccElfError::new(
             "E_PCC_SSA_TOO_LARGE",
@@ -2028,4 +2034,3 @@ pub fn parse_pcc_mem_ssa_function(
     }
     Ok(first)
 }
-

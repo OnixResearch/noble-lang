@@ -62,7 +62,8 @@ pub open spec fn spec_lean_source_clean(
         ensures
             res.is_ok() <==> spec_standard_binding_ok(has_ast_blake3, defs_match, theorem_pinned),
             res == Ok::<(), DossierCoreError>(()) <==> spec_standard_binding_ok(has_ast_blake3, defs_match, theorem_pinned),
-            res == Err::<(), DossierCoreError>(DossierCoreError::MissingAstBlake3OrDefMismatch) <==> !spec_standard_binding_ok(has_ast_blake3, defs_match, theorem_pinned),
+            res == Err::<(), DossierCoreError>(DossierCoreError::MissingAstBlake3OrDefMismatch)
+                <==> !spec_standard_binding_ok(has_ast_blake3, defs_match, theorem_pinned),
     )
 )]
 pub fn check_standard_spec_binding(
@@ -92,7 +93,8 @@ pub fn check_standard_spec_binding(
                 Err(DossierCoreError::SymlinkForbidden) => is_symlink,
                 Err(DossierCoreError::DossierNotFrozen) => !is_symlink && !is_frozen,
                 Err(DossierCoreError::MutantSurvived) => !is_symlink && is_frozen && (mutants_total == 0u32 || mutants_killed != mutants_total),
-                Err(DossierCoreError::DigestOrPinMismatch) => !is_symlink && is_frozen && mutants_total > 0u32 && mutants_killed == mutants_total && (!digest_ok || !theorem_ok),
+                Err(DossierCoreError::DigestOrPinMismatch) => !is_symlink && is_frozen && mutants_total > 0u32
+                    && mutants_killed == mutants_total && (!digest_ok || !theorem_ok),
                 Err(_) => false,
             },
     )
@@ -127,7 +129,8 @@ pub fn check_dossier_admission_gate(
         ensures
             res.is_ok() <==> spec_lean_source_clean(has_sorry, has_axiom, has_of_reduce, has_native_decide),
             res == Ok::<(), DossierCoreError>(()) <==> spec_lean_source_clean(has_sorry, has_axiom, has_of_reduce, has_native_decide),
-            res == Err::<(), DossierCoreError>(DossierCoreError::ForbiddenLeanBypassToken) <==> !spec_lean_source_clean(has_sorry, has_axiom, has_of_reduce, has_native_decide),
+            res == Err::<(), DossierCoreError>(DossierCoreError::ForbiddenLeanBypassToken)
+                <==> !spec_lean_source_clean(has_sorry, has_axiom, has_of_reduce, has_native_decide),
     )
 )]
 pub fn check_lean_source_clean(
