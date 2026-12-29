@@ -931,7 +931,7 @@ fn build_affected_topological_order(
         }
     }
 
-    kahn_topological_sort(&snap.terms, &affected)
+    kahn_topological_sort(&snap.terms, &affected, Some(MAX_PROPAGATE_DEPTH))
 }
 
 fn verify_post_rewrite_acyclic(
@@ -986,7 +986,7 @@ fn verify_post_rewrite_acyclic(
         }
     }
 
-    let _ordered = kahn_topological_sort(next_terms, &closure)?;
+    let _ordered = kahn_topological_sort(next_terms, &closure, None)?;
     Ok(())
 }
 
@@ -1057,6 +1057,7 @@ fn build_affected_dag_graph(
 fn kahn_topological_sort(
     terms: &BTreeMap<String, TermBinding>,
     affected: &BTreeSet<String>,
+    max_depth: Option<usize>,
 ) -> Result<Vec<(String, usize)>, StoreError> {
     let mut graph = build_affected_dag_graph(terms, affected)?;
     let mut ready: BTreeSet<String> = graph
@@ -1069,11 +1070,13 @@ fn kahn_topological_sort(
     let mut ordered: Vec<(String, usize)> = Vec::with_capacity(affected.len());
     while let Some(curr) = ready.pop_first() {
         let curr_depth = graph.depths.get(&curr).copied().unwrap_or(1);
-        if curr_depth > MAX_PROPAGATE_DEPTH {
-            return Err(prop_err(
-                E_UCM_PROPAGATE_DEPTH_EXCEEDED,
-                format!("caller `{curr}` depth {curr_depth} exceeds {MAX_PROPAGATE_DEPTH}"),
-            ));
+        if let Some(limit) = max_depth {
+            if curr_depth > limit {
+                return Err(prop_err(
+                    E_UCM_PROPAGATE_DEPTH_EXCEEDED,
+                    format!("caller `{curr}` depth {curr_depth} exceeds {limit}"),
+                ));
+            }
         }
         ordered.push((curr.clone(), curr_depth));
         if let Some(nexts) = graph.dependents.get(&curr) {

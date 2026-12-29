@@ -1,0 +1,39 @@
+= Round-2 Audit Closure: UCM QUIC Fast-Forward Ceiling, Kernel flock Branch Lock & Anchored Octet/Vein Shell Scopes
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, ucm, audit, round2, iroh, quic, flock, octet, vein, ratchet, vault
+:updated: 2026-12-29
+
+== 1. Summary
+
+Closed every finding surfaced by the independent 3-track Round-2 Red-Team Re-Audit of commit `1726432c` and upstream `shell_source_scopes` (`OnixResearch/octet@10525fee`, `OnixResearch/vein@f3e8d92`):
+
+* **Track C (`noble ucm lsp`):** Verified **0 P0 / 0 P1 / 0 P2 / 0 P3** on Round-2 re-audit (10/10 Round-1 closures intact).
+* **Track B (`tools/noble-iroh-store/src/ucm_sync.rs`, `main.rs`, `iroh_transport.rs`, `crates/noble-store-core/src/local_disk.rs`, `crates/noble-tools/src/ucm_cli.rs`):** Closed **1 P0, 1 P1, 3 P2, 1 P3**:
+  * **`P0-1` (`u64::MAX - 1` branch-bricking bypass):** Enforced `MAX_UCM_GENERATION = 1 << 48` and `MAX_UCM_GENERATION_JUMP_PER_HOP = 1_000_000` on both push and pull ancestry walks (`E_UCM_GENERATION_REGRESSION`), with adversarial E2E controls.
+  * **`P1-1` (Stale-PID unlink TOCTOU & unbound lock witness):** Replaced PID-file + `remove_file` locking in `local_disk::UcmBranchHeadLock` with kernel-enforced `std::fs::File::try_lock()` (`O_NOFOLLOW`, `0o600`, never unlinked on `Drop`), bound `UcmBranchHeadLock::write_head` to `(store_root, branch)`, and deleted the 89-line duplicate `BranchHeadLock` in `crates/noble-tools/src/ucm_cli.rs` so `noble ucm` and `noble-iroh-store` share one OS lock.
+  * **`P2-1` (`AllowAuthorizedPeers` end-to-end):** Added `bind_loopback_endpoint_with_key`, `ucm_push_over_quic_bao_with_key`, and `--secret-key-file` (`O_NOFOLLOW`) on `ucm-push`, verified by positive keyed-push and negative unauthorized-push E2E tests.
+  * **`P2-2` (Edge amplification & duplicate closure terms):** Added `verified_present` existence caching, zero-clone `BTreeMap` pending-write lookup, cooperative cancellation checks inside `validate_terms_callee_consistency`, and strict deduplication of `closure_terms` on `visited_roots.insert`.
+  * **`P2-3` & `P3-1`:** Tightened concurrent fast-forward `PushBranchAck` bounds to `[min_head_closure_len..=local_raw_blobs.len()]`, caught bare trailing `--witness-bin` flags, defaulted omitted `--step-bound` to `u64::MAX` for looped kernels, and added `signature_digest` equality to `#hash` alias resolution.
+* **Track A (`crates/noble-store-core/src/ucm_propagate.rs`, `crates/noble-tools/src/{ucm_cli,ucm_propagate_cli}.rs`):** Closed all **3 P3** items:
+  * Aligned `UCM_CLI_USAGE` for `propagate` and `equiv-register` (`[--dep-cut-mask <u64>]`) with P0-2 honesty semantics (`P3-1`).
+  * Switched `run_ucm_propagate_cli` and `run_ucm_equiv_register_cli` to `open_existing` so typo `--store` paths fail closed without creating directories (`P3-2`).
+  * Parameterized `kahn_topological_sort` with `max_depth: Option<usize>` (`Some(MAX_PROPAGATE_DEPTH)` for propagation waves, `None` for post-rewrite acyclicity over unaffected >63-deep library chains, `P3-3`).
+* **Upstream `OnixResearch/octet` (`ff2132fb`) & `OnixResearch/vein` (`66d84b7`):** Closed all **2 P1, 2 P2, 1 P3**:
+  * Registered `pub shell_source_scopes: Vec<String>` in `octet::config::Config` and wired exclusion into all 8 core-scoped rustc passes while keeping all Tier-1 safety lints active (`P1-1`, 96/96 tests PASS).
+  * Strictly anchored `shell_source_scopes` matching to repo-relative paths (`norm == clean || norm.starts_with("{clean}/")`, rejecting `.`/`..`/globs and removing unanchored suffix/host-path matching) in both `vein` (`effect_index.rs`, `guard.rs`) and `octet` (`daemon.rs`) (`P1-2`).
+  * Enforced single winning `[octet]`/`[slotcar]`/`[tigerstyle]` section precedence (`P2-1`), propagated `is_declared_shell` over `octet guard --daemon-socket` (`P2-2`), and rejected symlinked `dylint.toml` via `symlink_metadata` + `O_NOFOLLOW` (`P3-1`).
+
+== 2. Verification Receipts
+
+* `#![no_std]` (`noble-store-core --no-default-features`): **PASS** (`0` warnings).
+* `noble-store-core`: `merkle_world_100x_e2e` (`19/19`), `ucm_namespace_e2e` (`7/7`), `ucm_propagate_e2e` (`8/8`), `ucm_propagate` `compile_fail` doctests (`2/2`): **PASS**.
+* `noble-tools`: `ucm_cli_e2e` (`5/5`), `ucm_propagate_cli_e2e` (`6/6`), `ucm_lsp_e2e` (`13/13`): **PASS**.
+* `tools/noble-iroh-store`: `ucm_iroh_p2p_e2e` (`16/16`), `world_quic_bao_sync_e2e` (`6/6`): **PASS**.
+* `xtask`: `check-tcb-hygiene` (**23/23 PASS**), `ratchet-scorecard --check-monotonic-against origin/main` (**25/25 PASS**), `readme --check` (**18/18 PASS**).
+* `vein --scorecard --config .vein.toml .`: `ratchet=PASS`, `clusters=3712` (`-2`), `line_packing_violations=0`, `max_code_line_length_observed=160`.
+* `cargo-octet guard --stdin --fail-on-errors`: **0 errors across 10/10 modified Rust files**.
+
+== 3. Upstream Friction
+
+Upstream Friction: `OnixResearch/octet` (`ff2132fb`) + `OnixResearch/vein` (`66d84b7`): closed all Round-2 `shell_source_scopes` audit findings (dylint `Config` registration + all 8 rustc core-scoped passes, strictly anchored repo-relative matching, single-section TOML precedence, `--daemon-socket` propagation, and symlinked `dylint.toml` refusal), tested, built, installed locally, and committed locally (not pushed).

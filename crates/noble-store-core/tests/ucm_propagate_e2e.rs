@@ -1389,3 +1389,58 @@ fn resolve_ucm_term_pareto_multi_isa_budgets_and_unadmitted_refusal() {
     assert_eq!(rep_wasm_empty.frontier_size(), 0);
     assert!(rep_wasm_empty.admitted_candidate().is_none());
 }
+
+#[test]
+fn propagate_depth_one_caller_with_deep_unaffected_acyclic_library_chain_succeeds() {
+    let mut storage = InMemorySlotStorage::new();
+    let mut snap = NamespaceSnapshot::empty();
+
+    // Build an unaffected 64-deep acyclic library chain: lib_0 <- lib_1 <- ... <- lib_63.
+    let mut prev_lib_root: Option<Blake3Hex32> = None;
+    for idx in 0..MAX_PROPAGATE_DEPTH {
+        let callees = match prev_lib_root {
+            Some(r) => vec![r],
+            None => Vec::new(),
+        };
+        let lib_b = binding(&format!("lib_{idx}"), "s_lib", None, None, callees);
+        prev_lib_root = Some(lib_b.dag_root.clone());
+        snap = add_term(&snap, &p(&format!("lib.l{idx}")), lib_b).expect("add lib");
+    }
+    let deep_lib_tip = prev_lib_root.expect("lib_63 root");
+
+    let leaf_v1 = binding("shallow_leaf_v1", "s_leaf", None, None, vec![]);
+    let leaf_v2 = binding("shallow_leaf_v2", "s_leaf", None, None, vec![]);
+    let app = binding(
+        "app_with_deep_lib",
+        "s_app",
+        None,
+        Some(d("stale_app_npkg")),
+        vec![leaf_v1.dag_root.clone(), deep_lib_tip.clone()],
+    );
+
+    snap = add_term(&snap, &p("leaf.k"), leaf_v1).expect("add leaf");
+    snap = add_term(&snap, &p("app.main"), app).expect("add app");
+    let _ = put_snapshot(&mut storage, &snap).expect("store parent snapshot");
+
+    let (snap_updated, _patch) =
+        update_term(&snap, &p("leaf.k"), leaf_v2.clone()).expect("update leaf");
+
+    // Depth-1 rewrite on `app.main` depends on an unaffected 64-deep library chain (`app.main`
+    // sits at post-rewrite forward depth 65 > MAX_PROPAGATE_DEPTH) and MUST succeed cleanly!
+    let outcome = propagate_patch_in_snapshot(&storage, &snap_updated, None)
+        .expect("depth-1 propagate with unaffected 64-deep library chain must succeed");
+    assert!(!outcome.no_op());
+    assert_eq!(outcome.rewritten_terms().len(), 1);
+    assert_eq!(outcome.rewritten_terms()[0].path, "app.main");
+    assert_eq!(outcome.rewritten_terms()[0].depth, 1);
+    assert!(outcome.rewritten_terms()[0].cleared_stale_npkg);
+    assert_eq!(outcome.unaffected_terms(), MAX_PROPAGATE_DEPTH + 1);
+
+    let mut expected_callees = vec![leaf_v2.dag_root, deep_lib_tip];
+    expected_callees.sort();
+    assert_eq!(
+        outcome.new_snapshot().terms["app.main"].callee_roots,
+        expected_callees
+    );
+    assert_eq!(outcome.new_snapshot().terms["app.main"].npkg_v3_blob, None);
+}

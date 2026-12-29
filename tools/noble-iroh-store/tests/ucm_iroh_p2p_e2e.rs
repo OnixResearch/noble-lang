@@ -20,10 +20,12 @@ use noble_iroh_store::ucm_namespace::{
 };
 use noble_iroh_store::ucm_sync::{
     read_ucm_branch_head, ucm_pull_over_quic_bao, ucm_push_over_quic_bao,
-    ucm_remote_exec_over_quic_bao, write_ucm_branch_head_cas, IrohUcmSyncServer, RemoteExecMode,
+    ucm_push_over_quic_bao_with_key, ucm_remote_exec_over_quic_bao, write_ucm_branch_head_cas,
+    write_ucm_branch_head_locked, IrohUcmSyncServer, RemoteExecMode, UcmBranchHeadLock,
     UcmBranchName, UcmPushPolicy, UcmWireBaoBlob, UcmWireRequest, UcmWireResponse,
-    E_UCM_AMBIGUOUS_HASH, E_UCM_PUSH_UNAUTHORIZED, E_UCM_REMOTE_TAMPER, NOBLE_UCM_SYNC_ALPN,
-    UCM_REQ_KIND_PUSH, UCM_RESP_STATUS_ERR, UCM_RESP_STATUS_OK,
+    E_UCM_AMBIGUOUS_HASH, E_UCM_BRANCH_CAS_MISMATCH, E_UCM_BRANCH_LOCK_TIMEOUT,
+    E_UCM_PUSH_UNAUTHORIZED, E_UCM_REMOTE_TAMPER, MAX_UCM_GENERATION_JUMP_PER_HOP,
+    NOBLE_UCM_SYNC_ALPN, UCM_REQ_KIND_PUSH, UCM_RESP_STATUS_ERR, UCM_RESP_STATUS_OK,
 };
 use noble_ssa_ast::builtins::BuiltinCalleeResolver;
 use noble_ssa_ast::parser::parse_store_world_ssa_with_resolver;
@@ -1364,7 +1366,8 @@ async fn adversarial_reclaims_stale_dead_pid_branch_lockfile() {
     let dir_dst = TempDirGuard::create("adv-stale-dst");
     let seeded = seed_two_term_branch(dir_src.path(), "main");
 
-    // Pre-plant a stale dead-PID lockfile on destination before push.
+    // (a) A pre-existing leftover `.main.lock` containing a dead PID does NOT block
+    // kernel-enforced `UcmBranchHeadLock::acquire` or `ucm_push_over_quic_bao`.
     let branches_dir = dir_dst.path().join("ucm-branches");
     fs::create_dir_all(&branches_dir).expect("create ucm-branches");
     fs::write(branches_dir.join(".main.lock"), b"999999999\n").expect("write stale lock");
@@ -1377,12 +1380,58 @@ async fn adversarial_reclaims_stale_dead_pid_branch_lockfile() {
 
     let rep = ucm_push_over_quic_bao(dir_src.path(), addr, "main")
         .await
-        .expect("dead-PID stale lockfile MUST be reclaimed transparently");
+        .expect("leftover dead-PID lockfile MUST NOT block File::try_lock push");
     assert_eq!(rep.new_head, seeded.gen2_head);
     assert_eq!(
         read_ucm_branch_head(dir_dst.path(), &branch_name("main")).expect("read dst head"),
-        Some(seeded.gen2_head)
+        Some(seeded.gen2_head.clone())
     );
+
+    // (b) Holding a live `UcmBranchHeadLock` genuinely blocks concurrent acquisition with
+    // `E_UCM_BRANCH_LOCK_TIMEOUT` until dropped.
+    let main_branch = branch_name("main");
+    let other_branch = branch_name("other");
+    let live_lock =
+        UcmBranchHeadLock::acquire(dir_dst.path(), &main_branch).expect("acquire live main lock");
+    let err_busy = UcmBranchHeadLock::acquire(dir_dst.path(), &main_branch)
+        .err()
+        .expect("concurrent acquisition while holding live lock MUST time out");
+    assert!(
+        err_busy.to_string().contains(E_UCM_BRANCH_LOCK_TIMEOUT),
+        "expected {E_UCM_BRANCH_LOCK_TIMEOUT}, got: {err_busy}"
+    );
+
+    // (c) Bound lock witness rejects wrong-branch and wrong-store writes fail-closed.
+    let err_wrong_branch = write_ucm_branch_head_locked(
+        dir_dst.path(),
+        &other_branch,
+        &live_lock,
+        &seeded.gen2_head,
+    )
+    .expect_err("wrong-branch lock witness MUST fail closed");
+    assert!(
+        err_wrong_branch.to_string().contains(E_UCM_BRANCH_CAS_MISMATCH),
+        "expected {E_UCM_BRANCH_CAS_MISMATCH}, got: {err_wrong_branch}"
+    );
+    let err_wrong_store = write_ucm_branch_head_locked(
+        dir_src.path(),
+        &main_branch,
+        &live_lock,
+        &seeded.gen2_head,
+    )
+    .expect_err("wrong-store lock witness MUST fail closed");
+    assert!(
+        err_wrong_store.to_string().contains(E_UCM_BRANCH_CAS_MISMATCH),
+        "expected {E_UCM_BRANCH_CAS_MISMATCH}, got: {err_wrong_store}"
+    );
+
+    drop(live_lock);
+    let reacquired = UcmBranchHeadLock::acquire(dir_dst.path(), &main_branch)
+        .expect("re-acquiring lock after drop MUST succeed");
+    reacquired
+        .write_head(&seeded.gen2_head)
+        .expect("bound write_head MUST succeed");
+    drop(reacquired);
 
     acc.abort();
     srv.close().await;
@@ -1592,4 +1641,305 @@ async fn adversarial_pull_rejects_unlinked_higher_generation_and_allows_multihop
 
     acc_r.abort();
     srv_r.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adversarial_rejects_u64_max_minus_1_and_huge_single_hop_jump_on_push_and_pull() {
+    let dir_srv = TempDirGuard::create("adv-p01-srv");
+    let seeded = seed_two_term_branch(dir_srv.path(), "main");
+
+    let srv = IrohUcmSyncServer::bind_loopback(dir_srv.path().to_path_buf())
+        .await
+        .expect("bind p01 server");
+    let addr_srv = srv.endpoint_addr();
+    let acc_srv = srv.spawn_accept_loop();
+
+    // 1. Push `u64::MAX - 1` linked to current head AND to empty branch -> MUST reject.
+    let mut brick_snap = NamespaceSnapshot::empty();
+    brick_snap.generation = u64::MAX - 1;
+    brick_snap.parent_snapshot = Some(seeded.gen2_head.clone());
+    let brick_wire = brick_snap.encode_wire().expect("encode u64::MAX-1 snap");
+    let brick_digest = Blake3Hex32::of_bytes(&brick_wire);
+
+    let (st_brick, body_brick) = send_raw_ucm_push_frame(
+        addr_srv.clone(),
+        &UcmWireRequest::PushBranch {
+            branch: "main".to_string(),
+            head_digest_hex: brick_digest.to_hex(),
+            blobs: vec![wire_bao_blob(&brick_wire)],
+        },
+    )
+    .await;
+    assert_eq!(st_brick, UCM_RESP_STATUS_ERR);
+    assert!(
+        body_brick.contains(E_UCM_GENERATION_REGRESSION),
+        "push u64::MAX-1 expected {E_UCM_GENERATION_REGRESSION}, got: {body_brick}"
+    );
+    let (st_brick_empty, body_brick_empty) = send_raw_ucm_push_frame(
+        addr_srv.clone(),
+        &UcmWireRequest::PushBranch {
+            branch: "fresh-p01".to_string(),
+            head_digest_hex: brick_digest.to_hex(),
+            blobs: vec![wire_bao_blob(&brick_wire)],
+        },
+    )
+    .await;
+    assert_eq!(st_brick_empty, UCM_RESP_STATUS_ERR);
+    assert!(
+        body_brick_empty.contains(E_UCM_GENERATION_REGRESSION),
+        "empty-branch push u64::MAX-1 expected {E_UCM_GENERATION_REGRESSION}, got: {body_brick_empty}"
+    );
+
+    // 2. Push single-hop jump `current + 2_000_000` (> MAX_UCM_GENERATION_JUMP_PER_HOP) -> MUST reject.
+    let mut jump_snap = NamespaceSnapshot::empty();
+    jump_snap.generation = 2 + MAX_UCM_GENERATION_JUMP_PER_HOP + 1_000_000;
+    jump_snap.parent_snapshot = Some(seeded.gen2_head.clone());
+    let jump_wire = jump_snap.encode_wire().expect("encode huge-jump snap");
+    let jump_digest = Blake3Hex32::of_bytes(&jump_wire);
+    let (st_jump, body_jump) = send_raw_ucm_push_frame(
+        addr_srv,
+        &UcmWireRequest::PushBranch {
+            branch: "main".to_string(),
+            head_digest_hex: jump_digest.to_hex(),
+            blobs: vec![wire_bao_blob(&jump_wire)],
+        },
+    )
+    .await;
+    assert_eq!(st_jump, UCM_RESP_STATUS_ERR);
+    assert!(
+        body_jump.contains(E_UCM_GENERATION_REGRESSION),
+        "push huge-jump expected {E_UCM_GENERATION_REGRESSION}, got: {body_jump}"
+    );
+    assert_eq!(
+        read_ucm_branch_head(dir_srv.path(), &branch_name("main")).expect("head unchanged"),
+        Some(seeded.gen2_head.clone())
+    );
+    acc_srv.abort();
+    srv.close().await;
+
+    // 3. Pull `u64::MAX - 1` into both empty and seeded local stores -> MUST reject.
+    let dir_remote_brick = TempDirGuard::create("adv-p01-pull-brick-src");
+    let seeded_rb = seed_two_term_branch(dir_remote_brick.path(), "main");
+    let mut store_rb =
+        LocalOfflineStore::open(dir_remote_brick.path().to_path_buf()).expect("open rb");
+    let mut rb_snap = NamespaceSnapshot::empty();
+    rb_snap.generation = u64::MAX - 1;
+    rb_snap.parent_snapshot = Some(seeded_rb.gen2_head.clone());
+    let rb_head = put_snapshot(&mut store_rb, &rb_snap).expect("put rb snap");
+    write_ucm_branch_head_cas(
+        dir_remote_brick.path(),
+        &branch_name("main"),
+        Some(&seeded_rb.gen2_head),
+        &rb_head,
+    )
+    .expect("set rb head");
+
+    let srv_rb = IrohUcmSyncServer::bind_loopback(dir_remote_brick.path().to_path_buf())
+        .await
+        .expect("bind rb");
+    let addr_rb = srv_rb.endpoint_addr();
+    let acc_rb = srv_rb.spawn_accept_loop();
+
+    let dir_pull_empty = TempDirGuard::create("adv-p01-pull-empty");
+    let err_pull_brick_empty = ucm_pull_over_quic_bao(dir_pull_empty.path(), addr_rb.clone(), "main")
+        .await
+        .expect_err("pull u64::MAX-1 into empty store MUST fail");
+    assert!(
+        err_pull_brick_empty.contains(E_UCM_GENERATION_REGRESSION),
+        "expected {E_UCM_GENERATION_REGRESSION}, got: {err_pull_brick_empty}"
+    );
+    assert_eq!(
+        read_ucm_branch_head(dir_pull_empty.path(), &branch_name("main")).expect("empty head"),
+        None
+    );
+
+    let dir_pull_seeded = TempDirGuard::create("adv-p01-pull-seeded");
+    let seeded_local = seed_two_term_branch(dir_pull_seeded.path(), "main");
+    let err_pull_brick_seeded = ucm_pull_over_quic_bao(dir_pull_seeded.path(), addr_rb, "main")
+        .await
+        .expect_err("pull u64::MAX-1 into seeded store MUST fail");
+    assert!(
+        err_pull_brick_seeded.contains(E_UCM_GENERATION_REGRESSION),
+        "expected {E_UCM_GENERATION_REGRESSION}, got: {err_pull_brick_seeded}"
+    );
+    assert_eq!(
+        read_ucm_branch_head(dir_pull_seeded.path(), &branch_name("main")).expect("seeded head"),
+        Some(seeded_local.gen2_head.clone())
+    );
+    acc_rb.abort();
+    srv_rb.close().await;
+
+    // 4. Pull single-hop jump `current + 2_000_000` into seeded local store -> MUST reject.
+    let dir_remote_jump = TempDirGuard::create("adv-p01-pull-jump-src");
+    let seeded_rj = seed_two_term_branch(dir_remote_jump.path(), "main");
+    assert_eq!(seeded_rj.gen2_head, seeded_local.gen2_head);
+    let mut store_rj =
+        LocalOfflineStore::open(dir_remote_jump.path().to_path_buf()).expect("open rj");
+    let mut rj_snap = NamespaceSnapshot::empty();
+    rj_snap.generation = 2 + 2_000_000;
+    rj_snap.parent_snapshot = Some(seeded_rj.gen2_head.clone());
+    let rj_head = put_snapshot(&mut store_rj, &rj_snap).expect("put rj snap");
+    write_ucm_branch_head_cas(
+        dir_remote_jump.path(),
+        &branch_name("main"),
+        Some(&seeded_rj.gen2_head),
+        &rj_head,
+    )
+    .expect("set rj head");
+
+    let srv_rj = IrohUcmSyncServer::bind_loopback(dir_remote_jump.path().to_path_buf())
+        .await
+        .expect("bind rj");
+    let addr_rj = srv_rj.endpoint_addr();
+    let acc_rj = srv_rj.spawn_accept_loop();
+
+    let err_pull_jump = ucm_pull_over_quic_bao(dir_pull_seeded.path(), addr_rj, "main")
+        .await
+        .expect_err("pull single-hop +2_000_000 jump MUST fail");
+    assert!(
+        err_pull_jump.contains(E_UCM_GENERATION_REGRESSION),
+        "expected {E_UCM_GENERATION_REGRESSION}, got: {err_pull_jump}"
+    );
+    assert_eq!(
+        read_ucm_branch_head(dir_pull_seeded.path(), &branch_name("main")).expect("head intact"),
+        Some(seeded_local.gen2_head)
+    );
+    acc_rj.abort();
+    srv_rj.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_quic_bao_ucm_allow_authorized_peers_accepts_keyed_client_and_rejects_unauth() {
+    let dir_src = TempDirGuard::create("auth-peers-src");
+    let dir_dst = TempDirGuard::create("auth-peers-dst");
+    let seeded = seed_two_term_branch(dir_src.path(), "main");
+
+    let authorized_key = SecretKey::from_bytes(&[0x42u8; 32]);
+    let unauthorized_key = SecretKey::from_bytes(&[0x99u8; 32]);
+    let mut allowed_peers = BTreeSet::new();
+    let _ = allowed_peers.insert(authorized_key.public());
+
+    let srv = IrohUcmSyncServer::bind_loopback_with_policy(
+        dir_dst.path().to_path_buf(),
+        UcmPushPolicy::AllowAuthorizedPeers(allowed_peers),
+    )
+    .await
+    .expect("bind allowlisted UCM server");
+    let addr = srv.endpoint_addr();
+    let acc = srv.spawn_accept_loop();
+
+    // Unauthorized explicit key MUST be rejected fail-closed with E_UCM_PUSH_UNAUTHORIZED.
+    let err_unauth = ucm_push_over_quic_bao_with_key(
+        dir_src.path(),
+        addr.clone(),
+        "main",
+        Some(unauthorized_key),
+    )
+    .await
+    .expect_err("unauthorized key MUST be rejected");
+    assert!(
+        err_unauth.contains(E_UCM_PUSH_UNAUTHORIZED),
+        "expected {E_UCM_PUSH_UNAUTHORIZED}, got: {err_unauth}"
+    );
+    assert_eq!(
+        read_ucm_branch_head(dir_dst.path(), &branch_name("main")).expect("head still empty"),
+        None
+    );
+
+    // Ephemeral default key MUST also be rejected fail-closed.
+    let err_ephemeral = ucm_push_over_quic_bao(dir_src.path(), addr.clone(), "main")
+        .await
+        .expect_err("ephemeral key MUST be rejected under AllowAuthorizedPeers");
+    assert!(
+        err_ephemeral.contains(E_UCM_PUSH_UNAUTHORIZED),
+        "expected {E_UCM_PUSH_UNAUTHORIZED}, got: {err_ephemeral}"
+    );
+
+    // Authorized key MUST succeed end-to-end!
+    let rep = ucm_push_over_quic_bao_with_key(dir_src.path(), addr, "main", Some(authorized_key))
+        .await
+        .expect("authorized key MUST succeed under AllowAuthorizedPeers");
+    assert_eq!(rep.new_head, seeded.gen2_head);
+    assert_eq!(rep.new_generation, 2);
+    assert_eq!(rep.blobs_transferred, 4);
+    assert!(rep.bao_verified);
+    assert!(!rep.execution_admitted);
+    assert_eq!(
+        read_ucm_branch_head(dir_dst.path(), &branch_name("main")).expect("head updated"),
+        Some(seeded.gen2_head)
+    );
+
+    acc.abort();
+    srv.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adversarial_rejects_ambiguous_hash_with_divergent_signature_digest() {
+    let dir_src = TempDirGuard::create("adv-sig-ambig-src");
+    let dir_dst = TempDirGuard::create("adv-sig-ambig-dst");
+    let mut store = LocalOfflineStore::open(dir_src.path().to_path_buf()).expect("open src");
+
+    let (leaf_blob, leaf_root, leaf_wire) = lower_nssa_to_nfd1(NSSA_LEAF);
+    store
+        .put_blob_verified(&leaf_blob, &leaf_wire)
+        .expect("put leaf");
+
+    let snap0 = NamespaceSnapshot::empty();
+    let _ = put_snapshot(&mut store, &snap0).expect("put snap0");
+    let snap1 = add_term(
+        &snap0,
+        &UcmPath::parse("math.sig_a").expect("path"),
+        TermBinding {
+            dag_blob: leaf_blob.clone(),
+            dag_root: leaf_root.clone(),
+            signature_digest: Blake3Hex32::of_bytes(b"sig:i64,i64->i64"),
+            spec_id: None,
+            npkg_v3_blob: None,
+            callee_roots: Vec::new(),
+            doc_summary: "sig A".to_string(),
+        },
+    )
+    .expect("add sig_a");
+    let _ = put_snapshot(&mut store, &snap1).expect("put snap1");
+    let snap2 = add_term(
+        &snap1,
+        &UcmPath::parse("math.sig_b").expect("path"),
+        TermBinding {
+            dag_blob: leaf_blob,
+            dag_root: leaf_root.clone(),
+            signature_digest: Blake3Hex32::of_bytes(b"sig:u64,u64->u64"),
+            spec_id: None,
+            npkg_v3_blob: None,
+            callee_roots: Vec::new(),
+            doc_summary: "sig B".to_string(),
+        },
+    )
+    .expect("add sig_b");
+    let head2 = put_snapshot(&mut store, &snap2).expect("put snap2");
+    write_ucm_branch_head_cas(dir_src.path(), &branch_name("main"), None, &head2)
+        .expect("write head2");
+
+    let srv = IrohUcmSyncServer::bind_loopback(dir_src.path().to_path_buf())
+        .await
+        .expect("bind src");
+    let addr = srv.endpoint_addr();
+    let acc = srv.spawn_accept_loop();
+
+    let hash_sel = format!("#{}", &leaf_root.to_hex()[..12]);
+    let err = ucm_remote_exec_over_quic_bao(
+        dir_dst.path(),
+        addr,
+        "main",
+        &hash_sel,
+        RemoteExecMode::DryRun,
+    )
+    .await
+    .expect_err("ambiguous #hash with divergent signature_digest MUST fail closed");
+    assert!(
+        err.contains(E_UCM_AMBIGUOUS_HASH),
+        "expected {E_UCM_AMBIGUOUS_HASH}, got: {err}"
+    );
+
+    acc.abort();
+    srv.close().await;
 }

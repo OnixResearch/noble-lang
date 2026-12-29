@@ -16,12 +16,13 @@
 //!   BLAKE3-verified + structurally decoded (`NUCM`, `NFD1` root & callee parity,
 //!   Verus `.npkg` v3 + `spec_id` binding) in memory BEFORE persisting to disk or
 //!   advancing `<store>/ucm-branches/<branch>.head`.
-//! - Cryptographic fast-forward ancestry and strict monotonic generation (rejecting
-//!   `u64::MAX` and unlinked histories) enforced under an exclusive `O_NOFOLLOW`
-//!   per-branch lockfile with dead-PID stale lock reclamation.
+//! - Cryptographic fast-forward ancestry and bounded monotonic generation (enforcing
+//!   `< MAX_UCM_GENERATION` and per-hop jumps `<= MAX_UCM_GENERATION_JUMP_PER_HOP`)
+//!   under a kernel-enforced (`File::try_lock`) `O_NOFOLLOW` branch lock witness.
 //! - Honest trust boundary: `execution_admitted` is ALWAYS `false`; executable RX sealing
 //!   remains strictly gated by typed Gate 17 `.npkg` v3 admission.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -29,7 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use iroh::endpoint::Connection;
-use iroh::{Endpoint, EndpointAddr, EndpointId};
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use noble_store_core::core::{
     reject_duplicate_json_keys, Blake3Hex32, BundleHash, CoreError, MAX_BUNDLE_BYTES,
 };
@@ -56,10 +57,10 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::bao_stream_verify::encode_bao_stream;
 use crate::iroh_transport::{
-    bind_loopback_endpoint, ensure_stream_eof, read_bounded_payload, read_exact_chunked,
-    verify_bao_json_for_digest, write_frame, PerPeerStreamGuard, PerPeerStreamLimiter,
-    MAX_CONCURRENT_CONNS_PER_PEER, MAX_PEER_NODE_CONCURRENT_CONNS,
-    MAX_PEER_NODE_CONCURRENT_STREAMS, MAX_STREAMS_PER_PEER,
+    bind_loopback_endpoint, bind_loopback_endpoint_with_key, ensure_stream_eof,
+    read_bounded_payload, read_exact_chunked, verify_bao_json_for_digest, write_frame,
+    PerPeerStreamGuard, PerPeerStreamLimiter, MAX_CONCURRENT_CONNS_PER_PEER,
+    MAX_PEER_NODE_CONCURRENT_CONNS, MAX_PEER_NODE_CONCURRENT_STREAMS, MAX_STREAMS_PER_PEER,
 };
 
 /// ALPN protocol identifier for Noble's live UCM QUIC + 4 KiB Bao P2P sync transport.
@@ -82,6 +83,12 @@ pub const MAX_UCM_SYNC_BLOBS: usize = 4096;
 
 /// Hard cap on total decoded blob bytes transferred in a single UCM sync session (64 MiB).
 pub const MAX_UCM_SYNC_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+/// Hard upper bound on valid UCM snapshot generations (`2^48`) preventing branch-bricking jumps.
+pub const MAX_UCM_GENERATION: u64 = 1u64 << 48;
+
+/// Hard upper bound on single-hop generation delta between parent and child snapshots.
+pub const MAX_UCM_GENERATION_JUMP_PER_HOP: u64 = 1_000_000;
 
 /// Hard cap on concurrent inbound `PushBranch` streams on [`IrohUcmSyncServer`].
 pub const MAX_CONCURRENT_PUSH_STREAMS: usize = 4;
@@ -456,13 +463,13 @@ fn validate_sync_blob_in_memory(
     }
 }
 
-fn resolve_cached_callee_ssa<F>(
+fn resolve_cached_callee_ssa<'a, F>(
     dag_blob: &Blake3Hex32,
     ssa_hash_cache: &mut BTreeMap<Blake3Hex32, Option<String>>,
     load_blob: &mut F,
 ) -> Result<Option<String>, String>
 where
-    F: FnMut(&Blake3Hex32) -> Result<Option<Vec<u8>>, String>,
+    F: FnMut(&Blake3Hex32) -> Result<Option<Cow<'a, [u8]>>, String>,
 {
     if let Some(entry) = ssa_hash_cache.get(dag_blob) {
         return Ok(entry.clone());
@@ -473,7 +480,7 @@ where
             dag_blob.to_hex()
         )
     })?;
-    let c_arena = FlatDagArena::decode_nfd1(&c_raw).map_err(|e| e.to_string())?;
+    let c_arena = FlatDagArena::decode_nfd1(c_raw.as_ref()).map_err(|e| e.to_string())?;
     let h = match c_arena.to_store_world_prog() {
         Ok(cp) => Some(
             cp.canonical_ssa_blake3()
@@ -487,23 +494,58 @@ where
     Ok(h)
 }
 
-fn verify_term_sw_callees<F>(
+fn collect_declared_callee_ssa<'a, F>(
+    callee_roots: &[Blake3Hex32],
+    by_root: &BTreeMap<&Blake3Hex32, Vec<&TermBinding>>,
+    ssa_hash_cache: &mut BTreeMap<Blake3Hex32, Option<String>>,
+    load_blob: &mut F,
+    cancelled: Option<&AtomicBool>,
+) -> Result<BTreeSet<String>, String>
+where
+    F: FnMut(&Blake3Hex32) -> Result<Option<Cow<'a, [u8]>>, String>,
+{
+    let mut declared: BTreeSet<String> = BTreeSet::new();
+    for callee_root in callee_roots {
+        if let Some(flag) = cancelled {
+            check_cancelled(flag)?;
+        }
+        if let Some(c_bindings) = by_root.get(callee_root) {
+            for cb in c_bindings {
+                if let Some(flag) = cancelled {
+                    check_cancelled(flag)?;
+                }
+                if let Some(ssa_hex) =
+                    resolve_cached_callee_ssa(&cb.dag_blob, ssa_hash_cache, load_blob)?
+                {
+                    let _ = declared.insert(ssa_hex);
+                }
+            }
+        }
+    }
+    Ok(declared)
+}
+
+fn verify_term_sw_callees<'a, F>(
     path: &str,
     binding: &TermBinding,
     by_root: &BTreeMap<&Blake3Hex32, Vec<&TermBinding>>,
     ssa_hash_cache: &mut BTreeMap<Blake3Hex32, Option<String>>,
     load_blob: &mut F,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<(), String>
 where
-    F: FnMut(&Blake3Hex32) -> Result<Option<Vec<u8>>, String>,
+    F: FnMut(&Blake3Hex32) -> Result<Option<Cow<'a, [u8]>>, String>,
 {
+    if let Some(flag) = cancelled {
+        check_cancelled(flag)?;
+    }
     let Some(dag_raw) = load_blob(&binding.dag_blob)? else {
         return Err(format!(
             "{E_UCM_CLOSURE_BLOB_MISSING}: term `{path}` NFD1 blob `{}` missing from closure",
             binding.dag_blob.to_hex()
         ));
     };
-    let arena = FlatDagArena::decode_nfd1(&dag_raw).map_err(|e| e.to_string())?;
+    let arena = FlatDagArena::decode_nfd1(dag_raw.as_ref()).map_err(|e| e.to_string())?;
     let is_prog_root = matches!(
         arena.node(arena.root()),
         Some(FlatDagNode::StoreWorldProgRoot {
@@ -525,19 +567,13 @@ where
     if prog.sw_callees.is_empty() {
         return Ok(());
     }
-
-    let mut declared_callee_ssa: BTreeSet<String> = BTreeSet::new();
-    for callee_root in &binding.callee_roots {
-        if let Some(c_bindings) = by_root.get(callee_root) {
-            for cb in c_bindings {
-                if let Some(ssa_hex) =
-                    resolve_cached_callee_ssa(&cb.dag_blob, ssa_hash_cache, load_blob)?
-                {
-                    let _ = declared_callee_ssa.insert(ssa_hex);
-                }
-            }
-        }
-    }
+    let declared_callee_ssa = collect_declared_callee_ssa(
+        &binding.callee_roots,
+        by_root,
+        ssa_hash_cache,
+        load_blob,
+        cancelled,
+    )?;
     for sw_callee in &prog.sw_callees {
         if !declared_callee_ssa.contains(sw_callee.ssa_blake3.as_str()) {
             return Err(format!(
@@ -550,22 +586,32 @@ where
     Ok(())
 }
 
-fn validate_terms_callee_consistency<F>(
+fn validate_terms_callee_consistency<'a, H, F>(
     snap: &NamespaceSnapshot,
     terms_to_check: &[(&str, &TermBinding)],
+    mut has_blob: H,
     mut load_blob: F,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<(), String>
 where
-    F: FnMut(&Blake3Hex32) -> Result<Option<Vec<u8>>, String>,
+    H: FnMut(&Blake3Hex32) -> Result<bool, String>,
+    F: FnMut(&Blake3Hex32) -> Result<Option<Cow<'a, [u8]>>, String>,
 {
     let mut by_root: BTreeMap<&Blake3Hex32, Vec<&TermBinding>> = BTreeMap::new();
     for binding in snap.terms.values() {
         by_root.entry(&binding.dag_root).or_default().push(binding);
     }
 
+    let mut verified_present: BTreeSet<Blake3Hex32> = BTreeSet::new();
     let mut ssa_hash_cache: BTreeMap<Blake3Hex32, Option<String>> = BTreeMap::new();
     for &(path, binding) in terms_to_check {
+        if let Some(flag) = cancelled {
+            check_cancelled(flag)?;
+        }
         for callee_root in &binding.callee_roots {
+            if let Some(flag) = cancelled {
+                check_cancelled(flag)?;
+            }
             let Some(c_bindings) = by_root.get(callee_root) else {
                 return Err(format!(
                     "{E_UCM_CLOSURE_BLOB_MISSING}: term `{path}` references callee_root `{}` \
@@ -574,16 +620,29 @@ where
                 ));
             };
             for cb in c_bindings {
-                if load_blob(&cb.dag_blob)?.is_none() {
-                    return Err(format!(
-                        "{E_UCM_CLOSURE_BLOB_MISSING}: term `{path}` callee NFD1 blob `{}` \
-                         missing from verified closure",
-                        cb.dag_blob.to_hex()
-                    ));
+                if let Some(flag) = cancelled {
+                    check_cancelled(flag)?;
+                }
+                if !verified_present.contains(&cb.dag_blob) {
+                    if !has_blob(&cb.dag_blob)? {
+                        return Err(format!(
+                            "{E_UCM_CLOSURE_BLOB_MISSING}: term `{path}` callee NFD1 blob `{}` \
+                             missing from verified closure",
+                            cb.dag_blob.to_hex()
+                        ));
+                    }
+                    let _ = verified_present.insert(cb.dag_blob.clone());
                 }
             }
         }
-        verify_term_sw_callees(path, binding, &by_root, &mut ssa_hash_cache, &mut load_blob)?;
+        verify_term_sw_callees(
+            path,
+            binding,
+            &by_root,
+            &mut ssa_hash_cache,
+            &mut load_blob,
+            cancelled,
+        )?;
     }
     Ok(())
 }
@@ -593,12 +652,39 @@ fn check_snapshot_generation_valid(
     head: &Blake3Hex32,
     generation: u64,
 ) -> Result<(), String> {
-    if generation == u64::MAX {
+    if generation >= MAX_UCM_GENERATION {
         return Err(format!(
-            "{E_UCM_GENERATION_REGRESSION}: refusing sentinel u64::MAX generation on branch \
-             `{}` head {}",
+            "{E_UCM_GENERATION_REGRESSION}: refusing generation {generation} >= \
+             MAX_UCM_GENERATION ({MAX_UCM_GENERATION}) on branch `{}` head {}",
             branch.as_str(),
             head.to_hex()
+        ));
+    }
+    Ok(())
+}
+
+fn check_generation_hop_step(
+    branch: &UcmBranchName,
+    parent_digest: &Blake3Hex32,
+    parent_gen: u64,
+    child_gen: u64,
+) -> Result<(), String> {
+    if parent_gen >= child_gen {
+        return Err(format!(
+            "{E_UCM_GENERATION_REGRESSION}: branch `{}` ancestor `{}` gen {parent_gen} is not \
+             strictly below child gen {child_gen}",
+            branch.as_str(),
+            parent_digest.to_hex()
+        ));
+    }
+    let jump = child_gen.saturating_sub(parent_gen);
+    if jump > MAX_UCM_GENERATION_JUMP_PER_HOP {
+        return Err(format!(
+            "{E_UCM_GENERATION_REGRESSION}: branch `{}` single-hop generation jump {jump} \
+             (parent `{}` gen {parent_gen} -> child gen {child_gen}) exceeds \
+             MAX_UCM_GENERATION_JUMP_PER_HOP ({MAX_UCM_GENERATION_JUMP_PER_HOP})",
+            branch.as_str(),
+            parent_digest.to_hex()
         ));
     }
     Ok(())
@@ -651,15 +737,7 @@ fn decode_and_check_intermediate_ancestor(
         )
     })?;
     check_snapshot_generation_valid(branch, parent_digest, parent_snap.generation)?;
-    if parent_snap.generation >= cur_gen {
-        return Err(format!(
-            "{E_UCM_GENERATION_REGRESSION}: branch `{}` ancestor `{}` gen {} is not strictly \
-             below child gen {cur_gen}",
-            branch.as_str(),
-            parent_digest.to_hex(),
-            parent_snap.generation
-        ));
-    }
+    check_generation_hop_step(branch, parent_digest, parent_snap.generation, cur_gen)?;
     if parent_snap.generation <= target_generation {
         return Err(format!(
             "{E_UCM_GENERATION_REGRESSION}: branch `{}` head {} diverged from current head \
@@ -703,14 +781,12 @@ fn evaluate_ancestry_hop(
         ));
     };
     if &parent_digest == target.target_ancestor {
-        if target.target_generation >= cur_gen {
-            return Err(format!(
-                "{E_UCM_GENERATION_REGRESSION}: branch `{}` ancestor gen {} not below \
-                 child gen {cur_gen}",
-                target.branch.as_str(),
-                target.target_generation
-            ));
-        }
+        check_generation_hop_step(
+            target.branch,
+            &parent_digest,
+            target.target_generation,
+            cur_gen,
+        )?;
         return Ok(AncestryHopDecision::ReachedTarget);
     }
     if !visited.insert(parent_digest.clone()) {
@@ -809,6 +885,7 @@ fn resolve_term_selector<'a>(
         let same_semantic = matches.iter().all(|m| {
             m.binding.dag_root == first.binding.dag_root
                 && m.binding.dag_blob == first.binding.dag_blob
+                && m.binding.signature_digest == first.binding.signature_digest
                 && m.binding.npkg_v3_blob == first.binding.npkg_v3_blob
                 && m.binding.callee_roots == first.binding.callee_roots
                 && m.binding.spec_id == first.binding.spec_id
@@ -837,40 +914,46 @@ fn resolve_term_selector<'a>(
     }
 }
 
+struct ClosureExpansionState<'a> {
+    refs: BTreeMap<Blake3Hex32, SyncBlobKind>,
+    visited_roots: BTreeSet<Blake3Hex32>,
+    queue: VecDeque<&'a TermBinding>,
+    closure_terms: Vec<(&'a str, &'a TermBinding)>,
+}
+
 fn expand_callee_roots<'a>(
-    by_root: &BTreeMap<&'a Blake3Hex32, Vec<&'a TermBinding>>,
+    paths_by_root: &BTreeMap<&'a Blake3Hex32, Vec<(&'a str, &'a TermBinding)>>,
     curr: &'a TermBinding,
     max_blobs: usize,
-    refs: &mut BTreeMap<Blake3Hex32, SyncBlobKind>,
-    visited_roots: &mut BTreeSet<Blake3Hex32>,
-    queue: &mut VecDeque<&'a TermBinding>,
+    state: &mut ClosureExpansionState<'a>,
 ) -> Result<(), String> {
     for callee_root in &curr.callee_roots {
-        if !visited_roots.insert(callee_root.clone()) {
+        if !state.visited_roots.insert(callee_root.clone()) {
             continue;
         }
-        let Some(callee_bindings) = by_root.get(callee_root) else {
+        let Some(callee_entries) = paths_by_root.get(callee_root) else {
             return Err(format!(
                 "{E_UCM_CLOSURE_BLOB_MISSING}: callee root `{}` missing in snapshot",
                 callee_root.to_hex()
             ));
         };
-        for cb in callee_bindings {
+        for &(c_path, cb) in callee_entries {
             insert_sync_blob_ref(
-                refs,
+                &mut state.refs,
                 cb.dag_blob.clone(),
                 SyncBlobKind::Nfd1(cb.dag_root.clone()),
                 max_blobs,
             )?;
             if let Some(ref dep_npkg) = cb.npkg_v3_blob {
                 insert_sync_blob_ref(
-                    refs,
+                    &mut state.refs,
                     dep_npkg.clone(),
                     SyncBlobKind::NpkgV3(cb.spec_id.clone()),
                     max_blobs,
                 )?;
             }
-            queue.push_back(cb);
+            state.closure_terms.push((c_path, cb));
+            state.queue.push_back(cb);
         }
     }
     Ok(())
@@ -878,20 +961,15 @@ fn expand_callee_roots<'a>(
 
 fn index_snapshot_terms_by_root(
     snap: &NamespaceSnapshot,
-) -> (
-    BTreeMap<&Blake3Hex32, Vec<&TermBinding>>,
-    BTreeMap<&Blake3Hex32, Vec<(&str, &TermBinding)>>,
-) {
-    let mut by_root: BTreeMap<&Blake3Hex32, Vec<&TermBinding>> = BTreeMap::new();
+) -> BTreeMap<&Blake3Hex32, Vec<(&str, &TermBinding)>> {
     let mut paths_by_root: BTreeMap<&Blake3Hex32, Vec<(&str, &TermBinding)>> = BTreeMap::new();
     for (p, binding) in &snap.terms {
-        by_root.entry(&binding.dag_root).or_default().push(binding);
         paths_by_root
             .entry(&binding.dag_root)
             .or_default()
             .push((p.as_str(), binding));
     }
-    (by_root, paths_by_root)
+    paths_by_root
 }
 
 fn collect_term_closure_blobs<'a>(
@@ -900,33 +978,39 @@ fn collect_term_closure_blobs<'a>(
     root_path: &'a str,
     root_binding: &'a TermBinding,
 ) -> Result<(BTreeMap<Blake3Hex32, SyncBlobKind>, Vec<(&'a str, &'a TermBinding)>), String> {
-    let (by_root, paths_by_root) = index_snapshot_terms_by_root(snap);
+    let paths_by_root = index_snapshot_terms_by_root(snap);
     let max_blobs = MAX_UCM_CLOSURE_BLOBS.saturating_add(1);
-    let mut refs: BTreeMap<Blake3Hex32, SyncBlobKind> = BTreeMap::new();
-    insert_sync_blob_ref(&mut refs, snap_digest.clone(), SyncBlobKind::Snapshot, max_blobs)?;
+    let mut state = ClosureExpansionState {
+        refs: BTreeMap::new(),
+        visited_roots: BTreeSet::new(),
+        queue: VecDeque::new(),
+        closure_terms: vec![(root_path, root_binding)],
+    };
     insert_sync_blob_ref(
-        &mut refs,
+        &mut state.refs,
+        snap_digest.clone(),
+        SyncBlobKind::Snapshot,
+        max_blobs,
+    )?;
+    insert_sync_blob_ref(
+        &mut state.refs,
         root_binding.dag_blob.clone(),
         SyncBlobKind::Nfd1(root_binding.dag_root.clone()),
         max_blobs,
     )?;
     if let Some(ref npkg) = root_binding.npkg_v3_blob {
         insert_sync_blob_ref(
-            &mut refs,
+            &mut state.refs,
             npkg.clone(),
             SyncBlobKind::NpkgV3(root_binding.spec_id.clone()),
             max_blobs,
         )?;
     }
-
-    let mut visited_roots: BTreeSet<Blake3Hex32> = BTreeSet::new();
-    let mut queue: VecDeque<&TermBinding> = VecDeque::new();
-    let mut closure_terms: Vec<(&str, &TermBinding)> = vec![(root_path, root_binding)];
-    let _ = visited_roots.insert(root_binding.dag_root.clone());
-    queue.push_back(root_binding);
+    let _ = state.visited_roots.insert(root_binding.dag_root.clone());
+    state.queue.push_back(root_binding);
 
     let mut steps = 0usize;
-    while let Some(curr) = queue.pop_front() {
+    while let Some(curr) = state.queue.pop_front() {
         steps = steps.saturating_add(1);
         if steps > MAX_UCM_TRAVERSAL_STEPS {
             return Err(format!(
@@ -934,17 +1018,9 @@ fn collect_term_closure_blobs<'a>(
                  {MAX_UCM_TRAVERSAL_STEPS} steps"
             ));
         }
-        let prev_len = visited_roots.len();
-        expand_callee_roots(&by_root, curr, max_blobs, &mut refs, &mut visited_roots, &mut queue)?;
-        if visited_roots.len() > prev_len {
-            for callee_root in &curr.callee_roots {
-                if let Some(entries) = paths_by_root.get(callee_root) {
-                    closure_terms.extend(entries.iter().copied());
-                }
-            }
-        }
+        expand_callee_roots(&paths_by_root, curr, max_blobs, &mut state)?;
     }
-    Ok((refs, closure_terms))
+    Ok((state.refs, state.closure_terms))
 }
 
 fn compute_remote_exec_attestation(
@@ -1747,6 +1823,49 @@ fn collect_push_ancestors_under_lock(
     )
 }
 
+fn validate_staged_push_callees(
+    incoming_snap: &NamespaceSnapshot,
+    pending_writes: &[(Blake3Hex32, Vec<u8>)],
+    cur_store: Option<&LocalOfflineStore>,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
+    let pending_index: BTreeMap<&Blake3Hex32, &[u8]> = pending_writes
+        .iter()
+        .map(|(d, raw)| (d, raw.as_slice()))
+        .collect();
+    let all_terms: Vec<(&str, &TermBinding)> = incoming_snap
+        .terms
+        .iter()
+        .map(|(p, b)| (p.as_str(), b))
+        .collect();
+    validate_terms_callee_consistency(
+        incoming_snap,
+        &all_terms,
+        |d| {
+            if pending_index.contains_key(d) {
+                return Ok(true);
+            }
+            match cur_store {
+                Some(s) => s
+                    .blobs()
+                    .contains_blob(&BundleHash::from_digest(d.clone()))
+                    .map_err(|e| e.to_string()),
+                None => Ok(false),
+            }
+        },
+        |d| {
+            if let Some(&raw) = pending_index.get(d) {
+                return Ok(Some(Cow::Borrowed(raw)));
+            }
+            match cur_store {
+                Some(s) => Ok(s.get_blob(d).map_err(|e| e.to_string())?.map(Cow::Owned)),
+                None => Ok(None),
+            }
+        },
+        Some(cancelled),
+    )
+}
+
 fn verify_and_commit_push_under_lock(
     store_dir: &Path,
     branch: &UcmBranchName,
@@ -1759,6 +1878,7 @@ fn verify_and_commit_push_under_lock(
     check_cancelled(cancelled)?;
     let lock = UcmBranchHeadLock::acquire(store_dir, branch).map_err(|e| e.to_string())?;
     check_cancelled(cancelled)?;
+    check_snapshot_generation_valid(branch, head_digest, incoming_snap.generation)?;
 
     let cur_store = open_existing_local_store_if_present(store_dir).map_err(|e| e.to_string())?;
     let current_head_opt = read_ucm_branch_head(store_dir, branch).map_err(|e| e.to_string())?;
@@ -1779,20 +1899,7 @@ fn verify_and_commit_push_under_lock(
 
     let (pending_writes, already_present_blobs) =
         stage_verified_push_writes(cur_store.as_ref(), incoming_map, ref_blobs, cancelled)?;
-    let all_terms: Vec<(&str, &TermBinding)> = incoming_snap
-        .terms
-        .iter()
-        .map(|(p, b)| (p.as_str(), b))
-        .collect();
-    validate_terms_callee_consistency(incoming_snap, &all_terms, |d| {
-        if let Some((_, raw)) = pending_writes.iter().find(|(pd, _)| pd == d) {
-            return Ok(Some(raw.clone()));
-        }
-        match cur_store.as_ref() {
-            Some(s) => s.get_blob(d).map_err(|e| e.to_string()),
-            None => Ok(None),
-        }
-    })?;
+    validate_staged_push_callees(incoming_snap, &pending_writes, cur_store.as_ref(), cancelled)?;
 
     persist_staged_push_writes(
         store_dir,
@@ -1900,8 +2007,15 @@ struct IrohUcmSyncClient {
 
 impl IrohUcmSyncClient {
     async fn bind_loopback(peer_addr: EndpointAddr) -> Result<Self, String> {
+        Self::bind_loopback_with_key(peer_addr, None).await
+    }
+
+    async fn bind_loopback_with_key(
+        peer_addr: EndpointAddr,
+        secret_key: Option<SecretKey>,
+    ) -> Result<Self, String> {
         validate_loopback_peer_addr(&peer_addr)?;
-        let endpoint = bind_loopback_endpoint(Vec::new())
+        let endpoint = bind_loopback_endpoint_with_key(Vec::new(), secret_key)
             .await
             .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -2585,9 +2699,13 @@ async fn ucm_pull_with_client(
         .iter()
         .map(|(p, b)| (p.as_str(), b))
         .collect();
-    validate_terms_callee_consistency(&remote_snap, &all_terms, |d| {
-        Ok(all_verified.get(d).cloned())
-    })?;
+    validate_terms_callee_consistency(
+        &remote_snap,
+        &all_terms,
+        |d| Ok(all_verified.contains_key(d)),
+        |d| Ok(all_verified.get(d).map(|v| Cow::Borrowed(v.as_slice()))),
+        None,
+    )?;
 
     let blobs_transferred = pending_writes.len();
     commit_pulled_branch_blocking(
@@ -2643,10 +2761,21 @@ fn load_and_validate_push_closure(
         .iter()
         .map(|(p, b)| (p.as_str(), b))
         .collect();
-    validate_terms_callee_consistency(local_snap, &all_terms, |d| {
-        Ok(local_raw_blobs.get(d).cloned())
-    })?;
+    validate_terms_callee_consistency(
+        local_snap,
+        &all_terms,
+        |d| Ok(local_raw_blobs.contains_key(d)),
+        |d| Ok(local_raw_blobs.get(d).map(|v| Cow::Borrowed(v.as_slice()))),
+        None,
+    )?;
     Ok(local_raw_blobs)
+}
+
+struct StagedLocalPush {
+    local_head: Blake3Hex32,
+    local_generation: u64,
+    min_head_closure_len: usize,
+    local_raw_blobs: BTreeMap<Blake3Hex32, Vec<u8>>,
 }
 
 async fn stage_local_push_closure_blocking(
@@ -2654,7 +2783,7 @@ async fn stage_local_push_closure_blocking(
     branch: &UcmBranchName,
     remote_head_opt: Option<Blake3Hex32>,
     remote_gen_opt: Option<u64>,
-) -> Result<(Blake3Hex32, u64, BTreeMap<Blake3Hex32, Vec<u8>>), String> {
+) -> Result<StagedLocalPush, String> {
     let dir_local = local_store_dir.to_path_buf();
     let branch_local = branch.clone();
     run_blocking(move || {
@@ -2678,6 +2807,7 @@ async fn stage_local_push_closure_blocking(
         check_snapshot_generation_valid(&branch_local, &local_head, local_snap.generation)?;
 
         let mut ref_blobs = collect_snapshot_sync_blobs(&local_head, &local_snap)?;
+        let min_head_closure_len = ref_blobs.len();
         if let (Some(rh), Some(rg)) = (remote_head_opt.as_ref(), remote_gen_opt) {
             let target = AncestryTarget {
                 branch: &branch_local,
@@ -2702,7 +2832,12 @@ async fn stage_local_push_closure_blocking(
         }
         let local_raw_blobs =
             load_and_validate_push_closure(&local_store, &local_snap, &ref_blobs)?;
-        Ok((local_head, local_snap.generation, local_raw_blobs))
+        Ok(StagedLocalPush {
+            local_head,
+            local_generation: local_snap.generation,
+            min_head_closure_len,
+            local_raw_blobs,
+        })
     })
     .await
 }
@@ -2715,8 +2850,20 @@ pub async fn ucm_push_over_quic_bao(
     peer_addr: EndpointAddr,
     branch_raw: &str,
 ) -> Result<UcmQuicSyncReport, String> {
+    ucm_push_over_quic_bao_with_key(local_store_dir, peer_addr, branch_raw, None).await
+}
+
+/// Push ONLY missing UCM branch closure blobs over live loopback Iroh QUIC + 4 KiB Bao using
+/// an optional explicit Ed25519 `iroh::SecretKey` (required when the remote server enforces
+/// [`UcmPushPolicy::AllowAuthorizedPeers`]).
+pub async fn ucm_push_over_quic_bao_with_key(
+    local_store_dir: &Path,
+    peer_addr: EndpointAddr,
+    branch_raw: &str,
+    secret_key: Option<SecretKey>,
+) -> Result<UcmQuicSyncReport, String> {
     let branch = UcmBranchName::parse(branch_raw).map_err(|e| e.to_string())?;
-    let client = IrohUcmSyncClient::bind_loopback(peer_addr).await?;
+    let client = IrohUcmSyncClient::bind_loopback_with_key(peer_addr, secret_key).await?;
 
     let (remote_head_opt, remote_gen_opt) = match client.get_branch_head(&branch).await {
         Ok(pair) => pair,
@@ -2725,7 +2872,7 @@ pub async fn ucm_push_over_quic_bao(
             return Err(err);
         }
     };
-    let (local_head, local_gen, local_raw_blobs) = match stage_local_push_closure_blocking(
+    let staged = match stage_local_push_closure_blocking(
         local_store_dir,
         &branch,
         remote_head_opt.clone(),
@@ -2733,22 +2880,14 @@ pub async fn ucm_push_over_quic_bao(
     )
     .await
     {
-        Ok(triple) => triple,
+        Ok(s) => s,
         Err(err) => {
             client.close().await;
             return Err(err);
         }
     };
 
-    let outcome = ucm_push_with_client(
-        &client,
-        &branch,
-        remote_head_opt,
-        &local_head,
-        local_gen,
-        &local_raw_blobs,
-    )
-    .await;
+    let outcome = ucm_push_with_client(&client, &branch, remote_head_opt, &staged).await;
     client.close().await;
     outcome
 }
@@ -2790,41 +2929,46 @@ async fn ucm_push_with_client(
     client: &IrohUcmSyncClient,
     branch: &UcmBranchName,
     remote_head_opt: Option<Blake3Hex32>,
-    local_head: &Blake3Hex32,
-    local_generation: u64,
-    local_raw_blobs: &BTreeMap<Blake3Hex32, Vec<u8>>,
+    staged: &StagedLocalPush,
 ) -> Result<UcmQuicSyncReport, String> {
-    let all_digests: Vec<Blake3Hex32> = local_raw_blobs.keys().cloned().collect();
+    let all_digests: Vec<Blake3Hex32> = staged.local_raw_blobs.keys().cloned().collect();
     let missing_digests = client.have_blobs(&all_digests).await?;
     let already_present_blobs = all_digests.len().saturating_sub(missing_digests.len());
     let (wire_blobs, bytes_transferred) =
-        encode_missing_push_blobs(&missing_digests, local_raw_blobs)?;
+        encode_missing_push_blobs(&missing_digests, &staged.local_raw_blobs)?;
 
     let blobs_sent = wire_blobs.len();
-    let (ack_gen, blobs_persisted, ack_already_present) =
-        client.push_branch(branch, local_head, wire_blobs).await?;
-    if ack_gen != local_generation {
+    let (ack_gen, blobs_persisted, ack_already_present) = client
+        .push_branch(branch, &staged.local_head, wire_blobs)
+        .await?;
+    if ack_gen != staged.local_generation {
         return Err(format!(
-            "{E_UCM_REMOTE_TAMPER}: PushBranchAck generation {ack_gen} != local \
-             {local_generation}"
+            "{E_UCM_REMOTE_TAMPER}: PushBranchAck generation {ack_gen} != local {}",
+            staged.local_generation
         ));
     }
+    let total_ack = blobs_persisted
+        .checked_add(ack_already_present)
+        .ok_or_else(|| {
+            format!("{E_UCM_REMOTE_TAMPER}: PushBranchAck blob counts overflowed usize")
+        })?;
     if blobs_persisted > blobs_sent
-        || blobs_persisted.checked_add(ack_already_present) != Some(local_raw_blobs.len())
+        || !(staged.min_head_closure_len..=staged.local_raw_blobs.len()).contains(&total_ack)
     {
         return Err(format!(
             "{E_UCM_REMOTE_TAMPER}: PushBranchAck counts inconsistent \
              (persisted={blobs_persisted}, already_present={ack_already_present}, \
-             sent={blobs_sent}, expected_total={})",
-            local_raw_blobs.len()
+             total_ack={total_ack}, sent={blobs_sent}, expected_range={}..={})",
+            staged.min_head_closure_len,
+            staged.local_raw_blobs.len()
         ));
     }
 
     Ok(UcmQuicSyncReport {
         branch: branch.as_str().to_string(),
         old_head: remote_head_opt,
-        new_head: local_head.clone(),
-        new_generation: local_generation,
+        new_head: staged.local_head.clone(),
+        new_generation: staged.local_generation,
         blobs_transferred: blobs_persisted,
         already_present_blobs: already_present_blobs.max(ack_already_present),
         bytes_transferred,
@@ -2872,9 +3016,13 @@ fn verify_in_memory_remote_closure(
             .put_blob_verified(digest, raw)
             .map_err(|e| e.to_string())?;
     }
-    validate_terms_callee_consistency(remote_snap, closure_terms, |d| {
-        Ok(all_verified.get(d).cloned())
-    })?;
+    validate_terms_callee_consistency(
+        remote_snap,
+        closure_terms,
+        |d| Ok(all_verified.contains_key(d)),
+        |d| Ok(all_verified.get(d).map(|v| Cow::Borrowed(v.as_slice()))),
+        None,
+    )?;
     if let Some(ref npkg_digest) = root_binding.npkg_v3_blob {
         let plan =
             build_remote_closure_plan(&mem_store, remote_snap, term_path, npkg_digest.clone())

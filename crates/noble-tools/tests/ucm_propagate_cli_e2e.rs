@@ -1616,3 +1616,74 @@ fn cli_equiv_register_supports_standalone_sharded_store_and_fails_closed_on_corr
         "corrupt branch head must surface {E_NUCM_STORE}, got: {stderr}"
     );
 }
+
+#[test]
+fn cli_propagate_and_equiv_register_fail_closed_on_nonexistent_store_without_mkdir() {
+    let tmp = TempDirGuard::create("nonexistent-store-no-mkdir");
+
+    // 1. Live `noble ucm propagate` against a nonexistent `--store` typo must fail closed AND
+    //    leave the target directory absent on disk.
+    let prop_missing = tmp.path().join("typo-propagate-store");
+    let prop_missing_s = prop_missing.to_str().expect("utf8");
+    assert!(!prop_missing.exists());
+    let prop_out = run_ucm(&["propagate", "--store", prop_missing_s, "--json"]);
+    assert!(!prop_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&prop_out.stderr).contains(E_NUCM_STORE),
+        "expected {E_NUCM_STORE}, got: {}",
+        String::from_utf8_lossy(&prop_out.stderr)
+    );
+    assert!(
+        !prop_missing.exists(),
+        "propagate must never mkdir nonexistent `--store` path"
+    );
+
+    // 2. `noble ucm equiv-register` with hex digests against a nonexistent `--store` typo must
+    //    fail closed AND leave the target directory absent on disk.
+    let eq_missing = tmp.path().join("typo-equiv-store");
+    let eq_missing_s = eq_missing.to_str().expect("utf8");
+    assert!(!eq_missing.exists());
+    let lhs_hex = Blake3Hex32::of_bytes(b"missing_store_lhs").to_hex();
+    let rhs_hex = Blake3Hex32::of_bytes(b"missing_store_rhs").to_hex();
+    let proof_hex = Blake3Hex32::of_bytes(b"missing_store_proof").to_hex();
+    let eq_out = run_ucm(&[
+        "equiv-register",
+        "--lhs",
+        &lhs_hex,
+        "--rhs",
+        &rhs_hex,
+        "--proof-blob",
+        &proof_hex,
+        "--store",
+        eq_missing_s,
+        "--json",
+    ]);
+    assert!(!eq_out.status.success());
+    assert!(
+        !eq_missing.exists(),
+        "equiv-register must never mkdir nonexistent `--store` path"
+    );
+
+    // 3. `noble ucm equiv-register` with a UCM path against a nonexistent `--store` typo must
+    //    also fail closed without creating any directory.
+    let eq_path_missing = tmp.path().join("typo-equiv-path-store");
+    let eq_path_missing_s = eq_path_missing.to_str().expect("utf8");
+    assert!(!eq_path_missing.exists());
+    let eq_path_out = run_ucm(&[
+        "equiv-register",
+        "--lhs",
+        "math.leaf",
+        "--rhs",
+        &rhs_hex,
+        "--proof-blob",
+        &proof_hex,
+        "--store",
+        eq_path_missing_s,
+        "--json",
+    ]);
+    assert!(!eq_path_out.status.success());
+    assert!(
+        !eq_path_missing.exists(),
+        "equiv-register with UCM path must never mkdir nonexistent `--store` path"
+    );
+}

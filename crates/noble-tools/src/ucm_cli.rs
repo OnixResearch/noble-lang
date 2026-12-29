@@ -12,10 +12,8 @@
 //! strictly gated by typed Gate 17 `.npkg` v3 admission.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write as _;
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -30,14 +28,12 @@ use noble_store_core::core::{
 use noble_store_core::flat_dag_store::{
     get_store_world_prog_dag, put_flat_dag, E_FLAT_DAG_BLOB_NOT_FOUND, E_FLAT_DAG_ROOT_MISMATCH,
 };
-#[cfg(unix)]
-use noble_store_core::fs_slot::o_nofollow_flag;
 use noble_store_core::fs_slot::{
     read_regular_file_nofollow, read_regular_file_nofollow_if_present, reject_symlink_in_path,
     resolve_out_dir_path, verify_existing_dir_no_symlinks, ReadRegularFileError,
 };
 use noble_store_core::local_disk::{
-    ensure_hardened_dir, reject_symlink_dest, write_file_atomic_nofollow, LocalOfflineStore,
+    write_file_atomic_nofollow, LocalOfflineStore, UcmBranchHeadLock, UcmBranchName,
 };
 use noble_store_core::storage_port::{SlotStoragePort, StoreError};
 use noble_store_core::ucm_namespace::{
@@ -93,12 +89,6 @@ const MAX_WATCH_EVENTS: usize = 10_000;
 
 /// Maximum directory traversal depth for `noble ucm seed`.
 const MAX_SEED_DIR_DEPTH: usize = 8;
-
-/// Maximum retries acquiring the per-branch exclusive lockfile.
-const BRANCH_LOCK_MAX_RETRIES: usize = 40;
-
-/// Delay between branch lockfile acquisition retries.
-const BRANCH_LOCK_RETRY_DELAY: Duration = Duration::from_millis(10);
 
 /// Honest boundary admission note emitted on remote bundle pack/verify.
 pub const UCM_REMOTE_ADMISSION_NOTE: &str = "Remote closure verifies BLAKE3 integrity and .npkg v3 structural layout only; \
@@ -177,11 +167,12 @@ usage: noble ucm <subcommand> [args...]
   noble ucm remote-verify --bundle <bundle.json> --store <dir> [--json]
       Import missing closure blobs after full in-memory BLAKE3 + NFD1 + .npkg v3 verification (execution_admitted=false).
   noble ucm propagate --store <dir> [--branch main] [--from <hex64> --to <hex64>] [--dry-run] [--json]
-      Propagate pending or explicit NFD1 callee root rewrites across callers with zero-reproof early cutoff.
+      Propagate pending or explicit NFD1 callee root rewrites across callers, \
+      clearing stale concrete .npkg v3 blobs and recording advisory equivalence provenance (reproof_required=true).
   noble ucm resolve <path|#hash> --store <dir> --isa <isa> [--max-stack <B>] [--max-steps <N>] [--ct <0..2>] [--allow-unadmitted-diagnostic] [--branch main] [--json]
       Resolve the Pareto-optimal proof-admitted implementation for a term's spec_id (fails closed unless --allow-unadmitted-diagnostic).
-  noble ucm equiv-register --lhs <path|#hash> --rhs <path|#hash> --proof-blob <hex64> --store <dir> [--branch main] [--json]
-      Register a semantic equivalence edge in the store Pareto/E-graph index for zero-reproof propagation cutoff.
+  noble ucm equiv-register --lhs <path|#hash> --rhs <path|#hash> --proof-blob <hex64> --store <dir> [--dep-cut-mask <u64>] [--branch main] [--json]
+      Record an unverified CAS-blob equivalence advisory edge in the store Pareto/E-graph index.
   noble ucm lsp --store <dir> [--branch main]
       Start the bounded stdio JSON-RPC 2.0 Language Server Protocol daemon over the content-addressed UCM store.";
 
@@ -687,102 +678,23 @@ fn scratch_cache_path(store_dir: &Path, dag_root_hex: &str) -> Result<PathBuf, U
     Ok(full)
 }
 
-struct BranchHeadLock {
-    lock_path: PathBuf,
-}
-
-impl Drop for BranchHeadLock {
-    fn drop(&mut self) {
-        match fs::remove_file(&self.lock_path) {
-            Ok(()) | Err(_) => {}
-        }
-    }
-}
-
-impl BranchHeadLock {
-    fn acquire(store_dir: &Path, branch: &BranchName) -> Result<Self, UcmCliError> {
-        let root = resolve_out_dir_path(store_dir)
-            .map_err(|e| UcmCliError::fail(E_NUCM_IO, format!("invalid store path: {e}")))?;
-        let branches_dir = ensure_hardened_dir(&root.join("ucm-branches")).map_err(|e| {
-            UcmCliError::fail(E_NUCM_IO, format!("ensure ucm-branches dir: {e}"))
-        })?;
-        let lock_path = branches_dir.join(format!(".{}.lock", branch.as_str()));
-        let payload = format!("{}\n", std::process::id());
-        for attempt in 0..=BRANCH_LOCK_MAX_RETRIES {
-            reject_symlink_dest(&lock_path).map_err(|e| {
-                UcmCliError::fail(E_NUCM_IO, format!("symlink branch lock: {e}"))
-            })?;
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                opts.custom_flags(o_nofollow_flag()).mode(0o600);
-            }
-            match opts.open(&lock_path) {
-                Ok(mut file) => {
-                    if let Err(err) = file
-                        .write_all(payload.as_bytes())
-                        .and_then(|()| file.sync_all())
-                    {
-                        drop(file);
-                        match fs::remove_file(&lock_path) {
-                            Ok(()) | Err(_) => {}
-                        }
-                        return Err(UcmCliError::fail(
-                            E_NUCM_IO,
-                            format!("write branch lock `{}`: {err}", lock_path.display()),
-                        ));
-                    }
-                    return Ok(Self { lock_path });
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    reject_symlink_dest(&lock_path).map_err(|e| {
-                        UcmCliError::fail(E_NUCM_IO, format!("symlink branch lock: {e}"))
-                    })?;
-                    if attempt == BRANCH_LOCK_MAX_RETRIES {
-                        return Err(UcmCliError::fail(
-                            E_NUCM_BRANCH_LOCK_TIMEOUT,
-                            format!(
-                                "timed out acquiring branch lock `{}` after {BRANCH_LOCK_MAX_RETRIES} retries",
-                                lock_path.display()
-                            ),
-                        ));
-                    }
-                    std::thread::sleep(BRANCH_LOCK_RETRY_DELAY);
-                }
-                Err(err) => {
-                    return Err(UcmCliError::fail(
-                        E_NUCM_IO,
-                        format!("create branch lock `{}`: {err}", lock_path.display()),
-                    ));
-                }
-            }
-        }
-        Err(UcmCliError::fail(
-            E_NUCM_BRANCH_LOCK_TIMEOUT,
-            format!("failed acquiring branch lock `{}`", lock_path.display()),
-        ))
-    }
-}
-
-fn write_branch_head(
-    store_dir: &Path,
-    branch: &BranchName,
-    digest: &Blake3Hex32,
-) -> Result<(), UcmCliError> {
-    let path = branch_head_path(store_dir, branch)?;
-    let content = format!("{}\n", digest.to_hex());
-    write_file_atomic_nofollow(&path, content.as_bytes())
-        .map_err(|e| UcmCliError::fail(E_NUCM_IO, format!("write branch head: {e}")))
-}
-
 pub(crate) fn commit_branch_head_cas_inner(
     store_dir: &Path,
     branch: &BranchName,
     expected_prev: Option<&Blake3Hex32>,
     next: &Blake3Hex32,
 ) -> Result<(), UcmCliError> {
-    let _lock = BranchHeadLock::acquire(store_dir, branch)?;
+    let disk_branch = UcmBranchName::parse(branch.as_str())
+        .map_err(|e| UcmCliError::fail(E_NUCM_INVALID_BRANCH, e.to_string()))?;
+    let lock = UcmBranchHeadLock::acquire(store_dir, &disk_branch).map_err(|e| {
+        let msg = e.to_string();
+        let code = if msg.contains("E_UCM_BRANCH_LOCK_TIMEOUT") {
+            E_NUCM_BRANCH_LOCK_TIMEOUT
+        } else {
+            E_NUCM_IO
+        };
+        UcmCliError::fail(code, msg)
+    })?;
     let current = read_branch_head_if_present(store_dir, branch)?;
     if current.as_ref() != expected_prev {
         let exp_s = match expected_prev {
@@ -801,7 +713,8 @@ pub(crate) fn commit_branch_head_cas_inner(
             ),
         ));
     }
-    write_branch_head(store_dir, branch, next)
+    lock.write_head(next)
+        .map_err(|e| UcmCliError::fail(E_NUCM_IO, format!("write branch head: {e}")))
 }
 
 /// Atomically advance `<store>/ucm-branches/<branch>.head` under an exclusive `O_NOFOLLOW`

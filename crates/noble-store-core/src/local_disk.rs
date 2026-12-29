@@ -1946,75 +1946,77 @@ impl UcmBranchName {
     }
 }
 
-/// Exclusive `O_NOFOLLOW` lockfile guard for `<store>/ucm-branches/.<branch>.lock` with
-/// dead-PID stale lock reclamation.
+/// Exclusive kernel-enforced (`std::fs::File::try_lock`) `O_NOFOLLOW` lock witness for
+/// `<store>/ucm-branches/.<branch>.lock`, bound to a specific canonical `store_root` and
+/// [`UcmBranchName`].
+///
+/// Dropping this guard closes the file descriptor and releases the OS lock atomically without
+/// unlinking the lockfile (eliminating stale locks, unlink TOCTOU, and PID-reuse races).
 pub struct UcmBranchHeadLock {
-    lock_path: PathBuf,
-}
-
-impl Drop for UcmBranchHeadLock {
-    fn drop(&mut self) {
-        match fs::remove_file(&self.lock_path) {
-            Ok(()) | Err(_) => {}
-        }
-    }
-}
-
-fn try_reclaim_stale_ucm_branch_lock(lock_path: &Path) -> Result<bool, CoreError> {
-    reject_symlink_dest(lock_path)?;
-    let existing = match read_regular_file_nofollow_if_present(lock_path, MAX_GC_LOCK_BYTES) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return Ok(true),
-        Err(ReadRegularFileError::SymlinkAttack(msg)) => {
-            return Err(CoreError::Transport(format!(
-                "symlink branch lock `{}`: {msg}",
-                lock_path.display()
-            )));
-        }
-        Err(ReadRegularFileError::Other) => return Ok(false),
-    };
-    let Ok(text) = std::str::from_utf8(&existing) else {
-        return Ok(false);
-    };
-    let Ok(holder_pid) = text.trim().parse::<u32>() else {
-        return Ok(false);
-    };
-    if is_pid_alive(holder_pid) {
-        return Ok(false);
-    }
-    match fs::remove_file(lock_path) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
-        Err(_) => Ok(false),
-    }
+    store_root: PathBuf,
+    branch: UcmBranchName,
+    _file: fs::File,
 }
 
 impl UcmBranchHeadLock {
     pub fn acquire(store_dir: &Path, branch: &UcmBranchName) -> Result<Self, CoreError> {
-        let root = resolve_out_dir_path(store_dir)?;
-        let branches_dir = ensure_hardened_dir(&root.join("ucm-branches"))?;
+        let store_root = resolve_out_dir_path(store_dir)?;
+        let branches_dir = ensure_hardened_dir(&store_root.join("ucm-branches"))?;
         let lock_path = branches_dir.join(format!(".{}.lock", branch.as_str()));
-        let payload = format!("{}\n", std::process::id());
+        reject_symlink_dest(&lock_path)?;
+
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600);
+            opts.custom_flags(crate::fs_slot::o_nofollow_flag());
+        }
+        let file = opts.open(&lock_path).map_err(|e| {
+            CoreError::Transport(format!("open branch lock `{}`: {e}", lock_path.display()))
+        })?;
+        let meta = file.metadata().map_err(|e| {
+            CoreError::Transport(format!("fstat branch lock `{}`: {e}", lock_path.display()))
+        })?;
+        require_regular_non_symlink_dest(&meta, &lock_path, "ucm branch lock")?;
+
         for attempt in 0..=UCM_BRANCH_LOCK_MAX_RETRIES {
-            reject_symlink_dest(&lock_path)?;
-            if write_new_nofollow_temp_mode(&lock_path, payload.as_bytes(), Some(0o600)).is_ok() {
-                return Ok(Self { lock_path });
+            match file.try_lock() {
+                Ok(()) => {
+                    return Ok(Self {
+                        store_root,
+                        branch: branch.clone(),
+                        _file: file,
+                    });
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    if attempt == UCM_BRANCH_LOCK_MAX_RETRIES {
+                        return Err(CoreError::Transport(format!(
+                            "E_UCM_BRANCH_LOCK_TIMEOUT: timed out acquiring `{}`",
+                            lock_path.display()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(fs::TryLockError::Error(e)) => {
+                    return Err(CoreError::Transport(format!(
+                        "flock branch lock `{}`: {e}",
+                        lock_path.display()
+                    )));
+                }
             }
-            if try_reclaim_stale_ucm_branch_lock(&lock_path)? {
-                continue;
-            }
-            if attempt == UCM_BRANCH_LOCK_MAX_RETRIES {
-                return Err(CoreError::Transport(format!(
-                    "E_UCM_BRANCH_LOCK_TIMEOUT: timed out acquiring `{}`",
-                    lock_path.display()
-                )));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
         }
         Err(CoreError::Transport(format!(
             "E_UCM_BRANCH_LOCK_TIMEOUT: failed acquiring `{}`",
             lock_path.display()
         )))
+    }
+
+    /// Atomically write `<store_root>/ucm-branches/<branch>.head` using this bound lock witness.
+    pub fn write_head(&self, digest: &Blake3Hex32) -> Result<(), CoreError> {
+        let path = ucm_branch_head_path(&self.store_root, &self.branch)?;
+        let payload = format!("{}\n", digest.to_hex());
+        write_file_atomic_nofollow(&path, payload.as_bytes())
     }
 }
 
@@ -2046,15 +2048,27 @@ pub fn read_ucm_branch_head(
 }
 
 /// Write `<store>/ucm-branches/<branch>.head` atomically while caller holds [`UcmBranchHeadLock`].
+///
+/// Fails closed with `E_UCM_BRANCH_CAS_MISMATCH` if `lock` is bound to a different store root
+/// or branch.
 pub fn write_ucm_branch_head_locked(
     store_dir: &Path,
     branch: &UcmBranchName,
-    _lock: &UcmBranchHeadLock,
+    lock: &UcmBranchHeadLock,
     digest: &Blake3Hex32,
 ) -> Result<(), CoreError> {
-    let path = ucm_branch_head_path(store_dir, branch)?;
-    let payload = format!("{}\n", digest.to_hex());
-    write_file_atomic_nofollow(&path, payload.as_bytes())
+    let resolved_root = resolve_out_dir_path(store_dir)?;
+    if resolved_root != lock.store_root || branch != &lock.branch {
+        return Err(CoreError::Transport(format!(
+            "E_UCM_BRANCH_CAS_MISMATCH: lock witness bound to `{}` branch `{}` cannot write \
+             `{}` branch `{}`",
+            lock.store_root.display(),
+            lock.branch.as_str(),
+            resolved_root.display(),
+            branch.as_str()
+        )));
+    }
+    lock.write_head(digest)
 }
 
 /// Atomically advance `<store>/ucm-branches/<branch>.head` iff current matches `expected_prev`.

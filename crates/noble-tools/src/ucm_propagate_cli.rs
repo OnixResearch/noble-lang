@@ -848,13 +848,8 @@ pub fn run_ucm_propagate_cli(args: &[String]) -> Result<(), UcmCliError> {
         return Ok(());
     };
 
-    let mut ucm_store = if inp.dry_run {
-        LocalOfflineStore::open_existing(inp.store_dir.clone())
-            .map_err(|e| UcmCliError::fail(E_NUCM_STORE, e.to_string()))?
-    } else {
-        LocalOfflineStore::open(inp.store_dir.clone())
-            .map_err(|e| UcmCliError::fail(E_NUCM_STORE, e.to_string()))?
-    };
+    let mut ucm_store = LocalOfflineStore::open_existing(inp.store_dir.clone())
+        .map_err(|e| UcmCliError::fail(E_NUCM_STORE, e.to_string()))?;
     let (prev_head, snap) = load_branch_snapshot(&ucm_store, &inp.store_dir, &inp.branch)?;
     let (sharded, world_snap) = load_optional_world_root_ro(&inp.store_dir)?;
     let equiv_root = world_snap.as_ref().and_then(|w| w.equiv_edges_root()).cloned();
@@ -1473,9 +1468,9 @@ pub fn run_ucm_equiv_register_cli(args: &[String]) -> Result<(), UcmCliError> {
 
     let (lhs_digest, rhs_digest) = resolve_equiv_endpoints(&inp)?;
 
-    let world_ref = AtomicWorldRootRef::open(inp.store_dir.clone())
+    let world_ref = AtomicWorldRootRef::open_existing(inp.store_dir.clone())
         .map_err(|e| UcmCliError::fail(E_NUCM_IO, e.to_string()))?;
-    let mut sharded = ShardedDiskBlobStore::open(inp.store_dir.join("blobs"))
+    let mut sharded = ShardedDiskBlobStore::open_existing(inp.store_dir.join("blobs"))
         .map_err(|e| UcmCliError::fail(E_NUCM_STORE, e.to_string()))?;
     let existing_world = match world_ref
         .read_current()

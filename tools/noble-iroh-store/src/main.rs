@@ -48,7 +48,7 @@ use noble_iroh_store::spec_resolver::{
 use noble_iroh_store::storage_port::SlotStoragePort;
 use noble_iroh_store::store_bridge::{export_store_bridge, StoreBridgeExportReport};
 use noble_iroh_store::ucm_sync::{
-    ucm_pull_over_quic_bao, ucm_push_over_quic_bao, ucm_remote_exec_over_quic_bao,
+    ucm_pull_over_quic_bao, ucm_push_over_quic_bao_with_key, ucm_remote_exec_over_quic_bao,
     IrohUcmSyncServer, RemoteExecMode, UcmPushPolicy, DEFAULT_UCM_BRANCH, E_UCM_REMOTE_TAMPER,
     NOBLE_UCM_SYNC_ALPN,
 };
@@ -93,7 +93,7 @@ fn print_usage() {
            world-serve          Bind a loopback Iroh QUIC + 4 KiB Bao server (`noble-world-merkle/v1`) for --data-dir (optional --max-requests <N>)\n\
            world-reconcile      Merkle subtree set-reconciliation from --remote-store-dir or live QUIC --peer-addr-json into --local-store-dir\n\
            ucm-serve            Bind a loopback Iroh QUIC + 4 KiB Bao UCM server (`noble-ucm-sync/v1`) for --store-dir [--read-only | --allow-push-peer <id>] [--max-requests <N>]\n\
-           ucm-push             Delta-push verified UCM branch closure over live Iroh QUIC + 4 KiB Bao from --store-dir to --peer-addr-json [--branch main]\n\
+           ucm-push             Delta-push verified UCM branch closure over live Iroh QUIC + 4 KiB Bao from --store-dir to --peer-addr-json [--branch main] [--secret-key-file <PATH>]\n\
            ucm-pull             Delta-pull verified UCM branch closure over live Iroh QUIC + 4 KiB Bao from --peer-addr-json into --store-dir [--branch main]\n\
            ucm-remote-exec      Pull & verify a term's NFD1 + .npkg v3 closure over Iroh QUIC + 4 KiB Bao (--term <path|#hash>, [--isa --step-bound --stack-bytes], execution_admitted=false)\n\n\
          Verification Modes (--verify-mode):\n\
@@ -3969,13 +3969,60 @@ async fn cmd_ucm_serve(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn load_ucm_secret_key_file(path: &Path) -> Result<iroh::SecretKey, String> {
+    const MAX_SECRET_KEY_FILE_BYTES: usize = 128;
+    let raw = noble_iroh_store::fs_slot::read_regular_file_nofollow(path, MAX_SECRET_KEY_FILE_BYTES)
+        .map_err(|e| noble_iroh_store::local_disk::map_read_err(path, e).to_string())?;
+    if raw.len() == 32 {
+        let mut key_bytes = [0u8; 32];
+        key_bytes.copy_from_slice(&raw);
+        return Ok(iroh::SecretKey::from_bytes(&key_bytes));
+    }
+    let text = std::str::from_utf8(&raw).map_err(|e| {
+        format!(
+            "invalid --secret-key-file `{}`: expected 32-byte raw or 64-hex Ed25519 key ({e})",
+            path.display()
+        )
+    })?;
+    let trimmed = text.trim();
+    if trimmed.len() != 64 {
+        return Err(format!(
+            "invalid --secret-key-file `{}`: expected 32-byte raw or 64-hex Ed25519 key",
+            path.display()
+        ));
+    }
+    let decoded = hex::decode(trimmed).map_err(|e| {
+        format!(
+            "invalid --secret-key-file `{}` hex encoding: {e}",
+            path.display()
+        )
+    })?;
+    if decoded.len() != 32 {
+        return Err(format!(
+            "invalid --secret-key-file `{}`: decoded length {} != 32",
+            path.display(),
+            decoded.len()
+        ));
+    }
+    let mut key_bytes = [0u8; 32];
+    key_bytes.copy_from_slice(&decoded);
+    Ok(iroh::SecretKey::from_bytes(&key_bytes))
+}
+
 async fn cmd_ucm_push(args: &[String]) -> Result<(), String> {
     let store_dir = PathBuf::from(req_flag(args, "--store-dir")?);
     let peer_raw = req_flag(args, "--peer-addr-json")?;
     let branch = opt_flag(args, "--branch").unwrap_or_else(|| DEFAULT_UCM_BRANCH.to_string());
+    let secret_key = if args.iter().any(|a| a == "--secret-key-file") {
+        let key_path = PathBuf::from(req_flag(args, "--secret-key-file")?);
+        Some(load_ucm_secret_key_file(&key_path)?)
+    } else {
+        None
+    };
     let peer_addr = parse_peer_addr(&peer_raw)?;
 
-    let report = ucm_push_over_quic_bao(&store_dir, peer_addr, &branch).await?;
+    let report =
+        ucm_push_over_quic_bao_with_key(&store_dir, peer_addr, &branch, secret_key).await?;
     let out = serde_json::json!({
         "status": "ucm_pushed_quic_bao",
         "store_dir": store_dir.display().to_string(),
@@ -4055,15 +4102,28 @@ fn parse_npkg_symbol_isa_tag(tag: &str) -> Result<IsaTarget, String> {
     }
 }
 
+fn check_ucm_witness_flag_present(args: &[String]) -> Result<bool, String> {
+    let has_witness_bin = args.iter().any(|a| a == "--witness-bin");
+    let has_witness_check_bin = args.iter().any(|a| a == "--witness-check-bin");
+    if !has_witness_bin && !has_witness_check_bin {
+        return Ok(false);
+    }
+    if has_witness_bin {
+        let _ = req_flag(args, "--witness-bin")?;
+    }
+    if has_witness_check_bin {
+        let _ = req_flag(args, "--witness-check-bin")?;
+    }
+    Ok(true)
+}
+
 fn run_optional_ucm_npkg_witness(
     args: &[String],
     store_dir: &Path,
     npkg_digest: Option<&noble_iroh_store::core::Blake3Hex32>,
     term_spec_id: Option<&noble_iroh_store::core::Blake3Hex32>,
 ) -> Result<Option<serde_json::Value>, String> {
-    let has_witness =
-        opt_flag(args, "--witness-bin").is_some() || opt_flag(args, "--witness-check-bin").is_some();
-    if !has_witness {
+    if !check_ucm_witness_flag_present(args)? {
         return Ok(None);
     }
     let Some(digest) = npkg_digest else {
@@ -4125,16 +4185,15 @@ fn run_optional_ucm_npkg_witness(
             pe_max.max(sym_max)
         }
     };
+    // When `--step-bound` is omitted, pass `u64::MAX` so looped kernels whose proven step
+    // bound exceeds their code size are not falsely rejected by `ClaimBelowProven`; the
+    // verifier's certified `AdmissionReceipt` always records the checker-proven bound.
+    // Pass `--step-bound <N>` to enforce an explicit caller-side step budget ceiling.
     let claimed_step_bound: u64 = match opt_flag(args, "--step-bound") {
         Some(raw) => raw
             .parse()
             .map_err(|e| format!("invalid --step-bound: {e}"))?,
-        None => view
-            .symbols()
-            .iter()
-            .fold(0u64, |acc, sym| acc.saturating_add(u64::from(sym.size_bytes())))
-            .max(view.exec_text_len())
-            .max(1),
+        None => u64::MAX,
     };
 
     let bundle = ImplBundle::build(ImplBundleParams {
@@ -4182,15 +4241,17 @@ async fn cmd_ucm_remote_exec(args: &[String]) -> Result<(), String> {
     let term_selector = req_flag(args, "--term")?;
     let branch = opt_flag(args, "--branch").unwrap_or_else(|| DEFAULT_UCM_BRANCH.to_string());
     let dry_run = args.iter().any(|a| a == "--dry-run");
-    let has_witness =
-        opt_flag(args, "--witness-bin").is_some() || opt_flag(args, "--witness-check-bin").is_some();
-    if dry_run && has_witness {
+    let has_witness_flag = args
+        .iter()
+        .any(|a| a == "--witness-bin" || a == "--witness-check-bin");
+    if dry_run && has_witness_flag {
         return Err(
             "ucm-remote-exec refuses combining `--dry-run` with `--witness-bin` / \
              `--witness-check-bin` (witness verification cannot be silently skipped)"
                 .to_string(),
         );
     }
+    let _ = check_ucm_witness_flag_present(args)?;
     let mode = if dry_run {
         RemoteExecMode::DryRun
     } else {

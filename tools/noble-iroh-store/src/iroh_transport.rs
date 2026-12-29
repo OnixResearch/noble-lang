@@ -173,10 +173,20 @@ struct PeerStoreState {
 }
 
 pub(crate) async fn bind_loopback_endpoint(alpns: Vec<Vec<u8>>) -> Result<Endpoint, CoreError> {
+    bind_loopback_endpoint_with_key(alpns, None).await
+}
+
+pub(crate) async fn bind_loopback_endpoint_with_key(
+    alpns: Vec<Vec<u8>>,
+    secret_key: Option<iroh::SecretKey>,
+) -> Result<Endpoint, CoreError> {
     let mut builder = Endpoint::builder(presets::Minimal)
         .clear_ip_transports()
         .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
         .map_err(|e| CoreError::Transport(format!("iroh loopback bind_addr failed: {e}")))?;
+    if let Some(key) = secret_key {
+        builder = builder.secret_key(key);
+    }
     if !alpns.is_empty() {
         builder = builder.alpns(alpns);
     }
