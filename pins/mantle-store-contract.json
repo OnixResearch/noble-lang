@@ -2,7 +2,7 @@
   "schema": "noble-mantle-store-contract-pin/v1",
   "upstream_repo": "OnixResearch/mantle",
   "upstream_crate": "crates/mantle-store-contract",
-  "upstream_commit": "fbf7c6b55aa361c7e332f784879cf92c0d9e7e26",
+  "upstream_commit": "f272cd976ff4816a4faaebdc0dcfc02ae6408644",
   "constants": {
     "store_state_schema": "mantle-store-state-v1",
     "store_backend_state_schema": "mantle-store-state-v2",

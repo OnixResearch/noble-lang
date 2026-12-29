@@ -8,6 +8,7 @@ pub mod admission_gate;
 
 // Worker 1 (xt-hygiene)
 pub mod dev_check;
+pub mod hooks;
 pub mod hygiene;
 pub mod mneme_vault;
 pub mod noble_cli;

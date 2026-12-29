@@ -12,11 +12,9 @@
 #   - Canonical Lean 4.35 proof corpus (read-only for indexing; zero stray .olean files):
 #       verification/gpu-lower/proofs/
 #
-# Note: Only keys accepted by both the currently pinned `vein` binary and `OnixResearch/vein`
-# HEAD (`b4b7b53+`) are enabled below (`#[serde(deny_unknown_fields)]`). Once `flake.nix` pins
-# `vein` `b4b7b53+`, enable `[ratchet] fail_on_unclaimed_headroom = true` (zero-headroom
-# subtractive ratchet, paired with `--scorecard` / `--next-target`) and `[consolidate]`
-# (`shared_crate_name = "noble-pcc-elf-core"`).
+# Configured for `OnixResearch/vein` (`78a0dd3+`) with zero-headroom subtractive ratcheting,
+# anti-line-packing (`max_code_line_length = 160`, `max_items_per_line = 1`), and
+# `[consolidate]` auto-rustfmt support for fixpoint extraction (`cargo xtask install-hooks`).
 
 exclude = [
   "target/**",
@@ -57,3 +55,7 @@ max_new_type_clusters = 0
 fail_on_unclaimed_headroom = true
 max_code_line_length = 160
 max_items_per_line = 1
+
+[consolidate]
+shared_crate_name = "noble-pcc-elf-core"
+auto_rustfmt = true
