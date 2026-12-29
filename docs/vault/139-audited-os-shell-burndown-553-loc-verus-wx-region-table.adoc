@@ -1,0 +1,40 @@
+= Audited OS Syscall Shell Burn-Down (`722 -> 553` LOC, `-23.4%`): Verus `WxRegionTable` & Orthogonal `HostIoPrimitives`
+:scope: noble
+:status: verified
+:date: 2026-12-28
+:milestone: audited-os-shell-burndown-553-loc-verus-wx-region-table
+
+== 1. Summary & Architectural Outcome
+
+Executed a two-slice Subtractive TCB Hardening burn-down across the openly disclosed POSIX/Linux OS syscall shell, cutting **`audited_os_syscall_shell_prod_loc` by `-169` LOC (`722 -> 553`, `-23.4%`; cumulative `-54.7%` from the `1,220`-LOC baseline)** while lifting W^X region lifecycle state, page-size normalization, ARMv8 `CTR_EL0` cache-line decoding, and `HostIoPort` write/mkdir cleanup & chmod policies into **Verus-verified `#![no_std]` `crates/noble-verify-core`** (`+49` newly verified Verus items: `1,573/1,575 -> 1,622/1,624`, `0` errors under `--no-cheating`), tightening `compile_fail_proofs_min: 334 -> 335` and `type_tripwires_min: 179 -> 180`.
+
+* **Slice 1 — Verus-Verified `WxRegionTable` (`tools/noble-verify-abi/src/os_exec_memory.rs`: `384 -> 246` LOC, `-138` LOC / `-35.9%`):**
+  * Lifted the entire W^X region lifecycle state machine (`WxTrackState::{RwNx, RxClean(SealedExecRegion), Revoked}`, `WxRegionTable`), `normalize_os_page_size` (Verus-proved `>= 4096` power-of-two), `aarch64_ctr_el0_line_sizes` (Verus-proved `>= 4` cache-line strides), and `validate_wx_prot_bits` into Verus-verified `#![no_std]` `crates/noble-verify-core/src/ports.rs`.
+  * Protected `WxRegionTable` with private fields, a Gate 17 `TypeTripwire` (`type_tripwires_min: 179 -> 180`), and a `compile_fail,E0451` forgery proof (`compile_fail_proofs_min: 334 -> 335`).
+  * Reduced `tools/noble-verify-abi/src/os_exec_memory.rs` to raw POSIX syscalls (`mmap`, `mprotect`, `munmap`, `sysconf`), hardware I-cache coherency barriers (`DC CVAU`/`IC IVAU`/`ISB`, PIC-safe `CPUID`+`LFENCE`, `__clear_cache`), and live `check_cabi_and_os_exec_mem_gate` protection checks — zero `BTreeMap` or unverified state tracking remains in the unsafe shell.
+* **Slice 2 — Orthogonal `HostIoPrimitives` & Unified `copy_bounded` (`crates/noble-os-port/src/lib.rs`: `315 -> 284` LOC, `-31` LOC / `-9.8%`):**
+  * Introduced Verus-verified `#![no_std]` `HostIoPrimitives` (`FsOp`, `FsResolveOp`, `FsStatOp`, `HostMetricOp`, `StdioStream`, `HostIoError::from_kind`) with a blanket `impl<T: HostIoPrimitives> HostIoPort for T` in `crates/noble-verify-core/src/host_io.rs`, lifting post-write `set_mode` + `create_new` rollback cleanup (preserving pre-existing files on `AlreadyExists`) and recursive `create_dir` chmod policy into Verus-verified `#![no_std]` code while keeping 100% caller compatibility across `noble-pcc` and `noble-witness-check`.
+  * Unified bounded file reads, buffered command stdout/stderr capture, and streamed stdout-to-file capture onto ONE generic `copy_bounded<R: Read, W: Write>` + `drain_vec` helper in `crates/noble-os-port/src/lib.rs`.
+* **Zero-Warning Hygiene:** Removed the last unused import warning in `tools/noble-iroh-store/tests/superopt_market_refusal_e2e.rs` (`0` compiler warnings across the entire workspace and all standalone tool crates).
+
+== 2. Verification Matrix
+
+[cols="2,3",options="header"]
+|===
+| Gate / Suite | Verified Result
+
+| `cargo --offline run -p xtask -- verify-verus` (`--no-cheating`) | **PASS [PINNED-CLOSURE]** (`0` errors) — `noble-pcc-core` `13,073`, `noble-verified-cores` `118`, `noble-pcc-elf-core` `12,210`, `noble-ssa-ast` `153`, `noble-verify-core` **`1,622/1,624`** (`+49` verified items), `noble-pcc` `869`, `noble-witness-check` `222`, `7,326/7,326` named obligations.
+| `noble-os-port` + `noble-verify-core --doc` + `noble-witness-check` + `tools/noble-verify-abi` | **PASS** — `noble-os-port` `2/2`, `noble-verify-core --doc` `24/24` (incl. `WxRegionTable` `compile_fail,E0451`), `noble-witness-check` `100%`, `tools/noble-verify-abi` `22/22` (incl. `dogfood_d1..d8`, live Zen 5 AVX2->AVX-512 EVEX hot-swap, `stdlib_cabi_refusal_e2e`).
+| Workspace + Standalone Tools (`--all-targets` & `#![no_std]`) | **PASS (0 warnings, 0 errors)** across workspace, `noble-verify-abi`, `noble-execd`, `noble-iroh-store`, and `#![no_std]` TCB crates; `xtask` tests `10/10` PASS.
+| `check-tcb-hygiene` + `ratchet-scorecard --check-monotonic-against origin/main` | **PASS** — `23/23` hygiene gates, `25/25` monotonic metrics (`audited_os_syscall_shell_prod_loc = 553 <= 553`, `compile_fail_proofs_min = 335`, `type_tripwires_min = 180`, `unverified_tcb_prod_loc = 0`, `noble_pcc_prod_loc = 0`, `line_packing = 0`, `max_code_line = 159 <= 160`).
+|===
+
+== 3. Subtractive Hardening Scorecard & Upstream Friction
+
+* **Choke point collapsed:** Eliminated unverified `BTreeMap` / `OsRegionState` / offset / page-size state management from `tools/noble-verify-abi/src/os_exec_memory.rs` (`384 -> 246` LOC) onto Verus-verified `WxRegionTable`, and collapsed `crates/noble-os-port/src/lib.rs` (`315 -> 284` LOC) onto orthogonal `HostIoPrimitives` + unified `copy_bounded`.
+* **Invariant shifted left:** W^X region lifecycle transitions (`RwNx -> RxClean -> Revoked`), witness-matched entry & revoke validation, page-size power-of-two normalization, ARMv8 `CTR_EL0` cache-line strides, and `HostIoPort` `create_new` rollback/chmod policy are now Verus-verified (`--no-cheating`, `+49` items) with private-field `WxRegionTable` locked by `TypeTripwire` + `compile_fail,E0451`.
+* **Ratchet locked:** `audited_os_syscall_shell_prod_loc: 722 -> 553` (`-169` LOC), `compile_fail_proofs_min: 334 -> 335`, `type_tripwires_min: 179 -> 180` (`25/25` monotonic vs `origin/main`, zero unclaimed headroom).
+* **Net TCB diff:** `-169` LOC in audited OS syscall shell (`0` unverified Rust TCB LOC, `noble-pcc = 0`, `max_code_line = 159 <= 160`, `line_packing = 0`).
+* **Next highest-leverage target:** Audit the remaining `553` LOC (`284` in `noble-os-port/src/lib.rs` + `246` in `os_exec_memory.rs` + `23` in CLI `main.rs` shims) to determine the true irreducible POSIX syscall floor (e.g., whether `run_cmd_prim` subprocess polling / `StdHostIoPort` error mapping can be further simplified or moved to Linux `pidfd`/event-driven primitives) and push commits `9874ebda..HEAD` to `origin/main` upon explicit request.
+
+Upstream Friction: OnixResearch/kiln: local fleet cluster quorum=false (503 fleet_cluster_not_leader)
