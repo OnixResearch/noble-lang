@@ -24,6 +24,10 @@ impl StdHostIoPort {
     }
 }
 
+fn other_err() -> HostIoError {
+    HostIoError::from_kind(HostIoErrorKind::Other)
+}
+
 fn os_str(s: impl AsRef<OsStr>) -> String {
     s.as_ref().to_string_lossy().into_owned()
 }
@@ -82,13 +86,14 @@ fn kill_and_join<A, B>(child: &mut Child, a: thread::JoinHandle<A>, b: thread::J
 
 impl HostIoPrimitives for StdHostIoPort {
     fn read_file_prim(&self, path: &str, max_bytes: Option<u64>) -> Result<Vec<u8>, HostIoError> {
-        let mut f = fs::File::open(path).map_err(map_io_err)?;
-        if let Some(max) = max_bytes {
-            return drain_vec(f, max, HostIoErrorKind::QuotaExceeded);
+        match max_bytes {
+            Some(max) => drain_vec(
+                fs::File::open(path).map_err(map_io_err)?,
+                max,
+                HostIoErrorKind::QuotaExceeded,
+            ),
+            None => fs::read(path).map_err(map_io_err),
         }
-        let mut out = Vec::new();
-        f.read_to_end(&mut out).map_err(map_io_err)?;
-        Ok(out)
     }
 
     fn write_file_prim(
@@ -112,25 +117,17 @@ impl HostIoPrimitives for StdHostIoPort {
         }
     }
 
-    fn create_dir_prim(
-        &self,
-        path: &str,
-        recursive: bool,
-        mode: Option<u32>,
-    ) -> Result<(), HostIoError> {
-        if recursive {
-            return fs::create_dir_all(path).map_err(map_io_err);
-        }
-        let mut b = fs::DirBuilder::new();
-        if let Some(m) = mode {
-            b.mode(m);
-        }
-        b.create(path).map_err(map_io_err)
-    }
-
     fn fs_op(&self, op: FsOp<'_>) -> Result<(), HostIoError> {
         match op {
             FsOp::SetMode(p, m) => fs::set_permissions(p, fs::Permissions::from_mode(m)),
+            FsOp::CreateDir(p, true, _) => fs::create_dir_all(p),
+            FsOp::CreateDir(p, false, mode) => {
+                let mut b = fs::DirBuilder::new();
+                if let Some(m) = mode {
+                    b.mode(m);
+                }
+                b.create(p)
+            }
             FsOp::RemoveFile(p) => fs::remove_file(p),
             FsOp::RemoveDir(p) => fs::remove_dir(p),
             FsOp::Rename(a, b) => fs::rename(a, b),
@@ -196,14 +193,8 @@ impl HostIoPrimitives for StdHostIoPort {
             None => Stdio::null(),
         });
         let mut child = cmd.spawn().map_err(map_io_err)?;
-        let out_p = child
-            .stdout
-            .take()
-            .ok_or_else(|| HostIoError::from_kind(HostIoErrorKind::Other))?;
-        let err_p = child
-            .stderr
-            .take()
-            .ok_or_else(|| HostIoError::from_kind(HostIoErrorKind::Other))?;
+        let out_p = child.stdout.take().ok_or_else(other_err)?;
+        let err_p = child.stderr.take().ok_or_else(other_err)?;
 
         let (max_out, max_err) = (spec.max_stdout_bytes as u64, spec.max_stderr_bytes as u64);
         let dst = spec.stream_stdout_to_file.clone();
@@ -221,15 +212,11 @@ impl HostIoPrimitives for StdHostIoPort {
         let err_h =
             thread::spawn(move || drain_vec(err_p, max_err, HostIoErrorKind::OutputTruncated));
 
-        let lim = spec.timeout_ms.max(1);
-        let mut elapsed: u64 = 0;
+        let lim = Duration::from_millis(spec.timeout_ms.max(1));
         let status = loop {
             match child.try_wait() {
                 Ok(Some(st)) => break st,
-                Ok(None) if elapsed < lim => {
-                    thread::sleep(Duration::from_millis(10));
-                    elapsed = elapsed.saturating_add(10);
-                }
+                Ok(None) if start.elapsed() < lim => thread::sleep(Duration::from_millis(10)),
                 Ok(None) => {
                     kill_and_join(&mut child, out_h, err_h);
                     return Err(HostIoError::from_kind(HostIoErrorKind::Timeout));
@@ -241,12 +228,8 @@ impl HostIoPrimitives for StdHostIoPort {
             }
         };
 
-        let stderr = err_h
-            .join()
-            .map_err(|_| HostIoError::from_kind(HostIoErrorKind::Other))??;
-        let (stdout, stdout_file_bytes) = out_h
-            .join()
-            .map_err(|_| HostIoError::from_kind(HostIoErrorKind::Other))??;
+        let stderr = err_h.join().map_err(|_| other_err())??;
+        let (stdout, stdout_file_bytes) = out_h.join().map_err(|_| other_err())??;
         Ok(HostCmdOutput {
             success: status.success(),
             exit_code: status.code(),
@@ -267,10 +250,7 @@ impl HostIoPrimitives for StdHostIoPort {
                 .map(|sp| s.spawn(|| self.run_cmd_prim(sp)))
                 .collect();
             hs.into_iter()
-                .map(|h| {
-                    h.join()
-                        .unwrap_or_else(|_| Err(HostIoError::from_kind(HostIoErrorKind::Other)))
-                })
+                .map(|h| h.join().unwrap_or_else(|_| Err(other_err())))
                 .collect()
         })
     }

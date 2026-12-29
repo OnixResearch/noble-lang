@@ -119,6 +119,7 @@ pub struct HostCmdOutput {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FsOp<'a> {
     SetMode(&'a str, u32),
+    CreateDir(&'a str, bool, Option<u32>),
     RemoveFile(&'a str),
     RemoveDir(&'a str),
     Rename(&'a str, &'a str),
@@ -161,12 +162,6 @@ pub trait HostIoPrimitives {
         create_new: bool,
         mode: Option<u32>,
     ) -> (bool, Result<(), HostIoError>);
-    fn create_dir_prim(
-        &self,
-        path: &str,
-        recursive: bool,
-        mode: Option<u32>,
-    ) -> Result<(), HostIoError>;
     fn fs_op(&self, op: FsOp<'_>) -> Result<(), HostIoError>;
     fn fs_resolve_op(&self, op: FsResolveOp, path: &str) -> Result<String, HostIoError>;
     fn fs_stat_op(&self, op: FsStatOp, path: &str) -> Result<HostPathMeta, HostIoError>;
@@ -249,7 +244,7 @@ impl<T: HostIoPrimitives> HostIoPort for T {
         recursive: bool,
         mode: Option<u32>,
     ) -> Result<(), HostIoError> {
-        self.create_dir_prim(path, recursive, mode)?;
+        self.fs_op(FsOp::CreateDir(path, recursive, mode))?;
         if recursive {
             if let Some(m) = mode {
                 return self.fs_op(FsOp::SetMode(path, m));
