@@ -5,7 +5,7 @@
 #       crates/noble-pcc-elf-core, crates/noble-pcc-core, crates/noble-pcc,
 #       crates/noble-verify-core, crates/noble-witness-check, crates/noble-ssa-ast
 #   - Standalone tools / daemons:
-#       tools/noble-execd, tools/noble-agent-firewall, tools/noble-human-signer,
+#       tools/noble-execd, tools/noble-human-signer,
 #       tools/noble-iroh-store, tools/noble-pack
 #   - Lattice workflows:
 #       workflows/*.ncl (shared primitives in workflows/shared.ncl)
@@ -57,5 +57,4 @@ max_code_line_length = 160
 max_items_per_line = 1
 
 [consolidate]
-shared_crate_name = "noble-pcc-elf-core"
 auto_rustfmt = true

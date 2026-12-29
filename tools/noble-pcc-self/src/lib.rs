@@ -67,6 +67,20 @@ fn replay_all_symbols<'a>(
             "consumer expected_statements missing",
         );
     };
+    if entries.len() != expected_stmts.len() {
+        return deny(
+            AdmitErrorKind::UnboundStatement,
+            "symbol cardinality mismatch with expected_statements",
+        );
+    }
+    if let Some(spec_map) = policy.expected_symbol_spec_ids {
+        if entries.len() != spec_map.len() {
+            return deny(
+                AdmitErrorKind::SpecIdMismatch,
+                "symbol cardinality mismatch with expected_symbol_spec_ids",
+            );
+        }
+    }
     let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
         let key = (
@@ -186,6 +200,12 @@ pub fn canonical_admit_code_bound_genesis(
         } => !is_dev_ci_pubkey_wire(pubkey_bytes),
     };
     let replayed_all = replay_all_symbols(&structure.proof_entries, policy)?;
+    if replayed_all.len() != code_bindings.len() {
+        return deny(
+            AdmitErrorKind::BindingRequired,
+            "symbol cardinality mismatch with code_bindings",
+        );
+    }
     let mut bound_symbols = Vec::with_capacity(replayed_all.len());
     for (key, entry, replayed, decoded) in replayed_all {
         let Some(binding) = code_bindings.get(&key) else {
@@ -227,13 +247,4 @@ pub fn canonical_admit_code_bound_genesis(
         auth_verdict,
         bound_symbols,
     ))
-}
-
-/// Backwards-compatible alias delegating directly to [`canonical_admit_core`].
-pub fn admit_npkg_v3(
-    npkg_bytes: &[u8],
-    auth: &AdmitAuth<'_>,
-    policy: &AdmitPolicy<'_>,
-) -> AdmitDecision {
-    canonical_admit_core(npkg_bytes, auth, policy)
 }

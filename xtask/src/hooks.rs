@@ -4,19 +4,23 @@
 //!
 //! All pre-commit checks live in the typed Lattice DAG `workflows/pre-commit.ncl`. The git
 //! `pre-commit` hook stays a single portable Lattice-only entrypoint (zero host-local paths,
-//! zero tracked `.sh`/`.py` scripts per Gate 14) that invokes `lattice pre-commit`, which
+//! zero tracked `.sh`/`.py` scripts per Gate 14) that invokes `lattice pre-commit --fix`, which
 //! auto-discovers and executes `workflows/pre-commit.ncl` (including `vein pre-commit`,
-//! `xtask pre-commit-vein-fixpoint`, `cargo-octet guard`, Gate 17, Gate 22, `.nssa` FastVC,
-//! and Mneme vault hygiene).
+//! `xtask pre-commit-vein-fixpoint`, fail-closed `cargo-octet guard`, staged-worktree Gate 17,
+//! staged-worktree Gate 22, staged-blob `.nssa` FastVC, and staged-worktree Mneme vault hygiene).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
 
+use crate::hygiene::{
+    AUDITED_OS_SYSCALL_SHELL_FILES, LINE_PACKING_AUDITED_NON_VERUS_DIRS,
+    VERUS_VERIFIED_TCB_CRATE_SRC_DIRS,
+};
 use crate::util::{find_in_path, is_executable_file, repo_root};
 
 pub const LATTICE_BEGIN_MARKER: &str = "# BEGIN LATTICE-PRE-COMMIT-HOOK";
@@ -27,29 +31,48 @@ pub const LEGACY_VEIN_BEGIN_MARKER: &str = "# BEGIN VEIN-PRE-COMMIT-HOOK";
 pub const LEGACY_VEIN_END_MARKER: &str = "# END VEIN-PRE-COMMIT-HOOK";
 pub const PRE_COMMIT_WORKFLOW_REL: &str = "workflows/pre-commit.ncl";
 
-/// Verus-verified `#![no_std]` / TCB crates whose `verus! { ... }` blocks and pinned
-/// `scripts/verus-reviewed-properties.json` obligations must not be rewritten behind Verus during
-/// an automated commit hook. They are always audited read-only with `vein --scorecard` (and can
-/// only opt into `--fixpoint --apply` via an explicit `--include-verus-extract` CLI flag).
-pub const VERUS_PROTECTED_CRATES: &[&str] = &[
-    "crates/noble-pcc-elf-core",
-    "crates/noble-pcc-core",
-    "crates/noble-ssa-ast",
-    "crates/noble-verify-core",
-    "crates/noble-pcc",
-    "crates/noble-witness-check",
-    "crates/noble-verified-cores",
-];
+/// Crates whose external registry dependencies cannot build under `cargo --offline check`.
+/// Audited read-only via dry-run + scorecard rather than running `--apply --verify-cmd`.
+pub const OFFLINE_CHECK_ONLY_CRATES: &[&str] = &["tools/noble-chaoscontrol-dst"];
 
 const DEFAULT_MAX_PASSES: usize = 8;
+const VEIN_VERIFY_CMD: &str = "cargo --offline check --manifest-path Cargo.toml";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FixpointHookMode {
     /// Run `vein --extract --apply --fixpoint --verify-cmd ...` on clean staged crates and
-    /// re-stage any verified extractions.
+    /// re-stage verified extracted paths.
     Apply,
     /// Dry-run `vein --extract --json` and fail closed if any auto-extractable actions remain.
     CheckOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixpointStatus {
+    Converged,
+    AllRemainingBlocked,
+    MaxPassesReached,
+}
+
+impl FixpointStatus {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "converged" => Ok(Self::Converged),
+            "all_remaining_blocked" => Ok(Self::AllRemainingBlocked),
+            "max_passes_reached" => Ok(Self::MaxPassesReached),
+            other => Err(format!(
+                "unknown `fixpoint_status` value `{other}` in vein --fixpoint JSON"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Converged => "converged",
+            Self::AllRemainingBlocked => "all_remaining_blocked",
+            Self::MaxPassesReached => "max_passes_reached",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,12 +86,13 @@ struct FixpointHookOptions {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FixpointRunVerdict {
-    pub status: String,
+    pub status: FixpointStatus,
     pub passes_executed: usize,
     pub total_plans_applied: usize,
     pub total_plans_rolled_back: usize,
     pub initial_non_ws_bytes: usize,
     pub final_non_ws_bytes: usize,
+    pub applied_edit_paths: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,7 +106,7 @@ pub fn lattice_hook_block() -> String {
     concat!(
         "# BEGIN LATTICE-PRE-COMMIT-HOOK\n",
         "if command -v lattice >/dev/null 2>&1; then\n",
-        "  lattice pre-commit || exit $?\n",
+        "  lattice pre-commit --fix || exit $?\n",
         "else\n",
         "  echo \"pre-commit: lattice not found on PATH (required for workflows/pre-commit.ncl)\" >&2\n",
         "  exit 1\n",
@@ -101,7 +125,9 @@ pub fn strip_hook_block(content: &str, begin_marker: &str, end_marker: &str) -> 
     let Some(end_marker_start) = content[start..].find(end_marker) else {
         return content.to_string();
     };
-    let end = start + end_marker_start + end_marker.len();
+    let end = start
+        .saturating_add(end_marker_start)
+        .saturating_add(end_marker.len());
     let prefix = content[..start].trim_end_matches('\n');
     let suffix = content[end..].trim_start_matches('\n');
     match (prefix.is_empty(), suffix.is_empty()) {
@@ -143,11 +169,7 @@ fn find_hook_insertion_index(lines: &[&str]) -> Option<usize> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        return if trimmed == "exit 0" {
-            Some(idx)
-        } else {
-            None
-        };
+        return if trimmed == "exit 0" { Some(idx) } else { None };
     }
     None
 }
@@ -167,12 +189,12 @@ pub fn merge_hook_block(
         return format!("#!/bin/sh\nset -eu\n\n{block}\n");
     }
 
-    if let (Some(start), Some(end_marker_start)) =
-        (content.find(begin_marker), content.find(end_marker))
-    {
-        if end_marker_start >= start {
-            let end = end_marker_start + end_marker.len();
-            let mut out = String::with_capacity(content.len() + block.len());
+    if let Some(start) = content.find(begin_marker) {
+        if let Some(end_marker_rel) = content[start..].find(end_marker) {
+            let end = start
+                .saturating_add(end_marker_rel)
+                .saturating_add(end_marker.len());
+            let mut out = String::with_capacity(content.len().saturating_add(block.len()));
             out.push_str(&content[..start]);
             out.push_str(block);
             out.push_str(&content[end..]);
@@ -184,7 +206,8 @@ pub fn merge_hook_block(
     }
 
     let lines: Vec<&str> = content.lines().collect();
-    let mut out = String::with_capacity(content.len() + block.len() + 4);
+    let mut out =
+        String::with_capacity(content.len().saturating_add(block.len()).saturating_add(4));
     match find_hook_insertion_index(&lines) {
         Some(idx) => {
             for line in &lines[..idx] {
@@ -343,17 +366,45 @@ pub fn run_install_hooks(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_fixpoint_args(args: &[String]) -> Result<FixpointHookOptions, String> {
-    let default_mode = match env::var("NOBLE_VEIN_FIXPOINT_MODE") {
-        Ok(val) if val.eq_ignore_ascii_case("check") => FixpointHookMode::CheckOnly,
-        Ok(val) if val.is_empty() || val.eq_ignore_ascii_case("apply") => FixpointHookMode::Apply,
-        Ok(other) => {
+/// Resolve the default fixpoint mode from `NOBLE_VEIN_FIXPOINT_MODE` and `LATTICE_PRE_COMMIT_FIX`.
+///
+/// Precedence:
+/// 1. Explicit `NOBLE_VEIN_FIXPOINT_MODE` (`apply` | `check`) if set and non-empty.
+/// 2. `LATTICE_PRE_COMMIT_FIX` (`1` -> `Apply`, `0` -> `CheckOnly`) if set and non-empty.
+/// 3. Standalone manual invocation (neither set) -> `Apply`.
+pub fn resolve_fixpoint_mode_from_env(
+    noble_mode: Option<&str>,
+    lattice_fix: Option<&str>,
+) -> Result<FixpointHookMode, String> {
+    if let Some(val) = noble_mode {
+        if !val.is_empty() {
+            if val.eq_ignore_ascii_case("check") {
+                return Ok(FixpointHookMode::CheckOnly);
+            }
+            if val.eq_ignore_ascii_case("apply") {
+                return Ok(FixpointHookMode::Apply);
+            }
             return Err(format!(
-                "invalid NOBLE_VEIN_FIXPOINT_MODE=`{other}` (expected `apply` or `check`)"
+                "invalid NOBLE_VEIN_FIXPOINT_MODE=`{val}` (expected `apply` or `check`)"
             ));
         }
-        Err(_) => FixpointHookMode::Apply,
-    };
+    }
+
+    match lattice_fix {
+        Some("1") => Ok(FixpointHookMode::Apply),
+        Some("0") => Ok(FixpointHookMode::CheckOnly),
+        None | Some("") => Ok(FixpointHookMode::Apply),
+        Some(other) => Err(format!(
+            "invalid LATTICE_PRE_COMMIT_FIX=`{other}` (expected `0` or `1`)"
+        )),
+    }
+}
+
+fn parse_fixpoint_args(args: &[String]) -> Result<FixpointHookOptions, String> {
+    let noble_mode = env::var("NOBLE_VEIN_FIXPOINT_MODE").ok();
+    let lattice_fix = env::var("LATTICE_PRE_COMMIT_FIX").ok();
+    let default_mode =
+        resolve_fixpoint_mode_from_env(noble_mode.as_deref(), lattice_fix.as_deref())?;
 
     let mut opts = FixpointHookOptions {
         mode: default_mode,
@@ -372,7 +423,7 @@ fn parse_fixpoint_args(args: &[String]) -> Result<FixpointHookOptions, String> {
             "--no-restage" => opts.restage = false,
             "--include-verus-extract" => opts.include_verus_extract = true,
             "--max-passes" => {
-                idx += 1;
+                idx = idx.saturating_add(1);
                 let Some(raw) = args.get(idx) else {
                     return Err("--max-passes requires a positive integer argument".to_string());
                 };
@@ -392,14 +443,29 @@ fn parse_fixpoint_args(args: &[String]) -> Result<FixpointHookOptions, String> {
                 ));
             }
         }
-        idx += 1;
+        idx = idx.saturating_add(1);
     }
 
     Ok(opts)
 }
 
-/// Resolve the enclosing Cargo crate directory (relative to `root`) for a repository-relative
-/// `.rs` path. Returns `None` if no enclosing crate `Cargo.toml` exists inside `root`.
+fn manifest_has_package_section(manifest_path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(manifest_path) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("[package]") else {
+            return false;
+        };
+        let rest_trim = rest.trim_start();
+        rest_trim.is_empty() || rest_trim.starts_with('#')
+    })
+}
+
+/// Resolve the enclosing Cargo package crate directory (relative to `root`) for a
+/// repository-relative `.rs` path. Virtual `[workspace]` manifests without `[package]`
+/// (such as `tools/Cargo.toml`) are skipped. Returns `None` if no enclosing package crate exists.
 pub fn enclosing_crate_rel(root: &Path, rel_file: &str) -> Option<String> {
     let mut cur = PathBuf::from(rel_file);
     if !cur.pop() {
@@ -410,7 +476,7 @@ pub fn enclosing_crate_rel(root: &Path, rel_file: &str) -> Option<String> {
             return None;
         }
         let manifest = root.join(&cur).join("Cargo.toml");
-        if manifest.is_file() {
+        if manifest.is_file() && manifest_has_package_section(&manifest) {
             let norm = cur
                 .components()
                 .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -424,14 +490,34 @@ pub fn enclosing_crate_rel(root: &Path, rel_file: &str) -> Option<String> {
     }
 }
 
+/// Returns true if `crate_rel` is a Verus-verified TCB crate or non-Verus TCB facade crate
+/// (derived directly from `xtask::hygiene::{VERUS_VERIFIED_TCB_CRATE_SRC_DIRS, LINE_PACKING_AUDITED_NON_VERUS_DIRS}`).
 pub fn is_verus_protected_crate(crate_rel: &str) -> bool {
-    VERUS_PROTECTED_CRATES.contains(&crate_rel)
+    let src_dir = format!("{crate_rel}/src");
+    VERUS_VERIFIED_TCB_CRATE_SRC_DIRS.contains(&src_dir.as_str())
+        || LINE_PACKING_AUDITED_NON_VERUS_DIRS.contains(&src_dir.as_str())
 }
 
-fn git_lines(root: &Path, args: &[&str]) -> Result<Vec<String>, String> {
+/// Returns true if `crate_rel` owns any file in `xtask::hygiene::AUDITED_OS_SYSCALL_SHELL_FILES`
+/// (e.g., `crates/noble-os-port`, `tools/noble-verify-abi`, `crates/noble-pcc`, `crates/noble-witness-check`).
+pub fn is_audited_os_shell_crate(crate_rel: &str) -> bool {
+    let prefix = format!("{crate_rel}/");
+    AUDITED_OS_SYSCALL_SHELL_FILES
+        .iter()
+        .any(|rel| rel.starts_with(&prefix))
+}
+
+/// Returns true if `crate_rel` cannot build under `cargo --offline check` due to external
+/// registry dependencies and must therefore run dry-run + scorecard only.
+pub fn is_offline_check_only_crate(crate_rel: &str) -> bool {
+    OFFLINE_CHECK_ONLY_CRATES.contains(&crate_rel)
+}
+
+fn git_nul_paths(root: &Path, args: &[&str]) -> Result<Vec<String>, String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(root)
+        .args(["-c", "core.quotepath=false"])
         .args(args)
         .output()
         .map_err(|e| format!("failed to run git {:?}: {e}", args))?;
@@ -442,16 +528,20 @@ fn git_lines(root: &Path, args: &[&str]) -> Result<Vec<String>, String> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect())
+    let mut paths = Vec::new();
+    for raw in out.stdout.split(|b| *b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let s = std::str::from_utf8(raw)
+            .map_err(|e| format!("non-UTF-8 path in git {:?} output: {e}", args))?;
+        paths.push(s.to_owned());
+    }
+    Ok(paths)
 }
 
 fn staged_rust_files(root: &Path) -> Result<Vec<String>, String> {
-    git_lines(
+    git_nul_paths(
         root,
         &[
             "-c",
@@ -460,32 +550,101 @@ fn staged_rust_files(root: &Path) -> Result<Vec<String>, String> {
             "--cached",
             "--name-only",
             "--no-renames",
-            "--diff-filter=ACMR",
+            "--diff-filter=ACMT",
+            "-z",
             "--",
             "*.rs",
         ],
     )
 }
 
-fn unstaged_files_in_scope(root: &Path, scope_rel: &str) -> Result<Vec<String>, String> {
-    git_lines(root, &["diff", "--name-only", "--", scope_rel])
+/// Return the sorted union of unstaged tracked modifications AND untracked non-ignored files
+/// inside `scope_rel` (NUL-delimited, `core.quotepath=false`, zero `.trim()`).
+pub fn unstaged_files_in_scope(root: &Path, scope_rel: &str) -> Result<Vec<String>, String> {
+    let mut dirty = BTreeSet::new();
+    for path in git_nul_paths(root, &["diff", "--name-only", "-z", "--", scope_rel])? {
+        dirty.insert(path);
+    }
+    for path in git_nul_paths(
+        root,
+        &[
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            scope_rel,
+        ],
+    )? {
+        dirty.insert(path);
+    }
+    Ok(dirty.into_iter().collect())
+}
+
+fn extract_applied_edit_paths(val: &Value) -> Result<BTreeSet<String>, String> {
+    let mut applied_ids = BTreeSet::new();
+    if let Some(outcomes) = val.get("outcomes").and_then(Value::as_array) {
+        for outcome in outcomes {
+            if outcome.get("status").and_then(Value::as_str) == Some("applied") {
+                if let Some(id) = outcome.get("id").and_then(Value::as_str) {
+                    applied_ids.insert(id.to_owned());
+                }
+            }
+        }
+    }
+
+    let mut action_paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if let Some(actions) = val
+        .get("plan")
+        .and_then(|p| p.get("actions"))
+        .and_then(Value::as_array)
+    {
+        for action in actions {
+            let Some(id) = action.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let mut paths = Vec::new();
+            if let Some(edits) = action.get("edits").and_then(Value::as_array) {
+                for edit in edits {
+                    if let Some(p) = edit.get("path").and_then(Value::as_str) {
+                        paths.push(p.trim_start_matches("./").to_owned());
+                    }
+                }
+            }
+            action_paths.insert(id.to_owned(), paths);
+        }
+    }
+
+    let mut out = BTreeSet::new();
+    for id in applied_ids {
+        let Some(paths) = action_paths.get(&id) else {
+            return Err(format!(
+                "applied outcome `{id}` missing matching action entry in vein --fixpoint JSON"
+            ));
+        };
+        for p in paths {
+            out.insert(p.clone());
+        }
+    }
+    Ok(out)
 }
 
 /// Parse the JSON payload emitted by `vein --extract --apply --fixpoint --json`.
 pub fn parse_fixpoint_json(raw: &str) -> Result<FixpointRunVerdict, String> {
     let val: Value =
         serde_json::from_str(raw).map_err(|e| format!("invalid vein --fixpoint JSON: {e}"))?;
-    let status = val
+    let status_raw = val
         .get("fixpoint_status")
         .and_then(Value::as_str)
-        .ok_or_else(|| "missing `fixpoint_status` in vein --fixpoint JSON".to_string())?
-        .to_string();
+        .ok_or_else(|| "missing `fixpoint_status` in vein --fixpoint JSON".to_string())?;
+    let status = FixpointStatus::parse(status_raw)?;
     let get_usize = |field: &str| -> Result<usize, String> {
         val.get(field)
             .and_then(Value::as_u64)
             .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| format!("missing or invalid `{field}` in vein --fixpoint JSON"))
     };
+    let applied_edit_paths = extract_applied_edit_paths(&val)?;
     Ok(FixpointRunVerdict {
         status,
         passes_executed: get_usize("passes_executed")?,
@@ -493,6 +652,7 @@ pub fn parse_fixpoint_json(raw: &str) -> Result<FixpointRunVerdict, String> {
         total_plans_rolled_back: get_usize("total_plans_rolled_back")?,
         initial_non_ws_bytes: get_usize("initial_non_ws_bytes")?,
         final_non_ws_bytes: get_usize("final_non_ws_bytes")?,
+        applied_edit_paths,
     })
 }
 
@@ -508,31 +668,85 @@ pub fn parse_dry_run_action_count(raw: &str) -> Result<usize, String> {
     Ok(actions.len())
 }
 
-/// Parse the human summary emitted by `vein --scorecard`.
-pub fn parse_scorecard_output(raw: &str) -> Result<ScorecardVerdict, String> {
-    let mut line_packing_violations: Option<usize> = None;
-    let mut max_code_line_length_observed: Option<usize> = None;
-    let mut ratchet_passed: Option<bool> = None;
+/// Parse the structured JSON payload emitted by `vein --scorecard --json`.
+pub fn parse_scorecard_json(raw: &str) -> Result<ScorecardVerdict, String> {
+    let val: Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid vein --scorecard JSON: {e}"))?;
+    let get_usize = |field: &str| -> Result<usize, String> {
+        val.get(field)
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| format!("missing or invalid `{field}` in vein --scorecard JSON"))
+    };
+    let ratchet_passed = val
+        .get("ratchet_passed")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| {
+            "missing or non-boolean `ratchet_passed` in vein --scorecard JSON".to_string()
+        })?;
+    Ok(ScorecardVerdict {
+        line_packing_violations: get_usize("line_packing_violations")?,
+        max_code_line_length_observed: get_usize("max_code_line_length_observed")?,
+        ratchet_passed,
+    })
+}
 
-    for token in raw.split_whitespace() {
-        if let Some(val) = token.strip_prefix("line_packing_violations=") {
-            line_packing_violations = val.parse::<usize>().ok();
-        } else if let Some(val) = token.strip_prefix("max_code_line_length_observed=") {
-            max_code_line_length_observed = val.parse::<usize>().ok();
-        } else if let Some(val) = token.strip_prefix("ratchet=") {
-            ratchet_passed = Some(val == "PASS");
+fn is_safe_crate_subpath(crate_rel: &str, repo_rel: &str) -> bool {
+    let prefix = format!("{crate_rel}/");
+    let Some(sub) = repo_rel.strip_prefix(&prefix) else {
+        return false;
+    };
+    if sub.is_empty() {
+        return false;
+    }
+    let has_normal_only = Path::new(sub)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)));
+    if !has_normal_only {
+        return false;
+    }
+    sub.ends_with(".rs") || sub == "Cargo.toml"
+}
+
+/// Cross-check the post-fixpoint dirty/untracked paths inside `crate_rel` against the exact
+/// applied edit paths reported by Vein. Fails closed if any unexpected or non-Rust/non-Cargo.toml
+/// path became dirty inside `crate_rel`.
+pub fn select_verified_fixpoint_stage_paths(
+    crate_rel: &str,
+    post_dirty: &[String],
+    applied_edit_paths: &BTreeSet<String>,
+) -> Result<Vec<String>, String> {
+    let mut expected_repo_paths = BTreeSet::new();
+    for rel_in_crate in applied_edit_paths {
+        let trimmed = rel_in_crate.trim_start_matches("./");
+        let repo_rel = if trimmed.starts_with(&format!("{crate_rel}/")) {
+            trimmed.to_owned()
+        } else {
+            format!("{crate_rel}/{trimmed}")
+        };
+        if !is_safe_crate_subpath(crate_rel, &repo_rel) {
+            return Err(format!(
+                "pre-commit-vein-fixpoint: vein reported unsafe/non-Rust edit path `{repo_rel}` outside `{crate_rel}`"
+            ));
         }
+        expected_repo_paths.insert(repo_rel);
     }
 
-    Ok(ScorecardVerdict {
-        line_packing_violations: line_packing_violations
-            .ok_or_else(|| "missing `line_packing_violations=` in vein scorecard".to_string())?,
-        max_code_line_length_observed: max_code_line_length_observed.ok_or_else(|| {
-            "missing `max_code_line_length_observed=` in vein scorecard".to_string()
-        })?,
-        ratchet_passed: ratchet_passed
-            .ok_or_else(|| "missing `ratchet=` in vein scorecard".to_string())?,
-    })
+    let mut verified = Vec::new();
+    for path in post_dirty {
+        if !is_safe_crate_subpath(crate_rel, path) {
+            return Err(format!(
+                "pre-commit-vein-fixpoint: refusing to stage non-Rust/unexpected path `{path}` inside `{crate_rel}`"
+            ));
+        }
+        if !expected_repo_paths.contains(path) {
+            return Err(format!(
+                "pre-commit-vein-fixpoint: refusing to stage `{path}` (not in Vein applied edit set for `{crate_rel}`)"
+            ));
+        }
+        verified.push(path.clone());
+    }
+    Ok(verified)
 }
 
 fn run_vein_dry_run_check(
@@ -577,20 +791,55 @@ fn run_vein_dry_run_check(
     Ok(())
 }
 
-fn stage_crate_after_fixpoint(root: &Path, crate_rel: &str) -> Result<(), String> {
-    let add = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["add", "--", crate_rel])
+fn stage_exact_paths_after_fixpoint(
+    root: &Path,
+    crate_rel: &str,
+    verified_paths: &[String],
+) -> Result<(), String> {
+    if verified_paths.is_empty() {
+        return Ok(());
+    }
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(root).args(["add", "--"]);
+    for path in verified_paths {
+        cmd.arg(path);
+    }
+    let add = cmd
         .output()
-        .map_err(|e| format!("failed to re-stage `{crate_rel}` after fixpoint Vein: {e}"))?;
+        .map_err(|e| format!("failed to re-stage verified paths for `{crate_rel}`: {e}"))?;
     if !add.status.success() {
         return Err(format!(
-            "git add failed for `{crate_rel}`: {}",
+            "git add failed for `{crate_rel}` ({:?}): {}",
+            verified_paths,
             String::from_utf8_lossy(&add.stderr).trim()
         ));
     }
     Ok(())
+}
+
+fn check_fixpoint_verdict(
+    crate_rel: &str,
+    verdict: &FixpointRunVerdict,
+    opts: &FixpointHookOptions,
+) -> Result<(), String> {
+    if verdict.total_plans_rolled_back > 0 {
+        return Err(format!(
+            "pre-commit-vein-fixpoint: `{crate_rel}` rolled back {} plan(s) during fixpoint \
+             verification (status={})",
+            verdict.total_plans_rolled_back,
+            verdict.status.as_str()
+        ));
+    }
+    match verdict.status {
+        FixpointStatus::Converged => Ok(()),
+        FixpointStatus::AllRemainingBlocked => Err(format!(
+            "pre-commit-vein-fixpoint: `{crate_rel}` did not converge (status=all_remaining_blocked)"
+        )),
+        FixpointStatus::MaxPassesReached => Err(format!(
+            "pre-commit-vein-fixpoint: `{crate_rel}` reached --max-passes={} without converging",
+            opts.max_passes
+        )),
+    }
 }
 
 fn run_vein_fixpoint_apply(
@@ -599,9 +848,7 @@ fn run_vein_fixpoint_apply(
     crate_rel: &str,
     opts: &FixpointHookOptions,
 ) -> Result<(), String> {
-    let verify_cmd = format!("cargo --offline check --manifest-path {crate_rel}/Cargo.toml");
     let max_passes = opts.max_passes.to_string();
-
     let out = Command::new(vein_bin)
         .current_dir(root)
         .args([
@@ -617,7 +864,7 @@ fn run_vein_fixpoint_apply(
             "--extract-blocks",
             "--inline-private",
             "--verify-cmd",
-            &verify_cmd,
+            VEIN_VERIFY_CMD,
             "--json",
             crate_rel,
         ])
@@ -632,26 +879,20 @@ fn run_vein_fixpoint_apply(
     }
 
     let verdict = parse_fixpoint_json(&String::from_utf8_lossy(&out.stdout))?;
-    if verdict.total_plans_rolled_back > 0 {
-        return Err(format!(
-            "pre-commit-vein-fixpoint: `{crate_rel}` rolled back {} plan(s) during fixpoint \
-             verification (status={})",
-            verdict.total_plans_rolled_back, verdict.status
-        ));
-    }
-    if verdict.status == "max_passes_reached" {
-        return Err(format!(
-            "pre-commit-vein-fixpoint: `{crate_rel}` reached --max-passes={} without converging",
-            opts.max_passes
-        ));
-    }
+    check_fixpoint_verdict(crate_rel, &verdict, opts)?;
     if verdict.total_plans_applied > 0 && opts.restage {
-        stage_crate_after_fixpoint(root, crate_rel)?;
+        let post_dirty = unstaged_files_in_scope(root, crate_rel)?;
+        let verified_paths = select_verified_fixpoint_stage_paths(
+            crate_rel,
+            &post_dirty,
+            &verdict.applied_edit_paths,
+        )?;
+        stage_exact_paths_after_fixpoint(root, crate_rel, &verified_paths)?;
     }
     println!(
         "pre-commit-vein-fixpoint: `{crate_rel}` status={} passes={} applied={} \
          non_ws_bytes={}->{}",
-        verdict.status,
+        verdict.status.as_str(),
         verdict.passes_executed,
         verdict.total_plans_applied,
         verdict.initial_non_ws_bytes,
@@ -667,7 +908,7 @@ fn run_vein_scorecard(
 ) -> Result<(), String> {
     let mut cmd = Command::new(vein_bin);
     cmd.current_dir(root)
-        .args(["--scorecard", "--config", ".vein.toml"]);
+        .args(["--scorecard", "--json", "--config", ".vein.toml"]);
     for crate_rel in crates {
         cmd.arg(crate_rel);
     }
@@ -683,7 +924,7 @@ fn run_vein_scorecard(
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let verdict = parse_scorecard_output(&stdout)?;
+    let verdict = parse_scorecard_json(&stdout)?;
     if verdict.line_packing_violations > 0 || !verdict.ratchet_passed {
         return Err(format!(
             "vein --scorecard rejected commit: line_packing_violations={} \
@@ -703,6 +944,49 @@ fn run_vein_scorecard(
     Ok(())
 }
 
+fn process_touched_crate(
+    root: &Path,
+    vein_bin: &Path,
+    crate_rel: &str,
+    opts: &FixpointHookOptions,
+) -> Result<(), String> {
+    if is_audited_os_shell_crate(crate_rel) {
+        println!(
+            "pre-commit-vein-fixpoint: `{crate_rel}` is an audited OS syscall shell crate; \
+             auditing via scorecard only"
+        );
+        return Ok(());
+    }
+    if is_verus_protected_crate(crate_rel) && !opts.include_verus_extract {
+        println!(
+            "pre-commit-vein-fixpoint: `{crate_rel}` is Verus/TCB-protected; \
+             auditing via scorecard only"
+        );
+        return Ok(());
+    }
+    if is_offline_check_only_crate(crate_rel) {
+        return run_vein_dry_run_check(root, vein_bin, crate_rel, "offline-check-only crate");
+    }
+    match opts.mode {
+        FixpointHookMode::CheckOnly => {
+            run_vein_dry_run_check(root, vein_bin, crate_rel, "check-only mode")
+        }
+        FixpointHookMode::Apply => {
+            let unstaged = unstaged_files_in_scope(root, crate_rel)?;
+            if !unstaged.is_empty() {
+                run_vein_dry_run_check(
+                    root,
+                    vein_bin,
+                    crate_rel,
+                    "unstaged/untracked working-tree files present",
+                )
+            } else {
+                run_vein_fixpoint_apply(root, vein_bin, crate_rel, opts)
+            }
+        }
+    }
+}
+
 /// Run the staged-aware fixpoint Vein pre-commit gate across touched Rust crates.
 pub fn run_pre_commit_vein_fixpoint(args: &[String]) -> Result<(), String> {
     let opts = parse_fixpoint_args(args)?;
@@ -716,9 +1000,8 @@ pub fn run_pre_commit_vein_fixpoint(args: &[String]) -> Result<(), String> {
     }
 
     let root = repo_root()?;
-    let vein_bin = find_in_path("vein").ok_or_else(|| {
-        "pre-commit-vein-fixpoint: `vein` binary not found on PATH".to_string()
-    })?;
+    let vein_bin = find_in_path("vein")
+        .ok_or_else(|| "pre-commit-vein-fixpoint: `vein` binary not found on PATH".to_string())?;
 
     let staged_rs = staged_rust_files(&root)?;
     if staged_rs.is_empty() {
@@ -741,31 +1024,7 @@ pub fn run_pre_commit_vein_fixpoint(args: &[String]) -> Result<(), String> {
     }
 
     for crate_rel in &touched_crates {
-        if is_verus_protected_crate(crate_rel) && !opts.include_verus_extract {
-            println!(
-                "pre-commit-vein-fixpoint: `{crate_rel}` is Verus-protected; \
-                 auditing via scorecard only"
-            );
-            continue;
-        }
-        match opts.mode {
-            FixpointHookMode::CheckOnly => {
-                run_vein_dry_run_check(&root, &vein_bin, crate_rel, "check-only mode")?;
-            }
-            FixpointHookMode::Apply => {
-                let unstaged = unstaged_files_in_scope(&root, crate_rel)?;
-                if !unstaged.is_empty() {
-                    run_vein_dry_run_check(
-                        &root,
-                        &vein_bin,
-                        crate_rel,
-                        "unstaged working-tree edits present",
-                    )?;
-                } else {
-                    run_vein_fixpoint_apply(&root, &vein_bin, crate_rel, &opts)?;
-                }
-            }
-        }
+        process_touched_crate(&root, &vein_bin, crate_rel, &opts)?;
     }
 
     run_vein_scorecard(&root, &vein_bin, &touched_crates)?;

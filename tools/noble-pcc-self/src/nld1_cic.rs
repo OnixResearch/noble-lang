@@ -7,25 +7,14 @@ use noble_pcc_elf_core::blake3_core::{blake3_hash_256, Blake3CoreHasher};
 use noble_pcc_elf_core::lean_kernel_ind_core::driver::{
     CicExprKind, CicExprNode, DriverDeclKind, DriverLimits, VerifiedDeltaReceipt,
 };
-use noble_pcc_elf_core::lean_kernel_level_core::{LevelNode, LevelNodeKind};
+use noble_pcc_elf_core::lean_kernel_level_core::{level_node_zero, LevelNode, LevelNodeKind};
 use noble_pcc_elf_core::nld1_nfat_core::MAX_NLD1_WIRE_BYTES;
 use noble_pcc_elf_core::tcb_parsers::binary_delta_table_core::{
     DecodedNld1ExprEntry, DeltaNameEntry,
 };
 use noble_pcc_elf_core::tcb_parsers::pcc_self_cic_core::{
-    pcc_self_check_csr_acyclic, pcc_self_check_decl_or_begin_dep_app, pcc_self_classify_known_name,
-    pcc_self_convert_delta_level, pcc_self_convert_nld1_expr, pcc_self_decode_code_def_core,
-    pcc_self_decode_decl_tail, pcc_self_empty_decl_entry, pcc_self_expr_children,
-    pcc_self_expr_name_idx, pcc_self_expr_str_idx, pcc_self_finalize_delta_replay,
-    pcc_self_finish_dep_app_thm, pcc_self_has_base_carriers, pcc_self_hash_expr_node,
-    pcc_self_hash_level_node, pcc_self_hash_lp_bytes, pcc_self_hash_meaning_closure_decl_head,
-    pcc_self_hash_meaning_closure_head, pcc_self_is_forbidden_delta_kind,
-    pcc_self_is_forbidden_native, pcc_self_is_list_ty, pcc_self_is_reserved_carrier,
-    pcc_self_is_value_decl_kind, pcc_self_lower_expr_core, pcc_self_make_decl_entry,
-    pcc_self_map_export_decl_kind, pcc_self_remap_delta_level, pcc_self_subst_bvar0_core,
-    pcc_self_unfold_delta_defs_core, pcc_self_validate_axiom_base_carrier,
-    pcc_self_verify_permitted_axiom_shape, PccCodeDecodeHost, PccDeclCheckStep, PccExprArena,
-    PccLetFrame, PccLowerHost, PccSelfCicError, PccSelfRawDecl, PccSelfRawExpr,
+    self as cic, PccCodeDecodeHost, PccDeclCheckStep, PccExprArena, PccLetFrame, PccLowerHost,
+    PccSelfCicError, PccSelfRawDecl, PccSelfRawExpr,
 };
 use noble_pcc_elf_core::tcb_parsers::store_lms_delta_core::Nld1StreamDecoder;
 
@@ -56,10 +45,10 @@ impl PccCodeDecodeHost for CodeDecodeHost<'_> {
     fn str_bytes(&self, str_idx: u32) -> &[u8] {
         self.strings[str_idx as usize].as_bytes()
     }
-    fn push_let_frame(&mut self, frame: PccLetFrame) -> u32 {
-        let id = self.frames.len() as u32;
+    fn push_let_frame(&mut self, frame: PccLetFrame) -> Result<u32, PccSelfCicError> {
+        let id = u32::try_from(self.frames.len()).map_err(|_| PccSelfCicError::CodeByteInvalid)?;
         self.frames.push(frame);
-        id
+        Ok(id)
     }
     fn get_let_frame(&self, idx: u32) -> Option<PccLetFrame> {
         self.frames.get(idx as usize).copied()
@@ -81,11 +70,13 @@ impl PccCodeDecodeHost for CodeDecodeHost<'_> {
 struct LowerCtx<'a> {
     names_rendered: &'a [String],
     name_to_id: &'a BTreeMap<String, u32>,
+    base_levels: &'a [LevelNode],
     decl_type_by_id: BTreeMap<u32, u32>,
     sort_cache: BTreeMap<u32, u32>,
     intern: BTreeMap<(u8, u32, u32, u32), u32>,
     delta_levels: Vec<LevelNode>,
     exprs: Vec<CicExprNode>,
+    max_total_exprs: usize,
     map_eid: Vec<Option<u32>>,
     work: Vec<(u32, bool)>,
 }
@@ -93,33 +84,54 @@ impl PccExprArena for LowerCtx<'_> {
     fn expr_get(&self, idx: usize) -> Option<CicExprNode> {
         self.exprs.get(idx).copied()
     }
-    fn expr_push(&mut self, node: CicExprNode) -> u32 {
-        let id = self.exprs.len() as u32;
+    fn expr_push(&mut self, node: CicExprNode) -> Result<u32, PccSelfCicError> {
+        if self.exprs.len() >= self.max_total_exprs {
+            return Err(PccSelfCicError::LowerFailed);
+        }
+        let id = u32::try_from(self.exprs.len()).map_err(|_| PccSelfCicError::LowerFailed)?;
         self.exprs.push(node);
-        id
+        Ok(id)
     }
 }
 impl PccLowerHost for LowerCtx<'_> {
     fn expr_slice(&self) -> &[CicExprNode] {
         &self.exprs
     }
-    fn expr_push_raw(&mut self, node: CicExprNode) -> u32 {
+    fn expr_push_raw(&mut self, node: CicExprNode) -> Result<u32, PccSelfCicError> {
         self.expr_push(node)
     }
-    fn intern_or_push(&mut self, node: CicExprNode) -> u32 {
+    fn intern_or_push(&mut self, node: CicExprNode) -> Result<u32, PccSelfCicError> {
         let key = (node.kind as u8, node.a, node.b, node.c);
         if let Some(&id) = self.intern.get(&key) {
-            return id;
+            return Ok(id);
         }
-        let id = self.expr_push(node);
+        let id = self.expr_push(node)?;
         self.intern.insert(key, id);
-        id
+        Ok(id)
     }
-    fn delta_lvls_len(&self) -> u32 {
-        self.delta_levels.len() as u32
+    fn delta_lvls_len(&self) -> Result<u32, PccSelfCicError> {
+        u32::try_from(self.delta_levels.len()).map_err(|_| PccSelfCicError::LowerFailed)
     }
-    fn push_delta_lvl(&mut self, node: LevelNode) {
+    fn level_get(&self, lvl_id: u32) -> Option<LevelNode> {
+        let idx = lvl_id as usize;
+        if idx < self.base_levels.len() {
+            Some(self.base_levels[idx])
+        } else {
+            self.delta_levels.get(idx - self.base_levels.len()).copied()
+        }
+    }
+    fn find_succ_lvl(&self, inner: u32) -> Option<u32> {
+        cic::pcc_self_find_succ_lvl(self.base_levels, &self.delta_levels, inner)
+    }
+    fn push_delta_lvl(&mut self, node: LevelNode) -> Result<u32, PccSelfCicError> {
+        let total = self
+            .base_levels
+            .len()
+            .checked_add(self.delta_levels.len())
+            .ok_or(PccSelfCicError::LowerFailed)?;
+        let id = u32::try_from(total).map_err(|_| PccSelfCicError::LowerFailed)?;
         self.delta_levels.push(node);
+        Ok(id)
     }
     fn sort_cache_get(&self, lvl_id: u32) -> Option<u32> {
         self.sort_cache.get(&lvl_id).copied()
@@ -161,29 +173,32 @@ fn rf(msg: impl Into<String>) -> AdmitError {
 fn cb(msg: impl Into<String>) -> AdmitError {
     AdmitError::new(AdmitErrorKind::CodeBindingMismatch, msg)
 }
-fn decl_lps<'a>(decoded: &'a DecodedNld1, d: &PccSelfRawDecl) -> &'a [u32] {
-    &decoded.decl_lps[d.lp_start as usize..(d.lp_start + d.lp_len) as usize]
+fn decl_lps<'a>(decoded: &'a DecodedNld1, d: &PccSelfRawDecl) -> Result<&'a [u32], AdmitError> {
+    let (st, _, end) = cic::pcc_self_checked_span_u32(d.lp_start as usize, d.lp_len as usize)
+        .map_err(|_| pt("lp range overflow"))?;
+    decoded
+        .decl_lps
+        .get(st as usize..end)
+        .ok_or_else(|| pt("lp range OOB"))
 }
 
 pub fn verify_nld1_permitted_axioms(decoded: &DecodedNld1) -> Result<u8, AdmitError> {
     let mut mask = 0u8;
     for d in &decoded.decls {
         let name = decoded.names_rendered[d.name_idx as usize].as_str();
-        if pcc_self_is_reserved_carrier(name.as_bytes()) {
-            return Err(rf(format!("forged delta axiom carrier `{name}`")));
-        }
-        if matches!(d.kind, DriverDeclKind::Axiom) {
-            mask |= pcc_self_verify_permitted_axiom_shape(
-                decoded.name_tags[d.name_idx as usize],
-                decl_lps(decoded, d),
-                d.type_expr,
-                &decoded.levels,
-                &decoded.exprs,
-                &decoded.const_us,
-                &decoded.name_tags,
-            )
-            .map_err(|e| rf(format!("axiom `{name}`: {e:?}")))?;
-        }
+        mask |= cic::pcc_self_validate_delta_decl_policy(
+            *d,
+            name.as_bytes(),
+            decoded.name_tags[d.name_idx as usize],
+            &decoded.decl_lps,
+            &decoded.levels,
+            &decoded.exprs,
+            &decoded.const_us,
+            &decoded.name_tags,
+            (true, true, true, true, true),
+            false,
+        )
+        .map_err(|why| rf(format!("axiom `{name}`: {why}")))?;
     }
     Ok(mask)
 }
@@ -203,7 +218,7 @@ fn check_decl_acyclic(
     let (mut adj_offsets, mut adj_edges) = (Vec::with_capacity(n + 1), Vec::new());
     adj_offsets.push(0);
     for (d_idx, d) in decls.iter().enumerate() {
-        if pcc_self_is_value_decl_kind(d.kind) {
+        if cic::pcc_self_is_value_decl_kind(d.kind) {
             let mut stack = vec![d.type_expr];
             if let Some(v) = d.value_expr {
                 stack.push(v);
@@ -220,11 +235,11 @@ fn check_decl_acyclic(
                 } = exprs[e as usize]
                 {
                     let rendered = names_rendered[name as usize].as_str();
-                    if pcc_self_is_forbidden_native(rendered.as_bytes()) {
+                    if cic::pcc_self_is_forbidden_native(rendered.as_bytes()) {
                         return Err(rf(format!("forbidden `{rendered}`")));
                     }
                     if let Some(&tgt) = name_map.get(&name_hashes[name as usize]) {
-                        if pcc_self_is_value_decl_kind(decls[tgt].kind) {
+                        if cic::pcc_self_is_value_decl_kind(decls[tgt].kind) {
                             if tgt == d_idx {
                                 return Err(rf("self-referential NLD1 cycle"));
                             }
@@ -232,14 +247,14 @@ fn check_decl_acyclic(
                         }
                     }
                 }
-                let (ch, cnt) = pcc_self_expr_children(exprs[e as usize]);
+                let (ch, cnt) = cic::pcc_self_expr_children(exprs[e as usize]);
                 stack.extend_from_slice(&ch[..cnt]);
             }
         }
         adj_offsets.push(adj_edges.len());
     }
     let (mut colors, mut dfs_u, mut dfs_ei) = (vec![0u8; n], vec![0usize; n], vec![0usize; n]);
-    pcc_self_check_csr_acyclic(
+    cic::pcc_self_check_csr_acyclic(
         n,
         &adj_offsets,
         &adj_edges,
@@ -274,29 +289,38 @@ pub fn decode_nld1_wire(wire: &[u8]) -> Result<DecodedNld1, AdmitError> {
     let mut depths = Vec::<u16>::with_capacity(dec.cap(nl));
     let (mut names_rendered, mut name_tags, mut name_hashes) =
         (vec![String::new()], vec![0u8], vec![[0u8; 32]]);
+    let mut total_name_bytes: usize = 0;
     for i in 1..=nl {
         let (entry, dep) = dec
             .next_name(i, &spans, &depths)
             .map_err(|e| pt(format!("{e:?}")))?;
         depths.push(dep);
+        let (plen, slen) = match entry {
+            DeltaNameEntry::Str { parent, str_idx } => (
+                names_rendered[parent as usize].len(),
+                strings[str_idx as usize].len(),
+            ),
+            DeltaNameEntry::Num { parent, val: _ } => (names_rendered[parent as usize].len(), 0),
+        };
+        total_name_bytes =
+            cic::pcc_self_check_rendered_name_cap(entry, plen, slen, total_name_bytes)
+                .map_err(|_| pt("rendered name cap"))?;
         let rendered = match entry {
-            DeltaNameEntry::Str { parent, str_idx } => {
-                let seg = &strings[str_idx as usize];
-                if parent == 0 {
-                    seg.clone()
-                } else {
-                    format!("{}.{seg}", names_rendered[parent as usize])
-                }
+            DeltaNameEntry::Str { parent, str_idx } if parent == 0 => {
+                strings[str_idx as usize].clone()
             }
+            DeltaNameEntry::Str { parent, str_idx } => {
+                format!(
+                    "{}.{}",
+                    names_rendered[parent as usize], strings[str_idx as usize]
+                )
+            }
+            DeltaNameEntry::Num { parent, val } if parent == 0 => format!("#{val}"),
             DeltaNameEntry::Num { parent, val } => {
-                if parent == 0 {
-                    format!("#{val}")
-                } else {
-                    format!("{}.#{val}", names_rendered[parent as usize])
-                }
+                format!("{}.#{val}", names_rendered[parent as usize])
             }
         };
-        name_tags.push(pcc_self_classify_known_name(rendered.as_bytes()));
+        name_tags.push(cic::pcc_self_classify_known_name(rendered.as_bytes()));
         name_hashes.push(blake3_hash_256(rendered.as_bytes()));
         names_rendered.push(rendered);
     }
@@ -309,7 +333,7 @@ pub fn decode_nld1_wire(wire: &[u8]) -> Result<DecodedNld1, AdmitError> {
             .next_level(i, &depths)
             .map_err(|e| pt(format!("{e:?}")))?;
         depths.push(dep);
-        levels.push(pcc_self_convert_delta_level(lv));
+        levels.push(cic::pcc_self_convert_delta_level(lv));
     }
     dec.mark(2);
 
@@ -320,13 +344,18 @@ pub fn decode_nld1_wire(wire: &[u8]) -> Result<DecodedNld1, AdmitError> {
             .next_expr(i, &spans, &depths)
             .map_err(|e| pt(format!("{e:?}")))?;
         depths.push(dep);
-        let us_start = const_us.len() as u32;
-        if let DecodedNld1ExprEntry::ConstHeader(_, ulen) = raw {
-            const_us.resize(us_start as usize + ulen, 0u32);
+        let ulen = match raw {
+            DecodedNld1ExprEntry::ConstHeader(_, n) => n,
+            _ => 0,
+        };
+        let (us_start, _, new_len) =
+            cic::pcc_self_checked_span_u32(const_us.len(), ulen).map_err(|_| pt("const_us ovf"))?;
+        if ulen > 0 {
+            const_us.resize(new_len, 0u32);
             dec.read_idxs(ulen, 0, ll, false, &mut const_us[us_start as usize..])
                 .map_err(|e| pt(format!("const lvls: {e:?}")))?;
         }
-        exprs.push(pcc_self_convert_nld1_expr(raw, us_start).ok_or_else(|| pt("expr ovf"))?);
+        exprs.push(cic::pcc_self_convert_nld1_expr(raw, us_start).ok_or_else(|| pt("expr ovf"))?);
     }
     dec.mark(3);
 
@@ -338,23 +367,26 @@ pub fn decode_nld1_wire(wire: &[u8]) -> Result<DecodedNld1, AdmitError> {
         if !seen_decls.insert(name_hashes[name_idx as usize]) {
             return Err(pt("duplicate decl"));
         }
-        let lp_start = decl_lps.len();
-        decl_lps.resize(lp_start + lp_len, 0u32);
-        dec.read_idxs(lp_len, 1, nl, false, &mut decl_lps[lp_start..])
+        let (lp_start_u32, lp_len_u32, new_lps) =
+            cic::pcc_self_checked_span_u32(decl_lps.len(), lp_len)
+                .map_err(|_| pt("decl_lps ovf"))?;
+        decl_lps.resize(new_lps, 0u32);
+        dec.read_idxs(lp_len, 1, nl, false, &mut decl_lps[lp_start_u32 as usize..])
             .map_err(|e| pt(format!("lps: {e:?}")))?;
-        let type_expr = dec.next_type_expr().map_err(|e| pt(format!("{e:?}")))?;
-        let value_expr = pcc_self_decode_decl_tail(&mut dec, kt, nl).map_err(|e| match e {
+        let drec = cic::pcc_self_decode_decl_record(
+            &mut dec,
+            kt,
+            ekind,
+            name_idx,
+            lp_start_u32,
+            lp_len_u32,
+            nl,
+        )
+        .map_err(|e| match e {
             PccSelfCicError::UnpinnedNested => rf("unpinned num_nested != 0"),
             _ => pt("decl tail"),
         })?;
-        decls.push(PccSelfRawDecl {
-            name_idx,
-            kind: pcc_self_map_export_decl_kind(ekind),
-            lp_start: lp_start as u32,
-            lp_len: lp_len as u32,
-            type_expr,
-            value_expr,
-        });
+        decls.push(drec);
     }
     let w = dec
         .finish(true)
@@ -374,36 +406,41 @@ pub fn decode_nld1_wire(wire: &[u8]) -> Result<DecodedNld1, AdmitError> {
     })
 }
 
-pub fn compute_canonical_expr_blake3(decoded: &DecodedNld1, eid: u32) -> [u8; 32] {
+fn tbl_bytes(tbl: &[String], idx: u32) -> Result<&[u8], AdmitError> {
+    tbl.get(idx as usize)
+        .map(String::as_bytes)
+        .ok_or_else(|| pt("table index OOB"))
+}
+
+pub fn compute_canonical_expr_blake3(
+    decoded: &DecodedNld1,
+    eid: u32,
+) -> Result<[u8; 32], AdmitError> {
     if (eid as usize) >= decoded.exprs.len() {
-        return [0u8; 32];
+        return Err(pt("canonical expr index OOB"));
     }
     let mut lm = Vec::with_capacity(decoded.levels.len() + 1);
     lm.push(blake3_hash_256(b"noble-pcc-self-lvl/v1\0\0"));
     for &n in &decoded.levels {
         let pb = if matches!(n.kind, LevelNodeKind::Param) {
-            decoded.names_rendered[n.a as usize].as_bytes()
+            tbl_bytes(&decoded.names_rendered, n.a)?
         } else {
             &[]
         };
-        lm.push(pcc_self_hash_level_node(n, pb, &lm));
+        lm.push(cic::pcc_self_hash_level_node(n, pb, &lm).map_err(|_| pt("level hash OOB"))?);
     }
     let mut em: Vec<[u8; 32]> = Vec::with_capacity(eid as usize + 1);
     for &ex in &decoded.exprs[..=eid as usize] {
-        let nb = pcc_self_expr_name_idx(ex)
-            .map_or(&[][..], |ni| decoded.names_rendered[ni as usize].as_bytes());
-        let sb =
-            pcc_self_expr_str_idx(ex).map_or(&[][..], |si| decoded.strings[si as usize].as_bytes());
-        em.push(pcc_self_hash_expr_node(
-            ex,
-            &decoded.const_us,
-            nb,
-            sb,
-            &lm,
-            &em,
-        ));
+        let nb = cic::pcc_self_expr_name_idx(ex)
+            .map_or(Ok(&[][..]), |ni| tbl_bytes(&decoded.names_rendered, ni))?;
+        let sb = cic::pcc_self_expr_str_idx(ex)
+            .map_or(Ok(&[][..]), |si| tbl_bytes(&decoded.strings, si))?;
+        em.push(
+            cic::pcc_self_hash_expr_node(ex, &decoded.const_us, nb, sb, &lm, &em)
+                .map_err(|_| pt("expr hash OOB"))?,
+        );
     }
-    em[eid as usize]
+    Ok(em[eid as usize])
 }
 
 /// Extracts `(decoded_code_bytes, thm_references_code_def, meaning_closure_blake3)` from a
@@ -427,40 +464,21 @@ pub fn extract_genesis_code_binding(
     let code_decl = *delta_by_name
         .get(code_def_name)
         .ok_or_else(|| cb(format!("code def `{code_def_name}` absent")))?;
-    if !matches!(code_decl.kind, DriverDeclKind::Def) || code_decl.lp_len != 0 {
-        return Err(cb(format!(
-            "code def `{code_def_name}` must be monomorphic def"
-        )));
-    }
-    let val_eid = code_decl
-        .value_expr
-        .ok_or_else(|| cb("code def missing value"))?;
-    let is_ty = |chunked| {
-        pcc_self_is_list_ty(
-            &decoded.exprs,
-            &decoded.const_us,
-            &decoded.name_tags,
-            &base_only,
-            code_decl.type_expr,
-            chunked,
-        )
-    };
-    let chunked = if is_ty(false) {
-        false
-    } else if is_ty(true) {
-        true
-    } else {
-        return Err(cb(
-            "code def must have type `List UInt8` or `List (List UInt8)`",
-        ));
-    };
+    let (val_eid, chunked) = cic::pcc_self_classify_code_def(
+        *code_decl,
+        &decoded.exprs,
+        &decoded.const_us,
+        &decoded.name_tags,
+        &base_only,
+    )
+    .map_err(|_| cb(format!("invalid code def `{code_def_name}`")))?;
     let mut dhost = CodeDecodeHost {
         strings: &decoded.strings,
         frames: Vec::new(),
         work: Vec::new(),
         out: Vec::new(),
     };
-    pcc_self_decode_code_def_core(
+    cic::pcc_self_decode_code_def_core(
         &mut dhost,
         &decoded.exprs,
         &decoded.const_us,
@@ -486,10 +504,10 @@ pub fn extract_genesis_code_binding(
                 if core::mem::replace(&mut seen_expr[e as usize], true) {
                     continue;
                 }
-                if let Some(ni) = pcc_self_expr_name_idx(decoded.exprs[e as usize]) {
+                if let Some(ni) = cic::pcc_self_expr_name_idx(decoded.exprs[e as usize]) {
                     pending_decls.push(decoded.names_rendered[ni as usize].as_str());
                 }
-                let (ch, cnt) = pcc_self_expr_children(decoded.exprs[e as usize]);
+                let (ch, cnt) = cic::pcc_self_expr_children(decoded.exprs[e as usize]);
                 estack.extend_from_slice(&ch[..cnt]);
             }
         }
@@ -517,33 +535,36 @@ pub fn extract_genesis_code_binding(
     }
 
     let mut h = Blake3CoreHasher::new();
-    pcc_self_hash_meaning_closure_head(
+    let code_ty_b3 = compute_canonical_expr_blake3(decoded, code_decl.type_expr)?;
+    cic::pcc_self_hash_meaning_closure_head(
         &mut h,
         code_def_name.as_bytes(),
-        &compute_canonical_expr_blake3(decoded, code_decl.type_expr),
+        &code_ty_b3,
         closure.len() as u64,
-    );
+    )
+    .map_err(|_| pt("meaning closure head"))?;
     for dname in &closure {
         let decl = delta_by_name[dname];
-        let lps = decl_lps(decoded, decl);
-        pcc_self_hash_meaning_closure_decl_head(
+        let lps = decl_lps(decoded, decl)?;
+        cic::pcc_self_hash_meaning_closure_decl_head(
             &mut h,
             decoded.names_rendered[decl.name_idx as usize].as_bytes(),
             decl.kind,
             lps.len() as u64,
-        );
+        )
+        .map_err(|_| pt("meaning closure decl head"))?;
         for &lp in lps {
-            pcc_self_hash_lp_bytes(&mut h, decoded.names_rendered[lp as usize].as_bytes());
+            cic::pcc_self_hash_lp_bytes(&mut h, decoded.names_rendered[lp as usize].as_bytes())
+                .map_err(|_| pt("meaning closure lp"))?;
         }
-        h.update(&compute_canonical_expr_blake3(decoded, decl.type_expr));
-        if matches!(decl.kind, DriverDeclKind::Def | DriverDeclKind::Opaque) {
-            if let Some(v) = decl.value_expr {
-                h.update_byte(1);
-                h.update(&compute_canonical_expr_blake3(decoded, v));
-                continue;
+        let ty_b3 = compute_canonical_expr_blake3(decoded, decl.type_expr)?;
+        let val_b3 = match (decl.kind, decl.value_expr) {
+            (DriverDeclKind::Def | DriverDeclKind::Opaque, Some(v)) => {
+                Some(compute_canonical_expr_blake3(decoded, v)?)
             }
-        }
-        h.update_byte(0);
+            _ => None,
+        };
+        cic::pcc_self_hash_meaning_closure_tail(&mut h, &ty_b3, val_b3.as_ref());
     }
     Ok((dhost.out, code_referenced, h.finalize()))
 }
@@ -581,14 +602,20 @@ pub(crate) fn replay_nld1_with_driver_decoded(
         );
     }
     let decoded = decode_nld1_wire(nld1_wire)?;
-    let base_lvl_len = base.base_levels.len() as u32;
-    let delta_levels: Vec<LevelNode> = decoded
-        .levels
-        .iter()
-        .map(|&n| pcc_self_remap_delta_level(n, base_lvl_len))
-        .collect();
+    let base_lvl_len =
+        u32::try_from(base.base_levels.len()).map_err(|_| rf("base levels overflow"))?;
+    let mut delta_levels = vec![level_node_zero(); decoded.levels.len()];
+    cic::pcc_self_remap_delta_levels(&decoded.levels, base_lvl_len, &mut delta_levels)
+        .map_err(|_| rf("delta level remap overflow"))?;
     let mut name_to_id = base.base_decl_names.clone();
-    let mut next_id = base.base_decl_names.values().copied().max().unwrap_or(0) + 1;
+    let mut next_id = base
+        .base_decl_names
+        .values()
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| rf("decl id overflow"))?;
     let mut delta_ids = Vec::with_capacity(decoded.decls.len());
     for d in &decoded.decls {
         let name = &decoded.names_rendered[d.name_idx as usize];
@@ -597,20 +624,26 @@ pub(crate) fn replay_nld1_with_driver_decoded(
         }
         name_to_id.insert(name.clone(), next_id);
         delta_ids.push(next_id);
-        next_id += 1;
+        next_id = next_id
+            .checked_add(1)
+            .ok_or_else(|| rf("decl id overflow"))?;
     }
     let target_id = *name_to_id
         .get(target_root)
         .ok_or_else(|| rf("target_root missing"))?;
     let base_expr_len = base.base_exprs.len();
+    let max_total_exprs = base_expr_len
+        .saturating_add(limits.max_expr_nodes)
+        .min(u32::MAX as usize);
     let (mut sort_cache, mut intern) = (BTreeMap::new(), BTreeMap::new());
     for (idx, e) in base.base_exprs.iter().enumerate() {
-        intern.insert((e.kind as u8, e.a, e.b, e.c), idx as u32);
+        let idx_u32 = u32::try_from(idx).map_err(|_| rf("base expr overflow"))?;
+        intern.insert((e.kind as u8, e.a, e.b, e.c), idx_u32);
         if matches!(e.kind, CicExprKind::Sort)
             && (e.b as usize) < base.base_exprs.len()
-            && e.b != idx as u32
+            && e.b != idx_u32
         {
-            sort_cache.insert(e.a, idx as u32);
+            sort_cache.insert(e.a, idx_u32);
         }
     }
     let decl_type_by_id = base
@@ -621,19 +654,21 @@ pub(crate) fn replay_nld1_with_driver_decoded(
     let mut ctx = LowerCtx {
         names_rendered: &decoded.names_rendered,
         name_to_id: &name_to_id,
+        base_levels: &base.base_levels,
         decl_type_by_id,
         sort_cache,
         intern,
         delta_levels,
         exprs: base.base_exprs.clone(),
+        max_total_exprs,
         map_eid: vec![None; decoded.exprs.len()],
         work: Vec::new(),
     };
     let n = decoded.decls.len();
-    let mut env = vec![pcc_self_empty_decl_entry(); n];
+    let mut env = vec![cic::pcc_self_empty_decl_entry(); n];
     env.extend_from_slice(&base.base_env);
 
-    let (h_iff, h_eq, h_ne, h_q, h_qmk) = pcc_self_has_base_carriers(
+    let carriers = cic::pcc_self_has_base_carriers(
         &base.base_env,
         base.base_decl_names.get("Iff").copied(),
         base.base_decl_names.get("Eq").copied(),
@@ -645,32 +680,20 @@ pub(crate) fn replay_nld1_with_driver_decoded(
         (Vec::with_capacity(n), None, Vec::<(u32, u32)>::new(), false);
     for (idx, (d, &did)) in decoded.decls.iter().zip(delta_ids.iter()).enumerate() {
         let dname = decoded.names_rendered[d.name_idx as usize].as_str();
-        if pcc_self_is_forbidden_delta_kind(d.kind)
-            || pcc_self_is_reserved_carrier(dname.as_bytes())
-        {
-            return Err(rf(format!(
-                "unverified delta {:?} `{dname}` forbidden",
-                d.kind
-            )));
-        }
-        let axiom_bit = if matches!(d.kind, DriverDeclKind::Axiom) {
-            let b = pcc_self_verify_permitted_axiom_shape(
-                decoded.name_tags[d.name_idx as usize],
-                decl_lps(&decoded, d),
-                d.type_expr,
-                &decoded.levels,
-                &decoded.exprs,
-                &decoded.const_us,
-                &decoded.name_tags,
-            )
-            .map_err(|e| rf(format!("axiom `{dname}`: {e:?}")))?;
-            pcc_self_validate_axiom_base_carrier(b, h_iff, h_eq, h_ne, h_q, h_qmk)
-                .map_err(|nm| rf(format!("forged base carrier `{nm}`")))?;
-            b
-        } else {
-            0u8
-        };
-        let type_id = pcc_self_lower_expr_core(
+        let axiom_bit = cic::pcc_self_validate_delta_decl_policy(
+            *d,
+            dname.as_bytes(),
+            decoded.name_tags[d.name_idx as usize],
+            &decoded.decl_lps,
+            &decoded.levels,
+            &decoded.exprs,
+            &decoded.const_us,
+            &decoded.name_tags,
+            carriers,
+            true,
+        )
+        .map_err(|nm| rf(format!("forged base carrier `{nm}` on `{dname}`")))?;
+        let type_id = cic::pcc_self_lower_expr_core(
             &mut ctx,
             &decoded.exprs,
             base_lvl_len,
@@ -680,14 +703,20 @@ pub(crate) fn replay_nld1_with_driver_decoded(
         .map_err(|e| rf(format!("lower ty `{dname}`: {e:?}")))?;
         let val_id = match d.value_expr {
             Some(v) => Some(
-                pcc_self_lower_expr_core(&mut ctx, &decoded.exprs, base_lvl_len, base.env_cfg, v)
-                    .map_err(|e| rf(format!("lower val `{dname}`: {e:?}")))?,
+                cic::pcc_self_lower_expr_core(
+                    &mut ctx,
+                    &decoded.exprs,
+                    base_lvl_len,
+                    base.env_cfg,
+                    v,
+                )
+                .map_err(|e| rf(format!("lower val `{dname}`: {e:?}")))?,
             ),
             None => None,
         };
         let entry =
-            pcc_self_make_decl_entry(did, d.kind, d.lp_len, type_id, val_id, axiom_bit != 0);
-        let summary = match pcc_self_check_decl_or_begin_dep_app(
+            cic::pcc_self_make_decl_entry(did, d.kind, d.lp_len, type_id, val_id, axiom_bit != 0);
+        let summary = match cic::pcc_self_check_decl_or_begin_dep_app(
             &base.base_levels,
             &ctx.delta_levels,
             &ctx.exprs,
@@ -707,13 +736,22 @@ pub(crate) fn replay_nld1_with_driver_decoded(
                 budget,
             } => {
                 used_dep_thm = true;
-                let inst = pcc_self_subst_bvar0_core(&mut ctx, cod, arg_id, 0, 256);
-                let u_inst = pcc_self_unfold_delta_defs_core(&mut ctx, &def_vals, inst, 32);
-                let u_ty = pcc_self_unfold_delta_defs_core(&mut ctx, &def_vals, type_id, 32);
-                pcc_self_finish_dep_app_thm(
+                let cap = ctx.exprs.len();
+                let (mut md, mut mv) = (vec![0u32; cap], vec![u32::MAX; cap]);
+                let (mut um1, mut um2) = (vec![u32::MAX; cap], vec![u32::MAX; cap]);
+                let (u_inst, u_ty) = cic::pcc_self_dep_app_subst_and_unfold(
+                    &mut ctx, &def_vals, cod, arg_id, type_id, &mut md, &mut mv, &mut um1, &mut um2,
+                )
+                .map_err(|e| rf(format!("dep subst/unfold: {e:?}")))?;
+                let raw_val = val_id.ok_or_else(|| rf("dep thm missing value"))?;
+                cic::pcc_self_finish_dep_app_thm(
                     &base.base_levels,
                     &ctx.delta_levels,
                     &ctx.exprs,
+                    &env[n - idx..],
+                    base.env_cfg,
+                    type_id,
+                    raw_val,
                     u_inst,
                     u_ty,
                     budget,
@@ -741,11 +779,12 @@ pub(crate) fn replay_nld1_with_driver_decoded(
     }
 
     let (is_thm, level_params_empty, raw_ty) = target_info.ok_or_else(|| rf("target absent"))?;
-    let stmt_b3 = compute_canonical_expr_blake3(&decoded, raw_ty);
+    let stmt_b3 = compute_canonical_expr_blake3(&decoded, raw_ty)?;
     let mut sorted_base_ids: Vec<u32> = base.base_decl_names.values().copied().collect();
     sorted_base_ids.sort_unstable();
     delta_ids.sort_unstable();
-    let receipt = pcc_self_finalize_delta_replay(
+    let delta_expr_len = ctx.exprs.len().saturating_sub(base_expr_len);
+    let receipt = cic::pcc_self_finalize_delta_replay(
         &base.base_levels,
         &ctx.delta_levels,
         &ctx.exprs,
@@ -769,7 +808,7 @@ pub(crate) fn replay_nld1_with_driver_decoded(
         limits,
         fuel,
         base_expr_len,
-        decoded.exprs.len(),
+        delta_expr_len,
     )
     .map_err(|e| rf(format!("finalize replay: {e:?}")))?;
     Ok((receipt, stmt_b3, decoded))

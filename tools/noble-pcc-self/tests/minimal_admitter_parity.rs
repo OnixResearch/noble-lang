@@ -41,7 +41,7 @@ use noble_pcc_self::types::{
     AdmitAuth, AdmitDecision, AdmitErrorKind, AdmitPolicy, ExpectedStatement, MinimalBaseCheckpoint,
     MinimalIsaProfile, PRODUCTION_FACADE_MAX_LOC,
 };
-use noble_pcc_self::admit_npkg_v3;
+use noble_pcc_self::canonical_admit_core;
 
 const BASE_CLOSURE_B3: [u8; 32] = [0x42u8; 32];
 const BASE_DECL_COUNT: u32 = 4;
@@ -223,7 +223,9 @@ fn build_valid_nld1(thm_name: &str) -> Vec<u8> {
 
 fn expected_stmt_for_nld1(nld1: &[u8]) -> ExpectedStatement {
     let dec = decode_nld1_wire(nld1).expect("decode valid nld1");
-    ExpectedStatement::from_canonical_blake3(compute_canonical_expr_blake3(&dec, 0))
+    ExpectedStatement::from_canonical_blake3(
+        compute_canonical_expr_blake3(&dec, 0).expect("canonical stmt hash"),
+    )
 }
 
 fn build_exec_text_and_spans(syms: &[SymBuild<'_>], rx_gap_word: &[u8]) -> (Vec<u8>, Vec<(u32, u32)>) {
@@ -644,6 +646,10 @@ fn minimal_tcb_loc_and_zero_dep_gate() {
         "lean_kernel_level_core.rs",
         "lean_kernel_ind_core.rs",
         "lean_kernel_driver_core.rs",
+        "ouroboros_binding_core.rs",
+        "tcb_parsers/pcc_self_cic_core.rs",
+        "tcb_parsers/npkg_v3_parse_core.rs",
+        "tcb_parsers/store_lms_delta_core.rs",
     ];
     let mut verus_core_loc = 0usize;
     for m in verus_modules {
@@ -705,6 +711,7 @@ fn admitter_v3_security_invariants_and_lms_hss_and_dev_key_firewall() {
 
     // 1. Keyless pinned spec + bound statement -> replayed, then refused: the theorem is not bound
     //    to the symbol's bytes (audit C1/C2), so the minimal admitter never admits.
+    let structure = verify_npkg_v3_structure(&npkg).expect("structure");
     let policy_bound = AdmitPolicy {
         base_checkpoint: &base,
         expected_statements: Some(&stmts),
@@ -714,10 +721,10 @@ fn admitter_v3_security_invariants_and_lms_hss_and_dev_key_firewall() {
     };
     let auth_keyless = AdmitAuth::KeylessPinnedSpec {
         expected_spec_id: spec_id,
-        expected_exec_text_blake3: None,
-        expected_artifact_blake3: None,
+        expected_exec_text_blake3: structure.signing_inputs.exec_text_blake3,
+        expected_artifact_blake3: structure.signing_inputs.artifact_blake3,
     };
-    assert_replayed_but_code_unbound(admit_npkg_v3(&npkg, &auth_keyless, &policy_bound));
+    assert_replayed_but_code_unbound(canonical_admit_core(&npkg, &auth_keyless, &policy_bound));
 
     // 2. Unbound replay (expected_statements: None) MUST return UnboundRejected — NEVER Admitted!
     let policy_unbound = AdmitPolicy {
@@ -727,7 +734,7 @@ fn admitter_v3_security_invariants_and_lms_hss_and_dev_key_firewall() {
         limits: default_limits(),
         fuel: 64,
     };
-    match admit_npkg_v3(&npkg, &auth_keyless, &policy_unbound) {
+    match canonical_admit_core(&npkg, &auth_keyless, &policy_unbound) {
         AdmitDecision::UnboundRejected(rej) => {
             assert_eq!(rej.code, "E_NPKG_V3_UNBOUND_STATEMENT");
             assert!(!rej.is_independent_kernel_verified);
@@ -749,12 +756,11 @@ fn admitter_v3_security_invariants_and_lms_hss_and_dev_key_firewall() {
         fuel: 64,
     };
     assert!(matches!(
-        admit_npkg_v3(&npkg, &auth_keyless, &policy_wrong_stmt),
+        canonical_admit_core(&npkg, &auth_keyless, &policy_wrong_stmt),
         AdmitDecision::Denied(e) if e.kind == AdmitErrorKind::ReplayFailed
     ));
 
     // 4. SP 800-208 1-level LMS + 2-level HSS signature verification
-    let structure = verify_npkg_v3_structure(&npkg).expect("structure");
     let sign_msg = canonical_v3_signing_message(&structure.signing_inputs);
     let (l0_nodes, l0_pk) = build_h5_lms_tree([0x1au8; 16], [0x2bu8; 32], 3);
     assert!(!is_dev_ci_pubkey_wire(&l0_pk));
@@ -763,7 +769,7 @@ fn admitter_v3_security_invariants_and_lms_hss_and_dev_key_firewall() {
         pubkey_bytes: &l0_pk,
         sig_bytes: &lms_sig,
     };
-    assert_replayed_but_code_unbound(admit_npkg_v3(&npkg, &auth_lms, &policy_bound));
+    assert_replayed_but_code_unbound(canonical_admit_core(&npkg, &auth_lms, &policy_bound));
 
     // 2-level HSS
     let (l1_nodes, l1_pk) = build_h5_lms_tree([0x55u8; 16], [0x66u8; 32], 7);
@@ -781,7 +787,7 @@ fn admitter_v3_security_invariants_and_lms_hss_and_dev_key_firewall() {
         pubkey_bytes: &hss_pk,
         sig_bytes: &hss_sig,
     };
-    assert_replayed_but_code_unbound(admit_npkg_v3(&npkg, &auth_hss, &policy_bound));
+    assert_replayed_but_code_unbound(canonical_admit_core(&npkg, &auth_hss, &policy_bound));
 
     // 5. Unconditional exact DEV_CI_LMS_PUBKEY_BLAKE3 firewall test using deterministic dev_ci_default() tree
     {
@@ -826,7 +832,7 @@ fn admitter_v3_security_invariants_and_lms_hss_and_dev_key_firewall() {
             sig_bytes: &dev_sig,
         };
         assert!(matches!(
-            admit_npkg_v3(&npkg, &auth_dev, &policy_bound),
+            canonical_admit_core(&npkg, &auth_dev, &policy_bound),
             AdmitDecision::Denied(e) if e.kind == AdmitErrorKind::DevKeyForbidden
         ));
     }
@@ -850,6 +856,12 @@ fn admitter_v3_security_invariants_and_lms_hss_and_dev_key_firewall() {
             }],
             &nop4,
         );
+        let st_t = verify_npkg_v3_structure(&pkg_t).expect("target struct");
+        let auth_t = AdmitAuth::KeylessPinnedSpec {
+            expected_spec_id: spec_id,
+            expected_exec_text_blake3: st_t.signing_inputs.exec_text_blake3,
+            expected_artifact_blake3: st_t.signing_inputs.artifact_blake3,
+        };
         let mut sm = BTreeMap::new();
         sm.insert((isa.as_str().to_string(), "k_ret".to_string()), exp_stmt);
         let pol = AdmitPolicy {
@@ -859,7 +871,7 @@ fn admitter_v3_security_invariants_and_lms_hss_and_dev_key_firewall() {
             limits: default_limits(),
             fuel: 64,
         };
-        assert_replayed_but_code_unbound(admit_npkg_v3(&pkg_t, &auth_keyless, &pol));
+        assert_replayed_but_code_unbound(canonical_admit_core(&pkg_t, &auth_t, &pol));
     }
 }
 
@@ -957,7 +969,9 @@ fn exploit_regression_cic_forgery_and_delta_order() {
         p.push(2); push_var_u32(&mut p, 5); push_var_u32(&mut p, 0); push_var_u32(&mut p, 1); push_var_u32(&mut p, 2);
         let wire = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 2, 5, 5, 0, 3, &p);
         let dec = decode_nld1_wire(&wire).expect("decode");
-        let exp = ExpectedStatement::from_canonical_blake3(compute_canonical_expr_blake3(&dec, 1));
+        let exp = ExpectedStatement::from_canonical_blake3(
+            compute_canonical_expr_blake3(&dec, 1).expect("canonical expr hash"),
+        );
         assert!(
             replay_nld1_with_driver(&base, &wire, "thm_ok", &exp, limits, 64).is_err(),
             "P0-1 EXPLOIT BYPASS: ill-typed Def bad_def : False := p was accepted!"
@@ -2791,7 +2805,9 @@ fn exploit_regression_l1_c1_forged_def_quot_bvar_ovf_and_diamond_dag() {
         p.push(2); push_var_u32(&mut p, 8); push_var_u32(&mut p, 0); push_var_u32(&mut p, 28); push_var_u32(&mut p, 29);
         let qs_wire = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 2, 8, 8, 1, 30, &p);
         let dec = decode_nld1_wire(&qs_wire).expect("decode qs_wire");
-        let exp = ExpectedStatement::from_canonical_blake3(compute_canonical_expr_blake3(&dec, 28));
+        let exp = ExpectedStatement::from_canonical_blake3(
+            compute_canonical_expr_blake3(&dec, 28).expect("canonical qs expr"),
+        );
         let err = replay_nld1_with_driver(&forged_base, &qs_wire, "thm_qs_only", &exp, default_limits(), 64)
             .expect_err("L1-C1 BYPASS: forged base `Def Quot` accepted with canonical Quot.sound!");
         assert_eq!(err.kind, AdmitErrorKind::ReplayFailed);
@@ -2888,8 +2904,8 @@ fn exploit_regression_l1_c1_forged_def_quot_bvar_ovf_and_diamond_dag() {
         let wire = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 1, 3, 3, 0, 65, &p);
         let dec = decode_nld1_wire(&wire).expect("decode 64-node diamond DAG");
         let t0 = std::time::Instant::now();
-        let d64 = compute_canonical_expr_blake3(&dec, 64);
-        let d63 = compute_canonical_expr_blake3(&dec, 63);
+        let d64 = compute_canonical_expr_blake3(&dec, 64).expect("diamond 64 hash");
+        let d63 = compute_canonical_expr_blake3(&dec, 63).expect("diamond 63 hash");
         let elapsed = t0.elapsed();
         assert_ne!(d64, [0u8; 32]);
         assert_ne!(d64, d63, "distinct diamond depths must produce distinct Merkle digests");
@@ -2974,25 +2990,56 @@ fn canonical_admit_core_cross_parity_with_noble_verify_core() {
         nld1: &valid_nld1,
     }];
     let elf_npkg = build_valid_npkg_v3_auto_elf(spec_id, true, EM_X86_64, &sym_spec, &[0x90]);
-    let (flat_exec_text, _) = build_exec_text_and_spans(&sym_spec, &[0x90]);
-    let flat_npkg = build_valid_npkg_v3(spec_id, true, &flat_exec_text, &sym_spec, 0x90);
+    let wasm_code: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    let wasm_sym_spec = [SymBuild {
+        name: "k_parity",
+        isa: MinimalIsaProfile::Wasm32,
+        code: &wasm_code,
+        stack_bound: 64,
+        target_root: "thm_cross_parity_ok",
+        nld1: &valid_nld1,
+    }];
+    let (wasm_exec_text, _) = build_exec_text_and_spans(&wasm_sym_spec, &[0x00]);
+    let wasm_flat_npkg = build_valid_npkg_v3(spec_id, true, &wasm_exec_text, &wasm_sym_spec, 0x00);
+    let mut wasm_self_stmts = BTreeMap::new();
+    wasm_self_stmts.insert(("wasm32".to_string(), "k_parity".to_string()), self_stmt);
+    let mut wasm_core_stmts = BTreeMap::new();
+    wasm_core_stmts.insert(("wasm32".to_string(), "k_parity".to_string()), core_stmt_b3);
+    let wasm_self_policy = AdmitPolicy {
+        expected_statements: Some(&wasm_self_stmts),
+        ..self_policy.clone()
+    };
+    let wasm_core_policy = CanonicalAdmitCorePolicy {
+        expected_statements: Some(&wasm_core_stmts),
+        ..core_policy
+    };
 
-    // 1. Valid ELF64 & valid flat single-ISA packages: BOTH replay via Verus driver and stop at
+    // 1. Valid ELF64 & valid Wasm32 flat single-ISA packages: BOTH replay via Verus driver and stop at
     //    `E_NPKG_V3_BINDING_REQUIRED` with identical digests and receipt counts.
-    for (label, pkg) in [("elf64_single_isa", &elf_npkg), ("flat_single_isa", &flat_npkg)] {
+    //    Meanwhile, a raw flat native x86 payload under ELF_EXEC MUST be rejected (`ElfWxViolation`).
+    let (native_flat_exec, _) = build_exec_text_and_spans(&sym_spec, &[0x90]);
+    let native_flat_npkg = build_valid_npkg_v3(spec_id, true, &native_flat_exec, &sym_spec, 0x90);
+    assert!(matches!(
+        verify_npkg_v3_structure(&native_flat_npkg),
+        Err(e) if e.kind == AdmitErrorKind::ElfWxViolation
+    ));
+    for (label, pkg, sp, cp) in [
+        ("elf64_single_isa", &elf_npkg, &self_policy, &core_policy),
+        ("wasm32_flat_single_isa", &wasm_flat_npkg, &wasm_self_policy, &wasm_core_policy),
+    ] {
         let self_struct = verify_npkg_v3_structure(pkg).expect(label);
         let self_auth = AdmitAuth::KeylessPinnedSpec {
             expected_spec_id: spec_id,
-            expected_exec_text_blake3: Some(self_struct.signing_inputs.exec_text_blake3),
-            expected_artifact_blake3: Some(self_struct.signing_inputs.artifact_blake3),
+            expected_exec_text_blake3: self_struct.signing_inputs.exec_text_blake3,
+            expected_artifact_blake3: self_struct.signing_inputs.artifact_blake3,
         };
         let core_auth = NpkgV3Auth::ProofReplayWithOptionalPins {
             expected_spec_id: Some(spec_id),
             expected_exec_text_blake3: Some(self_struct.signing_inputs.exec_text_blake3),
             expected_artifact_blake3: Some(self_struct.signing_inputs.artifact_blake3),
         };
-        let self_dec = noble_pcc_self::canonical_admit_core(pkg, &self_auth, &self_policy);
-        let core_dec = core_canonical_admit(pkg, &core_auth, &core_policy).expect(label);
+        let self_dec = noble_pcc_self::canonical_admit_core(pkg, &self_auth, sp);
+        let core_dec = core_canonical_admit(pkg, &core_auth, cp).expect(label);
         match (self_dec, core_dec) {
             (
                 AdmitDecision::UnboundRejected(s_rej),
@@ -3114,8 +3161,8 @@ fn canonical_admit_core_cross_parity_with_noble_verify_core() {
     let empty_core_stmts = BTreeMap::new();
     let keyless_self = AdmitAuth::KeylessPinnedSpec {
         expected_spec_id: spec_id,
-        expected_exec_text_blake3: Some(self_struct.signing_inputs.exec_text_blake3),
-        expected_artifact_blake3: Some(self_struct.signing_inputs.artifact_blake3),
+        expected_exec_text_blake3: self_struct.signing_inputs.exec_text_blake3,
+        expected_artifact_blake3: self_struct.signing_inputs.artifact_blake3,
     };
     let keyless_core = NpkgV3Auth::ProofReplayWithOptionalPins {
         expected_spec_id: Some(spec_id),
@@ -3202,4 +3249,206 @@ fn canonical_admit_core_cross_parity_with_noble_verify_core() {
             "adversarial `{name}`: noble-verify-core must deny, got {c_res:?}"
         );
     }
+}
+
+/// Track B Regression Suite (`P0-B1`, `P1-B2`, `P2-B2`):
+/// - `P1-B2`: NFAT `Wasm32` slice is bound byte-for-byte against `exec_text`; a tampered `Wasm32`
+///   NFAT slice (with re-sealed NFAT directory digest + container header hashes) MUST fail with
+///   `AdmitErrorKind::ArtifactBindingMismatch`.
+/// - `P2-B2`: `decode_nld1_wire` caps rendered names (`<= 4096` bytes), `compute_canonical_expr_blake3`
+///   fails closed on OOB indices, and `pcc_self_parse_u8_decimal` rejects leading zeros (`"00"`, `"01"`).
+/// - `P0-B1`: `pcc_self_check_cic_expr_arena_wf` rejects self-loop level DAG `[Zero, Succ(1)]`.
+#[test]
+fn track_b_nfat_wasm32_binding_and_p2_b2_hardening() {
+    use noble_pcc_elf_core::nld1_nfat_core::{NFAT_HEADER_BYTES, NFAT_MAGIC, NFAT_RECORD_BYTES};
+    use noble_pcc_elf_core::tcb_parsers::npkg_v3_parse_core::NPKG_V3_FLAG_FAT_MULTI_ISA;
+    use noble_pcc_elf_core::tcb_parsers::pcc_self_cic_core::{
+        pcc_self_check_cic_expr_arena_wf, pcc_self_parse_u8_decimal, PccSelfCicError,
+    };
+
+    // 1. P1-B2: Multi-ISA NFAT (X86_64Baseline ELF64 + Wasm32 raw slice) positive + tamper negative
+    let spec_id = [0x33u8; 32];
+    let nld1 = build_valid_nld1("thm_fat_ok");
+    let x86_code: [u8; 4] = [0x48, 0x31, 0xc0, 0xc3];
+    let wasm_code: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    let x86_span: Vec<u8> = {
+        let mut v = x86_code.to_vec();
+        v.resize(16, 0x00);
+        v
+    };
+    let wasm_span: Vec<u8> = {
+        let mut v = wasm_code.to_vec();
+        v.resize(16, 0x00);
+        v
+    };
+    let mut exec_text = Vec::new();
+    exec_text.extend_from_slice(&x86_span);
+    exec_text.extend_from_slice(&wasm_span);
+    let x86_elf = build_valid_elf64_with_exec(ET_EXEC, EM_X86_64, &x86_span);
+
+    let build_fat_pkg = |wasm_slice_bytes: &[u8]| -> Vec<u8> {
+        let dir_end = align_up(NFAT_HEADER_BYTES + 2 * NFAT_RECORD_BYTES, 16);
+        let s0_off = align_up(dir_end, 8);
+        let s1_off = align_up(s0_off + x86_elf.len(), 8);
+        let nfat_len = align_up(s1_off + wasm_slice_bytes.len(), 8);
+        let mut nfat = vec![0u8; nfat_len];
+        nfat[0..8].copy_from_slice(&NFAT_MAGIC);
+        nfat[8..12].copy_from_slice(&2u32.to_le_bytes());
+        nfat[12..16].copy_from_slice(&0u32.to_le_bytes());
+        let recs: [(u32, usize, &[u8]); 2] = [
+            (MinimalIsaProfile::X86_64Baseline.wire_id(), s0_off, &x86_elf),
+            (MinimalIsaProfile::Wasm32.wire_id(), s1_off, wasm_slice_bytes),
+        ];
+        for (i, (wid, off, slice)) in recs.iter().enumerate() {
+            let ro = NFAT_HEADER_BYTES + i * NFAT_RECORD_BYTES;
+            nfat[ro..ro + 4].copy_from_slice(&wid.to_le_bytes());
+            nfat[ro + 8..ro + 16].copy_from_slice(&(*off as u64).to_le_bytes());
+            nfat[ro + 16..ro + 24].copy_from_slice(&(slice.len() as u64).to_le_bytes());
+            nfat[ro + 32..ro + 64].copy_from_slice(&blake3_hash_256(slice));
+            nfat[*off..*off + slice.len()].copy_from_slice(slice);
+        }
+
+        let contract_id = [0x22u8; 32];
+        let abi_id = [0x44u8; 32];
+        let metadata = br#"{"schema":"noble-fat-wasm32-test/v1"}"#;
+        let sym_defs: [(&str, MinimalIsaProfile, u32, &[u8]); 2] = [
+            ("k_fat", MinimalIsaProfile::X86_64Baseline, 0, &x86_code),
+            ("k_fat", MinimalIsaProfile::Wasm32, 16, &wasm_code),
+        ];
+        let mut symtab = vec![0u8; 2 * 128];
+        for (idx, (nm, isa, off, code)) in sym_defs.iter().enumerate() {
+            let e = &mut symtab[idx * 128..(idx + 1) * 128];
+            e[0..nm.len()].copy_from_slice(nm.as_bytes());
+            e[64..68].copy_from_slice(&off.to_le_bytes());
+            e[68..72].copy_from_slice(&(code.len() as u32).to_le_bytes());
+            e[72..76].copy_from_slice(&64u32.to_le_bytes());
+            let s = isa.as_str();
+            e[80..80 + s.len()].copy_from_slice(s.as_bytes());
+        }
+        let pt_dir = (NPKG_PROOF_TABLE_HEADER_BYTES + 2 * NPKG_PROOF_ENTRY_BYTES) as usize;
+        let mut pt = vec![0u8; pt_dir];
+        pt[0..8].copy_from_slice(&NPKG_PROOF_TABLE_MAGIC);
+        pt[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let mut blob_offs = Vec::new();
+        for _ in 0..2 {
+            let bo = align_up(pt.len(), 8);
+            pt.resize(bo, 0);
+            pt.extend_from_slice(&nld1);
+            blob_offs.push(bo);
+        }
+        let pt_aligned = align_up(pt.len(), 8);
+        pt.resize(pt_aligned, 0);
+        for (idx, (_, isa, _, code)) in sym_defs.iter().enumerate() {
+            let eo = 16 + idx * 256;
+            pt[eo..eo + 32].copy_from_slice(&spec_id);
+            pt[eo + 32..eo + 64].copy_from_slice(&contract_id);
+            pt[eo + 64..eo + 96].copy_from_slice(&abi_id);
+            pt[eo + 96..eo + 128].copy_from_slice(&blake3_hash_256(code));
+            pt[eo + 128..eo + 160].copy_from_slice(&blake3_hash_256(&nld1));
+            pt[eo + 160..eo + 168].copy_from_slice(&(blob_offs[idx] as u64).to_le_bytes());
+            pt[eo + 168..eo + 176].copy_from_slice(&(nld1.len() as u64).to_le_bytes());
+            pt[eo + 176..eo + 180].copy_from_slice(&64u32.to_le_bytes());
+            pt[eo + 180..eo + 184].copy_from_slice(&isa.wire_id().to_le_bytes());
+            pt[eo + 184..eo + 188].copy_from_slice(&NPKG_V3_DEPTH_SPEC_VERIFIED.to_le_bytes());
+            pt[eo + 192..eo + 192 + "thm_fat_ok".len()].copy_from_slice(b"thm_fat_ok");
+        }
+        let symtab_off = NPKG_V3_HEADER_SIZE as usize;
+        let metadata_off = align_up(symtab_off + symtab.len(), 8);
+        let payload_off = align_up(metadata_off + metadata.len(), 4096);
+        let exec_text_off = align_up(payload_off + nfat.len(), 4096);
+        let pt_off = align_up(exec_text_off + exec_text.len(), 8);
+        let total_len = pt_off + pt.len();
+        let mut buf = vec![0u8; total_len];
+        buf[symtab_off..symtab_off + symtab.len()].copy_from_slice(&symtab);
+        buf[metadata_off..metadata_off + metadata.len()].copy_from_slice(metadata);
+        buf[payload_off..payload_off + nfat.len()].copy_from_slice(&nfat);
+        buf[exec_text_off..exec_text_off + exec_text.len()].copy_from_slice(&exec_text);
+        buf[pt_off..pt_off + pt.len()].copy_from_slice(&pt);
+
+        let flags: u32 = (1 << 0) | (1 << 3) | NPKG_V3_FLAG_FAT_MULTI_ISA | NPKG_FLAG_HAS_PROOF_TABLE;
+        let payload_b3 = blake3_hash_256(&nfat);
+        let empty_b3 = blake3_hash_256(&[]);
+        buf[0..8].copy_from_slice(&NPKG_MAGIC_V3);
+        buf[8..12].copy_from_slice(&NPKG_VERSION_V3.to_le_bytes());
+        buf[12..16].copy_from_slice(&flags.to_le_bytes());
+        buf[16..48].copy_from_slice(&spec_id);
+        buf[48..80].copy_from_slice(&contract_id);
+        buf[80..112].copy_from_slice(&abi_id);
+        buf[112..144].copy_from_slice(&payload_b3);
+        buf[144..152].copy_from_slice(&(symtab_off as u64).to_le_bytes());
+        buf[152..156].copy_from_slice(&2u32.to_le_bytes());
+        buf[156..160].copy_from_slice(&128u32.to_le_bytes());
+        buf[160..168].copy_from_slice(&(metadata_off as u64).to_le_bytes());
+        buf[168..176].copy_from_slice(&(metadata.len() as u64).to_le_bytes());
+        buf[176..184].copy_from_slice(&(payload_off as u64).to_le_bytes());
+        buf[184..192].copy_from_slice(&(nfat.len() as u64).to_le_bytes());
+        buf[192..200].copy_from_slice(&(exec_text_off as u64).to_le_bytes());
+        buf[200..208].copy_from_slice(&(exec_text.len() as u64).to_le_bytes());
+        buf[240..248].copy_from_slice(&(total_len as u64).to_le_bytes());
+        buf[256..288].copy_from_slice(&blake3_hash_256(&symtab));
+        buf[288..320].copy_from_slice(&blake3_hash_256(metadata));
+        buf[320..352].copy_from_slice(&payload_b3);
+        buf[352..384].copy_from_slice(&blake3_hash_256(&exec_text));
+        buf[384..416].copy_from_slice(&empty_b3);
+        buf[416..448].copy_from_slice(&empty_b3);
+        buf[512..520].copy_from_slice(&(pt_off as u64).to_le_bytes());
+        buf[520..528].copy_from_slice(&(pt.len() as u64).to_le_bytes());
+        buf[528..532].copy_from_slice(&2u32.to_le_bytes());
+        buf[532..536].copy_from_slice(&256u32.to_le_bytes());
+        buf[536..540].copy_from_slice(&NPKG_V3_DEPTH_SPEC_VERIFIED.to_le_bytes());
+        buf[544..576].copy_from_slice(&blake3_hash_256(&pt));
+        reseal_npkg_v3_header(&mut buf);
+        buf
+    };
+
+    let valid_fat = build_fat_pkg(&wasm_span);
+    assert!(
+        verify_npkg_v3_structure(&valid_fat).is_ok(),
+        "valid X86_64Baseline + Wasm32 NFAT package must pass"
+    );
+
+    let mut tampered_wasm_slice = wasm_span.clone();
+    tampered_wasm_slice[4] ^= 0xff;
+    let tampered_fat = build_fat_pkg(&tampered_wasm_slice);
+    assert!(matches!(
+        verify_npkg_v3_structure(&tampered_fat),
+        Err(e) if e.kind == AdmitErrorKind::ArtifactBindingMismatch
+    ));
+
+    // 2. P2-B2: Leading-zero decimals rejected; canonical 0..=255 accepted
+    assert_eq!(pcc_self_parse_u8_decimal(b""), Err(PccSelfCicError::CodeByteInvalid));
+    assert_eq!(pcc_self_parse_u8_decimal(b"00"), Err(PccSelfCicError::CodeByteInvalid));
+    assert_eq!(pcc_self_parse_u8_decimal(b"01"), Err(PccSelfCicError::CodeByteInvalid));
+    assert_eq!(pcc_self_parse_u8_decimal(b"256"), Err(PccSelfCicError::CodeByteInvalid));
+    assert_eq!(pcc_self_parse_u8_decimal(b"0"), Ok(0));
+    assert_eq!(pcc_self_parse_u8_decimal(b"42"), Ok(42));
+    assert_eq!(pcc_self_parse_u8_decimal(b"255"), Ok(255));
+
+    // 3. P2-B2: Rendered name DoS cap (> 4096 bytes) rejected before allocation
+    {
+        let mut p = Vec::new();
+        let seg = "a".repeat(200);
+        push_var_u32(&mut p, seg.len() as u32);
+        p.extend_from_slice(seg.as_bytes());
+        // Chain 25 nested names => 25 * 201 > 4096 bytes!
+        for i in 0..25u32 {
+            p.push(1);
+            push_var_u32(&mut p, i);
+            push_var_u32(&mut p, 0);
+        }
+        let wire = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 0, 1, 25, 0, 0, &p);
+        assert!(matches!(
+            decode_nld1_wire(&wire),
+            Err(e) if e.kind == AdmitErrorKind::ProofTampered
+        ));
+    }
+
+    // 4. P2-B2: compute_canonical_expr_blake3 fails closed on OOB index (zero [0u8; 32] sentinel!)
+    let dec = decode_nld1_wire(&nld1).expect("decode valid nld1");
+    assert!(compute_canonical_expr_blake3(&dec, 9999).is_err());
+
+    // 5. P0-B1: pcc_self_check_cic_expr_arena_wf rejects self-loop level DAG [Zero, Succ(1)]
+    let bad_base = [level_node_zero()];
+    let bad_delta = [level_node_succ(1)];
+    assert!(pcc_self_check_cic_expr_arena_wf(&bad_base, &bad_delta, &[]).is_err());
 }

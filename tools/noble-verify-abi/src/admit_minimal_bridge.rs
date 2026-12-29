@@ -1,6 +1,6 @@
 //! Minimal Production Runtime `.npkg` v3 Admission C-ABI Cutover Bridge (`noble-verify-abi`).
 //!
-//! Backed **directly** by `#![no_std]` `noble_pcc_self::admit_npkg_v3` and Verus-verified
+//! Backed **directly** by `#![no_std]` `noble_pcc_self::canonical_admit_core` and Verus-verified
 //! `noble-pcc-elf-core` — ZERO `noble-pcc`, ZERO `noble-witness-check`, and ZERO
 //! `noble-verify-core` admission glue on this path.
 //!
@@ -11,7 +11,7 @@
 //! - Panic-safe (`run_abi_boundary` -> `catch_unwind` under `std`).
 //! - Mandatory consumer-owned `expected_statements` (`(NULL, 0)` -> `NpkgV3UnboundStatement`,
 //!   missing symbol -> `NpkgV3UnboundStatement`, digest mismatch -> denied).
-//! - Never admits today: after a full replay `noble_pcc_self::admit_npkg_v3` refuses with
+//! - Never admits today: after a full replay `noble_pcc_self::canonical_admit_core` refuses with
 //!   `E_NPKG_V3_BINDING_REQUIRED` (`NpkgV3BindingRequired`, -135) because it cannot bind a
 //!   theorem to the symbol's bytes (audit C1/C2).
 //! - Unconditional `DEV_CI_LMS_PUBKEY_BLAKE3` firewall (`ReleaseDevKeyForbidden`).
@@ -33,10 +33,9 @@ use noble_pcc_elf_core::lean_kernel_level_core::{
     level_node_imax, level_node_max, level_node_param, level_node_succ, level_node_zero,
     LevelNode, LevelNodeKind,
 };
-use noble_pcc_elf_core::pqc_lms_core::ct_root_eq;
-use noble_pcc_self::admit_npkg_v3;
+use noble_pcc_self::canonical_admit_core;
 use noble_pcc_self::types::{
-    AdmitAuth, AdmitDecision, AdmitErrorKind, AdmitPolicy, ExpectedStatement, MinimalAuthVerdict,
+    AdmitAuth, AdmitDecision, AdmitErrorKind, AdmitPolicy, ExpectedStatement,
     MinimalBaseCheckpoint, MinimalIsaProfile,
 };
 
@@ -191,6 +190,7 @@ pub const fn map_minimal_admit_error_kind(kind: AdmitErrorKind) -> AbiStatus {
         AdmitErrorKind::SecondaryContainerForbidden => AbiStatus::SecondaryContainerForbidden,
         AdmitErrorKind::LmsSignatureInvalid => AbiStatus::NpkgLmsSignatureInvalid,
         AdmitErrorKind::DevKeyForbidden => AbiStatus::ReleaseDevKeyForbidden,
+        AdmitErrorKind::Unauthenticated => AbiStatus::NpkgV3Unauthenticated,
         AdmitErrorKind::StructuralInvalid => AbiStatus::NpkgInvalidMetadata,
         AdmitErrorKind::ElfWxViolation => AbiStatus::NpkgElfInvalid,
         AdmitErrorKind::RxGapUnverified => AbiStatus::NpkgPaddingTamper,
@@ -700,7 +700,7 @@ pub fn decode_minimal_base_checkpoint_wire(wire: &[u8]) -> Result<MinimalBaseChe
 
 /// Production runtime minimal-admitter C-ABI cutover entry point.
 ///
-/// Routes directly through `#![no_std]` `noble_pcc_self::admit_npkg_v3` with ZERO
+/// Routes directly through `#![no_std]` `noble_pcc_self::canonical_admit_core` with ZERO
 /// `noble-pcc` / `noble-witness-check` / `noble-verify-core` admission glue.
 #[no_mangle]
 pub unsafe extern "C" fn noble_verify_abi_admit_npkg_v3_minimal(
@@ -761,10 +761,12 @@ pub unsafe extern "C" fn noble_verify_abi_admit_npkg_v3_minimal(
                     return Err(AbiStatus::InvalidArg);
                 }
                 let expected_spec_id = exp_spec.ok_or(AbiStatus::NullArg)?;
+                let expected_exec_text_blake3 = exp_exec.ok_or(AbiStatus::NpkgV3Unauthenticated)?;
+                let expected_artifact_blake3 = exp_art.ok_or(AbiStatus::NpkgV3Unauthenticated)?;
                 AdmitAuth::KeylessPinnedSpec {
                     expected_spec_id,
-                    expected_exec_text_blake3: exp_exec,
-                    expected_artifact_blake3: exp_art,
+                    expected_exec_text_blake3,
+                    expected_artifact_blake3,
                 }
             }
             NOBLE_MINIMAL_AUTH_LMS_V3 => {
@@ -786,7 +788,7 @@ pub unsafe extern "C" fn noble_verify_abi_admit_npkg_v3_minimal(
             _ => return Err(AbiStatus::InvalidArg),
         };
 
-        // 3. Decode `#![no_std]` NBCP v1 base checkpoint and invoke `noble_pcc_self::admit_npkg_v3`.
+        // 3. Decode `#![no_std]` NBCP v1 base checkpoint and invoke `noble_pcc_self::canonical_admit_core`.
         let base_checkpoint = decode_minimal_base_checkpoint_wire(base_wire)?;
         let policy = AdmitPolicy {
             base_checkpoint: &base_checkpoint,
@@ -801,74 +803,7 @@ pub unsafe extern "C" fn noble_verify_abi_admit_npkg_v3_minimal(
             fuel: 64,
         };
 
-        match admit_npkg_v3(npkg_bytes, &auth, &policy) {
-            AdmitDecision::Admitted(rcpt) => {
-                // Enforce optional extra digest pins even in LMS/HSS modes.
-                if let Some(es) = exp_spec {
-                    if !ct_root_eq(rcpt.spec_id(), &es) {
-                        return Err(AbiStatus::NpkgSpecIdMismatch);
-                    }
-                }
-                if let Some(ee) = exp_exec {
-                    if !ct_root_eq(rcpt.exec_text_blake3(), &ee) {
-                        return Err(AbiStatus::NpkgExecTextHashMismatch);
-                    }
-                }
-                if let Some(ea) = exp_art {
-                    if !ct_root_eq(rcpt.artifact_blake3(), &ea) {
-                        return Err(AbiStatus::NpkgArtifactHashMismatch);
-                    }
-                }
-                // Honest single-kernel receipt invariant: NEVER claim independent multi-kernel!
-                if rcpt.is_independent_kernel_verified() {
-                    return Err(AbiStatus::InternalPanic);
-                }
-
-                let mut total_decls: u32 = 0;
-                let mut total_thms: u32 = 0;
-                let mut total_defs: u32 = 0;
-                for sym in rcpt.replayed_symbols() {
-                    let dr = sym.delta_receipt();
-                    let d_decls = u32::try_from(dr.delta_checked_decls)
-                        .map_err(|_| AbiStatus::LenOverflow)?;
-                    let d_thms = u32::try_from(dr.delta_checked_theorems)
-                        .map_err(|_| AbiStatus::LenOverflow)?;
-                    let d_defs = u32::try_from(dr.delta_checked_defs)
-                        .map_err(|_| AbiStatus::LenOverflow)?;
-                    total_decls = total_decls.saturating_add(d_decls);
-                    total_thms = total_thms.saturating_add(d_thms);
-                    total_defs = total_defs.saturating_add(d_defs);
-                }
-                let auth_kind = match rcpt.auth_verdict() {
-                    MinimalAuthVerdict::KeylessPinnedSpec => NOBLE_MINIMAL_AUTH_KEYLESS_PINNED_SPEC,
-                    MinimalAuthVerdict::LmsVerified(_) => NOBLE_MINIMAL_AUTH_LMS_V3,
-                    MinimalAuthVerdict::HssL2Verified(_) => NOBLE_MINIMAL_AUTH_HSS_L2_V3,
-                };
-                let sym_cnt = u32::try_from(rcpt.replayed_symbols().len())
-                    .map_err(|_| AbiStatus::LenOverflow)?;
-                let summary = NobleMinimalAdmitOut {
-                    admitted: 1u32,
-                    is_independent_kernel_verified: u32::from(
-                        rcpt.is_independent_kernel_verified(),
-                    ),
-                    live_replayed: u32::from(rcpt.live_replayed()),
-                    statement_bound: u32::from(rcpt.statement_bound()),
-                    auth_kind,
-                    replayed_symbol_count: sym_cnt,
-                    delta_checked_decls: total_decls,
-                    delta_checked_theorems: total_thms,
-                    delta_checked_defs: total_defs,
-                    reserved: 0u32,
-                    spec_id: *rcpt.spec_id(),
-                    contract_id: *rcpt.contract_id(),
-                    abi_id: *rcpt.abi_id(),
-                    artifact_blake3: *rcpt.artifact_blake3(),
-                    exec_text_blake3: *rcpt.exec_text_blake3(),
-                    proof_table_blake3: *rcpt.proof_table_blake3(),
-                };
-                unsafe { write_optional_out(out, summary) }?;
-                Ok(())
-            }
+        match canonical_admit_core(npkg_bytes, &auth, &policy) {
             AdmitDecision::UnboundRejected(rej) => {
                 if rej.code == noble_pcc_self::types::E_NPKG_V3_BINDING_REQUIRED {
                     // Replayed, but the minimal admitter cannot bind theorems to bytes (C1/C2).

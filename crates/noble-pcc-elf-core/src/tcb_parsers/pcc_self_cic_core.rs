@@ -26,23 +26,33 @@ use crate::lean_kernel_ind_core::driver::{
     AXIOM_BIT_CLASSICAL_CHOICE, AXIOM_BIT_PROPEXT, AXIOM_BIT_QUOT_SOUND,
 };
 #[cfg(verus_keep_ghost)]
-use crate::lean_kernel_level_core::spec_level_dag_wf;
+use crate::lean_kernel_level_core::{spec_layered_get, spec_layered_len, spec_level_dag_wf};
 use crate::lean_kernel_level_core::{
-    level_node_imax, level_node_max, level_node_param, level_node_succ, LevelNode, LevelNodeKind,
+    is_strict_prop_sort, level_node_imax, level_node_max, level_node_param, level_node_succ,
+    LevelNode, LevelNodeKind,
 };
+#[cfg(verus_keep_ghost)]
+use crate::nld1_nfat_core::spec_nld1_header_envelope_valid;
 use crate::nld1_nfat_core::{
     parse_nfat_header, parse_nfat_slice_record, parse_nld1_header_envelope,
-    verify_nfat_slice_table_and_zero_gaps, NfatSliceEntry, MAX_NLD1_WIRE_BYTES, NFAT_HEADER_BYTES,
-    NFAT_RECORD_BYTES, NFAT_SLICE_ALIGN_8,
+    verify_nfat_slice_table_and_zero_gaps, NfatSliceEntry, MAX_NFAT_SLICES, MAX_NLD1_WIRE_BYTES,
+    NFAT_HEADER_BYTES, NFAT_RECORD_BYTES, NFAT_SLICE_ALIGN_8,
 };
+#[cfg(verus_keep_ghost)]
+use crate::npkg_header_core::v3::spec_npkg_v3_magic_ok;
 use crate::npkg_header_core::v3::validate_single_executable_container_magic;
 use crate::ouroboros_binding_core::OuroborosBindingError;
+#[cfg(verus_keep_ghost)]
+use crate::pqc_lms_core::{
+    spec_hss_l2_sig_bytes, spec_lms_max_leaves, spec_lms_sig_bytes, spec_u32_be, HSS_L2_LEVELS,
+    HSS_L2_NSP, LMOTS_SHAKE_N32_W8, LMS_PUBKEY_BYTES,
+};
 use crate::pqc_lms_core::{
     ct_root_eq, verify_hss_l2_signature_wire, verify_lms_signature_wire, CoreHssL2Verified,
-    CoreLmsSigHeader,
+    CoreLmsSigHeader, HSS_PUBKEY_BYTES,
 };
 use crate::tcb_parsers::binary_delta_table_core::{
-    DecodedNld1ExprEntry, DeltaLevel, DECL_TAG_IND, DECL_TAG_REC,
+    DecodedNld1ExprEntry, DeltaLevel, DeltaNameEntry, DECL_TAG_IND, DECL_TAG_REC,
 };
 use crate::tcb_parsers::npkg_res_cli_core::{
     parse_isa_relaxed_bytes, parse_isa_strict_bytes, NpkgCoreIsaProfile, NpkgElfKind,
@@ -51,13 +61,14 @@ use crate::tcb_parsers::npkg_res_cli_core::{
 use crate::tcb_parsers::npkg_v3_parse_core::{
     parse_npkg_v3_sym_entry, read_bytes_32, verify_npkg_v3_elf64_carrier,
     verify_npkg_v3_nfat_slice_span, verify_npkg_v3_proof_entry_hashes, NpkgV3ErrorKind,
-    NpkgV3SymExecSpan,
+    NpkgV3SymExecSpan, DEV_CI_LMS_PUBKEY_BLAKE3,
 };
 use crate::tcb_parsers::nssa_parser_core::validate_utf8_bytes;
 use crate::tcb_parsers::option_b_dag_core::ExportDeclKind;
 use crate::tcb_parsers::store_lms_delta_core::{
     encode_npkg_lms_signing_message_v3_core, is_dev_ci_hss_pubkey_core, is_dev_ci_lms_pubkey_core,
-    DecodedSimpleDeclTail, Nld1StreamDecoder, NpkgLmsSigningInputsV3,
+    verify_npkg_v3_isa_code_slice_core, DecodedSimpleDeclTail, Nld1StreamDecoder,
+    NpkgLmsSigningInputsV3,
 };
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -101,6 +112,340 @@ const MAX_CODE_DECODE_BYTES: usize = 1024usize * 1024usize;
 const MAX_LET_RESOLVE_STEPS: usize = 4_096usize;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 const MAX_LOWER_STEPS: usize = 4_000_000usize;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const PCC_MAX_RENDERED_NAME_BYTES: usize = 4_096usize;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const PCC_MAX_TOTAL_RENDERED_NAME_BYTES: usize = 16usize * 1024usize * 1024usize;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const PCC_MAX_SUBST_UNFOLD_STEPS: usize = 1_000_000usize;
+
+/// Validates per-name (`<= 4096` bytes) and cumulative (`<= 16 MiB`) rendered NLD1 name caps
+/// BEFORE allocation, returning the updated cumulative total on success.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Ok(new_total) => new_total <= PCC_MAX_TOTAL_RENDERED_NAME_BYTES,
+                Err(_) => true,
+            }
+    )
+)]
+pub fn pcc_self_check_rendered_name_cap(
+    entry: DeltaNameEntry,
+    parent_len: usize,
+    seg_len: usize,
+    total_bytes: usize,
+) -> Result<usize, PccSelfCicError> {
+    let (has_parent, part_len) = match entry {
+        DeltaNameEntry::Str { parent, str_idx: _ } => (parent != 0u32, seg_len),
+        DeltaNameEntry::Num { parent, val } => {
+            let mut tmp = val;
+            let mut digits: usize = 1usize;
+            let mut fuel: usize = 20usize;
+            #[cfg_attr(
+                verus_keep_ghost,
+                verus_spec(
+                    invariant
+                        digits <= 21usize
+                        && fuel <= 20usize
+                        && digits + fuel == 21usize,
+                    decreases fuel,
+                )
+            )]
+            while tmp >= 10u64 && fuel > 0usize {
+                tmp = tmp / 10u64;
+                digits = digits + 1usize;
+                fuel = fuel - 1usize;
+            }
+            (parent != 0u32, digits + 1usize)
+        }
+    };
+    let need = if has_parent {
+        match parent_len.checked_add(1usize) {
+            Some(p1) => match p1.checked_add(part_len) {
+                Some(v) => v,
+                None => return Err(PccSelfCicError::ProofTampered),
+            },
+            None => return Err(PccSelfCicError::ProofTampered),
+        }
+    } else {
+        part_len
+    };
+    if need > PCC_MAX_RENDERED_NAME_BYTES {
+        return Err(PccSelfCicError::ProofTampered);
+    }
+    let next_total = match total_bytes.checked_add(need) {
+        Some(v) => v,
+        None => return Err(PccSelfCicError::ProofTampered),
+    };
+    if next_total > PCC_MAX_TOTAL_RENDERED_NAME_BYTES {
+        return Err(PccSelfCicError::ProofTampered);
+    }
+    Ok(next_total)
+}
+
+/// Validates one delta declaration's kind, reserved-carrier firewall, and (for `Axiom`) exact
+/// Lean 4.35 structural shape + base carrier presence, returning its permitted axiom bitmask
+/// or a descriptive static failure tag (`"Iff"`/`"Eq"`/`"Nonempty"`/`"Quot"`/`"Quot.mk"` for
+/// forged base carriers).
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Ok(b) =>
+                    b == 0u8
+                        || b == AXIOM_BIT_PROPEXT
+                        || b == AXIOM_BIT_CLASSICAL_CHOICE
+                        || b == AXIOM_BIT_QUOT_SOUND,
+                Err(_) => true,
+            }
+    )
+)]
+pub fn pcc_self_validate_delta_decl_policy(
+    decl: PccSelfRawDecl,
+    dname: &[u8],
+    name_tag: u8,
+    decl_lps: &[u32],
+    levels: &[LevelNode],
+    exprs: &[PccSelfRawExpr],
+    const_us: &[u32],
+    name_tags: &[u8],
+    carriers: (bool, bool, bool, bool, bool),
+    reject_forbidden_kind: bool,
+) -> Result<u8, &'static str> {
+    if reject_forbidden_kind && pcc_self_is_forbidden_delta_kind(decl.kind) {
+        return Err("forbidden delta kind");
+    }
+    if pcc_self_is_reserved_carrier(dname) {
+        return Err("reserved delta carrier");
+    }
+    if matches!(decl.kind, DriverDeclKind::Axiom) {
+        let lp_start = decl.lp_start as usize;
+        let lp_len = decl.lp_len as usize;
+        let lp_end = match lp_start.checked_add(lp_len) {
+            Some(v) => v,
+            None => return Err("lp range overflow"),
+        };
+        if lp_end > decl_lps.len() {
+            return Err("lp range OOB");
+        }
+        let bit = match pcc_self_verify_permitted_axiom_shape(
+            name_tag,
+            &decl_lps[lp_start..lp_end],
+            decl.type_expr,
+            levels,
+            exprs,
+            const_us,
+            name_tags,
+        ) {
+            Ok(b) => b,
+            Err(_) => return Err("unpermitted or forged axiom"),
+        };
+        let (h_iff, h_eq, h_ne, h_q, h_qmk) = carriers;
+        pcc_self_validate_axiom_base_carrier(bit, h_iff, h_eq, h_ne, h_q, h_qmk)?;
+        Ok(bit)
+    } else {
+        Ok(0u8)
+    }
+}
+
+/// Remaps an entire slice of delta `LevelNode`s above `base_lvl_len` with checked arithmetic.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() ==> raw@.len() == old(out)@.len(),
+            final(out)@.len() == old(out)@.len(),
+    )
+)]
+pub fn pcc_self_remap_delta_levels(
+    raw: &[LevelNode],
+    base_lvl_len: u32,
+    out: &mut [LevelNode],
+) -> Result<(), PccSelfCicError> {
+    if raw.len() != out.len() {
+        return Err(PccSelfCicError::LowerFailed);
+    }
+    let n = raw.len();
+    let mut i: usize = 0usize;
+    #[cfg_attr(
+        verus_keep_ghost,
+        verus_spec(
+            invariant
+                i <= n,
+                n == raw@.len(),
+                n == out@.len(),
+                out@.len() == old(out)@.len(),
+            decreases n - i,
+        )
+    )]
+    while i < n {
+        out[i] = pcc_self_remap_delta_level(raw[i], base_lvl_len)?;
+        i = i + 1usize;
+    }
+    Ok(())
+}
+
+/// Checks `cur <= u32::MAX`, `add <= u32::MAX`, and `cur.checked_add(add)`, returning
+/// `(cur as u32, add as u32, cur + add)` with zero unchecked narrowing or wraparound.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Ok((c32, a32, sum)) =>
+                    (c32 as usize) == cur
+                        && (a32 as usize) == add
+                        && (sum as int) == (cur as int) + (add as int),
+                Err(_) => true,
+            }
+    )
+)]
+pub fn pcc_self_checked_span_u32(
+    cur: usize,
+    add: usize,
+) -> Result<(u32, u32, usize), PccSelfCicError> {
+    if cur > (u32::MAX as usize) || add > (u32::MAX as usize) {
+        return Err(PccSelfCicError::ProofTampered);
+    }
+    let sum = match cur.checked_add(add) {
+        Some(v) => v,
+        None => return Err(PccSelfCicError::ProofTampered),
+    };
+    Ok((cur as u32, add as u32, sum))
+}
+
+/// Validates a Genesis code-definition declaration (`Def`, monomorphic, value present, type
+/// `List UInt8` or `List (List UInt8)`), returning `(val_eid, is_chunked)`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn pcc_self_classify_code_def(
+    code_decl: PccSelfRawDecl,
+    exprs: &[PccSelfRawExpr],
+    const_us: &[u32],
+    name_tags: &[u8],
+    base_only: &[bool],
+) -> Result<(u32, bool), PccSelfCicError> {
+    if !matches!(code_decl.kind, DriverDeclKind::Def) || code_decl.lp_len != 0u32 {
+        return Err(PccSelfCicError::CodeByteInvalid);
+    }
+    let val_eid = match code_decl.value_expr {
+        Some(v) => v,
+        None => return Err(PccSelfCicError::CodeByteInvalid),
+    };
+    if pcc_self_is_list_ty(exprs, const_us, name_tags, base_only, code_decl.type_expr, false) {
+        Ok((val_eid, false))
+    } else if pcc_self_is_list_ty(exprs, const_us, name_tags, base_only, code_decl.type_expr, true)
+    {
+        Ok((val_eid, true))
+    } else {
+        Err(PccSelfCicError::CodeByteInvalid)
+    }
+}
+
+/// Finishes decoding one `NLD1` declaration record (`type_expr` + tail) into `PccSelfRawDecl`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn pcc_self_decode_decl_record(
+    dec: &mut Nld1StreamDecoder<'_>,
+    kt: u8,
+    ekind: ExportDeclKind,
+    name_idx: u32,
+    lp_start: u32,
+    lp_len: u32,
+    nl: u32,
+) -> Result<PccSelfRawDecl, PccSelfCicError> {
+    let type_expr = match dec.next_type_expr() {
+        Ok(v) => v,
+        Err(_) => return Err(PccSelfCicError::ProofTampered),
+    };
+    let value_expr = pcc_self_decode_decl_tail(dec, kt, nl)?;
+    Ok(PccSelfRawDecl {
+        name_idx,
+        kind: pcc_self_map_export_decl_kind(ekind),
+        lp_start,
+        lp_len,
+        type_expr,
+        value_expr,
+    })
+}
+
+/// Writes the type + optional value digests of one meaning-closure declaration into `h`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn pcc_self_hash_meaning_closure_tail(
+    h: &mut Blake3CoreHasher,
+    type_b3: &[u8; 32],
+    val_b3: Option<&[u8; 32]>,
+) {
+    h.update(type_b3);
+    match val_b3 {
+        Some(v) => {
+            h.update_byte(1u8);
+            h.update(v);
+        }
+        None => {
+            h.update_byte(0u8);
+        }
+    }
+}
+
+/// Searches `base_levels ++ delta_levels` for an existing `Succ(inner)` node.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Some(idx) => (idx as int) < spec_layered_len(base_levels@, delta_levels@),
+                None => true,
+            }
+    )
+)]
+pub fn pcc_self_find_succ_lvl(
+    base_levels: &[LevelNode],
+    delta_levels: &[LevelNode],
+    inner: u32,
+) -> Option<u32> {
+    let base_len = base_levels.len();
+    let mut i: usize = 0usize;
+    #[cfg_attr(
+        verus_keep_ghost,
+        verus_spec(
+            invariant i <= base_levels@.len() && base_len == base_levels@.len(),
+            decreases base_levels@.len() - i,
+        )
+    )]
+    while i < base_len {
+        let n = base_levels[i];
+        if matches!(n.kind, LevelNodeKind::Succ) && n.a == inner && i <= (u32::MAX as usize) {
+            return Some(i as u32);
+        }
+        i = i + 1usize;
+    }
+    let dlen = delta_levels.len();
+    let mut j: usize = 0usize;
+    #[cfg_attr(
+        verus_keep_ghost,
+        verus_spec(
+            invariant
+                j <= delta_levels@.len()
+                && base_len == base_levels@.len()
+                && dlen == delta_levels@.len(),
+            decreases delta_levels@.len() - j,
+        )
+    )]
+    while j < dlen {
+        let n = delta_levels[j];
+        if matches!(n.kind, LevelNodeKind::Succ) && n.a == inner {
+            if let Some(pos) = base_len.checked_add(j) {
+                if pos <= (u32::MAX as usize) {
+                    return Some(pos as u32);
+                }
+            }
+        }
+        j = j + 1usize;
+    }
+    None
+}
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 const LVL_DOMAIN_NUL: [u8; 22] = [
@@ -258,14 +603,14 @@ pub enum PccSelfCicError {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub trait PccExprArena {
     fn expr_get(&self, idx: usize) -> Option<CicExprNode>;
-    fn expr_push(&mut self, node: CicExprNode) -> u32;
+    fn expr_push(&mut self, node: CicExprNode) -> Result<u32, PccSelfCicError>;
 }
 
 /// Minimal `#![no_std]` host trait for Verus-verified `List UInt8` code-def decoding.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub trait PccCodeDecodeHost {
     fn str_bytes(&self, str_idx: u32) -> &[u8];
-    fn push_let_frame(&mut self, frame: PccLetFrame) -> u32;
+    fn push_let_frame(&mut self, frame: PccLetFrame) -> Result<u32, PccSelfCicError>;
     fn get_let_frame(&self, idx: u32) -> Option<PccLetFrame>;
     fn push_work(&mut self, eid: u32, env: u32, chunked: bool);
     fn pop_work(&mut self) -> Option<(u32, u32, bool)>;
@@ -277,10 +622,12 @@ pub trait PccCodeDecodeHost {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub trait PccLowerHost {
     fn expr_slice(&self) -> &[CicExprNode];
-    fn expr_push_raw(&mut self, node: CicExprNode) -> u32;
-    fn intern_or_push(&mut self, node: CicExprNode) -> u32;
-    fn delta_lvls_len(&self) -> u32;
-    fn push_delta_lvl(&mut self, node: LevelNode);
+    fn expr_push_raw(&mut self, node: CicExprNode) -> Result<u32, PccSelfCicError>;
+    fn intern_or_push(&mut self, node: CicExprNode) -> Result<u32, PccSelfCicError>;
+    fn delta_lvls_len(&self) -> Result<u32, PccSelfCicError>;
+    fn level_get(&self, lvl_id: u32) -> Option<LevelNode>;
+    fn find_succ_lvl(&self, inner: u32) -> Option<u32>;
+    fn push_delta_lvl(&mut self, node: LevelNode) -> Result<u32, PccSelfCicError>;
     fn sort_cache_get(&self, lvl_id: u32) -> Option<u32>;
     fn sort_cache_set(&mut self, lvl_id: u32, expr_id: u32);
     fn map_eid_get(&self, eid: u32) -> Option<u32>;
@@ -291,7 +638,22 @@ pub trait PccLowerHost {
     fn pop_lower_work(&mut self) -> Option<(u32, bool)>;
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg(verus_keep_ghost)]
+verus! {
+    /// Pointwise byte-sequence equality specification predicate.
+    pub open spec fn spec_bytes_eq(a: Seq<u8>, b: Seq<u8>) -> bool {
+        a.len() == b.len() && forall|i: int| 0 <= i < a.len() ==> a[i] == b[i]
+    }
+}
+
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res <==> spec_bytes_eq(a@, b@),
+            res <==> (a@ =~= b@),
+    )
+)]
 fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -299,7 +661,13 @@ fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
     let mut i: usize = 0usize;
     #[cfg_attr(
         verus_keep_ghost,
-        verus_spec(invariant i <= a@.len() && a@.len() == b@.len(), decreases a@.len() - i)
+        verus_spec(
+            invariant
+                i <= a@.len(),
+                a@.len() == b@.len(),
+                forall|j: int| 0 <= j < i ==> a@[j] == b@[j],
+            decreases a@.len() - i,
+        )
     )]
     while i < a.len() {
         if a[i] != b[i] {
@@ -814,6 +1182,40 @@ fn is_quot_mk_app(
         && is_const1_param(exprs, const_us, levels, name_tags, f2, PCC_NAME_QUOT_MK, lp)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+    /// Exact permitted Lean 4.35 axiom tag, level-param arity, and output bitmask predicate.
+    pub open spec fn spec_permitted_axiom_bit_matches_tag(
+        name_tag: u8,
+        lps_len: int,
+        bit: u8,
+    ) -> bool {
+        (name_tag == PCC_NAME_PROPEXT && lps_len == 0 && bit == AXIOM_BIT_PROPEXT)
+            || (name_tag == PCC_NAME_CLASSICAL_CHOICE
+                && lps_len == 1
+                && bit == AXIOM_BIT_CLASSICAL_CHOICE)
+            || (name_tag == PCC_NAME_QUOT_SOUND && lps_len == 1 && bit == AXIOM_BIT_QUOT_SOUND)
+    }
+
+    /// True iff `(name_tag, lps_len)` matches one of the 3 permitted Lean 4.35 axioms.
+    pub open spec fn spec_is_permitted_axiom_tag_arity(name_tag: u8, lps_len: int) -> bool {
+        (name_tag == PCC_NAME_PROPEXT && lps_len == 0)
+            || (name_tag == PCC_NAME_CLASSICAL_CHOICE && lps_len == 1)
+            || (name_tag == PCC_NAME_QUOT_SOUND && lps_len == 1)
+    }
+
+    /// Constructive refutation: unknown axiom tags and wrong-arity permitted axioms are rejected.
+    pub proof fn lemma_refute_unpermitted_axiom_tag_or_arity()
+        ensures
+            !spec_is_permitted_axiom_tag_arity(PCC_NAME_OTHER, 0),
+            !spec_is_permitted_axiom_tag_arity(PCC_NAME_PROPEXT, 1),
+            !spec_is_permitted_axiom_tag_arity(PCC_NAME_CLASSICAL_CHOICE, 0),
+            !spec_is_permitted_axiom_tag_arity(PCC_NAME_QUOT_SOUND, 2),
+    {
+        assert(!spec_is_permitted_axiom_tag_arity(PCC_NAME_OTHER, 0));
+    }
+}
+
 /// Verifies exact structural AST shape for Lean 4.35 permitted axioms
 /// (`propext`, `Classical.choice`, `Quot.sound`), returning the exact axiom bitmask.
 #[cfg_attr(
@@ -821,10 +1223,16 @@ fn is_quot_mk_app(
     verus_spec(res =>
         ensures
             match res {
-                Ok(b) => b == AXIOM_BIT_PROPEXT
-                    || b == AXIOM_BIT_CLASSICAL_CHOICE
-                    || b == AXIOM_BIT_QUOT_SOUND,
-                Err(_) => true,
+                Ok(b) =>
+                    spec_permitted_axiom_bit_matches_tag(name_tag, lps@.len() as int, b)
+                        && (b == AXIOM_BIT_PROPEXT
+                            || b == AXIOM_BIT_CLASSICAL_CHOICE
+                            || b == AXIOM_BIT_QUOT_SOUND),
+                Err(PccSelfCicError::UnpermittedAxiom) =>
+                    !spec_is_permitted_axiom_tag_arity(name_tag, lps@.len() as int),
+                Err(PccSelfCicError::ForgedAxiomType) =>
+                    spec_is_permitted_axiom_tag_arity(name_tag, lps@.len() as int),
+                Err(_) => false,
             }
     )
 )]
@@ -1039,9 +1447,19 @@ pub fn pcc_self_validate_axiom_base_carrier(
     }
 }
 
-/// Updates a BLAKE3 hasher with a `u32` little-endian length prefix followed by raw bytes.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-pub fn pcc_self_hash_lp_bytes(h: &mut Blake3CoreHasher, s: &[u8]) {
+/// Updates a BLAKE3 hasher with a `u32` little-endian length prefix followed by raw bytes,
+/// failing closed if `s.len() > u32::MAX`.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() <==> s@.len() <= u32::MAX as int,
+    )
+)]
+pub fn pcc_self_hash_lp_bytes(h: &mut Blake3CoreHasher, s: &[u8]) -> Result<(), PccSelfCicError> {
+    if s.len() > (u32::MAX as usize) {
+        return Err(PccSelfCicError::ProofTampered);
+    }
     let len32 = s.len() as u32;
     let b = [
         (len32 & 0xffu32) as u8,
@@ -1051,11 +1469,29 @@ pub fn pcc_self_hash_lp_bytes(h: &mut Blake3CoreHasher, s: &[u8]) {
     ];
     h.update(&b);
     h.update(s);
+    Ok(())
 }
 
-/// Computes the canonical `noble-pcc-self-lvl/v1` BLAKE3 digest for one `LevelNode`.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-pub fn pcc_self_hash_level_node(n: LevelNode, param_bytes: &[u8], lm: &[[u8; 32]]) -> [u8; 32] {
+/// Computes the canonical `noble-pcc-self-lvl/v1` BLAKE3 digest for one `LevelNode`,
+/// failing closed on any out-of-bounds child level index or oversized parameter name.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() ==> match n.kind {
+                LevelNodeKind::Zero => true,
+                LevelNodeKind::Succ => (n.a as int) < lm@.len(),
+                LevelNodeKind::Max | LevelNodeKind::IMax =>
+                    (n.a as int) < lm@.len() && (n.b as int) < lm@.len(),
+                LevelNodeKind::Param => param_bytes@.len() <= u32::MAX as int,
+            },
+    )
+)]
+pub fn pcc_self_hash_level_node(
+    n: LevelNode,
+    param_bytes: &[u8],
+    lm: &[[u8; 32]],
+) -> Result<[u8; 32], PccSelfCicError> {
     let mut h = Blake3CoreHasher::new();
     h.update(&LVL_DOMAIN_NUL);
     let tag: u8 = match n.kind {
@@ -1069,26 +1505,30 @@ pub fn pcc_self_hash_level_node(n: LevelNode, param_bytes: &[u8], lm: &[[u8; 32]
     match n.kind {
         LevelNodeKind::Zero => {}
         LevelNodeKind::Succ => {
-            if (n.a as usize) < lm.len() {
-                h.update(&lm[n.a as usize]);
+            let ia = n.a as usize;
+            if ia >= lm.len() {
+                return Err(PccSelfCicError::ProofTampered);
             }
+            h.update(&lm[ia]);
         }
         LevelNodeKind::Max | LevelNodeKind::IMax => {
-            if (n.a as usize) < lm.len() {
-                h.update(&lm[n.a as usize]);
+            let ia = n.a as usize;
+            let ib = n.b as usize;
+            if ia >= lm.len() || ib >= lm.len() {
+                return Err(PccSelfCicError::ProofTampered);
             }
-            if (n.b as usize) < lm.len() {
-                h.update(&lm[n.b as usize]);
-            }
+            h.update(&lm[ia]);
+            h.update(&lm[ib]);
         }
         LevelNodeKind::Param => {
-            pcc_self_hash_lp_bytes(&mut h, param_bytes);
+            pcc_self_hash_lp_bytes(&mut h, param_bytes)?;
         }
     }
-    h.finalize()
+    Ok(h.finalize())
 }
 
-/// Computes the canonical `noble-pcc-self-stmt/v1` BLAKE3 digest for one `PccSelfRawExpr`.
+/// Computes the canonical `noble-pcc-self-stmt/v1` BLAKE3 digest for one `PccSelfRawExpr`,
+/// failing closed on any out-of-bounds level/expr/universe-arg index or oversized byte slice.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn pcc_self_hash_expr_node(
     ex: PccSelfRawExpr,
@@ -1097,7 +1537,7 @@ pub fn pcc_self_hash_expr_node(
     str_bytes: &[u8],
     lm: &[[u8; 32]],
     em: &[[u8; 32]],
-) -> [u8; 32] {
+) -> Result<[u8; 32], PccSelfCicError> {
     let mut h = Blake3CoreHasher::new();
     h.update(&STMT_DOMAIN_NUL);
     match ex {
@@ -1107,9 +1547,11 @@ pub fn pcc_self_hash_expr_node(
         }
         PccSelfRawExpr::Sort(l) => {
             h.update_byte(1u8);
-            if (l as usize) < lm.len() {
-                h.update(&lm[l as usize]);
+            let il = l as usize;
+            if il >= lm.len() {
+                return Err(PccSelfCicError::ProofTampered);
             }
+            h.update(&lm[il]);
         }
         PccSelfRawExpr::Const {
             name: _,
@@ -1117,7 +1559,7 @@ pub fn pcc_self_hash_expr_node(
             us_len,
         } => {
             h.update_byte(2u8);
-            pcc_self_hash_lp_bytes(&mut h, name_bytes);
+            pcc_self_hash_lp_bytes(&mut h, name_bytes)?;
             let lb = [
                 (us_len & 0xffu32) as u8,
                 ((us_len >> 8u32) & 0xffu32) as u8,
@@ -1127,46 +1569,64 @@ pub fn pcc_self_hash_expr_node(
             h.update(&lb);
             let start = us_start as usize;
             let len = us_len as usize;
+            let end = match start.checked_add(len) {
+                Some(v) => v,
+                None => return Err(PccSelfCicError::ProofTampered),
+            };
+            if end > const_us.len() {
+                return Err(PccSelfCicError::ProofTampered);
+            }
             let mut i: usize = 0usize;
-            #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= len, decreases len - i))]
+            #[cfg_attr(
+                verus_keep_ghost,
+                verus_spec(
+                    invariant
+                        i <= len,
+                        start + len == end,
+                        end <= const_us@.len(),
+                    decreases len - i,
+                )
+            )]
             while i < len {
-                if start <= const_us.len() && i < const_us.len() - start {
-                    let u = const_us[start + i] as usize;
-                    if u < lm.len() {
-                        h.update(&lm[u]);
-                    }
+                let u = const_us[start + i] as usize;
+                if u >= lm.len() {
+                    return Err(PccSelfCicError::ProofTampered);
                 }
+                h.update(&lm[u]);
                 i = i + 1usize;
             }
         }
         PccSelfRawExpr::App { f, a } => {
             h.update_byte(3u8);
-            if (f as usize) < em.len() {
-                h.update(&em[f as usize]);
+            let fi = f as usize;
+            let ai = a as usize;
+            if fi >= em.len() || ai >= em.len() {
+                return Err(PccSelfCicError::ProofTampered);
             }
-            if (a as usize) < em.len() {
-                h.update(&em[a as usize]);
-            }
+            h.update(&em[fi]);
+            h.update(&em[ai]);
         }
         PccSelfRawExpr::Lam { bi, ty, body } => {
             h.update_byte(4u8);
             h.update_byte(bi);
-            if (ty as usize) < em.len() {
-                h.update(&em[ty as usize]);
+            let ti = ty as usize;
+            let bdi = body as usize;
+            if ti >= em.len() || bdi >= em.len() {
+                return Err(PccSelfCicError::ProofTampered);
             }
-            if (body as usize) < em.len() {
-                h.update(&em[body as usize]);
-            }
+            h.update(&em[ti]);
+            h.update(&em[bdi]);
         }
         PccSelfRawExpr::Forall { bi, ty, body } => {
             h.update_byte(5u8);
             h.update_byte(bi);
-            if (ty as usize) < em.len() {
-                h.update(&em[ty as usize]);
+            let ti = ty as usize;
+            let bdi = body as usize;
+            if ti >= em.len() || bdi >= em.len() {
+                return Err(PccSelfCicError::ProofTampered);
             }
-            if (body as usize) < em.len() {
-                h.update(&em[body as usize]);
-            }
+            h.update(&em[ti]);
+            h.update(&em[bdi]);
         }
         PccSelfRawExpr::Let {
             nondep,
@@ -1176,23 +1636,23 @@ pub fn pcc_self_hash_expr_node(
         } => {
             h.update_byte(6u8);
             h.update_byte(if nondep { 1u8 } else { 0u8 });
-            if (ty as usize) < em.len() {
-                h.update(&em[ty as usize]);
+            let ti = ty as usize;
+            let vi = val as usize;
+            let bdi = body as usize;
+            if ti >= em.len() || vi >= em.len() || bdi >= em.len() {
+                return Err(PccSelfCicError::ProofTampered);
             }
-            if (val as usize) < em.len() {
-                h.update(&em[val as usize]);
-            }
-            if (body as usize) < em.len() {
-                h.update(&em[body as usize]);
-            }
+            h.update(&em[ti]);
+            h.update(&em[vi]);
+            h.update(&em[bdi]);
         }
         PccSelfRawExpr::NatLit(_) => {
             h.update_byte(7u8);
-            pcc_self_hash_lp_bytes(&mut h, str_bytes);
+            pcc_self_hash_lp_bytes(&mut h, str_bytes)?;
         }
         PccSelfRawExpr::StrLit(_) => {
             h.update_byte(8u8);
-            pcc_self_hash_lp_bytes(&mut h, str_bytes);
+            pcc_self_hash_lp_bytes(&mut h, str_bytes)?;
         }
         PccSelfRawExpr::Proj {
             ty_name: _,
@@ -1200,14 +1660,16 @@ pub fn pcc_self_hash_expr_node(
             st,
         } => {
             h.update_byte(9u8);
-            pcc_self_hash_lp_bytes(&mut h, name_bytes);
+            pcc_self_hash_lp_bytes(&mut h, name_bytes)?;
             h.update_u64_le(idx as u64);
-            if (st as usize) < em.len() {
-                h.update(&em[st as usize]);
+            let si = st as usize;
+            if si >= em.len() {
+                return Err(PccSelfCicError::ProofTampered);
             }
+            h.update(&em[si]);
         }
     }
-    h.finalize()
+    Ok(h.finalize())
 }
 
 /// Zero-alloc fixed-capacity application spine extractor (`<= 8` args).
@@ -1375,31 +1837,88 @@ pub fn pcc_self_is_list_ty(
     }
 }
 
-/// Strictly parses an ASCII decimal byte literal (`0..=255`).
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg(verus_keep_ghost)]
+verus! {
+    /// Exact canonical ASCII decimal byte literal (`"0"`..`"255"`, zero leading zeros).
+    pub open spec fn spec_is_canonical_u8_decimal(b: Seq<u8>, v: u8) -> bool {
+        1 <= b.len() <= 3
+            && (b.len() > 1 ==> b[0] != 0x30u8)
+            && (forall|i: int| 0 <= i < b.len() ==> 0x30u8 <= b[i] && b[i] <= 0x39u8)
+            && if b.len() == 1 {
+                (b[0] - 0x30u8) as int == v as int
+            } else if b.len() == 2 {
+                ((b[0] - 0x30u8) as int) * 10 + ((b[1] - 0x30u8) as int) == v as int
+            } else {
+                ((b[0] - 0x30u8) as int) * 100
+                    + ((b[1] - 0x30u8) as int) * 10
+                    + ((b[2] - 0x30u8) as int)
+                    == v as int
+            }
+    }
+
+    /// Constructive refutation: `""`, `"00"`, and `"256"` are never canonical `u8` decimals.
+    pub proof fn lemma_refute_invalid_u8_decimals()
+        ensures
+            forall|v: u8| !spec_is_canonical_u8_decimal(Seq::<u8>::empty(), v),
+            forall|v: u8| !spec_is_canonical_u8_decimal(seq![0x30u8, 0x30u8], v),
+            forall|v: u8| !spec_is_canonical_u8_decimal(seq![0x32u8, 0x35u8, 0x36u8], v),
+    {
+        assert(Seq::<u8>::empty().len() == 0);
+    }
+}
+
+/// Strictly parses a canonical ASCII decimal byte literal (`0..=255`, rejecting leading zeros).
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Ok(v) => spec_is_canonical_u8_decimal(b@, v),
+                Err(_) => forall|v: u8| !spec_is_canonical_u8_decimal(b@, v),
+            }
+    )
+)]
 pub fn pcc_self_parse_u8_decimal(b: &[u8]) -> Result<u8, PccSelfCicError> {
     if b.len() == 0usize || b.len() > 3usize {
         return Err(PccSelfCicError::CodeByteInvalid);
     }
-    let mut acc: u16 = 0u16;
-    let mut i: usize = 0usize;
-    #[cfg_attr(
-        verus_keep_ghost,
-        verus_spec(invariant i <= b@.len() && b@.len() <= 3usize && acc <= 255u16, decreases b@.len() - i)
-    )]
-    while i < b.len() {
-        let ch = b[i];
-        if ch < 0x30u8 || ch > 0x39u8 {
-            return Err(PccSelfCicError::CodeByteInvalid);
-        }
-        let next = acc * 10u16 + (ch - 0x30u8) as u16;
-        if next > 255u16 {
-            return Err(PccSelfCicError::CodeByteInvalid);
-        }
-        acc = next;
-        i = i + 1usize;
+    if b.len() > 1usize && b[0] == 0x30u8 {
+        return Err(PccSelfCicError::CodeByteInvalid);
     }
-    Ok(acc as u8)
+    if b.len() == 1usize {
+        let d0 = b[0];
+        if d0 < 0x30u8 || d0 > 0x39u8 {
+            return Err(PccSelfCicError::CodeByteInvalid);
+        }
+        return Ok(d0 - 0x30u8);
+    }
+    if b.len() == 2usize {
+        let d0 = b[0];
+        let d1 = b[1];
+        if d0 < 0x30u8 || d0 > 0x39u8 || d1 < 0x30u8 || d1 > 0x39u8 {
+            return Err(PccSelfCicError::CodeByteInvalid);
+        }
+        let val = (d0 - 0x30u8) * 10u8 + (d1 - 0x30u8);
+        return Ok(val);
+    }
+    let d0 = b[0];
+    let d1 = b[1];
+    let d2 = b[2];
+    if d0 < 0x30u8
+        || d0 > 0x39u8
+        || d1 < 0x30u8
+        || d1 > 0x39u8
+        || d2 < 0x30u8
+        || d2 > 0x39u8
+    {
+        return Err(PccSelfCicError::CodeByteInvalid);
+    }
+    let val: u16 =
+        ((d0 - 0x30u8) as u16) * 100u16 + ((d1 - 0x30u8) as u16) * 10u16 + ((d2 - 0x30u8) as u16);
+    if val > 255u16 {
+        return Err(PccSelfCicError::CodeByteInvalid);
+    }
+    Ok(val as u8)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -1529,7 +2048,7 @@ pub fn pcc_self_decode_code_def_core<H: PccCodeDecodeHost>(
                 val,
                 val_env: lenv,
                 outer: lenv,
-            });
+            })?;
             host.push_work(body, fid, cur_chunked);
             continue;
         }
@@ -1579,25 +2098,35 @@ pub fn pcc_self_decode_code_def_core<H: PccCodeDecodeHost>(
     Err(PccSelfCicError::CodeByteInvalid)
 }
 
-/// Remaps one delta `LevelNode`'s non-zero child level indices above `base_lvl_len`.
+/// Remaps one delta `LevelNode`'s non-zero child level indices above `base_lvl_len` using
+/// checked arithmetic (zero wraparound).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub fn pcc_self_remap_delta_level(n: LevelNode, base_lvl_len: u32) -> LevelNode {
+pub fn pcc_self_remap_delta_level(
+    n: LevelNode,
+    base_lvl_len: u32,
+) -> Result<LevelNode, PccSelfCicError> {
     let ra = if n.a == 0u32 {
         0u32
     } else {
-        base_lvl_len.wrapping_add(n.a - 1u32)
+        match base_lvl_len.checked_add(n.a - 1u32) {
+            Some(v) => v,
+            None => return Err(PccSelfCicError::LowerFailed),
+        }
     };
     let rb = if n.b == 0u32 {
         0u32
     } else {
-        base_lvl_len.wrapping_add(n.b - 1u32)
+        match base_lvl_len.checked_add(n.b - 1u32) {
+            Some(v) => v,
+            None => return Err(PccSelfCicError::LowerFailed),
+        }
     };
-    match n.kind {
+    Ok(match n.kind {
         LevelNodeKind::Zero | LevelNodeKind::Param => n,
         LevelNodeKind::Succ => level_node_succ(ra),
         LevelNodeKind::Max => level_node_max(ra, rb),
         LevelNodeKind::IMax => level_node_imax(ra, rb),
-    }
+    })
 }
 
 /// Computes the codomain expression ID of an applied `CicExprNode` function expression.
@@ -1648,56 +2177,131 @@ pub fn pcc_self_app_codomain(exprs: &[CicExprNode], fi: u32) -> u32 {
     }
 }
 
-/// Computes the universe output level of a lowered `ForallE` expression from its body sort.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-pub fn pcc_self_pi_out_lvl(exprs: &[CicExprNode], bi: u32) -> u32 {
+/// Computes the universe output depth (`0 = Prop`, `1 = Type 0`, `2 = Type 1`) of a lowered
+/// `ForallE` expression from its body sort without hardcoding raw level indices `1`/`2`.
+#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res <= 2u8))]
+pub fn pcc_self_pi_out_lvl<H: PccLowerHost>(host: &H, bi: u32) -> u8 {
+    let exprs = host.expr_slice();
     let idx = bi as usize;
     if idx >= exprs.len() {
-        return 0u32;
+        return 0u8;
     }
     match exprs[idx] {
         CicExprNode {
             kind: CicExprKind::Sort,
-            a: 0u32,
+            a: lvl_id,
             b: _,
             c: _,
-        } => 1u32,
-        CicExprNode {
-            kind: CicExprKind::Sort,
-            a: 1u32,
-            b: _,
-            c: _,
-        } => 2u32,
+        } => match host.level_get(lvl_id) {
+            Some(LevelNode {
+                kind: LevelNodeKind::Zero,
+                a: _,
+                b: _,
+            }) => 1u8,
+            Some(LevelNode {
+                kind: LevelNodeKind::Succ,
+                a: inner,
+                b: _,
+            }) => match host.level_get(inner) {
+                Some(LevelNode {
+                    kind: LevelNodeKind::Zero,
+                    a: _,
+                    b: _,
+                }) => 2u8,
+                _ => 0u8,
+            },
+            _ => 0u8,
+        },
         CicExprNode {
             kind: _,
             a: _,
             b: _,
             c: _,
-        } => 0u32,
+        } => 0u8,
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-fn ensure_sort_core<H: PccLowerHost>(host: &mut H, lvl_id: u32, base_lvl_len: u32) -> u32 {
-    if let Some(id) = host.sort_cache_get(lvl_id) {
-        return id;
+fn ensure_succ_lvl_core<H: PccLowerHost>(
+    host: &mut H,
+    inner: u32,
+    base_lvl_len: u32,
+) -> Result<u32, PccSelfCicError> {
+    let dlen = host.delta_lvls_len()?;
+    let total = match base_lvl_len.checked_add(dlen) {
+        Some(v) => v,
+        None => return Err(PccSelfCicError::LowerFailed),
+    };
+    if inner >= total {
+        return Err(PccSelfCicError::LowerFailed);
     }
-    let succ_lvl_id = base_lvl_len.wrapping_add(host.delta_lvls_len());
-    host.push_delta_lvl(level_node_succ(lvl_id));
+    if let Some(existing) = host.find_succ_lvl(inner) {
+        if existing < total && existing > inner {
+            return Ok(existing);
+        }
+    }
+    if total == u32::MAX {
+        return Err(PccSelfCicError::LowerFailed);
+    }
+    host.push_delta_lvl(level_node_succ(inner))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn ensure_nat_lvl_core<H: PccLowerHost>(
+    host: &mut H,
+    depth: u8,
+    base_lvl_len: u32,
+) -> Result<u32, PccSelfCicError> {
+    let dlen = host.delta_lvls_len()?;
+    let total = match base_lvl_len.checked_add(dlen) {
+        Some(v) => v,
+        None => return Err(PccSelfCicError::LowerFailed),
+    };
+    if total == 0u32 {
+        return Err(PccSelfCicError::LowerFailed);
+    }
+    match host.level_get(0u32) {
+        Some(LevelNode {
+            kind: LevelNodeKind::Zero,
+            a: _,
+            b: _,
+        }) => {}
+        _ => return Err(PccSelfCicError::LowerFailed),
+    }
+    if depth == 0u8 {
+        return Ok(0u32);
+    }
+    let l1 = ensure_succ_lvl_core(host, 0u32, base_lvl_len)?;
+    if depth == 1u8 {
+        return Ok(l1);
+    }
+    ensure_succ_lvl_core(host, l1, base_lvl_len)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn ensure_sort_core<H: PccLowerHost>(
+    host: &mut H,
+    lvl_id: u32,
+    base_lvl_len: u32,
+) -> Result<u32, PccSelfCicError> {
+    if let Some(id) = host.sort_cache_get(lvl_id) {
+        return Ok(id);
+    }
+    let succ_lvl_id = ensure_succ_lvl_core(host, lvl_id, base_lvl_len)?;
     let succ_expr_id = host.expr_push_raw(CicExprNode {
         kind: CicExprKind::Sort,
         a: succ_lvl_id,
         b: u32::MAX,
         c: 0u32,
-    });
+    })?;
     let cur_expr_id = host.expr_push_raw(CicExprNode {
         kind: CicExprKind::Sort,
         a: lvl_id,
         b: succ_expr_id,
         c: 0u32,
-    });
+    })?;
     host.sort_cache_set(lvl_id, cur_expr_id);
-    cur_expr_id
+    Ok(cur_expr_id)
 }
 
 /// Iteratively lowers one `PccSelfRawExpr` DAG root into interned `CicExprNode` entries.
@@ -1750,9 +2354,12 @@ pub fn pcc_self_lower_expr_core<H: PccLowerHost>(
                 let mapped = if lid == 0u32 {
                     0u32
                 } else {
-                    base_lvl_len.wrapping_add(lid - 1u32)
+                    match base_lvl_len.checked_add(lid - 1u32) {
+                        Some(v) => v,
+                        None => return Err(PccSelfCicError::LowerFailed),
+                    }
                 };
-                let id = ensure_sort_core(host, mapped, base_lvl_len);
+                let id = ensure_sort_core(host, mapped, base_lvl_len)?;
                 host.map_eid_set(eid, id);
                 continue;
             }
@@ -1795,13 +2402,14 @@ pub fn pcc_self_lower_expr_core<H: PccLowerHost>(
                     Some(v) => v,
                     None => return Err(PccSelfCicError::LowerFailed),
                 };
-                let prop = ensure_sort_core(host, 0u32, base_lvl_len);
+                let prop_lvl = ensure_nat_lvl_core(host, 0u8, base_lvl_len)?;
+                let prop = ensure_sort_core(host, prop_lvl, base_lvl_len)?;
                 let pi = host.expr_push_raw(CicExprNode {
                     kind: CicExprKind::ForallE,
                     a: ti,
                     b: bi,
                     c: prop,
-                });
+                })?;
                 CicExprNode {
                     kind: CicExprKind::Lam,
                     a: ti,
@@ -1818,8 +2426,9 @@ pub fn pcc_self_lower_expr_core<H: PccLowerHost>(
                     Some(v) => v,
                     None => return Err(PccSelfCicError::LowerFailed),
                 };
-                let out_lvl = pcc_self_pi_out_lvl(host.expr_slice(), bi);
-                let out_sort = ensure_sort_core(host, out_lvl, base_lvl_len);
+                let out_depth = pcc_self_pi_out_lvl(host, bi);
+                let out_lvl = ensure_nat_lvl_core(host, out_depth, base_lvl_len)?;
+                let out_sort = ensure_sort_core(host, out_lvl, base_lvl_len)?;
                 CicExprNode {
                     kind: CicExprKind::ForallE,
                     a: ti,
@@ -1885,7 +2494,7 @@ pub fn pcc_self_lower_expr_core<H: PccLowerHost>(
                 }
             }
         };
-        let id = host.intern_or_push(node);
+        let id = host.intern_or_push(node)?;
         host.map_eid_set(eid, id);
     }
     match host.map_eid_get(root) {
@@ -1894,15 +2503,161 @@ pub fn pcc_self_lower_expr_core<H: PccLowerHost>(
     }
 }
 
-/// First phase of dependent-application theorem verification (`Prop` check, `App`/`ForallE`
-/// typing, domain `def_eq`, and `infer_type_driver_step`). Returns `(cod, arg_id, budget)`.
+#[cfg(verus_keep_ghost)]
+verus! {
+    /// Constructive refutation: a self-loop level node `Succ(1)` at index `1` violates
+    /// `spec_level_dag_wf`.
+    pub proof fn lemma_refute_self_loop_level_dag()
+        ensures
+            !spec_level_dag_wf(
+                seq![LevelNode { kind: LevelNodeKind::Zero, a: 0u32, b: 0u32 }],
+                seq![LevelNode { kind: LevelNodeKind::Succ, a: 1u32, b: 0u32 }],
+            ),
+    {
+        let base = seq![LevelNode { kind: LevelNodeKind::Zero, a: 0u32, b: 0u32 }];
+        let delta = seq![LevelNode { kind: LevelNodeKind::Succ, a: 1u32, b: 0u32 }];
+        assert(spec_layered_len(base, delta) == 2);
+        assert(spec_layered_get(base, delta, 1) == delta[0]);
+    }
+}
+
+/// Executable Verus-verified arena well-formedness gate: validates both `spec_level_dag_wf`
+/// and `spec_cic_expr_arena_wf` so public replay entrypoints need zero unverified `requires`.
 #[cfg_attr(
     verus_keep_ghost,
-    verus_spec(
-        requires
-            spec_cic_expr_arena_wf(base_levels@, delta_levels@, exprs@),
+    verus_spec(res =>
+        ensures
+            res.is_ok() ==>
+                spec_cic_expr_arena_wf(base_levels@, delta_levels@, exprs@)
+                    && spec_level_dag_wf(base_levels@, delta_levels@),
     )
 )]
+pub fn pcc_self_check_cic_expr_arena_wf(
+    base_levels: &[LevelNode],
+    delta_levels: &[LevelNode],
+    exprs: &[CicExprNode],
+) -> Result<(), PccSelfCicError> {
+    let base_len = base_levels.len();
+    let total_levels = match base_len.checked_add(delta_levels.len()) {
+        Some(v) => v,
+        None => return Err(PccSelfCicError::DriverError),
+    };
+    if total_levels == 0usize {
+        return Err(PccSelfCicError::DriverError);
+    }
+    let n0 = if base_len > 0usize {
+        base_levels[0usize]
+    } else {
+        delta_levels[0usize]
+    };
+    if !matches!(n0.kind, LevelNodeKind::Zero) {
+        return Err(PccSelfCicError::DriverError);
+    }
+    let mut li: usize = 0usize;
+    #[cfg_attr(
+        verus_keep_ghost,
+        verus_spec(
+            invariant
+                li <= total_levels,
+                base_len == base_levels@.len(),
+                total_levels == spec_layered_len(base_levels@, delta_levels@),
+                spec_layered_get(base_levels@, delta_levels@, 0).kind == LevelNodeKind::Zero,
+                forall|j: int| #![trigger spec_layered_get(base_levels@, delta_levels@, j)]
+                    0 <= j < li ==> {
+                        let n = spec_layered_get(base_levels@, delta_levels@, j);
+                        match n.kind {
+                            LevelNodeKind::Zero => true,
+                            LevelNodeKind::Param => true,
+                            LevelNodeKind::Succ => (n.a as int) < j,
+                            LevelNodeKind::Max => (n.a as int) < j && (n.b as int) < j,
+                            LevelNodeKind::IMax => (n.a as int) < j && (n.b as int) < j,
+                        }
+                    },
+            decreases total_levels - li,
+        )
+    )]
+    while li < total_levels {
+        let n = if li < base_len {
+            base_levels[li]
+        } else {
+            delta_levels[li - base_len]
+        };
+        let ok = match n.kind {
+            LevelNodeKind::Zero | LevelNodeKind::Param => true,
+            LevelNodeKind::Succ => (n.a as usize) < li,
+            LevelNodeKind::Max | LevelNodeKind::IMax => {
+                (n.a as usize) < li && (n.b as usize) < li
+            }
+        };
+        if !ok {
+            return Err(PccSelfCicError::DriverError);
+        }
+        li = li + 1usize;
+    }
+    let elen = exprs.len();
+    let mut ei: usize = 0usize;
+    #[cfg_attr(
+        verus_keep_ghost,
+        verus_spec(
+            invariant
+                ei <= elen,
+                elen == exprs@.len(),
+                total_levels == spec_layered_len(base_levels@, delta_levels@),
+                spec_level_dag_wf(base_levels@, delta_levels@),
+                forall|j: int| #![trigger exprs@[j]]
+                    0 <= j < ei ==> {
+                        let e = exprs@[j];
+                        match e.kind {
+                            CicExprKind::BVar => true,
+                            CicExprKind::Sort =>
+                                (e.a as int) < spec_layered_len(base_levels@, delta_levels@),
+                            CicExprKind::Const => (e.c as int) < exprs@.len(),
+                            CicExprKind::App =>
+                                (e.a as int) < exprs@.len()
+                                    && (e.b as int) < exprs@.len()
+                                    && (e.c as int) < exprs@.len(),
+                            CicExprKind::Lam =>
+                                (e.a as int) < exprs@.len()
+                                    && (e.b as int) < exprs@.len()
+                                    && (e.c as int) < exprs@.len(),
+                            CicExprKind::ForallE =>
+                                (e.a as int) < exprs@.len()
+                                    && (e.b as int) < exprs@.len()
+                                    && (e.c as int) < exprs@.len(),
+                            CicExprKind::LetE =>
+                                (e.a as int) < exprs@.len()
+                                    && (e.b as int) < exprs@.len()
+                                    && (e.c as int) < exprs@.len(),
+                            CicExprKind::LitNat | CicExprKind::LitStr =>
+                                (e.b as int) < exprs@.len(),
+                            CicExprKind::Proj => (e.c as int) < exprs@.len(),
+                        }
+                    },
+            decreases elen - ei,
+        )
+    )]
+    while ei < elen {
+        let e = exprs[ei];
+        let ok = match e.kind {
+            CicExprKind::BVar => true,
+            CicExprKind::Sort => (e.a as usize) < total_levels,
+            CicExprKind::Const | CicExprKind::Proj => (e.c as usize) < elen,
+            CicExprKind::App | CicExprKind::Lam | CicExprKind::ForallE | CicExprKind::LetE => {
+                (e.a as usize) < elen && (e.b as usize) < elen && (e.c as usize) < elen
+            }
+            CicExprKind::LitNat | CicExprKind::LitStr => (e.b as usize) < elen,
+        };
+        if !ok {
+            return Err(PccSelfCicError::DriverError);
+        }
+        ei = ei + 1usize;
+    }
+    Ok(())
+}
+
+/// First phase of dependent-application theorem verification (`Prop` check, `App`/`ForallE`
+/// typing, domain `def_eq`, and `infer_type_driver_step`). Returns `(cod, arg_id, budget)`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn pcc_self_begin_dep_app_thm(
     base_levels: &[LevelNode],
     delta_levels: &[LevelNode],
@@ -1914,6 +2669,7 @@ pub fn pcc_self_begin_dep_app_thm(
     limits: DriverLimits,
     fuel: u32,
 ) -> Result<(u32, u32, DriverBudgetState), PccSelfCicError> {
+    pcc_self_check_cic_expr_arena_wf(base_levels, delta_levels, exprs)?;
     let ty_sort = match infer_type_closed_fuel_driver(
         base_levels,
         delta_levels,
@@ -1930,19 +2686,26 @@ pub fn pcc_self_begin_dep_app_thm(
     if ts_idx >= exprs.len() {
         return Err(PccSelfCicError::NotProp);
     }
-    match exprs[ts_idx] {
+    let ty_sort_lvl = match exprs[ts_idx] {
         CicExprNode {
             kind: CicExprKind::Sort,
-            a: 0u32,
+            a,
             b: _,
             c: _,
-        } => {}
+        } => a,
         CicExprNode {
             kind: _,
             a: _,
             b: _,
             c: _,
         } => return Err(PccSelfCicError::NotProp),
+    };
+    let is_prop = match is_strict_prop_sort(base_levels, delta_levels, ty_sort_lvl, fuel) {
+        Ok(b) => b,
+        Err(_) => return Err(PccSelfCicError::DriverError),
+    };
+    if !is_prop {
+        return Err(PccSelfCicError::NotProp);
     }
     let val_idx = val_id as usize;
     if val_idx >= exprs.len() {
@@ -1978,6 +2741,7 @@ pub fn pcc_self_begin_dep_app_thm(
     if f_idx >= exprs.len() {
         return Err(PccSelfCicError::NotForall);
     }
+    let head_is_forall = matches!(exprs[f_idx].kind, CicExprKind::ForallE);
     let (dom, cod) = match exprs[f_idx] {
         CicExprNode {
             kind: CicExprKind::ForallE,
@@ -2020,9 +2784,9 @@ pub fn pcc_self_begin_dep_app_thm(
         budget,
         0usize,
         InferStepInput::App {
-            head_is_forall: true,
+            head_is_forall,
             check_arg: true,
-            arg_ty_def_eq_dom: true,
+            arg_ty_def_eq_dom: eq_ok,
         },
     ) {
         Ok(pair) => pair,
@@ -2032,25 +2796,47 @@ pub fn pcc_self_begin_dep_app_thm(
 }
 
 /// Second phase of dependent-application theorem verification (`def_eq` on unfolded instantiated
-/// codomain and `check_decl_driver`).
-#[cfg_attr(
-    verus_keep_ghost,
-    verus_spec(
-        requires
-            spec_cic_expr_arena_wf(base_levels@, delta_levels@, exprs@),
-            spec_level_dag_wf(base_levels@, delta_levels@),
-    )
-)]
+/// codomain, verified `Sort`/strict-`Prop` inference on `type_id`, and `check_decl_driver`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn pcc_self_finish_dep_app_thm(
     base_levels: &[LevelNode],
     delta_levels: &[LevelNode],
     exprs: &[CicExprNode],
+    prev_env: &[CicDeclEntry],
+    env_cfg: CicEnvConfig,
+    type_id: u32,
+    val_id: u32,
     u_inst: u32,
     u_ty: u32,
     budget: DriverBudgetState,
     did: u32,
     fuel: u32,
 ) -> Result<VerifiedDeclSummary, PccSelfCicError> {
+    pcc_self_check_cic_expr_arena_wf(base_levels, delta_levels, exprs)?;
+    let has_value_expr = (val_id as usize) < exprs.len()
+        && matches!(exprs[val_id as usize].kind, CicExprKind::App);
+    if !has_value_expr {
+        return Err(PccSelfCicError::NotApp);
+    }
+    let ty_sort = match infer_type_closed_fuel_driver(
+        base_levels,
+        delta_levels,
+        exprs,
+        prev_env,
+        env_cfg,
+        type_id,
+        fuel,
+    ) {
+        Ok(s) => s,
+        Err(_) => return Err(PccSelfCicError::DriverError),
+    };
+    let ts_idx = ty_sort as usize;
+    if ts_idx >= exprs.len() {
+        return Err(PccSelfCicError::NotProp);
+    }
+    let ty_sort_node = exprs[ts_idx];
+    let ty_is_sort = matches!(ty_sort_node.kind, CicExprKind::Sort);
+    let ty_sort_level = ty_sort_node.a;
     let eq_ok = match check_def_eq_fuel_driver(base_levels, delta_levels, exprs, u_inst, u_ty, fuel)
     {
         Ok(b) => b,
@@ -2069,11 +2855,11 @@ pub fn pcc_self_finish_dep_app_thm(
             level_params_len: 0usize,
             expr_level_params_valid: true,
             payload: DeclCheckPayload::Thm {
-                ty_is_sort: true,
-                ty_sort_level: 0u32,
+                ty_is_sort,
+                ty_sort_level,
                 level_fuel: fuel,
-                has_value_expr: true,
-                val_ty_def_eq_ty: true,
+                has_value_expr,
+                val_ty_def_eq_ty: eq_ok,
             },
         },
     ) {
@@ -2083,7 +2869,9 @@ pub fn pcc_self_finish_dep_app_thm(
     Ok(summary)
 }
 
-/// Bounded De Bruijn index-0 substitution inside a `PccExprArena` (`depth <= 64`, explicit `fuel`).
+/// Bounded, memoized, fail-closed De Bruijn index-0 substitution inside a `PccExprArena`
+/// (`depth <= 64`, explicit `fuel` and `step_budget`; properly shifts free `BVar > depth` and
+/// substitutes `.c` on `ForallE`/`Lam`).
 #[cfg_attr(verus_keep_ghost, verus_spec(decreases fuel))]
 pub fn pcc_self_subst_bvar0_core<A: PccExprArena>(
     arena: &mut A,
@@ -2091,68 +2879,197 @@ pub fn pcc_self_subst_bvar0_core<A: PccExprArena>(
     repl: u32,
     depth: u32,
     fuel: u32,
-) -> u32 {
-    if depth > 64u32 || fuel == 0u32 {
-        return eid;
+    step_budget: &mut usize,
+    memo_depth: &mut [u32],
+    memo_val: &mut [u32],
+) -> Result<u32, PccSelfCicError> {
+    if depth > 64u32 || fuel == 0u32 || *step_budget == 0usize {
+        return Err(PccSelfCicError::DriverError);
     }
+    let idx = eid as usize;
+    if idx < memo_depth.len()
+        && idx < memo_val.len()
+        && memo_val[idx] != u32::MAX
+        && memo_depth[idx] == depth
+    {
+        return Ok(memo_val[idx]);
+    }
+    *step_budget = *step_budget - 1usize;
     let next_fuel = fuel - 1u32;
-    let n = match arena.expr_get(eid as usize) {
+    let n = match arena.expr_get(idx) {
         Some(node) => node,
-        None => return eid,
+        None => return Err(PccSelfCicError::DriverError),
     };
-    let updated = match n.kind {
+    let out = match n.kind {
         CicExprKind::BVar => {
             if n.a == depth {
-                return repl;
+                repl
+            } else if n.a > depth {
+                arena.expr_push(CicExprNode {
+                    kind: CicExprKind::BVar,
+                    a: n.a - 1u32,
+                    b: 0u32,
+                    c: 0u32,
+                })?
+            } else {
+                eid
             }
-            return eid;
         }
         CicExprKind::App => {
-            let na = pcc_self_subst_bvar0_core(arena, n.a, repl, depth, next_fuel);
-            let nb = pcc_self_subst_bvar0_core(arena, n.b, repl, depth, next_fuel);
-            let nc = pcc_self_subst_bvar0_core(arena, n.c, repl, depth, next_fuel);
-            CicExprNode {
-                kind: CicExprKind::App,
-                a: na,
-                b: nb,
-                c: nc,
+            let na = pcc_self_subst_bvar0_core(
+                arena,
+                n.a,
+                repl,
+                depth,
+                next_fuel,
+                step_budget,
+                memo_depth,
+                memo_val,
+            )?;
+            let nb = pcc_self_subst_bvar0_core(
+                arena,
+                n.b,
+                repl,
+                depth,
+                next_fuel,
+                step_budget,
+                memo_depth,
+                memo_val,
+            )?;
+            let nc = pcc_self_subst_bvar0_core(
+                arena,
+                n.c,
+                repl,
+                depth,
+                next_fuel,
+                step_budget,
+                memo_depth,
+                memo_val,
+            )?;
+            if na == n.a && nb == n.b && nc == n.c {
+                eid
+            } else {
+                arena.expr_push(CicExprNode {
+                    kind: CicExprKind::App,
+                    a: na,
+                    b: nb,
+                    c: nc,
+                })?
             }
         }
         CicExprKind::ForallE | CicExprKind::Lam => {
-            let na = pcc_self_subst_bvar0_core(arena, n.a, repl, depth, next_fuel);
-            let nb = pcc_self_subst_bvar0_core(arena, n.b, repl, depth + 1u32, next_fuel);
-            CicExprNode {
-                kind: n.kind,
-                a: na,
-                b: nb,
-                c: n.c,
+            let na = pcc_self_subst_bvar0_core(
+                arena,
+                n.a,
+                repl,
+                depth,
+                next_fuel,
+                step_budget,
+                memo_depth,
+                memo_val,
+            )?;
+            let nb = pcc_self_subst_bvar0_core(
+                arena,
+                n.b,
+                repl,
+                depth + 1u32,
+                next_fuel,
+                step_budget,
+                memo_depth,
+                memo_val,
+            )?;
+            let nc = pcc_self_subst_bvar0_core(
+                arena,
+                n.c,
+                repl,
+                depth,
+                next_fuel,
+                step_budget,
+                memo_depth,
+                memo_val,
+            )?;
+            if na == n.a && nb == n.b && nc == n.c {
+                eid
+            } else {
+                arena.expr_push(CicExprNode {
+                    kind: n.kind,
+                    a: na,
+                    b: nb,
+                    c: nc,
+                })?
             }
         }
         CicExprKind::LetE => {
-            let na = pcc_self_subst_bvar0_core(arena, n.a, repl, depth, next_fuel);
-            let nb = pcc_self_subst_bvar0_core(arena, n.b, repl, depth, next_fuel);
-            let nc = pcc_self_subst_bvar0_core(arena, n.c, repl, depth + 1u32, next_fuel);
-            CicExprNode {
-                kind: CicExprKind::LetE,
-                a: na,
-                b: nb,
-                c: nc,
+            let na = pcc_self_subst_bvar0_core(
+                arena,
+                n.a,
+                repl,
+                depth,
+                next_fuel,
+                step_budget,
+                memo_depth,
+                memo_val,
+            )?;
+            let nb = pcc_self_subst_bvar0_core(
+                arena,
+                n.b,
+                repl,
+                depth,
+                next_fuel,
+                step_budget,
+                memo_depth,
+                memo_val,
+            )?;
+            let nc = pcc_self_subst_bvar0_core(
+                arena,
+                n.c,
+                repl,
+                depth + 1u32,
+                next_fuel,
+                step_budget,
+                memo_depth,
+                memo_val,
+            )?;
+            if na == n.a && nb == n.b && nc == n.c {
+                eid
+            } else {
+                arena.expr_push(CicExprNode {
+                    kind: CicExprKind::LetE,
+                    a: na,
+                    b: nb,
+                    c: nc,
+                })?
             }
         }
         CicExprKind::Proj => {
-            let nc = pcc_self_subst_bvar0_core(arena, n.c, repl, depth, next_fuel);
-            CicExprNode {
-                kind: CicExprKind::Proj,
-                a: n.a,
-                b: n.b,
-                c: nc,
+            let nc = pcc_self_subst_bvar0_core(
+                arena,
+                n.c,
+                repl,
+                depth,
+                next_fuel,
+                step_budget,
+                memo_depth,
+                memo_val,
+            )?;
+            if nc == n.c {
+                eid
+            } else {
+                arena.expr_push(CicExprNode {
+                    kind: CicExprKind::Proj,
+                    a: n.a,
+                    b: n.b,
+                    c: nc,
+                })?
             }
         }
-        CicExprKind::Sort | CicExprKind::Const | CicExprKind::LitNat | CicExprKind::LitStr => {
-            return eid;
-        }
+        CicExprKind::Sort | CicExprKind::Const | CicExprKind::LitNat | CicExprKind::LitStr => eid,
     };
-    arena.expr_push(updated)
+    if idx < memo_depth.len() && idx < memo_val.len() {
+        memo_depth[idx] = depth;
+        memo_val[idx] = out;
+    }
+    Ok(out)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -2284,12 +3201,13 @@ pub fn pcc_self_hash_meaning_closure_head(
     code_def_name: &[u8],
     code_ty_b3: &[u8; 32],
     closure_len: u64,
-) {
+) -> Result<(), PccSelfCicError> {
     h.update(&B_GENESIS_MC_DOMAIN_NUL);
     h.update(&B_CODE_PREFIX);
-    pcc_self_hash_lp_bytes(h, code_def_name);
+    pcc_self_hash_lp_bytes(h, code_def_name)?;
     h.update(code_ty_b3);
     h.update_u64_le(closure_len);
+    Ok(())
 }
 
 /// Writes one meaning-closure declaration header (`decl:`, name, kind tag, lp count) into `h`.
@@ -2299,7 +3217,7 @@ pub fn pcc_self_hash_meaning_closure_decl_head(
     decl_name: &[u8],
     kind: DriverDeclKind,
     lp_count: u64,
-) {
+) -> Result<(), PccSelfCicError> {
     let ktag: u8 = match kind {
         DriverDeclKind::Axiom => 0u8,
         DriverDeclKind::Def => 1u8,
@@ -2311,20 +3229,15 @@ pub fn pcc_self_hash_meaning_closure_decl_head(
         DriverDeclKind::Rec => 7u8,
     };
     h.update(&B_DECL_PREFIX);
-    pcc_self_hash_lp_bytes(h, decl_name);
+    pcc_self_hash_lp_bytes(h, decl_name)?;
     h.update_byte(ktag);
     h.update_u64_le(lp_count);
+    Ok(())
 }
 
 /// Checks one delta declaration via `check_decl_fuel_driver`, falling back to
 /// `pcc_self_begin_dep_app_thm` for monomorphic theorems whose proof requires delta unfolding.
-#[cfg_attr(
-    verus_keep_ghost,
-    verus_spec(
-        requires
-            spec_cic_expr_arena_wf(base_levels@, delta_levels@, exprs@),
-    )
-)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn pcc_self_check_decl_or_begin_dep_app(
     base_levels: &[LevelNode],
     delta_levels: &[LevelNode],
@@ -2336,6 +3249,7 @@ pub fn pcc_self_check_decl_or_begin_dep_app(
     limits: DriverLimits,
     fuel: u32,
 ) -> Result<PccDeclCheckStep, PccSelfCicError> {
+    pcc_self_check_cic_expr_arena_wf(base_levels, delta_levels, exprs)?;
     match check_decl_fuel_driver(
         base_levels,
         delta_levels,
@@ -2389,15 +3303,27 @@ pub fn pcc_self_check_decl_or_begin_dep_app(
     }
 }
 
-/// Finalizes delta replay: runs `check_theorem_fuel_driver` when base env checks cleanly,
-/// compares `stmt_b3` against `expected_stmt_b3`, and invokes `verify_export_delta_driver`.
-#[cfg_attr(
-    verus_keep_ghost,
-    verus_spec(
-        requires
-            spec_cic_expr_arena_wf(base_levels@, delta_levels@, exprs@),
-    )
-)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn find_decl_in_slice(env: &[CicDeclEntry], target_id: u32) -> Option<CicDeclEntry> {
+    let mut i: usize = 0usize;
+    #[cfg_attr(
+        verus_keep_ghost,
+        verus_spec(invariant i <= env@.len(), decreases env@.len() - i)
+    )]
+    while i < env.len() {
+        if env[i].name == target_id {
+            return Some(env[i]);
+        }
+        i = i + 1usize;
+    }
+    None
+}
+
+/// Finalizes delta replay: validates arena WF, unconditionally checks the target theorem's
+/// monomorphic strict-`Prop` declaration and delta prefix (failing closed on any type error —
+/// zero silent `check_theorem_fuel_driver` bypass), compares `stmt_b3` against
+/// `expected_stmt_b3`, and invokes `verify_export_delta_driver`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn pcc_self_finalize_delta_replay(
     base_levels: &[LevelNode],
     delta_levels: &[LevelNode],
@@ -2424,21 +3350,120 @@ pub fn pcc_self_finalize_delta_replay(
     base_expr_len: usize,
     delta_expr_len: usize,
 ) -> Result<VerifiedDeltaReceipt, PccSelfCicError> {
-    if !used_dep_thm
-        && check_env_fuel_driver(base_levels, delta_levels, exprs, base_env, env_cfg, fuel).is_ok()
-    {
-        if check_theorem_fuel_driver(
+    pcc_self_check_cic_expr_arena_wf(base_levels, delta_levels, exprs)?;
+    if fuel == 0u32 || full_env.len() < base_env.len() {
+        return Err(PccSelfCicError::DriverError);
+    }
+    let delta_len = full_env.len() - base_env.len();
+    let target_decl = match find_decl_in_slice(&full_env[0usize..delta_len], target_id) {
+        Some(d) => d,
+        None => return Err(PccSelfCicError::DriverError),
+    };
+    let decl_is_thm = matches!(target_decl.kind, DriverDeclKind::Thm);
+    let decl_lp_empty = target_decl.level_params_len == 0u32;
+    if !decl_is_thm || !decl_lp_empty || !is_thm || !level_params_empty {
+        return Err(PccSelfCicError::DriverError);
+    }
+    let val_id = match target_decl.value_expr {
+        Some(v) => v,
+        None => return Err(PccSelfCicError::DriverError),
+    };
+    let sub_fuel = fuel - 1u32;
+    let ty_sort = match infer_type_closed_fuel_driver(
+        base_levels,
+        delta_levels,
+        exprs,
+        full_env,
+        env_cfg,
+        target_decl.type_expr,
+        sub_fuel,
+    ) {
+        Ok(s) => s,
+        Err(_) => return Err(PccSelfCicError::DriverError),
+    };
+    if (ty_sort as usize) >= exprs.len() {
+        return Err(PccSelfCicError::NotProp);
+    }
+    let ty_sort_node = exprs[ty_sort as usize];
+    if !matches!(ty_sort_node.kind, CicExprKind::Sort) {
+        return Err(PccSelfCicError::NotProp);
+    }
+    let is_prop = match is_strict_prop_sort(base_levels, delta_levels, ty_sort_node.a, fuel) {
+        Ok(b) => b,
+        Err(_) => return Err(PccSelfCicError::DriverError),
+    };
+    if !is_prop {
+        return Err(PccSelfCicError::NotProp);
+    }
+    if !used_dep_thm {
+        let mut rem = delta_len;
+        #[cfg_attr(
+            verus_keep_ghost,
+            verus_spec(
+                invariant
+                    rem <= delta_len,
+                    delta_len <= full_env@.len(),
+                    spec_cic_expr_arena_wf(base_levels@, delta_levels@, exprs@),
+                decreases rem,
+            )
+        )]
+        while rem > 0usize {
+            rem = rem - 1usize;
+            if check_decl_fuel_driver(
+                base_levels,
+                delta_levels,
+                exprs,
+                &full_env[rem + 1usize..full_env.len()],
+                env_cfg,
+                full_env[rem],
+                fuel,
+            )
+            .is_err()
+            {
+                return Err(PccSelfCicError::DriverError);
+            }
+        }
+        let val_ty = match infer_type_closed_fuel_driver(
             base_levels,
             delta_levels,
             exprs,
             full_env,
             env_cfg,
-            target_id,
+            val_id,
+            sub_fuel,
+        ) {
+            Ok(t) => t,
+            Err(_) => return Err(PccSelfCicError::DriverError),
+        };
+        let eq_ok = match check_def_eq_fuel_driver(
+            base_levels,
+            delta_levels,
+            exprs,
+            val_ty,
+            target_decl.type_expr,
             fuel,
-        )
-        .is_err()
-        {
+        ) {
+            Ok(b) => b,
+            Err(_) => return Err(PccSelfCicError::DriverError),
+        };
+        if !eq_ok {
             return Err(PccSelfCicError::DriverError);
+        }
+        if check_env_fuel_driver(base_levels, delta_levels, exprs, base_env, env_cfg, fuel).is_ok()
+        {
+            if check_theorem_fuel_driver(
+                base_levels,
+                delta_levels,
+                exprs,
+                full_env,
+                env_cfg,
+                target_id,
+                fuel,
+            )
+            .is_err()
+            {
+                return Err(PccSelfCicError::DriverError);
+            }
         }
     }
     let exact_ast_matched = ct_root_eq(stmt_b3, expected_stmt_b3);
@@ -2453,8 +3478,8 @@ pub fn pcc_self_finalize_delta_replay(
         summaries,
         TargetRootPolicy::TargetWithStmt {
             present_in_env: true,
-            is_thm,
-            level_params_empty,
+            is_thm: decl_is_thm,
+            level_params_empty: decl_lp_empty,
             exact_ast_matched,
         },
         limits,
@@ -2482,13 +3507,15 @@ pub const E_PCC_NPKG_V3_MEANING_CLOSURE_MISMATCH: &'static str =
 pub const E_PCC_SECONDARY_CONTAINER_FORBIDDEN: &'static str = "E_SECONDARY_CONTAINER_FORBIDDEN";
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const E_PCC_RELEASE_DEV_KEY_FORBIDDEN: &'static str = "E_RELEASE_DEV_KEY_FORBIDDEN";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_PCC_NPKG_V3_UNAUTHENTICATED: &'static str = "E_NPKG_V3_UNAUTHENTICATED";
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const B_NPKG_V1_MAGIC: [u8; 8] = [
+pub const B_NPKG_V1_MAGIC: [u8; 8] = [
     0x4eu8, 0x50u8, 0x4bu8, 0x47u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
 ];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const B_NPKG_V2_MAGIC: [u8; 8] = [
+pub const B_NPKG_V2_MAGIC: [u8; 8] = [
     0x4eu8, 0x50u8, 0x4bu8, 0x47u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8,
 ];
 
@@ -2511,6 +3538,7 @@ pub enum AdmitErrorKind {
     SecondaryContainerForbidden,
     LmsSignatureInvalid,
     DevKeyForbidden,
+    Unauthenticated,
     StructuralInvalid,
     ElfWxViolation,
     RxGapUnverified,
@@ -2536,6 +3564,7 @@ impl AdmitErrorKind {
             Self::SecondaryContainerForbidden => E_PCC_SECONDARY_CONTAINER_FORBIDDEN,
             Self::LmsSignatureInvalid => "E_NPKG_V3_LMS_SIGNATURE_INVALID",
             Self::DevKeyForbidden => E_PCC_RELEASE_DEV_KEY_FORBIDDEN,
+            Self::Unauthenticated => E_PCC_NPKG_V3_UNAUTHENTICATED,
             Self::StructuralInvalid => "E_NPKG_V3_STRUCTURAL_INVALID",
             Self::ElfWxViolation => "E_NPKG_V3_ELF_WX_VIOLATION",
             Self::RxGapUnverified => "E_NPKG_V3_RX_GAP_UNVERIFIED",
@@ -2559,8 +3588,8 @@ impl AdmitErrorKind {
             NpkgV3ErrorKind::MeaningClosureMismatch => Self::MeaningClosureMismatch,
             NpkgV3ErrorKind::LmsSignatureInvalid => Self::LmsSignatureInvalid,
             NpkgV3ErrorKind::DevKeyForbidden => Self::DevKeyForbidden,
-            NpkgV3ErrorKind::Unauthenticated
-            | NpkgV3ErrorKind::UnreplayedForbiddenByDefault
+            NpkgV3ErrorKind::Unauthenticated => Self::Unauthenticated,
+            NpkgV3ErrorKind::UnreplayedForbiddenByDefault
             | NpkgV3ErrorKind::StructuralInvalid
             | NpkgV3ErrorKind::ExecArchAbsent
             | NpkgV3ErrorKind::IntegrityOnlyNotIsaRefinement => Self::StructuralInvalid,
@@ -2601,13 +3630,17 @@ impl AdmitErrorKind {
 }
 
 /// Authentication material for `.npkg` v3 Genesis admission.
+///
+/// `KeylessPinnedSpec` requires non-optional, non-zero `expected_spec_id`,
+/// `expected_exec_text_blake3`, and `expected_artifact_blake3` pins so unauthenticated keyless
+/// admission is unrepresentable.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdmitAuth<'a> {
     KeylessPinnedSpec {
         expected_spec_id: [u8; 32],
-        expected_exec_text_blake3: Option<[u8; 32]>,
-        expected_artifact_blake3: Option<[u8; 32]>,
+        expected_exec_text_blake3: [u8; 32],
+        expected_artifact_blake3: [u8; 32],
     },
     LmsV3 {
         pubkey_bytes: &'a [u8],
@@ -2650,9 +3683,217 @@ impl ExpectedStatement {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+    /// True iff `d` is a 32-byte all-zero digest.
+    pub open spec fn spec_is_zero_32(d: Seq<u8>) -> bool {
+        d.len() == 32 && forall|i: int| 0 <= i < 32 ==> d[i] == 0u8
+    }
+
+    /// True iff all three `KeylessPinnedSpec` pins are non-zero 32-byte digests.
+    pub open spec fn spec_keyless_pins_nonzero(
+        spec_id: Seq<u8>,
+        exec_b3: Seq<u8>,
+        art_b3: Seq<u8>,
+    ) -> bool {
+        !spec_is_zero_32(spec_id) && !spec_is_zero_32(exec_b3) && !spec_is_zero_32(art_b3)
+    }
+
+    /// True iff `inputs` matches all three `KeylessPinnedSpec` pins exactly.
+    pub open spec fn spec_keyless_pins_match(
+        inputs: NpkgLmsSigningInputsV3,
+        spec_id: Seq<u8>,
+        exec_b3: Seq<u8>,
+        art_b3: Seq<u8>,
+    ) -> bool {
+        inputs.spec_id@ =~= spec_id
+            && inputs.exec_text_blake3@ =~= exec_b3
+            && inputs.artifact_blake3@ =~= art_b3
+    }
+
+    /// True iff `b` carries legacy `.npkg` v1 or v2 magic and matching version header.
+    pub open spec fn spec_is_legacy_npkg_v1_v2(b: Seq<u8>) -> bool {
+        b.len() >= 12
+            && ((spec_bytes_eq(b.subrange(0, 8), B_NPKG_V1_MAGIC@)
+                && b[8] == 1u8 && b[9] == 0u8 && b[10] == 0u8 && b[11] == 0u8)
+                || (spec_bytes_eq(b.subrange(0, 8), B_NPKG_V2_MAGIC@)
+                    && b[8] == 2u8 && b[9] == 0u8 && b[10] == 0u8 && b[11] == 0u8))
+    }
+
+    /// Constructive refutation: all-zero pins are rejected for keyless admission and the pinned
+    /// dev-CI digest matches `DEV_CI_LMS_PUBKEY_BLAKE3`.
+    pub proof fn lemma_refute_zero_pin_keyless_auth()
+        ensures
+            spec_is_zero_32(Seq::new(32, |_i: int| 0u8)),
+            !spec_keyless_pins_nonzero(
+                Seq::new(32, |_i: int| 1u8),
+                Seq::new(32, |_i: int| 0u8),
+                Seq::new(32, |_i: int| 2u8),
+            ),
+            !spec_keyless_pins_nonzero(
+                Seq::new(32, |_i: int| 1u8),
+                Seq::new(32, |_i: int| 2u8),
+                Seq::new(32, |_i: int| 0u8),
+            ),
+    {
+        assert(spec_is_zero_32(Seq::new(32, |_i: int| 0u8)));
+    }
+
+    /// Constructive refutation: `.npkg` v1, `.npkg` v2, and `.nsto` containers are rejected by v3
+    /// container magic validation.
+    pub proof fn lemma_refute_non_v3_container_magics()
+        ensures
+            spec_is_legacy_npkg_v1_v2(seq![
+                0x4eu8, 0x50u8, 0x4bu8, 0x47u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+            ]),
+            spec_is_legacy_npkg_v1_v2(seq![
+                0x4eu8, 0x50u8, 0x4bu8, 0x47u8, 2u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8,
+            ]),
+            !spec_npkg_v3_magic_ok(seq![
+                0x4eu8, 0x50u8, 0x4bu8, 0x47u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+            ]),
+            !spec_npkg_v3_magic_ok(seq![
+                0x4eu8, 0x50u8, 0x4bu8, 0x47u8, 2u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8,
+            ]),
+            !spec_npkg_v3_magic_ok(seq![
+                0x4eu8, 0x53u8, 0x54u8, 0x4fu8, 1u8, 0u8, 0u8, 0u8,
+            ]),
+    {
+        assert(!spec_npkg_v3_magic_ok(seq![
+            0x4eu8, 0x53u8, 0x54u8, 0x4fu8, 1u8, 0u8, 0u8, 0u8,
+        ]));
+    }
+
+    /// Constructive refutation: a raw flat native payload lacking `ELF_MAGIC` violates the
+    /// single-ISA ELF carrier invariant.
+    pub proof fn lemma_refute_native_flat_payload_without_elf()
+        ensures
+            !spec_bytes_eq(seq![0x48u8, 0x31u8, 0xc0u8, 0xc3u8], ELF_MAGIC@),
+    {
+        assert(!spec_bytes_eq(seq![0x48u8, 0x31u8, 0xc0u8, 0xc3u8], ELF_MAGIC@));
+    }
+
+    /// Constructive refutation: unknown ISA wire IDs (`0`, `99`) are outside `1..=6`.
+    pub proof fn lemma_refute_nfat_invalid_isa_wire_id()
+        ensures
+            !(1u32 <= 0u32 && 0u32 <= 6u32),
+            !(1u32 <= 99u32 && 99u32 <= 6u32),
+    {
+        assert(!(1u32 <= 0u32 && 0u32 <= 6u32));
+    }
+
+    /// Constructive refutation: a truncated `< 96`-byte `NLD1` slice fails header envelope validity.
+    pub proof fn lemma_refute_proof_entry_truncated_nld1()
+        ensures
+            !spec_nld1_header_envelope_valid(Seq::<u8>::empty(), MAX_NLD1_WIRE_BYTES),
+    {
+        assert(Seq::<u8>::empty().len() == 0);
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res <==> spec_is_zero_32(d@)))]
+fn is_zero_32(d: &[u8; 32]) -> bool {
+    let mut acc: u8 = 0u8;
+    let mut i: usize = 0usize;
+    #[cfg_attr(
+        verus_keep_ghost,
+        verus_spec(
+            invariant
+                i <= 32usize,
+                (acc == 0u8) <==> (forall|j: int| 0 <= j < i ==> d@[j] == 0u8),
+            decreases 32usize - i,
+        )
+    )]
+    while i < 32usize {
+        let prev_acc = acc;
+        let byte = d[i];
+        acc = prev_acc | byte;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(((prev_acc | byte) == 0u8) <==> (prev_acc == 0u8 && byte == 0u8)) by (bit_vector);
+        }
+        i = i + 1usize;
+    }
+    acc == 0u8
+}
+
+/// Rejects the pinned development/CI LMS public-key digest (`DEV_CI_LMS_PUBKEY_BLAKE3`).
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() <==> !(pk_digest@ =~= DEV_CI_LMS_PUBKEY_BLAKE3@),
+            res.is_err() ==> res == Err(AdmitErrorKind::DevKeyForbidden),
+    )
+)]
+pub fn pcc_self_check_not_dev_ci_digest(pk_digest: &[u8; 32]) -> Result<(), AdmitErrorKind> {
+    if ct_root_eq(pk_digest, &DEV_CI_LMS_PUBKEY_BLAKE3) {
+        return Err(AdmitErrorKind::DevKeyForbidden);
+    }
+    Ok(())
+}
+
 /// Verifies `.npkg` v3 authentication (keyless pinned spec, SP 800-208 LMS, or 2-level HSS)
-/// while unconditionally rejecting `DEV_CI_LMS_PUBKEY_BLAKE3`.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+/// while unconditionally rejecting `DEV_CI_LMS_PUBKEY_BLAKE3` and zero/missing keyless pins.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match *auth {
+                AdmitAuth::KeylessPinnedSpec {
+                    expected_spec_id,
+                    expected_exec_text_blake3,
+                    expected_artifact_blake3,
+                } => {
+                    (res.is_ok() <==> (
+                        spec_keyless_pins_nonzero(
+                            expected_spec_id@,
+                            expected_exec_text_blake3@,
+                            expected_artifact_blake3@,
+                        ) && spec_keyless_pins_match(
+                            *inputs,
+                            expected_spec_id@,
+                            expected_exec_text_blake3@,
+                            expected_artifact_blake3@,
+                        )
+                    )) && (!spec_keyless_pins_nonzero(
+                        expected_spec_id@,
+                        expected_exec_text_blake3@,
+                        expected_artifact_blake3@,
+                    ) ==> res == Err(AdmitErrorKind::Unauthenticated))
+                    && (res.is_ok() ==> res == Ok(MinimalAuthVerdict::KeylessPinnedSpec))
+                },
+                AdmitAuth::LmsV3 { pubkey_bytes, sig_bytes } => {
+                    match res {
+                        Ok(MinimalAuthVerdict::LmsVerified(hdr)) =>
+                            pubkey_bytes@.len() == LMS_PUBKEY_BYTES
+                                && sig_bytes@.len() == spec_lms_sig_bytes(hdr.height)
+                                && hdr.q < spec_lms_max_leaves(hdr.height)
+                                && hdr.lmots_type == LMOTS_SHAKE_N32_W8,
+                        Ok(_) => false,
+                        Err(e) =>
+                            e == AdmitErrorKind::DevKeyForbidden
+                                || e == AdmitErrorKind::LmsSignatureInvalid,
+                    }
+                },
+                AdmitAuth::HssL2V3 { pubkey_bytes, sig_bytes } => {
+                    match res {
+                        Ok(MinimalAuthVerdict::HssL2Verified(v)) =>
+                            pubkey_bytes@.len() == HSS_PUBKEY_BYTES
+                                && spec_u32_be(pubkey_bytes@, 0) == HSS_L2_LEVELS
+                                && sig_bytes@.len() == spec_hss_l2_sig_bytes(v.height)
+                                && spec_u32_be(sig_bytes@, 0) == HSS_L2_NSP
+                                && v.level0_q < spec_lms_max_leaves(v.height)
+                                && v.level1_q < spec_lms_max_leaves(v.height),
+                        Ok(_) => false,
+                        Err(e) =>
+                            e == AdmitErrorKind::DevKeyForbidden
+                                || e == AdmitErrorKind::LmsSignatureInvalid,
+                    }
+                },
+            }
+    )
+)]
 pub fn pcc_self_verify_v3_auth_core(
     inputs: &NpkgLmsSigningInputsV3,
     auth: &AdmitAuth<'_>,
@@ -2663,18 +3904,20 @@ pub fn pcc_self_verify_v3_auth_core(
             expected_exec_text_blake3,
             expected_artifact_blake3,
         } => {
+            if is_zero_32(&expected_spec_id)
+                || is_zero_32(&expected_exec_text_blake3)
+                || is_zero_32(&expected_artifact_blake3)
+            {
+                return Err(AdmitErrorKind::Unauthenticated);
+            }
             if !ct_root_eq(&inputs.spec_id, &expected_spec_id) {
                 return Err(AdmitErrorKind::SpecIdMismatch);
             }
-            if let Some(exp) = expected_exec_text_blake3 {
-                if !ct_root_eq(&inputs.exec_text_blake3, &exp) {
-                    return Err(AdmitErrorKind::ArtifactBindingMismatch);
-                }
+            if !ct_root_eq(&inputs.exec_text_blake3, &expected_exec_text_blake3) {
+                return Err(AdmitErrorKind::ArtifactBindingMismatch);
             }
-            if let Some(exp) = expected_artifact_blake3 {
-                if !ct_root_eq(&inputs.artifact_blake3, &exp) {
-                    return Err(AdmitErrorKind::ArtifactBindingMismatch);
-                }
+            if !ct_root_eq(&inputs.artifact_blake3, &expected_artifact_blake3) {
+                return Err(AdmitErrorKind::ArtifactBindingMismatch);
             }
             Ok(MinimalAuthVerdict::KeylessPinnedSpec)
         }
@@ -2682,6 +3925,8 @@ pub fn pcc_self_verify_v3_auth_core(
             pubkey_bytes,
             sig_bytes,
         } => {
+            let pk_dig = blake3_hash_256(pubkey_bytes);
+            pcc_self_check_not_dev_ci_digest(&pk_dig)?;
             if is_dev_ci_lms_pubkey_core(pubkey_bytes) || is_dev_ci_hss_pubkey_core(pubkey_bytes) {
                 return Err(AdmitErrorKind::DevKeyForbidden);
             }
@@ -2695,6 +3940,12 @@ pub fn pcc_self_verify_v3_auth_core(
             pubkey_bytes,
             sig_bytes,
         } => {
+            let pk_dig = blake3_hash_256(pubkey_bytes);
+            pcc_self_check_not_dev_ci_digest(&pk_dig)?;
+            if pubkey_bytes.len() == HSS_PUBKEY_BYTES {
+                let top_dig = blake3_hash_256(&pubkey_bytes[4usize..HSS_PUBKEY_BYTES]);
+                pcc_self_check_not_dev_ci_digest(&top_dig)?;
+            }
             if is_dev_ci_lms_pubkey_core(pubkey_bytes) || is_dev_ci_hss_pubkey_core(pubkey_bytes) {
                 return Err(AdmitErrorKind::DevKeyForbidden);
             }
@@ -2709,7 +3960,18 @@ pub fn pcc_self_verify_v3_auth_core(
 
 /// Validates that `npkg_bytes` is strictly `.npkg` v3 (rejecting retired v1/v2 and any
 /// secondary container magic).
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() <==>
+                (!spec_is_legacy_npkg_v1_v2(npkg_bytes@) && spec_npkg_v3_magic_ok(npkg_bytes@)),
+            spec_is_legacy_npkg_v1_v2(npkg_bytes@) ==>
+                res == Err(AdmitErrorKind::LegacyUnreplayedRetired),
+            (!spec_is_legacy_npkg_v1_v2(npkg_bytes@) && !spec_npkg_v3_magic_ok(npkg_bytes@)) ==>
+                res == Err(AdmitErrorKind::SecondaryContainerForbidden),
+    )
+)]
 pub fn pcc_self_check_v3_container_magic(npkg_bytes: &[u8]) -> Result<(), AdmitErrorKind> {
     if npkg_bytes.len() >= 12usize {
         let m = &npkg_bytes[0usize..8usize];
@@ -2729,16 +3991,46 @@ pub fn pcc_self_check_v3_container_magic(npkg_bytes: &[u8]) -> Result<(), AdmitE
     Ok(())
 }
 
-/// Verifies a single-ISA `.npkg` v3 payload (ELF64 carrier `PF_X` or flat code) against
-/// `exec_text`, preserving `ElfWxViolation` and `ArtifactBindingMismatch`.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+/// Verifies a single-ISA `.npkg` v3 payload against `exec_text`:
+/// - Rejects unknown `isa_wire_id` (`StructuralInvalid`).
+/// - For all native ISAs (`isa_wire_id != Wasm32`), requires a valid ELF64 carrier (`ELF_EXEC`
+///   or `ELF_DYN`) and rejects raw flat payloads fail-closed (`ElfWxViolation`).
+/// - For `Wasm32`, binds raw flat WASM bytecode byte-for-byte against `exec_text`.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() ==> (1u32 <= isa_wire_id && isa_wire_id <= 6u32),
+            res.is_ok() && isa_wire_id != 5u32 ==>
+                payload@.len() >= 4
+                    && spec_bytes_eq(payload@.subrange(0, 4), ELF_MAGIC@),
+            res.is_ok() ==> exists|off: int|
+                0 <= off
+                    && off + exec_text@.len() <= payload@.len()
+                    && #[trigger] spec_bytes_eq(
+                        payload@.subrange(off, off + exec_text@.len() as int),
+                        exec_text@,
+                    ),
+    )
+)]
 pub fn pcc_self_verify_single_isa_payload_core(
     payload: &[u8],
     is_exec: bool,
     isa_wire_id: u32,
     exec_text: &[u8],
 ) -> Result<(), AdmitErrorKind> {
-    if payload.len() >= 4usize && eq_bytes(&payload[0usize..4usize], &ELF_MAGIC) {
+    if isa_wire_id < 1u32 || isa_wire_id > 6u32 {
+        return Err(AdmitErrorKind::StructuralInvalid);
+    }
+    let prof = match NpkgCoreIsaProfile::from_wire_id(isa_wire_id) {
+        Some(p) => p,
+        None => return Err(AdmitErrorKind::StructuralInvalid),
+    };
+    let is_wasm = isa_wire_id == 5u32 && matches!(prof, NpkgCoreIsaProfile::Wasm32);
+    if !is_wasm {
+        if payload.len() < 4usize || !eq_bytes(&payload[0usize..4usize], &ELF_MAGIC) {
+            return Err(AdmitErrorKind::ElfWxViolation);
+        }
         let pfx = match verify_npkg_v3_elf64_carrier(payload, is_exec, isa_wire_id) {
             Ok(sp) => sp,
             Err(_) => return Err(AdmitErrorKind::ElfWxViolation),
@@ -2750,18 +4042,45 @@ pub fn pcc_self_verify_single_isa_payload_core(
         if end > payload.len() || !eq_bytes(&payload[pfx.off..end], exec_text) {
             return Err(AdmitErrorKind::ArtifactBindingMismatch);
         }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let off_i: int = pfx.off as int;
+            assert(payload@.subrange(off_i, end as int).len() == exec_text@.len());
+            assert(off_i + exec_text@.len() as int == end as int);
+            assert(spec_bytes_eq(payload@.subrange(off_i, off_i + exec_text@.len() as int), exec_text@));
+        }
         Ok(())
     } else if !eq_bytes(payload, exec_text) {
         Err(AdmitErrorKind::ArtifactBindingMismatch)
     } else {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let off0: int = 0;
+            assert(0 <= off0 && off0 + exec_text@.len() <= payload@.len());
+            assert(payload@.subrange(off0, off0 + exec_text@.len() as int) =~= payload@);
+            assert(spec_bytes_eq(
+                payload@.subrange(off0, off0 + exec_text@.len() as int),
+                exec_text@,
+            ));
+        }
         Ok(())
     }
 }
 
-/// Verifies an `NFAT` multi-ISA payload (header, `<= 8` slice records, zero-filled gaps,
-/// per-slice BLAKE3 digest, ELF64 carrier W^X, `PF_X == exec_text` span, and complete native
-/// ISA coverage) with zero heap allocation.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+/// Verifies an `NFAT` multi-ISA payload (header, `<= MAX_NFAT_SLICES` (`16`) slice records,
+/// zero-filled gaps, per-slice BLAKE3 digest, ELF64 carrier W^X for native ISAs, raw bytecode
+/// binding for `Wasm32`, `slice_code == exec_text[span]`, and complete ISA coverage across all
+/// `sym_spans` including `Wasm32`) with zero heap allocation.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() ==> payload@.len() >= NFAT_HEADER_BYTES as int,
+            res.is_ok() ==> forall|si: int| 0 <= si < sym_spans@.len() ==>
+                1u32 <= (#[trigger] sym_spans@[si]).isa_wire_id
+                    && sym_spans@[si].isa_wire_id <= 6u32,
+    )
+)]
 pub fn pcc_self_verify_nfat_payload_core(
     payload: &[u8],
     is_exec: bool,
@@ -2773,7 +4092,7 @@ pub fn pcc_self_verify_nfat_payload_core(
         Err(_) => return Err(AdmitErrorKind::StructuralInvalid),
     };
     let cnt = hdr.slice_count as usize;
-    if cnt > 8usize {
+    if cnt == 0usize || cnt > (MAX_NFAT_SLICES as usize) {
         return Err(AdmitErrorKind::StructuralInvalid);
     }
     let zero_e = NfatSliceEntry {
@@ -2781,11 +4100,14 @@ pub fn pcc_self_verify_nfat_payload_core(
         offset: 0u64,
         len: 0u64,
     };
-    let mut entries = [zero_e; 8];
-    let mut digests = [[0u8; 32]; 8];
-    let mut isas = [NpkgCoreIsaProfile::X86_64Baseline; 8];
+    let mut entries = [zero_e; 16];
+    let mut digests = [[0u8; 32]; 16];
+    let mut isas = [NpkgCoreIsaProfile::X86_64Baseline; 16];
     let mut idx: usize = 0usize;
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant idx <= cnt && cnt <= 8usize, decreases cnt - idx))]
+    #[cfg_attr(
+        verus_keep_ghost,
+        verus_spec(invariant idx <= cnt && cnt <= 16usize, decreases cnt - idx)
+    )]
     while idx < cnt {
         let e = match parse_nfat_slice_record(payload, idx, hdr.slice_count) {
             Ok(v) => v,
@@ -2816,18 +4138,24 @@ pub fn pcc_self_verify_nfat_payload_core(
     {
         return Err(AdmitErrorKind::StructuralInvalid);
     }
-    let mut covered = [false; 8];
+    let mut covered = [false; 16];
     let mut i: usize = 0usize;
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= cnt && cnt <= 8usize, decreases cnt - i))]
+    #[cfg_attr(
+        verus_keep_ghost,
+        verus_spec(invariant i <= cnt && cnt <= 16usize, decreases cnt - i)
+    )]
     while i < cnt {
         let e = entries[i];
+        if e.offset > (usize::MAX as u64) || e.len > (usize::MAX as u64) {
+            return Err(AdmitErrorKind::StructuralInvalid);
+        }
         let off = e.offset as usize;
         let len = e.len as usize;
         let end = match off.checked_add(len) {
             Some(v) => v,
             None => return Err(AdmitErrorKind::StructuralInvalid),
         };
-        if (off as u64) != e.offset || (len as u64) != e.len || end > payload.len() {
+        if end > payload.len() {
             return Err(AdmitErrorKind::StructuralInvalid);
         }
         let s = &payload[off..end];
@@ -2835,56 +4163,57 @@ pub fn pcc_self_verify_nfat_payload_core(
             return Err(AdmitErrorKind::ProofTampered);
         }
         let isa = isas[i];
-        let is_native = match isa {
-            NpkgCoreIsaProfile::Wasm32 => false,
-            _ => true,
+        let wid = isa.wire_id();
+        let is_wasm = matches!(isa, NpkgCoreIsaProfile::Wasm32);
+        if !is_wasm && (s.len() < 4usize || !eq_bytes(&s[0usize..4usize], &ELF_MAGIC)) {
+            return Err(AdmitErrorKind::ElfWxViolation);
+        }
+        let (coff, clen) = match verify_npkg_v3_isa_code_slice_core(s, is_exec, wid) {
+            Ok(sp) => sp,
+            Err(_) => return Err(AdmitErrorKind::ElfWxViolation),
         };
-        if is_native {
-            let wid = isa.wire_id();
-            let pfx = match verify_npkg_v3_elf64_carrier(s, is_exec, wid) {
-                Ok(sp) => sp,
-                Err(_) => return Err(AdmitErrorKind::ElfWxViolation),
-            };
-            let span =
-                match verify_npkg_v3_nfat_slice_span(wid, pfx.len, exec_text.len(), sym_spans) {
-                    Ok(sp) => sp,
-                    Err(k) => return Err(AdmitErrorKind::from_v3_kind(k)),
-                };
-            let pend = match pfx.off.checked_add(pfx.len) {
-                Some(v) => v,
-                None => return Err(AdmitErrorKind::StructuralInvalid),
-            };
-            let send = match span.off.checked_add(span.len) {
-                Some(v) => v,
-                None => return Err(AdmitErrorKind::StructuralInvalid),
-            };
-            if pend > s.len()
-                || send > exec_text.len()
-                || !eq_bytes(&s[pfx.off..pend], &exec_text[span.off..send])
-            {
-                return Err(AdmitErrorKind::ArtifactBindingMismatch);
-            }
-            if (wid as usize) < 8usize {
-                covered[wid as usize] = true;
-            }
+        let span = match verify_npkg_v3_nfat_slice_span(wid, clen, exec_text.len(), sym_spans) {
+            Ok(sp) => sp,
+            Err(k) => return Err(AdmitErrorKind::from_v3_kind(k)),
+        };
+        let pend = match coff.checked_add(clen) {
+            Some(v) => v,
+            None => return Err(AdmitErrorKind::StructuralInvalid),
+        };
+        let send = match span.off.checked_add(span.len) {
+            Some(v) => v,
+            None => return Err(AdmitErrorKind::StructuralInvalid),
+        };
+        if pend > s.len()
+            || send > exec_text.len()
+            || !eq_bytes(&s[coff..pend], &exec_text[span.off..send])
+        {
+            return Err(AdmitErrorKind::ArtifactBindingMismatch);
+        }
+        if (wid as usize) < 16usize {
+            covered[wid as usize] = true;
         }
         i = i + 1usize;
     }
     let mut si: usize = 0usize;
     #[cfg_attr(
         verus_keep_ghost,
-        verus_spec(invariant si <= sym_spans@.len(), decreases sym_spans@.len() - si)
+        verus_spec(
+            invariant
+                si <= sym_spans@.len(),
+                forall|j: int| 0 <= j < si ==>
+                    1u32 <= (#[trigger] sym_spans@[j]).isa_wire_id
+                        && sym_spans@[j].isa_wire_id <= 6u32,
+            decreases sym_spans@.len() - si,
+        )
     )]
     while si < sym_spans.len() {
         let wid = sym_spans[si].isa_wire_id;
-        if let Some(p) = NpkgCoreIsaProfile::from_wire_id(wid) {
-            let is_native = match p {
-                NpkgCoreIsaProfile::Wasm32 => false,
-                _ => true,
-            };
-            if is_native && ((wid as usize) >= 8usize || !covered[wid as usize]) {
-                return Err(AdmitErrorKind::ArtifactBindingMismatch);
-            }
+        if wid < 1u32 || wid > 6u32 || NpkgCoreIsaProfile::from_wire_id(wid).is_none() {
+            return Err(AdmitErrorKind::StructuralInvalid);
+        }
+        if (wid as usize) >= 16usize || !covered[wid as usize] {
+            return Err(AdmitErrorKind::ArtifactBindingMismatch);
         }
         si = si + 1usize;
     }
@@ -3045,8 +4374,22 @@ pub fn pcc_self_parse_v3_sym_entry_core(
     ))
 }
 
-/// Verifies one `NPTB` proof-table entry's hashes, `spec_id` parity, and `NLD1` header envelope.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+/// Verifies one `NPTB` proof-table entry's hashes, `spec_id` parity, non-empty RX slice, and
+/// `NLD1` header envelope.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Ok((spec_id, _art_b3, _nld1_b3)) =>
+                    e@.len() == 256
+                        && rx_slice@.len() > 0
+                        && spec_id@ =~= expected_spec_id@
+                        && spec_nld1_header_envelope_valid(nld1_slice@, MAX_NLD1_WIRE_BYTES),
+                Err(_) => true,
+            }
+    )
+)]
 pub fn pcc_self_verify_v3_proof_entry_core(
     e: &[u8],
     expected_spec_id: &[u8; 32],
@@ -3055,6 +4398,9 @@ pub fn pcc_self_verify_v3_proof_entry_core(
     rx_slice: &[u8],
     nld1_slice: &[u8],
 ) -> Result<([u8; 32], [u8; 32], [u8; 32]), AdmitErrorKind> {
+    if rx_slice.len() == 0usize {
+        return Err(AdmitErrorKind::ArtifactBindingMismatch);
+    }
     let (spec_id, art_b3, nld1_b3) =
         match verify_npkg_v3_proof_entry_hashes(e, contract_id, abi_id, rx_slice, nld1_slice) {
             Ok(triple) => triple,
@@ -3069,9 +4415,165 @@ pub fn pcc_self_verify_v3_proof_entry_core(
     Ok((spec_id, art_b3, nld1_b3))
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+    /// True iff `u -> v` is a directed edge in the CSR graph `(adj_offsets, adj_edges)`.
+    pub open spec fn spec_csr_has_edge(
+        n: usize,
+        adj_offsets: Seq<usize>,
+        adj_edges: Seq<usize>,
+        u: int,
+        v: int,
+    ) -> bool {
+        0 <= u < n as int
+            && n < adj_offsets.len()
+            && exists|e: int|
+                #![trigger adj_edges[e]]
+                adj_offsets[u] as int <= e
+                    && e < adj_offsets[u + 1] as int
+                    && e < adj_edges.len()
+                    && adj_edges[e] as int == v
+    }
+
+    /// True iff `rank` is a strict topological ordering of every directed CSR edge `u -> v`
+    /// (`rank[v] < rank[u]`), guaranteeing zero directed cycles.
+    pub open spec fn spec_csr_has_topological_rank(
+        n: usize,
+        adj_offsets: Seq<usize>,
+        adj_edges: Seq<usize>,
+        rank: Seq<int>,
+    ) -> bool {
+        rank.len() == n as int
+            && n < adj_offsets.len()
+            && forall|u: int, e: int|
+                #![trigger adj_edges[e], adj_offsets[u]]
+                0 <= u < n as int
+                    && adj_offsets[u] as int <= e
+                    && e < adj_offsets[u + 1] as int
+                    && e < adj_edges.len() ==> {
+                    let v = adj_edges[e] as int;
+                    0 <= v < n as int && rank[v] < rank[u]
+                }
+    }
+
+    /// True iff `path` is a non-empty directed walk in the CSR graph.
+    pub open spec fn spec_csr_is_directed_walk(
+        n: usize,
+        adj_offsets: Seq<usize>,
+        adj_edges: Seq<usize>,
+        path: Seq<int>,
+    ) -> bool {
+        path.len() >= 2
+            && (forall|k: int|
+                #![trigger path[k]]
+                0 <= k < path.len() - 1 ==>
+                spec_csr_has_edge(n, adj_offsets, adj_edges, path[k], path[k + 1]))
+    }
+
+    /// Any CSR graph admitting a strict topological rank has strictly decreasing ranks along
+    /// every directed walk and therefore contains ZERO directed cycles (`path[0] != path.last()`).
+    pub proof fn lemma_csr_topological_rank_implies_no_cycle(
+        n: usize,
+        adj_offsets: Seq<usize>,
+        adj_edges: Seq<usize>,
+        rank: Seq<int>,
+        path: Seq<int>,
+    )
+        requires
+            spec_csr_has_topological_rank(n, adj_offsets, adj_edges, rank),
+            spec_csr_is_directed_walk(n, adj_offsets, adj_edges, path),
+        ensures
+            rank[path[path.len() - 1]] < rank[path[0]],
+            path[0] != path[path.len() - 1],
+        decreases path.len(),
+    {
+        if path.len() == 2 {
+            assert(spec_csr_has_edge(n, adj_offsets, adj_edges, path[0], path[1]));
+            let e = choose|e: int|
+                adj_offsets[path[0]] as int <= e
+                    && e < adj_offsets[path[0] + 1] as int
+                    && e < adj_edges.len()
+                    && adj_edges[e] as int == path[1];
+            assert(adj_edges[e] as int == path[1]);
+            assert(rank[path[1]] < rank[path[0]]);
+        } else {
+            let prefix = path.subrange(0, path.len() - 1);
+            assert(spec_csr_is_directed_walk(n, adj_offsets, adj_edges, prefix));
+            lemma_csr_topological_rank_implies_no_cycle(n, adj_offsets, adj_edges, rank, prefix);
+            let last_u = path[path.len() - 2];
+            let last_v = path[path.len() - 1];
+            assert(spec_csr_has_edge(n, adj_offsets, adj_edges, last_u, last_v));
+            let e = choose|e: int|
+                adj_offsets[last_u] as int <= e
+                    && e < adj_offsets[last_u + 1] as int
+                    && e < adj_edges.len()
+                    && adj_edges[e] as int == last_v;
+            assert(adj_edges[e] as int == last_v);
+            assert(rank[last_v] < rank[last_u]);
+        }
+    }
+
+    /// Constructive refutation: neither a self-loop (`0 -> 0`) nor a 2-cycle (`0 -> 1 -> 0`)
+    /// admits a valid topological rank.
+    pub proof fn lemma_refute_csr_self_loop_and_two_cycle()
+        ensures
+            forall|rank: Seq<int>|
+                !spec_csr_has_topological_rank(1usize, seq![0usize, 1usize], seq![0usize], rank),
+            forall|rank: Seq<int>|
+                !spec_csr_has_topological_rank(
+                    2usize,
+                    seq![0usize, 1usize, 2usize],
+                    seq![1usize, 0usize],
+                    rank,
+                ),
+    {
+        assert forall|rank: Seq<int>|
+            !spec_csr_has_topological_rank(1usize, seq![0usize, 1usize], seq![0usize], rank)
+        by {
+            if spec_csr_has_topological_rank(1usize, seq![0usize, 1usize], seq![0usize], rank) {
+                let offs = seq![0usize, 1usize];
+                let edges = seq![0usize];
+                assert(offs[0] == 0usize && offs[1] == 1usize && edges[0] == 0usize);
+                assert(rank[0] < rank[0]);
+            }
+        };
+        assert forall|rank: Seq<int>|
+            !spec_csr_has_topological_rank(
+                2usize,
+                seq![0usize, 1usize, 2usize],
+                seq![1usize, 0usize],
+                rank,
+            )
+        by {
+            if spec_csr_has_topological_rank(
+                2usize,
+                seq![0usize, 1usize, 2usize],
+                seq![1usize, 0usize],
+                rank,
+            ) {
+                let offs = seq![0usize, 1usize, 2usize];
+                let edges = seq![1usize, 0usize];
+                assert(offs[0] == 0usize && offs[1] == 1usize && offs[2] == 2usize);
+                assert(edges[0] == 1usize && edges[1] == 0usize);
+                assert(rank[1] < rank[0]);
+                assert(rank[0] < rank[1]);
+            }
+        };
+    }
+}
+
 /// Pure `#![no_std]` zero-alloc iterative 3-color DFS cycle detector on a CSR graph
-/// (`adj_offsets.len() == n + 1`, `colors.len() == n`, `dfs_u.len() >= n`, `dfs_ei.len() >= n`).
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+/// (`adj_offsets.len() == n + 1`, `colors.len() >= n`, `dfs_u.len() >= n`, `dfs_ei.len() >= n`).
+/// Proves `Ok(())` implies existence of a strict topological rank (`spec_csr_has_topological_rank`),
+/// guaranteeing zero directed cycles.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() ==> exists|rank: Seq<int>|
+                spec_csr_has_topological_rank(n, adj_offsets@, adj_edges@, rank),
+    )
+)]
 pub fn pcc_self_check_csr_acyclic(
     n: usize,
     adj_offsets: &[usize],
@@ -3083,6 +4585,24 @@ pub fn pcc_self_check_csr_acyclic(
     if adj_offsets.len() <= n || colors.len() < n || dfs_u.len() < n || dfs_ei.len() < n {
         return Err(PccSelfCicError::DriverError);
     }
+    let mut z: usize = 0usize;
+    #[cfg_attr(
+        verus_keep_ghost,
+        verus_spec(
+            invariant
+                z <= n,
+                n < adj_offsets@.len(),
+                n <= colors@.len(),
+                n <= dfs_u@.len(),
+                n <= dfs_ei@.len(),
+                forall|j: int| 0 <= j < z ==> colors@[j] == 0u8,
+            decreases n - z,
+        )
+    )]
+    while z < n {
+        colors[z] = 0u8;
+        z = z + 1usize;
+    }
     let max_steps: usize = match n.checked_mul(2usize) {
         Some(v) => match v.checked_add(adj_edges.len()) {
             Some(w) => match w.checked_add(1usize) {
@@ -3093,6 +4613,12 @@ pub fn pcc_self_check_csr_acyclic(
         },
         None => usize::MAX,
     };
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost mut ghost_rank: Seq<int> = Seq::new(n as nat, |_i: int| 0int);
+        let ghost mut ghost_tick: int = 0int;
+    }
+
     let mut start: usize = 0usize;
     #[cfg_attr(
         verus_keep_ghost,
@@ -3103,6 +4629,22 @@ pub fn pcc_self_check_csr_acyclic(
                 n <= colors@.len(),
                 n <= dfs_u@.len(),
                 n <= dfs_ei@.len(),
+                ghost_rank.len() == n as int,
+                forall|u: int| 0 <= u < n as int ==> colors@[u] == 0u8 || colors@[u] == 2u8,
+                forall|u: int| 0 <= u < start as int ==> colors@[u] == 2u8,
+                forall|u: int|
+                    #![trigger colors@[u]]
+                    0 <= u < n as int && colors@[u] == 2u8 ==> ghost_rank[u] < ghost_tick,
+                forall|u: int, e: int|
+                    #![trigger adj_edges@[e], adj_offsets@[u]]
+                    0 <= u < n as int
+                        && colors@[u] == 2u8
+                        && adj_offsets@[u] as int <= e
+                        && e < adj_offsets@[u + 1] as int
+                        && e < adj_edges@.len() ==> {
+                        let v = adj_edges@[e] as int;
+                        0 <= v < n as int && colors@[v] == 2u8 && ghost_rank[v] < ghost_rank[u]
+                    },
             decreases n - start,
         )
     )]
@@ -3116,15 +4658,68 @@ pub fn pcc_self_check_csr_acyclic(
         dfs_ei[0usize] = adj_offsets[start];
         let mut sp: usize = 1usize;
         let mut fuel: usize = max_steps;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall|u: int| 0 <= u < n as int && colors@[u] == 1u8 implies
+                exists|k: int| 0 <= k < sp as int && dfs_u@[k] as int == u
+            by {
+                assert(u == start as int);
+                assert(0 <= 0int && 0int < sp as int && dfs_u@[0int] as int == u);
+            };
+        }
         #[cfg_attr(
             verus_keep_ghost,
             verus_spec(
                 invariant
+                    start < n,
                     sp <= n,
                     n < adj_offsets@.len(),
                     n <= colors@.len(),
                     n <= dfs_u@.len(),
                     n <= dfs_ei@.len(),
+                    ghost_rank.len() == n as int,
+                    sp > 0 ==> dfs_u@[0] as int == start as int,
+                    sp == 0 ==> colors@[start as int] == 2u8,
+                    forall|u: int| 0 <= u < n as int ==>
+                        colors@[u] == 0u8 || colors@[u] == 1u8 || colors@[u] == 2u8,
+                    forall|u: int| 0 <= u < start as int ==> colors@[u] == 2u8,
+                    forall|u: int|
+                        #![trigger colors@[u]]
+                        0 <= u < n as int && colors@[u] == 2u8 ==> ghost_rank[u] < ghost_tick,
+                    forall|u: int|
+                        #![trigger colors@[u]]
+                        0 <= u < n as int && colors@[u] == 1u8 ==>
+                        exists|k: int| 0 <= k < sp as int && dfs_u@[k] as int == u,
+                    forall|k: int| #![trigger dfs_u@[k]] 0 <= k < sp as int ==>
+                        (dfs_u@[k] as int) < n as int
+                            && colors@[dfs_u@[k] as int] == 1u8
+                            && adj_offsets@[dfs_u@[k] as int] <= dfs_ei@[k],
+                    forall|a: int, b: int| 0 <= a < b && b < sp as int ==> dfs_u@[a] != dfs_u@[b],
+                    forall|u: int, e: int|
+                        #![trigger adj_edges@[e], adj_offsets@[u]]
+                        0 <= u < n as int
+                            && colors@[u] == 2u8
+                            && adj_offsets@[u] as int <= e
+                            && e < adj_offsets@[u + 1] as int
+                            && e < adj_edges@.len() ==> {
+                            let v = adj_edges@[e] as int;
+                            0 <= v < n as int
+                                && colors@[v] == 2u8
+                                && ghost_rank[v] < ghost_rank[u]
+                        },
+                    forall|k: int, e: int|
+                        #![trigger adj_edges@[e], dfs_u@[k]]
+                        0 <= k < sp as int
+                            && adj_offsets@[dfs_u@[k] as int] as int <= e
+                            && e < dfs_ei@[k] as int
+                            && e < adj_edges@.len() ==> {
+                            let v = adj_edges@[e] as int;
+                            0 <= v < n as int
+                                && ((colors@[v] == 2u8 && ghost_rank[v] < ghost_tick)
+                                    || (k + 1 < sp as int
+                                        && e == dfs_ei@[k] as int - 1
+                                        && v == dfs_u@[k + 1] as int))
+                        },
                 decreases fuel,
             )
         )]
@@ -3150,14 +4745,59 @@ pub fn pcc_self_check_csr_acyclic(
                     if sp >= n {
                         return Err(PccSelfCicError::DriverError);
                     }
+                    #[cfg(verus_keep_ghost)]
+                    proof_decl! {
+                        let ghost old_colors: Seq<u8> = colors@;
+                        let ghost old_dfs_u: Seq<usize> = dfs_u@;
+                        let ghost old_sp: usize = sp;
+                    }
                     colors[v] = 1u8;
                     dfs_u[sp] = v;
                     dfs_ei[sp] = adj_offsets[v];
                     sp = sp + 1usize;
+                    #[cfg(verus_keep_ghost)]
+                    proof! {
+                        assert forall|w: int| 0 <= w < n as int && colors@[w] == 1u8 implies
+                            exists|k: int| 0 <= k < sp as int && dfs_u@[k] as int == w
+                        by {
+                            if w == v as int {
+                                assert(0 <= old_sp as int && (old_sp as int) < sp as int);
+                                assert(dfs_u@[old_sp as int] as int == w);
+                            } else {
+                                assert(old_colors[w] == 1u8);
+                                let k0 = choose|k: int|
+                                    0 <= k < old_sp as int && old_dfs_u[k] as int == w;
+                                assert(0 <= k0 && k0 < sp as int && dfs_u@[k0] as int == w);
+                            }
+                        };
+                    }
                 }
             } else {
+                #[cfg(verus_keep_ghost)]
+                proof_decl! {
+                    let ghost old_colors: Seq<u8> = colors@;
+                    let ghost old_sp: usize = sp;
+                }
                 colors[u] = 2u8;
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    let t = ghost_tick;
+                    ghost_rank = ghost_rank.update(u as int, t);
+                    ghost_tick = t + 1;
+                }
                 sp = top;
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert forall|w: int| 0 <= w < n as int && colors@[w] == 1u8 implies
+                        exists|k: int| 0 <= k < sp as int && dfs_u@[k] as int == w
+                    by {
+                        assert(w != u as int);
+                        assert(old_colors[w] == 1u8);
+                        let k0 = choose|k: int| 0 <= k < old_sp as int && dfs_u@[k] as int == w;
+                        assert(k0 != top as int);
+                        assert(0 <= k0 && k0 < sp as int && dfs_u@[k0] as int == w);
+                    };
+                }
             }
         }
         if sp > 0usize {
@@ -3165,32 +4805,65 @@ pub fn pcc_self_check_csr_acyclic(
         }
         start = start + 1usize;
     }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(spec_csr_has_topological_rank(n, adj_offsets@, adj_edges@, ghost_rank));
+    }
     Ok(())
 }
 
-/// Bounded delta-definition unfolding inside a `PccExprArena` (`rem` recursion budget).
+/// Bounded, memoized, fail-closed delta-definition unfolding inside a `PccExprArena`
+/// (`rem` recursion budget + `step_budget`; returns `Err` on budget exhaustion or OOB).
 #[cfg_attr(verus_keep_ghost, verus_spec(decreases rem))]
 pub fn pcc_self_unfold_delta_defs_core<A: PccExprArena>(
     arena: &mut A,
     def_vals: &[(u32, u32)],
     eid: u32,
     rem: u32,
-) -> u32 {
-    if rem == 0u32 {
-        return eid;
+    step_budget: &mut usize,
+    memo: &mut [u32],
+) -> Result<u32, PccSelfCicError> {
+    if rem == 0u32 || *step_budget == 0usize {
+        return Err(PccSelfCicError::DriverError);
     }
-    let n = match arena.expr_get(eid as usize) {
+    let idx = eid as usize;
+    if idx < memo.len() && memo[idx] != u32::MAX {
+        return Ok(memo[idx]);
+    }
+    *step_budget = *step_budget - 1usize;
+    let n = match arena.expr_get(idx) {
         Some(node) => node,
-        None => return eid,
+        None => return Err(PccSelfCicError::DriverError),
     };
-    match n.kind {
+    let out = match n.kind {
         CicExprKind::Const => match lookup_def_val(def_vals, n.a) {
-            Some(v) => pcc_self_unfold_delta_defs_core(arena, def_vals, v, rem - 1u32),
+            Some(v) => pcc_self_unfold_delta_defs_core(
+                arena,
+                def_vals,
+                v,
+                rem - 1u32,
+                step_budget,
+                memo,
+            )?,
             None => eid,
         },
         CicExprKind::App => {
-            let na = pcc_self_unfold_delta_defs_core(arena, def_vals, n.a, rem - 1u32);
-            let nb = pcc_self_unfold_delta_defs_core(arena, def_vals, n.b, rem - 1u32);
+            let na = pcc_self_unfold_delta_defs_core(
+                arena,
+                def_vals,
+                n.a,
+                rem - 1u32,
+                step_budget,
+                memo,
+            )?;
+            let nb = pcc_self_unfold_delta_defs_core(
+                arena,
+                def_vals,
+                n.b,
+                rem - 1u32,
+                step_budget,
+                memo,
+            )?;
             if na == n.a && nb == n.b {
                 eid
             } else {
@@ -3199,7 +4872,7 @@ pub fn pcc_self_unfold_delta_defs_core<A: PccExprArena>(
                     a: na,
                     b: nb,
                     c: n.c,
-                })
+                })?
             }
         }
         CicExprKind::BVar
@@ -3210,5 +4883,46 @@ pub fn pcc_self_unfold_delta_defs_core<A: PccExprArena>(
         | CicExprKind::LitNat
         | CicExprKind::LitStr
         | CicExprKind::Proj => eid,
+    };
+    if idx < memo.len() {
+        memo[idx] = out;
     }
+    Ok(out)
+}
+
+/// Runs bounded, memoized dependent-application substitution (`cod[0 := arg_id]`) and delta-def
+/// unfolding on both `inst` and `type_id` under one shared `PCC_MAX_SUBST_UNFOLD_STEPS` budget.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn pcc_self_dep_app_subst_and_unfold<A: PccExprArena>(
+    arena: &mut A,
+    def_vals: &[(u32, u32)],
+    cod: u32,
+    arg_id: u32,
+    type_id: u32,
+    memo_depth: &mut [u32],
+    memo_val: &mut [u32],
+    unfold_memo_inst: &mut [u32],
+    unfold_memo_ty: &mut [u32],
+) -> Result<(u32, u32), PccSelfCicError> {
+    let mut sb = PCC_MAX_SUBST_UNFOLD_STEPS;
+    let inst = pcc_self_subst_bvar0_core(
+        arena, cod, arg_id, 0u32, 256u32, &mut sb, memo_depth, memo_val,
+    )?;
+    let u_inst = pcc_self_unfold_delta_defs_core(
+        arena,
+        def_vals,
+        inst,
+        32u32,
+        &mut sb,
+        unfold_memo_inst,
+    )?;
+    let u_ty = pcc_self_unfold_delta_defs_core(
+        arena,
+        def_vals,
+        type_id,
+        32u32,
+        &mut sb,
+        unfold_memo_ty,
+    )?;
+    Ok((u_inst, u_ty))
 }

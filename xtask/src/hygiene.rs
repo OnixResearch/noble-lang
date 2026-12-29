@@ -24,8 +24,8 @@ pub const UNVERIFIED_TCB_NON_WS_BYTES_CEILING: usize = 0;
 const UNVERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[];
 /// Fully Verus-verified (`verus --no-cheating`, `entire_crate=true`) `#![no_std]` TCB crates
 /// whose source files remain continuously audited for anti-line-packing
-/// (`max_code_line <= 160`, `line_packing == 0`).
-const VERUS_VERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[
+/// (`max_code_line <= 160`, `line_packing == 0`) and protected from automated hook rewriting.
+pub const VERUS_VERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[
     "crates/noble-pcc-core/src",
     "crates/noble-pcc-elf-core/src",
     "crates/noble-verified-cores/src",
@@ -33,8 +33,11 @@ const VERUS_VERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[
     "crates/noble-ssa-ast/src",
     "crates/noble-pcc/src",
     "crates/noble-witness-check/src",
-    "tools/noble-pcc-self/src",
 ];
+/// Non-Verus TCB facade directories whose source files are continuously audited for
+/// anti-line-packing (`max_code_line <= 160`, `line_packing == 0`) and protected from automated
+/// hook rewriting (honestly separated from `VERUS_VERIFIED_TCB_CRATE_SRC_DIRS`).
+pub const LINE_PACKING_AUDITED_NON_VERUS_DIRS: &[&str] = &["tools/noble-pcc-self/src"];
 /// Irreducible POSIX/Linux OS syscall shell files isolated outside the `#![no_std]` Verus-verified
 /// TCB libraries (`HostIoPort`, CLI dispatchers, `mmap`/`mprotect` RX seal). Openly disclosed,
 /// ratcheted by `audited_os_syscall_shell_prod_loc`, and statically banned from containing crypto,
@@ -487,7 +490,7 @@ fn gate1_zero_allow(root: &Path) -> Result<String, String> {
         "Found forbidden #[allow(...)] attribute in hardened TCB/compiler Rust modules",
     )?;
     Ok(
-        "1/20 Zero #[allow(...)] attributes in hardened TCB/compiler/xtask Rust modules"
+        "1/23 Zero #[allow(...)] attributes in hardened TCB/compiler/xtask Rust modules"
             .to_string(),
     )
 }
@@ -518,7 +521,7 @@ fn gate2_forbid_unsafe(root: &Path) -> Result<String, String> {
     if !missing.is_empty() {
         return Err("Missing #![forbid(unsafe_code)] in workspace crate root".to_string());
     }
-    Ok("2/20 All workspace crate roots enforce #![forbid(unsafe_code)]".to_string())
+    Ok("2/23 All workspace crate roots enforce #![forbid(unsafe_code)]".to_string())
 }
 
 // ============================================================================
@@ -791,7 +794,7 @@ fn gate3_zero_witness_deserialize(root: &Path) -> Result<String, String> {
         }
     }
     fail_on_hits(&hits, "", "Proof-witness Deserialize scan failed")?;
-    Ok("3/20 Zero Deserialize derives on proof-witness types".to_string())
+    Ok("3/23 Zero Deserialize derives on proof-witness types".to_string())
 }
 
 // ============================================================================
@@ -820,7 +823,7 @@ fn gate4_zero_join_dom_html(root: &Path) -> Result<String, String> {
     let join_dir = root.join("tools/noble-wasm-unikernel/join");
     if !join_dir.exists() {
         return Ok(
-            "4/20 Zero innerHTML/outerHTML/insertAdjacentHTML (browser /join/ UI retired)"
+            "4/23 Zero innerHTML/outerHTML/insertAdjacentHTML (browser /join/ UI retired)"
                 .to_string(),
         );
     }
@@ -842,7 +845,7 @@ fn gate4_zero_join_dom_html(root: &Path) -> Result<String, String> {
         "",
         "Found forbidden DOM HTML interpolation in tools/noble-wasm-unikernel/join/",
     )?;
-    Ok("4/20 Zero innerHTML/outerHTML/insertAdjacentHTML in /join/ peer UI".to_string())
+    Ok("4/23 Zero innerHTML/outerHTML/insertAdjacentHTML in /join/ peer UI".to_string())
 }
 
 // ============================================================================
@@ -871,7 +874,7 @@ fn gate5_loopback_and_zero_oleans(root: &Path) -> Result<String, String> {
                 .to_string(),
         );
     }
-    Ok("5/20 Loopback-only WAN guard active & 0 .olean files in proofs/".to_string())
+    Ok("5/23 Loopback-only WAN guard active & 0 .olean files in proofs/".to_string())
 }
 
 // ============================================================================
@@ -1075,7 +1078,7 @@ fn gate6_lean_proofs_and_flake_sync(root: &Path) -> Result<String, String> {
         "Canonical Lean sorry/admit/native_decide/bv_decide scan failed",
     )?;
     Ok(
-        "6/20 Zero non-comment sorry/admit/native_decide/bv_decide across ALL Lean proofs in verification/gpu-lower/proofs/"
+        "6/23 Zero non-comment sorry/admit/native_decide/bv_decide across ALL Lean proofs in verification/gpu-lower/proofs/"
             .to_string(),
     )
 }
@@ -1089,7 +1092,7 @@ fn gate7_mneme_vault(root: &Path) -> Result<String, String> {
         eprintln!("{err}");
         return Err("Mneme vault hygiene gate failed".to_string());
     }
-    Ok("7/20 Mneme vault hygiene gate clean".to_string())
+    Ok("7/23 Mneme vault hygiene gate clean".to_string())
 }
 
 // ============================================================================
@@ -1156,7 +1159,7 @@ fn gate8_zero_synthetic_verified(root: &Path) -> Result<String, String> {
         "Untrusted noble-lower/noble-research must NEVER fabricate independent_kernel_verified: true",
     )?;
     Ok(
-        "8/20 Zero synthetic independent_kernel_verified: true in untrusted crates/noble-lower/src/"
+        "8/23 Zero synthetic independent_kernel_verified: true in untrusted crates/noble-lower/src/"
             .to_string(),
     )
 }
@@ -1175,7 +1178,7 @@ fn gate9_agents_md_size(root: &Path) -> Result<String, String> {
         ));
     }
     Ok(format!(
-        "9/20 AGENTS.md rule-size ratchet clean ({bytes} <= 22,000 bytes)"
+        "9/23 AGENTS.md rule-size ratchet clean ({bytes} <= 22,000 bytes)"
     ))
 }
 
@@ -1383,12 +1386,35 @@ fn count_top_level_items_on_code_line(code_line: &str) -> usize {
     count
 }
 
-fn measure_file_tcb_integrity(src: &str) -> (usize, usize, usize) {
+fn is_single_line_mod_reexport(code_line: &str) -> bool {
+    let trimmed = code_line.trim();
+    let Some(after_mod) = trimmed
+        .strip_prefix("pub mod ")
+        .or_else(|| trimmed.split("pub mod ").nth(1))
+    else {
+        return false;
+    };
+    let Some((mod_name, rest)) = after_mod.split_once(';') else {
+        return false;
+    };
+    let mod_name = mod_name.trim();
+    if mod_name.is_empty() || !mod_name.bytes().all(is_ascii_ident_byte) {
+        return false;
+    }
+    let expected_reexport = format!("pub use {mod_name}::*;");
+    rest.trim() == expected_reexport
+}
+
+fn measure_file_tcb_integrity_with_limit(
+    src: &str,
+    max_stmt_semicolons: usize,
+) -> (usize, usize, usize) {
     let classes = rust_byte_classes(src);
     let bytes = src.as_bytes();
     let mut non_ws_bytes = 0usize;
     let mut violations = 0usize;
     let mut max_code_len = 0usize;
+    let mut bracket_depth = 0usize;
 
     let mut line_start = 0usize;
     let mut in_doc_attr = false;
@@ -1429,16 +1455,29 @@ fn measure_file_tcb_integrity(src: &str) -> (usize, usize, usize) {
         if !is_doc_line {
             let mut has_code = false;
             let mut has_literal = false;
+            let mut in_lit_span = false;
+            let mut stmt_semicolons = 0usize;
             let mut code_only = String::new();
+            let mut collapsed_code = String::new();
             for idx in line_start..line_end {
                 match classes[idx] {
                     ByteClass::Code => {
+                        in_lit_span = false;
                         let b = bytes[idx];
                         if !b.is_ascii_whitespace() {
                             non_ws_bytes += 1;
                             has_code = true;
                         }
+                        match b {
+                            b'[' => bracket_depth = bracket_depth.saturating_add(1),
+                            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                            b';' if bracket_depth == 0 => {
+                                stmt_semicolons = stmt_semicolons.saturating_add(1);
+                            }
+                            _ => {}
+                        }
                         code_only.push(b as char);
+                        collapsed_code.push(b as char);
                     }
                     ByteClass::Literal => {
                         let b = bytes[idx];
@@ -1447,23 +1486,35 @@ fn measure_file_tcb_integrity(src: &str) -> (usize, usize, usize) {
                         }
                         has_literal = true;
                         code_only.push(' ');
+                        if !in_lit_span {
+                            collapsed_code.push_str("\"\"");
+                            in_lit_span = true;
+                        }
                     }
                     ByteClass::Comment => {
+                        in_lit_span = false;
                         code_only.push(' ');
                     }
                 }
             }
             if has_code {
-                let eff_len = line_str.trim_end().chars().count();
-                if !has_literal {
-                    if eff_len > max_code_len {
-                        max_code_len = eff_len;
-                    }
-                    if eff_len > TCB_MAX_CODE_LINE_LEN {
-                        violations += 1;
-                    }
+                // On literal-free lines, measure the full trimmed line; on lines containing a
+                // string/char literal, measure with each literal span collapsed to `""` so long
+                // diagnostic strings stay allowed while code packing alongside a literal is caught.
+                let eff_len = if !has_literal {
+                    line_str.trim_end().chars().count()
+                } else {
+                    collapsed_code.trim_end().chars().count()
+                };
+                if eff_len > max_code_len {
+                    max_code_len = eff_len;
                 }
-                if count_top_level_items_on_code_line(&code_only) >= 2 {
+                if eff_len > TCB_MAX_CODE_LINE_LEN {
+                    violations += 1;
+                }
+                let packed_stmts = stmt_semicolons > max_stmt_semicolons
+                    && !is_single_line_mod_reexport(&code_only);
+                if count_top_level_items_on_code_line(&code_only) >= 2 || packed_stmts {
                     violations += 1;
                 }
             }
@@ -1478,6 +1529,16 @@ fn measure_file_tcb_integrity(src: &str) -> (usize, usize, usize) {
     (non_ws_bytes, violations, max_code_len)
 }
 
+pub fn measure_file_tcb_integrity(src: &str) -> (usize, usize, usize) {
+    measure_file_tcb_integrity_with_limit(src, 1)
+}
+
+fn is_verus_ghost_unit_proof_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name.starts_with("unit_proofs_") && name.ends_with(".rs"))
+}
+
 pub(crate) fn measure_tcb_integrity_metrics(
     root: &Path,
 ) -> Result<(usize, usize, usize, usize), String> {
@@ -1489,12 +1550,18 @@ pub(crate) fn measure_tcb_integrity_metrics(
     for (count_non_ws, dirs) in [
         (true, UNVERIFIED_TCB_CRATE_SRC_DIRS),
         (false, VERUS_VERIFIED_TCB_CRATE_SRC_DIRS),
+        (false, LINE_PACKING_AUDITED_NON_VERUS_DIRS),
     ] {
         for &rel_dir in dirs {
             for file in collect_rs_under(&root.join(rel_dir))? {
                 let src = fs::read_to_string(&file)
                     .map_err(|e| format!("failed reading {}: {e}", file.display()))?;
-                let (nw, v, ml) = measure_file_tcb_integrity(&src);
+                let max_semis = if is_verus_ghost_unit_proof_file(&file) {
+                    5
+                } else {
+                    1
+                };
+                let (nw, v, ml) = measure_file_tcb_integrity_with_limit(&src, max_semis);
                 if count_non_ws {
                     if rel_dir == "crates/noble-pcc/src" {
                         pcc_non_ws = pcc_non_ws.saturating_add(nw);
@@ -1505,6 +1572,15 @@ pub(crate) fn measure_tcb_integrity_metrics(
                 max_code_line = max_code_line.max(ml);
             }
         }
+    }
+
+    for &rel_file in AUDITED_OS_SYSCALL_SHELL_FILES {
+        let full = root.join(rel_file);
+        let src = fs::read_to_string(&full)
+            .map_err(|e| format!("failed reading audited OS syscall shell {rel_file}: {e}"))?;
+        let (_nw, v, ml) = measure_file_tcb_integrity(&src);
+        total_violations = total_violations.saturating_add(v);
+        max_code_line = max_code_line.max(ml);
     }
 
     Ok((pcc_non_ws, total_non_ws, total_violations, max_code_line))
@@ -1555,7 +1631,7 @@ fn gate10_pcc_prod_loc(root: &Path) -> Result<String, String> {
     }
 
     Ok(format!(
-        "10/20 Unverified Rust TCB production-LOC, non-ws-byte, audited OS syscall shell & anti-line-packing ratchets clean ({pcc_summary}; unverified_tcb_prod_loc={unverified_total} <= {UNVERIFIED_TCB_PROD_LOC_CEILING}; non_ws_bytes={unverified_non_ws} <= {UNVERIFIED_TCB_NON_WS_BYTES_CEILING}; audited_os_syscall_shell_prod_loc={os_shell_loc} <= {AUDITED_OS_SYSCALL_SHELL_PROD_LOC_CEILING}; line_packing=0, max_code_line={max_code_line} <= {TCB_MAX_CODE_LINE_LEN})"
+        "10/23 Unverified Rust TCB production-LOC, non-ws-byte, audited OS syscall shell & anti-line-packing ratchets clean ({pcc_summary}; unverified_tcb_prod_loc={unverified_total} <= {UNVERIFIED_TCB_PROD_LOC_CEILING}; non_ws_bytes={unverified_non_ws} <= {UNVERIFIED_TCB_NON_WS_BYTES_CEILING}; audited_os_syscall_shell_prod_loc={os_shell_loc} <= {AUDITED_OS_SYSCALL_SHELL_PROD_LOC_CEILING}; line_packing=0, max_code_line={max_code_line} <= {TCB_MAX_CODE_LINE_LEN})"
     ))
 }
 
@@ -1990,7 +2066,7 @@ fn gate11_zero_posix(root: &Path) -> Result<String, String> {
         }
     }
     Ok(format!(
-        "11/20 Zero-POSIX core source/header/tree ban & 3-target freestanding C99 compile clean ({lock_closure} lock closure crates)"
+        "11/23 Zero-POSIX core source/header/tree ban & 3-target freestanding C99 compile clean ({lock_closure} lock closure crates)"
     ))
 }
 
@@ -2038,7 +2114,7 @@ fn gate12_js_website_closure(root: &Path) -> Result<String, String> {
         )
     })?;
     Ok(format!(
-        "12/20 JavaScript stop-adding & website-closure ratchet clean ({} <= {MJS_CEILING} tracked .mjs files; 100% inside docs/website-js-closure.json ({} entries))",
+        "12/23 JavaScript stop-adding & website-closure ratchet clean ({} <= {MJS_CEILING} tracked .mjs files; 100% inside docs/website-js-closure.json ({} entries))",
         tracked.len(),
         allowed.len()
     ))
@@ -2181,7 +2257,7 @@ fn gate13_hardcoded_nix_store(root: &Path) -> Result<String, String> {
     )?;
 
     Ok(format!(
-        "13/20 Hardcoded /nix/store/ pure-sandbox ratchet clean (0 unallowlisted /nix/store/<hash> paths, 0 in crates/noble-pcc/src/, 0 POSIX/coreutils store paths ({total_hits} <= {allowlist_total} legacy/pinned hits across {matched_files}/{} allowlisted files))",
+        "13/23 Hardcoded /nix/store/ pure-sandbox ratchet clean (0 unallowlisted /nix/store/<hash> paths, 0 in crates/noble-pcc/src/, 0 POSIX/coreutils store paths ({total_hits} <= {allowlist_total} legacy/pinned hits across {matched_files}/{} allowlisted files))",
         allowlist.len()
     ))
 }
@@ -2232,18 +2308,15 @@ pub fn check_script_ratchet_entries(
         let by_shebang = first_line
             .as_deref()
             .is_some_and(has_bash_or_python_shebang);
-        if !by_ext && !by_shebang {
-            continue;
-        }
+        let reason = match (by_ext, by_shebang) {
+            (true, true) => "extension+shebang",
+            (true, false) => "extension",
+            (false, true) => "shebang",
+            (false, false) => continue,
+        };
         if allowlist.contains(path.as_str()) {
             allowed_found += 1;
         } else {
-            let reason = match (by_ext, by_shebang) {
-                (true, true) => "extension+shebang",
-                (true, false) => "extension",
-                (false, true) => "shebang",
-                (false, false) => unreachable!(),
-            };
             violations.push(format!(
                 "E_UNALLOWLISTED_SCRIPT: {path} ({reason}; port to pure-Rust `cargo xtask`)"
             ));
@@ -2261,7 +2334,7 @@ fn gate14_zero_bash_python_scripts(root: &Path) -> Result<String, String> {
     let entries = collect_tracked_first_lines(root)?;
     match check_script_ratchet_entries(&entries) {
         Ok(allowed_found) => Ok(format!(
-            "14/20 Zero Bash/Python scripts ratchet clean ({allowed_found} <= {} approved allowlist scripts, 0 unallowlisted)",
+            "14/23 Zero Bash/Python scripts ratchet clean ({allowed_found} <= {} approved allowlist scripts, 0 unallowlisted)",
             APPROVED_SCRIPT_ALLOWLIST.len()
         )),
         Err(violations) => fail_with_violations(
@@ -3183,7 +3256,7 @@ fn gate15_lean_anti_bypass_and_import_graph(root: &Path) -> Result<String, Strin
     )?;
 
     Ok(format!(
-        "15/20 Whole-library Lean anti-bypass & import-graph lint clean ({} .lean files, 0 bypass attrs/unsafe/init, {allowlisted_partial_total} <= {partial_allowlist_total} allowlisted tactic partial decls, {} local import edges, 0 broken imports, 0 cycles, import-graph roots={}, unregistered-unimported={}, isolated={}; supplementary CI defense-in-depth alongside triple-kernel Lean 4.35 + nanoda_bin 8 MiB + con-ron + leanchecker-paranoid)",
+        "15/23 Whole-library Lean anti-bypass & import-graph lint clean ({} .lean files, 0 bypass attrs/unsafe/init, {allowlisted_partial_total} <= {partial_allowlist_total} allowlisted tactic partial decls, {} local import edges, 0 broken imports, 0 cycles, import-graph roots={}, unregistered-unimported={}, isolated={}; supplementary CI defense-in-depth alongside triple-kernel Lean 4.35 + nanoda_bin 8 MiB + con-ron + leanchecker-paranoid)",
         graph.total_modules,
         graph.local_import_edges,
         graph.unimported_modules.len(),
@@ -3199,7 +3272,7 @@ fn gate15_lean_anti_bypass_and_import_graph(root: &Path) -> Result<String, Strin
 fn gate16_docs_sync(root: &Path) -> Result<String, String> {
     match crate::public_release::check_docs_sync_at(root, PCC_PROD_LOC_CEILING) {
         Ok((metrics, checked_docs)) => Ok(format!(
-            "16/20 Docs sync & zero private-leak hygiene clean ({checked_docs} docs checked, Verus {}/{} obligations / {} spec_fns / {} consts, {} .lean files, noble-pcc ceiling {})",
+            "16/23 Docs sync & zero private-leak hygiene clean ({checked_docs} docs checked, Verus {}/{} obligations / {} spec_fns / {} consts, {} .lean files, noble-pcc ceiling {})",
             metrics.verus_obligations,
             metrics.verus_obligations,
             metrics.verus_spec_fns,
@@ -3234,7 +3307,7 @@ fn gate17_admission_binding(root: &Path) -> Result<String, String> {
         )
     })?;
     Ok(format!(
-        "17/20 .npkg v3 admission binding clean ({summary})"
+        "17/23 .npkg v3 admission binding clean ({summary})"
     ))
 }
 
@@ -3254,7 +3327,7 @@ fn gate18_proof_attachment_and_ratchet(root: &Path) -> Result<String, String> {
         ));
     }
     Ok(format!(
-        "18/20 Proof-attachment & unit-test-to-proof migration ratchet clean (src_unit_tests={}/{}, {} verus crates / {} files clean, {} ledger entries verified)",
+        "18/23 Proof-attachment & unit-test-to-proof migration ratchet clean (src_unit_tests={}/{}, {} verus crates / {} files clean, {} ledger entries verified)",
         report.actual_src_unit_tests,
         report.max_src_unit_tests,
         report.verus_crates_audited,
@@ -3387,7 +3460,7 @@ fn gate19_tools_sprawl_ratchet(root: &Path) -> Result<String, String> {
     }
 
     Ok(format!(
-        "19/20 tools/ & workflows/ sprawl downward ceiling ratchet clean (tools_dirs={} <= {TOOLS_DIR_CEILING}, tools_crate_manifests={} <= {TOOLS_CRATE_MANIFEST_CEILING}, workflows={workflow_ncls} <= {WORKFLOW_NCL_CEILING}, workflows_nested={workflow_nested_ncls} <= {WORKFLOW_NESTED_NCL_CEILING})",
+        "19/23 tools/ & workflows/ sprawl downward ceiling ratchet clean (tools_dirs={} <= {TOOLS_DIR_CEILING}, tools_crate_manifests={} <= {TOOLS_CRATE_MANIFEST_CEILING}, workflows={workflow_ncls} <= {WORKFLOW_NCL_CEILING}, workflows_nested={workflow_nested_ncls} <= {WORKFLOW_NESTED_NCL_CEILING})",
         top_dirs.len(),
         crate_manifests.len(),
     ))
@@ -3396,7 +3469,7 @@ fn gate19_tools_sprawl_ratchet(root: &Path) -> Result<String, String> {
 fn gate20_proof_sync_drift(root: &Path) -> Result<String, String> {
     let summary = crate::proof_sync::check_proof_sync_gate(root)?;
     Ok(format!(
-        "20/21 Cryptographic proof-sync drift gate clean ({} invariants verified: http1={} B, dns={} B, r5_composed={} B)",
+        "20/23 Cryptographic proof-sync drift gate clean ({} invariants verified: http1={} B, dns={} B, r5_composed={} B)",
         summary.checked_invariants,
         summary.http1_len,
         summary.dns_len,
@@ -3619,7 +3692,7 @@ fn gate21_single_executable_container_ratchet(root: &Path) -> Result<String, Str
     }
 
     Ok(format!(
-        "21/21 Single-executable-container (.npkg v3 only) & zero-secondary-format ratchet clean (0 .nsto files, {checked_code_files} code files scanned, 0 unwitnessed TLB flushes, 0 PIN-ONLY W^X seals, Verus + Lean 4.35 proofs attached; nsto_files={nsto_files})"
+        "21/23 Single-executable-container (.npkg v3 only) & zero-secondary-format ratchet clean (0 .nsto files, {checked_code_files} code files scanned, 0 unwitnessed TLB flushes, 0 PIN-ONLY W^X seals, Verus + Lean 4.35 proofs attached; nsto_files={nsto_files})"
     ))
 }
 
@@ -3631,7 +3704,7 @@ pub fn run_check_tcb_hygiene(args: &[String]) -> Result<(), String> {
     if parse_no_args_help(
         args,
         "check-tcb-hygiene",
-        "Usage: cargo xtask check-tcb-hygiene\n\nRuns all 21 permanent static TCB hygiene, anti-regression, admission-binding, docs-sync, proof-attachment, tools-sprawl, proof-sync & single-executable-container ratchet gates (supplementary CI defense-in-depth alongside triple-kernel Lean 4.35 replay).",
+        "Usage: cargo xtask check-tcb-hygiene\n\nRuns all 23 permanent static TCB hygiene, anti-regression, admission-binding, docs-sync, proof-attachment, tools-sprawl, proof-sync, single-executable-container, monotonic ratchet & Ouroboros self-host gates (supplementary CI defense-in-depth alongside triple-kernel Lean 4.35 replay).",
     )? {
         return Ok(());
     }

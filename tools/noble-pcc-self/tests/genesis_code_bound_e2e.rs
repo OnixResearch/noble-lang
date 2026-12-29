@@ -38,7 +38,7 @@ use noble_pcc_self::types::{
     AdmitAuth, AdmitDecision, AdmitErrorKind, AdmitPolicy, ExpectedStatement, GenesisCodeBinding,
     MinimalBaseCheckpoint, MinimalIsaProfile, E_NPKG_V3_BINDING_REQUIRED,
     E_NPKG_V3_CODE_BINDING_MISMATCH, E_NPKG_V3_CODE_NOT_REFERENCED,
-    E_NPKG_V3_MEANING_CLOSURE_MISMATCH, E_NPKG_V3_UNBOUND_STATEMENT,
+    E_NPKG_V3_MEANING_CLOSURE_MISMATCH, E_NPKG_V3_UNAUTHENTICATED, E_NPKG_V3_UNBOUND_STATEMENT,
     E_RELEASE_DEV_KEY_FORBIDDEN, E_SECONDARY_CONTAINER_FORBIDDEN,
 };
 use noble_pcc_self::{canonical_admit_code_bound_genesis, canonical_admit_core};
@@ -422,7 +422,9 @@ fn build_code_bound_nld1(
 
     let wire = b.seal();
     let dec = decode_nld1_wire(&wire).expect("decode valid code-bound nld1");
-    let stmt = ExpectedStatement::from_canonical_blake3(compute_canonical_expr_blake3(&dec, stmt_ty));
+    let stmt = ExpectedStatement::from_canonical_blake3(
+        compute_canonical_expr_blake3(&dec, stmt_ty).expect("canonical stmt hash"),
+    );
     (wire, stmt)
 }
 
@@ -442,7 +444,9 @@ fn build_decoy_unreferenced_nld1(code_def_name: &str, bytes: &[u8], thm_name: &s
 
     let wire = b.seal();
     let dec = decode_nld1_wire(&wire).expect("decode decoy nld1");
-    let stmt = ExpectedStatement::from_canonical_blake3(compute_canonical_expr_blake3(&dec, p_ty));
+    let stmt = ExpectedStatement::from_canonical_blake3(
+        compute_canonical_expr_blake3(&dec, p_ty).expect("canonical decoy hash"),
+    );
     (wire, stmt)
 }
 
@@ -708,11 +712,12 @@ fn genesis_positive_keyless_and_lms_v3_admission() {
         fuel: 64,
     };
 
-    // 1. KeylessPinnedSpec Genesis admission -> Ok(GenesisAdmitted)
+    // 1. KeylessPinnedSpec Genesis admission (all 3 pins non-zero & matching) -> Ok(GenesisAdmitted)
+    let structure = verify_npkg_v3_structure(&npkg).expect("parse v3 envelope");
     let auth_keyless = AdmitAuth::KeylessPinnedSpec {
         expected_spec_id: spec_id,
-        expected_exec_text_blake3: None,
-        expected_artifact_blake3: None,
+        expected_exec_text_blake3: structure.signing_inputs.exec_text_blake3,
+        expected_artifact_blake3: structure.signing_inputs.artifact_blake3,
     };
     let admitted = canonical_admit_code_bound_genesis(&npkg, &auth_keyless, &policy, &bindings)
         .expect("Genesis code-bound admission must succeed");
@@ -730,7 +735,6 @@ fn genesis_positive_keyless_and_lms_v3_admission() {
     assert!(sym.witness().single_container_npkg_v3());
 
     // 2. Non-dev-CI SP 800-208 LMS v3 Genesis admission -> Ok(GenesisAdmitted)
-    let structure = verify_npkg_v3_structure(&npkg).expect("parse v3 envelope");
     let msg = canonical_v3_signing_message(&structure.signing_inputs);
     let (pk, sig) = build_h5_lms_key_and_sig([0x42u8; 16], [0x55u8; 32], 3, &msg);
     assert!(!is_dev_ci_pubkey_wire(&pk));
@@ -803,10 +807,11 @@ fn genesis_negative_controls_all_fail_closed() {
             expected_meaning_closure_blake3: expected_closure,
         },
     );
+    let structure = verify_npkg_v3_structure(&npkg).expect("parse v3 envelope");
     let auth = AdmitAuth::KeylessPinnedSpec {
         expected_spec_id: spec_id,
-        expected_exec_text_blake3: None,
-        expected_artifact_blake3: None,
+        expected_exec_text_blake3: structure.signing_inputs.exec_text_blake3,
+        expected_artifact_blake3: structure.signing_inputs.artifact_blake3,
     };
     let policy = AdmitPolicy {
         base_checkpoint: &base,
@@ -815,6 +820,69 @@ fn genesis_negative_controls_all_fail_closed() {
         limits: default_limits(),
         fuel: 64,
     };
+
+    // Negative 0 (P1-B1): Unauthenticated / zero-pin KeylessPinnedSpec -> E_NPKG_V3_UNAUTHENTICATED
+    for bad_auth in [
+        AdmitAuth::KeylessPinnedSpec {
+            expected_spec_id: [0u8; 32],
+            expected_exec_text_blake3: structure.signing_inputs.exec_text_blake3,
+            expected_artifact_blake3: structure.signing_inputs.artifact_blake3,
+        },
+        AdmitAuth::KeylessPinnedSpec {
+            expected_spec_id: spec_id,
+            expected_exec_text_blake3: [0u8; 32],
+            expected_artifact_blake3: structure.signing_inputs.artifact_blake3,
+        },
+        AdmitAuth::KeylessPinnedSpec {
+            expected_spec_id: spec_id,
+            expected_exec_text_blake3: structure.signing_inputs.exec_text_blake3,
+            expected_artifact_blake3: [0u8; 32],
+        },
+    ] {
+        let err = canonical_admit_code_bound_genesis(&npkg, &bad_auth, &policy, &bindings)
+            .expect_err("zero pin in KeylessPinnedSpec must fail with Unauthenticated");
+        assert_eq!(err.kind, AdmitErrorKind::Unauthenticated);
+        assert_eq!(err.code, E_NPKG_V3_UNAUTHENTICATED);
+    }
+
+    // Negative 0b (P1-B1): Stripped-symbol package (consumer expects 2 symbols, pkg ships 1) -> REJECTED!
+    {
+        let extra_key = ("x86_64-baseline".to_string(), "k1_stripped".to_string());
+        let mut stmts2 = stmts.clone();
+        stmts2.insert(extra_key.clone(), expected_stmt);
+        let mut bindings2 = bindings.clone();
+        bindings2.insert(
+            extra_key.clone(),
+            GenesisCodeBinding {
+                code_def_name: "k1_code".to_string(),
+                expected_meaning_closure_blake3: expected_closure,
+            },
+        );
+        let pol2 = AdmitPolicy {
+            expected_statements: Some(&stmts2),
+            ..policy.clone()
+        };
+        let err = canonical_admit_code_bound_genesis(&npkg, &auth, &pol2, &bindings2)
+            .expect_err("stripped symbol missing from package must fail statement cardinality");
+        assert_eq!(err.kind, AdmitErrorKind::UnboundStatement);
+
+        // Extra binding with matching statement count -> BindingRequired
+        let err = canonical_admit_code_bound_genesis(&npkg, &auth, &policy, &bindings2)
+            .expect_err("extra expected code binding must fail cardinality");
+        assert_eq!(err.kind, AdmitErrorKind::BindingRequired);
+
+        // Extra symbol spec pin -> SpecIdMismatch
+        let mut spec_map2 = BTreeMap::new();
+        spec_map2.insert(key.clone(), spec_id);
+        spec_map2.insert(extra_key, spec_id);
+        let pol_spec2 = AdmitPolicy {
+            expected_symbol_spec_ids: Some(&spec_map2),
+            ..policy.clone()
+        };
+        let err = canonical_admit_code_bound_genesis(&npkg, &auth, &pol_spec2, &bindings)
+            .expect_err("extra expected_symbol_spec_ids must fail cardinality");
+        assert_eq!(err.kind, AdmitErrorKind::SpecIdMismatch);
+    }
 
     // Negative 1: Missing code binding -> E_NPKG_V3_BINDING_REQUIRED
     let empty_bindings = BTreeMap::new();
@@ -840,8 +908,19 @@ fn genesis_negative_controls_all_fail_closed() {
     let tampered_code = [0x48u8, 0x31, 0xc0, 0x90];
     let npkg_tampered_byte =
         build_single_sym_npkg_v3(spec_id, "k0", &tampered_code, "thm_k0_ok", &impl_nld1);
-    let err = canonical_admit_code_bound_genesis(&npkg_tampered_byte, &auth, &policy, &bindings)
-        .expect_err("tampered symbol byte must fail");
+    let tamper_struct = verify_npkg_v3_structure(&npkg_tampered_byte).expect("tampered struct");
+    let auth_tampered_pins = AdmitAuth::KeylessPinnedSpec {
+        expected_spec_id: spec_id,
+        expected_exec_text_blake3: tamper_struct.signing_inputs.exec_text_blake3,
+        expected_artifact_blake3: tamper_struct.signing_inputs.artifact_blake3,
+    };
+    let err = canonical_admit_code_bound_genesis(
+        &npkg_tampered_byte,
+        &auth_tampered_pins,
+        &policy,
+        &bindings,
+    )
+    .expect_err("tampered symbol byte must fail");
     assert_eq!(err.kind, AdmitErrorKind::CodeBindingMismatch);
     assert_eq!(err.code, E_NPKG_V3_CODE_BINDING_MISMATCH);
 

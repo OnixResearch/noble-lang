@@ -1025,7 +1025,7 @@ jobs:
       - run: cargo xtask verify-pqc-ci --mode proof-boundaries
 
   lattice-workflow-dag-gate:
-    name: Typed Nickel Lattice DAG Gates (anneal-certify-pipeline + generic-synth-spec-breaker + step3-build-admit-kvm)
+    name: Typed Nickel Lattice DAG Gates (pre-commit + surviving workflows/*.ncl)
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, linux, x64, lattice]
     timeout-minutes: 120
@@ -1035,46 +1035,32 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build release noble-pcc, noble-lower, and noble-synth-check binaries for Lattice DAG
-        run: cargo build --locked --release -p noble-pcc -p noble-lower --bins
-
-      - name: Check pre-commit and release workflow definitions
+      - name: Validate workflows/pre-commit.ncl (Nickel typecheck/export + Lattice import/lint/sim)
         run: |
           set -euo pipefail
-          for dag in workflows/pre-commit.ncl workflows/noble-v1-release-gate.ncl; do
+          nickel typecheck workflows/pre-commit.ncl
+          nickel export workflows/pre-commit.ncl > /dev/null
+          lattice import --check workflows/pre-commit.ncl
+          lattice lint --strict workflows/pre-commit.ncl
+          lattice sim --all-branches workflows/pre-commit.ncl
+
+      - name: Typecheck and export surviving Lattice Nickel workflow libraries and DAGs
+        run: |
+          set -euo pipefail
+          for lib in workflows/lib/common.ncl workflows/shared.ncl; do
+            nickel typecheck "$lib"
+          done
+          for dag in \
+            workflows/noble-chaoscontrol-dst.ncl \
+            workflows/noble-ddc-bootstrap.ncl \
+            workflows/noble-minimal-tcb.ncl \
+            workflows/noble-rtl-equiv.ncl \
+            workflows/noble-self-dogfood-100x-rsi.ncl \
+            workflows/noble-stage0-verify.ncl \
+            workflows/noble-v1-release-gate.ncl \
+            workflows/noble-v3-foundry.ncl \
+            workflows/noble-vein-audit.ncl \
+            workflows/noble-vein-proof-index.ncl; do
             nickel typecheck "$dag"
             nickel export "$dag" > /dev/null
           done
-
-      - name: Typecheck, export, import, and inspect authority of Anneal+Noble Certification Pipeline Lattice DAG (workflows/anneal-certify-pipeline.ncl)
-        run: |
-          set -euo pipefail
-          nickel typecheck workflows/anneal-certify-pipeline.ncl
-          nickel export workflows/anneal-certify-pipeline.ncl > /dev/null
-          LDIR="$(mktemp -d)"
-          trap 'rm -rf "$LDIR"' EXIT
-          lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" --init
-          lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" import workflows/anneal-certify-pipeline.ncl
-          lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" authority inspect noble-anneal-certify-pipeline
-
-      - name: Typecheck, export, import, and inspect authority of Generic AI Synthesis Funnel Lattice DAG (workflows/generic-synth-spec-breaker.ncl)
-        run: |
-          set -euo pipefail
-          nickel typecheck workflows/generic-synth-spec-breaker.ncl
-          nickel export workflows/generic-synth-spec-breaker.ncl > /dev/null
-          LDIR="$(mktemp -d)"
-          trap 'rm -rf "$LDIR"' EXIT
-          lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" --init
-          lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" import workflows/generic-synth-spec-breaker.ncl
-          lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" authority inspect noble-generic-synth-spec-breaker
-
-      - name: Typecheck, export, import, and inspect authority of Step 3 Lattice Nickel DAG
-        run: |
-          set -euo pipefail
-          nickel typecheck workflows/step3-build-admit-kvm.ncl
-          nickel export workflows/step3-build-admit-kvm.ncl > /dev/null
-          LDIR="$(mktemp -d)"
-          trap 'rm -rf "$LDIR"' EXIT
-          lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" --init
-          lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" import workflows/step3-build-admit-kvm.ncl
-          lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" authority inspect noble-step3-build-admit-kvm

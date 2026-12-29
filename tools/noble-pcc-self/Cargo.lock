@@ -93,11 +93,12 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "noble-isa-lap",
+ "noble-os-port",
  "noble-pcc",
  "noble-pcc-core",
  "noble-pcc-elf-core",
- "noble-research",
  "noble-ssa",
+ "noble-store-core",
  "noble-verified-cores",
  "noble-verify-core",
  "noble-verify-ext",
@@ -106,16 +107,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "noble-os-port"
+version = "0.1.0"
+dependencies = [
+ "noble-verify-core",
+]
+
+[[package]]
 name = "noble-pcc"
 version = "0.1.0"
 dependencies = [
- "blake3",
- "noble-pcc-core",
+ "noble-os-port",
  "noble-pcc-elf-core",
  "noble-ssa-ast",
  "noble-verify-core",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -140,17 +145,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "noble-research"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "noble-ssa",
- "noble-verified-cores",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "noble-ssa"
 version = "0.1.0"
 dependencies = [
@@ -165,8 +159,19 @@ dependencies = [
 name = "noble-ssa-ast"
 version = "0.1.0"
 dependencies = [
- "blake3",
  "noble-pcc-elf-core",
+]
+
+[[package]]
+name = "noble-store-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "noble-verified-cores",
+ "noble-verify-core",
+ "noble-verify-ext",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -177,7 +182,6 @@ version = "0.1.0"
 name = "noble-verify-core"
 version = "0.1.0"
 dependencies = [
- "blake3",
  "noble-pcc-elf-core",
 ]
 

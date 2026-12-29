@@ -35,7 +35,7 @@ Consolidated every Noble pre-commit hook into a single typed Lattice Nickel DAG 
 * `cargo --offline test -p xtask --test hooks_pre_commit`: `4/4` PASS.
 * `cargo --offline run -p xtask -- check-tcb-hygiene`: `23/23` `ALL_TCB_HYGIENE_GATES_PASSED`.
 * `cargo --offline run -p xtask -- ratchet-scorecard --check-monotonic-against origin/main`: `25/25` PASS (`workflows_ncl=12 <= 12`).
-* Live `git commit` executed end-to-end through `.git/hooks/pre-commit` -> `lattice pre-commit` -> `workflows/pre-commit.ncl` (exercising Step 1 staged workflow lint/sim + Step 2 `hygiene`, `vein-fixpoint-and-rust-gates`, `ratchet-monotonic-gate`, and `mneme-vault-hygiene-gate` concurrently).
+* Live `git commit` executed end-to-end through `.git/hooks/pre-commit` -> `lattice pre-commit` -> `workflows/pre-commit.ncl` (exercising Step 1 staged workflow lint/sim + Step 2 `hygiene`, `vein-fixpoint-and-rust-gates`, and `ratchet-monotonic-gate`; note: `mneme-vault-hygiene-gate` was skipped on `dc619c0b` due to `docs/vault/*.adoc` glob syntax, subsequently fixed in Vault Note 145).
 
 == Upstream Friction
 

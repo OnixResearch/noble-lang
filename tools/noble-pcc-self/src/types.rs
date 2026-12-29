@@ -16,6 +16,7 @@ pub use noble_pcc_elf_core::tcb_parsers::pcc_self_cic_core::{
     E_PCC_NPKG_V3_CODE_BINDING_MISMATCH as E_NPKG_V3_CODE_BINDING_MISMATCH,
     E_PCC_NPKG_V3_CODE_NOT_REFERENCED as E_NPKG_V3_CODE_NOT_REFERENCED,
     E_PCC_NPKG_V3_MEANING_CLOSURE_MISMATCH as E_NPKG_V3_MEANING_CLOSURE_MISMATCH,
+    E_PCC_NPKG_V3_UNAUTHENTICATED as E_NPKG_V3_UNAUTHENTICATED,
     E_PCC_NPKG_V3_UNBOUND_STATEMENT as E_NPKG_V3_UNBOUND_STATEMENT,
     E_PCC_RELEASE_DEV_KEY_FORBIDDEN as E_RELEASE_DEV_KEY_FORBIDDEN,
     E_PCC_SECONDARY_CONTAINER_FORBIDDEN as E_SECONDARY_CONTAINER_FORBIDDEN,
@@ -293,55 +294,6 @@ impl GenesisAdmitted {
     }
 }
 
-/// Private-constructor admission receipt (`is_independent_kernel_verified` is ALWAYS `false`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AdmittedNpkgV3Receipt {
-    spec_id: [u8; 32],
-    contract_id: [u8; 32],
-    abi_id: [u8; 32],
-    artifact_blake3: [u8; 32],
-    exec_text_blake3: [u8; 32],
-    proof_table_blake3: [u8; 32],
-    auth_verdict: MinimalAuthVerdict,
-    replayed_symbols: Vec<ReplayedSymbolReceipt>,
-    is_independent_kernel_verified: bool,
-}
-impl AdmittedNpkgV3Receipt {
-    pub const fn spec_id(&self) -> &[u8; 32] {
-        &self.spec_id
-    }
-    pub const fn contract_id(&self) -> &[u8; 32] {
-        &self.contract_id
-    }
-    pub const fn abi_id(&self) -> &[u8; 32] {
-        &self.abi_id
-    }
-    pub const fn artifact_blake3(&self) -> &[u8; 32] {
-        &self.artifact_blake3
-    }
-    pub const fn exec_text_blake3(&self) -> &[u8; 32] {
-        &self.exec_text_blake3
-    }
-    pub const fn proof_table_blake3(&self) -> &[u8; 32] {
-        &self.proof_table_blake3
-    }
-    pub const fn auth_verdict(&self) -> MinimalAuthVerdict {
-        self.auth_verdict
-    }
-    pub fn replayed_symbols(&self) -> &[ReplayedSymbolReceipt] {
-        &self.replayed_symbols
-    }
-    pub const fn is_independent_kernel_verified(&self) -> bool {
-        self.is_independent_kernel_verified
-    }
-    pub const fn live_replayed(&self) -> bool {
-        true
-    }
-    pub const fn statement_bound(&self) -> bool {
-        true
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnboundRejection {
     pub code: &'static str,
@@ -351,7 +303,6 @@ pub struct UnboundRejection {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdmitDecision {
-    Admitted(AdmittedNpkgV3Receipt),
     UnboundRejected(UnboundRejection),
     Denied(AdmitError),
 }

@@ -184,9 +184,47 @@ mod stdlib_cabi_refusal_e2e {
         let fixture = CodeBindFixture::get();
         let base_ndjson = fixture.base_ndjson.as_str();
         let honest = x86_nop_padded(16);
+        let elf64_dyn_x86 = |code: &[u8]| -> Vec<u8> {
+            const EHDR: usize = 64;
+            const PHENT: usize = 56;
+            let text_off = 4096usize;
+            let mut buf = vec![0u8; text_off + code.len()];
+            buf[0..4].copy_from_slice(b"\x7fELF");
+            buf[4] = 2;
+            buf[5] = 1;
+            buf[6] = 1;
+            buf[16..18].copy_from_slice(&3u16.to_le_bytes());
+            buf[18..20].copy_from_slice(&62u16.to_le_bytes());
+            buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+            buf[24..32].copy_from_slice(&(text_off as u64).to_le_bytes());
+            buf[32..40].copy_from_slice(&(EHDR as u64).to_le_bytes());
+            buf[52..54].copy_from_slice(&(EHDR as u16).to_le_bytes());
+            buf[54..56].copy_from_slice(&(PHENT as u16).to_le_bytes());
+            buf[56..58].copy_from_slice(&2u16.to_le_bytes());
+            let ro_sz = (EHDR + 2 * PHENT) as u64;
+            let p0 = EHDR;
+            buf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
+            buf[p0 + 4..p0 + 8].copy_from_slice(&4u32.to_le_bytes());
+            buf[p0 + 32..p0 + 40].copy_from_slice(&ro_sz.to_le_bytes());
+            buf[p0 + 40..p0 + 48].copy_from_slice(&ro_sz.to_le_bytes());
+            buf[p0 + 48..p0 + 56].copy_from_slice(&4096u64.to_le_bytes());
+            let p1 = EHDR + PHENT;
+            let code_sz = code.len() as u64;
+            buf[p1..p1 + 4].copy_from_slice(&1u32.to_le_bytes());
+            buf[p1 + 4..p1 + 8].copy_from_slice(&5u32.to_le_bytes());
+            buf[p1 + 8..p1 + 16].copy_from_slice(&(text_off as u64).to_le_bytes());
+            buf[p1 + 16..p1 + 24].copy_from_slice(&(text_off as u64).to_le_bytes());
+            buf[p1 + 24..p1 + 32].copy_from_slice(&(text_off as u64).to_le_bytes());
+            buf[p1 + 32..p1 + 40].copy_from_slice(&code_sz.to_le_bytes());
+            buf[p1 + 40..p1 + 48].copy_from_slice(&code_sz.to_le_bytes());
+            buf[p1 + 48..p1 + 56].copy_from_slice(&4096u64.to_le_bytes());
+            buf[text_off..text_off + code.len()].copy_from_slice(code);
+            buf
+        };
         let build_pkg = |code: &[u8], nld1: &[u8]| {
             let mut exec_text = code.to_vec();
             exec_text.resize(32, 0x90u8);
+            let payload_elf = elf64_dyn_x86(&exec_text);
             let syms = [NpkgV3BuildSymbol {
                 name: "stdlib_v3_sym",
                 exec_offset: 0,
@@ -205,7 +243,7 @@ mod stdlib_cabi_refusal_e2e {
                 abi_id: [0x55; 32],
                 metadata_bytes: b"{}",
                 exec_text_bytes: &exec_text,
-                payload_bytes: &exec_text,
+                payload_bytes: &payload_elf,
                 witness_bytes: &[],
                 approval_bytes: &[],
                 symbols: &syms,

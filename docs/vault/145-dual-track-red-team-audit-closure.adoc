@@ -1,0 +1,44 @@
+= Dual-Track Red-Team Audit Remediation (Lattice Pre-Commit DAG, Fixpoint Vein, Verus `pcc_self_cic_core`, Gate 10 & Docs Sync)
+:scope: noble
+:kind: receipt
+:milestone: dual-track-red-team-audit-closure
+:date: 2026-12-29
+
+== Summary
+
+Closed every P0, P1, P2, and P3 finding surfaced by the dual-track adversarial red-team audit of commits `b1eb0635..dc619c0b` across upstream `OnixResearch/lattice`, Noble's unified Lattice pre-commit DAG (`workflows/pre-commit.ncl` + `xtask/src/hooks.rs`), Gate 10 anti-line-packing (`xtask/src/hygiene.rs`), Verus `pcc_self_cic_core.rs` + `tools/noble-pcc-self`, `.github/workflows/noble-ci.yml`, `README.md`, and `docs/SCOPE_CARD.md`.
+
+== Closed Findings
+
+=== Track A — Upstream Lattice, Pre-Commit DAG, Fixpoint Vein Hook & CI
+* **`P0-A1` (Classify Globs & Upstream Lattice Rising-Tide Fix):** Fixed `path_matches_classify_clause` upstream in `OnixResearch/lattice` (`ac8b8e40`, `58/58` `pre_commit` unit tests PASS) with deterministic $O(|P| \cdot |S|)$ `*`/`**` glob matching; simultaneously updated `workflows/pre-commit.ncl` to `prefix:suffix` rules (`vault=docs/vault/:.adoc`, `ratchet=*.rs,docs/ratchet-ledger.json,workflows/:.ncl,tools/,Cargo.toml,:/Cargo.toml,*.mjs,*.sh,*.py`, `admission=*.rs,Cargo.toml,:/Cargo.toml,*.c,*.h,*.S,*.s,*.asm`) and split `admission-binding-gate` onto its own `has_admission=true` route.
+* **`P0-A2` (No Recursive `git add` / Untracked File Leak):** `unstaged_files_in_scope` now checks both modified tracked files and untracked files (`git ls-files --others --exclude-standard -z`); removed recursive `git add -- <crate_rel>` in favor of staging only exact Vein-reported modified/created paths (`select_verified_fixpoint_stage_paths`).
+* **`P0-A3` (Lattice `--fix` Protocol & Staged-Worktree Isolation):** `.git/hooks/pre-commit` now runs `lattice pre-commit --fix || exit $?`, `xtask/src/hooks.rs` honors `LATTICE_PRE_COMMIT_FIX` (`1` -> `Apply`, `0` -> `CheckOnly`), and all 4 read-only gates (`admission-binding-gate`, `ratchet-monotonic-gate`, `guard-nssa-fastvc-gate`, `mneme-vault-hygiene-gate`) execute with `LATTICE_STAGED_WORKTREE=1`, eliminating concurrent races, cache poisoning, and stale receipts (`T_old` vs `T_new`).
+* **`P0-A4` (`--verify-cmd` Double-Prefix Bug):** Fixed `--verify-cmd` to `"cargo --offline check --manifest-path Cargo.toml"` (matching Vein's `current_dir = <repo>/<crate_rel>`) and exempted offline-unbuildable optional crate `tools/noble-chaoscontrol-dst` (`OFFLINE_CHECK_ONLY_CRATES`).
+* **`P1-A1..A4`, `P2-A1..A4`, `P3-A1..A4`:** Piped `git show ":$rel"` into `noble guard-nssa --stdin --file "$rel" --fastvc`; made `cargo-octet` fail closed when missing from `PATH`; eliminated stale `./target/debug/{xtask,noble}` fallbacks; removed the 3 deleted workflow checks in `.github/workflows/noble-ci.yml` and added `lattice import --check` / `lint --strict` / `sim --all-branches` on `workflows/pre-commit.ncl`; shared Verus + audited-OS-shell crate protection with `hygiene.rs` (including `tools/noble-pcc-self`); enforced closed `FixpointStatus` enum; switched to `--diff-filter=ACMT`, `-c core.quotepath=false`, `-z` NUL splitting, `[package]` check skipping virtual `tools/Cargo.toml`, typed `vein --scorecard --json` parsing, `content[start..]` end-marker search in `merge_hook_block`, `.vein.toml` cleanup, and Vault Note 144 honesty correction.
+
+=== Track B — Verus `pcc_self_cic_core`, `tools/noble-pcc-self`, Gate 10 & Docs Sync
+* **`P0-B1` (CIC Arena WF, Inductive Level DAG, Bounded/Memoized Subst+Unfold, No Bypass):** Added Verus-verified executable `pcc_self_check_cic_expr_arena_wf` + `lemma_refute_self_loop_level_dag` invoked inside public entrypoints; fixed `pcc_self_pi_out_lvl`/`ensure_sort_core` inductive level construction with `checked_add`; made `pcc_self_subst_bvar0_core` & `pcc_self_unfold_delta_defs_core` bounded-step, memoized, fail-closed `Result` functions with proper De Bruijn shifting and `max_total_exprs` enforcement; removed hardcoded `ty_is_sort: true`/`val_ty_def_eq_ty: true` shortcuts and silent `check_theorem_fuel_driver` skipping.
+* **`P1-B1` (Keyless Authentication & Symbol Cardinality):** Added `AdmitErrorKind::Unauthenticated` (`E_NPKG_V3_UNAUTHENTICATED`), made `AdmitAuth::KeylessPinnedSpec` require non-optional non-zero `[u8; 32]` exec-text & artifact pins, and enforced exact symbol cardinality equality across `expected_statements`, `code_bindings`, and `expected_symbol_spec_ids`.
+* **`P1-B2` (`NFAT` `Wasm32` Slice Binding):** Bound every NFAT slice including `Wasm32` to `exec_text`/`sym_spans` via `verify_npkg_v3_isa_code_slice_core` + `verify_npkg_v3_nfat_slice_span`, failed closed on unknown `isa_wire_id`, and aligned slice capacity to `MAX_NFAT_SLICES` (`16`).
+* **`P1-B3` (Functional Verus Specs & Zero-Headroom `MIN_VERIFIED_COUNT`):** Added functional `spec fn`s, `ensures`, and constructive `proof fn` refutations across all security-critical `pcc_self_cic_core` functions (`+21` pinned functions/lemmas) and tightened `MIN_VERIFIED_COUNT` in `xtask/src/verify_verus.rs` from `12950` -> `13268` (**`0` headroom**).
+* **`P2-B1..B3` & `P3-B1`:** Tightened Gate 10 anti-line-packing (`!has_literal` bypass closed, multi-statement `;` detection added, `tools/noble-pcc-self/src` & `AUDITED_OS_SYSCALL_SHELL_FILES` honestly separated under `LINE_PACKING_AUDITED_NON_VERUS_DIRS`, `/23` labels synced); capped rendered names in `decode_nld1_wire`, converted canonical hashing to fail-closed `Result`, replaced `wrapping_add`/`as u32` with checked arithmetic, enforced ELF64 carrier on native single-ISA payloads, rejected leading zeros in `pcc_self_parse_u8_decimal`; deleted dead `AdmittedNpkgV3Receipt`/`AdmitDecision::Admitted`/`admit_npkg_v3` shims; regenerated all 18 `README.md` regions (`xtask readme --check` PASS) and synced `docs/SCOPE_CARD.md`.
+
+== Verification Receipts
+
+* `OnixResearch/lattice` (`ac8b8e40`): `cargo test --lib pre_commit` `58/58` PASS; installed `~/.local/bin/lattice`.
+* `cargo --offline run -p xtask -- verus-reviewed-properties --check`: `status: "match"` (`7,398` functions, `1,951` `spec_fns`, `2,061` consts).
+* `cargo --offline run -p xtask -- verify-verus`: `PASS [PINNED-CLOSURE]` (`7/7` crates, `0` errors, `13,268` exact `MIN_VERIFIED_COUNT`).
+* `cargo --offline test --manifest-path tools/noble-pcc-self/Cargo.toml`: `19/19` PASS (`5/5` `compile_fail` doctests; `1,497 < 1,500` `rustfmt` prod LOC).
+* `cargo --offline test --manifest-path tools/noble-verify-abi/Cargo.toml`: `22/22` PASS.
+* `cargo --offline test -p xtask`: `17/17` integration tests PASS (`0` `src/` unit tests).
+* `cargo-octet guard xtask/src/hooks.rs --fail-on-findings`: `0` findings.
+* `cargo --offline run -p xtask -- readme --check`: `18/18` generated regions PASS.
+* `cargo --offline run -p xtask -- check-tcb-hygiene`: `23/23` `ALL_TCB_HYGIENE_GATES_PASSED`.
+* `cargo --offline run -p xtask -- ratchet-scorecard --check-monotonic-against origin/main`: `25/25` PASS.
+* `vein --scorecard --config .vein.toml .`: `line_packing_violations=0`, `max_code_line_length_observed=160`, `ratchet=PASS`.
+* Live `git commit` exercised end-to-end through `.git/hooks/pre-commit` (`lattice pre-commit --fix` -> `workflows/pre-commit.ncl`, `13 nodes / 16 edges`, `5/5` routes including `mneme-vault-hygiene-gate`, `admission-binding-gate`, `ratchet-monotonic-gate`, and `vein-fixpoint-and-rust-gates`).
+
+== Upstream Friction
+
+* Upstream Friction: OnixResearch/lattice: `path_matches_classify_clause` lacked embedded `*`/`**` glob support -> fixed locally in `ac8b8e403474b1c0e6109a6452e860ed786274d0` (`58/58` `pre_commit` tests PASS, installed `~/.local/bin/lattice`).
