@@ -38,13 +38,13 @@
       "max_unclaimed_headroom": 0
     },
     "audited_os_syscall_shell_prod_loc": {
-      "ceiling": 722,
+      "ceiling": 553,
       "max_unclaimed_headroom": 20
     }
   },
   "proof_floors": {
-    "compile_fail_proofs_min": 334,
-    "type_tripwires_min": 179,
+    "compile_fail_proofs_min": 335,
+    "type_tripwires_min": 180,
     "ouroboros_store_tcb_nodes_min": 64
   }
 }

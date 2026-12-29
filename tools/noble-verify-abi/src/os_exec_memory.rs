@@ -2,21 +2,21 @@
 //! coherency barriers (`mmap(RW)` -> copy -> `mprotect(RX)` + AArch64 `DC CVAU`/`IC IVAU`/`ISB`,
 //! x86_64 PIC-safe `CPUID`+`LFENCE`, or `__clear_cache`).
 //!
-//! Gate 17 (`xtask::admission_gate`) audits this file as the sole Rust production
-//! `mprotect(PROT_EXEC)` and `SealedExecRegion::from_audited_os_seal` site.
+//! All W^X region lifecycle state, bounds checks, and protection-mask invariants live in
+//! Verus-verified `#![no_std]` `noble_verify_core::ports::WxRegionTable`. Gate 17
+//! (`xtask::admission_gate`) audits this file as the sole Rust production `mprotect(PROT_EXEC)`
+//! and `SealedExecRegion::from_audited_os_seal` site.
 
 use core::ffi::{c_int, c_long, c_void};
 use core::ptr;
-use std::collections::BTreeMap;
 
-use noble_pcc_elf_core::tcb_parsers::pilot_port_res_core::{
-    exec_port_verify_alloc_rw_core, exec_port_verify_write_code_core,
-};
 use noble_verified_cores::tools_runtime_core::check_cabi_and_os_exec_mem_gate;
+#[cfg(target_arch = "aarch64")]
+use noble_verify_core::ports::aarch64_ctr_el0_line_sizes;
 use noble_verify_core::ports::{
-    ExecMemoryError, ExecMemoryPort, ExecRegionId, IcacheBarrierKind, SealedExecRegion,
-    WxPageState, E_EXEC_MEM_ALREADY_SEALED, E_EXEC_MEM_OS_SYSCALL_FAILED, E_EXEC_MEM_OUT_OF_BOUNDS,
-    E_EXEC_MEM_UNKNOWN_REGION, E_EXEC_MEM_WX_FORBIDDEN,
+    normalize_os_page_size, ExecMemoryError, ExecMemoryPort, ExecRegionId, IcacheBarrierKind,
+    SealedExecRegion, WxPageState, WxRegionTable, E_EXEC_MEM_OS_SYSCALL_FAILED,
+    E_EXEC_MEM_WX_FORBIDDEN,
 };
 
 const PROT_NONE: c_int = 0x0;
@@ -51,33 +51,19 @@ extern "C" {
     fn sysconf(name: c_int) -> c_long;
 }
 
-fn err(code: &'static str, msg: impl Into<String>) -> ExecMemoryError {
-    ExecMemoryError::new(code, msg)
+fn syscall_err(msg: impl Into<String>) -> ExecMemoryError {
+    ExecMemoryError::new(E_EXEC_MEM_OS_SYSCALL_FAILED, msg)
 }
 
 /// Fail-closed W^X protection mask guard: rejects simultaneous `PROT_WRITE | PROT_EXEC`.
 pub fn validate_wx_prot(prot: c_int) -> Result<c_int, ExecMemoryError> {
-    let is_w = (prot & PROT_WRITE) != 0;
-    let is_x = (prot & PROT_EXEC) != 0;
+    let (is_w, is_x) = ((prot & PROT_WRITE) != 0, (prot & PROT_EXEC) != 0);
     if is_x && check_cabi_and_os_exec_mem_gate(1, 1, is_x, is_w).is_err() {
-        return Err(err(
-            E_EXEC_MEM_WX_FORBIDDEN,
-            "W^X violation: PROT_WRITE | PROT_EXEC forbidden",
-        ));
+        return Err(ExecMemoryError::new(E_EXEC_MEM_WX_FORBIDDEN, "W^X"));
     }
     Ok(prot)
 }
 
-fn query_os_page_size() -> usize {
-    // SAFETY: `sysconf(_SC_PAGESIZE)` has no pointer arguments or memory side effects.
-    usize::try_from(unsafe { sysconf(SC_PAGESIZE) })
-        .ok()
-        .filter(|&ps| ps >= 4096 && ps.is_power_of_two())
-        .unwrap_or(4096)
-}
-
-/// Execute the mandatory architecture-specific instruction-cache / fetch-pipeline coherency
-/// barrier over `[start, start + len)` after `mprotect(PROT_READ | PROT_EXEC)`.
 #[cfg(target_arch = "aarch64")]
 unsafe fn flush_icache_barrier(start: *const u8, len: usize) -> IcacheBarrierKind {
     // ARMv8-A B2.4.4 / D4.4.11: CTR_EL0 -> DC CVAU -> DSB ISH -> IC IVAU -> DSB ISH + ISB.
@@ -85,14 +71,7 @@ unsafe fn flush_icache_barrier(start: *const u8, len: usize) -> IcacheBarrierKin
     unsafe {
         core::arch::asm!("mrs {ctr}, ctr_el0", ctr = out(reg) ctr_el0, options(nostack, preserves_flags));
     }
-    let iline_bytes = 4usize
-        .checked_shl((ctr_el0 & 0xf) as u32)
-        .unwrap_or(64)
-        .max(4);
-    let dline_bytes = 4usize
-        .checked_shl(((ctr_el0 >> 16) & 0xf) as u32)
-        .unwrap_or(64)
-        .max(4);
+    let (iline_bytes, dline_bytes) = aarch64_ctr_el0_line_sizes(ctr_el0);
     let start_addr = start as usize;
     let end_addr = start_addr.saturating_add(len);
     let mut d_addr = start_addr & !(dline_bytes - 1);
@@ -120,9 +99,8 @@ unsafe fn flush_icache_barrier(start: *const u8, len: usize) -> IcacheBarrierKin
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn flush_icache_barrier(_start: *const u8, _len: usize) -> IcacheBarrierKind {
-    // Intel SDM Vol. 3A §8.1.3 / §8.3: CPUID serializes the instruction fetch pipeline;
-    // LFENCE serializes speculative execution. Save/restore RBX via a scratch register so PIC
-    // (`cdylib`) builds never clobber LLVM's reserved RBX register.
+    // Intel SDM Vol. 3A §8.1.3 / §8.3: CPUID serializes fetch; LFENCE serializes speculation.
+    // Save/restore RBX via scratch register so PIC (`cdylib`) builds never clobber LLVM's RBX.
     unsafe {
         core::arch::asm!(
             "mov {rbx_save}, rbx",
@@ -150,145 +128,60 @@ unsafe fn flush_icache_barrier(start: *const u8, len: usize) -> IcacheBarrierKin
     IcacheBarrierKind::OsClearCache
 }
 
-#[derive(Debug)]
-enum OsRegionState {
-    RwNx,
-    RxClean(SealedExecRegion),
-    Revoked,
-}
-
-impl OsRegionState {
-    const fn wx_page_state(&self) -> WxPageState {
-        match self {
-            Self::RwNx => WxPageState::RwNx,
-            Self::RxClean(_) | Self::Revoked => WxPageState::RxClean,
-        }
-    }
-}
-
-#[derive(Debug)]
-struct OsWxRegion {
-    state: OsRegionState,
-    ptr: *mut u8,
-    requested_len: usize,
-    page_aligned_len: usize,
-}
-
 /// Real POSIX OS W^X [`ExecMemoryPort`] backed by `mmap(RW)` -> `mprotect(RX)` + hardware
-/// I-cache coherency barrier (`AArch64` `DC CVAU`/`DSB ISH`/`IC IVAU`/`DSB ISH`/`ISB`,
-/// `x86_64` `CPUID`+`LFENCE`). Unmaps every allocated page cleanly on [`Drop`].
+/// I-cache coherency barrier. Region state and bounds are enforced by Verus-verified
+/// [`WxRegionTable`]; all mappings are unmapped on [`Drop`].
 #[derive(Debug)]
 pub struct OsExecMemoryPort {
-    page_size: usize,
-    max_total_bytes: usize,
-    allocated_bytes: usize,
-    next_id: u64,
-    regions: BTreeMap<ExecRegionId, OsWxRegion>,
-}
-
-fn unknown_region(id: ExecRegionId) -> ExecMemoryError {
-    err(
-        E_EXEC_MEM_UNKNOWN_REGION,
-        format!("unknown region {}", id.raw()),
-    )
+    table: WxRegionTable,
 }
 
 impl OsExecMemoryPort {
     pub fn new(max_total_bytes: usize) -> Self {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` has no pointer arguments or memory side effects.
+        let page_size = normalize_os_page_size(unsafe { sysconf(SC_PAGESIZE) } as i64);
         Self {
-            page_size: query_os_page_size(),
-            max_total_bytes,
-            allocated_bytes: 0,
-            next_id: 1,
-            regions: BTreeMap::new(),
+            table: WxRegionTable::new(page_size, max_total_bytes),
         }
     }
 
-    fn region(&self, id: ExecRegionId) -> Result<&OsWxRegion, ExecMemoryError> {
-        self.regions.get(&id).ok_or_else(|| unknown_region(id))
-    }
-
-    fn region_mut(&mut self, id: ExecRegionId) -> Result<&mut OsWxRegion, ExecMemoryError> {
-        self.regions.get_mut(&id).ok_or_else(|| unknown_region(id))
-    }
-
-    /// Single reference-monitor funnel validating an active, non-revoked, sealed `RxClean` region
-    /// and in-bounds `symbol_offset` through Verus `check_cabi_and_os_exec_mem_gate` before any
-    /// RX jump or entry-address query.
     pub fn sealed_entry_ptr(
         &self,
         sealed: &SealedExecRegion,
         symbol_offset: usize,
     ) -> Result<*const u8, ExecMemoryError> {
-        let id = sealed.region_id();
-        let entry = self.region(id)?;
-        if !matches!(&entry.state, OsRegionState::RxClean(w) if w == sealed) {
-            return Err(err(
-                E_EXEC_MEM_WX_FORBIDDEN,
-                format!("region {} not active sealed RxClean", id.raw()),
-            ));
-        }
-        let req_len_u64 = u64::try_from(entry.requested_len).unwrap_or(0);
-        let off_end_u64 = u64::try_from(symbol_offset.saturating_add(1)).unwrap_or(u64::MAX);
-        if symbol_offset >= entry.requested_len
-            || check_cabi_and_os_exec_mem_gate(off_end_u64, req_len_u64, true, false).is_err()
-        {
-            return Err(err(
-                E_EXEC_MEM_OUT_OF_BOUNDS,
-                format!("offset {symbol_offset} >= {}", entry.requested_len),
-            ));
-        }
-        // SAFETY: `symbol_offset < entry.requested_len` within the live RX mapping.
-        Ok(unsafe { entry.ptr.add(symbol_offset) })
+        let base = self.table.verify_sealed_entry(sealed, symbol_offset)?;
+        // SAFETY: Verus proved `sealed` is active `RxClean` and `symbol_offset < requested_len`.
+        Ok(unsafe { (base as *const u8).add(symbol_offset) })
     }
 
-    /// Transition a sealed `RxClean` region irreversibly to `PROT_NONE` guard pages.
     pub fn revoke_rx_region(&mut self, sealed: SealedExecRegion) -> Result<(), ExecMemoryError> {
-        let id = sealed.region_id();
-        let entry = self.region_mut(id)?;
-        if !matches!(entry.state, OsRegionState::RxClean(w) if w == sealed) {
-            return Err(err(
-                E_EXEC_MEM_WX_FORBIDDEN,
-                format!("region {} cannot be revoked", id.raw()),
-            ));
-        }
+        let (base, page_aligned_len) = self.table.prepare_revoke(&sealed)?;
         let prot_none = validate_wx_prot(PROT_NONE)?;
-        // SAFETY: `entry.ptr` is a live page-aligned mapping of `entry.page_aligned_len` bytes.
-        if unsafe { mprotect(entry.ptr as *mut c_void, entry.page_aligned_len, prot_none) } != 0 {
-            return Err(err(
-                E_EXEC_MEM_OS_SYSCALL_FAILED,
-                format!("mprotect(PROT_NONE) failed for region {}", id.raw()),
-            ));
+        // SAFETY: `base` is a live page-aligned mapping of `page_aligned_len` bytes.
+        if unsafe { mprotect(base as *mut c_void, page_aligned_len, prot_none) } != 0 {
+            return Err(syscall_err("mprotect(PROT_NONE) failed"));
         }
-        entry.state = OsRegionState::Revoked;
+        self.table.commit_revoke(sealed.region_id());
         Ok(())
     }
 }
 
 impl Drop for OsExecMemoryPort {
     fn drop(&mut self) {
-        for region in self.regions.values() {
-            if !region.ptr.is_null() && region.page_aligned_len > 0 {
-                // SAFETY: Each entry owns an exclusive `mmap` allocation of `page_aligned_len`.
-                let _ = unsafe { munmap(region.ptr as *mut c_void, region.page_aligned_len) };
-            }
+        for &(base, len) in self.table.mappings() {
+            // SAFETY: Each entry owns an exclusive `mmap` allocation of `len` bytes.
+            let _ = unsafe { munmap(base as *mut c_void, len) };
         }
     }
 }
 
 impl ExecMemoryPort for OsExecMemoryPort {
     fn alloc_rw_pages(&mut self, byte_len: usize) -> Result<ExecRegionId, ExecMemoryError> {
-        let (aligned, new_total, new_next_id, _w) = exec_port_verify_alloc_rw_core(
-            self.page_size,
-            self.max_total_bytes,
-            self.allocated_bytes,
-            self.next_id,
-            byte_len,
-        )
-        .map_err(|c| err(c, c))?;
+        let (aligned, new_total, id_raw, new_next_id) = self.table.plan_alloc(byte_len)?;
         let prot_rw = validate_wx_prot(PROT_READ | PROT_WRITE)?;
         // SAFETY: Anonymous private RW (non-executable) mapping of `aligned` bytes.
-        let raw_ptr = unsafe {
+        let raw = unsafe {
             mmap(
                 ptr::null_mut(),
                 aligned,
@@ -298,24 +191,12 @@ impl ExecMemoryPort for OsExecMemoryPort {
                 0,
             )
         };
-        if raw_ptr.is_null() || raw_ptr == MAP_FAILED {
-            return Err(err(
-                E_EXEC_MEM_OS_SYSCALL_FAILED,
-                format!("mmap(RW, {aligned}) failed"),
-            ));
+        if raw.is_null() || raw == MAP_FAILED {
+            return Err(syscall_err("mmap(RW) failed"));
         }
-        let id = ExecRegionId::from_audited_os_port(self.next_id);
-        self.next_id = new_next_id;
-        self.allocated_bytes = new_total;
-        self.regions.insert(
-            id,
-            OsWxRegion {
-                state: OsRegionState::RwNx,
-                ptr: raw_ptr as *mut u8,
-                requested_len: byte_len,
-                page_aligned_len: aligned,
-            },
-        );
+        let id = ExecRegionId::from_audited_os_port(id_raw);
+        self.table
+            .commit_alloc(id, new_next_id, new_total, raw as usize, byte_len, aligned);
         Ok(id)
     }
 
@@ -325,18 +206,10 @@ impl ExecMemoryPort for OsExecMemoryPort {
         offset: usize,
         bytes: &[u8],
     ) -> Result<(), ExecMemoryError> {
-        let entry = self.region_mut(region)?;
-        let (_end, _w) = exec_port_verify_write_code_core(
-            region.raw(),
-            entry.state.wx_page_state(),
-            entry.requested_len,
-            offset,
-            bytes.len(),
-        )
-        .map_err(|c| err(c, c))?;
-        // SAFETY: Verus proved `state == RwNx` and `offset + bytes.len() <= entry.requested_len`.
+        let base = self.table.verify_write(region, offset, bytes.len())?;
+        // SAFETY: Verus proved `state == RwNx` and `offset + bytes.len() <= requested_len`.
         unsafe {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), entry.ptr.add(offset), bytes.len());
+            ptr::copy_nonoverlapping(bytes.as_ptr(), (base as *mut u8).add(offset), bytes.len());
         }
         Ok(())
     }
@@ -345,40 +218,29 @@ impl ExecMemoryPort for OsExecMemoryPort {
         &mut self,
         region: ExecRegionId,
     ) -> Result<SealedExecRegion, ExecMemoryError> {
-        let entry = self.region_mut(region)?;
-        if !matches!(entry.state, OsRegionState::RwNx) {
-            return Err(err(
-                E_EXEC_MEM_ALREADY_SEALED,
-                format!("region {} already sealed or revoked", region.raw()),
-            ));
-        }
-        // Hash staged bytes directly from the private RW mapping before RX transition (anti-TOCTOU).
-        // SAFETY: `entry.ptr` is readable for `entry.requested_len` bytes.
-        let staged = unsafe { core::slice::from_raw_parts(entry.ptr, entry.requested_len) };
+        let (base, req_len, aligned_len) = self.table.prepare_seal(region)?;
+        // SAFETY: `base` is a readable RW mapping of `req_len` bytes.
+        let staged = unsafe { core::slice::from_raw_parts(base as *const u8, req_len) };
         let code_blake3 = noble_pcc_elf_core::blake3_core::blake3_hash_256(staged);
         let prot_rx = validate_wx_prot(PROT_READ | PROT_EXEC)?;
-        // SAFETY: `entry.ptr` is a page-aligned live mapping of `entry.page_aligned_len` bytes.
-        if unsafe { mprotect(entry.ptr as *mut c_void, entry.page_aligned_len, prot_rx) } != 0 {
-            return Err(err(
-                E_EXEC_MEM_OS_SYSCALL_FAILED,
-                format!("mprotect(RX) failed for region {}", region.raw()),
-            ));
+        // SAFETY: `base` is a live page-aligned mapping of `aligned_len` bytes.
+        if unsafe { mprotect(base as *mut c_void, aligned_len, prot_rx) } != 0 {
+            return Err(syscall_err("mprotect(RX) failed"));
         }
-        // Mandatory hardware I-cache / fetch-pipeline coherency barrier AFTER `mprotect(RX)`.
-        // SAFETY: `entry.ptr` is readable/executable for `entry.page_aligned_len` bytes.
-        let barrier_kind = unsafe { flush_icache_barrier(entry.ptr, entry.page_aligned_len) };
+        // SAFETY: `base` is readable/executable for `aligned_len` bytes.
+        let barrier = unsafe { flush_icache_barrier(base as *const u8, aligned_len) };
         let sealed = SealedExecRegion::from_audited_os_seal(
             region,
-            entry.requested_len,
-            entry.page_aligned_len,
+            req_len,
+            aligned_len,
             code_blake3,
-            barrier_kind,
+            barrier,
         )?;
-        entry.state = OsRegionState::RxClean(sealed);
+        self.table.commit_seal(region, sealed)?;
         Ok(sealed)
     }
 
     fn region_state(&self, region: ExecRegionId) -> Result<WxPageState, ExecMemoryError> {
-        Ok(self.region(region)?.state.wx_page_state())
+        self.table.region_state(region)
     }
 }

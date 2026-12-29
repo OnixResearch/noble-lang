@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
 use noble_verify_core::ports::{
-    HostCmdOutput, HostCmdSpec, HostIoError, HostIoErrorKind, HostIoPort, HostPathMeta,
+    FsOp, FsResolveOp, FsStatOp, HostCmdOutput, HostCmdSpec, HostIoError, HostIoErrorKind,
+    HostIoPrimitives, HostMetricOp, HostPathMeta, StdioStream,
 };
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,23 +24,15 @@ impl StdHostIoPort {
     }
 }
 
-fn io_err(kind: HostIoErrorKind, msg: impl Into<String>) -> HostIoError {
-    HostIoError::new(kind, msg)
-}
-
-fn io_other(msg: &str) -> HostIoError {
-    io_err(HostIoErrorKind::Other, msg)
-}
-
 fn os_str(s: impl AsRef<OsStr>) -> String {
     s.as_ref().to_string_lossy().into_owned()
 }
 
-fn map_io_err(err: std::io::Error) -> HostIoError {
+fn map_io_err(err: io::Error) -> HostIoError {
     let kind = match err.kind() {
-        std::io::ErrorKind::NotFound => HostIoErrorKind::NotFound,
-        std::io::ErrorKind::AlreadyExists => HostIoErrorKind::AlreadyExists,
-        std::io::ErrorKind::PermissionDenied => HostIoErrorKind::PermissionDenied,
+        io::ErrorKind::NotFound => HostIoErrorKind::NotFound,
+        io::ErrorKind::AlreadyExists => HostIoErrorKind::AlreadyExists,
+        io::ErrorKind::PermissionDenied => HostIoErrorKind::PermissionDenied,
         _ => HostIoErrorKind::Other,
     };
     HostIoError::new(kind, err.to_string())
@@ -61,19 +54,22 @@ fn to_meta(m: fs::Metadata) -> HostPathMeta {
     }
 }
 
-fn read_bounded<R: Read>(
+fn copy_bounded<R: Read, W: Write>(
     r: R,
+    w: &mut W,
     max: u64,
     kind: HostIoErrorKind,
-    msg: impl Into<String>,
-) -> Result<Vec<u8>, HostIoError> {
-    let mut out = Vec::new();
-    r.take(max.saturating_add(1))
-        .read_to_end(&mut out)
-        .map_err(map_io_err)?;
-    if out.len() as u64 > max {
-        return Err(io_err(kind, msg));
+) -> Result<u64, HostIoError> {
+    let n = io::copy(&mut r.take(max.saturating_add(1)), w).map_err(map_io_err)?;
+    if n > max {
+        return Err(HostIoError::from_kind(kind));
     }
+    Ok(n)
+}
+
+fn drain_vec<R: Read>(r: R, max: u64, kind: HostIoErrorKind) -> Result<Vec<u8>, HostIoError> {
+    let mut out = Vec::new();
+    copy_bounded(r, &mut out, max, kind)?;
     Ok(out)
 }
 
@@ -84,29 +80,24 @@ fn kill_and_join<A, B>(child: &mut Child, a: thread::JoinHandle<A>, b: thread::J
     let _ = b.join();
 }
 
-impl HostIoPort for StdHostIoPort {
-    fn read_file(&self, path: &str, max_bytes: Option<u64>) -> Result<Vec<u8>, HostIoError> {
+impl HostIoPrimitives for StdHostIoPort {
+    fn read_file_prim(&self, path: &str, max_bytes: Option<u64>) -> Result<Vec<u8>, HostIoError> {
         let mut f = fs::File::open(path).map_err(map_io_err)?;
         if let Some(max) = max_bytes {
-            return read_bounded(
-                f,
-                max,
-                HostIoErrorKind::QuotaExceeded,
-                format!("file `{path}` > {max} bytes"),
-            );
+            return drain_vec(f, max, HostIoErrorKind::QuotaExceeded);
         }
         let mut out = Vec::new();
         f.read_to_end(&mut out).map_err(map_io_err)?;
         Ok(out)
     }
 
-    fn write_file(
+    fn write_file_prim(
         &self,
         path: &str,
         bytes: &[u8],
         create_new: bool,
         mode: Option<u32>,
-    ) -> Result<(), HostIoError> {
+    ) -> (bool, Result<(), HostIoError>) {
         let mut opts = fs::OpenOptions::new();
         opts.write(true)
             .create_new(create_new)
@@ -115,33 +106,20 @@ impl HostIoPort for StdHostIoPort {
         if let Some(m) = mode {
             opts.mode(m);
         }
-        let mut f = opts.open(path).map_err(map_io_err)?;
-        let res = f.write_all(bytes).map_err(map_io_err).and_then(|()| {
-            drop(f);
-            mode.map_or(Ok(()), |m| self.set_mode(path, m))
-        });
-        if let Err(e) = res {
-            if create_new {
-                let _ = fs::remove_file(path);
-            }
-            return Err(e);
+        match opts.open(path) {
+            Ok(mut f) => (create_new, f.write_all(bytes).map_err(map_io_err)),
+            Err(e) => (false, Err(map_io_err(e))),
         }
-        Ok(())
     }
 
-    fn set_mode(&self, path: &str, mode: u32) -> Result<(), HostIoError> {
-        fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(map_io_err)
-    }
-
-    fn create_dir(
+    fn create_dir_prim(
         &self,
         path: &str,
         recursive: bool,
         mode: Option<u32>,
     ) -> Result<(), HostIoError> {
         if recursive {
-            fs::create_dir_all(path).map_err(map_io_err)?;
-            return mode.map_or(Ok(()), |m| self.set_mode(path, m));
+            return fs::create_dir_all(path).map_err(map_io_err);
         }
         let mut b = fs::DirBuilder::new();
         if let Some(m) = mode {
@@ -150,62 +128,57 @@ impl HostIoPort for StdHostIoPort {
         b.create(path).map_err(map_io_err)
     }
 
-    fn remove_file(&self, path: &str) -> Result<(), HostIoError> {
-        fs::remove_file(path).map_err(map_io_err)
+    fn fs_op(&self, op: FsOp<'_>) -> Result<(), HostIoError> {
+        match op {
+            FsOp::SetMode(p, m) => fs::set_permissions(p, fs::Permissions::from_mode(m)),
+            FsOp::RemoveFile(p) => fs::remove_file(p),
+            FsOp::RemoveDir(p) => fs::remove_dir(p),
+            FsOp::Rename(a, b) => fs::rename(a, b),
+            FsOp::HardLink(a, b) => fs::hard_link(a, b),
+        }
+        .map_err(map_io_err)
     }
 
-    fn remove_dir(&self, path: &str) -> Result<(), HostIoError> {
-        fs::remove_dir(path).map_err(map_io_err)
+    fn fs_resolve_op(&self, op: FsResolveOp, path: &str) -> Result<String, HostIoError> {
+        match op {
+            FsResolveOp::Canonicalize => fs::canonicalize(path),
+            FsResolveOp::ReadLink => fs::read_link(path),
+        }
+        .map(os_str)
+        .map_err(map_io_err)
     }
 
-    fn rename(&self, from: &str, to: &str) -> Result<(), HostIoError> {
-        fs::rename(from, to).map_err(map_io_err)
+    fn fs_stat_op(&self, op: FsStatOp, path: &str) -> Result<HostPathMeta, HostIoError> {
+        match op {
+            FsStatOp::FollowLinks => fs::metadata(path),
+            FsStatOp::SymlinkMeta => fs::symlink_metadata(path),
+        }
+        .map(to_meta)
+        .map_err(map_io_err)
     }
 
-    fn hard_link(&self, src: &str, dst: &str) -> Result<(), HostIoError> {
-        fs::hard_link(src, dst).map_err(map_io_err)
-    }
-
-    fn canonicalize(&self, path: &str) -> Result<String, HostIoError> {
-        fs::canonicalize(path).map(os_str).map_err(map_io_err)
-    }
-
-    fn read_link(&self, path: &str) -> Result<String, HostIoError> {
-        fs::read_link(path).map(os_str).map_err(map_io_err)
-    }
-
-    fn symlink_metadata(&self, path: &str) -> Result<HostPathMeta, HostIoError> {
-        fs::symlink_metadata(path).map(to_meta).map_err(map_io_err)
-    }
-
-    fn metadata(&self, path: &str) -> Result<HostPathMeta, HostIoError> {
-        fs::metadata(path).map(to_meta).map_err(map_io_err)
-    }
-
-    fn read_dir_names(&self, path: &str) -> Result<Vec<String>, HostIoError> {
+    fn read_dir_names_prim(&self, path: &str) -> Result<Vec<String>, HostIoError> {
         fs::read_dir(path)
             .map_err(map_io_err)?
             .map(|e| e.map(|d| os_str(d.file_name())).map_err(map_io_err))
             .collect()
     }
 
-    fn env_var(&self, key: &str) -> Option<String> {
+    fn env_var_prim(&self, key: &str) -> Option<String> {
         std::env::var_os(key).map(os_str)
     }
 
-    fn process_id(&self) -> u32 {
-        std::process::id()
+    fn host_metric(&self, op: HostMetricOp) -> u64 {
+        match op {
+            HostMetricOp::ProcessId => std::process::id() as u64,
+            HostMetricOp::NextTempSeq => TEMP_SEQ.fetch_add(1, Ordering::Relaxed),
+            HostMetricOp::AvailableParallelism => {
+                thread::available_parallelism().map_or(1, |n| n.get()) as u64
+            }
+        }
     }
 
-    fn next_temp_seq(&self) -> u64 {
-        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    }
-
-    fn available_parallelism(&self) -> usize {
-        thread::available_parallelism().map_or(1, |n| n.get())
-    }
-
-    fn run_cmd(&self, spec: &HostCmdSpec) -> Result<HostCmdOutput, HostIoError> {
+    fn run_cmd_prim(&self, spec: &HostCmdSpec) -> Result<HostCmdOutput, HostIoError> {
         let start = Instant::now();
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args)
@@ -223,40 +196,30 @@ impl HostIoPort for StdHostIoPort {
             None => Stdio::null(),
         });
         let mut child = cmd.spawn().map_err(map_io_err)?;
-        let out_p = child.stdout.take().ok_or_else(|| io_other("stdout pipe"))?;
-        let err_p = child.stderr.take().ok_or_else(|| io_other("stderr pipe"))?;
+        let out_p = child
+            .stdout
+            .take()
+            .ok_or_else(|| HostIoError::from_kind(HostIoErrorKind::Other))?;
+        let err_p = child
+            .stderr
+            .take()
+            .ok_or_else(|| HostIoError::from_kind(HostIoErrorKind::Other))?;
 
         let (max_out, max_err) = (spec.max_stdout_bytes as u64, spec.max_stderr_bytes as u64);
         let dst = spec.stream_stdout_to_file.clone();
         let out_h = thread::spawn(move || match dst {
             Some(path) => {
                 let mut f = fs::File::create_new(&path).map_err(map_io_err)?;
-                let n = std::io::copy(&mut out_p.take(max_out.saturating_add(1)), &mut f)
-                    .map_err(map_io_err)?;
-                if n > max_out {
-                    return Err(io_err(
-                        HostIoErrorKind::QuotaExceeded,
-                        format!("stream stdout > {max_out}"),
-                    ));
-                }
+                let n = copy_bounded(out_p, &mut f, max_out, HostIoErrorKind::QuotaExceeded)?;
                 Ok((Vec::new(), n))
             }
-            None => read_bounded(
-                out_p,
-                max_out,
-                HostIoErrorKind::OutputTruncated,
-                "stdout truncated",
-            )
-            .map(|b| (b, 0)),
+            None => Ok((
+                drain_vec(out_p, max_out, HostIoErrorKind::OutputTruncated)?,
+                0,
+            )),
         });
-        let err_h = thread::spawn(move || {
-            read_bounded(
-                err_p,
-                max_err,
-                HostIoErrorKind::OutputTruncated,
-                "stderr truncated",
-            )
-        });
+        let err_h =
+            thread::spawn(move || drain_vec(err_p, max_err, HostIoErrorKind::OutputTruncated));
 
         let lim = spec.timeout_ms.max(1);
         let mut elapsed: u64 = 0;
@@ -269,7 +232,7 @@ impl HostIoPort for StdHostIoPort {
                 }
                 Ok(None) => {
                     kill_and_join(&mut child, out_h, err_h);
-                    return Err(io_err(HostIoErrorKind::Timeout, format!("timeout {lim}ms")));
+                    return Err(HostIoError::from_kind(HostIoErrorKind::Timeout));
                 }
                 Err(e) => {
                     kill_and_join(&mut child, out_h, err_h);
@@ -278,11 +241,12 @@ impl HostIoPort for StdHostIoPort {
             }
         };
 
-        let stderr_res = err_h.join().map_err(|_| io_other("stderr")).and_then(|r| r);
-        let stdout_res = out_h.join().map_err(|_| io_other("stdout")).and_then(|r| r);
-        let stderr = stderr_res?;
-        let (stdout, stdout_file_bytes) = stdout_res?;
-
+        let stderr = err_h
+            .join()
+            .map_err(|_| HostIoError::from_kind(HostIoErrorKind::Other))??;
+        let (stdout, stdout_file_bytes) = out_h
+            .join()
+            .map_err(|_| HostIoError::from_kind(HostIoErrorKind::Other))??;
         Ok(HostCmdOutput {
             success: status.success(),
             exit_code: status.code(),
@@ -293,23 +257,28 @@ impl HostIoPort for StdHostIoPort {
         })
     }
 
-    fn run_cmds_parallel(&self, specs: &[HostCmdSpec]) -> Vec<Result<HostCmdOutput, HostIoError>> {
+    fn run_cmds_parallel_prim(
+        &self,
+        specs: &[HostCmdSpec],
+    ) -> Vec<Result<HostCmdOutput, HostIoError>> {
         thread::scope(|s| {
             let hs: Vec<_> = specs
                 .iter()
-                .map(|sp| s.spawn(|| self.run_cmd(sp)))
+                .map(|sp| s.spawn(|| self.run_cmd_prim(sp)))
                 .collect();
             hs.into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| Err(io_other("cmd panic"))))
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(HostIoError::from_kind(HostIoErrorKind::Other)))
+                })
                 .collect()
         })
     }
 
-    fn write_stdout(&self, text: &str) {
-        let _ = std::io::stdout().lock().write_all(text.as_bytes());
-    }
-
-    fn write_stderr(&self, text: &str) {
-        let _ = std::io::stderr().lock().write_all(text.as_bytes());
+    fn write_stdio(&self, stream: StdioStream, text: &str) {
+        let _ = match stream {
+            StdioStream::Stdout => io::stdout().lock().write_all(text.as_bytes()),
+            StdioStream::Stderr => io::stderr().lock().write_all(text.as_bytes()),
+        };
     }
 }

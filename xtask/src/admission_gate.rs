@@ -430,6 +430,13 @@ pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
     },
     TypeTripwire {
         file: PORTS_FILE,
+        item: "pub struct WxRegionTable",
+        must_contain: &["regions: M<Id, WxTrackedRegion>,"],
+        must_not_contain: &["pub "],
+        why: "WxRegionTable must keep private fields so callers cannot forge W^X region state or bypass Verus transitions",
+    },
+    TypeTripwire {
+        file: PORTS_FILE,
         item: "pub fn wx_mark_tlb_flushed_with_witness",
         must_contain: &["witness: &IcacheFlushWitness"],
         must_not_contain: &[],
@@ -1675,7 +1682,7 @@ pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
     CompileFailProof {
         file: PORTS_FILE,
         code: "E0451",
-        min: 1,
+        min: 2,
     },
     CompileFailProof {
         file: PORTS_FILE,

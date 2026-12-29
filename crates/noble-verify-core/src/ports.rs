@@ -544,6 +544,271 @@ impl ExecMemoryPort for SimulatedWxMemoryPort {
         Ok(self.get(r)?.0)
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+        ensures
+            ret >= 4096usize,
+            (ret & ((ret - 1usize) as usize)) == 0usize,
+    )
+)]
+pub const fn normalize_os_page_size(raw: i64) -> U {
+    if raw >= 4096i64 {
+        let u = raw as u64;
+        if u <= (U::MAX as u64) {
+            let ps = u as U;
+            if ps >= 4096usize && (ps & (ps - 1usize)) == 0usize {
+                return ps;
+            }
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert((4096usize & 4095usize) == 0usize) by (bit_vector);
+    }
+    4096usize
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(ret => ensures ret >= 4usize))]
+const fn ctr_el0_line_bytes(exp: u32) -> U {
+    if exp <= 12u32 {
+        let v = 4usize << exp;
+        if v >= 4usize {
+            v
+        } else {
+            64usize
+        }
+    } else {
+        64usize
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(ret => ensures ret.0 >= 4usize && ret.1 >= 4usize))]
+pub const fn aarch64_ctr_el0_line_sizes(ctr_el0: u64) -> (U, U) {
+    let iline = ctr_el0_line_bytes((ctr_el0 & 0xfu64) as u32);
+    let dline = ctr_el0_line_bytes(((ctr_el0 >> 16u64) & 0xfu64) as u32);
+    (iline, dline)
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() <==> !((prot & prot_write) != 0i32 && (prot & prot_exec) != 0i32),
+    )
+)]
+pub fn validate_wx_prot_bits(prot: i32, prot_write: i32, prot_exec: i32) -> R<i32> {
+    if (prot & prot_write) != 0i32 && (prot & prot_exec) != 0i32 {
+        return Err(Eme::ke(E_EXEC_MEM_WX_FORBIDDEN));
+    }
+    Ok(prot)
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn bk_eq(a: Bk, b: Bk) -> bool {
+    matches!(
+        (a, b),
+        (Bk::Simulated, Bk::Simulated)
+            | (Bk::Aarch64DcCvauIcIvauIsb, Bk::Aarch64DcCvauIcIvauIsb)
+            | (Bk::X86_64SerializingBarrier, Bk::X86_64SerializingBarrier)
+            | (Bk::OsClearCache, Bk::OsClearCache)
+    )
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn sealed_region_eq(a: &Sr, b: &Sr) -> bool {
+    a.0 .0 == b.0 .0
+        && a.1 == b.1
+        && a.2 == b.2
+        && ct_root_eq(&a.3, &b.3)
+        && a.4.region_id.0 == b.4.region_id.0
+        && a.4.byte_len == b.4.byte_len
+        && ct_root_eq(&a.4.code_blake3, &b.4.code_blake3)
+        && bk_eq(a.4.barrier_kind, b.4.barrier_kind)
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug)]
+enum WxTrackState {
+    RwNx,
+    RxClean(Sr),
+    Revoked,
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl WxTrackState {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    const fn page_state(self) -> St {
+        match self {
+            Self::RwNx => St::RwNx,
+            Self::RxClean(_) | Self::Revoked => St::RxClean,
+        }
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug)]
+struct WxTrackedRegion {
+    state: WxTrackState,
+    addr: U,
+    requested_len: U,
+    page_aligned_len: U,
+}
+/// Verus-verified `#![no_std]` W^X region lifecycle state machine for OS executable memory ports.
+///
+/// ```compile_fail,E0451
+/// use noble_verify_core::*;
+/// let _ = WxRegionTable {
+///     page_size: 4096,
+///     max_total_bytes: 4096,
+///     allocated_bytes: 0,
+///     next_id: 1,
+///     regions: todo!(),
+///     mappings: vec![],
+/// };
+/// ```
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Debug)]
+pub struct WxRegionTable {
+    page_size: U,
+    max_total_bytes: U,
+    allocated_bytes: U,
+    next_id: u64,
+    regions: M<Id, WxTrackedRegion>,
+    mappings: V<(U, U)>,
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl WxRegionTable {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn new(page_size: U, max_total_bytes: U) -> Self {
+        Self {
+            page_size,
+            max_total_bytes,
+            allocated_bytes: 0usize,
+            next_id: 1u64,
+            regions: M::new(),
+            mappings: V::new(),
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn get(&self, id: Id) -> R<&WxTrackedRegion> {
+        self.regions.get(&id).ek(E_EXEC_MEM_UNKNOWN_REGION)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn plan_alloc(&self, byte_len: U) -> R<(U, U, u64, u64)> {
+        let (aligned, new_total, new_next_id, _w) = map_eme(p::wx_alloc(
+            self.page_size,
+            self.max_total_bytes,
+            self.allocated_bytes,
+            self.next_id,
+            byte_len,
+        ))?;
+        Ok((aligned, new_total, self.next_id, new_next_id))
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn commit_alloc(
+        &mut self,
+        id: Id,
+        new_next_id: u64,
+        new_total: U,
+        addr: U,
+        requested_len: U,
+        page_aligned_len: U,
+    ) {
+        self.next_id = new_next_id;
+        self.allocated_bytes = new_total;
+        if addr != 0usize && page_aligned_len > 0usize {
+            self.mappings.push((addr, page_aligned_len));
+        }
+        let _old = self.regions.insert(
+            id,
+            WxTrackedRegion {
+                state: WxTrackState::RwNx,
+                addr,
+                requested_len,
+                page_aligned_len,
+            },
+        );
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn verify_write(&self, id: Id, offset: U, len: U) -> R<U> {
+        let e = self.get(id)?;
+        let (_end, _w) = map_eme(p::wx_write(
+            id.0,
+            e.state.page_state(),
+            e.requested_len,
+            offset,
+            len,
+        ))?;
+        Ok(e.addr)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn prepare_seal(&self, id: Id) -> R<(U, U, U)> {
+        let e = self.get(id)?;
+        match e.state {
+            WxTrackState::RwNx => Ok((e.addr, e.requested_len, e.page_aligned_len)),
+            WxTrackState::RxClean(_) | WxTrackState::Revoked => {
+                Err(Eme::ke(E_EXEC_MEM_ALREADY_SEALED))
+            }
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn commit_seal(&mut self, id: Id, sealed: Sr) -> R {
+        let mut e = match self.regions.remove(&id) {
+            Some(v) => v,
+            None => return Err(Eme::ke(E_EXEC_MEM_UNKNOWN_REGION)),
+        };
+        match e.state {
+            WxTrackState::RwNx => {
+                e.state = WxTrackState::RxClean(sealed);
+                let _old = self.regions.insert(id, e);
+                Ok(())
+            }
+            WxTrackState::RxClean(_) | WxTrackState::Revoked => {
+                let _old = self.regions.insert(id, e);
+                Err(Eme::ke(E_EXEC_MEM_ALREADY_SEALED))
+            }
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn verify_sealed_entry(&self, sealed: &Sr, symbol_offset: U) -> R<U> {
+        let e = self.get(sealed.region_id())?;
+        let active_match = match e.state {
+            WxTrackState::RxClean(ref w) => sealed_region_eq(w, sealed),
+            WxTrackState::RwNx | WxTrackState::Revoked => false,
+        };
+        if !active_match {
+            return Err(Eme::ke(E_EXEC_MEM_WX_FORBIDDEN));
+        }
+        if e.requested_len == 0usize || symbol_offset >= e.requested_len {
+            return Err(Eme::ke(E_EXEC_MEM_OUT_OF_BOUNDS));
+        }
+        Ok(e.addr)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn prepare_revoke(&self, sealed: &Sr) -> R<(U, U)> {
+        let e = self.get(sealed.region_id())?;
+        let active_match = match e.state {
+            WxTrackState::RxClean(ref w) => sealed_region_eq(w, sealed),
+            WxTrackState::RwNx | WxTrackState::Revoked => false,
+        };
+        if !active_match {
+            return Err(Eme::ke(E_EXEC_MEM_WX_FORBIDDEN));
+        }
+        Ok((e.addr, e.page_aligned_len))
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn commit_revoke(&mut self, id: Id) {
+        if let Some(mut e) = self.regions.remove(&id) {
+            e.state = WxTrackState::Revoked;
+            let _old = self.regions.insert(id, e);
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn region_state(&self, id: Id) -> R<St> {
+        Ok(self.get(id)?.state.page_state())
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn mappings(&self) -> &[(U, U)] {
+        self.mappings.as_slice()
+    }
+}
 #[cfg(verus_keep_ghost)]
 verus! {
     pub open spec fn spec_wx_writable(s: St) -> bool {

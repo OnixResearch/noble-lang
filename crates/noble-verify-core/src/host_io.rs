@@ -35,6 +35,23 @@ impl HostIoError {
             message: message.into(),
         }
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn from_kind(kind: HostIoErrorKind) -> Self {
+        let msg = match kind {
+            HostIoErrorKind::NotFound => "not found",
+            HostIoErrorKind::AlreadyExists => "already exists",
+            HostIoErrorKind::PermissionDenied => "permission denied",
+            HostIoErrorKind::Timeout => "command timed out",
+            HostIoErrorKind::OutputTruncated => "command output truncated",
+            HostIoErrorKind::QuotaExceeded => "I/O quota exceeded",
+            HostIoErrorKind::UnsupportedPlatform => "unsupported platform",
+            HostIoErrorKind::Other => "host I/O error",
+        };
+        Self {
+            kind,
+            message: msg.to_owned(),
+        }
+    }
 }
 impl fmt::Display for HostIoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -99,6 +116,71 @@ pub struct HostCmdOutput {
     pub elapsed_ms: u64,
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsOp<'a> {
+    SetMode(&'a str, u32),
+    RemoveFile(&'a str),
+    RemoveDir(&'a str),
+    Rename(&'a str, &'a str),
+    HardLink(&'a str, &'a str),
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsResolveOp {
+    Canonicalize,
+    ReadLink,
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsStatOp {
+    FollowLinks,
+    SymlinkMeta,
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostMetricOp {
+    ProcessId,
+    NextTempSeq,
+    AvailableParallelism,
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StdioStream {
+    Stdout,
+    Stderr,
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub trait HostIoPrimitives {
+    fn read_file_prim(&self, path: &str, max_bytes: Option<u64>) -> Result<Vec<u8>, HostIoError>;
+    /// Opens and writes `path`, returning `(created_new_file, write_result)`.
+    /// `created_new_file` is `true` only when `create_new == true` and `open` created `path`.
+    fn write_file_prim(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        create_new: bool,
+        mode: Option<u32>,
+    ) -> (bool, Result<(), HostIoError>);
+    fn create_dir_prim(
+        &self,
+        path: &str,
+        recursive: bool,
+        mode: Option<u32>,
+    ) -> Result<(), HostIoError>;
+    fn fs_op(&self, op: FsOp<'_>) -> Result<(), HostIoError>;
+    fn fs_resolve_op(&self, op: FsResolveOp, path: &str) -> Result<String, HostIoError>;
+    fn fs_stat_op(&self, op: FsStatOp, path: &str) -> Result<HostPathMeta, HostIoError>;
+    fn read_dir_names_prim(&self, path: &str) -> Result<Vec<String>, HostIoError>;
+    fn env_var_prim(&self, key: &str) -> Option<String>;
+    fn host_metric(&self, op: HostMetricOp) -> u64;
+    fn run_cmd_prim(&self, spec: &HostCmdSpec) -> Result<HostCmdOutput, HostIoError>;
+    fn run_cmds_parallel_prim(
+        &self,
+        specs: &[HostCmdSpec],
+    ) -> Vec<Result<HostCmdOutput, HostIoError>>;
+    fn write_stdio(&self, stream: StdioStream, text: &str);
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub trait HostIoPort {
     fn read_file(&self, path: &str, max_bytes: Option<u64>) -> Result<Vec<u8>, HostIoError>;
     fn write_file(
@@ -128,6 +210,121 @@ pub trait HostIoPort {
     fn run_cmds_parallel(&self, specs: &[HostCmdSpec]) -> Vec<Result<HostCmdOutput, HostIoError>>;
     fn write_stdout(&self, text: &str);
     fn write_stderr(&self, text: &str);
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<T: HostIoPrimitives> HostIoPort for T {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn read_file(&self, path: &str, max_bytes: Option<u64>) -> Result<Vec<u8>, HostIoError> {
+        self.read_file_prim(path, max_bytes)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn write_file(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        create_new: bool,
+        mode: Option<u32>,
+    ) -> Result<(), HostIoError> {
+        let (created_new, write_res) = self.write_file_prim(path, bytes, create_new, mode);
+        let final_res = match write_res {
+            Ok(()) => match mode {
+                Some(m) => self.fs_op(FsOp::SetMode(path, m)),
+                None => Ok(()),
+            },
+            Err(e) => Err(e),
+        };
+        if final_res.is_err() && created_new {
+            let _ = self.fs_op(FsOp::RemoveFile(path));
+        }
+        final_res
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn set_mode(&self, path: &str, mode: u32) -> Result<(), HostIoError> {
+        self.fs_op(FsOp::SetMode(path, mode))
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn create_dir(
+        &self,
+        path: &str,
+        recursive: bool,
+        mode: Option<u32>,
+    ) -> Result<(), HostIoError> {
+        self.create_dir_prim(path, recursive, mode)?;
+        if recursive {
+            if let Some(m) = mode {
+                return self.fs_op(FsOp::SetMode(path, m));
+            }
+        }
+        Ok(())
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn remove_file(&self, path: &str) -> Result<(), HostIoError> {
+        self.fs_op(FsOp::RemoveFile(path))
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn remove_dir(&self, path: &str) -> Result<(), HostIoError> {
+        self.fs_op(FsOp::RemoveDir(path))
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn rename(&self, from: &str, to: &str) -> Result<(), HostIoError> {
+        self.fs_op(FsOp::Rename(from, to))
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn hard_link(&self, src: &str, dst: &str) -> Result<(), HostIoError> {
+        self.fs_op(FsOp::HardLink(src, dst))
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn canonicalize(&self, path: &str) -> Result<String, HostIoError> {
+        self.fs_resolve_op(FsResolveOp::Canonicalize, path)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn read_link(&self, path: &str) -> Result<String, HostIoError> {
+        self.fs_resolve_op(FsResolveOp::ReadLink, path)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn symlink_metadata(&self, path: &str) -> Result<HostPathMeta, HostIoError> {
+        self.fs_stat_op(FsStatOp::SymlinkMeta, path)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn metadata(&self, path: &str) -> Result<HostPathMeta, HostIoError> {
+        self.fs_stat_op(FsStatOp::FollowLinks, path)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn read_dir_names(&self, path: &str) -> Result<Vec<String>, HostIoError> {
+        self.read_dir_names_prim(path)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn env_var(&self, key: &str) -> Option<String> {
+        self.env_var_prim(key)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn process_id(&self) -> u32 {
+        self.host_metric(HostMetricOp::ProcessId) as u32
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn next_temp_seq(&self) -> u64 {
+        self.host_metric(HostMetricOp::NextTempSeq)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn available_parallelism(&self) -> usize {
+        self.host_metric(HostMetricOp::AvailableParallelism) as usize
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn run_cmd(&self, spec: &HostCmdSpec) -> Result<HostCmdOutput, HostIoError> {
+        self.run_cmd_prim(spec)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn run_cmds_parallel(&self, specs: &[HostCmdSpec]) -> Vec<Result<HostCmdOutput, HostIoError>> {
+        self.run_cmds_parallel_prim(specs)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn write_stdout(&self, text: &str) {
+        self.write_stdio(StdioStream::Stdout, text)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn write_stderr(&self, text: &str) {
+        self.write_stdio(StdioStream::Stderr, text)
+    }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn push_str(out: &mut String, s: &str) {

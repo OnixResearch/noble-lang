@@ -17,8 +17,8 @@ mod superopt_market_refusal_e2e {
 
     use noble_store_core::nsto_subtype_edges::parse_canonical_refined_type;
     use noble_store_core::spec_market::{
-        E_MARKET_AUTH_FAILED, E_MARKET_DEV_KEY_FORBIDDEN, E_MARKET_INVALID_CAPACITY,
-        E_MARKET_NOT_STRICTLY_IMPROVING, E_MARKET_SPEC_ID_MISMATCH, E_MARKET_STACK_WIDENED,
+        E_MARKET_AUTH_FAILED, E_MARKET_DEV_KEY_FORBIDDEN, E_MARKET_NOT_STRICTLY_IMPROVING,
+        E_MARKET_SPEC_ID_MISMATCH, E_MARKET_STACK_WIDENED,
     };
     use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
     use noble_verify_core::npkg_v3_core::{
