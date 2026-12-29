@@ -34,6 +34,7 @@ pub mod ucm_cutoff_cli;
 pub mod ucm_effects_cli;
 pub mod ucm_lsp;
 pub mod ucm_propagate_cli;
+pub mod ucm_prove_test_cli;
 pub mod valence_bridge;
 pub mod view;
 pub mod wasm_uleb_check;

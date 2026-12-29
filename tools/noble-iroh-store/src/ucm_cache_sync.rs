@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use iroh::endpoint::Connection;
-use iroh::{Endpoint, EndpointAddr, EndpointId};
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use noble_store_core::core::{
     reject_duplicate_json_keys, AbiId, Blake3Hex32, ContractId, CoreError, VerifiedImplSlot,
     MAX_BUNDLE_BYTES,
@@ -54,8 +54,10 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::bao_stream_verify::encode_bao_stream;
 use crate::iroh_transport::{
-    bind_loopback_endpoint_with_key, ensure_stream_eof, read_bounded_payload, read_exact_chunked,
-    verify_bao_json_for_digest, write_frame, PerPeerStreamGuard, PerPeerStreamLimiter,
+    bind_endpoint_with_profile, ensure_stream_eof, finish_bounded_connection, format_error_chain,
+    load_secret_key_file, parse_bind_profile_flags, read_bounded_payload, read_exact_chunked,
+    validate_peer_addr_for_profile, verify_bao_json_for_digest, write_frame, PerPeerStreamGuard,
+    PerPeerStreamLimiter, TransportBindProfile, E_TRANSPORT_PEER_UNAUTHORIZED,
     MAX_CONCURRENT_CONNS_PER_PEER, MAX_PEER_NODE_CONCURRENT_CONNS,
     MAX_PEER_NODE_CONCURRENT_STREAMS, MAX_STREAMS_PER_PEER,
 };
@@ -235,29 +237,19 @@ impl SlotStoragePort for LocalCacheReadView {
 // Framing & Loopback Peer Guard (Gate 5)
 // ---------------------------------------------------------------------------
 
-fn validate_loopback_peer_addr(peer_addr: &EndpointAddr) -> Result<(), String> {
-    if peer_addr.relay_urls().next().is_some() {
-        return Err(format!(
-            "{E_CACHE_SYNC_REMOTE_TAMPER}: loopback cache-sync client refuses relay URLs"
-        ));
-    }
-    let mut has_ip = false;
-    for sa in peer_addr.ip_addrs() {
-        has_ip = true;
-        if !sa.ip().is_loopback() {
-            return Err(format!(
-                "{E_CACHE_SYNC_REMOTE_TAMPER}: loopback cache-sync client refuses non-loopback \
-                 peer address `{sa}`"
-            ));
+fn validate_peer_addr_for_cache_profile(
+    peer_addr: &EndpointAddr,
+    profile: &TransportBindProfile,
+) -> Result<(), String> {
+    validate_peer_addr_for_profile(peer_addr, profile).map_err(|e| match profile {
+        TransportBindProfile::LoopbackOnly => {
+            format!("{E_CACHE_SYNC_REMOTE_TAMPER}: {e}")
         }
-    }
-    if !has_ip {
-        return Err(format!(
-            "{E_CACHE_SYNC_REMOTE_TAMPER}: loopback cache-sync client requires at least one \
-             loopback IP address"
-        ));
-    }
-    Ok(())
+        TransportBindProfile::AuthenticatedBind {
+            bind_addr: _,
+            allowed_peers: _,
+        } => e.to_string(),
+    })
 }
 
 async fn write_cache_err(
@@ -300,27 +292,48 @@ async fn read_cache_request(
 // IrohUcmCacheSyncServer (Loopback-Only)
 // ---------------------------------------------------------------------------
 
-/// Loopback-only Iroh QUIC server exposing a local `NPC1` proof-cache HAMT over
-/// `NOBLE_UCM_CACHE_SYNC_ALPN` with 4 KiB Bao streaming verification.
+/// Iroh QUIC server exposing a local `NPC1` proof-cache HAMT over `NOBLE_UCM_CACHE_SYNC_ALPN`
+/// with 4 KiB Bao streaming verification (loopback-only by default, with explicit opt-in
+/// [`TransportBindProfile::AuthenticatedBind`]).
 #[derive(Clone)]
 pub struct IrohUcmCacheSyncServer {
     endpoint: Endpoint,
     store_dir: Arc<PathBuf>,
+    bind_profile: Arc<TransportBindProfile>,
     served_requests: Arc<AtomicUsize>,
 }
 
 impl IrohUcmCacheSyncServer {
     /// Bind a real `iroh::Endpoint` strictly on loopback (`127.0.0.1:0`, `presets::Minimal`).
     pub async fn bind_loopback(store_dir: PathBuf) -> Result<Self, CoreError> {
+        Self::bind_with_profile(store_dir, None, TransportBindProfile::LoopbackOnly).await
+    }
+
+    /// Bind a real `iroh::Endpoint` under an explicit [`TransportBindProfile`]
+    /// (`LoopbackOnly` or opt-in `AuthenticatedBind` requiring persisted key + allowlist).
+    pub async fn bind_with_profile(
+        store_dir: PathBuf,
+        secret_key: Option<SecretKey>,
+        profile: TransportBindProfile,
+    ) -> Result<Self, CoreError> {
         let resolved = resolve_out_dir_path(&store_dir)?;
         reject_symlink_in_path(&resolved, true)?;
-        let endpoint =
-            bind_loopback_endpoint_with_key(vec![NOBLE_UCM_CACHE_SYNC_ALPN.to_vec()], None).await?;
+        let endpoint = bind_endpoint_with_profile(
+            vec![NOBLE_UCM_CACHE_SYNC_ALPN.to_vec()],
+            secret_key,
+            &profile,
+        )
+        .await?;
         Ok(Self {
             endpoint,
             store_dir: Arc::new(resolved),
+            bind_profile: Arc::new(profile),
             served_requests: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    pub fn bind_profile(&self) -> &TransportBindProfile {
+        self.bind_profile.as_ref()
     }
 
     pub fn endpoint_addr(&self) -> EndpointAddr {
@@ -350,6 +363,7 @@ impl IrohUcmCacheSyncServer {
         let endpoint = self.endpoint.clone();
         let ctx = Arc::new(CacheAcceptShared {
             store_dir: Arc::clone(&self.store_dir),
+            bind_profile: Arc::clone(&self.bind_profile),
             served_requests: Arc::clone(&self.served_requests),
             reserved_requests: Arc::new(AtomicUsize::new(0)),
             stream_sem: Arc::new(Semaphore::new(MAX_PEER_NODE_CONCURRENT_STREAMS)),
@@ -414,6 +428,7 @@ impl IrohUcmCacheSyncServer {
 
 struct CacheAcceptShared {
     store_dir: Arc<PathBuf>,
+    bind_profile: Arc<TransportBindProfile>,
     served_requests: Arc<AtomicUsize>,
     reserved_requests: Arc<AtomicUsize>,
     stream_sem: Arc<Semaphore>,
@@ -498,6 +513,10 @@ async fn serve_cache_connection(
         return;
     };
     let remote_id = conn.remote_id();
+    if !ctx.bind_profile.allows_peer(&remote_id) {
+        conn.close(4u32.into(), E_TRANSPORT_PEER_UNAUTHORIZED.as_bytes());
+        return;
+    }
     let Some(_peer_conn_guard) = ctx.peer_conn_limiter.try_acquire(remote_id) else {
         conn.close(1u32.into(), b"peer conn limit");
         return;
@@ -547,9 +566,8 @@ async fn serve_cache_connection(
         spawn_cache_stream_task(&mut stream_tasks, &ctx, accepted.0, accepted.1, permits);
     }
     while stream_tasks.join_next().await.is_some() {}
-    if let Some((code, msg)) = close_reason {
-        conn.close(code.into(), msg);
-    }
+    let shutting_down = *shutdown_rx.borrow();
+    finish_bounded_connection(&conn, close_reason, shutting_down).await;
 }
 
 async fn handle_cache_bi_stream(
@@ -702,13 +720,17 @@ struct IrohUcmCacheSyncClient {
     peer_addr: EndpointAddr,
     rpc_timeout: Duration,
     wire_fetches: AtomicUsize,
-    cached_conn: AsyncMutex<Option<Connection>>,
+    cached_conn: AsyncMutex<Option<(Connection, usize)>>,
 }
 
 impl IrohUcmCacheSyncClient {
-    async fn bind_loopback(peer_addr: EndpointAddr) -> Result<Self, String> {
-        validate_loopback_peer_addr(&peer_addr)?;
-        let endpoint = bind_loopback_endpoint_with_key(Vec::new(), None)
+    async fn bind_with_profile(
+        peer_addr: EndpointAddr,
+        secret_key: Option<SecretKey>,
+        profile: &TransportBindProfile,
+    ) -> Result<Self, String> {
+        validate_peer_addr_for_cache_profile(&peer_addr, profile)?;
+        let endpoint = bind_endpoint_with_profile(Vec::new(), secret_key, profile)
             .await
             .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -725,35 +747,60 @@ impl IrohUcmCacheSyncClient {
     }
 
     async fn close(self) {
-        if let Some(conn) = self.cached_conn.lock().await.take() {
+        if let Some((conn, _)) = self.cached_conn.lock().await.take() {
             conn.close(0u32.into(), b"done");
         }
         self.endpoint.close().await;
     }
 
+    async fn evict_cached_conn(&self, conn: &Connection) {
+        let mut guard = self.cached_conn.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|(cached, _)| cached.stable_id() == conn.stable_id())
+        {
+            *guard = None;
+        }
+    }
+
     async fn open_bi_stream(
         &self,
-    ) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream), String> {
-        let existing = self.cached_conn.lock().await.clone();
-        if let Some(conn) = existing {
-            if let Ok(pair) = conn.open_bi().await {
-                return Ok(pair);
-            }
+    ) -> Result<(Connection, iroh::endpoint::SendStream, iroh::endpoint::RecvStream), String> {
+        let existing = {
             let mut guard = self.cached_conn.lock().await;
-            *guard = None;
+            match guard.take() {
+                Some((conn, count)) if count >= MAX_CACHE_SYNC_STREAMS_PER_CONN => {
+                    conn.close(0u32.into(), b"stream limit rotate");
+                    None
+                }
+                Some((conn, count)) => {
+                    let next_count = count.saturating_add(1);
+                    *guard = Some((conn.clone(), next_count));
+                    Some(conn)
+                }
+                None => None,
+            }
+        };
+        if let Some(conn) = existing {
+            if let Ok((send, recv)) = conn.open_bi().await {
+                return Ok((conn, send, recv));
+            }
+            self.evict_cached_conn(&conn).await;
         }
         let conn = self
             .endpoint
             .connect(self.peer_addr.clone(), NOBLE_UCM_CACHE_SYNC_ALPN)
             .await
-            .map_err(|e| format!("iroh cache-sync connect failed: {e}"))?;
-        let pair = conn
+            .map_err(|e| format!("iroh cache-sync connect failed: {}", format_error_chain(&e)))?;
+        let (send, recv) = conn
             .open_bi()
             .await
-            .map_err(|e| format!("iroh cache-sync open_bi failed: {e}"))?;
+            .map_err(|e| format!("iroh cache-sync open_bi failed: {}", format_error_chain(&e)))?;
         let mut guard = self.cached_conn.lock().await;
-        *guard = Some(conn);
-        Ok(pair)
+        if let Some((old_conn, _)) = guard.replace((conn.clone(), 1)) {
+            old_conn.close(0u32.into(), b"stream limit rotate");
+        }
+        Ok((conn, send, recv))
     }
 
     async fn rpc(
@@ -771,13 +818,18 @@ impl IrohUcmCacheSyncClient {
             ));
         }
         let rpc_fut = async {
-            let (mut send, mut recv) = self.open_bi_stream().await?;
-            write_frame(&mut send, CACHE_SYNC_REQ_KIND, &req_bytes)
-                .await
-                .map_err(|e| e.to_string())?;
-            let (status, payload) = read_bounded_payload(&mut recv, max_resp_bytes)
-                .await
-                .map_err(|e| e.to_string())?;
+            let (conn, mut send, mut recv) = self.open_bi_stream().await?;
+            if let Err(err) = write_frame(&mut send, CACHE_SYNC_REQ_KIND, &req_bytes).await {
+                self.evict_cached_conn(&conn).await;
+                return Err(err.to_string());
+            }
+            let (status, payload) = match read_bounded_payload(&mut recv, max_resp_bytes).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    self.evict_cached_conn(&conn).await;
+                    return Err(err.to_string());
+                }
+            };
             if status != CACHE_SYNC_RESP_STATUS_OK {
                 let msg = String::from_utf8_lossy(&payload).into_owned();
                 return Err(format!("remote peer rejected cache-sync RPC: {msg}"));
@@ -1006,10 +1058,10 @@ impl SlotStoragePort for MergeOverlayStorage<'_> {
         if !self.new_blobs.contains_key(expected_digest)
             && self.disk.get_blob(expected_digest)?.is_none()
         {
-            if self.new_blobs.len() >= MAX_CACHE_SYNC_BLOBS {
+            if self.new_blobs.len() >= MAX_HAMT_REACHABLE_BLOBS {
                 return Err(StoreError::Storage(format!(
-                    "{E_CACHE_SYNC_WIRE_LIMIT}: merged HAMT blob count exceeds \
-                     {MAX_CACHE_SYNC_BLOBS}"
+                    "{E_CACHE_SYNC_WIRE_LIMIT}: merged HAMT scratch blob count exceeds \
+                     {MAX_HAMT_REACHABLE_BLOBS}"
                 )));
             }
             let _ = self
@@ -1037,13 +1089,19 @@ impl SlotStoragePort for MergeOverlayStorage<'_> {
     }
 }
 
+struct RemoteLeafRecord {
+    key: Blake3Hex32,
+    val: Blake3Hex32,
+    extra_blobs: Vec<Blake3Hex32>,
+}
+
 struct CacheSyncWalkState {
     visited_nodes: BTreeSet<Blake3Hex32>,
     nodes_visited: usize,
     subtrees_skipped: usize,
     staged: BTreeMap<Blake3Hex32, Vec<u8>>,
     staged_bytes: usize,
-    remote_leaves: Vec<(Blake3Hex32, Blake3Hex32)>,
+    remote_leaves: Vec<RemoteLeafRecord>,
 }
 
 impl CacheSyncWalkState {
@@ -1129,7 +1187,7 @@ fn stage_option_b_referenced_blobs(
     entry: &ProofCacheEntry,
     staged: &mut BTreeMap<Blake3Hex32, Vec<u8>>,
     total_bytes: &mut usize,
-) -> Result<(), String> {
+) -> Result<Vec<Blake3Hex32>, String> {
     let ProofCachePayload::OptionBProof {
         npkg_v3_blob,
         proof_nld1_blob,
@@ -1141,7 +1199,7 @@ fn stage_option_b_referenced_blobs(
         proven_stack_bytes: _,
     } = entry.payload()
     else {
-        return Ok(());
+        return Ok(Vec::new());
     };
 
     let (npkg_bytes, npkg_from_remote) = read_overlay_blob(
@@ -1170,7 +1228,7 @@ fn stage_option_b_referenced_blobs(
     if proof_from_remote {
         add_staged_blob(staged, total_bytes, proof_nld1_blob.clone(), proof_bytes)?;
     }
-    Ok(())
+    Ok(vec![npkg_v3_blob.clone(), proof_nld1_blob.clone()])
 }
 
 fn load_local_internal_hamt(
@@ -1214,7 +1272,7 @@ fn verify_and_collect_differing_leaf(
             computed_key.to_hex()
         ));
     }
-    stage_option_b_referenced_blobs(
+    let extra_blobs = stage_option_b_referenced_blobs(
         local_ro,
         remote_storage,
         &entry,
@@ -1229,7 +1287,11 @@ fn verify_and_collect_differing_leaf(
             "{E_CACHE_SYNC_WIRE_LIMIT}: differing remote leaf count exceeds {MAX_CACHE_SYNC_BLOBS}"
         ));
     }
-    state.remote_leaves.push((leaf_key, leaf_val));
+    state.remote_leaves.push(RemoteLeafRecord {
+        key: leaf_key,
+        val: leaf_val,
+        extra_blobs,
+    });
     Ok(())
 }
 
@@ -1370,31 +1432,45 @@ fn merge_and_commit_verified_leaves(
 
     let mut overlay = MergeOverlayStorage::new(&local_under_lock);
     let mut merged_root = current_local_root.clone();
-    for (leaf_key, leaf_val) in &state.remote_leaves {
+    let mut inserted_staged_digests: BTreeSet<Blake3Hex32> = BTreeSet::new();
+    for leaf in &state.remote_leaves {
         // Monotonic L ∪ R merge: preserve all L-only keys and keep local value on key collision.
-        let already_local = hamt_get(&overlay, merged_root.as_ref(), leaf_key)
+        let already_local = hamt_get(&overlay, merged_root.as_ref(), &leaf.key)
             .map_err(|e| e.to_string())?
             .is_some();
         if !already_local {
-            let next = hamt_insert(&mut overlay, merged_root.as_ref(), leaf_key, leaf_val)
+            let next = hamt_insert(&mut overlay, merged_root.as_ref(), &leaf.key, &leaf.val)
                 .map_err(|e| e.to_string())?;
             merged_root = Some(next);
+            let _ = inserted_staged_digests.insert(leaf.val.clone());
+            for dep in &leaf.extra_blobs {
+                let _ = inserted_staged_digests.insert(dep.clone());
+            }
         }
     }
 
     if let Some(ref final_root) = merged_root {
         if current_local_root.as_ref() != Some(final_root) {
+            // Collect strictly final_root-reachable HAMT blobs so zero dead intermediate
+            // internal nodes or skipped colliding remote blobs are ever written to disk.
+            let mut reachable: BTreeSet<Blake3Hex32> = BTreeSet::new();
+            hamt_collect_reachable(&overlay, final_root, &mut reachable)
+                .map_err(|e| e.to_string())?;
             let mut disk_store = ShardedDiskBlobStore::open(resolved_store.join("blobs"))
                 .map_err(|e| e.to_string())?;
-            for (digest, raw) in &state.staged {
-                disk_store
-                    .put_blob_verified(digest, raw)
-                    .map_err(|e| e.to_string())?;
+            for digest in &inserted_staged_digests {
+                if let Some(raw) = state.staged.get(digest) {
+                    disk_store
+                        .put_blob_verified(digest, raw)
+                        .map_err(|e| e.to_string())?;
+                }
             }
             for (digest, raw) in &overlay.new_blobs {
-                disk_store
-                    .put_blob_verified(digest, raw)
-                    .map_err(|e| e.to_string())?;
+                if reachable.contains(digest) {
+                    disk_store
+                        .put_blob_verified(digest, raw)
+                        .map_err(|e| e.to_string())?;
+                }
             }
             root_lock.write_root(final_root).map_err(|e| e.to_string())?;
         }
@@ -1481,9 +1557,29 @@ pub async fn sync_proof_cache_over_quic_bao(
     local_store_dir: &Path,
     peer_addr: EndpointAddr,
 ) -> Result<ProofCacheSyncReport, String> {
+    sync_proof_cache_over_quic_bao_with_profile(
+        local_store_dir,
+        peer_addr,
+        None,
+        &TransportBindProfile::LoopbackOnly,
+    )
+    .await
+}
+
+/// Synchronize missing `NPC1` proof/fuzz/test cache blobs from `peer_addr` into `local_store_dir`
+/// over live Iroh QUIC + 4 KiB Bao using an explicit [`TransportBindProfile`] and optional
+/// persisted Ed25519 `SecretKey`.
+pub async fn sync_proof_cache_over_quic_bao_with_profile(
+    local_store_dir: &Path,
+    peer_addr: EndpointAddr,
+    secret_key: Option<SecretKey>,
+    profile: &TransportBindProfile,
+) -> Result<ProofCacheSyncReport, String> {
     let resolved_store = resolve_out_dir_path(local_store_dir).map_err(|e| e.to_string())?;
     reject_symlink_in_path(&resolved_store, true).map_err(|e| e.to_string())?;
-    let client = Arc::new(IrohUcmCacheSyncClient::bind_loopback(peer_addr).await?);
+    let client = Arc::new(
+        IrohUcmCacheSyncClient::bind_with_profile(peer_addr, secret_key, profile).await?,
+    );
 
     let outcome = sync_proof_cache_with_client(resolved_store, Arc::clone(&client)).await;
     close_client_arc(client).await;
@@ -1547,104 +1643,193 @@ fn assign_sync_flag_once(
     Ok(())
 }
 
-fn parse_serve_flags(rest: &[String]) -> Result<(PathBuf, Option<usize>), String> {
-    let mut store_dir: Option<String> = None;
-    let mut max_requests_raw: Option<String> = None;
+struct ParsedCacheServeFlags {
+    store_dir: PathBuf,
+    max_requests: Option<usize>,
+    secret_key_file: Option<PathBuf>,
+    bind_profile: TransportBindProfile,
+}
+
+fn push_allow_peer_flag(
+    allow_peers: &mut BTreeSet<EndpointId>,
+    val: &str,
+    sub: &str,
+) -> Result<(), String> {
+    if val.is_empty() || val.starts_with("--") || val == "-h" {
+        return Err(format!(
+            "flag `--allow-peer` received invalid value `{val}` for `{sub}`"
+        ));
+    }
+    let id: EndpointId = val
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid --allow-peer `{val}`: {e}"))?;
+    let _ = allow_peers.insert(id);
+    Ok(())
+}
+
+struct RawCacheServeFlags {
+    store_dir: Option<String>,
+    max_requests_raw: Option<String>,
+    bind_addr_raw: Option<String>,
+    secret_key_raw: Option<String>,
+    allowed_peers: BTreeSet<EndpointId>,
+}
+
+fn apply_serve_flag_pair(
+    raw: &mut RawCacheServeFlags,
+    flag: &str,
+    val: &str,
+) -> Result<bool, String> {
+    match flag {
+        "--store-dir" => assign_sync_flag_once(&mut raw.store_dir, val, flag, "serve")?,
+        "--max-requests" => assign_sync_flag_once(&mut raw.max_requests_raw, val, flag, "serve")?,
+        "--bind-addr" => assign_sync_flag_once(&mut raw.bind_addr_raw, val, flag, "serve")?,
+        "--secret-key-file" => assign_sync_flag_once(&mut raw.secret_key_raw, val, flag, "serve")?,
+        "--allow-peer" => push_allow_peer_flag(&mut raw.allowed_peers, val, "serve")?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn parse_serve_flags(rest: &[String]) -> Result<ParsedCacheServeFlags, String> {
+    let mut raw = RawCacheServeFlags {
+        store_dir: None,
+        max_requests_raw: None,
+        bind_addr_raw: None,
+        secret_key_raw: None,
+        allowed_peers: BTreeSet::new(),
+    };
     let mut i = 0usize;
     while i < rest.len() {
         let arg = rest[i].as_str();
-        match arg {
-            "--store-dir" | "--max-requests" => {
-                let val = rest
-                    .get(i.saturating_add(1))
-                    .ok_or_else(|| format!("flag `{arg}` requires a value for `serve`"))?;
-                if arg == "--store-dir" {
-                    assign_sync_flag_once(&mut store_dir, val, arg, "serve")?;
-                } else {
-                    assign_sync_flag_once(&mut max_requests_raw, val, arg, "serve")?;
-                }
-                i = i.saturating_add(2);
+        if let Some((flag, val)) = arg.split_once('=') {
+            if apply_serve_flag_pair(&mut raw, flag, val)? {
+                i = i.saturating_add(1);
+                continue;
             }
-            other => {
-                if let Some((flag, val)) = other.split_once('=') {
-                    match flag {
-                        "--store-dir" => {
-                            assign_sync_flag_once(&mut store_dir, val, flag, "serve")?;
-                            i = i.saturating_add(1);
-                            continue;
-                        }
-                        "--max-requests" => {
-                            assign_sync_flag_once(&mut max_requests_raw, val, flag, "serve")?;
-                            i = i.saturating_add(1);
-                            continue;
-                        }
-                        _ => {}
-                    }
-                }
-                return Err(format!("unexpected argument `{other}` for `serve`"));
-            }
+            return Err(format!("unexpected argument `{arg}` for `serve`"));
         }
+        let Some(val) = rest.get(i.saturating_add(1)) else {
+            return match arg {
+                "--store-dir" | "--max-requests" | "--bind-addr" | "--secret-key-file"
+                | "--allow-peer" => Err(format!("flag `{arg}` requires a value for `serve`")),
+                _ => Err(format!("unexpected argument `{arg}` for `serve`")),
+            };
+        };
+        if !apply_serve_flag_pair(&mut raw, arg, val)? {
+            return Err(format!("unexpected argument `{arg}` for `serve`"));
+        }
+        i = i.saturating_add(2);
     }
     let store = PathBuf::from(
-        store_dir.ok_or_else(|| "missing required flag `--store-dir` for `serve`".to_string())?,
+        raw.store_dir
+            .ok_or_else(|| "missing required flag `--store-dir` for `serve`".to_string())?,
     );
-    let max_requests = match max_requests_raw {
-        Some(raw) => Some(
-            raw.parse::<usize>()
-                .map_err(|e| format!("invalid --max-requests `{raw}`: {e}"))?,
+    let max_requests = match raw.max_requests_raw {
+        Some(s) => Some(
+            s.parse::<usize>()
+                .map_err(|e| format!("invalid --max-requests `{s}`: {e}"))?,
         ),
         None => None,
     };
-    Ok((store, max_requests))
+    let secret_key_file = raw.secret_key_raw.map(PathBuf::from);
+    let bind_profile = parse_bind_profile_flags(
+        raw.bind_addr_raw.as_deref(),
+        secret_key_file.is_some(),
+        raw.allowed_peers,
+    )?;
+    Ok(ParsedCacheServeFlags {
+        store_dir: store,
+        max_requests,
+        secret_key_file,
+        bind_profile,
+    })
 }
 
-fn parse_pull_flags(rest: &[String]) -> Result<(PathBuf, String), String> {
-    let mut store_dir: Option<String> = None;
-    let mut peer_raw: Option<String> = None;
+struct ParsedCachePullFlags {
+    store_dir: PathBuf,
+    peer_raw: String,
+    secret_key_file: Option<PathBuf>,
+    bind_profile: TransportBindProfile,
+}
+
+struct RawCachePullFlags {
+    store_dir: Option<String>,
+    peer_raw: Option<String>,
+    bind_addr_raw: Option<String>,
+    secret_key_raw: Option<String>,
+    allowed_peers: BTreeSet<EndpointId>,
+}
+
+fn apply_pull_flag_pair(
+    raw: &mut RawCachePullFlags,
+    flag: &str,
+    val: &str,
+) -> Result<bool, String> {
+    match flag {
+        "--store-dir" => assign_sync_flag_once(&mut raw.store_dir, val, flag, "pull")?,
+        "--peer-addr-json" => assign_sync_flag_once(&mut raw.peer_raw, val, flag, "pull")?,
+        "--bind-addr" => assign_sync_flag_once(&mut raw.bind_addr_raw, val, flag, "pull")?,
+        "--secret-key-file" => assign_sync_flag_once(&mut raw.secret_key_raw, val, flag, "pull")?,
+        "--allow-peer" => push_allow_peer_flag(&mut raw.allowed_peers, val, "pull")?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn parse_pull_flags(rest: &[String]) -> Result<ParsedCachePullFlags, String> {
+    let mut raw = RawCachePullFlags {
+        store_dir: None,
+        peer_raw: None,
+        bind_addr_raw: None,
+        secret_key_raw: None,
+        allowed_peers: BTreeSet::new(),
+    };
     let mut i = 0usize;
     while i < rest.len() {
         let arg = rest[i].as_str();
-        match arg {
-            "--store-dir" | "--peer-addr-json" => {
-                let val = rest
-                    .get(i.saturating_add(1))
-                    .ok_or_else(|| format!("flag `{arg}` requires a value for `pull`"))?;
-                if arg == "--store-dir" {
-                    assign_sync_flag_once(&mut store_dir, val, arg, "pull")?;
-                } else {
-                    assign_sync_flag_once(&mut peer_raw, val, arg, "pull")?;
-                }
-                i = i.saturating_add(2);
+        if let Some((flag, val)) = arg.split_once('=') {
+            if apply_pull_flag_pair(&mut raw, flag, val)? {
+                i = i.saturating_add(1);
+                continue;
             }
-            other => {
-                if let Some((flag, val)) = other.split_once('=') {
-                    match flag {
-                        "--store-dir" => {
-                            assign_sync_flag_once(&mut store_dir, val, flag, "pull")?;
-                            i = i.saturating_add(1);
-                            continue;
-                        }
-                        "--peer-addr-json" => {
-                            assign_sync_flag_once(&mut peer_raw, val, flag, "pull")?;
-                            i = i.saturating_add(1);
-                            continue;
-                        }
-                        _ => {}
-                    }
-                }
-                return Err(format!("unexpected argument `{other}` for `pull`"));
-            }
+            return Err(format!("unexpected argument `{arg}` for `pull`"));
         }
+        let Some(val) = rest.get(i.saturating_add(1)) else {
+            return match arg {
+                "--store-dir" | "--peer-addr-json" | "--bind-addr" | "--secret-key-file"
+                | "--allow-peer" => Err(format!("flag `{arg}` requires a value for `pull`")),
+                _ => Err(format!("unexpected argument `{arg}` for `pull`")),
+            };
+        };
+        if !apply_pull_flag_pair(&mut raw, arg, val)? {
+            return Err(format!("unexpected argument `{arg}` for `pull`"));
+        }
+        i = i.saturating_add(2);
     }
-    let store = PathBuf::from(
-        store_dir.ok_or_else(|| "missing required flag `--store-dir` for `pull`".to_string())?,
+    let store_dir = PathBuf::from(
+        raw.store_dir
+            .ok_or_else(|| "missing required flag `--store-dir` for `pull`".to_string())?,
     );
-    let peer = peer_raw
+    let peer_raw = raw
+        .peer_raw
         .ok_or_else(|| "missing required flag `--peer-addr-json` for `pull`".to_string())?;
-    Ok((store, peer))
+    let secret_key_file = raw.secret_key_raw.map(PathBuf::from);
+    let bind_profile = parse_bind_profile_flags(
+        raw.bind_addr_raw.as_deref(),
+        secret_key_file.is_some(),
+        raw.allowed_peers,
+    )?;
+    Ok(ParsedCachePullFlags {
+        store_dir,
+        peer_raw,
+        secret_key_file,
+        bind_profile,
+    })
 }
 
-fn parse_peer_addr_arg(raw: &str) -> Result<EndpointAddr, String> {
+fn parse_peer_addr_arg(raw: &str, profile: &TransportBindProfile) -> Result<EndpointAddr, String> {
     let json_bytes = if raw.trim_start().starts_with('{') {
         raw.as_bytes().to_vec()
     } else {
@@ -1668,18 +1853,29 @@ fn parse_peer_addr_arg(raw: &str) -> Result<EndpointAddr, String> {
     reject_duplicate_json_keys(&json_bytes).map_err(|e| e.to_string())?;
     let addr: EndpointAddr = serde_json::from_slice(&json_bytes)
         .map_err(|e| format!("parse peer EndpointAddr JSON: {e}"))?;
-    validate_loopback_peer_addr(&addr)?;
+    validate_peer_addr_for_cache_profile(&addr, profile)?;
     Ok(addr)
 }
 
 async fn cmd_ucm_cache_sync_serve(rest: &[String]) -> Result<(), String> {
-    let (store_dir, max_requests) = parse_serve_flags(rest)?;
-    let server = IrohUcmCacheSyncServer::bind_loopback(store_dir.clone())
-        .await
-        .map_err(|e| e.to_string())?;
+    let ParsedCacheServeFlags {
+        store_dir,
+        max_requests,
+        secret_key_file,
+        bind_profile,
+    } = parse_serve_flags(rest)?;
+    let secret_key = match secret_key_file {
+        Some(ref path) => Some(load_secret_key_file(path)?),
+        None => None,
+    };
+    let server =
+        IrohUcmCacheSyncServer::bind_with_profile(store_dir.clone(), secret_key, bind_profile)
+            .await
+            .map_err(|e| e.to_string())?;
     let banner = serde_json::json!({
         "status": "ucm_cache_sync_serving",
         "alpn": String::from_utf8_lossy(NOBLE_UCM_CACHE_SYNC_ALPN),
+        "bind_profile": server.bind_profile().label(),
         "endpoint_id": server.endpoint_id().to_string(),
         "endpoint_addr": server.endpoint_addr(),
         "store_dir": store_dir.display().to_string(),
@@ -1710,11 +1906,27 @@ async fn cmd_ucm_cache_sync_serve(rest: &[String]) -> Result<(), String> {
 }
 
 async fn cmd_ucm_cache_sync_pull(rest: &[String]) -> Result<(), String> {
-    let (store_dir, peer_raw) = parse_pull_flags(rest)?;
-    let peer_addr = parse_peer_addr_arg(&peer_raw)?;
-    let report = sync_proof_cache_over_quic_bao(&store_dir, peer_addr).await?;
+    let ParsedCachePullFlags {
+        store_dir,
+        peer_raw,
+        secret_key_file,
+        bind_profile,
+    } = parse_pull_flags(rest)?;
+    let secret_key = match secret_key_file {
+        Some(ref path) => Some(load_secret_key_file(path)?),
+        None => None,
+    };
+    let peer_addr = parse_peer_addr_arg(&peer_raw, &bind_profile)?;
+    let report = sync_proof_cache_over_quic_bao_with_profile(
+        &store_dir,
+        peer_addr,
+        secret_key,
+        &bind_profile,
+    )
+    .await?;
     let out = serde_json::json!({
         "status": "ucm_cache_synced_quic_bao",
+        "bind_profile": bind_profile.label(),
         "store_dir": store_dir.display().to_string(),
         "old_cache_root": report.old_cache_root.as_ref().map(Blake3Hex32::to_hex),
         "new_cache_root": report.new_cache_root.as_ref().map(Blake3Hex32::to_hex),
@@ -1738,8 +1950,10 @@ pub async fn cmd_ucm_cache_sync(args: &[String]) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(
             "usage: noble-iroh-store ucm-cache-sync <serve|pull> [flags...]\n  \
-             serve --store-dir <DIR> [--max-requests <N>]\n  \
-             pull  --store-dir <DIR> --peer-addr-json <JSON|FILE>"
+             serve --store-dir <DIR> [--max-requests <N>] \
+             [--bind-addr <IP:PORT> --secret-key-file <PATH> --allow-peer <ID>...]\n  \
+             pull  --store-dir <DIR> --peer-addr-json <JSON|FILE> \
+             [--bind-addr <IP:PORT> --secret-key-file <PATH> --allow-peer <ID>...]"
                 .to_string(),
         );
     };

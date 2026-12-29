@@ -32,8 +32,9 @@ use noble_store_core::ucm_propagate::{normalize_pareto_isa_tag, E_UCM_INVALID_IS
 use serde_json::{json, Value};
 
 use crate::ucm_cli::{
-    emit_ucm_report, map_store_err, ucm_usage_err, UcmCliError, UcmOutputFormat, E_NUCM_IO,
-    E_NUCM_STORE,
+    assign_once_path, assign_once_str, emit_ucm_report, map_lock_acquire_err, map_store_err,
+    parse_bool_strict, parse_u64_strict, require_path_opt, require_str_opt, ucm_usage_err,
+    UcmCliError, UcmOutputFormat, E_NUCM_IO, E_NUCM_STORE,
 };
 
 /// Canonical relative filename for the atomic `NPC1` Merkle-HAMT root pointer.
@@ -125,70 +126,31 @@ impl CacheCliFlags {
     }
 }
 
-fn assign_once_str(
-    slot: &mut Option<String>,
-    val: &str,
-    flag: &str,
-    cmd: &str,
-) -> Result<(), UcmCliError> {
-    if val.is_empty() {
-        return Err(ucm_usage_err(format!(
-            "{flag} requires a non-empty value for `{cmd}`"
-        )));
-    }
-    if slot.is_some() {
-        return Err(ucm_usage_err(format!("duplicate {flag} for `{cmd}`")));
-    }
-    *slot = Some(val.to_string());
-    Ok(())
-}
-
-fn assign_once_path(
-    slot: &mut Option<PathBuf>,
-    val: &str,
-    flag: &str,
-    cmd: &str,
-) -> Result<(), UcmCliError> {
-    if val.is_empty() {
-        return Err(ucm_usage_err(format!(
-            "{flag} requires a non-empty value for `{cmd}`"
-        )));
-    }
-    if slot.is_some() {
-        return Err(ucm_usage_err(format!("duplicate {flag} for `{cmd}`")));
-    }
-    *slot = Some(PathBuf::from(val));
-    Ok(())
-}
-
-fn is_value_flag(flag: &str) -> bool {
-    matches!(
-        flag,
-        "--store"
-            | "--kind"
-            | "--dag-root"
-            | "--spec-id"
-            | "--abi-id"
-            | "--checker-id"
-            | "--isa"
-            | "--npkg-blob"
-            | "--proof-blob"
-            | "--semantics-blake3"
-            | "--nanoda-stack"
-            | "--con-ron-verified"
-            | "--leanchecker-verified"
-            | "--step-bound"
-            | "--stack-bytes"
-            | "--calls"
-            | "--guard-page-prot-none"
-            | "--poison-pattern"
-            | "--mismatches"
-            | "--input-digest"
-            | "--output-digest"
-            | "--passed"
-            | "--step-count"
-    )
-}
+const CACHE_VALUE_FLAGS: &[&str] = &[
+    "--store",
+    "--kind",
+    "--dag-root",
+    "--spec-id",
+    "--abi-id",
+    "--checker-id",
+    "--isa",
+    "--npkg-blob",
+    "--proof-blob",
+    "--semantics-blake3",
+    "--nanoda-stack",
+    "--con-ron-verified",
+    "--leanchecker-verified",
+    "--step-bound",
+    "--stack-bytes",
+    "--calls",
+    "--guard-page-prot-none",
+    "--poison-pattern",
+    "--mismatches",
+    "--input-digest",
+    "--output-digest",
+    "--passed",
+    "--step-count",
+];
 
 fn assign_cache_flag(
     parsed: &mut CacheCliFlags,
@@ -242,7 +204,7 @@ fn parse_cache_flags(args: &[String], cmd: &str) -> Result<CacheCliFlags, UcmCli
                 parsed.format = UcmOutputFormat::Json;
                 i = i.saturating_add(1);
             }
-            flag if is_value_flag(flag) => {
+            flag if CACHE_VALUE_FLAGS.contains(&flag) => {
                 let val = args.get(i.saturating_add(1)).ok_or_else(|| {
                     ucm_usage_err(format!("{flag} requires a value for `{cmd}`"))
                 })?;
@@ -256,7 +218,7 @@ fn parse_cache_flags(args: &[String], cmd: &str) -> Result<CacheCliFlags, UcmCli
             }
             other => {
                 if let Some((flag, val)) = other.split_once('=') {
-                    if is_value_flag(flag) {
+                    if CACHE_VALUE_FLAGS.contains(&flag) {
                         assign_cache_flag(&mut parsed, flag, val, cmd)?;
                         i = i.saturating_add(1);
                         continue;
@@ -271,39 +233,10 @@ fn parse_cache_flags(args: &[String], cmd: &str) -> Result<CacheCliFlags, UcmCli
     Ok(parsed)
 }
 
-fn require_str<'a>(
-    opt: &'a Option<String>,
-    flag: &str,
-    cmd: &str,
-) -> Result<&'a str, UcmCliError> {
-    opt.as_deref()
-        .ok_or_else(|| ucm_usage_err(format!("missing required `{flag}` for `{cmd}`")))
-}
-
 fn require_hex32(opt: &Option<String>, flag: &str, cmd: &str) -> Result<Blake3Hex32, UcmCliError> {
-    let raw = require_str(opt, flag, cmd)?;
+    let raw = require_str_opt(opt, flag, cmd)?;
     Blake3Hex32::parse_hex(raw)
         .map_err(|e| ucm_usage_err(format!("invalid {flag} hex digest `{raw}`: {e}")))
-}
-
-fn parse_u64_flag(raw: &str, flag: &str) -> Result<u64, UcmCliError> {
-    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16)
-            .map_err(|e| ucm_usage_err(format!("invalid hex {flag} `{raw}`: {e}")))
-    } else {
-        raw.parse::<u64>()
-            .map_err(|e| ucm_usage_err(format!("invalid u64 {flag} `{raw}`: {e}")))
-    }
-}
-
-fn parse_bool_flag(raw: &str, flag: &str) -> Result<bool, UcmCliError> {
-    match raw {
-        "true" | "1" => Ok(true),
-        "false" | "0" => Ok(false),
-        other => Err(ucm_usage_err(format!(
-            "invalid boolean {flag} `{other}` (expected true|false)"
-        ))),
-    }
 }
 
 fn reject_flags_if_set(pairs: &[(&str, bool)], cmd: &str) -> Result<(), UcmCliError> {
@@ -317,7 +250,7 @@ fn reject_flags_if_set(pairs: &[(&str, bool)], cmd: &str) -> Result<(), UcmCliEr
     Ok(())
 }
 
-fn map_npc1_store_err(err: StoreError) -> UcmCliError {
+pub(crate) fn map_npc1_store_err(err: StoreError) -> UcmCliError {
     if let StoreError::Storage(ref msg) = err {
         let npc1_codes = [
             E_NPC1_WIRE_MAGIC,
@@ -364,13 +297,13 @@ fn parse_key_from_flags(
     parsed: &CacheCliFlags,
     cmd: &str,
 ) -> Result<ProofCacheKey, UcmCliError> {
-    let kind_raw = require_str(&parsed.kind, "--kind", cmd)?;
+    let kind_raw = require_str_opt(&parsed.kind, "--kind", cmd)?;
     let kind = ProofCacheKind::parse_str(kind_raw).map_err(map_npc1_store_err)?;
     let dag_root = require_hex32(&parsed.dag_root, "--dag-root", cmd)?;
     let spec_id = require_hex32(&parsed.spec_id, "--spec-id", cmd)?;
     let abi_id = require_hex32(&parsed.abi_id, "--abi-id", cmd)?;
-    let checker_id = require_str(&parsed.checker_id, "--checker-id", cmd)?.to_string();
-    let isa_raw = require_str(&parsed.isa, "--isa", cmd)?;
+    let checker_id = require_str_opt(&parsed.checker_id, "--checker-id", cmd)?.to_string();
+    let isa_raw = require_str_opt(&parsed.isa, "--isa", cmd)?;
     let isa_tag = normalize_pareto_isa_tag(isa_raw)
         .map_err(map_npc1_store_err)?
         .to_string();
@@ -453,24 +386,24 @@ fn build_proof_payload(
     let npkg_v3_blob = require_hex32(&parsed.npkg_blob, "--npkg-blob", cmd)?;
     let proof_nld1_blob = require_hex32(&parsed.proof_blob, "--proof-blob", cmd)?;
     let semantics_blake3 = require_hex32(&parsed.semantics_blake3, "--semantics-blake3", cmd)?;
-    let nanoda_stack_bytes = parse_u64_flag(
-        require_str(&parsed.nanoda_stack, "--nanoda-stack", cmd)?,
+    let nanoda_stack_bytes = parse_u64_strict(
+        require_str_opt(&parsed.nanoda_stack, "--nanoda-stack", cmd)?,
         "--nanoda-stack",
     )?;
-    let con_ron_verified = parse_bool_flag(
-        require_str(&parsed.con_ron_verified, "--con-ron-verified", cmd)?,
+    let con_ron_verified = parse_bool_strict(
+        require_str_opt(&parsed.con_ron_verified, "--con-ron-verified", cmd)?,
         "--con-ron-verified",
     )?;
-    let leanchecker_verified = parse_bool_flag(
-        require_str(&parsed.leanchecker_verified, "--leanchecker-verified", cmd)?,
+    let leanchecker_verified = parse_bool_strict(
+        require_str_opt(&parsed.leanchecker_verified, "--leanchecker-verified", cmd)?,
         "--leanchecker-verified",
     )?;
-    let proven_step_bound = parse_u64_flag(
-        require_str(&parsed.step_bound, "--step-bound", cmd)?,
+    let proven_step_bound = parse_u64_strict(
+        require_str_opt(&parsed.step_bound, "--step-bound", cmd)?,
         "--step-bound",
     )?;
-    let proven_stack_bytes = parse_u64_flag(
-        require_str(&parsed.stack_bytes, "--stack-bytes", cmd)?,
+    let proven_stack_bytes = parse_u64_strict(
+        require_str_opt(&parsed.stack_bytes, "--stack-bytes", cmd)?,
         "--stack-bytes",
     )?;
     Ok(ProofCachePayload::OptionBProof {
@@ -491,17 +424,18 @@ fn build_fuzz_payload(
 ) -> Result<ProofCachePayload, UcmCliError> {
     reject_proof_flags(parsed, cmd)?;
     reject_test_flags(parsed, cmd)?;
-    let calls_executed = parse_u64_flag(require_str(&parsed.calls, "--calls", cmd)?, "--calls")?;
-    let guard_page_prot_none = parse_bool_flag(
-        require_str(&parsed.guard_page_prot_none, "--guard-page-prot-none", cmd)?,
+    let calls_executed =
+        parse_u64_strict(require_str_opt(&parsed.calls, "--calls", cmd)?, "--calls")?;
+    let guard_page_prot_none = parse_bool_strict(
+        require_str_opt(&parsed.guard_page_prot_none, "--guard-page-prot-none", cmd)?,
         "--guard-page-prot-none",
     )?;
-    let stack_poison_pattern = parse_u64_flag(
-        require_str(&parsed.poison_pattern, "--poison-pattern", cmd)?,
+    let stack_poison_pattern = parse_u64_strict(
+        require_str_opt(&parsed.poison_pattern, "--poison-pattern", cmd)?,
         "--poison-pattern",
     )?;
-    let mismatches = parse_u64_flag(
-        require_str(&parsed.mismatches, "--mismatches", cmd)?,
+    let mismatches = parse_u64_strict(
+        require_str_opt(&parsed.mismatches, "--mismatches", cmd)?,
         "--mismatches",
     )?;
     Ok(ProofCachePayload::SiliconFuzz {
@@ -520,9 +454,12 @@ fn build_test_payload(
     reject_fuzz_flags(parsed, cmd)?;
     let input_digest = require_hex32(&parsed.input_digest, "--input-digest", cmd)?;
     let output_digest = require_hex32(&parsed.output_digest, "--output-digest", cmd)?;
-    let passed = parse_bool_flag(require_str(&parsed.passed, "--passed", cmd)?, "--passed")?;
+    let passed = parse_bool_strict(
+        require_str_opt(&parsed.passed, "--passed", cmd)?,
+        "--passed",
+    )?;
     let step_count = match parsed.step_count.as_deref() {
-        Some(raw) => parse_u64_flag(raw, "--step-count")?,
+        Some(raw) => parse_u64_strict(raw, "--step-count")?,
         None => 1,
     };
     Ok(ProofCachePayload::PureTest {
@@ -621,10 +558,7 @@ pub fn run_ucm_cache_put_cli(args: &[String]) -> Result<(), UcmCliError> {
         println!("{CACHE_CLI_USAGE}");
         return Ok(());
     }
-    let store_dir = parsed
-        .store
-        .clone()
-        .ok_or_else(|| ucm_usage_err(format!("missing required `--store <dir>` for `{cmd}`")))?;
+    let store_dir = require_path_opt(&parsed.store, "--store <dir>", cmd)?;
     let key = parse_key_from_flags(&parsed, cmd)?;
     let payload = build_payload_from_flags(&parsed, key.kind, cmd)?;
     let entry = ProofCacheEntry::new(key, payload).map_err(map_npc1_store_err)?;
@@ -636,15 +570,13 @@ pub fn run_ucm_cache_put_cli(args: &[String]) -> Result<(), UcmCliError> {
     let (root_lock, mut store) = match entry.key().kind {
         ProofCacheKind::OptionBProof => {
             let existing_store = open_existing_cache_blob_store(&store_dir)?;
-            let lock = ProofCacheRootLock::acquire_existing(&resolved).map_err(|e| {
-                UcmCliError::fail(E_NUCM_IO, format!("acquire proof cache root lock: {e}"))
-            })?;
+            let lock = ProofCacheRootLock::acquire_existing(&resolved)
+                .map_err(|e| map_lock_acquire_err(e, "proof cache root lock"))?;
             (lock, existing_store)
         }
         ProofCacheKind::SiliconFuzz | ProofCacheKind::PureTest => {
-            let lock = ProofCacheRootLock::acquire(&resolved).map_err(|e| {
-                UcmCliError::fail(E_NUCM_IO, format!("acquire proof cache root lock: {e}"))
-            })?;
+            let lock = ProofCacheRootLock::acquire(&resolved)
+                .map_err(|e| map_lock_acquire_err(e, "proof cache root lock"))?;
             let blob_store = ShardedDiskBlobStore::open(resolved.join("blobs"))
                 .map_err(|e| UcmCliError::fail(E_NUCM_STORE, e.to_string()))?;
             (lock, blob_store)
@@ -693,10 +625,7 @@ pub fn run_ucm_cache_get_cli(args: &[String]) -> Result<(), UcmCliError> {
     reject_proof_flags(&parsed, cmd)?;
     reject_fuzz_flags(&parsed, cmd)?;
     reject_test_flags(&parsed, cmd)?;
-    let store_dir = parsed
-        .store
-        .clone()
-        .ok_or_else(|| ucm_usage_err(format!("missing required `--store <dir>` for `{cmd}`")))?;
+    let store_dir = require_path_opt(&parsed.store, "--store <dir>", cmd)?;
     let key = parse_key_from_flags(&parsed, cmd)?;
     let hamt_key = cache_hamt_key(&key).map_err(map_npc1_store_err)?;
 
@@ -754,10 +683,7 @@ pub fn run_ucm_cache_stats_cli(args: &[String]) -> Result<(), UcmCliError> {
     reject_proof_flags(&parsed, cmd)?;
     reject_fuzz_flags(&parsed, cmd)?;
     reject_test_flags(&parsed, cmd)?;
-    let store_dir = parsed
-        .store
-        .clone()
-        .ok_or_else(|| ucm_usage_err(format!("missing required `--store <dir>` for `{cmd}`")))?;
+    let store_dir = require_path_opt(&parsed.store, "--store <dir>", cmd)?;
 
     let store = open_existing_cache_blob_store(&store_dir)?;
     let cache_root = read_proof_cache_root(&store_dir)?;

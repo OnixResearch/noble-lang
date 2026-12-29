@@ -1,0 +1,1273 @@
+#![cfg(feature = "std")]
+#![forbid(unsafe_code)]
+//! End-to-end tests for unified fail-closed GC root collection and sweeping across
+//! `world_root.hex`, `ucm-branches/*.head` (with multi-generation `parent_snapshot` ancestry),
+//! and `ucm-proof-cache.root` (`NPC1` HAMT + `.npkg` v3 + `NLD1` proof blobs).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use noble_store_core::core::{
+    AbiId, AdmissionReceipt, AuthorId, Blake3Hex32, BlobStorePort, BundleHash, CalleeBindingParams,
+    CalleeBindingRecord, CertifiedCheckerMetadata, ContractEntry, ContractEntryParams, ContractId,
+    DocIndexEntry, DocIndexPort, DocKey, ImplBundle, ImplBundleParams, IsaTarget, PeakStackBinding,
+    ProofContextId, SlotTablePort, SpecId, SwImportIdHex, VerifiedImplSlot,
+};
+use noble_store_core::flat_dag_store::put_store_world_prog_dag;
+use noble_store_core::fs_slot::AtomicFsSlotTable;
+use noble_store_core::local_disk::{
+    acquire_store_gc_shared_barrier, collect_all_store_gc_roots, gc_unreferenced_blobs,
+    write_ucm_branch_head_cas, AtomicWorldRootRef, DataDirLayout, DiskBlobStore, DiskDocIndex,
+    LocalOfflineStore, ProofCacheRootLock, ShardedDiskBlobStore, UcmBranchHeadLock, UcmBranchName,
+    WorldStoreLock,
+};
+use noble_store_core::merkle_world::{
+    commit_world_root, insert_pareto_candidate_unadmitted, load_world_root, ParetoCandidate,
+    ParetoCandidateMetrics, WorldRootCommitInput,
+};
+use noble_store_core::storage_port::SlotStoragePort;
+use noble_store_core::ucm_namespace::{
+    add_term, get_snapshot, put_snapshot, NamespaceSnapshot, TermBinding, UcmPath,
+};
+use noble_store_core::ucm_proof_cache::{
+    get_proof_cache_entry, put_proof_cache_entry, ProofCacheEntry, ProofCacheKey, ProofCacheKind,
+    ProofCachePayload, NANODA_STRICT_STACK_BYTES,
+};
+use noble_verify_core::evidence::{
+    AdapterSoundnessMeta, CallerVisibleMemoryObligations, ConsumerAdmissionPolicy,
+    EntryPreconditionWitness, EstablishedProperties, EvidenceIdentities, ExecutionModel,
+    ProofScope, PropertyStatus, ReleaseProfile, ResearchEvidence, ResourceObserverKind,
+    SpecAgreementEvidence, StackInitialStateAssumption, TheoremRef,
+};
+use noble_verify_core::lean_kernel_nostd::{
+    checkpoint_base_env, BaseCheckpointRoots, KernelCheckLimits,
+};
+use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
+use noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes;
+use noble_verify_core::resource_bound::{
+    AccountingRule, BoundExpr, InputDomain, ProvenBound, ResourceEvidence, ResourceUnit,
+};
+use noble_verify_core::store_linked::StoreCasNode;
+use noble_verify_ext::encode_delta_from_text_export;
+use noble_verify_ext::noble_ssa_ast::parser::parse_store_world_ssa;
+use noble_verify_ext::npkg_v3_builder::{
+    build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol,
+};
+
+static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_test_dir(tag: &str) -> PathBuf {
+    let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("noble-ucm-gc-roots-{tag}-{pid}-{seq}"));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn digest_of(tag: &str) -> Blake3Hex32 {
+    Blake3Hex32::of_bytes(tag.as_bytes())
+}
+
+fn build_minimal_nld1_delta(root_name: &str) -> Vec<u8> {
+    let base_ndjson = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"NobleBaseId\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
+        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"ie\":1,\"bvar\":0}\n",
+        "{\"ie\":2,\"bvar\":1}\n",
+        "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n",
+        "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":0}}\n",
+        "{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":1}}\n",
+        "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":2,\"type\":0}}\n",
+        "{\"thm\":{\"levelParams\":[],\"name\":1,\"type\":4,\"value\":6}}\n"
+    );
+    let checkpoint = checkpoint_base_env(
+        base_ndjson.as_bytes(),
+        BaseCheckpointRoots::AllDeclsInDag,
+        1024 * 1024,
+        &KernelCheckLimits::default_nostd(),
+    )
+    .expect("checkpoint base env");
+    let base_decl_names: BTreeSet<String> = ["NobleBaseId".to_string()].into_iter().collect();
+    let mut full = String::from(base_ndjson);
+    let mut prev_id: u32 = 0;
+    for (step, seg) in root_name.split('.').enumerate() {
+        let next_id = 10u32 + (step as u32);
+        full.push_str(&format!(
+            "{{\"in\":{next_id},\"str\":{{\"pre\":{prev_id},\"str\":\"{seg}\"}}}}\n"
+        ));
+        prev_id = next_id;
+    }
+    full.push_str("{\"ie\":7,\"const\":{\"name\":1,\"us\":[]}}\n");
+    full.push_str(&format!(
+        "{{\"thm\":{{\"levelParams\":[],\"name\":{prev_id},\"type\":4,\"value\":7}}}}\n"
+    ));
+    encode_delta_from_text_export(&full, &base_decl_names, checkpoint.closure_blake3())
+        .expect("encode NLD1 delta")
+}
+
+fn build_structural_npkg_v3(tag: &str) -> (Vec<u8>, Vec<u8>) {
+    let code = [0x90u8, 0x90u8, 0x90u8, 0xc3u8];
+    let text_off = 4096usize;
+    let mut elf = vec![0u8; text_off + code.len()];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2;
+    elf[5] = 1;
+    elf[6] = 1;
+    elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+    elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[24..32].copy_from_slice(&(text_off as u64).to_le_bytes());
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    elf[56..58].copy_from_slice(&2u16.to_le_bytes());
+    let p0 = 64usize;
+    elf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
+    elf[p0 + 4..p0 + 8].copy_from_slice(&4u32.to_le_bytes());
+    elf[p0 + 32..p0 + 40].copy_from_slice(&176u64.to_le_bytes());
+    elf[p0 + 40..p0 + 48].copy_from_slice(&176u64.to_le_bytes());
+    elf[p0 + 48..p0 + 56].copy_from_slice(&4096u64.to_le_bytes());
+    let p1 = p0 + 56;
+    let clen = code.len() as u64;
+    elf[p1..p1 + 4].copy_from_slice(&1u32.to_le_bytes());
+    elf[p1 + 4..p1 + 8].copy_from_slice(&5u32.to_le_bytes());
+    elf[p1 + 8..p1 + 16].copy_from_slice(&(text_off as u64).to_le_bytes());
+    elf[p1 + 16..p1 + 24].copy_from_slice(&(text_off as u64).to_le_bytes());
+    elf[p1 + 24..p1 + 32].copy_from_slice(&(text_off as u64).to_le_bytes());
+    elf[p1 + 32..p1 + 40].copy_from_slice(&clen.to_le_bytes());
+    elf[p1 + 40..p1 + 48].copy_from_slice(&clen.to_le_bytes());
+    elf[p1 + 48..p1 + 56].copy_from_slice(&4096u64.to_le_bytes());
+    elf[text_off..text_off + code.len()].copy_from_slice(&code);
+
+    let spec = *digest_of(&format!("spec:{tag}")).as_bytes();
+    let contract = *digest_of(&format!("contract:{tag}")).as_bytes();
+    let abi = *digest_of(&format!("abi:{tag}")).as_bytes();
+    let target_root = format!("Noble.Gc.{tag}");
+    let nld1 = build_minimal_nld1_delta(&target_root);
+    let sym = NpkgV3BuildSymbol {
+        name: "noble_gc_fn",
+        exec_offset: 0,
+        size_bytes: code.len() as u32,
+        stack_bound_bytes: 32,
+        isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
+        spec_id: spec,
+        target_root: &target_root,
+        nld1_bytes: &nld1,
+    };
+    let npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: spec,
+        contract_id: contract,
+        abi_id: abi,
+        metadata_bytes: tag.as_bytes(),
+        exec_text_bytes: &code,
+        payload_bytes: &elf,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &[sym],
+    })
+    .expect("build structural .npkg v3");
+    (npkg, nld1)
+}
+
+fn write_stale_tmp(dir: &Path, name: &str) -> PathBuf {
+    let p = dir.join(name);
+    fs::write(&p, b"stale-temp-garbage-payload").expect("write stale tmp");
+    p
+}
+
+#[test]
+fn sharded_gc_store_all_roots_pins_world_ucm_history_and_npc1_while_sweeping_orphans() {
+    let store_dir = temp_test_dir("sharded_all_roots");
+    let blobs_dir = store_dir.join("blobs");
+    let mut sharded = ShardedDiskBlobStore::open(blobs_dir.clone()).expect("open sharded");
+
+    // 1. Live world_root.hex with a Pareto candidate (.npkg v3 + proof_table blob).
+    let (world_npkg, _world_nld1) = build_structural_npkg_v3("world_pareto");
+    let world_view = verify_npkg_v3_structural_bytes(&world_npkg).expect("parse world npkg");
+    let world_npkg_digest = Blake3Hex32::of_bytes(&world_npkg);
+    let world_proof_table_digest = Blake3Hex32::from_bytes(*world_view.proof_table_blake3());
+    sharded
+        .put_blob_verified(&world_npkg_digest, &world_npkg)
+        .expect("put world npkg");
+    sharded
+        .put_blob_verified(&world_proof_table_digest, world_view.proof_table_slice())
+        .expect("put world proof_table");
+    let cas_node = StoreCasNode::from_npkg_v3_structural_unadmitted(&world_npkg, Vec::new(), &[0])
+        .expect("cas node");
+    let cand = ParetoCandidate::from_store_cas_node_unadmitted(
+        &cas_node,
+        &world_npkg,
+        ParetoCandidateMetrics {
+            step_bound: 100,
+            ct_level: 2,
+            dep_cut_mask: 0,
+        },
+    )
+    .expect("pareto cand");
+    let p_rcpt =
+        insert_pareto_candidate_unadmitted(&mut sharded, None, cand).expect("insert pareto");
+    let world_snap = commit_world_root(
+        &mut sharded,
+        WorldRootCommitInput::genesis(None, Some(p_rcpt.new_pareto_root().clone()), None, None),
+    )
+    .expect("commit world root");
+    let world_ref = AtomicWorldRootRef::open(store_dir.clone()).expect("open world ref");
+    world_ref
+        .swap_atomic(&world_snap)
+        .expect("swap world_root.hex");
+
+    // 2. Multiple UCM branches (`main` with 2-gen history + `feature` branch) referencing
+    //    NFD1 dag_blobs and npkg_v3_blobs!
+    let nssa_v1 = "\
+@pre has_world_token false
+fn add_v1(%a: i64, %b: i64) -> i64 {
+  %s = i64.add %a, %b
+  ret %s
+}
+";
+    let nssa_v2 = "\
+@pre has_world_token false
+fn add_v2(%a: i64, %b: i64) -> i64 {
+  %s = i64.add %a, %b
+  %t = i64.xor %s, %a
+  ret %t
+}
+";
+    let dag1 = put_store_world_prog_dag(
+        &mut sharded,
+        &parse_store_world_ssa(nssa_v1).expect("parse v1"),
+    )
+    .expect("put dag1");
+    let dag2 = put_store_world_prog_dag(
+        &mut sharded,
+        &parse_store_world_ssa(nssa_v2).expect("parse v2"),
+    )
+    .expect("put dag2");
+    let (ucm_npkg, _ucm_nld1) = build_structural_npkg_v3("ucm_term_pkg");
+    let ucm_npkg_digest = Blake3Hex32::of_bytes(&ucm_npkg);
+    sharded
+        .put_blob_verified(&ucm_npkg_digest, &ucm_npkg)
+        .expect("put ucm npkg");
+
+    let snap_gen0 = NamespaceSnapshot::empty();
+    let snap_gen1 = add_term(
+        &snap_gen0,
+        &UcmPath::parse("math.add").expect("path"),
+        TermBinding {
+            dag_blob: dag1.wire_blob_blake3().clone(),
+            dag_root: Blake3Hex32::from_bytes(*dag1.root_digest().as_bytes()),
+            signature_digest: digest_of("sig:add_v1"),
+            spec_id: Some(digest_of("spec:add")),
+            npkg_v3_blob: Some(ucm_npkg_digest.clone()),
+            callee_roots: Vec::new(),
+            doc_summary: "gen1 add".to_string(),
+        },
+    )
+    .expect("add gen1");
+    let snap_gen1_digest = put_snapshot(&mut sharded, &snap_gen1).expect("put snap gen1");
+
+    let mut snap_gen2 = add_term(
+        &snap_gen1,
+        &UcmPath::parse("math.add_xor").expect("path"),
+        TermBinding {
+            dag_blob: dag2.wire_blob_blake3().clone(),
+            dag_root: Blake3Hex32::from_bytes(*dag2.root_digest().as_bytes()),
+            signature_digest: digest_of("sig:add_v2"),
+            spec_id: None,
+            npkg_v3_blob: None,
+            callee_roots: Vec::new(),
+            doc_summary: "gen2 add_xor".to_string(),
+        },
+    )
+    .expect("add gen2");
+    snap_gen2.parent_snapshot = Some(snap_gen1_digest.clone());
+    snap_gen2.generation = snap_gen1.generation + 1;
+    let snap_gen2_digest = put_snapshot(&mut sharded, &snap_gen2).expect("put snap gen2");
+
+    let main_branch = UcmBranchName::parse("main").expect("main");
+    write_ucm_branch_head_cas(&store_dir, &main_branch, None, &snap_gen2_digest)
+        .expect("write main head");
+    let feat_branch = UcmBranchName::parse("feature-opt").expect("feature");
+    write_ucm_branch_head_cas(&store_dir, &feat_branch, None, &snap_gen1_digest)
+        .expect("write feature head");
+
+    // 3. Live ucm-proof-cache.root with OptionBProof (.npkg v3 + NLD1) AND PureTest entries.
+    let (cache_npkg, cache_nld1) = build_structural_npkg_v3("cache_opt_b");
+    let cache_npkg_digest = Blake3Hex32::of_bytes(&cache_npkg);
+    let cache_nld1_digest = Blake3Hex32::of_bytes(&cache_nld1);
+    sharded
+        .put_blob_verified(&cache_npkg_digest, &cache_npkg)
+        .expect("put cache npkg");
+    sharded
+        .put_blob_verified(&cache_nld1_digest, &cache_nld1)
+        .expect("put cache nld1");
+
+    let proof_key = ProofCacheKey {
+        dag_root: Blake3Hex32::from_bytes(*dag1.root_digest().as_bytes()),
+        spec_id: digest_of("spec:cache_opt_b"),
+        abi_id: digest_of("abi:cache_opt_b"),
+        checker_id: "noble-pcc/lean4.35-nanoda-conron".to_string(),
+        isa_tag: "x86_64-baseline".to_string(),
+        kind: ProofCacheKind::OptionBProof,
+    };
+    let proof_entry = ProofCacheEntry::new(
+        proof_key.clone(),
+        ProofCachePayload::OptionBProof {
+            npkg_v3_blob: cache_npkg_digest.clone(),
+            proof_nld1_blob: cache_nld1_digest.clone(),
+            semantics_blake3: digest_of("sem:x86"),
+            nanoda_stack_bytes: NANODA_STRICT_STACK_BYTES,
+            con_ron_verified: true,
+            leanchecker_verified: true,
+            proven_step_bound: 200,
+            proven_stack_bytes: 32,
+        },
+    )
+    .expect("proof entry");
+    let pc1 = put_proof_cache_entry(&mut sharded, None, &proof_entry).expect("put proof entry");
+
+    let test_key = ProofCacheKey {
+        dag_root: Blake3Hex32::from_bytes(*dag2.root_digest().as_bytes()),
+        spec_id: digest_of("spec:pure_test"),
+        abi_id: digest_of("abi:pure_test"),
+        checker_id: "noble-eval/v1".to_string(),
+        isa_tag: "x86_64-baseline".to_string(),
+        kind: ProofCacheKind::PureTest,
+    };
+    let test_entry = ProofCacheEntry::new(
+        test_key.clone(),
+        ProofCachePayload::PureTest {
+            input_digest: digest_of("in:1"),
+            output_digest: digest_of("out:1"),
+            passed: true,
+            step_count: 7,
+        },
+    )
+    .expect("test entry");
+    let pc2 = put_proof_cache_entry(&mut sharded, Some(pc1.new_cache_root()), &test_entry)
+        .expect("put test entry");
+    let cache_lock = ProofCacheRootLock::acquire(&store_dir).expect("acquire cache lock");
+    cache_lock
+        .write_root(pc2.new_cache_root())
+        .expect("write ucm-proof-cache.root");
+    drop(cache_lock);
+
+    // 4. Plant 2 unreferenced orphan blobs + stale .tmp.* files (using dead PID 99999999).
+    let orphan_a = sharded
+        .put_blob(b"unreferenced-orphan-blob-alpha")
+        .expect("put orphan a");
+    let orphan_b = sharded
+        .put_blob(b"unreferenced-orphan-blob-beta")
+        .expect("put orphan b");
+    let tmp_blob = write_stale_tmp(&blobs_dir, ".stale.blob.tmp.99999999.1");
+    let tmp_root = write_stale_tmp(&store_dir, ".world_root.hex.tmp.99999999.2");
+    let tmp_branch = write_stale_tmp(
+        &store_dir.join("ucm-branches"),
+        ".main.head.tmp.99999999.3",
+    );
+
+    // Collect roots directly to verify every live digest is pinned.
+    let roots = collect_all_store_gc_roots(&store_dir, &sharded).expect("collect all roots");
+    for live in [
+        world_snap.world_root_blake3(),
+        &world_npkg_digest,
+        &world_proof_table_digest,
+        &snap_gen1_digest,
+        &snap_gen2_digest,
+        dag1.wire_blob_blake3(),
+        dag2.wire_blob_blake3(),
+        &ucm_npkg_digest,
+        pc2.new_cache_root(),
+        pc1.entry_blob_blake3(),
+        pc2.entry_blob_blake3(),
+        &cache_npkg_digest,
+        &cache_nld1_digest,
+    ] {
+        assert!(
+            roots.contains(live),
+            "live digest `{}` missing from unified GC roots",
+            live.to_hex()
+        );
+    }
+
+    // 5. Run unified sharded GC!
+    let report = sharded
+        .gc_store_all_roots(&store_dir)
+        .expect("gc_store_all_roots");
+    assert_eq!(report.deleted_blobs, 2, "exactly 2 orphan blobs deleted");
+    assert_eq!(report.stale_tmps_deleted, 3, "all 3 stale .tmp.* files swept");
+    assert!(report.retained_blobs >= 12);
+    assert!(report.reclaimed_bytes > 0);
+
+    // Orphans & stale tmps are gone.
+    assert!(!sharded.contains_blob(&orphan_a).expect("check orphan_a"));
+    assert!(!sharded.contains_blob(&orphan_b).expect("check orphan_b"));
+    assert!(!tmp_blob.exists());
+    assert!(!tmp_root.exists());
+    assert!(!tmp_branch.exists());
+
+    // 100% of live world, UCM history, NFD1 DAGs, .npkg v3, and NPC1 entries remain readable!
+    assert_eq!(
+        load_world_root(&sharded, world_snap.world_root_blake3())
+            .expect("world root still readable")
+            .world_root_blake3(),
+        world_snap.world_root_blake3()
+    );
+    assert_eq!(
+        get_snapshot(&sharded, &snap_gen2_digest).expect("gen2 readable"),
+        snap_gen2
+    );
+    assert_eq!(
+        get_snapshot(&sharded, &snap_gen1_digest).expect("gen1 history readable"),
+        snap_gen1
+    );
+    assert!(sharded
+        .contains_blob(&BundleHash::from_digest(dag1.wire_blob_blake3().clone()))
+        .expect("dag1 intact"));
+    assert!(sharded
+        .contains_blob(&BundleHash::from_digest(dag2.wire_blob_blake3().clone()))
+        .expect("dag2 intact"));
+    assert!(sharded
+        .contains_blob(&BundleHash::from_digest(ucm_npkg_digest))
+        .expect("ucm npkg intact"));
+    assert_eq!(
+        get_proof_cache_entry(&sharded, Some(pc2.new_cache_root()), &proof_key)
+            .expect("NPC1 OptionBProof still verifiable"),
+        Some(proof_entry)
+    );
+    assert_eq!(
+        get_proof_cache_entry(&sharded, Some(pc2.new_cache_root()), &test_key)
+            .expect("NPC1 PureTest still readable"),
+        Some(test_entry)
+    );
+
+    let _ = fs::remove_dir_all(&store_dir);
+}
+
+#[test]
+fn flat_gc_unreferenced_blobs_retains_live_ucm_and_npc1_blobs_while_deleting_orphans() {
+    let store_dir = temp_test_dir("flat_gc_ucm_npc1");
+    let layout = DataDirLayout::open(store_dir.clone()).expect("open layout");
+    let flat_blobs = DiskBlobStore::open(layout.blobs_dir().to_path_buf()).expect("open flat");
+    let docs = DiskDocIndex::open_from_layout(&layout).expect("open docs");
+    let slots = AtomicFsSlotTable::new(layout.slots_dir().to_path_buf()).expect("open slots");
+
+    // Store UCM snapshot + NFD1 + NPC1 blobs directly as FLAT blobs in `<store>/blobs/<hex>.blob`!
+    let nssa = "\
+@pre has_world_token false
+fn flat_fn(%x: i64) -> i64 {
+  %c1 = const 1
+  %r = i64.add %x, %c1
+  ret %r
+}
+";
+    let prog = parse_store_world_ssa(nssa).expect("parse");
+    let arena = noble_verify_ext::flat_ssa_dag::FlatDagArena::from_store_world_prog(&prog)
+        .expect("arena");
+    let nfd1_wire = arena.encode_nfd1().expect("encode nfd1");
+    let nfd1_hash = flat_blobs.put_blob(&nfd1_wire).expect("put flat nfd1");
+    let dag_blob = nfd1_hash.as_digest().clone();
+
+    let snap = add_term(
+        &NamespaceSnapshot::empty(),
+        &UcmPath::parse("math.flat_fn").expect("path"),
+        TermBinding {
+            dag_blob: dag_blob.clone(),
+            dag_root: Blake3Hex32::from_bytes(*arena.root_digest().as_bytes()),
+            signature_digest: digest_of("sig:flat_fn"),
+            spec_id: None,
+            npkg_v3_blob: None,
+            callee_roots: Vec::new(),
+            doc_summary: "flat fn".to_string(),
+        },
+    )
+    .expect("add term");
+    let snap_wire = snap.encode_wire().expect("encode snap");
+    let snap_hash = flat_blobs.put_blob(&snap_wire).expect("put flat snap");
+    let branch = UcmBranchName::parse("main").expect("main");
+    write_ucm_branch_head_cas(&store_dir, &branch, None, snap_hash.as_digest())
+        .expect("write main head");
+
+    // Put a PureTest NPC1 entry into flat blobs + HAMT root (by writing HAMT via Sharded ->
+    // read bytes -> copy to flat or using flat DiskBlobStore directly via a minimal HAMT leaf).
+    let pure_key = ProofCacheKey {
+        dag_root: Blake3Hex32::from_bytes(*arena.root_digest().as_bytes()),
+        spec_id: digest_of("spec:flat_test"),
+        abi_id: digest_of("abi:flat_test"),
+        checker_id: "noble-eval/v1".to_string(),
+        isa_tag: "x86_64-baseline".to_string(),
+        kind: ProofCacheKind::PureTest,
+    };
+    let pure_entry = ProofCacheEntry::new(
+        pure_key.clone(),
+        ProofCachePayload::PureTest {
+            input_digest: digest_of("in:flat"),
+            output_digest: digest_of("out:flat"),
+            passed: true,
+            step_count: 3,
+        },
+    )
+    .expect("pure entry");
+    let entry_wire = pure_entry.encode_npc1().expect("encode npc1");
+    let entry_hash = flat_blobs.put_blob(&entry_wire).expect("put flat npc1");
+    let hamt_key = noble_store_core::ucm_proof_cache::cache_hamt_key(&pure_key).expect("hamt key");
+    let mut leaf_payload = Vec::with_capacity(64);
+    leaf_payload.extend_from_slice(hamt_key.as_bytes());
+    leaf_payload.extend_from_slice(entry_hash.as_digest().as_bytes());
+    let leaf_wire = noble_store_core::merkle_world::encode_nmd1_node(
+        noble_store_core::merkle_world::WorldNodeKind::HamtLeaf,
+        &leaf_payload,
+    )
+    .expect("encode hamt leaf");
+    let leaf_hash = flat_blobs.put_blob(&leaf_wire).expect("put flat hamt leaf");
+    let cache_lock = ProofCacheRootLock::acquire(&store_dir).expect("cache lock");
+    cache_lock
+        .write_root(leaf_hash.as_digest())
+        .expect("write proof cache root");
+    drop(cache_lock);
+
+    // Plant an unreferenced flat orphan blob and a stale tmp in ucm-branches.
+    let orphan = flat_blobs
+        .put_blob(b"flat-orphan-must-be-deleted")
+        .expect("put flat orphan");
+    let stale_branch_tmp = write_stale_tmp(
+        &store_dir.join("ucm-branches"),
+        ".main.head.tmp.99999999.7",
+    );
+
+    let report =
+        gc_unreferenced_blobs(&layout, &flat_blobs, &docs, &slots, &[]).expect("flat gc");
+    assert_eq!(report.deleted_blobs, 1, "orphan flat blob deleted");
+    assert_eq!(report.retained_blobs, 4, "snap + nfd1 + hamt leaf + npc1 entry retained");
+    assert_eq!(report.stale_tmps_deleted, 1, "ucm-branches stale tmp swept");
+    assert!(!flat_blobs.contains_blob(&orphan).expect("orphan gone"));
+    assert!(!stale_branch_tmp.exists());
+    assert!(flat_blobs.contains_blob(&nfd1_hash).expect("nfd1 retained"));
+    assert!(flat_blobs.contains_blob(&snap_hash).expect("snap retained"));
+    assert!(flat_blobs.contains_blob(&leaf_hash).expect("hamt leaf retained"));
+    assert!(flat_blobs.contains_blob(&entry_hash).expect("npc1 entry retained"));
+
+    let _ = fs::remove_dir_all(&store_dir);
+}
+
+#[test]
+fn gc_store_all_roots_fails_closed_on_corrupt_or_symlink_head_without_deleting_blobs() {
+    // 1. Corrupt .head file -> fail closed, ZERO blobs deleted!
+    let store_corrupt = temp_test_dir("corrupt_head");
+    let sharded_c = ShardedDiskBlobStore::open(store_corrupt.join("blobs")).expect("open");
+    let canary_c = sharded_c
+        .put_blob(b"canary-must-survive-corrupt-head")
+        .expect("put canary");
+    let branches_c = store_corrupt.join("ucm-branches");
+    fs::create_dir_all(&branches_c).expect("mkdir ucm-branches");
+    fs::write(branches_c.join("main.head"), b"not-a-64-char-hex-digest\n").expect("write corrupt");
+
+    let err = sharded_c
+        .gc_store_all_roots(&store_corrupt)
+        .expect_err("corrupt .head must fail closed");
+    assert!(
+        err.to_string().contains("digest")
+            || err.to_string().contains("hex")
+            || err.to_string().contains("64"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        sharded_c.contains_blob(&canary_c).expect("check canary"),
+        "canary blob MUST NOT be deleted when GC fails closed on corrupt .head"
+    );
+    let _ = fs::remove_dir_all(&store_corrupt);
+
+    // 2. Symlink inside ucm-branches/*.head -> fail closed, ZERO blobs deleted!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let store_sym = temp_test_dir("symlink_head");
+        let sharded_s = ShardedDiskBlobStore::open(store_sym.join("blobs")).expect("open");
+        let canary_s = sharded_s
+            .put_blob(b"canary-must-survive-symlink-head")
+            .expect("put canary");
+        let branches_s = store_sym.join("ucm-branches");
+        fs::create_dir_all(&branches_s).expect("mkdir ucm-branches");
+        let decoy = store_sym.join("decoy.head");
+        fs::write(&decoy, format!("{}\n", digest_of("decoy").to_hex())).expect("write decoy");
+        symlink(&decoy, branches_s.join("evil.head")).expect("symlink evil.head");
+
+        let err_s = sharded_s
+            .gc_store_all_roots(&store_sym)
+            .expect_err("symlink .head must fail closed");
+        assert!(
+            err_s.to_string().contains("symlink"),
+            "expected symlink rejection, got: {err_s}"
+        );
+        assert!(
+            sharded_s.contains_blob(&canary_s).expect("check canary"),
+            "canary blob MUST NOT be deleted when GC fails closed on symlink .head"
+        );
+        let _ = fs::remove_dir_all(&store_sym);
+    }
+}
+
+fn build_test_impl_bundle_and_slot(tag: u8) -> (ImplBundle, VerifiedImplSlot) {
+    let spec_id = SpecId::from_digest(Blake3Hex32::from_bytes([tag; 32]));
+    let contract_id = ContractId::from_digest(Blake3Hex32::from_bytes([tag.wrapping_add(1); 32]));
+    let abi_id = AbiId::from_digest(Blake3Hex32::from_bytes([tag.wrapping_add(2); 32]));
+    let artifact_bytes = vec![0x90u8, 0x90, 0x90, 0xc3, tag, tag.wrapping_add(1), 0x90, 0xc3];
+    let bundle = ImplBundle::build(ImplBundleParams {
+        spec_id,
+        contract_id,
+        abi_id,
+        isa_required: IsaTarget::X86_64Baseline,
+        claimed_step_bound: 24,
+        claimed_stack_bytes: 64,
+        artifact_bytes,
+        witness_payload: format!("gc-slot-test-{tag}"),
+    })
+    .expect("build impl bundle");
+    let checker = *blake3::hash(b"gc-slot-test-checker").as_bytes();
+    let policy = ConsumerAdmissionPolicy::strict(checker).expect("policy");
+    let dom = InputDomain::new("unit", BTreeMap::new()).expect("dom");
+    let step_b = ProvenBound::new(
+        ResourceUnit::InclusiveNativeInstructions,
+        dom.clone(),
+        BoundExpr::Const(bundle.claimed_step_bound()),
+        ExecutionModel::X86_64StoreWorld,
+        AccountingRule::InclusiveNativeInsnCount,
+        "GcSlotTest.step",
+    )
+    .expect("step");
+    let stack_b = ProvenBound::new(
+        ResourceUnit::StackBytes,
+        dom,
+        BoundExpr::Const(bundle.claimed_stack_bytes()),
+        ExecutionModel::X86_64StoreWorld,
+        AccountingRule::StaticPeakStackBytes,
+        "GcSlotTest.stack",
+    )
+    .expect("stack");
+    let thm = |n: &str| {
+        TheoremRef::new("GcSlotTest", n, *blake3::hash(n.as_bytes()).as_bytes()).expect("thm")
+    };
+    let spec_bytes = *bundle.spec_id().as_digest().as_bytes();
+    let auth = policy
+        .mint_verified_authority(*blake3::hash(bundle.artifact_bytes()).as_bytes())
+        .expect("auth");
+    let ev = ResearchEvidence::new(
+        EvidenceIdentities {
+            kernel_name: "gc_slot_test".to_string(),
+            artifact_blake3: *bundle.artifact_blake3().as_bytes(),
+            source_ssa_blake3: *blake3::hash(b"gc_slot_ssa").as_bytes(),
+            spec_id: Some(spec_bytes),
+            checker_digest: checker,
+            statement_authority: auth,
+        },
+        ExecutionModel::X86_64StoreWorld,
+        ProofScope::UnboundedSymbolic,
+        AdapterSoundnessMeta {
+            stack_mem_initial: StackInitialStateAssumption::ArbitraryStackMem0,
+            entry_precondition: EntryPreconditionWitness::Inhabited(thm("entry")),
+            resource_observer: ResourceObserverKind::ConcreteComputable,
+        },
+        EstablishedProperties {
+            return_value: PropertyStatus::Established(thm("ret")),
+            final_memory: CallerVisibleMemoryObligations {
+                output_bytes_match_source: PropertyStatus::Established(thm("out")),
+                preservation_outside_write_footprint: PropertyStatus::Established(thm("pres")),
+                private_frame_extent: PropertyStatus::Established(thm("frame")),
+                stack_safety: PropertyStatus::Established(thm("ss")),
+                return_slot_integrity: PropertyStatus::Established(thm("ret_slot")),
+                region_frame_disjointness: PropertyStatus::Established(thm("reg_disj")),
+                stack_bound: PropertyStatus::Established(stack_b.clone()),
+            },
+            spec_agreement: PropertyStatus::Established(SpecAgreementEvidence {
+                spec_id: spec_bytes,
+                behavioral_spec_ref: thm("spec"),
+            }),
+            termination: PropertyStatus::Established(thm("term")),
+            execution_bound: ResourceEvidence::proven(step_b),
+            access_safety: PropertyStatus::Established(thm("acc")),
+            abi_restoration: PropertyStatus::Established(thm("abi")),
+            leakage: None,
+        },
+    )
+    .expect("evidence");
+    let cap = policy
+        .authorize(&ev, ReleaseProfile::CallableCallee)
+        .expect("cap");
+    let callee_binding = CalleeBindingRecord::new(CalleeBindingParams {
+        entry_precondition: "SWEntryPreSat".to_string(),
+        target_offset: 0,
+        callee_bytes_blake3: bundle.artifact_blake3().clone(),
+        contract_id: bundle.contract_id().clone(),
+        exec_fn: "ExecStoreWorldLinked".to_string(),
+        peak_stack_fn: PeakStackBinding::new("gc_slot_peak_stack", 64).expect("peak"),
+        transitive_deps: Vec::new(),
+    })
+    .expect("callee_binding");
+    let receipt = AdmissionReceipt::from_capability(
+        &cap,
+        CertifiedCheckerMetadata {
+            spec_id: bundle.spec_id().clone(),
+            contract_id: bundle.contract_id().clone(),
+            abi_id: bundle.abi_id().clone(),
+            bundle_blake3: bundle.bundle_blake3().clone(),
+            required_isa: bundle.isa_required(),
+            proven_stack_bound: stack_b,
+            callee_binding,
+            checker_summary: "gc-slot-unit-ok".to_string(),
+        },
+    )
+    .expect("receipt");
+    let slot = VerifiedImplSlot::admit(bundle.clone(), receipt, None).expect("admit slot");
+    (bundle, slot)
+}
+
+#[test]
+fn p0_1_gc_store_all_roots_pins_local_offline_store_contract_impl_docs_slots_and_ucm_world_npc1() {
+    let store_dir = temp_test_dir("p0_1_shared_offline_and_ucm");
+    let offline = LocalOfflineStore::open(store_dir.clone()).expect("open offline store");
+    let mut sharded =
+        ShardedDiskBlobStore::open(offline.layout().blobs_dir().to_path_buf()).expect("sharded");
+    let author = AuthorId::parse("gc-p0-test").expect("author");
+
+    // 1. contract/ root
+    let contract_entry = ContractEntry::build(ContractEntryParams {
+        spec_id: SpecId::from_digest(digest_of("p0:contract:spec")),
+        contract_id: ContractId::from_digest(digest_of("p0:contract:id")),
+        abi_id: AbiId::from_digest(digest_of("p0:contract:abi")),
+        sw_import_id: SwImportIdHex::from_digest(digest_of("p0:contract:sw")),
+        proof_context_id: ProofContextId::from_digest(digest_of("p0:contract:ctx")),
+        isa_required: IsaTarget::X86_64Baseline,
+        max_stack_bytes: 128,
+        required_leakage_policy: None,
+    })
+    .expect("contract entry");
+    let contract_blob = offline
+        .write_contract(author.clone(), &contract_entry)
+        .expect("write contract");
+
+    // 2. impl/ candidate root
+    let (cand_bundle, _cand_slot) = build_test_impl_bundle_and_slot(0x51);
+    let cand_ref = offline
+        .write_impl_candidate(
+            author.clone(),
+            &cand_bundle,
+            SwImportIdHex::from_digest(digest_of("p0:impl:sw")),
+            ProofContextId::from_digest(digest_of("p0:impl:ctx")),
+        )
+        .expect("write impl candidate");
+
+    // 3. docs/ Spec index root
+    let spec_blob_bytes = b"p0-spec-dossier-payload";
+    let spec_blob = offline.blobs().put_blob(spec_blob_bytes).expect("put spec");
+    offline
+        .docs()
+        .publish_entry(DocIndexEntry {
+            key: DocKey::Spec {
+                spec_id: SpecId::from_digest(digest_of("p0:doc:spec")),
+            },
+            author,
+            blob_hash: spec_blob.clone(),
+            claimed_len: spec_blob_bytes.len() as u64,
+        })
+        .expect("publish spec doc");
+
+    // 4. slots/ committed slot whose ImplBundle blob exists ONLY in blobs/ (no doc/candidate entry)
+    let (slot_only_bundle, slot_only_verified) = build_test_impl_bundle_and_slot(0x62);
+    let slot_only_wire = slot_only_bundle.to_wire_bytes().expect("wire");
+    let slot_only_blob = offline
+        .blobs()
+        .put_blob(&slot_only_wire)
+        .expect("put slot-only bundle blob");
+    let mut slot_table =
+        AtomicFsSlotTable::new(offline.layout().slots_dir().to_path_buf()).expect("slot table");
+    let _ = slot_table
+        .install_or_swap(slot_only_verified)
+        .expect("install slot-only bundle");
+
+    // 5. world_root.hex + ucm-branches/main.head + ucm-proof-cache.root
+    let world_snap = commit_world_root(
+        &mut sharded,
+        WorldRootCommitInput::genesis(None, None, None, None),
+    )
+    .expect("commit world");
+    let world_ref = AtomicWorldRootRef::open(store_dir.clone()).expect("world ref");
+    world_ref.swap_atomic(&world_snap).expect("swap world");
+
+    let nssa = "@pre has_world_token false\nfn f(%x: i64) -> i64 {\n  ret %x\n}\n";
+    let dag = put_store_world_prog_dag(&mut sharded, &parse_store_world_ssa(nssa).expect("parse"))
+        .expect("put dag");
+    let snap = add_term(
+        &NamespaceSnapshot::empty(),
+        &UcmPath::parse("p0.f").expect("path"),
+        TermBinding {
+            dag_blob: dag.wire_blob_blake3().clone(),
+            dag_root: Blake3Hex32::from_bytes(*dag.root_digest().as_bytes()),
+            signature_digest: digest_of("sig:p0.f"),
+            spec_id: None,
+            npkg_v3_blob: None,
+            callee_roots: Vec::new(),
+            doc_summary: "p0 f".to_string(),
+        },
+    )
+    .expect("add term");
+    let snap_digest = put_snapshot(&mut sharded, &snap).expect("put snap");
+    let main_branch = UcmBranchName::parse("main").expect("main");
+    write_ucm_branch_head_cas(&store_dir, &main_branch, None, &snap_digest).expect("head");
+
+    let test_key = ProofCacheKey {
+        dag_root: Blake3Hex32::from_bytes(*dag.root_digest().as_bytes()),
+        spec_id: digest_of("p0:cache:spec"),
+        abi_id: digest_of("p0:cache:abi"),
+        checker_id: "noble-eval/v1".to_string(),
+        isa_tag: "x86_64-baseline".to_string(),
+        kind: ProofCacheKind::PureTest,
+    };
+    let test_entry = ProofCacheEntry::new(
+        test_key.clone(),
+        ProofCachePayload::PureTest {
+            input_digest: digest_of("p0:in"),
+            output_digest: digest_of("p0:out"),
+            passed: true,
+            step_count: 1,
+        },
+    )
+    .expect("test entry");
+    let pc = put_proof_cache_entry(&mut sharded, None, &test_entry).expect("put cache");
+    {
+        let cache_lock = ProofCacheRootLock::acquire(&store_dir).expect("cache lock");
+        cache_lock
+            .write_root(pc.new_cache_root())
+            .expect("write cache root");
+    }
+
+    // 6. Plant orphans: 1 flat, 1 sharded, 1 stray L1 .blob + 1 stray L1 dead-PID .tmp.*
+    let flat_orphan = offline
+        .blobs()
+        .put_blob(b"p0-flat-orphan")
+        .expect("flat orphan");
+    let sharded_orphan = sharded
+        .put_blob(b"p0-sharded-orphan")
+        .expect("sharded orphan");
+    let l1_dir = offline.layout().blobs_dir().join("aa");
+    fs::create_dir_all(&l1_dir).expect("mkdir l1");
+    let l1_orphan_digest = digest_of("p0-l1-stray-blob");
+    let l1_stray_blob = l1_dir.join(format!("{}.blob", l1_orphan_digest.to_hex()));
+    fs::write(&l1_stray_blob, b"stray-l1-blob").expect("write l1 stray blob");
+    let l1_stray_tmp = write_stale_tmp(&l1_dir, ".stray.blob.tmp.99999999.9");
+
+    let report = sharded
+        .gc_store_all_roots(&store_dir)
+        .expect("gc_store_all_roots");
+    assert_eq!(report.deleted_blobs, 3, "flat + sharded + L1 stray deleted");
+    assert_eq!(report.stale_tmps_deleted, 1, "L1 stray tmp swept");
+    assert!(!sharded.contains_blob(&flat_orphan).expect("flat gone"));
+    assert!(!sharded.contains_blob(&sharded_orphan).expect("sharded gone"));
+    assert!(!l1_stray_blob.exists());
+    assert!(!l1_stray_tmp.exists());
+
+    // 100% of live blobs across ALL 7 subsystems survived!
+    assert!(sharded.contains_blob(&contract_blob).expect("contract survived"));
+    assert!(sharded
+        .contains_blob(&cand_ref.bundle_hash)
+        .expect("impl candidate survived"));
+    assert!(sharded.contains_blob(&spec_blob).expect("docs spec survived"));
+    assert!(sharded
+        .contains_blob(&slot_only_blob)
+        .expect("slots-only ImplBundle survived"));
+    assert_eq!(
+        load_world_root(&sharded, world_snap.world_root_blake3())
+            .expect("world survived")
+            .world_root_blake3(),
+        world_snap.world_root_blake3()
+    );
+    assert_eq!(
+        get_snapshot(&sharded, &snap_digest).expect("ucm snap survived"),
+        snap
+    );
+    assert_eq!(
+        get_proof_cache_entry(&sharded, Some(pc.new_cache_root()), &test_key)
+            .expect("npc1 survived"),
+        Some(test_entry)
+    );
+
+    let _ = fs::remove_dir_all(&store_dir);
+}
+
+#[test]
+fn p0_1_gc_store_all_roots_rejects_mismatched_store_root_deleting_zero_blobs() {
+    let store_a = temp_test_dir("mismatch_a");
+    let store_b = temp_test_dir("mismatch_b");
+    let sharded_a = ShardedDiskBlobStore::open(store_a.join("blobs")).expect("open a");
+    let canary = sharded_a
+        .put_blob(b"canary-must-not-be-deleted-by-wrong-store-root")
+        .expect("put canary");
+
+    let err = sharded_a
+        .gc_store_all_roots(&store_b)
+        .expect_err("mismatched store_root MUST fail closed");
+    assert!(
+        err.to_string().contains("E_GC_STORE_ROOT_MISMATCH"),
+        "expected E_GC_STORE_ROOT_MISMATCH, got: {err}"
+    );
+    assert!(
+        sharded_a.contains_blob(&canary).expect("canary check"),
+        "ZERO blobs may be deleted on store_root mismatch"
+    );
+
+    let _ = fs::remove_dir_all(&store_a);
+    let _ = fs::remove_dir_all(&store_b);
+}
+
+#[test]
+fn p1_3_gc_unreferenced_blobs_sweeps_sharded_orphans_while_retaining_sharded_ucm_and_npc1() {
+    let store_dir = temp_test_dir("p1_3_dual_layout");
+    let layout = DataDirLayout::open(store_dir.clone()).expect("layout");
+    let flat_blobs = DiskBlobStore::open(layout.blobs_dir().to_path_buf()).expect("flat");
+    let docs = DiskDocIndex::open_from_layout(&layout).expect("docs");
+    let slots = AtomicFsSlotTable::new(layout.slots_dir().to_path_buf()).expect("slots");
+    let mut sharded = ShardedDiskBlobStore::open(layout.blobs_dir().to_path_buf()).expect("sharded");
+
+    let nssa = "@pre has_world_token false\nfn sh(%x: i64) -> i64 {\n  ret %x\n}\n";
+    let dag = put_store_world_prog_dag(&mut sharded, &parse_store_world_ssa(nssa).expect("parse"))
+        .expect("put dag");
+    let snap = add_term(
+        &NamespaceSnapshot::empty(),
+        &UcmPath::parse("dual.sh").expect("path"),
+        TermBinding {
+            dag_blob: dag.wire_blob_blake3().clone(),
+            dag_root: Blake3Hex32::from_bytes(*dag.root_digest().as_bytes()),
+            signature_digest: digest_of("sig:dual.sh"),
+            spec_id: None,
+            npkg_v3_blob: None,
+            callee_roots: Vec::new(),
+            doc_summary: "sharded ucm".to_string(),
+        },
+    )
+    .expect("add term");
+    let snap_digest = put_snapshot(&mut sharded, &snap).expect("put snap");
+    let main_branch = UcmBranchName::parse("main").expect("main");
+    write_ucm_branch_head_cas(&store_dir, &main_branch, None, &snap_digest).expect("head");
+
+    let key = ProofCacheKey {
+        dag_root: Blake3Hex32::from_bytes(*dag.root_digest().as_bytes()),
+        spec_id: digest_of("spec:dual"),
+        abi_id: digest_of("abi:dual"),
+        checker_id: "noble-eval/v1".to_string(),
+        isa_tag: "x86_64-baseline".to_string(),
+        kind: ProofCacheKind::PureTest,
+    };
+    let entry = ProofCacheEntry::new(
+        key.clone(),
+        ProofCachePayload::PureTest {
+            input_digest: digest_of("in:dual"),
+            output_digest: digest_of("out:dual"),
+            passed: true,
+            step_count: 5,
+        },
+    )
+    .expect("entry");
+    let pc = put_proof_cache_entry(&mut sharded, None, &entry).expect("put cache");
+    {
+        let cache_lock = ProofCacheRootLock::acquire(&store_dir).expect("cache lock");
+        cache_lock
+            .write_root(pc.new_cache_root())
+            .expect("write root");
+    }
+
+    let sharded_orphan = sharded
+        .put_blob(b"sharded-orphan-swept-by-gc-unreferenced-blobs")
+        .expect("sharded orphan");
+    let flat_orphan = flat_blobs
+        .put_blob(b"flat-orphan-swept-by-gc-unreferenced-blobs")
+        .expect("flat orphan");
+
+    let report =
+        gc_unreferenced_blobs(&layout, &flat_blobs, &docs, &slots, &[]).expect("dual-layout gc");
+    assert_eq!(report.deleted_blobs, 2, "both sharded and flat orphans deleted");
+    assert_eq!(report.retained_blobs, 4, "sharded snap + dag + hamt leaf + npc1 retained");
+    assert!(!sharded.contains_blob(&sharded_orphan).expect("sharded gone"));
+    assert!(!sharded.contains_blob(&flat_orphan).expect("flat gone"));
+    assert_eq!(get_snapshot(&sharded, &snap_digest).expect("snap intact"), snap);
+    assert_eq!(
+        get_proof_cache_entry(&sharded, Some(pc.new_cache_root()), &key).expect("npc1 intact"),
+        Some(entry)
+    );
+
+    let _ = fs::remove_dir_all(&store_dir);
+}
+
+#[test]
+fn p1_2_ucm_branch_gc_checks_monotonicity_cycle_virtual_genesis_and_shallow_pull() {
+    // 1. Non-monotonic generation (`parent.generation >= child.generation`) fails closed.
+    {
+        let dir = temp_test_dir("p1_2_non_monotonic");
+        let mut sharded = ShardedDiskBlobStore::open(dir.join("blobs")).expect("open");
+        let canary = sharded.put_blob(b"canary-non-monotonic").expect("canary");
+        let genesis = NamespaceSnapshot::empty();
+        let genesis_digest = put_snapshot(&mut sharded, &genesis).expect("put genesis");
+        let parent = NamespaceSnapshot {
+            generation: 5,
+            parent_snapshot: Some(genesis_digest),
+            terms: BTreeMap::new(),
+            patches: Vec::new(),
+        };
+        let parent_digest = put_snapshot(&mut sharded, &parent).expect("put parent");
+        let child = NamespaceSnapshot {
+            generation: 5,
+            parent_snapshot: Some(parent_digest),
+            terms: BTreeMap::new(),
+            patches: Vec::new(),
+        };
+        let child_wire = child.encode_wire().expect("encode child wire");
+        let child_digest = sharded
+            .put_blob(&child_wire)
+            .expect("store raw hostile child blob")
+            .as_digest()
+            .clone();
+        let main_br = UcmBranchName::parse("main").expect("main");
+        write_ucm_branch_head_cas(&dir, &main_br, None, &child_digest).expect("write head");
+
+        let err = sharded
+            .gc_store_all_roots(&dir)
+            .expect_err("non-monotonic generation must fail closed");
+        assert!(
+            err.to_string().contains("E_UCM_GC_GENERATION_NON_MONOTONIC"),
+            "expected E_UCM_GC_GENERATION_NON_MONOTONIC, got: {err}"
+        );
+        assert!(sharded.contains_blob(&canary).expect("canary survived"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 2. Tampered cyclic parent_snapshot (A -> B -> A on disk) fails closed with 0 blobs deleted.
+    {
+        let dir = temp_test_dir("p1_2_tampered_cycle");
+        let mut sharded = ShardedDiskBlobStore::open(dir.join("blobs")).expect("open");
+        let canary = sharded.put_blob(b"canary-cycle").expect("canary");
+        let snap_b = NamespaceSnapshot::empty();
+        let hash_b = put_snapshot(&mut sharded, &snap_b).expect("put b");
+        let snap_a = NamespaceSnapshot {
+            generation: 2,
+            parent_snapshot: Some(hash_b.clone()),
+            terms: BTreeMap::new(),
+            patches: Vec::new(),
+        };
+        let hash_a = put_snapshot(&mut sharded, &snap_a).expect("put a");
+        // Overwrite B's on-disk blob with a cyclic parent pointing back to A.
+        let cyclic_b = NamespaceSnapshot {
+            generation: 1,
+            parent_snapshot: Some(hash_a.clone()),
+            terms: BTreeMap::new(),
+            patches: Vec::new(),
+        };
+        let b_path = sharded.sharded_blob_path(&BundleHash::from_digest(hash_b));
+        fs::write(&b_path, cyclic_b.encode_wire().expect("encode cyclic b")).expect("tamper b");
+        let main_br = UcmBranchName::parse("main").expect("main");
+        write_ucm_branch_head_cas(&dir, &main_br, None, &hash_a).expect("write head");
+
+        let _err = sharded
+            .gc_store_all_roots(&dir)
+            .expect_err("cyclic tampered snapshot must fail closed");
+        assert!(sharded.contains_blob(&canary).expect("canary survived"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 3. Virtual empty_genesis_digest on branch_a MUST NOT mask dangling branch_b.head!
+    {
+        let dir = temp_test_dir("p1_2_virtual_genesis_isolation");
+        let mut sharded = ShardedDiskBlobStore::open(dir.join("blobs")).expect("open");
+        let canary = sharded.put_blob(b"canary-vgenesis").expect("canary");
+        let empty_digest = NamespaceSnapshot::empty()
+            .snapshot_digest()
+            .expect("empty digest");
+        // Note: empty_digest blob is intentionally NOT stored in CAS!
+        let snap_a = NamespaceSnapshot {
+            generation: 1,
+            parent_snapshot: Some(empty_digest.clone()),
+            terms: BTreeMap::new(),
+            patches: Vec::new(),
+        };
+        let hash_a = put_snapshot(&mut sharded, &snap_a).expect("put snap_a");
+        let br_a = UcmBranchName::parse("a-good").expect("br_a");
+        let br_b = UcmBranchName::parse("b-dangling").expect("br_b");
+        write_ucm_branch_head_cas(&dir, &br_a, None, &hash_a).expect("write br_a");
+        write_ucm_branch_head_cas(&dir, &br_b, None, &empty_digest).expect("write br_b");
+
+        let err = sharded
+            .gc_store_all_roots(&dir)
+            .expect_err("dangling branch_b.head MUST fail closed even if branch_a hit empty_genesis");
+        assert!(
+            err.to_string().contains("E_UCM_SNAPSHOT_NOT_FOUND"),
+            "expected E_UCM_SNAPSHOT_NOT_FOUND, got: {err}"
+        );
+        assert!(sharded.contains_blob(&canary).expect("canary survived"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 4. Shallow-pulled branch (missing depth > 0 ancestor) GCs cleanly pinning local head + DAG!
+    {
+        let dir = temp_test_dir("p1_2_shallow_pull");
+        let mut sharded = ShardedDiskBlobStore::open(dir.join("blobs")).expect("open");
+        let nssa = "@pre has_world_token false\nfn shallow_fn(%x: i64) -> i64 {\n  ret %x\n}\n";
+        let dag = put_store_world_prog_dag(&mut sharded, &parse_store_world_ssa(nssa).expect("parse"))
+            .expect("put dag");
+        let mut shallow_snap = add_term(
+            &NamespaceSnapshot::empty(),
+            &UcmPath::parse("shallow.fn1").expect("path"),
+            TermBinding {
+                dag_blob: dag.wire_blob_blake3().clone(),
+                dag_root: Blake3Hex32::from_bytes(*dag.root_digest().as_bytes()),
+                signature_digest: digest_of("sig:shallow"),
+                spec_id: None,
+                npkg_v3_blob: None,
+                callee_roots: Vec::new(),
+                doc_summary: "shallow".to_string(),
+            },
+        )
+        .expect("add term");
+        shallow_snap.generation = 5;
+        shallow_snap.parent_snapshot = Some(digest_of("unfetched-remote-gen4-ancestor"));
+        let head_digest = put_snapshot(&mut sharded, &shallow_snap).expect("put shallow snap");
+        let br = UcmBranchName::parse("shallow").expect("branch");
+        write_ucm_branch_head_cas(&dir, &br, None, &head_digest).expect("write shallow head");
+        let orphan = sharded.put_blob(b"shallow-orphan").expect("orphan");
+
+        let report = sharded
+            .gc_store_all_roots(&dir)
+            .expect("shallow-pulled branch must GC cleanly");
+        assert_eq!(report.deleted_blobs, 1);
+        assert_eq!(report.retained_blobs, 2);
+        assert!(!sharded.contains_blob(&orphan).expect("orphan gone"));
+        assert_eq!(
+            get_snapshot(&sharded, &head_digest).expect("shallow head survived"),
+            shallow_snap
+        );
+        assert!(sharded
+            .contains_blob(&BundleHash::from_digest(dag.wire_blob_blake3().clone()))
+            .expect("shallow dag survived"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn p2_1_and_p2_2_two_phase_sweep_deletes_zero_blobs_on_later_symlink_and_preserves_fresh_unparsed_tmp() {
+    use std::os::unix::fs::symlink;
+
+    let dir = temp_test_dir("p2_two_phase");
+    let sharded = ShardedDiskBlobStore::open(dir.join("blobs")).expect("open");
+
+    // Plant an orphan blob in early shard 00/00/ and a symlink in late shard ff/ff/.
+    let early_dir = dir.join("blobs").join("00").join("00");
+    let late_dir = dir.join("blobs").join("ff").join("ff");
+    fs::create_dir_all(&early_dir).expect("mkdir 00/00");
+    fs::create_dir_all(&late_dir).expect("mkdir ff/ff");
+    let early_hex = format!("0000{}", "a".repeat(60));
+    let early_orphan = early_dir.join(format!("{early_hex}.blob"));
+    fs::write(&early_orphan, b"early-shard-orphan-blob").expect("write early orphan");
+
+    let decoy = dir.join("decoy.txt");
+    fs::write(&decoy, b"decoy").expect("write decoy");
+    let evil_symlink = late_dir.join("evil.blob");
+    symlink(&decoy, &evil_symlink).expect("symlink in ff/ff");
+
+    // Phase 1 MUST reject the late symlink BEFORE deleting the early orphan!
+    let err = sharded
+        .gc_store_all_roots(&dir)
+        .expect_err("symlink in later shard must fail closed");
+    assert!(
+        err.to_string().contains("symlink"),
+        "expected symlink error, got: {err}"
+    );
+    assert!(
+        early_orphan.is_file(),
+        "two-phase sweep MUST delete 0 earlier orphan blobs when a later shard fails validation"
+    );
+
+    // Remove the symlink; now verify dead-PID .tmp.* is swept while fresh unparsed .tmp.* survives!
+    fs::remove_file(&evil_symlink).expect("remove symlink");
+    let fresh_unparsed = write_stale_tmp(&dir, ".custom.tmp.not-a-pid");
+    let dead_pid_tmp = write_stale_tmp(&dir, ".stale.tmp.99999999.1");
+
+    let report = sharded
+        .gc_store_all_roots(&dir)
+        .expect("gc after removing symlink");
+    assert_eq!(report.deleted_blobs, 1);
+    assert_eq!(report.stale_tmps_deleted, 1);
+    assert!(!early_orphan.exists());
+    assert!(!dead_pid_tmp.exists());
+    assert!(
+        fresh_unparsed.is_file(),
+        "brand-new unparsed .tmp.* without numeric PID must not be prematurely deleted"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p1_1_transactional_locks_world_cas_under_lock_and_parallel_branch_locks() {
+    let store_a = temp_test_dir("p1_1_tx_a");
+    let store_b = temp_test_dir("p1_1_tx_b");
+    let mut sharded_a = ShardedDiskBlobStore::open(store_a.join("blobs")).expect("open a");
+    let _sharded_b = ShardedDiskBlobStore::open(store_b.join("blobs")).expect("open b");
+    let world_ref_a = AtomicWorldRootRef::open(store_a.clone()).expect("world ref a");
+
+    let world_snap = commit_world_root(
+        &mut sharded_a,
+        WorldRootCommitInput::genesis(None, None, None, None),
+    )
+    .expect("commit world");
+
+    // Wrong-store WorldStoreLock MUST fail closed in compare_and_swap_under_lock.
+    let wrong_lock = WorldStoreLock::acquire(&store_b).expect("lock b");
+    let err = world_ref_a
+        .compare_and_swap_under_lock(&wrong_lock, None, &world_snap)
+        .expect_err("wrong-store lock must be rejected");
+    assert!(
+        err.to_string().contains("E_WORLD_ROOT_CAS_MISMATCH"),
+        "unexpected err: {err}"
+    );
+    drop(wrong_lock);
+
+    // Canonical lock hierarchy: StoreWriteBarrier -> WorldStoreLock -> ProofCacheRootLock ->
+    // distinct UcmBranchHeadLock (main + dev concurrently!).
+    let barrier = acquire_store_gc_shared_barrier(&store_a).expect("shared gc barrier");
+    assert_eq!(barrier.store_root(), store_a.as_path());
+    let world_lock = WorldStoreLock::acquire(&store_a).expect("world lock");
+    let cache_lock = ProofCacheRootLock::acquire(&store_a).expect("cache lock");
+    let br_main = UcmBranchName::parse("main").expect("main");
+    let br_dev = UcmBranchName::parse("dev").expect("dev");
+    let lock_main = UcmBranchHeadLock::acquire(&store_a, &br_main).expect("main lock");
+    let lock_dev = UcmBranchHeadLock::acquire(&store_a, &br_dev).expect("dev lock");
+
+    world_ref_a
+        .compare_and_swap_under_lock(&world_lock, None, &world_snap)
+        .expect("transactional world CAS under held WorldStoreLock");
+    assert_eq!(
+        world_ref_a.read_current().expect("read world"),
+        Some(world_snap.world_root_blake3().clone())
+    );
+
+    drop(lock_dev);
+    drop(lock_main);
+    drop(cache_lock);
+    drop(world_lock);
+    drop(barrier);
+
+    let report = sharded_a
+        .gc_store_all_roots(&store_a)
+        .expect("gc after releasing all writer locks");
+    assert_eq!(report.deleted_blobs, 0);
+    assert_eq!(report.retained_blobs, 1);
+
+    let _ = fs::remove_dir_all(&store_a);
+    let _ = fs::remove_dir_all(&store_b);
+}

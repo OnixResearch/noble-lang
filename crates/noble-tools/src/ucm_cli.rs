@@ -184,7 +184,13 @@ usage: noble ucm <subcommand> [args...]
   noble ucm cache-stats --store <dir> [--json]
       Inspect content-addressed NPC1 proof/fuzz/test cache root and entry counts.
   noble ucm effects [path|#hash] --store <dir> [--branch main] [--max-effect <mask>] [--min-ct <0..2>] [--pure] [--json]
-      Derive static NFD1 capability/effect masks and query or verify transitive capability attenuation.";
+      Derive static NFD1 capability/effect masks and query or verify transitive capability attenuation.
+  noble ucm test <path|#hash> --store <dir> [--args <u64,...>] [--branch main] [--no-cache] [--json]
+      Deterministically evaluate a stored NFD1 term with O(1) NPC1 PureTest cache lookup and persistence.
+  noble ucm prove <path|#hash> --store <dir> --npkg <file.npkg> --proof-nld1 <file.nld1> --isa <isa> --step-bound <N> --stack-bytes <B> \\
+      --nanoda-stack <B> --con-ron-verified <bool> --leanchecker-verified <bool> [--checker-id <id>] [--spec-id <hex64>] [--abi-id <hex64>] \\
+      [--ct <0..2>] [--branch main] [--json]
+      Ingest a verified .npkg v3 + NLD1 proof into NPC1 cache, structural Pareto frontier, and branch term binding (execution_admitted=false).";
 
 /// Closed output format selector for `noble ucm`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -359,6 +365,8 @@ pub fn run_ucm_cli(args: &[String]) -> Result<(), UcmCliError> {
         "cache-get" => crate::ucm_cache_cli::run_ucm_cache_get_cli(rest),
         "cache-stats" => crate::ucm_cache_cli::run_ucm_cache_stats_cli(rest),
         "effects" => crate::ucm_effects_cli::run_ucm_effects_cli(rest),
+        "test" => crate::ucm_prove_test_cli::run_ucm_test_cli(rest),
+        "prove" => crate::ucm_prove_test_cli::run_ucm_prove_cli(rest),
         other => {
             eprintln!("{UCM_CLI_USAGE}");
             Err(ucm_usage_err(format!(
@@ -630,45 +638,120 @@ fn assign_ucm_flag(
     }
 }
 
-fn assign_once_str(
+fn assign_once_val<'a, T>(
+    slot: &mut Option<T>,
+    val: &'a str,
+    flag: &str,
+    cmd: &str,
+    convert: impl FnOnce(&'a str) -> T,
+) -> Result<(), UcmCliError> {
+    if val.is_empty() {
+        return Err(ucm_usage_err(format!(
+            "{flag} requires a non-empty value for `{cmd}`"
+        )));
+    }
+    if slot.is_some() {
+        return Err(ucm_usage_err(format!("duplicate {flag} for `{cmd}`")));
+    }
+    *slot = Some(convert(val));
+    Ok(())
+}
+
+pub(crate) fn assign_once_str(
     slot: &mut Option<String>,
     val: &str,
     flag: &str,
     cmd: &str,
 ) -> Result<(), UcmCliError> {
-    if slot.is_some() {
-        return Err(ucm_usage_err(format!("duplicate {flag} for `{cmd}`")));
-    }
-    *slot = Some(val.to_string());
-    Ok(())
+    assign_once_val(slot, val, flag, cmd, |s| s.to_string())
 }
 
-fn assign_once_path(
+pub(crate) fn assign_once_path(
     slot: &mut Option<PathBuf>,
     val: &str,
     flag: &str,
     cmd: &str,
 ) -> Result<(), UcmCliError> {
-    if slot.is_some() {
-        return Err(ucm_usage_err(format!("duplicate {flag} for `{cmd}`")));
+    assign_once_val(slot, val, flag, cmd, PathBuf::from)
+}
+
+pub(crate) fn require_str_opt<'a>(
+    opt: &'a Option<String>,
+    flag: &str,
+    cmd: &str,
+) -> Result<&'a str, UcmCliError> {
+    opt.as_deref()
+        .ok_or_else(|| ucm_usage_err(format!("missing required `{flag}` for `{cmd}`")))
+}
+
+pub(crate) fn require_path_opt(
+    opt: &Option<PathBuf>,
+    flag: &str,
+    cmd: &str,
+) -> Result<PathBuf, UcmCliError> {
+    opt.clone()
+        .ok_or_else(|| ucm_usage_err(format!("missing required `{flag}` for `{cmd}`")))
+}
+
+pub(crate) fn parse_u64_strict(raw: &str, flag: &str) -> Result<u64, UcmCliError> {
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ucm_usage_err(format!("invalid hex u64 {flag} `{raw}`")));
+        }
+        u64::from_str_radix(hex, 16)
+            .map_err(|e| ucm_usage_err(format!("invalid hex u64 {flag} `{raw}`: {e}")))
+    } else {
+        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ucm_usage_err(format!("invalid u64 {flag} `{raw}`")));
+        }
+        raw.parse::<u64>()
+            .map_err(|e| ucm_usage_err(format!("invalid u64 {flag} `{raw}`: {e}")))
     }
-    *slot = Some(PathBuf::from(val));
-    Ok(())
 }
 
-fn require_store(parsed: &ParsedUcmFlags, cmd: &str) -> Result<PathBuf, UcmCliError> {
-    parsed
-        .store
-        .clone()
-        .ok_or_else(|| ucm_usage_err(format!("missing required `--store <dir>` for `{cmd}`")))
+pub(crate) fn parse_bool_strict(raw: &str, flag: &str) -> Result<bool, UcmCliError> {
+    match raw {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        other => Err(ucm_usage_err(format!(
+            "invalid boolean {flag} `{other}` (expected true|false)"
+        ))),
+    }
 }
 
-fn resolve_branch(parsed: &ParsedUcmFlags) -> Result<BranchName, UcmCliError> {
-    let raw = match parsed.branch.as_deref() {
+pub(crate) fn parse_branch_opt(raw: Option<&str>) -> Result<BranchName, UcmCliError> {
+    let name = match raw {
         Some(name) => name,
         None => DEFAULT_UCM_BRANCH,
     };
-    BranchName::parse(raw)
+    BranchName::parse(name)
+}
+
+pub(crate) fn map_lock_acquire_err(
+    err: noble_store_core::core::CoreError,
+    label: &str,
+) -> UcmCliError {
+    let msg = err.to_string();
+    let code = if msg.contains("E_NPC1_CACHE_LOCK_TIMEOUT") {
+        "E_NPC1_CACHE_LOCK_TIMEOUT"
+    } else if msg.contains("E_UCM_BRANCH_LOCK_TIMEOUT") {
+        E_NUCM_BRANCH_LOCK_TIMEOUT
+    } else if msg.contains("E_WORLD_STORE_LOCK_TIMEOUT") {
+        "E_WORLD_STORE_LOCK_TIMEOUT"
+    } else if msg.contains("E_GC_LOCK_TIMEOUT") {
+        "E_GC_LOCK_TIMEOUT"
+    } else {
+        E_NUCM_IO
+    };
+    UcmCliError::fail(code, format!("acquire {label}: {msg}"))
+}
+
+fn require_store(parsed: &ParsedUcmFlags, cmd: &str) -> Result<PathBuf, UcmCliError> {
+    require_path_opt(&parsed.store, "--store <dir>", cmd)
+}
+
+fn resolve_branch(parsed: &ParsedUcmFlags) -> Result<BranchName, UcmCliError> {
+    parse_branch_opt(parsed.branch.as_deref())
 }
 
 fn branch_head_path(store_dir: &Path, branch: &BranchName) -> Result<PathBuf, UcmCliError> {
@@ -901,7 +984,7 @@ fn parse_and_lower_nssa(path: &Path) -> Result<LoweredNssaProgram, UcmCliError> 
     parse_and_lower_nssa_bytes(path, &raw)
 }
 
-fn parse_optional_hex32(
+pub(crate) fn parse_optional_hex32(
     raw: Option<&str>,
     flag: &str,
 ) -> Result<Option<Blake3Hex32>, UcmCliError> {

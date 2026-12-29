@@ -1422,8 +1422,10 @@ fn plan_abstract_cutoff_eligibility_handles_spec_present_missing_diamond_and_not
     assert_eq!(plan.target_spec_id(), Some(&leaf_spec));
     assert_eq!(plan.max_callee_stack_budget(), Some(128));
     assert_eq!(plan.direct_callers().len(), 3);
-    assert_eq!(plan.abstract_eligible_direct_callers(), 2);
-    assert_eq!(plan.concrete_reproof_direct_callers(), 1);
+    // P3-2: math.elig_tainted is transitively invalidated by math.raw_caller, so it is demoted
+    // from abstract_eligible_direct_callers to concrete_reproof_direct_callers!
+    assert_eq!(plan.abstract_eligible_direct_callers(), 1);
+    assert_eq!(plan.concrete_reproof_direct_callers(), 2);
     // Downstream: math.elig, math.elig_tainted, math.raw_caller, app.down, app.shared_diamond (5)
     assert_eq!(plan.transitive_downstream_callers().len(), 5);
     // P2-2: Only math.elig + app.down are saveable (2); app.shared_diamond and math.elig_tainted
@@ -1432,6 +1434,10 @@ fn plan_abstract_cutoff_eligibility_handles_spec_present_missing_diamond_and_not
     assert_eq!(
         plan.direct_callers()[0].eligibility,
         CallerCutoffEligibility::AbstractSpecEligible
+    );
+    assert_eq!(
+        plan.direct_callers()[1].eligibility,
+        CallerCutoffEligibility::TransitivelyInvalidated
     );
     assert_eq!(
         plan.direct_callers()[2].eligibility,
@@ -1462,5 +1468,435 @@ fn plan_abstract_cutoff_eligibility_handles_spec_present_missing_diamond_and_not
     assert!(
         missing_err.to_string().contains(E_UCM_TERM_NOT_FOUND),
         "err={missing_err}"
+    );
+}
+
+#[test]
+fn round2_p1_1_sibling_alias_of_invalidated_caller_is_demoted_and_npkg_cleared() {
+    let spec_id = digest("spec:r2_p1_1");
+    let contract_id = digest("contract:r2_p1_1");
+    let abi_id = digest("abi:r2_p1_1");
+    let (isa_profile, _) = host_isa_profile();
+
+    let npkg_v2 = build_real_npkg_v3(&spec_id, &contract_id, &abi_id, "r2-p1-1-v2", 96);
+    let admitted_v2 = admit_real_npkg_v3(&npkg_v2);
+    let cutoff = VerifiedRefinementCutoff::mint_from_admitted(
+        &RefinementBaseline {
+            spec_id: spec_id.clone(),
+            contract_id: contract_id.clone(),
+            abi_id: abi_id.clone(),
+            isa_profile,
+            peak_stack_bytes: 128,
+        },
+        &admitted_v2,
+        &npkg_v2,
+    )
+    .expect("mint cutoff");
+
+    let leaf_b = make_binding(
+        "r2_p1_1_leaf",
+        Some(spec_id.clone()),
+        Some(digest("npkg:r2_p1_1_leaf")),
+        vec![],
+    );
+    let leaf_root = leaf_b.dag_root.clone();
+
+    // Two sibling aliases sharing the exact same dag_root `mid_root`:
+    // - `math.mid_concrete` has NO AbstractSpecCallEdge -> concrete reproof required!
+    // - `math.mid_abstract_alias` has a valid AbstractSpecCallEdge -> MUST be demoted
+    //   and have its stale npkg_v3_blob cleared because its dag_root is invalidated!
+    let shared_mid_root = digest("root:r2_shared_mid");
+    let shared_mid_blob = digest("blob:r2_shared_mid");
+    let mid_concrete_b = TermBinding {
+        dag_blob: shared_mid_blob.clone(),
+        dag_root: shared_mid_root.clone(),
+        signature_digest: digest("sig:mid_concrete"),
+        spec_id: Some(digest("spec:mid_shared")),
+        npkg_v3_blob: Some(digest("npkg:mid_concrete")),
+        callee_roots: vec![leaf_root.clone()],
+        doc_summary: "mid concrete alias".to_string(),
+    };
+    let mid_abstract_alias_b = TermBinding {
+        dag_blob: shared_mid_blob,
+        dag_root: shared_mid_root.clone(),
+        signature_digest: digest("sig:mid_abstract"),
+        spec_id: Some(digest("spec:mid_shared")),
+        npkg_v3_blob: Some(digest("npkg:mid_abstract")),
+        callee_roots: vec![leaf_root.clone()],
+        doc_summary: "mid abstract alias".to_string(),
+    };
+
+    // Transitive descendant + its sibling alias sharing `desc_root`.
+    let shared_desc_root = digest("root:r2_shared_desc");
+    let shared_desc_blob = digest("blob:r2_shared_desc");
+    let desc_a_b = TermBinding {
+        dag_blob: shared_desc_blob.clone(),
+        dag_root: shared_desc_root.clone(),
+        signature_digest: digest("sig:desc_a"),
+        spec_id: None,
+        npkg_v3_blob: Some(digest("npkg:desc_a")),
+        callee_roots: vec![shared_mid_root],
+        doc_summary: "desc a".to_string(),
+    };
+    let desc_alias_b = TermBinding {
+        dag_blob: shared_desc_blob,
+        dag_root: shared_desc_root,
+        signature_digest: digest("sig:desc_alias"),
+        spec_id: None,
+        npkg_v3_blob: Some(digest("npkg:desc_alias")),
+        callee_roots: vec![],
+        doc_summary: "desc sibling alias".to_string(),
+    };
+
+    let mut snap = NamespaceSnapshot::empty();
+    for (p, b) in [
+        ("math.leaf", leaf_b),
+        ("math.mid_concrete", mid_concrete_b),
+        ("math.mid_abstract_alias", mid_abstract_alias_b),
+        ("app.desc_a", desc_a_b),
+        ("app.desc_alias", desc_alias_b),
+    ] {
+        snap = add_term(&snap, &UcmPath::parse(p).expect("path"), b).expect("add");
+    }
+
+    let edge = AbstractSpecCallEdge {
+        caller_path: UcmPath::parse("math.mid_abstract_alias").expect("path"),
+        callee_spec_id: spec_id,
+        callee_contract_id: contract_id,
+        callee_abi_id: abi_id,
+        callee_isa_profile: isa_profile,
+        max_callee_stack_bytes: 128,
+    };
+
+    let outcome = apply_verified_spec_cutoff(&snap, &cutoff, &leaf_root, &[edge])
+        .expect("apply sibling-alias cutoff");
+
+    assert!(!outcome.zero_reproof_cutoff_achieved());
+    assert!(
+        outcome.zero_reproof_callers().is_empty(),
+        "sibling alias sharing invalidated dag_root MUST be demoted out of zero_reproof_callers"
+    );
+    assert_eq!(outcome.downstream_reproofs_avoided(), 0);
+    assert_eq!(outcome.reproof_required_callers().len(), 1);
+    assert_eq!(
+        outcome.reproof_required_callers()[0].caller_path,
+        "math.mid_abstract_alias"
+    );
+    assert_eq!(
+        outcome.reproof_required_callers()[0].reason,
+        REASON_TRANSITIVE_INVALIDATED_CALLEE
+    );
+    assert!(outcome.reproof_required_callers()[0].cleared_stale_npkg);
+
+    let proj = outcome.projected_snapshot();
+    assert_eq!(proj.terms["math.mid_concrete"].npkg_v3_blob, None);
+    assert_eq!(proj.terms["math.mid_abstract_alias"].npkg_v3_blob, None);
+    assert_eq!(proj.terms["app.desc_a"].npkg_v3_blob, None);
+    assert_eq!(proj.terms["app.desc_alias"].npkg_v3_blob, None);
+}
+
+#[test]
+fn round2_p2_1_and_p2_2_mutual_recursion_and_self_recursive_aliases_never_inflate_counts() {
+    let spec_id = digest("spec:r2_rec");
+    let contract_id = digest("contract:r2_rec");
+    let abi_id = digest("abi:r2_rec");
+    let (isa_profile, _) = host_isa_profile();
+
+    let npkg_v2 = build_real_npkg_v3(&spec_id, &contract_id, &abi_id, "r2-rec-v2", 96);
+    let admitted_v2 = admit_real_npkg_v3(&npkg_v2);
+    let cutoff = VerifiedRefinementCutoff::mint_from_admitted(
+        &RefinementBaseline {
+            spec_id: spec_id.clone(),
+            contract_id: contract_id.clone(),
+            abi_id: abi_id.clone(),
+            isa_profile,
+            peak_stack_bytes: 128,
+        },
+        &admitted_v2,
+        &npkg_v2,
+    )
+    .expect("mint cutoff");
+
+    // Mutual recursion: leaf <-> mid, plus mid is ALSO self-recursive and has a sibling alias
+    // `math.mid_alias` sharing `mid_root`!
+    let leaf_root = digest("root:rec_leaf");
+    let mid_root = digest("root:rec_mid");
+    let mid_blob = digest("blob:rec_mid");
+
+    let leaf_b = TermBinding {
+        dag_blob: digest("blob:rec_leaf"),
+        dag_root: leaf_root.clone(),
+        signature_digest: digest("sig:rec_leaf"),
+        spec_id: Some(spec_id.clone()),
+        npkg_v3_blob: Some(digest("npkg:rec_leaf")),
+        callee_roots: vec![mid_root.clone()],
+        doc_summary: "mutually recursive leaf".to_string(),
+    };
+    let mut mid_callees = vec![leaf_root.clone(), mid_root.clone()];
+    mid_callees.sort();
+    let mid_b = TermBinding {
+        dag_blob: mid_blob.clone(),
+        dag_root: mid_root.clone(),
+        signature_digest: digest("sig:rec_mid"),
+        spec_id: Some(digest("spec:rec_mid")),
+        npkg_v3_blob: Some(digest("npkg:rec_mid")),
+        callee_roots: mid_callees.clone(),
+        doc_summary: "mutually + self recursive mid".to_string(),
+    };
+    let mid_alias_b = TermBinding {
+        dag_blob: mid_blob,
+        dag_root: mid_root.clone(),
+        signature_digest: digest("sig:rec_mid_alias"),
+        spec_id: Some(digest("spec:rec_mid")),
+        npkg_v3_blob: Some(digest("npkg:rec_mid_alias")),
+        callee_roots: mid_callees,
+        doc_summary: "sibling alias of self-recursive mid".to_string(),
+    };
+    let app_b = make_binding(
+        "rec_app",
+        None,
+        Some(digest("npkg:rec_app")),
+        vec![mid_root],
+    );
+
+    let mut snap = NamespaceSnapshot::empty();
+    for (p, b) in [
+        ("math.leaf", leaf_b),
+        ("math.mid", mid_b),
+        ("math.mid_alias", mid_alias_b),
+        ("app.consumer", app_b),
+    ] {
+        snap = add_term(&snap, &UcmPath::parse(p).expect("path"), b).expect("add");
+    }
+
+    let edges = [
+        AbstractSpecCallEdge {
+            caller_path: UcmPath::parse("math.mid").expect("path"),
+            callee_spec_id: spec_id.clone(),
+            callee_contract_id: contract_id.clone(),
+            callee_abi_id: abi_id.clone(),
+            callee_isa_profile: isa_profile,
+            max_callee_stack_bytes: 128,
+        },
+        AbstractSpecCallEdge {
+            caller_path: UcmPath::parse("math.mid_alias").expect("path"),
+            callee_spec_id: spec_id,
+            callee_contract_id: contract_id,
+            callee_abi_id: abi_id,
+            callee_isa_profile: isa_profile,
+            max_callee_stack_bytes: 128,
+        },
+    ];
+
+    let outcome = apply_verified_spec_cutoff(&snap, &cutoff, &leaf_root, &edges)
+        .expect("apply mutual + self recursive cutoff");
+    assert!(outcome.zero_reproof_cutoff_achieved());
+    assert_eq!(outcome.downstream_reproofs_avoided(), 1);
+    assert_eq!(
+        outcome.downstream_reproofs_avoided_paths(),
+        &["app.consumer".to_string()]
+    );
+    for rec in outcome.zero_reproof_callers() {
+        assert_eq!(
+            rec.transitive_descendants_shielded, 1,
+            "neither math.leaf nor sibling alias of self-recursive mid may be counted for {}",
+            rec.caller_path
+        );
+    }
+
+    // Planner check: neither math.leaf nor self-recursive alias may be counted!
+    let plan = plan_abstract_cutoff_eligibility(
+        &snap,
+        &UcmPath::parse("math.leaf").expect("path"),
+        Some(128),
+    )
+    .expect("plan mutual + self recursive");
+    assert!(
+        !plan.transitive_downstream_callers().iter().any(|p| p == "math.leaf"),
+        "target math.leaf must not appear in transitive_downstream_callers"
+    );
+    assert_eq!(plan.downstream_reproofs_saveable(), 3);
+    for dc in plan.direct_callers() {
+        assert_eq!(
+            dc.transitive_descendants_count, 1,
+            "direct caller {} must only count app.consumer (1), not math.leaf or self alias",
+            dc.caller_path
+        );
+    }
+}
+
+#[test]
+fn round2_p2_3_planner_sibling_spec_mismatch_and_forced_reproof_by_dag_root() {
+    let target_spec = digest("spec:p2_3_target");
+    let target_root = digest("root:p2_3_target");
+    let target_blob = digest("blob:p2_3_target");
+
+    // 1. Sibling alias sharing target dag_root with DIFFERENT spec_id -> E_UCM_CUTOFF_SPEC_MISMATCH!
+    let t_a = TermBinding {
+        dag_blob: target_blob.clone(),
+        dag_root: target_root.clone(),
+        signature_digest: digest("sig:t_a"),
+        spec_id: Some(target_spec.clone()),
+        npkg_v3_blob: None,
+        callee_roots: vec![],
+        doc_summary: "target a".to_string(),
+    };
+    let t_b = TermBinding {
+        dag_blob: target_blob.clone(),
+        dag_root: target_root.clone(),
+        signature_digest: digest("sig:t_b"),
+        spec_id: Some(digest("spec:p2_3_other")),
+        npkg_v3_blob: None,
+        callee_roots: vec![],
+        doc_summary: "target b mismatch".to_string(),
+    };
+    let mut bad_snap = NamespaceSnapshot::empty();
+    bad_snap = add_term(&bad_snap, &UcmPath::parse("math.t_a").expect("path"), t_a).expect("add");
+    bad_snap = add_term(&bad_snap, &UcmPath::parse("math.t_b").expect("path"), t_b).expect("add");
+    let err = plan_abstract_cutoff_eligibility(
+        &bad_snap,
+        &UcmPath::parse("math.t_a").expect("path"),
+        None,
+    )
+    .expect_err("sibling alias with inconsistent spec_id must fail closed");
+    assert!(
+        err.to_string().contains(E_UCM_CUTOFF_SPEC_MISMATCH),
+        "err={err}"
+    );
+
+    // 2. Forced-reproof propagation by dag_root across sibling aliases of a direct caller:
+    //    `math.mid_with_spec` (spec_id=Some) and `math.mid_no_spec` (spec_id=None) share
+    //    `shared_mid_root` -> BOTH must be excluded from `downstream_reproofs_saveable`!
+    let leaf_b = TermBinding {
+        dag_blob: target_blob,
+        dag_root: target_root.clone(),
+        signature_digest: digest("sig:leaf_p23"),
+        spec_id: Some(target_spec.clone()),
+        npkg_v3_blob: None,
+        callee_roots: vec![],
+        doc_summary: "leaf".to_string(),
+    };
+    let shared_mid_root = digest("root:p2_3_mid");
+    let shared_mid_blob = digest("blob:p2_3_mid");
+    let mid_with_spec = TermBinding {
+        dag_blob: shared_mid_blob.clone(),
+        dag_root: shared_mid_root.clone(),
+        signature_digest: digest("sig:mid_with_spec"),
+        spec_id: Some(digest("spec:mid")),
+        npkg_v3_blob: None,
+        callee_roots: vec![target_root.clone()],
+        doc_summary: "mid with spec".to_string(),
+    };
+    let mid_no_spec = TermBinding {
+        dag_blob: shared_mid_blob,
+        dag_root: shared_mid_root.clone(),
+        signature_digest: digest("sig:mid_no_spec"),
+        spec_id: None,
+        npkg_v3_blob: None,
+        callee_roots: vec![target_root.clone()],
+        doc_summary: "mid without spec".to_string(),
+    };
+    let clean_caller = make_binding(
+        "p2_3_clean",
+        Some(digest("spec:clean")),
+        None,
+        vec![target_root.clone()],
+    );
+    let mid_consumer = make_binding("p2_3_mid_cons", None, None, vec![shared_mid_root]);
+
+    let mut snap = NamespaceSnapshot::empty();
+    for (p, b) in [
+        ("math.leaf", leaf_b),
+        ("math.mid_with_spec", mid_with_spec),
+        ("math.mid_no_spec", mid_no_spec),
+        ("math.clean", clean_caller),
+        ("app.mid_consumer", mid_consumer),
+    ] {
+        snap = add_term(&snap, &UcmPath::parse(p).expect("path"), b).expect("add");
+    }
+
+    let plan = plan_abstract_cutoff_eligibility(
+        &snap,
+        &UcmPath::parse("math.leaf").expect("path"),
+        Some(128),
+    )
+    .expect("plan forced reproof by dag_root");
+    assert_eq!(
+        plan.downstream_reproofs_saveable(),
+        1,
+        "only math.clean is saveable; math.mid_with_spec shares forced-reproof dag_root with math.mid_no_spec"
+    );
+    // P3-2: sibling alias `math.mid_with_spec` MUST be demoted to TransitivelyInvalidated so
+    // planner counts match `apply_verified_spec_cutoff` 100%!
+    assert_eq!(plan.abstract_eligible_direct_callers(), 1);
+    assert_eq!(plan.concrete_reproof_direct_callers(), 2);
+    let elig_by_path: BTreeMap<&str, CallerCutoffEligibility> = plan
+        .direct_callers()
+        .iter()
+        .map(|dc| (dc.caller_path.as_str(), dc.eligibility))
+        .collect();
+    assert_eq!(
+        elig_by_path.get("math.clean"),
+        Some(&CallerCutoffEligibility::AbstractSpecEligible)
+    );
+    assert_eq!(
+        elig_by_path.get("math.mid_no_spec"),
+        Some(&CallerCutoffEligibility::MissingCallerSpecId)
+    );
+    assert_eq!(
+        elig_by_path.get("math.mid_with_spec"),
+        Some(&CallerCutoffEligibility::TransitivelyInvalidated)
+    );
+    assert_eq!(
+        CallerCutoffEligibility::TransitivelyInvalidated.as_str(),
+        "transitively_invalidated"
+    );
+
+    // Cross-check directly against `apply_verified_spec_cutoff` on the exact same snapshot!
+    let contract_id = digest("contract:p3_2_cross");
+    let abi_id = digest("abi:p3_2_cross");
+    let (isa_profile, _) = host_isa_profile();
+    let npkg_v2 = build_real_npkg_v3(&target_spec, &contract_id, &abi_id, "p3-2-v2", 64);
+    let admitted_v2 = admit_real_npkg_v3(&npkg_v2);
+    let cutoff = VerifiedRefinementCutoff::mint_from_admitted(
+        &RefinementBaseline {
+            spec_id: target_spec.clone(),
+            contract_id: contract_id.clone(),
+            abi_id: abi_id.clone(),
+            isa_profile,
+            peak_stack_bytes: 128,
+        },
+        &admitted_v2,
+        &npkg_v2,
+    )
+    .expect("mint cutoff for p3_2");
+    let edges = [
+        AbstractSpecCallEdge {
+            caller_path: UcmPath::parse("math.clean").expect("path"),
+            callee_spec_id: target_spec.clone(),
+            callee_contract_id: contract_id.clone(),
+            callee_abi_id: abi_id.clone(),
+            callee_isa_profile: isa_profile,
+            max_callee_stack_bytes: 128,
+        },
+        AbstractSpecCallEdge {
+            caller_path: UcmPath::parse("math.mid_with_spec").expect("path"),
+            callee_spec_id: target_spec,
+            callee_contract_id: contract_id,
+            callee_abi_id: abi_id,
+            callee_isa_profile: isa_profile,
+            max_callee_stack_bytes: 128,
+        },
+    ];
+    let outcome = apply_verified_spec_cutoff(&snap, &cutoff, &target_root, &edges)
+        .expect("apply cutoff for p3_2");
+    assert_eq!(
+        outcome.zero_reproof_callers().len(),
+        plan.abstract_eligible_direct_callers()
+    );
+    assert_eq!(
+        outcome.reproof_required_callers().len()
+            + outcome.concrete_reproof_required_callers().len(),
+        plan.concrete_reproof_direct_callers()
     );
 }

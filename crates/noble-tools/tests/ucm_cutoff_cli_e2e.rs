@@ -1008,3 +1008,186 @@ fn cutoff_check_negative_controls_tamper_symlink_and_bad_flags() {
     let ok = run_ucm_json_ok(&["cutoff-check", "math.leaf", "--store", store_s, "--json"]);
     assert_eq!(ok["zero_reproof_ready"].as_bool(), Some(true));
 }
+
+#[test]
+fn cutoff_check_sibling_alias_spec_id_mismatch_fails_closed() {
+    let tmp = TempDirGuard::create("sibling-spec-mismatch");
+    let leaf_f = tmp.path().join("leaf.nssa");
+    fs::write(&leaf_f, NSSA_LEAF).expect("write leaf");
+    let leaf_s = leaf_f.to_str().expect("utf8");
+
+    let spec_a = Blake3Hex32::of_bytes(b"spec:cli_sibling_a").to_hex();
+    let spec_b = Blake3Hex32::of_bytes(b"spec:cli_sibling_b").to_hex();
+
+    // Case 1: sibling alias with conflicting spec_id -> E_UCM_CUTOFF_SPEC_MISMATCH
+    let store_conflict = tmp.path().join("store-conflict");
+    let store_conflict_s = store_conflict.to_str().expect("utf8");
+    let _ = run_ucm_json_ok(&["init", "--store", store_conflict_s, "--json"]);
+    let _ = run_ucm_json_ok(&[
+        "add",
+        leaf_s,
+        "--as",
+        "math.leaf",
+        "--store",
+        store_conflict_s,
+        "--spec-id",
+        &spec_a,
+        "--json",
+    ]);
+    let _ = run_ucm_json_ok(&[
+        "add",
+        leaf_s,
+        "--as",
+        "math.leaf_conflict",
+        "--store",
+        store_conflict_s,
+        "--spec-id",
+        &spec_b,
+        "--json",
+    ]);
+    let out_conflict = run_ucm(&[
+        "cutoff-check",
+        "math.leaf",
+        "--store",
+        store_conflict_s,
+        "--json",
+    ]);
+    assert!(
+        !out_conflict.status.success(),
+        "conflicting sibling alias spec_id must fail closed"
+    );
+    let stderr_conflict = String::from_utf8_lossy(&out_conflict.stderr);
+    assert!(
+        stderr_conflict.contains("E_UCM_CUTOFF_SPEC_MISMATCH"),
+        "expected E_UCM_CUTOFF_SPEC_MISMATCH, got stderr={stderr_conflict}"
+    );
+
+    // Case 2: sibling alias missing spec_id -> E_UCM_CUTOFF_SPEC_MISMATCH
+    let store_missing = tmp.path().join("store-missing");
+    let store_missing_s = store_missing.to_str().expect("utf8");
+    let _ = run_ucm_json_ok(&["init", "--store", store_missing_s, "--json"]);
+    let _ = run_ucm_json_ok(&[
+        "add",
+        leaf_s,
+        "--as",
+        "math.leaf",
+        "--store",
+        store_missing_s,
+        "--spec-id",
+        &spec_a,
+        "--json",
+    ]);
+    let _ = run_ucm_json_ok(&[
+        "add",
+        leaf_s,
+        "--as",
+        "math.leaf_unfrozen",
+        "--store",
+        store_missing_s,
+        "--json",
+    ]);
+    let out_missing = run_ucm(&[
+        "cutoff-check",
+        "math.leaf",
+        "--store",
+        store_missing_s,
+        "--json",
+    ]);
+    assert!(
+        !out_missing.status.success(),
+        "missing sibling alias spec_id must fail closed"
+    );
+    let stderr_missing = String::from_utf8_lossy(&out_missing.stderr);
+    assert!(
+        stderr_missing.contains("E_UCM_CUTOFF_SPEC_MISMATCH"),
+        "expected E_UCM_CUTOFF_SPEC_MISMATCH, got stderr={stderr_missing}"
+    );
+}
+
+#[test]
+fn cutoff_check_diamond_transitively_invalidated_direct_caller_fails_closed() {
+    let tmp = TempDirGuard::create("diamond-transitive-inv");
+    let store_dir = tmp.path().join("store");
+    let store_s = store_dir.to_str().expect("utf8");
+
+    let leaf_f = tmp.path().join("leaf.nssa");
+    let raw_f = tmp.path().join("raw.nssa");
+    let top_f = tmp.path().join("top.nssa");
+    fs::write(&leaf_f, NSSA_LEAF).expect("write leaf");
+    fs::write(&raw_f, NSSA_MID).expect("write raw");
+    fs::write(&top_f, NSSA_APP).expect("write top");
+
+    let leaf_spec = Blake3Hex32::of_bytes(b"spec:cli_diamond_leaf");
+    let leaf_spec_hex = leaf_spec.to_hex();
+    let top_spec_hex = Blake3Hex32::of_bytes(b"spec:cli_diamond_top").to_hex();
+
+    let _ = run_ucm_json_ok(&["init", "--store", store_s, "--json"]);
+    let add_leaf = run_ucm_json_ok(&[
+        "add",
+        leaf_f.to_str().expect("utf8"),
+        "--as",
+        "math.leaf",
+        "--store",
+        store_s,
+        "--spec-id",
+        &leaf_spec_hex,
+        "--json",
+    ]);
+    let leaf_root = add_leaf["dag_root"].as_str().expect("leaf root").to_string();
+
+    // Unfrozen caller `math.raw` calls `math.leaf`
+    let add_raw = run_ucm_json_ok(&[
+        "add",
+        raw_f.to_str().expect("utf8"),
+        "--as",
+        "math.raw",
+        "--store",
+        store_s,
+        "--callee-root",
+        &leaf_root,
+        "--json",
+    ]);
+    let raw_root = add_raw["dag_root"].as_str().expect("raw root").to_string();
+
+    // Frozen caller `math.top` calls BOTH `math.leaf` and unfrozen `math.raw` ->
+    // `math.top` MUST be classified as `transitively_invalidated`!
+    let _ = run_ucm_json_ok(&[
+        "add",
+        top_f.to_str().expect("utf8"),
+        "--as",
+        "math.top",
+        "--store",
+        store_s,
+        "--spec-id",
+        &top_spec_hex,
+        "--callee-root",
+        &leaf_root,
+        "--callee-root",
+        &raw_root,
+        "--json",
+    ]);
+    let _ = seed_proof_admitted_pareto_in_store(&store_dir, &leaf_spec, 96, 370);
+
+    let report = run_ucm_json_ok(&["cutoff-check", "math.leaf", "--store", store_s, "--json"]);
+    assert_eq!(report["zero_reproof_ready"].as_bool(), Some(false));
+    assert_eq!(report["abstract_eligible_direct_callers"].as_u64(), Some(0));
+    assert_eq!(report["concrete_reproof_direct_callers"].as_u64(), Some(2));
+    assert_eq!(report["downstream_reproofs_saveable"].as_u64(), Some(0));
+    let callers = report["direct_callers"].as_array().expect("direct_callers");
+    let top_entry = callers
+        .iter()
+        .find(|c| c["caller_path"].as_str() == Some("math.top"))
+        .expect("math.top caller entry");
+    assert_eq!(
+        top_entry["eligibility"].as_str(),
+        Some("transitively_invalidated")
+    );
+    assert_eq!(top_entry["abstract_eligible"].as_bool(), Some(false));
+    assert!(
+        report["diagnostic"]
+            .as_str()
+            .is_some_and(|d| d.contains("transitively invalidated")),
+        "expected transitively invalidated diagnostic, got {:?}",
+        report["diagnostic"]
+    );
+}

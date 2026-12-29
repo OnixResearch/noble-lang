@@ -19,8 +19,8 @@ use noble_iroh_store::ucm_remote_compute::{
     admit_and_seal_ucm_npkg_v3_via_spec_handle, cmd_ucm_remote_compute,
     compute_teleport_ack_digest, execute_deterministic_compute_steps, parse_bao_stream_json,
     send_raw_teleport_request_over_quic, send_raw_teleport_request_over_quic_with_key,
-    validate_loopback_peer_addr, BaseCheckpointRef, ContinuationBinding,
-    ContinuationIsaTag, IrohUcmComputePeer, LinearContinuationTable, LinearContinuationToken,
+    validate_loopback_peer_addr, BaseCheckpointRef, ContinuationBinding, ContinuationIsaTag,
+    ExpectedComputeBackend, IrohUcmComputePeer, LinearContinuationTable, LinearContinuationToken,
     OwnedRemoteComputeAuth, OwnedRemoteComputePolicy, TeleportAckDigestInputs,
     UcmComputeWireRequest, COMPUTE_REQ_KIND_TELEPORT, COMPUTE_RESP_STATUS_OK,
     E_COMPUTE_FUEL_EXCEEDED, E_COMPUTE_NON_LOOPBACK_PEER, E_COMPUTE_PEER_UNAUTHORIZED,
@@ -180,6 +180,7 @@ fn make_policy(fx: &'static CodeBindFixture, spec: PolicySpec<'_>) -> OwnedRemot
         callee_contract: make_contract(128, 1000),
         fuel_bound: 1000,
         max_stack_bytes: 128,
+        expected_backend: ExpectedComputeBackend::SimulatedOnly,
     }
 }
 
@@ -290,6 +291,7 @@ async fn test1_live_gate17_remote_compute_and_64b_continuation_teleport() {
     assert!(ack.gate17_admitted);
     assert_eq!(ack.wx_backend, REMOTE_COMPUTE_WX_BACKEND);
     assert!(!ack.native_rx_invoked);
+    assert!(ack.native_execution_digest_hex.is_none());
     assert_eq!(ack.step_transition_kind, REMOTE_COMPUTE_STEP_TRANSITION_KIND);
     assert_eq!(ack.wx_generation, 1);
     assert_eq!(ack.wx_epoch, 1);
@@ -326,6 +328,7 @@ async fn test1_live_gate17_remote_compute_and_64b_continuation_teleport() {
         gate17_admitted: true,
         wx_backend: REMOTE_COMPUTE_WX_BACKEND,
         native_rx_invoked: false,
+        native_execution_digest: None,
         step_transition_kind: REMOTE_COMPUTE_STEP_TRANSITION_KIND,
     });
     assert_eq!(ack.result_blake3, base_digest.to_hex());
@@ -350,6 +353,7 @@ async fn test1_live_gate17_remote_compute_and_64b_continuation_teleport() {
         gate17_admitted: true,
         wx_backend: REMOTE_COMPUTE_WX_BACKEND,
         native_rx_invoked: false,
+        native_execution_digest: None,
         step_transition_kind: REMOTE_COMPUTE_STEP_TRANSITION_KIND,
     });
     assert_ne!(diff_vaddr, base_digest);
@@ -374,9 +378,36 @@ async fn test1_live_gate17_remote_compute_and_64b_continuation_teleport() {
         gate17_admitted: true,
         wx_backend: REMOTE_COMPUTE_WX_BACKEND,
         native_rx_invoked: true,
+        native_execution_digest: None,
         step_transition_kind: REMOTE_COMPUTE_STEP_TRANSITION_KIND,
     });
     assert_ne!(diff_native_flag, base_digest);
+
+    let dummy_exec_digest = [0x5au8; 32];
+    let diff_exec_digest = compute_teleport_ack_digest(&TeleportAckDigestInputs {
+        mac_key: &TEST_MAC_KEY,
+        spec_id: spec_id.as_bytes(),
+        dag_root: &dag_root,
+        nonce: 1001,
+        branch: "main",
+        term_path: "compute.kernel",
+        resumed_from_step: 5,
+        completed_step: 10,
+        final_acc0: ref_acc0,
+        final_acc1: ref_acc1,
+        wx_generation: 1,
+        wx_epoch: 1,
+        rx_vaddr: ack.rx_vaddr,
+        npkg_blake3: &npkg_b3,
+        artifact_blake3: &art_b3,
+        replayed_symbol_count: 1,
+        gate17_admitted: true,
+        wx_backend: REMOTE_COMPUTE_WX_BACKEND,
+        native_rx_invoked: false,
+        native_execution_digest: Some(&dummy_exec_digest),
+        step_transition_kind: REMOTE_COMPUTE_STEP_TRANSITION_KIND,
+    });
+    assert_ne!(diff_exec_digest, base_digest);
 
     let wrong_key = [0x12u8; 32];
     let diff_key = compute_teleport_ack_digest(&TeleportAckDigestInputs {
@@ -399,6 +430,7 @@ async fn test1_live_gate17_remote_compute_and_64b_continuation_teleport() {
         gate17_admitted: true,
         wx_backend: REMOTE_COMPUTE_WX_BACKEND,
         native_rx_invoked: false,
+        native_execution_digest: None,
         step_transition_kind: REMOTE_COMPUTE_STEP_TRANSITION_KIND,
     });
     assert_ne!(diff_key, base_digest);
@@ -881,13 +913,24 @@ async fn test5_non_loopback_peer_addr_and_strict_cli_flag_parser() {
         "expected {E_COMPUTE_NON_LOOPBACK_PEER}, got: {err_relay}"
     );
 
-    // 5c: Empty IP address set rejected fail-fast.
+    // 5c: Empty IP address set AND port-0 loopback IP rejected fail-fast.
     let empty_addr = EndpointAddr::from_parts(dummy_id, std::iter::empty::<TransportAddr>());
     let err_empty =
         validate_loopback_peer_addr(&empty_addr).expect_err("empty IPs must fail Gate 5");
     assert!(
         err_empty.contains(E_COMPUTE_NON_LOOPBACK_PEER),
         "expected {E_COMPUTE_NON_LOOPBACK_PEER}, got: {err_empty}"
+    );
+
+    let port0_addr = EndpointAddr::from_parts(
+        dummy_id,
+        [TransportAddr::Ip(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))],
+    );
+    let err_port0 =
+        validate_loopback_peer_addr(&port0_addr).expect_err("port-0 loopback peer must fail");
+    assert!(
+        err_port0.contains(E_COMPUTE_NON_LOOPBACK_PEER),
+        "expected {E_COMPUTE_NON_LOOPBACK_PEER}, got: {err_port0}"
     );
 
     // 5d: CLI --help succeeds cleanly, while unknown/duplicate/flag-like/oversized flags fail closed.
@@ -981,7 +1024,6 @@ async fn test6_keyed_mac_forgery_unauthorized_peer_policy_pins_and_local_digest_
     let other_bao_json = serde_json::to_string(&other_bao).expect("serialize other Bao JSON");
 
     let allowed_key = SecretKey::from_bytes(&[0x61; 32]);
-    let unauthorized_key = SecretKey::from_bytes(&[0x62; 32]);
 
     let policy_b = make_policy(
         fx,
@@ -1005,9 +1047,12 @@ async fn test6_keyed_mac_forgery_unauthorized_peer_policy_pins_and_local_digest_
     let peer_b = IrohUcmComputePeer::bind_loopback(policy_b.clone())
         .await
         .expect("bind Peer B");
-    let server_b = peer_b.spawn_accept_loop_bounded(Some(5));
+    // R2-P1-1: Unauthorized peer rejections MUST NOT burn `max_requests` or stall `conn_sem`!
+    // Only the 4 authorized requests (6b x2, 6c, 6d) count toward the bound of 4.
+    let server_b = peer_b.spawn_accept_loop_bounded(Some(4));
 
-    // 6a: Unauthorized peer fails closed BEFORE decoding or allocating continuation slots!
+    // 6a: Multiple unauthorized peers fail closed synchronously BEFORE decoding, allocating
+    // continuation slots, burning `max_requests`, or stalling `conn_sem`!
     let valid_wire_req = UcmComputeWireRequest::TeleportContinuation {
         branch: "main".to_string(),
         term_path: "compute.pinned".to_string(),
@@ -1015,18 +1060,23 @@ async fn test6_keyed_mac_forgery_unauthorized_peer_policy_pins_and_local_digest_
         npkg_bao_json: bao_json.clone(),
         target_steps: 5,
     };
-    let err_unauth_peer = send_raw_teleport_request_over_quic_with_key(
-        peer_b.endpoint_addr(),
-        Some(unauthorized_key),
-        &valid_wire_req,
-    )
-    .await
-    .expect_err("unauthorized peer must be rejected");
-    assert!(
-        err_unauth_peer.contains(E_COMPUTE_PEER_UNAUTHORIZED),
-        "expected {E_COMPUTE_PEER_UNAUTHORIZED}, got: {err_unauth_peer}"
-    );
+    for attempt in 0..3u8 {
+        let rogue_key = SecretKey::from_bytes(&[0x62u8.wrapping_add(attempt); 32]);
+        let err_unauth_peer = send_raw_teleport_request_over_quic_with_key(
+            peer_b.endpoint_addr(),
+            Some(rogue_key),
+            &valid_wire_req,
+        )
+        .await
+        .expect_err("unauthorized peer must be rejected");
+        assert!(
+            err_unauth_peer.contains(E_COMPUTE_PEER_UNAUTHORIZED),
+            "expected {E_COMPUTE_PEER_UNAUTHORIZED}, got: {err_unauth_peer}"
+        );
+    }
+    assert_eq!(peer_b.served_requests(), 0);
     assert_eq!(peer_b.admitted_count(), 0);
+    assert_eq!(peer_b.rejected_count(), 3);
     assert_eq!(peer_b.tracked_continuations().expect("tracked"), 0);
 
     // 6b: Authorized peer with forged unkeyed / wrong-key continuation token fails E_CONT_TAMPERED.

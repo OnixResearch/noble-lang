@@ -519,7 +519,8 @@ impl ProofCacheEntry {
     /// 2. Verus structural `.npkg` v3 verification (`verify_npkg_v3_structural_bytes`), binding
     ///    `spec_id`, `abi_id`, and at least one symbol matching `key.isa_tag`.
     /// 3. Full `NLD1` binary delta wire decode (`decode_binary_delta_export_with_limit`).
-    /// 4. When `.npkg` v3 embeds `proof_entries`, at least one entry binds `proof_nld1_blob`.
+    /// 4. At least one `.npkg` v3 proof entry jointly binds `(key.isa_tag, key.spec_id,
+    ///    key.abi_id, proof_nld1_blob)` with `proven_stack_bytes >= entry.stack_bound_bytes()`.
     pub fn verify_option_b_blob_bytes(
         &self,
         npkg_bytes: &[u8],
@@ -534,7 +535,7 @@ impl ProofCacheEntry {
             con_ron_verified: _,
             leanchecker_verified: _,
             proven_step_bound: _,
-            proven_stack_bytes: _,
+            proven_stack_bytes,
         } = &self.payload
         else {
             return Ok(());
@@ -545,12 +546,16 @@ impl ProofCacheEntry {
             npkg_bytes,
             proof_nld1_blob,
             proof_bytes,
+            *proven_stack_bytes,
         )
     }
 
     /// Verify all external CAS blobs referenced by this entry exist in `storage` and satisfy
     /// structural + cryptographic key-binding invariants.
-    pub fn verify_blobs_present<S: SlotStoragePort>(&self, storage: &S) -> Result<(), StoreError> {
+    pub fn verify_blobs_present<S: SlotStoragePort + ?Sized>(
+        &self,
+        storage: &S,
+    ) -> Result<(), StoreError> {
         self.validate()?;
         match &self.payload {
             ProofCachePayload::OptionBProof {
@@ -756,6 +761,7 @@ fn verify_option_b_npkg_and_nld1(
     npkg_bytes: &[u8],
     proof_nld1_blob: &Blake3Hex32,
     proof_bytes: &[u8],
+    proven_stack_bytes: u64,
 ) -> Result<(), StoreError> {
     verify_blob_digest(npkg_v3_blob, npkg_bytes)?;
     let npkg_view = verify_npkg_v3_structural_bytes(npkg_bytes).map_err(|e| {
@@ -779,17 +785,24 @@ fn verify_option_b_npkg_and_nld1(
                 ),
             )
         })?;
-    if !npkg_view.proof_entries().is_empty()
-        && !npkg_view
-            .proof_entries()
-            .iter()
-            .any(|pe| pe.nld1_blake3() == proof_nld1_blob.as_bytes())
-    {
+    let has_bound_entry = npkg_view.proof_entries().iter().any(|pe| {
+        pe.isa_profile().as_str() == key.isa_tag
+            && pe.spec_id() == key.spec_id.as_bytes()
+            && pe.abi_id() == key.abi_id.as_bytes()
+            && pe.nld1_blake3() == proof_nld1_blob.as_bytes()
+            && proven_stack_bytes >= u64::from(pe.stack_bound_bytes())
+    });
+    if !has_bound_entry {
         return Err(npc1_err(
             E_NPC1_INVALID_NPKG,
             format!(
-                "OptionBProof npkg_v3_blob `{}` proof_entries do not bind proof_nld1_blob `{}`",
+                "OptionBProof npkg_v3_blob `{}` has no single proof entry binding \
+                 (isa_tag=`{}`, spec_id=`{}`, abi_id=`{}`, proof_nld1_blob=`{}`, \
+                 proven_stack_bytes={proven_stack_bytes} >= entry stack_bound_bytes)",
                 npkg_v3_blob.to_hex(),
+                key.isa_tag,
+                key.spec_id.to_hex(),
+                key.abi_id.to_hex(),
                 proof_nld1_blob.to_hex()
             ),
         ));
@@ -1139,13 +1152,15 @@ pub enum ProofCacheHamtNode {
 }
 
 /// Extract the 4-bit HAMT routing nibble at `depth` from a 32-byte key digest.
+///
+/// Returns `None` if `depth >= MAX_HAMT_DEPTH` (`64`).
 #[must_use]
-pub fn hamt_nibble_at(key: &Blake3Hex32, depth: usize) -> u8 {
-    let byte = key.as_bytes()[depth / 2];
+pub fn hamt_nibble_at(key: &Blake3Hex32, depth: usize) -> Option<u8> {
+    let &byte = key.as_bytes().get(depth / 2)?;
     if depth.is_multiple_of(2) {
-        (byte >> 4) & 0x0f
+        Some((byte >> 4) & 0x0f)
     } else {
-        byte & 0x0f
+        Some(byte & 0x0f)
     }
 }
 
@@ -1154,8 +1169,22 @@ pub fn validate_hamt_leaf_path_prefix(
     key: &Blake3Hex32,
     path_nibbles: &[u8],
 ) -> Result<(), StoreError> {
+    if path_nibbles.len() > MAX_HAMT_DEPTH {
+        return Err(npc1_err(
+            E_NPC1_WIRE_INVALID,
+            format!(
+                "HAMT leaf path length {} exceeds MAX_HAMT_DEPTH ({MAX_HAMT_DEPTH})",
+                path_nibbles.len()
+            ),
+        ));
+    }
     for (depth, &expected_nib) in path_nibbles.iter().enumerate() {
-        let actual_nib = hamt_nibble_at(key, depth);
+        let Some(actual_nib) = hamt_nibble_at(key, depth) else {
+            return Err(npc1_err(
+                E_NPC1_WIRE_INVALID,
+                format!("HAMT leaf depth {depth} exceeds MAX_HAMT_DEPTH ({MAX_HAMT_DEPTH})"),
+            ));
+        };
         if actual_nib != expected_nib {
             return Err(npc1_err(
                 E_NPC1_WIRE_INVALID,
@@ -1216,12 +1245,11 @@ pub fn decode_proof_cache_hamt_node(raw: &[u8]) -> Result<ProofCacheHamtNode, St
     }
 }
 
-fn tally_verified_cache_leaf<S: SlotStoragePort>(
+fn load_verified_cache_leaf<S: SlotStoragePort + ?Sized>(
     storage: &S,
     leaf_key: &Blake3Hex32,
     leaf_val: &Blake3Hex32,
-    stats: &mut ProofCacheStats,
-) -> Result<(), StoreError> {
+) -> Result<ProofCacheEntry, StoreError> {
     let leaf_raw = storage.get_blob(leaf_val)?.ok_or_else(|| {
         npc1_err(
             E_NPC1_BLOB_MISSING,
@@ -1244,16 +1272,62 @@ fn tally_verified_cache_leaf<S: SlotStoragePort>(
             ),
         ));
     }
-    stats.total_entries = stats.total_entries.saturating_add(1);
-    match entry.payload().kind() {
-        ProofCacheKind::OptionBProof => {
-            stats.option_b_proofs = stats.option_b_proofs.saturating_add(1);
+    Ok(entry)
+}
+
+fn walk_verified_proof_cache_hamt<S: SlotStoragePort + ?Sized, A>(
+    storage: &S,
+    root: &Blake3Hex32,
+    acc: &mut A,
+    mut on_hamt_node: impl FnMut(&mut A, &Blake3Hex32),
+    mut on_leaf: impl FnMut(&mut A, &Blake3Hex32, &ProofCacheEntry) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let mut visited_nodes: BTreeSet<Blake3Hex32> = BTreeSet::new();
+    let mut stack: Vec<(Blake3Hex32, [u8; MAX_HAMT_DEPTH], usize)> =
+        alloc::vec![(root.clone(), [0u8; MAX_HAMT_DEPTH], 0)];
+    while let Some((node_digest, path, depth)) = stack.pop() {
+        if depth > MAX_HAMT_DEPTH {
+            return Err(npc1_err(
+                E_NPC1_WIRE_INVALID,
+                format!("proof-cache HAMT exceeded MAX_HAMT_DEPTH ({MAX_HAMT_DEPTH})"),
+            ));
         }
-        ProofCacheKind::SiliconFuzz => {
-            stats.silicon_fuzz = stats.silicon_fuzz.saturating_add(1);
+        if !visited_nodes.insert(node_digest.clone()) {
+            return Err(npc1_err(
+                E_NPC1_WIRE_INVALID,
+                format!(
+                    "proof-cache HAMT diamond-DAG shared node `{}` is forbidden",
+                    node_digest.to_hex()
+                ),
+            ));
         }
-        ProofCacheKind::PureTest => {
-            stats.pure_tests = stats.pure_tests.saturating_add(1);
+        if visited_nodes.len() > MAX_HAMT_REACHABLE_BLOBS {
+            return Err(StoreError::CapacityExceeded {
+                kind: "proof_cache_hamt_nodes",
+                max: MAX_HAMT_REACHABLE_BLOBS,
+            });
+        }
+        let raw = storage.get_blob(&node_digest)?.ok_or_else(|| {
+            npc1_err(
+                E_NPC1_BLOB_MISSING,
+                format!(
+                    "proof-cache HAMT node blob `{}` missing from CAS",
+                    node_digest.to_hex()
+                ),
+            )
+        })?;
+        verify_blob_digest(&node_digest, &raw)?;
+        let node = decode_proof_cache_hamt_node(&raw)?;
+        on_hamt_node(acc, &node_digest);
+        match node {
+            ProofCacheHamtNode::Leaf { key, val } => {
+                validate_hamt_leaf_path_prefix(&key, &path[..depth])?;
+                let entry = load_verified_cache_leaf(storage, &key, &val)?;
+                on_leaf(acc, &val, &entry)?;
+            }
+            ProofCacheHamtNode::Internal { bitmap, children } => {
+                push_stats_internal_children(bitmap, &children, path, depth, &mut stack)?;
+            }
         }
     }
     Ok(())
@@ -1307,53 +1381,78 @@ pub fn collect_proof_cache_stats<S: SlotStoragePort>(
     let Some(root) = cache_root else {
         return Ok(stats);
     };
-
-    let mut visited_nodes: BTreeSet<Blake3Hex32> = BTreeSet::new();
-    let mut stack: Vec<(Blake3Hex32, [u8; MAX_HAMT_DEPTH], usize)> =
-        alloc::vec![(root.clone(), [0u8; MAX_HAMT_DEPTH], 0)];
-    while let Some((node_digest, path, depth)) = stack.pop() {
-        if depth > MAX_HAMT_DEPTH {
-            return Err(npc1_err(
-                E_NPC1_WIRE_INVALID,
-                format!("proof-cache HAMT exceeded MAX_HAMT_DEPTH ({MAX_HAMT_DEPTH})"),
-            ));
-        }
-        if !visited_nodes.insert(node_digest.clone()) {
-            return Err(npc1_err(
-                E_NPC1_WIRE_INVALID,
-                format!(
-                    "proof-cache HAMT diamond-DAG shared node `{}` is forbidden",
-                    node_digest.to_hex()
-                ),
-            ));
-        }
-        if visited_nodes.len() > MAX_HAMT_REACHABLE_BLOBS {
-            return Err(StoreError::CapacityExceeded {
-                kind: "proof_cache_hamt_nodes",
-                max: MAX_HAMT_REACHABLE_BLOBS,
-            });
-        }
-        let raw = storage.get_blob(&node_digest)?.ok_or_else(|| {
-            npc1_err(
-                E_NPC1_BLOB_MISSING,
-                format!(
-                    "proof-cache HAMT node blob `{}` missing from CAS",
-                    node_digest.to_hex()
-                ),
-            )
-        })?;
-        verify_blob_digest(&node_digest, &raw)?;
-        let node = decode_proof_cache_hamt_node(&raw)?;
-        stats.hamt_blobs = stats.hamt_blobs.saturating_add(1);
-        match node {
-            ProofCacheHamtNode::Leaf { key, val } => {
-                validate_hamt_leaf_path_prefix(&key, &path[..depth])?;
-                tally_verified_cache_leaf(storage, &key, &val, &mut stats)?;
+    walk_verified_proof_cache_hamt(
+        storage,
+        root,
+        &mut stats,
+        |st, _node_digest| {
+            st.hamt_blobs = st.hamt_blobs.saturating_add(1);
+        },
+        |st, _leaf_val, entry| {
+            st.total_entries = st.total_entries.saturating_add(1);
+            match entry.payload().kind() {
+                ProofCacheKind::OptionBProof => {
+                    st.option_b_proofs = st.option_b_proofs.saturating_add(1);
+                }
+                ProofCacheKind::SiliconFuzz => {
+                    st.silicon_fuzz = st.silicon_fuzz.saturating_add(1);
+                }
+                ProofCacheKind::PureTest => {
+                    st.pure_tests = st.pure_tests.saturating_add(1);
+                }
             }
-            ProofCacheHamtNode::Internal { bitmap, children } => {
-                push_stats_internal_children(bitmap, &children, path, depth, &mut stack)?;
-            }
-        }
-    }
+            Ok(())
+        },
+    )?;
     Ok(stats)
+}
+
+/// Collect EVERY CAS blob digest reachable from an `NPC1` proof-cache HAMT `root` fail-closed:
+/// every HAMT internal/leaf node, every `NPC1` leaf blob, AND every `OptionBProof`'s referenced
+/// `npkg_v3_blob` and `proof_nld1_blob`.
+pub fn collect_proof_cache_gc_roots<S: SlotStoragePort + ?Sized>(
+    storage: &S,
+    root: &Blake3Hex32,
+    out: &mut BTreeSet<Blake3Hex32>,
+) -> Result<(), StoreError> {
+    walk_verified_proof_cache_hamt(
+        storage,
+        root,
+        out,
+        |set, node_digest| {
+            set.insert(node_digest.clone());
+        },
+        |set, leaf_val, entry| {
+            set.insert(leaf_val.clone());
+            match entry.payload() {
+                ProofCachePayload::OptionBProof {
+                    npkg_v3_blob,
+                    proof_nld1_blob,
+                    semantics_blake3: _,
+                    nanoda_stack_bytes: _,
+                    con_ron_verified: _,
+                    leanchecker_verified: _,
+                    proven_step_bound: _,
+                    proven_stack_bytes: _,
+                } => {
+                    entry.verify_blobs_present(storage)?;
+                    set.insert(npkg_v3_blob.clone());
+                    set.insert(proof_nld1_blob.clone());
+                }
+                ProofCachePayload::SiliconFuzz {
+                    calls_executed: _,
+                    guard_page_prot_none: _,
+                    stack_poison_pattern: _,
+                    mismatches: _,
+                }
+                | ProofCachePayload::PureTest {
+                    input_digest: _,
+                    output_digest: _,
+                    passed: _,
+                    step_count: _,
+                } => {}
+            }
+            Ok(())
+        },
+    )
 }

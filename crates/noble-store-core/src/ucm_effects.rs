@@ -870,6 +870,124 @@ fn extract_prog_root_arity(arena: &FlatDagArena) -> Result<usize, StoreError> {
     }
 }
 
+fn verify_sw_call_declared(
+    callee_idx: u32,
+    callee_hash: &[u8; 32],
+    prog: &ReconstructedStoreWorldProg,
+) -> Result<(), StoreError> {
+    let idx = callee_idx as usize;
+    let matched = prog.callees.iter().any(|c| {
+        c.callee_idx == idx
+            && c.raw_text_blake3
+                .to_bytes_32()
+                .is_ok_and(|bytes| bytes == *callee_hash)
+    });
+    if !matched {
+        return Err(effects_err(
+            E_UCM_UNLINKED_SW_CALLEE,
+            format!(
+                "NFD1 SwCall body node (callee_idx={callee_idx}, callee_hash={}) is not declared \
+                 in prog.callees",
+                Blake3Hex32::from_bytes(*callee_hash).to_hex()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_sw_call_sw_declared(
+    callee_idx: u32,
+    callee_hash: &[u8; 32],
+    prog: &ReconstructedStoreWorldProg,
+) -> Result<(), StoreError> {
+    let idx = callee_idx as usize;
+    let matched_sw = prog.sw_callees.iter().any(|c| {
+        c.callee_idx == idx
+            && c.raw_text_blake3
+                .to_bytes_32()
+                .is_ok_and(|bytes| bytes == *callee_hash)
+    });
+    let matched_imp = prog.sw_imports.iter().any(|imp| {
+        imp.callee_idx == idx
+            && imp
+                .import_id_hex
+                .to_bytes_32()
+                .is_ok_and(|bytes| bytes == *callee_hash)
+    });
+    if !(matched_sw || matched_imp) {
+        return Err(effects_err(
+            E_UCM_UNLINKED_SW_CALLEE,
+            format!(
+                "NFD1 SwCallSW body node (callee_idx={callee_idx}, callee_hash={}) is not \
+                 declared in prog.sw_callees or prog.sw_imports",
+                Blake3Hex32::from_bytes(*callee_hash).to_hex()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_arena_call_nodes(
+    arena: &FlatDagArena,
+    prog: &ReconstructedStoreWorldProg,
+) -> Result<(), StoreError> {
+    for node in arena.nodes() {
+        match node {
+            FlatDagNode::SwCall { dst: _, callee_idx, callee_hash, args: _ } => {
+                verify_sw_call_declared(*callee_idx, callee_hash, prog)?;
+            }
+            FlatDagNode::SwCallSW { dst: _, callee_idx, callee_hash, args: _ } => {
+                verify_sw_call_sw_declared(*callee_idx, callee_hash, prog)?;
+            }
+            FlatDagNode::SwNop
+            | FlatDagNode::SwSetConst { dst: _, imm: _ }
+            | FlatDagNode::SwCopy { dst: _, src: _ }
+            | FlatDagNode::SwBinOp { op: _, dst: _, lhs: _, rhs: _ }
+            | FlatDagNode::SwLoad { rc: _, width: _, dst: _, base: _, idx: _ }
+            | FlatDagNode::SwLoadBE { rc: _, width: _, dst: _, base: _, idx: _ }
+            | FlatDagNode::SwStore { rc: _, width: _, base: _, idx: _, val: _ }
+            | FlatDagNode::SwStoreBE { rc: _, width: _, base: _, idx: _, val: _ }
+            | FlatDagNode::SwIfNz { cond: _, then_body: _, else_body: _ }
+            | FlatDagNode::SwForLoop { count_slot: _, iter_slot: _, body: _ }
+            | FlatDagNode::SwBreakIf { cond_slot: _ }
+            | FlatDagNode::SwPair { first: _, second: _ }
+            | FlatDagNode::SwEntryPre {
+                readable_const: _, writable_const: _, readable_slices: _,
+                writable_tables: _, arg_bounds: _, has_world_token: _,
+            }
+            | FlatDagNode::SwBuiltinCallee {
+                callee_idx: _, arity: _, static_stack_bytes: _, builtin_kind: _,
+                ssa_blake3: _, raw_text_blake3: _,
+            }
+            | FlatDagNode::SwCallee {
+                callee_idx: _, depth: _, arity: _, static_stack_bytes: _,
+                ssa_blake3: _, raw_text_blake3: _, entry_pre: _,
+            }
+            | FlatDagNode::SwImport {
+                callee_idx: _, depth: _, arity: _, static_stack_bytes: _,
+                import_id: _, entry_pre: _,
+            }
+            | FlatDagNode::StoreWorldProgRoot {
+                arity: _, num_slots: _, frame_bytes: _, ret_slot: _, body: _,
+                entry_pre: _, callees: _, sw_callees: _, sw_imports: _,
+            }
+            | FlatDagNode::ExprDeBruijn(_)
+            | FlatDagNode::ExprImm(_)
+            | FlatDagNode::ExprVar(_)
+            | FlatDagNode::ExprFieldRef { base: _, field: _ }
+            | FlatDagNode::ExprBinOp { op: _, lhs: _, rhs: _ }
+            | FlatDagNode::ExprBitNot(_)
+            | FlatDagNode::PredBool(_)
+            | FlatDagNode::PredCmp { op: _, lhs: _, rhs: _ }
+            | FlatDagNode::PredNot(_)
+            | FlatDagNode::PredAnd(_)
+            | FlatDagNode::PredOr(_)
+            | FlatDagNode::RefinedTypeRoot { base_prim: _, pred: _ } => {}
+        }
+    }
+    Ok(())
+}
+
 fn derive_nfd1_effect_profile_with_prog(
     arena: &FlatDagArena,
 ) -> Result<(DerivedEffectProfile, ReconstructedStoreWorldProg), StoreError> {
@@ -890,6 +1008,7 @@ fn derive_nfd1_effect_profile_with_prog(
             format!("failed reconstructing StoreWorld program from NFD1: {err}"),
         )
     })?;
+    validate_arena_call_nodes(arena, &prog)?;
 
     let mut bits: u32 = 0;
     for node in arena.nodes() {
@@ -1242,9 +1361,6 @@ fn verify_binding_sw_links<S: SlotStoragePort>(
             resolved_import_ids.insert(callee_binding.dag_root.clone());
             resolved_import_ids.insert(callee_binding.dag_blob.clone());
             resolved_import_ids.insert(callee_analysis.canonical_ssa_blake3);
-            if let Some(ref spec_id) = callee_binding.spec_id {
-                resolved_import_ids.insert(spec_id.clone());
-            }
         }
     }
 

@@ -63,9 +63,6 @@ pub const E_UCM_CUTOFF_ISA_MISMATCH: &str = "E_UCM_CUTOFF_ISA_MISMATCH";
 /// Fail-closed error code: proven peak stack widened beyond consumer policy ceiling.
 pub const E_UCM_CUTOFF_STACK_REGRESSION: &str = "E_UCM_CUTOFF_STACK_REGRESSION";
 
-/// Fail-closed error code: invalid numeric resource bound on cutoff evaluation.
-pub const E_UCM_CUTOFF_INVALID_BOUND: &str = "E_UCM_CUTOFF_INVALID_BOUND";
-
 /// Fail-closed error code: supplied `.npkg` v3 witness or bytes failed verification checks.
 pub const E_UCM_CUTOFF_INVALID_WITNESS: &str = "E_UCM_CUTOFF_INVALID_WITNESS";
 
@@ -674,6 +671,7 @@ fn collect_transitive_descendants(
     rev_map: &BTreeMap<&Blake3Hex32, Vec<(&str, &Blake3Hex32)>>,
     seed_root: &Blake3Hex32,
     exclude_path: &str,
+    excluded_target_root: Option<&Blake3Hex32>,
 ) -> Result<BTreeSet<String>, StoreError> {
     let mut descendants: BTreeSet<String> = BTreeSet::new();
     let mut visited_roots: BTreeSet<&Blake3Hex32> = BTreeSet::new();
@@ -694,7 +692,10 @@ fn collect_transitive_descendants(
             continue;
         };
         for &(dep_path, dep_root) in callers {
-            if dep_path == exclude_path {
+            if dep_path == exclude_path || dep_root == seed_root {
+                continue;
+            }
+            if excluded_target_root == Some(dep_root) {
                 continue;
             }
             if descendants.insert(dep_path.to_string()) {
@@ -794,15 +795,33 @@ fn collect_candidate_direct_callers(
 
 fn clear_invalidated_npkgs(
     snap: &NamespaceSnapshot,
+    old_dag_root: &Blake3Hex32,
     rev_map: &BTreeMap<&Blake3Hex32, Vec<(&str, &Blake3Hex32)>>,
     reproof_required: &[ReproofRequiredCallerRecord],
     concrete_reproof_required: &[ReproofRequiredCallerRecord],
 ) -> Result<(NamespaceSnapshot, BTreeSet<String>), StoreError> {
     let mut invalidated: BTreeSet<String> = BTreeSet::new();
+    let mut invalidated_roots: BTreeSet<&Blake3Hex32> = BTreeSet::new();
     for rec in reproof_required.iter().chain(concrete_reproof_required.iter()) {
         invalidated.insert(rec.caller_path.clone());
-        let desc = collect_transitive_descendants(rev_map, &rec.dag_root, &rec.caller_path)?;
+        invalidated_roots.insert(&rec.dag_root);
+        let desc = collect_transitive_descendants(
+            rev_map,
+            &rec.dag_root,
+            &rec.caller_path,
+            Some(old_dag_root),
+        )?;
+        for dep_path in &desc {
+            if let Some(binding) = snap.terms.get(dep_path) {
+                invalidated_roots.insert(&binding.dag_root);
+            }
+        }
         invalidated.extend(desc);
+    }
+    for (path, binding) in &snap.terms {
+        if invalidated_roots.contains(&binding.dag_root) {
+            invalidated.insert(path.clone());
+        }
     }
     let mut projected = snap.clone();
     let mut mutated = false;
@@ -837,6 +856,7 @@ struct ClassifiedCallers {
 fn classify_direct_callers(
     snap: &NamespaceSnapshot,
     cutoff: &VerifiedRefinementCutoff,
+    old_dag_root: &Blake3Hex32,
     candidates: BTreeSet<String>,
     abstract_budgets: &BTreeMap<String, u64>,
     rev_map: &BTreeMap<&Blake3Hex32, Vec<(&str, &Blake3Hex32)>>,
@@ -853,7 +873,15 @@ fn classify_direct_callers(
             continue;
         };
         if let Some(&max_stack) = abstract_budgets.get(&caller_path) {
-            classify_abstract_caller(caller_path, binding, max_stack, cutoff, rev_map, &mut out)?;
+            classify_abstract_caller(
+                caller_path,
+                binding,
+                max_stack,
+                cutoff,
+                old_dag_root,
+                rev_map,
+                &mut out,
+            )?;
         } else {
             out.concrete_reproof_required_callers
                 .push(ReproofRequiredCallerRecord {
@@ -874,6 +902,7 @@ fn classify_abstract_caller(
     binding: &TermBinding,
     max_stack: u64,
     cutoff: &VerifiedRefinementCutoff,
+    old_dag_root: &Blake3Hex32,
     rev_map: &BTreeMap<&Blake3Hex32, Vec<(&str, &Blake3Hex32)>>,
     out: &mut ClassifiedCallers,
 ) -> Result<(), StoreError> {
@@ -891,8 +920,12 @@ fn classify_abstract_caller(
         }
         CutoffWitnessTier::Admitted => {
             if proven_stack <= max_stack {
-                let desc =
-                    collect_transitive_descendants(rev_map, &binding.dag_root, &caller_path)?;
+                let desc = collect_transitive_descendants(
+                    rev_map,
+                    &binding.dag_root,
+                    &caller_path,
+                    Some(old_dag_root),
+                )?;
                 out.zero_reproof_paths.insert(caller_path.clone());
                 out.per_caller_descendants.push(desc);
                 out.zero_reproof_callers.push(ZeroReproofCallerRecord {
@@ -1005,10 +1038,17 @@ pub fn apply_verified_spec_cutoff(
         collect_matching_abstract_budgets(snap, cutoff, old_dag_root, abstract_edges)?;
     let candidates = collect_candidate_direct_callers(snap, old_dag_root);
     let rev_map = build_reverse_callee_map(&snap.terms);
-    let mut classified =
-        classify_direct_callers(snap, cutoff, candidates, &abstract_budgets, &rev_map)?;
+    let mut classified = classify_direct_callers(
+        snap,
+        cutoff,
+        old_dag_root,
+        candidates,
+        &abstract_budgets,
+        &rev_map,
+    )?;
     let (projected_snapshot, invalidated) = clear_invalidated_npkgs(
         snap,
+        old_dag_root,
         &rev_map,
         &classified.reproof_required_callers,
         &classified.concrete_reproof_required_callers,
@@ -1050,6 +1090,7 @@ pub enum CallerCutoffEligibility {
     AbstractSpecEligible,
     MissingCallerSpecId,
     MissingTargetSpecId,
+    TransitivelyInvalidated,
 }
 
 impl CallerCutoffEligibility {
@@ -1059,6 +1100,7 @@ impl CallerCutoffEligibility {
             Self::AbstractSpecEligible => "abstract_spec_eligible",
             Self::MissingCallerSpecId => "missing_caller_spec_id",
             Self::MissingTargetSpecId => "missing_target_spec_id",
+            Self::TransitivelyInvalidated => "transitively_invalidated",
         }
     }
 
@@ -1182,6 +1224,36 @@ struct PlannedDirectCallers {
     downstream_reproofs_saveable: usize,
 }
 
+fn finalize_planned_direct_callers(
+    mut direct_callers: Vec<DirectCallerEligibility>,
+    forced_reproof_downstream: &BTreeSet<String>,
+    mut saveable_downstream: BTreeSet<String>,
+) -> PlannedDirectCallers {
+    for forced in forced_reproof_downstream {
+        saveable_downstream.remove(forced);
+    }
+    let mut abstract_eligible_direct_callers = 0usize;
+    let mut concrete_reproof_direct_callers = 0usize;
+    for dc in &mut direct_callers {
+        if dc.eligibility.is_abstract_eligible()
+            && forced_reproof_downstream.contains(&dc.caller_path)
+        {
+            dc.eligibility = CallerCutoffEligibility::TransitivelyInvalidated;
+        }
+        if dc.eligibility.is_abstract_eligible() {
+            abstract_eligible_direct_callers = abstract_eligible_direct_callers.saturating_add(1);
+        } else {
+            concrete_reproof_direct_callers = concrete_reproof_direct_callers.saturating_add(1);
+        }
+    }
+    PlannedDirectCallers {
+        direct_callers,
+        abstract_eligible_direct_callers,
+        concrete_reproof_direct_callers,
+        downstream_reproofs_saveable: saveable_downstream.len(),
+    }
+}
+
 fn collect_planned_direct_callers(
     snap: &NamespaceSnapshot,
     target_path: &UcmPath,
@@ -1189,10 +1261,9 @@ fn collect_planned_direct_callers(
     rev_map: &BTreeMap<&Blake3Hex32, Vec<(&str, &Blake3Hex32)>>,
 ) -> Result<PlannedDirectCallers, StoreError> {
     let mut direct_callers: Vec<DirectCallerEligibility> = Vec::new();
-    let mut abstract_eligible_direct_callers = 0usize;
-    let mut concrete_reproof_direct_callers = 0usize;
     let mut saveable_downstream: BTreeSet<String> = BTreeSet::new();
     let mut forced_reproof_downstream: BTreeSet<String> = BTreeSet::new();
+    let mut forced_reproof_roots: BTreeSet<&Blake3Hex32> = BTreeSet::new();
 
     for (caller_path, binding) in &snap.terms {
         if caller_path.as_str() == target_path.as_str()
@@ -1201,19 +1272,28 @@ fn collect_planned_direct_callers(
         {
             continue;
         }
-        let desc = collect_transitive_descendants(rev_map, &binding.dag_root, caller_path)?;
+        let desc = collect_transitive_descendants(
+            rev_map,
+            &binding.dag_root,
+            caller_path,
+            Some(&target_binding.dag_root),
+        )?;
         let eligibility = match (&target_binding.spec_id, &binding.spec_id) {
             (None, _) => CallerCutoffEligibility::MissingTargetSpecId,
             (Some(_), Some(_)) => CallerCutoffEligibility::AbstractSpecEligible,
             (Some(_), None) => CallerCutoffEligibility::MissingCallerSpecId,
         };
         if eligibility.is_abstract_eligible() {
-            abstract_eligible_direct_callers = abstract_eligible_direct_callers.saturating_add(1);
             saveable_downstream.insert(caller_path.clone());
             saveable_downstream.extend(desc.iter().cloned());
         } else {
-            concrete_reproof_direct_callers = concrete_reproof_direct_callers.saturating_add(1);
+            forced_reproof_roots.insert(&binding.dag_root);
             forced_reproof_downstream.insert(caller_path.clone());
+            for dep_path in &desc {
+                if let Some(dep_b) = snap.terms.get(dep_path) {
+                    forced_reproof_roots.insert(&dep_b.dag_root);
+                }
+            }
             forced_reproof_downstream.extend(desc.iter().cloned());
         }
         direct_callers.push(DirectCallerEligibility {
@@ -1225,15 +1305,16 @@ fn collect_planned_direct_callers(
             transitive_descendants_count: desc.len(),
         });
     }
-    for forced in &forced_reproof_downstream {
-        saveable_downstream.remove(forced);
+    for (path, binding) in &snap.terms {
+        if forced_reproof_roots.contains(&binding.dag_root) {
+            forced_reproof_downstream.insert(path.clone());
+        }
     }
-    Ok(PlannedDirectCallers {
+    Ok(finalize_planned_direct_callers(
         direct_callers,
-        abstract_eligible_direct_callers,
-        concrete_reproof_direct_callers,
-        downstream_reproofs_saveable: saveable_downstream.len(),
-    })
+        &forced_reproof_downstream,
+        saveable_downstream,
+    ))
 }
 
 /// Inspect a term's `spec_id`, direct callers, and transitive downstream callers to determine
@@ -1250,9 +1331,27 @@ pub fn plan_abstract_cutoff_eligibility(
             format!("term `{}` not found in namespace snapshot", target_path.as_str()),
         )
     })?;
+    for (path, binding) in &snap.terms {
+        if binding.dag_root == target_binding.dag_root && binding.spec_id != target_binding.spec_id
+        {
+            return Err(cutoff_err(
+                E_UCM_CUTOFF_SPEC_MISMATCH,
+                format!(
+                    "sibling alias `{path}` sharing target dag_root `{}` has inconsistent spec_id \
+                     with `{}`",
+                    target_binding.dag_root.to_hex(),
+                    target_path.as_str()
+                ),
+            ));
+        }
+    }
     let rev_map = build_reverse_callee_map(&snap.terms);
-    let all_downstream =
-        collect_transitive_descendants(&rev_map, &target_binding.dag_root, target_path.as_str())?;
+    let all_downstream = collect_transitive_descendants(
+        &rev_map,
+        &target_binding.dag_root,
+        target_path.as_str(),
+        Some(&target_binding.dag_root),
+    )?;
     let planned = collect_planned_direct_callers(snap, target_path, target_binding, &rev_map)?;
 
     Ok(CutoffEligibilityPlan {

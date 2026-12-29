@@ -57,10 +57,12 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::bao_stream_verify::encode_bao_stream;
 use crate::iroh_transport::{
-    bind_loopback_endpoint, bind_loopback_endpoint_with_key, ensure_stream_eof,
-    read_bounded_payload, read_exact_chunked, verify_bao_json_for_digest, write_frame,
-    PerPeerStreamGuard, PerPeerStreamLimiter, MAX_CONCURRENT_CONNS_PER_PEER,
-    MAX_PEER_NODE_CONCURRENT_CONNS, MAX_PEER_NODE_CONCURRENT_STREAMS, MAX_STREAMS_PER_PEER,
+    bind_endpoint_with_profile, ensure_stream_eof, finish_bounded_connection, format_error_chain,
+    read_bounded_payload, read_exact_chunked, validate_peer_addr_for_profile,
+    verify_bao_json_for_digest, write_frame, PerPeerStreamGuard, PerPeerStreamLimiter,
+    TransportBindProfile, E_TRANSPORT_AUTH_REQUIRED, E_TRANSPORT_PEER_UNAUTHORIZED,
+    MAX_CONCURRENT_CONNS_PER_PEER, MAX_PEER_NODE_CONCURRENT_CONNS,
+    MAX_PEER_NODE_CONCURRENT_STREAMS, MAX_STREAMS_PER_PEER,
 };
 
 /// ALPN protocol identifier for Noble's live UCM QUIC + 4 KiB Bao P2P sync transport.
@@ -1059,27 +1061,17 @@ fn compute_remote_exec_attestation(
 // Framing & Peer Address Helpers
 // ---------------------------------------------------------------------------
 
-fn validate_loopback_peer_addr(peer_addr: &EndpointAddr) -> Result<(), String> {
-    if peer_addr.relay_urls().next().is_some() {
-        return Err(format!(
-            "{E_UCM_REMOTE_TAMPER}: loopback UCM client refuses peer address carrying relay URLs"
-        ));
-    }
-    let mut has_ip = false;
-    for sa in peer_addr.ip_addrs() {
-        has_ip = true;
-        if !sa.ip().is_loopback() {
-            return Err(format!(
-                "{E_UCM_REMOTE_TAMPER}: loopback UCM client refuses non-loopback peer address `{sa}`"
-            ));
-        }
-    }
-    if !has_ip {
-        return Err(format!(
-            "{E_UCM_REMOTE_TAMPER}: loopback UCM client requires at least one loopback IP address"
-        ));
-    }
-    Ok(())
+fn validate_peer_addr_for_ucm_profile(
+    peer_addr: &EndpointAddr,
+    profile: &TransportBindProfile,
+) -> Result<(), String> {
+    validate_peer_addr_for_profile(peer_addr, profile).map_err(|e| match profile {
+        TransportBindProfile::LoopbackOnly => format!("{E_UCM_REMOTE_TAMPER}: {e}"),
+        TransportBindProfile::AuthenticatedBind {
+            bind_addr: _,
+            allowed_peers: _,
+        } => e.to_string(),
+    })
 }
 
 async fn write_ucm_err(
@@ -1132,14 +1124,15 @@ async fn read_ucm_request_body(
 // IrohUcmSyncServer
 // ---------------------------------------------------------------------------
 
-/// Real loopback-only Iroh QUIC server exposing a local UCM store over `NOBLE_UCM_SYNC_ALPN`
-/// with 4 KiB Bao streaming verification, explicit [`UcmPushPolicy`], and cryptographic
-/// fast-forward branch head commits.
+/// Real Iroh QUIC server exposing a local UCM store over `NOBLE_UCM_SYNC_ALPN` with 4 KiB Bao
+/// streaming verification, explicit [`UcmPushPolicy`], cryptographic fast-forward branch head
+/// commits, and loopback-only default with opt-in [`TransportBindProfile::AuthenticatedBind`].
 #[derive(Clone)]
 pub struct IrohUcmSyncServer {
     endpoint: Endpoint,
     store_dir: Arc<PathBuf>,
     push_policy: Arc<UcmPushPolicy>,
+    bind_profile: Arc<TransportBindProfile>,
     served_requests: Arc<AtomicUsize>,
 }
 
@@ -1156,15 +1149,47 @@ impl IrohUcmSyncServer {
         store_dir: PathBuf,
         push_policy: UcmPushPolicy,
     ) -> Result<Self, CoreError> {
+        Self::bind_with_profile(store_dir, push_policy, None, TransportBindProfile::LoopbackOnly)
+            .await
+    }
+
+    /// Bind a real `iroh::Endpoint` under an explicit [`TransportBindProfile`]
+    /// (`LoopbackOnly` or opt-in `AuthenticatedBind` requiring persisted key + allowlist).
+    pub async fn bind_with_profile(
+        store_dir: PathBuf,
+        push_policy: UcmPushPolicy,
+        secret_key: Option<SecretKey>,
+        profile: TransportBindProfile,
+    ) -> Result<Self, CoreError> {
+        if matches!(
+            profile,
+            TransportBindProfile::AuthenticatedBind {
+                bind_addr: _,
+                allowed_peers: _,
+            }
+        ) && matches!(push_policy, UcmPushPolicy::AllowLoopbackFastForward)
+        {
+            return Err(CoreError::Transport(format!(
+                "{E_TRANSPORT_AUTH_REQUIRED}: AuthenticatedBind forbids \
+                 AllowLoopbackFastForward push policy; use ReadOnly or AllowAuthorizedPeers"
+            )));
+        }
         let resolved = resolve_out_dir_path(&store_dir)?;
         reject_symlink_in_path(&resolved, true)?;
-        let endpoint = bind_loopback_endpoint(vec![NOBLE_UCM_SYNC_ALPN.to_vec()]).await?;
+        let endpoint =
+            bind_endpoint_with_profile(vec![NOBLE_UCM_SYNC_ALPN.to_vec()], secret_key, &profile)
+                .await?;
         Ok(Self {
             endpoint,
             store_dir: Arc::new(resolved),
             push_policy: Arc::new(push_policy),
+            bind_profile: Arc::new(profile),
             served_requests: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    pub fn bind_profile(&self) -> &TransportBindProfile {
+        self.bind_profile.as_ref()
     }
 
     pub fn endpoint_addr(&self) -> EndpointAddr {
@@ -1200,6 +1225,7 @@ impl IrohUcmSyncServer {
         let ctx = Arc::new(UcmAcceptShared {
             store_dir: Arc::clone(&self.store_dir),
             push_policy: Arc::clone(&self.push_policy),
+            bind_profile: Arc::clone(&self.bind_profile),
             served_requests: Arc::clone(&self.served_requests),
             reserved_requests: Arc::new(AtomicUsize::new(0)),
             stream_sem: Arc::new(Semaphore::new(MAX_PEER_NODE_CONCURRENT_STREAMS)),
@@ -1266,6 +1292,7 @@ impl IrohUcmSyncServer {
 struct UcmAcceptShared {
     store_dir: Arc<PathBuf>,
     push_policy: Arc<UcmPushPolicy>,
+    bind_profile: Arc<TransportBindProfile>,
     served_requests: Arc<AtomicUsize>,
     reserved_requests: Arc<AtomicUsize>,
     stream_sem: Arc<Semaphore>,
@@ -1320,6 +1347,10 @@ async fn serve_ucm_connection(
         return;
     };
     let remote_id = conn.remote_id();
+    if !ctx.bind_profile.allows_peer(&remote_id) {
+        conn.close(4u32.into(), E_TRANSPORT_PEER_UNAUTHORIZED.as_bytes());
+        return;
+    }
     let Some(_peer_conn_guard) = ctx.peer_conn_limiter.try_acquire(remote_id) else {
         conn.close(1u32.into(), b"peer conn limit");
         return;
@@ -1369,9 +1400,8 @@ async fn serve_ucm_connection(
         spawn_ucm_stream_task(&mut stream_tasks, &ctx, remote_id, accepted.0, accepted.1, permits);
     }
     while stream_tasks.join_next().await.is_some() {}
-    if let Some((code, msg)) = close_reason {
-        conn.close(code.into(), msg);
-    }
+    let shutting_down = *shutdown_rx.borrow();
+    finish_bounded_connection(&conn, close_reason, shutting_down).await;
 }
 
 fn reserve_ucm_request(
@@ -2002,20 +2032,21 @@ struct IrohUcmSyncClient {
     peer_addr: EndpointAddr,
     rpc_timeout: Duration,
     wire_fetches: AtomicUsize,
-    cached_conn: AsyncMutex<Option<Connection>>,
+    cached_conn: AsyncMutex<Option<(Connection, usize)>>,
 }
 
 impl IrohUcmSyncClient {
     async fn bind_loopback(peer_addr: EndpointAddr) -> Result<Self, String> {
-        Self::bind_loopback_with_key(peer_addr, None).await
+        Self::bind_with_profile(peer_addr, None, &TransportBindProfile::LoopbackOnly).await
     }
 
-    async fn bind_loopback_with_key(
+    async fn bind_with_profile(
         peer_addr: EndpointAddr,
         secret_key: Option<SecretKey>,
+        profile: &TransportBindProfile,
     ) -> Result<Self, String> {
-        validate_loopback_peer_addr(&peer_addr)?;
-        let endpoint = bind_loopback_endpoint_with_key(Vec::new(), secret_key)
+        validate_peer_addr_for_ucm_profile(&peer_addr, profile)?;
+        let endpoint = bind_endpoint_with_profile(Vec::new(), secret_key, profile)
             .await
             .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -2032,35 +2063,60 @@ impl IrohUcmSyncClient {
     }
 
     async fn close(self) {
-        if let Some(conn) = self.cached_conn.lock().await.take() {
+        if let Some((conn, _)) = self.cached_conn.lock().await.take() {
             conn.close(0u32.into(), b"done");
         }
         self.endpoint.close().await;
     }
 
+    async fn evict_cached_conn(&self, conn: &Connection) {
+        let mut guard = self.cached_conn.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|(cached, _)| cached.stable_id() == conn.stable_id())
+        {
+            *guard = None;
+        }
+    }
+
     async fn open_bi_stream(
         &self,
-    ) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream), String> {
-        let existing = self.cached_conn.lock().await.clone();
-        if let Some(conn) = existing {
-            if let Ok(pair) = conn.open_bi().await {
-                return Ok(pair);
-            }
+    ) -> Result<(Connection, iroh::endpoint::SendStream, iroh::endpoint::RecvStream), String> {
+        let existing = {
             let mut guard = self.cached_conn.lock().await;
-            *guard = None;
+            match guard.take() {
+                Some((conn, count)) if count >= MAX_STREAMS_PER_CONN => {
+                    conn.close(0u32.into(), b"stream limit rotate");
+                    None
+                }
+                Some((conn, count)) => {
+                    let next_count = count.saturating_add(1);
+                    *guard = Some((conn.clone(), next_count));
+                    Some(conn)
+                }
+                None => None,
+            }
+        };
+        if let Some(conn) = existing {
+            if let Ok((send, recv)) = conn.open_bi().await {
+                return Ok((conn, send, recv));
+            }
+            self.evict_cached_conn(&conn).await;
         }
         let conn = self
             .endpoint
             .connect(self.peer_addr.clone(), NOBLE_UCM_SYNC_ALPN)
             .await
-            .map_err(|e| format!("iroh UCM connect failed: {e}"))?;
-        let pair = conn
+            .map_err(|e| format!("iroh UCM connect failed: {}", format_error_chain(&e)))?;
+        let (send, recv) = conn
             .open_bi()
             .await
-            .map_err(|e| format!("iroh UCM open_bi failed: {e}"))?;
+            .map_err(|e| format!("iroh UCM open_bi failed: {}", format_error_chain(&e)))?;
         let mut guard = self.cached_conn.lock().await;
-        *guard = Some(conn);
-        Ok(pair)
+        if let Some((old_conn, _)) = guard.replace((conn.clone(), 1)) {
+            old_conn.close(0u32.into(), b"stream limit rotate");
+        }
+        Ok((conn, send, recv))
     }
 
     async fn rpc_ucm(
@@ -2079,13 +2135,18 @@ impl IrohUcmSyncClient {
             ));
         }
         let rpc_fut = async {
-            let (mut send, mut recv) = self.open_bi_stream().await?;
-            write_frame(&mut send, req_kind, &req_bytes)
-                .await
-                .map_err(|e| e.to_string())?;
-            let (status, payload) = read_bounded_payload(&mut recv, max_resp_bytes)
-                .await
-                .map_err(|e| e.to_string())?;
+            let (conn, mut send, mut recv) = self.open_bi_stream().await?;
+            if let Err(err) = write_frame(&mut send, req_kind, &req_bytes).await {
+                self.evict_cached_conn(&conn).await;
+                return Err(err.to_string());
+            }
+            let (status, payload) = match read_bounded_payload(&mut recv, max_resp_bytes).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    self.evict_cached_conn(&conn).await;
+                    return Err(err.to_string());
+                }
+            };
             if status != UCM_RESP_STATUS_OK {
                 let msg = String::from_utf8_lossy(&payload).into_owned();
                 return Err(format!("remote peer rejected UCM RPC: {msg}"));
@@ -2615,8 +2676,27 @@ pub async fn ucm_pull_over_quic_bao(
     peer_addr: EndpointAddr,
     branch_raw: &str,
 ) -> Result<UcmQuicSyncReport, String> {
+    ucm_pull_over_quic_bao_with_profile(
+        local_store_dir,
+        peer_addr,
+        branch_raw,
+        None,
+        &TransportBindProfile::LoopbackOnly,
+    )
+    .await
+}
+
+/// Pull missing UCM branch closure blobs over live Iroh QUIC + 4 KiB Bao using an explicit
+/// [`TransportBindProfile`] and optional persisted Ed25519 `SecretKey`.
+pub async fn ucm_pull_over_quic_bao_with_profile(
+    local_store_dir: &Path,
+    peer_addr: EndpointAddr,
+    branch_raw: &str,
+    secret_key: Option<SecretKey>,
+    profile: &TransportBindProfile,
+) -> Result<UcmQuicSyncReport, String> {
     let branch = UcmBranchName::parse(branch_raw).map_err(|e| e.to_string())?;
-    let client = IrohUcmSyncClient::bind_loopback(peer_addr).await?;
+    let client = IrohUcmSyncClient::bind_with_profile(peer_addr, secret_key, profile).await?;
 
     let dir_init = local_store_dir.to_path_buf();
     let branch_init = branch.clone();
@@ -2862,8 +2942,27 @@ pub async fn ucm_push_over_quic_bao_with_key(
     branch_raw: &str,
     secret_key: Option<SecretKey>,
 ) -> Result<UcmQuicSyncReport, String> {
+    ucm_push_over_quic_bao_with_profile(
+        local_store_dir,
+        peer_addr,
+        branch_raw,
+        secret_key,
+        &TransportBindProfile::LoopbackOnly,
+    )
+    .await
+}
+
+/// Push ONLY missing UCM branch closure blobs over live Iroh QUIC + 4 KiB Bao using an explicit
+/// [`TransportBindProfile`] and optional persisted Ed25519 `SecretKey`.
+pub async fn ucm_push_over_quic_bao_with_profile(
+    local_store_dir: &Path,
+    peer_addr: EndpointAddr,
+    branch_raw: &str,
+    secret_key: Option<SecretKey>,
+    profile: &TransportBindProfile,
+) -> Result<UcmQuicSyncReport, String> {
     let branch = UcmBranchName::parse(branch_raw).map_err(|e| e.to_string())?;
-    let client = IrohUcmSyncClient::bind_loopback_with_key(peer_addr, secret_key).await?;
+    let client = IrohUcmSyncClient::bind_with_profile(peer_addr, secret_key, profile).await?;
 
     let (remote_head_opt, remote_gen_opt) = match client.get_branch_head(&branch).await {
         Ok(pair) => pair,

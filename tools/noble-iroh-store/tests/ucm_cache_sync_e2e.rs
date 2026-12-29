@@ -12,6 +12,9 @@ use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, SecretKey, TransportAddr};
 use noble_iroh_store::bao_stream_verify::{encode_bao_stream, BaoEncodedStream};
 use noble_iroh_store::core::Blake3Hex32;
+use noble_iroh_store::iroh_transport::{
+    TransportBindProfile, E_TRANSPORT_AUTH_REQUIRED, E_TRANSPORT_PEER_UNAUTHORIZED,
+};
 use noble_iroh_store::local_disk::{
     read_proof_cache_root_file, write_file_atomic_nofollow, ShardedDiskBlobStore,
 };
@@ -938,6 +941,7 @@ async fn cmd_ucm_cache_sync_rejects_unknown_duplicate_and_flag_like_args() {
         &["serve", "--store-dir", "/tmp/a", "--unknown-flag", "1"],
         &["serve", "--store-dir", "/tmp/a", "--store-dir", "/tmp/b"],
         &["serve", "--store-dir", "--max-requests"],
+        &["serve", "--store-dir", "/tmp/a", "--bind-addr", "127.0.0.1:0"],
         &["pull", "--store-dir", "/tmp/a", "--peer-addr-json", "--store-dir"],
         &["pull", "--store-dir", "/tmp/a", "--peer-addr-json", "{}", "--extra"],
         &["pull", "--store-dir", "/tmp/a", "--peer-addr-json", "{}", "--peer-addr-json", "{}"],
@@ -949,4 +953,134 @@ async fn cmd_ucm_cache_sync_rejects_unknown_duplicate_and_flag_like_args() {
             "expected strict CLI parser to reject {args:?}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cmd_ucm_cache_sync_pull_authenticates_to_authenticated_bind_server() {
+    let dir = TempDirGuard::create("cli_auth_pull");
+    let srv_dir = dir.path().join("srv");
+    let client_ok_dir = dir.path().join("client_ok");
+    let client_rogue_dir = dir.path().join("client_rogue");
+
+    let srv_key = SecretKey::from_bytes(&[0x61; 32]);
+    let client_key = SecretKey::from_bytes(&[0x62; 32]);
+    let rogue_key = SecretKey::from_bytes(&[0x63; 32]);
+
+    // Seed 1 cache entry on server
+    let mut store_a =
+        ShardedDiskBlobStore::open(srv_dir.join("blobs")).expect("open srv blobs");
+    let k1 = make_key("cli_auth_entry", ProofCacheKind::PureTest);
+    let e1 = ProofCacheEntry::new(
+        k1.clone(),
+        ProofCachePayload::PureTest {
+            input_digest: digest_of("in:cli_auth"),
+            output_digest: digest_of("out:cli_auth"),
+            passed: true,
+            step_count: 17,
+        },
+    )
+    .expect("entry");
+    let r1 = put_proof_cache_entry(&mut store_a, None, &e1).expect("put entry");
+    write_root_file(&srv_dir, r1.new_cache_root());
+
+    let mut srv_allowed = BTreeSet::new();
+    let _ = srv_allowed.insert(client_key.public());
+    let srv_profile = TransportBindProfile::AuthenticatedBind {
+        bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        allowed_peers: srv_allowed,
+    };
+    let server = IrohUcmCacheSyncServer::bind_with_profile(
+        srv_dir.clone(),
+        Some(srv_key.clone()),
+        srv_profile,
+    )
+    .await
+    .expect("bind authenticated cache server");
+    let addr_json = serde_json::to_string(&server.endpoint_addr()).expect("serialize addr");
+    let accept_task = server.spawn_accept_loop_bounded(Some(3));
+
+    // Write client and rogue secret keys to disk with strict 0o600 permissions (Unix).
+    let client_key_path = dir.path().join("client.key");
+    let rogue_key_path = dir.path().join("rogue.key");
+    fs::write(&client_key_path, hex::encode(client_key.to_bytes())).expect("write client key");
+    fs::write(&rogue_key_path, hex::encode(rogue_key.to_bytes())).expect("write rogue key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        // First verify overly permissive 0o644 key file is rejected fail-closed.
+        fs::set_permissions(&client_key_path, fs::Permissions::from_mode(0o644))
+            .expect("chmod 644");
+        let err_perm = cmd_ucm_cache_sync(&[
+            "pull".to_string(),
+            "--store-dir".to_string(),
+            client_ok_dir.display().to_string(),
+            "--peer-addr-json".to_string(),
+            addr_json.clone(),
+            "--bind-addr".to_string(),
+            "127.0.0.1:0".to_string(),
+            "--secret-key-file".to_string(),
+            client_key_path.display().to_string(),
+            "--allow-peer".to_string(),
+            srv_key.public().to_string(),
+        ])
+        .await
+        .expect_err("0o644 secret key file must be rejected");
+        assert!(
+            err_perm.contains(E_TRANSPORT_AUTH_REQUIRED),
+            "expected {E_TRANSPORT_AUTH_REQUIRED}, got: {err_perm}"
+        );
+        fs::set_permissions(&client_key_path, fs::Permissions::from_mode(0o600))
+            .expect("chmod 600 client");
+        fs::set_permissions(&rogue_key_path, fs::Permissions::from_mode(0o600))
+            .expect("chmod 600 rogue");
+    }
+
+    // Rogue peer key rejected with E_TRANSPORT_PEER_UNAUTHORIZED and 0 served requests.
+    let err_rogue = cmd_ucm_cache_sync(&[
+        "pull".to_string(),
+        "--store-dir".to_string(),
+        client_rogue_dir.display().to_string(),
+        "--peer-addr-json".to_string(),
+        addr_json.clone(),
+        "--bind-addr".to_string(),
+        "127.0.0.1:0".to_string(),
+        "--secret-key-file".to_string(),
+        rogue_key_path.display().to_string(),
+        "--allow-peer".to_string(),
+        srv_key.public().to_string(),
+    ])
+    .await
+    .expect_err("rogue CLI pull must fail");
+    assert!(
+        err_rogue.contains(E_TRANSPORT_PEER_UNAUTHORIZED),
+        "expected {E_TRANSPORT_PEER_UNAUTHORIZED}, got: {err_rogue}"
+    );
+    assert_eq!(server.served_requests(), 0);
+
+    // Allowlisted client CLI pull succeeds cleanly!
+    cmd_ucm_cache_sync(&[
+        "pull".to_string(),
+        "--store-dir".to_string(),
+        client_ok_dir.display().to_string(),
+        "--peer-addr-json".to_string(),
+        addr_json,
+        "--bind-addr".to_string(),
+        "127.0.0.1:0".to_string(),
+        "--secret-key-file".to_string(),
+        client_key_path.display().to_string(),
+        "--allow-peer".to_string(),
+        srv_key.public().to_string(),
+    ])
+    .await
+    .expect("allowlisted CLI ucm-cache-sync pull must succeed");
+
+    let client_store =
+        ShardedDiskBlobStore::open_existing(client_ok_dir.join("blobs")).expect("open client");
+    assert_eq!(
+        get_proof_cache_entry(&client_store, Some(r1.new_cache_root()), &k1).expect("read k1"),
+        Some(e1)
+    );
+
+    accept_task.await.expect("join bounded server");
+    server.close().await;
 }

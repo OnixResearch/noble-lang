@@ -16,17 +16,17 @@ use noble_store_core::merkle_world::{load_pareto_frontier, load_world_root, Worl
 use noble_store_core::storage_port::StoreError;
 use noble_store_core::ucm_namespace::UcmPath;
 use noble_store_core::ucm_verified_cutoff::{
-    plan_abstract_cutoff_eligibility, CutoffEligibilityPlan, DirectCallerEligibility,
-    E_UCM_CUTOFF_ABI_MISMATCH, E_UCM_CUTOFF_CAPACITY_EXCEEDED, E_UCM_CUTOFF_CONTRACT_MISMATCH,
-    E_UCM_CUTOFF_INVALID_BOUND, E_UCM_CUTOFF_INVALID_EDGE, E_UCM_CUTOFF_INVALID_WITNESS,
+    plan_abstract_cutoff_eligibility, CallerCutoffEligibility, CutoffEligibilityPlan,
+    DirectCallerEligibility, E_UCM_CUTOFF_ABI_MISMATCH, E_UCM_CUTOFF_CAPACITY_EXCEEDED,
+    E_UCM_CUTOFF_CONTRACT_MISMATCH, E_UCM_CUTOFF_INVALID_EDGE, E_UCM_CUTOFF_INVALID_WITNESS,
     E_UCM_CUTOFF_ISA_MISMATCH, E_UCM_CUTOFF_SPEC_MISMATCH, E_UCM_CUTOFF_STACK_REGRESSION,
 };
 use serde_json::{json, Value};
 
 use crate::ucm_cli::{
-    emit_ucm_report, load_branch_snapshot, map_store_err, resolve_term_selector, ucm_usage_err,
-    BranchName, UcmCliError, UcmOutputFormat, DEFAULT_UCM_BRANCH, E_NUCM_IO, E_NUCM_STORE,
-    UCM_CLI_USAGE,
+    assign_once_path, assign_once_str, emit_ucm_report, load_branch_snapshot, map_store_err,
+    parse_branch_opt, parse_u64_strict, require_path_opt, resolve_term_selector, ucm_usage_err,
+    BranchName, UcmCliError, UcmOutputFormat, E_NUCM_IO, E_NUCM_STORE, UCM_CLI_USAGE,
 };
 
 /// Frozen JSON schema for `noble ucm cutoff-check`.
@@ -55,38 +55,6 @@ struct CutoffFlagAcc {
     max_callee_stack_raw: Option<String>,
 }
 
-fn assign_once_str(
-    slot: &mut Option<String>,
-    val: &str,
-    flag: &str,
-    cmd: &str,
-) -> Result<(), UcmCliError> {
-    if val.is_empty() {
-        return Err(ucm_usage_err(format!("{flag} requires a non-empty value for `{cmd}`")));
-    }
-    if slot.is_some() {
-        return Err(ucm_usage_err(format!("duplicate {flag} for `{cmd}`")));
-    }
-    *slot = Some(val.to_string());
-    Ok(())
-}
-
-fn assign_once_path(
-    slot: &mut Option<PathBuf>,
-    val: &str,
-    flag: &str,
-    cmd: &str,
-) -> Result<(), UcmCliError> {
-    if val.is_empty() {
-        return Err(ucm_usage_err(format!("{flag} requires a non-empty path for `{cmd}`")));
-    }
-    if slot.is_some() {
-        return Err(ucm_usage_err(format!("duplicate {flag} for `{cmd}`")));
-    }
-    *slot = Some(PathBuf::from(val));
-    Ok(())
-}
-
 fn assign_cutoff_flag(
     flag: &str,
     val: &str,
@@ -112,18 +80,10 @@ fn finish_cutoff_args(
              [--branch main] [--max-callee-stack <u64>] [--json]",
         ));
     }
-    let store_dir = acc.store.ok_or_else(|| {
-        ucm_usage_err("missing required `--store <dir>` for `noble ucm cutoff-check`")
-    })?;
-    let branch_raw = match acc.branch.as_deref() {
-        Some(name) => name,
-        None => DEFAULT_UCM_BRANCH,
-    };
-    let branch = BranchName::parse(branch_raw)?;
+    let store_dir = require_path_opt(&acc.store, "--store <dir>", "noble ucm cutoff-check")?;
+    let branch = parse_branch_opt(acc.branch.as_deref())?;
     let max_callee_stack = match acc.max_callee_stack_raw.as_deref() {
-        Some(raw) => Some(raw.parse::<u64>().map_err(|e| {
-            ucm_usage_err(format!("invalid --max-callee-stack `{raw}`: {e}"))
-        })?),
+        Some(raw) => Some(parse_u64_strict(raw, "--max-callee-stack")?),
         None => None,
     };
     Ok(CutoffCheckCliArgs {
@@ -202,7 +162,6 @@ fn map_cutoff_store_err(err: StoreError) -> UcmCliError {
             E_UCM_CUTOFF_ABI_MISMATCH,
             E_UCM_CUTOFF_ISA_MISMATCH,
             E_UCM_CUTOFF_STACK_REGRESSION,
-            E_UCM_CUTOFF_INVALID_BOUND,
             E_UCM_CUTOFF_INVALID_WITNESS,
             E_UCM_CUTOFF_CAPACITY_EXCEEDED,
             E_UCM_CUTOFF_INVALID_EDGE,
@@ -346,6 +305,15 @@ fn direct_caller_to_json(caller: &DirectCallerEligibility) -> Value {
     })
 }
 
+fn has_transitively_invalidated_caller(plan: &CutoffEligibilityPlan) -> bool {
+    plan.direct_callers().iter().any(|dc| match dc.eligibility {
+        CallerCutoffEligibility::TransitivelyInvalidated => true,
+        CallerCutoffEligibility::AbstractSpecEligible
+        | CallerCutoffEligibility::MissingCallerSpecId
+        | CallerCutoffEligibility::MissingTargetSpecId => false,
+    })
+}
+
 fn build_cutoff_diagnostic(
     plan: &CutoffEligibilityPlan,
     world_root_present: bool,
@@ -370,6 +338,13 @@ fn build_cutoff_diagnostic(
         );
     }
     if plan.concrete_reproof_direct_callers() > 0 {
+        if has_transitively_invalidated_caller(plan) {
+            return Some(
+                "one or more direct callers lack a frozen spec_id or are transitively invalidated \
+                 through another concrete-reproof caller; attach `--spec-id <hex64>` to every \
+                 direct caller for full zero-reproof cutoff",
+            );
+        }
         return Some(
             "one or more direct callers lack a frozen spec_id and require concrete reproof; \
              attach `--spec-id <hex64>` to every direct caller for full zero-reproof cutoff",

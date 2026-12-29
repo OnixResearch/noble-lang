@@ -1,0 +1,50 @@
+= Production-Readiness Wave: Unified GC Roots, `noble ucm test`/`prove`, Authenticated Multi-Host QUIC, Live OS-RX Bridge, `SIGKILL` Crash/Soak, & Full Red-Team Closure
+:scope: noble
+
+== Summary
+
+Following push of all five Unison-100x tracks (`06ae9815`), this milestone closed all five production-readiness blockers and completed two full rounds of independent adversarial red-team auditing (5-way Round-2 re-audit of `06ae9815` + 3-way red-team audit of the new production-readiness wave), closing 100% of surfaced findings (`2 P0, 15 P1, 18 P2, 13 P3` across both waves combined) with zero TCB, Octet, Vein, or hygiene regressions.
+
+== 1. Five-Way Round-2 Re-Audit of `06ae9815` (15/15 Closed)
+
+Five independent read-only red-team auditors re-verified all 42 Round-1 closures across Tracks 1–5 (`0 P0, 4 P1, 7 P2, 4 P3` total; Track 5 `ucm_lsp` passed clean `0/0/0/0`). All 15 Round-2 findings were closed and re-verified clean:
+
+* **Track 1 (`ucm_verified_cutoff.rs`, `ucm_cutoff_cli.rs` — `0 P0, 1 P1, 3 P2, 1 P3`):** Propagated invalidation by `dag_root` across sibling UCM aliases in `clear_invalidated_npkgs` and `demote_invalidated_zero_reproof_callers`; excluded `seed_root` and `excluded_target_root` in `collect_transitive_descendants` (mutual/self-recursion target exclusion); enforced sibling-alias `spec_id` consistency in `plan_abstract_cutoff_eligibility` and added `CallerCutoffEligibility::TransitivelyInvalidated` so planner diagnostics match `apply_verified_spec_cutoff` 100%; removed dead `E_UCM_CUTOFF_INVALID_BOUND`.
+* **Track 2 (`ucm_remote_compute.rs` — `0 P0, 1 P1, 1 P2, 2 P3`):** Immediate synchronous `conn.close(4, E_COMPUTE_PEER_UNAUTHORIZED)` for unauthorized peers with 0ms `conn_sem` hold and zero `served_requests`/`max_requests` burn; O(1) read-only `prevalidate_continuation_readonly` before 20 MiB Bao parse & Lean CIC replay; exhaustive `TransportAddr` match rejecting non-loopback/relay/custom/port-0 peer addrs; outbound error frame payload cap (`MAX_COMPUTE_ERR_PAYLOAD_BYTES = 4096`).
+* **Track 3 (`ucm_proof_cache.rs`, `ucm_cache_sync.rs` — `0 P0, 1 P1, 2 P2, 1 P3`):** Removed `!proof_entries().is_empty()` bypass and enforced joint single-entry `(isa_profile, spec_id, abi_id, nld1_blake3, stack_bound_bytes <= proven_stack_bytes)` binding in `verify_option_b_npkg_and_nld1`; panic-free `hamt_nibble_at` + `MAX_HAMT_DEPTH` check in `validate_hamt_leaf_path_prefix`; HAMT pruning via `hamt_collect_reachable` in `MergeOverlayStorage` so zero dead intermediate HAMT nodes are written to disk (`1,293 == 1,293` reachable blobs across a 550-entry sync); proactive 1,024-stream QUIC connection rotation in `IrohUcmCacheSyncClient`.
+* **Track 4 (`ucm_effects.rs` — `0 P0, 1 P1, 1 P2, 0 P3`):** Removed unauthenticated `callee_binding.spec_id` from `resolved_import_ids` in `verify_binding_sw_links`; added exhaustive `validate_arena_call_nodes` verifying every `SwCall` and `SwCallSW` body node against declared `callees`, `sw_callees`, and `sw_imports`.
+* **Track 5 (`ucm_lsp.rs` — `0 P0, 0 P1, 0 P2, 0 P3`):** Clean Round-2 PASS.
+
+== 2. Production-Readiness Blockers Shipped & Red-Team Hardened
+
+=== Blocker #1 — Unified Store-Wide GC Root Registration & 5-Level Kernel `flock(2)` Hierarchy
+* **Files:** `crates/noble-store-core/src/local_disk.rs`, `crates/noble-store-core/src/ucm_proof_cache.rs`, `crates/noble-store-core/tests/ucm_gc_roots_e2e.rs` (`9/9` PASS).
+* **Unified Pinning:** `collect_all_store_gc_roots`, `ShardedDiskBlobStore::gc_store_all_roots`, and `gc_unreferenced_blobs` share one unified root collector + two-phase dual-layout (flat + 2-level sharded + L1 stray) sweep pinning ALL subsystems: `world_root.hex` (`world_collect_reachable`), `ucm-branches/*.head` + bounded ancestry (`MAX_UCM_GC_HISTORY_DEPTH = 4096`, per-branch cycle detection `E_UCM_GC_HISTORY_CYCLE`, strict generation descent `E_UCM_GC_GENERATION_NON_MONOTONIC`, shallow-pull `depth > 0` boundary support, fail-closed `depth == 0` head), `ucm-proof-cache.root` (`collect_proof_cache_gc_roots` pinning HAMT + `NPC1` leaves + `OptionBProof` `.npkg` v3 & `NLD1` blobs), and `LocalOfflineStore` (`docs/`, `contract/`, `impl/`, `slots/`).
+* **5-Level Canonical `flock(2)` Hierarchy:** Migrated `WorldStoreLock` and `GcLockGuard` to kernel `flock(2)` (never unlinking lockfiles on `Drop` — zero `SIGKILL` wedges) in strict lock order: `StoreWriteBarrier`/`.gc.lock` (shared writers / exclusive GC) -> `WorldStoreLock` -> `ProofCacheRootLock` -> `.ucm-branches.lock` (shared branch writers / exclusive GC) -> sorted per-branch `UcmBranchHeadLock`. Added `AtomicWorldRootRef::compare_and_swap_under_lock` and `swap_atomic_under_lock`.
+
+=== Blocker #3 — Opt-In Authenticated Multi-Host Iroh QUIC Profile & Native OS-RX Execution Bridge
+* **Files:** `tools/noble-iroh-store/src/{iroh_transport,ucm_remote_compute,ucm_cache_sync,ucm_sync,main}.rs`, `tools/noble-iroh-store/tests/ucm_quic_scale_soak_e2e.rs` (`6/6` PASS), `tools/noble-verify-abi/tests/ucm_native_rx_bridge_e2e.rs` (`3/3` PASS).
+* **Authenticated Multi-Host Profile:** Added closed enum `TransportBindProfile::{LoopbackOnly, AuthenticatedBind { bind_addr, allowed_peers }}` defaulting strictly to `LoopbackOnly` (Gate 5 intact). `AuthenticatedBind` fails closed (`E_TRANSPORT_AUTH_REQUIRED`) without both a persisted `0o600` symlink-checked Ed25519 `SecretKey` and non-empty `allowed_peers`, rejects `(AuthenticatedBind, AllowLoopbackFastForward)` (defaulting `ucm-serve` to `ReadOnly`), rejects unspecified/multicast/port-0 peer IPs, enforces 1,024-stream connection rotation with `stable_id()` eviction in both `IrohUcmSyncClient` and `IrohUcmCacheSyncClient`, and exposes `--bind-addr` / `--secret-key-file` / `--allow-peer` on both server and client CLIs (`ucm-serve`, `ucm-pull`, `ucm-push`, `ucm-cache-sync serve|pull`).
+* **Native Host OS-RX Bridge:** Added safe hexagonal `RemoteNativeExecBridge` + consumer-pinned `ExpectedComputeBackend::{SimulatedOnly, NativeRx { backend_id }, AnyHonest}` on `IrohUcmComputePeer` (invoked strictly AFTER Gate-17 `SpecHandle` admission; validates `observed_exec_text_blake3`, `steps_executed`, and `execution_digest_hex` bound into keyed BLAKE3 `result_blake3`). Proved live UCM CAS -> Gate-17 `AdmittedStoreWorldRuntime::admit_and_seal_npkg_v3` -> Linux `mmap(RW) -> mprotect(RX)` + `CPUID; LFENCE` host Zen 5 silicon execution of Lean-proved 473 B AVX2 BLAKE3 across 10 vectors up to 10,000 B (`100%` bit-identical parity + Gate-17 code-swap/tamper/keyless refusal controls).
+
+=== Blocker #4 — One-Command `noble ucm test` & `noble ucm prove` CLI Pipeline
+* **Files:** `crates/noble-tools/src/{ucm_prove_test_cli,ucm_cli,ucm_cache_cli,ucm_cutoff_cli,lib}.rs`, `crates/noble-tools/tests/ucm_prove_test_cli_e2e.rs` (`5/5` PASS), `crates/noble-tools/tests/ucm_cutoff_cli_e2e.rs` (`7/7` PASS).
+* **`noble ucm test`:** Exact-arity bounded evaluator (`0..=6` args, `<4`-slot `.nssa` functions supported directly via `eval_store_world_ast_flat_regions`), pinned host-AST `checker_id`/`isa_tag` (zero spoofing), domain-separated `PureTest` `NPC1` cache key, honest `null` `spec_id` on unfrozen terms, O(1) cache hit, and `--no-cache` bypass (`execution_admitted: false`).
+* **`noble ucm prove`:** Transactional 3-root commit holding `(StoreWriteBarrier, WorldStoreLock, ProofCacheRootLock, UcmBranchHeadLock)` in canonical GC order; requires frozen `binding.spec_id`, rejects ambiguous `#hash` aliases, verifies exact `--stack-bytes` and joint `proof_entries` binding against `.npkg` v3 + `NLD1`, stages all CAS blobs before mutating any root pointer, updates all sibling aliases atomically (`StructuralUnadmitted` Pareto candidate, `execution_admitted: false`), and short-circuits idempotent re-proves without bumping generation. Deduplicated shared UCM CLI helpers into `ucm_cli.rs` / `ucm_cache_cli.rs`, reducing Vein clusters `767 -> 760` (`-7` clusters, `0` new seams).
+
+=== Blocker #5 — Real `SIGKILL` Crash-Recovery, Contention & Scale Soak Suite
+* **Files:** `crates/noble-store-core/tests/ucm_crash_soak_e2e.rs` (`4/4` PASS in `0.82s`), `tools/noble-iroh-store/tests/ucm_quic_scale_soak_e2e.rs` (`6/6` PASS).
+* Proves real POSIX `SIGKILL` (`signal=9`) while holding `WorldStoreLock`, `ProofCacheRootLock`, and `UcmBranchHeadLock` auto-releases all kernel `flock(2)` locks immediately with zero wedged lockfiles, bit-exact pre-crash snapshot/cache survival, and clean post-crash `gc_store_all_roots`; 8-thread barrier-synchronized contention (`100` concurrent branch commits + `100` concurrent `NPC1` inserts -> `0` lost updates); 1,024-term depth-8 DAG + 512-`NPC1` HAMT soak; and live QUIC `>1,024`-RPC syncs across both `ucm_cache_sync` (550 entries / 1,293 blobs) and `ucm_sync` (1,050 blobs) with seamless connection rotation.
+
+== 3. Verification Receipts & Gates
+
+* **`cargo --offline run -p xtask -- check-tcb-hygiene`:** `23/23 ALL_TCB_HYGIENE_GATES_PASSED`.
+* **`cargo --offline run -p xtask -- ratchet-scorecard --check-monotonic-against origin/main`:** `25/25` metrics tightly locked (`0` regressions).
+* **`cargo --offline run -p xtask -- readme --check`:** `18/18` generated regions match.
+* **`vein --scorecard .`:** `matches=40, clusters=760` (`-7` vs `767`), `type_clusters=106`, `max_code_line_length_observed=160`, `line_packing_violations=0`.
+* **`cargo-octet guard --fail-on-errors`:** `0` errors across all 14 modified/new `src/*.rs` files.
+* **Cross-Crate Tests:** `noble-store-core` `171/171` (`128` tests + `43` doctests), `noble-tools` UCM suites `43/43`, `tools/noble-iroh-store` UCM suites `42/42` (`38` tests + `4` `compile_fail` doctests), `tools/noble-verify-abi` `ucm_native_rx_bridge_e2e` `3/3`.
+
+== 4. Upstream Friction Audit
+
+`Upstream Friction: none`

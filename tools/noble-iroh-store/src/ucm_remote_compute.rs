@@ -16,14 +16,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
 use noble_embed::spec_hotswap::{
     verify_bao_stream_4k_incremental, FrozenSpecId, RevocableInMemoryExecPort, SpecBaoChunkPacket,
     SpecBaoStream, SpecHandle, SpecHotSwapReceipt, E_BAO_LENGTH_MISMATCH, E_BAO_ROOT_MISMATCH,
     E_SPEC_HOTSWAP_ABI_MISMATCH, E_SPEC_HOTSWAP_CONTRACT_MISMATCH, E_SPEC_HOTSWAP_FUEL_WIDENED,
     E_SPEC_HOTSWAP_SPEC_ID_MISMATCH, E_SPEC_HOTSWAP_STACK_WIDENED,
 };
-use noble_store_core::core::{reject_duplicate_json_keys, Blake3Hex32, MAX_BUNDLE_BYTES};
+use noble_store_core::core::{reject_duplicate_json_keys, Blake3Hex32, CoreError, MAX_BUNDLE_BYTES};
 use noble_store_core::local_disk::UcmBranchName;
 use noble_store_core::ucm_namespace::UcmPath;
 use noble_verify_core::lean_kernel_nostd::{
@@ -43,9 +43,11 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::bao_stream_verify::{chunk_count_for_len, BaoEncodedStream};
 use crate::iroh_transport::{
-    bind_loopback_endpoint_with_key, ensure_stream_eof, read_bounded_payload, read_exact_chunked,
-    write_frame, PerPeerStreamGuard, PerPeerStreamLimiter, MAX_CONCURRENT_CONNS_PER_PEER,
-    MAX_PEER_NODE_CONCURRENT_CONNS, MAX_PEER_NODE_CONCURRENT_STREAMS, MAX_STREAMS_PER_PEER,
+    bind_endpoint_with_profile, ensure_stream_eof, format_error_chain, read_bounded_payload,
+    read_exact_chunked, truncate_utf8_bytes, validate_peer_addr_for_profile, write_frame,
+    PerPeerStreamGuard, PerPeerStreamLimiter, TransportBindProfile, E_TRANSPORT_PEER_UNAUTHORIZED,
+    MAX_CONCURRENT_CONNS_PER_PEER, MAX_PEER_NODE_CONCURRENT_CONNS,
+    MAX_PEER_NODE_CONCURRENT_STREAMS, MAX_STREAMS_PER_PEER,
 };
 use crate::ucm_sync::{
     ucm_remote_exec_over_quic_bao, RemoteExecMode, DEFAULT_UCM_BRANCH,
@@ -74,6 +76,9 @@ pub const MAX_COMPUTE_WIRE_REQ_BYTES: usize = 20 * 1024 * 1024;
 
 /// Hard wire cap on `TeleportResumeAck` response envelopes (128 KiB).
 pub const MAX_COMPUTE_WIRE_RESP_BYTES: usize = 128 * 1024;
+
+/// Hard wire cap on outbound remote-compute error frame payloads (4 KiB <= `MAX_COMPUTE_WIRE_RESP_BYTES`).
+pub const MAX_COMPUTE_ERR_PAYLOAD_BYTES: usize = 4096;
 
 /// Strict wall-clock timeout enforced on each remote compute QUIC bi-stream.
 pub const COMPUTE_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
@@ -856,6 +861,50 @@ impl LinearContinuationTable {
         }
     }
 
+    /// Read-only O(1) check verifying that `(spec_id, dag_root, nonce)` can be resumed without
+    /// mutating the table (used BEFORE expensive 20 MiB Bao parsing & Gate-17 CIC replay).
+    fn check_resumable_readonly(
+        &self,
+        spec_id: &[u8; 32],
+        dag_root: &[u8; 32],
+        nonce: u64,
+        token_digest: &[u8; 32],
+    ) -> Result<(), String> {
+        let key = ContinuationKey {
+            spec_id: *spec_id,
+            dag_root: *dag_root,
+            nonce,
+        };
+        match self.entries.get(&key).copied() {
+            None => {
+                if self.entries.len() >= MAX_TRACKED_CONTINUATIONS {
+                    return Err(format!(
+                        "{E_CONT_CAPACITY_EXCEEDED}: continuation table reached \
+                         {MAX_TRACKED_CONTINUATIONS}"
+                    ));
+                }
+                Ok(())
+            }
+            Some(ContinuationLifecycleState::Suspended(expected_digest)) => {
+                if !ct_root_eq(token_digest, &expected_digest) {
+                    return Err(format!(
+                        "{E_CONT_TAMPERED}: local suspended continuation token digest mismatch"
+                    ));
+                }
+                Ok(())
+            }
+            Some(ContinuationLifecycleState::Running) => Err(format!(
+                "{E_CONT_INVALID_TOKEN}: continuation nonce {nonce} is still Running"
+            )),
+            Some(ContinuationLifecycleState::Teleported | ContinuationLifecycleState::Consumed) => {
+                Err(format!(
+                    "{E_CONT_ALREADY_CONSUMED}: continuation nonce {nonce} already \
+                     teleported/consumed"
+                ))
+            }
+        }
+    }
+
     /// Cryptographically verify a 64-byte continuation token, enforce single-use consumption
     /// (`E_CONT_ALREADY_CONSUMED` on any replay or post-teleport local resume), enforce local
     /// suspended token digest equality (`E_CONT_TAMPERED`), mark `Consumed`, and return the
@@ -867,40 +916,17 @@ impl LinearContinuationTable {
     ) -> Result<ResumedContinuation, String> {
         let verified = LinearContinuationToken::decode_verified(token_bytes, binding)?;
         let token_digest = compute_token_digest_32(token_bytes);
+        self.check_resumable_readonly(
+            binding.spec_id,
+            binding.dag_root,
+            verified.nonce(),
+            &token_digest,
+        )?;
         let key = ContinuationKey {
             spec_id: *binding.spec_id,
             dag_root: *binding.dag_root,
             nonce: verified.nonce(),
         };
-        match self.entries.get(&key).copied() {
-            None => {
-                if self.entries.len() >= MAX_TRACKED_CONTINUATIONS {
-                    return Err(format!(
-                        "{E_CONT_CAPACITY_EXCEEDED}: continuation table reached \
-                         {MAX_TRACKED_CONTINUATIONS}"
-                    ));
-                }
-            }
-            Some(ContinuationLifecycleState::Suspended(expected_digest)) => {
-                if !ct_root_eq(&token_digest, &expected_digest) {
-                    return Err(format!(
-                        "{E_CONT_TAMPERED}: local suspended continuation token digest mismatch"
-                    ));
-                }
-            }
-            Some(ContinuationLifecycleState::Running) => {
-                return Err(format!(
-                    "{E_CONT_INVALID_TOKEN}: continuation nonce {} is still Running",
-                    verified.nonce()
-                ));
-            }
-            Some(ContinuationLifecycleState::Teleported | ContinuationLifecycleState::Consumed) => {
-                return Err(format!(
-                    "{E_CONT_ALREADY_CONSUMED}: continuation nonce {} already teleported/consumed",
-                    verified.nonce()
-                ));
-            }
-        }
         let _ = self
             .entries
             .insert(key, ContinuationLifecycleState::Consumed);
@@ -1092,6 +1118,14 @@ impl OwnedRemoteComputeAuth {
     }
 }
 
+/// Consumer-pinned expectation for the remote compute execution backend in [`TeleportResumeAck`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExpectedComputeBackend {
+    SimulatedOnly,
+    NativeRx { backend_id: String },
+    AnyHonest,
+}
+
 /// Owned `'static` consumer policy held by [`IrohUcmComputePeer`] to mint borrowed
 /// [`RemoteComputeAdmissionBundle`] views during live QUIC request handling.
 #[derive(Clone)]
@@ -1114,6 +1148,7 @@ pub struct OwnedRemoteComputePolicy {
     pub callee_contract: RefinementCalleeContract,
     pub fuel_bound: u64,
     pub max_stack_bytes: u64,
+    pub expected_backend: ExpectedComputeBackend,
 }
 
 impl OwnedRemoteComputePolicy {
@@ -1168,6 +1203,8 @@ impl OwnedRemoteComputePolicy {
 ///         rx_vaddr: 0,
 ///         npkg_blake3: [0u8; 32],
 ///         artifact_blake3: [0u8; 32],
+///         exec_text_blake3: [0u8; 32],
+///         admitted_npkg_bytes: Vec::new(),
 ///         replayed_symbol_count: 1,
 ///         execution_admitted: true,
 ///         fuel_bound: 100,
@@ -1183,6 +1220,8 @@ pub struct AdmittedRemoteComputeSlot {
     rx_vaddr: u64,
     npkg_blake3: [u8; 32],
     artifact_blake3: [u8; 32],
+    exec_text_blake3: [u8; 32],
+    admitted_npkg_bytes: Vec<u8>,
     replayed_symbol_count: usize,
     execution_admitted: bool,
     fuel_bound: u64,
@@ -1213,6 +1252,16 @@ impl AdmittedRemoteComputeSlot {
     #[must_use]
     pub const fn artifact_blake3(&self) -> &[u8; 32] {
         &self.artifact_blake3
+    }
+
+    #[must_use]
+    pub const fn exec_text_blake3(&self) -> &[u8; 32] {
+        &self.exec_text_blake3
+    }
+
+    #[must_use]
+    pub fn admitted_npkg_bytes(&self) -> &[u8] {
+        &self.admitted_npkg_bytes
     }
 
     #[must_use]
@@ -1313,6 +1362,8 @@ impl AdmittedRemoteComputeSlot {
     ) -> Result<SpecHotSwapReceipt, String> {
         validate_upgrade_bundle_non_widening(self, bundle)?;
         let spec_stream = bao_stream_to_spec_stream(bao_stream);
+        let new_npkg_bytes = verify_bao_stream_4k_incremental(expected_bao_root, &spec_stream)
+            .map_err(|e| e.to_string())?;
         let receipt = self
             .handle
             .hotswap_from_bao_stream(
@@ -1329,6 +1380,8 @@ impl AdmittedRemoteComputeSlot {
         self.rx_vaddr = self.handle.active_wx_slot().base_vaddr();
         self.npkg_blake3 = *self.handle.active_binding().npkg_blake3();
         self.artifact_blake3 = *self.handle.active_binding().artifact_blake3();
+        self.exec_text_blake3 = *self.handle.active_binding().exec_text_blake3();
+        self.admitted_npkg_bytes = new_npkg_bytes;
         self.replayed_symbol_count = self.handle.active_binding().replayed_symbol_count();
         self.execution_admitted = self.handle.active_binding().admitted();
         self.fuel_bound = bundle.fuel_bound;
@@ -1491,6 +1544,7 @@ pub fn admit_and_seal_ucm_npkg_v3_via_spec_handle(
     let rx_vaddr = handle.active_wx_slot().base_vaddr();
     let npkg_blake3 = *binding.npkg_blake3();
     let artifact_blake3 = *binding.artifact_blake3();
+    let exec_text_blake3 = *binding.exec_text_blake3();
     let replayed_symbol_count = binding.replayed_symbol_count();
 
     Ok(AdmittedRemoteComputeSlot {
@@ -1501,6 +1555,8 @@ pub fn admit_and_seal_ucm_npkg_v3_via_spec_handle(
         rx_vaddr,
         npkg_blake3,
         artifact_blake3,
+        exec_text_blake3,
+        admitted_npkg_bytes: npkg_bytes,
         replayed_symbol_count,
         execution_admitted: true,
         fuel_bound: bundle.fuel_bound,
@@ -1509,30 +1565,76 @@ pub fn admit_and_seal_ucm_npkg_v3_via_spec_handle(
 }
 
 // ---------------------------------------------------------------------------
+// Pluggable Safe Hexagonal Native RX Execution Port
+// ---------------------------------------------------------------------------
+
+/// Verified execution report returned by a [`RemoteNativeExecBridge`] after running a
+/// Gate-17 `SpecHandle`-admitted `.npkg` v3 payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteNativeExecOutcome {
+    pub observed_exec_text_blake3: [u8; 32],
+    pub execution_digest_hex: String,
+    pub steps_executed: u64,
+}
+
+/// Safe (`#![forbid(unsafe_code)]`) hexagonal execution port invoked strictly AFTER
+/// Gate-17 `SpecHandle` verification succeeds on an inbound `.npkg` v3 container.
+pub trait RemoteNativeExecBridge: Send + Sync {
+    /// Honest backend identifier propagated into `TeleportResumeAck::wx_backend`.
+    fn wx_backend_id(&self) -> &'static str;
+
+    /// Honest native-OS RX disclosure propagated into `TeleportResumeAck::native_rx_invoked`.
+    fn is_native_os_rx(&self) -> bool;
+
+    /// Execute an already Gate-17 `SpecHandle`-admitted `.npkg` v3 package.
+    fn execute_admitted_npkg(
+        &self,
+        npkg_bytes: &[u8],
+        expected_exec_text_blake3: &[u8; 32],
+        step_delta: u64,
+    ) -> Result<RemoteNativeExecOutcome, CoreError>;
+}
+
+// ---------------------------------------------------------------------------
 // Wire Protocol, Loopback WAN Guard, & Digest Helpers
 // ---------------------------------------------------------------------------
 
-/// Gate-5 loopback WAN guard: reject any peer address with relay URLs, zero IPs,
-/// or any non-loopback IP address fail-fast.
+/// Gate-5 loopback WAN guard: reject any peer address with zero transport addresses,
+/// relay URLs, custom addresses, or any non-loopback IP address fail-fast.
 pub fn validate_loopback_peer_addr(peer_addr: &EndpointAddr) -> Result<(), String> {
-    if peer_addr.relay_urls().next().is_some() {
-        return Err(format!(
-            "{E_COMPUTE_NON_LOOPBACK_PEER}: remote compute refuses peer address carrying relay URLs"
-        ));
-    }
-    let mut has_ip = false;
-    for sa in peer_addr.ip_addrs() {
-        has_ip = true;
-        if !sa.ip().is_loopback() {
-            return Err(format!(
-                "{E_COMPUTE_NON_LOOPBACK_PEER}: remote compute refuses non-loopback peer `{sa}`"
-            ));
-        }
-    }
-    if !has_ip {
+    if peer_addr.addrs.is_empty() {
         return Err(format!(
             "{E_COMPUTE_NON_LOOPBACK_PEER}: remote compute requires at least one loopback IP"
         ));
+    }
+    for addr in &peer_addr.addrs {
+        match addr {
+            TransportAddr::Ip(sa) if sa.ip().is_loopback() && sa.port() != 0 => {}
+            TransportAddr::Ip(sa) => {
+                return Err(format!(
+                    "{E_COMPUTE_NON_LOOPBACK_PEER}: remote compute refuses non-loopback or \
+                     port-0 peer `{sa}`"
+                ));
+            }
+            TransportAddr::Relay(_) => {
+                return Err(format!(
+                    "{E_COMPUTE_NON_LOOPBACK_PEER}: remote compute refuses peer address carrying \
+                     relay URLs"
+                ));
+            }
+            TransportAddr::Custom(_) => {
+                return Err(format!(
+                    "{E_COMPUTE_NON_LOOPBACK_PEER}: remote compute refuses custom transport \
+                     addresses"
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "{E_COMPUTE_NON_LOOPBACK_PEER}: remote compute refuses unsupported transport \
+                     address `{other:?}`"
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -1572,6 +1674,7 @@ pub struct TeleportResumeAck {
     pub gate17_admitted: bool,
     pub wx_backend: String,
     pub native_rx_invoked: bool,
+    pub native_execution_digest_hex: Option<String>,
     pub step_transition_kind: String,
     pub result_blake3: String,
 }
@@ -1604,6 +1707,7 @@ pub struct TeleportAckDigestInputs<'a> {
     pub gate17_admitted: bool,
     pub wx_backend: &'a str,
     pub native_rx_invoked: bool,
+    pub native_execution_digest: Option<&'a [u8; 32]>,
     pub step_transition_kind: &'a str,
 }
 
@@ -1630,6 +1734,7 @@ pub fn compute_teleport_ack_digest(inputs: &TeleportAckDigestInputs<'_>) -> Blak
         gate17_admitted,
         wx_backend,
         native_rx_invoked,
+        native_execution_digest,
         step_transition_kind,
     } = inputs;
     let mut hasher = blake3::Hasher::new_keyed(mac_key);
@@ -1655,6 +1760,15 @@ pub fn compute_teleport_ack_digest(inputs: &TeleportAckDigestInputs<'_>) -> Blak
     hasher.update(&(wx_backend.len() as u64).to_le_bytes());
     hasher.update(wx_backend.as_bytes());
     hasher.update(&[u8::from(*native_rx_invoked)]);
+    match native_execution_digest {
+        Some(exec_digest) => {
+            hasher.update(&[1u8]);
+            hasher.update(*exec_digest);
+        }
+        None => {
+            hasher.update(&[0u8]);
+        }
+    }
     hasher.update(&(step_transition_kind.len() as u64).to_le_bytes());
     hasher.update(step_transition_kind.as_bytes());
     Blake3Hex32::from_bytes(*hasher.finalize().as_bytes())
@@ -1664,12 +1778,15 @@ pub fn compute_teleport_ack_digest(inputs: &TeleportAckDigestInputs<'_>) -> Blak
 // Live 2-Peer Iroh QUIC Continuation Teleport Server & Client (`IrohUcmComputePeer`)
 // ---------------------------------------------------------------------------
 
-/// Live loopback-only Iroh QUIC peer serving Gate-17 verified remote compute and 64-byte linear
-/// continuation teleport over `NOBLE_UCM_COMPUTE_ALPN`.
+/// Live Iroh QUIC peer serving Gate-17 verified remote compute and 64-byte linear
+/// continuation teleport over `NOBLE_UCM_COMPUTE_ALPN` (strictly loopback-only by default,
+/// with explicit opt-in [`TransportBindProfile::AuthenticatedBind`]).
 #[derive(Clone)]
 pub struct IrohUcmComputePeer {
     endpoint: Endpoint,
     policy: Arc<OwnedRemoteComputePolicy>,
+    bind_profile: Arc<TransportBindProfile>,
+    native_exec_bridge: Option<Arc<dyn RemoteNativeExecBridge>>,
     cont_table: Arc<Mutex<LinearContinuationTable>>,
     admitted_count: Arc<AtomicUsize>,
     rejected_count: Arc<AtomicUsize>,
@@ -1678,6 +1795,8 @@ pub struct IrohUcmComputePeer {
 
 struct ComputeAcceptShared {
     policy: Arc<OwnedRemoteComputePolicy>,
+    bind_profile: Arc<TransportBindProfile>,
+    native_exec_bridge: Option<Arc<dyn RemoteNativeExecBridge>>,
     cont_table: Arc<Mutex<LinearContinuationTable>>,
     admitted_count: Arc<AtomicUsize>,
     rejected_count: Arc<AtomicUsize>,
@@ -1705,18 +1824,43 @@ impl IrohUcmComputePeer {
         policy: OwnedRemoteComputePolicy,
         secret_key: Option<SecretKey>,
     ) -> Result<Self, String> {
+        Self::bind_with_profile(policy, secret_key, TransportBindProfile::LoopbackOnly).await
+    }
+
+    /// Bind an Iroh QUIC compute peer under an explicit [`TransportBindProfile`]
+    /// (`LoopbackOnly` or opt-in `AuthenticatedBind` requiring persisted key + allowlist).
+    pub async fn bind_with_profile(
+        policy: OwnedRemoteComputePolicy,
+        secret_key: Option<SecretKey>,
+        profile: TransportBindProfile,
+    ) -> Result<Self, String> {
         let endpoint =
-            bind_loopback_endpoint_with_key(vec![NOBLE_UCM_COMPUTE_ALPN.to_vec()], secret_key)
+            bind_endpoint_with_profile(vec![NOBLE_UCM_COMPUTE_ALPN.to_vec()], secret_key, &profile)
                 .await
                 .map_err(|e| e.to_string())?;
         Ok(Self {
             endpoint,
             policy: Arc::new(policy),
+            bind_profile: Arc::new(profile),
+            native_exec_bridge: None,
             cont_table: Arc::new(Mutex::new(LinearContinuationTable::new())),
             admitted_count: Arc::new(AtomicUsize::new(0)),
             rejected_count: Arc::new(AtomicUsize::new(0)),
             served_requests: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    /// Attach a pluggable safe [`RemoteNativeExecBridge`] invoked strictly AFTER Gate-17
+    /// `SpecHandle` verification succeeds on an inbound `.npkg` v3 payload.
+    #[must_use]
+    pub fn with_native_exec_bridge(mut self, bridge: Arc<dyn RemoteNativeExecBridge>) -> Self {
+        self.native_exec_bridge = Some(bridge);
+        self
+    }
+
+    #[must_use]
+    pub fn bind_profile(&self) -> &TransportBindProfile {
+        self.bind_profile.as_ref()
     }
 
     #[must_use]
@@ -1799,7 +1943,7 @@ impl IrohUcmComputePeer {
         npkg_bao_json: &str,
         target_steps: u64,
     ) -> Result<TeleportResumeAck, String> {
-        validate_loopback_peer_addr(&target_peer_addr)?;
+        validate_target_peer_for_compute_profile(&target_peer_addr, self.bind_profile.as_ref())?;
         let branch = UcmBranchName::parse(branch_raw).map_err(|e| e.to_string())?;
         let term_path = UcmPath::parse(term_path_raw).map_err(|e| e.to_string())?;
         verify_policy_branch_and_term(&self.policy, &branch, &term_path)?;
@@ -1865,6 +2009,8 @@ impl IrohUcmComputePeer {
         let endpoint = self.endpoint.clone();
         let ctx = Arc::new(ComputeAcceptShared {
             policy: Arc::clone(&self.policy),
+            bind_profile: Arc::clone(&self.bind_profile),
+            native_exec_bridge: self.native_exec_bridge.clone(),
             cont_table: Arc::clone(&self.cont_table),
             admitted_count: Arc::clone(&self.admitted_count),
             rejected_count: Arc::clone(&self.rejected_count),
@@ -1948,8 +2094,39 @@ pub async fn send_raw_teleport_request_over_quic_with_key(
     req: &UcmComputeWireRequest,
 ) -> Result<TeleportResumeAck, String> {
     validate_loopback_peer_addr(&target_peer_addr)?;
+    send_raw_teleport_request_over_quic_with_profile(
+        target_peer_addr,
+        secret_key,
+        &TransportBindProfile::LoopbackOnly,
+        req,
+    )
+    .await
+}
+
+fn validate_target_peer_for_compute_profile(
+    target_peer_addr: &EndpointAddr,
+    profile: &TransportBindProfile,
+) -> Result<(), String> {
+    match profile {
+        TransportBindProfile::LoopbackOnly => validate_loopback_peer_addr(target_peer_addr),
+        TransportBindProfile::AuthenticatedBind {
+            bind_addr: _,
+            allowed_peers: _,
+        } => validate_peer_addr_for_profile(target_peer_addr, profile).map_err(|e| e.to_string()),
+    }
+}
+
+/// Send a raw [`UcmComputeWireRequest`] over an Iroh QUIC endpoint bound with an explicit
+/// [`TransportBindProfile`] and optional persisted Ed25519 `SecretKey`.
+pub async fn send_raw_teleport_request_over_quic_with_profile(
+    target_peer_addr: EndpointAddr,
+    secret_key: Option<SecretKey>,
+    profile: &TransportBindProfile,
+    req: &UcmComputeWireRequest,
+) -> Result<TeleportResumeAck, String> {
+    validate_target_peer_for_compute_profile(&target_peer_addr, profile)?;
     let req_bytes = encode_bounded_compute_request(req)?;
-    let endpoint = bind_loopback_endpoint_with_key(Vec::new(), secret_key)
+    let endpoint = bind_endpoint_with_profile(Vec::new(), secret_key, profile)
         .await
         .map_err(|e| e.to_string())?;
     let outcome = send_teleport_bytes_via_endpoint(&endpoint, target_peer_addr, &req_bytes).await;
@@ -1979,11 +2156,11 @@ async fn send_teleport_bytes_via_endpoint(
         let conn = endpoint
             .connect(target_peer_addr, NOBLE_UCM_COMPUTE_ALPN)
             .await
-            .map_err(|e| format!("iroh compute connect failed: {e}"))?;
+            .map_err(|e| format!("iroh compute connect failed: {}", format_error_chain(&e)))?;
         let (mut send, mut recv) = conn
             .open_bi()
             .await
-            .map_err(|e| format!("iroh compute open_bi failed: {e}"))?;
+            .map_err(|e| format!("iroh compute open_bi failed: {}", format_error_chain(&e)))?;
         write_frame(&mut send, COMPUTE_REQ_KIND_TELEPORT, req_bytes)
             .await
             .map_err(|e| e.to_string())?;
@@ -2018,8 +2195,49 @@ struct TeleportAckExpectation<'a> {
     expected_npkg_blake3: &'a [u8; 32],
 }
 
+fn verify_teleport_ack_backend(
+    ack: &TeleportResumeAck,
+    expected_backend: &ExpectedComputeBackend,
+) -> Result<(), String> {
+    if ack.wx_backend.is_empty()
+        || ack.wx_backend.len() > 128
+        || !ack.wx_backend.bytes().all(|b| b.is_ascii_graphic())
+        || ack.step_transition_kind != REMOTE_COMPUTE_STEP_TRANSITION_KIND
+    {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: TeleportResumeAck backend disclosure mismatch"
+        ));
+    }
+    let backend_ok = match expected_backend {
+        ExpectedComputeBackend::SimulatedOnly => {
+            !ack.native_rx_invoked
+                && ack.wx_backend == REMOTE_COMPUTE_WX_BACKEND
+                && ack.native_execution_digest_hex.is_none()
+        }
+        ExpectedComputeBackend::NativeRx { backend_id } => {
+            ack.native_rx_invoked
+                && ack.wx_backend == *backend_id
+                && ack.wx_backend != REMOTE_COMPUTE_WX_BACKEND
+                && ack.native_execution_digest_hex.is_some()
+        }
+        ExpectedComputeBackend::AnyHonest => {
+            ack.native_rx_invoked == (ack.wx_backend != REMOTE_COMPUTE_WX_BACKEND)
+                && ack.native_execution_digest_hex.is_some() == ack.native_rx_invoked
+        }
+    };
+    if !backend_ok {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: TeleportResumeAck backend `{}` (native_rx_invoked={}) \
+             violates consumer expected_backend policy",
+            ack.wx_backend, ack.native_rx_invoked
+        ));
+    }
+    Ok(())
+}
+
 fn verify_teleport_ack_metadata(
     ack: &TeleportResumeAck,
+    expected_backend: &ExpectedComputeBackend,
     expected: &TeleportAckExpectation<'_>,
 ) -> Result<(), String> {
     if !ack.gate17_admitted {
@@ -2027,14 +2245,7 @@ fn verify_teleport_ack_metadata(
             "{E_COMPUTE_REMOTE_TAMPER}: TeleportResumeAck reported gate17_admitted=false"
         ));
     }
-    if ack.wx_backend != REMOTE_COMPUTE_WX_BACKEND
-        || ack.native_rx_invoked
-        || ack.step_transition_kind != REMOTE_COMPUTE_STEP_TRANSITION_KIND
-    {
-        return Err(format!(
-            "{E_COMPUTE_REMOTE_TAMPER}: TeleportResumeAck backend disclosure mismatch"
-        ));
-    }
+    verify_teleport_ack_backend(ack, expected_backend)?;
     if ack.branch != expected.branch || ack.term_path != expected.term_path {
         return Err(format!(
             "{E_COMPUTE_REMOTE_TAMPER}: TeleportResumeAck branch/term mismatch"
@@ -2055,12 +2266,29 @@ fn verify_teleport_ack_metadata(
     Ok(())
 }
 
+fn parse_ack_native_exec_digest(ack: &TeleportResumeAck) -> Result<Option<Blake3Hex32>, String> {
+    match (ack.native_rx_invoked, &ack.native_execution_digest_hex) {
+        (true, Some(hex)) => Ok(Some(Blake3Hex32::parse_hex(hex).map_err(|e| {
+            format!(
+                "{E_COMPUTE_REMOTE_TAMPER}: TeleportResumeAck invalid \
+                 native_execution_digest_hex: {e}"
+            )
+        })?)),
+        (false, None) => Ok(None),
+        (true, None) | (false, Some(_)) => Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: TeleportResumeAck native_execution_digest_hex \
+             presence disagrees with native_rx_invoked"
+        )),
+    }
+}
+
 fn verify_teleport_ack_fields(
     ack: &TeleportResumeAck,
     policy: &OwnedRemoteComputePolicy,
     expected: &TeleportAckExpectation<'_>,
 ) -> Result<(), String> {
-    verify_teleport_ack_metadata(ack, expected)?;
+    verify_teleport_ack_metadata(ack, &policy.expected_backend, expected)?;
+    let native_exec_digest = parse_ack_native_exec_digest(ack)?;
     let npkg_digest = Blake3Hex32::parse_hex(&ack.npkg_blake3_hex).map_err(|e| e.to_string())?;
     if !ct_root_eq(npkg_digest.as_bytes(), expected.expected_npkg_blake3) {
         return Err(format!(
@@ -2101,6 +2329,7 @@ fn verify_teleport_ack_fields(
         gate17_admitted: ack.gate17_admitted,
         wx_backend: &ack.wx_backend,
         native_rx_invoked: ack.native_rx_invoked,
+        native_execution_digest: native_exec_digest.as_ref().map(Blake3Hex32::as_bytes),
         step_transition_kind: &ack.step_transition_kind,
     });
     let ack_digest = Blake3Hex32::parse_hex(&ack.result_blake3).map_err(|e| e.to_string())?;
@@ -2210,24 +2439,13 @@ fn acquire_stream_permits_and_reserve(
     }))
 }
 
-async fn reject_unauthorized_peer_connection(
-    conn: iroh::endpoint::Connection,
-    remote_id: EndpointId,
+fn reject_unauthorized_peer_connection(
+    conn: &iroh::endpoint::Connection,
     ctx: &ComputeAcceptShared,
-    shutdown_tx: &watch::Sender<bool>,
+    reason_code: &'static str,
 ) {
     ctx.rejected_count.fetch_add(1, Ordering::AcqRel);
-    ctx.served_requests.fetch_add(1, Ordering::AcqRel);
-    let _ = reserve_compute_request(&ctx.reserved_requests, ctx.max_requests, shutdown_tx);
-    let msg = format!(
-        "{E_COMPUTE_PEER_UNAUTHORIZED}: remote peer {remote_id} is not in allowed_source_peers"
-    );
-    if let Ok(Ok((mut send, _recv))) =
-        tokio::time::timeout(Duration::from_millis(250), conn.accept_bi()).await
-    {
-        write_compute_frame_and_flush(&mut send, COMPUTE_RESP_STATUS_ERR, msg.as_bytes()).await;
-    }
-    conn.close(4u32.into(), E_COMPUTE_PEER_UNAUTHORIZED.as_bytes());
+    conn.close(4u32.into(), reason_code.as_bytes());
 }
 
 async fn serve_compute_connection(
@@ -2240,8 +2458,12 @@ async fn serve_compute_connection(
         return;
     };
     let remote_id = conn.remote_id();
+    if !ctx.bind_profile.allows_peer(&remote_id) {
+        reject_unauthorized_peer_connection(&conn, &ctx, E_TRANSPORT_PEER_UNAUTHORIZED);
+        return;
+    }
     if !ctx.policy.allowed_source_peers.contains(&remote_id) {
-        reject_unauthorized_peer_connection(conn, remote_id, &ctx, &shutdown_tx).await;
+        reject_unauthorized_peer_connection(&conn, &ctx, E_COMPUTE_PEER_UNAUTHORIZED);
         return;
     }
     let Some(_peer_conn_guard) = ctx.peer_conn_limiter.try_acquire(remote_id) else {
@@ -2336,6 +2558,14 @@ async fn read_and_decode_compute_request(
         .map_err(|err| format!("{E_COMPUTE_REMOTE_TAMPER}: malformed compute request JSON: {err}"))
 }
 
+async fn write_compute_err_frame_bounded(
+    send: &mut iroh::endpoint::SendStream,
+    err: &str,
+) {
+    let capped = truncate_utf8_bytes(err, MAX_COMPUTE_ERR_PAYLOAD_BYTES);
+    write_compute_frame_and_flush(send, COMPUTE_RESP_STATUS_ERR, capped.as_bytes()).await;
+}
+
 async fn write_compute_stream_outcome(
     ctx: &ComputeAcceptShared,
     send: &mut iroh::endpoint::SendStream,
@@ -2351,14 +2581,13 @@ async fn write_compute_stream_outcome(
                 }
                 Err(err) => {
                     let msg = format!("encode compute response failed: {err}");
-                    write_compute_frame_and_flush(send, COMPUTE_RESP_STATUS_ERR, msg.as_bytes())
-                        .await;
+                    write_compute_err_frame_bounded(send, &msg).await;
                 }
             }
         }
         Err(err) => {
             ctx.rejected_count.fetch_add(1, Ordering::AcqRel);
-            write_compute_frame_and_flush(send, COMPUTE_RESP_STATUS_ERR, err.as_bytes()).await;
+            write_compute_err_frame_bounded(send, &err).await;
         }
     }
 }
@@ -2371,30 +2600,45 @@ async fn handle_compute_bi_stream(
     permits: Arc<ComputeStreamPermits>,
     cancelled: Arc<AtomicBool>,
 ) {
+    if !ctx.bind_profile.allows_peer(&remote_id) {
+        ctx.rejected_count.fetch_add(1, Ordering::AcqRel);
+        let msg = format!(
+            "{E_TRANSPORT_PEER_UNAUTHORIZED}: remote peer {remote_id} is not in allowed_peers"
+        );
+        write_compute_err_frame_bounded(send, &msg).await;
+        return;
+    }
     if !ctx.policy.allowed_source_peers.contains(&remote_id) {
         ctx.rejected_count.fetch_add(1, Ordering::AcqRel);
         let msg = format!(
             "{E_COMPUTE_PEER_UNAUTHORIZED}: remote peer {remote_id} is not in allowed_source_peers"
         );
-        write_compute_frame_and_flush(send, COMPUTE_RESP_STATUS_ERR, msg.as_bytes()).await;
+        write_compute_err_frame_bounded(send, &msg).await;
         return;
     }
     let req = match read_and_decode_compute_request(recv).await {
         Ok(r) => r,
         Err(err) => {
             ctx.rejected_count.fetch_add(1, Ordering::AcqRel);
-            write_compute_frame_and_flush(send, COMPUTE_RESP_STATUS_ERR, err.as_bytes()).await;
+            write_compute_err_frame_bounded(send, &err).await;
             return;
         }
     };
 
     let policy = Arc::clone(&ctx.policy);
     let cont_table = Arc::clone(&ctx.cont_table);
+    let native_bridge = ctx.native_exec_bridge.clone();
     let cancel_flag = Arc::clone(&cancelled);
     let blocking_permits = Arc::clone(&permits);
     let blocking_res = tokio::task::spawn_blocking(move || {
         let _held_permits = blocking_permits;
-        process_teleport_request_sync(&policy, &cont_table, req, &cancel_flag)
+        process_teleport_request_sync(
+            &policy,
+            &cont_table,
+            native_bridge.as_deref(),
+            req,
+            &cancel_flag,
+        )
     })
     .await;
 
@@ -2454,20 +2698,42 @@ fn validate_step_range(from_step: u64, target_steps: u64, fuel_bound: u64) -> Re
     Ok(())
 }
 
-fn build_teleport_resume_ack(
-    policy: &OwnedRemoteComputePolicy,
-    branch: &UcmBranchName,
-    term_path: &UcmPath,
-    slot: &AdmittedRemoteComputeSlot,
-    resumed: &ResumedContinuation,
+struct AckBackendDisclosure {
+    wx_backend: &'static str,
+    native_rx_invoked: bool,
+    native_execution_digest: Option<Blake3Hex32>,
+}
+
+struct TeleportAckBuildContext<'a> {
+    policy: &'a OwnedRemoteComputePolicy,
+    branch: &'a UcmBranchName,
+    term_path: &'a UcmPath,
+    slot: &'a AdmittedRemoteComputeSlot,
+    resumed: &'a ResumedContinuation,
     target_steps: u64,
     final_acc: (u64, u64),
-) -> TeleportResumeAck {
-    let (final_acc0, final_acc1) = final_acc;
+    disclosure: AckBackendDisclosure,
+}
+
+fn build_teleport_resume_ack(ctx: TeleportAckBuildContext<'_>) -> TeleportResumeAck {
+    let TeleportAckBuildContext {
+        policy,
+        branch,
+        term_path,
+        slot,
+        resumed,
+        target_steps,
+        final_acc: (final_acc0, final_acc1),
+        disclosure:
+            AckBackendDisclosure {
+                wx_backend,
+                native_rx_invoked,
+                native_execution_digest,
+            },
+    } = ctx;
     let npkg_hex = Blake3Hex32::from_bytes(*slot.npkg_blake3()).to_hex();
     let art_hex = Blake3Hex32::from_bytes(*slot.artifact_blake3()).to_hex();
     let gate17_admitted = slot.execution_admitted();
-    let native_rx_invoked = false;
     let result_digest = compute_teleport_ack_digest(&TeleportAckDigestInputs {
         mac_key: &policy.cont_mac_key,
         spec_id: policy.expected_spec_id.as_bytes(),
@@ -2486,8 +2752,9 @@ fn build_teleport_resume_ack(
         artifact_blake3: slot.artifact_blake3(),
         replayed_symbol_count: slot.replayed_symbol_count(),
         gate17_admitted,
-        wx_backend: REMOTE_COMPUTE_WX_BACKEND,
+        wx_backend,
         native_rx_invoked,
+        native_execution_digest: native_execution_digest.as_ref().map(Blake3Hex32::as_bytes),
         step_transition_kind: REMOTE_COMPUTE_STEP_TRANSITION_KIND,
     });
     TeleportResumeAck {
@@ -2504,11 +2771,39 @@ fn build_teleport_resume_ack(
         artifact_blake3_hex: art_hex,
         replayed_symbol_count: slot.replayed_symbol_count(),
         gate17_admitted,
-        wx_backend: REMOTE_COMPUTE_WX_BACKEND.to_string(),
+        wx_backend: wx_backend.to_string(),
         native_rx_invoked,
+        native_execution_digest_hex: native_execution_digest.map(|d| d.to_hex()),
         step_transition_kind: REMOTE_COMPUTE_STEP_TRANSITION_KIND.to_string(),
         result_blake3: result_digest.to_hex(),
     }
+}
+
+fn prevalidate_continuation_readonly(
+    policy: &OwnedRemoteComputePolicy,
+    cont_table: &Mutex<LinearContinuationTable>,
+    token_hex: &str,
+    target_steps: u64,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
+    check_not_cancelled(cancelled)?;
+    let raw_token = decode_token_hex_64(token_hex)?;
+    let binding = policy.continuation_binding();
+    let verified = LinearContinuationToken::decode_verified(&raw_token, &binding)?;
+    let effective_fuel_bound = policy
+        .fuel_bound
+        .min(policy.callee_contract.max_insn_bound);
+    validate_step_range(verified.step_index(), target_steps, effective_fuel_bound)?;
+    let token_digest = compute_token_digest_32(&raw_token);
+    let guard = cont_table
+        .lock()
+        .map_err(|_| "continuation table lock poisoned".to_string())?;
+    guard.check_resumable_readonly(
+        policy.expected_spec_id.as_bytes(),
+        &policy.expected_dag_root,
+        verified.nonce(),
+        &token_digest,
+    )
 }
 
 fn prevalidate_and_consume_continuation(
@@ -2530,9 +2825,79 @@ fn prevalidate_and_consume_continuation(
     guard.consume_and_resume(&raw_token, &binding)
 }
 
+fn invoke_optional_native_bridge(
+    bridge_opt: Option<&dyn RemoteNativeExecBridge>,
+    slot: &AdmittedRemoteComputeSlot,
+    step_delta: u64,
+) -> Result<AckBackendDisclosure, String> {
+    let Some(bridge) = bridge_opt else {
+        return Ok(AckBackendDisclosure {
+            wx_backend: REMOTE_COMPUTE_WX_BACKEND,
+            native_rx_invoked: false,
+            native_execution_digest: None,
+        });
+    };
+    let expected_exec_text_blake3 = slot.exec_text_blake3();
+    let outcome = bridge
+        .execute_admitted_npkg(
+            slot.admitted_npkg_bytes(),
+            expected_exec_text_blake3,
+            step_delta,
+        )
+        .map_err(|e| e.to_string())?;
+    if !ct_root_eq(&outcome.observed_exec_text_blake3, expected_exec_text_blake3) {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: native exec bridge observed_exec_text_blake3 mismatch"
+        ));
+    }
+    let effective_fuel_bound = slot.effective_fuel_bound();
+    if outcome.steps_executed > effective_fuel_bound {
+        return Err(format!(
+            "{E_COMPUTE_FUEL_EXCEEDED}: native exec bridge steps_executed {} exceeds \
+             effective_fuel_bound {effective_fuel_bound}",
+            outcome.steps_executed
+        ));
+    }
+    if outcome.steps_executed != step_delta {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: native exec bridge steps_executed {} != expected \
+             step_delta {step_delta}",
+            outcome.steps_executed
+        ));
+    }
+    let exec_digest = Blake3Hex32::parse_hex(&outcome.execution_digest_hex).map_err(|e| {
+        format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: native exec bridge returned invalid \
+             execution_digest_hex: {e}"
+        )
+    })?;
+    let wx_backend = bridge.wx_backend_id();
+    let native_rx_invoked = bridge.is_native_os_rx();
+    if wx_backend.is_empty()
+        || wx_backend.len() > 128
+        || !wx_backend.bytes().all(|b| b.is_ascii_graphic())
+        || native_rx_invoked == (wx_backend == REMOTE_COMPUTE_WX_BACKEND)
+    {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: native exec bridge returned invalid backend disclosure"
+        ));
+    }
+    let native_execution_digest = if native_rx_invoked {
+        Some(exec_digest)
+    } else {
+        None
+    };
+    Ok(AckBackendDisclosure {
+        wx_backend,
+        native_rx_invoked,
+        native_execution_digest,
+    })
+}
+
 fn process_teleport_request_sync(
     policy: &OwnedRemoteComputePolicy,
     cont_table: &Mutex<LinearContinuationTable>,
+    native_bridge: Option<&dyn RemoteNativeExecBridge>,
     req: UcmComputeWireRequest,
     cancelled: &AtomicBool,
 ) -> Result<TeleportResumeAck, String> {
@@ -2548,6 +2913,9 @@ fn process_teleport_request_sync(
     let branch = UcmBranchName::parse(&branch_raw).map_err(|e| e.to_string())?;
     let term_path = UcmPath::parse(&term_path_raw).map_err(|e| e.to_string())?;
     verify_policy_branch_and_term(policy, &branch, &term_path)?;
+
+    // O(1) read-only token MAC / step / replay pre-check BEFORE 20 MiB Bao parse & CIC replay.
+    prevalidate_continuation_readonly(policy, cont_table, &token_hex, target_steps, cancelled)?;
 
     let bao_stream = parse_bao_stream_json(&npkg_bao_json)?;
     verify_pinned_bao_root(&bao_stream.root_hash, &policy.expected_bao_root)?;
@@ -2569,6 +2937,9 @@ fn process_teleport_request_sync(
         cancelled,
     )?;
 
+    let step_delta = target_steps.saturating_sub(resumed.step_index());
+    let disclosure = invoke_optional_native_bridge(native_bridge, &slot, step_delta)?;
+
     let final_acc = slot.execute_steps_with_cancel(
         &policy.expected_dag_root,
         resumed.step_index(),
@@ -2578,15 +2949,16 @@ fn process_teleport_request_sync(
         Some(cancelled),
     )?;
 
-    Ok(build_teleport_resume_ack(
+    Ok(build_teleport_resume_ack(TeleportAckBuildContext {
         policy,
-        &branch,
-        &term_path,
-        &slot,
-        &resumed,
+        branch: &branch,
+        term_path: &term_path,
+        slot: &slot,
+        resumed: &resumed,
         target_steps,
         final_acc,
-    ))
+        disclosure,
+    }))
 }
 
 // ---------------------------------------------------------------------------

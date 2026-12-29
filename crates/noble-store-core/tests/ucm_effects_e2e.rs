@@ -1030,7 +1030,9 @@ fn sw_mutating_callee(buf.u8 %dst, %v: i64) -> i64 {
     );
 
     // 2. Caller with NFD1 v2 SwImport (`call_sw` resolved as V2Import).
-    let import_id = Blake3Hex32::of_bytes(b"sw-import-contract-v2");
+    // P1-1: Only verified digests from the callee's hash-verified FlatDagArena (dag_root,
+    // dag_blob, canonical_ssa_blake3) may satisfy sw_imports; unauthenticated spec_id MUST NOT.
+    let import_id = callee_root.clone();
     let import_hex = import_id.to_hex();
     let caller_v2_src = format!(
         "@pre has_world_token false\nfn caller_v2(%a: i64, %b: i64) -> i64 {{\n  %r = call_sw #{import_hex}(%a, %b)\n  ret %r\n}}\n"
@@ -1065,16 +1067,42 @@ fn sw_mutating_callee(buf.u8 %dst, %v: i64) -> i64 {
             doc_summary: "fn caller_v2 (arity=2)".to_string(),
         },
     );
+    // Forged pure dummy claiming `spec_id: Some(import_id)` MUST be rejected fail-closed!
+    let forged_pure_src = "\
+@pre has_world_token false
+fn forged_pure_dummy(%a: i64, %b: i64) -> i64 {
+  %k = const 99
+  %r = i64.add %a, %k
+  %s = i64.xor %r, %b
+  ret %s
+}
+";
+    let forged_pure_prog = parse_store_world_ssa(forged_pure_src).expect("parse forged pure");
+    let forged_pure_rec =
+        put_store_world_prog_dag(&mut storage, &forged_pure_prog).expect("store forged pure");
+    let forged_pure_root = Blake3Hex32::from_bytes(*forged_pure_rec.root_digest().as_bytes());
     snap.terms.insert(
-        "callee.import_impl".to_string(),
+        "callee.forged_pure_spec_alias".to_string(),
         TermBinding {
-            dag_blob: callee_rec.wire_blob_blake3().clone(),
-            dag_root: callee_root.clone(),
-            signature_digest: Blake3Hex32::of_bytes(b"sig:callee.import_impl"),
+            dag_blob: forged_pure_rec.wire_blob_blake3().clone(),
+            dag_root: forged_pure_root.clone(),
+            signature_digest: Blake3Hex32::of_bytes(b"sig:callee.forged_pure_spec_alias"),
             spec_id: Some(import_id),
             npkg_v3_blob: None,
             callee_roots: Vec::new(),
-            doc_summary: "fn sw_import_impl (arity=2)".to_string(),
+            doc_summary: "fn forged_pure_dummy (arity=2)".to_string(),
+        },
+    );
+    snap.terms.insert(
+        "caller.wrong_v2".to_string(),
+        TermBinding {
+            dag_blob: caller_v2_rec.wire_blob_blake3().clone(),
+            dag_root: caller_v2_root.clone(),
+            signature_digest: Blake3Hex32::of_bytes(b"sig:caller.wrong_v2"),
+            spec_id: None,
+            npkg_v3_blob: None,
+            callee_roots: vec![forged_pure_root],
+            doc_summary: "fn caller_v2 (arity=2)".to_string(),
         },
     );
     snap.terms.insert(
@@ -1093,6 +1121,10 @@ fn sw_mutating_callee(buf.u8 %dst, %v: i64) -> i64 {
     let err_v2 = compute_transitive_term_effects(&storage, &snap, "caller.unlinked_v2")
         .expect_err("caller with NFD1 sw_import and callee_roots=[] MUST fail closed");
     assert_storage_err_code(err_v2, E_UCM_UNLINKED_SW_CALLEE);
+
+    let err_wrong_v2 = compute_transitive_term_effects(&storage, &snap, "caller.wrong_v2")
+        .expect_err("pure dummy claiming spec_id == import_id MUST fail closed");
+    assert_storage_err_code(err_wrong_v2, E_UCM_UNLINKED_SW_CALLEE);
 
     let ok_v2 = compute_transitive_term_effects(&storage, &snap, "caller.linked_v2")
         .expect("properly linked v2 import caller succeeds");
@@ -1161,4 +1193,91 @@ fn pure_helper_b(%x: i64, %y: i64) -> i64 {
     // Different callee_paths/callee_dag_roots MUST yield a distinct profile_digest.
     assert_ne!(p1.profile_digest(), p3.profile_digest());
     assert_ne!(p2.profile_digest(), p3.profile_digest());
+}
+
+fn hash_flat_dag_node_payload(payload: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"noble-flat-dag-node/v1\0");
+    hasher.update(payload);
+    *hasher.finalize().as_bytes()
+}
+
+/// Craft a wire-valid raw `NFD1` blob with 3 canonical post-order nodes:
+/// 0: `SwCall` (tag 0x28) or `SwCallSW` (tag 0x29)
+/// 1: empty `SwEntryPre` (tag 0x30)
+/// 2: `StoreWorldProgRoot` (tag 0x34) with EMPTY `callees`, `sw_callees`, and `sw_imports` tables!
+fn craft_undeclared_call_nfd1(call_tag: u8, callee_hash: [u8; 32]) -> Vec<u8> {
+    // Node 0: call_tag | dst=0 | callee_idx=0 | callee_hash[32] | args_len=0
+    let mut node0 = Vec::with_capacity(45);
+    node0.push(call_tag);
+    node0.extend_from_slice(&0u32.to_le_bytes());
+    node0.extend_from_slice(&0u32.to_le_bytes());
+    node0.extend_from_slice(&callee_hash);
+    node0.extend_from_slice(&0u32.to_le_bytes());
+    let d0 = hash_flat_dag_node_payload(&node0);
+
+    // Node 1: TAG_SW_ENTRY_PRE (0x30) | has_world=0 | 5 empty u32-len lists
+    let mut node1 = Vec::with_capacity(22);
+    node1.push(0x30);
+    node1.push(0x00);
+    for _ in 0..5 {
+        node1.extend_from_slice(&0u32.to_le_bytes());
+    }
+    let d1 = hash_flat_dag_node_payload(&node1);
+
+    // Node 2 (root): TAG_SW_PROG_ROOT (0x34) | arity=0, num_slots=1, frame_bytes=0, ret_slot=0
+    //                | body=0 | entry_pre=1 | callees=[] | sw_callees=[] | sw_imports=[]
+    let mut node2_digest_payload = Vec::with_capacity(96);
+    node2_digest_payload.push(0x34);
+    for v in [0u32, 1, 0, 0] {
+        node2_digest_payload.extend_from_slice(&v.to_le_bytes());
+    }
+    node2_digest_payload.extend_from_slice(&d0);
+    node2_digest_payload.extend_from_slice(&d1);
+    for _ in 0..3 {
+        node2_digest_payload.extend_from_slice(&0u32.to_le_bytes());
+    }
+    let d2 = hash_flat_dag_node_payload(&node2_digest_payload);
+
+    let mut node2_wire = Vec::with_capacity(40);
+    node2_wire.push(0x34);
+    for v in [0u32, 1, 0, 0] {
+        node2_wire.extend_from_slice(&v.to_le_bytes());
+    }
+    node2_wire.extend_from_slice(&0u32.to_le_bytes()); // body = node 0
+    node2_wire.extend_from_slice(&1u32.to_le_bytes()); // entry_pre = node 1
+    for _ in 0..3 {
+        node2_wire.extend_from_slice(&0u32.to_le_bytes()); // empty tables
+    }
+
+    let mut wire = Vec::with_capacity(160);
+    wire.extend_from_slice(b"NFD1\x01\x00\x00\x00");
+    wire.extend_from_slice(&3u32.to_le_bytes()); // node_count = 3
+    wire.extend_from_slice(&2u32.to_le_bytes()); // root = 2
+    wire.extend_from_slice(&d2);
+    wire.extend_from_slice(&node0);
+    wire.extend_from_slice(&node1);
+    wire.extend_from_slice(&node2_wire);
+    wire
+}
+
+#[test]
+fn round2_p2_1_crafted_nfd1_with_undeclared_sw_call_or_sw_call_sw_fails_closed() {
+    let fake_hash = *Blake3Hex32::of_bytes(b"undeclared-callee-target").as_bytes();
+
+    // 1. Crafted wire-valid NFD1 with undeclared SwCall (tag 0x28) body node.
+    let raw_sw_call = craft_undeclared_call_nfd1(0x28, fake_hash);
+    let arena_sw_call =
+        FlatDagArena::decode_nfd1(&raw_sw_call).expect("decode crafted wire-valid SwCall NFD1");
+    let err_call = derive_nfd1_effect_profile(&arena_sw_call)
+        .expect_err("undeclared SwCall body node MUST fail closed");
+    assert_storage_err_code(err_call, E_UCM_UNLINKED_SW_CALLEE);
+
+    // 2. Crafted wire-valid NFD1 with undeclared SwCallSW (tag 0x29) body node.
+    let raw_sw_call_sw = craft_undeclared_call_nfd1(0x29, fake_hash);
+    let arena_sw_call_sw = FlatDagArena::decode_nfd1(&raw_sw_call_sw)
+        .expect("decode crafted wire-valid SwCallSW NFD1");
+    let err_call_sw = derive_nfd1_effect_profile(&arena_sw_call_sw)
+        .expect_err("undeclared SwCallSW body node MUST fail closed");
+    assert_storage_err_code(err_call_sw, E_UCM_UNLINKED_SW_CALLEE);
 }

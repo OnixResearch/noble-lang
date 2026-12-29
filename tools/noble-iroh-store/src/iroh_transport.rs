@@ -10,15 +10,16 @@
 //! on the wire, BLAKE3-verified against their requested hash, and handed to
 //! `WorldStoreSyncEngine` + `AdmissionVerifierPort` before any slot admission.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use iroh::endpoint::{presets, Connection};
-use iroh::{Endpoint, EndpointAddr, EndpointId};
+use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
 use noble_store_core::merkle_world::{
     reconcile_world_from_peer, reconcile_world_from_peer_admitting, MAX_HAMT_REACHABLE_BLOBS,
 };
@@ -43,6 +44,344 @@ use crate::storage_port::{ContractStoreEntry, SlotStoragePort, StoreError};
 pub const NOBLE_WORLD_STORE_ALPN: &[u8] = b"noble-world-store/v1";
 /// ALPN protocol identifier for Noble's Merkle-world + 4 KiB Bao subtree sync over QUIC.
 pub const NOBLE_WORLD_MERKLE_ALPN: &[u8] = b"noble-world-merkle/v1";
+
+/// Fail-closed error code: `AuthenticatedBind` missing persisted `SecretKey` or non-empty allowlist.
+pub const E_TRANSPORT_AUTH_REQUIRED: &str = "E_TRANSPORT_AUTH_REQUIRED";
+/// Fail-closed error code: remote peer `EndpointId` is not in the profile's `allowed_peers` set.
+pub const E_TRANSPORT_PEER_UNAUTHORIZED: &str = "E_TRANSPORT_PEER_UNAUTHORIZED";
+/// Fail-closed error code: peer `EndpointAddr` contains a forbidden or empty `TransportAddr`.
+pub const E_TRANSPORT_ADDR_FORBIDDEN: &str = "E_TRANSPORT_ADDR_FORBIDDEN";
+
+/// Explicit transport bind profile for Noble Iroh QUIC servers and clients.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransportBindProfile {
+    /// Default strict loopback-only mode (`127.0.0.1:0`, Gate 5).
+    LoopbackOnly,
+    /// Explicit opt-in multi-host/LAN bind requiring a persisted Ed25519 `SecretKey`
+    /// AND a non-empty `BTreeSet<EndpointId>` peer allowlist (fail-closed otherwise).
+    AuthenticatedBind {
+        bind_addr: SocketAddr,
+        allowed_peers: BTreeSet<EndpointId>,
+    },
+}
+
+impl TransportBindProfile {
+    /// Return `true` iff `peer_id` is authorized under this bind profile.
+    #[must_use]
+    pub fn allows_peer(&self, peer_id: &EndpointId) -> bool {
+        match self {
+            Self::LoopbackOnly => true,
+            Self::AuthenticatedBind {
+                bind_addr: _,
+                allowed_peers,
+            } => allowed_peers.contains(peer_id),
+        }
+    }
+
+    /// Stable machine-readable label for CLI status output.
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::LoopbackOnly => "loopback_only",
+            Self::AuthenticatedBind {
+                bind_addr: _,
+                allowed_peers: _,
+            } => "authenticated_bind",
+        }
+    }
+}
+
+/// Fail-closed validation of a [`TransportBindProfile`] before binding any UDP socket.
+pub fn validate_bind_profile(
+    profile: &TransportBindProfile,
+    has_persisted_secret_key: bool,
+) -> Result<(), CoreError> {
+    match profile {
+        TransportBindProfile::LoopbackOnly => Ok(()),
+        TransportBindProfile::AuthenticatedBind {
+            bind_addr: _,
+            allowed_peers,
+        } => {
+            if !has_persisted_secret_key {
+                return Err(CoreError::Transport(format!(
+                    "{E_TRANSPORT_AUTH_REQUIRED}: AuthenticatedBind requires a persisted \
+                     Ed25519 SecretKey"
+                )));
+            }
+            if allowed_peers.is_empty() {
+                return Err(CoreError::Transport(format!(
+                    "{E_TRANSPORT_AUTH_REQUIRED}: AuthenticatedBind requires a non-empty \
+                     allowed_peers allowlist"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_loopback_transport_addrs(peer_addr: &EndpointAddr) -> Result<(), CoreError> {
+    for addr in &peer_addr.addrs {
+        match addr {
+            TransportAddr::Ip(sa) if sa.ip().is_loopback() && sa.port() != 0 => {}
+            TransportAddr::Ip(sa) => {
+                return Err(CoreError::Transport(format!(
+                    "{E_TRANSPORT_ADDR_FORBIDDEN}: loopback profile refuses non-loopback \
+                     or port-0 peer IP `{sa}`"
+                )));
+            }
+            TransportAddr::Relay(_) => {
+                return Err(CoreError::Transport(format!(
+                    "{E_TRANSPORT_ADDR_FORBIDDEN}: loopback profile refuses relay URLs"
+                )));
+            }
+            TransportAddr::Custom(_) => {
+                return Err(CoreError::Transport(format!(
+                    "{E_TRANSPORT_ADDR_FORBIDDEN}: loopback profile refuses custom \
+                     transport addresses"
+                )));
+            }
+            other => {
+                return Err(CoreError::Transport(format!(
+                    "{E_TRANSPORT_ADDR_FORBIDDEN}: loopback profile refuses unsupported \
+                     transport address `{other:?}`"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_authenticated_transport_addrs(
+    peer_addr: &EndpointAddr,
+    allowed_peers: &BTreeSet<EndpointId>,
+) -> Result<(), CoreError> {
+    if allowed_peers.is_empty() {
+        return Err(CoreError::Transport(format!(
+            "{E_TRANSPORT_AUTH_REQUIRED}: AuthenticatedBind requires a non-empty \
+             allowed_peers allowlist"
+        )));
+    }
+    if !allowed_peers.contains(&peer_addr.id) {
+        return Err(CoreError::Transport(format!(
+            "{E_TRANSPORT_PEER_UNAUTHORIZED}: remote peer `{}` is not in allowed_peers",
+            peer_addr.id
+        )));
+    }
+    for addr in &peer_addr.addrs {
+        match addr {
+            TransportAddr::Ip(sa)
+                if sa.ip().is_unspecified() || sa.ip().is_multicast() || sa.port() == 0 =>
+            {
+                return Err(CoreError::Transport(format!(
+                    "{E_TRANSPORT_ADDR_FORBIDDEN}: authenticated profile refuses unspecified, \
+                     multicast, or port-0 peer IP `{sa}`"
+                )));
+            }
+            TransportAddr::Ip(_) => {}
+            TransportAddr::Relay(_) => {
+                return Err(CoreError::Transport(format!(
+                    "{E_TRANSPORT_ADDR_FORBIDDEN}: authenticated profile refuses relay URLs"
+                )));
+            }
+            TransportAddr::Custom(_) => {
+                return Err(CoreError::Transport(format!(
+                    "{E_TRANSPORT_ADDR_FORBIDDEN}: authenticated profile refuses custom \
+                     transport addresses"
+                )));
+            }
+            other => {
+                return Err(CoreError::Transport(format!(
+                    "{E_TRANSPORT_ADDR_FORBIDDEN}: authenticated profile refuses \
+                     unsupported transport address `{other:?}`"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Exhaustively validate a remote peer [`EndpointAddr`] against `profile` before dialing.
+///
+/// Rejects empty `addrs`, `TransportAddr::Relay`, `TransportAddr::Custom`, any non-loopback IP
+/// under [`TransportBindProfile::LoopbackOnly`], and any non-allowlisted `EndpointId` under
+/// [`TransportBindProfile::AuthenticatedBind`].
+pub fn validate_peer_addr_for_profile(
+    peer_addr: &EndpointAddr,
+    profile: &TransportBindProfile,
+) -> Result<(), CoreError> {
+    if peer_addr.addrs.is_empty() {
+        return Err(CoreError::Transport(format!(
+            "{E_TRANSPORT_ADDR_FORBIDDEN}: peer address contains zero transport addresses"
+        )));
+    }
+    match profile {
+        TransportBindProfile::LoopbackOnly => validate_loopback_transport_addrs(peer_addr),
+        TransportBindProfile::AuthenticatedBind {
+            bind_addr: _,
+            allowed_peers,
+        } => validate_authenticated_transport_addrs(peer_addr, allowed_peers),
+    }
+}
+
+/// Parse CLI `--bind-addr`, `--secret-key-file` presence, and `--allow-peer` allowlist into a
+/// fail-closed [`TransportBindProfile`].
+pub fn parse_bind_profile_flags(
+    bind_addr_raw: Option<&str>,
+    has_secret_key: bool,
+    allowed_peers: BTreeSet<EndpointId>,
+) -> Result<TransportBindProfile, String> {
+    match bind_addr_raw {
+        Some(addr_str) => {
+            let bind_addr: SocketAddr = addr_str
+                .parse()
+                .map_err(|e| format!("invalid --bind-addr `{addr_str}`: {e}"))?;
+            if !has_secret_key || allowed_peers.is_empty() {
+                return Err(format!(
+                    "{E_TRANSPORT_AUTH_REQUIRED}: `--bind-addr` requires `--secret-key-file` and \
+                     at least one `--allow-peer`"
+                ));
+            }
+            Ok(TransportBindProfile::AuthenticatedBind {
+                bind_addr,
+                allowed_peers,
+            })
+        }
+        None => {
+            if !allowed_peers.is_empty() {
+                return Err(format!(
+                    "{E_TRANSPORT_AUTH_REQUIRED}: `--allow-peer` requires `--bind-addr` and \
+                     `--secret-key-file`"
+                ));
+            }
+            Ok(TransportBindProfile::LoopbackOnly)
+        }
+    }
+}
+
+/// Read an Ed25519 `iroh::SecretKey` from a regular non-symlink file (32 raw bytes or 64 hex)
+/// after verifying zero ancestor symlinks and owner-only permissions (`mode & 0o077 == 0` on Unix).
+pub fn load_secret_key_file(path: &Path) -> Result<iroh::SecretKey, String> {
+    const MAX_SECRET_KEY_FILE_BYTES: usize = 128;
+    let resolved = noble_store_core::fs_slot::resolve_out_dir_path(path)
+        .map_err(|e| format!("invalid --secret-key-file `{}`: {e}", path.display()))?;
+    noble_store_core::fs_slot::reject_symlink_in_path(&resolved, false)
+        .map_err(|e| format!("invalid --secret-key-file `{}`: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let meta = std::fs::symlink_metadata(&resolved).map_err(|e| {
+            format!(
+                "invalid --secret-key-file `{}`: stat failed ({e})",
+                path.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "{E_TRANSPORT_AUTH_REQUIRED}: --secret-key-file `{}` must be a regular \
+                 non-symlink file",
+                path.display()
+            ));
+        }
+        let mode = meta.permissions().mode();
+        if (mode & 0o077) != 0 {
+            return Err(format!(
+                "{E_TRANSPORT_AUTH_REQUIRED}: --secret-key-file `{}` permissions 0o{:03o} are \
+                 too permissive (group/world access forbidden; chmod 0600)",
+                path.display(),
+                mode & 0o777
+            ));
+        }
+    }
+    let raw = crate::fs_slot::read_regular_file_nofollow(&resolved, MAX_SECRET_KEY_FILE_BYTES)
+        .map_err(|e| crate::local_disk::map_read_err(path, e).to_string())?;
+    if raw.len() == 32 {
+        let mut key_bytes = [0u8; 32];
+        key_bytes.copy_from_slice(&raw);
+        return Ok(iroh::SecretKey::from_bytes(&key_bytes));
+    }
+    let text = std::str::from_utf8(&raw).map_err(|e| {
+        format!(
+            "invalid --secret-key-file `{}`: expected 32-byte raw or 64-hex Ed25519 key ({e})",
+            path.display()
+        )
+    })?;
+    let trimmed = text.trim();
+    if trimmed.len() != 64 {
+        return Err(format!(
+            "invalid --secret-key-file `{}`: expected 32-byte raw or 64-hex Ed25519 key",
+            path.display()
+        ));
+    }
+    let decoded = hex::decode(trimmed).map_err(|e| {
+        format!(
+            "invalid --secret-key-file `{}` hex encoding: {e}",
+            path.display()
+        )
+    })?;
+    if decoded.len() != 32 {
+        return Err(format!(
+            "invalid --secret-key-file `{}`: decoded length {} != 32",
+            path.display(),
+            decoded.len()
+        ));
+    }
+    let mut key_bytes = [0u8; 32];
+    key_bytes.copy_from_slice(&decoded);
+    Ok(iroh::SecretKey::from_bytes(&key_bytes))
+}
+
+/// Format an error together with its full `Error::source()` chain so QUIC
+/// `ConnectionError::ApplicationClosed` close reasons are never hidden behind `"connection lost"`.
+#[must_use]
+pub(crate) fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = err.to_string();
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        out.push_str(": ");
+        out.push_str(&src.to_string());
+        cur = src.source();
+    }
+    out
+}
+
+/// Gracefully drain a bounded QUIC connection after exiting its stream accept loop so the final
+/// accepted stream's response is never aborted in-flight by a premature `CONNECTION_CLOSE`.
+pub(crate) async fn finish_bounded_connection(
+    conn: &Connection,
+    close_reason: Option<(u32, &'static [u8])>,
+    shutting_down: bool,
+) {
+    if let Some((code, msg)) = close_reason {
+        if code == 3 {
+            tokio::select! {
+                _ = conn.closed() => {}
+                _ = conn.accept_bi() => {
+                    conn.close(code.into(), msg);
+                }
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                    conn.close(code.into(), msg);
+                }
+            }
+        } else {
+            conn.close(code.into(), msg);
+        }
+    } else if shutting_down {
+        let _ = tokio::time::timeout(Duration::from_millis(250), conn.closed()).await;
+    }
+}
+
+/// Truncate a UTF-8 string to at most `max_bytes` bytes on a valid UTF-8 char boundary.
+#[must_use]
+pub(crate) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    &s[..end]
+}
 
 /// Hard wire cap on a single JSON-encoded `WorldMerkleResponse` (including 4 KiB Bao framing).
 pub const MAX_WORLD_MERKLE_RESPONSE_BYTES: usize = 20 * 1024 * 1024;
@@ -180,10 +519,26 @@ pub(crate) async fn bind_loopback_endpoint_with_key(
     alpns: Vec<Vec<u8>>,
     secret_key: Option<iroh::SecretKey>,
 ) -> Result<Endpoint, CoreError> {
+    bind_endpoint_with_profile(alpns, secret_key, &TransportBindProfile::LoopbackOnly).await
+}
+
+pub(crate) async fn bind_endpoint_with_profile(
+    alpns: Vec<Vec<u8>>,
+    secret_key: Option<iroh::SecretKey>,
+    profile: &TransportBindProfile,
+) -> Result<Endpoint, CoreError> {
+    validate_bind_profile(profile, secret_key.is_some())?;
+    let bind_addr = match profile {
+        TransportBindProfile::LoopbackOnly => SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        TransportBindProfile::AuthenticatedBind {
+            bind_addr,
+            allowed_peers: _,
+        } => *bind_addr,
+    };
     let mut builder = Endpoint::builder(presets::Minimal)
         .clear_ip_transports()
-        .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        .map_err(|e| CoreError::Transport(format!("iroh loopback bind_addr failed: {e}")))?;
+        .bind_addr(bind_addr)
+        .map_err(|e| CoreError::Transport(format!("iroh bind_addr `{bind_addr}` failed: {e}")))?;
     if let Some(key) = secret_key {
         builder = builder.secret_key(key);
     }
@@ -196,11 +551,26 @@ pub(crate) async fn bind_loopback_endpoint_with_key(
         .map_err(|e| CoreError::Transport(format!("iroh endpoint bind failed: {e}")))?;
     let addr = endpoint.addr();
     let ips: Vec<SocketAddr> = addr.ip_addrs().copied().collect();
-    if ips.is_empty() || ips.iter().any(|sa| !sa.ip().is_loopback()) {
-        endpoint.close().await;
-        return Err(CoreError::Transport(format!(
-            "iroh loopback bind produced non-loopback or empty IP addresses: {ips:?}"
-        )));
+    match profile {
+        TransportBindProfile::LoopbackOnly => {
+            if ips.is_empty() || ips.iter().any(|sa| !sa.ip().is_loopback()) {
+                endpoint.close().await;
+                return Err(CoreError::Transport(format!(
+                    "iroh loopback bind produced non-loopback or empty IP addresses: {ips:?}"
+                )));
+            }
+        }
+        TransportBindProfile::AuthenticatedBind {
+            bind_addr: _,
+            allowed_peers: _,
+        } => {
+            if ips.is_empty() {
+                endpoint.close().await;
+                return Err(CoreError::Transport(
+                    "iroh authenticated bind produced zero bound IP addresses".to_string(),
+                ));
+            }
+        }
     }
     Ok(endpoint)
 }
@@ -371,15 +741,15 @@ pub(crate) async fn write_frame(
         .map_err(|_| CoreError::Transport("frame length overflows u32".to_string()))?;
     send.write_all(&[status])
         .await
-        .map_err(|e| CoreError::Transport(format!("QUIC write status failed: {e}")))?;
+        .map_err(|e| CoreError::Transport(format!("QUIC write status failed: {}", format_error_chain(&e))))?;
     send.write_all(&len_u32.to_be_bytes())
         .await
-        .map_err(|e| CoreError::Transport(format!("QUIC write len failed: {e}")))?;
+        .map_err(|e| CoreError::Transport(format!("QUIC write len failed: {}", format_error_chain(&e))))?;
     send.write_all(payload)
         .await
-        .map_err(|e| CoreError::Transport(format!("QUIC write payload failed: {e}")))?;
+        .map_err(|e| CoreError::Transport(format!("QUIC write payload failed: {}", format_error_chain(&e))))?;
     send.finish()
-        .map_err(|e| CoreError::Transport(format!("QUIC finish failed: {e}")))?;
+        .map_err(|e| CoreError::Transport(format!("QUIC finish failed: {}", format_error_chain(&e))))?;
     Ok(())
 }
 
@@ -398,7 +768,7 @@ pub(crate) async fn read_exact_chunked(
         let maybe_n = recv
             .read(&mut chunk[..to_read])
             .await
-            .map_err(|e| CoreError::Transport(format!("QUIC chunked read failed: {e}")))?;
+            .map_err(|e| CoreError::Transport(format!("QUIC chunked read failed: {}", format_error_chain(&e))))?;
         match maybe_n {
             Some(0) | None => {
                 return Err(CoreError::Transport(format!(
@@ -422,7 +792,7 @@ pub(crate) async fn ensure_stream_eof(
     match recv
         .read(&mut extra)
         .await
-        .map_err(|e| CoreError::Transport(format!("QUIC EOF check failed: {e}")))?
+        .map_err(|e| CoreError::Transport(format!("QUIC EOF check failed: {}", format_error_chain(&e))))?
     {
         None => Ok(()),
         Some(_) => Err(CoreError::Transport(
@@ -438,7 +808,7 @@ pub(crate) async fn read_bounded_payload(
     let mut header = [0u8; 5];
     recv.read_exact(&mut header)
         .await
-        .map_err(|e| CoreError::Transport(format!("QUIC read header failed: {e}")))?;
+        .map_err(|e| CoreError::Transport(format!("QUIC read header failed: {}", format_error_chain(&e))))?;
     let status = header[0];
     let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
     if len > max_bytes {

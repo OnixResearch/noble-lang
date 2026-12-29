@@ -33,8 +33,8 @@ use noble_iroh_store::gossip_mesh::{
     GossipMeshConfig, GossipMeshNode, PeerExchangePolicy, SubscribedSpecBinding,
 };
 use noble_iroh_store::iroh_transport::{
-    sync_world_over_quic_bao, IrohPeerNode, IrohRemoteClient, IrohWorldSyncServer,
-    NOBLE_WORLD_MERKLE_ALPN,
+    load_secret_key_file, parse_bind_profile_flags, sync_world_over_quic_bao, IrohPeerNode,
+    IrohRemoteClient, IrohWorldSyncServer, TransportBindProfile, NOBLE_WORLD_MERKLE_ALPN,
 };
 use noble_iroh_store::mantle_adapter::{MantleFsStore, MantleStoreConfig};
 use noble_iroh_store::mantle_compat::{
@@ -48,9 +48,9 @@ use noble_iroh_store::spec_resolver::{
 use noble_iroh_store::storage_port::SlotStoragePort;
 use noble_iroh_store::store_bridge::{export_store_bridge, StoreBridgeExportReport};
 use noble_iroh_store::ucm_sync::{
-    ucm_pull_over_quic_bao, ucm_push_over_quic_bao_with_key, ucm_remote_exec_over_quic_bao,
-    IrohUcmSyncServer, RemoteExecMode, UcmPushPolicy, DEFAULT_UCM_BRANCH, E_UCM_REMOTE_TAMPER,
-    NOBLE_UCM_SYNC_ALPN,
+    ucm_pull_over_quic_bao_with_profile, ucm_push_over_quic_bao_with_profile,
+    ucm_remote_exec_over_quic_bao, IrohUcmSyncServer, RemoteExecMode, UcmPushPolicy,
+    DEFAULT_UCM_BRANCH, E_UCM_REMOTE_TAMPER, NOBLE_UCM_SYNC_ALPN,
 };
 use noble_iroh_store::witness_adapter::{
     default_witness_checker_digest, NpkgPubkeySource, NpkgWitnessConfig, SubprocessNpkgVerifier,
@@ -92,12 +92,12 @@ fn print_usage() {
            world-pareto         Insert/resolve Pareto frontier candidates (--spec-id, --isa) or record E-graph equiv edges (--equiv-rhs) in --store-dir\n\
            world-serve          Bind a loopback Iroh QUIC + 4 KiB Bao server (`noble-world-merkle/v1`) for --data-dir (optional --max-requests <N>)\n\
            world-reconcile      Merkle subtree set-reconciliation from --remote-store-dir or live QUIC --peer-addr-json into --local-store-dir\n\
-           ucm-serve            Bind a loopback Iroh QUIC + 4 KiB Bao UCM server (`noble-ucm-sync/v1`) for --store-dir [--read-only | --allow-push-peer <id>] [--max-requests <N>]\n\
-           ucm-push             Delta-push verified UCM branch closure over live Iroh QUIC + 4 KiB Bao from --store-dir to --peer-addr-json [--branch main] [--secret-key-file <PATH>]\n\
-           ucm-pull             Delta-pull verified UCM branch closure over live Iroh QUIC + 4 KiB Bao from --peer-addr-json into --store-dir [--branch main]\n\
-           ucm-remote-exec      Pull & verify a term's NFD1 + .npkg v3 closure over Iroh QUIC + 4 KiB Bao (--term <path|#hash>, [--isa --step-bound --stack-bytes], execution_admitted=false)\n\
-           ucm-remote-compute   Pull & verify a term's closure over live Iroh QUIC + 4 KiB Bao (--verify-only); Gate-17 SpecHandle RX admission & teleport require consumer-owned NpkgV3AdmissionPolicy via library API\n\
-           ucm-cache-sync       Sync content-addressed NPC1 proof/fuzz/test cache receipts over live Iroh QUIC + 4 KiB Bao\n\n\
+           ucm-serve            Bind a UCM QUIC + Bao server (--store-dir [--read-only|--allow-push-peer <id>] [--bind-addr --secret-key-file --allow-peer])\n\
+           ucm-push             Delta-push UCM branch (--store-dir --peer-addr-json [--branch main] [--secret-key-file <PATH>] [--bind-addr --allow-peer])\n\
+           ucm-pull             Delta-pull UCM branch (--store-dir --peer-addr-json [--branch main] [--bind-addr --secret-key-file --allow-peer])\n\
+           ucm-remote-exec      Pull & verify a term's NFD1 + .npkg v3 closure over Iroh QUIC + 4 KiB Bao (--term <path|#hash>, execution_admitted=false)\n\
+           ucm-remote-compute   Pull & verify a term's closure over live Iroh QUIC + 4 KiB Bao (--verify-only); Gate-17 RX requires consumer policy API\n\
+           ucm-cache-sync       Sync NPC1 proof/fuzz/test cache over QUIC + Bao (serve|pull [--bind-addr --secret-key-file --allow-peer])\n\n\
          Verification Modes (--verify-mode):\n\
            npkg         (DEFAULT) `noble-witness-check verify-npkg --require-replayed`\n\
            option-b     `noble-witness-check verify-option-b-export --nonvacuous-theorem ... --live-replay` (consumer-owned certification)\n",
@@ -3892,46 +3892,203 @@ fn cmd_world_reconcile(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-async fn cmd_ucm_serve(args: &[String]) -> Result<(), String> {
+fn assign_ucm_flag_once(
+    slot: &mut Option<String>,
+    val: &str,
+    flag: &str,
+    sub: &str,
+) -> Result<(), String> {
+    if val.is_empty() {
+        return Err(format!("flag `{flag}` requires a non-empty value for `{sub}`"));
+    }
+    if val.starts_with("--") || val == "-h" {
+        return Err(format!(
+            "flag `{flag}` received flag-like value `{val}` for `{sub}`"
+        ));
+    }
+    if slot.is_some() {
+        return Err(format!("duplicate flag `{flag}` for `{sub}`"));
+    }
+    *slot = Some(val.to_string());
+    Ok(())
+}
+
+fn push_ucm_peer_id_flag(
+    peers: &mut std::collections::BTreeSet<iroh::EndpointId>,
+    val: &str,
+    flag: &str,
+    sub: &str,
+) -> Result<(), String> {
+    if val.is_empty() || val.starts_with("--") || val == "-h" {
+        return Err(format!(
+            "flag `{flag}` received invalid value `{val}` for `{sub}`"
+        ));
+    }
+    let id: iroh::EndpointId = val
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid {flag} `{val}`: {e}"))?;
+    let _ = peers.insert(id);
+    Ok(())
+}
+
+struct RawUcmServeFlags {
+    store_dir: Option<String>,
+    max_requests_raw: Option<String>,
+    read_only: bool,
+    allow_push_peers: std::collections::BTreeSet<iroh::EndpointId>,
+    bind_addr_raw: Option<String>,
+    secret_key_raw: Option<String>,
+    allowed_transport_peers: std::collections::BTreeSet<iroh::EndpointId>,
+}
+
+struct ParsedUcmServeFlags {
+    store_dir: PathBuf,
+    max_requests: Option<usize>,
+    push_policy: UcmPushPolicy,
+    secret_key_file: Option<PathBuf>,
+    bind_profile: TransportBindProfile,
+}
+
+fn apply_ucm_serve_flag_pair(
+    raw: &mut RawUcmServeFlags,
+    flag: &str,
+    val: &str,
+) -> Result<bool, String> {
+    match flag {
+        "--store-dir" | "--data-dir" => {
+            assign_ucm_flag_once(&mut raw.store_dir, val, flag, "ucm-serve")?
+        }
+        "--max-requests" => {
+            assign_ucm_flag_once(&mut raw.max_requests_raw, val, flag, "ucm-serve")?
+        }
+        "--allow-push-peer" => {
+            push_ucm_peer_id_flag(&mut raw.allow_push_peers, val, flag, "ucm-serve")?
+        }
+        "--bind-addr" => assign_ucm_flag_once(&mut raw.bind_addr_raw, val, flag, "ucm-serve")?,
+        "--secret-key-file" => {
+            assign_ucm_flag_once(&mut raw.secret_key_raw, val, flag, "ucm-serve")?
+        }
+        "--allow-peer" => {
+            push_ucm_peer_id_flag(&mut raw.allowed_transport_peers, val, flag, "ucm-serve")?
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn finalize_ucm_serve_flags(raw: RawUcmServeFlags) -> Result<ParsedUcmServeFlags, String> {
     let store_dir = PathBuf::from(
-        opt_flag(args, "--store-dir")
-            .or_else(|| opt_flag(args, "--data-dir"))
+        raw.store_dir
             .ok_or_else(|| "missing required flag `--store-dir`".to_string())?,
     );
-    let max_requests: Option<usize> = match opt_flag(args, "--max-requests") {
-        Some(raw) => Some(
-            raw.parse::<usize>()
-                .map_err(|e| format!("invalid --max-requests: {e}"))?,
+    let max_requests = match raw.max_requests_raw {
+        Some(s) => Some(
+            s.parse::<usize>()
+                .map_err(|e| format!("invalid --max-requests `{s}`: {e}"))?,
         ),
         None => None,
     };
-    let read_only = args.iter().any(|a| a == "--read-only");
-    let allow_peer_strs = all_flags(args, "--allow-push-peer")?;
-    if read_only && !allow_peer_strs.is_empty() {
+    if raw.read_only && !raw.allow_push_peers.is_empty() {
         return Err(
             "conflicting flags: `--read-only` cannot be combined with `--allow-push-peer`"
                 .to_string(),
         );
     }
-    let push_policy = if read_only {
+    let secret_key_file = raw.secret_key_raw.map(PathBuf::from);
+    let bind_profile = parse_bind_profile_flags(
+        raw.bind_addr_raw.as_deref(),
+        secret_key_file.is_some(),
+        raw.allowed_transport_peers,
+    )?;
+    let push_policy = if raw.read_only {
         UcmPushPolicy::ReadOnly
-    } else if !allow_peer_strs.is_empty() {
-        let mut allowed = std::collections::BTreeSet::new();
-        for raw_id in allow_peer_strs {
-            let id: iroh::EndpointId = raw_id
-                .trim()
-                .parse()
-                .map_err(|e| format!("invalid --allow-push-peer `{raw_id}`: {e}"))?;
-            let _ = allowed.insert(id);
-        }
-        UcmPushPolicy::AllowAuthorizedPeers(allowed)
+    } else if !raw.allow_push_peers.is_empty() {
+        UcmPushPolicy::AllowAuthorizedPeers(raw.allow_push_peers)
     } else {
-        UcmPushPolicy::AllowLoopbackFastForward
+        match &bind_profile {
+            TransportBindProfile::LoopbackOnly => UcmPushPolicy::AllowLoopbackFastForward,
+            TransportBindProfile::AuthenticatedBind {
+                bind_addr: _,
+                allowed_peers: _,
+            } => UcmPushPolicy::ReadOnly,
+        }
+    };
+    Ok(ParsedUcmServeFlags {
+        store_dir,
+        max_requests,
+        push_policy,
+        secret_key_file,
+        bind_profile,
+    })
+}
+
+fn parse_ucm_serve_flags(args: &[String]) -> Result<ParsedUcmServeFlags, String> {
+    let mut raw = RawUcmServeFlags {
+        store_dir: None,
+        max_requests_raw: None,
+        read_only: false,
+        allow_push_peers: std::collections::BTreeSet::new(),
+        bind_addr_raw: None,
+        secret_key_raw: None,
+        allowed_transport_peers: std::collections::BTreeSet::new(),
+    };
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--read-only" {
+            if raw.read_only {
+                return Err("duplicate flag `--read-only` for `ucm-serve`".to_string());
+            }
+            raw.read_only = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if let Some((flag, val)) = arg.split_once('=') {
+            if apply_ucm_serve_flag_pair(&mut raw, flag, val)? {
+                i = i.saturating_add(1);
+                continue;
+            }
+            return Err(format!("unexpected argument `{arg}` for `ucm-serve`"));
+        }
+        let Some(val) = args.get(i.saturating_add(1)) else {
+            return match arg {
+                "--store-dir" | "--data-dir" | "--max-requests" | "--allow-push-peer"
+                | "--bind-addr" | "--secret-key-file" | "--allow-peer" => {
+                    Err(format!("flag `{arg}` requires a value for `ucm-serve`"))
+                }
+                _ => Err(format!("unexpected argument `{arg}` for `ucm-serve`")),
+            };
+        };
+        if !apply_ucm_serve_flag_pair(&mut raw, arg, val)? {
+            return Err(format!("unexpected argument `{arg}` for `ucm-serve`"));
+        }
+        i = i.saturating_add(2);
+    }
+    finalize_ucm_serve_flags(raw)
+}
+
+async fn cmd_ucm_serve(args: &[String]) -> Result<(), String> {
+    let ParsedUcmServeFlags {
+        store_dir,
+        max_requests,
+        push_policy,
+        secret_key_file,
+        bind_profile,
+    } = parse_ucm_serve_flags(args)?;
+    let secret_key = match secret_key_file {
+        Some(ref key_path) => Some(load_secret_key_file(key_path)?),
+        None => None,
     };
 
-    let server = IrohUcmSyncServer::bind_loopback_with_policy(store_dir.clone(), push_policy)
-        .await
-        .map_err(|e| e.to_string())?;
+    let server = IrohUcmSyncServer::bind_with_profile(
+        store_dir.clone(),
+        push_policy,
+        secret_key,
+        bind_profile,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     let shutdown_listener = ShutdownListener::install();
 
     let endpoint_addr = server.endpoint_addr();
@@ -3941,6 +4098,7 @@ async fn cmd_ucm_serve(args: &[String]) -> Result<(), String> {
     let info = serde_json::json!({
         "status": "ucm_serving",
         "alpn": alpn,
+        "bind_profile": server.bind_profile().label(),
         "push_policy": server.push_policy().label(),
         "endpoint_id": server.endpoint_id().to_string(),
         "endpoint_addr": endpoint_addr,
@@ -3971,62 +4129,124 @@ async fn cmd_ucm_serve(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn load_ucm_secret_key_file(path: &Path) -> Result<iroh::SecretKey, String> {
-    const MAX_SECRET_KEY_FILE_BYTES: usize = 128;
-    let raw = noble_iroh_store::fs_slot::read_regular_file_nofollow(path, MAX_SECRET_KEY_FILE_BYTES)
-        .map_err(|e| noble_iroh_store::local_disk::map_read_err(path, e).to_string())?;
-    if raw.len() == 32 {
-        let mut key_bytes = [0u8; 32];
-        key_bytes.copy_from_slice(&raw);
-        return Ok(iroh::SecretKey::from_bytes(&key_bytes));
+struct RawUcmClientFlags {
+    store_dir: Option<String>,
+    peer_raw: Option<String>,
+    branch: Option<String>,
+    bind_addr_raw: Option<String>,
+    secret_key_raw: Option<String>,
+    allowed_peers: std::collections::BTreeSet<iroh::EndpointId>,
+}
+
+struct ParsedUcmClientFlags {
+    store_dir: PathBuf,
+    peer_raw: String,
+    branch: String,
+    secret_key_file: Option<PathBuf>,
+    bind_profile: TransportBindProfile,
+}
+
+fn apply_ucm_client_flag_pair(
+    raw: &mut RawUcmClientFlags,
+    flag: &str,
+    val: &str,
+    sub: &str,
+) -> Result<bool, String> {
+    match flag {
+        "--store-dir" => assign_ucm_flag_once(&mut raw.store_dir, val, flag, sub)?,
+        "--peer-addr-json" => assign_ucm_flag_once(&mut raw.peer_raw, val, flag, sub)?,
+        "--branch" => assign_ucm_flag_once(&mut raw.branch, val, flag, sub)?,
+        "--bind-addr" => assign_ucm_flag_once(&mut raw.bind_addr_raw, val, flag, sub)?,
+        "--secret-key-file" => assign_ucm_flag_once(&mut raw.secret_key_raw, val, flag, sub)?,
+        "--allow-peer" => push_ucm_peer_id_flag(&mut raw.allowed_peers, val, flag, sub)?,
+        _ => return Ok(false),
     }
-    let text = std::str::from_utf8(&raw).map_err(|e| {
-        format!(
-            "invalid --secret-key-file `{}`: expected 32-byte raw or 64-hex Ed25519 key ({e})",
-            path.display()
-        )
-    })?;
-    let trimmed = text.trim();
-    if trimmed.len() != 64 {
-        return Err(format!(
-            "invalid --secret-key-file `{}`: expected 32-byte raw or 64-hex Ed25519 key",
-            path.display()
-        ));
+    Ok(true)
+}
+
+fn parse_ucm_client_flags(args: &[String], sub: &str) -> Result<ParsedUcmClientFlags, String> {
+    let mut raw = RawUcmClientFlags {
+        store_dir: None,
+        peer_raw: None,
+        branch: None,
+        bind_addr_raw: None,
+        secret_key_raw: None,
+        allowed_peers: std::collections::BTreeSet::new(),
+    };
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some((flag, val)) = arg.split_once('=') {
+            if apply_ucm_client_flag_pair(&mut raw, flag, val, sub)? {
+                i = i.saturating_add(1);
+                continue;
+            }
+            return Err(format!("unexpected argument `{arg}` for `{sub}`"));
+        }
+        let Some(val) = args.get(i.saturating_add(1)) else {
+            return match arg {
+                "--store-dir" | "--peer-addr-json" | "--branch" | "--bind-addr"
+                | "--secret-key-file" | "--allow-peer" => {
+                    Err(format!("flag `{arg}` requires a value for `{sub}`"))
+                }
+                _ => Err(format!("unexpected argument `{arg}` for `{sub}`")),
+            };
+        };
+        if !apply_ucm_client_flag_pair(&mut raw, arg, val, sub)? {
+            return Err(format!("unexpected argument `{arg}` for `{sub}`"));
+        }
+        i = i.saturating_add(2);
     }
-    let decoded = hex::decode(trimmed).map_err(|e| {
-        format!(
-            "invalid --secret-key-file `{}` hex encoding: {e}",
-            path.display()
-        )
-    })?;
-    if decoded.len() != 32 {
-        return Err(format!(
-            "invalid --secret-key-file `{}`: decoded length {} != 32",
-            path.display(),
-            decoded.len()
-        ));
-    }
-    let mut key_bytes = [0u8; 32];
-    key_bytes.copy_from_slice(&decoded);
-    Ok(iroh::SecretKey::from_bytes(&key_bytes))
+    let store_dir = PathBuf::from(
+        raw.store_dir
+            .ok_or_else(|| format!("missing required flag `--store-dir` for `{sub}`"))?,
+    );
+    let peer_raw = raw
+        .peer_raw
+        .ok_or_else(|| format!("missing required flag `--peer-addr-json` for `{sub}`"))?;
+    let branch = raw
+        .branch
+        .unwrap_or_else(|| DEFAULT_UCM_BRANCH.to_string());
+    let secret_key_file = raw.secret_key_raw.map(PathBuf::from);
+    let bind_profile = parse_bind_profile_flags(
+        raw.bind_addr_raw.as_deref(),
+        secret_key_file.is_some(),
+        raw.allowed_peers,
+    )?;
+    Ok(ParsedUcmClientFlags {
+        store_dir,
+        peer_raw,
+        branch,
+        secret_key_file,
+        bind_profile,
+    })
 }
 
 async fn cmd_ucm_push(args: &[String]) -> Result<(), String> {
-    let store_dir = PathBuf::from(req_flag(args, "--store-dir")?);
-    let peer_raw = req_flag(args, "--peer-addr-json")?;
-    let branch = opt_flag(args, "--branch").unwrap_or_else(|| DEFAULT_UCM_BRANCH.to_string());
-    let secret_key = if args.iter().any(|a| a == "--secret-key-file") {
-        let key_path = PathBuf::from(req_flag(args, "--secret-key-file")?);
-        Some(load_ucm_secret_key_file(&key_path)?)
-    } else {
-        None
+    let ParsedUcmClientFlags {
+        store_dir,
+        peer_raw,
+        branch,
+        secret_key_file,
+        bind_profile,
+    } = parse_ucm_client_flags(args, "ucm-push")?;
+    let secret_key = match secret_key_file {
+        Some(ref key_path) => Some(load_secret_key_file(key_path)?),
+        None => None,
     };
     let peer_addr = parse_peer_addr(&peer_raw)?;
 
-    let report =
-        ucm_push_over_quic_bao_with_key(&store_dir, peer_addr, &branch, secret_key).await?;
+    let report = ucm_push_over_quic_bao_with_profile(
+        &store_dir,
+        peer_addr,
+        &branch,
+        secret_key,
+        &bind_profile,
+    )
+    .await?;
     let out = serde_json::json!({
         "status": "ucm_pushed_quic_bao",
+        "bind_profile": bind_profile.label(),
         "store_dir": store_dir.display().to_string(),
         "branch": report.branch,
         "old_head": report.old_head.as_ref().map(noble_iroh_store::core::Blake3Hex32::to_hex),
@@ -4047,14 +4267,30 @@ async fn cmd_ucm_push(args: &[String]) -> Result<(), String> {
 }
 
 async fn cmd_ucm_pull(args: &[String]) -> Result<(), String> {
-    let store_dir = PathBuf::from(req_flag(args, "--store-dir")?);
-    let peer_raw = req_flag(args, "--peer-addr-json")?;
-    let branch = opt_flag(args, "--branch").unwrap_or_else(|| DEFAULT_UCM_BRANCH.to_string());
+    let ParsedUcmClientFlags {
+        store_dir,
+        peer_raw,
+        branch,
+        secret_key_file,
+        bind_profile,
+    } = parse_ucm_client_flags(args, "ucm-pull")?;
+    let secret_key = match secret_key_file {
+        Some(ref key_path) => Some(load_secret_key_file(key_path)?),
+        None => None,
+    };
     let peer_addr = parse_peer_addr(&peer_raw)?;
 
-    let report = ucm_pull_over_quic_bao(&store_dir, peer_addr, &branch).await?;
+    let report = ucm_pull_over_quic_bao_with_profile(
+        &store_dir,
+        peer_addr,
+        &branch,
+        secret_key,
+        &bind_profile,
+    )
+    .await?;
     let out = serde_json::json!({
         "status": "ucm_pulled_quic_bao",
+        "bind_profile": bind_profile.label(),
         "store_dir": store_dir.display().to_string(),
         "branch": report.branch,
         "old_head": report.old_head.as_ref().map(noble_iroh_store::core::Blake3Hex32::to_hex),
