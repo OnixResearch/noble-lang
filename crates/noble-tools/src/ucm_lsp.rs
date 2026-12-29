@@ -6,7 +6,9 @@
 //!
 //! Honest boundary: `noble ucm lsp` provides live `.nssa` diagnostics, content-addressed
 //! `#hash` / UCM path hover (including reverse-dependency callers and Pareto multi-ISA
-//! frontier entries), jump-to-definition (`noble-ucm:///`), and `workspace/symbol` search.
+//! frontier entries), jump-to-definition (`noble-ucm:///`), `workspace/symbol` search,
+//! live multi-syntax CAS projection (`noble/virtualDocument`), inline `textDocument/inlayHint`
+//! annotations, and declarative `textDocument/codeAction` commands.
 //! It always reports `execution_admitted: false`; executable RX sealing remains strictly
 //! gated by typed Gate 17 `.npkg` v3 admission.
 
@@ -15,7 +17,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
+use noble_ssa_ast::ast::{MemRegionClass, StoreWorldSsaProgram, StoreWorldStmt};
 use noble_store_core::core::{reject_duplicate_json_keys, Blake3Hex32, CoreError};
+use noble_store_core::flat_dag_store::get_store_world_prog_dag;
 use noble_store_core::fs_slot::{reject_symlink_in_path, resolve_out_dir_path};
 use noble_store_core::local_disk::{AtomicWorldRootRef, LocalOfflineStore};
 use noble_store_core::merkle_world::{
@@ -26,12 +30,15 @@ use noble_store_core::ucm_namespace::{
     UcmPath, MAX_UCM_PATH_BYTES,
 };
 use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
+use noble_verify_ext::flat_ssa_dag::DagDigest;
 use serde_json::{json, Map, Value};
 
+use crate::nfd1_view::{render_store_world_prog_view, DagViewStyle};
 use crate::ucm_cli::{
-    load_branch_snapshot, map_store_err, open_existing_store_if_present, parse_and_lower_nssa_bytes,
-    resolve_term_selector, ucm_usage_err, BranchName, UcmCliError, DEFAULT_UCM_BRANCH,
-    E_NUCM_AMBIGUOUS_HASH, E_NUCM_BRANCH_NOT_FOUND, E_NUCM_IO, E_NUCM_JSON_ENCODE, E_NUCM_STORE,
+    derive_view_fn_name, load_branch_snapshot, map_flat_err, map_store_err,
+    open_existing_store_if_present, parse_and_lower_nssa_bytes, resolve_term_selector,
+    ucm_usage_err, BranchName, UcmCliError, DEFAULT_UCM_BRANCH, E_NUCM_AMBIGUOUS_HASH,
+    E_NUCM_BRANCH_NOT_FOUND, E_NUCM_IO, E_NUCM_JSON_ENCODE, E_NUCM_STORE,
 };
 
 /// Maximum accepted LSP JSON-RPC payload size (`1 MiB`).
@@ -48,6 +55,16 @@ pub const MAX_LSP_DOC_BYTES: usize = 512 * 1024;
 pub const MAX_LSP_MESSAGES_PER_SESSION: usize = 100_000;
 /// Maximum symbols returned by a single `workspace/symbol` request.
 pub const MAX_LSP_SYMBOLS: usize = 200;
+/// Maximum inlay hints returned by a single `textDocument/inlayHint` request.
+pub const MAX_LSP_INLAY_HINTS: usize = 256;
+/// Maximum hash-prefix tokens scanned per `textDocument/inlayHint` request.
+pub const MAX_LSP_INLAY_HASH_SCANS: usize = 1024;
+/// Maximum code actions returned by a single `textDocument/codeAction` request.
+pub const MAX_LSP_CODE_ACTIONS: usize = 32;
+/// Maximum `params.context.only` kind entries accepted per `textDocument/codeAction` request.
+pub const MAX_LSP_CODE_ACTION_ONLY_KINDS: usize = 64;
+/// Maximum UTF-8 byte length accepted for each `params.context.only` kind string.
+pub const MAX_LSP_CODE_ACTION_KIND_BYTES: usize = 128;
 /// Maximum UTF-8 byte length accepted for `workspace/symbol` query strings.
 pub const MAX_LSP_QUERY_BYTES: usize = 256;
 /// Maximum UTF-8 byte length accepted for document URIs.
@@ -496,6 +513,14 @@ fn is_valid_rpc_id(val: &Value) -> bool {
     val.is_string() || val.is_number() || val.is_null()
 }
 
+fn hex_prefix8(digest: &Blake3Hex32) -> String {
+    let full = digest.to_hex();
+    match full.get(..8) {
+        Some(prefix) => prefix.to_string(),
+        None => full,
+    }
+}
+
 fn hex_prefix16(digest: &Blake3Hex32) -> String {
     let full = digest.to_hex();
     match full.get(..16) {
@@ -513,6 +538,21 @@ fn make_ucm_uri(branch: &BranchName, path: &str, dag_root: &Blake3Hex32) -> Stri
     )
 }
 
+fn make_ucm_style_uri(
+    branch: &BranchName,
+    path: &str,
+    dag_root: &Blake3Hex32,
+    style: DagViewStyle,
+) -> String {
+    format!(
+        "noble-ucm:///{}/{}#{}?style={}",
+        branch.as_str(),
+        path,
+        hex_prefix16(dag_root),
+        style.as_str()
+    )
+}
+
 fn zero_range_json() -> Value {
     json!({
         "start": { "line": 0, "character": 0 },
@@ -526,6 +566,25 @@ enum SessionAction {
     ExitUnclean,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StaticEffectTag {
+    Pure,
+    MemRead,
+    MemWrite,
+    World,
+}
+
+impl StaticEffectTag {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pure => "PURE",
+            Self::MemRead => "MEM_R",
+            Self::MemWrite => "MEM_W",
+            Self::World => "WORLD",
+        }
+    }
+}
+
 struct AnalyzedDocument {
     fn_name: String,
     arity: usize,
@@ -535,6 +594,7 @@ struct AnalyzedDocument {
     signature_digest: Blake3Hex32,
     ssa_blake3: String,
     static_stack_bytes: usize,
+    static_effect: StaticEffectTag,
 }
 
 struct OpenDocument {
@@ -734,6 +794,18 @@ impl UcmLspServer {
                 Err((code, err_code, msg)) => make_rpc_error(id, code, err_code, &msg),
             },
             "workspace/symbol" => match self.handle_workspace_symbol(params) {
+                Ok(val) => make_rpc_result(id, val),
+                Err((code, err_code, msg)) => make_rpc_error(id, code, err_code, &msg),
+            },
+            "noble/virtualDocument" => match self.handle_virtual_document(params) {
+                Ok(val) => make_rpc_result(id, val),
+                Err((code, err_code, msg)) => make_rpc_error(id, code, err_code, &msg),
+            },
+            "textDocument/inlayHint" => match self.handle_inlay_hint(params) {
+                Ok(val) => make_rpc_result(id, val),
+                Err((code, err_code, msg)) => make_rpc_error(id, code, err_code, &msg),
+            },
+            "textDocument/codeAction" => match self.handle_code_action(params) {
                 Ok(val) => make_rpc_result(id, val),
                 Err((code, err_code, msg)) => make_rpc_error(id, code, err_code, &msg),
             },
@@ -1151,6 +1223,154 @@ impl UcmLspServer {
         }
         Ok(Value::Array(symbols))
     }
+
+    fn handle_virtual_document(
+        &self,
+        params: Option<&Value>,
+    ) -> Result<Value, (i64, &'static str, String)> {
+        let raw_uri = parse_virtual_doc_params(params)?;
+        let parsed = parse_virtual_doc_uri(&raw_uri)?;
+        let Some(store) = open_existing_store_if_present(&self.store_dir)
+            .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))?
+        else {
+            return Err((
+                RPC_INVALID_PARAMS,
+                E_NUCM_BRANCH_NOT_FOUND,
+                format!(
+                    "branch `{}` not initialized in store",
+                    parsed.branch.as_str()
+                ),
+            ));
+        };
+        let (_head, snap) =
+            load_branch_snapshot(&store, &self.store_dir, &parsed.branch).map_err(|e| {
+                let rpc = if e.code == E_NUCM_BRANCH_NOT_FOUND {
+                    RPC_INVALID_PARAMS
+                } else {
+                    RPC_INTERNAL_ERROR
+                };
+                (rpc, e.code, e.message)
+            })?;
+        project_virtual_document(&store, &snap, &parsed)
+    }
+
+    fn handle_inlay_hint(
+        &self,
+        params: Option<&Value>,
+    ) -> Result<Value, (i64, &'static str, String)> {
+        let (uri, range) = parse_text_doc_range(params)?;
+        let live_opt = self
+            .load_live_store_snapshot()
+            .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))?;
+        let Some(doc) = self.docs.get(&uri) else {
+            return Ok(Value::Array(Vec::new()));
+        };
+
+        let lines: Vec<&str> = doc.text.split('\n').map(strip_trailing_cr).collect();
+        if lines.is_empty() || range.start.line >= lines.len() {
+            return Ok(Value::Array(Vec::new()));
+        }
+        let end_line = range.end.line.min(lines.len().saturating_sub(1));
+        let mut hints: Vec<Value> = Vec::new();
+        let mut emitted_fn_header = doc.analyzed.is_none();
+        let mut scans_remaining = MAX_LSP_INLAY_HASH_SCANS;
+
+        for (line_idx, line_text) in lines
+            .iter()
+            .enumerate()
+            .take(end_line.saturating_add(1))
+            .skip(range.start.line)
+        {
+            if hints.len() >= MAX_LSP_INLAY_HINTS || (emitted_fn_header && scans_remaining == 0) {
+                break;
+            }
+            if !emitted_fn_header && is_nssa_fn_header_line(line_text) {
+                emitted_fn_header = true;
+                if pos_in_range(line_idx, utf16_len(line_text), range) {
+                    if let Some(ref analyzed) = doc.analyzed {
+                        let hint = build_fn_header_inlay_hint(
+                            live_opt.as_ref(),
+                            &self.store_dir,
+                            analyzed,
+                            line_idx,
+                            line_text,
+                        )?;
+                        hints.push(hint);
+                    }
+                }
+            }
+            if hints.len() >= MAX_LSP_INLAY_HINTS {
+                break;
+            }
+            if scans_remaining > 0 {
+                if let Some((_, ref snap)) = live_opt {
+                    collect_line_hash_inlay_hints(
+                        snap,
+                        line_idx,
+                        line_text,
+                        range,
+                        &mut scans_remaining,
+                        &mut hints,
+                    );
+                }
+            }
+        }
+        Ok(Value::Array(hints))
+    }
+
+    fn handle_code_action(
+        &self,
+        params: Option<&Value>,
+    ) -> Result<Value, (i64, &'static str, String)> {
+        let parsed = parse_code_action_params(params)?;
+        let live_opt = self
+            .load_live_store_snapshot()
+            .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))?;
+        let Some(doc) = self.docs.get(&parsed.uri) else {
+            return Ok(Value::Array(Vec::new()));
+        };
+        let Some(ref analyzed) = doc.analyzed else {
+            return Ok(Value::Array(Vec::new()));
+        };
+
+        let mut actions: Vec<Value> = Vec::new();
+        match live_opt {
+            Some((_store, ref snap)) => match find_matching_term_for_buffer(snap, analyzed) {
+                Some(BufferTermMatch::ExactHash { path, binding }) => {
+                    build_exact_match_code_actions(
+                        snap,
+                        &self.branch,
+                        &path,
+                        binding,
+                        &mut actions,
+                    );
+                }
+                Some(BufferTermMatch::NameMatchDivergentHash {
+                    path,
+                    stored_dag_root,
+                }) => {
+                    actions.push(build_divergent_code_action(
+                        &self.branch,
+                        &path,
+                        &stored_dag_root,
+                        &analyzed.dag_root,
+                    ));
+                }
+                None => {
+                    actions.push(build_uncommitted_code_action(&self.branch, analyzed));
+                }
+            },
+            None => {
+                actions.push(build_uncommitted_code_action(&self.branch, analyzed));
+            }
+        }
+
+        if let Some(ref only_kinds) = parsed.only_kinds {
+            actions.retain(|act| matches_code_action_filter(act, only_kinds));
+        }
+        actions.truncate(MAX_LSP_CODE_ACTIONS);
+        Ok(Value::Array(actions))
+    }
 }
 
 fn build_initialize_result() -> Value {
@@ -1165,7 +1385,12 @@ fn build_initialize_result() -> Value {
             },
             "hoverProvider": true,
             "definitionProvider": true,
-            "workspaceSymbolProvider": true
+            "workspaceSymbolProvider": true,
+            "inlayHintProvider": true,
+            "codeActionProvider": true,
+            "experimental": {
+                "nobleVirtualDocument": true
+            }
         },
         "serverInfo": {
             "name": LSP_SERVER_NAME,
@@ -1286,6 +1511,7 @@ fn make_single_error_diagnostic(
 fn analyze_nssa_document(uri: &str, text: &str) -> (Option<AnalyzedDocument>, Vec<Value>) {
     match parse_and_lower_nssa_bytes(Path::new(uri), text.as_bytes()) {
         Ok(lowered) => {
+            let static_effect = classify_static_effect(&lowered.prog);
             let analyzed = AnalyzedDocument {
                 fn_name: lowered.prog.fn_name().to_string(),
                 arity: lowered.prog.arity(),
@@ -1295,6 +1521,7 @@ fn analyze_nssa_document(uri: &str, text: &str) -> (Option<AnalyzedDocument>, Ve
                 signature_digest: lowered.signature_digest,
                 ssa_blake3: lowered.prog.ssa_blake3().to_string(),
                 static_stack_bytes: lowered.prog.static_stack_bound_bytes(),
+                static_effect,
             };
             (Some(analyzed), Vec::new())
         }
@@ -1981,5 +2208,755 @@ fn make_hover_response(markdown: &str) -> Value {
             "kind": "markdown",
             "value": markdown,
         }
+    })
+}
+
+type RpcErr = (i64, &'static str, String);
+
+fn invalid_params(msg: impl Into<String>) -> RpcErr {
+    (RPC_INVALID_PARAMS, E_NUCM_LSP_PROTOCOL, msg.into())
+}
+
+fn saturating_u32(val: usize) -> u32 {
+    match u32::try_from(val) {
+        Ok(v) => v,
+        Err(_) => u32::MAX,
+    }
+}
+
+struct EffectAcc {
+    has_world: bool,
+    has_mem_w: bool,
+    has_mem_r: bool,
+}
+
+fn step_stmt_effect<'a>(
+    stmt: &'a StoreWorldStmt,
+    acc: &mut EffectAcc,
+    stack: &mut Vec<&'a StoreWorldStmt>,
+) {
+    match stmt {
+        StoreWorldStmt::Nop
+        | StoreWorldStmt::SetConst { dst: _, imm: _ }
+        | StoreWorldStmt::Copy { dst: _, src: _ }
+        | StoreWorldStmt::BinOp { op: _, dst: _, lhs: _, rhs: _ }
+        | StoreWorldStmt::BreakIf { cond_slot: _ } => {}
+        StoreWorldStmt::Load { rc, width: _, dst: _, base: _, idx: _ }
+        | StoreWorldStmt::LoadBE { rc, width: _, dst: _, base: _, idx: _ } => {
+            acc.has_mem_r = true;
+            match rc {
+                MemRegionClass::Ram => {}
+                MemRegionClass::MmioVolatile => {
+                    acc.has_world = true;
+                }
+            }
+        }
+        StoreWorldStmt::Store { rc, width: _, base: _, idx: _, val: _ }
+        | StoreWorldStmt::StoreBE { rc, width: _, base: _, idx: _, val: _ } => {
+            acc.has_mem_w = true;
+            match rc {
+                MemRegionClass::Ram => {}
+                MemRegionClass::MmioVolatile => {
+                    acc.has_world = true;
+                }
+            }
+        }
+        StoreWorldStmt::Call { dst: _, callee_idx: _, callee_hash: _, args: _ }
+        | StoreWorldStmt::CallSW { dst: _, callee_idx: _, callee_hash: _, args: _ } => {
+            acc.has_world = true;
+        }
+        StoreWorldStmt::IfNz { cond: _, then_body, else_body } => {
+            stack.push(else_body);
+            stack.push(then_body);
+        }
+        StoreWorldStmt::ForLoop { count_slot: _, iter_slot: _, body } => {
+            stack.push(body);
+        }
+        StoreWorldStmt::Pair(first, second) => {
+            stack.push(second);
+            stack.push(first);
+        }
+    }
+}
+
+fn classify_static_effect(prog: &StoreWorldSsaProgram) -> StaticEffectTag {
+    let mut acc = EffectAcc {
+        has_world: false,
+        has_mem_w: false,
+        has_mem_r: false,
+    };
+    let mut stack: Vec<&StoreWorldStmt> = vec![prog.body()];
+    while let Some(stmt) = stack.pop() {
+        step_stmt_effect(stmt, &mut acc, &mut stack);
+    }
+    if acc.has_world {
+        StaticEffectTag::World
+    } else if acc.has_mem_w {
+        StaticEffectTag::MemWrite
+    } else if acc.has_mem_r {
+        StaticEffectTag::MemRead
+    } else {
+        StaticEffectTag::Pure
+    }
+}
+
+fn project_virtual_document(
+    store: &LocalOfflineStore,
+    snap: &NamespaceSnapshot,
+    parsed: &ParsedVirtualDocUri,
+) -> Result<Value, RpcErr> {
+    let (resolved_path, binding, _aliases) = resolve_term_selector(snap, &parsed.selector)
+        .map_err(|e| (RPC_INVALID_PARAMS, e.code, e.message))?;
+
+    if let Some(ref hp) = parsed.expected_hash_prefix {
+        if !binding.dag_root.to_hex().starts_with(hp) {
+            return Err(invalid_params(format!(
+                "virtualDocument hash prefix `#{hp}` does not match `{resolved_path}` \
+                 dag_root `#{}`",
+                hex_prefix16(&binding.dag_root)
+            )));
+        }
+    }
+
+    let expected_root = DagDigest::parse_hex(&binding.dag_root.to_hex())
+        .map_err(map_flat_err)
+        .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))?;
+    let reconstructed = get_store_world_prog_dag(store, &binding.dag_blob, expected_root)
+        .map_err(map_store_err)
+        .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))?;
+
+    let fn_name = derive_view_fn_name(&resolved_path);
+    let projected = render_store_world_prog_view(&reconstructed, parsed.style, &fn_name)
+        .map_err(|msg| (RPC_INTERNAL_ERROR, E_NUCM_STORE, msg))?;
+
+    let canonical_uri = make_ucm_style_uri(
+        &parsed.branch,
+        &resolved_path,
+        &binding.dag_root,
+        parsed.style,
+    );
+    Ok(json!({
+        "uri": canonical_uri,
+        "branch": parsed.branch.as_str(),
+        "path": resolved_path,
+        "dag_root": binding.dag_root.to_hex(),
+        "dag_blob": binding.dag_blob.to_hex(),
+        "style": parsed.style.as_str(),
+        "languageId": dag_view_language_id(parsed.style),
+        "text": projected,
+        "readOnly": true,
+        "nonAuthoritativeView": true,
+        "execution_admitted": false,
+    }))
+}
+
+fn dag_view_language_id(style: DagViewStyle) -> &'static str {
+    match style {
+        DagViewStyle::Nssa | DagViewStyle::NssaAnnotated => "nssa",
+        DagViewStyle::Rust => "rust",
+        DagViewStyle::C => "c",
+    }
+}
+
+struct ParsedVirtualDocUri {
+    branch: BranchName,
+    selector: String,
+    expected_hash_prefix: Option<String>,
+    style: DagViewStyle,
+}
+
+fn parse_virtual_doc_params(params: Option<&Value>) -> Result<String, RpcErr> {
+    let obj = params
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid_params("`noble/virtualDocument` params must be a JSON object"))?;
+    let uri = obj
+        .get("uri")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid_params("missing string `params.uri` for `noble/virtualDocument`"))?;
+    if uri.is_empty() || uri.len() > MAX_LSP_URI_BYTES {
+        return Err(invalid_params(format!(
+            "`params.uri` length outside 1..={MAX_LSP_URI_BYTES}"
+        )));
+    }
+    Ok(uri.to_string())
+}
+
+fn validate_hex_prefix(raw: &str) -> Result<String, RpcErr> {
+    if raw.is_empty() || raw.len() > 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid_params(format!(
+            "invalid hash prefix `#{raw}` (expected 1..=64 ASCII hex digits)"
+        )));
+    }
+    Ok(raw.to_ascii_lowercase())
+}
+
+fn parse_virtual_doc_query(query: &str) -> Result<DagViewStyle, RpcErr> {
+    if query.is_empty() {
+        return Err(invalid_params(
+            "empty query string in `noble/virtualDocument` URI",
+        ));
+    }
+    let mut style_opt: Option<DagViewStyle> = None;
+    for pair in query.split('&') {
+        let Some((key, val)) = pair.split_once('=') else {
+            return Err(invalid_params(format!(
+                "malformed query parameter `{pair}` in `noble/virtualDocument` URI"
+            )));
+        };
+        if key != "style" {
+            return Err(invalid_params(format!(
+                "unsupported query parameter `{key}` in `noble/virtualDocument` URI"
+            )));
+        }
+        if style_opt.is_some() {
+            return Err(invalid_params(
+                "duplicate `style` query parameter in `noble/virtualDocument` URI",
+            ));
+        }
+        let parsed = DagViewStyle::parse(val).map_err(invalid_params)?;
+        style_opt = Some(parsed);
+    }
+    match style_opt {
+        Some(style) => Ok(style),
+        None => Ok(DagViewStyle::Nssa),
+    }
+}
+
+fn split_virtual_doc_tail(tail: &str) -> Result<(&str, Option<&str>, Option<&str>), RpcErr> {
+    let hash_count = tail.bytes().filter(|&b| b == b'#').count();
+    let query_count = tail.bytes().filter(|&b| b == b'?').count();
+    if hash_count > 1 || query_count > 1 {
+        return Err(invalid_params(
+            "`noble/virtualDocument` URI may contain at most one `#` and one `?`",
+        ));
+    }
+    let hash_pos = tail.find('#');
+    let query_pos = tail.find('?');
+    match (hash_pos, query_pos) {
+        (None, None) => Ok((tail, None, None)),
+        (Some(hp), None) => Ok((&tail[..hp], Some(&tail[hp + 1..]), None)),
+        (None, Some(qp)) => Ok((&tail[..qp], None, Some(&tail[qp + 1..]))),
+        (Some(hp), Some(qp)) if hp < qp => Ok((
+            &tail[..hp],
+            Some(&tail[hp + 1..qp]),
+            Some(&tail[qp + 1..]),
+        )),
+        (Some(hp), Some(qp)) => Ok((
+            &tail[..qp],
+            Some(&tail[hp + 1..]),
+            Some(&tail[qp + 1..hp]),
+        )),
+    }
+}
+
+fn parse_virtual_doc_uri(raw_uri: &str) -> Result<ParsedVirtualDocUri, RpcErr> {
+    let Some(rest) = raw_uri.strip_prefix("noble-ucm:///") else {
+        return Err(invalid_params(
+            "`noble/virtualDocument` URI must use `noble-ucm:///` scheme",
+        ));
+    };
+    if rest.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\') {
+        return Err(invalid_params(
+            "`noble/virtualDocument` URI contains forbidden whitespace, control, or backslash characters",
+        ));
+    }
+    let Some((raw_branch, tail)) = rest.split_once('/') else {
+        return Err(invalid_params(
+            "`noble/virtualDocument` URI must have format `noble-ucm:///<branch>/<path>`",
+        ));
+    };
+    let branch = BranchName::parse(raw_branch)
+        .map_err(|e| (RPC_INVALID_PARAMS, e.code, e.message))?;
+
+    let (raw_path, raw_hash, raw_query) = split_virtual_doc_tail(tail)?;
+    let style = match raw_query {
+        Some(q) => parse_virtual_doc_query(q)?,
+        None => DagViewStyle::Nssa,
+    };
+
+    if raw_path.is_empty() {
+        let Some(hp_raw) = raw_hash else {
+            return Err(invalid_params(
+                "`noble/virtualDocument` URI requires a UCM path or `#<hash_prefix>`",
+            ));
+        };
+        let hp = validate_hex_prefix(hp_raw)?;
+        return Ok(ParsedVirtualDocUri {
+            branch,
+            selector: format!("#{hp}"),
+            expected_hash_prefix: None,
+            style,
+        });
+    }
+
+    let path = UcmPath::parse(raw_path)
+        .map_err(map_store_err)
+        .map_err(|e| (RPC_INVALID_PARAMS, e.code, e.message))?;
+    let expected_hash_prefix = match raw_hash {
+        Some(hp_raw) => Some(validate_hex_prefix(hp_raw)?),
+        None => None,
+    };
+    Ok(ParsedVirtualDocUri {
+        branch,
+        selector: path.as_str().to_string(),
+        expected_hash_prefix,
+        style,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LspPosition {
+    line: usize,
+    character: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LspRange {
+    start: LspPosition,
+    end: LspPosition,
+}
+
+fn pos_in_range(line: usize, ch: usize, range: LspRange) -> bool {
+    (line, ch) >= (range.start.line, range.start.character)
+        && (line, ch) <= (range.end.line, range.end.character)
+}
+
+fn parse_lsp_u32_pos(obj: &Map<String, Value>, label: &str) -> Result<LspPosition, RpcErr> {
+    let line_u64 = obj
+        .get("line")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid_params(format!("`{label}.line` must be a non-negative integer")))?;
+    let char_u64 = obj.get("character").and_then(Value::as_u64).ok_or_else(|| {
+        invalid_params(format!(
+            "`{label}.character` must be a non-negative integer"
+        ))
+    })?;
+    let line_u32 = u32::try_from(line_u64)
+        .map_err(|_| invalid_params(format!("`{label}.line` exceeds u32::MAX")))?;
+    let char_u32 = u32::try_from(char_u64)
+        .map_err(|_| invalid_params(format!("`{label}.character` exceeds u32::MAX")))?;
+    let line = match usize::try_from(line_u32) {
+        Ok(v) => v,
+        Err(_) => usize::MAX,
+    };
+    let character = match usize::try_from(char_u32) {
+        Ok(v) => v,
+        Err(_) => usize::MAX,
+    };
+    Ok(LspPosition { line, character })
+}
+
+fn parse_lsp_range_field(obj: &Map<String, Value>) -> Result<LspRange, RpcErr> {
+    let range_obj = obj
+        .get("range")
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid_params("missing `params.range` object"))?;
+    let start_obj = range_obj
+        .get("start")
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid_params("missing `params.range.start` object"))?;
+    let end_obj = range_obj
+        .get("end")
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid_params("missing `params.range.end` object"))?;
+    let start = parse_lsp_u32_pos(start_obj, "params.range.start")?;
+    let end = parse_lsp_u32_pos(end_obj, "params.range.end")?;
+    if start.line > end.line || (start.line == end.line && start.character > end.character) {
+        return Err(invalid_params(
+            "`params.range.start` must not be after `params.range.end`",
+        ));
+    }
+    Ok(LspRange { start, end })
+}
+
+fn parse_text_doc_range(params: Option<&Value>) -> Result<(String, LspRange), RpcErr> {
+    let obj = params
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid_params("LSP request params must be a JSON object"))?;
+    let td = obj
+        .get("textDocument")
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid_params("missing `params.textDocument` object"))?;
+    let uri = extract_bounded_uri(td)
+        .ok_or_else(|| invalid_params("missing or oversized `params.textDocument.uri`"))?;
+    let range = parse_lsp_range_field(obj)?;
+    Ok((uri, range))
+}
+
+struct ParsedCodeActionParams {
+    uri: String,
+    only_kinds: Option<Vec<String>>,
+}
+
+fn parse_code_action_params(params: Option<&Value>) -> Result<ParsedCodeActionParams, RpcErr> {
+    let obj = params
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid_params("`textDocument/codeAction` params must be a JSON object"))?;
+    let td = obj
+        .get("textDocument")
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid_params("missing `params.textDocument` object"))?;
+    let uri = extract_bounded_uri(td)
+        .ok_or_else(|| invalid_params("missing or oversized `params.textDocument.uri`"))?;
+    let _range = parse_lsp_range_field(obj)?;
+    let ctx = obj
+        .get("context")
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid_params("missing `params.context` object"))?;
+    if let Some(diags) = ctx.get("diagnostics") {
+        if !diags.is_array() {
+            return Err(invalid_params(
+                "`params.context.diagnostics` must be a JSON array",
+            ));
+        }
+    }
+    let only_kinds = match ctx.get("only") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => {
+            if items.len() > MAX_LSP_CODE_ACTION_ONLY_KINDS {
+                return Err(invalid_params(format!(
+                    "`params.context.only` length {} exceeds MAX_LSP_CODE_ACTION_ONLY_KINDS \
+                     ({MAX_LSP_CODE_ACTION_ONLY_KINDS})",
+                    items.len()
+                )));
+            }
+            let mut kinds: Vec<String> = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item.as_str().ok_or_else(|| {
+                    invalid_params("`params.context.only` entries must be strings")
+                })?;
+                if s.len() > MAX_LSP_CODE_ACTION_KIND_BYTES {
+                    return Err(invalid_params(format!(
+                        "`params.context.only` entry byte length {} exceeds \
+                         MAX_LSP_CODE_ACTION_KIND_BYTES ({MAX_LSP_CODE_ACTION_KIND_BYTES})",
+                        s.len()
+                    )));
+                }
+                kinds.push(s.to_string());
+            }
+            Some(kinds)
+        }
+        Some(Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Object(_)) => {
+            return Err(invalid_params(
+                "`params.context.only` must be an array of strings",
+            ));
+        }
+    };
+    Ok(ParsedCodeActionParams { uri, only_kinds })
+}
+
+fn is_nssa_fn_header_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("fn ") || trimmed.starts_with("fn\t")
+}
+
+fn append_fn_header_store_context(
+    live_opt: Option<&(LocalOfflineStore, NamespaceSnapshot)>,
+    store_dir: &Path,
+    analyzed: &AnalyzedDocument,
+    parts: &mut Vec<String>,
+) -> Result<(), RpcErr> {
+    let Some((store, snap)) = live_opt else {
+        parts.push("uncommitted".to_string());
+        return Ok(());
+    };
+    match find_matching_term_for_buffer(snap, analyzed) {
+        Some(BufferTermMatch::ExactHash { path, binding }) => {
+            parts.push(path);
+            let Some(ref sid) = binding.spec_id else {
+                return Ok(());
+            };
+            let pareto = lookup_pareto_summaries(store, store_dir, sid)?;
+            if !pareto.is_empty() {
+                let isas: Vec<&str> = pareto.iter().map(|p| p.isa_tag.as_str()).collect();
+                parts.push(format!("pareto=[{}]", isas.join(",")));
+            }
+        }
+        Some(BufferTermMatch::NameMatchDivergentHash {
+            path,
+            stored_dag_root: _,
+        }) => {
+            parts.push(format!("uncommitted (diverges from {path})"));
+        }
+        None => {
+            parts.push("uncommitted".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn build_fn_header_inlay_hint(
+    live_opt: Option<&(LocalOfflineStore, NamespaceSnapshot)>,
+    store_dir: &Path,
+    analyzed: &AnalyzedDocument,
+    line_idx: usize,
+    line_text: &str,
+) -> Result<Value, RpcErr> {
+    let root8 = hex_prefix8(&analyzed.dag_root);
+    let mut parts: Vec<String> = vec![
+        format!("#{root8}"),
+        format!("arity={}", analyzed.arity),
+        format!("effect={}", analyzed.static_effect.as_str()),
+    ];
+    append_fn_header_store_context(live_opt, store_dir, analyzed, &mut parts)?;
+
+    let label = format!("  /* {} */", parts.join(" | "));
+    Ok(json!({
+        "position": {
+            "line": saturating_u32(line_idx),
+            "character": saturating_u32(utf16_len(line_text)),
+        },
+        "label": label,
+        "kind": 1,
+        "paddingLeft": true,
+    }))
+}
+
+enum HashPrefixLookup<'a> {
+    Unique {
+        path: &'a str,
+        binding: &'a TermBinding,
+    },
+    Ambiguous,
+    NotFound,
+}
+
+fn lookup_hash_prefix_in_snapshot<'a>(
+    snap: &'a NamespaceSnapshot,
+    lower_hex: &str,
+) -> HashPrefixLookup<'a> {
+    if lower_hex.is_empty()
+        || lower_hex.len() > 64
+        || !lower_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return HashPrefixLookup::NotFound;
+    }
+    let mut found: Option<(&'a str, &'a TermBinding)> = None;
+    for (path, binding) in &snap.terms {
+        let root_hex = binding.dag_root.to_hex();
+        let blob_hex = binding.dag_blob.to_hex();
+        if !root_hex.starts_with(lower_hex) && !blob_hex.starts_with(lower_hex) {
+            continue;
+        }
+        match found {
+            None => {
+                found = Some((path.as_str(), binding));
+            }
+            Some((_, first_binding)) => {
+                if binding.dag_root != first_binding.dag_root
+                    || binding.dag_blob != first_binding.dag_blob
+                {
+                    return HashPrefixLookup::Ambiguous;
+                }
+            }
+        }
+    }
+    match found {
+        Some((path, binding)) => HashPrefixLookup::Unique { path, binding },
+        None => HashPrefixLookup::NotFound,
+    }
+}
+
+fn format_hash_inlay_label(snap: &NamespaceSnapshot, lower_hex: &str) -> Option<String> {
+    match lookup_hash_prefix_in_snapshot(snap, lower_hex) {
+        HashPrefixLookup::Unique { path, binding } => {
+            let npkg_tag = if binding.npkg_v3_blob.is_some() {
+                "npkg_v3"
+            } else {
+                "no_npkg"
+            };
+            Some(format!(" /* {path} [{npkg_tag}] */"))
+        }
+        HashPrefixLookup::Ambiguous => Some(format!(" /* ambiguous #{lower_hex} */")),
+        HashPrefixLookup::NotFound => None,
+    }
+}
+
+fn collect_line_hash_inlay_hints(
+    snap: &NamespaceSnapshot,
+    line_idx: usize,
+    line_text: &str,
+    range: LspRange,
+    scans_remaining: &mut usize,
+    out: &mut Vec<Value>,
+) {
+    let mut chars = line_text.chars().peekable();
+    let mut utf16_col = 0usize;
+    let mut hex_buf = String::with_capacity(64);
+
+    while *scans_remaining > 0 && out.len() < MAX_LSP_INLAY_HINTS {
+        let Some(ch) = chars.next() else {
+            break;
+        };
+        utf16_col = utf16_col.saturating_add(ch.len_utf16());
+        if line_idx == range.end.line && utf16_col > range.end.character {
+            break;
+        }
+        if ch != '#' {
+            continue;
+        }
+        hex_buf.clear();
+        let mut hex_len = 0usize;
+        while let Some(&next_ch) = chars.peek() {
+            if !next_ch.is_ascii_hexdigit() {
+                break;
+            }
+            let _ = chars.next();
+            utf16_col = utf16_col.saturating_add(next_ch.len_utf16());
+            hex_len = hex_len.saturating_add(1);
+            if hex_buf.len() < 65 {
+                hex_buf.push(next_ch.to_ascii_lowercase());
+            }
+        }
+        let trailing_ident = chars
+            .peek()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_');
+        if trailing_ident || hex_len < 6 || hex_len > 64 {
+            continue;
+        }
+        if !pos_in_range(line_idx, utf16_col, range) {
+            continue;
+        }
+        *scans_remaining = scans_remaining.saturating_sub(1);
+        if let Some(label) = format_hash_inlay_label(snap, &hex_buf) {
+            out.push(json!({
+                "position": {
+                    "line": saturating_u32(line_idx),
+                    "character": saturating_u32(utf16_col),
+                },
+                "label": label,
+                "kind": 1,
+                "paddingLeft": true,
+            }));
+        }
+    }
+}
+
+fn make_command_code_action(
+    title: &str,
+    kind: &str,
+    command: &str,
+    arguments: Vec<Value>,
+) -> Value {
+    json!({
+        "title": title,
+        "kind": kind,
+        "command": {
+            "title": title,
+            "command": command,
+            "arguments": arguments,
+        }
+    })
+}
+
+fn build_exact_match_code_actions(
+    snap: &NamespaceSnapshot,
+    branch: &BranchName,
+    path: &str,
+    binding: &TermBinding,
+    out: &mut Vec<Value>,
+) {
+    let rust_uri = make_ucm_style_uri(branch, path, &binding.dag_root, DagViewStyle::Rust);
+    out.push(make_command_code_action(
+        "Noble UCM: Open projected Rust view",
+        "source",
+        "noble.ucm.openVirtualDocument",
+        vec![json!(rust_uri)],
+    ));
+
+    let c_uri = make_ucm_style_uri(branch, path, &binding.dag_root, DagViewStyle::C);
+    out.push(make_command_code_action(
+        "Noble UCM: Open projected C view",
+        "source",
+        "noble.ucm.openVirtualDocument",
+        vec![json!(c_uri)],
+    ));
+
+    let callers = compute_reverse_dep_callers(snap, Some(path), &binding.dag_root);
+    if !callers.is_empty() {
+        let title = format!("Noble UCM: Propagate to {} caller(s)", callers.len());
+        out.push(make_command_code_action(
+            &title,
+            "refactor",
+            "noble.ucm.propagateTerm",
+            vec![json!({
+                "branch": branch.as_str(),
+                "path": path,
+                "dag_root": binding.dag_root.to_hex(),
+                "affected_callers": callers.len(),
+                "execution_admitted": false,
+            })],
+        ));
+    }
+
+    if let Some(ref sid) = binding.spec_id {
+        out.push(make_command_code_action(
+            "Noble UCM: Resolve Pareto ISA frontier",
+            "source",
+            "noble.ucm.resolvePareto",
+            vec![json!({
+                "branch": branch.as_str(),
+                "path": path,
+                "spec_id": sid.to_hex(),
+                "execution_admitted": false,
+            })],
+        ));
+    }
+}
+
+fn build_divergent_code_action(
+    branch: &BranchName,
+    path: &str,
+    stored_dag_root: &Blake3Hex32,
+    new_dag_root: &Blake3Hex32,
+) -> Value {
+    let title = format!("Noble UCM: Update `{path}` in store (hash diverged)");
+    make_command_code_action(
+        &title,
+        "quickfix",
+        "noble.ucm.updateTerm",
+        vec![json!({
+            "branch": branch.as_str(),
+            "path": path,
+            "old_dag_root": stored_dag_root.to_hex(),
+            "new_dag_root": new_dag_root.to_hex(),
+            "execution_admitted": false,
+        })],
+    )
+}
+
+fn build_uncommitted_code_action(branch: &BranchName, analyzed: &AnalyzedDocument) -> Value {
+    let suggested_path = match UcmPath::parse(&analyzed.fn_name) {
+        Ok(p) => p.as_str().to_string(),
+        Err(_) => analyzed.fn_name.to_ascii_lowercase(),
+    };
+    let title = format!("Noble UCM: Add `{}` to store", analyzed.fn_name);
+    make_command_code_action(
+        &title,
+        "quickfix",
+        "noble.ucm.addTerm",
+        vec![json!({
+            "branch": branch.as_str(),
+            "suggested_path": suggested_path,
+            "dag_root": analyzed.dag_root.to_hex(),
+            "execution_admitted": false,
+        })],
+    )
+}
+
+fn matches_code_action_filter(action: &Value, only_kinds: &[String]) -> bool {
+    if only_kinds.is_empty() {
+        return true;
+    }
+    let Some(kind) = action.get("kind").and_then(Value::as_str) else {
+        return false;
+    };
+    only_kinds.iter().any(|allowed| {
+        kind == allowed.as_str()
+            || kind
+                .strip_prefix(allowed.as_str())
+                .is_some_and(|rest| rest.starts_with('.'))
     })
 }

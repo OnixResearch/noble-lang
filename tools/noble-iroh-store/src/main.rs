@@ -95,7 +95,9 @@ fn print_usage() {
            ucm-serve            Bind a loopback Iroh QUIC + 4 KiB Bao UCM server (`noble-ucm-sync/v1`) for --store-dir [--read-only | --allow-push-peer <id>] [--max-requests <N>]\n\
            ucm-push             Delta-push verified UCM branch closure over live Iroh QUIC + 4 KiB Bao from --store-dir to --peer-addr-json [--branch main] [--secret-key-file <PATH>]\n\
            ucm-pull             Delta-pull verified UCM branch closure over live Iroh QUIC + 4 KiB Bao from --peer-addr-json into --store-dir [--branch main]\n\
-           ucm-remote-exec      Pull & verify a term's NFD1 + .npkg v3 closure over Iroh QUIC + 4 KiB Bao (--term <path|#hash>, [--isa --step-bound --stack-bytes], execution_admitted=false)\n\n\
+           ucm-remote-exec      Pull & verify a term's NFD1 + .npkg v3 closure over Iroh QUIC + 4 KiB Bao (--term <path|#hash>, [--isa --step-bound --stack-bytes], execution_admitted=false)\n\
+           ucm-remote-compute   Pull & verify a term's closure over live Iroh QUIC + 4 KiB Bao (--verify-only); Gate-17 SpecHandle RX admission & teleport require consumer-owned NpkgV3AdmissionPolicy via library API\n\
+           ucm-cache-sync       Sync content-addressed NPC1 proof/fuzz/test cache receipts over live Iroh QUIC + 4 KiB Bao\n\n\
          Verification Modes (--verify-mode):\n\
            npkg         (DEFAULT) `noble-witness-check verify-npkg --require-replayed`\n\
            option-b     `noble-witness-check verify-option-b-export --nonvacuous-theorem ... --live-replay` (consumer-owned certification)\n",
@@ -4348,6 +4350,8 @@ async fn main() {
         "ucm-push" => cmd_ucm_push(rest).await,
         "ucm-pull" => cmd_ucm_pull(rest).await,
         "ucm-remote-exec" => cmd_ucm_remote_exec(rest).await,
+        "ucm-remote-compute" => noble_iroh_store::ucm_remote_compute::cmd_ucm_remote_compute(rest).await,
+        "ucm-cache-sync" => noble_iroh_store::ucm_cache_sync::cmd_ucm_cache_sync(rest).await,
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())

@@ -174,7 +174,17 @@ usage: noble ucm <subcommand> [args...]
   noble ucm equiv-register --lhs <path|#hash> --rhs <path|#hash> --proof-blob <hex64> --store <dir> [--dep-cut-mask <u64>] [--branch main] [--json]
       Record an unverified CAS-blob equivalence advisory edge in the store Pareto/E-graph index.
   noble ucm lsp --store <dir> [--branch main]
-      Start the bounded stdio JSON-RPC 2.0 Language Server Protocol daemon over the content-addressed UCM store.";
+      Start the bounded stdio JSON-RPC 2.0 Language Server Protocol daemon over the content-addressed UCM store.
+  noble ucm cutoff-check <path|#hash> --store <dir> [--branch main] [--max-callee-stack <B>] [--json]
+      Inspect which callers qualify for kernel-verified abstract-spec zero-reproof cutoff vs concrete reproof.
+  noble ucm cache-put --store <dir> --kind <proof|fuzz|test> --dag-root <hex64> [flags...] [--json]
+      Store a verified content-addressed NPC1 proof, silicon-fuzz, or pure-test cache receipt in the store HAMT.
+  noble ucm cache-get --store <dir> --kind <proof|fuzz|test> --dag-root <hex64> [flags...] [--json]
+      Look up a content-addressed NPC1 verification/test cache receipt by exact canonical key.
+  noble ucm cache-stats --store <dir> [--json]
+      Inspect content-addressed NPC1 proof/fuzz/test cache root and entry counts.
+  noble ucm effects [path|#hash] --store <dir> [--branch main] [--max-effect <mask>] [--min-ct <0..2>] [--pure] [--json]
+      Derive static NFD1 capability/effect masks and query or verify transitive capability attenuation.";
 
 /// Closed output format selector for `noble ucm`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -344,6 +354,11 @@ pub fn run_ucm_cli(args: &[String]) -> Result<(), UcmCliError> {
         "resolve" => crate::ucm_propagate_cli::run_ucm_resolve_cli(rest),
         "equiv-register" => crate::ucm_propagate_cli::run_ucm_equiv_register_cli(rest),
         "lsp" => crate::ucm_lsp::run_ucm_lsp_cli(rest),
+        "cutoff-check" => crate::ucm_cutoff_cli::run_ucm_cutoff_check_cli(rest),
+        "cache-put" => crate::ucm_cache_cli::run_ucm_cache_put_cli(rest),
+        "cache-get" => crate::ucm_cache_cli::run_ucm_cache_get_cli(rest),
+        "cache-stats" => crate::ucm_cache_cli::run_ucm_cache_stats_cli(rest),
+        "effects" => crate::ucm_effects_cli::run_ucm_effects_cli(rest),
         other => {
             eprintln!("{UCM_CLI_USAGE}");
             Err(ucm_usage_err(format!(

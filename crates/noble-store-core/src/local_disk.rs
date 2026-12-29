@@ -1958,58 +1958,68 @@ pub struct UcmBranchHeadLock {
     _file: fs::File,
 }
 
+fn acquire_exclusive_flock_file(
+    lock_path: &Path,
+    label: &str,
+    timeout_code: &str,
+) -> Result<fs::File, CoreError> {
+    reject_symlink_dest(lock_path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+        opts.custom_flags(crate::fs_slot::o_nofollow_flag());
+    }
+    let file = opts.open(lock_path).map_err(|e| {
+        CoreError::Transport(format!("open {label} `{}`: {e}", lock_path.display()))
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        CoreError::Transport(format!("fstat {label} `{}`: {e}", lock_path.display()))
+    })?;
+    require_regular_non_symlink_dest(&meta, lock_path, label)?;
+
+    for attempt in 0..=UCM_BRANCH_LOCK_MAX_RETRIES {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) => {
+                if attempt == UCM_BRANCH_LOCK_MAX_RETRIES {
+                    return Err(CoreError::Transport(format!(
+                        "{timeout_code}: timed out acquiring `{}`",
+                        lock_path.display()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(fs::TryLockError::Error(e)) => {
+                return Err(CoreError::Transport(format!(
+                    "flock {label} `{}`: {e}",
+                    lock_path.display()
+                )));
+            }
+        }
+    }
+    Err(CoreError::Transport(format!(
+        "{timeout_code}: failed acquiring `{}`",
+        lock_path.display()
+    )))
+}
+
 impl UcmBranchHeadLock {
     pub fn acquire(store_dir: &Path, branch: &UcmBranchName) -> Result<Self, CoreError> {
         let store_root = resolve_out_dir_path(store_dir)?;
         let branches_dir = ensure_hardened_dir(&store_root.join("ucm-branches"))?;
         let lock_path = branches_dir.join(format!(".{}.lock", branch.as_str()));
-        reject_symlink_dest(&lock_path)?;
-
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true);
-        #[cfg(unix)]
-        {
-            opts.mode(0o600);
-            opts.custom_flags(crate::fs_slot::o_nofollow_flag());
-        }
-        let file = opts.open(&lock_path).map_err(|e| {
-            CoreError::Transport(format!("open branch lock `{}`: {e}", lock_path.display()))
-        })?;
-        let meta = file.metadata().map_err(|e| {
-            CoreError::Transport(format!("fstat branch lock `{}`: {e}", lock_path.display()))
-        })?;
-        require_regular_non_symlink_dest(&meta, &lock_path, "ucm branch lock")?;
-
-        for attempt in 0..=UCM_BRANCH_LOCK_MAX_RETRIES {
-            match file.try_lock() {
-                Ok(()) => {
-                    return Ok(Self {
-                        store_root,
-                        branch: branch.clone(),
-                        _file: file,
-                    });
-                }
-                Err(fs::TryLockError::WouldBlock) => {
-                    if attempt == UCM_BRANCH_LOCK_MAX_RETRIES {
-                        return Err(CoreError::Transport(format!(
-                            "E_UCM_BRANCH_LOCK_TIMEOUT: timed out acquiring `{}`",
-                            lock_path.display()
-                        )));
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(fs::TryLockError::Error(e)) => {
-                    return Err(CoreError::Transport(format!(
-                        "flock branch lock `{}`: {e}",
-                        lock_path.display()
-                    )));
-                }
-            }
-        }
-        Err(CoreError::Transport(format!(
-            "E_UCM_BRANCH_LOCK_TIMEOUT: failed acquiring `{}`",
-            lock_path.display()
-        )))
+        let file = acquire_exclusive_flock_file(
+            &lock_path,
+            "ucm branch lock",
+            "E_UCM_BRANCH_LOCK_TIMEOUT",
+        )?;
+        Ok(Self {
+            store_root,
+            branch: branch.clone(),
+            _file: file,
+        })
     }
 
     /// Atomically write `<store_root>/ucm-branches/<branch>.head` using this bound lock witness.
@@ -2018,6 +2028,80 @@ impl UcmBranchHeadLock {
         let payload = format!("{}\n", digest.to_hex());
         write_file_atomic_nofollow(&path, payload.as_bytes())
     }
+}
+
+/// Kernel-enforced `flock(2)` exclusive lock bound to `<store>/ucm-proof-cache.root`.
+pub struct ProofCacheRootLock {
+    store_root: PathBuf,
+    _file: fs::File,
+}
+
+fn proof_cache_root_path(store_root: &Path) -> Result<PathBuf, CoreError> {
+    let full = store_root.join("ucm-proof-cache.root");
+    reject_symlink_in_path(&full, true)?;
+    Ok(full)
+}
+
+impl ProofCacheRootLock {
+    /// Acquire `<store>/.ucm-proof-cache.lock` exclusively (ensuring `<store>` exists).
+    pub fn acquire(store_dir: &Path) -> Result<Self, CoreError> {
+        let store_root = resolve_out_dir_path(store_dir)?;
+        let hardened = ensure_hardened_dir(&store_root)?;
+        let lock_path = hardened.join(".ucm-proof-cache.lock");
+        let file = acquire_exclusive_flock_file(
+            &lock_path,
+            "ucm proof cache lock",
+            "E_NPC1_CACHE_LOCK_TIMEOUT",
+        )?;
+        Ok(Self {
+            store_root: hardened,
+            _file: file,
+        })
+    }
+
+    /// Acquire `<store>/.ucm-proof-cache.lock` strictly inside an already-existing store directory.
+    pub fn acquire_existing(store_dir: &Path) -> Result<Self, CoreError> {
+        let store_root = resolve_out_dir_path(store_dir)?;
+        verify_existing_dir_no_symlinks(&store_root)?;
+        let lock_path = store_root.join(".ucm-proof-cache.lock");
+        let file = acquire_exclusive_flock_file(
+            &lock_path,
+            "ucm proof cache lock",
+            "E_NPC1_CACHE_LOCK_TIMEOUT",
+        )?;
+        Ok(Self {
+            store_root,
+            _file: file,
+        })
+    }
+
+    /// Read `<store_root>/ucm-proof-cache.root` under this held lock witness.
+    pub fn read_root(&self) -> Result<Option<Blake3Hex32>, CoreError> {
+        read_proof_cache_root_file(&self.store_root)
+    }
+
+    /// Atomically write `<store_root>/ucm-proof-cache.root` under this held lock witness.
+    pub fn write_root(&self, digest: &Blake3Hex32) -> Result<(), CoreError> {
+        let path = proof_cache_root_path(&self.store_root)?;
+        let payload = format!("{}\n", digest.to_hex());
+        write_file_atomic_nofollow(&path, payload.as_bytes())
+    }
+}
+
+/// Read `<store>/ucm-proof-cache.root` using `O_NOFOLLOW` if present.
+pub fn read_proof_cache_root_file(store_dir: &Path) -> Result<Option<Blake3Hex32>, CoreError> {
+    let store_root = resolve_out_dir_path(store_dir)?;
+    let path = proof_cache_root_path(&store_root)?;
+    let raw = match read_regular_file_nofollow_if_present(&path, MAX_UCM_BRANCH_HEAD_FILE_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(map_read_err(&path, e)),
+    };
+    let text = std::str::from_utf8(&raw).map_err(|e| {
+        CoreError::InvalidDigest(format!("cache root `{}` invalid UTF-8: {e}", path.display()))
+    })?;
+    let digest = Blake3Hex32::parse_hex(text.trim())?;
+    Ok(Some(digest))
 }
 
 fn ucm_branch_head_path(store_dir: &Path, branch: &UcmBranchName) -> Result<PathBuf, CoreError> {

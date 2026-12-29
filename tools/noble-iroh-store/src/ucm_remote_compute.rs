@@ -1,0 +1,2760 @@
+#![forbid(unsafe_code)]
+//! Live Gate-17 Verified Remote Compute & 64-Byte Linear Continuation Teleport over Iroh QUIC + 4 KiB Bao.
+//!
+//! Strictly outside Noble's Trusted Computing Base (`noble-pcc`, `noble-pcc-core`,
+//! `noble-witness-check`, `noble-ssa`):
+//! - Delegates `.npkg` v3 Gate-17 admission and Verus W^X RX sealing strictly through
+//!   `noble_embed::spec_hotswap::SpecHandle` + `RevocableInMemoryExecPort`.
+//! - Enforces 64-byte POD linear single-use continuation tokens (`NCON`) with cryptographic
+//!   BLAKE3 integrity tags bound to `(spec_id, dag_root)` and zero split-brain consumption.
+//! - Enforces loopback-only Iroh QUIC (`ALPN = b"noble-ucm-compute/v1"`) with bounded
+//!   connections, streams, per-peer quotas, idle/stream timeouts, and fail-closed JSON decoding.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
+use noble_embed::spec_hotswap::{
+    verify_bao_stream_4k_incremental, FrozenSpecId, RevocableInMemoryExecPort, SpecBaoChunkPacket,
+    SpecBaoStream, SpecHandle, SpecHotSwapReceipt, E_BAO_LENGTH_MISMATCH, E_BAO_ROOT_MISMATCH,
+    E_SPEC_HOTSWAP_ABI_MISMATCH, E_SPEC_HOTSWAP_CONTRACT_MISMATCH, E_SPEC_HOTSWAP_FUEL_WIDENED,
+    E_SPEC_HOTSWAP_SPEC_ID_MISMATCH, E_SPEC_HOTSWAP_STACK_WIDENED,
+};
+use noble_store_core::core::{reject_duplicate_json_keys, Blake3Hex32, MAX_BUNDLE_BYTES};
+use noble_store_core::local_disk::UcmBranchName;
+use noble_store_core::ucm_namespace::UcmPath;
+use noble_verify_core::lean_kernel_nostd::{
+    BaseEnvCheckpoint, DeltaCodeBinding, KernelCheckLimits,
+};
+use noble_verify_core::npkg_v3_core::{
+    NpkgV3AdmissionPolicy, NpkgV3Auth, ReleaseKeyCustodyProfile,
+};
+use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
+use noble_verify_core::pqc_lms::{
+    ct_root_eq, HssPublicKey, HssSignature, LmsPublicKey, LmsSignature,
+};
+use noble_verify_ext::vcgen_refine_pipeline::refinements::RefinementCalleeContract;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::task::{JoinHandle, JoinSet};
+
+use crate::bao_stream_verify::{chunk_count_for_len, BaoEncodedStream};
+use crate::iroh_transport::{
+    bind_loopback_endpoint_with_key, ensure_stream_eof, read_bounded_payload, read_exact_chunked,
+    write_frame, PerPeerStreamGuard, PerPeerStreamLimiter, MAX_CONCURRENT_CONNS_PER_PEER,
+    MAX_PEER_NODE_CONCURRENT_CONNS, MAX_PEER_NODE_CONCURRENT_STREAMS, MAX_STREAMS_PER_PEER,
+};
+use crate::ucm_sync::{
+    ucm_remote_exec_over_quic_bao, RemoteExecMode, DEFAULT_UCM_BRANCH,
+};
+
+/// ALPN protocol identifier for live Gate-17 verified remote compute & continuation teleport.
+pub const NOBLE_UCM_COMPUTE_ALPN: &[u8] = b"noble-ucm-compute/v1";
+
+/// Exact wire byte length of a 64-byte POD linear continuation token.
+pub const LINEAR_CONT_TOKEN_BYTES: usize = 64;
+
+/// 4-byte ASCII magic header for Noble linear continuation tokens.
+pub const LINEAR_CONT_MAGIC: [u8; 4] = *b"NCON";
+
+/// Current wire version for 64-byte linear continuation tokens.
+pub const LINEAR_CONT_VERSION_V1: u8 = 1;
+
+/// Wire state flag denoting a suspended linear continuation.
+pub const LINEAR_CONT_STATE_SUSPENDED: u8 = 1;
+
+/// Hard upper bound on tracked linear continuations in [`LinearContinuationTable`].
+pub const MAX_TRACKED_CONTINUATIONS: usize = 4096;
+
+/// Hard wire cap on inbound `TeleportContinuation` request envelopes (20 MiB).
+pub const MAX_COMPUTE_WIRE_REQ_BYTES: usize = 20 * 1024 * 1024;
+
+/// Hard wire cap on `TeleportResumeAck` response envelopes (128 KiB).
+pub const MAX_COMPUTE_WIRE_RESP_BYTES: usize = 128 * 1024;
+
+/// Strict wall-clock timeout enforced on each remote compute QUIC bi-stream.
+pub const COMPUTE_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Strict idle timeout enforced on open inbound QUIC connections waiting for `accept_bi()`.
+pub const COMPUTE_CONN_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Hard cap on accepted bi-streams per single QUIC connection.
+pub const MAX_COMPUTE_STREAMS_PER_CONN: usize = 1024;
+
+/// Hard cap on per-slot revocable W^X executable memory pool bytes (1 MiB).
+pub const MAX_REMOTE_EXEC_MEM_BYTES: usize = 1024 * 1024;
+
+/// Hard cap on `--peer-addr-json` CLI argument byte length (64 KiB).
+pub const MAX_CLI_PEER_ADDR_JSON_BYTES: usize = 64 * 1024;
+
+/// Honest W^X backend identifier reported in [`TeleportResumeAck::wx_backend`].
+pub const REMOTE_COMPUTE_WX_BACKEND: &str = "simulated_revocable_wx_port";
+
+/// Honest step transition identifier reported in [`TeleportResumeAck::step_transition_kind`].
+pub const REMOTE_COMPUTE_STEP_TRANSITION_KIND: &str =
+    "deterministic_reference_gated_by_spechandle";
+
+/// Wire frame kind byte for `TeleportContinuation` requests.
+pub const COMPUTE_REQ_KIND_TELEPORT: u8 = 0x01;
+
+/// Wire frame status byte for successful remote compute responses.
+pub const COMPUTE_RESP_STATUS_OK: u8 = 0x00;
+
+/// Wire frame status byte for fail-closed remote compute errors.
+pub const COMPUTE_RESP_STATUS_ERR: u8 = 0x01;
+
+/// Fail-closed error code: malformed 64-byte linear continuation token header or encoding.
+pub const E_CONT_INVALID_TOKEN: &str = "E_CONT_INVALID_TOKEN";
+
+/// Fail-closed error code: 64-byte continuation token failed cryptographic integrity verification.
+pub const E_CONT_TAMPERED: &str = "E_CONT_TAMPERED";
+
+/// Fail-closed error code: linear continuation already teleported or consumed (zero split-brain).
+pub const E_CONT_ALREADY_CONSUMED: &str = "E_CONT_ALREADY_CONSUMED";
+
+/// Fail-closed error code: continuation table reached `MAX_TRACKED_CONTINUATIONS`.
+pub const E_CONT_CAPACITY_EXCEEDED: &str = "E_CONT_CAPACITY_EXCEEDED";
+
+/// Fail-closed error code: attempted teleport of an unknown or non-suspended continuation.
+pub const E_CONT_UNKNOWN_TOKEN: &str = "E_CONT_UNKNOWN_TOKEN";
+
+/// Fail-closed error code: requested target step precedes suspended step index.
+pub const E_CONT_STEP_REGRESSION: &str = "E_CONT_STEP_REGRESSION";
+
+/// Fail-closed error code: non-loopback or relay-bearing peer address rejected (Gate 5).
+pub const E_COMPUTE_NON_LOOPBACK_PEER: &str = "E_COMPUTE_NON_LOOPBACK_PEER";
+
+/// Fail-closed error code: wire request or response exceeded hard byte cap.
+pub const E_COMPUTE_WIRE_LIMIT_EXCEEDED: &str = "E_COMPUTE_WIRE_LIMIT_EXCEEDED";
+
+/// Fail-closed error code: remote peer returned inconsistent or tampered compute response.
+pub const E_COMPUTE_REMOTE_TAMPER: &str = "E_COMPUTE_REMOTE_TAMPER";
+
+/// Fail-closed error code: requested step delta exceeds consumer fuel bound.
+pub const E_COMPUTE_FUEL_EXCEEDED: &str = "E_COMPUTE_FUEL_EXCEEDED";
+
+/// Fail-closed error code: contract stack bound exceeds consumer stack ceiling.
+pub const E_COMPUTE_STACK_EXCEEDED: &str = "E_COMPUTE_STACK_EXCEEDED";
+
+/// Fail-closed error code: inbound peer EndpointId is not in `policy.allowed_source_peers`.
+pub const E_COMPUTE_PEER_UNAUTHORIZED: &str = "E_COMPUTE_PEER_UNAUTHORIZED";
+
+/// Fail-closed error code: wire request branch or term_path disagrees with consumer-pinned policy.
+pub const E_COMPUTE_POLICY_MISMATCH: &str = "E_COMPUTE_POLICY_MISMATCH";
+
+const MAX_COMPUTE_TRACKED_STREAM_PEERS: usize = 512;
+const LINEAR_CONT_TAG_DOMAIN: &[u8] = b"noble-linear-cont/v1\0";
+const LINEAR_CONT_DIGEST_DOMAIN: &[u8] = b"noble-linear-cont-digest/v1\0";
+const COMPUTE_STEP_DOMAIN: &[u8] = b"noble-ucm-compute-step/v1\0";
+const COMPUTE_ACK_DOMAIN: &[u8] = b"noble-ucm-compute-ack/v1\0";
+const CLI_GATE17_BOUNDARY_NOTE: &str =
+    "Closure verified over Iroh QUIC + 4 KiB Bao; Gate-17 executable RX admission requires a \
+     consumer-owned NpkgV3AdmissionPolicy + noble-embed SpecHandle (not supplied on CLI).";
+
+// ---------------------------------------------------------------------------
+// 64-Byte POD Linear Continuation Token & Linear Single-Use Consumption Table
+// ---------------------------------------------------------------------------
+
+/// Origin ISA tag encoded in byte `[5]` of a 64-byte [`LinearContinuationToken`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum ContinuationIsaTag {
+    X86_64 = 1,
+    Aarch64 = 2,
+    Wasm32 = 3,
+    Riscv64 = 4,
+}
+
+impl ContinuationIsaTag {
+    /// Encode as the canonical 1-byte wire tag.
+    #[must_use]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::X86_64 => 1,
+            Self::Aarch64 => 2,
+            Self::Wasm32 => 3,
+            Self::Riscv64 => 4,
+        }
+    }
+
+    /// Decode strictly from a 1-byte wire tag.
+    pub const fn from_u8(raw: u8) -> Result<Self, &'static str> {
+        match raw {
+            1 => Ok(Self::X86_64),
+            2 => Ok(Self::Aarch64),
+            3 => Ok(Self::Wasm32),
+            4 => Ok(Self::Riscv64),
+            _ => Err(E_CONT_INVALID_TOKEN),
+        }
+    }
+
+    /// Return the ISA tag for the host architecture compiling this binary.
+    #[must_use]
+    pub const fn host_native() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        {
+            Self::Aarch64
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            Self::Riscv64
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self::Wasm32
+        }
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "wasm32"
+        )))]
+        {
+            Self::X86_64
+        }
+    }
+}
+
+fn ct_eq_8(lhs: &[u8; 8], rhs: &[u8; 8]) -> bool {
+    let mut diff = 0u8;
+    let mut idx = 0usize;
+    while idx < 8 {
+        diff |= lhs[idx] ^ rhs[idx];
+        idx = idx.saturating_add(1);
+    }
+    diff == 0
+}
+
+fn prefix_8(digest: &[u8; 32]) -> [u8; 8] {
+    [
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]
+}
+
+/// Consumer-pinned cryptographic binding context for 64-byte linear continuation tokens.
+#[derive(Clone, Copy, Debug)]
+pub struct ContinuationBinding<'a> {
+    pub mac_key: &'a [u8; 32],
+    pub spec_id: &'a [u8; 32],
+    pub dag_root: &'a [u8; 32],
+    pub branch: &'a str,
+    pub term_path: &'a str,
+}
+
+fn compute_continuation_tag(
+    body_56: &[u8; 56],
+    binding: &ContinuationBinding<'_>,
+) -> [u8; 8] {
+    let ContinuationBinding {
+        mac_key,
+        spec_id,
+        dag_root,
+        branch,
+        term_path,
+    } = binding;
+    let mut hasher = blake3::Hasher::new_keyed(mac_key);
+    hasher.update(LINEAR_CONT_TAG_DOMAIN);
+    hasher.update(body_56);
+    hasher.update(*spec_id);
+    hasher.update(*dag_root);
+    hasher.update(&(branch.len() as u64).to_le_bytes());
+    hasher.update(branch.as_bytes());
+    hasher.update(&(term_path.len() as u64).to_le_bytes());
+    hasher.update(term_path.as_bytes());
+    let digest = hasher.finalize();
+    prefix_8(digest.as_bytes())
+}
+
+fn compute_token_digest_32(raw: &[u8; LINEAR_CONT_TOKEN_BYTES]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(LINEAR_CONT_DIGEST_DOMAIN);
+    hasher.update(raw);
+    *hasher.finalize().as_bytes()
+}
+
+/// Exact 64-byte POD linear continuation token (`NCON`).
+///
+/// Move-only linear handle (intentionally implements neither `Clone` nor `Copy`) whose fields are
+/// private so external callers cannot forge unauthenticated tokens:
+///
+/// ```compile_fail,E0451
+/// use noble_iroh_store::ucm_remote_compute::{ContinuationIsaTag, LinearContinuationToken};
+/// let _forged = LinearContinuationToken {
+///     version: 1,
+///     isa_origin: ContinuationIsaTag::X86_64,
+///     state_flags: 1,
+///     spec_id_prefix: [0u8; 8],
+///     dag_root_prefix: [0u8; 8],
+///     step_index: 0,
+///     acc0: 0,
+///     acc1: 0,
+///     nonce: 1,
+///     integrity_tag: [0u8; 8],
+/// };
+/// ```
+///
+/// Layout (`LINEAR_CONT_TOKEN_BYTES == 64`):
+/// - `[0..4]`: magic `b"NCON"`
+/// - `[4]`: version (`1u8`)
+/// - `[5]`: `isa_origin_tag` (`1=x86_64`, `2=aarch64`, `3=wasm32`, `4=riscv64`)
+/// - `[6]`: `state_flags` (`1=SUSPENDED`)
+/// - `[7]`: `reserved` (`0u8`)
+/// - `[8..16]`: `spec_id_prefix` (first 8 bytes of `FrozenSpecId`)
+/// - `[16..24]`: `dag_root_prefix` (first 8 bytes of `dag_root`)
+/// - `[24..32]`: `step_index: u64` (LE)
+/// - `[32..40]`: `acc0: u64` (LE)
+/// - `[40..48]`: `acc1: u64` (LE)
+/// - `[48..56]`: `nonce: u64` (LE)
+/// - `[56..64]`: `integrity_tag` (first 8 bytes of keyed BLAKE3 MAC)
+#[derive(Debug, PartialEq, Eq)]
+pub struct LinearContinuationToken {
+    version: u8,
+    isa_origin: ContinuationIsaTag,
+    state_flags: u8,
+    spec_id_prefix: [u8; 8],
+    dag_root_prefix: [u8; 8],
+    step_index: u64,
+    acc0: u64,
+    acc1: u64,
+    nonce: u64,
+    integrity_tag: [u8; 8],
+}
+
+impl LinearContinuationToken {
+    /// Mint a fresh keyed-MAC 64-byte suspended continuation token bound to
+    /// `(mac_key, spec_id, dag_root, branch, term_path)`.
+    #[must_use]
+    pub fn mint(
+        binding: &ContinuationBinding<'_>,
+        isa_origin: ContinuationIsaTag,
+        step_index: u64,
+        acc0: u64,
+        acc1: u64,
+        nonce: u64,
+    ) -> Self {
+        let spec_id_prefix = prefix_8(binding.spec_id);
+        let dag_root_prefix = prefix_8(binding.dag_root);
+        let body_56 = encode_continuation_body_56(&ContinuationBodyFields {
+            version: LINEAR_CONT_VERSION_V1,
+            isa_origin,
+            state_flags: LINEAR_CONT_STATE_SUSPENDED,
+            spec_id_prefix: &spec_id_prefix,
+            dag_root_prefix: &dag_root_prefix,
+            step_index,
+            acc0,
+            acc1,
+            nonce,
+        });
+        let integrity_tag = compute_continuation_tag(&body_56, binding);
+        Self {
+            version: LINEAR_CONT_VERSION_V1,
+            isa_origin,
+            state_flags: LINEAR_CONT_STATE_SUSPENDED,
+            spec_id_prefix,
+            dag_root_prefix,
+            step_index,
+            acc0,
+            acc1,
+            nonce,
+            integrity_tag,
+        }
+    }
+
+    #[must_use]
+    pub const fn version(&self) -> u8 {
+        self.version
+    }
+
+    #[must_use]
+    pub const fn isa_origin(&self) -> ContinuationIsaTag {
+        self.isa_origin
+    }
+
+    #[must_use]
+    pub const fn state_flags(&self) -> u8 {
+        self.state_flags
+    }
+
+    #[must_use]
+    pub const fn spec_id_prefix(&self) -> &[u8; 8] {
+        &self.spec_id_prefix
+    }
+
+    #[must_use]
+    pub const fn dag_root_prefix(&self) -> &[u8; 8] {
+        &self.dag_root_prefix
+    }
+
+    #[must_use]
+    pub const fn step_index(&self) -> u64 {
+        self.step_index
+    }
+
+    #[must_use]
+    pub const fn acc0(&self) -> u64 {
+        self.acc0
+    }
+
+    #[must_use]
+    pub const fn acc1(&self) -> u64 {
+        self.acc1
+    }
+
+    #[must_use]
+    pub const fn nonce(&self) -> u64 {
+        self.nonce
+    }
+
+    #[must_use]
+    pub const fn integrity_tag(&self) -> &[u8; 8] {
+        &self.integrity_tag
+    }
+
+    /// Serialize into the exact 64-byte POD wire representation.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; LINEAR_CONT_TOKEN_BYTES] {
+        let body_56 = encode_continuation_body_56(&ContinuationBodyFields {
+            version: self.version,
+            isa_origin: self.isa_origin,
+            state_flags: self.state_flags,
+            spec_id_prefix: &self.spec_id_prefix,
+            dag_root_prefix: &self.dag_root_prefix,
+            step_index: self.step_index,
+            acc0: self.acc0,
+            acc1: self.acc1,
+            nonce: self.nonce,
+        });
+        let mut out = [0u8; LINEAR_CONT_TOKEN_BYTES];
+        out[0..56].copy_from_slice(&body_56);
+        out[56..64].copy_from_slice(&self.integrity_tag);
+        out
+    }
+
+    /// Serialize the 64-byte token as 128 lowercase hex characters.
+    #[must_use]
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.to_bytes())
+    }
+
+    /// Decode and cryptographically verify a 64-byte token against consumer-pinned `binding`.
+    /// Fails closed on any structural or bit-level tamper.
+    pub fn decode_verified(
+        raw: &[u8; LINEAR_CONT_TOKEN_BYTES],
+        binding: &ContinuationBinding<'_>,
+    ) -> Result<Self, String> {
+        let (version, isa_origin, state_flags) = validate_token_header(raw)?;
+        let wire_tag = verify_token_integrity_tag(raw, binding)?;
+        let (spec_id_prefix, dag_root_prefix) =
+            verify_token_prefixes(raw, binding.spec_id, binding.dag_root)?;
+        let (step_index, acc0, acc1, nonce) = parse_token_u64_fields(raw);
+        Ok(Self {
+            version,
+            isa_origin,
+            state_flags,
+            spec_id_prefix,
+            dag_root_prefix,
+            step_index,
+            acc0,
+            acc1,
+            nonce,
+            integrity_tag: wire_tag,
+        })
+    }
+
+    /// Decode a 128-char hex string into exact 64 bytes and verify cryptographically.
+    pub fn decode_verified_hex(
+        token_hex: &str,
+        binding: &ContinuationBinding<'_>,
+    ) -> Result<Self, String> {
+        let raw = decode_token_hex_64(token_hex)?;
+        Self::decode_verified(&raw, binding)
+    }
+}
+
+struct ContinuationBodyFields<'a> {
+    version: u8,
+    isa_origin: ContinuationIsaTag,
+    state_flags: u8,
+    spec_id_prefix: &'a [u8; 8],
+    dag_root_prefix: &'a [u8; 8],
+    step_index: u64,
+    acc0: u64,
+    acc1: u64,
+    nonce: u64,
+}
+
+fn encode_continuation_body_56(fields: &ContinuationBodyFields<'_>) -> [u8; 56] {
+    let ContinuationBodyFields {
+        version,
+        isa_origin,
+        state_flags,
+        spec_id_prefix,
+        dag_root_prefix,
+        step_index,
+        acc0,
+        acc1,
+        nonce,
+    } = fields;
+    let mut body = [0u8; 56];
+    body[0..4].copy_from_slice(&LINEAR_CONT_MAGIC);
+    body[4] = *version;
+    body[5] = isa_origin.to_u8();
+    body[6] = *state_flags;
+    body[7] = 0u8;
+    body[8..16].copy_from_slice(*spec_id_prefix);
+    body[16..24].copy_from_slice(*dag_root_prefix);
+    body[24..32].copy_from_slice(&step_index.to_le_bytes());
+    body[32..40].copy_from_slice(&acc0.to_le_bytes());
+    body[40..48].copy_from_slice(&acc1.to_le_bytes());
+    body[48..56].copy_from_slice(&nonce.to_le_bytes());
+    body
+}
+
+fn validate_token_header(
+    raw: &[u8; LINEAR_CONT_TOKEN_BYTES],
+) -> Result<(u8, ContinuationIsaTag, u8), String> {
+    let magic = [raw[0], raw[1], raw[2], raw[3]];
+    if magic != LINEAR_CONT_MAGIC {
+        return Err(format!(
+            "{E_CONT_INVALID_TOKEN}: continuation magic mismatch"
+        ));
+    }
+    let version = raw[4];
+    if version != LINEAR_CONT_VERSION_V1 {
+        return Err(format!(
+            "{E_CONT_INVALID_TOKEN}: unsupported continuation version {version}"
+        ));
+    }
+    let isa_origin = ContinuationIsaTag::from_u8(raw[5]).map_err(|code| {
+        format!("{code}: unsupported continuation isa_origin_tag {}", raw[5])
+    })?;
+    let state_flags = raw[6];
+    if state_flags != LINEAR_CONT_STATE_SUSPENDED {
+        return Err(format!(
+            "{E_CONT_INVALID_TOKEN}: invalid continuation state_flags {state_flags}"
+        ));
+    }
+    let reserved = raw[7];
+    if reserved != 0 {
+        return Err(format!(
+            "{E_CONT_INVALID_TOKEN}: nonzero continuation reserved byte {reserved}"
+        ));
+    }
+    Ok((version, isa_origin, state_flags))
+}
+
+fn verify_token_integrity_tag(
+    raw: &[u8; LINEAR_CONT_TOKEN_BYTES],
+    binding: &ContinuationBinding<'_>,
+) -> Result<[u8; 8], String> {
+    let mut body_56 = [0u8; 56];
+    body_56.copy_from_slice(&raw[0..56]);
+    let wire_tag = [
+        raw[56], raw[57], raw[58], raw[59], raw[60], raw[61], raw[62], raw[63],
+    ];
+    let expected_tag = compute_continuation_tag(&body_56, binding);
+    if !ct_eq_8(&wire_tag, &expected_tag) {
+        return Err(format!(
+            "{E_CONT_TAMPERED}: 64-byte linear continuation keyed MAC mismatch"
+        ));
+    }
+    Ok(wire_tag)
+}
+
+fn verify_token_prefixes(
+    raw: &[u8; LINEAR_CONT_TOKEN_BYTES],
+    expected_spec_id: &[u8; 32],
+    expected_dag_root: &[u8; 32],
+) -> Result<([u8; 8], [u8; 8]), String> {
+    let spec_id_prefix = [
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ];
+    let dag_root_prefix = [
+        raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+    ];
+    if !ct_eq_8(&spec_id_prefix, &prefix_8(expected_spec_id)) {
+        return Err(format!(
+            "{E_CONT_TAMPERED}: continuation spec_id_prefix mismatch"
+        ));
+    }
+    if !ct_eq_8(&dag_root_prefix, &prefix_8(expected_dag_root)) {
+        return Err(format!(
+            "{E_CONT_TAMPERED}: continuation dag_root_prefix mismatch"
+        ));
+    }
+    Ok((spec_id_prefix, dag_root_prefix))
+}
+
+fn parse_token_u64_fields(raw: &[u8; LINEAR_CONT_TOKEN_BYTES]) -> (u64, u64, u64, u64) {
+    let step_index = u64::from_le_bytes([
+        raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
+    ]);
+    let acc0 = u64::from_le_bytes([
+        raw[32], raw[33], raw[34], raw[35], raw[36], raw[37], raw[38], raw[39],
+    ]);
+    let acc1 = u64::from_le_bytes([
+        raw[40], raw[41], raw[42], raw[43], raw[44], raw[45], raw[46], raw[47],
+    ]);
+    let nonce = u64::from_le_bytes([
+        raw[48], raw[49], raw[50], raw[51], raw[52], raw[53], raw[54], raw[55],
+    ]);
+    (step_index, acc0, acc1, nonce)
+}
+
+fn decode_token_hex_64(token_hex: &str) -> Result<[u8; LINEAR_CONT_TOKEN_BYTES], String> {
+    if token_hex.len() != LINEAR_CONT_TOKEN_BYTES.saturating_mul(2) {
+        return Err(format!(
+            "{E_CONT_INVALID_TOKEN}: continuation token hex length {} != {}",
+            token_hex.len(),
+            LINEAR_CONT_TOKEN_BYTES.saturating_mul(2)
+        ));
+    }
+    let decoded = hex::decode(token_hex)
+        .map_err(|e| format!("{E_CONT_INVALID_TOKEN}: invalid continuation hex: {e}"))?;
+    let raw: [u8; LINEAR_CONT_TOKEN_BYTES] = decoded.try_into().map_err(|_| {
+        format!("{E_CONT_INVALID_TOKEN}: continuation byte length != {LINEAR_CONT_TOKEN_BYTES}")
+    })?;
+    Ok(raw)
+}
+
+/// Lifecycle state tracked per `(spec_id, dag_root, nonce)` key in [`LinearContinuationTable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContinuationLifecycleState {
+    Running,
+    Suspended([u8; 32]),
+    Teleported,
+    Consumed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ContinuationKey {
+    spec_id: [u8; 32],
+    dag_root: [u8; 32],
+    nonce: u64,
+}
+
+/// Verified linear resumed continuation state returned SOLELY by
+/// [`LinearContinuationTable::consume_and_resume`].
+///
+/// Intentionally keeps private fields, zero `Default`, zero `Deserialize`, and zero `Clone`:
+///
+/// ```compile_fail,E0451
+/// use noble_iroh_store::ucm_remote_compute::{ContinuationIsaTag, ResumedContinuation};
+/// let _forged = ResumedContinuation {
+///     isa_origin: ContinuationIsaTag::X86_64,
+///     spec_id: [0u8; 32],
+///     dag_root: [0u8; 32],
+///     step_index: 0,
+///     acc0: 0,
+///     acc1: 0,
+///     nonce: 1,
+/// };
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct ResumedContinuation {
+    isa_origin: ContinuationIsaTag,
+    spec_id: [u8; 32],
+    dag_root: [u8; 32],
+    step_index: u64,
+    acc0: u64,
+    acc1: u64,
+    nonce: u64,
+}
+
+impl ResumedContinuation {
+    #[must_use]
+    pub const fn isa_origin(&self) -> ContinuationIsaTag {
+        self.isa_origin
+    }
+
+    #[must_use]
+    pub const fn spec_id(&self) -> &[u8; 32] {
+        &self.spec_id
+    }
+
+    #[must_use]
+    pub const fn dag_root(&self) -> &[u8; 32] {
+        &self.dag_root
+    }
+
+    #[must_use]
+    pub const fn step_index(&self) -> u64 {
+        self.step_index
+    }
+
+    #[must_use]
+    pub const fn acc0(&self) -> u64 {
+        self.acc0
+    }
+
+    #[must_use]
+    pub const fn acc1(&self) -> u64 {
+        self.acc1
+    }
+
+    #[must_use]
+    pub const fn nonce(&self) -> u64 {
+        self.nonce
+    }
+}
+
+/// Bounded linear single-use continuation consumption table (`MAX_TRACKED_CONTINUATIONS = 4096`).
+///
+/// Enforces strict state transitions `Running -> Suspended -> Teleported | Consumed` with zero
+/// split-brain replay on either source or target peer.
+#[derive(Debug)]
+pub struct LinearContinuationTable {
+    entries: BTreeMap<ContinuationKey, ContinuationLifecycleState>,
+}
+
+impl LinearContinuationTable {
+    /// Construct an empty linear continuation table.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Number of tracked continuation entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// True iff no continuation entries are tracked.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Query the current lifecycle state of `(spec_id, dag_root, nonce)`.
+    #[must_use]
+    pub fn state_of(
+        &self,
+        spec_id: &[u8; 32],
+        dag_root: &[u8; 32],
+        nonce: u64,
+    ) -> Option<ContinuationLifecycleState> {
+        let key = ContinuationKey {
+            spec_id: *spec_id,
+            dag_root: *dag_root,
+            nonce,
+        };
+        self.entries.get(&key).copied()
+    }
+
+    /// Register a fresh continuation key in the `Running` state.
+    pub fn begin_running(
+        &mut self,
+        spec_id: [u8; 32],
+        dag_root: [u8; 32],
+        nonce: u64,
+    ) -> Result<(), String> {
+        let key = ContinuationKey {
+            spec_id,
+            dag_root,
+            nonce,
+        };
+        if self.entries.contains_key(&key) {
+            return Err(format!(
+                "{E_CONT_ALREADY_CONSUMED}: continuation nonce {nonce} already registered"
+            ));
+        }
+        if self.entries.len() >= MAX_TRACKED_CONTINUATIONS {
+            return Err(format!(
+                "{E_CONT_CAPACITY_EXCEEDED}: continuation table reached {MAX_TRACKED_CONTINUATIONS}"
+            ));
+        }
+        let _ = self.entries.insert(key, ContinuationLifecycleState::Running);
+        Ok(())
+    }
+
+    /// Suspend a continuation (`None | Running -> Suspended(token_digest)`) and mint its 64-byte POD token.
+    pub fn suspend(
+        &mut self,
+        binding: &ContinuationBinding<'_>,
+        isa_origin: ContinuationIsaTag,
+        step_index: u64,
+        acc0: u64,
+        acc1: u64,
+        nonce: u64,
+    ) -> Result<LinearContinuationToken, String> {
+        let key = ContinuationKey {
+            spec_id: *binding.spec_id,
+            dag_root: *binding.dag_root,
+            nonce,
+        };
+        match self.entries.get(&key).copied() {
+            None => {
+                if self.entries.len() >= MAX_TRACKED_CONTINUATIONS {
+                    return Err(format!(
+                        "{E_CONT_CAPACITY_EXCEEDED}: continuation table reached \
+                         {MAX_TRACKED_CONTINUATIONS}"
+                    ));
+                }
+            }
+            Some(ContinuationLifecycleState::Running) => {}
+            Some(
+                ContinuationLifecycleState::Suspended(_)
+                | ContinuationLifecycleState::Teleported
+                | ContinuationLifecycleState::Consumed,
+            ) => {
+                return Err(format!(
+                    "{E_CONT_ALREADY_CONSUMED}: continuation nonce {nonce} cannot be suspended twice"
+                ));
+            }
+        }
+        let token = LinearContinuationToken::mint(binding, isa_origin, step_index, acc0, acc1, nonce);
+        let token_digest = compute_token_digest_32(&token.to_bytes());
+        let _ = self
+            .entries
+            .insert(key, ContinuationLifecycleState::Suspended(token_digest));
+        Ok(token)
+    }
+
+    /// Consume a locally suspended [`LinearContinuationToken`] by value and transition
+    /// `Suspended(token_digest) -> Teleported`.
+    /// Rejects mismatched local tokens (`E_CONT_TAMPERED`) and double-teleport (`E_CONT_ALREADY_CONSUMED`).
+    pub fn mark_teleported(
+        &mut self,
+        token: LinearContinuationToken,
+        binding: &ContinuationBinding<'_>,
+    ) -> Result<(), String> {
+        let raw = token.to_bytes();
+        let verified = LinearContinuationToken::decode_verified(&raw, binding)?;
+        let token_digest = compute_token_digest_32(&raw);
+        let key = ContinuationKey {
+            spec_id: *binding.spec_id,
+            dag_root: *binding.dag_root,
+            nonce: verified.nonce(),
+        };
+        match self.entries.get(&key).copied() {
+            Some(ContinuationLifecycleState::Suspended(expected_digest)) => {
+                if !ct_root_eq(&token_digest, &expected_digest) {
+                    return Err(format!(
+                        "{E_CONT_TAMPERED}: local suspended continuation token digest mismatch"
+                    ));
+                }
+                let _ = self
+                    .entries
+                    .insert(key, ContinuationLifecycleState::Teleported);
+                Ok(())
+            }
+            Some(ContinuationLifecycleState::Teleported | ContinuationLifecycleState::Consumed) => {
+                Err(format!(
+                    "{E_CONT_ALREADY_CONSUMED}: continuation nonce {} already teleported/consumed",
+                    verified.nonce()
+                ))
+            }
+            Some(ContinuationLifecycleState::Running) | None => Err(format!(
+                "{E_CONT_UNKNOWN_TOKEN}: continuation nonce {} is not in Suspended state",
+                verified.nonce()
+            )),
+        }
+    }
+
+    /// Cryptographically verify a 64-byte continuation token, enforce single-use consumption
+    /// (`E_CONT_ALREADY_CONSUMED` on any replay or post-teleport local resume), enforce local
+    /// suspended token digest equality (`E_CONT_TAMPERED`), mark `Consumed`, and return the
+    /// verified [`ResumedContinuation`].
+    pub fn consume_and_resume(
+        &mut self,
+        token_bytes: &[u8; LINEAR_CONT_TOKEN_BYTES],
+        binding: &ContinuationBinding<'_>,
+    ) -> Result<ResumedContinuation, String> {
+        let verified = LinearContinuationToken::decode_verified(token_bytes, binding)?;
+        let token_digest = compute_token_digest_32(token_bytes);
+        let key = ContinuationKey {
+            spec_id: *binding.spec_id,
+            dag_root: *binding.dag_root,
+            nonce: verified.nonce(),
+        };
+        match self.entries.get(&key).copied() {
+            None => {
+                if self.entries.len() >= MAX_TRACKED_CONTINUATIONS {
+                    return Err(format!(
+                        "{E_CONT_CAPACITY_EXCEEDED}: continuation table reached \
+                         {MAX_TRACKED_CONTINUATIONS}"
+                    ));
+                }
+            }
+            Some(ContinuationLifecycleState::Suspended(expected_digest)) => {
+                if !ct_root_eq(&token_digest, &expected_digest) {
+                    return Err(format!(
+                        "{E_CONT_TAMPERED}: local suspended continuation token digest mismatch"
+                    ));
+                }
+            }
+            Some(ContinuationLifecycleState::Running) => {
+                return Err(format!(
+                    "{E_CONT_INVALID_TOKEN}: continuation nonce {} is still Running",
+                    verified.nonce()
+                ));
+            }
+            Some(ContinuationLifecycleState::Teleported | ContinuationLifecycleState::Consumed) => {
+                return Err(format!(
+                    "{E_CONT_ALREADY_CONSUMED}: continuation nonce {} already teleported/consumed",
+                    verified.nonce()
+                ));
+            }
+        }
+        let _ = self
+            .entries
+            .insert(key, ContinuationLifecycleState::Consumed);
+        Ok(ResumedContinuation {
+            isa_origin: verified.isa_origin(),
+            spec_id: *binding.spec_id,
+            dag_root: *binding.dag_root,
+            step_index: verified.step_index(),
+            acc0: verified.acc0(),
+            acc1: verified.acc1(),
+            nonce: verified.nonce(),
+        })
+    }
+}
+
+/// Pure, ISA-independent deterministic step transition bound to `(spec_id, dag_root, step)`.
+///
+/// Running `0..k` on Peer A and teleporting `(k, acc0, acc1)` to Peer B for `k..n` yields
+/// bit-identical `(acc0, acc1)` to uninterrupted execution `0..n`.
+pub fn execute_deterministic_compute_steps(
+    spec_id: &[u8; 32],
+    dag_root: &[u8; 32],
+    from_step: u64,
+    to_step: u64,
+    init_acc0: u64,
+    init_acc1: u64,
+    fuel_bound: u64,
+) -> Result<(u64, u64), String> {
+    execute_deterministic_compute_steps_inner(
+        &StepExecParams {
+            spec_id,
+            dag_root,
+            from_step,
+            to_step,
+            init_acc0,
+            init_acc1,
+            fuel_bound,
+        },
+        None,
+    )
+}
+
+struct StepExecParams<'a> {
+    spec_id: &'a [u8; 32],
+    dag_root: &'a [u8; 32],
+    from_step: u64,
+    to_step: u64,
+    init_acc0: u64,
+    init_acc1: u64,
+    fuel_bound: u64,
+}
+
+fn execute_deterministic_compute_steps_inner(
+    params: &StepExecParams<'_>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<(u64, u64), String> {
+    let StepExecParams {
+        spec_id,
+        dag_root,
+        from_step,
+        to_step,
+        init_acc0,
+        init_acc1,
+        fuel_bound,
+    } = params;
+    if to_step < from_step {
+        return Err(format!(
+            "{E_CONT_STEP_REGRESSION}: target_steps {to_step} < from_step {from_step}"
+        ));
+    }
+    let delta = to_step.saturating_sub(*from_step);
+    if delta > *fuel_bound {
+        return Err(format!(
+            "{E_COMPUTE_FUEL_EXCEEDED}: requested {delta} steps exceeds fuel_bound {fuel_bound}"
+        ));
+    }
+    let mut acc0 = *init_acc0;
+    let mut acc1 = *init_acc1;
+    let mut step = *from_step;
+    while step < *to_step {
+        if let Some(flag) = cancelled {
+            check_not_cancelled(flag)?;
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(COMPUTE_STEP_DOMAIN);
+        hasher.update(*spec_id);
+        hasher.update(*dag_root);
+        hasher.update(&step.to_le_bytes());
+        hasher.update(&acc0.to_le_bytes());
+        hasher.update(&acc1.to_le_bytes());
+        let h = hasher.finalize();
+        let b = h.as_bytes();
+        let next0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let next1 = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+        acc0 = acc0.wrapping_add(next0).rotate_left(7) ^ step;
+        acc1 = acc1.wrapping_add(next1).rotate_right(11) ^ acc0;
+        step = step.saturating_add(1);
+    }
+    Ok((acc0, acc1))
+}
+
+// ---------------------------------------------------------------------------
+// Consumer-Owned Gate-17 Admission via Registered `noble-embed` `SpecHandle`
+// ---------------------------------------------------------------------------
+
+/// Consumer-owned Gate-17 admission parameters for remote compute `.npkg` v3 execution.
+///
+/// Every field is supplied exclusively by the local consumer — NEVER by an untrusted peer.
+pub struct RemoteComputeAdmissionBundle<'a> {
+    pub expected_spec_id: FrozenSpecId,
+    pub expected_contract_id: [u8; 32],
+    pub expected_abi_id: [u8; 32],
+    pub v3_auth: NpkgV3Auth<'a>,
+    pub policy: NpkgV3AdmissionPolicy<'a>,
+    pub callee_contract: RefinementCalleeContract,
+    pub fuel_bound: u64,
+    pub max_stack_bytes: u64,
+}
+
+/// `'static`-friendly reference to a consumer-pinned Lean 4.35 `BaseEnvCheckpoint`.
+#[derive(Clone)]
+pub enum BaseCheckpointRef {
+    Static(&'static BaseEnvCheckpoint),
+    Shared(Arc<BaseEnvCheckpoint>),
+}
+
+impl BaseCheckpointRef {
+    #[must_use]
+    pub fn as_checkpoint(&self) -> &BaseEnvCheckpoint {
+        match self {
+            Self::Static(cp) => cp,
+            Self::Shared(arc) => arc.as_ref(),
+        }
+    }
+}
+
+/// Owned authentication configuration used to construct [`NpkgV3Auth`] inside async peer handlers.
+#[derive(Clone, Debug)]
+pub enum OwnedRemoteComputeAuth {
+    ProofReplayWithOptionalPins {
+        expected_spec_id: Option<[u8; 32]>,
+        expected_exec_text_blake3: Option<[u8; 32]>,
+        expected_artifact_blake3: Option<[u8; 32]>,
+    },
+    PinnedLmsSignatureV3 {
+        pubkey: LmsPublicKey,
+        signature: LmsSignature,
+        custody: ReleaseKeyCustodyProfile,
+    },
+    PinnedHssSignatureV3 {
+        pubkey: HssPublicKey,
+        signature: HssSignature,
+        custody: ReleaseKeyCustodyProfile,
+    },
+}
+
+impl OwnedRemoteComputeAuth {
+    #[must_use]
+    pub fn as_v3_auth(&self) -> NpkgV3Auth<'_> {
+        match self {
+            Self::ProofReplayWithOptionalPins {
+                expected_spec_id,
+                expected_exec_text_blake3,
+                expected_artifact_blake3,
+            } => NpkgV3Auth::ProofReplayWithOptionalPins {
+                expected_spec_id: *expected_spec_id,
+                expected_exec_text_blake3: *expected_exec_text_blake3,
+                expected_artifact_blake3: *expected_artifact_blake3,
+            },
+            Self::PinnedLmsSignatureV3 {
+                pubkey,
+                signature,
+                custody,
+            } => NpkgV3Auth::PinnedLmsSignatureV3 {
+                pubkey,
+                signature,
+                custody: *custody,
+            },
+            Self::PinnedHssSignatureV3 {
+                pubkey,
+                signature,
+                custody,
+            } => NpkgV3Auth::PinnedHssSignatureV3 {
+                pubkey,
+                signature,
+                custody: *custody,
+            },
+        }
+    }
+}
+
+/// Owned `'static` consumer policy held by [`IrohUcmComputePeer`] to mint borrowed
+/// [`RemoteComputeAdmissionBundle`] views during live QUIC request handling.
+#[derive(Clone)]
+pub struct OwnedRemoteComputePolicy {
+    pub expected_spec_id: FrozenSpecId,
+    pub expected_contract_id: [u8; 32],
+    pub expected_abi_id: [u8; 32],
+    pub expected_dag_root: [u8; 32],
+    pub expected_bao_root: [u8; 32],
+    pub expected_branch: String,
+    pub expected_term_path: String,
+    pub cont_mac_key: [u8; 32],
+    pub allowed_source_peers: BTreeSet<EndpointId>,
+    pub auth: OwnedRemoteComputeAuth,
+    pub base_checkpoint: BaseCheckpointRef,
+    pub expected_symbol_spec_ids: Option<BTreeMap<(String, String), [u8; 32]>>,
+    pub expected_statements: BTreeMap<(String, String), OptionBNoStdExprAst>,
+    pub symbol_bindings: BTreeMap<(String, String), DeltaCodeBinding>,
+    pub limits: KernelCheckLimits,
+    pub callee_contract: RefinementCalleeContract,
+    pub fuel_bound: u64,
+    pub max_stack_bytes: u64,
+}
+
+impl OwnedRemoteComputePolicy {
+    /// Borrow the consumer-pinned keyed MAC binding context for 64-byte continuation tokens.
+    #[must_use]
+    pub fn continuation_binding(&self) -> ContinuationBinding<'_> {
+        ContinuationBinding {
+            mac_key: &self.cont_mac_key,
+            spec_id: self.expected_spec_id.as_bytes(),
+            dag_root: &self.expected_dag_root,
+            branch: &self.expected_branch,
+            term_path: &self.expected_term_path,
+        }
+    }
+
+    /// Borrow a consumer-owned [`RemoteComputeAdmissionBundle`] from this owned policy.
+    #[must_use]
+    pub fn as_admission_bundle(&self) -> RemoteComputeAdmissionBundle<'_> {
+        RemoteComputeAdmissionBundle {
+            expected_spec_id: self.expected_spec_id,
+            expected_contract_id: self.expected_contract_id,
+            expected_abi_id: self.expected_abi_id,
+            v3_auth: self.auth.as_v3_auth(),
+            policy: NpkgV3AdmissionPolicy {
+                base_checkpoint: self.base_checkpoint.as_checkpoint(),
+                expected_symbol_spec_ids: self.expected_symbol_spec_ids.as_ref(),
+                expected_statements: &self.expected_statements,
+                symbol_bindings: &self.symbol_bindings,
+                limits: self.limits,
+            },
+            callee_contract: self.callee_contract.clone(),
+            fuel_bound: self.fuel_bound,
+            max_stack_bytes: self.max_stack_bytes,
+        }
+    }
+}
+
+/// Sealed Gate-17 remote compute execution slot minted SOLELY by
+/// [`admit_and_seal_ucm_npkg_v3_via_spec_handle`].
+///
+/// Intentionally keeps private fields, zero `Default`, zero `Deserialize`, and zero `Clone`:
+///
+/// ```compile_fail,E0451
+/// use noble_embed::spec_hotswap::{RevocableInMemoryExecPort, SpecHandle};
+/// use noble_iroh_store::ucm_remote_compute::AdmittedRemoteComputeSlot;
+/// fn forge(handle: SpecHandle, mem: RevocableInMemoryExecPort) -> AdmittedRemoteComputeSlot {
+///     AdmittedRemoteComputeSlot {
+///         handle,
+///         mem,
+///         wx_generation: 1,
+///         wx_epoch: 1,
+///         rx_vaddr: 0,
+///         npkg_blake3: [0u8; 32],
+///         artifact_blake3: [0u8; 32],
+///         replayed_symbol_count: 1,
+///         execution_admitted: true,
+///         fuel_bound: 100,
+///         max_stack_bytes: 64,
+///     }
+/// }
+/// ```
+pub struct AdmittedRemoteComputeSlot {
+    handle: SpecHandle,
+    mem: RevocableInMemoryExecPort,
+    wx_generation: u64,
+    wx_epoch: u64,
+    rx_vaddr: u64,
+    npkg_blake3: [u8; 32],
+    artifact_blake3: [u8; 32],
+    replayed_symbol_count: usize,
+    execution_admitted: bool,
+    fuel_bound: u64,
+    max_stack_bytes: u64,
+}
+
+impl AdmittedRemoteComputeSlot {
+    #[must_use]
+    pub const fn wx_generation(&self) -> u64 {
+        self.wx_generation
+    }
+
+    #[must_use]
+    pub const fn wx_epoch(&self) -> u64 {
+        self.wx_epoch
+    }
+
+    #[must_use]
+    pub const fn rx_vaddr(&self) -> u64 {
+        self.rx_vaddr
+    }
+
+    #[must_use]
+    pub const fn npkg_blake3(&self) -> &[u8; 32] {
+        &self.npkg_blake3
+    }
+
+    #[must_use]
+    pub const fn artifact_blake3(&self) -> &[u8; 32] {
+        &self.artifact_blake3
+    }
+
+    #[must_use]
+    pub const fn replayed_symbol_count(&self) -> usize {
+        self.replayed_symbol_count
+    }
+
+    #[must_use]
+    pub const fn execution_admitted(&self) -> bool {
+        self.execution_admitted
+    }
+
+    #[must_use]
+    pub const fn fuel_bound(&self) -> u64 {
+        self.fuel_bound
+    }
+
+    #[must_use]
+    pub const fn max_stack_bytes(&self) -> u64 {
+        self.max_stack_bytes
+    }
+
+    /// Effective step fuel ceiling bounded by BOTH `self.fuel_bound` and the active
+    /// `SpecHandle` contract `max_insn_bound`.
+    #[must_use]
+    pub fn effective_fuel_bound(&self) -> u64 {
+        self.fuel_bound
+            .min(self.handle.active_callee_contract().max_insn_bound)
+    }
+
+    #[must_use]
+    pub const fn spec_id(&self) -> FrozenSpecId {
+        self.handle.spec_id()
+    }
+
+    #[must_use]
+    pub fn active_rx_region_count(&self) -> usize {
+        self.mem.active_rx_region_count()
+    }
+
+    #[must_use]
+    pub fn revoked_rx_region_count(&self) -> usize {
+        self.mem.revoked_rx_region_count()
+    }
+
+    /// Execute deterministic compute steps `[from_step..to_step)` strictly inside
+    /// `SpecHandle::execute` (enforcing Verus `wx_can_execute`, `admitted()`, and
+    /// `effective_fuel_bound()`).
+    pub fn execute_steps(
+        &self,
+        dag_root: &[u8; 32],
+        from_step: u64,
+        to_step: u64,
+        init_acc0: u64,
+        init_acc1: u64,
+    ) -> Result<(u64, u64), String> {
+        self.execute_steps_with_cancel(dag_root, from_step, to_step, init_acc0, init_acc1, None)
+    }
+
+    fn execute_steps_with_cancel(
+        &self,
+        dag_root: &[u8; 32],
+        from_step: u64,
+        to_step: u64,
+        init_acc0: u64,
+        init_acc1: u64,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<(u64, u64), String> {
+        let fuel_bound = self.effective_fuel_bound();
+        let inner = self
+            .handle
+            .execute(|view| {
+                execute_deterministic_compute_steps_inner(
+                    &StepExecParams {
+                        spec_id: view.spec_id.as_bytes(),
+                        dag_root,
+                        from_step,
+                        to_step,
+                        init_acc0,
+                        init_acc1,
+                        fuel_bound,
+                    },
+                    cancelled,
+                )
+            })
+            .map_err(|e| e.to_string())?;
+        inner
+    }
+
+    /// Hot-swap this admitted slot to a newer `.npkg` v3 over a 4 KiB Bao stream via
+    /// `SpecHandle::hotswap_from_bao_stream`, enforcing identity preservation and
+    /// non-widening fuel/stack ceilings while revoking the previous RX region.
+    pub fn upgrade_bao_stream(
+        &mut self,
+        expected_bao_root: &[u8; 32],
+        bao_stream: &BaoEncodedStream,
+        bundle: &RemoteComputeAdmissionBundle<'_>,
+    ) -> Result<SpecHotSwapReceipt, String> {
+        validate_upgrade_bundle_non_widening(self, bundle)?;
+        let spec_stream = bao_stream_to_spec_stream(bao_stream);
+        let receipt = self
+            .handle
+            .hotswap_from_bao_stream(
+                &mut self.mem,
+                expected_bao_root,
+                &spec_stream,
+                bundle.callee_contract.clone(),
+                &bundle.v3_auth,
+                &bundle.policy,
+            )
+            .map_err(|e| e.to_string())?;
+        self.wx_generation = self.handle.generation();
+        self.wx_epoch = self.handle.wx_epoch();
+        self.rx_vaddr = self.handle.active_wx_slot().base_vaddr();
+        self.npkg_blake3 = *self.handle.active_binding().npkg_blake3();
+        self.artifact_blake3 = *self.handle.active_binding().artifact_blake3();
+        self.replayed_symbol_count = self.handle.active_binding().replayed_symbol_count();
+        self.execution_admitted = self.handle.active_binding().admitted();
+        self.fuel_bound = bundle.fuel_bound;
+        self.max_stack_bytes = bundle.max_stack_bytes;
+        Ok(receipt)
+    }
+}
+
+fn validate_upgrade_bundle_non_widening(
+    slot: &AdmittedRemoteComputeSlot,
+    bundle: &RemoteComputeAdmissionBundle<'_>,
+) -> Result<(), String> {
+    if !ct_root_eq(bundle.expected_spec_id.as_bytes(), slot.handle.spec_id().as_bytes()) {
+        return Err(format!(
+            "{E_SPEC_HOTSWAP_SPEC_ID_MISMATCH}: upgrade bundle spec_id disagrees with active handle"
+        ));
+    }
+    if !ct_root_eq(&bundle.expected_contract_id, slot.handle.contract_id()) {
+        return Err(format!(
+            "{E_SPEC_HOTSWAP_CONTRACT_MISMATCH}: upgrade bundle contract_id disagrees with active handle"
+        ));
+    }
+    if !ct_root_eq(&bundle.expected_abi_id, slot.handle.abi_id()) {
+        return Err(format!(
+            "{E_SPEC_HOTSWAP_ABI_MISMATCH}: upgrade bundle abi_id disagrees with active handle"
+        ));
+    }
+    if bundle.fuel_bound > slot.fuel_bound {
+        return Err(format!(
+            "{E_SPEC_HOTSWAP_FUEL_WIDENED}: upgrade fuel_bound {} > active {}",
+            bundle.fuel_bound, slot.fuel_bound
+        ));
+    }
+    if bundle.max_stack_bytes > slot.max_stack_bytes {
+        return Err(format!(
+            "{E_SPEC_HOTSWAP_STACK_WIDENED}: upgrade max_stack_bytes {} > active {}",
+            bundle.max_stack_bytes, slot.max_stack_bytes
+        ));
+    }
+    if bundle.callee_contract.max_stack_bytes > bundle.max_stack_bytes {
+        return Err(format!(
+            "{E_COMPUTE_STACK_EXCEEDED}: contract max_stack_bytes {} > bundle ceiling {}",
+            bundle.callee_contract.max_stack_bytes, bundle.max_stack_bytes
+        ));
+    }
+    if bundle.callee_contract.max_insn_bound > bundle.fuel_bound {
+        return Err(format!(
+            "{E_COMPUTE_FUEL_EXCEEDED}: contract max_insn_bound {} > bundle fuel_bound {}",
+            bundle.callee_contract.max_insn_bound, bundle.fuel_bound
+        ));
+    }
+    Ok(())
+}
+
+/// Convert a wire [`BaoEncodedStream`] into a `noble-embed` [`SpecBaoStream`].
+#[must_use]
+pub fn bao_stream_to_spec_stream(stream: &BaoEncodedStream) -> SpecBaoStream {
+    let BaoEncodedStream {
+        root_hash,
+        total_len,
+        chunk_count,
+        packets,
+    } = stream;
+    SpecBaoStream {
+        root_hash: *root_hash,
+        total_len: *total_len,
+        chunk_count: *chunk_count,
+        packets: packets
+            .iter()
+            .map(|p| SpecBaoChunkPacket {
+                chunk_index: p.chunk_index,
+                data: p.data.clone(),
+                auth_path: p.auth_path.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// Parse a bounded JSON-encoded 4 KiB [`BaoEncodedStream`], rejecting duplicate keys
+/// and enforcing exact packet-count and chunk-count bounds before stream allocation.
+pub fn parse_bao_stream_json(bao_json: &str) -> Result<BaoEncodedStream, String> {
+    if bao_json.len() > MAX_COMPUTE_WIRE_REQ_BYTES {
+        return Err(format!(
+            "{E_COMPUTE_WIRE_LIMIT_EXCEEDED}: Bao JSON {} bytes exceeds cap {}",
+            bao_json.len(),
+            MAX_COMPUTE_WIRE_REQ_BYTES
+        ));
+    }
+    reject_duplicate_json_keys(bao_json.as_bytes()).map_err(|e| e.to_string())?;
+    let stream: BaoEncodedStream = serde_json::from_str(bao_json)
+        .map_err(|e| format!("{E_COMPUTE_REMOTE_TAMPER}: malformed Bao stream JSON: {e}"))?;
+    if stream.total_len > (MAX_BUNDLE_BYTES as u64) {
+        return Err(format!(
+            "{E_COMPUTE_WIRE_LIMIT_EXCEEDED}: Bao stream total_len {} exceeds {MAX_BUNDLE_BYTES}",
+            stream.total_len
+        ));
+    }
+    let expected_chunks = chunk_count_for_len(stream.total_len);
+    if stream.chunk_count != expected_chunks {
+        return Err(format!(
+            "{E_BAO_LENGTH_MISMATCH}: Bao stream chunk_count {} != expected {expected_chunks}",
+            stream.chunk_count
+        ));
+    }
+    if (stream.packets.len() as u64) != expected_chunks {
+        return Err(format!(
+            "{E_BAO_LENGTH_MISMATCH}: Bao stream packets.len() {} != expected {expected_chunks}",
+            stream.packets.len()
+        ));
+    }
+    Ok(stream)
+}
+
+/// Verify a 4 KiB Bao-encoded `.npkg` v3 stream incrementally, then admit & W^X-seal it strictly
+/// through registered Gate-17 `noble_embed::spec_hotswap::SpecHandle` + `RevocableInMemoryExecPort`.
+pub fn admit_and_seal_ucm_npkg_v3_via_spec_handle(
+    expected_bao_root: &[u8; 32],
+    bao_stream: &BaoEncodedStream,
+    bundle: &RemoteComputeAdmissionBundle<'_>,
+) -> Result<AdmittedRemoteComputeSlot, String> {
+    if bundle.callee_contract.max_stack_bytes > bundle.max_stack_bytes {
+        return Err(format!(
+            "{E_COMPUTE_STACK_EXCEEDED}: contract max_stack_bytes {} > bundle ceiling {}",
+            bundle.callee_contract.max_stack_bytes, bundle.max_stack_bytes
+        ));
+    }
+    if bundle.callee_contract.max_insn_bound > bundle.fuel_bound {
+        return Err(format!(
+            "{E_COMPUTE_FUEL_EXCEEDED}: contract max_insn_bound {} > bundle fuel_bound {}",
+            bundle.callee_contract.max_insn_bound, bundle.fuel_bound
+        ));
+    }
+
+    let spec_stream = bao_stream_to_spec_stream(bao_stream);
+    let npkg_bytes = verify_bao_stream_4k_incremental(expected_bao_root, &spec_stream)
+        .map_err(|e| e.to_string())?;
+
+    let mut mem = RevocableInMemoryExecPort::new(MAX_REMOTE_EXEC_MEM_BYTES);
+    let handle = SpecHandle::bind_initial(
+        &mut mem,
+        bundle.expected_spec_id,
+        bundle.expected_contract_id,
+        bundle.expected_abi_id,
+        &npkg_bytes,
+        bundle.callee_contract.clone(),
+        &bundle.v3_auth,
+        &bundle.policy,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let binding = handle.active_binding();
+    if !binding.admitted() || !binding.spec_verified() {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: SpecHandle binding did not achieve Gate-17 admission"
+        ));
+    }
+
+    let wx_generation = handle.generation();
+    let wx_epoch = handle.wx_epoch();
+    let rx_vaddr = handle.active_wx_slot().base_vaddr();
+    let npkg_blake3 = *binding.npkg_blake3();
+    let artifact_blake3 = *binding.artifact_blake3();
+    let replayed_symbol_count = binding.replayed_symbol_count();
+
+    Ok(AdmittedRemoteComputeSlot {
+        handle,
+        mem,
+        wx_generation,
+        wx_epoch,
+        rx_vaddr,
+        npkg_blake3,
+        artifact_blake3,
+        replayed_symbol_count,
+        execution_admitted: true,
+        fuel_bound: bundle.fuel_bound,
+        max_stack_bytes: bundle.max_stack_bytes,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Wire Protocol, Loopback WAN Guard, & Digest Helpers
+// ---------------------------------------------------------------------------
+
+/// Gate-5 loopback WAN guard: reject any peer address with relay URLs, zero IPs,
+/// or any non-loopback IP address fail-fast.
+pub fn validate_loopback_peer_addr(peer_addr: &EndpointAddr) -> Result<(), String> {
+    if peer_addr.relay_urls().next().is_some() {
+        return Err(format!(
+            "{E_COMPUTE_NON_LOOPBACK_PEER}: remote compute refuses peer address carrying relay URLs"
+        ));
+    }
+    let mut has_ip = false;
+    for sa in peer_addr.ip_addrs() {
+        has_ip = true;
+        if !sa.ip().is_loopback() {
+            return Err(format!(
+                "{E_COMPUTE_NON_LOOPBACK_PEER}: remote compute refuses non-loopback peer `{sa}`"
+            ));
+        }
+    }
+    if !has_ip {
+        return Err(format!(
+            "{E_COMPUTE_NON_LOOPBACK_PEER}: remote compute requires at least one loopback IP"
+        ));
+    }
+    Ok(())
+}
+
+/// Request envelope sent over `NOBLE_UCM_COMPUTE_ALPN` QUIC bi-streams.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UcmComputeWireRequest {
+    TeleportContinuation {
+        branch: String,
+        term_path: String,
+        token_hex: String,
+        npkg_bao_json: String,
+        target_steps: u64,
+    },
+}
+
+/// Digested response returned after Gate-17 admission, linear continuation consumption, and execution.
+///
+/// Explicitly discloses the honest execution backend (`wx_backend`, `native_rx_invoked`,
+/// `step_transition_kind`) and binds every field into keyed BLAKE3 `result_blake3`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeleportResumeAck {
+    pub branch: String,
+    pub term_path: String,
+    pub resumed_from_step: u64,
+    pub completed_step: u64,
+    pub final_acc0: u64,
+    pub final_acc1: u64,
+    pub wx_generation: u64,
+    pub wx_epoch: u64,
+    pub rx_vaddr: u64,
+    pub npkg_blake3_hex: String,
+    pub artifact_blake3_hex: String,
+    pub replayed_symbol_count: usize,
+    pub gate17_admitted: bool,
+    pub wx_backend: String,
+    pub native_rx_invoked: bool,
+    pub step_transition_kind: String,
+    pub result_blake3: String,
+}
+
+/// Response envelope returned over `NOBLE_UCM_COMPUTE_ALPN` QUIC bi-streams.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UcmComputeWireResponse {
+    TeleportResumeAck(TeleportResumeAck),
+}
+
+/// Inputs bound into keyed [`compute_teleport_ack_digest`].
+pub struct TeleportAckDigestInputs<'a> {
+    pub mac_key: &'a [u8; 32],
+    pub spec_id: &'a [u8; 32],
+    pub dag_root: &'a [u8; 32],
+    pub nonce: u64,
+    pub branch: &'a str,
+    pub term_path: &'a str,
+    pub resumed_from_step: u64,
+    pub completed_step: u64,
+    pub final_acc0: u64,
+    pub final_acc1: u64,
+    pub wx_generation: u64,
+    pub wx_epoch: u64,
+    pub rx_vaddr: u64,
+    pub npkg_blake3: &'a [u8; 32],
+    pub artifact_blake3: &'a [u8; 32],
+    pub replayed_symbol_count: usize,
+    pub gate17_admitted: bool,
+    pub wx_backend: &'a str,
+    pub native_rx_invoked: bool,
+    pub step_transition_kind: &'a str,
+}
+
+/// Compute the canonical keyed domain-separated BLAKE3 MAC digest over a [`TeleportResumeAck`].
+#[must_use]
+pub fn compute_teleport_ack_digest(inputs: &TeleportAckDigestInputs<'_>) -> Blake3Hex32 {
+    let TeleportAckDigestInputs {
+        mac_key,
+        spec_id,
+        dag_root,
+        nonce,
+        branch,
+        term_path,
+        resumed_from_step,
+        completed_step,
+        final_acc0,
+        final_acc1,
+        wx_generation,
+        wx_epoch,
+        rx_vaddr,
+        npkg_blake3,
+        artifact_blake3,
+        replayed_symbol_count,
+        gate17_admitted,
+        wx_backend,
+        native_rx_invoked,
+        step_transition_kind,
+    } = inputs;
+    let mut hasher = blake3::Hasher::new_keyed(mac_key);
+    hasher.update(COMPUTE_ACK_DOMAIN);
+    hasher.update(*spec_id);
+    hasher.update(*dag_root);
+    hasher.update(&nonce.to_le_bytes());
+    hasher.update(&(branch.len() as u64).to_le_bytes());
+    hasher.update(branch.as_bytes());
+    hasher.update(&(term_path.len() as u64).to_le_bytes());
+    hasher.update(term_path.as_bytes());
+    hasher.update(&resumed_from_step.to_le_bytes());
+    hasher.update(&completed_step.to_le_bytes());
+    hasher.update(&final_acc0.to_le_bytes());
+    hasher.update(&final_acc1.to_le_bytes());
+    hasher.update(&wx_generation.to_le_bytes());
+    hasher.update(&wx_epoch.to_le_bytes());
+    hasher.update(&rx_vaddr.to_le_bytes());
+    hasher.update(*npkg_blake3);
+    hasher.update(*artifact_blake3);
+    hasher.update(&(*replayed_symbol_count as u64).to_le_bytes());
+    hasher.update(&[u8::from(*gate17_admitted)]);
+    hasher.update(&(wx_backend.len() as u64).to_le_bytes());
+    hasher.update(wx_backend.as_bytes());
+    hasher.update(&[u8::from(*native_rx_invoked)]);
+    hasher.update(&(step_transition_kind.len() as u64).to_le_bytes());
+    hasher.update(step_transition_kind.as_bytes());
+    Blake3Hex32::from_bytes(*hasher.finalize().as_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// Live 2-Peer Iroh QUIC Continuation Teleport Server & Client (`IrohUcmComputePeer`)
+// ---------------------------------------------------------------------------
+
+/// Live loopback-only Iroh QUIC peer serving Gate-17 verified remote compute and 64-byte linear
+/// continuation teleport over `NOBLE_UCM_COMPUTE_ALPN`.
+#[derive(Clone)]
+pub struct IrohUcmComputePeer {
+    endpoint: Endpoint,
+    policy: Arc<OwnedRemoteComputePolicy>,
+    cont_table: Arc<Mutex<LinearContinuationTable>>,
+    admitted_count: Arc<AtomicUsize>,
+    rejected_count: Arc<AtomicUsize>,
+    served_requests: Arc<AtomicUsize>,
+}
+
+struct ComputeAcceptShared {
+    policy: Arc<OwnedRemoteComputePolicy>,
+    cont_table: Arc<Mutex<LinearContinuationTable>>,
+    admitted_count: Arc<AtomicUsize>,
+    rejected_count: Arc<AtomicUsize>,
+    served_requests: Arc<AtomicUsize>,
+    reserved_requests: Arc<AtomicUsize>,
+    stream_sem: Arc<Semaphore>,
+    peer_conn_limiter: PerPeerStreamLimiter,
+    peer_limiter: PerPeerStreamLimiter,
+    max_requests: Option<usize>,
+}
+
+struct ComputeStreamPermits {
+    _stream_permit: OwnedSemaphorePermit,
+    _peer_guard: PerPeerStreamGuard,
+}
+
+impl IrohUcmComputePeer {
+    /// Bind a loopback-only Iroh QUIC compute peer pinned to consumer `policy`.
+    pub async fn bind_loopback(policy: OwnedRemoteComputePolicy) -> Result<Self, String> {
+        Self::bind_loopback_with_key(policy, None).await
+    }
+
+    /// Bind a loopback-only Iroh QUIC compute peer with an optional explicit Ed25519 `SecretKey`.
+    pub async fn bind_loopback_with_key(
+        policy: OwnedRemoteComputePolicy,
+        secret_key: Option<SecretKey>,
+    ) -> Result<Self, String> {
+        let endpoint =
+            bind_loopback_endpoint_with_key(vec![NOBLE_UCM_COMPUTE_ALPN.to_vec()], secret_key)
+                .await
+                .map_err(|e| e.to_string())?;
+        Ok(Self {
+            endpoint,
+            policy: Arc::new(policy),
+            cont_table: Arc::new(Mutex::new(LinearContinuationTable::new())),
+            admitted_count: Arc::new(AtomicUsize::new(0)),
+            rejected_count: Arc::new(AtomicUsize::new(0)),
+            served_requests: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    #[must_use]
+    pub fn endpoint_addr(&self) -> EndpointAddr {
+        self.endpoint.addr()
+    }
+
+    #[must_use]
+    pub fn endpoint_id(&self) -> EndpointId {
+        self.endpoint.id()
+    }
+
+    #[must_use]
+    pub fn served_requests(&self) -> usize {
+        self.served_requests.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn admitted_count(&self) -> usize {
+        self.admitted_count.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn rejected_count(&self) -> usize {
+        self.rejected_count.load(Ordering::Acquire)
+    }
+
+    /// Number of continuations tracked in this peer's linear consumption table.
+    pub fn tracked_continuations(&self) -> Result<usize, String> {
+        let guard = self
+            .cont_table
+            .lock()
+            .map_err(|_| "continuation table lock poisoned".to_string())?;
+        Ok(guard.len())
+    }
+
+    /// Suspend a local execution on this peer and mint a 64-byte [`LinearContinuationToken`].
+    pub fn suspend_local(
+        &self,
+        isa_origin: ContinuationIsaTag,
+        step_index: u64,
+        acc0: u64,
+        acc1: u64,
+        nonce: u64,
+    ) -> Result<LinearContinuationToken, String> {
+        let mut guard = self
+            .cont_table
+            .lock()
+            .map_err(|_| "continuation table lock poisoned".to_string())?;
+        let binding = self.policy.continuation_binding();
+        guard.suspend(&binding, isa_origin, step_index, acc0, acc1, nonce)
+    }
+
+    /// Attempt to consume and resume a 64-byte token locally on this peer.
+    /// Fails closed with `E_CONT_ALREADY_CONSUMED` if already teleported or consumed.
+    pub fn resume_local(
+        &self,
+        token_bytes: &[u8; LINEAR_CONT_TOKEN_BYTES],
+    ) -> Result<ResumedContinuation, String> {
+        let mut guard = self
+            .cont_table
+            .lock()
+            .map_err(|_| "continuation table lock poisoned".to_string())?;
+        let binding = self.policy.continuation_binding();
+        guard.consume_and_resume(token_bytes, &binding)
+    }
+
+    /// Teleport a locally suspended 64-byte linear continuation + 4 KiB Bao `.npkg` v3 stream
+    /// over live loopback Iroh QUIC to `target_peer_addr`.
+    ///
+    /// Performs ALL pre-burn validations (loopback address, policy branch/term match, step
+    /// monotonicity, effective fuel bound, Bao root + integrity check, wire size cap) BEFORE
+    /// transitioning the local token `Suspended -> Teleported` (zero split-brain).
+    pub async fn teleport_continuation_to_peer(
+        &self,
+        target_peer_addr: EndpointAddr,
+        branch_raw: &str,
+        term_path_raw: &str,
+        token: LinearContinuationToken,
+        npkg_bao_json: &str,
+        target_steps: u64,
+    ) -> Result<TeleportResumeAck, String> {
+        validate_loopback_peer_addr(&target_peer_addr)?;
+        let branch = UcmBranchName::parse(branch_raw).map_err(|e| e.to_string())?;
+        let term_path = UcmPath::parse(term_path_raw).map_err(|e| e.to_string())?;
+        verify_policy_branch_and_term(&self.policy, &branch, &term_path)?;
+
+        let token_step = token.step_index();
+        let token_nonce = token.nonce();
+        let effective_fuel_bound = self
+            .policy
+            .fuel_bound
+            .min(self.policy.callee_contract.max_insn_bound);
+        validate_step_range(token_step, target_steps, effective_fuel_bound)?;
+
+        let bao_stream = parse_bao_stream_json(npkg_bao_json)?;
+        verify_pinned_bao_root(&bao_stream.root_hash, &self.policy.expected_bao_root)?;
+        let spec_stream = bao_stream_to_spec_stream(&bao_stream);
+        let npkg_bytes =
+            verify_bao_stream_4k_incremental(&self.policy.expected_bao_root, &spec_stream)
+                .map_err(|e| e.to_string())?;
+        let expected_npkg_blake3 = *blake3::hash(&npkg_bytes).as_bytes();
+
+        let req = UcmComputeWireRequest::TeleportContinuation {
+            branch: branch.as_str().to_string(),
+            term_path: term_path.as_str().to_string(),
+            token_hex: token.to_hex(),
+            npkg_bao_json: npkg_bao_json.to_string(),
+            target_steps,
+        };
+        let req_bytes = encode_bounded_compute_request(&req)?;
+
+        {
+            let mut guard = self
+                .cont_table
+                .lock()
+                .map_err(|_| "continuation table lock poisoned".to_string())?;
+            let binding = self.policy.continuation_binding();
+            guard.mark_teleported(token, &binding)?;
+        }
+
+        let ack =
+            send_teleport_bytes_via_endpoint(&self.endpoint, target_peer_addr, &req_bytes).await?;
+        verify_teleport_ack_fields(
+            &ack,
+            &self.policy,
+            &TeleportAckExpectation {
+                branch: branch.as_str(),
+                term_path: term_path.as_str(),
+                token_step_index: token_step,
+                token_nonce,
+                target_steps,
+                expected_npkg_blake3: &expected_npkg_blake3,
+            },
+        )?;
+        Ok(ack)
+    }
+
+    /// Spawn an unbounded background QUIC accept loop with strict connection/stream/timeout caps.
+    pub fn spawn_accept_loop(&self) -> JoinHandle<()> {
+        self.spawn_accept_loop_bounded(None)
+    }
+
+    /// Spawn a background QUIC accept loop exiting cleanly after `max_requests` bi-streams.
+    pub fn spawn_accept_loop_bounded(&self, max_requests: Option<usize>) -> JoinHandle<()> {
+        let endpoint = self.endpoint.clone();
+        let ctx = Arc::new(ComputeAcceptShared {
+            policy: Arc::clone(&self.policy),
+            cont_table: Arc::clone(&self.cont_table),
+            admitted_count: Arc::clone(&self.admitted_count),
+            rejected_count: Arc::clone(&self.rejected_count),
+            served_requests: Arc::clone(&self.served_requests),
+            reserved_requests: Arc::new(AtomicUsize::new(0)),
+            stream_sem: Arc::new(Semaphore::new(MAX_PEER_NODE_CONCURRENT_STREAMS)),
+            peer_conn_limiter: PerPeerStreamLimiter::new(
+                MAX_CONCURRENT_CONNS_PER_PEER,
+                MAX_COMPUTE_TRACKED_STREAM_PEERS,
+            ),
+            peer_limiter: PerPeerStreamLimiter::new(
+                MAX_STREAMS_PER_PEER,
+                MAX_COMPUTE_TRACKED_STREAM_PEERS,
+            ),
+            max_requests,
+        });
+        let conn_sem = Arc::new(Semaphore::new(MAX_PEER_NODE_CONCURRENT_CONNS));
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        tokio::spawn(async move {
+            if max_requests == Some(0) {
+                return;
+            }
+            let mut conn_tasks: JoinSet<()> = JoinSet::new();
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let incoming = tokio::select! {
+                    changed = shutdown_rx.changed() => match changed {
+                        Ok(()) if *shutdown_rx.borrow() => break,
+                        Ok(()) => continue,
+                        Err(_) => break,
+                    },
+                    maybe_inc = endpoint.accept() => match maybe_inc {
+                        Some(inc) => inc,
+                        None => break,
+                    },
+                };
+                while conn_tasks.try_join_next().is_some() {}
+                let Ok(conn_permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                    drop(incoming);
+                    continue;
+                };
+                let ctx_conn = Arc::clone(&ctx);
+                let tx_conn = shutdown_tx.clone();
+                let rx_conn = shutdown_tx.subscribe();
+                conn_tasks.spawn(async move {
+                    let _conn_permit = conn_permit;
+                    serve_compute_connection(incoming, ctx_conn, tx_conn, rx_conn).await;
+                });
+            }
+            while conn_tasks.join_next().await.is_some() {}
+            if max_requests.is_some() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    }
+
+    /// Gracefully close the underlying Iroh QUIC endpoint.
+    pub async fn close(self) {
+        self.endpoint.close().await;
+    }
+}
+
+/// Send a raw [`UcmComputeWireRequest`] over a fresh loopback Iroh QUIC endpoint to `target_peer_addr`.
+///
+/// Enforces Gate-5 loopback validation fail-fast before binding any socket.
+pub async fn send_raw_teleport_request_over_quic(
+    target_peer_addr: EndpointAddr,
+    req: &UcmComputeWireRequest,
+) -> Result<TeleportResumeAck, String> {
+    send_raw_teleport_request_over_quic_with_key(target_peer_addr, None, req).await
+}
+
+/// Send a raw [`UcmComputeWireRequest`] over a loopback Iroh QUIC endpoint bound with an
+/// explicit optional Ed25519 `SecretKey` (so authorized peer identities can be presented).
+pub async fn send_raw_teleport_request_over_quic_with_key(
+    target_peer_addr: EndpointAddr,
+    secret_key: Option<SecretKey>,
+    req: &UcmComputeWireRequest,
+) -> Result<TeleportResumeAck, String> {
+    validate_loopback_peer_addr(&target_peer_addr)?;
+    let req_bytes = encode_bounded_compute_request(req)?;
+    let endpoint = bind_loopback_endpoint_with_key(Vec::new(), secret_key)
+        .await
+        .map_err(|e| e.to_string())?;
+    let outcome = send_teleport_bytes_via_endpoint(&endpoint, target_peer_addr, &req_bytes).await;
+    endpoint.close().await;
+    outcome
+}
+
+fn encode_bounded_compute_request(req: &UcmComputeWireRequest) -> Result<Vec<u8>, String> {
+    let req_bytes = serde_json::to_vec(req)
+        .map_err(|e| format!("encode remote compute request failed: {e}"))?;
+    if req_bytes.len() > MAX_COMPUTE_WIRE_REQ_BYTES {
+        return Err(format!(
+            "{E_COMPUTE_WIRE_LIMIT_EXCEEDED}: outbound request {} bytes exceeds cap {}",
+            req_bytes.len(),
+            MAX_COMPUTE_WIRE_REQ_BYTES
+        ));
+    }
+    Ok(req_bytes)
+}
+
+async fn send_teleport_bytes_via_endpoint(
+    endpoint: &Endpoint,
+    target_peer_addr: EndpointAddr,
+    req_bytes: &[u8],
+) -> Result<TeleportResumeAck, String> {
+    let rpc_fut = async {
+        let conn = endpoint
+            .connect(target_peer_addr, NOBLE_UCM_COMPUTE_ALPN)
+            .await
+            .map_err(|e| format!("iroh compute connect failed: {e}"))?;
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| format!("iroh compute open_bi failed: {e}"))?;
+        write_frame(&mut send, COMPUTE_REQ_KIND_TELEPORT, req_bytes)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (status, payload) = read_bounded_payload(&mut recv, MAX_COMPUTE_WIRE_RESP_BYTES)
+            .await
+            .map_err(|e| e.to_string())?;
+        conn.close(0u32.into(), b"done");
+
+        if status != COMPUTE_RESP_STATUS_OK {
+            let msg = String::from_utf8_lossy(&payload).into_owned();
+            return Err(format!("remote compute peer rejected teleport: {msg}"));
+        }
+        reject_duplicate_json_keys(&payload).map_err(|e| e.to_string())?;
+        let resp: UcmComputeWireResponse = serde_json::from_slice(&payload)
+            .map_err(|e| format!("{E_COMPUTE_REMOTE_TAMPER}: malformed response JSON: {e}"))?;
+        match resp {
+            UcmComputeWireResponse::TeleportResumeAck(ack) => Ok(ack),
+        }
+    };
+
+    tokio::time::timeout(COMPUTE_STREAM_TIMEOUT, rpc_fut)
+        .await
+        .map_err(|_| "remote compute QUIC teleport RPC timed out".to_string())?
+}
+
+struct TeleportAckExpectation<'a> {
+    branch: &'a str,
+    term_path: &'a str,
+    token_step_index: u64,
+    token_nonce: u64,
+    target_steps: u64,
+    expected_npkg_blake3: &'a [u8; 32],
+}
+
+fn verify_teleport_ack_metadata(
+    ack: &TeleportResumeAck,
+    expected: &TeleportAckExpectation<'_>,
+) -> Result<(), String> {
+    if !ack.gate17_admitted {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: TeleportResumeAck reported gate17_admitted=false"
+        ));
+    }
+    if ack.wx_backend != REMOTE_COMPUTE_WX_BACKEND
+        || ack.native_rx_invoked
+        || ack.step_transition_kind != REMOTE_COMPUTE_STEP_TRANSITION_KIND
+    {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: TeleportResumeAck backend disclosure mismatch"
+        ));
+    }
+    if ack.branch != expected.branch || ack.term_path != expected.term_path {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: TeleportResumeAck branch/term mismatch"
+        ));
+    }
+    if ack.resumed_from_step != expected.token_step_index
+        || ack.completed_step != expected.target_steps
+    {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: TeleportResumeAck step range mismatch"
+        ));
+    }
+    if ack.wx_generation < 1 || ack.wx_epoch < 1 || ack.replayed_symbol_count < 1 {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: TeleportResumeAck W^X or replay metadata invalid"
+        ));
+    }
+    Ok(())
+}
+
+fn verify_teleport_ack_fields(
+    ack: &TeleportResumeAck,
+    policy: &OwnedRemoteComputePolicy,
+    expected: &TeleportAckExpectation<'_>,
+) -> Result<(), String> {
+    verify_teleport_ack_metadata(ack, expected)?;
+    let npkg_digest = Blake3Hex32::parse_hex(&ack.npkg_blake3_hex).map_err(|e| e.to_string())?;
+    if !ct_root_eq(npkg_digest.as_bytes(), expected.expected_npkg_blake3) {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: TeleportResumeAck npkg_blake3_hex disagrees with sent .npkg"
+        ));
+    }
+    let art_digest =
+        Blake3Hex32::parse_hex(&ack.artifact_blake3_hex).map_err(|e| e.to_string())?;
+    if let OwnedRemoteComputeAuth::ProofReplayWithOptionalPins {
+        expected_spec_id: _,
+        expected_exec_text_blake3: _,
+        expected_artifact_blake3: Some(pinned_art),
+    } = &policy.auth
+    {
+        if !ct_root_eq(art_digest.as_bytes(), pinned_art) {
+            return Err(format!(
+                "{E_COMPUTE_REMOTE_TAMPER}: TeleportResumeAck artifact_blake3_hex disagrees with pin"
+            ));
+        }
+    }
+    let expected_digest = compute_teleport_ack_digest(&TeleportAckDigestInputs {
+        mac_key: &policy.cont_mac_key,
+        spec_id: policy.expected_spec_id.as_bytes(),
+        dag_root: &policy.expected_dag_root,
+        nonce: expected.token_nonce,
+        branch: expected.branch,
+        term_path: expected.term_path,
+        resumed_from_step: ack.resumed_from_step,
+        completed_step: ack.completed_step,
+        final_acc0: ack.final_acc0,
+        final_acc1: ack.final_acc1,
+        wx_generation: ack.wx_generation,
+        wx_epoch: ack.wx_epoch,
+        rx_vaddr: ack.rx_vaddr,
+        npkg_blake3: npkg_digest.as_bytes(),
+        artifact_blake3: art_digest.as_bytes(),
+        replayed_symbol_count: ack.replayed_symbol_count,
+        gate17_admitted: ack.gate17_admitted,
+        wx_backend: &ack.wx_backend,
+        native_rx_invoked: ack.native_rx_invoked,
+        step_transition_kind: &ack.step_transition_kind,
+    });
+    let ack_digest = Blake3Hex32::parse_hex(&ack.result_blake3).map_err(|e| e.to_string())?;
+    if !ct_root_eq(ack_digest.as_bytes(), expected_digest.as_bytes()) {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: TeleportResumeAck keyed result_blake3 mismatch"
+        ));
+    }
+    Ok(())
+}
+
+async fn read_compute_request_frame(
+    recv: &mut iroh::endpoint::RecvStream,
+) -> Result<Vec<u8>, String> {
+    let mut header = [0u8; 5];
+    recv.read_exact(&mut header)
+        .await
+        .map_err(|e| format!("read compute request header failed: {e}"))?;
+    let kind = header[0];
+    if kind != COMPUTE_REQ_KIND_TELEPORT {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: unknown compute request frame kind 0x{kind:02x}"
+        ));
+    }
+    let len_u32 = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+    let len = usize::try_from(len_u32).map_err(|_| {
+        format!("{E_COMPUTE_WIRE_LIMIT_EXCEEDED}: request length overflows usize")
+    })?;
+    if len > MAX_COMPUTE_WIRE_REQ_BYTES {
+        return Err(format!(
+            "{E_COMPUTE_WIRE_LIMIT_EXCEEDED}: request {len} bytes exceeds cap \
+             {MAX_COMPUTE_WIRE_REQ_BYTES}"
+        ));
+    }
+    let payload = read_exact_chunked(recv, len)
+        .await
+        .map_err(|e| e.to_string())?;
+    ensure_stream_eof(recv).await.map_err(|e| e.to_string())?;
+    Ok(payload)
+}
+
+fn reserve_compute_request(
+    reserved: &AtomicUsize,
+    max_requests: Option<usize>,
+    shutdown_tx: &watch::Sender<bool>,
+) -> bool {
+    let Some(cap) = max_requests else {
+        return true;
+    };
+    let res = reserved.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        if cur < cap {
+            Some(cur.saturating_add(1))
+        } else {
+            None
+        }
+    });
+    match res {
+        Ok(prev) => {
+            if prev.saturating_add(1) >= cap {
+                let _ = shutdown_tx.send(true);
+            }
+            true
+        }
+        Err(_) => {
+            let _ = shutdown_tx.send(true);
+            false
+        }
+    }
+}
+
+async fn write_compute_frame_and_flush(
+    send: &mut iroh::endpoint::SendStream,
+    status: u8,
+    payload: &[u8],
+) {
+    if write_frame(send, status, payload).await.is_ok() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+    }
+}
+
+enum StreamPermitOutcome {
+    Acquired(Arc<ComputeStreamPermits>),
+    Saturated,
+    MaxRequestsReached,
+}
+
+fn acquire_stream_permits_and_reserve(
+    ctx: &ComputeAcceptShared,
+    remote_id: EndpointId,
+    shutdown_tx: &watch::Sender<bool>,
+) -> StreamPermitOutcome {
+    let Ok(stream_permit) = Arc::clone(&ctx.stream_sem).try_acquire_owned() else {
+        return StreamPermitOutcome::Saturated;
+    };
+    let Some(peer_guard) = ctx.peer_limiter.try_acquire(remote_id) else {
+        drop(stream_permit);
+        return StreamPermitOutcome::Saturated;
+    };
+    if !reserve_compute_request(&ctx.reserved_requests, ctx.max_requests, shutdown_tx) {
+        drop(peer_guard);
+        drop(stream_permit);
+        return StreamPermitOutcome::MaxRequestsReached;
+    }
+    StreamPermitOutcome::Acquired(Arc::new(ComputeStreamPermits {
+        _stream_permit: stream_permit,
+        _peer_guard: peer_guard,
+    }))
+}
+
+async fn reject_unauthorized_peer_connection(
+    conn: iroh::endpoint::Connection,
+    remote_id: EndpointId,
+    ctx: &ComputeAcceptShared,
+    shutdown_tx: &watch::Sender<bool>,
+) {
+    ctx.rejected_count.fetch_add(1, Ordering::AcqRel);
+    ctx.served_requests.fetch_add(1, Ordering::AcqRel);
+    let _ = reserve_compute_request(&ctx.reserved_requests, ctx.max_requests, shutdown_tx);
+    let msg = format!(
+        "{E_COMPUTE_PEER_UNAUTHORIZED}: remote peer {remote_id} is not in allowed_source_peers"
+    );
+    if let Ok(Ok((mut send, _recv))) =
+        tokio::time::timeout(Duration::from_millis(250), conn.accept_bi()).await
+    {
+        write_compute_frame_and_flush(&mut send, COMPUTE_RESP_STATUS_ERR, msg.as_bytes()).await;
+    }
+    conn.close(4u32.into(), E_COMPUTE_PEER_UNAUTHORIZED.as_bytes());
+}
+
+async fn serve_compute_connection(
+    incoming: iroh::endpoint::Incoming,
+    ctx: Arc<ComputeAcceptShared>,
+    shutdown_tx: watch::Sender<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let Ok(Ok(conn)) = tokio::time::timeout(COMPUTE_STREAM_TIMEOUT, incoming).await else {
+        return;
+    };
+    let remote_id = conn.remote_id();
+    if !ctx.policy.allowed_source_peers.contains(&remote_id) {
+        reject_unauthorized_peer_connection(conn, remote_id, &ctx, &shutdown_tx).await;
+        return;
+    }
+    let Some(_peer_conn_guard) = ctx.peer_conn_limiter.try_acquire(remote_id) else {
+        conn.close(1u32.into(), b"peer conn limit");
+        return;
+    };
+
+    let mut stream_tasks: JoinSet<()> = JoinSet::new();
+    let mut accepted_streams = 0usize;
+    let mut close_reason: Option<(u32, &'static [u8])> = None;
+
+    while !*shutdown_rx.borrow() {
+        if accepted_streams >= MAX_COMPUTE_STREAMS_PER_CONN {
+            close_reason = Some((3u32, b"max streams per conn"));
+            break;
+        }
+        let accepted = tokio::select! {
+            changed = shutdown_rx.changed() => match changed {
+                Ok(()) if *shutdown_rx.borrow() => break,
+                Ok(()) => continue,
+                Err(_) => break,
+            },
+            res = tokio::time::timeout(COMPUTE_CONN_IDLE_TIMEOUT, conn.accept_bi()) => match res {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    close_reason = Some((2u32, b"idle timeout"));
+                    break;
+                }
+            },
+        };
+        while stream_tasks.try_join_next().is_some() {}
+        accepted_streams = accepted_streams.saturating_add(1);
+        match acquire_stream_permits_and_reserve(&ctx, remote_id, &shutdown_tx) {
+            StreamPermitOutcome::Acquired(permits) => {
+                spawn_compute_stream_task(
+                    &mut stream_tasks,
+                    &ctx,
+                    remote_id,
+                    accepted.0,
+                    accepted.1,
+                    permits,
+                );
+            }
+            StreamPermitOutcome::Saturated => continue,
+            StreamPermitOutcome::MaxRequestsReached => break,
+        }
+    }
+
+    while stream_tasks.join_next().await.is_some() {}
+    if let Some((code, msg)) = close_reason {
+        conn.close(code.into(), msg);
+    }
+}
+
+fn spawn_compute_stream_task(
+    stream_tasks: &mut JoinSet<()>,
+    ctx: &Arc<ComputeAcceptShared>,
+    remote_id: EndpointId,
+    mut send: iroh::endpoint::SendStream,
+    mut recv: iroh::endpoint::RecvStream,
+    permits: Arc<ComputeStreamPermits>,
+) {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let ctx_stream = Arc::clone(ctx);
+    stream_tasks.spawn(async move {
+        let timed = tokio::time::timeout(
+            COMPUTE_STREAM_TIMEOUT,
+            handle_compute_bi_stream(
+                Arc::clone(&ctx_stream),
+                remote_id,
+                &mut send,
+                &mut recv,
+                permits,
+                Arc::clone(&cancelled),
+            ),
+        )
+        .await;
+        if timed.is_err() {
+            cancelled.store(true, Ordering::Release);
+        }
+        ctx_stream.served_requests.fetch_add(1, Ordering::AcqRel);
+    });
+}
+
+async fn read_and_decode_compute_request(
+    recv: &mut iroh::endpoint::RecvStream,
+) -> Result<UcmComputeWireRequest, String> {
+    let payload = read_compute_request_frame(recv).await?;
+    reject_duplicate_json_keys(&payload).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&payload)
+        .map_err(|err| format!("{E_COMPUTE_REMOTE_TAMPER}: malformed compute request JSON: {err}"))
+}
+
+async fn write_compute_stream_outcome(
+    ctx: &ComputeAcceptShared,
+    send: &mut iroh::endpoint::SendStream,
+    outcome: Result<TeleportResumeAck, String>,
+) {
+    match outcome {
+        Ok(ack) => {
+            ctx.admitted_count.fetch_add(1, Ordering::AcqRel);
+            let resp = UcmComputeWireResponse::TeleportResumeAck(ack);
+            match serde_json::to_vec(&resp) {
+                Ok(bytes) => {
+                    write_compute_frame_and_flush(send, COMPUTE_RESP_STATUS_OK, &bytes).await;
+                }
+                Err(err) => {
+                    let msg = format!("encode compute response failed: {err}");
+                    write_compute_frame_and_flush(send, COMPUTE_RESP_STATUS_ERR, msg.as_bytes())
+                        .await;
+                }
+            }
+        }
+        Err(err) => {
+            ctx.rejected_count.fetch_add(1, Ordering::AcqRel);
+            write_compute_frame_and_flush(send, COMPUTE_RESP_STATUS_ERR, err.as_bytes()).await;
+        }
+    }
+}
+
+async fn handle_compute_bi_stream(
+    ctx: Arc<ComputeAcceptShared>,
+    remote_id: EndpointId,
+    send: &mut iroh::endpoint::SendStream,
+    recv: &mut iroh::endpoint::RecvStream,
+    permits: Arc<ComputeStreamPermits>,
+    cancelled: Arc<AtomicBool>,
+) {
+    if !ctx.policy.allowed_source_peers.contains(&remote_id) {
+        ctx.rejected_count.fetch_add(1, Ordering::AcqRel);
+        let msg = format!(
+            "{E_COMPUTE_PEER_UNAUTHORIZED}: remote peer {remote_id} is not in allowed_source_peers"
+        );
+        write_compute_frame_and_flush(send, COMPUTE_RESP_STATUS_ERR, msg.as_bytes()).await;
+        return;
+    }
+    let req = match read_and_decode_compute_request(recv).await {
+        Ok(r) => r,
+        Err(err) => {
+            ctx.rejected_count.fetch_add(1, Ordering::AcqRel);
+            write_compute_frame_and_flush(send, COMPUTE_RESP_STATUS_ERR, err.as_bytes()).await;
+            return;
+        }
+    };
+
+    let policy = Arc::clone(&ctx.policy);
+    let cont_table = Arc::clone(&ctx.cont_table);
+    let cancel_flag = Arc::clone(&cancelled);
+    let blocking_permits = Arc::clone(&permits);
+    let blocking_res = tokio::task::spawn_blocking(move || {
+        let _held_permits = blocking_permits;
+        process_teleport_request_sync(&policy, &cont_table, req, &cancel_flag)
+    })
+    .await;
+
+    let outcome = match blocking_res {
+        Ok(inner) => inner,
+        Err(join_err) => Err(format!("compute blocking task join failed: {join_err}")),
+    };
+    write_compute_stream_outcome(&ctx, send, outcome).await;
+}
+
+fn check_not_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err("remote compute request cancelled after stream timeout".to_string());
+    }
+    Ok(())
+}
+
+fn verify_policy_branch_and_term(
+    policy: &OwnedRemoteComputePolicy,
+    branch: &UcmBranchName,
+    term_path: &UcmPath,
+) -> Result<(), String> {
+    if branch.as_str() != policy.expected_branch || term_path.as_str() != policy.expected_term_path
+    {
+        return Err(format!(
+            "{E_COMPUTE_POLICY_MISMATCH}: wire branch/term `{}/{}` disagrees with pinned `{}/{}`",
+            branch.as_str(),
+            term_path.as_str(),
+            policy.expected_branch,
+            policy.expected_term_path
+        ));
+    }
+    Ok(())
+}
+
+fn verify_pinned_bao_root(wire_root: &[u8; 32], expected_root: &[u8; 32]) -> Result<(), String> {
+    if !ct_root_eq(wire_root, expected_root) {
+        return Err(format!(
+            "{E_BAO_ROOT_MISMATCH}: inbound Bao stream root_hash disagrees with consumer-pinned expected_bao_root"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_step_range(from_step: u64, target_steps: u64, fuel_bound: u64) -> Result<(), String> {
+    if target_steps < from_step {
+        return Err(format!(
+            "{E_CONT_STEP_REGRESSION}: target_steps {target_steps} < from_step {from_step}"
+        ));
+    }
+    let delta = target_steps.saturating_sub(from_step);
+    if delta > fuel_bound {
+        return Err(format!(
+            "{E_COMPUTE_FUEL_EXCEEDED}: requested {delta} steps exceeds fuel_bound {fuel_bound}"
+        ));
+    }
+    Ok(())
+}
+
+fn build_teleport_resume_ack(
+    policy: &OwnedRemoteComputePolicy,
+    branch: &UcmBranchName,
+    term_path: &UcmPath,
+    slot: &AdmittedRemoteComputeSlot,
+    resumed: &ResumedContinuation,
+    target_steps: u64,
+    final_acc: (u64, u64),
+) -> TeleportResumeAck {
+    let (final_acc0, final_acc1) = final_acc;
+    let npkg_hex = Blake3Hex32::from_bytes(*slot.npkg_blake3()).to_hex();
+    let art_hex = Blake3Hex32::from_bytes(*slot.artifact_blake3()).to_hex();
+    let gate17_admitted = slot.execution_admitted();
+    let native_rx_invoked = false;
+    let result_digest = compute_teleport_ack_digest(&TeleportAckDigestInputs {
+        mac_key: &policy.cont_mac_key,
+        spec_id: policy.expected_spec_id.as_bytes(),
+        dag_root: &policy.expected_dag_root,
+        nonce: resumed.nonce(),
+        branch: branch.as_str(),
+        term_path: term_path.as_str(),
+        resumed_from_step: resumed.step_index(),
+        completed_step: target_steps,
+        final_acc0,
+        final_acc1,
+        wx_generation: slot.wx_generation(),
+        wx_epoch: slot.wx_epoch(),
+        rx_vaddr: slot.rx_vaddr(),
+        npkg_blake3: slot.npkg_blake3(),
+        artifact_blake3: slot.artifact_blake3(),
+        replayed_symbol_count: slot.replayed_symbol_count(),
+        gate17_admitted,
+        wx_backend: REMOTE_COMPUTE_WX_BACKEND,
+        native_rx_invoked,
+        step_transition_kind: REMOTE_COMPUTE_STEP_TRANSITION_KIND,
+    });
+    TeleportResumeAck {
+        branch: branch.as_str().to_string(),
+        term_path: term_path.as_str().to_string(),
+        resumed_from_step: resumed.step_index(),
+        completed_step: target_steps,
+        final_acc0,
+        final_acc1,
+        wx_generation: slot.wx_generation(),
+        wx_epoch: slot.wx_epoch(),
+        rx_vaddr: slot.rx_vaddr(),
+        npkg_blake3_hex: npkg_hex,
+        artifact_blake3_hex: art_hex,
+        replayed_symbol_count: slot.replayed_symbol_count(),
+        gate17_admitted,
+        wx_backend: REMOTE_COMPUTE_WX_BACKEND.to_string(),
+        native_rx_invoked,
+        step_transition_kind: REMOTE_COMPUTE_STEP_TRANSITION_KIND.to_string(),
+        result_blake3: result_digest.to_hex(),
+    }
+}
+
+fn prevalidate_and_consume_continuation(
+    policy: &OwnedRemoteComputePolicy,
+    cont_table: &Mutex<LinearContinuationTable>,
+    token_hex: &str,
+    target_steps: u64,
+    effective_fuel_bound: u64,
+    cancelled: &AtomicBool,
+) -> Result<ResumedContinuation, String> {
+    let raw_token = decode_token_hex_64(token_hex)?;
+    let binding = policy.continuation_binding();
+    let verified = LinearContinuationToken::decode_verified(&raw_token, &binding)?;
+    check_not_cancelled(cancelled)?;
+    validate_step_range(verified.step_index(), target_steps, effective_fuel_bound)?;
+    let mut guard = cont_table
+        .lock()
+        .map_err(|_| "continuation table lock poisoned".to_string())?;
+    guard.consume_and_resume(&raw_token, &binding)
+}
+
+fn process_teleport_request_sync(
+    policy: &OwnedRemoteComputePolicy,
+    cont_table: &Mutex<LinearContinuationTable>,
+    req: UcmComputeWireRequest,
+    cancelled: &AtomicBool,
+) -> Result<TeleportResumeAck, String> {
+    check_not_cancelled(cancelled)?;
+    let UcmComputeWireRequest::TeleportContinuation {
+        branch: branch_raw,
+        term_path: term_path_raw,
+        token_hex,
+        npkg_bao_json,
+        target_steps,
+    } = req;
+
+    let branch = UcmBranchName::parse(&branch_raw).map_err(|e| e.to_string())?;
+    let term_path = UcmPath::parse(&term_path_raw).map_err(|e| e.to_string())?;
+    verify_policy_branch_and_term(policy, &branch, &term_path)?;
+
+    let bao_stream = parse_bao_stream_json(&npkg_bao_json)?;
+    verify_pinned_bao_root(&bao_stream.root_hash, &policy.expected_bao_root)?;
+    check_not_cancelled(cancelled)?;
+
+    let bundle = policy.as_admission_bundle();
+    let slot = admit_and_seal_ucm_npkg_v3_via_spec_handle(
+        &policy.expected_bao_root,
+        &bao_stream,
+        &bundle,
+    )?;
+
+    let resumed = prevalidate_and_consume_continuation(
+        policy,
+        cont_table,
+        &token_hex,
+        target_steps,
+        slot.effective_fuel_bound(),
+        cancelled,
+    )?;
+
+    let final_acc = slot.execute_steps_with_cancel(
+        &policy.expected_dag_root,
+        resumed.step_index(),
+        target_steps,
+        resumed.acc0(),
+        resumed.acc1(),
+        Some(cancelled),
+    )?;
+
+    Ok(build_teleport_resume_ack(
+        policy,
+        &branch,
+        &term_path,
+        &slot,
+        &resumed,
+        target_steps,
+        final_acc,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// CLI Handler (`noble-iroh-store ucm-remote-compute`)
+// ---------------------------------------------------------------------------
+
+fn print_cli_usage() {
+    println!(
+        "Usage: noble-iroh-store ucm-remote-compute --store-dir <DIR> --peer-addr-json <JSON> \
+         --term <path|#hash> [--branch <main>] [--verify-only]\n\n\
+         Pulls and verifies a term's NFD1 + .npkg v3 closure over live loopback Iroh QUIC + 4 KiB Bao.\n\
+         Gate-17 executable RX admission and 64-byte linear continuation teleport require a \
+         consumer-owned NpkgV3AdmissionPolicy + noble-embed SpecHandle."
+    );
+}
+
+enum ParsedCliAction {
+    Help,
+    Run {
+        store_dir: PathBuf,
+        peer_raw: String,
+        term_selector: String,
+        branch: String,
+        verify_only: bool,
+    },
+}
+
+fn take_cli_flag_value(
+    args: &[String],
+    idx: usize,
+    flag: &str,
+    slot: &mut Option<String>,
+) -> Result<usize, String> {
+    if slot.is_some() {
+        return Err(format!("ucm-remote-compute: duplicate flag `{flag}`"));
+    }
+    let val = args
+        .get(idx.saturating_add(1))
+        .ok_or_else(|| format!("ucm-remote-compute: flag `{flag}` requires a value"))?;
+    if val.is_empty() || val.starts_with('-') {
+        return Err(format!(
+            "ucm-remote-compute: flag `{flag}` received missing or flag-like value `{val}`"
+        ));
+    }
+    *slot = Some(val.clone());
+    Ok(idx.saturating_add(2))
+}
+
+fn parse_cli_args(args: &[String]) -> Result<ParsedCliAction, String> {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        return Ok(ParsedCliAction::Help);
+    }
+    let mut store_dir: Option<String> = None;
+    let mut peer_raw: Option<String> = None;
+    let mut term_selector: Option<String> = None;
+    let mut branch: Option<String> = None;
+    let mut verify_only = false;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--store-dir" => idx = take_cli_flag_value(args, idx, "--store-dir", &mut store_dir)?,
+            "--peer-addr-json" => {
+                idx = take_cli_flag_value(args, idx, "--peer-addr-json", &mut peer_raw)?;
+            }
+            "--term" => idx = take_cli_flag_value(args, idx, "--term", &mut term_selector)?,
+            "--branch" => idx = take_cli_flag_value(args, idx, "--branch", &mut branch)?,
+            "--verify-only" => {
+                if verify_only {
+                    return Err("ucm-remote-compute: duplicate flag `--verify-only`".to_string());
+                }
+                verify_only = true;
+                idx = idx.saturating_add(1);
+            }
+            other => {
+                return Err(format!(
+                    "ucm-remote-compute: unknown or unexpected argument `{other}`"
+                ));
+            }
+        }
+    }
+
+    let store_dir = store_dir
+        .ok_or_else(|| "ucm-remote-compute: missing required flag `--store-dir`".to_string())?;
+    let peer_raw = peer_raw.ok_or_else(|| {
+        "ucm-remote-compute: missing required flag `--peer-addr-json`".to_string()
+    })?;
+    if peer_raw.len() > MAX_CLI_PEER_ADDR_JSON_BYTES {
+        return Err(format!(
+            "{E_COMPUTE_WIRE_LIMIT_EXCEEDED}: --peer-addr-json {} bytes exceeds cap \
+             {MAX_CLI_PEER_ADDR_JSON_BYTES}",
+            peer_raw.len()
+        ));
+    }
+    let term_selector = term_selector
+        .ok_or_else(|| "ucm-remote-compute: missing required flag `--term`".to_string())?;
+
+    Ok(ParsedCliAction::Run {
+        store_dir: PathBuf::from(store_dir),
+        peer_raw,
+        term_selector,
+        branch: branch.unwrap_or_else(|| DEFAULT_UCM_BRANCH.to_string()),
+        verify_only,
+    })
+}
+
+/// CLI entrypoint for `noble-iroh-store ucm-remote-compute`.
+pub async fn cmd_ucm_remote_compute(args: &[String]) -> Result<(), String> {
+    let (store_dir, peer_raw, term_selector, branch, verify_only) = match parse_cli_args(args)? {
+        ParsedCliAction::Help => {
+            print_cli_usage();
+            return Ok(());
+        }
+        ParsedCliAction::Run {
+            store_dir,
+            peer_raw,
+            term_selector,
+            branch,
+            verify_only,
+        } => (store_dir, peer_raw, term_selector, branch, verify_only),
+    };
+
+    reject_duplicate_json_keys(peer_raw.as_bytes()).map_err(|e| e.to_string())?;
+    let peer_addr: EndpointAddr = serde_json::from_str(&peer_raw)
+        .map_err(|e| format!("ucm-remote-compute: invalid --peer-addr-json: {e}"))?;
+    validate_loopback_peer_addr(&peer_addr)?;
+
+    let mode = if verify_only {
+        RemoteExecMode::DryRun
+    } else {
+        RemoteExecMode::PersistVerified
+    };
+
+    let report =
+        ucm_remote_exec_over_quic_bao(&store_dir, peer_addr, &branch, &term_selector, mode).await?;
+
+    let closure_hex: Vec<String> = report
+        .closure_blobs
+        .iter()
+        .map(Blake3Hex32::to_hex)
+        .collect();
+    let out = serde_json::json!({
+        "status": "ucm_remote_compute_closure_verified_policy_required_for_rx",
+        "store_dir": store_dir.display().to_string(),
+        "branch": report.branch,
+        "snapshot_digest": report.snapshot_digest.to_hex(),
+        "snapshot_generation": report.snapshot_generation,
+        "term_path": report.term_path,
+        "term_spec_id": report.term_spec_id.as_ref().map(Blake3Hex32::to_hex),
+        "dag_blob": report.dag_blob.to_hex(),
+        "dag_root": report.dag_root.to_hex(),
+        "npkg_v3_blob": report.npkg_v3_blob.as_ref().map(Blake3Hex32::to_hex),
+        "closure_blobs": closure_hex,
+        "closure_attestation_blake3": report.closure_attestation_blake3.to_hex(),
+        "blobs_transferred": report.blobs_transferred,
+        "already_present_blobs": report.already_present_blobs,
+        "bytes_transferred": report.bytes_transferred,
+        "wire_fetches": report.wire_fetches,
+        "verify_only": verify_only,
+        "bao_verified": report.bao_verified,
+        "closure_verified": report.closure_verified,
+        "gate17_rx_admitted": false,
+        "execution_admitted": false,
+        "boundary_note": CLI_GATE17_BOUNDARY_NOTE,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
