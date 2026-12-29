@@ -1038,10 +1038,10 @@ jobs:
       - name: Build release noble-pcc, noble-lower, and noble-synth-check binaries for Lattice DAG
         run: cargo build --locked --release -p noble-pcc -p noble-lower --bins
 
-      - name: Check proof replay and distance workflow definitions
+      - name: Check pre-commit and release workflow definitions
         run: |
           set -euo pipefail
-          for dag in workflows/noble-proof-replay.ncl workflows/noble-levenshtein.ncl; do
+          for dag in workflows/pre-commit.ncl workflows/noble-v1-release-gate.ncl; do
             nickel typecheck "$dag"
             nickel export "$dag" > /dev/null
           done

@@ -3,41 +3,35 @@
 use xtask::hooks::{
     enclosing_crate_rel, is_verus_protected_crate, lattice_hook_block, merge_hook_block,
     parse_dry_run_action_count, parse_fixpoint_json, parse_scorecard_output,
-    vein_fixpoint_hook_block, LATTICE_BEGIN_MARKER, LATTICE_END_MARKER,
-    VEIN_FIXPOINT_BEGIN_MARKER, VEIN_FIXPOINT_END_MARKER,
+    render_lattice_only_hook, LATTICE_BEGIN_MARKER, LATTICE_END_MARKER,
+    LEGACY_VEIN_BEGIN_MARKER, LEGACY_VEIN_END_MARKER, LEGACY_VEIN_FIXPOINT_BEGIN_MARKER,
+    LEGACY_VEIN_FIXPOINT_END_MARKER, PRE_COMMIT_WORKFLOW_REL,
 };
 use xtask::util::repo_root;
 
 #[test]
-fn merge_hook_block_is_idempotent_and_preserves_lattice_and_vein() {
-    let initial = merge_hook_block(
-        None,
-        LATTICE_BEGIN_MARKER,
-        LATTICE_END_MARKER,
-        &lattice_hook_block(),
+fn render_lattice_only_hook_is_idempotent_and_strips_legacy_vein_blocks() {
+    let legacy = format!(
+        "#!/bin/sh\nset -eu\n\n{}\n\n{LEGACY_VEIN_FIXPOINT_BEGIN_MARKER}\nvein pre-commit\n{LEGACY_VEIN_FIXPOINT_END_MARKER}\n\n{LEGACY_VEIN_BEGIN_MARKER}\nvein pre-commit\n{LEGACY_VEIN_END_MARKER}\n",
+        lattice_hook_block()
     );
-    assert!(initial.starts_with("#!/bin/sh\nset -eu\n"));
-    assert!(initial.contains(LATTICE_BEGIN_MARKER));
+    let rendered = render_lattice_only_hook(Some(&legacy));
+    assert!(rendered.starts_with("#!/bin/sh\nset -eu\n"));
+    assert!(rendered.contains(LATTICE_BEGIN_MARKER));
+    assert!(rendered.contains("lattice pre-commit"));
+    assert!(!rendered.contains(LEGACY_VEIN_FIXPOINT_BEGIN_MARKER));
+    assert!(!rendered.contains(LEGACY_VEIN_BEGIN_MARKER));
+    assert!(!rendered.contains("/home/"));
 
-    let with_vein = merge_hook_block(
-        Some(&initial),
-        VEIN_FIXPOINT_BEGIN_MARKER,
-        VEIN_FIXPOINT_END_MARKER,
-        &vein_fixpoint_hook_block(),
-    );
-    assert!(with_vein.contains(LATTICE_BEGIN_MARKER));
-    assert!(with_vein.contains(VEIN_FIXPOINT_BEGIN_MARKER));
-    assert!(!with_vein.contains("/home/"));
-
-    let reapplied = merge_hook_block(
-        Some(&with_vein),
-        VEIN_FIXPOINT_BEGIN_MARKER,
-        VEIN_FIXPOINT_END_MARKER,
-        &vein_fixpoint_hook_block(),
-    );
-    assert_eq!(with_vein, reapplied);
-    assert_eq!(reapplied.matches(VEIN_FIXPOINT_BEGIN_MARKER).count(), 1);
+    let reapplied = render_lattice_only_hook(Some(&rendered));
+    assert_eq!(rendered, reapplied);
     assert_eq!(reapplied.matches(LATTICE_BEGIN_MARKER).count(), 1);
+
+    let root = repo_root().expect("repo_root");
+    assert!(
+        root.join(PRE_COMMIT_WORKFLOW_REL).is_file(),
+        "workflows/pre-commit.ncl must exist"
+    );
 }
 
 #[test]
@@ -45,15 +39,15 @@ fn merge_hook_block_inserts_before_trailing_exit_zero() {
     let existing = "#!/bin/sh\nset -eu\necho custom\nexit 0\n";
     let merged = merge_hook_block(
         Some(existing),
-        VEIN_FIXPOINT_BEGIN_MARKER,
-        VEIN_FIXPOINT_END_MARKER,
-        &vein_fixpoint_hook_block(),
+        LATTICE_BEGIN_MARKER,
+        LATTICE_END_MARKER,
+        &lattice_hook_block(),
     );
-    let vein_pos = merged.find(VEIN_FIXPOINT_BEGIN_MARKER);
+    let lattice_pos = merged.find(LATTICE_BEGIN_MARKER);
     let exit_pos = merged.rfind("\nexit 0");
-    assert!(vein_pos.is_some());
+    assert!(lattice_pos.is_some());
     assert!(exit_pos.is_some());
-    assert!(vein_pos < exit_pos);
+    assert!(lattice_pos < exit_pos);
 }
 
 #[test]

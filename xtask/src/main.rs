@@ -16,7 +16,7 @@ Hygiene, TCB & CLI:
   check-admission-binding      Gate 17 alone: typed .npkg v3 admission ledger (fast; used by pre-commit)
   ratchet-scorecard            Gate 22 alone: zero-headroom monotonic ratchet scorecard & next-target selector
   dev-check                    Fast (<15s) local gate: Gate 17 + guard-nssa .nssa sweep + readme --check
-  install-hooks                Idempotently install/check Lattice + fixpoint Vein git pre-commit hook
+  install-hooks                Idempotently install/check Lattice pre-commit hook (workflows/pre-commit.ncl)
   pre-commit-vein-fixpoint     Staged-safe fixpoint Vein convergence + anti-line-packing scorecard gate
   check-public-release         Public-release governance, license, private-leak scan & 17/17 hygiene gate
   check-zero-posix             Zero-POSIX #![no_std] & 3-target freestanding C99 verification (7/7)

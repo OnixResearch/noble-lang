@@ -1,0 +1,42 @@
+= Unified Lattice Pre-Commit Workflow DAG (`workflows/pre-commit.ncl`)
+:scope: noble
+:kind: receipt
+:milestone: unified-lattice-precommit-workflow
+:date: 2026-12-29
+
+== Summary
+
+Consolidated every Noble pre-commit hook into a single typed Lattice Nickel DAG (`workflows/pre-commit.ncl`) auto-discovered and executed by `lattice pre-commit`, reducing `.git/hooks/pre-commit` to a single fail-closed `# BEGIN LATTICE-PRE-COMMIT-HOOK` entrypoint (`cargo xtask install-hooks`).
+
+== Architecture & Changes
+
+1. *Unified Lattice Pre-Commit DAG (`workflows/pre-commit.ncl`, 11 nodes, 13 edges):*
+   * Retired the unreferenced legacy `workflows/noble-proof-replay.ncl` and replaced its slot with `workflows/pre-commit.ncl`, keeping the Gate 19 / Gate 22 downward ceiling strictly locked at `workflows_ncl = 12 <= 12` and `workflows_nested_ncl = 1 <= 1` with zero ratchet loosening.
+   * Root parallel nodes:
+     - `classify-staged`: zero-fork in-process `lattice pre-commit classify` routing `rust=*.rs`, `ratchet=*.rs,docs/ratchet-ledger.json,workflows/*.ncl`, `nssa=*.nssa`, and `vault=docs/vault/*.adoc`.
+     - `hygiene-shield`: zero-fork in-process `lattice pre-commit hygiene --ban-host-paths --ban-lock-ssh --ban-secrets --check-vault-policy`.
+   * Diff-routed concurrent gates joined by `merge-pre-commit-settled` (`merge_policy = "settled"`):
+     - `vein-fixpoint-and-rust-gates` (`has_rust=true`): `vein pre-commit` -> scoped fixpoint Vein (`xtask pre-commit-vein-fixpoint`, Verus-safe, auto-restaging on clean crates, anti-line-packing scorecard) -> `cargo-octet guard --stdin --fail-on-errors` -> Gate 17 `xtask check-admission-binding`.
+     - `ratchet-monotonic-gate` (`has_ratchet=true`): Gate 22 `xtask ratchet-scorecard --check-monotonic-against HEAD`.
+     - `guard-nssa-fastvc-gate` (`has_nssa=true`): shift-left `noble guard-nssa --fastvc` over staged `.nssa` files.
+     - `mneme-vault-hygiene-gate` (`has_vault=true`): `xtask sync-mneme-vault --check-hygiene-only`.
+2. *Single Lattice-Only Git Hook (`xtask/src/hooks.rs`, `xtask/tests/hooks_pre_commit.rs`):*
+   * `cargo xtask install-hooks [--check]` now writes only `# BEGIN LATTICE-PRE-COMMIT-HOOK` (fail-closed if `lattice` is absent on `PATH`), idempotently strips any legacy standalone `# BEGIN VEIN-FIXPOINT-PRE-COMMIT-HOOK` / `# BEGIN VEIN-PRE-COMMIT-HOOK` blocks, and requires `workflows/pre-commit.ncl` to exist.
+3. *CI Workflow Sync (`.github/workflows/noble-ci.yml`):*
+   * Updated the Nickel typecheck/export check from retired `workflows/noble-proof-replay.ncl` to `workflows/pre-commit.ncl` and `workflows/noble-v1-release-gate.ncl`.
+
+== Verification Receipts
+
+* `nickel typecheck workflows/pre-commit.ncl`: PASS.
+* `lattice import --check workflows/pre-commit.ncl`: PASS (`11 nodes, 13 edges`).
+* `lattice lint --strict workflows/pre-commit.ncl`: PASS (`fatal=0, warnings=0`).
+* `lattice sim --all-branches workflows/pre-commit.ncl`: PASS (`scenarios=1, completed=1, deadlocked=0, branches=4/4 (100%)`).
+* `cargo-octet guard xtask/src/hooks.rs --fail-on-findings`: `0` findings (`3 ms`).
+* `cargo --offline test -p xtask --test hooks_pre_commit`: `4/4` PASS.
+* `cargo --offline run -p xtask -- check-tcb-hygiene`: `23/23` `ALL_TCB_HYGIENE_GATES_PASSED`.
+* `cargo --offline run -p xtask -- ratchet-scorecard --check-monotonic-against origin/main`: `25/25` PASS (`workflows_ncl=12 <= 12`).
+* Live `git commit` executed end-to-end through `.git/hooks/pre-commit` -> `lattice pre-commit` -> `workflows/pre-commit.ncl` (exercising Step 1 staged workflow lint/sim + Step 2 `hygiene`, `vein-fixpoint-and-rust-gates`, `ratchet-monotonic-gate`, and `mneme-vault-hygiene-gate` concurrently).
+
+== Upstream Friction
+
+* Upstream Friction: none

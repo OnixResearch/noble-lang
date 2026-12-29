@@ -2,11 +2,12 @@
 //! Git pre-commit hook management (`install-hooks`) and scoped fixpoint Vein pre-commit gate
 //! (`pre-commit-vein-fixpoint`).
 //!
-//! Keeps `.git/hooks/pre-commit` portable (zero host-local paths, zero tracked `.sh`/`.py`
-//! scripts per Gate 14) while combining:
-//!   1. `# BEGIN LATTICE-PRE-COMMIT-HOOK` (`lattice pre-commit`)
-//!   2. `# BEGIN VEIN-FIXPOINT-PRE-COMMIT-HOOK` (`vein pre-commit` + scoped fixpoint Vein
-//!      extraction/convergence + anti-line-packing/ratchet scorecard on staged Rust crates).
+//! All pre-commit checks live in the typed Lattice DAG `workflows/pre-commit.ncl`. The git
+//! `pre-commit` hook stays a single portable Lattice-only entrypoint (zero host-local paths,
+//! zero tracked `.sh`/`.py` scripts per Gate 14) that invokes `lattice pre-commit`, which
+//! auto-discovers and executes `workflows/pre-commit.ncl` (including `vein pre-commit`,
+//! `xtask pre-commit-vein-fixpoint`, `cargo-octet guard`, Gate 17, Gate 22, `.nssa` FastVC,
+//! and Mneme vault hygiene).
 
 use std::collections::BTreeSet;
 use std::env;
@@ -20,8 +21,11 @@ use crate::util::{find_in_path, is_executable_file, repo_root};
 
 pub const LATTICE_BEGIN_MARKER: &str = "# BEGIN LATTICE-PRE-COMMIT-HOOK";
 pub const LATTICE_END_MARKER: &str = "# END LATTICE-PRE-COMMIT-HOOK";
-pub const VEIN_FIXPOINT_BEGIN_MARKER: &str = "# BEGIN VEIN-FIXPOINT-PRE-COMMIT-HOOK";
-pub const VEIN_FIXPOINT_END_MARKER: &str = "# END VEIN-FIXPOINT-PRE-COMMIT-HOOK";
+pub const LEGACY_VEIN_FIXPOINT_BEGIN_MARKER: &str = "# BEGIN VEIN-FIXPOINT-PRE-COMMIT-HOOK";
+pub const LEGACY_VEIN_FIXPOINT_END_MARKER: &str = "# END VEIN-FIXPOINT-PRE-COMMIT-HOOK";
+pub const LEGACY_VEIN_BEGIN_MARKER: &str = "# BEGIN VEIN-PRE-COMMIT-HOOK";
+pub const LEGACY_VEIN_END_MARKER: &str = "# END VEIN-PRE-COMMIT-HOOK";
+pub const PRE_COMMIT_WORKFLOW_REL: &str = "workflows/pre-commit.ncl";
 
 /// Verus-verified `#![no_std]` / TCB crates whose `verus! { ... }` blocks and pinned
 /// `scripts/verus-reviewed-properties.json` obligations must not be rewritten behind Verus during
@@ -79,39 +83,52 @@ pub fn lattice_hook_block() -> String {
         "# BEGIN LATTICE-PRE-COMMIT-HOOK\n",
         "if command -v lattice >/dev/null 2>&1; then\n",
         "  lattice pre-commit || exit $?\n",
+        "else\n",
+        "  echo \"pre-commit: lattice not found on PATH (required for workflows/pre-commit.ncl)\" >&2\n",
+        "  exit 1\n",
         "fi\n",
         "# END LATTICE-PRE-COMMIT-HOOK",
     )
     .to_string()
 }
 
-pub fn vein_fixpoint_hook_block() -> String {
-    concat!(
-        "# BEGIN VEIN-FIXPOINT-PRE-COMMIT-HOOK\n",
-        "if command -v vein >/dev/null 2>&1; then\n",
-        "  vein pre-commit || exit $?\n",
-        "  if git diff --cached --name-only --no-renames --diff-filter=ACMR -- '*.rs' | grep -q .; then\n",
-        "    XTASK_BIN=\"\"\n",
-        "    if ! git diff --cached --name-only -- xtask/ | grep -q .; then\n",
-        "      if [ -n \"${CARGO_TARGET_DIR:-}\" ] && [ -x \"${CARGO_TARGET_DIR}/debug/xtask\" ]; then\n",
-        "        XTASK_BIN=\"${CARGO_TARGET_DIR}/debug/xtask\"\n",
-        "      elif [ -x \"./target/debug/xtask\" ]; then\n",
-        "        XTASK_BIN=\"./target/debug/xtask\"\n",
-        "      fi\n",
-        "    fi\n",
-        "    if [ -n \"$XTASK_BIN\" ]; then\n",
-        "      \"$XTASK_BIN\" pre-commit-vein-fixpoint || exit $?\n",
-        "    else\n",
-        "      cargo --offline run --quiet -p xtask -- pre-commit-vein-fixpoint || exit $?\n",
-        "    fi\n",
-        "  fi\n",
-        "else\n",
-        "  echo \"pre-commit: vein not found on PATH (required for fixpoint Vein gate)\" >&2\n",
-        "  exit 1\n",
-        "fi\n",
-        "# END VEIN-FIXPOINT-PRE-COMMIT-HOOK",
+/// Remove a legacy marker-delimited hook block (and collapse surrounding blank lines) when
+/// migrating all pre-commit gates into `workflows/pre-commit.ncl`.
+pub fn strip_hook_block(content: &str, begin_marker: &str, end_marker: &str) -> String {
+    let Some(start) = content.find(begin_marker) else {
+        return content.to_string();
+    };
+    let Some(end_marker_start) = content[start..].find(end_marker) else {
+        return content.to_string();
+    };
+    let end = start + end_marker_start + end_marker.len();
+    let prefix = content[..start].trim_end_matches('\n');
+    let suffix = content[end..].trim_start_matches('\n');
+    match (prefix.is_empty(), suffix.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => format!("{suffix}\n"),
+        (false, true) => format!("{prefix}\n"),
+        (false, false) => format!("{prefix}\n\n{suffix}"),
+    }
+}
+
+/// Render the canonical Lattice-only git `pre-commit` hook content, stripping any legacy
+/// standalone Vein hook blocks that have been migrated into `workflows/pre-commit.ncl`.
+pub fn render_lattice_only_hook(existing: Option<&str>) -> String {
+    let cleaned = existing.map(|src| {
+        let no_fp = strip_hook_block(
+            src,
+            LEGACY_VEIN_FIXPOINT_BEGIN_MARKER,
+            LEGACY_VEIN_FIXPOINT_END_MARKER,
+        );
+        strip_hook_block(&no_fp, LEGACY_VEIN_BEGIN_MARKER, LEGACY_VEIN_END_MARKER)
+    });
+    merge_hook_block(
+        cleaned.as_deref(),
+        LATTICE_BEGIN_MARKER,
+        LATTICE_END_MARKER,
+        &lattice_hook_block(),
     )
-    .to_string()
 }
 
 fn find_hook_insertion_index(lines: &[&str]) -> Option<usize> {
@@ -257,7 +274,8 @@ fn write_executable_hook(hook_path: &Path, desired: &str) -> Result<(), String> 
     Ok(())
 }
 
-/// Install (or `--check`) the idempotent Lattice + fixpoint Vein git pre-commit hook.
+/// Install (or `--check`) the idempotent Lattice-only git pre-commit hook backed by
+/// `workflows/pre-commit.ncl`.
 pub fn run_install_hooks(args: &[String]) -> Result<(), String> {
     let mut check_only = false;
     for arg in args {
@@ -266,7 +284,8 @@ pub fn run_install_hooks(args: &[String]) -> Result<(), String> {
             "-h" | "--help" => {
                 println!(
                     "Usage: cargo xtask install-hooks [--check]\n\
-                     Idempotently installs (or checks) the Lattice + fixpoint Vein pre-commit hook."
+                     Idempotently installs (or checks) the Lattice pre-commit hook backed by \
+                     workflows/pre-commit.ncl."
                 );
                 return Ok(());
             }
@@ -280,6 +299,13 @@ pub fn run_install_hooks(args: &[String]) -> Result<(), String> {
     }
 
     let root = repo_root()?;
+    let workflow_path = root.join(PRE_COMMIT_WORKFLOW_REL);
+    if !workflow_path.is_file() {
+        return Err(format!(
+            "missing Lattice pre-commit DAG at {}",
+            workflow_path.display()
+        ));
+    }
     let hook_path = resolve_pre_commit_hook_path(&root)?;
     let existing = match fs::read_to_string(&hook_path) {
         Ok(s) => Some(s),
@@ -292,18 +318,7 @@ pub fn run_install_hooks(args: &[String]) -> Result<(), String> {
         }
     };
 
-    let with_lattice = merge_hook_block(
-        existing.as_deref(),
-        LATTICE_BEGIN_MARKER,
-        LATTICE_END_MARKER,
-        &lattice_hook_block(),
-    );
-    let desired = merge_hook_block(
-        Some(&with_lattice),
-        VEIN_FIXPOINT_BEGIN_MARKER,
-        VEIN_FIXPOINT_END_MARKER,
-        &vein_fixpoint_hook_block(),
-    );
+    let desired = render_lattice_only_hook(existing.as_deref());
 
     if check_only {
         if existing.as_deref() != Some(desired.as_str()) || !is_executable_file(&hook_path) {
@@ -314,7 +329,7 @@ pub fn run_install_hooks(args: &[String]) -> Result<(), String> {
             ));
         }
         println!(
-            "install-hooks: OK (Lattice + fixpoint Vein pre-commit hook verified at {})",
+            "install-hooks: OK (Lattice pre-commit hook verified at {} -> {PRE_COMMIT_WORKFLOW_REL})",
             hook_path.display()
         );
         return Ok(());
@@ -322,7 +337,7 @@ pub fn run_install_hooks(args: &[String]) -> Result<(), String> {
 
     write_executable_hook(&hook_path, &desired)?;
     println!(
-        "install-hooks: installed Lattice + fixpoint Vein pre-commit hook at {}",
+        "install-hooks: installed Lattice pre-commit hook at {} -> {PRE_COMMIT_WORKFLOW_REL}",
         hook_path.display()
     );
     Ok(())
