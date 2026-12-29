@@ -16,6 +16,7 @@ pub use noble_store_core::nsto_subtype_edges;
 pub use noble_store_core::ouroboros_store;
 pub use noble_store_core::spec_market;
 pub use noble_store_core::storage_port;
+pub use noble_store_core::ucm_namespace;
 
 pub mod bao_stream_verify;
 pub mod blake3_foundry_kit;
@@ -31,4 +32,5 @@ pub mod standards_foundry_kit;
 pub mod store_bridge;
 pub mod subtype_edge_store;
 pub mod superopt_market;
+pub mod ucm_sync;
 pub mod witness_adapter;

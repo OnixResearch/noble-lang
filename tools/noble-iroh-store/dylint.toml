@@ -5,6 +5,10 @@
 core_source_scopes = [
   "src",
 ]
+shell_source_scopes = [
+  "src/main.rs",
+  "src/iroh_transport.rs",
+]
 
 disabled_lints = [
   # Tier 2: style / size / structure lints

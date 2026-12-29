@@ -172,7 +172,7 @@ struct PeerStoreState {
     entries: Vec<DocIndexEntry>,
 }
 
-async fn bind_loopback_endpoint(alpns: Vec<Vec<u8>>) -> Result<Endpoint, CoreError> {
+pub(crate) async fn bind_loopback_endpoint(alpns: Vec<Vec<u8>>) -> Result<Endpoint, CoreError> {
     let mut builder = Endpoint::builder(presets::Minimal)
         .clear_ip_transports()
         .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))

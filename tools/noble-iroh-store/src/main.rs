@@ -47,6 +47,11 @@ use noble_iroh_store::spec_resolver::{
 };
 use noble_iroh_store::storage_port::SlotStoragePort;
 use noble_iroh_store::store_bridge::{export_store_bridge, StoreBridgeExportReport};
+use noble_iroh_store::ucm_sync::{
+    ucm_pull_over_quic_bao, ucm_push_over_quic_bao, ucm_remote_exec_over_quic_bao,
+    IrohUcmSyncServer, RemoteExecMode, UcmPushPolicy, DEFAULT_UCM_BRANCH, E_UCM_REMOTE_TAMPER,
+    NOBLE_UCM_SYNC_ALPN,
+};
 use noble_iroh_store::witness_adapter::{
     default_witness_checker_digest, NpkgPubkeySource, NpkgWitnessConfig, SubprocessNpkgVerifier,
     SubprocessWitnessVerifier, WitnessCheckConfig,
@@ -86,7 +91,11 @@ fn print_usage() {
            world-commit         Commit a monotonic NMD1 Merkle-HAMT WorldRootSnapshot (optionally indexing --nfd1 subgraphs or MVCC --rollback-to) in --store-dir\n\
            world-pareto         Insert/resolve Pareto frontier candidates (--spec-id, --isa) or record E-graph equiv edges (--equiv-rhs) in --store-dir\n\
            world-serve          Bind a loopback Iroh QUIC + 4 KiB Bao server (`noble-world-merkle/v1`) for --data-dir (optional --max-requests <N>)\n\
-           world-reconcile      Merkle subtree set-reconciliation from --remote-store-dir or live QUIC --peer-addr-json into --local-store-dir\n\n\
+           world-reconcile      Merkle subtree set-reconciliation from --remote-store-dir or live QUIC --peer-addr-json into --local-store-dir\n\
+           ucm-serve            Bind a loopback Iroh QUIC + 4 KiB Bao UCM server (`noble-ucm-sync/v1`) for --store-dir [--read-only | --allow-push-peer <id>] [--max-requests <N>]\n\
+           ucm-push             Delta-push verified UCM branch closure over live Iroh QUIC + 4 KiB Bao from --store-dir to --peer-addr-json [--branch main]\n\
+           ucm-pull             Delta-pull verified UCM branch closure over live Iroh QUIC + 4 KiB Bao from --peer-addr-json into --store-dir [--branch main]\n\
+           ucm-remote-exec      Pull & verify a term's NFD1 + .npkg v3 closure over Iroh QUIC + 4 KiB Bao (--term <path|#hash>, [--isa --step-bound --stack-bytes], execution_admitted=false)\n\n\
          Verification Modes (--verify-mode):\n\
            npkg         (DEFAULT) `noble-witness-check verify-npkg --require-replayed`\n\
            option-b     `noble-witness-check verify-option-b-export --nonvacuous-theorem ... --live-replay` (consumer-owned certification)\n",
@@ -3881,6 +3890,360 @@ fn cmd_world_reconcile(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+async fn cmd_ucm_serve(args: &[String]) -> Result<(), String> {
+    let store_dir = PathBuf::from(
+        opt_flag(args, "--store-dir")
+            .or_else(|| opt_flag(args, "--data-dir"))
+            .ok_or_else(|| "missing required flag `--store-dir`".to_string())?,
+    );
+    let max_requests: Option<usize> = match opt_flag(args, "--max-requests") {
+        Some(raw) => Some(
+            raw.parse::<usize>()
+                .map_err(|e| format!("invalid --max-requests: {e}"))?,
+        ),
+        None => None,
+    };
+    let read_only = args.iter().any(|a| a == "--read-only");
+    let allow_peer_strs = all_flags(args, "--allow-push-peer")?;
+    if read_only && !allow_peer_strs.is_empty() {
+        return Err(
+            "conflicting flags: `--read-only` cannot be combined with `--allow-push-peer`"
+                .to_string(),
+        );
+    }
+    let push_policy = if read_only {
+        UcmPushPolicy::ReadOnly
+    } else if !allow_peer_strs.is_empty() {
+        let mut allowed = std::collections::BTreeSet::new();
+        for raw_id in allow_peer_strs {
+            let id: iroh::EndpointId = raw_id
+                .trim()
+                .parse()
+                .map_err(|e| format!("invalid --allow-push-peer `{raw_id}`: {e}"))?;
+            let _ = allowed.insert(id);
+        }
+        UcmPushPolicy::AllowAuthorizedPeers(allowed)
+    } else {
+        UcmPushPolicy::AllowLoopbackFastForward
+    };
+
+    let server = IrohUcmSyncServer::bind_loopback_with_policy(store_dir.clone(), push_policy)
+        .await
+        .map_err(|e| e.to_string())?;
+    let shutdown_listener = ShutdownListener::install();
+
+    let endpoint_addr = server.endpoint_addr();
+    let endpoint_addr_json = serde_json::to_string(&endpoint_addr).map_err(|e| e.to_string())?;
+    let alpn = String::from_utf8_lossy(NOBLE_UCM_SYNC_ALPN).into_owned();
+
+    let info = serde_json::json!({
+        "status": "ucm_serving",
+        "alpn": alpn,
+        "push_policy": server.push_policy().label(),
+        "endpoint_id": server.endpoint_id().to_string(),
+        "endpoint_addr": endpoint_addr,
+        "endpoint_addr_json": endpoint_addr_json,
+        "store_dir": store_dir.display().to_string(),
+        "max_requests": max_requests,
+        "execution_admitted": false,
+    });
+    println!(
+        "{}",
+        serde_json::to_string(&info).map_err(|e| e.to_string())?
+    );
+    io::stdout()
+        .flush()
+        .map_err(|e| format!("flush stdout failed: {e}"))?;
+
+    let mut accept_handle = server.spawn_accept_loop_bounded(max_requests);
+    let shutdown = shutdown_listener.wait();
+    tokio::pin!(shutdown);
+
+    tokio::select! {
+        _ = &mut shutdown => {
+            accept_handle.abort();
+        }
+        _ = &mut accept_handle => {}
+    }
+    server.close().await;
+    Ok(())
+}
+
+async fn cmd_ucm_push(args: &[String]) -> Result<(), String> {
+    let store_dir = PathBuf::from(req_flag(args, "--store-dir")?);
+    let peer_raw = req_flag(args, "--peer-addr-json")?;
+    let branch = opt_flag(args, "--branch").unwrap_or_else(|| DEFAULT_UCM_BRANCH.to_string());
+    let peer_addr = parse_peer_addr(&peer_raw)?;
+
+    let report = ucm_push_over_quic_bao(&store_dir, peer_addr, &branch).await?;
+    let out = serde_json::json!({
+        "status": "ucm_pushed_quic_bao",
+        "store_dir": store_dir.display().to_string(),
+        "branch": report.branch,
+        "old_head": report.old_head.as_ref().map(noble_iroh_store::core::Blake3Hex32::to_hex),
+        "new_head": report.new_head.to_hex(),
+        "new_generation": report.new_generation,
+        "blobs_transferred": report.blobs_transferred,
+        "already_present_blobs": report.already_present_blobs,
+        "bytes_transferred": report.bytes_transferred,
+        "wire_fetches": report.wire_fetches,
+        "bao_verified": report.bao_verified,
+        "execution_admitted": report.execution_admitted,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn cmd_ucm_pull(args: &[String]) -> Result<(), String> {
+    let store_dir = PathBuf::from(req_flag(args, "--store-dir")?);
+    let peer_raw = req_flag(args, "--peer-addr-json")?;
+    let branch = opt_flag(args, "--branch").unwrap_or_else(|| DEFAULT_UCM_BRANCH.to_string());
+    let peer_addr = parse_peer_addr(&peer_raw)?;
+
+    let report = ucm_pull_over_quic_bao(&store_dir, peer_addr, &branch).await?;
+    let out = serde_json::json!({
+        "status": "ucm_pulled_quic_bao",
+        "store_dir": store_dir.display().to_string(),
+        "branch": report.branch,
+        "old_head": report.old_head.as_ref().map(noble_iroh_store::core::Blake3Hex32::to_hex),
+        "new_head": report.new_head.to_hex(),
+        "new_generation": report.new_generation,
+        "blobs_transferred": report.blobs_transferred,
+        "already_present_blobs": report.already_present_blobs,
+        "bytes_transferred": report.bytes_transferred,
+        "wire_fetches": report.wire_fetches,
+        "bao_verified": report.bao_verified,
+        "execution_admitted": report.execution_admitted,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn npkg_isa_profile_to_target(
+    profile: noble_verify_core::npkg_core::NpkgCoreIsaProfile,
+) -> Result<IsaTarget, String> {
+    use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
+    match profile {
+        NpkgCoreIsaProfile::X86_64Baseline => Ok(IsaTarget::X86_64Baseline),
+        NpkgCoreIsaProfile::X86_64Avx2 => Ok(IsaTarget::X86_64Avx2),
+        NpkgCoreIsaProfile::X86_64Avx512Vl => Ok(IsaTarget::X86_64Avx512),
+        NpkgCoreIsaProfile::Aarch64Neon => Ok(IsaTarget::Aarch64),
+        NpkgCoreIsaProfile::Wasm32 => Ok(IsaTarget::Wasm32),
+        NpkgCoreIsaProfile::Riscv64 => Err(
+            "ucm-remote-exec witness verification does not support riscv64 ImplBundle ISA"
+                .to_string(),
+        ),
+    }
+}
+
+fn parse_npkg_symbol_isa_tag(tag: &str) -> Result<IsaTarget, String> {
+    match tag {
+        "x86_64_baseline" | "x86-64-baseline" => Ok(IsaTarget::X86_64Baseline),
+        "x86_64_avx2" | "x86-64-avx2" => Ok(IsaTarget::X86_64Avx2),
+        "x86_64_avx512" | "x86_64_avx512vl" | "x86-64-avx512vl" => Ok(IsaTarget::X86_64Avx512),
+        "aarch64" | "aarch64_neon" | "aarch64-neon" => Ok(IsaTarget::Aarch64),
+        "wasm32" => Ok(IsaTarget::Wasm32),
+        other => Err(format!(
+            "unsupported .npkg v3 symbol ISA `{other}` for witness verification"
+        )),
+    }
+}
+
+fn run_optional_ucm_npkg_witness(
+    args: &[String],
+    store_dir: &Path,
+    npkg_digest: Option<&noble_iroh_store::core::Blake3Hex32>,
+    term_spec_id: Option<&noble_iroh_store::core::Blake3Hex32>,
+) -> Result<Option<serde_json::Value>, String> {
+    let has_witness =
+        opt_flag(args, "--witness-bin").is_some() || opt_flag(args, "--witness-check-bin").is_some();
+    if !has_witness {
+        return Ok(None);
+    }
+    let Some(digest) = npkg_digest else {
+        return Err(
+            "ucm-remote-exec --witness-bin requires a term binding with an npkg_v3_blob"
+                .to_string(),
+        );
+    };
+    let store = noble_store_core::local_disk::LocalOfflineStore::open_existing(
+        store_dir.to_path_buf(),
+    )
+    .map_err(|e| e.to_string())?;
+    let npkg_bytes = store
+        .get_blob(digest)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("pulled npkg_v3_blob `{}` not found in store", digest.to_hex()))?;
+    let view = noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes(&npkg_bytes)
+        .map_err(|e| format!("structural .npkg v3 check failed: {e}"))?;
+    if let Some(expected_spec) = term_spec_id {
+        if view.spec_id() != expected_spec.as_bytes() {
+            return Err(format!(
+                "{E_UCM_REMOTE_TAMPER}: pulled .npkg v3 spec_id `{}` disagrees with term \
+                 binding spec_id `{}`",
+                noble_iroh_store::core::Blake3Hex32::from_bytes(*view.spec_id()).to_hex(),
+                expected_spec.to_hex()
+            ));
+        }
+    }
+
+    let isa_required = match opt_flag(args, "--isa") {
+        Some(raw) => parse_isa(&raw)?,
+        None => match view.proof_entries().first() {
+            Some(pe) => npkg_isa_profile_to_target(pe.isa_profile())?,
+            None => match view.symbols().first() {
+                Some(sym) => parse_npkg_symbol_isa_tag(sym.isa())?,
+                None => {
+                    return Err(
+                        "ucm-remote-exec cannot derive ISA from empty .npkg v3 symbol table \
+                         (pass `--isa`)"
+                            .to_string(),
+                    );
+                }
+            },
+        },
+    };
+    let claimed_stack_bytes: u64 = match opt_flag(args, "--stack-bytes") {
+        Some(raw) => raw
+            .parse()
+            .map_err(|e| format!("invalid --stack-bytes: {e}"))?,
+        None => {
+            let pe_max = view
+                .proof_entries()
+                .iter()
+                .fold(0u64, |acc, pe| acc.max(u64::from(pe.stack_bound_bytes())));
+            let sym_max = view
+                .symbols()
+                .iter()
+                .fold(0u64, |acc, sym| acc.max(u64::from(sym.stack_bound_bytes())));
+            pe_max.max(sym_max)
+        }
+    };
+    let claimed_step_bound: u64 = match opt_flag(args, "--step-bound") {
+        Some(raw) => raw
+            .parse()
+            .map_err(|e| format!("invalid --step-bound: {e}"))?,
+        None => view
+            .symbols()
+            .iter()
+            .fold(0u64, |acc, sym| acc.saturating_add(u64::from(sym.size_bytes())))
+            .max(view.exec_text_len())
+            .max(1),
+    };
+
+    let bundle = ImplBundle::build(ImplBundleParams {
+        spec_id: SpecId::from_digest(noble_iroh_store::core::Blake3Hex32::from_bytes(
+            *view.spec_id(),
+        )),
+        contract_id: ContractId::from_digest(noble_iroh_store::core::Blake3Hex32::from_bytes(
+            *view.contract_id(),
+        )),
+        abi_id: AbiId::from_digest(noble_iroh_store::core::Blake3Hex32::from_bytes(
+            *view.abi_id(),
+        )),
+        isa_required,
+        claimed_step_bound,
+        claimed_stack_bytes,
+        artifact_bytes: npkg_bytes,
+        witness_payload: "{}".to_string(),
+    })
+    .map_err(|e| e.to_string())?;
+    let (_, verifier) = build_cli_verifier(args, store_dir.join(".ucm-witness-staging"))?;
+    match verifier.verify_bundle(&bundle) {
+        AdmissionVerdict::Verified(receipt) => Ok(Some(serde_json::json!({
+            "witness_verdict": "verified_subprocess_receipt",
+            "checker_summary": receipt.checker_summary(),
+            "artifact_blake3": receipt.artifact_blake3().to_hex(),
+        }))),
+        AdmissionVerdict::ResearchOnly {
+            code,
+            reason,
+            evidence: _,
+        } => Ok(Some(serde_json::json!({
+            "witness_verdict": "research_only",
+            "error_code": code,
+            "reason": reason,
+        }))),
+        AdmissionVerdict::Rejected { code, reason } => Err(format!(
+            "ucm-remote-exec witness verification failed ({code}): {reason}"
+        )),
+    }
+}
+
+async fn cmd_ucm_remote_exec(args: &[String]) -> Result<(), String> {
+    let store_dir = PathBuf::from(req_flag(args, "--store-dir")?);
+    let peer_raw = req_flag(args, "--peer-addr-json")?;
+    let term_selector = req_flag(args, "--term")?;
+    let branch = opt_flag(args, "--branch").unwrap_or_else(|| DEFAULT_UCM_BRANCH.to_string());
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let has_witness =
+        opt_flag(args, "--witness-bin").is_some() || opt_flag(args, "--witness-check-bin").is_some();
+    if dry_run && has_witness {
+        return Err(
+            "ucm-remote-exec refuses combining `--dry-run` with `--witness-bin` / \
+             `--witness-check-bin` (witness verification cannot be silently skipped)"
+                .to_string(),
+        );
+    }
+    let mode = if dry_run {
+        RemoteExecMode::DryRun
+    } else {
+        RemoteExecMode::PersistVerified
+    };
+    let peer_addr = parse_peer_addr(&peer_raw)?;
+
+    let report =
+        ucm_remote_exec_over_quic_bao(&store_dir, peer_addr, &branch, &term_selector, mode)
+            .await?;
+    let witness_check = run_optional_ucm_npkg_witness(
+        args,
+        &store_dir,
+        report.npkg_v3_blob.as_ref(),
+        report.term_spec_id.as_ref(),
+    )?;
+
+    let closure_hex: Vec<String> = report
+        .closure_blobs
+        .iter()
+        .map(noble_iroh_store::core::Blake3Hex32::to_hex)
+        .collect();
+    let out = serde_json::json!({
+        "status": "ucm_remote_exec_closure_verified",
+        "store_dir": store_dir.display().to_string(),
+        "branch": report.branch,
+        "snapshot_digest": report.snapshot_digest.to_hex(),
+        "snapshot_generation": report.snapshot_generation,
+        "term_path": report.term_path,
+        "term_spec_id": report.term_spec_id.as_ref().map(noble_iroh_store::core::Blake3Hex32::to_hex),
+        "dag_blob": report.dag_blob.to_hex(),
+        "dag_root": report.dag_root.to_hex(),
+        "npkg_v3_blob": report.npkg_v3_blob.as_ref().map(noble_iroh_store::core::Blake3Hex32::to_hex),
+        "closure_blobs": closure_hex,
+        "closure_attestation_blake3": report.closure_attestation_blake3.to_hex(),
+        "blobs_transferred": report.blobs_transferred,
+        "already_present_blobs": report.already_present_blobs,
+        "bytes_transferred": report.bytes_transferred,
+        "wire_fetches": report.wire_fetches,
+        "dry_run": report.dry_run,
+        "bao_verified": report.bao_verified,
+        "closure_verified": report.closure_verified,
+        "witness_check": witness_check,
+        "execution_admitted": false,
+        "boundary_note": report.boundary_note,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -3920,6 +4283,10 @@ async fn main() {
         "world-pareto" => cmd_world_pareto(rest),
         "world-serve" => cmd_world_serve(rest).await,
         "world-reconcile" => cmd_world_reconcile(rest),
+        "ucm-serve" => cmd_ucm_serve(rest).await,
+        "ucm-push" => cmd_ucm_push(rest).await,
+        "ucm-pull" => cmd_ucm_pull(rest).await,
+        "ucm-remote-exec" => cmd_ucm_remote_exec(rest).await,
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())

@@ -1899,3 +1899,227 @@ impl AtomicWorldRootRef {
         self.swap_atomic(target_root)
     }
 }
+
+/// Maximum UCM branch name byte length.
+pub const MAX_UCM_BRANCH_NAME_BYTES: usize = 64;
+const MAX_UCM_BRANCH_HEAD_FILE_BYTES: usize = 128;
+const UCM_BRANCH_LOCK_MAX_RETRIES: usize = 40;
+
+/// Validated symlink-safe UCM branch name (`[a-z0-9]` ends, `[a-z0-9._-]` body, no `..`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UcmBranchName(String);
+
+impl UcmBranchName {
+    pub fn parse(raw: &str) -> Result<Self, CoreError> {
+        let bytes = raw.as_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_UCM_BRANCH_NAME_BYTES {
+            return Err(CoreError::Transport(format!(
+                "E_UCM_INVALID_BRANCH: branch `{raw}` length outside 1..={MAX_UCM_BRANCH_NAME_BYTES}"
+            )));
+        }
+        let first_ok = matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9');
+        let last_ok = matches!(bytes[bytes.len().saturating_sub(1)], b'a'..=b'z' | b'0'..=b'9');
+        if !first_ok || !last_ok {
+            return Err(CoreError::Transport(format!(
+                "E_UCM_INVALID_BRANCH: branch `{raw}` must start and end with [a-z0-9]"
+            )));
+        }
+        if raw.contains("..") {
+            return Err(CoreError::Transport(format!(
+                "E_UCM_INVALID_BRANCH: branch `{raw}` contains forbidden `..`"
+            )));
+        }
+        if !bytes
+            .iter()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+        {
+            return Err(CoreError::Transport(format!(
+                "E_UCM_INVALID_BRANCH: branch `{raw}` must contain only [a-z0-9._-]"
+            )));
+        }
+        Ok(Self(raw.to_string()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+/// Exclusive `O_NOFOLLOW` lockfile guard for `<store>/ucm-branches/.<branch>.lock` with
+/// dead-PID stale lock reclamation.
+pub struct UcmBranchHeadLock {
+    lock_path: PathBuf,
+}
+
+impl Drop for UcmBranchHeadLock {
+    fn drop(&mut self) {
+        match fs::remove_file(&self.lock_path) {
+            Ok(()) | Err(_) => {}
+        }
+    }
+}
+
+fn try_reclaim_stale_ucm_branch_lock(lock_path: &Path) -> Result<bool, CoreError> {
+    reject_symlink_dest(lock_path)?;
+    let existing = match read_regular_file_nofollow_if_present(lock_path, MAX_GC_LOCK_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(true),
+        Err(ReadRegularFileError::SymlinkAttack(msg)) => {
+            return Err(CoreError::Transport(format!(
+                "symlink branch lock `{}`: {msg}",
+                lock_path.display()
+            )));
+        }
+        Err(ReadRegularFileError::Other) => return Ok(false),
+    };
+    let Ok(text) = std::str::from_utf8(&existing) else {
+        return Ok(false);
+    };
+    let Ok(holder_pid) = text.trim().parse::<u32>() else {
+        return Ok(false);
+    };
+    if is_pid_alive(holder_pid) {
+        return Ok(false);
+    }
+    match fs::remove_file(lock_path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(_) => Ok(false),
+    }
+}
+
+impl UcmBranchHeadLock {
+    pub fn acquire(store_dir: &Path, branch: &UcmBranchName) -> Result<Self, CoreError> {
+        let root = resolve_out_dir_path(store_dir)?;
+        let branches_dir = ensure_hardened_dir(&root.join("ucm-branches"))?;
+        let lock_path = branches_dir.join(format!(".{}.lock", branch.as_str()));
+        let payload = format!("{}\n", std::process::id());
+        for attempt in 0..=UCM_BRANCH_LOCK_MAX_RETRIES {
+            reject_symlink_dest(&lock_path)?;
+            if write_new_nofollow_temp_mode(&lock_path, payload.as_bytes(), Some(0o600)).is_ok() {
+                return Ok(Self { lock_path });
+            }
+            if try_reclaim_stale_ucm_branch_lock(&lock_path)? {
+                continue;
+            }
+            if attempt == UCM_BRANCH_LOCK_MAX_RETRIES {
+                return Err(CoreError::Transport(format!(
+                    "E_UCM_BRANCH_LOCK_TIMEOUT: timed out acquiring `{}`",
+                    lock_path.display()
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Err(CoreError::Transport(format!(
+            "E_UCM_BRANCH_LOCK_TIMEOUT: failed acquiring `{}`",
+            lock_path.display()
+        )))
+    }
+}
+
+fn ucm_branch_head_path(store_dir: &Path, branch: &UcmBranchName) -> Result<PathBuf, CoreError> {
+    let root = resolve_out_dir_path(store_dir)?;
+    let full = root
+        .join("ucm-branches")
+        .join(format!("{}.head", branch.as_str()));
+    reject_symlink_in_path(&full, true)?;
+    Ok(full)
+}
+
+/// Read `<store>/ucm-branches/<branch>.head` using `O_NOFOLLOW` if present.
+pub fn read_ucm_branch_head(
+    store_dir: &Path,
+    branch: &UcmBranchName,
+) -> Result<Option<Blake3Hex32>, CoreError> {
+    let path = ucm_branch_head_path(store_dir, branch)?;
+    let raw = match read_regular_file_nofollow_if_present(&path, MAX_UCM_BRANCH_HEAD_FILE_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(map_read_err(&path, e)),
+    };
+    let text = std::str::from_utf8(&raw).map_err(|e| {
+        CoreError::InvalidDigest(format!("branch head `{}` invalid UTF-8: {e}", path.display()))
+    })?;
+    let digest = Blake3Hex32::parse_hex(text.trim())?;
+    Ok(Some(digest))
+}
+
+/// Write `<store>/ucm-branches/<branch>.head` atomically while caller holds [`UcmBranchHeadLock`].
+pub fn write_ucm_branch_head_locked(
+    store_dir: &Path,
+    branch: &UcmBranchName,
+    _lock: &UcmBranchHeadLock,
+    digest: &Blake3Hex32,
+) -> Result<(), CoreError> {
+    let path = ucm_branch_head_path(store_dir, branch)?;
+    let payload = format!("{}\n", digest.to_hex());
+    write_file_atomic_nofollow(&path, payload.as_bytes())
+}
+
+/// Atomically advance `<store>/ucm-branches/<branch>.head` iff current matches `expected_prev`.
+pub fn write_ucm_branch_head_cas(
+    store_dir: &Path,
+    branch: &UcmBranchName,
+    expected_prev: Option<&Blake3Hex32>,
+    next: &Blake3Hex32,
+) -> Result<(), CoreError> {
+    let lock = UcmBranchHeadLock::acquire(store_dir, branch)?;
+    let current = read_ucm_branch_head(store_dir, branch)?;
+    if current.as_ref() != expected_prev {
+        let exp_s = expected_prev.map_or_else(|| "none".to_string(), Blake3Hex32::to_hex);
+        let cur_s = current
+            .as_ref()
+            .map_or_else(|| "none".to_string(), Blake3Hex32::to_hex);
+        return Err(CoreError::Transport(format!(
+            "E_UCM_BRANCH_CAS_MISMATCH: branch `{}` expected={exp_s}, observed={cur_s}",
+            branch.as_str()
+        )));
+    }
+    write_ucm_branch_head_locked(store_dir, branch, &lock, next)
+}
+
+/// Open an existing `LocalOfflineStore` if `<store>/blobs` exists (symlink-safe), else `Ok(None)`.
+pub fn open_existing_local_store_if_present(
+    store_dir: &Path,
+) -> Result<Option<LocalOfflineStore>, CoreError> {
+    let resolved = resolve_out_dir_path(store_dir)?;
+    reject_symlink_in_path(&resolved, true)?;
+    match fs::symlink_metadata(&resolved) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(CoreError::Transport(format!(
+                "stat store dir `{}`: {e}",
+                resolved.display()
+            )));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(CoreError::Transport(format!(
+                    "store path `{}` is not a non-symlink directory",
+                    resolved.display()
+                )));
+            }
+        }
+    }
+    let blobs_dir = resolved.join("blobs");
+    match fs::symlink_metadata(&blobs_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(CoreError::Transport(format!(
+                "stat store blobs dir `{}`: {e}",
+                blobs_dir.display()
+            )));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(CoreError::Transport(format!(
+                    "store blobs path `{}` is not a non-symlink directory",
+                    blobs_dir.display()
+                )));
+            }
+        }
+    }
+    let store = LocalOfflineStore::open_existing(resolved)?;
+    Ok(Some(store))
+}

@@ -1,0 +1,1985 @@
+#![forbid(unsafe_code)]
+//! Lightweight stdio JSON-RPC 2.0 Language Server Protocol daemon for `noble ucm lsp`.
+//!
+//! Strictly outside Noble's Trusted Computing Base (`#![forbid(unsafe_code)]`,
+//! zero lint suppressions, zero inline unit tests, zero struct wildcards).
+//!
+//! Honest boundary: `noble ucm lsp` provides live `.nssa` diagnostics, content-addressed
+//! `#hash` / UCM path hover (including reverse-dependency callers and Pareto multi-ISA
+//! frontier entries), jump-to-definition (`noble-ucm:///`), and `workspace/symbol` search.
+//! It always reports `execution_admitted: false`; executable RX sealing remains strictly
+//! gated by typed Gate 17 `.npkg` v3 admission.
+
+use core::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+
+use noble_store_core::core::{reject_duplicate_json_keys, Blake3Hex32, CoreError};
+use noble_store_core::fs_slot::{reject_symlink_in_path, resolve_out_dir_path};
+use noble_store_core::local_disk::{AtomicWorldRootRef, LocalOfflineStore};
+use noble_store_core::merkle_world::{
+    hamt_get, load_pareto_frontier, load_world_root, pareto_frontier_key, ParetoCandidate,
+};
+use noble_store_core::ucm_namespace::{
+    find_terms, preview_update_frontier, NamespaceSnapshot, TermBinding, TermMatch, TermQuery,
+    UcmPath, MAX_UCM_PATH_BYTES,
+};
+use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
+use serde_json::{json, Map, Value};
+
+use crate::ucm_cli::{
+    load_branch_snapshot, map_store_err, open_existing_store_if_present, parse_and_lower_nssa_bytes,
+    resolve_term_selector, ucm_usage_err, BranchName, UcmCliError, DEFAULT_UCM_BRANCH,
+    E_NUCM_AMBIGUOUS_HASH, E_NUCM_BRANCH_NOT_FOUND, E_NUCM_IO, E_NUCM_JSON_ENCODE, E_NUCM_STORE,
+};
+
+/// Maximum accepted LSP JSON-RPC payload size (`1 MiB`).
+pub const MAX_LSP_MESSAGE_BYTES: usize = 1024 * 1024;
+/// Maximum byte length of a single LSP header line (`4 KiB`).
+pub const MAX_LSP_HEADER_LINE_BYTES: usize = 4096;
+/// Maximum number of header lines accepted per LSP frame.
+pub const MAX_LSP_HEADER_COUNT: usize = 16;
+/// Maximum number of simultaneously open documents tracked in memory.
+pub const MAX_LSP_OPEN_DOCS: usize = 128;
+/// Maximum UTF-8 byte length tracked for a single open document (`512 KiB`).
+pub const MAX_LSP_DOC_BYTES: usize = 512 * 1024;
+/// Maximum JSON-RPC messages handled in a single LSP session.
+pub const MAX_LSP_MESSAGES_PER_SESSION: usize = 100_000;
+/// Maximum symbols returned by a single `workspace/symbol` request.
+pub const MAX_LSP_SYMBOLS: usize = 200;
+/// Maximum UTF-8 byte length accepted for `workspace/symbol` query strings.
+pub const MAX_LSP_QUERY_BYTES: usize = 256;
+/// Maximum UTF-8 byte length accepted for document URIs.
+pub const MAX_LSP_URI_BYTES: usize = 4096;
+/// Maximum token length extracted during hover / go-to-definition.
+const MAX_LSP_TOKEN_BYTES: usize = 256;
+/// Maximum reverse-dependency callers rendered inline in hover markdown.
+const MAX_HOVER_CALLERS: usize = 32;
+
+/// Server name advertised in LSP `initialize` response.
+pub const LSP_SERVER_NAME: &str = "noble-ucm-lsp";
+/// Diagnostic source label emitted in `textDocument/publishDiagnostics`.
+pub const LSP_DIAGNOSTIC_SOURCE: &str = "noble-ucm-lsp";
+
+/// Fail-closed error code: malformed LSP header framing or protocol violation.
+pub const E_NUCM_LSP_PROTOCOL: &str = "E_NUCM_LSP_PROTOCOL";
+/// Fail-closed error code: `Content-Length` exceeds [`MAX_LSP_MESSAGE_BYTES`].
+pub const E_NUCM_LSP_FRAME_TOO_LARGE: &str = "E_NUCM_LSP_FRAME_TOO_LARGE";
+/// Fail-closed error code: LSP `exit` notification received prior to `shutdown`.
+pub const E_NUCM_LSP_UNCLEAN_EXIT: &str = "E_NUCM_LSP_UNCLEAN_EXIT";
+/// Fail-closed error code: open-document capacity or document size limit exceeded.
+pub const E_NUCM_LSP_CAPACITY: &str = "E_NUCM_LSP_CAPACITY";
+
+const RPC_PARSE_ERROR: i64 = -32700;
+const RPC_INVALID_REQUEST: i64 = -32600;
+const RPC_METHOD_NOT_FOUND: i64 = -32601;
+const RPC_INVALID_PARAMS: i64 = -32602;
+const RPC_INTERNAL_ERROR: i64 = -32603;
+const RPC_SERVER_NOT_INITIALIZED: i64 = -32002;
+
+const CANONICAL_ISA_PROFILES: [NpkgCoreIsaProfile; 6] = [
+    NpkgCoreIsaProfile::X86_64Avx512Vl,
+    NpkgCoreIsaProfile::X86_64Avx2,
+    NpkgCoreIsaProfile::X86_64Baseline,
+    NpkgCoreIsaProfile::Aarch64Neon,
+    NpkgCoreIsaProfile::Wasm32,
+    NpkgCoreIsaProfile::Riscv64,
+];
+
+/// Usage text for `noble ucm lsp`.
+pub const UCM_LSP_USAGE: &str = "\
+usage: noble ucm lsp --store <dir> [--branch main]
+  Start the bounded stdio JSON-RPC 2.0 Language Server Protocol daemon over a Noble UCM store.";
+
+/// CLI entrypoint for `noble ucm lsp`.
+pub fn run_ucm_lsp_cli(args: &[String]) -> Result<(), UcmCliError> {
+    let parsed = parse_lsp_cli_args(args)?;
+    if parsed.help {
+        println!("{UCM_LSP_USAGE}");
+        return Ok(());
+    }
+    let raw_store = parsed
+        .store
+        .ok_or_else(|| ucm_usage_err("missing required `--store <dir>` for `noble ucm lsp`"))?;
+    let resolved_store = validate_store_dir_path(&raw_store)?;
+    let raw_branch = match parsed.branch.as_deref() {
+        Some(name) => name,
+        None => DEFAULT_UCM_BRANCH,
+    };
+    let branch = BranchName::parse(raw_branch)?;
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = stdin.lock();
+    let mut writer = stdout.lock();
+    run_lsp_session(&mut reader, &mut writer, &resolved_store, branch.as_str())
+}
+
+/// Run a bounded JSON-RPC 2.0 LSP session over any [`BufRead`] / [`Write`] pair.
+pub fn run_lsp_session<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    store_dir: &Path,
+    branch: &str,
+) -> Result<(), UcmCliError> {
+    let resolved_store = validate_store_dir_path(store_dir)?;
+    let parsed_branch = BranchName::parse(branch)?;
+    let mut server = UcmLspServer::new(resolved_store, parsed_branch);
+    let mut messages_handled = 0usize;
+
+    loop {
+        if messages_handled >= MAX_LSP_MESSAGES_PER_SESSION {
+            return Err(UcmCliError::fail(
+                E_NUCM_LSP_PROTOCOL,
+                format!("exceeded MAX_LSP_MESSAGES_PER_SESSION ({MAX_LSP_MESSAGES_PER_SESSION})"),
+            ));
+        }
+        match read_lsp_frame(reader)? {
+            FrameReadOutcome::Eof => return Ok(()),
+            FrameReadOutcome::FrameError {
+                rpc_code,
+                error_code,
+                message,
+            } => {
+                let err_resp = make_rpc_error(Value::Null, rpc_code, error_code, &message);
+                write_lsp_frame(writer, &err_resp)?;
+                return Err(UcmCliError::fail(error_code, message));
+            }
+            FrameReadOutcome::Payload(payload) => {
+                messages_handled = messages_handled.saturating_add(1);
+                let action = server.handle_raw_payload(&payload, writer)?;
+                match action {
+                    SessionAction::Continue => {}
+                    SessionAction::ExitClean => return Ok(()),
+                    SessionAction::ExitUnclean => {
+                        return Err(UcmCliError::fail(
+                            E_NUCM_LSP_UNCLEAN_EXIT,
+                            "LSP `exit` notification received before `shutdown` request",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct ParsedLspCliArgs {
+    store: Option<PathBuf>,
+    branch: Option<String>,
+    help: bool,
+}
+
+fn parse_lsp_cli_args(args: &[String]) -> Result<ParsedLspCliArgs, UcmCliError> {
+    let mut store: Option<PathBuf> = None;
+    let mut branch: Option<String> = None;
+    let mut help = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-h" | "--help" => {
+                help = true;
+                i = i.saturating_add(1);
+            }
+            "--store" => {
+                let val = next_flag_val(args, i, "--store")?;
+                set_once_path(&mut store, val, "--store")?;
+                i = i.saturating_add(2);
+            }
+            "--branch" => {
+                let val = next_flag_val(args, i, "--branch")?;
+                set_once_str(&mut branch, val, "--branch")?;
+                i = i.saturating_add(2);
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--store=") {
+                    set_once_path(&mut store, val, "--store")?;
+                } else if let Some(val) = other.strip_prefix("--branch=") {
+                    set_once_str(&mut branch, val, "--branch")?;
+                } else {
+                    return Err(ucm_usage_err(format!(
+                        "unexpected argument `{other}` for `noble ucm lsp`"
+                    )));
+                }
+                i = i.saturating_add(1);
+            }
+        }
+    }
+    Ok(ParsedLspCliArgs {
+        store,
+        branch,
+        help,
+    })
+}
+
+fn next_flag_val<'a>(
+    args: &'a [String],
+    idx: usize,
+    flag: &str,
+) -> Result<&'a str, UcmCliError> {
+    let val = args
+        .get(idx.saturating_add(1))
+        .ok_or_else(|| ucm_usage_err(format!("{flag} requires a value for `noble ucm lsp`")))?;
+    if val.is_empty() || val.starts_with("--") {
+        return Err(ucm_usage_err(format!(
+            "{flag} requires a non-empty value for `noble ucm lsp`"
+        )));
+    }
+    Ok(val.as_str())
+}
+
+fn set_once_path(
+    slot: &mut Option<PathBuf>,
+    val: &str,
+    flag: &str,
+) -> Result<(), UcmCliError> {
+    if val.is_empty() {
+        return Err(ucm_usage_err(format!(
+            "{flag} requires a non-empty value for `noble ucm lsp`"
+        )));
+    }
+    if slot.is_some() {
+        return Err(ucm_usage_err(format!(
+            "duplicate {flag} for `noble ucm lsp`"
+        )));
+    }
+    *slot = Some(PathBuf::from(val));
+    Ok(())
+}
+
+fn set_once_str(slot: &mut Option<String>, val: &str, flag: &str) -> Result<(), UcmCliError> {
+    if val.is_empty() {
+        return Err(ucm_usage_err(format!(
+            "{flag} requires a non-empty value for `noble ucm lsp`"
+        )));
+    }
+    if slot.is_some() {
+        return Err(ucm_usage_err(format!(
+            "duplicate {flag} for `noble ucm lsp`"
+        )));
+    }
+    *slot = Some(val.to_string());
+    Ok(())
+}
+
+fn validate_store_dir_path(store_dir: &Path) -> Result<PathBuf, UcmCliError> {
+    let resolved = resolve_out_dir_path(store_dir)
+        .map_err(|e| UcmCliError::fail(E_NUCM_IO, format!("invalid store path: {e}")))?;
+    reject_symlink_in_path(&resolved, true)
+        .map_err(|e| UcmCliError::fail(E_NUCM_IO, format!("symlink in store path: {e}")))?;
+    Ok(resolved)
+}
+
+enum HeaderLine {
+    Eof,
+    Truncated,
+    TooLong,
+    Line(Vec<u8>),
+}
+
+enum FrameReadOutcome {
+    Eof,
+    Payload(Vec<u8>),
+    FrameError {
+        rpc_code: i64,
+        error_code: &'static str,
+        message: String,
+    },
+}
+
+fn read_bounded_header_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<HeaderLine, UcmCliError> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(UcmCliError::fail(
+                    E_NUCM_IO,
+                    format!("read LSP header: {e}"),
+                ));
+            }
+        };
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(HeaderLine::Eof);
+            }
+            return Ok(HeaderLine::Truncated);
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..nl_pos];
+            let next_len = buf.len().saturating_add(chunk.len());
+            if next_len > max_bytes {
+                reader.consume(nl_pos.saturating_add(1));
+                return Ok(HeaderLine::TooLong);
+            }
+            buf.extend_from_slice(chunk);
+            reader.consume(nl_pos.saturating_add(1));
+            if buf.last() == Some(&b'\r') {
+                let _ = buf.pop();
+            }
+            return Ok(HeaderLine::Line(buf));
+        }
+        let avail_len = available.len();
+        let next_len = buf.len().saturating_add(avail_len);
+        if next_len > max_bytes {
+            reader.consume(avail_len);
+            return Ok(HeaderLine::TooLong);
+        }
+        buf.extend_from_slice(available);
+        reader.consume(avail_len);
+    }
+}
+
+fn trim_ascii_http_ws(raw: &str) -> &str {
+    raw.trim_matches(|c| c == ' ' || c == '\t')
+}
+
+enum ContentLengthParse {
+    Invalid,
+    Zero,
+    TooLarge(String),
+    Valid(usize),
+}
+
+fn parse_strict_content_length(raw: &str) -> ContentLengthParse {
+    let trimmed = trim_ascii_http_ws(raw);
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return ContentLengthParse::Invalid;
+    }
+    match trimmed.parse::<usize>() {
+        Ok(0) => ContentLengthParse::Zero,
+        Ok(n) if n > MAX_LSP_MESSAGE_BYTES => ContentLengthParse::TooLarge(format!(
+            "Content-Length {n} exceeds MAX_LSP_MESSAGE_BYTES ({MAX_LSP_MESSAGE_BYTES})"
+        )),
+        Ok(n) => ContentLengthParse::Valid(n),
+        Err(_) => ContentLengthParse::TooLarge(format!(
+            "Content-Length exceeds MAX_LSP_MESSAGE_BYTES ({MAX_LSP_MESSAGE_BYTES})"
+        )),
+    }
+}
+
+fn frame_protocol_err(message: impl Into<String>) -> FrameReadOutcome {
+    FrameReadOutcome::FrameError {
+        rpc_code: RPC_INVALID_REQUEST,
+        error_code: E_NUCM_LSP_PROTOCOL,
+        message: message.into(),
+    }
+}
+
+fn parse_lsp_header_line(
+    bytes: &[u8],
+    content_length: &mut Option<usize>,
+) -> Option<FrameReadOutcome> {
+    let Ok(line_str) = core::str::from_utf8(bytes) else {
+        return Some(frame_protocol_err("non-UTF-8 LSP header line"));
+    };
+    let Some((name, val)) = line_str.split_once(':') else {
+        return Some(frame_protocol_err(
+            "malformed LSP header missing `:` separator",
+        ));
+    };
+    if !trim_ascii_http_ws(name).eq_ignore_ascii_case("content-length") {
+        return None;
+    }
+    if content_length.is_some() {
+        return Some(frame_protocol_err("duplicate Content-Length header"));
+    }
+    match parse_strict_content_length(val) {
+        ContentLengthParse::Invalid => Some(frame_protocol_err(
+            "invalid non-decimal Content-Length value",
+        )),
+        ContentLengthParse::Zero => Some(frame_protocol_err(
+            "Content-Length must be greater than zero",
+        )),
+        ContentLengthParse::TooLarge(message) => Some(FrameReadOutcome::FrameError {
+            rpc_code: RPC_INVALID_REQUEST,
+            error_code: E_NUCM_LSP_FRAME_TOO_LARGE,
+            message,
+        }),
+        ContentLengthParse::Valid(parsed_len) => {
+            *content_length = Some(parsed_len);
+            None
+        }
+    }
+}
+
+fn read_lsp_frame<R: BufRead>(reader: &mut R) -> Result<FrameReadOutcome, UcmCliError> {
+    let mut content_length: Option<usize> = None;
+    let mut header_count = 0usize;
+
+    loop {
+        match read_bounded_header_line(reader, MAX_LSP_HEADER_LINE_BYTES)? {
+            HeaderLine::Eof if header_count == 0 => return Ok(FrameReadOutcome::Eof),
+            HeaderLine::Eof => return Ok(frame_protocol_err("unexpected EOF inside LSP headers")),
+            HeaderLine::Truncated => {
+                return Ok(frame_protocol_err(
+                    "truncated LSP header line without newline",
+                ));
+            }
+            HeaderLine::TooLong => {
+                return Ok(frame_protocol_err(format!(
+                    "LSP header line exceeds {MAX_LSP_HEADER_LINE_BYTES} bytes"
+                )));
+            }
+            HeaderLine::Line(bytes) if bytes.is_empty() => {
+                if header_count == 0 {
+                    return Ok(frame_protocol_err("missing required Content-Length header"));
+                }
+                break;
+            }
+            HeaderLine::Line(bytes) => {
+                header_count = header_count.saturating_add(1);
+                if header_count > MAX_LSP_HEADER_COUNT {
+                    return Ok(frame_protocol_err(format!(
+                        "LSP header count exceeds maximum ({MAX_LSP_HEADER_COUNT})"
+                    )));
+                }
+                if let Some(err) = parse_lsp_header_line(&bytes, &mut content_length) {
+                    return Ok(err);
+                }
+            }
+        }
+    }
+
+    let Some(body_len) = content_length else {
+        return Ok(frame_protocol_err("missing required Content-Length header"));
+    };
+
+    let mut body = vec![0u8; body_len];
+    if let Err(err) = reader.read_exact(&mut body) {
+        return Ok(frame_protocol_err(format!(
+            "failed reading {body_len}-byte LSP body: {err}"
+        )));
+    }
+    Ok(FrameReadOutcome::Payload(body))
+}
+
+fn write_lsp_frame<W: Write>(writer: &mut W, payload: &Value) -> Result<(), UcmCliError> {
+    let body = serde_json::to_vec(payload)
+        .map_err(|e| UcmCliError::fail(E_NUCM_JSON_ENCODE, format!("encode LSP JSON: {e}")))?;
+    let header = format!("Content-Length: {}\r\n\r\n", body.len());
+    writer
+        .write_all(header.as_bytes())
+        .and_then(|()| writer.write_all(&body))
+        .and_then(|()| writer.flush())
+        .map_err(|e| UcmCliError::fail(E_NUCM_IO, format!("write LSP frame: {e}")))
+}
+
+fn make_rpc_result(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn make_rpc_error(id: Value, code: i64, error_code: &str, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message,
+            "data": {
+                "error_code": error_code,
+            }
+        }
+    })
+}
+
+fn is_valid_rpc_id(val: &Value) -> bool {
+    val.is_string() || val.is_number() || val.is_null()
+}
+
+fn hex_prefix16(digest: &Blake3Hex32) -> String {
+    let full = digest.to_hex();
+    match full.get(..16) {
+        Some(prefix) => prefix.to_string(),
+        None => full,
+    }
+}
+
+fn make_ucm_uri(branch: &BranchName, path: &str, dag_root: &Blake3Hex32) -> String {
+    format!(
+        "noble-ucm:///{}/{}#{}",
+        branch.as_str(),
+        path,
+        hex_prefix16(dag_root)
+    )
+}
+
+fn zero_range_json() -> Value {
+    json!({
+        "start": { "line": 0, "character": 0 },
+        "end": { "line": 0, "character": 0 },
+    })
+}
+
+enum SessionAction {
+    Continue,
+    ExitClean,
+    ExitUnclean,
+}
+
+struct AnalyzedDocument {
+    fn_name: String,
+    arity: usize,
+    dag_nodes: usize,
+    dag_root: Blake3Hex32,
+    dag_blob: Blake3Hex32,
+    signature_digest: Blake3Hex32,
+    ssa_blake3: String,
+    static_stack_bytes: usize,
+}
+
+struct OpenDocument {
+    version: Option<i64>,
+    text: String,
+    analyzed: Option<AnalyzedDocument>,
+}
+
+struct UcmLspServer {
+    store_dir: PathBuf,
+    branch: BranchName,
+    initialize_received: bool,
+    shutdown_requested: bool,
+    docs: BTreeMap<String, OpenDocument>,
+}
+
+struct ParsedRpcEnvelope {
+    id: Option<Value>,
+    method: String,
+    params: Option<Value>,
+}
+
+fn parse_rpc_json_value(payload: &[u8]) -> Result<Value, Value> {
+    if let Err(core_err) = reject_duplicate_json_keys(payload) {
+        let rpc_code = if matches!(core_err, CoreError::DuplicateJsonKey(_)) {
+            RPC_INVALID_REQUEST
+        } else {
+            RPC_PARSE_ERROR
+        };
+        return Err(make_rpc_error(
+            Value::Null,
+            rpc_code,
+            E_NUCM_LSP_PROTOCOL,
+            &format!("JSON validation failed: {core_err}"),
+        ));
+    }
+    serde_json::from_slice(payload).map_err(|err| {
+        make_rpc_error(
+            Value::Null,
+            RPC_PARSE_ERROR,
+            E_NUCM_LSP_PROTOCOL,
+            &format!("JSON parse error: {err}"),
+        )
+    })
+}
+
+fn parse_rpc_envelope(payload: &[u8]) -> Result<ParsedRpcEnvelope, Value> {
+    let msg = parse_rpc_json_value(payload)?;
+    let Some(obj) = msg.as_object() else {
+        return Err(make_rpc_error(
+            Value::Null,
+            RPC_INVALID_REQUEST,
+            E_NUCM_LSP_PROTOCOL,
+            "JSON-RPC message must be a JSON object",
+        ));
+    };
+
+    let id = match obj.get("id") {
+        None => None,
+        Some(id_val) if is_valid_rpc_id(id_val) => Some(id_val.clone()),
+        Some(_) => {
+            return Err(make_rpc_error(
+                Value::Null,
+                RPC_INVALID_REQUEST,
+                E_NUCM_LSP_PROTOCOL,
+                "JSON-RPC `id` must be string, number, or null",
+            ));
+        }
+    };
+    let resp_id = match id {
+        Some(ref v) => v.clone(),
+        None => Value::Null,
+    };
+
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Err(make_rpc_error(
+            resp_id,
+            RPC_INVALID_REQUEST,
+            E_NUCM_LSP_PROTOCOL,
+            "JSON-RPC `jsonrpc` field must equal \"2.0\"",
+        ));
+    }
+
+    let Some(method) = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|m| !m.trim().is_empty())
+    else {
+        return Err(make_rpc_error(
+            resp_id,
+            RPC_INVALID_REQUEST,
+            E_NUCM_LSP_PROTOCOL,
+            "JSON-RPC `method` must be a non-empty string",
+        ));
+    };
+
+    Ok(ParsedRpcEnvelope {
+        id,
+        method: method.to_string(),
+        params: obj.get("params").cloned(),
+    })
+}
+
+impl UcmLspServer {
+    fn new(store_dir: PathBuf, branch: BranchName) -> Self {
+        Self {
+            store_dir,
+            branch,
+            initialize_received: false,
+            shutdown_requested: false,
+            docs: BTreeMap::new(),
+        }
+    }
+
+    fn handle_raw_payload<W: Write>(
+        &mut self,
+        payload: &[u8],
+        writer: &mut W,
+    ) -> Result<SessionAction, UcmCliError> {
+        let envelope = match parse_rpc_envelope(payload) {
+            Ok(env) => env,
+            Err(err_resp) => {
+                write_lsp_frame(writer, &err_resp)?;
+                return Ok(SessionAction::Continue);
+            }
+        };
+
+        if envelope.method == "exit" {
+            if self.shutdown_requested {
+                return Ok(SessionAction::ExitClean);
+            }
+            return Ok(SessionAction::ExitUnclean);
+        }
+
+        if self.shutdown_requested {
+            if let Some(id) = envelope.id {
+                let resp = make_rpc_error(
+                    id,
+                    RPC_INVALID_REQUEST,
+                    E_NUCM_LSP_PROTOCOL,
+                    "server is shutting down; only `exit` is accepted",
+                );
+                write_lsp_frame(writer, &resp)?;
+            }
+            return Ok(SessionAction::Continue);
+        }
+
+        if !self.initialize_received {
+            if let Some(id) = envelope.id {
+                if envelope.method == "initialize" {
+                    self.initialize_received = true;
+                    let resp = make_rpc_result(id, build_initialize_result());
+                    write_lsp_frame(writer, &resp)?;
+                } else {
+                    let resp = make_rpc_error(
+                        id,
+                        RPC_SERVER_NOT_INITIALIZED,
+                        E_NUCM_LSP_PROTOCOL,
+                        "server not initialized; send `initialize` request first",
+                    );
+                    write_lsp_frame(writer, &resp)?;
+                }
+            }
+            return Ok(SessionAction::Continue);
+        }
+
+        match envelope.id {
+            Some(id) => self.dispatch_request(id, &envelope.method, envelope.params.as_ref(), writer),
+            None => self.dispatch_notification(&envelope.method, envelope.params.as_ref(), writer),
+        }
+    }
+
+    fn dispatch_request<W: Write>(
+        &mut self,
+        id: Value,
+        method: &str,
+        params: Option<&Value>,
+        writer: &mut W,
+    ) -> Result<SessionAction, UcmCliError> {
+        let response = match method {
+            "initialize" => make_rpc_error(
+                id,
+                RPC_INVALID_REQUEST,
+                E_NUCM_LSP_PROTOCOL,
+                "duplicate `initialize` request: server is already initialized",
+            ),
+            "shutdown" => {
+                self.shutdown_requested = true;
+                make_rpc_result(id, Value::Null)
+            }
+            "textDocument/hover" => match self.handle_hover(params) {
+                Ok(val) => make_rpc_result(id, val),
+                Err((code, err_code, msg)) => make_rpc_error(id, code, err_code, &msg),
+            },
+            "textDocument/definition" => match self.handle_definition(params) {
+                Ok(val) => make_rpc_result(id, val),
+                Err((code, err_code, msg)) => make_rpc_error(id, code, err_code, &msg),
+            },
+            "workspace/symbol" => match self.handle_workspace_symbol(params) {
+                Ok(val) => make_rpc_result(id, val),
+                Err((code, err_code, msg)) => make_rpc_error(id, code, err_code, &msg),
+            },
+            other => make_rpc_error(
+                id,
+                RPC_METHOD_NOT_FOUND,
+                E_NUCM_LSP_PROTOCOL,
+                &format!("unknown LSP method `{other}`"),
+            ),
+        };
+        write_lsp_frame(writer, &response)?;
+        Ok(SessionAction::Continue)
+    }
+
+    fn dispatch_notification<W: Write>(
+        &mut self,
+        method: &str,
+        params: Option<&Value>,
+        writer: &mut W,
+    ) -> Result<SessionAction, UcmCliError> {
+        match method {
+            "initialized" => Ok(SessionAction::Continue),
+            "textDocument/didOpen" => {
+                self.handle_did_open(params, writer)?;
+                Ok(SessionAction::Continue)
+            }
+            "textDocument/didChange" => {
+                self.handle_did_change(params, writer)?;
+                Ok(SessionAction::Continue)
+            }
+            "textDocument/didSave" => {
+                self.handle_did_save(params, writer)?;
+                Ok(SessionAction::Continue)
+            }
+            "textDocument/didClose" => {
+                self.handle_did_close(params, writer)?;
+                Ok(SessionAction::Continue)
+            }
+            _ => Ok(SessionAction::Continue),
+        }
+    }
+
+    fn handle_did_open<W: Write>(
+        &mut self,
+        params: Option<&Value>,
+        writer: &mut W,
+    ) -> Result<(), UcmCliError> {
+        let Some(td) = params
+            .and_then(Value::as_object)
+            .and_then(|p| p.get("textDocument"))
+            .and_then(Value::as_object)
+        else {
+            return Ok(());
+        };
+        let Some(uri) = extract_bounded_uri(td) else {
+            return Ok(());
+        };
+        let Some(text) = td.get("text").and_then(Value::as_str) else {
+            return Ok(());
+        };
+        let version = td.get("version").and_then(Value::as_i64);
+        self.upsert_and_publish_doc(uri, version, text, writer)
+    }
+
+    fn handle_did_change<W: Write>(
+        &mut self,
+        params: Option<&Value>,
+        writer: &mut W,
+    ) -> Result<(), UcmCliError> {
+        let Some(p_obj) = params.and_then(Value::as_object) else {
+            return Ok(());
+        };
+        let Some(td) = p_obj.get("textDocument").and_then(Value::as_object) else {
+            return Ok(());
+        };
+        let Some(uri) = extract_bounded_uri(td) else {
+            return Ok(());
+        };
+        let version = td.get("version").and_then(Value::as_i64);
+        let Some(changes) = p_obj.get("contentChanges").and_then(Value::as_array) else {
+            return Ok(());
+        };
+        let mut latest_text: Option<&str> = None;
+        for change in changes {
+            let Some(change_obj) = change.as_object() else {
+                continue;
+            };
+            if change_obj.get("range").is_some_and(|v| !v.is_null()) {
+                let diag = make_single_error_diagnostic(
+                    E_NUCM_LSP_PROTOCOL,
+                    "incremental `textDocument/didChange` with `range` is unsupported; \
+                     server advertises full-document sync (`change: 1`)",
+                    0,
+                    0,
+                    0,
+                );
+                return publish_diagnostics(writer, &uri, version, &[diag]);
+            }
+            if let Some(t) = change_obj.get("text").and_then(Value::as_str) {
+                latest_text = Some(t);
+            }
+        }
+        let Some(text) = latest_text else {
+            return Ok(());
+        };
+        self.upsert_and_publish_doc(uri, version, text, writer)
+    }
+
+    fn handle_did_save<W: Write>(
+        &mut self,
+        params: Option<&Value>,
+        writer: &mut W,
+    ) -> Result<(), UcmCliError> {
+        let Some(p_obj) = params.and_then(Value::as_object) else {
+            return Ok(());
+        };
+        let Some(td) = p_obj.get("textDocument").and_then(Value::as_object) else {
+            return Ok(());
+        };
+        let Some(uri) = extract_bounded_uri(td) else {
+            return Ok(());
+        };
+        if let Some(text) = p_obj.get("text").and_then(Value::as_str) {
+            let existing_ver = self.docs.get(&uri).and_then(|d| d.version);
+            return self.upsert_and_publish_doc(uri, existing_ver, text, writer);
+        }
+        if let Some(existing) = self.docs.get(&uri) {
+            let text_clone = existing.text.clone();
+            let ver = existing.version;
+            return self.upsert_and_publish_doc(uri, ver, &text_clone, writer);
+        }
+        Ok(())
+    }
+
+    fn handle_did_close<W: Write>(
+        &mut self,
+        params: Option<&Value>,
+        writer: &mut W,
+    ) -> Result<(), UcmCliError> {
+        let Some(td) = params
+            .and_then(Value::as_object)
+            .and_then(|p| p.get("textDocument"))
+            .and_then(Value::as_object)
+        else {
+            return Ok(());
+        };
+        let Some(uri) = extract_bounded_uri(td) else {
+            return Ok(());
+        };
+        let _ = self.docs.remove(&uri);
+        publish_diagnostics(writer, &uri, None, &[])
+    }
+
+    fn upsert_and_publish_doc<W: Write>(
+        &mut self,
+        uri: String,
+        version: Option<i64>,
+        text: &str,
+        writer: &mut W,
+    ) -> Result<(), UcmCliError> {
+        if text.len() > MAX_LSP_DOC_BYTES {
+            let _ = self.docs.remove(&uri);
+            let diag = make_single_error_diagnostic(
+                E_NUCM_LSP_CAPACITY,
+                &format!(
+                    "document byte length {} exceeds MAX_LSP_DOC_BYTES ({MAX_LSP_DOC_BYTES})",
+                    text.len()
+                ),
+                0,
+                0,
+                0,
+            );
+            return publish_diagnostics(writer, &uri, version, &[diag]);
+        }
+        if !self.docs.contains_key(&uri) && self.docs.len() >= MAX_LSP_OPEN_DOCS {
+            let diag = make_single_error_diagnostic(
+                E_NUCM_LSP_CAPACITY,
+                &format!("open document limit MAX_LSP_OPEN_DOCS ({MAX_LSP_OPEN_DOCS}) exceeded"),
+                0,
+                0,
+                0,
+            );
+            return publish_diagnostics(writer, &uri, version, &[diag]);
+        }
+        let (analyzed, diagnostics) = analyze_nssa_document(&uri, text);
+        self.docs.insert(
+            uri.clone(),
+            OpenDocument {
+                version,
+                text: text.to_string(),
+                analyzed,
+            },
+        );
+        publish_diagnostics(writer, &uri, version, &diagnostics)
+    }
+
+    fn load_live_store_snapshot(
+        &self,
+    ) -> Result<Option<(LocalOfflineStore, NamespaceSnapshot)>, UcmCliError> {
+        let Some(store) = open_existing_store_if_present(&self.store_dir)? else {
+            return Ok(None);
+        };
+        match load_branch_snapshot(&store, &self.store_dir, &self.branch) {
+            Ok((_head, snap)) => Ok(Some((store, snap))),
+            Err(err) if err.code == E_NUCM_BRANCH_NOT_FOUND => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn resolve_selector_hover(
+        &self,
+        live_opt: Option<&(LocalOfflineStore, NamespaceSnapshot)>,
+        selector: &str,
+        open_analyzed: Option<&AnalyzedDocument>,
+    ) -> Result<Option<String>, (i64, &'static str, String)> {
+        let Some((store, snap)) = live_opt else {
+            return Ok(None);
+        };
+        let Ok((path, binding, aliases)) = resolve_term_selector(snap, selector) else {
+            return Ok(None);
+        };
+        let ctx = HoverContext {
+            store,
+            store_dir: &self.store_dir,
+            branch: &self.branch,
+            snap,
+        };
+        let md = render_ucm_term_hover(&ctx, &path, binding, &aliases, open_analyzed)?;
+        Ok(Some(md))
+    }
+
+    fn resolve_hash_hover(
+        &self,
+        live_opt: Option<&(LocalOfflineStore, NamespaceSnapshot)>,
+        raw_hash_prefix: &str,
+        open_analyzed: Option<&AnalyzedDocument>,
+    ) -> Result<Option<String>, (i64, &'static str, String)> {
+        if raw_hash_prefix.is_empty() {
+            return Ok(None);
+        }
+        let lower_hp = raw_hash_prefix.to_ascii_lowercase();
+        let normalized_selector = format!("#{lower_hp}");
+
+        if let Some((store, snap)) = live_opt {
+            match resolve_term_selector(snap, &normalized_selector) {
+                Ok((path, binding, aliases)) => {
+                    let ctx = HoverContext {
+                        store,
+                        store_dir: &self.store_dir,
+                        branch: &self.branch,
+                        snap,
+                    };
+                    let md = render_ucm_term_hover(&ctx, &path, binding, &aliases, open_analyzed)?;
+                    return Ok(Some(md));
+                }
+                Err(err) => {
+                    if err.code == E_NUCM_AMBIGUOUS_HASH {
+                        let md = render_ambiguous_hash_hover(snap, &self.branch, &lower_hp)?;
+                        return Ok(Some(md));
+                    }
+                }
+            }
+        }
+
+        let Some(analyzed) = open_analyzed else {
+            return Ok(None);
+        };
+        if !analyzed.dag_root.to_hex().starts_with(&lower_hp) {
+            return Ok(None);
+        }
+        let md = render_open_doc_hover(live_opt, &self.store_dir, &self.branch, analyzed)?;
+        Ok(Some(md))
+    }
+
+    fn handle_hover(&self, params: Option<&Value>) -> Result<Value, (i64, &'static str, String)> {
+        let (uri, line, character) = parse_text_doc_position(params)?;
+        let Some(doc) = self.docs.get(&uri) else {
+            return Ok(Value::Null);
+        };
+        let Some(line_text) = nth_line_stripped(&doc.text, line) else {
+            return Ok(Value::Null);
+        };
+        if character > utf16_len(line_text) {
+            return Ok(Value::Null);
+        }
+
+        let Some(tok) = extract_token_at_utf16(line_text, character) else {
+            return Ok(Value::Null);
+        };
+        let live_opt = self
+            .load_live_store_snapshot()
+            .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))?;
+
+        if let Some(hash_prefix) = tok.strip_prefix('#') {
+            return match self.resolve_hash_hover(
+                live_opt.as_ref(),
+                hash_prefix,
+                doc.analyzed.as_ref(),
+            )? {
+                Some(md) => Ok(make_hover_response(&md)),
+                None => Ok(Value::Null),
+            };
+        }
+
+        if let Some(md) =
+            self.resolve_selector_hover(live_opt.as_ref(), &tok, doc.analyzed.as_ref())?
+        {
+            return Ok(make_hover_response(&md));
+        }
+
+        if let Some(ref analyzed) = doc.analyzed {
+            let md = render_open_doc_hover(
+                live_opt.as_ref(),
+                &self.store_dir,
+                &self.branch,
+                analyzed,
+            )?;
+            return Ok(make_hover_response(&md));
+        }
+
+        Ok(Value::Null)
+    }
+
+    fn handle_definition(
+        &self,
+        params: Option<&Value>,
+    ) -> Result<Value, (i64, &'static str, String)> {
+        let (uri, line, character) = parse_text_doc_position(params)?;
+        let Some(doc) = self.docs.get(&uri) else {
+            return Ok(Value::Null);
+        };
+        let Some(line_text) = nth_line_stripped(&doc.text, line) else {
+            return Ok(Value::Null);
+        };
+        let Some(tok) = extract_token_at_utf16(line_text, character) else {
+            return Ok(Value::Null);
+        };
+        let Some((_store, snap)) = self
+            .load_live_store_snapshot()
+            .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))?
+        else {
+            return Ok(Value::Null);
+        };
+        let selector = match tok.strip_prefix('#') {
+            Some(hp) => format!("#{}", hp.to_ascii_lowercase()),
+            None => tok,
+        };
+        let Ok((path, binding, _aliases)) = resolve_term_selector(&snap, &selector) else {
+            return Ok(Value::Null);
+        };
+        Ok(json!({
+            "uri": make_ucm_uri(&self.branch, &path, &binding.dag_root),
+            "range": zero_range_json(),
+        }))
+    }
+
+    fn handle_workspace_symbol(
+        &self,
+        params: Option<&Value>,
+    ) -> Result<Value, (i64, &'static str, String)> {
+        let raw_query = match params {
+            None | Some(Value::Null) => "",
+            Some(Value::Object(obj)) => match obj.get("query") {
+                None | Some(Value::Null) => "",
+                Some(v) => v.as_str().ok_or_else(|| {
+                    (
+                        RPC_INVALID_PARAMS,
+                        E_NUCM_LSP_PROTOCOL,
+                        "`workspace/symbol` params.query must be a string".to_string(),
+                    )
+                })?,
+            },
+            Some(Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_)) => {
+                return Err((
+                    RPC_INVALID_PARAMS,
+                    E_NUCM_LSP_PROTOCOL,
+                    "`workspace/symbol` params must be a JSON object or null".to_string(),
+                ));
+            }
+        };
+        if raw_query.len() > MAX_LSP_QUERY_BYTES {
+            return Err((
+                RPC_INVALID_PARAMS,
+                E_NUCM_LSP_PROTOCOL,
+                format!(
+                    "`workspace/symbol` query exceeds MAX_LSP_QUERY_BYTES ({MAX_LSP_QUERY_BYTES})"
+                ),
+            ));
+        }
+
+        let Some((_store, snap)) = self
+            .load_live_store_snapshot()
+            .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))?
+        else {
+            return Ok(Value::Array(Vec::new()));
+        };
+
+        let matched = search_snapshot_symbols(&snap, raw_query.trim())
+            .map_err(|e| (RPC_INVALID_PARAMS, e.code, e.message))?;
+        let mut symbols: Vec<Value> = Vec::with_capacity(matched.len());
+        for item in matched {
+            let container = match item.path.rsplit_once('.') {
+                Some((parent, _leaf)) => parent.to_string(),
+                None => self.branch.as_str().to_string(),
+            };
+            symbols.push(json!({
+                "name": item.path,
+                "kind": 12,
+                "location": {
+                    "uri": make_ucm_uri(&self.branch, &item.path, &item.binding.dag_root),
+                    "range": zero_range_json(),
+                },
+                "containerName": container,
+            }));
+        }
+        Ok(Value::Array(symbols))
+    }
+}
+
+fn build_initialize_result() -> Value {
+    json!({
+        "capabilities": {
+            "textDocumentSync": {
+                "openClose": true,
+                "change": 1,
+                "save": {
+                    "includeText": true
+                }
+            },
+            "hoverProvider": true,
+            "definitionProvider": true,
+            "workspaceSymbolProvider": true
+        },
+        "serverInfo": {
+            "name": LSP_SERVER_NAME,
+            "version": env!("CARGO_PKG_VERSION")
+        }
+    })
+}
+
+fn extract_bounded_uri(td: &Map<String, Value>) -> Option<String> {
+    let uri = td.get("uri").and_then(Value::as_str)?;
+    if uri.is_empty() || uri.len() > MAX_LSP_URI_BYTES {
+        return None;
+    }
+    Some(uri.to_string())
+}
+
+fn parse_text_doc_position(
+    params: Option<&Value>,
+) -> Result<(String, usize, usize), (i64, &'static str, String)> {
+    let obj = params.and_then(Value::as_object).ok_or_else(|| {
+        (
+            RPC_INVALID_PARAMS,
+            E_NUCM_LSP_PROTOCOL,
+            "LSP request params must be a JSON object".to_string(),
+        )
+    })?;
+    let td = obj
+        .get("textDocument")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            (
+                RPC_INVALID_PARAMS,
+                E_NUCM_LSP_PROTOCOL,
+                "missing `params.textDocument` object".to_string(),
+            )
+        })?;
+    let uri = extract_bounded_uri(td).ok_or_else(|| {
+        (
+            RPC_INVALID_PARAMS,
+            E_NUCM_LSP_PROTOCOL,
+            "missing or oversized `params.textDocument.uri`".to_string(),
+        )
+    })?;
+    let pos = obj
+        .get("position")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            (
+                RPC_INVALID_PARAMS,
+                E_NUCM_LSP_PROTOCOL,
+                "missing `params.position` object".to_string(),
+            )
+        })?;
+    let line_u64 = pos.get("line").and_then(Value::as_u64).ok_or_else(|| {
+        (
+            RPC_INVALID_PARAMS,
+            E_NUCM_LSP_PROTOCOL,
+            "`params.position.line` must be a non-negative integer".to_string(),
+        )
+    })?;
+    let char_u64 = pos.get("character").and_then(Value::as_u64).ok_or_else(|| {
+        (
+            RPC_INVALID_PARAMS,
+            E_NUCM_LSP_PROTOCOL,
+            "`params.position.character` must be a non-negative integer".to_string(),
+        )
+    })?;
+    let line = match usize::try_from(line_u64) {
+        Ok(v) => v,
+        Err(_) => usize::MAX,
+    };
+    let character = match usize::try_from(char_u64) {
+        Ok(v) => v,
+        Err(_) => usize::MAX,
+    };
+    Ok((uri, line, character))
+}
+
+fn publish_diagnostics<W: Write>(
+    writer: &mut W,
+    uri: &str,
+    version: Option<i64>,
+    diagnostics: &[Value],
+) -> Result<(), UcmCliError> {
+    let mut params = Map::new();
+    params.insert("uri".to_string(), json!(uri));
+    if let Some(v) = version {
+        params.insert("version".to_string(), json!(v));
+    }
+    params.insert("diagnostics".to_string(), Value::Array(diagnostics.to_vec()));
+    let notif = json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/publishDiagnostics",
+        "params": Value::Object(params),
+    });
+    write_lsp_frame(writer, &notif)
+}
+
+fn make_single_error_diagnostic(
+    code: &str,
+    message: &str,
+    line: u32,
+    start_char: u32,
+    end_char: u32,
+) -> Value {
+    json!({
+        "range": {
+            "start": { "line": line, "character": start_char },
+            "end": { "line": line, "character": end_char },
+        },
+        "severity": 1,
+        "code": code,
+        "source": LSP_DIAGNOSTIC_SOURCE,
+        "message": message,
+    })
+}
+
+fn analyze_nssa_document(uri: &str, text: &str) -> (Option<AnalyzedDocument>, Vec<Value>) {
+    match parse_and_lower_nssa_bytes(Path::new(uri), text.as_bytes()) {
+        Ok(lowered) => {
+            let analyzed = AnalyzedDocument {
+                fn_name: lowered.prog.fn_name().to_string(),
+                arity: lowered.prog.arity(),
+                dag_nodes: lowered.arena.node_count(),
+                dag_root: lowered.dag_root,
+                dag_blob: lowered.wire_blob_blake3,
+                signature_digest: lowered.signature_digest,
+                ssa_blake3: lowered.prog.ssa_blake3().to_string(),
+                static_stack_bytes: lowered.prog.static_stack_bound_bytes(),
+            };
+            (Some(analyzed), Vec::new())
+        }
+        Err(err) => {
+            let (line_u32, start_u32, end_u32) = best_effort_error_range(text, &err.message);
+            let diag = make_single_error_diagnostic(
+                err.code,
+                &err.message,
+                line_u32,
+                start_u32,
+                end_u32,
+            );
+            (None, vec![diag])
+        }
+    }
+}
+
+fn extract_one_based_line_from_error(msg: &str) -> Option<usize> {
+    let marker = "as StoreWorld .nssa: ";
+    let after_marker = msg
+        .rfind(marker)
+        .and_then(|pos| msg.get(pos.saturating_add(marker.len())..))?;
+    let rest = if let Some(stripped) = after_marker.strip_prefix("line ") {
+        stripped
+    } else {
+        let idx = after_marker.rfind("line ")?;
+        after_marker.get(idx.saturating_add(5)..)?
+    };
+    let digit_len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digit_len == 0 {
+        return None;
+    }
+    let digits = rest.get(..digit_len)?;
+    digits.parse::<usize>().ok().filter(|&n| n > 0)
+}
+
+fn best_effort_error_range(text: &str, err_msg: &str) -> (u32, u32, u32) {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let max_line_idx = lines.len().saturating_sub(1);
+    let zero_based_line = match extract_one_based_line_from_error(err_msg) {
+        Some(one_based) => one_based.saturating_sub(1).min(max_line_idx),
+        None => 0,
+    };
+    let line_str = match lines.get(zero_based_line) {
+        Some(s) => strip_trailing_cr(s),
+        None => "",
+    };
+    let leading_ws_utf16: usize = line_str
+        .chars()
+        .take_while(|c| c.is_whitespace())
+        .map(char::len_utf16)
+        .sum();
+    let total_utf16 = utf16_len(line_str);
+    let start_col = leading_ws_utf16.min(total_utf16);
+    let end_col = total_utf16.max(start_col);
+    let line_u32 = match u32::try_from(zero_based_line) {
+        Ok(v) => v,
+        Err(_) => u32::MAX,
+    };
+    let start_u32 = match u32::try_from(start_col) {
+        Ok(v) => v,
+        Err(_) => u32::MAX,
+    };
+    let end_u32 = match u32::try_from(end_col) {
+        Ok(v) => v,
+        Err(_) => u32::MAX,
+    };
+    (line_u32, start_u32, end_u32)
+}
+
+fn strip_trailing_cr(line: &str) -> &str {
+    match line.strip_suffix('\r') {
+        Some(s) => s,
+        None => line,
+    }
+}
+
+fn nth_line_stripped(text: &str, target_line: usize) -> Option<&str> {
+    text.split('\n').nth(target_line).map(strip_trailing_cr)
+}
+
+fn utf16_len(line: &str) -> usize {
+    line.chars().map(char::len_utf16).sum()
+}
+
+fn utf16_col_to_char_byte(line: &str, utf16_col: usize) -> Option<usize> {
+    let mut units = 0usize;
+    for (byte_idx, ch) in line.char_indices() {
+        let next_units = units.saturating_add(ch.len_utf16());
+        if utf16_col < next_units {
+            return Some(byte_idx);
+        }
+        units = next_units;
+    }
+    None
+}
+
+fn is_ucm_token_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '#')
+}
+
+fn extract_token_at_utf16(line: &str, utf16_col: usize) -> Option<String> {
+    let total_utf16 = utf16_len(line);
+    if utf16_col > total_utf16 || line.is_empty() {
+        return None;
+    }
+
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    if chars.is_empty() {
+        return None;
+    }
+
+    let anchor_idx = if let Some(byte_pos) = utf16_col_to_char_byte(line, utf16_col) {
+        let pos = chars.iter().position(|&(b, _)| b == byte_pos)?;
+        if is_ucm_token_char(chars[pos].1) {
+            pos
+        } else if pos > 0 && is_ucm_token_char(chars[pos.saturating_sub(1)].1) {
+            pos.saturating_sub(1)
+        } else {
+            return None;
+        }
+    } else {
+        let last_idx = chars.len().saturating_sub(1);
+        if is_ucm_token_char(chars[last_idx].1) {
+            last_idx
+        } else {
+            return None;
+        }
+    };
+
+    let mut left = anchor_idx;
+    while left > 0 && is_ucm_token_char(chars[left.saturating_sub(1)].1) {
+        left = left.saturating_sub(1);
+    }
+    let mut right = anchor_idx.saturating_add(1);
+    while right < chars.len() && is_ucm_token_char(chars[right].1) {
+        right = right.saturating_add(1);
+    }
+
+    let start_byte = chars[left].0;
+    let end_byte = match chars.get(right) {
+        Some(&(b, _)) => b,
+        None => line.len(),
+    };
+    let raw = line.get(start_byte..end_byte)?;
+    let anchor_rel = chars[anchor_idx].0.saturating_sub(start_byte);
+
+    let prefix_end = anchor_rel.saturating_add(1).min(raw.len());
+    let left_hash = raw.get(..prefix_end).and_then(|head| head.rfind('#'));
+    let right_hash = raw
+        .get(prefix_end..)
+        .and_then(|tail| tail.find('#'))
+        .map(|off| prefix_end.saturating_add(off));
+    let scoped_start = match left_hash {
+        Some(pos) => pos,
+        None => 0,
+    };
+    let scoped_end = match right_hash {
+        Some(pos) => pos,
+        None => raw.len(),
+    };
+    let scoped = raw.get(scoped_start..scoped_end)?;
+
+    let trimmed = scoped.trim_matches('.');
+    if trimmed.is_empty() || trimmed == "#" || trimmed.len() > MAX_LSP_TOKEN_BYTES {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn search_symbols_by_hash(
+    snap: &NamespaceSnapshot,
+    raw_hp: &str,
+) -> Result<Vec<TermMatch>, UcmCliError> {
+    let lower_hp = raw_hp.to_ascii_lowercase();
+    if lower_hp.is_empty()
+        || lower_hp.len() > 64
+        || !lower_hp
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Ok(Vec::new());
+    }
+    let q = TermQuery {
+        prefix: None,
+        hash_prefix: Some(lower_hp),
+        signature_digest: None,
+        spec_id: None,
+    };
+    let mut matches = find_terms(snap, &q).map_err(map_store_err)?;
+    matches.truncate(MAX_LSP_SYMBOLS);
+    Ok(matches)
+}
+
+fn search_symbols_by_text(
+    snap: &NamespaceSnapshot,
+    lower_query: &str,
+) -> Result<Vec<TermMatch>, UcmCliError> {
+    let mut results: Vec<TermMatch> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    let is_valid_prefix = lower_query.len() <= MAX_UCM_PATH_BYTES
+        && lower_query
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.'));
+    if is_valid_prefix {
+        let prefix_q = TermQuery {
+            prefix: Some(lower_query.to_string()),
+            hash_prefix: None,
+            signature_digest: None,
+            spec_id: None,
+        };
+        for item in find_terms(snap, &prefix_q).map_err(map_store_err)? {
+            if results.len() >= MAX_LSP_SYMBOLS {
+                break;
+            }
+            if seen.insert(item.path.clone()) {
+                results.push(item);
+            }
+        }
+    }
+
+    if results.len() < MAX_LSP_SYMBOLS {
+        for item in find_terms(snap, &TermQuery::all()).map_err(map_store_err)? {
+            if results.len() >= MAX_LSP_SYMBOLS {
+                break;
+            }
+            let path_match = item.path.to_ascii_lowercase().contains(lower_query);
+            let doc_match = item
+                .binding
+                .doc_summary
+                .to_ascii_lowercase()
+                .contains(lower_query);
+            if (path_match || doc_match) && seen.insert(item.path.clone()) {
+                results.push(item);
+            }
+        }
+    }
+    Ok(results)
+}
+
+fn search_snapshot_symbols(
+    snap: &NamespaceSnapshot,
+    query: &str,
+) -> Result<Vec<TermMatch>, UcmCliError> {
+    if query.is_empty() {
+        let mut all = find_terms(snap, &TermQuery::all()).map_err(map_store_err)?;
+        all.truncate(MAX_LSP_SYMBOLS);
+        return Ok(all);
+    }
+    if let Some(raw_hp) = query.strip_prefix('#') {
+        return search_symbols_by_hash(snap, raw_hp);
+    }
+    let lower_query = query.to_ascii_lowercase();
+    search_symbols_by_text(snap, &lower_query)
+}
+
+fn compute_reverse_dep_callers(
+    snap: &NamespaceSnapshot,
+    self_path: Option<&str>,
+    dag_root: &Blake3Hex32,
+) -> Vec<String> {
+    if let Some(path_str) = self_path {
+        if let Ok(parsed_path) = UcmPath::parse(path_str) {
+            let mut perturbed = *dag_root.as_bytes();
+            perturbed[0] ^= 0xff;
+            let other_root = Blake3Hex32::from_bytes(perturbed);
+            if let Ok(Some(preview)) = preview_update_frontier(snap, &parsed_path, &other_root) {
+                return preview.affected_dependents;
+            }
+        }
+    }
+    let mut callers: BTreeSet<String> = BTreeSet::new();
+    for (term_path, binding) in &snap.terms {
+        if Some(term_path.as_str()) == self_path {
+            continue;
+        }
+        if binding.callee_roots.iter().any(|r| r == dag_root) {
+            callers.insert(term_path.clone());
+        }
+    }
+    callers.into_iter().collect()
+}
+
+struct ParetoHoverSummary {
+    isa_tag: String,
+    detail: String,
+}
+
+fn cmp_pareto_candidates(a: &ParetoCandidate, b: &ParetoCandidate) -> core::cmp::Ordering {
+    (
+        a.step_bound(),
+        a.code_bytes(),
+        a.stack_bytes(),
+        Reverse(a.ct_level()),
+        a.npkg_blob_blake3(),
+        a.proof_blob_blake3(),
+        a.dep_cut_mask(),
+    )
+        .cmp(&(
+            b.step_bound(),
+            b.code_bytes(),
+            b.stack_bytes(),
+            Reverse(b.ct_level()),
+            b.npkg_blob_blake3(),
+            b.proof_blob_blake3(),
+            b.dep_cut_mask(),
+        ))
+}
+
+fn lookup_pareto_summary_for_isa(
+    store: &LocalOfflineStore,
+    pareto_root: &Blake3Hex32,
+    spec_id: &Blake3Hex32,
+    isa_tag: &str,
+) -> Result<Option<ParetoHoverSummary>, (i64, &'static str, String)> {
+    let key = pareto_frontier_key(spec_id, isa_tag);
+    let Some(frontier_blob) = hamt_get(store, Some(pareto_root), &key)
+        .map_err(map_store_err)
+        .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))?
+    else {
+        return Ok(None);
+    };
+    let frontier = load_pareto_frontier(store, Some(pareto_root), spec_id, isa_tag)
+        .map_err(map_store_err)
+        .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))?;
+    let best = frontier
+        .iter()
+        .filter(|c| c.is_proof_admitted())
+        .min_by(|a, b| cmp_pareto_candidates(a, b));
+    let detail = match best {
+        Some(cand) => format!(
+            "tier=`{}`, steps=`{}`, stack=`{}B`, code=`{}B`, ct=`{}`, npkg=`{}`",
+            cand.admission_tier().as_str(),
+            cand.step_bound(),
+            cand.stack_bytes(),
+            cand.code_bytes(),
+            cand.ct_level(),
+            hex_prefix16(cand.npkg_blob_blake3()),
+        ),
+        None => format!(
+            "frontier_blob=`{}` (structural_unadmitted only)",
+            hex_prefix16(&frontier_blob)
+        ),
+    };
+    Ok(Some(ParetoHoverSummary {
+        isa_tag: isa_tag.to_string(),
+        detail,
+    }))
+}
+
+fn lookup_pareto_summaries(
+    store: &LocalOfflineStore,
+    store_dir: &Path,
+    spec_id: &Blake3Hex32,
+) -> Result<Vec<ParetoHoverSummary>, (i64, &'static str, String)> {
+    let world_ref = AtomicWorldRootRef::open_existing(store_dir.to_path_buf()).map_err(|e| {
+        (
+            RPC_INTERNAL_ERROR,
+            E_NUCM_STORE,
+            format!("open world_root.hex ref failed: {e}"),
+        )
+    })?;
+    let Some(world_digest) = world_ref.read_current().map_err(|e| {
+        (
+            RPC_INTERNAL_ERROR,
+            E_NUCM_STORE,
+            format!("read world_root.hex failed: {e}"),
+        )
+    })?
+    else {
+        return Ok(Vec::new());
+    };
+    let world = load_world_root(store, &world_digest)
+        .map_err(map_store_err)
+        .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))?;
+    let Some(pareto_root) = world.pareto_egraph_root() else {
+        return Ok(Vec::new());
+    };
+
+    let mut entries: Vec<ParetoHoverSummary> = Vec::with_capacity(CANONICAL_ISA_PROFILES.len());
+    for isa in CANONICAL_ISA_PROFILES {
+        if let Some(summary) =
+            lookup_pareto_summary_for_isa(store, pareto_root, spec_id, isa.as_str())?
+        {
+            entries.push(summary);
+        }
+    }
+    Ok(entries)
+}
+
+fn append_callers_markdown(md: &mut String, callers: &[String]) {
+    if callers.is_empty() {
+        md.push_str("- **reverse_dep_callers**: `none`\n");
+        return;
+    }
+    let shown = callers.len().min(MAX_HOVER_CALLERS);
+    let listed = callers[..shown].join("`, `");
+    if callers.len() > shown {
+        let extra = callers.len().saturating_sub(shown);
+        md.push_str(&format!(
+            "- **reverse_dep_callers** ({}): `{listed}` (+{extra} more)\n",
+            callers.len()
+        ));
+    } else {
+        md.push_str(&format!(
+            "- **reverse_dep_callers** ({}): `{listed}`\n",
+            callers.len()
+        ));
+    }
+}
+
+fn append_pareto_markdown(md: &mut String, entries: &[ParetoHoverSummary]) {
+    if entries.is_empty() {
+        return;
+    }
+    md.push_str("\n### Pareto Multi-ISA Frontier\n");
+    for entry in entries {
+        md.push_str(&format!("- `{}`: {}\n", entry.isa_tag, entry.detail));
+    }
+}
+
+fn format_npkg_status(npkg_v3_blob: Option<&Blake3Hex32>) -> String {
+    match npkg_v3_blob {
+        Some(blob) => format!("present (`{}`) [execution_admitted: false]", blob.to_hex()),
+        None => "absent [execution_admitted: false]".to_string(),
+    }
+}
+
+struct HoverContext<'a> {
+    store: &'a LocalOfflineStore,
+    store_dir: &'a Path,
+    branch: &'a BranchName,
+    snap: &'a NamespaceSnapshot,
+}
+
+fn render_ambiguous_hash_hover(
+    snap: &NamespaceSnapshot,
+    branch: &BranchName,
+    lower_hash_prefix: &str,
+) -> Result<String, (i64, &'static str, String)> {
+    let query = TermQuery {
+        prefix: None,
+        hash_prefix: Some(lower_hash_prefix.to_string()),
+        signature_digest: None,
+        spec_id: None,
+    };
+    let matches = find_terms(snap, &query)
+        .map_err(map_store_err)
+        .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))?;
+
+    let mut md = String::new();
+    md.push_str(&format!(
+        "### Ambiguous Noble UCM Hash Prefix `#{lower_hash_prefix}`\n"
+    ));
+    md.push_str(&format!("- **branch**: `{}`\n", branch.as_str()));
+    md.push_str(&format!(
+        "- **status**: `{E_NUCM_AMBIGUOUS_HASH}` — `#{lower_hash_prefix}` matches {} stored terms \
+         with distinct DAG roots; provide a longer prefix to disambiguate.\n",
+        matches.len()
+    ));
+    let shown = matches.len().min(MAX_HOVER_CALLERS);
+    for item in &matches[..shown] {
+        md.push_str(&format!(
+            "- `{}` -> `#{}`\n",
+            item.path,
+            hex_prefix16(&item.binding.dag_root)
+        ));
+    }
+    if matches.len() > shown {
+        let extra = matches.len().saturating_sub(shown);
+        md.push_str(&format!("- (+{extra} more matching terms)\n"));
+    }
+    md.push_str("- **execution_admitted**: `false`\n");
+    Ok(md)
+}
+
+fn render_ucm_term_hover(
+    ctx: &HoverContext<'_>,
+    path: &str,
+    binding: &TermBinding,
+    aliases: &[String],
+    open_analyzed: Option<&AnalyzedDocument>,
+) -> Result<String, (i64, &'static str, String)> {
+    let TermBinding {
+        dag_blob,
+        dag_root,
+        signature_digest,
+        spec_id,
+        npkg_v3_blob,
+        callee_roots,
+        doc_summary,
+    } = binding;
+
+    let mut md = String::new();
+    md.push_str(&format!("### Noble UCM Term `{path}`\n"));
+    md.push_str(&format!("- **branch**: `{}`\n", ctx.branch.as_str()));
+    md.push_str(&format!("- **dag_root**: `#{}`\n", dag_root.to_hex()));
+    md.push_str(&format!("- **dag_blob**: `{}`\n", dag_blob.to_hex()));
+    md.push_str(&format!(
+        "- **signature_digest**: `{}`\n",
+        signature_digest.to_hex()
+    ));
+    let spec_display = match spec_id {
+        Some(sid) => format!("`{}`", sid.to_hex()),
+        None => "`none`".to_string(),
+    };
+    md.push_str(&format!("- **spec_id**: {spec_display}\n"));
+    if !doc_summary.is_empty() {
+        md.push_str(&format!("- **doc**: {doc_summary}\n"));
+    }
+    if !aliases.is_empty() {
+        md.push_str(&format!("- **aliases**: `{}`\n", aliases.join("`, `")));
+    }
+    if let Some(analyzed) = open_analyzed {
+        if &analyzed.dag_root == dag_root {
+            md.push_str(&format!(
+                "- **buffer**: `fn {}` (arity=`{}`, dag_nodes=`{}`, stack=`{}B`)\n",
+                analyzed.fn_name, analyzed.arity, analyzed.dag_nodes, analyzed.static_stack_bytes
+            ));
+        }
+    }
+    if !callee_roots.is_empty() {
+        let prefixes: Vec<String> = callee_roots.iter().take(8).map(hex_prefix16).collect();
+        md.push_str(&format!(
+            "- **callee_roots** ({}): `#{}`\n",
+            callee_roots.len(),
+            prefixes.join("`, `#")
+        ));
+    }
+    let callers = compute_reverse_dep_callers(ctx.snap, Some(path), dag_root);
+    append_callers_markdown(&mut md, &callers);
+    md.push_str(&format!(
+        "- **npkg_v3**: {}\n",
+        format_npkg_status(npkg_v3_blob.as_ref())
+    ));
+    md.push_str("- **execution_admitted**: `false`\n");
+
+    if let Some(sid) = spec_id {
+        let pareto = lookup_pareto_summaries(ctx.store, ctx.store_dir, sid)?;
+        append_pareto_markdown(&mut md, &pareto);
+    }
+    Ok(md)
+}
+
+enum BufferTermMatch<'a> {
+    ExactHash {
+        path: String,
+        binding: &'a TermBinding,
+    },
+    NameMatchDivergentHash {
+        path: String,
+        stored_dag_root: Blake3Hex32,
+    },
+}
+
+fn find_matching_term_for_buffer<'a>(
+    snap: &'a NamespaceSnapshot,
+    analyzed: &AnalyzedDocument,
+) -> Option<BufferTermMatch<'a>> {
+    for (path, binding) in &snap.terms {
+        if binding.dag_root == analyzed.dag_root {
+            return Some(BufferTermMatch::ExactHash {
+                path: path.clone(),
+                binding,
+            });
+        }
+    }
+    for (path, binding) in &snap.terms {
+        let leaf = match path.rsplit('.').next() {
+            Some(seg) => seg,
+            None => path.as_str(),
+        };
+        if leaf == analyzed.fn_name {
+            return Some(BufferTermMatch::NameMatchDivergentHash {
+                path: path.clone(),
+                stored_dag_root: binding.dag_root.clone(),
+            });
+        }
+    }
+    None
+}
+
+fn append_exact_buffer_match_hover(
+    md: &mut String,
+    ctx: &HoverContext<'_>,
+    path: &str,
+    binding: &TermBinding,
+) -> Result<(), (i64, &'static str, String)> {
+    md.push_str(&format!(
+        "- **ucm_path**: `{path}` (branch `{}`)\n",
+        ctx.branch.as_str()
+    ));
+    let spec_display = match &binding.spec_id {
+        Some(sid) => format!("`{}`", sid.to_hex()),
+        None => "`none`".to_string(),
+    };
+    md.push_str(&format!("- **spec_id**: {spec_display}\n"));
+    let callers = compute_reverse_dep_callers(ctx.snap, Some(path), &binding.dag_root);
+    append_callers_markdown(md, &callers);
+    md.push_str(&format!(
+        "- **npkg_v3**: {}\n",
+        format_npkg_status(binding.npkg_v3_blob.as_ref())
+    ));
+    md.push_str("- **execution_admitted**: `false`\n");
+    if let Some(ref sid) = binding.spec_id {
+        let pareto = lookup_pareto_summaries(ctx.store, ctx.store_dir, sid)?;
+        append_pareto_markdown(md, &pareto);
+    }
+    Ok(())
+}
+
+fn render_open_doc_hover(
+    live_opt: Option<&(LocalOfflineStore, NamespaceSnapshot)>,
+    store_dir: &Path,
+    branch: &BranchName,
+    analyzed: &AnalyzedDocument,
+) -> Result<String, (i64, &'static str, String)> {
+    let mut md = String::new();
+    md.push_str(&format!("### Noble SSA Buffer `fn {}`\n", analyzed.fn_name));
+    md.push_str(&format!("- **arity**: `{}`\n", analyzed.arity));
+    md.push_str(&format!("- **dag_nodes**: `{}`\n", analyzed.dag_nodes));
+    md.push_str(&format!(
+        "- **static_stack_bytes**: `{}`\n",
+        analyzed.static_stack_bytes
+    ));
+    md.push_str(&format!(
+        "- **dag_root**: `#{}`\n",
+        analyzed.dag_root.to_hex()
+    ));
+    md.push_str(&format!("- **dag_blob**: `{}`\n", analyzed.dag_blob.to_hex()));
+    md.push_str(&format!(
+        "- **signature_digest**: `{}`\n",
+        analyzed.signature_digest.to_hex()
+    ));
+    md.push_str(&format!("- **ssa_blake3**: `{}`\n", analyzed.ssa_blake3));
+
+    if let Some((store, snap)) = live_opt {
+        match find_matching_term_for_buffer(snap, analyzed) {
+            Some(BufferTermMatch::ExactHash { path, binding }) => {
+                let ctx = HoverContext {
+                    store,
+                    store_dir,
+                    branch,
+                    snap,
+                };
+                append_exact_buffer_match_hover(&mut md, &ctx, &path, binding)?;
+                return Ok(md);
+            }
+            Some(BufferTermMatch::NameMatchDivergentHash {
+                path,
+                stored_dag_root,
+            }) => {
+                md.push_str(&format!(
+                    "- **status**: `uncommitted_edit_diverges_from_stored_term` \
+                     (stored `{path}` on branch `{}` has `stored_dag_root` `#{}` != \
+                     `buffer_dag_root` `#{}`)\n",
+                    branch.as_str(),
+                    stored_dag_root.to_hex(),
+                    analyzed.dag_root.to_hex(),
+                ));
+                let callers = compute_reverse_dep_callers(snap, None, &analyzed.dag_root);
+                append_callers_markdown(&mut md, &callers);
+            }
+            None => {
+                let callers = compute_reverse_dep_callers(snap, None, &analyzed.dag_root);
+                append_callers_markdown(&mut md, &callers);
+            }
+        }
+    }
+
+    md.push_str("- **spec_id**: `none`\n");
+    md.push_str("- **npkg_v3**: absent [execution_admitted: false]\n");
+    md.push_str("- **execution_admitted**: `false`\n");
+    Ok(md)
+}
+
+fn make_hover_response(markdown: &str) -> Value {
+    json!({
+        "contents": {
+            "kind": "markdown",
+            "value": markdown,
+        }
+    })
+}

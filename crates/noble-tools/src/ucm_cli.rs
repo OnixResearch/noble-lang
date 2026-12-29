@@ -175,7 +175,15 @@ usage: noble ucm <subcommand> [args...]
   noble ucm remote-pack <path> --npkg <file.npkg> --store <dir> --out <bundle.json> [--branch main] [--json]
       Pack a term's NFD1 closure and verified .npkg v3 container into a remote transfer bundle.
   noble ucm remote-verify --bundle <bundle.json> --store <dir> [--json]
-      Import missing closure blobs after full in-memory BLAKE3 + NFD1 + .npkg v3 verification (execution_admitted=false).";
+      Import missing closure blobs after full in-memory BLAKE3 + NFD1 + .npkg v3 verification (execution_admitted=false).
+  noble ucm propagate --store <dir> [--branch main] [--from <hex64> --to <hex64>] [--dry-run] [--json]
+      Propagate pending or explicit NFD1 callee root rewrites across callers with zero-reproof early cutoff.
+  noble ucm resolve <path|#hash> --store <dir> --isa <isa> [--max-stack <B>] [--max-steps <N>] [--ct <0..2>] [--allow-unadmitted-diagnostic] [--branch main] [--json]
+      Resolve the Pareto-optimal proof-admitted implementation for a term's spec_id (fails closed unless --allow-unadmitted-diagnostic).
+  noble ucm equiv-register --lhs <path|#hash> --rhs <path|#hash> --proof-blob <hex64> --store <dir> [--branch main] [--json]
+      Register a semantic equivalence edge in the store Pareto/E-graph index for zero-reproof propagation cutoff.
+  noble ucm lsp --store <dir> [--branch main]
+      Start the bounded stdio JSON-RPC 2.0 Language Server Protocol daemon over the content-addressed UCM store.";
 
 /// Closed output format selector for `noble ucm`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,10 +194,10 @@ pub enum UcmOutputFormat {
 
 /// Validated symlink-safe branch name (`[a-z0-9]` at start/end, internal `[a-z0-9._-]`, no `..`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct BranchName(String);
+pub(crate) struct BranchName(String);
 
 impl BranchName {
-    fn parse(raw: &str) -> Result<Self, UcmCliError> {
+    pub(crate) fn parse(raw: &str) -> Result<Self, UcmCliError> {
         let bytes = raw.as_bytes();
         if bytes.is_empty() || bytes.len() > MAX_UCM_BRANCH_BYTES {
             return Err(UcmCliError::fail(
@@ -227,7 +235,7 @@ impl BranchName {
         Ok(Self(raw.to_string()))
     }
 
-    fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         self.0.as_str()
     }
 }
@@ -341,6 +349,10 @@ pub fn run_ucm_cli(args: &[String]) -> Result<(), UcmCliError> {
         "sync-pull" => run_ucm_sync(rest, SyncDirection::Pull),
         "remote-pack" => run_ucm_remote_pack(rest),
         "remote-verify" => run_ucm_remote_verify(rest),
+        "propagate" => crate::ucm_propagate_cli::run_ucm_propagate_cli(rest),
+        "resolve" => crate::ucm_propagate_cli::run_ucm_resolve_cli(rest),
+        "equiv-register" => crate::ucm_propagate_cli::run_ucm_equiv_register_cli(rest),
+        "lsp" => crate::ucm_lsp::run_ucm_lsp_cli(rest),
         other => {
             eprintln!("{UCM_CLI_USAGE}");
             Err(ucm_usage_err(format!(
@@ -764,7 +776,7 @@ fn write_branch_head(
         .map_err(|e| UcmCliError::fail(E_NUCM_IO, format!("write branch head: {e}")))
 }
 
-fn commit_branch_head_cas_inner(
+pub(crate) fn commit_branch_head_cas_inner(
     store_dir: &Path,
     branch: &BranchName,
     expected_prev: Option<&Blake3Hex32>,
@@ -804,7 +816,7 @@ pub fn commit_branch_head_cas(
     commit_branch_head_cas_inner(store_dir, &parsed_branch, expected_prev, next)
 }
 
-fn read_branch_head_if_present(
+pub(crate) fn read_branch_head_if_present(
     store_dir: &Path,
     branch: &BranchName,
 ) -> Result<Option<Blake3Hex32>, UcmCliError> {
@@ -843,7 +855,7 @@ fn read_branch_head_if_present(
     Ok(Some(digest))
 }
 
-fn open_existing_store_if_present(
+pub(crate) fn open_existing_store_if_present(
     store_dir: &Path,
 ) -> Result<Option<LocalOfflineStore>, UcmCliError> {
     let resolved = resolve_out_dir_path(store_dir)
@@ -890,7 +902,7 @@ fn open_existing_store_if_present(
     Ok(Some(store))
 }
 
-fn load_branch_snapshot(
+pub(crate) fn load_branch_snapshot(
     store: &LocalOfflineStore,
     store_dir: &Path,
     branch: &BranchName,
@@ -912,16 +924,16 @@ fn load_branch_snapshot(
     Ok((head, snap))
 }
 
-struct LoweredNssaProgram {
-    prog: StoreWorldSsaProgram,
-    arena: FlatDagArena,
-    signature_digest: Blake3Hex32,
-    dag_root: Blake3Hex32,
-    wire_bytes: Vec<u8>,
-    wire_blob_blake3: Blake3Hex32,
+pub(crate) struct LoweredNssaProgram {
+    pub(crate) prog: StoreWorldSsaProgram,
+    pub(crate) arena: FlatDagArena,
+    pub(crate) signature_digest: Blake3Hex32,
+    pub(crate) dag_root: Blake3Hex32,
+    pub(crate) wire_bytes: Vec<u8>,
+    pub(crate) wire_blob_blake3: Blake3Hex32,
 }
 
-fn parse_and_lower_nssa_bytes(
+pub(crate) fn parse_and_lower_nssa_bytes(
     label_path: &Path,
     raw: &[u8],
 ) -> Result<LoweredNssaProgram, UcmCliError> {
@@ -3044,14 +3056,14 @@ fn apply_sync_writes(
     Ok(transferred_blobs)
 }
 
-fn resolve_term_selector<'a>(
+pub(crate) fn resolve_term_selector<'a>(
     snap: &'a NamespaceSnapshot,
     selector: &str,
 ) -> Result<(String, &'a TermBinding, Vec<String>), UcmCliError> {
     if let Some(hash_prefix) = selector.strip_prefix('#') {
         let query = TermQuery {
             prefix: None,
-            hash_prefix: Some(hash_prefix.to_string()),
+            hash_prefix: Some(hash_prefix.to_ascii_lowercase()),
             signature_digest: None,
             spec_id: None,
         };
@@ -3102,7 +3114,7 @@ fn resolve_term_selector<'a>(
     }
 }
 
-fn derive_view_fn_name(ucm_path: &str) -> String {
+pub(crate) fn derive_view_fn_name(ucm_path: &str) -> String {
     let leaf = match ucm_path.rsplit('.').next() {
         Some(seg) => seg,
         None => DEFAULT_NFD1_VIEW_FN_NAME,
@@ -3183,7 +3195,7 @@ fn read_bounded_file(
     })
 }
 
-fn emit_ucm_report(
+pub(crate) fn emit_ucm_report(
     format: UcmOutputFormat,
     json_val: &Value,
     title: &str,
@@ -3209,7 +3221,7 @@ fn print_json(val: &Value) -> Result<(), UcmCliError> {
     Ok(())
 }
 
-fn ucm_usage_err(msg: impl Into<String>) -> UcmCliError {
+pub(crate) fn ucm_usage_err(msg: impl Into<String>) -> UcmCliError {
     UcmCliError {
         code: E_NUCM_USAGE,
         message: msg.into(),
@@ -3217,7 +3229,7 @@ fn ucm_usage_err(msg: impl Into<String>) -> UcmCliError {
     }
 }
 
-fn map_flat_err(err: FlatDagError) -> UcmCliError {
+pub(crate) fn map_flat_err(err: FlatDagError) -> UcmCliError {
     UcmCliError {
         code: err.code,
         message: err.message,
@@ -3247,7 +3259,7 @@ fn map_view_err(msg: String) -> UcmCliError {
     }
 }
 
-fn map_store_err(err: StoreError) -> UcmCliError {
+pub(crate) fn map_store_err(err: StoreError) -> UcmCliError {
     match err {
         StoreError::BlobDigestMismatch { expected, actual } => UcmCliError::fail(
             E_NUCM_REMOTE_TAMPER,

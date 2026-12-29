@@ -35,6 +35,7 @@ pub mod reflective_ablation;
 pub mod spec_market;
 pub mod storage_port;
 pub mod ucm_namespace;
+pub mod ucm_propagate;
 
 pub use flat_dag_store::{
     get_flat_dag, get_refined_type_dag, get_store_world_prog_dag, put_flat_dag,
@@ -62,7 +63,8 @@ pub use merkle_world::{
     check_dep_cut_unaffected, commit_world_root, decode_nmd1_any, decode_nmd1_node,
     diff_hamt_roots, encode_nmd1_node, equiv_edge_key, hamt_collect_reachable, hamt_get,
     hamt_insert, hamt_remove, index_flat_dag_subgraphs, insert_pareto_candidate,
-    insert_pareto_candidate_unadmitted, load_world_root, lookup_equiv_edge, lookup_subgraph_proof,
+    insert_pareto_candidate_unadmitted, load_pareto_frontier, load_world_root, lookup_equiv_edge,
+    lookup_subgraph_proof,
     pareto_dominates, pareto_frontier_key, reconcile_world_from_peer,
     reconcile_world_from_peer_admitting, record_equiv_edge, resolve_pareto_optimal,
     world_collect_reachable, world_node_identity, AdmittedParetoCandidate, EquivEdgeReceipt,

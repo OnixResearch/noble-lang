@@ -17,6 +17,11 @@ core_source_scopes = [
   "tools/noble-iroh-store/src",
   "tools/noble-chaoscontrol-dst/src",
 ]
+shell_source_scopes = [
+  "crates/noble-store-core/src/local_disk.rs",
+  "tools/noble-iroh-store/src/main.rs",
+  "tools/noble-iroh-store/src/iroh_transport.rs",
+]
 
 disabled_lints = [
   # Tier 2: style / size / structure lints

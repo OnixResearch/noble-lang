@@ -2926,6 +2926,26 @@ pub fn insert_pareto_candidate_unadmitted<S: SlotStoragePort>(
     insert_pareto_candidate_inner(storage, pareto_root, candidate)
 }
 
+/// Single-read O(1) HAMT lookup returning the decoded canonical Pareto frontier for
+/// `(spec_id, isa_tag)` from `pareto_root` (or an empty vector if no frontier exists).
+///
+/// Validates `isa_tag`, verifies the fetched blob's BLAKE3 digest, and enforces all
+/// canonical frontier wire invariants in one pass.
+pub fn load_pareto_frontier<S: SlotStoragePort>(
+    storage: &S,
+    pareto_root: Option<&Blake3Hex32>,
+    spec_id: &Blake3Hex32,
+    isa_tag: &str,
+) -> Result<Vec<ParetoCandidate>, StoreError> {
+    validate_isa_tag(isa_tag)?;
+    let key = pareto_frontier_key(spec_id, isa_tag);
+    let Some(blob_hash) = hamt_get(storage, pareto_root, &key)? else {
+        return Ok(Vec::new());
+    };
+    let raw = fetch_verified_blob(storage, &blob_hash, "Pareto frontier")?;
+    decode_pareto_frontier(&raw, spec_id, isa_tag)
+}
+
 /// O(1) HAMT lookup returning the minimum-`step_bound` (tie-break `code_bytes`, `stack_bytes`,
 /// higher `ct_level`) **proof-admitted** candidate satisfying `stack_bytes <= max_stack_bytes`
 /// and `ct_level >= min_ct_level`.
@@ -2940,13 +2960,7 @@ pub fn resolve_pareto_optimal<S: SlotStoragePort>(
     max_stack_bytes: u64,
     min_ct_level: u8,
 ) -> Result<Option<ParetoCandidate>, StoreError> {
-    validate_isa_tag(isa_tag)?;
-    let key = pareto_frontier_key(spec_id, isa_tag);
-    let Some(blob_hash) = hamt_get(storage, pareto_root, &key)? else {
-        return Ok(None);
-    };
-    let raw = fetch_verified_blob(storage, &blob_hash, "Pareto frontier")?;
-    let frontier = decode_pareto_frontier(&raw, spec_id, isa_tag)?;
+    let frontier = load_pareto_frontier(storage, pareto_root, spec_id, isa_tag)?;
     let best = frontier
         .into_iter()
         .filter(|c| {
