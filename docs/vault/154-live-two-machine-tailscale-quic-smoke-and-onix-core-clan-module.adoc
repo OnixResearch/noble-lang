@@ -1,0 +1,35 @@
+= Live Two-Machine Physical Tailscale QUIC Smoke Test & Hardened `onix-core` Clan/NixOS `noble-ucm-store` Service Module
+:scope: noble
+
+== Summary
+
+Following the push of `OnixResearch/noble-lang` commit `480901ed` to `origin/main`, completed both fleet-readiness deployment milestones:
+
+1. **Live Two-Machine Physical Tailscale QUIC + 4 KiB Bao Smoke Test (`aspen3` <-> `britton-desktop`):**
+   - Executed end-to-end across two physical Linux x86-64 hosts over live Tailscale WireGuard (`100.108.13.4` <-> `100.110.43.11`) using the production `480901ed` binaries (`noble`, `noble-iroh-store`).
+   - Provisioned independent `0o600` Ed25519 peer identities via `noble-iroh-store ucm-keygen` (`aspen3` `42ef7055...`, `britton-desktop` `01446c6b...`) and bound both `ucm-serve` (`100.108.13.4:58018`) and `ucm-cache-sync serve` (`100.108.13.4:37177`) under `TransportBindProfile::AuthenticatedBind` with explicit peer allowlists.
+   - **Live Cross-Host Telemetry:**
+     * `ucm-health` (`ucm-serve` + `ucm-cache-sync serve`): PASS from `britton-desktop` (`bind_mode: "authenticated_bind"`, exact `endpoint_id`, `served_requests: 1`).
+     * `ucm-pull`: PASS (`bao_verified: true`, `blobs_transferred: 2`, `335 B`, `new_generation: 1`).
+     * `ucm-cache-sync pull`: PASS (`bao_verified: true`, `blobs_transferred: 2`, `302 B`, `new_cache_root: 4fbdedc7...`).
+     * **Cross-Machine O(1) `NPC1` Cache Hit:** `noble ucm test math.mix --args 19,23` on `britton-desktop` returned `cache_hit: true` (`O(1) NPC1 PureTest cache hit skipped re-evaluation`) for the test originally computed on `aspen3`.
+     * **Bidirectional `ucm-push`:** Added `math.add2` on `britton-desktop`, delta-pushed back to `aspen3` (`new_generation: 2`, `already_present_blobs: 1`, `blobs_transferred: 2`, `448 B`), confirmed via `noble ucm find --prefix math.add2` on `aspen3`.
+     * **Negative Control (Unauthorized Rogue Key):** Rogue key (`de93e4b3...`) immediately rejected over Tailscale with `exit_code=1` and `closed by peer: E_TRANSPORT_PEER_UNAUTHORIZED (code 4)`.
+2. **Hardened Clan/NixOS Service Module (`onix-core` commit `010fb8dd`):**
+   - Added `modules/noble-ucm-store/{schema.ncl,default.nix}` and registered `"noble-ucm-store"` in `modules/default.nix`.
+   - Defines 20 Nickel schema options (`peer` role) and 4 hardened systemd services + 2 timers:
+     * `noble-ucm-serve.service`: `AuthenticatedBind` UCM sync daemon with FIFO line-1 JSON banner capture into `/run/noble-ucm/ucm-serve.addr.json`, graceful `SIGTERM` forwarding, `RuntimeDirectoryPreserve = "yes"`, `ProtectSystem = "strict"`, `NoNewPrivileges`, `PrivateTmp`, `RestrictNamespaces`, `LockPersonality`, `SystemCallArchitectures = "native"`, and cgroup `MemoryMax`/`CPUQuota` caps.
+     * `noble-ucm-cache-serve.service`: `NPC1` proof/fuzz/test HAMT QUIC sync daemon with FIFO banner capture into `/run/noble-ucm/cache-serve.addr.json`.
+     * `noble-ucm-gc.{service,timer}`: periodic idle-priority bounded shallow-history compaction via `noble ucm gc --keep-last <N> --json`.
+     * `noble-ucm-health-probe.{service,timer}`: periodic Prometheus textfile telemetry exporter (`noble_ucm_sync_*` and `noble_ucm_cache_sync_*`) using an isolated local read-only probe keypair (`health-probe-ed25519.key`) bound to the host's IPv4/IPv6 bind interface (`<bindHost>:0`) with zero `RuntimeDirectory` clobbering.
+   - Enforces 6 fail-closed NixOS assertions mirroring `TransportBindProfile::AuthenticatedBind`: non-loopback binds require non-empty `allowedPeers` and absolute `secretKeyFile`, default `pushMode = "read-only"`, `allowPushPeers` must be non-empty and a subset of `allowedPeers` when enabled, `gcKeepLast` within `1..=4096`, and absolute `lmsReleasePubkeyFile`.
+
+== Verification Receipts
+
+* **`noble-lang` Push:** `480901ed` pushed to `origin/main` cleanly.
+* **Two-Machine Tailscale Smoke Test:** 6/6 live assertions PASS (`ucm-health` x2, `ucm-pull`, `ucm-cache-sync pull`, cross-host O(1) `NPC1` cache hit, bidirectional `ucm-push`, rogue peer rejection with code `4`), zero residual processes or temporary directories on either host.
+* **`onix-core` (`010fb8dd`):** `nickel typecheck` + `nickel export` PASS (`20` options); offline `nix eval` PASS (`6/6` assertions on IPv4 & bracketed IPv6 configs, `4/4` negative assertion controls caught, `RuntimeDirectoryPreserve = "yes"` on daemons, no `RuntimeDirectory` on `health-probe`); `bash -n` + `shellcheck -s bash` PASS (`0` warnings across all 4 generated scripts).
+
+== Upstream Friction Audit
+
+`Upstream Friction: kiln: kiln-fleet claims returned Permission denied reading /var/lib/kiln-fleet/iroh-secret.key in agent environment -> scoped onix-core edit strictly to new modules/noble-ucm-store/ + 1-line registration in modules/default.nix with zero collision against unrelated working tree files`
