@@ -109,6 +109,10 @@ in
       run_stage 1 900 false m%"
         set -eu
         cd "${NOBLE_REPO_ROOT:-.}"
+        RUST_OUT="$("$NIX_BIN" eval --raw --offline .#packages.x86_64-linux.rust 2>/dev/null || true)"
+        if [ -n "$RUST_OUT" ] && [ -x "$RUST_OUT/bin/cargo" ]; then
+          export PATH="$RUST_OUT/bin:$PATH"
+        fi
         cargo --offline xtask check-tcb-hygiene >&2
         cargo --offline xtask ratchet-scorecard --check-monotonic-against origin/main >&2
         cargo --offline xtask readme --check >&2
@@ -123,6 +127,10 @@ in
       run_stage 2 900 false m%"
         set -eu
         cd "${NOBLE_REPO_ROOT:-.}"
+        if [ -z "${NOBLE_TOOLCHAIN_DIR:-}" ] && [ -f pins/verifier-toolchain.json ]; then
+          NOBLE_TOOLCHAIN_DIR="$(jq -r '.nix_store_prefix' pins/verifier-toolchain.json)"
+          export NOBLE_TOOLCHAIN_DIR
+        fi
         cargo build --offline --release -p noble-witness-check >&2
         cargo --offline xtask diff-fuzz-5-verifiers --seed 53 --cases 250 >&2
         cargo test --offline -p noble-witness-check --test npkg_v3_and_release_defaults --test release_bundle_spec_verified --test wasm_t2_admission >&2
@@ -146,7 +154,15 @@ in
             exit 2
           fi
         fi
-        CHECK_COUNT="$("$NIX_BIN" eval --offline .#checks.x86_64-linux --apply 'c: builtins.length (builtins.attrNames c)')"
+        RAW_CHECKS="$("$NIX_BIN" eval --offline .#checks.x86_64-linux --apply 'c: builtins.length (builtins.attrNames c)')"
+        case "$RAW_CHECKS" in
+          *[!0-9]*|"")
+            CHECK_COUNT="$(printf '%s\n' "$RAW_CHECKS" | grep -o '= <CODE>;' | wc -l | tr -d '[:space:]')"
+            ;;
+          *)
+            CHECK_COUNT="$RAW_CHECKS"
+            ;;
+        esac
         if [ "$CHECK_COUNT" -lt 46 ]; then
           echo "ERROR: expected >= 46 Nix flake checks, got $CHECK_COUNT" >&2
           exit 2
@@ -155,19 +171,19 @@ in
         trap 'rm -rf "$SCRATCH"' EXIT
         # shellcheck disable=SC2086
         "$VEIN_BIN" --config "$VEIN_CONFIG" --exclude "**/*_bench.c" --json --check-schema-drift --fail-on-schema-drift $TCB_CRATES $TOOL_CRATES > "$SCRATCH/schema-drift.json"
-        "$CAIRN_BIN" doctor --root . --json > "$SCRATCH/cairn-doctor.json" || true
-        python3 - "$SCRATCH/schema-drift.json" "$SCRATCH/cairn-doctor.json" >&2 <<'PY'
-import json, sys
-drift = json.load(open(sys.argv[1]))
-report = drift.get("report", drift)
-if report.get("drifted_groups", -1) != 0:
-    raise SystemExit(f"Vein schema drift non-zero: {report.get('drifted_groups')}")
-cairn = json.load(open(sys.argv[2]))
-issues = cairn.get("validation_issue_count", -1)
-if issues != 0:
-    raise SystemExit(f"Cairn validation_issue_count non-zero: {issues}")
-print(f"flake_checks_ok vein_schemas={report.get('schemas_extracted', 0)} vein_drifted_groups=0 cairn_validation_issues=0")
-PY
+        "$CAIRN_BIN" doctor --root . > "$SCRATCH/cairn-doctor.json"
+        DRIFTED="$(jq -r '(.report // .).drifted_groups // -1' "$SCRATCH/schema-drift.json")"
+        SCHEMAS="$(jq -r '(.report // .).schemas_extracted // 0' "$SCRATCH/schema-drift.json")"
+        if [ "$DRIFTED" != "0" ]; then
+          echo "ERROR: Vein schema drift non-zero: $DRIFTED" >&2
+          exit 2
+        fi
+        ISSUES="$(jq -r '.validation_issue_count // -1' "$SCRATCH/cairn-doctor.json")"
+        if [ "$ISSUES" != "0" ]; then
+          echo "ERROR: Cairn validation_issue_count non-zero: $ISSUES" >&2
+          exit 2
+        fi
+        echo "flake_checks_ok count=$CHECK_COUNT vein_schemas=$SCHEMAS vein_drifted_groups=0 cairn_validation_issues=0" >&2
         printf 'flake-vein-gate-ok\n'
       "%,
 
