@@ -135,6 +135,10 @@ in
         if [ -n "$RUST_OUT" ] && [ -x "$RUST_OUT/bin/cargo" ]; then
           export PATH="$RUST_OUT/bin:$PATH"
         fi
+        BUN_OUT="$("$NIX_BIN" eval --raw --offline .#packages.x86_64-linux.bun 2>/dev/null || true)"
+        if [ -n "$BUN_OUT" ] && [ -x "$BUN_OUT/bin/bun" ]; then
+          export PATH="$BUN_OUT/bin:$PATH"
+        fi
         if [ -z "${NOBLE_TOOLCHAIN_DIR:-}" ] && [ -f pins/verifier-toolchain.json ]; then
           NOBLE_TOOLCHAIN_DIR="$(jq -r '.nix_store_prefix' pins/verifier-toolchain.json)"
           export NOBLE_TOOLCHAIN_DIR

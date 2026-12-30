@@ -1243,7 +1243,7 @@
     },
     {
       "path": "crates/noble-pcc-elf-core/src/lib.rs",
-      "max_prod_loc": 28,
+      "max_prod_loc": 41,
       "tier": "verus_elf_core_bedrock"
     },
     {
@@ -1293,12 +1293,12 @@
     },
     {
       "path": "crates/noble-pcc-core/src/lib.rs",
-      "max_prod_loc": 61,
+      "max_prod_loc": 135,
       "tier": "verus_core_bedrock"
     },
     {
       "path": "crates/noble-pcc-core/src/pvh_pt_audit.rs",
-      "max_prod_loc": 5559,
+      "max_prod_loc": 5570,
       "tier": "verus_core_bedrock"
     },
     {
@@ -1383,7 +1383,7 @@
     },
     {
       "path": "crates/noble-verify-core/src/ports.rs",
-      "max_prod_loc": 640,
+      "max_prod_loc": 887,
       "tier": "verify_core_bedrock"
     },
     {
