@@ -100,6 +100,10 @@ in
       run_stage 0 900 false m%"
         set -eu
         cd "${NOBLE_REPO_ROOT:-.}"
+        RUST_OUT="$("$NIX_BIN" eval --raw --offline .#packages.x86_64-linux.rust 2>/dev/null || true)"
+        if [ -n "$RUST_OUT" ] && [ -x "$RUST_OUT/bin/cargo" ]; then
+          export PATH="$RUST_OUT/bin:$PATH"
+        fi
         cargo --offline xtask verify-verus >&2
         cargo test --offline -p xtask --lib -- vermilion >&2
         printf 'verus-gate-ok\n'
@@ -127,9 +131,17 @@ in
       run_stage 2 900 false m%"
         set -eu
         cd "${NOBLE_REPO_ROOT:-.}"
+        RUST_OUT="$("$NIX_BIN" eval --raw --offline .#packages.x86_64-linux.rust 2>/dev/null || true)"
+        if [ -n "$RUST_OUT" ] && [ -x "$RUST_OUT/bin/cargo" ]; then
+          export PATH="$RUST_OUT/bin:$PATH"
+        fi
         if [ -z "${NOBLE_TOOLCHAIN_DIR:-}" ] && [ -f pins/verifier-toolchain.json ]; then
           NOBLE_TOOLCHAIN_DIR="$(jq -r '.nix_store_prefix' pins/verifier-toolchain.json)"
           export NOBLE_TOOLCHAIN_DIR
+        fi
+        if [ -n "${NOBLE_TOOLCHAIN_DIR:-}" ] && [ -d "${NOBLE_TOOLCHAIN_DIR%/}/bin" ]; then
+          export NOBLE_LEAN_BIN_DIR="${NOBLE_TOOLCHAIN_DIR%/}/bin"
+          export PATH="$NOBLE_LEAN_BIN_DIR:$PATH"
         fi
         cargo build --offline --release -p noble-witness-check >&2
         cargo --offline xtask diff-fuzz-5-verifiers --seed 53 --cases 250 >&2
