@@ -8,8 +8,8 @@ Only the checker is trusted, together with the statements and pinned definitions
 
 [Website](https://noble-lang.org/) · [Quick start](docs/QUICKSTART.md) · [Scope card](docs/SCOPE_CARD.md) · [Proof-claims audit](docs/vault/37-proof-claims-and-release-evidence.adoc)
 
-> [!WARNING]
-> **Research preview.** Noble is not a production release. Container formats, command-line interfaces and proof coverage are still changing, and every result rests on assumptions that software cannot discharge (see [What is and is not proved](#what-is-and-is-not-proved)). Read the [scope card](docs/SCOPE_CARD.md) and the [proof-claims audit](docs/vault/37-proof-claims-and-release-evidence.adoc) before relying on any artifact.
+> [!NOTE]
+> **`v1.0.0` Production Toolchain.** Noble's `#![no_std]` TCB (`0` unverified Rust TCB LOC across 6 Verus-verified crates), triple-kernel Lean 4.35 proofs (`276` `.lean` files), `.npkg` v3 code-bound admission (`DeltaCodeBinding`), content-addressed UCM store, and single-endpoint ALPN-multiplexed Iroh QUIC transport (`ucm-daemon`) are certified by `workflows/noble-v1-release-gate.ncl`. Keyless BLAKE3 exact-code pinning + `DeltaCodeBinding` proof replay admits code regardless of origin without requiring an LMS ceremony (optional SP 800-208 LMS/HSS signing is available for offline/CDN distribution). Every formal guarantee rests on explicit non-dischargeable hardware/OS boundaries — read the [scope card](docs/SCOPE_CARD.md) and [What is and is not proved](#what-is-and-is-not-proved) before relying on any artifact.
 
 ## How it works
 

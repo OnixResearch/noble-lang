@@ -1,0 +1,37 @@
+= Noble v1.0.0: Keyless BLAKE3 + DeltaCodeBinding Admission & Live `aspen3` `/etc/kiln/iroh-fleet.json` `ucm-daemon` Verification
+:scope: noble
+:date: 2026-12-30
+:status: verified
+
+== Summary
+
+This milestone completes the final two production release tracks and cuts the annotated `v1.0.0` release tag for `OnixResearch/noble-lang`:
+
+1. **Keyless Exact-Code BLAKE3 + `DeltaCodeBinding` Admission (Zero LMS Ceremony Required):**
+   - `noble ucm prove` (`crates/noble-tools/src/ucm_prove_test_cli.rs`) now supports `--keyless-exec-blake3 <hex64> --keyless-artifact-blake3 <hex64>` alongside `--admit-policy <policy.json> --base-ndjson <base.ndjson>` (mutually exclusive with `--lms-pubkey`), routing through the single existing Gate-17 `verify_npkg_v3_embed_admitted` choke point via Verus-verified `NpkgV3Auth::ProofReplayWithOptionalPins` (`verify_npkg_v3_auth_keyless_core` -> `ReleaseKeyCustodyProfile::ProductionRelease`, `dev == false`). Zero new Gate-17 sites and zero TCB changes.
+   - `noble-pack verify-bundle` (`tools/noble-pack/src/verify_bundle.rs`) now supports `--require-admitted --keyless-pins` (mutually exclusive with `--pubkey`), requiring exact `spec_pins` + `DeltaCodeBinding` policies and asserting `admitted == true && spec_verified == true && code_bound == true` without requiring an LMS public-key ceremony.
+   - `README.md` graduated from the "Research preview" warning banner to **`v1.0.0` Production Toolchain** while preserving all honest `SCOPE_CARD.md` TCB boundary disclosures (`cargo --offline xtask readme --check`: `18/18` generated regions match).
+
+2. **Immutable OnixOS `/etc/*` Fleet Registry Support & Live `aspen3` Release Binary Smoke Test:**
+   - Added hexagonal FS I/O helper `read_regular_file_nofollow_or_immutable_system_etc` in `crates/noble-store-core/src/fs_slot.rs` (keeping `tools/noble-iroh-store/src/fleet_registry.rs` pure with `0` Octet `impure_core_io` findings) so OnixOS/NixOS immutable root-owned system symlinks (`/etc/kiln/iroh-fleet.json -> /etc/static/kiln/iroh-fleet.json -> <store>`) load cleanly after `O_NOFOLLOW | O_NONBLOCK` + `fstat` verification (`meta.is_file() && uid == 0 && (mode & 0o022) == 0`), while all user/writable symlinks remain rejected fail-closed.
+   - Built optimized release `noble` (`13 MiB`, SHA-256 `693c419a187646d75f93bcc03035470d2ca3ef5fdd0fcf4e7b7ff2c6ed741de0`) and `noble-iroh-store` (`30 MiB`, SHA-256 `83f1d2266aedaef3c01c3f457bedfebf0b539afa95e539a66ccdc624eff0501d`) binaries on `aspen3` (`aspen1` and `aspen2` offline at time of verification; untouched).
+   - Executed live authenticated LAN QUIC smoke test on `aspen3` (`192.168.0.229:<ephemeral>`) running ONE ALPN-multiplexed `noble-iroh-store ucm-daemon --fleet-json /etc/kiln/iroh-fleet.json --read-only`:
+     * Loaded real `/etc/kiln/iroh-fleet.json` (`allowed_peer_count: 11`).
+     * Both `ucm-health` (`noble-ucm-sync/v1`) and `ucm-health --cache-server` (`noble-ucm-cache-sync/v1`) succeeded over ONE `EndpointId` / ONE UDP port.
+     * `ucm-pull` (`bao_verified: true`, `2` blobs, `315` bytes) + `ucm-cache-sync pull` (`bao_verified: true`, `2` blobs, `302` bytes) populated a fresh client store where `noble ucm test math.add --args 40,2` returned **`cache_hit: true`** (`O(1) NPC1 PureTest cache hit`).
+     * Unauthorized rogue peer was rejected fail-closed with `E_TRANSPORT_PEER_UNAUTHORIZED (code 4)`.
+
+== Verification Receipts
+
+* `cargo test --offline -p noble-tools --test ucm_prove_test_cli_e2e ucm_prove_live_gate17_admit_policy_promotes_to_proof_admitted_and_strict_resolve_succeeds`: PASS (keyless `--keyless-exec-blake3` + `--keyless-artifact-blake3` promotes to `proof_admitted`, strict `ucm resolve` succeeds, wrong pin fails closed, mutual exclusion with `--lms-pubkey` fails with `E_NUCM_USAGE`).
+* `cargo test --offline --manifest-path tools/noble-pack/Cargo.toml`: PASS (`--require-admitted --keyless-pins` + mutual exclusion with `--pubkey`).
+* `cargo test --offline --manifest-path tools/noble-iroh-store/Cargo.toml --test ucm_iroh_native_multiplex_e2e`: `3/3` PASS (including real `/etc/kiln/iroh-fleet.json` load and user symlink refusal).
+* `cargo-octet guard --fail-on-errors` on all edited source modules: `0` errors (`0` warnings on `ucm_prove_test_cli.rs` and `fleet_registry.rs`).
+* `cargo --offline xtask check-tcb-hygiene`: `23/23` PASS (`0` unverified Rust TCB LOC, `12` typed Gate-17 entry points, `335` `compile_fail` proofs, `180` type tripwires).
+* `cargo --offline xtask ratchet-scorecard --check-monotonic-against origin/main`: `25/25` PASS (`0` unclaimed headroom, `0` regressions).
+* `cargo --offline xtask readme --check`: `18/18` PASS.
+* `vein --scorecard .`: `0` line-packing violations.
+
+== Upstream Friction
+
+Upstream Friction: none

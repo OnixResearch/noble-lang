@@ -528,6 +528,80 @@ pub fn read_regular_file_nofollow_owner_only(
     Ok(bytes)
 }
 
+#[cfg(unix)]
+fn is_root_owned_immutable_regular_file(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    meta.is_file() && meta.uid() == 0 && (meta.mode() & 0o022) == 0
+}
+
+#[cfg(not(unix))]
+fn is_root_owned_immutable_regular_file(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Read a bounded regular file via `O_NOFOLLOW`, permitting symlink traversal ONLY when `path`
+/// lives under `/etc/` and resolves to a root-owned (`uid == 0`), non-group/world-writable
+/// (`mode & 0o022 == 0`) regular file (e.g., OnixOS/NixOS immutable `/etc/kiln/iroh-fleet.json`
+/// -> `/etc/static/...` -> store object). User/writable symlinks always fail closed.
+pub fn read_regular_file_nofollow_or_immutable_system_etc(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, ReadRegularFileError> {
+    let resolved = resolve_out_dir_path(path).map_err(|_| ReadRegularFileError::Other)?;
+    if reject_symlink_in_path(&resolved, false).is_ok() {
+        return read_regular_file_nofollow_if_present(&resolved, max_bytes);
+    }
+    if !resolved.starts_with("/etc/") {
+        return Err(ReadRegularFileError::SymlinkAttack(format!(
+            "symlink rejected in path `{}`",
+            path.display()
+        )));
+    }
+    let canonical = match std::fs::canonicalize(&resolved) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(ReadRegularFileError::SymlinkAttack(format!(
+                "symlink rejected in system path `{}`",
+                path.display()
+            )));
+        }
+    };
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
+    }
+    let file = match opts.open(&canonical) {
+        Ok(f) => f,
+        Err(e) if is_eloop_error(&e) => {
+            return Err(ReadRegularFileError::SymlinkAttack(format!(
+                "symlink attack (ELOOP) on canonical system path `{}`",
+                canonical.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(ReadRegularFileError::Other),
+    };
+    let meta = file.metadata().map_err(|_| ReadRegularFileError::Other)?;
+    if !is_root_owned_immutable_regular_file(&meta) {
+        return Err(ReadRegularFileError::SymlinkAttack(format!(
+            "symlink target `{}` is not a root-owned immutable regular file",
+            canonical.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ReadRegularFileError::Other)?;
+    if bytes.len() > max_bytes {
+        return Err(ReadRegularFileError::Other);
+    }
+    Ok(Some(bytes))
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TransitiveDepDiskWire {

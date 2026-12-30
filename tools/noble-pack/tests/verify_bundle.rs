@@ -716,4 +716,26 @@ fn resolve_admission_policies_enforces_prod_pubkey_and_discovers_packaged_pins()
         .expect("Some policies");
     assert_eq!(resolved_c, c_pol);
     assert_eq!(resolved_p, p_pol);
+
+    // Keyless BLAKE3 exact-code pin admission works without an LMS pubkey!
+    let opts_keyless = VerifyBundleOptions {
+        bundle_dir: Some(dir.path().to_path_buf()),
+        require_admitted: true,
+        keyless_pins: true,
+        ..VerifyBundleOptions::default()
+    };
+    let (kc, kp) = resolve_admission_policies(&opts_keyless, dir.path(), false)
+        .expect("keyless --require-admitted --keyless-pins must succeed without LMS pubkey")
+        .expect("Some policies");
+    assert_eq!(kc, c_pol);
+    assert_eq!(kp, p_pol);
+
+    let conflict_keyless = parse_verify_bundle_args(&[
+        "--require-admitted".to_string(),
+        "--keyless-pins".to_string(),
+        "--pubkey".to_string(),
+        "/opt/root-h10x10-pubkey.json".to_string(),
+    ])
+    .expect_err("--keyless-pins + --pubkey must fail closed");
+    assert!(conflict_keyless.contains("E_VERIFY_BUNDLE_POLICY_CONFLICT"));
 }

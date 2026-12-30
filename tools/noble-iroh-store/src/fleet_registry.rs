@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use iroh::{EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use noble_store_core::core::reject_duplicate_json_keys;
 use noble_store_core::fs_slot::{
-    read_regular_file_nofollow_if_present, reject_symlink_in_path, resolve_out_dir_path,
-    ReadRegularFileError,
+    read_regular_file_nofollow_if_present, read_regular_file_nofollow_or_immutable_system_etc,
+    reject_symlink_in_path, resolve_out_dir_path, ReadRegularFileError,
 };
 use serde::Deserialize;
 
@@ -205,21 +205,13 @@ fn build_peer_endpoint_addr(
 
 impl IrohFleetRegistry {
     /// Load and validate a fleet registry JSON file using `O_NOFOLLOW` bounded regular-file I/O
-    /// (`MAX_FLEET_JSON_BYTES`) and duplicate JSON key rejection.
+    /// (`MAX_FLEET_JSON_BYTES`) and duplicate JSON key rejection (permitting root-owned immutable
+    /// `/etc/*` system symlinks such as OnixOS `/etc/kiln/iroh-fleet.json`).
     pub fn load_from_file(path: &Path) -> Result<Self, String> {
-        let resolved = resolve_out_dir_path(path).map_err(|e| {
-            format!(
-                "{E_FLEET_REGISTRY_INVALID}: invalid fleet registry path `{}`: {e}",
-                path.display()
-            )
-        })?;
-        reject_symlink_in_path(&resolved, false).map_err(|e| {
-            format!(
-                "{E_FLEET_REGISTRY_INVALID}: symlink rejected for fleet registry `{}`: {e}",
-                path.display()
-            )
-        })?;
-        let bytes = match read_regular_file_nofollow_if_present(&resolved, MAX_FLEET_JSON_BYTES) {
+        let bytes = match read_regular_file_nofollow_or_immutable_system_etc(
+            path,
+            MAX_FLEET_JSON_BYTES,
+        ) {
             Ok(Some(raw)) => raw,
             Ok(None) => {
                 return Err(format!(
@@ -236,7 +228,7 @@ impl IrohFleetRegistry {
             Err(ReadRegularFileError::Other) => {
                 return Err(format!(
                     "{E_FLEET_REGISTRY_INVALID}: failed reading fleet registry `{}` within \
-                     {MAX_FLEET_JSON_BYTES} bytes",
+                         {MAX_FLEET_JSON_BYTES} bytes",
                     path.display()
                 ));
             }

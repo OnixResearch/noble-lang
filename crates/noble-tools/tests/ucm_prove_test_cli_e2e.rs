@@ -293,13 +293,7 @@ fn ucm_test_cold_cache_hit_distinct_args_no_cache_and_negatives() {
 
     // 1. Cold run -> cache_hit: false, deterministic return_value == (7 + 5) * 3 == 36
     let cold = run_ucm_json_ok(&[
-        "test",
-        "math.mix",
-        "--store",
-        store_s,
-        "--args",
-        "7,5",
-        "--json",
+        "test", "math.mix", "--store", store_s, "--args", "7,5", "--json",
     ]);
     assert_eq!(cold["schema"], UCM_TEST_SCHEMA_V1);
     assert_eq!(cold["ok"], true);
@@ -331,13 +325,7 @@ fn ucm_test_cold_cache_hit_distinct_args_no_cache_and_negatives() {
     // 2. Repeat run via #hash_prefix selector -> O(1) cache_hit: true, same output_digest
     let hash_sel = format!("#{}", &dag_root[..12]);
     let hit = run_ucm_json_ok(&[
-        "test",
-        &hash_sel,
-        "--store",
-        store_s,
-        "--args",
-        "7,5",
-        "--json",
+        "test", &hash_sel, "--store", store_s, "--args", "7,5", "--json",
     ]);
     assert_eq!(hit["schema"], UCM_TEST_SCHEMA_V1);
     assert_eq!(hit["cache_hit"], true);
@@ -402,7 +390,14 @@ fn ucm_test_cold_cache_hit_distinct_args_no_cache_and_negatives() {
 
     // 6. Negative controls: invalid --args, duplicates, unknown flag, memory-trap, symlink, typo
     for bad_args in [
-        vec!["test", "math.mix", "--store", store_s, "--args", "1,2,3,4,5"],
+        vec![
+            "test",
+            "math.mix",
+            "--store",
+            store_s,
+            "--args",
+            "1,2,3,4,5",
+        ],
         vec!["test", "math.mix", "--store", store_s, "--args", "not_u64"],
         vec!["test", "math.mix", "--store", store_s, "--args", "1,,2"],
         vec!["test", "math.mix", "--store", store_s, "--args", "-1"],
@@ -420,7 +415,10 @@ fn ucm_test_cold_cache_hit_distinct_args_no_cache_and_negatives() {
         let out = run_ucm(&bad_args);
         assert!(!out.status.success(), "expected failure for {bad_args:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains(E_NUCM_USAGE), "args={bad_args:?} stderr={stderr}");
+        assert!(
+            stderr.contains(E_NUCM_USAGE),
+            "args={bad_args:?} stderr={stderr}"
+        );
     }
 
     let mem_eval_fail = run_ucm(&[
@@ -463,7 +461,10 @@ fn ucm_test_cold_cache_hit_distinct_args_no_cache_and_negatives() {
             "--store",
             sym_store.to_str().expect("utf8"),
         ]);
-        assert!(!sym_out.status.success(), "symlink --store must fail closed");
+        assert!(
+            !sym_out.status.success(),
+            "symlink --store must fail closed"
+        );
     }
 }
 
@@ -585,7 +586,10 @@ fn ucm_prove_one_command_populates_cache_branch_and_pareto() {
         cache_get["entry"]["payload"]["proof_nld1_blob"],
         expected_nld1_hex
     );
-    assert_eq!(cache_get["entry"]["payload"]["nanoda_stack_bytes"], 8_388_608);
+    assert_eq!(
+        cache_get["entry"]["payload"]["nanoda_stack_bytes"],
+        8_388_608
+    );
     assert_eq!(cache_get["entry"]["payload"]["con_ron_verified"], true);
     assert_eq!(cache_get["entry"]["payload"]["leanchecker_verified"], true);
     assert_eq!(cache_get["execution_admitted"], false);
@@ -599,10 +603,7 @@ fn ucm_prove_one_command_populates_cache_branch_and_pareto() {
         "math.kernel",
         "--json",
     ]);
-    assert_eq!(
-        find_after["matches"][0]["npkg_v3_blob"],
-        expected_npkg_hex
-    );
+    assert_eq!(find_after["matches"][0]["npkg_v3_blob"], expected_npkg_hex);
     assert_eq!(find_after["matches"][0]["spec_id"], spec_hex);
 
     // 3. Confirm default `noble ucm resolve` fails closed (unadmitted!) while
@@ -710,7 +711,10 @@ fn ucm_prove_negative_controls_leave_branch_head_untouched() {
 
     let assert_store_untouched = |label: &str| {
         let cur_head = fs::read_to_string(&head_file).expect("read branch head");
-        assert_eq!(cur_head, orig_head, "{label}: branch head must remain untouched");
+        assert_eq!(
+            cur_head, orig_head,
+            "{label}: branch head must remain untouched"
+        );
         assert!(
             !cache_root_file.exists(),
             "{label}: proof cache root must remain untouched"
@@ -751,7 +755,10 @@ fn ucm_prove_negative_controls_leave_branch_head_untouched() {
     ]);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("E_NPC1_INVALID_NANODA_STACK"), "stderr={stderr}");
+    assert!(
+        stderr.contains("E_NPC1_INVALID_NANODA_STACK"),
+        "stderr={stderr}"
+    );
     assert_store_untouched("bad nanoda-stack");
 
     // 2. con-ron-verified false -> E_NPC1_INCOMPLETE_KERNEL_CHECK
@@ -779,7 +786,10 @@ fn ucm_prove_negative_controls_leave_branch_head_untouched() {
     ]);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("E_NPC1_INCOMPLETE_KERNEL_CHECK"), "stderr={stderr}");
+    assert!(
+        stderr.contains("E_NPC1_INCOMPLETE_KERNEL_CHECK"),
+        "stderr={stderr}"
+    );
     assert_store_untouched("con-ron false");
 
     // 3. leanchecker-verified false -> E_NPC1_INCOMPLETE_KERNEL_CHECK
@@ -807,7 +817,10 @@ fn ucm_prove_negative_controls_leave_branch_head_untouched() {
     ]);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("E_NPC1_INCOMPLETE_KERNEL_CHECK"), "stderr={stderr}");
+    assert!(
+        stderr.contains("E_NPC1_INCOMPLETE_KERNEL_CHECK"),
+        "stderr={stderr}"
+    );
     assert_store_untouched("leanchecker false");
 
     // 4. 1-bit tampered .npkg v3 -> E_NPC1_INVALID_NPKG
@@ -893,7 +906,10 @@ fn ucm_prove_negative_controls_leave_branch_head_untouched() {
     ]);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains(E_NUCM_PROVE_SPEC_MISMATCH), "stderr={stderr}");
+    assert!(
+        stderr.contains(E_NUCM_PROVE_SPEC_MISMATCH),
+        "stderr={stderr}"
+    );
     assert_store_untouched("conflicting spec-id");
 
     // 7. Conflicting --abi-id -> E_NUCM_PROVE_ABI_MISMATCH
@@ -923,7 +939,10 @@ fn ucm_prove_negative_controls_leave_branch_head_untouched() {
     ]);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains(E_NUCM_PROVE_ABI_MISMATCH), "stderr={stderr}");
+    assert!(
+        stderr.contains(E_NUCM_PROVE_ABI_MISMATCH),
+        "stderr={stderr}"
+    );
     assert_store_untouched("conflicting abi-id");
 
     // 8. Missing mandatory verification flags -> E_NUCM_USAGE
@@ -1075,7 +1094,9 @@ fn ucm_test_small_slot_exact_arity_leading_plus_and_spoof_rejection() {
     ]);
 
     // 1. 1-slot (`id`), 3-slot (`add`), and 3-arg (`sum3`) functions all work with exact arity!
-    let id_res = run_ucm_json_ok(&["test", "math.id", "--store", store_s, "--args", "99", "--json"]);
+    let id_res = run_ucm_json_ok(&[
+        "test", "math.id", "--store", store_s, "--args", "99", "--json",
+    ]);
     assert_eq!(id_res["return_value"], 99);
     assert_eq!(id_res["args"], serde_json::json!([99]));
     assert!(id_res["spec_id"].is_null());
@@ -1092,9 +1113,13 @@ fn ucm_test_small_slot_exact_arity_leading_plus_and_spoof_rejection() {
         "--dag-root",
         id_added["dag_root"].as_str().expect("dag_root"),
         "--spec-id",
-        id_res["cache_key_spec_id"].as_str().expect("cache_key_spec_id"),
+        id_res["cache_key_spec_id"]
+            .as_str()
+            .expect("cache_key_spec_id"),
         "--abi-id",
-        id_res["cache_key_abi_id"].as_str().expect("cache_key_abi_id"),
+        id_res["cache_key_abi_id"]
+            .as_str()
+            .expect("cache_key_abi_id"),
         "--checker-id",
         DEFAULT_UCM_TEST_CHECKER_ID,
         "--isa",
@@ -1108,13 +1133,7 @@ fn ucm_test_small_slot_exact_arity_leading_plus_and_spoof_rejection() {
     );
 
     let add_res = run_ucm_json_ok(&[
-        "test",
-        "math.add",
-        "--store",
-        store_s,
-        "--args",
-        "17,25",
-        "--json",
+        "test", "math.add", "--store", store_s, "--args", "17,25", "--json",
     ]);
     assert_eq!(add_res["return_value"], 42);
     assert_eq!(add_res["args"], serde_json::json!([17, 25]));
@@ -1135,13 +1154,39 @@ fn ucm_test_small_slot_exact_arity_leading_plus_and_spoof_rejection() {
     //    --checker-id / --isa spoofing MUST fail closed with E_NUCM_USAGE!
     for bad in [
         vec!["test", "math.id", "--store", store_s, "--json"],
-        vec!["test", "math.id", "--store", store_s, "--args", "1,2", "--json"],
-        vec!["test", "math.add", "--store", store_s, "--args", "1", "--json"],
-        vec!["test", "math.add", "--store", store_s, "--args", "1,2,3", "--json"],
-        vec!["test", "math.sum3", "--store", store_s, "--args", "1,2", "--json"],
-        vec!["test", "math.sum3", "--store", store_s, "--args", "1,2,3,4", "--json"],
-        vec!["test", "math.id", "--store", store_s, "--args", "+1", "--json"],
-        vec!["test", "math.id", "--store", store_s, "--args", "0x+1", "--json"],
+        vec![
+            "test", "math.id", "--store", store_s, "--args", "1,2", "--json",
+        ],
+        vec![
+            "test", "math.add", "--store", store_s, "--args", "1", "--json",
+        ],
+        vec![
+            "test", "math.add", "--store", store_s, "--args", "1,2,3", "--json",
+        ],
+        vec![
+            "test",
+            "math.sum3",
+            "--store",
+            store_s,
+            "--args",
+            "1,2",
+            "--json",
+        ],
+        vec![
+            "test",
+            "math.sum3",
+            "--store",
+            store_s,
+            "--args",
+            "1,2,3,4",
+            "--json",
+        ],
+        vec![
+            "test", "math.id", "--store", store_s, "--args", "+1", "--json",
+        ],
+        vec![
+            "test", "math.id", "--store", store_s, "--args", "0x+1", "--json",
+        ],
         vec![
             "test",
             "math.id",
@@ -1168,7 +1213,10 @@ fn ucm_test_small_slot_exact_arity_leading_plus_and_spoof_rejection() {
         let out = run_ucm(&bad);
         assert!(!out.status.success(), "expected failure for {bad:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains(E_NUCM_USAGE), "args={bad:?} stderr={stderr}");
+        assert!(
+            stderr.contains(E_NUCM_USAGE),
+            "args={bad:?} stderr={stderr}"
+        );
     }
 }
 
@@ -1763,7 +1811,10 @@ fn ucm_prove_multi_symbol_heterogeneous_stack_and_fat_cross_isa_resolve() {
         "--allow-unadmitted-diagnostic",
         "--json",
     ]);
-    assert_eq!(res_128["unadmitted_fallback"]["metrics"]["stack_bytes"], 128);
+    assert_eq!(
+        res_128["unadmitted_fallback"]["metrics"]["stack_bytes"],
+        128
+    );
     assert_eq!(res_128["unadmitted_fallback"]["metrics"]["step_bound"], 100);
     assert_eq!(res_128["execution_admitted"], false);
 
@@ -1843,7 +1894,10 @@ fn ucm_prove_multi_symbol_heterogeneous_stack_and_fat_cross_isa_resolve() {
         &fat_spec_hex,
         "--json",
     ]);
-    let fat_dag_root = fat_added["dag_root"].as_str().expect("dag_root").to_string();
+    let fat_dag_root = fat_added["dag_root"]
+        .as_str()
+        .expect("dag_root")
+        .to_string();
 
     let fat_proved = run_ucm_json_ok(&[
         "prove",
@@ -1877,7 +1931,10 @@ fn ucm_prove_multi_symbol_heterogeneous_stack_and_fat_cross_isa_resolve() {
         .as_str()
         .expect("admission_note");
     assert!(note.contains("spec_id/abi_id/isa/nld1"), "note={note}");
-    assert!(note.contains("caller-supplied NPC1 metadata"), "note={note}");
+    assert!(
+        note.contains("caller-supplied NPC1 metadata"),
+        "note={note}"
+    );
 
     let fat_resolve = run_ucm_json_ok(&[
         "resolve",
@@ -2033,11 +2090,20 @@ fn ucm_prove_step3_branch_write_failure_rolls_back_world_and_cache_roots() {
             "--leanchecker-verified",
             "true",
         ]);
-        assert!(!out.status.success(), "read-only ucm-branches/ must fail prove");
+        assert!(
+            !out.status.success(),
+            "read-only ucm-branches/ must fail prove"
+        );
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains(E_NUCM_IO), "expected {E_NUCM_IO}, stderr={stderr}");
+        assert!(
+            stderr.contains(E_NUCM_IO),
+            "expected {E_NUCM_IO}, stderr={stderr}"
+        );
     }
-    assert_eq!(fs::read_to_string(&head_file).expect("head after A"), orig_head);
+    assert_eq!(
+        fs::read_to_string(&head_file).expect("head after A"),
+        orig_head
+    );
     assert!(
         !world_root_file.exists(),
         "world_root.hex must be rolled back (removed) on Step-3 failure"
@@ -2111,11 +2177,20 @@ fn ucm_prove_step3_branch_write_failure_rolls_back_world_and_cache_roots() {
             "--leanchecker-verified",
             "true",
         ]);
-        assert!(!out.status.success(), "read-only ucm-branches/ must fail prove");
+        assert!(
+            !out.status.success(),
+            "read-only ucm-branches/ must fail prove"
+        );
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains(E_NUCM_IO), "expected {E_NUCM_IO}, stderr={stderr}");
+        assert!(
+            stderr.contains(E_NUCM_IO),
+            "expected {E_NUCM_IO}, stderr={stderr}"
+        );
     }
-    assert_eq!(fs::read_to_string(&head_file).expect("head after B"), pre_head2);
+    assert_eq!(
+        fs::read_to_string(&head_file).expect("head after B"),
+        pre_head2
+    );
     assert_eq!(
         fs::read_to_string(&world_root_file).expect("world_root after B"),
         pre_world,
@@ -2184,7 +2259,10 @@ fn ucm_prove_missing_file_with_rejected_fail_closed_name_returns_io_not_symlink(
     assert!(!out_npkg.status.success());
     let err_npkg = String::from_utf8_lossy(&out_npkg.stderr);
     assert!(err_npkg.contains(E_NUCM_IO), "stderr={err_npkg}");
-    assert!(!err_npkg.contains(E_NUCM_PROVE_SYMLINK), "stderr={err_npkg}");
+    assert!(
+        !err_npkg.contains(E_NUCM_PROVE_SYMLINK),
+        "stderr={err_npkg}"
+    );
 
     let out_nld1 = run_ucm(&[
         "prove",
@@ -2211,7 +2289,10 @@ fn ucm_prove_missing_file_with_rejected_fail_closed_name_returns_io_not_symlink(
     assert!(!out_nld1.status.success());
     let err_nld1 = String::from_utf8_lossy(&out_nld1.stderr);
     assert!(err_nld1.contains(E_NUCM_IO), "stderr={err_nld1}");
-    assert!(!err_nld1.contains(E_NUCM_PROVE_SYMLINK), "stderr={err_nld1}");
+    assert!(
+        !err_nld1.contains(E_NUCM_PROVE_SYMLINK),
+        "stderr={err_nld1}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2289,12 +2370,20 @@ fn ucm_gc_cli_dry_run_and_keep_last_compacts_history() {
     assert_eq!(dry["keep_last"], 2);
     assert_eq!(dry["dry_run"], true);
     assert_eq!(dry["execution_admitted"], false);
-    let predicted_deleted = dry["deleted_blobs"].as_u64().expect("predicted deleted_blobs");
+    let predicted_deleted = dry["deleted_blobs"]
+        .as_u64()
+        .expect("predicted deleted_blobs");
     let predicted_reclaimed = dry["reclaimed_bytes"]
         .as_u64()
         .expect("predicted reclaimed_bytes");
-    assert!(predicted_deleted > 0, "dry-run must predict deletions: {dry}");
-    assert!(predicted_reclaimed > 0, "dry-run must predict reclaimed bytes: {dry}");
+    assert!(
+        predicted_deleted > 0,
+        "dry-run must predict deletions: {dry}"
+    );
+    assert!(
+        predicted_reclaimed > 0,
+        "dry-run must predict reclaimed bytes: {dry}"
+    );
     assert_eq!(
         count_blob_files_recursive(&blobs_dir),
         blob_count_before,
@@ -2331,7 +2420,10 @@ fn ucm_gc_cli_dry_run_and_keep_last_compacts_history() {
     let view = run_ucm_json_ok(&["view", "math.mix", "--store", store_s, "--json"]);
     assert_eq!(view["ok"], true);
     assert!(
-        view["rendered"].as_str().expect("rendered").contains("const 5"),
+        view["rendered"]
+            .as_str()
+            .expect("rendered")
+            .contains("const 5"),
         "latest version must survive GC"
     );
 
@@ -3565,4 +3657,156 @@ fn ucm_prove_live_gate17_admit_policy_promotes_to_proof_admitted_and_strict_reso
     assert_eq!(proved_hex["pareto_admission_tier"], "proof_admitted");
     assert_eq!(proved_hex["live_nostd_kernel_replayed"], true);
     assert_eq!(proved_hex["execution_admitted"], false);
+
+    // Keyless BLAKE3 pin admission (`--keyless-exec-blake3` + `--keyless-artifact-blake3`):
+    // 1. Mutual exclusion with `--lms-pubkey` fails closed with E_NUCM_USAGE.
+    let exec_pin_hex = Blake3Hex32::of_bytes(&honest_code).to_hex();
+    let artifact_pin_hex = encode_hex(
+        verify_npkg_v3_structural_bytes(&signed_npkg)
+            .expect("structural view")
+            .artifact_blake3(),
+    );
+    let both_auth = run_ucm(&[
+        "prove",
+        "math.kernel",
+        "--store",
+        store_s,
+        "--npkg",
+        npkg_s,
+        "--proof-nld1",
+        nld1_s,
+        "--isa",
+        isa_str,
+        "--step-bound",
+        "320",
+        "--stack-bytes",
+        "64",
+        "--nanoda-stack",
+        "8388608",
+        "--con-ron-verified",
+        "true",
+        "--leanchecker-verified",
+        "true",
+        "--ct",
+        "1",
+        "--admit-policy",
+        policy_s,
+        "--lms-pubkey",
+        pk_bin_s,
+        "--keyless-exec-blake3",
+        &exec_pin_hex,
+        "--keyless-artifact-blake3",
+        &artifact_pin_hex,
+        "--base-ndjson",
+        base_s,
+    ]);
+    assert!(!both_auth.status.success());
+    assert!(String::from_utf8_lossy(&both_auth.stderr).contains(E_NUCM_USAGE));
+
+    // 2. Wrong `--keyless-artifact-blake3` fails closed (zero LMS key ceremony, strict pin check).
+    let wrong_pin_hex = "ab".repeat(32);
+    let wrong_pin = run_ucm(&[
+        "prove",
+        "math.kernel",
+        "--store",
+        store_s,
+        "--npkg",
+        npkg_s,
+        "--proof-nld1",
+        nld1_s,
+        "--isa",
+        isa_str,
+        "--step-bound",
+        "320",
+        "--stack-bytes",
+        "64",
+        "--nanoda-stack",
+        "8388608",
+        "--con-ron-verified",
+        "true",
+        "--leanchecker-verified",
+        "true",
+        "--ct",
+        "1",
+        "--admit-policy",
+        policy_s,
+        "--keyless-exec-blake3",
+        &exec_pin_hex,
+        "--keyless-artifact-blake3",
+        &wrong_pin_hex,
+        "--base-ndjson",
+        base_s,
+    ]);
+    assert!(
+        !wrong_pin.status.success(),
+        "wrong --keyless-artifact-blake3 must fail closed"
+    );
+
+    // 3. Exact `--keyless-exec-blake3` + `--keyless-artifact-blake3` promotes cleanly to
+    //    `proof_admitted` into a fresh store WITHOUT any `--lms-pubkey` file!
+    let keyless_store = dir.path().join("keyless_store");
+    let keyless_store_s = keyless_store.to_str().expect("utf8");
+    let _ = run_ucm_json_ok(&["init", "--store", keyless_store_s, "--json"]);
+    let _ = run_ucm_json_ok(&[
+        "add",
+        nssa_path.to_str().expect("utf8"),
+        "--as",
+        "math.kernel",
+        "--store",
+        keyless_store_s,
+        "--spec-id",
+        &spec_hex,
+        "--json",
+    ]);
+    let proved_keyless = run_ucm_json_ok(&[
+        "prove",
+        "math.kernel",
+        "--store",
+        keyless_store_s,
+        "--npkg",
+        npkg_s,
+        "--proof-nld1",
+        nld1_s,
+        "--isa",
+        isa_str,
+        "--step-bound",
+        "320",
+        "--stack-bytes",
+        "64",
+        "--nanoda-stack",
+        "8388608",
+        "--con-ron-verified",
+        "true",
+        "--leanchecker-verified",
+        "true",
+        "--ct",
+        "1",
+        "--admit-policy",
+        policy_s,
+        "--keyless-exec-blake3",
+        &exec_pin_hex,
+        "--keyless-artifact-blake3",
+        &artifact_pin_hex,
+        "--base-ndjson",
+        base_s,
+        "--json",
+    ]);
+    assert_eq!(proved_keyless["ok"], true);
+    assert_eq!(proved_keyless["pareto_admission_tier"], "proof_admitted");
+    assert_eq!(proved_keyless["live_nostd_kernel_replayed"], true);
+    assert_eq!(proved_keyless["replayed_symbol_count"], 1);
+    assert_eq!(proved_keyless["execution_admitted"], false);
+
+    let strict_keyless_resolve = run_ucm_json_ok(&[
+        "resolve",
+        "math.kernel",
+        "--store",
+        keyless_store_s,
+        "--isa",
+        isa_str,
+        "--json",
+    ]);
+    assert_eq!(strict_keyless_resolve["ok"], true);
+    assert_eq!(strict_keyless_resolve["proof_admitted"], true);
+    assert_eq!(strict_keyless_resolve["admission_tier"], "proof_admitted");
 }

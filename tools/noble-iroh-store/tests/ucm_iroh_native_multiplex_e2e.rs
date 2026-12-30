@@ -477,8 +477,20 @@ async fn fleet_registry_ucm_daemon_cli_dial_by_host_and_id_plus_live_revocation(
     let fleet_symlink = tmp.path().join("fleet-link.json");
     symlink(&fleet_path, &fleet_symlink).expect("create symlink");
     let sym_err = IrohFleetRegistry::load_from_file(&fleet_symlink)
-        .expect_err("symlinked fleet.json must fail closed");
+        .expect_err("user symlinked fleet.json must fail closed");
     assert!(sym_err.contains(E_FLEET_REGISTRY_INVALID));
+
+    // When running on an OnixOS/NixOS host where `/etc/kiln/iroh-fleet.json` is an immutable
+    // root-owned system symlink (`/etc/static/...`), loading it directly MUST succeed.
+    let system_fleet = Path::new("/etc/kiln/iroh-fleet.json");
+    if system_fleet.exists() {
+        let sys_reg = IrohFleetRegistry::load_from_file(system_fleet)
+            .expect("root-owned immutable /etc/kiln/iroh-fleet.json must load cleanly");
+        assert!(
+            !sys_reg.peers.is_empty(),
+            "system /etc/kiln/iroh-fleet.json must contain fleet peers"
+        );
+    }
 
     let dup_err = IrohFleetRegistry::from_json_bytes(br#"{"peers":[],"peers":[]}"#)
         .expect_err("duplicate JSON keys must fail closed");

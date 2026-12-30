@@ -50,6 +50,7 @@ pub struct VerifyBundleOptions {
     pub crypto_policy_json: Option<PathBuf>,
     pub parse_policy_json: Option<PathBuf>,
     pub require_admitted: bool,
+    pub keyless_pins: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -146,6 +147,7 @@ Options:
   --crypto-policy <JSON>        Consumer-owned noble-npkg-v3-admission-policy/v1 JSON for libnoble_crypto.npkg
   --parse-policy <JSON>         Consumer-owned noble-npkg-v3-admission-policy/v1 JSON for libnoble_parse.npkg
   --require-admitted            Require full production admission (admitted=true AND spec_verified=true)
+  --keyless-pins                Use keyless BLAKE3 pins (pins/spec-pins.json) instead of LMS pubkey with --require-admitted
   -h, --help                    Show this help message and exit
 "
 }
@@ -205,6 +207,9 @@ pub fn parse_verify_bundle_args(args: &[String]) -> Result<VerifyBundleAction, S
         } else if arg == "--require-admitted" {
             opts.require_admitted = true;
             i += 1;
+        } else if arg == "--keyless-pins" {
+            opts.keyless_pins = true;
+            i += 1;
         } else {
             return Err(format!("[FAIL] Unknown argument: {arg}"));
         }
@@ -227,6 +232,12 @@ fn validate_verify_bundle_option_flags(opts: &VerifyBundleOptions) -> Result<(),
                 .to_string(),
         );
     }
+    if opts.keyless_pins && opts.pubkey_json.is_some() {
+        return Err(
+            "[FAIL] E_VERIFY_BUNDLE_POLICY_CONFLICT: --keyless-pins cannot be combined with --pubkey"
+                .to_string(),
+        );
+    }
     Ok(())
 }
 
@@ -239,9 +250,9 @@ pub fn resolve_admission_policies(
     if !opts.require_admitted {
         return Ok(None);
     }
-    if !has_prod_pubkey {
+    if !has_prod_pubkey && !opts.keyless_pins {
         return Err(
-            "[FAIL] E_PRODUCTION_PUBKEY_REQUIRED: --require-admitted requires a production LMS/HSS public key (--pubkey or pins/root-h10x10-pubkey.json)"
+            "[FAIL] E_PRODUCTION_PUBKEY_REQUIRED: --require-admitted requires a production LMS/HSS public key (--pubkey or pins/root-h10x10-pubkey.json) or --keyless-pins"
                 .to_string(),
         );
     }
@@ -671,7 +682,8 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
         mode,
         ReplayCheckMode::LiveReplay | ReplayCheckMode::LiveAdmitted
     );
-    let use_pubkey_for_release = opts.pubkey_json.is_some() || root_pubkey_json.exists();
+    let use_pubkey_for_release =
+        !opts.keyless_pins && (opts.pubkey_json.is_some() || root_pubkey_json.exists());
     let admission_policies = resolve_admission_policies(opts, &bundle_dir, use_pubkey_for_release)?;
 
     let pubkey_json = if let Some(ref custom) = opts.pubkey_json {
