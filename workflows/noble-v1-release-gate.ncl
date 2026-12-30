@@ -149,7 +149,7 @@ in
         fi
         cargo build --offline --release -p noble-witness-check >&2
         cargo --offline xtask diff-fuzz-5-verifiers --seed 53 --cases 250 >&2
-        cargo test --offline -p noble-witness-check --test npkg_v3_and_release_defaults --test release_bundle_spec_verified --test wasm_t2_admission >&2
+        cargo test --offline -p noble-witness-check --test npkg_v3_and_release_defaults --test keyless_artifact_pins --test npkg_conformance_v1 --test witness_check_cli >&2
         cargo test --offline -p noble-spec-dossier >&2
         cargo test --offline -p noble-lower --test shared_ra_tests --test vc_cert_solver_tests >&2
         cargo test --offline -p noble-store-core >&2
