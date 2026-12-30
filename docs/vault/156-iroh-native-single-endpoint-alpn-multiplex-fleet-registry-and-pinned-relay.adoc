@@ -1,0 +1,27 @@
+= Iroh-Native Single-Endpoint ALPN Multiplexer (`ucm-daemon`), `/etc/kiln/iroh-fleet.json` Peer Discovery & Pinned Private Relay
+:scope: noble
+
+== Summary
+
+Upgraded Noble's UCM transport layer (`tools/noble-iroh-store`) and OnixOS fleet service (`onixcomputer/onix-core` `onixos/services/noble-ucm-store.ncl`) to the idiomatic single-endpoint Iroh-native architecture:
+
+1. **Single-Endpoint Multi-ALPN Multiplexed Server (`tools/noble-iroh-store/src/ucm_multiplex.rs`, `ucm-daemon` CLI):**
+   - Replaced dual-daemon / dual-port deployment (`ucm-serve` + `ucm-cache-sync serve`) with `IrohUcmMultiplexServer` (`noble-iroh-store ucm-daemon`): binds ONE `iroh::Endpoint` (ONE Ed25519 `EndpointId`, ONE UDP port, default `9441`) advertising both `noble-ucm-sync/v1` and `noble-ucm-cache-sync/v1` and dispatching accepted QUIC connections by `conn.alpn()` to the existing UCM sync and NPC1 proof-cache handlers (zero duplicated protocol code; unknown ALPNs rejected fail-closed with `E_MULTIPLEX_UNKNOWN_ALPN`).
+   - Preserves zero-downtime `reload_allowed_peers` / `reload_access_policy` with immediate `conn.close(4, E_TRANSPORT_PEER_UNAUTHORIZED)` revocation on live persistent connections across both ALPNs.
+2. **Native `/etc/kiln/iroh-fleet.json` Fleet Registry & Dial-by-Host / Bare `EndpointId` (`tools/noble-iroh-store/src/fleet_registry.rs`):**
+   - Added `IrohFleetRegistry` parsing `onix.iroh-fleet.v1` JSON via symlink-hardened `O_NOFOLLOW` bounded read (`256 KiB` cap) + `reject_duplicate_json_keys`.
+   - Added `--fleet-json`, `--peer-host`, bare `--peer <EndpointId>`, `--port` (default `9441`), and `--relay-url` flags across `ucm-daemon`, `ucm-pull`, `ucm-push`, `ucm-cache-sync pull`, and `ucm-health` so fleet peers dial directly by hostname or `EndpointId` with zero manually copied `--peer-addr-json` files.
+3. **Pinned Private Relay Bind Profile (`tools/noble-iroh-store/src/iroh_transport.rs`):**
+   - Added closed enum variant `TransportBindProfile::AuthenticatedRelayBind { bind_addr, allowed_peers, relay_url }` configuring `iroh::RelayMode::Custom(iroh::RelayMap::from(relay_url))`, accepting relay-only `EndpointAddr` pinned strictly to `relay_url`, and rejecting any foreign/untrusted relay URL with `E_TRANSPORT_ADDR_FORBIDDEN` while preserving unconditional relay refusal under `LoopbackOnly` and direct-LAN `AuthenticatedBind`.
+4. **OnixOS Pure-Nickel Single-Daemon Cutover (`onixcomputer/onix-core`):**
+   - Consolidated `onixos/services/noble-ucm-store.ncl` from two daemons (`noble-ucm-serve` + `noble-ucm-cache-serve`) into ONE `noble-ucm-daemon.service` (`-37` net LOC, `0` new `.nix` files), wired `aspen2` in `onixos/host/instances.ncl` to zero-Tailscale direct LAN `192.168.1.130:9441` + `fleet_json_path = "/etc/kiln/iroh-fleet.json"`, and kept all 10 `noble_ucm_sync_*` / `noble_ucm_cache_sync_*` Prometheus metrics + `noble_ucm_alerts` intact.
+
+== Verification Receipts
+
+* **`tools/noble-iroh-store` E2E (`35/35` PASS):** `ucm_iroh_native_multiplex_e2e` (`3/3`), `ucm_iroh_p2p_e2e` (`16/16`), `ucm_cache_sync_e2e` (`10/10`), `ucm_ops_lan_execd_e2e` (`5/5`), `ucm_execd_tailscale_integration_e2e` (`1/1`).
+* **TCB & Static Hygiene:** `check-tcb-hygiene` (`23/23` PASS), `ratchet-scorecard --check-monotonic-against origin/main` (`25/25` PASS), `readme --check` (`18/18` PASS), `vein --scorecard .` (PASS, `0` line-packing violations), `cargo-octet guard --fail-on-errors` (`0` errors across all 8 modified/added `src/*.rs`), `rustfmt --check` PASS, `0` inline `src/` tests.
+* **`onixcomputer/onix-core`:** `nickel typecheck` PASS, `nu --ide-check` (`8/8` scripts, `0` diagnostics), `nu onixos/tools/nix-elimination-ratchet.nu` (`6/6` PASS, `514 <= 514`), `nu onixos/tools/verify-onixos-pure.nu` (`54/54` suites, `94` tested services, `nix_invocations=0` PASS).
+
+== Upstream Friction Audit
+
+`Upstream Friction: none`

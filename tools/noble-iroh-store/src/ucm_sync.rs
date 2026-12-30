@@ -45,8 +45,7 @@ use noble_store_core::ucm_namespace::{
     build_remote_closure_plan, find_terms, get_snapshot, verify_npkg_v3_container_bytes,
     verify_remote_closure_blobs, NamespaceSnapshot, TermBinding, TermQuery, UcmPath,
     E_UCM_CAPACITY_EXCEEDED, E_UCM_CLOSURE_BLOB_MISSING, E_UCM_GENERATION_REGRESSION,
-    E_UCM_SNAPSHOT_NOT_FOUND, E_UCM_TERM_NOT_FOUND, MAX_UCM_CLOSURE_BLOBS,
-    MAX_UCM_TRAVERSAL_STEPS,
+    E_UCM_SNAPSHOT_NOT_FOUND, E_UCM_TERM_NOT_FOUND, MAX_UCM_CLOSURE_BLOBS, MAX_UCM_TRAVERSAL_STEPS,
 };
 use noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes;
 use noble_verify_ext::flat_ssa_dag::{DagDigest, FlatDagArena, FlatDagNode};
@@ -920,9 +919,10 @@ fn resolve_term_selector<'a>(
             ));
         }
         let parsed = UcmPath::parse(&first.path).map_err(|e| e.to_string())?;
-        let binding = snap.terms.get(parsed.as_str()).ok_or_else(|| {
-            format!("{E_UCM_TERM_NOT_FOUND}: matched path missing from snapshot")
-        })?;
+        let binding = snap
+            .terms
+            .get(parsed.as_str())
+            .ok_or_else(|| format!("{E_UCM_TERM_NOT_FOUND}: matched path missing from snapshot"))?;
         Ok((parsed, binding))
     } else {
         let parsed = UcmPath::parse(selector).map_err(|e| e.to_string())?;
@@ -999,7 +999,13 @@ fn collect_term_closure_blobs<'a>(
     snap: &'a NamespaceSnapshot,
     root_path: &'a str,
     root_binding: &'a TermBinding,
-) -> Result<(BTreeMap<Blake3Hex32, SyncBlobKind>, Vec<(&'a str, &'a TermBinding)>), String> {
+) -> Result<
+    (
+        BTreeMap<Blake3Hex32, SyncBlobKind>,
+        Vec<(&'a str, &'a TermBinding)>,
+    ),
+    String,
+> {
     let paths_by_root = index_snapshot_terms_by_root(snap);
     let max_blobs = MAX_UCM_CLOSURE_BLOBS.saturating_add(1);
     let mut state = ClosureExpansionState {
@@ -1090,14 +1096,16 @@ fn validate_peer_addr_for_ucm_profile(
         TransportBindProfile::AuthenticatedBind {
             bind_addr: _,
             allowed_peers: _,
+        }
+        | TransportBindProfile::AuthenticatedRelayBind {
+            bind_addr: _,
+            allowed_peers: _,
+            relay_url: _,
         } => e.to_string(),
     })
 }
 
-async fn write_ucm_err(
-    send: &mut iroh::endpoint::SendStream,
-    msg: &str,
-) -> Result<(), CoreError> {
+async fn write_ucm_err(send: &mut iroh::endpoint::SendStream, msg: &str) -> Result<(), CoreError> {
     write_frame(send, UCM_RESP_STATUS_ERR, msg.as_bytes()).await
 }
 
@@ -1144,12 +1152,12 @@ async fn read_ucm_request_body(
 // IrohUcmSyncServer
 // ---------------------------------------------------------------------------
 
-struct UcmSyncAccessPolicy {
-    allowed_peers: Option<BTreeSet<EndpointId>>,
-    push_policy: UcmPushPolicy,
+pub(crate) struct UcmSyncAccessPolicy {
+    pub(crate) allowed_peers: Option<BTreeSet<EndpointId>>,
+    pub(crate) push_policy: UcmPushPolicy,
 }
 
-fn validate_authenticated_access_pair(
+pub(crate) fn validate_authenticated_access_pair(
     allowed_peers: &BTreeSet<EndpointId>,
     push_policy: &UcmPushPolicy,
 ) -> Result<(), CoreError> {
@@ -1177,7 +1185,10 @@ fn validate_authenticated_access_pair(
     }
 }
 
-fn access_allows_peer(lock: &Arc<RwLock<UcmSyncAccessPolicy>>, peer_id: &EndpointId) -> bool {
+pub(crate) fn access_allows_peer(
+    lock: &Arc<RwLock<UcmSyncAccessPolicy>>,
+    peer_id: &EndpointId,
+) -> bool {
     match lock.read() {
         Ok(guard) => match &guard.allowed_peers {
             None => true,
@@ -1187,7 +1198,7 @@ fn access_allows_peer(lock: &Arc<RwLock<UcmSyncAccessPolicy>>, peer_id: &Endpoin
     }
 }
 
-fn access_allowed_peer_count(lock: &Arc<RwLock<UcmSyncAccessPolicy>>) -> usize {
+pub(crate) fn access_allowed_peer_count(lock: &Arc<RwLock<UcmSyncAccessPolicy>>) -> usize {
     match lock.read() {
         Ok(guard) => match &guard.allowed_peers {
             None => 0,
@@ -1197,35 +1208,44 @@ fn access_allowed_peer_count(lock: &Arc<RwLock<UcmSyncAccessPolicy>>) -> usize {
     }
 }
 
-fn access_push_policy_snapshot(lock: &Arc<RwLock<UcmSyncAccessPolicy>>) -> UcmPushPolicy {
+pub(crate) fn access_push_policy_snapshot(
+    lock: &Arc<RwLock<UcmSyncAccessPolicy>>,
+) -> UcmPushPolicy {
     match lock.read() {
         Ok(guard) => guard.push_policy.clone(),
         Err(_) => UcmPushPolicy::ReadOnly,
     }
 }
 
-fn access_bind_profile_snapshot(
+pub(crate) fn access_bind_profile_snapshot(
     initial: &TransportBindProfile,
     lock: &Arc<RwLock<UcmSyncAccessPolicy>>,
 ) -> TransportBindProfile {
+    let read_allowed = || match lock.read() {
+        Ok(guard) => match &guard.allowed_peers {
+            Some(set) => set.clone(),
+            None => BTreeSet::new(),
+        },
+        Err(_) => BTreeSet::new(),
+    };
     match initial {
         TransportBindProfile::LoopbackOnly => TransportBindProfile::LoopbackOnly,
         TransportBindProfile::AuthenticatedBind {
             bind_addr,
             allowed_peers: _,
-        } => {
-            let allowed_peers = match lock.read() {
-                Ok(guard) => match &guard.allowed_peers {
-                    Some(set) => set.clone(),
-                    None => BTreeSet::new(),
-                },
-                Err(_) => BTreeSet::new(),
-            };
-            TransportBindProfile::AuthenticatedBind {
-                bind_addr: *bind_addr,
-                allowed_peers,
-            }
-        }
+        } => TransportBindProfile::AuthenticatedBind {
+            bind_addr: *bind_addr,
+            allowed_peers: read_allowed(),
+        },
+        TransportBindProfile::AuthenticatedRelayBind {
+            bind_addr,
+            allowed_peers: _,
+            relay_url,
+        } => TransportBindProfile::AuthenticatedRelayBind {
+            bind_addr: *bind_addr,
+            allowed_peers: read_allowed(),
+            relay_url: relay_url.clone(),
+        },
     }
 }
 
@@ -1257,8 +1277,13 @@ impl IrohUcmSyncServer {
         store_dir: PathBuf,
         push_policy: UcmPushPolicy,
     ) -> Result<Self, CoreError> {
-        Self::bind_with_profile(store_dir, push_policy, None, TransportBindProfile::LoopbackOnly)
-            .await
+        Self::bind_with_profile(
+            store_dir,
+            push_policy,
+            None,
+            TransportBindProfile::LoopbackOnly,
+        )
+        .await
     }
 
     /// Bind a real `iroh::Endpoint` under an explicit [`TransportBindProfile`]
@@ -1273,6 +1298,11 @@ impl IrohUcmSyncServer {
             TransportBindProfile::AuthenticatedBind {
                 bind_addr: _,
                 allowed_peers,
+            }
+            | TransportBindProfile::AuthenticatedRelayBind {
+                bind_addr: _,
+                allowed_peers,
+                relay_url: _,
             } => {
                 validate_authenticated_access_pair(allowed_peers, &push_policy)?;
                 Some(allowed_peers.clone())
@@ -1374,9 +1404,7 @@ impl IrohUcmSyncServer {
             push_policy: push_policy.label().to_string(),
             allowed_peer_count: access_allowed_peer_count(&self.access_policy),
             served_requests: self.served_requests.load(Ordering::Acquire),
-            rejected_unauthorized_peers: self
-                .rejected_unauthorized_peers
-                .load(Ordering::Acquire),
+            rejected_unauthorized_peers: self.rejected_unauthorized_peers.load(Ordering::Acquire),
             blobs_served: self.blobs_served.load(Ordering::Acquire),
             bytes_served: self.bytes_served.load(Ordering::Acquire),
         }
@@ -1485,21 +1513,21 @@ impl IrohUcmSyncServer {
     }
 }
 
-struct UcmAcceptShared {
-    endpoint_id: EndpointId,
-    store_dir: Arc<PathBuf>,
-    bind_profile: Arc<TransportBindProfile>,
-    access_policy: Arc<RwLock<UcmSyncAccessPolicy>>,
-    served_requests: Arc<AtomicU64>,
-    rejected_unauthorized_peers: Arc<AtomicU64>,
-    blobs_served: Arc<AtomicU64>,
-    bytes_served: Arc<AtomicU64>,
-    reserved_requests: Arc<AtomicUsize>,
-    stream_sem: Arc<Semaphore>,
-    push_sem: Arc<Semaphore>,
-    peer_conn_limiter: PerPeerStreamLimiter,
-    peer_limiter: PerPeerStreamLimiter,
-    max_requests: Option<usize>,
+pub(crate) struct UcmAcceptShared {
+    pub(crate) endpoint_id: EndpointId,
+    pub(crate) store_dir: Arc<PathBuf>,
+    pub(crate) bind_profile: Arc<TransportBindProfile>,
+    pub(crate) access_policy: Arc<RwLock<UcmSyncAccessPolicy>>,
+    pub(crate) served_requests: Arc<AtomicU64>,
+    pub(crate) rejected_unauthorized_peers: Arc<AtomicU64>,
+    pub(crate) blobs_served: Arc<AtomicU64>,
+    pub(crate) bytes_served: Arc<AtomicU64>,
+    pub(crate) reserved_requests: Arc<AtomicUsize>,
+    pub(crate) stream_sem: Arc<Semaphore>,
+    pub(crate) push_sem: Arc<Semaphore>,
+    pub(crate) peer_conn_limiter: PerPeerStreamLimiter,
+    pub(crate) peer_limiter: PerPeerStreamLimiter,
+    pub(crate) max_requests: Option<usize>,
 }
 
 impl UcmAcceptShared {
@@ -1513,18 +1541,25 @@ impl UcmAcceptShared {
             push_policy: push_policy.label().to_string(),
             allowed_peer_count: access_allowed_peer_count(&self.access_policy),
             served_requests: self.served_requests.load(Ordering::Acquire),
-            rejected_unauthorized_peers: self
-                .rejected_unauthorized_peers
-                .load(Ordering::Acquire),
+            rejected_unauthorized_peers: self.rejected_unauthorized_peers.load(Ordering::Acquire),
             blobs_served: self.blobs_served.load(Ordering::Acquire),
             bytes_served: self.bytes_served.load(Ordering::Acquire),
         }
     }
 }
 
-struct UcmStreamPermits {
+pub(crate) struct UcmStreamPermits {
     _stream_permit: OwnedSemaphorePermit,
     _peer_guard: PerPeerStreamGuard,
+}
+
+impl UcmStreamPermits {
+    pub(crate) fn new(stream_permit: OwnedSemaphorePermit, peer_guard: PerPeerStreamGuard) -> Self {
+        Self {
+            _stream_permit: stream_permit,
+            _peer_guard: peer_guard,
+        }
+    }
 }
 
 fn spawn_ucm_stream_task(
@@ -1596,7 +1631,8 @@ async fn serve_ucm_connection(
     };
     let remote_id = conn.remote_id();
     if !access_allows_peer(&ctx.access_policy, &remote_id) {
-        ctx.rejected_unauthorized_peers.fetch_add(1, Ordering::AcqRel);
+        ctx.rejected_unauthorized_peers
+            .fetch_add(1, Ordering::AcqRel);
         conn.close(4u32.into(), E_TRANSPORT_PEER_UNAUTHORIZED.as_bytes());
         return;
     }
@@ -1629,7 +1665,8 @@ async fn serve_ucm_connection(
             },
         };
         if !access_allows_peer(&ctx.access_policy, &remote_id) {
-            ctx.rejected_unauthorized_peers.fetch_add(1, Ordering::AcqRel);
+            ctx.rejected_unauthorized_peers
+                .fetch_add(1, Ordering::AcqRel);
             conn.close(4u32.into(), E_TRANSPORT_PEER_UNAUTHORIZED.as_bytes());
             drop(accepted);
             break;
@@ -1638,7 +1675,14 @@ async fn serve_ucm_connection(
         while stream_tasks.try_join_next().is_some() {}
         match acquire_ucm_stream_permits(&ctx, remote_id, &shutdown_tx) {
             UcmStreamPermitResult::Acquired(permits) => {
-                spawn_ucm_stream_task(&mut stream_tasks, &ctx, remote_id, accepted.0, accepted.1, permits);
+                spawn_ucm_stream_task(
+                    &mut stream_tasks,
+                    &ctx,
+                    remote_id,
+                    accepted.0,
+                    accepted.1,
+                    permits,
+                );
             }
             UcmStreamPermitResult::Saturated => continue,
             UcmStreamPermitResult::MaxRequestsReached => break,
@@ -1649,7 +1693,7 @@ async fn serve_ucm_connection(
     finish_bounded_connection(&conn, close_reason, shutting_down).await;
 }
 
-fn reserve_ucm_request(
+pub(crate) fn reserve_ucm_request(
     reserved: &AtomicUsize,
     max_requests: Option<usize>,
     shutdown_tx: &watch::Sender<bool>,
@@ -1810,7 +1854,7 @@ async fn read_and_validate_ucm_stream_request(
     Ok((req, push_permit))
 }
 
-async fn handle_ucm_bi_stream(
+pub(crate) async fn handle_ucm_bi_stream(
     ctx: Arc<UcmAcceptShared>,
     remote_id: EndpointId,
     send: &mut iroh::endpoint::SendStream,
@@ -1865,7 +1909,9 @@ fn dispatch_ucm_request(
         UcmWireRequest::HaveBlobs { digests } => {
             handle_have_blobs(store_dir, &digests, cancelled).map(|r| (r, None))
         }
-        UcmWireRequest::FetchBlobBao { digest_hex } => handle_fetch_blob_bao(store_dir, &digest_hex),
+        UcmWireRequest::FetchBlobBao { digest_hex } => {
+            handle_fetch_blob_bao(store_dir, &digest_hex)
+        }
         UcmWireRequest::PushBranch {
             branch,
             head_digest_hex,
@@ -1948,8 +1994,8 @@ fn handle_fetch_blob_bao(
     let raw_len_u64 = u64::try_from(raw.len())
         .map_err(|_| format!("{E_UCM_WIRE_LIMIT_EXCEEDED}: blob length overflows u64"))?;
     let bao_stream = encode_bao_stream(&raw).map_err(|e| e.to_string())?;
-    let bao_json = serde_json::to_string(&bao_stream)
-        .map_err(|e| format!("encode Bao stream JSON: {e}"))?;
+    let bao_json =
+        serde_json::to_string(&bao_stream).map_err(|e| format!("encode Bao stream JSON: {e}"))?;
     Ok((UcmWireResponse::BlobBao { bao_json }, Some(raw_len_u64)))
 }
 
@@ -2228,7 +2274,12 @@ fn verify_and_commit_push_under_lock(
 
     let (pending_writes, already_present_blobs) =
         stage_verified_push_writes(cur_store.as_ref(), incoming_map, ref_blobs, cancelled)?;
-    validate_staged_push_callees(incoming_snap, &pending_writes, cur_store.as_ref(), cancelled)?;
+    validate_staged_push_callees(
+        incoming_snap,
+        &pending_writes,
+        cur_store.as_ref(),
+        cancelled,
+    )?;
 
     persist_staged_push_writes(
         store_dir,
@@ -2344,7 +2395,7 @@ fn validate_ucm_health_snapshot(
             snap.endpoint_id
         ));
     }
-    if !matches!(snap.bind_mode.as_str(), "loopback_only" | "authenticated_bind") {
+    if !TransportBindProfile::is_valid_label(&snap.bind_mode) {
         return Err(format!(
             "{E_UCM_REMOTE_TAMPER}: GetHealth unknown bind_mode `{}`",
             snap.bind_mode
@@ -2563,10 +2614,7 @@ impl IrohUcmSyncClient {
         }
     }
 
-    async fn have_blobs_chunk(
-        &self,
-        chunk: &[Blake3Hex32],
-    ) -> Result<Vec<Blake3Hex32>, String> {
+    async fn have_blobs_chunk(&self, chunk: &[Blake3Hex32]) -> Result<Vec<Blake3Hex32>, String> {
         let hex_list: Vec<String> = chunk.iter().map(Blake3Hex32::to_hex).collect();
         let req = UcmWireRequest::HaveBlobs { digests: hex_list };
         let resp = self
@@ -2805,7 +2853,15 @@ async fn pull_missing_blobs_over_quic(
     local_store_dir: &Path,
     ref_blobs: &BTreeMap<Blake3Hex32, SyncBlobKind>,
     mut preloaded: BTreeMap<Blake3Hex32, (Vec<u8>, bool)>,
-) -> Result<(Vec<(Blake3Hex32, Vec<u8>)>, BTreeMap<Blake3Hex32, Vec<u8>>, usize, usize), String> {
+) -> Result<
+    (
+        Vec<(Blake3Hex32, Vec<u8>)>,
+        BTreeMap<Blake3Hex32, Vec<u8>>,
+        usize,
+        usize,
+    ),
+    String,
+> {
     let preloaded_keys: BTreeSet<Blake3Hex32> = preloaded.keys().cloned().collect();
     let mut local_verified =
         load_local_blobs_for_refs(local_store_dir, ref_blobs, &preloaded_keys).await?;
@@ -3065,9 +3121,11 @@ pub async fn ucm_pull_over_quic_bao_with_profile(
         let local_head_opt =
             read_ucm_branch_head(&dir_init, &branch_init).map_err(|e| e.to_string())?;
         let local_gen_opt = match (&local_ro, &local_head_opt) {
-            (Some(store), Some(lh)) => {
-                Some(get_snapshot(store, lh).map_err(|e| e.to_string())?.generation)
-            }
+            (Some(store), Some(lh)) => Some(
+                get_snapshot(store, lh)
+                    .map_err(|e| e.to_string())?
+                    .generation,
+            ),
             (None, Some(lh)) => {
                 return Err(format!(
                     "{E_UCM_SNAPSHOT_NOT_FOUND}: local branch `{}` head `{}` exists without store",
@@ -3127,7 +3185,12 @@ async fn ucm_pull_with_client(
             fetch_and_verify_pull_ancestry(client, local_store_dir, &target, &mut preloaded)
                 .await?;
         for anc in ancestors {
-            insert_sync_blob_ref(&mut ref_blobs, anc, SyncBlobKind::Snapshot, MAX_UCM_SYNC_BLOBS)?;
+            insert_sync_blob_ref(
+                &mut ref_blobs,
+                anc,
+                SyncBlobKind::Snapshot,
+                MAX_UCM_SYNC_BLOBS,
+            )?;
         }
     }
 
@@ -3449,14 +3512,8 @@ pub async fn ucm_remote_exec_over_quic_bao(
 ) -> Result<UcmRemoteExecReport, String> {
     let branch = UcmBranchName::parse(branch_raw).map_err(|e| e.to_string())?;
     let client = IrohUcmSyncClient::bind_loopback(peer_addr).await?;
-    let outcome = ucm_remote_exec_with_client(
-        &client,
-        local_store_dir,
-        &branch,
-        term_selector,
-        mode,
-    )
-    .await;
+    let outcome =
+        ucm_remote_exec_with_client(&client, local_store_dir, &branch, term_selector, mode).await;
     client.close().await;
     outcome
 }

@@ -24,6 +24,10 @@ use noble_iroh_store::core::{
 use noble_iroh_store::disk_store::{
     gc_unreferenced_blobs, write_file_atomic_nofollow, DataDirLayout, DiskBlobStore, DiskDocIndex,
 };
+use noble_iroh_store::fleet_registry::{
+    parse_udp_port_flag, resolve_fleet_client_target, FleetClientPeerInput, IrohFleetRegistry,
+    ResolvedFleetClientTarget, DEFAULT_UCM_UDP_PORT,
+};
 use noble_iroh_store::foundry_daemon::{
     build_foundry_bound_x86_64_elf64, ALL_CANONICAL_STANDARD_IDS, E_FOUNDRY_NO_CODE_BOUND_PROOFS,
     MAX_FOUNDRY_ROUNDS,
@@ -34,8 +38,9 @@ use noble_iroh_store::gossip_mesh::{
 };
 use noble_iroh_store::iroh_transport::{
     generate_ed25519_secret_key_file, load_secret_key_file, parse_bind_profile_flags,
-    sync_world_over_quic_bao, IrohPeerNode, IrohRemoteClient, IrohWorldSyncServer, KeygenOutcome,
-    KeygenOverwriteMode, TransportBindProfile, NOBLE_WORLD_MERKLE_ALPN,
+    parse_bind_profile_flags_with_relay, sync_world_over_quic_bao, IrohPeerNode, IrohRemoteClient,
+    IrohWorldSyncServer, KeygenOutcome, KeygenOverwriteMode, SecretKeyPresence,
+    TransportBindProfile, NOBLE_WORLD_MERKLE_ALPN,
 };
 use noble_iroh_store::mantle_adapter::{MantleFsStore, MantleStoreConfig};
 use noble_iroh_store::mantle_compat::{
@@ -48,7 +53,10 @@ use noble_iroh_store::spec_resolver::{
 };
 use noble_iroh_store::storage_port::SlotStoragePort;
 use noble_iroh_store::store_bridge::{export_store_bridge, StoreBridgeExportReport};
-use noble_iroh_store::ucm_cache_sync::ucm_cache_health_over_quic_with_profile;
+use noble_iroh_store::ucm_cache_sync::{
+    ucm_cache_health_over_quic_with_profile, NOBLE_UCM_CACHE_SYNC_ALPN,
+};
+use noble_iroh_store::ucm_multiplex::IrohUcmMultiplexServer;
 use noble_iroh_store::ucm_sync::{
     ucm_health_over_quic_with_profile, ucm_pull_over_quic_bao_with_profile,
     ucm_push_over_quic_bao_with_profile, ucm_remote_exec_over_quic_bao, IrohUcmSyncServer,
@@ -95,13 +103,14 @@ fn print_usage() {
            world-serve          Bind a loopback Iroh QUIC + 4 KiB Bao server (`noble-world-merkle/v1`) for --data-dir (optional --max-requests <N>)\n\
            world-reconcile      Merkle subtree set-reconciliation from --remote-store-dir or live QUIC --peer-addr-json into --local-store-dir\n\
            ucm-serve            Bind a UCM QUIC + Bao server (--store-dir [--read-only|--allow-push-peer <id>] [--bind-addr --secret-key-file --allow-peer])\n\
-           ucm-push             Delta-push UCM branch (--store-dir --peer-addr-json [--branch main] [--secret-key-file <PATH>] [--bind-addr --allow-peer])\n\
-           ucm-pull             Delta-pull UCM branch (--store-dir --peer-addr-json [--branch main] [--bind-addr --secret-key-file --allow-peer])\n\
+           ucm-daemon           Bind ONE multiplexed UCM + proof-cache QUIC endpoint (--store-dir [--bind-addr --secret-key-file --fleet-json --allow-peer --relay-url])\n\
+           ucm-push             Delta-push UCM branch (--store-dir (--peer-addr-json|--fleet-json --peer-host|--peer) [--port 9441] [--relay-url] [--branch main])\n\
+           ucm-pull             Delta-pull UCM branch (--store-dir (--peer-addr-json|--fleet-json --peer-host|--peer) [--port 9441] [--relay-url] [--branch main])\n\
            ucm-remote-exec      Pull & verify a term's NFD1 + .npkg v3 closure over Iroh QUIC + 4 KiB Bao (--term <path|#hash>, execution_admitted=false)\n\
            ucm-remote-compute   Pull & verify closure over QUIC + Bao (--verify-only [--execd-socket <PATH>]); Gate-17 RX requires policy API\n\
-           ucm-cache-sync       Sync NPC1 proof/fuzz/test cache over QUIC + Bao (serve|pull [--bind-addr --secret-key-file --allow-peer])\n\
+           ucm-cache-sync       Sync NPC1 proof/fuzz/test cache over QUIC + Bao (serve|pull [--fleet-json --peer-host|--peer] [--port 9441] [--relay-url])\n\
            ucm-keygen           Generate CSPRNG Ed25519 SecretKey with 0600 mode (--out <key.hex> [--force] [--json])\n\
-           ucm-health           Query live UCM sync/cache server health & metrics over QUIC (--peer-addr-json <FILE|JSON> [--cache-server] [--json])\n\n\
+           ucm-health           Query live UCM sync/cache server health & metrics over QUIC (--peer-addr-json|--fleet-json --peer-host|--peer [--cache-server] [--json])\n\n\
          Verification Modes (--verify-mode):\n\
            npkg         (DEFAULT) `noble-witness-check verify-npkg --require-replayed`\n\
            option-b     `noble-witness-check verify-option-b-export --nonvacuous-theorem ... --live-replay` (consumer-owned certification)\n",
@@ -3903,7 +3912,9 @@ fn assign_ucm_flag_once(
     sub: &str,
 ) -> Result<(), String> {
     if val.is_empty() {
-        return Err(format!("flag `{flag}` requires a non-empty value for `{sub}`"));
+        return Err(format!(
+            "flag `{flag}` requires a non-empty value for `{sub}`"
+        ));
     }
     if val.starts_with("--") || val == "-h" {
         return Err(format!(
@@ -4015,6 +4026,11 @@ fn finalize_ucm_serve_flags(raw: RawUcmServeFlags) -> Result<ParsedUcmServeFlags
             TransportBindProfile::AuthenticatedBind {
                 bind_addr: _,
                 allowed_peers: _,
+            }
+            | TransportBindProfile::AuthenticatedRelayBind {
+                bind_addr: _,
+                allowed_peers: _,
+                relay_url: _,
             } => UcmPushPolicy::ReadOnly,
         }
     };
@@ -4133,9 +4149,240 @@ async fn cmd_ucm_serve(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+struct RawUcmDaemonFlags {
+    store_dir: Option<String>,
+    max_requests_raw: Option<String>,
+    read_only: bool,
+    allow_push_peers: std::collections::BTreeSet<iroh::EndpointId>,
+    bind_addr_raw: Option<String>,
+    secret_key_raw: Option<String>,
+    fleet_json_raw: Option<String>,
+    relay_url_raw: Option<String>,
+    allowed_transport_peers: std::collections::BTreeSet<iroh::EndpointId>,
+}
+
+struct ParsedUcmDaemonFlags {
+    store_dir: PathBuf,
+    max_requests: Option<usize>,
+    push_policy: UcmPushPolicy,
+    secret_key_file: Option<PathBuf>,
+    bind_profile: TransportBindProfile,
+}
+
+fn apply_ucm_daemon_flag_pair(
+    raw: &mut RawUcmDaemonFlags,
+    flag: &str,
+    val: &str,
+) -> Result<bool, String> {
+    match flag {
+        "--store-dir" | "--data-dir" => {
+            assign_ucm_flag_once(&mut raw.store_dir, val, flag, "ucm-daemon")?
+        }
+        "--max-requests" => {
+            assign_ucm_flag_once(&mut raw.max_requests_raw, val, flag, "ucm-daemon")?
+        }
+        "--allow-push-peer" => {
+            push_ucm_peer_id_flag(&mut raw.allow_push_peers, val, flag, "ucm-daemon")?
+        }
+        "--bind-addr" => assign_ucm_flag_once(&mut raw.bind_addr_raw, val, flag, "ucm-daemon")?,
+        "--secret-key-file" => {
+            assign_ucm_flag_once(&mut raw.secret_key_raw, val, flag, "ucm-daemon")?
+        }
+        "--fleet-json" => assign_ucm_flag_once(&mut raw.fleet_json_raw, val, flag, "ucm-daemon")?,
+        "--relay-url" => assign_ucm_flag_once(&mut raw.relay_url_raw, val, flag, "ucm-daemon")?,
+        "--allow-peer" => {
+            push_ucm_peer_id_flag(&mut raw.allowed_transport_peers, val, flag, "ucm-daemon")?
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn finalize_ucm_daemon_flags(raw: RawUcmDaemonFlags) -> Result<ParsedUcmDaemonFlags, String> {
+    let store_dir = PathBuf::from(
+        raw.store_dir
+            .ok_or_else(|| "missing required flag `--store-dir` for `ucm-daemon`".to_string())?,
+    );
+    let max_requests = match raw.max_requests_raw {
+        Some(s) => Some(
+            s.parse::<usize>()
+                .map_err(|e| format!("invalid --max-requests `{s}`: {e}"))?,
+        ),
+        None => None,
+    };
+    if raw.read_only && !raw.allow_push_peers.is_empty() {
+        return Err(
+            "conflicting flags: `--read-only` cannot be combined with `--allow-push-peer`"
+                .to_string(),
+        );
+    }
+    let mut allowed_peers = raw.allowed_transport_peers;
+    if let Some(ref fleet_path) = raw.fleet_json_raw {
+        let registry = IrohFleetRegistry::load_from_file(Path::new(fleet_path))?;
+        allowed_peers.extend(registry.all_allowed_endpoint_ids());
+    }
+    let secret_key_file = raw.secret_key_raw.map(PathBuf::from);
+    let key_presence = if secret_key_file.is_some() {
+        SecretKeyPresence::Present
+    } else {
+        SecretKeyPresence::Absent
+    };
+    let bind_profile = parse_bind_profile_flags_with_relay(
+        raw.bind_addr_raw.as_deref(),
+        key_presence,
+        allowed_peers,
+        raw.relay_url_raw.as_deref(),
+    )?;
+    let push_policy = if raw.read_only {
+        UcmPushPolicy::ReadOnly
+    } else if !raw.allow_push_peers.is_empty() {
+        UcmPushPolicy::AllowAuthorizedPeers(raw.allow_push_peers)
+    } else {
+        match &bind_profile {
+            TransportBindProfile::LoopbackOnly => UcmPushPolicy::AllowLoopbackFastForward,
+            TransportBindProfile::AuthenticatedBind {
+                bind_addr: _,
+                allowed_peers: _,
+            }
+            | TransportBindProfile::AuthenticatedRelayBind {
+                bind_addr: _,
+                allowed_peers: _,
+                relay_url: _,
+            } => UcmPushPolicy::ReadOnly,
+        }
+    };
+    Ok(ParsedUcmDaemonFlags {
+        store_dir,
+        max_requests,
+        push_policy,
+        secret_key_file,
+        bind_profile,
+    })
+}
+
+fn parse_ucm_daemon_flags(args: &[String]) -> Result<ParsedUcmDaemonFlags, String> {
+    let mut raw = RawUcmDaemonFlags {
+        store_dir: None,
+        max_requests_raw: None,
+        read_only: false,
+        allow_push_peers: std::collections::BTreeSet::new(),
+        bind_addr_raw: None,
+        secret_key_raw: None,
+        fleet_json_raw: None,
+        relay_url_raw: None,
+        allowed_transport_peers: std::collections::BTreeSet::new(),
+    };
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--read-only" {
+            if raw.read_only {
+                return Err("duplicate flag `--read-only` for `ucm-daemon`".to_string());
+            }
+            raw.read_only = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if let Some((flag, val)) = arg.split_once('=') {
+            if apply_ucm_daemon_flag_pair(&mut raw, flag, val)? {
+                i = i.saturating_add(1);
+                continue;
+            }
+            return Err(format!("unexpected argument `{arg}` for `ucm-daemon`"));
+        }
+        let Some(val) = args.get(i.saturating_add(1)) else {
+            return match arg {
+                "--store-dir" | "--data-dir" | "--max-requests" | "--allow-push-peer"
+                | "--bind-addr" | "--secret-key-file" | "--fleet-json" | "--relay-url"
+                | "--allow-peer" => Err(format!("flag `{arg}` requires a value for `ucm-daemon`")),
+                _ => Err(format!("unexpected argument `{arg}` for `ucm-daemon`")),
+            };
+        };
+        if !apply_ucm_daemon_flag_pair(&mut raw, arg, val)? {
+            return Err(format!("unexpected argument `{arg}` for `ucm-daemon`"));
+        }
+        i = i.saturating_add(2);
+    }
+    finalize_ucm_daemon_flags(raw)
+}
+
+async fn cmd_ucm_daemon(args: &[String]) -> Result<(), String> {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        println!(
+            "Usage: noble-iroh-store ucm-daemon --store-dir <DIR> [--bind-addr <IP:PORT>] \
+             [--secret-key-file <PATH>] [--fleet-json <PATH>] [--allow-peer <ID>...] \
+             [--read-only | --allow-push-peer <ID>...] [--relay-url <URL>] [--max-requests <N>]"
+        );
+        return Ok(());
+    }
+    let ParsedUcmDaemonFlags {
+        store_dir,
+        max_requests,
+        push_policy,
+        secret_key_file,
+        bind_profile,
+    } = parse_ucm_daemon_flags(args)?;
+    let secret_key = match secret_key_file {
+        Some(ref key_path) => Some(load_secret_key_file(key_path)?),
+        None => None,
+    };
+    let server = IrohUcmMultiplexServer::bind_with_profile(
+        store_dir.clone(),
+        push_policy,
+        secret_key,
+        bind_profile,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let shutdown_listener = ShutdownListener::install();
+
+    let endpoint_addr = server.endpoint_addr();
+    let endpoint_addr_json = serde_json::to_string(&endpoint_addr).map_err(|e| e.to_string())?;
+    let info = serde_json::json!({
+        "status": "ucm_multiplex_serving",
+        "alpns": [
+            String::from_utf8_lossy(NOBLE_UCM_SYNC_ALPN),
+            String::from_utf8_lossy(NOBLE_UCM_CACHE_SYNC_ALPN),
+        ],
+        "endpoint_id": server.endpoint_id().to_string(),
+        "endpoint_addr": endpoint_addr,
+        "endpoint_addr_json": endpoint_addr_json,
+        "bind_profile": server.bind_profile().label(),
+        "push_policy": server.push_policy().label(),
+        "store_dir": store_dir.display().to_string(),
+        "max_requests": max_requests,
+        "execution_admitted": false,
+    });
+    println!(
+        "{}",
+        serde_json::to_string(&info).map_err(|e| e.to_string())?
+    );
+    io::stdout()
+        .flush()
+        .map_err(|e| format!("flush stdout failed: {e}"))?;
+
+    let mut accept_handle = server.spawn_accept_loop_bounded(max_requests);
+    let shutdown = shutdown_listener.wait();
+    tokio::pin!(shutdown);
+
+    tokio::select! {
+        _ = &mut shutdown => {
+            accept_handle.abort();
+        }
+        _ = &mut accept_handle => {}
+    }
+    server.close().await;
+    Ok(())
+}
+
 struct RawUcmClientFlags {
     store_dir: Option<String>,
     peer_raw: Option<String>,
+    peer_host: Option<String>,
+    peer_id_raw: Option<String>,
+    fleet_json_raw: Option<String>,
+    port_raw: Option<String>,
+    relay_url_raw: Option<String>,
     branch: Option<String>,
     bind_addr_raw: Option<String>,
     secret_key_raw: Option<String>,
@@ -4144,7 +4391,7 @@ struct RawUcmClientFlags {
 
 struct ParsedUcmClientFlags {
     store_dir: PathBuf,
-    peer_raw: String,
+    peer_addr: iroh::EndpointAddr,
     branch: String,
     secret_key_file: Option<PathBuf>,
     bind_profile: TransportBindProfile,
@@ -4159,6 +4406,11 @@ fn apply_ucm_client_flag_pair(
     match flag {
         "--store-dir" => assign_ucm_flag_once(&mut raw.store_dir, val, flag, sub)?,
         "--peer-addr-json" => assign_ucm_flag_once(&mut raw.peer_raw, val, flag, sub)?,
+        "--peer-host" => assign_ucm_flag_once(&mut raw.peer_host, val, flag, sub)?,
+        "--peer" => assign_ucm_flag_once(&mut raw.peer_id_raw, val, flag, sub)?,
+        "--fleet-json" => assign_ucm_flag_once(&mut raw.fleet_json_raw, val, flag, sub)?,
+        "--port" => assign_ucm_flag_once(&mut raw.port_raw, val, flag, sub)?,
+        "--relay-url" => assign_ucm_flag_once(&mut raw.relay_url_raw, val, flag, sub)?,
         "--branch" => assign_ucm_flag_once(&mut raw.branch, val, flag, sub)?,
         "--bind-addr" => assign_ucm_flag_once(&mut raw.bind_addr_raw, val, flag, sub)?,
         "--secret-key-file" => assign_ucm_flag_once(&mut raw.secret_key_raw, val, flag, sub)?,
@@ -4168,10 +4420,55 @@ fn apply_ucm_client_flag_pair(
     Ok(true)
 }
 
+fn finalize_ucm_client_flags(
+    raw: RawUcmClientFlags,
+    sub: &str,
+) -> Result<ParsedUcmClientFlags, String> {
+    let store_dir = PathBuf::from(
+        raw.store_dir
+            .ok_or_else(|| format!("missing required flag `--store-dir` for `{sub}`"))?,
+    );
+    let branch = raw.branch.unwrap_or_else(|| DEFAULT_UCM_BRANCH.to_string());
+    let udp_port = match raw.port_raw.as_deref() {
+        Some(p) => parse_udp_port_flag(p, sub)?,
+        None => DEFAULT_UCM_UDP_PORT,
+    };
+    let secret_key_file = raw.secret_key_raw.map(PathBuf::from);
+    let ResolvedFleetClientTarget {
+        peer_addr,
+        bind_profile,
+    } = resolve_fleet_client_target(
+        FleetClientPeerInput {
+            peer_addr_json: raw.peer_raw,
+            peer_host: raw.peer_host,
+            peer_id_raw: raw.peer_id_raw,
+            fleet_json_path: raw.fleet_json_raw.map(PathBuf::from),
+            udp_port,
+            bind_addr_raw: raw.bind_addr_raw,
+            has_secret_key: secret_key_file.is_some(),
+            allowed_peers: raw.allowed_peers,
+            relay_url_raw: raw.relay_url_raw,
+        },
+        sub,
+    )?;
+    Ok(ParsedUcmClientFlags {
+        store_dir,
+        peer_addr,
+        branch,
+        secret_key_file,
+        bind_profile,
+    })
+}
+
 fn parse_ucm_client_flags(args: &[String], sub: &str) -> Result<ParsedUcmClientFlags, String> {
     let mut raw = RawUcmClientFlags {
         store_dir: None,
         peer_raw: None,
+        peer_host: None,
+        peer_id_raw: None,
+        fleet_json_raw: None,
+        port_raw: None,
+        relay_url_raw: None,
         branch: None,
         bind_addr_raw: None,
         secret_key_raw: None,
@@ -4189,10 +4486,9 @@ fn parse_ucm_client_flags(args: &[String], sub: &str) -> Result<ParsedUcmClientF
         }
         let Some(val) = args.get(i.saturating_add(1)) else {
             return match arg {
-                "--store-dir" | "--peer-addr-json" | "--branch" | "--bind-addr"
-                | "--secret-key-file" | "--allow-peer" => {
-                    Err(format!("flag `{arg}` requires a value for `{sub}`"))
-                }
+                "--store-dir" | "--peer-addr-json" | "--peer-host" | "--peer" | "--fleet-json"
+                | "--port" | "--relay-url" | "--branch" | "--bind-addr" | "--secret-key-file"
+                | "--allow-peer" => Err(format!("flag `{arg}` requires a value for `{sub}`")),
                 _ => Err(format!("unexpected argument `{arg}` for `{sub}`")),
             };
         };
@@ -4201,35 +4497,13 @@ fn parse_ucm_client_flags(args: &[String], sub: &str) -> Result<ParsedUcmClientF
         }
         i = i.saturating_add(2);
     }
-    let store_dir = PathBuf::from(
-        raw.store_dir
-            .ok_or_else(|| format!("missing required flag `--store-dir` for `{sub}`"))?,
-    );
-    let peer_raw = raw
-        .peer_raw
-        .ok_or_else(|| format!("missing required flag `--peer-addr-json` for `{sub}`"))?;
-    let branch = raw
-        .branch
-        .unwrap_or_else(|| DEFAULT_UCM_BRANCH.to_string());
-    let secret_key_file = raw.secret_key_raw.map(PathBuf::from);
-    let bind_profile = parse_bind_profile_flags(
-        raw.bind_addr_raw.as_deref(),
-        secret_key_file.is_some(),
-        raw.allowed_peers,
-    )?;
-    Ok(ParsedUcmClientFlags {
-        store_dir,
-        peer_raw,
-        branch,
-        secret_key_file,
-        bind_profile,
-    })
+    finalize_ucm_client_flags(raw, sub)
 }
 
 async fn cmd_ucm_push(args: &[String]) -> Result<(), String> {
     let ParsedUcmClientFlags {
         store_dir,
-        peer_raw,
+        peer_addr,
         branch,
         secret_key_file,
         bind_profile,
@@ -4238,7 +4512,6 @@ async fn cmd_ucm_push(args: &[String]) -> Result<(), String> {
         Some(ref key_path) => Some(load_secret_key_file(key_path)?),
         None => None,
     };
-    let peer_addr = parse_peer_addr(&peer_raw)?;
 
     let report = ucm_push_over_quic_bao_with_profile(
         &store_dir,
@@ -4273,7 +4546,7 @@ async fn cmd_ucm_push(args: &[String]) -> Result<(), String> {
 async fn cmd_ucm_pull(args: &[String]) -> Result<(), String> {
     let ParsedUcmClientFlags {
         store_dir,
-        peer_raw,
+        peer_addr,
         branch,
         secret_key_file,
         bind_profile,
@@ -4282,7 +4555,6 @@ async fn cmd_ucm_pull(args: &[String]) -> Result<(), String> {
         Some(ref key_path) => Some(load_secret_key_file(key_path)?),
         None => None,
     };
-    let peer_addr = parse_peer_addr(&peer_raw)?;
 
     let report = ucm_pull_over_quic_bao_with_profile(
         &store_dir,
@@ -4374,14 +4646,18 @@ fn run_optional_ucm_npkg_witness(
                 .to_string(),
         );
     };
-    let store = noble_store_core::local_disk::LocalOfflineStore::open_existing(
-        store_dir.to_path_buf(),
-    )
-    .map_err(|e| e.to_string())?;
+    let store =
+        noble_store_core::local_disk::LocalOfflineStore::open_existing(store_dir.to_path_buf())
+            .map_err(|e| e.to_string())?;
     let npkg_bytes = store
         .get_blob(digest)
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("pulled npkg_v3_blob `{}` not found in store", digest.to_hex()))?;
+        .ok_or_else(|| {
+            format!(
+                "pulled npkg_v3_blob `{}` not found in store",
+                digest.to_hex()
+            )
+        })?;
     let view = noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes(&npkg_bytes)
         .map_err(|e| format!("structural .npkg v3 check failed: {e}"))?;
     if let Some(expected_spec) = term_spec_id {
@@ -4502,8 +4778,7 @@ async fn cmd_ucm_remote_exec(args: &[String]) -> Result<(), String> {
     let peer_addr = parse_peer_addr(&peer_raw)?;
 
     let report =
-        ucm_remote_exec_over_quic_bao(&store_dir, peer_addr, &branch, &term_selector, mode)
-            .await?;
+        ucm_remote_exec_over_quic_bao(&store_dir, peer_addr, &branch, &term_selector, mode).await?;
     let witness_check = run_optional_ucm_npkg_witness(
         args,
         &store_dir,
@@ -4650,6 +4925,11 @@ fn cmd_ucm_keygen(args: &[String]) -> Result<(), String> {
 
 struct RawUcmHealthFlags {
     peer_raw: Option<String>,
+    peer_host: Option<String>,
+    peer_id_raw: Option<String>,
+    fleet_json_raw: Option<String>,
+    port_raw: Option<String>,
+    relay_url_raw: Option<String>,
     cache_server: bool,
     json: bool,
     bind_addr_raw: Option<String>,
@@ -4658,7 +4938,7 @@ struct RawUcmHealthFlags {
 }
 
 struct ParsedUcmHealthFlags {
-    peer_raw: String,
+    peer_addr: iroh::EndpointAddr,
     cache_server: bool,
     json: bool,
     secret_key_file: Option<PathBuf>,
@@ -4672,6 +4952,11 @@ fn apply_ucm_health_flag_pair(
 ) -> Result<bool, String> {
     match flag {
         "--peer-addr-json" => assign_ucm_flag_once(&mut raw.peer_raw, val, flag, "ucm-health")?,
+        "--peer-host" => assign_ucm_flag_once(&mut raw.peer_host, val, flag, "ucm-health")?,
+        "--peer" => assign_ucm_flag_once(&mut raw.peer_id_raw, val, flag, "ucm-health")?,
+        "--fleet-json" => assign_ucm_flag_once(&mut raw.fleet_json_raw, val, flag, "ucm-health")?,
+        "--port" => assign_ucm_flag_once(&mut raw.port_raw, val, flag, "ucm-health")?,
+        "--relay-url" => assign_ucm_flag_once(&mut raw.relay_url_raw, val, flag, "ucm-health")?,
         "--bind-addr" => assign_ucm_flag_once(&mut raw.bind_addr_raw, val, flag, "ucm-health")?,
         "--secret-key-file" => {
             assign_ucm_flag_once(&mut raw.secret_key_raw, val, flag, "ucm-health")?
@@ -4682,9 +4967,46 @@ fn apply_ucm_health_flag_pair(
     Ok(true)
 }
 
+fn finalize_ucm_health_flags(raw: RawUcmHealthFlags) -> Result<ParsedUcmHealthFlags, String> {
+    let udp_port = match raw.port_raw.as_deref() {
+        Some(p) => parse_udp_port_flag(p, "ucm-health")?,
+        None => DEFAULT_UCM_UDP_PORT,
+    };
+    let secret_key_file = raw.secret_key_raw.map(PathBuf::from);
+    let ResolvedFleetClientTarget {
+        peer_addr,
+        bind_profile,
+    } = resolve_fleet_client_target(
+        FleetClientPeerInput {
+            peer_addr_json: raw.peer_raw,
+            peer_host: raw.peer_host,
+            peer_id_raw: raw.peer_id_raw,
+            fleet_json_path: raw.fleet_json_raw.map(PathBuf::from),
+            udp_port,
+            bind_addr_raw: raw.bind_addr_raw,
+            has_secret_key: secret_key_file.is_some(),
+            allowed_peers: raw.allowed_peers,
+            relay_url_raw: raw.relay_url_raw,
+        },
+        "ucm-health",
+    )?;
+    Ok(ParsedUcmHealthFlags {
+        peer_addr,
+        cache_server: raw.cache_server,
+        json: raw.json,
+        secret_key_file,
+        bind_profile,
+    })
+}
+
 fn parse_ucm_health_flags(args: &[String]) -> Result<ParsedUcmHealthFlags, String> {
     let mut raw = RawUcmHealthFlags {
         peer_raw: None,
+        peer_host: None,
+        peer_id_raw: None,
+        fleet_json_raw: None,
+        port_raw: None,
+        relay_url_raw: None,
         cache_server: false,
         json: false,
         bind_addr_raw: None,
@@ -4719,7 +5041,8 @@ fn parse_ucm_health_flags(args: &[String]) -> Result<ParsedUcmHealthFlags, Strin
         }
         let Some(val) = args.get(i.saturating_add(1)) else {
             return match arg {
-                "--peer-addr-json" | "--bind-addr" | "--secret-key-file" | "--allow-peer" => {
+                "--peer-addr-json" | "--peer-host" | "--peer" | "--fleet-json" | "--port"
+                | "--relay-url" | "--bind-addr" | "--secret-key-file" | "--allow-peer" => {
                     Err(format!("flag `{arg}` requires a value for `ucm-health`"))
                 }
                 _ => Err(format!("unexpected argument `{arg}` for `ucm-health`")),
@@ -4730,34 +5053,21 @@ fn parse_ucm_health_flags(args: &[String]) -> Result<ParsedUcmHealthFlags, Strin
         }
         i = i.saturating_add(2);
     }
-    let peer_raw = raw
-        .peer_raw
-        .ok_or_else(|| "missing required flag `--peer-addr-json` for `ucm-health`".to_string())?;
-    let secret_key_file = raw.secret_key_raw.map(PathBuf::from);
-    let bind_profile = parse_bind_profile_flags(
-        raw.bind_addr_raw.as_deref(),
-        secret_key_file.is_some(),
-        raw.allowed_peers,
-    )?;
-    Ok(ParsedUcmHealthFlags {
-        peer_raw,
-        cache_server: raw.cache_server,
-        json: raw.json,
-        secret_key_file,
-        bind_profile,
-    })
+    finalize_ucm_health_flags(raw)
 }
 
 async fn cmd_ucm_health(args: &[String]) -> Result<(), String> {
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
         println!(
-            "Usage: noble-iroh-store ucm-health --peer-addr-json <FILE|JSON> [--cache-server] \
-             [--bind-addr <IP:PORT> --secret-key-file <PATH> --allow-peer <ID>...] [--json]"
+            "Usage: noble-iroh-store ucm-health \
+             (--peer-addr-json <FILE|JSON> | --fleet-json <PATH> --peer-host <HOST> | --peer <ID>) \
+             [--port <PORT>] [--relay-url <URL>] [--cache-server] \
+             [--bind-addr <IP:PORT>] [--secret-key-file <PATH>] [--allow-peer <ID>...] [--json]"
         );
         return Ok(());
     }
     let ParsedUcmHealthFlags {
-        peer_raw,
+        peer_addr,
         cache_server,
         json,
         secret_key_file,
@@ -4767,7 +5077,6 @@ async fn cmd_ucm_health(args: &[String]) -> Result<(), String> {
         Some(ref key_path) => Some(load_secret_key_file(key_path)?),
         None => None,
     };
-    let peer_addr = parse_peer_addr(&peer_raw)?;
     if cache_server {
         let snap =
             ucm_cache_health_over_quic_with_profile(peer_addr, secret_key, &bind_profile).await?;
@@ -4856,10 +5165,13 @@ async fn main() {
         "world-serve" => cmd_world_serve(rest).await,
         "world-reconcile" => cmd_world_reconcile(rest),
         "ucm-serve" => cmd_ucm_serve(rest).await,
+        "ucm-daemon" => cmd_ucm_daemon(rest).await,
         "ucm-push" => cmd_ucm_push(rest).await,
         "ucm-pull" => cmd_ucm_pull(rest).await,
         "ucm-remote-exec" => cmd_ucm_remote_exec(rest).await,
-        "ucm-remote-compute" => noble_iroh_store::ucm_remote_compute::cmd_ucm_remote_compute(rest).await,
+        "ucm-remote-compute" => {
+            noble_iroh_store::ucm_remote_compute::cmd_ucm_remote_compute(rest).await
+        }
         "ucm-cache-sync" => noble_iroh_store::ucm_cache_sync::cmd_ucm_cache_sync(rest).await,
         "ucm-keygen" => cmd_ucm_keygen(rest),
         "ucm-health" => cmd_ucm_health(rest).await,

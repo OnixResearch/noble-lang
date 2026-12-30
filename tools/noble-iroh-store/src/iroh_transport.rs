@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use iroh::endpoint::{presets, Connection};
-use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, TransportAddr};
 use noble_store_core::merkle_world::{
     reconcile_world_from_peer, reconcile_world_from_peer_admitting, MAX_HAMT_REACHABLE_BLOBS,
 };
@@ -81,6 +81,34 @@ pub enum TransportBindProfile {
         bind_addr: SocketAddr,
         allowed_peers: BTreeSet<EndpointId>,
     },
+    /// Explicit opt-in multi-host/LAN + pinned private relay bind requiring a persisted Ed25519
+    /// `SecretKey`, a non-empty `BTreeSet<EndpointId>` peer allowlist, and a pinned private
+    /// [`iroh::RelayUrl`] (refusing any untrusted relay URL fail-closed).
+    AuthenticatedRelayBind {
+        bind_addr: SocketAddr,
+        allowed_peers: BTreeSet<EndpointId>,
+        relay_url: RelayUrl,
+    },
+}
+
+/// Parse and validate a pinned private [`RelayUrl`] (`http://` or `https://` with non-empty host).
+pub fn parse_pinned_relay_url(raw: &str) -> Result<RelayUrl, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "{E_TRANSPORT_ADDR_FORBIDDEN}: --relay-url must be non-empty"
+        ));
+    }
+    let url: RelayUrl = trimmed.parse().map_err(|e| {
+        format!("{E_TRANSPORT_ADDR_FORBIDDEN}: invalid --relay-url `{trimmed}`: {e}")
+    })?;
+    let scheme = url.scheme();
+    if (scheme != "https" && scheme != "http") || !url.has_host() {
+        return Err(format!(
+            "{E_TRANSPORT_ADDR_FORBIDDEN}: --relay-url `{trimmed}` must use http(s) with a host"
+        ));
+    }
+    Ok(url)
 }
 
 impl TransportBindProfile {
@@ -92,7 +120,29 @@ impl TransportBindProfile {
             Self::AuthenticatedBind {
                 bind_addr: _,
                 allowed_peers,
+            }
+            | Self::AuthenticatedRelayBind {
+                bind_addr: _,
+                allowed_peers,
+                relay_url: _,
             } => allowed_peers.contains(peer_id),
+        }
+    }
+
+    /// Return the pinned private relay URL, if configured on this profile.
+    #[must_use]
+    pub fn relay_url(&self) -> Option<&RelayUrl> {
+        match self {
+            Self::LoopbackOnly
+            | Self::AuthenticatedBind {
+                bind_addr: _,
+                allowed_peers: _,
+            } => None,
+            Self::AuthenticatedRelayBind {
+                bind_addr: _,
+                allowed_peers: _,
+                relay_url,
+            } => Some(relay_url),
         }
     }
 
@@ -105,7 +155,21 @@ impl TransportBindProfile {
                 bind_addr: _,
                 allowed_peers: _,
             } => "authenticated_bind",
+            Self::AuthenticatedRelayBind {
+                bind_addr: _,
+                allowed_peers: _,
+                relay_url: _,
+            } => "authenticated_relay_bind",
         }
+    }
+
+    /// Return `true` iff `label` is a valid machine-readable [`TransportBindProfile::label`].
+    #[must_use]
+    pub fn is_valid_label(label: &str) -> bool {
+        matches!(
+            label,
+            "loopback_only" | "authenticated_bind" | "authenticated_relay_bind"
+        )
     }
 }
 
@@ -119,6 +183,11 @@ pub fn validate_bind_profile(
         TransportBindProfile::AuthenticatedBind {
             bind_addr: _,
             allowed_peers,
+        }
+        | TransportBindProfile::AuthenticatedRelayBind {
+            bind_addr: _,
+            allowed_peers,
+            relay_url: _,
         } => {
             if !has_persisted_secret_key {
                 return Err(CoreError::Transport(format!(
@@ -171,15 +240,13 @@ fn validate_loopback_transport_addrs(peer_addr: &EndpointAddr) -> Result<(), Cor
 
 fn is_forbidden_authenticated_ip(ip: std::net::IpAddr) -> bool {
     match ip {
-        std::net::IpAddr::V4(v4) => {
-            v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()
-        }
+        std::net::IpAddr::V4(v4) => v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast(),
         std::net::IpAddr::V6(v6) => {
             v6.is_unspecified()
                 || v6.is_multicast()
-                || v6.to_ipv4_mapped().is_some_and(|v4| {
-                    v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()
-                })
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast())
         }
     }
 }
@@ -187,6 +254,7 @@ fn is_forbidden_authenticated_ip(ip: std::net::IpAddr) -> bool {
 fn validate_authenticated_transport_addrs(
     peer_addr: &EndpointAddr,
     allowed_peers: &BTreeSet<EndpointId>,
+    pinned_relay: Option<&RelayUrl>,
 ) -> Result<(), CoreError> {
     if allowed_peers.is_empty() {
         return Err(CoreError::Transport(format!(
@@ -202,20 +270,27 @@ fn validate_authenticated_transport_addrs(
     }
     for addr in &peer_addr.addrs {
         match addr {
-            TransportAddr::Ip(sa)
-                if is_forbidden_authenticated_ip(sa.ip()) || sa.port() == 0 =>
-            {
+            TransportAddr::Ip(sa) if is_forbidden_authenticated_ip(sa.ip()) || sa.port() == 0 => {
                 return Err(CoreError::Transport(format!(
                     "{E_TRANSPORT_ADDR_FORBIDDEN}: authenticated profile refuses unspecified, \
                      multicast, broadcast, or port-0 peer IP `{sa}`"
                 )));
             }
             TransportAddr::Ip(_) => {}
-            TransportAddr::Relay(_) => {
-                return Err(CoreError::Transport(format!(
-                    "{E_TRANSPORT_ADDR_FORBIDDEN}: authenticated profile refuses relay URLs"
-                )));
-            }
+            TransportAddr::Relay(url) => match pinned_relay {
+                Some(expected) if url == expected => {}
+                Some(expected) => {
+                    return Err(CoreError::Transport(format!(
+                        "{E_TRANSPORT_ADDR_FORBIDDEN}: authenticated relay profile refuses \
+                         untrusted relay URL `{url}` (expected pinned `{expected}`)"
+                    )));
+                }
+                None => {
+                    return Err(CoreError::Transport(format!(
+                        "{E_TRANSPORT_ADDR_FORBIDDEN}: authenticated profile refuses relay URLs"
+                    )));
+                }
+            },
             TransportAddr::Custom(_) => {
                 return Err(CoreError::Transport(format!(
                     "{E_TRANSPORT_ADDR_FORBIDDEN}: authenticated profile refuses custom \
@@ -235,9 +310,10 @@ fn validate_authenticated_transport_addrs(
 
 /// Exhaustively validate a remote peer [`EndpointAddr`] against `profile` before dialing.
 ///
-/// Rejects empty `addrs`, `TransportAddr::Relay`, `TransportAddr::Custom`, any non-loopback IP
-/// under [`TransportBindProfile::LoopbackOnly`], and any non-allowlisted `EndpointId` under
-/// [`TransportBindProfile::AuthenticatedBind`].
+/// Rejects empty `addrs`, `TransportAddr::Custom`, any non-loopback IP under
+/// [`TransportBindProfile::LoopbackOnly`], any relay URL under `LoopbackOnly` or
+/// `AuthenticatedBind`, any non-pinned relay URL under `AuthenticatedRelayBind`, and any
+/// non-allowlisted `EndpointId` under authenticated profiles.
 pub fn validate_peer_addr_for_profile(
     peer_addr: &EndpointAddr,
     profile: &TransportBindProfile,
@@ -252,8 +328,22 @@ pub fn validate_peer_addr_for_profile(
         TransportBindProfile::AuthenticatedBind {
             bind_addr: _,
             allowed_peers,
-        } => validate_authenticated_transport_addrs(peer_addr, allowed_peers),
+        } => validate_authenticated_transport_addrs(peer_addr, allowed_peers, None),
+        TransportBindProfile::AuthenticatedRelayBind {
+            bind_addr: _,
+            allowed_peers,
+            relay_url,
+        } => validate_authenticated_transport_addrs(peer_addr, allowed_peers, Some(relay_url)),
     }
+}
+
+/// Explicit presence of a persisted Ed25519 `SecretKey` when constructing a [`TransportBindProfile`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretKeyPresence {
+    /// A persisted owner-only `SecretKey` was supplied.
+    Present,
+    /// No persisted `SecretKey` was supplied.
+    Absent,
 }
 
 /// Parse CLI `--bind-addr`, `--secret-key-file` presence, and `--allow-peer` allowlist into a
@@ -263,23 +353,56 @@ pub fn parse_bind_profile_flags(
     has_secret_key: bool,
     allowed_peers: BTreeSet<EndpointId>,
 ) -> Result<TransportBindProfile, String> {
+    let key_presence = if has_secret_key {
+        SecretKeyPresence::Present
+    } else {
+        SecretKeyPresence::Absent
+    };
+    parse_bind_profile_flags_with_relay(bind_addr_raw, key_presence, allowed_peers, None)
+}
+
+/// Parse CLI `--bind-addr`, `--secret-key-file` presence, `--allow-peer` allowlist, and optional
+/// pinned private `--relay-url` into a fail-closed [`TransportBindProfile`].
+pub fn parse_bind_profile_flags_with_relay(
+    bind_addr_raw: Option<&str>,
+    secret_key_presence: SecretKeyPresence,
+    allowed_peers: BTreeSet<EndpointId>,
+    relay_url_raw: Option<&str>,
+) -> Result<TransportBindProfile, String> {
     match bind_addr_raw {
         Some(addr_str) => {
             let bind_addr: SocketAddr = addr_str
                 .parse()
                 .map_err(|e| format!("invalid --bind-addr `{addr_str}`: {e}"))?;
-            if !has_secret_key || allowed_peers.is_empty() {
+            let has_key = matches!(secret_key_presence, SecretKeyPresence::Present);
+            if !has_key || allowed_peers.is_empty() {
                 return Err(format!(
                     "{E_TRANSPORT_AUTH_REQUIRED}: `--bind-addr` requires `--secret-key-file` and \
-                     at least one `--allow-peer`"
+                     at least one `--allow-peer` (or `--fleet-json`)"
                 ));
             }
-            Ok(TransportBindProfile::AuthenticatedBind {
-                bind_addr,
-                allowed_peers,
-            })
+            match relay_url_raw {
+                Some(relay_str) => {
+                    let relay_url = parse_pinned_relay_url(relay_str)?;
+                    Ok(TransportBindProfile::AuthenticatedRelayBind {
+                        bind_addr,
+                        allowed_peers,
+                        relay_url,
+                    })
+                }
+                None => Ok(TransportBindProfile::AuthenticatedBind {
+                    bind_addr,
+                    allowed_peers,
+                }),
+            }
         }
         None => {
+            if relay_url_raw.is_some() {
+                return Err(format!(
+                    "{E_TRANSPORT_AUTH_REQUIRED}: `--relay-url` requires `--bind-addr`, \
+                     `--secret-key-file`, and at least one allowed peer"
+                ));
+            }
             if !allowed_peers.is_empty() {
                 return Err(format!(
                     "{E_TRANSPORT_AUTH_REQUIRED}: `--allow-peer` requires `--bind-addr` and \
@@ -405,6 +528,11 @@ pub(crate) fn init_live_allowed_peers(profile: &TransportBindProfile) -> LiveAll
         TransportBindProfile::AuthenticatedBind {
             bind_addr: _,
             allowed_peers,
+        }
+        | TransportBindProfile::AuthenticatedRelayBind {
+            bind_addr: _,
+            allowed_peers,
+            relay_url: _,
         } => Some(Arc::new(RwLock::new(allowed_peers.clone()))),
     }
 }
@@ -439,33 +567,32 @@ pub(crate) fn live_bind_profile_snapshot(
     initial: &TransportBindProfile,
     live: &LiveAllowedPeers,
 ) -> TransportBindProfile {
-    match (initial, live) {
-        (TransportBindProfile::LoopbackOnly, _) => TransportBindProfile::LoopbackOnly,
-        (
-            TransportBindProfile::AuthenticatedBind {
-                bind_addr,
-                allowed_peers: _,
-            },
-            Some(lock),
-        ) => {
-            let allowed_peers = match lock.read() {
+    let read_live = |fallback: &BTreeSet<EndpointId>| -> BTreeSet<EndpointId> {
+        match live {
+            Some(lock) => match lock.read() {
                 Ok(guard) => guard.clone(),
                 Err(_) => BTreeSet::new(),
-            };
-            TransportBindProfile::AuthenticatedBind {
-                bind_addr: *bind_addr,
-                allowed_peers,
-            }
-        }
-        (
-            TransportBindProfile::AuthenticatedBind {
-                bind_addr,
-                allowed_peers,
             },
-            None,
-        ) => TransportBindProfile::AuthenticatedBind {
+            None => fallback.clone(),
+        }
+    };
+    match initial {
+        TransportBindProfile::LoopbackOnly => TransportBindProfile::LoopbackOnly,
+        TransportBindProfile::AuthenticatedBind {
+            bind_addr,
+            allowed_peers,
+        } => TransportBindProfile::AuthenticatedBind {
             bind_addr: *bind_addr,
-            allowed_peers: allowed_peers.clone(),
+            allowed_peers: read_live(allowed_peers),
+        },
+        TransportBindProfile::AuthenticatedRelayBind {
+            bind_addr,
+            allowed_peers,
+            relay_url,
+        } => TransportBindProfile::AuthenticatedRelayBind {
+            bind_addr: *bind_addr,
+            allowed_peers: read_live(allowed_peers),
+            relay_url: relay_url.clone(),
         },
     }
 }
@@ -582,7 +709,10 @@ fn resolve_keygen_destination(out_path: &Path) -> Result<(PathBuf, PathBuf, Stri
     Ok((verified_parent, dest, file_name))
 }
 
-fn verify_written_secret_key_file(dest: &Path, expected_public: &EndpointId) -> Result<(), CoreError> {
+fn verify_written_secret_key_file(
+    dest: &Path,
+    expected_public: &EndpointId,
+) -> Result<(), CoreError> {
     let raw = match read_regular_file_nofollow_owner_only(dest, 128) {
         Ok(bytes) => ZeroizingSecretBytes(bytes),
         Err(ReadOwnerOnlyError::SymlinkAttack(msg)) => {
@@ -672,10 +802,8 @@ pub fn generate_ed25519_secret_key_file(
     let overwritten = match mode {
         KeygenOverwriteMode::Overwrite => {
             let seq = next_atomic_write_seq();
-            let tmp_path = verified_parent.join(format!(
-                ".{file_name}.tmp.{}.{seq}",
-                std::process::id()
-            ));
+            let tmp_path =
+                verified_parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
             atomic_write_via_nofollow_temp_mode(
                 &tmp_path,
                 &dest,
@@ -746,10 +874,7 @@ pub(crate) type ManagedQuicConnSlot = AsyncMutex<Option<(Arc<ManagedQuicConn>, u
 
 /// Evict `managed` from `slot` iff it is still the cached connection, dropping only the cache's
 /// `Arc` so any sibling in-flight RPCs keep the connection alive until they complete.
-pub(crate) async fn evict_managed_quic_conn(
-    slot: &ManagedQuicConnSlot,
-    managed: &ManagedQuicConn,
-) {
+pub(crate) async fn evict_managed_quic_conn(slot: &ManagedQuicConnSlot, managed: &ManagedQuicConn) {
     let evicted = {
         let mut guard = slot.lock().await;
         if guard
@@ -1010,17 +1135,25 @@ pub(crate) async fn bind_endpoint_with_profile(
     profile: &TransportBindProfile,
 ) -> Result<Endpoint, CoreError> {
     validate_bind_profile(profile, secret_key.is_some())?;
-    let bind_addr = match profile {
-        TransportBindProfile::LoopbackOnly => SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+    let (bind_addr, pinned_relay) = match profile {
+        TransportBindProfile::LoopbackOnly => (SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), None),
         TransportBindProfile::AuthenticatedBind {
             bind_addr,
             allowed_peers: _,
-        } => *bind_addr,
+        } => (*bind_addr, None),
+        TransportBindProfile::AuthenticatedRelayBind {
+            bind_addr,
+            allowed_peers: _,
+            relay_url,
+        } => (*bind_addr, Some(relay_url.clone())),
     };
     let mut builder = Endpoint::builder(presets::Minimal)
         .clear_ip_transports()
         .bind_addr(bind_addr)
         .map_err(|e| CoreError::Transport(format!("iroh bind_addr `{bind_addr}` failed: {e}")))?;
+    if let Some(relay_url) = pinned_relay {
+        builder = builder.relay_mode(RelayMode::Custom(RelayMap::from(relay_url)));
+    }
     if let Some(key) = secret_key {
         builder = builder.secret_key(key);
     }
@@ -1045,6 +1178,11 @@ pub(crate) async fn bind_endpoint_with_profile(
         TransportBindProfile::AuthenticatedBind {
             bind_addr: _,
             allowed_peers: _,
+        }
+        | TransportBindProfile::AuthenticatedRelayBind {
+            bind_addr: _,
+            allowed_peers: _,
+            relay_url: _,
         } => {
             if ips.is_empty() {
                 endpoint.close().await;
@@ -1223,17 +1361,24 @@ pub(crate) async fn write_frame(
 ) -> Result<(), CoreError> {
     let len_u32 = u32::try_from(payload.len())
         .map_err(|_| CoreError::Transport("frame length overflows u32".to_string()))?;
-    send.write_all(&[status])
-        .await
-        .map_err(|e| CoreError::Transport(format!("QUIC write status failed: {}", format_error_chain(&e))))?;
-    send.write_all(&len_u32.to_be_bytes())
-        .await
-        .map_err(|e| CoreError::Transport(format!("QUIC write len failed: {}", format_error_chain(&e))))?;
-    send.write_all(payload)
-        .await
-        .map_err(|e| CoreError::Transport(format!("QUIC write payload failed: {}", format_error_chain(&e))))?;
-    send.finish()
-        .map_err(|e| CoreError::Transport(format!("QUIC finish failed: {}", format_error_chain(&e))))?;
+    send.write_all(&[status]).await.map_err(|e| {
+        CoreError::Transport(format!(
+            "QUIC write status failed: {}",
+            format_error_chain(&e)
+        ))
+    })?;
+    send.write_all(&len_u32.to_be_bytes()).await.map_err(|e| {
+        CoreError::Transport(format!("QUIC write len failed: {}", format_error_chain(&e)))
+    })?;
+    send.write_all(payload).await.map_err(|e| {
+        CoreError::Transport(format!(
+            "QUIC write payload failed: {}",
+            format_error_chain(&e)
+        ))
+    })?;
+    send.finish().map_err(|e| {
+        CoreError::Transport(format!("QUIC finish failed: {}", format_error_chain(&e)))
+    })?;
     Ok(())
 }
 
@@ -1249,10 +1394,12 @@ pub(crate) async fn read_exact_chunked(
     let mut remaining = len;
     while remaining > 0 {
         let to_read = remaining.min(READ_CHUNK_BYTES);
-        let maybe_n = recv
-            .read(&mut chunk[..to_read])
-            .await
-            .map_err(|e| CoreError::Transport(format!("QUIC chunked read failed: {}", format_error_chain(&e))))?;
+        let maybe_n = recv.read(&mut chunk[..to_read]).await.map_err(|e| {
+            CoreError::Transport(format!(
+                "QUIC chunked read failed: {}",
+                format_error_chain(&e)
+            ))
+        })?;
         match maybe_n {
             Some(0) | None => {
                 return Err(CoreError::Transport(format!(
@@ -1273,11 +1420,9 @@ pub(crate) async fn ensure_stream_eof(
     recv: &mut iroh::endpoint::RecvStream,
 ) -> Result<(), CoreError> {
     let mut extra = [0u8; 1];
-    match recv
-        .read(&mut extra)
-        .await
-        .map_err(|e| CoreError::Transport(format!("QUIC EOF check failed: {}", format_error_chain(&e))))?
-    {
+    match recv.read(&mut extra).await.map_err(|e| {
+        CoreError::Transport(format!("QUIC EOF check failed: {}", format_error_chain(&e)))
+    })? {
         None => Ok(()),
         Some(_) => Err(CoreError::Transport(
             "QUIC stream contained unexpected trailing bytes after frame".to_string(),
@@ -1290,9 +1435,12 @@ pub(crate) async fn read_bounded_payload(
     max_bytes: usize,
 ) -> Result<(u8, Vec<u8>), CoreError> {
     let mut header = [0u8; 5];
-    recv.read_exact(&mut header)
-        .await
-        .map_err(|e| CoreError::Transport(format!("QUIC read header failed: {}", format_error_chain(&e))))?;
+    recv.read_exact(&mut header).await.map_err(|e| {
+        CoreError::Transport(format!(
+            "QUIC read header failed: {}",
+            format_error_chain(&e)
+        ))
+    })?;
     let status = header[0];
     let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
     if len > max_bytes {
@@ -2102,7 +2250,12 @@ pub fn verify_bao_json_for_digest(
             expected_digest.to_hex()
         ))
     })?;
-    validate_bao_stream_bounds(total_len, chunk_count, packets.len(), verifier.chunk_count())?;
+    validate_bao_stream_bounds(
+        total_len,
+        chunk_count,
+        packets.len(),
+        verifier.chunk_count(),
+    )?;
     for packet in &packets {
         verifier.verify_chunk(packet).map_err(|e| {
             StoreError::Storage(format!(
@@ -2869,9 +3022,7 @@ fn read_execd_exact_chunked_deadline(
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                return Err(CoreError::Transport(format!(
-                    "read noble-execd {op}: {e}"
-                )));
+                return Err(CoreError::Transport(format!("read noble-execd {op}: {e}")));
             }
         }
     }
@@ -3110,12 +3261,15 @@ fn verify_cached_path_confinement(
         )));
     }
     let expected_name = format!("{}.elf", expected_artifact_blake3.to_hex());
-    let actual_name = resolved.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
-        CoreError::Transport(format!(
-            "{E_COMPUTE_REMOTE_TAMPER}: noble-execd payload_cache_path `{raw_path}` has \
+    let actual_name = resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            CoreError::Transport(format!(
+                "{E_COMPUTE_REMOTE_TAMPER}: noble-execd payload_cache_path `{raw_path}` has \
              non-UTF-8 filename"
-        ))
-    })?;
+            ))
+        })?;
     if actual_name != expected_name {
         return Err(CoreError::Transport(format!(
             "{E_COMPUTE_REMOTE_TAMPER}: noble-execd payload_cache_path filename `{actual_name}` \
@@ -3222,14 +3376,12 @@ fn run_cached_payload_bounded(cache_path: &Path, timeout: Duration) -> Result<Ve
             cache_path.display()
         ))
     })?;
-    let stdout_pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| CoreError::Transport("missing piped stdout on cached payload".to_string()))?;
-    let stderr_pipe = child
-        .stderr
-        .take()
-        .ok_or_else(|| CoreError::Transport("missing piped stderr on cached payload".to_string()))?;
+    let stdout_pipe = child.stdout.take().ok_or_else(|| {
+        CoreError::Transport("missing piped stdout on cached payload".to_string())
+    })?;
+    let stderr_pipe = child.stderr.take().ok_or_else(|| {
+        CoreError::Transport("missing piped stderr on cached payload".to_string())
+    })?;
     let out_h = match std::thread::Builder::new()
         .name("execd-stdout".to_string())
         .spawn(move || read_bounded_child_stdout(stdout_pipe, EXECD_MAX_EXEC_STDOUT_BYTES))
@@ -3328,8 +3480,11 @@ fn verify_execd_admit_payload(
     let _ = verify_execd_digest_parity("spec_id", &payload.spec_id, view.spec_id())?;
     let _ = verify_execd_digest_parity("contract_id", &payload.contract_id, view.contract_id())?;
     let _ = verify_execd_digest_parity("abi_id", &payload.abi_id, view.abi_id())?;
-    let artifact_digest =
-        verify_execd_digest_parity("artifact_blake3", &payload.artifact_blake3, view.artifact_blake3())?;
+    let artifact_digest = verify_execd_digest_parity(
+        "artifact_blake3",
+        &payload.artifact_blake3,
+        view.artifact_blake3(),
+    )?;
     let observed_exec = verify_execd_digest_parity(
         "exec_text_blake3",
         &payload.exec_text_blake3,
@@ -3468,10 +3623,9 @@ impl RemoteNativeExecBridge for ExecdUnixSocketNativeBridge {
     ) -> Result<RemoteNativeExecOutcome, CoreError> {
         verify_existing_dir_no_symlinks(&self.staging_dir)?;
         let seq = next_atomic_write_seq();
-        let staged_path = self.staging_dir.join(format!(
-            "execd-staged-{}-{seq}.npkg",
-            std::process::id()
-        ));
+        let staged_path = self
+            .staging_dir
+            .join(format!("execd-staged-{}-{seq}.npkg", std::process::id()));
         write_new_nofollow_temp_mode(&staged_path, npkg_bytes, Some(0o600))
             .map_err(CoreError::Transport)?;
         let _temp_guard = TempFileGuard {
@@ -3502,12 +3656,8 @@ impl RemoteNativeExecBridge for ExecdUnixSocketNativeBridge {
                 )));
             }
         };
-        let (header_digest, observed_exec, artifact_digest) = verify_execd_admit_payload(
-            &payload,
-            npkg_bytes,
-            expected_exec_text_blake3,
-            self.mode,
-        )?;
+        let (header_digest, observed_exec, artifact_digest) =
+            verify_execd_admit_payload(&payload, npkg_bytes, expected_exec_text_blake3, self.mode)?;
         let cache_path = validate_cached_executable_path(
             &payload.payload_cache_path,
             &self.cache_root,
@@ -3535,7 +3685,8 @@ impl RemoteNativeExecBridge for ExecdUnixSocketNativeBridge {
 /// verifying zero ancestor symlinks, hardened socket permissions, schema parity, `status == "ok"`,
 /// and duplicate-key rejection.
 pub fn query_execd_health(socket_path: &Path) -> Result<serde_json::Value, CoreError> {
-    let resp = send_execd_rpc_request(socket_path, EXECD_DEFAULT_TIMEOUT, &ExecdRpcRequest::Health)?;
+    let resp =
+        send_execd_rpc_request(socket_path, EXECD_DEFAULT_TIMEOUT, &ExecdRpcRequest::Health)?;
     match resp {
         ExecdRpcResponse::Health(health) => {
             if health.schema != EXECD_RPC_SCHEMA {

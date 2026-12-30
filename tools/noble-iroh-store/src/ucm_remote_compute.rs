@@ -23,7 +23,9 @@ use noble_embed::spec_hotswap::{
     E_SPEC_HOTSWAP_ABI_MISMATCH, E_SPEC_HOTSWAP_CONTRACT_MISMATCH, E_SPEC_HOTSWAP_FUEL_WIDENED,
     E_SPEC_HOTSWAP_SPEC_ID_MISMATCH, E_SPEC_HOTSWAP_STACK_WIDENED,
 };
-use noble_store_core::core::{reject_duplicate_json_keys, Blake3Hex32, CoreError, MAX_BUNDLE_BYTES};
+use noble_store_core::core::{
+    reject_duplicate_json_keys, Blake3Hex32, CoreError, MAX_BUNDLE_BYTES,
+};
 use noble_store_core::local_disk::UcmBranchName;
 use noble_store_core::ucm_namespace::UcmPath;
 use noble_verify_core::lean_kernel_nostd::{
@@ -50,9 +52,7 @@ use crate::iroh_transport::{
     E_TRANSPORT_AUTH_REQUIRED, E_TRANSPORT_PEER_UNAUTHORIZED, MAX_CONCURRENT_CONNS_PER_PEER,
     MAX_PEER_NODE_CONCURRENT_CONNS, MAX_PEER_NODE_CONCURRENT_STREAMS, MAX_STREAMS_PER_PEER,
 };
-use crate::ucm_sync::{
-    ucm_remote_exec_over_quic_bao, RemoteExecMode, DEFAULT_UCM_BRANCH,
-};
+use crate::ucm_sync::{ucm_remote_exec_over_quic_bao, RemoteExecMode, DEFAULT_UCM_BRANCH};
 
 /// ALPN protocol identifier for live Gate-17 verified remote compute & continuation teleport.
 pub const NOBLE_UCM_COMPUTE_ALPN: &[u8] = b"noble-ucm-compute/v1";
@@ -100,8 +100,7 @@ pub const MAX_CLI_PEER_ADDR_JSON_BYTES: usize = 64 * 1024;
 pub const REMOTE_COMPUTE_WX_BACKEND: &str = "simulated_revocable_wx_port";
 
 /// Honest step transition identifier reported in [`TeleportResumeAck::step_transition_kind`].
-pub const REMOTE_COMPUTE_STEP_TRANSITION_KIND: &str =
-    "deterministic_reference_gated_by_spechandle";
+pub const REMOTE_COMPUTE_STEP_TRANSITION_KIND: &str = "deterministic_reference_gated_by_spechandle";
 
 /// Wire frame kind byte for `TeleportContinuation` requests.
 pub const COMPUTE_REQ_KIND_TELEPORT: u8 = 0x01;
@@ -249,10 +248,7 @@ pub struct ContinuationBinding<'a> {
     pub term_path: &'a str,
 }
 
-fn compute_continuation_tag(
-    body_56: &[u8; 56],
-    binding: &ContinuationBinding<'_>,
-) -> [u8; 8] {
+fn compute_continuation_tag(body_56: &[u8; 56], binding: &ContinuationBinding<'_>) -> [u8; 8] {
     let ContinuationBinding {
         mac_key,
         spec_id,
@@ -533,9 +529,8 @@ fn validate_token_header(
             "{E_CONT_INVALID_TOKEN}: unsupported continuation version {version}"
         ));
     }
-    let isa_origin = ContinuationIsaTag::from_u8(raw[5]).map_err(|code| {
-        format!("{code}: unsupported continuation isa_origin_tag {}", raw[5])
-    })?;
+    let isa_origin = ContinuationIsaTag::from_u8(raw[5])
+        .map_err(|code| format!("{code}: unsupported continuation isa_origin_tag {}", raw[5]))?;
     let state_flags = raw[6];
     if state_flags != LINEAR_CONT_STATE_SUSPENDED {
         return Err(format!(
@@ -774,7 +769,9 @@ impl LinearContinuationTable {
                 "{E_CONT_CAPACITY_EXCEEDED}: continuation table reached {MAX_TRACKED_CONTINUATIONS}"
             ));
         }
-        let _ = self.entries.insert(key, ContinuationLifecycleState::Running);
+        let _ = self
+            .entries
+            .insert(key, ContinuationLifecycleState::Running);
         Ok(())
     }
 
@@ -813,7 +810,8 @@ impl LinearContinuationTable {
                 ));
             }
         }
-        let token = LinearContinuationToken::mint(binding, isa_origin, step_index, acc0, acc1, nonce);
+        let token =
+            LinearContinuationToken::mint(binding, isa_origin, step_index, acc0, acc1, nonce);
         let token_digest = compute_token_digest_32(&token.to_bytes());
         let _ = self
             .entries
@@ -1396,7 +1394,10 @@ fn validate_upgrade_bundle_non_widening(
     slot: &AdmittedRemoteComputeSlot,
     bundle: &RemoteComputeAdmissionBundle<'_>,
 ) -> Result<(), String> {
-    if !ct_root_eq(bundle.expected_spec_id.as_bytes(), slot.handle.spec_id().as_bytes()) {
+    if !ct_root_eq(
+        bundle.expected_spec_id.as_bytes(),
+        slot.handle.spec_id().as_bytes(),
+    ) {
         return Err(format!(
             "{E_SPEC_HOTSWAP_SPEC_ID_MISMATCH}: upgrade bundle spec_id disagrees with active handle"
         ));
@@ -1780,10 +1781,7 @@ pub fn compute_teleport_ack_digest(inputs: &TeleportAckDigestInputs<'_>) -> Blak
 // Live 2-Peer Iroh QUIC Continuation Teleport Server & Client (`IrohUcmComputePeer`)
 // ---------------------------------------------------------------------------
 
-fn live_source_allows_peer(
-    lock: &Arc<RwLock<BTreeSet<EndpointId>>>,
-    peer_id: &EndpointId,
-) -> bool {
+fn live_source_allows_peer(lock: &Arc<RwLock<BTreeSet<EndpointId>>>, peer_id: &EndpointId) -> bool {
     match lock.read() {
         Ok(guard) => guard.contains(peer_id),
         Err(_) => false,
@@ -2185,9 +2183,34 @@ fn validate_target_peer_for_live_compute_profile(
                 .map_err(|e| e.to_string())
         }
         (
+            TransportBindProfile::AuthenticatedRelayBind {
+                bind_addr,
+                allowed_peers: _,
+                relay_url,
+            },
+            Some(lock),
+        ) => {
+            let current = lock
+                .read()
+                .map_err(|_| "allowed_peers lock poisoned".to_string())?
+                .clone();
+            let live_profile = TransportBindProfile::AuthenticatedRelayBind {
+                bind_addr: *bind_addr,
+                allowed_peers: current,
+                relay_url: relay_url.clone(),
+            };
+            validate_peer_addr_for_profile(target_peer_addr, &live_profile)
+                .map_err(|e| e.to_string())
+        }
+        (
             TransportBindProfile::AuthenticatedBind {
                 bind_addr: _,
                 allowed_peers: _,
+            }
+            | TransportBindProfile::AuthenticatedRelayBind {
+                bind_addr: _,
+                allowed_peers: _,
+                relay_url: _,
             },
             None,
         ) => validate_peer_addr_for_profile(target_peer_addr, profile).map_err(|e| e.to_string()),
@@ -2203,6 +2226,11 @@ fn validate_target_peer_for_compute_profile(
         TransportBindProfile::AuthenticatedBind {
             bind_addr: _,
             allowed_peers: _,
+        }
+        | TransportBindProfile::AuthenticatedRelayBind {
+            bind_addr: _,
+            allowed_peers: _,
+            relay_url: _,
         } => validate_peer_addr_for_profile(target_peer_addr, profile).map_err(|e| e.to_string()),
     }
 }
@@ -2368,7 +2396,11 @@ fn verify_teleport_ack_metadata(
 
 fn parse_ack_native_exec_digest(ack: &TeleportResumeAck) -> Result<Option<Blake3Hex32>, String> {
     let is_simulated = ack.wx_backend == REMOTE_COMPUTE_WX_BACKEND;
-    match (is_simulated, ack.native_rx_invoked, &ack.native_execution_digest_hex) {
+    match (
+        is_simulated,
+        ack.native_rx_invoked,
+        &ack.native_execution_digest_hex,
+    ) {
         (true, false, None) => Ok(None),
         (false, _, Some(hex)) => Ok(Some(Blake3Hex32::parse_hex(hex).map_err(|e| {
             format!(
@@ -2396,8 +2428,7 @@ fn verify_teleport_ack_fields(
             "{E_COMPUTE_REMOTE_TAMPER}: TeleportResumeAck npkg_blake3_hex disagrees with sent .npkg"
         ));
     }
-    let art_digest =
-        Blake3Hex32::parse_hex(&ack.artifact_blake3_hex).map_err(|e| e.to_string())?;
+    let art_digest = Blake3Hex32::parse_hex(&ack.artifact_blake3_hex).map_err(|e| e.to_string())?;
     if let OwnedRemoteComputeAuth::ProofReplayWithOptionalPins {
         expected_spec_id: _,
         expected_exec_text_blake3: _,
@@ -2456,9 +2487,8 @@ async fn read_compute_request_frame(
         ));
     }
     let len_u32 = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
-    let len = usize::try_from(len_u32).map_err(|_| {
-        format!("{E_COMPUTE_WIRE_LIMIT_EXCEEDED}: request length overflows usize")
-    })?;
+    let len = usize::try_from(len_u32)
+        .map_err(|_| format!("{E_COMPUTE_WIRE_LIMIT_EXCEEDED}: request length overflows usize"))?;
     if len > MAX_COMPUTE_WIRE_REQ_BYTES {
         return Err(format!(
             "{E_COMPUTE_WIRE_LIMIT_EXCEEDED}: request {len} bytes exceeds cap \
@@ -2615,7 +2645,14 @@ async fn serve_compute_connection(
         accepted_streams = accepted_streams.saturating_add(1);
         match acquire_stream_permits_and_reserve(&ctx, remote_id, &shutdown_tx) {
             StreamPermitOutcome::Acquired(permits) => {
-                spawn_compute_stream_task(&mut stream_tasks, &ctx, remote_id, accepted.0, accepted.1, permits);
+                spawn_compute_stream_task(
+                    &mut stream_tasks,
+                    &ctx,
+                    remote_id,
+                    accepted.0,
+                    accepted.1,
+                    permits,
+                );
             }
             StreamPermitOutcome::Saturated => continue,
             StreamPermitOutcome::MaxRequestsReached => break,
@@ -2666,10 +2703,7 @@ async fn read_and_decode_compute_request(
         .map_err(|err| format!("{E_COMPUTE_REMOTE_TAMPER}: malformed compute request JSON: {err}"))
 }
 
-async fn write_compute_err_frame_bounded(
-    send: &mut iroh::endpoint::SendStream,
-    err: &str,
-) {
+async fn write_compute_err_frame_bounded(send: &mut iroh::endpoint::SendStream, err: &str) {
     let capped = truncate_utf8_bytes(err, MAX_COMPUTE_ERR_PAYLOAD_BYTES);
     write_compute_frame_and_flush(send, COMPUTE_RESP_STATUS_ERR, capped.as_bytes()).await;
 }
@@ -2899,9 +2933,7 @@ fn prevalidate_continuation_readonly(
     let raw_token = decode_token_hex_64(token_hex)?;
     let binding = policy.continuation_binding();
     let verified = LinearContinuationToken::decode_verified(&raw_token, &binding)?;
-    let effective_fuel_bound = policy
-        .fuel_bound
-        .min(policy.callee_contract.max_insn_bound);
+    let effective_fuel_bound = policy.fuel_bound.min(policy.callee_contract.max_insn_bound);
     validate_step_range(verified.step_index(), target_steps, effective_fuel_bound)?;
     let token_digest = compute_token_digest_32(&raw_token);
     let guard = cont_table
@@ -2954,7 +2986,10 @@ fn invoke_optional_native_bridge(
             step_delta,
         )
         .map_err(|e| e.to_string())?;
-    if !ct_root_eq(&outcome.observed_exec_text_blake3, expected_exec_text_blake3) {
+    if !ct_root_eq(
+        &outcome.observed_exec_text_blake3,
+        expected_exec_text_blake3,
+    ) {
         return Err(format!(
             "{E_COMPUTE_REMOTE_TAMPER}: native exec bridge observed_exec_text_blake3 mismatch"
         ));
