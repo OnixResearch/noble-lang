@@ -21,10 +21,11 @@ use noble_store_core::fs_slot::{
     ReadOwnerOnlyError,
 };
 use noble_store_core::local_disk::{
-    acquire_store_gc_shared_barrier, collect_all_store_gc_roots, gc_unreferenced_blobs,
-    write_ucm_branch_head_cas, AtomicWorldRootRef, DataDirLayout, DiskBlobStore, DiskDocIndex,
+    acquire_store_gc_shared_barrier, collect_all_store_gc_roots,
+    collect_all_store_gc_roots_with_policy, gc_unreferenced_blobs, write_ucm_branch_head_cas,
+    AtomicWorldRootRef, DataDirLayout, DiskBlobStore, DiskDocIndex, GcExecutionMode,
     LocalOfflineStore, ProofCacheRootLock, ShardedDiskBlobStore, UcmBranchHeadLock, UcmBranchName,
-    WorldStoreLock,
+    UcmGcHistoryPolicy, WorldStoreLock, E_GC_INVALID_HISTORY_LIMIT, MAX_UCM_GC_HISTORY_DEPTH,
 };
 use noble_store_core::merkle_world::{
     commit_world_root, insert_pareto_candidate_unadmitted, load_world_root, ParetoCandidate,
@@ -1579,4 +1580,498 @@ fn p3_4_and_p2_4_single_barrier_sublocks_and_compensating_rollback_helpers() {
 
     let _ = fs::remove_dir_all(&dir_a);
     let _ = fs::remove_dir_all(&dir_b);
+}
+
+fn store_commit_with_distinct_nfd1(
+    sharded: &mut ShardedDiskBlobStore,
+    generation: u64,
+    parent: Option<Blake3Hex32>,
+    const_val: u64,
+    tag: &str,
+) -> (Blake3Hex32, Blake3Hex32, NamespaceSnapshot) {
+    let nssa = format!(
+        "@pre has_world_token false\nfn step_{tag}(%x: i64) -> i64 {{\n  %c = const {const_val}\n  %r = i64.add %x, %c\n  ret %r\n}}\n"
+    );
+    let dag = put_store_world_prog_dag(sharded, &parse_store_world_ssa(&nssa).expect("parse nssa"))
+        .expect("put dag");
+    let dag_blob = dag.wire_blob_blake3().clone();
+    let mut terms = BTreeMap::new();
+    terms.insert(
+        UcmPath::parse("math.step").expect("path").to_string(),
+        TermBinding {
+            dag_blob: dag_blob.clone(),
+            dag_root: Blake3Hex32::from_bytes(*dag.root_digest().as_bytes()),
+            signature_digest: digest_of(&format!("sig:{tag}:{const_val}")),
+            spec_id: None,
+            npkg_v3_blob: None,
+            callee_roots: Vec::new(),
+            doc_summary: format!("commit {tag}"),
+        },
+    );
+    let snap = NamespaceSnapshot {
+        generation,
+        parent_snapshot: parent,
+        terms,
+        patches: Vec::new(),
+    };
+    let snap_digest = put_snapshot(sharded, &snap).expect("put snapshot");
+    (snap_digest, dag_blob, snap)
+}
+
+#[test]
+fn gc_keep_last_compacts_old_snapshots_and_dry_run_preserves_disk() {
+    let store_dir = temp_test_dir("keep_last_compaction");
+    let mut sharded = ShardedDiskBlobStore::open(store_dir.join("blobs")).expect("open sharded");
+
+    // Build a 6-commit chain (`c1 -> c2 -> c3 -> c4 -> c5 -> c6`) with a distinct NFD1 DAG blob
+    // per commit. Branch `main` points at `c6`; branch `release` shares `c3`.
+    let mut commits: Vec<(Blake3Hex32, Blake3Hex32, NamespaceSnapshot)> = Vec::new();
+    let mut prev: Option<Blake3Hex32> = None;
+    for gen in 0u64..6u64 {
+        let num = gen.saturating_add(1);
+        let (snap_hash, dag_blob, snap) = store_commit_with_distinct_nfd1(
+            &mut sharded,
+            gen,
+            prev.clone(),
+            num.saturating_mul(10),
+            &format!("c{num}"),
+        );
+        prev = Some(snap_hash.clone());
+        commits.push((snap_hash, dag_blob, snap));
+    }
+
+    let main_br = UcmBranchName::parse("main").expect("main");
+    let release_br = UcmBranchName::parse("release").expect("release");
+    write_ucm_branch_head_cas(&store_dir, &main_br, None, &commits[5].0).expect("write main");
+    write_ucm_branch_head_cas(&store_dir, &release_br, None, &commits[2].0).expect("write release");
+
+    let main_head_path = store_dir.join("ucm-branches").join("main.head");
+    let release_head_path = store_dir.join("ucm-branches").join("release.head");
+    let main_head_before = fs::read(&main_head_path).expect("read main.head");
+    let release_head_before = fs::read(&release_head_path).expect("read release.head");
+
+    let orphan = sharded
+        .put_blob(b"orphan-blob-alongside-shallow-compaction")
+        .expect("put orphan");
+    let stale_tmp = write_stale_tmp(
+        &store_dir.join("ucm-branches"),
+        ".release.head.tmp.99999999.4",
+    );
+
+    // Under KeepLast(2):
+    // - `main` pins commits #6 (idx 5) and #5 (idx 4) + their NFD1 blobs (4 blobs).
+    // - `release` pins commits #3 (idx 2) and #2 (idx 1) + their NFD1 blobs (4 blobs).
+    // - Commits #4 (idx 3) and #1 (idx 0) + their NFD1 blobs + `orphan` = 5 reclaimable blobs.
+    let policy = UcmGcHistoryPolicy::KeepLast(2);
+    let roots = collect_all_store_gc_roots_with_policy(&store_dir, &sharded, policy)
+        .expect("collect roots with KeepLast(2)");
+    assert_eq!(roots.len(), 8);
+    for keep_idx in [1usize, 2, 4, 5] {
+        assert!(roots.contains(&commits[keep_idx].0));
+        assert!(roots.contains(&commits[keep_idx].1));
+    }
+    for drop_idx in [0usize, 3] {
+        assert!(!roots.contains(&commits[drop_idx].0));
+        assert!(!roots.contains(&commits[drop_idx].1));
+    }
+
+    // 1. Dry-run predicts exact deletions/reclaimed_bytes while deleting ZERO files on disk.
+    let dry_report = sharded
+        .gc_store_with_policy(&store_dir, policy, GcExecutionMode::DryRun)
+        .expect("dry-run KeepLast(2)");
+    assert_eq!(dry_report.retained_blobs, 8);
+    assert_eq!(dry_report.deleted_blobs, 5);
+    assert_eq!(dry_report.stale_tmps_deleted, 1);
+    assert!(dry_report.reclaimed_bytes > 0);
+    for (snap_hash, dag_blob, _) in &commits {
+        assert!(sharded
+            .contains_blob(&BundleHash::from_digest(snap_hash.clone()))
+            .expect("dry-run preserves snap"));
+        assert!(sharded
+            .contains_blob(&BundleHash::from_digest(dag_blob.clone()))
+            .expect("dry-run preserves dag"));
+    }
+    assert!(sharded.contains_blob(&orphan).expect("dry-run preserves orphan"));
+    assert!(stale_tmp.is_file(), "dry-run must preserve stale tmp");
+
+    // 2. Real KeepLast(2) compaction matches dry-run report byte-for-byte.
+    let real_report = sharded
+        .gc_store_with_policy(&store_dir, policy, GcExecutionMode::Execute)
+        .expect("real KeepLast(2)");
+    assert_eq!(real_report, dry_report);
+
+    // Latest 2 commits on BOTH branches survive 100% readable.
+    for keep_idx in [1usize, 2, 4, 5] {
+        assert_eq!(
+            get_snapshot(&sharded, &commits[keep_idx].0).expect("kept snap readable"),
+            commits[keep_idx].2
+        );
+        assert!(sharded
+            .contains_blob(&BundleHash::from_digest(commits[keep_idx].1.clone()))
+            .expect("kept dag exists"));
+    }
+    // Older superseded commits (#4 and #1) + their DAGs + orphan + stale tmp are reclaimed.
+    for drop_idx in [0usize, 3] {
+        assert!(!sharded
+            .contains_blob(&BundleHash::from_digest(commits[drop_idx].0.clone()))
+            .expect("dropped snap gone"));
+        assert!(!sharded
+            .contains_blob(&BundleHash::from_digest(commits[drop_idx].1.clone()))
+            .expect("dropped dag gone"));
+    }
+    assert!(!sharded.contains_blob(&orphan).expect("orphan gone"));
+    assert!(!stale_tmp.exists());
+
+    // `.head` files are byte-identical (no hash rewrites, no head mutations).
+    assert_eq!(fs::read(&main_head_path).expect("read main.head after"), main_head_before);
+    assert_eq!(
+        fs::read(&release_head_path).expect("read release.head after"),
+        release_head_before
+    );
+
+    // 3. Subsequent `gc_store_all_roots` (`FullBounded`) succeeds cleanly across both shallow
+    //    boundaries without errors or extra deletions!
+    let followup = sharded
+        .gc_store_all_roots(&store_dir)
+        .expect("FullBounded GC after shallow compaction must succeed");
+    assert_eq!(followup.retained_blobs, 8);
+    assert_eq!(followup.deleted_blobs, 0);
+    assert_eq!(followup.stale_tmps_deleted, 0);
+    assert_eq!(followup.reclaimed_bytes, 0);
+
+    let _ = fs::remove_dir_all(&store_dir);
+}
+
+#[test]
+fn gc_keep_last_shared_ancestor_memoization_never_truncates_shallower_branch() {
+    let store_dir = temp_test_dir("keep_last_shared_memo");
+    let mut sharded = ShardedDiskBlobStore::open(store_dir.join("blobs")).expect("open sharded");
+
+    // Shared base chain: s1 (gen 0) -> s2 (gen 1) -> s3 (gen 2).
+    let (s1, d1, _snap1) = store_commit_with_distinct_nfd1(&mut sharded, 0, None, 101, "s1");
+    let (s2, d2, snap2) =
+        store_commit_with_distinct_nfd1(&mut sharded, 1, Some(s1.clone()), 102, "s2");
+    let (s3, d3, snap3) =
+        store_commit_with_distinct_nfd1(&mut sharded, 2, Some(s2.clone()), 103, "s3");
+
+    // Branch `a-deep`: a2 (gen 4) -> a1 (gen 3) -> s3 -> s2 -> s1.
+    // Under KeepLast(3), `a-deep` walks `a2` (depth 0), `a1` (depth 1), `s3` (depth 2, rem=1),
+    // and stops before `s2`.
+    let (a1, da1, snap_a1) =
+        store_commit_with_distinct_nfd1(&mut sharded, 3, Some(s3.clone()), 104, "a1");
+    let (a2, da2, snap_a2) =
+        store_commit_with_distinct_nfd1(&mut sharded, 4, Some(a1.clone()), 105, "a2");
+
+    // Branch `b-shallow`: b1 (gen 3) -> s3 -> s2 -> s1.
+    // Under KeepLast(3), `b-shallow` walks `b1` (depth 0), `s3` (depth 1, rem=2), `s2` (depth 2).
+    // Even though `a-deep` already visited `s3`, its `cached_remaining = 1 < 2`, so `b-shallow`
+    // MUST continue through `s3` and pin `s2` + `d2`!
+    let (b1, db1, snap_b1) =
+        store_commit_with_distinct_nfd1(&mut sharded, 3, Some(s3.clone()), 106, "b1");
+
+    let br_a = UcmBranchName::parse("a-deep").expect("a-deep");
+    let br_b = UcmBranchName::parse("b-shallow").expect("b-shallow");
+    write_ucm_branch_head_cas(&store_dir, &br_a, None, &a2).expect("write a-deep");
+    write_ucm_branch_head_cas(&store_dir, &br_b, None, &b1).expect("write b-shallow");
+
+    let report = sharded
+        .gc_store_with_policy(&store_dir, UcmGcHistoryPolicy::KeepLast(3), GcExecutionMode::Execute)
+        .expect("KeepLast(3) across shared ancestor");
+    // Surviving: a2, a1, b1, s3, s2 + their 5 DAGs = 10 blobs. Dropped: s1 + d1 = 2 blobs.
+    assert_eq!(report.retained_blobs, 10);
+    assert_eq!(report.deleted_blobs, 2);
+    assert_eq!(get_snapshot(&sharded, &a2).expect("a2"), snap_a2);
+    assert_eq!(get_snapshot(&sharded, &a1).expect("a1"), snap_a1);
+    assert_eq!(get_snapshot(&sharded, &b1).expect("b1"), snap_b1);
+    assert_eq!(get_snapshot(&sharded, &s3).expect("s3"), snap3);
+    assert_eq!(get_snapshot(&sharded, &s2).expect("s2"), snap2);
+    for kept_dag in [da2, da1, db1, d3, d2] {
+        assert!(sharded
+            .contains_blob(&BundleHash::from_digest(kept_dag))
+            .expect("kept dag"));
+    }
+    assert!(!sharded
+        .contains_blob(&BundleHash::from_digest(s1))
+        .expect("s1 reclaimed"));
+    assert!(!sharded
+        .contains_blob(&BundleHash::from_digest(d1))
+        .expect("d1 reclaimed"));
+
+    let _ = fs::remove_dir_all(&store_dir);
+}
+
+#[test]
+fn gc_keep_last_rejects_zero_and_above_max() {
+    let store_dir = temp_test_dir("keep_last_invalid_limits");
+    let mut sharded = ShardedDiskBlobStore::open(store_dir.join("blobs")).expect("open sharded");
+    let canary = sharded
+        .put_blob(b"canary-must-survive-invalid-history-limit")
+        .expect("put canary");
+
+    let invalid_policies = [
+        UcmGcHistoryPolicy::KeepLast(0),
+        UcmGcHistoryPolicy::KeepLast(MAX_UCM_GC_HISTORY_DEPTH.saturating_add(1)),
+    ];
+
+    // Check both before and after ucm-branches/ exists.
+    for round in 0..2 {
+        if round == 1 {
+            let (s1, _d1, _snap1) =
+                store_commit_with_distinct_nfd1(&mut sharded, 0, None, 7, "inv");
+            let main_br = UcmBranchName::parse("main").expect("main");
+            write_ucm_branch_head_cas(&store_dir, &main_br, None, &s1).expect("write head");
+        }
+        for policy in invalid_policies {
+            let err_val = policy
+                .validated_limit()
+                .expect_err("invalid policy must fail validated_limit");
+            assert!(
+                err_val.to_string().contains(E_GC_INVALID_HISTORY_LIMIT),
+                "expected {E_GC_INVALID_HISTORY_LIMIT}, got: {err_val}"
+            );
+
+            let err_roots = collect_all_store_gc_roots_with_policy(&store_dir, &sharded, policy)
+                .expect_err("invalid policy must fail root collection");
+            assert!(
+                err_roots.to_string().contains(E_GC_INVALID_HISTORY_LIMIT),
+                "expected {E_GC_INVALID_HISTORY_LIMIT}, got: {err_roots}"
+            );
+
+            for mode in [GcExecutionMode::DryRun, GcExecutionMode::Execute] {
+                let err_gc = sharded
+                    .gc_store_with_policy(&store_dir, policy, mode)
+                    .expect_err("invalid policy must fail gc_store_with_policy");
+                assert!(
+                    err_gc.to_string().contains(E_GC_INVALID_HISTORY_LIMIT),
+                    "expected {E_GC_INVALID_HISTORY_LIMIT}, got: {err_gc}"
+                );
+            }
+            assert!(
+                sharded.contains_blob(&canary).expect("canary check"),
+                "ZERO blobs may be deleted when history limit is invalid"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&store_dir);
+}
+
+fn collect_lockfiles_recursively(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).expect("read_dir") {
+        let entry = entry.expect("dir entry");
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).expect("lstat");
+        if meta.is_dir() {
+            collect_lockfiles_recursively(&path, out);
+        } else if entry
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".lock")
+        {
+            out.push(path);
+        }
+    }
+}
+
+#[cfg(unix)]
+struct ReadOnlyDirsGuard {
+    dirs: Vec<PathBuf>,
+}
+
+#[cfg(unix)]
+impl ReadOnlyDirsGuard {
+    fn lock_tree_readonly(root: &Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut dirs = Vec::new();
+        fn gather(dir: &Path, out: &mut Vec<PathBuf>) {
+            out.push(dir.to_path_buf());
+            for entry in fs::read_dir(dir).expect("read_dir") {
+                let path = entry.expect("entry").path();
+                if fs::symlink_metadata(&path).expect("lstat").is_dir() {
+                    gather(&path, out);
+                }
+            }
+        }
+        gather(root, &mut dirs);
+        // Set children read-only before parents so traversal succeeds.
+        for dir in dirs.iter().rev() {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555))
+                .expect("chmod 0555 dir");
+        }
+        Self { dirs }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReadOnlyDirsGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Restore parents before children so every directory becomes writable again.
+        for dir in &self.dirs {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+    }
+}
+
+#[test]
+fn gc_dry_run_creates_zero_lockfiles_and_succeeds_on_readonly_store() {
+    let store_dir = temp_test_dir("dry_run_readonly_zero_locks");
+    let mut sharded = ShardedDiskBlobStore::open(store_dir.join("blobs")).expect("open sharded");
+
+    let (snap_hash, _dag_blob, _snap) =
+        store_commit_with_distinct_nfd1(&mut sharded, 0, None, 42, "ro");
+    let main_br = UcmBranchName::parse("main").expect("main");
+    write_ucm_branch_head_cas(&store_dir, &main_br, None, &snap_hash).expect("write main head");
+    let _orphan = sharded
+        .put_blob(b"orphan-blob-for-readonly-dry-run")
+        .expect("put orphan");
+    let _stale_tmp = write_stale_tmp(
+        &store_dir.join("ucm-branches"),
+        ".main.head.tmp.99999999.11",
+    );
+
+    // Strip all lockfiles written during fixture setup so the store starts with 0 lockfiles.
+    let mut setup_locks = Vec::new();
+    collect_lockfiles_recursively(&store_dir, &mut setup_locks);
+    for lock_path in setup_locks {
+        fs::remove_file(&lock_path).expect("remove setup lockfile");
+    }
+    let mut before_locks = Vec::new();
+    collect_lockfiles_recursively(&store_dir, &mut before_locks);
+    assert!(
+        before_locks.is_empty(),
+        "fixture must begin with zero lockfiles"
+    );
+
+    // 1. DryRun on a fresh lockfile-free store MUST create ZERO lockfiles!
+    let dry_fresh = sharded
+        .gc_store_with_policy(
+            &store_dir,
+            UcmGcHistoryPolicy::FullBounded,
+            GcExecutionMode::DryRun,
+        )
+        .expect("dry-run on lockfile-free store");
+    assert_eq!(dry_fresh.retained_blobs, 2);
+    assert_eq!(dry_fresh.deleted_blobs, 1);
+    assert_eq!(dry_fresh.stale_tmps_deleted, 1);
+    assert!(dry_fresh.reclaimed_bytes > 0);
+
+    let mut after_locks = Vec::new();
+    collect_lockfiles_recursively(&store_dir, &mut after_locks);
+    assert!(
+        after_locks.is_empty(),
+        "DryRun GC must create 0 lockfiles, found: {after_locks:?}"
+    );
+
+    // 2. DryRun on a `chmod 0o555` read-only store MUST succeed identically!
+    #[cfg(unix)]
+    {
+        let _ro_guard = ReadOnlyDirsGuard::lock_tree_readonly(&store_dir);
+        let ro_sharded = ShardedDiskBlobStore::open_existing(store_dir.join("blobs"))
+            .expect("open_existing on chmod 0555 store");
+        let dry_ro = ro_sharded
+            .gc_store_with_policy(
+                &store_dir,
+                UcmGcHistoryPolicy::FullBounded,
+                GcExecutionMode::DryRun,
+            )
+            .expect("DryRun GC must succeed on chmod 0555 read-only store");
+        assert_eq!(dry_ro, dry_fresh);
+        let mut ro_locks = Vec::new();
+        collect_lockfiles_recursively(&store_dir, &mut ro_locks);
+        assert!(
+            ro_locks.is_empty(),
+            "read-only DryRun GC must create 0 lockfiles, found: {ro_locks:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&store_dir);
+}
+
+#[test]
+fn gc_full_bounded_depth_enforcement_is_branch_order_independent() {
+    let store_dir = temp_test_dir("full_bounded_order_indep");
+    let blobs_dir = store_dir.join("blobs");
+    let branches_dir = store_dir.join("ucm-branches");
+    fs::create_dir_all(&blobs_dir).expect("mkdir blobs");
+    fs::create_dir_all(&branches_dir).expect("mkdir ucm-branches");
+
+    // Build a chain of MAX_UCM_GC_HISTORY_DEPTH + 1 (4097) minimal snapshots as flat blobs
+    // (fast, zero fsync overhead; ShardedDiskBlobStore reads flat blobs transparently).
+    let mut prev: Option<Blake3Hex32> = None;
+    let mut snap_exact_max: Option<Blake3Hex32> = None;
+    let mut snap_over_max: Option<Blake3Hex32> = None;
+    let total = MAX_UCM_GC_HISTORY_DEPTH.saturating_add(1);
+    for idx in 0..total {
+        let snap = NamespaceSnapshot {
+            generation: idx as u64,
+            parent_snapshot: prev.clone(),
+            terms: BTreeMap::new(),
+            patches: Vec::new(),
+        };
+        let wire = snap.encode_wire().expect("encode snap");
+        let digest = Blake3Hex32::of_bytes(&wire);
+        fs::write(blobs_dir.join(format!("{}.blob", digest.to_hex())), &wire)
+            .expect("write flat snap blob");
+        if idx.saturating_add(1) == MAX_UCM_GC_HISTORY_DEPTH {
+            snap_exact_max = Some(digest.clone());
+        }
+        if idx.saturating_add(1) == total {
+            snap_over_max = Some(digest.clone());
+        }
+        prev = Some(digest);
+    }
+    let exact_head = snap_exact_max.expect("exact max head");
+    let over_head = snap_over_max.expect("over max head");
+    let sharded = ShardedDiskBlobStore::open_existing(blobs_dir).expect("open sharded");
+
+    // Order 1: shorter valid branch (`a-exact`, len=4096) sorts BEFORE overflowing branch
+    // (`z-overflow`, len=4097). FullBounded MUST still fail closed!
+    let a_exact = branches_dir.join("a-exact.head");
+    let z_over = branches_dir.join("z-overflow.head");
+    fs::write(&a_exact, format!("{}\n", exact_head.to_hex())).expect("write a-exact");
+    fs::write(&z_over, format!("{}\n", over_head.to_hex())).expect("write z-overflow");
+    let err1 = collect_all_store_gc_roots_with_policy(
+        &store_dir,
+        &sharded,
+        UcmGcHistoryPolicy::FullBounded,
+    )
+    .expect_err("order 1 (exact before overflow) must fail closed");
+    assert!(
+        err1.to_string().contains("MAX_UCM_GC_HISTORY_DEPTH"),
+        "expected depth error in order 1, got: {err1}"
+    );
+    fs::remove_file(&a_exact).expect("rm a-exact");
+    fs::remove_file(&z_over).expect("rm z-overflow");
+
+    // Order 2: overflowing branch (`a-overflow`, len=4097) sorts BEFORE valid branch
+    // (`z-exact`, len=4096). Must fail identically!
+    let a_over = branches_dir.join("a-overflow.head");
+    let z_exact = branches_dir.join("z-exact.head");
+    fs::write(&a_over, format!("{}\n", over_head.to_hex())).expect("write a-overflow");
+    fs::write(&z_exact, format!("{}\n", exact_head.to_hex())).expect("write z-exact");
+    let err2 = collect_all_store_gc_roots_with_policy(
+        &store_dir,
+        &sharded,
+        UcmGcHistoryPolicy::FullBounded,
+    )
+    .expect_err("order 2 (overflow before exact) must fail closed");
+    assert!(
+        err2.to_string().contains("MAX_UCM_GC_HISTORY_DEPTH"),
+        "expected depth error in order 2, got: {err2}"
+    );
+    fs::remove_file(&a_over).expect("rm a-overflow");
+
+    // Removing the overflowing branch leaves exact-max (4096), which succeeds cleanly!
+    let roots = collect_all_store_gc_roots_with_policy(
+        &store_dir,
+        &sharded,
+        UcmGcHistoryPolicy::FullBounded,
+    )
+    .expect("exact MAX_UCM_GC_HISTORY_DEPTH chain must succeed");
+    assert_eq!(roots.len(), MAX_UCM_GC_HISTORY_DEPTH);
+
+    let _ = fs::remove_dir_all(&store_dir);
 }

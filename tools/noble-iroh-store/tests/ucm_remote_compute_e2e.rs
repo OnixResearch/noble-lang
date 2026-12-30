@@ -889,7 +889,7 @@ async fn test5_non_loopback_peer_addr_and_strict_cli_flag_parser() {
         npkg_bao_json: "{}".to_string(),
         target_steps: 1,
     };
-    let err_wan_rpc = send_raw_teleport_request_over_quic(wan_addr, &dummy_req)
+    let err_wan_rpc = send_raw_teleport_request_over_quic(wan_addr.clone(), &dummy_req)
         .await
         .expect_err("WAN QUIC dial must fail fast before binding");
     assert!(
@@ -999,6 +999,25 @@ async fn test5_non_loopback_peer_addr_and_strict_cli_flag_parser() {
     assert!(
         err_oversize.contains(E_COMPUTE_WIRE_LIMIT_EXCEEDED),
         "expected {E_COMPUTE_WIRE_LIMIT_EXCEEDED}, got: {err_oversize}"
+    );
+
+    // 5e: --peer-addr-json MUST be validated BEFORE contacting --execd-socket (B-P2-1).
+    let wan_addr_json = serde_json::to_string(&wan_addr).expect("serialize wan addr");
+    let err_peer_before_execd = cmd_ucm_remote_compute(&[
+        "--store-dir".to_string(),
+        "/tmp/a".to_string(),
+        "--peer-addr-json".to_string(),
+        wan_addr_json,
+        "--term".to_string(),
+        "a.b".to_string(),
+        "--execd-socket".to_string(),
+        "/nonexistent/execd.sock".to_string(),
+    ])
+    .await
+    .expect_err("WAN peer-addr must fail BEFORE execd-socket check");
+    assert!(
+        err_peer_before_execd.contains(E_COMPUTE_NON_LOOPBACK_PEER),
+        "expected {E_COMPUTE_NON_LOOPBACK_PEER} before execd socket error, got: {err_peer_before_execd}"
     );
 }
 

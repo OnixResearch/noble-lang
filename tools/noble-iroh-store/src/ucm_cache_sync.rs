@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -54,11 +54,12 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::bao_stream_verify::encode_bao_stream;
 use crate::iroh_transport::{
     bind_endpoint_with_profile, ensure_stream_eof, evict_managed_quic_conn,
-    finish_bounded_connection, load_secret_key_file, open_managed_quic_bi_stream,
-    parse_bind_profile_flags, read_bounded_payload, read_exact_chunked,
-    validate_peer_addr_for_profile, verify_bao_json_for_digest, write_frame, ManagedQuicConn,
-    PerPeerStreamGuard, PerPeerStreamLimiter, TransportBindProfile, E_TRANSPORT_PEER_UNAUTHORIZED,
-    MAX_CONCURRENT_CONNS_PER_PEER, MAX_PEER_NODE_CONCURRENT_CONNS,
+    finish_bounded_connection, init_live_allowed_peers, live_allowed_peer_count, live_allows_peer,
+    live_bind_profile_snapshot, load_secret_key_file, open_managed_quic_bi_stream,
+    parse_bind_profile_flags, read_bounded_payload, read_exact_chunked, swap_live_allowed_peers,
+    validate_peer_addr_for_profile, verify_bao_json_for_digest, write_frame, LiveAllowedPeers,
+    ManagedQuicConn, PerPeerStreamGuard, PerPeerStreamLimiter, TransportBindProfile,
+    E_TRANSPORT_PEER_UNAUTHORIZED, MAX_CONCURRENT_CONNS_PER_PEER, MAX_PEER_NODE_CONCURRENT_CONNS,
     MAX_PEER_NODE_CONCURRENT_STREAMS, MAX_STREAMS_PER_PEER,
 };
 
@@ -108,10 +109,30 @@ pub const E_CACHE_SYNC_BLOB_MISSING: &str = "E_CACHE_SYNC_BLOB_MISSING";
 const MAX_PEER_ADDR_JSON_BYTES: usize = 64 * 1024;
 const MAX_CACHE_TRACKED_PEERS: usize = 512;
 
+/// Canonical schema string for [`UcmCacheServerMetricsSnapshot`] (`GetHealth` RPC).
+pub const UCM_CACHE_HEALTH_SCHEMA: &str = "noble.ucm-health.v1";
+
+/// Live operational health & metrics snapshot returned by `GetHealth` on
+/// [`IrohUcmCacheSyncServer`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UcmCacheServerMetricsSnapshot {
+    pub schema: String,
+    pub service: String,
+    pub endpoint_id: String,
+    pub bind_mode: String,
+    pub allowed_peer_count: usize,
+    pub served_requests: u64,
+    pub rejected_unauthorized_peers: u64,
+    pub blobs_served: u64,
+    pub bytes_served: u64,
+}
+
 /// Request envelope sent over `NOBLE_UCM_CACHE_SYNC_ALPN` QUIC bi-streams.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CacheSyncWireRequest {
+    GetHealth,
     GetCacheRoot,
     FetchCacheBlobBao {
         digest_hex: String,
@@ -126,6 +147,7 @@ pub enum CacheSyncWireRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CacheSyncWireResponse {
+    Health(UcmCacheServerMetricsSnapshot),
     CacheRoot {
         root_hex: Option<String>,
     },
@@ -300,7 +322,11 @@ pub struct IrohUcmCacheSyncServer {
     endpoint: Endpoint,
     store_dir: Arc<PathBuf>,
     bind_profile: Arc<TransportBindProfile>,
-    served_requests: Arc<AtomicUsize>,
+    allowed_peers: LiveAllowedPeers,
+    served_requests: Arc<AtomicU64>,
+    rejected_unauthorized_peers: Arc<AtomicU64>,
+    blobs_served: Arc<AtomicU64>,
+    bytes_served: Arc<AtomicU64>,
 }
 
 impl IrohUcmCacheSyncServer {
@@ -324,16 +350,50 @@ impl IrohUcmCacheSyncServer {
             &profile,
         )
         .await?;
+        let allowed_peers = init_live_allowed_peers(&profile);
         Ok(Self {
             endpoint,
             store_dir: Arc::new(resolved),
             bind_profile: Arc::new(profile),
-            served_requests: Arc::new(AtomicUsize::new(0)),
+            allowed_peers,
+            served_requests: Arc::new(AtomicU64::new(0)),
+            rejected_unauthorized_peers: Arc::new(AtomicU64::new(0)),
+            blobs_served: Arc::new(AtomicU64::new(0)),
+            bytes_served: Arc::new(AtomicU64::new(0)),
         })
     }
 
-    pub fn bind_profile(&self) -> &TransportBindProfile {
-        self.bind_profile.as_ref()
+    /// Return a live up-to-date [`TransportBindProfile`] snapshot reflecting rotated allowlists.
+    #[must_use]
+    pub fn bind_profile(&self) -> TransportBindProfile {
+        live_bind_profile_snapshot(&self.bind_profile, &self.allowed_peers)
+    }
+
+    /// Atomically replace the active peer allowlist on an `AuthenticatedBind` server for
+    /// zero-downtime key rotation.
+    ///
+    /// Fails closed with `E_TRANSPORT_AUTH_REQUIRED` if the server is `LoopbackOnly` or `next`
+    /// is empty.
+    pub fn reload_allowed_peers(&self, next: BTreeSet<EndpointId>) -> Result<(), CoreError> {
+        swap_live_allowed_peers(&self.allowed_peers, next)
+    }
+
+    /// Return a live snapshot of operational health & metrics counters for this server.
+    #[must_use]
+    pub fn metrics_snapshot(&self) -> UcmCacheServerMetricsSnapshot {
+        UcmCacheServerMetricsSnapshot {
+            schema: UCM_CACHE_HEALTH_SCHEMA.to_string(),
+            service: "ucm-cache-sync".to_string(),
+            endpoint_id: self.endpoint.id().to_string(),
+            bind_mode: self.bind_profile.label().to_string(),
+            allowed_peer_count: live_allowed_peer_count(&self.allowed_peers),
+            served_requests: self.served_requests.load(Ordering::Acquire),
+            rejected_unauthorized_peers: self
+                .rejected_unauthorized_peers
+                .load(Ordering::Acquire),
+            blobs_served: self.blobs_served.load(Ordering::Acquire),
+            bytes_served: self.bytes_served.load(Ordering::Acquire),
+        }
     }
 
     pub fn endpoint_addr(&self) -> EndpointAddr {
@@ -348,7 +408,8 @@ impl IrohUcmCacheSyncServer {
         self.store_dir.as_path()
     }
 
-    pub fn served_requests(&self) -> usize {
+    #[must_use]
+    pub fn served_requests(&self) -> u64 {
         self.served_requests.load(Ordering::Acquire)
     }
 
@@ -362,9 +423,14 @@ impl IrohUcmCacheSyncServer {
     pub fn spawn_accept_loop_bounded(&self, max_requests: Option<usize>) -> JoinHandle<()> {
         let endpoint = self.endpoint.clone();
         let ctx = Arc::new(CacheAcceptShared {
+            endpoint_id: self.endpoint.id(),
             store_dir: Arc::clone(&self.store_dir),
             bind_profile: Arc::clone(&self.bind_profile),
+            allowed_peers: self.allowed_peers.clone(),
             served_requests: Arc::clone(&self.served_requests),
+            rejected_unauthorized_peers: Arc::clone(&self.rejected_unauthorized_peers),
+            blobs_served: Arc::clone(&self.blobs_served),
+            bytes_served: Arc::clone(&self.bytes_served),
             reserved_requests: Arc::new(AtomicUsize::new(0)),
             stream_sem: Arc::new(Semaphore::new(MAX_PEER_NODE_CONCURRENT_STREAMS)),
             peer_conn_limiter: PerPeerStreamLimiter::new(
@@ -427,14 +493,37 @@ impl IrohUcmCacheSyncServer {
 }
 
 struct CacheAcceptShared {
+    endpoint_id: EndpointId,
     store_dir: Arc<PathBuf>,
     bind_profile: Arc<TransportBindProfile>,
-    served_requests: Arc<AtomicUsize>,
+    allowed_peers: LiveAllowedPeers,
+    served_requests: Arc<AtomicU64>,
+    rejected_unauthorized_peers: Arc<AtomicU64>,
+    blobs_served: Arc<AtomicU64>,
+    bytes_served: Arc<AtomicU64>,
     reserved_requests: Arc<AtomicUsize>,
     stream_sem: Arc<Semaphore>,
     peer_conn_limiter: PerPeerStreamLimiter,
     peer_limiter: PerPeerStreamLimiter,
     max_requests: Option<usize>,
+}
+
+impl CacheAcceptShared {
+    fn metrics_snapshot(&self) -> UcmCacheServerMetricsSnapshot {
+        UcmCacheServerMetricsSnapshot {
+            schema: UCM_CACHE_HEALTH_SCHEMA.to_string(),
+            service: "ucm-cache-sync".to_string(),
+            endpoint_id: self.endpoint_id.to_string(),
+            bind_mode: self.bind_profile.label().to_string(),
+            allowed_peer_count: live_allowed_peer_count(&self.allowed_peers),
+            served_requests: self.served_requests.load(Ordering::Acquire),
+            rejected_unauthorized_peers: self
+                .rejected_unauthorized_peers
+                .load(Ordering::Acquire),
+            blobs_served: self.blobs_served.load(Ordering::Acquire),
+            bytes_served: self.bytes_served.load(Ordering::Acquire),
+        }
+    }
 }
 
 struct CacheStreamPermits {
@@ -478,6 +567,7 @@ fn reserve_cache_request(
 fn spawn_cache_stream_task(
     stream_tasks: &mut JoinSet<()>,
     ctx: &Arc<CacheAcceptShared>,
+    remote_id: EndpointId,
     mut send: iroh::endpoint::SendStream,
     mut recv: iroh::endpoint::RecvStream,
     permits: Arc<CacheStreamPermits>,
@@ -489,6 +579,7 @@ fn spawn_cache_stream_task(
             CACHE_SYNC_STREAM_TIMEOUT,
             handle_cache_bi_stream(
                 Arc::clone(&ctx_stream),
+                remote_id,
                 &mut send,
                 &mut recv,
                 permits,
@@ -499,8 +590,36 @@ fn spawn_cache_stream_task(
         if timed.is_err() {
             cancelled.store(true, Ordering::Release);
         }
-        ctx_stream.served_requests.fetch_add(1, Ordering::AcqRel);
     });
+}
+
+enum CacheStreamPermitResult {
+    Acquired(Arc<CacheStreamPermits>),
+    Saturated,
+    MaxRequestsReached,
+}
+
+fn acquire_cache_stream_permits(
+    ctx: &CacheAcceptShared,
+    remote_id: EndpointId,
+    shutdown_tx: &watch::Sender<bool>,
+) -> CacheStreamPermitResult {
+    let Ok(stream_permit) = Arc::clone(&ctx.stream_sem).try_acquire_owned() else {
+        return CacheStreamPermitResult::Saturated;
+    };
+    let Some(peer_guard) = ctx.peer_limiter.try_acquire(remote_id) else {
+        drop(stream_permit);
+        return CacheStreamPermitResult::Saturated;
+    };
+    if !reserve_cache_request(&ctx.reserved_requests, ctx.max_requests, shutdown_tx) {
+        drop(peer_guard);
+        drop(stream_permit);
+        return CacheStreamPermitResult::MaxRequestsReached;
+    }
+    CacheStreamPermitResult::Acquired(Arc::new(CacheStreamPermits {
+        _stream_permit: stream_permit,
+        _peer_guard: peer_guard,
+    }))
 }
 
 async fn serve_cache_connection(
@@ -513,7 +632,8 @@ async fn serve_cache_connection(
         return;
     };
     let remote_id = conn.remote_id();
-    if !ctx.bind_profile.allows_peer(&remote_id) {
+    if !live_allows_peer(&ctx.allowed_peers, &remote_id) {
+        ctx.rejected_unauthorized_peers.fetch_add(1, Ordering::AcqRel);
         conn.close(4u32.into(), E_TRANSPORT_PEER_UNAUTHORIZED.as_bytes());
         return;
     }
@@ -545,25 +665,21 @@ async fn serve_cache_connection(
                 }
             },
         };
-        accepted_streams = accepted_streams.saturating_add(1);
-        while stream_tasks.try_join_next().is_some() {}
-        let Ok(stream_permit) = Arc::clone(&ctx.stream_sem).try_acquire_owned() else {
-            continue;
-        };
-        let Some(peer_guard) = ctx.peer_limiter.try_acquire(remote_id) else {
-            drop(stream_permit);
-            continue;
-        };
-        if !reserve_cache_request(&ctx.reserved_requests, ctx.max_requests, &shutdown_tx) {
-            drop(peer_guard);
-            drop(stream_permit);
+        if !live_allows_peer(&ctx.allowed_peers, &remote_id) {
+            ctx.rejected_unauthorized_peers.fetch_add(1, Ordering::AcqRel);
+            conn.close(4u32.into(), E_TRANSPORT_PEER_UNAUTHORIZED.as_bytes());
+            drop(accepted);
             break;
         }
-        let permits = Arc::new(CacheStreamPermits {
-            _stream_permit: stream_permit,
-            _peer_guard: peer_guard,
-        });
-        spawn_cache_stream_task(&mut stream_tasks, &ctx, accepted.0, accepted.1, permits);
+        accepted_streams = accepted_streams.saturating_add(1);
+        while stream_tasks.try_join_next().is_some() {}
+        match acquire_cache_stream_permits(&ctx, remote_id, &shutdown_tx) {
+            CacheStreamPermitResult::Acquired(permits) => {
+                spawn_cache_stream_task(&mut stream_tasks, &ctx, remote_id, accepted.0, accepted.1, permits);
+            }
+            CacheStreamPermitResult::Saturated => continue,
+            CacheStreamPermitResult::MaxRequestsReached => break,
+        }
     }
     while stream_tasks.join_next().await.is_some() {}
     let shutting_down = *shutdown_rx.borrow();
@@ -572,28 +688,45 @@ async fn serve_cache_connection(
 
 async fn handle_cache_bi_stream(
     ctx: Arc<CacheAcceptShared>,
+    remote_id: EndpointId,
     send: &mut iroh::endpoint::SendStream,
     recv: &mut iroh::endpoint::RecvStream,
     permits: Arc<CacheStreamPermits>,
     cancelled: Arc<AtomicBool>,
 ) -> Result<(), CoreError> {
+    if !live_allows_peer(&ctx.allowed_peers, &remote_id) {
+        ctx.rejected_unauthorized_peers
+            .fetch_add(1, Ordering::AcqRel);
+        return write_cache_err(
+            send,
+            &format!(
+                "{E_TRANSPORT_PEER_UNAUTHORIZED}: remote peer `{remote_id}` is not in allowed_peers"
+            ),
+        )
+        .await;
+    }
+    ctx.served_requests.fetch_add(1, Ordering::AcqRel);
     let req = match read_cache_request(recv).await {
         Ok(r) => r,
         Err(msg) => return write_cache_err(send, &msg).await,
     };
-    let store_path = (*ctx.store_dir).clone();
-    let cancelled_worker = Arc::clone(&cancelled);
-    let permits_worker = Arc::clone(&permits);
-    let dispatch_res = tokio::task::spawn_blocking(move || {
-        let _keep_permits = permits_worker;
-        dispatch_cache_request(&store_path, req, &cancelled_worker)
-    })
-    .await
-    .map_err(|e| CoreError::Transport(format!("cache-sync worker join failed: {e}")))?;
+    let (resp, served_blob_bytes) = if matches!(req, CacheSyncWireRequest::GetHealth) {
+        (CacheSyncWireResponse::Health(ctx.metrics_snapshot()), None)
+    } else {
+        let store_path = (*ctx.store_dir).clone();
+        let cancelled_worker = Arc::clone(&cancelled);
+        let permits_worker = Arc::clone(&permits);
+        let dispatch_res = tokio::task::spawn_blocking(move || {
+            let _keep_permits = permits_worker;
+            dispatch_cache_request(&store_path, req, &cancelled_worker)
+        })
+        .await
+        .map_err(|e| CoreError::Transport(format!("cache-sync worker join failed: {e}")))?;
 
-    let resp = match dispatch_res {
-        Ok(r) => r,
-        Err(msg) => return write_cache_err(send, &msg).await,
+        match dispatch_res {
+            Ok(pair) => pair,
+            Err(msg) => return write_cache_err(send, &msg).await,
+        }
     };
     let resp_bytes = serde_json::to_vec(&resp)
         .map_err(|e| CoreError::Transport(format!("encode cache-sync resp failed: {e}")))?;
@@ -607,7 +740,12 @@ async fn handle_cache_bi_stream(
         )
         .await;
     }
-    write_frame(send, CACHE_SYNC_RESP_STATUS_OK, &resp_bytes).await
+    write_frame(send, CACHE_SYNC_RESP_STATUS_OK, &resp_bytes).await?;
+    if let Some(blob_len) = served_blob_bytes {
+        ctx.blobs_served.fetch_add(1, Ordering::AcqRel);
+        ctx.bytes_served.fetch_add(blob_len, Ordering::AcqRel);
+    }
+    Ok(())
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
@@ -621,32 +759,39 @@ fn dispatch_cache_request(
     store_dir: &Path,
     req: CacheSyncWireRequest,
     cancelled: &AtomicBool,
-) -> Result<CacheSyncWireResponse, String> {
+) -> Result<(CacheSyncWireResponse, Option<u64>), String> {
     check_cancelled(cancelled)?;
     match req {
+        CacheSyncWireRequest::GetHealth => Err("GetHealth handled inline".to_string()),
         CacheSyncWireRequest::GetCacheRoot => {
             let root_opt = read_cache_root_file(store_dir)?;
-            Ok(CacheSyncWireResponse::CacheRoot {
-                root_hex: root_opt.map(|d| d.to_hex()),
-            })
+            Ok((
+                CacheSyncWireResponse::CacheRoot {
+                    root_hex: root_opt.map(|d| d.to_hex()),
+                },
+                None,
+            ))
         }
         CacheSyncWireRequest::FetchCacheBlobBao { digest_hex } => {
             let digest = Blake3Hex32::parse_hex(&digest_hex).map_err(|e| e.to_string())?;
             let Some(store) = open_existing_blobs_if_present(store_dir, false)? else {
-                return Ok(CacheSyncWireResponse::NotFound);
+                return Ok((CacheSyncWireResponse::NotFound, None));
             };
             let Some(raw) = store.get_blob(&digest).map_err(|e| e.to_string())? else {
-                return Ok(CacheSyncWireResponse::NotFound);
+                return Ok((CacheSyncWireResponse::NotFound, None));
             };
+            let raw_len_u64 = u64::try_from(raw.len())
+                .map_err(|_| format!("{E_CACHE_SYNC_WIRE_LIMIT}: blob length overflows u64"))?;
             let bao_stream = encode_bao_stream(&raw).map_err(|e| e.to_string())?;
             let bao_json = serde_json::to_string(&bao_stream)
                 .map_err(|e| format!("encode Bao stream JSON: {e}"))?;
-            Ok(CacheSyncWireResponse::BlobBao { bao_json })
+            Ok((CacheSyncWireResponse::BlobBao { bao_json }, Some(raw_len_u64)))
         }
         CacheSyncWireRequest::DiffCacheBlobs {
             local_root_hex,
             have_digests,
-        } => handle_diff_cache_blobs(store_dir, local_root_hex, have_digests, cancelled),
+        } => handle_diff_cache_blobs(store_dir, local_root_hex, have_digests, cancelled)
+            .map(|r| (r, None)),
     }
 }
 
@@ -709,6 +854,37 @@ fn handle_diff_cache_blobs(
         remote_root_hex: Some(remote_root.to_hex()),
         missing_digests: missing,
     })
+}
+
+fn validate_cache_health_snapshot(
+    snap: &UcmCacheServerMetricsSnapshot,
+    expected_peer_id: &EndpointId,
+) -> Result<(), String> {
+    if snap.schema != UCM_CACHE_HEALTH_SCHEMA {
+        return Err(format!(
+            "{E_CACHE_SYNC_REMOTE_TAMPER}: GetHealth schema `{}` != `{UCM_CACHE_HEALTH_SCHEMA}`",
+            snap.schema
+        ));
+    }
+    if snap.service != "ucm-cache-sync" {
+        return Err(format!(
+            "{E_CACHE_SYNC_REMOTE_TAMPER}: GetHealth service `{}` != `ucm-cache-sync`",
+            snap.service
+        ));
+    }
+    if snap.endpoint_id != expected_peer_id.to_string() {
+        return Err(format!(
+            "{E_CACHE_SYNC_REMOTE_TAMPER}: GetHealth endpoint_id `{}` disagrees with dialed peer `{expected_peer_id}`",
+            snap.endpoint_id
+        ));
+    }
+    if !matches!(snap.bind_mode.as_str(), "loopback_only" | "authenticated_bind") {
+        return Err(format!(
+            "{E_CACHE_SYNC_REMOTE_TAMPER}: GetHealth unknown bind_mode `{}`",
+            snap.bind_mode
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -834,6 +1010,28 @@ impl IrohUcmCacheSyncClient {
         }
     }
 
+    /// Fetch the remote peer's live operational health & metrics snapshot over QUIC.
+    pub async fn get_health(&self) -> Result<UcmCacheServerMetricsSnapshot, String> {
+        let resp = self
+            .rpc(&CacheSyncWireRequest::GetHealth, MAX_CACHE_SYNC_REQ_BYTES)
+            .await?;
+        match resp {
+            CacheSyncWireResponse::Health(snap) => {
+                validate_cache_health_snapshot(&snap, &self.peer_addr.id)?;
+                Ok(snap)
+            }
+            CacheSyncWireResponse::CacheRoot { root_hex: _ }
+            | CacheSyncWireResponse::BlobBao { bao_json: _ }
+            | CacheSyncWireResponse::DiffBlobsResp {
+                remote_root_hex: _,
+                missing_digests: _,
+            }
+            | CacheSyncWireResponse::NotFound => Err(format!(
+                "{E_CACHE_SYNC_REMOTE_TAMPER}: unexpected response variant to GetHealth"
+            )),
+        }
+    }
+
     /// Fetch the remote peer's committed proof-cache HAMT root digest over QUIC.
     pub async fn get_cache_root(&self) -> Result<Option<Blake3Hex32>, String> {
         let resp = self
@@ -844,7 +1042,8 @@ impl IrohUcmCacheSyncClient {
                 root_hex: Some(hex),
             } => Ok(Some(Blake3Hex32::parse_hex(&hex).map_err(|e| e.to_string())?)),
             CacheSyncWireResponse::CacheRoot { root_hex: None } => Ok(None),
-            CacheSyncWireResponse::BlobBao { bao_json: _ }
+            CacheSyncWireResponse::Health(_)
+            | CacheSyncWireResponse::BlobBao { bao_json: _ }
             | CacheSyncWireResponse::DiffBlobsResp {
                 remote_root_hex: _,
                 missing_digests: _,
@@ -874,7 +1073,8 @@ impl IrohUcmCacheSyncClient {
                 Ok(Some(verified))
             }
             CacheSyncWireResponse::NotFound => Ok(None),
-            CacheSyncWireResponse::CacheRoot { root_hex: _ }
+            CacheSyncWireResponse::Health(_)
+            | CacheSyncWireResponse::CacheRoot { root_hex: _ }
             | CacheSyncWireResponse::DiffBlobsResp {
                 remote_root_hex: _,
                 missing_digests: _,
@@ -1576,6 +1776,27 @@ pub async fn sync_proof_cache_over_quic_bao_with_profile(
 
     let outcome = sync_proof_cache_with_client(resolved_store, Arc::clone(&client)).await;
     close_client_arc(client).await;
+    outcome
+}
+
+/// Query a live [`IrohUcmCacheSyncServer`]'s operational health & metrics snapshot over loopback.
+pub async fn ucm_cache_health_over_quic(
+    peer_addr: EndpointAddr,
+) -> Result<UcmCacheServerMetricsSnapshot, String> {
+    ucm_cache_health_over_quic_with_profile(peer_addr, None, &TransportBindProfile::LoopbackOnly)
+        .await
+}
+
+/// Query a live [`IrohUcmCacheSyncServer`]'s operational health & metrics snapshot over QUIC using
+/// an explicit [`TransportBindProfile`] and optional persisted Ed25519 `SecretKey`.
+pub async fn ucm_cache_health_over_quic_with_profile(
+    peer_addr: EndpointAddr,
+    secret_key: Option<SecretKey>,
+    profile: &TransportBindProfile,
+) -> Result<UcmCacheServerMetricsSnapshot, String> {
+    let client = IrohUcmCacheSyncClient::bind_with_profile(peer_addr, secret_key, profile).await?;
+    let outcome = client.get_health().await;
+    client.close().await;
     outcome
 }
 

@@ -33,8 +33,9 @@ use noble_iroh_store::gossip_mesh::{
     GossipMeshConfig, GossipMeshNode, PeerExchangePolicy, SubscribedSpecBinding,
 };
 use noble_iroh_store::iroh_transport::{
-    load_secret_key_file, parse_bind_profile_flags, sync_world_over_quic_bao, IrohPeerNode,
-    IrohRemoteClient, IrohWorldSyncServer, TransportBindProfile, NOBLE_WORLD_MERKLE_ALPN,
+    generate_ed25519_secret_key_file, load_secret_key_file, parse_bind_profile_flags,
+    sync_world_over_quic_bao, IrohPeerNode, IrohRemoteClient, IrohWorldSyncServer, KeygenOutcome,
+    KeygenOverwriteMode, TransportBindProfile, NOBLE_WORLD_MERKLE_ALPN,
 };
 use noble_iroh_store::mantle_adapter::{MantleFsStore, MantleStoreConfig};
 use noble_iroh_store::mantle_compat::{
@@ -47,10 +48,11 @@ use noble_iroh_store::spec_resolver::{
 };
 use noble_iroh_store::storage_port::SlotStoragePort;
 use noble_iroh_store::store_bridge::{export_store_bridge, StoreBridgeExportReport};
+use noble_iroh_store::ucm_cache_sync::ucm_cache_health_over_quic_with_profile;
 use noble_iroh_store::ucm_sync::{
-    ucm_pull_over_quic_bao_with_profile, ucm_push_over_quic_bao_with_profile,
-    ucm_remote_exec_over_quic_bao, IrohUcmSyncServer, RemoteExecMode, UcmPushPolicy,
-    DEFAULT_UCM_BRANCH, E_UCM_REMOTE_TAMPER, NOBLE_UCM_SYNC_ALPN,
+    ucm_health_over_quic_with_profile, ucm_pull_over_quic_bao_with_profile,
+    ucm_push_over_quic_bao_with_profile, ucm_remote_exec_over_quic_bao, IrohUcmSyncServer,
+    RemoteExecMode, UcmPushPolicy, DEFAULT_UCM_BRANCH, E_UCM_REMOTE_TAMPER, NOBLE_UCM_SYNC_ALPN,
 };
 use noble_iroh_store::witness_adapter::{
     default_witness_checker_digest, NpkgPubkeySource, NpkgWitnessConfig, SubprocessNpkgVerifier,
@@ -96,8 +98,10 @@ fn print_usage() {
            ucm-push             Delta-push UCM branch (--store-dir --peer-addr-json [--branch main] [--secret-key-file <PATH>] [--bind-addr --allow-peer])\n\
            ucm-pull             Delta-pull UCM branch (--store-dir --peer-addr-json [--branch main] [--bind-addr --secret-key-file --allow-peer])\n\
            ucm-remote-exec      Pull & verify a term's NFD1 + .npkg v3 closure over Iroh QUIC + 4 KiB Bao (--term <path|#hash>, execution_admitted=false)\n\
-           ucm-remote-compute   Pull & verify a term's closure over live Iroh QUIC + 4 KiB Bao (--verify-only); Gate-17 RX requires consumer policy API\n\
-           ucm-cache-sync       Sync NPC1 proof/fuzz/test cache over QUIC + Bao (serve|pull [--bind-addr --secret-key-file --allow-peer])\n\n\
+           ucm-remote-compute   Pull & verify closure over QUIC + Bao (--verify-only [--execd-socket <PATH>]); Gate-17 RX requires policy API\n\
+           ucm-cache-sync       Sync NPC1 proof/fuzz/test cache over QUIC + Bao (serve|pull [--bind-addr --secret-key-file --allow-peer])\n\
+           ucm-keygen           Generate CSPRNG Ed25519 SecretKey with 0600 mode (--out <key.hex> [--force] [--json])\n\
+           ucm-health           Query live UCM sync/cache server health & metrics over QUIC (--peer-addr-json <FILE|JSON> [--cache-server] [--json])\n\n\
          Verification Modes (--verify-mode):\n\
            npkg         (DEFAULT) `noble-witness-check verify-npkg --require-replayed`\n\
            option-b     `noble-witness-check verify-option-b-export --nonvacuous-theorem ... --live-replay` (consumer-owned certification)\n",
@@ -4543,6 +4547,275 @@ async fn cmd_ucm_remote_exec(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+struct ParsedUcmKeygenFlags {
+    out_path: PathBuf,
+    force: bool,
+    json: bool,
+}
+
+fn parse_ucm_keygen_flags(args: &[String]) -> Result<ParsedUcmKeygenFlags, String> {
+    let mut out_raw: Option<String> = None;
+    let mut force = false;
+    let mut json = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--force" {
+            if force {
+                return Err("duplicate flag `--force` for `ucm-keygen`".to_string());
+            }
+            force = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if arg == "--json" {
+            if json {
+                return Err("duplicate flag `--json` for `ucm-keygen`".to_string());
+            }
+            json = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if let Some((flag, val)) = arg.split_once('=') {
+            if flag == "--out" {
+                assign_ucm_flag_once(&mut out_raw, val, "--out", "ucm-keygen")?;
+                i = i.saturating_add(1);
+                continue;
+            }
+            return Err(format!("unexpected argument `{arg}` for `ucm-keygen`"));
+        }
+        if arg == "--out" {
+            let val = args
+                .get(i.saturating_add(1))
+                .ok_or_else(|| "flag `--out` requires a value for `ucm-keygen`".to_string())?;
+            assign_ucm_flag_once(&mut out_raw, val, "--out", "ucm-keygen")?;
+            i = i.saturating_add(2);
+            continue;
+        }
+        return Err(format!("unexpected argument `{arg}` for `ucm-keygen`"));
+    }
+    let out_path = PathBuf::from(
+        out_raw.ok_or_else(|| "missing required flag `--out` for `ucm-keygen`".to_string())?,
+    );
+    Ok(ParsedUcmKeygenFlags {
+        out_path,
+        force,
+        json,
+    })
+}
+
+fn cmd_ucm_keygen(args: &[String]) -> Result<(), String> {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        println!(
+            "Usage: noble-iroh-store ucm-keygen --out <key.hex> [--force] [--json]\n\
+             Generates a CSPRNG Ed25519 SecretKey (64 hex + newline) with mode 0600 via O_NOFOLLOW."
+        );
+        return Ok(());
+    }
+    let ParsedUcmKeygenFlags {
+        out_path,
+        force,
+        json,
+    } = parse_ucm_keygen_flags(args)?;
+    let overwrite_mode = if force {
+        KeygenOverwriteMode::Overwrite
+    } else {
+        KeygenOverwriteMode::FailIfExists
+    };
+    let KeygenOutcome {
+        endpoint_id,
+        key_fingerprint_blake3: pubkey_blake3,
+        overwritten,
+    } = generate_ed25519_secret_key_file(&out_path, overwrite_mode).map_err(|e| e.to_string())?;
+    if json {
+        let out = serde_json::json!({
+            "status": "ucm_keygen_created",
+            "out_path": out_path.display().to_string(),
+            "endpoint_id": endpoint_id.to_string(),
+            "pubkey_blake3": pubkey_blake3,
+            "mode": "0600",
+            "overwritten": overwritten,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("endpoint_id={endpoint_id}");
+        println!("pubkey_blake3={pubkey_blake3}");
+        println!("out_path={}", out_path.display());
+    }
+    Ok(())
+}
+
+struct RawUcmHealthFlags {
+    peer_raw: Option<String>,
+    cache_server: bool,
+    json: bool,
+    bind_addr_raw: Option<String>,
+    secret_key_raw: Option<String>,
+    allowed_peers: std::collections::BTreeSet<iroh::EndpointId>,
+}
+
+struct ParsedUcmHealthFlags {
+    peer_raw: String,
+    cache_server: bool,
+    json: bool,
+    secret_key_file: Option<PathBuf>,
+    bind_profile: TransportBindProfile,
+}
+
+fn apply_ucm_health_flag_pair(
+    raw: &mut RawUcmHealthFlags,
+    flag: &str,
+    val: &str,
+) -> Result<bool, String> {
+    match flag {
+        "--peer-addr-json" => assign_ucm_flag_once(&mut raw.peer_raw, val, flag, "ucm-health")?,
+        "--bind-addr" => assign_ucm_flag_once(&mut raw.bind_addr_raw, val, flag, "ucm-health")?,
+        "--secret-key-file" => {
+            assign_ucm_flag_once(&mut raw.secret_key_raw, val, flag, "ucm-health")?
+        }
+        "--allow-peer" => push_ucm_peer_id_flag(&mut raw.allowed_peers, val, flag, "ucm-health")?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn parse_ucm_health_flags(args: &[String]) -> Result<ParsedUcmHealthFlags, String> {
+    let mut raw = RawUcmHealthFlags {
+        peer_raw: None,
+        cache_server: false,
+        json: false,
+        bind_addr_raw: None,
+        secret_key_raw: None,
+        allowed_peers: std::collections::BTreeSet::new(),
+    };
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--cache-server" {
+            if raw.cache_server {
+                return Err("duplicate flag `--cache-server` for `ucm-health`".to_string());
+            }
+            raw.cache_server = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if arg == "--json" {
+            if raw.json {
+                return Err("duplicate flag `--json` for `ucm-health`".to_string());
+            }
+            raw.json = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if let Some((flag, val)) = arg.split_once('=') {
+            if apply_ucm_health_flag_pair(&mut raw, flag, val)? {
+                i = i.saturating_add(1);
+                continue;
+            }
+            return Err(format!("unexpected argument `{arg}` for `ucm-health`"));
+        }
+        let Some(val) = args.get(i.saturating_add(1)) else {
+            return match arg {
+                "--peer-addr-json" | "--bind-addr" | "--secret-key-file" | "--allow-peer" => {
+                    Err(format!("flag `{arg}` requires a value for `ucm-health`"))
+                }
+                _ => Err(format!("unexpected argument `{arg}` for `ucm-health`")),
+            };
+        };
+        if !apply_ucm_health_flag_pair(&mut raw, arg, val)? {
+            return Err(format!("unexpected argument `{arg}` for `ucm-health`"));
+        }
+        i = i.saturating_add(2);
+    }
+    let peer_raw = raw
+        .peer_raw
+        .ok_or_else(|| "missing required flag `--peer-addr-json` for `ucm-health`".to_string())?;
+    let secret_key_file = raw.secret_key_raw.map(PathBuf::from);
+    let bind_profile = parse_bind_profile_flags(
+        raw.bind_addr_raw.as_deref(),
+        secret_key_file.is_some(),
+        raw.allowed_peers,
+    )?;
+    Ok(ParsedUcmHealthFlags {
+        peer_raw,
+        cache_server: raw.cache_server,
+        json: raw.json,
+        secret_key_file,
+        bind_profile,
+    })
+}
+
+async fn cmd_ucm_health(args: &[String]) -> Result<(), String> {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        println!(
+            "Usage: noble-iroh-store ucm-health --peer-addr-json <FILE|JSON> [--cache-server] \
+             [--bind-addr <IP:PORT> --secret-key-file <PATH> --allow-peer <ID>...] [--json]"
+        );
+        return Ok(());
+    }
+    let ParsedUcmHealthFlags {
+        peer_raw,
+        cache_server,
+        json,
+        secret_key_file,
+        bind_profile,
+    } = parse_ucm_health_flags(args)?;
+    let secret_key = match secret_key_file {
+        Some(ref key_path) => Some(load_secret_key_file(key_path)?),
+        None => None,
+    };
+    let peer_addr = parse_peer_addr(&peer_raw)?;
+    if cache_server {
+        let snap =
+            ucm_cache_health_over_quic_with_profile(peer_addr, secret_key, &bind_profile).await?;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "service={} endpoint_id={} bind_mode={} allowed_peers={} served_requests={} \
+                 rejected={} blobs_served={} bytes_served={}",
+                snap.service,
+                snap.endpoint_id,
+                snap.bind_mode,
+                snap.allowed_peer_count,
+                snap.served_requests,
+                snap.rejected_unauthorized_peers,
+                snap.blobs_served,
+                snap.bytes_served
+            );
+        }
+    } else {
+        let snap = ucm_health_over_quic_with_profile(peer_addr, secret_key, &bind_profile).await?;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "service={} endpoint_id={} bind_mode={} push_policy={} allowed_peers={} \
+                 served_requests={} rejected={} blobs_served={} bytes_served={}",
+                snap.service,
+                snap.endpoint_id,
+                snap.bind_mode,
+                snap.push_policy,
+                snap.allowed_peer_count,
+                snap.served_requests,
+                snap.rejected_unauthorized_peers,
+                snap.blobs_served,
+                snap.bytes_served
+            );
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -4588,6 +4861,8 @@ async fn main() {
         "ucm-remote-exec" => cmd_ucm_remote_exec(rest).await,
         "ucm-remote-compute" => noble_iroh_store::ucm_remote_compute::cmd_ucm_remote_compute(rest).await,
         "ucm-cache-sync" => noble_iroh_store::ucm_cache_sync::cmd_ucm_cache_sync(rest).await,
+        "ucm-keygen" => cmd_ucm_keygen(rest),
+        "ucm-health" => cmd_ucm_health(rest).await,
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())

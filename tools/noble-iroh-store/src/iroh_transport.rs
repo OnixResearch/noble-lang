@@ -11,19 +11,27 @@
 //! `WorldStoreSyncEngine` + `AdmissionVerifierPort` before any slot admission.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::future::Future;
+use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
+use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _, PermissionsExt as _};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{compiler_fence, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iroh::endpoint::{presets, Connection};
 use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
 use noble_store_core::merkle_world::{
     reconcile_world_from_peer, reconcile_world_from_peer_admitting, MAX_HAMT_REACHABLE_BLOBS,
 };
-use noble_verify_core::npkg_v3_core::NpkgV3Admitted;
+use noble_verify_core::npkg_v3_core::{verify_npkg_v3_structural_bytes, NpkgV3Admitted};
+use noble_verify_core::pqc_lms::ct_root_eq;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::{watch, Mutex as AsyncMutex, Semaphore};
@@ -37,8 +45,18 @@ use crate::core::{
     ContractId, CoreError, DiscoveryPort, DocIndexEntry, DocIndexPort, DocKey, ImplBundle,
     VerifiedImplSlot, MAX_BUNDLE_BYTES, MAX_DOCS_PER_ABI,
 };
-use crate::local_disk::{AtomicWorldRootRef, ShardedDiskBlobStore};
+use crate::fs_slot::{
+    atomic_write_via_nofollow_temp_mode, next_atomic_write_seq,
+    read_regular_file_nofollow_owner_only, reject_symlink_in_path, resolve_out_dir_path,
+    verify_existing_dir_no_symlinks, write_new_nofollow_temp_mode, ReadOwnerOnlyError,
+};
+use crate::local_disk::{
+    ensure_hardened_dir, reject_symlink_dest, AtomicWorldRootRef, ShardedDiskBlobStore,
+};
 use crate::storage_port::{ContractStoreEntry, SlotStoragePort, StoreError};
+use crate::ucm_remote_compute::{
+    RemoteNativeExecBridge, RemoteNativeExecOutcome, E_COMPUTE_REMOTE_TAMPER,
+};
 
 /// ALPN protocol identifier for Noble's zero-trust world-store QUIC transport.
 pub const NOBLE_WORLD_STORE_ALPN: &[u8] = b"noble-world-store/v1";
@@ -273,11 +291,38 @@ pub fn parse_bind_profile_flags(
     }
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+    )
+))]
+const O_NONBLOCK_FLAG: i32 = 0o4_000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "openbsd",
+    target_os = "netbsd",
+))]
+const O_NONBLOCK_FLAG: i32 = 0x0004;
+
 fn decode_secret_key_bytes(path: &Path, raw: &[u8]) -> Result<iroh::SecretKey, String> {
+    let mut key_bytes = ZeroizingSecretKey([0u8; 32]);
     if raw.len() == 32 {
-        let mut key_bytes = [0u8; 32];
-        key_bytes.copy_from_slice(raw);
-        return Ok(iroh::SecretKey::from_bytes(&key_bytes));
+        key_bytes.0.copy_from_slice(raw);
+        return Ok(iroh::SecretKey::from_bytes(&key_bytes.0));
     }
     let text = std::str::from_utf8(raw).map_err(|e| {
         format!(
@@ -292,22 +337,13 @@ fn decode_secret_key_bytes(path: &Path, raw: &[u8]) -> Result<iroh::SecretKey, S
             path.display()
         ));
     }
-    let decoded = hex::decode(trimmed).map_err(|e| {
+    hex::decode_to_slice(trimmed.as_bytes(), &mut key_bytes.0).map_err(|e| {
         format!(
             "invalid --secret-key-file `{}` hex encoding: {e}",
             path.display()
         )
     })?;
-    if decoded.len() != 32 {
-        return Err(format!(
-            "invalid --secret-key-file `{}`: decoded length {} != 32",
-            path.display(),
-            decoded.len()
-        ));
-    }
-    let mut key_bytes = [0u8; 32];
-    key_bytes.copy_from_slice(&decoded);
-    Ok(iroh::SecretKey::from_bytes(&key_bytes))
+    Ok(iroh::SecretKey::from_bytes(&key_bytes.0))
 }
 
 /// Read an Ed25519 `iroh::SecretKey` from a regular non-symlink file (32 raw bytes or 64 hex)
@@ -323,7 +359,7 @@ pub fn load_secret_key_file(path: &Path) -> Result<iroh::SecretKey, String> {
         &resolved,
         MAX_SECRET_KEY_FILE_BYTES,
     ) {
-        Ok(bytes) => bytes,
+        Ok(bytes) => ZeroizingSecretBytes(bytes),
         Err(crate::fs_slot::ReadOwnerOnlyError::SymlinkAttack(msg)) => {
             return Err(format!(
                 "{E_TRANSPORT_AUTH_REQUIRED}: --secret-key-file `{}` rejected ({msg})",
@@ -355,7 +391,313 @@ pub fn load_secret_key_file(path: &Path) -> Result<iroh::SecretKey, String> {
             ));
         }
     };
-    decode_secret_key_bytes(path, &raw)
+    decode_secret_key_bytes(path, &raw.0)
+}
+
+/// Live-reloadable peer allowlist storage shared between server handle and accept loop.
+pub(crate) type LiveAllowedPeers = Option<Arc<RwLock<BTreeSet<EndpointId>>>>;
+
+/// Construct a [`LiveAllowedPeers`] handle from a validated [`TransportBindProfile`].
+#[must_use]
+pub(crate) fn init_live_allowed_peers(profile: &TransportBindProfile) -> LiveAllowedPeers {
+    match profile {
+        TransportBindProfile::LoopbackOnly => None,
+        TransportBindProfile::AuthenticatedBind {
+            bind_addr: _,
+            allowed_peers,
+        } => Some(Arc::new(RwLock::new(allowed_peers.clone()))),
+    }
+}
+
+/// Check whether `peer_id` is currently authorized by `live` (fail-closed on poisoned lock).
+#[must_use]
+pub(crate) fn live_allows_peer(live: &LiveAllowedPeers, peer_id: &EndpointId) -> bool {
+    match live {
+        None => true,
+        Some(lock) => match lock.read() {
+            Ok(guard) => guard.contains(peer_id),
+            Err(_) => false,
+        },
+    }
+}
+
+/// Return the current allowlist cardinality (`0` for `LoopbackOnly` or poisoned lock).
+#[must_use]
+pub(crate) fn live_allowed_peer_count(live: &LiveAllowedPeers) -> usize {
+    match live {
+        None => 0,
+        Some(lock) => match lock.read() {
+            Ok(guard) => guard.len(),
+            Err(_) => 0,
+        },
+    }
+}
+
+/// Return an up-to-date [`TransportBindProfile`] snapshot reflecting the live allowlist.
+#[must_use]
+pub(crate) fn live_bind_profile_snapshot(
+    initial: &TransportBindProfile,
+    live: &LiveAllowedPeers,
+) -> TransportBindProfile {
+    match (initial, live) {
+        (TransportBindProfile::LoopbackOnly, _) => TransportBindProfile::LoopbackOnly,
+        (
+            TransportBindProfile::AuthenticatedBind {
+                bind_addr,
+                allowed_peers: _,
+            },
+            Some(lock),
+        ) => {
+            let allowed_peers = match lock.read() {
+                Ok(guard) => guard.clone(),
+                Err(_) => BTreeSet::new(),
+            };
+            TransportBindProfile::AuthenticatedBind {
+                bind_addr: *bind_addr,
+                allowed_peers,
+            }
+        }
+        (
+            TransportBindProfile::AuthenticatedBind {
+                bind_addr,
+                allowed_peers,
+            },
+            None,
+        ) => TransportBindProfile::AuthenticatedBind {
+            bind_addr: *bind_addr,
+            allowed_peers: allowed_peers.clone(),
+        },
+    }
+}
+
+/// Atomically replace the active peer allowlist for an `AuthenticatedBind` server.
+///
+/// Fails closed with `E_TRANSPORT_AUTH_REQUIRED` if the server is `LoopbackOnly` or if `next`
+/// is empty.
+pub(crate) fn swap_live_allowed_peers(
+    live: &LiveAllowedPeers,
+    next: BTreeSet<EndpointId>,
+) -> Result<(), CoreError> {
+    let Some(lock) = live else {
+        return Err(CoreError::Transport(format!(
+            "{E_TRANSPORT_AUTH_REQUIRED}: reload_allowed_peers requires AuthenticatedBind"
+        )));
+    };
+    if next.is_empty() {
+        return Err(CoreError::Transport(format!(
+            "{E_TRANSPORT_AUTH_REQUIRED}: reload_allowed_peers requires a non-empty allowlist"
+        )));
+    }
+    let mut guard = lock.write().map_err(|_| {
+        CoreError::Transport(format!(
+            "{E_TRANSPORT_AUTH_REQUIRED}: allowed_peers lock poisoned"
+        ))
+    })?;
+    *guard = next;
+    Ok(())
+}
+
+struct ZeroizingSecretBytes(Vec<u8>);
+
+impl Drop for ZeroizingSecretBytes {
+    fn drop(&mut self) {
+        for b in &mut self.0 {
+            *b = 0;
+        }
+        let _ = std::hint::black_box(self.0.as_slice());
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
+struct ZeroizingSecretKey([u8; 32]);
+
+impl Drop for ZeroizingSecretKey {
+    fn drop(&mut self) {
+        for b in &mut self.0 {
+            *b = 0;
+        }
+        let _ = std::hint::black_box(&self.0);
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
+fn fsync_parent_dir(parent_dir: &Path) -> Result<(), CoreError> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(crate::fs_slot::o_nofollow_flag());
+    let dir_handle = opts.open(parent_dir).map_err(|e| {
+        CoreError::Transport(format!(
+            "open parent directory `{}` for fsync: {e}",
+            parent_dir.display()
+        ))
+    })?;
+    let meta = dir_handle.metadata().map_err(|e| {
+        CoreError::Transport(format!(
+            "stat parent directory `{}` for fsync: {e}",
+            parent_dir.display()
+        ))
+    })?;
+    if !meta.is_dir() {
+        return Err(CoreError::Transport(format!(
+            "parent path `{}` is not a directory",
+            parent_dir.display()
+        )));
+    }
+    dir_handle.sync_all().map_err(|e| {
+        CoreError::Transport(format!(
+            "fsync parent directory `{}`: {e}",
+            parent_dir.display()
+        ))
+    })
+}
+
+fn resolve_keygen_destination(out_path: &Path) -> Result<(PathBuf, PathBuf, String), CoreError> {
+    if out_path.as_os_str().is_empty() {
+        return Err(CoreError::Transport(
+            "secret key output path must be non-empty".to_string(),
+        ));
+    }
+    let resolved = resolve_out_dir_path(out_path)?;
+    reject_symlink_in_path(&resolved, true)?;
+    let parent = resolved.parent().ok_or_else(|| {
+        CoreError::Transport(format!(
+            "secret key path `{}` has no parent directory",
+            resolved.display()
+        ))
+    })?;
+    let file_name = resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            CoreError::Transport(format!(
+                "secret key path `{}` must have a valid UTF-8 file name",
+                resolved.display()
+            ))
+        })?
+        .to_string();
+    let verified_parent = ensure_hardened_dir(parent)?;
+    let dest = verified_parent.join(&file_name);
+    reject_symlink_dest(&dest)?;
+    Ok((verified_parent, dest, file_name))
+}
+
+fn verify_written_secret_key_file(dest: &Path, expected_public: &EndpointId) -> Result<(), CoreError> {
+    let raw = match read_regular_file_nofollow_owner_only(dest, 128) {
+        Ok(bytes) => ZeroizingSecretBytes(bytes),
+        Err(ReadOwnerOnlyError::SymlinkAttack(msg)) => {
+            return Err(CoreError::Transport(format!(
+                "{E_TRANSPORT_AUTH_REQUIRED}: secret key `{}` rejected ({msg})",
+                dest.display()
+            )));
+        }
+        Err(ReadOwnerOnlyError::PermissionsTooOpen(msg)) => {
+            return Err(CoreError::Transport(format!(
+                "{E_TRANSPORT_AUTH_REQUIRED}: secret key `{}` permissions too open ({msg})",
+                dest.display()
+            )));
+        }
+        Err(ReadOwnerOnlyError::NotFound) => {
+            return Err(CoreError::Transport(format!(
+                "written secret key `{}` vanished before verification",
+                dest.display()
+            )));
+        }
+        Err(ReadOwnerOnlyError::TooLarge) => {
+            return Err(CoreError::Transport(format!(
+                "written secret key `{}` exceeded 128 bytes",
+                dest.display()
+            )));
+        }
+        Err(ReadOwnerOnlyError::Other(msg)) => {
+            return Err(CoreError::Transport(format!(
+                "verify secret key `{}`: {msg}",
+                dest.display()
+            )));
+        }
+    };
+    let parsed = decode_secret_key_bytes(dest, &raw.0).map_err(CoreError::Transport)?;
+    if parsed.public() != *expected_public {
+        return Err(CoreError::Transport(format!(
+            "written secret key `{}` public key mismatch after persistence",
+            dest.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Closed overwrite policy for [`generate_ed25519_secret_key_file`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeygenOverwriteMode {
+    /// Fail closed if the destination key file already exists.
+    FailIfExists,
+    /// Atomically replace an existing key file via `O_NOFOLLOW` temp file + rename.
+    Overwrite,
+}
+
+/// Verified outcome returned by [`generate_ed25519_secret_key_file`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeygenOutcome {
+    pub endpoint_id: EndpointId,
+    pub key_fingerprint_blake3: String,
+    pub overwritten: bool,
+}
+
+/// Generate a fresh CSPRNG Ed25519 `iroh::SecretKey`, write it atomically as 64 lowercase hex
+/// characters + `\n` with owner-only `0o600` mode via `O_NOFOLLOW`, and return a
+/// [`KeygenOutcome`] reporting the endpoint ID, BLAKE3 pubkey fingerprint, and accurate
+/// `overwritten` status.
+pub fn generate_ed25519_secret_key_file(
+    out_path: &Path,
+    mode: KeygenOverwriteMode,
+) -> Result<KeygenOutcome, CoreError> {
+    const SECRET_KEY_FILE_MODE: u32 = 0o600;
+    let (verified_parent, dest, file_name) = resolve_keygen_destination(out_path)?;
+    let existed_before = fs::symlink_metadata(&dest).is_ok();
+    if matches!(mode, KeygenOverwriteMode::FailIfExists) && existed_before {
+        return Err(CoreError::Transport(format!(
+            "secret key file `{}` already exists (pass --force to overwrite)",
+            dest.display()
+        )));
+    }
+    let key = iroh::SecretKey::generate();
+    let endpoint_id = key.public();
+    let key_fingerprint_blake3 = Blake3Hex32::of_bytes(endpoint_id.as_bytes()).to_hex();
+    let raw_key = ZeroizingSecretKey(key.to_bytes());
+    let mut encoded = ZeroizingSecretBytes(vec![0u8; 65]);
+    hex::encode_to_slice(&raw_key.0, &mut encoded.0[..64])
+        .map_err(|e| CoreError::Transport(format!("hex encode Ed25519 secret key: {e}")))?;
+    encoded.0[64] = b'\n';
+
+    let overwritten = match mode {
+        KeygenOverwriteMode::Overwrite => {
+            let seq = next_atomic_write_seq();
+            let tmp_path = verified_parent.join(format!(
+                ".{file_name}.tmp.{}.{seq}",
+                std::process::id()
+            ));
+            atomic_write_via_nofollow_temp_mode(
+                &tmp_path,
+                &dest,
+                &encoded.0,
+                Some(SECRET_KEY_FILE_MODE),
+            )
+            .map_err(CoreError::Transport)?;
+            existed_before
+        }
+        KeygenOverwriteMode::FailIfExists => {
+            write_new_nofollow_temp_mode(&dest, &encoded.0, Some(SECRET_KEY_FILE_MODE))
+                .map_err(CoreError::Transport)?;
+            fsync_parent_dir(&verified_parent)?;
+            false
+        }
+    };
+    verify_written_secret_key_file(&dest, &endpoint_id)?;
+    Ok(KeygenOutcome {
+        endpoint_id,
+        key_fingerprint_blake3,
+        overwritten,
+    })
 }
 
 /// Format an error together with its full `Error::source()` chain so QUIC
@@ -766,12 +1108,14 @@ impl IrohPeerNode {
         bundle: &ImplBundle,
     ) -> Result<BundleHash, CoreError> {
         let wire_bytes = bundle.to_wire_bytes()?;
+        let claimed_len = u64::try_from(wire_bytes.len())
+            .map_err(|_| CoreError::Transport("wire bundle length overflows u64".to_string()))?;
         let blob_hash = BundleHash::of_bytes(&wire_bytes);
         let entry = DocIndexEntry {
             key: bundle.doc_key(),
             author,
             blob_hash: blob_hash.clone(),
-            claimed_len: wire_bytes.len() as u64,
+            claimed_len,
         };
         let mut guard = self
             .state
@@ -1699,6 +2043,40 @@ async fn handle_world_merkle_bi_stream(
     write_frame(send, RESP_STATUS_OK, &resp_bytes).await
 }
 
+fn validate_bao_stream_bounds(
+    total_len: u64,
+    chunk_count: u64,
+    packet_count: usize,
+    verifier_chunk_count: u64,
+) -> Result<(), StoreError> {
+    let max_bundle_u64 = u64::try_from(MAX_BUNDLE_BYTES)
+        .map_err(|_| StoreError::Storage("MAX_BUNDLE_BYTES overflows u64".to_string()))?;
+    if total_len > max_bundle_u64 {
+        let actual = match usize::try_from(total_len) {
+            Ok(v) => v,
+            Err(_) => usize::MAX,
+        };
+        return Err(StoreError::BlobTooLarge {
+            actual,
+            max: MAX_BUNDLE_BYTES,
+        });
+    }
+    if chunk_count != verifier_chunk_count {
+        return Err(StoreError::Storage(format!(
+            "{E_BAO_LENGTH_MISMATCH}: stream chunk_count ({chunk_count}) != expected \
+             ({verifier_chunk_count})"
+        )));
+    }
+    let packets_len_u64 = u64::try_from(packet_count)
+        .map_err(|_| StoreError::Storage("Bao packet count overflows u64".to_string()))?;
+    if packets_len_u64 != chunk_count {
+        return Err(StoreError::Storage(format!(
+            "{E_BAO_LENGTH_MISMATCH}: packet count ({packet_count}) != chunk_count ({chunk_count})"
+        )));
+    }
+    Ok(())
+}
+
 /// Fail-closed 4 KiB chunk-group Bao verification + full BLAKE3 digest binding for a
 /// JSON-encoded [`BaoEncodedStream`] fetched over QUIC.
 pub fn verify_bao_json_for_digest(
@@ -1718,31 +2096,13 @@ pub fn verify_bao_json_for_digest(
         chunk_count,
         packets,
     } = stream;
-    if total_len > (MAX_BUNDLE_BYTES as u64) {
-        return Err(StoreError::BlobTooLarge {
-            actual: usize::try_from(total_len).unwrap_or(usize::MAX),
-            max: MAX_BUNDLE_BYTES,
-        });
-    }
-
     let mut verifier = BaoStreamVerifier::new(root_hash, total_len).map_err(|e| {
         StoreError::Storage(format!(
             "Bao verifier init failed for {}: {e}",
             expected_digest.to_hex()
         ))
     })?;
-    if chunk_count != verifier.chunk_count() {
-        return Err(StoreError::Storage(format!(
-            "{E_BAO_LENGTH_MISMATCH}: stream chunk_count ({chunk_count}) != expected ({})",
-            verifier.chunk_count()
-        )));
-    }
-    if (packets.len() as u64) != chunk_count {
-        return Err(StoreError::Storage(format!(
-            "{E_BAO_LENGTH_MISMATCH}: packet count ({}) != chunk_count ({chunk_count})",
-            packets.len()
-        )));
-    }
+    validate_bao_stream_bounds(total_len, chunk_count, packets.len(), verifier.chunk_count())?;
     for packet in &packets {
         verifier.verify_chunk(packet).map_err(|e| {
             StoreError::Storage(format!(
@@ -2219,4 +2579,986 @@ where
         "sync_world_over_quic_bao_admitting",
         SyncReconcilePolicy::AdmitWith(verify_remote_npkg),
     )
+}
+
+// ---------------------------------------------------------------------------
+// Boundary #2: Production `noble-execd-rpc/v2` Unix-Socket Native RX Bridge
+// ---------------------------------------------------------------------------
+
+/// Expected RPC schema string spoken by `noble-execd` over its Unix domain socket.
+pub const EXECD_RPC_SCHEMA: &str = "noble-execd-rpc/v2";
+/// Honest backend identifier for `ExecdAdmitMode::ExecAdmitAndRun` (real `0o500` ELF execution).
+pub const EXECD_BACKEND_NATIVE_EXEC: &str = "noble_execd_native_exec";
+/// Honest backend identifier for `ExecdAdmitMode::LibraryAdmit` (daemon Gate-17 library admission).
+pub const EXECD_BACKEND_LIBRARY_ADMIT: &str = "noble_execd_library_admit";
+/// Maximum outbound `noble-execd-rpc/v2` request frame bytes (64 KiB).
+pub const EXECD_MAX_REQUEST_FRAME_BYTES: u32 = 64 * 1024;
+/// Maximum inbound `noble-execd-rpc/v2` response frame bytes (4 MiB).
+pub const EXECD_MAX_RESPONSE_FRAME_BYTES: u32 = 4 * 1024 * 1024;
+/// Maximum stdout bytes captured from a `0o500` cached payload executed via `ExecAdmitAndRun`.
+pub const EXECD_MAX_EXEC_STDOUT_BYTES: usize = 64 * 1024;
+/// Default socket & child execution timeout for [`ExecdUnixSocketNativeBridge`].
+pub const EXECD_DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+
+const EXECD_MAX_EXEC_STDERR_BYTES: usize = 4 * 1024;
+const EXECD_EXEC_POLL_INTERVAL_MS: u64 = 10;
+const EXECD_LIBRARY_ADMIT_DIGEST_DOMAIN: &[u8] = b"noble-execd-library-admit/v1\0";
+
+/// Closed admission mode selector for [`ExecdUnixSocketNativeBridge`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecdAdmitMode {
+    /// Query `noble-execd` `LibraryAdmit` RPC, verify returned `exec_text_blake3` and `0o500`
+    /// cache path, and return a domain-separated library-admission digest.
+    LibraryAdmit,
+    /// Query `noble-execd` `ExecAdmit` RPC, verify returned `exec_text_blake3` and executable
+    /// `0o500` cached payload path, execute it with bounded timeout/stdout, and hash stdout.
+    ExecAdmitAndRun,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum ExecdRpcRequest {
+    ExecAdmit { npkg_path: String },
+    LibraryAdmit { npkg_path: String },
+    Health,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExecdSymbolWireEntry {
+    name: String,
+    offset: u32,
+    size: u32,
+    stack_bound: u32,
+    isa: String,
+    vaddr: u64,
+    slice_blake3: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExecdAdmitWirePayload {
+    schema: String,
+    #[serde(rename = "authenticated")]
+    is_authenticated: bool,
+    #[serde(rename = "execution_authorized")]
+    is_execution_authorized: bool,
+    #[serde(rename = "live_replayed")]
+    is_live_replayed: bool,
+    #[serde(rename = "independent_kernel_verified")]
+    is_independent_kernel_verified: bool,
+    #[serde(rename = "cache_hit")]
+    is_cache_hit: bool,
+    #[serde(rename = "fsverity_enabled")]
+    is_fsverity_enabled: bool,
+    npkg_blake3: String,
+    header_blake3: String,
+    spec_id: String,
+    contract_id: String,
+    abi_id: String,
+    artifact_blake3: String,
+    exec_text_off: u64,
+    exec_text_len: u64,
+    exec_text_blake3: String,
+    payload_cache_path: String,
+    executable_entry_vaddr: Option<u64>,
+    symtab_json: String,
+    symbols: Vec<ExecdSymbolWireEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExecdCacheStatusPayload {
+    schema: String,
+    cache_dir: String,
+    cached_entries: u64,
+    verifications_total: u64,
+    cache_hits: u64,
+    cache_misses: u64,
+    denials_total: u64,
+    exec_admissions_total: u64,
+    library_admissions_total: u64,
+    fsverity_mode: String,
+    cache_verify_mode: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExecdHealthPayload {
+    schema: String,
+    status: String,
+    pubkey_blake3: String,
+    #[serde(rename = "require_replayed")]
+    is_require_replayed: bool,
+    fsverity_mode: String,
+    cache_verify_mode: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExecdDeniedPayload {
+    schema: String,
+    error_code: String,
+    message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum ExecdRpcResponse {
+    Admitted(ExecdAdmitWirePayload),
+    CacheStatus(ExecdCacheStatusPayload),
+    Health(ExecdHealthPayload),
+    Denied(ExecdDeniedPayload),
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn validate_execd_dir_mode(dir: &Path, label: &str) -> Result<(), CoreError> {
+    let meta = fs::symlink_metadata(dir).map_err(|e| {
+        CoreError::Transport(format!("stat noble-execd {label} `{}`: {e}", dir.display()))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(CoreError::Transport(format!(
+            "noble-execd {label} `{}` must be a non-symlink directory",
+            dir.display()
+        )));
+    }
+    #[cfg(unix)]
+    if (meta.permissions().mode() & 0o022) != 0 {
+        return Err(CoreError::Transport(format!(
+            "noble-execd {label} `{}` must not be group- or world-writable",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_execd_cache_root(cache_root: &Path) -> Result<PathBuf, CoreError> {
+    if cache_root.as_os_str().is_empty() {
+        return Err(CoreError::Transport(
+            "noble-execd cache_root path must be non-empty".to_string(),
+        ));
+    }
+    let resolved = resolve_out_dir_path(cache_root)?;
+    reject_symlink_in_path(&resolved, false)?;
+    validate_execd_dir_mode(&resolved, "cache_root")?;
+    let canon = fs::canonicalize(&resolved).map_err(|e| {
+        CoreError::Transport(format!(
+            "canonicalize noble-execd cache_root `{}`: {e}",
+            resolved.display()
+        ))
+    })?;
+    reject_symlink_in_path(&canon, false)?;
+    validate_execd_dir_mode(&canon, "cache_root")?;
+    Ok(canon)
+}
+
+fn validate_execd_socket_path(
+    socket_path: &Path,
+    require_existing_socket: bool,
+) -> Result<PathBuf, CoreError> {
+    if socket_path.as_os_str().is_empty() {
+        return Err(CoreError::Transport(
+            "noble-execd socket path must be non-empty".to_string(),
+        ));
+    }
+    let resolved = resolve_out_dir_path(socket_path)?;
+    reject_symlink_in_path(&resolved, !require_existing_socket)?;
+    let parent = resolved.parent().ok_or_else(|| {
+        CoreError::Transport(format!(
+            "noble-execd socket `{}` has no parent directory",
+            resolved.display()
+        ))
+    })?;
+    validate_execd_dir_mode(parent, "socket parent directory")?;
+    if require_existing_socket {
+        let meta = fs::symlink_metadata(&resolved).map_err(|e| {
+            CoreError::Transport(format!(
+                "stat noble-execd socket `{}`: {e}",
+                resolved.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::Transport(format!(
+                "noble-execd socket `{}` is a symlink (rejected fail-closed)",
+                resolved.display()
+            )));
+        }
+        #[cfg(unix)]
+        if !meta.file_type().is_socket() {
+            return Err(CoreError::Transport(format!(
+                "noble-execd path `{}` is not a Unix domain socket",
+                resolved.display()
+            )));
+        }
+        #[cfg(unix)]
+        if (meta.permissions().mode() & 0o022) != 0 {
+            return Err(CoreError::Transport(format!(
+                "noble-execd socket `{}` must not be group- or world-writable",
+                resolved.display()
+            )));
+        }
+    }
+    Ok(resolved)
+}
+
+fn encode_execd_frame(req: &ExecdRpcRequest) -> Result<Vec<u8>, CoreError> {
+    let body = serde_json::to_vec(req)
+        .map_err(|e| CoreError::Transport(format!("encode noble-execd RPC request: {e}")))?;
+    let len_u32 = u32::try_from(body.len()).map_err(|_| {
+        CoreError::Transport("noble-execd RPC request length exceeds u32".to_string())
+    })?;
+    if len_u32 == 0 || len_u32 > EXECD_MAX_REQUEST_FRAME_BYTES {
+        return Err(CoreError::Transport(format!(
+            "noble-execd RPC request length {len_u32} out of bounds \
+             [1..={EXECD_MAX_REQUEST_FRAME_BYTES}]"
+        )));
+    }
+    let total = body
+        .len()
+        .checked_add(4)
+        .ok_or_else(|| CoreError::Transport("noble-execd frame length overflow".to_string()))?;
+    let mut framed = Vec::with_capacity(total);
+    framed.extend_from_slice(&len_u32.to_be_bytes());
+    framed.extend_from_slice(&body);
+    Ok(framed)
+}
+
+#[cfg(unix)]
+fn remaining_execd_deadline(deadline: Instant, op: &str) -> Result<Duration, CoreError> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| CoreError::Transport(format!("noble-execd RPC timed out during {op}")))
+}
+
+#[cfg(unix)]
+fn read_execd_exact_chunked_deadline(
+    stream: &mut UnixStream,
+    expected_len: usize,
+    deadline: Instant,
+    op: &str,
+) -> Result<Vec<u8>, CoreError> {
+    let mut out = Vec::with_capacity(expected_len.min(READ_CHUNK_BYTES));
+    let mut chunk = [0u8; READ_CHUNK_BYTES];
+    let mut remaining = expected_len;
+    while remaining > 0 {
+        let rem_timeout = remaining_execd_deadline(deadline, op)?;
+        stream
+            .set_read_timeout(Some(rem_timeout))
+            .map_err(|e| CoreError::Transport(format!("set noble-execd read timeout: {e}")))?;
+        let to_read = remaining.min(READ_CHUNK_BYTES);
+        match stream.read(&mut chunk[..to_read]) {
+            Ok(0) => {
+                return Err(CoreError::Transport(format!(
+                    "noble-execd socket closed after {} of {expected_len} bytes ({op})",
+                    out.len()
+                )));
+            }
+            Ok(n) => {
+                out.extend_from_slice(&chunk[..n]);
+                remaining = remaining.saturating_sub(n);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(CoreError::Transport(format!(
+                    "read noble-execd {op}: {e}"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(unix)]
+fn send_execd_rpc_request(
+    socket_path: &Path,
+    timeout: Duration,
+    req: &ExecdRpcRequest,
+) -> Result<ExecdRpcResponse, CoreError> {
+    let resolved = validate_execd_socket_path(socket_path, true)?;
+    let framed = encode_execd_frame(req)?;
+    let deadline = Instant::now() + timeout;
+    let mut stream = UnixStream::connect(&resolved).map_err(|e| {
+        CoreError::Transport(format!(
+            "connect noble-execd Unix socket `{}`: {e}",
+            resolved.display()
+        ))
+    })?;
+    let write_rem = remaining_execd_deadline(deadline, "request write")?;
+    stream
+        .set_write_timeout(Some(write_rem))
+        .map_err(|e| CoreError::Transport(format!("set noble-execd write timeout: {e}")))?;
+    stream
+        .write_all(&framed)
+        .and_then(|()| stream.flush())
+        .map_err(|e| CoreError::Transport(format!("write noble-execd RPC request: {e}")))?;
+
+    let len_bytes = read_execd_exact_chunked_deadline(&mut stream, 4, deadline, "response length")?;
+    let resp_len_u32 = u32::from_be_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]);
+    if resp_len_u32 == 0 || resp_len_u32 > EXECD_MAX_RESPONSE_FRAME_BYTES {
+        return Err(CoreError::Transport(format!(
+            "noble-execd response length {resp_len_u32} out of bounds \
+             [1..={EXECD_MAX_RESPONSE_FRAME_BYTES}]"
+        )));
+    }
+    let resp_len = usize::try_from(resp_len_u32).map_err(|_| {
+        CoreError::Transport("noble-execd response length exceeds usize".to_string())
+    })?;
+    let resp_body =
+        read_execd_exact_chunked_deadline(&mut stream, resp_len, deadline, "response body")?;
+    reject_duplicate_json_keys(&resp_body)?;
+    serde_json::from_slice(&resp_body)
+        .map_err(|e| CoreError::Transport(format!("parse noble-execd response JSON: {e}")))
+}
+
+#[cfg(not(unix))]
+fn send_execd_rpc_request(
+    _socket_path: &Path,
+    _timeout: Duration,
+    _req: &ExecdRpcRequest,
+) -> Result<ExecdRpcResponse, CoreError> {
+    Err(CoreError::Transport(
+        "noble-execd Unix domain socket RPC is only supported on Unix hosts".to_string(),
+    ))
+}
+
+fn read_bounded_child_stdout<R: std::io::Read>(
+    mut reader: R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let cap_plus_one = max_bytes.saturating_add(1);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = cap_plus_one.saturating_sub(out.len());
+                if room > 0 {
+                    out.extend_from_slice(&buf[..n.min(room)]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read cached payload stdout: {e}")),
+        }
+    }
+    Ok(out)
+}
+
+fn drain_child_stderr<R: std::io::Read>(
+    mut reader: R,
+    capture_limit: usize,
+) -> Result<Vec<u8>, String> {
+    let mut captured = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = capture_limit.saturating_sub(captured.len());
+                if room > 0 {
+                    captured.extend_from_slice(&buf[..n.min(room)]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read cached payload stderr: {e}")),
+        }
+    }
+    Ok(captured)
+}
+
+fn abort_execd_child_detached(
+    child: &mut std::process::Child,
+    out_h: std::thread::JoinHandle<Result<Vec<u8>, String>>,
+    err_h: std::thread::JoinHandle<Result<Vec<u8>, String>>,
+) {
+    let _ = child.kill();
+    let _ = child.wait();
+    // Detach reader threads intentionally so a grandchild inheriting stdout/stderr
+    // cannot hang this worker thread indefinitely.
+    drop(out_h);
+    drop(err_h);
+}
+
+fn read_fd_blake3_bounded(file: &mut fs::File, resolved: &Path) -> Result<[u8; 32], CoreError> {
+    let mut hasher = blake3::Hasher::new();
+    let mut total = 0usize;
+    let mut buf = [0u8; READ_CHUNK_BYTES];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.checked_add(n).ok_or_else(|| {
+                    CoreError::Transport(format!(
+                        "{E_COMPUTE_REMOTE_TAMPER}: cached payload `{}` length overflow",
+                        resolved.display()
+                    ))
+                })?;
+                if total > MAX_BUNDLE_BYTES {
+                    return Err(CoreError::Transport(format!(
+                        "{E_COMPUTE_REMOTE_TAMPER}: cached payload `{}` exceeds {MAX_BUNDLE_BYTES} bytes",
+                        resolved.display()
+                    )));
+                }
+                hasher.update(&buf[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(CoreError::Transport(format!(
+                    "read noble-execd cached payload `{}`: {e}",
+                    resolved.display()
+                )));
+            }
+        }
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
+fn check_cached_payload_fd_metadata(
+    meta: &fs::Metadata,
+    resolved: &Path,
+    mode: ExecdAdmitMode,
+) -> Result<(), CoreError> {
+    if !meta.is_file() {
+        return Err(CoreError::Transport(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: noble-execd payload_cache_path `{}` is not a regular file",
+            resolved.display()
+        )));
+    }
+    let max_bundle_u64 = u64::try_from(MAX_BUNDLE_BYTES)
+        .map_err(|_| CoreError::Transport("MAX_BUNDLE_BYTES overflows u64".to_string()))?;
+    if meta.len() > max_bundle_u64 {
+        return Err(CoreError::Transport(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: noble-execd payload_cache_path `{}` exceeds \
+             {MAX_BUNDLE_BYTES} bytes",
+            resolved.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        let perm = meta.permissions().mode();
+        if (perm & 0o6222) != 0 {
+            return Err(CoreError::Transport(format!(
+                "{E_COMPUTE_REMOTE_TAMPER}: noble-execd payload_cache_path `{}` has unsafe \
+                 writable/SUID/SGID mode 0o{perm:o}",
+                resolved.display()
+            )));
+        }
+        if matches!(mode, ExecdAdmitMode::ExecAdmitAndRun) && (perm & 0o111) == 0 {
+            return Err(CoreError::Transport(format!(
+                "{E_COMPUTE_REMOTE_TAMPER}: noble-execd payload_cache_path `{}` is not executable",
+                resolved.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn verify_cached_path_confinement(
+    raw_path: &str,
+    cache_root: &Path,
+    expected_artifact_blake3: &Blake3Hex32,
+) -> Result<PathBuf, CoreError> {
+    let raw = Path::new(raw_path);
+    if !raw.is_absolute() {
+        return Err(CoreError::Transport(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: noble-execd payload_cache_path `{raw_path}` must be absolute"
+        )));
+    }
+    reject_symlink_in_path(raw, false).map_err(|e| {
+        CoreError::Transport(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: noble-execd payload_cache_path `{raw_path}` rejected: {e}"
+        ))
+    })?;
+    let resolved = resolve_out_dir_path(raw).map_err(|e| {
+        CoreError::Transport(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: noble-execd payload_cache_path `{raw_path}` invalid: {e}"
+        ))
+    })?;
+    reject_symlink_in_path(&resolved, false).map_err(|e| {
+        CoreError::Transport(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: noble-execd payload_cache_path `{raw_path}` rejected: {e}"
+        ))
+    })?;
+    validate_execd_dir_mode(cache_root, "cache_root")?;
+
+    let parent = resolved.parent().ok_or_else(|| {
+        CoreError::Transport(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: noble-execd payload_cache_path `{raw_path}` has no parent"
+        ))
+    })?;
+    let canon_parent = fs::canonicalize(parent).map_err(|e| {
+        CoreError::Transport(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: canonicalize payload_cache_path parent `{}`: {e}",
+            parent.display()
+        ))
+    })?;
+    if canon_parent != cache_root {
+        return Err(CoreError::Transport(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: noble-execd payload_cache_path `{raw_path}` escapes \
+             confined cache_root `{}`",
+            cache_root.display()
+        )));
+    }
+    let expected_name = format!("{}.elf", expected_artifact_blake3.to_hex());
+    let actual_name = resolved.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        CoreError::Transport(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: noble-execd payload_cache_path `{raw_path}` has \
+             non-UTF-8 filename"
+        ))
+    })?;
+    if actual_name != expected_name {
+        return Err(CoreError::Transport(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: noble-execd payload_cache_path filename `{actual_name}` \
+             != expected `{expected_name}`"
+        )));
+    }
+    Ok(resolved)
+}
+
+fn validate_cached_executable_path(
+    raw_path: &str,
+    cache_root: &Path,
+    expected_artifact_blake3: &Blake3Hex32,
+    mode: ExecdAdmitMode,
+) -> Result<PathBuf, CoreError> {
+    let resolved = verify_cached_path_confinement(raw_path, cache_root, expected_artifact_blake3)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(crate::fs_slot::o_nofollow_flag() | O_NONBLOCK_FLAG);
+    let mut file = opts.open(&resolved).map_err(|e| {
+        CoreError::Transport(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: open noble-execd cached payload `{}` with O_NOFOLLOW: {e}",
+            resolved.display()
+        ))
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        CoreError::Transport(format!(
+            "fstat noble-execd cached payload `{}`: {e}",
+            resolved.display()
+        ))
+    })?;
+    check_cached_payload_fd_metadata(&meta, &resolved, mode)?;
+
+    let actual_b3 = read_fd_blake3_bounded(&mut file, &resolved)?;
+    if !ct_root_eq(&actual_b3, expected_artifact_blake3.as_bytes()) {
+        return Err(CoreError::Transport(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: noble-execd cached payload `{}` BLAKE3 mismatch",
+            resolved.display()
+        )));
+    }
+    Ok(resolved)
+}
+
+fn wait_execd_child_bounded(
+    child: &mut std::process::Child,
+    out_h: std::thread::JoinHandle<Result<Vec<u8>, String>>,
+    err_h: std::thread::JoinHandle<Result<Vec<u8>, String>>,
+    timeout: Duration,
+) -> Result<(std::process::ExitStatus, Vec<u8>), CoreError> {
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    abort_execd_child_detached(child, out_h, err_h);
+                    return Err(CoreError::Transport(format!(
+                        "noble-execd cached payload timed out after {}ms",
+                        timeout.as_millis()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(EXECD_EXEC_POLL_INTERVAL_MS));
+            }
+            Err(e) => {
+                abort_execd_child_detached(child, out_h, err_h);
+                return Err(CoreError::Transport(format!(
+                    "wait on noble-execd cached payload failed: {e}"
+                )));
+            }
+        }
+    };
+    while !(out_h.is_finished() && err_h.is_finished()) {
+        if Instant::now() >= deadline {
+            drop(out_h);
+            drop(err_h);
+            return Err(CoreError::Transport(format!(
+                "noble-execd cached payload pipe drain timed out after {}ms (inherited pipe fd)",
+                timeout.as_millis()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(EXECD_EXEC_POLL_INTERVAL_MS));
+    }
+    let stdout = out_h
+        .join()
+        .map_err(|_| CoreError::Transport("stdout reader thread panicked".to_string()))?
+        .map_err(CoreError::Transport)?;
+    let _stderr = err_h
+        .join()
+        .map_err(|_| CoreError::Transport("stderr reader thread panicked".to_string()))?
+        .map_err(CoreError::Transport)?;
+    Ok((status, stdout))
+}
+
+fn run_cached_payload_bounded(cache_path: &Path, timeout: Duration) -> Result<Vec<u8>, CoreError> {
+    let mut cmd = Command::new(cache_path);
+    cmd.env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| {
+        CoreError::Transport(format!(
+            "spawn noble-execd cached payload `{}`: {e}",
+            cache_path.display()
+        ))
+    })?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| CoreError::Transport("missing piped stdout on cached payload".to_string()))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| CoreError::Transport("missing piped stderr on cached payload".to_string()))?;
+    let out_h = match std::thread::Builder::new()
+        .name("execd-stdout".to_string())
+        .spawn(move || read_bounded_child_stdout(stdout_pipe, EXECD_MAX_EXEC_STDOUT_BYTES))
+    {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CoreError::Transport(format!(
+                "spawn stdout reader thread failed: {e}"
+            )));
+        }
+    };
+    let err_h = match std::thread::Builder::new()
+        .name("execd-stderr".to_string())
+        .spawn(move || drain_child_stderr(stderr_pipe, EXECD_MAX_EXEC_STDERR_BYTES))
+    {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(out_h);
+            return Err(CoreError::Transport(format!(
+                "spawn stderr reader thread failed: {e}"
+            )));
+        }
+    };
+    let (status, stdout) = wait_execd_child_bounded(&mut child, out_h, err_h, timeout)?;
+    if stdout.len() > EXECD_MAX_EXEC_STDOUT_BYTES {
+        return Err(CoreError::Transport(format!(
+            "noble-execd cached payload stdout exceeded {EXECD_MAX_EXEC_STDOUT_BYTES} bytes"
+        )));
+    }
+    if !status.success() {
+        return Err(CoreError::Transport(format!(
+            "noble-execd cached payload exited with non-zero status {status}"
+        )));
+    }
+    Ok(stdout)
+}
+
+fn verify_execd_digest_parity(
+    field_name: &str,
+    raw_hex: &str,
+    expected: &[u8; 32],
+) -> Result<Blake3Hex32, CoreError> {
+    let parsed = Blake3Hex32::parse_hex(raw_hex).map_err(|e| {
+        CoreError::Transport(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: noble-execd invalid {field_name}: {e}"
+        ))
+    })?;
+    if !ct_root_eq(parsed.as_bytes(), expected) {
+        return Err(CoreError::Transport(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: noble-execd {field_name} `{}` disagrees with admitted .npkg",
+            parsed.to_hex()
+        )));
+    }
+    Ok(parsed)
+}
+
+fn verify_execd_admit_payload(
+    payload: &ExecdAdmitWirePayload,
+    npkg_bytes: &[u8],
+    expected_exec_text_blake3: &[u8; 32],
+    mode: ExecdAdmitMode,
+) -> Result<(Blake3Hex32, Blake3Hex32, Blake3Hex32), CoreError> {
+    if payload.schema != EXECD_RPC_SCHEMA {
+        return Err(CoreError::Transport(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: noble-execd schema `{}` != `{EXECD_RPC_SCHEMA}`",
+            payload.schema
+        )));
+    }
+    if !payload.is_authenticated || !payload.is_execution_authorized {
+        return Err(CoreError::Transport(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: noble-execd response not authenticated/authorized"
+        )));
+    }
+    if payload.payload_cache_path.is_empty() {
+        return Err(CoreError::Transport(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: noble-execd returned empty payload_cache_path"
+        )));
+    }
+    if matches!(mode, ExecdAdmitMode::ExecAdmitAndRun) && payload.executable_entry_vaddr.is_none() {
+        return Err(CoreError::Transport(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: noble-execd ExecAdmit response missing \
+             executable_entry_vaddr"
+        )));
+    }
+    let view = verify_npkg_v3_structural_bytes(npkg_bytes).map_err(|e| {
+        CoreError::Transport(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: admitted .npkg v3 failed structural cross-check: {e}"
+        ))
+    })?;
+    let expected_npkg_b3 = *blake3::hash(npkg_bytes).as_bytes();
+    let _ = verify_execd_digest_parity("npkg_blake3", &payload.npkg_blake3, &expected_npkg_b3)?;
+    let _ = verify_execd_digest_parity("spec_id", &payload.spec_id, view.spec_id())?;
+    let _ = verify_execd_digest_parity("contract_id", &payload.contract_id, view.contract_id())?;
+    let _ = verify_execd_digest_parity("abi_id", &payload.abi_id, view.abi_id())?;
+    let artifact_digest =
+        verify_execd_digest_parity("artifact_blake3", &payload.artifact_blake3, view.artifact_blake3())?;
+    let observed_exec = verify_execd_digest_parity(
+        "exec_text_blake3",
+        &payload.exec_text_blake3,
+        expected_exec_text_blake3,
+    )?;
+    if !ct_root_eq(observed_exec.as_bytes(), view.exec_text_blake3()) {
+        return Err(CoreError::Transport(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: noble-execd exec_text_blake3 disagrees with .npkg view"
+        )));
+    }
+    let header_digest = verify_execd_digest_parity(
+        "header_blake3",
+        &payload.header_blake3,
+        view.header_blake3(),
+    )?;
+    if payload.exec_text_off != view.exec_text_off()
+        || payload.exec_text_len != view.exec_text_len()
+    {
+        return Err(CoreError::Transport(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: noble-execd exec_text bounds ({}, {}) disagree with .npkg view ({}, {})",
+            payload.exec_text_off,
+            payload.exec_text_len,
+            view.exec_text_off(),
+            view.exec_text_len()
+        )));
+    }
+    Ok((header_digest, observed_exec, artifact_digest))
+}
+
+fn compute_library_admit_digest(
+    header_digest: &Blake3Hex32,
+    exec_text_digest: &Blake3Hex32,
+    step_delta: u64,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(EXECD_LIBRARY_ADMIT_DIGEST_DOMAIN);
+    hasher.update(header_digest.as_bytes());
+    hasher.update(exec_text_digest.as_bytes());
+    hasher.update(&step_delta.to_le_bytes());
+    Blake3Hex32::from_bytes(*hasher.finalize().as_bytes()).to_hex()
+}
+
+/// Production [`RemoteNativeExecBridge`] speaking exact `noble-execd-rpc/v2` framing over a local
+/// Unix domain socket.
+///
+/// Confines `payload_cache_path` strictly to `<cache_root>/<artifact_blake3>.elf`, verifies
+/// single-FD `O_NOFOLLOW | O_NONBLOCK` permissions and BLAKE3 content parity, cross-checks all
+/// `.npkg` v3 identity digests against `verify_npkg_v3_structural_bytes`, and honestly reports
+/// `is_native_os_rx() == true` only for `ExecAdmitAndRun` (`LibraryAdmit => false`).
+#[derive(Clone, Debug)]
+pub struct ExecdUnixSocketNativeBridge {
+    socket_path: PathBuf,
+    cache_root: PathBuf,
+    staging_dir: PathBuf,
+    mode: ExecdAdmitMode,
+    timeout: Duration,
+}
+
+impl ExecdUnixSocketNativeBridge {
+    /// Construct a hardened `noble-execd-rpc/v2` Unix-socket bridge after verifying zero ancestor
+    /// symlinks and hardened permissions on `socket_path`, canonicalizing & validating
+    /// `cache_root`, and initializing a `0o700` hardened `staging_dir`.
+    pub fn new(
+        socket_path: PathBuf,
+        cache_root: PathBuf,
+        staging_dir: PathBuf,
+        mode: ExecdAdmitMode,
+    ) -> Result<Self, CoreError> {
+        let verified_socket = validate_execd_socket_path(&socket_path, false)?;
+        let verified_cache_root = validate_execd_cache_root(&cache_root)?;
+        let verified_staging = ensure_hardened_dir(&staging_dir)?;
+        #[cfg(unix)]
+        fs::set_permissions(&verified_staging, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            CoreError::Transport(format!(
+                "chmod 0700 staging dir `{}`: {e}",
+                verified_staging.display()
+            ))
+        })?;
+        Ok(Self {
+            socket_path: verified_socket,
+            cache_root: verified_cache_root,
+            staging_dir: verified_staging,
+            mode,
+            timeout: EXECD_DEFAULT_TIMEOUT,
+        })
+    }
+
+    /// Override the socket and child-process execution timeout.
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        self.socket_path.as_path()
+    }
+
+    #[must_use]
+    pub fn cache_root(&self) -> &Path {
+        self.cache_root.as_path()
+    }
+
+    #[must_use]
+    pub fn staging_dir(&self) -> &Path {
+        self.staging_dir.as_path()
+    }
+
+    #[must_use]
+    pub const fn mode(&self) -> ExecdAdmitMode {
+        self.mode
+    }
+}
+
+impl RemoteNativeExecBridge for ExecdUnixSocketNativeBridge {
+    fn wx_backend_id(&self) -> &'static str {
+        match self.mode {
+            ExecdAdmitMode::ExecAdmitAndRun => EXECD_BACKEND_NATIVE_EXEC,
+            ExecdAdmitMode::LibraryAdmit => EXECD_BACKEND_LIBRARY_ADMIT,
+        }
+    }
+
+    fn is_native_os_rx(&self) -> bool {
+        match self.mode {
+            ExecdAdmitMode::ExecAdmitAndRun => true,
+            ExecdAdmitMode::LibraryAdmit => false,
+        }
+    }
+
+    fn execute_admitted_npkg(
+        &self,
+        npkg_bytes: &[u8],
+        expected_exec_text_blake3: &[u8; 32],
+        step_delta: u64,
+    ) -> Result<RemoteNativeExecOutcome, CoreError> {
+        verify_existing_dir_no_symlinks(&self.staging_dir)?;
+        let seq = next_atomic_write_seq();
+        let staged_path = self.staging_dir.join(format!(
+            "execd-staged-{}-{seq}.npkg",
+            std::process::id()
+        ));
+        write_new_nofollow_temp_mode(&staged_path, npkg_bytes, Some(0o600))
+            .map_err(CoreError::Transport)?;
+        let _temp_guard = TempFileGuard {
+            path: staged_path.clone(),
+        };
+        let npkg_path = staged_path
+            .to_str()
+            .ok_or_else(|| {
+                CoreError::Transport("staged .npkg path is not valid UTF-8".to_string())
+            })?
+            .to_string();
+        let req = match self.mode {
+            ExecdAdmitMode::LibraryAdmit => ExecdRpcRequest::LibraryAdmit { npkg_path },
+            ExecdAdmitMode::ExecAdmitAndRun => ExecdRpcRequest::ExecAdmit { npkg_path },
+        };
+        let resp = send_execd_rpc_request(&self.socket_path, self.timeout, &req)?;
+        let payload = match resp {
+            ExecdRpcResponse::Admitted(p) => p,
+            ExecdRpcResponse::Denied(d) => {
+                return Err(CoreError::Transport(format!(
+                    "noble-execd denied admission ({}): {}",
+                    d.error_code, d.message
+                )));
+            }
+            ExecdRpcResponse::CacheStatus(_) | ExecdRpcResponse::Health(_) => {
+                return Err(CoreError::Transport(format!(
+                    "{E_COMPUTE_REMOTE_TAMPER}: unexpected noble-execd RPC response variant"
+                )));
+            }
+        };
+        let (header_digest, observed_exec, artifact_digest) = verify_execd_admit_payload(
+            &payload,
+            npkg_bytes,
+            expected_exec_text_blake3,
+            self.mode,
+        )?;
+        let cache_path = validate_cached_executable_path(
+            &payload.payload_cache_path,
+            &self.cache_root,
+            &artifact_digest,
+            self.mode,
+        )?;
+        let execution_digest_hex = match self.mode {
+            ExecdAdmitMode::LibraryAdmit => {
+                compute_library_admit_digest(&header_digest, &observed_exec, step_delta)
+            }
+            ExecdAdmitMode::ExecAdmitAndRun => {
+                let stdout = run_cached_payload_bounded(&cache_path, self.timeout)?;
+                Blake3Hex32::of_bytes(&stdout).to_hex()
+            }
+        };
+        Ok(RemoteNativeExecOutcome {
+            observed_exec_text_blake3: *expected_exec_text_blake3,
+            execution_digest_hex,
+            steps_executed: step_delta,
+        })
+    }
+}
+
+/// Query a live `noble-execd` daemon's `Health` RPC over `socket_path` (`noble-execd-rpc/v2`),
+/// verifying zero ancestor symlinks, hardened socket permissions, schema parity, `status == "ok"`,
+/// and duplicate-key rejection.
+pub fn query_execd_health(socket_path: &Path) -> Result<serde_json::Value, CoreError> {
+    let resp = send_execd_rpc_request(socket_path, EXECD_DEFAULT_TIMEOUT, &ExecdRpcRequest::Health)?;
+    match resp {
+        ExecdRpcResponse::Health(health) => {
+            if health.schema != EXECD_RPC_SCHEMA {
+                return Err(CoreError::Transport(format!(
+                    "noble-execd health schema `{}` != `{EXECD_RPC_SCHEMA}`",
+                    health.schema
+                )));
+            }
+            if health.status != "ok" {
+                return Err(CoreError::Transport(format!(
+                    "noble-execd health status `{}` != `ok`",
+                    health.status
+                )));
+            }
+            serde_json::to_value(&health)
+                .map_err(|e| CoreError::Transport(format!("serialize noble-execd health: {e}")))
+        }
+        ExecdRpcResponse::Denied(d) => Err(CoreError::Transport(format!(
+            "noble-execd health denied ({}): {}",
+            d.error_code, d.message
+        ))),
+        ExecdRpcResponse::Admitted(_) | ExecdRpcResponse::CacheStatus(_) => Err(
+            CoreError::Transport("unexpected noble-execd response to Health RPC".to_string()),
+        ),
+    }
 }

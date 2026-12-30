@@ -372,7 +372,9 @@ async fn spawn_hostile_ucm_server(
                         UcmWireRequest::HaveBlobs { digests } => {
                             UcmWireResponse::HaveBlobsResp { missing: digests }
                         }
-                        UcmWireRequest::PushBranch { .. } => UcmWireResponse::NotFound,
+                        UcmWireRequest::PushBranch { .. } | UcmWireRequest::GetHealth => {
+                            UcmWireResponse::NotFound
+                        }
                     };
                     let resp_bytes = serde_json::to_vec(&resp).expect("encode hostile resp");
                     let len_u32 = u32::try_from(resp_bytes.len()).expect("len u32");

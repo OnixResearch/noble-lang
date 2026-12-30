@@ -1,0 +1,30 @@
+= Full Production Completion: Live Gate-17 `ProofAdmitted` `noble ucm prove`, `noble ucm compile`/`gc --keep-last`, Confined `noble-execd` Bridge, Zero-Downtime Key Rotation & Live Non-Loopback LAN QUIC
+:scope: noble
+
+== Summary
+
+Closed all four remaining production boundaries (`a1bc14ea` -> HEAD) and completed two full rounds of independent red-team auditing (`2 P0, 7 P1, 6 P2, 5 P3` surfaced and closed at root, ending at `0 P0 / 0 P1 / 0 P2 / 0 P3` open):
+
+1. **Live Gate-17 `ProofAdmitted` Promotion & CAS Compiler (`crates/noble-tools`):**
+   - Added `noble ucm compile <path|#hash> --store <dir> --out <out.bin> [--branch main] [--json]` compiling verified `NFD1` `StoreWorldSsaProgram`s directly from CAS via `noble-lower::store_world_regalloc::compile_store_world_ssa_regalloc` (`execution_admitted: false`).
+   - Extended `noble ucm prove` with fail-closed paired live Gate-17 flags (`--admit-policy <policy.json> --lms-pubkey <pubkey.bin|hex> --base-ndjson <base.ndjson>`): parses canonical `noble-npkg-v3-admission-policy/v1`, rejects duplicate `(isa, symbol)` entries and omitted per-symbol `spec_id`, enforces `step_bound >= certified_bound.steps_const`, enforces `ReleaseKeyCustodyProfile::ProductionRelease` (rejecting `DEV_CI_LMS_PUBKEY_BLAKE3` with `E_RELEASE_DEV_KEY_FORBIDDEN`), delegates strictly through ALREADY-REGISTERED `noble_embed::npkg_v3::verify_npkg_v3_embed_admitted` (zero new Gate-17 sites), mints `AdmittedParetoCandidate::from_npkg_v3_admitted`, stages `proof_table_blob` + `proof_nld1_blob` + `npkg_v3_blob`, and promotes to `ParetoAdmissionTier::ProofAdmitted` so strict `noble ucm resolve` (without `--allow-unadmitted-diagnostic`) succeeds end-to-end.
+2. **Shallow History Compaction & Strictly Read-Only Dry-Run GC (`crates/noble-store-core`, `crates/noble-tools`):**
+   - Added closed enums `UcmGcHistoryPolicy::{FullBounded, KeepLast(usize)}` and `GcExecutionMode::{Execute, DryRun}` + `ShardedDiskBlobStore::gc_store_with_policy` and `noble ucm gc --store <dir> [--keep-last <N>] [--dry-run] [--json]`.
+   - `KeepLast(k)` (`1..=4096`) pins the latest `k` snapshots per branch without mutating `.head` files or rewriting hashes, with branch-order-independent bottom-up `FullBounded` subtree-height checking; `DryRun` runs strictly read-only creating zero lockfiles and succeeding on `0o555` read-only stores.
+3. **Confined Production `ExecdUnixSocketNativeBridge` (`tools/noble-iroh-store`):**
+   - Implemented `ExecdUnixSocketNativeBridge` speaking exact `noble-execd-rpc/v2` over Unix domain socket (`ExecdAdmitMode::{LibraryAdmit, ExecAdmitAndRun}`): confines `payload_cache_path` strictly to `<cache_root>/<artifact_blake3>.elf`, enforces single-fd `O_NOFOLLOW | O_NONBLOCK`, `(mode & 0o6222) == 0`, `(mode & 0o111) != 0` for `ExecAdmitAndRun`, full-fd BLAKE3 parity against `artifact_blake3`, full `.npkg` v3 structural cross-checks (`npkg_blake3`, `header_blake3`, `spec_id`, `contract_id`, `abi_id`, `artifact_blake3`, `exec_text_{off,len,blake3}`, `executable_entry_vaddr`), hardened `(mode & 0o022) == 0` socket & `cache_root`, incremental 16 KiB socket deadline, and grandchild-safe bounded child execution (`wait_execd_child_bounded` enforces deadline through pipe EOF drain).
+   - Honestly reports `is_native_os_rx() == false` for `LibraryAdmit` alongside new closed variant `ExpectedComputeBackend::DaemonAdmitOnly { backend_id }`, reserving `ExpectedComputeBackend::NativeRx` strictly for real native OS-RX execution.
+4. **Operational Health/Metrics, `0o600` Keygen, Zero-Downtime Key Rotation & Live Non-Loopback LAN QUIC (`tools/noble-iroh-store`):**
+   - Added `GetHealth` wire RPC + `AtomicU64` server telemetry (`UcmSyncServerMetricsSnapshot`, `UcmCacheServerMetricsSnapshot`) with client identity validation (`endpoint_id`, `service`, closed-set `bind_mode`/`push_policy`), `ucm-health` CLI, and `ucm-keygen` CLI (`KeygenOverwriteMode::{FailIfExists, Overwrite}`, in-place zeroized Ed25519 key handling via `hex::encode_to_slice`/`hex::decode_to_slice`, `O_NOFOLLOW` `0o600`).
+   - Added atomic live allowlist & access-policy rotation (`reload_allowed_peers`, `reload_access_policy`) across `IrohUcmSyncServer`, `IrohUcmCacheSyncServer`, and `IrohUcmComputePeer`, immediately closing revoked peers on persistent open QUIC connections (`conn.close(4, E_TRANSPORT_PEER_UNAUTHORIZED)`) without burning `max_requests` or inflating `served_requests`.
+   - Verified LIVE over real non-loopback LAN IPv4 on the host (`AuthenticatedBind` push/pull/cache-sync/`GetHealth`/zero-downtime key rotation) plus live static Linux x86-64 ELF64 execution inside `.npkg` v3 via `ExecdUnixSocketNativeBridge`.
+
+== Verification Receipts
+
+* **`check-tcb-hygiene`:** `23/23` PASS | **`ratchet-scorecard --check-monotonic-against origin/main`:** `25/25` PASS | **`readme --check`:** `18/18` PASS | **`vein --scorecard .`:** PASS (`line_packing_violations=0`).
+* **`cargo-octet guard --fail-on-errors`:** `0` errors across all modified `src/*.rs` files.
+* **Cross-Crate Tests:** `noble-store-core` `184/184` (`140` integration + `44` doctests + `--no-default-features`), `noble-tools` UCM `49/49`, `tools/noble-iroh-store` UCM `49/49` (`45` integration incl. `5/5` `ucm_ops_lan_execd_e2e` + `4` `compile_fail` doctests).
+
+== Upstream Friction Audit
+
+`Upstream Friction: none`

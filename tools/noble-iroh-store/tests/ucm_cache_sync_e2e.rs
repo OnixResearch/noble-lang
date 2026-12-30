@@ -451,7 +451,8 @@ async fn one_bit_bao_tamper_rejected_leaving_peer_b_clean() {
                     CacheSyncWireRequest::DiffCacheBlobs {
                         local_root_hex: _,
                         have_digests: _,
-                    } => {
+                    }
+                    | CacheSyncWireRequest::GetHealth => {
                         write_rogue_response(&mut send, &CacheSyncWireResponse::NotFound).await;
                     }
                 }
@@ -565,7 +566,8 @@ async fn tampered_npc1_nanoda_stack_256mib_rejected_fail_closed() {
                     CacheSyncWireRequest::DiffCacheBlobs {
                         local_root_hex: _,
                         have_digests: _,
-                    } => {
+                    }
+                    | CacheSyncWireRequest::GetHealth => {
                         write_rogue_response(&mut send, &CacheSyncWireResponse::NotFound).await;
                     }
                 }

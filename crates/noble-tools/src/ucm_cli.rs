@@ -138,7 +138,8 @@ usage: noble ucm <subcommand> [args...]
       Initialize a content-addressed namespace branch snapshot in <dir>.
   noble ucm add <file.nssa> --as <path> --store <dir> [--branch main] [--spec-id <hex64>] [--callee-root <hex64>]... [--doc <summary>] [--json]
       Parse .nssa, compute canonical signature_digest, store NFD1 DAG in CAS, and bind <path>.
-  noble ucm update <file.nssa> --as <path> --store <dir> [--branch main] [--spec-id <hex64>] [--callee-root <hex64>]... [--clear-callee-roots] [--doc <summary>] [--json]
+  noble ucm update <file.nssa> --as <path> --store <dir> [--branch main] [--spec-id <hex64>] \
+[--callee-root <hex64>]... [--clear-callee-roots] [--doc <summary>] [--json]
       Update <path>, compute transitive reverse-dependency frontier and alpha-equivalence cutoff.
   noble ucm move <old.path> <new.path> --store <dir> [--branch main] [--json]
       Zero-cost namespace rename preserving exact dag_blob and dag_root.
@@ -169,7 +170,8 @@ usage: noble ucm <subcommand> [args...]
   noble ucm propagate --store <dir> [--branch main] [--from <hex64> --to <hex64>] [--dry-run] [--json]
       Propagate pending or explicit NFD1 callee root rewrites across callers, \
       clearing stale concrete .npkg v3 blobs and recording advisory equivalence provenance (reproof_required=true).
-  noble ucm resolve <path|#hash> --store <dir> --isa <isa> [--max-stack <B>] [--max-steps <N>] [--ct <0..2>] [--allow-unadmitted-diagnostic] [--branch main] [--json]
+  noble ucm resolve <path|#hash> --store <dir> --isa <isa> [--max-stack <B>] [--max-steps <N>] \
+[--ct <0..2>] [--allow-unadmitted-diagnostic] [--branch main] [--json]
       Resolve the Pareto-optimal proof-admitted implementation for a term's spec_id (fails closed unless --allow-unadmitted-diagnostic).
   noble ucm equiv-register --lhs <path|#hash> --rhs <path|#hash> --proof-blob <hex64> --store <dir> [--dep-cut-mask <u64>] [--branch main] [--json]
       Record an unverified CAS-blob equivalence advisory edge in the store Pareto/E-graph index.
@@ -189,8 +191,12 @@ usage: noble ucm <subcommand> [args...]
       Deterministically evaluate a stored NFD1 term with O(1) NPC1 PureTest cache lookup and persistence.
   noble ucm prove <path|#hash> --store <dir> --npkg <file.npkg> --proof-nld1 <file.nld1> --isa <isa> --step-bound <N> --stack-bytes <B> \\
       --nanoda-stack <B> --con-ron-verified <bool> --leanchecker-verified <bool> [--checker-id <id>] [--spec-id <hex64>] [--abi-id <hex64>] \\
-      [--ct <0..2>] [--branch main] [--json]
-      Ingest a verified .npkg v3 + NLD1 proof into NPC1 cache, structural Pareto frontier, and branch term binding (execution_admitted=false).";
+      [--ct <0..2>] [--admit-policy <policy.json> --lms-pubkey <pubkey.bin|hex> --base-ndjson <base.ndjson>] [--branch main] [--json]
+      Ingest a verified .npkg v3 + NLD1 proof into NPC1 cache, Pareto frontier (ProofAdmitted with live Gate 17 policy), and branch binding.
+  noble ucm gc --store <dir> [--keep-last <N>] [--dry-run] [--json]
+      Run unified fail-closed store garbage collection across all roots with bounded UCM snapshot history compaction.
+  noble ucm compile <path|#hash> --store <dir> --out <out.bin> [--branch main] [--json]
+      Compile a verified CAS NFD1 StoreWorld term directly via untrusted noble-lower to raw x86-64 bytes (execution_admitted=false).";
 
 /// Closed output format selector for `noble ucm`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -367,6 +373,8 @@ pub fn run_ucm_cli(args: &[String]) -> Result<(), UcmCliError> {
         "effects" => crate::ucm_effects_cli::run_ucm_effects_cli(rest),
         "test" => crate::ucm_prove_test_cli::run_ucm_test_cli(rest),
         "prove" => crate::ucm_prove_test_cli::run_ucm_prove_cli(rest),
+        "gc" => crate::ucm_prove_test_cli::run_ucm_gc_cli(rest),
+        "compile" => crate::ucm_prove_test_cli::run_ucm_compile_cli(rest),
         other => {
             eprintln!("{UCM_CLI_USAGE}");
             Err(ucm_usage_err(format!(
@@ -2435,7 +2443,8 @@ fn parse_watch_config(args: &[String]) -> Result<Option<WatchConfig>, UcmCliErro
     }
     if parsed.positionals.len() != 1 {
         return Err(ucm_usage_err(
-            "usage: noble ucm watch <scratch.nssa> --as <path> --store <dir> [--branch main] [--auto-update] [--interval-ms <N>] [--max-events <N>] [--once] [--json]",
+            "usage: noble ucm watch <scratch.nssa> --as <path> --store <dir> [--branch main] \
+             [--auto-update] [--interval-ms <N>] [--max-events <N>] [--once] [--json]",
         ));
     }
     let as_raw = parsed

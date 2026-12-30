@@ -16,13 +16,16 @@
 //!    missing verification flags, flag-like values, and symlink `--npkg` / `--proof-nld1` — all
 //!    leaving the branch head, proof cache root, and world root completely untouched.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use noble_store_core::core::Blake3Hex32;
+use noble_store_core::local_disk::E_GC_INVALID_HISTORY_LIMIT;
+use noble_tools::lms_signer::{decode_hex, encode_hex, TestLmsSigner};
 use noble_tools::ucm_cache_cli::{
     PROOF_CACHE_ROOT_FILENAME, UCM_CACHE_GET_SCHEMA_V1, UCM_CACHE_STATS_SCHEMA_V1,
 };
@@ -31,16 +34,24 @@ use noble_tools::ucm_cutoff_cli::UCM_CUTOFF_CHECK_SCHEMA_V1;
 use noble_tools::ucm_propagate_cli::UCM_RESOLVE_SCHEMA_V1;
 use noble_tools::ucm_prove_test_cli::{
     DEFAULT_UCM_PROVE_CHECKER_ID, DEFAULT_UCM_TEST_CHECKER_ID, DEFAULT_UCM_TEST_ISA,
-    E_NUCM_PROVE_ABI_MISMATCH, E_NUCM_PROVE_SPEC_MISMATCH, E_NUCM_PROVE_SYMLINK,
-    E_NUCM_TEST_EVAL_FAILED, UCM_PROVE_SCHEMA_V1, UCM_PURE_TEST_SPEC_DOMAIN, UCM_TEST_SCHEMA_V1,
+    E_NUCM_PROVE_ABI_MISMATCH, E_NUCM_PROVE_POLICY_INVALID, E_NUCM_PROVE_SPEC_MISMATCH,
+    E_NUCM_PROVE_SYMLINK, E_NUCM_TEST_EVAL_FAILED, UCM_COMPILE_ISA_X86_64_REGALLOC,
+    UCM_COMPILE_SCHEMA_V1, UCM_GC_SCHEMA_V1, UCM_PROVE_LIVE_ADMISSION_NOTE, UCM_PROVE_SCHEMA_V1,
+    UCM_PURE_TEST_SPEC_DOMAIN, UCM_TEST_SCHEMA_V1,
 };
 use noble_verify_core::lean_kernel_nostd::{
-    checkpoint_base_env, BaseCheckpointRoots, KernelCheckLimits,
+    checkpoint_base_env, derive_delta_meaning_closure_blake3, BaseCheckpointRoots,
+    BaseEnvCheckpoint, KernelCheckLimits,
 };
 use noble_verify_core::npkg_core::{
     NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode, NFAT_PAYLOAD_HEADER_SIZE,
     NFAT_PAYLOAD_MAGIC, NFAT_SLICE_RECORD_SIZE,
 };
+use noble_verify_core::npkg_v3_core::{
+    verify_npkg_v3_structural_bytes, E_NPKG_V3_CODE_BINDING_MISMATCH,
+    E_NPKG_V3_MEANING_CLOSURE_MISMATCH, E_RELEASE_DEV_KEY_FORBIDDEN,
+};
+use noble_verify_core::option_b_dag::{ByteListLayout, OptionBNoStdExprAst};
 use noble_verify_ext::encode_delta_from_text_export;
 use noble_verify_ext::npkg_v3_builder::{
     build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol,
@@ -536,6 +547,7 @@ fn ucm_prove_one_command_populates_cache_branch_and_pareto() {
     assert_eq!(proved["isa_tag"], fix.isa_tag);
     assert_eq!(proved["npkg_v3_blob"], expected_npkg_hex);
     assert_eq!(proved["proof_nld1_blob"], expected_nld1_hex);
+    assert!(proved["proof_table_blob"].is_null());
     assert!(proved["cache_root"].is_string());
     assert!(proved["world_root"].is_string());
     assert!(proved["snapshot_hash"].is_string());
@@ -2200,4 +2212,1357 @@ fn ucm_prove_missing_file_with_rejected_fail_closed_name_returns_io_not_symlink(
     let err_nld1 = String::from_utf8_lossy(&out_nld1.stderr);
     assert!(err_nld1.contains(E_NUCM_IO), "stderr={err_nld1}");
     assert!(!err_nld1.contains(E_NUCM_PROVE_SYMLINK), "stderr={err_nld1}");
+}
+
+// ---------------------------------------------------------------------------
+// Boundary #4 CLI E2E: `noble ucm gc --store <dir> [--keep-last <N>] [--dry-run] [--json]`
+// ---------------------------------------------------------------------------
+
+fn count_blob_files_recursive(dir: &Path) -> usize {
+    let mut count = 0usize;
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                count += count_blob_files_recursive(&p);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("blob") {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+#[test]
+fn ucm_gc_cli_dry_run_and_keep_last_compacts_history() {
+    let dir = TempDirGuard::create("ucm_gc_cli");
+    let store_dir = dir.path().join("store");
+    let store_s = store_dir.to_str().expect("utf8 store");
+    let _ = run_ucm_json_ok(&["init", "--store", store_s, "--json"]);
+
+    // Add initial version + 4 updates => 5 distinct term DAGs & 6 snapshots in history.
+    let src_path = dir.path().join("evolving.nssa");
+    for version in 1u64..=5u64 {
+        let src = format!(
+            "fn mix(%a: i64, %b: i64) -> i64 {{\n\
+               %s = i64.add %a, %b\n\
+               %c = const {version}\n\
+               %r = i64.mul %s, %c\n\
+               ret %r\n\
+             }}\n"
+        );
+        fs::write(&src_path, src).expect("write evolving.nssa");
+        let sub = if version == 1 { "add" } else { "update" };
+        let _ = run_ucm_json_ok(&[
+            sub,
+            src_path.to_str().expect("utf8"),
+            "--as",
+            "math.mix",
+            "--store",
+            store_s,
+            "--json",
+        ]);
+    }
+
+    let head_file = store_dir.join("ucm-branches").join("main.head");
+    let head_before = fs::read_to_string(&head_file).expect("read main.head before gc");
+    let blobs_dir = store_dir.join("blobs");
+    let blob_count_before = count_blob_files_recursive(&blobs_dir);
+    assert!(
+        blob_count_before >= 10,
+        "expected >= 10 blobs before GC, found {blob_count_before}"
+    );
+
+    // 1. Dry-run predicts deletions with 0 disk changes.
+    let dry = run_ucm_json_ok(&[
+        "gc",
+        "--store",
+        store_s,
+        "--keep-last",
+        "2",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(dry["schema"], UCM_GC_SCHEMA_V1);
+    assert_eq!(dry["ok"], true);
+    assert_eq!(dry["history_policy"], "keep_last");
+    assert_eq!(dry["keep_last"], 2);
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["execution_admitted"], false);
+    let predicted_deleted = dry["deleted_blobs"].as_u64().expect("predicted deleted_blobs");
+    let predicted_reclaimed = dry["reclaimed_bytes"]
+        .as_u64()
+        .expect("predicted reclaimed_bytes");
+    assert!(predicted_deleted > 0, "dry-run must predict deletions: {dry}");
+    assert!(predicted_reclaimed > 0, "dry-run must predict reclaimed bytes: {dry}");
+    assert_eq!(
+        count_blob_files_recursive(&blobs_dir),
+        blob_count_before,
+        "dry-run must delete 0 blobs on disk"
+    );
+    assert_eq!(
+        fs::read_to_string(&head_file).expect("head after dry-run"),
+        head_before
+    );
+
+    // 2. Real GC reclaims exact predicted blobs while preserving `.head` and latest 2 snapshots.
+    let live = run_ucm_json_ok(&["gc", "--store", store_s, "--keep-last", "2", "--json"]);
+    assert_eq!(live["schema"], UCM_GC_SCHEMA_V1);
+    assert_eq!(live["ok"], true);
+    assert_eq!(live["history_policy"], "keep_last");
+    assert_eq!(live["keep_last"], 2);
+    assert_eq!(live["dry_run"], false);
+    assert_eq!(live["deleted_blobs"], predicted_deleted);
+    assert_eq!(live["reclaimed_bytes"], predicted_reclaimed);
+    assert_eq!(live["execution_admitted"], false);
+    assert_eq!(
+        fs::read_to_string(&head_file).expect("head after live gc"),
+        head_before,
+        "GC must never mutate .head"
+    );
+    let blob_count_after = count_blob_files_recursive(&blobs_dir);
+    assert_eq!(
+        blob_count_after,
+        blob_count_before - (predicted_deleted as usize),
+        "live GC must delete exact predicted count"
+    );
+
+    // Latest term remains intact and readable via `noble ucm view`.
+    let view = run_ucm_json_ok(&["view", "math.mix", "--store", store_s, "--json"]);
+    assert_eq!(view["ok"], true);
+    assert!(
+        view["rendered"].as_str().expect("rendered").contains("const 5"),
+        "latest version must survive GC"
+    );
+
+    // Repeat GC is idempotent (0 deletions).
+    let repeat = run_ucm_json_ok(&["gc", "--store", store_s, "--keep-last", "2", "--json"]);
+    assert_eq!(repeat["deleted_blobs"], 0);
+    assert_eq!(repeat["reclaimed_bytes"], 0);
+
+    // Text mode & --help succeed cleanly.
+    let text_out = run_ucm(&["gc", "--store", store_s, "--dry-run"]);
+    assert!(text_out.status.success());
+    assert!(String::from_utf8_lossy(&text_out.stdout).contains("execution_admitted : false"));
+    assert!(run_ucm(&["gc", "--help"]).status.success());
+
+    // 3. Negative controls: --keep-last 0 fails closed with E_GC_INVALID_HISTORY_LIMIT;
+    //    missing --store fails closed without mkdir.
+    let zero_out = run_ucm(&["gc", "--store", store_s, "--keep-last", "0", "--json"]);
+    assert!(!zero_out.status.success());
+    let zero_err = String::from_utf8_lossy(&zero_out.stderr);
+    assert!(
+        zero_err.contains(E_GC_INVALID_HISTORY_LIMIT),
+        "expected {E_GC_INVALID_HISTORY_LIMIT}, stderr={zero_err}"
+    );
+
+    let missing_store = dir.path().join("nonexistent-gc-store");
+    let missing_out = run_ucm(&[
+        "gc",
+        "--store",
+        missing_store.to_str().expect("utf8"),
+        "--json",
+    ]);
+    assert!(!missing_out.status.success());
+    assert!(
+        !missing_store.exists(),
+        "noble ucm gc must never mkdir nonexistent --store"
+    );
+    assert!(String::from_utf8_lossy(&missing_out.stderr).contains(E_NUCM_STORE));
+}
+
+// ---------------------------------------------------------------------------
+// Boundary #1a CLI E2E: `noble ucm compile <path|#hash> --store <dir> --out <out.bin>`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ucm_compile_cli_emits_real_x86_64_bytes_from_cas() {
+    let dir = TempDirGuard::create("ucm_compile_cli");
+    let store_dir = dir.path().join("store");
+    let store_s = store_dir.to_str().expect("utf8 store");
+    let mix_path = dir.path().join("mix.nssa");
+    fs::write(&mix_path, NSSA_PURE_MIX).expect("write mix.nssa");
+
+    let _ = run_ucm_json_ok(&["init", "--store", store_s, "--json"]);
+    let added = run_ucm_json_ok(&[
+        "add",
+        mix_path.to_str().expect("utf8"),
+        "--as",
+        "math.mix",
+        "--store",
+        store_s,
+        "--json",
+    ]);
+    let dag_root = added["dag_root"].as_str().expect("dag_root").to_string();
+
+    let out_bin = dir.path().join("mix.bin");
+    let compiled = run_ucm_json_ok(&[
+        "compile",
+        "math.mix",
+        "--store",
+        store_s,
+        "--out",
+        out_bin.to_str().expect("utf8"),
+        "--json",
+    ]);
+    assert_eq!(compiled["schema"], UCM_COMPILE_SCHEMA_V1);
+    assert_eq!(compiled["ok"], true);
+    assert_eq!(compiled["term_path"], "math.mix");
+    assert_eq!(compiled["branch"], "main");
+    assert_eq!(compiled["dag_root"], dag_root);
+    assert_eq!(compiled["isa"], UCM_COMPILE_ISA_X86_64_REGALLOC);
+    assert_eq!(compiled["execution_admitted"], false);
+    assert!(compiled["admission_note"].is_string());
+
+    let code_bytes = compiled["code_bytes"].as_u64().expect("code_bytes") as usize;
+    let code_blake3 = compiled["code_blake3"]
+        .as_str()
+        .expect("code_blake3")
+        .to_string();
+    assert!(code_bytes > 0, "compiled machine bytes must be non-empty");
+
+    let disk_bytes = fs::read(&out_bin).expect("read compiled out.bin");
+    assert_eq!(disk_bytes.len(), code_bytes);
+    assert_eq!(Blake3Hex32::of_bytes(&disk_bytes).to_hex(), code_blake3);
+    assert_eq!(
+        disk_bytes.last().copied(),
+        Some(0xc3u8),
+        "compiled x86-64 leaf kernel should end with RET (0xc3)"
+    );
+
+    // Compile by #hash_prefix selector yields byte-identical output.
+    let out_bin2 = dir.path().join("mix_hash.bin");
+    let hash_sel = format!("#{}", &dag_root[..12]);
+    let compiled2 = run_ucm_json_ok(&[
+        "compile",
+        &hash_sel,
+        "--store",
+        store_s,
+        "--out",
+        out_bin2.to_str().expect("utf8"),
+        "--json",
+    ]);
+    assert_eq!(compiled2["code_blake3"], code_blake3);
+    assert_eq!(fs::read(&out_bin2).expect("read out_bin2"), disk_bytes);
+
+    // Text mode & --help succeed cleanly.
+    let out_bin3 = dir.path().join("mix_text.bin");
+    let text_out = run_ucm(&[
+        "compile",
+        "math.mix",
+        "--store",
+        store_s,
+        "--out",
+        out_bin3.to_str().expect("utf8"),
+    ]);
+    assert!(text_out.status.success());
+    assert!(String::from_utf8_lossy(&text_out.stdout).contains("execution_admitted : false"));
+    assert!(run_ucm(&["compile", "--help"]).status.success());
+
+    // Negative control: symlink --out rejected fail-closed.
+    #[cfg(unix)]
+    {
+        let target = dir.path().join("symlink_target.bin");
+        fs::write(&target, b"keep").expect("write target");
+        let sym_out = dir.path().join("out_link.bin");
+        std::os::unix::fs::symlink(&target, &sym_out).expect("symlink --out");
+        let res = run_ucm(&[
+            "compile",
+            "math.mix",
+            "--store",
+            store_s,
+            "--out",
+            sym_out.to_str().expect("utf8"),
+        ]);
+        assert!(!res.status.success(), "symlink --out must fail closed");
+        assert_eq!(fs::read(&target).expect("read target"), b"keep");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Boundary #1b CLI E2E: Live Gate-17 `ProofAdmitted` promotion on `noble ucm prove`
+// ---------------------------------------------------------------------------
+
+const LIVE_PROVE_TARGET_ROOT: &str = "NobleUcmLiveProve.code_ok";
+const LIVE_PROVE_CODE_DEF: &str = "NobleUcmLiveProveCode";
+const LIVE_PROVE_SYMBOL_NAME: &str = "ucm_live_prove_fn";
+
+const LIVE_PROVE_LEAN_BASE_SRC: &str = r#"
+def ucmLiveSem (xs : List UInt8) : Prop := xs = xs
+theorem ucmLiveSem_ok (xs : List UInt8) : ucmLiveSem xs := rfl
+def ucmLiveAnchor : List UInt8 := [0x00, 0x01]
+theorem ucmLiveAnchor_ok : ucmLiveSem ucmLiveAnchor := ucmLiveSem_ok ucmLiveAnchor
+"#;
+
+struct LiveGate17Fixture {
+    base_ndjson: String,
+    checkpoint: BaseEnvCheckpoint,
+    meaning_pin: [u8; 32],
+    next_in: u32,
+    next_ie: u32,
+    list_u8_ty_ie: u32,
+    list_nil_u8_ie: u32,
+    list_cons_u8_ie: u32,
+    ofnat_u8_ie: u32,
+    uint8_inst_ofnat_ie: u32,
+    sem_ie: u32,
+    sem_ok_ie: u32,
+}
+
+fn find_lean435_bin_dir_for_live_prove() -> PathBuf {
+    if let Ok(dir) = std::env::var("NOBLE_LEAN_BIN_DIR") {
+        let p = PathBuf::from(dir);
+        if p.join("lean").is_file() && p.join("leanexport").is_file() {
+            return p;
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for entry in std::env::split_paths(&path_var) {
+            if entry.join("lean").is_file() && entry.join("leanexport").is_file() {
+                return entry;
+            }
+        }
+    }
+    panic!("Lean 4.35 (lean + leanexport) not found in NOBLE_LEAN_BIN_DIR or PATH");
+}
+
+fn live_gate17_expected_stmt() -> OptionBNoStdExprAst {
+    OptionBNoStdExprAst::app(
+        OptionBNoStdExprAst::Const("ucmLiveSem".to_string()),
+        OptionBNoStdExprAst::Const(LIVE_PROVE_CODE_DEF.to_string()),
+    )
+}
+
+fn live_gate17_encode_nld1(fix: &LiveGate17Fixture, code: &[u8]) -> Vec<u8> {
+    let mut full = fix.base_ndjson.clone();
+    let code_in = fix.next_in;
+    let ns_in = fix.next_in + 1;
+    let thm_in = fix.next_in + 2;
+    full.push_str(&format!(
+        "{{\"in\":{code_in},\"str\":{{\"pre\":0,\"str\":\"{LIVE_PROVE_CODE_DEF}\"}}}}\n"
+    ));
+    full.push_str(&format!(
+        "{{\"in\":{ns_in},\"str\":{{\"pre\":0,\"str\":\"NobleUcmLiveProve\"}}}}\n"
+    ));
+    full.push_str(&format!(
+        "{{\"in\":{thm_in},\"str\":{{\"pre\":{ns_in},\"str\":\"code_ok\"}}}}\n"
+    ));
+    let mut next_ie = fix.next_ie;
+    let mut tail_ie = fix.list_nil_u8_ie;
+    for &b in code.iter().rev() {
+        let lit_ie = next_ie;
+        next_ie += 1;
+        full.push_str(&format!("{{\"ie\":{lit_ie},\"natVal\":\"{b}\"}}\n"));
+        let ofnat_lit = next_ie;
+        next_ie += 1;
+        full.push_str(&format!(
+            "{{\"ie\":{ofnat_lit},\"app\":{{\"fn\":{},\"arg\":{lit_ie}}}}}\n",
+            fix.ofnat_u8_ie
+        ));
+        let inst_lit = next_ie;
+        next_ie += 1;
+        full.push_str(&format!(
+            "{{\"ie\":{inst_lit},\"app\":{{\"fn\":{},\"arg\":{lit_ie}}}}}\n",
+            fix.uint8_inst_ofnat_ie
+        ));
+        let elem_ie = next_ie;
+        next_ie += 1;
+        full.push_str(&format!(
+            "{{\"ie\":{elem_ie},\"app\":{{\"fn\":{ofnat_lit},\"arg\":{inst_lit}}}}}\n"
+        ));
+        let cons_elem = next_ie;
+        next_ie += 1;
+        full.push_str(&format!(
+            "{{\"ie\":{cons_elem},\"app\":{{\"fn\":{},\"arg\":{elem_ie}}}}}\n",
+            fix.list_cons_u8_ie
+        ));
+        let cons_full = next_ie;
+        next_ie += 1;
+        full.push_str(&format!(
+            "{{\"ie\":{cons_full},\"app\":{{\"fn\":{cons_elem},\"arg\":{tail_ie}}}}}\n"
+        ));
+        tail_ie = cons_full;
+    }
+    let code_const_ie = next_ie;
+    next_ie += 1;
+    full.push_str(&format!(
+        "{{\"ie\":{code_const_ie},\"const\":{{\"name\":{code_in},\"us\":[]}}}}\n"
+    ));
+    let thm_ty_ie = next_ie;
+    next_ie += 1;
+    full.push_str(&format!(
+        "{{\"ie\":{thm_ty_ie},\"app\":{{\"fn\":{},\"arg\":{code_const_ie}}}}}\n",
+        fix.sem_ie
+    ));
+    let thm_val_ie = next_ie;
+    full.push_str(&format!(
+        "{{\"ie\":{thm_val_ie},\"app\":{{\"fn\":{},\"arg\":{code_const_ie}}}}}\n",
+        fix.sem_ok_ie
+    ));
+    full.push_str(&format!(
+        "{{\"def\":{{\"name\":{code_in},\"type\":{},\"value\":{tail_ie},\"levelParams\":[],\"safety\":\"safe\"}}}}\n",
+        fix.list_u8_ty_ie
+    ));
+    full.push_str(&format!(
+        "{{\"thm\":{{\"name\":{thm_in},\"type\":{thm_ty_ie},\"value\":{thm_val_ie},\"levelParams\":[]}}}}\n"
+    ));
+    encode_delta_from_text_export(
+        &full,
+        fix.checkpoint.base_decl_names(),
+        fix.checkpoint.closure_blake3(),
+    )
+    .expect("encode live Gate 17 NLD1")
+}
+
+fn live_gate17_fixture() -> &'static LiveGate17Fixture {
+    static FIX: OnceLock<LiveGate17Fixture> = OnceLock::new();
+    FIX.get_or_init(|| {
+        let bin_dir = find_lean435_bin_dir_for_live_prove();
+        let tmp_dir = TempDirGuard::create("live_gate17_lean");
+        let lean_path = tmp_dir.path().join("UcmLiveProveBase.lean");
+        let olean_path = tmp_dir.path().join("UcmLiveProveBase.olean");
+        fs::write(&lean_path, LIVE_PROVE_LEAN_BASE_SRC).expect("write lean");
+        let path_env = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let compile = Command::new(bin_dir.join("lean"))
+            .env("PATH", &path_env)
+            .env("LEAN_PATH", tmp_dir.path())
+            .arg("-R")
+            .arg(tmp_dir.path())
+            .arg("-o")
+            .arg(&olean_path)
+            .arg(&lean_path)
+            .output()
+            .expect("lean");
+        assert!(compile.status.success(), "lean compile failed");
+        let export = Command::new(bin_dir.join("leanexport"))
+            .env("PATH", &path_env)
+            .env("LEAN_PATH", tmp_dir.path())
+            .args([
+                "UcmLiveProveBase",
+                "--",
+                "ucmLiveAnchor_ok",
+                "ucmLiveSem_ok",
+            ])
+            .output()
+            .expect("leanexport");
+        assert!(export.status.success(), "leanexport failed");
+        let mut base_ndjson = String::from_utf8(export.stdout).expect("utf8");
+        if !base_ndjson.ends_with('\n') {
+            base_ndjson.push('\n');
+        }
+
+        let mut max_in = 0u32;
+        let mut max_ie = 0u32;
+        let mut names: BTreeMap<u32, String> = BTreeMap::new();
+        let mut apps: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+        let mut consts: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut anchor_def: Option<(u32, u32)> = None;
+        let mut anchor_thm_val: Option<u32> = None;
+        for line in base_ndjson.lines() {
+            let v: Value = serde_json::from_str(line).expect("ndjson");
+            if let Some(id) = v.get("in").and_then(Value::as_u64) {
+                let id = id as u32;
+                max_in = max_in.max(id);
+                if let Some(s) = v.get("str") {
+                    let pre = s["pre"].as_u64().expect("pre") as u32;
+                    let seg = s["str"].as_str().expect("str");
+                    let full_name = if pre == 0 {
+                        seg.to_string()
+                    } else {
+                        format!("{}.{seg}", names.get(&pre).map_or("", String::as_str))
+                    };
+                    names.insert(id, full_name);
+                } else if let Some(n) = v.get("num") {
+                    let pre = n["pre"].as_u64().expect("pre") as u32;
+                    let num = n["i"].as_u64().expect("num");
+                    let full_name = if pre == 0 {
+                        num.to_string()
+                    } else {
+                        format!("{}.{num}", names.get(&pre).map_or("", String::as_str))
+                    };
+                    names.insert(id, full_name);
+                }
+            } else if let Some(id) = v.get("ie").and_then(Value::as_u64) {
+                let id = id as u32;
+                max_ie = max_ie.max(id);
+                if let Some(app) = v.get("app") {
+                    apps.insert(
+                        id,
+                        (
+                            app["fn"].as_u64().expect("fn") as u32,
+                            app["arg"].as_u64().expect("arg") as u32,
+                        ),
+                    );
+                } else if let Some(c) = v.get("const") {
+                    consts.insert(id, c["name"].as_u64().expect("cname") as u32);
+                }
+            } else if let Some(def) = v.get("def") {
+                let nm_id = def["name"].as_u64().expect("name") as u32;
+                if names.get(&nm_id).map(String::as_str) == Some("ucmLiveAnchor") {
+                    anchor_def = Some((
+                        def["type"].as_u64().expect("ty") as u32,
+                        def["value"].as_u64().expect("val") as u32,
+                    ));
+                }
+            } else if let Some(thm) = v.get("thm") {
+                let nm_id = thm["name"].as_u64().expect("name") as u32;
+                if names.get(&nm_id).map(String::as_str) == Some("ucmLiveAnchor_ok") {
+                    anchor_thm_val = Some(thm["value"].as_u64().expect("val") as u32);
+                }
+            }
+        }
+        let (list_u8_ty_ie, anchor_val_ie) = anchor_def.expect("anchor");
+        let (cons0_fn, tail1_ie) = apps[&anchor_val_ie];
+        let (list_cons_u8_ie, elem0_ie) = apps[&cons0_fn];
+        let (_, list_nil_u8_ie) = apps[&tail1_ie];
+        let (ofnat_lit0_ie, inst_lit0_ie) = apps[&elem0_ie];
+        let (ofnat_u8_ie, _) = apps[&ofnat_lit0_ie];
+        let (uint8_inst_ofnat_ie, _) = apps[&inst_lit0_ie];
+        let (sem_ok_ie, _) = apps[&anchor_thm_val.expect("anchor_ok")];
+        let sem_ie = *consts
+            .iter()
+            .find(|(_, &nm)| names.get(&nm).map(String::as_str) == Some("ucmLiveSem"))
+            .expect("sem")
+            .0;
+
+        let limits = KernelCheckLimits {
+            max_steps: 20_000_000,
+            max_depth: 512,
+            max_expr_nodes: 1_000_000,
+            max_decls: 100_000,
+        };
+        let checkpoint = checkpoint_base_env(
+            base_ndjson.as_bytes(),
+            BaseCheckpointRoots::AllDeclsInDag,
+            64 * 1024 * 1024,
+            &limits,
+        )
+        .expect("checkpoint");
+        let mut fix = LiveGate17Fixture {
+            base_ndjson,
+            checkpoint,
+            meaning_pin: [0u8; 32],
+            next_in: max_in + 1,
+            next_ie: max_ie + 1,
+            list_u8_ty_ie,
+            list_nil_u8_ie,
+            list_cons_u8_ie,
+            ofnat_u8_ie,
+            uint8_inst_ofnat_ie,
+            sem_ie,
+            sem_ok_ie,
+        };
+        let spec_nld1 = live_gate17_encode_nld1(&fix, &[]);
+        fix.meaning_pin = derive_delta_meaning_closure_blake3(
+            &fix.checkpoint,
+            &spec_nld1,
+            &live_gate17_expected_stmt(),
+            LIVE_PROVE_CODE_DEF,
+            ByteListLayout::FlatU8,
+            limits,
+        )
+        .expect("meaning pin");
+        fix
+    })
+}
+
+fn build_signed_live_gate17_npkg(
+    fix: &LiveGate17Fixture,
+    exec_code: &[u8],
+    proof_code: &[u8],
+    spec_id: &Blake3Hex32,
+    abi_id: &Blake3Hex32,
+    isa_profile: NpkgCoreIsaProfile,
+    e_machine: u16,
+    stack_bound_bytes: u32,
+    signer: &TestLmsSigner,
+) -> (Vec<u8>, Vec<u8>) {
+    let text_off = 4096usize;
+    let mut elf = vec![0u8; text_off + exec_code.len()];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2;
+    elf[5] = 1;
+    elf[6] = 1;
+    elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+    elf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[24..32].copy_from_slice(&(text_off as u64).to_le_bytes());
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    elf[56..58].copy_from_slice(&2u16.to_le_bytes());
+    let p0 = 64usize;
+    elf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
+    elf[p0 + 4..p0 + 8].copy_from_slice(&4u32.to_le_bytes());
+    elf[p0 + 32..p0 + 40].copy_from_slice(&176u64.to_le_bytes());
+    elf[p0 + 40..p0 + 48].copy_from_slice(&176u64.to_le_bytes());
+    elf[p0 + 48..p0 + 56].copy_from_slice(&4096u64.to_le_bytes());
+    let p1 = p0 + 56;
+    let clen = exec_code.len() as u64;
+    elf[p1..p1 + 4].copy_from_slice(&1u32.to_le_bytes());
+    elf[p1 + 4..p1 + 8].copy_from_slice(&5u32.to_le_bytes());
+    elf[p1 + 8..p1 + 16].copy_from_slice(&(text_off as u64).to_le_bytes());
+    elf[p1 + 16..p1 + 24].copy_from_slice(&(text_off as u64).to_le_bytes());
+    elf[p1 + 24..p1 + 32].copy_from_slice(&(text_off as u64).to_le_bytes());
+    elf[p1 + 32..p1 + 40].copy_from_slice(&clen.to_le_bytes());
+    elf[p1 + 40..p1 + 48].copy_from_slice(&clen.to_le_bytes());
+    elf[p1 + 48..p1 + 56].copy_from_slice(&4096u64.to_le_bytes());
+    elf[text_off..text_off + exec_code.len()].copy_from_slice(exec_code);
+
+    let contract_id = Blake3Hex32::of_bytes(b"contract:live_gate17_prove");
+    let nld1 = live_gate17_encode_nld1(fix, proof_code);
+    let sym = NpkgV3BuildSymbol {
+        name: LIVE_PROVE_SYMBOL_NAME,
+        exec_offset: 0,
+        size_bytes: exec_code.len() as u32,
+        stack_bound_bytes,
+        isa_profile,
+        spec_id: *spec_id.as_bytes(),
+        target_root: LIVE_PROVE_TARGET_ROOT,
+        nld1_bytes: &nld1,
+    };
+    let unsigned = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: *spec_id.as_bytes(),
+        contract_id: *contract_id.as_bytes(),
+        abi_id: *abi_id.as_bytes(),
+        metadata_bytes: b"live-gate17",
+        exec_text_bytes: exec_code,
+        payload_bytes: &elf,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &[sym],
+    })
+    .expect("build unsigned .npkg v3");
+
+    let sig_msg = verify_npkg_v3_structural_bytes(&unsigned)
+        .expect("structural view")
+        .canonical_embedded_lms_signing_message_v3();
+    let sig_hex = signer.sign_hex(0, &[0x7au8; 32], &sig_msg);
+    let sig_bytes = decode_hex(&sig_hex).expect("decode sig bytes");
+
+    let sym_signed = NpkgV3BuildSymbol {
+        name: LIVE_PROVE_SYMBOL_NAME,
+        exec_offset: 0,
+        size_bytes: exec_code.len() as u32,
+        stack_bound_bytes,
+        isa_profile,
+        spec_id: *spec_id.as_bytes(),
+        target_root: LIVE_PROVE_TARGET_ROOT,
+        nld1_bytes: &nld1,
+    };
+    let signed = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: *spec_id.as_bytes(),
+        contract_id: *contract_id.as_bytes(),
+        abi_id: *abi_id.as_bytes(),
+        metadata_bytes: b"live-gate17",
+        exec_text_bytes: exec_code,
+        payload_bytes: &elf,
+        witness_bytes: &[],
+        approval_bytes: &sig_bytes,
+        symbols: &[sym_signed],
+    })
+    .expect("build signed .npkg v3");
+    (signed, nld1)
+}
+
+#[test]
+fn ucm_prove_live_gate17_admit_policy_promotes_to_proof_admitted_and_strict_resolve_succeeds() {
+    let fix = live_gate17_fixture();
+    let dir = TempDirGuard::create("ucm_prove_live_g17");
+    let store_dir = dir.path().join("store");
+    let store_s = store_dir.to_str().expect("utf8 store");
+    let nssa_path = dir.path().join("kernel.nssa");
+    fs::write(&nssa_path, NSSA_PURE_MIX).expect("write kernel.nssa");
+
+    let (isa_profile, e_machine) = (NpkgCoreIsaProfile::X86_64Baseline, 62u16);
+    let isa_str = isa_profile.as_str();
+    let spec_id = Blake3Hex32::of_bytes(b"spec:live_gate17_prove_e2e");
+    let abi_id = Blake3Hex32::of_bytes(b"abi:live_gate17_prove_e2e");
+    let spec_hex = spec_id.to_hex();
+
+    // Non-dev LMS signer (ProductionRelease rejects DEV_CI_LMS_PUBKEY_BLAKE3!).
+    let prod_signer = TestLmsSigner::from_seed([0x41; 16], [0x52; 32]);
+    let other_signer = TestLmsSigner::from_seed([0x91; 16], [0x92; 32]);
+    let dev_signer = TestLmsSigner::dev_ci_default();
+
+    let honest_code = [0x31u8, 0xc0u8, 0xc3u8]; // xor eax, eax ; ret
+    let swapped_code = [0x90u8, 0x90u8, 0xc3u8];
+    let (signed_npkg, nld1_bytes) = build_signed_live_gate17_npkg(
+        fix,
+        &honest_code,
+        &honest_code,
+        &spec_id,
+        &abi_id,
+        isa_profile,
+        e_machine,
+        64,
+        &prod_signer,
+    );
+    let expected_npkg_hex = Blake3Hex32::of_bytes(&signed_npkg).to_hex();
+
+    let npkg_path = dir.path().join("signed.npkg");
+    let nld1_path = dir.path().join("proof.nld1");
+    let base_ndjson_path = dir.path().join("base.ndjson");
+    let pk_bin_path = dir.path().join("prod_lms.pk.bin");
+    let pk_hex_path = dir.path().join("prod_lms.pk.hex");
+    let other_pk_path = dir.path().join("other_lms.pk.bin");
+    let dev_pk_path = dir.path().join("dev_lms.pk.bin");
+    let policy_path = dir.path().join("admit_policy.json");
+
+    fs::write(&npkg_path, &signed_npkg).expect("write signed.npkg");
+    fs::write(&nld1_path, &nld1_bytes).expect("write proof.nld1");
+    fs::write(&base_ndjson_path, &fix.base_ndjson).expect("write base.ndjson");
+    fs::write(
+        &pk_bin_path,
+        decode_hex(&prod_signer.public_key_hex()).expect("pk bytes"),
+    )
+    .expect("write prod pk bin");
+    fs::write(&pk_hex_path, prod_signer.public_key_hex()).expect("write prod pk hex");
+    fs::write(
+        &other_pk_path,
+        decode_hex(&other_signer.public_key_hex()).expect("other pk bytes"),
+    )
+    .expect("write other pk bin");
+    fs::write(
+        &dev_pk_path,
+        decode_hex(&dev_signer.public_key_hex()).expect("dev pk bytes"),
+    )
+    .expect("write dev pk bin");
+
+    let policy_json = serde_json::json!({
+        "schema": "noble-npkg-v3-admission-policy/v1",
+        "symbols": [{
+            "isa": isa_str,
+            "symbol": LIVE_PROVE_SYMBOL_NAME,
+            "spec_id": spec_hex,
+            "expected_statement": {
+                "app": [
+                    { "const": "ucmLiveSem" },
+                    { "const": LIVE_PROVE_CODE_DEF }
+                ]
+            },
+            "code_def": LIVE_PROVE_CODE_DEF,
+            "code_layout": "flat_u8",
+            "meaning_closure_blake3": encode_hex(&fix.meaning_pin)
+        }]
+    });
+    fs::write(
+        &policy_path,
+        serde_json::to_string_pretty(&policy_json).expect("serialize policy"),
+    )
+    .expect("write policy.json");
+
+    let _ = run_ucm_json_ok(&["init", "--store", store_s, "--json"]);
+    let _ = run_ucm_json_ok(&[
+        "add",
+        nssa_path.to_str().expect("utf8"),
+        "--as",
+        "math.kernel",
+        "--store",
+        store_s,
+        "--spec-id",
+        &spec_hex,
+        "--json",
+    ]);
+
+    let head_file = store_dir.join("ucm-branches").join("main.head");
+    let orig_head = fs::read_to_string(&head_file).expect("orig head");
+    let cache_root_file = store_dir.join(PROOF_CACHE_ROOT_FILENAME);
+    let world_root_file = store_dir.join("world_root.hex");
+
+    let assert_untouched = |label: &str| {
+        assert_eq!(
+            fs::read_to_string(&head_file).expect("read head"),
+            orig_head,
+            "{label}: branch head must remain untouched"
+        );
+        assert!(
+            !cache_root_file.exists(),
+            "{label}: cache root must remain untouched"
+        );
+        assert!(
+            !world_root_file.exists(),
+            "{label}: world root must remain untouched"
+        );
+    };
+
+    let npkg_s = npkg_path.to_str().expect("utf8");
+    let nld1_s = nld1_path.to_str().expect("utf8");
+    let base_s = base_ndjson_path.to_str().expect("utf8");
+    let pk_bin_s = pk_bin_path.to_str().expect("utf8");
+    let pk_hex_s = pk_hex_path.to_str().expect("utf8");
+    let other_pk_s = other_pk_path.to_str().expect("utf8");
+    let dev_pk_s = dev_pk_path.to_str().expect("utf8");
+    let policy_s = policy_path.to_str().expect("utf8");
+
+    // --- Negative control 1: --admit-policy without --lms-pubkey -> E_NUCM_USAGE ---
+    let miss_pk = run_ucm(&[
+        "prove",
+        "math.kernel",
+        "--store",
+        store_s,
+        "--npkg",
+        npkg_s,
+        "--proof-nld1",
+        nld1_s,
+        "--isa",
+        isa_str,
+        "--step-bound",
+        "320",
+        "--stack-bytes",
+        "64",
+        "--nanoda-stack",
+        "8388608",
+        "--con-ron-verified",
+        "true",
+        "--leanchecker-verified",
+        "true",
+        "--admit-policy",
+        policy_s,
+    ]);
+    assert!(!miss_pk.status.success());
+    assert!(String::from_utf8_lossy(&miss_pk.stderr).contains(E_NUCM_USAGE));
+    assert_untouched("admit-policy without lms-pubkey");
+
+    // --- Negative control 2: 1-bit tampered signed .npkg v3 -> fails closed ---
+    let mut tampered = signed_npkg.clone();
+    let idx = tampered.len() / 2;
+    tampered[idx] ^= 0x01;
+    let tampered_path = dir.path().join("tampered_signed.npkg");
+    fs::write(&tampered_path, &tampered).expect("write tampered");
+    let tamp_out = run_ucm(&[
+        "prove",
+        "math.kernel",
+        "--store",
+        store_s,
+        "--npkg",
+        tampered_path.to_str().expect("utf8"),
+        "--proof-nld1",
+        nld1_s,
+        "--isa",
+        isa_str,
+        "--step-bound",
+        "320",
+        "--stack-bytes",
+        "64",
+        "--nanoda-stack",
+        "8388608",
+        "--con-ron-verified",
+        "true",
+        "--leanchecker-verified",
+        "true",
+        "--admit-policy",
+        policy_s,
+        "--lms-pubkey",
+        pk_bin_s,
+        "--base-ndjson",
+        base_s,
+    ]);
+    assert!(!tamp_out.status.success());
+    assert_untouched("tampered .npkg v3");
+
+    // --- Negative control 3: Wrong LMS pubkey -> fails closed ---
+    let wrong_pk_out = run_ucm(&[
+        "prove",
+        "math.kernel",
+        "--store",
+        store_s,
+        "--npkg",
+        npkg_s,
+        "--proof-nld1",
+        nld1_s,
+        "--isa",
+        isa_str,
+        "--step-bound",
+        "320",
+        "--stack-bytes",
+        "64",
+        "--nanoda-stack",
+        "8388608",
+        "--con-ron-verified",
+        "true",
+        "--leanchecker-verified",
+        "true",
+        "--admit-policy",
+        policy_s,
+        "--lms-pubkey",
+        other_pk_s,
+        "--base-ndjson",
+        base_s,
+    ]);
+    assert!(!wrong_pk_out.status.success());
+    assert_untouched("wrong LMS pubkey");
+
+    // --- Negative control 4: DEV_CI_LMS_PUBKEY_BLAKE3 -> E_RELEASE_DEV_KEY_FORBIDDEN ---
+    let (dev_npkg, dev_nld1) = build_signed_live_gate17_npkg(
+        fix,
+        &honest_code,
+        &honest_code,
+        &spec_id,
+        &abi_id,
+        isa_profile,
+        e_machine,
+        64,
+        &dev_signer,
+    );
+    let dev_npkg_path = dir.path().join("dev_signed.npkg");
+    let dev_nld1_path = dir.path().join("dev_proof.nld1");
+    fs::write(&dev_npkg_path, &dev_npkg).expect("write dev npkg");
+    fs::write(&dev_nld1_path, &dev_nld1).expect("write dev nld1");
+    let dev_out = run_ucm(&[
+        "prove",
+        "math.kernel",
+        "--store",
+        store_s,
+        "--npkg",
+        dev_npkg_path.to_str().expect("utf8"),
+        "--proof-nld1",
+        dev_nld1_path.to_str().expect("utf8"),
+        "--isa",
+        isa_str,
+        "--step-bound",
+        "320",
+        "--stack-bytes",
+        "64",
+        "--nanoda-stack",
+        "8388608",
+        "--con-ron-verified",
+        "true",
+        "--leanchecker-verified",
+        "true",
+        "--admit-policy",
+        policy_s,
+        "--lms-pubkey",
+        dev_pk_s,
+        "--base-ndjson",
+        base_s,
+    ]);
+    assert!(!dev_out.status.success());
+    let dev_err = String::from_utf8_lossy(&dev_out.stderr);
+    assert!(
+        dev_err.contains(E_RELEASE_DEV_KEY_FORBIDDEN),
+        "expected {E_RELEASE_DEV_KEY_FORBIDDEN}, stderr={dev_err}"
+    );
+    assert_untouched("dev CI LMS key");
+
+    // --- Negative control 5: Code-binding mismatch -> E_NPKG_V3_CODE_BINDING_MISMATCH ---
+    let (swapped_npkg, swapped_nld1) = build_signed_live_gate17_npkg(
+        fix,
+        &swapped_code,
+        &honest_code,
+        &spec_id,
+        &abi_id,
+        isa_profile,
+        e_machine,
+        64,
+        &prod_signer,
+    );
+    let swapped_npkg_path = dir.path().join("swapped.npkg");
+    let swapped_nld1_path = dir.path().join("swapped.nld1");
+    fs::write(&swapped_npkg_path, &swapped_npkg).expect("write swapped npkg");
+    fs::write(&swapped_nld1_path, &swapped_nld1).expect("write swapped nld1");
+    let swap_out = run_ucm(&[
+        "prove",
+        "math.kernel",
+        "--store",
+        store_s,
+        "--npkg",
+        swapped_npkg_path.to_str().expect("utf8"),
+        "--proof-nld1",
+        swapped_nld1_path.to_str().expect("utf8"),
+        "--isa",
+        isa_str,
+        "--step-bound",
+        "320",
+        "--stack-bytes",
+        "64",
+        "--nanoda-stack",
+        "8388608",
+        "--con-ron-verified",
+        "true",
+        "--leanchecker-verified",
+        "true",
+        "--admit-policy",
+        policy_s,
+        "--lms-pubkey",
+        pk_bin_s,
+        "--base-ndjson",
+        base_s,
+    ]);
+    assert!(!swap_out.status.success());
+    let swap_err = String::from_utf8_lossy(&swap_out.stderr);
+    assert!(
+        swap_err.contains(E_NPKG_V3_CODE_BINDING_MISMATCH),
+        "expected {E_NPKG_V3_CODE_BINDING_MISMATCH}, stderr={swap_err}"
+    );
+    assert_untouched("code binding mismatch");
+
+    // --- Negative control 6: Wrong meaning closure pin in policy.json ---
+    let mut bad_pin = fix.meaning_pin;
+    bad_pin[0] ^= 0xff;
+    let bad_policy_json = serde_json::json!({
+        "schema": "noble-npkg-v3-admission-policy/v1",
+        "symbols": [{
+            "isa": isa_str,
+            "symbol": LIVE_PROVE_SYMBOL_NAME,
+            "spec_id": spec_hex,
+            "expected_statement": {
+                "app": [
+                    { "const": "ucmLiveSem" },
+                    { "const": LIVE_PROVE_CODE_DEF }
+                ]
+            },
+            "code_def": LIVE_PROVE_CODE_DEF,
+            "code_layout": "flat_u8",
+            "meaning_closure_blake3": encode_hex(&bad_pin)
+        }]
+    });
+    let bad_policy_path = dir.path().join("bad_policy.json");
+    fs::write(
+        &bad_policy_path,
+        serde_json::to_string_pretty(&bad_policy_json).expect("serialize bad policy"),
+    )
+    .expect("write bad policy");
+    let bad_pin_out = run_ucm(&[
+        "prove",
+        "math.kernel",
+        "--store",
+        store_s,
+        "--npkg",
+        npkg_s,
+        "--proof-nld1",
+        nld1_s,
+        "--isa",
+        isa_str,
+        "--step-bound",
+        "320",
+        "--stack-bytes",
+        "64",
+        "--nanoda-stack",
+        "8388608",
+        "--con-ron-verified",
+        "true",
+        "--leanchecker-verified",
+        "true",
+        "--admit-policy",
+        bad_policy_path.to_str().expect("utf8"),
+        "--lms-pubkey",
+        pk_bin_s,
+        "--base-ndjson",
+        base_s,
+    ]);
+    assert!(!bad_pin_out.status.success());
+    let bad_pin_err = String::from_utf8_lossy(&bad_pin_out.stderr);
+    assert!(
+        bad_pin_err.contains(E_NPKG_V3_MEANING_CLOSURE_MISMATCH),
+        "expected {E_NPKG_V3_MEANING_CLOSURE_MISMATCH}, stderr={bad_pin_err}"
+    );
+    assert_untouched("wrong meaning closure pin");
+
+    // --- Negative control 7: Duplicate (isa, symbol) in --admit-policy ---
+    let dup_sym_entry = serde_json::json!({
+        "isa": isa_str,
+        "symbol": LIVE_PROVE_SYMBOL_NAME,
+        "spec_id": spec_hex,
+        "expected_statement": {
+            "app": [
+                { "const": "ucmLiveSem" },
+                { "const": LIVE_PROVE_CODE_DEF }
+            ]
+        },
+        "code_def": LIVE_PROVE_CODE_DEF,
+        "code_layout": "flat_u8",
+        "meaning_closure_blake3": encode_hex(&fix.meaning_pin)
+    });
+    let dup_policy_json = serde_json::json!({
+        "schema": "noble-npkg-v3-admission-policy/v1",
+        "symbols": [dup_sym_entry.clone(), dup_sym_entry]
+    });
+    let dup_policy_path = dir.path().join("dup_policy.json");
+    fs::write(
+        &dup_policy_path,
+        serde_json::to_string_pretty(&dup_policy_json).expect("serialize dup policy"),
+    )
+    .expect("write dup policy");
+    let dup_out = run_ucm(&[
+        "prove",
+        "math.kernel",
+        "--store",
+        store_s,
+        "--npkg",
+        npkg_s,
+        "--proof-nld1",
+        nld1_s,
+        "--isa",
+        isa_str,
+        "--step-bound",
+        "320",
+        "--stack-bytes",
+        "64",
+        "--nanoda-stack",
+        "8388608",
+        "--con-ron-verified",
+        "true",
+        "--leanchecker-verified",
+        "true",
+        "--admit-policy",
+        dup_policy_path.to_str().expect("utf8"),
+        "--lms-pubkey",
+        pk_bin_s,
+        "--base-ndjson",
+        base_s,
+    ]);
+    assert!(!dup_out.status.success());
+    let dup_err = String::from_utf8_lossy(&dup_out.stderr);
+    assert!(
+        dup_err.contains(E_NUCM_PROVE_POLICY_INVALID),
+        "expected {E_NUCM_PROVE_POLICY_INVALID} for duplicate (isa, symbol), stderr={dup_err}"
+    );
+    assert_untouched("duplicate (isa, symbol) in policy");
+
+    // --- Negative control 8: Missing per-symbol `spec_id` in --admit-policy ---
+    let no_spec_policy_json = serde_json::json!({
+        "schema": "noble-npkg-v3-admission-policy/v1",
+        "symbols": [{
+            "isa": isa_str,
+            "symbol": LIVE_PROVE_SYMBOL_NAME,
+            "expected_statement": {
+                "app": [
+                    { "const": "ucmLiveSem" },
+                    { "const": LIVE_PROVE_CODE_DEF }
+                ]
+            },
+            "code_def": LIVE_PROVE_CODE_DEF,
+            "code_layout": "flat_u8",
+            "meaning_closure_blake3": encode_hex(&fix.meaning_pin)
+        }]
+    });
+    let no_spec_policy_path = dir.path().join("no_spec_policy.json");
+    fs::write(
+        &no_spec_policy_path,
+        serde_json::to_string_pretty(&no_spec_policy_json).expect("serialize no-spec policy"),
+    )
+    .expect("write no-spec policy");
+    let no_spec_out = run_ucm(&[
+        "prove",
+        "math.kernel",
+        "--store",
+        store_s,
+        "--npkg",
+        npkg_s,
+        "--proof-nld1",
+        nld1_s,
+        "--isa",
+        isa_str,
+        "--step-bound",
+        "320",
+        "--stack-bytes",
+        "64",
+        "--nanoda-stack",
+        "8388608",
+        "--con-ron-verified",
+        "true",
+        "--leanchecker-verified",
+        "true",
+        "--admit-policy",
+        no_spec_policy_path.to_str().expect("utf8"),
+        "--lms-pubkey",
+        pk_bin_s,
+        "--base-ndjson",
+        base_s,
+    ]);
+    assert!(!no_spec_out.status.success());
+    let no_spec_err = String::from_utf8_lossy(&no_spec_out.stderr);
+    assert!(
+        no_spec_err.contains(E_NUCM_PROVE_POLICY_INVALID),
+        "expected {E_NUCM_PROVE_POLICY_INVALID} for missing spec_id, stderr={no_spec_err}"
+    );
+    assert_untouched("missing spec_id in policy");
+
+    // --- Negative control 9: --step-bound < certified_bound.steps_const ---
+    let bounded_policy_json = serde_json::json!({
+        "schema": "noble-npkg-v3-admission-policy/v1",
+        "certified_bound": {
+            "execution_model": "x86_64_store_world",
+            "theorem_ref": "NobleUcmLiveProve.step_bound",
+            "exec_fn": "ExecStoreWorld",
+            "peak_stack_fn": "peakStack",
+            "steps_const": 400
+        },
+        "symbols": [{
+            "isa": isa_str,
+            "symbol": LIVE_PROVE_SYMBOL_NAME,
+            "spec_id": spec_hex,
+            "expected_statement": {
+                "app": [
+                    { "const": "ucmLiveSem" },
+                    { "const": LIVE_PROVE_CODE_DEF }
+                ]
+            },
+            "code_def": LIVE_PROVE_CODE_DEF,
+            "code_layout": "flat_u8",
+            "meaning_closure_blake3": encode_hex(&fix.meaning_pin)
+        }]
+    });
+    let bounded_policy_path = dir.path().join("bounded_policy.json");
+    fs::write(
+        &bounded_policy_path,
+        serde_json::to_string_pretty(&bounded_policy_json).expect("serialize bounded policy"),
+    )
+    .expect("write bounded policy");
+    let under_bound_out = run_ucm(&[
+        "prove",
+        "math.kernel",
+        "--store",
+        store_s,
+        "--npkg",
+        npkg_s,
+        "--proof-nld1",
+        nld1_s,
+        "--isa",
+        isa_str,
+        "--step-bound",
+        "320",
+        "--stack-bytes",
+        "64",
+        "--nanoda-stack",
+        "8388608",
+        "--con-ron-verified",
+        "true",
+        "--leanchecker-verified",
+        "true",
+        "--admit-policy",
+        bounded_policy_path.to_str().expect("utf8"),
+        "--lms-pubkey",
+        pk_bin_s,
+        "--base-ndjson",
+        base_s,
+    ]);
+    assert!(!under_bound_out.status.success());
+    let under_bound_err = String::from_utf8_lossy(&under_bound_out.stderr);
+    assert!(
+        under_bound_err.contains(E_NUCM_PROVE_POLICY_INVALID),
+        "expected {E_NUCM_PROVE_POLICY_INVALID} for undercut --step-bound, stderr={under_bound_err}"
+    );
+    assert_untouched("undercut certified_bound.steps_const");
+
+    // --- Positive path: Live Gate 17 admission promotes to `proof_admitted`! ---
+    let expected_proof_table_hex = Blake3Hex32::from_bytes(
+        *verify_npkg_v3_structural_bytes(&signed_npkg)
+            .expect("parse signed npkg")
+            .proof_table_blake3(),
+    )
+    .to_hex();
+    let proved = run_ucm_json_ok(&[
+        "prove",
+        "math.kernel",
+        "--store",
+        store_s,
+        "--npkg",
+        npkg_s,
+        "--proof-nld1",
+        nld1_s,
+        "--isa",
+        isa_str,
+        "--step-bound",
+        "320",
+        "--stack-bytes",
+        "64",
+        "--nanoda-stack",
+        "8388608",
+        "--con-ron-verified",
+        "true",
+        "--leanchecker-verified",
+        "true",
+        "--ct",
+        "1",
+        "--admit-policy",
+        policy_s,
+        "--lms-pubkey",
+        pk_bin_s,
+        "--base-ndjson",
+        base_s,
+        "--json",
+    ]);
+    assert_eq!(proved["schema"], UCM_PROVE_SCHEMA_V1);
+    assert_eq!(proved["ok"], true);
+    assert_eq!(proved["pareto_admission_tier"], "proof_admitted");
+    assert_eq!(proved["pareto_admitted_to_frontier"], true);
+    assert_eq!(proved["live_nostd_kernel_replayed"], true);
+    assert_eq!(proved["replayed_symbol_count"], 1);
+    assert_eq!(proved["execution_admitted"], false);
+    assert_eq!(proved["npkg_v3_blob"], expected_npkg_hex);
+    assert_eq!(proved["proof_table_blob"], expected_proof_table_hex);
+    assert_eq!(proved["admission_note"], UCM_PROVE_LIVE_ADMISSION_NOTE);
+    assert!(
+        proved["admission_note"]
+            .as_str()
+            .expect("admission_note str")
+            .contains("caller-supplied metadata"),
+        "admission_note must honestly disclose caller-supplied NPC1/Pareto metadata"
+    );
+
+    // STRICT `noble ucm resolve` (WITHOUT `--allow-unadmitted-diagnostic`) MUST SUCCEED!
+    let strict_resolve = run_ucm_json_ok(&[
+        "resolve",
+        "math.kernel",
+        "--store",
+        store_s,
+        "--isa",
+        isa_str,
+        "--json",
+    ]);
+    assert_eq!(strict_resolve["schema"], UCM_RESOLVE_SCHEMA_V1);
+    assert_eq!(strict_resolve["ok"], true);
+    assert_eq!(strict_resolve["proof_admitted"], true);
+    assert_eq!(strict_resolve["admission_tier"], "proof_admitted");
+    assert_eq!(strict_resolve["execution_admitted"], false);
+    assert_eq!(
+        strict_resolve["candidate"]["npkg_blob_blake3"],
+        expected_npkg_hex
+    );
+
+    // Hex-encoded LMS pubkey file is also accepted identically (idempotent re-prove).
+    let proved_hex = run_ucm_json_ok(&[
+        "prove",
+        "math.kernel",
+        "--store",
+        store_s,
+        "--npkg",
+        npkg_s,
+        "--proof-nld1",
+        nld1_s,
+        "--isa",
+        isa_str,
+        "--step-bound",
+        "320",
+        "--stack-bytes",
+        "64",
+        "--nanoda-stack",
+        "8388608",
+        "--con-ron-verified",
+        "true",
+        "--leanchecker-verified",
+        "true",
+        "--ct",
+        "1",
+        "--admit-policy",
+        policy_s,
+        "--lms-pubkey",
+        pk_hex_s,
+        "--base-ndjson",
+        base_s,
+        "--json",
+    ]);
+    assert_eq!(proved_hex["pareto_admission_tier"], "proof_admitted");
+    assert_eq!(proved_hex["live_nostd_kernel_replayed"], true);
+    assert_eq!(proved_hex["execution_admitted"], false);
 }

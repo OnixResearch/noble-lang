@@ -12,8 +12,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
@@ -43,11 +43,12 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::bao_stream_verify::{chunk_count_for_len, BaoEncodedStream};
 use crate::iroh_transport::{
-    bind_endpoint_with_profile, ensure_stream_eof, format_error_chain, read_bounded_payload,
+    bind_endpoint_with_profile, ensure_stream_eof, format_error_chain, init_live_allowed_peers,
+    live_allows_peer, live_bind_profile_snapshot, query_execd_health, read_bounded_payload,
     read_exact_chunked, truncate_utf8_bytes, validate_peer_addr_for_profile, write_frame,
-    PerPeerStreamGuard, PerPeerStreamLimiter, TransportBindProfile, E_TRANSPORT_PEER_UNAUTHORIZED,
-    MAX_CONCURRENT_CONNS_PER_PEER, MAX_PEER_NODE_CONCURRENT_CONNS,
-    MAX_PEER_NODE_CONCURRENT_STREAMS, MAX_STREAMS_PER_PEER,
+    LiveAllowedPeers, PerPeerStreamGuard, PerPeerStreamLimiter, TransportBindProfile,
+    E_TRANSPORT_AUTH_REQUIRED, E_TRANSPORT_PEER_UNAUTHORIZED, MAX_CONCURRENT_CONNS_PER_PEER,
+    MAX_PEER_NODE_CONCURRENT_CONNS, MAX_PEER_NODE_CONCURRENT_STREAMS, MAX_STREAMS_PER_PEER,
 };
 use crate::ucm_sync::{
     ucm_remote_exec_over_quic_bao, RemoteExecMode, DEFAULT_UCM_BRANCH,
@@ -1122,6 +1123,7 @@ impl OwnedRemoteComputeAuth {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExpectedComputeBackend {
     SimulatedOnly,
+    DaemonAdmitOnly { backend_id: String },
     NativeRx { backend_id: String },
     AnyHonest,
 }
@@ -1778,6 +1780,16 @@ pub fn compute_teleport_ack_digest(inputs: &TeleportAckDigestInputs<'_>) -> Blak
 // Live 2-Peer Iroh QUIC Continuation Teleport Server & Client (`IrohUcmComputePeer`)
 // ---------------------------------------------------------------------------
 
+fn live_source_allows_peer(
+    lock: &Arc<RwLock<BTreeSet<EndpointId>>>,
+    peer_id: &EndpointId,
+) -> bool {
+    match lock.read() {
+        Ok(guard) => guard.contains(peer_id),
+        Err(_) => false,
+    }
+}
+
 /// Live Iroh QUIC peer serving Gate-17 verified remote compute and 64-byte linear
 /// continuation teleport over `NOBLE_UCM_COMPUTE_ALPN` (strictly loopback-only by default,
 /// with explicit opt-in [`TransportBindProfile::AuthenticatedBind`]).
@@ -1786,21 +1798,24 @@ pub struct IrohUcmComputePeer {
     endpoint: Endpoint,
     policy: Arc<OwnedRemoteComputePolicy>,
     bind_profile: Arc<TransportBindProfile>,
+    allowed_peers: LiveAllowedPeers,
+    live_source_peers: Arc<RwLock<BTreeSet<EndpointId>>>,
     native_exec_bridge: Option<Arc<dyn RemoteNativeExecBridge>>,
     cont_table: Arc<Mutex<LinearContinuationTable>>,
     admitted_count: Arc<AtomicUsize>,
     rejected_count: Arc<AtomicUsize>,
-    served_requests: Arc<AtomicUsize>,
+    served_requests: Arc<AtomicU64>,
 }
 
 struct ComputeAcceptShared {
     policy: Arc<OwnedRemoteComputePolicy>,
-    bind_profile: Arc<TransportBindProfile>,
+    allowed_peers: LiveAllowedPeers,
+    live_source_peers: Arc<RwLock<BTreeSet<EndpointId>>>,
     native_exec_bridge: Option<Arc<dyn RemoteNativeExecBridge>>,
     cont_table: Arc<Mutex<LinearContinuationTable>>,
     admitted_count: Arc<AtomicUsize>,
     rejected_count: Arc<AtomicUsize>,
-    served_requests: Arc<AtomicUsize>,
+    served_requests: Arc<AtomicU64>,
     reserved_requests: Arc<AtomicUsize>,
     stream_sem: Arc<Semaphore>,
     peer_conn_limiter: PerPeerStreamLimiter,
@@ -1838,16 +1853,51 @@ impl IrohUcmComputePeer {
             bind_endpoint_with_profile(vec![NOBLE_UCM_COMPUTE_ALPN.to_vec()], secret_key, &profile)
                 .await
                 .map_err(|e| e.to_string())?;
+        let allowed_peers = init_live_allowed_peers(&profile);
+        let live_source_peers = Arc::new(RwLock::new(policy.allowed_source_peers.clone()));
         Ok(Self {
             endpoint,
             policy: Arc::new(policy),
             bind_profile: Arc::new(profile),
+            allowed_peers,
+            live_source_peers,
             native_exec_bridge: None,
             cont_table: Arc::new(Mutex::new(LinearContinuationTable::new())),
             admitted_count: Arc::new(AtomicUsize::new(0)),
             rejected_count: Arc::new(AtomicUsize::new(0)),
-            served_requests: Arc::new(AtomicUsize::new(0)),
+            served_requests: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    /// Atomically replace BOTH the active transport peer allowlist AND `live_source_peers` on an
+    /// `AuthenticatedBind` compute peer for zero-downtime key rotation.
+    ///
+    /// Fails closed with `E_TRANSPORT_AUTH_REQUIRED` if the peer is `LoopbackOnly` or `next`
+    /// is empty.
+    pub fn reload_allowed_peers(&self, next: BTreeSet<EndpointId>) -> Result<(), CoreError> {
+        let Some(ref transport_lock) = self.allowed_peers else {
+            return Err(CoreError::Transport(format!(
+                "{E_TRANSPORT_AUTH_REQUIRED}: reload_allowed_peers requires AuthenticatedBind"
+            )));
+        };
+        if next.is_empty() {
+            return Err(CoreError::Transport(format!(
+                "{E_TRANSPORT_AUTH_REQUIRED}: reload_allowed_peers requires a non-empty allowlist"
+            )));
+        }
+        let mut transport_guard = transport_lock.write().map_err(|_| {
+            CoreError::Transport(format!(
+                "{E_TRANSPORT_AUTH_REQUIRED}: allowed_peers lock poisoned"
+            ))
+        })?;
+        let mut source_guard = self.live_source_peers.write().map_err(|_| {
+            CoreError::Transport(format!(
+                "{E_TRANSPORT_AUTH_REQUIRED}: live_source_peers lock poisoned"
+            ))
+        })?;
+        *transport_guard = next.clone();
+        *source_guard = next;
+        Ok(())
     }
 
     /// Attach a pluggable safe [`RemoteNativeExecBridge`] invoked strictly AFTER Gate-17
@@ -1858,9 +1908,10 @@ impl IrohUcmComputePeer {
         self
     }
 
+    /// Return a live up-to-date [`TransportBindProfile`] snapshot reflecting rotated allowlists.
     #[must_use]
-    pub fn bind_profile(&self) -> &TransportBindProfile {
-        self.bind_profile.as_ref()
+    pub fn bind_profile(&self) -> TransportBindProfile {
+        live_bind_profile_snapshot(&self.bind_profile, &self.allowed_peers)
     }
 
     #[must_use]
@@ -1874,7 +1925,7 @@ impl IrohUcmComputePeer {
     }
 
     #[must_use]
-    pub fn served_requests(&self) -> usize {
+    pub fn served_requests(&self) -> u64 {
         self.served_requests.load(Ordering::Acquire)
     }
 
@@ -1943,7 +1994,11 @@ impl IrohUcmComputePeer {
         npkg_bao_json: &str,
         target_steps: u64,
     ) -> Result<TeleportResumeAck, String> {
-        validate_target_peer_for_compute_profile(&target_peer_addr, self.bind_profile.as_ref())?;
+        validate_target_peer_for_live_compute_profile(
+            &target_peer_addr,
+            self.bind_profile.as_ref(),
+            &self.allowed_peers,
+        )?;
         let branch = UcmBranchName::parse(branch_raw).map_err(|e| e.to_string())?;
         let term_path = UcmPath::parse(term_path_raw).map_err(|e| e.to_string())?;
         verify_policy_branch_and_term(&self.policy, &branch, &term_path)?;
@@ -2009,7 +2064,8 @@ impl IrohUcmComputePeer {
         let endpoint = self.endpoint.clone();
         let ctx = Arc::new(ComputeAcceptShared {
             policy: Arc::clone(&self.policy),
-            bind_profile: Arc::clone(&self.bind_profile),
+            allowed_peers: self.allowed_peers.clone(),
+            live_source_peers: Arc::clone(&self.live_source_peers),
             native_exec_bridge: self.native_exec_bridge.clone(),
             cont_table: Arc::clone(&self.cont_table),
             admitted_count: Arc::clone(&self.admitted_count),
@@ -2101,6 +2157,41 @@ pub async fn send_raw_teleport_request_over_quic_with_key(
         req,
     )
     .await
+}
+
+fn validate_target_peer_for_live_compute_profile(
+    target_peer_addr: &EndpointAddr,
+    profile: &TransportBindProfile,
+    live_allowed: &LiveAllowedPeers,
+) -> Result<(), String> {
+    match (profile, live_allowed) {
+        (TransportBindProfile::LoopbackOnly, _) => validate_loopback_peer_addr(target_peer_addr),
+        (
+            TransportBindProfile::AuthenticatedBind {
+                bind_addr,
+                allowed_peers: _,
+            },
+            Some(lock),
+        ) => {
+            let current = lock
+                .read()
+                .map_err(|_| "allowed_peers lock poisoned".to_string())?
+                .clone();
+            let live_profile = TransportBindProfile::AuthenticatedBind {
+                bind_addr: *bind_addr,
+                allowed_peers: current,
+            };
+            validate_peer_addr_for_profile(target_peer_addr, &live_profile)
+                .map_err(|e| e.to_string())
+        }
+        (
+            TransportBindProfile::AuthenticatedBind {
+                bind_addr: _,
+                allowed_peers: _,
+            },
+            None,
+        ) => validate_peer_addr_for_profile(target_peer_addr, profile).map_err(|e| e.to_string()),
+    }
 }
 
 fn validate_target_peer_for_compute_profile(
@@ -2214,6 +2305,12 @@ fn verify_teleport_ack_backend(
                 && ack.wx_backend == REMOTE_COMPUTE_WX_BACKEND
                 && ack.native_execution_digest_hex.is_none()
         }
+        ExpectedComputeBackend::DaemonAdmitOnly { backend_id } => {
+            !ack.native_rx_invoked
+                && ack.wx_backend == *backend_id
+                && ack.wx_backend != REMOTE_COMPUTE_WX_BACKEND
+                && ack.native_execution_digest_hex.is_some()
+        }
         ExpectedComputeBackend::NativeRx { backend_id } => {
             ack.native_rx_invoked
                 && ack.wx_backend == *backend_id
@@ -2221,8 +2318,11 @@ fn verify_teleport_ack_backend(
                 && ack.native_execution_digest_hex.is_some()
         }
         ExpectedComputeBackend::AnyHonest => {
-            ack.native_rx_invoked == (ack.wx_backend != REMOTE_COMPUTE_WX_BACKEND)
-                && ack.native_execution_digest_hex.is_some() == ack.native_rx_invoked
+            if ack.wx_backend == REMOTE_COMPUTE_WX_BACKEND {
+                !ack.native_rx_invoked && ack.native_execution_digest_hex.is_none()
+            } else {
+                ack.native_execution_digest_hex.is_some()
+            }
         }
     };
     if !backend_ok {
@@ -2267,17 +2367,18 @@ fn verify_teleport_ack_metadata(
 }
 
 fn parse_ack_native_exec_digest(ack: &TeleportResumeAck) -> Result<Option<Blake3Hex32>, String> {
-    match (ack.native_rx_invoked, &ack.native_execution_digest_hex) {
-        (true, Some(hex)) => Ok(Some(Blake3Hex32::parse_hex(hex).map_err(|e| {
+    let is_simulated = ack.wx_backend == REMOTE_COMPUTE_WX_BACKEND;
+    match (is_simulated, ack.native_rx_invoked, &ack.native_execution_digest_hex) {
+        (true, false, None) => Ok(None),
+        (false, _, Some(hex)) => Ok(Some(Blake3Hex32::parse_hex(hex).map_err(|e| {
             format!(
                 "{E_COMPUTE_REMOTE_TAMPER}: TeleportResumeAck invalid \
                  native_execution_digest_hex: {e}"
             )
         })?)),
-        (false, None) => Ok(None),
-        (true, None) | (false, Some(_)) => Err(format!(
+        (true, true, _) | (true, false, Some(_)) | (false, _, None) => Err(format!(
             "{E_COMPUTE_REMOTE_TAMPER}: TeleportResumeAck native_execution_digest_hex \
-             presence disagrees with native_rx_invoked"
+             presence disagrees with wx_backend/native_rx_invoked"
         )),
     }
 }
@@ -2448,6 +2549,19 @@ fn reject_unauthorized_peer_connection(
     conn.close(4u32.into(), reason_code.as_bytes());
 }
 
+fn check_compute_peer_authorized(
+    ctx: &ComputeAcceptShared,
+    remote_id: &EndpointId,
+) -> Option<&'static str> {
+    if !live_allows_peer(&ctx.allowed_peers, remote_id) {
+        return Some(E_TRANSPORT_PEER_UNAUTHORIZED);
+    }
+    if !live_source_allows_peer(&ctx.live_source_peers, remote_id) {
+        return Some(E_COMPUTE_PEER_UNAUTHORIZED);
+    }
+    None
+}
+
 async fn serve_compute_connection(
     incoming: iroh::endpoint::Incoming,
     ctx: Arc<ComputeAcceptShared>,
@@ -2458,12 +2572,8 @@ async fn serve_compute_connection(
         return;
     };
     let remote_id = conn.remote_id();
-    if !ctx.bind_profile.allows_peer(&remote_id) {
-        reject_unauthorized_peer_connection(&conn, &ctx, E_TRANSPORT_PEER_UNAUTHORIZED);
-        return;
-    }
-    if !ctx.policy.allowed_source_peers.contains(&remote_id) {
-        reject_unauthorized_peer_connection(&conn, &ctx, E_COMPUTE_PEER_UNAUTHORIZED);
+    if let Some(reason_code) = check_compute_peer_authorized(&ctx, &remote_id) {
+        reject_unauthorized_peer_connection(&conn, &ctx, reason_code);
         return;
     }
     let Some(_peer_conn_guard) = ctx.peer_conn_limiter.try_acquire(remote_id) else {
@@ -2495,18 +2605,17 @@ async fn serve_compute_connection(
                 }
             },
         };
+        if let Some(reason_code) = check_compute_peer_authorized(&ctx, &remote_id) {
+            ctx.rejected_count.fetch_add(1, Ordering::AcqRel);
+            conn.close(4u32.into(), reason_code.as_bytes());
+            drop(accepted);
+            break;
+        }
         while stream_tasks.try_join_next().is_some() {}
         accepted_streams = accepted_streams.saturating_add(1);
         match acquire_stream_permits_and_reserve(&ctx, remote_id, &shutdown_tx) {
             StreamPermitOutcome::Acquired(permits) => {
-                spawn_compute_stream_task(
-                    &mut stream_tasks,
-                    &ctx,
-                    remote_id,
-                    accepted.0,
-                    accepted.1,
-                    permits,
-                );
+                spawn_compute_stream_task(&mut stream_tasks, &ctx, remote_id, accepted.0, accepted.1, permits);
             }
             StreamPermitOutcome::Saturated => continue,
             StreamPermitOutcome::MaxRequestsReached => break,
@@ -2545,7 +2654,6 @@ fn spawn_compute_stream_task(
         if timed.is_err() {
             cancelled.store(true, Ordering::Release);
         }
-        ctx_stream.served_requests.fetch_add(1, Ordering::AcqRel);
     });
 }
 
@@ -2600,7 +2708,7 @@ async fn handle_compute_bi_stream(
     permits: Arc<ComputeStreamPermits>,
     cancelled: Arc<AtomicBool>,
 ) {
-    if !ctx.bind_profile.allows_peer(&remote_id) {
+    if !live_allows_peer(&ctx.allowed_peers, &remote_id) {
         ctx.rejected_count.fetch_add(1, Ordering::AcqRel);
         let msg = format!(
             "{E_TRANSPORT_PEER_UNAUTHORIZED}: remote peer {remote_id} is not in allowed_peers"
@@ -2608,7 +2716,7 @@ async fn handle_compute_bi_stream(
         write_compute_err_frame_bounded(send, &msg).await;
         return;
     }
-    if !ctx.policy.allowed_source_peers.contains(&remote_id) {
+    if !live_source_allows_peer(&ctx.live_source_peers, &remote_id) {
         ctx.rejected_count.fetch_add(1, Ordering::AcqRel);
         let msg = format!(
             "{E_COMPUTE_PEER_UNAUTHORIZED}: remote peer {remote_id} is not in allowed_source_peers"
@@ -2616,6 +2724,7 @@ async fn handle_compute_bi_stream(
         write_compute_err_frame_bounded(send, &msg).await;
         return;
     }
+    ctx.served_requests.fetch_add(1, Ordering::AcqRel);
     let req = match read_and_decode_compute_request(recv).await {
         Ok(r) => r,
         Err(err) => {
@@ -2876,21 +2985,16 @@ fn invoke_optional_native_bridge(
     if wx_backend.is_empty()
         || wx_backend.len() > 128
         || !wx_backend.bytes().all(|b| b.is_ascii_graphic())
-        || native_rx_invoked == (wx_backend == REMOTE_COMPUTE_WX_BACKEND)
+        || wx_backend == REMOTE_COMPUTE_WX_BACKEND
     {
         return Err(format!(
             "{E_COMPUTE_REMOTE_TAMPER}: native exec bridge returned invalid backend disclosure"
         ));
     }
-    let native_execution_digest = if native_rx_invoked {
-        Some(exec_digest)
-    } else {
-        None
-    };
     Ok(AckBackendDisclosure {
         wx_backend,
         native_rx_invoked,
-        native_execution_digest,
+        native_execution_digest: Some(exec_digest),
     })
 }
 
@@ -2968,8 +3072,9 @@ fn process_teleport_request_sync(
 fn print_cli_usage() {
     println!(
         "Usage: noble-iroh-store ucm-remote-compute --store-dir <DIR> --peer-addr-json <JSON> \
-         --term <path|#hash> [--branch <main>] [--verify-only]\n\n\
+         --term <path|#hash> [--branch <main>] [--verify-only] [--execd-socket <PATH>]\n\n\
          Pulls and verifies a term's NFD1 + .npkg v3 closure over live loopback Iroh QUIC + 4 KiB Bao.\n\
+         Optional `--execd-socket <PATH>` runs a fail-closed `noble-execd-rpc/v2` Health preflight.\n\
          Gate-17 executable RX admission and 64-byte linear continuation teleport require a \
          consumer-owned NpkgV3AdmissionPolicy + noble-embed SpecHandle."
     );
@@ -2983,6 +3088,7 @@ enum ParsedCliAction {
         term_selector: String,
         branch: String,
         verify_only: bool,
+        execd_socket: Option<PathBuf>,
     },
 }
 
@@ -3015,6 +3121,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCliAction, String> {
     let mut peer_raw: Option<String> = None;
     let mut term_selector: Option<String> = None;
     let mut branch: Option<String> = None;
+    let mut execd_socket: Option<String> = None;
     let mut verify_only = false;
     let mut idx = 0usize;
 
@@ -3026,6 +3133,9 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCliAction, String> {
             }
             "--term" => idx = take_cli_flag_value(args, idx, "--term", &mut term_selector)?,
             "--branch" => idx = take_cli_flag_value(args, idx, "--branch", &mut branch)?,
+            "--execd-socket" => {
+                idx = take_cli_flag_value(args, idx, "--execd-socket", &mut execd_socket)?;
+            }
             "--verify-only" => {
                 if verify_only {
                     return Err("ucm-remote-compute: duplicate flag `--verify-only`".to_string());
@@ -3062,45 +3172,22 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCliAction, String> {
         term_selector,
         branch: branch.unwrap_or_else(|| DEFAULT_UCM_BRANCH.to_string()),
         verify_only,
+        execd_socket: execd_socket.map(PathBuf::from),
     })
 }
 
-/// CLI entrypoint for `noble-iroh-store ucm-remote-compute`.
-pub async fn cmd_ucm_remote_compute(args: &[String]) -> Result<(), String> {
-    let (store_dir, peer_raw, term_selector, branch, verify_only) = match parse_cli_args(args)? {
-        ParsedCliAction::Help => {
-            print_cli_usage();
-            return Ok(());
-        }
-        ParsedCliAction::Run {
-            store_dir,
-            peer_raw,
-            term_selector,
-            branch,
-            verify_only,
-        } => (store_dir, peer_raw, term_selector, branch, verify_only),
-    };
-
-    reject_duplicate_json_keys(peer_raw.as_bytes()).map_err(|e| e.to_string())?;
-    let peer_addr: EndpointAddr = serde_json::from_str(&peer_raw)
-        .map_err(|e| format!("ucm-remote-compute: invalid --peer-addr-json: {e}"))?;
-    validate_loopback_peer_addr(&peer_addr)?;
-
-    let mode = if verify_only {
-        RemoteExecMode::DryRun
-    } else {
-        RemoteExecMode::PersistVerified
-    };
-
-    let report =
-        ucm_remote_exec_over_quic_bao(&store_dir, peer_addr, &branch, &term_selector, mode).await?;
-
+fn build_remote_compute_cli_json(
+    store_dir: &std::path::Path,
+    report: &crate::ucm_sync::UcmRemoteExecReport,
+    verify_only: bool,
+    execd_health: Option<serde_json::Value>,
+) -> serde_json::Value {
     let closure_hex: Vec<String> = report
         .closure_blobs
         .iter()
         .map(Blake3Hex32::to_hex)
         .collect();
-    let out = serde_json::json!({
+    serde_json::json!({
         "status": "ucm_remote_compute_closure_verified_policy_required_for_rx",
         "store_dir": store_dir.display().to_string(),
         "branch": report.branch,
@@ -3120,10 +3207,64 @@ pub async fn cmd_ucm_remote_compute(args: &[String]) -> Result<(), String> {
         "verify_only": verify_only,
         "bao_verified": report.bao_verified,
         "closure_verified": report.closure_verified,
+        "execd_health": execd_health,
         "gate17_rx_admitted": false,
         "execution_admitted": false,
         "boundary_note": CLI_GATE17_BOUNDARY_NOTE,
-    });
+    })
+}
+
+/// CLI entrypoint for `noble-iroh-store ucm-remote-compute`.
+pub async fn cmd_ucm_remote_compute(args: &[String]) -> Result<(), String> {
+    let (store_dir, peer_raw, term_selector, branch, verify_only, execd_socket) =
+        match parse_cli_args(args)? {
+            ParsedCliAction::Help => {
+                print_cli_usage();
+                return Ok(());
+            }
+            ParsedCliAction::Run {
+                store_dir,
+                peer_raw,
+                term_selector,
+                branch,
+                verify_only,
+                execd_socket,
+            } => (
+                store_dir,
+                peer_raw,
+                term_selector,
+                branch,
+                verify_only,
+                execd_socket,
+            ),
+        };
+
+    reject_duplicate_json_keys(peer_raw.as_bytes()).map_err(|e| e.to_string())?;
+    let peer_addr: EndpointAddr = serde_json::from_str(&peer_raw)
+        .map_err(|e| format!("ucm-remote-compute: invalid --peer-addr-json: {e}"))?;
+    validate_loopback_peer_addr(&peer_addr)?;
+
+    let execd_health = match execd_socket {
+        Some(sock_path) => {
+            let res = tokio::task::spawn_blocking(move || query_execd_health(&sock_path))
+                .await
+                .map_err(|e| format!("ucm-remote-compute: execd health task join failed: {e}"))?
+                .map_err(|e| e.to_string())?;
+            Some(res)
+        }
+        None => None,
+    };
+
+    let mode = if verify_only {
+        RemoteExecMode::DryRun
+    } else {
+        RemoteExecMode::PersistVerified
+    };
+
+    let report =
+        ucm_remote_exec_over_quic_bao(&store_dir, peer_addr, &branch, &term_selector, mode).await?;
+
+    let out = build_remote_compute_cli_json(&store_dir, &report, verify_only, execd_health);
     println!(
         "{}",
         serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?

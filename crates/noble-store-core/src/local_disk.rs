@@ -58,6 +58,48 @@ pub const MAX_DISK_SLOTS: usize = 4096;
 pub const MAX_UCM_GC_HISTORY_DEPTH: usize = 4096;
 /// Hard bound on UCM branch `.head` files enumerated during unified GC root collection.
 pub const MAX_UCM_GC_BRANCHES: usize = 256;
+/// Fail-closed error code returned when a UCM GC history retention limit is outside
+/// `1..=MAX_UCM_GC_HISTORY_DEPTH`.
+pub const E_GC_INVALID_HISTORY_LIMIT: &str = "E_GC_INVALID_HISTORY_LIMIT";
+
+/// Execution mode for unified store garbage collection (`gc_store_with_policy`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GcExecutionMode {
+    /// Acquire exclusive unified GC locks and sweep unreferenced blobs & stale `.tmp.*` files.
+    Execute,
+    /// Strictly read-only dry-run: acquires zero locks, creates zero lockfiles on disk
+    /// (works cleanly on `chmod 0555` read-only stores), and computes the exact predicted
+    /// [`GcReport`].
+    DryRun,
+}
+
+/// Bounded UCM branch snapshot ancestry retention policy for unified store GC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UcmGcHistoryPolicy {
+    /// Retain up to `MAX_UCM_GC_HISTORY_DEPTH` (4096) ancestors per branch (fail closed if deeper).
+    FullBounded,
+    /// Retain only the latest `keep_last` (`1..=MAX_UCM_GC_HISTORY_DEPTH`) snapshots per branch
+    /// without mutating `.head` files or rewriting snapshot hashes; older superseded ancestors
+    /// become reclaimable by GC cleanly (reusing shallow-history boundary semantics).
+    KeepLast(usize),
+}
+
+impl UcmGcHistoryPolicy {
+    /// Validate this retention policy, returning `(max_snapshots_per_branch, fail_on_exceeded)`.
+    pub fn validated_limit(self) -> Result<(usize, bool), CoreError> {
+        match self {
+            Self::FullBounded => Ok((MAX_UCM_GC_HISTORY_DEPTH, true)),
+            Self::KeepLast(k) => {
+                if k == 0 || k > MAX_UCM_GC_HISTORY_DEPTH {
+                    return Err(CoreError::Transport(format!(
+                        "{E_GC_INVALID_HISTORY_LIMIT}: keep_last {k} outside 1..={MAX_UCM_GC_HISTORY_DEPTH}"
+                    )));
+                }
+                Ok((k, false))
+            }
+        }
+    }
+}
 
 const DISK_DOC_KEY_DOMAIN: &[u8] = b"noble-disk-doc/v1\0";
 const IMPL_CANDIDATE_KEY_DOMAIN: &[u8] = b"noble-impl-candidate/v1\0";
@@ -1452,6 +1494,22 @@ fn execute_sweep_plan(plan: BlobSweepPlan) -> Result<GcReport, CoreError> {
     })
 }
 
+fn summarize_sweep_plan_dry_run(plan: &BlobSweepPlan) -> GcReport {
+    let mut reclaimed_bytes = 0u64;
+    for (_, file_len) in &plan.tmps_to_delete {
+        reclaimed_bytes = reclaimed_bytes.saturating_add(*file_len);
+    }
+    for (_, file_len) in &plan.blobs_to_delete {
+        reclaimed_bytes = reclaimed_bytes.saturating_add(*file_len);
+    }
+    GcReport {
+        retained_blobs: plan.retained_blobs,
+        deleted_blobs: plan.blobs_to_delete.len(),
+        stale_tmps_deleted: plan.tmps_to_delete.len(),
+        reclaimed_bytes,
+    }
+}
+
 fn verify_dir_within_store_root(
     dir: &Path,
     resolved_root: &Path,
@@ -1518,7 +1576,9 @@ pub fn gc_unreferenced_blobs(
     } else {
         None
     };
-    collect_all_store_gc_pins_into(&resolved_root, &sharded, reuse_slots, &mut pins)?;
+    collect_all_store_gc_pins_into(
+        &resolved_root, &sharded, reuse_slots, UcmGcHistoryPolicy::FullBounded, &mut pins,
+    )?;
 
     let mut extra_tmp_dirs: Vec<PathBuf> = vec![
         resolved_root.clone(),
@@ -1873,10 +1933,22 @@ impl ShardedDiskBlobStore {
     }
 
     /// Unified fail-closed GC across an entire shared store (`world_root.hex`,
-    /// `ucm-branches/*.head` with full ancestry, `ucm-proof-cache.root` `NPC1` HAMT + referenced
+    /// `ucm-branches/*.head` under `history`, `ucm-proof-cache.root` `NPC1` HAMT + referenced
     /// `.npkg` v3 & `NLD1` proof blobs, and `LocalOfflineStore` `contract/`, `impl/`, `docs/`,
-    /// `slots/`), holding canonical-order locks across root collection and two-phase sweeping.
-    pub fn gc_store_all_roots(&self, store_root: &Path) -> Result<GcReport, CoreError> {
+    /// `slots/`).
+    ///
+    /// - Under [`GcExecutionMode::Execute`], holds canonical-order exclusive locks across root
+    ///   collection and two-phase sweeping.
+    /// - Under [`GcExecutionMode::DryRun`], executes strictly read-only without acquiring locks or
+    ///   creating lockfiles on disk (safe on `chmod 0555` stores), returning the exact predicted
+    ///   [`GcReport`].
+    pub fn gc_store_with_policy(
+        &self,
+        store_root: &Path,
+        history: UcmGcHistoryPolicy,
+        mode: GcExecutionMode,
+    ) -> Result<GcReport, CoreError> {
+        let _validated = history.validated_limit()?;
         let resolved_store = resolve_out_dir_path(store_root)?;
         verify_existing_dir_no_symlinks(&resolved_store)?;
         verify_existing_dir_no_symlinks(self.flat.blobs_dir())?;
@@ -1889,9 +1961,12 @@ impl ShardedDiskBlobStore {
             )));
         }
 
-        let _locks = acquire_unified_gc_locks(&resolved_store)?;
+        let _locks = match mode {
+            GcExecutionMode::Execute => Some(acquire_unified_gc_locks(&resolved_store)?),
+            GcExecutionMode::DryRun => None,
+        };
         let mut pins = StoreGcPinSet::new();
-        collect_all_store_gc_pins_into(&resolved_store, self, None, &mut pins)?;
+        collect_all_store_gc_pins_into(&resolved_store, self, None, history, &mut pins)?;
 
         let mut extra_tmp_dirs: Vec<PathBuf> = vec![resolved_store.clone()];
         for sub in ["ucm-branches", "docs", "contract", "impl", "slots"] {
@@ -1901,7 +1976,22 @@ impl ShardedDiskBlobStore {
             }
         }
         let plan = self.plan_sweep_two_phase(&pins, &extra_tmp_dirs)?;
-        execute_sweep_plan(plan)
+        match mode {
+            GcExecutionMode::DryRun => Ok(summarize_sweep_plan_dry_run(&plan)),
+            GcExecutionMode::Execute => execute_sweep_plan(plan),
+        }
+    }
+
+    /// Unified fail-closed GC across an entire shared store (`world_root.hex`,
+    /// `ucm-branches/*.head` with full ancestry, `ucm-proof-cache.root` `NPC1` HAMT + referenced
+    /// `.npkg` v3 & `NLD1` proof blobs, and `LocalOfflineStore` `contract/`, `impl/`, `docs/`,
+    /// `slots/`), holding canonical-order locks across root collection and two-phase sweeping.
+    pub fn gc_store_all_roots(&self, store_root: &Path) -> Result<GcReport, CoreError> {
+        self.gc_store_with_policy(
+            store_root,
+            UcmGcHistoryPolicy::FullBounded,
+            GcExecutionMode::Execute,
+        )
     }
 
     fn resolve_slot_pinned_blob_digests(&self, pins: &mut StoreGcPinSet) -> Result<(), CoreError> {
@@ -2192,24 +2282,145 @@ fn enforce_strict_generation_descent(
     Ok(())
 }
 
+fn load_ucm_snapshot_for_gc_walk(
+    blob_store: &ShardedDiskBlobStore,
+    snap_hash: &Blake3Hex32,
+    depth: usize,
+) -> Result<Option<crate::ucm_namespace::NamespaceSnapshot>, CoreError> {
+    if depth == 0 {
+        return crate::ucm_namespace::get_snapshot(blob_store, snap_hash)
+            .map(Some)
+            .map_err(|e| CoreError::Transport(e.to_string()));
+    }
+    let Some(blob_bytes) = SlotStoragePort::get_blob(blob_store, snap_hash)
+        .map_err(|e| CoreError::Transport(e.to_string()))?
+    else {
+        return Ok(None);
+    };
+    crate::ucm_namespace::NamespaceSnapshot::decode_wire(&blob_bytes)
+        .map(Some)
+        .map_err(|e| CoreError::Transport(e.to_string()))
+}
+
+enum UcmBranchWalkCache {
+    /// For `KeepLast(k)`: maps snapshot hash -> `(generation, max_remaining_budget_walked)`.
+    KeepLast(BTreeMap<Blake3Hex32, (u64, usize)>),
+    /// For `FullBounded`: maps snapshot hash -> `(generation, exact_chain_len_to_bottom)`.
+    /// Populated bottom-up only after a branch finishes walking cleanly, guaranteeing both
+    /// O(N) performance and 100% branch-order-independent `MAX_UCM_GC_HISTORY_DEPTH` checks.
+    FullBounded(BTreeMap<Blake3Hex32, (u64, usize)>),
+}
+
+fn pin_ucm_snapshot_blobs(
+    snap_hash: &Blake3Hex32,
+    snap: &crate::ucm_namespace::NamespaceSnapshot,
+    reachable: &mut BTreeSet<Blake3Hex32>,
+) {
+    reachable.insert(snap_hash.clone());
+    for binding in snap.terms.values() {
+        reachable.insert(binding.dag_blob.clone());
+        if let Some(ref npkg_blob) = binding.npkg_v3_blob {
+            reachable.insert(npkg_blob.clone());
+        }
+    }
+}
+
+fn record_keep_last_snap(
+    snap_hash: Blake3Hex32,
+    snap_gen: u64,
+    current_remaining: usize,
+    verified_snaps: &mut BTreeMap<Blake3Hex32, (u64, usize)>,
+) {
+    verified_snaps
+        .entry(snap_hash)
+        .and_modify(|(cached_gen, cached_rem)| {
+            *cached_gen = snap_gen;
+            if current_remaining > *cached_rem {
+                *cached_rem = current_remaining;
+            }
+        })
+        .or_insert((snap_gen, current_remaining));
+}
+
+fn check_ucm_walk_depth_limit(
+    blob_store: &ShardedDiskBlobStore,
+    snap_hash: &Blake3Hex32,
+    depth: usize,
+    max_depth: usize,
+    cache: &UcmBranchWalkCache,
+) -> Result<bool, CoreError> {
+    if depth < max_depth {
+        return Ok(false);
+    }
+    match cache {
+        UcmBranchWalkCache::KeepLast(_) => Ok(true),
+        UcmBranchWalkCache::FullBounded(_) => {
+            if !blob_store.contains_blob(&BundleHash::from_digest(snap_hash.clone()))? {
+                return Ok(true);
+            }
+            Err(CoreError::Transport(format!(
+                "UCM branch history exceeded MAX_UCM_GC_HISTORY_DEPTH \
+                 ({MAX_UCM_GC_HISTORY_DEPTH})"
+            )))
+        }
+    }
+}
+
+fn check_ucm_walk_cache_hit(
+    snap_hash: &Blake3Hex32,
+    depth: usize,
+    max_depth: usize,
+    prev_generation: Option<u64>,
+    cache: &UcmBranchWalkCache,
+) -> Result<Option<usize>, CoreError> {
+    match cache {
+        UcmBranchWalkCache::KeepLast(verified_snaps) => {
+            let current_remaining = max_depth.saturating_sub(depth);
+            let Some(&(ancestor_gen, cached_remaining)) =
+                (depth > 0).then(|| verified_snaps.get(snap_hash)).flatten()
+            else {
+                return Ok(None);
+            };
+            if cached_remaining < current_remaining {
+                return Ok(None);
+            }
+            enforce_strict_generation_descent(snap_hash, ancestor_gen, prev_generation)?;
+            Ok(Some(0))
+        }
+        UcmBranchWalkCache::FullBounded(full_heights) => {
+            let Some(&(ancestor_gen, subtree_len)) = full_heights.get(snap_hash) else {
+                return Ok(None);
+            };
+            enforce_strict_generation_descent(snap_hash, ancestor_gen, prev_generation)?;
+            if depth.saturating_add(subtree_len) > max_depth {
+                return Err(CoreError::Transport(format!(
+                    "UCM branch history exceeded MAX_UCM_GC_HISTORY_DEPTH \
+                     ({MAX_UCM_GC_HISTORY_DEPTH})"
+                )));
+            }
+            Ok(Some(subtree_len))
+        }
+    }
+}
+
 fn walk_ucm_branch_history_roots(
     head_path: &Path,
     blob_store: &ShardedDiskBlobStore,
-    verified_snaps: &mut BTreeMap<Blake3Hex32, u64>,
+    max_depth: usize,
+    cache: &mut UcmBranchWalkCache,
     reachable: &mut BTreeSet<Blake3Hex32>,
 ) -> Result<(), CoreError> {
     let raw = read_regular_file_nofollow(head_path, MAX_UCM_BRANCH_HEAD_FILE_BYTES)
         .map_err(|e| map_read_err(head_path, e))?;
     let text = std::str::from_utf8(&raw).map_err(|e| {
-        CoreError::InvalidDigest(format!(
-            "branch head `{}` invalid UTF-8: {e}",
-            head_path.display()
-        ))
+        CoreError::InvalidDigest(format!("branch head `{}` invalid UTF-8: {e}", head_path.display()))
     })?;
     let mut cur_opt = Some(Blake3Hex32::parse_hex(text.trim())?);
     let mut branch_seen: BTreeSet<Blake3Hex32> = BTreeSet::new();
     let mut prev_generation: Option<u64> = None;
     let mut depth = 0usize;
+    let mut walked_chain: Vec<(Blake3Hex32, u64)> = Vec::new();
+    let mut tail_height = 0usize;
 
     while let Some(snap_hash) = cur_opt {
         if !branch_seen.insert(snap_hash.clone()) {
@@ -2219,41 +2430,41 @@ fn walk_ucm_branch_history_roots(
                 snap_hash.to_hex()
             )));
         }
-        if depth > 0 {
-            if let Some(&ancestor_gen) = verified_snaps.get(&snap_hash) {
-                enforce_strict_generation_descent(&snap_hash, ancestor_gen, prev_generation)?;
-                break;
-            }
+        if check_ucm_walk_depth_limit(blob_store, &snap_hash, depth, max_depth, cache)? {
+            break;
         }
-        if depth >= MAX_UCM_GC_HISTORY_DEPTH {
-            return Err(CoreError::Transport(format!(
-                "UCM branch history exceeded MAX_UCM_GC_HISTORY_DEPTH ({MAX_UCM_GC_HISTORY_DEPTH})"
-            )));
+        if let Some(hit_tail) =
+            check_ucm_walk_cache_hit(&snap_hash, depth, max_depth, prev_generation, cache)?
+        {
+            tail_height = hit_tail;
+            break;
         }
-        let snap = if depth == 0 {
-            crate::ucm_namespace::get_snapshot(blob_store, &snap_hash)
-                .map_err(|e| CoreError::Transport(e.to_string()))?
-        } else {
-            let Some(blob_bytes) = SlotStoragePort::get_blob(blob_store, &snap_hash)
-                .map_err(|e| CoreError::Transport(e.to_string()))?
-            else {
-                break;
-            };
-            crate::ucm_namespace::NamespaceSnapshot::decode_wire(&blob_bytes)
-                .map_err(|e| CoreError::Transport(e.to_string()))?
+        let Some(snap) = load_ucm_snapshot_for_gc_walk(blob_store, &snap_hash, depth)? else {
+            break;
         };
         enforce_strict_generation_descent(&snap_hash, snap.generation, prev_generation)?;
-        verified_snaps.insert(snap_hash.clone(), snap.generation);
-        reachable.insert(snap_hash);
-        for binding in snap.terms.values() {
-            reachable.insert(binding.dag_blob.clone());
-            if let Some(ref npkg_blob) = binding.npkg_v3_blob {
-                reachable.insert(npkg_blob.clone());
+        pin_ucm_snapshot_blobs(&snap_hash, &snap, reachable);
+        let snap_gen = snap.generation;
+        match cache {
+            UcmBranchWalkCache::KeepLast(verified_snaps) => {
+                let current_remaining = max_depth.saturating_sub(depth);
+                record_keep_last_snap(snap_hash, snap_gen, current_remaining, verified_snaps);
+            }
+            UcmBranchWalkCache::FullBounded(_) => {
+                walked_chain.push((snap_hash, snap_gen));
             }
         }
-        prev_generation = Some(snap.generation);
+        prev_generation = Some(snap_gen);
         cur_opt = snap.parent_snapshot;
         depth = depth.saturating_add(1);
+    }
+
+    if let UcmBranchWalkCache::FullBounded(full_heights) = cache {
+        let mut height = tail_height;
+        for (s_hash, s_gen) in walked_chain.into_iter().rev() {
+            height = height.saturating_add(1);
+            full_heights.insert(s_hash, (s_gen, height));
+        }
     }
     Ok(())
 }
@@ -2261,12 +2472,24 @@ fn walk_ucm_branch_history_roots(
 fn collect_ucm_branch_gc_roots(
     branches_dir: &Path,
     blob_store: &ShardedDiskBlobStore,
+    history: UcmGcHistoryPolicy,
     reachable: &mut BTreeSet<Blake3Hex32>,
 ) -> Result<(), CoreError> {
+    let (max_depth, fail_on_exceeded) = history.validated_limit()?;
     let heads = collect_sorted_ucm_branch_heads(branches_dir)?;
-    let mut verified_snaps: BTreeMap<Blake3Hex32, u64> = BTreeMap::new();
+    let mut cache = if fail_on_exceeded {
+        UcmBranchWalkCache::FullBounded(BTreeMap::new())
+    } else {
+        UcmBranchWalkCache::KeepLast(BTreeMap::new())
+    };
     for (_branch, head_path) in heads {
-        walk_ucm_branch_history_roots(&head_path, blob_store, &mut verified_snaps, reachable)?;
+        walk_ucm_branch_history_roots(
+            &head_path,
+            blob_store,
+            max_depth,
+            &mut cache,
+            reachable,
+        )?;
     }
     Ok(())
 }
@@ -2371,8 +2594,10 @@ fn collect_all_store_gc_pins_into(
     store_root: &Path,
     blob_store: &ShardedDiskBlobStore,
     already_scanned_slots: Option<&[CommittedSlotRecord]>,
+    history: UcmGcHistoryPolicy,
     pins: &mut StoreGcPinSet,
 ) -> Result<(), CoreError> {
+    let _validated = history.validated_limit()?;
     let resolved = resolve_out_dir_path(store_root)?;
     verify_existing_dir_no_symlinks(&resolved)?;
 
@@ -2386,7 +2611,7 @@ fn collect_all_store_gc_pins_into(
     // (b) ucm-branches/*.head + parent_snapshot ancestry
     let branches_dir = resolved.join("ucm-branches");
     if optional_existing_dir_no_symlinks(&branches_dir)? {
-        collect_ucm_branch_gc_roots(&branches_dir, blob_store, &mut pins.blob_digests)?;
+        collect_ucm_branch_gc_roots(&branches_dir, blob_store, history, &mut pins.blob_digests)?;
     }
 
     // (c) ucm-proof-cache.root (NPC1 HAMT + leaf blobs + OptionBProof npkg/NLD1 blobs)
@@ -2405,6 +2630,23 @@ fn collect_all_store_gc_pins_into(
 }
 
 /// Fail-closed unified read-only GC root collector across `world_root.hex`, `ucm-branches/*.head`
+/// (under `history` retention policy, including `NFD1` `dag_blob`s and `npkg_v3_blob`s),
+/// `ucm-proof-cache.root` (`NPC1` HAMT nodes, leaf entries, and `OptionBProof` `.npkg` v3 +
+/// `NLD1` proof blobs), and `LocalOfflineStore` (`contract/`, `impl/`, `docs/`, `slots/`).
+pub fn collect_all_store_gc_roots_with_policy(
+    store_root: &Path,
+    blob_store: &ShardedDiskBlobStore,
+    history: UcmGcHistoryPolicy,
+) -> Result<BTreeSet<Blake3Hex32>, CoreError> {
+    let mut pins = StoreGcPinSet::new();
+    collect_all_store_gc_pins_into(store_root, blob_store, None, history, &mut pins)?;
+    if !pins.bundle_digests.is_empty() || !pins.slot_keys.is_empty() {
+        blob_store.resolve_slot_pinned_blob_digests(&mut pins)?;
+    }
+    Ok(pins.blob_digests)
+}
+
+/// Fail-closed unified read-only GC root collector across `world_root.hex`, `ucm-branches/*.head`
 /// (with full `parent_snapshot` ancestry, `NFD1` `dag_blob`s, and `npkg_v3_blob`s),
 /// `ucm-proof-cache.root` (`NPC1` HAMT nodes, leaf entries, and `OptionBProof` `.npkg` v3 +
 /// `NLD1` proof blobs), and `LocalOfflineStore` (`contract/`, `impl/`, `docs/`, `slots/`).
@@ -2412,12 +2654,7 @@ pub fn collect_all_store_gc_roots(
     store_root: &Path,
     blob_store: &ShardedDiskBlobStore,
 ) -> Result<BTreeSet<Blake3Hex32>, CoreError> {
-    let mut pins = StoreGcPinSet::new();
-    collect_all_store_gc_pins_into(store_root, blob_store, None, &mut pins)?;
-    if !pins.bundle_digests.is_empty() || !pins.slot_keys.is_empty() {
-        blob_store.resolve_slot_pinned_blob_digests(&mut pins)?;
-    }
-    Ok(pins.blob_digests)
+    collect_all_store_gc_roots_with_policy(store_root, blob_store, UcmGcHistoryPolicy::FullBounded)
 }
 
 impl BlobStorePort for ShardedDiskBlobStore {

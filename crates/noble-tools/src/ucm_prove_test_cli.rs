@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
-//! One-command CLI handlers for `noble ucm test` and `noble ucm prove`.
+//! One-command CLI handlers for `noble ucm test`, `noble ucm prove`, `noble ucm gc`, and
+//! `noble ucm compile`.
 //!
 //! Strictly outside Noble's TCB (`#![forbid(unsafe_code)]`, ZERO `#[allow(...)]`,
 //! ZERO `#[cfg(test)]`, ZERO `..` struct wildcards, ZERO panics/unwraps).
@@ -8,17 +9,36 @@
 //! - `noble ucm test` deterministically evaluates a stored `NFD1` `StoreWorldSsaProgram` over
 //!   zero memory regions with exact arity checking, pinned host-AST `checker_id`/`isa_tag`, and
 //!   O(1) `NPC1` `PureTest` cache lookup + atomic root updates.
-//! - `noble ucm prove` ingests a structural `.npkg` v3 + `NLD1` proof artifact into the `NPC1`
-//!   proof cache, records a `StructuralUnadmitted` Pareto candidate in `world_root.hex`, and
-//!   atomically updates `TermBinding.npkg_v3_blob` across all sibling aliases sharing `dag_root`
-//!   under the full canonical 4-lock hierarchy (`StoreWriteBarrier` -> `WorldStoreLock` ->
-//!   `ProofCacheRootLock` -> `UcmBranchHeadLock`).
-//! - Both commands ALWAYS report `"execution_admitted": false`. Executable RX sealing remains
-//!   strictly gated by typed Gate 17 `.npkg` v3 admission.
+//! - `noble ucm prove` ingests a `.npkg` v3 + `NLD1` proof artifact into the `NPC1` proof cache
+//!   and atomically updates `TermBinding.npkg_v3_blob` across all sibling aliases sharing
+//!   `dag_root` under the canonical 4-lock hierarchy (`StoreWriteBarrier` -> `WorldStoreLock` ->
+//!   `ProofCacheRootLock` -> `UcmBranchHeadLock`). In structural mode it records a
+//!   `StructuralUnadmitted` Pareto candidate; with `--admit-policy` + `--lms-pubkey` +
+//!   `--base-ndjson`, it runs live `#![no_std]` `NoStdLeanKernel` CIC replay + ProductionRelease
+//!   LMS signature verification via Gate 17 (`verify_npkg_v3_embed_admitted`) and promotes to
+//!   `ProofAdmitted` (while `NPC1` and Pareto metrics remain caller-supplied metadata).
+//! - `noble ucm gc` runs unified fail-closed store GC across `world_root.hex`, `ucm-branches/`,
+//!   `ucm-proof-cache.root`, and `LocalOfflineStore` roots with optional `--keep-last <N>`
+//!   compaction and strictly read-only `--dry-run`.
+//! - `noble ucm compile` lowers a stored `NFD1` term via untrusted `noble-lower` x86-64 regalloc
+//!   and atomically writes raw `.text` bytes without admitting them for execution.
+//! - All four commands ALWAYS report `"execution_admitted": false`. Live OS RX sealing remains
+//!   strictly gated by typed Gate 17 `.npkg` v3 admission (`SpecHandle` /
+//!   `AdmittedStoreWorldRuntime`).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use noble_embed::npkg_v3::verify_npkg_v3_embed_admitted;
 use noble_lower::flat_eval::eval_store_world_ast_flat_regions;
+use noble_lower::store_world_regalloc::compile_store_world_ssa_regalloc;
+use noble_pcc_elf_core::tcb_parsers::cic_ev_wc_core::{
+    cic_verify_v3_ast_ops_stack, wc_v3_sym_binding, MAX_KL_SYMS, MAX_V3_OPS,
+};
+use noble_pcc_elf_core::tcb_parsers::wc_pin_ssa_core::extract_v3_sig_hex_span_core;
+use noble_pcc_elf_core::tcb_parsers::witness_verify_core::{
+    parse_v3_admission_policy_json, V3AstOp, V3PolicySymEntry,
+};
 use noble_ssa_ast::builtins::BuiltinCalleeResolver;
 use noble_ssa_ast::parser::parse_store_world_ssa_with_resolver;
 use noble_store_core::core::{Blake3Hex32, CoreError, MAX_BUNDLE_BYTES};
@@ -28,20 +48,22 @@ use noble_store_core::fs_slot::{
     verify_existing_dir_no_symlinks, ReadRegularFileError,
 };
 use noble_store_core::local_disk::{
-    read_proof_cache_root_file, AtomicWorldRootRef, LocalOfflineStore, ProofCacheRootLock,
-    ShardedDiskBlobStore, StoreWriteBarrier, UcmBranchHeadLock, UcmBranchName, WorldStoreLock,
+    read_proof_cache_root_file, write_file_atomic_nofollow, AtomicWorldRootRef, GcExecutionMode,
+    GcReport, LocalOfflineStore, ProofCacheRootLock, ShardedDiskBlobStore, StoreWriteBarrier,
+    UcmBranchHeadLock, UcmBranchName, UcmGcHistoryPolicy, WorldStoreLock,
+    E_GC_INVALID_HISTORY_LIMIT, MAX_UCM_GC_HISTORY_DEPTH,
 };
 use noble_store_core::merkle_world::{
-    commit_world_root, insert_pareto_candidate_unadmitted, load_world_root, ParetoCandidate,
-    ParetoCandidateMetrics, WorldRootCommitInput, WorldRootSnapshot,
-    E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH, E_MERKLE_WORLD_BLOB_NOT_FOUND,
-    E_MERKLE_WORLD_CORRUPT_PARETO, E_MERKLE_WORLD_EQUIV_CONFLICT, E_MERKLE_WORLD_INVALID_BITMAP,
-    E_MERKLE_WORLD_INVALID_CANDIDATE, E_MERKLE_WORLD_INVALID_GENERATION,
-    E_MERKLE_WORLD_INVALID_NPKG, E_MERKLE_WORLD_INVALID_PATH, E_MERKLE_WORLD_KEY_MISMATCH,
-    E_MERKLE_WORLD_KIND, E_MERKLE_WORLD_LIMIT_EXCEEDED, E_MERKLE_WORLD_MAGIC,
-    E_MERKLE_WORLD_MAX_DEPTH, E_MERKLE_WORLD_MVCC_DIVERGED, E_MERKLE_WORLD_MVCC_DOWNGRADE,
-    E_MERKLE_WORLD_TRAILING_BYTES, E_MERKLE_WORLD_TRUNCATED, E_MERKLE_WORLD_UNADMITTED_CANDIDATE,
-    MAX_PARETO_CT_LEVEL,
+    commit_world_root, insert_pareto_candidate, insert_pareto_candidate_unadmitted,
+    load_world_root, AdmittedParetoCandidate, ParetoCandidate, ParetoCandidateMetrics,
+    WorldRootCommitInput, WorldRootSnapshot, E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
+    E_MERKLE_WORLD_BLOB_NOT_FOUND, E_MERKLE_WORLD_CORRUPT_PARETO, E_MERKLE_WORLD_EQUIV_CONFLICT,
+    E_MERKLE_WORLD_INVALID_BITMAP, E_MERKLE_WORLD_INVALID_CANDIDATE,
+    E_MERKLE_WORLD_INVALID_GENERATION, E_MERKLE_WORLD_INVALID_NPKG, E_MERKLE_WORLD_INVALID_PATH,
+    E_MERKLE_WORLD_KEY_MISMATCH, E_MERKLE_WORLD_KIND, E_MERKLE_WORLD_LIMIT_EXCEEDED,
+    E_MERKLE_WORLD_MAGIC, E_MERKLE_WORLD_MAX_DEPTH, E_MERKLE_WORLD_MVCC_DIVERGED,
+    E_MERKLE_WORLD_MVCC_DOWNGRADE, E_MERKLE_WORLD_TRAILING_BYTES, E_MERKLE_WORLD_TRUNCATED,
+    E_MERKLE_WORLD_UNADMITTED_CANDIDATE, MAX_PARETO_CT_LEVEL,
 };
 use noble_store_core::storage_port::{SlotStoragePort, StoreError};
 use noble_store_core::ucm_namespace::{
@@ -56,8 +78,16 @@ use noble_store_core::ucm_propagate::normalize_pareto_isa_tag;
 use noble_verify_core::binary_delta_export::{
     decode_binary_delta_export_with_limit, MAX_DELTA_WIRE_BYTES,
 };
+use noble_verify_core::lean_kernel_nostd::{
+    checkpoint_base_env, BaseCheckpointRoots, DeltaCodeBinding, KernelCheckLimits,
+};
 use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
-use noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes;
+use noble_verify_core::npkg_v3_core::{
+    verify_npkg_v3_structural_bytes, NpkgV3AdmissionPolicy, NpkgV3Auth, ReleaseKeyCustodyProfile,
+    E_NPKG_V3_UNAUTHENTICATED,
+};
+use noble_verify_core::option_b_dag::{ByteListLayout, OptionBNoStdExprAst};
+use noble_verify_core::pqc_lms::{LmsPublicKey, LmsSignature, LMS_PUBKEY_BYTES};
 use noble_verify_ext::flat_ssa_dag::DagDigest;
 use serde_json::json;
 
@@ -78,6 +108,27 @@ pub const UCM_TEST_SCHEMA_V1: &str = "noble.ucm-test.v1";
 
 /// Frozen JSON schema identifier for `noble ucm prove`.
 pub const UCM_PROVE_SCHEMA_V1: &str = "noble.ucm-prove.v1";
+
+/// Frozen JSON schema identifier for `noble ucm gc`.
+pub const UCM_GC_SCHEMA_V1: &str = "noble.ucm-gc.v1";
+
+/// Frozen JSON schema identifier for `noble ucm compile`.
+pub const UCM_COMPILE_SCHEMA_V1: &str = "noble.ucm-compile.v1";
+
+/// Target ISA tag emitted by direct `noble ucm compile` (`noble-lower` x86-64 regalloc backend).
+pub const UCM_COMPILE_ISA_X86_64_REGALLOC: &str = "x86_64-regalloc";
+
+/// Honest boundary admission note emitted by `noble ucm compile`.
+pub const UCM_COMPILE_ADMISSION_NOTE: &str =
+    "Untrusted noble-lower output; requires Gate 17 .npkg v3 admission before execution.";
+
+/// Honest boundary admission note emitted by `noble ucm prove` in live Gate 17 admission mode.
+pub const UCM_PROVE_LIVE_ADMISSION_NOTE: &str = "\
+Live #![no_std] NoStdLeanKernel CIC replay and ProductionRelease LMS signature verified the \
+.npkg v3 and promoted it to ProofAdmitted in the Pareto frontier; NPC1 metadata \
+(nanoda_stack_bytes, con_ron_verified, leanchecker_verified) and Pareto metrics (step_bound, \
+ct_level) remain caller-supplied metadata, and live OS RX sealing remains strictly gated by \
+SpecHandle / AdmittedStoreWorldRuntime (execution_admitted=false).";
 
 /// Pinned `checker_id` recorded by `noble ucm test`.
 pub const DEFAULT_UCM_TEST_CHECKER_ID: &str = "noble-ucm-flat-eval/v1";
@@ -122,6 +173,23 @@ pub const E_NUCM_PROVE_ABI_MISMATCH: &str = "E_NUCM_PROVE_ABI_MISMATCH";
 /// Fail-closed error code: symlink rejected while reading `--npkg` or `--proof-nld1`.
 pub const E_NUCM_PROVE_SYMLINK: &str = "E_NUCM_PROVE_SYMLINK";
 
+/// Fail-closed error code: `--admit-policy` JSON or `--lms-pubkey` / `--base-ndjson` invalid.
+pub const E_NUCM_PROVE_POLICY_INVALID: &str = "E_NUCM_PROVE_POLICY_INVALID";
+
+/// Fail-closed error code: `noble ucm compile` failed projecting or lowering an NFD1 term.
+pub const E_NUCM_COMPILE_FAILED: &str = "E_NUCM_COMPILE_FAILED";
+
+const MAX_ADMIT_POLICY_BYTES: usize = 1_048_576;
+const MAX_LMS_PUBKEY_FILE_BYTES: usize = 4096;
+const MAX_PROVE_BASE_NDJSON_BYTES: usize = 64 * 1024 * 1024;
+
+const LIVE_ADMIT_KERNEL_LIMITS: KernelCheckLimits = KernelCheckLimits {
+    max_steps: 20_000_000,
+    max_depth: 512,
+    max_expr_nodes: 1_000_000,
+    max_decls: 100_000,
+};
+
 const UCM_TEST_USAGE: &str = "\
 usage: noble ucm test <path|#hash> --store <dir> [--args <u64,...>] \
 [--branch main] [--no-cache] [--json]";
@@ -131,7 +199,14 @@ usage: noble ucm prove <path|#hash> --store <dir> --npkg <file.npkg> \
 --proof-nld1 <file.nld1> --isa <isa> --step-bound <N> --stack-bytes <B> \
 --nanoda-stack <B> --con-ron-verified <bool> --leanchecker-verified <bool> \
 [--checker-id <id>] [--spec-id <hex64>] [--abi-id <hex64>] [--ct <0..2>] \
+[--admit-policy <policy.json> --lms-pubkey <pubkey.bin|hex> --base-ndjson <base.ndjson>] \
 [--branch main] [--json]";
+
+const UCM_GC_USAGE: &str =
+    "usage: noble ucm gc --store <dir> [--keep-last <N>] [--dry-run] [--json]";
+
+const UCM_COMPILE_USAGE: &str =
+    "usage: noble ucm compile <path|#hash> --store <dir> --out <out.bin> [--branch main] [--json]";
 
 const TEST_VALUE_FLAGS: &[&str] = &["--store", "--args", "--branch"];
 
@@ -149,8 +224,15 @@ const PROVE_VALUE_FLAGS: &[&str] = &[
     "--spec-id",
     "--abi-id",
     "--ct",
+    "--admit-policy",
+    "--lms-pubkey",
+    "--base-ndjson",
     "--branch",
 ];
+
+const GC_VALUE_FLAGS: &[&str] = &["--store", "--keep-last"];
+
+const COMPILE_VALUE_FLAGS: &[&str] = &["--store", "--out", "--branch"];
 
 // ---------------------------------------------------------------------------
 // Shared strict flag helpers, symlink-safe I/O, and error mapping
@@ -168,6 +250,87 @@ fn reject_flag_like_value(val: &str, flag: &str, cmd: &str) -> Result<(), UcmCli
         )));
     }
     Ok(())
+}
+
+struct FlagScanSpec<'a> {
+    cmd: &'a str,
+    usage: &'a str,
+    value_flags: &'a [&'a str],
+    bool_flags: &'a [&'a str],
+    max_positionals: usize,
+}
+
+struct FlagScanResult {
+    positionals: Vec<String>,
+    format: UcmOutputFormat,
+}
+
+fn scan_cli_flags(
+    args: &[String],
+    spec: &FlagScanSpec<'_>,
+    mut on_value: impl FnMut(&str, &str) -> Result<(), UcmCliError>,
+    mut on_bool: impl FnMut(&str) -> Result<(), UcmCliError>,
+) -> Result<Option<FlagScanResult>, UcmCliError> {
+    let mut positionals: Vec<String> = Vec::new();
+    let mut json_seen = false;
+    let mut format = UcmOutputFormat::Text;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-h" | "--help" => {
+                println!("{}", spec.usage);
+                return Ok(None);
+            }
+            "--json" => {
+                if json_seen {
+                    return Err(ucm_usage_err(format!(
+                        "duplicate --json for `{}`",
+                        spec.cmd
+                    )));
+                }
+                json_seen = true;
+                format = UcmOutputFormat::Json;
+                i = i.saturating_add(1);
+            }
+            flag if spec.bool_flags.contains(&flag) => {
+                on_bool(flag)?;
+                i = i.saturating_add(1);
+            }
+            flag if spec.value_flags.contains(&flag) => {
+                let val = args.get(i.saturating_add(1)).ok_or_else(|| {
+                    ucm_usage_err(format!("{flag} requires a value for `{}`", spec.cmd))
+                })?;
+                on_value(flag, val)?;
+                i = i.saturating_add(2);
+            }
+            other => {
+                if let Some((flag, val)) = other.split_once('=') {
+                    if spec.value_flags.contains(&flag) {
+                        on_value(flag, val)?;
+                        i = i.saturating_add(1);
+                        continue;
+                    }
+                }
+                if other.starts_with('-') {
+                    return Err(ucm_usage_err(format!(
+                        "unknown flag `{other}` for `{}`",
+                        spec.cmd
+                    )));
+                }
+                if other.is_empty() || positionals.len() >= spec.max_positionals {
+                    return Err(ucm_usage_err(spec.usage));
+                }
+                positionals.push(other.to_string());
+                i = i.saturating_add(1);
+            }
+        }
+    }
+    Ok(Some(FlagScanResult {
+        positionals,
+        format,
+    }))
 }
 
 fn parse_test_args_csv(raw: &str) -> Result<Vec<u64>, UcmCliError> {
@@ -384,70 +547,42 @@ fn finish_test_cli_args(
 
 fn parse_test_cli_args(args: &[String]) -> Result<Option<TestCliArgs>, UcmCliError> {
     let cmd = "noble ucm test";
-    let mut positionals: Vec<String> = Vec::new();
     let mut acc = TestFlagAcc {
         store: None,
         args_csv: None,
         branch: None,
     };
     let mut no_cache = false;
-    let mut json_seen = false;
-    let mut format = UcmOutputFormat::Text;
-
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        match arg {
-            "-h" | "--help" => {
-                println!("{UCM_TEST_USAGE}");
-                return Ok(None);
-            }
-            "--json" => {
-                if json_seen {
-                    return Err(ucm_usage_err(format!("duplicate --json for `{cmd}`")));
-                }
-                json_seen = true;
-                format = UcmOutputFormat::Json;
-                i = i.saturating_add(1);
-            }
+    let spec = FlagScanSpec {
+        cmd,
+        usage: UCM_TEST_USAGE,
+        value_flags: TEST_VALUE_FLAGS,
+        bool_flags: &["--no-cache"],
+        max_positionals: 2,
+    };
+    let Some(scanned) = scan_cli_flags(
+        args,
+        &spec,
+        |flag, val| assign_test_flag(&mut acc, flag, val, cmd),
+        |flag| match flag {
             "--no-cache" => {
                 if no_cache {
                     return Err(ucm_usage_err(format!("duplicate --no-cache for `{cmd}`")));
                 }
                 no_cache = true;
-                i = i.saturating_add(1);
+                Ok(())
             }
-            flag if TEST_VALUE_FLAGS.contains(&flag) => {
-                let val = args.get(i.saturating_add(1)).ok_or_else(|| {
-                    ucm_usage_err(format!("{flag} requires a value for `{cmd}`"))
-                })?;
-                assign_test_flag(&mut acc, flag, val, cmd)?;
-                i = i.saturating_add(2);
-            }
-            other => {
-                if let Some((flag, val)) = other.split_once('=') {
-                    if TEST_VALUE_FLAGS.contains(&flag) {
-                        assign_test_flag(&mut acc, flag, val, cmd)?;
-                        i = i.saturating_add(1);
-                        continue;
-                    }
-                }
-                if other.starts_with('-') {
-                    return Err(ucm_usage_err(format!("unknown flag `{other}` for `{cmd}`")));
-                }
-                if other.is_empty() || positionals.len() >= 2 {
-                    return Err(ucm_usage_err(UCM_TEST_USAGE));
-                }
-                positionals.push(other.to_string());
-                i = i.saturating_add(1);
-            }
-        }
-    }
+            other => Err(ucm_usage_err(format!("unknown flag `{other}` for `{cmd}`"))),
+        },
+    )?
+    else {
+        return Ok(None);
+    };
     Ok(Some(finish_test_cli_args(
-        positionals,
+        scanned.positionals,
         acc,
         no_cache,
-        format,
+        scanned.format,
     )?))
 }
 
@@ -810,6 +945,12 @@ fn emit_test_report(data: &TestReportData<'_>) -> Result<(), UcmCliError> {
 // 2. `noble ucm prove`
 // ---------------------------------------------------------------------------
 
+struct LiveAdmitCliArgs {
+    policy_path: PathBuf,
+    lms_pubkey_path: PathBuf,
+    base_ndjson_path: PathBuf,
+}
+
 struct ProveCliArgs {
     selector: String,
     store_dir: PathBuf,
@@ -825,6 +966,7 @@ struct ProveCliArgs {
     spec_id_opt: Option<Blake3Hex32>,
     abi_id_opt: Option<Blake3Hex32>,
     ct_level: u8,
+    live_admit: Option<LiveAdmitCliArgs>,
     branch: BranchName,
     format: UcmOutputFormat,
 }
@@ -843,6 +985,9 @@ struct ProveFlagAcc {
     spec_id: Option<String>,
     abi_id: Option<String>,
     ct: Option<String>,
+    admit_policy: Option<PathBuf>,
+    lms_pubkey: Option<PathBuf>,
+    base_ndjson: Option<PathBuf>,
     branch: Option<String>,
 }
 
@@ -862,6 +1007,9 @@ impl ProveFlagAcc {
             spec_id: None,
             abi_id: None,
             ct: None,
+            admit_policy: None,
+            lms_pubkey: None,
+            base_ndjson: None,
             branch: None,
         }
     }
@@ -890,6 +1038,9 @@ fn assign_prove_flag(
         "--spec-id" => assign_once_str(&mut acc.spec_id, val, flag, cmd),
         "--abi-id" => assign_once_str(&mut acc.abi_id, val, flag, cmd),
         "--ct" => assign_once_str(&mut acc.ct, val, flag, cmd),
+        "--admit-policy" => assign_once_path(&mut acc.admit_policy, val, flag, cmd),
+        "--lms-pubkey" => assign_once_path(&mut acc.lms_pubkey, val, flag, cmd),
+        "--base-ndjson" => assign_once_path(&mut acc.base_ndjson, val, flag, cmd),
         "--branch" => assign_once_str(&mut acc.branch, val, flag, cmd),
         other => Err(ucm_usage_err(format!("unknown flag `{other}` for `{cmd}`"))),
     }
@@ -995,6 +1146,28 @@ fn finish_prove_cli_args(
     let spec_id_opt = parse_optional_hex32(acc.spec_id.as_deref(), "--spec-id")?;
     let abi_id_opt = parse_optional_hex32(acc.abi_id.as_deref(), "--abi-id")?;
     let ct_level = parse_ct_level_opt(acc.ct.as_deref())?;
+    let live_admit = match (acc.admit_policy, acc.lms_pubkey, acc.base_ndjson) {
+        (Some(policy_path), Some(lms_pubkey_path), Some(base_ndjson_path)) => {
+            Some(LiveAdmitCliArgs {
+                policy_path,
+                lms_pubkey_path,
+                base_ndjson_path,
+            })
+        }
+        (None, None, None) => None,
+        (Some(_), Some(_), None)
+        | (Some(_), None, Some(_))
+        | (Some(_), None, None)
+        | (None, Some(_), Some(_))
+        | (None, Some(_), None)
+        | (None, None, Some(_)) => {
+            return Err(ucm_usage_err(
+                "live Gate 17 admission requires all three flags together: \
+                 --admit-policy <policy.json>, --lms-pubkey <pubkey.bin|hex>, and \
+                 --base-ndjson <base.ndjson>",
+            ));
+        }
+    };
     let branch = parse_branch_opt(acc.branch.as_deref())?;
 
     Ok(ProveCliArgs {
@@ -1012,6 +1185,7 @@ fn finish_prove_cli_args(
         spec_id_opt,
         abi_id_opt,
         ct_level,
+        live_admit,
         branch,
         format,
     })
@@ -1019,54 +1193,28 @@ fn finish_prove_cli_args(
 
 fn parse_prove_cli_args(args: &[String]) -> Result<Option<ProveCliArgs>, UcmCliError> {
     let cmd = "noble ucm prove";
-    let mut positionals: Vec<String> = Vec::new();
     let mut acc = ProveFlagAcc::new();
-    let mut json_seen = false;
-    let mut format = UcmOutputFormat::Text;
-
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        match arg {
-            "-h" | "--help" => {
-                println!("{UCM_PROVE_USAGE}");
-                return Ok(None);
-            }
-            "--json" => {
-                if json_seen {
-                    return Err(ucm_usage_err(format!("duplicate --json for `{cmd}`")));
-                }
-                json_seen = true;
-                format = UcmOutputFormat::Json;
-                i = i.saturating_add(1);
-            }
-            flag if PROVE_VALUE_FLAGS.contains(&flag) => {
-                let val = args.get(i.saturating_add(1)).ok_or_else(|| {
-                    ucm_usage_err(format!("{flag} requires a value for `{cmd}`"))
-                })?;
-                assign_prove_flag(&mut acc, flag, val, cmd)?;
-                i = i.saturating_add(2);
-            }
-            other => {
-                if let Some((flag, val)) = other.split_once('=') {
-                    if PROVE_VALUE_FLAGS.contains(&flag) {
-                        assign_prove_flag(&mut acc, flag, val, cmd)?;
-                        i = i.saturating_add(1);
-                        continue;
-                    }
-                }
-                if other.starts_with('-') {
-                    return Err(ucm_usage_err(format!("unknown flag `{other}` for `{cmd}`")));
-                }
-                if other.is_empty() || positionals.len() >= 2 {
-                    return Err(ucm_usage_err(UCM_PROVE_USAGE));
-                }
-                positionals.push(other.to_string());
-                i = i.saturating_add(1);
-            }
-        }
-    }
-    Ok(Some(finish_prove_cli_args(positionals, acc, format)?))
+    let spec = FlagScanSpec {
+        cmd,
+        usage: UCM_PROVE_USAGE,
+        value_flags: PROVE_VALUE_FLAGS,
+        bool_flags: &[],
+        max_positionals: 2,
+    };
+    let Some(scanned) = scan_cli_flags(
+        args,
+        &spec,
+        |flag, val| assign_prove_flag(&mut acc, flag, val, cmd),
+        |other| Err(ucm_usage_err(format!("unknown flag `{other}` for `{cmd}`"))),
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(finish_prove_cli_args(
+        scanned.positionals,
+        acc,
+        scanned.format,
+    )?))
 }
 
 fn resolve_prove_spec_id(
@@ -1124,6 +1272,16 @@ fn verify_sibling_aliases_spec_id(
     Ok(())
 }
 
+enum ProveParetoPayload {
+    StructuralUnadmitted(ParetoCandidate),
+    ProofAdmitted {
+        candidate: AdmittedParetoCandidate,
+        proof_table_blob: Blake3Hex32,
+        proof_table_bytes: Vec<u8>,
+        replayed_symbol_count: usize,
+    },
+}
+
 struct VerifiedProveInputs {
     spec_id: Blake3Hex32,
     abi_id: Blake3Hex32,
@@ -1133,7 +1291,398 @@ struct VerifiedProveInputs {
     proof_bytes: Vec<u8>,
     proof_nld1_blob: Blake3Hex32,
     cache_entry: ProofCacheEntry,
-    pareto_candidate: ParetoCandidate,
+    pareto_payload: ProveParetoPayload,
+}
+
+struct ParsedV3AdmitPolicy {
+    expected_statements: BTreeMap<(String, String), OptionBNoStdExprAst>,
+    symbol_bindings: BTreeMap<(String, String), DeltaCodeBinding>,
+    expected_symbol_spec_ids: BTreeMap<(String, String), [u8; 32]>,
+    certified_steps_const: Option<u64>,
+}
+
+fn slice_policy_span<'a>(raw: &'a str, span: (usize, usize)) -> Result<&'a str, UcmCliError> {
+    raw.get(span.0..span.1).ok_or_else(|| {
+        UcmCliError::fail(
+            E_NUCM_PROVE_POLICY_INVALID,
+            "admission policy JSON produced out-of-bounds UTF-8 span",
+        )
+    })
+}
+
+fn eval_policy_ast_ops(raw: &str, ops: &[V3AstOp]) -> Result<OptionBNoStdExprAst, UcmCliError> {
+    let cap = cic_verify_v3_ast_ops_stack(ops).map_err(|_| {
+        UcmCliError::fail(
+            E_NUCM_PROVE_POLICY_INVALID,
+            "admission policy expected_statement AST failed stack verification",
+        )
+    })?;
+    let mut stack: Vec<OptionBNoStdExprAst> = Vec::with_capacity(cap);
+    for &op in ops {
+        let node = match op {
+            V3AstOp::Const(a, b) => {
+                OptionBNoStdExprAst::Const(slice_policy_span(raw, (a, b))?.to_string())
+            }
+            V3AstOp::Nat(a, b) => {
+                OptionBNoStdExprAst::NatVal(slice_policy_span(raw, (a, b))?.to_string())
+            }
+            V3AstOp::Str(a, b) => {
+                OptionBNoStdExprAst::StrVal(slice_policy_span(raw, (a, b))?.to_string())
+            }
+            V3AstOp::BVar(u) => OptionBNoStdExprAst::BVar(u),
+            V3AstOp::Sort(u) => OptionBNoStdExprAst::Sort(u),
+            V3AstOp::App => {
+                let rhs = Box::new(stack.pop().ok_or_else(|| {
+                    UcmCliError::fail(E_NUCM_PROVE_POLICY_INVALID, "AST App missing rhs")
+                })?);
+                let lhs = Box::new(stack.pop().ok_or_else(|| {
+                    UcmCliError::fail(E_NUCM_PROVE_POLICY_INVALID, "AST App missing lhs")
+                })?);
+                OptionBNoStdExprAst::App(lhs, rhs)
+            }
+            V3AstOp::Lam => {
+                let body = Box::new(stack.pop().ok_or_else(|| {
+                    UcmCliError::fail(E_NUCM_PROVE_POLICY_INVALID, "AST Lam missing body")
+                })?);
+                let ty = Box::new(stack.pop().ok_or_else(|| {
+                    UcmCliError::fail(E_NUCM_PROVE_POLICY_INVALID, "AST Lam missing type")
+                })?);
+                OptionBNoStdExprAst::Lam { ty, body }
+            }
+            V3AstOp::Forall => {
+                let body = Box::new(stack.pop().ok_or_else(|| {
+                    UcmCliError::fail(E_NUCM_PROVE_POLICY_INVALID, "AST Forall missing body")
+                })?);
+                let ty = Box::new(stack.pop().ok_or_else(|| {
+                    UcmCliError::fail(E_NUCM_PROVE_POLICY_INVALID, "AST Forall missing type")
+                })?);
+                OptionBNoStdExprAst::ForallE { ty, body }
+            }
+        };
+        stack.push(node);
+    }
+    if stack.len() != 1 {
+        return Err(UcmCliError::fail(
+            E_NUCM_PROVE_POLICY_INVALID,
+            "admission policy expected_statement AST left unbalanced stack",
+        ));
+    }
+    stack.pop().ok_or_else(|| {
+        UcmCliError::fail(
+            E_NUCM_PROVE_POLICY_INVALID,
+            "admission policy expected_statement AST empty",
+        )
+    })
+}
+
+struct PolicyParseAcc {
+    seen_keys: BTreeSet<(String, String)>,
+    expected_statements: BTreeMap<(String, String), OptionBNoStdExprAst>,
+    symbol_bindings: BTreeMap<(String, String), DeltaCodeBinding>,
+    expected_symbol_spec_ids: BTreeMap<(String, String), [u8; 32]>,
+}
+
+fn ingest_policy_symbol_entry(
+    raw_str: &str,
+    entry: &V3PolicySymEntry,
+    ops: &[V3AstOp],
+    acc: &mut PolicyParseAcc,
+) -> Result<(), UcmCliError> {
+    let isa = slice_policy_span(raw_str, entry.isa)?.to_string();
+    let sym = slice_policy_span(raw_str, entry.symbol)?.to_string();
+    let key = (isa, sym);
+    if !acc.seen_keys.insert(key.clone()) {
+        return Err(UcmCliError::fail(
+            E_NUCM_PROVE_POLICY_INVALID,
+            format!(
+                "duplicate admission policy entry for (isa=`{}`, symbol=`{}`)",
+                key.0, key.1
+            ),
+        ));
+    }
+    let sid = entry.spec_id.ok_or_else(|| {
+        UcmCliError::fail(
+            E_NUCM_PROVE_POLICY_INVALID,
+            format!(
+                "admission policy symbol (isa=`{}`, symbol=`{}`) missing mandatory `spec_id`",
+                key.0, key.1
+            ),
+        )
+    })?;
+    acc.expected_symbol_spec_ids.insert(key.clone(), sid);
+    if let Some((a, b)) = entry.stmt_ops {
+        let op_slice = ops.get(a..b).ok_or_else(|| {
+            UcmCliError::fail(
+                E_NUCM_PROVE_POLICY_INVALID,
+                "admission policy AST span out of range",
+            )
+        })?;
+        let ast = eval_policy_ast_ops(raw_str, op_slice)?;
+        acc.expected_statements.insert(key.clone(), ast);
+    }
+    if let Some((is_chunked, code_span, meaning_closure_blake3)) = wc_v3_sym_binding(entry) {
+        let code_def = slice_policy_span(raw_str, code_span)?.to_string();
+        let code_layout = if is_chunked {
+            ByteListLayout::ChunkedListU8
+        } else {
+            ByteListLayout::FlatU8
+        };
+        acc.symbol_bindings.insert(
+            key,
+            DeltaCodeBinding {
+                code_def,
+                code_layout,
+                meaning_closure_blake3,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn load_v3_admit_policy(policy_path: &Path) -> Result<ParsedV3AdmitPolicy, UcmCliError> {
+    let raw_bytes =
+        read_input_file_nofollow(policy_path, MAX_ADMIT_POLICY_BYTES, "admission policy JSON")?;
+    let raw_str = std::str::from_utf8(&raw_bytes).map_err(|_| {
+        UcmCliError::fail(
+            E_NUCM_PROVE_POLICY_INVALID,
+            "admission policy JSON is not valid UTF-8",
+        )
+    })?;
+    let mut syms = vec![V3PolicySymEntry::empty(); MAX_KL_SYMS];
+    let mut ops = vec![V3AstOp::App; MAX_V3_OPS];
+    let parsed = parse_v3_admission_policy_json(raw_str.as_bytes(), &mut syms, &mut ops)
+        .map_err(|_| {
+            UcmCliError::fail(
+                E_NUCM_PROVE_POLICY_INVALID,
+                "invalid noble-npkg-v3-admission-policy/v1 JSON document",
+            )
+        })?;
+    let count = parsed.sym_count.min(syms.len());
+    let mut acc = PolicyParseAcc {
+        seen_keys: BTreeSet::new(),
+        expected_statements: BTreeMap::new(),
+        symbol_bindings: BTreeMap::new(),
+        expected_symbol_spec_ids: BTreeMap::new(),
+    };
+    for entry in &syms[..count] {
+        ingest_policy_symbol_entry(raw_str, entry, &ops, &mut acc)?;
+    }
+    Ok(ParsedV3AdmitPolicy {
+        expected_statements: acc.expected_statements,
+        symbol_bindings: acc.symbol_bindings,
+        expected_symbol_spec_ids: acc.expected_symbol_spec_ids,
+        certified_steps_const: parsed.bound.map(|b| b.steps_const),
+    })
+}
+
+fn load_lms_pubkey_file(path: &Path) -> Result<LmsPublicKey, UcmCliError> {
+    let raw = read_input_file_nofollow(path, MAX_LMS_PUBKEY_FILE_BYTES, "LMS public key")?;
+    if raw.len() == LMS_PUBKEY_BYTES {
+        return LmsPublicKey::from_bytes(&raw).map_err(|e| {
+            UcmCliError::fail(
+                E_NUCM_PROVE_POLICY_INVALID,
+                format!("invalid binary LMS public key: {}", e.message),
+            )
+        });
+    }
+    let hex_str = std::str::from_utf8(&raw)
+        .map_err(|_| {
+            UcmCliError::fail(
+                E_NUCM_PROVE_POLICY_INVALID,
+                format!(
+                    "LMS public key must be {LMS_PUBKEY_BYTES} raw bytes or valid UTF-8 hex"
+                ),
+            )
+        })?
+        .trim();
+    LmsPublicKey::from_hex(hex_str).map_err(|e| {
+        UcmCliError::fail(
+            E_NUCM_PROVE_POLICY_INVALID,
+            format!("invalid hex LMS public key: {}", e.message),
+        )
+    })
+}
+
+fn extract_embedded_lms_signature(approval: &[u8]) -> Result<LmsSignature, UcmCliError> {
+    if approval.is_empty() {
+        return Err(UcmCliError::fail(
+            E_NPKG_V3_UNAUTHENTICATED,
+            ".npkg v3 approval section is empty; embedded LMS signature is required",
+        ));
+    }
+    if let Ok(sig) = LmsSignature::from_bytes(approval) {
+        return Ok(sig);
+    }
+    let (start, end) = extract_v3_sig_hex_span_core(approval).map_err(|_| {
+        UcmCliError::fail(
+            E_NPKG_V3_UNAUTHENTICATED,
+            "failed extracting embedded LMS signature from .npkg v3 approval section",
+        )
+    })?;
+    let hex_bytes = approval.get(start..end).ok_or_else(|| {
+        UcmCliError::fail(
+            E_NPKG_V3_UNAUTHENTICATED,
+            "embedded LMS signature span out of bounds",
+        )
+    })?;
+    let hex_str = std::str::from_utf8(hex_bytes).map_err(|_| {
+        UcmCliError::fail(
+            E_NPKG_V3_UNAUTHENTICATED,
+            "embedded LMS signature hex is not valid UTF-8",
+        )
+    })?;
+    LmsSignature::from_hex(hex_str).map_err(|e| {
+        UcmCliError::fail(
+            E_NPKG_V3_UNAUTHENTICATED,
+            format!("invalid embedded LMS signature: {}", e.message),
+        )
+    })
+}
+
+struct LiveAdmitMatchCtx<'a> {
+    npkg_bytes: &'a [u8],
+    spec_id: &'a Blake3Hex32,
+    abi_id: &'a Blake3Hex32,
+    certified_steps_const: Option<u64>,
+    inp: &'a ProveCliArgs,
+}
+
+fn verify_live_admit_identities_and_bound(
+    embed_binding: &noble_embed::npkg_v3::VerifiedNpkgV3EmbedBinding,
+    ctx: &LiveAdmitMatchCtx<'_>,
+) -> Result<(), UcmCliError> {
+    if embed_binding.spec_id() != ctx.spec_id.as_bytes() {
+        return Err(UcmCliError::fail(
+            E_NUCM_PROVE_SPEC_MISMATCH,
+            "live Gate 17 admitted spec_id disagrees with resolved term spec_id",
+        ));
+    }
+    if embed_binding.abi_id() != ctx.abi_id.as_bytes() {
+        return Err(UcmCliError::fail(
+            E_NUCM_PROVE_ABI_MISMATCH,
+            "live Gate 17 admitted abi_id disagrees with resolved .npkg v3 abi_id",
+        ));
+    }
+    if let Some(bound_steps) = ctx.certified_steps_const {
+        if ctx.inp.step_bound < bound_steps {
+            return Err(UcmCliError::fail(
+                E_NUCM_PROVE_POLICY_INVALID,
+                format!(
+                    "--step-bound ({}) is below admission policy certified_bound.steps_const \
+                     ({bound_steps})",
+                    ctx.inp.step_bound
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_admitted_candidate_matches_cli(
+    admitted: &noble_verify_core::npkg_v3_core::NpkgV3Admitted<'_>,
+    embed_binding: &noble_embed::npkg_v3::VerifiedNpkgV3EmbedBinding,
+    ctx: &LiveAdmitMatchCtx<'_>,
+) -> Result<ProveParetoPayload, UcmCliError> {
+    verify_live_admit_identities_and_bound(embed_binding, ctx)?;
+    let admitted_candidate = AdmittedParetoCandidate::from_npkg_v3_admitted(
+        admitted,
+        ctx.npkg_bytes,
+        ParetoCandidateMetrics {
+            step_bound: ctx.inp.step_bound,
+            ct_level: ctx.inp.ct_level,
+            dep_cut_mask: 0,
+        },
+    )
+    .map_err(map_prove_test_store_err)?;
+    if admitted_candidate.isa_tag() != ctx.inp.isa_tag {
+        return Err(UcmCliError::fail(
+            E_NPC1_INVALID_NPKG,
+            format!(
+                ".npkg v3 admitted ISA `{}` disagrees with --isa `{}`",
+                admitted_candidate.isa_tag(),
+                ctx.inp.isa_tag
+            ),
+        ));
+    }
+    if admitted_candidate.stack_bytes() != ctx.inp.stack_bytes {
+        return Err(UcmCliError::fail(
+            E_NPC1_INVALID_NPKG,
+            format!(
+                ".npkg v3 admitted stack_bytes ({}) disagrees with --stack-bytes ({})",
+                admitted_candidate.stack_bytes(),
+                ctx.inp.stack_bytes
+            ),
+        ));
+    }
+    let proof_table_bytes = admitted.view().structure().proof_table_slice().to_vec();
+    let proof_table_blob = Blake3Hex32::of_bytes(&proof_table_bytes);
+    if &proof_table_blob != admitted_candidate.proof_blob_blake3() {
+        return Err(UcmCliError::fail(
+            E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
+            "admitted proof_table BLAKE3 disagrees with AdmittedParetoCandidate proof_blob_blake3",
+        ));
+    }
+    Ok(ProveParetoPayload::ProofAdmitted {
+        candidate: admitted_candidate,
+        proof_table_blob,
+        proof_table_bytes,
+        replayed_symbol_count: embed_binding.replayed_symbol_count(),
+    })
+}
+
+fn build_live_admitted_pareto(
+    npkg_bytes: &[u8],
+    approval_slice: &[u8],
+    spec_id: &Blake3Hex32,
+    abi_id: &Blake3Hex32,
+    inp: &ProveCliArgs,
+    live: &LiveAdmitCliArgs,
+) -> Result<ProveParetoPayload, UcmCliError> {
+    let parsed_policy = load_v3_admit_policy(&live.policy_path)?;
+    let lms_pk = load_lms_pubkey_file(&live.lms_pubkey_path)?;
+    let lms_sig = extract_embedded_lms_signature(approval_slice)?;
+    let base_bytes = read_input_file_nofollow(
+        &live.base_ndjson_path,
+        MAX_PROVE_BASE_NDJSON_BYTES,
+        "base NDJSON checkpoint",
+    )?;
+    let base_checkpoint = checkpoint_base_env(
+        &base_bytes,
+        BaseCheckpointRoots::AllDeclsInDag,
+        MAX_PROVE_BASE_NDJSON_BYTES,
+        &LIVE_ADMIT_KERNEL_LIMITS,
+    )
+    .map_err(|e| {
+        UcmCliError::fail(
+            E_NUCM_PROVE_POLICY_INVALID,
+            format!("failed checkpointing --base-ndjson: {}", e.message),
+        )
+    })?;
+    let auth = NpkgV3Auth::PinnedEmbeddedLmsSignatureV3 {
+        pubkey: &lms_pk,
+        signature: &lms_sig,
+        custody: ReleaseKeyCustodyProfile::ProductionRelease,
+    };
+    let policy = NpkgV3AdmissionPolicy {
+        base_checkpoint: &base_checkpoint,
+        expected_symbol_spec_ids: Some(&parsed_policy.expected_symbol_spec_ids),
+        expected_statements: &parsed_policy.expected_statements,
+        symbol_bindings: &parsed_policy.symbol_bindings,
+        limits: LIVE_ADMIT_KERNEL_LIMITS,
+    };
+    let (embed_binding, admitted) = verify_npkg_v3_embed_admitted(npkg_bytes, &auth, &policy)
+        .map_err(|e| UcmCliError::fail(e.code, e.message))?;
+    verify_admitted_candidate_matches_cli(
+        &admitted,
+        &embed_binding,
+        &LiveAdmitMatchCtx {
+            npkg_bytes,
+            spec_id,
+            abi_id,
+            certified_steps_const: parsed_policy.certified_steps_const,
+            inp,
+        },
+    )
 }
 
 fn verify_npkg_header_identities(
@@ -1293,6 +1842,24 @@ fn build_verified_prove_cache_entry(
     Ok(cache_entry)
 }
 
+fn build_prove_pareto_payload(
+    npkg_bytes: &[u8],
+    approval_slice: &[u8],
+    spec_id: &Blake3Hex32,
+    abi_id: &Blake3Hex32,
+    proof_nld1_blob: &Blake3Hex32,
+    inp: &ProveCliArgs,
+) -> Result<ProveParetoPayload, UcmCliError> {
+    match &inp.live_admit {
+        Some(live) => {
+            build_live_admitted_pareto(npkg_bytes, approval_slice, spec_id, abi_id, inp, live)
+        }
+        None => Ok(ProveParetoPayload::StructuralUnadmitted(
+            build_structural_pareto_candidate(npkg_bytes, spec_id, abi_id, proof_nld1_blob, inp)?,
+        )),
+    }
+}
+
 fn validate_prove_artifacts(
     inp: &ProveCliArgs,
     binding: &TermBinding,
@@ -1342,8 +1909,9 @@ fn validate_prove_artifacts(
         &inp.isa_tag,
         inp.stack_bytes,
     )?;
-    let pareto_candidate = build_structural_pareto_candidate(
+    let pareto_payload = build_prove_pareto_payload(
         &npkg_bytes,
+        npkg_view.approval_slice(),
         &spec_id,
         &abi_id,
         &proof_nld1_blob,
@@ -1359,7 +1927,7 @@ fn validate_prove_artifacts(
         proof_bytes,
         proof_nld1_blob,
         cache_entry,
-        pareto_candidate,
+        pareto_payload,
     })
 }
 
@@ -1379,6 +1947,9 @@ struct ProveTxOutcome {
     snapshot_hash: Blake3Hex32,
     generation: u64,
     pareto_admitted_to_frontier: bool,
+    live_nostd_kernel_replayed: bool,
+    replayed_symbol_count: usize,
+    proof_table_blob: Option<Blake3Hex32>,
     updated_paths: Vec<String>,
 }
 
@@ -1472,15 +2043,22 @@ fn prepare_branch_update(
 fn stage_world_root_update(
     sharded: &mut ShardedDiskBlobStore,
     existing_world: Option<&WorldRootSnapshot>,
-    pareto_candidate: ParetoCandidate,
+    pareto_payload: ProveParetoPayload,
 ) -> Result<(Option<WorldRootSnapshot>, Blake3Hex32, bool), UcmCliError> {
     let existing_pareto_root = existing_world.and_then(|w| w.pareto_egraph_root()).cloned();
-    let pareto_receipt = insert_pareto_candidate_unadmitted(
-        sharded,
-        existing_pareto_root.as_ref(),
-        pareto_candidate,
-    )
-    .map_err(map_prove_test_store_err)?;
+    let pareto_receipt = match pareto_payload {
+        ProveParetoPayload::StructuralUnadmitted(candidate) => {
+            insert_pareto_candidate_unadmitted(sharded, existing_pareto_root.as_ref(), candidate)
+                .map_err(map_prove_test_store_err)?
+        }
+        ProveParetoPayload::ProofAdmitted {
+            candidate,
+            proof_table_blob: _,
+            proof_table_bytes: _,
+            replayed_symbol_count: _,
+        } => insert_pareto_candidate(sharded, existing_pareto_root.as_ref(), candidate)
+            .map_err(map_prove_test_store_err)?,
+    };
     let admitted_to_frontier = pareto_receipt.admitted_to_frontier();
 
     if existing_pareto_root.as_ref() == Some(pareto_receipt.new_pareto_root()) {
@@ -1521,6 +2099,17 @@ fn stage_prove_cas_blobs(
     sharded
         .put_blob_verified(&verified.proof_nld1_blob, &verified.proof_bytes)
         .map_err(map_prove_test_store_err)?;
+    if let ProveParetoPayload::ProofAdmitted {
+        candidate: _,
+        proof_table_blob,
+        proof_table_bytes,
+        replayed_symbol_count: _,
+    } = &verified.pareto_payload
+    {
+        sharded
+            .put_blob_verified(proof_table_blob, proof_table_bytes)
+            .map_err(map_prove_test_store_err)?;
+    }
     ucm_store
         .put_blob_verified(&verified.npkg_v3_blob, &verified.npkg_bytes)
         .map_err(map_prove_test_store_err)?;
@@ -1690,6 +2279,18 @@ fn load_locked_world_state(
     Ok((world_ref, expected_world_root, existing_world))
 }
 
+fn pareto_replay_summary(payload: &ProveParetoPayload) -> (bool, usize, Option<Blake3Hex32>) {
+    match payload {
+        ProveParetoPayload::StructuralUnadmitted(_) => (false, 0usize, None),
+        ProveParetoPayload::ProofAdmitted {
+            candidate: _,
+            proof_table_blob,
+            proof_table_bytes: _,
+            replayed_symbol_count,
+        } => (true, *replayed_symbol_count, Some(proof_table_blob.clone())),
+    }
+}
+
 fn commit_prove_transaction(
     ucm_store: &mut LocalOfflineStore,
     sharded: &mut ShardedDiskBlobStore,
@@ -1697,7 +2298,6 @@ fn commit_prove_transaction(
     verified: VerifiedProveInputs,
 ) -> Result<ProveTxOutcome, UcmCliError> {
     let locks = acquire_prove_tx_locks(ctx.resolved_store, ctx.branch)?;
-
     let (head_hash, current_snap) = read_and_verify_locked_branch_head(ucm_store, ctx)?;
     let (next_snap_opt, updated_paths, generation) = prepare_branch_update(
         current_snap,
@@ -1705,7 +2305,6 @@ fn commit_prove_transaction(
         ctx.expected_dag_root,
         &verified.npkg_v3_blob,
     )?;
-
     let (world_ref, expected_world_root, existing_world) =
         load_locked_world_state(sharded, ctx.resolved_store)?;
     let prev_cache_root = locks
@@ -1713,13 +2312,15 @@ fn commit_prove_transaction(
         .read_root()
         .map_err(|e| UcmCliError::fail(E_NUCM_STORE, format!("read proof cache root: {e}")))?;
 
+    let (live_nostd_kernel_replayed, replayed_symbol_count, proof_table_blob) =
+        pareto_replay_summary(&verified.pareto_payload);
     stage_prove_cas_blobs(ucm_store, sharded, &verified)?;
     let cache_receipt =
         put_proof_cache_entry(sharded, prev_cache_root.as_ref(), &verified.cache_entry)
             .map_err(map_prove_test_store_err)?;
     let new_cache_root = cache_receipt.new_cache_root().clone();
     let (world_to_commit, final_world_root, pareto_admitted_to_frontier) =
-        stage_world_root_update(sharded, existing_world.as_ref(), verified.pareto_candidate)?;
+        stage_world_root_update(sharded, existing_world.as_ref(), verified.pareto_payload)?;
     let (snapshot_hash, branch_head_to_write) = match next_snap_opt {
         Some(ref next_snap) => {
             let hash = put_snapshot(ucm_store, next_snap).map_err(map_prove_test_store_err)?;
@@ -1747,6 +2348,9 @@ fn commit_prove_transaction(
         snapshot_hash,
         generation,
         pareto_admitted_to_frontier,
+        live_nostd_kernel_replayed,
+        replayed_symbol_count,
+        proof_table_blob,
         updated_paths,
     })
 }
@@ -1764,6 +2368,11 @@ struct ProveReportData<'a> {
 }
 
 fn emit_prove_report(data: &ProveReportData<'_>) -> Result<(), UcmCliError> {
+    let (tier_str, admission_note) = if data.tx.live_nostd_kernel_replayed {
+        ("proof_admitted", UCM_PROVE_LIVE_ADMISSION_NOTE)
+    } else {
+        ("structural_unadmitted", UCM_PROVE_ADMISSION_NOTE)
+    };
     let json_val = json!({
         "schema": UCM_PROVE_SCHEMA_V1,
         "ok": true,
@@ -1778,14 +2387,17 @@ fn emit_prove_report(data: &ProveReportData<'_>) -> Result<(), UcmCliError> {
         "semantics_blake3": data.semantics_blake3.to_hex(),
         "npkg_v3_blob": data.npkg_v3_blob.to_hex(),
         "proof_nld1_blob": data.proof_nld1_blob.to_hex(),
+        "proof_table_blob": data.tx.proof_table_blob.as_ref().map(Blake3Hex32::to_hex),
         "cache_root": data.tx.cache_root.to_hex(),
         "world_root": data.tx.world_root.to_hex(),
         "snapshot_hash": data.tx.snapshot_hash.to_hex(),
         "generation": data.tx.generation,
-        "pareto_admission_tier": "structural_unadmitted",
+        "pareto_admission_tier": tier_str,
         "pareto_admitted_to_frontier": data.tx.pareto_admitted_to_frontier,
+        "live_nostd_kernel_replayed": data.tx.live_nostd_kernel_replayed,
+        "replayed_symbol_count": data.tx.replayed_symbol_count,
         "execution_admitted": false,
-        "admission_note": UCM_PROVE_ADMISSION_NOTE,
+        "admission_note": admission_note,
     });
     let rows = [
         ("branch", data.inp.branch.as_str().to_string()),
@@ -1795,6 +2407,7 @@ fn emit_prove_report(data: &ProveReportData<'_>) -> Result<(), UcmCliError> {
         ("isa_tag", data.inp.isa_tag.clone()),
         ("npkg_v3_blob", data.npkg_v3_blob.to_hex()),
         ("proof_nld1_blob", data.proof_nld1_blob.to_hex()),
+        ("pareto_tier", tier_str.to_string()),
         ("cache_root", data.tx.cache_root.to_hex()),
         ("world_root", data.tx.world_root.to_hex()),
         ("snapshot_hash", data.tx.snapshot_hash.to_hex()),
@@ -1874,4 +2487,286 @@ pub fn run_ucm_prove_cli(args: &[String]) -> Result<(), UcmCliError> {
         proof_nld1_blob: &proof_nld1_blob,
         tx: &tx,
     })
+}
+
+// ---------------------------------------------------------------------------
+// 3. `noble ucm gc`
+// ---------------------------------------------------------------------------
+
+struct GcCliArgs {
+    store_dir: PathBuf,
+    history_policy: UcmGcHistoryPolicy,
+    mode: GcExecutionMode,
+    format: UcmOutputFormat,
+}
+
+const GC_PRESERVED_ERROR_CODES: &[&str] = &[
+    E_GC_INVALID_HISTORY_LIMIT,
+    "E_GC_LOCK_TIMEOUT",
+    "E_GC_STORE_ROOT_MISMATCH",
+    "E_UCM_GC_HISTORY_CYCLE",
+    "E_UCM_GC_GENERATION_NON_MONOTONIC",
+];
+
+fn map_gc_core_err(err: CoreError) -> UcmCliError {
+    let msg = err.to_string();
+    for &code in GC_PRESERVED_ERROR_CODES {
+        if msg.contains(code) {
+            return UcmCliError::fail(code, msg);
+        }
+    }
+    map_lock_acquire_err(err, "ucm gc")
+}
+
+fn parse_gc_history_policy(
+    keep_last_raw: Option<&str>,
+) -> Result<UcmGcHistoryPolicy, UcmCliError> {
+    let Some(raw) = keep_last_raw else {
+        return Ok(UcmGcHistoryPolicy::FullBounded);
+    };
+    let parsed = parse_u64_strict(raw, "--keep-last")?;
+    let count = usize::try_from(parsed).map_err(|_| {
+        UcmCliError::fail(
+            E_GC_INVALID_HISTORY_LIMIT,
+            format!(
+                "{E_GC_INVALID_HISTORY_LIMIT}: --keep-last {parsed} outside \
+                 1..={MAX_UCM_GC_HISTORY_DEPTH}"
+            ),
+        )
+    })?;
+    let policy = UcmGcHistoryPolicy::KeepLast(count);
+    let _validated = policy.validated_limit().map_err(map_gc_core_err)?;
+    Ok(policy)
+}
+
+fn parse_gc_cli_args(args: &[String]) -> Result<Option<GcCliArgs>, UcmCliError> {
+    let cmd = "noble ucm gc";
+    let mut store: Option<PathBuf> = None;
+    let mut keep_last_raw: Option<String> = None;
+    let mut dry_run = false;
+    let spec = FlagScanSpec {
+        cmd,
+        usage: UCM_GC_USAGE,
+        value_flags: GC_VALUE_FLAGS,
+        bool_flags: &["--dry-run"],
+        max_positionals: 0,
+    };
+    let Some(scanned) = scan_cli_flags(
+        args,
+        &spec,
+        |flag, val| {
+            reject_flag_like_value(val, flag, cmd)?;
+            match flag {
+                "--store" => assign_once_path(&mut store, val, flag, cmd),
+                "--keep-last" => assign_once_str(&mut keep_last_raw, val, flag, cmd),
+                other => Err(ucm_usage_err(format!("unknown flag `{other}` for `{cmd}`"))),
+            }
+        },
+        |flag| match flag {
+            "--dry-run" => {
+                if dry_run {
+                    return Err(ucm_usage_err(format!("duplicate --dry-run for `{cmd}`")));
+                }
+                dry_run = true;
+                Ok(())
+            }
+            other => Err(ucm_usage_err(format!("unknown flag `{other}` for `{cmd}`"))),
+        },
+    )?
+    else {
+        return Ok(None);
+    };
+    if !scanned.positionals.is_empty() {
+        return Err(ucm_usage_err(UCM_GC_USAGE));
+    }
+    let store_dir = require_path_opt(&store, "--store <dir>", cmd)?;
+    let history_policy = parse_gc_history_policy(keep_last_raw.as_deref())?;
+    let mode = if dry_run {
+        GcExecutionMode::DryRun
+    } else {
+        GcExecutionMode::Execute
+    };
+    Ok(Some(GcCliArgs {
+        store_dir,
+        history_policy,
+        mode,
+        format: scanned.format,
+    }))
+}
+
+/// CLI entrypoint for `noble ucm gc`.
+pub fn run_ucm_gc_cli(args: &[String]) -> Result<(), UcmCliError> {
+    let Some(inp) = parse_gc_cli_args(args)? else {
+        return Ok(());
+    };
+    let resolved_store = resolve_out_dir_path(&inp.store_dir)
+        .map_err(|e| UcmCliError::fail(E_NUCM_IO, format!("invalid store path: {e}")))?;
+    verify_existing_dir_no_symlinks(&resolved_store)
+        .map_err(|e| UcmCliError::fail(E_NUCM_STORE, format!("store dir missing or invalid: {e}")))?;
+    let sharded = ShardedDiskBlobStore::open_existing(resolved_store.join("blobs"))
+        .map_err(|e| UcmCliError::fail(E_NUCM_STORE, e.to_string()))?;
+    let report = sharded
+        .gc_store_with_policy(&resolved_store, inp.history_policy, inp.mode)
+        .map_err(map_gc_core_err)?;
+
+    let (policy_name, keep_last) = match inp.history_policy {
+        UcmGcHistoryPolicy::FullBounded => ("full_bounded", None),
+        UcmGcHistoryPolicy::KeepLast(n) => ("keep_last", Some(n)),
+    };
+    let is_dry_run = match inp.mode {
+        GcExecutionMode::DryRun => true,
+        GcExecutionMode::Execute => false,
+    };
+    let GcReport {
+        retained_blobs,
+        deleted_blobs,
+        stale_tmps_deleted,
+        reclaimed_bytes,
+    } = report;
+    let json_val = json!({
+        "schema": UCM_GC_SCHEMA_V1,
+        "ok": true,
+        "store_dir": resolved_store.display().to_string(),
+        "history_policy": policy_name,
+        "keep_last": keep_last,
+        "dry_run": is_dry_run,
+        "retained_blobs": retained_blobs,
+        "deleted_blobs": deleted_blobs,
+        "stale_tmps_deleted": stale_tmps_deleted,
+        "reclaimed_bytes": reclaimed_bytes,
+        "execution_admitted": false,
+    });
+    let rows = [
+        ("store_dir", resolved_store.display().to_string()),
+        ("history_policy", policy_name.to_string()),
+        ("dry_run", is_dry_run.to_string()),
+        ("retained_blobs", retained_blobs.to_string()),
+        ("deleted_blobs", deleted_blobs.to_string()),
+        ("stale_tmps_deleted", stale_tmps_deleted.to_string()),
+        ("reclaimed_bytes", reclaimed_bytes.to_string()),
+    ];
+    emit_ucm_report(inp.format, &json_val, "Noble UCM GC", &rows)
+}
+
+// ---------------------------------------------------------------------------
+// 4. `noble ucm compile`
+// ---------------------------------------------------------------------------
+
+struct CompileCliArgs {
+    selector: String,
+    store_dir: PathBuf,
+    out_path: PathBuf,
+    branch: BranchName,
+    format: UcmOutputFormat,
+}
+
+fn parse_compile_cli_args(args: &[String]) -> Result<Option<CompileCliArgs>, UcmCliError> {
+    let cmd = "noble ucm compile";
+    let mut store: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut branch_raw: Option<String> = None;
+    let spec = FlagScanSpec {
+        cmd,
+        usage: UCM_COMPILE_USAGE,
+        value_flags: COMPILE_VALUE_FLAGS,
+        bool_flags: &[],
+        max_positionals: 2,
+    };
+    let Some(mut scanned) = scan_cli_flags(
+        args,
+        &spec,
+        |flag, val| {
+            reject_flag_like_value(val, flag, cmd)?;
+            match flag {
+                "--store" => assign_once_path(&mut store, val, flag, cmd),
+                "--out" => assign_once_path(&mut out, val, flag, cmd),
+                "--branch" => assign_once_str(&mut branch_raw, val, flag, cmd),
+                other => Err(ucm_usage_err(format!("unknown flag `{other}` for `{cmd}`"))),
+            }
+        },
+        |other| Err(ucm_usage_err(format!("unknown flag `{other}` for `{cmd}`"))),
+    )?
+    else {
+        return Ok(None);
+    };
+    if scanned.positionals.len() != 1 {
+        return Err(ucm_usage_err(UCM_COMPILE_USAGE));
+    }
+    let store_dir = require_path_opt(&store, "--store <dir>", cmd)?;
+    let out_path = require_path_opt(&out, "--out <out.bin>", cmd)?;
+    let branch = parse_branch_opt(branch_raw.as_deref())?;
+    Ok(Some(CompileCliArgs {
+        selector: scanned.positionals.remove(0),
+        store_dir,
+        out_path,
+        branch,
+        format: scanned.format,
+    }))
+}
+
+/// CLI entrypoint for `noble ucm compile`.
+pub fn run_ucm_compile_cli(args: &[String]) -> Result<(), UcmCliError> {
+    let Some(inp) = parse_compile_cli_args(args)? else {
+        return Ok(());
+    };
+    let (resolved_store, ucm_store, sharded) = verify_and_open_existing_stores(&inp.store_dir)?;
+    let (_head, snap) = load_branch_snapshot(&ucm_store, &resolved_store, &inp.branch)?;
+    let (term_path, binding, _aliases) = resolve_term_selector(&snap, &inp.selector)?;
+
+    let expected_root = DagDigest::parse_hex(&binding.dag_root.to_hex()).map_err(map_flat_err)?;
+    let reconstructed = get_store_world_prog_dag(&sharded, &binding.dag_blob, expected_root)
+        .map_err(map_prove_test_store_err)?;
+
+    let fn_name = derive_view_fn_name(&term_path);
+    let rendered =
+        render_store_world_prog_view(&reconstructed, DagViewStyle::Nssa, &fn_name).map_err(|e| {
+            UcmCliError::fail(
+                E_NUCM_COMPILE_FAILED,
+                format!("failed projecting NFD1 term `{term_path}` for compile: {e}"),
+            )
+        })?;
+    let artifact = compile_store_world_ssa_regalloc(&rendered, Some(&fn_name)).map_err(|e| {
+        UcmCliError::fail(
+            E_NUCM_COMPILE_FAILED,
+            format!("noble-lower compile failed for `{term_path}`: {e}"),
+        )
+    })?;
+
+    let resolved_out = resolve_out_dir_path(&inp.out_path)
+        .map_err(|e| UcmCliError::fail(E_NUCM_IO, format!("invalid --out path: {e}")))?;
+    reject_symlink_in_path(&resolved_out, true)
+        .map_err(|e| UcmCliError::fail(E_NUCM_IO, format!("symlink rejected for --out: {e}")))?;
+    write_file_atomic_nofollow(&resolved_out, &artifact.text_bytes).map_err(|e| {
+        UcmCliError::fail(
+            E_NUCM_IO,
+            format!("failed writing compiled output `{}`: {e}", resolved_out.display()),
+        )
+    })?;
+
+    let code_blake3 = Blake3Hex32::of_bytes(&artifact.text_bytes);
+    let json_val = json!({
+        "schema": UCM_COMPILE_SCHEMA_V1,
+        "ok": true,
+        "term_path": term_path,
+        "branch": inp.branch.as_str(),
+        "dag_root": binding.dag_root.to_hex(),
+        "isa": UCM_COMPILE_ISA_X86_64_REGALLOC,
+        "code_bytes": artifact.text_bytes.len(),
+        "frame_bytes": artifact.frame_bytes,
+        "code_blake3": code_blake3.to_hex(),
+        "out_path": resolved_out.display().to_string(),
+        "execution_admitted": false,
+        "admission_note": UCM_COMPILE_ADMISSION_NOTE,
+    });
+    let rows = [
+        ("term_path", term_path),
+        ("branch", inp.branch.as_str().to_string()),
+        ("dag_root", binding.dag_root.to_hex()),
+        ("isa", UCM_COMPILE_ISA_X86_64_REGALLOC.to_string()),
+        ("code_bytes", artifact.text_bytes.len().to_string()),
+        ("frame_bytes", artifact.frame_bytes.to_string()),
+        ("code_blake3", code_blake3.to_hex()),
+        ("out_path", resolved_out.display().to_string()),
+    ];
+    emit_ucm_report(inp.format, &json_val, "Noble UCM Compile", &rows)
 }
