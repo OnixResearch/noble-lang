@@ -51,7 +51,6 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::bao_stream_verify::encode_bao_stream;
 use crate::fleet_registry::{
     parse_udp_port_flag, resolve_fleet_client_target, FleetClientPeerInput,
-    ResolvedFleetClientTarget, DEFAULT_UCM_UDP_PORT,
 };
 use crate::iroh_transport::{
     bind_endpoint_with_profile, ensure_stream_eof, evict_managed_quic_conn,
@@ -702,6 +701,27 @@ async fn serve_cache_connection(
     finish_bounded_connection(&conn, close_reason, shutting_down).await;
 }
 
+async fn ensure_cache_peer_authorized(
+    ctx: &CacheAcceptShared,
+    remote_id: &EndpointId,
+    cancelled: &AtomicBool,
+    send: &mut iroh::endpoint::SendStream,
+) -> Result<bool, CoreError> {
+    if !cancelled.load(Ordering::Acquire) && live_allows_peer(&ctx.allowed_peers, remote_id) {
+        return Ok(true);
+    }
+    ctx.rejected_unauthorized_peers
+        .fetch_add(1, Ordering::AcqRel);
+    write_cache_err(
+        send,
+        &format!(
+            "{E_TRANSPORT_PEER_UNAUTHORIZED}: remote peer `{remote_id}` is not in allowed_peers"
+        ),
+    )
+    .await?;
+    Ok(false)
+}
+
 pub(crate) async fn handle_cache_bi_stream(
     ctx: Arc<CacheAcceptShared>,
     remote_id: EndpointId,
@@ -710,22 +730,17 @@ pub(crate) async fn handle_cache_bi_stream(
     permits: Arc<CacheStreamPermits>,
     cancelled: Arc<AtomicBool>,
 ) -> Result<(), CoreError> {
-    if !live_allows_peer(&ctx.allowed_peers, &remote_id) {
-        ctx.rejected_unauthorized_peers
-            .fetch_add(1, Ordering::AcqRel);
-        return write_cache_err(
-            send,
-            &format!(
-                "{E_TRANSPORT_PEER_UNAUTHORIZED}: remote peer `{remote_id}` is not in allowed_peers"
-            ),
-        )
-        .await;
+    if !ensure_cache_peer_authorized(&ctx, &remote_id, &cancelled, send).await? {
+        return Ok(());
     }
     ctx.served_requests.fetch_add(1, Ordering::AcqRel);
     let req = match read_cache_request(recv).await {
         Ok(r) => r,
         Err(msg) => return write_cache_err(send, &msg).await,
     };
+    if !ensure_cache_peer_authorized(&ctx, &remote_id, &cancelled, send).await? {
+        return Ok(());
+    }
     let (resp, served_blob_bytes) = if matches!(req, CacheSyncWireRequest::GetHealth) {
         (CacheSyncWireResponse::Health(ctx.metrics_snapshot()), None)
     } else {
@@ -2084,14 +2099,11 @@ fn parse_pull_flags(rest: &[String]) -> Result<ParsedCachePullFlags, String> {
             .ok_or_else(|| "missing required flag `--store-dir` for `pull`".to_string())?,
     );
     let udp_port = match raw.port_raw.as_deref() {
-        Some(p) => parse_udp_port_flag(p, "pull")?,
-        None => DEFAULT_UCM_UDP_PORT,
+        Some(p) => Some(parse_udp_port_flag(p, "pull")?),
+        None => None,
     };
     let secret_key_file = raw.secret_key_raw.map(PathBuf::from);
-    let ResolvedFleetClientTarget {
-        peer_addr,
-        bind_profile,
-    } = resolve_fleet_client_target(
+    let (peer_addr, bind_profile) = resolve_fleet_client_target(
         FleetClientPeerInput {
             peer_addr_json: raw.peer_raw,
             peer_host: raw.peer_host,
@@ -2104,7 +2116,8 @@ fn parse_pull_flags(rest: &[String]) -> Result<ParsedCachePullFlags, String> {
             relay_url_raw: raw.relay_url_raw,
         },
         "pull",
-    )?;
+    )?
+    .into_parts();
     validate_peer_addr_for_cache_profile(&peer_addr, &bind_profile)?;
     Ok(ParsedCachePullFlags {
         store_dir,

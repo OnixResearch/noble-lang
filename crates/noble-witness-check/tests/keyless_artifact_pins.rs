@@ -501,6 +501,36 @@ fn v2_manifest_parsing_fails_closed() {
     upper_hex["symbols"][OPEN]["artifact_blake3"] = serde_json::json!(art);
     let err = parse_pinned_spec_manifest_json(&upper_hex.to_string()).expect_err("uppercase hex");
     assert_eq!(err.code, "E_WITNESS_INVALID_HEX");
+
+    // Optional top-level expected_exec_text_blake3 / expected_artifact_blake3 parsing & validation.
+    let exec_hex = b3hex(b"pinned-exec-text-bytes");
+    let art_hex = b3hex(b"pinned-elf-artifact-bytes");
+    let mut with_top_pins = good.clone();
+    with_top_pins["expected_exec_text_blake3"] = serde_json::json!(exec_hex);
+    with_top_pins["expected_artifact_blake3"] = serde_json::json!(art_hex);
+    let parsed_top = parse_pinned_spec_manifest_json(&with_top_pins.to_string())
+        .expect("manifest with valid top-level exec/artifact pins must parse");
+    assert_eq!(parsed_top.expected_exec_text_blake3(), Some(hex32(&exec_hex)));
+    assert_eq!(parsed_top.expected_artifact_blake3(), Some(hex32(&art_hex)));
+
+    let zero_hex = "0".repeat(64);
+    let mut zero_exec_pin = with_top_pins.clone();
+    zero_exec_pin["expected_exec_text_blake3"] = serde_json::json!(zero_hex);
+    let err = parse_pinned_spec_manifest_json(&zero_exec_pin.to_string())
+        .expect_err("all-zero expected_exec_text_blake3 must fail closed");
+    assert_eq!(err.code, "E_NPKG_PINNED_SPEC_INVALID");
+
+    let mut zero_art_pin = with_top_pins.clone();
+    zero_art_pin["expected_artifact_blake3"] = serde_json::json!(zero_hex);
+    let err = parse_pinned_spec_manifest_json(&zero_art_pin.to_string())
+        .expect_err("all-zero expected_artifact_blake3 must fail closed");
+    assert_eq!(err.code, "E_NPKG_PINNED_SPEC_INVALID");
+
+    let mut bad_type_pin = with_top_pins.clone();
+    bad_type_pin["expected_artifact_blake3"] = serde_json::json!(12345);
+    let err = parse_pinned_spec_manifest_json(&bad_type_pin.to_string())
+        .expect_err("non-string expected_artifact_blake3 must fail closed");
+    assert_eq!(err.code, "E_NPKG_PINNED_SPEC_INVALID");
 }
 
 #[test]

@@ -1294,3 +1294,242 @@ fn build_nfat_payload(slices: &[(NpkgCoreIsaProfile, &[u8])]) -> Vec<u8> {
     }
     out
 }
+
+fn ast_to_policy_json(ast: &OptionBNoStdExprAst) -> serde_json::Value {
+    match ast {
+        OptionBNoStdExprAst::Const(s) => serde_json::json!({ "const": s }),
+        OptionBNoStdExprAst::NatVal(s) => serde_json::json!({ "nat": s }),
+        OptionBNoStdExprAst::StrVal(s) => serde_json::json!({ "str": s }),
+        OptionBNoStdExprAst::BVar(u) => serde_json::json!({ "bvar": u }),
+        OptionBNoStdExprAst::Sort(u) => serde_json::json!({ "sort": u }),
+        OptionBNoStdExprAst::App(f, a) => {
+            serde_json::json!({ "app": [ast_to_policy_json(f), ast_to_policy_json(a)] })
+        }
+        OptionBNoStdExprAst::Lam { ty, body } => {
+            serde_json::json!({ "lam": [ast_to_policy_json(ty), ast_to_policy_json(body)] })
+        }
+        OptionBNoStdExprAst::ForallE { ty, body } => {
+            serde_json::json!({ "forall": [ast_to_policy_json(ty), ast_to_policy_json(body)] })
+        }
+        OptionBNoStdExprAst::ConstLevels(s, _) => serde_json::json!({ "const": s }),
+        OptionBNoStdExprAst::LetE { .. } | OptionBNoStdExprAst::Proj { .. } => {
+            panic!("unexpected AST node in CodeBindFixture statement")
+        }
+    }
+}
+
+#[test]
+fn keyless_v3_admission_requires_out_of_band_exec_and_artifact_pins_and_rejects_elf_tamper() {
+    let fx = CodeBindFixture::get();
+    let x86_code: &[u8] = X86_ZERO_RET_FORMS[0];
+    let nld1 = &fx.proof_for(x86_code).nld1;
+    let x86_elf = make_mock_elf64_with_exec(EM_X86_64, 0x1000, x86_code);
+
+    let sym_spec = *blake3::hash(b"m5-keyless-x86-sym-spec").as_bytes();
+    let pkg_spec = *blake3::hash(b"m5-keyless-pkg-spec").as_bytes();
+    let pkg_contract = *blake3::hash(b"m5-keyless-pkg-contract").as_bytes();
+    let pkg_abi = *blake3::hash(b"m5-keyless-pkg-abi").as_bytes();
+    let syms = [NpkgV3BuildSymbol {
+        name: "noble_zero_ret",
+        exec_offset: 0,
+        size_bytes: x86_code.len() as u32,
+        stack_bound_bytes: 0,
+        isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
+        spec_id: sym_spec,
+        target_root: X86_ROOT,
+        nld1_bytes: nld1,
+    }];
+    let build_pkg = |payload: &[u8]| {
+        build_npkg_v3_bytes(&NpkgV3BuildInputs {
+            layout: NpkgFatLayoutMode::SingleIsa,
+            elf_kind: NpkgElfKind::Dyn,
+            spec_id: pkg_spec,
+            contract_id: pkg_contract,
+            abi_id: pkg_abi,
+            metadata_bytes: br#"{"schema":"npkg-v3-m5-keyless-test/v1"}"#,
+            exec_text_bytes: x86_code,
+            payload_bytes: payload,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &syms,
+        })
+        .expect("build keyless v3 package")
+    };
+
+    let honest_npkg = build_pkg(&x86_elf);
+    let honest_st = verify_npkg_v3_structural_bytes(&honest_npkg).expect("structural");
+    let honest_exec_hex = encode_hex(honest_st.exec_text_blake3());
+    let honest_art_hex = encode_hex(honest_st.artifact_blake3());
+    let x86_sym_art_hex = encode_hex(honest_st.proof_entries()[0].artifact_blake3());
+
+    // Tamper 1 non-executable byte inside the ELF64 payload (unused padding between phdr and 0x1000):
+    // ELF64 remains valid W^X and symbol `rx_bytes` + `exec_text` remain 100% identical!
+    let mut tampered_elf = x86_elf.clone();
+    tampered_elf[0x0800] ^= 0x55;
+    assert_ne!(
+        blake3::hash(&tampered_elf).as_bytes(),
+        blake3::hash(&x86_elf).as_bytes()
+    );
+    let tampered_npkg = build_pkg(&tampered_elf);
+
+    let tmp = temp_test_dir("m5-keyless-v3-pins");
+    let honest_npkg_path = tmp.join("honest.v3.npkg");
+    let tampered_npkg_path = tmp.join("tampered_elf.v3.npkg");
+    let base_path = tmp.join("base.ndjson");
+    let policy_path = tmp.join("admission_policy.json");
+    fs::write(&honest_npkg_path, &honest_npkg).expect("write honest npkg");
+    fs::write(&tampered_npkg_path, &tampered_npkg).expect("write tampered npkg");
+    fs::write(&base_path, fx.base_ndjson.as_bytes()).expect("write base ndjson");
+
+    let x86_binding = fx.x86_binding();
+    let policy_json = serde_json::json!({
+        "schema": "noble-npkg-v3-admission-policy/v1",
+        "symbols": [{
+            "isa": NpkgCoreIsaProfile::X86_64Baseline.as_str(),
+            "symbol": "noble_zero_ret",
+            "spec_id": encode_hex(&sym_spec),
+            "expected_statement": ast_to_policy_json(&CodeBindFixture::x86_statement()),
+            "code_def": x86_binding.code_def,
+            "code_layout": "flat_u8",
+            "meaning_closure_blake3": encode_hex(&x86_binding.meaning_closure_blake3),
+        }]
+    });
+    fs::write(
+        &policy_path,
+        serde_json::to_string_pretty(&policy_json).expect("policy json"),
+    )
+    .expect("write policy");
+
+    let base_pins = serde_json::json!({
+        "schema": "noble-pinned-spec-manifest/v2",
+        "witness": "none",
+        "abi_id": encode_hex(&pkg_abi),
+        "contract_id": encode_hex(&pkg_contract),
+        "symbols": {
+            "noble_zero_ret": {
+                "artifact_blake3": x86_sym_art_hex,
+                "exec_offset": 0,
+            }
+        }
+    });
+
+    let mut full_pins = base_pins.clone();
+    full_pins["expected_exec_text_blake3"] = serde_json::json!(honest_exec_hex);
+    full_pins["expected_artifact_blake3"] = serde_json::json!(honest_art_hex);
+
+    let mut exec_only_pins = base_pins.clone();
+    exec_only_pins["expected_exec_text_blake3"] = serde_json::json!(honest_exec_hex);
+
+    let mut wrong_exec_pins = full_pins.clone();
+    wrong_exec_pins["expected_exec_text_blake3"] = serde_json::json!("ab".repeat(32));
+
+    let full_pins_path = tmp.join("full_pins.json");
+    let missing_pins_path = tmp.join("missing_top_pins.json");
+    let exec_only_pins_path = tmp.join("exec_only_pins.json");
+    let wrong_exec_pins_path = tmp.join("wrong_exec_pins.json");
+    fs::write(&full_pins_path, serde_json::to_string_pretty(&full_pins).unwrap()).unwrap();
+    fs::write(&missing_pins_path, serde_json::to_string_pretty(&base_pins).unwrap()).unwrap();
+    fs::write(&exec_only_pins_path, serde_json::to_string_pretty(&exec_only_pins).unwrap()).unwrap();
+    fs::write(&wrong_exec_pins_path, serde_json::to_string_pretty(&wrong_exec_pins).unwrap()).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_noble-witness-check");
+    let run_admit = |npkg_p: &Path, pins_p: &Path| {
+        Command::new(bin)
+            .args([
+                "verify-npkg",
+                "--release",
+                "--npkg",
+                npkg_p.to_str().unwrap(),
+                "--pinned-spec-manifest",
+                pins_p.to_str().unwrap(),
+                "--base-ndjson",
+                base_path.to_str().unwrap(),
+                "--admission-policy-json",
+                policy_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("spawn noble-witness-check")
+    };
+
+    // 1. Positive: out-of-band expected_exec_text_blake3 + expected_artifact_blake3 pins admit cleanly.
+    let ok_out = run_admit(&honest_npkg_path, &full_pins_path);
+    assert!(
+        ok_out.status.success(),
+        "honest keyless v3 with full top-level pins must admit:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_json: serde_json::Value =
+        serde_json::from_slice(&ok_out.stdout).expect("parse positive JSON");
+    assert_eq!(ok_json["admitted"], true);
+    assert_eq!(ok_json["verified"], true);
+    assert_eq!(ok_json["live_replayed"], true);
+    assert_eq!(ok_json["status"], "verified_live_replayed");
+    assert_eq!(ok_json["code_bound"], true);
+    assert_eq!(ok_json["authenticated"], true);
+    assert_eq!(ok_json["auth_mode"], "pinned_spec_id_zero_key");
+
+    // 2. Negative: manifest missing top-level expected_exec_text_blake3 & expected_artifact_blake3
+    //    MUST fail closed (zero untrusted header self-echo!).
+    let missing_out = run_admit(&honest_npkg_path, &missing_pins_path);
+    assert!(
+        !missing_out.status.success(),
+        "missing top-level pins must never admit keyless v3"
+    );
+    let missing_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&missing_out.stdout),
+        String::from_utf8_lossy(&missing_out.stderr)
+    );
+    assert!(
+        missing_combined.contains("E_NPKG_V3_UNAUTHENTICATED"),
+        "expected E_NPKG_V3_UNAUTHENTICATED, got: {missing_combined}"
+    );
+
+    // 3. Negative: manifest with only expected_exec_text_blake3 (missing expected_artifact_blake3)
+    //    MUST also fail closed with E_NPKG_V3_UNAUTHENTICATED.
+    let exec_only_out = run_admit(&honest_npkg_path, &exec_only_pins_path);
+    assert!(!exec_only_out.status.success());
+    let exec_only_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&exec_only_out.stdout),
+        String::from_utf8_lossy(&exec_only_out.stderr)
+    );
+    assert!(
+        exec_only_combined.contains("E_NPKG_V3_UNAUTHENTICATED"),
+        "expected E_NPKG_V3_UNAUTHENTICATED for partial pins, got: {exec_only_combined}"
+    );
+
+    // 4. Negative: ELF64 payload tampered while symbol rx_bytes & exec_text stay identical
+    //    MUST fail closed with E_NPKG_V3_ARTIFACT_BINDING_MISMATCH!
+    let tamper_out = run_admit(&tampered_npkg_path, &full_pins_path);
+    assert!(
+        !tamper_out.status.success(),
+        "tampered ELF64 payload must fail closed even when symbol rx_bytes match"
+    );
+    let tamper_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&tamper_out.stdout),
+        String::from_utf8_lossy(&tamper_out.stderr)
+    );
+    assert!(
+        tamper_combined.contains("E_NPKG_V3_ARTIFACT_BINDING_MISMATCH"),
+        "expected E_NPKG_V3_ARTIFACT_BINDING_MISMATCH, got: {tamper_combined}"
+    );
+
+    // 5. Negative: mismatched expected_exec_text_blake3 pin MUST fail closed with
+    //    E_NPKG_V3_ARTIFACT_BINDING_MISMATCH.
+    let wrong_exec_out = run_admit(&honest_npkg_path, &wrong_exec_pins_path);
+    assert!(!wrong_exec_out.status.success());
+    let wrong_exec_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&wrong_exec_out.stdout),
+        String::from_utf8_lossy(&wrong_exec_out.stderr)
+    );
+    assert!(
+        wrong_exec_combined.contains("E_NPKG_V3_ARTIFACT_BINDING_MISMATCH"),
+        "expected E_NPKG_V3_ARTIFACT_BINDING_MISMATCH for wrong exec pin, got: {wrong_exec_combined}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

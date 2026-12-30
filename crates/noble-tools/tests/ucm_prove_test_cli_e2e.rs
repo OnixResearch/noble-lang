@@ -36,7 +36,8 @@ use noble_tools::ucm_prove_test_cli::{
     DEFAULT_UCM_PROVE_CHECKER_ID, DEFAULT_UCM_TEST_CHECKER_ID, DEFAULT_UCM_TEST_ISA,
     E_NUCM_PROVE_ABI_MISMATCH, E_NUCM_PROVE_POLICY_INVALID, E_NUCM_PROVE_SPEC_MISMATCH,
     E_NUCM_PROVE_SYMLINK, E_NUCM_TEST_EVAL_FAILED, UCM_COMPILE_ISA_X86_64_REGALLOC,
-    UCM_COMPILE_SCHEMA_V1, UCM_GC_SCHEMA_V1, UCM_PROVE_LIVE_ADMISSION_NOTE, UCM_PROVE_SCHEMA_V1,
+    UCM_COMPILE_SCHEMA_V1, UCM_GC_SCHEMA_V1, UCM_PROVE_KEYLESS_ADMISSION_NOTE,
+    UCM_PROVE_LIVE_ADMISSION_NOTE, UCM_PROVE_SCHEMA_V1,
     UCM_PURE_TEST_SPEC_DOMAIN, UCM_TEST_SCHEMA_V1,
 };
 use noble_verify_core::lean_kernel_nostd::{
@@ -554,6 +555,8 @@ fn ucm_prove_one_command_populates_cache_branch_and_pareto() {
     assert!(proved["snapshot_hash"].is_string());
     assert_eq!(proved["pareto_admission_tier"], "structural_unadmitted");
     assert_eq!(proved["pareto_admitted_to_frontier"], true);
+    assert_eq!(proved["auth_mode"], "structural_unadmitted");
+    assert_eq!(proved["live_nostd_kernel_replayed"], false);
     assert_eq!(proved["execution_admitted"], false);
     assert!(proved["admission_note"].is_string());
 
@@ -3588,6 +3591,7 @@ fn ucm_prove_live_gate17_admit_policy_promotes_to_proof_admitted_and_strict_reso
     assert_eq!(proved["ok"], true);
     assert_eq!(proved["pareto_admission_tier"], "proof_admitted");
     assert_eq!(proved["pareto_admitted_to_frontier"], true);
+    assert_eq!(proved["auth_mode"], "lms_production_release");
     assert_eq!(proved["live_nostd_kernel_replayed"], true);
     assert_eq!(proved["replayed_symbol_count"], 1);
     assert_eq!(proved["execution_admitted"], false);
@@ -3655,6 +3659,7 @@ fn ucm_prove_live_gate17_admit_policy_promotes_to_proof_admitted_and_strict_reso
         "--json",
     ]);
     assert_eq!(proved_hex["pareto_admission_tier"], "proof_admitted");
+    assert_eq!(proved_hex["auth_mode"], "lms_production_release");
     assert_eq!(proved_hex["live_nostd_kernel_replayed"], true);
     assert_eq!(proved_hex["execution_admitted"], false);
 
@@ -3793,9 +3798,25 @@ fn ucm_prove_live_gate17_admit_policy_promotes_to_proof_admitted_and_strict_reso
     ]);
     assert_eq!(proved_keyless["ok"], true);
     assert_eq!(proved_keyless["pareto_admission_tier"], "proof_admitted");
+    assert_eq!(proved_keyless["auth_mode"], "keyless_blake3_pins");
     assert_eq!(proved_keyless["live_nostd_kernel_replayed"], true);
     assert_eq!(proved_keyless["replayed_symbol_count"], 1);
     assert_eq!(proved_keyless["execution_admitted"], false);
+    assert_eq!(
+        proved_keyless["admission_note"],
+        UCM_PROVE_KEYLESS_ADMISSION_NOTE
+    );
+    let keyless_note = proved_keyless["admission_note"]
+        .as_str()
+        .expect("keyless admission_note str");
+    assert!(
+        keyless_note.contains("caller-supplied metadata"),
+        "keyless admission_note must disclose caller-supplied metadata: {keyless_note}"
+    );
+    assert!(
+        !keyless_note.contains("LMS"),
+        "keyless admission_note must never claim LMS signature verification: {keyless_note}"
+    );
 
     let strict_keyless_resolve = run_ucm_json_ok(&[
         "resolve",

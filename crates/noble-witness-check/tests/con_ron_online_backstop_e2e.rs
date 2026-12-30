@@ -364,6 +364,8 @@ fn cli_verify_npkg_require_con_ron_positive_and_unpinned_refused() {
         "schema": "noble-pinned-spec-manifest/v2",
         "abi_id": noble_verify_core::encode_hex(st.abi_id()),
         "contract_id": noble_verify_core::encode_hex(st.contract_id()),
+        "expected_exec_text_blake3": noble_verify_core::encode_hex(st.exec_text_blake3()),
+        "expected_artifact_blake3": noble_verify_core::encode_hex(st.artifact_blake3()),
         "symbols": {
             "noble_zero_ret": {
                 "spec_id": noble_verify_core::encode_hex(x86_proof.spec_id()),

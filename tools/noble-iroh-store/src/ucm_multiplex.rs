@@ -27,9 +27,9 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::iroh_transport::{
     bind_endpoint_with_profile, finish_bounded_connection, init_live_allowed_peers,
-    live_allowed_peer_count, LiveAllowedPeers, PerPeerStreamGuard, PerPeerStreamLimiter,
-    TransportBindProfile, E_TRANSPORT_AUTH_REQUIRED, E_TRANSPORT_PEER_UNAUTHORIZED,
-    MAX_CONCURRENT_CONNS_PER_PEER, MAX_PEER_NODE_CONCURRENT_CONNS,
+    live_allowed_peer_count, swap_live_allowed_peers, LiveAllowedPeers, PerPeerStreamGuard,
+    PerPeerStreamLimiter, TransportBindProfile, E_TRANSPORT_AUTH_REQUIRED,
+    E_TRANSPORT_PEER_UNAUTHORIZED, MAX_CONCURRENT_CONNS_PER_PEER, MAX_PEER_NODE_CONCURRENT_CONNS,
     MAX_PEER_NODE_CONCURRENT_STREAMS, MAX_STREAMS_PER_PEER,
 };
 use crate::ucm_cache_sync::{
@@ -48,6 +48,14 @@ use crate::ucm_sync::{
 
 /// Fail-closed error code: accepted connection negotiated an ALPN not served by this multiplexer.
 pub const E_MULTIPLEX_UNKNOWN_ALPN: &str = "E_MULTIPLEX_UNKNOWN_ALPN";
+
+/// Dedicated short pre-authentication handshake timeout preventing unauthenticated stalled peers
+/// from holding handshake slots indefinitely.
+pub const UCM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Hard cap on concurrent in-flight unauthenticated QUIC handshakes (separate from authenticated
+/// fleet connection slots in `conn_sem`).
+pub const MAX_PRE_AUTH_HANDSHAKES: usize = 64;
 
 const MAX_MULTIPLEX_TRACKED_PEERS: usize = 512;
 
@@ -90,8 +98,8 @@ pub struct IrohUcmMultiplexServer {
     endpoint: Endpoint,
     store_dir: Arc<PathBuf>,
     bind_profile: Arc<TransportBindProfile>,
+    allowed_peers: LiveAllowedPeers,
     access_policy: Arc<RwLock<UcmSyncAccessPolicy>>,
-    cache_allowed_peers: LiveAllowedPeers,
     policy_rev_tx: Arc<watch::Sender<u64>>,
     ucm_served_requests: Arc<AtomicU64>,
     ucm_blobs_served: Arc<AtomicU64>,
@@ -131,7 +139,7 @@ impl IrohUcmMultiplexServer {
         secret_key: Option<SecretKey>,
         profile: TransportBindProfile,
     ) -> Result<Self, CoreError> {
-        let allowed_peers = match &profile {
+        match &profile {
             TransportBindProfile::AuthenticatedBind {
                 bind_addr: _,
                 allowed_peers,
@@ -142,10 +150,9 @@ impl IrohUcmMultiplexServer {
                 relay_url: _,
             } => {
                 validate_authenticated_access_pair(allowed_peers, &push_policy)?;
-                Some(allowed_peers.clone())
             }
-            TransportBindProfile::LoopbackOnly => None,
-        };
+            TransportBindProfile::LoopbackOnly => {}
+        }
         let resolved = resolve_out_dir_path(&store_dir)?;
         reject_symlink_in_path(&resolved, true)?;
         let alpns = vec![
@@ -153,9 +160,9 @@ impl IrohUcmMultiplexServer {
             NOBLE_UCM_CACHE_SYNC_ALPN.to_vec(),
         ];
         let endpoint = bind_endpoint_with_profile(alpns, secret_key, &profile).await?;
-        let cache_allowed_peers = init_live_allowed_peers(&profile);
+        let allowed_peers = init_live_allowed_peers(&profile);
         let access_policy = Arc::new(RwLock::new(UcmSyncAccessPolicy {
-            allowed_peers,
+            allowed_peers: allowed_peers.clone(),
             push_policy,
         }));
         let (policy_rev_tx, _rx) = watch::channel(0u64);
@@ -163,8 +170,8 @@ impl IrohUcmMultiplexServer {
             endpoint,
             store_dir: Arc::new(resolved),
             bind_profile: Arc::new(profile),
+            allowed_peers,
             access_policy,
-            cache_allowed_peers,
             policy_rev_tx: Arc::new(policy_rev_tx),
             ucm_served_requests: Arc::new(AtomicU64::new(0)),
             ucm_blobs_served: Arc::new(AtomicU64::new(0)),
@@ -174,21 +181,6 @@ impl IrohUcmMultiplexServer {
             cache_bytes_served: Arc::new(AtomicU64::new(0)),
             rejected_unauthorized_peers: Arc::new(AtomicU64::new(0)),
         })
-    }
-
-    fn sync_cache_allowlist_locked(&self, next: &BTreeSet<EndpointId>) -> Result<(), CoreError> {
-        let Some(ref lock) = self.cache_allowed_peers else {
-            return Err(CoreError::Transport(format!(
-                "{E_TRANSPORT_AUTH_REQUIRED}: cache allowlist missing on authenticated server"
-            )));
-        };
-        let mut guard = lock.write().map_err(|_| {
-            CoreError::Transport(format!(
-                "{E_TRANSPORT_AUTH_REQUIRED}: cache allowed_peers lock poisoned"
-            ))
-        })?;
-        *guard = next.clone();
-        Ok(())
     }
 
     fn bump_policy_revision(&self) {
@@ -214,8 +206,7 @@ impl IrohUcmMultiplexServer {
                 "{E_TRANSPORT_AUTH_REQUIRED}: access_policy lock poisoned"
             ))
         })?;
-        self.sync_cache_allowlist_locked(&next_allowed)?;
-        guard.allowed_peers = Some(next_allowed);
+        swap_live_allowed_peers(&guard.allowed_peers, next_allowed)?;
         guard.push_policy = next_push;
         drop(guard);
         self.bump_policy_revision();
@@ -235,7 +226,7 @@ impl IrohUcmMultiplexServer {
                 "{E_TRANSPORT_AUTH_REQUIRED}: reload_allowed_peers requires a non-empty allowlist"
             )));
         }
-        let mut guard = self.access_policy.write().map_err(|_| {
+        let guard = self.access_policy.write().map_err(|_| {
             CoreError::Transport(format!(
                 "{E_TRANSPORT_AUTH_REQUIRED}: access_policy lock poisoned"
             ))
@@ -248,8 +239,7 @@ impl IrohUcmMultiplexServer {
                 )));
             }
         }
-        self.sync_cache_allowlist_locked(&next)?;
-        guard.allowed_peers = Some(next);
+        swap_live_allowed_peers(&guard.allowed_peers, next)?;
         drop(guard);
         self.bump_policy_revision();
         Ok(())
@@ -316,7 +306,7 @@ impl IrohUcmMultiplexServer {
             service: "ucm-cache-sync".to_string(),
             endpoint_id: self.endpoint.id().to_string(),
             bind_mode: self.bind_profile.label().to_string(),
-            allowed_peer_count: live_allowed_peer_count(&self.cache_allowed_peers),
+            allowed_peer_count: live_allowed_peer_count(&self.allowed_peers),
             served_requests: self.cache_served_requests.load(Ordering::Acquire),
             rejected_unauthorized_peers: self.rejected_unauthorized_peers.load(Ordering::Acquire),
             blobs_served: self.cache_blobs_served.load(Ordering::Acquire),
@@ -356,7 +346,7 @@ impl IrohUcmMultiplexServer {
             endpoint_id: self.endpoint.id(),
             store_dir: Arc::clone(&self.store_dir),
             bind_profile: Arc::clone(&self.bind_profile),
-            allowed_peers: self.cache_allowed_peers.clone(),
+            allowed_peers: self.allowed_peers.clone(),
             served_requests: Arc::clone(&self.cache_served_requests),
             rejected_unauthorized_peers: Arc::clone(&self.rejected_unauthorized_peers),
             blobs_served: Arc::clone(&self.cache_blobs_served),
@@ -371,6 +361,7 @@ impl IrohUcmMultiplexServer {
             ucm: ucm_ctx,
             cache: cache_ctx,
             reserved_requests,
+            conn_sem: Arc::new(Semaphore::new(MAX_PEER_NODE_CONCURRENT_CONNS)),
             stream_sem,
             peer_conn_limiter,
             peer_limiter,
@@ -385,7 +376,7 @@ impl IrohUcmMultiplexServer {
     pub fn spawn_accept_loop_bounded(&self, max_requests: Option<usize>) -> JoinHandle<()> {
         let endpoint = self.endpoint.clone();
         let shared = self.build_accept_shared(max_requests);
-        let conn_sem = Arc::new(Semaphore::new(MAX_PEER_NODE_CONCURRENT_CONNS));
+        let pre_auth_sem = Arc::new(Semaphore::new(MAX_PRE_AUTH_HANDSHAKES));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         tokio::spawn(async move {
@@ -409,7 +400,7 @@ impl IrohUcmMultiplexServer {
                     },
                 };
                 while conn_tasks.try_join_next().is_some() {}
-                let Ok(conn_permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                let Ok(pre_auth_permit) = Arc::clone(&pre_auth_sem).try_acquire_owned() else {
                     drop(incoming);
                     continue;
                 };
@@ -417,8 +408,14 @@ impl IrohUcmMultiplexServer {
                 let tx_conn = shutdown_tx.clone();
                 let rx_conn = shutdown_tx.subscribe();
                 conn_tasks.spawn(async move {
-                    let _conn_permit = conn_permit;
-                    serve_multiplex_connection(incoming, ctx_conn, tx_conn, rx_conn).await;
+                    serve_multiplex_connection(
+                        incoming,
+                        pre_auth_permit,
+                        ctx_conn,
+                        tx_conn,
+                        rx_conn,
+                    )
+                    .await;
                 });
             }
             while conn_tasks.join_next().await.is_some() {}
@@ -438,6 +435,7 @@ struct MultiplexAcceptShared {
     ucm: Arc<UcmAcceptShared>,
     cache: Arc<CacheAcceptShared>,
     reserved_requests: Arc<AtomicUsize>,
+    conn_sem: Arc<Semaphore>,
     stream_sem: Arc<Semaphore>,
     peer_conn_limiter: PerPeerStreamLimiter,
     peer_limiter: PerPeerStreamLimiter,
@@ -479,6 +477,50 @@ struct MultiplexStreamDispatch {
     recv: RecvStream,
     stream_permit: OwnedSemaphorePermit,
     peer_guard: PerPeerStreamGuard,
+    conn_revoked: Arc<AtomicBool>,
+    revoked_rx: watch::Receiver<bool>,
+}
+
+async fn wait_for_conn_revocation(
+    conn_revoked: &AtomicBool,
+    revoked_rx: &mut watch::Receiver<bool>,
+) {
+    loop {
+        if conn_revoked.load(Ordering::Acquire) || *revoked_rx.borrow() {
+            return;
+        }
+        if revoked_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+async fn run_stream_with_timeout_and_revocation<F>(
+    timeout: Duration,
+    cancelled: &AtomicBool,
+    conn_revoked: &AtomicBool,
+    revoked_rx: &mut watch::Receiver<bool>,
+    fut: F,
+) where
+    F: std::future::Future<Output = Result<(), CoreError>>,
+{
+    if conn_revoked.load(Ordering::Acquire) || *revoked_rx.borrow() {
+        cancelled.store(true, Ordering::Release);
+        return;
+    }
+    tokio::pin!(fut);
+    let timed = tokio::time::timeout(timeout, async {
+        tokio::select! {
+            _res = &mut fut => {}
+            () = wait_for_conn_revocation(conn_revoked, revoked_rx) => {
+                cancelled.store(true, Ordering::Release);
+            }
+        }
+    })
+    .await;
+    if timed.is_err() || conn_revoked.load(Ordering::Acquire) {
+        cancelled.store(true, Ordering::Release);
+    }
 }
 
 fn spawn_multiplex_stream_task(
@@ -493,49 +535,53 @@ fn spawn_multiplex_stream_task(
         mut recv,
         stream_permit,
         peer_guard,
+        conn_revoked,
+        mut revoked_rx,
     } = dispatch;
-    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicBool::new(conn_revoked.load(Ordering::Acquire)));
     match alpn_kind {
         MultiplexAlpn::UcmSync => {
             let ucm_ctx = Arc::clone(&ctx.ucm);
             let permits = Arc::new(UcmStreamPermits::new(stream_permit, peer_guard));
             stream_tasks.spawn(async move {
-                let timed = tokio::time::timeout(
+                let fut = handle_ucm_bi_stream(
+                    ucm_ctx,
+                    remote_id,
+                    &mut send,
+                    &mut recv,
+                    permits,
+                    Arc::clone(&cancelled),
+                );
+                run_stream_with_timeout_and_revocation(
                     UCM_STREAM_TIMEOUT,
-                    handle_ucm_bi_stream(
-                        ucm_ctx,
-                        remote_id,
-                        &mut send,
-                        &mut recv,
-                        permits,
-                        Arc::clone(&cancelled),
-                    ),
+                    &cancelled,
+                    &conn_revoked,
+                    &mut revoked_rx,
+                    fut,
                 )
                 .await;
-                if timed.is_err() {
-                    cancelled.store(true, Ordering::Release);
-                }
             });
         }
         MultiplexAlpn::UcmCacheSync => {
             let cache_ctx = Arc::clone(&ctx.cache);
             let permits = Arc::new(CacheStreamPermits::new(stream_permit, peer_guard));
             stream_tasks.spawn(async move {
-                let timed = tokio::time::timeout(
+                let fut = handle_cache_bi_stream(
+                    cache_ctx,
+                    remote_id,
+                    &mut send,
+                    &mut recv,
+                    permits,
+                    Arc::clone(&cancelled),
+                );
+                run_stream_with_timeout_and_revocation(
                     CACHE_SYNC_STREAM_TIMEOUT,
-                    handle_cache_bi_stream(
-                        cache_ctx,
-                        remote_id,
-                        &mut send,
-                        &mut recv,
-                        permits,
-                        Arc::clone(&cancelled),
-                    ),
+                    &cancelled,
+                    &conn_revoked,
+                    &mut revoked_rx,
+                    fut,
                 )
                 .await;
-                if timed.is_err() {
-                    cancelled.store(true, Ordering::Release);
-                }
             });
         }
     }
@@ -587,6 +633,28 @@ async fn next_multiplex_event(
     }
 }
 
+struct RevocationSignal {
+    flag: Arc<AtomicBool>,
+    tx: watch::Sender<bool>,
+}
+
+impl RevocationSignal {
+    fn new() -> Self {
+        let (tx, _rx) = watch::channel(false);
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+            tx,
+        }
+    }
+
+    fn trigger(&self, conn: &Connection, rejected_counter: &AtomicU64) {
+        self.flag.store(true, Ordering::Release);
+        let _prev = self.tx.send_replace(true);
+        rejected_counter.fetch_add(1, Ordering::AcqRel);
+        conn.close(4u32.into(), E_TRANSPORT_PEER_UNAUTHORIZED.as_bytes());
+    }
+}
+
 async fn run_multiplex_stream_loop(
     conn: &Connection,
     ctx: &Arc<MultiplexAcceptShared>,
@@ -601,6 +669,7 @@ async fn run_multiplex_stream_loop(
     let mut close_reason: Option<(u32, &'static [u8])> = None;
     let max_streams = alpn_kind.max_streams_per_conn();
     let idle_timeout = alpn_kind.idle_timeout();
+    let rev = RevocationSignal::new();
 
     loop {
         if accepted_streams >= max_streams {
@@ -619,7 +688,7 @@ async fn run_multiplex_stream_loop(
         let (send, recv) = match event {
             ConnLoopEvent::BiStream(s, r) => (s, r),
             ConnLoopEvent::Revoked => {
-                revoke_multiplex_conn(conn, &ctx.rejected_unauthorized_peers);
+                rev.trigger(conn, &ctx.rejected_unauthorized_peers);
                 break;
             }
             ConnLoopEvent::IdleTimeout => {
@@ -629,7 +698,7 @@ async fn run_multiplex_stream_loop(
             ConnLoopEvent::Stop => break,
         };
         if !access_allows_peer(&ctx.ucm.access_policy, &remote_id) {
-            revoke_multiplex_conn(conn, &ctx.rejected_unauthorized_peers);
+            rev.trigger(conn, &ctx.rejected_unauthorized_peers);
             drop((send, recv));
             break;
         }
@@ -647,6 +716,8 @@ async fn run_multiplex_stream_loop(
                         recv,
                         stream_permit,
                         peer_guard,
+                        conn_revoked: Arc::clone(&rev.flag),
+                        revoked_rx: rev.tx.subscribe(),
                     },
                 );
             }
@@ -658,18 +729,15 @@ async fn run_multiplex_stream_loop(
     close_reason
 }
 
-fn revoke_multiplex_conn(conn: &Connection, rejected_counter: &AtomicU64) {
-    rejected_counter.fetch_add(1, Ordering::AcqRel);
-    conn.close(4u32.into(), E_TRANSPORT_PEER_UNAUTHORIZED.as_bytes());
-}
-
 async fn serve_multiplex_connection(
     incoming: Incoming,
+    pre_auth_permit: OwnedSemaphorePermit,
     ctx: Arc<MultiplexAcceptShared>,
     shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let Ok(Ok(conn)) = tokio::time::timeout(UCM_STREAM_TIMEOUT, incoming).await else {
+    let Ok(Ok(conn)) = tokio::time::timeout(UCM_HANDSHAKE_TIMEOUT, incoming).await else {
+        drop(pre_auth_permit);
         return;
     };
     let remote_id = conn.remote_id();
@@ -678,12 +746,20 @@ async fn serve_multiplex_connection(
         ctx.rejected_unauthorized_peers
             .fetch_add(1, Ordering::AcqRel);
         conn.close(4u32.into(), E_TRANSPORT_PEER_UNAUTHORIZED.as_bytes());
+        drop(pre_auth_permit);
         return;
     }
     let Some(alpn_kind) = MultiplexAlpn::from_bytes(conn.alpn()) else {
         conn.close(5u32.into(), E_MULTIPLEX_UNKNOWN_ALPN.as_bytes());
+        drop(pre_auth_permit);
         return;
     };
+    let Ok(_conn_permit) = Arc::clone(&ctx.conn_sem).try_acquire_owned() else {
+        conn.close(1u32.into(), b"server conn limit");
+        drop(pre_auth_permit);
+        return;
+    };
+    drop(pre_auth_permit);
     let Some(_peer_conn_guard) = ctx.peer_conn_limiter.try_acquire(remote_id) else {
         conn.close(1u32.into(), b"peer conn limit");
         return;

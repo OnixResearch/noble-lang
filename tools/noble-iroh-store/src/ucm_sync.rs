@@ -56,11 +56,13 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::bao_stream_verify::encode_bao_stream;
 use crate::iroh_transport::{
     bind_endpoint_with_profile, ensure_stream_eof, evict_managed_quic_conn,
-    finish_bounded_connection, open_managed_quic_bi_stream, read_bounded_payload,
-    read_exact_chunked, validate_peer_addr_for_profile, verify_bao_json_for_digest, write_frame,
-    ManagedQuicConn, PerPeerStreamGuard, PerPeerStreamLimiter, TransportBindProfile,
-    E_TRANSPORT_AUTH_REQUIRED, E_TRANSPORT_PEER_UNAUTHORIZED, MAX_CONCURRENT_CONNS_PER_PEER,
-    MAX_PEER_NODE_CONCURRENT_CONNS, MAX_PEER_NODE_CONCURRENT_STREAMS, MAX_STREAMS_PER_PEER,
+    finish_bounded_connection, init_live_allowed_peers, live_allowed_peer_count, live_allows_peer,
+    live_bind_profile_snapshot, open_managed_quic_bi_stream, read_bounded_payload,
+    read_exact_chunked, swap_live_allowed_peers, validate_peer_addr_for_profile,
+    verify_bao_json_for_digest, write_frame, LiveAllowedPeers, ManagedQuicConn, PerPeerStreamGuard,
+    PerPeerStreamLimiter, TransportBindProfile, E_TRANSPORT_AUTH_REQUIRED,
+    E_TRANSPORT_PEER_UNAUTHORIZED, MAX_CONCURRENT_CONNS_PER_PEER, MAX_PEER_NODE_CONCURRENT_CONNS,
+    MAX_PEER_NODE_CONCURRENT_STREAMS, MAX_STREAMS_PER_PEER,
 };
 
 /// ALPN protocol identifier for Noble's live UCM QUIC + 4 KiB Bao P2P sync transport.
@@ -1153,7 +1155,7 @@ async fn read_ucm_request_body(
 // ---------------------------------------------------------------------------
 
 pub(crate) struct UcmSyncAccessPolicy {
-    pub(crate) allowed_peers: Option<BTreeSet<EndpointId>>,
+    pub(crate) allowed_peers: LiveAllowedPeers,
     pub(crate) push_policy: UcmPushPolicy,
 }
 
@@ -1190,20 +1192,14 @@ pub(crate) fn access_allows_peer(
     peer_id: &EndpointId,
 ) -> bool {
     match lock.read() {
-        Ok(guard) => match &guard.allowed_peers {
-            None => true,
-            Some(set) => set.contains(peer_id),
-        },
+        Ok(guard) => live_allows_peer(&guard.allowed_peers, peer_id),
         Err(_) => false,
     }
 }
 
 pub(crate) fn access_allowed_peer_count(lock: &Arc<RwLock<UcmSyncAccessPolicy>>) -> usize {
     match lock.read() {
-        Ok(guard) => match &guard.allowed_peers {
-            None => 0,
-            Some(set) => set.len(),
-        },
+        Ok(guard) => live_allowed_peer_count(&guard.allowed_peers),
         Err(_) => 0,
     }
 }
@@ -1221,32 +1217,38 @@ pub(crate) fn access_bind_profile_snapshot(
     initial: &TransportBindProfile,
     lock: &Arc<RwLock<UcmSyncAccessPolicy>>,
 ) -> TransportBindProfile {
-    let read_allowed = || match lock.read() {
-        Ok(guard) => match &guard.allowed_peers {
-            Some(set) => set.clone(),
-            None => BTreeSet::new(),
-        },
-        Err(_) => BTreeSet::new(),
-    };
-    match initial {
-        TransportBindProfile::LoopbackOnly => TransportBindProfile::LoopbackOnly,
-        TransportBindProfile::AuthenticatedBind {
-            bind_addr,
-            allowed_peers: _,
-        } => TransportBindProfile::AuthenticatedBind {
-            bind_addr: *bind_addr,
-            allowed_peers: read_allowed(),
-        },
-        TransportBindProfile::AuthenticatedRelayBind {
-            bind_addr,
-            allowed_peers: _,
-            relay_url,
-        } => TransportBindProfile::AuthenticatedRelayBind {
-            bind_addr: *bind_addr,
-            allowed_peers: read_allowed(),
-            relay_url: relay_url.clone(),
-        },
+    match lock.read() {
+        Ok(guard) => live_bind_profile_snapshot(initial, &guard.allowed_peers),
+        Err(_) => live_bind_profile_snapshot(initial, &None),
     }
+}
+
+fn verify_peer_push_still_authorized(
+    access_policy: &Arc<RwLock<UcmSyncAccessPolicy>>,
+    remote_id: &EndpointId,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(format!(
+            "{E_TRANSPORT_PEER_UNAUTHORIZED}: UCM push cancelled after revocation or timeout"
+        ));
+    }
+    let guard = access_policy
+        .read()
+        .map_err(|_| format!("{E_TRANSPORT_AUTH_REQUIRED}: access_policy lock poisoned"))?;
+    if !live_allows_peer(&guard.allowed_peers, remote_id) {
+        return Err(format!(
+            "{E_TRANSPORT_PEER_UNAUTHORIZED}: remote peer `{remote_id}` revoked before \
+             PushBranch commit"
+        ));
+    }
+    if !guard.push_policy.authorizes_peer(remote_id) {
+        return Err(format!(
+            "{E_UCM_PUSH_UNAUTHORIZED}: remote peer `{remote_id}` push authorization revoked \
+             before PushBranch commit"
+        ));
+    }
+    Ok(())
 }
 
 /// Real Iroh QUIC server exposing a local UCM store over `NOBLE_UCM_SYNC_ALPN` with 4 KiB Bao
@@ -1294,7 +1296,7 @@ impl IrohUcmSyncServer {
         secret_key: Option<SecretKey>,
         profile: TransportBindProfile,
     ) -> Result<Self, CoreError> {
-        let allowed_peers = match &profile {
+        match &profile {
             TransportBindProfile::AuthenticatedBind {
                 bind_addr: _,
                 allowed_peers,
@@ -1305,15 +1307,15 @@ impl IrohUcmSyncServer {
                 relay_url: _,
             } => {
                 validate_authenticated_access_pair(allowed_peers, &push_policy)?;
-                Some(allowed_peers.clone())
             }
-            TransportBindProfile::LoopbackOnly => None,
-        };
+            TransportBindProfile::LoopbackOnly => {}
+        }
         let resolved = resolve_out_dir_path(&store_dir)?;
         reject_symlink_in_path(&resolved, true)?;
         let endpoint =
             bind_endpoint_with_profile(vec![NOBLE_UCM_SYNC_ALPN.to_vec()], secret_key, &profile)
                 .await?;
+        let allowed_peers = init_live_allowed_peers(&profile);
         let access_policy = Arc::new(RwLock::new(UcmSyncAccessPolicy {
             allowed_peers,
             push_policy,
@@ -1354,7 +1356,7 @@ impl IrohUcmSyncServer {
                 "{E_TRANSPORT_AUTH_REQUIRED}: access_policy lock poisoned"
             ))
         })?;
-        guard.allowed_peers = Some(next_allowed);
+        swap_live_allowed_peers(&guard.allowed_peers, next_allowed)?;
         guard.push_policy = next_push;
         Ok(())
     }
@@ -1375,7 +1377,7 @@ impl IrohUcmSyncServer {
                 "{E_TRANSPORT_AUTH_REQUIRED}: reload_allowed_peers requires a non-empty allowlist"
             )));
         }
-        let mut guard = self.access_policy.write().map_err(|_| {
+        let guard = self.access_policy.write().map_err(|_| {
             CoreError::Transport(format!(
                 "{E_TRANSPORT_AUTH_REQUIRED}: access_policy lock poisoned"
             ))
@@ -1388,7 +1390,7 @@ impl IrohUcmSyncServer {
                 )));
             }
         }
-        guard.allowed_peers = Some(next);
+        swap_live_allowed_peers(&guard.allowed_peers, next)?;
         Ok(())
     }
 
@@ -1819,6 +1821,7 @@ async fn write_ucm_response_bounded(
 
 async fn dispatch_ucm_request_async(
     ctx: &UcmAcceptShared,
+    remote_id: EndpointId,
     req: UcmWireRequest,
     permits: Arc<UcmStreamPermits>,
     push_permit: Option<OwnedSemaphorePermit>,
@@ -1828,10 +1831,16 @@ async fn dispatch_ucm_request_async(
         return Ok(Ok((UcmWireResponse::Health(ctx.metrics_snapshot()), None)));
     }
     let store_path = (*ctx.store_dir).clone();
+    let access_policy = Arc::clone(&ctx.access_policy);
     tokio::task::spawn_blocking(move || {
         let _keep_permits = permits;
         let _keep_push_permit = push_permit;
-        dispatch_ucm_request(&store_path, req, &cancelled)
+        let auth = PushAuthContext {
+            access_policy: &access_policy,
+            remote_id,
+            cancelled: &cancelled,
+        };
+        dispatch_ucm_request(&store_path, req, &auth)
     })
     .await
     .map_err(|e| CoreError::Transport(format!("UCM request worker join failed: {e}")))
@@ -1842,10 +1851,14 @@ async fn read_and_validate_ucm_stream_request(
     push_policy: &UcmPushPolicy,
     remote_id: EndpointId,
     recv: &mut iroh::endpoint::RecvStream,
+    cancelled: &AtomicBool,
 ) -> Result<(UcmWireRequest, Option<OwnedSemaphorePermit>), String> {
+    check_cancelled(cancelled)?;
     let (kind, body_len) = read_ucm_request_header(recv).await?;
+    check_cancelled(cancelled)?;
     let push_permit = acquire_push_permit_if_needed(ctx, push_policy, remote_id, kind)?;
     let req_buf = read_ucm_request_body(recv, body_len).await?;
+    check_cancelled(cancelled)?;
     reject_duplicate_json_keys(&req_buf).map_err(|e| e.to_string())?;
     let req: UcmWireRequest =
         serde_json::from_slice(&req_buf).map_err(|e| format!("bad UCM request JSON: {e}"))?;
@@ -1862,7 +1875,7 @@ pub(crate) async fn handle_ucm_bi_stream(
     permits: Arc<UcmStreamPermits>,
     cancelled: Arc<AtomicBool>,
 ) -> Result<(), CoreError> {
-    if !access_allows_peer(&ctx.access_policy, &remote_id) {
+    if cancelled.load(Ordering::Acquire) || !access_allows_peer(&ctx.access_policy, &remote_id) {
         ctx.rejected_unauthorized_peers
             .fetch_add(1, Ordering::AcqRel);
         return write_ucm_err(
@@ -1876,12 +1889,27 @@ pub(crate) async fn handle_ucm_bi_stream(
     let push_policy = access_push_policy_snapshot(&ctx.access_policy);
     ctx.served_requests.fetch_add(1, Ordering::AcqRel);
     let (req, push_permit) =
-        match read_and_validate_ucm_stream_request(&ctx, &push_policy, remote_id, recv).await {
+        match read_and_validate_ucm_stream_request(&ctx, &push_policy, remote_id, recv, &cancelled)
+            .await
+        {
             Ok(pair) => pair,
             Err(msg) => return write_ucm_err(send, &msg).await,
         };
+    if cancelled.load(Ordering::Acquire) || !access_allows_peer(&ctx.access_policy, &remote_id) {
+        ctx.rejected_unauthorized_peers
+            .fetch_add(1, Ordering::AcqRel);
+        return write_ucm_err(
+            send,
+            &format!(
+                "{E_TRANSPORT_PEER_UNAUTHORIZED}: remote peer `{remote_id}` revoked during request"
+            ),
+        )
+        .await;
+    }
     let (resp, served_blob_bytes) =
-        match dispatch_ucm_request_async(&ctx, req, permits, push_permit, cancelled).await? {
+        match dispatch_ucm_request_async(&ctx, remote_id, req, permits, push_permit, cancelled)
+            .await?
+        {
             Ok(pair) => pair,
             Err(msg) => return write_ucm_err(send, &msg).await,
         };
@@ -1895,19 +1923,31 @@ pub(crate) async fn handle_ucm_bi_stream(
     .await
 }
 
+struct PushAuthContext<'a> {
+    access_policy: &'a Arc<RwLock<UcmSyncAccessPolicy>>,
+    remote_id: EndpointId,
+    cancelled: &'a AtomicBool,
+}
+
+impl PushAuthContext<'_> {
+    fn verify_still_authorized(&self) -> Result<(), String> {
+        verify_peer_push_still_authorized(self.access_policy, &self.remote_id, self.cancelled)
+    }
+}
+
 fn dispatch_ucm_request(
     store_dir: &Path,
     req: UcmWireRequest,
-    cancelled: &AtomicBool,
+    auth: &PushAuthContext<'_>,
 ) -> Result<(UcmWireResponse, Option<u64>), String> {
-    check_cancelled(cancelled)?;
+    check_cancelled(auth.cancelled)?;
     match req {
         UcmWireRequest::GetHealth => Err("GetHealth handled inline".to_string()),
         UcmWireRequest::GetBranchHead { branch } => {
             handle_get_branch_head(store_dir, &branch).map(|r| (r, None))
         }
         UcmWireRequest::HaveBlobs { digests } => {
-            handle_have_blobs(store_dir, &digests, cancelled).map(|r| (r, None))
+            handle_have_blobs(store_dir, &digests, auth.cancelled).map(|r| (r, None))
         }
         UcmWireRequest::FetchBlobBao { digest_hex } => {
             handle_fetch_blob_bao(store_dir, &digest_hex)
@@ -1916,8 +1956,9 @@ fn dispatch_ucm_request(
             branch,
             head_digest_hex,
             blobs,
-        } => handle_push_branch(store_dir, &branch, &head_digest_hex, blobs, cancelled)
-            .map(|r| (r, None)),
+        } => {
+            handle_push_branch(store_dir, &branch, &head_digest_hex, blobs, auth).map(|r| (r, None))
+        }
     }
 }
 
@@ -2248,11 +2289,11 @@ fn verify_and_commit_push_under_lock(
     incoming_snap: &NamespaceSnapshot,
     incoming_map: &mut BTreeMap<Blake3Hex32, Vec<u8>>,
     ref_blobs: &mut BTreeMap<Blake3Hex32, SyncBlobKind>,
-    cancelled: &AtomicBool,
+    auth: &PushAuthContext<'_>,
 ) -> Result<(usize, usize), String> {
-    check_cancelled(cancelled)?;
+    auth.verify_still_authorized()?;
     let lock = UcmBranchHeadLock::acquire(store_dir, branch).map_err(|e| e.to_string())?;
-    check_cancelled(cancelled)?;
+    auth.verify_still_authorized()?;
     check_snapshot_generation_valid(branch, head_digest, incoming_snap.generation)?;
 
     let cur_store = open_existing_local_store_if_present(store_dir).map_err(|e| e.to_string())?;
@@ -2265,7 +2306,7 @@ fn verify_and_commit_push_under_lock(
             current_head,
             cur_store.as_ref(),
             incoming_map,
-            cancelled,
+            auth.cancelled,
         )?;
         for anc in intermediates {
             insert_sync_blob_ref(ref_blobs, anc, SyncBlobKind::Snapshot, MAX_UCM_SYNC_BLOBS)?;
@@ -2273,12 +2314,12 @@ fn verify_and_commit_push_under_lock(
     }
 
     let (pending_writes, already_present_blobs) =
-        stage_verified_push_writes(cur_store.as_ref(), incoming_map, ref_blobs, cancelled)?;
+        stage_verified_push_writes(cur_store.as_ref(), incoming_map, ref_blobs, auth.cancelled)?;
     validate_staged_push_callees(
         incoming_snap,
         &pending_writes,
         cur_store.as_ref(),
-        cancelled,
+        auth.cancelled,
     )?;
 
     persist_staged_push_writes(
@@ -2288,7 +2329,7 @@ fn verify_and_commit_push_under_lock(
         head_digest,
         current_head_opt.as_ref(),
         &pending_writes,
-        cancelled,
+        auth,
     )
     .map(|persisted| (persisted, already_present_blobs))
 }
@@ -2300,15 +2341,15 @@ fn persist_staged_push_writes(
     head_digest: &Blake3Hex32,
     current_head_opt: Option<&Blake3Hex32>,
     pending_writes: &[(Blake3Hex32, Vec<u8>)],
-    cancelled: &AtomicBool,
+    auth: &PushAuthContext<'_>,
 ) -> Result<usize, String> {
-    check_cancelled(cancelled)?;
+    auth.verify_still_authorized()?;
     let mut blobs_persisted = 0usize;
     if !pending_writes.is_empty() || current_head_opt.is_none() {
         let mut store =
             LocalOfflineStore::open(store_dir.to_path_buf()).map_err(|e| e.to_string())?;
         for (digest, raw) in pending_writes {
-            check_cancelled(cancelled)?;
+            auth.verify_still_authorized()?;
             store
                 .put_blob_verified(digest, raw)
                 .map_err(|e| e.to_string())?;
@@ -2316,7 +2357,7 @@ fn persist_staged_push_writes(
         }
     }
     if current_head_opt != Some(head_digest) {
-        check_cancelled(cancelled)?;
+        auth.verify_still_authorized()?;
         write_ucm_branch_head_locked(store_dir, branch, lock, head_digest)
             .map_err(|e| e.to_string())?;
     }
@@ -2328,9 +2369,9 @@ fn handle_push_branch(
     branch_raw: &str,
     head_digest_hex: &str,
     mut blobs: Vec<UcmWireBaoBlob>,
-    cancelled: &AtomicBool,
+    auth: &PushAuthContext<'_>,
 ) -> Result<UcmWireResponse, String> {
-    check_cancelled(cancelled)?;
+    auth.verify_still_authorized()?;
     let branch = UcmBranchName::parse(branch_raw).map_err(|e| e.to_string())?;
     let head_digest = Blake3Hex32::parse_hex(head_digest_hex).map_err(|e| e.to_string())?;
     if blobs.len() > MAX_UCM_SYNC_BLOBS {
@@ -2348,11 +2389,11 @@ fn handle_push_branch(
         &mut blobs,
         &mut incoming_map,
         &mut total_bytes,
-        cancelled,
+        auth.cancelled,
     )?;
     precheck_push_head_monotonicity(store_dir, &branch, &head_digest, incoming_snap.generation)?;
 
-    decode_incoming_push_blobs(blobs, &mut incoming_map, &mut total_bytes, cancelled)?;
+    decode_incoming_push_blobs(blobs, &mut incoming_map, &mut total_bytes, auth.cancelled)?;
     let mut ref_blobs = collect_snapshot_sync_blobs(&head_digest, &incoming_snap)?;
     let (blobs_persisted, already_present_blobs) = verify_and_commit_push_under_lock(
         store_dir,
@@ -2361,7 +2402,7 @@ fn handle_push_branch(
         &incoming_snap,
         &mut incoming_map,
         &mut ref_blobs,
-        cancelled,
+        auth,
     )?;
 
     Ok(UcmWireResponse::PushBranchAck {

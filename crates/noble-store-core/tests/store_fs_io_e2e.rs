@@ -206,6 +206,88 @@ mod fs_slot_io_tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn immutable_system_etc_reader_distinguishes_missing_files_from_symlinks_and_reads_onixos_etc()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "noble-fs-slot-etc-reader-{}-{}",
+            std::process::id(),
+            next_atomic_write_seq()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir temp dir");
+
+        // 1. Missing non-/etc/ file MUST return Ok(None) — never SymlinkAttack!
+        let missing = dir.join("does-not-exist.json");
+        let missing_res = read_regular_file_nofollow_or_immutable_system_etc(&missing, 64 * 1024);
+        assert!(
+            matches!(missing_res, Ok(None)),
+            "missing non-/etc/ regular path must return Ok(None), not SymlinkAttack"
+        );
+
+        // 2. Missing nested non-/etc/ file under missing parent dir also returns Ok(None).
+        let missing_nested = dir.join("missing-subdir").join("file.json");
+        let nested_res =
+            read_regular_file_nofollow_or_immutable_system_etc(&missing_nested, 64 * 1024);
+        assert!(
+            matches!(nested_res, Ok(None)),
+            "missing nested non-/etc/ path must return Ok(None)"
+        );
+
+        // 3. Regular non-symlink file in /tmp reads cleanly.
+        let regular = dir.join("plain.json");
+        fs::write(&regular, b"{\"ok\":true}\n").expect("write regular file");
+        let regular_res = read_regular_file_nofollow_or_immutable_system_etc(&regular, 64 * 1024);
+        assert!(
+            matches!(regular_res, Ok(Some(ref b)) if b == b"{\"ok\":true}\n"),
+            "regular non-symlink file must read cleanly"
+        );
+
+        // 4. User-owned symlink in /tmp (pointing to existing file or dangling) MUST return SymlinkAttack.
+        #[cfg(unix)]
+        {
+            let sym_live = dir.join("user-symlink.json");
+            std::os::unix::fs::symlink(&regular, &sym_live).expect("create live symlink");
+            let sym_res = read_regular_file_nofollow_or_immutable_system_etc(&sym_live, 64 * 1024);
+            assert!(
+                matches!(sym_res, Err(ReadRegularFileError::SymlinkAttack(_))),
+                "user-owned symlink in /tmp must fail closed with SymlinkAttack"
+            );
+
+            let sym_dangling = dir.join("dangling-symlink.json");
+            std::os::unix::fs::symlink(dir.join("nowhere.json"), &sym_dangling)
+                .expect("create dangling symlink");
+            let dangling_res =
+                read_regular_file_nofollow_or_immutable_system_etc(&sym_dangling, 64 * 1024);
+            assert!(
+                matches!(dangling_res, Err(ReadRegularFileError::SymlinkAttack(_))),
+                "dangling user symlink in /tmp must fail closed with SymlinkAttack"
+            );
+
+            // 5. Real OnixOS/NixOS immutable `/etc/kiln/iroh-fleet.json` symlink chain resolves
+            //    hop-by-hop into `/nix/store/` and reads Ok(Some(bytes)) when present on host.
+            let etc_fleet = std::path::Path::new("/etc/kiln/iroh-fleet.json");
+            if fs::symlink_metadata(etc_fleet).is_ok() {
+                let etc_res =
+                    read_regular_file_nofollow_or_immutable_system_etc(etc_fleet, 256 * 1024);
+                match etc_res {
+                    Ok(Some(bytes)) => {
+                        assert!(!bytes.is_empty(), "/etc/kiln/iroh-fleet.json must be non-empty");
+                    }
+                    Ok(None) => panic!("expected Ok(Some(bytes)) for present /etc/kiln/iroh-fleet.json, got Ok(None)"),
+                    Err(ReadRegularFileError::SymlinkAttack(msg)) => {
+                        panic!("expected Ok(Some(bytes)) for immutable /etc/kiln/iroh-fleet.json, got SymlinkAttack: {msg}");
+                    }
+                    Err(ReadRegularFileError::Other) => {
+                        panic!("expected Ok(Some(bytes)) for immutable /etc/kiln/iroh-fleet.json, got Other");
+                    }
+                }
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 mod local_disk_io_tests {

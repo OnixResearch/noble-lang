@@ -26,7 +26,6 @@ use noble_iroh_store::disk_store::{
 };
 use noble_iroh_store::fleet_registry::{
     parse_udp_port_flag, resolve_fleet_client_target, FleetClientPeerInput, IrohFleetRegistry,
-    ResolvedFleetClientTarget, DEFAULT_UCM_UDP_PORT,
 };
 use noble_iroh_store::foundry_daemon::{
     build_foundry_bound_x86_64_elf64, ALL_CANONICAL_STANDARD_IDS, E_FOUNDRY_NO_CODE_BOUND_PROOFS,
@@ -40,7 +39,7 @@ use noble_iroh_store::iroh_transport::{
     generate_ed25519_secret_key_file, load_secret_key_file, parse_bind_profile_flags,
     parse_bind_profile_flags_with_relay, sync_world_over_quic_bao, IrohPeerNode, IrohRemoteClient,
     IrohWorldSyncServer, KeygenOutcome, KeygenOverwriteMode, SecretKeyPresence,
-    TransportBindProfile, NOBLE_WORLD_MERKLE_ALPN,
+    TransportBindProfile, E_TRANSPORT_AUTH_REQUIRED, NOBLE_WORLD_MERKLE_ALPN,
 };
 use noble_iroh_store::mantle_adapter::{MantleFsStore, MantleStoreConfig};
 use noble_iroh_store::mantle_compat::{
@@ -4165,7 +4164,7 @@ struct ParsedUcmDaemonFlags {
     store_dir: PathBuf,
     max_requests: Option<usize>,
     push_policy: UcmPushPolicy,
-    secret_key_file: Option<PathBuf>,
+    secret_key: Option<iroh::SecretKey>,
     bind_profile: TransportBindProfile,
 }
 
@@ -4198,6 +4197,31 @@ fn apply_ucm_daemon_flag_pair(
     Ok(true)
 }
 
+fn resolve_daemon_push_policy(
+    read_only: bool,
+    allow_push_peers: std::collections::BTreeSet<iroh::EndpointId>,
+    bind_profile: &TransportBindProfile,
+) -> UcmPushPolicy {
+    if read_only {
+        UcmPushPolicy::ReadOnly
+    } else if !allow_push_peers.is_empty() {
+        UcmPushPolicy::AllowAuthorizedPeers(allow_push_peers)
+    } else {
+        match bind_profile {
+            TransportBindProfile::LoopbackOnly => UcmPushPolicy::AllowLoopbackFastForward,
+            TransportBindProfile::AuthenticatedBind {
+                bind_addr: _,
+                allowed_peers: _,
+            }
+            | TransportBindProfile::AuthenticatedRelayBind {
+                bind_addr: _,
+                allowed_peers: _,
+                relay_url: _,
+            } => UcmPushPolicy::ReadOnly,
+        }
+    }
+}
+
 fn finalize_ucm_daemon_flags(raw: RawUcmDaemonFlags) -> Result<ParsedUcmDaemonFlags, String> {
     let store_dir = PathBuf::from(
         raw.store_dir
@@ -4216,13 +4240,24 @@ fn finalize_ucm_daemon_flags(raw: RawUcmDaemonFlags) -> Result<ParsedUcmDaemonFl
                 .to_string(),
         );
     }
+    if raw.fleet_json_raw.is_some() && (raw.bind_addr_raw.is_none() || raw.secret_key_raw.is_none())
+    {
+        return Err(format!(
+            "{E_TRANSPORT_AUTH_REQUIRED}: `--fleet-json` for `ucm-daemon` requires both \
+             `--bind-addr` and `--secret-key-file`"
+        ));
+    }
+    let secret_key = match raw.secret_key_raw {
+        Some(ref key_path) => Some(load_secret_key_file(Path::new(key_path))?),
+        None => None,
+    };
+    let self_id = secret_key.as_ref().map(iroh::SecretKey::public);
     let mut allowed_peers = raw.allowed_transport_peers;
     if let Some(ref fleet_path) = raw.fleet_json_raw {
         let registry = IrohFleetRegistry::load_from_file(Path::new(fleet_path))?;
-        allowed_peers.extend(registry.all_allowed_endpoint_ids());
+        allowed_peers.extend(registry.allowed_endpoint_ids_excluding(self_id));
     }
-    let secret_key_file = raw.secret_key_raw.map(PathBuf::from);
-    let key_presence = if secret_key_file.is_some() {
+    let key_presence = if secret_key.is_some() {
         SecretKeyPresence::Present
     } else {
         SecretKeyPresence::Absent
@@ -4233,29 +4268,13 @@ fn finalize_ucm_daemon_flags(raw: RawUcmDaemonFlags) -> Result<ParsedUcmDaemonFl
         allowed_peers,
         raw.relay_url_raw.as_deref(),
     )?;
-    let push_policy = if raw.read_only {
-        UcmPushPolicy::ReadOnly
-    } else if !raw.allow_push_peers.is_empty() {
-        UcmPushPolicy::AllowAuthorizedPeers(raw.allow_push_peers)
-    } else {
-        match &bind_profile {
-            TransportBindProfile::LoopbackOnly => UcmPushPolicy::AllowLoopbackFastForward,
-            TransportBindProfile::AuthenticatedBind {
-                bind_addr: _,
-                allowed_peers: _,
-            }
-            | TransportBindProfile::AuthenticatedRelayBind {
-                bind_addr: _,
-                allowed_peers: _,
-                relay_url: _,
-            } => UcmPushPolicy::ReadOnly,
-        }
-    };
+    let push_policy =
+        resolve_daemon_push_policy(raw.read_only, raw.allow_push_peers, &bind_profile);
     Ok(ParsedUcmDaemonFlags {
         store_dir,
         max_requests,
         push_policy,
-        secret_key_file,
+        secret_key,
         bind_profile,
     })
 }
@@ -4319,13 +4338,9 @@ async fn cmd_ucm_daemon(args: &[String]) -> Result<(), String> {
         store_dir,
         max_requests,
         push_policy,
-        secret_key_file,
+        secret_key,
         bind_profile,
     } = parse_ucm_daemon_flags(args)?;
-    let secret_key = match secret_key_file {
-        Some(ref key_path) => Some(load_secret_key_file(key_path)?),
-        None => None,
-    };
     let server = IrohUcmMultiplexServer::bind_with_profile(
         store_dir.clone(),
         push_policy,
@@ -4430,14 +4445,11 @@ fn finalize_ucm_client_flags(
     );
     let branch = raw.branch.unwrap_or_else(|| DEFAULT_UCM_BRANCH.to_string());
     let udp_port = match raw.port_raw.as_deref() {
-        Some(p) => parse_udp_port_flag(p, sub)?,
-        None => DEFAULT_UCM_UDP_PORT,
+        Some(p) => Some(parse_udp_port_flag(p, sub)?),
+        None => None,
     };
     let secret_key_file = raw.secret_key_raw.map(PathBuf::from);
-    let ResolvedFleetClientTarget {
-        peer_addr,
-        bind_profile,
-    } = resolve_fleet_client_target(
+    let (peer_addr, bind_profile) = resolve_fleet_client_target(
         FleetClientPeerInput {
             peer_addr_json: raw.peer_raw,
             peer_host: raw.peer_host,
@@ -4450,7 +4462,8 @@ fn finalize_ucm_client_flags(
             relay_url_raw: raw.relay_url_raw,
         },
         sub,
-    )?;
+    )?
+    .into_parts();
     Ok(ParsedUcmClientFlags {
         store_dir,
         peer_addr,
@@ -4501,6 +4514,15 @@ fn parse_ucm_client_flags(args: &[String], sub: &str) -> Result<ParsedUcmClientF
 }
 
 async fn cmd_ucm_push(args: &[String]) -> Result<(), String> {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        println!(
+            "Usage: noble-iroh-store ucm-push --store-dir <DIR> \
+             (--peer-addr-json <FILE|JSON> | --fleet-json <PATH> --peer-host <HOST> | --peer <ID>) \
+             [--branch <NAME>] [--port <PORT>] [--relay-url <URL>] \
+             [--bind-addr <IP:PORT>] [--secret-key-file <PATH>] [--allow-peer <ID>...]"
+        );
+        return Ok(());
+    }
     let ParsedUcmClientFlags {
         store_dir,
         peer_addr,
@@ -4544,6 +4566,15 @@ async fn cmd_ucm_push(args: &[String]) -> Result<(), String> {
 }
 
 async fn cmd_ucm_pull(args: &[String]) -> Result<(), String> {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        println!(
+            "Usage: noble-iroh-store ucm-pull --store-dir <DIR> \
+             (--peer-addr-json <FILE|JSON> | --fleet-json <PATH> --peer-host <HOST> | --peer <ID>) \
+             [--branch <NAME>] [--port <PORT>] [--relay-url <URL>] \
+             [--bind-addr <IP:PORT>] [--secret-key-file <PATH>] [--allow-peer <ID>...]"
+        );
+        return Ok(());
+    }
     let ParsedUcmClientFlags {
         store_dir,
         peer_addr,
@@ -4969,14 +5000,11 @@ fn apply_ucm_health_flag_pair(
 
 fn finalize_ucm_health_flags(raw: RawUcmHealthFlags) -> Result<ParsedUcmHealthFlags, String> {
     let udp_port = match raw.port_raw.as_deref() {
-        Some(p) => parse_udp_port_flag(p, "ucm-health")?,
-        None => DEFAULT_UCM_UDP_PORT,
+        Some(p) => Some(parse_udp_port_flag(p, "ucm-health")?),
+        None => None,
     };
     let secret_key_file = raw.secret_key_raw.map(PathBuf::from);
-    let ResolvedFleetClientTarget {
-        peer_addr,
-        bind_profile,
-    } = resolve_fleet_client_target(
+    let (peer_addr, bind_profile) = resolve_fleet_client_target(
         FleetClientPeerInput {
             peer_addr_json: raw.peer_raw,
             peer_host: raw.peer_host,
@@ -4989,7 +5017,8 @@ fn finalize_ucm_health_flags(raw: RawUcmHealthFlags) -> Result<ParsedUcmHealthFl
             relay_url_raw: raw.relay_url_raw,
         },
         "ucm-health",
-    )?;
+    )?
+    .into_parts();
     Ok(ParsedUcmHealthFlags {
         peer_addr,
         cache_server: raw.cache_server,

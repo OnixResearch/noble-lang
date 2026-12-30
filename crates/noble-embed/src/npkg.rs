@@ -795,6 +795,10 @@ struct UntrustedPinnedSpecManifest {
     witness: Option<String>,
     #[serde(default = "default_none")]
     symbol_receipts_blake3: Option<String>,
+    #[serde(default = "default_none")]
+    expected_exec_text_blake3: Option<String>,
+    #[serde(default = "default_none")]
+    expected_artifact_blake3: Option<String>,
     symbols: BTreeMap<String, UntrustedPinnedSymbol>,
 }
 
@@ -859,6 +863,8 @@ pub fn parse_pinned_spec_manifest_for_embed(
         contract_id,
         witness,
         symbol_receipts_blake3,
+        expected_exec_text_blake3,
+        expected_artifact_blake3,
         symbols,
     } = parsed;
 
@@ -875,6 +881,18 @@ pub fn parse_pinned_spec_manifest_for_embed(
     }
     if let Some(contract_hex) = &contract_id {
         let _ = decode_hex_32(contract_hex, "pinned_spec_manifest.contract_id")?;
+    }
+    if let Some(exec_hex) = &expected_exec_text_blake3 {
+        let decoded = decode_hex_32(exec_hex, "pinned_spec_manifest.expected_exec_text_blake3")?;
+        crate::ensure_embed(decoded != [0u8; 32], "E_EMBED_PINNED_SPEC_INVALID", || {
+            "pinned_spec_manifest.expected_exec_text_blake3 must be non-zero".to_string()
+        })?;
+    }
+    if let Some(art_hex) = &expected_artifact_blake3 {
+        let decoded = decode_hex_32(art_hex, "pinned_spec_manifest.expected_artifact_blake3")?;
+        crate::ensure_embed(decoded != [0u8; 32], "E_EMBED_PINNED_SPEC_INVALID", || {
+            "pinned_spec_manifest.expected_artifact_blake3 must be non-zero".to_string()
+        })?;
     }
     let declared_receipts = match witness.as_deref().unwrap_or("none") {
         "none" => {

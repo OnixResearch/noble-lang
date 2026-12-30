@@ -122,13 +122,21 @@ pub const UCM_COMPILE_ISA_X86_64_REGALLOC: &str = "x86_64-regalloc";
 pub const UCM_COMPILE_ADMISSION_NOTE: &str =
     "Untrusted noble-lower output; requires Gate 17 .npkg v3 admission before execution.";
 
-/// Honest boundary admission note emitted by `noble ucm prove` in live Gate 17 admission mode.
+/// Honest boundary admission note emitted by `noble ucm prove` in live LMS Gate 17 admission mode.
 pub const UCM_PROVE_LIVE_ADMISSION_NOTE: &str = "\
 Live #![no_std] NoStdLeanKernel CIC replay and ProductionRelease LMS signature verified the \
 .npkg v3 and promoted it to ProofAdmitted in the Pareto frontier; NPC1 metadata \
 (nanoda_stack_bytes, con_ron_verified, leanchecker_verified) and Pareto metrics (step_bound, \
 ct_level) remain caller-supplied metadata, and live OS RX sealing remains strictly gated by \
 SpecHandle / AdmittedStoreWorldRuntime (execution_admitted=false).";
+
+/// Honest boundary admission note emitted by `noble ucm prove` in keyless BLAKE3 pin live Gate 17
+/// admission mode.
+pub const UCM_PROVE_KEYLESS_ADMISSION_NOTE: &str = "\
+Live #![no_std] NoStdLeanKernel CIC replay and exact keyless BLAKE3 exec_text+artifact pins \
+verified the .npkg v3 and promoted it to ProofAdmitted in the Pareto frontier (zero signature key \
+ceremony; caller-supplied metadata in NPC1/Pareto remains informational, and live OS RX sealing \
+remains strictly gated by SpecHandle / AdmittedStoreWorldRuntime (execution_admitted=false)).";
 
 /// Pinned `checker_id` recorded by `noble ucm test`.
 pub const DEFAULT_UCM_TEST_CHECKER_ID: &str = "noble-ucm-flat-eval/v1";
@@ -1329,6 +1337,60 @@ fn verify_sibling_aliases_spec_id(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveProveAuthMode {
+    LmsProductionRelease,
+    KeylessBlake3Pins,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProveAuthOutcome {
+    StructuralUnadmitted,
+    LiveAdmittedLmsProductionRelease,
+    LiveAdmittedKeylessBlake3Pins,
+}
+
+impl ProveAuthOutcome {
+    const fn from_live_mode(mode: LiveProveAuthMode) -> Self {
+        match mode {
+            LiveProveAuthMode::LmsProductionRelease => Self::LiveAdmittedLmsProductionRelease,
+            LiveProveAuthMode::KeylessBlake3Pins => Self::LiveAdmittedKeylessBlake3Pins,
+        }
+    }
+
+    const fn live_nostd_kernel_replayed(self) -> bool {
+        match self {
+            Self::StructuralUnadmitted => false,
+            Self::LiveAdmittedLmsProductionRelease | Self::LiveAdmittedKeylessBlake3Pins => true,
+        }
+    }
+
+    const fn pareto_tier_str(self) -> &'static str {
+        match self {
+            Self::StructuralUnadmitted => "structural_unadmitted",
+            Self::LiveAdmittedLmsProductionRelease | Self::LiveAdmittedKeylessBlake3Pins => {
+                "proof_admitted"
+            }
+        }
+    }
+
+    const fn auth_mode_str(self) -> &'static str {
+        match self {
+            Self::StructuralUnadmitted => "structural_unadmitted",
+            Self::LiveAdmittedLmsProductionRelease => "lms_production_release",
+            Self::LiveAdmittedKeylessBlake3Pins => "keyless_blake3_pins",
+        }
+    }
+
+    const fn admission_note(self) -> &'static str {
+        match self {
+            Self::StructuralUnadmitted => UCM_PROVE_ADMISSION_NOTE,
+            Self::LiveAdmittedLmsProductionRelease => UCM_PROVE_LIVE_ADMISSION_NOTE,
+            Self::LiveAdmittedKeylessBlake3Pins => UCM_PROVE_KEYLESS_ADMISSION_NOTE,
+        }
+    }
+}
+
 enum ProveParetoPayload {
     StructuralUnadmitted(ParetoCandidate),
     ProofAdmitted {
@@ -1336,6 +1398,7 @@ enum ProveParetoPayload {
         proof_table_blob: Blake3Hex32,
         proof_table_bytes: Vec<u8>,
         replayed_symbol_count: usize,
+        auth_mode: LiveProveAuthMode,
     },
 }
 
@@ -1599,6 +1662,7 @@ struct LiveAdmitMatchCtx<'a> {
     spec_id: &'a Blake3Hex32,
     abi_id: &'a Blake3Hex32,
     certified_steps_const: Option<u64>,
+    auth_mode: LiveProveAuthMode,
     inp: &'a ProveCliArgs,
 }
 
@@ -1682,6 +1746,7 @@ fn verify_admitted_candidate_matches_cli(
         proof_table_blob,
         proof_table_bytes,
         replayed_symbol_count: embed_binding.replayed_symbol_count(),
+        auth_mode: ctx.auth_mode,
     })
 }
 
@@ -1710,6 +1775,19 @@ impl<'a> PreparedLiveAuth<'a> {
                 exec_text_blake3,
                 artifact_blake3,
             }),
+        }
+    }
+
+    const fn auth_mode(&self) -> LiveProveAuthMode {
+        match self {
+            Self::Lms {
+                pubkey: _,
+                signature: _,
+            } => LiveProveAuthMode::LmsProductionRelease,
+            Self::Keyless {
+                exec_text_blake3: _,
+                artifact_blake3: _,
+            } => LiveProveAuthMode::KeylessBlake3Pins,
         }
     }
 
@@ -1766,6 +1844,7 @@ fn build_live_admitted_pareto(
         limits: LIVE_ADMIT_KERNEL_LIMITS,
     };
     let prepared_auth = PreparedLiveAuth::from_cli(&live.auth, approval_slice)?;
+    let auth_mode = prepared_auth.auth_mode();
     let auth = prepared_auth.as_npkg_auth(spec_id);
     let (embed_binding, admitted) = verify_npkg_v3_embed_admitted(npkg_bytes, &auth, &policy)
         .map_err(|e| UcmCliError::fail(e.code, e.message))?;
@@ -1777,6 +1856,7 @@ fn build_live_admitted_pareto(
             spec_id,
             abi_id,
             certified_steps_const: parsed_policy.certified_steps_const,
+            auth_mode,
             inp,
         },
     )
@@ -2047,7 +2127,7 @@ struct ProveTxOutcome {
     snapshot_hash: Blake3Hex32,
     generation: u64,
     pareto_admitted_to_frontier: bool,
-    live_nostd_kernel_replayed: bool,
+    auth_outcome: ProveAuthOutcome,
     replayed_symbol_count: usize,
     proof_table_blob: Option<Blake3Hex32>,
     updated_paths: Vec<String>,
@@ -2156,6 +2236,7 @@ fn stage_world_root_update(
             proof_table_blob: _,
             proof_table_bytes: _,
             replayed_symbol_count: _,
+            auth_mode: _,
         } => insert_pareto_candidate(sharded, existing_pareto_root.as_ref(), candidate)
             .map_err(map_prove_test_store_err)?,
     };
@@ -2204,6 +2285,7 @@ fn stage_prove_cas_blobs(
         proof_table_blob,
         proof_table_bytes,
         replayed_symbol_count: _,
+        auth_mode: _,
     } = &verified.pareto_payload
     {
         sharded
@@ -2381,15 +2463,24 @@ fn load_locked_world_state(
     Ok((world_ref, expected_world_root, existing_world))
 }
 
-fn pareto_replay_summary(payload: &ProveParetoPayload) -> (bool, usize, Option<Blake3Hex32>) {
+fn pareto_replay_summary(
+    payload: &ProveParetoPayload,
+) -> (ProveAuthOutcome, usize, Option<Blake3Hex32>) {
     match payload {
-        ProveParetoPayload::StructuralUnadmitted(_) => (false, 0usize, None),
+        ProveParetoPayload::StructuralUnadmitted(_) => {
+            (ProveAuthOutcome::StructuralUnadmitted, 0usize, None)
+        }
         ProveParetoPayload::ProofAdmitted {
             candidate: _,
             proof_table_blob,
             proof_table_bytes: _,
             replayed_symbol_count,
-        } => (true, *replayed_symbol_count, Some(proof_table_blob.clone())),
+            auth_mode,
+        } => (
+            ProveAuthOutcome::from_live_mode(*auth_mode),
+            *replayed_symbol_count,
+            Some(proof_table_blob.clone()),
+        ),
     }
 }
 
@@ -2414,7 +2505,7 @@ fn commit_prove_transaction(
         .read_root()
         .map_err(|e| UcmCliError::fail(E_NUCM_STORE, format!("read proof cache root: {e}")))?;
 
-    let (live_nostd_kernel_replayed, replayed_symbol_count, proof_table_blob) =
+    let (auth_outcome, replayed_symbol_count, proof_table_blob) =
         pareto_replay_summary(&verified.pareto_payload);
     stage_prove_cas_blobs(ucm_store, sharded, &verified)?;
     let cache_receipt =
@@ -2450,7 +2541,7 @@ fn commit_prove_transaction(
         snapshot_hash,
         generation,
         pareto_admitted_to_frontier,
-        live_nostd_kernel_replayed,
+        auth_outcome,
         replayed_symbol_count,
         proof_table_blob,
         updated_paths,
@@ -2470,11 +2561,9 @@ struct ProveReportData<'a> {
 }
 
 fn emit_prove_report(data: &ProveReportData<'_>) -> Result<(), UcmCliError> {
-    let (tier_str, admission_note) = if data.tx.live_nostd_kernel_replayed {
-        ("proof_admitted", UCM_PROVE_LIVE_ADMISSION_NOTE)
-    } else {
-        ("structural_unadmitted", UCM_PROVE_ADMISSION_NOTE)
-    };
+    let auth_outcome = data.tx.auth_outcome;
+    let tier_str = auth_outcome.pareto_tier_str();
+    let admission_note = auth_outcome.admission_note();
     let json_val = json!({
         "schema": UCM_PROVE_SCHEMA_V1,
         "ok": true,
@@ -2496,7 +2585,8 @@ fn emit_prove_report(data: &ProveReportData<'_>) -> Result<(), UcmCliError> {
         "generation": data.tx.generation,
         "pareto_admission_tier": tier_str,
         "pareto_admitted_to_frontier": data.tx.pareto_admitted_to_frontier,
-        "live_nostd_kernel_replayed": data.tx.live_nostd_kernel_replayed,
+        "auth_mode": auth_outcome.auth_mode_str(),
+        "live_nostd_kernel_replayed": auth_outcome.live_nostd_kernel_replayed(),
         "replayed_symbol_count": data.tx.replayed_symbol_count,
         "execution_admitted": false,
         "admission_note": admission_note,
@@ -2510,6 +2600,7 @@ fn emit_prove_report(data: &ProveReportData<'_>) -> Result<(), UcmCliError> {
         ("npkg_v3_blob", data.npkg_v3_blob.to_hex()),
         ("proof_nld1_blob", data.proof_nld1_blob.to_hex()),
         ("pareto_tier", tier_str.to_string()),
+        ("auth_mode", auth_outcome.auth_mode_str().to_string()),
         ("cache_root", data.tx.cache_root.to_hex()),
         ("world_root", data.tx.world_root.to_hex()),
         ("snapshot_hash", data.tx.snapshot_hash.to_hex()),

@@ -790,6 +790,8 @@ pub struct CoreParsedPinnedManifest {
     pub witness: CorePinnedWitnessMode,
     pub expected_abi_id: Option<[u8; 32]>,
     pub expected_contract_id: Option<[u8; 32]>,
+    pub expected_exec_text_blake3: Option<[u8; 32]>,
+    pub expected_artifact_blake3: Option<[u8; 32]>,
     pub sym_count: usize,
 }
 
@@ -994,13 +996,14 @@ pub fn validate_pinned_symbol_name_bytes(name: &[u8]) -> WpsUnitResult {
 
 /// Classifies a top-level key in a `noble-pinned-spec-manifest/v2` JSON object.
 /// Returns `0=schema`, `1=witness`, `2=symbol_receipts_blake3`, `3=abi_id`,
-/// `4=contract_id`, `5=symbols`, or `None` for any unknown key.
+/// `4=contract_id`, `5=symbols`, `6=expected_exec_text_blake3`,
+/// `7=expected_artifact_blake3`, or `None` for any unknown key.
 #[cfg_attr(
     verus_keep_ghost,
     verus_spec(res =>
         ensures
             match res {
-                Some(idx) => idx < 6usize,
+                Some(idx) => idx < 8usize,
                 None => true,
             }
     )
@@ -1018,6 +1021,10 @@ pub fn classify_pinned_top_key(key: &[u8]) -> Option<usize> {
         Some(4usize)
     } else if bytes_eq_core(key, "symbols".as_bytes()) {
         Some(5usize)
+    } else if bytes_eq_core(key, "expected_exec_text_blake3".as_bytes()) {
+        Some(6usize)
+    } else if bytes_eq_core(key, "expected_artifact_blake3".as_bytes()) {
+        Some(7usize)
     } else {
         None
     }
@@ -1532,6 +1539,8 @@ pub fn parse_pinned_spec_manifest_v2_core(
     let mut bundle_span: Option<(usize, usize)> = None;
     let mut abi_span: Option<(usize, usize)> = None;
     let mut contract_span: Option<(usize, usize)> = None;
+    let mut exec_text_span: Option<(usize, usize)> = None;
+    let mut artifact_span: Option<(usize, usize)> = None;
     let mut syms_span: Option<(usize, usize)> = None;
     let mut bad_top_type: bool = false;
 
@@ -1546,6 +1555,8 @@ pub fn parse_pinned_spec_manifest_v2_core(
                 match bundle_span { Some((s, e)) => s <= e && e <= raw@.len(), None => true },
                 match abi_span { Some((s, e)) => s <= e && e <= raw@.len(), None => true },
                 match contract_span { Some((s, e)) => s <= e && e <= raw@.len(), None => true },
+                match exec_text_span { Some((s, e)) => s <= e && e <= raw@.len(), None => true },
+                match artifact_span { Some((s, e)) => s <= e && e <= raw@.len(), None => true },
                 match syms_span { Some((s, e)) => s <= e && e <= raw@.len(), None => true },
             decreases if limit >= pos { limit - pos } else { 0int },
         )
@@ -1623,8 +1634,27 @@ pub fn parse_pinned_spec_manifest_v2_core(
                     bad_top_type = true;
                 }
             },
-            Some(_) => {
+            Some(5usize) => {
                 syms_span = Some((val_start, val_end));
+            }
+            Some(6usize) => match parse_json_opt_str_span(raw, val_start, val_end) {
+                Ok(sp) => {
+                    exec_text_span = sp;
+                }
+                Err(_) => {
+                    bad_top_type = true;
+                }
+            },
+            Some(7usize) => match parse_json_opt_str_span(raw, val_start, val_end) {
+                Ok(sp) => {
+                    artifact_span = sp;
+                }
+                Err(_) => {
+                    bad_top_type = true;
+                }
+            },
+            Some(_) => {
+                saw_unknown = true;
             }
             None => {
                 saw_unknown = true;
@@ -1752,6 +1782,20 @@ pub fn parse_pinned_spec_manifest_v2_core(
     sort_and_verify_pinned_sym_order_core(out_syms, cnt)?;
     let expected_abi_id = decode_pin_opt_hex32_span(raw, abi_span)?;
     let expected_contract_id = decode_pin_opt_hex32_span(raw, contract_span)?;
+    let expected_exec_text_blake3 = decode_pin_opt_hex32_span(raw, exec_text_span)?;
+    if let Some(ref d) = expected_exec_text_blake3 {
+        match verify_manifest_digest_nonzero(d) {
+            Ok(()) => {}
+            Err(_) => return Err(WcPinSsaError::PinnedInvalid),
+        }
+    }
+    let expected_artifact_blake3 = decode_pin_opt_hex32_span(raw, artifact_span)?;
+    if let Some(ref d) = expected_artifact_blake3 {
+        match verify_manifest_digest_nonzero(d) {
+            Ok(()) => {}
+            Err(_) => return Err(WcPinSsaError::PinnedInvalid),
+        }
+    }
     let w = VerifiedPinnedManifestCore {
         schema_version: NPKG_V3_MANIFEST_VERSION_V2,
         symbol_count: cnt,
@@ -1766,6 +1810,8 @@ pub fn parse_pinned_spec_manifest_v2_core(
             witness,
             expected_abi_id,
             expected_contract_id,
+            expected_exec_text_blake3,
+            expected_artifact_blake3,
             sym_count: cnt,
         },
         w,

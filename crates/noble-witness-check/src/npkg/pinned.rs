@@ -35,6 +35,8 @@ fn we<T>(r: Result<T, WcPinSsaError>) -> WRes<T> {
 ///         witness: unreachable!(),
 ///         expected_abi_id: None,
 ///         expected_contract_id: None,
+///         expected_exec_text_blake3: None,
+///         expected_artifact_blake3: None,
 ///         symbols: BTreeMap::new(),
 ///     }
 /// }
@@ -45,11 +47,21 @@ pub struct PinnedSpecPolicy {
     witness: WitnessPin,
     expected_abi_id: Option<[u8; 32]>,
     expected_contract_id: O<B3>,
+    expected_exec_text_blake3: O<B3>,
+    expected_artifact_blake3: O<B3>,
     symbols: BTreeMap<String, PinnedSymbol>,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl PinnedSpecPolicy {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn expected_exec_text_blake3(&self) -> O<B3> {
+        self.expected_exec_text_blake3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn expected_artifact_blake3(&self) -> O<B3> {
+        self.expected_artifact_blake3
+    }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub(super) fn stmt_pin(&self, s: &str) -> O<B3> {
         let k = s.to_owned();
@@ -104,6 +116,8 @@ pub fn parse_pinned_spec_manifest_json(raw: &str) -> WRes<PinnedSpecPolicy> {
         witness: m.witness,
         expected_abi_id: m.expected_abi_id,
         expected_contract_id: m.expected_contract_id,
+        expected_exec_text_blake3: m.expected_exec_text_blake3,
+        expected_artifact_blake3: m.expected_artifact_blake3,
         symbols,
     })
 }

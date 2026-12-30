@@ -358,7 +358,7 @@ fn print_usage() {
          \x20 inspect-isa <PKG.npkg> [--host-isa <ISA_PROFILE> | --detect-host]\n\
          \x20 sql-export <PKG.npkg> --out-sql <OUT.sql> [--query <SQL>] [--db <OUT.sqlite>]\n\
          \x20 verify <PKG.npkg> [--witness-bin <BIN>] [--manifest <JSON>] [--lms-pubkey-hex <HEX>] [--symbol-receipts <JSON>] [--require-replayed] [--auth-only]\n\
-         \x20 verify-bundle [--bundle-dir <DIR>] [--run-unadmitted-demo] [--allow-unreplayed-auth-only] [--pubkey <JSON>] [--base-ndjson <PATH>]"
+         \x20 verify-bundle [--bundle-dir <DIR>] [--run-unadmitted-demo] [--allow-unreplayed-auth-only] [--pubkey <JSON>] [--base-ndjson <PATH>] [--require-admitted] [--keyless-pins --crypto-pins <JSON> --parse-pins <JSON> --crypto-policy <JSON> --parse-policy <JSON>] [--require-con-ron <PATH>]"
     );
 }
 

@@ -528,6 +528,9 @@ pub fn read_regular_file_nofollow_owner_only(
     Ok(bytes)
 }
 
+const MAX_SYSTEM_ETC_SYMLINK_HOPS: usize = 16;
+const MAX_SYSTEM_ETC_PATH_COMPONENTS: usize = 256;
+
 #[cfg(unix)]
 fn is_root_owned_immutable_regular_file(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt as _;
@@ -539,41 +542,194 @@ fn is_root_owned_immutable_regular_file(_meta: &std::fs::Metadata) -> bool {
     false
 }
 
-/// Read a bounded regular file via `O_NOFOLLOW`, permitting symlink traversal ONLY when `path`
-/// lives under `/etc/` and resolves to a root-owned (`uid == 0`), non-group/world-writable
-/// (`mode & 0o022 == 0`) regular file (e.g., OnixOS/NixOS immutable `/etc/kiln/iroh-fleet.json`
-/// -> `/etc/static/...` -> store object). User/writable symlinks always fail closed.
-pub fn read_regular_file_nofollow_or_immutable_system_etc(
-    path: &Path,
-    max_bytes: usize,
-) -> Result<Option<Vec<u8>>, ReadRegularFileError> {
-    let resolved = resolve_out_dir_path(path).map_err(|_| ReadRegularFileError::Other)?;
-    if reject_symlink_in_path(&resolved, false).is_ok() {
-        return read_regular_file_nofollow_if_present(&resolved, max_bytes);
+#[cfg(unix)]
+fn is_root_owned_symlink(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    meta.file_type().is_symlink() && meta.uid() == 0
+}
+
+#[cfg(not(unix))]
+fn is_root_owned_symlink(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn is_root_owned_immutable_dir(dir_path: &Path, meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    if !meta.is_dir() || meta.uid() != 0 {
+        return false;
     }
-    if !resolved.starts_with("/etc/") {
+    let mode = meta.mode();
+    if (mode & 0o022) == 0 {
+        return true;
+    }
+    // On NixOS/OnixOS, `/nix/store` itself is root-owned sticky `01775` (root:nixbld,
+    // non-world-writable); the sticky bit prevents non-root unlink/rename of root-owned entries.
+    dir_path == Path::new("/nix/store") && (mode & 0o002) == 0 && (mode & 0o1000) != 0
+}
+
+#[cfg(not(unix))]
+fn is_root_owned_immutable_dir(_dir_path: &Path, _meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+enum PathSymlinkScan {
+    NoSymlink,
+    NotFound,
+    HasSymlink,
+}
+
+fn scan_path_for_symlinks(resolved: &Path) -> Result<PathSymlinkScan, ReadRegularFileError> {
+    let mut prefix = PathBuf::new();
+    for component in resolved.components() {
+        prefix.push(component);
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) if meta.file_type().is_symlink() => return Ok(PathSymlinkScan::HasSymlink),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(PathSymlinkScan::NotFound);
+            }
+            Err(_) => return Err(ReadRegularFileError::Other),
+        }
+    }
+    Ok(PathSymlinkScan::NoSymlink)
+}
+
+fn is_allowed_system_etc_target(canonical: &Path) -> bool {
+    canonical.starts_with("/etc/")
+        || canonical.starts_with("/nix/store/")
+        || canonical.starts_with("/mantle/store/")
+}
+
+fn prepend_link_components(
+    pending: &mut std::collections::VecDeque<std::ffi::OsString>,
+    target: &Path,
+) -> Result<(), ReadRegularFileError> {
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for comp in target.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => parts.push(std::ffi::OsString::from("..")),
+            Component::Normal(seg) => parts.push(seg.to_os_string()),
+            Component::Prefix(_) => {
+                return Err(ReadRegularFileError::SymlinkAttack(format!(
+                    "unsupported prefix in symlink target `{}`",
+                    target.display()
+                )));
+            }
+        }
+    }
+    if pending.len().saturating_add(parts.len()) > MAX_SYSTEM_ETC_PATH_COMPONENTS {
         return Err(ReadRegularFileError::SymlinkAttack(format!(
-            "symlink rejected in path `{}`",
-            path.display()
+            "symlink target `{}` exceeded component bound ({MAX_SYSTEM_ETC_PATH_COMPONENTS})",
+            target.display()
         )));
     }
-    let canonical = match std::fs::canonicalize(&resolved) {
-        Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => {
-            return Err(ReadRegularFileError::SymlinkAttack(format!(
-                "symlink rejected in system path `{}`",
-                path.display()
-            )));
+    for part in parts.into_iter().rev() {
+        pending.push_front(part);
+    }
+    Ok(())
+}
+
+fn step_etc_symlink_hop(
+    next: &Path,
+    meta: &fs::Metadata,
+    built: &mut PathBuf,
+    pending: &mut std::collections::VecDeque<std::ffi::OsString>,
+    hops: &mut usize,
+) -> Result<(), ReadRegularFileError> {
+    if *hops >= MAX_SYSTEM_ETC_SYMLINK_HOPS {
+        return Err(ReadRegularFileError::SymlinkAttack(format!(
+            "symlink hop limit ({MAX_SYSTEM_ETC_SYMLINK_HOPS}) exceeded at `{}`",
+            next.display()
+        )));
+    }
+    if !is_root_owned_symlink(meta) {
+        return Err(ReadRegularFileError::SymlinkAttack(format!(
+            "non-root symlink `{}` rejected",
+            next.display()
+        )));
+    }
+    let target = fs::read_link(next).map_err(|e| {
+        ReadRegularFileError::SymlinkAttack(format!("readlink `{}` failed: {e}", next.display()))
+    })?;
+    if target.is_absolute() {
+        *built = PathBuf::from("/");
+    }
+    prepend_link_components(pending, &target)?;
+    *hops = hops.saturating_add(1);
+    Ok(())
+}
+
+fn resolve_immutable_system_etc_target(resolved: &Path) -> Result<PathBuf, ReadRegularFileError> {
+    let root = Path::new("/");
+    let root_meta = fs::symlink_metadata(root).map_err(|_| {
+        ReadRegularFileError::SymlinkAttack("failed stat root `/` during /etc resolution".into())
+    })?;
+    if !is_root_owned_immutable_dir(root, &root_meta) {
+        return Err(ReadRegularFileError::SymlinkAttack(
+            "root directory `/` is not root-owned immutable".into(),
+        ));
+    }
+    let mut pending: std::collections::VecDeque<std::ffi::OsString> =
+        std::collections::VecDeque::new();
+    prepend_link_components(&mut pending, resolved)?;
+    let mut built = PathBuf::from("/");
+    let mut hops: usize = 0;
+
+    while let Some(comp) = pending.pop_front() {
+        if comp == ".." {
+            let _ = built.pop();
+            continue;
         }
-    };
+        let next = built.join(&comp);
+        let meta = fs::symlink_metadata(&next).map_err(|e| {
+            ReadRegularFileError::SymlinkAttack(format!(
+                "dangling or unreadable symlink component `{}`: {e}",
+                next.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() {
+            step_etc_symlink_hop(&next, &meta, &mut built, &mut pending, &mut hops)?;
+        } else if !pending.is_empty() {
+            if !is_root_owned_immutable_dir(&next, &meta) {
+                return Err(ReadRegularFileError::SymlinkAttack(format!(
+                    "ancestor directory `{}` is not root-owned immutable",
+                    next.display()
+                )));
+            }
+            built = next;
+        } else {
+            if !is_root_owned_immutable_regular_file(&meta) {
+                return Err(ReadRegularFileError::SymlinkAttack(format!(
+                    "symlink target `{}` is not a root-owned immutable regular file",
+                    next.display()
+                )));
+            }
+            built = next;
+        }
+    }
+
+    if !is_allowed_system_etc_target(&built) {
+        return Err(ReadRegularFileError::SymlinkAttack(format!(
+            "resolved system symlink target `{}` escapes /etc/, /nix/store/, /mantle/store/",
+            built.display()
+        )));
+    }
+    Ok(built)
+}
+
+fn open_and_read_root_immutable_file(
+    canonical: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ReadRegularFileError> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         opts.custom_flags(O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
     }
-    let file = match opts.open(&canonical) {
+    let file = match opts.open(canonical) {
         Ok(f) => f,
         Err(e) if is_eloop_error(&e) => {
             return Err(ReadRegularFileError::SymlinkAttack(format!(
@@ -581,7 +737,12 @@ pub fn read_regular_file_nofollow_or_immutable_system_etc(
                 canonical.display()
             )));
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ReadRegularFileError::SymlinkAttack(format!(
+                "canonical system symlink target `{}` vanished before open",
+                canonical.display()
+            )));
+        }
         Err(_) => return Err(ReadRegularFileError::Other),
     };
     let meta = file.metadata().map_err(|_| ReadRegularFileError::Other)?;
@@ -599,6 +760,35 @@ pub fn read_regular_file_nofollow_or_immutable_system_etc(
     if bytes.len() > max_bytes {
         return Err(ReadRegularFileError::Other);
     }
+    Ok(bytes)
+}
+
+/// Read a bounded regular file via `O_NOFOLLOW`, permitting symlink traversal ONLY when `path`
+/// lives under `/etc/`, every ancestor directory and symlink hop is root-owned and immutable,
+/// and the final canonical target lives strictly under `/etc/`, `/nix/store/`, or `/mantle/store/`
+/// as a root-owned (`uid == 0`), non-group/world-writable (`mode & 0o022 == 0`) regular file
+/// (e.g., OnixOS/NixOS immutable `/etc/kiln/iroh-fleet.json` -> `/etc/static/...` -> store object).
+/// Missing non-symlink paths return `Ok(None)`; dangling or user/writable symlinks fail closed.
+pub fn read_regular_file_nofollow_or_immutable_system_etc(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, ReadRegularFileError> {
+    let resolved = resolve_out_dir_path(path).map_err(|_| ReadRegularFileError::Other)?;
+    match scan_path_for_symlinks(&resolved)? {
+        PathSymlinkScan::NotFound => return Ok(None),
+        PathSymlinkScan::NoSymlink => {
+            return read_regular_file_nofollow_if_present(&resolved, max_bytes);
+        }
+        PathSymlinkScan::HasSymlink => {}
+    }
+    if !resolved.starts_with("/etc/") {
+        return Err(ReadRegularFileError::SymlinkAttack(format!(
+            "symlink rejected in path `{}`",
+            path.display()
+        )));
+    }
+    let canonical = resolve_immutable_system_etc_target(&resolved)?;
+    let bytes = open_and_read_root_immutable_file(&canonical, max_bytes)?;
     Ok(Some(bytes))
 }
 

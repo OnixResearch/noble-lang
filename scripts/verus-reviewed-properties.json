@@ -106379,14 +106379,14 @@
     },
     "lib::tcb_parsers::wc_pin_ssa_core::classify_pinned_top_key": {
       "attributes": [
-        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures match res { Some(idx) => idx < 6usize, None => true, } ) )]"
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures match res { Some(idx) => idx < 8usize, None => true, } ) )]"
       ],
       "decreases": [],
       "ensures": [],
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "2d5b8d408218d3db32eb10c35c35be1d91a41bfc7885b781d5e00f73116bfec1",
+      "sha256": "e5d67993b12155641ba5dad85094fa3e6625ab02694b3ac90ef7e3f3866c2b84",
       "signature": "pub fn classify_pinned_top_key(key: &[u8]) -> Option<usize>",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wc_pin_ssa_core.rs"
     },

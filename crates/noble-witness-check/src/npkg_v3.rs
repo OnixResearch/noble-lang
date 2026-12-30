@@ -501,15 +501,13 @@ pub(crate) fn run_verify_npkg_cli_dispatch<P: HostIoPort>(
         },
         None => Va::ProofReplayWithOptionalPins {
             expected_spec_id: None,
-            expected_exec_text_blake3: if pin.is_some() {
-                Some(*s.exec_text_blake3())
-            } else {
-                None
+            expected_exec_text_blake3: match pin {
+                Some(p) => p.expected_exec_text_blake3(),
+                None => None,
             },
-            expected_artifact_blake3: if pin.is_some() {
-                Some(*s.artifact_blake3())
-            } else {
-                None
+            expected_artifact_blake3: match pin {
+                Some(p) => p.expected_artifact_blake3(),
+                None => None,
             },
         },
     };

@@ -18,13 +18,14 @@ use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAddr};
 use noble_iroh_store::core::Blake3Hex32;
 use noble_iroh_store::fleet_registry::{
+    parse_peer_addr_json_strict, resolve_fleet_client_target, FleetClientPeerInput,
     IrohFleetRegistry, E_FLEET_PEER_NOT_FOUND, E_FLEET_REGISTRY_INVALID,
 };
 use noble_iroh_store::iroh_transport::{
     generate_ed25519_secret_key_file, load_secret_key_file, parse_bind_profile_flags_with_relay,
     parse_pinned_relay_url, validate_bind_profile, validate_peer_addr_for_profile,
-    KeygenOverwriteMode, SecretKeyPresence, TransportBindProfile, E_TRANSPORT_ADDR_FORBIDDEN,
-    E_TRANSPORT_AUTH_REQUIRED, E_TRANSPORT_PEER_UNAUTHORIZED,
+    KeygenOverwriteMode, PinnedRelayUrl, SecretKeyPresence, TransportBindProfile,
+    E_TRANSPORT_ADDR_FORBIDDEN, E_TRANSPORT_AUTH_REQUIRED, E_TRANSPORT_PEER_UNAUTHORIZED,
 };
 use noble_iroh_store::local_disk::{LocalOfflineStore, ProofCacheRootLock, ShardedDiskBlobStore};
 use noble_iroh_store::storage_port::SlotStoragePort;
@@ -42,7 +43,8 @@ use noble_iroh_store::ucm_proof_cache::{
 use noble_iroh_store::ucm_sync::{
     read_ucm_branch_head, ucm_health_over_quic_with_profile, ucm_pull_over_quic_bao_with_profile,
     ucm_push_over_quic_bao_with_profile, write_ucm_branch_head_cas, UcmBranchName, UcmPushPolicy,
-    UcmWireRequest, NOBLE_UCM_SYNC_ALPN, UCM_HEALTH_SCHEMA, UCM_REQ_KIND_CONTROL,
+    UcmWireBaoBlob, UcmWireRequest, E_UCM_PUSH_UNAUTHORIZED, NOBLE_UCM_SYNC_ALPN,
+    UCM_HEALTH_SCHEMA, UCM_REQ_KIND_CONTROL, UCM_REQ_KIND_PUSH, UCM_RESP_STATUS_ERR,
 };
 use noble_ssa_ast::builtins::BuiltinCalleeResolver;
 use noble_ssa_ast::parser::parse_store_world_ssa_with_resolver;
@@ -452,7 +454,10 @@ async fn fleet_registry_ucm_daemon_cli_dial_by_host_and_id_plus_live_revocation(
     assert_eq!(reg.peers.len(), 3);
     let allowed = reg.all_allowed_endpoint_ids();
     assert!(allowed.contains(&daemon_id));
-    assert!(allowed.contains(&daemon_mantle_id));
+    assert!(
+        !allowed.contains(&daemon_mantle_id),
+        "mantle_endpoint_id must NOT be admitted for UCM access (H5)"
+    );
     assert!(allowed.contains(&client_id));
     assert!(allowed.contains(&client_b_id));
 
@@ -469,10 +474,15 @@ async fn fleet_registry_ucm_daemon_cli_dial_by_host_and_id_plus_live_revocation(
         .expect_err("unknown host must fail");
     assert!(missing_host.contains(E_FLEET_PEER_NOT_FOUND));
 
-    let by_id = reg
+    let mantle_err = reg
         .resolve_peer_by_id(daemon_mantle_id, 9441, None)
-        .expect("resolve by mantle endpoint_id");
-    assert_eq!(by_id.id, daemon_mantle_id);
+        .expect_err("mantle_endpoint_id must NOT resolve for UCM");
+    assert!(mantle_err.contains(E_FLEET_PEER_NOT_FOUND));
+
+    let by_id = reg
+        .resolve_peer_by_id(client_id, 9441, None)
+        .expect("resolve by explicit UCM endpoint_id");
+    assert_eq!(by_id.id, client_id);
 
     let fleet_symlink = tmp.path().join("fleet-link.json");
     symlink(&fleet_path, &fleet_symlink).expect("create symlink");
@@ -810,9 +820,9 @@ async fn pinned_relay_policy_fail_closed_validation_and_bind() {
     let store_dir = tmp.path().join("store");
     fs::create_dir_all(&store_dir).expect("mkdir store");
 
-    let pinned_relay: RelayUrl =
+    let pinned_relay: PinnedRelayUrl =
         parse_pinned_relay_url("https://relay.onix.internal/").expect("parse pinned relay");
-    let foreign_relay: RelayUrl =
+    let foreign_relay: PinnedRelayUrl =
         parse_pinned_relay_url("https://evil.relay.example/").expect("parse foreign relay");
 
     // Non-http(s) relay URLs must fail closed.
@@ -839,11 +849,12 @@ async fn pinned_relay_policy_fail_closed_validation_and_bind() {
     // 1. AuthenticatedRelayBind accepts direct IP + pinned relay AND relay-only EndpointAddr!
     let direct_plus_pinned = EndpointAddr::new(server_id)
         .with_ip_addr(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 132), 9441)))
-        .with_relay_url(pinned_relay.clone());
+        .with_relay_url(pinned_relay.as_relay_url().clone());
     validate_peer_addr_for_profile(&direct_plus_pinned, &relay_profile)
         .expect("direct IP + pinned relay must be accepted");
 
-    let relay_only_pinned = EndpointAddr::new(server_id).with_relay_url(pinned_relay.clone());
+    let relay_only_pinned =
+        EndpointAddr::new(server_id).with_relay_url(pinned_relay.as_relay_url().clone());
     validate_peer_addr_for_profile(&relay_only_pinned, &relay_profile)
         .expect("relay-only pinned EndpointAddr must be accepted");
 
@@ -857,7 +868,8 @@ async fn pinned_relay_policy_fail_closed_validation_and_bind() {
         .expect("resolved relay-only addr passes validation");
 
     // 2. AuthenticatedRelayBind rejects ANY foreign/untrusted relay URL with E_TRANSPORT_ADDR_FORBIDDEN!
-    let foreign_only = EndpointAddr::new(server_id).with_relay_url(foreign_relay.clone());
+    let foreign_only =
+        EndpointAddr::new(server_id).with_relay_url(foreign_relay.as_relay_url().clone());
     let err_foreign_only = validate_peer_addr_for_profile(&foreign_only, &relay_profile)
         .expect_err("foreign relay-only must fail");
     assert!(
@@ -869,14 +881,15 @@ async fn pinned_relay_policy_fail_closed_validation_and_bind() {
 
     let mixed_foreign = EndpointAddr::new(server_id)
         .with_ip_addr(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 132), 9441)))
-        .with_relay_url(pinned_relay.clone())
-        .with_relay_url(foreign_relay);
+        .with_relay_url(pinned_relay.as_relay_url().clone())
+        .with_relay_url(foreign_relay.into_relay_url());
     let err_mixed = validate_peer_addr_for_profile(&mixed_foreign, &relay_profile)
         .expect_err("mixed pinned + foreign relay must fail");
     assert!(err_mixed.to_string().contains(E_TRANSPORT_ADDR_FORBIDDEN));
 
     // 3. Unauthorized peer or empty addrs still fail closed under AuthenticatedRelayBind.
-    let rogue_relay_addr = EndpointAddr::new(rogue_id).with_relay_url(pinned_relay.clone());
+    let rogue_relay_addr =
+        EndpointAddr::new(rogue_id).with_relay_url(pinned_relay.as_relay_url().clone());
     let err_rogue = validate_peer_addr_for_profile(&rogue_relay_addr, &relay_profile)
         .expect_err("rogue peer must fail");
     assert!(err_rogue
@@ -941,7 +954,7 @@ async fn pinned_relay_policy_fail_closed_validation_and_bind() {
         .expect("server bound IP");
     let dial_addr = EndpointAddr::new(server_id)
         .with_ip_addr(srv_ip)
-        .with_relay_url(pinned_relay.clone());
+        .with_relay_url(pinned_relay.as_relay_url().clone());
     let health = ucm_health_over_quic_with_profile(
         dial_addr.clone(),
         Some(client_key.clone()),
@@ -959,6 +972,543 @@ async fn pinned_relay_policy_fail_closed_validation_and_bind() {
     assert_eq!(cache_health.bind_mode, "authenticated_relay_bind");
     assert_eq!(cache_health.endpoint_id, server_id.to_string());
 
+    accept_task.abort();
+    server.close().await;
+}
+
+#[test]
+fn h4_l3_client_peer_pinning_conflict_refusal_oversized_inline_and_cli_help() {
+    let tmp = TempDirGuard::create("h4-l3");
+    let peer_a = SecretKey::generate().public();
+    let peer_b = SecretKey::generate().public();
+    let wrong_id = SecretKey::generate().public();
+
+    let fleet_json = serde_json::json!({
+        "schema": "onix.iroh-fleet.v1",
+        "peers": [
+            { "host": "aspen3", "lan_ipv4": "192.168.1.132", "endpoint_id": peer_a.to_string() },
+            { "host": "aspen1", "lan_ipv4": "192.168.1.131", "endpoint_id": peer_b.to_string() }
+        ]
+    });
+    let fleet_path = tmp.path().join("fleet.json");
+    fs::write(
+        &fleet_path,
+        serde_json::to_vec_pretty(&fleet_json).expect("serialize fleet"),
+    )
+    .expect("write fleet");
+
+    // H4.1: Explicit `--allow-peer <WRONG_ID>` with `--fleet-json` + `--peer-host` MUST fail closed!
+    let err_wrong_pin = resolve_fleet_client_target(
+        FleetClientPeerInput {
+            peer_addr_json: None,
+            peer_host: Some("aspen3".to_string()),
+            peer_id_raw: None,
+            fleet_json_path: Some(fleet_path.clone()),
+            udp_port: None,
+            bind_addr_raw: None,
+            has_secret_key: true,
+            allowed_peers: peer_set(&[wrong_id]),
+            relay_url_raw: None,
+        },
+        "ucm-health",
+    )
+    .expect_err("wrong --allow-peer pin must NOT be defeated by --fleet-json");
+    assert!(
+        err_wrong_pin.contains(E_TRANSPORT_PEER_UNAUTHORIZED),
+        "expected {E_TRANSPORT_PEER_UNAUTHORIZED}, got: {err_wrong_pin}"
+    );
+
+    // H4.2: Omitting `--allow-peer` with `--fleet-json` pins strictly to `{peer_addr.id}` (not full fleet).
+    let resolved = resolve_fleet_client_target(
+        FleetClientPeerInput {
+            peer_addr_json: None,
+            peer_host: Some("aspen3".to_string()),
+            peer_id_raw: None,
+            fleet_json_path: Some(fleet_path.clone()),
+            udp_port: None,
+            bind_addr_raw: None,
+            has_secret_key: true,
+            allowed_peers: BTreeSet::new(),
+            relay_url_raw: None,
+        },
+        "ucm-health",
+    )
+    .expect("fleet host resolution must succeed");
+    assert_eq!(resolved.peer_addr().id, peer_a);
+    assert!(resolved.bind_profile().allows_peer(&peer_a));
+    assert!(
+        !resolved.bind_profile().allows_peer(&peer_b),
+        "client target pin must NOT admit unrelated fleet peer"
+    );
+
+    // H4.3: `--fleet-json` combined with `--peer-addr-json` rejected.
+    let inline_addr = serde_json::to_string(
+        &EndpointAddr::new(peer_a).with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 9441))),
+    )
+    .expect("encode inline addr");
+    let err_fleet_and_json = resolve_fleet_client_target(
+        FleetClientPeerInput {
+            peer_addr_json: Some(inline_addr.clone()),
+            peer_host: None,
+            peer_id_raw: None,
+            fleet_json_path: Some(fleet_path),
+            udp_port: None,
+            bind_addr_raw: None,
+            has_secret_key: true,
+            allowed_peers: BTreeSet::new(),
+            relay_url_raw: None,
+        },
+        "ucm-pull",
+    )
+    .expect_err("--fleet-json + --peer-addr-json must fail");
+    assert!(
+        err_fleet_and_json.contains("conflicting flags"),
+        "expected conflict error, got: {err_fleet_and_json}"
+    );
+
+    // H4.4: `--port` combined with `--peer-addr-json` rejected.
+    let err_port_and_json = resolve_fleet_client_target(
+        FleetClientPeerInput {
+            peer_addr_json: Some(inline_addr),
+            peer_host: None,
+            peer_id_raw: None,
+            fleet_json_path: None,
+            udp_port: Some(9441),
+            bind_addr_raw: None,
+            has_secret_key: false,
+            allowed_peers: BTreeSet::new(),
+            relay_url_raw: None,
+        },
+        "ucm-pull",
+    )
+    .expect_err("--port + --peer-addr-json must fail");
+    assert!(
+        err_port_and_json.contains("conflicting flags"),
+        "expected conflict error, got: {err_port_and_json}"
+    );
+
+    // H4.5: `--port` combined with relay-only `--peer <ID> --relay-url <URL>` (no `--fleet-json`) rejected.
+    let err_port_relay_only = resolve_fleet_client_target(
+        FleetClientPeerInput {
+            peer_addr_json: None,
+            peer_host: None,
+            peer_id_raw: Some(peer_a.to_string()),
+            fleet_json_path: None,
+            udp_port: Some(9441),
+            bind_addr_raw: None,
+            has_secret_key: true,
+            allowed_peers: peer_set(&[peer_a]),
+            relay_url_raw: Some("https://relay.onix.internal/".to_string()),
+        },
+        "ucm-pull",
+    )
+    .expect_err("--port + relay-only --peer must fail");
+    assert!(
+        err_port_relay_only.contains("conflicting flags"),
+        "expected conflict error, got: {err_port_relay_only}"
+    );
+
+    // L3.1: Oversized inline `--peer-addr-json` (> 64 KiB) rejected.
+    let oversized_inline = format!("{{{}}}", " ".repeat(70 * 1024));
+    let err_oversized = parse_peer_addr_json_strict(&oversized_inline)
+        .expect_err("oversized inline --peer-addr-json must fail");
+    assert!(
+        err_oversized.contains("exceeds cap"),
+        "expected cap error, got: {err_oversized}"
+    );
+
+    // L3.2: `ucm-pull --help` and `ucm-push --help` exit 0.
+    let bin = env!("CARGO_BIN_EXE_noble-iroh-store");
+    for sub in ["ucm-pull", "ucm-push"] {
+        let out = Command::new(bin)
+            .args([sub, "--help"])
+            .output()
+            .expect("run subcommand --help");
+        assert!(
+            out.status.success(),
+            "`{sub} --help` must exit 0, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(sub),
+            "`{sub} --help` usage must mention `{sub}`, got: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn h5_m4_daemon_self_exclusion_strict_ucm_id_duplicates_and_no_loopback_degrade() {
+    let tmp = TempDirGuard::create("h5-m4");
+    let store_dir = tmp.path().join("store");
+    fs::create_dir_all(&store_dir).expect("mkdir store");
+    let (daemon_key_path, daemon_key) = write_key_file(tmp.path(), "daemon.key");
+    let daemon_id = daemon_key.public();
+    let other_id = SecretKey::generate().public();
+    let kiln_only_id = SecretKey::generate().public();
+    let mantle_only_id = SecretKey::generate().public();
+
+    // H5.1: `kiln_endpoint_id` and `mantle_endpoint_id` are informational only — NOT admitted for UCM.
+    let cross_svc_json = serde_json::json!({
+        "peers": [
+            {
+                "host": "aspen3",
+                "lan_ipv4": "192.168.1.132",
+                "endpoint_id": daemon_id.to_string(),
+                "kiln_endpoint_id": kiln_only_id.to_string(),
+                "mantle_endpoint_id": mantle_only_id.to_string()
+            },
+            {
+                "host": "kiln-only-box",
+                "lan_ipv4": "192.168.1.133",
+                "kiln_endpoint_id": other_id.to_string()
+            }
+        ]
+    });
+    let reg = IrohFleetRegistry::from_json_bytes(
+        &serde_json::to_vec(&cross_svc_json).expect("serialize cross-svc"),
+    )
+    .expect("cross-svc fleet parses cleanly");
+    let ucm_ids = reg.all_allowed_endpoint_ids();
+    assert_eq!(ucm_ids, peer_set(&[daemon_id]));
+    assert!(!ucm_ids.contains(&kiln_only_id));
+    assert!(!ucm_ids.contains(&mantle_only_id));
+    assert!(!ucm_ids.contains(&other_id));
+    let no_ucm_err = reg
+        .resolve_peer_by_host("kiln-only-box", 9441, None)
+        .expect_err("peer without explicit endpoint_id must not resolve for UCM");
+    assert!(no_ucm_err.contains(E_FLEET_REGISTRY_INVALID));
+
+    // M4.1: Duplicate EndpointId across distinct hosts rejected.
+    let dup_id_json = serde_json::json!({
+        "peers": [
+            { "host": "aspen1", "lan_ipv4": "192.168.1.131", "endpoint_id": daemon_id.to_string() },
+            { "host": "aspen2", "lan_ipv4": "192.168.1.132", "endpoint_id": daemon_id.to_string() }
+        ]
+    });
+    let dup_id_err = IrohFleetRegistry::from_json_bytes(
+        &serde_json::to_vec(&dup_id_json).expect("serialize dup id"),
+    )
+    .expect_err("duplicate EndpointId across hosts must fail");
+    assert!(dup_id_err.contains(E_FLEET_REGISTRY_INVALID));
+
+    // M4.2: Case-variant duplicate hostnames (`aspen3` vs `ASPEN3`) rejected.
+    let dup_case_json = serde_json::json!({
+        "peers": [
+            { "host": "aspen3", "lan_ipv4": "192.168.1.132", "endpoint_id": daemon_id.to_string() },
+            { "host": "ASPEN3", "lan_ipv4": "192.168.1.133", "endpoint_id": other_id.to_string() }
+        ]
+    });
+    let dup_case_err = IrohFleetRegistry::from_json_bytes(
+        &serde_json::to_vec(&dup_case_json).expect("serialize dup case"),
+    )
+    .expect_err("case-variant duplicate hostnames must fail");
+    assert!(dup_case_err.contains(E_FLEET_REGISTRY_INVALID));
+
+    let bin = env!("CARGO_BIN_EXE_noble-iroh-store");
+
+    // H5.2: `ucm-daemon` excludes its own EndpointId -> self-only fleet.json fails closed!
+    let self_only_path = tmp.path().join("self-only-fleet.json");
+    let self_only_json = serde_json::json!({
+        "peers": [
+            { "host": "aspen3", "lan_ipv4": "127.0.0.1", "endpoint_id": daemon_id.to_string() }
+        ]
+    });
+    fs::write(
+        &self_only_path,
+        serde_json::to_vec(&self_only_json).expect("serialize self-only"),
+    )
+    .expect("write self-only fleet");
+    let self_only_out = Command::new(bin)
+        .args([
+            "ucm-daemon",
+            "--store-dir",
+            store_dir.to_str().expect("store"),
+            "--bind-addr",
+            "127.0.0.1:0",
+            "--secret-key-file",
+            daemon_key_path.to_str().expect("key"),
+            "--fleet-json",
+            self_only_path.to_str().expect("self-only"),
+        ])
+        .output()
+        .expect("run self-only ucm-daemon");
+    assert!(
+        !self_only_out.status.success(),
+        "self-only fleet.json MUST fail closed after excluding self"
+    );
+    let self_only_stderr = String::from_utf8_lossy(&self_only_out.stderr);
+    assert!(
+        self_only_stderr.contains(E_TRANSPORT_AUTH_REQUIRED),
+        "expected {E_TRANSPORT_AUTH_REQUIRED}, got: {self_only_stderr}"
+    );
+
+    // M4.3: `ucm-daemon --fleet-json empty.json` WITHOUT `--bind-addr` fails closed (NEVER degrades to LoopbackOnly!).
+    let empty_fleet_path = tmp.path().join("empty-fleet.json");
+    fs::write(&empty_fleet_path, br#"{"peers":[]}"#).expect("write empty fleet");
+    let empty_out = Command::new(bin)
+        .args([
+            "ucm-daemon",
+            "--store-dir",
+            store_dir.to_str().expect("store"),
+            "--fleet-json",
+            empty_fleet_path.to_str().expect("empty fleet"),
+        ])
+        .output()
+        .expect("run ucm-daemon --fleet-json empty.json without --bind-addr");
+    assert!(
+        !empty_out.status.success(),
+        "ucm-daemon --fleet-json without --bind-addr MUST fail closed"
+    );
+    let empty_stderr = String::from_utf8_lossy(&empty_out.stderr);
+    assert!(
+        empty_stderr.contains(E_TRANSPORT_AUTH_REQUIRED),
+        "expected {E_TRANSPORT_AUTH_REQUIRED}, got: {empty_stderr}"
+    );
+}
+
+#[test]
+fn m3_l5_pinned_relay_url_strict_validation_and_link_local_ip_rejection() {
+    let invalid_relays = [
+        "http://relay.onix.internal/",
+        "https://user:pass@relay.onix.internal/",
+        "https://user@relay.onix.internal/",
+        "https://relay.onix.internal/?token=secret",
+        "https://relay.onix.internal/#frag",
+        "https://0.0.0.0/",
+        "https://[::]/",
+        "https://169.254.169.254/",
+        "https://[fe80::1]/",
+        "https://224.0.0.1/",
+        "https://255.255.255.255/",
+        "https://use1-1.relay.n0.iroh-canary.iroh.link/",
+        "https://iroh.network/",
+        "https://eu.relay.iroh.network/",
+        "https://iroh.link/",
+        "https://n0.computer/",
+        "https://relay.n0.computer./",
+    ];
+    for raw in invalid_relays {
+        let err = PinnedRelayUrl::parse(raw)
+            .expect_err(&format!("PinnedRelayUrl::parse must reject `{raw}`"));
+        assert!(
+            err.contains(E_TRANSPORT_ADDR_FORBIDDEN),
+            "expected {E_TRANSPORT_ADDR_FORBIDDEN} for `{raw}`, got: {err}"
+        );
+    }
+
+    // Explicit loopback plaintext http:// is allowed.
+    for lo in [
+        "http://127.0.0.1:3340/",
+        "http://[::1]:3340/",
+        "http://localhost:3340/",
+    ] {
+        let _ = PinnedRelayUrl::parse(lo)
+            .expect(&format!("explicit loopback http relay `{lo}` must succeed"));
+    }
+
+    // L5: Trailing DNS root dot normalization.
+    let with_dot =
+        PinnedRelayUrl::parse("https://relay.onix.internal./").expect("parse trailing dot relay");
+    let without_dot =
+        PinnedRelayUrl::parse("https://relay.onix.internal/").expect("parse canonical relay");
+    assert_eq!(with_dot, without_dot);
+
+    let peer_id = SecretKey::generate().public();
+    let profile = TransportBindProfile::AuthenticatedRelayBind {
+        bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        allowed_peers: peer_set(&[peer_id]),
+        relay_url: without_dot,
+    };
+    let dot_raw_url: RelayUrl = "https://relay.onix.internal./"
+        .parse()
+        .expect("raw trailing-dot RelayUrl");
+    let peer_with_dot_relay = EndpointAddr::new(peer_id).with_relay_url(dot_raw_url);
+    validate_peer_addr_for_profile(&peer_with_dot_relay, &profile)
+        .expect("trailing DNS root dot must match pinned relay URL");
+
+    // Link-local IPv4 and IPv6 rejected in validate_peer_addr_for_profile.
+    let auth_profile = TransportBindProfile::AuthenticatedBind {
+        bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        allowed_peers: peer_set(&[peer_id]),
+    };
+    let ll_v4 = EndpointAddr::new(peer_id)
+        .with_ip_addr(SocketAddr::from((Ipv4Addr::new(169, 254, 169, 254), 9441)));
+    let err_v4 = validate_peer_addr_for_profile(&ll_v4, &auth_profile)
+        .expect_err("link-local IPv4 must fail");
+    assert!(err_v4.to_string().contains(E_TRANSPORT_ADDR_FORBIDDEN));
+
+    let ll_v6 = EndpointAddr::new(peer_id).with_ip_addr(SocketAddr::from((
+        std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+        9441,
+    )));
+    let err_v6 = validate_peer_addr_for_profile(&ll_v6, &auth_profile)
+        .expect_err("link-local IPv6 must fail");
+    assert!(err_v6.to_string().contains(E_TRANSPORT_ADDR_FORBIDDEN));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m2_l4_live_revocation_cancels_inflight_and_blocks_late_push_branch_commit() {
+    let tmp = TempDirGuard::create("m2-live-push-revoke");
+    let server_store = tmp.path().join("server-store");
+    let client_store = tmp.path().join("client-store");
+    fs::create_dir_all(&server_store).expect("mkdir server");
+    fs::create_dir_all(&client_store).expect("mkdir client");
+
+    let (gen1_head, _) = seed_ucm_branch_gen1(&server_store);
+    let _ = seed_ucm_branch_gen1(&client_store);
+    let gen2_head = commit_ucm_branch_gen2(&client_store, &gen1_head);
+
+    // Build a valid gen2 PushBranch wire frame from client_store.
+    let c_store = LocalOfflineStore::open(client_store.clone()).expect("open client store");
+    let snap2_raw = c_store
+        .get_blob(&gen2_head)
+        .expect("get gen2")
+        .expect("gen2 present");
+    let snap2 = NamespaceSnapshot::decode_wire(&snap2_raw).expect("decode snap2");
+    let mut blobs_wire = vec![UcmWireBaoBlob {
+        digest_hex: gen2_head.to_hex(),
+        bao_json: serde_json::to_string(
+            &noble_iroh_store::bao_stream_verify::encode_bao_stream(&snap2_raw).expect("bao snap2"),
+        )
+        .expect("bao json snap2"),
+    }];
+    for binding in snap2.terms.values() {
+        let raw = c_store
+            .get_blob(&binding.dag_blob)
+            .expect("get dag")
+            .expect("dag present");
+        let bao = noble_iroh_store::bao_stream_verify::encode_bao_stream(&raw).expect("bao dag");
+        blobs_wire.push(UcmWireBaoBlob {
+            digest_hex: binding.dag_blob.to_hex(),
+            bao_json: serde_json::to_string(&bao).expect("bao json dag"),
+        });
+    }
+    let push_req = UcmWireRequest::PushBranch {
+        branch: "main".to_string(),
+        head_digest_hex: gen2_head.to_hex(),
+        blobs: blobs_wire,
+    };
+    let payload = serde_json::to_vec(&push_req).expect("encode push req");
+    let len_u32 = u32::try_from(payload.len()).expect("len u32");
+    let mut frame = Vec::with_capacity(5 + payload.len());
+    frame.push(UCM_REQ_KIND_PUSH);
+    frame.extend_from_slice(&len_u32.to_be_bytes());
+    frame.extend_from_slice(&payload);
+    let split_at = 5 + (payload.len() / 2);
+
+    let server_key = SecretKey::generate();
+    let client_a_key = SecretKey::generate();
+    let client_b_key = SecretKey::generate();
+    let client_a_id = client_a_key.public();
+    let client_b_id = client_b_key.public();
+
+    let server_profile = TransportBindProfile::AuthenticatedBind {
+        bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        allowed_peers: peer_set(&[client_a_id, client_b_id]),
+    };
+    let server = IrohUcmMultiplexServer::bind_with_profile(
+        server_store.clone(),
+        UcmPushPolicy::AllowAuthorizedPeers(peer_set(&[client_a_id, client_b_id])),
+        Some(server_key),
+        server_profile,
+    )
+    .await
+    .expect("bind multiplex server");
+    let server_addr = server.endpoint_addr();
+    let accept_task = server.spawn_accept_loop();
+
+    let ep_a = Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
+        .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .expect("ep_a bind_addr")
+        .secret_key(client_a_key)
+        .bind()
+        .await
+        .expect("ep_a bind");
+
+    // Case 1: Push-only revocation mid-stream (client_a stays in allowed_peers, push revoked -> ReadOnly).
+    // Server has already passed initial `acquire_push_permit_if_needed`; under-lock re-verify MUST reject!
+    let conn_1 = ep_a
+        .connect(server_addr.clone(), NOBLE_UCM_SYNC_ALPN)
+        .await
+        .expect("connect 1");
+    let (mut send_1, mut recv_1) = conn_1.open_bi().await.expect("open bi 1");
+    send_1
+        .write_all(&frame[..split_at])
+        .await
+        .expect("write first half");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    server
+        .reload_access_policy(
+            peer_set(&[client_a_id, client_b_id]),
+            UcmPushPolicy::ReadOnly,
+        )
+        .expect("demote to ReadOnly");
+    send_1
+        .write_all(&frame[split_at..])
+        .await
+        .expect("write second half");
+    send_1.finish().expect("finish send 1");
+
+    let resp_1 = recv_1.read_to_end(64 * 1024).await.expect("read resp 1");
+    assert!(resp_1.len() > 5, "expected framed error response");
+    assert_eq!(resp_1[0], UCM_RESP_STATUS_ERR);
+    let err_text = String::from_utf8_lossy(&resp_1[5..]);
+    assert!(
+        err_text.contains(E_UCM_PUSH_UNAUTHORIZED),
+        "expected {E_UCM_PUSH_UNAUTHORIZED}, got: {err_text}"
+    );
+    let branch = UcmBranchName::parse("main").expect("branch");
+    assert_eq!(
+        read_ucm_branch_head(&server_store, &branch).expect("read head after push revoke"),
+        Some(gen1_head.clone()),
+        "revoked push MUST NOT advance branch head"
+    );
+
+    // Case 2: Full peer revocation mid-stream flips conn_revoked and kills in-flight PushBranch.
+    server
+        .reload_access_policy(
+            peer_set(&[client_a_id, client_b_id]),
+            UcmPushPolicy::AllowAuthorizedPeers(peer_set(&[client_a_id, client_b_id])),
+        )
+        .expect("re-enable push");
+    let (mut send_2, mut recv_2) = conn_1.open_bi().await.expect("open bi 2");
+    send_2
+        .write_all(&frame[..split_at])
+        .await
+        .expect("write first half 2");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Revoke client_a completely across BOTH ALPNs (single shared allowlist lock — L4).
+    server
+        .reload_access_policy(
+            peer_set(&[client_b_id]),
+            UcmPushPolicy::AllowAuthorizedPeers(peer_set(&[client_b_id])),
+        )
+        .expect("revoke client_a completely");
+    assert_eq!(server.ucm_metrics_snapshot().allowed_peer_count, 1);
+    assert_eq!(server.cache_metrics_snapshot().allowed_peer_count, 1);
+
+    let close_err = tokio::time::timeout(Duration::from_secs(2), conn_1.closed())
+        .await
+        .expect("revoked conn must close immediately");
+    assert!(close_err
+        .to_string()
+        .contains(E_TRANSPORT_PEER_UNAUTHORIZED));
+    let _ = send_2.write_all(&frame[split_at..]).await;
+    let _ = send_2.finish();
+    let _ = recv_2.read_to_end(64 * 1024).await;
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        read_ucm_branch_head(&server_store, &branch).expect("read head after full revoke"),
+        Some(gen1_head),
+        "fully revoked in-flight PushBranch MUST NOT advance branch head"
+    );
+
+    ep_a.close().await;
     accept_task.abort();
     server.close().await;
 }

@@ -11,10 +11,11 @@
 //! `WorldStoreSyncEngine` + `AdmissionVerifierPort` before any slot admission.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
 use std::future::Future;
 use std::io::{Read as _, Write as _};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _, PermissionsExt as _};
 #[cfg(unix)]
@@ -70,6 +71,203 @@ pub const E_TRANSPORT_PEER_UNAUTHORIZED: &str = "E_TRANSPORT_PEER_UNAUTHORIZED";
 /// Fail-closed error code: peer `EndpointAddr` contains a forbidden or empty `TransportAddr`.
 pub const E_TRANSPORT_ADDR_FORBIDDEN: &str = "E_TRANSPORT_ADDR_FORBIDDEN";
 
+/// Validated pinned private relay URL constructible ONLY via [`PinnedRelayUrl::parse`] or
+/// [`parse_pinned_relay_url`].
+///
+/// Enforces:
+/// - `https://` scheme, or `http://` strictly for explicit loopback hosts (`127.0.0.1`, `[::1]`,
+///   `localhost`).
+/// - Zero credentials (`username`/`password`), zero query string, zero fragment.
+/// - Non-empty host that is NOT unspecified (`0.0.0.0`/`::`), multicast, broadcast, or link-local
+///   (`169.254.0.0/16` / `fe80::/10`, including IPv4-mapped IPv6 equivalents).
+/// - Not a public Number 0 relay domain (`iroh.network`, `*.iroh.network`, `iroh.link`,
+///   `*.iroh.link`, `n0.computer`, `*.n0.computer`).
+/// - Canonical host comparison normalizing a trailing DNS root dot (`relay.onix.internal.` ==
+///   `relay.onix.internal`).
+#[derive(Clone, Debug)]
+pub struct PinnedRelayUrl(RelayUrl);
+
+fn is_ipv6_link_local(v6: Ipv6Addr) -> bool {
+    (v6.segments()[0] & 0xffc0) == 0xfe80
+}
+
+fn is_forbidden_authenticated_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() || v4.is_link_local()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ipv6_link_local(v6)
+                || v6.to_ipv4_mapped().is_some_and(|v4| {
+                    v4.is_unspecified()
+                        || v4.is_multicast()
+                        || v4.is_broadcast()
+                        || v4.is_link_local()
+                })
+        }
+    }
+}
+
+fn normalize_relay_host_ascii(host: &str) -> String {
+    let lower = host.to_ascii_lowercase();
+    lower.strip_suffix('.').unwrap_or(&lower).to_string()
+}
+
+fn is_forbidden_public_relay_domain(canonical_host: &str) -> bool {
+    const FORBIDDEN_DOMAINS: [&str; 3] = ["iroh.network", "iroh.link", "n0.computer"];
+    FORBIDDEN_DOMAINS.iter().any(|domain| {
+        canonical_host == *domain
+            || canonical_host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
+fn validate_relay_host_and_check_loopback(raw_host: &str, raw_url: &str) -> Result<bool, String> {
+    if raw_host.starts_with('[') && raw_host.ends_with(']') {
+        let inner = &raw_host[1..raw_host.len().saturating_sub(1)];
+        let v6: Ipv6Addr = inner.parse().map_err(|e| {
+            format!(
+                "{E_TRANSPORT_ADDR_FORBIDDEN}: invalid IPv6 host in --relay-url `{raw_url}`: {e}"
+            )
+        })?;
+        if is_forbidden_authenticated_ip(IpAddr::V6(v6)) {
+            return Err(format!(
+                "{E_TRANSPORT_ADDR_FORBIDDEN}: --relay-url `{raw_url}` forbids unspecified, \
+                 multicast, broadcast, or link-local host `{raw_host}`"
+            ));
+        }
+        return Ok(v6 == Ipv6Addr::LOCALHOST);
+    }
+    if let Ok(v4) = raw_host.parse::<Ipv4Addr>() {
+        if is_forbidden_authenticated_ip(IpAddr::V4(v4)) {
+            return Err(format!(
+                "{E_TRANSPORT_ADDR_FORBIDDEN}: --relay-url `{raw_url}` forbids unspecified, \
+                 multicast, broadcast, or link-local host `{raw_host}`"
+            ));
+        }
+        return Ok(v4 == Ipv4Addr::LOCALHOST);
+    }
+    let lower = raw_host.to_ascii_lowercase();
+    let canonical = lower.strip_suffix('.').unwrap_or(&lower);
+    if canonical.is_empty()
+        || canonical.starts_with('.')
+        || canonical.ends_with('.')
+        || canonical.contains("..")
+    {
+        return Err(format!(
+            "{E_TRANSPORT_ADDR_FORBIDDEN}: --relay-url `{raw_url}` has invalid host `{raw_host}`"
+        ));
+    }
+    if is_forbidden_public_relay_domain(canonical) {
+        return Err(format!(
+            "{E_TRANSPORT_ADDR_FORBIDDEN}: --relay-url `{raw_url}` refuses public Number 0 relay \
+             domain `{canonical}`"
+        ));
+    }
+    Ok(canonical == "localhost")
+}
+
+fn relay_urls_equivalent(a: &RelayUrl, b: &RelayUrl) -> bool {
+    if a.scheme() != b.scheme()
+        || a.username() != b.username()
+        || a.password() != b.password()
+        || a.port_or_known_default() != b.port_or_known_default()
+        || a.path() != b.path()
+        || a.query() != b.query()
+        || a.fragment() != b.fragment()
+    {
+        return false;
+    }
+    match (a.host_str(), b.host_str()) {
+        (Some(ha), Some(hb)) => normalize_relay_host_ascii(ha) == normalize_relay_host_ascii(hb),
+        (None, Some(_)) | (Some(_), None) | (None, None) => false,
+    }
+}
+
+impl PinnedRelayUrl {
+    /// Parse and strictly validate a pinned private relay URL.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(format!(
+                "{E_TRANSPORT_ADDR_FORBIDDEN}: --relay-url must be non-empty"
+            ));
+        }
+        let url: RelayUrl = trimmed.parse().map_err(|e| {
+            format!("{E_TRANSPORT_ADDR_FORBIDDEN}: invalid --relay-url `{trimmed}`: {e}")
+        })?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(format!(
+                "{E_TRANSPORT_ADDR_FORBIDDEN}: --relay-url `{trimmed}` forbids embedded credentials"
+            ));
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err(format!(
+                "{E_TRANSPORT_ADDR_FORBIDDEN}: --relay-url `{trimmed}` forbids query strings and \
+                 fragments"
+            ));
+        }
+        let Some(raw_host) = url.host_str() else {
+            return Err(format!(
+                "{E_TRANSPORT_ADDR_FORBIDDEN}: --relay-url `{trimmed}` must specify a host"
+            ));
+        };
+        let is_loopback = validate_relay_host_and_check_loopback(raw_host, trimmed)?;
+        match url.scheme() {
+            "https" => {}
+            "http" if is_loopback => {}
+            "http" => {
+                return Err(format!(
+                    "{E_TRANSPORT_ADDR_FORBIDDEN}: plaintext http:// --relay-url `{trimmed}` is \
+                     permitted only for loopback (127.0.0.1, [::1], localhost)"
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "{E_TRANSPORT_ADDR_FORBIDDEN}: --relay-url `{trimmed}` forbids scheme `{other}`"
+                ));
+            }
+        }
+        Ok(Self(url))
+    }
+
+    /// Borrow the underlying validated [`RelayUrl`].
+    #[must_use]
+    pub fn as_relay_url(&self) -> &RelayUrl {
+        &self.0
+    }
+
+    /// Consume into the underlying validated [`RelayUrl`].
+    #[must_use]
+    pub fn into_relay_url(self) -> RelayUrl {
+        self.0
+    }
+
+    /// Return `true` iff `other` refers to the exact same pinned relay URL (normalizing any
+    /// trailing DNS root dot in the host).
+    #[must_use]
+    pub fn matches_relay_url(&self, other: &RelayUrl) -> bool {
+        relay_urls_equivalent(&self.0, other)
+    }
+}
+
+impl PartialEq for PinnedRelayUrl {
+    fn eq(&self, other: &Self) -> bool {
+        relay_urls_equivalent(&self.0, &other.0)
+    }
+}
+
+impl Eq for PinnedRelayUrl {}
+
+impl fmt::Display for PinnedRelayUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// Explicit transport bind profile for Noble Iroh QUIC servers and clients.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TransportBindProfile {
@@ -82,33 +280,18 @@ pub enum TransportBindProfile {
         allowed_peers: BTreeSet<EndpointId>,
     },
     /// Explicit opt-in multi-host/LAN + pinned private relay bind requiring a persisted Ed25519
-    /// `SecretKey`, a non-empty `BTreeSet<EndpointId>` peer allowlist, and a pinned private
-    /// [`iroh::RelayUrl`] (refusing any untrusted relay URL fail-closed).
+    /// `SecretKey`, a non-empty `BTreeSet<EndpointId>` peer allowlist, and a validated
+    /// [`PinnedRelayUrl`] (refusing any untrusted relay URL fail-closed).
     AuthenticatedRelayBind {
         bind_addr: SocketAddr,
         allowed_peers: BTreeSet<EndpointId>,
-        relay_url: RelayUrl,
+        relay_url: PinnedRelayUrl,
     },
 }
 
-/// Parse and validate a pinned private [`RelayUrl`] (`http://` or `https://` with non-empty host).
-pub fn parse_pinned_relay_url(raw: &str) -> Result<RelayUrl, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(format!(
-            "{E_TRANSPORT_ADDR_FORBIDDEN}: --relay-url must be non-empty"
-        ));
-    }
-    let url: RelayUrl = trimmed.parse().map_err(|e| {
-        format!("{E_TRANSPORT_ADDR_FORBIDDEN}: invalid --relay-url `{trimmed}`: {e}")
-    })?;
-    let scheme = url.scheme();
-    if (scheme != "https" && scheme != "http") || !url.has_host() {
-        return Err(format!(
-            "{E_TRANSPORT_ADDR_FORBIDDEN}: --relay-url `{trimmed}` must use http(s) with a host"
-        ));
-    }
-    Ok(url)
+/// Parse and validate a pinned private [`PinnedRelayUrl`].
+pub fn parse_pinned_relay_url(raw: &str) -> Result<PinnedRelayUrl, String> {
+    PinnedRelayUrl::parse(raw)
 }
 
 impl TransportBindProfile {
@@ -131,7 +314,7 @@ impl TransportBindProfile {
 
     /// Return the pinned private relay URL, if configured on this profile.
     #[must_use]
-    pub fn relay_url(&self) -> Option<&RelayUrl> {
+    pub fn relay_url(&self) -> Option<&PinnedRelayUrl> {
         match self {
             Self::LoopbackOnly
             | Self::AuthenticatedBind {
@@ -238,23 +421,10 @@ fn validate_loopback_transport_addrs(peer_addr: &EndpointAddr) -> Result<(), Cor
     Ok(())
 }
 
-fn is_forbidden_authenticated_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast(),
-        std::net::IpAddr::V6(v6) => {
-            v6.is_unspecified()
-                || v6.is_multicast()
-                || v6
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast())
-        }
-    }
-}
-
 fn validate_authenticated_transport_addrs(
     peer_addr: &EndpointAddr,
     allowed_peers: &BTreeSet<EndpointId>,
-    pinned_relay: Option<&RelayUrl>,
+    pinned_relay: Option<&PinnedRelayUrl>,
 ) -> Result<(), CoreError> {
     if allowed_peers.is_empty() {
         return Err(CoreError::Transport(format!(
@@ -273,12 +443,12 @@ fn validate_authenticated_transport_addrs(
             TransportAddr::Ip(sa) if is_forbidden_authenticated_ip(sa.ip()) || sa.port() == 0 => {
                 return Err(CoreError::Transport(format!(
                     "{E_TRANSPORT_ADDR_FORBIDDEN}: authenticated profile refuses unspecified, \
-                     multicast, broadcast, or port-0 peer IP `{sa}`"
+                     multicast, broadcast, link-local, or port-0 peer IP `{sa}`"
                 )));
             }
             TransportAddr::Ip(_) => {}
             TransportAddr::Relay(url) => match pinned_relay {
-                Some(expected) if url == expected => {}
+                Some(expected) if expected.matches_relay_url(url) => {}
                 Some(expected) => {
                     return Err(CoreError::Transport(format!(
                         "{E_TRANSPORT_ADDR_FORBIDDEN}: authenticated relay profile refuses \
@@ -1145,7 +1315,7 @@ pub(crate) async fn bind_endpoint_with_profile(
             bind_addr,
             allowed_peers: _,
             relay_url,
-        } => (*bind_addr, Some(relay_url.clone())),
+        } => (*bind_addr, Some(relay_url.as_relay_url().clone())),
     };
     let mut builder = Endpoint::builder(presets::Minimal)
         .clear_ip_transports()

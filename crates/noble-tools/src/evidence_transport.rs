@@ -863,11 +863,10 @@ pub fn load_transport_evidence(
             ],
             |field| format!("symbol {name}: StoreWorld binding is missing {field}"),
         )?;
-        let ssa_abs = evidence_path(
-            evidence_dir,
-            store_world["ssa_path"].as_str().expect("checked"),
-            name,
-        )?;
+        let ssa_path_str = store_world["ssa_path"]
+            .as_str()
+            .ok_or_else(|| format!("symbol {name}: StoreWorld binding is missing ssa_path"))?;
+        let ssa_abs = evidence_path(evidence_dir, ssa_path_str, name)?;
         let ssa_bytes = fs::read(&ssa_abs)
             .map_err(|e| format!("symbol {name}: failed reading {}: {e}", ssa_abs.display()))?;
         let ssa_digest = blake3::hash(&ssa_bytes).to_hex().to_string();
@@ -1035,7 +1034,10 @@ pub fn build_spec_pins_manifest(
         }
         let exec_offset = vaddr - text_vaddr;
         let spec_id = if witness == "symbol_receipts" {
-            let b = bundle.expect("checked");
+            let b = bundle.ok_or_else(|| {
+                "pins with witness=symbol_receipts require the authenticated receipt bundle"
+                    .to_string()
+            })?;
             let rcpt_entry = b["symbols"]
                 .as_array()
                 .and_then(|arr| arr.iter().find(|e| e["symbol_name"].as_str() == Some(name)))
@@ -1059,19 +1061,33 @@ pub fn build_spec_pins_manifest(
     }
 
     let bundle_b3 = if witness == "symbol_receipts" {
-        bundle.expect("checked")["bundle_blake3"].clone()
+        bundle
+            .ok_or_else(|| {
+                "pins with witness=symbol_receipts require the authenticated receipt bundle"
+                    .to_string()
+            })?["bundle_blake3"]
+            .clone()
     } else {
         Value::Null
     };
 
-    Ok(json!({
+    let mut out = json!({
         "schema": NPKG_PINNED_SPEC_MANIFEST_SCHEMA,
         "abi_id": manifest["abi_id"],
         "contract_id": manifest["contract_id"],
         "witness": witness,
         "symbol_receipts_blake3": bundle_b3,
         "symbols": sorted_symbols,
-    }))
+    });
+    if let Some(exec_hex) = manifest["text_blake3"].as_str() {
+        let valid = assert_hex32(exec_hex, "manifest.text_blake3")?;
+        out["expected_exec_text_blake3"] = Value::String(valid.to_string());
+    }
+    if let Some(art_hex) = manifest["so_blake3"].as_str() {
+        let valid = assert_hex32(art_hex, "manifest.so_blake3")?;
+        out["expected_artifact_blake3"] = Value::String(valid.to_string());
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Debug, Default)]

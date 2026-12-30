@@ -9,7 +9,7 @@ use core::net::{Ipv4Addr, SocketAddr};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use iroh::{EndpointAddr, EndpointId, RelayUrl, TransportAddr};
+use iroh::{EndpointAddr, EndpointId, TransportAddr};
 use noble_store_core::core::reject_duplicate_json_keys;
 use noble_store_core::fs_slot::{
     read_regular_file_nofollow_if_present, read_regular_file_nofollow_or_immutable_system_etc,
@@ -19,7 +19,7 @@ use serde::Deserialize;
 
 use crate::iroh_transport::{
     parse_bind_profile_flags, parse_bind_profile_flags_with_relay, parse_pinned_relay_url,
-    SecretKeyPresence, TransportBindProfile,
+    validate_peer_addr_for_profile, PinnedRelayUrl, SecretKeyPresence, TransportBindProfile,
 };
 
 /// Default system path for the Kiln/OnixOS Iroh fleet registry JSON.
@@ -54,37 +54,28 @@ pub struct FleetPeerRecord {
 }
 
 impl FleetPeerRecord {
-    /// Return the primary `EndpointId` for this peer (`endpoint_id`, then `kiln_endpoint_id`,
-    /// then `mantle_endpoint_id`).
+    /// Return the explicit UCM `endpoint_id` for this peer (never falls back to informational
+    /// `kiln_endpoint_id` or `mantle_endpoint_id` keys).
     #[must_use]
     pub fn primary_endpoint_id(&self) -> Option<EndpointId> {
         self.endpoint_id
-            .or(self.kiln_endpoint_id)
-            .or(self.mantle_endpoint_id)
     }
 
-    /// Collect all non-`None` `EndpointId`s registered for this peer.
+    /// Collect the explicit UCM `endpoint_id` for this peer (excluding informational
+    /// `kiln_endpoint_id` / `mantle_endpoint_id` cross-service metadata).
     #[must_use]
     pub fn endpoint_ids(&self) -> BTreeSet<EndpointId> {
         let mut out = BTreeSet::new();
         if let Some(id) = self.endpoint_id {
             let _ = out.insert(id);
         }
-        if let Some(id) = self.kiln_endpoint_id {
-            let _ = out.insert(id);
-        }
-        if let Some(id) = self.mantle_endpoint_id {
-            let _ = out.insert(id);
-        }
         out
     }
 
-    /// Return `true` iff `id` matches any `EndpointId` declared on this peer record.
+    /// Return `true` iff `id` matches the explicit UCM `endpoint_id` declared on this peer record.
     #[must_use]
     pub fn matches_endpoint_id(&self, id: &EndpointId) -> bool {
         self.endpoint_id.as_ref() == Some(id)
-            || self.kiln_endpoint_id.as_ref() == Some(id)
-            || self.mantle_endpoint_id.as_ref() == Some(id)
     }
 }
 
@@ -141,10 +132,10 @@ fn validate_fleet_ipv4(raw: &str, host: &str) -> Result<Ipv4Addr, String> {
     let ip: Ipv4Addr = raw.trim().parse().map_err(|e| {
         format!("{E_FLEET_REGISTRY_INVALID}: peer `{host}` invalid lan_ipv4 `{raw}`: {e}")
     })?;
-    if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+    if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() || ip.is_link_local() {
         return Err(format!(
-            "{E_FLEET_REGISTRY_INVALID}: peer `{host}` forbids unspecified/multicast/broadcast \
-             lan_ipv4 `{ip}`"
+            "{E_FLEET_REGISTRY_INVALID}: peer `{host}` forbids unspecified/multicast/broadcast/\
+             link-local lan_ipv4 `{ip}`"
         ));
     }
     Ok(ip)
@@ -153,8 +144,9 @@ fn validate_fleet_ipv4(raw: &str, host: &str) -> Result<Ipv4Addr, String> {
 fn validate_fleet_peer_wire(
     wire: FleetPeerRecordWire,
     seen_hosts: &mut BTreeSet<String>,
+    seen_endpoint_ids: &mut BTreeSet<EndpointId>,
 ) -> Result<FleetPeerRecord, String> {
-    let host = wire.host.trim().to_string();
+    let host = wire.host.trim().to_ascii_lowercase();
     if host.is_empty() {
         return Err(format!(
             "{E_FLEET_REGISTRY_INVALID}: peer entry has empty `host`"
@@ -176,6 +168,24 @@ fn validate_fleet_peer_wire(
             "{E_FLEET_REGISTRY_INVALID}: peer `{host}` declares zero EndpointIds"
         ));
     }
+    let mut peer_unique_ids = BTreeSet::new();
+    if let Some(id) = endpoint_id {
+        let _ = peer_unique_ids.insert(id);
+    }
+    if let Some(id) = kiln_endpoint_id {
+        let _ = peer_unique_ids.insert(id);
+    }
+    if let Some(id) = mantle_endpoint_id {
+        let _ = peer_unique_ids.insert(id);
+    }
+    for id in peer_unique_ids {
+        if !seen_endpoint_ids.insert(id) {
+            return Err(format!(
+                "{E_FLEET_REGISTRY_INVALID}: duplicate EndpointId `{id}` across distinct peers \
+                 (conflict on peer `{host}`)"
+            ));
+        }
+    }
     Ok(FleetPeerRecord {
         host,
         lan_ipv4,
@@ -189,7 +199,7 @@ fn build_peer_endpoint_addr(
     id: EndpointId,
     lan_ipv4: Ipv4Addr,
     udp_port: u16,
-    relay_url: Option<&RelayUrl>,
+    relay_url: Option<&PinnedRelayUrl>,
 ) -> Result<EndpointAddr, String> {
     if udp_port == 0 {
         return Err(format!(
@@ -198,7 +208,7 @@ fn build_peer_endpoint_addr(
     }
     let mut addr = EndpointAddr::new(id).with_ip_addr(SocketAddr::from((lan_ipv4, udp_port)));
     if let Some(url) = relay_url {
-        addr = addr.with_relay_url(url.clone());
+        addr = addr.with_relay_url(url.as_relay_url().clone());
     }
     Ok(addr)
 }
@@ -208,31 +218,29 @@ impl IrohFleetRegistry {
     /// (`MAX_FLEET_JSON_BYTES`) and duplicate JSON key rejection (permitting root-owned immutable
     /// `/etc/*` system symlinks such as OnixOS `/etc/kiln/iroh-fleet.json`).
     pub fn load_from_file(path: &Path) -> Result<Self, String> {
-        let bytes = match read_regular_file_nofollow_or_immutable_system_etc(
-            path,
-            MAX_FLEET_JSON_BYTES,
-        ) {
-            Ok(Some(raw)) => raw,
-            Ok(None) => {
-                return Err(format!(
-                    "{E_FLEET_REGISTRY_INVALID}: fleet registry `{}` not found",
-                    path.display()
-                ));
-            }
-            Err(ReadRegularFileError::SymlinkAttack(msg)) => {
-                return Err(format!(
+        let bytes =
+            match read_regular_file_nofollow_or_immutable_system_etc(path, MAX_FLEET_JSON_BYTES) {
+                Ok(Some(raw)) => raw,
+                Ok(None) => {
+                    return Err(format!(
+                        "{E_FLEET_REGISTRY_INVALID}: fleet registry `{}` not found",
+                        path.display()
+                    ));
+                }
+                Err(ReadRegularFileError::SymlinkAttack(msg)) => {
+                    return Err(format!(
                     "{E_FLEET_REGISTRY_INVALID}: symlink rejected for fleet registry `{}`: {msg}",
                     path.display()
                 ));
-            }
-            Err(ReadRegularFileError::Other) => {
-                return Err(format!(
-                    "{E_FLEET_REGISTRY_INVALID}: failed reading fleet registry `{}` within \
+                }
+                Err(ReadRegularFileError::Other) => {
+                    return Err(format!(
+                        "{E_FLEET_REGISTRY_INVALID}: failed reading fleet registry `{}` within \
                          {MAX_FLEET_JSON_BYTES} bytes",
-                    path.display()
-                ));
-            }
-        };
+                        path.display()
+                    ));
+                }
+            };
         Self::from_json_bytes(&bytes)
     }
 
@@ -256,9 +264,14 @@ impl IrohFleetRegistry {
             ));
         }
         let mut seen_hosts = BTreeSet::new();
+        let mut seen_endpoint_ids = BTreeSet::new();
         let mut peers = Vec::with_capacity(wire.peers.len());
         for peer_wire in wire.peers {
-            peers.push(validate_fleet_peer_wire(peer_wire, &mut seen_hosts)?);
+            peers.push(validate_fleet_peer_wire(
+                peer_wire,
+                &mut seen_hosts,
+                &mut seen_endpoint_ids,
+            )?);
         }
         Ok(Self {
             schema: wire.schema,
@@ -296,9 +309,9 @@ impl IrohFleetRegistry {
         &self,
         host: &str,
         udp_port: u16,
-        relay_url: Option<&RelayUrl>,
+        relay_url: Option<&PinnedRelayUrl>,
     ) -> Result<EndpointAddr, String> {
-        let target = host.trim();
+        let target = host.trim().to_ascii_lowercase();
         let Some(peer) = self.peers.iter().find(|p| p.host == target) else {
             return Err(format!(
                 "{E_FLEET_PEER_NOT_FOUND}: peer host `{target}` not found in fleet registry"
@@ -306,7 +319,7 @@ impl IrohFleetRegistry {
         };
         let Some(id) = peer.primary_endpoint_id() else {
             return Err(format!(
-                "{E_FLEET_REGISTRY_INVALID}: peer host `{target}` has no valid EndpointId"
+                "{E_FLEET_REGISTRY_INVALID}: peer host `{target}` has no explicit UCM endpoint_id"
             ));
         };
         build_peer_endpoint_addr(id, peer.lan_ipv4, udp_port, relay_url)
@@ -319,13 +332,13 @@ impl IrohFleetRegistry {
         &self,
         id: EndpointId,
         udp_port: u16,
-        relay_url: Option<&RelayUrl>,
+        relay_url: Option<&PinnedRelayUrl>,
     ) -> Result<EndpointAddr, String> {
         if let Some(peer) = self.peers.iter().find(|p| p.matches_endpoint_id(&id)) {
             return build_peer_endpoint_addr(id, peer.lan_ipv4, udp_port, relay_url);
         }
         if let Some(url) = relay_url {
-            return Ok(EndpointAddr::new(id).with_relay_url(url.clone()));
+            return Ok(EndpointAddr::new(id).with_relay_url(url.as_relay_url().clone()));
         }
         Err(format!(
             "{E_FLEET_PEER_NOT_FOUND}: EndpointId `{id}` not found in fleet registry and no \
@@ -350,6 +363,12 @@ pub fn parse_udp_port_flag(raw: &str, sub: &str) -> Result<u16, String> {
 pub fn parse_peer_addr_json_strict(raw: &str) -> Result<EndpointAddr, String> {
     let trimmed = raw.trim();
     let json_bytes = if trimmed.starts_with('{') {
+        if raw.len() > MAX_PEER_ADDR_JSON_BYTES {
+            return Err(format!(
+                "inline --peer-addr-json ({} bytes) exceeds cap {MAX_PEER_ADDR_JSON_BYTES}",
+                raw.len()
+            ));
+        }
         trimmed.as_bytes().to_vec()
     } else {
         let resolved = resolve_out_dir_path(Path::new(trimmed)).map_err(|e| e.to_string())?;
@@ -385,18 +404,38 @@ pub struct FleetClientPeerInput {
     pub peer_host: Option<String>,
     pub peer_id_raw: Option<String>,
     pub fleet_json_path: Option<PathBuf>,
-    pub udp_port: u16,
+    pub udp_port: Option<u16>,
     pub bind_addr_raw: Option<String>,
     pub has_secret_key: bool,
     pub allowed_peers: BTreeSet<EndpointId>,
     pub relay_url_raw: Option<String>,
 }
 
-/// Resolved remote peer [`EndpointAddr`] and validated client [`TransportBindProfile`].
+/// Resolved and profile-validated remote peer [`EndpointAddr`] and client [`TransportBindProfile`].
 #[derive(Clone, Debug)]
 pub struct ResolvedFleetClientTarget {
-    pub peer_addr: EndpointAddr,
-    pub bind_profile: TransportBindProfile,
+    peer_addr: EndpointAddr,
+    bind_profile: TransportBindProfile,
+}
+
+impl ResolvedFleetClientTarget {
+    /// Return the validated remote peer [`EndpointAddr`].
+    #[must_use]
+    pub fn peer_addr(&self) -> &EndpointAddr {
+        &self.peer_addr
+    }
+
+    /// Return the validated client [`TransportBindProfile`].
+    #[must_use]
+    pub fn bind_profile(&self) -> &TransportBindProfile {
+        &self.bind_profile
+    }
+
+    /// Consume into `(EndpointAddr, TransportBindProfile)`.
+    #[must_use]
+    pub fn into_parts(self) -> (EndpointAddr, TransportBindProfile) {
+        (self.peer_addr, self.bind_profile)
+    }
 }
 
 fn all_direct_ips_are_loopback(addr: &EndpointAddr) -> bool {
@@ -416,15 +455,14 @@ fn all_direct_ips_are_loopback(addr: &EndpointAddr) -> bool {
     saw_ip
 }
 
-fn resolve_client_peer_addr(
-    peer_addr_json: Option<String>,
-    peer_host: Option<String>,
-    peer_id_raw: Option<String>,
-    registry: Option<&IrohFleetRegistry>,
-    udp_port: u16,
-    relay_url: Option<&RelayUrl>,
+fn validate_client_flag_combinations(
+    peer_addr_json: Option<&str>,
+    peer_host: Option<&str>,
+    peer_id_raw: Option<&str>,
+    fleet_json_path: Option<&Path>,
+    udp_port: Option<u16>,
     sub: &str,
-) -> Result<EndpointAddr, String> {
+) -> Result<(), String> {
     let count = usize::from(peer_addr_json.is_some())
         + usize::from(peer_host.is_some())
         + usize::from(peer_id_raw.is_some());
@@ -440,6 +478,38 @@ fn resolve_client_peer_addr(
              `--peer-host`, or `--peer`"
         ));
     }
+    if fleet_json_path.is_some() && peer_addr_json.is_some() {
+        return Err(format!(
+            "conflicting flags for `{sub}`: `--fleet-json` cannot be combined with \
+             `--peer-addr-json`"
+        ));
+    }
+    if udp_port == Some(0) {
+        return Err(format!("invalid --port `0` for `{sub}`: must be >= 1"));
+    }
+    if udp_port.is_some() && peer_addr_json.is_some() {
+        return Err(format!(
+            "conflicting flags for `{sub}`: `--port` cannot be combined with `--peer-addr-json`"
+        ));
+    }
+    if udp_port.is_some() && peer_id_raw.is_some() && fleet_json_path.is_none() {
+        return Err(format!(
+            "conflicting flags for `{sub}`: `--port` cannot be combined with relay-only \
+             `--peer` without `--fleet-json`"
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_client_peer_addr(
+    peer_addr_json: Option<String>,
+    peer_host: Option<String>,
+    peer_id_raw: Option<String>,
+    registry: Option<&IrohFleetRegistry>,
+    udp_port: u16,
+    relay_url: Option<&PinnedRelayUrl>,
+    sub: &str,
+) -> Result<EndpointAddr, String> {
     if let Some(raw) = peer_addr_json {
         return parse_peer_addr_json_strict(&raw);
     }
@@ -462,15 +532,45 @@ fn resolve_client_peer_addr(
         return reg.resolve_peer_by_id(id, udp_port, relay_url);
     }
     if let Some(url) = relay_url {
-        return Ok(EndpointAddr::new(id).with_relay_url(url.clone()));
+        return Ok(EndpointAddr::new(id).with_relay_url(url.as_relay_url().clone()));
     }
     Err(format!(
         "`--peer <EndpointId>` requires `--fleet-json <PATH>` or `--relay-url <URL>` for `{sub}`"
     ))
 }
 
+fn build_client_bind_profile(
+    peer_addr: &EndpointAddr,
+    has_registry: bool,
+    relay_url_raw: Option<&str>,
+    bind_addr_raw: Option<&str>,
+    has_secret_key: bool,
+    allowed_peers: BTreeSet<EndpointId>,
+) -> Result<TransportBindProfile, String> {
+    if !has_registry && relay_url_raw.is_none() {
+        return parse_bind_profile_flags(bind_addr_raw, has_secret_key, allowed_peers);
+    }
+    let ephemeral_default = if relay_url_raw.is_none() && all_direct_ips_are_loopback(peer_addr) {
+        "127.0.0.1:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let effective_bind = bind_addr_raw.unwrap_or(ephemeral_default);
+    let key_presence = if has_secret_key {
+        SecretKeyPresence::Present
+    } else {
+        SecretKeyPresence::Absent
+    };
+    parse_bind_profile_flags_with_relay(
+        Some(effective_bind),
+        key_presence,
+        allowed_peers,
+        relay_url_raw,
+    )
+}
+
 /// Resolve CLI client peer target (`--peer-addr-json` | `--peer-host` | `--peer`) plus
-/// optional `--fleet-json` and `--relay-url` into a validated `(EndpointAddr, TransportBindProfile)`.
+/// optional `--fleet-json` and `--relay-url` into a validated [`ResolvedFleetClientTarget`].
 pub fn resolve_fleet_client_target(
     input: FleetClientPeerInput,
     sub: &str,
@@ -487,6 +587,15 @@ pub fn resolve_fleet_client_target(
         relay_url_raw,
     } = input;
 
+    validate_client_flag_combinations(
+        peer_addr_json.as_deref(),
+        peer_host.as_deref(),
+        peer_id_raw.as_deref(),
+        fleet_json_path.as_deref(),
+        udp_port,
+        sub,
+    )?;
+
     let relay_url = match relay_url_raw.as_deref() {
         Some(raw) => Some(parse_pinned_relay_url(raw)?),
         None => None,
@@ -495,40 +604,33 @@ pub fn resolve_fleet_client_target(
         Some(path) => Some(IrohFleetRegistry::load_from_file(path)?),
         None => None,
     };
-    if let Some(ref reg) = registry {
-        allowed_peers.extend(reg.all_allowed_endpoint_ids());
-    }
+    let effective_udp_port = udp_port.unwrap_or(DEFAULT_UCM_UDP_PORT);
     let peer_addr = resolve_client_peer_addr(
         peer_addr_json,
         peer_host,
         peer_id_raw,
         registry.as_ref(),
-        udp_port,
+        effective_udp_port,
         relay_url.as_ref(),
         sub,
     )?;
 
-    let bind_profile = if registry.is_none() && relay_url.is_none() {
-        parse_bind_profile_flags(bind_addr_raw.as_deref(), has_secret_key, allowed_peers)?
-    } else {
-        let ephemeral_default = if relay_url.is_none() && all_direct_ips_are_loopback(&peer_addr) {
-            "127.0.0.1:0"
-        } else {
-            "0.0.0.0:0"
-        };
-        let effective_bind = bind_addr_raw.as_deref().unwrap_or(ephemeral_default);
-        let key_presence = if has_secret_key {
-            SecretKeyPresence::Present
-        } else {
-            SecretKeyPresence::Absent
-        };
-        parse_bind_profile_flags_with_relay(
-            Some(effective_bind),
-            key_presence,
-            allowed_peers,
-            relay_url_raw.as_deref(),
-        )?
-    };
+    // Least-privilege target pinning (H4): if the caller passed explicit `--allow-peer`, keep
+    // strictly that explicit set (NEVER union the whole fleet). If `--allow-peer` was omitted
+    // and the peer resolved via `--fleet-json`, pin strictly to `{peer_addr.id}`.
+    if allowed_peers.is_empty() && registry.is_some() {
+        let _ = allowed_peers.insert(peer_addr.id);
+    }
+
+    let bind_profile = build_client_bind_profile(
+        &peer_addr,
+        registry.is_some(),
+        relay_url_raw.as_deref(),
+        bind_addr_raw.as_deref(),
+        has_secret_key,
+        allowed_peers,
+    )?;
+    validate_peer_addr_for_profile(&peer_addr, &bind_profile).map_err(|e| e.to_string())?;
     Ok(ResolvedFleetClientTarget {
         peer_addr,
         bind_profile,

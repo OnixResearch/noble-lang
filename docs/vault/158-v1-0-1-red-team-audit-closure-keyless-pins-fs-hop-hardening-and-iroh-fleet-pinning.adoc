@@ -1,0 +1,41 @@
+= Noble v1.0.1: Red-Team Audit Closure — Keyless Out-of-Band Pins, Hop-by-Hop `/etc/*` Hardening & Iroh Fleet Pinning
+:scope: noble
+:date: 2026-12-30
+:status: verified
+
+== Summary
+
+Following two independent red-team audits of `v1.0.0` (`9d0fc07c~1..4adac5ae`) against the 21-point Never-Regress checklist, all **15 findings (`5 HIGH`, `5 MEDIUM`, `5 LOW`)** were closed via shift-left type/protocol hardening and released as **`v1.0.1`**:
+
+* **H1 + M1 + L1 (`tools/noble-pack/src/verify_bundle.rs`):**
+  - Replaced raw booleans with closed enums `BundleAuthMode::{DevCiDefault, LmsPubkey, KeylessOutOfBandPins}` and `BundleReplayKernelMode::{SingleKernelNoStd, DualKernelConRon}`.
+  - Fixed `validate_admitted_witness_verdict` to honestly assert `independent_kernel_verified == Some(false)` under single-kernel `#![no_std]` replay (matching `docs/SCOPE_CARD.md §3`) and `Some(true)` strictly under `--require-con-ron <bin>`, plus exact `auth_mode` (`"lms_pubkey"` vs `"pinned_spec_id_zero_key"`).
+  - Added out-of-band `--crypto-pins` / `--parse-pins` flags (refusing `--keyless-pins` without `--require-admitted` or with `--pubkey`/`--allow-unreplayed-auth-only`, dropping `dev-ci-lms-pubkey.json` from keyless `required_files`, printing an honest keyless banner, fixing Gate 6d to assert `E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT`, and deleting the dead `--nld1-dir` flag).
+  - Added a real `noble-witness-check` + live `con-ron` E2E test (`21/21` `tools/noble-pack` tests PASS; `0` Octet findings).
+* **H2 (`crates/noble-tools/src/ucm_prove_test_cli.rs`):**
+  - Replaced `live_nostd_kernel_replayed: bool` in `ProveParetoPayload`/`ProveTxOutcome` with closed enum `ProveAuthOutcome::{StructuralUnadmitted, LiveAdmittedLmsProductionRelease, LiveAdmittedKeylessBlake3Pins}`, emitting structured `"auth_mode"` and distinct honest `UCM_PROVE_KEYLESS_ADMISSION_NOTE` (zero false LMS claim).
+* **H3 (`crates/noble-store-core/src/fs_slot.rs`):**
+  - Hardened `read_regular_file_nofollow_or_immutable_system_etc` to scan components via `symlink_metadata` first (missing non-symlink returns `Ok(None)`, non-`/etc/` symlink returns `SymlinkAttack`), resolve `/etc/*` symlinks hop-by-hop (`<= 16` hops, dangling/cycle -> `SymlinkAttack`) verifying root-owned immutable directories (`uid == 0 && (mode & 0o022) == 0`, honoring sticky `01775` `/nix/store`) and root-owned symlinks (`uid == 0`) at every hop, confine canonical targets to `/etc/`, `/nix/store/`, or `/mantle/store/`, and read bounded bytes from the `O_NOFOLLOW | O_NONBLOCK` `fstat`-checked fd.
+* **M5 (`crates/noble-pcc-elf-core`, `crates/noble-witness-check`, `crates/noble-tools`, `crates/noble-embed`):**
+  - Eliminated untrusted header digest self-echo in `crates/noble-witness-check/src/npkg_v3.rs`: extended Verus-verified `noble-pinned-spec-manifest/v2` (`wc_pin_ssa_core.rs`, `PinnedSpecPolicy`) with optional top-level non-zero 64-hex `"expected_exec_text_blake3"` and `"expected_artifact_blake3"` pins, emitted by `build_spec_pins_manifest` and passed directly to `ProofReplayWithOptionalPins` (1-byte ELF64 payload tamper or missing top-level pins fail closed with `E_NPKG_V3_ARTIFACT_BINDING_MISMATCH` / `E_NPKG_V3_UNAUTHENTICATED`).
+* **H4 + H5 + M2 + M3 + M4 + L3 + L4 + L5 (`tools/noble-iroh-store/`):**
+  - Client `--allow-peer` is never widened by `--fleet-json` (when omitted, pins strictly to `{peer_addr.id}`); rejects `--fleet-json` + `--peer-addr-json` and conflicting `--port`; returns private-field validated `ResolvedFleetClientTarget`; caps inline `{...}` `--peer-addr-json` at 64 KiB; adds `--help` to `ucm-pull`/`ucm-push`.
+  - `ucm-daemon` loads `secret_key_file` first, excludes `self_id` via `allowed_endpoint_ids_excluding` (failing closed on 0 remote peers), restricts UCM allowlisting strictly to explicit `endpoint_id` (no cross-service `kiln`/`mantle` sweep), rejects duplicate `EndpointId`s and case-variant hostnames, and rejects `--fleet-json` without `--bind-addr` + `--secret-key-file`.
+  - Added `PinnedRelayUrl` private-constructor newtype (rejecting non-loopback `http://`, userinfo/query/fragment, forbidden/link-local IPs, and public `*.iroh.network`/`*.iroh.link`/`*.n0.computer` relays; normalizing trailing DNS root dot) and link-local rejection in `validate_authenticated_transport_addrs`.
+  - Collapsed duplicated allowlist locks to ONE shared `LiveAllowedPeers` (`Arc<RwLock<BTreeSet<EndpointId>>>`), separated a 2s bounded `pre_auth_sem` from post-auth `conn_sem`, and wired connection-scoped `RevocationSignal` + under-lock re-authorization in `verify_and_commit_push_under_lock`.
+* **L2 (`workflows/noble-v1-release-gate.ncl`, `README.md`):**
+  - Wired `ucm_prove_test_cli_e2e` into Stage 2 of `workflows/noble-v1-release-gate.ncl` and updated `README.md` to disclose the `533`-LOC audited OS syscall shell inline and distinguish `nix eval` flake surface checks from per-proof triple-kernel Lean 4.35 certification.
+
+== Verification Receipts
+
+* `cargo --offline xtask verify-verus`: **PASS** (`16,277` verified items across 6 Verus crates, `0` errors, `7,406/7,406` obligations & reviewed-property pins).
+* `cargo --offline xtask check-tcb-hygiene`: **23/23 PASS** (`0` unverified Rust TCB LOC).
+* `cargo --offline xtask ratchet-scorecard --check-monotonic-against origin/main`: **25/25 PASS** (`0` unclaimed headroom).
+* `cargo run --offline -p noble-ci-gates -- check-tcb-rule-ledger`: **PASS** (`31` rules, `84` symbols, `111` tests, `58` bedrock files).
+* `cargo --offline xtask readme --check`: **18/18 PASS**; `vein --scorecard .`: `0` line-packing violations.
+* Tests: `noble-store-core` (`185/185`), `noble-witness-check` (`45/45`), `noble-tools ucm_prove_test_cli_e2e` (`11/11`), `noble-pack` (`21/21` incl. live `noble-witness-check` + `con-ron`), `noble-iroh-store` (`33/33` + `ucm_ops_lan_execd_e2e` + `ucm_execd_tailscale_integration_e2e`).
+* Live `aspen3` `v1.0.1` release binaries (`noble` SHA-256 `319034c89458764433dc548a9ae12f1a306908c6fe9424663145bc5b821d6f91`, `noble-iroh-store` SHA-256 `45d7091dd18d03a1503be3122878400ef48ad8cfef1d7c64232be12f9b5c366d`) passed live LAN QUIC smoke test against real `/etc/kiln/iroh-fleet.json` (`allowed_peer_count: 6` = 5 UCM fleet `endpoint_id`s + test client, zero cross-service keys; both ALPNs on ONE UDP port; `bao_verified: true`; `cache_hit: true`; rogue rejected `E_TRANSPORT_PEER_UNAUTHORIZED (code 4)`).
+
+== Upstream Friction
+
+Upstream Friction: none

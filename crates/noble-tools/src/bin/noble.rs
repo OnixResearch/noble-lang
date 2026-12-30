@@ -2156,6 +2156,8 @@ struct RawPinnedSpecManifestV2 {
     symbol_receipts_blake3: Option<String>,
     abi_id: Option<String>,
     contract_id: Option<String>,
+    expected_exec_text_blake3: Option<String>,
+    expected_artifact_blake3: Option<String>,
     symbols: BTreeMap<String, RawPinnedSymbolV2>,
 }
 
@@ -2240,6 +2242,8 @@ fn parse_pinned_spec_manifest_v2_strict(raw_json: &str) -> Result<ValidatedManif
         symbol_receipts_blake3,
         abi_id,
         contract_id,
+        expected_exec_text_blake3,
+        expected_artifact_blake3,
         symbols,
     } = decoded;
 
@@ -2277,6 +2281,18 @@ fn parse_pinned_spec_manifest_v2_strict(raw_json: &str) -> Result<ValidatedManif
         .as_deref()
         .map(|h| decode_canonical_lower_hex32(h, "pinned_spec_manifest.contract_id"))
         .transpose()?;
+    if let Some(h) = expected_exec_text_blake3.as_deref() {
+        let d = decode_canonical_lower_hex32(h, "pinned_spec_manifest.expected_exec_text_blake3")?;
+        ensure_cli_ok(d != [0u8; 32], "E_NPKG_PINNED_SPEC_INVALID", || {
+            "pinned_spec_manifest.expected_exec_text_blake3 must be non-zero".to_string()
+        })?;
+    }
+    if let Some(h) = expected_artifact_blake3.as_deref() {
+        let d = decode_canonical_lower_hex32(h, "pinned_spec_manifest.expected_artifact_blake3")?;
+        ensure_cli_ok(d != [0u8; 32], "E_NPKG_PINNED_SPEC_INVALID", || {
+            "pinned_spec_manifest.expected_artifact_blake3 must be non-zero".to_string()
+        })?;
+    }
     let witness_mode = match (witness.as_deref(), symbol_receipts_blake3.as_deref()) {
         (None, None) => ManifestWitnessMode::SymbolReceiptsUnpinnedBundle,
         (Some("none"), None) => ManifestWitnessMode::BytesOnly,
