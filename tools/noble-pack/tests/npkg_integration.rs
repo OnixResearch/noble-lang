@@ -472,15 +472,17 @@ fn test_live_noble_exec_bench_parity_and_tamper_controls() {
     tiny_cmd
         .env("NIX_HARDENING_ENABLE", "")
         .args([
-            "-O2",
+            "-Os",
             "-fPIC",
             "-nostdlib",
             "-static",
             // Even an aligned(1) function can get a 16-byte section alignment
-            // from its inner loop. Don't let ld insert multi-byte NOPs between
-            // the symbols: the package allows only single-byte NOP/INT3 fill.
+            // from its inner loop under -O2 (GCC 16 emits multi-byte `nopl`).
+            // -Os + align=1 keeps zero multi-byte padding between symbols.
             "-falign-functions=1",
             "-falign-loops=1",
+            "-falign-jumps=1",
+            "-falign-labels=1",
             "-fno-stack-protector",
             "-Wl,--build-id=none",
             "-Wl,-z,noexecstack",

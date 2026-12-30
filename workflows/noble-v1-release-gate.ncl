@@ -154,6 +154,7 @@ in
         cargo test --offline -p noble-lower --test shared_ra_tests --test vc_cert_solver_tests >&2
         cargo test --offline -p noble-store-core >&2
         cargo test --offline -p noble-tools --test ucm_cli_e2e >&2
+        cargo test --offline --manifest-path tools/noble-pack/Cargo.toml >&2
         cargo test --offline --manifest-path tools/noble-iroh-store/Cargo.toml --test ucm_iroh_p2p_e2e --test ucm_cache_sync_e2e --test ucm_remote_compute_e2e --test ucm_ops_lan_execd_e2e --test ucm_quic_scale_soak_e2e --test ucm_execd_tailscale_integration_e2e --test ucm_iroh_native_multiplex_e2e >&2
         printf 'diff-fuzz-gate-ok\n'
       "%,
