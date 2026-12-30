@@ -320,6 +320,16 @@ fn validate_proof_entries(
                 ),
             ));
         }
+        if entry.abi_id() != baseline.abi_id.as_bytes() {
+            return Err(cutoff_err(
+                E_UCM_CUTOFF_ABI_MISMATCH,
+                format!(
+                    "proof entry `{}` abi_id disagrees with baseline `{}`",
+                    entry.symbol_name(),
+                    baseline.abi_id.to_hex()
+                ),
+            ));
+        }
         if entry.isa_profile() != baseline.isa_profile {
             return Err(cutoff_err(
                 E_UCM_CUTOFF_ISA_MISMATCH,

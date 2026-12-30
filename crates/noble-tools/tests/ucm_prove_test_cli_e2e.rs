@@ -26,7 +26,7 @@ use noble_store_core::core::Blake3Hex32;
 use noble_tools::ucm_cache_cli::{
     PROOF_CACHE_ROOT_FILENAME, UCM_CACHE_GET_SCHEMA_V1, UCM_CACHE_STATS_SCHEMA_V1,
 };
-use noble_tools::ucm_cli::{E_NUCM_AMBIGUOUS_HASH, E_NUCM_STORE, E_NUCM_USAGE};
+use noble_tools::ucm_cli::{E_NUCM_AMBIGUOUS_HASH, E_NUCM_IO, E_NUCM_STORE, E_NUCM_USAGE};
 use noble_tools::ucm_cutoff_cli::UCM_CUTOFF_CHECK_SCHEMA_V1;
 use noble_tools::ucm_propagate_cli::UCM_RESOLVE_SCHEMA_V1;
 use noble_tools::ucm_prove_test_cli::{
@@ -37,7 +37,10 @@ use noble_tools::ucm_prove_test_cli::{
 use noble_verify_core::lean_kernel_nostd::{
     checkpoint_base_env, BaseCheckpointRoots, KernelCheckLimits,
 };
-use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
+use noble_verify_core::npkg_core::{
+    NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode, NFAT_PAYLOAD_HEADER_SIZE,
+    NFAT_PAYLOAD_MAGIC, NFAT_SLICE_RECORD_SIZE,
+};
 use noble_verify_ext::encode_delta_from_text_export;
 use noble_verify_ext::npkg_v3_builder::{
     build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol,
@@ -1503,4 +1506,698 @@ fn ucm_prove_stack_mismatch_unfrozen_term_and_sibling_aliases_atomicity() {
     assert_eq!(fs::read_to_string(&head3_file).expect("head3"), orig_head3);
     assert!(!store3_dir.join(PROOF_CACHE_ROOT_FILENAME).exists());
     assert!(!store3_dir.join("world_root.hex").exists());
+}
+
+fn build_mock_elf64(e_machine: u16, code: &[u8]) -> Vec<u8> {
+    let text_off = 4096usize;
+    let mut elf = vec![0u8; text_off + code.len()];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2;
+    elf[5] = 1;
+    elf[6] = 1;
+    elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+    elf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[24..32].copy_from_slice(&(text_off as u64).to_le_bytes());
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    elf[56..58].copy_from_slice(&2u16.to_le_bytes());
+    let p0 = 64usize;
+    elf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
+    elf[p0 + 4..p0 + 8].copy_from_slice(&4u32.to_le_bytes());
+    elf[p0 + 32..p0 + 40].copy_from_slice(&176u64.to_le_bytes());
+    elf[p0 + 40..p0 + 48].copy_from_slice(&176u64.to_le_bytes());
+    elf[p0 + 48..p0 + 56].copy_from_slice(&4096u64.to_le_bytes());
+    let p1 = p0 + 56;
+    let clen = code.len() as u64;
+    elf[p1..p1 + 4].copy_from_slice(&1u32.to_le_bytes());
+    elf[p1 + 4..p1 + 8].copy_from_slice(&5u32.to_le_bytes());
+    elf[p1 + 8..p1 + 16].copy_from_slice(&(text_off as u64).to_le_bytes());
+    elf[p1 + 16..p1 + 24].copy_from_slice(&(text_off as u64).to_le_bytes());
+    elf[p1 + 24..p1 + 32].copy_from_slice(&(text_off as u64).to_le_bytes());
+    elf[p1 + 32..p1 + 40].copy_from_slice(&clen.to_le_bytes());
+    elf[p1 + 40..p1 + 48].copy_from_slice(&clen.to_le_bytes());
+    elf[p1 + 48..p1 + 56].copy_from_slice(&4096u64.to_le_bytes());
+    elf[text_off..text_off + code.len()].copy_from_slice(code);
+    elf
+}
+
+fn build_nfat_payload(slices: &[(NpkgCoreIsaProfile, &[u8])]) -> Vec<u8> {
+    let dir_end = NFAT_PAYLOAD_HEADER_SIZE + slices.len() * NFAT_SLICE_RECORD_SIZE;
+    let mut out = vec![0u8; dir_end];
+    out[0..8].copy_from_slice(&NFAT_PAYLOAD_MAGIC);
+    out[8..12].copy_from_slice(&(slices.len() as u32).to_le_bytes());
+    for (idx, &(profile, bytes)) in slices.iter().enumerate() {
+        let off = out.len().div_ceil(16) * 16;
+        out.resize(off, 0);
+        out.extend_from_slice(bytes);
+        let rec = NFAT_PAYLOAD_HEADER_SIZE + idx * NFAT_SLICE_RECORD_SIZE;
+        out[rec..rec + 4].copy_from_slice(&profile.wire_id().to_le_bytes());
+        out[rec + 8..rec + 16].copy_from_slice(&(off as u64).to_le_bytes());
+        out[rec + 16..rec + 24].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+        out[rec + 32..rec + 64].copy_from_slice(blake3::hash(bytes).as_bytes());
+    }
+    out
+}
+
+#[test]
+fn ucm_prove_multi_symbol_heterogeneous_stack_and_fat_cross_isa_resolve() {
+    let dir = TempDirGuard::create("ucm_prove_multi_fat");
+    let store_dir = dir.path().join("store");
+    let store_s = store_dir.to_str().expect("utf8 store");
+    let nssa_multi = dir.path().join("multi.nssa");
+    let nssa_fat = dir.path().join("fat.nssa");
+    fs::write(&nssa_multi, NSSA_PURE_MIX).expect("write multi.nssa");
+    fs::write(&nssa_fat, NSSA_ADD_3SLOT).expect("write fat.nssa");
+
+    let _ = run_ucm_json_ok(&["init", "--store", store_s, "--json"]);
+
+    // 1. Multi-symbol SingleIsa container with heterogeneous stack bounds (64 vs 128).
+    let (host_isa, host_machine) = host_isa_profile();
+    let sym0_code = [0x90u8, 0x90, 0x90, 0xc3];
+    let sym1_code = [0x90u8, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xc3];
+    let mut multi_exec = Vec::with_capacity(sym0_code.len() + sym1_code.len());
+    multi_exec.extend_from_slice(&sym0_code);
+    multi_exec.extend_from_slice(&sym1_code);
+    let multi_elf = build_mock_elf64(host_machine, &multi_exec);
+    let multi_spec = Blake3Hex32::of_bytes(b"spec:multi_hetero_stack");
+    let multi_contract = Blake3Hex32::of_bytes(b"contract:multi_hetero_stack");
+    let multi_abi = Blake3Hex32::of_bytes(b"abi:multi_hetero_stack");
+    let nld1_small = build_minimal_nld1_delta("Noble.ProveCli.MultiSmall");
+    let nld1_large = build_minimal_nld1_delta("Noble.ProveCli.MultiLarge");
+    let multi_syms = [
+        NpkgV3BuildSymbol {
+            name: "sym_small",
+            exec_offset: 0,
+            size_bytes: sym0_code.len() as u32,
+            stack_bound_bytes: 64,
+            isa_profile: host_isa,
+            spec_id: *multi_spec.as_bytes(),
+            target_root: "Noble.ProveCli.MultiSmall",
+            nld1_bytes: &nld1_small,
+        },
+        NpkgV3BuildSymbol {
+            name: "sym_large",
+            exec_offset: sym0_code.len() as u32,
+            size_bytes: sym1_code.len() as u32,
+            stack_bound_bytes: 128,
+            isa_profile: host_isa,
+            spec_id: *multi_spec.as_bytes(),
+            target_root: "Noble.ProveCli.MultiLarge",
+            nld1_bytes: &nld1_large,
+        },
+    ];
+    let multi_npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: *multi_spec.as_bytes(),
+        contract_id: *multi_contract.as_bytes(),
+        abi_id: *multi_abi.as_bytes(),
+        metadata_bytes: b"multi-hetero",
+        exec_text_bytes: &multi_exec,
+        payload_bytes: &multi_elf,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &multi_syms,
+    })
+    .expect("build multi-symbol .npkg v3");
+
+    let multi_npkg_path = dir.path().join("multi.npkg");
+    let nld1_small_path = dir.path().join("small.nld1");
+    let nld1_large_path = dir.path().join("large.nld1");
+    fs::write(&multi_npkg_path, &multi_npkg).expect("write multi.npkg");
+    fs::write(&nld1_small_path, &nld1_small).expect("write small.nld1");
+    fs::write(&nld1_large_path, &nld1_large).expect("write large.nld1");
+
+    let multi_spec_hex = multi_spec.to_hex();
+    let _ = run_ucm_json_ok(&[
+        "add",
+        nssa_multi.to_str().expect("utf8"),
+        "--as",
+        "math.multi",
+        "--store",
+        store_s,
+        "--spec-id",
+        &multi_spec_hex,
+        "--json",
+    ]);
+
+    // Prove symbol 0 (stack=64, step=200) and symbol 1 (stack=128, step=100) cleanly!
+    let p_small = run_ucm_json_ok(&[
+        "prove",
+        "math.multi",
+        "--store",
+        store_s,
+        "--npkg",
+        multi_npkg_path.to_str().expect("utf8"),
+        "--proof-nld1",
+        nld1_small_path.to_str().expect("utf8"),
+        "--isa",
+        host_isa.as_str(),
+        "--step-bound",
+        "200",
+        "--stack-bytes",
+        "64",
+        "--nanoda-stack",
+        "8388608",
+        "--con-ron-verified",
+        "true",
+        "--leanchecker-verified",
+        "true",
+        "--json",
+    ]);
+    assert_eq!(p_small["pareto_admission_tier"], "structural_unadmitted");
+    assert_eq!(p_small["execution_admitted"], false);
+
+    let p_large = run_ucm_json_ok(&[
+        "prove",
+        "math.multi",
+        "--store",
+        store_s,
+        "--npkg",
+        multi_npkg_path.to_str().expect("utf8"),
+        "--proof-nld1",
+        nld1_large_path.to_str().expect("utf8"),
+        "--isa",
+        host_isa.as_str(),
+        "--step-bound",
+        "100",
+        "--stack-bytes",
+        "128",
+        "--nanoda-stack",
+        "8388608",
+        "--con-ron-verified",
+        "true",
+        "--leanchecker-verified",
+        "true",
+        "--json",
+    ]);
+    assert_eq!(p_large["pareto_admission_tier"], "structural_unadmitted");
+    assert_eq!(p_large["execution_admitted"], false);
+
+    // Mismatched stack for large symbol (64 vs 128) MUST fail closed.
+    let bad_stack = run_ucm(&[
+        "prove",
+        "math.multi",
+        "--store",
+        store_s,
+        "--npkg",
+        multi_npkg_path.to_str().expect("utf8"),
+        "--proof-nld1",
+        nld1_large_path.to_str().expect("utf8"),
+        "--isa",
+        host_isa.as_str(),
+        "--step-bound",
+        "100",
+        "--stack-bytes",
+        "64",
+        "--nanoda-stack",
+        "8388608",
+        "--con-ron-verified",
+        "true",
+        "--leanchecker-verified",
+        "true",
+    ]);
+    assert!(!bad_stack.status.success());
+    assert!(String::from_utf8_lossy(&bad_stack.stderr).contains("E_NPC1_INVALID_NPKG"));
+
+    // Resolve under tight stack budget (64) selects sym_small; under 128 selects sym_large.
+    let res_64 = run_ucm_json_ok(&[
+        "resolve",
+        "math.multi",
+        "--store",
+        store_s,
+        "--isa",
+        host_isa.as_str(),
+        "--max-stack",
+        "64",
+        "--allow-unadmitted-diagnostic",
+        "--json",
+    ]);
+    assert_eq!(res_64["unadmitted_fallback"]["metrics"]["stack_bytes"], 64);
+    assert_eq!(res_64["unadmitted_fallback"]["metrics"]["step_bound"], 200);
+    assert_eq!(res_64["execution_admitted"], false);
+
+    let res_128 = run_ucm_json_ok(&[
+        "resolve",
+        "math.multi",
+        "--store",
+        store_s,
+        "--isa",
+        host_isa.as_str(),
+        "--max-stack",
+        "128",
+        "--allow-unadmitted-diagnostic",
+        "--json",
+    ]);
+    assert_eq!(res_128["unadmitted_fallback"]["metrics"]["stack_bytes"], 128);
+    assert_eq!(res_128["unadmitted_fallback"]["metrics"]["step_bound"], 100);
+    assert_eq!(res_128["execution_admitted"], false);
+
+    // 2. FatMultiIsa container with cross-ISA `aarch64-neon` proved on x86_64 host.
+    let x86_code = [0x90u8, 0x90, 0x90, 0xc3];
+    let a64_code = [0x1fu8, 0x20, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6];
+    let a64_offset = 16usize;
+    let mut fat_exec = vec![0u8; a64_offset + a64_code.len()];
+    fat_exec[..x86_code.len()].copy_from_slice(&x86_code);
+    fat_exec[a64_offset..].copy_from_slice(&a64_code);
+    let x86_elf = build_mock_elf64(62, &x86_code);
+    let a64_elf = build_mock_elf64(183, &a64_code);
+    let fat_payload = build_nfat_payload(&[
+        (NpkgCoreIsaProfile::X86_64Baseline, &x86_elf),
+        (NpkgCoreIsaProfile::Aarch64Neon, &a64_elf),
+    ]);
+    let fat_spec = Blake3Hex32::of_bytes(b"spec:fat_cross_isa");
+    let fat_contract = Blake3Hex32::of_bytes(b"contract:fat_cross_isa");
+    let fat_abi = Blake3Hex32::of_bytes(b"abi:fat_cross_isa");
+    let fat_x86_nld1 = build_minimal_nld1_delta("Noble.ProveCli.FatX86");
+    let fat_a64_nld1 = build_minimal_nld1_delta("Noble.ProveCli.FatA64");
+    let fat_syms = [
+        NpkgV3BuildSymbol {
+            name: "fat_kernel",
+            exec_offset: 0,
+            size_bytes: x86_code.len() as u32,
+            stack_bound_bytes: 64,
+            isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
+            spec_id: *fat_spec.as_bytes(),
+            target_root: "Noble.ProveCli.FatX86",
+            nld1_bytes: &fat_x86_nld1,
+        },
+        NpkgV3BuildSymbol {
+            name: "fat_kernel",
+            exec_offset: a64_offset as u32,
+            size_bytes: a64_code.len() as u32,
+            stack_bound_bytes: 96,
+            isa_profile: NpkgCoreIsaProfile::Aarch64Neon,
+            spec_id: *fat_spec.as_bytes(),
+            target_root: "Noble.ProveCli.FatA64",
+            nld1_bytes: &fat_a64_nld1,
+        },
+    ];
+    let fat_npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::FatMultiIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: *fat_spec.as_bytes(),
+        contract_id: *fat_contract.as_bytes(),
+        abi_id: *fat_abi.as_bytes(),
+        metadata_bytes: b"fat-cross-isa",
+        exec_text_bytes: &fat_exec,
+        payload_bytes: &fat_payload,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &fat_syms,
+    })
+    .expect("build FatMultiIsa .npkg v3");
+
+    let fat_npkg_path = dir.path().join("fat.npkg");
+    let fat_a64_nld1_path = dir.path().join("fat_a64.nld1");
+    fs::write(&fat_npkg_path, &fat_npkg).expect("write fat.npkg");
+    fs::write(&fat_a64_nld1_path, &fat_a64_nld1).expect("write fat_a64.nld1");
+
+    let fat_spec_hex = fat_spec.to_hex();
+    let fat_abi_hex = fat_abi.to_hex();
+    let expected_fat_npkg_hex = Blake3Hex32::of_bytes(&fat_npkg).to_hex();
+    let expected_a64_nld1_hex = Blake3Hex32::of_bytes(&fat_a64_nld1).to_hex();
+
+    let fat_added = run_ucm_json_ok(&[
+        "add",
+        nssa_fat.to_str().expect("utf8"),
+        "--as",
+        "math.fat",
+        "--store",
+        store_s,
+        "--spec-id",
+        &fat_spec_hex,
+        "--json",
+    ]);
+    let fat_dag_root = fat_added["dag_root"].as_str().expect("dag_root").to_string();
+
+    let fat_proved = run_ucm_json_ok(&[
+        "prove",
+        "math.fat",
+        "--store",
+        store_s,
+        "--npkg",
+        fat_npkg_path.to_str().expect("utf8"),
+        "--proof-nld1",
+        fat_a64_nld1_path.to_str().expect("utf8"),
+        "--isa",
+        "aarch64-neon",
+        "--step-bound",
+        "150",
+        "--stack-bytes",
+        "96",
+        "--nanoda-stack",
+        "8388608",
+        "--con-ron-verified",
+        "true",
+        "--leanchecker-verified",
+        "true",
+        "--json",
+    ]);
+    assert_eq!(fat_proved["isa_tag"], "aarch64-neon");
+    assert_eq!(fat_proved["npkg_v3_blob"], expected_fat_npkg_hex);
+    assert_eq!(fat_proved["proof_nld1_blob"], expected_a64_nld1_hex);
+    assert_eq!(fat_proved["pareto_admission_tier"], "structural_unadmitted");
+    assert_eq!(fat_proved["execution_admitted"], false);
+    let note = fat_proved["admission_note"]
+        .as_str()
+        .expect("admission_note");
+    assert!(note.contains("spec_id/abi_id/isa/nld1"), "note={note}");
+    assert!(note.contains("caller-supplied NPC1 metadata"), "note={note}");
+
+    let fat_resolve = run_ucm_json_ok(&[
+        "resolve",
+        "math.fat",
+        "--store",
+        store_s,
+        "--isa",
+        "aarch64-neon",
+        "--allow-unadmitted-diagnostic",
+        "--json",
+    ]);
+    assert_eq!(fat_resolve["schema"], UCM_RESOLVE_SCHEMA_V1);
+    assert_eq!(fat_resolve["admission_tier"], "structural_unadmitted");
+    assert_eq!(fat_resolve["proof_admitted"], false);
+    assert_eq!(fat_resolve["execution_admitted"], false);
+    assert_eq!(
+        fat_resolve["unadmitted_fallback"]["npkg_blob_blake3"],
+        expected_fat_npkg_hex
+    );
+    assert_eq!(
+        fat_resolve["unadmitted_fallback"]["metrics"]["stack_bytes"],
+        96
+    );
+    assert_eq!(
+        fat_resolve["unadmitted_fallback"]["metrics"]["step_bound"],
+        150
+    );
+
+    let fat_cache = run_ucm_json_ok(&[
+        "cache-get",
+        "--store",
+        store_s,
+        "--kind",
+        "proof",
+        "--dag-root",
+        &fat_dag_root,
+        "--spec-id",
+        &fat_spec_hex,
+        "--abi-id",
+        &fat_abi_hex,
+        "--checker-id",
+        DEFAULT_UCM_PROVE_CHECKER_ID,
+        "--isa",
+        "aarch64-neon",
+        "--json",
+    ]);
+    assert_eq!(fat_cache["schema"], UCM_CACHE_GET_SCHEMA_V1);
+    assert_eq!(fat_cache["found"], true);
+    assert_eq!(
+        fat_cache["entry"]["payload"]["npkg_v3_blob"],
+        expected_fat_npkg_hex
+    );
+    assert_eq!(
+        fat_cache["entry"]["payload"]["proof_nld1_blob"],
+        expected_a64_nld1_hex
+    );
+    assert_eq!(fat_cache["entry"]["payload"]["proven_stack_bytes"], 96);
+    assert_eq!(fat_cache["execution_admitted"], false);
+}
+
+#[cfg(unix)]
+struct DirModeGuard {
+    path: PathBuf,
+    restore_mode: u32,
+}
+
+#[cfg(unix)]
+impl DirModeGuard {
+    fn set_mode(path: PathBuf, temp_mode: u32, restore_mode: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(temp_mode))
+            .expect("set temp dir permissions");
+        Self { path, restore_mode }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DirModeGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.restore_mode));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ucm_prove_step3_branch_write_failure_rolls_back_world_and_cache_roots() {
+    let dir = TempDirGuard::create("ucm_prove_rollback");
+    let store_dir = dir.path().join("store");
+    let store_s = store_dir.to_str().expect("utf8 store");
+    let nssa1 = dir.path().join("k1.nssa");
+    let nssa2 = dir.path().join("k2.nssa");
+    fs::write(&nssa1, NSSA_PURE_MIX).expect("write k1.nssa");
+    fs::write(&nssa2, NSSA_ADD_3SLOT).expect("write k2.nssa");
+
+    let fix1 = build_structural_npkg_fixture("rb_one", 64);
+    let npkg1 = dir.path().join("k1.npkg");
+    let nld1 = dir.path().join("k1.nld1");
+    fs::write(&npkg1, &fix1.npkg_bytes).expect("write k1.npkg");
+    fs::write(&nld1, &fix1.nld1_bytes).expect("write k1.nld1");
+    let spec1_hex = fix1.spec_id.to_hex();
+
+    let fix2 = build_structural_npkg_fixture("rb_two", 128);
+    let npkg2 = dir.path().join("k2.npkg");
+    let nld2 = dir.path().join("k2.nld1");
+    fs::write(&npkg2, &fix2.npkg_bytes).expect("write k2.npkg");
+    fs::write(&nld2, &fix2.nld1_bytes).expect("write k2.nld1");
+    let spec2_hex = fix2.spec_id.to_hex();
+
+    let _ = run_ucm_json_ok(&["init", "--store", store_s, "--json"]);
+    let _ = run_ucm_json_ok(&[
+        "add",
+        nssa1.to_str().expect("utf8"),
+        "--as",
+        "math.rb1",
+        "--store",
+        store_s,
+        "--spec-id",
+        &spec1_hex,
+        "--json",
+    ]);
+
+    let branches_dir = store_dir.join("ucm-branches");
+    let head_file = branches_dir.join("main.head");
+    let cache_root_file = store_dir.join(PROOF_CACHE_ROOT_FILENAME);
+    let world_root_file = store_dir.join("world_root.hex");
+    let orig_head = fs::read_to_string(&head_file).expect("read orig head");
+    assert!(!cache_root_file.exists());
+    assert!(!world_root_file.exists());
+
+    // Case A: neither world_root.hex nor ucm-proof-cache.root existed before -> both removed!
+    {
+        let _ro_guard = DirModeGuard::set_mode(branches_dir.clone(), 0o500, 0o700);
+        let out = run_ucm(&[
+            "prove",
+            "math.rb1",
+            "--store",
+            store_s,
+            "--npkg",
+            npkg1.to_str().expect("utf8"),
+            "--proof-nld1",
+            nld1.to_str().expect("utf8"),
+            "--isa",
+            fix1.isa_tag,
+            "--step-bound",
+            "370",
+            "--stack-bytes",
+            "64",
+            "--nanoda-stack",
+            "8388608",
+            "--con-ron-verified",
+            "true",
+            "--leanchecker-verified",
+            "true",
+        ]);
+        assert!(!out.status.success(), "read-only ucm-branches/ must fail prove");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(E_NUCM_IO), "expected {E_NUCM_IO}, stderr={stderr}");
+    }
+    assert_eq!(fs::read_to_string(&head_file).expect("head after A"), orig_head);
+    assert!(
+        !world_root_file.exists(),
+        "world_root.hex must be rolled back (removed) on Step-3 failure"
+    );
+    assert!(
+        !cache_root_file.exists(),
+        "ucm-proof-cache.root must be rolled back (removed) on Step-3 failure"
+    );
+
+    // Case B: BOTH roots already existed before -> restored to exact pre-call hex digests!
+    let _ = run_ucm_json_ok(&[
+        "prove",
+        "math.rb1",
+        "--store",
+        store_s,
+        "--npkg",
+        npkg1.to_str().expect("utf8"),
+        "--proof-nld1",
+        nld1.to_str().expect("utf8"),
+        "--isa",
+        fix1.isa_tag,
+        "--step-bound",
+        "370",
+        "--stack-bytes",
+        "64",
+        "--nanoda-stack",
+        "8388608",
+        "--con-ron-verified",
+        "true",
+        "--leanchecker-verified",
+        "true",
+        "--json",
+    ]);
+    let pre_world = fs::read_to_string(&world_root_file).expect("pre world_root.hex");
+    let pre_cache = fs::read_to_string(&cache_root_file).expect("pre ucm-proof-cache.root");
+
+    let _ = run_ucm_json_ok(&[
+        "add",
+        nssa2.to_str().expect("utf8"),
+        "--as",
+        "math.rb2",
+        "--store",
+        store_s,
+        "--spec-id",
+        &spec2_hex,
+        "--json",
+    ]);
+    let pre_head2 = fs::read_to_string(&head_file).expect("pre head2");
+
+    {
+        let _ro_guard = DirModeGuard::set_mode(branches_dir, 0o500, 0o700);
+        let out = run_ucm(&[
+            "prove",
+            "math.rb2",
+            "--store",
+            store_s,
+            "--npkg",
+            npkg2.to_str().expect("utf8"),
+            "--proof-nld1",
+            nld2.to_str().expect("utf8"),
+            "--isa",
+            fix2.isa_tag,
+            "--step-bound",
+            "250",
+            "--stack-bytes",
+            "128",
+            "--nanoda-stack",
+            "8388608",
+            "--con-ron-verified",
+            "true",
+            "--leanchecker-verified",
+            "true",
+        ]);
+        assert!(!out.status.success(), "read-only ucm-branches/ must fail prove");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(E_NUCM_IO), "expected {E_NUCM_IO}, stderr={stderr}");
+    }
+    assert_eq!(fs::read_to_string(&head_file).expect("head after B"), pre_head2);
+    assert_eq!(
+        fs::read_to_string(&world_root_file).expect("world_root after B"),
+        pre_world,
+        "world_root.hex must roll back to exact pre-call root"
+    );
+    assert_eq!(
+        fs::read_to_string(&cache_root_file).expect("cache_root after B"),
+        pre_cache,
+        "ucm-proof-cache.root must roll back to exact pre-call root"
+    );
+}
+
+#[test]
+fn ucm_prove_missing_file_with_rejected_fail_closed_name_returns_io_not_symlink() {
+    let dir = TempDirGuard::create("ucm_prove_p31_name");
+    let store_dir = dir.path().join("store");
+    let store_s = store_dir.to_str().expect("utf8 store");
+    let nssa_path = dir.path().join("kernel.nssa");
+    fs::write(&nssa_path, NSSA_PURE_MIX).expect("write kernel.nssa");
+
+    let fix = build_structural_npkg_fixture("p31_name", 64);
+    let npkg_path = dir.path().join("kernel.npkg");
+    let nld1_path = dir.path().join("kernel.nld1");
+    fs::write(&npkg_path, &fix.npkg_bytes).expect("write .npkg");
+    fs::write(&nld1_path, &fix.nld1_bytes).expect("write .nld1");
+    let spec_hex = fix.spec_id.to_hex();
+
+    let _ = run_ucm_json_ok(&["init", "--store", store_s, "--json"]);
+    let _ = run_ucm_json_ok(&[
+        "add",
+        nssa_path.to_str().expect("utf8"),
+        "--as",
+        "math.kernel",
+        "--store",
+        store_s,
+        "--spec-id",
+        &spec_hex,
+        "--json",
+    ]);
+
+    let missing_npkg = dir.path().join("missing (rejected fail-closed).npkg");
+    let missing_nld1 = dir.path().join("missing (rejected fail-closed).nld1");
+
+    let out_npkg = run_ucm(&[
+        "prove",
+        "math.kernel",
+        "--store",
+        store_s,
+        "--npkg",
+        missing_npkg.to_str().expect("utf8"),
+        "--proof-nld1",
+        nld1_path.to_str().expect("utf8"),
+        "--isa",
+        fix.isa_tag,
+        "--step-bound",
+        "370",
+        "--stack-bytes",
+        "64",
+        "--nanoda-stack",
+        "8388608",
+        "--con-ron-verified",
+        "true",
+        "--leanchecker-verified",
+        "true",
+    ]);
+    assert!(!out_npkg.status.success());
+    let err_npkg = String::from_utf8_lossy(&out_npkg.stderr);
+    assert!(err_npkg.contains(E_NUCM_IO), "stderr={err_npkg}");
+    assert!(!err_npkg.contains(E_NUCM_PROVE_SYMLINK), "stderr={err_npkg}");
+
+    let out_nld1 = run_ucm(&[
+        "prove",
+        "math.kernel",
+        "--store",
+        store_s,
+        "--npkg",
+        npkg_path.to_str().expect("utf8"),
+        "--proof-nld1",
+        missing_nld1.to_str().expect("utf8"),
+        "--isa",
+        fix.isa_tag,
+        "--step-bound",
+        "370",
+        "--stack-bytes",
+        "64",
+        "--nanoda-stack",
+        "8388608",
+        "--con-ron-verified",
+        "true",
+        "--leanchecker-verified",
+        "true",
+    ]);
+    assert!(!out_nld1.status.success());
+    let err_nld1 = String::from_utf8_lossy(&out_nld1.stderr);
+    assert!(err_nld1.contains(E_NUCM_IO), "stderr={err_nld1}");
+    assert!(!err_nld1.contains(E_NUCM_PROVE_SYMLINK), "stderr={err_nld1}");
 }

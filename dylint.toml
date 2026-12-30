@@ -18,6 +18,7 @@ core_source_scopes = [
   "tools/noble-chaoscontrol-dst/src",
 ]
 shell_source_scopes = [
+  "crates/noble-store-core/src/fs_slot.rs",
   "crates/noble-store-core/src/local_disk.rs",
   "tools/noble-iroh-store/src/main.rs",
   "tools/noble-iroh-store/src/iroh_transport.rs",

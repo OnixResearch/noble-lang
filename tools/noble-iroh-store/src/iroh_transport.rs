@@ -151,6 +151,21 @@ fn validate_loopback_transport_addrs(peer_addr: &EndpointAddr) -> Result<(), Cor
     Ok(())
 }
 
+fn is_forbidden_authenticated_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.to_ipv4_mapped().is_some_and(|v4| {
+                    v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()
+                })
+        }
+    }
+}
+
 fn validate_authenticated_transport_addrs(
     peer_addr: &EndpointAddr,
     allowed_peers: &BTreeSet<EndpointId>,
@@ -170,11 +185,11 @@ fn validate_authenticated_transport_addrs(
     for addr in &peer_addr.addrs {
         match addr {
             TransportAddr::Ip(sa)
-                if sa.ip().is_unspecified() || sa.ip().is_multicast() || sa.port() == 0 =>
+                if is_forbidden_authenticated_ip(sa.ip()) || sa.port() == 0 =>
             {
                 return Err(CoreError::Transport(format!(
                     "{E_TRANSPORT_ADDR_FORBIDDEN}: authenticated profile refuses unspecified, \
-                     multicast, or port-0 peer IP `{sa}`"
+                     multicast, broadcast, or port-0 peer IP `{sa}`"
                 )));
             }
             TransportAddr::Ip(_) => {}
@@ -258,48 +273,13 @@ pub fn parse_bind_profile_flags(
     }
 }
 
-/// Read an Ed25519 `iroh::SecretKey` from a regular non-symlink file (32 raw bytes or 64 hex)
-/// after verifying zero ancestor symlinks and owner-only permissions (`mode & 0o077 == 0` on Unix).
-pub fn load_secret_key_file(path: &Path) -> Result<iroh::SecretKey, String> {
-    const MAX_SECRET_KEY_FILE_BYTES: usize = 128;
-    let resolved = noble_store_core::fs_slot::resolve_out_dir_path(path)
-        .map_err(|e| format!("invalid --secret-key-file `{}`: {e}", path.display()))?;
-    noble_store_core::fs_slot::reject_symlink_in_path(&resolved, false)
-        .map_err(|e| format!("invalid --secret-key-file `{}`: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let meta = std::fs::symlink_metadata(&resolved).map_err(|e| {
-            format!(
-                "invalid --secret-key-file `{}`: stat failed ({e})",
-                path.display()
-            )
-        })?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!(
-                "{E_TRANSPORT_AUTH_REQUIRED}: --secret-key-file `{}` must be a regular \
-                 non-symlink file",
-                path.display()
-            ));
-        }
-        let mode = meta.permissions().mode();
-        if (mode & 0o077) != 0 {
-            return Err(format!(
-                "{E_TRANSPORT_AUTH_REQUIRED}: --secret-key-file `{}` permissions 0o{:03o} are \
-                 too permissive (group/world access forbidden; chmod 0600)",
-                path.display(),
-                mode & 0o777
-            ));
-        }
-    }
-    let raw = crate::fs_slot::read_regular_file_nofollow(&resolved, MAX_SECRET_KEY_FILE_BYTES)
-        .map_err(|e| crate::local_disk::map_read_err(path, e).to_string())?;
+fn decode_secret_key_bytes(path: &Path, raw: &[u8]) -> Result<iroh::SecretKey, String> {
     if raw.len() == 32 {
         let mut key_bytes = [0u8; 32];
-        key_bytes.copy_from_slice(&raw);
+        key_bytes.copy_from_slice(raw);
         return Ok(iroh::SecretKey::from_bytes(&key_bytes));
     }
-    let text = std::str::from_utf8(&raw).map_err(|e| {
+    let text = std::str::from_utf8(raw).map_err(|e| {
         format!(
             "invalid --secret-key-file `{}`: expected 32-byte raw or 64-hex Ed25519 key ({e})",
             path.display()
@@ -330,6 +310,54 @@ pub fn load_secret_key_file(path: &Path) -> Result<iroh::SecretKey, String> {
     Ok(iroh::SecretKey::from_bytes(&key_bytes))
 }
 
+/// Read an Ed25519 `iroh::SecretKey` from a regular non-symlink file (32 raw bytes or 64 hex)
+/// after verifying zero ancestor symlinks and single-fd owner-only permissions
+/// (`mode & 0o077 == 0` via `fstat(fd)` on the opened descriptor, zero `lstat -> open` TOCTOU).
+pub fn load_secret_key_file(path: &Path) -> Result<iroh::SecretKey, String> {
+    const MAX_SECRET_KEY_FILE_BYTES: usize = 128;
+    let resolved = noble_store_core::fs_slot::resolve_out_dir_path(path)
+        .map_err(|e| format!("invalid --secret-key-file `{}`: {e}", path.display()))?;
+    noble_store_core::fs_slot::reject_symlink_in_path(&resolved, false)
+        .map_err(|e| format!("invalid --secret-key-file `{}`: {e}", path.display()))?;
+    let raw = match crate::fs_slot::read_regular_file_nofollow_owner_only(
+        &resolved,
+        MAX_SECRET_KEY_FILE_BYTES,
+    ) {
+        Ok(bytes) => bytes,
+        Err(crate::fs_slot::ReadOwnerOnlyError::SymlinkAttack(msg)) => {
+            return Err(format!(
+                "{E_TRANSPORT_AUTH_REQUIRED}: --secret-key-file `{}` rejected ({msg})",
+                path.display()
+            ));
+        }
+        Err(crate::fs_slot::ReadOwnerOnlyError::PermissionsTooOpen(msg)) => {
+            return Err(format!(
+                "{E_TRANSPORT_AUTH_REQUIRED}: --secret-key-file `{}` rejected ({msg})",
+                path.display()
+            ));
+        }
+        Err(crate::fs_slot::ReadOwnerOnlyError::NotFound) => {
+            return Err(format!(
+                "invalid --secret-key-file `{}`: file not found",
+                path.display()
+            ));
+        }
+        Err(crate::fs_slot::ReadOwnerOnlyError::TooLarge) => {
+            return Err(format!(
+                "invalid --secret-key-file `{}`: exceeds {MAX_SECRET_KEY_FILE_BYTES} bytes",
+                path.display()
+            ));
+        }
+        Err(crate::fs_slot::ReadOwnerOnlyError::Other(msg)) => {
+            return Err(format!(
+                "invalid --secret-key-file `{}`: {msg}",
+                path.display()
+            ));
+        }
+    };
+    decode_secret_key_bytes(path, &raw)
+}
+
 /// Format an error together with its full `Error::source()` chain so QUIC
 /// `ConnectionError::ApplicationClosed` close reasons are never hidden behind `"connection lost"`.
 #[must_use]
@@ -342,6 +370,118 @@ pub(crate) fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> Str
         cur = src.source();
     }
     out
+}
+
+/// RAII wrapper around an `iroh::endpoint::Connection` that closes the QUIC connection
+/// only when the final `Arc<ManagedQuicConn>` drops, preventing concurrent rotation or
+/// cache replacement from aborting sibling in-flight RPC streams.
+pub(crate) struct ManagedQuicConn {
+    conn: Connection,
+}
+
+impl ManagedQuicConn {
+    pub(crate) fn new(conn: Connection) -> Self {
+        Self { conn }
+    }
+
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub(crate) fn stable_id(&self) -> usize {
+        self.conn.stable_id()
+    }
+}
+
+impl Drop for ManagedQuicConn {
+    fn drop(&mut self) {
+        self.conn.close(0u32.into(), b"managed conn drop");
+    }
+}
+
+/// Shared bounded connection-cache slot type storing `(Arc<ManagedQuicConn>, streams_opened)`.
+pub(crate) type ManagedQuicConnSlot = AsyncMutex<Option<(Arc<ManagedQuicConn>, usize)>>;
+
+/// Evict `managed` from `slot` iff it is still the cached connection, dropping only the cache's
+/// `Arc` so any sibling in-flight RPCs keep the connection alive until they complete.
+pub(crate) async fn evict_managed_quic_conn(
+    slot: &ManagedQuicConnSlot,
+    managed: &ManagedQuicConn,
+) {
+    let evicted = {
+        let mut guard = slot.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|(cached, _)| cached.stable_id() == managed.stable_id())
+        {
+            guard.take()
+        } else {
+            None
+        }
+    };
+    drop(evicted);
+}
+
+/// Open a bi-directional QUIC stream from `slot`, rotating cleanly at `max_streams_per_conn`
+/// without calling `conn.close()` directly on evicted or replaced connections.
+pub(crate) async fn open_managed_quic_bi_stream(
+    slot: &ManagedQuicConnSlot,
+    endpoint: &Endpoint,
+    peer_addr: &EndpointAddr,
+    alpn: &[u8],
+    max_streams_per_conn: usize,
+    label: &str,
+    active_conn: &mut Option<Arc<ManagedQuicConn>>,
+) -> Result<
+    (
+        Arc<ManagedQuicConn>,
+        iroh::endpoint::SendStream,
+        iroh::endpoint::RecvStream,
+    ),
+    String,
+> {
+    let mut retired: Option<Arc<ManagedQuicConn>> = None;
+    let existing = {
+        let mut guard = slot.lock().await;
+        match guard.take() {
+            Some((managed, count)) if count >= max_streams_per_conn => {
+                retired = Some(managed);
+                None
+            }
+            Some((managed, count)) => {
+                let next_count = count.saturating_add(1);
+                *guard = Some((Arc::clone(&managed), next_count));
+                Some(managed)
+            }
+            None => None,
+        }
+    };
+    drop(retired);
+    if let Some(managed) = existing {
+        *active_conn = Some(Arc::clone(&managed));
+        if let Ok((send, recv)) = managed.connection().open_bi().await {
+            return Ok((managed, send, recv));
+        }
+        *active_conn = None;
+        evict_managed_quic_conn(slot, &managed).await;
+    }
+    let conn = endpoint
+        .connect(peer_addr.clone(), alpn)
+        .await
+        .map_err(|e| format!("iroh {label} connect failed: {}", format_error_chain(&e)))?;
+    let managed = Arc::new(ManagedQuicConn::new(conn));
+    let (send, recv) = managed
+        .connection()
+        .open_bi()
+        .await
+        .map_err(|e| format!("iroh {label} open_bi failed: {}", format_error_chain(&e)))?;
+    let replaced = {
+        let mut guard = slot.lock().await;
+        guard.replace((Arc::clone(&managed), 1))
+    };
+    *active_conn = Some(Arc::clone(&managed));
+    drop(replaced);
+    Ok((managed, send, recv))
 }
 
 /// Gracefully drain a bounded QUIC connection after exiting its stream accept loop so the final

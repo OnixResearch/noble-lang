@@ -839,32 +839,63 @@ fn classify_doc_summary_role_effects(doc_summary: &str) -> EffectMask {
 }
 
 fn extract_prog_root_arity(arena: &FlatDagArena) -> Result<usize, StoreError> {
-    let root_node = match arena.node(arena.root()) {
-        Some(node) => node,
-        None => {
-            return Err(effects_err(
-                E_UCM_EFFECT_UNSUPPORTED_ROOT,
-                "NFD1 arena root node index out of bounds",
-            ));
-        }
+    let Some(root_node) = arena.node(arena.root()) else {
+        return Err(effects_err(
+            E_UCM_EFFECT_UNSUPPORTED_ROOT,
+            "NFD1 arena root node index out of bounds",
+        ));
     };
     match root_node {
         FlatDagNode::StoreWorldProgRoot {
-            arity,
-            num_slots: _,
-            frame_bytes: _,
-            ret_slot: _,
-            body: _,
-            entry_pre: _,
-            callees: _,
-            sw_callees: _,
-            sw_imports: _,
+            arity, num_slots: _, frame_bytes: _, ret_slot: _,
+            body: _, entry_pre: _, callees: _, sw_callees: _, sw_imports: _,
         } => Ok(*arity as usize),
-        other => Err(effects_err(
+        FlatDagNode::ExprDeBruijn(_)
+        | FlatDagNode::ExprImm(_)
+        | FlatDagNode::ExprVar(_)
+        | FlatDagNode::ExprFieldRef { base: _, field: _ }
+        | FlatDagNode::ExprBinOp { op: _, lhs: _, rhs: _ }
+        | FlatDagNode::ExprBitNot(_)
+        | FlatDagNode::PredBool(_)
+        | FlatDagNode::PredCmp { op: _, lhs: _, rhs: _ }
+        | FlatDagNode::PredNot(_)
+        | FlatDagNode::PredAnd(_)
+        | FlatDagNode::PredOr(_)
+        | FlatDagNode::RefinedTypeRoot { base_prim: _, pred: _ }
+        | FlatDagNode::SwNop
+        | FlatDagNode::SwSetConst { dst: _, imm: _ }
+        | FlatDagNode::SwCopy { dst: _, src: _ }
+        | FlatDagNode::SwBinOp { op: _, dst: _, lhs: _, rhs: _ }
+        | FlatDagNode::SwLoad { rc: _, width: _, dst: _, base: _, idx: _ }
+        | FlatDagNode::SwLoadBE { rc: _, width: _, dst: _, base: _, idx: _ }
+        | FlatDagNode::SwStore { rc: _, width: _, base: _, idx: _, val: _ }
+        | FlatDagNode::SwStoreBE { rc: _, width: _, base: _, idx: _, val: _ }
+        | FlatDagNode::SwIfNz { cond: _, then_body: _, else_body: _ }
+        | FlatDagNode::SwForLoop { count_slot: _, iter_slot: _, body: _ }
+        | FlatDagNode::SwBreakIf { cond_slot: _ }
+        | FlatDagNode::SwPair { first: _, second: _ }
+        | FlatDagNode::SwCall { dst: _, callee_idx: _, callee_hash: _, args: _ }
+        | FlatDagNode::SwCallSW { dst: _, callee_idx: _, callee_hash: _, args: _ }
+        | FlatDagNode::SwEntryPre {
+            readable_const: _, writable_const: _, readable_slices: _,
+            writable_tables: _, arg_bounds: _, has_world_token: _,
+        }
+        | FlatDagNode::SwBuiltinCallee {
+            callee_idx: _, arity: _, static_stack_bytes: _,
+            builtin_kind: _, ssa_blake3: _, raw_text_blake3: _,
+        }
+        | FlatDagNode::SwCallee {
+            callee_idx: _, depth: _, arity: _, static_stack_bytes: _,
+            ssa_blake3: _, raw_text_blake3: _, entry_pre: _,
+        }
+        | FlatDagNode::SwImport {
+            callee_idx: _, depth: _, arity: _, static_stack_bytes: _,
+            import_id: _, entry_pre: _,
+        } => Err(effects_err(
             E_UCM_EFFECT_UNSUPPORTED_ROOT,
             format!(
                 "expected StoreWorldProgRoot for effect derivation, found {}",
-                other.variant_name()
+                root_node.variant_name()
             ),
         )),
     }

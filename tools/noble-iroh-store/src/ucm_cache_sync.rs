@@ -24,7 +24,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use noble_store_core::core::{
     reject_duplicate_json_keys, AbiId, Blake3Hex32, ContractId, CoreError, VerifiedImplSlot,
@@ -54,10 +53,11 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::bao_stream_verify::encode_bao_stream;
 use crate::iroh_transport::{
-    bind_endpoint_with_profile, ensure_stream_eof, finish_bounded_connection, format_error_chain,
-    load_secret_key_file, parse_bind_profile_flags, read_bounded_payload, read_exact_chunked,
-    validate_peer_addr_for_profile, verify_bao_json_for_digest, write_frame, PerPeerStreamGuard,
-    PerPeerStreamLimiter, TransportBindProfile, E_TRANSPORT_PEER_UNAUTHORIZED,
+    bind_endpoint_with_profile, ensure_stream_eof, evict_managed_quic_conn,
+    finish_bounded_connection, load_secret_key_file, open_managed_quic_bi_stream,
+    parse_bind_profile_flags, read_bounded_payload, read_exact_chunked,
+    validate_peer_addr_for_profile, verify_bao_json_for_digest, write_frame, ManagedQuicConn,
+    PerPeerStreamGuard, PerPeerStreamLimiter, TransportBindProfile, E_TRANSPORT_PEER_UNAUTHORIZED,
     MAX_CONCURRENT_CONNS_PER_PEER, MAX_PEER_NODE_CONCURRENT_CONNS,
     MAX_PEER_NODE_CONCURRENT_STREAMS, MAX_STREAMS_PER_PEER,
 };
@@ -715,16 +715,24 @@ fn handle_diff_cache_blobs(
 // IrohUcmCacheSyncClient & RemoteCacheBaoStorage
 // ---------------------------------------------------------------------------
 
-struct IrohUcmCacheSyncClient {
+/// Pooled Iroh QUIC client for `NOBLE_UCM_CACHE_SYNC_ALPN` backed by RAII [`ManagedQuicConn`]
+/// handles so concurrent tasks can safely share one client across cold starts and rotation.
+pub struct IrohUcmCacheSyncClient {
     endpoint: Endpoint,
     peer_addr: EndpointAddr,
     rpc_timeout: Duration,
     wire_fetches: AtomicUsize,
-    cached_conn: AsyncMutex<Option<(Connection, usize)>>,
+    cached_conn: AsyncMutex<Option<(Arc<ManagedQuicConn>, usize)>>,
 }
 
 impl IrohUcmCacheSyncClient {
-    async fn bind_with_profile(
+    /// Bind a loopback-only `IrohUcmCacheSyncClient` targeting `peer_addr`.
+    pub async fn bind_loopback(peer_addr: EndpointAddr) -> Result<Self, String> {
+        Self::bind_with_profile(peer_addr, None, &TransportBindProfile::LoopbackOnly).await
+    }
+
+    /// Bind an `IrohUcmCacheSyncClient` under an explicit [`TransportBindProfile`].
+    pub async fn bind_with_profile(
         peer_addr: EndpointAddr,
         secret_key: Option<SecretKey>,
         profile: &TransportBindProfile,
@@ -742,65 +750,41 @@ impl IrohUcmCacheSyncClient {
         })
     }
 
-    fn wire_fetches(&self) -> usize {
+    pub fn wire_fetches(&self) -> usize {
         self.wire_fetches.load(Ordering::Acquire)
     }
 
-    async fn close(self) {
-        if let Some((conn, _)) = self.cached_conn.lock().await.take() {
-            conn.close(0u32.into(), b"done");
-        }
+    pub async fn close(self) {
+        let taken = self.cached_conn.lock().await.take();
+        drop(taken);
         self.endpoint.close().await;
     }
 
-    async fn evict_cached_conn(&self, conn: &Connection) {
-        let mut guard = self.cached_conn.lock().await;
-        if guard
-            .as_ref()
-            .is_some_and(|(cached, _)| cached.stable_id() == conn.stable_id())
-        {
-            *guard = None;
-        }
+    async fn evict_cached_conn(&self, managed: &ManagedQuicConn) {
+        evict_managed_quic_conn(&self.cached_conn, managed).await;
     }
 
     async fn open_bi_stream(
         &self,
-    ) -> Result<(Connection, iroh::endpoint::SendStream, iroh::endpoint::RecvStream), String> {
-        let existing = {
-            let mut guard = self.cached_conn.lock().await;
-            match guard.take() {
-                Some((conn, count)) if count >= MAX_CACHE_SYNC_STREAMS_PER_CONN => {
-                    conn.close(0u32.into(), b"stream limit rotate");
-                    None
-                }
-                Some((conn, count)) => {
-                    let next_count = count.saturating_add(1);
-                    *guard = Some((conn.clone(), next_count));
-                    Some(conn)
-                }
-                None => None,
-            }
-        };
-        if let Some(conn) = existing {
-            if let Ok((send, recv)) = conn.open_bi().await {
-                return Ok((conn, send, recv));
-            }
-            self.evict_cached_conn(&conn).await;
-        }
-        let conn = self
-            .endpoint
-            .connect(self.peer_addr.clone(), NOBLE_UCM_CACHE_SYNC_ALPN)
-            .await
-            .map_err(|e| format!("iroh cache-sync connect failed: {}", format_error_chain(&e)))?;
-        let (send, recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| format!("iroh cache-sync open_bi failed: {}", format_error_chain(&e)))?;
-        let mut guard = self.cached_conn.lock().await;
-        if let Some((old_conn, _)) = guard.replace((conn.clone(), 1)) {
-            old_conn.close(0u32.into(), b"stream limit rotate");
-        }
-        Ok((conn, send, recv))
+        active_conn: &mut Option<Arc<ManagedQuicConn>>,
+    ) -> Result<
+        (
+            Arc<ManagedQuicConn>,
+            iroh::endpoint::SendStream,
+            iroh::endpoint::RecvStream,
+        ),
+        String,
+    > {
+        open_managed_quic_bi_stream(
+            &self.cached_conn,
+            &self.endpoint,
+            &self.peer_addr,
+            NOBLE_UCM_CACHE_SYNC_ALPN,
+            MAX_CACHE_SYNC_STREAMS_PER_CONN,
+            "cache-sync",
+            active_conn,
+        )
+        .await
     }
 
     async fn rpc(
@@ -817,16 +801,17 @@ impl IrohUcmCacheSyncClient {
                 req_bytes.len()
             ));
         }
+        let mut active_conn: Option<Arc<ManagedQuicConn>> = None;
         let rpc_fut = async {
-            let (conn, mut send, mut recv) = self.open_bi_stream().await?;
+            let (managed, mut send, mut recv) = self.open_bi_stream(&mut active_conn).await?;
             if let Err(err) = write_frame(&mut send, CACHE_SYNC_REQ_KIND, &req_bytes).await {
-                self.evict_cached_conn(&conn).await;
+                self.evict_cached_conn(&managed).await;
                 return Err(err.to_string());
             }
             let (status, payload) = match read_bounded_payload(&mut recv, max_resp_bytes).await {
                 Ok(pair) => pair,
                 Err(err) => {
-                    self.evict_cached_conn(&conn).await;
+                    self.evict_cached_conn(&managed).await;
                     return Err(err.to_string());
                 }
             };
@@ -838,12 +823,19 @@ impl IrohUcmCacheSyncClient {
             serde_json::from_slice(&payload)
                 .map_err(|e| format!("malformed cache-sync response JSON: {e}"))
         };
-        tokio::time::timeout(self.rpc_timeout, rpc_fut)
-            .await
-            .map_err(|_| "cache-sync QUIC RPC timed out".to_string())?
+        match tokio::time::timeout(self.rpc_timeout, rpc_fut).await {
+            Ok(res) => res,
+            Err(_) => {
+                if let Some(managed) = active_conn {
+                    self.evict_cached_conn(&managed).await;
+                }
+                Err("cache-sync QUIC RPC timed out".to_string())
+            }
+        }
     }
 
-    async fn get_cache_root(&self) -> Result<Option<Blake3Hex32>, String> {
+    /// Fetch the remote peer's committed proof-cache HAMT root digest over QUIC.
+    pub async fn get_cache_root(&self) -> Result<Option<Blake3Hex32>, String> {
         let resp = self
             .rpc(&CacheSyncWireRequest::GetCacheRoot, MAX_CACHE_SYNC_REQ_BYTES)
             .await?;
@@ -863,7 +855,8 @@ impl IrohUcmCacheSyncClient {
         }
     }
 
-    async fn fetch_blob_bao_verified(
+    /// Fetch and 4 KiB Bao-verify a single proof-cache blob by BLAKE3 digest over QUIC.
+    pub async fn fetch_blob_bao_verified(
         &self,
         digest: &Blake3Hex32,
     ) -> Result<Option<Vec<u8>>, StoreError> {

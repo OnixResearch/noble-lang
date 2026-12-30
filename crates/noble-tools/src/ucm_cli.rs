@@ -784,15 +784,8 @@ pub(crate) fn commit_branch_head_cas_inner(
 ) -> Result<(), UcmCliError> {
     let disk_branch = UcmBranchName::parse(branch.as_str())
         .map_err(|e| UcmCliError::fail(E_NUCM_INVALID_BRANCH, e.to_string()))?;
-    let lock = UcmBranchHeadLock::acquire(store_dir, &disk_branch).map_err(|e| {
-        let msg = e.to_string();
-        let code = if msg.contains("E_UCM_BRANCH_LOCK_TIMEOUT") {
-            E_NUCM_BRANCH_LOCK_TIMEOUT
-        } else {
-            E_NUCM_IO
-        };
-        UcmCliError::fail(code, msg)
-    })?;
+    let lock = UcmBranchHeadLock::acquire(store_dir, &disk_branch)
+        .map_err(|e| map_lock_acquire_err(e, "ucm branch head lock"))?;
     let current = read_branch_head_if_present(store_dir, branch)?;
     if current.as_ref() != expected_prev {
         let exp_s = match expected_prev {

@@ -16,7 +16,10 @@ use noble_store_core::core::{
     ProofContextId, SlotTablePort, SpecId, SwImportIdHex, VerifiedImplSlot,
 };
 use noble_store_core::flat_dag_store::put_store_world_prog_dag;
-use noble_store_core::fs_slot::AtomicFsSlotTable;
+use noble_store_core::fs_slot::{
+    is_noble_temp_filename, read_regular_file_nofollow_owner_only, AtomicFsSlotTable,
+    ReadOwnerOnlyError,
+};
 use noble_store_core::local_disk::{
     acquire_store_gc_shared_barrier, collect_all_store_gc_roots, gc_unreferenced_blobs,
     write_ucm_branch_head_cas, AtomicWorldRootRef, DataDirLayout, DiskBlobStore, DiskDocIndex,
@@ -1270,4 +1273,310 @@ fn p1_1_transactional_locks_world_cas_under_lock_and_parallel_branch_locks() {
 
     let _ = fs::remove_dir_all(&store_a);
     let _ = fs::remove_dir_all(&store_b);
+}
+
+#[test]
+fn p2_1_branch_named_exp_tmp_99999999_lockfile_survives_gc_store_all_roots() {
+    let dir = temp_test_dir("p2_1_branch_tmp_lock");
+    let mut sharded = ShardedDiskBlobStore::open(dir.join("blobs")).expect("open sharded");
+
+    let snap = NamespaceSnapshot::empty();
+    let snap_digest = put_snapshot(&mut sharded, &snap).expect("put empty snap");
+    let branch = UcmBranchName::parse("exp.tmp.99999999").expect("parse branch");
+    write_ucm_branch_head_cas(&dir, &branch, None, &snap_digest).expect("write branch head");
+
+    let lock_file = dir.join("ucm-branches").join(".exp.tmp.99999999.lock");
+    assert!(lock_file.is_file(), "branch lockfile must exist before GC");
+    assert!(!is_noble_temp_filename(".exp.tmp.99999999.lock"));
+    assert!(is_noble_temp_filename(".exp.head.tmp.99999999.1"));
+
+    let report = sharded
+        .gc_store_all_roots(&dir)
+        .expect("gc_store_all_roots must succeed");
+    assert_eq!(
+        report.stale_tmps_deleted, 0,
+        "branch .lock file containing .tmp.<pid> MUST NEVER be unlinked"
+    );
+    assert!(
+        lock_file.is_file(),
+        ".exp.tmp.99999999.lock must remain intact after GC"
+    );
+    assert_eq!(report.retained_blobs, 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p1_2_collect_all_store_gc_roots_is_readonly_and_retains_slot_only_impl_bundle() {
+    let store_dir = temp_test_dir("p1_2_readonly_collect_roots");
+    let offline = LocalOfflineStore::open(store_dir.clone()).expect("open offline");
+    let sharded = ShardedDiskBlobStore::open(offline.layout().blobs_dir().to_path_buf())
+        .expect("open sharded");
+
+    // Store an ImplBundle blob ONLY via blobs/ + committed slot in slots/ (zero doc/candidate refs).
+    let (slot_only_bundle, slot_only_verified) = build_test_impl_bundle_and_slot(0x73);
+    let slot_only_wire = slot_only_bundle.to_wire_bytes().expect("wire");
+    let slot_only_blob = offline
+        .blobs()
+        .put_blob(&slot_only_wire)
+        .expect("put slot-only wire blob");
+    let mut slot_table =
+        AtomicFsSlotTable::new(offline.layout().slots_dir().to_path_buf()).expect("slot table");
+    let _ = slot_table
+        .install_or_swap(slot_only_verified)
+        .expect("commit slot");
+
+    let orphan_blob = sharded
+        .put_blob(b"orphan-blob-for-gc-unreachable-check")
+        .expect("put orphan");
+
+    // Plant an unparsed temp file inside slots/ to prove collect_all_store_gc_roots never unlinks.
+    let planted_tmp = write_stale_tmp(offline.layout().slots_dir(), ".custom.tmp.not-a-pid");
+
+    let roots = collect_all_store_gc_roots(&store_dir, &sharded).expect("collect roots");
+    assert!(
+        planted_tmp.is_file(),
+        "collect_all_store_gc_roots MUST be 100% read-only and never delete slots/.custom.tmp.not-a-pid"
+    );
+    assert!(
+        roots.contains(slot_only_blob.as_digest()),
+        "collect_all_store_gc_roots MUST resolve slots/-only ImplBundle wire blob digest"
+    );
+
+    // Passing collect_all_store_gc_roots output into gc_unreachable_blobs retains slot-only bundle!
+    let report = sharded
+        .gc_unreachable_blobs(&roots)
+        .expect("gc_unreachable_blobs");
+    assert_eq!(report.deleted_blobs, 1, "only orphan deleted");
+    assert!(!sharded.contains_blob(&orphan_blob).expect("orphan gone"));
+    assert!(
+        sharded
+            .contains_blob(&slot_only_blob)
+            .expect("slot-only blob retained"),
+        "slots/-only ImplBundle wire blob MUST survive gc_unreachable_blobs"
+    );
+
+    let _ = fs::remove_dir_all(&store_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn p1_2_two_phase_gc_preserves_slots_tmp_on_late_shard_symlink_failure() {
+    use std::os::unix::fs::symlink;
+
+    let store_dir = temp_test_dir("p1_2_two_phase_slots");
+    let offline = LocalOfflineStore::open(store_dir.clone()).expect("open offline");
+    let sharded = ShardedDiskBlobStore::open(offline.layout().blobs_dir().to_path_buf())
+        .expect("open sharded");
+
+    let slots_unparsed_tmp =
+        write_stale_tmp(offline.layout().slots_dir(), ".custom.tmp.not-a-pid");
+    let slots_dead_pid_tmp =
+        write_stale_tmp(offline.layout().slots_dir(), ".stale.slot.tmp.99999999.1");
+
+    let late_dir = offline.layout().blobs_dir().join("ff").join("ff");
+    fs::create_dir_all(&late_dir).expect("mkdir ff/ff");
+    let decoy = store_dir.join("decoy.txt");
+    fs::write(&decoy, b"decoy").expect("write decoy");
+    let evil_symlink = late_dir.join("evil.blob");
+    symlink(&decoy, &evil_symlink).expect("symlink in ff/ff");
+
+    // Fail-closed in Phase 1 -> ZERO deletions anywhere, including in slots/!
+    let err = sharded
+        .gc_store_all_roots(&store_dir)
+        .expect_err("late shard symlink must fail closed");
+    assert!(
+        err.to_string().contains("symlink"),
+        "expected symlink error, got: {err}"
+    );
+    assert!(
+        slots_unparsed_tmp.is_file(),
+        "slots/.custom.tmp.not-a-pid MUST NOT be deleted when GC fails closed"
+    );
+    assert!(
+        slots_dead_pid_tmp.is_file(),
+        "slots/.stale.slot.tmp.99999999.1 MUST NOT be deleted in Phase 1 when GC fails closed"
+    );
+
+    // After removing the symlink, Phase 2 sweeps dead-PID slots tmp while fresh unparsed survives.
+    fs::remove_file(&evil_symlink).expect("remove symlink");
+    let report = sharded
+        .gc_store_all_roots(&store_dir)
+        .expect("gc after symlink removal");
+    assert_eq!(report.stale_tmps_deleted, 1);
+    assert!(!slots_dead_pid_tmp.exists());
+    assert!(slots_unparsed_tmp.is_file());
+
+    let _ = fs::remove_dir_all(&store_dir);
+}
+
+#[test]
+fn p2_2_gc_unreferenced_blobs_rejects_foreign_doc_index_or_slot_table() {
+    let dir_a = temp_test_dir("p2_2_foreign_a");
+    let dir_b = temp_test_dir("p2_2_foreign_b");
+    let layout_a = DataDirLayout::open(dir_a.clone()).expect("layout a");
+    let layout_b = DataDirLayout::open(dir_b.clone()).expect("layout b");
+    let blobs_a = DiskBlobStore::open(layout_a.blobs_dir().to_path_buf()).expect("blobs a");
+    let docs_a = DiskDocIndex::open_from_layout(&layout_a).expect("docs a");
+    let docs_b = DiskDocIndex::open_from_layout(&layout_b).expect("docs b");
+    let slots_a = AtomicFsSlotTable::new(layout_a.slots_dir().to_path_buf()).expect("slots a");
+    let slots_b = AtomicFsSlotTable::new(layout_b.slots_dir().to_path_buf()).expect("slots b");
+
+    let canary = blobs_a
+        .put_blob(b"canary-must-survive-foreign-gc-args")
+        .expect("put canary");
+    let foreign_tmp = write_stale_tmp(layout_b.slots_dir(), ".foreign.tmp.99999999.1");
+
+    // Foreign doc_index outside layout_a.root_dir() -> E_GC_STORE_ROOT_MISMATCH
+    let err_doc = gc_unreferenced_blobs(&layout_a, &blobs_a, &docs_b, &slots_a, &[])
+        .expect_err("foreign doc_index must be rejected");
+    assert!(
+        err_doc.to_string().contains("E_GC_STORE_ROOT_MISMATCH"),
+        "expected E_GC_STORE_ROOT_MISMATCH, got: {err_doc}"
+    );
+
+    // Foreign slot_table outside layout_a.root_dir() -> E_GC_STORE_ROOT_MISMATCH
+    let err_slot = gc_unreferenced_blobs(&layout_a, &blobs_a, &docs_a, &slots_b, &[])
+        .expect_err("foreign slot_table must be rejected");
+    assert!(
+        err_slot.to_string().contains("E_GC_STORE_ROOT_MISMATCH"),
+        "expected E_GC_STORE_ROOT_MISMATCH, got: {err_slot}"
+    );
+
+    assert!(blobs_a.contains_blob(&canary).expect("canary survived"));
+    assert!(foreign_tmp.is_file(), "foreign dir must be untouched");
+
+    let _ = fs::remove_dir_all(&dir_a);
+    let _ = fs::remove_dir_all(&dir_b);
+}
+
+#[cfg(unix)]
+#[test]
+fn p2_5_read_regular_file_nofollow_owner_only_enforces_mode_and_symlink_on_single_fd() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = temp_test_dir("p2_5_owner_only");
+    let secret_ok = dir.join("secret-0600.key");
+    fs::write(&secret_ok, b"owner-only-key-bytes").expect("write 0600");
+    fs::set_permissions(&secret_ok, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+
+    let got = read_regular_file_nofollow_owner_only(&secret_ok, 1024).expect("0600 succeeds");
+    assert_eq!(got, b"owner-only-key-bytes");
+
+    // TooLarge check on the same 0600 file.
+    assert_eq!(
+        read_regular_file_nofollow_owner_only(&secret_ok, 4),
+        Err(ReadOwnerOnlyError::TooLarge)
+    );
+
+    // Mode 0o644 -> PermissionsTooOpen!
+    let world_readable = dir.join("secret-0644.key");
+    fs::write(&world_readable, b"too-open").expect("write 0644");
+    fs::set_permissions(&world_readable, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+    let perm_err = read_regular_file_nofollow_owner_only(&world_readable, 1024)
+        .expect_err("0644 must be rejected");
+    assert!(
+        matches!(perm_err, ReadOwnerOnlyError::PermissionsTooOpen(_)),
+        "expected PermissionsTooOpen, got: {perm_err:?}"
+    );
+
+    // Symlink -> SymlinkAttack!
+    let link_path = dir.join("secret-symlink.key");
+    symlink(&secret_ok, &link_path).expect("create symlink");
+    let sym_err = read_regular_file_nofollow_owner_only(&link_path, 1024)
+        .expect_err("symlink must be rejected");
+    assert!(
+        matches!(sym_err, ReadOwnerOnlyError::SymlinkAttack(_)),
+        "expected SymlinkAttack, got: {sym_err:?}"
+    );
+
+    // Missing path -> NotFound!
+    assert_eq!(
+        read_regular_file_nofollow_owner_only(&dir.join("absent.key"), 1024),
+        Err(ReadOwnerOnlyError::NotFound)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p3_4_and_p2_4_single_barrier_sublocks_and_compensating_rollback_helpers() {
+    let dir_a = temp_test_dir("p3_4_barrier_a");
+    let dir_b = temp_test_dir("p3_4_barrier_b");
+    let mut sharded_a = ShardedDiskBlobStore::open(dir_a.join("blobs")).expect("open a");
+    let _sharded_b = ShardedDiskBlobStore::open(dir_b.join("blobs")).expect("open b");
+
+    let world_ref = AtomicWorldRootRef::open(dir_a.clone()).expect("world ref");
+    let snap1 = commit_world_root(
+        &mut sharded_a,
+        WorldRootCommitInput::genesis(None, None, None, None),
+    )
+    .expect("snap1");
+    let snap2 = commit_world_root(
+        &mut sharded_a,
+        WorldRootCommitInput::next_from(&snap1, None, None, None, None).expect("next"),
+    )
+    .expect("snap2");
+
+    let barrier_a = acquire_store_gc_shared_barrier(&dir_a).expect("barrier a");
+    let barrier_b = acquire_store_gc_shared_barrier(&dir_b).expect("barrier b");
+
+    // Wrong barrier root MUST fail closed with E_GC_STORE_ROOT_MISMATCH on all 3 sub-locks.
+    let br_main = UcmBranchName::parse("main").expect("main");
+    assert!(WorldStoreLock::acquire_under_barrier(&dir_a, &barrier_b)
+        .err()
+        .is_some_and(|e| e.to_string().contains("E_GC_STORE_ROOT_MISMATCH")));
+    assert!(
+        ProofCacheRootLock::acquire_existing_under_barrier(&dir_a, &barrier_b)
+            .err()
+            .is_some_and(|e| e.to_string().contains("E_GC_STORE_ROOT_MISMATCH"))
+    );
+    assert!(
+        UcmBranchHeadLock::acquire_under_barrier(&dir_a, &br_main, &barrier_b)
+            .err()
+            .is_some_and(|e| e.to_string().contains("E_GC_STORE_ROOT_MISMATCH"))
+    );
+
+    // Matching barrier root acquires all 3 sub-locks cleanly without re-opening .gc.lock.
+    let world_lock =
+        WorldStoreLock::acquire_under_barrier(&dir_a, &barrier_a).expect("world under barrier");
+    let cache_lock = ProofCacheRootLock::acquire_existing_under_barrier(&dir_a, &barrier_a)
+        .expect("cache under barrier");
+    let _branch_lock = UcmBranchHeadLock::acquire_under_barrier(&dir_a, &br_main, &barrier_a)
+        .expect("branch under barrier");
+
+    // Compensating rollback for world_root.hex (Some -> restore, None -> remove) and cache root.
+    world_ref
+        .swap_atomic_under_lock(&world_lock, &snap2)
+        .expect("write snap2");
+    world_ref
+        .restore_root_under_lock(&world_lock, Some(&snap1))
+        .expect("restore snap1");
+    assert_eq!(
+        world_ref.read_current().expect("read restored"),
+        Some(snap1.world_root_blake3().clone())
+    );
+    world_ref
+        .restore_root_under_lock(&world_lock, None)
+        .expect("remove world_root.hex");
+    assert_eq!(world_ref.read_current().expect("read removed"), None);
+    // Idempotent when already absent.
+    world_ref
+        .restore_root_under_lock(&world_lock, None)
+        .expect("idempotent remove");
+
+    let dummy_cache_root = digest_of("p2_4:cache_root");
+    cache_lock
+        .write_root(&dummy_cache_root)
+        .expect("write cache root");
+    assert_eq!(
+        cache_lock.read_root().expect("read cache"),
+        Some(dummy_cache_root)
+    );
+    cache_lock.remove_root().expect("remove cache root");
+    assert_eq!(cache_lock.read_root().expect("read removed cache"), None);
+    cache_lock.remove_root().expect("idempotent remove cache");
+
+    let _ = fs::remove_dir_all(&dir_a);
+    let _ = fs::remove_dir_all(&dir_b);
 }

@@ -9,7 +9,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -36,6 +36,13 @@ pub const SLOT_RECEIPT_SCHEMA_V2: &str = "noble-store-slot-receipt/v2";
 /// Monotonic atomic write sequence counter for unique `.tmp.<pid>.<seq>` filenames.
 pub fn next_atomic_write_seq() -> u64 {
     ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Canonical predicate matching Noble atomic staging temp filenames while
+/// explicitly excluding `flock(2)` lockfiles (e.g., `.<branch>.lock`).
+#[must_use]
+pub fn is_noble_temp_filename(name: &str) -> bool {
+    name.starts_with('.') && name.contains(".tmp.") && !name.ends_with(".lock")
 }
 
 /// Extract the numeric PID from an atomic temp filename containing `.tmp.<pid>.`.
@@ -433,6 +440,92 @@ pub fn read_regular_file_nofollow(
         Some(bytes) => Ok(bytes),
         None => Err(ReadRegularFileError::Other),
     }
+}
+
+/// Closed error enum returned by [`read_regular_file_nofollow_owner_only`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadOwnerOnlyError {
+    SymlinkAttack(String),
+    PermissionsTooOpen(String),
+    NotFound,
+    TooLarge,
+    Other(String),
+}
+
+impl std::fmt::Display for ReadOwnerOnlyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SymlinkAttack(msg) => write!(f, "{msg}"),
+            Self::PermissionsTooOpen(msg) => write!(f, "{msg}"),
+            Self::NotFound => write!(f, "file not found"),
+            Self::TooLarge => write!(f, "file exceeds maximum allowed byte length"),
+            Self::Other(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ReadOwnerOnlyError {}
+
+/// Open `path` ONCE with `O_NOFOLLOW | O_NONBLOCK`, `fstat(fd)` the opened descriptor to verify
+/// it is a regular file with owner-only permissions (`mode & 0o077 == 0` on Unix), and read at
+/// most `max_bytes` bytes from that exact descriptor (zero `lstat -> open` TOCTOU).
+pub fn read_regular_file_nofollow_owner_only(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ReadOwnerOnlyError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
+    }
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        Err(e) if is_eloop_error(&e) => {
+            return Err(ReadOwnerOnlyError::SymlinkAttack(format!(
+                "symlink attack (ELOOP) on open `{}` with O_NOFOLLOW: {e}",
+                path.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ReadOwnerOnlyError::NotFound);
+        }
+        Err(e) => {
+            return Err(ReadOwnerOnlyError::Other(format!(
+                "open `{}`: {e}",
+                path.display()
+            )));
+        }
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| ReadOwnerOnlyError::Other(format!("fstat `{}`: {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(ReadOwnerOnlyError::Other(format!(
+            "`{}` is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(ReadOwnerOnlyError::PermissionsTooOpen(format!(
+                "`{}` has group/world permissions {:04o} (expected owner-only 0600)",
+                path.display(),
+                mode
+            )));
+        }
+    }
+    let mut bytes = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|e| ReadOwnerOnlyError::Other(format!("read `{}`: {e}", path.display())))?;
+    if bytes.len() > max_bytes {
+        return Err(ReadOwnerOnlyError::TooLarge);
+    }
+    Ok(bytes)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -856,6 +949,81 @@ fn validate_committed_slot_file(
     })
 }
 
+fn collect_sorted_slot_dir_entries(dir: &Path) -> Result<Vec<(String, PathBuf)>, CoreError> {
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    let read_dir = fs::read_dir(dir)
+        .map_err(|e| CoreError::Transport(format!("read_dir `{}`: {e}", dir.display())))?;
+    for entry_res in read_dir {
+        if entries.len() >= MAX_SLOT_DIR_ENTRIES {
+            return Err(CoreError::Transport(format!(
+                "slot dir `{}` exceeds MAX_SLOT_DIR_ENTRIES ({MAX_SLOT_DIR_ENTRIES})",
+                dir.display()
+            )));
+        }
+        let entry = entry_res.map_err(|e| {
+            CoreError::Transport(format!("read_dir entry in `{}`: {e}", dir.display()))
+        })?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        entries.push((name, entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(entries)
+}
+
+/// Pure read-only scanner for committed `<abi_id>.slot.json` files in `out_dir`.
+///
+/// NEVER calls `create_dir_all` and NEVER calls `fs::remove_file`. Returns `Ok(Vec::new())` if
+/// `out_dir` does not exist; rejects symlinks on the directory or any entry fail-closed.
+pub fn scan_committed_slots_readonly_in_dir(
+    out_dir: &Path,
+) -> Result<Vec<CommittedSlotRecord>, CoreError> {
+    let resolved = resolve_out_dir_path(out_dir)?;
+    reject_symlink_in_path(&resolved, true)?;
+    match fs::symlink_metadata(&resolved) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(CoreError::Transport(format!(
+                "stat slot dir `{}`: {e}",
+                resolved.display()
+            )));
+        }
+        Ok(_) => verify_existing_dir_no_symlinks(&resolved)?,
+    }
+    let entries = collect_sorted_slot_dir_entries(&resolved)?;
+    let mut valid_committed_slots = Vec::new();
+    for (name, path) in entries {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if is_noble_temp_filename(&name) && e.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            Err(e) => {
+                return Err(CoreError::Transport(format!(
+                    "lstat `{}` during readonly slot scan: {e}",
+                    path.display()
+                )));
+            }
+        };
+        reject_if_symlink(&meta, &path, "found in slot directory during readonly scan")?;
+        if name.starts_with('.') {
+            continue;
+        }
+        let Some(abi_hex) = name.strip_suffix(".slot.json") else {
+            continue;
+        };
+        match validate_committed_slot_file(&resolved, abi_hex, &path) {
+            Ok(record) if valid_committed_slots.len() < MAX_SLOT_DIR_ENTRIES => {
+                valid_committed_slots.push(record);
+            }
+            Ok(_) | Err(ValidateSlotError::Torn) => {}
+            Err(ValidateSlotError::SymlinkAttack(msg)) => {
+                return Err(CoreError::Transport(msg));
+            }
+        }
+    }
+    Ok(valid_committed_slots)
+}
+
 impl AtomicFsSlotTable {
     pub fn new(out_dir: PathBuf) -> Result<Self, CoreError> {
         Self::with_policy(
@@ -895,32 +1063,19 @@ impl AtomicFsSlotTable {
         self.inner.set_layout(layout);
     }
 
+    /// Pure read-only scanner for committed `<abi_id>.slot.json` files.
+    ///
+    /// NEVER calls `create_dir_all` and NEVER calls `fs::remove_file`.
+    pub fn scan_committed_slots_readonly(&self) -> Result<Vec<CommittedSlotRecord>, CoreError> {
+        scan_committed_slots_readonly_in_dir(&self.out_dir)
+    }
+
     /// Sweep orphan `.tmp.*` staging artifacts left by interrupted writes and
     /// cryptographically verify every committed `<abi_id>.slot.json` against its
     /// content-addressed `<abi_id>.<artifact_blake3>.artifact.bin` via `O_NOFOLLOW`.
     pub fn recover_slot_dir(&self) -> Result<SlotDirRecoveryReport, CoreError> {
         verify_existing_dir_no_symlinks(&self.out_dir)?;
-        let mut entries: Vec<(String, PathBuf)> = Vec::new();
-        let read_dir = fs::read_dir(&self.out_dir).map_err(|e| {
-            CoreError::Transport(format!("read_dir `{}`: {e}", self.out_dir.display()))
-        })?;
-        for entry_res in read_dir {
-            if entries.len() >= MAX_SLOT_DIR_ENTRIES {
-                return Err(CoreError::Transport(format!(
-                    "slot dir `{}` exceeds MAX_SLOT_DIR_ENTRIES ({MAX_SLOT_DIR_ENTRIES})",
-                    self.out_dir.display()
-                )));
-            }
-            let entry = entry_res.map_err(|e| {
-                CoreError::Transport(format!(
-                    "read_dir entry in `{}`: {e}",
-                    self.out_dir.display()
-                ))
-            })?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            entries.push((name, entry.path()));
-        }
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let entries = collect_sorted_slot_dir_entries(&self.out_dir)?;
 
         let mut orphan_tmps_removed = 0usize;
         let mut valid_committed_slots = Vec::new();
@@ -932,7 +1087,7 @@ impl AtomicFsSlotTable {
             })?;
             reject_if_symlink(&meta, &path, "found in slot directory during recovery")?;
 
-            if name.starts_with('.') && name.contains(".tmp.") && meta.is_file() {
+            if is_noble_temp_filename(&name) && meta.is_file() {
                 if let Some(pid) = parse_tmp_pid(&name) {
                     if is_pid_alive(pid) {
                         continue;
@@ -948,24 +1103,24 @@ impl AtomicFsSlotTable {
                 continue;
             }
 
-            if !name.starts_with('.') {
-                if let Some(abi_hex) = name.strip_suffix(".slot.json") {
-                    match validate_committed_slot_file(&self.out_dir, abi_hex, &path) {
-                        Ok(record) => {
-                            if valid_committed_slots.len() < MAX_SLOT_DIR_ENTRIES {
-                                valid_committed_slots.push(record);
-                            }
-                        }
-                        Err(ValidateSlotError::SymlinkAttack(msg)) => {
-                            return Err(CoreError::Transport(msg));
-                        }
-                        Err(ValidateSlotError::Torn) => {
-                            if torn_slot_files.len() < MAX_SLOT_DIR_ENTRIES {
-                                torn_slot_files.push(path);
-                            }
-                        }
-                    }
+            if name.starts_with('.') {
+                continue;
+            }
+            let Some(abi_hex) = name.strip_suffix(".slot.json") else {
+                continue;
+            };
+            match validate_committed_slot_file(&self.out_dir, abi_hex, &path) {
+                Ok(record) if valid_committed_slots.len() < MAX_SLOT_DIR_ENTRIES => {
+                    valid_committed_slots.push(record);
                 }
+                Ok(_) => {}
+                Err(ValidateSlotError::SymlinkAttack(msg)) => {
+                    return Err(CoreError::Transport(msg));
+                }
+                Err(ValidateSlotError::Torn) if torn_slot_files.len() < MAX_SLOT_DIR_ENTRIES => {
+                    torn_slot_files.push(path);
+                }
+                Err(ValidateSlotError::Torn) => {}
             }
         }
 

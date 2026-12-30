@@ -29,7 +29,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use noble_store_core::core::{
     reject_duplicate_json_keys, Blake3Hex32, BundleHash, CoreError, MAX_BUNDLE_BYTES,
@@ -57,12 +56,12 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::bao_stream_verify::encode_bao_stream;
 use crate::iroh_transport::{
-    bind_endpoint_with_profile, ensure_stream_eof, finish_bounded_connection, format_error_chain,
-    read_bounded_payload, read_exact_chunked, validate_peer_addr_for_profile,
-    verify_bao_json_for_digest, write_frame, PerPeerStreamGuard, PerPeerStreamLimiter,
-    TransportBindProfile, E_TRANSPORT_AUTH_REQUIRED, E_TRANSPORT_PEER_UNAUTHORIZED,
-    MAX_CONCURRENT_CONNS_PER_PEER, MAX_PEER_NODE_CONCURRENT_CONNS,
-    MAX_PEER_NODE_CONCURRENT_STREAMS, MAX_STREAMS_PER_PEER,
+    bind_endpoint_with_profile, ensure_stream_eof, evict_managed_quic_conn,
+    finish_bounded_connection, open_managed_quic_bi_stream, read_bounded_payload,
+    read_exact_chunked, validate_peer_addr_for_profile, verify_bao_json_for_digest, write_frame,
+    ManagedQuicConn, PerPeerStreamGuard, PerPeerStreamLimiter, TransportBindProfile,
+    E_TRANSPORT_AUTH_REQUIRED, E_TRANSPORT_PEER_UNAUTHORIZED, MAX_CONCURRENT_CONNS_PER_PEER,
+    MAX_PEER_NODE_CONCURRENT_CONNS, MAX_PEER_NODE_CONCURRENT_STREAMS, MAX_STREAMS_PER_PEER,
 };
 
 /// ALPN protocol identifier for Noble's live UCM QUIC + 4 KiB Bao P2P sync transport.
@@ -1161,18 +1160,47 @@ impl IrohUcmSyncServer {
         secret_key: Option<SecretKey>,
         profile: TransportBindProfile,
     ) -> Result<Self, CoreError> {
-        if matches!(
-            profile,
-            TransportBindProfile::AuthenticatedBind {
-                bind_addr: _,
-                allowed_peers: _,
+        match (&profile, &push_policy) {
+            (
+                TransportBindProfile::AuthenticatedBind {
+                    bind_addr: _,
+                    allowed_peers: _,
+                },
+                UcmPushPolicy::AllowLoopbackFastForward,
+            ) => {
+                return Err(CoreError::Transport(format!(
+                    "{E_TRANSPORT_AUTH_REQUIRED}: AuthenticatedBind forbids \
+                     AllowLoopbackFastForward push policy; use ReadOnly or AllowAuthorizedPeers"
+                )));
             }
-        ) && matches!(push_policy, UcmPushPolicy::AllowLoopbackFastForward)
-        {
-            return Err(CoreError::Transport(format!(
-                "{E_TRANSPORT_AUTH_REQUIRED}: AuthenticatedBind forbids \
-                 AllowLoopbackFastForward push policy; use ReadOnly or AllowAuthorizedPeers"
-            )));
+            (
+                TransportBindProfile::AuthenticatedBind {
+                    bind_addr: _,
+                    allowed_peers,
+                },
+                UcmPushPolicy::AllowAuthorizedPeers(push_peers),
+            ) => {
+                if push_peers.is_empty() || !push_peers.is_subset(allowed_peers) {
+                    return Err(CoreError::Transport(format!(
+                        "{E_TRANSPORT_AUTH_REQUIRED}: AuthenticatedBind requires \
+                         AllowAuthorizedPeers push_peers to be non-empty and a subset of \
+                         allowed_peers"
+                    )));
+                }
+            }
+            (
+                TransportBindProfile::AuthenticatedBind {
+                    bind_addr: _,
+                    allowed_peers: _,
+                },
+                UcmPushPolicy::ReadOnly,
+            )
+            | (
+                TransportBindProfile::LoopbackOnly,
+                UcmPushPolicy::ReadOnly
+                | UcmPushPolicy::AllowLoopbackFastForward
+                | UcmPushPolicy::AllowAuthorizedPeers(_),
+            ) => {}
         }
         let resolved = resolve_out_dir_path(&store_dir)?;
         reject_symlink_in_path(&resolved, true)?;
@@ -2032,7 +2060,7 @@ struct IrohUcmSyncClient {
     peer_addr: EndpointAddr,
     rpc_timeout: Duration,
     wire_fetches: AtomicUsize,
-    cached_conn: AsyncMutex<Option<(Connection, usize)>>,
+    cached_conn: AsyncMutex<Option<(Arc<ManagedQuicConn>, usize)>>,
 }
 
 impl IrohUcmSyncClient {
@@ -2063,60 +2091,36 @@ impl IrohUcmSyncClient {
     }
 
     async fn close(self) {
-        if let Some((conn, _)) = self.cached_conn.lock().await.take() {
-            conn.close(0u32.into(), b"done");
-        }
+        let taken = self.cached_conn.lock().await.take();
+        drop(taken);
         self.endpoint.close().await;
     }
 
-    async fn evict_cached_conn(&self, conn: &Connection) {
-        let mut guard = self.cached_conn.lock().await;
-        if guard
-            .as_ref()
-            .is_some_and(|(cached, _)| cached.stable_id() == conn.stable_id())
-        {
-            *guard = None;
-        }
+    async fn evict_cached_conn(&self, managed: &ManagedQuicConn) {
+        evict_managed_quic_conn(&self.cached_conn, managed).await;
     }
 
     async fn open_bi_stream(
         &self,
-    ) -> Result<(Connection, iroh::endpoint::SendStream, iroh::endpoint::RecvStream), String> {
-        let existing = {
-            let mut guard = self.cached_conn.lock().await;
-            match guard.take() {
-                Some((conn, count)) if count >= MAX_STREAMS_PER_CONN => {
-                    conn.close(0u32.into(), b"stream limit rotate");
-                    None
-                }
-                Some((conn, count)) => {
-                    let next_count = count.saturating_add(1);
-                    *guard = Some((conn.clone(), next_count));
-                    Some(conn)
-                }
-                None => None,
-            }
-        };
-        if let Some(conn) = existing {
-            if let Ok((send, recv)) = conn.open_bi().await {
-                return Ok((conn, send, recv));
-            }
-            self.evict_cached_conn(&conn).await;
-        }
-        let conn = self
-            .endpoint
-            .connect(self.peer_addr.clone(), NOBLE_UCM_SYNC_ALPN)
-            .await
-            .map_err(|e| format!("iroh UCM connect failed: {}", format_error_chain(&e)))?;
-        let (send, recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| format!("iroh UCM open_bi failed: {}", format_error_chain(&e)))?;
-        let mut guard = self.cached_conn.lock().await;
-        if let Some((old_conn, _)) = guard.replace((conn.clone(), 1)) {
-            old_conn.close(0u32.into(), b"stream limit rotate");
-        }
-        Ok((conn, send, recv))
+        active_conn: &mut Option<Arc<ManagedQuicConn>>,
+    ) -> Result<
+        (
+            Arc<ManagedQuicConn>,
+            iroh::endpoint::SendStream,
+            iroh::endpoint::RecvStream,
+        ),
+        String,
+    > {
+        open_managed_quic_bi_stream(
+            &self.cached_conn,
+            &self.endpoint,
+            &self.peer_addr,
+            NOBLE_UCM_SYNC_ALPN,
+            MAX_STREAMS_PER_CONN,
+            "UCM",
+            active_conn,
+        )
+        .await
     }
 
     async fn rpc_ucm(
@@ -2134,16 +2138,17 @@ impl IrohUcmSyncClient {
                 req_bytes.len()
             ));
         }
+        let mut active_conn: Option<Arc<ManagedQuicConn>> = None;
         let rpc_fut = async {
-            let (conn, mut send, mut recv) = self.open_bi_stream().await?;
+            let (managed, mut send, mut recv) = self.open_bi_stream(&mut active_conn).await?;
             if let Err(err) = write_frame(&mut send, req_kind, &req_bytes).await {
-                self.evict_cached_conn(&conn).await;
+                self.evict_cached_conn(&managed).await;
                 return Err(err.to_string());
             }
             let (status, payload) = match read_bounded_payload(&mut recv, max_resp_bytes).await {
                 Ok(pair) => pair,
                 Err(err) => {
-                    self.evict_cached_conn(&conn).await;
+                    self.evict_cached_conn(&managed).await;
                     return Err(err.to_string());
                 }
             };
@@ -2155,9 +2160,15 @@ impl IrohUcmSyncClient {
             serde_json::from_slice(&payload)
                 .map_err(|e| format!("malformed UCM response JSON: {e}"))
         };
-        tokio::time::timeout(self.rpc_timeout, rpc_fut)
-            .await
-            .map_err(|_| "UCM QUIC RPC timed out".to_string())?
+        match tokio::time::timeout(self.rpc_timeout, rpc_fut).await {
+            Ok(res) => res,
+            Err(_) => {
+                if let Some(managed) = active_conn {
+                    self.evict_cached_conn(&managed).await;
+                }
+                Err("UCM QUIC RPC timed out".to_string())
+            }
+        }
     }
 
     async fn get_branch_head(

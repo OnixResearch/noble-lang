@@ -1153,7 +1153,7 @@ pub enum ProofCacheHamtNode {
 
 /// Extract the 4-bit HAMT routing nibble at `depth` from a 32-byte key digest.
 ///
-/// Returns `None` if `depth >= MAX_HAMT_DEPTH` (`64`).
+/// Returns `None` if `depth >= 64` (the 64 nibbles of a 32-byte digest).
 #[must_use]
 pub fn hamt_nibble_at(key: &Blake3Hex32, depth: usize) -> Option<u8> {
     let &byte = key.as_bytes().get(depth / 2)?;
@@ -1238,9 +1238,13 @@ pub fn decode_proof_cache_hamt_node(raw: &[u8]) -> Result<ProofCacheHamtNode, St
             }
             Ok(ProofCacheHamtNode::Internal { bitmap, children })
         }
-        other => Err(npc1_err(
+        WorldNodeKind::SpecNfd1
+        | WorldNodeKind::ProofNld1
+        | WorldNodeKind::CodeNpkgV3
+        | WorldNodeKind::EquivEdge
+        | WorldNodeKind::WorldRoot => Err(npc1_err(
             E_NPC1_WIRE_INVALID,
-            format!("unexpected NMD1 node kind `{}` in proof cache", other.as_str()),
+            format!("unexpected NMD1 node kind `{}` in proof cache", kind.as_str()),
         )),
     }
 }

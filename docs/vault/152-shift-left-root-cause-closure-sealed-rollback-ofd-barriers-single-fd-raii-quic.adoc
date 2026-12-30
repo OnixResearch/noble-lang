@@ -1,0 +1,38 @@
+= Shift-Left Root-Cause Closure: Sealed MVCC Rollback, Kernel-OFD Write Barriers, Single-FD Owner-Only Reads, Exact-Entry Cross-ISA Pareto, & RAII Managed QUIC Pool
+:scope: noble
+
+== Summary
+
+Following the 3-way independent Round-2 Red-Team Re-Audit of `fddf1cff` (`0 P0, 2 P1, 6 P2, 9 P3`) and a follow-up Verification Re-Audit (`0 P0, 0 P1, 2 P2, 3 P3`), every single finding was eliminated at its structural root (correctness-by-construction rather than additive band-aids), leaving zero open P0/P1/P2/P3 findings and passing all 23/23 hygiene gates, 25/25 monotonic ratchets, Vein, Octet (`0` errors), and cross-crate test suites.
+
+== 1. Shift-Left Structural Fixes
+
+=== Storage, Locks & GC (`crates/noble-store-core`)
+* **Single Canonical Temp Predicate (`fs_slot::is_noble_temp_filename`):** Centralized `.tmp.` recognition (`starts_with('.') && contains(".tmp.") && !ends_with(".lock")`) across `fs_slot.rs` and `local_disk.rs`, making it structurally impossible for GC to unlink live `flock(2)` branch lockfiles (even for branch names containing `.tmp.`).
+* **Single-FD Owner-Only Read (`fs_slot::read_regular_file_nofollow_owner_only`):** Opens secret-key files once with `O_NOFOLLOW | O_NONBLOCK`, verifies `is_file()` and Unix `(mode & 0o077) == 0` via `fstat(fd)` on the opened descriptor, and reads bounded bytes from that exact fd (`ReadOwnerOnlyError`), eliminating `lstat -> open` permission TOCTOU across the repo.
+* **Read-Only Slot Scanning & Phase-2-Only Cleanup (`AtomicFsSlotTable::scan_committed_slots_readonly`):** Separated read-only slot discovery from mutating `.tmp.*` unlinking so Phase 1 and lock-free `collect_all_store_gc_roots` perform zero filesystem writes; routed `slots/` temp sweeping through Phase 2 `extra_tmp_dirs` (gaining two-phase symlink abort safety and 60s unparsed-temp grace period); resolved `slots/`-only `ImplBundle` wire digests inside `collect_all_store_gc_roots`; bound `doc_index` and `slot_table` dirs inside `layout.root_dir()` (`E_GC_STORE_ROOT_MISMATCH`); tolerated concurrently vanishing temp files (`is_noble_temp_filename && NotFound`) in `collect_blob_sweep_dirs` and `collect_sorted_ucm_branch_heads`.
+* **Kernel-OFD Capability-Witness Barriers (`StoreWriteBarrier::try_clone_ofd` & `*_under_barrier`):** Held `StoreWriteBarrier` across all `LocalOfflineStore` (`write_contract`, `write_impl_candidate`, `commit_slot_atomic`) and `DiskDocIndex::publish_entry` multi-step commits. Added `WorldStoreLock::acquire_under_barrier`, `ProofCacheRootLock::acquire_existing_under_barrier`, and `UcmBranchHeadLock::acquire_under_barrier` duplicating the barrier fd onto the exact same kernel open file description (`try_clone()`), preventing early barrier release without re-opening `.gc.lock`.
+* **Sealed Witness Rollback (`AtomicWorldRootRef::restore_root_under_lock`):** Restricted rollback strictly to `Option<&WorldRootSnapshot>` (compile-time `compile_fail,E0308` proof rejecting raw `Blake3Hex32`), and added parent-directory `sync_all()` after rollback unlinks in both `restore_root_under_lock` and `ProofCacheRootLock::remove_root`.
+* **Exact-Entry Multi-Symbol & Cross-ISA Structural Pareto (`ParetoCandidate::from_npkg_v3_entry_unadmitted`):** Single source of truth in `#![no_std]` `merkle_world.rs` matching `(target_isa, spec_id, abi_id, nld1_blake3)` per proof entry without host-ISA `native_exec_image()` restriction, strictly minting `ParetoAdmissionTier::StructuralUnadmitted` (`execution_admitted: false`).
+* **Exhaustiveness & Symmetry:** Replaced `other =>` catch-alls on closed enums `WorldNodeKind` and `FlatDagNode` with explicit variant lists; added per-entry `entry.abi_id()` check (`E_UCM_CUTOFF_ABI_MISMATCH`) in `ucm_verified_cutoff.rs`; corrected `hamt_nibble_at` doc comment (`depth >= 64`).
+
+=== UCM Prove/Test CLI (`crates/noble-tools`)
+* Wired `ParetoCandidate::from_npkg_v3_entry_unadmitted` into `noble ucm prove` (enabling heterogeneous multi-symbol stacks and `FatMultiIsa` / cross-ISA `aarch64-neon` proving on `x86_64` hosts).
+* Wired single-barrier `ProveTxLocks` (`acquire_under_barrier`) and CAS-first `commit_three_roots_under_locks` (`world_root` CAS -> `cache_root` -> `branch_head`) with sealed-witness compensating rollback on Step 2/3 failure.
+* Replaced stringly-typed symlink matching with exhaustive `is_symlink_core_err(&CoreError)`, routed `ucm_cli.rs::commit_branch_head_cas_inner` through `map_lock_acquire_err` (preserving `E_GC_LOCK_TIMEOUT`), and expanded `UCM_PROVE_ADMISSION_NOTE` with explicit `spec_id/abi_id` structural binding & caller-supplied metadata disclosure.
+
+=== Distributed Iroh QUIC Transport (`tools/noble-iroh-store`)
+* Replaced dual-open `load_secret_key_file` with single-fd `read_regular_file_nofollow_owner_only`.
+* Introduced shared RAII `ManagedQuicConn` (`Arc<ManagedQuicConn>` closing only in `Drop` when the final reference drops, outside `AsyncMutex`) across both `IrohUcmSyncClient` and `IrohUcmCacheSyncClient`, recording `active_conn` before `open_bi().await` so RPC timeouts even during stalled `open_bi()` cleanly evict wedged connections without aborting concurrent in-flight streams.
+* Added `is_forbidden_authenticated_ip` rejecting IPv4 broadcast (`255.255.255.255`) and IPv4-mapped IPv6 (`::ffff:0.0.0.0`, `::ffff:224.0.0.1`, `::ffff:255.255.255.255`) targets, and enforced `push_peers` non-empty + `push_peers.is_subset(allowed_peers)` at startup in `IrohUcmSyncServer::bind_with_profile`.
+* Declared `crates/noble-store-core/src/fs_slot.rs` alongside `local_disk.rs` in `dylint.toml` `shell_source_scopes`.
+
+== 2. Verification Receipts
+
+* **`check-tcb-hygiene`:** `23/23` PASS | **`ratchet-scorecard --check-monotonic-against origin/main`:** `25/25` PASS | **`readme --check`:** `18/18` PASS.
+* **`cargo-octet guard --fail-on-errors`:** `0` errors across all modified `src/*.rs` files.
+* **Cross-Crate Tests:** `noble-store-core` `179/179` (`135` integration tests + `44` doctests incl. new `restore_root_under_lock` `compile_fail`), `noble-tools` UCM `46/46`, `tools/noble-iroh-store` UCM `44/44` (`40` integration tests incl. 8-way concurrent cold-start + 1,120-RPC rotation soak + `4` `compile_fail` doctests).
+
+== 3. Upstream Friction Audit
+
+`Upstream Friction: none`

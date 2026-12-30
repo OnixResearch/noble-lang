@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use noble_lower::flat_eval::eval_store_world_ast_flat_regions;
 use noble_ssa_ast::builtins::BuiltinCalleeResolver;
 use noble_ssa_ast::parser::parse_store_world_ssa_with_resolver;
-use noble_store_core::core::{Blake3Hex32, MAX_BUNDLE_BYTES};
+use noble_store_core::core::{Blake3Hex32, CoreError, MAX_BUNDLE_BYTES};
 use noble_store_core::flat_dag_store::get_store_world_prog_dag;
 use noble_store_core::fs_slot::{
     read_regular_file_nofollow, reject_symlink_in_path, resolve_out_dir_path,
@@ -56,8 +56,8 @@ use noble_store_core::ucm_propagate::normalize_pareto_isa_tag;
 use noble_verify_core::binary_delta_export::{
     decode_binary_delta_export_with_limit, MAX_DELTA_WIRE_BYTES,
 };
+use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
 use noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes;
-use noble_verify_core::store_linked::StoreCasNode;
 use noble_verify_ext::flat_ssa_dag::DagDigest;
 use serde_json::json;
 
@@ -104,8 +104,10 @@ pub const MAX_UCM_TEST_ARGS: usize = 6;
 /// Honest boundary admission note emitted by `noble ucm prove`.
 pub const UCM_PROVE_ADMISSION_NOTE: &str = "\
 Structural .npkg v3 and NLD1 wire verification, NPC1 cache ingestion, and StructuralUnadmitted \
-Pareto indexing only; executable RX sealing remains strictly gated by typed Gate 17 .npkg v3 \
-admission.";
+Pareto indexing only; .npkg v3 binding is verified structurally by frozen spec_id/abi_id/isa/nld1 \
+(not dag_root-to-code semantic refinement), and kernel verification flags are recorded as \
+caller-supplied NPC1 metadata pending live Gate 17 replay (execution_admitted=false). Executable \
+RX sealing remains strictly gated by typed Gate 17 .npkg v3 admission.";
 
 /// Fail-closed error code: `noble ucm test` AST evaluation trapped or required memory regions.
 pub const E_NUCM_TEST_EVAL_FAILED: &str = "E_NUCM_TEST_EVAL_FAILED";
@@ -234,6 +236,39 @@ fn verify_and_open_existing_stores(
     Ok((resolved, ucm_store, sharded))
 }
 
+fn is_symlink_core_err(err: &CoreError) -> bool {
+    match err {
+        CoreError::Transport(inner) => inner.starts_with("symlink "),
+        CoreError::InvalidDigest(_)
+        | CoreError::InvalidAuthor(_)
+        | CoreError::InvalidDocKey(_)
+        | CoreError::BundleTooLarge { actual: _, max: _ }
+        | CoreError::ArtifactTooLarge { actual: _, max: _ }
+        | CoreError::WitnessTooLarge { actual: _, max: _ }
+        | CoreError::DuplicateJsonKey(_)
+        | CoreError::MalformedJson(_)
+        | CoreError::InvalidArtifactHex(_)
+        | CoreError::ArtifactHashMismatch {
+            expected: _,
+            actual: _,
+        }
+        | CoreError::BundleHashMismatch {
+            expected: _,
+            actual: _,
+        }
+        | CoreError::AdmissionViolation {
+            code: _,
+            message: _,
+        }
+        | CoreError::EligibilityRejected(_)
+        | CoreError::LayoutValidationFailed {
+            code: _,
+            message: _,
+        }
+        | CoreError::Verifier(_) => false,
+    }
+}
+
 fn read_input_file_nofollow(
     path: &Path,
     max_bytes: usize,
@@ -242,13 +277,12 @@ fn read_input_file_nofollow(
     let resolved = resolve_out_dir_path(path)
         .map_err(|e| UcmCliError::fail(E_NUCM_IO, format!("invalid path for {label}: {e}")))?;
     reject_symlink_in_path(&resolved, false).map_err(|e| {
-        let msg = e.to_string();
-        let code = if msg.starts_with("symlink ") || msg.contains("(rejected fail-closed)") {
+        let code = if is_symlink_core_err(&e) {
             E_NUCM_PROVE_SYMLINK
         } else {
             E_NUCM_IO
         };
-        UcmCliError::fail(code, format!("symlink check failed for {label}: {msg}"))
+        UcmCliError::fail(code, format!("symlink check failed for {label}: {e}"))
     })?;
     read_regular_file_nofollow(&resolved, max_bytes).map_err(|err| match err {
         ReadRegularFileError::SymlinkAttack(msg) => UcmCliError::fail(
@@ -1098,8 +1132,6 @@ struct VerifiedProveInputs {
     npkg_v3_blob: Blake3Hex32,
     proof_bytes: Vec<u8>,
     proof_nld1_blob: Blake3Hex32,
-    proof_table_bytes: Vec<u8>,
-    proof_table_blob: Blake3Hex32,
     cache_entry: ProofCacheEntry,
     pareto_candidate: ParetoCandidate,
 }
@@ -1171,20 +1203,26 @@ fn verify_npkg_exact_stack_entry(
 
 fn build_structural_pareto_candidate(
     npkg_bytes: &[u8],
-    proof_entry_count: usize,
+    spec_id: &Blake3Hex32,
+    abi_id: &Blake3Hex32,
+    proof_nld1_blob: &Blake3Hex32,
     inp: &ProveCliArgs,
 ) -> Result<ParetoCandidate, UcmCliError> {
-    let caps = vec![0u64; proof_entry_count];
-    let cas_node = StoreCasNode::from_npkg_v3_structural_unadmitted(npkg_bytes, Vec::new(), &caps)
-        .map_err(|e| {
-            UcmCliError::fail(
-                E_NPC1_INVALID_NPKG,
-                format!("StoreCasNode structural derivation failed: {e}"),
-            )
-        })?;
-    let pareto_candidate = ParetoCandidate::from_store_cas_node_unadmitted(
-        &cas_node,
+    let target_isa = NpkgCoreIsaProfile::parse_strict(&inp.isa_tag).ok_or_else(|| {
+        UcmCliError::fail(
+            E_NPC1_INVALID_NPKG,
+            format!(
+                "unsupported canonical --isa `{}` for .npkg v3 entry lookup",
+                inp.isa_tag
+            ),
+        )
+    })?;
+    let pareto_candidate = ParetoCandidate::from_npkg_v3_entry_unadmitted(
         npkg_bytes,
+        target_isa,
+        spec_id,
+        abi_id,
+        proof_nld1_blob,
         ParetoCandidateMetrics {
             step_bound: inp.step_bound,
             ct_level: inp.ct_level,
@@ -1282,8 +1320,6 @@ fn validate_prove_artifacts(
     let semantics_blake3 = Blake3Hex32::from_bytes(decoded_nld1.base_closure_blake3());
     let npkg_v3_blob = Blake3Hex32::of_bytes(&npkg_bytes);
     let proof_nld1_blob = Blake3Hex32::of_bytes(&proof_bytes);
-    let proof_table_blob = Blake3Hex32::from_bytes(*npkg_view.proof_table_blake3());
-    let proof_table_bytes = npkg_view.proof_table_slice().to_vec();
 
     let cache_entry = build_verified_prove_cache_entry(
         &ProveCacheBuildInputs {
@@ -1306,8 +1342,13 @@ fn validate_prove_artifacts(
         &inp.isa_tag,
         inp.stack_bytes,
     )?;
-    let pareto_candidate =
-        build_structural_pareto_candidate(&npkg_bytes, npkg_view.proof_entries().len(), inp)?;
+    let pareto_candidate = build_structural_pareto_candidate(
+        &npkg_bytes,
+        &spec_id,
+        &abi_id,
+        &proof_nld1_blob,
+        inp,
+    )?;
 
     Ok(VerifiedProveInputs {
         spec_id,
@@ -1317,8 +1358,6 @@ fn validate_prove_artifacts(
         npkg_v3_blob,
         proof_bytes,
         proof_nld1_blob,
-        proof_table_bytes,
-        proof_table_blob,
         cache_entry,
         pareto_candidate,
     })
@@ -1432,13 +1471,10 @@ fn prepare_branch_update(
 
 fn stage_world_root_update(
     sharded: &mut ShardedDiskBlobStore,
-    existing_world: Option<WorldRootSnapshot>,
+    existing_world: Option<&WorldRootSnapshot>,
     pareto_candidate: ParetoCandidate,
 ) -> Result<(Option<WorldRootSnapshot>, Blake3Hex32, bool), UcmCliError> {
-    let existing_pareto_root = existing_world
-        .as_ref()
-        .and_then(|w| w.pareto_egraph_root())
-        .cloned();
+    let existing_pareto_root = existing_world.and_then(|w| w.pareto_egraph_root()).cloned();
     let pareto_receipt = insert_pareto_candidate_unadmitted(
         sharded,
         existing_pareto_root.as_ref(),
@@ -1453,7 +1489,7 @@ fn stage_world_root_update(
             return Ok((None, root, admitted_to_frontier));
         }
     }
-    let commit_input = match &existing_world {
+    let commit_input = match existing_world {
         Some(parent) => WorldRootCommitInput::next_from(
             parent,
             parent.spec_subgraph_root().cloned(),
@@ -1484,9 +1520,6 @@ fn stage_prove_cas_blobs(
         .map_err(map_prove_test_store_err)?;
     sharded
         .put_blob_verified(&verified.proof_nld1_blob, &verified.proof_bytes)
-        .map_err(map_prove_test_store_err)?;
-    sharded
-        .put_blob_verified(&verified.proof_table_blob, &verified.proof_table_bytes)
         .map_err(map_prove_test_store_err)?;
     ucm_store
         .put_blob_verified(&verified.npkg_v3_blob, &verified.npkg_bytes)
@@ -1533,16 +1566,41 @@ struct RootCommitPlan<'a> {
     prev_cache_root: Option<&'a Blake3Hex32>,
     new_cache_root: &'a Blake3Hex32,
     expected_world_root: Option<&'a Blake3Hex32>,
+    prev_world_snap: Option<&'a WorldRootSnapshot>,
     world_to_commit: Option<&'a WorldRootSnapshot>,
     branch_head_to_write: Option<&'a Blake3Hex32>,
 }
 
-fn commit_three_roots_under_locks(plan: &RootCommitPlan<'_>) -> Result<(), UcmCliError> {
-    if plan.prev_cache_root != Some(plan.new_cache_root) {
-        plan.cache_lock
-            .write_root(plan.new_cache_root)
-            .map_err(|e| UcmCliError::fail(E_NUCM_IO, format!("write proof cache root: {e}")))?;
+fn append_world_rollback(msg: &mut String, world_changed: bool, plan: &RootCommitPlan<'_>) {
+    if !world_changed {
+        return;
     }
+    if let Err(rb_err) = plan
+        .world_ref
+        .restore_root_under_lock(plan.world_lock, plan.prev_world_snap)
+    {
+        msg.push_str(&format!("; world_root rollback failed: {rb_err}"));
+    }
+}
+
+fn append_cache_rollback(msg: &mut String, cache_changed: bool, plan: &RootCommitPlan<'_>) {
+    if !cache_changed {
+        return;
+    }
+    let res = match plan.prev_cache_root {
+        Some(prev) => plan.cache_lock.write_root(prev),
+        None => plan.cache_lock.remove_root(),
+    };
+    if let Err(rb_err) = res {
+        msg.push_str(&format!("; cache_root rollback failed: {rb_err}"));
+    }
+}
+
+fn commit_three_roots_under_locks(plan: &RootCommitPlan<'_>) -> Result<(), UcmCliError> {
+    let world_changed = plan.world_to_commit.is_some();
+    let cache_changed = plan.prev_cache_root != Some(plan.new_cache_root);
+
+    // Step 1 (CAS-first): if this fails, zero roots have been modified.
     if let Some(new_world_snap) = plan.world_to_commit {
         plan.world_ref
             .compare_and_swap_under_lock(
@@ -1559,12 +1617,61 @@ fn commit_three_roots_under_locks(plan: &RootCommitPlan<'_>) -> Result<(), UcmCl
                 }
             })?;
     }
+
+    // Step 2: write proof cache root; on failure, roll back world_root if modified.
+    if cache_changed {
+        if let Err(e) = plan.cache_lock.write_root(plan.new_cache_root) {
+            let mut msg = format!("write proof cache root: {e}");
+            append_world_rollback(&mut msg, world_changed, plan);
+            return Err(UcmCliError::fail(E_NUCM_IO, msg));
+        }
+    }
+
+    // Step 3: write branch head; on failure, roll back cache_root and world_root if modified.
     if let Some(new_head) = plan.branch_head_to_write {
-        plan.branch_lock
-            .write_head(new_head)
-            .map_err(|e| UcmCliError::fail(E_NUCM_IO, format!("write branch head: {e}")))?;
+        if let Err(e) = plan.branch_lock.write_head(new_head) {
+            let mut msg = format!("write branch head: {e}");
+            append_cache_rollback(&mut msg, cache_changed, plan);
+            append_world_rollback(&mut msg, world_changed, plan);
+            return Err(UcmCliError::fail(E_NUCM_IO, msg));
+        }
     }
     Ok(())
+}
+
+/// Canonical 4-lock guard bundle for `noble ucm prove`.
+/// Field order is reverse acquisition order so Rust drops inner locks before `_write_barrier`.
+struct ProveTxLocks {
+    branch_lock: UcmBranchHeadLock,
+    cache_lock: ProofCacheRootLock,
+    world_lock: WorldStoreLock,
+    _write_barrier: StoreWriteBarrier,
+}
+
+fn acquire_prove_tx_locks(
+    resolved_store: &Path,
+    branch: &BranchName,
+) -> Result<ProveTxLocks, UcmCliError> {
+    let disk_branch = UcmBranchName::parse(branch.as_str())
+        .map_err(|e| UcmCliError::fail(E_NUCM_IO, e.to_string()))?;
+    // Strict canonical GC lock acquisition order (one shared `.gc.lock` barrier fd):
+    // StoreWriteBarrier -> WorldStoreLock -> ProofCacheRootLock -> UcmBranchHeadLock
+    let write_barrier = StoreWriteBarrier::acquire_existing(resolved_store)
+        .map_err(|e| map_lock_acquire_err(e, "store write barrier"))?;
+    let world_lock = WorldStoreLock::acquire_under_barrier(resolved_store, &write_barrier)
+        .map_err(|e| map_lock_acquire_err(e, "world store lock"))?;
+    let cache_lock =
+        ProofCacheRootLock::acquire_existing_under_barrier(resolved_store, &write_barrier)
+            .map_err(|e| map_lock_acquire_err(e, "proof cache root lock"))?;
+    let branch_lock =
+        UcmBranchHeadLock::acquire_under_barrier(resolved_store, &disk_branch, &write_barrier)
+            .map_err(|e| map_lock_acquire_err(e, "ucm branch head lock"))?;
+    Ok(ProveTxLocks {
+        branch_lock,
+        cache_lock,
+        world_lock,
+        _write_barrier: write_barrier,
+    })
 }
 
 fn load_locked_world_state(
@@ -1589,19 +1696,7 @@ fn commit_prove_transaction(
     ctx: &ProveTxContext<'_>,
     verified: VerifiedProveInputs,
 ) -> Result<ProveTxOutcome, UcmCliError> {
-    let disk_branch = UcmBranchName::parse(ctx.branch.as_str())
-        .map_err(|e| UcmCliError::fail(E_NUCM_IO, e.to_string()))?;
-
-    // Strict canonical GC lock acquisition order:
-    // StoreWriteBarrier -> WorldStoreLock -> ProofCacheRootLock -> UcmBranchHeadLock
-    let _write_barrier = StoreWriteBarrier::acquire_existing(ctx.resolved_store)
-        .map_err(|e| map_lock_acquire_err(e, "store write barrier"))?;
-    let world_lock = WorldStoreLock::acquire(ctx.resolved_store)
-        .map_err(|e| map_lock_acquire_err(e, "world store lock"))?;
-    let cache_lock = ProofCacheRootLock::acquire_existing(ctx.resolved_store)
-        .map_err(|e| map_lock_acquire_err(e, "proof cache root lock"))?;
-    let branch_lock = UcmBranchHeadLock::acquire(ctx.resolved_store, &disk_branch)
-        .map_err(|e| map_lock_acquire_err(e, "ucm branch head lock"))?;
+    let locks = acquire_prove_tx_locks(ctx.resolved_store, ctx.branch)?;
 
     let (head_hash, current_snap) = read_and_verify_locked_branch_head(ucm_store, ctx)?;
     let (next_snap_opt, updated_paths, generation) = prepare_branch_update(
@@ -1613,7 +1708,8 @@ fn commit_prove_transaction(
 
     let (world_ref, expected_world_root, existing_world) =
         load_locked_world_state(sharded, ctx.resolved_store)?;
-    let prev_cache_root = cache_lock
+    let prev_cache_root = locks
+        .cache_lock
         .read_root()
         .map_err(|e| UcmCliError::fail(E_NUCM_STORE, format!("read proof cache root: {e}")))?;
 
@@ -1623,7 +1719,7 @@ fn commit_prove_transaction(
             .map_err(map_prove_test_store_err)?;
     let new_cache_root = cache_receipt.new_cache_root().clone();
     let (world_to_commit, final_world_root, pareto_admitted_to_frontier) =
-        stage_world_root_update(sharded, existing_world, verified.pareto_candidate)?;
+        stage_world_root_update(sharded, existing_world.as_ref(), verified.pareto_candidate)?;
     let (snapshot_hash, branch_head_to_write) = match next_snap_opt {
         Some(ref next_snap) => {
             let hash = put_snapshot(ucm_store, next_snap).map_err(map_prove_test_store_err)?;
@@ -1634,12 +1730,13 @@ fn commit_prove_transaction(
 
     commit_three_roots_under_locks(&RootCommitPlan {
         world_ref: &world_ref,
-        world_lock: &world_lock,
-        cache_lock: &cache_lock,
-        branch_lock: &branch_lock,
+        world_lock: &locks.world_lock,
+        cache_lock: &locks.cache_lock,
+        branch_lock: &locks.branch_lock,
         prev_cache_root: prev_cache_root.as_ref(),
         new_cache_root: &new_cache_root,
         expected_world_root: expected_world_root.as_ref(),
+        prev_world_snap: existing_world.as_ref(),
         world_to_commit: world_to_commit.as_ref(),
         branch_head_to_write: branch_head_to_write.as_ref(),
     })?;

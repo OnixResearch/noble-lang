@@ -7,6 +7,8 @@ use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, SecretKey, TransportAddr};
@@ -21,8 +23,9 @@ use noble_iroh_store::local_disk::{
 use noble_iroh_store::storage_port::SlotStoragePort;
 use noble_iroh_store::ucm_cache_sync::{
     cmd_ucm_cache_sync, sync_proof_cache_over_quic_bao, CacheSyncWireRequest,
-    CacheSyncWireResponse, IrohUcmCacheSyncServer, CACHE_SYNC_REQ_KIND, CACHE_SYNC_RESP_STATUS_OK,
-    E_CACHE_SYNC_REMOTE_TAMPER, NOBLE_UCM_CACHE_SYNC_ALPN, PROOF_CACHE_ROOT_FILENAME,
+    CacheSyncWireResponse, IrohUcmCacheSyncClient, IrohUcmCacheSyncServer, CACHE_SYNC_REQ_KIND,
+    CACHE_SYNC_RESP_STATUS_OK, E_CACHE_SYNC_REMOTE_TAMPER, MAX_CACHE_SYNC_STREAMS_PER_CONN,
+    NOBLE_UCM_CACHE_SYNC_ALPN, PROOF_CACHE_ROOT_FILENAME,
 };
 use noble_iroh_store::ucm_proof_cache::{
     cache_hamt_key, collect_proof_cache_stats, get_proof_cache_entry, put_proof_cache_entry,
@@ -1083,4 +1086,142 @@ async fn cmd_ucm_cache_sync_pull_authenticates_to_authenticated_bind_server() {
 
     accept_task.await.expect("join bounded server");
     server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_shared_cache_client_cold_start_and_rotation_no_aborts() {
+    // Phase 1 (P2-2): Multiple concurrent tasks racing on a cold `IrohUcmCacheSyncClient`
+    // (`cached_conn == None`) each dial and replace the cached `Arc<ManagedQuicConn>`.
+    // With a 60ms server-side response delay, replacing the cached entry MUST NOT close
+    // the previous connection while sibling in-flight RPCs are still reading their responses.
+    let expected_root = digest_of("concurrent_cold_start_root");
+    let expected_hex = expected_root.to_hex();
+
+    let delayed_ep = Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
+        .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .expect("bind addr")
+        .alpns(vec![NOBLE_UCM_CACHE_SYNC_ALPN.to_vec()])
+        .bind()
+        .await
+        .expect("bind delayed server endpoint");
+    let delayed_addr = delayed_ep.addr();
+    let delayed_ep_srv = delayed_ep.clone();
+    let delayed_hex = expected_hex.clone();
+    let delayed_task = tokio::spawn(async move {
+        let mut conn_tasks = tokio::task::JoinSet::new();
+        while let Some(incoming) = delayed_ep_srv.accept().await {
+            let root_hex = delayed_hex.clone();
+            conn_tasks.spawn(async move {
+                let Ok(conn) = incoming.await else {
+                    return;
+                };
+                let mut stream_tasks = tokio::task::JoinSet::new();
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let resp_hex = root_hex.clone();
+                    stream_tasks.spawn(async move {
+                        let req = read_rogue_request(&mut recv).await;
+                        assert_eq!(req, CacheSyncWireRequest::GetCacheRoot);
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        write_rogue_response(
+                            &mut send,
+                            &CacheSyncWireResponse::CacheRoot {
+                                root_hex: Some(resp_hex),
+                            },
+                        )
+                        .await;
+                    });
+                }
+                while stream_tasks.join_next().await.is_some() {}
+            });
+        }
+        while conn_tasks.join_next().await.is_some() {}
+    });
+
+    const CONCURRENT_COLD_TASKS: usize = 8;
+    let cold_client = Arc::new(
+        IrohUcmCacheSyncClient::bind_loopback(delayed_addr)
+            .await
+            .expect("bind shared cold client"),
+    );
+    let barrier = Arc::new(tokio::sync::Barrier::new(CONCURRENT_COLD_TASKS));
+    let mut cold_handles = Vec::with_capacity(CONCURRENT_COLD_TASKS);
+    for _ in 0..CONCURRENT_COLD_TASKS {
+        let c = Arc::clone(&cold_client);
+        let b = Arc::clone(&barrier);
+        cold_handles.push(tokio::spawn(async move {
+            let _ = b.wait().await;
+            c.get_cache_root().await
+        }));
+    }
+    for (idx, h) in cold_handles.into_iter().enumerate() {
+        let got = h
+            .await
+            .expect("join cold-start task")
+            .unwrap_or_else(|e| panic!("cold-start concurrent RPC {idx} aborted: {e}"));
+        assert_eq!(got, Some(expected_root.clone()));
+    }
+    let owned_cold = Arc::try_unwrap(cold_client)
+        .ok()
+        .expect("sole remaining cold client Arc");
+    owned_cold.close().await;
+    delayed_ep.close().await;
+    let _ = delayed_task.await;
+
+    // Phase 2 (P2-2): 8 concurrent tasks sharing one `IrohUcmCacheSyncClient` crossing the
+    // `MAX_CACHE_SYNC_STREAMS_PER_CONN` rotation threshold against a live `IrohUcmCacheSyncServer`
+    // must complete 100% of RPCs with zero premature `conn.close()` aborts.
+    let dir = TempDirGuard::create("conc_shared_rotate");
+    let srv_dir = dir.path().join("srv");
+    let mut store = ShardedDiskBlobStore::open(srv_dir.join("blobs")).expect("open srv blobs");
+    let key = make_key("conc_rotate_entry", ProofCacheKind::PureTest);
+    let entry = ProofCacheEntry::new(
+        key,
+        ProofCachePayload::PureTest {
+            input_digest: digest_of("in:rot"),
+            output_digest: digest_of("out:rot"),
+            passed: true,
+            step_count: 5,
+        },
+    )
+    .expect("entry");
+    let receipt = put_proof_cache_entry(&mut store, None, &entry).expect("put entry");
+    let live_root = receipt.new_cache_root().clone();
+    write_root_file(&srv_dir, &live_root);
+
+    let server = IrohUcmCacheSyncServer::bind_loopback(srv_dir)
+        .await
+        .expect("bind live cache server");
+    let accept_task = server.spawn_accept_loop();
+    let shared_client = Arc::new(
+        IrohUcmCacheSyncClient::bind_loopback(server.endpoint_addr())
+            .await
+            .expect("bind shared rotation client"),
+    );
+
+    const WORKERS: usize = 8;
+    const RPCS_PER_WORKER: usize = (MAX_CACHE_SYNC_STREAMS_PER_CONN / WORKERS) + 12;
+    let mut rot_handles = Vec::with_capacity(WORKERS);
+    for worker_idx in 0..WORKERS {
+        let c = Arc::clone(&shared_client);
+        let root_check = live_root.clone();
+        rot_handles.push(tokio::spawn(async move {
+            for call_idx in 0..RPCS_PER_WORKER {
+                let got = c.get_cache_root().await.unwrap_or_else(|e| {
+                    panic!("worker {worker_idx} rpc {call_idx} failed across rotation: {e}")
+                });
+                assert_eq!(got, Some(root_check.clone()));
+            }
+        }));
+    }
+    for h in rot_handles {
+        h.await.expect("join rotation worker");
+    }
+
+    let owned_rot = Arc::try_unwrap(shared_client)
+        .ok()
+        .expect("sole remaining rotation client Arc");
+    owned_rot.close().await;
+    server.close().await;
+    let _ = accept_task.await;
 }

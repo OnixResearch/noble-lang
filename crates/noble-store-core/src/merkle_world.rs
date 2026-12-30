@@ -29,8 +29,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
 
+use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
 use noble_verify_core::npkg_v3_core::{
-    verify_npkg_v3_structural_bytes, NpkgV3Admitted, NpkgV3StructuralView,
+    verify_npkg_v3_structural_bytes, NpkgV3Admitted, NpkgV3ProofEntry, NpkgV3StructuralView,
 };
 use noble_verify_core::store_linked::StoreCasNode;
 use noble_verify_ext::flat_ssa_dag::{DagDigest, DagNodeId, FlatDagArena, FlatDagNode};
@@ -537,9 +538,13 @@ fn load_hamt_node<S: SlotStoragePort>(
             check_no_duplicate_children(&children)?;
             Ok(HamtNode::Internal { bitmap, children })
         }
-        other => Err(world_err(
+        WorldNodeKind::SpecNfd1
+        | WorldNodeKind::ProofNld1
+        | WorldNodeKind::CodeNpkgV3
+        | WorldNodeKind::EquivEdge
+        | WorldNodeKind::WorldRoot => Err(world_err(
             E_MERKLE_WORLD_KIND,
-            format!("expected HAMT node, got {}", other.as_str()),
+            format!("expected HAMT node, got {}", kind.as_str()),
         )),
     }
 }
@@ -2045,6 +2050,45 @@ fn derive_npkg_v3_pareto_attrs(
     })
 }
 
+fn derive_npkg_v3_entry_pareto_attrs(
+    view: &NpkgV3StructuralView<'_>,
+    pe: &NpkgV3ProofEntry<'_>,
+) -> Result<DerivedNpkgParetoAttrs, StoreError> {
+    let isa_tag = pe.isa_profile().as_str().to_string();
+    validate_isa_tag(&isa_tag)?;
+    let sym_size = view
+        .symbols()
+        .get(pe.symbol_index())
+        .map_or(0u64, |sym| u64::from(sym.size_bytes()));
+    let rx_len = pe.rx_bytes().len() as u64;
+    let code_bytes = if sym_size > 0 {
+        if rx_len > 0 && rx_len != sym_size {
+            return Err(world_err(
+                E_MERKLE_WORLD_INVALID_NPKG,
+                format!(
+                    ".npkg v3 symbol size_bytes ({sym_size}) disagrees with entry rx_bytes ({rx_len})"
+                ),
+            ));
+        }
+        sym_size
+    } else if rx_len > 0 {
+        rx_len
+    } else {
+        view.exec_text_len()
+    };
+    if code_bytes == 0 {
+        return Err(world_err(
+            E_MERKLE_WORLD_INVALID_NPKG,
+            ".npkg v3 proof entry derived code_bytes is zero",
+        ));
+    }
+    Ok(DerivedNpkgParetoAttrs {
+        isa_tag,
+        code_bytes,
+        stack_bytes: u64::from(pe.stack_bound_bytes()),
+    })
+}
+
 impl ParetoCandidate {
     /// Private single minting helper for [`ParetoCandidate`].
     fn validated(
@@ -2161,6 +2205,68 @@ impl ParetoCandidate {
             spec_id,
             npkg_blob_blake3,
             proof_blob_blake3,
+            attrs,
+            metrics,
+            ParetoAdmissionTier::StructuralUnadmitted,
+        )
+    }
+
+    /// Construct an explicitly **UNADMITTED** structural-only [`ParetoCandidate`] from an exact
+    /// verified proof entry inside a `.npkg` v3 container (supporting both multi-symbol containers
+    /// with heterogeneous stack bounds and `FatMultiIsa` / non-host ISA entries without depending
+    /// on host-native `native_exec_image()`).
+    ///
+    /// Hard-sets [`ParetoAdmissionTier::StructuralUnadmitted`]: proof-admitted candidates MUST be
+    /// minted solely via [`AdmittedParetoCandidate::from_npkg_v3_admitted`].
+    pub fn from_npkg_v3_entry_unadmitted(
+        npkg_bytes: &[u8],
+        target_isa: NpkgCoreIsaProfile,
+        expected_spec_id: &Blake3Hex32,
+        expected_abi_id: &Blake3Hex32,
+        expected_nld1_blake3: &Blake3Hex32,
+        metrics: ParetoCandidateMetrics,
+    ) -> Result<Self, StoreError> {
+        let view = verify_npkg_v3_structural_bytes(npkg_bytes).map_err(|e| {
+            world_err(
+                E_MERKLE_WORLD_INVALID_NPKG,
+                format!("structural .npkg v3 verification failed: {e}"),
+            )
+        })?;
+        if view.spec_id() != expected_spec_id.as_bytes() {
+            return Err(world_err(
+                E_MERKLE_WORLD_INVALID_NPKG,
+                "structural .npkg v3 header spec_id disagrees with expected_spec_id",
+            ));
+        }
+        if view.abi_id() != expected_abi_id.as_bytes() {
+            return Err(world_err(
+                E_MERKLE_WORLD_INVALID_NPKG,
+                "structural .npkg v3 header abi_id disagrees with expected_abi_id",
+            ));
+        }
+        let Some(pe) = view.proof_entries().iter().find(|pe| {
+            pe.isa_profile() == target_isa
+                && pe.spec_id() == expected_spec_id.as_bytes()
+                && pe.abi_id() == expected_abi_id.as_bytes()
+                && pe.nld1_blake3() == expected_nld1_blake3.as_bytes()
+        }) else {
+            return Err(world_err(
+                E_MERKLE_WORLD_INVALID_NPKG,
+                format!(
+                    ".npkg v3 has no proof entry matching (isa=`{}`, spec_id=`{}`, abi_id=`{}`, \
+                     nld1=`{}`)",
+                    target_isa.as_str(),
+                    expected_spec_id.to_hex(),
+                    expected_abi_id.to_hex(),
+                    expected_nld1_blake3.to_hex()
+                ),
+            ));
+        };
+        let attrs = derive_npkg_v3_entry_pareto_attrs(&view, pe)?;
+        Self::validated(
+            expected_spec_id.clone(),
+            Blake3Hex32::of_bytes(npkg_bytes),
+            expected_nld1_blake3.clone(),
             attrs,
             metrics,
             ParetoAdmissionTier::StructuralUnadmitted,
@@ -2709,6 +2815,74 @@ impl ParetoCandidateReceipt {
     }
 }
 
+fn verify_entry_pareto_candidate_against_view(
+    candidate: &ParetoCandidate,
+    parsed: &NpkgV3StructuralView<'_>,
+    proof_bytes: &[u8],
+) -> Result<(), StoreError> {
+    for pe in parsed.proof_entries() {
+        if pe.spec_id() != candidate.spec_id.as_bytes()
+            || pe.nld1_blake3() != candidate.proof_blob_blake3.as_bytes()
+            || pe.nld1_slice() != proof_bytes
+        {
+            continue;
+        }
+        let attrs = derive_npkg_v3_entry_pareto_attrs(parsed, pe)?;
+        if attrs.isa_tag == candidate.isa_tag
+            && attrs.code_bytes == candidate.code_bytes
+            && attrs.stack_bytes == candidate.stack_bytes
+        {
+            return Ok(());
+        }
+    }
+    Err(world_err(
+        E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
+        "stored .npkg v3 has no matching proof_entry agreeing with StructuralUnadmitted \
+         ParetoCandidate proof/ISA/code_bytes/stack_bytes",
+    ))
+}
+
+fn verify_pareto_attrs_match_candidate(
+    candidate: &ParetoCandidate,
+    derived: DerivedNpkgParetoAttrs,
+) -> Result<(), StoreError> {
+    let DerivedNpkgParetoAttrs {
+        isa_tag: derived_isa,
+        code_bytes: derived_code_bytes,
+        stack_bytes: derived_stack_bytes,
+    } = derived;
+    if derived_isa != candidate.isa_tag {
+        return Err(world_err(
+            E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
+            format!(
+                "stored .npkg v3 ISA `{derived_isa}` disagrees with ParetoCandidate isa_tag `{}`",
+                candidate.isa_tag
+            ),
+        ));
+    }
+    if derived_code_bytes != candidate.code_bytes {
+        return Err(world_err(
+            E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
+            format!(
+                "stored .npkg v3 exec_text_len ({derived_code_bytes}) disagrees with \
+                 ParetoCandidate code_bytes ({})",
+                candidate.code_bytes
+            ),
+        ));
+    }
+    if derived_stack_bytes != candidate.stack_bytes {
+        return Err(world_err(
+            E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
+            format!(
+                "stored .npkg v3 stack_bound_bytes ({derived_stack_bytes}) disagrees with \
+                 ParetoCandidate stack_bytes ({})",
+                candidate.stack_bytes
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn verify_pareto_candidate_against_npkg_and_proof_bytes(
     candidate: &ParetoCandidate,
     npkg_bytes: &[u8],
@@ -2737,56 +2911,29 @@ fn verify_pareto_candidate_against_npkg_and_proof_bytes(
             "stored .npkg v3 container has empty embedded proof_table",
         ));
     }
+    validate_transitive_payload_bytes(
+        TransitivePayloadKind::ProofBlob,
+        proof_bytes,
+        &candidate.proof_blob_blake3,
+    )?;
+    if !candidate.is_proof_admitted()
+        && parsed.proof_table_blake3() != candidate.proof_blob_blake3.as_bytes()
+    {
+        return verify_entry_pareto_candidate_against_view(candidate, &parsed, proof_bytes);
+    }
     if parsed.proof_table_blake3() != candidate.proof_blob_blake3.as_bytes() {
         return Err(world_err(
             E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
             "stored .npkg v3 proof_table_blake3 disagrees with ParetoCandidate proof_blob_blake3",
         ));
     }
-    validate_transitive_payload_bytes(
-        TransitivePayloadKind::ProofBlob,
-        proof_bytes,
-        &candidate.proof_blob_blake3,
-    )?;
     if proof_bytes != parsed.proof_table_slice() {
         return Err(world_err(
             E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
             "stored proof blob bytes disagree with .npkg v3 embedded proof_table",
         ));
     }
-    let DerivedNpkgParetoAttrs {
-        isa_tag: derived_isa,
-        code_bytes: derived_code_bytes,
-        stack_bytes: derived_stack_bytes,
-    } = derive_npkg_v3_pareto_attrs(&parsed)?;
-    if derived_isa != candidate.isa_tag {
-        return Err(world_err(
-            E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
-            format!(
-                "stored .npkg v3 ISA `{derived_isa}` disagrees with ParetoCandidate isa_tag `{}`",
-                candidate.isa_tag
-            ),
-        ));
-    }
-    if derived_code_bytes != candidate.code_bytes {
-        return Err(world_err(
-            E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
-            format!(
-                "stored .npkg v3 exec_text_len ({derived_code_bytes}) disagrees with ParetoCandidate code_bytes ({})",
-                candidate.code_bytes
-            ),
-        ));
-    }
-    if derived_stack_bytes != candidate.stack_bytes {
-        return Err(world_err(
-            E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
-            format!(
-                "stored .npkg v3 stack_bound_bytes ({derived_stack_bytes}) disagrees with ParetoCandidate stack_bytes ({})",
-                candidate.stack_bytes
-            ),
-        ));
-    }
-    Ok(())
+    verify_pareto_attrs_match_candidate(candidate, derive_npkg_v3_pareto_attrs(&parsed)?)
 }
 
 fn verify_pareto_candidate_blobs_in_storage<S: SlotStoragePort>(

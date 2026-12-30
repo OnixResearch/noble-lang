@@ -1358,3 +1358,94 @@ async fn test6_ucm_cli_strict_serve_parser_readonly_default_and_authenticated_pu
     let srv_status = child.wait().expect("wait bounded ucm-serve");
     assert!(srv_status.success(), "ucm-serve exited abnormally");
 }
+
+// ---------------------------------------------------------------------------
+// Test 7 (P3-1 / P3-2): IPv4 Broadcast & IPv4-Mapped IPv6 Rejection +
+// AuthenticatedBind Startup Subset Invariant for UcmPushPolicy
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test7_authenticated_ip_broadcast_mapped_v6_and_push_subset_rejected() {
+    let dir = TempDirGuard::create("p3_ip_and_push_subset");
+    let srv_dir = dir.path().join("ucm_srv");
+
+    let server_key = SecretKey::from_bytes(&[0x91; 32]);
+    let peer_a_key = SecretKey::from_bytes(&[0x92; 32]);
+    let peer_b_key = SecretKey::from_bytes(&[0x93; 32]);
+    let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+
+    let mut allowed_a: BTreeSet<EndpointId> = BTreeSet::new();
+    let _ = allowed_a.insert(peer_a_key.public());
+    let profile_a = TransportBindProfile::AuthenticatedBind {
+        bind_addr,
+        allowed_peers: allowed_a.clone(),
+    };
+
+    // P3-1: IPv4 broadcast and IPv4-mapped IPv6 unspecified/multicast/broadcast MUST fail
+    // closed with E_TRANSPORT_ADDR_FORBIDDEN under AuthenticatedBind!
+    for addr_str in [
+        "255.255.255.255:4433",
+        "[::ffff:0.0.0.0]:4433",
+        "[::ffff:224.0.0.1]:4433",
+        "[::ffff:255.255.255.255]:4433",
+        "[::]:4433",
+        "[ff02::1]:4433",
+    ] {
+        let sa: SocketAddr = addr_str.parse().expect("parse forbidden test SocketAddr");
+        let peer = EndpointAddr::from_parts(peer_a_key.public(), [TransportAddr::Ip(sa)]);
+        let err = validate_peer_addr_for_profile(&peer, &profile_a)
+            .expect_err("forbidden authenticated peer IP must fail closed");
+        assert!(
+            err.to_string().contains(E_TRANSPORT_ADDR_FORBIDDEN),
+            "expected {E_TRANSPORT_ADDR_FORBIDDEN} for `{addr_str}`, got: {err}"
+        );
+    }
+
+    // Valid unicast IPv4-mapped IPv6 peer address with non-zero port remains accepted.
+    let valid_v6_sa: SocketAddr = "[::ffff:192.0.2.1]:4433"
+        .parse()
+        .expect("parse valid unicast v4-mapped v6");
+    let valid_v6_peer =
+        EndpointAddr::from_parts(peer_a_key.public(), [TransportAddr::Ip(valid_v6_sa)]);
+    validate_peer_addr_for_profile(&valid_v6_peer, &profile_a)
+        .expect("valid unicast IPv4-mapped IPv6 address must be allowed");
+
+    // P3-2: Under AuthenticatedBind { allowed_peers: {A} }, empty, disjoint {B}, or superset
+    // {A, B} AllowAuthorizedPeers push policies MUST fail closed at bind_with_profile!
+    let mut push_b: BTreeSet<EndpointId> = BTreeSet::new();
+    let _ = push_b.insert(peer_b_key.public());
+    let mut push_ab: BTreeSet<EndpointId> = BTreeSet::new();
+    let _ = push_ab.insert(peer_a_key.public());
+    let _ = push_ab.insert(peer_b_key.public());
+
+    for (label, bad_push_peers) in [
+        ("empty", BTreeSet::new()),
+        ("disjoint_B", push_b),
+        ("superset_AB", push_ab),
+    ] {
+        let err = IrohUcmSyncServer::bind_with_profile(
+            srv_dir.clone(),
+            UcmPushPolicy::AllowAuthorizedPeers(bad_push_peers),
+            Some(server_key.clone()),
+            profile_a.clone(),
+        )
+        .await
+        .err()
+        .expect("invalid push_peers under AuthenticatedBind must fail closed");
+        assert!(
+            err.to_string().contains(E_TRANSPORT_AUTH_REQUIRED),
+            "expected {E_TRANSPORT_AUTH_REQUIRED} for push_peers={label}, got: {err}"
+        );
+    }
+
+    // Valid non-empty subset {A} <= {A} binds cleanly.
+    let ok_srv = IrohUcmSyncServer::bind_with_profile(
+        srv_dir,
+        UcmPushPolicy::AllowAuthorizedPeers(allowed_a),
+        Some(server_key),
+        profile_a,
+    )
+    .await
+    .expect("subset push_peers under AuthenticatedBind must succeed");
+    ok_srv.close().await;
+}

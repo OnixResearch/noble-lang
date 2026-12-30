@@ -29,11 +29,11 @@ use crate::core::{
     MAX_BUNDLE_BYTES, MAX_CONTRACT_ENTRY_BYTES,
 };
 use crate::fs_slot::{
-    atomic_write_via_nofollow_temp, is_pid_alive, next_atomic_write_seq, parse_tmp_pid,
-    persist_verified_slot_to_dir, read_regular_file_nofollow,
+    atomic_write_via_nofollow_temp, is_noble_temp_filename, is_pid_alive, next_atomic_write_seq,
+    parse_tmp_pid, persist_verified_slot_to_dir, read_regular_file_nofollow,
     read_regular_file_nofollow_if_present, reject_if_symlink, reject_symlink_in_path,
-    resolve_out_dir_path, verify_existing_dir_no_symlinks, AtomicFsSlotTable,
-    ReadRegularFileError, SlotDirRecoveryReport,
+    resolve_out_dir_path, scan_committed_slots_readonly_in_dir, verify_existing_dir_no_symlinks,
+    AtomicFsSlotTable, CommittedSlotRecord, ReadRegularFileError,
 };
 use crate::merkle_world::WorldRootSnapshot;
 use crate::storage_port::{
@@ -109,10 +109,20 @@ fn collect_sorted_dir_files(
             CoreError::Transport(format!("read_dir entry in `{}`: {e}", dir.display()))
         })?;
         let path = entry.path();
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| CoreError::Transport(format!("lstat `{}`: {e}", path.display())))?;
-        reject_if_symlink(&meta, &path, &format!("found in {dir_label}"))?;
         let name = entry.file_name().to_string_lossy().into_owned();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if is_noble_temp_filename(&name) && e.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            Err(e) => {
+                return Err(CoreError::Transport(format!(
+                    "lstat `{}`: {e}",
+                    path.display()
+                )));
+            }
+        };
+        reject_if_symlink(&meta, &path, &format!("found in {dir_label}"))?;
         if !name.starts_with('.') && name.ends_with(suffix) && meta.is_file() {
             if files.len() >= max_files {
                 return Err(CoreError::Transport(format!(
@@ -516,6 +526,7 @@ pub struct DiskDocIndex {
     docs_dir: PathBuf,
     contract_dir: PathBuf,
     impl_dir: PathBuf,
+    gc_lock_root: Option<PathBuf>,
 }
 
 impl DiskDocIndex {
@@ -525,10 +536,23 @@ impl DiskDocIndex {
         let resolved = ensure_hardened_dir(&docs_dir)?;
         let contract_dir = ensure_hardened_dir(&resolved.join("contract"))?;
         let impl_dir = ensure_hardened_dir(&resolved.join("impl"))?;
+        let gc_lock_root = if resolved.file_name() == Some(OsStr::new("docs")) {
+            resolved
+                .parent()
+                .filter(|p| {
+                    !p.as_os_str().is_empty()
+                        && fs::symlink_metadata(p.join("blobs"))
+                            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                })
+                .map(Path::to_path_buf)
+        } else {
+            None
+        };
         Ok(Self {
             docs_dir: resolved,
             contract_dir,
             impl_dir,
+            gc_lock_root,
         })
     }
 
@@ -542,6 +566,7 @@ impl DiskDocIndex {
             docs_dir,
             contract_dir,
             impl_dir,
+            gc_lock_root: Some(layout.root_dir().to_path_buf()),
         })
     }
 
@@ -557,6 +582,7 @@ impl DiskDocIndex {
             docs_dir,
             contract_dir,
             impl_dir,
+            gc_lock_root: Some(layout.root_dir().to_path_buf()),
         })
     }
 
@@ -655,6 +681,10 @@ impl DiskDocIndex {
 
 impl DocIndexPort for DiskDocIndex {
     fn publish_entry(&self, entry: DocIndexEntry) -> Result<(), CoreError> {
+        let _gc_barrier = match &self.gc_lock_root {
+            Some(root) => Some(StoreWriteBarrier::acquire_existing(root)?),
+            None => None,
+        };
         let target_dir = self.target_dir_for_key(&entry.key);
         verify_existing_dir_no_symlinks(target_dir)?;
         let record_id = compute_doc_record_id(&entry);
@@ -886,6 +916,7 @@ impl LocalOfflineStore {
         author: AuthorId,
         entry: &ContractEntry,
     ) -> Result<BundleHash, CoreError> {
+        let _gc_barrier = StoreWriteBarrier::acquire_existing(self.layout.root_dir())?;
         verify_existing_dir_no_symlinks(self.layout.contract_dir())?;
         let wire = entry.to_wire_bytes()?;
         let blob_hash = self.blobs.put_blob(&wire)?;
@@ -979,6 +1010,7 @@ impl LocalOfflineStore {
         sw_import_id: SwImportIdHex,
         proof_context_id: ProofContextId,
     ) -> Result<ImplCandidateRef, CoreError> {
+        let _gc_barrier = StoreWriteBarrier::acquire_existing(self.layout.root_dir())?;
         verify_existing_dir_no_symlinks(self.layout.impl_dir())?;
         let wire = bundle.to_wire_bytes()?;
         let blob_hash = self.blobs.put_blob(&wire)?;
@@ -1150,6 +1182,7 @@ impl SlotStoragePort for LocalOfflineStore {
     }
 
     fn commit_slot_atomic(&mut self, slot: VerifiedImplSlot) -> Result<(), StoreError> {
+        let _gc_barrier = StoreWriteBarrier::acquire_existing(self.layout.root_dir())?;
         let actual = Blake3Hex32::of_bytes(slot.artifact_bytes());
         let verus_ok = noble_verified_cores::store_core::check_slot_hotswap_generation(
             0,
@@ -1239,6 +1272,40 @@ impl StoreWriteBarrier {
     pub fn store_root(&self) -> &Path {
         &self.store_root
     }
+
+    /// Duplicate the open file description onto the exact same kernel `flock(2)` lock without
+    /// re-opening `.gc.lock` or issuing a second `flock(2)` syscall, so sub-locks stay guarded
+    /// even if the caller drops the original [`StoreWriteBarrier`] early.
+    fn try_clone_ofd(&self) -> Result<Self, CoreError> {
+        let dup = self._file.try_clone().map_err(|e| {
+            CoreError::Transport(format!(
+                "dup store write barrier fd for `{}`: {e}",
+                self.store_root.display()
+            ))
+        })?;
+        Ok(Self {
+            store_root: self.store_root.clone(),
+            _file: dup,
+        })
+    }
+}
+
+fn fsync_parent_dir(path: &Path, label: &str) -> Result<(), CoreError> {
+    if let Some(parent_dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let dir_handle = fs::File::open(parent_dir).map_err(|e| {
+            CoreError::Transport(format!(
+                "open parent directory `{}` for fsync after {label}: {e}",
+                parent_dir.display()
+            ))
+        })?;
+        dir_handle.sync_all().map_err(|e| {
+            CoreError::Transport(format!(
+                "fsync parent directory `{}` after {label}: {e}",
+                parent_dir.display()
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 /// Acquire a shared `flock(2)` write barrier on `<store_root>/.gc.lock` so multi-step store
@@ -1303,11 +1370,7 @@ fn collect_stale_tmps_in_dir(
         };
         reject_if_symlink(&meta, &path, "found during GC sweep")?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.')
-            && name.contains(".tmp.")
-            && meta.is_file()
-            && is_stale_tmp_eligible(&name, &meta)
-        {
+        if is_noble_temp_filename(&name) && meta.is_file() && is_stale_tmp_eligible(&name, &meta) {
             out.push((path, meta.len()));
         }
     }
@@ -1318,7 +1381,6 @@ struct StoreGcPinSet {
     blob_digests: BTreeSet<Blake3Hex32>,
     bundle_digests: BTreeSet<BundleHash>,
     slot_keys: BTreeSet<(AbiId, Blake3Hex32)>,
-    slot_orphan_tmps_removed: usize,
 }
 
 impl StoreGcPinSet {
@@ -1327,7 +1389,6 @@ impl StoreGcPinSet {
             blob_digests: BTreeSet::new(),
             bundle_digests: BTreeSet::new(),
             slot_keys: BTreeSet::new(),
-            slot_orphan_tmps_removed: 0,
         }
     }
 
@@ -1359,12 +1420,9 @@ struct BlobSweepPlan {
     tmps_to_delete: Vec<(PathBuf, u64)>,
 }
 
-fn execute_sweep_plan(
-    plan: BlobSweepPlan,
-    initial_stale_tmps_deleted: usize,
-) -> Result<GcReport, CoreError> {
+fn execute_sweep_plan(plan: BlobSweepPlan) -> Result<GcReport, CoreError> {
     let mut deleted_blobs = 0usize;
-    let mut stale_tmps_deleted = initial_stale_tmps_deleted;
+    let mut stale_tmps_deleted = 0usize;
     let mut reclaimed_bytes = 0u64;
 
     for (path, file_len) in plan.tmps_to_delete {
@@ -1394,6 +1452,23 @@ fn execute_sweep_plan(
     })
 }
 
+fn verify_dir_within_store_root(
+    dir: &Path,
+    resolved_root: &Path,
+    label: &str,
+) -> Result<PathBuf, CoreError> {
+    let resolved_dir = resolve_out_dir_path(dir)?;
+    verify_existing_dir_no_symlinks(&resolved_dir)?;
+    if !resolved_dir.starts_with(resolved_root) {
+        return Err(CoreError::Transport(format!(
+            "E_GC_STORE_ROOT_MISMATCH: {label} `{}` is outside layout store root `{}`",
+            resolved_dir.display(),
+            resolved_root.display()
+        )));
+    }
+    Ok(resolved_dir)
+}
+
 /// Garbage-collect unreferenced/orphan blobs (across both flat and 2-level sharded layouts) and
 /// stale `.tmp.*` files safely under the canonical unified GC lock hierarchy.
 pub fn gc_unreferenced_blobs(
@@ -1403,11 +1478,9 @@ pub fn gc_unreferenced_blobs(
     slot_table: &AtomicFsSlotTable,
     active_slots: &[VerifiedImplSlot],
 ) -> Result<GcReport, CoreError> {
-    verify_existing_dir_no_symlinks(layout.root_dir())?;
+    let resolved_root = resolve_out_dir_path(layout.root_dir())?;
+    verify_existing_dir_no_symlinks(&resolved_root)?;
     verify_existing_dir_no_symlinks(blob_store.blobs_dir())?;
-    verify_existing_dir_no_symlinks(doc_index.docs_dir())?;
-    verify_existing_dir_no_symlinks(doc_index.contract_dir())?;
-    verify_existing_dir_no_symlinks(doc_index.impl_dir())?;
     if blob_store.blobs_dir() != layout.blobs_dir() {
         return Err(CoreError::Transport(format!(
             "E_GC_STORE_ROOT_MISMATCH: blob store `{}` does not match layout blobs dir `{}`",
@@ -1415,8 +1488,16 @@ pub fn gc_unreferenced_blobs(
             layout.blobs_dir().display()
         )));
     }
+    let docs_dir = verify_dir_within_store_root(doc_index.docs_dir(), &resolved_root, "doc_index docs dir")?;
+    let contract_dir = verify_dir_within_store_root(
+        doc_index.contract_dir(),
+        &resolved_root,
+        "doc_index contract dir",
+    )?;
+    let impl_dir = verify_dir_within_store_root(doc_index.impl_dir(), &resolved_root, "doc_index impl dir")?;
+    let slot_dir = verify_dir_within_store_root(slot_table.out_dir(), &resolved_root, "slot_table out dir")?;
 
-    let _locks = acquire_unified_gc_locks(layout.root_dir())?;
+    let _locks = acquire_unified_gc_locks(&resolved_root)?;
 
     let mut pins = StoreGcPinSet::new();
     for entry in doc_index.list_all_entries()? {
@@ -1428,37 +1509,35 @@ pub fn gc_unreferenced_blobs(
             .insert((slot.abi_id().clone(), slot.artifact_blake3().clone()));
     }
 
-    let recovery = slot_table.recover_slot_dir()?;
-    let slot_tmps = recovery.orphan_tmps_removed;
-    for committed in &recovery.valid_committed_slots {
-        pins.blob_digests
-            .insert(committed.bundle_blake3.as_digest().clone());
-        pins.bundle_digests.insert(committed.bundle_blake3.clone());
-        pins.slot_keys
-            .insert((committed.abi_id.clone(), committed.artifact_blake3.clone()));
-    }
+    let committed_slots = slot_table.scan_committed_slots_readonly()?;
+    pin_committed_slots(&committed_slots, &mut pins);
 
     let sharded = ShardedDiskBlobStore::open_existing(blob_store.blobs_dir().to_path_buf())?;
-    let reuse_recovery = if slot_table.out_dir() == layout.slots_dir() {
-        Some(&recovery)
+    let reuse_slots = if slot_dir.as_path() == layout.slots_dir() {
+        Some(committed_slots.as_slice())
     } else {
         None
     };
-    collect_all_store_gc_pins_into(layout.root_dir(), &sharded, reuse_recovery, &mut pins)?;
+    collect_all_store_gc_pins_into(&resolved_root, &sharded, reuse_slots, &mut pins)?;
 
     let mut extra_tmp_dirs: Vec<PathBuf> = vec![
-        layout.root_dir().to_path_buf(),
-        doc_index.docs_dir().to_path_buf(),
-        doc_index.contract_dir().to_path_buf(),
-        doc_index.impl_dir().to_path_buf(),
+        resolved_root.clone(),
+        layout.docs_dir().to_path_buf(),
+        layout.contract_dir().to_path_buf(),
+        layout.impl_dir().to_path_buf(),
+        layout.slots_dir().to_path_buf(),
+        docs_dir,
+        contract_dir,
+        impl_dir,
+        slot_dir,
     ];
-    let branches_dir = layout.root_dir().join("ucm-branches");
+    let branches_dir = resolved_root.join("ucm-branches");
     if optional_existing_dir_no_symlinks(&branches_dir)? {
         extra_tmp_dirs.push(branches_dir);
     }
 
     let plan = sharded.plan_sweep_two_phase(&pins, &extra_tmp_dirs)?;
-    execute_sweep_plan(plan, slot_tmps.saturating_add(pins.slot_orphan_tmps_removed))
+    execute_sweep_plan(plan)
 }
 
 // ---------------------------------------------------------------------------
@@ -1483,12 +1562,53 @@ pub struct WorldStoreLock {
     _gc_barrier: Option<StoreWriteBarrier>,
 }
 
+fn verify_barrier_root(
+    dir: &Path,
+    barrier: &StoreWriteBarrier,
+    label: &str,
+) -> Result<PathBuf, CoreError> {
+    let resolved = resolve_out_dir_path(dir)?;
+    verify_existing_dir_no_symlinks(&resolved)?;
+    if resolved.as_path() != barrier.store_root() {
+        return Err(CoreError::Transport(format!(
+            "E_GC_STORE_ROOT_MISMATCH: {label} `{}` does not match barrier root `{}`",
+            resolved.display(),
+            barrier.store_root().display()
+        )));
+    }
+    Ok(resolved)
+}
+
 impl WorldStoreLock {
     /// Acquire exclusive `<lock_dir>/.world-store.lock` under a shared `.gc.lock` write barrier.
     pub fn acquire(lock_dir: &Path) -> Result<Self, CoreError> {
         let resolved = resolve_out_dir_path(lock_dir)?;
         verify_existing_dir_no_symlinks(&resolved)?;
         let gc_barrier = StoreWriteBarrier::acquire_existing(&resolved)?;
+        let lock_path = resolved.join(WORLD_STORE_LOCK_FILENAME);
+        let file = acquire_flock_file(
+            &lock_path,
+            FlockMode::Exclusive,
+            "world store lock",
+            "E_WORLD_STORE_LOCK_TIMEOUT",
+            FLOCK_GC_MAX_RETRIES,
+            FLOCK_GC_RETRY_DELAY,
+        )?;
+        Ok(Self {
+            root_dir: resolved,
+            _file: file,
+            _gc_barrier: Some(gc_barrier),
+        })
+    }
+
+    /// Acquire exclusive `<lock_dir>/.world-store.lock` reusing an already-held
+    /// [`StoreWriteBarrier`] for the same canonical store root without re-opening `.gc.lock`.
+    pub fn acquire_under_barrier(
+        lock_dir: &Path,
+        barrier: &StoreWriteBarrier,
+    ) -> Result<Self, CoreError> {
+        let resolved = verify_barrier_root(lock_dir, barrier, "world store lock dir")?;
+        let gc_barrier = barrier.try_clone_ofd()?;
         let lock_path = resolved.join(WORLD_STORE_LOCK_FILENAME);
         let file = acquire_flock_file(
             &lock_path,
@@ -1749,7 +1869,7 @@ impl ShardedDiskBlobStore {
         let mut pins = StoreGcPinSet::new();
         pins.blob_digests.extend(reachable.iter().cloned());
         let plan = self.plan_sweep_two_phase(&pins, &[])?;
-        execute_sweep_plan(plan, 0)
+        execute_sweep_plan(plan)
     }
 
     /// Unified fail-closed GC across an entire shared store (`world_root.hex`,
@@ -1774,14 +1894,56 @@ impl ShardedDiskBlobStore {
         collect_all_store_gc_pins_into(&resolved_store, self, None, &mut pins)?;
 
         let mut extra_tmp_dirs: Vec<PathBuf> = vec![resolved_store.clone()];
-        for sub in ["ucm-branches", "docs", "contract", "impl"] {
+        for sub in ["ucm-branches", "docs", "contract", "impl", "slots"] {
             let sub_dir = resolved_store.join(sub);
             if optional_existing_dir_no_symlinks(&sub_dir)? {
                 extra_tmp_dirs.push(sub_dir);
             }
         }
         let plan = self.plan_sweep_two_phase(&pins, &extra_tmp_dirs)?;
-        execute_sweep_plan(plan, pins.slot_orphan_tmps_removed)
+        execute_sweep_plan(plan)
+    }
+
+    fn resolve_slot_pinned_blob_digests(&self, pins: &mut StoreGcPinSet) -> Result<(), CoreError> {
+        let dirs = self.collect_blob_sweep_dirs()?;
+        for dir in &dirs {
+            let entries = fs::read_dir(dir)
+                .map_err(|e| CoreError::Transport(format!("read_dir `{}`: {e}", dir.display())))?;
+            for entry_res in entries {
+                let entry = entry_res.map_err(|e| {
+                    CoreError::Transport(format!("read_dir entry `{}`: {e}", dir.display()))
+                })?;
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(m) => m,
+                    Err(e)
+                        if is_noble_temp_filename(&name)
+                            && e.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(CoreError::Transport(format!(
+                            "lstat `{}`: {e}",
+                            path.display()
+                        )));
+                    }
+                };
+                reject_if_symlink(&meta, &path, "during readonly slot pin resolution")?;
+                if !meta.is_file() || name.starts_with('.') {
+                    continue;
+                }
+                let Some(hex_str) = name.strip_suffix(".blob") else {
+                    continue;
+                };
+                let digest = Blake3Hex32::parse_hex(hex_str)?;
+                if !pins.blob_digests.contains(&digest) && pins.matches_blob_file(&digest, &path) {
+                    pins.blob_digests.insert(digest);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn collect_blob_sweep_dirs(&self) -> Result<Vec<PathBuf>, CoreError> {
@@ -1800,9 +1962,21 @@ impl ShardedDiskBlobStore {
         }
         l1_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-        for (_name, path) in l1_entries {
-            let meta = fs::symlink_metadata(&path)
-                .map_err(|e| CoreError::Transport(format!("lstat `{}`: {e}", path.display())))?;
+        for (name, path) in l1_entries {
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e)
+                    if is_noble_temp_filename(&name) && e.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    return Err(CoreError::Transport(format!(
+                        "lstat `{}`: {e}",
+                        path.display()
+                    )));
+                }
+            };
             reject_if_symlink(&meta, &path, "in sharded blobs root")?;
             if meta.is_dir() {
                 dirs_to_sweep.push(path.clone());
@@ -1818,10 +1992,22 @@ impl ShardedDiskBlobStore {
                     l2_list.push((l2_name, l2.path()));
                 }
                 l2_list.sort_by(|a, b| a.0.cmp(&b.0));
-                for (_l2_name, l2_path) in l2_list {
-                    let l2_meta = fs::symlink_metadata(&l2_path).map_err(|e| {
-                        CoreError::Transport(format!("lstat `{}`: {e}", l2_path.display()))
-                    })?;
+                for (l2_name, l2_path) in l2_list {
+                    let l2_meta = match fs::symlink_metadata(&l2_path) {
+                        Ok(m) => m,
+                        Err(e)
+                            if is_noble_temp_filename(&l2_name)
+                                && e.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            continue;
+                        }
+                        Err(e) => {
+                            return Err(CoreError::Transport(format!(
+                                "lstat `{}`: {e}",
+                                l2_path.display()
+                            )));
+                        }
+                    };
                     reject_if_symlink(&l2_meta, &l2_path, "in sharded blobs l1")?;
                     if l2_meta.is_dir() {
                         dirs_to_sweep.push(l2_path);
@@ -1922,11 +2108,21 @@ fn collect_sorted_ucm_branch_heads(
         let entry = entry_res.map_err(|e| {
             CoreError::Transport(format!("read_dir entry in `{}`: {e}", branches_dir.display()))
         })?;
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| CoreError::Transport(format!("lstat `{}`: {e}", path.display())))?;
-        reject_if_symlink(&meta, &path, "found in ucm-branches dir")?;
         let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if is_noble_temp_filename(&name) && e.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            Err(e) => {
+                return Err(CoreError::Transport(format!(
+                    "lstat `{}`: {e}",
+                    path.display()
+                )));
+            }
+        };
+        reject_if_symlink(&meta, &path, "found in ucm-branches dir")?;
         if name.starts_with('.') {
             continue;
         }
@@ -2115,8 +2311,8 @@ fn collect_impl_candidate_gc_pins(
     Ok(())
 }
 
-fn pin_recovered_slots(recovery: &SlotDirRecoveryReport, pins: &mut StoreGcPinSet) {
-    for committed in &recovery.valid_committed_slots {
+fn pin_committed_slots(slots: &[CommittedSlotRecord], pins: &mut StoreGcPinSet) {
+    for committed in slots {
         pins.blob_digests
             .insert(committed.bundle_blake3.as_digest().clone());
         pins.bundle_digests.insert(committed.bundle_blake3.clone());
@@ -2127,7 +2323,7 @@ fn pin_recovered_slots(recovery: &SlotDirRecoveryReport, pins: &mut StoreGcPinSe
 
 fn collect_local_offline_store_gc_pins(
     resolved: &Path,
-    already_recovered_slots: Option<&SlotDirRecoveryReport>,
+    already_scanned_slots: Option<&[CommittedSlotRecord]>,
     pins: &mut StoreGcPinSet,
 ) -> Result<(), CoreError> {
     let mut doc_entries: Vec<DocIndexEntry> = Vec::new();
@@ -2159,17 +2355,13 @@ fn collect_local_offline_store_gc_pins(
 
     collect_impl_candidate_gc_pins(&resolved.join("impl"), pins)?;
 
-    if let Some(recovery) = already_recovered_slots {
-        pin_recovered_slots(recovery, pins);
+    if let Some(committed) = already_scanned_slots {
+        pin_committed_slots(committed, pins);
     } else {
         let slots_dir = resolved.join("slots");
         if optional_existing_dir_no_symlinks(&slots_dir)? {
-            let slot_table = AtomicFsSlotTable::new(slots_dir)?;
-            let recovery = slot_table.recover_slot_dir()?;
-            pins.slot_orphan_tmps_removed = pins
-                .slot_orphan_tmps_removed
-                .saturating_add(recovery.orphan_tmps_removed);
-            pin_recovered_slots(&recovery, pins);
+            let committed = scan_committed_slots_readonly_in_dir(&slots_dir)?;
+            pin_committed_slots(&committed, pins);
         }
     }
     Ok(())
@@ -2178,7 +2370,7 @@ fn collect_local_offline_store_gc_pins(
 fn collect_all_store_gc_pins_into(
     store_root: &Path,
     blob_store: &ShardedDiskBlobStore,
-    already_recovered_slots: Option<&SlotDirRecoveryReport>,
+    already_scanned_slots: Option<&[CommittedSlotRecord]>,
     pins: &mut StoreGcPinSet,
 ) -> Result<(), CoreError> {
     let resolved = resolve_out_dir_path(store_root)?;
@@ -2208,11 +2400,11 @@ fn collect_all_store_gc_pins_into(
     }
 
     // (d) LocalOfflineStore roots (`contract/`, `impl/`, `docs/`, `slots/`)
-    collect_local_offline_store_gc_pins(&resolved, already_recovered_slots, pins)?;
+    collect_local_offline_store_gc_pins(&resolved, already_scanned_slots, pins)?;
     Ok(())
 }
 
-/// Fail-closed unified GC root collector across `world_root.hex`, `ucm-branches/*.head`
+/// Fail-closed unified read-only GC root collector across `world_root.hex`, `ucm-branches/*.head`
 /// (with full `parent_snapshot` ancestry, `NFD1` `dag_blob`s, and `npkg_v3_blob`s),
 /// `ucm-proof-cache.root` (`NPC1` HAMT nodes, leaf entries, and `OptionBProof` `.npkg` v3 +
 /// `NLD1` proof blobs), and `LocalOfflineStore` (`contract/`, `impl/`, `docs/`, `slots/`).
@@ -2222,6 +2414,9 @@ pub fn collect_all_store_gc_roots(
 ) -> Result<BTreeSet<Blake3Hex32>, CoreError> {
     let mut pins = StoreGcPinSet::new();
     collect_all_store_gc_pins_into(store_root, blob_store, None, &mut pins)?;
+    if !pins.bundle_digests.is_empty() || !pins.slot_keys.is_empty() {
+        blob_store.resolve_slot_pinned_blob_digests(&mut pins)?;
+    }
     Ok(pins.blob_digests)
 }
 
@@ -2441,6 +2636,44 @@ impl AtomicWorldRootRef {
     pub fn rollback_to(&self, target_root: &WorldRootSnapshot) -> Result<(), CoreError> {
         self.swap_atomic(target_root)
     }
+
+    /// Compensating transaction rollback helper under an already-held bound [`WorldStoreLock`]:
+    /// atomically writes a sealed [`WorldRootSnapshot`] back to `world_root.hex` when `Some`, or
+    /// removes `world_root.hex` (ignoring `NotFound`, fsyncing parent directory) when `None`.
+    ///
+    /// Raw [`Blake3Hex32`] digests are intentionally rejected at compile time to preserve the
+    /// sealed [`WorldRootSnapshot`] witness invariant:
+    ///
+    /// ```compile_fail,E0308
+    /// use noble_store_core::core::Blake3Hex32;
+    /// use noble_store_core::local_disk::{AtomicWorldRootRef, WorldStoreLock};
+    /// fn forged(r: &AtomicWorldRootRef, lock: &WorldStoreLock, raw: &Blake3Hex32) {
+    ///     let _ = r.restore_root_under_lock(lock, Some(raw));
+    /// }
+    /// ```
+    pub fn restore_root_under_lock(
+        &self,
+        lock: &WorldStoreLock,
+        prev: Option<&WorldRootSnapshot>,
+    ) -> Result<(), CoreError> {
+        self.verify_world_lock_binding(lock)?;
+        verify_existing_dir_no_symlinks(&self.root_dir)?;
+        reject_symlink_dest(&self.root_file_path)?;
+        match prev {
+            Some(snap) => {
+                let payload = format!("{}\n", snap.world_root_blake3().to_hex());
+                write_file_atomic_nofollow(&self.root_file_path, payload.as_bytes())
+            }
+            None => match fs::remove_file(&self.root_file_path) {
+                Ok(()) => fsync_parent_dir(&self.root_file_path, "world root rollback remove"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(CoreError::Transport(format!(
+                    "remove world root `{}` during rollback: {e}",
+                    self.root_file_path.display()
+                ))),
+            },
+        }
+    }
 }
 
 /// Maximum UCM branch name byte length.
@@ -2607,6 +2840,41 @@ impl UcmBranchHeadLock {
         })
     }
 
+    /// Acquire exclusive `<store>/ucm-branches/.<branch>.lock` (plus shared `.ucm-branches.lock`)
+    /// reusing an already-held [`StoreWriteBarrier`] for the same canonical store root without
+    /// re-opening `.gc.lock`.
+    pub fn acquire_under_barrier(
+        store_dir: &Path,
+        branch: &UcmBranchName,
+        barrier: &StoreWriteBarrier,
+    ) -> Result<Self, CoreError> {
+        let store_root = verify_barrier_root(store_dir, barrier, "ucm branch lock dir")?;
+        let gc_barrier = barrier.try_clone_ofd()?;
+        let branches_dir_lock_path = store_root.join(UCM_BRANCHES_DIR_LOCK_FILENAME);
+        let branches_dir_file = acquire_flock_file(
+            &branches_dir_lock_path,
+            FlockMode::Shared,
+            "ucm branches dir lock",
+            "E_UCM_BRANCH_LOCK_TIMEOUT",
+            FLOCK_WRITER_MAX_RETRIES,
+            FLOCK_WRITER_RETRY_DELAY,
+        )?;
+        let branches_dir = ensure_hardened_dir(&store_root.join("ucm-branches"))?;
+        let lock_path = branches_dir.join(format!(".{}.lock", branch.as_str()));
+        let file = acquire_exclusive_flock_file(
+            &lock_path,
+            "ucm branch lock",
+            "E_UCM_BRANCH_LOCK_TIMEOUT",
+        )?;
+        Ok(Self {
+            store_root,
+            branch: branch.clone(),
+            _file: file,
+            _branches_dir_file: Some(branches_dir_file),
+            _gc_barrier: Some(gc_barrier),
+        })
+    }
+
     fn acquire_under_gc_lock(
         store_dir: &Path,
         branch: &UcmBranchName,
@@ -2688,6 +2956,27 @@ impl ProofCacheRootLock {
         })
     }
 
+    /// Acquire `<store>/.ucm-proof-cache.lock` strictly inside an already-existing store directory
+    /// reusing an already-held [`StoreWriteBarrier`] without re-opening `.gc.lock`.
+    pub fn acquire_existing_under_barrier(
+        store_dir: &Path,
+        barrier: &StoreWriteBarrier,
+    ) -> Result<Self, CoreError> {
+        let store_root = verify_barrier_root(store_dir, barrier, "proof cache lock dir")?;
+        let gc_barrier = barrier.try_clone_ofd()?;
+        let lock_path = store_root.join(".ucm-proof-cache.lock");
+        let file = acquire_exclusive_flock_file(
+            &lock_path,
+            "ucm proof cache lock",
+            "E_NPC1_CACHE_LOCK_TIMEOUT",
+        )?;
+        Ok(Self {
+            store_root,
+            _file: file,
+            _gc_barrier: Some(gc_barrier),
+        })
+    }
+
     fn acquire_existing_under_gc_lock(
         store_dir: &Path,
         _gc_lock: &GcLockGuard,
@@ -2717,6 +3006,21 @@ impl ProofCacheRootLock {
         let path = proof_cache_root_path(&self.store_root)?;
         let payload = format!("{}\n", digest.to_hex());
         write_file_atomic_nofollow(&path, payload.as_bytes())
+    }
+
+    /// Remove `<store_root>/ucm-proof-cache.root` under this held lock witness (ignoring
+    /// `NotFound`), for compensating rollback when no previous cache root existed.
+    pub fn remove_root(&self) -> Result<(), CoreError> {
+        let path = proof_cache_root_path(&self.store_root)?;
+        reject_symlink_dest(&path)?;
+        match fs::remove_file(&path) {
+            Ok(()) => fsync_parent_dir(&path, "proof cache root rollback remove"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(CoreError::Transport(format!(
+                "remove proof cache root `{}`: {e}",
+                path.display()
+            ))),
+        }
     }
 }
 
