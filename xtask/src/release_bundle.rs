@@ -12,17 +12,25 @@ use serde_json::Value;
 use crate::util;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ConsumerBundleArgs {
-    help: bool,
-    out_dir: Option<PathBuf>,
-    version: String,
-    witness_bin: Option<PathBuf>,
-    pack_bin: Option<PathBuf>,
-    lower_bin: Option<PathBuf>,
-    tools_bin: Option<PathBuf>,
-    nld1_dir: Option<PathBuf>,
-    base_ndjson: Option<PathBuf>,
+pub struct ConsumerBundleArgs {
+    pub help: bool,
+    pub out_dir: Option<PathBuf>,
+    pub version: String,
+    pub witness_bin: Option<PathBuf>,
+    pub pack_bin: Option<PathBuf>,
+    pub lower_bin: Option<PathBuf>,
+    pub tools_bin: Option<PathBuf>,
+    pub nld1_dir: Option<PathBuf>,
+    pub base_ndjson: Option<PathBuf>,
+    pub lms_pubkey: Option<PathBuf>,
+    pub admission_policy_dir: Option<PathBuf>,
+    pub production_release: bool,
 }
+
+const MAX_PUBKEY_JSON_BYTES: u64 = 64 * 1024;
+const MAX_POLICY_JSON_BYTES: u64 = 1024 * 1024;
+const MAX_POLICY_SYMS: usize = 256;
+const MAX_POLICY_OPS: usize = 131_072;
 
 fn build_consumer_bundle_usage() -> &'static str {
     "\
@@ -47,8 +55,13 @@ Options:
   --witness-bin <PATH>  Prebuilt noble-witness-check binary
   --pack-bin <PATH>     Prebuilt noble-pack binary
   --lower-bin <PATH>    Prebuilt noble-lower binary
-  --tools-bin <PATH>    Prebuilt noble-tools binary
-  -h, --help            Show this help message and exit
+  --tools-bin <PATH>              Prebuilt noble-tools binary
+  --nld1-dir <DIR>                Directory containing per-symbol .nld1 proofs
+  --base-ndjson <PATH>            Base NDJSON checkpoint for live NLD1 replay
+  --lms-pubkey <PATH>             Production air-gapped SP 800-208 LMS/HSS pubkey JSON (staged to pins/root-h10x10-pubkey.json)
+  --admission-policy-dir <DIR>    Directory containing crypto-admission-policy.json & parse-admission-policy.json (staged to pins/)
+  --production-release            Enforce production key custody (requires non-dev --lms-pubkey; rejects DEV_CI_LMS_PUBKEY_BLAKE3)
+  -h, --help                      Show this help message and exit
 "
 }
 
@@ -67,8 +80,13 @@ Options:
   --witness-bin <PATH>  Prebuilt noble-witness-check binary
   --pack-bin <PATH>     Prebuilt noble-pack binary
   --lower-bin <PATH>    Prebuilt noble-lower binary
-  --tools-bin <PATH>    Prebuilt noble-tools binary
-  -h, --help            Show this help message and exit
+  --tools-bin <PATH>              Prebuilt noble-tools binary
+  --nld1-dir <DIR>                Directory containing per-symbol .nld1 proofs
+  --base-ndjson <PATH>            Base NDJSON checkpoint for live NLD1 replay
+  --lms-pubkey <PATH>             Production air-gapped SP 800-208 LMS/HSS pubkey JSON (staged to pins/root-h10x10-pubkey.json)
+  --admission-policy-dir <DIR>    Directory containing crypto-admission-policy.json & parse-admission-policy.json (staged to pins/)
+  --production-release            Enforce production key custody (requires non-dev --lms-pubkey; rejects DEV_CI_LMS_PUBKEY_BLAKE3)
+  -h, --help                      Show this help message and exit
 "
 }
 
@@ -85,7 +103,7 @@ fn match_opt_val(args: &[String], i: &mut usize, flag: &str) -> Result<Option<St
     Ok(None)
 }
 
-fn parse_consumer_bundle_args(
+pub fn parse_consumer_bundle_args(
     args: &[String],
     allow_out_dir: bool,
 ) -> Result<ConsumerBundleArgs, String> {
@@ -99,6 +117,9 @@ fn parse_consumer_bundle_args(
         tools_bin: None,
         nld1_dir: None,
         base_ndjson: None,
+        lms_pubkey: None,
+        admission_policy_dir: None,
+        production_release: false,
     };
 
     let mut i = 0;
@@ -108,33 +129,16 @@ fn parse_consumer_bundle_args(
             opts.help = true;
             return Ok(opts);
         }
+        if arg == "--production-release" {
+            opts.production_release = true;
+            i += 1;
+            continue;
+        }
         if let Some(val) = match_opt_val(args, &mut i, "--version")? {
             opts.version = val;
             continue;
         }
-        let mut path_slots: [(&str, &mut Option<PathBuf>); 7] = [
-            ("--out-dir", &mut opts.out_dir),
-            ("--witness-bin", &mut opts.witness_bin),
-            ("--pack-bin", &mut opts.pack_bin),
-            ("--lower-bin", &mut opts.lower_bin),
-            ("--tools-bin", &mut opts.tools_bin),
-            ("--nld1-dir", &mut opts.nld1_dir),
-            ("--base-ndjson", &mut opts.base_ndjson),
-        ];
-        let active_slots = if allow_out_dir {
-            &mut path_slots[..]
-        } else {
-            &mut path_slots[1..]
-        };
-        let mut matched = false;
-        for (flag, slot) in active_slots {
-            if let Some(val) = match_opt_val(args, &mut i, flag)? {
-                **slot = Some(PathBuf::from(val));
-                matched = true;
-                break;
-            }
-        }
-        if !matched {
+        if !match_bundle_path_arg(args, &mut i, &mut opts, allow_out_dir)? {
             return Err(format!("unknown argument: {arg}"));
         }
     }
@@ -142,7 +146,176 @@ fn parse_consumer_bundle_args(
     if opts.version.is_empty() {
         return Err("--version must not be empty".to_string());
     }
+    if opts.production_release && opts.lms_pubkey.is_none() {
+        return Err(
+            "E_PRODUCTION_PUBKEY_REQUIRED: --production-release requires --lms-pubkey <PATH> \
+             (non-dev SP 800-208 LMS/HSS ceremony public key JSON)"
+                .to_string(),
+        );
+    }
     Ok(opts)
+}
+
+fn match_bundle_path_arg(
+    args: &[String],
+    i: &mut usize,
+    opts: &mut ConsumerBundleArgs,
+    allow_out_dir: bool,
+) -> Result<bool, String> {
+    let mut path_slots: [(&str, &mut Option<PathBuf>); 9] = [
+        ("--out-dir", &mut opts.out_dir),
+        ("--witness-bin", &mut opts.witness_bin),
+        ("--pack-bin", &mut opts.pack_bin),
+        ("--lower-bin", &mut opts.lower_bin),
+        ("--tools-bin", &mut opts.tools_bin),
+        ("--nld1-dir", &mut opts.nld1_dir),
+        ("--base-ndjson", &mut opts.base_ndjson),
+        ("--lms-pubkey", &mut opts.lms_pubkey),
+        ("--admission-policy-dir", &mut opts.admission_policy_dir),
+    ];
+    let active_slots = if allow_out_dir {
+        &mut path_slots[..]
+    } else {
+        &mut path_slots[1..]
+    };
+    for (flag, slot) in active_slots {
+        if let Some(val) = match_opt_val(args, i, flag)? {
+            **slot = Some(PathBuf::from(val));
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn read_bounded_utf8_file(path: &Path, max_bytes: u64, label: &str) -> Result<String, String> {
+    let meta =
+        fs::metadata(path).map_err(|e| format!("failed stat {label} {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{label} is not a regular file: {}", path.display()));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "{label} {} exceeds max {max_bytes} bytes",
+            path.display()
+        ));
+    }
+    fs::read_to_string(path).map_err(|e| format!("failed reading {label} {}: {e}", path.display()))
+}
+
+fn validate_lms_pubkey_json_for_bundle(
+    path: &Path,
+    production_release: bool,
+) -> Result<(), String> {
+    use noble_pcc_elf_core::tcb_parsers::witness_verify_core::extract_lms_pubkey_hex_from_json;
+    use noble_verify_core::pqc_lms::{
+        is_dev_ci_hss_pubkey_bytes, is_dev_ci_lms_pubkey_bytes, HssPublicKey, LmsPublicKey,
+    };
+
+    let raw = read_bounded_utf8_file(path, MAX_PUBKEY_JSON_BYTES, "LMS pubkey JSON")?;
+    let (start, end) = extract_lms_pubkey_hex_from_json(raw.as_bytes()).map_err(|_| {
+        format!(
+            "E_WITNESS_INVALID_PUBKEY_JSON: {} does not contain a valid LMS/HSS pubkey hex field",
+            path.display()
+        )
+    })?;
+    let hex_str = raw.get(start..end).ok_or_else(|| {
+        format!(
+            "E_WITNESS_INVALID_PUBKEY_JSON: pubkey span out of bounds in {}",
+            path.display()
+        )
+    })?;
+
+    let is_dev_key = if let Ok(pk) = LmsPublicKey::from_hex(hex_str) {
+        is_dev_ci_lms_pubkey_bytes(&pk.to_bytes())
+    } else if let Ok(hpk) = HssPublicKey::from_hex(hex_str) {
+        is_dev_ci_hss_pubkey_bytes(&hpk.to_bytes())
+    } else {
+        return Err(format!(
+            "E_WITNESS_INVALID_PUBKEY_JSON: invalid SP 800-208 LMS/HSS public key hex in {}",
+            path.display()
+        ));
+    };
+
+    if production_release && is_dev_key {
+        return Err(
+            "E_RELEASE_DEV_KEY_FORBIDDEN: CI dev LMS/HSS public key (DEV_CI_LMS_PUBKEY_BLAKE3) is forbidden under --production-release"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_admission_policy_json_file(path: &Path) -> Result<usize, String> {
+    use noble_pcc_elf_core::tcb_parsers::witness_verify_core::{
+        parse_v3_admission_policy_json, V3AstOp, V3PolicySymEntry,
+    };
+
+    let raw = read_bounded_utf8_file(path, MAX_POLICY_JSON_BYTES, "admission policy JSON")?;
+    let mut syms = vec![V3PolicySymEntry::empty(); MAX_POLICY_SYMS];
+    let mut ops = vec![V3AstOp::App; MAX_POLICY_OPS];
+    let parsed = parse_v3_admission_policy_json(
+        raw.as_bytes(),
+        syms.as_mut_slice(),
+        ops.as_mut_slice(),
+    )
+    .map_err(|_| {
+        format!(
+            "E_ADMISSION_POLICY_INVALID: {} is not a valid noble-npkg-v3-admission-policy/v1 JSON document",
+            path.display()
+        )
+    })?;
+    if parsed.sym_count == 0 {
+        return Err(format!(
+            "E_ADMISSION_POLICY_INVALID: {} declares 0 symbol admission entries",
+            path.display()
+        ));
+    }
+    Ok(parsed.sym_count)
+}
+
+pub fn stage_production_pins(
+    stage_dir: &Path,
+    lms_pubkey: Option<&Path>,
+    admission_policy_dir: Option<&Path>,
+    production_release: bool,
+) -> Result<(), String> {
+    if production_release && lms_pubkey.is_none() {
+        return Err(
+            "E_PRODUCTION_PUBKEY_REQUIRED: --production-release requires --lms-pubkey <PATH>"
+                .to_string(),
+        );
+    }
+    if let Some(pk_path) = lms_pubkey {
+        validate_lms_pubkey_json_for_bundle(pk_path, production_release)?;
+        install_file_with_mode(
+            pk_path,
+            &stage_dir.join("pins/root-h10x10-pubkey.json"),
+            0o644,
+        )?;
+    }
+    if let Some(pol_dir) = admission_policy_dir {
+        if !pol_dir.is_dir() {
+            return Err(format!(
+                "E_ADMISSION_POLICY_INVALID: --admission-policy-dir is not a directory: {}",
+                pol_dir.display()
+            ));
+        }
+        for filename in [
+            "crypto-admission-policy.json",
+            "parse-admission-policy.json",
+        ] {
+            let src = pol_dir.join(filename);
+            if !src.is_file() {
+                return Err(format!(
+                    "E_ADMISSION_POLICY_REQUIRED: missing {filename} in {}",
+                    pol_dir.display()
+                ));
+            }
+            let _sym_count = validate_admission_policy_json_file(&src)?;
+            install_file_with_mode(&src, &stage_dir.join("pins").join(filename), 0o644)?;
+        }
+    }
+    Ok(())
 }
 
 fn env_exec_bin(var: &str) -> Option<PathBuf> {
@@ -534,6 +707,13 @@ pub fn run_build_consumer_bundle(args: &[String]) -> Result<(), String> {
     for (src_rel, dst_rel) in data_files {
         install_file_with_mode(&repo_root.join(src_rel), &stage_dir.join(dst_rel), 0o644)?;
     }
+
+    stage_production_pins(
+        &stage_dir,
+        opts.lms_pubkey.as_deref(),
+        opts.admission_policy_dir.as_deref(),
+        opts.production_release,
+    )?;
 
     normalize_stage_timestamps(&stage_dir);
 

@@ -8,7 +8,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use noble_pack::verify_bundle::{
-    parse_verify_bundle_args, run_verify_bundle, verify_bundle_usage, VerifyBundleAction,
+    parse_and_validate_witness_verdict, parse_verify_bundle_args, resolve_admission_policies,
+    run_verify_bundle, verify_bundle_usage, AuthCheckKind, ReplayCheckMode, VerifyBundleAction,
     VerifyBundleOptions,
 };
 
@@ -509,4 +510,210 @@ fn verify_bundle_fails_closed_on_security_invariant_regressions() {
             "bypass `{bypass}` error `{err}` did not contain `{expected_needle}`"
         );
     }
+}
+
+#[cfg(unix)]
+fn ok_mock_output(json: &str) -> std::process::Output {
+    use std::os::unix::process::ExitStatusExt;
+    std::process::Output {
+        status: std::process::ExitStatus::from_raw(0),
+        stdout: json.as_bytes().to_vec(),
+        stderr: Vec::new(),
+    }
+}
+
+#[test]
+fn parse_verify_bundle_admission_policy_flags_and_conflicts() {
+    let parsed = parse_verify_bundle_args(&[
+        "--bundle-dir".to_string(),
+        "/opt/bundle".to_string(),
+        "--pubkey".to_string(),
+        "/opt/root-h10x10-pubkey.json".to_string(),
+        "--crypto-policy".to_string(),
+        "/opt/crypto-policy.json".to_string(),
+        "--parse-policy=/opt/parse-policy.json".to_string(),
+        "--base-closure-blake3=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            .to_string(),
+        "--require-admitted".to_string(),
+    ])
+    .expect("parse admission policy flags");
+    match parsed {
+        VerifyBundleAction::Run(opts) => {
+            assert!(opts.require_admitted);
+            assert_eq!(
+                opts.crypto_policy_json,
+                Some(PathBuf::from("/opt/crypto-policy.json"))
+            );
+            assert_eq!(
+                opts.parse_policy_json,
+                Some(PathBuf::from("/opt/parse-policy.json"))
+            );
+            assert_eq!(
+                opts.base_closure_blake3.as_deref(),
+                Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            );
+        }
+        VerifyBundleAction::Help => panic!("expected Run action"),
+    }
+
+    let conflict = parse_verify_bundle_args(&[
+        "--require-admitted".to_string(),
+        "--allow-unreplayed-auth-only".to_string(),
+    ])
+    .expect_err("require-admitted + allow-unreplayed-auth-only must fail closed");
+    assert!(conflict.contains("E_VERIFY_BUNDLE_POLICY_CONFLICT"));
+
+    let missing_req = parse_verify_bundle_args(&[
+        "--crypto-policy".to_string(),
+        "/opt/crypto-policy.json".to_string(),
+    ])
+    .expect_err("crypto-policy without --require-admitted must fail closed");
+    assert!(missing_req.contains("E_VERIFY_BUNDLE_POLICY_REQUIRES_ADMITTED"));
+}
+
+#[cfg(unix)]
+#[test]
+fn require_admitted_verdict_accepts_spec_verified_and_refuses_unadmitted() {
+    let valid_cli_json = r#"{
+        "status":"verified_live_replayed",
+        "verification_depth":"spec_verified",
+        "code_bound":true,
+        "authenticated":true,
+        "admitted":true,
+        "verified":true,
+        "live_replayed":true,
+        "independent_kernel_verified":true,
+        "exported_symbol_count":14,
+        "replayed_symbol_count":14,
+        "verified_symbol_count":14,
+        "exec_text_off":4096,
+        "exec_text_len":12967,
+        "unverified_text_bytes":0,
+        "uncovered_text_bytes":0,
+        "npkg_blake3":"1111111111111111111111111111111111111111111111111111111111111111",
+        "abi_id":"2222222222222222222222222222222222222222222222222222222222222222"
+    }"#;
+    let parsed = parse_and_validate_witness_verdict(
+        &ok_mock_output(valid_cli_json),
+        "crypto",
+        ReplayCheckMode::LiveAdmitted,
+        AuthCheckKind::Primary,
+        14,
+    )
+    .expect("admitted + spec_verified verdict must pass");
+    assert_eq!(parsed.exec_text_len, 12967);
+    assert_eq!(parsed.uncovered_text_bytes, 0);
+
+    let valid_explicit_spec_json = r#"{
+        "status":"verified_live_replayed",
+        "verification_depth":"spec_verified",
+        "spec_verified":true,
+        "code_bound":true,
+        "authenticated":true,
+        "admitted":true,
+        "verified":true,
+        "live_replayed":true,
+        "independent_kernel_verified":true,
+        "exported_symbol_count":3,
+        "replayed_symbol_count":3,
+        "verified_symbol_count":3,
+        "exec_text_off":4096,
+        "exec_text_len":5368,
+        "unverified_text_bytes":0,
+        "uncovered_text_bytes":0,
+        "npkg_blake3":"1111111111111111111111111111111111111111111111111111111111111111",
+        "abi_id":"2222222222222222222222222222222222222222222222222222222222222222"
+    }"#;
+    parse_and_validate_witness_verdict(
+        &ok_mock_output(valid_explicit_spec_json),
+        "parse",
+        ReplayCheckMode::LiveAdmitted,
+        AuthCheckKind::Primary,
+        3,
+    )
+    .expect("explicit spec_verified=true verdict must pass");
+
+    let unadmitted_json = valid_cli_json
+        .replace("\"admitted\":true", "\"admitted\":false")
+        .replace("verified_live_replayed", "replayed_unbound_unadmitted");
+    let err_unadmitted = parse_and_validate_witness_verdict(
+        &ok_mock_output(&unadmitted_json),
+        "crypto",
+        ReplayCheckMode::LiveAdmitted,
+        AuthCheckKind::Primary,
+        14,
+    )
+    .expect_err("admitted=false must fail closed under --require-admitted");
+    assert!(err_unadmitted.contains("E_BUNDLE_NOT_ADMITTED"));
+
+    let bad_spec_json =
+        valid_explicit_spec_json.replace("\"spec_verified\":true", "\"spec_verified\":false");
+    let err_spec = parse_and_validate_witness_verdict(
+        &ok_mock_output(&bad_spec_json),
+        "parse",
+        ReplayCheckMode::LiveAdmitted,
+        AuthCheckKind::Primary,
+        3,
+    )
+    .expect_err("spec_verified=false must fail closed under --require-admitted");
+    assert!(err_spec.contains("E_BUNDLE_NOT_ADMITTED"));
+
+    let null_depth_json = valid_cli_json.replace(
+        "\"verification_depth\":\"spec_verified\"",
+        "\"verification_depth\":null",
+    );
+    let err_depth = parse_and_validate_witness_verdict(
+        &ok_mock_output(&null_depth_json),
+        "crypto",
+        ReplayCheckMode::LiveAdmitted,
+        AuthCheckKind::Primary,
+        14,
+    )
+    .expect_err("missing spec_verified depth must fail closed");
+    assert!(err_depth.contains("E_BUNDLE_NOT_ADMITTED"));
+
+    let unverified_bytes_json = valid_cli_json.replace(
+        "\"unverified_text_bytes\":0",
+        "\"unverified_text_bytes\":64",
+    );
+    let err_bytes = parse_and_validate_witness_verdict(
+        &ok_mock_output(&unverified_bytes_json),
+        "crypto",
+        ReplayCheckMode::LiveAdmitted,
+        AuthCheckKind::Primary,
+        14,
+    )
+    .expect_err("non-zero unverified_text_bytes with 0 uncovered must fail closed");
+    assert!(err_bytes.contains("E_BUNDLE_NOT_ADMITTED"));
+}
+
+#[test]
+fn resolve_admission_policies_enforces_prod_pubkey_and_discovers_packaged_pins() {
+    let dir = TempDir::new("admission-policies");
+    let pins = dir.path().join("pins");
+    fs::create_dir_all(&pins).expect("create pins");
+
+    let opts_req = VerifyBundleOptions {
+        bundle_dir: Some(dir.path().to_path_buf()),
+        require_admitted: true,
+        ..VerifyBundleOptions::default()
+    };
+    let err_pk = resolve_admission_policies(&opts_req, dir.path(), false)
+        .expect_err("missing prod pubkey must fail closed");
+    assert!(err_pk.contains("E_PRODUCTION_PUBKEY_REQUIRED"));
+
+    let err_pol = resolve_admission_policies(&opts_req, dir.path(), true)
+        .expect_err("missing policy files must fail closed");
+    assert!(err_pol.contains("E_ADMISSION_POLICY_REQUIRED"));
+
+    let c_pol = pins.join("crypto-admission-policy.json");
+    let p_pol = pins.join("parse-admission-policy.json");
+    fs::write(&c_pol, "{}").expect("write crypto policy");
+    fs::write(&p_pol, "{}").expect("write parse policy");
+
+    let (resolved_c, resolved_p) = resolve_admission_policies(&opts_req, dir.path(), true)
+        .expect("auto-discover packaged policies")
+        .expect("Some policies");
+    assert_eq!(resolved_c, c_pol);
+    assert_eq!(resolved_p, p_pol);
 }

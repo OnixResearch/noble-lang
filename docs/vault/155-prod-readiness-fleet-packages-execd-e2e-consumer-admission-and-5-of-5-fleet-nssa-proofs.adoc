@@ -1,0 +1,36 @@
+= Production Fleet Packaging (`x86_64` + `aarch64`), Live `execd`+UCM Integration, Consumer `--require-admitted` Policy Support, 5/5 Fleet `.nssa` Triple-Kernel Proofs & `onix-core` `noble-execd` + Prometheus Alerts
+:scope: noble
+
+== Summary
+
+Closed all actionable production-readiness engineering tracks across `OnixResearch/noble-lang` and `onixcomputer/onix-core`:
+
+1. **Multi-Arch Nix Flake Fleet Packaging & `noble-v1-release-gate.ncl` Refresh (`flake.nix`, `workflows/noble-v1-release-gate.ncl`):**
+   - Added DRY `mkRustFleetPackages` builder exporting `noble`, `noble-iroh-store`, `noble-human-signer`, `noble-execd`, `noble-pack`, `noble-witness-check`, and `noble-xtask` for **both** `packages.x86_64-linux` (`18` total packages) and `packages.aarch64-linux` (`8` pure-Rust fleet packages + `b3sum`), accurately wired to each crate's real Cargo workspace lockfile (`./Cargo.lock`, `./tools/Cargo.lock`, and standalone tool lockfiles).
+   - Wired all `26` exported theorems of `FleetStoreWorldRefineProof` into `checks.x86_64-linux.lean-tk-fleet-security-tcb` (`69` total flake checks).
+   - Upgraded `workflows/noble-v1-release-gate.ncl` Stage 1 with `ratchet-scorecard --check-monotonic-against origin/main` + `readme --check` and Stage 2 with all UCM/store/QUIC production suites (`noble-store-core`, `noble-tools` `ucm_cli_e2e`, and all 6 `tools/noble-iroh-store` `ucm_*` E2E suites including `ucm_execd_tailscale_integration_e2e`).
+2. **Live Authenticated `IrohUcmSyncServer` + Confined `ExecdUnixSocketNativeBridge` Integration & Production Consumer Admission (`tools/noble-iroh-store`, `tools/noble-pack`, `xtask`):**
+   - Added `tools/noble-iroh-store/tests/ucm_execd_tailscale_integration_e2e.rs` exercising independent `0o600` Ed25519 keys, read-only `AuthenticatedBind` UCM sync over QUIC + 4 KiB Bao, rogue-peer `E_TRANSPORT_PEER_UNAUTHORIZED` rejection + metrics accounting, and live Unix-socket `noble-execd-rpc/v2` admission + native execution (`LibraryAdmit` + `ExecAdmitAndRun`) on a real static Linux x86-64 ELF64 inside `.npkg` v3, with fail-closed 1-bit ELF & `.npkg` tamper controls.
+   - Extended `noble-pack verify-bundle` with `--crypto-policy`, `--parse-policy`, `--base-closure-blake3`, and `--require-admitted` (strictly forwarding to `bin/noble-witness-check verify-npkg` with zero new Gate-17 sites and failing closed unless `admitted == true && spec_verified == true && code_bound == true && independent_kernel_verified == true`).
+   - Extended `xtask build-consumer-bundle` with `--lms-pubkey`, `--admission-policy-dir`, and `--production-release` (enforcing SP 800-208 LMS/HSS key validation, `noble-npkg-v3-admission-policy/v1` schema verification, and fail-closed `E_RELEASE_DEV_KEY_FORBIDDEN` dev-key firewall).
+3. **5/5 Fleet `.nssa` Refinement & Non-Interference Closure (`verification/gpu-lower/proofs/FleetStoreWorldRefineProof.lean`):**
+   - Proved universal `NobleMemSem.evalMemProgram` `.nssa` refinement, unconditional caller-memory non-interference, disjoint `%req` read-only corollaries, and end-to-end model security corollaries for the remaining 3 Fleet kernels (`onixos_rescue_guard.nssa`, `aspen_quorum_auth.nssa`, `mantle_seal_verify.nssa`), bringing Fleet `.nssa` refinement to **5/5 kernels (`26` exported theorems)**.
+   - Verified under pinned Lean 4.35.0 (`0` errors/warnings, `0 sorry`/`axiom`/`partial`/`bv_decide`, axioms `⊆ [propext, Classical.choice, Quot.sound]`): `nanoda_bin` strict `8 MiB` stack (`3,759` decls, `7.76s`), `con-ron --verified --jobs=1` (`3,423` decls, `8.04s`), and `leanchecker-paranoid --fresh --from-export` (`11.06s`).
+4. **Hardened `onix-core` `noble-execd` Clan Module & Prometheus Alert Rules (`onixcomputer/onix-core`):**
+   - Packaged `modules/noble-execd/{schema.ncl,default.nix}` (registered in `modules/default.nix`) with 5 fail-closed NixOS assertions (`requireProductionLmsKey = true` default, `/run/` socket confinement, bounded `maxConcurrentJobs`, opt-in `NPKG\x03\x00\x00\x00` `boot.binfmt.registrations`), hardened systemd sandboxing (`AF_UNIX` only, `MemoryDenyWriteExecute`, `ProtectSystem = "strict"`), and `0`-warning `shellcheck` preflight.
+   - Added `noble_ucm_alerts` to `inventory/services/prometheus-rules.ncl` (`NobleUcmSyncDown`, `NobleUcmCacheSyncDown`, `NobleUcmUnauthorizedPeerSpike`, `NobleExecdServiceDown`).
+
+== Remaining External/Human Custody Actions
+
+* Run one physical air-gapped `H10×H10` SP 800-208 LMS root ceremony (`docs/KEY_CEREMONY.md`, `tools/noble-human-signer`), sign and tag the `v1.0` consumer release bundle using `cargo xtask build-consumer-bundle --production-release --lms-pubkey <pubkey.json> --admission-policy-dir <dir>`, and graduate the `README.md` research-preview banner once tagged.
+* Wire `noble-ucm-store` and `noble-execd` service instances into `onix-core` host inventory and roll out via `onix-deploy <host>` from `onix-core` `main`.
+
+== Verification Receipts
+
+* **TCB & Ratchet Gates:** `check-tcb-hygiene` (`23/23` PASS), `ratchet-scorecard --check-monotonic-against origin/main` (`25/25` PASS), `readme --check` (`18/18` PASS), `vein --scorecard .` (PASS, `0` line-packing violations), `cargo-octet guard --fail-on-errors` (`0` errors).
+* **Tests:** `ucm_execd_tailscale_integration_e2e` (`1/1` PASS), `noble-pack` (`verify_bundle` `7/7` PASS), `xtask` (`20/20` PASS), `FleetStoreWorldRefineProof.lean` (`26/26` theorems triple-kernel PASS: `nanoda_bin` 8 MiB `3,759` decls + `con-ron` `3,423` decls + `leanchecker-paranoid --fresh`).
+* **`onix-core`:** `nickel typecheck`/`export` + YAML parse + `lib.evalModules` `binfmt` check + `7/7` negative controls + `bash -n`/`shellcheck` (`0` warnings) PASS.
+
+== Upstream Friction Audit
+
+`Upstream Friction: none`

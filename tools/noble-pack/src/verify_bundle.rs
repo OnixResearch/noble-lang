@@ -47,12 +47,16 @@ pub struct VerifyBundleOptions {
     pub base_ndjson: Option<PathBuf>,
     pub base_closure_blake3: Option<String>,
     pub cc_bin: Option<PathBuf>,
+    pub crypto_policy_json: Option<PathBuf>,
+    pub parse_policy_json: Option<PathBuf>,
+    pub require_admitted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VerifyBundleSummary {
     pub bundle_dir: String,
     pub mode: &'static str,
+    pub admitted: bool,
     pub run_unadmitted_demo: bool,
     pub crypto_npkg_blake3: String,
     pub crypto_abi_id: String,
@@ -68,23 +72,25 @@ pub struct VerifyBundleSummary {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReplayCheckMode {
+pub enum ReplayCheckMode {
     LiveReplay,
+    LiveAdmitted,
     UnreplayedAuthOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AuthCheckKind {
+pub enum AuthCheckKind {
     Primary,
     KeylessPinnedSpec,
 }
 
-struct ParsedWitnessVerdict {
-    npkg_blake3: String,
-    abi_id: String,
-    exec_text_off: u64,
-    exec_text_len: u64,
-    uncovered_text_bytes: u64,
+#[derive(Debug)]
+pub struct ParsedWitnessVerdict {
+    pub npkg_blake3: String,
+    pub abi_id: String,
+    pub exec_text_off: u64,
+    pub exec_text_len: u64,
+    pub uncovered_text_bytes: u64,
 }
 
 struct WorkDirGuard {
@@ -136,6 +142,10 @@ Options:
   --allow-unreplayed-auth-only  Explicitly run non-replayed auth with admitted=false (default: mandatory NLD1 replay)
   --pubkey <JSON>               Custom SP 800-208 LMS/HSS public key JSON (alias: --pubkey-json)
   --base-ndjson <PATH>          Custom base NDJSON/NLD1 checkpoint file
+  --base-closure-blake3 <HEX>   Pin expected 64-hex base closure BLAKE3 digest
+  --crypto-policy <JSON>        Consumer-owned noble-npkg-v3-admission-policy/v1 JSON for libnoble_crypto.npkg
+  --parse-policy <JSON>         Consumer-owned noble-npkg-v3-admission-policy/v1 JSON for libnoble_parse.npkg
+  --require-admitted            Require full production admission (admitted=true AND spec_verified=true)
   -h, --help                    Show this help message and exit
 "
 }
@@ -181,11 +191,134 @@ pub fn parse_verify_bundle_args(args: &[String]) -> Result<VerifyBundleAction, S
             opts.pubkey_json = Some(PathBuf::from(take_opt_val(args, &mut i, "--pubkey-json")?));
         } else if arg == "--base-ndjson" || arg.starts_with("--base-ndjson=") {
             opts.base_ndjson = Some(PathBuf::from(take_opt_val(args, &mut i, "--base-ndjson")?));
+        } else if arg == "--base-closure-blake3" || arg.starts_with("--base-closure-blake3=") {
+            opts.base_closure_blake3 = Some(take_opt_val(args, &mut i, "--base-closure-blake3")?);
+        } else if arg == "--crypto-policy" || arg.starts_with("--crypto-policy=") {
+            opts.crypto_policy_json = Some(PathBuf::from(take_opt_val(
+                args,
+                &mut i,
+                "--crypto-policy",
+            )?));
+        } else if arg == "--parse-policy" || arg.starts_with("--parse-policy=") {
+            opts.parse_policy_json =
+                Some(PathBuf::from(take_opt_val(args, &mut i, "--parse-policy")?));
+        } else if arg == "--require-admitted" {
+            opts.require_admitted = true;
+            i += 1;
         } else {
             return Err(format!("[FAIL] Unknown argument: {arg}"));
         }
     }
+    validate_verify_bundle_option_flags(&opts)?;
     Ok(VerifyBundleAction::Run(opts))
+}
+
+fn validate_verify_bundle_option_flags(opts: &VerifyBundleOptions) -> Result<(), String> {
+    let has_policy_flag = opts.crypto_policy_json.is_some() || opts.parse_policy_json.is_some();
+    if opts.allow_unreplayed_auth_only && (opts.require_admitted || has_policy_flag) {
+        return Err(
+            "[FAIL] E_VERIFY_BUNDLE_POLICY_CONFLICT: --require-admitted/--crypto-policy/--parse-policy cannot be combined with --allow-unreplayed-auth-only"
+                .to_string(),
+        );
+    }
+    if has_policy_flag && !opts.require_admitted {
+        return Err(
+            "[FAIL] E_VERIFY_BUNDLE_POLICY_REQUIRES_ADMITTED: --crypto-policy and --parse-policy require --require-admitted"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+pub fn resolve_admission_policies(
+    opts: &VerifyBundleOptions,
+    bundle_dir: &Path,
+    has_prod_pubkey: bool,
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    validate_verify_bundle_option_flags(opts)?;
+    if !opts.require_admitted {
+        return Ok(None);
+    }
+    if !has_prod_pubkey {
+        return Err(
+            "[FAIL] E_PRODUCTION_PUBKEY_REQUIRED: --require-admitted requires a production LMS/HSS public key (--pubkey or pins/root-h10x10-pubkey.json)"
+                .to_string(),
+        );
+    }
+    let crypto_pol = opts.crypto_policy_json.clone().or_else(|| {
+        let p = bundle_dir.join("pins/crypto-admission-policy.json");
+        p.is_file().then_some(p)
+    });
+    let parse_pol = opts.parse_policy_json.clone().or_else(|| {
+        let p = bundle_dir.join("pins/parse-admission-policy.json");
+        p.is_file().then_some(p)
+    });
+    let Some(crypto_path) = crypto_pol else {
+        return Err(
+            "[FAIL] E_ADMISSION_POLICY_REQUIRED: --require-admitted requires --crypto-policy <JSON> (or pins/crypto-admission-policy.json)"
+                .to_string(),
+        );
+    };
+    let Some(parse_path) = parse_pol else {
+        return Err(
+            "[FAIL] E_ADMISSION_POLICY_REQUIRED: --require-admitted requires --parse-policy <JSON> (or pins/parse-admission-policy.json)"
+                .to_string(),
+        );
+    };
+    for (name, path) in [
+        ("crypto admission policy", &crypto_path),
+        ("parse admission policy", &parse_path),
+    ] {
+        if !path.is_file() {
+            return Err(format!(
+                "[FAIL] E_ADMISSION_POLICY_REQUIRED: missing {name} file: {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(Some((crypto_path, parse_path)))
+}
+
+fn validate_admitted_witness_verdict(
+    val: &Value,
+    label: &str,
+    expected_symbols: u64,
+    raw_stdout: &str,
+) -> Result<(), String> {
+    let status = val.get("status").and_then(Value::as_str).unwrap_or("");
+    let status_ok = status == "verified_live_replayed" || status == "spec_verified";
+    let admitted = val.get("admitted").and_then(Value::as_bool);
+    let verified = val.get("verified").and_then(Value::as_bool);
+    let code_bound = val.get("code_bound").and_then(Value::as_bool);
+    let live_replayed = val.get("live_replayed").and_then(Value::as_bool);
+    let ikv = val
+        .get("independent_kernel_verified")
+        .and_then(Value::as_bool);
+    let exported_syms = val.get("exported_symbol_count").and_then(Value::as_u64);
+    let replayed_syms = val.get("replayed_symbol_count").and_then(Value::as_u64);
+    let verified_syms = val.get("verified_symbol_count").and_then(Value::as_u64);
+    let spec_verified_ok = match (val.get("spec_verified"), val.get("verification_depth")) {
+        (Some(sv), Some(dv)) => sv.as_bool() == Some(true) && dv.as_str() == Some("spec_verified"),
+        (Some(sv), None) => sv.as_bool() == Some(true),
+        (None, Some(dv)) => dv.as_str() == Some("spec_verified"),
+        (None, None) => false,
+    };
+    if !status_ok
+        || admitted != Some(true)
+        || !spec_verified_ok
+        || verified != Some(true)
+        || code_bound != Some(true)
+        || live_replayed != Some(true)
+        || ikv != Some(true)
+        || exported_syms != Some(expected_symbols)
+        || replayed_syms != Some(expected_symbols)
+        || verified_syms != Some(expected_symbols)
+    {
+        return Err(format!(
+            "[FAIL] E_BUNDLE_NOT_ADMITTED: {label} did not report admitted=true and spec_verified=true:\n{raw_stdout}"
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_bundle_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
@@ -376,7 +509,7 @@ fn run_capture(program: &Path, args: &[String], label: &str) -> Result<Output, S
         })
 }
 
-fn parse_and_validate_witness_verdict(
+pub fn parse_and_validate_witness_verdict(
     output: &Output,
     label: &str,
     mode: ReplayCheckMode,
@@ -420,6 +553,9 @@ fn parse_and_validate_witness_verdict(
                 ));
             }
         }
+        ReplayCheckMode::LiveAdmitted => {
+            validate_admitted_witness_verdict(&val, label, expected_symbols, &raw_stdout)?;
+        }
         ReplayCheckMode::UnreplayedAuthOnly => {
             let authenticated = val.get("authenticated").and_then(Value::as_bool);
             let verified = val.get("verified").and_then(Value::as_bool);
@@ -444,7 +580,7 @@ fn parse_and_validate_witness_verdict(
         }
     }
 
-    // Every exec_text byte is unverified while admitted=false (audit F7).
+    // Symbol coverage is measured, not assumed (audit F7).
     let exec_text_len = val
         .get("exec_text_len")
         .and_then(Value::as_u64)
@@ -453,13 +589,6 @@ fn parse_and_validate_witness_verdict(
         .get("unverified_text_bytes")
         .and_then(Value::as_u64)
         .ok_or_else(|| format!("[FAIL] {label}: missing unverified_text_bytes in verdict"))?;
-    if unverified_text_bytes != exec_text_len {
-        return Err(format!(
-            "[FAIL] {label}: unverified_text_bytes={unverified_text_bytes} must equal exec_text_len={exec_text_len} while admitted=false"
-        ));
-    }
-
-    // Symbol coverage is measured, not assumed (audit F7).
     let uncovered_text_bytes = val
         .get("uncovered_text_bytes")
         .and_then(Value::as_u64)
@@ -467,6 +596,17 @@ fn parse_and_validate_witness_verdict(
     if uncovered_text_bytes > exec_text_len {
         return Err(format!(
             "[FAIL] {label}: uncovered_text_bytes={uncovered_text_bytes} must be <= exec_text_len={exec_text_len}"
+        ));
+    }
+    if mode == ReplayCheckMode::LiveAdmitted {
+        if unverified_text_bytes > uncovered_text_bytes {
+            return Err(format!(
+                "[FAIL] E_BUNDLE_NOT_ADMITTED: {label}: unverified_text_bytes={unverified_text_bytes} exceeds uncovered_text_bytes={uncovered_text_bytes}"
+            ));
+        }
+    } else if unverified_text_bytes != exec_text_len {
+        return Err(format!(
+            "[FAIL] {label}: unverified_text_bytes={unverified_text_bytes} must equal exec_text_len={exec_text_len} while admitted=false"
         ));
     }
 
@@ -522,13 +662,21 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
 
     let mode = if opts.allow_unreplayed_auth_only {
         ReplayCheckMode::UnreplayedAuthOnly
+    } else if opts.require_admitted {
+        ReplayCheckMode::LiveAdmitted
     } else {
         ReplayCheckMode::LiveReplay
     };
+    let is_live_mode = matches!(
+        mode,
+        ReplayCheckMode::LiveReplay | ReplayCheckMode::LiveAdmitted
+    );
+    let use_pubkey_for_release = opts.pubkey_json.is_some() || root_pubkey_json.exists();
+    let admission_policies = resolve_admission_policies(opts, &bundle_dir, use_pubkey_for_release)?;
 
     let pubkey_json = if let Some(ref custom) = opts.pubkey_json {
         custom.clone()
-    } else if mode == ReplayCheckMode::LiveReplay && root_pubkey_json.exists() {
+    } else if is_live_mode && root_pubkey_json.exists() {
         root_pubkey_json.clone()
     } else {
         dev_pubkey_json.clone()
@@ -567,7 +715,7 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
         }
     }
 
-    if mode == ReplayCheckMode::LiveReplay && base_ndjson.is_none() {
+    if is_live_mode && base_ndjson.is_none() {
         return Err(
             "[FAIL] E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT: missing proofs/base-checkpoint.ndjson for mandatory live NLD1 replay (pass --allow-unreplayed-auth-only to explicitly run non-replayed auth with admitted=false)"
                 .to_string(),
@@ -579,7 +727,7 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
             .ok()
             .filter(|v| !v.is_empty())
     });
-    if mode == ReplayCheckMode::LiveReplay && base_closure_pin.is_none() {
+    if is_live_mode && base_closure_pin.is_none() {
         eprintln!(
             "[WARN] NOBLE_BASE_CLOSURE_BLAKE3 is not set: the in-tarball base checkpoint is unpinned and protects against corruption only"
         );
@@ -594,12 +742,17 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
         ReplayCheckMode::LiveReplay => {
             println!("Mode:   live replay (DEFAULT: mandatory #![no_std] NLD1 CIC replay + prod key custody; admitted=false without consumer code bindings)");
         }
+        ReplayCheckMode::LiveAdmitted => {
+            println!(
+                "Mode:   live admitted (--require-admitted: mandatory #![no_std] NLD1 replay + \
+                 prod LMS pubkey + consumer admission policies; admitted=true & spec_verified=true)"
+            );
+        }
         ReplayCheckMode::UnreplayedAuthOnly => {
             println!("Mode:   authenticated_unreplayed (EXPLICIT --allow-unreplayed-auth-only; admitted=false)");
         }
     }
 
-    let use_pubkey_for_release = opts.pubkey_json.is_some() || root_pubkey_json.exists();
     let crypto_auth_args: Vec<String> = if use_pubkey_for_release {
         vec!["--pubkey-json".to_string(), path_arg(&pubkey_json)]
     } else {
@@ -608,6 +761,7 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
     let run_primary_npkg_check = |npkg_path: &Path,
                                   pins_path: &Path,
                                   nld1_subdir: &str,
+                                  policy_path: Option<&Path>,
                                   label: &str,
                                   expected_symbols: u64| {
         let auth_args: Vec<String> = if use_pubkey_for_release {
@@ -616,7 +770,7 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
             vec!["--pinned-spec-manifest".to_string(), path_arg(pins_path)]
         };
         let args = match mode {
-            ReplayCheckMode::LiveReplay => {
+            ReplayCheckMode::LiveReplay | ReplayCheckMode::LiveAdmitted => {
                 let base = base_ndjson.as_ref().ok_or_else(|| {
                     "[FAIL] Missing base checkpoint in live replay mode".to_string()
                 })?;
@@ -630,6 +784,10 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
                 a.push("--base-ndjson".to_string());
                 a.push(path_arg(base));
                 push_opt_base_pin(&mut a, base_closure_pin.as_deref());
+                if let Some(pol) = policy_path {
+                    a.push("--admission-policy-json".to_string());
+                    a.push(path_arg(pol));
+                }
                 let nld1_dir = proofs_dir.join(nld1_subdir);
                 if nld1_dir.is_dir() {
                     a.push("--nld1-dir".to_string());
@@ -655,6 +813,13 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
             expected_symbols,
         )
     };
+    let keyless_mode = if is_live_mode {
+        ReplayCheckMode::LiveReplay
+    } else {
+        ReplayCheckMode::UnreplayedAuthOnly
+    };
+    let crypto_pol_ref = admission_policies.as_ref().map(|(c, _)| c.as_path());
+    let parse_pol_ref = admission_policies.as_ref().map(|(_, p)| p.as_path());
 
     // -----------------------------------------------------------------------
     // [1/6] Verify lib/libnoble_crypto.npkg (14 symbols)
@@ -665,6 +830,7 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
         &crypto_npkg,
         &spec_pins,
         "libnoble_crypto",
+        crypto_pol_ref,
         "libnoble_crypto.npkg",
         EXPECTED_CRYPTO_SYMBOLS,
     )?;
@@ -676,6 +842,13 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
                 crypto_verdict.exec_text_len,
                 crypto_verdict.uncovered_text_bytes,
                 crypto_verdict.exec_text_len
+            );
+        }
+        ReplayCheckMode::LiveAdmitted => {
+            println!(
+                "[PASS] libnoble_crypto.npkg live NLD1 admission: 14/14 symbols admitted & spec_verified, .text={} B, uncovered_text_bytes={}",
+                crypto_verdict.exec_text_len,
+                crypto_verdict.uncovered_text_bytes
             );
         }
         ReplayCheckMode::UnreplayedAuthOnly => {
@@ -693,8 +866,8 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
     // Keyless BLAKE3 pin check for libnoble_crypto.npkg
     {
         let mut args = vec!["verify-npkg".to_string()];
-        match mode {
-            ReplayCheckMode::LiveReplay => {
+        match keyless_mode {
+            ReplayCheckMode::LiveReplay | ReplayCheckMode::LiveAdmitted => {
                 let base = base_ndjson.as_ref().ok_or_else(|| {
                     "[FAIL] Missing base checkpoint in live replay mode".to_string()
                 })?;
@@ -719,7 +892,7 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
         let _ = parse_and_validate_witness_verdict(
             &out,
             "libnoble_crypto.npkg keyless",
-            mode,
+            keyless_mode,
             AuthCheckKind::KeylessPinnedSpec,
             EXPECTED_CRYPTO_SYMBOLS,
         )?;
@@ -735,6 +908,7 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
         &parse_npkg,
         &parse_spec_pins,
         "libnoble_parse",
+        parse_pol_ref,
         "libnoble_parse.npkg",
         EXPECTED_PARSE_SYMBOLS,
     )?;
@@ -746,6 +920,13 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
                 parse_verdict.exec_text_len,
                 parse_verdict.uncovered_text_bytes,
                 parse_verdict.exec_text_len
+            );
+        }
+        ReplayCheckMode::LiveAdmitted => {
+            println!(
+                "[PASS] libnoble_parse.npkg live NLD1 admission: 3/3 symbols admitted & spec_verified, .text={} B, uncovered_text_bytes={}",
+                parse_verdict.exec_text_len,
+                parse_verdict.uncovered_text_bytes
             );
         }
         ReplayCheckMode::UnreplayedAuthOnly => {
@@ -762,8 +943,8 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
     // Keyless BLAKE3 pin check for libnoble_parse.npkg
     {
         let mut args = vec!["verify-npkg".to_string()];
-        match mode {
-            ReplayCheckMode::LiveReplay => {
+        match keyless_mode {
+            ReplayCheckMode::LiveReplay | ReplayCheckMode::LiveAdmitted => {
                 let base = base_ndjson.as_ref().ok_or_else(|| {
                     "[FAIL] Missing base checkpoint in live replay mode".to_string()
                 })?;
@@ -788,7 +969,7 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
         let _ = parse_and_validate_witness_verdict(
             &out,
             "libnoble_parse.npkg keyless",
-            mode,
+            keyless_mode,
             AuthCheckKind::KeylessPinnedSpec,
             EXPECTED_PARSE_SYMBOLS,
         )?;
@@ -1207,7 +1388,7 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
     }
 
     // 6f. 1-bit .nld1 / embedded proof_table tamper refusal in live replay mode
-    if mode == ReplayCheckMode::LiveReplay {
+    if is_live_mode {
         let base = base_ndjson
             .as_ref()
             .ok_or_else(|| "[FAIL] Missing base checkpoint in live replay mode".to_string())?;
@@ -1236,6 +1417,10 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
         args.extend(crypto_auth_args.iter().cloned());
         args.push("--base-ndjson".to_string());
         args.push(path_arg(base));
+        if let Some(pol) = crypto_pol_ref {
+            args.push("--admission-policy-json".to_string());
+            args.push(path_arg(pol));
+        }
         let proof_tamper = run_capture(
             &witness_bin,
             &args,
@@ -1251,7 +1436,7 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
     }
 
     // 6g. Pinned NOBLE_BASE_CLOSURE_BLAKE3 mismatch refusal (audit N3 negative control)
-    if mode == ReplayCheckMode::LiveReplay {
+    if is_live_mode {
         if let (Some(ref base), Some(ref pin)) = (&base_ndjson, &base_closure_pin) {
             let zero_pin = "0000000000000000000000000000000000000000000000000000000000000000";
             let bad_pin = if pin == zero_pin {
@@ -1270,6 +1455,10 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
             args.push(path_arg(base));
             args.push("--base-closure-blake3".to_string());
             args.push(bad_pin.to_string());
+            if let Some(pol) = crypto_pol_ref {
+                args.push("--admission-policy-json".to_string());
+                args.push(path_arg(pol));
+            }
             let base_pin_refuse = run_capture(
                 &witness_bin,
                 &args,
@@ -1295,8 +1484,10 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
         bundle_dir: path_arg(&bundle_dir),
         mode: match mode {
             ReplayCheckMode::LiveReplay => "live_replay",
+            ReplayCheckMode::LiveAdmitted => "live_admitted",
             ReplayCheckMode::UnreplayedAuthOnly => "authenticated_unreplayed",
         },
+        admitted: mode == ReplayCheckMode::LiveAdmitted,
         run_unadmitted_demo: opts.run_unadmitted_demo,
         crypto_npkg_blake3: crypto_verdict.npkg_blake3,
         crypto_abi_id: crypto_verdict.abi_id,

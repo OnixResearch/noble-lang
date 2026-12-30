@@ -530,60 +530,143 @@ PY
         cargo = rust;
         rustc = rust;
       };
-      noble-execd = rustPlatform.buildRustPackage {
-        pname = "noble-execd";
-        version = "0.1.0";
-        src = self;
-        cargoRoot = "tools/noble-execd";
-        buildAndTestSubdir = "tools/noble-execd";
-        cargoLock.lockFile = ./tools/noble-execd/Cargo.lock;
-        postInstall = ''
-          install -Dm0644 tools/noble-execd/packaging/noble-execd.service "$out/share/noble-execd/noble-execd.service"
-          install -Dm0644 tools/noble-execd/packaging/noble-npkg.conf "$out/share/noble-execd/noble-npkg.conf"
-        '';
-        meta = {
-          description = "Portable zero-kernel-patch .npkg execution daemon (noble-execd) and binfmt_misc handler (noble-exec)";
-          mainProgram = "noble-execd";
+      mkRustFleetPackages = targetPkgs: rp: {
+        noble = rp.buildRustPackage {
+          pname = "noble";
+          version = "0.1.0";
+          src = self;
+          cargoBuildFlags = [
+            "-p"
+            "noble-tools"
+            "--bin"
+            "noble"
+          ];
+          cargoLock.lockFile = ./Cargo.lock;
+          doCheck = false;
+          meta = {
+            description = "Unified Noble CLI for proof-carrying code, UCM content-addressed store, and verification";
+            mainProgram = "noble";
+          };
+        };
+        noble-iroh-store = rp.buildRustPackage {
+          pname = "noble-iroh-store";
+          version = "0.1.0";
+          src = self;
+          cargoRoot = "tools";
+          buildAndTestSubdir = "tools";
+          cargoBuildFlags = [
+            "-p"
+            "noble-iroh-store"
+            "--bin"
+            "noble-iroh-store"
+          ];
+          cargoLock.lockFile = ./tools/Cargo.lock;
+          doCheck = false;
+          meta = {
+            description = "Zero-trust distributed code/proof store CLI and daemon over Iroh QUIC (strictly outside Noble TCB)";
+            mainProgram = "noble-iroh-store";
+          };
+        };
+        noble-execd = rp.buildRustPackage {
+          pname = "noble-execd";
+          version = "0.1.0";
+          src = self;
+          cargoRoot = "tools/noble-execd";
+          buildAndTestSubdir = "tools/noble-execd";
+          cargoLock.lockFile = ./tools/noble-execd/Cargo.lock;
+          postInstall = ''
+            install -Dm0644 tools/noble-execd/packaging/noble-execd.service "$out/share/noble-execd/noble-execd.service"
+            install -Dm0644 tools/noble-execd/packaging/noble-npkg.conf "$out/share/noble-execd/noble-npkg.conf"
+          '';
+          meta = {
+            description = "Portable zero-kernel-patch .npkg execution daemon (noble-execd) and binfmt_misc handler (noble-exec)";
+            mainProgram = "noble-execd";
+          };
+        };
+        noble-pack = rp.buildRustPackage {
+          pname = "noble-pack";
+          version = "0.1.0";
+          src = self;
+          cargoRoot = "tools/noble-pack";
+          buildAndTestSubdir = "tools/noble-pack";
+          cargoLock.lockFile = ./tools/noble-pack/Cargo.lock;
+          nativeCheckInputs = [ targetPkgs.bun ];
+          meta = {
+            description = "Single-file page-aligned proof-carrying .npkg container packer, inspector, SQL projector, and verifier";
+            mainProgram = "noble-pack";
+          };
+        };
+        noble-witness-check = rp.buildRustPackage {
+          pname = "noble-witness-check";
+          version = "0.1.0";
+          src = self;
+          cargoBuildFlags = [
+            "-p"
+            "noble-witness-check"
+          ];
+          cargoLock.lockFile = ./Cargo.lock;
+          doCheck = false;
+          meta = {
+            description = "Standalone zero-compiler-dependency Noble PCC witness, LMS manifest, .so, and .npkg verifier";
+            mainProgram = "noble-witness-check";
+          };
+        };
+        noble-human-signer = rp.buildRustPackage {
+          pname = "noble-human-signer";
+          version = "0.1.0";
+          src = self;
+          cargoRoot = "tools";
+          buildAndTestSubdir = "tools";
+          cargoBuildFlags = [
+            "-p"
+            "noble-human-signer"
+            "--bin"
+            "noble-human-signer"
+          ];
+          cargoLock.lockFile = ./tools/Cargo.lock;
+          doCheck = false;
+          meta = {
+            description = "Outside-TCB stateful 2-level NIST SP 800-208 HSS/LMS human-approval signer CLI for Noble spec dossiers";
+            mainProgram = "noble-human-signer";
+          };
+        };
+        noble-xtask = rp.buildRustPackage {
+          pname = "xtask";
+          version = "0.1.0";
+          src = self;
+          cargoBuildFlags = [
+            "-p"
+            "xtask"
+          ];
+          cargoLock.lockFile = ./Cargo.lock;
+          doCheck = false;
+          meta = {
+            description = "Pure-Rust cargo xtask automation replacing repository bash and Python scripts";
+            mainProgram = "xtask";
+          };
         };
       };
-      noble-pack = rustPlatform.buildRustPackage {
-        pname = "noble-pack";
-        version = "0.1.0";
-        src = self;
-        cargoRoot = "tools/noble-pack";
-        buildAndTestSubdir = "tools/noble-pack";
-        cargoLock.lockFile = ./tools/noble-pack/Cargo.lock;
-        nativeCheckInputs = [ pkgs.bun ];
-        meta = {
-          description = "Single-file page-aligned proof-carrying .npkg container packer, inspector, SQL projector, and verifier";
-          mainProgram = "noble-pack";
-        };
-      };
-      noble-witness-check = rustPlatform.buildRustPackage {
-        pname = "noble-witness-check";
-        version = "0.1.0";
-        src = self;
-        cargoBuildFlags = [ "-p" "noble-witness-check" ];
-        cargoLock.lockFile = ./Cargo.lock;
-        doCheck = false;
-        meta = {
-          description = "Standalone zero-compiler-dependency Noble PCC witness, LMS manifest, .so, and .npkg verifier";
-          mainProgram = "noble-witness-check";
-        };
-      };
+      rustFleetPackagesX86 = mkRustFleetPackages pkgs rustPlatform;
+      inherit (rustFleetPackagesX86)
+        noble
+        noble-iroh-store
+        noble-execd
+        noble-pack
+        noble-witness-check
+        noble-human-signer
+        noble-xtask
+        ;
 
-      noble-xtask = rustPlatform.buildRustPackage {
-        pname = "xtask";
-        version = "0.1.0";
-        src = self;
-        cargoBuildFlags = [ "-p" "xtask" ];
-        cargoLock.lockFile = ./Cargo.lock;
-        doCheck = false;
-        meta = {
-          description = "Pure-Rust cargo xtask automation replacing repository bash and Python scripts";
-          mainProgram = "xtask";
-        };
+      pkgsAarch64 = import nixpkgs {
+        system = "aarch64-linux";
+        overlays = [ (import rust-overlay) ];
       };
+      rustAarch64 = pkgsAarch64.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+      rustPlatformAarch64 = pkgsAarch64.makeRustPlatform {
+        cargo = rustAarch64;
+        rustc = rustAarch64;
+      };
+      rustFleetPackagesAarch64 = mkRustFleetPackages pkgsAarch64 rustPlatformAarch64;
 
       rust-tcb-lap-and-gates = rustPlatform.buildRustPackage {
         pname = "noble-rust-tcb-lap-and-gates";
@@ -3926,6 +4009,38 @@ ${verifyModuleCalls}
               "FleetQuorumAuthProof.quorum_non_vacuous"
             ];
           }
+          {
+            name = "FleetStoreWorldRefineProof";
+            minDecls = 3000;
+            theorems = [
+              "FleetStoreWorldRefineProof.onix_mesh_drop_nssa_refines_model"
+              "FleetStoreWorldRefineProof.onix_mesh_drop_nssa_strictly_increasing"
+              "FleetStoreWorldRefineProof.onix_mesh_drop_nssa_terminal_absorbing"
+              "FleetStoreWorldRefineProof.rising_tide_gate_nssa_refines_model"
+              "FleetStoreWorldRefineProof.rising_tide_gate_nssa_substitution_always_denied"
+              "FleetStoreWorldRefineProof.rising_tide_gate_nssa_empty_non_claims_always_denied"
+              "FleetStoreWorldRefineProof.quorum_auth_composed_with_verified_sig_producer"
+              "FleetStoreWorldRefineProof.mantle_seal_composed_with_crypto_producers"
+              "FleetStoreWorldRefineProof.onixos_rescue_guard_nssa_refines_model"
+              "FleetStoreWorldRefineProof.onixos_rescue_guard_nssa_admitted_preserves_allowlist"
+              "FleetStoreWorldRefineProof.onixos_rescue_guard_nssa_admitted_preserves_two_channels"
+              "FleetStoreWorldRefineProof.onixos_rescue_guard_nssa_admitted_forbids_gc_blessed"
+              "FleetStoreWorldRefineProof.onixos_rescue_guard_nssa_non_gc_requires_watchdog"
+              "FleetStoreWorldRefineProof.onixos_rescue_guard_nssa_preserves_iphone_se_quorum"
+              "FleetStoreWorldRefineProof.onixos_rescue_guard_nssa_admitted_framing"
+              "FleetStoreWorldRefineProof.onixos_rescue_guard_nssa_req_untouched_when_disjoint"
+              "FleetStoreWorldRefineProof.aspen_quorum_auth_nssa_refines_model"
+              "FleetStoreWorldRefineProof.aspen_quorum_auth_nssa_no_ttl_escalation"
+              "FleetStoreWorldRefineProof.aspen_quorum_auth_nssa_tier2_requires_two_distinct_shards"
+              "FleetStoreWorldRefineProof.aspen_quorum_auth_nssa_composed_with_verified_sig_producer"
+              "FleetStoreWorldRefineProof.aspen_quorum_auth_nssa_req_untouched_when_disjoint"
+              "FleetStoreWorldRefineProof.mantle_seal_verify_nssa_refines_model"
+              "FleetStoreWorldRefineProof.mantle_seal_verify_nssa_default_flags_enforces_both"
+              "FleetStoreWorldRefineProof.mantle_seal_verify_nssa_symlink_confined"
+              "FleetStoreWorldRefineProof.mantle_seal_verify_nssa_composed_with_crypto_producers"
+              "FleetStoreWorldRefineProof.mantle_seal_verify_nssa_req_untouched_when_disjoint"
+            ];
+          }
         ];
       };
 
@@ -4347,24 +4462,25 @@ ${verifyModuleCalls}
       legacyPackages.${system} = {
         inherit leanModuleOleans;
       };
-      packages.${system} = {
-        inherit
-          rust
-          lean
-          nobleBaseOleans
-          nobleSharedRegAllocOleans
-          fpga-ecp5-bitstreams
-          noble-execd
-          noble-pack
-          noble-witness-check
-          noble-xtask
-          ;
-        bun = pkgs.bun;
-        b3sum = pkgs.b3sum;
-        node = pkgs.nodejs_24;
-        wasm-tools = pkgs.wasm-tools;
-        binaryen = pkgs.binaryen;
-        elan = pkgs.elan;
+      packages = {
+        ${system} = rustFleetPackagesX86 // {
+          inherit
+            rust
+            lean
+            nobleBaseOleans
+            nobleSharedRegAllocOleans
+            fpga-ecp5-bitstreams
+            ;
+          bun = pkgs.bun;
+          b3sum = pkgs.b3sum;
+          node = pkgs.nodejs_24;
+          wasm-tools = pkgs.wasm-tools;
+          binaryen = pkgs.binaryen;
+          elan = pkgs.elan;
+        };
+        aarch64-linux = rustFleetPackagesAarch64 // {
+          b3sum = pkgsAarch64.b3sum;
+        };
       };
 
       checks.${system} = {

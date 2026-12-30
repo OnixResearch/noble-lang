@@ -3,9 +3,12 @@
 # Chains four parallel verification stages into a native Lattice `merge` + `condition`
 # fail-closed release gate on one clean commit (`r[V1GATE-CI-01]`):
 #   0. `verify-verus`               : `cargo --offline xtask verify-verus` (13 pinned closure hashes,
-#                                     2,242+ verified, 0 errors, 690/690 obligations, strict verus-ast-audit)
+#                                     16,275+ verified across 6 TCB crates, 0 errors, 7,406/7,406
+#                                     pinned obligations, strict verus-ast-audit)
 #                                     + Vermilion 49-module roster parity check
-#   1. `hygiene-posix-ledger`       : `check-tcb-hygiene` (14/14, noble-pcc <= 16,396)
+#   1. `hygiene-posix-ledger`       : `check-tcb-hygiene` (23/23, zero-headroom ratchet ledger)
+#                                     + `ratchet-scorecard --check-monotonic-against origin/main`
+#                                     + `readme --check`
 #                                     + `check-zero-posix` (7/7)
 #                                     + `check-tcb-rule-ledger` (0 errors)
 #                                     + `lean-core-uniqueness` (0 violations)
@@ -15,6 +18,9 @@
 #                                     + `noble-spec-dossier` (11/11 standards)
 #                                     + `shared_ra_tests` (68/68 corpus + 6,000 Zen 5 PROT_NONE)
 #                                     + `vc_cert_solver_tests` (live Lean 4.35 LIA/CC/Bitmask lifting)
+#                                     + UCM/store/QUIC prod suites (`noble-store-core`, `ucm_cli_e2e`,
+#                                       `ucm_iroh_p2p_e2e`, `ucm_cache_sync_e2e`, `ucm_remote_compute_e2e`,
+#                                       `ucm_ops_lan_execd_e2e`, `ucm_quic_scale_soak_e2e`)
 #   3. `flake-vein-and-cairn`       : clean-tree check (`REQUIRE_CLEAN_TREE=1`)
 #                                     + `nix eval --offline .#checks.x86_64-linux` (>= 46 checks)
 #                                     + `vein --check-schema-drift --fail-on-schema-drift` (0 TCB drift)
@@ -53,9 +59,9 @@ in
   {
     meta = {
       name = "noble-v1-release-gate",
-      description = "Unified clean-tree Noble v1.0 production-readiness release certification DAG chaining Verus 2,242+ pinned closure, 14/14 TCB hygiene, 7/7 Zero-POSIX, rule ledger, lean-core-uniqueness, LAP audit, 250/250 5-verifier diff-fuzz, spec_verified .npkg v3 / standards / FastVC tests, 46+ Nix flake checks, Vein zero-drift, and Cairn doctor.",
+      description = "Unified clean-tree Noble v1.0 production-readiness release certification DAG chaining Verus 16,275+ pinned closure (7,406/7,406 obligations), 23/23 TCB hygiene, monotonic ratchet-scorecard, readme --check, 7/7 Zero-POSIX, rule ledger, lean-core-uniqueness, LAP audit, 250/250 5-verifier diff-fuzz, spec_verified .npkg v3 / standards / FastVC / UCM store & Iroh QUIC suites, 46+ Nix flake checks, Vein zero-drift, and Cairn doctor.",
       created = "2026-12-17T00:00:00Z",
-      modified = "2026-12-17T00:00:00Z",
+      modified = "2026-12-30T00:00:00Z",
     },
     nodes = [
       shared.shell_node 0 "verify-verus" 0 0 0,
@@ -99,11 +105,13 @@ in
         printf 'verus-gate-ok\n'
       "%,
 
-      # Stage 1: TCB hygiene (14/14), Zero-POSIX (7/7), rule ledger, Lean uniqueness, LAP audit.
+      # Stage 1: TCB hygiene (23/23), monotonic ratchet scorecard, README sync, Zero-POSIX (7/7), rule ledger, Lean uniqueness, LAP audit.
       run_stage 1 900 false m%"
         set -eu
         cd "${NOBLE_REPO_ROOT:-.}"
         cargo --offline xtask check-tcb-hygiene >&2
+        cargo --offline xtask ratchet-scorecard --check-monotonic-against origin/main >&2
+        cargo --offline xtask readme --check >&2
         cargo --offline xtask check-zero-posix >&2
         cargo run --offline -p noble-ci-gates -- check-tcb-rule-ledger >&2
         cargo run --offline -p noble-ci-gates -- lean-core-uniqueness >&2
@@ -111,7 +119,7 @@ in
         printf 'hygiene-gate-ok\n'
       "%,
 
-      # Stage 2: 5-verifier diff-fuzz (250/250), .npkg v3 & spec_verified bundles, standards dossiers, shared_ra & FastVC.
+      # Stage 2: 5-verifier diff-fuzz (250/250), .npkg v3 & spec_verified bundles, standards dossiers, shared_ra, FastVC, and UCM/store/QUIC prod suites.
       run_stage 2 900 false m%"
         set -eu
         cd "${NOBLE_REPO_ROOT:-.}"
@@ -120,6 +128,9 @@ in
         cargo test --offline -p noble-witness-check --test npkg_v3_and_release_defaults --test release_bundle_spec_verified --test wasm_t2_admission >&2
         cargo test --offline -p noble-spec-dossier >&2
         cargo test --offline -p noble-lower --test shared_ra_tests --test vc_cert_solver_tests >&2
+        cargo test --offline -p noble-store-core >&2
+        cargo test --offline -p noble-tools --test ucm_cli_e2e >&2
+        cargo test --offline --manifest-path tools/noble-iroh-store/Cargo.toml --test ucm_iroh_p2p_e2e --test ucm_cache_sync_e2e --test ucm_remote_compute_e2e --test ucm_ops_lan_execd_e2e --test ucm_quic_scale_soak_e2e --test ucm_execd_tailscale_integration_e2e >&2
         printf 'diff-fuzz-gate-ok\n'
       "%,
 
