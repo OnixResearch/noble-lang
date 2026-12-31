@@ -104,6 +104,12 @@ const char *s0_cic_err_str(int err) {
         case S0_ERR_CIC_ARENA_FULL: return "E_KERNEL_ALLOC_EXCEEDED";
         case S0_ERR_CIC_WIRE_INVALID: return "E_DELTA_INVALID_TAG";
         case S0_ERR_CIC_UNPINNED_NESTED: return "E_DELTA_UNPINNED_NESTED_INDUCTIVE";
+        case S0_ERR_CIC_CODE_BINDING_MISMATCH: return "E_DELTA_CODE_BINDING_MISMATCH";
+        case S0_ERR_CIC_CODE_LEN_MISMATCH: return "E_BYTEARRAY_REF_LENGTH_MISMATCH";
+        case S0_ERR_CIC_CODE_DIGEST_MISMATCH: return "E_BYTEARRAY_REF_DIGEST_MISMATCH";
+        case S0_ERR_CIC_CODE_ZERO_DIGEST: return "E_BYTEARRAY_REF_ZERO_DIGEST";
+        case S0_ERR_CIC_CODE_REF_INVALID: return "E_BYTEARRAY_REF_INVALID_VALUE_EXPR";
+        case S0_ERR_CIC_CODE_NOT_REFERENCED: return "E_DELTA_CODE_NOT_REFERENCED";
         default: return "E_CIC_UNKNOWN";
     }
 }
@@ -6140,6 +6146,7 @@ static void s0_cic_ctx_reset(s0_cic_ctx *ctx, const s0_u8 *wire, s0_usize len, c
     ctx->nm_nonempty = 0u; ctx->nm_nonempty_intro = 0u;
     ctx->nm_quot = 0u; ctx->nm_quot_mk = 0u; ctx->nm_quot_lift = 0u; ctx->nm_quot_ind = 0u;
     ctx->nm_propext = 0u; ctx->nm_classical_choice = 0u; ctx->nm_quot_sound = 0u;
+    ctx->nm_bytearray_ref = 0u; ctx->nm_bytearray_ref_mk = 0u;
 
     for (i = 0u; i < S0_CIC_LVL_HT_CAP; i++) { ctx->lvl_ht[i] = S0_CIC_NONE; }
     ctx->levels[0].tag = S0_CIC_LVL_ZERO;
@@ -6208,6 +6215,11 @@ static void s0_cic_register_well_known_name(s0_cic_ctx *ctx, s0_u32 cid) {
     else if (s0_cic_name_eq1(ctx, cid, "propext", 7u)) { ctx->nm_propext = cid; }
     else if (s0_cic_name_eq2(ctx, cid, "Classical", 9u, "choice", 6u)) { ctx->nm_classical_choice = cid; }
     else if (s0_cic_name_eq2(ctx, cid, "Quot", 4u, "sound", 5u)) { ctx->nm_quot_sound = cid; }
+    else if (s0_cic_name_eq2(ctx, cid, "NobleByteArrayReflect", 21u, "ByteArrayRef", 12u)) {
+        ctx->nm_bytearray_ref = cid;
+    } else if (s0_cic_name_eq3(ctx, cid, "NobleByteArrayReflect", 21u, "ByteArrayRef", 12u, "mk", 2u)) {
+        ctx->nm_bytearray_ref_mk = cid;
+    }
 }
 
 static int s0_cic_decode_nld1(s0_cic_ctx *ctx, const s0_u8 *wire, s0_usize len) {
@@ -6692,6 +6704,632 @@ int s0_cic_verify_nld1(
     rep.levels_allocated = ctx->level_count;
     if (out_report != 0) {
         s0_cic_memcpy((s0_u8 *)out_report, (const s0_u8 *)&rep, sizeof(rep));
+    }
+    return S0_CIC_OK;
+}
+
+/* =========================================================================
+ * 12. Freestanding BLAKE3-256 & O(1) Blake3ByteArrayRef Reflective Binding
+ *     (Strictly zero-libc, zero-malloc, zero-recursion ISO C89; nm -u == 0)
+ * ========================================================================= */
+
+#define S0_CIC_B3_BLOCK_LEN    64u
+#define S0_CIC_B3_CHUNK_LEN    1024u
+#define S0_CIC_B3_CV_STACK_CAP 54u
+#define S0_CIC_B3_CHUNK_START  1u
+#define S0_CIC_B3_CHUNK_END    2u
+#define S0_CIC_B3_PARENT       4u
+#define S0_CIC_B3_ROOT         8u
+
+static const s0_u32 S0_CIC_B3_IV[8] = {
+    0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
+    0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u
+};
+
+typedef struct {
+    s0_u32 cv[8];
+    s0_u64 chunk_counter;
+    s0_u8  block[S0_CIC_B3_BLOCK_LEN];
+    s0_u8  block_len;
+    s0_u8  blocks_compressed;
+    s0_u32 flags;
+} s0_cic_b3_chunk;
+
+typedef struct {
+    s0_cic_b3_chunk cs;
+    s0_u32 key_words[8];
+    s0_u32 cv_stack[S0_CIC_B3_CV_STACK_CAP][8];
+    s0_u8  cv_stack_len;
+    s0_u32 flags;
+} s0_cic_b3_ctx;
+
+static s0_u32 s0_cic_b3_rotr32(s0_u32 x, unsigned int n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+static void s0_cic_b3_write_u32_le(s0_u8 out[4], s0_u32 v) {
+    out[0] = (s0_u8)(v & 0xffu);
+    out[1] = (s0_u8)((v >> 8) & 0xffu);
+    out[2] = (s0_u8)((v >> 16) & 0xffu);
+    out[3] = (s0_u8)((v >> 24) & 0xffu);
+}
+
+static void s0_cic_b3_g(s0_u32 st[16], unsigned int a, unsigned int b,
+                        unsigned int c, unsigned int d, s0_u32 mx, s0_u32 my) {
+    st[a] = st[a] + st[b] + mx;
+    st[d] = s0_cic_b3_rotr32(st[d] ^ st[a], 16u);
+    st[c] = st[c] + st[d];
+    st[b] = s0_cic_b3_rotr32(st[b] ^ st[c], 12u);
+    st[a] = st[a] + st[b] + my;
+    st[d] = s0_cic_b3_rotr32(st[d] ^ st[a], 8u);
+    st[c] = st[c] + st[d];
+    st[b] = s0_cic_b3_rotr32(st[b] ^ st[c], 7u);
+}
+
+static void s0_cic_b3_round(s0_u32 st[16], const s0_u32 m[16]) {
+    s0_cic_b3_g(st, 0u, 4u, 8u, 12u, m[0], m[1]);
+    s0_cic_b3_g(st, 1u, 5u, 9u, 13u, m[2], m[3]);
+    s0_cic_b3_g(st, 2u, 6u, 10u, 14u, m[4], m[5]);
+    s0_cic_b3_g(st, 3u, 7u, 11u, 15u, m[6], m[7]);
+    s0_cic_b3_g(st, 0u, 5u, 10u, 15u, m[8], m[9]);
+    s0_cic_b3_g(st, 1u, 6u, 11u, 12u, m[10], m[11]);
+    s0_cic_b3_g(st, 2u, 7u, 8u, 13u, m[12], m[13]);
+    s0_cic_b3_g(st, 3u, 4u, 9u, 14u, m[14], m[15]);
+}
+
+static void s0_cic_b3_permute(s0_u32 m[16]) {
+    static const unsigned int perm[16] = {
+        2u, 6u, 3u, 10u, 7u, 0u, 4u, 13u, 1u, 11u, 12u, 5u, 9u, 14u, 15u, 8u
+    };
+    s0_u32 tmp[16];
+    unsigned int i;
+    for (i = 0u; i < 16u; i++) { tmp[i] = m[perm[i]]; }
+    for (i = 0u; i < 16u; i++) { m[i] = tmp[i]; }
+}
+
+static void s0_cic_b3_compress(
+    const s0_u32 cv[8],
+    const s0_u32 block_words[16],
+    s0_u64 counter,
+    s0_u32 block_len,
+    s0_u32 flags,
+    s0_u32 out[16]
+) {
+    s0_u32 st[16];
+    s0_u32 m[16];
+    unsigned int i;
+    unsigned int r;
+
+    for (i = 0u; i < 8u; i++) { st[i] = cv[i]; }
+    st[8]  = S0_CIC_B3_IV[0];
+    st[9]  = S0_CIC_B3_IV[1];
+    st[10] = S0_CIC_B3_IV[2];
+    st[11] = S0_CIC_B3_IV[3];
+    st[12] = counter.lo;
+    st[13] = counter.hi;
+    st[14] = block_len;
+    st[15] = flags;
+    for (i = 0u; i < 16u; i++) { m[i] = block_words[i]; }
+    for (r = 0u; r < 7u; r++) {
+        s0_cic_b3_round(st, m);
+        if (r < 6u) { s0_cic_b3_permute(m); }
+    }
+    for (i = 0u; i < 8u; i++) {
+        out[i] = st[i] ^ st[i + 8u];
+        out[i + 8u] = st[i + 8u] ^ cv[i];
+    }
+}
+
+static void s0_cic_b3_words_le(const s0_u8 block[64], s0_u32 words[16]) {
+    unsigned int i;
+    for (i = 0u; i < 16u; i++) {
+        words[i] = s0_cic_read_u32_le(block, (s0_usize)(i * 4u));
+    }
+}
+
+static void s0_cic_b3_root_bytes(
+    const s0_u32 cv[8],
+    const s0_u32 block_words[16],
+    s0_u32 block_len,
+    s0_u32 flags,
+    s0_u8 out[32]
+) {
+    s0_u32 words[16];
+    s0_u64 zero64;
+    unsigned int i;
+    zero64.lo = 0u;
+    zero64.hi = 0u;
+    s0_cic_b3_compress(cv, block_words, zero64, block_len, flags | S0_CIC_B3_ROOT, words);
+    for (i = 0u; i < 8u; i++) {
+        s0_cic_b3_write_u32_le(out + i * 4u, words[i]);
+    }
+}
+
+static void s0_cic_b3_parent_cv(
+    const s0_u32 left[8],
+    const s0_u32 right[8],
+    const s0_u32 key_words[8],
+    s0_u32 flags,
+    s0_u32 out_cv[8]
+) {
+    s0_u32 bw[16];
+    s0_u32 out16[16];
+    s0_u64 zero64;
+    unsigned int i;
+    zero64.lo = 0u;
+    zero64.hi = 0u;
+    for (i = 0u; i < 8u; i++) {
+        bw[i] = left[i];
+        bw[8u + i] = right[i];
+    }
+    s0_cic_b3_compress(key_words, bw, zero64, S0_CIC_B3_BLOCK_LEN,
+                       S0_CIC_B3_PARENT | flags, out16);
+    for (i = 0u; i < 8u; i++) { out_cv[i] = out16[i]; }
+}
+
+static void s0_cic_b3_chunk_init(s0_cic_b3_chunk *cs, const s0_u32 key_words[8],
+                                 s0_u64 cnt, s0_u32 flags) {
+    unsigned int i;
+    for (i = 0u; i < 8u; i++) { cs->cv[i] = key_words[i]; }
+    cs->chunk_counter = cnt;
+    s0_cic_memset(cs->block, 0u, S0_CIC_B3_BLOCK_LEN);
+    cs->block_len = 0u;
+    cs->blocks_compressed = 0u;
+    cs->flags = flags;
+}
+
+static s0_usize s0_cic_b3_chunk_len(const s0_cic_b3_chunk *cs) {
+    return (s0_usize)cs->blocks_compressed * (s0_usize)S0_CIC_B3_BLOCK_LEN
+         + (s0_usize)cs->block_len;
+}
+
+static s0_u32 s0_cic_b3_chunk_start(const s0_cic_b3_chunk *cs) {
+    return (cs->blocks_compressed == 0u) ? S0_CIC_B3_CHUNK_START : 0u;
+}
+
+static void s0_cic_b3_chunk_update(s0_cic_b3_chunk *cs, const s0_u8 *in, s0_usize len) {
+    s0_usize off = 0u;
+    while (off < len) {
+        s0_usize want, rem, take;
+        if ((s0_usize)cs->block_len == S0_CIC_B3_BLOCK_LEN) {
+            s0_u32 bw[16];
+            s0_u32 out16[16];
+            unsigned int i;
+            s0_cic_b3_words_le(cs->block, bw);
+            s0_cic_b3_compress(cs->cv, bw, cs->chunk_counter, S0_CIC_B3_BLOCK_LEN,
+                               cs->flags | s0_cic_b3_chunk_start(cs), out16);
+            for (i = 0u; i < 8u; i++) { cs->cv[i] = out16[i]; }
+            cs->blocks_compressed = (s0_u8)(cs->blocks_compressed + 1u);
+            s0_cic_memset(cs->block, 0u, S0_CIC_B3_BLOCK_LEN);
+            cs->block_len = 0u;
+        }
+        want = (s0_usize)S0_CIC_B3_BLOCK_LEN - (s0_usize)cs->block_len;
+        rem = len - off;
+        take = (want < rem) ? want : rem;
+        s0_cic_memcpy(cs->block + cs->block_len, in + off, take);
+        cs->block_len = (s0_u8)(cs->block_len + (s0_u8)take);
+        off += take;
+    }
+}
+
+static void s0_cic_b3_chunk_cv(const s0_cic_b3_chunk *cs, s0_u32 out_cv[8]) {
+    s0_u32 bw[16];
+    s0_u32 out16[16];
+    unsigned int i;
+    s0_cic_b3_words_le(cs->block, bw);
+    s0_cic_b3_compress(cs->cv, bw, cs->chunk_counter, (s0_u32)cs->block_len,
+                       cs->flags | s0_cic_b3_chunk_start(cs) | S0_CIC_B3_CHUNK_END, out16);
+    for (i = 0u; i < 8u; i++) { out_cv[i] = out16[i]; }
+}
+
+static void s0_cic_b3_hash_256(const s0_u8 *data, s0_usize len, s0_u8 out[32]) {
+    s0_cic_b3_ctx b3;
+    s0_u64 zero64;
+    s0_usize off = 0u;
+    unsigned int i, j;
+
+    zero64.lo = 0u;
+    zero64.hi = 0u;
+    s0_cic_b3_chunk_init(&b3.cs, S0_CIC_B3_IV, zero64, 0u);
+    for (i = 0u; i < 8u; i++) { b3.key_words[i] = S0_CIC_B3_IV[i]; }
+    for (i = 0u; i < S0_CIC_B3_CV_STACK_CAP; i++) {
+        for (j = 0u; j < 8u; j++) { b3.cv_stack[i][j] = 0u; }
+    }
+    b3.cv_stack_len = 0u;
+    b3.flags = 0u;
+
+    while (off < len) {
+        s0_usize want, rem, take;
+        if (s0_cic_b3_chunk_len(&b3.cs) == S0_CIC_B3_CHUNK_LEN) {
+            s0_u32 ccv[8];
+            s0_u64 next_cnt;
+            s0_u64 tc;
+            unsigned int steps = 0u;
+            s0_cic_b3_chunk_cv(&b3.cs, ccv);
+            next_cnt.lo = b3.cs.chunk_counter.lo + 1u;
+            next_cnt.hi = b3.cs.chunk_counter.hi + ((next_cnt.lo < b3.cs.chunk_counter.lo) ? 1u : 0u);
+            tc = next_cnt;
+            while ((tc.lo & 1u) == 0u && b3.cv_stack_len > 0u && steps < 64u) {
+                s0_u32 pcv[8];
+                b3.cv_stack_len = (s0_u8)(b3.cv_stack_len - 1u);
+                s0_cic_b3_parent_cv(b3.cv_stack[b3.cv_stack_len], ccv, b3.key_words, b3.flags, pcv);
+                for (i = 0u; i < 8u; i++) { ccv[i] = pcv[i]; }
+                tc.lo = (tc.lo >> 1) | ((tc.hi & 1u) << 31);
+                tc.hi = tc.hi >> 1;
+                steps++;
+            }
+            if ((unsigned int)b3.cv_stack_len < S0_CIC_B3_CV_STACK_CAP) {
+                for (i = 0u; i < 8u; i++) { b3.cv_stack[b3.cv_stack_len][i] = ccv[i]; }
+                b3.cv_stack_len = (s0_u8)(b3.cv_stack_len + 1u);
+            }
+            s0_cic_b3_chunk_init(&b3.cs, b3.key_words, next_cnt, b3.flags);
+        }
+        want = (s0_usize)S0_CIC_B3_CHUNK_LEN - s0_cic_b3_chunk_len(&b3.cs);
+        rem = len - off;
+        take = (want < rem) ? want : rem;
+        s0_cic_b3_chunk_update(&b3.cs, data + off, take);
+        off += take;
+    }
+
+    if (b3.cv_stack_len == 0u) {
+        s0_u32 bw[16];
+        s0_cic_b3_words_le(b3.cs.block, bw);
+        s0_cic_b3_root_bytes(b3.cs.cv, bw, (s0_u32)b3.cs.block_len,
+                             b3.cs.flags | s0_cic_b3_chunk_start(&b3.cs) | S0_CIC_B3_CHUNK_END,
+                             out);
+    } else {
+        unsigned int rem_cv = (unsigned int)b3.cv_stack_len;
+        s0_u32 rcv[8];
+        s0_u32 bw[16];
+        if (rem_cv > S0_CIC_B3_CV_STACK_CAP) { rem_cv = S0_CIC_B3_CV_STACK_CAP; }
+        s0_cic_b3_chunk_cv(&b3.cs, rcv);
+        while (rem_cv > 1u) {
+            s0_u32 ncv[8];
+            rem_cv--;
+            s0_cic_b3_parent_cv(b3.cv_stack[rem_cv], rcv, b3.key_words, b3.flags, ncv);
+            for (i = 0u; i < 8u; i++) { rcv[i] = ncv[i]; }
+        }
+        for (i = 0u; i < 8u; i++) {
+            bw[i] = b3.cv_stack[0][i];
+            bw[8u + i] = rcv[i];
+        }
+        s0_cic_b3_root_bytes(b3.key_words, bw, S0_CIC_B3_BLOCK_LEN,
+                             S0_CIC_B3_PARENT | b3.flags, out);
+    }
+}
+
+static int s0_cic_ct_eq_32(const s0_u8 a[32], const s0_u8 b[32]) {
+    s0_u8 diff = 0u;
+    unsigned int i;
+    for (i = 0u; i < 32u; i++) {
+        diff |= (s0_u8)(a[i] ^ b[i]);
+    }
+    return (diff == 0u) ? 1 : 0;
+}
+
+static int s0_cic_digest32_nonzero(const s0_u8 d[32]) {
+    s0_u8 acc = 0u;
+    unsigned int i;
+    for (i = 0u; i < 32u; i++) {
+        acc |= d[i];
+    }
+    return (acc != 0u) ? 1 : 0;
+}
+
+static int s0_cic_parse_lower_hex32(const s0_u8 *s, s0_u32 len, s0_u8 out[32]) {
+    s0_u32 i;
+    if (len != 64u) {
+        return 0;
+    }
+    for (i = 0u; i < 32u; i++) {
+        s0_u8 hb = s[2u * i];
+        s0_u8 lb = s[2u * i + 1u];
+        s0_u8 hi, lo;
+        if (hb >= (s0_u8)'0' && hb <= (s0_u8)'9') { hi = (s0_u8)(hb - (s0_u8)'0'); }
+        else if (hb >= (s0_u8)'a' && hb <= (s0_u8)'f') { hi = (s0_u8)(10u + (hb - (s0_u8)'a')); }
+        else { return 0; }
+        if (lb >= (s0_u8)'0' && lb <= (s0_u8)'9') { lo = (s0_u8)(lb - (s0_u8)'0'); }
+        else if (lb >= (s0_u8)'a' && lb <= (s0_u8)'f') { lo = (s0_u8)(10u + (lb - (s0_u8)'a')); }
+        else { return 0; }
+        out[i] = (s0_u8)((hi << 4) | lo);
+    }
+    return 1;
+}
+
+static int s0_cic_parse_canon_u32_bounded(const s0_u8 *s, s0_u32 len, s0_u32 max_v, s0_u32 *out) {
+    s0_u32 acc = 0u;
+    s0_u32 i;
+    if (!s0_cic_is_canon_decimal(s, len) || len > 10u) {
+        return 0;
+    }
+    for (i = 0u; i < len; i++) {
+        s0_u32 d = (s0_u32)(s[i] - (s0_u8)'0');
+        if (acc > (max_v - d) / 10u) {
+            return 0;
+        }
+        acc = acc * 10u + d;
+    }
+    *out = acc;
+    return 1;
+}
+
+/* Strip MData wrappers iteratively (bounded). */
+static s0_u32 s0_cic_strip_mdata(const s0_cic_ctx *ctx, s0_u32 e) {
+    s0_u32 cur = e;
+    s0_u32 hops = 0u;
+    while (hops < 256u && cur < ctx->expr_count
+           && ctx->exprs[cur].tag == S0_CIC_EXPR_MDATA) {
+        cur = ctx->exprs[cur].c0;
+        hops++;
+    }
+    return cur;
+}
+
+/* Match canonical hierarchical name ID against a dotted UTF-8 string (e.g. "A.B.c"). */
+static int s0_cic_name_matches_dotted(const s0_cic_ctx *ctx, s0_u32 cid, const char *dotted) {
+    s0_usize dlen = 0u;
+    s0_usize end;
+    s0_u32 cur = cid;
+    s0_u32 hops = 0u;
+
+    if (dotted == 0 || dotted[0] == '\0' || cid == 0u || cid > ctx->name_count) {
+        return 0;
+    }
+    while (dotted[dlen] != '\0') { dlen++; }
+    end = dlen;
+
+    while (hops < 64u) {
+        s0_usize start = end;
+        s0_u32 seg_len;
+        if (cur == 0u || cur > ctx->name_count) {
+            return 0;
+        }
+        while (start > 0u && dotted[start - 1u] != '.') {
+            start--;
+        }
+        seg_len = (s0_u32)(end - start);
+        if (seg_len == 0u) {
+            return 0;
+        }
+        if (!s0_cic_name_seg_eq(ctx, cur, dotted + start, seg_len)) {
+            return 0;
+        }
+        cur = ctx->names[cur - 1u].parent;
+        if (start == 0u) {
+            return (cur == 0u) ? 1 : 0;
+        }
+        end = start - 1u;
+        hops++;
+    }
+    return 0;
+}
+
+static s0_u32 s0_cic_find_decl_by_dotted(const s0_cic_ctx *ctx, const char *dotted) {
+    s0_u32 i;
+    for (i = 0u; i < ctx->decl_count; i++) {
+        if (s0_cic_name_matches_dotted(ctx, ctx->decls[i].name, dotted)) {
+            return i;
+        }
+    }
+    return S0_CIC_NONE;
+}
+
+/* Iterative DFS checking whether `target_decl_idx`'s type_k transitively references `needle_name`. */
+static int s0_cic_thm_references_const(s0_cic_ctx *ctx, s0_u32 target_decl_idx, s0_u32 needle_name) {
+    s0_u32 esp = 0u;
+    s0_u32 fuel = 8192u;
+    s0_u32 gen;
+
+    if (target_decl_idx >= ctx->decl_count || needle_name == 0u) {
+        return 0;
+    }
+    ctx->visit_gen++;
+    if (ctx->visit_gen == 0u) {
+        s0_u32 k;
+        for (k = 0u; k < S0_CIC_MAX_EXPRS; k++) { ctx->visit_mark[k] = 0u; }
+        ctx->visit_gen = 1u;
+    }
+    gen = ctx->visit_gen;
+
+    ctx->res_stack[esp++] = ctx->decls[target_decl_idx].type_k;
+    while (esp > 0u && fuel > 0u) {
+        s0_u32 eid = ctx->res_stack[--esp];
+        const s0_cic_expr *ex;
+        fuel--;
+        if (eid >= ctx->expr_count) { continue; }
+        if (ctx->visit_mark[eid] == gen) { continue; }
+        ctx->visit_mark[eid] = gen;
+        ex = &ctx->exprs[eid];
+        if (ex->tag == S0_CIC_EXPR_CONST) {
+            s0_u32 cnm = ex->c0;
+            s0_u32 cdecl;
+            if (cnm == needle_name) {
+                return 1;
+            }
+            cdecl = s0_cic_lookup_decl(ctx, cnm);
+            if (cdecl != S0_CIC_NONE && cdecl != target_decl_idx) {
+                const s0_cic_decl *dd = &ctx->decls[cdecl];
+                if (esp < S0_CIC_WORK_CAP) { ctx->res_stack[esp++] = dd->type_k; }
+                if (dd->kind == 1u && (dd->flags & 0x04u) != 0u && esp < S0_CIC_WORK_CAP) {
+                    ctx->res_stack[esp++] = dd->value_k;
+                }
+            }
+        } else if (ex->tag == S0_CIC_EXPR_APP || ex->tag == S0_CIC_EXPR_LAM || ex->tag == S0_CIC_EXPR_FORALL) {
+            if (esp + 2u <= S0_CIC_WORK_CAP) {
+                ctx->res_stack[esp++] = ex->c0;
+                ctx->res_stack[esp++] = ex->c1;
+            }
+        } else if (ex->tag == S0_CIC_EXPR_LET) {
+            if (esp + 3u <= S0_CIC_WORK_CAP) {
+                ctx->res_stack[esp++] = ex->c0;
+                ctx->res_stack[esp++] = ex->c1;
+                ctx->res_stack[esp++] = ex->c2;
+            }
+        } else if (ex->tag == S0_CIC_EXPR_PROJ) {
+            if (esp < S0_CIC_WORK_CAP) { ctx->res_stack[esp++] = ex->c2; }
+        } else if (ex->tag == S0_CIC_EXPR_MDATA) {
+            if (esp < S0_CIC_WORK_CAP) { ctx->res_stack[esp++] = ex->c0; }
+        }
+    }
+    return 0;
+}
+
+int s0_cic_verify_bytearray_ref_bytes(
+    const s0_cic_bytearray_ref *ref,
+    const s0_u8 *code_bytes,
+    s0_usize code_len
+) {
+    s0_u8 actual_digest[32];
+
+    if (ref == 0 || (code_bytes == 0 && code_len > 0u)) {
+        return S0_ERR_CIC_CODE_REF_INVALID;
+    }
+    if (!s0_cic_digest32_nonzero(ref->blake3_digest)) {
+        return S0_ERR_CIC_CODE_ZERO_DIGEST;
+    }
+    if (ref->code_len.hi != 0u || ref->code_len.lo > S0_CIC_BYTEARRAY_REF_MAX_CODE_BYTES) {
+        return S0_ERR_CIC_CODE_LEN_MISMATCH;
+    }
+    if ((s0_usize)ref->code_len.lo != code_len) {
+        return S0_ERR_CIC_CODE_LEN_MISMATCH;
+    }
+    s0_cic_b3_hash_256(code_bytes, code_len, actual_digest);
+    if (!s0_cic_ct_eq_32(actual_digest, ref->blake3_digest)) {
+        return S0_ERR_CIC_CODE_DIGEST_MISMATCH;
+    }
+    return S0_CIC_OK;
+}
+
+int s0_cic_verify_nld1_bytearray_ref(
+    const s0_u8 *wire,
+    s0_usize wire_len,
+    const char *code_def_name,
+    const char *target_thm_name,
+    const s0_u8 *code_bytes,
+    s0_usize code_len,
+    const s0_cic_limits *limits,
+    s0_cic_ctx *ctx,
+    s0_cic_report *out_report,
+    s0_cic_bytearray_ref *out_ref
+) {
+    int rc;
+    s0_u32 code_decl_idx;
+    const s0_cic_decl *cd;
+    s0_u32 type_ind_decl;
+    s0_u32 ctor_decl_idx;
+    s0_u32 ty_e, val_e, f1_e, f0_e, len_e, dig_e;
+    const s0_cic_lit *len_lit;
+    const s0_cic_lit *dig_lit;
+    s0_u32 declared_len32 = 0u;
+    s0_cic_bytearray_ref ref;
+
+    if (wire == 0 || ctx == 0 || code_def_name == 0) {
+        return S0_ERR_CIC_CODE_REF_INVALID;
+    }
+
+    /* 1. Full iterative CIC verification over the entire NLD1 delta payload. */
+    rc = s0_cic_verify_nld1(wire, wire_len, limits, ctx, out_report);
+    if (rc != S0_CIC_OK) {
+        return rc;
+    }
+
+    /* 2. Locate and validate the canonical `NobleByteArrayReflect.ByteArrayRef` Ind + Ctor. */
+    if (ctx->nm_bytearray_ref == 0u || ctx->nm_bytearray_ref_mk == 0u) {
+        return S0_ERR_CIC_CODE_REF_INVALID;
+    }
+    type_ind_decl = s0_cic_lookup_decl(ctx, ctx->nm_bytearray_ref);
+    ctor_decl_idx = s0_cic_lookup_decl(ctx, ctx->nm_bytearray_ref_mk);
+    if (type_ind_decl == S0_CIC_NONE || ctor_decl_idx == S0_CIC_NONE) {
+        return S0_ERR_CIC_CODE_REF_INVALID;
+    }
+    if (ctx->decls[type_ind_decl].kind != 5u || ctx->decls[type_ind_decl].lp_len != 0u) {
+        return S0_ERR_CIC_CODE_REF_INVALID;
+    }
+    if (ctx->decls[ctor_decl_idx].kind != 6u
+        || ctx->decls[ctor_decl_idx].lp_len != 0u
+        || ctx->decls[ctor_decl_idx].induct_name != ctx->nm_bytearray_ref
+        || ctx->decls[ctor_decl_idx].cidx != 0u
+        || ctx->decls[ctor_decl_idx].num_params != 0u
+        || ctx->decls[ctor_decl_idx].num_fields != 2u) {
+        return S0_ERR_CIC_CODE_REF_INVALID;
+    }
+
+    /* 3. Locate and validate `code_def_name`. */
+    code_decl_idx = s0_cic_find_decl_by_dotted(ctx, code_def_name);
+    if (code_decl_idx == S0_CIC_NONE) {
+        return S0_ERR_CIC_CODE_BINDING_MISMATCH;
+    }
+    cd = &ctx->decls[code_decl_idx];
+    if (cd->kind != 1u || cd->lp_len != 0u || (cd->flags & 0x04u) == 0u) {
+        return S0_ERR_CIC_CODE_REF_INVALID;
+    }
+
+    /* 4. Check `cd->type_k == Const(NobleByteArrayReflect.ByteArrayRef, [])`. */
+    ty_e = s0_cic_strip_mdata(ctx, cd->type_k);
+    if (ty_e >= ctx->expr_count
+        || ctx->exprs[ty_e].tag != S0_CIC_EXPR_CONST
+        || ctx->exprs[ty_e].extra != 0u
+        || ctx->exprs[ty_e].c0 != ctx->nm_bytearray_ref) {
+        return S0_ERR_CIC_CODE_REF_INVALID;
+    }
+
+    /* 5. Check `cd->value_k == App(App(Const(ByteArrayRef.mk, []), NatLit), StrLit)`. */
+    val_e = s0_cic_strip_mdata(ctx, cd->value_k);
+    if (val_e >= ctx->expr_count || ctx->exprs[val_e].tag != S0_CIC_EXPR_APP) {
+        return S0_ERR_CIC_CODE_REF_INVALID;
+    }
+    f1_e = s0_cic_strip_mdata(ctx, ctx->exprs[val_e].c0);
+    dig_e = s0_cic_strip_mdata(ctx, ctx->exprs[val_e].c1);
+    if (f1_e >= ctx->expr_count || ctx->exprs[f1_e].tag != S0_CIC_EXPR_APP) {
+        return S0_ERR_CIC_CODE_REF_INVALID;
+    }
+    f0_e = s0_cic_strip_mdata(ctx, ctx->exprs[f1_e].c0);
+    len_e = s0_cic_strip_mdata(ctx, ctx->exprs[f1_e].c1);
+    if (f0_e >= ctx->expr_count
+        || ctx->exprs[f0_e].tag != S0_CIC_EXPR_CONST
+        || ctx->exprs[f0_e].extra != 0u
+        || ctx->exprs[f0_e].c0 != ctx->nm_bytearray_ref_mk) {
+        return S0_ERR_CIC_CODE_REF_INVALID;
+    }
+    if (len_e >= ctx->expr_count || ctx->exprs[len_e].tag != S0_CIC_EXPR_NAT_LIT
+        || dig_e >= ctx->expr_count || ctx->exprs[dig_e].tag != S0_CIC_EXPR_STR_LIT) {
+        return S0_ERR_CIC_CODE_REF_INVALID;
+    }
+    if (ctx->exprs[len_e].c0 >= ctx->lit_count || ctx->exprs[dig_e].c0 >= ctx->lit_count) {
+        return S0_ERR_CIC_CODE_REF_INVALID;
+    }
+    len_lit = &ctx->lits[ctx->exprs[len_e].c0];
+    dig_lit = &ctx->lits[ctx->exprs[dig_e].c0];
+    if (!s0_cic_parse_canon_u32_bounded(
+            ctx->lit_buf + len_lit->off, len_lit->len,
+            S0_CIC_BYTEARRAY_REF_MAX_CODE_BYTES, &declared_len32)) {
+        return S0_ERR_CIC_CODE_REF_INVALID;
+    }
+    if (!s0_cic_parse_lower_hex32(
+            ctx->lit_buf + dig_lit->off, dig_lit->len, ref.blake3_digest)) {
+        return S0_ERR_CIC_CODE_REF_INVALID;
+    }
+    ref.code_len.lo = declared_len32;
+    ref.code_len.hi = 0u;
+
+    /* 6. If target theorem is specified, prove it is a verified Thm referencing `code_def`. */
+    if (target_thm_name != 0) {
+        s0_u32 tgt_idx = s0_cic_find_decl_by_dotted(ctx, target_thm_name);
+        if (tgt_idx == S0_CIC_NONE || ctx->decls[tgt_idx].kind != 2u) {
+            return S0_ERR_CIC_CODE_BINDING_MISMATCH;
+        }
+        if (!s0_cic_thm_references_const(ctx, tgt_idx, cd->name)) {
+            return S0_ERR_CIC_CODE_NOT_REFERENCED;
+        }
+    }
+
+    /* 7. O(1) cryptographic code-binding check against actual executable bytes. */
+    rc = s0_cic_verify_bytearray_ref_bytes(&ref, code_bytes, code_len);
+    if (rc != S0_CIC_OK) {
+        return rc;
+    }
+    if (out_ref != 0) {
+        s0_cic_memcpy((s0_u8 *)out_ref, (const s0_u8 *)&ref, sizeof(ref));
     }
     return S0_CIC_OK;
 }

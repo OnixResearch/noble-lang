@@ -3,6 +3,7 @@
 
 pub mod base_olean_stage_core;
 pub mod binary_delta_table_core;
+pub mod bytearray_reflect_core;
 pub mod cap_trampoline_core;
 pub mod cic_ev_wc_core;
 pub mod cic_kernel_exec_core;

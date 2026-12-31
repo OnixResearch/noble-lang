@@ -78,6 +78,14 @@ typedef char s0_cic_assert_u32_size[sizeof(s0_u32) == 4 ? 1 : -1];
 #define S0_ERR_CIC_ARENA_FULL                  119
 #define S0_ERR_CIC_WIRE_INVALID                120
 #define S0_ERR_CIC_UNPINNED_NESTED             121
+#define S0_ERR_CIC_CODE_BINDING_MISMATCH       122
+#define S0_ERR_CIC_CODE_LEN_MISMATCH           123
+#define S0_ERR_CIC_CODE_DIGEST_MISMATCH        124
+#define S0_ERR_CIC_CODE_ZERO_DIGEST            125
+#define S0_ERR_CIC_CODE_REF_INVALID            126
+#define S0_ERR_CIC_CODE_NOT_REFERENCED         127
+
+#define S0_CIC_BYTEARRAY_REF_MAX_CODE_BYTES    (16u * 1024u * 1024u)
 
 /* =========================================================================
  * 2. Static Arena Capacities & Default Budgets (Zero Malloc)
@@ -342,6 +350,8 @@ typedef struct s0_cic_ctx_s {
     s0_u32           nm_propext;
     s0_u32           nm_classical_choice;
     s0_u32           nm_quot_sound;
+    s0_u32           nm_bytearray_ref;
+    s0_u32           nm_bytearray_ref_mk;
 
     /* Hash-consed universe level arena (index 0 = Zero) */
     s0_cic_level     levels[S0_CIC_MAX_LEVELS];
@@ -424,6 +434,11 @@ typedef struct s0_cic_ctx_s {
 void s0_cic_default_limits(s0_cic_limits *out);
 const char *s0_cic_err_str(int err);
 
+typedef struct {
+    s0_u64 code_len;
+    s0_u8  blake3_digest[32];
+} s0_cic_bytearray_ref;
+
 /* Decode an NLD1 wire buffer and run full iterative CIC typechecking on all
  * declarations in the payload. Returns S0_CIC_OK (0) iff every declaration
  * passes full CIC verification under the given limits. */
@@ -433,6 +448,31 @@ int s0_cic_verify_nld1(
     const s0_cic_limits *limits,
     s0_cic_ctx *ctx,
     s0_cic_report *out_report
+);
+
+/* Direct O(1) BLAKE3-256 ByteArrayRef code-binding verification:
+ * checks non-zero 32-byte digest, length <= 16 MiB, exact code_len match,
+ * and constant-time BLAKE3-256 digest equality (zero libc, zero malloc). */
+int s0_cic_verify_bytearray_ref_bytes(
+    const s0_cic_bytearray_ref *ref,
+    const s0_u8 *code_bytes,
+    s0_usize code_len
+);
+
+/* Full iterative CIC replay over an NLD1 payload + O(1) Blake3ByteArrayRef
+ * code-binding verification against actual executable bytes `code_bytes`.
+ * Verifies in O(1) CIC steps (<500 steps even for 64 KiB / 128 KiB binaries). */
+int s0_cic_verify_nld1_bytearray_ref(
+    const s0_u8 *wire,
+    s0_usize wire_len,
+    const char *code_def_name,
+    const char *target_thm_name,
+    const s0_u8 *code_bytes,
+    s0_usize code_len,
+    const s0_cic_limits *limits,
+    s0_cic_ctx *ctx,
+    s0_cic_report *out_report,
+    s0_cic_bytearray_ref *out_ref
 );
 
 #endif /* STAGE0_CIC_H */

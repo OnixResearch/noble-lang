@@ -1,4 +1,14 @@
 use super::*;
+use noble_pcc_elf_core::tcb_parsers::bytearray_reflect_core as brc;
+pub use noble_pcc_elf_core::tcb_parsers::bytearray_reflect_core::{
+    is_bytearray_ref_ctor_name_bytes, is_bytearray_ref_type_name_bytes,
+    parse_bytearray_ref_decimal_u64, parse_bytearray_ref_hex32, verify_bytearray_ref_binding,
+    verify_bytearray_ref_binding_from_slice, verify_bytearray_ref_from_literals,
+    verify_bytearray_ref_precomputed, ByteArrayRefBindingWitness, ByteArrayRefDescriptor,
+    CoreByteArrayReflectError, CoreReflectiveCodeBinding, ReflectiveCodeLayout,
+    BYTEARRAY_REF_CTOR_NAME, BYTEARRAY_REF_DIGEST_LEN, BYTEARRAY_REF_HEX_LEN,
+    BYTEARRAY_REF_MAX_CIC_STEPS, BYTEARRAY_REF_MAX_CODE_BYTES, BYTEARRAY_REF_TYPE_NAME,
+};
 use noble_pcc_elf_core::tcb_parsers::optb_dag_env_core::dag_ast_step;
 use noble_pcc_elf_core::tcb_parsers::v3_delta_ev_core::delta_ops as de;
 pub use noble_pcc_elf_core::tcb_parsers::v3_delta_ev_core::VerifiedDeltaReportWitness;
@@ -11,6 +21,7 @@ const EF: &'static str = E_DELTA_FORBIDDEN_AXIOM;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 const EST: &'static str = E_NOSTD_OPTB_STMT_MISMATCH;
 pub type DeltaCodeBinding = de::Dcb<String>;
+pub type ReflectiveCodeBinding = brc::CoreReflectiveCodeBinding<String>;
 type Ast = OptionBNoStdExprAst;
 type Bl = ByteListLayout;
 type Bi = BinderInfo;
@@ -158,12 +169,240 @@ impl dce::CoreBeAuthHost for DeltaCodeAuth<'_> {
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+fn expect_app_expr(env: &Kes<'_>, id: u64) -> R<(u64, u64)> {
+    let clean = smdata(env, id);
+    match env.ge(clean) {
+        Some(Ex::App { fn_expr, arg_expr }) => Ok((*fn_expr, *arg_expr)),
+        Some(
+            Ex::BVar(_)
+            | Ex::Sort(_)
+            | Ex::Const { name: _, us: _ }
+            | Ex::Lam {
+                binder_name: _,
+                binder_info: _,
+                ty: _,
+                body: _,
+            }
+            | Ex::ForallE {
+                binder_name: _,
+                binder_info: _,
+                ty: _,
+                body: _,
+            }
+            | Ex::LetE {
+                decl_name: _,
+                ty: _,
+                val: _,
+                body: _,
+                nondep: _,
+            }
+            | Ex::Lit(_)
+            | Ex::Proj {
+                type_name: _,
+                idx: _,
+                struct_expr: _,
+            }
+            | Ex::MData { inner: _ },
+        )
+        | None => Err(Ne::ke(EB)),
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn expect_zero_lvl_const(env: &Kes<'_>, id: u64) -> R<u32> {
+    let clean = smdata(env, id);
+    match env.ge(clean) {
+        Some(Ex::Const { name, us }) => {
+            if us.is_empty() {
+                Ok(*name)
+            } else {
+                Err(Ne::ke(EB))
+            }
+        }
+        Some(
+            Ex::BVar(_)
+            | Ex::Sort(_)
+            | Ex::App {
+                fn_expr: _,
+                arg_expr: _,
+            }
+            | Ex::Lam {
+                binder_name: _,
+                binder_info: _,
+                ty: _,
+                body: _,
+            }
+            | Ex::ForallE {
+                binder_name: _,
+                binder_info: _,
+                ty: _,
+                body: _,
+            }
+            | Ex::LetE {
+                decl_name: _,
+                ty: _,
+                val: _,
+                body: _,
+                nondep: _,
+            }
+            | Ex::Lit(_)
+            | Ex::Proj {
+                type_name: _,
+                idx: _,
+                struct_expr: _,
+            }
+            | Ex::MData { inner: _ },
+        )
+        | None => Err(Ne::ke(EB)),
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn expect_lit_str<'a>(env: &'a Kes<'a>, id: u64, want_str: bool) -> R<&'a str> {
+    let clean = smdata(env, id);
+    match env.ge(clean) {
+        Some(Ex::Lit(lit)) => match lit {
+            Elit::NatVal(s) => {
+                if !want_str {
+                    Ok(s.as_str())
+                } else {
+                    Err(Ne::ke(EB))
+                }
+            }
+            Elit::StrVal(s) => {
+                if want_str {
+                    Ok(s.as_str())
+                } else {
+                    Err(Ne::ke(EB))
+                }
+            }
+        },
+        Some(
+            Ex::BVar(_)
+            | Ex::Sort(_)
+            | Ex::Const { name: _, us: _ }
+            | Ex::App {
+                fn_expr: _,
+                arg_expr: _,
+            }
+            | Ex::Lam {
+                binder_name: _,
+                binder_info: _,
+                ty: _,
+                body: _,
+            }
+            | Ex::ForallE {
+                binder_name: _,
+                binder_info: _,
+                ty: _,
+                body: _,
+            }
+            | Ex::LetE {
+                decl_name: _,
+                ty: _,
+                val: _,
+                body: _,
+                nondep: _,
+            }
+            | Ex::Proj {
+                type_name: _,
+                idx: _,
+                struct_expr: _,
+            }
+            | Ex::MData { inner: _ },
+        )
+        | None => Err(Ne::ke(EB)),
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn validate_bytearray_ref_type_expr(env: &Kes<'_>, type_expr: u64) -> R<u32> {
+    let nm = expect_zero_lvl_const(env, type_expr)?;
+    let disp = env.dp(nm);
+    if !brc::is_bytearray_ref_type_name_bytes(disp.as_str().as_bytes()) {
+        return Err(Ne::ke(EB));
+    }
+    let decl = match env.gd(nm) {
+        Some(d) => d,
+        None => return Err(Ne::ke(EB)),
+    };
+    let is_ind = match decl.kind {
+        Ek::Ind => true,
+        Ek::Axiom | Ek::Def | Ek::Thm | Ek::Opaque | Ek::Quot | Ek::Ctor | Ek::Rec => false,
+    };
+    if !is_ind || !decl.level_params.is_empty() {
+        return Err(Ne::ke(EB));
+    }
+    Ok(nm)
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn validate_bytearray_ref_value_expr(
+    env: &Kes<'_>,
+    expected_ind: u32,
+    value_expr: u64,
+    code_bytes: &[u8],
+) -> R<brc::ByteArrayRefBindingWitness> {
+    let (f1_id, digest_id) = expect_app_expr(env, value_expr)?;
+    let (f0_id, len_id) = expect_app_expr(env, f1_id)?;
+    let ctor_nm = expect_zero_lvl_const(env, f0_id)?;
+    let ctor_disp = env.dp(ctor_nm);
+    if !brc::is_bytearray_ref_ctor_name_bytes(ctor_disp.as_str().as_bytes()) {
+        return Err(Ne::ke(EB));
+    }
+    let ctor_decl = match env.gd(ctor_nm) {
+        Some(d) => d,
+        None => return Err(Ne::ke(EB)),
+    };
+    let ctor_ok = match &ctor_decl.detail {
+        DD::Ctor {
+            induct,
+            cidx,
+            num_params,
+            num_fields,
+        } => *induct == expected_ind && *cidx == 0u64 && *num_params == 0u64 && *num_fields == 2u64,
+        DD::Axiom
+        | DD::Def { hints: _ }
+        | DD::Thm
+        | DD::Opaque
+        | DD::Quot { quot_kind: _ }
+        | DD::Ind {
+            num_params: _,
+            num_indices: _,
+            all: _,
+            ctors: _,
+            is_rec: _,
+            is_reflexive: _,
+            num_nested: _,
+        }
+        | DD::Rec {
+            all: _,
+            num_params: _,
+            num_indices: _,
+            num_motives: _,
+            num_minors: _,
+            rules: _,
+            k: _,
+        } => false,
+    };
+    if !ctor_ok || !ctor_decl.level_params.is_empty() {
+        return Err(Ne::ke(EB));
+    }
+    let len_str = expect_lit_str(env, len_id, false)?;
+    let dig_str = expect_lit_str(env, digest_id, true)?;
+    match brc::verify_bytearray_ref_from_literals(
+        len_str.as_bytes(),
+        dig_str.as_bytes(),
+        code_bytes,
+    ) {
+        Ok(w) => Ok(w),
+        Err(_) => Err(Ne::ke(EB)),
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 struct RunH<'a, 'b, Ob: Uo> {
     env: Kes<'a>,
     ov: &'a Deo,
     kc: KC<'a, &'b mut Ob>,
     pol: &'a Dvp,
     der: O<&'a Ast>,
+    refl_layout: O<brc::ReflectiveCodeLayout>,
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<Ob: Uo> de::RunH<Rr, V3, Ne> for RunH<'_, '_, Ob> {
@@ -235,25 +474,75 @@ impl<Ob: Uo> de::RunH<Rr, V3, Ne> for RunH<'_, '_, Ob> {
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn dr_validate_code_list(&self, cid: u32, lay: Bl, exact: O<&[u8]>) -> R {
+        let eff = match self.refl_layout {
+            Some(r) => r,
+            None => brc::ReflectiveCodeLayout::from_legacy_layout(lay),
+        };
         let cd = self.ov.4.get(&cid).ek::<Ne>(EB)?;
-        let auth = DeltaCodeAuth(&self.env, self.ov);
-        let env_w = Ew(&self.env);
-        let check_task = BeTask::check_list(cd.type_expr, lay, false);
-        let _ = dcl::dag_be_run_env_ops::<H, String, _, _, _, V<BeTask>, V<BeLetNode>, V<u8>>(
-            &Ops, &env_w, &auth, true, check_task, false,
-        )
-        .ek::<Ne>(EB)?;
-        if let Some(exp) = exact {
-            let vid = cd.value_expr.ek::<Ne>(EB)?;
-            let dec_task = BeTask::decode_list(vid, lay);
-            let actual =
-                dcl::dag_be_run_env_ops::<H, String, _, _, _, V<BeTask>, V<BeLetNode>, V<u8>>(
-                    &Ops, &env_w, &auth, true, dec_task, true,
-                )
-                .ek::<Ne>(EB)?;
-            de::chk_bytes(actual.as_slice(), exp)?;
+        match eff {
+            brc::ReflectiveCodeLayout::FlatU8 => {
+                let auth = DeltaCodeAuth(&self.env, self.ov);
+                let env_w = Ew(&self.env);
+                let check_task = BeTask::check_list(cd.type_expr, Bl::FlatU8, false);
+                let _ =
+                    dcl::dag_be_run_env_ops::<H, String, _, _, _, V<BeTask>, V<BeLetNode>, V<u8>>(
+                        &Ops, &env_w, &auth, true, check_task, false,
+                    )
+                    .ek::<Ne>(EB)?;
+                if let Some(exp) = exact {
+                    let vid = cd.value_expr.ek::<Ne>(EB)?;
+                    let dec_task = BeTask::decode_list(vid, Bl::FlatU8);
+                    let actual = dcl::dag_be_run_env_ops::<
+                        H,
+                        String,
+                        _,
+                        _,
+                        _,
+                        V<BeTask>,
+                        V<BeLetNode>,
+                        V<u8>,
+                    >(&Ops, &env_w, &auth, true, dec_task, true)
+                    .ek::<Ne>(EB)?;
+                    de::chk_bytes(actual.as_slice(), exp)?;
+                }
+                Ok(())
+            }
+            brc::ReflectiveCodeLayout::ChunkedListU8 => {
+                let auth = DeltaCodeAuth(&self.env, self.ov);
+                let env_w = Ew(&self.env);
+                let check_task = BeTask::check_list(cd.type_expr, Bl::ChunkedListU8, false);
+                let _ =
+                    dcl::dag_be_run_env_ops::<H, String, _, _, _, V<BeTask>, V<BeLetNode>, V<u8>>(
+                        &Ops, &env_w, &auth, true, check_task, false,
+                    )
+                    .ek::<Ne>(EB)?;
+                if let Some(exp) = exact {
+                    let vid = cd.value_expr.ek::<Ne>(EB)?;
+                    let dec_task = BeTask::decode_list(vid, Bl::ChunkedListU8);
+                    let actual = dcl::dag_be_run_env_ops::<
+                        H,
+                        String,
+                        _,
+                        _,
+                        _,
+                        V<BeTask>,
+                        V<BeLetNode>,
+                        V<u8>,
+                    >(&Ops, &env_w, &auth, true, dec_task, true)
+                    .ek::<Ne>(EB)?;
+                    de::chk_bytes(actual.as_slice(), exp)?;
+                }
+                Ok(())
+            }
+            brc::ReflectiveCodeLayout::Blake3ByteArrayRef => {
+                let ind_nm = validate_bytearray_ref_type_expr(&self.env, cd.type_expr)?;
+                if let Some(exp) = exact {
+                    let vid = cd.value_expr.ek::<Ne>(EB)?;
+                    let _w = validate_bytearray_ref_value_expr(&self.env, ind_nm, vid, exp)?;
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn dr_mc_hash(&self, cid: u32, ord: &mut V3) -> R<B3> {
@@ -464,7 +753,111 @@ pub fn verify_binary_delta_export_with_code_binding(
     b: &DeltaCodeBinding,
     c: &[u8],
 ) -> R<Bdr> {
-    verify_inner(cp, d, pol, m, &mut NoOp, de::McReq::Verify(b, c), None)
+    verify_inner_reflective(
+        cp,
+        d,
+        pol,
+        m,
+        &mut NoOp,
+        de::McReq::Verify(b, c),
+        None,
+        None,
+    )
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn verify_binary_delta_export_with_reflective_code_binding(
+    cp: &Bcp,
+    d: &[u8],
+    pol: &Dvp,
+    m: Em,
+    b: &ReflectiveCodeBinding,
+    c: &[u8],
+) -> R<Bdr> {
+    let legacy_lay = match b.code_layout.to_legacy_layout() {
+        Some(l) => l,
+        None => Bl::FlatU8,
+    };
+    let dcb = DeltaCodeBinding {
+        code_def: b.code_def.clone(),
+        code_layout: legacy_lay,
+        meaning_closure_blake3: b.meaning_closure_blake3,
+    };
+    verify_inner_reflective(
+        cp,
+        d,
+        pol,
+        m,
+        &mut NoOp,
+        de::McReq::Verify(&dcb, c),
+        None,
+        Some(b.code_layout),
+    )
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn derive_delta_meaning_closure_blake3_reflective(
+    cp: &Bcp,
+    d: &[u8],
+    s: &Ast,
+    c: &str,
+    l: brc::ReflectiveCodeLayout,
+    lim: Kl,
+) -> R<B3> {
+    let legacy_lay = match l.to_legacy_layout() {
+        Some(x) => x,
+        None => Bl::FlatU8,
+    };
+    let mut pol = Dvp::default_nostd();
+    pol.limits = lim;
+    let mut noop = NoOp;
+    let report = verify_inner_reflective(
+        cp,
+        d,
+        &pol,
+        Em::Standard,
+        &mut noop,
+        de::McReq::Derive(c, legacy_lay),
+        Some(s),
+        Some(l),
+    )?;
+    require_mc_blake3(&report)
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl crate::ports::NoStdLeanKernel {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn verify_binary_delta_export_with_reflective_code_binding(
+        &self,
+        b: &Bcp,
+        d: &[u8],
+        p: &Dvp,
+        x: &ReflectiveCodeBinding,
+        c: &[u8],
+    ) -> R<Bdr> {
+        verify_binary_delta_export_with_reflective_code_binding(b, d, p, self.eval_mode(), x, c)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn verify_binary_delta_export_with_bytearray_ref(
+        &self,
+        b: &Bcp,
+        d: &[u8],
+        p: &Dvp,
+        code_def: String,
+        meaning_closure_blake3: B3,
+        c: &[u8],
+    ) -> R<Bdr> {
+        let binding = ReflectiveCodeBinding {
+            code_def,
+            code_layout: brc::ReflectiveCodeLayout::Blake3ByteArrayRef,
+            meaning_closure_blake3,
+        };
+        verify_binary_delta_export_with_reflective_code_binding(
+            b,
+            d,
+            p,
+            self.eval_mode(),
+            &binding,
+            c,
+        )
+    }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn verify_delta_against_base_checkpoint(cp: &Bcp, d: &[u8], pol: &Dvp) -> R<Bdr> {
@@ -502,6 +895,19 @@ fn verify_inner<Ob: Uo>(
     obs: &mut Ob,
     req: de::McReq<'_, String>,
     der: O<&Ast>,
+) -> R<Bdr> {
+    verify_inner_reflective(cp, db, pol, em, obs, req, der, None)
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn verify_inner_reflective<Ob: Uo>(
+    cp: &Bcp,
+    db: &[u8],
+    pol: &Dvp,
+    em: Em,
+    obs: &mut Ob,
+    req: de::McReq<'_, String>,
+    der: O<&Ast>,
+    refl_layout: O<brc::ReflectiveCodeLayout>,
 ) -> R<Bdr> {
     let lim = pol.limits;
     vlim(&lim)?;
@@ -575,6 +981,7 @@ fn verify_inner<Ob: Uo>(
         kc,
         pol,
         der,
+        refl_layout,
     };
     let target_root_opt = match &pol.target_root {
         Some(s) => Some(s.as_str()),

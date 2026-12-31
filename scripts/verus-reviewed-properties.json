@@ -4048,6 +4048,54 @@
       "sha256": "c14472f0196d676a9cab6cdc43d22ec86fb974b6c6dfdbf22db5f21b458ddee1",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/binary_delta_table_core.rs"
     },
+    "lib::tcb_parsers::bytearray_reflect_core::BYTEARRAY_REF_CTOR_NAME": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const BYTEARRAY_REF_CTOR_NAME: &'static str = \"NobleByteArrayReflect.ByteArrayRef.mk\";",
+      "sha256": "1dc297d7f51927e7486093b0fc7ae15db8e3776dbd1bfc32337924a6b5a2710b",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::BYTEARRAY_REF_DIGEST_LEN": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const BYTEARRAY_REF_DIGEST_LEN: usize = 32usize;",
+      "sha256": "60a4de93df2db9fc2bda617333275493ffe441f779c43c48997559bfc874346d",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::BYTEARRAY_REF_HEX_LEN": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const BYTEARRAY_REF_HEX_LEN: usize = 64usize;",
+      "sha256": "a9e2702b2c962f792f9e1dff8bb6b1bfc17f1a40edccb9863ef1eae5e703b828",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::BYTEARRAY_REF_MAX_CIC_STEPS": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const BYTEARRAY_REF_MAX_CIC_STEPS: u64 = 500u64;",
+      "sha256": "6a77391e71267ecdfd180629475d28b431a93cfb7a540456912961fdd778e6ca",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::BYTEARRAY_REF_MAX_CODE_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const BYTEARRAY_REF_MAX_CODE_BYTES: u64 = 16u64 * 1024u64 * 1024u64;",
+      "sha256": "2fa9363c0655d8c6c7f54dbfdb71bfb93087e898db4f404ec30cba158e72b7fb",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::BYTEARRAY_REF_TYPE_NAME": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const BYTEARRAY_REF_TYPE_NAME: &'static str = \"NobleByteArrayReflect.ByteArrayRef\";",
+      "sha256": "a842cea43b210dd637477a18706cb4eef0d744c48178062829760961040100df",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
     "lib::tcb_parsers::cap_trampoline_core::CAP_ALL_OPS_MASK": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
@@ -27587,6 +27635,383 @@
       "sha256": "11de69fc78e83edfd34acd6f383f3f77d02bd840aea723edcd065cd9efdff3f7",
       "signature": "pub fn verify_producer_lean_version( major: u16, minor: u16, patch: u16, ) -> Result<VerifiedProducerLeanVersionWitness, BinaryDeltaTableCoreError>",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/binary_delta_table_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::ByteArrayRefBindingWitness::blake3_digest": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_witness_blake3_digest(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "ee3e9c7ada6c757c58d9510ae156d3e9e8010ee706ed8fd52cb012de1e936b48",
+      "signature": "pub const fn blake3_digest(&self) -> [u8; 32]",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::ByteArrayRefBindingWitness::code_len": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_witness_code_len(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "70bf1efd17a20cc5241f42605dbdae3d6a36115a6e1afe7688c742c8bb119bfe",
+      "signature": "pub const fn code_len(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::ByteArrayRefBindingWitness::descriptor": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.code_len == spec_witness_code_len(*self), res.blake3_digest == spec_witness_blake3_digest(*self), ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "9775e7d88cd70f83b46f2bc852faa23943aebc185b8f98f48a0f89361ec8b390",
+      "signature": "pub const fn descriptor(&self) -> ByteArrayRefDescriptor",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::ByteArrayRefBindingWitness::digest_matched": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_witness_digest_matched(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "6f4b66da810212a793f444be82133bc6f905943f0cec3f708172df3ac3a2b591",
+      "signature": "pub const fn digest_matched(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::ByteArrayRefBindingWitness::digest_nonzero": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_witness_digest_nonzero(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "503b0bb8fffa35a32ecd8d34834d762a55858e47f8a8a5efd72ca12f584bcd3b",
+      "signature": "pub const fn digest_nonzero(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::ByteArrayRefBindingWitness::length_matched": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_witness_length_matched(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "9d64e1470e6d5a9fd26c6f2fe8b1856e16d9226fed10b04446a4ccc3934ebd69",
+      "signature": "pub const fn length_matched(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::CoreByteArrayReflectError::error_code": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "1b8470f728d64bd5ac39c3350692d87ca7f6c5cc6166da328c3a5f9299eae34a",
+      "signature": "pub const fn error_code(self) -> &'static str",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::ReflectiveCodeLayout::from_legacy_layout": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "9e0778d70ce1ea4254735f67051bbe470271fb68b1c2376ec7ce729d0616081a",
+      "signature": "pub const fn from_legacy_layout(lay: ByteListLayout) -> Self",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::ReflectiveCodeLayout::from_wire_tag": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "6e21226e30e6d23fd78a41c62e8ce8c68d255a1b52c7627e3a3336eb45f3e825",
+      "signature": "pub const fn from_wire_tag(tag: u8) -> Option<Self>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::ReflectiveCodeLayout::is_bytearray_ref": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == (self == ReflectiveCodeLayout::Blake3ByteArrayRef)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "ff808123ec42cfd4356ecef02e2d51a03fb4013054dee7c4159eb31a1c6a6eb3",
+      "signature": "pub const fn is_bytearray_ref(self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::ReflectiveCodeLayout::to_legacy_layout": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures (self == ReflectiveCodeLayout::FlatU8) ==> (res == Some(ByteListLayout::FlatU8)), (self == ReflectiveCodeLayout::ChunkedListU8) ==> (res == Some(ByteListLayout::ChunkedListU8)), (self == ReflectiveCodeLayout::Blake3ByteArrayRef) ==> (res is None), ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "889468a6580c5b6da2eea62c0a31a2f62fa0951396890887da3c28c011516825",
+      "signature": "pub const fn to_legacy_layout(self) -> Option<ByteListLayout>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::ReflectiveCodeLayout::wire_tag": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures (self == ReflectiveCodeLayout::FlatU8) ==> (res == 0u8), (self == ReflectiveCodeLayout::ChunkedListU8) ==> (res == 1u8), (self == ReflectiveCodeLayout::Blake3ByteArrayRef) ==> (res == 2u8), ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "0de5ad2688513ce1dd426f84a8dba0a44d1c92316d14cd982f333d540cfcfb75",
+      "signature": "pub const fn wire_tag(self) -> u8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::is_bytearray_ref_ctor_name_bytes": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]",
+        "#[must_use]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "e3f1c6549adeee57abb8fad35ebc4d05dc36e83b11dcbc624618f1d15c0e6dd4",
+      "signature": "pub fn is_bytearray_ref_ctor_name_bytes(name_bytes: &[u8]) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::is_bytearray_ref_type_name_bytes": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]",
+        "#[must_use]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "99ba9ffae1199ad776243c50b18e1a5d0dc4181d353ee4253ece0564d40891ca",
+      "signature": "pub fn is_bytearray_ref_type_name_bytes(name_bytes: &[u8]) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::is_digest32_nonzero": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res <==> spec_digest32_nonzero(digest@), ) )]",
+        "#[must_use]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "3c677a37751d3c4b582d67ef8bcc51a206e0bd3b04af76d21d705480c3c01b68",
+      "signature": "pub fn is_digest32_nonzero(digest: &[u8; 32]) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::lemma_bytearray_ref_1bit_tamper_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_bytearray_ref_valid(declared_len, declared_digest, actual_len, actual_digest),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "declared_digest.len() == 32, actual_digest.len() == 32, 0 <= flip_idx < 32, flip_bit < 8u8, actual_digest[flip_idx] == (declared_digest[flip_idx] ^ (1u8 << flip_bit)),"
+      ],
+      "sha256": "cff6e14da8bb00e80ddb131d33728d9630e3383aab9b1c4edf4df7c541ae4d14",
+      "signature": "pub proof fn lemma_bytearray_ref_1bit_tamper_rejected( declared_len: u64, declared_digest: Seq<u8>, actual_len: u64, actual_digest: Seq<u8>, flip_idx: int, flip_bit: u8, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::lemma_bytearray_ref_len_mismatch_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_bytearray_ref_valid(declared_len, declared_digest, actual_len, actual_digest),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "actual_len != declared_len,"
+      ],
+      "sha256": "1851aea8535aea61e267c520cb1c1bf1b5f45f9b625ab31aaa7965c5d26fa591",
+      "signature": "pub proof fn lemma_bytearray_ref_len_mismatch_rejected( declared_len: u64, declared_digest: Seq<u8>, actual_len: u64, actual_digest: Seq<u8>, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::lemma_bytearray_ref_oversized_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_bytearray_ref_valid(declared_len, declared_digest, actual_len, actual_digest),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "declared_len > BYTEARRAY_REF_MAX_CODE_BYTES,"
+      ],
+      "sha256": "8e2a2ef4549bfa8ea8078c5863b878a5e447f122a1e4beed6272b81c9ea3c4de",
+      "signature": "pub proof fn lemma_bytearray_ref_oversized_rejected( declared_len: u64, declared_digest: Seq<u8>, actual_len: u64, actual_digest: Seq<u8>, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::lemma_bytearray_ref_valid_implies_exact_len_and_digest": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "declared_digest.len() == 32, actual_digest.len() == 32, declared_len <= BYTEARRAY_REF_MAX_CODE_BYTES, actual_len == declared_len, spec_digest32_nonzero(declared_digest), forall|i: int| 0 <= i < 32 ==> #[trigger] actual_digest[i] == declared_digest[i],"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_bytearray_ref_valid(declared_len, declared_digest, actual_len, actual_digest),"
+      ],
+      "sha256": "8ae65500f5b74248d0382d013fd62f1440b77600efc09db473f339e7551bb5ad",
+      "signature": "pub proof fn lemma_bytearray_ref_valid_implies_exact_len_and_digest( declared_len: u64, declared_digest: Seq<u8>, actual_len: u64, actual_digest: Seq<u8>, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::lemma_bytearray_ref_zero_digest_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_bytearray_ref_valid(declared_len, declared_digest, actual_len, actual_digest),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "declared_digest.len() == 32, forall|i: int| 0 <= i < 32 ==> #[trigger] declared_digest[i] == 0u8,"
+      ],
+      "sha256": "9d9019fc499cd278dcae6c4fb5f8ebdd3e675bf78638cb4d4b10748606e48caa",
+      "signature": "pub proof fn lemma_bytearray_ref_zero_digest_rejected( declared_len: u64, declared_digest: Seq<u8>, actual_len: u64, actual_digest: Seq<u8>, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::parse_bytearray_ref_decimal_u64": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures match res { Ok(v) => spec_is_canonical_decimal(digits@) && v <= BYTEARRAY_REF_MAX_CODE_BYTES, Err(err) => { err == CoreByteArrayReflectError::InvalidDecimalLength || err == CoreByteArrayReflectError::CodeTooLarge }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "6e703b3dba24ca69863723af3f20bea74d4acd0a9b985759a8b0bfaccb718567",
+      "signature": "pub fn parse_bytearray_ref_decimal_u64(digits: &[u8]) -> Result<u64, CoreByteArrayReflectError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::parse_bytearray_ref_hex32": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_is_valid_hex64(hex@), match res { Ok(out) => { spec_is_valid_hex64(hex@) && forall|j: int| 0 <= j < 32 ==> #[trigger] out@[j] == spec_hex_pair_byte(hex@[2 * j], hex@[2 * j + 1]) }, Err(err) => { !spec_is_valid_hex64(hex@) && (err == CoreByteArrayReflectError::InvalidHexDigest) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "6602897e97dedba6e9cb88b37d74ed65a178d867d3b52f75eb2a509564ffca21",
+      "signature": "pub fn parse_bytearray_ref_hex32(hex: &[u8]) -> Result<[u8; 32], CoreByteArrayReflectError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::reflective_layout_from_legacy": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures (lay == ByteListLayout::FlatU8) ==> (res == ReflectiveCodeLayout::FlatU8), (lay == ByteListLayout::ChunkedListU8) ==> (res == ReflectiveCodeLayout::ChunkedListU8), ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "22adc2630c843c815b8701b5452fbf6d8de78a94f79cda376a70acbd9fe78bcd",
+      "signature": "pub const fn reflective_layout_from_legacy(lay: ByteListLayout) -> ReflectiveCodeLayout",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::reflective_layout_from_wire_tag": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures (tag == 0u8) ==> (res == Some(ReflectiveCodeLayout::FlatU8)), (tag == 1u8) ==> (res == Some(ReflectiveCodeLayout::ChunkedListU8)), (tag == 2u8) ==> (res == Some(ReflectiveCodeLayout::Blake3ByteArrayRef)), (tag > 2u8) ==> (res is None), ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "7830047ff827c977f7b0c43b50ca67b43580354f29960d5ceb0618e82c4dadfb",
+      "signature": "pub const fn reflective_layout_from_wire_tag(tag: u8) -> Option<ReflectiveCodeLayout>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::verify_bytearray_ref_binding": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures match res { Ok(w) => { spec_witness_code_len(w) == declared_len && spec_witness_code_len(w) == actual_code@.len() as u64 && spec_witness_code_len(w) <= BYTEARRAY_REF_MAX_CODE_BYTES && spec_witness_blake3_digest(w) == *declared_digest && spec_digest32_nonzero(declared_digest@) && spec_witness_digest_nonzero(w) && spec_witness_length_matched(w) && spec_witness_digest_matched(w) }, Err(_) => true, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "810ffc3481193c8ea08f7e0a9d7e84193876ef2e9219724b2e2f04aee8c25130",
+      "signature": "pub fn verify_bytearray_ref_binding( declared_len: u64, declared_digest: &[u8; 32], actual_code: &[u8], ) -> Result<ByteArrayRefBindingWitness, CoreByteArrayReflectError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::verify_bytearray_ref_binding_from_slice": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures declared_digest_slice@.len() != BYTEARRAY_REF_DIGEST_LEN as int ==> res == Err(CoreByteArrayReflectError::InvalidDigestLength), match res { Ok(w) => { declared_digest_slice@.len() == BYTEARRAY_REF_DIGEST_LEN as int && spec_witness_code_len(w) == declared_len && spec_witness_code_len(w) == actual_code@.len() as u64 && spec_witness_digest_nonzero(w) && spec_witness_length_matched(w) && spec_witness_digest_matched(w) }, Err(_) => true, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "6a0ab33becb9411cec3ed02242b439d4ee160218a5a3ce158ac25c810e7ca78f",
+      "signature": "pub fn verify_bytearray_ref_binding_from_slice( declared_len: u64, declared_digest_slice: &[u8], actual_code: &[u8], ) -> Result<ByteArrayRefBindingWitness, CoreByteArrayReflectError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::verify_bytearray_ref_from_literals": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures match res { Ok(w) => { spec_is_canonical_decimal(len_digits@) && spec_is_valid_hex64(digest_hex@) && spec_witness_code_len(w) == actual_code@.len() as u64 && spec_witness_code_len(w) <= BYTEARRAY_REF_MAX_CODE_BYTES && spec_witness_digest_nonzero(w) && spec_witness_length_matched(w) && spec_witness_digest_matched(w) }, Err(_) => true, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "021cffc7a324d526398bee789f9c849c6a609c8162d9551869833b76732ab1a8",
+      "signature": "pub fn verify_bytearray_ref_from_literals( len_digits: &[u8], digest_hex: &[u8], actual_code: &[u8], ) -> Result<ByteArrayRefBindingWitness, CoreByteArrayReflectError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::verify_bytearray_ref_precomputed": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_bytearray_ref_valid( declared_len, declared_digest@, actual_len, actual_digest@, ), match res { Ok(w) => { spec_bytearray_ref_valid( declared_len, declared_digest@, actual_len, actual_digest@, ) && spec_witness_code_len(w) == declared_len && spec_witness_blake3_digest(w) == *declared_digest && spec_witness_digest_nonzero(w) && spec_witness_length_matched(w) && spec_witness_digest_matched(w) }, Err(err) => { !spec_bytearray_ref_valid( declared_len, declared_digest@, actual_len, actual_digest@, ) && ( (err == CoreByteArrayReflectError::ZeroDigest && !spec_digest32_nonzero(declared_digest@)) || (err == CoreByteArrayReflectError::CodeTooLarge && spec_digest32_nonzero(declared_digest@) && declared_len > BYTEARRAY_REF_MAX_CODE_BYTES) || (err == CoreByteArrayReflectError::LengthMismatch && spec_digest32_nonzero(declared_digest@) && declared_len <= BYTEARRAY_REF_MAX_CODE_BYTES && actual_len != declared_len) || (err == CoreByteArrayReflectError::DigestMismatch && spec_digest32_nonzero(declared_digest@) && declared_len <= BYTEARRAY_REF_MAX_CODE_BYTES && actual_len == declared_len && !spec_digest_eq(actual_digest@, declared_digest@)) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "3f5a9aa8e0d46f8f19558f58a2456cb9258f4e774d5e318baec2aae6b1c6957b",
+      "signature": "pub fn verify_bytearray_ref_precomputed( declared_len: u64, declared_digest: &[u8; 32], actual_len: u64, actual_digest: &[u8; 32], ) -> Result<ByteArrayRefBindingWitness, CoreByteArrayReflectError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
     },
     "lib::tcb_parsers::cap_trampoline_core::VerifiedCapEffectWitness::arg_len": {
       "attributes": [
@@ -119953,6 +120378,72 @@
       "definition": "pub open spec fn spec_version_ge_min_lean(major: u16, minor: u16, patch: u16) -> bool { spec_version_ge( major, minor, patch, MIN_PRODUCER_LEAN_MAJOR, MIN_PRODUCER_LEAN_MINOR, MIN_PRODUCER_LEAN_PATCH, ) }",
       "sha256": "bc6a3d9267db28b38ce176cb92c914e7bf765d9a5d75e3344cc78c4c7db72181",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/binary_delta_table_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::spec_bytearray_ref_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_bytearray_ref_valid( declared_len: u64, declared_digest: Seq<u8>, actual_len: u64, actual_digest: Seq<u8>, ) -> bool { declared_digest.len() == BYTEARRAY_REF_DIGEST_LEN as int && actual_digest.len() == BYTEARRAY_REF_DIGEST_LEN as int && spec_digest32_nonzero(declared_digest) && declared_len <= BYTEARRAY_REF_MAX_CODE_BYTES && actual_len == declared_len && spec_digest_eq(actual_digest, declared_digest) }",
+      "sha256": "f51be4f346e210b8bbd7f38dcbca46873ebad8b0e63ac660bbe3730e7d6b57c1",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::spec_hex_nibble_val": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_hex_nibble_val(b: u8) -> u8 { if 48u8 <= b && b <= 57u8 { (b - 48u8) as u8 } else { (b - 87u8) as u8 } }",
+      "sha256": "5776f7b1aa375a94ddd65417809015c587add863192e922d7b4dcd38753a7d76",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::spec_hex_nibble_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_hex_nibble_valid(b: u8) -> bool { (48u8 <= b && b <= 57u8) || (97u8 <= b && b <= 102u8) }",
+      "sha256": "261f170a99d7d330cfabce4e433e015e9cc5303444b440a09b58a3c8ea5bd524",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::spec_hex_pair_byte": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_hex_pair_byte(hi: u8, lo: u8) -> u8 { ((spec_hex_nibble_val(hi) << 4u8) | spec_hex_nibble_val(lo)) as u8 }",
+      "sha256": "34e634d29f3aa6dd647645f295ab22130aa7c8e341d69ec84d65b255200a2f19",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::spec_is_canonical_decimal": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_is_canonical_decimal(s: Seq<u8>) -> bool { s.len() >= 1 && (s.len() == 1 || s[0] != 48u8) && forall|i: int| 0 <= i < s.len() ==> (48u8 <= #[trigger] s[i] && s[i] <= 57u8) }",
+      "sha256": "9704ba5186aa376c024d06a9235722ac146d5af373452a6db43e419e659f08f9",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::spec_is_valid_hex64": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_is_valid_hex64(s: Seq<u8>) -> bool { s.len() == BYTEARRAY_REF_HEX_LEN as int && forall|i: int| 0 <= i < BYTEARRAY_REF_HEX_LEN as int ==> spec_hex_nibble_valid(#[trigger] s[i]) }",
+      "sha256": "0ca30f30b2efe69ee72c60a3af80ba85350314bfbbc4c6b8cf20680f6f67e0f9",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::spec_witness_blake3_digest": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_witness_blake3_digest(w: ByteArrayRefBindingWitness) -> [u8; 32] { w.blake3_digest }",
+      "sha256": "1b5d4dce8311674726cb8e7aa070f7500bb8497900a652e781c4dc61f8f50cb3",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::spec_witness_code_len": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_witness_code_len(w: ByteArrayRefBindingWitness) -> u64 { w.code_len }",
+      "sha256": "d9c5e41c7392f22835343f536eefc7e28d0b69407d9474b670e747dace0f5812",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::spec_witness_digest_matched": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_witness_digest_matched(w: ByteArrayRefBindingWitness) -> bool { w.digest_matched }",
+      "sha256": "c45fb3e7c1f6b8b7c6a0430aede02221466f4bdfeb59eebb0b8447da29be1946",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::spec_witness_digest_nonzero": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_witness_digest_nonzero(w: ByteArrayRefBindingWitness) -> bool { w.digest_nonzero }",
+      "sha256": "496444c2df93c7a717c0ff0e61cf17374d9019301965bd95e48691304b1a7fe5",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
+    },
+    "lib::tcb_parsers::bytearray_reflect_core::spec_witness_length_matched": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_witness_length_matched(w: ByteArrayRefBindingWitness) -> bool { w.length_matched }",
+      "sha256": "e897f292b434b3e2a9f13b979a09753693318a8b9734d7091b3e08eabf08936c",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
     },
     "lib::tcb_parsers::cap_trampoline_core::spec_cap_effect_authorization_valid": {
       "attributes": [],

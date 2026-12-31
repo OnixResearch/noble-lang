@@ -3066,6 +3066,419 @@ static void test_stage0_cic_suite(void) {
                  S0_CIC_OK, "cic_pos_canon_lean435_string_of_byte_array_strlit");
 }
 
+/* =========================================================================
+ * Suite 7: O(1) Blake3ByteArrayRef Reflective Code-Binding Parity (64K/128K)
+ * ========================================================================= */
+
+static s0_u8 g_bref_code_128k[131072u];
+
+static void build_bytearray_ref_nld1(
+    nld1_builder *b,
+    const s0_u8 base_hash[32],
+    const char *len_str,
+    const char *hex_str,
+    int thm_refs_code,
+    int wrong_code_type
+) {
+    nb_init(b);
+    /* Strings 0..27 */
+    nb_str(b, "Eq");                    /* 0 */
+    nb_str(b, "refl");                  /* 1 */
+    nb_str(b, "List");                  /* 2 */
+    nb_str(b, "nil");                   /* 3 */
+    nb_str(b, "cons");                  /* 4 */
+    nb_str(b, "utf8Encode");            /* 5 */
+    nb_str(b, "Array");                 /* 6 */
+    nb_str(b, "mk");                    /* 7 */
+    nb_str(b, "UInt8");                 /* 8 */
+    nb_str(b, "ofBitVec");              /* 9 */
+    nb_str(b, "Char");                  /* 10 */
+    nb_str(b, "ByteArray");             /* 11 */
+    nb_str(b, "IsValidUTF8");           /* 12 */
+    nb_str(b, "intro");                 /* 13 */
+    nb_str(b, "String");                /* 14 */
+    nb_str(b, "ofByteArray");           /* 15 */
+    nb_str(b, "Nat");                   /* 16 */
+    nb_str(b, "zero");                  /* 17 */
+    nb_str(b, "succ");                  /* 18 */
+    nb_str(b, "NobleByteArrayReflect"); /* 19 */
+    nb_str(b, "ByteArrayRef");          /* 20 */
+    nb_str(b, "kernelCodeRef");         /* 21 */
+    nb_str(b, "kernel_bound");          /* 22 */
+    nb_str(b, "u");                     /* 23 */
+    nb_str(b, "a");                     /* 24 */
+    nb_str(b, "b");                     /* 25 */
+    nb_str(b, len_str);                 /* 26 */
+    nb_str(b, hex_str);                 /* 27 */
+
+    /* Names 1..30 */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u);  nb_var_u32(b, 0u);  /* 1: Eq */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 1u);  nb_var_u32(b, 1u);  /* 2: Eq.refl */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u);  nb_var_u32(b, 2u);  /* 3: List */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 3u);  nb_var_u32(b, 3u);  /* 4: List.nil */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 3u);  nb_var_u32(b, 4u);  /* 5: List.cons */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 3u);  nb_var_u32(b, 5u);  /* 6: List.utf8Encode */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u);  nb_var_u32(b, 6u);  /* 7: Array */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 7u);  nb_var_u32(b, 7u);  /* 8: Array.mk */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u);  nb_var_u32(b, 8u);  /* 9: UInt8 */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 9u);  nb_var_u32(b, 9u);  /* 10: UInt8.ofBitVec */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u);  nb_var_u32(b, 10u); /* 11: Char */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 11u); nb_var_u32(b, 7u);  /* 12: Char.mk */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u);  nb_var_u32(b, 11u); /* 13: ByteArray */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 13u); nb_var_u32(b, 7u);  /* 14: ByteArray.mk */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 13u); nb_var_u32(b, 12u); /* 15: ByteArray.IsValidUTF8 */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 15u); nb_var_u32(b, 13u); /* 16: ByteArray.IsValidUTF8.intro */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u);  nb_var_u32(b, 14u); /* 17: String */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 17u); nb_var_u32(b, 15u); /* 18: String.ofByteArray */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u);  nb_var_u32(b, 16u); /* 19: Nat */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 19u); nb_var_u32(b, 17u); /* 20: Nat.zero */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 19u); nb_var_u32(b, 18u); /* 21: Nat.succ */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u);  nb_var_u32(b, 19u); /* 22: NobleByteArrayReflect */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 22u); nb_var_u32(b, 20u); /* 23: NobleByteArrayReflect.ByteArrayRef */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 23u); nb_var_u32(b, 7u);  /* 24: NobleByteArrayReflect.ByteArrayRef.mk */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 22u); nb_var_u32(b, 21u); /* 25: NobleByteArrayReflect.kernelCodeRef */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 22u); nb_var_u32(b, 22u); /* 26: NobleByteArrayReflect.kernel_bound */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u);  nb_var_u32(b, 23u); /* 27: u */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u);  nb_var_u32(b, 24u); /* 28: a */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u);  nb_var_u32(b, 25u); /* 29: b */
+
+    /* Levels 1..3 */
+    nb_u8(b, S0_NLD1_LVL_SUCC);  nb_var_u32(b, 0u);  /* lvl 1: 1 */
+    nb_u8(b, S0_NLD1_LVL_PARAM); nb_var_u32(b, 27u); /* lvl 2: u */
+    nb_u8(b, S0_NLD1_LVL_SUCC);  nb_var_u32(b, 2u);  /* lvl 3: u+1 */
+
+    /* Exprs 0..85 */
+    nb_u8(b, S0_NLD1_EXPR_SORT); nb_var_u32(b, 0u); /* 0: Prop */
+    nb_u8(b, S0_NLD1_EXPR_SORT); nb_var_u32(b, 1u); /* 1: Type 0 */
+    nb_u8(b, S0_NLD1_EXPR_SORT); nb_var_u32(b, 2u); /* 2: Sort u */
+    nb_u8(b, S0_NLD1_EXPR_SORT); nb_var_u32(b, 3u); /* 3: Type u */
+    nb_u8(b, S0_NLD1_EXPR_BVAR); nb_var_u32(b, 0u); /* 4: b0 */
+    nb_u8(b, S0_NLD1_EXPR_BVAR); nb_var_u32(b, 1u); /* 5: b1 */
+    nb_u8(b, S0_NLD1_EXPR_BVAR); nb_var_u32(b, 2u); /* 6: b2 */
+    /* Eq & Eq.refl (7..15) */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 29u); nb_u8(b, 0u); nb_var_u32(b, 5u); nb_var_u32(b, 0u); /* 7 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 28u); nb_u8(b, 0u); nb_var_u32(b, 4u); nb_var_u32(b, 7u); /* 8 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 28u); nb_u8(b, 0u); nb_var_u32(b, 2u); nb_var_u32(b, 8u); /* 9 */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 1u); nb_var_u32(b, 1u); nb_var_u32(b, 2u); /* 10 */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 10u); nb_var_u32(b, 5u); /* 11 */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 11u); nb_var_u32(b, 4u); /* 12 */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 12u); nb_var_u32(b, 4u); /* 13 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 28u); nb_u8(b, 0u); nb_var_u32(b, 4u); nb_var_u32(b, 13u); /* 14 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 28u); nb_u8(b, 0u); nb_var_u32(b, 2u); nb_var_u32(b, 14u); /* 15 */
+    /* List, List.nil, List.cons (16..24) */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 28u); nb_u8(b, 0u); nb_var_u32(b, 3u); nb_var_u32(b, 3u); /* 16 */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 3u); nb_var_u32(b, 1u); nb_var_u32(b, 2u); /* 17 */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 17u); nb_var_u32(b, 4u); /* 18 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 28u); nb_u8(b, 0u); nb_var_u32(b, 3u); nb_var_u32(b, 18u); /* 19 */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 17u); nb_var_u32(b, 5u); /* 20 */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 17u); nb_var_u32(b, 6u); /* 21 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 29u); nb_u8(b, 0u); nb_var_u32(b, 20u); nb_var_u32(b, 21u); /* 22 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 28u); nb_u8(b, 0u); nb_var_u32(b, 4u); nb_var_u32(b, 22u); /* 23 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 28u); nb_u8(b, 0u); nb_var_u32(b, 3u); nb_var_u32(b, 23u); /* 24 */
+    /* Array, Array.mk (25..28) */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 7u); nb_var_u32(b, 1u); nb_var_u32(b, 2u); /* 25 */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 25u); nb_var_u32(b, 5u); /* 26 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 29u); nb_u8(b, 0u); nb_var_u32(b, 18u); nb_var_u32(b, 26u); /* 27 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 28u); nb_u8(b, 0u); nb_var_u32(b, 3u); nb_var_u32(b, 27u); /* 28 */
+    /* UInt8, Char (29..33) */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 9u); nb_var_u32(b, 0u); /* 29 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 28u); nb_u8(b, 0u); nb_var_u32(b, 0u); nb_var_u32(b, 29u); /* 30 */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 11u); nb_var_u32(b, 0u); /* 31 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 29u); nb_u8(b, 0u); nb_var_u32(b, 0u); nb_var_u32(b, 31u); /* 32 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 28u); nb_u8(b, 0u); nb_var_u32(b, 0u); nb_var_u32(b, 32u); /* 33 */
+    /* ByteArray, List.utf8Encode (34..48) */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 7u); nb_var_u32(b, 1u); nb_var_u32(b, 0u); /* 34 */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 34u); nb_var_u32(b, 29u); /* 35 */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 13u); nb_var_u32(b, 0u); /* 36 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 28u); nb_u8(b, 0u); nb_var_u32(b, 35u); nb_var_u32(b, 36u); /* 37 */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 3u); nb_var_u32(b, 1u); nb_var_u32(b, 0u); /* 38 */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 38u); nb_var_u32(b, 31u); /* 39 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 28u); nb_u8(b, 0u); nb_var_u32(b, 39u); nb_var_u32(b, 36u); /* 40 */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 4u); nb_var_u32(b, 1u); nb_var_u32(b, 0u); /* 41 */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 41u); nb_var_u32(b, 29u); /* 42 */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 8u); nb_var_u32(b, 1u); nb_var_u32(b, 0u); /* 43 */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 43u); nb_var_u32(b, 29u); /* 44 */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 44u); nb_var_u32(b, 42u); /* 45 */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 14u); nb_var_u32(b, 0u); /* 46 */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 46u); nb_var_u32(b, 45u); /* 47 */
+    nb_u8(b, S0_NLD1_EXPR_LAM); nb_var_u32(b, 28u); nb_u8(b, 0u); nb_var_u32(b, 39u); nb_var_u32(b, 47u); /* 48 */
+    /* ByteArray.IsValidUTF8 & String (49..64) */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 29u); nb_u8(b, 0u); nb_var_u32(b, 36u); nb_var_u32(b, 0u); /* 49 */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 1u); nb_var_u32(b, 1u); nb_var_u32(b, 1u); /* 50: Eq.{1} */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 6u); nb_var_u32(b, 0u); /* 51 */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 15u); nb_var_u32(b, 0u); /* 52 */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 51u); nb_var_u32(b, 4u); /* 53 */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 50u); nb_var_u32(b, 36u); /* 54 */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 54u); nb_var_u32(b, 5u); /* 55 */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 55u); nb_var_u32(b, 53u); /* 56 */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 52u); nb_var_u32(b, 6u); /* 57 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 28u); nb_u8(b, 0u); nb_var_u32(b, 56u); nb_var_u32(b, 57u); /* 58 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 28u); nb_u8(b, 0u); nb_var_u32(b, 39u); nb_var_u32(b, 58u); /* 59 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 29u); nb_u8(b, 0u); nb_var_u32(b, 36u); nb_var_u32(b, 59u); /* 60 */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 17u); nb_var_u32(b, 0u); /* 61: String */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 52u); nb_var_u32(b, 4u); /* 62 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 28u); nb_u8(b, 0u); nb_var_u32(b, 62u); nb_var_u32(b, 61u); /* 63 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 29u); nb_u8(b, 0u); nb_var_u32(b, 36u); nb_var_u32(b, 63u); /* 64 */
+    /* Nat, Nat.succ type (65..66) */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 19u); nb_var_u32(b, 0u); /* 65: Nat */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 28u); nb_u8(b, 0u); nb_var_u32(b, 65u); nb_var_u32(b, 65u); /* 66: Nat -> Nat */
+    /* NobleByteArrayReflect.ByteArrayRef & mk : Nat -> String -> ByteArrayRef (67..74) */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 23u); nb_var_u32(b, 0u); /* 67: ByteArrayRef */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 29u); nb_u8(b, 0u); nb_var_u32(b, 61u); nb_var_u32(b, 67u); /* 68: String -> ByteArrayRef */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 28u); nb_u8(b, 0u); nb_var_u32(b, 65u); nb_var_u32(b, 68u); /* 69: Nat -> String -> ByteArrayRef */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 24u); nb_var_u32(b, 0u); /* 70: ByteArrayRef.mk */
+    nb_u8(b, S0_NLD1_EXPR_NAT_LIT); nb_var_u32(b, 26u); /* 71: NatLit(len_str) */
+    nb_u8(b, S0_NLD1_EXPR_STR_LIT); nb_var_u32(b, 27u); /* 72: StrLit(hex_str) */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 70u); nb_var_u32(b, 71u); /* 73: mk len */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 73u); nb_var_u32(b, 72u); /* 74: mk len hex */
+    /* Theorem expressions (75..85) */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 25u); nb_var_u32(b, 0u); /* 75: kernelCodeRef */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 2u); nb_var_u32(b, 1u); nb_var_u32(b, 1u); /* 76: Eq.refl.{1} */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 50u); nb_var_u32(b, 67u); /* 77: Eq.{1} ByteArrayRef */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 77u); nb_var_u32(b, 75u); /* 78: Eq.{1} ByteArrayRef kernelCodeRef */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 78u); nb_var_u32(b, 75u); /* 79: Eq.{1} ByteArrayRef kernelCodeRef kernelCodeRef */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 76u); nb_var_u32(b, 67u); /* 80: Eq.refl.{1} ByteArrayRef */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 80u); nb_var_u32(b, 75u); /* 81: Eq.refl.{1} ByteArrayRef kernelCodeRef */
+    /* Unreferenced theorem Eq.{1} Nat 0 0 := Eq.refl.{1} Nat 0 (82..87) */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 20u); nb_var_u32(b, 0u); /* 82: Nat.zero */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 50u); nb_var_u32(b, 65u); /* 83: Eq.{1} Nat */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 83u); nb_var_u32(b, 82u); /* 84: Eq.{1} Nat 0 */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 84u); nb_var_u32(b, 82u); /* 85: Eq.{1} Nat 0 0 */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 76u); nb_var_u32(b, 65u); /* 86: Eq.refl.{1} Nat */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 86u); nb_var_u32(b, 82u); /* 87: Eq.refl.{1} Nat 0 */
+
+    /* 25 Declarations */
+    /* 1-2: Eq, Eq.refl */
+    nb_u8(b, S0_NLD1_DECL_IND); nb_var_u32(b, 1u); nb_var_u32(b, 1u); nb_var_u32(b, 27u); nb_var_u32(b, 9u);
+    nb_var_u32(b, 2u); nb_var_u32(b, 1u); nb_var_u32(b, 1u); nb_var_u32(b, 1u);
+    nb_var_u32(b, 1u); nb_var_u32(b, 2u); nb_u8(b, 0u); nb_var_u32(b, 0u);
+    nb_u8(b, S0_NLD1_DECL_CTOR); nb_var_u32(b, 2u); nb_var_u32(b, 1u); nb_var_u32(b, 27u); nb_var_u32(b, 15u);
+    nb_var_u32(b, 1u); nb_var_u32(b, 0u); nb_var_u32(b, 2u); nb_var_u32(b, 0u);
+    /* 3-5: List, List.nil, List.cons */
+    nb_u8(b, S0_NLD1_DECL_IND); nb_var_u32(b, 3u); nb_var_u32(b, 1u); nb_var_u32(b, 27u); nb_var_u32(b, 16u);
+    nb_var_u32(b, 1u); nb_var_u32(b, 0u); nb_var_u32(b, 1u); nb_var_u32(b, 3u);
+    nb_var_u32(b, 2u); nb_var_u32(b, 4u); nb_var_u32(b, 5u); nb_u8(b, 1u); nb_var_u32(b, 0u);
+    nb_u8(b, S0_NLD1_DECL_CTOR); nb_var_u32(b, 4u); nb_var_u32(b, 1u); nb_var_u32(b, 27u); nb_var_u32(b, 19u);
+    nb_var_u32(b, 3u); nb_var_u32(b, 0u); nb_var_u32(b, 1u); nb_var_u32(b, 0u);
+    nb_u8(b, S0_NLD1_DECL_CTOR); nb_var_u32(b, 5u); nb_var_u32(b, 1u); nb_var_u32(b, 27u); nb_var_u32(b, 24u);
+    nb_var_u32(b, 3u); nb_var_u32(b, 1u); nb_var_u32(b, 1u); nb_var_u32(b, 2u);
+    /* 6-7: Array, Array.mk */
+    nb_u8(b, S0_NLD1_DECL_IND); nb_var_u32(b, 7u); nb_var_u32(b, 1u); nb_var_u32(b, 27u); nb_var_u32(b, 16u);
+    nb_var_u32(b, 1u); nb_var_u32(b, 0u); nb_var_u32(b, 1u); nb_var_u32(b, 7u);
+    nb_var_u32(b, 1u); nb_var_u32(b, 8u); nb_u8(b, 0u); nb_var_u32(b, 0u);
+    nb_u8(b, S0_NLD1_DECL_CTOR); nb_var_u32(b, 8u); nb_var_u32(b, 1u); nb_var_u32(b, 27u); nb_var_u32(b, 28u);
+    nb_var_u32(b, 7u); nb_var_u32(b, 0u); nb_var_u32(b, 1u); nb_var_u32(b, 1u);
+    /* 8-9: UInt8, UInt8.ofBitVec */
+    nb_u8(b, S0_NLD1_DECL_IND); nb_var_u32(b, 9u); nb_var_u32(b, 0u); nb_var_u32(b, 1u);
+    nb_var_u32(b, 0u); nb_var_u32(b, 0u); nb_var_u32(b, 1u); nb_var_u32(b, 9u);
+    nb_var_u32(b, 1u); nb_var_u32(b, 10u); nb_u8(b, 0u); nb_var_u32(b, 0u);
+    nb_u8(b, S0_NLD1_DECL_CTOR); nb_var_u32(b, 10u); nb_var_u32(b, 0u); nb_var_u32(b, 30u);
+    nb_var_u32(b, 9u); nb_var_u32(b, 0u); nb_var_u32(b, 0u); nb_var_u32(b, 1u);
+    /* 10-11: Char, Char.mk */
+    nb_u8(b, S0_NLD1_DECL_IND); nb_var_u32(b, 11u); nb_var_u32(b, 0u); nb_var_u32(b, 1u);
+    nb_var_u32(b, 0u); nb_var_u32(b, 0u); nb_var_u32(b, 1u); nb_var_u32(b, 11u);
+    nb_var_u32(b, 1u); nb_var_u32(b, 12u); nb_u8(b, 0u); nb_var_u32(b, 0u);
+    nb_u8(b, S0_NLD1_DECL_CTOR); nb_var_u32(b, 12u); nb_var_u32(b, 0u); nb_var_u32(b, 33u);
+    nb_var_u32(b, 11u); nb_var_u32(b, 0u); nb_var_u32(b, 0u); nb_var_u32(b, 2u);
+    /* 12-13: ByteArray, ByteArray.mk */
+    nb_u8(b, S0_NLD1_DECL_IND); nb_var_u32(b, 13u); nb_var_u32(b, 0u); nb_var_u32(b, 1u);
+    nb_var_u32(b, 0u); nb_var_u32(b, 0u); nb_var_u32(b, 1u); nb_var_u32(b, 13u);
+    nb_var_u32(b, 1u); nb_var_u32(b, 14u); nb_u8(b, 0u); nb_var_u32(b, 0u);
+    nb_u8(b, S0_NLD1_DECL_CTOR); nb_var_u32(b, 14u); nb_var_u32(b, 0u); nb_var_u32(b, 37u);
+    nb_var_u32(b, 13u); nb_var_u32(b, 0u); nb_var_u32(b, 0u); nb_var_u32(b, 1u);
+    /* 14: Def List.utf8Encode */
+    nb_u8(b, S0_NLD1_DECL_DEF); nb_var_u32(b, 6u); nb_var_u32(b, 0u); nb_var_u32(b, 40u); nb_var_u32(b, 48u); nb_u8(b, 1u);
+    /* 15-16: ByteArray.IsValidUTF8, intro */
+    nb_u8(b, S0_NLD1_DECL_IND); nb_var_u32(b, 15u); nb_var_u32(b, 0u); nb_var_u32(b, 49u);
+    nb_var_u32(b, 1u); nb_var_u32(b, 0u); nb_var_u32(b, 1u); nb_var_u32(b, 15u);
+    nb_var_u32(b, 1u); nb_var_u32(b, 16u); nb_u8(b, 0u); nb_var_u32(b, 0u);
+    nb_u8(b, S0_NLD1_DECL_CTOR); nb_var_u32(b, 16u); nb_var_u32(b, 0u); nb_var_u32(b, 60u);
+    nb_var_u32(b, 15u); nb_var_u32(b, 0u); nb_var_u32(b, 1u); nb_var_u32(b, 2u);
+    /* 17-18: String, String.ofByteArray */
+    nb_u8(b, S0_NLD1_DECL_IND); nb_var_u32(b, 17u); nb_var_u32(b, 0u); nb_var_u32(b, 1u);
+    nb_var_u32(b, 0u); nb_var_u32(b, 0u); nb_var_u32(b, 1u); nb_var_u32(b, 17u);
+    nb_var_u32(b, 1u); nb_var_u32(b, 18u); nb_u8(b, 0u); nb_var_u32(b, 0u);
+    nb_u8(b, S0_NLD1_DECL_CTOR); nb_var_u32(b, 18u); nb_var_u32(b, 0u); nb_var_u32(b, 64u);
+    nb_var_u32(b, 17u); nb_var_u32(b, 0u); nb_var_u32(b, 0u); nb_var_u32(b, 2u);
+    /* 19-21: Nat, Nat.zero, Nat.succ */
+    nb_u8(b, S0_NLD1_DECL_IND); nb_var_u32(b, 19u); nb_var_u32(b, 0u); nb_var_u32(b, 1u);
+    nb_var_u32(b, 0u); nb_var_u32(b, 0u); nb_var_u32(b, 1u); nb_var_u32(b, 19u);
+    nb_var_u32(b, 2u); nb_var_u32(b, 20u); nb_var_u32(b, 21u); nb_u8(b, 1u); nb_var_u32(b, 0u);
+    nb_u8(b, S0_NLD1_DECL_CTOR); nb_var_u32(b, 20u); nb_var_u32(b, 0u); nb_var_u32(b, 65u);
+    nb_var_u32(b, 19u); nb_var_u32(b, 0u); nb_var_u32(b, 0u); nb_var_u32(b, 0u);
+    nb_u8(b, S0_NLD1_DECL_CTOR); nb_var_u32(b, 21u); nb_var_u32(b, 0u); nb_var_u32(b, 66u);
+    nb_var_u32(b, 19u); nb_var_u32(b, 1u); nb_var_u32(b, 0u); nb_var_u32(b, 1u);
+    /* 22-23: NobleByteArrayReflect.ByteArrayRef, mk */
+    nb_u8(b, S0_NLD1_DECL_IND); nb_var_u32(b, 23u); nb_var_u32(b, 0u); nb_var_u32(b, 1u);
+    nb_var_u32(b, 0u); nb_var_u32(b, 0u); nb_var_u32(b, 1u); nb_var_u32(b, 23u);
+    nb_var_u32(b, 1u); nb_var_u32(b, 24u); nb_u8(b, 0u); nb_var_u32(b, 0u);
+    nb_u8(b, S0_NLD1_DECL_CTOR); nb_var_u32(b, 24u); nb_var_u32(b, 0u); nb_var_u32(b, 69u);
+    nb_var_u32(b, 23u); nb_var_u32(b, 0u); nb_var_u32(b, 0u); nb_var_u32(b, 2u);
+    /* 24: Def NobleByteArrayReflect.kernelCodeRef */
+    if (wrong_code_type) {
+        nb_u8(b, S0_NLD1_DECL_DEF); nb_var_u32(b, 25u); nb_var_u32(b, 0u);
+        nb_var_u32(b, 61u); nb_var_u32(b, 72u); nb_u8(b, 1u);
+    } else {
+        nb_u8(b, S0_NLD1_DECL_DEF); nb_var_u32(b, 25u); nb_var_u32(b, 0u);
+        nb_var_u32(b, 67u); nb_var_u32(b, 74u); nb_u8(b, 1u);
+    }
+    /* 25: Thm NobleByteArrayReflect.kernel_bound */
+    if (thm_refs_code && !wrong_code_type) {
+        nb_u8(b, S0_NLD1_DECL_THM); nb_var_u32(b, 26u); nb_var_u32(b, 0u);
+        nb_var_u32(b, 79u); nb_var_u32(b, 81u);
+    } else {
+        nb_u8(b, S0_NLD1_DECL_THM); nb_var_u32(b, 26u); nb_var_u32(b, 0u);
+        nb_var_u32(b, 85u); nb_var_u32(b, 87u);
+    }
+    nb_finish(b, base_hash, 1u, 25u, 28u, 29u, 3u, 88u);
+}
+
+static void test_stage0_bytearray_ref_suite(void) {
+    static const char zero_hex[65] =
+        "0000000000000000000000000000000000000000000000000000000000000000";
+    nld1_builder b;
+    s0_u8 base_hash[32];
+    s0_u8 digest_64k[32];
+    s0_u8 digest_128k[32];
+    char hex_64k[65];
+    char hex_128k[65];
+    char upper_hex[65];
+    s0_cic_report rep;
+    s0_cic_report rep_128k;
+    s0_cic_bytearray_ref out_ref;
+    s0_usize i;
+    int rc;
+
+    memset(base_hash, 0x3cu, 32u);
+    for (i = 0u; i < 131072u; i++) {
+        g_bref_code_128k[i] = (s0_u8)((i * 37u + 13u) & 0xffu);
+    }
+    s0_blake3_256(g_bref_code_128k, 65536u, digest_64k);
+    s0_hex_encode_32(digest_64k, hex_64k);
+    s0_blake3_256(g_bref_code_128k, 131072u, digest_128k);
+    s0_hex_encode_32(digest_128k, hex_128k);
+
+    /* Pos 1: 64 KiB binary passes full CIC + O(1) Blake3ByteArrayRef */
+    build_bytearray_ref_nld1(&b, base_hash, "65536", hex_64k, 1, 0);
+    rc = s0_cic_verify_nld1_bytearray_ref(
+        b.buf, b.len,
+        "NobleByteArrayReflect.kernelCodeRef",
+        "NobleByteArrayReflect.kernel_bound",
+        g_bref_code_128k, 65536u,
+        0, &g_test_arena.cic, &rep, &out_ref
+    );
+    check_eq_int(rc, S0_CIC_OK, "bref_pos_64k_full_cic_pass");
+    printf("STAGE0_BREF_64K: steps_used=%u exprs=%u decls=%u\n",
+           (unsigned int)rep.steps_used,
+           (unsigned int)rep.exprs_allocated,
+           (unsigned int)rep.checked_decls);
+    check_cond(rep.steps_used < 2000u, "bref_pos_64k_o1_cic_steps_bounded");
+    check_cond(out_ref.code_len.lo == 65536u && out_ref.code_len.hi == 0u, "bref_pos_64k_out_len");
+    check_bytes_eq(out_ref.blake3_digest, digest_64k, 32u, "bref_pos_64k_out_digest");
+
+    /* Neg 1: 1-bit flip at byte 0 of 64 KiB slice -> S0_ERR_CIC_CODE_DIGEST_MISMATCH */
+    g_bref_code_128k[0] ^= 0x01u;
+    rc = s0_cic_verify_nld1_bytearray_ref(
+        b.buf, b.len, "NobleByteArrayReflect.kernelCodeRef",
+        "NobleByteArrayReflect.kernel_bound",
+        g_bref_code_128k, 65536u, 0, &g_test_arena.cic, 0, 0
+    );
+    check_eq_int(rc, S0_ERR_CIC_CODE_DIGEST_MISMATCH, "bref_neg_64k_1bit_flip_start");
+    g_bref_code_128k[0] ^= 0x01u;
+
+    /* Neg 2: 1-bit flip at middle byte 32768 of 64 KiB slice */
+    g_bref_code_128k[32768u] ^= 0x80u;
+    rc = s0_cic_verify_nld1_bytearray_ref(
+        b.buf, b.len, "NobleByteArrayReflect.kernelCodeRef",
+        "NobleByteArrayReflect.kernel_bound",
+        g_bref_code_128k, 65536u, 0, &g_test_arena.cic, 0, 0
+    );
+    check_eq_int(rc, S0_ERR_CIC_CODE_DIGEST_MISMATCH, "bref_neg_64k_1bit_flip_middle");
+    g_bref_code_128k[32768u] ^= 0x80u;
+
+    /* Neg 3: 1-bit flip at final byte 65535 of 64 KiB slice */
+    g_bref_code_128k[65535u] ^= 0x04u;
+    rc = s0_cic_verify_nld1_bytearray_ref(
+        b.buf, b.len, "NobleByteArrayReflect.kernelCodeRef",
+        "NobleByteArrayReflect.kernel_bound",
+        g_bref_code_128k, 65536u, 0, &g_test_arena.cic, 0, 0
+    );
+    check_eq_int(rc, S0_ERR_CIC_CODE_DIGEST_MISMATCH, "bref_neg_64k_1bit_flip_end");
+    g_bref_code_128k[65535u] ^= 0x04u;
+
+    /* Neg 4: Length truncation (65535 B) & extension (65537 B) */
+    rc = s0_cic_verify_nld1_bytearray_ref(
+        b.buf, b.len, "NobleByteArrayReflect.kernelCodeRef",
+        "NobleByteArrayReflect.kernel_bound",
+        g_bref_code_128k, 65535u, 0, &g_test_arena.cic, 0, 0
+    );
+    check_eq_int(rc, S0_ERR_CIC_CODE_LEN_MISMATCH, "bref_neg_64k_truncated");
+    rc = s0_cic_verify_nld1_bytearray_ref(
+        b.buf, b.len, "NobleByteArrayReflect.kernelCodeRef",
+        "NobleByteArrayReflect.kernel_bound",
+        g_bref_code_128k, 65537u, 0, &g_test_arena.cic, 0, 0
+    );
+    check_eq_int(rc, S0_ERR_CIC_CODE_LEN_MISMATCH, "bref_neg_64k_extended");
+
+    /* Pos 2: 128 KiB binary passes with IDENTICAL O(1) CIC step count! */
+    build_bytearray_ref_nld1(&b, base_hash, "131072", hex_128k, 1, 0);
+    rc = s0_cic_verify_nld1_bytearray_ref(
+        b.buf, b.len, "NobleByteArrayReflect.kernelCodeRef",
+        "NobleByteArrayReflect.kernel_bound",
+        g_bref_code_128k, 131072u, 0, &g_test_arena.cic, &rep_128k, &out_ref
+    );
+    check_eq_int(rc, S0_CIC_OK, "bref_pos_128k_full_cic_pass");
+    printf("STAGE0_BREF_128K: steps_used=%u exprs=%u decls=%u\n",
+           (unsigned int)rep_128k.steps_used,
+           (unsigned int)rep_128k.exprs_allocated,
+           (unsigned int)rep_128k.checked_decls);
+    check_cond(rep_128k.steps_used == rep.steps_used, "bref_pos_128k_o1_exact_step_invariance");
+    check_cond(out_ref.code_len.lo == 131072u, "bref_pos_128k_out_len");
+    check_bytes_eq(out_ref.blake3_digest, digest_128k, 32u, "bref_pos_128k_out_digest");
+
+    /* Neg 5: All-zero digest forgery rejected */
+    build_bytearray_ref_nld1(&b, base_hash, "65536", zero_hex, 1, 0);
+    rc = s0_cic_verify_nld1_bytearray_ref(
+        b.buf, b.len, "NobleByteArrayReflect.kernelCodeRef",
+        "NobleByteArrayReflect.kernel_bound",
+        g_bref_code_128k, 65536u, 0, &g_test_arena.cic, 0, 0
+    );
+    check_eq_int(rc, S0_ERR_CIC_CODE_ZERO_DIGEST, "bref_neg_zero_digest_rejected");
+
+    /* Neg 6: Uppercase hex digest rejected */
+    memcpy(upper_hex, hex_64k, 65u);
+    for (i = 0u; i < 64u; i++) {
+        if (upper_hex[i] >= 'a' && upper_hex[i] <= 'f') {
+            upper_hex[i] = (char)(upper_hex[i] - 'a' + 'A');
+        }
+    }
+    build_bytearray_ref_nld1(&b, base_hash, "65536", upper_hex, 1, 0);
+    rc = s0_cic_verify_nld1_bytearray_ref(
+        b.buf, b.len, "NobleByteArrayReflect.kernelCodeRef",
+        "NobleByteArrayReflect.kernel_bound",
+        g_bref_code_128k, 65536u, 0, &g_test_arena.cic, 0, 0
+    );
+    check_eq_int(rc, S0_ERR_CIC_CODE_REF_INVALID, "bref_neg_uppercase_hex_rejected");
+
+    /* Neg 7: Target theorem NOT referencing code_def rejected */
+    build_bytearray_ref_nld1(&b, base_hash, "65536", hex_64k, 0, 0);
+    rc = s0_cic_verify_nld1_bytearray_ref(
+        b.buf, b.len, "NobleByteArrayReflect.kernelCodeRef",
+        "NobleByteArrayReflect.kernel_bound",
+        g_bref_code_128k, 65536u, 0, &g_test_arena.cic, 0, 0
+    );
+    check_eq_int(rc, S0_ERR_CIC_CODE_NOT_REFERENCED, "bref_neg_unreferenced_code_def");
+
+    /* Neg 8: Wrong type (String instead of ByteArrayRef) rejected */
+    build_bytearray_ref_nld1(&b, base_hash, "65536", hex_64k, 1, 1);
+    rc = s0_cic_verify_nld1_bytearray_ref(
+        b.buf, b.len, "NobleByteArrayReflect.kernelCodeRef",
+        "NobleByteArrayReflect.kernel_bound",
+        g_bref_code_128k, 65536u, 0, &g_test_arena.cic, 0, 0
+    );
+    check_eq_int(rc, S0_ERR_CIC_CODE_REF_INVALID, "bref_neg_wrong_type_expr");
+}
+
 int main(int argc, char **argv) {
     const char *suite_dir = "tests/npkg-conformance-v1";
     if (argc >= 2) {
@@ -3079,6 +3492,7 @@ int main(int argc, char **argv) {
     test_nld1_suite();
     test_hardened_elf64_v3_and_devkey(suite_dir);
     test_stage0_cic_suite();
+    test_stage0_bytearray_ref_suite();
 
     if (g_checks_failed != 0) {
         fprintf(stderr, "STAGE0_PARITY_FAILED: passed=%d failed=%d\n",
