@@ -4562,6 +4562,7 @@ ${verifyModuleCalls}
               "NobleNativeExt5.negA_bad_hint_rejected"
               "NobleNativeExt5.negB_tampered_byte_rejected"
               "NobleNativeExt5.negC_bad_avx2_lane_step_rejected"
+              "NobleNativeExt5.negD_scalar_trailing_bytes_after_ret_rejected"
             ];
           }
         ];
@@ -4575,7 +4576,7 @@ ${verifyModuleCalls}
         modules = [
           {
             name = "NobleByteArrayReflectSem";
-            minDecls = 120;
+            minDecls = 250;
             theorems = [
               "NobleByteArrayReflect.bytearray_reflect_binding_sound"
               "NobleByteArrayReflect.bytearray_reflect_binding_complete"

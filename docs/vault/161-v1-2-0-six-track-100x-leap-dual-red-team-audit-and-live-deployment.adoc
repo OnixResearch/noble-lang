@@ -1,0 +1,44 @@
+= Noble v1.2.0: Six-Track 100x Upgrade, Dual Red-Team Audit Closure & Live Fleet Deployment
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, release, v1.2.0, audit, bytearray-reflect, auto-prove, evolve, structured-frontend, pvh-burndown, deployment
+:updated: 2026-12-31
+
+== 1. Overview
+
+Noble `v1.2.0` lands all six 100x engineering and formal-verification tracks, closes **100% (`22/22`) of findings** from two independent fresh-eyes red-team auditors (`2 CRITICAL`, `7 HIGH`, `8 MEDIUM`, `5 LOW` -> `0` open), ratchets Gate 17/22 proof floors upward (`180 -> 187` type tripwires, `335 -> 348` `compile_fail` proofs), adds 3 new triple-kernel-verified Lean 4.35 modules (`283 -> 286` `.lean` files, `72 -> 75` Nix flake checks, `0` `sorry`/`partial`/`native_decide`/`bv_decide`), and deploys rebuilt release binaries + live `noble-iroh-store.service` on host.
+
+== 2. Six Tracks Delivered
+
+1. **Track 1 — Automated Behavioral `ProofAdmitted` Proving (`NobleNativeRefineExt5.lean`, `z3_contract_oracle.rs`, `native_refine_cli.rs`, `ucm_prove_test_cli.rs`, `release_bundle.rs`):**
+   * Added `NobleNativeRefineExt5.lean` (`18` exported theorems incl. `negD_scalar_trailing_bytes_after_ret_rejected`, `1,765` single-module `AuditAxioms` decls, `nanoda_bin` 8 MiB `4,394` decls, `con-ron` `3,832` decls, `leanchecker-paranoid --fresh` PASS).
+   * Wired pinned `PINNED_EXT5_SCALAR_CERT_MEANING_BLAKE3` verification (`E_EXT5_BASE_PIN_MISMATCH` on spoofed `.olean`), decoded instruction count `step_bound`, and Gate-17 `verify_npkg_v3_embed_admitted` replay in `noble ucm prove --auto`; blocked un-decoded `BehavioralHintLoopCert` from `ProofAdmitted` (honestly routed to `IntegrityAdmitted`).
+   * Split `release_bundle.rs` into honest `CODE_BOUND_ONLY` (`spec_verified: false`) vs consumer-policy `verify_code_bound_npkg_bundle_with_consumer_policy` (`SPEC_VERIFIED`).
+2. **Track 2 — Native O(1) `Blake3ByteArrayRef` Reflective Replay (`bytearray_reflect_core.rs`, `delta_verify.rs`, `stage0_cic.c`, `NobleByteArrayReflectSem.lean`):**
+   * Aligned 0-param, 2-field wire `ByteArrayRef (len : Nat) (digestHex : String)` end-to-end across Lean (`271` single-module `AuditAxioms` decls, `nanoda_bin` 8 MiB `4,164` decls, `con-ron` `3,845` decls, `leanchecker-paranoid --fresh`), Verus-verified `#![no_std]` `bytearray_reflect_core.rs` (`spec_decimal_value` + hex/slice equations, `13,343` verified / `0` errors / `7,434` obligations / `2,005` spec_fns / `2,092` consts), Rust `NoStdLeanKernel`, and freestanding ISO C89 `stage0_cic.c` (`nm -u == 0`, `186/186` GCC + Clang 21 ASAN/UBSAN parity).
+   * Live replay against real `NobleByteArrayReflectSem.lean`: **`148` CIC steps** across `16 KiB` (`0.071 ms`), `64 KiB` (`0.169 ms`), and `128 KiB` (`0.301 ms`) — breaking the 8 KiB / 449k-step ceiling by `>3,000x` in CIC steps.
+3. **Track 3 — Subtractive TCB & Semantics Compression (`NobleCanonicalX86Sem.lean`, `noble_cli/*`, `tcb_footprint.rs`):**
+   * Added `NobleCanonicalX86Sem.lean` (`18` theorems, `330` single-module `AuditAxioms` decls, `nanoda_bin` 8 MiB `3,389` decls, `con-ron` `2,940` decls, `leanchecker-paranoid --fresh`) hoisting `execUnifiedMemAbi` with required non-default `(stackMem0 : Mem)` and SQLite/RegionMachine bridges.
+   * Split `crates/noble-tools/src/bin/noble.rs` from `16,093` LOC -> `346` LOC (`-97.8%`) across 16 submodules under `noble_cli/`.
+   * Added fail-closed 9-category `HonestTcbCompressionBreakdown` in `noble-ci-gates tcb-footprint-report` separating `minimal_admission_bedrock_loc` (`143,776`) from `orchestration_and_cli_verus_loc` (`93,689`).
+4. **Track 4 — `noble evolve` Superopt + SIMD Pareto Engine (`store_world_superopt.rs`, `evolve_cli.rs`, `workflows/noble-self-dogfood-100x-rsi.ncl`):**
+   * Added 4-profile lowering portfolio (`BaselineRegalloc`, `SuperoptPeephole`, `SwarUnrolled4x`, `SimdAvx2Vectorized`) preserving exact legacy `compile_store_world_superopt` Gate-20 bytes while delivering `1.17x–30.41x` live Zen 5 speedups (`6,984` `PROT_NONE` + poisoned-stack calls, `0` errors).
+   * Wired `noble evolve` subcommand into unified `noble` CLI with 5-lock verification, optional `NIX_ENFORCE_NO_NATIVE=0` Clang `-O3` comparison, and sealed `EvolvePromotionReceipt` (`compile_fail,E0451`).
+5. **Track 5 — Structured Rust-Subset Frontend & First-Class Admitted SDKs (`structured_frontend.rs`, `admit_minimal_bridge.rs`, C99/Rust/Go/Bun SDKs):**
+   * Added strictly untrusted `structured_frontend.rs` (`#![forbid(unsafe_code)]`, `0` `Command::new`) supporting packed BE/LE struct views, `for i in 0..n` + `@pre`/`@invariant`, `uses`, `split_mut`/`par_split_mut` (with `StructView` ancestor-freeze enforcement and recursion-depth guards), and identical alpha-normalized `ssa_blake3` round-trip.
+   * Added generational `u64`-handle `noble_npkg_open_admitted_v3` C-ABI (per-symbol ABI typing, checked non-overlap, `@pre` buffer bounds, nonzero replay telemetry, zero new `PROT_EXEC` sites) wired into C99, Rust, Go, and Bun (`FFIType.u64` + private `HANDLE_TOKEN`) SDKs.
+6. **Track 6 — PVH C-Shell Burn-Down & Live 3-ALPN Fleet Dogfooding (`os_resp_frame_parse.nssa`, `unikernel*.rs`, `noble-iroh-store`, `noble-execd`):**
+   * Ported RESP2 framing/classification to `os_resp_frame_parse.nssa` (`1,915 B`) and compiled out C fallbacks with `#ifdef` at equal `-O2`: loader-view `unverified_text_bytes` dropped `48,474 B -> 45,026 B` (`-3,448 B`), `c_text_section_bytes` dropped `43,769 B -> 39,209 B` (`-4,560 B`), `verified_total_text_bytes` grew `4,954 B -> 12,318 B`.
+   * Hardened 3-ALPN `ucm-daemon` atomic `/health` (`O_NOFOLLOW | O_NONBLOCK`, parent-dir `fsync`, `spawn_blocking`, honest `npkg_v3_blob_count`) and sealed `VerifiedExecSession` + `ExecJsonReceipt` in `noble-execd` (`admitted: is_live_replayed`, O(1) stdio, `128 + sig` exit).
+
+== 3. Dual Red-Team Audit Closure (`22/22` Closed — `0` Open P0/P1)
+
+* **Audit #1 (`auditor-tcb-security`):** Closed all `5 HIGH`, `4 MEDIUM`, `3 LOW` (`HIGH-1` generational `u64` handles + ABI/overlap/bounds checks; `HIGH-2` Bun `bigint` `u64` + `HANDLE_TOKEN` + leak-free error paths; `HIGH-3` sealed `VerifiedExecSession` + 64-hex validation + honest `admitted`; `HIGH-4` `StructView` frozen-parent check; `HIGH-5` Lean/Rust/C89 `ByteArrayRef` alignment + base-env pin + non-NULL `target_thm_name`; `MEDIUM-1..4` Verus `spec_decimal_value`, `parse_primary` depth guard + `BufMut` writable `@pre`, `/health` `O_NOFOLLOW`/`spawn_blocking`, Gate 17/22 ratchet to `187`/`348`; `LOW-1..3` C89 zeroed `out_report` & `CodeTooLarge`, ABI replay counts, `noble-exec` O(1) stdio & `128+sig`).
+* **Audit #2 (`auditor-proofs-e2e`):** Closed all `2 CRITICAL`, `3 HIGH`, `4 MEDIUM`, `2 LOW` (`CRIT-1` `BehavioralHintLoopCert` blocked from `ProofAdmitted` + real decoded `step_bound` + fail-closed `extract_linear_loop`; `CRIT-2` compiled-in `PINNED_EXT5_SCALAR_CERT_MEANING_BLAKE3` + hostile `.olean` exploit test; `HIGH-1` `NobleByteArrayReflectSem` `271` decls vs `minDecls=250`; `HIGH-2` `release_bundle.rs` `CODE_BOUND_ONLY` vs consumer-policy `SPEC_VERIFIED`; `HIGH-3` wire `ByteArrayRef` alignment; `MEDIUM-1` fresh deployment of all 9 release binaries + live `noble-iroh-store.service` restart; `MEDIUM-2` `!compact_flags[i+2]` on `TestSelf` elision; `MEDIUM-3` dead links removed & honest claims; `MEDIUM-4` `NIX_ENFORCE_NO_NATIVE=0`, `--help` exit 0, updated `print_usage()`; `LOW-1` `nextPc == code.length` + `negD`; `LOW-2` split `clobbers_any_flag`).
+
+== 4. Subtractive Hardening Scorecard & Upstream Friction
+
+* **Choke points preserved / tightened:** `wx_seal_sites=1`, `rx_seal_sites=1`, `raw_mprotect_exec_sites=1`, `non_rust_exec_map_files=0`, `unverified_tcb_prod_loc=0`, `audited_os_syscall_shell_prod_loc=533<=533`.
+* **Invariants shifted left:** Generational `u64` ABI handles + per-symbol ABI typing, compiled-in `Ext5` meaning-closure pin, `VerifiedExecSession` witness, `ByteArrayRef` 0-param 2-field wire Lean/Verus/C89 unification, `StructView` ancestor-freeze enforcement.
+* **Ratchets locked:** `type_tripwires_min: 180 -> 187`, `compile_fail_proofs_min: 335 -> 348`, `flake checks: 72 -> 75`, `Lean files: 283 -> 286`, `Verus obligations: 7,406 -> 7,434` (`spec_fns: 2,005`, `consts: 2,092`).
+* **Upstream Friction:** kiln: local `/var/lib/kiln-fleet/iroh-secret.key` unreadable by non-root agent user (os error 13) on host -> logged, proceeded without collision.

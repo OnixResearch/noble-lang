@@ -1646,6 +1646,83 @@ pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
         must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
         why: "ReconcileReceipt must stay sealed against Deserialize, Default, pub fn new(, and public fields",
     },
+    TypeTripwire {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs",
+        item: "pub struct ByteArrayRefBindingWitness",
+        must_contain: &[
+            "code_len: u64,",
+            "blake3_digest: [u8; 32],",
+            "digest_matched: bool,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "ByteArrayRefBindingWitness must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: "crates/noble-ssa/src/structured_frontend.rs",
+        item: "pub struct LoweredStructuredProgram",
+        must_contain: &[
+            "fn_name: String,",
+            "nssa_source: String,",
+            "ssa_blake3: Blake3Hex,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "LoweredStructuredProgram must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: "tools/noble-execd/src/rpc/protocol.rs",
+        item: "pub struct VerifiedExecSession",
+        must_contain: &[
+            "is_authenticated: bool,",
+            "is_execution_authorized: bool,",
+            "is_live_replayed: bool,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "VerifiedExecSession must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: "tools/noble-execd/src/rpc/protocol.rs",
+        item: "pub struct ExecJsonReceipt",
+        must_contain: &[
+            "admitted: bool,",
+            "execution_authorized: bool,",
+            "spec_verified: bool,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "ExecJsonReceipt must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: "crates/noble-tools/src/evolve_cli.rs",
+        item: "pub struct EvolvePromotionReceipt",
+        must_contain: &[
+            "spec_id: String,",
+            "spec_id_preserved: bool,",
+            "isa_tag: String,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "EvolvePromotionReceipt must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: "crates/noble-tools/src/release_bundle.rs",
+        item: "pub struct VerifiedCodeBoundBundle",
+        must_contain: &[
+            "evidence_tier: &'static str,",
+            "semantic_admission: bool,",
+            "spec_verified: bool,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "VerifiedCodeBoundBundle must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: "crates/noble-tools/src/ucm_prove_test_cli.rs",
+        item: "pub struct BehavioralAutoProofWitness",
+        must_contain: &[
+            "checker_id: &'static str,",
+            "step_bound: u64,",
+            "toolchain_pinned: bool,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "BehavioralAutoProofWitness must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
 ];
 
 pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
@@ -2112,6 +2189,36 @@ pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
     CompileFailProof {
         file: "crates/noble-store-core/src/local_disk.rs",
         code: "E0308",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs",
+        code: "E0451",
+        min: 6,
+    },
+    CompileFailProof {
+        file: "crates/noble-ssa/src/structured_frontend.rs",
+        code: "E0451",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "tools/noble-execd/src/rpc/protocol.rs",
+        code: "E0451",
+        min: 2,
+    },
+    CompileFailProof {
+        file: "crates/noble-tools/src/evolve_cli.rs",
+        code: "E0451",
+        min: 2,
+    },
+    CompileFailProof {
+        file: "crates/noble-tools/src/release_bundle.rs",
+        code: "E0451",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "crates/noble-tools/src/ucm_prove_test_cli.rs",
+        code: "E0451",
         min: 1,
     },
 ];
