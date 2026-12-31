@@ -1,15 +1,18 @@
 /*
- * demo.c — Zero-Dependency C99 Consumer Demo for Proof-Carrying Noble `.npkg` Bundles
+ * demo.c — Zero-Dependency C99 Consumer Demo & First-Class Admitted `.npkg` v3 Wrapper
  *
- * By default it only checks each bundle's integrity (`noble_npkg_check_integrity`) and
- * executes nothing: `noble-witness-check` reports these bundles as replayed but unadmitted
- * (`admitted=false`), because nothing binds their proofs to the consumer's statements or to
- * these bytes (audit F2). With `--run-unadmitted` it performs full read-only container and
- * multi-ISA symbol inspection (`noble_npkg_inspect` / `noble_npkg_select_ro_bytes_for_isa`,
- * ZERO dlopen, ZERO -ldl, ZERO raw C RX mapping) and verifies that `noble_npkg_open_unadmitted`
- * fails closed with `E_EXEC_PORT_REQUIRED`.
+ * Security & Gate 17 architecture:
+ *   - ZERO raw OS executable mappings in C (zero `mmap`/`mprotect` for code pages).
+ *   - First-class `noble_npkg_open_admitted()` routes EXCLUSIVELY through `libnoble_verify_abi`
+ *     (`noble_npkg_open_admitted_v3`), which runs `#![no_std]` `NoStdLeanKernel` CIC replay,
+ *     consumer statement & code-byte binding, SP 800-208 LMS/HSS custody + dev-key firewall,
+ *     and the single Rust `SealPermit` + `OsExecMemoryPort` RX-sealing choke point.
+ *   - Legacy `noble_npkg_open_unadmitted()` fails closed with `E_EXEC_PORT_REQUIRED`.
+ *   - Default mode checks container integrity (`noble_npkg_check_integrity`) and verifies
+ *     `noble_npkg_open_admitted()` refuses unadmitted/empty-policy bundles fail-closed.
  *
- * Usage: demo [--run-unadmitted] [--parse-only <npkg> | --fat-only <npkg> | <crypto> [<parse> [<fat>]]]
+ * Usage:
+ *   demo [--run-unadmitted] [--parse-only <npkg> | --fat-only <npkg> | <crypto> [<parse> [<fat>]]]
  */
 
 #include "noble_npkg.h"
@@ -19,6 +22,204 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+
+/* =========================================================================
+ * First-Class Admitted `.npkg` v3 C99 Wrapper (backed by libnoble_verify_abi)
+ * ========================================================================= */
+
+typedef struct noble_admitted_handle noble_admitted_handle_t;
+
+typedef struct {
+    const uint8_t *isa_ptr;
+    size_t         isa_len;
+    const uint8_t *symbol_ptr;
+    size_t         symbol_len;
+    const uint8_t *stmt_json_ptr;
+    size_t         stmt_json_len;
+    const uint8_t *code_def_ptr;
+    size_t         code_def_len;
+    uint32_t       code_layout;
+    uint32_t       reserved0;
+    const uint8_t *meaning_closure_blake3_32;
+} noble_expected_stmt_desc_t;
+
+typedef struct {
+    uint32_t admitted;
+    uint32_t npkg_version;
+    uint32_t npkg_flags;
+    uint32_t sym_count;
+    uint32_t base_decl_count;
+    uint32_t delta_checked_decls;
+    uint32_t delta_checked_theorems;
+    uint32_t delta_checked_defs;
+    uint64_t exec_text_off;
+    uint64_t exec_text_len;
+    uint64_t steps_used;
+    uint64_t delta_wire_bytes;
+    uint8_t  spec_id[32];
+    uint8_t  contract_id[32];
+    uint8_t  abi_id[32];
+    uint8_t  exec_text_blake3[32];
+    uint8_t  npkg_blake3[32];
+    uint8_t  base_closure_blake3[32];
+    uint8_t  delta_payload_blake3[32];
+} noble_admitted_open_out_t;
+
+#ifdef NOBLE_WITH_VERIFY_ABI
+extern const char *noble_verify_abi_status_code(int32_t status);
+extern int32_t noble_npkg_open_admitted_v3(
+    const uint8_t *npkg_ptr,
+    size_t npkg_len,
+    const uint8_t *base_ndjson_ptr,
+    size_t base_ndjson_len,
+    const noble_expected_stmt_desc_t *expected_stmts_ptr,
+    size_t expected_stmts_count,
+    const uint8_t *lms_pubkey_ptr,
+    size_t lms_pubkey_len,
+    const uint8_t *lms_sig_ptr,
+    size_t lms_sig_len,
+    noble_admitted_handle_t **out_handle,
+    noble_admitted_open_out_t *out_summary);
+extern int32_t noble_npkg_admitted_lookup_v3(
+    const noble_admitted_handle_t *handle,
+    const uint8_t *sym_ptr,
+    size_t sym_len,
+    size_t *out_exec_offset,
+    size_t *out_size_bytes,
+    uint32_t *out_stack_bound);
+extern int32_t noble_npkg_admitted_call_scalar6_v3(
+    const noble_admitted_handle_t *handle,
+    const uint8_t *sym_ptr,
+    size_t sym_len,
+    int64_t a0,
+    int64_t a1,
+    int64_t a2,
+    int64_t a3,
+    int64_t a4,
+    int64_t a5,
+    int64_t *out_ret);
+extern int32_t noble_npkg_admitted_close_v3(noble_admitted_handle_t *handle);
+#endif
+
+static int noble_npkg_open_admitted(
+    const uint8_t *npkg_bytes,
+    size_t npkg_len,
+    const uint8_t *base_ndjson,
+    size_t base_ndjson_len,
+    const noble_expected_stmt_desc_t *expected_stmts,
+    size_t expected_stmts_count,
+    const uint8_t *lms_pubkey,
+    size_t lms_pubkey_len,
+    const uint8_t *lms_sig,
+    size_t lms_sig_len,
+    noble_admitted_handle_t **out_handle,
+    noble_admitted_open_out_t *out_summary,
+    const char **err_out) {
+    if (out_handle) {
+        *out_handle = NULL;
+    }
+    if (out_summary) {
+        memset(out_summary, 0, sizeof(*out_summary));
+    }
+    if (!npkg_bytes || npkg_len == 0 || !base_ndjson || base_ndjson_len == 0 || !out_handle) {
+        if (err_out) *err_out = "E_ABI_NULL_ARG";
+        return 0;
+    }
+    if (!expected_stmts || expected_stmts_count == 0) {
+        if (err_out) *err_out = "E_NPKG_V3_UNBOUND_STATEMENT";
+        return 0;
+    }
+    if (!lms_pubkey || lms_pubkey_len == 0 || !lms_sig || lms_sig_len == 0) {
+        if (err_out) *err_out = "E_NPKG_V3_UNAUTHENTICATED";
+        return 0;
+    }
+#ifdef NOBLE_WITH_VERIFY_ABI
+    noble_admitted_open_out_t local_summary;
+    memset(&local_summary, 0, sizeof(local_summary));
+    int32_t rc = noble_npkg_open_admitted_v3(
+        npkg_bytes, npkg_len,
+        base_ndjson, base_ndjson_len,
+        expected_stmts, expected_stmts_count,
+        lms_pubkey, lms_pubkey_len,
+        lms_sig, lms_sig_len,
+        out_handle, &local_summary);
+    if (rc != 0 || local_summary.admitted != 1u || *out_handle == NULL) {
+        if (err_out) {
+            *err_out = (rc != 0) ? noble_verify_abi_status_code(rc) : "E_NPKG_V3_UNBOUND_STATEMENT";
+        }
+        return 0;
+    }
+    if (out_summary) {
+        *out_summary = local_summary;
+    }
+    if (err_out) *err_out = NULL;
+    return 1;
+#else
+    (void)expected_stmts;
+    (void)expected_stmts_count;
+    (void)lms_pubkey;
+    (void)lms_pubkey_len;
+    (void)lms_sig;
+    (void)lms_sig_len;
+    if (err_out) *err_out = "E_ADMIT_ABI_REQUIRED";
+    return 0;
+#endif
+}
+
+static int verify_admitted_fail_closed_guard(void) {
+    static const uint8_t dummy_npkg[8] = { 'N', 'P', 'K', 'G', 2, 0, 0, 0 };
+    static const uint8_t dummy_base[2] = { '{', '}' };
+    noble_admitted_handle_t *h = NULL;
+    noble_admitted_open_out_t out;
+    const char *err = NULL;
+
+    /* Empty expected statements MUST fail closed with E_NPKG_V3_UNBOUND_STATEMENT. */
+    if (noble_npkg_open_admitted(dummy_npkg, sizeof(dummy_npkg), dummy_base, sizeof(dummy_base),
+                                 NULL, 0, NULL, 0, NULL, 0, &h, &out, &err) ||
+        h != NULL || out.admitted != 0u || err == NULL ||
+        strcmp(err, "E_NPKG_V3_UNBOUND_STATEMENT") != 0) {
+        fprintf(stderr, "[FAIL] noble_npkg_open_admitted failed empty-statement guard: %s\n",
+                err ? err : "(null)");
+        return 0;
+    }
+
+    /* Missing LMS authentication MUST fail closed with E_NPKG_V3_UNAUTHENTICATED. */
+    static const uint8_t pin[32] = { 1 };
+    noble_expected_stmt_desc_t desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.isa_ptr = (const uint8_t *)"x86_64-baseline";
+    desc.isa_len = 15;
+    desc.symbol_ptr = (const uint8_t *)"demo_fn";
+    desc.symbol_len = 7;
+    desc.stmt_json_ptr = (const uint8_t *)"{\"kind\":\"sort\",\"level\":0}";
+    desc.stmt_json_len = 25;
+    desc.code_def_ptr = (const uint8_t *)"NobleDemo.code";
+    desc.code_def_len = 14;
+    desc.meaning_closure_blake3_32 = pin;
+
+    err = NULL;
+    if (noble_npkg_open_admitted(dummy_npkg, sizeof(dummy_npkg), dummy_base, sizeof(dummy_base),
+                                 &desc, 1, NULL, 0, NULL, 0, &h, &out, &err) ||
+        h != NULL || out.admitted != 0u || err == NULL ||
+        strcmp(err, "E_NPKG_V3_UNAUTHENTICATED") != 0) {
+        fprintf(stderr, "[FAIL] noble_npkg_open_admitted failed keyless auth guard: %s\n",
+                err ? err : "(null)");
+        return 0;
+    }
+
+    /* Legacy v2 bundle with dummy LMS bytes MUST fail closed (v2 retired or ABI required). */
+    static const uint8_t dummy_pk[56] = { 0x11 };
+    static const uint8_t dummy_sig[64] = { 0x22 };
+    err = NULL;
+    if (noble_npkg_open_admitted(dummy_npkg, sizeof(dummy_npkg), dummy_base, sizeof(dummy_base),
+                                 &desc, 1, dummy_pk, sizeof(dummy_pk), dummy_sig, sizeof(dummy_sig),
+                                 &h, &out, &err) ||
+        h != NULL || out.admitted != 0u || err == NULL) {
+        fprintf(stderr, "[FAIL] noble_npkg_open_admitted unexpectedly accepted legacy v2 bytes\n");
+        return 0;
+    }
+    return 1;
+}
 
 static int hex2bin(const char *hex, uint8_t *out, size_t n) {
     if (strlen(hex) != n * 2) return 0;
@@ -238,16 +439,24 @@ int main(int argc, char **argv) {
     format_caps(host_caps, caps_str, sizeof(caps_str));
     printf("[INFO] Host CPUID/HWCAP detected: %s (mask=0x%x)\n", caps_str, (unsigned)host_caps);
 
+    if (!verify_admitted_fail_closed_guard()) {
+        return 1;
+    }
+    printf("[PASS] noble_npkg_open_admitted() fail-closed guards verified (empty statements, keyless auth, legacy v2 refused).\n");
+
     int argi = 1;
     int run_unadmitted = 0;
+    if (argc > argi && strcmp(argv[argi], "--admitted-check") == 0) {
+        return 0;
+    }
     if (argc > argi && strcmp(argv[argi], "--run-unadmitted") == 0) {
         run_unadmitted = 1;
         ++argi;
     }
     if (!run_unadmitted) {
-        printf("[INFO] Integrity check only. These bundles are replayed but UNADMITTED (admitted=false):\n"
-               "       nothing binds their proofs to your statements or to these bytes, so nothing is executed.\n"
-               "       Pass --run-unadmitted for read-only symbol/ISA inspection + E_EXEC_PORT_REQUIRED check.\n");
+        printf("[INFO] Integrity check only. Legacy v1/v2 bundles are UNADMITTED (admitted=false):\n"
+               "       for executable loading use noble_npkg_open_admitted() backed by libnoble_verify_abi (.npkg v3).\n"
+               "       Pass --run-unadmitted for legacy read-only symbol/ISA inspection + E_EXEC_PORT_REQUIRED check.\n");
         if (argc > argi + 1 && (strcmp(argv[argi], "--parse-only") == 0 || strcmp(argv[argi], "--fat-only") == 0)) {
             ++argi;
         }

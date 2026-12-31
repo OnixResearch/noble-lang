@@ -37,6 +37,37 @@ typedef int32_t (*noble_abi_compute_base_table_fn)(
     const noble_base_table_slot_desc_t *, size_t, uint8_t *);
 
 typedef struct {
+    const uint8_t *isa_ptr;
+    size_t         isa_len;
+    const uint8_t *symbol_ptr;
+    size_t         symbol_len;
+    const uint8_t *stmt_json_ptr;
+    size_t         stmt_json_len;
+    const uint8_t *code_def_ptr;
+    size_t         code_def_len;
+    uint32_t       code_layout;
+    uint32_t       reserved0;
+    const uint8_t *meaning_closure_blake3_32;
+} noble_go_expected_stmt_desc_t;
+
+typedef int32_t (*noble_abi_stdlib_admit_v3_fn)(
+    const uint8_t *, size_t, const uint8_t *, size_t,
+    const noble_go_expected_stmt_desc_t *, size_t,
+    const uint8_t *, size_t, const uint8_t *, size_t,
+    noble_npkg_nld1_verify_out_t *);
+typedef int32_t (*noble_abi_open_admitted_v3_fn)(
+    const uint8_t *, size_t, const uint8_t *, size_t,
+    const noble_go_expected_stmt_desc_t *, size_t,
+    const uint8_t *, size_t, const uint8_t *, size_t,
+    void **, noble_npkg_nld1_verify_out_t *);
+typedef int32_t (*noble_abi_admitted_lookup_v3_fn)(
+    const void *, const uint8_t *, size_t, size_t *, size_t *, uint32_t *);
+typedef int32_t (*noble_abi_admitted_call_scalar6_v3_fn)(
+    const void *, const uint8_t *, size_t,
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t *);
+typedef int32_t (*noble_abi_admitted_close_v3_fn)(void *);
+
+typedef struct {
     void *handle;
     noble_abi_version_fn version_fn;
     noble_abi_status_code_fn status_fn;
@@ -45,6 +76,11 @@ typedef struct {
     noble_abi_verify_npkg_v3_fn verify_npkg_v3_fn;
     noble_abi_verify_single_container_fn verify_single_container_fn;
     noble_abi_compute_base_table_fn compute_base_table_fn;
+    noble_abi_stdlib_admit_v3_fn stdlib_admit_v3_fn;
+    noble_abi_open_admitted_v3_fn open_admitted_v3_fn;
+    noble_abi_admitted_lookup_v3_fn admitted_lookup_v3_fn;
+    noble_abi_admitted_call_scalar6_v3_fn admitted_call_scalar6_v3_fn;
+    noble_abi_admitted_close_v3_fn admitted_close_v3_fn;
 } noble_go_abi_handle_t;
 
 static int noble_go_abi_open(const char *path, noble_go_abi_handle_t *out) {
@@ -58,6 +94,11 @@ static int noble_go_abi_open(const char *path, noble_go_abi_handle_t *out) {
     out->verify_npkg_v3_fn = (noble_abi_verify_npkg_v3_fn)dlsym(h, "noble_abi_verify_npkg_v3");
     out->verify_single_container_fn = (noble_abi_verify_single_container_fn)dlsym(h, "noble_verify_single_container_magic_abi");
     out->compute_base_table_fn = (noble_abi_compute_base_table_fn)dlsym(h, "noble_compute_base_table_blake3_abi");
+    out->stdlib_admit_v3_fn = (noble_abi_stdlib_admit_v3_fn)dlsym(h, "noble_stdlib_admit_npkg_v3");
+    out->open_admitted_v3_fn = (noble_abi_open_admitted_v3_fn)dlsym(h, "noble_npkg_open_admitted_v3");
+    out->admitted_lookup_v3_fn = (noble_abi_admitted_lookup_v3_fn)dlsym(h, "noble_npkg_admitted_lookup_v3");
+    out->admitted_call_scalar6_v3_fn = (noble_abi_admitted_call_scalar6_v3_fn)dlsym(h, "noble_npkg_admitted_call_scalar6_v3");
+    out->admitted_close_v3_fn = (noble_abi_admitted_close_v3_fn)dlsym(h, "noble_npkg_admitted_close_v3");
     if (!out->version_fn || !out->status_fn || !out->verify_npkg_v2_fn ||
         !out->verify_npkg_nld1_fn || !out->verify_npkg_v3_fn || !out->verify_single_container_fn ||
         !out->compute_base_table_fn) {
@@ -71,6 +112,61 @@ static int noble_go_abi_open(const char *path, noble_go_abi_handle_t *out) {
         return -3;
     }
     return 0;
+}
+
+static int32_t noble_go_abi_call_stdlib_admit_v3(
+    const noble_go_abi_handle_t *h,
+    const uint8_t *npkg_ptr, size_t npkg_len,
+    const uint8_t *base_ptr, size_t base_len,
+    const noble_go_expected_stmt_desc_t *descs, size_t count,
+    const uint8_t *pk_ptr, size_t pk_len,
+    const uint8_t *sig_ptr, size_t sig_len,
+    noble_npkg_nld1_verify_out_t *out) {
+    if (!h->stdlib_admit_v3_fn) return -3;
+    return h->stdlib_admit_v3_fn(
+        npkg_ptr, npkg_len, base_ptr, base_len, descs, count,
+        pk_ptr, pk_len, sig_ptr, sig_len, out);
+}
+
+static int32_t noble_go_abi_call_open_admitted_v3(
+    const noble_go_abi_handle_t *h,
+    const uint8_t *npkg_ptr, size_t npkg_len,
+    const uint8_t *base_ptr, size_t base_len,
+    const noble_go_expected_stmt_desc_t *descs, size_t count,
+    const uint8_t *pk_ptr, size_t pk_len,
+    const uint8_t *sig_ptr, size_t sig_len,
+    void **out_handle, noble_npkg_nld1_verify_out_t *out) {
+    if (!h->open_admitted_v3_fn) return -3;
+    return h->open_admitted_v3_fn(
+        npkg_ptr, npkg_len, base_ptr, base_len, descs, count,
+        pk_ptr, pk_len, sig_ptr, sig_len, out_handle, out);
+}
+
+static int32_t noble_go_abi_call_admitted_lookup_v3(
+    const noble_go_abi_handle_t *h,
+    const void *admitted_handle,
+    const uint8_t *sym_ptr, size_t sym_len,
+    size_t *out_off, size_t *out_sz, uint32_t *out_stack) {
+    if (!h->admitted_lookup_v3_fn) return -3;
+    return h->admitted_lookup_v3_fn(admitted_handle, sym_ptr, sym_len, out_off, out_sz, out_stack);
+}
+
+static int32_t noble_go_abi_call_admitted_scalar6_v3(
+    const noble_go_abi_handle_t *h,
+    const void *admitted_handle,
+    const uint8_t *sym_ptr, size_t sym_len,
+    int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5,
+    int64_t *out_ret) {
+    if (!h->admitted_call_scalar6_v3_fn) return -3;
+    return h->admitted_call_scalar6_v3_fn(
+        admitted_handle, sym_ptr, sym_len, a0, a1, a2, a3, a4, a5, out_ret);
+}
+
+static int32_t noble_go_abi_call_admitted_close_v3(
+    const noble_go_abi_handle_t *h,
+    void *admitted_handle) {
+    if (!h->admitted_close_v3_fn) return -3;
+    return h->admitted_close_v3_fn(admitted_handle);
 }
 
 static int32_t noble_go_abi_call_npkg_v3(
@@ -2529,5 +2625,343 @@ func VerifyNpkgV3ViaVerifiedAbi(npkgBytes, baseNdjson []byte, opts VerifyNpkgV3O
 		DeltaPayloadBlake3:   copyCBytes32(out.delta_payload_blake3),
 		TrustLevel:           "spec_verified_nld1",
 		LeanProofReplayed:    true,
+	}, nil
+}
+
+const (
+	CodeLayoutFlatU8         uint32 = 0
+	CodeLayoutChunkedListU8  uint32 = 1
+	DevCiLmsPubkeyBlake3Hex         = "68b037bd70adb2f75b65676800f5b6b3623852fc8398415276368cce70f54ad8"
+	LmsPubkeyBytes           int    = 56
+	HssPubkeyBytes           int    = 60
+)
+
+// IsDevCiLmsPubkey returns true if pubkeyBytes matches the forbidden CI dev LMS key.
+func IsDevCiLmsPubkey(pubkeyBytes []byte) bool {
+	var target []byte
+	switch len(pubkeyBytes) {
+	case LmsPubkeyBytes:
+		target = pubkeyBytes
+	case HssPubkeyBytes:
+		target = pubkeyBytes[4:60]
+	default:
+		return false
+	}
+	gotHex := Blake3_256Hex(target)
+	return subtle.ConstantTimeCompare([]byte(gotHex), []byte(DevCiLmsPubkeyBlake3Hex)) == 1
+}
+
+// ExpectedStatementBinding describes one consumer-owned `(isa, symbol)` theorem statement and
+// exact code-byte binding required for `.npkg` v3 admission.
+type ExpectedStatementBinding struct {
+	ISA                  string
+	Symbol               string
+	StmtJSON             string
+	CodeDef              string
+	MeaningClosureBlake3 []byte
+	CodeLayout           uint32
+}
+
+// OpenAdmittedOptions configures first-class `.npkg` v3 admission and OS-W^X RX loading.
+type OpenAdmittedOptions struct {
+	LmsPubkey    []byte
+	LmsSignature []byte
+	LibPath      string
+}
+
+// AdmittedSymbolMetadata describes a host-ISA symbol inside an AdmittedNpkgHandle.
+type AdmittedSymbolMetadata struct {
+	ExecOffset      uint64
+	SizeBytes       uint64
+	StackBoundBytes uint32
+}
+
+// AdmittedNpkgHandle owns a live OS-W^X RX-sealed `.npkg` v3 handle managed exclusively by
+// `libnoble_verify_abi` (`noble_npkg_open_admitted_v3`). Zero executable mapping occurs in Go.
+type AdmittedNpkgHandle struct {
+	abi     *C.noble_go_abi_handle_t
+	handle  unsafe.Pointer
+	summary VerifiedAbiNpkgNld1Summary
+	closed  bool
+}
+
+func (h *AdmittedNpkgHandle) Summary() VerifiedAbiNpkgNld1Summary {
+	return h.summary
+}
+
+func (h *AdmittedNpkgHandle) LookupSymbol(name string) (AdmittedSymbolMetadata, error) {
+	if h == nil || h.closed || h.handle == nil {
+		return AdmittedSymbolMetadata{}, newErr("E_ADMITTED_HANDLE_CLOSED", "admitted handle is closed")
+	}
+	if len(name) == 0 {
+		return AdmittedSymbolMetadata{}, newErr("E_ABI_INVALID_ARG", "symbol name must be non-empty")
+	}
+	symBytes := []byte(name)
+	var dummy byte
+	var off, sz C.size_t
+	var stack C.uint32_t
+	rc := C.noble_go_abi_call_admitted_lookup_v3(
+		h.abi,
+		h.handle,
+		cBytesPtr(symBytes, &dummy),
+		C.size_t(len(symBytes)),
+		&off,
+		&sz,
+		&stack,
+	)
+	if rc != 0 {
+		return AdmittedSymbolMetadata{}, newErr(abiStatusCode(h.abi, rc), fmt.Sprintf("lookup `%s` failed (status=%d)", name, int(rc)))
+	}
+	return AdmittedSymbolMetadata{
+		ExecOffset:      uint64(off),
+		SizeBytes:       uint64(sz),
+		StackBoundBytes: uint32(stack),
+	}, nil
+}
+
+func (h *AdmittedNpkgHandle) CallScalar6(name string, a0, a1, a2, a3, a4, a5 int64) (int64, error) {
+	if h == nil || h.closed || h.handle == nil {
+		return 0, newErr("E_ADMITTED_HANDLE_CLOSED", "admitted handle is closed")
+	}
+	if len(name) == 0 {
+		return 0, newErr("E_ABI_INVALID_ARG", "symbol name must be non-empty")
+	}
+	symBytes := []byte(name)
+	var dummy byte
+	var outRet C.int64_t
+	rc := C.noble_go_abi_call_admitted_scalar6_v3(
+		h.abi,
+		h.handle,
+		cBytesPtr(symBytes, &dummy),
+		C.size_t(len(symBytes)),
+		C.int64_t(a0),
+		C.int64_t(a1),
+		C.int64_t(a2),
+		C.int64_t(a3),
+		C.int64_t(a4),
+		C.int64_t(a5),
+		&outRet,
+	)
+	if rc != 0 {
+		return 0, newErr(abiStatusCode(h.abi, rc), fmt.Sprintf("call `%s` failed (status=%d)", name, int(rc)))
+	}
+	return int64(outRet), nil
+}
+
+// Close irreversibly revokes the sealed RX pages and frees the native runtime handle.
+func (h *AdmittedNpkgHandle) Close() error {
+	if h == nil || h.closed || h.handle == nil {
+		return nil
+	}
+	rc := C.noble_go_abi_call_admitted_close_v3(h.abi, h.handle)
+	h.handle = nil
+	h.closed = true
+	if rc != 0 {
+		return newErr(abiStatusCode(h.abi, rc), fmt.Sprintf("noble_npkg_admitted_close_v3 failed (status=%d)", int(rc)))
+	}
+	return nil
+}
+
+func validateAdmitInputs(
+	expectedStatements []ExpectedStatementBinding,
+	opts OpenAdmittedOptions,
+) error {
+	if len(expectedStatements) == 0 {
+		return newErr("E_NPKG_V3_UNBOUND_STATEMENT", "OpenAdmitted requires at least one ExpectedStatementBinding")
+	}
+	if len(opts.LmsPubkey) == 0 || len(opts.LmsSignature) == 0 {
+		return newErr("E_NPKG_V3_UNAUTHENTICATED", "OpenAdmitted requires non-empty production LMS/HSS public key and signature")
+	}
+	if IsDevCiLmsPubkey(opts.LmsPubkey) {
+		return newErr("E_RELEASE_DEV_KEY_FORBIDDEN", "CI dev LMS public key is forbidden in production custody")
+	}
+	for idx, item := range expectedStatements {
+		if item.ISA == "" || item.Symbol == "" || item.StmtJSON == "" || item.CodeDef == "" {
+			return newErr("E_NPKG_V3_BINDING_REQUIRED", fmt.Sprintf("expectedStatements[%d] requires non-empty ISA, Symbol, StmtJSON, and CodeDef", idx))
+		}
+		if item.CodeLayout != CodeLayoutFlatU8 && item.CodeLayout != CodeLayoutChunkedListU8 {
+			return newErr("E_ABI_INVALID_ARG", fmt.Sprintf("expectedStatements[%d] invalid CodeLayout=%d", idx, item.CodeLayout))
+		}
+		if len(item.MeaningClosureBlake3) != 32 {
+			return newErr("E_ABI_INVALID_ARG", fmt.Sprintf("expectedStatements[%d] MeaningClosureBlake3 must be 32 bytes", idx))
+		}
+	}
+	return nil
+}
+
+func buildCExpectedStmtDescs(items []ExpectedStatementBinding) (*C.noble_go_expected_stmt_desc_t, func()) {
+	n := len(items)
+	descs := (*C.noble_go_expected_stmt_desc_t)(C.calloc(C.size_t(n), C.sizeof_noble_go_expected_stmt_desc_t))
+	descSlice := unsafe.Slice(descs, n)
+	var allocs []unsafe.Pointer
+	allocBytes := func(b []byte) *C.uint8_t {
+		p := C.CBytes(b)
+		allocs = append(allocs, p)
+		return (*C.uint8_t)(p)
+	}
+	for i, item := range items {
+		isaB := []byte(item.ISA)
+		symB := []byte(item.Symbol)
+		stmtB := []byte(item.StmtJSON)
+		codeB := []byte(item.CodeDef)
+		descSlice[i] = C.noble_go_expected_stmt_desc_t{
+			isa_ptr:                   allocBytes(isaB),
+			isa_len:                   C.size_t(len(isaB)),
+			symbol_ptr:                allocBytes(symB),
+			symbol_len:                C.size_t(len(symB)),
+			stmt_json_ptr:             allocBytes(stmtB),
+			stmt_json_len:             C.size_t(len(stmtB)),
+			code_def_ptr:              allocBytes(codeB),
+			code_def_len:              C.size_t(len(codeB)),
+			code_layout:               C.uint32_t(item.CodeLayout),
+			reserved0:                 0,
+			meaning_closure_blake3_32: allocBytes(item.MeaningClosureBlake3),
+		}
+	}
+	cleanup := func() {
+		for _, p := range allocs {
+			C.free(p)
+		}
+		C.free(unsafe.Pointer(descs))
+	}
+	return descs, cleanup
+}
+
+// AdmitNpkgV3 verifies and admits an `.npkg` v3 package via `noble_stdlib_admit_npkg_v3`
+// (without mapping executable memory), enforcing consumer statements, exact code bindings,
+// and production SP 800-208 LMS/HSS custody.
+func AdmitNpkgV3(
+	npkgBytes, baseNdjson []byte,
+	expectedStatements []ExpectedStatementBinding,
+	opts OpenAdmittedOptions,
+) (*VerifiedAbiNpkgNld1Summary, error) {
+	if err := validateAdmitInputs(expectedStatements, opts); err != nil {
+		return nil, err
+	}
+	h, err := loadVerifiedAbiHandle(opts.LibPath)
+	if err != nil {
+		return nil, err
+	}
+	descs, freeDescs := buildCExpectedStmtDescs(expectedStatements)
+	defer freeDescs()
+
+	var dummyNpkg, dummyBase, dummyPk, dummySig byte
+	var out C.noble_npkg_nld1_verify_out_t
+	rc := C.noble_go_abi_call_stdlib_admit_v3(
+		h,
+		cBytesPtr(npkgBytes, &dummyNpkg),
+		C.size_t(len(npkgBytes)),
+		cBytesPtr(baseNdjson, &dummyBase),
+		C.size_t(len(baseNdjson)),
+		descs,
+		C.size_t(len(expectedStatements)),
+		cBytesPtr(opts.LmsPubkey, &dummyPk),
+		C.size_t(len(opts.LmsPubkey)),
+		cBytesPtr(opts.LmsSignature, &dummySig),
+		C.size_t(len(opts.LmsSignature)),
+		&out,
+	)
+	if rc != 0 || out.admitted != 1 || out.npkg_version != 3 {
+		code := "E_NPKG_V3_UNBOUND_STATEMENT"
+		if rc != 0 {
+			code = abiStatusCode(h, rc)
+		}
+		return nil, newErr(code, fmt.Sprintf("noble_stdlib_admit_npkg_v3 rejected .npkg v3 (status=%d)", int(rc)))
+	}
+	return &VerifiedAbiNpkgNld1Summary{
+		Admitted:             true,
+		NpkgVersion:          uint32(out.npkg_version),
+		NpkgFlags:            uint32(out.npkg_flags),
+		SymCount:             uint32(out.sym_count),
+		BaseDeclCount:        uint32(out.base_decl_count),
+		DeltaCheckedDecls:    uint32(out.delta_checked_decls),
+		DeltaCheckedTheorems: uint32(out.delta_checked_theorems),
+		DeltaCheckedDefs:     uint32(out.delta_checked_defs),
+		ExecTextOff:          uint64(out.exec_text_off),
+		ExecTextLen:          uint64(out.exec_text_len),
+		StepsUsed:            uint64(out.steps_used),
+		DeltaWireBytes:       uint64(out.delta_wire_bytes),
+		SpecID:               copyCBytes32(out.spec_id),
+		ContractID:           copyCBytes32(out.contract_id),
+		AbiID:                copyCBytes32(out.abi_id),
+		ExecTextBlake3:       copyCBytes32(out.exec_text_blake3),
+		NpkgBlake3:           copyCBytes32(out.npkg_blake3),
+		BaseClosureBlake3:    copyCBytes32(out.base_closure_blake3),
+		DeltaPayloadBlake3:   copyCBytes32(out.delta_payload_blake3),
+		TrustLevel:           "spec_verified_nld1",
+		LeanProofReplayed:    true,
+	}, nil
+}
+
+// OpenAdmitted admits an `.npkg` v3 package AND seals ONLY its host-ISA machine code through
+// the single verified Rust `noble_npkg_open_admitted_v3` (`verify_npkg_v3_and_admit` +
+// `SealPermit` + `OsExecMemoryPort`) choke point. Refuses any unadmitted, legacy, keyless,
+// tampered, or dev-key package fail-closed.
+func OpenAdmitted(
+	npkgBytes, baseNdjson []byte,
+	expectedStatements []ExpectedStatementBinding,
+	opts OpenAdmittedOptions,
+) (*AdmittedNpkgHandle, error) {
+	if err := validateAdmitInputs(expectedStatements, opts); err != nil {
+		return nil, err
+	}
+	h, err := loadVerifiedAbiHandle(opts.LibPath)
+	if err != nil {
+		return nil, err
+	}
+	descs, freeDescs := buildCExpectedStmtDescs(expectedStatements)
+	defer freeDescs()
+
+	var dummyNpkg, dummyBase, dummyPk, dummySig byte
+	var rawHandle unsafe.Pointer
+	var out C.noble_npkg_nld1_verify_out_t
+	rc := C.noble_go_abi_call_open_admitted_v3(
+		h,
+		cBytesPtr(npkgBytes, &dummyNpkg),
+		C.size_t(len(npkgBytes)),
+		cBytesPtr(baseNdjson, &dummyBase),
+		C.size_t(len(baseNdjson)),
+		descs,
+		C.size_t(len(expectedStatements)),
+		cBytesPtr(opts.LmsPubkey, &dummyPk),
+		C.size_t(len(opts.LmsPubkey)),
+		cBytesPtr(opts.LmsSignature, &dummySig),
+		C.size_t(len(opts.LmsSignature)),
+		&rawHandle,
+		&out,
+	)
+	if rc != 0 || out.admitted != 1 || out.npkg_version != 3 || rawHandle == nil {
+		code := "E_NPKG_V3_UNBOUND_STATEMENT"
+		if rc != 0 {
+			code = abiStatusCode(h, rc)
+		}
+		return nil, newErr(code, fmt.Sprintf("noble_npkg_open_admitted_v3 rejected .npkg v3 (status=%d)", int(rc)))
+	}
+	return &AdmittedNpkgHandle{
+		abi:    h,
+		handle: rawHandle,
+		summary: VerifiedAbiNpkgNld1Summary{
+			Admitted:             true,
+			NpkgVersion:          uint32(out.npkg_version),
+			NpkgFlags:            uint32(out.npkg_flags),
+			SymCount:             uint32(out.sym_count),
+			BaseDeclCount:        uint32(out.base_decl_count),
+			DeltaCheckedDecls:    uint32(out.delta_checked_decls),
+			DeltaCheckedTheorems: uint32(out.delta_checked_theorems),
+			DeltaCheckedDefs:     uint32(out.delta_checked_defs),
+			ExecTextOff:          uint64(out.exec_text_off),
+			ExecTextLen:          uint64(out.exec_text_len),
+			StepsUsed:            uint64(out.steps_used),
+			DeltaWireBytes:       uint64(out.delta_wire_bytes),
+			SpecID:               copyCBytes32(out.spec_id),
+			ContractID:           copyCBytes32(out.contract_id),
+			AbiID:                copyCBytes32(out.abi_id),
+			ExecTextBlake3:       copyCBytes32(out.exec_text_blake3),
+			NpkgBlake3:           copyCBytes32(out.npkg_blake3),
+			BaseClosureBlake3:    copyCBytes32(out.base_closure_blake3),
+			DeltaPayloadBlake3:   copyCBytes32(out.delta_payload_blake3),
+			TrustLevel:           "spec_verified_nld1",
+			LeanProofReplayed:    true,
+		},
 	}, nil
 }

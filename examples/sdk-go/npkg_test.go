@@ -640,3 +640,71 @@ func TestRiscv64WireIDAndNpkgV3AbiRejectsLegacy(t *testing.T) {
 		t.Fatalf("expected E_NPKG_LEGACY_UNREPLAYED_RETIRED, got %v", err)
 	}
 }
+
+func TestOpenAdmittedAndAdmitNpkgV3FailClosedGuards(t *testing.T) {
+	v2Bytes, _ := buildDemoNpkgV2(t)
+	baseNdjson := []byte(`{"meta":{"format":{"version":"3.1.0"}}}` + "\n")
+	pin := bytes.Repeat([]byte{0x42}, 32)
+	stmt := ExpectedStatementBinding{
+		ISA:                  "x86_64-baseline",
+		Symbol:               "demo_fn",
+		StmtJSON:             `{"kind":"sort","level":0}`,
+		CodeDef:              "NobleDemo.x86Code",
+		MeaningClosureBlake3: pin,
+		CodeLayout:           CodeLayoutFlatU8,
+	}
+	dummyPk := bytes.Repeat([]byte{0x11}, LmsPubkeyBytes)
+	dummySig := bytes.Repeat([]byte{0x22}, 64)
+
+	assertCode := func(label string, err error, want string) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s: expected error %s, got nil", label, want)
+		}
+		var nerr *Error
+		if !errors.As(err, &nerr) || nerr.Code != want {
+			t.Fatalf("%s: expected %s, got %v", label, want, err)
+		}
+	}
+
+	_, err := OpenAdmitted(v2Bytes, baseNdjson, nil, OpenAdmittedOptions{LmsPubkey: dummyPk, LmsSignature: dummySig})
+	assertCode("empty statements", err, "E_NPKG_V3_UNBOUND_STATEMENT")
+
+	_, err = OpenAdmitted(v2Bytes, baseNdjson, []ExpectedStatementBinding{stmt}, OpenAdmittedOptions{})
+	assertCode("keyless auth refused", err, "E_NPKG_V3_UNAUTHENTICATED")
+
+	badBind := stmt
+	badBind.CodeDef = ""
+	_, err = OpenAdmitted(v2Bytes, baseNdjson, []ExpectedStatementBinding{badBind}, OpenAdmittedOptions{LmsPubkey: dummyPk, LmsSignature: dummySig})
+	assertCode("missing code_def refused", err, "E_NPKG_V3_BINDING_REQUIRED")
+
+	badPin := stmt
+	badPin.MeaningClosureBlake3 = []byte{1, 2, 3}
+	_, err = OpenAdmitted(v2Bytes, baseNdjson, []ExpectedStatementBinding{badPin}, OpenAdmittedOptions{LmsPubkey: dummyPk, LmsSignature: dummySig})
+	assertCode("short meaning closure pin refused", err, "E_ABI_INVALID_ARG")
+
+	// Closed/nil handle guard.
+	var closedHandle AdmittedNpkgHandle
+	closedHandle.closed = true
+	_, err = closedHandle.LookupSymbol("zero_fn")
+	assertCode("closed handle lookup refused", err, "E_ADMITTED_HANDLE_CLOSED")
+	_, err = closedHandle.CallScalar6("zero_fn", 0, 0, 0, 0, 0, 0)
+	assertCode("closed handle call refused", err, "E_ADMITTED_HANDLE_CLOSED")
+
+	libPath := DiscoverVerifiedAbiLib("")
+	if libPath != "" {
+		_, err = OpenAdmitted(v2Bytes, baseNdjson, []ExpectedStatementBinding{stmt}, OpenAdmittedOptions{
+			LmsPubkey:    dummyPk,
+			LmsSignature: dummySig,
+			LibPath:      libPath,
+		})
+		assertCode("live ABI rejects legacy v2 in OpenAdmitted", err, "E_NPKG_LEGACY_UNREPLAYED_RETIRED")
+
+		_, err = AdmitNpkgV3(v2Bytes, baseNdjson, []ExpectedStatementBinding{stmt}, OpenAdmittedOptions{
+			LmsPubkey:    dummyPk,
+			LmsSignature: dummySig,
+			LibPath:      libPath,
+		})
+		assertCode("live ABI rejects legacy v2 in AdmitNpkgV3", err, "E_NPKG_LEGACY_UNREPLAYED_RETIRED")
+	}
+}

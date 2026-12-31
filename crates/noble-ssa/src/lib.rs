@@ -20,6 +20,7 @@ pub mod os_roles;
 pub mod par_split_mut;
 pub mod pcc_ssa;
 pub mod ssa_surface;
+pub mod structured_frontend;
 pub mod sw_merkle_bridge;
 #[cfg(feature = "experimental-vcgen-annotations")]
 pub mod vcgen_annotations;

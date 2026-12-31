@@ -85,12 +85,21 @@ This standalone Rust subcommand executes all six end-to-end verification gates (
 
   > **Honest Key Disclosure:** `pins/dev-ci-lms-pubkey.json` is a deterministic dev/CI alpha signing key. For production release distribution, follow the air-gapped SP 800-208 `H10×H10` ceremony runbook in [`docs/KEY_CEREMONY.md`](KEY_CEREMONY.md) or pin BLAKE3 hashes directly via `--pinned-spec-manifest`.
 
-### 4. Inspect & build the C99 demo directly
+### 4. First-Class Admitted `.npkg` v3 SDKs (C99, Rust, Go & Bun — Zero Raw Non-Rust RX Mappings)
 
-Open [`examples/ff-consumer-demo/demo.c`](../examples/ff-consumer-demo/demo.c) to see how `noble_npkg_open_unadmitted()`, `noble_npkg_lookup()`, and `noble_npkg_close()` work without `dlopen`, or build via `make`:
+For production execution of `.npkg` v3 bundles, all four consumer SDKs route exclusively through the single Verus-verified `verify_npkg_v3_and_admit` + linear `SealPermit` + `OsExecMemoryPort` choke point (`libnoble_verify_abi` `noble_npkg_open_admitted_v3` / `noble-embed::npkg_v3`):
+
+- **C99 ([`examples/ff-consumer-demo/demo.c`](../examples/ff-consumer-demo/demo.c)):** `noble_npkg_open_admitted()` delegates to `noble_npkg_open_admitted_v3` (`make -C examples/ff-consumer-demo admitted-check`), refusing legacy v1/v2, keyless, tampered, or dev-key packages fail-closed; standalone `make -C examples/ff-consumer-demo demo` compiles with zero `-ldl` and keeps `noble_npkg_open_unadmitted()` fail-closed (`E_EXEC_PORT_REQUIRED`).
+- **Rust ([`examples/ff-consumer-demo/rust_embed_npkg_example.rs`](../examples/ff-consumer-demo/rust_embed_npkg_example.rs)):** 5-line `open_admitted_npkg_v3_lms()` calling `noble_embed::npkg_v3::verify_npkg_v3_and_seal_rx`.
+- **Go ([`examples/sdk-go/npkg.go`](../examples/sdk-go/npkg.go)):** `OpenAdmitted()` & `AdmitNpkgV3()` with `LookupSymbol`, `CallScalar6`, and `Close` (`cd examples/sdk-go && go test -v ./...`).
+- **Bun TypeScript ([`examples/sdk-bun/noble_npkg.ts`](../examples/sdk-bun/noble_npkg.ts)):** `openAdmittedNpkg()` & `admitNpkgV3()` (`bun test examples/sdk-bun/noble_npkg.test.ts`).
+
+### 5. Authoring Kernels with the Structured Rust-Subset Frontend (`.nsrc` -> `.nssa`)
+
+Author verified hot paths in Noble's strictly untrusted Rust-subset frontend ([`crates/noble-ssa/src/structured_frontend.rs`](../crates/noble-ssa/src/structured_frontend.rs)) with `#[repr(packed)]` big-endian/little-endian wire struct views (`u16be`/`u32be`/`u64be`), bounded `for i in 0..n` loops with `@pre`/`@invariant(...)`, `uses { ... }` effects, and lexical `split_mut` / `par_split_mut` annotations — lowering deterministically to canonical StoreWorld `.nssa` with alpha-normalized BLAKE3 identity parity:
 
 ```sh
-make -C examples/ff-consumer-demo run
+cargo test --offline -p noble-ssa --test structured_frontend_e2e
 ```
 
 ---
@@ -179,11 +188,14 @@ cargo test --offline -p noble-store-core --test mantle_store_compat
 cargo test --offline --manifest-path tools/noble-iroh-store/Cargo.toml --test mantle_cli_interop
 ```
 
-#### 6. Verified AI Agent MCP Firewall, Skills & MCP Server
+#### 6. Verified AI Agent MCP Gatekeeper, Skills & MCP Server
+
+The verified MCP JSON-RPC egress gatekeeper lives in [`kernels/gatekeeper/mcp_json_egress_gatekeeper.nssa`](../kernels/gatekeeper/mcp_json_egress_gatekeeper.nssa), [`tools/noble-spec-dossier/dossiers/mcp-json-gatekeeper.v1.json`](../tools/noble-spec-dossier/dossiers/mcp-json-gatekeeper.v1.json), and [`tools/noble-verify-abi/src/stdlib_cabi.rs`](../tools/noble-verify-abi/src/stdlib_cabi.rs) (`noble_stdlib_mcp_policy_eval` / `AdmittedPqcGraphRuntime::eval_mcp_egress`):
 
 ```sh
-# Test standalone Verified AI Agent MCP Firewall (16/16 adversarial E2E)
-cargo test --offline --manifest-path tools/noble-agent-firewall/Cargo.toml
+# Test verified MCP JSON-RPC policy gatekeeper + admitted C-ABI bridge
+cargo test --offline --manifest-path tools/noble-verify-abi/Cargo.toml --test stdlib_cabi_refusal_e2e
+cargo test --offline --manifest-path tools/noble-verify-abi/Cargo.toml --test admit_open_v3_e2e
 
 # List bundled AI agent skills and launch untrusted JSON-RPC 2.0 stdio MCP server
 cargo xtask noble skill list

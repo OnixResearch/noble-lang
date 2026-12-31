@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   admitNpkgV3,
+  openAdmittedNpkg,
   blake3_256,
   blake3_256Hex,
   CODE_LAYOUT_FLAT_U8,
@@ -707,6 +708,78 @@ describe("Noble .npkg Bun TypeScript SDK", () => {
         caught = true;
       }
       expect(caught).toBe(true);
+    }
+  });
+
+  test("openAdmittedNpkg enforces fail-closed admission guards and delegates to noble_npkg_open_admitted_v3", () => {
+    const expectCode = (fn: () => void, code: string) => {
+      let caught = "";
+      try {
+        fn();
+      } catch (e) {
+        expect(e).toBeInstanceOf(NpkgError);
+        caught = (e as NpkgError).code;
+      }
+      expect(caught).toBe(code);
+    };
+    const v2 = buildDemoNpkgV2();
+    const baseNdjson = new TextEncoder().encode('{"meta":{"format":{"version":"3.1.0"}}}\n');
+    const pin = new Uint8Array(32).fill(0x42);
+    const stmt = {
+      isa: "x86_64-baseline",
+      symbol: "demo_fn",
+      stmtJson: '{"kind":"sort","level":0}',
+      codeDef: "NobleDemo.x86Code",
+      meaningClosureBlake3: pin,
+      codeLayout: CODE_LAYOUT_FLAT_U8,
+    };
+    const dummyPk = new Uint8Array(56).fill(0x11);
+    const dummySig = new Uint8Array(64).fill(0x22);
+
+    expectCode(
+      () => openAdmittedNpkg(v2.npkgBytes, baseNdjson, [], { lmsPubkey: dummyPk, lmsSignature: dummySig }),
+      "E_NPKG_V3_UNBOUND_STATEMENT"
+    );
+    expectCode(
+      () =>
+        openAdmittedNpkg(v2.npkgBytes, baseNdjson, [stmt], {
+          lmsPubkey: new Uint8Array(0),
+          lmsSignature: dummySig,
+        }),
+      "E_NPKG_V3_UNAUTHENTICATED"
+    );
+    expectCode(
+      () =>
+        openAdmittedNpkg(
+          v2.npkgBytes,
+          baseNdjson,
+          [{ ...stmt, codeDef: "" }],
+          { lmsPubkey: dummyPk, lmsSignature: dummySig }
+        ),
+      "E_NPKG_V3_BINDING_REQUIRED"
+    );
+    expectCode(
+      () =>
+        openAdmittedNpkg(
+          v2.npkgBytes,
+          baseNdjson,
+          [{ ...stmt, meaningClosureBlake3: new Uint8Array(8) }],
+          { lmsPubkey: dummyPk, lmsSignature: dummySig }
+        ),
+      "E_ABI_INVALID_ARG"
+    );
+
+    const libPath = discoverVerifiedAbiLib();
+    if (libPath) {
+      expectCode(
+        () =>
+          openAdmittedNpkg(v2.npkgBytes, baseNdjson, [stmt], {
+            lmsPubkey: dummyPk,
+            lmsSignature: dummySig,
+            libPath,
+          }),
+        "E_NPKG_LEGACY_UNREPLAYED_RETIRED"
+      );
     }
   });
 });

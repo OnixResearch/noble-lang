@@ -2189,6 +2189,53 @@ function openVerifiedAbiLib(libPath: string) {
       ],
       returns: FFIType.i32,
     },
+    noble_npkg_open_admitted_v3: {
+      args: [
+        FFIType.ptr,
+        FFIType.u64,
+        FFIType.ptr,
+        FFIType.u64,
+        FFIType.ptr,
+        FFIType.u64,
+        FFIType.ptr,
+        FFIType.u64,
+        FFIType.ptr,
+        FFIType.u64,
+        FFIType.ptr,
+        FFIType.ptr,
+      ],
+      returns: FFIType.i32,
+    },
+    noble_npkg_admitted_lookup_v3: {
+      args: [
+        FFIType.ptr,
+        FFIType.ptr,
+        FFIType.u64,
+        FFIType.ptr,
+        FFIType.ptr,
+        FFIType.ptr,
+      ],
+      returns: FFIType.i32,
+    },
+    noble_npkg_admitted_call_scalar6_v3: {
+      args: [
+        FFIType.ptr,
+        FFIType.ptr,
+        FFIType.u64,
+        FFIType.i64,
+        FFIType.i64,
+        FFIType.i64,
+        FFIType.i64,
+        FFIType.i64,
+        FFIType.i64,
+        FFIType.ptr,
+      ],
+      returns: FFIType.i32,
+    },
+    noble_npkg_admitted_close_v3: {
+      args: [FFIType.ptr],
+      returns: FFIType.i32,
+    },
     noble_verify_single_container_magic_abi: {
       args: [FFIType.ptr, FFIType.u64],
       returns: FFIType.i32,
@@ -2619,4 +2666,252 @@ export function admitNpkgV3(
     trustLevel: "spec_verified_nld1",
     leanProofReplayed: true,
   };
+}
+
+export interface AdmittedSymbolMetadata {
+  execOffset: number;
+  sizeBytes: number;
+  stackBoundBytes: number;
+}
+
+/**
+ * Live OS-W^X RX-sealed `.npkg` v3 handle managed exclusively inside `libnoble_verify_abi`
+ * (`noble_npkg_open_admitted_v3`). Zero executable memory mapping occurs in TypeScript.
+ */
+export class AdmittedNpkgHandle {
+  private readonly lib: ReturnType<typeof getVerifiedAbiLib>;
+  private handlePtr: bigint;
+  private closed = false;
+  readonly summary: VerifiedAbiNpkgNld1Summary;
+
+  constructor(
+    lib: ReturnType<typeof getVerifiedAbiLib>,
+    handlePtr: bigint,
+    summary: VerifiedAbiNpkgNld1Summary
+  ) {
+    this.lib = lib;
+    this.handlePtr = handlePtr;
+    this.summary = summary;
+  }
+
+  lookupSymbol(symbolName: string): AdmittedSymbolMetadata {
+    if (this.closed || this.handlePtr === 0n) {
+      throw new NpkgError("E_ADMITTED_HANDLE_CLOSED", "admitted handle is closed");
+    }
+    if (!symbolName) {
+      throw new NpkgError("E_ABI_INVALID_ARG", "symbolName must be non-empty");
+    }
+    const symBuf = new TextEncoder().encode(symbolName);
+    const offBuf = new BigUint64Array(1);
+    const sizeBuf = new BigUint64Array(1);
+    const stackBuf = new Uint32Array(1);
+    const rc = this.lib.symbols.noble_npkg_admitted_lookup_v3(
+      Number(this.handlePtr),
+      ptr(symBuf),
+      BigInt(symBuf.length),
+      ptr(offBuf),
+      ptr(sizeBuf),
+      ptr(stackBuf)
+    ) as number;
+    if (rc !== 0) {
+      throw new NpkgError(
+        abiStatusCodeString(this.lib, rc),
+        `noble_npkg_admitted_lookup_v3 failed for ${symbolName} (status=${rc})`
+      );
+    }
+    return {
+      execOffset: Number(offBuf[0]),
+      sizeBytes: Number(sizeBuf[0]),
+      stackBoundBytes: stackBuf[0],
+    };
+  }
+
+  callScalar6(
+    symbolName: string,
+    a0 = 0n,
+    a1 = 0n,
+    a2 = 0n,
+    a3 = 0n,
+    a4 = 0n,
+    a5 = 0n
+  ): bigint {
+    if (this.closed || this.handlePtr === 0n) {
+      throw new NpkgError("E_ADMITTED_HANDLE_CLOSED", "admitted handle is closed");
+    }
+    if (!symbolName) {
+      throw new NpkgError("E_ABI_INVALID_ARG", "symbolName must be non-empty");
+    }
+    const symBuf = new TextEncoder().encode(symbolName);
+    const outRet = new BigInt64Array(1);
+    const rc = this.lib.symbols.noble_npkg_admitted_call_scalar6_v3(
+      Number(this.handlePtr),
+      ptr(symBuf),
+      BigInt(symBuf.length),
+      a0,
+      a1,
+      a2,
+      a3,
+      a4,
+      a5,
+      ptr(outRet)
+    ) as number;
+    if (rc !== 0) {
+      throw new NpkgError(
+        abiStatusCodeString(this.lib, rc),
+        `noble_npkg_admitted_call_scalar6_v3 failed for ${symbolName} (status=${rc})`
+      );
+    }
+    return outRet[0];
+  }
+
+  close(): void {
+    if (this.closed || this.handlePtr === 0n) {
+      return;
+    }
+    const rc = this.lib.symbols.noble_npkg_admitted_close_v3(Number(this.handlePtr)) as number;
+    this.handlePtr = 0n;
+    this.closed = true;
+    if (rc !== 0) {
+      throw new NpkgError(
+        abiStatusCodeString(this.lib, rc),
+        `noble_npkg_admitted_close_v3 failed (status=${rc})`
+      );
+    }
+  }
+}
+
+/**
+ * First-class admitted `.npkg` v3 opener delegating exclusively to `noble_npkg_open_admitted_v3`
+ * (backed by the single verified Rust `verify_npkg_v3_and_admit` + `SealPermit` + `OsExecMemoryPort`
+ * choke point). Refuses unadmitted, legacy v1/v2, keyless, tampered, or dev-key packages fail-closed.
+ */
+export function openAdmittedNpkg(
+  npkgBytes: Uint8Array,
+  baseNdjson: Uint8Array,
+  expectedStatements: readonly ExpectedStatementBinding[],
+  opts: {
+    lmsPubkey: Uint8Array;
+    lmsSignature: Uint8Array;
+    libPath?: string;
+  }
+): AdmittedNpkgHandle {
+  if (!expectedStatements || expectedStatements.length === 0) {
+    throw new NpkgError(
+      "E_NPKG_V3_UNBOUND_STATEMENT",
+      "openAdmittedNpkg requires at least one consumer-owned ExpectedStatementBinding"
+    );
+  }
+  if (!opts.lmsPubkey || opts.lmsPubkey.length === 0 || !opts.lmsSignature || opts.lmsSignature.length === 0) {
+    throw new NpkgError(
+      "E_NPKG_V3_UNAUTHENTICATED",
+      "openAdmittedNpkg requires non-empty production LMS/HSS public key and signature"
+    );
+  }
+  if (isDevCiLmsPubkey(opts.lmsPubkey)) {
+    throw new NpkgError(
+      "E_RELEASE_DEV_KEY_FORBIDDEN",
+      `CI dev LMS public key (blake3=${DEV_CI_LMS_PUBKEY_BLAKE3_HEX}) is forbidden in production custody`
+    );
+  }
+
+  const enc = new TextEncoder();
+  const descsBuf = new Uint8Array(expectedStatements.length * NOBLE_EXPECTED_STMT_DESC_SIZE);
+  const descDv = new DataView(descsBuf.buffer, descsBuf.byteOffset, descsBuf.byteLength);
+  const pinned: Uint8Array[] = [];
+
+  for (let idx = 0; idx < expectedStatements.length; idx++) {
+    const item = expectedStatements[idx];
+    if (!item.isa || !item.symbol || !item.stmtJson || !item.codeDef) {
+      throw new NpkgError(
+        "E_NPKG_V3_BINDING_REQUIRED",
+        `expectedStatements[${idx}] requires non-empty isa, symbol, stmtJson, and codeDef`
+      );
+    }
+    const layout = item.codeLayout ?? CODE_LAYOUT_FLAT_U8;
+    if (layout !== CODE_LAYOUT_FLAT_U8 && layout !== CODE_LAYOUT_CHUNKED_LIST_U8) {
+      throw new NpkgError("E_ABI_INVALID_ARG", `expectedStatements[${idx}] invalid codeLayout=${layout}`);
+    }
+    if (item.meaningClosureBlake3.length !== 32) {
+      throw new NpkgError(
+        "E_ABI_INVALID_ARG",
+        `expectedStatements[${idx}] meaningClosureBlake3 must be 32 bytes`
+      );
+    }
+    const isaBuf = enc.encode(item.isa);
+    const symBuf = enc.encode(item.symbol);
+    const stmtBuf = enc.encode(item.stmtJson);
+    const codeDefBuf = enc.encode(item.codeDef);
+    const pinBuf = new Uint8Array(item.meaningClosureBlake3);
+    pinned.push(isaBuf, symBuf, stmtBuf, codeDefBuf, pinBuf);
+
+    const base = idx * NOBLE_EXPECTED_STMT_DESC_SIZE;
+    descDv.setBigUint64(base + 0, BigInt(ptr(isaBuf)), true);
+    descDv.setBigUint64(base + 8, BigInt(isaBuf.length), true);
+    descDv.setBigUint64(base + 16, BigInt(ptr(symBuf)), true);
+    descDv.setBigUint64(base + 24, BigInt(symBuf.length), true);
+    descDv.setBigUint64(base + 32, BigInt(ptr(stmtBuf)), true);
+    descDv.setBigUint64(base + 40, BigInt(stmtBuf.length), true);
+    descDv.setBigUint64(base + 48, BigInt(ptr(codeDefBuf)), true);
+    descDv.setBigUint64(base + 56, BigInt(codeDefBuf.length), true);
+    descDv.setUint32(base + 64, layout, true);
+    descDv.setUint32(base + 68, 0, true);
+    descDv.setBigUint64(base + 72, BigInt(ptr(pinBuf)), true);
+  }
+
+  const lib = getVerifiedAbiLib(opts.libPath);
+  const npkgBuf = npkgBytes.length > 0 ? npkgBytes : new Uint8Array(1);
+  const baseBuf = baseNdjson.length > 0 ? baseNdjson : new Uint8Array(1);
+  pinned.push(npkgBuf, baseBuf, descsBuf);
+
+  const handleOut = new BigUint64Array(1);
+  const outBuf = new Uint8Array(NOBLE_NPKG_NLD1_VERIFY_OUT_SIZE);
+  const rc = lib.symbols.noble_npkg_open_admitted_v3(
+    ptr(npkgBuf),
+    BigInt(npkgBytes.length),
+    ptr(baseBuf),
+    BigInt(baseNdjson.length),
+    ptr(descsBuf),
+    BigInt(expectedStatements.length),
+    ptr(opts.lmsPubkey),
+    BigInt(opts.lmsPubkey.length),
+    ptr(opts.lmsSignature),
+    BigInt(opts.lmsSignature.length),
+    ptr(handleOut),
+    ptr(outBuf)
+  ) as number;
+  if (pinned.length === 0) {
+    throw new NpkgError("E_ABI_INVALID_ARG", "unreachable");
+  }
+
+  const dv = new DataView(outBuf.buffer, outBuf.byteOffset, outBuf.byteLength);
+  const admitted = dv.getUint32(0, true);
+  const ver = dv.getUint32(4, true);
+  if (rc !== 0 || admitted !== 1 || ver !== 3 || handleOut[0] === 0n) {
+    const code = rc !== 0 ? abiStatusCodeString(lib, rc) : "E_NPKG_V3_UNBOUND_STATEMENT";
+    throw new NpkgError(code, `noble_npkg_open_admitted_v3 rejected .npkg v3 (status=${rc})`);
+  }
+  const summary: VerifiedAbiNpkgNld1Summary = {
+    admitted: true,
+    npkgVersion: ver,
+    npkgFlags: dv.getUint32(8, true),
+    symCount: dv.getUint32(12, true),
+    baseDeclCount: dv.getUint32(16, true),
+    deltaCheckedDecls: dv.getUint32(20, true),
+    deltaCheckedTheorems: dv.getUint32(24, true),
+    deltaCheckedDefs: dv.getUint32(28, true),
+    execTextOff: Number(dv.getBigUint64(32, true)),
+    execTextLen: Number(dv.getBigUint64(40, true)),
+    stepsUsed: Number(dv.getBigUint64(48, true)),
+    deltaWireBytes: Number(dv.getBigUint64(56, true)),
+    specId: outBuf.slice(64, 96),
+    contractId: outBuf.slice(96, 128),
+    abiId: outBuf.slice(128, 160),
+    execTextBlake3: outBuf.slice(160, 192),
+    npkgBlake3: outBuf.slice(192, 224),
+    baseClosureBlake3: outBuf.slice(224, 256),
+    deltaPayloadBlake3: outBuf.slice(256, 288),
+    trustLevel: "spec_verified_nld1",
+    leanProofReplayed: true,
+  };
+  return new AdmittedNpkgHandle(lib, handleOut[0], summary);
 }
