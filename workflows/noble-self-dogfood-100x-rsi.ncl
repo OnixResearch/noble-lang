@@ -2,7 +2,7 @@
 # End-to-End Closed-Loop Self-Optimization of Noble's Own Verifier, Crypto, Translation-Validator
 # (TV), Dogfood, and Gatekeeper `.nssa` Hot Paths.
 #
-# Topology (13 nodes: 11 atomic shell stages, 1 native json_eq+else Condition gate, 1 native Collect Merge):
+# Topology (14 nodes: 12 atomic shell stages, 1 native json_eq+else Condition gate, 1 native Collect Merge):
 #
 #   freeze_self_specs_and_dogfood_gate (Node 0) ----------------------------------------+
 #     -> fastvc_and_valence_prefilter (Node 1) -----------------------------------------+
@@ -507,13 +507,26 @@ let sync_world_quic_bao_and_admitted_pareto_cmd =
   ++ "echo \"self-rsi:sync_world_quic_bao_and_admitted_pareto:passed\""
 in
 
+let evolve_superopt_zen5_pareto_verify_cmd =
+  prologue
+  ++ "test -f \"$OUT_ROOT/world-status-receipt.json\"; "
+  ++ "\"$CARGO\" --offline test -p noble-lower --test superopt_portfolio_zen5_e2e > \"$OUT_ROOT/superopt-portfolio-zen5-e2e.log\" 2>&1; "
+  ++ "grep -Eq 'test result: ok\\. [1-9][0-9]* passed; 0 failed' \"$OUT_ROOT/superopt-portfolio-zen5-e2e.log\"; "
+  ++ "\"$CARGO\" --offline test -p noble-tools --test evolve_cli_e2e > \"$OUT_ROOT/evolve-cli-e2e.log\" 2>&1; "
+  ++ "grep -Eq 'test result: ok\\. [1-9][0-9]* passed; 0 failed' \"$OUT_ROOT/evolve-cli-e2e.log\"; "
+  ++ "\"$CARGO\" --offline test -p noble-tools --doc evolve_cli > \"$OUT_ROOT/evolve-cli-doc.log\" 2>&1; "
+  ++ "grep -Eq 'test result: ok\\. [1-9][0-9]* passed; 0 failed' \"$OUT_ROOT/evolve-cli-doc.log\"; "
+  ++ "printf '{\"schema\":\"noble-self-rsi-evolve-superopt-zen5/v1\",\"trust_role\":\"untrusted_superopt_evolve_zen5_gate\",\"independent_kernel_verified\":false,\"execution_admitted\":false,\"superopt_portfolio_zen5_passed\":true,\"evolve_cli_e2e_passed\":true,\"evolve_compile_fail_doctests_passed\":true,\"all_passed\":true}\\n' > \"$OUT_ROOT/evolve-superopt-zen5.json\"; "
+  ++ "echo \"self-rsi:evolve_superopt_zen5_pareto_verify:passed\""
+in
+
 (
 {
   meta = {
     name = "noble-self-dogfood-100x-rsi",
-    description = "Noble Self-Dogfooding 100x RSI Foundry DAG (Lattice json_eq + else + MergePolicy::Collect + concurrent ready siblings): freeze_self_specs_and_dogfood_gate -> fastvc_and_valence_prefilter -> compiler_tv_evolve_hott_and_lower -> native_npkg_v3_dogfood_d1_d2_d3 -> execd_pku_eval_and_market_hotswap -> json_eq:/all_passed=true|else Condition -> (promote_hotswap_and_distill_hints -> ablate_dep_cut_invariant -> reflect_mine_store_promotions -> [autonomous_verified_store_optimize_loop || sync_world_quic_bao_and_admitted_pareto] | fail_closed_rsi_denied) -> collect Merge.",
+    description = "Noble Self-Dogfooding 100x RSI Foundry DAG (Lattice json_eq + else + MergePolicy::Collect + concurrent ready siblings): freeze_self_specs_and_dogfood_gate -> fastvc_and_valence_prefilter -> compiler_tv_evolve_hott_and_lower -> native_npkg_v3_dogfood_d1_d2_d3 -> execd_pku_eval_and_market_hotswap -> json_eq:/all_passed=true|else Condition -> (promote_hotswap_and_distill_hints -> ablate_dep_cut_invariant -> reflect_mine_store_promotions -> [autonomous_verified_store_optimize_loop || sync_world_quic_bao_and_admitted_pareto || evolve_superopt_zen5_pareto_verify] | fail_closed_rsi_denied) -> collect Merge.",
     created = "2026-12-21T18:20:00Z",
-    modified = "2026-12-28T18:45:00Z",
+    modified = "2026-12-31T05:35:00Z",
   },
   nodes = [
     shell_node     0  "freeze_self_specs_and_dogfood_gate"      0  0 0,
@@ -534,11 +547,13 @@ in
       "reflect_mine_store_promotions",
       "autonomous_verified_store_optimize_loop",
       "sync_world_quic_bao_and_admitted_pareto",
+      "evolve_superopt_zen5_pareto_verify",
     ] 10 0,
     shell_node     9  "ablate_dep_cut_invariant"                40 7 0,
     shell_node     10 "reflect_mine_store_promotions"           44 8 0,
     shell_node     11 "autonomous_verified_store_optimize_loop" 48 9 0,
     shell_node     12 "sync_world_quic_bao_and_admitted_pareto" 52 9 1,
+    shell_node     13 "evolve_superopt_zen5_pareto_verify"      56 9 2,
   ],
   edges = [
     { source = 1,  target = 4  },
@@ -552,6 +567,7 @@ in
     { source = 41, target = 44 },
     { source = 45, target = 48 },
     { source = 45, target = 52 },
+    { source = 45, target = 56 },
     { source = 1,  target = 60 },
     { source = 5,  target = 61 },
     { source = 9,  target = 62 },
@@ -561,6 +577,7 @@ in
     { source = 45, target = 66 },
     { source = 49, target = 67 },
     { source = 53, target = 68 },
+    { source = 57, target = 69 },
   ],
   configs = [
     shell         0  180 freeze_self_specs_and_dogfood_gate_cmd,
@@ -581,11 +598,13 @@ in
       "reflect_mine_store_promotions",
       "autonomous_verified_store_optimize_loop",
       "sync_world_quic_bao_and_admitted_pareto",
+      "evolve_superopt_zen5_pareto_verify",
     ],
     shell         9  300 ablate_dep_cut_invariant_cmd,
     shell         10 180 reflect_mine_store_promotions_cmd,
     shell         11 300 autonomous_verified_store_optimize_loop_cmd,
     shell         12 300 sync_world_quic_bao_and_admitted_pareto_cmd,
+    shell         13 300 evolve_superopt_zen5_pareto_verify_cmd,
   ],
 } | Workflow
 )

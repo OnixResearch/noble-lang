@@ -13,6 +13,7 @@
 pub mod crypto_so;
 pub mod dag_cli;
 pub mod evidence_transport;
+pub mod evolve_cli;
 pub mod json_lower;
 pub mod linkset;
 pub mod lms_signer;
