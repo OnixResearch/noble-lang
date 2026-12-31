@@ -18,9 +18,9 @@ use noble_tools::stdlib_ffi_pack::{
     compute_manifest_content_blake3, export_ffi_pack, probe_c_compiler, verify_ffi_pack,
     FfiPackConfig, FfiPackManifest, StdlibFfiKernelId, E_FFI_PACK_BINDING_DIGEST_MISMATCH,
     E_FFI_PACK_BLOB_DIGEST_MISMATCH, E_FFI_PACK_FORGED_ADMISSION, E_FFI_PACK_INVALID_MANIFEST,
-    E_FFI_PACK_MANIFEST_DIGEST_MISMATCH, E_FFI_PACK_SO_DIGEST_MISMATCH,
-    FFI_PACK_HEADER_FILENAME, FFI_PACK_JS_FILENAME, FFI_PACK_MANIFEST_FILENAME,
-    FFI_PACK_PYTHON_FILENAME, FFI_PACK_RUST_FILENAME, FFI_PACK_SCHEMA_V1, FFI_PACK_SO_FILENAME,
+    E_FFI_PACK_MANIFEST_DIGEST_MISMATCH, E_FFI_PACK_SO_DIGEST_MISMATCH, FFI_PACK_HEADER_FILENAME,
+    FFI_PACK_JS_FILENAME, FFI_PACK_MANIFEST_FILENAME, FFI_PACK_PYTHON_FILENAME,
+    FFI_PACK_RUST_FILENAME, FFI_PACK_SCHEMA_V1, FFI_PACK_SO_FILENAME,
 };
 use serde_json::Value;
 
@@ -85,7 +85,12 @@ fn test_noble_init_and_check_positive_and_fail_closed() {
     assert_eq!(init_doc["template"], Value::String("kernel".to_string()));
     assert_eq!(init_doc["admitted"], Value::Bool(false));
 
-    for rel in ["noble.json", "kernels/starter.nssa", ".gitignore", "README.md"] {
+    for rel in [
+        "noble.json",
+        "kernels/starter.nssa",
+        ".gitignore",
+        "README.md",
+    ] {
         assert!(
             proj_dir.join(rel).is_file(),
             "expected starter file `{rel}` to exist"
@@ -154,7 +159,10 @@ fn test_noble_init_and_check_positive_and_fail_closed() {
     let noble_json: Value =
         serde_json::from_str(&fs::read_to_string(proj_dir.join("noble.json")).expect("read json"))
             .expect("parse noble.json");
-    assert_eq!(noble_json["template"], Value::String("stdlib-ffi".to_string()));
+    assert_eq!(
+        noble_json["template"],
+        Value::String("stdlib-ffi".to_string())
+    );
     assert_eq!(
         noble_json["ffi_pack"]["schema"],
         Value::String(FFI_PACK_SCHEMA_V1.to_string())
@@ -190,7 +198,10 @@ fn test_noble_prove_and_publish_strict_forwarding() {
     for (sub_args, expected_bin) in [
         (vec!["prove", "--help"], "noble-pcc"),
         (vec!["prove", "witness", "--help"], "noble-witness-check"),
-        (vec!["prove", "verify-receipt", "--help"], "noble-witness-check"),
+        (
+            vec!["prove", "verify-receipt", "--help"],
+            "noble-witness-check",
+        ),
         (vec!["publish", "--help"], "noble-iroh-store"),
     ] {
         let out = Command::new(noble_bin())
@@ -1074,7 +1085,9 @@ fn test_noble_export_ffi_all_eight_kernels_and_live_zen5_prot_none_parity() {
     assert_eq!(kernels.len(), 8);
     for row in kernels {
         let name = row["name"].as_str().expect("kernel name");
-        let tier = row["verification_tier"].as_str().expect("verification_tier");
+        let tier = row["verification_tier"]
+            .as_str()
+            .expect("verification_tier");
         match name {
             "adler32" | "blake3" | "levenshtein" | "literal_find" => {
                 assert_eq!(tier, "T1_NATIVE_BYTES", "{name} should be T1_NATIVE_BYTES");
@@ -1209,10 +1222,10 @@ fn test_verify_ffi_pack_fail_closed_negative_controls() {
     assert_eq!(exported.manifest.kernels.len(), 8);
 
     let report = verify_ffi_pack(&clean_dir).expect("clean pack must verify");
-    assert!(report.integrity_verified);
-    assert!(!report.independent_kernel_verified);
-    assert!(!report.admitted);
-    assert_eq!(report.kernel_count, 8);
+    assert!(report.integrity_verified());
+    assert!(!report.independent_kernel_verified());
+    assert!(!report.admitted());
+    assert_eq!(report.kernel_count(), 8);
 
     // Control 1: Flip 1 byte in libnoble_verified.so -> E_FFI_PACK_SO_DIGEST_MISMATCH
     let dir_so = base.join("tamper_so");

@@ -17,6 +17,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
+use noble_lower::structured_frontend::{
+    lower_structured_unit_to_nssa, LoweredStructuredProgram, StructuredContractKind,
+};
 use noble_ssa_ast::ast::MemRegionClass;
 use noble_store_core::core::{reject_duplicate_json_keys, Blake3Hex32, CoreError};
 use noble_store_core::flat_dag_store::{get_flat_dag, get_store_world_prog_dag};
@@ -48,10 +51,13 @@ use serde_json::{json, Map, Value};
 use crate::nfd1_view::{render_store_world_prog_view, DagViewStyle};
 use crate::ucm_cache_cli::map_npc1_store_err;
 use crate::ucm_cli::{
-    derive_view_fn_name, load_branch_snapshot, map_flat_err, map_store_err,
-    open_existing_store_if_present, parse_and_lower_nssa_bytes, resolve_term_selector,
-    ucm_usage_err, BranchName, UcmCliError, DEFAULT_UCM_BRANCH, E_NUCM_AMBIGUOUS_HASH,
-    E_NUCM_BRANCH_NOT_FOUND, E_NUCM_IO, E_NUCM_JSON_ENCODE, E_NUCM_STORE,
+    derive_view_fn_name, has_structured_nsrc_header, is_nsrc_path_or_uri, load_branch_snapshot,
+    map_flat_err, map_store_err, open_existing_store_if_present, parse_and_lower_nssa_bytes,
+    resolve_term_selector, ucm_usage_err, BranchName, UcmCliError, DEFAULT_UCM_BRANCH,
+    E_NUCM_AMBIGUOUS_HASH, E_NUCM_BRANCH_NOT_FOUND, E_NUCM_IO, E_NUCM_JSON_ENCODE, E_NUCM_STORE,
+};
+use crate::z3_contract_oracle::{
+    parse_contract_spec_block, run_z3_contract_oracle, Z3OracleConfig, Z3OracleVerdict,
 };
 
 /// Maximum accepted LSP JSON-RPC payload size (`1 MiB`).
@@ -100,6 +106,10 @@ pub const E_NUCM_LSP_FRAME_TOO_LARGE: &str = "E_NUCM_LSP_FRAME_TOO_LARGE";
 pub const E_NUCM_LSP_UNCLEAN_EXIT: &str = "E_NUCM_LSP_UNCLEAN_EXIT";
 /// Fail-closed error code: open-document capacity or document size limit exceeded.
 pub const E_NUCM_LSP_CAPACITY: &str = "E_NUCM_LSP_CAPACITY";
+/// Diagnostic code emitted when the untrusted live Z3 `QF_BV` oracle refutes a contract clause.
+pub const E_Z3_COUNTEREXAMPLE: &str = "E_Z3_COUNTEREXAMPLE";
+/// Bounded Z3 solver timeout in seconds for interactive LSP checks.
+const LSP_Z3_TIMEOUT_SECS: u64 = 3;
 
 const RPC_PARSE_ERROR: i64 = -32700;
 const RPC_INVALID_REQUEST: i64 = -32600;
@@ -565,6 +575,29 @@ fn zero_range_json() -> Value {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DocAnalysisTrigger {
+    DidOpen,
+    DidChange,
+    DidSave,
+}
+
+impl DocAnalysisTrigger {
+    const fn run_live_z3(self) -> bool {
+        match self {
+            Self::DidOpen | Self::DidSave => true,
+            Self::DidChange => false,
+        }
+    }
+
+    const fn refresh_live_cache(self) -> bool {
+        match self {
+            Self::DidSave => true,
+            Self::DidOpen | Self::DidChange => false,
+        }
+    }
+}
+
 enum SessionAction {
     Continue,
     ExitClean,
@@ -661,10 +694,28 @@ struct AnalyzedDocument {
     static_ct_level: u8,
 }
 
+enum Z3HoverSummary {
+    Counterexample {
+        failing_clause: String,
+        bindings: BTreeMap<String, u64>,
+    },
+    UnsatHintOnly {
+        checked_clauses: usize,
+    },
+    SolverUnavailable {
+        searched: &'static str,
+    },
+    Unknown {
+        reason: String,
+    },
+}
+
 struct OpenDocument {
     version: Option<i64>,
     text: String,
+    is_nsrc: bool,
     analyzed: Option<AnalyzedDocument>,
+    z3_summary: Option<Z3HoverSummary>,
 }
 
 struct UcmLspServer {
@@ -941,7 +992,7 @@ impl UcmLspServer {
             return Ok(());
         };
         let version = td.get("version").and_then(Value::as_i64);
-        self.upsert_and_publish_doc(uri, version, text, writer)
+        self.upsert_and_publish_doc(uri, version, text, DocAnalysisTrigger::DidOpen, writer)
     }
 
     fn handle_did_change<W: Write>(
@@ -985,7 +1036,7 @@ impl UcmLspServer {
         let Some(text) = latest_text else {
             return Ok(());
         };
-        self.upsert_and_publish_doc(uri, version, text, writer)
+        self.upsert_and_publish_doc(uri, version, text, DocAnalysisTrigger::DidChange, writer)
     }
 
     fn handle_did_save<W: Write>(
@@ -1012,7 +1063,13 @@ impl UcmLspServer {
         } else {
             return Ok(());
         };
-        self.upsert_doc_and_publish_with_cache_refresh(uri, version, &text_owned, true, writer)
+        self.upsert_and_publish_doc(
+            uri,
+            version,
+            &text_owned,
+            DocAnalysisTrigger::DidSave,
+            writer,
+        )
     }
 
     fn handle_did_close<W: Write>(
@@ -1039,17 +1096,7 @@ impl UcmLspServer {
         uri: String,
         version: Option<i64>,
         text: &str,
-        writer: &mut W,
-    ) -> Result<(), UcmCliError> {
-        self.upsert_doc_and_publish_with_cache_refresh(uri, version, text, false, writer)
-    }
-
-    fn upsert_doc_and_publish_with_cache_refresh<W: Write>(
-        &mut self,
-        uri: String,
-        version: Option<i64>,
-        text: &str,
-        refresh_live_cache: bool,
+        trigger: DocAnalysisTrigger,
         writer: &mut W,
     ) -> Result<(), UcmCliError> {
         if text.len() > MAX_LSP_DOC_BYTES {
@@ -1076,8 +1123,9 @@ impl UcmLspServer {
             );
             return publish_diagnostics(writer, &uri, version, &[diag]);
         }
-        let (analyzed, mut diagnostics) = analyze_nssa_document(&uri, text);
-        if refresh_live_cache && diagnostics.is_empty() {
+        let (analyzed, mut diagnostics, is_nsrc, z3_summary) =
+            analyze_nssa_document(&uri, text, trigger.run_live_z3());
+        if trigger.refresh_live_cache() && diagnostics.is_empty() {
             if let Some(ref doc_info) = analyzed {
                 match self.refresh_saved_doc_cache_diagnostics(doc_info) {
                     Ok(Some((_badge, hint_diag))) => {
@@ -1095,7 +1143,9 @@ impl UcmLspServer {
             OpenDocument {
                 version,
                 text: text.to_string(),
+                is_nsrc,
                 analyzed,
+                z3_summary,
             },
         );
         publish_diagnostics(writer, &uri, version, &diagnostics)
@@ -1261,8 +1311,17 @@ impl UcmLspServer {
         }
 
         if let Some(ref analyzed) = doc.analyzed {
-            let md =
+            let mut md =
                 render_open_doc_hover(live_opt.as_ref(), &self.store_dir, &self.branch, analyzed)?;
+            if let Some(ref z3) = doc.z3_summary {
+                append_z3_hover_markdown(&mut md, z3);
+            }
+            return Ok(make_hover_response(&md));
+        }
+
+        if let Some(ref z3) = doc.z3_summary {
+            let mut md = String::new();
+            append_z3_hover_markdown(&mut md, z3);
             return Ok(make_hover_response(&md));
         }
 
@@ -1473,42 +1532,50 @@ impl UcmLspServer {
         let Some(doc) = self.docs.get(&parsed.uri) else {
             return Ok(Value::Array(Vec::new()));
         };
-        let Some(ref analyzed) = doc.analyzed else {
-            return Ok(Value::Array(Vec::new()));
-        };
 
         let mut actions: Vec<Value> = Vec::new();
-        match live_opt {
-            Some((_store, ref snap)) => match find_matching_term_for_buffer(snap, analyzed) {
-                Some(BufferTermMatch::ExactHash { path, binding }) => {
-                    build_exact_match_code_actions(
-                        snap,
-                        &self.branch,
-                        &path,
-                        binding,
-                        &mut actions,
-                    );
-                }
-                Some(BufferTermMatch::NameMatchDivergentHash {
-                    path,
-                    stored_dag_root,
-                }) => {
-                    build_divergent_code_actions(
-                        snap,
-                        &self.branch,
-                        &path,
-                        &stored_dag_root,
-                        &analyzed.dag_root,
-                        &mut actions,
-                    );
-                }
+        if let Some(ref analyzed) = doc.analyzed {
+            match live_opt {
+                Some((_store, ref snap)) => match find_matching_term_for_buffer(snap, analyzed) {
+                    Some(BufferTermMatch::ExactHash { path, binding }) => {
+                        build_exact_match_code_actions(
+                            snap,
+                            &self.branch,
+                            &path,
+                            binding,
+                            &mut actions,
+                        );
+                    }
+                    Some(BufferTermMatch::NameMatchDivergentHash {
+                        path,
+                        stored_dag_root,
+                    }) => {
+                        build_divergent_code_actions(
+                            snap,
+                            &self.branch,
+                            &path,
+                            &stored_dag_root,
+                            &analyzed.dag_root,
+                            &mut actions,
+                        );
+                    }
+                    None => {
+                        actions.push(build_uncommitted_code_action(&self.branch, analyzed));
+                    }
+                },
                 None => {
                     actions.push(build_uncommitted_code_action(&self.branch, analyzed));
                 }
-            },
-            None => {
-                actions.push(build_uncommitted_code_action(&self.branch, analyzed));
             }
+        }
+
+        if doc.is_nsrc {
+            build_nsrc_quick_code_actions(
+                &parsed.uri,
+                &self.branch,
+                doc.analyzed.as_ref(),
+                &mut actions,
+            );
         }
 
         if let Some(ref only_kinds) = parsed.only_kinds {
@@ -1795,20 +1862,254 @@ fn make_single_hint_diagnostic(
     })
 }
 
-fn analyze_nssa_document(uri: &str, text: &str) -> (Option<AnalyzedDocument>, Vec<Value>) {
-    match parse_and_lower_nssa_bytes(Path::new(uri), text.as_bytes()) {
+fn exact_line_col_range(
+    text: &str,
+    one_based_line: usize,
+    one_based_col: usize,
+) -> (u32, u32, u32) {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let max_line_idx = lines.len().saturating_sub(1);
+    let zero_based_line = one_based_line.saturating_sub(1).min(max_line_idx);
+    let line_str = match lines.get(zero_based_line) {
+        Some(s) => strip_trailing_cr(s),
+        None => "",
+    };
+    let total_utf16 = utf16_len(line_str);
+    let start_col = one_based_col.saturating_sub(1).min(total_utf16);
+    let end_col = total_utf16.max(start_col);
+    (
+        saturating_u32(zero_based_line),
+        saturating_u32(start_col),
+        saturating_u32(end_col),
+    )
+}
+
+fn rewrite_nsrc_clause_for_z3(clause: &str, param_names: &[String]) -> String {
+    let bytes = clause.as_bytes();
+    let mut out = String::with_capacity(clause.len().saturating_add(16));
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            let start = i;
+            if b == b'0' && i + 1 < bytes.len() && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+                i += 2;
+                while i < bytes.len() && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+                    i += 1;
+                }
+            } else {
+                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                    i += 1;
+                }
+            }
+            if let Some(seg) = clause.get(start..i) {
+                out.push_str(seg);
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let prev_is_pct = i > 0 && bytes[i - 1] == b'%';
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if let Some(ident) = clause.get(start..i) {
+                if !prev_is_pct && param_names.iter().any(|p| p == ident) {
+                    out.push('%');
+                }
+                out.push_str(ident);
+            }
+            continue;
+        }
+        if let Some(ch) = clause.get(i..).and_then(|s| s.chars().next()) {
+            out.push(ch);
+            i = i.saturating_add(ch.len_utf8());
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn format_z3_bindings(bindings: &BTreeMap<String, u64>) -> String {
+    if bindings.is_empty() {
+        return "none".to_string();
+    }
+    bindings
+        .iter()
+        .map(|(k, v)| format!("{k} = {v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn find_contract_clause_line(text: &str, failing_clause: &str) -> usize {
+    let normalized_fail = failing_clause.replace('%', "");
+    let mut first_post_line: Option<usize> = None;
+    for (idx, raw) in text.lines().enumerate() {
+        let trimmed = raw.trim();
+        let is_post = trimmed.starts_with("@post") || trimmed.starts_with("@ensures");
+        if is_post {
+            let one_based = idx.saturating_add(1);
+            if first_post_line.is_none() {
+                first_post_line = Some(one_based);
+            }
+            if trimmed.contains(failing_clause) || trimmed.contains(&normalized_fail) {
+                return one_based;
+            }
+        }
+    }
+    first_post_line.unwrap_or(1)
+}
+
+fn run_z3_oracle_for_spec_text(
+    original_text: &str,
+    z3_annotated_nssa: &str,
+    fallback_post_line: Option<usize>,
+) -> (Option<Z3HoverSummary>, Option<Value>) {
+    let Ok(spec) = parse_contract_spec_block(z3_annotated_nssa) else {
+        return (None, None);
+    };
+    if spec.ensures.is_empty() {
+        return (None, None);
+    }
+    let cfg = Z3OracleConfig::new().with_timeout_secs(LSP_Z3_TIMEOUT_SECS);
+    let Ok(report) = run_z3_contract_oracle(&spec, &cfg) else {
+        return (None, None);
+    };
+    match report.verdict() {
+        Z3OracleVerdict::Counterexample {
+            bindings,
+            failing_clause,
+        } => {
+            let one_based_line = fallback_post_line
+                .unwrap_or_else(|| find_contract_clause_line(original_text, failing_clause));
+            let (line_u32, start_u32, end_u32) =
+                exact_line_col_range(original_text, one_based_line, 1);
+            let inputs = format_z3_bindings(bindings);
+            let msg = format!(
+                "Z3 QF_BV counterexample refuted `{failing_clause}`: {inputs} \
+                 [untrusted oracle; execution_admitted=false]"
+            );
+            let diag = make_single_error_diagnostic(
+                E_Z3_COUNTEREXAMPLE,
+                &msg,
+                line_u32,
+                start_u32,
+                end_u32,
+            );
+            let summary = Z3HoverSummary::Counterexample {
+                failing_clause: failing_clause.clone(),
+                bindings: bindings.clone(),
+            };
+            (Some(summary), Some(diag))
+        }
+        Z3OracleVerdict::UnsatHintOnly {
+            checked_clauses,
+            lean_hint_skeleton: _,
+        } => (
+            Some(Z3HoverSummary::UnsatHintOnly {
+                checked_clauses: *checked_clauses,
+            }),
+            None,
+        ),
+        Z3OracleVerdict::SolverUnavailable { searched } => {
+            (Some(Z3HoverSummary::SolverUnavailable { searched }), None)
+        }
+        Z3OracleVerdict::Unknown { reason } => (
+            Some(Z3HoverSummary::Unknown {
+                reason: reason.clone(),
+            }),
+            None,
+        ),
+    }
+}
+
+fn run_live_z3_on_nsrc_entry(
+    original_text: &str,
+    entry: &LoweredStructuredProgram,
+) -> (Option<Z3HoverSummary>, Option<Value>) {
+    let has_post = entry
+        .contract_clauses()
+        .iter()
+        .any(|c| c.kind == StructuredContractKind::Post);
+    if !has_post {
+        return (None, None);
+    }
+
+    let mut z3_lines: Vec<String> = Vec::new();
+    let mut first_post_line: Option<usize> = None;
+
+    // Lift `@pre arg_bounds <idx> <lo> <hi>` into `@requires` bounds for Z3.
+    for line in entry.nssa_source().lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("@pre arg_bounds ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() == 3 {
+                if let Ok(idx) = parts[0].parse::<usize>() {
+                    if let Some(pname) = entry.param_names().get(idx) {
+                        z3_lines.push(format!(
+                            "@requires %{pname} >= {} && %{pname} <= {}",
+                            parts[1], parts[2]
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    for clause in entry.contract_clauses() {
+        let rewritten = rewrite_nsrc_clause_for_z3(&clause.clause, entry.param_names());
+        match clause.kind {
+            StructuredContractKind::Pre => {
+                z3_lines.push(format!("@requires {rewritten}"));
+            }
+            StructuredContractKind::Post => {
+                if first_post_line.is_none() {
+                    first_post_line = Some(clause.src_line);
+                }
+                z3_lines.push(format!("@ensures {rewritten}"));
+            }
+        }
+    }
+
+    for line in entry.nssa_source().lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("@pre ") {
+            continue;
+        }
+        z3_lines.push(line.to_string());
+    }
+    let z3_src = format!("{}\n", z3_lines.join("\n"));
+    run_z3_oracle_for_spec_text(original_text, &z3_src, first_post_line)
+}
+
+fn has_z3_contract_directives(text: &str) -> bool {
+    text.lines().any(|line| {
+        let t = line.trim();
+        t.starts_with("@requires ")
+            || t.starts_with("@req ")
+            || t.starts_with("@ensures ")
+            || t.starts_with("@post ")
+            || t.starts_with("@invariant ")
+            || t.starts_with("@inv ")
+    })
+}
+
+fn build_analyzed_from_nssa_bytes(
+    uri: &str,
+    nssa_bytes: &[u8],
+) -> Result<AnalyzedDocument, (u32, u32, u32, &'static str, String)> {
+    match parse_and_lower_nssa_bytes(Path::new(uri), nssa_bytes) {
         Ok(lowered) => {
             let (body_effect_mask, has_world_token, static_ct_level) =
                 match derive_arena_effect_summary(&lowered.arena) {
                     Ok(summary) => summary,
                     Err(err) => {
-                        let diag =
-                            make_single_error_diagnostic(E_NUCM_STORE, &err.to_string(), 0, 0, 0);
-                        return (None, vec![diag]);
+                        return Err((0, 0, 0, E_NUCM_STORE, err.to_string()));
                     }
                 };
             let static_effect = classify_static_effect_from_mask(body_effect_mask);
-            let analyzed = AnalyzedDocument {
+            Ok(AnalyzedDocument {
                 fn_name: lowered.prog.fn_name().to_string(),
                 arity: lowered.prog.arity(),
                 dag_nodes: lowered.arena.node_count(),
@@ -1821,14 +2122,86 @@ fn analyze_nssa_document(uri: &str, text: &str) -> (Option<AnalyzedDocument>, Ve
                 body_effect_mask,
                 has_world_token,
                 static_ct_level,
-            };
-            (Some(analyzed), Vec::new())
+            })
         }
         Err(err) => {
+            let text = core::str::from_utf8(nssa_bytes).unwrap_or("");
             let (line_u32, start_u32, end_u32) = best_effort_error_range(text, &err.message);
-            let diag =
-                make_single_error_diagnostic(err.code, &err.message, line_u32, start_u32, end_u32);
-            (None, vec![diag])
+            Err((line_u32, start_u32, end_u32, err.code, err.message))
+        }
+    }
+}
+
+fn analyze_nssa_document(
+    uri: &str,
+    text: &str,
+    run_live_z3: bool,
+) -> (
+    Option<AnalyzedDocument>,
+    Vec<Value>,
+    bool,
+    Option<Z3HoverSummary>,
+) {
+    let is_nsrc = is_nsrc_path_or_uri(Path::new(uri)) || has_structured_nsrc_header(text);
+    if is_nsrc {
+        match lower_structured_unit_to_nssa(text) {
+            Ok(unit) => {
+                let Some(entry) = unit.entrypoint_program() else {
+                    return (None, Vec::new(), true, None);
+                };
+                let analyzed =
+                    build_analyzed_from_nssa_bytes("entry.nssa", entry.nssa_source().as_bytes())
+                        .ok();
+                let mut diagnostics = Vec::new();
+                let z3_summary = if run_live_z3 {
+                    let (summary, z3_diag) = run_live_z3_on_nsrc_entry(text, entry);
+                    if let Some(diag) = z3_diag {
+                        diagnostics.push(diag);
+                    }
+                    summary
+                } else {
+                    None
+                };
+                return (analyzed, diagnostics, true, z3_summary);
+            }
+            Err(err) => {
+                let (line_u32, start_u32, end_u32) =
+                    exact_line_col_range(text, err.line(), err.col());
+                let diag = make_single_error_diagnostic(
+                    err.code(),
+                    &err.to_string(),
+                    line_u32,
+                    start_u32,
+                    end_u32,
+                );
+                return (None, vec![diag], true, None);
+            }
+        }
+    }
+
+    if has_z3_contract_directives(text) {
+        if let Ok(spec) = parse_contract_spec_block(text) {
+            let analyzed =
+                build_analyzed_from_nssa_bytes(uri, spec.clean_nssa_source.as_bytes()).ok();
+            let mut diagnostics = Vec::new();
+            let z3_summary = if run_live_z3 {
+                let (summary, z3_diag) = run_z3_oracle_for_spec_text(text, text, None);
+                if let Some(diag) = z3_diag {
+                    diagnostics.push(diag);
+                }
+                summary
+            } else {
+                None
+            };
+            return (analyzed, diagnostics, false, z3_summary);
+        }
+    }
+
+    match build_analyzed_from_nssa_bytes(uri, text.as_bytes()) {
+        Ok(analyzed) => (Some(analyzed), Vec::new(), false, None),
+        Err((line_u32, start_u32, end_u32, code, msg)) => {
+            let diag = make_single_error_diagnostic(code, &msg, line_u32, start_u32, end_u32);
+            (None, vec![diag], false, None)
         }
     }
 }
@@ -2903,6 +3276,37 @@ fn render_open_doc_hover(
     Ok(md)
 }
 
+fn append_z3_hover_markdown(md: &mut String, z3: &Z3HoverSummary) {
+    md.push_str("\n### Live Z3 QF_BV Contract Check\n");
+    match z3 {
+        Z3HoverSummary::Counterexample {
+            failing_clause,
+            bindings,
+        } => {
+            md.push_str(&format!("- **verdict**: `{E_Z3_COUNTEREXAMPLE}`\n"));
+            md.push_str(&format!("- **failing_clause**: `{failing_clause}`\n"));
+            md.push_str(&format!(
+                "- **counterexample_inputs**: `{}`\n",
+                format_z3_bindings(bindings)
+            ));
+        }
+        Z3HoverSummary::UnsatHintOnly { checked_clauses } => {
+            md.push_str(&format!(
+                "- **verdict**: `unsat_hint_only` (checked_clauses=`{checked_clauses}`; Lean 4.35 required for admission)\n"
+            ));
+        }
+        Z3HoverSummary::SolverUnavailable { searched } => {
+            md.push_str(&format!(
+                "- **verdict**: `solver_unavailable` (searched: {searched})\n"
+            ));
+        }
+        Z3HoverSummary::Unknown { reason } => {
+            md.push_str(&format!("- **verdict**: `unknown` ({reason})\n"));
+        }
+    }
+    md.push_str("- **trusted**: `false` | **execution_admitted**: `false`\n");
+}
+
 fn make_hover_response(markdown: &str) -> Value {
     json!({
         "contents": {
@@ -3719,6 +4123,52 @@ fn build_rename_preview_response(
             "execution_admitted": false,
         }
     }))
+}
+
+fn build_nsrc_quick_code_actions(
+    uri: &str,
+    branch: &BranchName,
+    analyzed: Option<&AnalyzedDocument>,
+    out: &mut Vec<Value>,
+) {
+    let target = match analyzed {
+        Some(a) => match UcmPath::parse(&a.fn_name) {
+            Ok(p) => p.as_str().to_string(),
+            Err(_) => a.fn_name.to_ascii_lowercase(),
+        },
+        None => "module.entry".to_string(),
+    };
+    let dag_root_hex = analyzed.map(|a| a.dag_root.to_hex());
+
+    out.push(make_command_code_action(
+        "Auto-prove via noble ucm prove --auto",
+        "quickfix",
+        "noble.ucm.autoProve",
+        vec![json!({
+            "uri": uri,
+            "branch": branch.as_str(),
+            "target": target,
+            "dag_root": dag_root_hex,
+            "proposal_only": true,
+            "cli_command": format!("noble ucm prove {target} --auto --branch {}", branch.as_str()),
+            "execution_admitted": false,
+        })],
+    ));
+
+    out.push(make_command_code_action(
+        "Optimize via noble evolve --synthesize",
+        "refactor.rewrite",
+        "noble.evolve.synthesize",
+        vec![json!({
+            "uri": uri,
+            "branch": branch.as_str(),
+            "target": target,
+            "dag_root": dag_root_hex,
+            "proposal_only": true,
+            "cli_command": format!("noble evolve --synthesize --target {target}"),
+            "execution_admitted": false,
+        })],
+    ));
 }
 
 fn build_uncommitted_code_action(branch: &BranchName, analyzed: &AnalyzedDocument) -> Value {

@@ -9,7 +9,7 @@ Only the checker is trusted, together with the statements and pinned definitions
 [Website](https://noble-lang.org/) · [Quick start](docs/QUICKSTART.md) · [Scope card](docs/SCOPE_CARD.md) · [Proof-claims audit](docs/vault/37-proof-claims-and-release-evidence.adoc)
 
 > [!NOTE]
-> **`v1.2.0` Production Toolchain.** Noble's `#![no_std]` TCB (`0` unverified Rust TCB LOC across 6 Verus-verified crates + `533`-LOC audited OS syscall shell), `.npkg` v3 code-bound admission (`DeltaCodeBinding`, O(1) `Blake3ByteArrayRef` reflective replay at `148` CIC steps / `<0.31 ms` up to `128 KiB` in Rust + ISO C89 `stage0_cic.c`), automated `ucm prove --auto` (pinned `NobleNativeRefineExt5` straight-line scalar `ProofAdmitted` + honest `IntegrityAdmitted` fallback for non-decoded/hint-loop certificates), `noble evolve` 4-profile superopt/SIMD Pareto engine, structured Rust-subset -> `.nssa` frontend, first-class generational-handle admitted C/Rust/Go/Bun SDKs, content-addressed UCM store + Unison-class LSP, static first-order effect handlers (`uses`/`with` -> `call_sw`), lexical `split_mut` & schedule-confluent `par_split_mut` fork-join parallelism, untrusted Z3 `QF_BV` counterexample/hint oracle (`0` TCB trust), and single-endpoint 3-ALPN Iroh QUIC transport (`ucm-daemon`: `sync` + `cache-sync` + `compute` + atomic `/health`) are gated by `workflows/noble-v1-release-gate.ncl`, which runs the Verus, hygiene, ratchet, diff-fuzz, and UCM/pack E2E gates and verifies the flake check surface (`nix eval`, `75` checks; full triple-kernel Lean 4.35 proofs across `286` `.lean` files are certified by the per-proof Lean + `nanoda_bin` + `con-ron` + `leanchecker-paranoid` gates). Keyless BLAKE3 exact-code pinning + `DeltaCodeBinding` proof replay admits code regardless of origin without requiring an LMS ceremony (optional SP 800-208 LMS/HSS signing is available for offline/CDN distribution). Every formal guarantee rests on explicit non-dischargeable hardware/OS boundaries — read the [scope card](docs/SCOPE_CARD.md) and [What is and is not proved](#what-is-and-is-not-proved) before relying on any artifact.
+> **`v1.3.0` Production Toolchain.** Noble's `#![no_std]` TCB (`0` unverified Rust TCB LOC across 6 Verus-verified crates + `533`-LOC audited OS syscall shell, including Verus-verified `cic_soundness_core`), `.npkg` v3 code-bound admission (`DeltaCodeBinding`, O(1) `Blake3ByteArrayRef` reflective replay at `148` CIC steps / `<0.31 ms` up to `128 KiB` in Rust + ISO C89 `stage0_cic.c`), automated `ucm prove --auto` (`NobleNativeRefineExt5`/`Ext6` decoded bounded loops, arbitrary-pointer `@pre`-enforced buffer/`split_mut`, arbitrary-depth acyclic `call_sw` DAG up to 64, AArch64 `MOVZ`/`XZR` + RV64 reflective soundness, and honest `IntegrityAdmitted` fallback for un-decoded kernels), `noble evolve --synthesize` autonomous AI/Z3 superopt Pareto foundry + 3-ALPN Iroh `EvolveCandidate`, first-class `.nsrc` structured frontend (tagged wire enums/`match`, multi-fn `call_sw`, native `par_split_mut` worker lowering) + live Z3 counterexamples in `noble ucm lsp`, 3 canonical `ByteArrayRef` drop-in `.npkg` v3 packs (`noble dropin-pack`) + zero-install Verus `wasm_interp_core` playground (`noble playground`), compact `NobleCanonicalIsaBase` multi-ISA base closure (`9,782` LOC — **7.53×** smaller than the legacy `73,695` LOC closure), and equal-`-O2` PVH C-shell burn-down (`33,353 B -> 14,205 B`, `-57.4%` unverified C `.text`, zero dead kernels) are gated by `workflows/noble-v1-release-gate.ncl` (`nix eval`, `77` checks; full triple-kernel Lean 4.35 proofs across `288` `.lean` files). Keyless BLAKE3 exact-code pinning + `DeltaCodeBinding` proof replay admits code regardless of origin without requiring an LMS ceremony (optional SP 800-208 LMS/HSS signing is available for offline/CDN distribution). Every formal guarantee rests on explicit non-dischargeable hardware/OS boundaries — read the [scope card](docs/SCOPE_CARD.md) and [What is and is not proved](#what-is-and-is-not-proved) before relying on any artifact.
 
 ## How it works
 
@@ -168,14 +168,14 @@ Full proof replay on a hosted system trusts five Rust crates. The workspace forb
 
 | Crate | Role | Production LOC |
 |---|---|---:|
-| [`noble-pcc-elf-core`](crates/noble-pcc-elf-core/) | `#![no_std]`, no external dependencies, verified with Verus. ELF64 loader view, `.npkg` parsing, the embedded Lean kernel, BLAKE3 and LMS/HSS. | <!-- gen:loc.noble-pcc-elf-core -->237,535<!-- /gen --> |
+| [`noble-pcc-elf-core`](crates/noble-pcc-elf-core/) | `#![no_std]`, no external dependencies, verified with Verus. ELF64 loader view, `.npkg` parsing, the embedded Lean kernel, BLAKE3 and LMS/HSS. | <!-- gen:loc.noble-pcc-elf-core -->239,457<!-- /gen --> |
 | [`noble-ssa-ast`](crates/noble-ssa-ast/) | `#![no_std]` `.nssa` parser, AST and Merkle hashing. Depends only on `blake3`. | <!-- gen:loc.noble-ssa-ast -->2,366<!-- /gen --> |
 | [`noble-verify-core`](crates/noble-verify-core/) | `#![no_std]` `.npkg` verifier, LMS/HSS, the Lean kernel driver and the frozen schemas. | <!-- gen:loc.noble-verify-core -->14,537<!-- /gen --> |
 | [`noble-witness-check`](crates/noble-witness-check/) | Standalone verifier CLI. Does not depend on the compiler. | <!-- gen:loc.noble-witness-check -->4,288<!-- /gen --> |
 | [`noble-pcc`](crates/noble-pcc/) | Consumer-side certification, the sandbox and the three-kernel runner. CI holds it under a ceiling of <!-- gen:loc.noble-pcc-ceiling -->0<!-- /gen --> unverified lines. | <!-- gen:loc.noble-pcc -->11,858<!-- /gen --> |
-| **Total** | | **<!-- gen:loc.tcb-total -->270,584<!-- /gen -->** |
+| **Total** | | **<!-- gen:loc.tcb-total -->272,506<!-- /gen -->** |
 
-The first three crates (<!-- gen:loc.bare-metal-core -->254,438<!-- /gen --> lines) also build for bare-metal targets. Replay additionally depends on the pinned Lean base semantics: `NobleBaseDefs.lean` is <!-- gen:loc.lean-base-defs -->639<!-- /gen --> lines, the core base modules <!-- gen:loc.lean-base-core -->48,336<!-- /gen --> and their transitive import closure <!-- gen:loc.lean-base-closure -->73,695<!-- /gen -->.
+The first three crates (<!-- gen:loc.bare-metal-core -->256,360<!-- /gen --> lines) also build for bare-metal targets. Replay additionally depends on the pinned Lean base semantics: `NobleBaseDefs.lean` is <!-- gen:loc.lean-base-defs -->639<!-- /gen --> lines, the core base modules <!-- gen:loc.lean-base-core -->48,336<!-- /gen --> and their transitive import closure <!-- gen:loc.lean-base-closure -->73,695<!-- /gen -->.
 
 Two smaller entry points exist for audits and constrained deployments:
 
@@ -184,7 +184,7 @@ Two smaller entry points exist for audits and constrained deployments:
 
 Outside the TCB:
 
-- The compiler and its IR: [`noble-lower`](crates/noble-lower/), [`noble-ssa`](crates/noble-ssa/) (<!-- gen:loc.noble-ssa -->43,041<!-- /gen --> lines) and [`noble-isa-lap`](crates/noble-isa-lap/).
+- The compiler and its IR: [`noble-lower`](crates/noble-lower/), [`noble-ssa`](crates/noble-ssa/) (<!-- gen:loc.noble-ssa -->46,967<!-- /gen --> lines) and [`noble-isa-lap`](crates/noble-isa-lap/).
 - Offline tooling such as [`tools/noble-nld1-export/`](tools/noble-nld1-export/).
 - [`noble-pcc-core`](crates/noble-pcc-core/) (<!-- gen:loc.noble-pcc-core -->27,709<!-- /gen --> lines), an optional extension behind the `pvh-audit` feature that adds a Verus-verified page-table audit for PVH unikernel images.
 
@@ -194,8 +194,8 @@ The external verifier binaries are pinned by BLAKE3 in [`flake.nix`](flake.nix) 
 
 | Check | Result | Reproduce |
 |---|---|---|
-| Verus proofs of the `#![no_std]` core | 13,343 + 118 + 153 + 1,632 + 869 + 224 items verified, 0 errors; <!-- gen:verus.obligations-verified -->7,434/7,434<!-- /gen --> pinned obligations, <!-- gen:verus.spec-fns -->2,005<!-- /gen --> `spec_fns`, <!-- gen:verus.consts -->2,092<!-- /gen --> `pub const`s | `cargo xtask verify-verus` |
-| Lean 4.35 proofs | <!-- gen:lean.files -->286<!-- /gen --> `.lean` files; no `sorry`, `native_decide` or `bv_decide`; axioms limited to `propext`, `Classical.choice` and `Quot.sound` | `nix flake check --offline -L` |
+| Verus proofs of the `#![no_std]` core | 13,406 + 118 + 153 + 1,632 + 869 + 224 items verified, 0 errors; <!-- gen:verus.obligations-verified -->7,468/7,468<!-- /gen --> pinned obligations, <!-- gen:verus.spec-fns -->2,038<!-- /gen --> `spec_fns`, <!-- gen:verus.consts -->2,097<!-- /gen --> `pub const`s | `cargo xtask verify-verus` |
+| Lean 4.35 proofs | <!-- gen:lean.files -->288<!-- /gen --> `.lean` files; no `sorry`, `native_decide` or `bv_decide`; axioms limited to `propext`, `Classical.choice` and `Quot.sound` | `nix flake check --offline -L` |
 | Static TCB hygiene | 23/23 gates | `cargo xtask check-tcb-hygiene` |
 | Bare-metal build of the core | 7/7 gates | `cargo xtask check-zero-posix` |
 | Differential fuzzing across five verifiers | 250/250 cases, 0 divergences | `cargo xtask diff-fuzz-5-verifiers` |

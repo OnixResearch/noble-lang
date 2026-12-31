@@ -1,0 +1,502 @@
+// Noble v1.3.0 PVH Unikernel C-Shell Burn-Down: Verified VirtIO-Net RX/TX Batch Ring Dispatch.
+//
+// Compiles directly to a single <= 4 KiB W^X RX x86-64 page via `noble-lower`
+// (`compile_store_world_regalloc` & `compile_store_world_ssa_to_linked_elf`, 0 Clang, 0 C11)
+// and replaces C VirtIO ring layout/sizing math, RX/TX descriptor ownership & batch ring
+// dequeue/recycle/reclaim/submit, TX free-list stack management, and virtio_net_hdr framing
+// length/offset checks in `crates/noble-lower/src/unikernel_net.rs` behind
+// `#ifdef NOBLE_USE_VERIFIED_V13_KERNELS` at unconditional equal `UNIKERNEL_C_OPT_FLAG = "-O2"`.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   %rdi = %ring_st : buf.u8 (`@pre writable_const 0 4096`)
+//   %rsi = %io      : buf.u8 (`@pre writable_const 1 2048`)
+//   %rdx = %op      : i64
+//       0 = OP_RING_LAYOUT      (%arg = is_modern in {0,1}; io[0] = raw_qsz
+//                                -> io[16..48) = [qsz, desc_bytes, used_off, total_bytes])
+//       1 = OP_INIT_QUEUES      (%arg = hdr_len in {10,12}; io[0] = rx_qsz, io[8] = tx_qsz
+//                                -> io[16..32) = [n_rx, n_tx])
+//       2 = OP_RX_BATCH_DEQUEUE (%arg = max_batch 1..=16; io[0] = used_idx, io[64+8k] = (id:u32 | len<<32)
+//                                -> io[8..32) = [cnt, new_rx_last_used, rx_deq_tot],
+//                                   io[256+24k] = [id, pay_off, pay_len])
+//       3 = OP_RX_BATCH_RECYCLE (%arg = count 0..=16; io[64+8k] = desc_id
+//                                -> io[8..32) = [cnt, new_rx_avail_idx, rx_rec_tot],
+//                                   io[256+16k] = [avail_slot, desc_id])
+//       4 = OP_TX_PREP_SUBMIT   (%arg = frame_len; returns 1=ok, 0=full, <0=err;
+//                                -> io[0..48) = [desc_id, avail_slot, new_tx_avail_idx, hdr_len, total_len, tx_free_cnt])
+//       5 = OP_TX_BATCH_RECLAIM (%arg = max_batch 1..=16; io[0] = tx_used_idx, io[64+8k] = desc_id
+//                                -> io[8..40) = [cnt, new_tx_last_used, tx_free_cnt, tx_recl_tot])
+//       6 = OP_QUERY_TELEMETRY  (-> io[0..80) = [rx_last_used, rx_avail, tx_last_used, tx_avail, tx_free_cnt,
+//                                 rx_deq, rx_rec, tx_sub, tx_recl, rejects])
+//   %rcx = %arg     : i64
+@pre writable_const 0 4096
+@pre writable_const 1 2048
+fn os_pvh_virtio_dispatch_exec(buf.u8 %ring_st, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c3 = const 3
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c64 = const 64
+  %m16 = const 0xffff
+  %magic = const 0x5649525444535033
+
+  let mut %rc = -7
+
+  // ---------------- OP 0: OP_RING_LAYOUT ----------------
+  %is_op0 = i64.eq %op, %c0
+  if %is_op0 {
+    %rc = const -1
+    %raw_qsz = buf.load.u64 %io, %c0
+    %nz = i64.ne %raw_qsz, %c0
+    if %nz {
+      let mut %qsz = copy %raw_qsz
+      let mut %valid = copy %c1
+      %is_mod = i64.ne %arg, %c0
+      if %is_mod {
+        %gt_mod = i64.ugt %qsz, 256
+        if %gt_mod {
+          %qsz = const 256
+        }
+        let mut %p2 = copy %c1
+        for %s in 0..8 {
+          %nxt = i64.shl %p2, %c1
+          %fit = i64.ule %nxt, %qsz
+          if %fit {
+            %p2 = copy %nxt
+          }
+        }
+        %qsz = copy %p2
+      } else {
+        %qm1 = i64.sub %qsz, %c1
+        %pow2_chk = i64.and %qsz, %qm1
+        %is_pow2 = i64.eq %pow2_chk, %c0
+        %le_max = i64.ule %qsz, 1024
+        %valid = i64.and %is_pow2, %le_max
+      }
+      if %valid {
+        %desc_b = i64.shl %qsz, 4
+        %av_ring = i64.shl %qsz, %c1
+        %av_b = i64.add 6, %av_ring
+        %da = i64.add %desc_b, %av_b
+        %da_p = i64.add %da, 4095
+        %used_off = i64.and %da_p, 0xfffffffffffff000
+        %us_ring = i64.shl %qsz, %c3
+        %us_b = i64.add 6, %us_ring
+        %tot_b = i64.add %used_off, %us_b
+        %tot_ok = i64.ule %tot_b, 32768
+        if %tot_ok {
+          buf.store.u64 %io, %c16, %qsz
+          buf.store.u64 %io, %c24, %desc_b
+          buf.store.u64 %io, %c32, %used_off
+          buf.store.u64 %io, 40, %tot_b
+          %rc = copy %c0
+        }
+      }
+    }
+  }
+
+  // ---------------- OP 1: OP_INIT_QUEUES ----------------
+  %is_op1 = i64.eq %op, %c1
+  if %is_op1 {
+    %rc = const -1
+    %rx_qsz = buf.load.u64 %io, %c0
+    %tx_qsz = buf.load.u64 %io, %c8
+    %h_is10 = i64.eq %arg, 10
+    %h_is12 = i64.eq %arg, 12
+    %h_ok = i64.or %h_is10, %h_is12
+    %rx_nz = i64.ne %rx_qsz, %c0
+    %tx_nz = i64.ne %tx_qsz, %c0
+    %rx_m1 = i64.sub %rx_qsz, %c1
+    %tx_m1 = i64.sub %tx_qsz, %c1
+    %rx_and = i64.and %rx_qsz, %rx_m1
+    %tx_and = i64.and %tx_qsz, %tx_m1
+    %rx_p2 = i64.eq %rx_and, %c0
+    %tx_p2 = i64.eq %tx_and, %c0
+    %rx_le = i64.ule %rx_qsz, 1024
+    %tx_le = i64.ule %tx_qsz, 1024
+    %ok0 = i64.and %h_ok, %rx_nz
+    %ok1 = i64.and %ok0, %tx_nz
+    %ok2 = i64.and %ok1, %rx_p2
+    %ok3 = i64.and %ok2, %tx_p2
+    %ok4 = i64.and %ok3, %rx_le
+    %ok5 = i64.and %ok4, %tx_le
+    if %ok5 {
+      let mut %n_rx = copy %rx_qsz
+      %rx_gt = i64.ugt %n_rx, 256
+      if %rx_gt {
+        %n_rx = const 256
+      }
+      let mut %n_tx = copy %tx_qsz
+      %tx_gt = i64.ugt %n_tx, %c64
+      if %tx_gt {
+        %n_tx = copy %c64
+      }
+      for %zi in 0..16 {
+        %zo = i64.shl %zi, %c3
+        buf.store.u64 %ring_st, %zo, %c0
+      }
+      buf.store.u64 %ring_st, %c0, %magic
+      buf.store.u64 %ring_st, %c8, %rx_qsz
+      buf.store.u64 %ring_st, %c16, %tx_qsz
+      buf.store.u64 %ring_st, %c24, %arg
+      buf.store.u64 %ring_st, 40, %n_rx
+      buf.store.u64 %ring_st, %c64, %n_rx
+      buf.store.u64 %ring_st, 72, %n_tx
+      buf.store.u64 %ring_st, 80, %n_tx
+      for %i in 0..256 {
+        %is_dev = i64.ult %i, %n_rx
+        %ro_off = i64.add 128, %i
+        buf.store.u8 %ring_st, %ro_off, %is_dev
+        %to_off = i64.add 384, %i
+        buf.store.u8 %ring_st, %to_off, %c0
+      }
+      %nm1 = i64.sub %n_tx, %c1
+      for %j in 0..%n_tx {
+        %val = i64.sub %nm1, %j
+        %j2 = i64.shl %j, %c1
+        %fo = i64.add 640, %j2
+        buf.store.u16 %ring_st, %fo, %val
+      }
+      buf.store.u64 %io, %c16, %n_rx
+      buf.store.u64 %io, %c24, %n_tx
+      %rc = copy %c0
+    }
+  }
+
+  // ---------------- OPS 2..6 (require initialized magic) ----------------
+  %is_post = i64.uge %op, 2
+  %is_vp = i64.ule %op, 6
+  %do_post = i64.and %is_post, %is_vp
+  if %do_post {
+    %cur_magic = buf.load.u64 %ring_st, %c0
+    %init_ok = i64.eq %cur_magic, %magic
+    if %init_ok {
+      // ---- OP 2: OP_RX_BATCH_DEQUEUE ----
+      %is_op2 = i64.eq %op, 2
+      if %is_op2 {
+        %hdr_len = buf.load.u64 %ring_st, %c24
+        let mut %cur_last = buf.load.u64 %ring_st, %c32
+        %n_rx = buf.load.u64 %ring_st, %c64
+        %used_idx_raw = buf.load.u64 %io, %c0
+        %diff_raw = i64.sub %used_idx_raw, %cur_last
+        %pending = i64.and %diff_raw, %m16
+        let mut %cap = copy %arg
+        %cap_z = i64.eq %cap, %c0
+        %cap_gt = i64.ugt %cap, %c16
+        %cap_fix = i64.or %cap_z, %cap_gt
+        if %cap_fix {
+          %cap = copy %c16
+        }
+        let mut %want = copy %pending
+        %w_gt = i64.ugt %want, %cap
+        if %w_gt {
+          %want = copy %cap
+        }
+        let mut %deq = copy %c0
+        let mut %err = copy %c0
+        for %k in 0..%want {
+          %no_e = i64.eq %err, %c0
+          if %no_e {
+            %k8 = i64.shl %k, %c3
+            %in_off = i64.add %c64, %k8
+            %entry = buf.load.u64 %io, %in_off
+            %id = i64.and %entry, 0xffffffff
+            %tlen = i64.shr %entry, %c32
+            %id_ok = i64.ult %id, %n_rx
+            if %id_ok {
+              %ow_off = i64.add 128, %id
+              %ow = buf.load.u8 %ring_st, %ow_off
+              %ow_ok = i64.eq %ow, %c1
+              if %ow_ok {
+                %len_ok = i64.ule %tlen, 2048
+                if %len_ok {
+                  buf.store.u8 %ring_st, %ow_off, %c0
+                  %cl1 = i64.add %cur_last, %c1
+                  %cur_last = i64.and %cl1, %m16
+                  let mut %poff = copy %c0
+                  let mut %plen = copy %c0
+                  %has_pay = i64.ugt %tlen, %hdr_len
+                  if %has_pay {
+                    %poff = copy %hdr_len
+                    %plen = i64.sub %tlen, %hdr_len
+                  }
+                  %k24 = i64.mul %deq, %c24
+                  %o0 = i64.add 256, %k24
+                  %o1 = i64.add %o0, %c8
+                  %o2 = i64.add %o0, %c16
+                  buf.store.u64 %io, %o0, %id
+                  buf.store.u64 %io, %o1, %poff
+                  buf.store.u64 %io, %o2, %plen
+                  %deq = i64.add %deq, %c1
+                } else {
+                  %err = const -3
+                }
+              } else {
+                %err = const -2
+              }
+            } else {
+              %err = const -1
+            }
+          }
+        }
+        %rx_deq_tot = buf.load.u64 %ring_st, 88
+        %new_deq_tot = i64.add %rx_deq_tot, %deq
+        buf.store.u64 %ring_st, %c32, %cur_last
+        buf.store.u64 %ring_st, 88, %new_deq_tot
+        buf.store.u64 %io, %c8, %deq
+        buf.store.u64 %io, %c16, %cur_last
+        buf.store.u64 %io, %c24, %new_deq_tot
+        %has_err = i64.ne %err, %c0
+        if %has_err {
+          %rj = buf.load.u64 %ring_st, 120
+          %rj1 = i64.add %rj, %c1
+          buf.store.u64 %ring_st, 120, %rj1
+        }
+        %no_deq = i64.eq %deq, %c0
+        %ret_err = i64.and %has_err, %no_deq
+        if %ret_err {
+          %rc = copy %err
+        } else {
+          %rc = copy %deq
+        }
+      }
+
+      // ---- OP 3: OP_RX_BATCH_RECYCLE ----
+      %is_op3 = i64.eq %op, %c3
+      if %is_op3 {
+        %cnt_ok = i64.ule %arg, %c16
+        if %cnt_ok {
+          %rx_qsz = buf.load.u64 %ring_st, %c8
+          %rx_mask = i64.sub %rx_qsz, %c1
+          let mut %cur_av = buf.load.u64 %ring_st, 40
+          %n_rx = buf.load.u64 %ring_st, %c64
+          let mut %rec = copy %c0
+          let mut %err = copy %c0
+          for %k in 0..%arg {
+            %no_e = i64.eq %err, %c0
+            if %no_e {
+              %k8 = i64.shl %k, %c3
+              %in_off = i64.add %c64, %k8
+              %id = buf.load.u64 %io, %in_off
+              %id_ok = i64.ult %id, %n_rx
+              if %id_ok {
+                %ow_off = i64.add 128, %id
+                %ow = buf.load.u8 %ring_st, %ow_off
+                %ow_ok = i64.eq %ow, %c0
+                if %ow_ok {
+                  buf.store.u8 %ring_st, %ow_off, %c1
+                  %aslot = i64.and %cur_av, %rx_mask
+                  %av1 = i64.add %cur_av, %c1
+                  %cur_av = i64.and %av1, %m16
+                  %k16 = i64.shl %rec, 4
+                  %o0 = i64.add 256, %k16
+                  %o1 = i64.add %o0, %c8
+                  buf.store.u64 %io, %o0, %aslot
+                  buf.store.u64 %io, %o1, %id
+                  %rec = i64.add %rec, %c1
+                } else {
+                  %err = const -2
+                }
+              } else {
+                %err = const -1
+              }
+            }
+          }
+          %rx_rec_tot = buf.load.u64 %ring_st, 96
+          %new_rec_tot = i64.add %rx_rec_tot, %rec
+          buf.store.u64 %ring_st, 40, %cur_av
+          buf.store.u64 %ring_st, 96, %new_rec_tot
+          buf.store.u64 %io, %c8, %rec
+          buf.store.u64 %io, %c16, %cur_av
+          buf.store.u64 %io, %c24, %new_rec_tot
+          %has_err = i64.ne %err, %c0
+          if %has_err {
+            %rj = buf.load.u64 %ring_st, 120
+            %rj1 = i64.add %rj, %c1
+            buf.store.u64 %ring_st, 120, %rj1
+          }
+          %no_rec = i64.eq %rec, %c0
+          %ret_err = i64.and %has_err, %no_rec
+          if %ret_err {
+            %rc = copy %err
+          } else {
+            %rc = copy %rec
+          }
+        } else {
+          %rc = const -1
+        }
+      }
+
+      // ---- OP 4: OP_TX_PREP_SUBMIT ----
+      %is_op4 = i64.eq %op, 4
+      if %is_op4 {
+        %hdr_len = buf.load.u64 %ring_st, %c24
+        %max_pay = i64.sub 2048, %hdr_len
+        %len_nz = i64.ne %arg, %c0
+        %len_le = i64.ule %arg, %max_pay
+        %len_ok = i64.and %len_nz, %len_le
+        let mut %rj_inc = copy %c0
+        if %len_ok {
+          %tx_free_cnt = buf.load.u64 %ring_st, 80
+          %has_free = i64.ne %tx_free_cnt, %c0
+          if %has_free {
+            %n_tx = buf.load.u64 %ring_st, 72
+            %new_fc = i64.sub %tx_free_cnt, %c1
+            %fc2 = i64.shl %new_fc, %c1
+            %fo = i64.add 640, %fc2
+            %id = buf.load.u16 %ring_st, %fo
+            %id_ok = i64.ult %id, %n_tx
+            if %id_ok {
+              %ow_off = i64.add 384, %id
+              %ow = buf.load.u8 %ring_st, %ow_off
+              %ow_ok = i64.eq %ow, %c0
+              if %ow_ok {
+                buf.store.u8 %ring_st, %ow_off, %c1
+                %tx_qsz = buf.load.u64 %ring_st, %c16
+                %tx_avail = buf.load.u64 %ring_st, 56
+                %tx_mask = i64.sub %tx_qsz, %c1
+                %aslot = i64.and %tx_avail, %tx_mask
+                %tav1 = i64.add %tx_avail, %c1
+                %new_tav = i64.and %tav1, %m16
+                %tot_len = i64.add %hdr_len, %arg
+                %tx_sub_tot = buf.load.u64 %ring_st, 104
+                %new_sub = i64.add %tx_sub_tot, %c1
+                buf.store.u64 %ring_st, 56, %new_tav
+                buf.store.u64 %ring_st, 80, %new_fc
+                buf.store.u64 %ring_st, 104, %new_sub
+                buf.store.u64 %io, %c0, %id
+                buf.store.u64 %io, %c8, %aslot
+                buf.store.u64 %io, %c16, %new_tav
+                buf.store.u64 %io, %c24, %hdr_len
+                buf.store.u64 %io, %c32, %tot_len
+                buf.store.u64 %io, 40, %new_fc
+                %rc = copy %c1
+              } else {
+                %rj_inc = copy %c1
+                %rc = const -2
+              }
+            } else {
+              %rj_inc = copy %c1
+              %rc = const -1
+            }
+          } else {
+            %rc = copy %c0
+          }
+        } else {
+          %rj_inc = copy %c1
+          %rc = const -3
+        }
+        if %rj_inc {
+          %rj = buf.load.u64 %ring_st, 120
+          %rj1 = i64.add %rj, %c1
+          buf.store.u64 %ring_st, 120, %rj1
+        }
+      }
+
+      // ---- OP 5: OP_TX_BATCH_RECLAIM ----
+      %is_op5 = i64.eq %op, 5
+      if %is_op5 {
+        let mut %cur_last = buf.load.u64 %ring_st, 48
+        %n_tx = buf.load.u64 %ring_st, 72
+        let mut %cur_fc = buf.load.u64 %ring_st, 80
+        %used_idx_raw = buf.load.u64 %io, %c0
+        %diff_raw = i64.sub %used_idx_raw, %cur_last
+        %pending = i64.and %diff_raw, %m16
+        let mut %cap = copy %arg
+        %cap_z = i64.eq %cap, %c0
+        %cap_gt = i64.ugt %cap, %c16
+        %cap_fix = i64.or %cap_z, %cap_gt
+        if %cap_fix {
+          %cap = copy %c16
+        }
+        let mut %want = copy %pending
+        %w_gt = i64.ugt %want, %cap
+        if %w_gt {
+          %want = copy %cap
+        }
+        let mut %recl = copy %c0
+        let mut %err = copy %c0
+        for %k in 0..%want {
+          %no_e = i64.eq %err, %c0
+          if %no_e {
+            %k8 = i64.shl %k, %c3
+            %in_off = i64.add %c64, %k8
+            %id = buf.load.u64 %io, %in_off
+            %id_ok = i64.ult %id, %n_tx
+            if %id_ok {
+              %ow_off = i64.add 384, %id
+              %ow = buf.load.u8 %ring_st, %ow_off
+              %ow_ok = i64.eq %ow, %c1
+              if %ow_ok {
+                %fc_ok = i64.ult %cur_fc, %n_tx
+                if %fc_ok {
+                  buf.store.u8 %ring_st, %ow_off, %c0
+                  %fc2 = i64.shl %cur_fc, %c1
+                  %fo = i64.add 640, %fc2
+                  buf.store.u16 %ring_st, %fo, %id
+                  %cur_fc = i64.add %cur_fc, %c1
+                  %cl1 = i64.add %cur_last, %c1
+                  %cur_last = i64.and %cl1, %m16
+                  %recl = i64.add %recl, %c1
+                } else {
+                  %err = const -3
+                }
+              } else {
+                %err = const -2
+              }
+            } else {
+              %err = const -1
+            }
+          }
+        }
+        %tx_recl_tot = buf.load.u64 %ring_st, 112
+        %new_recl_tot = i64.add %tx_recl_tot, %recl
+        buf.store.u64 %ring_st, 48, %cur_last
+        buf.store.u64 %ring_st, 80, %cur_fc
+        buf.store.u64 %ring_st, 112, %new_recl_tot
+        buf.store.u64 %io, %c8, %recl
+        buf.store.u64 %io, %c16, %cur_last
+        buf.store.u64 %io, %c24, %cur_fc
+        buf.store.u64 %io, %c32, %new_recl_tot
+        %has_err = i64.ne %err, %c0
+        if %has_err {
+          %rj = buf.load.u64 %ring_st, 120
+          %rj1 = i64.add %rj, %c1
+          buf.store.u64 %ring_st, 120, %rj1
+        }
+        %no_recl = i64.eq %recl, %c0
+        %ret_err = i64.and %has_err, %no_recl
+        if %ret_err {
+          %rc = copy %err
+        } else {
+          %rc = copy %recl
+        }
+      }
+
+      // ---- OP 6: OP_QUERY_TELEMETRY ----
+      %is_op6 = i64.eq %op, 6
+      if %is_op6 {
+        for %qi in 0..4 {
+          %qo = i64.shl %qi, %c3
+          %qs = i64.add %c32, %qo
+          %qv = buf.load.u64 %ring_st, %qs
+          buf.store.u64 %io, %qo, %qv
+        }
+        for %qi2 in 0..6 {
+          %qo2 = i64.shl %qi2, %c3
+          %qs2 = i64.add 80, %qo2
+          %qd2 = i64.add %c32, %qo2
+          %qv2 = buf.load.u64 %ring_st, %qs2
+          buf.store.u64 %io, %qd2, %qv2
+        }
+        %rc = copy %c0
+      }
+    } else {
+      %rc = const -6
+    }
+  }
+
+  ret %rc
+}

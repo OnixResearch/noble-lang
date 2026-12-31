@@ -77,7 +77,8 @@ pub mod zk_air_emit;
 pub use noble_isa_lap;
 pub use noble_pcc::pcc_elf;
 pub use noble_ssa::{
-    affine_check, ir, nssa_call_ir, nssa_merkle, nssa_module, pcc_ssa, ssa_surface,
+    affine_check, effect_handlers, ir, lexical_borrow, nssa_call_ir, nssa_merkle, nssa_module,
+    par_split_mut, pcc_ssa, ssa_surface, structured_frontend,
 };
 
 pub mod adler32_avx512;

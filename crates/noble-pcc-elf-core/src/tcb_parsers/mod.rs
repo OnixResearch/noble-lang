@@ -7,6 +7,7 @@ pub mod bytearray_reflect_core;
 pub mod cap_trampoline_core;
 pub mod cic_ev_wc_core;
 pub mod cic_kernel_exec_core;
+pub mod cic_soundness_core;
 pub mod cic_typecheck_core;
 pub mod dag_cic_env_core;
 pub mod dag_cic_link_core;

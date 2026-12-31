@@ -4,6 +4,8 @@ This directory demonstrates both **first-class admitted `.npkg` v3 loading** and
 
 ## 1. First-Class Admitted `.npkg` v3 Loading (Recommended)
 
+- **Canonical Drop-In Packs (`noble-crypto.npkg`, `noble-parse.npkg`, `noble-db-kernels.npkg`):**
+  Every drop-in pack ships a keyless BLAKE3-pinned `pins/pinned-spec-manifest.json` (`noble-pinned-spec-manifest/v2`), a code-binding `pins/admission-policy.json` (`noble-npkg-v3-admission-policy/v1`), O(1) `ByteArrayRef` digest-binding reflexivity witnesses (`<500` CIC steps, `evidence_tier: "CODE_DIGEST_BOUND_ONLY"`), and C/Rust/Go/Bun bindings targeting `noble_npkg_open_admitted_v3`. Because `Eq c c` reflexivity deltas prove code-digest binding only (not semantic refinement), verifying a drop-in pack ALWAYS reports `admitted: false, spec_verified: false` and requires an explicit out-of-band `--base-closure-blake3 <64-hex>` pin (or `verify_dropin_pack_suite_with_out_of_band_pins` for out-of-band consumer pins/policy). Production `admitted: true, spec_verified: true` verification requires explicit out-of-band CLI trust anchors (`--require-admitted` with `--pubkey`/`--keyless-pins` + `--crypto-policy` + `--parse-policy`) over semantic refinement proofs — never silent in-bundle self-attestation.
 - **C99 (`demo.c` -> `noble_npkg_open_admitted()`):**
   Routes exclusively through `libnoble_verify_abi` (`noble_npkg_open_admitted_v3`), which executes:
   1. Unconditional `#![no_std]` `NoStdLeanKernel` CIC replay of 100% of embedded `NLD1` proofs,

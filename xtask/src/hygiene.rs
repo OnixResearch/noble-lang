@@ -351,8 +351,10 @@ const REQUIRED_LEAN_FILES: &[&str] = &[
     "verification/gpu-lower/proofs/NobleFullParserSymbolicStepProof.lean",
     "verification/gpu-lower/proofs/NobleNativeRefineExt4.lean",
     "verification/gpu-lower/proofs/NobleNativeRefineExt5.lean",
+    "verification/gpu-lower/proofs/NobleNativeRefineExt6.lean",
     "verification/gpu-lower/proofs/NobleByteArrayReflectSem.lean",
     "verification/gpu-lower/proofs/NobleCanonicalX86Sem.lean",
+    "verification/gpu-lower/proofs/NobleCanonicalIsaBase.lean",
     "verification/gpu-lower/proofs/NobleLexicalBorrowSound.lean",
     "verification/gpu-lower/proofs/NobleParSplitMutSound.lean",
 ];

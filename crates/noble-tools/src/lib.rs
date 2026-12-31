@@ -38,6 +38,7 @@ pub mod ucm_propagate_cli;
 pub mod ucm_prove_test_cli;
 pub mod valence_bridge;
 pub mod view;
+pub mod wasm_playground;
 pub mod wasm_uleb_check;
 pub mod workflow_cli;
 pub mod z3_contract_oracle;

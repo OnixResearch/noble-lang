@@ -482,13 +482,13 @@ fn verify_bundle_all_six_gates_pass_in_live_unadmitted_auth_only_and_nld1_dir_pr
         ..VerifyBundleOptions::default()
     })
     .expect("default live replay 6-gate verification must pass even with proofs/<lib>/ dirs");
-    assert_eq!(summary.gates_passed, 6);
-    assert_eq!(summary.mode, "live_replay");
-    assert!(!summary.admitted);
-    assert!(!summary.independent_kernel_verified);
-    assert!(!summary.run_unadmitted_demo);
-    assert_eq!(summary.crypto_exec_text_len, 12967);
-    assert_eq!(summary.parse_exec_text_len, 5368);
+    assert_eq!(summary.gates_passed(), 6);
+    assert_eq!(summary.mode(), "live_replay");
+    assert!(!summary.admitted());
+    assert!(!summary.independent_kernel_verified());
+    assert!(!summary.run_unadmitted_demo());
+    assert_eq!(summary.crypto_exec_text_len(), 12967);
+    assert_eq!(summary.parse_exec_text_len(), 5368);
 
     // 2. Live replay + --run-unadmitted-demo
     let summary_run = run_verify_bundle(&VerifyBundleOptions {
@@ -500,8 +500,8 @@ fn verify_bundle_all_six_gates_pass_in_live_unadmitted_auth_only_and_nld1_dir_pr
         ..VerifyBundleOptions::default()
     })
     .expect("--run-unadmitted-demo 6-gate verification must pass");
-    assert_eq!(summary_run.gates_passed, 6);
-    assert!(summary_run.run_unadmitted_demo);
+    assert_eq!(summary_run.gates_passed(), 6);
+    assert!(summary_run.run_unadmitted_demo());
 
     // 3. Explicit --allow-unreplayed-auth-only mode
     let summary_auth = run_verify_bundle(&VerifyBundleOptions {
@@ -512,8 +512,8 @@ fn verify_bundle_all_six_gates_pass_in_live_unadmitted_auth_only_and_nld1_dir_pr
         ..VerifyBundleOptions::default()
     })
     .expect("--allow-unreplayed-auth-only 6-gate verification must pass");
-    assert_eq!(summary_auth.gates_passed, 6);
-    assert_eq!(summary_auth.mode, "authenticated_unreplayed");
+    assert_eq!(summary_auth.gates_passed(), 6);
+    assert_eq!(summary_auth.mode(), "authenticated_unreplayed");
 
     // 4. End-to-end CLI invocation of `noble-pack verify-bundle --bundle-dir <DIR>`
     let pack_cli = PathBuf::from(env!("CARGO_BIN_EXE_noble-pack"));
@@ -619,10 +619,10 @@ fn verify_bundle_keyless_oob_pins_without_any_lms_pubkey_and_honest_banner() {
         ..VerifyBundleOptions::default()
     })
     .expect("dual-kernel keyless admitted verification must pass");
-    assert_eq!(summary_dual.gates_passed, 6);
-    assert!(summary_dual.admitted);
-    assert!(summary_dual.independent_kernel_verified);
-    assert_eq!(summary_dual.auth_mode, "pinned_spec_id_zero_key");
+    assert_eq!(summary_dual.gates_passed(), 6);
+    assert!(summary_dual.admitted());
+    assert!(summary_dual.independent_kernel_verified());
+    assert_eq!(summary_dual.auth_mode(), "pinned_spec_id_zero_key");
 }
 
 #[test]
@@ -1005,22 +1005,50 @@ fn resolve_admission_policies_enforces_prod_pubkey_and_rejects_tarball_auto_disc
         .expect_err("missing prod pubkey must fail closed");
     assert!(err_pk.contains("E_PRODUCTION_PUBKEY_REQUIRED"));
 
-    // Add a production root pubkey inside pins/ -> now requires admission policies.
+    // Add an in-bundle root pubkey & policies inside pins/ -> MUST STILL be rejected fail-closed
+    // (Audit1-C1: zero silent in-bundle trust-anchor fallback).
     fs::write(pins.join("root-h10x10-pubkey.json"), "{}").expect("write root pubkey");
-    let err_pol = resolve_admission_policies(&opts_req, dir.path())
-        .expect_err("missing policy files must fail closed");
-    assert!(err_pol.contains("E_ADMISSION_POLICY_REQUIRED"));
-
     let c_pol = pins.join("crypto-admission-policy.json");
     let p_pol = pins.join("parse-admission-policy.json");
     fs::write(&c_pol, "{}").expect("write crypto policy");
     fs::write(&p_pol, "{}").expect("write parse policy");
 
-    let (resolved_c, resolved_p) = resolve_admission_policies(&opts_req, dir.path())
-        .expect("auto-discover packaged policies for LMS root pubkey")
+    let err_in_bundle_pk = resolve_admission_policies(&opts_req, dir.path())
+        .expect_err("in-bundle root pubkey must not satisfy explicit --pubkey requirement");
+    assert!(err_in_bundle_pk.contains("E_PRODUCTION_PUBKEY_REQUIRED"));
+
+    // Explicit out-of-band CLI --pubkey + --crypto-policy + --parse-policy MUST succeed.
+    let oob_lms = TempDir::new("oob-lms-pol");
+    let oob_pk = oob_lms.path().join("root-h10x10-pubkey.json");
+    let oob_lms_c = oob_lms.path().join("crypto-policy.json");
+    let oob_lms_p = oob_lms.path().join("parse-policy.json");
+    fs::write(&oob_pk, "{}").expect("write oob pk");
+    fs::write(&oob_lms_c, "{}").expect("write oob c pol");
+    fs::write(&oob_lms_p, "{}").expect("write oob p pol");
+
+    let opts_lms_no_pol = VerifyBundleOptions {
+        bundle_dir: Some(dir.path().to_path_buf()),
+        require_admitted: true,
+        auth_mode: BundleAuthMode::LmsPubkey(oob_pk.clone()),
+        ..VerifyBundleOptions::default()
+    };
+    let err_pol = resolve_admission_policies(&opts_lms_no_pol, dir.path())
+        .expect_err("missing explicit policy files must fail closed even if pins/ has them");
+    assert!(err_pol.contains("E_ADMISSION_POLICY_REQUIRED"));
+
+    let opts_lms_explicit = VerifyBundleOptions {
+        bundle_dir: Some(dir.path().to_path_buf()),
+        require_admitted: true,
+        auth_mode: BundleAuthMode::LmsPubkey(oob_pk),
+        crypto_policy_json: Some(oob_lms_c.clone()),
+        parse_policy_json: Some(oob_lms_p.clone()),
+        ..VerifyBundleOptions::default()
+    };
+    let (resolved_c, resolved_p) = resolve_admission_policies(&opts_lms_explicit, dir.path())
+        .expect("explicit out-of-band LMS pubkey + policies must resolve")
         .expect("Some policies");
-    assert_eq!(resolved_c, c_pol);
-    assert_eq!(resolved_p, p_pol);
+    assert_eq!(resolved_c, oob_lms_c);
+    assert_eq!(resolved_p, oob_lms_p);
 
     // Keyless mode MUST NOT silently auto-discover in-tarball policies even when they exist!
     let oob = TempDir::new("oob-keyless-pol");
@@ -1777,4 +1805,98 @@ fn real_noble_witness_check_admitted_json_validates_under_single_and_dual_kernel
         .expect_err("SingleKernelNoStd must reject real dual-kernel JSON with ikv=true");
         assert!(err_single_on_real_dual.contains("E_BUNDLE_NOT_ADMITTED"));
     }
+}
+
+#[test]
+fn audit1_m6_rejects_level_gt_64_and_ambiguous_ast_keys() {
+    use noble_pack::verify_bundle::{parse_policy_level_json, parse_policy_stmt_ast_json};
+    use serde_json::json;
+
+    assert!(parse_policy_level_json(&json!(64u64), 0).is_ok());
+    assert!(parse_policy_level_json(&json!(65u64), 0).is_err());
+    assert!(parse_policy_level_json(&json!(9999u64), 0).is_err());
+    assert!(parse_policy_level_json(&json!({"succ": 0, "param": "u"}), 0).is_err());
+    assert!(parse_policy_stmt_ast_json(
+        &json!({"const": "A", "app": {"fn": {"const": "B"}, "arg": {"const": "C"}}}),
+        0
+    )
+    .is_err());
+    assert!(parse_policy_stmt_ast_json(&json!({"const": "A", "levels": "bad"}), 0).is_err());
+    assert!(parse_policy_stmt_ast_json(
+        &json!({"app": {"fn": {"const": "A"}, "arg": {"const": "B"}, "extra": 1}}),
+        0
+    )
+    .is_err());
+    assert!(parse_policy_stmt_ast_json(&json!({"sort": 65}), 0).is_err());
+}
+
+#[test]
+fn audit1_h6_duplicate_json_keys_and_private_workdir() {
+    use noble_pack::verify_bundle::parse_json_strict_str;
+
+    assert!(parse_json_strict_str("{\"a\":1,\"a\":2}", "dup").is_err());
+    assert!(parse_json_strict_str("{\"a\":1,\"b\":2}", "ok").is_ok());
+}
+
+#[test]
+fn audit1_c1_lms_admission_rejects_in_bundle_fallback() {
+    let wd = TempDir::new("audit1-c1-lms");
+    let pins = wd.path().join("pins");
+    fs::create_dir_all(&pins).expect("mkdir pins");
+    fs::write(pins.join("root-h10x10-pubkey.json"), "{}").expect("write root pk");
+    fs::write(pins.join("crypto-admission-policy.json"), "{}").expect("write cpol");
+    fs::write(pins.join("parse-admission-policy.json"), "{}").expect("write ppol");
+    let opts = VerifyBundleOptions {
+        bundle_dir: Some(wd.path().to_path_buf()),
+        require_admitted: true,
+        ..VerifyBundleOptions::default()
+    };
+    let err = resolve_admission_policies(&opts, wd.path())
+        .expect_err("must reject silent in-bundle root-h10x10-pubkey.json fallback");
+    assert!(err.contains("E_PRODUCTION_PUBKEY_REQUIRED"), "err={err}");
+}
+
+#[test]
+fn audit1_c1_dropin_pack_rejects_ignored_flags_and_unpinned_base() {
+    let wd = TempDir::new("audit1-c1-dropin");
+    let pins = wd.path().join("pins");
+    fs::create_dir_all(&pins).expect("mkdir pins");
+    fs::write(pins.join("admission-policy.json"), "{}").expect("write pol");
+
+    let opts_pk = VerifyBundleOptions {
+        bundle_dir: Some(wd.path().to_path_buf()),
+        auth_mode: BundleAuthMode::LmsPubkey(wd.path().join("pk.json")),
+        ..VerifyBundleOptions::default()
+    };
+    let err_pk =
+        run_verify_bundle(&opts_pk).expect_err("must not silently ignore --pubkey on drop-in pack");
+    assert!(
+        err_pk.contains("E_VERIFY_BUNDLE_POLICY_CONFLICT"),
+        "err={err_pk}"
+    );
+
+    let opts_cr = VerifyBundleOptions {
+        bundle_dir: Some(wd.path().to_path_buf()),
+        replay_kernel_mode: BundleReplayKernelMode::DualKernelConRon {
+            con_ron_bin: wd.path().join("con-ron"),
+        },
+        ..VerifyBundleOptions::default()
+    };
+    let err_cr = run_verify_bundle(&opts_cr)
+        .expect_err("must not silently ignore --require-con-ron on drop-in pack");
+    assert!(
+        err_cr.contains("E_VERIFY_BUNDLE_POLICY_CONFLICT"),
+        "err={err_cr}"
+    );
+
+    let opts_unpinned = VerifyBundleOptions {
+        bundle_dir: Some(wd.path().to_path_buf()),
+        ..VerifyBundleOptions::default()
+    };
+    let err_pin = run_verify_bundle(&opts_unpinned)
+        .expect_err("must reject unpinned drop-in pack without --base-closure-blake3");
+    assert!(
+        err_pin.contains("E_NPKG_V3_BASE_CLOSURE_PIN_REQUIRED"),
+        "err={err_pin}"
+    );
 }

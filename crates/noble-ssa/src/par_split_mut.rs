@@ -10,7 +10,12 @@ use std::thread;
 
 use serde::Serialize;
 
+use crate::flat_eval::{eval_store_world_ast_flat_regions, parse_store_world_ast, FlatMemRegion};
 use crate::ir::blake3_domain;
+use crate::nssa_call_ir::CalleeRegistry;
+use crate::nssa_store_world_ir::{parse_store_world_ssa, StoreWorldEntryPre, WritableTableExtent};
+use crate::structured_frontend::ParSplitNativeDispatchPlan;
+use crate::sw_merkle_bridge::hash_store_world_as_merkle_v2;
 
 /// Canonical BLAKE3 domain tag for sealed disjoint partition plans.
 pub const PAR_SPLIT_PARTITION_DOMAIN: &str = "noble-par-split-partition/v1";
@@ -26,6 +31,9 @@ pub const PAR_SPLIT_OUTPUT_DOMAIN: &str = "noble-par-split-output/v1";
 
 /// Canonical BLAKE3 domain tag for checked `par_split_mut` surface ASTs.
 pub const PAR_SPLIT_AST_DOMAIN: &str = "noble-par-split-ast/v1";
+
+/// Canonical BLAKE3 domain tag for verified multi-worker `.nssa` dispatch plans.
+pub const PAR_SPLIT_NATIVE_DISPATCH_DOMAIN: &str = "noble-par-split-native-dispatch/v1";
 
 /// Maximum permitted chunks in a single disjoint partition plan.
 pub const MAX_PAR_CHUNKS: usize = 4096;
@@ -1624,4 +1632,448 @@ pub fn parse_and_check_par_split_mut_with_len(
 ) -> Result<CheckedParSplitAst, ParSplitError> {
     let parsed = parse_par_split_raw(source)?;
     check_parsed_par_split(parsed, Some(total_len))
+}
+
+// ============================================================================
+// Multi-Worker `.nssa` Disjoint Partition Validation & Deterministic Dispatch
+// ============================================================================
+
+/// Sealed validated worker `.nssa` entrypoint bound to a strictly disjoint chunk `[offset, offset + len)`.
+///
+/// External callers cannot construct or forge this type directly:
+///
+/// ```compile_fail,E0451
+/// use noble_ssa::par_split_mut::NativeWorkerDispatchEntry;
+/// let _forged = NativeWorkerDispatchEntry {
+///     worker_index: 0,
+///     fn_name: String::from("forged"),
+///     offset: 0,
+///     len: 32,
+///     nssa_source: String::new(),
+///     ssa_blake3: String::new(),
+///     merkle_blake3: String::new(),
+/// };
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NativeWorkerDispatchEntry {
+    worker_index: usize,
+    fn_name: String,
+    offset: usize,
+    len: usize,
+    nssa_source: String,
+    ssa_blake3: String,
+    merkle_blake3: String,
+}
+
+impl NativeWorkerDispatchEntry {
+    pub const fn worker_index(&self) -> usize {
+        self.worker_index
+    }
+
+    pub fn fn_name(&self) -> &str {
+        &self.fn_name
+    }
+
+    pub const fn offset(&self) -> usize {
+        self.offset
+    }
+
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn nssa_source(&self) -> &str {
+        &self.nssa_source
+    }
+
+    pub fn ssa_blake3(&self) -> &str {
+        &self.ssa_blake3
+    }
+
+    pub fn merkle_blake3(&self) -> &str {
+        &self.merkle_blake3
+    }
+}
+
+/// Sealed multi-worker `.nssa` disjoint dispatch plan minted ONLY after validating exact-cover
+/// non-overlapping partition offsets, StoreWorld `.nssa` round-trip parsing, and per-worker
+/// `@pre writable_const 0 <= chunk_len` bounds.
+///
+/// External callers cannot construct or forge this type directly:
+///
+/// ```compile_fail,E0451
+/// use noble_ssa::par_split_mut::{DisjointPartitionPlan, VerifiedNativeDispatchPlan};
+/// let _forged = VerifiedNativeDispatchPlan {
+///     total_len: 64,
+///     partition: DisjointPartitionPlan::uniform_chunks(64, 32).unwrap(),
+///     workers: Vec::new(),
+///     dispatch_blake3: String::new(),
+///     execution_admitted: true,
+///     admitted: true,
+/// };
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VerifiedNativeDispatchPlan {
+    total_len: usize,
+    partition: DisjointPartitionPlan,
+    workers: Vec<NativeWorkerDispatchEntry>,
+    dispatch_blake3: String,
+    execution_admitted: bool,
+    admitted: bool,
+}
+
+impl VerifiedNativeDispatchPlan {
+    /// Validate an ordered slice of `(expected_fn_name, offset, len, worker_nssa_source)` entries
+    /// covering `[0, total_len)` with zero overlaps, zero gaps, and verified per-worker StoreWorld
+    /// `@pre writable_const` bounds.
+    pub fn from_native_workers(
+        total_len: usize,
+        raw_workers: &[(&str, usize, usize, &str)],
+    ) -> Result<Self, ParSplitError> {
+        if total_len == 0 || raw_workers.is_empty() {
+            return Err(ParSplitError::new(
+                ParSplitErrorCode::EmptyPartition,
+                "native worker dispatch requires non-zero total_len and at least one worker",
+            ));
+        }
+        if raw_workers.len() > MAX_PAR_CHUNKS {
+            return Err(ParSplitError::new(
+                ParSplitErrorCode::TooManyChunks,
+                format!(
+                    "worker count {} exceeds MAX_PAR_CHUNKS ({MAX_PAR_CHUNKS})",
+                    raw_workers.len()
+                ),
+            ));
+        }
+
+        let registry = CalleeRegistry::with_builtin_proved_kernels();
+        let mut cursor: usize = 0;
+        let mut lengths: Vec<usize> = Vec::with_capacity(raw_workers.len());
+        let mut entries: Vec<NativeWorkerDispatchEntry> = Vec::with_capacity(raw_workers.len());
+
+        for (worker_index, &(expected_fn, offset, len, nssa_src)) in raw_workers.iter().enumerate()
+        {
+            if offset != cursor {
+                return Err(ParSplitError::new(
+                    ParSplitErrorCode::LenMismatch,
+                    format!(
+                        "worker {worker_index} (`{expected_fn}`) starts at offset {offset}, expected contiguous non-overlapping offset {cursor}"
+                    ),
+                ));
+            }
+            let next_cursor = cursor.checked_add(len).ok_or_else(|| {
+                ParSplitError::new(
+                    ParSplitErrorCode::Overflow,
+                    format!("worker {worker_index} (`{expected_fn}`) offset + len overflows usize"),
+                )
+            })?;
+            let parsed = parse_store_world_ssa(nssa_src, &registry).map_err(|e| {
+                ParSplitError::new(
+                    ParSplitErrorCode::Syntax,
+                    format!(
+                        "worker {worker_index} (`{expected_fn}`) .nssa parse failed ({}): {}",
+                        e.code, e.message
+                    ),
+                )
+            })?;
+            if parsed.fn_name() != expected_fn {
+                return Err(ParSplitError::new(
+                    ParSplitErrorCode::Syntax,
+                    format!(
+                        "worker {worker_index} expected fn `{expected_fn}`, parsed `{}`",
+                        parsed.fn_name()
+                    ),
+                ));
+            }
+            if parsed.arity() == 0 {
+                return Err(ParSplitError::new(
+                    ParSplitErrorCode::Syntax,
+                    format!("worker {worker_index} (`{expected_fn}`) must take buffer param 0"),
+                ));
+            }
+            let len_u64 = u64::try_from(len).map_err(|_| {
+                ParSplitError::new(ParSplitErrorCode::Overflow, "worker len exceeds u64")
+            })?;
+            let StoreWorldEntryPre {
+                readable_const,
+                writable_const,
+                readable_slices,
+                writable_tables,
+                arg_bounds: _,
+                has_world_token: _,
+            } = parsed.entry_pre();
+            if writable_const.len() != 1 {
+                return Err(ParSplitError::new(
+                    ParSplitErrorCode::AccessOob,
+                    format!(
+                        "worker {worker_index} (`{expected_fn}`) must declare exactly one `@pre writable_const 0 {len_u64}`, found {} entries",
+                        writable_const.len()
+                    ),
+                ));
+            }
+            let (wc_arg, wc_len) = writable_const[0];
+            if wc_arg != 0 || wc_len != len_u64 {
+                return Err(ParSplitError::new(
+                    ParSplitErrorCode::AccessOob,
+                    format!(
+                        "worker {worker_index} (`{expected_fn}`) declares \
+                         `@pre writable_const {wc_arg} {wc_len}`, expected exact \
+                         `@pre writable_const 0 {len_u64}`"
+                    ),
+                ));
+            }
+            for &(rc_arg, rc_len) in readable_const {
+                if rc_arg != 0 || rc_len > len_u64 {
+                    return Err(ParSplitError::new(
+                        ParSplitErrorCode::AccessOob,
+                        format!(
+                            "worker {worker_index} (`{expected_fn}`) `@pre readable_const \
+                             {rc_arg} {rc_len}` widens access beyond arg 0 chunk len {len_u64}"
+                        ),
+                    ));
+                }
+            }
+            for &(rs_ptr, _rs_len, rs_max) in readable_slices {
+                if rs_ptr != 0 || rs_max > len_u64 {
+                    return Err(ParSplitError::new(
+                        ParSplitErrorCode::AccessOob,
+                        format!(
+                            "worker {worker_index} (`{expected_fn}`) `@pre readable_slice \
+                             {rs_ptr} _ {rs_max}` widens access beyond arg 0 chunk len {len_u64}"
+                        ),
+                    ));
+                }
+            }
+            for wt in writable_tables {
+                let WritableTableExtent {
+                    ptr_arg,
+                    cap_arg: _,
+                    elem_stride,
+                    max_cap,
+                } = *wt;
+                let span_exceeds = elem_stride
+                    .checked_mul(max_cap)
+                    .is_none_or(|span| span > len_u64);
+                if ptr_arg != 0 || span_exceeds {
+                    return Err(ParSplitError::new(
+                        ParSplitErrorCode::AccessOob,
+                        format!(
+                            "worker {worker_index} (`{expected_fn}`) `@pre writable_table \
+                             {ptr_arg} _ {elem_stride} {max_cap}` widens access beyond \
+                             arg 0 chunk len {len_u64}"
+                        ),
+                    ));
+                }
+            }
+            let merkle = hash_store_world_as_merkle_v2(&parsed).map_err(|e| {
+                ParSplitError::new(
+                    ParSplitErrorCode::Syntax,
+                    format!(
+                        "worker {worker_index} (`{expected_fn}`) Merkle hash failed ({}): {}",
+                        e.code, e.message
+                    ),
+                )
+            })?;
+
+            entries.push(NativeWorkerDispatchEntry {
+                worker_index,
+                fn_name: expected_fn.to_string(),
+                offset,
+                len,
+                nssa_source: nssa_src.to_string(),
+                ssa_blake3: parsed.ssa_blake3().to_string(),
+                merkle_blake3: merkle.merkle_blake3.as_str().to_string(),
+            });
+            lengths.push(len);
+            cursor = next_cursor;
+        }
+
+        if cursor != total_len {
+            return Err(ParSplitError::new(
+                ParSplitErrorCode::LenMismatch,
+                format!("worker extents sum to {cursor}, expected total_len {total_len}"),
+            ));
+        }
+
+        let partition = DisjointPartitionPlan::from_chunk_lengths(total_len, &lengths)?;
+        let execution_admitted = false;
+        let admitted = false;
+        let dispatch_blake3 = compute_native_dispatch_digest(
+            total_len,
+            partition.partition_blake3(),
+            &entries,
+            execution_admitted,
+            admitted,
+        )?;
+        Ok(Self {
+            total_len,
+            partition,
+            workers: entries,
+            dispatch_blake3,
+            execution_admitted,
+            admitted,
+        })
+    }
+
+    /// Validate and lift a [`ParSplitNativeDispatchPlan`] produced by `structured_frontend` into a
+    /// [`VerifiedNativeDispatchPlan`], cross-checking every worker `.nssa` digest and chunk bound.
+    pub fn from_structured_plan(plan: &ParSplitNativeDispatchPlan) -> Result<Self, ParSplitError> {
+        let total_len = usize::try_from(plan.total_len()).map_err(|_| {
+            ParSplitError::new(
+                ParSplitErrorCode::Overflow,
+                "plan total_len overflows usize",
+            )
+        })?;
+        let left_offset = usize::try_from(plan.left_offset()).map_err(|_| {
+            ParSplitError::new(ParSplitErrorCode::Overflow, "left_offset overflows usize")
+        })?;
+        let left_len = usize::try_from(plan.left_len()).map_err(|_| {
+            ParSplitError::new(ParSplitErrorCode::Overflow, "left_len overflows usize")
+        })?;
+        let right_offset = usize::try_from(plan.right_offset()).map_err(|_| {
+            ParSplitError::new(ParSplitErrorCode::Overflow, "right_offset overflows usize")
+        })?;
+        let right_len = usize::try_from(plan.right_len()).map_err(|_| {
+            ParSplitError::new(ParSplitErrorCode::Overflow, "right_len overflows usize")
+        })?;
+
+        let raw_workers = [
+            (
+                plan.left_worker_fn(),
+                left_offset,
+                left_len,
+                plan.left_worker_nssa(),
+            ),
+            (
+                plan.right_worker_fn(),
+                right_offset,
+                right_len,
+                plan.right_worker_nssa(),
+            ),
+        ];
+        let verified = Self::from_native_workers(total_len, &raw_workers)?;
+        if verified.workers[0].ssa_blake3 != plan.left_ssa_blake3().as_str()
+            || verified.workers[0].merkle_blake3 != plan.left_merkle_blake3().as_str()
+            || verified.workers[1].ssa_blake3 != plan.right_ssa_blake3().as_str()
+            || verified.workers[1].merkle_blake3 != plan.right_merkle_blake3().as_str()
+        {
+            return Err(ParSplitError::new(
+                ParSplitErrorCode::Syntax,
+                "worker .nssa BLAKE3 digest disagrees with structured ParSplitNativeDispatchPlan",
+            ));
+        }
+        Ok(verified)
+    }
+
+    pub const fn total_len(&self) -> usize {
+        self.total_len
+    }
+
+    pub const fn partition(&self) -> &DisjointPartitionPlan {
+        &self.partition
+    }
+
+    pub fn workers(&self) -> &[NativeWorkerDispatchEntry] {
+        &self.workers
+    }
+
+    pub fn dispatch_blake3(&self) -> &str {
+        &self.dispatch_blake3
+    }
+
+    pub const fn execution_admitted(&self) -> bool {
+        self.execution_admitted
+    }
+
+    pub const fn admitted(&self) -> bool {
+        self.admitted
+    }
+}
+
+fn compute_native_dispatch_digest(
+    total_len: usize,
+    partition_blake3: &str,
+    workers: &[NativeWorkerDispatchEntry],
+    execution_admitted: bool,
+    admitted: bool,
+) -> Result<String, ParSplitError> {
+    let mut payload = Vec::new();
+    push_usize_le(&mut payload, total_len)?;
+    push_str_lp(&mut payload, partition_blake3)?;
+    push_usize_le(&mut payload, workers.len())?;
+    for w in workers {
+        let NativeWorkerDispatchEntry {
+            worker_index,
+            fn_name,
+            offset,
+            len,
+            nssa_source: _,
+            ssa_blake3,
+            merkle_blake3,
+        } = w;
+        push_usize_le(&mut payload, *worker_index)?;
+        push_str_lp(&mut payload, fn_name)?;
+        push_usize_le(&mut payload, *offset)?;
+        push_usize_le(&mut payload, *len)?;
+        push_str_lp(&mut payload, ssa_blake3)?;
+        push_str_lp(&mut payload, merkle_blake3)?;
+    }
+    payload.push(u8::from(execution_admitted));
+    payload.push(u8::from(admitted));
+    Ok(blake3_domain(PAR_SPLIT_NATIVE_DISPATCH_DOMAIN, &payload))
+}
+
+fn fnv1a_slice_with_ret(ret_val: u64, slice: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ ret_val;
+    for &b in slice {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Deterministically execute a [`VerifiedNativeDispatchPlan`] across strictly disjoint `&mut [u8]`
+/// chunks of `buf` under any [`ParSplitSchedule`], preserving bit-for-bit 4-schedule invariance
+/// (`Sequential == ChaosReverse == ChaosDeterministicShuffle == ScopedThreads`).
+pub fn execute_native_worker_dispatch(
+    buf: &mut [u8],
+    plan: &VerifiedNativeDispatchPlan,
+    extra_scalar_args: &[u64],
+    schedule: ParSplitSchedule,
+) -> Result<ParSplitMutReceipt, ParSplitError> {
+    let mut parsed_asts = Vec::with_capacity(plan.workers().len());
+    for worker in plan.workers() {
+        let ast = parse_store_world_ast(worker.nssa_source()).map_err(|e| {
+            ParSplitError::kernel_failed(
+                worker.worker_index(),
+                format!("flat_eval AST parse failed: {e}"),
+            )
+        })?;
+        parsed_asts.push(ast);
+    }
+
+    let base_addr: u64 = 0x1_0000;
+    let max_steps: u64 = 1 << 20;
+    execute_par_split_mut(buf, plan.partition(), schedule, |chunk_idx, slice| {
+        let ast = parsed_asts.get(chunk_idx).ok_or_else(|| {
+            ParSplitError::kernel_failed(chunk_idx, "missing parsed worker AST for chunk")
+        })?;
+        let mut regions = [FlatMemRegion::writable(base_addr, slice.to_vec())];
+        let mut args = Vec::with_capacity(1 + extra_scalar_args.len());
+        args.push(base_addr);
+        args.extend_from_slice(extra_scalar_args);
+        let ret_val = eval_store_world_ast_flat_regions(ast, &args, &mut regions, max_steps)
+            .map_err(|e| {
+                ParSplitError::kernel_failed(
+                    chunk_idx,
+                    format!("worker `{}` flat_eval failed: {e}", ast.fn_name()),
+                )
+            })?;
+        slice.copy_from_slice(&regions[0].bytes);
+        Ok(fnv1a_slice_with_ret(ret_val, slice))
+    })
 }

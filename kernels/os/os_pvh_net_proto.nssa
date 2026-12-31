@@ -1,0 +1,974 @@
+// Noble v1.3.0 PVH Unikernel C-Shell Burn-Down: Verified Ethernet/ARP/IPv4/ICMP/TCP Protocol Engine.
+//
+// Compiles directly to <= 8 KiB (2 x 4 KiB W^X RX pages) via `noble-lower`
+// (`compile_store_world_regalloc` & `compile_store_world_ssa_to_linked_elf`, 0 Clang, 0 C11)
+// and replaces C Ethernet/ARP/IPv4/ICMP/TCP ingress parsing, RFC 1071 checksum validation,
+// TCP MSS option parsing, 8-slot TCP connection table & RFC 793 state transitions, and
+// ARP/ICMP/TCP reply-header construction in `crates/noble-lower/src/unikernel_net.rs` behind
+// `#ifdef NOBLE_USE_VERIFIED_V13_KERNELS` at unconditional equal `UNIKERNEL_C_OPT_FLAG = "-O2"`.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   %rdi = %state : buf.u8 (`@pre writable_const 0 4096`)
+//   %rsi = %io    : buf.u8 (`@pre writable_const 1 4096`)
+//   %rdx = %op    : i64
+//       0 = OP_INIT             (io[0]=our_mac48, io[8]=our_ip32, io[16]=listen_port)
+//       1 = OP_INGEST_ETH_FRAME (%arg=frame_len; RX frame in io[64..64+frame_len);
+//                                outputs io[0..56) = [tx_len, action, conn_id, app_off, app_len, rx_flags_mss, tx_kind];
+//                                TX wire frame (if action==1 or 4) written to io[2048..2048+tx_len))
+//       2 = OP_BUILD_TCP_TX     (%arg=payload_len <= 1400; payload at io[2102..2102+payload_len);
+//                                io[16]=conn_id, io[24]=ctrl (bit1=is_last, bit2=send_fin, bit3=rx_had_fin);
+//                                builds complete Eth+IPv4+TCP+cksums into io[2048..2048+eth_tot); returns eth_tot)
+//       3 = OP_BUILD_GRAT_ARP   (builds 42 B gratuitous ARP request into io[2048..2090); returns 42)
+//       4 = OP_COUNT_OPEN_CONNS (returns count of non-CLOSED TCP slots 0..8)
+//   %rcx = %arg   : i64
+@pre writable_const 0 4096
+@pre writable_const 1 4096
+fn os_pvh_net_proto_exec(buf.u8 %state, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c4 = const 4
+  %c6 = const 6
+  %c8 = const 8
+  %c14 = const 14
+  %c16 = const 16
+  %c20 = const 20
+  %c24 = const 24
+  %c32 = const 32
+  %c34 = const 34
+  %c40 = const 40
+  %c48 = const 48
+  %c64 = const 64
+  %m16 = const 0xffff
+  %m32 = const 0xffffffff
+  %tx_base = i64.add %io, 2048
+  %rx_base = i64.add %io, %c64
+
+  let mut %rc = -2
+  // emit_kind: 0=none, 1=ARP(tx_flags=oper), 2=ICMP(tx_plen=icmp_len), 3=TCP
+  let mut %emit_kind = copy %c0
+  let mut %tx_dmac = copy %c0
+  let mut %tx_dip = copy %c0
+  let mut %tx_dport = copy %c0
+  let mut %tx_seq = copy %c0
+  let mut %tx_ack = copy %c0
+  let mut %tx_flags = copy %c0
+  let mut %tx_win = copy %m16
+  let mut %tx_mss_opt = copy %c0
+  let mut %tx_plen = copy %c0
+
+  // ---------------- OP 0: OP_INIT ----------------
+  %is_op0 = i64.eq %op, %c0
+  if %is_op0 {
+    %mac = buf.load.u64 %io, %c0
+    %ip = buf.load.u64 %io, %c8
+    %lport0 = buf.load.u64 %io, %c16
+    buf.store.u64 %state, %c0, %mac
+    buf.store.u64 %state, %c8, %ip
+    buf.store.u64 %state, %c16, %lport0
+    buf.store.u64 %state, %c24, 0x10203040
+    buf.store.u64 %state, %c32, %c1
+    buf.store.u64 %state, %c40, %c0
+    buf.store.u64 %state, %c48, %c0
+    buf.store.u64 %state, 56, %c0
+    for %i in 0..64 {
+      %wo = i64.shl %i, 3
+      %wo2 = i64.add %c64, %wo
+      buf.store.u64 %state, %wo2, %c0
+    }
+    %rc = copy %c0
+  }
+
+  %our_mac = buf.load.u64 %state, %c0
+  %our_ip = buf.load.u64 %state, %c8
+  %lport = buf.load.u64 %state, %c16
+
+  // ---------------- OP 1: OP_INGEST_ETH_FRAME ----------------
+  %is_op1 = i64.eq %op, %c1
+  if %is_op1 {
+    %rc = copy %c0
+    for %zi in 0..7 {
+      %zo = i64.shl %zi, 3
+      buf.store.u64 %io, %zo, %c0
+    }
+    %flen_lo = i64.uge %arg, %c14
+    %flen_hi = i64.ule %arg, 1536
+    %flen_ok = i64.and %flen_lo, %flen_hi
+    let mut %bad_inc = copy %c0
+    let mut %l4_proto = copy %c0
+    let mut %l4_off = copy %c0
+    let mut %l4_len = copy %c0
+    let mut %smac = copy %c0
+    let mut %sip = copy %c0
+
+    if %flen_ok {
+      %rxf = buf.load.u64 %state, %c40
+      %rxf1 = i64.add %rxf, %c1
+      buf.store.u64 %state, %c40, %rxf1
+
+      %dm_hi = buf.load_be.u32 %rx_base, %c0
+      %dm_lo = buf.load_be.u16 %rx_base, %c4
+      %dm_s = i64.shl %dm_hi, %c16
+      %dmac = i64.or %dm_s, %dm_lo
+      %sm_hi = buf.load_be.u32 %rx_base, %c6
+      %sm_lo = buf.load_be.u16 %rx_base, 10
+      %sm_s = i64.shl %sm_hi, %c16
+      %smac = i64.or %sm_s, %sm_lo
+      %et = buf.load_be.u16 %rx_base, 12
+
+      %for_us = i64.eq %dmac, %our_mac
+      %for_bc = i64.eq %dmac, 0xffffffffffff
+      %mac_ok = i64.or %for_us, %for_bc
+      if %mac_ok {
+        // ---- ARP (0x0806) ----
+        %is_arp = i64.eq %et, 0x0806
+        if %is_arp {
+          %arp_ok = i64.uge %arg, 42
+          if %arp_ok {
+            %ht = buf.load_be.u16 %rx_base, %c14
+            %pt = buf.load_be.u16 %rx_base, %c16
+            %hl = buf.load.u8 %rx_base, 18
+            %pl = buf.load.u8 %rx_base, 19
+            %oper = buf.load_be.u16 %rx_base, %c20
+            %tpa = buf.load_be.u32 %rx_base, 38
+            %a0 = i64.eq %ht, %c1
+            %a1 = i64.eq %pt, 0x0800
+            %a2 = i64.eq %hl, %c6
+            %a3 = i64.eq %pl, %c4
+            %a4 = i64.eq %oper, %c1
+            %a5 = i64.eq %tpa, %our_ip
+            %aa = i64.and %a0, %a1
+            %ab = i64.and %a2, %a3
+            %ac = i64.and %a4, %a5
+            %ad = i64.and %aa, %ab
+            %a_all = i64.and %ad, %ac
+            if %a_all {
+              %sha_hi = buf.load_be.u32 %rx_base, 22
+              %sha_lo = buf.load_be.u16 %rx_base, 26
+              %sha_s = i64.shl %sha_hi, %c16
+              %tx_dmac = i64.or %sha_s, %sha_lo
+              %tx_dip = buf.load_be.u32 %rx_base, 28
+              %tx_flags = copy %c2
+              %emit_kind = copy %c1
+              buf.store.u64 %io, %c8, %c1
+              buf.store.u64 %io, %c48, %c1
+              %rc = copy %c1
+            }
+          } else {
+            %bad_inc = copy %c1
+          }
+        }
+
+        // ---- IPv4 (0x0800) ----
+        %is_ip = i64.eq %et, 0x0800
+        if %is_ip {
+          %ip_min = i64.uge %arg, %c34
+          if %ip_min {
+            %vi = buf.load.u8 %rx_base, %c14
+            %ver = i64.shr %vi, %c4
+            %ihl_n = i64.and %vi, 15
+            %ihl = i64.shl %ihl_n, %c2
+            %tot = buf.load_be.u16 %rx_base, %c16
+            %ff = buf.load_be.u16 %rx_base, %c20
+            %proto = buf.load.u8 %rx_base, 23
+            %sip = buf.load_be.u32 %rx_base, 26
+            %dip = buf.load_be.u32 %rx_base, 30
+            %v_ok = i64.eq %ver, %c4
+            %ihl_ok = i64.uge %ihl, %c20
+            %tot_ge = i64.uge %tot, %ihl
+            %end_ip = i64.add %c14, %tot
+            %end_ok = i64.ule %end_ip, %arg
+            %ff_m = i64.and %ff, 0x3fff
+            %no_frag = i64.eq %ff_m, %c0
+            %ip0 = i64.and %v_ok, %ihl_ok
+            %ip1 = i64.and %tot_ge, %end_ok
+            %ip2 = i64.and %ip0, %ip1
+            %ip_ok = i64.and %ip2, %no_frag
+            if %ip_ok {
+              let mut %ics = copy %c0
+              %ipairs = i64.shr %ihl, %c1
+              for %ii in 0..%ipairs {
+                %i2 = i64.shl %ii, %c1
+                %ioff = i64.add %c14, %i2
+                %iw = buf.load_be.u16 %rx_base, %ioff
+                %ics = i64.add %ics, %iw
+              }
+              %ic1a = i64.and %ics, %m16
+              %ic1b = i64.shr %ics, %c16
+              %ic1 = i64.add %ic1a, %ic1b
+              %ic2a = i64.and %ic1, %m16
+              %ic2b = i64.shr %ic1, %c16
+              %ic2 = i64.add %ic2a, %ic2b
+              %icx = i64.xor %ic2, %m16
+              %ic_fin = i64.and %icx, %m16
+              %ics_ok = i64.eq %ic_fin, %c0
+              if %ics_ok {
+                %dip_ok = i64.eq %dip, %our_ip
+                if %dip_ok {
+                  %l4_off = i64.add %c14, %ihl
+                  %l4_len = i64.sub %tot, %ihl
+                  %l4_proto = copy %proto
+                }
+              } else {
+                %bad_inc = copy %c1
+              }
+            } else {
+              %bad_inc = copy %c1
+            }
+          } else {
+            %bad_inc = copy %c1
+          }
+        }
+      }
+    } else {
+      %bad_inc = copy %c1
+    }
+
+    // ---- Shared RX L4 Checksum Validator (ICMP=1, TCP=6) ----
+    %is_icmp = i64.eq %l4_proto, %c1
+    %is_tcp = i64.eq %l4_proto, %c6
+    %need_l4 = i64.or %is_icmp, %is_tcp
+    let mut %l4_ok = copy %c0
+    if %need_l4 {
+      let mut %min_l4 = copy %c20
+      let mut %max_l4 = const 1522
+      if %is_icmp {
+        %min_l4 = copy %c8
+        %max_l4 = const 1502
+      }
+      %l4_lo = i64.uge %l4_len, %min_l4
+      %l4_hi = i64.ule %l4_len, %max_l4
+      %l4_sz = i64.and %l4_lo, %l4_hi
+      if %l4_sz {
+        let mut %cs = copy %c0
+        if %is_tcp {
+          %sip_hi = i64.shr %sip, %c16
+          %sip_lo = i64.and %sip, %m16
+          %dip_hi = i64.shr %our_ip, %c16
+          %dip_lo = i64.and %our_ip, %m16
+          %ps0 = i64.add %sip_hi, %sip_lo
+          %ps1 = i64.add %dip_hi, %dip_lo
+          %ps2 = i64.add %ps0, %ps1
+          %ps3 = i64.add %ps2, %c6
+          %cs = i64.add %ps3, %l4_len
+        }
+        %pairs = i64.shr %l4_len, %c1
+        for %qi in 0..%pairs {
+          %q2 = i64.shl %qi, %c1
+          %qo = i64.add %l4_off, %q2
+          %qw = buf.load_be.u16 %rx_base, %qo
+          %cs = i64.add %cs, %qw
+        }
+        %q_odd = i64.and %l4_len, %c1
+        if %q_odd {
+          %qe = i64.add %l4_off, %l4_len
+          %ql = i64.sub %qe, %c1
+          %qb = buf.load.u8 %rx_base, %ql
+          %qbs = i64.shl %qb, %c8
+          %cs = i64.add %cs, %qbs
+        }
+        %f1a = i64.and %cs, %m16
+        %f1b = i64.shr %cs, %c16
+        %f1 = i64.add %f1a, %f1b
+        %f2a = i64.and %f1, %m16
+        %f2b = i64.shr %f1, %c16
+        %f2 = i64.add %f2a, %f2b
+        %f3a = i64.and %f2, %m16
+        %f3b = i64.shr %f2, %c16
+        %f3 = i64.add %f3a, %f3b
+        %fx = i64.xor %f3, %m16
+        %ff = i64.and %fx, %m16
+        %cs_z = i64.eq %ff, %c0
+        if %cs_z {
+          %l4_ok = copy %c1
+        } else {
+          %bad_inc = copy %c1
+        }
+      } else {
+        %bad_inc = copy %c1
+      }
+    }
+
+    // ---- ICMP Echo Request -> Shared TX Tail ----
+    %do_icmp = i64.and %is_icmp, %l4_ok
+    if %do_icmp {
+      %itype = buf.load.u8 %rx_base, %l4_off
+      %ic_off = i64.add %l4_off, %c1
+      %icode = buf.load.u8 %rx_base, %ic_off
+      %e1 = i64.eq %itype, %c8
+      %e2 = i64.eq %icode, %c0
+      %echo_ok = i64.and %e1, %e2
+      if %echo_ok {
+        for %ci in 0..%l4_len {
+          %csrc = i64.add %l4_off, %ci
+          %cdst = i64.add %c34, %ci
+          %cb = buf.load.u8 %rx_base, %csrc
+          buf.store.u8 %tx_base, %cdst, %cb
+        }
+        buf.store.u8 %tx_base, %c34, %c0
+        buf.store.u8 %tx_base, 35, %c0
+        buf.store_be.u16 %tx_base, 36, %c0
+        %tx_dmac = copy %smac
+        %tx_dip = copy %sip
+        %tx_plen = copy %l4_len
+        %emit_kind = copy %c2
+        buf.store.u64 %io, %c8, %c1
+        buf.store.u64 %io, %c48, %c2
+        %rc = copy %c1
+      }
+    }
+
+    // ---- TCP Ingress & RFC 793 State Machine ----
+    %do_tcp = i64.and %is_tcp, %l4_ok
+    if %do_tcp {
+      %doff_pos = i64.add %l4_off, 12
+      %doff_b = buf.load.u8 %rx_base, %doff_pos
+      %doff_hi = i64.shr %doff_b, %c4
+      %doff = i64.shl %doff_hi, %c2
+      %d_lo = i64.uge %doff, %c20
+      %d_hi = i64.ule %doff, %l4_len
+      %doff_ok = i64.and %d_lo, %d_hi
+      if %doff_ok {
+        %sport = buf.load_be.u16 %rx_base, %l4_off
+        %dp_off = i64.add %l4_off, %c2
+        %dport = buf.load_be.u16 %rx_base, %dp_off
+        %sq_off = i64.add %l4_off, %c4
+        %tseq = buf.load_be.u32 %rx_base, %sq_off
+        %ak_off = i64.add %l4_off, %c8
+        %tack = buf.load_be.u32 %rx_base, %ak_off
+        %fl_off = i64.add %l4_off, 13
+        %tflags = buf.load.u8 %rx_base, %fl_off
+        %wn_off = i64.add %l4_off, %c14
+        %twin = buf.load_be.u16 %rx_base, %wn_off
+        %pay_off = i64.add %l4_off, %doff
+        %pay_len = i64.sub %l4_len, %doff
+
+        %port_ok = i64.eq %dport, %lport
+        if %port_ok {
+          let mut %slot = copy %c8
+          let mut %free_slot = copy %c8
+          let mut %recl_slot = copy %c8
+          for %si in 0..8 {
+            %s_sh = i64.shl %si, %c6
+            %sb = i64.add %c64, %s_sh
+            %cst = buf.load.u64 %state, %sb
+            %is_cl = i64.eq %cst, %c0
+            if %is_cl {
+              %no_fr = i64.eq %free_slot, %c8
+              if %no_fr {
+                %free_slot = copy %si
+              }
+            } else {
+              %sb16 = i64.add %sb, %c16
+              %sb24 = i64.add %sb, %c24
+              %cip = buf.load.u64 %state, %sb16
+              %cpm = buf.load.u64 %state, %sb24
+              %cport = i64.and %cpm, %m16
+              %ip_eq = i64.eq %cip, %sip
+              %pt_eq = i64.eq %cport, %sport
+              %hit = i64.and %ip_eq, %pt_eq
+              if %hit {
+                %slot = copy %si
+              }
+              %not_est = i64.ne %cst, %c2
+              %no_rec = i64.eq %recl_slot, %c8
+              %can_rec = i64.and %not_est, %no_rec
+              if %can_rec {
+                %recl_slot = copy %si
+              }
+            }
+          }
+
+          %m_rst = i64.and %tflags, %c4
+          %f_rst = i64.ne %m_rst, %c0
+          %m_syn = i64.and %tflags, %c2
+          %f_syn = i64.ne %m_syn, %c0
+          %m_ack = i64.and %tflags, %c16
+          %f_ack = i64.ne %m_ack, %c0
+          %m_fin = i64.and %tflags, %c1
+          %f_fin = i64.ne %m_fin, %c0
+          %has_slot = i64.ult %slot, %c8
+          %no_ack = i64.eq %f_ack, %c0
+          %pure_syn = i64.and %f_syn, %no_ack
+          %tx_dmac = copy %smac
+          %tx_dip = copy %sip
+          %tx_dport = copy %sport
+
+          if %f_rst {
+            if %has_slot {
+              %s_sh = i64.shl %slot, %c6
+              %sb = i64.add %c64, %s_sh
+              buf.store.u64 %state, %sb, %c0
+              buf.store.u64 %io, %c8, 3
+              buf.store.u64 %io, %c16, %slot
+              %rc = copy %c1
+            }
+          } else if %pure_syn {
+            let mut %dup_syn = copy %c0
+            if %has_slot {
+              %s_sh = i64.shl %slot, %c6
+              %sb = i64.add %c64, %s_sh
+              %cst = buf.load.u64 %state, %sb
+              %sb32 = i64.add %sb, %c32
+              %sb48 = i64.add %sb, %c48
+              %crcv = buf.load.u64 %state, %sb48
+              %cm1 = i64.sub %crcv, %c1
+              %exp_seq = i64.and %cm1, %m32
+              %st_sr = i64.eq %cst, %c1
+              %sq_eq = i64.eq %tseq, %exp_seq
+              %is_dup = i64.and %st_sr, %sq_eq
+              if %is_dup {
+                %sb8 = i64.add %sb, %c8
+                buf.store.u64 %state, %sb8, %smac
+                %tx_seq = buf.load.u64 %state, %sb32
+                %tx_ack = copy %crcv
+                %tx_flags = const 0x12
+                %tx_mss_opt = copy %c1
+                %emit_kind = const 3
+                buf.store.u64 %io, %c8, %c1
+                buf.store.u64 %io, %c16, %slot
+                buf.store.u64 %io, %c48, 3
+                %dup_syn = copy %c1
+                %rc = copy %c1
+              } else {
+                buf.store.u64 %state, %sb, %c0
+              }
+            } else {
+              %has_free = i64.ult %free_slot, %c8
+              if %has_free {
+                %slot = copy %free_slot
+              } else {
+                %slot = copy %recl_slot
+              }
+            }
+            %do_open = i64.eq %dup_syn, %c0
+            if %do_open {
+              %got_slot = i64.ult %slot, %c8
+              if %got_slot {
+                let mut %mss = const 1400
+                let mut %oi = copy %c20
+                let mut %odone = copy %c0
+                for %ostep in 0..10 {
+                  %o_lt = i64.ult %oi, %doff
+                  %o_nd = i64.eq %odone, %c0
+                  %in_o = i64.and %o_lt, %o_nd
+                  if %in_o {
+                    %ok_p = i64.add %l4_off, %oi
+                    %okind = buf.load.u8 %rx_base, %ok_p
+                    %is_eol = i64.eq %okind, %c0
+                    %is_nop = i64.eq %okind, %c1
+                    if %is_eol {
+                      %odone = copy %c1
+                    } else if %is_nop {
+                      %oi = i64.add %oi, %c1
+                    } else {
+                      %o1 = i64.add %oi, %c1
+                      %o1_ok = i64.ult %o1, %doff
+                      if %o1_ok {
+                        %ol_p = i64.add %l4_off, %o1
+                        %olen = buf.load.u8 %rx_base, %ol_p
+                        %ol_ge = i64.uge %olen, %c2
+                        %o_end = i64.add %oi, %olen
+                        %ol_le = i64.ule %o_end, %doff
+                        %ol_ok = i64.and %ol_ge, %ol_le
+                        if %ol_ok {
+                          %k_is2 = i64.eq %okind, %c2
+                          %l_is4 = i64.eq %olen, %c4
+                          %is_mss = i64.and %k_is2, %l_is4
+                          if %is_mss {
+                            %o2 = i64.add %oi, %c2
+                            %mp = i64.add %l4_off, %o2
+                            let mut %pm = buf.load_be.u16 %rx_base, %mp
+                            %lt_min = i64.ult %pm, 536
+                            if %lt_min {
+                              %pm = const 536
+                            }
+                            %gt_max = i64.ugt %pm, 1400
+                            if %gt_max {
+                              %pm = const 1400
+                            }
+                            %mss = copy %pm
+                            %odone = copy %c1
+                          } else {
+                            %oi = i64.add %oi, %olen
+                          }
+                        } else {
+                          %odone = copy %c1
+                        }
+                      } else {
+                        %odone = copy %c1
+                      }
+                    }
+                  }
+                }
+                %iss_prev = buf.load.u64 %state, %c24
+                %iss_add = i64.add %iss_prev, 0x01010101
+                %iss = i64.and %iss_add, %m32
+                buf.store.u64 %state, %c24, %iss
+                %sn_raw = i64.add %iss, %c1
+                %snd_nxt = i64.and %sn_raw, %m32
+                %rn_raw = i64.add %tseq, %c1
+                %rcv_nxt = i64.and %rn_raw, %m32
+                %s_sh = i64.shl %slot, %c6
+                %sb = i64.add %c64, %s_sh
+                %sb8 = i64.add %sb, %c8
+                %sb16 = i64.add %sb, %c16
+                %sb24 = i64.add %sb, %c24
+                %sb32 = i64.add %sb, %c32
+                %sb40 = i64.add %sb, %c40
+                %sb48 = i64.add %sb, %c48
+                %sb56 = i64.add %sb, 56
+                %mss_hi = i64.shl %mss, %c16
+                %pm_val = i64.or %sport, %mss_hi
+                buf.store.u64 %state, %sb, %c1
+                buf.store.u64 %state, %sb8, %smac
+                buf.store.u64 %state, %sb16, %sip
+                buf.store.u64 %state, %sb24, %pm_val
+                buf.store.u64 %state, %sb32, %iss
+                buf.store.u64 %state, %sb40, %snd_nxt
+                buf.store.u64 %state, %sb48, %rcv_nxt
+                buf.store.u64 %state, %sb56, %twin
+                %tx_seq = copy %iss
+                %tx_ack = copy %rcv_nxt
+                %tx_flags = const 0x12
+                %tx_mss_opt = copy %c1
+                %emit_kind = const 3
+                buf.store.u64 %io, %c8, %c1
+                buf.store.u64 %io, %c16, %slot
+                buf.store.u64 %io, %c48, 3
+                %rc = copy %c1
+              } else {
+                %tx_seq = copy %c0
+                %ts1 = i64.add %tseq, %c1
+                %tx_ack = i64.and %ts1, %m32
+                %tx_flags = copy %c20
+                %tx_win = copy %c0
+                %emit_kind = const 3
+                buf.store.u64 %io, %c8, %c1
+                buf.store.u64 %io, %c48, %c4
+                %rc = copy %c1
+              }
+            }
+          } else if %has_slot {
+            %s_sh = i64.shl %slot, %c6
+            %sb = i64.add %c64, %s_sh
+            %sb8 = i64.add %sb, %c8
+            %sb24 = i64.add %sb, %c24
+            %sb32 = i64.add %sb, %c32
+            %sb40 = i64.add %sb, %c40
+            %sb48 = i64.add %sb, %c48
+            %sb56 = i64.add %sb, 56
+            let mut %cst = buf.load.u64 %state, %sb
+            %cpm = buf.load.u64 %state, %sb24
+            %cmss = i64.shr %cpm, %c16
+            let mut %csuna = buf.load.u64 %state, %sb32
+            let mut %csnxt = buf.load.u64 %state, %sb40
+            let mut %crnxt = buf.load.u64 %state, %sb48
+            buf.store.u64 %state, %sb8, %smac
+            buf.store.u64 %state, %sb56, %twin
+            buf.store.u64 %io, %c16, %slot
+
+            let mut %cont = copy %c1
+            %is_synr = i64.eq %cst, %c1
+            if %is_synr {
+              %ak_eq = i64.eq %tack, %csnxt
+              %hs_ok = i64.and %f_ack, %ak_eq
+              if %hs_ok {
+                %csuna = copy %tack
+                %cst = copy %c2
+                buf.store.u64 %state, %sb, %c2
+                buf.store.u64 %state, %sb32, %csuna
+              } else {
+                %cont = copy %c0
+              }
+            }
+
+            if %cont {
+              if %f_ack {
+                %d1r = i64.sub %tack, %csuna
+                %d1 = i64.and %d1r, %m32
+                %d2r = i64.sub %csnxt, %tack
+                %d2 = i64.and %d2r, %m32
+                %d1_nz = i64.ne %d1, %c0
+                %d1_pos = i64.ult %d1, 0x80000000
+                %d2_pos = i64.ult %d2, 0x80000000
+                %a0 = i64.and %d1_nz, %d1_pos
+                %adv_ok = i64.and %a0, %d2_pos
+                if %adv_ok {
+                  %csuna = copy %tack
+                  buf.store.u64 %state, %sb32, %csuna
+                }
+              }
+
+              %is_lack = i64.eq %cst, %c4
+              %is_fw = i64.eq %cst, 3
+              if %is_lack {
+                %un_eq = i64.eq %csuna, %csnxt
+                %done_la = i64.and %f_ack, %un_eq
+                if %done_la {
+                  buf.store.u64 %state, %sb, %c0
+                  buf.store.u64 %io, %c8, 3
+                  %rc = copy %c1
+                }
+              } else if %is_fw {
+                if %f_fin {
+                  %fs_raw = i64.add %tseq, %pay_len
+                  %fseq = i64.and %fs_raw, %m32
+                  %f_ok = i64.eq %fseq, %crnxt
+                  if %f_ok {
+                    %rn1 = i64.add %crnxt, %c1
+                    %crnxt = i64.and %rn1, %m32
+                    buf.store.u64 %state, %sb, %c0
+                    %tx_seq = copy %csnxt
+                    %tx_ack = copy %crnxt
+                    %tx_flags = copy %c16
+                    %emit_kind = const 3
+                    buf.store.u64 %io, %c8, %c4
+                    buf.store.u64 %io, %c48, 5
+                    %rc = copy %c1
+                  }
+                }
+              } else {
+                // ESTABLISHED
+                %has_pay = i64.ne %pay_len, %c0
+                if %has_pay {
+                  %dr = i64.sub %tseq, %crnxt
+                  %delta = i64.and %dr, %m32
+                  %is_exact = i64.eq %delta, %c0
+                  %is_neg = i64.uge %delta, 0x80000000
+                  let mut %app_off = copy %c0
+                  let mut %app_len = copy %c0
+                  if %is_exact {
+                    %app_off = i64.add %c64, %pay_off
+                    %app_len = copy %pay_len
+                  } else if %is_neg {
+                    %ovr = i64.sub %crnxt, %tseq
+                    %ov = i64.and %ovr, %m32
+                    %partial = i64.ult %ov, %pay_len
+                    if %partial {
+                      %po_ov = i64.add %pay_off, %ov
+                      %app_off = i64.add %c64, %po_ov
+                      %app_len = i64.sub %pay_len, %ov
+                    }
+                  }
+                  %got_app = i64.ne %app_len, %c0
+                  if %got_app {
+                    %rn_n = i64.add %crnxt, %app_len
+                    %crnxt = i64.and %rn_n, %m32
+                    buf.store.u64 %state, %sb48, %crnxt
+                    %cm_hi = i64.shl %cmss, %c16
+                    %fm = i64.or %tflags, %cm_hi
+                    buf.store.u64 %io, %c8, %c2
+                    buf.store.u64 %io, %c24, %app_off
+                    buf.store.u64 %io, %c32, %app_len
+                    buf.store.u64 %io, %c40, %fm
+                    %rc = copy %c1
+                  } else {
+                    %tx_seq = copy %csnxt
+                    %tx_ack = copy %crnxt
+                    %tx_flags = copy %c16
+                    %emit_kind = const 3
+                    buf.store.u64 %io, %c8, %c1
+                    buf.store.u64 %io, %c48, 5
+                    %rc = copy %c1
+                  }
+                } else if %f_fin {
+                  %f_ok = i64.eq %tseq, %crnxt
+                  if %f_ok {
+                    %rn1 = i64.add %crnxt, %c1
+                    %crnxt = i64.and %rn1, %m32
+                    %sn1 = i64.add %csnxt, %c1
+                    %nsnxt = i64.and %sn1, %m32
+                    buf.store.u64 %state, %sb40, %nsnxt
+                    buf.store.u64 %state, %sb48, %crnxt
+                    buf.store.u64 %state, %sb, %c4
+                    %tx_seq = copy %csnxt
+                    %tx_ack = copy %crnxt
+                    %tx_flags = const 0x11
+                    %emit_kind = const 3
+                    buf.store.u64 %io, %c8, %c1
+                    buf.store.u64 %io, %c48, %c6
+                    %rc = copy %c1
+                  }
+                }
+              }
+            }
+          } else {
+            %tx_win = copy %c0
+            if %f_ack {
+              %tx_seq = copy %tack
+              %tx_ack = copy %c0
+              %tx_flags = copy %c4
+            } else {
+              %slen = i64.add %pay_len, %f_fin
+              %ta = i64.add %tseq, %slen
+              %tx_seq = copy %c0
+              %tx_ack = i64.and %ta, %m32
+              %tx_flags = copy %c20
+            }
+            %emit_kind = const 3
+            buf.store.u64 %io, %c8, %c1
+            buf.store.u64 %io, %c48, %c4
+            %rc = copy %c1
+          }
+        }
+      } else {
+        %bad_inc = copy %c1
+      }
+    }
+
+    if %bad_inc {
+      %bad = buf.load.u64 %state, 56
+      %bad1 = i64.add %bad, %c1
+      buf.store.u64 %state, 56, %bad1
+    }
+  }
+
+  // ---------------- OP 2: OP_BUILD_TCP_TX ----------------
+  %is_op2 = i64.eq %op, %c2
+  if %is_op2 {
+    %rc = const -1
+    %cid = buf.load.u64 %io, %c16
+    %ctrl = buf.load.u64 %io, %c24
+    %cid_ok = i64.ult %cid, %c8
+    %pl_ok = i64.ule %arg, 1400
+    %ok2 = i64.and %cid_ok, %pl_ok
+    if %ok2 {
+      %s_sh = i64.shl %cid, %c6
+      %sb = i64.add %c64, %s_sh
+      %cst = buf.load.u64 %state, %sb
+      %live = i64.ne %cst, %c0
+      if %live {
+        %sb8 = i64.add %sb, %c8
+        %sb16 = i64.add %sb, %c16
+        %sb24 = i64.add %sb, %c24
+        %sb40 = i64.add %sb, %c40
+        %sb48 = i64.add %sb, %c48
+        %tx_dmac = buf.load.u64 %state, %sb8
+        %tx_dip = buf.load.u64 %state, %sb16
+        %cpm = buf.load.u64 %state, %sb24
+        %tx_dport = i64.and %cpm, %m16
+        %csnxt = buf.load.u64 %state, %sb40
+        let mut %crnxt = buf.load.u64 %state, %sb48
+        %c_fin = i64.and %ctrl, %c4
+        %send_fin = i64.ne %c_fin, %c0
+        %c_rxf = i64.and %ctrl, %c8
+        %rx_fin = i64.ne %c_rxf, %c0
+        %c_lst = i64.and %ctrl, %c2
+        %is_last = i64.ne %c_lst, %c0
+        if %send_fin {
+          if %rx_fin {
+            %rn1 = i64.add %crnxt, %c1
+            %crnxt = i64.and %rn1, %m32
+            buf.store.u64 %state, %sb48, %crnxt
+            buf.store.u64 %state, %sb, %c4
+          } else {
+            buf.store.u64 %state, %sb, 3
+          }
+          %tx_seq = copy %csnxt
+          %tx_ack = copy %crnxt
+          %tx_flags = const 0x11
+          %tx_plen = copy %c0
+          %sn1 = i64.add %csnxt, %c1
+          %nsn = i64.and %sn1, %m32
+          buf.store.u64 %state, %sb40, %nsn
+        } else {
+          %tx_seq = copy %csnxt
+          %tx_ack = copy %crnxt
+          %tx_plen = copy %arg
+          %has_p = i64.ne %arg, %c0
+          %psh = i64.and %has_p, %is_last
+          if %psh {
+            %tx_flags = copy %c24
+          } else {
+            %tx_flags = copy %c16
+          }
+          %sn_a = i64.add %csnxt, %arg
+          %nsn = i64.and %sn_a, %m32
+          buf.store.u64 %state, %sb40, %nsn
+        }
+        %emit_kind = const 3
+        %rc = copy %c1
+      }
+    }
+  }
+
+  // ---------------- OP 3: OP_BUILD_GRAT_ARP ----------------
+  %is_op3 = i64.eq %op, 3
+  if %is_op3 {
+    %tx_dmac = copy %c0
+    %tx_dip = copy %our_ip
+    %tx_flags = copy %c1
+    %emit_kind = copy %c1
+    %rc = const 42
+  }
+
+  // ---------------- OP 4: OP_COUNT_OPEN_CONNS ----------------
+  %is_op4 = i64.eq %op, %c4
+  if %is_op4 {
+    let mut %cnt = copy %c0
+    for %si in 0..8 {
+      %s_sh = i64.shl %si, %c6
+      %sb = i64.add %c64, %s_sh
+      %cst = buf.load.u64 %state, %sb
+      %nz = i64.ne %cst, %c0
+      %cnt = i64.add %cnt, %nz
+    }
+    %rc = copy %cnt
+  }
+
+  // ---------------- Shared Ethernet + ARP / IPv4 / ICMP / TCP TX Tail ----------------
+  %do_emit = i64.ne %emit_kind, %c0
+  if %do_emit {
+    %em_arp = i64.eq %emit_kind, %c1
+    %om_hi = i64.shr %our_mac, %c16
+    if %em_arp {
+      let mut %edst = const 0xffffffffffff
+      let mut %tha = copy %c0
+      %is_rep = i64.eq %tx_flags, %c2
+      if %is_rep {
+        %edst = copy %tx_dmac
+        %tha = copy %tx_dmac
+      }
+      %ed_hi = i64.shr %edst, %c16
+      %th_hi = i64.shr %tha, %c16
+      buf.store_be.u32 %tx_base, %c0, %ed_hi
+      buf.store_be.u16 %tx_base, %c4, %edst
+      buf.store_be.u32 %tx_base, %c6, %om_hi
+      buf.store_be.u16 %tx_base, 10, %our_mac
+      buf.store_be.u16 %tx_base, 12, 0x0806
+      buf.store_be.u16 %tx_base, %c14, %c1
+      buf.store_be.u16 %tx_base, %c16, 0x0800
+      buf.store.u8 %tx_base, 18, %c6
+      buf.store.u8 %tx_base, 19, %c4
+      buf.store_be.u16 %tx_base, %c20, %tx_flags
+      buf.store_be.u32 %tx_base, 22, %om_hi
+      buf.store_be.u16 %tx_base, 26, %our_mac
+      buf.store_be.u32 %tx_base, 28, %our_ip
+      buf.store_be.u32 %tx_base, %c32, %th_hi
+      buf.store_be.u16 %tx_base, 36, %tha
+      buf.store_be.u32 %tx_base, 38, %tx_dip
+      buf.store.u64 %io, %c0, 42
+    } else {
+      %em_tcp = i64.eq %emit_kind, 3
+      let mut %l4_tot = copy %tx_plen
+      let mut %ip_proto = copy %c1
+      if %em_tcp {
+        let mut %thl = copy %c20
+        if %tx_mss_opt {
+          %thl = copy %c24
+        }
+        %l4_tot = i64.add %thl, %tx_plen
+        %ip_proto = copy %c6
+        buf.store_be.u16 %tx_base, %c34, %lport
+        buf.store_be.u16 %tx_base, 36, %tx_dport
+        buf.store_be.u32 %tx_base, 38, %tx_seq
+        buf.store_be.u32 %tx_base, 42, %tx_ack
+        %th_w = i64.shr %thl, %c2
+        %doff_byte = i64.shl %th_w, %c4
+        buf.store.u8 %tx_base, 46, %doff_byte
+        buf.store.u8 %tx_base, 47, %tx_flags
+        buf.store_be.u16 %tx_base, %c48, %tx_win
+        buf.store_be.u16 %tx_base, 50, %c0
+        buf.store_be.u16 %tx_base, 52, %c0
+        if %tx_mss_opt {
+          buf.store.u8 %tx_base, 54, %c2
+          buf.store.u8 %tx_base, 55, %c4
+          buf.store_be.u16 %tx_base, 56, 1460
+        }
+      }
+      %ip_tot = i64.add %c20, %l4_tot
+      %eth_tot = i64.add %c14, %ip_tot
+      %ip_id = buf.load.u64 %state, %c32
+      %ip_id1 = i64.add %ip_id, %c1
+      buf.store.u64 %state, %c32, %ip_id1
+      %dm_hi = i64.shr %tx_dmac, %c16
+
+      buf.store_be.u32 %tx_base, %c0, %dm_hi
+      buf.store_be.u16 %tx_base, %c4, %tx_dmac
+      buf.store_be.u32 %tx_base, %c6, %om_hi
+      buf.store_be.u16 %tx_base, 10, %our_mac
+      buf.store_be.u16 %tx_base, 12, 0x0800
+      buf.store.u8 %tx_base, %c14, 0x45
+      buf.store.u8 %tx_base, 15, %c0
+      buf.store_be.u16 %tx_base, %c16, %ip_tot
+      buf.store_be.u16 %tx_base, 18, %ip_id
+      buf.store_be.u16 %tx_base, %c20, 0x4000
+      buf.store.u8 %tx_base, 22, %c64
+      buf.store.u8 %tx_base, 23, %ip_proto
+      buf.store_be.u16 %tx_base, %c24, %c0
+      buf.store_be.u32 %tx_base, 26, %our_ip
+      buf.store_be.u32 %tx_base, 30, %tx_dip
+
+      let mut %his = copy %c0
+      for %hi in 0..10 {
+        %h2 = i64.shl %hi, %c1
+        %ho = i64.add %c14, %h2
+        %hw = buf.load_be.u16 %tx_base, %ho
+        %his = i64.add %his, %hw
+      }
+      %hs1a = i64.and %his, %m16
+      %hs1b = i64.shr %his, %c16
+      %hs1 = i64.add %hs1a, %hs1b
+      %hs2a = i64.and %hs1, %m16
+      %hs2b = i64.shr %hs1, %c16
+      %hs2 = i64.add %hs2a, %hs2b
+      %hsx = i64.xor %hs2, %m16
+      %hcs = i64.and %hsx, %m16
+      buf.store_be.u16 %tx_base, %c24, %hcs
+
+      let mut %tcs = copy %c0
+      if %em_tcp {
+        %oip_hi = i64.shr %our_ip, %c16
+        %oip_lo = i64.and %our_ip, %m16
+        %tip_hi = i64.shr %tx_dip, %c16
+        %tip_lo = i64.and %tx_dip, %m16
+        %p0 = i64.add %oip_hi, %oip_lo
+        %p1 = i64.add %tip_hi, %tip_lo
+        %p2 = i64.add %p0, %p1
+        %p3 = i64.add %p2, %c6
+        %tcs = i64.add %p3, %l4_tot
+      }
+      %tpairs = i64.shr %l4_tot, %c1
+      for %ti in 0..%tpairs {
+        %t2 = i64.shl %ti, %c1
+        %to = i64.add %c34, %t2
+        %tw = buf.load_be.u16 %tx_base, %to
+        %tcs = i64.add %tcs, %tw
+      }
+      %t_odd = i64.and %l4_tot, %c1
+      if %t_odd {
+        %te = i64.add %c34, %l4_tot
+        %tl = i64.sub %te, %c1
+        %tb = buf.load.u8 %tx_base, %tl
+        %tbs = i64.shl %tb, %c8
+        %tcs = i64.add %tcs, %tbs
+      }
+      %tc1a = i64.and %tcs, %m16
+      %tc1b = i64.shr %tcs, %c16
+      %tc1 = i64.add %tc1a, %tc1b
+      %tc2a = i64.and %tc1, %m16
+      %tc2b = i64.shr %tc1, %c16
+      %tc2 = i64.add %tc2a, %tc2b
+      %tc3a = i64.and %tc2, %m16
+      %tc3b = i64.shr %tc2, %c16
+      %tc3 = i64.add %tc3a, %tc3b
+      %tcx = i64.xor %tc3, %m16
+      %tcs_f = i64.and %tcx, %m16
+      if %em_tcp {
+        buf.store_be.u16 %tx_base, 50, %tcs_f
+      } else {
+        buf.store_be.u16 %tx_base, 36, %tcs_f
+      }
+      buf.store.u64 %io, %c0, %eth_tot
+      if %is_op2 {
+        %rc = copy %eth_tot
+      }
+    }
+    %txf = buf.load.u64 %state, %c48
+    %txf1 = i64.add %txf, %c1
+    buf.store.u64 %state, %c48, %txf1
+  }
+
+  ret %rc
+}

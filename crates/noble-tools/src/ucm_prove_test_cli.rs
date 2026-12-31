@@ -103,9 +103,13 @@ use serde_json::json;
 
 use crate::crypto_so::{build_elf64_shared_object, ElfKernelInput};
 use crate::native_refine_cli::{
-    elaborate_and_export_ext5_behavioral_nld1, generate_ext5_behavioral_certificate,
-    Ext5BehavioralCertKind, Ext5ElaboratedNld1Bundle, EXT5_KERNEL_LIMITS, E_EXT5_BASE_PIN_MISMATCH,
-    PINNED_EXT5_SCALAR_CERT_MEANING_BLAKE3,
+    elaborate_and_export_ext5_behavioral_nld1, elaborate_and_export_ext6_behavioral_nld1,
+    generate_ext5_behavioral_certificate, generate_ext6_behavioral_certificate,
+    generate_ext6_bytearray_ref_certificate, resolve_ext6_olean_dir,
+    verify_ext6_bytearray_ref_nld1_o1, Ext5BehavioralCertKind, Ext5ElaboratedNld1Bundle,
+    Ext6BehavioralCertKind, Ext6ElaboratedNld1Bundle, EXT5_KERNEL_LIMITS, EXT6_KERNEL_LIMITS,
+    E_EXT5_BASE_PIN_MISMATCH, E_EXT6_BASE_PIN_MISMATCH, PINNED_EXT5_SCALAR_CERT_MEANING_BLAKE3,
+    PINNED_EXT6_BUF_CERT_MEANING_BLAKE3, PINNED_EXT6_MEANING_BLAKE3,
 };
 use crate::nfd1_view::{render_store_world_prog_view, DagViewStyle};
 use crate::self_dogfood_gate::MAX_EVAL_FOR_ITERS;
@@ -175,6 +179,11 @@ pub const DEFAULT_UCM_PROVE_AUTO_CHECKER_ID: &str = "noble-ucm-auto-code-binding
 /// genuinely promotes the term to `ParetoAdmissionTier::ProofAdmitted`.
 pub const DEFAULT_UCM_PROVE_BEHAVIORAL_AUTO_CHECKER_ID: &str = "noble-ucm-behavioral-auto/v1";
 
+/// Pinned `checker_id` recorded by `noble ucm prove --auto` when real Lean 4.35 `Ext6` decoded
+/// bounded-loop or disjoint-slice buffer refinement (`NobleNativeRefineExt6`) + O(1) `ByteArrayRef`
+/// verification + Gate 17 replay discharges a finite `step_bound` and promotes to `ProofAdmitted`.
+pub const DEFAULT_UCM_PROVE_BEHAVIORAL_EXT6_CHECKER_ID: &str = "noble-ucm-behavioral-auto-ext6/v1";
+
 /// Error code: `--require-proof-admitted` was requested under `noble ucm prove --auto`, but
 /// automated behavioral Lean 4.35 proof discharge could not be completed (refusing to silently
 /// demote to `IntegrityAdmitted`).
@@ -197,8 +206,17 @@ con_ron_verified=false, leanchecker_verified=false), toolchain_pinned is recorde
 and live OS RX sealing remains strictly gated by SpecHandle / AdmittedStoreWorldRuntime \
 (execution_admitted=false).";
 
-/// Sealed linear witness minted ONLY after real Lean 4.35 `NobleNativeRefineExt5` behavioral
-/// `NLD1` elaboration AND live Gate 17 replay via `verify_npkg_v3_embed_admitted` with
+/// Closed union of machine-code-refining behavioral certificate kinds recorded by
+/// `noble ucm prove --auto` (`Ext5` straight-line or `Ext6` decoded loop / buffer).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(untagged)]
+pub enum BehavioralAutoCertKind {
+    Ext5(Ext5BehavioralCertKind),
+    Ext6(Ext6BehavioralCertKind),
+}
+
+/// Sealed linear witness minted ONLY after real Lean 4.35 `NobleNativeRefineExt5`/`Ext6`
+/// behavioral `NLD1` elaboration AND live Gate 17 replay via `verify_npkg_v3_embed_admitted` with
 /// `admitted=true`, `spec_verified=true`, `code_bound=true`, and a finite `step_bound < u64::MAX`.
 ///
 /// Private fields prevent external forgery (`compile_fail,E0616` / `compile_fail,E0451`):
@@ -212,18 +230,18 @@ and live OS RX sealing remains strictly gated by SpecHandle / AdmittedStoreWorld
 ///
 /// ```compile_fail,E0451
 /// use noble_tools::native_refine_cli::Ext5BehavioralCertKind;
-/// use noble_tools::ucm_prove_test_cli::BehavioralAutoProofWitness;
+/// use noble_tools::ucm_prove_test_cli::{BehavioralAutoCertKind, BehavioralAutoProofWitness};
 /// fn forge_literal() -> BehavioralAutoProofWitness {
 ///     BehavioralAutoProofWitness {
 ///         checker_id: "noble-ucm-behavioral-auto/v1",
 ///         step_bound: 1,
 ///         replayed_symbol_count: 1,
 ///         kernel_replay_steps: 1,
-///         cert_kind: Ext5BehavioralCertKind::StraightLineExt5 {
+///         cert_kind: BehavioralAutoCertKind::Ext5(Ext5BehavioralCertKind::StraightLineExt5 {
 ///             ret_slot: 0,
 ///             stmt_count: 1,
 ///             code_len_bytes: 1,
-///         },
+///         }),
 ///         toolchain_pinned: false,
 ///     }
 /// }
@@ -234,7 +252,7 @@ pub struct BehavioralAutoProofWitness {
     step_bound: u64,
     replayed_symbol_count: usize,
     kernel_replay_steps: u64,
-    cert_kind: Ext5BehavioralCertKind,
+    cert_kind: BehavioralAutoCertKind,
     toolchain_pinned: bool,
 }
 
@@ -251,7 +269,7 @@ impl BehavioralAutoProofWitness {
     pub const fn kernel_replay_steps(&self) -> u64 {
         self.kernel_replay_steps
     }
-    pub fn cert_kind(&self) -> &Ext5BehavioralCertKind {
+    pub fn cert_kind(&self) -> &BehavioralAutoCertKind {
         &self.cert_kind
     }
     pub const fn toolchain_pinned(&self) -> bool {
@@ -331,7 +349,15 @@ const AUTO_PROVE_BASE_NDJSON: &str = concat!(
     "{\"ie\":33,\"lam\":{\"binderInfo\":\"default\",\"body\":32,\"name\":10,\"type\":16}}\n",
     "{\"ie\":34,\"lam\":{\"binderInfo\":\"default\",\"body\":33,\"name\":9,\"type\":7}}\n",
     "{\"ie\":35,\"lam\":{\"binderInfo\":\"default\",\"body\":34,\"name\":7,\"type\":4}}\n",
-    "{\"inductive\":{\"ctors\":[{\"cidx\":0,\"induct\":1,\"isUnsafe\":false,\"levelParams\":[],\"name\":2,\"numFields\":0,\"numParams\":0,\"type\":1},{\"cidx\":1,\"induct\":1,\"isUnsafe\":false,\"levelParams\":[],\"name\":3,\"numFields\":1,\"numParams\":0,\"type\":2}],\"recs\":[{\"all\":[1],\"isUnsafe\":false,\"k\":false,\"levelParams\":[6],\"name\":5,\"numIndices\":0,\"numMinors\":2,\"numMotives\":1,\"numParams\":0,\"rules\":[{\"ctor\":2,\"nfields\":0,\"rhs\":24},{\"ctor\":3,\"nfields\":1,\"rhs\":35}],\"type\":21}],\"types\":[{\"all\":[1],\"ctors\":[2,3],\"isRec\":true,\"isReflexive\":false,\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"numIndices\":0,\"numNested\":0,\"numParams\":0,\"type\":0}]}}\n",
+    "{\"inductive\":{\"ctors\":[{\"cidx\":0,\"induct\":1,\"isUnsafe\":false,\"levelParams\":[],",
+    "\"name\":2,\"numFields\":0,\"numParams\":0,\"type\":1},{\"cidx\":1,\"induct\":1,",
+    "\"isUnsafe\":false,\"levelParams\":[],\"name\":3,\"numFields\":1,\"numParams\":0,",
+    "\"type\":2}],\"recs\":[{\"all\":[1],\"isUnsafe\":false,\"k\":false,\"levelParams\":[6],",
+    "\"name\":5,\"numIndices\":0,\"numMinors\":2,\"numMotives\":1,\"numParams\":0,",
+    "\"rules\":[{\"ctor\":2,\"nfields\":0,\"rhs\":24},{\"ctor\":3,\"nfields\":1,\"rhs\":35}],",
+    "\"type\":21}],\"types\":[{\"all\":[1],\"ctors\":[2,3],\"isRec\":true,",
+    "\"isReflexive\":false,\"isUnsafe\":false,\"levelParams\":[],\"name\":1,",
+    "\"numIndices\":0,\"numNested\":0,\"numParams\":0,\"type\":0}]}}\n",
     "{\"in\":12,\"str\":{\"pre\":0,\"str\":\"a\"}}\n",
     "{\"in\":13,\"str\":{\"pre\":0,\"str\":\"b\"}}\n",
     "{\"in\":14,\"str\":{\"pre\":0,\"str\":\"x\"}}\n",
@@ -358,7 +384,11 @@ const AUTO_PROVE_BASE_NDJSON: &str = concat!(
     "{\"ie\":38,\"const\":{\"name\":17,\"us\":[]}}\n",
     "{\"ie\":39,\"forallE\":{\"binderInfo\":\"default\",\"body\":38,\"name\":4,\"type\":1}}\n",
     "{\"ie\":40,\"const\":{\"name\":18,\"us\":[]}}\n",
-    "{\"inductive\":{\"types\":[{\"name\":17,\"levelParams\":[],\"type\":0,\"numParams\":0,\"numIndices\":0,\"all\":[17],\"ctors\":[18],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":18,\"levelParams\":[],\"type\":39,\"induct\":17,\"cidx\":0,\"numParams\":0,\"numFields\":1,\"isUnsafe\":false}],\"recs\":[]}}\n",
+    "{\"inductive\":{\"types\":[{\"name\":17,\"levelParams\":[],\"type\":0,\"numParams\":0,",
+    "\"numIndices\":0,\"all\":[17],\"ctors\":[18],\"numNested\":0,\"isRec\":false,",
+    "\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":18,\"levelParams\":[],",
+    "\"type\":39,\"induct\":17,\"cidx\":0,\"numParams\":0,\"numFields\":1,",
+    "\"isUnsafe\":false}],\"recs\":[]}}\n",
     "{\"ie\":41,\"forallE\":{\"binderInfo\":\"default\",\"body\":37,\"name\":12,\"type\":37}}\n",
     "{\"ie\":42,\"const\":{\"name\":19,\"us\":[2]}}\n",
     "{\"ie\":43,\"app\":{\"arg\":5,\"fn\":42}}\n",
@@ -368,7 +398,12 @@ const AUTO_PROVE_BASE_NDJSON: &str = concat!(
     "{\"ie\":47,\"forallE\":{\"binderInfo\":\"default\",\"body\":46,\"name\":15,\"type\":45}}\n",
     "{\"ie\":48,\"forallE\":{\"binderInfo\":\"default\",\"body\":47,\"name\":14,\"type\":5}}\n",
     "{\"ie\":49,\"forallE\":{\"binderInfo\":\"default\",\"body\":48,\"name\":12,\"type\":37}}\n",
-    "{\"inductive\":{\"types\":[{\"name\":19,\"levelParams\":[6],\"type\":41,\"numParams\":1,\"numIndices\":0,\"all\":[19],\"ctors\":[20,21],\"numNested\":0,\"isRec\":true,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":20,\"levelParams\":[6],\"type\":44,\"induct\":19,\"cidx\":0,\"numParams\":1,\"numFields\":0,\"isUnsafe\":false},{\"name\":21,\"levelParams\":[6],\"type\":49,\"induct\":19,\"cidx\":1,\"numParams\":1,\"numFields\":2,\"isUnsafe\":false}],\"recs\":[]}}\n",
+    "{\"inductive\":{\"types\":[{\"name\":19,\"levelParams\":[6],\"type\":41,\"numParams\":1,",
+    "\"numIndices\":0,\"all\":[19],\"ctors\":[20,21],\"numNested\":0,\"isRec\":true,",
+    "\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":20,\"levelParams\":[6],",
+    "\"type\":44,\"induct\":19,\"cidx\":0,\"numParams\":1,\"numFields\":0,\"isUnsafe\":false},",
+    "{\"name\":21,\"levelParams\":[6],\"type\":49,\"induct\":19,\"cidx\":1,\"numParams\":1,",
+    "\"numFields\":2,\"isUnsafe\":false}],\"recs\":[]}}\n",
     "{\"ie\":50,\"forallE\":{\"binderInfo\":\"default\",\"body\":37,\"name\":4,\"type\":1}}\n",
     "{\"ie\":51,\"forallE\":{\"binderInfo\":\"default\",\"body\":50,\"name\":12,\"type\":37}}\n",
     "{\"ie\":52,\"const\":{\"name\":22,\"us\":[2]}}\n",
@@ -377,7 +412,11 @@ const AUTO_PROVE_BASE_NDJSON: &str = concat!(
     "{\"ie\":55,\"forallE\":{\"binderInfo\":\"default\",\"body\":54,\"name\":14,\"type\":12}}\n",
     "{\"ie\":56,\"forallE\":{\"binderInfo\":\"default\",\"body\":55,\"name\":4,\"type\":1}}\n",
     "{\"ie\":57,\"forallE\":{\"binderInfo\":\"default\",\"body\":56,\"name\":12,\"type\":37}}\n",
-    "{\"inductive\":{\"types\":[{\"name\":22,\"levelParams\":[6],\"type\":51,\"numParams\":2,\"numIndices\":0,\"all\":[22],\"ctors\":[23],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":23,\"levelParams\":[6],\"type\":57,\"induct\":22,\"cidx\":0,\"numParams\":2,\"numFields\":1,\"isUnsafe\":false}],\"recs\":[]}}\n",
+    "{\"inductive\":{\"types\":[{\"name\":22,\"levelParams\":[6],\"type\":51,\"numParams\":2,",
+    "\"numIndices\":0,\"all\":[22],\"ctors\":[23],\"numNested\":0,\"isRec\":false,",
+    "\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":23,\"levelParams\":[6],",
+    "\"type\":57,\"induct\":22,\"cidx\":0,\"numParams\":2,\"numFields\":1,",
+    "\"isUnsafe\":false}],\"recs\":[]}}\n",
     "{\"ie\":58,\"app\":{\"arg\":12,\"fn\":52}}\n",
     "{\"ie\":59,\"app\":{\"arg\":5,\"fn\":58}}\n",
     "{\"ie\":60,\"forallE\":{\"binderInfo\":\"default\",\"body\":8,\"name\":16,\"type\":59}}\n",
@@ -408,7 +447,11 @@ const AUTO_PROVE_BASE_NDJSON: &str = concat!(
     "{\"ie\":83,\"app\":{\"arg\":5,\"fn\":82}}\n",
     "{\"ie\":84,\"forallE\":{\"binderInfo\":\"default\",\"body\":83,\"name\":14,\"type\":5}}\n",
     "{\"ie\":85,\"forallE\":{\"binderInfo\":\"default\",\"body\":84,\"name\":12,\"type\":3}}\n",
-    "{\"inductive\":{\"types\":[{\"name\":26,\"levelParams\":[6],\"type\":79,\"numParams\":2,\"numIndices\":1,\"all\":[26],\"ctors\":[27],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":27,\"levelParams\":[6],\"type\":85,\"induct\":26,\"cidx\":0,\"numParams\":2,\"numFields\":0,\"isUnsafe\":false}],\"recs\":[]}}\n",
+    "{\"inductive\":{\"types\":[{\"name\":26,\"levelParams\":[6],\"type\":79,\"numParams\":2,",
+    "\"numIndices\":1,\"all\":[26],\"ctors\":[27],\"numNested\":0,\"isRec\":false,",
+    "\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":27,\"levelParams\":[6],",
+    "\"type\":85,\"induct\":26,\"cidx\":0,\"numParams\":2,\"numFields\":0,",
+    "\"isUnsafe\":false}],\"recs\":[]}}\n",
     "{\"ie\":86,\"const\":{\"name\":19,\"us\":[0]}}\n",
     "{\"ie\":87,\"app\":{\"arg\":38,\"fn\":86}}\n",
     "{\"ie\":88,\"app\":{\"arg\":87,\"fn\":86}}\n",
@@ -533,7 +576,7 @@ usage: noble ucm test <path|#hash> --store <dir> [--args <u64,...>] \
 
 const UCM_PROVE_USAGE: &str = "\
 usage: noble ucm prove <path|#hash> --store <dir> \
-(--auto [--isa x86_64-baseline] [--code-layout chunked_u8|flat_u8] [--lean-olean-dir <dir>] [--require-proof-admitted] [--spec-id <hex64>] | \
+(--auto [--isa x86_64-baseline] [--code-layout chunked_u8|flat_u8] [--lean-olean-dir <dir>] [--bytearray-ref] [--require-proof-admitted] [--spec-id <hex64>] | \
 --npkg <file.npkg> --proof-nld1 <file.nld1> --isa <isa> --step-bound <N> --stack-bytes <B> \
 --nanoda-stack <B> --con-ron-verified <bool> --leanchecker-verified <bool> \
 [--checker-id <id>] [--spec-id <hex64>] [--abi-id <hex64>] [--ct <0..2>] \
@@ -1304,6 +1347,7 @@ enum ProveModeCli {
     Auto {
         code_layout: ByteListLayout,
         require_proof_admitted: bool,
+        bytearray_ref: bool,
         lean_olean_dir: Option<PathBuf>,
     },
 }
@@ -1618,6 +1662,7 @@ fn finish_auto_prove_cli_args(
     store_dir: PathBuf,
     acc: ProveFlagAcc,
     require_proof_admitted: bool,
+    bytearray_ref: bool,
     format: UcmOutputFormat,
 ) -> Result<ProveCliArgs, UcmCliError> {
     reject_auto_manual_conflicts(&acc)?;
@@ -1648,6 +1693,7 @@ fn finish_auto_prove_cli_args(
         mode: ProveModeCli::Auto {
             code_layout,
             require_proof_admitted,
+            bytearray_ref,
             lean_olean_dir: acc.lean_olean_dir,
         },
         branch,
@@ -1660,6 +1706,7 @@ fn finish_prove_cli_args(
     acc: ProveFlagAcc,
     auto_mode: bool,
     require_proof_admitted: bool,
+    bytearray_ref: bool,
     format: UcmOutputFormat,
 ) -> Result<ProveCliArgs, UcmCliError> {
     let cmd = "noble ucm prove";
@@ -1674,6 +1721,7 @@ fn finish_prove_cli_args(
             store_dir,
             acc,
             require_proof_admitted,
+            bytearray_ref,
             format,
         );
     }
@@ -1690,6 +1738,11 @@ fn finish_prove_cli_args(
     if require_proof_admitted {
         return Err(ucm_usage_err(
             "--require-proof-admitted is only valid with `--auto` for `noble ucm prove`",
+        ));
+    }
+    if bytearray_ref {
+        return Err(ucm_usage_err(
+            "--bytearray-ref is only valid with `--auto` for `noble ucm prove`",
         ));
     }
     let npkg_path = require_path_opt(&acc.npkg, "--npkg <file.npkg>", cmd)?;
@@ -1742,11 +1795,12 @@ fn parse_prove_cli_args(args: &[String]) -> Result<Option<ProveCliArgs>, UcmCliE
     let mut acc = ProveFlagAcc::new();
     let mut auto_mode = false;
     let mut require_proof_admitted = false;
+    let mut bytearray_ref = false;
     let spec = FlagScanSpec {
         cmd,
         usage: UCM_PROVE_USAGE,
         value_flags: PROVE_VALUE_FLAGS,
-        bool_flags: &["--auto", "--require-proof-admitted"],
+        bool_flags: &["--auto", "--require-proof-admitted", "--bytearray-ref"],
         max_positionals: 2,
     };
     let Some(scanned) = scan_cli_flags(
@@ -1770,6 +1824,15 @@ fn parse_prove_cli_args(args: &[String]) -> Result<Option<ProveCliArgs>, UcmCliE
                 require_proof_admitted = true;
                 Ok(())
             }
+            "--bytearray-ref" => {
+                if bytearray_ref {
+                    return Err(ucm_usage_err(format!(
+                        "duplicate --bytearray-ref for `{cmd}`"
+                    )));
+                }
+                bytearray_ref = true;
+                Ok(())
+            }
             other => Err(ucm_usage_err(format!("unknown flag `{other}` for `{cmd}`"))),
         },
     )?
@@ -1781,6 +1844,7 @@ fn parse_prove_cli_args(args: &[String]) -> Result<Option<ProveCliArgs>, UcmCliE
         acc,
         auto_mode,
         require_proof_admitted,
+        bytearray_ref,
         scanned.format,
     )?))
 }
@@ -1925,8 +1989,11 @@ struct AutoProveTelemetry {
     compiled_code_bytes: usize,
     behavioral_proof_discharged: bool,
     step_bound: u64,
-    cert_kind: Option<Ext5BehavioralCertKind>,
+    cert_kind: Option<BehavioralAutoCertKind>,
     toolchain_pinned: Option<bool>,
+    bytearray_ref_o1_verified: bool,
+    bytearray_ref_cic_steps: Option<u64>,
+    bytearray_ref_nld1_bytes_len: Option<usize>,
 }
 
 enum ProveParetoPayload {
@@ -3186,10 +3253,245 @@ fn replay_behavioral_auto_through_gate17(
         step_bound: bundle.step_bound(),
         replayed_symbol_count,
         kernel_replay_steps,
-        cert_kind: bundle.cert_kind().clone(),
+        cert_kind: BehavioralAutoCertKind::Ext5(bundle.cert_kind().clone()),
         toolchain_pinned: bundle.toolchain_pinned(),
     };
     Ok((witness, payload))
+}
+
+fn replay_ext6_behavioral_auto_through_gate17(
+    inp: &ProveCliArgs,
+    spec_id: &Blake3Hex32,
+    abi_id: &Blake3Hex32,
+    fn_name: &str,
+    stack_bytes: u64,
+    npkg_bytes: &[u8],
+    exec_text_blake3: &Blake3Hex32,
+    artifact_blake3: &Blake3Hex32,
+    bundle: &Ext6ElaboratedNld1Bundle,
+) -> Result<(BehavioralAutoProofWitness, ProveParetoPayload), UcmCliError> {
+    let expected_pin = match (
+        bundle.refines_exact_machine_bytes(),
+        expected_stmt_head_const(bundle.expected_statement()),
+    ) {
+        (true, Some("NobleNativeExt6.Ext6DecodedLoopCert")) => PINNED_EXT6_MEANING_BLAKE3,
+        (true, Some("NobleNativeExt6.Ext6BufKernelCert")) => PINNED_EXT6_BUF_CERT_MEANING_BLAKE3,
+        _ => {
+            return Err(UcmCliError::fail(
+                E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED,
+                "only machine-code-refining Ext6DecodedLoopCert or Ext6BufKernelCert may mint ProofAdmitted",
+            ));
+        }
+    };
+    let base_pin_hex = Blake3Hex32::from_bytes(bundle.base_checkpoint().closure_blake3()).to_hex();
+    if base_pin_hex != expected_pin {
+        return Err(UcmCliError::fail(
+            E_EXT6_BASE_PIN_MISMATCH,
+            format!(
+                "Ext6 base checkpoint closure `{base_pin_hex}` != compiled-in pin `{expected_pin}`"
+            ),
+        ));
+    }
+    if bundle.step_bound() == 0 || bundle.step_bound() == u64::MAX {
+        return Err(UcmCliError::fail(
+            E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED,
+            "Ext6 behavioral auto proof must carry a finite non-zero step_bound (< u64::MAX)",
+        ));
+    }
+    let key = (inp.isa_tag.clone(), fn_name.to_string());
+    let mut expected_statements = BTreeMap::new();
+    expected_statements.insert(key.clone(), bundle.expected_statement().clone());
+    let mut symbol_bindings = BTreeMap::new();
+    symbol_bindings.insert(
+        key.clone(),
+        DeltaCodeBinding {
+            code_def: bundle.code_def().to_string(),
+            code_layout: bundle.code_layout(),
+            meaning_closure_blake3: bundle.meaning_closure_blake3(),
+        },
+    );
+    let mut expected_symbol_spec_ids = BTreeMap::new();
+    expected_symbol_spec_ids.insert(key, *spec_id.as_bytes());
+    let policy = NpkgV3AdmissionPolicy {
+        base_checkpoint: bundle.base_checkpoint(),
+        expected_symbol_spec_ids: Some(&expected_symbol_spec_ids),
+        expected_statements: &expected_statements,
+        symbol_bindings: &symbol_bindings,
+        limits: EXT6_KERNEL_LIMITS,
+    };
+    let auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+        expected_spec_id: Some(*spec_id.as_bytes()),
+        expected_exec_text_blake3: Some(*exec_text_blake3.as_bytes()),
+        expected_artifact_blake3: Some(*artifact_blake3.as_bytes()),
+    };
+    // Gate 17 choke point: reuse existing `verify_npkg_v3_embed_admitted` exclusively.
+    let (embed_binding, admitted) = verify_npkg_v3_embed_admitted(npkg_bytes, &auth, &policy)
+        .map_err(|e| UcmCliError::fail(e.code, e.message))?;
+    let inner = admitted.view();
+    if !inner.admitted() || !inner.spec_verified() || !inner.code_bound() {
+        return Err(UcmCliError::fail(
+            E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED,
+            "Ext6 Gate 17 replay did not yield admitted=true, spec_verified=true, code_bound=true",
+        ));
+    }
+    let payload = verify_admitted_candidate_matches_cli(
+        &admitted,
+        &embed_binding,
+        &LiveAdmitMatchCtx {
+            npkg_bytes,
+            spec_id,
+            abi_id,
+            isa_tag: &inp.isa_tag,
+            step_bound: bundle.step_bound(),
+            stack_bytes,
+            ct_level: inp.ct_level,
+            certified_steps_const: Some(bundle.step_bound()),
+            auth_mode: LiveProveAuthMode::AutoKeylessBehavioralProof,
+        },
+    )?;
+    let (replayed_symbol_count, kernel_replay_steps) = match &payload {
+        ProveParetoPayload::ProofAdmitted {
+            candidate: _,
+            proof_table_blob: _,
+            proof_table_bytes: _,
+            replayed_symbol_count,
+            kernel_replay_steps,
+            auth_mode: _,
+        } => (*replayed_symbol_count, *kernel_replay_steps),
+        ProveParetoPayload::StructuralUnadmitted(_)
+        | ProveParetoPayload::IntegrityAdmitted {
+            candidate: _,
+            proof_table_blob: _,
+            proof_table_bytes: _,
+            replayed_symbol_count: _,
+            kernel_replay_steps: _,
+        } => {
+            return Err(UcmCliError::fail(
+                E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED,
+                "internal invariant: expected ProofAdmitted payload after Ext6 Gate 17 replay",
+            ));
+        }
+    };
+    let witness = BehavioralAutoProofWitness {
+        checker_id: DEFAULT_UCM_PROVE_BEHAVIORAL_EXT6_CHECKER_ID,
+        step_bound: bundle.step_bound(),
+        replayed_symbol_count,
+        kernel_replay_steps,
+        cert_kind: BehavioralAutoCertKind::Ext6(bundle.cert_kind().clone()),
+        toolchain_pinned: bundle.toolchain_pinned(),
+    };
+    Ok((witness, payload))
+}
+
+fn try_ext6_behavioral_auto_prove(
+    inp: &ProveCliArgs,
+    binding: &TermBinding,
+    spec_id: &Blake3Hex32,
+    fn_name: &str,
+    rendered_nssa: &str,
+    artifact: &RegallocStoreWorldArtifact,
+    lean_olean_dir: Option<&Path>,
+) -> Result<Option<Result<VerifiedProveInputs, String>>, UcmCliError> {
+    if resolve_ext6_olean_dir(lean_olean_dir).is_none() {
+        return Ok(None);
+    }
+    let plan_opt = generate_ext6_behavioral_certificate(rendered_nssa, &artifact.text_bytes, None)
+        .map_err(|e| UcmCliError::fail(e.code, e.message))?;
+    let Some(plan) = plan_opt else {
+        return Ok(None);
+    };
+    if !plan.refines_exact_machine_bytes() {
+        return Ok(None);
+    }
+    let bundle = match elaborate_and_export_ext6_behavioral_nld1(&plan, lean_olean_dir) {
+        Ok(b) => b,
+        Err(e) if e.code == E_EXT6_BASE_PIN_MISMATCH => {
+            return Err(UcmCliError::fail(e.code, e.message));
+        }
+        Err(e) => {
+            return Ok(Some(Err(format!("{}: {}", e.code, e.message))));
+        }
+    };
+    // Default for Ext6: also verify O(1) ByteArrayRef delta through NoStdLeanKernel.
+    let baref_plan = generate_ext6_bytearray_ref_certificate(
+        fn_name,
+        plan.ssa_blake3(),
+        &artifact.text_bytes,
+        bundle.step_bound(),
+        bundle.cert_kind().profile_tag(),
+    )
+    .map_err(|e| UcmCliError::fail(e.code, e.message))?;
+    let baref_report = match verify_ext6_bytearray_ref_nld1_o1(
+        &baref_plan,
+        &artifact.text_bytes,
+        lean_olean_dir,
+    ) {
+        Ok(r) => r,
+        Err(e) if e.code == E_EXT6_BASE_PIN_MISMATCH => {
+            return Err(UcmCliError::fail(e.code, e.message));
+        }
+        Err(e) => {
+            return Ok(Some(Err(format!("{}: {}", e.code, e.message))));
+        }
+    };
+
+    let stack_bytes = artifact.static_stack_bound_bytes as u64;
+    let (contract_id, abi_id) =
+        derive_auto_contract_and_abi_ids(spec_id, &binding.dag_root, &inp.isa_tag, stack_bytes);
+    let (npkg_bytes, exec_text_blake3, artifact_blake3) = build_auto_npkg_v3_with_target(
+        fn_name,
+        artifact,
+        spec_id,
+        &contract_id,
+        &abi_id,
+        bundle.target_root(),
+        b"noble-ucm-prove-behavioral-auto-ext6/v1",
+        bundle.nld1_bytes(),
+    )?;
+    let (witness, pareto_payload) = replay_ext6_behavioral_auto_through_gate17(
+        inp,
+        spec_id,
+        &abi_id,
+        fn_name,
+        stack_bytes,
+        &npkg_bytes,
+        &exec_text_blake3,
+        &artifact_blake3,
+        &bundle,
+    )?;
+    let semantics_blake3 = Blake3Hex32::from_bytes(bundle.base_checkpoint().closure_blake3());
+    let proof_bytes = bundle.nld1_bytes().to_vec();
+    let npkg_v3_blob = Blake3Hex32::of_bytes(&npkg_bytes);
+    let proof_nld1_blob = Blake3Hex32::of_bytes(&proof_bytes);
+    let effective_checker_id = witness.checker_id().to_string();
+    let proven_step_bound = witness.step_bound();
+    let cert_kind = witness.cert_kind().clone();
+    Ok(Some(Ok(VerifiedProveInputs {
+        spec_id: spec_id.clone(),
+        abi_id,
+        effective_checker_id,
+        semantics_blake3,
+        npkg_bytes,
+        npkg_v3_blob,
+        proof_bytes,
+        proof_nld1_blob,
+        cache_entry: None,
+        nanoda_stack_bytes: 0,
+        con_ron_verified: false,
+        leanchecker_verified: false,
+        pareto_payload,
+        auto_telemetry: Some(AutoProveTelemetry {
+            code_layout: bundle.code_layout(),
+            compiled_code_bytes: artifact.text_bytes.len(),
+            behavioral_proof_discharged: true,
+            step_bound: proven_step_bound,
+            cert_kind: Some(cert_kind),
+            toolchain_pinned: Some(witness.toolchain_pinned()),
+            bytearray_ref_o1_verified: true,
+            bytearray_ref_cic_steps: Some(baref_report.cic_steps()),
+            bytearray_ref_nld1_bytes_len: Some(baref_report.nld1_bytes_len()),
+        }),
+    })))
 }
 
 fn try_behavioral_auto_prove(
@@ -3199,22 +3501,35 @@ fn try_behavioral_auto_prove(
     fn_name: &str,
     rendered_nssa: &str,
     artifact: &RegallocStoreWorldArtifact,
+    bytearray_ref: bool,
     lean_olean_dir: Option<&Path>,
 ) -> Result<Result<VerifiedProveInputs, String>, UcmCliError> {
+    if let Some(ext6_res) = try_ext6_behavioral_auto_prove(
+        inp,
+        binding,
+        spec_id,
+        fn_name,
+        rendered_nssa,
+        artifact,
+        lean_olean_dir,
+    )? {
+        return Ok(ext6_res);
+    }
+
     let plan_opt = generate_ext5_behavioral_certificate(rendered_nssa, &artifact.text_bytes, None)
         .map_err(|e| UcmCliError::fail(e.code, e.message))?;
     let Some(plan) = plan_opt else {
         return Ok(Err(
-            "term falls outside the automated NobleNativeRefineExt5 machine-code-refining \
-             fragment (straight-line scalar BehavioralScalarKernelCert)"
+            "term falls outside the automated NobleNativeRefineExt5/Ext6 machine-code-refining \
+             fragment (straight-line scalar, decoded bounded linear loop, or disjoint-slice buffer)"
                 .to_string(),
         ));
     };
     if !plan.refines_exact_machine_bytes() {
         return Ok(Err(
             "BehavioralHintLoopCert verifies only an abstract Z3-guided loop model and does not \
-             decode or refine x86-64 machine bytes; routing honestly to IntegrityAdmitted \
-             (step_bound=u64::MAX)"
+             decode or refine x86-64 machine bytes; provide NobleNativeRefineExt6.olean for \
+             decoded loop ProofAdmitted or route honestly to IntegrityAdmitted (step_bound=u64::MAX)"
                 .to_string(),
         ));
     }
@@ -3227,6 +3542,35 @@ fn try_behavioral_auto_prove(
             return Ok(Err(format!("{}: {}", e.code, e.message)));
         }
     };
+    let (bytearray_ref_o1_verified, bytearray_ref_cic_steps, bytearray_ref_nld1_bytes_len) =
+        if bytearray_ref && resolve_ext6_olean_dir(lean_olean_dir).is_some() {
+            let baref_plan = generate_ext6_bytearray_ref_certificate(
+                fn_name,
+                plan.ssa_blake3(),
+                &artifact.text_bytes,
+                bundle.step_bound(),
+                "x86_64-ext5-scalar",
+            )
+            .map_err(|e| UcmCliError::fail(e.code, e.message))?;
+            let baref_report = match verify_ext6_bytearray_ref_nld1_o1(
+                &baref_plan,
+                &artifact.text_bytes,
+                lean_olean_dir,
+            ) {
+                Ok(r) => r,
+                Err(e) if e.code == E_EXT6_BASE_PIN_MISMATCH => {
+                    return Err(UcmCliError::fail(e.code, e.message));
+                }
+                Err(e) => return Ok(Err(format!("{}: {}", e.code, e.message))),
+            };
+            (
+                true,
+                Some(baref_report.cic_steps()),
+                Some(baref_report.nld1_bytes_len()),
+            )
+        } else {
+            (false, None, None)
+        };
     let stack_bytes = artifact.static_stack_bound_bytes as u64;
     let (contract_id, abi_id) =
         derive_auto_contract_and_abi_ids(spec_id, &binding.dag_root, &inp.isa_tag, stack_bytes);
@@ -3279,6 +3623,9 @@ fn try_behavioral_auto_prove(
             step_bound: proven_step_bound,
             cert_kind: Some(cert_kind),
             toolchain_pinned: Some(witness.toolchain_pinned()),
+            bytearray_ref_o1_verified,
+            bytearray_ref_cic_steps,
+            bytearray_ref_nld1_bytes_len,
         }),
     }))
 }
@@ -3287,6 +3634,7 @@ fn validate_auto_prove_artifacts(
     inp: &ProveCliArgs,
     code_layout: ByteListLayout,
     require_proof_admitted: bool,
+    bytearray_ref: bool,
     lean_olean_dir: Option<&Path>,
     binding: &TermBinding,
     reconstructed: &ReconstructedStoreWorldProg,
@@ -3302,6 +3650,7 @@ fn validate_auto_prove_artifacts(
         &fn_name,
         &rendered_nssa,
         &artifact,
+        bytearray_ref,
         lean_olean_dir,
     )? {
         Ok(behavioral_verified) => return Ok(behavioral_verified),
@@ -3353,6 +3702,9 @@ fn validate_auto_prove_artifacts(
             step_bound: prep.step_bound,
             cert_kind: None,
             toolchain_pinned: None,
+            bytearray_ref_o1_verified: false,
+            bytearray_ref_cic_steps: None,
+            bytearray_ref_nld1_bytes_len: None,
         }),
     })
 }
@@ -3618,11 +3970,13 @@ fn validate_prove_artifacts(
         ProveModeCli::Auto {
             code_layout,
             require_proof_admitted,
+            bytearray_ref,
             lean_olean_dir,
         } => validate_auto_prove_artifacts(
             inp,
             *code_layout,
             *require_proof_admitted,
+            *bytearray_ref,
             lean_olean_dir.as_deref(),
             binding,
             reconstructed,
@@ -4183,7 +4537,19 @@ fn emit_prove_report(data: &ProveReportData<'_>) -> Result<(), UcmCliError> {
         .auto_telemetry
         .as_ref()
         .and_then(|t| t.toolchain_pinned);
-    let json_val = json!({
+    let bytearray_ref_o1_verified = data
+        .auto_telemetry
+        .as_ref()
+        .is_some_and(|t| t.bytearray_ref_o1_verified);
+    let bytearray_ref_cic_steps = data
+        .auto_telemetry
+        .as_ref()
+        .and_then(|t| t.bytearray_ref_cic_steps);
+    let bytearray_ref_nld1_bytes_len = data
+        .auto_telemetry
+        .as_ref()
+        .and_then(|t| t.bytearray_ref_nld1_bytes_len);
+    let mut json_val = json!({
         "schema": UCM_PROVE_SCHEMA_V1,
         "ok": true,
         "auto_compiled": auto_compiled,
@@ -4224,6 +4590,20 @@ fn emit_prove_report(data: &ProveReportData<'_>) -> Result<(), UcmCliError> {
         "execution_admitted": false,
         "admission_note": admission_note,
     });
+    if let Some(obj) = json_val.as_object_mut() {
+        obj.insert(
+            "bytearray_ref_o1_verified".to_string(),
+            json!(bytearray_ref_o1_verified),
+        );
+        obj.insert(
+            "bytearray_ref_cic_steps".to_string(),
+            json!(bytearray_ref_cic_steps),
+        );
+        obj.insert(
+            "bytearray_ref_nld1_bytes_len".to_string(),
+            json!(bytearray_ref_nld1_bytes_len),
+        );
+    }
     let cache_root_row = data
         .tx
         .cache_root

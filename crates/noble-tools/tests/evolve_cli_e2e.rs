@@ -151,7 +151,7 @@ fn evolve_cli_args_and_fail_closed_unsound_candidate_rejection() {
     assert!(top_help.status.success());
     let top_help_text = String::from_utf8_lossy(&top_help.stderr);
     assert!(
-        top_help_text.contains("evolve <FILE.nssa>"),
+        top_help_text.contains("evolve <FILE.nssa|.nsrc>"),
         "top-level help must document `evolve`"
     );
     assert!(

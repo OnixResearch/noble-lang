@@ -91,7 +91,8 @@ const MAX_WATCH_EVENTS: usize = 10_000;
 const MAX_SEED_DIR_DEPTH: usize = 8;
 
 /// Honest boundary admission note emitted on remote bundle pack/verify.
-pub const UCM_REMOTE_ADMISSION_NOTE: &str = "Remote closure verifies BLAKE3 integrity and .npkg v3 structural layout only; \
+pub const UCM_REMOTE_ADMISSION_NOTE: &str =
+    "Remote closure verifies BLAKE3 integrity and .npkg v3 structural layout only; \
      RX sealing remains strictly gated by typed Gate 17 .npkg v3 admission.";
 
 /// Frozen JSON schema identifiers for `noble ucm` subcommands.
@@ -136,9 +137,9 @@ pub const UCM_CLI_USAGE: &str = "\
 usage: noble ucm <subcommand> [args...]
   noble ucm init --store <dir> [--branch main] [--json]
       Initialize a content-addressed namespace branch snapshot in <dir>.
-  noble ucm add <file.nssa> --as <path> --store <dir> [--branch main] [--spec-id <hex64>] [--callee-root <hex64>]... [--doc <summary>] [--json]
-      Parse .nssa, compute canonical signature_digest, store NFD1 DAG in CAS, and bind <path>.
-  noble ucm update <file.nssa> --as <path> --store <dir> [--branch main] [--spec-id <hex64>] \
+  noble ucm add <file.nssa|file.nsrc> --as <path> --store <dir> [--branch main] [--spec-id <hex64>] [--callee-root <hex64>]... [--doc <summary>] [--json]
+      Parse .nssa (or lower structured .nsrc), compute canonical signature_digest, store NFD1 DAG in CAS, and bind <path>.
+  noble ucm update <file.nssa|file.nsrc> --as <path> --store <dir> [--branch main] [--spec-id <hex64>] \
 [--callee-root <hex64>]... [--clear-callee-roots] [--doc <summary>] [--json]
       Update <path>, compute transitive reverse-dependency frontier and alpha-equivalence cutoff.
   noble ucm move <old.path> <new.path> --store <dir> [--branch main] [--json]
@@ -215,9 +216,7 @@ impl BranchName {
         if bytes.is_empty() || bytes.len() > MAX_UCM_BRANCH_BYTES {
             return Err(UcmCliError::fail(
                 E_NUCM_INVALID_BRANCH,
-                format!(
-                    "branch name `{raw}` length outside 1..={MAX_UCM_BRANCH_BYTES}"
-                ),
+                format!("branch name `{raw}` length outside 1..={MAX_UCM_BRANCH_BYTES}"),
             ));
         }
         let first_ok = matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9');
@@ -518,10 +517,14 @@ fn push_positional_arg(
     cmd: &str,
 ) -> Result<(), UcmCliError> {
     if other.is_empty() {
-        return Err(ucm_usage_err(format!("empty positional argument for `{cmd}`")));
+        return Err(ucm_usage_err(format!(
+            "empty positional argument for `{cmd}`"
+        )));
     }
     if parsed.positionals.len() >= 8 {
-        return Err(ucm_usage_err(format!("too many positional arguments for `{cmd}`")));
+        return Err(ucm_usage_err(format!(
+            "too many positional arguments for `{cmd}`"
+        )));
     }
     parsed.positionals.push(other.to_string());
     Ok(())
@@ -560,9 +563,9 @@ fn parse_ucm_flags(
             | "--theirs" | "--into" | "--npkg" | "--bundle" | "--interval-ms" | "--max-events"
             | "--dir" | "--peer-store" => {
                 check_flag_allowed(arg, allowed, cmd)?;
-                let val = args.get(i.saturating_add(1)).ok_or_else(|| {
-                    ucm_usage_err(format!("{arg} requires a value for `{cmd}`"))
-                })?;
+                let val = args
+                    .get(i.saturating_add(1))
+                    .ok_or_else(|| ucm_usage_err(format!("{arg} requires a value for `{cmd}`")))?;
                 if val.starts_with("--") {
                     return Err(ucm_usage_err(format!(
                         "{arg} requires a value before flag `{val}` for `{cmd}`"
@@ -576,7 +579,9 @@ fn parse_ucm_flags(
                     check_flag_allowed(flag, allowed, cmd)?;
                     assign_ucm_flag(&mut parsed, flag, val, cmd)?;
                 } else if other.starts_with('-') {
-                    return Err(ucm_usage_err(format!("unknown argument `{other}` for `{cmd}`")));
+                    return Err(ucm_usage_err(format!(
+                        "unknown argument `{other}` for `{cmd}`"
+                    )));
                 } else {
                     push_positional_arg(&mut parsed, other, cmd)?;
                 }
@@ -640,9 +645,7 @@ fn assign_ucm_flag(
         "--max-events" => assign_once_str(&mut parsed.max_events, val, flag, cmd),
         "--dir" => assign_once_path(&mut parsed.dir, val, flag, cmd),
         "--peer-store" => assign_once_path(&mut parsed.peer_store, val, flag, cmd),
-        other => Err(ucm_usage_err(format!(
-            "unknown flag `{other}` for `{cmd}`"
-        ))),
+        other => Err(ucm_usage_err(format!("unknown flag `{other}` for `{cmd}`"))),
     }
 }
 
@@ -839,7 +842,10 @@ pub(crate) fn read_branch_head_if_present(
         Err(ReadRegularFileError::SymlinkAttack(msg)) => {
             return Err(UcmCliError::fail(
                 E_NUCM_IO,
-                format!("symlink rejected for branch head `{}`: {msg}", path.display()),
+                format!(
+                    "symlink rejected for branch head `{}`: {msg}",
+                    path.display()
+                ),
             ));
         }
         Err(ReadRegularFileError::Other) => {
@@ -886,7 +892,10 @@ pub(crate) fn open_existing_store_if_present(
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(UcmCliError::fail(
                     E_NUCM_IO,
-                    format!("store path `{}` is not a non-symlink directory", resolved.display()),
+                    format!(
+                        "store path `{}` is not a non-symlink directory",
+                        resolved.display()
+                    ),
                 ));
             }
         }
@@ -904,7 +913,10 @@ pub(crate) fn open_existing_store_if_present(
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(UcmCliError::fail(
                     E_NUCM_IO,
-                    format!("store blobs path `{}` is not a non-symlink directory", blobs_dir.display()),
+                    format!(
+                        "store blobs path `{}` is not a non-symlink directory",
+                        blobs_dir.display()
+                    ),
                 ));
             }
         }
@@ -943,6 +955,61 @@ pub(crate) struct LoweredNssaProgram {
     pub(crate) dag_root: Blake3Hex32,
     pub(crate) wire_bytes: Vec<u8>,
     pub(crate) wire_blob_blake3: Blake3Hex32,
+    pub(crate) structured_source_blake3: Option<String>,
+}
+
+pub(crate) fn is_nsrc_path_or_uri(label_path: &Path) -> bool {
+    if label_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("nsrc"))
+    {
+        return true;
+    }
+    let raw = label_path.to_string_lossy();
+    let without_query = raw.split(['?', '#']).next().unwrap_or(raw.as_ref());
+    without_query
+        .rsplit('.')
+        .next()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("nsrc"))
+}
+
+pub(crate) fn has_structured_nsrc_header(source: &str) -> bool {
+    for raw_line in source.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        if trimmed.starts_with("#[repr(packed)]") || trimmed.starts_with("enum ") {
+            return true;
+        }
+        if trimmed.starts_with("@pre(")
+            || trimmed.starts_with("@post(")
+            || trimmed.starts_with("@requires(")
+            || trimmed.starts_with("@ensures(")
+        {
+            return true;
+        }
+        if let Some(after_fn) = trimmed.strip_prefix("fn ") {
+            if let (Some(open), Some(close)) = (after_fn.find('('), after_fn.find(')')) {
+                if close > open {
+                    let params = &after_fn[open.saturating_add(1)..close];
+                    if !params.trim().is_empty() && !params.contains('%') {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if trimmed.starts_with("@pre ") && trimmed.contains('(') && trimmed.contains(')') {
+            return true;
+        }
+        if trimmed.starts_with("@pre ") {
+            continue;
+        }
+        return false;
+    }
+    false
 }
 
 pub(crate) fn parse_and_lower_nssa_bytes(
@@ -955,8 +1022,31 @@ pub(crate) fn parse_and_lower_nssa_bytes(
             format!("`{}` is not valid UTF-8: {e}", label_path.display()),
         )
     })?;
+    let (nssa_owned, structured_source_blake3) =
+        if is_nsrc_path_or_uri(label_path) || has_structured_nsrc_header(source) {
+            let lowered_nsrc = noble_lower::structured_frontend::lower_structured_to_nssa(source)
+                .map_err(|e| {
+                UcmCliError::fail(
+                    e.code(),
+                    format!(
+                        "failed lowering `{}` as structured .nsrc: {e}",
+                        label_path.display()
+                    ),
+                )
+            })?;
+            (
+                Some(lowered_nsrc.nssa_source().to_string()),
+                Some(lowered_nsrc.structured_source_blake3().as_str().to_string()),
+            )
+        } else {
+            (None, None)
+        };
+    let effective_source = match nssa_owned.as_deref() {
+        Some(s) => s,
+        None => source,
+    };
     let resolver = BuiltinCalleeResolver::with_builtin_proved_kernels();
-    let prog = parse_store_world_ssa_with_resolver(source, &resolver).map_err(|e| {
+    let prog = parse_store_world_ssa_with_resolver(effective_source, &resolver).map_err(|e| {
         UcmCliError::fail(
             E_NUCM_INVALID_NSSA,
             format!(
@@ -977,6 +1067,7 @@ pub(crate) fn parse_and_lower_nssa_bytes(
         dag_root,
         wire_bytes,
         wire_blob_blake3,
+        structured_source_blake3,
     })
 }
 
@@ -992,9 +1083,8 @@ pub(crate) fn parse_optional_hex32(
     match raw {
         None => Ok(None),
         Some(hex) => {
-            let parsed = Blake3Hex32::parse_hex(hex).map_err(|e| {
-                ucm_usage_err(format!("invalid {flag} digest `{hex}`: {e}"))
-            })?;
+            let parsed = Blake3Hex32::parse_hex(hex)
+                .map_err(|e| ucm_usage_err(format!("invalid {flag} digest `{hex}`: {e}")))?;
             Ok(Some(parsed))
         }
     }
@@ -1003,9 +1093,8 @@ pub(crate) fn parse_optional_hex32(
 fn parse_callee_roots(raws: &[String]) -> Result<Vec<Blake3Hex32>, UcmCliError> {
     let mut set: BTreeSet<Blake3Hex32> = BTreeSet::new();
     for raw in raws {
-        let digest = Blake3Hex32::parse_hex(raw).map_err(|e| {
-            ucm_usage_err(format!("invalid --callee-root digest `{raw}`: {e}"))
-        })?;
+        let digest = Blake3Hex32::parse_hex(raw)
+            .map_err(|e| ucm_usage_err(format!("invalid --callee-root digest `{raw}`: {e}")))?;
         set.insert(digest);
     }
     Ok(set.into_iter().collect())
@@ -1121,10 +1210,24 @@ fn commit_branch_snapshot_cas(
     Ok(next_digest)
 }
 
-fn default_doc_summary(doc: Option<String>, prog: &StoreWorldSsaProgram) -> String {
+fn default_doc_summary(doc: Option<String>, lowered: &LoweredNssaProgram) -> String {
     match doc {
         Some(text) => text,
-        None => format!("fn {} (arity={})", prog.fn_name(), prog.arity()),
+        None => match lowered.structured_source_blake3.as_deref() {
+            Some(digest) => {
+                let prefix = digest.get(..16).unwrap_or(digest);
+                format!(
+                    "fn {} (arity={}, nsrc={prefix})",
+                    lowered.prog.fn_name(),
+                    lowered.prog.arity()
+                )
+            }
+            None => format!(
+                "fn {} (arity={})",
+                lowered.prog.fn_name(),
+                lowered.prog.arity()
+            ),
+        },
     }
 }
 
@@ -1132,7 +1235,7 @@ fn run_ucm_add(args: &[String]) -> Result<(), UcmCliError> {
     let Some(inp) = parse_term_mutate_input(
         args,
         "noble ucm add",
-        "usage: noble ucm add <file.nssa> --as <path> --store <dir> [--branch main] [--json]",
+        "usage: noble ucm add <file.nssa|file.nsrc> --as <path> --store <dir> [--branch main] [--json]",
         F_STORE | F_BRANCH | F_AS | F_SPEC_ID | F_CALLEE_ROOT | F_DOC,
     )?
     else {
@@ -1145,7 +1248,10 @@ fn run_ucm_add(args: &[String]) -> Result<(), UcmCliError> {
     if snap.terms.contains_key(inp.ucm_path.as_str()) {
         return Err(UcmCliError::fail(
             E_UCM_TERM_ALREADY_EXISTS,
-            format!("term `{}` already exists (use update to replace it)", inp.ucm_path.as_str()),
+            format!(
+                "term `{}` already exists (use update to replace it)",
+                inp.ucm_path.as_str()
+            ),
         ));
     }
     if snap.terms.len() >= MAX_UCM_TERMS {
@@ -1164,7 +1270,7 @@ fn run_ucm_add(args: &[String]) -> Result<(), UcmCliError> {
         spec_id: inp.spec_id.clone(),
         npkg_v3_blob: None,
         callee_roots: inp.callee_roots.clone(),
-        doc_summary: default_doc_summary(inp.doc.clone(), &lowered.prog),
+        doc_summary: default_doc_summary(inp.doc.clone(), &lowered),
     };
     let next_snap = add_term(&snap, &inp.ucm_path, binding).map_err(map_store_err)?;
     let next_digest = commit_branch_snapshot_cas(
@@ -1174,7 +1280,14 @@ fn run_ucm_add(args: &[String]) -> Result<(), UcmCliError> {
         Some(&prev_head),
         &next_snap,
     )?;
-    emit_ucm_add_report(&inp, &lowered, &dag_blob, &dag_root, &next_digest, next_snap.generation)
+    emit_ucm_add_report(
+        &inp,
+        &lowered,
+        &dag_blob,
+        &dag_root,
+        &next_digest,
+        next_snap.generation,
+    )
 }
 
 fn emit_ucm_add_report(
@@ -1186,11 +1299,18 @@ fn emit_ucm_add_report(
     generation: u64,
 ) -> Result<(), UcmCliError> {
     let callee_hexes: Vec<String> = inp.callee_roots.iter().map(Blake3Hex32::to_hex).collect();
+    let source_kind = if lowered.structured_source_blake3.is_some() {
+        "nsrc"
+    } else {
+        "nssa"
+    };
     let json_val = json!({
         "schema": UCM_ADD_SCHEMA_V1,
         "ok": true,
         "branch": inp.branch.as_str(),
         "path": inp.ucm_path.as_str(),
+        "source_kind": source_kind,
+        "structured_source_blake3": lowered.structured_source_blake3,
         "dag_blob": dag_blob.to_hex(),
         "dag_root": dag_root.to_hex(),
         "signature_digest": lowered.signature_digest.to_hex(),
@@ -1204,6 +1324,7 @@ fn emit_ucm_add_report(
     let rows = [
         ("branch", inp.branch.as_str().to_string()),
         ("path", inp.ucm_path.as_str().to_string()),
+        ("source_kind", source_kind.to_string()),
         ("dag_root", dag_root.to_hex()),
         ("dag_blob", dag_blob.to_hex()),
         ("signature_digest", lowered.signature_digest.to_hex()),
@@ -1238,7 +1359,7 @@ fn build_updated_binding(
         spec_id: inp.spec_id.clone().or_else(|| existing.spec_id.clone()),
         npkg_v3_blob: preserved_npkg,
         callee_roots: resolved_callees,
-        doc_summary: default_doc_summary(inp.doc.clone(), &lowered.prog),
+        doc_summary: default_doc_summary(inp.doc.clone(), lowered),
     }
 }
 
@@ -1324,7 +1445,16 @@ fn run_ucm_alias(args: &[String]) -> Result<(), UcmCliError> {
     run_ucm_path_rebind(args, RebindKind::Alias)
 }
 
-fn rebind_spec(kind: RebindKind) -> (&'static str, &'static str, &'static str, &'static str, &'static str, &'static str) {
+fn rebind_spec(
+    kind: RebindKind,
+) -> (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+) {
     match kind {
         RebindKind::Move => (
             "noble ucm move",
@@ -1402,11 +1532,7 @@ fn run_ucm_path_rebind(args: &[String], kind: RebindKind) -> Result<(), UcmCliEr
 }
 
 fn run_ucm_view(args: &[String]) -> Result<(), UcmCliError> {
-    let parsed = parse_ucm_flags(
-        args,
-        "noble ucm view",
-        F_STORE | F_BRANCH | F_STYLE | F_OUT,
-    )?;
+    let parsed = parse_ucm_flags(args, "noble ucm view", F_STORE | F_BRANCH | F_STYLE | F_OUT)?;
     if parsed.help {
         println!("{UCM_CLI_USAGE}");
         return Ok(());
@@ -1434,8 +1560,7 @@ fn run_ucm_view(args: &[String]) -> Result<(), UcmCliError> {
         .map_err(map_store_err)?;
 
     let fn_name = derive_view_fn_name(&resolved_path);
-    let rendered =
-        render_store_world_prog_view(&prog, style, &fn_name).map_err(map_view_err)?;
+    let rendered = render_store_world_prog_view(&prog, style, &fn_name).map_err(map_view_err)?;
 
     if let Some(ref out_path) = parsed.out {
         write_file_atomic_nofollow(out_path, rendered.as_bytes())
@@ -1510,7 +1635,11 @@ fn run_ucm_find(args: &[String]) -> Result<(), UcmCliError> {
     match parsed.format {
         UcmOutputFormat::Json => print_json(&json_val),
         UcmOutputFormat::Text => {
-            println!("Noble UCM Find (branch={}, count={})", branch.as_str(), matches.len());
+            println!(
+                "Noble UCM Find (branch={}, count={})",
+                branch.as_str(),
+                matches.len()
+            );
             for item in &matches {
                 println!(
                     "  {}  #{}  sig={}",
@@ -1590,7 +1719,10 @@ fn run_ucm_diff(args: &[String]) -> Result<(), UcmCliError> {
         ("added", diff.added.len().to_string()),
         ("removed", diff.removed.len().to_string()),
         ("changed", diff.changed.len().to_string()),
-        ("renamed_same_hash", diff.renamed_same_hash.len().to_string()),
+        (
+            "renamed_same_hash",
+            diff.renamed_same_hash.len().to_string(),
+        ),
     ];
     emit_ucm_report(parsed.format, &json_val, "Noble UCM Diff", &rows)
 }
@@ -1658,7 +1790,15 @@ fn run_ucm_merge(args: &[String]) -> Result<(), UcmCliError> {
                 expected_into_prev.as_ref(),
                 &merged,
             )?;
-            emit_merge_clean(parsed.format, &base_b, &ours_b, &theirs_b, &into_b, &digest, &merged)
+            emit_merge_clean(
+                parsed.format,
+                &base_b,
+                &ours_b,
+                &theirs_b,
+                &into_b,
+                &digest,
+                &merged,
+            )
         }
         MergeOutcome::Conflicts(conflicts) => emit_merge_conflicts(
             parsed.format,
@@ -1827,7 +1967,10 @@ fn store_dir_exists_non_symlink(store_dir: &Path) -> Result<bool, UcmCliError> {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(UcmCliError::fail(
                     E_NUCM_IO,
-                    format!("store path `{}` is not a regular directory", resolved.display()),
+                    format!(
+                        "store path `{}` is not a regular directory",
+                        resolved.display()
+                    ),
                 ));
             }
             Ok(true)
@@ -1911,8 +2054,14 @@ fn run_ucm_scratch(args: &[String]) -> Result<(), UcmCliError> {
         ("path", ucm_path.as_str().to_string()),
         ("dag_root", eval.rec.dag_root),
         ("cache_hit", eval.cache_hit.to_string()),
-        ("alpha_equivalent", eval.preview.alpha_equivalent.to_string()),
-        ("affected_deps", eval.preview.affected_dependents.len().to_string()),
+        (
+            "alpha_equivalent",
+            eval.preview.alpha_equivalent.to_string(),
+        ),
+        (
+            "affected_deps",
+            eval.preview.affected_dependents.len().to_string(),
+        ),
     ];
     emit_ucm_report(parsed.format, &json_val, "Noble UCM Scratch", &rows)
 }
@@ -1922,12 +2071,16 @@ fn check_or_populate_scratch_cache(
     expected: &ScratchCacheRecord,
 ) -> Result<bool, UcmCliError> {
     let cache_file = scratch_cache_path(store_dir, &expected.dag_root)?;
-    let raw_opt = match read_regular_file_nofollow_if_present(&cache_file, MAX_SCRATCH_CACHE_BYTES) {
+    let raw_opt = match read_regular_file_nofollow_if_present(&cache_file, MAX_SCRATCH_CACHE_BYTES)
+    {
         Ok(opt) => opt,
         Err(ReadRegularFileError::SymlinkAttack(msg)) => {
             return Err(UcmCliError::fail(
                 E_NUCM_IO,
-                format!("symlink rejected for scratch cache `{}`: {msg}", cache_file.display()),
+                format!(
+                    "symlink rejected for scratch cache `{}`: {msg}",
+                    cache_file.display()
+                ),
             ));
         }
         Err(ReadRegularFileError::Other) => {
@@ -2087,14 +2240,18 @@ fn run_ucm_remote_pack(args: &[String]) -> Result<(), UcmCliError> {
     if !snap.terms.contains_key(ucm_path.as_str()) {
         return Err(UcmCliError::fail(
             E_UCM_TERM_NOT_FOUND,
-            format!("term `{}` not found in branch `{}`", ucm_path.as_str(), branch.as_str()),
+            format!(
+                "term `{}` not found in branch `{}`",
+                ucm_path.as_str(),
+                branch.as_str()
+            ),
         ));
     }
     store
         .put_blob_verified(&npkg_digest, &npkg_bytes)
         .map_err(map_store_err)?;
-    let plan = build_remote_closure_plan(&store, &snap, &ucm_path, npkg_digest)
-        .map_err(map_store_err)?;
+    let plan =
+        build_remote_closure_plan(&store, &snap, &ucm_path, npkg_digest).map_err(map_store_err)?;
     let (closure_blobs, blobs_hex) = collect_bundle_blobs_hex(&store, &plan)?;
     write_remote_bundle_file(&out_path, &plan, closure_blobs, blobs_hex)?;
 
@@ -2158,9 +2315,7 @@ fn decode_remote_bundle(
             "remote bundle forged execution_admitted=true (rejected fail-closed)",
         ));
     }
-    if raw_closure_blobs.len() > MAX_UCM_CLOSURE_BLOBS
-        || blobs_hex.len() > MAX_UCM_CLOSURE_BLOBS
-    {
+    if raw_closure_blobs.len() > MAX_UCM_CLOSURE_BLOBS || blobs_hex.len() > MAX_UCM_CLOSURE_BLOBS {
         return Err(UcmCliError::fail(
             E_UCM_CAPACITY_EXCEEDED,
             format!("remote bundle exceeds {MAX_UCM_CLOSURE_BLOBS} blobs"),
@@ -2191,9 +2346,8 @@ fn decode_remote_bundle(
 }
 
 fn parse_bundle_digest(hex: &str, label: &str) -> Result<Blake3Hex32, UcmCliError> {
-    Blake3Hex32::parse_hex(hex).map_err(|e| {
-        UcmCliError::fail(E_NUCM_REMOTE_BUNDLE_INVALID, format!("bad {label}: {e}"))
-    })
+    Blake3Hex32::parse_hex(hex)
+        .map_err(|e| UcmCliError::fail(E_NUCM_REMOTE_BUNDLE_INVALID, format!("bad {label}: {e}")))
 }
 
 fn validate_remote_closure_in_memory(
@@ -2284,11 +2438,7 @@ fn validate_remote_blob_structure(
 }
 
 fn run_ucm_remote_verify(args: &[String]) -> Result<(), UcmCliError> {
-    let parsed = parse_ucm_flags(
-        args,
-        "noble ucm remote-verify",
-        F_STORE | F_BUNDLE,
-    )?;
+    let parsed = parse_ucm_flags(args, "noble ucm remote-verify", F_STORE | F_BUNDLE)?;
     if parsed.help {
         println!("{UCM_CLI_USAGE}");
         return Ok(());
@@ -2375,7 +2525,11 @@ fn apply_watch_auto_update(
     let receipt = put_flat_dag(&mut store, &lowered.arena).map_err(map_store_err)?;
     let dag_blob = receipt.wire_blob_blake3().clone();
     let dag_root = Blake3Hex32::from_bytes(*receipt.root_digest().as_bytes());
-    let doc_summary = format!("fn {} (arity={})", lowered.prog.fn_name(), lowered.prog.arity());
+    let doc_summary = format!(
+        "fn {} (arity={})",
+        lowered.prog.fn_name(),
+        lowered.prog.arity()
+    );
 
     let (next_snap, alpha_eq, affected) = match snap.terms.get(ucm_path.as_str()) {
         Some(existing) => {
@@ -2410,13 +2564,8 @@ fn apply_watch_auto_update(
             (ns, false, Vec::new())
         }
     };
-    let next_digest = commit_branch_snapshot_cas(
-        &mut store,
-        store_dir,
-        branch,
-        Some(&prev_head),
-        &next_snap,
-    )?;
+    let next_digest =
+        commit_branch_snapshot_cas(&mut store, store_dir, branch, Some(&prev_head), &next_snap)?;
     Ok((next_digest, next_snap.generation, alpha_eq, affected))
 }
 
@@ -2587,8 +2736,8 @@ fn collect_nssa_files_sorted(
     let rd = fs::read_dir(dir)
         .map_err(|e| UcmCliError::fail(E_NUCM_IO, format!("read_dir `{}`: {e}", dir.display())))?;
     for entry_res in rd {
-        let entry = entry_res
-            .map_err(|e| UcmCliError::fail(E_NUCM_IO, format!("read_dir entry: {e}")))?;
+        let entry =
+            entry_res.map_err(|e| UcmCliError::fail(E_NUCM_IO, format!("read_dir entry: {e}")))?;
         let path = entry.path();
         let meta = fs::symlink_metadata(&path).map_err(|e| {
             UcmCliError::fail(E_NUCM_IO, format!("lstat `{}`: {e}", path.display()))
@@ -2710,7 +2859,7 @@ fn persist_and_commit_seeded_batch(
                 spec_id: None,
                 npkg_v3_blob: None,
                 callee_roots: Vec::new(),
-                doc_summary: default_doc_summary(None, &lowered.prog),
+                doc_summary: default_doc_summary(None, &lowered),
             },
         );
         seeded_items.push(json!({
@@ -2768,9 +2917,9 @@ fn run_ucm_seed(args: &[String]) -> Result<(), UcmCliError> {
     }
     let store_dir = require_store(&parsed, "noble ucm seed")?;
     let branch = resolve_branch(&parsed)?;
-    let kernels_dir_raw = parsed
-        .dir
-        .ok_or_else(|| ucm_usage_err("missing required `--dir <kernels_dir>` for `noble ucm seed`"))?;
+    let kernels_dir_raw = parsed.dir.ok_or_else(|| {
+        ucm_usage_err("missing required `--dir <kernels_dir>` for `noble ucm seed`")
+    })?;
     let kernels_dir = resolve_out_dir_path(&kernels_dir_raw)
         .map_err(|e| UcmCliError::fail(E_NUCM_IO, format!("invalid --dir path: {e}")))?;
     let prefix_path = match parsed.prefix.as_deref() {
@@ -2784,11 +2933,13 @@ fn run_ucm_seed(args: &[String]) -> Result<(), UcmCliError> {
     let mut store = LocalOfflineStore::open(store_dir.clone())
         .map_err(|e| UcmCliError::fail(E_NUCM_STORE, e.to_string()))?;
     let (expected_prev, base_snap) = match read_branch_head_if_present(&store_dir, &branch)? {
-        Some(head) => (Some(head.clone()), get_snapshot(&store, &head).map_err(map_store_err)?),
+        Some(head) => (
+            Some(head.clone()),
+            get_snapshot(&store, &head).map_err(map_store_err)?,
+        ),
         None => (None, NamespaceSnapshot::empty()),
     };
-    let (staged, skipped) =
-        stage_seed_kernels(discovered, prefix_path.as_ref(), &base_snap.terms)?;
+    let (staged, skipped) = stage_seed_kernels(discovered, prefix_path.as_ref(), &base_snap.terms)?;
     let (seeded_items, snapshot_digest, final_gen) = persist_and_commit_seeded_batch(
         &mut store,
         &store_dir,
@@ -2979,8 +3130,16 @@ fn stage_missing_sync_blobs(
 
 fn run_ucm_sync(args: &[String], direction: SyncDirection) -> Result<(), UcmCliError> {
     let (cmd, schema, title) = match direction {
-        SyncDirection::Push => ("noble ucm sync-push", UCM_SYNC_PUSH_SCHEMA_V1, "Noble UCM Sync Push"),
-        SyncDirection::Pull => ("noble ucm sync-pull", UCM_SYNC_PULL_SCHEMA_V1, "Noble UCM Sync Pull"),
+        SyncDirection::Push => (
+            "noble ucm sync-push",
+            UCM_SYNC_PUSH_SCHEMA_V1,
+            "Noble UCM Sync Push",
+        ),
+        SyncDirection::Pull => (
+            "noble ucm sync-pull",
+            UCM_SYNC_PULL_SCHEMA_V1,
+            "Noble UCM Sync Pull",
+        ),
     };
     let parsed = parse_ucm_flags(args, cmd, F_STORE | F_PEER_STORE | F_BRANCH)?;
     if parsed.help {
@@ -2988,7 +3147,9 @@ fn run_ucm_sync(args: &[String], direction: SyncDirection) -> Result<(), UcmCliE
         return Ok(());
     }
     if !parsed.positionals.is_empty() {
-        return Err(ucm_usage_err(format!("unexpected positional argument for `{cmd}`")));
+        return Err(ucm_usage_err(format!(
+            "unexpected positional argument for `{cmd}`"
+        )));
     }
     let local_store_dir = require_store(&parsed, cmd)?;
     let branch = resolve_branch(&parsed)?;
@@ -3185,11 +3346,7 @@ fn conflict_to_json(conflict: &MergeConflict) -> Value {
     })
 }
 
-fn read_bounded_file(
-    path: &Path,
-    max_bytes: usize,
-    label: &str,
-) -> Result<Vec<u8>, UcmCliError> {
+fn read_bounded_file(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>, UcmCliError> {
     let resolved = resolve_out_dir_path(path)
         .map_err(|e| UcmCliError::fail(E_NUCM_IO, format!("invalid path for {label}: {e}")))?;
     reject_symlink_in_path(&resolved, false)

@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
@@ -40,18 +40,21 @@ use noble_store_core::ucm_proof_cache::{
     ProofCacheKey, ProofCacheKind, ProofCachePayload,
 };
 use noble_verify_core::lean_kernel_nostd::{
-    BaseEnvCheckpoint, DeltaCodeBinding, KernelCheckLimits,
+    checkpoint_base_env, derive_delta_meaning_closure_blake3_reflective, BaseCheckpointRoots,
+    BaseEnvCheckpoint, DeltaCodeBinding, DeltaVerifyPolicy, KernelCheckLimits,
+    ReflectiveCodeLayout, BYTEARRAY_REF_MAX_CIC_STEPS, BYTEARRAY_REF_MAX_CODE_BYTES,
 };
 use noble_verify_core::npkg_v3_core::{
     NpkgV3AdmissionPolicy, NpkgV3Auth, ReleaseKeyCustodyProfile,
 };
 use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
+use noble_verify_core::ports::NoStdLeanKernel;
 use noble_verify_core::pqc_lms::{
-    ct_root_eq, HssPublicKey, HssSignature, LmsPublicKey, LmsSignature,
+    ct_root_eq, encode_hex, HssPublicKey, HssSignature, LmsPublicKey, LmsSignature,
 };
 use noble_verify_ext::flat_ssa_dag::{DagDigest, FlatDagArena, ReconstructedStoreWorldProg};
 use noble_verify_ext::noble_ssa_ast::{
-    ScalarBinOp, StoreWorldStmt, MAX_SW_NESTING_DEPTH, MAX_SW_SLOTS,
+    parse_store_world_ssa, ScalarBinOp, StoreWorldStmt, MAX_SW_NESTING_DEPTH, MAX_SW_SLOTS,
 };
 use noble_verify_ext::vcgen_refine_pipeline::refinements::RefinementCalleeContract;
 use serde::{Deserialize, Serialize};
@@ -112,6 +115,26 @@ pub const E_COMPUTE_EVAL_FAILED: &str = "E_COMPUTE_EVAL_FAILED";
 
 /// Fail-closed error code: term attempted impure memory or external call during `EvalPureTerm`.
 pub const E_COMPUTE_EVAL_IMPURE: &str = "E_COMPUTE_EVAL_IMPURE";
+
+/// Fail-closed error code: remote evolve candidate failed differential equivalence or parsing.
+pub const E_REMOTE_EVOLVE_CANDIDATE_UNSOUND: &str = "E_EVOLVE_CANDIDATE_UNSOUND";
+
+/// Fail-closed error code: remote evolve frozen `spec_id` disagreed with submitted spec `.nssa`.
+pub const E_REMOTE_EVOLVE_SPEC_ID_MISMATCH: &str = "E_EVOLVE_SPEC_ID_MISMATCH";
+
+/// Hard cap on `.nssa` source length accepted by `ComputeWireRequest::EvolveCandidate` (64 KiB).
+pub const MAX_REMOTE_EVOLVE_NSSA_BYTES: usize = 64 * 1024;
+
+/// Hard cap on differential test vectors accepted by `ComputeWireRequest::EvolveCandidate`.
+pub const MAX_REMOTE_EVOLVE_DIFF_VECTORS: usize = 64;
+
+/// Canonical `checker_id` recorded in `NPC1` `PureTest` entries written by remote evolve.
+pub const UCM_REMOTE_EVOLVE_CHECKER_ID: &str = "noble-ucm-compute/evolve-bytearray-ref-v1";
+
+/// Honest evaluation kind reported for `ComputeWireRequest::EvolveCandidate`: deterministic
+/// StoreWorld AST differential precheck + O(1) `ByteArrayRef` check over the canonical `NFD1`
+/// payload (never claiming lowered target machine bytes or synthetic ELF64 stubs).
+pub const REMOTE_EVOLVE_EVAL_KIND_AST_PRECHECK: &str = "ast_differential_precheck";
 
 /// Exact wire byte length of a 64-byte POD linear continuation token.
 pub const LINEAR_CONT_TOKEN_BYTES: usize = 64;
@@ -3254,6 +3277,14 @@ pub enum ComputeWireRequest {
         args: Vec<u64>,
         isa_tag: String,
     },
+    EvolveCandidate {
+        spec_id: String,
+        spec_nssa_source: String,
+        candidate_nssa_source: String,
+        isa_tag: String,
+        profile: String,
+        diff_vectors: Vec<Vec<u64>>,
+    },
 }
 
 /// Bounded response envelope returned over the multiplexed `noble-ucm-compute/v1` ALPN.
@@ -3272,6 +3303,173 @@ pub enum ComputeWireResponse {
         cache_root: Option<String>,
         execution_admitted: bool,
     },
+    EvolveCandidateResult {
+        passed: bool,
+        error_code: Option<String>,
+        spec_id: String,
+        isa_tag: String,
+        profile: String,
+        eval_kind: String,
+        code_bytes: u64,
+        cic_steps: u64,
+        code_blake3: String,
+        npkg_v3_blake3: Option<String>,
+        vectors_tested: u64,
+        vectors_passed: u64,
+        counterexample: Option<Vec<(String, i64)>>,
+        cache_written: bool,
+        cache_root: Option<String>,
+        execution_admitted: bool,
+        result_blake3: String,
+    },
+}
+
+/// Client request parameters for [`ucm_compute_evolve_candidate_over_quic_with_profile`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComputeEvolveClientRequest {
+    pub spec_id: String,
+    pub spec_nssa_source: String,
+    pub candidate_nssa_source: String,
+    pub isa_tag: String,
+    pub profile: String,
+    pub diff_vectors: Vec<Vec<u64>>,
+}
+
+/// Sealed client-verified report returned SOLELY by [`verify_remote_evolve_candidate_response`]
+/// and [`ucm_compute_evolve_candidate_over_quic_with_profile`].
+///
+/// External callers cannot forge fields (`E0451`):
+/// ```compile_fail,E0451
+/// use noble_iroh_store::ucm_remote_compute::UcmRemoteEvolveReport;
+///
+/// fn forge() -> UcmRemoteEvolveReport {
+///     UcmRemoteEvolveReport {
+///         passed: true,
+///         error_code: None,
+///         spec_id: String::new(),
+///         isa_tag: String::new(),
+///         profile: String::new(),
+///         eval_kind: String::new(),
+///         code_bytes: 128,
+///         cic_steps: 148,
+///         code_blake3: String::new(),
+///         npkg_v3_blake3: None,
+///         vectors_tested: 8,
+///         vectors_passed: 8,
+///         counterexample: None,
+///         cache_written: false,
+///         cache_root: None,
+///         execution_admitted: false,
+///         result_blake3: String::new(),
+///     }
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UcmRemoteEvolveReport {
+    passed: bool,
+    error_code: Option<String>,
+    spec_id: String,
+    isa_tag: String,
+    profile: String,
+    eval_kind: String,
+    code_bytes: u64,
+    cic_steps: u64,
+    code_blake3: String,
+    npkg_v3_blake3: Option<String>,
+    vectors_tested: u64,
+    vectors_passed: u64,
+    counterexample: Option<Vec<(String, i64)>>,
+    cache_written: bool,
+    cache_root: Option<String>,
+    execution_admitted: bool,
+    result_blake3: String,
+}
+
+impl UcmRemoteEvolveReport {
+    #[must_use]
+    pub const fn passed(&self) -> bool {
+        self.passed
+    }
+
+    #[must_use]
+    pub fn error_code(&self) -> Option<&str> {
+        self.error_code.as_deref()
+    }
+
+    #[must_use]
+    pub fn spec_id(&self) -> &str {
+        &self.spec_id
+    }
+
+    #[must_use]
+    pub fn isa_tag(&self) -> &str {
+        &self.isa_tag
+    }
+
+    #[must_use]
+    pub fn profile(&self) -> &str {
+        &self.profile
+    }
+
+    #[must_use]
+    pub fn eval_kind(&self) -> &str {
+        &self.eval_kind
+    }
+
+    #[must_use]
+    pub const fn code_bytes(&self) -> u64 {
+        self.code_bytes
+    }
+
+    #[must_use]
+    pub const fn cic_steps(&self) -> u64 {
+        self.cic_steps
+    }
+
+    #[must_use]
+    pub fn code_blake3(&self) -> &str {
+        &self.code_blake3
+    }
+
+    #[must_use]
+    pub fn npkg_v3_blake3(&self) -> Option<&str> {
+        self.npkg_v3_blake3.as_deref()
+    }
+
+    #[must_use]
+    pub const fn vectors_tested(&self) -> u64 {
+        self.vectors_tested
+    }
+
+    #[must_use]
+    pub const fn vectors_passed(&self) -> u64 {
+        self.vectors_passed
+    }
+
+    #[must_use]
+    pub fn counterexample(&self) -> Option<&[(String, i64)]> {
+        self.counterexample.as_deref()
+    }
+
+    #[must_use]
+    pub const fn cache_written(&self) -> bool {
+        self.cache_written
+    }
+
+    #[must_use]
+    pub fn cache_root(&self) -> Option<&str> {
+        self.cache_root.as_deref()
+    }
+
+    #[must_use]
+    pub const fn execution_admitted(&self) -> bool {
+        self.execution_admitted
+    }
+
+    #[must_use]
+    pub fn result_blake3(&self) -> &str {
+        &self.result_blake3
+    }
 }
 
 /// Client request parameters for [`ucm_compute_eval_over_quic_with_profile`].
@@ -4018,32 +4216,36 @@ fn dispatch_eval_pure_term_sync(
     if let Some((output_digest, step_count, cache_root)) =
         try_lookup_pure_eval_cache(ctx.store_dir, &cache_key, &input_digest)?
     {
-        let verified_ret = match lookup_pure_eval_return_value(ctx.return_value_memo, &output_digest)
-        {
-            Some(rv)
-                if compute_pure_eval_output_digest(&dag_root, &input_digest, rv, step_count)
-                    == output_digest =>
-            {
-                rv
-            }
-            _ => {
-                // Recover `return_value` on cold process restart and verify it matches the cached
-                // `NPC1` `(output_digest, step_count)` so clients can always verify `output_digest`.
-                let prog = arena.to_store_world_prog().map_err(|e| e.to_string())?;
-                let (rv, eval_steps) = eval_pure_store_world_prog(&prog, &args, ctx.cancelled)?;
-                if eval_steps != step_count
-                    || compute_pure_eval_output_digest(&dag_root, &input_digest, rv, step_count)
-                        != output_digest
+        let verified_ret =
+            match lookup_pure_eval_return_value(ctx.return_value_memo, &output_digest) {
+                Some(rv)
+                    if compute_pure_eval_output_digest(
+                        &dag_root,
+                        &input_digest,
+                        rv,
+                        step_count,
+                    ) == output_digest =>
                 {
-                    return Err(format!(
-                        "{E_COMPUTE_REMOTE_TAMPER}: cached NPC1 PureTest entry disagrees with \
-                         re-evaluated pure StoreWorld output_digest"
-                    ));
+                    rv
                 }
-                remember_pure_eval_return_value(ctx.return_value_memo, &output_digest, rv);
-                rv
-            }
-        };
+                _ => {
+                    // Recover `return_value` on cold process restart and verify it matches the cached
+                    // `NPC1` `(output_digest, step_count)` so clients can always verify `output_digest`.
+                    let prog = arena.to_store_world_prog().map_err(|e| e.to_string())?;
+                    let (rv, eval_steps) = eval_pure_store_world_prog(&prog, &args, ctx.cancelled)?;
+                    if eval_steps != step_count
+                        || compute_pure_eval_output_digest(&dag_root, &input_digest, rv, step_count)
+                            != output_digest
+                    {
+                        return Err(format!(
+                            "{E_COMPUTE_REMOTE_TAMPER}: cached NPC1 PureTest entry disagrees with \
+                         re-evaluated pure StoreWorld output_digest"
+                        ));
+                    }
+                    remember_pure_eval_return_value(ctx.return_value_memo, &output_digest, rv);
+                    rv
+                }
+            };
         ctx.cache_hits.fetch_add(1, Ordering::AcqRel);
         return Ok(ComputeWireResponse::EvalResult {
             ok: true,
@@ -4058,6 +4260,817 @@ fn dispatch_eval_pure_term_sync(
         });
     }
     eval_and_cache_pure_term_miss(ctx, &arena, &dag_root, input_digest, cache_key, &args)
+}
+
+const COMPUTE_REMOTE_EVOLVE_SPEC_DOMAIN: &[u8] = b"noble-remote-evolve-spec/v1\0";
+const COMPUTE_REMOTE_EVOLVE_RESULT_DOMAIN: &[u8] = b"noble-remote-evolve-result/v1\0";
+const REMOTE_EVOLVE_NLD1_PAYLOAD_DOMAIN: &[u8] = b"noble-lean-delta-export/v1\0";
+const REMOTE_EVOLVE_SPEC_DEF: &str = "NobleRemoteEvolve.codeSpec";
+const REMOTE_EVOLVE_CODE_DEF: &str = "NobleRemoteEvolve.kernelCodeRef";
+const REMOTE_EVOLVE_TARGET_ROOT: &str = "NobleRemoteEvolve.bytearray_ref_ok";
+
+struct RemoteEvolveBaseEnv {
+    checkpoint: BaseEnvCheckpoint,
+    meaning_pin: [u8; 32],
+}
+
+fn remote_evolve_kernel_limits() -> KernelCheckLimits {
+    KernelCheckLimits {
+        max_steps: 20_000_000,
+        max_depth: 512,
+        max_expr_nodes: 1_000_000,
+        max_decls: 100_000,
+    }
+}
+
+fn remote_evolve_expected_stmt() -> OptionBNoStdExprAst {
+    OptionBNoStdExprAst::app(
+        OptionBNoStdExprAst::Const(REMOTE_EVOLVE_SPEC_DEF.to_string()),
+        OptionBNoStdExprAst::Const(REMOTE_EVOLVE_CODE_DEF.to_string()),
+    )
+}
+
+fn push_remote_var_u32(out: &mut Vec<u8>, mut v: u32) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn push_remote_str(out: &mut Vec<u8>, s: &str) {
+    push_remote_var_u32(out, s.len() as u32);
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn find_remote_evolve_lean_bin_dir() -> Option<PathBuf> {
+    for var in ["NOBLE_LEAN_BIN_DIR", "NOBLE_TOOLCHAIN_DIR"] {
+        if let Some(dir) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(dir);
+            if p.join("lean").is_file() && p.join("leanexport").is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            if dir.join("lean").is_file() && dir.join("leanexport").is_file() {
+                return Some(dir);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(home).join(".local/share/noble-lean-4.35.0/bin");
+        if candidate.join("lean").is_file() && candidate.join("leanexport").is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn find_remote_evolve_proofs_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("NOBLE_PROOFS_DIR").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(dir);
+        if p.join("NobleByteArrayReflectSem.lean").is_file() {
+            return Some(p);
+        }
+    }
+    let manifest_rel =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../verification/gpu-lower/proofs");
+    if manifest_rel.join("NobleByteArrayReflectSem.lean").is_file() {
+        return Some(manifest_rel);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd_rel = cwd.join("verification/gpu-lower/proofs");
+        if cwd_rel.join("NobleByteArrayReflectSem.lean").is_file() {
+            return Some(cwd_rel);
+        }
+    }
+    None
+}
+
+fn export_real_lean435_remote_evolve_base_ndjson() -> Result<String, String> {
+    if let Some(path) =
+        std::env::var_os("NOBLE_BYTEARRAY_REF_BASE_NDJSON").filter(|v| !v.is_empty())
+    {
+        return std::fs::read_to_string(&path).map_err(|e| {
+            format!(
+                "read NOBLE_BYTEARRAY_REF_BASE_NDJSON `{}` failed: {e}",
+                PathBuf::from(path).display()
+            )
+        });
+    }
+    let bin = find_remote_evolve_lean_bin_dir().ok_or_else(|| {
+        "Lean 4.35 (`lean` + `leanexport`) not found via NOBLE_LEAN_BIN_DIR, NOBLE_TOOLCHAIN_DIR, or PATH".to_string()
+    })?;
+    let proofs_dir = find_remote_evolve_proofs_dir().ok_or_else(|| {
+        "NobleByteArrayReflectSem.lean not found via NOBLE_PROOFS_DIR or verification/gpu-lower/proofs".to_string()
+    })?;
+    let src_path = proofs_dir.join("NobleByteArrayReflectSem.lean");
+    let pid = std::process::id();
+    let tag_dig = blake3::hash(format!("noble-remote-evolve-bref-{pid}").as_bytes());
+    let tmp_dir =
+        std::env::temp_dir().join(format!("noble-rem-bref-{pid}-{}", &tag_dig.to_hex()[..12]));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("create temp dir for ByteArrayRef base export failed: {e}"))?;
+    let olean_path = tmp_dir.join("NobleByteArrayReflectSem.olean");
+    let path_env = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let c_out = std::process::Command::new(bin.join("lean"))
+        .env("PATH", &path_env)
+        .env("LEAN_PATH", &tmp_dir)
+        .arg("-R")
+        .arg(&proofs_dir)
+        .arg("-o")
+        .arg(&olean_path)
+        .arg(&src_path)
+        .output();
+    let compile_ok = match c_out {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!(
+            "lean 4.35 compile NobleByteArrayReflectSem.lean failed: {}",
+            String::from_utf8_lossy(&o.stderr)
+        )),
+        Err(e) => Err(format!("spawn lean 4.35 failed: {e}")),
+    };
+    if let Err(err) = compile_ok {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(err);
+    }
+    let e_out = std::process::Command::new(bin.join("leanexport"))
+        .env("PATH", &path_env)
+        .env("LEAN_PATH", &tmp_dir)
+        .arg("NobleByteArrayReflectSem")
+        .arg("--")
+        .arg("NobleByteArrayReflect.byteArrayRefWireAnchor")
+        .arg("NobleByteArrayReflect.byteArrayRefWireAnchor_eq")
+        .output();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let out = e_out.map_err(|e| format!("spawn leanexport 4.35 failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "leanexport 4.35 failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    String::from_utf8(out.stdout).map_err(|e| format!("leanexport UTF-8 error: {e}"))
+}
+
+fn encode_remote_evolve_bref_nld1(
+    checkpoint: &BaseEnvCheckpoint,
+    len_str: &str,
+    hex_str: &str,
+) -> Result<Vec<u8>, String> {
+    let mut body: Vec<u8> = Vec::with_capacity(384);
+    let strs = [
+        "Eq",                    // 0
+        "refl",                  // 1
+        "NobleByteArrayReflect", // 2
+        "ByteArrayRef",          // 3
+        "mk",                    // 4
+        "NobleRemoteEvolve",     // 5
+        "codeSpec",              // 6
+        "kernelCodeRef",         // 7
+        "bytearray_ref_ok",      // 8
+        "r",                     // 9
+        len_str,                 // 10
+        hex_str,                 // 11
+    ];
+    for s in strs {
+        push_remote_str(&mut body, s);
+    }
+    let names: [(u32, u32); 10] = [
+        (0, 0), // 1: Eq
+        (1, 1), // 2: Eq.refl
+        (0, 2), // 3: NobleByteArrayReflect
+        (3, 3), // 4: NobleByteArrayReflect.ByteArrayRef
+        (4, 4), // 5: NobleByteArrayReflect.ByteArrayRef.mk
+        (0, 5), // 6: NobleRemoteEvolve
+        (6, 6), // 7: NobleRemoteEvolve.codeSpec
+        (6, 7), // 8: NobleRemoteEvolve.kernelCodeRef
+        (6, 8), // 9: NobleRemoteEvolve.bytearray_ref_ok
+        (0, 9), // 10: r
+    ];
+    for (pre, si) in names {
+        body.push(1u8);
+        push_remote_var_u32(&mut body, pre);
+        push_remote_var_u32(&mut body, si);
+    }
+    // Levels: 1 = Succ(0)
+    body.push(1u8);
+    push_remote_var_u32(&mut body, 0);
+
+    // Exprs 0..20
+    body.push(1);
+    push_remote_var_u32(&mut body, 0); // 0: Prop
+    body.push(0);
+    push_remote_var_u32(&mut body, 0); // 1: b0
+    body.push(2);
+    push_remote_var_u32(&mut body, 4);
+    push_remote_var_u32(&mut body, 0); // 2: Const ByteArrayRef []
+    body.push(2);
+    push_remote_var_u32(&mut body, 5);
+    push_remote_var_u32(&mut body, 0); // 3: Const ByteArrayRef.mk []
+    body.push(2);
+    push_remote_var_u32(&mut body, 1);
+    push_remote_var_u32(&mut body, 1);
+    push_remote_var_u32(&mut body, 1); // 4: Const Eq [1]
+    body.push(2);
+    push_remote_var_u32(&mut body, 2);
+    push_remote_var_u32(&mut body, 1);
+    push_remote_var_u32(&mut body, 1); // 5: Const Eq.refl [1]
+    body.push(5);
+    push_remote_var_u32(&mut body, 10);
+    body.push(0);
+    push_remote_var_u32(&mut body, 2);
+    push_remote_var_u32(&mut body, 0); // 6: ByteArrayRef -> Prop
+    body.push(3);
+    push_remote_var_u32(&mut body, 4);
+    push_remote_var_u32(&mut body, 2); // 7: Eq ByteArrayRef
+    body.push(3);
+    push_remote_var_u32(&mut body, 7);
+    push_remote_var_u32(&mut body, 1); // 8: Eq ByteArrayRef b0
+    body.push(3);
+    push_remote_var_u32(&mut body, 8);
+    push_remote_var_u32(&mut body, 1); // 9: Eq ByteArrayRef b0 b0
+    body.push(4);
+    push_remote_var_u32(&mut body, 10);
+    body.push(0);
+    push_remote_var_u32(&mut body, 2);
+    push_remote_var_u32(&mut body, 9); // 10: fun r => Eq ByteArrayRef r r
+    body.push(7);
+    push_remote_var_u32(&mut body, 10); // 11: NatLit(len_str)
+    body.push(8);
+    push_remote_var_u32(&mut body, 11); // 12: StrLit(hex_str)
+    body.push(3);
+    push_remote_var_u32(&mut body, 3);
+    push_remote_var_u32(&mut body, 11); // 13: ByteArrayRef.mk len
+    body.push(3);
+    push_remote_var_u32(&mut body, 13);
+    push_remote_var_u32(&mut body, 12); // 14: ByteArrayRef.mk len hex
+    body.push(2);
+    push_remote_var_u32(&mut body, 7);
+    push_remote_var_u32(&mut body, 0); // 15: Const codeSpec []
+    body.push(2);
+    push_remote_var_u32(&mut body, 8);
+    push_remote_var_u32(&mut body, 0); // 16: Const kernelCodeRef []
+    body.push(3);
+    push_remote_var_u32(&mut body, 15);
+    push_remote_var_u32(&mut body, 16); // 17: codeSpec kernelCodeRef
+    body.push(3);
+    push_remote_var_u32(&mut body, 5);
+    push_remote_var_u32(&mut body, 2); // 18: Eq.refl ByteArrayRef
+    body.push(3);
+    push_remote_var_u32(&mut body, 18);
+    push_remote_var_u32(&mut body, 16); // 19: Eq.refl ByteArrayRef kernelCodeRef
+
+    // Decl 0: Def NobleRemoteEvolve.codeSpec
+    body.push(1);
+    push_remote_var_u32(&mut body, 7);
+    push_remote_var_u32(&mut body, 0);
+    push_remote_var_u32(&mut body, 6);
+    push_remote_var_u32(&mut body, 10);
+    body.push(1);
+    // Decl 1: Def NobleRemoteEvolve.kernelCodeRef
+    body.push(1);
+    push_remote_var_u32(&mut body, 8);
+    push_remote_var_u32(&mut body, 0);
+    push_remote_var_u32(&mut body, 2);
+    push_remote_var_u32(&mut body, 14);
+    body.push(1);
+    // Decl 2: Thm NobleRemoteEvolve.bytearray_ref_ok
+    body.push(2);
+    push_remote_var_u32(&mut body, 9);
+    push_remote_var_u32(&mut body, 0);
+    push_remote_var_u32(&mut body, 17);
+    push_remote_var_u32(&mut body, 19);
+
+    let base_count = u32::try_from(checkpoint.base_decl_count())
+        .map_err(|_| "remote evolve base_decl_count overflow".to_string())?;
+    let mut wire = Vec::with_capacity(96 + body.len());
+    wire.extend_from_slice(b"NLD1");
+    wire.extend_from_slice(&1u16.to_le_bytes());
+    wire.extend_from_slice(&0u16.to_le_bytes());
+    wire.extend_from_slice(&checkpoint.closure_blake3());
+    wire.extend_from_slice(&base_count.to_le_bytes());
+    wire.extend_from_slice(&3u32.to_le_bytes());
+    wire.extend_from_slice(&(strs.len() as u32).to_le_bytes());
+    wire.extend_from_slice(&(names.len() as u32).to_le_bytes());
+    wire.extend_from_slice(&1u32.to_le_bytes());
+    wire.extend_from_slice(&20u32.to_le_bytes());
+    let mut h = blake3::Hasher::new();
+    h.update(REMOTE_EVOLVE_NLD1_PAYLOAD_DOMAIN);
+    h.update(&wire);
+    h.update(&body);
+    wire.extend_from_slice(h.finalize().as_bytes());
+    wire.extend_from_slice(&body);
+    Ok(wire)
+}
+
+fn remote_evolve_base_env() -> Result<&'static RemoteEvolveBaseEnv, String> {
+    static BASE: OnceLock<Result<RemoteEvolveBaseEnv, String>> = OnceLock::new();
+    match BASE.get_or_init(|| {
+        let limits = remote_evolve_kernel_limits();
+        let base_ndjson = export_real_lean435_remote_evolve_base_ndjson()?;
+        let checkpoint = checkpoint_base_env(
+            base_ndjson.as_bytes(),
+            BaseCheckpointRoots::AllDeclsInDag,
+            64 * 1024 * 1024,
+            &limits,
+        )
+        .map_err(|e| {
+            format!(
+                "remote evolve ByteArrayRef base checkpoint failed: {}",
+                e.message
+            )
+        })?;
+        let placeholder =
+            encode_remote_evolve_bref_nld1(&checkpoint, "0", &encode_hex(&[0x11u8; 32]))?;
+        let meaning_pin = derive_delta_meaning_closure_blake3_reflective(
+            &checkpoint,
+            &placeholder,
+            &remote_evolve_expected_stmt(),
+            REMOTE_EVOLVE_CODE_DEF,
+            ReflectiveCodeLayout::Blake3ByteArrayRef,
+            limits,
+        )
+        .map_err(|e| {
+            format!(
+                "remote evolve ByteArrayRef meaning pin failed: {}",
+                e.message
+            )
+        })?;
+        Ok(RemoteEvolveBaseEnv {
+            checkpoint,
+            meaning_pin,
+        })
+    }) {
+        Ok(env) => Ok(env),
+        Err(msg) => Err(msg.clone()),
+    }
+}
+
+/// Compute canonical frozen `spec_id` for a pure StoreWorld `.nssa` source submitted over
+/// `ComputeWireRequest::EvolveCandidate`.
+pub fn compute_remote_evolve_spec_id(spec_nssa_source: &str) -> Result<Blake3Hex32, String> {
+    if spec_nssa_source.len() > MAX_REMOTE_EVOLVE_NSSA_BYTES {
+        return Err(format!(
+            "{E_COMPUTE_WIRE_LIMIT_EXCEEDED}: spec_nssa_source ({} B) exceeds cap ({MAX_REMOTE_EVOLVE_NSSA_BYTES} B)",
+            spec_nssa_source.len()
+        ));
+    }
+    let prog = parse_store_world_ssa(spec_nssa_source)
+        .map_err(|e| format!("{E_COMPUTE_EVAL_FAILED}: spec parse failed: {e}"))?;
+    let arena = FlatDagArena::from_store_world_prog(&prog)
+        .map_err(|e| format!("{E_COMPUTE_EVAL_FAILED}: spec DAG build failed: {e}"))?;
+    let mut h = blake3::Hasher::new();
+    h.update(COMPUTE_REMOTE_EVOLVE_SPEC_DOMAIN);
+    h.update(arena.root_digest().as_bytes());
+    h.update(&(prog.arity() as u64).to_le_bytes());
+    Ok(Blake3Hex32::from_bytes(*h.finalize().as_bytes()))
+}
+
+/// Inputs covered by [`compute_remote_evolve_result_digest`].
+#[derive(Clone, Copy, Debug)]
+pub struct RemoteEvolveResultDigestInputs<'a> {
+    pub passed: bool,
+    pub error_code: Option<&'a str>,
+    pub spec_id: &'a str,
+    pub isa_tag: &'a str,
+    pub profile: &'a str,
+    pub eval_kind: &'a str,
+    pub code_bytes: u64,
+    pub cic_steps: u64,
+    pub code_blake3: &'a str,
+    pub npkg_v3_blake3: Option<&'a str>,
+    pub vectors_tested: u64,
+    pub vectors_passed: u64,
+    pub counterexample: Option<&'a [(String, i64)]>,
+    pub cache_written: bool,
+    pub cache_root: Option<&'a str>,
+    pub execution_admitted: bool,
+}
+
+/// Compute canonical domain-separated BLAKE3 digest over ALL fields of
+/// `ComputeWireResponse::EvolveCandidateResult` (zero wildcards).
+#[must_use]
+pub fn compute_remote_evolve_result_digest(
+    inp: &RemoteEvolveResultDigestInputs<'_>,
+) -> Blake3Hex32 {
+    let RemoteEvolveResultDigestInputs {
+        passed,
+        error_code,
+        spec_id,
+        isa_tag,
+        profile,
+        eval_kind,
+        code_bytes,
+        cic_steps,
+        code_blake3,
+        npkg_v3_blake3,
+        vectors_tested,
+        vectors_passed,
+        counterexample,
+        cache_written,
+        cache_root,
+        execution_admitted,
+    } = inp;
+    let mut h = blake3::Hasher::new();
+    h.update(COMPUTE_REMOTE_EVOLVE_RESULT_DOMAIN);
+    let put_str = |h: &mut blake3::Hasher, s: &str| {
+        h.update(&(s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    h.update(&[u8::from(*passed)]);
+    put_str(&mut h, error_code.unwrap_or(""));
+    put_str(&mut h, spec_id);
+    put_str(&mut h, isa_tag);
+    put_str(&mut h, profile);
+    put_str(&mut h, eval_kind);
+    h.update(&code_bytes.to_le_bytes());
+    h.update(&cic_steps.to_le_bytes());
+    put_str(&mut h, code_blake3);
+    put_str(&mut h, npkg_v3_blake3.unwrap_or(""));
+    h.update(&vectors_tested.to_le_bytes());
+    h.update(&vectors_passed.to_le_bytes());
+    match counterexample {
+        Some(items) => {
+            h.update(&[1u8]);
+            h.update(&(items.len() as u64).to_le_bytes());
+            for (k, v) in *items {
+                put_str(&mut h, k);
+                h.update(&v.to_le_bytes());
+            }
+        }
+        None => {
+            h.update(&[0u8]);
+        }
+    }
+    h.update(&[u8::from(*cache_written)]);
+    put_str(&mut h, cache_root.unwrap_or(""));
+    h.update(&[u8::from(*execution_admitted)]);
+    Blake3Hex32::from_bytes(*h.finalize().as_bytes())
+}
+
+fn default_remote_evolve_vectors(arity: usize) -> Vec<Vec<u64>> {
+    let seeds: [u64; 8] = [0, 1, 2, 7, 15, 64, 255, 1024];
+    seeds
+        .iter()
+        .enumerate()
+        .map(|(row, &base)| {
+            (0..arity)
+                .map(|col| base.wrapping_add((col as u64).wrapping_mul(3).wrapping_add(row as u64)))
+                .collect()
+        })
+        .collect()
+}
+
+fn dispatch_evolve_candidate_sync(
+    ctx: &PureEvalExecutionContext<'_>,
+    req: ComputeEvolveClientRequest,
+) -> Result<ComputeWireResponse, String> {
+    check_not_cancelled(ctx.cancelled)?;
+    if !access_allows_peer(ctx.access_policy, &ctx.remote_id) {
+        return Err(format!(
+            "{E_TRANSPORT_PEER_UNAUTHORIZED}: remote peer `{}` is not in allowed_peers",
+            ctx.remote_id
+        ));
+    }
+    validate_cache_isa_tag(&req.isa_tag).map_err(|e| e.to_string())?;
+    if req.spec_nssa_source.len() > MAX_REMOTE_EVOLVE_NSSA_BYTES
+        || req.candidate_nssa_source.len() > MAX_REMOTE_EVOLVE_NSSA_BYTES
+    {
+        return Err(format!(
+            "{E_COMPUTE_WIRE_LIMIT_EXCEEDED}: evolve .nssa source exceeds cap ({MAX_REMOTE_EVOLVE_NSSA_BYTES} B)"
+        ));
+    }
+    if req.diff_vectors.len() > MAX_REMOTE_EVOLVE_DIFF_VECTORS {
+        return Err(format!(
+            "{E_COMPUTE_EVAL_FAILED}: diff_vectors length {} exceeds cap {MAX_REMOTE_EVOLVE_DIFF_VECTORS}",
+            req.diff_vectors.len()
+        ));
+    }
+    if req.profile.is_empty() || req.profile.len() > 128 {
+        return Err(format!(
+            "{E_COMPUTE_EVAL_FAILED}: profile length must be in 1..=128"
+        ));
+    }
+
+    let expected_spec_id = Blake3Hex32::parse_hex(&req.spec_id)
+        .map_err(|e| format!("{E_REMOTE_EVOLVE_SPEC_ID_MISMATCH}: invalid spec_id hex: {e}"))?;
+    let actual_spec_id = compute_remote_evolve_spec_id(&req.spec_nssa_source)?;
+    if actual_spec_id != expected_spec_id {
+        return Err(format!(
+            "{E_REMOTE_EVOLVE_SPEC_ID_MISMATCH}: submitted spec_id `{}` != computed `{}`",
+            expected_spec_id.to_hex(),
+            actual_spec_id.to_hex()
+        ));
+    }
+
+    let spec_ast = parse_store_world_ssa(&req.spec_nssa_source)
+        .map_err(|e| format!("{E_COMPUTE_EVAL_FAILED}: spec parse failed: {e}"))?;
+    let spec_arena = FlatDagArena::from_store_world_prog(&spec_ast)
+        .map_err(|e| format!("{E_COMPUTE_EVAL_FAILED}: spec DAG failed: {e}"))?;
+    let spec_prog = spec_arena
+        .to_store_world_prog()
+        .map_err(|e| format!("{E_COMPUTE_EVAL_FAILED}: spec reconstruct failed: {e}"))?;
+
+    let vectors = if req.diff_vectors.is_empty() {
+        default_remote_evolve_vectors(spec_prog.arity)
+    } else {
+        req.diff_vectors.clone()
+    };
+
+    let make_unsound = |code_bytes: u64,
+                        code_blake3: String,
+                        vectors_passed: u64,
+                        cex: Vec<(String, i64)>|
+     -> ComputeWireResponse {
+        let error_code = Some(E_REMOTE_EVOLVE_CANDIDATE_UNSOUND.to_string());
+        let counterexample = Some(cex);
+        let result_blake3 = compute_remote_evolve_result_digest(&RemoteEvolveResultDigestInputs {
+            passed: false,
+            error_code: error_code.as_deref(),
+            spec_id: &req.spec_id,
+            isa_tag: &req.isa_tag,
+            profile: &req.profile,
+            eval_kind: REMOTE_EVOLVE_EVAL_KIND_AST_PRECHECK,
+            code_bytes,
+            cic_steps: 0,
+            code_blake3: &code_blake3,
+            npkg_v3_blake3: None,
+            vectors_tested: vectors.len() as u64,
+            vectors_passed,
+            counterexample: counterexample.as_deref(),
+            cache_written: false,
+            cache_root: None,
+            execution_admitted: false,
+        })
+        .to_hex();
+        ComputeWireResponse::EvolveCandidateResult {
+            passed: false,
+            error_code,
+            spec_id: req.spec_id.clone(),
+            isa_tag: req.isa_tag.clone(),
+            profile: req.profile.clone(),
+            eval_kind: REMOTE_EVOLVE_EVAL_KIND_AST_PRECHECK.to_string(),
+            code_bytes,
+            cic_steps: 0,
+            code_blake3,
+            npkg_v3_blake3: None,
+            vectors_tested: vectors.len() as u64,
+            vectors_passed,
+            counterexample,
+            cache_written: false,
+            cache_root: None,
+            execution_admitted: false,
+            result_blake3,
+        }
+    };
+
+    let cand_src_digest = Blake3Hex32::of_bytes(req.candidate_nssa_source.as_bytes()).to_hex();
+    let cand_ast = match parse_store_world_ssa(&req.candidate_nssa_source) {
+        Ok(p) => p,
+        Err(_) => {
+            return Ok(make_unsound(
+                0,
+                cand_src_digest,
+                0,
+                vec![("parse_error".to_string(), 1)],
+            ));
+        }
+    };
+    let cand_arena = match FlatDagArena::from_store_world_prog(&cand_ast) {
+        Ok(a) => a,
+        Err(_) => {
+            return Ok(make_unsound(
+                0,
+                cand_src_digest,
+                0,
+                vec![("dag_error".to_string(), 1)],
+            ));
+        }
+    };
+    let cand_prog = match cand_arena.to_store_world_prog() {
+        Ok(p) => p,
+        Err(_) => {
+            return Ok(make_unsound(
+                0,
+                cand_src_digest,
+                0,
+                vec![("reconstruct_error".to_string(), 1)],
+            ));
+        }
+    };
+    if cand_prog.arity != spec_prog.arity {
+        return Ok(make_unsound(
+            0,
+            cand_src_digest,
+            0,
+            vec![
+                ("expected_arity".to_string(), spec_prog.arity as i64),
+                ("observed_arity".to_string(), cand_prog.arity as i64),
+            ],
+        ));
+    }
+
+    let mut vectors_passed = 0u64;
+    let mut total_eval_steps = 0u64;
+    for (v_idx, args) in vectors.iter().enumerate() {
+        let (exp_ret, _) = eval_pure_store_world_prog(&spec_prog, args, ctx.cancelled)?;
+        match eval_pure_store_world_prog(&cand_prog, args, ctx.cancelled) {
+            Ok((obs_ret, steps)) => {
+                total_eval_steps = total_eval_steps.saturating_add(steps);
+                if obs_ret != exp_ret {
+                    let mut cex: Vec<(String, i64)> = args
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &a)| (format!("arg{i}"), i64::from_le_bytes(a.to_le_bytes())))
+                        .collect();
+                    cex.push(("vector_index".to_string(), v_idx as i64));
+                    cex.push((
+                        "expected_rc".to_string(),
+                        i64::from_le_bytes(exp_ret.to_le_bytes()),
+                    ));
+                    cex.push((
+                        "observed_rc".to_string(),
+                        i64::from_le_bytes(obs_ret.to_le_bytes()),
+                    ));
+                    return Ok(make_unsound(0, cand_src_digest, vectors_passed, cex));
+                }
+                vectors_passed = vectors_passed.saturating_add(1);
+            }
+            Err(_) => {
+                let mut cex: Vec<(String, i64)> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &a)| (format!("arg{i}"), i64::from_le_bytes(a.to_le_bytes())))
+                    .collect();
+                cex.push(("vector_index".to_string(), v_idx as i64));
+                cex.push(("eval_error".to_string(), 1));
+                return Ok(make_unsound(0, cand_src_digest, vectors_passed, cex));
+            }
+        }
+    }
+
+    // All differential checks passed: run honest O(1) ByteArrayRef binding directly over the
+    // canonical NFD1 AST payload (`eval_kind = "ast_differential_precheck"`, `npkg_v3_blake3 = None`)
+    // without fabricating any synthetic ELF64 stub or claiming lowered target machine bytes.
+    let code_payload = cand_arena
+        .encode_nfd1()
+        .map_err(|e| format!("{E_COMPUTE_EVAL_FAILED}: encode candidate NFD1 failed: {e}"))?;
+    if (code_payload.len() as u64) > BYTEARRAY_REF_MAX_CODE_BYTES {
+        return Err(format!(
+            "{E_COMPUTE_WIRE_LIMIT_EXCEEDED}: candidate code payload exceeds ByteArrayRef cap"
+        ));
+    }
+    let code_bytes = code_payload.len() as u64;
+    let code_blake3_hex = Blake3Hex32::of_bytes(&code_payload).to_hex();
+    let base_env = remote_evolve_base_env()?;
+    let nld1_bytes = encode_remote_evolve_bref_nld1(
+        &base_env.checkpoint,
+        &code_payload.len().to_string(),
+        &code_blake3_hex,
+    )?;
+
+    let abi_id = *blake3::hash(req.isa_tag.as_bytes()).as_bytes();
+    let mut dpol = DeltaVerifyPolicy::for_target_root(REMOTE_EVOLVE_TARGET_ROOT);
+    dpol.expected_statement = Some(remote_evolve_expected_stmt());
+    dpol.limits = remote_evolve_kernel_limits();
+    let kernel = NoStdLeanKernel::default();
+    let kernel_report = kernel
+        .verify_binary_delta_export_with_bytearray_ref(
+            &base_env.checkpoint,
+            &nld1_bytes,
+            &dpol,
+            REMOTE_EVOLVE_CODE_DEF.to_string(),
+            base_env.meaning_pin,
+            &code_payload,
+        )
+        .map_err(|e| {
+            format!(
+                "{E_COMPUTE_EVAL_FAILED}: ByteArrayRef replay failed: {}: {}",
+                e.code, e.message
+            )
+        })?;
+    let cic_steps = kernel_report.steps_used();
+    if cic_steps >= BYTEARRAY_REF_MAX_CIC_STEPS {
+        return Err(format!(
+            "{E_COMPUTE_EVAL_FAILED}: ByteArrayRef CIC steps {cic_steps} exceeded cap \
+             {BYTEARRAY_REF_MAX_CIC_STEPS}"
+        ));
+    }
+    let npkg_v3_blake3: Option<String> = None;
+
+    // Optional NPC1 cache persistence strictly gated by ComputeCacheWriteRule
+    // (`execution_admitted=false`, output_digest bound to canonical NFD1 AST payload).
+    let (cache_written, cache_root) = if ctx.store_dir.join("blobs").is_dir() {
+        let cand_dag_root = Blake3Hex32::from_bytes(*cand_arena.root_digest().as_bytes());
+        let input_digest = Blake3Hex32::of_bytes(req.candidate_nssa_source.as_bytes());
+        let output_digest = Blake3Hex32::of_bytes(&code_payload);
+        let cache_key = ProofCacheKey {
+            dag_root: cand_dag_root,
+            spec_id: expected_spec_id.clone(),
+            abi_id: Blake3Hex32::from_bytes(abi_id),
+            checker_id: UCM_REMOTE_EVOLVE_CHECKER_ID.to_string(),
+            isa_tag: req.isa_tag.clone(),
+            kind: ProofCacheKind::PureTest,
+        };
+        let entry = ProofCacheEntry::new(
+            cache_key,
+            ProofCachePayload::PureTest {
+                input_digest,
+                output_digest,
+                passed: true,
+                step_count: total_eval_steps.max(1),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        persist_pure_eval_cache_entry(ctx, &entry)?
+    } else {
+        (false, None)
+    };
+
+    let result_blake3 = compute_remote_evolve_result_digest(&RemoteEvolveResultDigestInputs {
+        passed: true,
+        error_code: None,
+        spec_id: &req.spec_id,
+        isa_tag: &req.isa_tag,
+        profile: &req.profile,
+        eval_kind: REMOTE_EVOLVE_EVAL_KIND_AST_PRECHECK,
+        code_bytes,
+        cic_steps,
+        code_blake3: &code_blake3_hex,
+        npkg_v3_blake3: npkg_v3_blake3.as_deref(),
+        vectors_tested: vectors.len() as u64,
+        vectors_passed,
+        counterexample: None,
+        cache_written,
+        cache_root: cache_root.as_deref(),
+        execution_admitted: false,
+    })
+    .to_hex();
+
+    Ok(ComputeWireResponse::EvolveCandidateResult {
+        passed: true,
+        error_code: None,
+        spec_id: req.spec_id,
+        isa_tag: req.isa_tag,
+        profile: req.profile,
+        eval_kind: REMOTE_EVOLVE_EVAL_KIND_AST_PRECHECK.to_string(),
+        code_bytes,
+        cic_steps,
+        code_blake3: code_blake3_hex,
+        npkg_v3_blake3,
+        vectors_tested: vectors.len() as u64,
+        vectors_passed,
+        counterexample: None,
+        cache_written,
+        cache_root,
+        execution_admitted: false,
+        result_blake3,
+    })
+}
+
+async fn run_evolve_candidate_blocking(
+    ctx: &MultiplexComputeAcceptShared,
+    remote_id: EndpointId,
+    permits: Arc<MultiplexComputeStreamPermits>,
+    cancelled: Arc<AtomicBool>,
+    req: ComputeEvolveClientRequest,
+) -> Result<Result<ComputeWireResponse, String>, CoreError> {
+    let store_dir = (*ctx.store_dir).clone();
+    let access_policy = Arc::clone(&ctx.access_policy);
+    let cache_write_rule = Arc::clone(&ctx.cache_write_rule);
+    let cache_hits = Arc::clone(&ctx.cache_hits);
+    let cache_misses = Arc::clone(&ctx.cache_misses);
+    let return_value_memo = Arc::clone(&ctx.return_value_memo);
+    tokio::task::spawn_blocking(move || {
+        let _held = permits;
+        let eval_ctx = PureEvalExecutionContext {
+            store_dir: &store_dir,
+            access_policy: &access_policy,
+            cache_write_rule: &cache_write_rule,
+            remote_id,
+            cache_hits: &cache_hits,
+            cache_misses: &cache_misses,
+            return_value_memo: &return_value_memo,
+            cancelled: &cancelled,
+        };
+        dispatch_evolve_candidate_sync(&eval_ctx, req)
+    })
+    .await
+    .map_err(|e| CoreError::Transport(format!("compute evolve worker join failed: {e}")))
 }
 
 async fn write_multiplex_compute_err(
@@ -4133,6 +5146,29 @@ pub(crate) async fn handle_multiplex_compute_bi_stream(
                 isa_tag,
             };
             match run_eval_pure_term_blocking(&ctx, remote_id, permits, cancelled, client_req)
+                .await?
+            {
+                Ok(r) => r,
+                Err(msg) => return write_multiplex_compute_err(send, &msg).await,
+            }
+        }
+        ComputeWireRequest::EvolveCandidate {
+            spec_id,
+            spec_nssa_source,
+            candidate_nssa_source,
+            isa_tag,
+            profile,
+            diff_vectors,
+        } => {
+            let client_req = ComputeEvolveClientRequest {
+                spec_id,
+                spec_nssa_source,
+                candidate_nssa_source,
+                isa_tag,
+                profile,
+                diff_vectors,
+            };
+            match run_evolve_candidate_blocking(&ctx, remote_id, permits, cancelled, client_req)
                 .await?
             {
                 Ok(r) => r,
@@ -4265,8 +5301,27 @@ pub async fn ucm_compute_health_over_quic_with_profile(
             dag_root: _,
             cache_root: _,
             execution_admitted: _,
+        }
+        | ComputeWireResponse::EvolveCandidateResult {
+            passed: _,
+            error_code: _,
+            spec_id: _,
+            isa_tag: _,
+            profile: _,
+            eval_kind: _,
+            code_bytes: _,
+            cic_steps: _,
+            code_blake3: _,
+            npkg_v3_blake3: _,
+            vectors_tested: _,
+            vectors_passed: _,
+            counterexample: _,
+            cache_written: _,
+            cache_root: _,
+            execution_admitted: _,
+            result_blake3: _,
         } => Err(format!(
-            "{E_COMPUTE_REMOTE_TAMPER}: unexpected EvalResult response to GetHealth"
+            "{E_COMPUTE_REMOTE_TAMPER}: unexpected non-Health response to GetHealth"
         )),
     }
 }
@@ -4407,6 +5462,172 @@ pub async fn ucm_compute_eval_over_quic_with_profile(
     };
     let resp = send_multiplex_compute_rpc(peer_addr, secret_key, profile, &wire_req).await?;
     validate_eval_result_response(&req, resp)
+}
+
+/// Fail-closed client verification of a [`ComputeWireResponse`] to an `EvolveCandidate` request.
+///
+/// Enforces `execution_admitted == false`, `eval_kind == "ast_differential_precheck"`,
+/// `npkg_v3_blake3 == None`, strict `isa_tag` validation, exact `spec_id`/`isa_tag`/`profile`
+/// binding, canonical `result_blake3` digest recomputation over all fields, O(1) `cic_steps < 500`
+/// on passing candidates, and exact `vectors_passed == vectors_tested`.
+pub fn verify_remote_evolve_candidate_response(
+    req: &ComputeEvolveClientRequest,
+    resp: ComputeWireResponse,
+) -> Result<UcmRemoteEvolveReport, String> {
+    validate_cache_isa_tag(&req.isa_tag).map_err(|e| e.to_string())?;
+    let ComputeWireResponse::EvolveCandidateResult {
+        passed,
+        error_code,
+        spec_id,
+        isa_tag,
+        profile,
+        eval_kind,
+        code_bytes,
+        cic_steps,
+        code_blake3,
+        npkg_v3_blake3,
+        vectors_tested,
+        vectors_passed,
+        counterexample,
+        cache_written,
+        cache_root,
+        execution_admitted,
+        result_blake3,
+    } = resp
+    else {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: unexpected non-EvolveCandidateResult response"
+        ));
+    };
+    if execution_admitted {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: EvolveCandidate response forged execution_admitted=true"
+        ));
+    }
+    if eval_kind != REMOTE_EVOLVE_EVAL_KIND_AST_PRECHECK {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: EvolveCandidate unexpected eval_kind `{eval_kind}` \
+             (expected `{REMOTE_EVOLVE_EVAL_KIND_AST_PRECHECK}`)"
+        ));
+    }
+    if npkg_v3_blake3.is_some() {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: ast_differential_precheck cannot report a lowered \
+             npkg_v3_blake3"
+        ));
+    }
+    if spec_id != req.spec_id || isa_tag != req.isa_tag || profile != req.profile {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: EvolveCandidate metadata mismatch (spec_id/isa_tag/profile)"
+        ));
+    }
+    let _ = Blake3Hex32::parse_hex(&code_blake3)
+        .map_err(|e| format!("{E_COMPUTE_REMOTE_TAMPER}: invalid code_blake3 hex: {e}"))?;
+    if let Some(ref root_hex) = cache_root {
+        let _ = Blake3Hex32::parse_hex(root_hex)
+            .map_err(|e| format!("{E_COMPUTE_REMOTE_TAMPER}: invalid cache_root hex: {e}"))?;
+    }
+    let parsed_result = Blake3Hex32::parse_hex(&result_blake3)
+        .map_err(|e| format!("{E_COMPUTE_REMOTE_TAMPER}: invalid result_blake3 hex: {e}"))?;
+    let expected_result = compute_remote_evolve_result_digest(&RemoteEvolveResultDigestInputs {
+        passed,
+        error_code: error_code.as_deref(),
+        spec_id: &spec_id,
+        isa_tag: &isa_tag,
+        profile: &profile,
+        eval_kind: &eval_kind,
+        code_bytes,
+        cic_steps,
+        code_blake3: &code_blake3,
+        npkg_v3_blake3: npkg_v3_blake3.as_deref(),
+        vectors_tested,
+        vectors_passed,
+        counterexample: counterexample.as_deref(),
+        cache_written,
+        cache_root: cache_root.as_deref(),
+        execution_admitted,
+    });
+    if parsed_result != expected_result {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: EvolveCandidate result_blake3 digest mismatch"
+        ));
+    }
+    if passed {
+        if cic_steps == 0 || cic_steps >= BYTEARRAY_REF_MAX_CIC_STEPS {
+            return Err(format!(
+                "{E_COMPUTE_REMOTE_TAMPER}: passing EvolveCandidate reported out-of-range \
+                 cic_steps={cic_steps}"
+            ));
+        }
+        if code_bytes == 0 {
+            return Err(format!(
+                "{E_COMPUTE_REMOTE_TAMPER}: passing EvolveCandidate missing canonical NFD1 \
+                 code_bytes"
+            ));
+        }
+        if vectors_tested == 0 || vectors_passed != vectors_tested {
+            return Err(format!(
+                "{E_COMPUTE_REMOTE_TAMPER}: passing EvolveCandidate vector count mismatch \
+                 ({vectors_passed}/{vectors_tested})"
+            ));
+        }
+    }
+    Ok(UcmRemoteEvolveReport {
+        passed,
+        error_code,
+        spec_id,
+        isa_tag,
+        profile,
+        eval_kind,
+        code_bytes,
+        cic_steps,
+        code_blake3,
+        npkg_v3_blake3: None,
+        vectors_tested,
+        vectors_passed,
+        counterexample,
+        cache_written,
+        cache_root,
+        execution_admitted: false,
+        result_blake3,
+    })
+}
+
+/// Dispatch an untrusted `.nssa` candidate against a frozen `spec_id` to a remote fleet peer
+/// over the existing 3rd ALPN (`noble-ucm-compute/v1`) for differential + O(1) `ByteArrayRef`
+/// `.npkg` v3 code-binding verification with honest `execution_admitted: false`.
+pub async fn ucm_compute_evolve_candidate_over_quic_with_profile(
+    peer_addr: EndpointAddr,
+    secret_key: Option<SecretKey>,
+    profile: &TransportBindProfile,
+    req: ComputeEvolveClientRequest,
+) -> Result<UcmRemoteEvolveReport, String> {
+    validate_cache_isa_tag(&req.isa_tag).map_err(|e| e.to_string())?;
+    let _ = Blake3Hex32::parse_hex(&req.spec_id)
+        .map_err(|e| format!("{E_REMOTE_EVOLVE_SPEC_ID_MISMATCH}: invalid spec_id hex: {e}"))?;
+    if req.spec_nssa_source.len() > MAX_REMOTE_EVOLVE_NSSA_BYTES
+        || req.candidate_nssa_source.len() > MAX_REMOTE_EVOLVE_NSSA_BYTES
+    {
+        return Err(format!(
+            "{E_COMPUTE_WIRE_LIMIT_EXCEEDED}: evolve .nssa source exceeds cap ({MAX_REMOTE_EVOLVE_NSSA_BYTES} B)"
+        ));
+    }
+    if req.diff_vectors.len() > MAX_REMOTE_EVOLVE_DIFF_VECTORS {
+        return Err(format!(
+            "{E_COMPUTE_EVAL_FAILED}: diff_vectors length {} exceeds cap {MAX_REMOTE_EVOLVE_DIFF_VECTORS}",
+            req.diff_vectors.len()
+        ));
+    }
+    let wire_req = ComputeWireRequest::EvolveCandidate {
+        spec_id: req.spec_id.clone(),
+        spec_nssa_source: req.spec_nssa_source.clone(),
+        candidate_nssa_source: req.candidate_nssa_source.clone(),
+        isa_tag: req.isa_tag.clone(),
+        profile: req.profile.clone(),
+        diff_vectors: req.diff_vectors.clone(),
+    };
+    let resp = send_multiplex_compute_rpc(peer_addr, secret_key, profile, &wire_req).await?;
+    verify_remote_evolve_candidate_response(&req, resp)
 }
 
 // ---------------------------------------------------------------------------

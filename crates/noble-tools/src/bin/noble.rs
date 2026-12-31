@@ -28,7 +28,7 @@ use noble_cli::gates::{
     cmd_build_verified, cmd_dogfood_gate, cmd_guard_nssa, cmd_spec_breaker_gate,
     cmd_two_level_guard, cmd_valence_export,
 };
-use noble_cli::init_ffi::{cmd_export_ffi, cmd_init};
+use noble_cli::init_ffi::{cmd_dropin_pack, cmd_export_ffi, cmd_init, cmd_playground};
 use noble_cli::inspect::{cmd_inspect_npkg, cmd_inspect_unpkg, cmd_verify_manifest};
 use noble_cli::npkg::cmd_npkg;
 use noble_cli::ouroboros::cmd_ouroboros;
@@ -77,13 +77,18 @@ pub(crate) fn publish_build_artifact_to_fleet_castore(
                 .mantle_store_mut()
                 .read_castore_envelope(&root_digest)
                 .map_err(|e| CliError::fail("E_STORE_FETCH", format!("read castore: {e}")))?;
+            let store_present = !fetched.is_empty() && fetched.len() == raw_bin.len();
             let digest_match =
                 noble_store_core::core::Blake3Hex32::of_bytes(&fetched) == bin_digest;
+            let dag_linked = root_digest
+                != noble_store_core::core::Blake3Hex32::from_bytes([0u8; 32])
+                && node.payload_blake3 == bin_digest;
+            let revoked = node.executable;
             noble_verified_cores::store_core::check_store_first_execution_admitted(
-                true,
+                store_present,
                 digest_match,
-                true,
-                false,
+                dag_linked,
+                revoked,
             )
             .map_err(|e| {
                 CliError::fail(
@@ -152,6 +157,14 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
         }
         "export-ffi" => {
             cmd_export_ffi(rest)?;
+            Ok(0)
+        }
+        "dropin-pack" => {
+            cmd_dropin_pack(rest)?;
+            Ok(0)
+        }
+        "playground" => {
+            cmd_playground(rest)?;
             Ok(0)
         }
         "version" => {

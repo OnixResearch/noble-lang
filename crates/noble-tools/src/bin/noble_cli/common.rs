@@ -231,6 +231,12 @@ pub(crate) fn print_usage() {
            export-ffi --out-dir <DIR> [--kernels all|<csv>] [--verify] [--json]\n\
                Export the drop-in stdlib FFI library pack (raw kernel .bin blobs, libnoble_verified.so,\n\
                C/Rust/Python/JS bindings, and manifest.json) and optionally verify integrity fail-closed.\n\
+           dropin-pack <build|verify> [--suite crypto|parse|db-kernels] --out-dir <DIR> [--json]\n\
+               Build or Gate-17-verify canonical ByteArrayRef-bound .npkg v3 drop-in packs\n\
+               (noble-crypto.npkg, noble-parse.npkg, noble-db-kernels.npkg) with C/Rust/Go/Bun bindings.\n\
+           playground (--file <PATH.nsrc|.nssa> [--args <a0,a1,...>] [--z3] | --html) [--json]\n\
+               Run the zero-install WASM playground bridge (.nsrc/.nssa -> Z3 -> wasm32 -> Verus\n\
+               wasm_interp_core parity + O(1) ByteArrayRef replay; T2_PORTABLE_BYTECODE, admitted=false).\n\
            version [--json]\n\
                Print Noble version, 4-layer identity scheme, default PQC/BLAKE3 posture, and frozen schemas.\n\
            spec [--json] [--section <all|nssa|identity|npkg|ratchets|dst>]\n\
@@ -293,9 +299,8 @@ pub(crate) fn print_usage() {
            ucm <init|add|update|move|alias|view|find|diff|merge|scratch|prove|test|remote-pack|remote-verify> [args...]\n\
                Unison-grade store-first namespace branches, zero-cost rename/alias, reverse-dep propagation,\n\
                3-way merge, hash-cached scratchpad, signature/hash search, prove/test, and .npkg v3 remote closures (execution_admitted=false).\n\
-           evolve <FILE.nssa> --store <DIR> [--iterations N] [--bench-iters M] [--json] [--inject-mutant] [--clang-compare]\n\
-               Closed-loop verified superoptimization & SIMD Pareto engine over the UCM store (5-lock\n\
-               spec freeze, multi-profile lowering, Zen 5 differential silicon gate, .npkg v3 Gate-17 admission).\n\
+           evolve <FILE.nssa|.nsrc> --store <DIR> [--synthesize] [--max-rounds N] [--z3-triage] [--prove-admitted] [--candidates-dir <DIR>] [--iterations N] [--bench-iters M] [--json] [--inject-mutant] [--clang-compare]\n\
+               Closed-loop verified superoptimization, O(1) ByteArrayRef Pareto & autonomous synthesis foundry.\n\
            view <FILE.nssa> [--style rust|c|nssa-annotated] [--json]\n\
                Strictly read-only, untrusted human syntax projection over canonical .nssa.\n\
            inspect <PATH(.nssa | .npkg | .unpkg | .nsto | dossier.json | .noble-cache)> [--json]\n\

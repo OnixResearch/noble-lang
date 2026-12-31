@@ -1,0 +1,1269 @@
+// Noble v1.3.0 PVH Unikernel C-Shell Burn-Down: Verified RESP2/KV Command Execution & Serialization.
+//
+// Compiles directly via `noble-lower` (`compile_store_world_regalloc` &
+// `compile_store_world_ssa_to_linked_elf`, 0 Clang, 0 C11) and replaces C RESP2 frame parsing,
+// command dispatch, PING/ECHO/GET/SET/DEL/EXISTS/INCR/MGET/DBSIZE/INFO/STATS/QUIT/SHUTDOWN
+// execution, bounded 31-live-slot (32-slot FNV-1a open-addressed, max 24 B key / 24 B value)
+// KV table, and wire reply formatting in `crates/noble-lower/src/unikernel_resp.rs` behind
+// `#ifdef NOBLE_USE_VERIFIED_V13_KERNELS` at unconditional equal `UNIKERNEL_C_OPT_FLAG = "-O2"`.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   %rdi = %state : buf.u8 (`@pre writable_const 0 4096`)
+//   %rsi = %io    : buf.u8 (`@pre writable_const 1 4096`)
+//   %rdx = %op    : i64
+//       0 = OP_INIT       (%arg = active_kernels_count; io[0] = active_rx_bytes)
+//       1 = OP_EXEC_FRAME (io[0] = rx_len <= 1984, io[8] = tx_cap <= 2048;
+//                          RX wire bytes in io[64..64+rx_len); TX wire reply in io[2048..2048+tx_len);
+//                          writes io[16..64) = [consumed, tx_len, flags, cmd_tag, live_keys, cmds_served];
+//                          returns 1=executed, 0=need_more, -1=proto_err, -2=bad_op/bounds,
+//                                  -3=not_init, -28=ENOSPC (tx_cap too small; consumed=0, 0 TX bytes written))
+//       2 = OP_GET_STATS  (writes [live_keys, cmds_served, rx_bytes, hits, misses, active_kernels, active_rx_bytes] to io[0..56))
+//   %rcx = %arg   : i64
+@pre writable_const 0 4096
+@pre writable_const 1 4096
+fn os_pvh_kv_resp_exec(buf.u8 %state, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c6 = const 6
+  %c8 = const 8
+  %c10 = const 10
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c64 = const 64
+  %c256 = const 256
+  %ch_0 = const 0x30
+  %ch_cr = const 0x0d
+  %ch_lf = const 0x0a
+  %magic = const 0x4e4b565245535033
+
+  %rx_base = i64.add %io, %c64
+  %tx_base = i64.add %io, 2048
+  %dec_scr = i64.add %state, 2304
+  %tx_scr = i64.add %state, 2368
+
+  let mut %rc = -2
+
+  // ---------------- OP 0: OP_INIT ----------------
+  %is_op0 = i64.eq %op, %c0
+  if %is_op0 {
+    for %i in 0..512 {
+      %wo = i64.shl %i, %c3
+      buf.store.u64 %state, %wo, %c0
+    }
+    %vrx = buf.load.u64 %io, %c0
+    buf.store.u64 %state, %c0, %magic
+    buf.store.u64 %state, 48, %arg
+    buf.store.u64 %state, 56, %vrx
+    %rc = copy %c0
+  }
+
+  // ---------------- OP 2: OP_GET_STATS ----------------
+  %is_op2 = i64.eq %op, %c2
+  if %is_op2 {
+    %cm2 = buf.load.u64 %state, %c0
+    %ok2 = i64.eq %cm2, %magic
+    if %ok2 {
+      for %si in 0..7 {
+        %so = i64.shl %si, %c3
+        %src_o = i64.add %c8, %so
+        %sv = buf.load.u64 %state, %src_o
+        buf.store.u64 %io, %so, %sv
+      }
+      %rc = copy %c0
+    } else {
+      %rc = const -3
+    }
+  }
+
+  // ---------------- OP 1: OP_EXEC_FRAME ----------------
+  %is_op1 = i64.eq %op, %c1
+  if %is_op1 {
+    %cm1 = buf.load.u64 %state, %c0
+    %init_ok = i64.eq %cm1, %magic
+    if %init_ok {
+      %rx_len = buf.load.u64 %io, %c0
+      %tx_cap = buf.load.u64 %io, %c8
+      %rx_ok = i64.ule %rx_len, 1984
+      %tx_ok = i64.ule %tx_cap, 2048
+      %io_ok = i64.and %rx_ok, %tx_ok
+      if %io_ok {
+        %rx_empty = i64.eq %rx_len, %c0
+        if %rx_empty {
+          buf.store.u64 %io, %c16, %c0
+          buf.store.u64 %io, %c24, %c0
+          buf.store.u64 %io, %c32, %c4
+          buf.store.u64 %io, %c40, %c0
+          %rc = copy %c0
+        } else {
+          // ---- Step 1: Parse RESP2 array (*argc\r\n$len\r\n...) or inline command ----
+          let mut %pr = copy %c0
+          let mut %consumed = copy %c0
+          let mut %argc = copy %c0
+          %b0 = buf.load.u8 %rx_base, %c0
+          %is_arr = i64.eq %b0, 0x2a
+
+          if %is_arr {
+            // Find first LF
+            let mut %lf = copy %rx_len
+            let mut %found_lf = copy %c0
+            %rx_m1 = i64.sub %rx_len, %c1
+            for %fi0 in 0..%rx_m1 {
+              %go = i64.eq %found_lf, %c0
+              if %go {
+                %fi = i64.add %fi0, %c1
+                %ch = buf.load.u8 %rx_base, %fi
+                %is_lf = i64.eq %ch, %ch_lf
+                if %is_lf {
+                  %lf = copy %fi
+                  %found_lf = copy %c1
+                }
+              }
+            }
+            if %found_lf {
+              %cr = i64.sub %lf, %c1
+              %lf_ge = i64.uge %lf, %c3
+              %cr_ch = buf.load.u8 %rx_base, %cr
+              %cr_eq = i64.eq %cr_ch, %ch_cr
+              %cr_ok = i64.and %lf_ge, %cr_eq
+              if %cr_ok {
+                let mut %ac = copy %c0
+                let mut %dok = copy %c1
+                %dn = i64.sub %cr, %c1
+                %dn_nz = i64.ne %dn, %c0
+                %dn_le = i64.ule %dn, %c3
+                %dn_ok = i64.and %dn_nz, %dn_le
+                if %dn_ok {
+                  for %di in 0..%dn {
+                    %dp = i64.add %c1, %di
+                    %dc = buf.load.u8 %rx_base, %dp
+                    %d0 = i64.sub %dc, %ch_0
+                    %is_d = i64.ule %d0, 9
+                    if %is_d {
+                      %ac10 = i64.mul %ac, %c10
+                      %ac = i64.add %ac10, %d0
+                    } else {
+                      %dok = copy %c0
+                    }
+                  }
+                } else {
+                  %dok = copy %c0
+                }
+                %ac_le = i64.ule %ac, 12
+                %ac_ok = i64.and %dok, %ac_le
+                if %ac_ok {
+                  let mut %pos = i64.add %lf, %c1
+                  let mut %ast = copy %c1
+                  for %ai in 0..%ac {
+                    %as_ok = i64.eq %ast, %c1
+                    if %as_ok {
+                      %at_end = i64.uge %pos, %rx_len
+                      if %at_end {
+                        %ast = copy %c0
+                      } else {
+                        %ch_d = buf.load.u8 %rx_base, %pos
+                        %is_dlr = i64.eq %ch_d, 0x24
+                        if %is_dlr {
+                          let mut %blf = copy %rx_len
+                          let mut %bfnd = copy %c0
+                          %p1 = i64.add %pos, %c1
+                          %rem_b = i64.sub %rx_len, %p1
+                          for %bi0 in 0..%rem_b {
+                            %bgo = i64.eq %bfnd, %c0
+                            if %bgo {
+                              %bi = i64.add %p1, %bi0
+                              %bc = buf.load.u8 %rx_base, %bi
+                              %is_nl = i64.eq %bc, %ch_lf
+                              if %is_nl {
+                                %blf = copy %bi
+                                %bfnd = copy %c1
+                              }
+                            }
+                          }
+                          if %bfnd {
+                            %bcr = i64.sub %blf, %c1
+                            %bge = i64.uge %bcr, %p1
+                            %bch = buf.load.u8 %rx_base, %bcr
+                            %beq = i64.eq %bch, %ch_cr
+                            %bcr_ok = i64.and %bge, %beq
+                            if %bcr_ok {
+                              let mut %blen = copy %c0
+                              let mut %bok = copy %c1
+                              %bdn = i64.sub %bcr, %p1
+                              %bnz = i64.ne %bdn, %c0
+                              %ble = i64.ule %bdn, %c4
+                              %bdn_ok = i64.and %bnz, %ble
+                              if %bdn_ok {
+                                for %bdi in 0..%bdn {
+                                  %bdp = i64.add %p1, %bdi
+                                  %bdc = buf.load.u8 %rx_base, %bdp
+                                  %bd0 = i64.sub %bdc, %ch_0
+                                  %is_bd = i64.ule %bd0, 9
+                                  if %is_bd {
+                                    %bl10 = i64.mul %blen, %c10
+                                    %blen = i64.add %bl10, %bd0
+                                  } else {
+                                    %bok = copy %c0
+                                  }
+                                }
+                              } else {
+                                %bok = copy %c0
+                              }
+                              %bl_le = i64.ule %blen, 1024
+                              %bl_ok = i64.and %bok, %bl_le
+                              if %bl_ok {
+                                %ds = i64.add %blf, %c1
+                                %ds_bl = i64.add %ds, %blen
+                                %need_e = i64.add %ds_bl, %c2
+                                %have_e = i64.ule %need_e, %rx_len
+                                if %have_e {
+                                  %lf_p = i64.add %ds_bl, %c1
+                                  %b_cr = buf.load.u8 %rx_base, %ds_bl
+                                  %b_lf = buf.load.u8 %rx_base, %lf_p
+                                  %c_cr = i64.eq %b_cr, %ch_cr
+                                  %c_lf = i64.eq %b_lf, %ch_lf
+                                  %crlf_ok = i64.and %c_cr, %c_lf
+                                  if %crlf_ok {
+                                    %ai16 = i64.shl %ai, %c4
+                                    %ao = i64.add %c64, %ai16
+                                    %ao8 = i64.add %ao, %c8
+                                    buf.store.u64 %state, %ao, %ds
+                                    buf.store.u64 %state, %ao8, %blen
+                                    %pos = copy %need_e
+                                  } else {
+                                    %ast = const -1
+                                  }
+                                } else {
+                                  %ast = copy %c0
+                                }
+                              } else {
+                                %ast = const -1
+                              }
+                            } else {
+                              %ast = const -1
+                            }
+                          } else {
+                            %ast = copy %c0
+                          }
+                        } else {
+                          %ast = const -1
+                        }
+                      }
+                    }
+                  }
+                  %pr = copy %ast
+                  %ast_ok = i64.eq %ast, %c1
+                  if %ast_ok {
+                    %consumed = copy %pos
+                    %argc = copy %ac
+                  }
+                } else {
+                  %pr = const -1
+                }
+              } else {
+                %pr = const -1
+              }
+            }
+          } else {
+            // Inline command line
+            let mut %lf = copy %rx_len
+            let mut %found_lf = copy %c0
+            for %fi in 0..%rx_len {
+              %go = i64.eq %found_lf, %c0
+              if %go {
+                %ch = buf.load.u8 %rx_base, %fi
+                %is_lf = i64.eq %ch, %ch_lf
+                if %is_lf {
+                  %lf = copy %fi
+                  %found_lf = copy %c1
+                }
+              }
+            }
+            if %found_lf {
+              let mut %lend = copy %lf
+              %lnz = i64.ne %lend, %c0
+              if %lnz {
+                %lm1 = i64.sub %lend, %c1
+                %lch = buf.load.u8 %rx_base, %lm1
+                %lcr = i64.eq %lch, %ch_cr
+                if %lcr {
+                  %lend = copy %lm1
+                }
+              }
+              let mut %in_t = copy %c0
+              let mut %ts = copy %c0
+              let mut %tok_ok = copy %c1
+              for %ii in 0..%lend {
+                if %tok_ok {
+                  %ic = buf.load.u8 %rx_base, %ii
+                  %is_sp = i64.eq %ic, %c32
+                  %is_tb = i64.eq %ic, 9
+                  %ws = i64.or %is_sp, %is_tb
+                  if %ws {
+                    if %in_t {
+                      %a16 = i64.shl %argc, %c4
+                      %ao = i64.add %c64, %a16
+                      %ao8 = i64.add %ao, %c8
+                      %tl = i64.sub %ii, %ts
+                      buf.store.u64 %state, %ao, %ts
+                      buf.store.u64 %state, %ao8, %tl
+                      %argc = i64.add %argc, %c1
+                      %in_t = copy %c0
+                    }
+                  } else {
+                    %not_in = i64.eq %in_t, %c0
+                    if %not_in {
+                      %full = i64.uge %argc, 12
+                      if %full {
+                        %tok_ok = copy %c0
+                      } else {
+                        %ts = copy %ii
+                        %in_t = copy %c1
+                      }
+                    }
+                  }
+                }
+              }
+              %fin_t = i64.and %tok_ok, %in_t
+              if %fin_t {
+                %a16 = i64.shl %argc, %c4
+                %ao = i64.add %c64, %a16
+                %ao8 = i64.add %ao, %c8
+                %tl = i64.sub %lend, %ts
+                buf.store.u64 %state, %ao, %ts
+                buf.store.u64 %state, %ao8, %tl
+                %argc = i64.add %argc, %c1
+              }
+              if %tok_ok {
+                %pr = copy %c1
+                %consumed = i64.add %lf, %c1
+              } else {
+                %pr = const -1
+              }
+            }
+          }
+
+          // ---- Step 2: Handle parse outcome ----
+          %is_need = i64.eq %pr, %c0
+          %is_perr = i64.ne %pr, %c1
+          if %is_need {
+            buf.store.u64 %io, %c16, %c0
+            buf.store.u64 %io, %c24, %c0
+            buf.store.u64 %io, %c32, %c4
+            buf.store.u64 %io, %c40, %c0
+            %rc = copy %c0
+          } else if %is_perr {
+            %fit_pe = i64.uge %tx_cap, 21
+            if %fit_pe {
+              buf.store_be.u64 %tx_base, %c0, 0x2d4552522070726f
+              buf.store_be.u64 %tx_base, %c8, 0x746f636f6c206572
+              buf.store_be.u32 %tx_base, %c16, 0x726f720d
+              buf.store.u8 %tx_base, 20, %ch_lf
+              buf.store.u64 %io, %c16, %rx_len
+              buf.store.u64 %io, %c24, 21
+              buf.store.u64 %io, %c32, 9
+              buf.store.u64 %io, %c40, %c0
+              %rc = const -1
+            } else {
+              buf.store.u64 %io, %c16, %c0
+              buf.store.u64 %io, %c24, %c0
+              buf.store.u64 %io, %c32, %c0
+              buf.store.u64 %io, %c40, %c0
+              %rc = const -28
+            }
+          } else {
+            // ---- Step 3: Classify & Execute Command ----
+            let mut %tx_len = copy %c0
+            let mut %scr_len = copy %c0
+            let mut %enospc = copy %c0
+            let mut %out_flags = copy %c0
+            let mut %cmd_tag = copy %c0
+            let mut %del_cnt = copy %c0
+            %orig_live_k = buf.load.u64 %state, %c8
+            %orig_cmds = buf.load.u64 %state, %c16
+            let mut %live_k = copy %orig_live_k
+            let mut %cmds = copy %orig_cmds
+            let mut %hits = buf.load.u64 %state, %c32
+            let mut %misses = buf.load.u64 %state, %c40
+
+            %has_cmd = i64.ne %argc, %c0
+            if %has_cmd {
+              %c0_off = buf.load.u64 %state, %c64
+              %c0_len = buf.load.u64 %state, 72
+              let mut %cw = copy %c0
+              %cl_ok = i64.ule %c0_len, %c8
+              if %cl_ok {
+                for %ci in 0..%c0_len {
+                  %cp = i64.add %c0_off, %ci
+                  %ch0 = buf.load.u8 %rx_base, %cp
+                  %lo_d = i64.sub %ch0, 0x61
+                  %is_lo = i64.ule %lo_d, 25
+                  let mut %ch = copy %ch0
+                  if %is_lo {
+                    %ch = i64.sub %ch0, %c32
+                  }
+                  %cw8 = i64.shl %cw, %c8
+                  %cw = i64.or %cw8, %ch
+                }
+              }
+
+              // Command tag classification (1..13)
+              %l3 = i64.eq %c0_len, %c3
+              %l4 = i64.eq %c0_len, %c4
+              if %l3 {
+                %m_g = i64.eq %cw, 0x474554
+                if %m_g {
+                  %cmd_tag = copy %c2
+                }
+                %m_s = i64.eq %cw, 0x534554
+                if %m_s {
+                  %cmd_tag = copy %c3
+                }
+                %m_d = i64.eq %cw, 0x44454c
+                if %m_d {
+                  %cmd_tag = copy %c4
+                }
+              } else if %l4 {
+                %m_p = i64.eq %cw, 0x50494e47
+                if %m_p {
+                  %cmd_tag = copy %c1
+                }
+                %m_i = i64.eq %cw, 0x494e464f
+                if %m_i {
+                  %cmd_tag = const 5
+                }
+                %m_e = i64.eq %cw, 0x4543484f
+                if %m_e {
+                  %cmd_tag = const 7
+                }
+                %m_m = i64.eq %cw, 0x4d474554
+                if %m_m {
+                  %cmd_tag = copy %c8
+                }
+                %m_q = i64.eq %cw, 0x51554954
+                if %m_q {
+                  %cmd_tag = copy %c10
+                }
+                %m_n = i64.eq %cw, 0x494e4352
+                if %m_n {
+                  %cmd_tag = const 12
+                }
+              } else {
+                %m_st = i64.eq %cw, 0x5354415453
+                if %m_st {
+                  %cmd_tag = const 13
+                }
+                %m_db = i64.eq %cw, 0x444253495a45
+                if %m_db {
+                  %cmd_tag = const 9
+                }
+                %m_ex = i64.eq %cw, 0x455849535453
+                if %m_ex {
+                  %cmd_tag = const 11
+                }
+                %m_sh = i64.eq %cw, 0x53485554444f574e
+                if %m_sh {
+                  %cmd_tag = copy %c6
+                }
+              }
+
+              %cmds = i64.add %cmds, %c1
+
+              // rep_mode: 0=staged_scr/none, 1=INT, 2=BULK_RX, 3=OK, 4=PONG, 5=NIL,
+              //           6=ERR_ARGS, 7=ERR_OOM, 8=ERR_UNK, 9=INFO, 10=ERR_NOT_INT
+              let mut %rep_mode = copy %c8
+              let mut %rep_val = copy %c0
+              let mut %rep_neg = copy %c0
+              let mut %incr_slot = copy %c32
+              let mut %incr_klen = copy %c0
+              let mut %incr_koff = copy %c0
+              let mut %incr_kh = copy %c0
+              let mut %incr_is_new = copy %c0
+
+              %t_ping = i64.eq %cmd_tag, %c1
+              if %t_ping {
+                %a1 = i64.eq %argc, %c1
+                if %a1 {
+                  %rep_mode = copy %c4
+                } else {
+                  %rep_mode = copy %c2
+                }
+              }
+              %t_echo = i64.eq %cmd_tag, 7
+              if %t_echo {
+                %a2 = i64.eq %argc, %c2
+                if %a2 {
+                  %rep_mode = copy %c2
+                } else {
+                  %rep_mode = copy %c6
+                }
+              }
+              %t_db = i64.eq %cmd_tag, 9
+              if %t_db {
+                %rep_val = copy %live_k
+                %rep_mode = copy %c1
+              }
+              %t_quit = i64.eq %cmd_tag, %c10
+              if %t_quit {
+                %out_flags = copy %c1
+                %rep_mode = copy %c3
+              }
+              %t_shut = i64.eq %cmd_tag, %c6
+              if %t_shut {
+                %out_flags = copy %c2
+                %rep_mode = copy %c3
+              }
+              %t_info = i64.eq %cmd_tag, 5
+              %t_stats = i64.eq %cmd_tag, 13
+              %t_is = i64.or %t_info, %t_stats
+              if %t_is {
+                %rep_mode = const 9
+              }
+
+              // ---- KV Commands: GET(2), SET(3), DEL(4), MGET(8), EXISTS(11), INCR(12) ----
+              %is_get = i64.eq %cmd_tag, %c2
+              %is_set = i64.eq %cmd_tag, %c3
+              %is_del = i64.eq %cmd_tag, %c4
+              %is_mget = i64.eq %cmd_tag, %c8
+              %is_exists = i64.eq %cmd_tag, 11
+              %is_incr = i64.eq %cmd_tag, 12
+              %kv0 = i64.or %is_get, %is_set
+              %kv1 = i64.or %is_del, %is_mget
+              %kv2 = i64.or %is_exists, %is_incr
+              %kv3 = i64.or %kv0, %kv1
+              %is_kv = i64.or %kv3, %kv2
+
+              if %is_kv {
+                %lt2 = i64.ult %argc, %c2
+                %lt3 = i64.ult %argc, %c3
+                %ne2 = i64.ne %argc, %c2
+                %bad_set = i64.and %is_set, %lt3
+                %gi = i64.or %is_get, %is_incr
+                %bad_gi = i64.and %gi, %ne2
+                %ba0 = i64.or %lt2, %bad_set
+                %bad_a = i64.or %ba0, %bad_gi
+                if %bad_a {
+                  %rep_mode = copy %c6
+                } else {
+                  let mut %nkeys = copy %c1
+                  %dm0 = i64.or %is_del, %is_exists
+                  %is_multi = i64.or %dm0, %is_mget
+                  if %is_multi {
+                    %nkeys = i64.sub %argc, %c1
+                  }
+                  let mut %acc_cnt = copy %c0
+                  if %is_mget {
+                    buf.store.u8 %tx_scr, %c0, 0x2a
+                    %ge10 = i64.uge %nkeys, %c10
+                    if %ge10 {
+                      %ones = i64.sub %nkeys, %c10
+                      %oc = i64.add %ones, %ch_0
+                      buf.store.u8 %tx_scr, %c1, 0x31
+                      buf.store.u8 %tx_scr, %c2, %oc
+                      buf.store.u8 %tx_scr, %c3, %ch_cr
+                      buf.store.u8 %tx_scr, %c4, %ch_lf
+                      %scr_len = const 5
+                    } else {
+                      %oc = i64.add %nkeys, %ch_0
+                      buf.store.u8 %tx_scr, %c1, %oc
+                      buf.store.u8 %tx_scr, %c2, %ch_cr
+                      buf.store.u8 %tx_scr, %c3, %ch_lf
+                      %scr_len = copy %c4
+                    }
+                    %rep_mode = copy %c0
+                  }
+
+                  for %ki in 0..%nkeys {
+                    %ki16 = i64.shl %ki, %c4
+                    %ka_off = i64.add 80, %ki16
+                    %ka_off8 = i64.add %ka_off, %c8
+                    %k_off = buf.load.u64 %state, %ka_off
+                    %k_len = buf.load.u64 %state, %ka_off8
+                    %k_nz = i64.ne %k_len, %c0
+                    %k_le = i64.ule %k_len, %c24
+                    %k_fit = i64.and %k_nz, %k_le
+
+                    let mut %kh = const 0xcbf29ce484222325
+                    if %k_fit {
+                      for %hi in 0..%k_len {
+                        %kp = i64.add %k_off, %hi
+                        %kb = buf.load.u8 %rx_base, %kp
+                        %kx = i64.xor %kh, %kb
+                        %kh = i64.mul %kx, 0x00000100000001b3
+                      }
+                    }
+
+                    let mut %fslot = copy %c32
+                    let mut %eslot = copy %c32
+                    let mut %tslot = copy %c32
+                    let mut %pdone = copy %c0
+                    if %k_fit {
+                      for %p in 0..32 {
+                        %not_pd = i64.eq %pdone, %c0
+                        if %not_pd {
+                          %hp = i64.add %kh, %p
+                          %idx = i64.and %hp, 31
+                          %i64 = i64.shl %idx, %c6
+                          %sb = i64.add %c256, %i64
+                          %sm = buf.load.u64 %state, %sb
+                          %st = i64.and %sm, %c3
+                          %is_emp = i64.eq %st, %c0
+                          %is_tmb = i64.eq %st, %c2
+                          if %is_emp {
+                            %eslot = copy %idx
+                            %pdone = copy %c1
+                          } else if %is_tmb {
+                            %no_t = i64.eq %tslot, %c32
+                            if %no_t {
+                              %tslot = copy %idx
+                            }
+                          } else {
+                            %sb8 = i64.add %sb, %c8
+                            %sh = buf.load.u64 %state, %sb8
+                            %sm8 = i64.shr %sm, %c8
+                            %skl = i64.and %sm8, 0xff
+                            %h_eq = i64.eq %sh, %kh
+                            %l_eq = i64.eq %skl, %k_len
+                            %hl_eq = i64.and %h_eq, %l_eq
+                            if %hl_eq {
+                              let mut %eq = copy %c1
+                              %sb16 = i64.add %sb, %c16
+                              for %ei in 0..%k_len {
+                                if %eq {
+                                  %p1 = i64.add %sb16, %ei
+                                  %p2 = i64.add %k_off, %ei
+                                  %b1 = buf.load.u8 %state, %p1
+                                  %b2 = buf.load.u8 %rx_base, %p2
+                                  %neq = i64.ne %b1, %b2
+                                  if %neq {
+                                    %eq = copy %c0
+                                  }
+                                }
+                              }
+                              if %eq {
+                                %fslot = copy %idx
+                                %pdone = copy %c1
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+
+                    %found = i64.ult %fslot, %c32
+                    %is_gm = i64.or %is_get, %is_mget
+                    if %is_gm {
+                      if %found {
+                        %hits = i64.add %hits, %c1
+                        %f64 = i64.shl %fslot, %c6
+                        %sb = i64.add %c256, %f64
+                        %sm = buf.load.u64 %state, %sb
+                        %sm16 = i64.shr %sm, %c16
+                        %vlen = i64.and %sm16, 0xff
+                        buf.store.u8 %tx_scr, %scr_len, 0x24
+                        %scr_len = i64.add %scr_len, %c1
+                        %ge10 = i64.uge %vlen, %c10
+                        if %ge10 {
+                          %ge20 = i64.uge %vlen, 20
+                          %tens = i64.add %c1, %ge20
+                          %t10 = i64.mul %tens, %c10
+                          %ones = i64.sub %vlen, %t10
+                          %tc = i64.add %tens, %ch_0
+                          %oc = i64.add %ones, %ch_0
+                          buf.store.u8 %tx_scr, %scr_len, %tc
+                          %tl1 = i64.add %scr_len, %c1
+                          buf.store.u8 %tx_scr, %tl1, %oc
+                          %scr_len = i64.add %scr_len, %c2
+                        } else {
+                          %oc = i64.add %vlen, %ch_0
+                          buf.store.u8 %tx_scr, %scr_len, %oc
+                          %scr_len = i64.add %scr_len, %c1
+                        }
+                        buf.store.u8 %tx_scr, %scr_len, %ch_cr
+                        %tl1 = i64.add %scr_len, %c1
+                        buf.store.u8 %tx_scr, %tl1, %ch_lf
+                        %scr_len = i64.add %scr_len, %c2
+                        %sb40 = i64.add %sb, %c40
+                        for %vi in 0..%vlen {
+                          %vp = i64.add %sb40, %vi
+                          %dp = i64.add %scr_len, %vi
+                          %vb = buf.load.u8 %state, %vp
+                          buf.store.u8 %tx_scr, %dp, %vb
+                        }
+                        %scr_len = i64.add %scr_len, %vlen
+                        buf.store.u8 %tx_scr, %scr_len, %ch_cr
+                        %tl2 = i64.add %scr_len, %c1
+                        buf.store.u8 %tx_scr, %tl2, %ch_lf
+                        %scr_len = i64.add %scr_len, %c2
+                        %rep_mode = copy %c0
+                      } else {
+                        %misses = i64.add %misses, %c1
+                        if %is_mget {
+                          buf.store_be.u32 %tx_scr, %scr_len, 0x242d310d
+                          %t4 = i64.add %scr_len, %c4
+                          buf.store.u8 %tx_scr, %t4, %ch_lf
+                          %scr_len = i64.add %scr_len, 5
+                        } else {
+                          %rep_mode = const 5
+                        }
+                      }
+                    }
+
+                    if %is_set {
+                      %v_off = buf.load.u64 %state, 96
+                      %v_len = buf.load.u64 %state, 104
+                      %v_le = i64.ule %v_len, %c24
+                      %kv_fit = i64.and %k_fit, %v_le
+                      if %kv_fit {
+                        let mut %dst_slot = copy %fslot
+                        %not_f = i64.eq %found, %c0
+                        if %not_f {
+                          %has_cap = i64.ult %live_k, 31
+                          if %has_cap {
+                            %has_t = i64.ult %tslot, %c32
+                            if %has_t {
+                              %dst_slot = copy %tslot
+                            } else {
+                              %dst_slot = copy %eslot
+                            }
+                          }
+                        }
+                        %slot_ok = i64.ult %dst_slot, %c32
+                        if %slot_ok {
+                          %set_tx_ok = i64.uge %tx_cap, 5
+                          if %set_tx_ok {
+                            %d64 = i64.shl %dst_slot, %c6
+                            %sb = i64.add %c256, %d64
+                            %sb8 = i64.add %sb, %c8
+                            %sb16 = i64.add %sb, %c16
+                            %sb40 = i64.add %sb, %c40
+                            %kl_s = i64.shl %k_len, %c8
+                            %vl_s = i64.shl %v_len, %c16
+                            %m0 = i64.or %c1, %kl_s
+                            %new_m = i64.or %m0, %vl_s
+                            buf.store.u64 %state, %sb, %new_m
+                            buf.store.u64 %state, %sb8, %kh
+                            for %ci in 0..%k_len {
+                              %sp = i64.add %k_off, %ci
+                              %dp = i64.add %sb16, %ci
+                              %kb = buf.load.u8 %rx_base, %sp
+                              buf.store.u8 %state, %dp, %kb
+                            }
+                            for %vi in 0..%v_len {
+                              %sp = i64.add %v_off, %vi
+                              %dp = i64.add %sb40, %vi
+                              %vb = buf.load.u8 %rx_base, %sp
+                              buf.store.u8 %state, %dp, %vb
+                            }
+                            if %not_f {
+                              %live_k = i64.add %live_k, %c1
+                            }
+                            %rep_mode = copy %c3
+                          } else {
+                            %enospc = copy %c1
+                            %rep_mode = copy %c0
+                          }
+                        } else {
+                          %rep_mode = const 7
+                        }
+                      } else {
+                        %rep_mode = const 7
+                      }
+                    }
+
+                    if %is_del {
+                      if %found {
+                        %f64 = i64.shl %fslot, %c6
+                        %sb = i64.add %c256, %f64
+                        %sm = buf.load.u64 %state, %sb
+                        %dc16 = i64.shl %del_cnt, %c4
+                        %dc8 = i64.add %dc16, %c8
+                        buf.store.u64 %tx_scr, %dc16, %sb
+                        buf.store.u64 %tx_scr, %dc8, %sm
+                        buf.store.u64 %state, %sb, %c2
+                        %live_k = i64.sub %live_k, %c1
+                        %acc_cnt = i64.add %acc_cnt, %c1
+                        %del_cnt = i64.add %del_cnt, %c1
+                      }
+                      %rep_val = copy %acc_cnt
+                      %rep_mode = copy %c1
+                    }
+
+                    if %is_exists {
+                      if %found {
+                        %hits = i64.add %hits, %c1
+                        %acc_cnt = i64.add %acc_cnt, %c1
+                      } else {
+                        %misses = i64.add %misses, %c1
+                      }
+                      %rep_val = copy %acc_cnt
+                      %rep_mode = copy %c1
+                    }
+
+                    if %is_incr {
+                      if %k_fit {
+                        let mut %cur_mag = copy %c0
+                        let mut %cur_neg = copy %c0
+                        let mut %vok = copy %c1
+                        let mut %oom = copy %c0
+                        let mut %dst_slot = copy %fslot
+                        if %found {
+                          %hits = i64.add %hits, %c1
+                          %f64 = i64.shl %fslot, %c6
+                          %sb = i64.add %c256, %f64
+                          %sm = buf.load.u64 %state, %sb
+                          %sm16 = i64.shr %sm, %c16
+                          %vlen = i64.and %sm16, 0xff
+                          %vnz = i64.ne %vlen, %c0
+                          %vle = i64.ule %vlen, 20
+                          %v_rng = i64.and %vnz, %vle
+                          if %v_rng {
+                            %sb40 = i64.add %sb, %c40
+                            %vb0 = buf.load.u8 %state, %sb40
+                            %cur_neg = i64.eq %vb0, 0x2d
+                            %dlen = i64.sub %vlen, %cur_neg
+                            %dnz = i64.ne %dlen, %c0
+                            %dle = i64.ule %dlen, 19
+                            %d_rng = i64.and %dnz, %dle
+                            if %d_rng {
+                              %lim_q = const 922337203685477580
+                              %cn2 = i64.shl %cur_neg, %c1
+                              %max_d = i64.add %c6, %cn2
+                              for %di in 0..%dlen {
+                                if %vok {
+                                  %off_d = i64.add %cur_neg, %di
+                                  %dp = i64.add %sb40, %off_d
+                                  %dc = buf.load.u8 %state, %dp
+                                  %dd = i64.sub %dc, %ch_0
+                                  %isd = i64.ule %dd, 9
+                                  %gt_lim = i64.ult %lim_q, %cur_mag
+                                  %eq_lim = i64.eq %cur_mag, %lim_q
+                                  %d_gt = i64.ult %max_d, %dd
+                                  %eq_ovf = i64.and %eq_lim, %d_gt
+                                  %ovf = i64.or %gt_lim, %eq_ovf
+                                  %no_ovf = i64.eq %ovf, %c0
+                                  %step_ok = i64.and %isd, %no_ovf
+                                  if %step_ok {
+                                    %c10_v = i64.mul %cur_mag, %c10
+                                    %cur_mag = i64.add %c10_v, %dd
+                                  } else {
+                                    %vok = copy %c0
+                                  }
+                                }
+                              }
+                            } else {
+                              %vok = copy %c0
+                            }
+                          } else {
+                            %vok = copy %c0
+                          }
+                        } else {
+                          %misses = i64.add %misses, %c1
+                          %has_cap = i64.ult %live_k, 31
+                          if %has_cap {
+                            %has_t = i64.ult %tslot, %c32
+                            if %has_t {
+                              %dst_slot = copy %tslot
+                            } else {
+                              %dst_slot = copy %eslot
+                            }
+                          } else {
+                            %oom = copy %c1
+                          }
+                        }
+                        %sl_ok = i64.ult %dst_slot, %c32
+                        %not_oom = i64.eq %oom, %c0
+                        %do_inc0 = i64.and %vok, %sl_ok
+                        %do_inc = i64.and %do_inc0, %not_oom
+                        if %do_inc {
+                          let mut %nxt_mag = copy %c0
+                          let mut %nxt_neg = copy %c0
+                          if %cur_neg {
+                            %is_z = i64.eq %cur_mag, %c0
+                            %is_one = i64.eq %cur_mag, %c1
+                            if %is_z {
+                              %nxt_mag = copy %c1
+                              %nxt_neg = copy %c0
+                            } else if %is_one {
+                              %nxt_mag = copy %c0
+                              %nxt_neg = copy %c0
+                            } else {
+                              %nxt_mag = i64.sub %cur_mag, %c1
+                              %nxt_neg = copy %c1
+                            }
+                          } else {
+                            %nxt_mag = i64.add %cur_mag, %c1
+                            %nxt_neg = copy %c0
+                          }
+                          %incr_slot = copy %dst_slot
+                          %incr_klen = copy %k_len
+                          %incr_koff = copy %k_off
+                          %incr_kh = copy %kh
+                          %incr_is_new = i64.eq %found, %c0
+                          %rep_val = copy %nxt_mag
+                          %rep_neg = copy %nxt_neg
+                          %rep_mode = copy %c1
+                        } else if %vok {
+                          %rep_mode = const 7
+                        } else {
+                          %rep_mode = copy %c10
+                        }
+                      } else {
+                        %rep_mode = const 7
+                      }
+                    }
+                  }
+                }
+              }
+
+              // ---- Staged GET/MGET Reply Copy (checks tx_cap BEFORE writing any TX byte!) ----
+              %rm0 = i64.eq %rep_mode, %c0
+              %has_scr = i64.ne %scr_len, %c0
+              %copy_scr = i64.and %rm0, %has_scr
+              if %copy_scr {
+                %fit_scr = i64.ule %scr_len, %tx_cap
+                if %fit_scr {
+                  for %ci in 0..%scr_len {
+                    %cb = buf.load.u8 %tx_scr, %ci
+                    buf.store.u8 %tx_base, %ci, %cb
+                  }
+                  %tx_len = copy %scr_len
+                } else {
+                  %enospc = copy %c1
+                }
+              }
+
+              // ---- Unified Decimal & Wire Reply Serializer (ONE divu10 loop!) ----
+              %rm1 = i64.eq %rep_mode, %c1
+              %rm2 = i64.eq %rep_mode, %c2
+              %rm9 = i64.eq %rep_mode, 9
+              %rm12 = i64.or %rm1, %rm2
+              %rm_any_dec = i64.or %rm12, %rm9
+
+              if %rm_any_dec {
+                let mut %npass = copy %c1
+                let mut %bp = copy %c0
+                if %rm9 {
+                  %npass = copy %c4
+                  buf.store_be.u64 %tx_scr, %c0, 0x23204e6f626c6520
+                  buf.store_be.u64 %tx_scr, %c8, 0x76312e330d0a636d
+                  buf.store.u8 %tx_scr, %c16, 0x64
+                  buf.store.u8 %tx_scr, 17, 0x73
+                  buf.store.u8 %tx_scr, 18, 0x3a
+                  %bp = const 19
+                }
+                for %fld in 0..%npass {
+                  let mut %fv = copy %rep_val
+                  if %rm2 {
+                    %fv = buf.load.u64 %state, 88
+                  }
+                  if %rm9 {
+                    %f0 = i64.eq %fld, %c0
+                    %f1 = i64.eq %fld, %c1
+                    %f2 = i64.eq %fld, %c2
+                    %f3 = i64.eq %fld, %c3
+                    if %f0 {
+                      %fv = copy %cmds
+                    }
+                    if %f1 {
+                      buf.store_be.u32 %tx_scr, %bp, 0x0d0a6b65
+                      %b4 = i64.add %bp, %c4
+                      %b5 = i64.add %bp, 5
+                      %b6 = i64.add %bp, %c6
+                      buf.store.u8 %tx_scr, %b4, 0x79
+                      buf.store.u8 %tx_scr, %b5, 0x73
+                      buf.store.u8 %tx_scr, %b6, 0x3a
+                      %bp = i64.add %bp, 7
+                      %fv = copy %live_k
+                    }
+                    if %f2 {
+                      buf.store_be.u32 %tx_scr, %bp, 0x0d0a6869
+                      %b4 = i64.add %bp, %c4
+                      %b5 = i64.add %bp, 5
+                      %b6 = i64.add %bp, %c6
+                      buf.store.u8 %tx_scr, %b4, 0x74
+                      buf.store.u8 %tx_scr, %b5, 0x73
+                      buf.store.u8 %tx_scr, %b6, 0x3a
+                      %bp = i64.add %bp, 7
+                      %fv = copy %hits
+                    }
+                    if %f3 {
+                      buf.store.u8 %tx_scr, %bp, %ch_cr
+                      %b1 = i64.add %bp, %c1
+                      buf.store.u8 %tx_scr, %b1, %ch_lf
+                      %bp = i64.add %bp, %c2
+                      %fv = copy %bp
+                    }
+                  }
+
+                  let mut %nd = copy %c0
+                  for %fs in 0..20 {
+                    %nz_f = i64.ne %fv, %c0
+                    %z_s = i64.eq %fs, %c0
+                    %em = i64.or %nz_f, %z_s
+                    if %em {
+                      %s1 = i64.shr %fv, %c1
+                      %s2 = i64.shr %fv, %c2
+                      %q0 = i64.add %s1, %s2
+                      %q0s = i64.shr %q0, %c4
+                      %q1 = i64.add %q0, %q0s
+                      %q1s = i64.shr %q1, %c8
+                      %q2 = i64.add %q1, %q1s
+                      %q2s = i64.shr %q2, %c16
+                      %q3 = i64.add %q2, %q2s
+                      %q3s = i64.shr %q3, %c32
+                      %q4 = i64.add %q3, %q3s
+                      let mut %qf = i64.shr %q4, %c3
+                      %q10 = i64.mul %qf, %c10
+                      let mut %rf = i64.sub %fv, %q10
+                      %fix = i64.uge %rf, %c10
+                      if %fix {
+                        %qf = i64.add %qf, %c1
+                        %rf = i64.sub %rf, %c10
+                      }
+                      %dig = i64.add %rf, %ch_0
+                      buf.store.u8 %dec_scr, %nd, %dig
+                      %nd = i64.add %nd, %c1
+                      %fv = copy %qf
+                    }
+                  }
+
+                  %fld_lt3 = i64.ult %fld, %c3
+                  %is_info_body = i64.and %rm9, %fld_lt3
+                  if %is_info_body {
+                    for %fj in 0..%nd {
+                      %nd1 = i64.sub %nd, %c1
+                      %ri = i64.sub %nd1, %fj
+                      %ch = buf.load.u8 %dec_scr, %ri
+                      buf.store.u8 %tx_scr, %bp, %ch
+                      %bp = i64.add %bp, %c1
+                    }
+                  } else {
+                    // Compute exact wire reply length and verify <= tx_cap BEFORE writing!
+                    let mut %need_tx = i64.add %nd, %c3
+                    if %rm1 {
+                      %need_tx = i64.add %need_tx, %rep_neg
+                    }
+                    if %rm2 {
+                      %rl_sz = buf.load.u64 %state, 88
+                      %n2a = i64.add %nd, 5
+                      %need_tx = i64.add %n2a, %rl_sz
+                    }
+                    if %rm9 {
+                      %n9a = i64.add %nd, 5
+                      %need_tx = i64.add %n9a, %bp
+                    }
+
+                    %fit_dec = i64.ule %need_tx, %tx_cap
+                    if %fit_dec {
+                      let mut %pfx = const 0x3a
+                      %use_dlr = i64.or %rm2, %rm9
+                      if %use_dlr {
+                        %pfx = const 0x24
+                      }
+                      buf.store.u8 %tx_base, %c0, %pfx
+                      let mut %tp = copy %c1
+                      %wr_neg = i64.and %rm1, %rep_neg
+                      if %wr_neg {
+                        buf.store.u8 %tx_base, %tp, 0x2d
+                        %tp = i64.add %tp, %c1
+                      }
+                      for %fj in 0..%nd {
+                        %nd1 = i64.sub %nd, %c1
+                        %ri = i64.sub %nd1, %fj
+                        %ch = buf.load.u8 %dec_scr, %ri
+                        %dp = i64.add %tp, %fj
+                        buf.store.u8 %tx_base, %dp, %ch
+                      }
+                      %tp = i64.add %tp, %nd
+                      buf.store.u8 %tx_base, %tp, %ch_cr
+                      %tp1 = i64.add %tp, %c1
+                      buf.store.u8 %tx_base, %tp1, %ch_lf
+                      %tp = i64.add %tp, %c2
+
+                      %do_incr_st = i64.ult %incr_slot, %c32
+                      if %do_incr_st {
+                        %d64 = i64.shl %incr_slot, %c6
+                        %sb = i64.add %c256, %d64
+                        %sb8 = i64.add %sb, %c8
+                        %sb16 = i64.add %sb, %c16
+                        %sb40 = i64.add %sb, %c40
+                        buf.store.u64 %state, %sb8, %incr_kh
+                        for %ci in 0..%incr_klen {
+                          %sp = i64.add %incr_koff, %ci
+                          %dp = i64.add %sb16, %ci
+                          %kb = buf.load.u8 %rx_base, %sp
+                          buf.store.u8 %state, %dp, %kb
+                        }
+                        %vlen_new = i64.add %nd, %rep_neg
+                        %kl_s = i64.shl %incr_klen, %c8
+                        %vl_s = i64.shl %vlen_new, %c16
+                        %m0 = i64.or %c1, %kl_s
+                        %new_m = i64.or %m0, %vl_s
+                        buf.store.u64 %state, %sb, %new_m
+                        let mut %vpos = copy %sb40
+                        if %rep_neg {
+                          buf.store.u8 %state, %vpos, 0x2d
+                          %vpos = i64.add %vpos, %c1
+                        }
+                        for %ci in 0..%nd {
+                          %nd1 = i64.sub %nd, %c1
+                          %ri = i64.sub %nd1, %ci
+                          %ch = buf.load.u8 %dec_scr, %ri
+                          %dp = i64.add %vpos, %ci
+                          buf.store.u8 %state, %dp, %ch
+                        }
+                        if %incr_is_new {
+                          %live_k = i64.add %live_k, %c1
+                        }
+                      }
+
+                      if %rm2 {
+                        %ro = buf.load.u64 %state, 80
+                        %rl = buf.load.u64 %state, 88
+                        for %ci in 0..%rl {
+                          %sp = i64.add %ro, %ci
+                          %dp = i64.add %tp, %ci
+                          %cb = buf.load.u8 %rx_base, %sp
+                          buf.store.u8 %tx_base, %dp, %cb
+                        }
+                        %tp = i64.add %tp, %rl
+                        buf.store.u8 %tx_base, %tp, %ch_cr
+                        %tp2 = i64.add %tp, %c1
+                        buf.store.u8 %tx_base, %tp2, %ch_lf
+                        %tp = i64.add %tp, %c2
+                      }
+                      if %rm9 {
+                        for %ci in 0..%bp {
+                          %dp = i64.add %tp, %ci
+                          %cb = buf.load.u8 %tx_scr, %ci
+                          buf.store.u8 %tx_base, %dp, %cb
+                        }
+                        %tp = i64.add %tp, %bp
+                        buf.store.u8 %tx_base, %tp, %ch_cr
+                        %tp2 = i64.add %tp, %c1
+                        buf.store.u8 %tx_base, %tp2, %ch_lf
+                        %tp = i64.add %tp, %c2
+                      }
+                      %tx_len = copy %tp
+                    } else {
+                      %enospc = copy %c1
+                      for %ri in 0..%del_cnt {
+                        %ri16 = i64.shl %ri, %c4
+                        %ri8 = i64.add %ri16, %c8
+                        %rsb = buf.load.u64 %tx_scr, %ri16
+                        %rsm = buf.load.u64 %tx_scr, %ri8
+                        buf.store.u64 %state, %rsb, %rsm
+                      }
+                    }
+                  }
+                }
+              }
+
+              // Fixed short replies (modes 3..8, 10) — unified tx_cap check BEFORE writing!
+              %rm3 = i64.eq %rep_mode, %c3
+              %rm4 = i64.eq %rep_mode, %c4
+              %rm5 = i64.eq %rep_mode, 5
+              %rm6 = i64.eq %rep_mode, %c6
+              %rm7 = i64.eq %rep_mode, 7
+              %rm8 = i64.eq %rep_mode, %c8
+              %rm10 = i64.eq %rep_mode, %c10
+              let mut %f_need = copy %c0
+              %rm35 = i64.or %rm3, %rm5
+              if %rm35 {
+                %f_need = const 5
+              }
+              if %rm4 {
+                %f_need = const 7
+              }
+              if %rm6 {
+                %f_need = const 11
+              }
+              if %rm7 {
+                %f_need = copy %c10
+              }
+              %rm8a = i64.or %rm8, %rm10
+              if %rm8a {
+                %f_need = const 18
+              }
+              %is_fix = i64.ne %f_need, %c0
+              if %is_fix {
+                %fix_ok = i64.ule %f_need, %tx_cap
+                if %fix_ok {
+                  if %rm3 {
+                    buf.store_be.u32 %tx_base, %c0, 0x2b4f4b0d
+                    buf.store.u8 %tx_base, %c4, %ch_lf
+                  }
+                  if %rm4 {
+                    buf.store_be.u32 %tx_base, %c0, 0x2b504f4e
+                    buf.store_be.u16 %tx_base, %c4, 0x470d
+                    buf.store.u8 %tx_base, %c6, %ch_lf
+                  }
+                  if %rm5 {
+                    buf.store_be.u32 %tx_base, %c0, 0x242d310d
+                    buf.store.u8 %tx_base, %c4, %ch_lf
+                  }
+                  if %rm6 {
+                    buf.store_be.u64 %tx_base, %c0, 0x2d45525220617267
+                    buf.store_be.u16 %tx_base, %c8, 0x730d
+                    buf.store.u8 %tx_base, %c10, %ch_lf
+                  }
+                  if %rm7 {
+                    buf.store_be.u64 %tx_base, %c0, 0x2d455252204f4f4d
+                    buf.store_be.u16 %tx_base, %c8, 0x0d0a
+                  }
+                  if %rm8 {
+                    buf.store_be.u64 %tx_base, %c0, 0x2d45525220756e6b
+                    buf.store_be.u64 %tx_base, %c8, 0x6e6f776e20636d64
+                    buf.store_be.u16 %tx_base, %c16, 0x0d0a
+                  }
+                  if %rm10 {
+                    buf.store_be.u64 %tx_base, %c0, 0x2d455252206e6f74
+                    buf.store_be.u64 %tx_base, %c8, 0x20696e7465676572
+                    buf.store_be.u16 %tx_base, %c16, 0x0d0a
+                  }
+                  %tx_len = copy %f_need
+                } else {
+                  %enospc = copy %c1
+                }
+              }
+            }
+
+            if %enospc {
+              buf.store.u64 %io, %c16, %c0
+              buf.store.u64 %io, %c24, %c0
+              buf.store.u64 %io, %c32, %c0
+              buf.store.u64 %io, %c40, %c0
+              buf.store.u64 %io, 48, %orig_live_k
+              buf.store.u64 %io, 56, %orig_cmds
+              %rc = const -28
+            } else {
+              %rxb = buf.load.u64 %state, %c24
+              %rxb_n = i64.add %rxb, %consumed
+              buf.store.u64 %state, %c8, %live_k
+              buf.store.u64 %state, %c16, %cmds
+              buf.store.u64 %state, %c24, %rxb_n
+              buf.store.u64 %state, %c32, %hits
+              buf.store.u64 %state, %c40, %misses
+              buf.store.u64 %io, %c16, %consumed
+              buf.store.u64 %io, %c24, %tx_len
+              buf.store.u64 %io, %c32, %out_flags
+              buf.store.u64 %io, %c40, %cmd_tag
+              buf.store.u64 %io, 48, %live_k
+              buf.store.u64 %io, 56, %cmds
+              %rc = copy %c1
+            }
+          }
+        }
+      }
+    } else {
+      %rc = const -3
+    }
+  }
+
+  ret %rc
+}

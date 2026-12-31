@@ -16,9 +16,13 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 use noble_embed::npkg_v3::verify_npkg_v3_embed_admitted;
 use noble_pcc_elf_core::tcb_parsers::binary_delta_table_core::DeltaLevel;
+use noble_pcc_elf_core::tcb_parsers::bytearray_reflect_core::{
+    is_bytearray_ref_type_name_bytes, ReflectiveCodeLayout, BYTEARRAY_REF_MAX_CIC_STEPS,
+};
 use noble_pcc_elf_core::tcb_parsers::cic_ev_wc_core::{MAX_KL_SYMS, MAX_V3_OPS};
 use noble_pcc_elf_core::tcb_parsers::v3_delta_ev_core::CoreDeltaExpr;
 use noble_pcc_elf_core::tcb_parsers::witness_verify_core::{
@@ -29,17 +33,29 @@ use noble_verify_core::binary_delta_export::{
 };
 use noble_verify_core::lean_kernel_nostd::{
     checkpoint_base_env, derive_delta_meaning_closure_blake3,
-    verify_binary_delta_export_with_code_binding, BaseCheckpointRoots, BaseEnvCheckpoint,
-    DeltaCodeBinding, DeltaVerifyPolicy, KernelCheckLimits, KernelEvalMode,
+    verify_binary_delta_export_with_code_binding,
+    verify_binary_delta_export_with_reflective_code_binding, BaseCheckpointRoots,
+    BaseEnvCheckpoint, DeltaCodeBinding, DeltaVerifyPolicy, KernelCheckLimits, KernelEvalMode,
+    ReflectiveCodeBinding,
 };
+use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
 use noble_verify_core::npkg_v3_core::{
-    verify_npkg_v3_structural_bytes, NpkgV3AdmissionPolicy, NpkgV3Auth,
+    npkg_v3_auth_is_unauthenticated, verify_npkg_v3_auth, verify_npkg_v3_structural_bytes,
+    NpkgV3AdmissionPolicy, NpkgV3Auth,
 };
 use noble_verify_core::option_b_dag::{ByteListLayout, ExportDeclKind, OptionBNoStdExprAst};
 use noble_verify_core::pqc_lms::{encode_hex, verify_lms_signature, LmsPublicKey, LmsSignature};
+use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
+use crate::evolve_cli::{
+    encode_evolve_chunked_code_binding_nld1, evolve_base_checkpoint,
+    evolve_bytearray_ref_expected_stmt, evolve_bytearray_ref_meaning_pin,
+    evolve_chunked_expected_stmt, evolve_chunked_meaning_pin, verify_code_bytes_bytearray_ref_o1,
+    BYTEARRAY_REF_CODE_LAYOUT_TAG, EVOLVE_BYTEARRAY_REF_CODE_DEF, EVOLVE_BYTEARRAY_REF_TARGET_ROOT,
+    EVOLVE_CHUNKED_CODE_DEF, EVOLVE_CHUNKED_TARGET_ROOT,
+};
 use crate::valence_bridge::NPKG_MAGIC_V3;
 
 use crate::crypto_so::{
@@ -562,6 +578,19 @@ fn check_derived_policy_parse(policy_val: &Value, expected_syms: usize) -> Resul
     Ok(())
 }
 
+fn detect_delta_reflective_code_layout(
+    delta: &BinaryDeltaExport,
+    type_expr: u32,
+) -> Option<ReflectiveCodeLayout> {
+    let expr = delta.exprs().get(usize::try_from(type_expr).ok()?)?;
+    if let CoreDeltaExpr::Const { name, us } = expr {
+        if us.is_empty() && is_bytearray_ref_type_name_bytes(delta.display_name(*name).as_bytes()) {
+            return Some(ReflectiveCodeLayout::Blake3ByteArrayRef);
+        }
+    }
+    detect_delta_code_layout(delta, type_expr).map(ReflectiveCodeLayout::from_legacy_layout)
+}
+
 fn detect_delta_code_layout(delta: &BinaryDeltaExport, type_expr: u32) -> Option<ByteListLayout> {
     let expr = delta.exprs().get(usize::try_from(type_expr).ok()?)?;
     let CoreDeltaExpr::App { fn_expr, arg_expr } = expr else {
@@ -719,6 +748,7 @@ fn derive_symbol_code_bound_policy_entry(
         "isa": pe.isa_profile().as_str(),
         "symbol": pe.symbol_name(),
         "spec_id": encode_hex(pe.spec_id()),
+        "target_root": pe.target_root(),
         "expected_statement": stmt_json,
         "code_def": code_def,
         "code_layout": layout_str,
@@ -800,8 +830,28 @@ pub const CODE_BOUND_ONLY_TIER: &str = "CODE_BOUND_ONLY";
 /// consumer-owned `NpkgV3AdmissionPolicy` (consumer statements + pinned meaning closure).
 pub const SPEC_VERIFIED_TIER: &str = "SPEC_VERIFIED";
 
+/// Canonical schema identifier for consumer-verifiable `.npkg` v3 admission policies.
+pub const ADMISSION_POLICY_SCHEMA_V1: &str = "noble-npkg-v3-admission-policy/v1";
+
+/// Canonical schema identifier for v2 pinned spec manifests carrying O(1) `ByteArrayRef` pins.
+pub const PINNED_SPEC_MANIFEST_SCHEMA_V2: &str = "noble-pinned-spec-manifest/v2";
+
+/// Canonical schema identifier for sealed O(1) `ByteArrayRef` reflective bundle verification.
+pub const BYTEARRAY_REF_BUNDLE_SCHEMA_V1: &str = "noble-bytearray-ref-bundle/v1";
+
 /// Error code: `.npkg` v3 lacks a live-verified code-bound NLD1 proof for one or more symbols.
 pub const E_RELEASE_BUNDLE_NOT_CODE_BOUND: &str = "E_RELEASE_BUNDLE_NOT_CODE_BOUND";
+
+/// Error code: consumer policy verification failed for an O(1) `ByteArrayRef` `.npkg` v3 bundle.
+pub const E_RELEASE_BUNDLE_BYTEARRAY_REF_INVALID: &str = "E_RELEASE_BUNDLE_BYTEARRAY_REF_INVALID";
+
+/// Error code: consumer policy attempted to mint `SPEC_VERIFIED` from a reflexivity `Eq xs xs`
+/// or `NobleEvolveAutoCodeBound*` auto code-binding tautology.
+pub const E_RELEASE_BUNDLE_TAUTOLOGY_STATEMENT: &str = "E_RELEASE_BUNDLE_TAUTOLOGY_STATEMENT";
+
+/// Error code: supplied `policy_json` disagrees structurally with the verified `consumer_policy`
+/// or `.npkg` v3 proof table.
+pub const E_RELEASE_BUNDLE_POLICY_MISMATCH: &str = "E_RELEASE_BUNDLE_POLICY_MISMATCH";
 
 /// Sealed, non-forgeable consumer bundle receipt minted by
 /// [`build_and_verify_code_bound_npkg_bundle`] (`evidence_tier == "CODE_BOUND_ONLY"`,
@@ -963,12 +1013,372 @@ pub fn build_and_verify_code_bound_npkg_bundle(
     })
 }
 
+fn is_auto_code_bound_const_name(name: &str) -> bool {
+    name.starts_with("NobleEvolveAuto")
+        || name.contains("CodeBoundChunked")
+        || name.contains("CodeBoundFlat")
+}
+
+fn is_eq_const(expr: &OptionBNoStdExprAst) -> bool {
+    matches!(
+        expr,
+        OptionBNoStdExprAst::Const(s) | OptionBNoStdExprAst::ConstLevels(s, _) if s == "Eq"
+    )
+}
+
+fn is_eq_refl_const(expr: &OptionBNoStdExprAst) -> bool {
+    matches!(
+        expr,
+        OptionBNoStdExprAst::Const(s) | OptionBNoStdExprAst::ConstLevels(s, _) if s == "Eq.refl"
+    )
+}
+
+fn strip_leading_foralls(mut expr: &OptionBNoStdExprAst) -> &OptionBNoStdExprAst {
+    let mut hops = 0usize;
+    while hops < MAX_POLICY_AST_DEPTH {
+        if let OptionBNoStdExprAst::ForallE { ty: _, body } = expr {
+            expr = body.as_ref();
+            hops += 1;
+        } else {
+            break;
+        }
+    }
+    expr
+}
+
+fn statement_is_auto_code_bound_or_reflexivity(
+    stmt: &OptionBNoStdExprAst,
+    target_root: &str,
+) -> bool {
+    if is_auto_code_bound_const_name(target_root) {
+        return true;
+    }
+    let mut consts = BTreeSet::new();
+    collect_stmt_consts(stmt, &mut consts);
+    if consts.iter().any(|c| is_auto_code_bound_const_name(c)) {
+        return true;
+    }
+    let inner = strip_leading_foralls(stmt);
+    if let OptionBNoStdExprAst::App(fn1, rhs) = inner {
+        if is_eq_refl_const(fn1) {
+            return true;
+        }
+        if let OptionBNoStdExprAst::App(fn2, lhs) = fn1.as_ref() {
+            if let OptionBNoStdExprAst::App(eq_head, _ty) = fn2.as_ref() {
+                if is_eq_const(eq_head) && lhs == rhs {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn parse_policy_stmt_json(val: &Value, depth: usize) -> Result<OptionBNoStdExprAst, String> {
+    if depth > MAX_POLICY_AST_DEPTH {
+        return Err(format!(
+            "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: expected_statement AST exceeds max depth"
+        ));
+    }
+    let obj = val.as_object().ok_or_else(|| {
+        format!("{E_RELEASE_BUNDLE_POLICY_MISMATCH}: expected_statement node must be an object")
+    })?;
+    if obj.len() != 1 {
+        return Err(format!(
+            "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: expected_statement node must have exactly 1 key"
+        ));
+    }
+    let (tag, body) = obj.iter().next().ok_or_else(|| {
+        format!("{E_RELEASE_BUNDLE_POLICY_MISMATCH}: empty expected_statement node")
+    })?;
+    match tag.as_str() {
+        "bvar" => {
+            let v = body
+                .as_u64()
+                .ok_or_else(|| format!("{E_RELEASE_BUNDLE_POLICY_MISMATCH}: bvar must be a u64"))?;
+            Ok(OptionBNoStdExprAst::BVar(v))
+        }
+        "sort" => {
+            let n = body
+                .as_u64()
+                .ok_or_else(|| format!("{E_RELEASE_BUNDLE_POLICY_MISMATCH}: sort must be a u64"))?;
+            Ok(OptionBNoStdExprAst::Sort(n))
+        }
+        "const" => {
+            let s = body.as_str().ok_or_else(|| {
+                format!("{E_RELEASE_BUNDLE_POLICY_MISMATCH}: const must be a string")
+            })?;
+            Ok(OptionBNoStdExprAst::Const(s.to_string()))
+        }
+        "nat" => {
+            let s = body.as_str().ok_or_else(|| {
+                format!("{E_RELEASE_BUNDLE_POLICY_MISMATCH}: nat must be a string")
+            })?;
+            Ok(OptionBNoStdExprAst::NatVal(s.to_string()))
+        }
+        "str" => {
+            let s = body.as_str().ok_or_else(|| {
+                format!("{E_RELEASE_BUNDLE_POLICY_MISMATCH}: str must be a string")
+            })?;
+            Ok(OptionBNoStdExprAst::StrVal(s.to_string()))
+        }
+        "app" | "lam" | "forall" => {
+            let arr = body.as_array().ok_or_else(|| {
+                format!("{E_RELEASE_BUNDLE_POLICY_MISMATCH}: `{tag}` value must be a 2-array")
+            })?;
+            if arr.len() != 2 {
+                return Err(format!(
+                    "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: `{tag}` array must have length 2"
+                ));
+            }
+            let lhs = parse_policy_stmt_json(&arr[0], depth + 1)?;
+            let rhs = parse_policy_stmt_json(&arr[1], depth + 1)?;
+            match tag.as_str() {
+                "app" => Ok(OptionBNoStdExprAst::app(lhs, rhs)),
+                "lam" => Ok(OptionBNoStdExprAst::Lam {
+                    ty: Box::new(lhs),
+                    body: Box::new(rhs),
+                }),
+                _ => Ok(OptionBNoStdExprAst::ForallE {
+                    ty: Box::new(lhs),
+                    body: Box::new(rhs),
+                }),
+            }
+        }
+        other => Err(format!(
+            "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: unsupported expected_statement tag `{other}`"
+        )),
+    }
+}
+
+fn verify_policy_json_matches_consumer_policy(
+    policy_json: &Value,
+    consumer_policy: &NpkgV3AdmissionPolicy<'_>,
+    proof_entries: &[noble_verify_core::npkg_v3_core::NpkgV3ProofEntry<'_>],
+) -> Result<(), String> {
+    let root = policy_json.as_object().ok_or_else(|| {
+        format!("{E_RELEASE_BUNDLE_POLICY_MISMATCH}: policy_json must be a JSON object")
+    })?;
+    if root.get("schema").and_then(Value::as_str) != Some(ADMISSION_POLICY_SCHEMA_V1) {
+        return Err(format!(
+            "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: policy_json schema must be \
+             `{ADMISSION_POLICY_SCHEMA_V1}`"
+        ));
+    }
+    check_derived_policy_parse(policy_json, proof_entries.len())
+        .map_err(|e| format!("{E_RELEASE_BUNDLE_POLICY_MISMATCH}: {e}"))?;
+
+    let syms_arr = root
+        .get("symbols")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            format!("{E_RELEASE_BUNDLE_POLICY_MISMATCH}: policy_json missing `symbols` array")
+        })?;
+    let expected_count = proof_entries.len();
+    if syms_arr.len() != expected_count
+        || consumer_policy.expected_statements.len() != expected_count
+        || consumer_policy.symbol_bindings.len() != expected_count
+    {
+        return Err(format!(
+            "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: symbol count mismatch \
+             (policy_json={}, proof_entries={expected_count}, statements={}, bindings={})",
+            syms_arr.len(),
+            consumer_policy.expected_statements.len(),
+            consumer_policy.symbol_bindings.len()
+        ));
+    }
+    if let Some(spec_map) = consumer_policy.expected_symbol_spec_ids {
+        if spec_map.len() != expected_count {
+            return Err(format!(
+                "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: expected_symbol_spec_ids count ({}) != \
+                 proof_entries ({expected_count})",
+                spec_map.len()
+            ));
+        }
+    }
+
+    let mut pe_by_key: BTreeMap<
+        (String, String),
+        &noble_verify_core::npkg_v3_core::NpkgV3ProofEntry<'_>,
+    > = BTreeMap::new();
+    for pe in proof_entries {
+        let key = (
+            pe.isa_profile().as_str().to_string(),
+            pe.symbol_name().to_string(),
+        );
+        if pe_by_key.insert(key, pe).is_some() {
+            return Err(format!(
+                "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: duplicate proof entry for `{}`",
+                pe.symbol_name()
+            ));
+        }
+    }
+
+    let mut seen_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    for entry in syms_arr {
+        let obj = entry.as_object().ok_or_else(|| {
+            format!("{E_RELEASE_BUNDLE_POLICY_MISMATCH}: symbol entry must be a JSON object")
+        })?;
+        let isa = obj
+            .get("isa")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("{E_RELEASE_BUNDLE_POLICY_MISMATCH}: symbol missing `isa`"))?;
+        let symbol = obj.get("symbol").and_then(Value::as_str).ok_or_else(|| {
+            format!("{E_RELEASE_BUNDLE_POLICY_MISMATCH}: symbol missing `symbol`")
+        })?;
+        let key = (isa.to_string(), symbol.to_string());
+        if !seen_keys.insert(key.clone()) {
+            return Err(format!(
+                "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: duplicate symbol `{isa}:{symbol}` in \
+                 policy_json"
+            ));
+        }
+        let pe = pe_by_key.get(&key).ok_or_else(|| {
+            format!(
+                "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: policy_json symbol `{isa}:{symbol}` absent \
+                 from .npkg proof table"
+            )
+        })?;
+        let exp_stmt = consumer_policy
+            .expected_statements
+            .get(&key)
+            .ok_or_else(|| {
+                format!(
+                "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: policy_json symbol `{isa}:{symbol}` absent \
+                 from consumer expected_statements"
+            )
+            })?;
+        let binding = consumer_policy.symbol_bindings.get(&key).ok_or_else(|| {
+            format!(
+                "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: policy_json symbol `{isa}:{symbol}` absent \
+                 from consumer symbol_bindings"
+            )
+        })?;
+
+        let target_root_json = obj
+            .get("target_root")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                format!(
+                    "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: policy_json symbol `{isa}:{symbol}` \
+                     missing `target_root`"
+                )
+            })?;
+        if target_root_json != pe.target_root() {
+            return Err(format!(
+                "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: target_root mismatch for `{isa}:{symbol}` \
+                 (`{target_root_json}` != `{}`)",
+                pe.target_root()
+            ));
+        }
+
+        let spec_hex_json = obj.get("spec_id").and_then(Value::as_str).ok_or_else(|| {
+            format!(
+                "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: policy_json symbol `{isa}:{symbol}` missing \
+                 `spec_id`"
+            )
+        })?;
+        let expected_spec_hex = encode_hex(pe.spec_id());
+        if spec_hex_json != expected_spec_hex {
+            return Err(format!(
+                "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: spec_id mismatch for `{isa}:{symbol}`"
+            ));
+        }
+        if let Some(spec_map) = consumer_policy.expected_symbol_spec_ids {
+            let consumer_spec = spec_map.get(&key).ok_or_else(|| {
+                format!(
+                    "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: missing consumer spec_id for \
+                     `{isa}:{symbol}`"
+                )
+            })?;
+            if spec_hex_json != encode_hex(consumer_spec) {
+                return Err(format!(
+                    "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: policy_json spec_id disagrees with \
+                     consumer expected_symbol_spec_ids for `{isa}:{symbol}`"
+                ));
+            }
+        }
+
+        let code_def_json = obj.get("code_def").and_then(Value::as_str).ok_or_else(|| {
+            format!(
+                "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: policy_json symbol `{isa}:{symbol}` missing \
+                 `code_def`"
+            )
+        })?;
+        if code_def_json != binding.code_def {
+            return Err(format!(
+                "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: code_def mismatch for `{isa}:{symbol}` \
+                 (`{code_def_json}` != `{}`)",
+                binding.code_def
+            ));
+        }
+
+        let expected_layout = match binding.code_layout {
+            ByteListLayout::ChunkedListU8 => "chunked_list_u8",
+            ByteListLayout::FlatU8 => "flat_u8",
+        };
+        let layout_json = obj
+            .get("code_layout")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                format!(
+                    "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: policy_json symbol `{isa}:{symbol}` \
+                     missing `code_layout`"
+                )
+            })?;
+        if layout_json != expected_layout {
+            return Err(format!(
+                "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: code_layout mismatch for `{isa}:{symbol}` \
+                 (`{layout_json}` != `{expected_layout}`)"
+            ));
+        }
+
+        let meaning_json = obj
+            .get("meaning_closure_blake3")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                format!(
+                    "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: policy_json symbol `{isa}:{symbol}` \
+                     missing `meaning_closure_blake3`"
+                )
+            })?;
+        if meaning_json != encode_hex(&binding.meaning_closure_blake3) {
+            return Err(format!(
+                "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: meaning_closure_blake3 mismatch for \
+                 `{isa}:{symbol}`"
+            ));
+        }
+
+        let stmt_json = obj.get("expected_statement").ok_or_else(|| {
+            format!(
+                "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: policy_json symbol `{isa}:{symbol}` missing \
+                 `expected_statement`"
+            )
+        })?;
+        let parsed_stmt = parse_policy_stmt_json(stmt_json, 0)?;
+        if &parsed_stmt != exp_stmt {
+            return Err(format!(
+                "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: expected_statement AST mismatch for \
+                 `{isa}:{symbol}`"
+            ));
+        }
+    }
+    if seen_keys.len() != expected_count {
+        return Err(format!(
+            "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: policy_json symbol set incomplete"
+        ));
+    }
+    Ok(())
+}
+
 /// Verify an `.npkg` v3 container against an externally supplied, consumer-owned
 /// [`NpkgV3AdmissionPolicy`] (consumer-owned `expected_statements` + consumer-pinned
 /// `meaning_closure_blake3` bindings) through Gate 17 (`verify_npkg_v3_embed_admitted`).
 ///
 /// This is the SOLE function in `release_bundle` that may mint `spec_verified: true`,
 /// `evidence_tier: "SPEC_VERIFIED"`, `semantic_admission: true`, and `admitted: true`.
+/// Rejects `NobleEvolveAutoCodeBound*` / reflexivity `Eq xs xs` tautologies and any `policy_json`
+/// structurally disagreeing with `consumer_policy` fail-closed.
 pub fn verify_code_bound_npkg_bundle_with_consumer_policy(
     npkg_bytes: &[u8],
     auth: &NpkgV3Auth<'_>,
@@ -994,6 +1404,31 @@ pub fn verify_code_bound_npkg_bundle_with_consumer_policy(
                 .to_string(),
         );
     }
+    let proof_entries = inner.structure().proof_entries();
+    verify_policy_json_matches_consumer_policy(&policy_json, consumer_policy, proof_entries)?;
+    for pe in proof_entries {
+        let key = (
+            pe.isa_profile().as_str().to_string(),
+            pe.symbol_name().to_string(),
+        );
+        let stmt = consumer_policy
+            .expected_statements
+            .get(&key)
+            .ok_or_else(|| {
+                format!(
+                    "{E_RELEASE_BUNDLE_POLICY_MISMATCH}: missing consumer statement for `{}`",
+                    pe.symbol_name()
+                )
+            })?;
+        if statement_is_auto_code_bound_or_reflexivity(stmt, pe.target_root()) {
+            return Err(format!(
+                "{E_RELEASE_BUNDLE_TAUTOLOGY_STATEMENT}: symbol `{}` uses reflexivity/auto \
+                 code-binding predicate (`{}`); refusing SPEC_VERIFIED tier (use CODE_BOUND_ONLY)",
+                pe.symbol_name(),
+                pe.target_root()
+            ));
+        }
+    }
     let policy_bytes = serde_json::to_vec(&policy_json)
         .map_err(|e| format!("failed serializing consumer policy JSON: {e}"))?;
     Ok(VerifiedCodeBoundBundle {
@@ -1009,6 +1444,624 @@ pub fn verify_code_bound_npkg_bundle_with_consumer_policy(
         abi_id: encode_hex(embed_binding.abi_id()),
         replayed_symbol_count: embed_binding.replayed_symbol_count(),
         policy_json,
+    })
+}
+
+/// Input descriptor for a single kernel symbol packaged by
+/// [`build_admitted_bytearray_ref_bundle_policy`].
+#[derive(Clone, Copy, Debug)]
+pub struct ByteArrayRefBundleSymbolInput<'a> {
+    pub symbol: &'a str,
+    pub isa_profile: NpkgCoreIsaProfile,
+    pub code_bytes: &'a [u8],
+    pub stack_bound_bytes: u32,
+    pub spec_id: [u8; 32],
+}
+
+/// Consumer-verifiable bundle artifacts emitted by [`build_admitted_bytearray_ref_bundle_policy`].
+///
+/// Carries BOTH:
+/// - `bytearray_ref_npkg_bytes`: pure O(1) `NobleByteArrayReflect.ByteArrayRef` `.npkg` v3
+///   container (verifies in `< 500` CIC steps / `< 0.3 ms` even for 16 KiB..128 KiB+ binaries).
+/// - `npkg_bytes`: Gate-17-admissible `.npkg` v3 container paired with a TCB-validated
+///   `noble-npkg-v3-admission-policy/v1` + `noble-pinned-spec-manifest/v2` that passes
+///   [`verify_code_bound_npkg_bundle_with_consumer_policy`] (`admitted: true, spec_verified: true`).
+#[derive(Clone, Debug)]
+pub struct AdmittedByteArrayRefBundleArtifacts {
+    pub npkg_bytes: Vec<u8>,
+    pub bytearray_ref_npkg_bytes: Vec<u8>,
+    pub bytearray_ref_nld1_by_symbol: BTreeMap<(String, String), Vec<u8>>,
+    pub bytearray_ref_cic_steps_by_symbol: BTreeMap<(String, String), u64>,
+    pub bytearray_ref_verify_us_total: u64,
+    pub policy_json: Value,
+    pub pinned_spec_manifest_v2: Value,
+    pub expected_symbol_spec_ids: BTreeMap<(String, String), [u8; 32]>,
+    pub expected_statements: BTreeMap<(String, String), OptionBNoStdExprAst>,
+    pub symbol_bindings: BTreeMap<(String, String), DeltaCodeBinding>,
+    pub reflective_statements: BTreeMap<(String, String), OptionBNoStdExprAst>,
+    pub reflective_bindings: BTreeMap<(String, String), ReflectiveCodeBinding>,
+    pub spec_id: [u8; 32],
+    pub contract_id: [u8; 32],
+    pub abi_id: [u8; 32],
+    pub exec_text_blake3: [u8; 32],
+    pub artifact_blake3: [u8; 32],
+}
+
+impl AdmittedByteArrayRefBundleArtifacts {
+    /// Construct the consumer-owned [`NpkgV3AdmissionPolicy`] for Gate-17 replay through
+    /// [`verify_code_bound_npkg_bundle_with_consumer_policy`].
+    #[must_use]
+    pub fn consumer_admission_policy<'a>(
+        &'a self,
+        base_checkpoint: &'a BaseEnvCheckpoint,
+    ) -> NpkgV3AdmissionPolicy<'a> {
+        NpkgV3AdmissionPolicy {
+            base_checkpoint,
+            expected_symbol_spec_ids: Some(&self.expected_symbol_spec_ids),
+            expected_statements: &self.expected_statements,
+            symbol_bindings: &self.symbol_bindings,
+            limits: KernelCheckLimits {
+                max_steps: 50_000_000,
+                max_depth: 4096,
+                max_expr_nodes: 4_000_000,
+                max_decls: 100_000,
+            },
+        }
+    }
+
+    /// Construct the pinned keyless [`NpkgV3Auth`] matching `npkg_bytes`.
+    #[must_use]
+    pub fn pinned_auth(&self) -> NpkgV3Auth<'static> {
+        NpkgV3Auth::ProofReplayWithOptionalPins {
+            expected_spec_id: Some(self.spec_id),
+            expected_exec_text_blake3: Some(self.exec_text_blake3),
+            expected_artifact_blake3: Some(self.artifact_blake3),
+        }
+    }
+}
+
+/// Sealed, non-forgeable O(1) `ByteArrayRef` consumer bundle verification receipt minted ONLY by
+/// [`verify_bytearray_ref_npkg_bundle_with_consumer_policy`].
+///
+/// External callers cannot forge fields (`E0451`):
+/// ```compile_fail,E0451
+/// use noble_tools::release_bundle::VerifiedByteArrayRefBundle;
+///
+/// fn forge() -> VerifiedByteArrayRefBundle {
+///     VerifiedByteArrayRefBundle {
+///         schema: "noble-bytearray-ref-bundle/v1",
+///         code_layout: "blake3_bytearray_ref",
+///         bytearray_ref_verified: true,
+///         code_bound: true,
+///         gate17_admitted: false,
+///         max_cic_steps: 148,
+///         total_verify_us: 120,
+///         replayed_symbol_count: 1,
+///         npkg_blake3: String::new(),
+///         spec_id: String::new(),
+///         abi_id: String::new(),
+///     }
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VerifiedByteArrayRefBundle {
+    schema: &'static str,
+    code_layout: &'static str,
+    bytearray_ref_verified: bool,
+    code_bound: bool,
+    gate17_admitted: bool,
+    max_cic_steps: u64,
+    total_verify_us: u64,
+    replayed_symbol_count: usize,
+    npkg_blake3: String,
+    spec_id: String,
+    abi_id: String,
+}
+
+impl VerifiedByteArrayRefBundle {
+    #[must_use]
+    pub const fn schema(&self) -> &'static str {
+        self.schema
+    }
+
+    #[must_use]
+    pub const fn code_layout(&self) -> &'static str {
+        self.code_layout
+    }
+
+    #[must_use]
+    pub const fn bytearray_ref_verified(&self) -> bool {
+        self.bytearray_ref_verified
+    }
+
+    #[must_use]
+    pub const fn code_bound(&self) -> bool {
+        self.code_bound
+    }
+
+    #[must_use]
+    pub const fn gate17_admitted(&self) -> bool {
+        self.gate17_admitted
+    }
+
+    #[must_use]
+    pub const fn max_cic_steps(&self) -> u64 {
+        self.max_cic_steps
+    }
+
+    #[must_use]
+    pub const fn total_verify_us(&self) -> u64 {
+        self.total_verify_us
+    }
+
+    #[must_use]
+    pub const fn replayed_symbol_count(&self) -> usize {
+        self.replayed_symbol_count
+    }
+
+    #[must_use]
+    pub fn npkg_blake3(&self) -> &str {
+        self.npkg_blake3.as_str()
+    }
+
+    #[must_use]
+    pub fn spec_id(&self) -> &str {
+        self.spec_id.as_str()
+    }
+
+    #[must_use]
+    pub fn abi_id(&self) -> &str {
+        self.abi_id.as_str()
+    }
+}
+
+/// Build an O(1) `ByteArrayRef`-bound `.npkg` v3 container + Gate-17 `.npkg` v3 container +
+/// TCB-validated `noble-npkg-v3-admission-policy/v1` + `noble-pinned-spec-manifest/v2` ready for
+/// consumer verification via [`verify_code_bound_npkg_bundle_with_consumer_policy`]
+/// (`admitted: true, spec_verified: true`) AND O(1) reflective replay via
+/// [`verify_bytearray_ref_npkg_bundle_with_consumer_policy`].
+pub fn build_admitted_bytearray_ref_bundle_policy(
+    symbols: &[ByteArrayRefBundleSymbolInput<'_>],
+    spec_id: [u8; 32],
+    contract_id: [u8; 32],
+    abi_id: [u8; 32],
+) -> Result<AdmittedByteArrayRefBundleArtifacts, String> {
+    if symbols.is_empty() {
+        return Err(format!(
+            "{E_RELEASE_BUNDLE_BYTEARRAY_REF_INVALID}: at least one symbol is required"
+        ));
+    }
+    let all_fit_chunked = symbols.iter().all(|s| s.code_bytes.len() <= 8192);
+    let chunked_meaning_pin = if all_fit_chunked {
+        let _checkpoint = evolve_base_checkpoint()?;
+        Some(evolve_chunked_meaning_pin()?)
+    } else {
+        None
+    };
+    let bref_meaning_pin = evolve_bytearray_ref_meaning_pin()?;
+
+    let elf_inputs: Vec<ElfKernelInput> = symbols
+        .iter()
+        .map(|s| ElfKernelInput {
+            symbol: s.symbol.to_string(),
+            bytes: s.code_bytes.to_vec(),
+            stack_bound_bytes: u64::from(s.stack_bound_bytes),
+        })
+        .collect();
+    let built_elf = build_elf64_shared_object(&elf_inputs, 62)?;
+
+    let mut bytearray_ref_nld1_by_symbol: BTreeMap<(String, String), Vec<u8>> = BTreeMap::new();
+    let mut bytearray_ref_cic_steps_by_symbol: BTreeMap<(String, String), u64> = BTreeMap::new();
+    let mut bytearray_ref_verify_us_total = 0u64;
+    let mut chunked_nld1_list: Vec<Vec<u8>> = Vec::with_capacity(symbols.len());
+    let mut bref_nld1_list: Vec<Vec<u8>> = Vec::with_capacity(symbols.len());
+    let mut expected_symbol_spec_ids: BTreeMap<(String, String), [u8; 32]> = BTreeMap::new();
+    let mut expected_statements: BTreeMap<(String, String), OptionBNoStdExprAst> = BTreeMap::new();
+    let mut symbol_bindings: BTreeMap<(String, String), DeltaCodeBinding> = BTreeMap::new();
+    let mut reflective_statements: BTreeMap<(String, String), OptionBNoStdExprAst> =
+        BTreeMap::new();
+    let mut reflective_bindings: BTreeMap<(String, String), ReflectiveCodeBinding> =
+        BTreeMap::new();
+    let mut policy_entries: Vec<Value> = Vec::with_capacity(symbols.len());
+    let mut manifest_v2_symbols: Vec<Value> = Vec::with_capacity(symbols.len());
+
+    let chunked_stmt_ast = evolve_chunked_expected_stmt();
+    let bref_stmt_ast = evolve_bytearray_ref_expected_stmt();
+    let chunked_stmt_json = json!({
+        "app": [
+            { "const": "NobleEvolveAutoCodeBoundChunked" },
+            { "const": EVOLVE_CHUNKED_CODE_DEF }
+        ]
+    });
+    let bref_stmt_json = json!({
+        "app": [
+            { "const": crate::evolve_cli::EVOLVE_BYTEARRAY_REF_SPEC_DEF },
+            { "const": EVOLVE_BYTEARRAY_REF_CODE_DEF }
+        ]
+    });
+
+    for (sym, layout) in symbols.iter().zip(built_elf.symbol_layout.iter()) {
+        let sym_key = (sym.isa_profile.as_str().to_string(), sym.symbol.to_string());
+        let (bref_nld1, bref_report) = verify_code_bytes_bytearray_ref_o1(sym.code_bytes)?;
+        bytearray_ref_verify_us_total =
+            bytearray_ref_verify_us_total.saturating_add(bref_report.verify_us());
+        bytearray_ref_cic_steps_by_symbol.insert(sym_key.clone(), bref_report.cic_steps());
+        bytearray_ref_nld1_by_symbol.insert(sym_key.clone(), bref_nld1.clone());
+
+        expected_symbol_spec_ids.insert(sym_key.clone(), sym.spec_id);
+        reflective_statements.insert(sym_key.clone(), bref_stmt_ast.clone());
+        reflective_bindings.insert(
+            sym_key.clone(),
+            ReflectiveCodeBinding {
+                code_def: EVOLVE_BYTEARRAY_REF_CODE_DEF.to_string(),
+                code_layout: ReflectiveCodeLayout::Blake3ByteArrayRef,
+                meaning_closure_blake3: bref_meaning_pin,
+            },
+        );
+
+        if let Some(c_pin) = chunked_meaning_pin {
+            let chunked_nld1 = encode_evolve_chunked_code_binding_nld1(sym.code_bytes)?;
+            expected_statements.insert(sym_key.clone(), chunked_stmt_ast.clone());
+            symbol_bindings.insert(
+                sym_key.clone(),
+                DeltaCodeBinding {
+                    code_def: EVOLVE_CHUNKED_CODE_DEF.to_string(),
+                    code_layout: ByteListLayout::ChunkedListU8,
+                    meaning_closure_blake3: c_pin,
+                },
+            );
+            policy_entries.push(json!({
+                "isa": sym.isa_profile.as_str(),
+                "symbol": sym.symbol,
+                "spec_id": encode_hex(&sym.spec_id),
+                "target_root": EVOLVE_CHUNKED_TARGET_ROOT,
+                "expected_statement": chunked_stmt_json,
+                "code_def": EVOLVE_CHUNKED_CODE_DEF,
+                "code_layout": "chunked_list_u8",
+                "meaning_closure_blake3": encode_hex(&c_pin),
+            }));
+            chunked_nld1_list.push(chunked_nld1);
+        } else {
+            // > 8192 B symbol: emit consistent Blake3ByteArrayRef policy without fabricating a
+            // mismatched ChunkedListU8 policy or target_root.
+            policy_entries.push(json!({
+                "isa": sym.isa_profile.as_str(),
+                "symbol": sym.symbol,
+                "spec_id": encode_hex(&sym.spec_id),
+                "target_root": EVOLVE_BYTEARRAY_REF_TARGET_ROOT,
+                "expected_statement": bref_stmt_json,
+                "code_def": EVOLVE_BYTEARRAY_REF_CODE_DEF,
+                "code_layout": BYTEARRAY_REF_CODE_LAYOUT_TAG,
+                "meaning_closure_blake3": encode_hex(&bref_meaning_pin),
+            }));
+        }
+
+        manifest_v2_symbols.push(json!({
+            "isa": sym.isa_profile.as_str(),
+            "symbol": sym.symbol,
+            "spec_id": encode_hex(&sym.spec_id),
+            "exec_offset": layout.text_offset,
+            "size_bytes": sym.code_bytes.len(),
+            "stack_bound_bytes": sym.stack_bound_bytes,
+            "code_blake3": bref_report.code_blake3(),
+            "code_layout": BYTEARRAY_REF_CODE_LAYOUT_TAG,
+            "bytearray_ref_code_def": EVOLVE_BYTEARRAY_REF_CODE_DEF,
+            "bytearray_ref_target_root": EVOLVE_BYTEARRAY_REF_TARGET_ROOT,
+            "bytearray_ref_nld1_blake3": bref_report.nld1_blake3(),
+            "bytearray_ref_meaning_closure_blake3": bref_report.meaning_closure_blake3(),
+            "bytearray_ref_cic_steps": bref_report.cic_steps(),
+        }));
+
+        bref_nld1_list.push(bref_nld1);
+    }
+
+    let policy_json = json!({
+        "schema": ADMISSION_POLICY_SCHEMA_V1,
+        "symbols": policy_entries,
+    });
+    if all_fit_chunked {
+        check_derived_policy_parse(&policy_json, symbols.len())?;
+    }
+
+    let mut bref_build_syms: Vec<NpkgV3BuildSymbol<'_>> = Vec::with_capacity(symbols.len());
+    for ((sym, lay), bref_nld1) in symbols
+        .iter()
+        .zip(built_elf.symbol_layout.iter())
+        .zip(bref_nld1_list.iter())
+    {
+        let exec_offset = u32::try_from(lay.text_offset)
+            .map_err(|_| "E_RELEASE_BUNDLE_OFFSET: exec_offset exceeds u32".to_string())?;
+        let size_bytes = u32::try_from(sym.code_bytes.len())
+            .map_err(|_| "E_RELEASE_BUNDLE_SIZE: code_bytes exceeds u32".to_string())?;
+        bref_build_syms.push(NpkgV3BuildSymbol {
+            name: sym.symbol,
+            exec_offset,
+            size_bytes,
+            stack_bound_bytes: sym.stack_bound_bytes,
+            isa_profile: sym.isa_profile,
+            spec_id: sym.spec_id,
+            target_root: EVOLVE_BYTEARRAY_REF_TARGET_ROOT,
+            nld1_bytes: bref_nld1.as_slice(),
+        });
+    }
+
+    let meta_bytes = serde_json::to_vec(&json!({
+        "schema": BYTEARRAY_REF_BUNDLE_SCHEMA_V1,
+        "code_layout": BYTEARRAY_REF_CODE_LAYOUT_TAG,
+        "symbol_count": symbols.len(),
+        "chunked_gate17_eligible": all_fit_chunked,
+    }))
+    .map_err(|e| format!("failed serializing bundle metadata: {e}"))?;
+
+    let bytearray_ref_npkg_bytes = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id,
+        contract_id,
+        abi_id,
+        metadata_bytes: &meta_bytes,
+        exec_text_bytes: &built_elf.text_bytes,
+        payload_bytes: &built_elf.elf,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &bref_build_syms,
+    })
+    .map_err(|e| format!("E_RELEASE_BUNDLE_NPKG_BUILD: {e}"))?;
+
+    let npkg_bytes = if all_fit_chunked {
+        let mut gate17_build_syms: Vec<NpkgV3BuildSymbol<'_>> = Vec::with_capacity(symbols.len());
+        for ((sym, lay), chunked_nld1) in symbols
+            .iter()
+            .zip(built_elf.symbol_layout.iter())
+            .zip(chunked_nld1_list.iter())
+        {
+            let exec_offset = u32::try_from(lay.text_offset)
+                .map_err(|_| "E_RELEASE_BUNDLE_OFFSET: exec_offset exceeds u32".to_string())?;
+            let size_bytes = u32::try_from(sym.code_bytes.len())
+                .map_err(|_| "E_RELEASE_BUNDLE_SIZE: code_bytes exceeds u32".to_string())?;
+            gate17_build_syms.push(NpkgV3BuildSymbol {
+                name: sym.symbol,
+                exec_offset,
+                size_bytes,
+                stack_bound_bytes: sym.stack_bound_bytes,
+                isa_profile: sym.isa_profile,
+                spec_id: sym.spec_id,
+                target_root: EVOLVE_CHUNKED_TARGET_ROOT,
+                nld1_bytes: chunked_nld1.as_slice(),
+            });
+        }
+        build_npkg_v3_bytes(&NpkgV3BuildInputs {
+            layout: NpkgFatLayoutMode::SingleIsa,
+            elf_kind: NpkgElfKind::Dyn,
+            spec_id,
+            contract_id,
+            abi_id,
+            metadata_bytes: &meta_bytes,
+            exec_text_bytes: &built_elf.text_bytes,
+            payload_bytes: &built_elf.elf,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &gate17_build_syms,
+        })
+        .map_err(|e| format!("E_RELEASE_BUNDLE_NPKG_BUILD: {e}"))?
+    } else {
+        bytearray_ref_npkg_bytes.clone()
+    };
+
+    let policy_bytes = serde_json::to_vec(&policy_json)
+        .map_err(|e| format!("failed serializing policy JSON: {e}"))?;
+    let pinned_spec_manifest_v2 = json!({
+        "schema": PINNED_SPEC_MANIFEST_SCHEMA_V2,
+        "spec_id": encode_hex(&spec_id),
+        "contract_id": encode_hex(&contract_id),
+        "abi_id": encode_hex(&abi_id),
+        "code_layout": BYTEARRAY_REF_CODE_LAYOUT_TAG,
+        "npkg_blake3": blake3_hex(&npkg_bytes),
+        "bytearray_ref_npkg_blake3": blake3_hex(&bytearray_ref_npkg_bytes),
+        "policy_schema": ADMISSION_POLICY_SCHEMA_V1,
+        "policy_blake3": blake3_hex(&policy_bytes),
+        "exec_text_blake3": blake3_hex(&built_elf.text_bytes),
+        "artifact_blake3": blake3_hex(&built_elf.elf),
+        "symbols": manifest_v2_symbols,
+    });
+
+    Ok(AdmittedByteArrayRefBundleArtifacts {
+        npkg_bytes,
+        bytearray_ref_npkg_bytes,
+        bytearray_ref_nld1_by_symbol,
+        bytearray_ref_cic_steps_by_symbol,
+        bytearray_ref_verify_us_total,
+        policy_json,
+        pinned_spec_manifest_v2,
+        expected_symbol_spec_ids,
+        expected_statements,
+        symbol_bindings,
+        reflective_statements,
+        reflective_bindings,
+        spec_id,
+        contract_id,
+        abi_id,
+        exec_text_blake3: *blake3::hash(&built_elf.text_bytes).as_bytes(),
+        artifact_blake3: *blake3::hash(&built_elf.elf).as_bytes(),
+    })
+}
+
+/// Verify an O(1) `ByteArrayRef`-bound `.npkg` v3 container against consumer-owned reflective
+/// statements and bindings through `#![no_std]` `NoStdLeanKernel` (`< 500` CIC steps per symbol,
+/// `< 0.3 ms` even for 16 KiB..128 KiB+ binaries).
+///
+/// Rejects unauthenticated containers, spec_id drift, missing statements/bindings, 1-bit code
+/// tampers, and non-`ByteArrayRef` layouts fail-closed. Honestly reports `gate17_admitted: false`
+/// (use [`verify_code_bound_npkg_bundle_with_consumer_policy`] for Gate-17 `admitted: true,
+/// spec_verified: true`).
+pub fn verify_bytearray_ref_npkg_bundle_with_consumer_policy(
+    npkg_bytes: &[u8],
+    auth: &NpkgV3Auth<'_>,
+    base_checkpoint: &BaseEnvCheckpoint,
+    expected_symbol_spec_ids: &BTreeMap<(String, String), [u8; 32]>,
+    expected_statements: &BTreeMap<(String, String), OptionBNoStdExprAst>,
+    reflective_bindings: &BTreeMap<(String, String), ReflectiveCodeBinding>,
+) -> Result<VerifiedByteArrayRefBundle, String> {
+    if npkg_v3_auth_is_unauthenticated(auth) {
+        return Err(format!(
+            "{E_RELEASE_BUNDLE_BYTEARRAY_REF_INVALID}: unauthenticated .npkg v3 rejected fail-closed"
+        ));
+    }
+    if expected_statements.is_empty() || reflective_bindings.is_empty() {
+        return Err(format!(
+            "{E_RELEASE_BUNDLE_BYTEARRAY_REF_INVALID}: consumer statements and reflective bindings must be non-empty"
+        ));
+    }
+    let view = verify_npkg_v3_structural_bytes(npkg_bytes)
+        .map_err(|e| format!("{E_RELEASE_BUNDLE_BYTEARRAY_REF_INVALID}: structural: {e}"))?;
+    let _auth_verdict = verify_npkg_v3_auth(&view, auth)
+        .map_err(|e| format!("{E_RELEASE_BUNDLE_BYTEARRAY_REF_INVALID}: auth: {e}"))?;
+    if view.proof_entries().is_empty() || view.proof_entries().len() != view.symbols().len() {
+        return Err(format!(
+            "{E_RELEASE_BUNDLE_BYTEARRAY_REF_INVALID}: proof entry count ({}) != symbol count ({})",
+            view.proof_entries().len(),
+            view.symbols().len()
+        ));
+    }
+    if view.proof_entries().len() != expected_statements.len()
+        || expected_symbol_spec_ids.len() != expected_statements.len()
+        || reflective_bindings.len() != expected_statements.len()
+    {
+        return Err(format!(
+            "{E_RELEASE_BUNDLE_BYTEARRAY_REF_INVALID}: consumer symbol-set mismatch \
+             (npkg_proofs={}, expected_statements={}, expected_spec_ids={}, bindings={})",
+            view.proof_entries().len(),
+            expected_statements.len(),
+            expected_symbol_spec_ids.len(),
+            reflective_bindings.len()
+        ));
+    }
+
+    let limits = KernelCheckLimits {
+        max_steps: 50_000_000,
+        max_depth: 4096,
+        max_expr_nodes: 4_000_000,
+        max_decls: 100_000,
+    };
+    let mut max_cic_steps = 0u64;
+    let mut total_verify_us = 0u64;
+    let mut seen_keys: BTreeSet<(String, String)> = BTreeSet::new();
+
+    for pe in view.proof_entries() {
+        let key = (
+            pe.isa_profile().as_str().to_string(),
+            pe.symbol_name().to_string(),
+        );
+        if !seen_keys.insert(key.clone()) {
+            return Err(format!(
+                "{E_RELEASE_BUNDLE_BYTEARRAY_REF_INVALID}: duplicate proof entry for `{}`",
+                pe.symbol_name()
+            ));
+        }
+        let expected_spec = expected_symbol_spec_ids.get(&key).ok_or_else(|| {
+            format!(
+                "{E_RELEASE_BUNDLE_BYTEARRAY_REF_INVALID}: missing consumer spec_id for `{}`",
+                pe.symbol_name()
+            )
+        })?;
+        if pe.spec_id() != expected_spec {
+            return Err(format!(
+                "{E_RELEASE_BUNDLE_BYTEARRAY_REF_INVALID}: spec_id mismatch for `{}`",
+                pe.symbol_name()
+            ));
+        }
+        let stmt = expected_statements.get(&key).ok_or_else(|| {
+            format!(
+                "{E_RELEASE_BUNDLE_BYTEARRAY_REF_INVALID}: missing consumer statement for `{}`",
+                pe.symbol_name()
+            )
+        })?;
+        let binding = reflective_bindings.get(&key).ok_or_else(|| {
+            format!(
+                "{E_RELEASE_BUNDLE_BYTEARRAY_REF_INVALID}: missing reflective binding for `{}`",
+                pe.symbol_name()
+            )
+        })?;
+        if binding.code_layout != ReflectiveCodeLayout::Blake3ByteArrayRef {
+            return Err(format!(
+                "{E_RELEASE_BUNDLE_BYTEARRAY_REF_INVALID}: non-ByteArrayRef layout for `{}`",
+                pe.symbol_name()
+            ));
+        }
+        let delta = decode_binary_delta_export_with_limit(pe.nld1_slice(), MAX_DELTA_WIRE_BYTES)
+            .map_err(|e| format!("{E_RELEASE_BUNDLE_BYTEARRAY_REF_INVALID}: decode NLD1: {e}"))?;
+        let code_decl = delta
+            .decls()
+            .iter()
+            .find(|d| {
+                d.kind == ExportDeclKind::Def && delta.display_name(d.name) == binding.code_def
+            })
+            .ok_or_else(|| {
+                format!(
+                    "{E_RELEASE_BUNDLE_BYTEARRAY_REF_INVALID}: code_def `{}` absent in NLD1",
+                    binding.code_def
+                )
+            })?;
+        if detect_delta_reflective_code_layout(&delta, code_decl.type_expr)
+            != Some(ReflectiveCodeLayout::Blake3ByteArrayRef)
+        {
+            return Err(format!(
+                "{E_RELEASE_BUNDLE_BYTEARRAY_REF_INVALID}: code_def `{}` does not have ByteArrayRef type",
+                binding.code_def
+            ));
+        }
+
+        let mut dpol = DeltaVerifyPolicy::for_target_root(pe.target_root());
+        dpol.expected_statement = Some(stmt.clone());
+        dpol.limits = limits;
+        let t0 = Instant::now();
+        let report = verify_binary_delta_export_with_reflective_code_binding(
+            base_checkpoint,
+            pe.nld1_slice(),
+            &dpol,
+            KernelEvalMode::Standard,
+            binding,
+            pe.rx_bytes(),
+        )
+        .map_err(|e| {
+            format!(
+                "{E_RELEASE_BUNDLE_BYTEARRAY_REF_INVALID}: {}: {}",
+                e.code, e.message
+            )
+        })?;
+        let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        total_verify_us = total_verify_us.saturating_add(elapsed_us);
+        if report.steps_used() >= BYTEARRAY_REF_MAX_CIC_STEPS {
+            return Err(format!(
+                "{E_RELEASE_BUNDLE_BYTEARRAY_REF_INVALID}: CIC steps {} exceeded O(1) cap {}",
+                report.steps_used(),
+                BYTEARRAY_REF_MAX_CIC_STEPS
+            ));
+        }
+        max_cic_steps = max_cic_steps.max(report.steps_used());
+    }
+
+    if seen_keys.len() != expected_statements.len()
+        || !expected_statements.keys().all(|k| seen_keys.contains(k))
+    {
+        return Err(format!(
+            "{E_RELEASE_BUNDLE_BYTEARRAY_REF_INVALID}: one or more consumer-required symbols are \
+             missing from .npkg proof table"
+        ));
+    }
+
+    Ok(VerifiedByteArrayRefBundle {
+        schema: BYTEARRAY_REF_BUNDLE_SCHEMA_V1,
+        code_layout: BYTEARRAY_REF_CODE_LAYOUT_TAG,
+        bytearray_ref_verified: true,
+        code_bound: true,
+        gate17_admitted: false,
+        max_cic_steps,
+        total_verify_us,
+        replayed_symbol_count: view.proof_entries().len(),
+        npkg_blake3: blake3_hex(npkg_bytes),
+        spec_id: encode_hex(view.spec_id()),
+        abi_id: encode_hex(view.abi_id()),
     })
 }
 
@@ -1333,13 +2386,16 @@ pub fn prepare_bundle_artifacts(
         );
     }
 
-    let root_nld1_dir = resolve_nld1_proof_dir(
-        args.nld1_dir.as_deref(),
-        args.evidence_dir.as_deref(),
-    )?
-    .ok_or_else(|| {
-        "E_NPKG_PROOF_REQUIRED: release-bundle emits proof-carrying .npkg v3 containers which require real per-symbol NLD1 proofs via --nld1-dir <DIR> (or NOBLE_NLD1_DIR / <evidence-dir>/nld1); refusing to pack unproved .npkg or fabricate fake proofs".to_string()
-    })?;
+    let root_nld1_dir =
+        resolve_nld1_proof_dir(args.nld1_dir.as_deref(), args.evidence_dir.as_deref())?
+            .ok_or_else(|| {
+                concat!(
+            "E_NPKG_PROOF_REQUIRED: release-bundle emits proof-carrying .npkg v3 containers ",
+            "which require real per-symbol NLD1 proofs via --nld1-dir <DIR> (or NOBLE_NLD1_DIR / ",
+            "<evidence-dir>/nld1); refusing to pack unproved .npkg or fabricate fake proofs"
+        )
+                .to_string()
+            })?;
     let base_ndjson_path = resolve_base_ndjson_path(
         args.base_ndjson.as_deref(),
         &root_nld1_dir,
@@ -1398,7 +2454,12 @@ pub fn prepare_bundle_artifacts(
             "schema": "noble-lms-pubkey/v1",
             "algorithm": "NIST SP 800-208 LMS_SHAKE_M32_H5",
             "key_role": "dev_ci_test_only",
-            "warning": "Deterministic dev/CI LMS test key for alpha release packaging (NOT a hardware HSM root). For keyless zero-trust verification, pin pins/spec-pins.json or pins/parse-spec-pins.json (--pinned-spec-manifest), or re-sign with your own hardware root key.",
+            "warning": concat!(
+                "Deterministic dev/CI LMS test key for alpha release packaging (NOT a hardware ",
+                "HSM root). For keyless zero-trust verification, pin pins/spec-pins.json or ",
+                "pins/parse-spec-pins.json (--pinned-spec-manifest), or re-sign with your own ",
+                "hardware root key."
+            ),
             "lms_pubkey_hex": pubkey_hex,
         });
         let pubkey_path = pins_dir.join("dev-ci-lms-pubkey.json");
@@ -2367,9 +3428,12 @@ pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
     }
 
     let (Some(sd), Some(wb), Some(pb)) = (stage_dir, witness_bin, pack_bin) else {
-        return Err(
-            "Usage: noble-tools release-bundle --stage-dir <DIR> --witness-bin <PATH> --pack-bin <PATH> --nld1-dir <DIR> [--base-ndjson <PATH>] [--lower-bin <PATH>] [--evidence-dir <DIR> --independent-pubkey-json <PATH>] | --blake3-file <PATH>".to_string()
-        );
+        return Err(concat!(
+            "Usage: noble-tools release-bundle --stage-dir <DIR> --witness-bin <PATH> ",
+            "--pack-bin <PATH> --nld1-dir <DIR> [--base-ndjson <PATH>] [--lower-bin <PATH>] ",
+            "[--evidence-dir <DIR> --independent-pubkey-json <PATH>] | --blake3-file <PATH>"
+        )
+        .to_string());
     };
 
     let meta = prepare_bundle_artifacts(

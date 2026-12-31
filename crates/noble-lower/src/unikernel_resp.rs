@@ -138,6 +138,9 @@ typedef struct {
 #ifdef NOBLE_VERIFIED_RESP_FRAME_PARSE
     uint64_t verified_resp_frame_parse_calls;
 #endif
+#ifdef NOBLE_USE_VERIFIED_V13_KERNELS
+    uint64_t verified_kv_resp_exec_calls;
+#endif
 } noble_resp_stats_t;
 
 /* Initializes static zero-alloc KV store & binds Noble's load-bearing resp_index_lf_avx512
@@ -197,6 +200,26 @@ void noble_resp_register_frame_parser(noble_resp_frame_parse_fn parse_fn);
 void noble_resp_set_tcp_arp_tx_counter_fn(noble_u64_counter_fn fn);
 #endif
 
+#ifdef NOBLE_USE_VERIFIED_V13_KERNELS
+/* Noble v1.3.0 verified unified RESP2 parser + KV executor + wire serializer ABI
+ * (`kernels/os/os_pvh_kv_resp_exec.nssa`):
+ *   %rdi = state : writable 4096 B state + 32-slot KV table
+ *   %rsi = io    : writable 4096 B IO frame ([0..64) meta, [64..2048) RX, [2048..4096) TX)
+ *   %rdx = op    : 0=OP_INIT, 1=OP_EXEC_FRAME, 2=OP_GET_STATS
+ *   %rcx = arg   : op-specific argument (verified_kernels_count for OP_INIT)
+ */
+typedef int64_t (*noble_pvh_kv_resp_exec_fn)(
+    uint8_t *state,
+    uint8_t *io,
+    int64_t op,
+    int64_t arg);
+void noble_resp_register_kv_resp_exec(
+    noble_pvh_kv_resp_exec_fn exec_fn,
+    uint32_t verified_kernels_count,
+    uint64_t verified_rx_bytes);
+uint64_t noble_resp_get_kv_resp_exec_calls(void);
+#endif
+
 /* Sets the active VirtIO transport label reported in INFO telemetry. */
 void noble_resp_set_transport(const char *transport_name);
 
@@ -239,6 +262,215 @@ extern int64_t noble_os_kv_engine_verified_rx(
 /// Freestanding zero-alloc C11 RESP2 protocol engine + static open-addressed FNV-1a KV store
 /// with semispace slab compaction and live `nanoda`-verified K1 structural-byte acceleration.
 pub const UNIKERNEL_RESP_C: &str = r##"#include "unikernel_resp.h"
+
+#ifdef NOBLE_USE_VERIFIED_V13_KERNELS
+
+#if defined(__clang__)
+#define NOBLE_NO_BUILTIN __attribute__((no_builtin("memcpy", "memset", "memmove", "memcmp")))
+#elif defined(__GNUC__)
+#define NOBLE_NO_BUILTIN __attribute__((optimize("no-tree-loop-distribute-patterns")))
+#else
+#define NOBLE_NO_BUILTIN
+#endif
+
+#define NOBLE_V13_MAX_CONNS     8u
+#define NOBLE_V13_CONN_RX_CAP   1984u
+#define NOBLE_V13_TX_MAX        2048u
+
+static uint8_t g_v13_kv_state[4096] __attribute__((aligned(16)));
+static uint8_t g_v13_kv_io[4096] __attribute__((aligned(16)));
+static noble_pvh_kv_resp_exec_fn g_v13_kv_exec_fn = (noble_pvh_kv_resp_exec_fn)0;
+static uint64_t g_v13_kv_exec_calls = 0ULL;
+static struct {
+    uint8_t rx_buf[NOBLE_V13_CONN_RX_CAP];
+    size_t rx_len;
+} g_v13_conns[NOBLE_V13_MAX_CONNS];
+
+NOBLE_NO_BUILTIN
+static void v13_resp_memset(void *dst, uint8_t val, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    for (size_t i = 0u; i < n; i++) {
+        d[i] = val;
+        __asm__ __volatile__("" ::: "memory");
+    }
+}
+
+NOBLE_NO_BUILTIN
+static void v13_resp_memcpy(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    for (size_t i = 0u; i < n; i++) {
+        d[i] = s[i];
+        __asm__ __volatile__("" ::: "memory");
+    }
+}
+
+void noble_resp_engine_init(
+    noble_resp_index_fn resp_index_fn,
+    noble_k1_scan_fn k1_opt_fn,
+    int is_verified_indexer) {
+    (void)resp_index_fn;
+    (void)k1_opt_fn;
+    (void)is_verified_indexer;
+    v13_resp_memset(g_v13_conns, 0u, sizeof(g_v13_conns));
+    g_v13_kv_exec_fn = (noble_pvh_kv_resp_exec_fn)0;
+    g_v13_kv_exec_calls = 0ULL;
+}
+
+void noble_resp_register_kv_resp_exec(
+    noble_pvh_kv_resp_exec_fn exec_fn,
+    uint32_t verified_kernels_count,
+    uint64_t verified_rx_bytes) {
+    g_v13_kv_exec_fn = exec_fn;
+    if (exec_fn != (noble_pvh_kv_resp_exec_fn)0) {
+        uint64_t *io64 = (uint64_t *)(void *)g_v13_kv_io;
+        io64[0] = verified_rx_bytes;
+        (void)exec_fn(g_v13_kv_state, g_v13_kv_io, 0, (int64_t)(uint64_t)verified_kernels_count);
+        g_v13_kv_exec_calls++;
+    }
+}
+
+uint64_t noble_resp_get_kv_resp_exec_calls(void) {
+    return g_v13_kv_exec_calls;
+}
+
+void noble_resp_set_transport(const char *transport_name) {
+    (void)transport_name;
+}
+
+void noble_resp_on_close(uint32_t conn_id) {
+    if (conn_id < NOBLE_V13_MAX_CONNS) {
+        g_v13_conns[conn_id].rx_len = 0u;
+    }
+}
+
+void noble_resp_get_stats(noble_resp_stats_t *out_stats) {
+    if (out_stats == (noble_resp_stats_t *)0) {
+        return;
+    }
+    v13_resp_memset(out_stats, 0u, sizeof(*out_stats));
+    out_stats->verified_kv_resp_exec_calls = g_v13_kv_exec_calls;
+    if (g_v13_kv_exec_fn != (noble_pvh_kv_resp_exec_fn)0) {
+        if (g_v13_kv_exec_fn(g_v13_kv_state, g_v13_kv_io, 2, 0) == 0) {
+            const uint64_t *io64 = (const uint64_t *)(const void *)g_v13_kv_io;
+            out_stats->live_keys = io64[0];
+            out_stats->cmds_served = io64[1];
+            out_stats->rx_bytes = io64[2];
+        }
+    }
+}
+
+size_t noble_resp_on_rx(
+    uint32_t conn_id,
+    const uint8_t *rx_buf,
+    size_t rx_len,
+    uint8_t *tx_buf,
+    size_t tx_cap,
+    int *out_close,
+    int *out_shutdown) {
+    if (out_close != (int *)0) {
+        *out_close = 0;
+    }
+    if (out_shutdown != (int *)0) {
+        *out_shutdown = 0;
+    }
+    if (conn_id >= NOBLE_V13_MAX_CONNS || g_v13_kv_exec_fn == (noble_pvh_kv_resp_exec_fn)0) {
+        if (out_close != (int *)0) {
+            *out_close = 1;
+        }
+        return 0u;
+    }
+
+    uint8_t *cbuf = g_v13_conns[conn_id].rx_buf;
+    size_t *clen = &g_v13_conns[conn_id].rx_len;
+    size_t tx_written = 0u;
+    size_t rx_off = 0u;
+    int close_req = 0;
+    int shutdown_req = 0;
+    int tx_full = 0;
+    uint64_t *io64 = (uint64_t *)(void *)g_v13_kv_io;
+
+    do {
+        if (rx_off < rx_len) {
+            if (rx_buf == (const uint8_t *)0) {
+                close_req = 1;
+                break;
+            }
+            size_t space = NOBLE_V13_CONN_RX_CAP - *clen;
+            if (space == 0u) {
+                *clen = 0u;
+                close_req = 1;
+                break;
+            }
+            size_t take = rx_len - rx_off;
+            if (take > space) {
+                take = space;
+            }
+            v13_resp_memcpy(cbuf + *clen, rx_buf + rx_off, take);
+            *clen += take;
+            rx_off += take;
+        }
+
+        while (*clen > 0u) {
+            size_t avail_tx = (tx_buf != (uint8_t *)0 && tx_cap > tx_written)
+                                  ? (tx_cap - tx_written)
+                                  : 0u;
+            if (avail_tx > NOBLE_V13_TX_MAX) {
+                avail_tx = NOBLE_V13_TX_MAX;
+            }
+            size_t cur_len = *clen;
+            v13_resp_memcpy(g_v13_kv_io + 64u, cbuf, cur_len);
+            io64[0] = (uint64_t)cur_len;
+            io64[1] = (uint64_t)avail_tx;
+            int64_t rc = g_v13_kv_exec_fn(g_v13_kv_state, g_v13_kv_io, 1, 0);
+            g_v13_kv_exec_calls++;
+
+            if (rc == -28) {
+                /* Insufficient TX space: leave *clen untouched (no silent reply drop). */
+                tx_full = 1;
+                break;
+            }
+
+            size_t consumed = (size_t)io64[2];
+            size_t rep_len = (size_t)io64[3];
+            uint64_t flags = io64[4];
+            if (rep_len > avail_tx) {
+                /* Defense-in-depth: never drop reply bytes or advance *clen on TX overflow. */
+                tx_full = 1;
+                break;
+            }
+            if (rep_len > 0u && tx_buf != (uint8_t *)0) {
+                v13_resp_memcpy(tx_buf + tx_written, g_v13_kv_io + 2048u, rep_len);
+                tx_written += rep_len;
+            }
+            if (consumed > 0u && consumed <= cur_len) {
+                size_t rem = cur_len - consumed;
+                if (rem > 0u) {
+                    v13_resp_memcpy(cbuf, cbuf + consumed, rem);
+                }
+                *clen = rem;
+            }
+            close_req |= (int)(flags & 1ULL);
+            shutdown_req |= (int)((flags >> 1) & 1ULL);
+            if (rc <= 0 || (flags & 7ULL) != 0ULL) {
+                break;
+            }
+        }
+        if (close_req || shutdown_req || tx_full) {
+            break;
+        }
+    } while (rx_off < rx_len);
+
+    if (close_req && out_close != (int *)0) {
+        *out_close = 1;
+    }
+    if (shutdown_req && out_shutdown != (int *)0) {
+        *out_shutdown = 1;
+    }
+    return tx_written;
+}
+
+#else /* !NOBLE_USE_VERIFIED_V13_KERNELS */
 
 #if defined(__clang__)
 #define NOBLE_NO_BUILTIN __attribute__((no_builtin("memcpy", "memset", "memmove", "memcmp")))
@@ -2258,4 +2490,5 @@ size_t noble_resp_on_rx(
     }
     return writer.len;
 }
+#endif /* NOBLE_USE_VERIFIED_V13_KERNELS */
 "##;

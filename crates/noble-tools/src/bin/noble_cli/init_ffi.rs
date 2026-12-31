@@ -2,9 +2,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use noble_tools::stdlib_ffi_pack::{
-    export_ffi_pack, parse_kernel_selection, verify_ffi_pack, FfiPackConfig, FfiPackError,
-    FfiPackExportResult, FfiPackKernelRecord, FfiPackManifest, FfiPackVerifyReport,
+    build_canonical_dropin_pack_suite, export_ffi_pack, parse_kernel_selection,
+    verify_dropin_pack_suite_admitted, verify_ffi_pack, DropInPackSuite, FfiPackConfig,
+    FfiPackError, FfiPackExportResult, FfiPackKernelRecord, FfiPackManifest, FfiPackVerifyReport,
     FFI_PACK_SCHEMA_V1,
+};
+use noble_tools::wasm_playground::{
+    render_playground_html_page, run_playground_session, PlaygroundRequest, PlaygroundSourceFormat,
 };
 use noble_verify_ext::recipe::compute_alpha_canonical_ssa_blake3;
 use serde_json::{json, Value};
@@ -239,10 +243,27 @@ pub(crate) fn cmd_init(args: &[String]) -> Result<(), CliError> {
     };
 
     let kernels_dir = dir.join("kernels");
+    if let Ok(kmeta) = fs::symlink_metadata(&kernels_dir) {
+        if kmeta.file_type().is_symlink() || !kmeta.is_dir() {
+            return Err(CliError::fail(
+                "E_NOBLE_INIT_SYMLINK_FORBIDDEN",
+                format!(
+                    "target subdirectory `{}` is a symlink or non-directory",
+                    kernels_dir.display()
+                ),
+            ));
+        }
+    }
     fs::create_dir_all(&kernels_dir).map_err(|e| {
         CliError::fail(
             "E_NOBLE_INIT_IO",
             format!("failed creating `{}`: {e}", kernels_dir.display()),
+        )
+    })?;
+    noble_store_core::fs_slot::verify_existing_dir_no_symlinks(&kernels_dir).map_err(|e| {
+        CliError::fail(
+            "E_NOBLE_INIT_SYMLINK_FORBIDDEN",
+            format!("symlink rejected in `{}`: {e}", kernels_dir.display()),
         )
     })?;
 
@@ -309,12 +330,22 @@ pub(crate) fn cmd_init(args: &[String]) -> Result<(), CliError> {
     let mut written_rel = Vec::with_capacity(files_to_write.len());
     for (rel, body) in &files_to_write {
         let abs = dir.join(rel);
-        fs::write(&abs, body.as_bytes()).map_err(|e| {
-            CliError::fail(
-                "E_NOBLE_INIT_IO",
-                format!("failed writing `{}`: {e}", abs.display()),
-            )
-        })?;
+        if let Ok(fmeta) = fs::symlink_metadata(&abs) {
+            if fmeta.file_type().is_symlink() || !fmeta.is_file() {
+                return Err(CliError::fail(
+                    "E_NOBLE_INIT_SYMLINK_FORBIDDEN",
+                    format!("refusing to overwrite symlink/non-file `{}`", abs.display()),
+                ));
+            }
+        }
+        noble_store_core::local_disk::write_file_atomic_nofollow(&abs, body.as_bytes()).map_err(
+            |e| {
+                CliError::fail(
+                    "E_NOBLE_INIT_IO",
+                    format!("failed atomic write to `{}`: {e}", abs.display()),
+                )
+            },
+        )?;
         written_rel.push((*rel).to_string());
     }
 
@@ -347,6 +378,202 @@ pub(crate) fn cmd_init(args: &[String]) -> Result<(), CliError> {
                 dir.display()
             );
         }
+    }
+    Ok(())
+}
+
+fn parse_dropin_suite(raw: &str) -> Result<DropInPackSuite, CliError> {
+    match raw {
+        "crypto" | "noble-crypto" => Ok(DropInPackSuite::NobleCrypto),
+        "parse" | "noble-parse" => Ok(DropInPackSuite::NobleParse),
+        "db-kernels" | "db" | "noble-db-kernels" => Ok(DropInPackSuite::NobleDbKernels),
+        other => Err(CliError::usage(format!(
+            "unknown --suite `{other}`; expected `crypto`, `parse`, or `db-kernels`"
+        ))),
+    }
+}
+
+pub(crate) fn cmd_dropin_pack(args: &[String]) -> Result<(), CliError> {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        println!(
+            "usage: noble dropin-pack <build|verify> [--suite crypto|parse|db-kernels] --out-dir <DIR> [--json]"
+        );
+        return Ok(());
+    }
+    let action = args[0].as_str();
+    let mut suite_raw: Option<String> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut format = OutputFormat::Text;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--suite" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--suite requires a value"))?;
+                suite_raw = Some(val.clone());
+                i += 2;
+            }
+            "--out-dir" | "--dir" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--out-dir requires a directory"))?;
+                out_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--json" => {
+                format = OutputFormat::Json;
+                i += 1;
+            }
+            other => {
+                return Err(CliError::usage(format!(
+                    "unknown argument `{other}` for `noble dropin-pack`"
+                )));
+            }
+        }
+    }
+    let dir =
+        out_dir.ok_or_else(|| CliError::usage("`noble dropin-pack` requires --out-dir <DIR>"))?;
+    match action {
+        "build" => {
+            let suite = parse_dropin_suite(suite_raw.as_deref().unwrap_or("crypto"))?;
+            let build = build_canonical_dropin_pack_suite(suite, &dir)
+                .map_err(|e| CliError::fail("E_DROPIN_PACK_BUILD", e.to_string()))?;
+            let encoded = serde_json::to_value(&build)
+                .map_err(|e| CliError::fail("E_JSON_ENCODE", e.to_string()))?;
+            match format {
+                OutputFormat::Json => emit_json_value(&encoded)?,
+                OutputFormat::Text => println!(
+                    "Built drop-in pack `{}` at {}",
+                    suite.as_str(),
+                    dir.display()
+                ),
+            }
+            Ok(())
+        }
+        "verify" => {
+            let report = verify_dropin_pack_suite_admitted(&dir)
+                .map_err(|e| CliError::fail("E_DROPIN_PACK_VERIFY", e.to_string()))?;
+            let encoded = serde_json::to_value(&report)
+                .map_err(|e| CliError::fail("E_JSON_ENCODE", e.to_string()))?;
+            match format {
+                OutputFormat::Json => emit_json_value(&encoded)?,
+                OutputFormat::Text => println!(
+                    "Verified drop-in pack `{}`: admitted={} spec_verified={} max_bref_cic_steps={}",
+                    report.npkg_filename(),
+                    report.admitted(),
+                    report.spec_verified(),
+                    report.max_bytearray_ref_cic_steps()
+                ),
+            }
+            Ok(())
+        }
+        other => Err(CliError::usage(format!(
+            "unknown `noble dropin-pack` action `{other}`; expected `build` or `verify`"
+        ))),
+    }
+}
+
+pub(crate) fn cmd_playground(args: &[String]) -> Result<(), CliError> {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        println!(
+            "usage: noble playground (--file <PATH.nsrc|.nssa> [--args <a0,a1,...>] [--z3] | --html) [--json]"
+        );
+        return Ok(());
+    }
+    let mut file_path: Option<PathBuf> = None;
+    let mut raw_args_csv: Option<String> = None;
+    let mut run_z3 = false;
+    let mut emit_html = false;
+    let mut format = OutputFormat::Text;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--file" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--file requires a path"))?;
+                file_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--args" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--args requires a comma-separated u64 list"))?;
+                raw_args_csv = Some(val.clone());
+                i += 2;
+            }
+            "--z3" => {
+                run_z3 = true;
+                i += 1;
+            }
+            "--html" => {
+                emit_html = true;
+                i += 1;
+            }
+            "--json" => {
+                format = OutputFormat::Json;
+                i += 1;
+            }
+            other => {
+                return Err(CliError::usage(format!(
+                    "unknown argument `{other}` for `noble playground`"
+                )));
+            }
+        }
+    }
+    if emit_html {
+        print!("{}", render_playground_html_page());
+        return Ok(());
+    }
+    let path = file_path
+        .ok_or_else(|| CliError::usage("`noble playground` requires --file <PATH> or --html"))?;
+    let raw = read_regular_file_bounded(&path, 512 * 1024, "playground source")?;
+    let source = String::from_utf8(raw)
+        .map_err(|e| CliError::fail("E_PLAYGROUND_UTF8", format!("invalid UTF-8: {e}")))?;
+    let mut parsed_args: Vec<u64> = Vec::new();
+    if let Some(csv) = raw_args_csv {
+        for tok in csv.split(',').filter(|s| !s.trim().is_empty()) {
+            let v = tok
+                .trim()
+                .parse::<u64>()
+                .map_err(|e| CliError::usage(format!("invalid u64 `{tok}` in --args: {e}")))?;
+            parsed_args.push(v);
+        }
+    }
+    let is_nsrc = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e == "nsrc");
+    let mut req = if is_nsrc {
+        PlaygroundRequest::from_nsrc(source, parsed_args)
+    } else {
+        PlaygroundRequest {
+            source,
+            format: PlaygroundSourceFormat::Nssa,
+            args: parsed_args,
+            memory_regions: Vec::new(),
+            run_z3_check: false,
+            max_fuel: 1_000_000,
+            wasm_pages: 1,
+        }
+    };
+    req.run_z3_check = run_z3;
+    let resp =
+        run_playground_session(&req).map_err(|e| CliError::fail("E_PLAYGROUND", e.to_string()))?;
+    let encoded =
+        serde_json::to_value(&resp).map_err(|e| CliError::fail("E_JSON_ENCODE", e.to_string()))?;
+    match format {
+        OutputFormat::Json => emit_json_value(&encoded)?,
+        OutputFormat::Text => println!(
+            "Playground `{}`: tier={} return={} parity_ok={} wasm_bytes={} cic_steps={}",
+            resp.fn_name(),
+            resp.tier(),
+            resp.return_value(),
+            resp.parity_ok(),
+            resp.wasm_bytes_len(),
+            resp.cic_steps()
+        ),
     }
     Ok(())
 }
@@ -441,19 +668,7 @@ pub(crate) fn cmd_export_ffi(args: &[String]) -> Result<(), CliError> {
     } = manifest;
 
     let integrity_verified = match &verify_report {
-        Some(rep) => {
-            let FfiPackVerifyReport {
-                schema: _rep_schema,
-                integrity_verified,
-                independent_kernel_verified: _rep_ikv,
-                admitted: _rep_admitted,
-                kernel_count: _rep_cnt,
-                so_byte_len: _rep_so_len,
-                so_blake3: _rep_so_b3,
-                manifest_content_blake3: _rep_man_b3,
-            } = rep;
-            *integrity_verified
-        }
+        Some(rep) => rep.integrity_verified(),
         None => false,
     };
 

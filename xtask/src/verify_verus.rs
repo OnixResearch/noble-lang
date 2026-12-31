@@ -26,7 +26,7 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 13291;
+pub const MIN_VERIFIED_COUNT: u64 = 13354;
 pub const MIN_VERIFIED_CORES_COUNT: u64 = 118;
 pub const MIN_VERIFIED_SSA_AST_COUNT: u64 = 153;
 pub const MIN_VERIFIED_VERIFY_CORE_COUNT: u64 = 1622;
@@ -7526,6 +7526,40 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::tcb_parsers::bytearray_reflect_core::verify_bytearray_ref_binding_from_slice",
     "lib::tcb_parsers::bytearray_reflect_core::verify_bytearray_ref_from_literals",
     "lib::tcb_parsers::bytearray_reflect_core::verify_bytearray_ref_precomputed",
+    "lib::tcb_parsers::cic_soundness_core::CicSoundnessError::error_code",
+    "lib::tcb_parsers::cic_soundness_core::VerifiedCicByteArrayAdmissionWitness::bytearray_ref_bound",
+    "lib::tcb_parsers::cic_soundness_core::VerifiedCicByteArrayAdmissionWitness::code_digest",
+    "lib::tcb_parsers::cic_soundness_core::VerifiedCicByteArrayAdmissionWitness::code_len",
+    "lib::tcb_parsers::cic_soundness_core::VerifiedCicByteArrayAdmissionWitness::observed_axiom_mask",
+    "lib::tcb_parsers::cic_soundness_core::VerifiedCicByteArrayAdmissionWitness::root_is_monomorphic_thm",
+    "lib::tcb_parsers::cic_soundness_core::VerifiedEnvExtensionWitness::base_len",
+    "lib::tcb_parsers::cic_soundness_core::VerifiedEnvExtensionWitness::fresh_decl_id",
+    "lib::tcb_parsers::cic_soundness_core::VerifiedEnvExtensionWitness::new_len",
+    "lib::tcb_parsers::cic_soundness_core::VerifiedPiAppWitness::arg_expr_id",
+    "lib::tcb_parsers::cic_soundness_core::VerifiedPiAppWitness::arg_ty_id",
+    "lib::tcb_parsers::cic_soundness_core::VerifiedPiAppWitness::fn_expr_id",
+    "lib::tcb_parsers::cic_soundness_core::VerifiedPiAppWitness::pi_dom_ty_id",
+    "lib::tcb_parsers::cic_soundness_core::VerifiedPiAppWitness::subst_cod_ty_id",
+    "lib::tcb_parsers::cic_soundness_core::check_env_fresh_extension",
+    "lib::tcb_parsers::cic_soundness_core::check_pi_app_domain_match",
+    "lib::tcb_parsers::cic_soundness_core::check_univ_strict_succ_and_imax",
+    "lib::tcb_parsers::cic_soundness_core::lemma_cic_bytearray_ref_1bit_tamper_rejected",
+    "lib::tcb_parsers::cic_soundness_core::lemma_cic_bytearray_ref_admission_complete",
+    "lib::tcb_parsers::cic_soundness_core::lemma_cic_bytearray_ref_forbidden_axiom_rejected",
+    "lib::tcb_parsers::cic_soundness_core::lemma_cic_bytearray_ref_unreferenced_or_poly_rejected",
+    "lib::tcb_parsers::cic_soundness_core::lemma_defeq_equivalence_laws",
+    "lib::tcb_parsers::cic_soundness_core::lemma_env_extension_preserves_typing",
+    "lib::tcb_parsers::cic_soundness_core::lemma_imax_sound",
+    "lib::tcb_parsers::cic_soundness_core::lemma_nf_defeq_is_equivalence",
+    "lib::tcb_parsers::cic_soundness_core::lemma_pi_app_codomain_invalid_rejected",
+    "lib::tcb_parsers::cic_soundness_core::lemma_pi_app_domain_mismatch_rejected",
+    "lib::tcb_parsers::cic_soundness_core::lemma_pi_app_non_pi_rejected",
+    "lib::tcb_parsers::cic_soundness_core::lemma_soundness_axiom_mask_le_seven",
+    "lib::tcb_parsers::cic_soundness_core::lemma_univ_lt_asymm",
+    "lib::tcb_parsers::cic_soundness_core::lemma_univ_lt_irrefl",
+    "lib::tcb_parsers::cic_soundness_core::lemma_univ_lt_trans",
+    "lib::tcb_parsers::cic_soundness_core::lemma_univ_succ_strict_lt",
+    "lib::tcb_parsers::cic_soundness_core::verify_cic_bytearray_ref_admission",
     "lib::unit_proofs_pvh::witness_r5_composed_boot_layout_is_valid_and_audits_exact_pvh_elf",
 ];
 

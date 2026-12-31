@@ -10,16 +10,65 @@
 //! - `[6/6]` Prove live fail-closed rejections (1-bit `.npkg` tamper, 1-bit `.nld1`/proof_table tamper,
 //!   default unreplayed refusal, dev-key refusal, and mismatched `--base-closure-blake3`)
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use noble_verify_core::lean_kernel_nostd::{
+    checkpoint_base_env, BaseCheckpointRoots, DeltaCodeBinding, DeltaVerifyPolicy,
+    KernelCheckLimits, BYTEARRAY_REF_MAX_CIC_STEPS,
+};
+use noble_verify_core::npkg_v3_core::{verify_npkg_v3_structural_bytes, NpkgV3StructuralView};
+use noble_verify_core::option_b_dag::{ByteListLayout, OptionBNoStdExprAst, OptionBNoStdLevelAst};
+use noble_verify_core::ports::NoStdLeanKernel;
+use noble_verify_core::pqc_lms::encode_hex;
 use serde::Serialize;
 use serde_json::Value;
+
+const MAX_BUNDLE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_JSON_SCAN_DEPTH: usize = 64;
+const MAX_POLICY_UNIVERSE_LEVEL: u64 = 64;
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+))]
+const O_NOFOLLOW_FLAG: i32 = 0o400_000;
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+    )
+))]
+const O_NOFOLLOW_FLAG: i32 = 0o100_000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "openbsd",
+    target_os = "netbsd",
+))]
+const O_NOFOLLOW_FLAG: i32 = 0x0100;
 
 const EXPECTED_CRYPTO_SYMBOLS: u64 = 14;
 const EXPECTED_PARSE_SYMBOLS: u64 = 3;
@@ -84,25 +133,155 @@ pub struct VerifyBundleOptions {
     pub require_admitted: bool,
 }
 
+/// Sealed, non-forgeable summary minted SOLELY by [`run_verify_bundle`]
+/// (`ZERO` `pub` fields, `ZERO` `Deserialize`, `ZERO` `Default`).
+///
+/// External callers cannot forge struct fields (`E0451`):
+/// ```compile_fail,E0451
+/// use noble_pack::verify_bundle::VerifyBundleSummary;
+///
+/// fn forge() -> VerifyBundleSummary {
+///     VerifyBundleSummary {
+///         bundle_dir: String::new(),
+///         mode: "live_admitted",
+///         auth_mode: "lms_pubkey",
+///         admitted: true,
+///         spec_verified: true,
+///         bytearray_ref_verified_symbols: 0,
+///         independent_kernel_verified: true,
+///         run_unadmitted_demo: false,
+///         crypto_npkg_blake3: String::new(),
+///         crypto_abi_id: String::new(),
+///         crypto_exec_text_len: 0,
+///         crypto_uncovered_text_bytes: 0,
+///         parse_npkg_blake3: String::new(),
+///         parse_exec_text_len: 0,
+///         parse_uncovered_text_bytes: 0,
+///         fat_host_selected_isa: String::new(),
+///         fat_spec_id: String::new(),
+///         elapsed_secs: 0,
+///         gates_passed: 6,
+///     }
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VerifyBundleSummary {
-    pub bundle_dir: String,
-    pub mode: &'static str,
-    pub auth_mode: &'static str,
-    pub admitted: bool,
-    pub independent_kernel_verified: bool,
-    pub run_unadmitted_demo: bool,
-    pub crypto_npkg_blake3: String,
-    pub crypto_abi_id: String,
-    pub crypto_exec_text_len: u64,
-    pub crypto_uncovered_text_bytes: u64,
-    pub parse_npkg_blake3: String,
-    pub parse_exec_text_len: u64,
-    pub parse_uncovered_text_bytes: u64,
-    pub fat_host_selected_isa: String,
-    pub fat_spec_id: String,
-    pub elapsed_secs: u64,
-    pub gates_passed: u8,
+    bundle_dir: String,
+    mode: &'static str,
+    auth_mode: &'static str,
+    admitted: bool,
+    spec_verified: bool,
+    bytearray_ref_verified_symbols: usize,
+    independent_kernel_verified: bool,
+    run_unadmitted_demo: bool,
+    crypto_npkg_blake3: String,
+    crypto_abi_id: String,
+    crypto_exec_text_len: u64,
+    crypto_uncovered_text_bytes: u64,
+    parse_npkg_blake3: String,
+    parse_exec_text_len: u64,
+    parse_uncovered_text_bytes: u64,
+    fat_host_selected_isa: String,
+    fat_spec_id: String,
+    elapsed_secs: u64,
+    gates_passed: u8,
+}
+
+impl VerifyBundleSummary {
+    #[must_use]
+    pub fn bundle_dir(&self) -> &str {
+        &self.bundle_dir
+    }
+
+    #[must_use]
+    pub const fn mode(&self) -> &'static str {
+        self.mode
+    }
+
+    #[must_use]
+    pub const fn auth_mode(&self) -> &'static str {
+        self.auth_mode
+    }
+
+    #[must_use]
+    pub const fn admitted(&self) -> bool {
+        self.admitted
+    }
+
+    #[must_use]
+    pub const fn spec_verified(&self) -> bool {
+        self.spec_verified
+    }
+
+    #[must_use]
+    pub const fn bytearray_ref_verified_symbols(&self) -> usize {
+        self.bytearray_ref_verified_symbols
+    }
+
+    #[must_use]
+    pub const fn independent_kernel_verified(&self) -> bool {
+        self.independent_kernel_verified
+    }
+
+    #[must_use]
+    pub const fn run_unadmitted_demo(&self) -> bool {
+        self.run_unadmitted_demo
+    }
+
+    #[must_use]
+    pub fn crypto_npkg_blake3(&self) -> &str {
+        &self.crypto_npkg_blake3
+    }
+
+    #[must_use]
+    pub fn crypto_abi_id(&self) -> &str {
+        &self.crypto_abi_id
+    }
+
+    #[must_use]
+    pub const fn crypto_exec_text_len(&self) -> u64 {
+        self.crypto_exec_text_len
+    }
+
+    #[must_use]
+    pub const fn crypto_uncovered_text_bytes(&self) -> u64 {
+        self.crypto_uncovered_text_bytes
+    }
+
+    #[must_use]
+    pub fn parse_npkg_blake3(&self) -> &str {
+        &self.parse_npkg_blake3
+    }
+
+    #[must_use]
+    pub const fn parse_exec_text_len(&self) -> u64 {
+        self.parse_exec_text_len
+    }
+
+    #[must_use]
+    pub const fn parse_uncovered_text_bytes(&self) -> u64 {
+        self.parse_uncovered_text_bytes
+    }
+
+    #[must_use]
+    pub fn fat_host_selected_isa(&self) -> &str {
+        &self.fat_host_selected_isa
+    }
+
+    #[must_use]
+    pub fn fat_spec_id(&self) -> &str {
+        &self.fat_spec_id
+    }
+
+    #[must_use]
+    pub const fn elapsed_secs(&self) -> u64 {
+        self.elapsed_secs
+    }
+
+    #[must_use]
+    pub const fn gates_passed(&self) -> u8 {
+        self.gates_passed
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,7 +327,12 @@ impl WorkDirGuard {
         for _ in 0..64u32 {
             let seq = WORK_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
             let candidate = base.join(format!("noble-verify-bundle-{pid}-{seq}"));
-            match fs::create_dir(&candidate) {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
                 Ok(()) => return Ok(Self { path: candidate }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => {
@@ -389,6 +573,9 @@ struct BundlePaths {
     dev_pubkey_json: PathBuf,
     bundle_spec_pins: PathBuf,
     bundle_parse_spec_pins: PathBuf,
+    unified_admission_policy: PathBuf,
+    dropin_manifest: PathBuf,
+    dropin_pinned_spec: PathBuf,
     demo_src: PathBuf,
     proofs_dir: PathBuf,
     include_dir: PathBuf,
@@ -406,6 +593,9 @@ impl BundlePaths {
             dev_pubkey_json: bundle_dir.join("pins/dev-ci-lms-pubkey.json"),
             bundle_spec_pins: bundle_dir.join("pins/spec-pins.json"),
             bundle_parse_spec_pins: bundle_dir.join("pins/parse-spec-pins.json"),
+            unified_admission_policy: bundle_dir.join("pins/admission-policy.json"),
+            dropin_manifest: bundle_dir.join("manifest.json"),
+            dropin_pinned_spec: bundle_dir.join("pins/pinned-spec-manifest.json"),
             demo_src: bundle_dir.join("examples/ff-consumer-demo/demo.c"),
             proofs_dir: bundle_dir.join("proofs"),
             include_dir: bundle_dir.join("include"),
@@ -692,34 +882,37 @@ fn resolve_lms_admission_policies(
     opts: &VerifyBundleOptions,
     bundle_dir: &Path,
 ) -> Result<(PathBuf, PathBuf), String> {
-    let has_prod_pubkey = matches!(opts.auth_mode, BundleAuthMode::LmsPubkey(_))
-        || bundle_dir.join("pins/root-h10x10-pubkey.json").is_file();
-    if !has_prod_pubkey {
+    let BundleAuthMode::LmsPubkey(pubkey_path) = &opts.auth_mode else {
         return Err(
-            "[FAIL] E_PRODUCTION_PUBKEY_REQUIRED: --require-admitted requires a production LMS/HSS public key (--pubkey or pins/root-h10x10-pubkey.json) or --keyless-pins"
+            "[FAIL] E_PRODUCTION_PUBKEY_REQUIRED: --require-admitted requires an explicit \
+             out-of-band production LMS/HSS public key (--pubkey <JSON>) or --keyless-pins \
+             (silent in-bundle pins/root-h10x10-pubkey.json fallback is forbidden)"
                 .to_string(),
         );
+    };
+    if !pubkey_path.is_file() {
+        return Err(format!(
+            "[FAIL] E_PRODUCTION_PUBKEY_REQUIRED: missing explicit --pubkey file: {}",
+            pubkey_path.display()
+        ));
     }
-    let crypto_pol = opts.crypto_policy_json.clone().or_else(|| {
-        let p = bundle_dir.join("pins/crypto-admission-policy.json");
-        p.is_file().then_some(p)
-    });
-    let parse_pol = opts.parse_policy_json.clone().or_else(|| {
-        let p = bundle_dir.join("pins/parse-admission-policy.json");
-        p.is_file().then_some(p)
-    });
-    let Some(crypto_path) = crypto_pol else {
+    warn_if_path_inside_bundle("LMS pubkey", pubkey_path, bundle_dir);
+    let Some(crypto_path) = opts.crypto_policy_json.clone() else {
         return Err(
-            "[FAIL] E_ADMISSION_POLICY_REQUIRED: --require-admitted requires --crypto-policy <JSON> (or pins/crypto-admission-policy.json)"
+            "[FAIL] E_ADMISSION_POLICY_REQUIRED: --require-admitted requires explicit \
+             out-of-band --crypto-policy <JSON> (silent in-bundle policy fallback is forbidden)"
                 .to_string(),
         );
     };
-    let Some(parse_path) = parse_pol else {
+    let Some(parse_path) = opts.parse_policy_json.clone() else {
         return Err(
-            "[FAIL] E_ADMISSION_POLICY_REQUIRED: --require-admitted requires --parse-policy <JSON> (or pins/parse-admission-policy.json)"
+            "[FAIL] E_ADMISSION_POLICY_REQUIRED: --require-admitted requires explicit \
+             out-of-band --parse-policy <JSON> (silent in-bundle policy fallback is forbidden)"
                 .to_string(),
         );
     };
+    warn_if_path_inside_bundle("crypto admission policy", &crypto_path, bundle_dir);
+    warn_if_path_inside_bundle("parse admission policy", &parse_path, bundle_dir);
     Ok((crypto_path, parse_path))
 }
 
@@ -964,8 +1157,8 @@ pub fn parse_and_validate_witness_verdict(
         ));
     }
     let raw_stdout = String::from_utf8_lossy(&output.stdout);
-    let val: Value = serde_json::from_str(&raw_stdout)
-        .map_err(|e| format!("[FAIL] {label}: invalid JSON verdict: {e}\n{raw_stdout}"))?;
+    let val: Value =
+        parse_json_strict_str(&raw_stdout, label).map_err(|e| format!("{e}\n{raw_stdout}"))?;
     match mode {
         ReplayCheckMode::LiveReplay => {
             validate_live_replay_verdict(
@@ -1078,20 +1271,29 @@ fn discover_cc_bin(explicit: Option<&Path>) -> Result<PathBuf, String> {
 }
 
 fn flip_bit_at(file: &Path, offset: u64) -> Result<(), String> {
-    let mut handle = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(file)
-        .map_err(|e| {
-            format!(
-                "[FAIL] Failed opening {} for tamper flip: {e}",
-                file.display()
-            )
-        })?;
-    let file_len = handle
+    reject_symlink_in_path(file, "tamper file")?;
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(O_NOFOLLOW_FLAG);
+    }
+    let mut handle = opts.open(file).map_err(|e| {
+        format!(
+            "[FAIL] Failed opening {} for tamper flip: {e}",
+            file.display()
+        )
+    })?;
+    let meta = handle
         .metadata()
-        .map_err(|e| format!("[FAIL] Failed stat {}: {e}", file.display()))?
-        .len();
+        .map_err(|e| format!("[FAIL] Failed stat {}: {e}", file.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "[FAIL] Tamper target {} is not a regular file",
+            file.display()
+        ));
+    }
+    let file_len = meta.len();
     if offset >= file_len {
         return Err(format!(
             "[FAIL] Tamper offset {offset} out of bounds for {} (len={file_len})",
@@ -1522,9 +1724,8 @@ fn run_gate_fat_isa(paths: &BundlePaths) -> Result<(String, String), String> {
         ));
     }
     let fat_host_raw = String::from_utf8_lossy(&fat_host_out.stdout);
-    let fat_host_json: Value = serde_json::from_str(&fat_host_raw).map_err(|e| {
-        format!("[FAIL] Invalid JSON from inspect-isa --detect-host: {e}\n{fat_host_raw}")
-    })?;
+    let fat_host_json: Value = parse_json_strict_str(&fat_host_raw, "inspect-isa --detect-host")
+        .map_err(|e| format!("{e}\n{fat_host_raw}"))?;
     if fat_host_json
         .get("is_fat_multi_isa")
         .and_then(Value::as_bool)
@@ -1571,9 +1772,8 @@ fn verify_fat_isa_profile(paths: &BundlePaths, isa_prof: &str) -> Result<(), Str
         ));
     }
     let isa_raw = String::from_utf8_lossy(&isa_out.stdout);
-    let isa_json: Value = serde_json::from_str(&isa_raw).map_err(|e| {
-        format!("[FAIL] Invalid JSON from inspect-isa --host-isa {isa_prof}: {e}\n{isa_raw}")
-    })?;
+    let isa_json: Value = parse_json_strict_str(&isa_raw, &format!("inspect-isa {isa_prof}"))
+        .map_err(|e| format!("{e}\n{isa_raw}"))?;
     if isa_json.get("selected_isa_profile").and_then(Value::as_str) != Some(isa_prof) {
         return Err(format!(
             "[FAIL] inspect-isa --host-isa {isa_prof} did not select {isa_prof}:\n{isa_raw}"
@@ -2113,6 +2313,7 @@ fn build_verify_bundle_summary(
         ctx.mode,
         ReplayCheckMode::LiveReplay | ReplayCheckMode::LiveAdmitted
     );
+    let admitted = ctx.mode == ReplayCheckMode::LiveAdmitted;
     VerifyBundleSummary {
         bundle_dir: path_arg(&ctx.paths.bundle_dir),
         mode: match ctx.mode {
@@ -2121,7 +2322,9 @@ fn build_verify_bundle_summary(
             ReplayCheckMode::UnreplayedAuthOnly => "authenticated_unreplayed",
         },
         auth_mode: ctx.auth.summary_auth_mode(),
-        admitted: ctx.mode == ReplayCheckMode::LiveAdmitted,
+        admitted,
+        spec_verified: admitted,
+        bytearray_ref_verified_symbols: 0,
         independent_kernel_verified: is_live_mode
             && expected_ikv_for_kernel_mode(&opts.replay_kernel_mode),
         run_unadmitted_demo: opts.run_unadmitted_demo,
@@ -2137,6 +2340,1084 @@ fn build_verify_bundle_summary(
         elapsed_secs,
         gates_passed: 6,
     }
+}
+
+fn reject_symlink_in_path(path: &Path, label: &str) -> Result<(), String> {
+    if path.as_os_str().is_empty() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "[FAIL] E_BUNDLE_INVALID_PATH: unsafe {label} path `{}`",
+            path.display()
+        ));
+    }
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component);
+        let meta = fs::symlink_metadata(&prefix).map_err(|e| {
+            format!(
+                "[FAIL] E_BUNDLE_IO: failed stat {label} component `{}`: {e}",
+                prefix.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "[FAIL] E_BUNDLE_SYMLINK_FORBIDDEN: symlink `{}` in {label} path is forbidden",
+                prefix.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn read_regular_file_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, String> {
+    reject_symlink_in_path(path, label)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(O_NOFOLLOW_FLAG);
+    }
+    let file = opts.open(path).map_err(|e| {
+        if e.raw_os_error() == Some(40) || e.raw_os_error() == Some(62) {
+            format!(
+                "[FAIL] E_BUNDLE_SYMLINK_FORBIDDEN: symlink refused opening {label} `{}`: {e}",
+                path.display()
+            )
+        } else {
+            format!("[FAIL] Failed opening {label} `{}`: {e}", path.display())
+        }
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("[FAIL] Failed fstat {label} `{}`: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "[FAIL] E_BUNDLE_IO: {label} `{}` is not a regular file",
+            path.display()
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "[FAIL] E_BUNDLE_FILE_TOO_LARGE: {label} `{}` exceeds max allowed size ({} > {max_bytes})",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| format!("[FAIL] Failed reading {label} `{}`: {e}", path.display()))?;
+    if (out.len() as u64) > max_bytes {
+        return Err(format!(
+            "[FAIL] E_BUNDLE_FILE_TOO_LARGE: {label} `{}` grew past max allowed size ({max_bytes})",
+            path.display()
+        ));
+    }
+    Ok(out)
+}
+
+fn reject_duplicate_json_keys(input: &str, label: &str) -> Result<(), String> {
+    struct Scanner<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+        label: &'a str,
+    }
+
+    impl<'a> Scanner<'a> {
+        fn invalid(&self, msg: impl Into<String>) -> String {
+            format!(
+                "[FAIL] E_BUNDLE_INVALID_JSON: {}: {}",
+                self.label,
+                msg.into()
+            )
+        }
+
+        fn dup(&self, key: &str) -> String {
+            format!(
+                "[FAIL] E_BUNDLE_DUPLICATE_JSON_KEY: {}: duplicate JSON key `{key}`",
+                self.label
+            )
+        }
+
+        fn advance_while(&mut self, pred: impl Fn(u8) -> bool) {
+            while self.bytes.get(self.pos).copied().is_some_and(&pred) {
+                self.pos += 1;
+            }
+        }
+
+        fn skip_ws(&mut self) {
+            self.advance_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+        }
+
+        fn consume_if(&mut self, expected: u8) -> bool {
+            if self.bytes.get(self.pos) == Some(&expected) {
+                self.pos += 1;
+                true
+            } else {
+                false
+            }
+        }
+
+        fn expect_byte(&mut self, expected: u8, msg: &str) -> Result<(), String> {
+            if self.consume_if(expected) {
+                Ok(())
+            } else {
+                Err(self.invalid(msg))
+            }
+        }
+
+        fn parse_string(&mut self) -> Result<String, String> {
+            self.expect_byte(b'"', "expected JSON string")?;
+            let mut out = String::new();
+            while let Some(&b) = self.bytes.get(self.pos) {
+                self.pos += 1;
+                match b {
+                    b'"' => return Ok(out),
+                    b'\\' => {
+                        let esc = *self
+                            .bytes
+                            .get(self.pos)
+                            .ok_or_else(|| self.invalid("unterminated escape"))?;
+                        self.pos += 1;
+                        match esc {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'b' => out.push('\u{0008}'),
+                            b'f' => out.push('\u{000C}'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'u' => {
+                                let end = self.pos.saturating_add(4);
+                                let hex_slice = self
+                                    .bytes
+                                    .get(self.pos..end)
+                                    .ok_or_else(|| self.invalid("truncated \\u escape"))?;
+                                self.pos = end;
+                                if !hex_slice.iter().all(u8::is_ascii_hexdigit) {
+                                    return Err(self.invalid("invalid \\u hex escape"));
+                                }
+                                let hex_str = std::str::from_utf8(hex_slice)
+                                    .map_err(|_| self.invalid("non-ASCII \\u escape"))?;
+                                let code = u32::from_str_radix(hex_str, 16)
+                                    .map_err(|_| self.invalid("invalid \\u hex escape"))?;
+                                let ch = char::from_u32(code).ok_or_else(|| {
+                                    self.invalid("invalid unicode scalar in \\u escape")
+                                })?;
+                                out.push(ch);
+                            }
+                            _ => return Err(self.invalid("unsupported JSON escape")),
+                        }
+                    }
+                    c if c < 0x20 => {
+                        return Err(self.invalid("unescaped control character in JSON string"));
+                    }
+                    first => {
+                        if first.is_ascii() {
+                            out.push(first as char);
+                        } else {
+                            let start = self.pos - 1;
+                            let mut end = self.pos;
+                            while end < self.bytes.len() && (self.bytes[end] & 0xC0) == 0x80 {
+                                end += 1;
+                            }
+                            let s = std::str::from_utf8(&self.bytes[start..end])
+                                .map_err(|_| self.invalid("invalid UTF-8"))?;
+                            out.push_str(s);
+                            self.pos = end;
+                        }
+                    }
+                }
+            }
+            Err(self.invalid("unterminated JSON string"))
+        }
+
+        fn scan_delimited_next(&mut self, close: u8, err_msg: &str) -> Result<bool, String> {
+            self.skip_ws();
+            if self.consume_if(b',') {
+                Ok(false)
+            } else if self.consume_if(close) {
+                Ok(true)
+            } else {
+                Err(self.invalid(err_msg))
+            }
+        }
+
+        fn expect_lit(&mut self, lit: &[u8]) -> Result<(), String> {
+            let end = self.pos.saturating_add(lit.len());
+            if self.bytes.get(self.pos..end) == Some(lit) {
+                self.pos = end;
+                Ok(())
+            } else {
+                Err(self.invalid("unexpected JSON literal"))
+            }
+        }
+
+        fn scan_value(&mut self, depth: usize) -> Result<(), String> {
+            if depth > MAX_JSON_SCAN_DEPTH {
+                return Err(self.invalid("JSON nesting depth exceeded"));
+            }
+            self.skip_ws();
+            let &b = self
+                .bytes
+                .get(self.pos)
+                .ok_or_else(|| self.invalid("unexpected EOF in JSON"))?;
+            match b {
+                b'{' => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.consume_if(b'}') {
+                        return Ok(());
+                    }
+                    let mut seen = BTreeSet::new();
+                    loop {
+                        self.skip_ws();
+                        let key = self.parse_string()?;
+                        if !seen.insert(key.clone()) {
+                            return Err(self.dup(&key));
+                        }
+                        self.skip_ws();
+                        self.expect_byte(b':', "expected `:` after JSON key")?;
+                        self.scan_value(depth + 1)?;
+                        if self.scan_delimited_next(b'}', "expected `,` or `}` in JSON object")? {
+                            return Ok(());
+                        }
+                    }
+                }
+                b'[' => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.consume_if(b']') {
+                        return Ok(());
+                    }
+                    loop {
+                        self.scan_value(depth + 1)?;
+                        if self.scan_delimited_next(b']', "expected `,` or `]` in JSON array")? {
+                            return Ok(());
+                        }
+                    }
+                }
+                b'"' => {
+                    let _ = self.parse_string()?;
+                    Ok(())
+                }
+                b't' => self.expect_lit(b"true"),
+                b'f' => self.expect_lit(b"false"),
+                b'n' => self.expect_lit(b"null"),
+                b'-' | b'0'..=b'9' => {
+                    self.advance_while(|nb| {
+                        matches!(nb, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                    });
+                    Ok(())
+                }
+                _ => Err(self.invalid(format!("unexpected JSON token byte 0x{b:02x}"))),
+            }
+        }
+    }
+
+    let mut scanner = Scanner {
+        bytes: input.as_bytes(),
+        pos: 0,
+        label,
+    };
+    scanner.scan_value(0)?;
+    scanner.skip_ws();
+    if scanner.pos != scanner.bytes.len() {
+        return Err(scanner.invalid("trailing bytes after JSON document"));
+    }
+    Ok(())
+}
+
+pub fn parse_json_strict_str(input: &str, label: &str) -> Result<Value, String> {
+    reject_duplicate_json_keys(input, label)?;
+    serde_json::from_str(input)
+        .map_err(|e| format!("[FAIL] E_BUNDLE_INVALID_JSON: {label}: invalid JSON: {e}"))
+}
+
+fn parse_json_strict_bytes(bytes: &[u8], label: &str) -> Result<Value, String> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|e| format!("[FAIL] E_BUNDLE_INVALID_JSON: {label}: invalid UTF-8: {e}"))?;
+    parse_json_strict_str(text, label)
+}
+
+fn validate_bundle_rel_path<'a>(raw: &'a str, label: &str) -> Result<&'a Path, String> {
+    if raw.is_empty() {
+        return Err(format!("[FAIL] E_BUNDLE_INVALID_PATH: empty {label}"));
+    }
+    let p = Path::new(raw);
+    if p.is_absolute()
+        || p.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(format!(
+            "[FAIL] E_BUNDLE_INVALID_PATH: unsafe {label} `{raw}`"
+        ));
+    }
+    Ok(p)
+}
+
+fn decode_hex32_str(hex: &str, label: &str) -> Result<[u8; 32], String> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return Err(format!(
+            "[FAIL] E_BUNDLE_INVALID_HEX: {label} must be 64 lowercase hex chars"
+        ));
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = decode_lower_nibble(bytes[i * 2], label)?;
+        let lo = decode_lower_nibble(bytes[i * 2 + 1], label)?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn decode_lower_nibble(b: u8, label: &str) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        _ => Err(format!(
+            "[FAIL] E_BUNDLE_INVALID_HEX: invalid lowercase hex char in {label}"
+        )),
+    }
+}
+
+pub fn parse_policy_level_json(v: &Value, depth: usize) -> Result<OptionBNoStdLevelAst, String> {
+    if depth > 64 {
+        return Err("[FAIL] E_BUNDLE_POLICY_AST: universe level depth exceeded".to_string());
+    }
+    if let Some(n) = v.as_u64() {
+        if n > MAX_POLICY_UNIVERSE_LEVEL || depth.saturating_add(n as usize) > 64 {
+            return Err(format!(
+                "[FAIL] E_BUNDLE_POLICY_AST: universe level {n} exceeds max {MAX_POLICY_UNIVERSE_LEVEL}"
+            ));
+        }
+        let mut lvl = OptionBNoStdLevelAst::Zero;
+        for _ in 0..n {
+            lvl = OptionBNoStdLevelAst::Succ(Box::new(lvl));
+        }
+        return Ok(lvl);
+    }
+    if let Some(obj) = v.as_object() {
+        if obj.len() != 1 {
+            return Err(
+                "[FAIL] E_BUNDLE_POLICY_AST: universe level object must have exactly one key"
+                    .to_string(),
+            );
+        }
+        if let Some(inner) = obj.get("succ") {
+            return Ok(OptionBNoStdLevelAst::Succ(Box::new(
+                parse_policy_level_json(inner, depth + 1)?,
+            )));
+        }
+        if let Some(p) = obj.get("param").and_then(Value::as_str) {
+            return Ok(OptionBNoStdLevelAst::Param(p.to_string()));
+        }
+        if let Some(arr) = obj.get("max").and_then(Value::as_array) {
+            if arr.len() == 2 {
+                return Ok(OptionBNoStdLevelAst::Max(
+                    Box::new(parse_policy_level_json(&arr[0], depth + 1)?),
+                    Box::new(parse_policy_level_json(&arr[1], depth + 1)?),
+                ));
+            }
+        }
+        if let Some(arr) = obj.get("imax").and_then(Value::as_array) {
+            if arr.len() == 2 {
+                return Ok(OptionBNoStdLevelAst::IMax(
+                    Box::new(parse_policy_level_json(&arr[0], depth + 1)?),
+                    Box::new(parse_policy_level_json(&arr[1], depth + 1)?),
+                ));
+            }
+        }
+    }
+    Err("[FAIL] E_BUNDLE_POLICY_AST: invalid universe level JSON".to_string())
+}
+
+fn require_exact_ast_keys(
+    obj: &serde_json::Map<String, Value>,
+    expected: &[&str],
+    ctx: &str,
+) -> Result<(), String> {
+    if obj.len() != expected.len() || !expected.iter().all(|k| obj.contains_key(*k)) {
+        return Err(format!(
+            "[FAIL] E_BUNDLE_POLICY_AST: ambiguous or unexpected keys in {ctx}; expected exact keys {expected:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn parse_policy_binder_json(
+    inner: &serde_json::Map<String, Value>,
+    label: &str,
+    depth: usize,
+) -> Result<(Box<OptionBNoStdExprAst>, Box<OptionBNoStdExprAst>), String> {
+    if inner.len() != 2 || !inner.contains_key("body") {
+        return Err(format!(
+            "[FAIL] E_BUNDLE_POLICY_AST: {label} must have exact keys (ty|type, body)"
+        ));
+    }
+    let ty_val = match (inner.get("ty"), inner.get("type")) {
+        (Some(v), None) | (None, Some(v)) => v,
+        _ => {
+            return Err(format!(
+                "[FAIL] E_BUNDLE_POLICY_AST: {label} must specify exactly one of `ty` or `type`"
+            ));
+        }
+    };
+    let body_val = &inner["body"];
+    Ok((
+        Box::new(parse_policy_stmt_ast_json(ty_val, depth + 1)?),
+        Box::new(parse_policy_stmt_ast_json(body_val, depth + 1)?),
+    ))
+}
+
+pub fn parse_policy_stmt_ast_json(v: &Value, depth: usize) -> Result<OptionBNoStdExprAst, String> {
+    if depth > 64 {
+        return Err("[FAIL] E_BUNDLE_POLICY_AST: statement AST depth exceeded".to_string());
+    }
+    let Some(obj) = v.as_object() else {
+        return Err(
+            "[FAIL] E_BUNDLE_POLICY_AST: statement AST node must be a JSON object".to_string(),
+        );
+    };
+    if obj.contains_key("const") {
+        let Some(c) = obj.get("const").and_then(Value::as_str) else {
+            return Err("[FAIL] E_BUNDLE_POLICY_AST: const value must be a string".to_string());
+        };
+        if obj.len() == 1 {
+            return Ok(OptionBNoStdExprAst::Const(c.to_string()));
+        }
+        require_exact_ast_keys(obj, &["const", "levels"], "const statement AST")?;
+        let Some(lvls) = obj.get("levels").and_then(Value::as_array) else {
+            return Err("[FAIL] E_BUNDLE_POLICY_AST: const levels must be an array".to_string());
+        };
+        let mut parsed = Vec::with_capacity(lvls.len());
+        for lv in lvls {
+            parsed.push(parse_policy_level_json(lv, depth + 1)?);
+        }
+        return Ok(OptionBNoStdExprAst::ConstLevels(c.to_string(), parsed));
+    }
+    if obj.len() != 1 {
+        return Err(format!(
+            "[FAIL] E_BUNDLE_POLICY_AST: ambiguous statement AST object with {} keys",
+            obj.len()
+        ));
+    }
+    if let Some(app_v) = obj.get("app") {
+        let Some(app) = app_v.as_object() else {
+            return Err("[FAIL] E_BUNDLE_POLICY_AST: app must be an object".to_string());
+        };
+        require_exact_ast_keys(app, &["fn", "arg"], "app statement AST")?;
+        return Ok(OptionBNoStdExprAst::App(
+            Box::new(parse_policy_stmt_ast_json(&app["fn"], depth + 1)?),
+            Box::new(parse_policy_stmt_ast_json(&app["arg"], depth + 1)?),
+        ));
+    }
+    if let Some(n_v) = obj.get("bvar") {
+        let Some(n) = n_v.as_u64() else {
+            return Err("[FAIL] E_BUNDLE_POLICY_AST: bvar must be an unsigned integer".to_string());
+        };
+        return Ok(OptionBNoStdExprAst::BVar(n));
+    }
+    if let Some(n_v) = obj.get("sort") {
+        let Some(n) = n_v.as_u64() else {
+            return Err("[FAIL] E_BUNDLE_POLICY_AST: sort must be an unsigned integer".to_string());
+        };
+        if n > MAX_POLICY_UNIVERSE_LEVEL {
+            return Err(format!(
+                "[FAIL] E_BUNDLE_POLICY_AST: sort level {n} exceeds max {MAX_POLICY_UNIVERSE_LEVEL}"
+            ));
+        }
+        return Ok(OptionBNoStdExprAst::Sort(n));
+    }
+    if let Some(s_v) = obj.get("nat") {
+        let Some(s) = s_v.as_str() else {
+            return Err("[FAIL] E_BUNDLE_POLICY_AST: nat must be a string".to_string());
+        };
+        return Ok(OptionBNoStdExprAst::NatVal(s.to_string()));
+    }
+    if let Some(s_v) = obj.get("str") {
+        let Some(s) = s_v.as_str() else {
+            return Err("[FAIL] E_BUNDLE_POLICY_AST: str must be a string".to_string());
+        };
+        return Ok(OptionBNoStdExprAst::StrVal(s.to_string()));
+    }
+    if let Some(lam_v) = obj.get("lam") {
+        let Some(lam) = lam_v.as_object() else {
+            return Err("[FAIL] E_BUNDLE_POLICY_AST: lam must be an object".to_string());
+        };
+        let (ty, body) = parse_policy_binder_json(lam, "lam", depth)?;
+        return Ok(OptionBNoStdExprAst::Lam { ty, body });
+    }
+    if let Some(fa_v) = obj.get("forall") {
+        let Some(fa) = fa_v.as_object() else {
+            return Err("[FAIL] E_BUNDLE_POLICY_AST: forall must be an object".to_string());
+        };
+        let (ty, body) = parse_policy_binder_json(fa, "forall", depth)?;
+        return Ok(OptionBNoStdExprAst::ForallE { ty, body });
+    }
+    if let Some(let_v) = obj.get("let") {
+        let Some(le) = let_v.as_object() else {
+            return Err("[FAIL] E_BUNDLE_POLICY_AST: let must be an object".to_string());
+        };
+        require_exact_ast_keys(le, &["ty", "val", "body"], "let statement AST")?;
+        return Ok(OptionBNoStdExprAst::LetE {
+            ty: Box::new(parse_policy_stmt_ast_json(&le["ty"], depth + 1)?),
+            val: Box::new(parse_policy_stmt_ast_json(&le["val"], depth + 1)?),
+            body: Box::new(parse_policy_stmt_ast_json(&le["body"], depth + 1)?),
+        });
+    }
+    if let Some(proj_v) = obj.get("proj") {
+        let Some(pr) = proj_v.as_object() else {
+            return Err("[FAIL] E_BUNDLE_POLICY_AST: proj must be an object".to_string());
+        };
+        require_exact_ast_keys(
+            pr,
+            &["type_name", "idx", "struct_expr"],
+            "proj statement AST",
+        )?;
+        let Some(type_name) = pr["type_name"].as_str() else {
+            return Err("[FAIL] E_BUNDLE_POLICY_AST: proj.type_name must be a string".to_string());
+        };
+        let Some(idx) = pr["idx"].as_u64() else {
+            return Err(
+                "[FAIL] E_BUNDLE_POLICY_AST: proj.idx must be an unsigned integer".to_string(),
+            );
+        };
+        return Ok(OptionBNoStdExprAst::Proj {
+            type_name: type_name.to_string(),
+            idx,
+            struct_expr: Box::new(parse_policy_stmt_ast_json(&pr["struct_expr"], depth + 1)?),
+        });
+    }
+    Err(format!(
+        "[FAIL] E_BUNDLE_POLICY_AST: unsupported statement AST node: {v}"
+    ))
+}
+
+fn parse_policy_code_layout(raw: &str) -> Result<ByteListLayout, String> {
+    match raw {
+        "flat_u8" => Ok(ByteListLayout::FlatU8),
+        "chunked_list_u8" => Ok(ByteListLayout::ChunkedListU8),
+        other => Err(format!(
+            "[FAIL] E_BUNDLE_POLICY_LAYOUT: unsupported code_layout `{other}`"
+        )),
+    }
+}
+
+/// Compute exact uncovered `.text` bytes outside the interval union of all symbol spans in
+/// `NpkgV3StructuralView` (matching `witness_verify_core::compute_uncovered_span_bytes`).
+fn compute_uncovered_text_bytes(view: &NpkgV3StructuralView<'_>) -> u64 {
+    let len = view.exec_text_len();
+    let mut spans: Vec<(u32, u32)> = view
+        .symbols()
+        .iter()
+        .map(|s| (s.exec_offset(), s.size_bytes()))
+        .collect();
+    spans.sort_unstable();
+    let mut covered: u64 = 0;
+    let mut hi: u64 = 0;
+    for (o_u32, sz_u32) in spans {
+        let o = u64::from(o_u32);
+        let sz = u64::from(sz_u32);
+        let a = o.min(len);
+        let e = a.saturating_add(sz).min(len);
+        let start = a.max(hi);
+        if e > start {
+            covered = covered.saturating_add(e - start);
+        }
+        if e > hi {
+            hi = e;
+        }
+    }
+    len.saturating_sub(covered)
+}
+
+struct DropInPolicySymbol {
+    stmt_ast: OptionBNoStdExprAst,
+    code_def: String,
+    code_layout: ByteListLayout,
+    meaning_closure_blake3: [u8; 32],
+    bytearray_ref: Option<DropInByteArrayRefSpec>,
+}
+
+struct DropInByteArrayRefSpec {
+    nld1_rel_path: String,
+    code_def: String,
+    target_root: String,
+    stmt_ast: OptionBNoStdExprAst,
+    meaning_closure_blake3: [u8; 32],
+}
+
+fn parse_dropin_policy_symbols(
+    policy_val: &Value,
+) -> Result<BTreeMap<(String, String), DropInPolicySymbol>, String> {
+    if policy_val.get("schema").and_then(Value::as_str) != Some("noble-npkg-v3-admission-policy/v1")
+    {
+        return Err(
+            "[FAIL] E_ADMISSION_POLICY_INVALID: pins/admission-policy.json schema must be noble-npkg-v3-admission-policy/v1"
+                .to_string(),
+        );
+    }
+    let syms = policy_val
+        .get("symbols")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .ok_or_else(|| {
+            "[FAIL] E_ADMISSION_POLICY_INVALID: pins/admission-policy.json must have non-empty symbols"
+                .to_string()
+        })?;
+    let mut out = BTreeMap::new();
+    for entry in syms {
+        let isa = entry
+            .get("isa_profile")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                "[FAIL] E_ADMISSION_POLICY_INVALID: symbol missing isa_profile".to_string()
+            })?;
+        let sym = entry.get("symbol").and_then(Value::as_str).ok_or_else(|| {
+            "[FAIL] E_ADMISSION_POLICY_INVALID: symbol missing symbol".to_string()
+        })?;
+        let code_def = entry
+            .get("code_def")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                "[FAIL] E_ADMISSION_POLICY_INVALID: symbol missing code_def".to_string()
+            })?;
+        let layout_str = entry
+            .get("code_layout")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                "[FAIL] E_ADMISSION_POLICY_INVALID: symbol missing code_layout".to_string()
+            })?;
+        let mc_hex = entry
+            .get("meaning_closure_blake3")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                "[FAIL] E_ADMISSION_POLICY_INVALID: symbol missing meaning_closure_blake3"
+                    .to_string()
+            })?;
+        let stmt_val = entry.get("expected_statement").ok_or_else(|| {
+            "[FAIL] E_ADMISSION_POLICY_INVALID: symbol missing expected_statement".to_string()
+        })?;
+        let bytearray_ref = if let Some(br) = entry.get("bytearray_ref").and_then(Value::as_object)
+        {
+            let rel = br
+                .get("nld1_rel_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    "[FAIL] E_ADMISSION_POLICY_INVALID: bytearray_ref missing nld1_rel_path"
+                        .to_string()
+                })?;
+            let br_cdef = br.get("code_def").and_then(Value::as_str).ok_or_else(|| {
+                "[FAIL] E_ADMISSION_POLICY_INVALID: bytearray_ref missing code_def".to_string()
+            })?;
+            let br_root = br
+                .get("target_root")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    "[FAIL] E_ADMISSION_POLICY_INVALID: bytearray_ref missing target_root"
+                        .to_string()
+                })?;
+            let br_mc = br
+                .get("meaning_closure_blake3")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    "[FAIL] E_ADMISSION_POLICY_INVALID: bytearray_ref missing meaning_closure_blake3"
+                        .to_string()
+                })?;
+            let br_stmt = br.get("expected_statement").ok_or_else(|| {
+                "[FAIL] E_ADMISSION_POLICY_INVALID: bytearray_ref missing expected_statement"
+                    .to_string()
+            })?;
+            Some(DropInByteArrayRefSpec {
+                nld1_rel_path: rel.to_string(),
+                code_def: br_cdef.to_string(),
+                target_root: br_root.to_string(),
+                stmt_ast: parse_policy_stmt_ast_json(br_stmt, 0)?,
+                meaning_closure_blake3: decode_hex32_str(
+                    br_mc,
+                    "bytearray_ref.meaning_closure_blake3",
+                )?,
+            })
+        } else {
+            None
+        };
+        let key = (isa.to_string(), sym.to_string());
+        if out.contains_key(&key) {
+            return Err(format!(
+                "[FAIL] E_ADMISSION_POLICY_INVALID: duplicate policy entry ({isa}, {sym})"
+            ));
+        }
+        out.insert(
+            key,
+            DropInPolicySymbol {
+                stmt_ast: parse_policy_stmt_ast_json(stmt_val, 0)?,
+                code_def: code_def.to_string(),
+                code_layout: parse_policy_code_layout(layout_str)?,
+                meaning_closure_blake3: decode_hex32_str(mc_hex, "meaning_closure_blake3")?,
+                bytearray_ref,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn verify_dropin_pinned_spec_manifest(
+    paths: &BundlePaths,
+    npkg_bytes: &[u8],
+    view: &NpkgV3StructuralView<'_>,
+) -> Result<Value, String> {
+    if !paths.dropin_pinned_spec.is_file() {
+        return Err(format!(
+            "[FAIL] E_KEYLESS_PINS_REQUIRED: missing {}",
+            paths.dropin_pinned_spec.display()
+        ));
+    }
+    let raw = read_regular_file_bounded(
+        &paths.dropin_pinned_spec,
+        MAX_BUNDLE_FILE_BYTES,
+        "pins/pinned-spec-manifest.json",
+    )?;
+    let val = parse_json_strict_bytes(&raw, "pins/pinned-spec-manifest.json")?;
+    if val.get("schema").and_then(Value::as_str) != Some("noble-pinned-spec-manifest/v2") {
+        return Err(
+            "[FAIL] E_KEYLESS_PINS_INVALID: pins/pinned-spec-manifest.json schema must be noble-pinned-spec-manifest/v2"
+                .to_string(),
+        );
+    }
+    let actual_npkg = encode_hex(blake3::hash(npkg_bytes).as_bytes());
+    let actual_spec = encode_hex(view.spec_id());
+    let actual_contract = encode_hex(view.contract_id());
+    let actual_abi = encode_hex(view.abi_id());
+    let actual_exec = encode_hex(view.exec_text_blake3());
+    let actual_art = encode_hex(view.artifact_blake3());
+    let actual_proof_table = encode_hex(view.proof_table_blake3());
+    for (field, actual) in [
+        ("expected_npkg_blake3", actual_npkg.as_str()),
+        ("expected_spec_id", actual_spec.as_str()),
+        ("expected_contract_id", actual_contract.as_str()),
+        ("expected_abi_id", actual_abi.as_str()),
+        ("expected_exec_text_blake3", actual_exec.as_str()),
+        ("expected_artifact_blake3", actual_art.as_str()),
+        ("expected_proof_table_blake3", actual_proof_table.as_str()),
+    ] {
+        let pinned = val.get(field).and_then(Value::as_str).ok_or_else(|| {
+            format!("[FAIL] E_KEYLESS_PINS_INVALID: missing `{field}` in pinned-spec-manifest.json")
+        })?;
+        let _ = decode_hex32_str(pinned, field)?;
+        if pinned != actual {
+            return Err(format!(
+                "[FAIL] E_KEYLESS_PIN_MISMATCH: {field} mismatch (expected {pinned}, got {actual})"
+            ));
+        }
+    }
+    Ok(val)
+}
+
+fn check_dropin_pack_flag_compatibility(opts: &VerifyBundleOptions) -> Result<(), String> {
+    if opts.run_unadmitted_demo {
+        return Err(
+            "[FAIL] E_VERIFY_BUNDLE_POLICY_CONFLICT: --run-unadmitted-demo is only for legacy bundles without pins/admission-policy.json"
+                .to_string(),
+        );
+    }
+    if opts.auth_mode != BundleAuthMode::DevCiDefault
+        || opts.crypto_policy_json.is_some()
+        || opts.parse_policy_json.is_some()
+        || !matches!(
+            opts.replay_kernel_mode,
+            BundleReplayKernelMode::SingleKernelNoStd
+        )
+    {
+        return Err(
+            "[FAIL] E_VERIFY_BUNDLE_POLICY_CONFLICT: drop-in pack verification cannot silently \
+             ignore caller-supplied --pubkey/--crypto-pins/--parse-pins/--crypto-policy/\
+             --parse-policy/--require-con-ron flags"
+                .to_string(),
+        );
+    }
+    if opts.require_admitted {
+        return Err(
+            "[FAIL] E_BUNDLE_NOT_ADMITTED: drop-in packs carry Eq c c code-digest bindings only \
+             (evidence_tier=CODE_DIGEST_BOUND_ONLY, admitted=false, spec_verified=false) and \
+             cannot satisfy --require-admitted"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn run_verify_dropin_pack_bundle(
+    paths: &BundlePaths,
+    opts: &VerifyBundleOptions,
+) -> Result<VerifyBundleSummary, String> {
+    check_dropin_pack_flag_compatibility(opts)?;
+    let base_closure_pin = opts
+        .base_closure_blake3
+        .clone()
+        .or_else(|| {
+            env::var("NOBLE_BASE_CLOSURE_BLAKE3")
+                .ok()
+                .filter(|v| !v.is_empty())
+        })
+        .ok_or_else(|| {
+            "[FAIL] E_NPKG_V3_BASE_CLOSURE_PIN_REQUIRED: drop-in pack verification refuses \
+             unpinned proofs/base-checkpoint.ndjson; pass explicit --base-closure-blake3 <64-hex> \
+             (or NOBLE_BASE_CLOSURE_BLAKE3)"
+                .to_string()
+        })?;
+    let _ = decode_hex32_str(&base_closure_pin, "base_closure_blake3")?;
+
+    let started = Instant::now();
+    let manifest_raw = read_regular_file_bounded(
+        &paths.dropin_manifest,
+        MAX_BUNDLE_FILE_BYTES,
+        "manifest.json",
+    )?;
+    let manifest_val = parse_json_strict_bytes(&manifest_raw, "manifest.json")?;
+    if manifest_val
+        .get("execution_admitted")
+        .and_then(Value::as_bool)
+        != Some(false)
+    {
+        return Err(
+            "[FAIL] E_DROPIN_MANIFEST_FORGED_ADMISSION: manifest.json must pin execution_admitted=false"
+                .to_string(),
+        );
+    }
+    let npkg_rel_str = manifest_val
+        .get("npkg_filename")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            manifest_val
+                .get("package_name")
+                .and_then(Value::as_str)
+                .map(|_| "")
+        })
+        .ok_or_else(|| {
+            "[FAIL] E_DROPIN_MANIFEST_INVALID: manifest.json missing npkg_filename/package_name"
+                .to_string()
+        })?;
+    let npkg_rel_owned = if npkg_rel_str.is_empty() {
+        let pkg = manifest_val
+            .get("package_name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "[FAIL] E_DROPIN_MANIFEST_INVALID: missing package_name".to_string())?;
+        format!("{pkg}.npkg")
+    } else {
+        npkg_rel_str.to_string()
+    };
+    let npkg_path = paths
+        .bundle_dir
+        .join(validate_bundle_rel_path(&npkg_rel_owned, "npkg_filename")?);
+    let npkg_bytes = read_regular_file_bounded(&npkg_path, MAX_BUNDLE_FILE_BYTES, &npkg_rel_owned)?;
+    let view = verify_npkg_v3_structural_bytes(&npkg_bytes).map_err(|e| {
+        format!(
+            "[FAIL] E_NPKG_V3_STRUCTURAL_INVALID: {} failed structural verification: {e}",
+            npkg_path.display()
+        )
+    })?;
+    let pins_val = verify_dropin_pinned_spec_manifest(paths, &npkg_bytes, &view)?;
+
+    let policy_raw = read_regular_file_bounded(
+        &paths.unified_admission_policy,
+        MAX_BUNDLE_FILE_BYTES,
+        "pins/admission-policy.json",
+    )?;
+    let policy_val = parse_json_strict_bytes(&policy_raw, "pins/admission-policy.json")?;
+    let sym_policies = parse_dropin_policy_symbols(&policy_val)?;
+    if sym_policies.len() != view.proof_entries().len() {
+        return Err(format!(
+            "[FAIL] E_ADMISSION_POLICY_INVALID: policy symbol count {} != .npkg proof_entries count {}",
+            sym_policies.len(),
+            view.proof_entries().len()
+        ));
+    }
+
+    let base_path = discover_base_ndjson(opts.base_ndjson.as_deref(), &paths.proofs_dir)
+        .ok_or_else(|| {
+            "[FAIL] E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT: missing proofs/base-checkpoint.ndjson"
+                .to_string()
+        })?;
+    let base_bytes = read_regular_file_bounded(
+        &base_path,
+        MAX_BUNDLE_FILE_BYTES,
+        "proofs/base-checkpoint.ndjson",
+    )?;
+    let limits = KernelCheckLimits {
+        max_steps: 50_000_000,
+        max_depth: 4096,
+        max_expr_nodes: 4_000_000,
+        max_decls: 100_000,
+    };
+    let checkpoint = checkpoint_base_env(
+        &base_bytes,
+        BaseCheckpointRoots::AllDeclsInDag,
+        64 * 1024 * 1024,
+        &limits,
+    )
+    .map_err(|e| format!("[FAIL] E_BASE_CHECKPOINT_INVALID: {}", e.message))?;
+    let actual_pin = encode_hex(&checkpoint.closure_blake3());
+    if actual_pin != base_closure_pin {
+        return Err(format!(
+            "[FAIL] E_NPKG_V3_BASE_CLOSURE_MISMATCH: expected {base_closure_pin}, got {actual_pin}"
+        ));
+    }
+    if let Some(pins_base) = pins_val.get("base_closure_blake3").and_then(Value::as_str) {
+        if pins_base != base_closure_pin {
+            return Err(format!(
+                "[FAIL] E_NPKG_V3_BASE_CLOSURE_MISMATCH: pinned-spec-manifest base_closure_blake3 {pins_base} != {base_closure_pin}"
+            ));
+        }
+    }
+    if let Some(pol_base) = policy_val
+        .get("base_closure_blake3")
+        .and_then(Value::as_str)
+    {
+        if pol_base != base_closure_pin {
+            return Err(format!(
+                "[FAIL] E_NPKG_V3_BASE_CLOSURE_MISMATCH: admission-policy base_closure_blake3 {pol_base} != {base_closure_pin}"
+            ));
+        }
+    }
+
+    let kernel = NoStdLeanKernel::new();
+    let mut bref_verified_count = 0usize;
+    let mut max_bref_steps = 0u64;
+    for pe in view.proof_entries() {
+        let key = (
+            pe.isa_profile().as_str().to_string(),
+            pe.symbol_name().to_string(),
+        );
+        let Some(sp) = sym_policies.get(&key) else {
+            return Err(format!(
+                "[FAIL] E_NPKG_V3_UNBOUND_STATEMENT: missing admission policy entry for ({}, {})",
+                key.0, key.1
+            ));
+        };
+        let mut dpol = DeltaVerifyPolicy::for_target_root(pe.target_root());
+        dpol.expected_statement = Some(sp.stmt_ast.clone());
+        dpol.limits = limits;
+        let binding = DeltaCodeBinding {
+            code_def: sp.code_def.clone(),
+            code_layout: sp.code_layout,
+            meaning_closure_blake3: sp.meaning_closure_blake3,
+        };
+        kernel
+            .verify_binary_delta_export_with_code_binding(
+                &checkpoint,
+                pe.nld1_slice(),
+                &dpol,
+                &binding,
+                pe.rx_bytes(),
+            )
+            .map_err(|e| {
+                format!(
+                    "[FAIL] E_NPKG_V3_CODE_BINDING_MISMATCH: symbol ({}, {}) failed code-bound replay: {}: {}",
+                    key.0, key.1, e.code, e.message
+                )
+            })?;
+
+        if let Some(br) = &sp.bytearray_ref {
+            let br_path = paths.bundle_dir.join(validate_bundle_rel_path(
+                &br.nld1_rel_path,
+                "bytearray_ref.nld1_rel_path",
+            )?);
+            let br_nld1 =
+                read_regular_file_bounded(&br_path, MAX_BUNDLE_FILE_BYTES, &br.nld1_rel_path)?;
+            let mut br_pol = DeltaVerifyPolicy::for_target_root(br.target_root.as_str());
+            br_pol.expected_statement = Some(br.stmt_ast.clone());
+            br_pol.limits = limits;
+            let br_rep = kernel
+                .verify_binary_delta_export_with_bytearray_ref(
+                    &checkpoint,
+                    &br_nld1,
+                    &br_pol,
+                    br.code_def.clone(),
+                    br.meaning_closure_blake3,
+                    pe.rx_bytes(),
+                )
+                .map_err(|e| {
+                    format!(
+                        "[FAIL] E_BYTEARRAY_REF_REPLAY_FAILED: symbol ({}, {}) failed O(1) ByteArrayRef replay: {}: {}",
+                        key.0, key.1, e.code, e.message
+                    )
+                })?;
+            if br_rep.steps_used() >= BYTEARRAY_REF_MAX_CIC_STEPS {
+                return Err(format!(
+                    "[FAIL] E_BYTEARRAY_REF_STEP_BUDGET: symbol ({}, {}) used {} CIC steps (>= {})",
+                    key.0,
+                    key.1,
+                    br_rep.steps_used(),
+                    BYTEARRAY_REF_MAX_CIC_STEPS
+                ));
+            }
+            max_bref_steps = max_bref_steps.max(br_rep.steps_used());
+            bref_verified_count = bref_verified_count.saturating_add(1);
+        }
+    }
+
+    // Live 1-bit tamper check on cloned exec_text bytes: structural verification MUST fail closed.
+    let mut tampered = npkg_bytes.clone();
+    let exec_off = usize::try_from(view.exec_text_off()).unwrap_or(0);
+    if exec_off < tampered.len() {
+        tampered[exec_off] ^= 0x01;
+        if verify_npkg_v3_structural_bytes(&tampered).is_ok() {
+            return Err(
+                "[FAIL] SECURITY FAILURE: 1-bit tampered drop-in .npkg v3 passed structural verification!"
+                    .to_string(),
+            );
+        }
+    }
+
+    let uncovered_text_bytes = compute_uncovered_text_bytes(&view);
+    let elapsed_secs = started.elapsed().as_secs();
+    println!("=== Noble Drop-In Pack Code-Digest Verification (CODE_DIGEST_BOUND_ONLY) ===");
+    println!("Bundle: {}", paths.bundle_dir.display());
+    println!(
+        concat!(
+            "[PASS] {} admitted=false spec_verified=false evidence_tier=CODE_DIGEST_BOUND_ONLY ",
+            "symbols={} bytearray_ref_verified={} max_bref_cic_steps={} uncovered_text_bytes={}"
+        ),
+        npkg_rel_owned,
+        view.proof_entries().len(),
+        bref_verified_count,
+        max_bref_steps,
+        uncovered_text_bytes
+    );
+    let npkg_b3 = encode_hex(blake3::hash(&npkg_bytes).as_bytes());
+    let abi_b3 = encode_hex(view.abi_id());
+    let spec_b3 = encode_hex(view.spec_id());
+    let host_isa = view.proof_entries().first().map_or_else(
+        || "x86_64-baseline".to_string(),
+        |pe| pe.isa_profile().as_str().to_string(),
+    );
+    Ok(VerifyBundleSummary {
+        bundle_dir: path_arg(&paths.bundle_dir),
+        mode: "dropin_code_digest_bound_only",
+        auth_mode: AUTH_MODE_PINNED_SPEC_ZERO_KEY,
+        admitted: false,
+        spec_verified: false,
+        bytearray_ref_verified_symbols: bref_verified_count,
+        independent_kernel_verified: false,
+        run_unadmitted_demo: false,
+        crypto_npkg_blake3: npkg_b3,
+        crypto_abi_id: abi_b3,
+        crypto_exec_text_len: view.exec_text_len(),
+        crypto_uncovered_text_bytes: uncovered_text_bytes,
+        parse_npkg_blake3: String::new(),
+        parse_exec_text_len: 0,
+        parse_uncovered_text_bytes: 0,
+        fat_host_selected_isa: host_isa,
+        fat_spec_id: spec_b3,
+        elapsed_secs,
+        gates_passed: 6,
+    })
 }
 
 fn resolve_base_closure_pin(opts: &VerifyBundleOptions, is_live_mode: bool) -> Option<String> {
@@ -2156,6 +3437,12 @@ fn resolve_base_closure_pin(opts: &VerifyBundleOptions, is_live_mode: bool) -> O
 pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSummary, String> {
     validate_verify_bundle_option_flags(opts)?;
     let paths = BundlePaths::from_dir(resolve_bundle_dir(opts.bundle_dir.as_deref())?);
+    if !opts.allow_unreplayed_auth_only
+        && !paths.crypto_npkg.exists()
+        && paths.unified_admission_policy.is_file()
+    {
+        return run_verify_dropin_pack_bundle(&paths, opts);
+    }
     let mode = if opts.allow_unreplayed_auth_only {
         ReplayCheckMode::UnreplayedAuthOnly
     } else if opts.require_admitted {

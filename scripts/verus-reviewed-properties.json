@@ -4668,6 +4668,46 @@
       "sha256": "19956d4e079ac1bbf7d5e493138600d8ba16af1be6a0e839f73ac42df3d58499",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_kernel_exec_core.rs"
     },
+    "lib::tcb_parsers::cic_soundness_core::CIC_SOUNDNESS_MAX_ENV_DECLS": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const CIC_SOUNDNESS_MAX_ENV_DECLS: usize = 1_048_576usize;",
+      "sha256": "7fa619d168f94a564883154a56996d81c68cb4822bd7c3c5962cb62ddec09e76",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::CIC_SOUNDNESS_MAX_LEVEL_NODES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const CIC_SOUNDNESS_MAX_LEVEL_NODES: usize = 65usize;",
+      "sha256": "2076718fa91737730fb9a2a86844eb5c54364a3c92b509f3a9726d9762366670",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::CIC_SOUNDNESS_MAX_STRUCT_FUEL": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const CIC_SOUNDNESS_MAX_STRUCT_FUEL: u32 = 32u32;",
+      "sha256": "303fd5dfab0c33fa2efc36af5f01730bf777fea099c392e7f413b3d6e72041f9",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::CIC_SOUNDNESS_MAX_UNIV_DEPTH": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const CIC_SOUNDNESS_MAX_UNIV_DEPTH: u32 = 64u32;",
+      "sha256": "76dff5b9fc3b158fadd74fe96b026ff519e972a8fcebc6ddb66b1cf38e68782b",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::CIC_SOUNDNESS_PERMITTED_AXIOM_MASK": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const CIC_SOUNDNESS_PERMITTED_AXIOM_MASK: u32 = 0x07u32;",
+      "sha256": "8b56fa3d2f5f8164b1e3a917662972bfd422a6d1fe4db88725905893fe4c3b3f",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
     "lib::tcb_parsers::cic_typecheck_core::CIC_MAX_DELTA_CLOSURE": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
@@ -36469,6 +36509,472 @@
       "sha256": "c361de6b83a5deb31250ec60a50ba01c110804d7c8974c8ad95a7b3222a78b1a",
       "signature": "pub proof fn lemma_cic_scc_non_ind_self_cycle_rejected(rep: u32)",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_kernel_exec_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::CicSoundnessError::error_code": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "ab7e05557e2c42df39a7e4d5771bcbea4aec0421c49b209fa4d1c1c7662f7207",
+      "signature": "pub const fn error_code(self) -> &'static str",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::VerifiedCicByteArrayAdmissionWitness::bytearray_ref_bound": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_ba_admit_witness_bound(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "2e0acf7f5e4a4b9510a69886f0e51a1c98cc13da8b00b5761c5082a7f59098bf",
+      "signature": "pub const fn bytearray_ref_bound(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::VerifiedCicByteArrayAdmissionWitness::code_digest": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_ba_admit_witness_code_digest(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "593dbb64b3e6a3ede4d06b67d367b79a06d24b5e473d6ec76eaa09d883a9b590",
+      "signature": "pub const fn code_digest(&self) -> [u8; 32]",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::VerifiedCicByteArrayAdmissionWitness::code_len": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_ba_admit_witness_code_len(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "32a8ca7dbea3ee490fa1969fe0963fc227507088cd37fb33723d8350336256bb",
+      "signature": "pub const fn code_len(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::VerifiedCicByteArrayAdmissionWitness::observed_axiom_mask": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_ba_admit_witness_axiom_mask(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "06d1533ea1a7fd88beb943662cdaf64449626423a227c480cffc10c95b534f48",
+      "signature": "pub const fn observed_axiom_mask(&self) -> u32",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::VerifiedCicByteArrayAdmissionWitness::root_is_monomorphic_thm": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_ba_admit_witness_mono_thm(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "90598d6111391d3f1607b1994ad00542f4315b2780131788ec860ad9315af075",
+      "signature": "pub const fn root_is_monomorphic_thm(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::VerifiedEnvExtensionWitness::base_len": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_env_ext_witness_base_len(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "472662697570ea647a880a808801758e83d42a3e40cc76a3540476720761cc69",
+      "signature": "pub const fn base_len(&self) -> usize",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::VerifiedEnvExtensionWitness::fresh_decl_id": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_env_ext_witness_fresh_id(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "a774992682c872772a7ee229dce1d378ad6dc32a0534de8e709dea1dc59a50a1",
+      "signature": "pub const fn fresh_decl_id(&self) -> u32",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::VerifiedEnvExtensionWitness::new_len": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_env_ext_witness_new_len(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "781081b5042c99348e5606e9e8672f21555fed98af1980d29b85fda66120b1bb",
+      "signature": "pub const fn new_len(&self) -> usize",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::VerifiedPiAppWitness::arg_expr_id": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_pi_app_witness_arg_id(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "453fcb7a510975274e15b2f8e0ba43b5998de34b736cca689947a18fe00dc049",
+      "signature": "pub const fn arg_expr_id(&self) -> u32",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::VerifiedPiAppWitness::arg_ty_id": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_pi_app_witness_arg_ty(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "4ac527e3331e971f74500a1f42d77e8d223ae191d3d5b1c30e1e346bbcacd2e3",
+      "signature": "pub const fn arg_ty_id(&self) -> u32",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::VerifiedPiAppWitness::fn_expr_id": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_pi_app_witness_fn_id(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "68776c9aa9d0705f19d435db03b494edb9da7ece93e84c606f69a6746f85d909",
+      "signature": "pub const fn fn_expr_id(&self) -> u32",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::VerifiedPiAppWitness::pi_dom_ty_id": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_pi_app_witness_dom_ty(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "9210638357a17429597f8e3287f132ae72dc2548482fe13431141c56fec5efd6",
+      "signature": "pub const fn pi_dom_ty_id(&self) -> u32",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::VerifiedPiAppWitness::subst_cod_ty_id": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_pi_app_witness_subst_cod_ty(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "ed6b96cfb16f94b454c98d04263dad5376e4ef984a2dee648365384b2fd8ca68",
+      "signature": "pub const fn subst_cod_ty_id(&self) -> u32",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::check_env_fresh_extension": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> ( base_decl_ids@.len() < CIC_SOUNDNESS_MAX_ENV_DECLS && spec_decl_id_fresh_in_slice(base_decl_ids@, fresh_decl_id) ), match res { Ok(w) => { base_decl_ids@.len() < CIC_SOUNDNESS_MAX_ENV_DECLS && spec_decl_id_fresh_in_slice(base_decl_ids@, fresh_decl_id) && spec_env_ext_witness_base_len(w) == base_decl_ids@.len() && spec_env_ext_witness_fresh_id(w) == fresh_decl_id && spec_env_ext_witness_new_len(w) == base_decl_ids@.len() + 1 }, Err(e) => { e == CicSoundnessError::EnvTooLarge || e == CicSoundnessError::EnvShadowsExistingDecl }, } ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "bee0b0e0fb96bb680332f3630ecaefc10dae25f1abc8fdf42522a7d92016a622",
+      "signature": "pub fn check_env_fresh_extension( base_decl_ids: &[u32], fresh_decl_id: u32, ) -> Result<VerifiedEnvExtensionWitness, CicSoundnessError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::check_pi_app_domain_match": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_pi_app_domain_match_valid(exprs@, inp), match res { Ok(w) => { spec_pi_app_domain_match_valid(exprs@, inp) && spec_pi_app_witness_fn_id(w) == inp.fn_expr_id && spec_pi_app_witness_arg_id(w) == inp.arg_expr_id && spec_pi_app_witness_dom_ty(w) == exprs@[inp.fn_ty_id as int].a && spec_pi_app_witness_arg_ty(w) == inp.arg_ty_id && spec_pi_app_witness_subst_cod_ty(w) == inp.subst_cod_ty_id }, Err(e) => { !spec_pi_app_domain_match_valid(exprs@, inp) && (e == CicSoundnessError::NotPiType || e == CicSoundnessError::PiDomainMismatch || e == CicSoundnessError::CodomainSubstInvalid || e == CicSoundnessError::CodomainSortInvalid) }, } ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b72c5352852577649706a736acbbe45f18d30d14011ca261efb8ffa598773e79",
+      "signature": "pub fn check_pi_app_domain_match( exprs: &[CicExprNode], inp: PiAppCheckInput, ) -> Result<VerifiedPiAppWitness, CicSoundnessError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::check_univ_strict_succ_and_imax": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures match res { Ok(imax_val) => { spec_level_dag_wf(levels@, Seq::empty()) && (base_idx as int) < levels@.len() && (succ_idx as int) < levels@.len() && levels@[succ_idx as int].kind == LevelNodeKind::Succ && (levels@[succ_idx as int].a as int) == (base_idx as int) && (forall|env: spec_fn(u32) -> nat| #![trigger spec_univ_lt(levels@, Seq::empty(), base_idx as int, succ_idx as int, env)] spec_univ_lt( levels@, Seq::empty(), base_idx as int, succ_idx as int, env, )) && (forall|env: spec_fn(u32) -> nat| #![trigger spec_eval_level(levels@, Seq::empty(), succ_idx as int, env)] spec_imax_sound( spec_eval_level(levels@, Seq::empty(), succ_idx as int, env), spec_eval_level(levels@, Seq::empty(), base_idx as int, env), imax_val as nat, )) && imax_val <= CIC_SOUNDNESS_MAX_UNIV_DEPTH }, Err(e) => { e == CicSoundnessError::InvalidUniverseNode || e == CicSoundnessError::UniverseDepthExceeded }, } ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "da890cdfa2009885e64c7ed30bab05de036bd981218eb6fe2e932b766060c395",
+      "signature": "pub fn check_univ_strict_succ_and_imax( levels: &[LevelNode], base_idx: usize, succ_idx: usize, ) -> Result<u32, CicSoundnessError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::lemma_cic_bytearray_ref_1bit_tamper_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_cic_bytearray_ref_admission_valid( base_decl_ids, root_decl, root_referenced_const_ids, bytearray_ref_const_id, observed_axioms, observed_axiom_mask, declared_len, declared_digest, actual_len, actual_digest, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "declared_digest.len() == 32, actual_digest.len() == 32, 0 <= flip_idx < 32, flip_bit < 8u8, actual_digest[flip_idx] == (declared_digest[flip_idx] ^ (1u8 << flip_bit)),"
+      ],
+      "sha256": "58c1a1f22afcf8c6557ff1732b8c96ac78879fa2b5d8ee5307e674db3e390dd6",
+      "signature": "pub proof fn lemma_cic_bytearray_ref_1bit_tamper_rejected( base_decl_ids: Seq<u32>, root_decl: CicTypingDecl, root_referenced_const_ids: Seq<u32>, bytearray_ref_const_id: u32, observed_axioms: Seq<Seq<u8>>, observed_axiom_mask: u32, declared_len: u64, declared_digest: Seq<u8>, actual_len: u64, actual_digest: Seq<u8>, flip_idx: int, flip_bit: u8, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::lemma_cic_bytearray_ref_admission_complete": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "root_decl.kind == CicDeclKind::Theorem, root_decl.level_param_count == 0u32, spec_decl_id_fresh_in_slice(base_decl_ids, root_decl.decl_id), spec_const_id_referenced(root_referenced_const_ids, bytearray_ref_const_id), spec_all_axiom_names_permitted(observed_axioms), observed_axiom_mask <= CIC_SOUNDNESS_PERMITTED_AXIOM_MASK, declared_len <= BYTEARRAY_REF_MAX_CODE_BYTES, actual_len == declared_len, declared_digest.len() == BYTEARRAY_REF_DIGEST_LEN as int, actual_digest.len() == BYTEARRAY_REF_DIGEST_LEN as int, spec_digest32_nonzero(declared_digest), spec_digest_eq(actual_digest, declared_digest), forall|i: int| 0 <= i < 32 ==> #[trigger] actual_digest[i] == declared_digest[i],"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_cic_bytearray_ref_admission_valid( base_decl_ids, root_decl, root_referenced_const_ids, bytearray_ref_const_id, observed_axioms, observed_axiom_mask, declared_len, declared_digest, actual_len, actual_digest, ),"
+      ],
+      "sha256": "f1bdd347933c23fb90405c9abd992eb84e6fc3c459c6a41888a0894862c4a564",
+      "signature": "pub proof fn lemma_cic_bytearray_ref_admission_complete( base_decl_ids: Seq<u32>, root_decl: CicTypingDecl, root_referenced_const_ids: Seq<u32>, bytearray_ref_const_id: u32, observed_axioms: Seq<Seq<u8>>, observed_axiom_mask: u32, declared_len: u64, declared_digest: Seq<u8>, actual_len: u64, actual_digest: Seq<u8>, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::lemma_cic_bytearray_ref_forbidden_axiom_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_cic_bytearray_ref_admission_valid( base_decl_ids, root_decl, root_referenced_const_ids, bytearray_ref_const_id, observed_axioms, observed_axiom_mask, declared_len, declared_digest, actual_len, actual_digest, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!spec_all_axiom_names_permitted(observed_axioms) || !spec_cic_soundness_axiom_mask_ok(observed_axiom_mask),"
+      ],
+      "sha256": "cc4298c3feca5ec4ca70cf01ee49013d43afddecd5770524cea78db94707e436",
+      "signature": "pub proof fn lemma_cic_bytearray_ref_forbidden_axiom_rejected( base_decl_ids: Seq<u32>, root_decl: CicTypingDecl, root_referenced_const_ids: Seq<u32>, bytearray_ref_const_id: u32, observed_axioms: Seq<Seq<u8>>, observed_axiom_mask: u32, declared_len: u64, declared_digest: Seq<u8>, actual_len: u64, actual_digest: Seq<u8>, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::lemma_cic_bytearray_ref_unreferenced_or_poly_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_cic_bytearray_ref_admission_valid( base_decl_ids, root_decl, root_referenced_const_ids, bytearray_ref_const_id, observed_axioms, observed_axiom_mask, declared_len, declared_digest, actual_len, actual_digest, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!spec_root_is_monomorphic_thm(root_decl) || !spec_const_id_referenced(root_referenced_const_ids, bytearray_ref_const_id),"
+      ],
+      "sha256": "4dede4cc79ab50ffa45f4d9b6d11f9871db2a6058077930c0bc9cf4176be354f",
+      "signature": "pub proof fn lemma_cic_bytearray_ref_unreferenced_or_poly_rejected( base_decl_ids: Seq<u32>, root_decl: CicTypingDecl, root_referenced_const_ids: Seq<u32>, bytearray_ref_const_id: u32, observed_axioms: Seq<Seq<u8>>, observed_axiom_mask: u32, declared_len: u64, declared_digest: Seq<u8>, actual_len: u64, actual_digest: Seq<u8>, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::lemma_defeq_equivalence_laws": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_defeq_refl(rel, x), spec_defeq_symm(rel, x, y), spec_defeq_trans(rel, x, y, z),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_def_eq_is_equivalence(rel),"
+      ],
+      "sha256": "ac2b6c5f0b7f8b1b4ed6a352dcd4fdd1e96cebf92085f877a93d07da2c1b236f",
+      "signature": "pub proof fn lemma_defeq_equivalence_laws( rel: spec_fn(u32, u32) -> bool, x: u32, y: u32, z: u32, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::lemma_env_extension_preserves_typing": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_env_ids_unique(env.push(fresh_decl)), spec_closed_term_typed_in_env( env.push(fresh_decl), decl_idx, expected_decl_id, expected_ty_id, ), spec_closed_refs_in_env(env.push(fresh_decl), ref_indices),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_env_ids_unique(env), spec_env_fresh_id(env, fresh_decl.decl_id), spec_closed_term_typed_in_env(env, decl_idx, expected_decl_id, expected_ty_id), spec_closed_refs_in_env(env, ref_indices),"
+      ],
+      "sha256": "0463d4de0a693e2e96f637cfd28720afc48cdb17da015493f7ea929c95062cf4",
+      "signature": "pub proof fn lemma_env_extension_preserves_typing( env: Seq<CicTypingDecl>, fresh_decl: CicTypingDecl, decl_idx: int, expected_decl_id: u32, expected_ty_id: u32, ref_indices: Seq<int>, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::lemma_imax_sound": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_imax_sound(x, y, spec_imax(x, y)),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "e008553b6154441c64ceb5fd7202bb241854ee3b290cda2d9bcb3e9c6477e97b",
+      "signature": "pub proof fn lemma_imax_sound(x: nat, y: nat)",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::lemma_nf_defeq_is_equivalence": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_def_eq_is_equivalence(|a: u32, b: u32| nf(a) == nf(b)),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "85c2c2741459db9f1ab7a01af8c088fab0d00e47a12b0307952881860888401a",
+      "signature": "pub proof fn lemma_nf_defeq_is_equivalence(nf: spec_fn(u32) -> u32)",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::lemma_pi_app_codomain_invalid_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_pi_app_domain_match_valid(exprs, inp),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "(inp.fn_ty_id as int) < exprs.len(), !spec_cic_bvar_subst_matches( exprs, exprs[inp.fn_ty_id as int].b, inp.arg_expr_id, inp.subst_cod_ty_id, 0u32, CIC_SOUNDNESS_MAX_STRUCT_FUEL as nat, ) || (inp.subst_cod_sort_ty_id as int) >= exprs.len() || exprs[inp.subst_cod_sort_ty_id as int].tag != CicTypeTag::Sort || exprs[inp.subst_cod_sort_ty_id as int].a > CIC_SOUNDNESS_MAX_UNIV_DEPTH || exprs[inp.subst_cod_sort_ty_id as int].b != 0u32,"
+      ],
+      "sha256": "0c1ad4a90db6830255dded726fdc37bbf8be18be1f691beda64c7aa8615b80d7",
+      "signature": "pub proof fn lemma_pi_app_codomain_invalid_rejected(exprs: Seq<CicExprNode>, inp: PiAppCheckInput)",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::lemma_pi_app_domain_mismatch_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_pi_app_domain_match_valid(exprs, inp),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "(inp.fn_ty_id as int) < exprs.len(), !spec_cic_expr_struct_eq( exprs, exprs[inp.fn_ty_id as int].a, inp.arg_ty_id, CIC_SOUNDNESS_MAX_STRUCT_FUEL as nat, ),"
+      ],
+      "sha256": "43860a3e4fa45ab90c2acc946bc1ebf6e321d9bed10fdc7fa8297ca4ad25abf2",
+      "signature": "pub proof fn lemma_pi_app_domain_mismatch_rejected(exprs: Seq<CicExprNode>, inp: PiAppCheckInput)",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::lemma_pi_app_non_pi_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_pi_app_domain_match_valid(exprs, inp),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "(inp.fn_ty_id as int) >= exprs.len() || exprs[inp.fn_ty_id as int].tag != CicTypeTag::Pi,"
+      ],
+      "sha256": "36235716cc290ce08995e03aae93764db60587d3e02d94eb8957a04c40d9ca00",
+      "signature": "pub proof fn lemma_pi_app_non_pi_rejected(exprs: Seq<CicExprNode>, inp: PiAppCheckInput)",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::lemma_soundness_axiom_mask_le_seven": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_cic_soundness_axiom_mask_ok(mask) <==> (mask <= 7u32),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "84890f5983b2d9b5a9964b953b33806154822b5b43b79ac0bcdb3fa0eb24ef18",
+      "signature": "pub proof fn lemma_soundness_axiom_mask_le_seven(mask: u32)",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::lemma_univ_lt_asymm": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_univ_lt(base, delta, b, a, env),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_univ_lt(base, delta, a, b, env),"
+      ],
+      "sha256": "4fc2663a25cdb0141230d48adc398388538ff868e548253383c9b0bd591a8f82",
+      "signature": "pub proof fn lemma_univ_lt_asymm( base: Seq<LevelNode>, delta: Seq<LevelNode>, a: int, b: int, env: spec_fn(u32) -> nat, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::lemma_univ_lt_irrefl": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_univ_lt(base, delta, u, u, env),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b82c80cee19a1d2d94923aa81041e97e69c01ce5d5033752a5c8f23491323ab2",
+      "signature": "pub proof fn lemma_univ_lt_irrefl( base: Seq<LevelNode>, delta: Seq<LevelNode>, u: int, env: spec_fn(u32) -> nat, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::lemma_univ_lt_trans": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_univ_lt(base, delta, a, c, env),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_univ_lt(base, delta, a, b, env), spec_univ_lt(base, delta, b, c, env),"
+      ],
+      "sha256": "13908b8f19c4d45a96d31b804989c44708350d6984909a55618df8440b8d3203",
+      "signature": "pub proof fn lemma_univ_lt_trans( base: Seq<LevelNode>, delta: Seq<LevelNode>, a: int, b: int, c: int, env: spec_fn(u32) -> nat, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::lemma_univ_succ_strict_lt": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_univ_lt( base, delta, spec_layered_get(base, delta, succ_idx).a as int, succ_idx, env, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_level_dag_wf(base, delta), 0 <= succ_idx < spec_layered_len(base, delta), spec_layered_get(base, delta, succ_idx).kind == LevelNodeKind::Succ,"
+      ],
+      "sha256": "77affd4dc684b771bf237b29b0d80713505d2a5f5458648a6ed412d51960c4fc",
+      "signature": "pub proof fn lemma_univ_succ_strict_lt( base: Seq<LevelNode>, delta: Seq<LevelNode>, succ_idx: int, env: spec_fn(u32) -> nat, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::verify_cic_bytearray_ref_admission": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures match res { Ok(w) => { spec_root_is_monomorphic_thm(root_decl) && base_decl_ids@.len() < CIC_SOUNDNESS_MAX_ENV_DECLS && spec_decl_id_fresh_in_slice(base_decl_ids@, root_decl.decl_id) && spec_const_id_referenced( root_referenced_const_ids@, bytearray_ref_const_id, ) && (forall|k: int| 0 <= k < observed_axiom_names@.len() ==> spec_permitted_axiom_kind( (#[trigger] observed_axiom_names@[k])@, ).is_some()) && spec_cic_soundness_axiom_mask_ok(spec_ba_admit_witness_axiom_mask(w)) && spec_is_valid_hex64(declared_digest_hex@) && spec_ba_admit_witness_code_len(w) == declared_len && spec_ba_admit_witness_code_len(w) as int == code_bytes@.len() && spec_ba_admit_witness_code_len(w) <= BYTEARRAY_REF_MAX_CODE_BYTES && spec_digest32_nonzero(spec_ba_admit_witness_code_digest(w)@) && (forall|j: int| 0 <= j < 32 ==> #[trigger] spec_ba_admit_witness_code_digest(w)@[j] == spec_hex_pair_byte( declared_digest_hex@[2 * j], declared_digest_hex@[2 * j + 1], )) && spec_ba_admit_witness_mono_thm(w) && spec_ba_admit_witness_bound(w) }, Err(e) => { e == CicSoundnessError::NonMonomorphicRoot || e == CicSoundnessError::EnvTooLarge || e == CicSoundnessError::EnvShadowsExistingDecl || e == CicSoundnessError::ByteArrayRefNotReferenced || e == CicSoundnessError::ForbiddenSorryAxiom || e == CicSoundnessError::ForbiddenNativeAxiom || e == CicSoundnessError::UnpermittedAxiomMask || e == CicSoundnessError::ZeroCodeDigest || e == CicSoundnessError::CodeLengthExceeded || e == CicSoundnessError::CodeLengthMismatch || e == CicSoundnessError::CodeDigestMismatch }, } ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "4401ee62e432d927bf9a6912db31cde6780ecdcf611ac19415f00fc67301778d",
+      "signature": "pub fn verify_cic_bytearray_ref_admission( base_decl_ids: &[u32], root_decl: CicTypingDecl, root_referenced_const_ids: &[u32], bytearray_ref_const_id: u32, observed_axiom_names: &[&[u8]], declared_len: u64, declared_digest_hex: &[u8], code_bytes: &[u8], ) -> Result<VerifiedCicByteArrayAdmissionWitness, CicSoundnessError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
     },
     "lib::tcb_parsers::cic_typecheck_core::CicCtorInfo::new": {
       "attributes": [
@@ -120940,6 +121446,204 @@
       "definition": "pub open spec fn spec_quot_recipe_wf(ops: &[CicQuotOp; 32], len: usize) -> bool { len > 0usize && len <= 32usize && forall|i: usize| i < len ==> spec_quot_op_wf(#[trigger] ops@[i as int], i) }",
       "sha256": "8b93f8380dd8f7dd655ddd73489c41c38e12d0693ebaf6a6c432e7ea59d890da",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_kernel_exec_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_all_axiom_names_permitted": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_all_axiom_names_permitted(axioms: Seq<Seq<u8>>) -> bool { forall|k: int| 0 <= k < axioms.len() ==> spec_permitted_axiom_kind(#[trigger] axioms[k]).is_some() }",
+      "sha256": "173c63274acfd1662582db711bcb2d127c3284ed8223016fa6d2601580fc7322",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_ba_admit_witness_axiom_mask": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_ba_admit_witness_axiom_mask( w: VerifiedCicByteArrayAdmissionWitness, ) -> u32 { w.observed_axiom_mask }",
+      "sha256": "8e4306ee341ff2b376e90425a3d0332ee30201afee7178b6fdc4df8fc0841326",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_ba_admit_witness_bound": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_ba_admit_witness_bound(w: VerifiedCicByteArrayAdmissionWitness) -> bool { w.bytearray_ref_bound }",
+      "sha256": "7979f94fa22ebc9f1c15c477c576ff8a2907fa8e04e518a1cabd280f95071e0d",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_ba_admit_witness_code_digest": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_ba_admit_witness_code_digest( w: VerifiedCicByteArrayAdmissionWitness, ) -> [u8; 32] { w.code_digest }",
+      "sha256": "493abd7b20e746a08e147ce4c7c73eae3fd77385fb039e341d377b7144b7b0b9",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_ba_admit_witness_code_len": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_ba_admit_witness_code_len(w: VerifiedCicByteArrayAdmissionWitness) -> u64 { w.code_len }",
+      "sha256": "ffe3a0ab04bf50d3373b9a558244dad3c8d268fad5688bc5f932addb09dded12",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_ba_admit_witness_mono_thm": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_ba_admit_witness_mono_thm(w: VerifiedCicByteArrayAdmissionWitness) -> bool { w.root_is_monomorphic_thm }",
+      "sha256": "f2411c9639b2fed6e232d045095463a2d7b288ba9351aac292f2346e6e3d7c10",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_cic_bvar_subst_matches": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_cic_bvar_subst_matches( exprs: Seq<CicExprNode>, cod_id: u32, arg_id: u32, subst_id: u32, depth: u32, fuel: nat, ) -> bool decreases fuel, { if fuel == 0nat || (cod_id as int) >= exprs.len() || (arg_id as int) >= exprs.len() || (subst_id as int) >= exprs.len() { false } else { let c = exprs[cod_id as int]; let s = exprs[subst_id as int]; match c.tag { CicTypeTag::Sort | CicTypeTag::Const => { s.tag == c.tag && s.a == c.a && s.b == c.b } CicTypeTag::BVar => { if c.a < depth { s.tag == CicTypeTag::BVar && s.a == c.a && s.b == 0u32 } else if c.a == depth { depth == 0u32 && spec_cic_expr_struct_eq(exprs, subst_id, arg_id, (fuel - 1) as nat) } else { s.tag == CicTypeTag::BVar && s.a == (c.a - 1) as u32 && s.b == 0u32 } } CicTypeTag::App => { s.tag == CicTypeTag::App && spec_cic_bvar_subst_matches( exprs, c.a, arg_id, s.a, depth, (fuel - 1) as nat, ) && spec_cic_bvar_subst_matches( exprs, c.b, arg_id, s.b, depth, (fuel - 1) as nat, ) } CicTypeTag::Lam | CicTypeTag::Pi => { s.tag == c.tag && depth < u32::MAX && spec_cic_bvar_subst_matches( exprs, c.a, arg_id, s.a, depth, (fuel - 1) as nat, ) && spec_cic_bvar_subst_matches( exprs, c.b, arg_id, s.b, (depth + 1) as u32, (fuel - 1) as nat, ) } } } }",
+      "sha256": "f92f92e233d9a03354692c47d89076fbb16e71d0f2cb549bff2ea78b8bd82f1a",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_cic_bytearray_ref_admission_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_cic_bytearray_ref_admission_valid( base_decl_ids: Seq<u32>, root_decl: CicTypingDecl, root_referenced_const_ids: Seq<u32>, bytearray_ref_const_id: u32, observed_axioms: Seq<Seq<u8>>, observed_axiom_mask: u32, declared_len: u64, declared_digest: Seq<u8>, actual_len: u64, actual_digest: Seq<u8>, ) -> bool { spec_root_is_monomorphic_thm(root_decl) && base_decl_ids.len() < CIC_SOUNDNESS_MAX_ENV_DECLS && spec_decl_id_fresh_in_slice(base_decl_ids, root_decl.decl_id) && spec_const_id_referenced(root_referenced_const_ids, bytearray_ref_const_id) && spec_all_axiom_names_permitted(observed_axioms) && spec_cic_soundness_axiom_mask_ok(observed_axiom_mask) && spec_bytearray_ref_valid( declared_len, declared_digest, actual_len, actual_digest, ) }",
+      "sha256": "8648ebbb36437c26b87c274616e95b5556a9b87d9e2bc5f6b59fc73b289b00ba",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_cic_expr_struct_eq": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_cic_expr_struct_eq( exprs: Seq<CicExprNode>, lhs_id: u32, rhs_id: u32, fuel: nat, ) -> bool decreases fuel, { if fuel == 0nat || (lhs_id as int) >= exprs.len() || (rhs_id as int) >= exprs.len() { false } else { let l = exprs[lhs_id as int]; let r = exprs[rhs_id as int]; if l.tag != r.tag { false } else { match l.tag { CicTypeTag::Sort | CicTypeTag::Const | CicTypeTag::BVar => { l.a == r.a && l.b == r.b } CicTypeTag::App | CicTypeTag::Lam | CicTypeTag::Pi => { spec_cic_expr_struct_eq(exprs, l.a, r.a, (fuel - 1) as nat) && spec_cic_expr_struct_eq(exprs, l.b, r.b, (fuel - 1) as nat) } } } } }",
+      "sha256": "ab2a09b315e160ba9f42561ff085ebfab0b11654ed9efc353f13fc2894ef8197",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_cic_soundness_axiom_mask_ok": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_cic_soundness_axiom_mask_ok(mask: u32) -> bool { (mask & !CIC_SOUNDNESS_PERMITTED_AXIOM_MASK) == 0u32 }",
+      "sha256": "cdf6e3efba1190544b3c2ed34092d9f010152ba0be08fdf73b79774577d337cf",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_closed_level_prefix_wf": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_closed_level_prefix_wf(levels: Seq<LevelNode>, prefix_len: int) -> bool { 0 <= prefix_len <= levels.len() && (prefix_len > 0 ==> levels[0].kind == LevelNodeKind::Zero) && forall|k: int| 0 <= k < prefix_len ==> { let n = #[trigger] levels[k]; match n.kind { LevelNodeKind::Zero => true, LevelNodeKind::Param => false, LevelNodeKind::Succ => (n.a as int) < k, LevelNodeKind::Max => (n.a as int) < k && (n.b as int) < k, LevelNodeKind::IMax => (n.a as int) < k && (n.b as int) < k, } } }",
+      "sha256": "3b9343ec4e05b6e6ad3f7f1828b7f6e43544f92949e9a4e76b07c4b0c7d4fcd4",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_closed_refs_in_env": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_closed_refs_in_env( env: Seq<CicTypingDecl>, ref_indices: Seq<int>, ) -> bool { forall|k: int| #![trigger ref_indices[k]] 0 <= k < ref_indices.len() ==> 0 <= ref_indices[k] < env.len() }",
+      "sha256": "be5cb87be4d5dff1560cd4c8b44e431a652029f405eead60381d716b21072932",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_closed_term_typed_in_env": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_closed_term_typed_in_env( env: Seq<CicTypingDecl>, decl_idx: int, expected_decl_id: u32, expected_ty_id: u32, ) -> bool { 0 <= decl_idx < env.len() && env[decl_idx].decl_id == expected_decl_id && env[decl_idx].type_expr_id == expected_ty_id }",
+      "sha256": "9cecee5e292f221ecf5ec35c485104175c3680fbf5e32cabfb5dfc5ea008919d",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_const_id_referenced": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_const_id_referenced(refs: Seq<u32>, target_id: u32) -> bool { exists|k: int| 0 <= k < refs.len() && #[trigger] refs[k] == target_id }",
+      "sha256": "1be93de1e2d909cfe97789e55341ca0f478fa044f7dbf3c7de8beb9290bf66de",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_decl_id_fresh_in_slice": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_decl_id_fresh_in_slice(base_ids: Seq<u32>, fresh_id: u32) -> bool { forall|i: int| #![trigger base_ids[i]] 0 <= i < base_ids.len() ==> base_ids[i] != fresh_id }",
+      "sha256": "08a71a862c587d4d19c3f1bd1369a8e1db96f269110d952adacdb347201cdea8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_defeq_refl": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_defeq_refl(rel: spec_fn(u32, u32) -> bool, x: u32) -> bool { rel(x, x) }",
+      "sha256": "6c8404de7a8a8491fd768cf63fafdac6df74d3b0b48b1837d35739898dcc750c",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_defeq_symm": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_defeq_symm(rel: spec_fn(u32, u32) -> bool, x: u32, y: u32) -> bool { rel(x, y) ==> rel(y, x) }",
+      "sha256": "cef5b811daa304249a246120a342c18027401336952aa331b6f59186d246f7fb",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_defeq_trans": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_defeq_trans(rel: spec_fn(u32, u32) -> bool, x: u32, y: u32, z: u32) -> bool { rel(x, y) && rel(y, z) ==> rel(x, z) }",
+      "sha256": "2fae7177cce8454363509c6a3a222eb318f56e6c0ecf54a2b5464fa435c05875",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_env_ext_witness_base_len": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_env_ext_witness_base_len(w: VerifiedEnvExtensionWitness) -> usize { w.base_len }",
+      "sha256": "7758538572778503fe9b9d7f4f0c965addf21c00ed85d7fc3f2f7e0e7e984b79",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_env_ext_witness_fresh_id": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_env_ext_witness_fresh_id(w: VerifiedEnvExtensionWitness) -> u32 { w.fresh_decl_id }",
+      "sha256": "d76cff8523b3236c0f1dbeef9813bb8385cf0ddf01c87cd79a38b0237624e220",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_env_ext_witness_new_len": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_env_ext_witness_new_len(w: VerifiedEnvExtensionWitness) -> usize { w.new_len }",
+      "sha256": "26d0afe230c6fd9218ff8757608aa3a813b2adc79f73a6f65d79ac3579811bdb",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_env_fresh_id": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_env_fresh_id(env: Seq<CicTypingDecl>, fresh_id: u32) -> bool { forall|i: int| #![trigger env[i]] 0 <= i < env.len() ==> env[i].decl_id != fresh_id }",
+      "sha256": "02ddb0cfaff7dd4d10e0ba22349748d399b24f701a7888b70cc978b3f4f8e9a6",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_env_ids_unique": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_env_ids_unique(env: Seq<CicTypingDecl>) -> bool { forall|i: int, j: int| #![trigger env[i], env[j]] 0 <= i < j < env.len() ==> env[i].decl_id != env[j].decl_id }",
+      "sha256": "c9280cf1a5ebf1b1715fd21b455b7ab5f88ceed7a7417ee306cd6d8ba984fe43",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_eval_closed_level": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_eval_closed_level(levels: Seq<LevelNode>, id: int) -> nat decreases id, { if id < 0 || id >= levels.len() || !spec_closed_level_prefix_wf(levels, id + 1) { 0nat } else { let n = levels[id]; match n.kind { LevelNodeKind::Zero => 0nat, LevelNodeKind::Param => 0nat, LevelNodeKind::Succ => spec_eval_closed_level(levels, n.a as int) + 1nat, LevelNodeKind::Max => spec_max( spec_eval_closed_level(levels, n.a as int), spec_eval_closed_level(levels, n.b as int), ), LevelNodeKind::IMax => spec_imax( spec_eval_closed_level(levels, n.a as int), spec_eval_closed_level(levels, n.b as int), ), } } }",
+      "sha256": "1afce1a019faaa91465dc67e5f4654f96aa8c729090776c9222f1048628b6763",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_imax_sound": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_imax_sound(x: nat, y: nat, out: nat) -> bool { (y == 0nat ==> out == 0nat) && (y > 0nat ==> out == spec_max(x, y)) && out <= spec_max(x, y) && y <= out }",
+      "sha256": "9f94d40c9005f2d4e70716aa4b51403fc1cddf63a2ff5257cc94177fb74f81b3",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_pi_app_domain_match_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_pi_app_domain_match_valid( exprs: Seq<CicExprNode>, inp: PiAppCheckInput, ) -> bool { (inp.fn_expr_id as int) < exprs.len() && (inp.fn_ty_id as int) < exprs.len() && (inp.arg_expr_id as int) < exprs.len() && (inp.arg_ty_id as int) < exprs.len() && (inp.subst_cod_ty_id as int) < exprs.len() && (inp.subst_cod_sort_ty_id as int) < exprs.len() && exprs[inp.fn_ty_id as int].tag == CicTypeTag::Pi && (exprs[inp.fn_ty_id as int].a as int) < exprs.len() && (exprs[inp.fn_ty_id as int].b as int) < exprs.len() && spec_cic_expr_struct_eq( exprs, exprs[inp.fn_ty_id as int].a, inp.arg_ty_id, CIC_SOUNDNESS_MAX_STRUCT_FUEL as nat, ) && spec_cic_bvar_subst_matches( exprs, exprs[inp.fn_ty_id as int].b, inp.arg_expr_id, inp.subst_cod_ty_id, 0u32, CIC_SOUNDNESS_MAX_STRUCT_FUEL as nat, ) && exprs[inp.subst_cod_sort_ty_id as int].tag == CicTypeTag::Sort && exprs[inp.subst_cod_sort_ty_id as int].a <= CIC_SOUNDNESS_MAX_UNIV_DEPTH && exprs[inp.subst_cod_sort_ty_id as int].b == 0u32 }",
+      "sha256": "3221e5c96b5a4a469ac1718d5ed4059664b97ef1e984eb15775646ce10ed060c",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_pi_app_witness_arg_id": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_pi_app_witness_arg_id(w: VerifiedPiAppWitness) -> u32 { w.arg_expr_id }",
+      "sha256": "23951ce1017926320459d1e5e72edcfeda423f2c385227c2f7a9eaa0d5aa7569",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_pi_app_witness_arg_ty": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_pi_app_witness_arg_ty(w: VerifiedPiAppWitness) -> u32 { w.arg_ty_id }",
+      "sha256": "9b9667919b76d881a87670ac99a21eceef84ec4a161ba58af5b3c15899a67982",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_pi_app_witness_dom_ty": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_pi_app_witness_dom_ty(w: VerifiedPiAppWitness) -> u32 { w.pi_dom_ty_id }",
+      "sha256": "cd7f70acab15bfeafe5af5b5cdd20bdd1acc5db576a9c4d13b39bd5b4a4fefb7",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_pi_app_witness_fn_id": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_pi_app_witness_fn_id(w: VerifiedPiAppWitness) -> u32 { w.fn_expr_id }",
+      "sha256": "357e76c5f375719e90a366327c8c17b62cf26a75eda05583cb08f1ef795d4558",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_pi_app_witness_subst_cod_ty": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_pi_app_witness_subst_cod_ty(w: VerifiedPiAppWitness) -> u32 { w.subst_cod_ty_id }",
+      "sha256": "642945b630fdad1e505211682230e76f7d25e0dfe9a220a45e57b92b84fc3fa1",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_root_is_monomorphic_thm": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_root_is_monomorphic_thm(root: CicTypingDecl) -> bool { root.kind == CicDeclKind::Theorem && root.level_param_count == 0u32 }",
+      "sha256": "ac103f7415ede15103e728cb0435f954f8a804627ed5312c342362d4a6d1147e",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
+    },
+    "lib::tcb_parsers::cic_soundness_core::spec_univ_lt": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_univ_lt( base: Seq<LevelNode>, delta: Seq<LevelNode>, lhs: int, rhs: int, env: spec_fn(u32) -> nat, ) -> bool { spec_level_dag_wf(base, delta) && 0 <= lhs < spec_layered_len(base, delta) && 0 <= rhs < spec_layered_len(base, delta) && spec_eval_level(base, delta, lhs, env) < spec_eval_level(base, delta, rhs, env) }",
+      "sha256": "f7ba7b92c49c6ac968fe6395f98b9ba105ea970602cc15a7ae5e766b3a6cf53e",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
     },
     "lib::tcb_parsers::cic_typecheck_core::spec_delta_witness_axiom_mask": {
       "attributes": [],

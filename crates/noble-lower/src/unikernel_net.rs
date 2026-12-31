@@ -272,12 +272,777 @@ extern int64_t noble_os_net_frame_verified_rx(
     int64_t arg);
 #endif
 
+#ifdef NOBLE_USE_VERIFIED_V13_KERNELS
+/* Noble v1.3.0 verified Ethernet/ARP/IPv4/ICMP/TCP protocol engine
+ * (`kernels/os/os_pvh_net_proto.nssa`) and VirtIO-Net RX/TX batch ring dispatcher
+ * (`kernels/os/os_pvh_virtio_dispatch.nssa`). When compiled with
+ * -DNOBLE_USE_VERIFIED_V13_KERNELS, all C Ethernet/ARP/IPv4/ICMP/TCP parsing, checksums,
+ * TCP state machine, VirtIO ring layout/sizing, and RX/TX descriptor batch logic are
+ * compiled out completely (zero C fallback symbols in linked ELF). */
+typedef int64_t (*noble_pvh_net_proto_fn)(
+    uint8_t *state,
+    uint8_t *io,
+    int64_t op,
+    int64_t arg);
+typedef int64_t (*noble_pvh_virtio_dispatch_fn)(
+    uint8_t *ring_st,
+    uint8_t *io,
+    int64_t op,
+    int64_t arg);
+void noble_net_register_v13_kernels(
+    noble_pvh_net_proto_fn net_proto_fn,
+    noble_pvh_virtio_dispatch_fn virtio_dispatch_fn);
+uint64_t noble_net_get_v13_net_proto_calls(void);
+uint64_t noble_net_get_v13_virtio_dispatch_calls(void);
+#endif
+
 #endif /* NOBLE_UNIKERNEL_NET_H */
 "#;
 
 /// Freestanding, zero-libc, zero-alloc C11 implementation (`unikernel_net.c`) of
 /// `virtio-net-pci` legacy polling driver + Ethernet/ARP/IPv4/ICMP/TCP stack.
 pub const UNIKERNEL_NET_C: &str = r##"#include "unikernel_net.h"
+
+#ifdef NOBLE_USE_VERIFIED_V13_KERNELS
+
+#if defined(__clang__)
+#define NOBLE_NO_BUILTIN __attribute__((no_builtin("memcpy", "memset", "memmove", "memcmp")))
+#else
+#define NOBLE_NO_BUILTIN
+#endif
+
+#define V13_PCI_VENDOR_VIRTIO    0x1AF4u
+#define V13_PCI_DEV_NET_LEG      0x1000u
+#define V13_PCI_DEV_NET_MOD      0x1041u
+#define V13_PCI_CAP_VNDR         0x09u
+#define V13_VIRTIO_CAP_COMMON    1u
+#define V13_VIRTIO_CAP_NOTIFY    2u
+#define V13_VIRTIO_CAP_DEVICE    4u
+#define V13_STATUS_ACK           0x01u
+#define V13_STATUS_DRIVER        0x02u
+#define V13_STATUS_DRIVER_OK     0x04u
+#define V13_STATUS_FEATURES_OK   0x08u
+#define V13_STATUS_FAILED        0x80u
+#define V13_FEAT_MAC             (1u << 5)
+#define V13_FEAT_VERSION_1_W1    1u
+#define V13_MSI_NO_VECTOR        0xFFFFu
+#define V13_DESC_F_WRITE         2u
+#define V13_PKT_BUF_SIZE         2048u
+#define V13_MAX_BUFS             256u
+#define V13_VQ_MEM_SIZE          24576u
+
+typedef struct __attribute__((packed)) {
+    uint64_t addr;
+    uint32_t len;
+    uint16_t flags;
+    uint16_t next;
+} v13_vq_desc_t;
+
+typedef struct __attribute__((packed)) {
+    uint16_t flags;
+    uint16_t idx;
+    uint16_t ring[1024];
+} v13_vq_avail_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t id;
+    uint32_t len;
+} v13_vq_used_elem_t;
+
+typedef struct __attribute__((packed)) {
+    uint16_t flags;
+    uint16_t idx;
+    v13_vq_used_elem_t ring[1024];
+} v13_vq_used_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t dev_feat_sel;
+    uint32_t dev_feat;
+    uint32_t drv_feat_sel;
+    uint32_t drv_feat;
+    uint16_t msix_cfg;
+    uint16_t num_queues;
+    uint8_t  dev_status;
+    uint8_t  cfg_gen;
+    uint16_t q_sel;
+    uint16_t q_size;
+    uint16_t q_msix;
+    uint16_t q_enable;
+    uint16_t q_notify_off;
+    uint32_t q_desc_lo;
+    uint32_t q_desc_hi;
+    uint32_t q_drv_lo;
+    uint32_t q_drv_hi;
+    uint32_t q_dev_lo;
+    uint32_t q_dev_hi;
+} v13_pci_common_t;
+
+typedef struct {
+    uint16_t qsz;
+    uint16_t n_bufs;
+    volatile v13_vq_desc_t  *desc;
+    volatile v13_vq_avail_t *avail;
+    volatile v13_vq_used_t  *used;
+    volatile uint16_t       *notify_mmio;
+} v13_vq_t;
+
+static uint8_t g_v13_proto_state[4096] __attribute__((aligned(16)));
+static uint8_t g_v13_proto_io[4096] __attribute__((aligned(16)));
+static uint8_t g_v13_ring_state[4096] __attribute__((aligned(16)));
+static uint8_t g_v13_ring_io[2048] __attribute__((aligned(16)));
+static uint8_t g_v13_rx_vq_mem[V13_VQ_MEM_SIZE] __attribute__((aligned(4096)));
+static uint8_t g_v13_tx_vq_mem[V13_VQ_MEM_SIZE] __attribute__((aligned(4096)));
+static uint8_t g_v13_rx_bufs[V13_MAX_BUFS][V13_PKT_BUF_SIZE] __attribute__((aligned(4096)));
+static uint8_t g_v13_tx_bufs[V13_MAX_BUFS][V13_PKT_BUF_SIZE] __attribute__((aligned(4096)));
+static uint8_t g_v13_tx_app_buf[4096];
+
+static noble_pvh_net_proto_fn g_v13_net_proto_fn = (noble_pvh_net_proto_fn)0;
+static noble_pvh_virtio_dispatch_fn g_v13_virtio_dispatch_fn = (noble_pvh_virtio_dispatch_fn)0;
+static uint64_t g_v13_net_proto_calls = 0ULL;
+static uint64_t g_v13_virtio_dispatch_calls = 0ULL;
+static noble_mmio_map_fn g_v13_mmio_map_cb = (noble_mmio_map_fn)0;
+static noble_tcp_close_cb g_v13_global_close_cb = (noble_tcp_close_cb)0;
+static noble_net_state_t g_v13_serve_state;
+
+static struct {
+    int initialized;
+    int is_modern;
+    uint16_t io_base;
+    uint16_t hdr_len;
+    uint8_t mac[6];
+    uint16_t rx_last_used;
+    uint16_t tx_last_used;
+    v13_vq_t rxq;
+    v13_vq_t txq;
+} g_v13_virtio;
+
+static NOBLE_NO_BUILTIN void v13_net_memcpy(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    for (size_t i = 0u; i < n; i++) {
+        d[i] = s[i];
+        __asm__ __volatile__("" ::: "memory");
+    }
+}
+
+static NOBLE_NO_BUILTIN void v13_net_memset(void *dst, uint8_t val, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    for (size_t i = 0u; i < n; i++) {
+        d[i] = val;
+        __asm__ __volatile__("" ::: "memory");
+    }
+}
+
+static inline void v13_mb(void) { __asm__ __volatile__("mfence" ::: "memory"); }
+static inline void v13_pause(void) { __asm__ __volatile__("pause" ::: "memory"); }
+
+static inline void v13_outb(uint16_t p, uint8_t v) {
+    __asm__ __volatile__("outb %0, %1" :: "a"(v), "Nd"(p));
+}
+static inline uint8_t v13_inb(uint16_t p) {
+    uint8_t v; __asm__ __volatile__("inb %1, %0" : "=a"(v) : "Nd"(p)); return v;
+}
+static inline void v13_outw(uint16_t p, uint16_t v) {
+    __asm__ __volatile__("outw %0, %1" :: "a"(v), "Nd"(p));
+}
+static inline uint16_t v13_inw(uint16_t p) {
+    uint16_t v; __asm__ __volatile__("inw %1, %0" : "=a"(v) : "Nd"(p)); return v;
+}
+static inline void v13_outl(uint16_t p, uint32_t v) {
+    __asm__ __volatile__("outl %0, %1" :: "a"(v), "Nd"(p));
+}
+static inline uint32_t v13_inl(uint16_t p) {
+    uint32_t v; __asm__ __volatile__("inl %1, %0" : "=a"(v) : "Nd"(p)); return v;
+}
+
+static uint32_t v13_pci_read32(uint8_t slot, uint8_t fn, uint8_t off) {
+    uint32_t addr = 0x80000000u | ((uint32_t)slot << 11) |
+                    ((uint32_t)fn << 8) | (uint32_t)(off & 0xFCu);
+    v13_outl(0xCF8u, addr);
+    return v13_inl(0xCFCu);
+}
+
+static void v13_pci_write32(uint8_t slot, uint8_t fn, uint8_t off, uint32_t val) {
+    uint32_t addr = 0x80000000u | ((uint32_t)slot << 11) |
+                    ((uint32_t)fn << 8) | (uint32_t)(off & 0xFCu);
+    v13_outl(0xCF8u, addr);
+    v13_outl(0xCFCu, val);
+}
+
+static uint8_t v13_pci_read8(uint8_t slot, uint8_t fn, uint8_t off) {
+    return (uint8_t)((v13_pci_read32(slot, fn, off) >> ((off & 3u) * 8u)) & 0xFFu);
+}
+
+static uint64_t v13_pci_mmio_bar(uint8_t slot, uint8_t fn, uint8_t bar_idx) {
+    if (bar_idx >= 6u) {
+        return 0ULL;
+    }
+    uint8_t reg = (uint8_t)(0x10u + bar_idx * 4u);
+    uint32_t lo = v13_pci_read32(slot, fn, reg);
+    if ((lo & 1u) != 0u) {
+        return 0ULL;
+    }
+    uint64_t base = (uint64_t)(lo & 0xFFFFFFF0u);
+    if (((lo >> 1) & 3u) == 2u && bar_idx < 5u) {
+        base |= ((uint64_t)v13_pci_read32(slot, fn, (uint8_t)(reg + 4u)) << 32);
+    }
+    return base;
+}
+
+void noble_net_register_v13_kernels(
+    noble_pvh_net_proto_fn net_proto_fn,
+    noble_pvh_virtio_dispatch_fn virtio_dispatch_fn) {
+    g_v13_net_proto_fn = net_proto_fn;
+    g_v13_virtio_dispatch_fn = virtio_dispatch_fn;
+    g_v13_net_proto_calls = 0ULL;
+    g_v13_virtio_dispatch_calls = 0ULL;
+}
+
+uint64_t noble_net_get_v13_net_proto_calls(void) { return g_v13_net_proto_calls; }
+uint64_t noble_net_get_v13_virtio_dispatch_calls(void) { return g_v13_virtio_dispatch_calls; }
+void noble_net_register_mmio_map_cb(noble_mmio_map_fn map_fn) { g_v13_mmio_map_cb = map_fn; }
+void noble_net_register_global_close_cb(noble_tcp_close_cb cb) { g_v13_global_close_cb = cb; }
+void noble_net_set_close_cb(noble_net_state_t *st, noble_tcp_close_cb cb) {
+    if (st != NULL) { st->on_close = cb; }
+}
+
+const char *noble_virtio_net_transport(void) {
+    if (!g_v13_virtio.initialized) { return "uninitialized"; }
+    return g_v13_virtio.is_modern ? "virtio_pci_modern_mmio" : "virtio_pci_legacy_pio";
+}
+
+static inline void v13_notify_q(uint16_t q_idx, const v13_vq_t *vq) {
+    if (g_v13_virtio.is_modern) {
+        *vq->notify_mmio = q_idx;
+    } else {
+        v13_outw((uint16_t)(g_v13_virtio.io_base + 0x10u), q_idx);
+    }
+}
+
+static int v13_vq_setup(
+    int is_modern,
+    volatile v13_pci_common_t *common,
+    uint16_t io_base,
+    uint64_t notify_phys,
+    uint32_t notify_mul,
+    uint16_t q_idx,
+    uint8_t *mem,
+    v13_vq_t *out_vq) {
+    if (g_v13_virtio_dispatch_fn == NULL) {
+        return -20;
+    }
+    uint16_t raw_qsz = 0u;
+    if (is_modern) {
+        common->q_sel = q_idx;
+        v13_mb();
+        raw_qsz = common->q_size;
+    } else {
+        v13_outw((uint16_t)(io_base + 0x0Eu), q_idx);
+        raw_qsz = v13_inw((uint16_t)(io_base + 0x0Cu));
+    }
+    uint64_t *io64 = (uint64_t *)(void *)g_v13_ring_io;
+    io64[0] = (uint64_t)raw_qsz;
+    int64_t rc = g_v13_virtio_dispatch_fn(
+        g_v13_ring_state, g_v13_ring_io, 0, (int64_t)(is_modern ? 1 : 0));
+    g_v13_virtio_dispatch_calls++;
+    if (rc != 0) {
+        return -3;
+    }
+    uint16_t qsz = (uint16_t)io64[2];
+    size_t desc_bytes = (size_t)io64[3];
+    size_t used_off = (size_t)io64[4];
+    size_t tot = (size_t)io64[5];
+    if (tot > V13_VQ_MEM_SIZE) {
+        return -4;
+    }
+    v13_net_memset(mem, 0u, tot);
+    out_vq->qsz = qsz;
+    out_vq->desc = (volatile v13_vq_desc_t *)(void *)mem;
+    out_vq->avail = (volatile v13_vq_avail_t *)(void *)(mem + desc_bytes);
+    out_vq->used = (volatile v13_vq_used_t *)(void *)(mem + used_off);
+    out_vq->notify_mmio = (volatile uint16_t *)0;
+
+    if (is_modern) {
+        uint64_t dpa = (uint64_t)(uintptr_t)mem;
+        uint64_t apa = dpa + (uint64_t)desc_bytes;
+        uint64_t upa = dpa + (uint64_t)used_off;
+        common->q_size = qsz;
+        common->q_msix = V13_MSI_NO_VECTOR;
+        common->q_desc_lo = (uint32_t)dpa;
+        common->q_desc_hi = (uint32_t)(dpa >> 32);
+        common->q_drv_lo = (uint32_t)apa;
+        common->q_drv_hi = (uint32_t)(apa >> 32);
+        common->q_dev_lo = (uint32_t)upa;
+        common->q_dev_hi = (uint32_t)(upa >> 32);
+        v13_mb();
+        uint64_t naddr = notify_phys + (uint64_t)common->q_notify_off * (uint64_t)notify_mul;
+        if (g_v13_mmio_map_cb != NULL && g_v13_mmio_map_cb(naddr, 4u) != 0) {
+            return -14;
+        }
+        out_vq->notify_mmio = (volatile uint16_t *)(uintptr_t)naddr;
+        common->q_enable = 1u;
+    } else {
+        v13_outl((uint16_t)(io_base + 0x08u), (uint32_t)((uintptr_t)mem >> 12));
+    }
+    v13_mb();
+    return 0;
+}
+
+static int v13_map_mmio_chk(uint64_t pa, uint32_t len, uint32_t min_len) {
+    if (g_v13_mmio_map_cb == NULL) {
+        return 0;
+    }
+    return g_v13_mmio_map_cb(pa, (size_t)(len < min_len ? min_len : len));
+}
+
+int noble_virtio_net_init(uint8_t out_mac[6], noble_net_log_fn log_fn) {
+    v13_net_memset(&g_v13_virtio, 0u, sizeof(g_v13_virtio));
+    if (g_v13_virtio_dispatch_fn == NULL) {
+        return -20;
+    }
+    uint8_t f_slot = 0u, f_fn = 0u;
+    int found = 0;
+    for (uint8_t s = 0u; s < 32u && !found; s++) {
+        uint32_t id0 = v13_pci_read32(s, 0u, 0x00u);
+        if ((uint16_t)id0 == 0xFFFFu) {
+            continue;
+        }
+        uint8_t mf = ((v13_pci_read32(s, 0u, 0x0Cu) >> 16) & 0x80u) ? 8u : 1u;
+        for (uint8_t f = 0u; f < mf; f++) {
+            uint32_t id = (f == 0u) ? id0 : v13_pci_read32(s, f, 0x00u);
+            uint16_t dev = (uint16_t)(id >> 16);
+            if ((uint16_t)id == V13_PCI_VENDOR_VIRTIO &&
+                (dev == V13_PCI_DEV_NET_LEG || dev == V13_PCI_DEV_NET_MOD)) {
+                found = 1;
+                f_slot = s;
+                f_fn = f;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        return -1;
+    }
+
+    uint32_t cmd_sts = v13_pci_read32(f_slot, f_fn, 0x04u);
+    v13_pci_write32(f_slot, f_fn, 0x04u, (cmd_sts & 0xFFFFu) | 0x0407u);
+
+    uint64_t common_pa = 0ULL, notify_pa = 0ULL, dev_pa = 0ULL;
+    uint32_t common_len = 0u, notify_len = 0u, dev_len = 0u, notify_mul = 0u;
+    if (((cmd_sts >> 16) & 0x0010u) != 0u) {
+        uint8_t cp = (uint8_t)(v13_pci_read8(f_slot, f_fn, 0x34u) & 0xFCu);
+        for (uint32_t it = 0u; it < 64u && cp >= 0x40u; it++) {
+            uint8_t cid = v13_pci_read8(f_slot, f_fn, cp);
+            uint8_t cnx = (uint8_t)(v13_pci_read8(f_slot, f_fn, (uint8_t)(cp + 1u)) & 0xFCu);
+            uint8_t cln = v13_pci_read8(f_slot, f_fn, (uint8_t)(cp + 2u));
+            if (cid == V13_PCI_CAP_VNDR && cln >= 16u) {
+                uint8_t ct = v13_pci_read8(f_slot, f_fn, (uint8_t)(cp + 3u));
+                uint8_t bi = v13_pci_read8(f_slot, f_fn, (uint8_t)(cp + 4u));
+                uint32_t co = v13_pci_read32(f_slot, f_fn, (uint8_t)(cp + 8u));
+                uint32_t cs = v13_pci_read32(f_slot, f_fn, (uint8_t)(cp + 12u));
+                uint64_t bb = v13_pci_mmio_bar(f_slot, f_fn, bi);
+                if (bb != 0ULL) {
+                    uint64_t pa = bb + (uint64_t)co;
+                    if (ct == V13_VIRTIO_CAP_COMMON && common_pa == 0ULL) {
+                        common_pa = pa; common_len = cs;
+                    } else if (ct == V13_VIRTIO_CAP_NOTIFY && notify_pa == 0ULL) {
+                        notify_pa = pa; notify_len = cs;
+                        notify_mul = (cln >= 20u)
+                            ? v13_pci_read32(f_slot, f_fn, (uint8_t)(cp + 16u)) : 0u;
+                    } else if (ct == V13_VIRTIO_CAP_DEVICE && dev_pa == 0ULL) {
+                        dev_pa = pa; dev_len = cs;
+                    }
+                }
+            }
+            if (cnx == cp) { break; }
+            cp = cnx;
+        }
+    }
+
+    int is_mod = (common_pa != 0ULL && notify_pa != 0ULL && dev_pa != 0ULL) ? 1 : 0;
+    volatile v13_pci_common_t *common = (volatile v13_pci_common_t *)(uintptr_t)common_pa;
+    uint16_t io_base = 0u;
+    static const uint8_t k_fb_mac[6] = {0x52u, 0x54u, 0x00u, 0x12u, 0x34u, 0x56u};
+    v13_net_memcpy(g_v13_virtio.mac, k_fb_mac, 6u);
+
+    if (is_mod) {
+        if (v13_map_mmio_chk(common_pa, common_len, 64u) != 0 ||
+            v13_map_mmio_chk(notify_pa, notify_len, 4u) != 0 ||
+            v13_map_mmio_chk(dev_pa, dev_len, 16u) != 0) {
+            return -10;
+        }
+        common->dev_status = 0u;
+        v13_mb();
+        for (uint32_t sp = 0u; sp < 1000000u && common->dev_status != 0u; sp++) { v13_pause(); }
+        common->dev_status = V13_STATUS_ACK | V13_STATUS_DRIVER;
+        v13_mb();
+        common->dev_feat_sel = 0u; v13_mb();
+        uint32_t f0 = common->dev_feat;
+        common->dev_feat_sel = 1u; v13_mb();
+        if ((common->dev_feat & V13_FEAT_VERSION_1_W1) == 0u) {
+            common->dev_status = V13_STATUS_FAILED; return -11;
+        }
+        common->drv_feat_sel = 0u; v13_mb(); common->drv_feat = f0 & V13_FEAT_MAC; v13_mb();
+        common->drv_feat_sel = 1u; v13_mb(); common->drv_feat = V13_FEAT_VERSION_1_W1; v13_mb();
+        common->dev_status = V13_STATUS_ACK | V13_STATUS_DRIVER | V13_STATUS_FEATURES_OK;
+        v13_mb();
+        if ((common->dev_status & V13_STATUS_FEATURES_OK) == 0u) {
+            common->dev_status = V13_STATUS_FAILED; return -12;
+        }
+        if ((f0 & V13_FEAT_MAC) != 0u) {
+            volatile const uint8_t *dc = (volatile const uint8_t *)(uintptr_t)dev_pa;
+            for (uint32_t i = 0u; i < 6u; i++) { g_v13_virtio.mac[i] = dc[i]; }
+        }
+        common->msix_cfg = V13_MSI_NO_VECTOR;
+        g_v13_virtio.hdr_len = 12u;
+    } else {
+        uint32_t bar0 = v13_pci_read32(f_slot, f_fn, 0x10u);
+        if ((bar0 & 1u) == 0u) { return -2; }
+        io_base = (uint16_t)(bar0 & 0xFFFCu);
+        if (io_base == 0u) {
+            v13_pci_write32(f_slot, f_fn, 0x10u, 0xC001u);
+            io_base = (uint16_t)(v13_pci_read32(f_slot, f_fn, 0x10u) & 0xFFFCu);
+            if (io_base == 0u) { return -2; }
+        }
+        g_v13_virtio.io_base = io_base;
+        g_v13_virtio.hdr_len = 10u;
+        v13_outb((uint16_t)(io_base + 0x12u), 0u);
+        v13_outb((uint16_t)(io_base + 0x12u), V13_STATUS_ACK | V13_STATUS_DRIVER);
+        uint32_t gf = v13_inl((uint16_t)(io_base + 0x00u)) & V13_FEAT_MAC;
+        v13_outl((uint16_t)(io_base + 0x04u), gf);
+        if ((gf & V13_FEAT_MAC) != 0u) {
+            for (uint16_t i = 0u; i < 6u; i++) {
+                g_v13_virtio.mac[i] = v13_inb((uint16_t)(io_base + 0x14u + i));
+            }
+        }
+    }
+
+    int rc = v13_vq_setup(
+        is_mod, common, io_base, notify_pa, notify_mul, 0u, g_v13_rx_vq_mem, &g_v13_virtio.rxq);
+    if (rc != 0) { return rc; }
+    rc = v13_vq_setup(
+        is_mod, common, io_base, notify_pa, notify_mul, 1u, g_v13_tx_vq_mem, &g_v13_virtio.txq);
+    if (rc != 0) { return rc; }
+
+    uint64_t *io64 = (uint64_t *)(void *)g_v13_ring_io;
+    io64[0] = (uint64_t)g_v13_virtio.rxq.qsz;
+    io64[1] = (uint64_t)g_v13_virtio.txq.qsz;
+    if (g_v13_virtio_dispatch_fn(
+            g_v13_ring_state, g_v13_ring_io, 1, (int64_t)g_v13_virtio.hdr_len) != 0) {
+        return -21;
+    }
+    g_v13_virtio_dispatch_calls++;
+    uint16_t n_rx = (uint16_t)io64[2];
+    uint16_t n_tx = (uint16_t)io64[3];
+    g_v13_virtio.rxq.n_bufs = n_rx;
+    g_v13_virtio.txq.n_bufs = n_tx;
+
+    for (uint16_t i = 0u; i < n_rx; i++) {
+        g_v13_virtio.rxq.desc[i].addr = (uint64_t)(uintptr_t)&g_v13_rx_bufs[i][0];
+        g_v13_virtio.rxq.desc[i].len = V13_PKT_BUF_SIZE;
+        g_v13_virtio.rxq.desc[i].flags = V13_DESC_F_WRITE;
+        g_v13_virtio.rxq.desc[i].next = 0u;
+        g_v13_virtio.rxq.avail->ring[i] = i;
+    }
+    v13_mb();
+    g_v13_virtio.rxq.avail->idx = n_rx;
+    g_v13_virtio.is_modern = is_mod;
+    g_v13_virtio.initialized = 1;
+
+    v13_mb();
+    if (is_mod) {
+        common->dev_status =
+            V13_STATUS_ACK | V13_STATUS_DRIVER | V13_STATUS_FEATURES_OK | V13_STATUS_DRIVER_OK;
+    } else {
+        v13_outb(
+            (uint16_t)(io_base + 0x12u),
+            V13_STATUS_ACK | V13_STATUS_DRIVER | V13_STATUS_DRIVER_OK);
+    }
+    v13_mb();
+    v13_notify_q(0u, &g_v13_virtio.rxq);
+    if (out_mac != NULL) {
+        v13_net_memcpy(out_mac, g_v13_virtio.mac, 6u);
+    }
+    if (log_fn != NULL) {
+        log_fn(is_mod
+            ? "NOBLE_NET_TRANSPORT:virtio_pci_modern_mmio\n"
+            : "NOBLE_NET_TRANSPORT:virtio_pci_legacy_pio\n");
+    }
+    return 0;
+}
+
+static uint64_t v13_tx_reclaim_batch(void) {
+    v13_vq_t *txq = &g_v13_virtio.txq;
+    if (g_v13_virtio_dispatch_fn == NULL) {
+        return 0ULL;
+    }
+    v13_mb();
+    uint16_t uidx = txq->used->idx;
+    uint16_t mask = (uint16_t)(txq->qsz - 1u);
+    uint16_t pending = (uint16_t)(uidx - g_v13_virtio.tx_last_used);
+    if (pending == 0u) {
+        return 0ULL;
+    }
+    uint64_t *io64 = (uint64_t *)(void *)g_v13_ring_io;
+    io64[0] = (uint64_t)uidx;
+    uint16_t n = pending > 16u ? 16u : pending;
+    for (uint16_t k = 0u; k < n; k++) {
+        uint16_t slot = (uint16_t)((g_v13_virtio.tx_last_used + k) & mask);
+        io64[8u + k] = (uint64_t)txq->used->ring[slot].id;
+    }
+    if (g_v13_virtio_dispatch_fn(g_v13_ring_state, g_v13_ring_io, 5, 16) >= 0) {
+        g_v13_virtio_dispatch_calls++;
+        g_v13_virtio.tx_last_used = (uint16_t)io64[2];
+        return io64[3];
+    }
+    g_v13_virtio_dispatch_calls++;
+    return 0ULL;
+}
+
+static void v13_emit_frame_cb(void *ctx, const uint8_t *frame, size_t len) {
+    (void)ctx;
+    if (!g_v13_virtio.initialized || g_v13_virtio_dispatch_fn == NULL ||
+        frame == NULL || len == 0u) {
+        return;
+    }
+    uint64_t *io64 = (uint64_t *)(void *)g_v13_ring_io;
+    int64_t rc = 0;
+    for (;;) {
+        (void)v13_tx_reclaim_batch();
+        rc = g_v13_virtio_dispatch_fn(g_v13_ring_state, g_v13_ring_io, 4, (int64_t)len);
+        g_v13_virtio_dispatch_calls++;
+        if (rc == 1) {
+            break;
+        }
+        if (rc < 0) {
+            return;
+        }
+        v13_pause();
+    }
+    uint16_t id = (uint16_t)io64[0];
+    uint16_t aslot = (uint16_t)io64[1];
+    uint16_t new_aidx = (uint16_t)io64[2];
+    size_t hdr_len = (size_t)io64[3];
+    uint32_t total_len = (uint32_t)io64[4];
+    uint8_t *buf = &g_v13_tx_bufs[id][0];
+    v13_net_memset(buf, 0u, hdr_len);
+    v13_net_memcpy(buf + hdr_len, frame, len);
+
+    v13_vq_t *txq = &g_v13_virtio.txq;
+    txq->desc[id].addr = (uint64_t)(uintptr_t)buf;
+    txq->desc[id].len = total_len;
+    txq->desc[id].flags = 0u;
+    txq->desc[id].next = 0u;
+    txq->avail->ring[aslot] = id;
+    v13_mb();
+    txq->avail->idx = new_aidx;
+    v13_mb();
+    v13_notify_q(1u, txq);
+    (void)v13_tx_reclaim_batch();
+}
+
+void noble_net_state_init(
+    noble_net_state_t *st,
+    const uint8_t mac[6],
+    const noble_net_config_t *cfg) {
+    if (st == NULL || cfg == NULL) {
+        return;
+    }
+    v13_net_memset(st, 0u, sizeof(*st));
+    v13_net_memcpy(st->mac, mac, 6u);
+    st->cfg = *cfg;
+    st->on_close = g_v13_global_close_cb;
+    if (g_v13_net_proto_fn != NULL) {
+        uint64_t mac48 = 0ULL;
+        for (uint32_t i = 0u; i < 6u; i++) {
+            mac48 = (mac48 << 8) | (uint64_t)mac[i];
+        }
+        const uint8_t *ipb = (const uint8_t *)&cfg->guest_ip_be;
+        uint64_t ip32 = ((uint64_t)ipb[0] << 24) | ((uint64_t)ipb[1] << 16) |
+                        ((uint64_t)ipb[2] << 8) | (uint64_t)ipb[3];
+        uint64_t *io64 = (uint64_t *)(void *)g_v13_proto_io;
+        io64[0] = mac48;
+        io64[1] = ip32;
+        io64[2] = (uint64_t)cfg->listen_port;
+        (void)g_v13_net_proto_fn(g_v13_proto_state, g_v13_proto_io, 0, 0);
+        g_v13_net_proto_calls++;
+    }
+}
+
+int noble_net_process_eth_frame(
+    noble_net_state_t *st,
+    const uint8_t *frame,
+    size_t frame_len,
+    noble_emit_frame_fn emit_frame,
+    void *emit_ctx) {
+    if (st == NULL || frame == NULL || emit_frame == NULL ||
+        g_v13_net_proto_fn == NULL || frame_len > 1536u) {
+        return 0;
+    }
+    v13_net_memcpy(g_v13_proto_io + 64u, frame, frame_len);
+    (void)g_v13_net_proto_fn(g_v13_proto_state, g_v13_proto_io, 1, (int64_t)frame_len);
+    g_v13_net_proto_calls++;
+
+    uint64_t *io64 = (uint64_t *)(void *)g_v13_proto_io;
+    size_t tx_len = (size_t)io64[0];
+    uint64_t action = io64[1];
+    uint32_t conn_id = (uint32_t)io64[2];
+    size_t app_off = (size_t)io64[3];
+    size_t app_len = (size_t)io64[4];
+    uint64_t rx_meta = io64[5];
+
+    if (action == 1ULL || action == 4ULL) {
+        if (tx_len > 0u) {
+            emit_frame(emit_ctx, g_v13_proto_io + 2048u, tx_len);
+        }
+        if (action == 4ULL && st->on_close != NULL) {
+            st->on_close(conn_id);
+        }
+        return 0;
+    }
+    if (action == 3ULL) {
+        if (st->on_close != NULL) {
+            st->on_close(conn_id);
+        }
+        return 0;
+    }
+    if (action == 2ULL && st->cfg.on_rx != NULL) {
+        int req_close = 0, req_shut = 0;
+        size_t reply_len = st->cfg.on_rx(
+            conn_id,
+            g_v13_proto_io + app_off,
+            app_len,
+            g_v13_tx_app_buf,
+            sizeof(g_v13_tx_app_buf),
+            &req_close,
+            &req_shut);
+        uint64_t rx_fin = rx_meta & 1ULL;
+        uint64_t send_fin = (req_close || req_shut || rx_fin != 0ULL) ? 1ULL : 0ULL;
+        size_t sent = 0u;
+        do {
+            size_t chunk = reply_len - sent;
+            if (chunk > NOBLE_TCP_TX_MSS) {
+                chunk = NOBLE_TCP_TX_MSS;
+            }
+            if (chunk > 0u) {
+                v13_net_memcpy(g_v13_proto_io + 2102u, g_v13_tx_app_buf + sent, chunk);
+            }
+            uint64_t is_last = (sent + chunk >= reply_len) ? 1ULL : 0ULL;
+            io64[2] = (uint64_t)conn_id;
+            io64[3] = (is_last << 1) | (send_fin << 2) | (rx_fin << 3);
+            int64_t eth_tot = g_v13_net_proto_fn(
+                g_v13_proto_state, g_v13_proto_io, 2, (int64_t)chunk);
+            g_v13_net_proto_calls++;
+            if (eth_tot > 0) {
+                emit_frame(emit_ctx, g_v13_proto_io + 2048u, (size_t)eth_tot);
+            }
+            sent += chunk;
+        } while (sent < reply_len);
+        if (send_fin != 0ULL && st->on_close != NULL) {
+            st->on_close(conn_id);
+        }
+        return req_shut ? 1 : 0;
+    }
+    return 0;
+}
+
+static int v13_poll_rx_once(noble_net_state_t *st) {
+    v13_vq_t *rxq = &g_v13_virtio.rxq;
+    if (g_v13_virtio_dispatch_fn == NULL) {
+        return 0;
+    }
+    v13_mb();
+    uint16_t uidx = rxq->used->idx;
+    uint16_t mask = (uint16_t)(rxq->qsz - 1u);
+    uint16_t pending = (uint16_t)(uidx - g_v13_virtio.rx_last_used);
+    if (pending == 0u) {
+        return 0;
+    }
+    uint64_t *io64 = (uint64_t *)(void *)g_v13_ring_io;
+    io64[0] = (uint64_t)uidx;
+    uint16_t n = pending > 16u ? 16u : pending;
+    for (uint16_t k = 0u; k < n; k++) {
+        uint16_t slot = (uint16_t)((g_v13_virtio.rx_last_used + k) & mask);
+        uint32_t id = rxq->used->ring[slot].id;
+        uint32_t len = rxq->used->ring[slot].len;
+        io64[8u + k] = (uint64_t)id | ((uint64_t)len << 32);
+    }
+    int64_t rc = g_v13_virtio_dispatch_fn(g_v13_ring_state, g_v13_ring_io, 2, 16);
+    g_v13_virtio_dispatch_calls++;
+    if (rc <= 0) {
+        return 0;
+    }
+    uint64_t cnt = io64[1];
+    g_v13_virtio.rx_last_used = (uint16_t)io64[2];
+    uint64_t rec_ids[16];
+    int shut = 0;
+    for (uint64_t k = 0ULL; k < cnt; k++) {
+        uint64_t id = io64[32u + k * 3u];
+        uint64_t poff = io64[33u + k * 3u];
+        uint64_t plen = io64[34u + k * 3u];
+        rec_ids[k] = id;
+        if (plen > 0ULL && !shut) {
+            if (noble_net_process_eth_frame(
+                    st, &g_v13_rx_bufs[id][poff], (size_t)plen, v13_emit_frame_cb, NULL) != 0) {
+                shut = 1;
+            }
+        }
+        rxq->desc[id].addr = (uint64_t)(uintptr_t)&g_v13_rx_bufs[id][0];
+        rxq->desc[id].len = V13_PKT_BUF_SIZE;
+        rxq->desc[id].flags = V13_DESC_F_WRITE;
+        rxq->desc[id].next = 0u;
+    }
+    v13_net_memcpy(&io64[8], rec_ids, (size_t)cnt * 8u);
+    if (g_v13_virtio_dispatch_fn(g_v13_ring_state, g_v13_ring_io, 3, (int64_t)cnt) > 0) {
+        g_v13_virtio_dispatch_calls++;
+        uint64_t rcnt = io64[1];
+        uint16_t new_aidx = (uint16_t)io64[2];
+        for (uint64_t k = 0ULL; k < rcnt; k++) {
+            rxq->avail->ring[io64[32u + k * 2u]] = (uint16_t)io64[33u + k * 2u];
+        }
+        v13_mb();
+        rxq->avail->idx = new_aidx;
+        v13_mb();
+        v13_notify_q(0u, rxq);
+    } else {
+        g_v13_virtio_dispatch_calls++;
+    }
+    return 1 | (shut ? 2 : 0);
+}
+
+int noble_net_serve_loop(const noble_net_config_t *cfg) {
+    if (cfg == NULL || !g_v13_virtio.initialized || g_v13_net_proto_fn == NULL) {
+        return -5;
+    }
+    noble_net_state_init(&g_v13_serve_state, g_v13_virtio.mac, cfg);
+    int64_t arp_len = g_v13_net_proto_fn(g_v13_proto_state, g_v13_proto_io, 3, 0);
+    g_v13_net_proto_calls++;
+    if (arp_len > 0) {
+        v13_emit_frame_cb(NULL, g_v13_proto_io + 2048u, (size_t)arp_len);
+    }
+    for (;;) {
+        int pr = v13_poll_rx_once(&g_v13_serve_state);
+        (void)v13_tx_reclaim_batch();
+        if ((pr & 2) != 0) {
+            for (uint32_t sp = 0u; sp < 500000u; sp++) {
+                (void)v13_poll_rx_once(&g_v13_serve_state);
+                uint64_t tfree = v13_tx_reclaim_batch();
+                int64_t open_c = g_v13_net_proto_fn(g_v13_proto_state, g_v13_proto_io, 4, 0);
+                g_v13_net_proto_calls++;
+                if (open_c == 0 && tfree >= (uint64_t)g_v13_virtio.txq.n_bufs) {
+                    break;
+                }
+                v13_pause();
+            }
+            return 0;
+        }
+        if ((pr & 1) == 0) {
+            v13_pause();
+        }
+    }
+}
+
+#else /* !NOBLE_USE_VERIFIED_V13_KERNELS */
 
 /* =========================================================================
  * Freestanding zero-libc helpers (guarded against compiler builtin lowering)
@@ -2976,4 +3741,5 @@ int noble_net_serve_loop(const noble_net_config_t *cfg) {
         }
     }
 }
+#endif /* NOBLE_USE_VERIFIED_V13_KERNELS */
 "##;

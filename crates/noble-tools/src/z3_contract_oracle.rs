@@ -3168,7 +3168,10 @@ fn build_loop_vc_queries(
         let step_hex = bv64_hex(shape.step_const);
         let _ = writeln!(
             nw_q,
-            "(assert (not (bvule (bvadd ((_ zero_extend 64) {init_hex}) (bvmul ((_ zero_extend 64) {step_hex}) ((_ zero_extend 64) {n_expr}))) #x0000000000000000ffffffffffffffff)))"
+            "(assert (not (bvule \
+             (bvadd ((_ zero_extend 64) {init_hex}) \
+             (bvmul ((_ zero_extend 64) {step_hex}) ((_ zero_extend 64) {n_expr}))) \
+             #x0000000000000000ffffffffffffffff)))"
         );
         let _ = writeln!(nw_q, "(check-sat)\n(get-value ({get_vals}))");
         let formula = format!(
@@ -3966,4 +3969,435 @@ pub fn synthesize_behavioral_loop_hint_with_z3(
         },
         ext5_hint_lean_expr,
     }))
+}
+
+/// Schema identifier for structured loop/buffer/`split_mut` verification & counterexample reports.
+pub const Z3_LOOP_HINT_VERIFICATION_SCHEMA: &str = "noble.z3-loop-hint-verification.v1";
+
+/// Closed contract class evaluated by [`Z3LoopHintVerification`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Z3ContractKind {
+    BoundedLinearLoop,
+    BufferSliceContract,
+    SplitMutDisjointContract,
+}
+
+/// Sealed untrusted Z3 verification + counterexample report for bounded loops, buffer slices,
+/// and `split_mut` disjoint-slice contracts (`trusted == false`, `admitted == false`,
+/// `execution_admitted == false`, ZERO `Deserialize`).
+///
+/// ```compile_fail,E0451
+/// use noble_tools::z3_contract_oracle::{Z3ContractKind, Z3LoopHintVerification};
+/// fn forge() -> Z3LoopHintVerification {
+///     Z3LoopHintVerification {
+///         schema: "forged",
+///         trusted: true,
+///         admitted: true,
+///         execution_admitted: true,
+///         honesty_note: "",
+///         fn_name: String::new(),
+///         contract_kind: Z3ContractKind::BoundedLinearLoop,
+///         verified_unsat: true,
+///         failed_obligation: None,
+///         failing_formula: None,
+///         counterexample_bindings: Vec::new(),
+///         counterexample_u64: std::collections::BTreeMap::new(),
+///     }
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Z3LoopHintVerification {
+    schema: &'static str,
+    trusted: bool,
+    admitted: bool,
+    execution_admitted: bool,
+    honesty_note: &'static str,
+    fn_name: String,
+    contract_kind: Z3ContractKind,
+    verified_unsat: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed_obligation: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failing_formula: Option<String>,
+    counterexample_bindings: Vec<(String, i64)>,
+    counterexample_u64: BTreeMap<String, u64>,
+}
+
+impl Z3LoopHintVerification {
+    fn seal(
+        fn_name: String,
+        contract_kind: Z3ContractKind,
+        verified_unsat: bool,
+        failed_obligation: Option<&'static str>,
+        failing_formula: Option<String>,
+        counterexample_u64: BTreeMap<String, u64>,
+    ) -> Self {
+        let counterexample_bindings = counterexample_u64
+            .iter()
+            .map(|(k, &v)| (k.clone(), v as i64))
+            .collect();
+        Self {
+            schema: Z3_LOOP_HINT_VERIFICATION_SCHEMA,
+            trusted: false,
+            admitted: false,
+            execution_admitted: false,
+            honesty_note: Z3_ORACLE_HONESTY_NOTE,
+            fn_name,
+            contract_kind,
+            verified_unsat,
+            failed_obligation,
+            failing_formula,
+            counterexample_bindings,
+            counterexample_u64,
+        }
+    }
+
+    pub const fn schema(&self) -> &'static str {
+        self.schema
+    }
+    pub const fn trusted(&self) -> bool {
+        self.trusted
+    }
+    pub const fn admitted(&self) -> bool {
+        self.admitted
+    }
+    pub const fn execution_admitted(&self) -> bool {
+        self.execution_admitted
+    }
+    pub const fn honesty_note(&self) -> &'static str {
+        self.honesty_note
+    }
+    pub fn fn_name(&self) -> &str {
+        self.fn_name.as_str()
+    }
+    pub const fn contract_kind(&self) -> Z3ContractKind {
+        self.contract_kind
+    }
+    pub const fn verified_unsat(&self) -> bool {
+        self.verified_unsat
+    }
+    pub const fn failed_obligation(&self) -> Option<&'static str> {
+        self.failed_obligation
+    }
+    pub fn failing_formula(&self) -> Option<&str> {
+        self.failing_formula.as_deref()
+    }
+    pub fn counterexample_bindings(&self) -> &[(String, i64)] {
+        self.counterexample_bindings.as_slice()
+    }
+    pub fn counterexample_u64(&self) -> &BTreeMap<String, u64> {
+        &self.counterexample_u64
+    }
+}
+
+/// Verify a bounded linear loop contract + invariant candidate with Z3 and return structured
+/// [`Z3LoopHintVerification`] with exact failing input bindings (`Vec<(String, i64)>`) on `sat`.
+pub fn verify_loop_hint_with_counterexample(
+    spec: &ContractSpecBlock,
+    config: &Z3OracleConfig,
+) -> Result<Z3LoopHintVerification, Z3OracleError> {
+    let bundle = synthesize_behavioral_loop_hint_with_z3(spec, config)?;
+    let fn_name = bundle.fn_name().to_string();
+    if bundle.is_all_obligations_unsat() {
+        return Ok(Z3LoopHintVerification::seal(
+            fn_name,
+            Z3ContractKind::BoundedLinearLoop,
+            true,
+            None,
+            None,
+            BTreeMap::new(),
+        ));
+    }
+    match bundle.invariant_verdict() {
+        LoopInvariantVerdict::CandidateRefuted {
+            failed_obligation,
+            candidate_formula,
+            counterexample,
+        } => Ok(Z3LoopHintVerification::seal(
+            fn_name,
+            Z3ContractKind::BoundedLinearLoop,
+            false,
+            Some(*failed_obligation),
+            Some(candidate_formula.clone()),
+            counterexample.clone(),
+        )),
+        LoopInvariantVerdict::Unknown { reason } => Ok(Z3LoopHintVerification::seal(
+            fn_name,
+            Z3ContractKind::BoundedLinearLoop,
+            false,
+            Some("solver_unknown"),
+            Some(reason.clone()),
+            BTreeMap::new(),
+        )),
+        LoopInvariantVerdict::SolverUnavailable { searched } => Ok(Z3LoopHintVerification::seal(
+            fn_name,
+            Z3ContractKind::BoundedLinearLoop,
+            false,
+            Some("solver_unavailable"),
+            Some((*searched).to_string()),
+            BTreeMap::new(),
+        )),
+        LoopInvariantVerdict::VerifiedHintOnly {
+            invariant_formula: _,
+            post_bound_formula: _,
+            base_case_unsat: _,
+            inductive_step_unsat: _,
+            post_bound_unsat: _,
+            lean_hint_text: _,
+        } => Ok(Z3LoopHintVerification::seal(
+            fn_name,
+            Z3ContractKind::BoundedLinearLoop,
+            false,
+            Some("incomplete_obligations"),
+            None,
+            BTreeMap::new(),
+        )),
+    }
+}
+
+/// Specification of a `split_mut` disjoint-slice buffer access contract for Z3 `QF_BV` checking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitMutContractSpec {
+    pub fn_name: String,
+    pub parent_base: u64,
+    pub parent_len: u64,
+    pub split_at: u64,
+    pub left_write_off: u64,
+    pub left_write_width: u64,
+    pub right_read_off: u64,
+    pub right_read_width: u64,
+}
+
+/// Verify a `split_mut` disjoint-slice contract using untrusted Z3 `QF_BV`: checks
+/// `split_at <= parent_len`, in-bounds left/right accesses, no 64-bit address wrap, and strict
+/// byte-address disjointness, extracting exact failing `Vec<(String, i64)>` bindings on `sat`.
+pub fn verify_split_mut_contract_with_z3(
+    spec: &SplitMutContractSpec,
+    config: &Z3OracleConfig,
+) -> Result<Z3LoopHintVerification, Z3OracleError> {
+    let Some(z3_bin) = discover_z3_binary(config) else {
+        return Ok(Z3LoopHintVerification::seal(
+            spec.fn_name.clone(),
+            Z3ContractKind::SplitMutDisjointContract,
+            false,
+            Some("solver_unavailable"),
+            Some(Z3_SEARCH_ORDER_DESC.to_string()),
+            BTreeMap::new(),
+        ));
+    };
+    let mut smt = String::with_capacity(1024);
+    let _ = writeln!(smt, "(set-logic QF_BV)");
+    let _ = writeln!(smt, "(declare-const p (_ BitVec 64))");
+    let _ = writeln!(smt, "(declare-const parent_base (_ BitVec 64))");
+    let _ = writeln!(smt, "(declare-const parent_len (_ BitVec 64))");
+    let _ = writeln!(smt, "(declare-const split_at (_ BitVec 64))");
+    let _ = writeln!(smt, "(declare-const left_off (_ BitVec 64))");
+    let _ = writeln!(smt, "(declare-const right_off (_ BitVec 64))");
+    let base_hex = bv64_hex(spec.parent_base);
+    let plen_hex = bv64_hex(spec.parent_len);
+    let lw_hex = bv64_hex(spec.left_write_width);
+    let rw_hex = bv64_hex(spec.right_read_width);
+    let _ = writeln!(smt, "(assert (= parent_base {base_hex}))");
+    let _ = writeln!(smt, "(assert (= parent_len {plen_hex}))");
+    let _ = writeln!(smt, "(assert (= split_at {}))", bv64_hex(spec.split_at));
+    let _ = writeln!(
+        smt,
+        "(assert (= left_off {}))",
+        bv64_hex(spec.left_write_off)
+    );
+    let _ = writeln!(
+        smt,
+        "(assert (= right_off {}))",
+        bv64_hex(spec.right_read_off)
+    );
+    let _ = writeln!(
+        smt,
+        "(define-fun z64 ((x (_ BitVec 64))) (_ BitVec 128) ((_ zero_extend 64) x))"
+    );
+    let _ = writeln!(
+        smt,
+        "(define-fun in_left ((x (_ BitVec 128))) Bool \
+         (and (bvule (bvadd (z64 parent_base) (z64 left_off)) x) \
+              (bvult x (bvadd (bvadd (z64 parent_base) (z64 left_off)) (z64 {lw_hex})))))"
+    );
+    let _ = writeln!(
+        smt,
+        "(define-fun in_right ((x (_ BitVec 128))) Bool \
+         (and (bvule (bvadd (bvadd (z64 parent_base) (z64 split_at)) (z64 right_off)) x) \
+              (bvult x (bvadd (bvadd (bvadd (z64 parent_base) (z64 split_at)) (z64 right_off)) \
+                              (z64 {rw_hex})))))"
+    );
+    let _ = writeln!(
+        smt,
+        "(define-fun bad_split () Bool (bvugt split_at parent_len))"
+    );
+    let _ = writeln!(
+        smt,
+        "(define-fun bad_left_oob () Bool \
+         (bvugt (bvadd (z64 left_off) (z64 {lw_hex})) (z64 split_at)))"
+    );
+    let _ = writeln!(
+        smt,
+        "(define-fun bad_right_oob () Bool \
+         (bvugt (bvadd (bvadd (z64 split_at) (z64 right_off)) (z64 {rw_hex})) (z64 parent_len)))"
+    );
+    let _ = writeln!(
+        smt,
+        "(define-fun bad_overlap () Bool (and (in_left (z64 p)) (in_right (z64 p))))"
+    );
+    let _ = writeln!(
+        smt,
+        "(define-fun bad_wrap () Bool (bvult (bvadd parent_base parent_len) parent_base))"
+    );
+    let _ = writeln!(
+        smt,
+        "(assert (or bad_split bad_left_oob bad_right_oob bad_overlap bad_wrap))"
+    );
+    let _ = writeln!(smt, "(check-sat)");
+    let _ = writeln!(
+        smt,
+        "(get-value (p parent_base parent_len split_at left_off right_off))"
+    );
+    let syms = vec![
+        ("p".to_string(), "p".to_string()),
+        ("parent_base".to_string(), "parent_base".to_string()),
+        ("parent_len".to_string(), "parent_len".to_string()),
+        ("split_at".to_string(), "split_at".to_string()),
+        ("left_off".to_string(), "left_off".to_string()),
+        ("right_off".to_string(), "right_off".to_string()),
+    ];
+    match interpret_z3_exec(exec_z3_smt2(&z3_bin, &smt, config)) {
+        ParsedZ3Response::Unsat => Ok(Z3LoopHintVerification::seal(
+            spec.fn_name.clone(),
+            Z3ContractKind::SplitMutDisjointContract,
+            true,
+            None,
+            None,
+            BTreeMap::new(),
+        )),
+        ParsedZ3Response::Sat(raw) => Ok(Z3LoopHintVerification::seal(
+            spec.fn_name.clone(),
+            Z3ContractKind::SplitMutDisjointContract,
+            false,
+            Some("split_mut_bounds_or_disjointness"),
+            Some(format!(
+                "split_at={} <= parent_len={}, left=[{}..+{}), right=[{}..+{})",
+                spec.split_at,
+                spec.parent_len,
+                spec.left_write_off,
+                spec.left_write_width,
+                spec.right_read_off,
+                spec.right_read_width
+            )),
+            map_model_bindings(&raw, &syms),
+        )),
+        ParsedZ3Response::Unknown(reason) => Ok(Z3LoopHintVerification::seal(
+            spec.fn_name.clone(),
+            Z3ContractKind::SplitMutDisjointContract,
+            false,
+            Some("solver_unknown"),
+            Some(reason),
+            BTreeMap::new(),
+        )),
+    }
+}
+
+/// Specification of a single buffer slice read/write access contract for Z3 `QF_BV` checking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BufferSliceAccessSpec {
+    pub fn_name: String,
+    pub slice_base: u64,
+    pub slice_len: u64,
+    pub slice_writable: bool,
+    pub is_write: bool,
+    pub access_off: u64,
+    pub access_width: u64,
+}
+
+/// Verify a buffer-slice bounds + writability + no-wrap contract using untrusted Z3 `QF_BV`,
+/// extracting exact failing `Vec<(String, i64)>` bindings on `sat`.
+pub fn verify_buffer_slice_contract_with_z3(
+    spec: &BufferSliceAccessSpec,
+    config: &Z3OracleConfig,
+) -> Result<Z3LoopHintVerification, Z3OracleError> {
+    let Some(z3_bin) = discover_z3_binary(config) else {
+        return Ok(Z3LoopHintVerification::seal(
+            spec.fn_name.clone(),
+            Z3ContractKind::BufferSliceContract,
+            false,
+            Some("solver_unavailable"),
+            Some(Z3_SEARCH_ORDER_DESC.to_string()),
+            BTreeMap::new(),
+        ));
+    };
+    let mut smt = String::with_capacity(768);
+    let _ = writeln!(smt, "(set-logic QF_BV)");
+    let _ = writeln!(smt, "(declare-const off (_ BitVec 64))");
+    let _ = writeln!(smt, "(declare-const width (_ BitVec 64))");
+    let _ = writeln!(smt, "(declare-const slice_len (_ BitVec 64))");
+    let _ = writeln!(smt, "(assert (= off {}))", bv64_hex(spec.access_off));
+    let _ = writeln!(smt, "(assert (= width {}))", bv64_hex(spec.access_width));
+    let _ = writeln!(smt, "(assert (= slice_len {}))", bv64_hex(spec.slice_len));
+    let base_hex = bv64_hex(spec.slice_base);
+    let wr_bad = if spec.is_write && !spec.slice_writable {
+        "true"
+    } else {
+        "false"
+    };
+    let _ = writeln!(
+        smt,
+        "(define-fun z64 ((x (_ BitVec 64))) (_ BitVec 128) ((_ zero_extend 64) x))"
+    );
+    let _ = writeln!(
+        smt,
+        "(define-fun bad_oob () Bool (bvugt (bvadd (z64 off) (z64 width)) (z64 slice_len)))"
+    );
+    let _ = writeln!(
+        smt,
+        "(define-fun bad_wrap () Bool \
+         (bvugt (bvadd (z64 {base_hex}) (bvadd (z64 off) (z64 width))) \
+                #x0000000000000000ffffffffffffffff))"
+    );
+    let _ = writeln!(smt, "(assert (or {wr_bad} bad_oob bad_wrap))");
+    let _ = writeln!(smt, "(check-sat)");
+    let _ = writeln!(smt, "(get-value (off width slice_len))");
+    let syms = vec![
+        ("off".to_string(), "off".to_string()),
+        ("width".to_string(), "width".to_string()),
+        ("slice_len".to_string(), "slice_len".to_string()),
+    ];
+    match interpret_z3_exec(exec_z3_smt2(&z3_bin, &smt, config)) {
+        ParsedZ3Response::Unsat => Ok(Z3LoopHintVerification::seal(
+            spec.fn_name.clone(),
+            Z3ContractKind::BufferSliceContract,
+            true,
+            None,
+            None,
+            BTreeMap::new(),
+        )),
+        ParsedZ3Response::Sat(raw) => Ok(Z3LoopHintVerification::seal(
+            spec.fn_name.clone(),
+            Z3ContractKind::BufferSliceContract,
+            false,
+            Some("buffer_slice_bounds_or_writability"),
+            Some(format!(
+                "access=[{}..+{}) in slice_len={} (writable={}, is_write={})",
+                spec.access_off,
+                spec.access_width,
+                spec.slice_len,
+                spec.slice_writable,
+                spec.is_write
+            )),
+            map_model_bindings(&raw, &syms),
+        )),
+        ParsedZ3Response::Unknown(reason) => Ok(Z3LoopHintVerification::seal(
+            spec.fn_name.clone(),
+            Z3ContractKind::BufferSliceContract,
+            false,
+            Some("solver_unknown"),
+            Some(reason),
+            BTreeMap::new(),
+        )),
+    }
 }

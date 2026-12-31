@@ -192,18 +192,148 @@ struct LeanFileInfo {
     imports: Vec<String>,
 }
 
-fn count_lean_file(repo_root: &Path, rel_path: &str) -> Result<LeanFileInfo, String> {
-    let abs = repo_root.join(rel_path);
-    let src = fs::read_to_string(&abs)
-        .map_err(|e| format!("failed reading Lean module {}: {e}", abs.display()))?;
-    let lines = split_lines_exact(&src);
+/// Strip comments/strings/raw-strings/char-literals (via `mask_rust_noncode`) AND exclude
+/// `#[cfg(test)]` items, returning only live Rust production code tokens.
+fn strip_rust_cfg_test_and_noncode(src: &str) -> String {
+    let cleaned = crate::source_strip::mask_rust_noncode(src);
+    let clean_lines = split_lines_exact(&cleaned);
+    let mut prod_lines = Vec::with_capacity(clean_lines.len());
+    let mut in_cfg_test = false;
+    let mut awaiting_item = false;
+    let mut brace_depth = 0isize;
+
+    for clean in clean_lines {
+        let cs = clean.trim();
+        if !in_cfg_test && !awaiting_item {
+            if cs.starts_with("#[cfg(test)]") {
+                awaiting_item = true;
+                continue;
+            }
+            prod_lines.push(clean);
+            continue;
+        }
+        let mut opens = 0isize;
+        let mut closes = 0isize;
+        for c in clean.chars() {
+            if c == '{' {
+                opens += 1;
+            } else if c == '}' {
+                closes += 1;
+            }
+        }
+        if awaiting_item {
+            if opens > 0 {
+                in_cfg_test = true;
+                awaiting_item = false;
+                brace_depth = opens - closes;
+                if brace_depth <= 0 {
+                    in_cfg_test = false;
+                    brace_depth = 0;
+                }
+            } else if cs.ends_with(';') {
+                awaiting_item = false;
+            }
+        } else if in_cfg_test {
+            brace_depth += opens - closes;
+            if brace_depth <= 0 {
+                in_cfg_test = false;
+                brace_depth = 0;
+            }
+        }
+    }
+
+    prod_lines.join("\n")
+}
+
+fn is_rust_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_ident_token(haystack: &str, token: &str, require_trailing_boundary: bool) -> bool {
+    let h = haystack.as_bytes();
+    let t = token.as_bytes();
+    if t.is_empty() || h.len() < t.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + t.len() <= h.len() {
+        if &h[i..i + t.len()] == t {
+            let left_ok = i == 0 || !is_rust_ident_byte(h[i - 1]);
+            let right_ok = if require_trailing_boundary {
+                i + t.len() == h.len() || !is_rust_ident_byte(h[i + t.len()])
+            } else {
+                true
+            };
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Return `true` iff masked Rust production code (comments, string/raw-string/char literals,
+/// and `#[cfg(test)]` items stripped via [`crate::source_strip::mask_rust_noncode`]) carries a
+/// real Verus verification marker (`verus!`, `verus_spec`, or `verus_verify`).
+pub fn has_verus_markers(src: &str) -> bool {
+    let prod = strip_rust_cfg_test_and_noncode(src);
+    contains_ident_token(&prod, "verus!", false)
+        || contains_ident_token(&prod, "verus_spec", true)
+        || contains_ident_token(&prod, "verus_verify", true)
+}
+
+/// Return `true` iff masked Rust production code contains any `fn ` item definition.
+pub fn has_rust_fn_definition(src: &str) -> bool {
+    let prod = strip_rust_cfg_test_and_noncode(src);
+    let b = prod.as_bytes();
+    if b.len() < 3 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + 2 < b.len() {
+        if b[i] == b'f' && b[i + 1] == b'n' && b[i + 2].is_ascii_whitespace() {
+            let left_ok = i == 0 || !is_rust_ident_byte(b[i - 1]);
+            if left_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Parse Lean 4 `import` module names after stripping `--` line comments, arbitrarily nested
+/// `/- ... -/` block comments, and string literals via [`crate::source_strip::mask_lean_noncode`].
+/// Supports optional leading `public` / `meta` / `private` modifiers and optional `import all`.
+pub fn parse_lean_imports(src: &str) -> Vec<String> {
+    let masked = crate::source_strip::mask_lean_noncode(src);
+    let lines = split_lines_exact(&masked);
     let mut imports = Vec::new();
     for line in &lines {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("import") {
-            if rest.starts_with(char::is_whitespace) {
-                let ident: String = rest
-                    .trim_start()
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut tokens = trimmed.split_whitespace();
+        let mut saw_import = false;
+        for tok in tokens.by_ref() {
+            match tok {
+                "public" | "meta" | "private" => continue,
+                "import" => {
+                    saw_import = true;
+                    break;
+                }
+                _ => break,
+            }
+        }
+        if saw_import {
+            let mut next_tok = tokens.next();
+            if next_tok == Some("all") {
+                next_tok = tokens.next();
+            }
+            if let Some(raw_mod) = next_tok {
+                let ident: String = raw_mod
                     .chars()
                     .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
                     .collect();
@@ -213,6 +343,15 @@ fn count_lean_file(repo_root: &Path, rel_path: &str) -> Result<LeanFileInfo, Str
             }
         }
     }
+    imports
+}
+
+fn count_lean_file(repo_root: &Path, rel_path: &str) -> Result<LeanFileInfo, String> {
+    let abs = repo_root.join(rel_path);
+    let src = fs::read_to_string(&abs)
+        .map_err(|e| format!("failed reading Lean module {}: {e}", abs.display()))?;
+    let lines = split_lines_exact(&src);
+    let imports = parse_lean_imports(&src);
     Ok(LeanFileInfo {
         path: rel_path.to_string(),
         loc: lines.len(),
@@ -258,6 +397,168 @@ fn collect_lean_closure(
     })
 }
 
+fn strip_toml_comment(line: &str) -> &str {
+    let b = line.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut i = 0usize;
+    while i < b.len() {
+        if in_double {
+            if b[i] == b'\\' {
+                i = (i + 2).min(b.len());
+                continue;
+            }
+            if b[i] == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b[i] == b'\'' {
+                in_single = false;
+            }
+        } else if b[i] == b'"' {
+            in_double = true;
+        } else if b[i] == b'\'' {
+            in_single = true;
+        } else if b[i] == b'#' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+fn unquote_toml_segment(seg: &str) -> &str {
+    let s = seg.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn split_toml_dotted_segments(header_inner: &str) -> Vec<&str> {
+    let b = header_inner.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut i = 0usize;
+    while i < b.len() {
+        if in_double {
+            if b[i] == b'\\' {
+                i = (i + 2).min(b.len());
+                continue;
+            }
+            if b[i] == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b[i] == b'\'' {
+                in_single = false;
+            }
+        } else if b[i] == b'"' {
+            in_double = true;
+        } else if b[i] == b'\'' {
+            in_single = true;
+        } else if b[i] == b'.' {
+            let seg = unquote_toml_segment(&header_inner[start..i]);
+            if !seg.is_empty() {
+                out.push(seg);
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let last = unquote_toml_segment(&header_inner[start..]);
+    if !last.is_empty() {
+        out.push(last);
+    }
+    out
+}
+
+fn line_declares_package_rename(rhs: &str, dep_name: &str) -> bool {
+    let double_pat = format!("\"{dep_name}\"");
+    let single_pat = format!("'{dep_name}'");
+    for part in rhs.split([',', '{', '}']) {
+        if let Some((k, v)) = part.split_once('=') {
+            if unquote_toml_segment(k) == "package" {
+                let vt = v.trim();
+                if vt == double_pat || vt == single_pat {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Return `true` iff `src` (Cargo.toml contents) declares `dep_name` as a normal or build
+/// dependency via `[dependencies]`, `[build-dependencies]`, `[dependencies.<crate>]`,
+/// `[build-dependencies.<crate>]`, `[target.<cfg>.dependencies]`,
+/// `[target.<cfg>.dependencies.<crate>]`, `[target.<cfg>.build-dependencies*]`, or a
+/// `package = "<crate>"` renamed dependency inside any of those tables.
+/// Ignores `[dev-dependencies*]` and comments.
+pub fn manifest_src_has_normal_dep(src: &str, dep_name: &str) -> bool {
+    let mut in_normal_deps_table = false;
+    let mut in_normal_dep_subtable = false;
+    for raw_line in src.lines() {
+        let trimmed = strip_toml_comment(raw_line).trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+            in_normal_deps_table = false;
+            in_normal_dep_subtable = false;
+            if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                let segs = split_toml_dotted_segments(inner);
+                match segs.as_slice() {
+                    ["dependencies"] | ["build-dependencies"] => {
+                        in_normal_deps_table = true;
+                    }
+                    ["dependencies", crate_seg, ..] | ["build-dependencies", crate_seg, ..] => {
+                        if *crate_seg == dep_name {
+                            return true;
+                        }
+                        in_normal_dep_subtable = true;
+                    }
+                    ["target", _, "dependencies"] | ["target", _, "build-dependencies"] => {
+                        in_normal_deps_table = true;
+                    }
+                    ["target", _, "dependencies", crate_seg, ..]
+                    | ["target", _, "build-dependencies", crate_seg, ..] => {
+                        if *crate_seg == dep_name {
+                            return true;
+                        }
+                        in_normal_dep_subtable = true;
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if in_normal_deps_table {
+            if let Some((lhs, rhs)) = trimmed.split_once('=') {
+                let key_segs = split_toml_dotted_segments(lhs);
+                if key_segs.first().copied() == Some(dep_name) {
+                    return true;
+                }
+                if line_declares_package_rename(rhs, dep_name) {
+                    return true;
+                }
+            }
+        } else if in_normal_dep_subtable {
+            if let Some((lhs, rhs)) = trimmed.split_once('=') {
+                if unquote_toml_segment(lhs) == "package" && unquote_toml_segment(rhs) == dep_name {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn manifest_has_normal_dep(
     repo_root: &Path,
     rel_path: &str,
@@ -266,26 +567,7 @@ fn manifest_has_normal_dep(
     let abs = repo_root.join(rel_path);
     let src = fs::read_to_string(&abs)
         .map_err(|e| format!("failed reading Cargo manifest {}: {e}", abs.display()))?;
-    let mut in_normal_deps = false;
-    for raw_line in src.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.starts_with('[') {
-            in_normal_deps = trimmed == "[dependencies]"
-                || trimmed == "[build-dependencies]"
-                || (trimmed.starts_with("[target.")
-                    && (trimmed.ends_with(".dependencies]")
-                        || trimmed.ends_with(".build-dependencies]")));
-            continue;
-        }
-        if !in_normal_deps || trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let key = trimmed.split(['=', '.']).next().unwrap_or("").trim();
-        if key == dep_name {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(manifest_src_has_normal_dep(&src, dep_name))
 }
 
 fn round2(n: f64) -> f64 {
@@ -396,6 +678,7 @@ pub struct LeanPinnedBaseClosure {
     pub path: String,
     pub role: String,
     pub minimal_base_defs: LeanGroupFootprint,
+    pub canonical_isa_base_closure: LeanGroupFootprint,
     pub core_7_modules: LeanGroupFootprint,
     pub full_transitive_import_closure: LeanGroupFootprint,
 }
@@ -407,9 +690,11 @@ pub struct OptionBTotals {
     pub option_b_full_including_pvh_os_rust_tcb_prod_loc: usize,
     pub option_b_pvh_os_extension_prod_loc: usize,
     pub option_b_lean_minimal_base_defs_loc: usize,
+    pub option_b_lean_canonical_isa_base_loc: usize,
     pub option_b_lean_base_core7_loc: usize,
     pub option_b_lean_base_transitive_loc: usize,
     pub option_b_total_live_rust_and_minimal_lean_loc: usize,
+    pub option_b_total_live_rust_and_canonical_isa_lean_loc: usize,
     pub option_b_total_live_rust_and_core7_lean_loc: usize,
     pub option_b_total_live_rust_and_transitive_lean_loc: usize,
     pub noble_pcc_depends_on_noble_ssa: bool,
@@ -582,6 +867,7 @@ pub fn classify_pcc_elf_core_file(rel_under_src: &str) -> Result<VerusTcbCategor
         | "tcb_parsers/lean_kernel_policy_core.rs"
         | "tcb_parsers/cic_ev_wc_core.rs"
         | "tcb_parsers/cic_kernel_exec_core.rs"
+        | "tcb_parsers/cic_soundness_core.rs"
         | "tcb_parsers/cic_typecheck_core.rs"
         | "tcb_parsers/dag_cic_env_core.rs"
         | "tcb_parsers/dag_cic_link_core.rs"
@@ -675,12 +961,121 @@ pub struct TcbParsersBreakdown {
     pub files: Vec<VerusTcbFileEntry>,
 }
 
+/// Closed 3-way disjoint partition of every file in `crates/noble-pcc-elf-core/src/`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MicrokernelPartitionTier {
+    StandaloneAdmissionMicrokernel,
+    ExtendedAdmissionBedrock,
+    OrchestrationAndCliVerus,
+}
+
+impl MicrokernelPartitionTier {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::StandaloneAdmissionMicrokernel => "standalone_admission_microkernel",
+            Self::ExtendedAdmissionBedrock => "extended_admission_bedrock",
+            Self::OrchestrationAndCliVerus => "orchestration_and_cli_verus",
+        }
+    }
+}
+
+/// Exact list of standalone Verus admission micro-kernel files under
+/// `crates/noble-pcc-elf-core/src/` (zero overlap with orchestration/CLI or extended bedrock).
+pub const STANDALONE_ADMISSION_MICROKERNEL_FILES: &[&str] = &[
+    "blake3_core.rs",
+    "pqc_lms_core.rs",
+    "elf64_loader.rs",
+    "elf64_loader/riscv64.rs",
+    "npkg_header_core.rs",
+    "npkg_header_core/v3.rs",
+    "nld1_nfat_core.rs",
+    "npkg_v3_seal_core.rs",
+    "wx_hotswap_core.rs",
+    "lean_kernel_arena_core.rs",
+    "lean_kernel_level_core.rs",
+    "lean_kernel_whnf_core.rs",
+    "lean_kernel_ind_core.rs",
+    "lean_kernel_driver_core.rs",
+    "tcb_parsers/npkg_v3_parse_core.rs",
+    "tcb_parsers/bytearray_reflect_core.rs",
+    "tcb_parsers/cic_soundness_core.rs",
+    "tcb_parsers/pcc_self_cic_core.rs",
+];
+
+/// Classify any file under `crates/noble-pcc-elf-core/src/` into its exact disjoint micro-kernel
+/// partition tier (fail-closed via [`classify_pcc_elf_core_file`]).
+pub fn classify_microkernel_partition(
+    rel_under_src: &str,
+) -> Result<MicrokernelPartitionTier, String> {
+    let cat = classify_pcc_elf_core_file(rel_under_src)?;
+    if STANDALONE_ADMISSION_MICROKERNEL_FILES.contains(&rel_under_src) {
+        if !cat.is_minimal_bedrock() {
+            return Err(format!(
+                "E_TCB_MICROKERNEL_TIER_CONFLICT: `{rel_under_src}` is listed in STANDALONE_ADMISSION_MICROKERNEL_FILES but belongs to non-bedrock category `{}`",
+                cat.id()
+            ));
+        }
+        return Ok(MicrokernelPartitionTier::StandaloneAdmissionMicrokernel);
+    }
+    if cat.is_minimal_bedrock() {
+        Ok(MicrokernelPartitionTier::ExtendedAdmissionBedrock)
+    } else {
+        Ok(MicrokernelPartitionTier::OrchestrationAndCliVerus)
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MicrokernelFileEntry {
+    pub path: String,
+    pub rel_under_src: String,
+    pub category: String,
+    pub partition_tier: String,
+    pub prod_loc: usize,
+    pub total_loc: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MinimalAdmissionMicrokernelProfile {
+    pub role: String,
+    pub standalone_microkernel_file_count: usize,
+    pub standalone_microkernel_prod_loc: usize,
+    pub standalone_microkernel_total_loc: usize,
+    pub extended_bedrock_file_count: usize,
+    pub extended_bedrock_prod_loc: usize,
+    pub orchestration_and_cli_verus_file_count: usize,
+    pub orchestration_and_cli_verus_loc: usize,
+    pub total_userland_verus_file_count: usize,
+    pub total_userland_verus_prod_loc: usize,
+    pub unverified_tcb_prod_loc: usize,
+    pub overlap_count: usize,
+    pub partition_sum_ok: bool,
+    pub microkernel_files: Vec<MicrokernelFileEntry>,
+    pub extended_bedrock_files: Vec<MicrokernelFileEntry>,
+    pub orchestration_and_cli_files: Vec<MicrokernelFileEntry>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CanonicalLeanBaseClosure {
+    pub seed_module: String,
+    pub role: String,
+    pub canonical_isa_base_closure: LeanGroupFootprint,
+    pub legacy_full_transitive_module_count: usize,
+    pub legacy_full_transitive_closure_loc: usize,
+    pub loc_saved_vs_legacy_transitive: isize,
+    pub reduction_vs_legacy_transitive_x: f64,
+    pub reduction_vs_legacy_transitive_pct: f64,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct LeanBaseClosureLoc {
     pub minimal_base_defs_loc: usize,
+    pub canonical_isa_base_closure_loc: usize,
+    pub canonical_isa_base_module_count: usize,
     pub core_7_modules_loc: usize,
     pub full_transitive_closure_loc: usize,
     pub canonical_x86_sem_loc: Option<usize>,
+    pub canonical_isa_base_reduction_vs_legacy_transitive_x: f64,
+    pub canonical_isa_base_reduction_vs_legacy_transitive_pct: f64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -704,6 +1099,8 @@ pub struct TcbFootprintReport {
     pub option_b_receipt_dependencies: OptionBReceiptDependencies,
     pub separate_disclosure_outside_option_b_admission: SeparateDisclosure,
     pub minimal_definition_tcb_tier: MinimalDefinitionTcbTier,
+    pub minimal_admission_microkernel: MinimalAdmissionMicrokernelProfile,
+    pub canonical_lean_base_closure: CanonicalLeanBaseClosure,
     pub honest_tcb_compression_breakdown: HonestTcbCompressionBreakdown,
 }
 
@@ -772,6 +1169,10 @@ pub fn build_tcb_footprint_report(repo_root: &Path) -> Result<TcbFootprintReport
     if lean_minimal_base.modules.is_empty() {
         return Err("missing required Lean minimal base module verification/gpu-lower/proofs/NobleBaseDefs.lean".to_string());
     }
+    let lean_canonical_isa_base = collect_lean_closure(repo_root, &["NobleCanonicalIsaBase"])?;
+    if lean_canonical_isa_base.modules.is_empty() {
+        return Err("missing required canonical multi-ISA Lean base module verification/gpu-lower/proofs/NobleCanonicalIsaBase.lean".to_string());
+    }
 
     let live_rust_tcb_prod_loc = pcc_elf_core.prod_loc
         + ssa_ast.prod_loc
@@ -791,6 +1192,8 @@ pub fn build_tcb_footprint_report(repo_root: &Path) -> Result<TcbFootprintReport
     let combined_ssa_lean_before_full = ssa_full.prod_loc + lean_transitive_closure.total_loc;
     let combined_ssa_lean_after = ssa_ast.prod_loc + lean_minimal_base.total_loc;
     let total_live_rust_and_minimal_lean = live_rust_tcb_prod_loc + lean_minimal_base.total_loc;
+    let total_live_rust_and_canonical_isa_lean =
+        live_rust_tcb_prod_loc + lean_canonical_isa_base.total_loc;
     let total_live_rust_and_core7_lean = live_rust_tcb_prod_loc + lean_core_seed_total;
     let total_live_rust_and_transitive_lean =
         live_rust_tcb_prod_loc + lean_transitive_closure.total_loc;
@@ -812,15 +1215,57 @@ pub fn build_tcb_footprint_report(repo_root: &Path) -> Result<TcbFootprintReport
     let mut tcb_parsers_orch_files = 0usize;
     let mut tcb_parsers_orch_prod_loc = 0usize;
 
+    let mut microkernel_files = Vec::new();
+    let mut extended_bedrock_files = Vec::new();
+    let mut orchestration_and_cli_files = Vec::new();
+    let mut microkernel_set = BTreeSet::new();
+    let mut extended_bedrock_set = BTreeSet::new();
+    let mut orchestration_set = BTreeSet::new();
+    let mut standalone_microkernel_prod_loc = 0usize;
+    let mut standalone_microkernel_total_loc = 0usize;
+    let mut extended_bedrock_prod_loc = 0usize;
+    let mut microkernel_orch_prod_loc = 0usize;
+    let mut unverified_tcb_prod_loc = 0usize;
+
     for rel in &pcc_elf_core_paths {
         let rel_under_src = rel
             .strip_prefix("crates/noble-pcc-elf-core/src/")
             .ok_or_else(|| format!("unexpected noble-pcc-elf-core path `{rel}`"))?;
         let cat = classify_pcc_elf_core_file(rel_under_src)?;
+        let part_tier = classify_microkernel_partition(rel_under_src)?;
         let abs = repo_root.join(rel);
         let src = fs::read_to_string(&abs)
             .map_err(|e| format!("failed reading {}: {e}", abs.display()))?;
         let counts = count_rust_loc(&src);
+        if has_rust_fn_definition(&src) && !has_verus_markers(&src) {
+            unverified_tcb_prod_loc += counts.prod_loc;
+        }
+        let mk_entry = MicrokernelFileEntry {
+            path: rel.clone(),
+            rel_under_src: rel_under_src.to_string(),
+            category: cat.id().to_string(),
+            partition_tier: part_tier.label().to_string(),
+            prod_loc: counts.prod_loc,
+            total_loc: counts.total_loc,
+        };
+        match part_tier {
+            MicrokernelPartitionTier::StandaloneAdmissionMicrokernel => {
+                microkernel_set.insert(rel_under_src.to_string());
+                standalone_microkernel_prod_loc += counts.prod_loc;
+                standalone_microkernel_total_loc += counts.total_loc;
+                microkernel_files.push(mk_entry);
+            }
+            MicrokernelPartitionTier::ExtendedAdmissionBedrock => {
+                extended_bedrock_set.insert(rel_under_src.to_string());
+                extended_bedrock_prod_loc += counts.prod_loc;
+                extended_bedrock_files.push(mk_entry);
+            }
+            MicrokernelPartitionTier::OrchestrationAndCliVerus => {
+                orchestration_set.insert(rel_under_src.to_string());
+                microkernel_orch_prod_loc += counts.prod_loc;
+                orchestration_and_cli_files.push(mk_entry);
+            }
+        }
         let is_parser = rel_under_src.starts_with("tcb_parsers/");
         if let Some(acc) = category_accum.get_mut(&cat) {
             acc.0 += 1;
@@ -851,6 +1296,42 @@ pub fn build_tcb_footprint_report(repo_root: &Path) -> Result<TcbFootprintReport
             });
         }
     }
+
+    // Scan the remaining 4 Option B Rust TCB crates so `unverified_tcb_prod_loc` covers ALL 5
+    // Option B TCB crates (noble-pcc-elf-core, noble-ssa-ast, noble-verify-core,
+    // noble-witness-check, noble-pcc). Files with zero `fn ` definitions in masked prod code
+    // (pure `pub mod` / `pub use` index files) are exempt; any file defining a `fn ` without
+    // real masked Verus markers adds its full `prod_loc` to `unverified_tcb_prod_loc`.
+    for other_tcb_dir in [
+        "crates/noble-ssa-ast/src",
+        "crates/noble-verify-core/src",
+        "crates/noble-witness-check/src",
+        "crates/noble-pcc/src",
+    ] {
+        let other_paths = walk_files(repo_root, other_tcb_dir, ".rs")?;
+        for rel in &other_paths {
+            let abs = repo_root.join(rel);
+            let src = fs::read_to_string(&abs)
+                .map_err(|e| format!("failed reading {}: {e}", abs.display()))?;
+            if has_rust_fn_definition(&src) && !has_verus_markers(&src) {
+                unverified_tcb_prod_loc += count_rust_loc(&src).prod_loc;
+            }
+        }
+    }
+
+    for &required_mk in STANDALONE_ADMISSION_MICROKERNEL_FILES {
+        if !microkernel_set.contains(required_mk) {
+            return Err(format!(
+                "E_TCB_MICROKERNEL_MISSING_FILE: required standalone micro-kernel file `crates/noble-pcc-elf-core/src/{required_mk}` is missing"
+            ));
+        }
+    }
+    let overlap_mk_ext = microkernel_set.intersection(&extended_bedrock_set).count();
+    let overlap_mk_orch = microkernel_set.intersection(&orchestration_set).count();
+    let overlap_ext_orch = extended_bedrock_set
+        .intersection(&orchestration_set)
+        .count();
+    let microkernel_overlap_count = overlap_mk_ext + overlap_mk_orch + overlap_ext_orch;
 
     let mut noble_pcc_elf_core_categories = Vec::with_capacity(VerusTcbCategory::ALL.len());
     let mut minimal_admission_bedrock_loc = 0usize;
@@ -891,17 +1372,41 @@ pub fn build_tcb_footprint_report(repo_root: &Path) -> Result<TcbFootprintReport
         .iter()
         .map(|c| c.prod_loc)
         .sum();
+    let microkernel_partition_sum_ok = microkernel_overlap_count == 0
+        && microkernel_orch_prod_loc == orchestration_and_cli_verus_loc
+        && standalone_microkernel_prod_loc + extended_bedrock_prod_loc
+            == minimal_admission_bedrock_loc
+        && standalone_microkernel_prod_loc
+            + extended_bedrock_prod_loc
+            + orchestration_and_cli_verus_loc
+            == pcc_elf_core.prod_loc
+        && microkernel_files.len()
+            + extended_bedrock_files.len()
+            + orchestration_and_cli_files.len()
+            == pcc_elf_core.file_count;
     let accounting_invariants_ok = minimal_admission_bedrock_loc + orchestration_and_cli_verus_loc
         == pcc_elf_core.prod_loc
         && cat_sum_loc == pcc_elf_core.prod_loc
         && tcb_parsers_bedrock_prod_loc + tcb_parsers_orch_prod_loc == tcb_parsers_prod_loc
-        && pcc_elf_core.prod_loc + pcc_core.prod_loc == total_verus_tcb_loc;
+        && pcc_elf_core.prod_loc + pcc_core.prod_loc == total_verus_tcb_loc
+        && microkernel_partition_sum_ok;
     if !accounting_invariants_ok {
         return Err(
-            "E_TCB_FOOTPRINT_ACCOUNTING_INVARIANT: Verus TCB category breakdown does not sum to crate total"
+            "E_TCB_FOOTPRINT_ACCOUNTING_INVARIANT: Verus TCB category or micro-kernel partition breakdown does not sum to crate total"
                 .to_string(),
         );
     }
+
+    let canonical_isa_reduction_x = safe_ratio(
+        lean_transitive_closure.total_loc,
+        lean_canonical_isa_base.total_loc,
+    );
+    let canonical_isa_reduction_pct = safe_pct_drop(
+        lean_transitive_closure.total_loc,
+        lean_canonical_isa_base.total_loc,
+    );
+    let canonical_isa_loc_saved =
+        (lean_transitive_closure.total_loc as isize) - (lean_canonical_isa_base.total_loc as isize);
 
     Ok(TcbFootprintReport {
         schema: "noble-tcb-footprint-report/v2".to_string(),
@@ -948,6 +1453,7 @@ pub fn build_tcb_footprint_report(repo_root: &Path) -> Result<TcbFootprintReport
                 path: "verification/gpu-lower/proofs/".to_string(),
                 role: "Pinned Lean 4.35 formal semantics base closure trusted by Option B receipts".to_string(),
                 minimal_base_defs: lean_minimal_base.clone(),
+                canonical_isa_base_closure: lean_canonical_isa_base.clone(),
                 core_7_modules: LeanGroupFootprint {
                     file_count: lean_core_seed_entries.len(),
                     total_loc: lean_core_seed_total,
@@ -961,9 +1467,12 @@ pub fn build_tcb_footprint_report(repo_root: &Path) -> Result<TcbFootprintReport
                 option_b_full_including_pvh_os_rust_tcb_prod_loc: full_rust_including_pvh_os_prod_loc,
                 option_b_pvh_os_extension_prod_loc: pcc_core.prod_loc,
                 option_b_lean_minimal_base_defs_loc: lean_minimal_base.total_loc,
+                option_b_lean_canonical_isa_base_loc: lean_canonical_isa_base.total_loc,
                 option_b_lean_base_core7_loc: lean_core_seed_total,
                 option_b_lean_base_transitive_loc: lean_transitive_closure.total_loc,
                 option_b_total_live_rust_and_minimal_lean_loc: total_live_rust_and_minimal_lean,
+                option_b_total_live_rust_and_canonical_isa_lean_loc:
+                    total_live_rust_and_canonical_isa_lean,
                 option_b_total_live_rust_and_core7_lean_loc: total_live_rust_and_core7_lean,
                 option_b_total_live_rust_and_transitive_lean_loc: total_live_rust_and_transitive_lean,
                 noble_pcc_depends_on_noble_ssa: pcc_depends_on_noble_ssa,
@@ -1047,6 +1556,34 @@ pub fn build_tcb_footprint_report(repo_root: &Path) -> Result<TcbFootprintReport
                 ),
             },
         },
+        minimal_admission_microkernel: MinimalAdmissionMicrokernelProfile {
+            role: "Exact disjoint Verus-verified standalone admission micro-kernel partition inside noble-pcc-elf-core (.npkg v3 parse/seal, ByteArrayRef, CIC soundness/kernel, BLAKE3/LMS, W^X) vs extended bedrock and orchestration/CLI cores".to_string(),
+            standalone_microkernel_file_count: microkernel_files.len(),
+            standalone_microkernel_prod_loc,
+            standalone_microkernel_total_loc,
+            extended_bedrock_file_count: extended_bedrock_files.len(),
+            extended_bedrock_prod_loc,
+            orchestration_and_cli_verus_file_count: orchestration_and_cli_files.len(),
+            orchestration_and_cli_verus_loc,
+            total_userland_verus_file_count: pcc_elf_core.file_count,
+            total_userland_verus_prod_loc: pcc_elf_core.prod_loc,
+            unverified_tcb_prod_loc,
+            overlap_count: microkernel_overlap_count,
+            partition_sum_ok: microkernel_partition_sum_ok,
+            microkernel_files,
+            extended_bedrock_files,
+            orchestration_and_cli_files,
+        },
+        canonical_lean_base_closure: CanonicalLeanBaseClosure {
+            seed_module: "NobleCanonicalIsaBase".to_string(),
+            role: "Compact canonical multi-ISA (x86_64/aarch64/riscv64) Lean 4.35 base closure anchored on NobleCanonicalIsaBase.lean, contrasted directly against the legacy 13-module transitive closure".to_string(),
+            canonical_isa_base_closure: lean_canonical_isa_base.clone(),
+            legacy_full_transitive_module_count: lean_transitive_closure.file_count,
+            legacy_full_transitive_closure_loc: lean_transitive_closure.total_loc,
+            loc_saved_vs_legacy_transitive: canonical_isa_loc_saved,
+            reduction_vs_legacy_transitive_x: canonical_isa_reduction_x,
+            reduction_vs_legacy_transitive_pct: canonical_isa_reduction_pct,
+        },
         honest_tcb_compression_breakdown: HonestTcbCompressionBreakdown {
             total_verus_tcb_loc,
             userland_verus_tcb_loc: pcc_elf_core.prod_loc,
@@ -1056,9 +1593,13 @@ pub fn build_tcb_footprint_report(repo_root: &Path) -> Result<TcbFootprintReport
             effective_minimal_admission_tcb_loc,
             lean_base_closure_loc: LeanBaseClosureLoc {
                 minimal_base_defs_loc: lean_minimal_base.total_loc,
+                canonical_isa_base_closure_loc: lean_canonical_isa_base.total_loc,
+                canonical_isa_base_module_count: lean_canonical_isa_base.file_count,
                 core_7_modules_loc: lean_core_seed_total,
                 full_transitive_closure_loc: lean_transitive_closure.total_loc,
                 canonical_x86_sem_loc,
+                canonical_isa_base_reduction_vs_legacy_transitive_x: canonical_isa_reduction_x,
+                canonical_isa_base_reduction_vs_legacy_transitive_pct: canonical_isa_reduction_pct,
             },
             noble_pcc_elf_core_categories,
             tcb_parsers_breakdown: TcbParsersBreakdown {
@@ -1145,6 +1686,15 @@ pub fn format_tcb_footprint_markdown(report: &TcbFootprintReport) -> String {
             lc.minimal_base_defs.file_count,
             format_commas(lc.minimal_base_defs.total_loc),
             format_commas(lc.minimal_base_defs.total_loc)
+        ),
+        format!(
+            "| Lean canonical multi-ISA base (`NobleCanonicalIsaBase`) | `{}` | {} | {} | {} | Compact multi-ISA (`x86_64`/`aarch64`/`riscv64`) transitive base closure (**{}x / -{}%** vs legacy 13-module closure) |",
+            lc.path,
+            lc.canonical_isa_base_closure.file_count,
+            format_commas(lc.canonical_isa_base_closure.total_loc),
+            format_commas(lc.canonical_isa_base_closure.total_loc),
+            format_js_float(report.canonical_lean_base_closure.reduction_vs_legacy_transitive_x),
+            format_js_float(report.canonical_lean_base_closure.reduction_vs_legacy_transitive_pct)
         ),
         format!(
             "| Lean base (7 core modules) | `{}` | {} | {} | {} | Full `NobleMemSem`..`X86_64RegAllocSuperoptSem` |",
@@ -1306,7 +1856,99 @@ pub fn format_tcb_footprint_markdown(report: &TcbFootprintReport) -> String {
         ));
     }
 
+    let mk = &report.minimal_admission_microkernel;
+    let can = &report.canonical_lean_base_closure;
+    lines.push(String::new());
+    lines.push("## Minimal Admission Micro-Kernel Profile (`noble-pcc-elf-core`)".to_string());
+    lines.push(String::new());
+    lines.push("| Partition Tier | Files | Prod LOC | Notes |".to_string());
+    lines.push("|---|---:|---:|---|".to_string());
+    lines.push(format!(
+        "| `standalone_admission_microkernel` | {} | **{}** | `.npkg` v3 parse/seal + `ByteArrayRef` + `cic_soundness_core` + `pcc_self_cic_core` + BLAKE3/LMS + W^X |",
+        mk.standalone_microkernel_file_count,
+        format_commas(mk.standalone_microkernel_prod_loc)
+    ));
+    lines.push(format!(
+        "| `extended_admission_bedrock` | {} | **{}** | Remaining bedrock geometry, Merkle, statement, and CIC typecheck cores |",
+        mk.extended_bedrock_file_count,
+        format_commas(mk.extended_bedrock_prod_loc)
+    ));
+    lines.push(format!(
+        "| `orchestration_and_cli_verus` | {} | **{}** | CLI / report / custody / roles / sandbox / WASM Verus cores |",
+        mk.orchestration_and_cli_verus_file_count,
+        format_commas(mk.orchestration_and_cli_verus_loc)
+    ));
+    lines.push(format!(
+        "| **Total `noble-pcc-elf-core` (0 overlap, `unverified_tcb_prod_loc = {}`)** | **{}** | **{}** | Exact disjoint partition (`partition_sum_ok = {}`) |",
+        mk.unverified_tcb_prod_loc,
+        mk.total_userland_verus_file_count,
+        format_commas(mk.total_userland_verus_prod_loc),
+        mk.partition_sum_ok
+    ));
+    lines.push(String::new());
+    lines.push("## Canonical Multi-ISA Lean Base Closure (`NobleCanonicalIsaBase`)".to_string());
+    lines.push(String::new());
+    lines.push(
+        "| Lean Base Closure | Modules | Total LOC | Reduction vs Legacy 13-Module Closure |"
+            .to_string(),
+    );
+    lines.push("|---|---:|---:|---|".to_string());
+    lines.push(format!(
+        "| `NobleCanonicalIsaBase` (canonical multi-ISA closure) | {} | **{}** | **{}x** (**-{} LOC / -{}%**) |",
+        can.canonical_isa_base_closure.file_count,
+        format_commas(can.canonical_isa_base_closure.total_loc),
+        format_js_float(can.reduction_vs_legacy_transitive_x),
+        format_commas_isize(can.loc_saved_vs_legacy_transitive),
+        format_js_float(can.reduction_vs_legacy_transitive_pct)
+    ));
+    lines.push(format!(
+        "| Legacy `full_transitive_import_closure` | {} | **{}** | baseline (`1x`) |",
+        can.legacy_full_transitive_module_count,
+        format_commas(can.legacy_full_transitive_closure_loc)
+    ));
+    lines.push(String::new());
+    for m in &can.canonical_isa_base_closure.modules {
+        lines.push(format!(
+            "- `{}` (`{}`): {} LOC",
+            m.module,
+            m.path,
+            format_commas(m.loc)
+        ));
+    }
+
     lines.join("\n")
+}
+
+/// Compute the real count of failed TCB footprint, partition, verification-coverage, and
+/// dependency-cutover accounting invariants on `report` (wired into Verus
+/// `check_tcb_footprint_and_ledger_ratchet` with zero hardcoded `0`).
+pub fn count_tcb_footprint_gate_failures(report: &TcbFootprintReport) -> u32 {
+    let tot = &report.option_b_receipt_dependencies.totals;
+    let mk = &report.minimal_admission_microkernel;
+    let br = &report.honest_tcb_compression_breakdown;
+    let mut failures = 0u32;
+    if !br.accounting_invariants_ok {
+        failures = failures.saturating_add(1);
+    }
+    if !mk.partition_sum_ok {
+        failures = failures.saturating_add(1);
+    }
+    if mk.overlap_count > 0 {
+        failures = failures.saturating_add(1);
+    }
+    if mk.unverified_tcb_prod_loc > 0 {
+        failures = failures.saturating_add(1);
+    }
+    if tot.noble_pcc_depends_on_noble_ssa {
+        failures = failures.saturating_add(1);
+    }
+    if tot.noble_witness_check_depends_on_noble_ssa {
+        failures = failures.saturating_add(1);
+    }
+    if tot.noble_witness_check_depends_on_full_pcc_core {
+        failures = failures.saturating_add(1);
+    }
+    failures
 }
 
 /// Execute `noble-ci-gates tcb-footprint-report`.
@@ -1342,11 +1984,15 @@ pub fn run_tcb_footprint_cli(repo_root: &Path, args: &[String]) -> Result<(), St
         .option_b_receipt_dependencies
         .totals
         .option_b_full_including_pvh_os_rust_tcb_prod_loc as u64;
+    let gate_failures = count_tcb_footprint_gate_failures(&report);
     noble_verified_cores::ci_gates_core::check_tcb_footprint_and_ledger_ratchet(
         live_loc,
         full_loc,
-        0,
-        live_loc > 0,
+        gate_failures,
+        live_loc > 0
+            && report
+                .honest_tcb_compression_breakdown
+                .accounting_invariants_ok,
     )
     .map_err(|e| format!("TCB footprint Verus invariant failed: {e:?}"))?;
     let pretty_json = serde_json::to_string_pretty(&report)
