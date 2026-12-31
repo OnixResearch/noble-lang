@@ -4535,6 +4535,95 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-native-refine-ext5 = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-native-refine-ext5";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleNativeRefineExt5 (imul imm32, rol, 32-bit ALU, AVX2 lane steps, Z3 hint-guided loop validation)";
+        receiptName = "lean-tk-native-refine-ext5.log";
+        passBanner = "TRIPLE_KERNEL_NATIVE_REFINE_EXT5_PASS";
+        modules = [
+          {
+            name = "NobleNativeRefineExt5";
+            minDecls = 1750;
+            theorems = [
+              "NobleNativeExt5.imulImm32_eq_mul_sext"
+              "NobleNativeExt5.rol64_mod64"
+              "NobleNativeExt5.alu32_gap_ops_upper_zero"
+              "NobleNativeExt5.validateExt5Kernel_sound"
+              "NobleNativeExt5.avx2LaneStep_lane64_eq"
+              "NobleNativeExt5.avx2VecLoop_refines_scalar4Loop"
+              "NobleNativeExt5.validateHintGuidedLoop_sound"
+              "NobleNativeExt5.validateHintGuidedLoopWithKernel_sound"
+              "NobleNativeExt5.behavioralNativeKernelCert_of_validate"
+              "NobleNativeExt5.behavioralHintLoopCert_of_validate"
+              "NobleNativeExt5.behavioralScalarKernelCert_of_validate"
+              "NobleNativeExt5.witnessExt5SuperoptMix_e2e"
+              "NobleNativeExt5.witnessExt5HintLoop_e2e"
+              "NobleNativeExt5.witnessExt5Avx2VecStep_e2e"
+              "NobleNativeExt5.negA_bad_hint_rejected"
+              "NobleNativeExt5.negB_tampered_byte_rejected"
+              "NobleNativeExt5.negC_bad_avx2_lane_step_rejected"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-bytearray-reflect = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-bytearray-reflect";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleByteArrayReflectSem (O(1) BLAKE3 ByteArrayRef reflective code binding soundness and tamper rejection)";
+        receiptName = "lean-tk-bytearray-reflect.log";
+        passBanner = "TRIPLE_KERNEL_BYTEARRAY_REFLECT_PASS";
+        modules = [
+          {
+            name = "NobleByteArrayReflectSem";
+            minDecls = 120;
+            theorems = [
+              "NobleByteArrayReflect.bytearray_reflect_binding_sound"
+              "NobleByteArrayReflect.bytearray_reflect_binding_complete"
+              "NobleByteArrayReflect.bytearray_ref_equiv_list_u8"
+              "NobleByteArrayReflect.bytearray_ref_o1_term_size"
+              "NobleByteArrayReflect.bytearray_ref_beats_legacy_at_16k_64k_128k"
+              "NobleByteArrayReflect.neg_bytearray_1bit_tamper_rejected"
+              "NobleByteArrayReflect.neg_bytearray_len_mismatch_rejected"
+              "NobleByteArrayReflect.neg_bytearray_truncation_rejected"
+              "NobleByteArrayReflect.neg_bytearray_zero_digest_rejected"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-canonical-x86-sem = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-canonical-x86-sem";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleCanonicalX86Sem (unified canonical x86-64 ABI semantics with required stackMem0 and SQLite/RegionMachine bridges)";
+        receiptName = "lean-tk-canonical-x86-sem.log";
+        passBanner = "TRIPLE_KERNEL_CANONICAL_X86_SEM_PASS";
+        modules = [
+          {
+            name = "NobleCanonicalX86Sem";
+            minDecls = 320;
+            theorems = [
+              "NobleCanonicalX86Sem.execUnifiedLoopWithPeak_fst_eq_loop"
+              "NobleCanonicalX86Sem.execUnifiedMemAbiWithPeak_fst_eq"
+              "NobleCanonicalX86Sem.execUnifiedMemAbi_fuel_mono"
+              "NobleCanonicalX86Sem.execUnifiedMemAbi_frame_preserved"
+              "NobleCanonicalX86Sem.execUnifiedInstr_eq_execMemInstr_of_non_push_pop"
+              "NobleCanonicalX86Sem.execUnifiedLoop_eq_execMemLoop_of_no_push_pop"
+              "NobleCanonicalX86Sem.canonical_abi_agrees_with_execMemInstr"
+              "NobleCanonicalX86Sem.canonical_abi_leaf_stack_invariant"
+              "NobleCanonicalX86Sem.canonical_abi_rsp_and_retPc_of_exec"
+              "NobleCanonicalX86Sem.canonical_abi_preserves_callee_saved_and_frame"
+              "NobleCanonicalX86Sem.canonical_call_contract_readonly_preserved"
+              "NobleCanonicalX86Sem.canonical_sql_evalCond_eq_x86MemSem"
+              "NobleCanonicalX86Sem.canonical_sql_cmpFlags64_eq_x86MemSem"
+              "NobleCanonicalX86Sem.canonical_sql_addFlags64_eq_x86MemSem"
+              "NobleCanonicalX86Sem.canonical_sql_logicFlags64_eq_x86MemSem"
+              "NobleCanonicalX86Sem.pos_canonical_abi_leaf_add_verified"
+              "NobleCanonicalX86Sem.neg_canonical_abi_clobber_refuted"
+              "NobleCanonicalX86Sem.neg_canonical_abi_rsp_drift_refuted"
+            ];
+          }
+        ];
+      };
+
       lean-tk-lexical-borrow-par-split = mkLeanTripleKernelCheck {
         pname = "noble-lean-tk-lexical-borrow-par-split";
         description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleLexicalBorrowSound (Austral/Pure-Borrow split_mut) and NobleParSplitMutSound (N-way List.Perm fork-join schedule confluence)";
@@ -4670,6 +4759,9 @@ ${verifyModuleCalls}
           lean-tk-standards-npkg-v3-contracts
           lean-tk-track3-machine-byte-closure
           lean-tk-native-refine-ext4
+          lean-tk-native-refine-ext5
+          lean-tk-bytearray-reflect
+          lean-tk-canonical-x86-sem
           lean-tk-lexical-borrow-par-split
           ;
       };

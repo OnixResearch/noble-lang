@@ -151,8 +151,9 @@ in
         cargo --offline xtask diff-fuzz-5-verifiers --seed 53 --cases 250 >&2
         cargo test --offline -p noble-witness-check --test npkg_v3_and_release_defaults --test keyless_artifact_pins --test npkg_conformance_v1 --test witness_check_cli >&2
         cargo test --offline -p noble-spec-dossier >&2
-        cargo test --offline -p noble-lower --test shared_ra_tests --test vc_cert_solver_tests >&2
-        cargo test --offline -p noble-ssa --test effect_handlers_e2e --test lexical_borrow_e2e --test par_split_mut_e2e >&2
+        cargo test --offline -p noble-lower --test shared_ra_tests --test vc_cert_solver_tests --test superopt_portfolio_zen5_e2e --test pvh_v12_c_shell_burndown >&2
+        cargo test --offline -p noble-ssa --test effect_handlers_e2e --test lexical_borrow_e2e --test par_split_mut_e2e --test structured_frontend_e2e >&2
+        cargo test --offline -p noble-verify-core --test bytearray_reflect_e2e >&2
         cargo test --offline -p noble-store-core >&2
         if [ -z "${NOBLE_Z3_BIN:-}" ]; then
           if command -v z3 >/dev/null 2>&1; then
@@ -175,9 +176,11 @@ in
             export NOBLE_Z3_BIN
           fi
         fi
-        cargo test --offline -p noble-tools --test ucm_cli_e2e --test ucm_prove_test_cli_e2e --test ucm_lsp_e2e --test stdlib_ffi_stage0_crosscheck_e2e --test z3_contract_oracle_e2e >&2
+        cargo test --offline -p noble-tools --test ucm_cli_e2e --test ucm_prove_test_cli_e2e --test ucm_lsp_e2e --test stdlib_ffi_stage0_crosscheck_e2e --test z3_contract_oracle_e2e --test evolve_cli_e2e >&2
         cargo test --offline --manifest-path tools/noble-pack/Cargo.toml >&2
-        cargo test --offline --manifest-path tools/noble-iroh-store/Cargo.toml --test ucm_iroh_p2p_e2e --test ucm_cache_sync_e2e --test ucm_remote_compute_e2e --test ucm_ops_lan_execd_e2e --test ucm_quic_scale_soak_e2e --test ucm_execd_tailscale_integration_e2e --test ucm_iroh_native_multiplex_e2e >&2
+        cargo test --offline --manifest-path tools/noble-execd/Cargo.toml --test exec_json_receipt_e2e >&2
+        cargo test --offline --manifest-path tools/noble-verify-abi/Cargo.toml --test admit_open_v3_e2e >&2
+        cargo test --offline --manifest-path tools/noble-iroh-store/Cargo.toml --test ucm_iroh_p2p_e2e --test ucm_cache_sync_e2e --test ucm_remote_compute_e2e --test ucm_ops_lan_execd_e2e --test ucm_quic_scale_soak_e2e --test ucm_execd_tailscale_integration_e2e --test ucm_iroh_native_multiplex_e2e --test fleet_dogfood_v12_e2e >&2
         printf 'diff-fuzz-gate-ok\n'
       "%,
 
@@ -202,8 +205,8 @@ in
             CHECK_COUNT="$RAW_CHECKS"
             ;;
         esac
-        if [ "$CHECK_COUNT" -lt 72 ]; then
-          echo "ERROR: expected >= 72 Nix flake checks, got $CHECK_COUNT" >&2
+        if [ "$CHECK_COUNT" -lt 75 ]; then
+          echo "ERROR: expected >= 75 Nix flake checks, got $CHECK_COUNT" >&2
           exit 2
         fi
         SCRATCH="$(mktemp -d)"

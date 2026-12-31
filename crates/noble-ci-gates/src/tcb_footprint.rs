@@ -564,6 +564,7 @@ pub fn classify_pcc_elf_core_file(rel_under_src: &str) -> Result<VerusTcbCategor
         | "ouroboros_binding_core.rs"
         | "store_link_core.rs"
         | "tcb_parsers/binary_delta_table_core.rs"
+        | "tcb_parsers/bytearray_reflect_core.rs"
         | "tcb_parsers/npkg_v3_parse_core.rs"
         | "tcb_parsers/v3_delta_ev_core.rs"
         | "tcb_parsers/store_lms_delta_core.rs" => Ok(VerusTcbCategory::NpkgV3AndDeltaBinding),

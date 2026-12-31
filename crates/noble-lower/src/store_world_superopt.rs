@@ -227,6 +227,7 @@ pub struct PortfolioCandidateArtifact {
 struct SuperoptOptions {
     enable_swar_unroll_4x: bool,
     enable_avx2_simd: bool,
+    enable_v12_peepholes: bool,
 }
 
 impl SuperoptOptions {
@@ -234,6 +235,7 @@ impl SuperoptOptions {
         Self {
             enable_swar_unroll_4x: false,
             enable_avx2_simd: true,
+            enable_v12_peepholes: false,
         }
     }
 
@@ -242,18 +244,22 @@ impl SuperoptOptions {
             LowerCandidateProfile::BaselineRegalloc => Self {
                 enable_swar_unroll_4x: false,
                 enable_avx2_simd: false,
+                enable_v12_peepholes: false,
             },
             LowerCandidateProfile::SuperoptPeephole => Self {
                 enable_swar_unroll_4x: false,
                 enable_avx2_simd: false,
+                enable_v12_peepholes: true,
             },
             LowerCandidateProfile::SwarUnrolled4x => Self {
                 enable_swar_unroll_4x: true,
                 enable_avx2_simd: false,
+                enable_v12_peepholes: true,
             },
             LowerCandidateProfile::SimdAvx2Vectorized => Self {
                 enable_swar_unroll_4x: true,
                 enable_avx2_simd: true,
+                enable_v12_peepholes: true,
             },
         }
     }
@@ -6436,6 +6442,7 @@ fn update_known_zext32(inst: SuperoptTypedInst, known_zext32: u16) -> u16 {
 fn optimize_superopt_asm(
     asm: TypedAsmProgram<SuperoptTypedInst>,
     stats: &mut SuperoptPassStats,
+    enable_v12_peepholes: bool,
 ) -> TypedAsmProgram<SuperoptTypedInst> {
     // Prefer non-scratch allocatable regs first so forwarded sources stay live longer.
     const SUPEROPT_PREF_GPRS: [Gpr; 14] = [
@@ -6525,14 +6532,16 @@ fn optimize_superopt_asm(
 
                 // Redundant in-place 32-bit zero-extension `mov r32, r32` when upper 32 bits
                 // of `r` are already provably zero in this basic block.
-                if let TypedAsmItem::Inst(SuperoptTypedInst::Mov32ZextRR { dst, src }) =
-                    compact_items[i]
-                {
-                    if dst == src && (known_zext32 & rbit(src)) != 0 {
-                        stats.redundant_zext_elided += 1;
-                        changed = true;
-                        i += 1;
-                        continue;
+                if enable_v12_peepholes {
+                    if let TypedAsmItem::Inst(SuperoptTypedInst::Mov32ZextRR { dst, src }) =
+                        compact_items[i]
+                    {
+                        if dst == src && (known_zext32 & rbit(src)) != 0 {
+                            stats.redundant_zext_elided += 1;
+                            changed = true;
+                            i += 1;
+                            continue;
+                        }
                     }
                 }
 
@@ -6637,7 +6646,7 @@ fn optimize_superopt_asm(
                                 SuperoptTypedInst::Base(RegAllocInst::ShiftOne {
                                     op: ShiftOp::Shl,
                                     dst: d2,
-                                }) if d2 == dst && src != Gpr::Rsp => {
+                                }) if enable_v12_peepholes && d2 == dst && src != Gpr::Rsp => {
                                     let fused = SuperoptTypedInst::LeaIdxDisp {
                                         dst,
                                         base: src,
@@ -6660,99 +6669,105 @@ fn optimize_superopt_asm(
                     // - `lea dst, [base + d1]; add/sub dst, d2` -> `lea dst, [base + (d1 + d2)]`
                     // - `lea dst, [base + d1]; add dst, idx` -> `lea dst, [base + idx + d1]`
                     // - `lea dst, [base + idx + d1]; add/sub dst, d2` -> `lea dst, [base + idx + (d1 + d2)]`
-                    if let (TypedAsmItem::Inst(first_inst), TypedAsmItem::Inst(next_inst)) =
-                        (compact_items[i], compact_items[i + 1])
-                    {
-                        let imm_delta = |expected_dst: Gpr| -> Option<i32> {
-                            match next_inst {
-                                SuperoptTypedInst::Base(RegAllocInst::AluRI8 {
-                                    op: AluOp::Add,
-                                    dst: d2,
-                                    imm8,
-                                }) if d2 == expected_dst => Some(i32::from(imm8)),
-                                SuperoptTypedInst::Base(RegAllocInst::AluRI32 {
-                                    op: AluOp::Add,
-                                    dst: d2,
-                                    imm32,
-                                }) if d2 == expected_dst => Some(imm32),
-                                SuperoptTypedInst::Base(RegAllocInst::AluRI8 {
-                                    op: AluOp::Sub,
-                                    dst: d2,
-                                    imm8,
-                                }) if d2 == expected_dst && imm8 != i8::MIN => {
-                                    Some(-i32::from(imm8))
-                                }
-                                _ => None,
-                            }
-                        };
-                        match first_inst {
-                            SuperoptTypedInst::LeaDisp { dst, base, disp }
-                                if base != Gpr::Rsp && dst != Gpr::Rsp =>
-                            {
-                                if let Some(delta) = imm_delta(dst) {
-                                    if let Some(total) = disp_kind_to_i32(disp).checked_add(delta) {
-                                        let fused = SuperoptTypedInst::LeaDisp {
-                                            dst,
-                                            base,
-                                            disp: DispKind::shortest_for_base(base, total),
-                                        };
-                                        out.push(TypedAsmItem::Inst(fused));
-                                        known_zext32 = update_known_zext32(fused, known_zext32);
-                                        stats.lea_folded += 1;
-                                        changed = true;
-                                        i += 2;
-                                        continue;
+                    if enable_v12_peepholes {
+                        if let (TypedAsmItem::Inst(first_inst), TypedAsmItem::Inst(next_inst)) =
+                            (compact_items[i], compact_items[i + 1])
+                        {
+                            let imm_delta = |expected_dst: Gpr| -> Option<i32> {
+                                match next_inst {
+                                    SuperoptTypedInst::Base(RegAllocInst::AluRI8 {
+                                        op: AluOp::Add,
+                                        dst: d2,
+                                        imm8,
+                                    }) if d2 == expected_dst => Some(i32::from(imm8)),
+                                    SuperoptTypedInst::Base(RegAllocInst::AluRI32 {
+                                        op: AluOp::Add,
+                                        dst: d2,
+                                        imm32,
+                                    }) if d2 == expected_dst => Some(imm32),
+                                    SuperoptTypedInst::Base(RegAllocInst::AluRI8 {
+                                        op: AluOp::Sub,
+                                        dst: d2,
+                                        imm8,
+                                    }) if d2 == expected_dst && imm8 != i8::MIN => {
+                                        Some(-i32::from(imm8))
                                     }
+                                    _ => None,
                                 }
-                                if let SuperoptTypedInst::Base(RegAllocInst::AluRR {
-                                    op: AluOp::Add,
-                                    dst: d2,
-                                    src: idx,
-                                }) = next_inst
+                            };
+                            match first_inst {
+                                SuperoptTypedInst::LeaDisp { dst, base, disp }
+                                    if base != Gpr::Rsp && dst != Gpr::Rsp =>
                                 {
-                                    if d2 == dst && idx != dst && idx != Gpr::Rsp {
-                                        let fused = SuperoptTypedInst::LeaIdxDisp {
-                                            dst,
-                                            base,
-                                            idx,
-                                            disp: DispKind::shortest_for_base(
+                                    if let Some(delta) = imm_delta(dst) {
+                                        if let Some(total) =
+                                            disp_kind_to_i32(disp).checked_add(delta)
+                                        {
+                                            let fused = SuperoptTypedInst::LeaDisp {
+                                                dst,
                                                 base,
-                                                disp_kind_to_i32(disp),
-                                            ),
-                                        };
-                                        out.push(TypedAsmItem::Inst(fused));
-                                        known_zext32 = update_known_zext32(fused, known_zext32);
-                                        stats.lea_folded += 1;
-                                        changed = true;
-                                        i += 2;
-                                        continue;
+                                                disp: DispKind::shortest_for_base(base, total),
+                                            };
+                                            out.push(TypedAsmItem::Inst(fused));
+                                            known_zext32 = update_known_zext32(fused, known_zext32);
+                                            stats.lea_folded += 1;
+                                            changed = true;
+                                            i += 2;
+                                            continue;
+                                        }
+                                    }
+                                    if let SuperoptTypedInst::Base(RegAllocInst::AluRR {
+                                        op: AluOp::Add,
+                                        dst: d2,
+                                        src: idx,
+                                    }) = next_inst
+                                    {
+                                        if d2 == dst && idx != dst && idx != Gpr::Rsp {
+                                            let fused = SuperoptTypedInst::LeaIdxDisp {
+                                                dst,
+                                                base,
+                                                idx,
+                                                disp: DispKind::shortest_for_base(
+                                                    base,
+                                                    disp_kind_to_i32(disp),
+                                                ),
+                                            };
+                                            out.push(TypedAsmItem::Inst(fused));
+                                            known_zext32 = update_known_zext32(fused, known_zext32);
+                                            stats.lea_folded += 1;
+                                            changed = true;
+                                            i += 2;
+                                            continue;
+                                        }
                                     }
                                 }
-                            }
-                            SuperoptTypedInst::LeaIdxDisp {
-                                dst,
-                                base,
-                                idx,
-                                disp,
-                            } if base != Gpr::Rsp && idx != Gpr::Rsp && dst != Gpr::Rsp => {
-                                if let Some(delta) = imm_delta(dst) {
-                                    if let Some(total) = disp_kind_to_i32(disp).checked_add(delta) {
-                                        let fused = SuperoptTypedInst::LeaIdxDisp {
-                                            dst,
-                                            base,
-                                            idx,
-                                            disp: DispKind::shortest_for_base(base, total),
-                                        };
-                                        out.push(TypedAsmItem::Inst(fused));
-                                        known_zext32 = update_known_zext32(fused, known_zext32);
-                                        stats.lea_folded += 1;
-                                        changed = true;
-                                        i += 2;
-                                        continue;
+                                SuperoptTypedInst::LeaIdxDisp {
+                                    dst,
+                                    base,
+                                    idx,
+                                    disp,
+                                } if base != Gpr::Rsp && idx != Gpr::Rsp && dst != Gpr::Rsp => {
+                                    if let Some(delta) = imm_delta(dst) {
+                                        if let Some(total) =
+                                            disp_kind_to_i32(disp).checked_add(delta)
+                                        {
+                                            let fused = SuperoptTypedInst::LeaIdxDisp {
+                                                dst,
+                                                base,
+                                                idx,
+                                                disp: DispKind::shortest_for_base(base, total),
+                                            };
+                                            out.push(TypedAsmItem::Inst(fused));
+                                            known_zext32 = update_known_zext32(fused, known_zext32);
+                                            stats.lea_folded += 1;
+                                            changed = true;
+                                            i += 2;
+                                            continue;
+                                        }
                                     }
                                 }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
                 }
@@ -6882,7 +6897,8 @@ fn compile_store_world_superopt_with_options(
     let mut stats = emitter.stats;
     stats.imm64_hoisted = plan.imm64_hoisted;
     let loop_labels = emitter.loops;
-    let optimized_asm = optimize_superopt_asm(emitter.asm, &mut stats);
+    let optimized_asm =
+        optimize_superopt_asm(emitter.asm, &mut stats, options.enable_v12_peepholes);
     let encoded = optimized_asm
         .encode_leaf(BranchRelaxPolicy::RelaxShort)
         .map_err(superopt_encode_err)?;

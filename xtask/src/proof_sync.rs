@@ -168,7 +168,7 @@ pub const EMBEDDED_BYTE_PROOF_PINS: &[EmbeddedByteProofPin] = &[
 
 pub const STORE_WORLD_SUPEROPT_EMITTER_PIN: (&str, &str) = (
     "crates/noble-lower/src/store_world_superopt.rs",
-    "9748b27ba4aa0377505fed2725960f6bdd5ce2ebf60715a69cf889a7c46cb7e8",
+    "5a3b091a7898598642fd6f9db7e3166585048df616ec0fd9c3252f317307cd57",
 );
 
 /// Summary returned on successful proof-sync verification (ZERO `Deserialize`).

@@ -211,6 +211,11 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
             noble_tools::ucm_cli::run_ucm_cli(rest).map_err(map_workflow_err)?;
             Ok(0)
         }
+        "evolve" => {
+            noble_tools::evolve_cli::run_evolve_command(rest)
+                .map_err(|e| CliError::fail("E_EVOLVE", e))?;
+            Ok(0)
+        }
         "view" => {
             noble_tools::view::run_view_cli(rest).map_err(map_view_err)?;
             Ok(0)
