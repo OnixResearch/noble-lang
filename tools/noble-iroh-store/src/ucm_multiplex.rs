@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iroh::endpoint::{Connection, Incoming, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
@@ -57,6 +57,116 @@ use crate::ucm_sync::{
 
 /// Fail-closed error code: accepted connection negotiated an ALPN not served by this multiplexer.
 pub const E_MULTIPLEX_UNKNOWN_ALPN: &str = "E_MULTIPLEX_UNKNOWN_ALPN";
+
+/// Schema identifier for production atomic `ucm-daemon` `/health` JSON status snapshots.
+pub const UCM_DAEMON_HEALTH_SCHEMA: &str = "noble-ucm-daemon-health/v1";
+
+/// Domain separator for [`UcmDaemonHealthSnapshot::snapshot_blake3`].
+pub const UCM_DAEMON_HEALTH_DIGEST_DOMAIN: &[u8] = b"noble-ucm-daemon-health-digest/v1\0";
+
+/// Exact `noble-iroh-store` crate binary version stamped into health snapshots.
+pub const UCM_DAEMON_BINARY_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Default periodic refresh interval for atomic `--health-file` snapshots.
+pub const DEFAULT_HEALTH_SNAPSHOT_INTERVAL_MS: u64 = 1_000;
+pub const MIN_HEALTH_SNAPSHOT_INTERVAL_MS: u64 = 100;
+pub const MAX_HEALTH_SNAPSHOT_INTERVAL_MS: u64 = 60_000;
+
+/// Production live `/health` status JSON snapshot emitted atomically by `ucm-daemon`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UcmDaemonHealthSnapshot {
+    pub schema: String,
+    pub binary_version: String,
+    pub endpoint_id: String,
+    pub bind_mode: String,
+    pub push_policy: String,
+    pub compute_cache_write_policy: String,
+    pub active_alpns: Vec<String>,
+    pub admitted_npkg_count: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub served_requests_total: u64,
+    pub ucm_sync_requests: u64,
+    pub cache_sync_requests: u64,
+    pub compute_requests: u64,
+    pub rejected_unauthorized_peers: u64,
+    pub allowed_peer_count: usize,
+    pub uptime_secs: u64,
+    pub uptime_ms: u64,
+    pub snapshot_unix_secs: u64,
+    pub snapshot_blake3: String,
+}
+
+impl UcmDaemonHealthSnapshot {
+    /// Compute canonical domain-separated BLAKE3 digest over all snapshot fields (zero wildcards).
+    #[must_use]
+    pub fn compute_digest(&self) -> String {
+        let Self {
+            schema,
+            binary_version,
+            endpoint_id,
+            bind_mode,
+            push_policy,
+            compute_cache_write_policy,
+            active_alpns,
+            admitted_npkg_count,
+            cache_hits,
+            cache_misses,
+            served_requests_total,
+            ucm_sync_requests,
+            cache_sync_requests,
+            compute_requests,
+            rejected_unauthorized_peers,
+            allowed_peer_count,
+            uptime_secs,
+            uptime_ms,
+            snapshot_unix_secs,
+            snapshot_blake3: _,
+        } = self;
+        let mut h = blake3::Hasher::new();
+        h.update(UCM_DAEMON_HEALTH_DIGEST_DOMAIN);
+        for s in [
+            schema.as_str(),
+            binary_version.as_str(),
+            endpoint_id.as_str(),
+            bind_mode.as_str(),
+            push_policy.as_str(),
+            compute_cache_write_policy.as_str(),
+        ] {
+            h.update(&(s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+        h.update(&(active_alpns.len() as u64).to_le_bytes());
+        for alpn in active_alpns {
+            h.update(&(alpn.len() as u64).to_le_bytes());
+            h.update(alpn.as_bytes());
+        }
+        for v in [
+            *admitted_npkg_count,
+            *cache_hits,
+            *cache_misses,
+            *served_requests_total,
+            *ucm_sync_requests,
+            *cache_sync_requests,
+            *compute_requests,
+            *rejected_unauthorized_peers,
+            *allowed_peer_count as u64,
+            *uptime_secs,
+            *uptime_ms,
+            *snapshot_unix_secs,
+        ] {
+            h.update(&v.to_le_bytes());
+        }
+        h.finalize().to_hex().to_string()
+    }
+
+    /// Verify that `snapshot_blake3` matches the recomputed canonical digest.
+    #[must_use]
+    pub fn verify_digest(&self) -> bool {
+        self.snapshot_blake3 == self.compute_digest()
+    }
+}
 
 /// Dedicated short pre-authentication handshake timeout preventing unauthenticated stalled peers
 /// from holding handshake slots indefinitely.
@@ -127,6 +237,7 @@ pub struct IrohUcmMultiplexServer {
     compute_cache_misses: Arc<AtomicU64>,
     compute_return_values: Arc<RwLock<BTreeMap<Blake3Hex32, u64>>>,
     rejected_unauthorized_peers: Arc<AtomicU64>,
+    started_at: Arc<Instant>,
 }
 
 impl IrohUcmMultiplexServer {
@@ -244,6 +355,7 @@ impl IrohUcmMultiplexServer {
             compute_cache_misses: Arc::new(AtomicU64::new(0)),
             compute_return_values: Arc::new(RwLock::new(BTreeMap::new())),
             rejected_unauthorized_peers: Arc::new(AtomicU64::new(0)),
+            started_at: Arc::new(crate::iroh_transport::monotonic_now()),
         })
     }
 
@@ -429,6 +541,58 @@ impl IrohUcmMultiplexServer {
             cache_misses: self.compute_cache_misses.load(Ordering::Acquire),
             rejected_unauthorized_peers: self.rejected_unauthorized_peers.load(Ordering::Acquire),
         }
+    }
+
+    pub(crate) fn started_at(&self) -> Instant {
+        *self.started_at
+    }
+
+    /// Build a deterministic production `/health` status JSON snapshot from injected clock and
+    /// store-count inputs (pure-core; filesystem/clock I/O lives in `iroh_transport`).
+    #[must_use]
+    pub fn daemon_health_snapshot_at(
+        &self,
+        admitted_npkg_count: u64,
+        uptime: Duration,
+        snapshot_unix_secs: u64,
+    ) -> UcmDaemonHealthSnapshot {
+        let uptime_secs = uptime.as_secs();
+        let uptime_ms = u64::try_from(uptime.as_millis()).unwrap_or(u64::MAX);
+        let ucm_sync_requests = self.ucm_served_requests.load(Ordering::Acquire);
+        let cache_sync_requests = self.cache_served_requests.load(Ordering::Acquire);
+        let compute_requests = self.compute_served_requests.load(Ordering::Acquire);
+        let served_requests_total = ucm_sync_requests
+            .saturating_add(cache_sync_requests)
+            .saturating_add(compute_requests);
+        let push_policy = access_push_policy_snapshot(&self.access_policy);
+        let mut snap = UcmDaemonHealthSnapshot {
+            schema: UCM_DAEMON_HEALTH_SCHEMA.to_string(),
+            binary_version: UCM_DAEMON_BINARY_VERSION.to_string(),
+            endpoint_id: self.endpoint.id().to_string(),
+            bind_mode: self.bind_profile.label().to_string(),
+            push_policy: push_policy.label().to_string(),
+            compute_cache_write_policy: self.compute_cache_write_policy().label().to_string(),
+            active_alpns: vec![
+                String::from_utf8_lossy(NOBLE_UCM_SYNC_ALPN).into_owned(),
+                String::from_utf8_lossy(NOBLE_UCM_CACHE_SYNC_ALPN).into_owned(),
+                String::from_utf8_lossy(UCM_COMPUTE_ALPN).into_owned(),
+            ],
+            admitted_npkg_count,
+            cache_hits: self.compute_cache_hits.load(Ordering::Acquire),
+            cache_misses: self.compute_cache_misses.load(Ordering::Acquire),
+            served_requests_total,
+            ucm_sync_requests,
+            cache_sync_requests,
+            compute_requests,
+            rejected_unauthorized_peers: self.rejected_unauthorized_peers.load(Ordering::Acquire),
+            allowed_peer_count: access_allowed_peer_count(&self.access_policy),
+            uptime_secs,
+            uptime_ms,
+            snapshot_unix_secs,
+            snapshot_blake3: String::new(),
+        };
+        snap.snapshot_blake3 = snap.compute_digest();
+        snap
     }
 
     /// Spawn an unbounded background accept loop multiplexing all three UCM ALPNs.

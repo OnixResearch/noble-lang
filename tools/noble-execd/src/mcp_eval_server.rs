@@ -350,6 +350,10 @@ pub struct McpAdmitRunReport {
     /// Always `false` here: the output is a digest, the symbol is never run (audit H2).
     pub code_executed: bool,
     pub admitted: bool,
+    pub spec_verified: bool,
+    pub code_blake3: String,
+    pub return_value: i64,
+    pub elapsed_us: u64,
     pub is_independent_kernel_verified: bool,
     pub independent_kernel_verified: bool,
 }
@@ -981,6 +985,10 @@ impl McpEvalServer {
             output_bytes,
             code_executed,
             admitted,
+            spec_verified,
+            code_blake3,
+            return_value,
+            elapsed_us,
             independent_kernel_verified,
         } = receipt;
 
@@ -1005,6 +1013,10 @@ impl McpEvalServer {
             output_bytes,
             code_executed,
             admitted,
+            spec_verified,
+            code_blake3,
+            return_value,
+            elapsed_us,
             is_independent_kernel_verified: independent_kernel_verified,
             independent_kernel_verified,
         };
@@ -1564,17 +1576,18 @@ fn parse_symbol_bindings_json(
             )
         })?;
         let symbol = field("symbol")?;
-        let code_layout =
-            match field("code_layout")? {
-                "flat_u8" => noble_verify_core::option_b_dag::ByteListLayout::FlatU8,
-                "chunked_list_u8" => noble_verify_core::option_b_dag::ByteListLayout::ChunkedListU8,
-                other => return Err(crate::error::Failure::new(
+        let code_layout = match field("code_layout")? {
+            "flat_u8" => noble_verify_core::option_b_dag::ByteListLayout::FlatU8,
+            "chunked_list_u8" => noble_verify_core::option_b_dag::ByteListLayout::ChunkedListU8,
+            other => {
+                return Err(crate::error::Failure::new(
                     E_EVAL_UNBOUND_STATEMENT,
                     format!(
                         "unknown code_layout `{other}` (expected `flat_u8` or `chunked_list_u8`)"
                     ),
-                )),
-            };
+                ))
+            }
+        };
         let binding = DeltaCodeBinding {
             code_def: field("code_def")?.to_string(),
             code_layout,

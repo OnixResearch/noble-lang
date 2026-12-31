@@ -22,9 +22,9 @@ use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _, PermissionsExt as
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{compiler_fence, AtomicUsize, Ordering};
+use std::sync::atomic::{compiler_fence, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iroh::endpoint::{presets, Connection};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, TransportAddr};
@@ -3881,5 +3881,206 @@ pub fn query_execd_health(socket_path: &Path) -> Result<serde_json::Value, CoreE
         ExecdRpcResponse::Admitted(_) | ExecdRpcResponse::CacheStatus(_) => Err(
             CoreError::Transport("unexpected noble-execd response to Health RPC".to_string()),
         ),
+    }
+}
+
+const HEALTH_NPKG_V3_MAGIC_PREFIX: [u8; 8] = *b"NPKG\x03\x00\x00\x00";
+const MAX_HEALTH_BLOB_SCAN_ENTRIES: usize = 65_536;
+static HEALTH_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn monotonic_now() -> Instant {
+    Instant::now()
+}
+
+fn is_npkg_v3_file(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic).is_ok() && magic == HEALTH_NPKG_V3_MAGIC_PREFIX
+}
+
+fn count_store_npkg_v3_blobs(store_dir: &Path) -> u64 {
+    let blobs_root = store_dir.join("blobs");
+    let Ok(shards) = fs::read_dir(&blobs_root) else {
+        return 0;
+    };
+    let mut scanned = 0usize;
+    let mut count = 0u64;
+    for shard_entry in shards.flatten() {
+        if scanned >= MAX_HEALTH_BLOB_SCAN_ENTRIES {
+            break;
+        }
+        let shard_path = shard_entry.path();
+        let Ok(meta) = fs::symlink_metadata(&shard_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_file() {
+            scanned = scanned.saturating_add(1);
+            count = count.saturating_add(u64::from(is_npkg_v3_file(&shard_path)));
+            continue;
+        }
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(&shard_path) else {
+            continue;
+        };
+        for file_entry in files.flatten() {
+            if scanned >= MAX_HEALTH_BLOB_SCAN_ENTRIES {
+                break;
+            }
+            let file_path = file_entry.path();
+            let Ok(fmeta) = fs::symlink_metadata(&file_path) else {
+                continue;
+            };
+            if fmeta.file_type().is_symlink() || !fmeta.file_type().is_file() {
+                continue;
+            }
+            scanned = scanned.saturating_add(1);
+            count = count.saturating_add(u64::from(is_npkg_v3_file(&file_path)));
+        }
+    }
+    count
+}
+
+fn resolve_health_snapshot_target(path: &Path) -> Result<(PathBuf, String, PathBuf), CoreError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            CoreError::Transport(format!(
+                "health snapshot path `{}` must have a parent directory",
+                path.display()
+            ))
+        })?;
+    let file_name = path.file_name().and_then(|s| s.to_str()).ok_or_else(|| {
+        CoreError::Transport(format!(
+            "health snapshot path `{}` must have a valid UTF-8 filename",
+            path.display()
+        ))
+    })?;
+    if file_name.is_empty() || file_name == "." || file_name == ".." {
+        return Err(CoreError::Transport(format!(
+            "invalid health snapshot filename `{file_name}`"
+        )));
+    }
+    let resolved_parent = resolve_out_dir_path(parent)?;
+    reject_symlink_in_path(&resolved_parent, true)?;
+    let target = resolved_parent.join(file_name);
+    if target.exists() || fs::symlink_metadata(&target).is_ok() {
+        reject_symlink_in_path(&target, false)?;
+    }
+    Ok((resolved_parent, file_name.to_string(), target))
+}
+
+fn write_atomic_json_file(
+    resolved_parent: &Path,
+    file_name: &str,
+    target: &Path,
+    payload: &[u8],
+) -> Result<(), CoreError> {
+    let seq = HEALTH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = resolved_parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let write_res = (|| -> Result<(), CoreError> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut file = opts.open(&tmp_path).map_err(|e| {
+            CoreError::Transport(format!(
+                "create temp health file `{}`: {e}",
+                tmp_path.display()
+            ))
+        })?;
+        file.write_all(payload).map_err(|e| {
+            CoreError::Transport(format!(
+                "write temp health file `{}`: {e}",
+                tmp_path.display()
+            ))
+        })?;
+        file.write_all(b"\n").map_err(|e| {
+            CoreError::Transport(format!("write newline to `{}`: {e}", tmp_path.display()))
+        })?;
+        file.sync_all().map_err(|e| {
+            CoreError::Transport(format!(
+                "fsync temp health file `{}`: {e}",
+                tmp_path.display()
+            ))
+        })?;
+        drop(file);
+        fs::rename(&tmp_path, target).map_err(|e| {
+            CoreError::Transport(format!(
+                "atomic rename `{}` -> `{}`: {e}",
+                tmp_path.display(),
+                target.display()
+            ))
+        })?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+impl crate::ucm_multiplex::IrohUcmMultiplexServer {
+    /// Return a complete production `/health` status JSON snapshot covering all 3 active ALPNs,
+    /// admitted `.npkg` v3 count, cache hits/misses, peer allowlist count, uptime, and version.
+    #[must_use]
+    pub fn daemon_health_snapshot(&self) -> crate::ucm_multiplex::UcmDaemonHealthSnapshot {
+        let uptime = self.started_at().elapsed();
+        let snapshot_unix_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0u64, |d| d.as_secs());
+        let admitted_npkg_count = count_store_npkg_v3_blobs(self.store_dir());
+        self.daemon_health_snapshot_at(admitted_npkg_count, uptime, snapshot_unix_secs)
+    }
+
+    /// Atomically persist [`crate::ucm_multiplex::UcmDaemonHealthSnapshot`] JSON to `path` via
+    /// sibling temp-file + `fsync` + `rename` (rejecting symlinks along parent/target fail-closed).
+    pub fn write_health_snapshot_atomic(
+        &self,
+        path: &Path,
+    ) -> Result<crate::ucm_multiplex::UcmDaemonHealthSnapshot, CoreError> {
+        let (resolved_parent, file_name, target) = resolve_health_snapshot_target(path)?;
+        let snap = self.daemon_health_snapshot();
+        let payload = serde_json::to_vec_pretty(&snap)
+            .map_err(|e| CoreError::Transport(format!("serialize health snapshot json: {e}")))?;
+        write_atomic_json_file(&resolved_parent, &file_name, &target, &payload)?;
+        Ok(snap)
+    }
+
+    /// Spawn a background periodic atomic `/health` snapshot refresher until `stop_rx` signals true.
+    pub fn spawn_health_snapshot_loop(
+        &self,
+        path: PathBuf,
+        interval: Duration,
+        mut stop_rx: watch::Receiver<bool>,
+    ) -> JoinHandle<()> {
+        let server = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let _ = ticker.tick().await;
+            loop {
+                tokio::select! {
+                    changed = stop_rx.changed() => {
+                        match changed {
+                            Ok(()) if *stop_rx.borrow() => break,
+                            Ok(()) => {}
+                            Err(_) => break,
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let _ = server.write_health_snapshot_atomic(&path);
+                    }
+                }
+            }
+            let _ = server.write_health_snapshot_atomic(&path);
+        })
     }
 }

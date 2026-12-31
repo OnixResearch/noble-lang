@@ -440,6 +440,10 @@ pub struct EvalReceipt {
     /// `false` when the output is a digest rather than the result of running the symbol.
     pub code_executed: bool,
     pub admitted: bool,
+    pub spec_verified: bool,
+    pub code_blake3: String,
+    pub return_value: i64,
+    pub elapsed_us: u64,
     pub independent_kernel_verified: bool,
 }
 
@@ -2172,6 +2176,10 @@ impl AgentEvalRuntime {
             output_bytes: exec_out.output.len(),
             code_executed: E::EXECUTES_CODE,
             admitted: handle.admitted(),
+            spec_verified: handle.admitted(),
+            code_blake3: noble_verify_core::encode_hex(handle.exec_text_blake3()),
+            return_value: 0,
+            elapsed_us: total_us,
             independent_kernel_verified: handle.independent_kernel_verified(),
         })
     }

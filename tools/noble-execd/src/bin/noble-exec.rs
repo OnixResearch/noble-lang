@@ -16,6 +16,8 @@ const EXIT_DENIED: i32 = 126;
 struct ExecInvocation {
     socket_path: std::path::PathBuf,
     cache_dir: Option<std::path::PathBuf>,
+    json_mode: bool,
+    require_spec_verified: bool,
     npkg_path: std::path::PathBuf,
     forwarded_args: Vec<std::ffi::OsString>,
 }
@@ -100,14 +102,16 @@ fn parse_invocation(
 ) -> Result<ExecInvocation, noble_execd::error::Failure> {
     let mut socket_path = resolve_default_socket();
     let mut cache_dir: Option<std::path::PathBuf> = None;
+    let mut json_mode = false;
+    let mut require_spec_verified = false;
     let mut idx = 1usize;
 
     while let Some(arg) = raw_args.get(idx) {
         if arg == "--help" || arg == "-h" {
             eprintln!(
                 "Usage:\n  \
-                 noble-exec [--socket PATH] [--cache-dir DIR] <npkg-path> [args...]\n  \
-                 noble-exec eval --npkg PATH --base-ndjson PATH --symbol NAME ...\n  \
+                 noble-exec [--socket PATH] [--cache-dir DIR] [--json] [--require-spec-verified] <npkg-path> [args...]\n  \
+                 noble-exec eval --npkg PATH --base-ndjson PATH --symbol NAME ... [--json]\n  \
                  noble-exec mcp-eval --base-ndjson PATH --policy-json PATH [--cache-capacity N]\n  \
                  noble-exec rsi-eval [--rounds <N>] [--json] [--out <FILE>]\n  \
                  noble-exec snapshot-clone-probe [--json] [--out <FILE>]"
@@ -121,13 +125,21 @@ fn parse_invocation(
                 &mut idx,
                 "--cache-dir requires a directory path argument",
             )?);
+        } else if arg == "--json" {
+            json_mode = true;
+            idx = idx.saturating_add(1);
+        } else if arg == "--require-spec-verified" {
+            require_spec_verified = true;
+            idx = idx.saturating_add(1);
         } else {
             break;
         }
     }
 
     let npkg_raw = raw_args.get(idx).ok_or_else(|| {
-        usage("usage: noble-exec [--socket PATH] [--cache-dir DIR] <npkg-path> [args...]")
+        usage(
+            "usage: noble-exec [--socket PATH] [--cache-dir DIR] [--json] [--require-spec-verified] <npkg-path> [args...]",
+        )
     })?;
     let forwarded_args = raw_args
         .get(idx.saturating_add(1)..)
@@ -136,6 +148,8 @@ fn parse_invocation(
     Ok(ExecInvocation {
         socket_path,
         cache_dir,
+        json_mode,
+        require_spec_verified,
         npkg_path: std::path::PathBuf::from(npkg_raw),
         forwarded_args,
     })
@@ -681,6 +695,9 @@ fn run_eval_subcommand(raw_args: &[std::ffi::OsString]) -> Result<(), noble_exec
             "--input-utf8" => {
                 input_bytes =
                     next_arg_string(raw_args, &mut idx, "--input-utf8 requires STR")?.into_bytes();
+            }
+            "--json" => {
+                idx = idx.saturating_add(1);
             }
             other => {
                 return Err(usage(format!(
@@ -3120,10 +3137,18 @@ fn run() -> Result<(), noble_execd::error::Failure> {
         return run_snapshot_clone_probe_subcommand(&raw_args);
     }
     let inv = parse_invocation(&raw_args)?;
+    let started = std::time::Instant::now();
     let current_uid = noble_execd::io::current_process_uid()?;
     let validated_sock = validate_daemon_socket(&inv.socket_path, current_uid)?;
     let admitted =
         noble_execd::client::request_exec_admit(&validated_sock.canonical_path, &inv.npkg_path)?;
+    admitted.ensure_admitted()?;
+    if inv.require_spec_verified && !admitted.is_live_replayed {
+        return Err(noble_execd::error::Failure::new(
+            noble_execd::error::E_SPEC_UNVERIFIED,
+            "execution requires live spec-verified replay (--require-spec-verified)",
+        ));
+    }
     let verified_exec = validate_admitted_payload(
         &validated_sock,
         inv.cache_dir.as_deref(),
@@ -3138,6 +3163,40 @@ fn run() -> Result<(), noble_execd::error::Failure> {
     let mut cmd = std::process::Command::new(&fd_exec_path);
     cmd.arg0(&verified_exec.canonical_path);
     cmd.args(&inv.forwarded_args);
+
+    if inv.json_mode {
+        let output = cmd.output().map_err(|exec_err| {
+            noble_execd::error::Failure::new(
+                noble_execd::error::E_EXEC_FAILED,
+                format!(
+                    "spawn failed for verified cached ELF `{}`: {exec_err}",
+                    verified_exec.canonical_path.display()
+                ),
+            )
+        })?;
+        drop(verified_exec);
+        let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let return_value = output.status.code().map_or(-1i64, i64::from);
+        let receipt = noble_execd::rpc::protocol::ExecJsonReceipt::from_admitted_execution(
+            &admitted,
+            inv.require_spec_verified,
+            return_value,
+            elapsed_us,
+        )?;
+        let rendered = serde_json::to_string_pretty(&receipt).map_err(|e| {
+            noble_execd::error::Failure::new(
+                noble_execd::error::E_PROTOCOL,
+                format!("serialize exec json receipt: {e}"),
+            )
+        })?;
+        println!("{rendered}");
+        if return_value != 0 {
+            let exit_code = i32::try_from(return_value).unwrap_or(1);
+            std::process::exit(exit_code);
+        }
+        return Ok(());
+    }
+
     let exec_err = cmd.exec();
     let canonical_display = verified_exec.canonical_path.display().to_string();
     drop(verified_exec);

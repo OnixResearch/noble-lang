@@ -91,6 +91,24 @@ typedef int64_t (*noble_pvh_kv_slab_fn)(
     int64_t op,
     int64_t arg);
 
+#ifdef NOBLE_VERIFIED_RESP_FRAME_PARSE
+/* Load-bearing consumer-verified Noble SSA RESP2 frame parser & command classifier ABI
+ * (`kernels/os/os_resp_frame_parse.nssa`):
+ *   %rdi = req : readable 4096 B slice
+ *   %rsi = io  : writable 256 B (32 x u64 LE) parameter/result block
+ *   %rdx = op  : 0=PARSE_DEC_U64, 1=CLASSIFY_CMD, 2=PARSE_INLINE_LINE
+ *   %rcx = arg : op-specific bound
+ * When compiled with -DNOBLE_VERIFIED_RESP_FRAME_PARSE, C decimal parsing (`resp_parse_dec_u64`),
+ * ASCII uppercasing (`resp_ascii_upper`), `resp_cmd_eq`, and inline tokenization are compiled out
+ * completely (zero C fallback).
+ */
+typedef int64_t (*noble_resp_frame_parse_fn)(
+    const uint8_t *req,
+    uint8_t *io,
+    int64_t op,
+    int64_t arg);
+#endif
+
 typedef struct {
     uint64_t k1_calls;
     uint64_t k1_ctrl_bytes;
@@ -116,6 +134,9 @@ typedef struct {
 #endif
 #ifdef NOBLE_VERIFIED_KV_SLAB
     uint64_t verified_kv_slab_calls;
+#endif
+#ifdef NOBLE_VERIFIED_RESP_FRAME_PARSE
+    uint64_t verified_resp_frame_parse_calls;
 #endif
 } noble_resp_stats_t;
 
@@ -160,6 +181,13 @@ void noble_resp_register_reply_formatter(noble_resp_reply_fmt_fn fmt_fn);
  * When compiled with -DNOBLE_VERIFIED_KV_SLAB, the C open-addressing KV table, slab allocator,
  * compaction accounting, and tombstone rehash logic are compiled out completely (zero C fallback). */
 void noble_resp_register_kv_slab(noble_pvh_kv_slab_fn slab_fn);
+#endif
+
+#ifdef NOBLE_VERIFIED_RESP_FRAME_PARSE
+/* Registers Noble's verified RESP2 frame parser & command classifier (`kernels/os/os_resp_frame_parse.nssa`).
+ * When compiled with -DNOBLE_VERIFIED_RESP_FRAME_PARSE, C decimal parsing, ASCII uppercasing,
+ * `resp_cmd_eq`, and inline tokenization are compiled out completely (zero C fallback). */
+void noble_resp_register_frame_parser(noble_resp_frame_parse_fn parse_fn);
 #endif
 
 #ifdef NOBLE_VERIFIED_TCP_ARP_TX
@@ -329,6 +357,11 @@ static noble_resp_cmd_router_fn g_cmd_router_fn;
 static noble_resp_reply_fmt_fn  g_reply_fmt_fn;
 static uint8_t                  g_reply_fmt_scratch[64] __attribute__((aligned(64)));
 #endif
+#ifdef NOBLE_VERIFIED_RESP_FRAME_PARSE
+static noble_resp_frame_parse_fn g_frame_parse_fn;
+static uint64_t                  g_frame_parse_io[32] __attribute__((aligned(64)));
+static uint8_t                   g_frame_parse_req_scratch[4096] __attribute__((aligned(64)));
+#endif
 static uint64_t                 g_verified_rx_bytes;
 static uint32_t                 g_verified_kernels_count;
 static int                      g_is_verified_indexer;
@@ -395,6 +428,7 @@ static size_t resp_cstr_len(const char *s) {
     return n;
 }
 
+#ifndef NOBLE_VERIFIED_RESP_FRAME_PARSE
 static uint8_t resp_ascii_upper(uint8_t c) {
     if (c >= (uint8_t)'a' && c <= (uint8_t)'z') {
         return (uint8_t)(c - (uint8_t)'a' + (uint8_t)'A');
@@ -414,6 +448,7 @@ static int resp_cmd_eq(const noble_resp_arg_t *arg, const char *upper_lit) {
     }
     return 1;
 }
+#endif
 
 #ifndef NOBLE_VERIFIED_REPLY_FORMAT
 static size_t resp_u64_digits(uint64_t v) {
@@ -1432,6 +1467,62 @@ static int resp_lf_cursor_next(resp_lf_cursor_t *c, size_t min_pos, size_t *out_
     }
 }
 
+#ifdef NOBLE_VERIFIED_RESP_FRAME_PARSE
+#define RESP_FP_OP_PARSE_DEC_U64    0LL
+#define RESP_FP_OP_CLASSIFY_CMD     1LL
+#define RESP_FP_OP_PARSE_INLINE     2LL
+
+__attribute__((noinline))
+static int resp_verified_parse_dec_u64(
+    const uint8_t *buf,
+    size_t start,
+    size_t end,
+    uint64_t max_val,
+    uint64_t *out_val) {
+    if (g_frame_parse_fn == (noble_resp_frame_parse_fn)0 || start >= end) {
+        return 0;
+    }
+    size_t n = end - start;
+    if (n > 20u) {
+        return 0;
+    }
+    resp_memcpy(g_frame_parse_req_scratch, buf + start, n);
+    g_frame_parse_io[0] = 0ULL;
+    g_frame_parse_io[1] = (uint64_t)n;
+    g_frame_parse_io[2] = 0ULL;
+    int64_t rc = g_frame_parse_fn(
+        g_frame_parse_req_scratch,
+        (uint8_t *)g_frame_parse_io,
+        RESP_FP_OP_PARSE_DEC_U64,
+        (int64_t)max_val);
+    g_stats.verified_resp_frame_parse_calls++;
+    if (rc != 0LL) {
+        return 0;
+    }
+    *out_val = g_frame_parse_io[2];
+    return 1;
+}
+
+__attribute__((noinline))
+static uint32_t resp_verified_classify_cmd(const noble_resp_arg_t *arg) {
+    if (g_frame_parse_fn == (noble_resp_frame_parse_fn)0 || arg->len == 0u || arg->len > 8u) {
+        return 0u;
+    }
+    resp_memcpy(g_frame_parse_req_scratch, arg->ptr, arg->len);
+    g_frame_parse_io[0] = 0ULL;
+    g_frame_parse_io[1] = (uint64_t)arg->len;
+    int64_t tag = g_frame_parse_fn(
+        g_frame_parse_req_scratch,
+        (uint8_t *)g_frame_parse_io,
+        RESP_FP_OP_CLASSIFY_CMD,
+        0LL);
+    g_stats.verified_resp_frame_parse_calls++;
+    if (tag <= 0LL || tag > 10LL) {
+        return 0u;
+    }
+    return (uint32_t)tag;
+}
+#else
 static int resp_parse_dec_u64(const uint8_t *buf, size_t start, size_t end, uint64_t *out_val) {
     if (start >= end) {
         return 0;
@@ -1451,6 +1542,7 @@ static int resp_parse_dec_u64(const uint8_t *buf, size_t start, size_t end, uint
     *out_val = v;
     return 1;
 }
+#endif
 
 static int resp_parse_frame_indexed(
     resp_lf_cursor_t *lfc,
@@ -1484,12 +1576,19 @@ static int resp_parse_frame_indexed(
             return 1;
         }
         uint64_t argc64 = 0ULL;
+#ifdef NOBLE_VERIFIED_RESP_FRAME_PARSE
+        if (!resp_verified_parse_dec_u64(
+                buf, start_pos + 1u, cr, (uint64_t)NOBLE_RESP_MAX_ARGS, &argc64)) {
+            return -1;
+        }
+#else
         if (!resp_parse_dec_u64(buf, start_pos + 1u, cr, &argc64)) {
             return -1;
         }
         if (argc64 > (uint64_t)NOBLE_RESP_MAX_ARGS) {
             return -1;
         }
+#endif
         uint32_t argc = (uint32_t)argc64;
         size_t pos = lf_pos + 1u;
 
@@ -1512,12 +1611,19 @@ static int resp_parse_frame_indexed(
             }
             size_t bcr = blf_pos - 1u;
             uint64_t blen64 = 0ULL;
+#ifdef NOBLE_VERIFIED_RESP_FRAME_PARSE
+            if (!resp_verified_parse_dec_u64(
+                    buf, pos + 1u, bcr, (uint64_t)NOBLE_RESP_MAX_BULK_LEN, &blen64)) {
+                return -1;
+            }
+#else
             if (!resp_parse_dec_u64(buf, pos + 1u, bcr, &blen64)) {
                 return -1;
             }
             if (blen64 > (uint64_t)NOBLE_RESP_MAX_BULK_LEN) {
                 return -1;
             }
+#endif
             size_t blen = (size_t)blen64;
             size_t data_start = blf_pos + 1u;
             if (data_start > len || blen + 2u > len - data_start) {
@@ -1551,6 +1657,40 @@ static int resp_parse_frame_indexed(
         line_end--;
     }
 
+#ifdef NOBLE_VERIFIED_RESP_FRAME_PARSE
+    if (g_frame_parse_fn == (noble_resp_frame_parse_fn)0) {
+        return -1;
+    }
+    size_t line_span = line_end - start_pos;
+    if (line_span > 256u) {
+        return -1;
+    }
+    if (line_span > 0u) {
+        resp_memcpy(g_frame_parse_req_scratch, buf + start_pos, line_span);
+    }
+    g_frame_parse_io[0] = 0ULL;
+    g_frame_parse_io[1] = (uint64_t)line_span;
+    g_frame_parse_io[2] = 0ULL;
+    int64_t inl_rc = g_frame_parse_fn(
+        g_frame_parse_req_scratch,
+        (uint8_t *)g_frame_parse_io,
+        RESP_FP_OP_PARSE_INLINE,
+        12LL);
+    g_stats.verified_resp_frame_parse_calls++;
+    if (inl_rc != 0LL) {
+        return -1;
+    }
+    uint32_t argc = (uint32_t)g_frame_parse_io[2];
+    if (argc > 12u) {
+        return -1;
+    }
+    for (uint32_t k = 0u; k < argc; k++) {
+        size_t toff = (size_t)g_frame_parse_io[4u + (size_t)k * 2u];
+        size_t tlen = (size_t)g_frame_parse_io[5u + (size_t)k * 2u];
+        g_parsed_args[k].ptr = buf + start_pos + toff;
+        g_parsed_args[k].len = tlen;
+    }
+#else
     uint32_t argc = 0u;
     size_t pos = start_pos;
     while (pos < line_end) {
@@ -1571,6 +1711,7 @@ static int resp_parse_frame_indexed(
         g_parsed_args[argc].len = pos - tok_start;
         argc++;
     }
+#endif
 
     *out_consumed = (lf + 1u) - start_pos;
     *out_argc = argc;
@@ -1610,6 +1751,9 @@ static int resp_dispatch_cmd(
 
     const noble_resp_arg_t *cmd = &g_parsed_args[0];
     size_t saved_tx_len = w->len;
+#ifdef NOBLE_VERIFIED_RESP_FRAME_PARSE
+    uint32_t ext_cmd_tag = (routed_cmd_tag == 0u) ? resp_verified_classify_cmd(cmd) : 0u;
+#endif
 
 #ifdef NOBLE_VERIFIED_CMD_ROUTER
     if (routed_cmd_tag == 1u) {
@@ -1629,7 +1773,11 @@ static int resp_dispatch_cmd(
         return resp_finish_cmd(w, saved_tx_len, ok);
     }
 
+#ifdef NOBLE_VERIFIED_RESP_FRAME_PARSE
+    if (ext_cmd_tag == 7u) {
+#else
     if (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "ECHO")) {
+#endif
         int ok = (argc == 2u)
             ? rw_write_bulk(w, g_parsed_args[1].ptr, g_parsed_args[1].len)
             : rw_write_cstr(w, "-ERR wrong number of arguments for 'echo' command\r\n");
@@ -1706,7 +1854,11 @@ static int resp_dispatch_cmd(
         return 1;
     }
 
+#ifdef NOBLE_VERIFIED_RESP_FRAME_PARSE
+    if (ext_cmd_tag == 8u) {
+#else
     if (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "MGET")) {
+#endif
         if (argc < 2u) {
             return resp_finish_cmd(
                 w, saved_tx_len, rw_write_cstr(w, "-ERR wrong number of arguments for 'mget' command\r\n"));
@@ -1742,7 +1894,11 @@ static int resp_dispatch_cmd(
         return 1;
     }
 
+#ifdef NOBLE_VERIFIED_RESP_FRAME_PARSE
+    if (ext_cmd_tag == 9u) {
+#else
     if (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "DBSIZE")) {
+#endif
         return resp_finish_cmd(w, saved_tx_len, rw_write_int(w, (uint64_t)g_live_keys));
     }
 
@@ -1761,7 +1917,11 @@ static int resp_dispatch_cmd(
         return 1;
     }
 
+#ifdef NOBLE_VERIFIED_RESP_FRAME_PARSE
+    if (ext_cmd_tag == 10u) {
+#else
     if (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "QUIT")) {
+#endif
         if (!resp_finish_cmd(w, saved_tx_len, resp_write_ok_reply(w))) {
             return 0;
         }
@@ -1830,6 +1990,9 @@ void noble_resp_engine_init(
 #ifdef NOBLE_VERIFIED_REPLY_FORMAT
     g_reply_fmt_fn = (noble_resp_reply_fmt_fn)0;
 #endif
+#ifdef NOBLE_VERIFIED_RESP_FRAME_PARSE
+    g_frame_parse_fn = (noble_resp_frame_parse_fn)0;
+#endif
     g_verified_rx_bytes = 0ULL;
     g_verified_kernels_count = 0u;
     g_is_verified_indexer = is_verified_indexer ? 1 : 0;
@@ -1888,6 +2051,12 @@ void noble_resp_register_kv_slab(noble_pvh_kv_slab_fn slab_fn) {
         g_stats.verified_kv_slab_calls++;
         kv_slab_sync_stats();
     }
+}
+#endif
+
+#ifdef NOBLE_VERIFIED_RESP_FRAME_PARSE
+void noble_resp_register_frame_parser(noble_resp_frame_parse_fn parse_fn) {
+    g_frame_parse_fn = parse_fn;
 }
 #endif
 

@@ -21,6 +21,8 @@ pub const E_EXEC_FAILED: &str = "E_EXECD_EXEC_FAILED";
 pub const E_CONCURRENCY_LIMIT: &str = "E_EXECD_CONCURRENCY_LIMIT";
 pub const E_CACHE_CAPACITY: &str = "E_EXECD_CACHE_CAPACITY";
 pub const E_PATH_NOT_ALLOWED: &str = "E_EXECD_PATH_NOT_ALLOWED";
+pub const E_UNADMITTED_REJECTED: &str = "E_EXECD_UNADMITTED_REJECTED";
+pub const E_SPEC_UNVERIFIED: &str = "E_EXECD_SPEC_UNVERIFIED";
 
 /// Fail-closed structured error with stable machine-readable error code.
 #[derive(Clone, Debug, PartialEq, Eq)]

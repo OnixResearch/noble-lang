@@ -14,6 +14,12 @@ pub const MAX_REQUEST_FRAME_BYTES: u32 = 64 * 1024;
 /// Maximum outgoing RPC response frame size (4 MiB).
 pub const MAX_RESPONSE_FRAME_BYTES: u32 = 4 * 1024 * 1024;
 
+/// Schema identifier for sealed JSON execution receipts emitted by `noble-exec --json`.
+pub const EXEC_JSON_RECEIPT_SCHEMA: &str = "noble-exec-receipt/v1";
+
+/// Domain separator for [`ExecJsonReceipt::receipt_blake3`].
+pub const EXEC_JSON_RECEIPT_DIGEST_DOMAIN: &[u8] = b"noble-exec-receipt-digest/v1\0";
+
 /// Closed RPC request enum (`deny_unknown_fields`).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -68,6 +74,191 @@ pub struct AdmitWirePayload {
     pub executable_entry_vaddr: Option<u64>,
     pub symtab_json: String,
     pub symbols: Vec<SymbolWireEntry>,
+}
+
+impl AdmitWirePayload {
+    /// Fail-closed check ensuring the daemon actually authenticated and authorized execution.
+    pub fn ensure_admitted(&self) -> Result<(), crate::error::Failure> {
+        let Self {
+            schema: _,
+            is_authenticated,
+            is_execution_authorized,
+            is_live_replayed: _,
+            is_independent_kernel_verified: _,
+            is_cache_hit: _,
+            is_fsverity_enabled: _,
+            npkg_blake3,
+            header_blake3: _,
+            spec_id: _,
+            contract_id: _,
+            abi_id: _,
+            artifact_blake3,
+            exec_text_off: _,
+            exec_text_len: _,
+            exec_text_blake3,
+            payload_cache_path,
+            executable_entry_vaddr: _,
+            symtab_json: _,
+            symbols: _,
+        } = self;
+        if !*is_authenticated || !*is_execution_authorized {
+            return Err(crate::error::Failure::new(
+                crate::error::E_UNADMITTED_REJECTED,
+                "unadmitted or unauthorized .npkg response rejected fail-closed",
+            ));
+        }
+        if npkg_blake3.len() != 64
+            || artifact_blake3.len() != 64
+            || exec_text_blake3.len() != 64
+            || payload_cache_path.is_empty()
+        {
+            return Err(crate::error::Failure::new(
+                crate::error::E_PROTOCOL,
+                "admitted wire payload missing canonical 64-hex digests or cache path",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Sealed, private-field JSON execution receipt emitted by `noble-exec --json`.
+///
+/// Intentionally implements ZERO `Deserialize`, ZERO `Default`, and ZERO `pub fn new()`.
+/// Can ONLY be minted by [`ExecJsonReceipt::from_admitted_execution`] after verifying an
+/// authenticated, execution-authorized [`AdmitWirePayload`].
+///
+/// ```compile_fail,E0451
+/// # use noble_execd::rpc::protocol::ExecJsonReceipt;
+/// let forged = ExecJsonReceipt {
+///     schema: String::from("noble-exec-receipt/v1"),
+///     admitted: true,
+///     spec_verified: true,
+///     independent_kernel_verified: true,
+///     code_blake3: String::new(),
+///     artifact_blake3: String::new(),
+///     npkg_blake3: String::new(),
+///     spec_id: String::new(),
+///     return_value: 0,
+///     elapsed_us: 0,
+///     cache_hit: false,
+///     receipt_blake3: String::new(),
+/// };
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ExecJsonReceipt {
+    schema: String,
+    admitted: bool,
+    spec_verified: bool,
+    independent_kernel_verified: bool,
+    code_blake3: String,
+    artifact_blake3: String,
+    npkg_blake3: String,
+    spec_id: String,
+    return_value: i64,
+    elapsed_us: u64,
+    cache_hit: bool,
+    receipt_blake3: String,
+}
+
+impl ExecJsonReceipt {
+    /// Mint a sealed execution receipt strictly from an authenticated, authorized daemon response.
+    pub fn from_admitted_execution(
+        admitted: &AdmitWirePayload,
+        require_spec_verified: bool,
+        return_value: i64,
+        elapsed_us: u64,
+    ) -> Result<Self, crate::error::Failure> {
+        admitted.ensure_admitted()?;
+        let spec_verified = admitted.is_live_replayed;
+        if require_spec_verified && !spec_verified {
+            return Err(crate::error::Failure::new(
+                crate::error::E_SPEC_UNVERIFIED,
+                "execution requires live spec-verified replay (--require-spec-verified)",
+            ));
+        }
+        let mut receipt = Self {
+            schema: String::from(EXEC_JSON_RECEIPT_SCHEMA),
+            admitted: true,
+            spec_verified,
+            independent_kernel_verified: admitted.is_independent_kernel_verified,
+            code_blake3: admitted.exec_text_blake3.clone(),
+            artifact_blake3: admitted.artifact_blake3.clone(),
+            npkg_blake3: admitted.npkg_blake3.clone(),
+            spec_id: admitted.spec_id.clone(),
+            return_value,
+            elapsed_us,
+            cache_hit: admitted.is_cache_hit,
+            receipt_blake3: String::new(),
+        };
+        receipt.receipt_blake3 = receipt.compute_digest();
+        Ok(receipt)
+    }
+
+    pub const fn admitted(&self) -> bool {
+        self.admitted
+    }
+
+    pub const fn spec_verified(&self) -> bool {
+        self.spec_verified
+    }
+
+    pub fn code_blake3(&self) -> &str {
+        &self.code_blake3
+    }
+
+    pub const fn return_value(&self) -> i64 {
+        self.return_value
+    }
+
+    pub const fn elapsed_us(&self) -> u64 {
+        self.elapsed_us
+    }
+
+    pub fn receipt_blake3(&self) -> &str {
+        &self.receipt_blake3
+    }
+
+    pub fn compute_digest(&self) -> String {
+        let Self {
+            schema,
+            admitted,
+            spec_verified,
+            independent_kernel_verified,
+            code_blake3,
+            artifact_blake3,
+            npkg_blake3,
+            spec_id,
+            return_value,
+            elapsed_us,
+            cache_hit,
+            receipt_blake3: _,
+        } = self;
+        let mut h = blake3::Hasher::new();
+        h.update(EXEC_JSON_RECEIPT_DIGEST_DOMAIN);
+        for s in [
+            schema.as_str(),
+            code_blake3.as_str(),
+            artifact_blake3.as_str(),
+            npkg_blake3.as_str(),
+            spec_id.as_str(),
+        ] {
+            h.update(&(s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+        h.update(&[
+            u8::from(*admitted),
+            u8::from(*spec_verified),
+            u8::from(*independent_kernel_verified),
+            u8::from(*cache_hit),
+        ]);
+        h.update(&return_value.to_le_bytes());
+        h.update(&elapsed_us.to_le_bytes());
+        String::from(h.finalize().to_hex().as_str())
+    }
+
+    pub fn verify_digest(&self) -> bool {
+        self.receipt_blake3 == self.compute_digest()
+    }
 }
 
 /// Wire DTO for `CacheStatus` queries.
@@ -215,7 +406,10 @@ pub fn write_frame<W: std::io::Write, T: serde::Serialize>(
         crate::error::Failure::new(crate::error::E_IO, format!("failed writing RPC frame: {e}"))
     })?;
     writer.flush().map_err(|e| {
-        crate::error::Failure::new(crate::error::E_IO, format!("failed flushing RPC frame: {e}"))
+        crate::error::Failure::new(
+            crate::error::E_IO,
+            format!("failed flushing RPC frame: {e}"),
+        )
     })?;
     Ok(())
 }
@@ -257,4 +451,3 @@ pub fn read_frame<R: std::io::Read, T: serde::de::DeserializeOwned>(
         )
     })
 }
-

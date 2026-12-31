@@ -56,7 +56,8 @@ use noble_iroh_store::ucm_cache_sync::{
     ucm_cache_health_over_quic_with_profile, NOBLE_UCM_CACHE_SYNC_ALPN,
 };
 use noble_iroh_store::ucm_multiplex::{
-    ComputeCacheWriteRule, IrohUcmMultiplexServer, UCM_COMPUTE_ALPN,
+    ComputeCacheWriteRule, IrohUcmMultiplexServer, DEFAULT_HEALTH_SNAPSHOT_INTERVAL_MS,
+    MAX_HEALTH_SNAPSHOT_INTERVAL_MS, MIN_HEALTH_SNAPSHOT_INTERVAL_MS, UCM_COMPUTE_ALPN,
 };
 use noble_iroh_store::ucm_remote_compute::{
     ucm_compute_eval_over_quic_with_profile, ucm_compute_health_over_quic_with_profile,
@@ -4167,6 +4168,8 @@ struct RawUcmDaemonFlags {
     fleet_json_raw: Option<String>,
     relay_url_raw: Option<String>,
     allowed_transport_peers: std::collections::BTreeSet<iroh::EndpointId>,
+    health_file_raw: Option<String>,
+    health_interval_ms_raw: Option<String>,
 }
 
 struct ParsedUcmDaemonFlags {
@@ -4176,6 +4179,8 @@ struct ParsedUcmDaemonFlags {
     cache_write_rule: ComputeCacheWriteRule,
     secret_key: Option<iroh::SecretKey>,
     bind_profile: TransportBindProfile,
+    health_file: Option<PathBuf>,
+    health_interval_ms: u64,
 }
 
 fn apply_ucm_daemon_flag_pair(
@@ -4201,6 +4206,10 @@ fn apply_ucm_daemon_flag_pair(
         "--relay-url" => assign_ucm_flag_once(&mut raw.relay_url_raw, val, flag, "ucm-daemon")?,
         "--allow-peer" => {
             push_ucm_peer_id_flag(&mut raw.allowed_transport_peers, val, flag, "ucm-daemon")?
+        }
+        "--health-file" => assign_ucm_flag_once(&mut raw.health_file_raw, val, flag, "ucm-daemon")?,
+        "--health-interval-ms" => {
+            assign_ucm_flag_once(&mut raw.health_interval_ms_raw, val, flag, "ucm-daemon")?
         }
         _ => return Ok(false),
     }
@@ -4293,6 +4302,24 @@ fn finalize_ucm_daemon_flags(raw: RawUcmDaemonFlags) -> Result<ParsedUcmDaemonFl
     } else {
         ComputeCacheWriteRule::FollowPushPolicyPerPeer
     };
+    let health_file = raw.health_file_raw.map(PathBuf::from);
+    let health_interval_ms = match raw.health_interval_ms_raw {
+        Some(s) => {
+            let parsed = s
+                .parse::<u64>()
+                .map_err(|e| format!("invalid --health-interval-ms `{s}`: {e}"))?;
+            if !(MIN_HEALTH_SNAPSHOT_INTERVAL_MS..=MAX_HEALTH_SNAPSHOT_INTERVAL_MS)
+                .contains(&parsed)
+            {
+                return Err(format!(
+                    "--health-interval-ms `{parsed}` out of range \
+                     [{MIN_HEALTH_SNAPSHOT_INTERVAL_MS}..={MAX_HEALTH_SNAPSHOT_INTERVAL_MS}]"
+                ));
+            }
+            parsed
+        }
+        None => DEFAULT_HEALTH_SNAPSHOT_INTERVAL_MS,
+    };
     Ok(ParsedUcmDaemonFlags {
         store_dir,
         max_requests,
@@ -4300,6 +4327,8 @@ fn finalize_ucm_daemon_flags(raw: RawUcmDaemonFlags) -> Result<ParsedUcmDaemonFl
         cache_write_rule,
         secret_key,
         bind_profile,
+        health_file,
+        health_interval_ms,
     })
 }
 
@@ -4315,6 +4344,8 @@ fn parse_ucm_daemon_flags(args: &[String]) -> Result<ParsedUcmDaemonFlags, Strin
         fleet_json_raw: None,
         relay_url_raw: None,
         allowed_transport_peers: std::collections::BTreeSet::new(),
+        health_file_raw: None,
+        health_interval_ms_raw: None,
     };
     let mut i = 0usize;
     while i < args.len() {
@@ -4344,9 +4375,19 @@ fn parse_ucm_daemon_flags(args: &[String]) -> Result<ParsedUcmDaemonFlags, Strin
         }
         let Some(val) = args.get(i.saturating_add(1)) else {
             return match arg {
-                "--store-dir" | "--data-dir" | "--max-requests" | "--allow-push-peer"
-                | "--bind-addr" | "--secret-key-file" | "--fleet-json" | "--relay-url"
-                | "--allow-peer" => Err(format!("flag `{arg}` requires a value for `ucm-daemon`")),
+                "--store-dir"
+                | "--data-dir"
+                | "--max-requests"
+                | "--allow-push-peer"
+                | "--bind-addr"
+                | "--secret-key-file"
+                | "--fleet-json"
+                | "--relay-url"
+                | "--allow-peer"
+                | "--health-file"
+                | "--health-interval-ms" => {
+                    Err(format!("flag `{arg}` requires a value for `ucm-daemon`"))
+                }
                 _ => Err(format!("unexpected argument `{arg}` for `ucm-daemon`")),
             };
         };
@@ -4364,7 +4405,8 @@ async fn cmd_ucm_daemon(args: &[String]) -> Result<(), String> {
             "Usage: noble-iroh-store ucm-daemon --store-dir <DIR> [--bind-addr <IP:PORT>] \
              [--secret-key-file <PATH>] [--fleet-json <PATH>] [--allow-peer <ID>...] \
              [--read-only | --allow-push-peer <ID>...] [--allow-cache-write] \
-             [--relay-url <URL>] [--max-requests <N>]"
+             [--relay-url <URL>] [--health-file <PATH>] [--health-interval-ms <MS>] \
+             [--max-requests <N>]"
         );
         return Ok(());
     }
@@ -4375,6 +4417,8 @@ async fn cmd_ucm_daemon(args: &[String]) -> Result<(), String> {
         cache_write_rule,
         secret_key,
         bind_profile,
+        health_file,
+        health_interval_ms,
     } = parse_ucm_daemon_flags(args)?;
     let server = IrohUcmMultiplexServer::bind_with_profile_and_cache_rule(
         store_dir.clone(),
@@ -4386,6 +4430,20 @@ async fn cmd_ucm_daemon(args: &[String]) -> Result<(), String> {
     .await
     .map_err(|e| e.to_string())?;
     let shutdown_listener = ShutdownListener::install();
+
+    if let Some(ref hf) = health_file {
+        let _ = server
+            .write_health_snapshot_atomic(hf)
+            .map_err(|e| e.to_string())?;
+    }
+    let (health_stop_tx, health_stop_rx) = tokio::sync::watch::channel(false);
+    let health_handle = health_file.as_ref().map(|hf| {
+        server.spawn_health_snapshot_loop(
+            hf.clone(),
+            std::time::Duration::from_millis(health_interval_ms),
+            health_stop_rx,
+        )
+    });
 
     let endpoint_addr = server.endpoint_addr();
     let endpoint_addr_json = serde_json::to_string(&endpoint_addr).map_err(|e| e.to_string())?;
@@ -4403,6 +4461,7 @@ async fn cmd_ucm_daemon(args: &[String]) -> Result<(), String> {
         "push_policy": server.push_policy().label(),
         "compute_cache_write_policy": server.compute_cache_write_policy().label(),
         "store_dir": store_dir.display().to_string(),
+        "health_file": health_file.as_ref().map(|p| p.display().to_string()),
         "max_requests": max_requests,
         "execution_admitted": false,
     });
@@ -4423,6 +4482,13 @@ async fn cmd_ucm_daemon(args: &[String]) -> Result<(), String> {
             accept_handle.abort();
         }
         _ = &mut accept_handle => {}
+    }
+    let _ = health_stop_tx.send(true);
+    if let Some(hh) = health_handle {
+        let _ = hh.await;
+    }
+    if let Some(ref hf) = health_file {
+        let _ = server.write_health_snapshot_atomic(hf);
     }
     server.close().await;
     Ok(())
