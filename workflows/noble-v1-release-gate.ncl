@@ -22,7 +22,7 @@
 #                                       `ucm_prove_test_cli_e2e`, `ucm_iroh_p2p_e2e`, `ucm_cache_sync_e2e`,
 #                                       `ucm_remote_compute_e2e`, `ucm_ops_lan_execd_e2e`, `ucm_quic_scale_soak_e2e`)
 #   3. `flake-vein-and-cairn`       : clean-tree check (`REQUIRE_CLEAN_TREE=1`)
-#                                     + `nix eval --offline .#checks.x86_64-linux` (>= 46 checks)
+#                                     + `nix eval --offline .#checks.x86_64-linux` (>= 72 checks)
 #                                     + `vein --check-schema-drift --fail-on-schema-drift` (0 TCB drift)
 #                                     + `cairn doctor --root . --json` (`validation_issue_count == 0`)
 #
@@ -59,7 +59,7 @@ in
   {
     meta = {
       name = "noble-v1-release-gate",
-      description = "Unified clean-tree Noble v1.0 production-readiness release certification DAG chaining Verus 16,275+ pinned closure (7,406/7,406 obligations), 23/23 TCB hygiene, monotonic ratchet-scorecard, readme --check, 7/7 Zero-POSIX, rule ledger, lean-core-uniqueness, LAP audit, 250/250 5-verifier diff-fuzz, spec_verified .npkg v3 / standards / FastVC / UCM store & Iroh QUIC suites, 46+ Nix flake checks, Vein zero-drift, and Cairn doctor.",
+      description = "Unified clean-tree Noble v1.1.1 production-readiness release certification DAG chaining Verus 16,275+ pinned closure (7,406/7,406 obligations), 23/23 TCB hygiene, monotonic ratchet-scorecard, readme --check, 7/7 Zero-POSIX, rule ledger, lean-core-uniqueness, LAP audit, 250/250 5-verifier diff-fuzz, spec_verified .npkg v3 / standards / FastVC / UCM store & Iroh QUIC suites, 72+ Nix flake checks, Vein zero-drift, and Cairn doctor.",
       created = "2026-12-17T00:00:00Z",
       modified = "2026-12-30T00:00:00Z",
     },
@@ -154,13 +154,34 @@ in
         cargo test --offline -p noble-lower --test shared_ra_tests --test vc_cert_solver_tests >&2
         cargo test --offline -p noble-ssa --test effect_handlers_e2e --test lexical_borrow_e2e --test par_split_mut_e2e >&2
         cargo test --offline -p noble-store-core >&2
+        if [ -z "${NOBLE_Z3_BIN:-}" ]; then
+          if command -v z3 >/dev/null 2>&1; then
+            NOBLE_Z3_BIN="$(command -v z3)"
+          elif [ -n "${VERUS_Z3_PATH:-}" ] && [ -x "${VERUS_Z3_PATH}" ]; then
+            NOBLE_Z3_BIN="${VERUS_Z3_PATH}"
+          elif command -v verus >/dev/null 2>&1; then
+            VERUS_CAND="$(dirname "$(command -v verus)")/../libexec/verus/z3"
+            if [ -x "$VERUS_CAND" ]; then
+              NOBLE_Z3_BIN="$VERUS_CAND"
+            fi
+          fi
+          if [ -z "${NOBLE_Z3_BIN:-}" ]; then
+            Z3_OUT="$("$NIX_BIN" eval --raw --offline .#packages.x86_64-linux.z3 2>/dev/null || true)"
+            if [ -n "$Z3_OUT" ] && [ -x "$Z3_OUT/bin/z3" ]; then
+              NOBLE_Z3_BIN="$Z3_OUT/bin/z3"
+            fi
+          fi
+          if [ -n "${NOBLE_Z3_BIN:-}" ]; then
+            export NOBLE_Z3_BIN
+          fi
+        fi
         cargo test --offline -p noble-tools --test ucm_cli_e2e --test ucm_prove_test_cli_e2e --test ucm_lsp_e2e --test stdlib_ffi_stage0_crosscheck_e2e --test z3_contract_oracle_e2e >&2
         cargo test --offline --manifest-path tools/noble-pack/Cargo.toml >&2
         cargo test --offline --manifest-path tools/noble-iroh-store/Cargo.toml --test ucm_iroh_p2p_e2e --test ucm_cache_sync_e2e --test ucm_remote_compute_e2e --test ucm_ops_lan_execd_e2e --test ucm_quic_scale_soak_e2e --test ucm_execd_tailscale_integration_e2e --test ucm_iroh_native_multiplex_e2e >&2
         printf 'diff-fuzz-gate-ok\n'
       "%,
 
-      # Stage 3: Clean-tree guard, 46+ Nix flake checks, Vein zero-schema-drift, and Cairn doctor (0 validation issues).
+      # Stage 3: Clean-tree guard, 72+ Nix flake checks, Vein zero-schema-drift, and Cairn doctor (0 validation issues).
       run_stage 3 600 false m%"
         set -eu
         cd "${NOBLE_REPO_ROOT:-.}"
@@ -181,8 +202,8 @@ in
             CHECK_COUNT="$RAW_CHECKS"
             ;;
         esac
-        if [ "$CHECK_COUNT" -lt 46 ]; then
-          echo "ERROR: expected >= 46 Nix flake checks, got $CHECK_COUNT" >&2
+        if [ "$CHECK_COUNT" -lt 72 ]; then
+          echo "ERROR: expected >= 72 Nix flake checks, got $CHECK_COUNT" >&2
           exit 2
         fi
         SCRATCH="$(mktemp -d)"

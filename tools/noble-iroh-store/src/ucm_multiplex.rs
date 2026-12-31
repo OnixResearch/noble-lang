@@ -13,7 +13,7 @@
 //! and notifies active connection loops so revoked persistent connections are closed immediately
 //! with application close code `4` (`E_TRANSPORT_PEER_UNAUTHORIZED`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use iroh::endpoint::{Connection, Incoming, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
-use noble_store_core::core::CoreError;
+use noble_store_core::core::{Blake3Hex32, CoreError};
 use noble_store_core::fs_slot::{reject_symlink_in_path, resolve_out_dir_path};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
@@ -125,6 +125,7 @@ pub struct IrohUcmMultiplexServer {
     compute_served_requests: Arc<AtomicU64>,
     compute_cache_hits: Arc<AtomicU64>,
     compute_cache_misses: Arc<AtomicU64>,
+    compute_return_values: Arc<RwLock<BTreeMap<Blake3Hex32, u64>>>,
     rejected_unauthorized_peers: Arc<AtomicU64>,
 }
 
@@ -241,6 +242,7 @@ impl IrohUcmMultiplexServer {
             compute_served_requests: Arc::new(AtomicU64::new(0)),
             compute_cache_hits: Arc::new(AtomicU64::new(0)),
             compute_cache_misses: Arc::new(AtomicU64::new(0)),
+            compute_return_values: Arc::new(RwLock::new(BTreeMap::new())),
             rejected_unauthorized_peers: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -253,9 +255,13 @@ impl IrohUcmMultiplexServer {
     /// Atomically replace BOTH the active peer allowlist and [`UcmPushPolicy`] across all three ALPNs
     /// and immediately close any revoked persistent connections with code `4`.
     ///
-    /// When `next_push` is [`UcmPushPolicy::ReadOnly`], the live [`ComputeCacheWriteRule`] is also
-    /// atomically downgraded to [`ComputeCacheWriteRule::ForceReadOnly`] so live policy lockdown
-    /// immediately disables compute cache writes.
+    /// **Intentional fail-closed one-way lockdown latch:** when `next_push` is
+    /// [`UcmPushPolicy::ReadOnly`], the live [`ComputeCacheWriteRule`] is atomically latched to
+    /// [`ComputeCacheWriteRule::ForceReadOnly`] so emergency ReadOnly lockdown immediately disables
+    /// compute cache writes. This latch is strictly **one-way**: subsequent calls to
+    /// `reload_access_policy` with [`UcmPushPolicy::AllowAuthorizedPeers`] intentionally leave
+    /// `ComputeCacheWriteRule::ForceReadOnly` engaged (preventing silent privilege re-escalation
+    /// after an incident lockdown; re-enabling compute cache writes requires a fresh server bind).
     pub fn reload_access_policy(
         &self,
         next_allowed: BTreeSet<EndpointId>,
@@ -477,6 +483,7 @@ impl IrohUcmMultiplexServer {
             served_requests: Arc::clone(&self.compute_served_requests),
             cache_hits: Arc::clone(&self.compute_cache_hits),
             cache_misses: Arc::clone(&self.compute_cache_misses),
+            return_value_memo: Arc::clone(&self.compute_return_values),
             rejected_unauthorized_peers: Arc::clone(&self.rejected_unauthorized_peers),
         });
         Arc::new(MultiplexAcceptShared {

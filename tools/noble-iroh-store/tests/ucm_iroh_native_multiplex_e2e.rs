@@ -1738,7 +1738,7 @@ async fn track2_three_alpns_fleet_compute_memoized_cache_and_fleet_cli_pins() {
     assert_eq!(warm_json["ok"], true);
     assert_eq!(warm_json["cache_hit"], true);
     assert_eq!(warm_json["cache_written"], false);
-    assert!(warm_json["return_value"].is_null());
+    assert_eq!(warm_json["return_value"], 42);
     assert_eq!(warm_json["output_digest"], cold_digest);
     assert_eq!(warm_json["dag_root"], add_binding.dag_root.to_hex());
     assert_eq!(warm_json["cache_root"], cold_cache_root);
@@ -2444,6 +2444,91 @@ async fn redteam_reload_access_policy_read_only_immediately_disables_allow_cache
         Some(root_before.as_str()),
         "cache root MUST remain unchanged after ReadOnly lockdown"
     );
+
+    accept_task.abort();
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn l3_reload_access_policy_force_read_only_latch_is_strictly_one_way() {
+    let tmp = TempDirGuard::create("l3-force-readonly-latch");
+    let store_dir = tmp.path().join("store");
+    fs::create_dir_all(&store_dir).expect("mkdir store");
+    let _ = seed_ucm_branch_gen1(&store_dir);
+
+    let server_key = SecretKey::generate();
+    let peer_key = SecretKey::generate();
+    let server_id = server_key.public();
+    let peer_id = peer_key.public();
+
+    // Bind initially with per-peer push policy authorizing peer_id for cache writes.
+    let server = IrohUcmMultiplexServer::bind_with_profile_and_cache_rule(
+        store_dir.clone(),
+        UcmPushPolicy::AllowAuthorizedPeers(peer_set(&[peer_id])),
+        ComputeCacheWriteRule::FollowPushPolicyPerPeer,
+        Some(server_key),
+        TransportBindProfile::AuthenticatedBind {
+            bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            allowed_peers: peer_set(&[peer_id]),
+        },
+    )
+    .await
+    .expect("bind server with FollowPushPolicyPerPeer");
+    assert_eq!(
+        server.compute_cache_write_rule(),
+        ComputeCacheWriteRule::FollowPushPolicyPerPeer
+    );
+
+    // Step 1: Emergency ReadOnly lockdown latches ComputeCacheWriteRule to ForceReadOnly.
+    server
+        .reload_access_policy(peer_set(&[peer_id]), UcmPushPolicy::ReadOnly)
+        .expect("lockdown to ReadOnly");
+    assert_eq!(
+        server.compute_cache_write_rule(),
+        ComputeCacheWriteRule::ForceReadOnly
+    );
+
+    // Step 2: Re-allowing push via reload_access_policy(..., AllowAuthorizedPeers) MUST NOT
+    // silently clear the ForceReadOnly lockdown latch (intentional one-way fail-closed latch).
+    server
+        .reload_access_policy(
+            peer_set(&[peer_id]),
+            UcmPushPolicy::AllowAuthorizedPeers(peer_set(&[peer_id])),
+        )
+        .expect("reload back to AllowAuthorizedPeers");
+    assert_eq!(
+        server.compute_cache_write_rule(),
+        ComputeCacheWriteRule::ForceReadOnly,
+        "ForceReadOnly lockdown latch MUST remain engaged after subsequent reload_access_policy"
+    );
+
+    let addr = server.endpoint_addr();
+    let accept_task = server.spawn_accept_loop();
+    let client_profile = TransportBindProfile::AuthenticatedBind {
+        bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        allowed_peers: peer_set(&[server_id]),
+    };
+
+    let rep = ucm_compute_eval_over_quic_with_profile(
+        addr,
+        Some(peer_key),
+        &client_profile,
+        ComputeEvalClientRequest {
+            branch: "main".to_string(),
+            selector: "mpx.add".to_string(),
+            args: vec![11, 22],
+            isa_tag: DEFAULT_COMPUTE_ISA_TAG.to_string(),
+        },
+    )
+    .await
+    .expect("eval under latched ForceReadOnly");
+    assert!(rep.ok);
+    assert!(!rep.cache_hit);
+    assert!(
+        !rep.cache_written,
+        "latched ForceReadOnly MUST keep compute cache writes disabled"
+    );
+    assert_eq!(rep.return_value, Some(33));
 
     accept_task.abort();
     server.close().await;

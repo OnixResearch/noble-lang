@@ -397,7 +397,7 @@ fn project_nssa_read_only(nssa: &str, style: ViewStyle) -> Result<String, String
     Ok(rendered.text)
 }
 
-fn is_valid_ident(s: &str) -> bool {
+pub(crate) fn is_valid_ident(s: &str) -> bool {
     if s.is_empty() || s.len() > MAX_NFD1_VIEW_FN_NAME_BYTES {
         return false;
     }

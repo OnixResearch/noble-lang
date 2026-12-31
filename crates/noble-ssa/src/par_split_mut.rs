@@ -58,6 +58,7 @@ pub enum ParSplitErrorCode {
     Syntax,
     DuplicateBinding,
     LimitExceeded,
+    AccessOob,
 }
 
 impl ParSplitErrorCode {
@@ -76,6 +77,7 @@ impl ParSplitErrorCode {
             Self::Syntax => "E_PAR_SYNTAX",
             Self::DuplicateBinding => "E_PAR_DUPLICATE_BINDING",
             Self::LimitExceeded => "E_PAR_LIMIT_EXCEEDED",
+            Self::AccessOob => "E_PAR_ACCESS_OOB",
         }
     }
 }
@@ -175,7 +177,15 @@ pub struct DisjointPartitionPlan {
 
 impl DisjointPartitionPlan {
     /// Builds a sealed exact-cover partition from explicit chunk byte lengths.
+    ///
+    /// Rejects zero-length buffers consistently with [`Self::uniform_chunks`] (`E_PAR_EMPTY_PARTITION`).
     pub fn from_chunk_lengths(total_len: usize, lengths: &[usize]) -> Result<Self, ParSplitError> {
+        if total_len == 0 {
+            return Err(ParSplitError::new(
+                ParSplitErrorCode::EmptyPartition,
+                "cannot partition a zero-length buffer",
+            ));
+        }
         if lengths.is_empty() {
             return Err(ParSplitError::new(
                 ParSplitErrorCode::EmptyPartition,
@@ -545,16 +555,24 @@ where
                 }));
             }
             let mut joined = Vec::with_capacity(handles.len());
+            let mut first_panic: Option<ParSplitError> = None;
             for handle in handles {
-                let worker_out = handle.join().map_err(|_| {
-                    ParSplitError::new(
-                        ParSplitErrorCode::KernelFailed,
-                        "scoped worker thread panicked",
-                    )
-                })?;
-                joined.push(worker_out);
+                match handle.join() {
+                    Ok(worker_out) => joined.push(worker_out),
+                    Err(_) => {
+                        if first_panic.is_none() {
+                            first_panic = Some(ParSplitError::new(
+                                ParSplitErrorCode::KernelFailed,
+                                "scoped worker thread panicked",
+                            ));
+                        }
+                    }
+                }
             }
-            Ok(joined)
+            match first_panic {
+                Some(err) => Err(err),
+                None => Ok(joined),
+            }
         });
     for batch in thread_results? {
         for (idx, res) in batch {
@@ -721,6 +739,7 @@ pub enum ParBranchStmt {
 pub struct ParDisjointObligation {
     parent_buf: String,
     split_mid: u64,
+    total_len: Option<u64>,
     left_alias: String,
     right_alias: String,
     discharged: bool,
@@ -733,6 +752,10 @@ impl ParDisjointObligation {
 
     pub const fn split_mid(&self) -> u64 {
         self.split_mid
+    }
+
+    pub const fn total_len(&self) -> Option<u64> {
+        self.total_len
     }
 
     pub fn left_alias(&self) -> &str {
@@ -757,6 +780,7 @@ impl ParDisjointObligation {
 /// let _forged = CheckedParSplitAst {
 ///     parent_buf: String::from("buf"),
 ///     split_mid: 16,
+///     total_len: Some(32),
 ///     left_alias: String::from("left"),
 ///     right_alias: String::from("right"),
 ///     left_stmts: Vec::new(),
@@ -771,6 +795,7 @@ impl ParDisjointObligation {
 pub struct CheckedParSplitAst {
     parent_buf: String,
     split_mid: u64,
+    total_len: Option<u64>,
     left_alias: String,
     right_alias: String,
     left_stmts: Vec<ParBranchStmt>,
@@ -788,6 +813,10 @@ impl CheckedParSplitAst {
 
     pub const fn split_mid(&self) -> u64 {
         self.split_mid
+    }
+
+    pub const fn total_len(&self) -> Option<u64> {
+        self.total_len
     }
 
     pub fn left_alias(&self) -> &str {
@@ -1150,11 +1179,81 @@ impl<'a> Parser<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum BranchBounds {
+    Left {
+        split_mid: u64,
+    },
+    Right {
+        split_mid: u64,
+        total_len: Option<u64>,
+    },
+}
+
 struct BranchCheckSpec<'a> {
     parent_buf: &'a str,
     owned_slice: &'a str,
     sibling_slice: &'a str,
     sibling_scalars: &'a BTreeSet<String>,
+    bounds: BranchBounds,
+}
+
+fn check_slice_offset(offset: u64, spec: &BranchCheckSpec<'_>) -> Result<(), ParSplitError> {
+    match spec.bounds {
+        BranchBounds::Left { split_mid } => {
+            if offset >= split_mid {
+                return Err(ParSplitError::new(
+                    ParSplitErrorCode::AccessOob,
+                    format!(
+                        "left branch `{}` access at offset {offset} is out of bounds for split_mid {split_mid}",
+                        spec.owned_slice
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        BranchBounds::Right {
+            split_mid,
+            total_len,
+        } => {
+            let abs = split_mid.checked_add(offset).ok_or_else(|| {
+                ParSplitError::new(
+                    ParSplitErrorCode::Overflow,
+                    format!(
+                        "right branch `{}` access split_mid ({split_mid}) + offset ({offset}) overflows u64",
+                        spec.owned_slice
+                    ),
+                )
+            })?;
+            let _end = abs.checked_add(1).ok_or_else(|| {
+                ParSplitError::new(
+                    ParSplitErrorCode::Overflow,
+                    format!(
+                        "right branch `{}` byte end ({abs} + 1) overflows u64",
+                        spec.owned_slice
+                    ),
+                )
+            })?;
+            if let Some(total) = total_len {
+                let right_len = total.checked_sub(split_mid).ok_or_else(|| {
+                    ParSplitError::new(
+                        ParSplitErrorCode::LenMismatch,
+                        format!("split_mid ({split_mid}) exceeds total_len ({total})"),
+                    )
+                })?;
+                if offset >= right_len || abs >= total {
+                    return Err(ParSplitError::new(
+                        ParSplitErrorCode::AccessOob,
+                        format!(
+                            "right branch `{}` access at offset {offset} (abs {abs}) is out of bounds for right_len {right_len} (total_len {total})",
+                            spec.owned_slice
+                        ),
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 fn check_slice_target(target: &str, spec: &BranchCheckSpec<'_>) -> Result<(), ParSplitError> {
@@ -1245,20 +1344,18 @@ fn check_branch_isolation(
     let mut local_scalars = BTreeSet::new();
     for stmt in stmts {
         match stmt {
-            ParBranchStmt::LetLoadU8 {
-                dst,
-                slice,
-                offset: _,
-            } => {
+            ParBranchStmt::LetLoadU8 { dst, slice, offset } => {
                 check_slice_target(slice, spec)?;
+                check_slice_offset(*offset, spec)?;
                 insert_local_scalar(dst, spec, &mut local_scalars)?;
             }
             ParBranchStmt::StoreU8 {
                 slice,
-                offset: _,
+                offset,
                 value,
             } => {
                 check_slice_target(slice, spec)?;
+                check_slice_offset(*offset, spec)?;
                 check_scalar_expr(value, spec, &local_scalars)?;
             }
             ParBranchStmt::LetBinOp {
@@ -1340,6 +1437,7 @@ fn compute_ast_digest(
     let ParDisjointObligation {
         parent_buf,
         split_mid,
+        total_len,
         left_alias,
         right_alias,
         discharged,
@@ -1347,6 +1445,13 @@ fn compute_ast_digest(
     let mut payload = Vec::new();
     push_str_lp(&mut payload, parent_buf)?;
     payload.extend_from_slice(&split_mid.to_le_bytes());
+    match total_len {
+        Some(len) => {
+            payload.push(1);
+            payload.extend_from_slice(&len.to_le_bytes());
+        }
+        None => payload.push(0),
+    }
     push_str_lp(&mut payload, left_alias)?;
     push_str_lp(&mut payload, right_alias)?;
     payload.push(u8::from(*discharged));
@@ -1360,6 +1465,7 @@ fn compute_ast_digest(
 struct ParsedParSplit {
     parent_buf: String,
     split_mid: u64,
+    total_len: Option<u64>,
     left_alias: String,
     right_alias: String,
     left_stmts: Vec<ParBranchStmt>,
@@ -1374,6 +1480,12 @@ fn parse_par_split_raw(source: &str) -> Result<ParsedParSplit, ParSplitError> {
     let parent_buf = p.expect_ident()?;
     p.expect_tok(&Token::Comma)?;
     let split_mid = p.expect_number()?;
+    let total_len = if matches!(p.peek(), Some(Token::Comma)) {
+        let _ = p.bump();
+        Some(p.expect_number()?)
+    } else {
+        None
+    };
     p.expect_tok(&Token::RParen)?;
     p.expect_tok(&Token::LBrace)?;
     p.expect_tok(&Token::Pipe)?;
@@ -1395,6 +1507,7 @@ fn parse_par_split_raw(source: &str) -> Result<ParsedParSplit, ParSplitError> {
     Ok(ParsedParSplit {
         parent_buf,
         split_mid,
+        total_len,
         left_alias,
         right_alias,
         left_stmts,
@@ -1402,20 +1515,37 @@ fn parse_par_split_raw(source: &str) -> Result<ParsedParSplit, ParSplitError> {
     })
 }
 
-/// Parses and statically checks:
-/// `par_split_mut(<buf>, <mid>) { |<left>| <stmts> || |<right>| <stmts> }`
-///
-/// Enforces whole-input exhaustion (`E_PAR_TRAILING_SOURCE`), strict parent freeze
-/// (`E_PAR_PARENT_FROZEN`), and branch isolation (`E_PAR_BRANCH_ESCAPE`).
-pub fn parse_and_check_par_split_mut(source: &str) -> Result<CheckedParSplitAst, ParSplitError> {
+fn check_parsed_par_split(
+    parsed: ParsedParSplit,
+    explicit_total_len: Option<u64>,
+) -> Result<CheckedParSplitAst, ParSplitError> {
     let ParsedParSplit {
         parent_buf,
         split_mid,
+        total_len: parsed_total_len,
         left_alias,
         right_alias,
         left_stmts,
         right_stmts,
-    } = parse_par_split_raw(source)?;
+    } = parsed;
+    let total_len = match (parsed_total_len, explicit_total_len) {
+        (Some(p), Some(e)) if p != e => {
+            return Err(ParSplitError::new(
+                ParSplitErrorCode::LenMismatch,
+                format!("surface total_len ({p}) disagrees with explicit total_len ({e})"),
+            ));
+        }
+        (Some(p), _) => Some(p),
+        (None, e) => e,
+    };
+    if let Some(total) = total_len {
+        if split_mid > total {
+            return Err(ParSplitError::new(
+                ParSplitErrorCode::LenMismatch,
+                format!("split_mid ({split_mid}) exceeds total_len ({total})"),
+            ));
+        }
+    }
     if left_alias == right_alias || left_alias == parent_buf || right_alias == parent_buf {
         return Err(ParSplitError::new(
             ParSplitErrorCode::DuplicateBinding,
@@ -1428,6 +1558,7 @@ pub fn parse_and_check_par_split_mut(source: &str) -> Result<CheckedParSplitAst,
         owned_slice: &left_alias,
         sibling_slice: &right_alias,
         sibling_scalars: &empty_scalars,
+        bounds: BranchBounds::Left { split_mid },
     };
     let left_scalars = check_branch_isolation(&left_stmts, &left_spec)?;
     let right_spec = BranchCheckSpec {
@@ -1435,11 +1566,16 @@ pub fn parse_and_check_par_split_mut(source: &str) -> Result<CheckedParSplitAst,
         owned_slice: &right_alias,
         sibling_slice: &left_alias,
         sibling_scalars: &left_scalars,
+        bounds: BranchBounds::Right {
+            split_mid,
+            total_len,
+        },
     };
     let _right_scalars = check_branch_isolation(&right_stmts, &right_spec)?;
     let obligation = ParDisjointObligation {
         parent_buf: parent_buf.clone(),
         split_mid,
+        total_len,
         left_alias: left_alias.clone(),
         right_alias: right_alias.clone(),
         discharged: true,
@@ -1456,6 +1592,7 @@ pub fn parse_and_check_par_split_mut(source: &str) -> Result<CheckedParSplitAst,
     Ok(CheckedParSplitAst {
         parent_buf,
         split_mid,
+        total_len,
         left_alias,
         right_alias,
         left_stmts,
@@ -1465,4 +1602,26 @@ pub fn parse_and_check_par_split_mut(source: &str) -> Result<CheckedParSplitAst,
         execution_admitted,
         admitted,
     })
+}
+
+/// Parses and statically checks:
+/// `par_split_mut(<buf>, <mid>[, <total_len>]) { |<left>| <stmts> || |<right>| <stmts> }`
+///
+/// Enforces whole-input exhaustion (`E_PAR_TRAILING_SOURCE`), strict parent freeze
+/// (`E_PAR_PARENT_FROZEN`), branch isolation (`E_PAR_BRANCH_ESCAPE`), and per-branch
+/// byte bounds (`E_PAR_ACCESS_OOB` / `E_PAR_OVERFLOW`).
+pub fn parse_and_check_par_split_mut(source: &str) -> Result<CheckedParSplitAst, ParSplitError> {
+    let parsed = parse_par_split_raw(source)?;
+    check_parsed_par_split(parsed, None)
+}
+
+/// Parses and statically checks a `par_split_mut` block against an explicit buffer `total_len`,
+/// enforcing both `offset < split_mid` on the left slice and `offset < total_len - split_mid`
+/// (with pre-wrap checked `split_mid + offset < total_len`) on the right slice.
+pub fn parse_and_check_par_split_mut_with_len(
+    source: &str,
+    total_len: u64,
+) -> Result<CheckedParSplitAst, ParSplitError> {
+    let parsed = parse_par_split_raw(source)?;
+    check_parsed_par_split(parsed, Some(total_len))
 }

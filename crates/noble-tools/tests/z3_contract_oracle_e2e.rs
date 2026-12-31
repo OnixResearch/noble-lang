@@ -4,21 +4,22 @@
 //!
 //! Discovers `z3` strictly via `NOBLE_Z3_BIN` / `VERUS_Z3_PATH` / `PATH` (zero hardcoded paths).
 
+use std::fs;
 use std::path::PathBuf;
 
 use noble_tools::z3_contract_oracle::{
     compute_query_blake3, discover_z3_binary, encode_contract_check_smt2,
     parse_contract_spec_block, resolve_z3_binary_with_env, run_z3_contract_oracle,
     synthesize_loop_hints_with_z3, LoopInvariantVerdict, Z3OracleConfig, Z3OracleVerdict,
-    E_Z3_CONTRACT_PARSE, MAX_PRED_DEPTH, Z3_LOOP_HINT_SCHEMA, Z3_ORACLE_HONESTY_NOTE,
-    Z3_ORACLE_REPORT_SCHEMA,
+    E_Z3_CONTRACT_PARSE, E_Z3_UNSUPPORTED_STMT, MAX_PRED_DEPTH, Z3_LOOP_HINT_SCHEMA,
+    Z3_ORACLE_HONESTY_NOTE, Z3_ORACLE_REPORT_SCHEMA,
 };
 
 fn live_z3_config() -> Z3OracleConfig {
     let cfg = Z3OracleConfig::new().with_timeout_secs(10);
     assert!(
         discover_z3_binary(&cfg).is_some(),
-        "live Z3 binary must be discoverable via NOBLE_Z3_BIN, VERUS_Z3_PATH, or PATH"
+        "live Z3 binary must be discoverable via NOBLE_Z3_BIN, VERUS_Z3_PATH, or PATH (`z3` or `verus`/../libexec/verus/z3)"
     );
     cfg
 }
@@ -461,4 +462,709 @@ fn simple_loop(%unused: u64) -> u64 {
     );
     let deep_err = parse_contract_spec_block(&too_deep_src).expect_err("deep nesting must fail");
     assert_eq!(deep_err.code, E_Z3_CONTRACT_PARSE);
+}
+
+#[test]
+fn h3_break_if_guards_same_iteration_tail_and_preserves_iter_slot() {
+    let cfg = live_z3_config();
+
+    let break_valid_src = r#"
+@requires %x <= 5
+@ensures ret == %x
+fn break_mid_iter_ok(%x: u64) -> u64 {
+  %n = const 5
+  %one = const 1
+  let mut %acc = 0
+  for %i in 0..%n {
+    %stop = i64.eq %i, %x
+    break_if %stop
+    %tmp = const 1
+    %acc = i64.add %acc, %tmp
+  }
+  ret %acc
+}
+"#;
+    let valid_spec = parse_contract_spec_block(break_valid_src).expect("parse break_mid_iter_ok");
+    let valid_report = run_z3_contract_oracle(&valid_spec, &cfg).expect("run Z3 break_mid_iter_ok");
+    assert_untrusted_report_invariants(&valid_report);
+    assert!(
+        matches!(
+            valid_report.verdict(),
+            Z3OracleVerdict::UnsatHintOnly {
+                checked_clauses: 1,
+                ..
+            }
+        ),
+        "statement after break_if must not run on the breaking iteration, got {:?}",
+        valid_report.verdict()
+    );
+
+    let break_cex_src = r#"
+@requires %x < 5
+@ensures ret == %x + 1
+fn break_mid_iter_cex(%x: u64) -> u64 {
+  %n = const 5
+  %one = const 1
+  let mut %acc = 0
+  for %i in 0..%n {
+    %stop = i64.eq %i, %x
+    break_if %stop
+    %acc = i64.add %acc, %one
+  }
+  ret %acc
+}
+"#;
+    let cex_spec = parse_contract_spec_block(break_cex_src).expect("parse break_mid_iter_cex");
+    let cex_report = run_z3_contract_oracle(&cex_spec, &cfg).expect("run Z3 break_mid_iter_cex");
+    assert_untrusted_report_invariants(&cex_report);
+    match cex_report.verdict() {
+        Z3OracleVerdict::Counterexample {
+            bindings,
+            failing_clause,
+        } => {
+            assert_eq!(failing_clause, "ret == %x + 1");
+            let x = bindings["%x"];
+            assert!(x < 5);
+            assert_eq!(
+                bindings["ret"], x,
+                "breaking iteration must leave acc at x, not x + 1"
+            );
+        }
+        other => panic!("expected Counterexample proving break_if stops tail, got {other:?}"),
+    }
+
+    let break_in_branch_src = r#"
+@requires %x <= 5
+@ensures ret == %x
+fn break_inside_if_ok(%x: u64) -> u64 {
+  %n = const 5
+  %one = const 1
+  let mut %acc = 0
+  for %i in 0..%n {
+    %stop = i64.eq %i, %x
+    if %stop {
+      break_if %one
+    } else {
+      %noop = const 0
+    }
+    %acc = i64.add %acc, %one
+  }
+  ret %acc
+}
+"#;
+    let branch_spec =
+        parse_contract_spec_block(break_in_branch_src).expect("parse break_inside_if_ok");
+    let branch_report =
+        run_z3_contract_oracle(&branch_spec, &cfg).expect("run Z3 break_inside_if_ok");
+    assert!(matches!(
+        branch_report.verdict(),
+        Z3OracleVerdict::UnsatHintOnly {
+            checked_clauses: 1,
+            ..
+        }
+    ));
+
+    let break_iter_src = r#"
+@requires %x < 5
+@ensures ret == %x
+fn break_preserves_iter(%x: u64) -> u64 {
+  %n = const 5
+  let mut %i = 99
+  for %i in 0..%n {
+    %stop = i64.eq %i, %x
+    break_if %stop
+  }
+  ret %i
+}
+"#;
+    let break_iter_spec =
+        parse_contract_spec_block(break_iter_src).expect("parse break_preserves_iter");
+    let break_iter_report =
+        run_z3_contract_oracle(&break_iter_spec, &cfg).expect("run Z3 break_preserves_iter");
+    assert!(matches!(
+        break_iter_report.verdict(),
+        Z3OracleVerdict::UnsatHintOnly {
+            checked_clauses: 1,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn h3_for_loop_iter_slot_zero_trip_and_normal_exit_match_evaluator() {
+    let cfg = live_z3_config();
+
+    let zero_trip_src = r#"
+@ensures ret == 0
+fn zero_trip_iter(%unused: u64) -> u64 {
+  %n = const 0
+  %one = const 1
+  let mut %i = 99
+  let mut %acc = 7
+  for %i in 0..%n {
+    %acc = i64.add %acc, %one
+  }
+  ret %i
+}
+"#;
+    let zero_spec = parse_contract_spec_block(zero_trip_src).expect("parse zero_trip_iter");
+    let zero_report = run_z3_contract_oracle(&zero_spec, &cfg).expect("run Z3 zero_trip_iter");
+    assert_untrusted_report_invariants(&zero_report);
+    assert!(matches!(
+        zero_report.verdict(),
+        Z3OracleVerdict::UnsatHintOnly {
+            checked_clauses: 1,
+            ..
+        }
+    ));
+
+    let normal_exit_ok_src = r#"
+@ensures ret == 4
+fn normal_exit_iter_ok(%unused: u64) -> u64 {
+  %n = const 4
+  %one = const 1
+  let mut %i = 99
+  let mut %acc = 0
+  for %i in 0..%n {
+    %acc = i64.add %acc, %one
+  }
+  ret %i
+}
+"#;
+    let normal_ok_spec =
+        parse_contract_spec_block(normal_exit_ok_src).expect("parse normal_exit_iter_ok");
+    let normal_ok_report =
+        run_z3_contract_oracle(&normal_ok_spec, &cfg).expect("run Z3 normal_exit_iter_ok");
+    assert!(matches!(
+        normal_ok_report.verdict(),
+        Z3OracleVerdict::UnsatHintOnly {
+            checked_clauses: 1,
+            ..
+        }
+    ));
+
+    let normal_exit_off_by_one_src = r#"
+@ensures ret == 3
+fn normal_exit_iter_bug(%unused: u64) -> u64 {
+  %n = const 4
+  %one = const 1
+  let mut %i = 99
+  let mut %acc = 0
+  for %i in 0..%n {
+    %acc = i64.add %acc, %one
+  }
+  ret %i
+}
+"#;
+    let normal_bug_spec =
+        parse_contract_spec_block(normal_exit_off_by_one_src).expect("parse normal_exit_iter_bug");
+    let normal_bug_report =
+        run_z3_contract_oracle(&normal_bug_spec, &cfg).expect("run Z3 normal_exit_iter_bug");
+    match normal_bug_report.verdict() {
+        Z3OracleVerdict::Counterexample { bindings, .. } => {
+            assert_eq!(
+                bindings.get("ret").copied(),
+                Some(4),
+                "normal exit iter_slot must equal trip_count (4), not trip_count - 1"
+            );
+        }
+        other => panic!("expected Counterexample with ret == 4, got {other:?}"),
+    }
+}
+
+#[test]
+fn h4_loop_hint_rejects_extra_body_stmts_and_pre_loop_mutations() {
+    let cfg = live_z3_config();
+
+    let unsupported_body_cases: &[(&str, &str)] = &[
+        (
+            "extra_mul_after_add",
+            r#"
+fn non_linear_mul(%unused: u64) -> u64 {
+  %n = const 4
+  %step = const 3
+  %two = const 2
+  let mut %acc = 1
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+    %acc = i64.mul %acc, %two
+  }
+  ret %acc
+}
+"#,
+        ),
+        (
+            "second_add_in_body",
+            r#"
+fn double_add(%unused: u64) -> u64 {
+  %n = const 4
+  %step = const 3
+  let mut %acc = 10
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+    %acc = i64.add %acc, %step
+  }
+  ret %acc
+}
+"#,
+        ),
+        (
+            "break_if_in_body",
+            r#"
+fn linear_with_break(%cond: u64) -> u64 {
+  %n = const 4
+  %step = const 3
+  let mut %acc = 10
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+    break_if %cond
+  }
+  ret %acc
+}
+"#,
+        ),
+        (
+            "if_nz_in_body",
+            r#"
+fn linear_with_if(%cond: u64) -> u64 {
+  %n = const 4
+  %step = const 3
+  let mut %acc = 10
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+    if %cond {
+      %acc = const 0
+    } else {
+      %acc = copy %acc
+    }
+  }
+  ret %acc
+}
+"#,
+        ),
+        (
+            "exponential_self_add",
+            r#"
+fn self_double(%unused: u64) -> u64 {
+  %n = const 4
+  let mut %acc = 10
+  for %i in 0..%n {
+    %acc = i64.add %acc, %acc
+  }
+  ret %acc
+}
+"#,
+        ),
+        (
+            "pre_loop_acc_binop_mutation",
+            r#"
+fn pre_loop_mutated_acc(%x: u64) -> u64 {
+  %n = const 4
+  %step = const 3
+  let mut %acc = 10
+  %acc = i64.add %acc, %x
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+  }
+  ret %acc
+}
+"#,
+        ),
+        (
+            "pre_loop_acc_copy_param",
+            r#"
+fn pre_loop_copied_acc(%x: u64) -> u64 {
+  %n = const 4
+  %step = const 3
+  let mut %acc = 10
+  %acc = copy %x
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+  }
+  ret %acc
+}
+"#,
+        ),
+        (
+            "pre_loop_acc_branch_mutation",
+            r#"
+fn pre_loop_branched_acc(%cond: u64) -> u64 {
+  %n = const 4
+  %step = const 3
+  let mut %acc = 10
+  if %cond {
+    %acc = const 20
+  } else {
+    %acc = const 10
+  }
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+  }
+  ret %acc
+}
+"#,
+        ),
+    ];
+
+    for &(label, src) in unsupported_body_cases {
+        let spec = parse_contract_spec_block(src).expect(label);
+        let err = synthesize_loop_hints_with_z3(&spec, &cfg)
+            .expect_err(&format!("case `{label}` must fail closed"));
+        assert_eq!(
+            err.code, E_Z3_UNSUPPORTED_STMT,
+            "case `{label}` must return {E_Z3_UNSUPPORTED_STMT}, got {err}"
+        );
+    }
+
+    // Positive check: pre-loop constant fold + temp-copy update body works cleanly.
+    let valid_pre_fold_src = r#"
+fn pre_fold_temp_copy(%unused: u64) -> u64 {
+  %n = const 4
+  %step = const 3
+  %c5 = const 5
+  let mut %acc = 10
+  %acc = i64.add %acc, %c5
+  for %i in 0..%n {
+    %tmp = i64.add %acc, %step
+    %acc = copy %tmp
+  }
+  ret %acc
+}
+"#;
+    let valid_spec = parse_contract_spec_block(valid_pre_fold_src).expect("parse pre_fold");
+    let hint = synthesize_loop_hints_with_z3(&valid_spec, &cfg).expect("synthesize pre_fold");
+    assert_eq!(hint.init_const(), 15);
+    assert_eq!(hint.step_const(), 3);
+    assert!(matches!(
+        hint.verdict(),
+        LoopInvariantVerdict::VerifiedHintOnly {
+            ref invariant_formula,
+            ref post_bound_formula,
+            ..
+        } if invariant_formula == "%acc == 3 * %i + 15" && post_bound_formula == "%acc <= 27"
+    ));
+}
+
+#[test]
+fn h4_symbolic_bound_wraparound_caught_and_non_param_local_bound_resolved() {
+    let cfg = live_z3_config();
+
+    // Unbounded symbolic param trip count MUST be refuted on 64-bit wraparound (`no_wrap_64`).
+    let unbounded_sym_src = r#"
+fn sym_wrap_unbounded(%n: u64) -> u64 {
+  %step = const 3
+  let mut %acc = 10
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+  }
+  ret %acc
+}
+"#;
+    let unbounded_spec =
+        parse_contract_spec_block(unbounded_sym_src).expect("parse sym_wrap_unbounded");
+    let unbounded_hint =
+        synthesize_loop_hints_with_z3(&unbounded_spec, &cfg).expect("run sym_wrap_unbounded");
+    assert!(!unbounded_hint.trusted());
+    assert_eq!(unbounded_hint.bound_const(), None);
+    match unbounded_hint.verdict() {
+        LoopInvariantVerdict::CandidateRefuted {
+            failed_obligation,
+            counterexample,
+            ..
+        } => {
+            assert_eq!(*failed_obligation, "no_wrap_64");
+            let n_val = counterexample["%n"];
+            assert!(
+                10u128 + 3u128 * u128::from(n_val) > u128::from(u64::MAX),
+                "counterexample %n={n_val} must witness true 64-bit unsigned overflow"
+            );
+        }
+        other => panic!("expected CandidateRefuted on no_wrap_64, got {other:?}"),
+    }
+
+    // Guarded symbolic param trip count via `@requires` succeeds and emits explicit Lean no-wrap.
+    let guarded_sym_src = r#"
+@requires %n <= 1000
+fn sym_wrap_guarded(%n: u64) -> u64 {
+  %step = const 3
+  let mut %acc = 10
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+  }
+  ret %acc
+}
+"#;
+    let guarded_spec = parse_contract_spec_block(guarded_sym_src).expect("parse sym_wrap_guarded");
+    let guarded_hint =
+        synthesize_loop_hints_with_z3(&guarded_spec, &cfg).expect("run sym_wrap_guarded");
+    match guarded_hint.verdict() {
+        LoopInvariantVerdict::VerifiedHintOnly {
+            post_bound_formula,
+            lean_hint_text,
+            ..
+        } => {
+            assert!(post_bound_formula.contains("10 + 3 * %n < 2^64"));
+            assert!(lean_hint_text.contains("def hint_sym_wrap_guarded_no_wrap (n : BitVec 64)"));
+            assert!(lean_hint_text.contains("10 + 3 * n.toNat < 2 ^ 64"));
+        }
+        other => panic!("expected VerifiedHintOnly for guarded symbolic bound, got {other:?}"),
+    }
+
+    // Non-param local `count_slot` masked to `<= 15`: resolved cleanly with 0 undeclared SMT syms.
+    let local_bound_ok_src = r#"
+fn local_masked_bound(%x: u64) -> u64 {
+  %mask = const 15
+  %n = i64.and %x, %mask
+  %step = const 3
+  let mut %acc = 10
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+  }
+  ret %acc
+}
+"#;
+    let local_ok_spec =
+        parse_contract_spec_block(local_bound_ok_src).expect("parse local_masked_bound");
+    let local_ok_hint =
+        synthesize_loop_hints_with_z3(&local_ok_spec, &cfg).expect("run local_masked_bound");
+    assert_eq!(local_ok_hint.bound_const(), None);
+    match local_ok_hint.verdict() {
+        LoopInvariantVerdict::VerifiedHintOnly { lean_hint_text, .. } => {
+            assert!(lean_hint_text.contains("def hint_local_masked_bound_no_wrap (n : BitVec 64)"));
+        }
+        other => panic!(
+            "expected VerifiedHintOnly for masked non-param local count_slot, got {other:?}"
+        ),
+    }
+
+    // Non-param local `count_slot` that CAN wrap: caught by `no_wrap_64` (never `Unknown`/undeclared).
+    let local_bound_wrap_src = r#"
+fn local_unbounded_wrap(%x: u64) -> u64 {
+  %one = const 1
+  %n = i64.add %x, %one
+  %step = const 3
+  let mut %acc = 10
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+  }
+  ret %acc
+}
+"#;
+    let local_wrap_spec =
+        parse_contract_spec_block(local_bound_wrap_src).expect("parse local_unbounded_wrap");
+    let local_wrap_hint =
+        synthesize_loop_hints_with_z3(&local_wrap_spec, &cfg).expect("run local_unbounded_wrap");
+    match local_wrap_hint.verdict() {
+        LoopInvariantVerdict::CandidateRefuted {
+            failed_obligation,
+            counterexample,
+            ..
+        } => {
+            assert_eq!(*failed_obligation, "no_wrap_64");
+            let x_val = counterexample["%x"];
+            let n_val = counterexample["%n"];
+            assert_eq!(n_val, x_val.wrapping_add(1));
+            assert!(10u128 + 3u128 * u128::from(n_val) > u128::from(u64::MAX));
+        }
+        other => {
+            panic!("expected CandidateRefuted(no_wrap_64) for non-param local wrap, got {other:?}")
+        }
+    }
+}
+
+#[test]
+fn m6_immutable_let_pre_bounds_all_invariants_and_dotted_ident_rejection() {
+    let cfg = live_z3_config();
+
+    // 1. Immutable `let %x =` bindings are recorded in slot tables and work end-to-end.
+    let immutable_let_src = r#"
+@ensures ret == 34
+@invariant %acc == 3 * %i + 10
+fn immutable_let_loop(%unused: u64) -> u64 {
+  let %n = const 8
+  let %step = const 3
+  let mut %acc = 10
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+  }
+  ret %acc
+}
+"#;
+    let let_spec = parse_contract_spec_block(immutable_let_src).expect("parse immutable let");
+    assert!(let_spec.name_to_slot.contains_key("%n"));
+    assert!(let_spec.name_to_slot.contains_key("%step"));
+    let let_report = run_z3_contract_oracle(&let_spec, &cfg).expect("run Z3 immutable let");
+    assert!(matches!(
+        let_report.verdict(),
+        Z3OracleVerdict::UnsatHintOnly {
+            checked_clauses: 1,
+            ..
+        }
+    ));
+    let let_hint = synthesize_loop_hints_with_z3(&let_spec, &cfg).expect("hint immutable let");
+    assert!(matches!(
+        let_hint.verdict(),
+        LoopInvariantVerdict::VerifiedHintOnly { .. }
+    ));
+
+    // 2. `build_loop_vc_header` enforces `@pre arg_bounds` preconditions in loop VCs.
+    let pre_bound_loop_src = r#"
+@pre arg_bounds 0 0 100
+@invariant %acc == 3 * %i + 10
+@invariant %acc <= 310
+fn loop_uses_pre_bounds(%n: u64) -> u64 {
+  %step = const 3
+  let mut %acc = 10
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+  }
+  ret %acc
+}
+"#;
+    let pre_spec = parse_contract_spec_block(pre_bound_loop_src).expect("parse @pre loop");
+    let pre_hint = synthesize_loop_hints_with_z3(&pre_spec, &cfg).expect("verify @pre loop");
+    match pre_hint.verdict() {
+        LoopInvariantVerdict::VerifiedHintOnly {
+            invariant_formula,
+            lean_hint_text,
+            ..
+        } => {
+            assert_eq!(invariant_formula, "%acc == 3 * %i + 10 && %acc <= 310");
+            assert!(lean_hint_text.contains("∧"));
+            assert!(lean_hint_text.contains("hint_loop_uses_pre_bounds_no_wrap"));
+        }
+        other => panic!("expected VerifiedHintOnly using @pre arg_bounds, got {other:?}"),
+    }
+
+    // 3. ALL `@invariant` clauses are checked (never silently dropping clauses after `.first()`).
+    let second_inv_false_base_src = r#"
+@invariant %acc == 3 * %i + 10
+@invariant %acc == 999
+fn second_inv_bad_base(%unused: u64) -> u64 {
+  %n = const 8
+  %step = const 3
+  let mut %acc = 10
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+  }
+  ret %acc
+}
+"#;
+    let bad_base_spec =
+        parse_contract_spec_block(second_inv_false_base_src).expect("parse second_inv_bad_base");
+    let bad_base_hint =
+        synthesize_loop_hints_with_z3(&bad_base_spec, &cfg).expect("check second_inv_bad_base");
+    match bad_base_hint.verdict() {
+        LoopInvariantVerdict::CandidateRefuted {
+            failed_obligation,
+            candidate_formula,
+            ..
+        } => {
+            assert_eq!(*failed_obligation, "base_case");
+            assert_eq!(candidate_formula, "%acc == 999");
+        }
+        other => panic!("expected second @invariant refuted on base_case, got {other:?}"),
+    }
+
+    let second_inv_false_step_src = r#"
+@invariant %acc == 3 * %i + 10
+@invariant %acc <= 20
+fn second_inv_bad_step(%unused: u64) -> u64 {
+  %n = const 8
+  %step = const 3
+  let mut %acc = 10
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+  }
+  ret %acc
+}
+"#;
+    let bad_step_spec =
+        parse_contract_spec_block(second_inv_false_step_src).expect("parse second_inv_bad_step");
+    let bad_step_hint =
+        synthesize_loop_hints_with_z3(&bad_step_spec, &cfg).expect("check second_inv_bad_step");
+    match bad_step_hint.verdict() {
+        LoopInvariantVerdict::CandidateRefuted {
+            failed_obligation,
+            candidate_formula,
+            ..
+        } => {
+            assert_eq!(*failed_obligation, "inductive_step");
+            assert_eq!(candidate_formula, "%acc <= 20");
+        }
+        other => panic!("expected second @invariant refuted on inductive_step, got {other:?}"),
+    }
+
+    // 4. Dotted variable names (`%a.b`) are rejected cleanly at parse time so invalid Lean
+    //    binders like `(a.b : BitVec 64)` can never be emitted.
+    let dotted_cases: &[(&str, &str)] = &[
+        (
+            "dotted_param",
+            "@ensures ret == %a.b\nfn f(%a.b: u64) -> u64 {\n  ret %a.b\n}\n",
+        ),
+        (
+            "dotted_local",
+            "@ensures ret == %x\nfn f(%x: u64) -> u64 {\n  %a.b = copy %x\n  ret %a.b\n}\n",
+        ),
+        (
+            "dotted_iter",
+            "@ensures ret == 0\nfn f(%x: u64) -> u64 {\n  %n = const 2\n  for %i.0 in 0..%n {\n    %y = copy %x\n  }\n  ret %x\n}\n",
+        ),
+        (
+            "dotted_in_clause",
+            "@ensures ret == %x.0\nfn f(%x: u64) -> u64 {\n  ret %x\n}\n",
+        ),
+    ];
+    for &(label, src) in dotted_cases {
+        let err = parse_contract_spec_block(src)
+            .expect_err(&format!("dotted ident `{label}` must be rejected"));
+        assert_eq!(
+            err.code, E_Z3_CONTRACT_PARSE,
+            "dotted ident `{label}` must return {E_Z3_CONTRACT_PARSE}, got {err}"
+        );
+    }
+}
+
+#[test]
+fn h1_z3_discovery_resolves_verus_sibling_libexec_z3_via_path_and_fails_closed() {
+    let base = std::env::temp_dir().join(format!(
+        "noble_z3_verus_discover_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let bin_dir = base.join("bin");
+    let libexec_dir = base.join("libexec").join("verus");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+    fs::create_dir_all(&libexec_dir).expect("create fake libexec/verus dir");
+
+    let fake_verus = bin_dir.join("verus");
+    let fake_z3 = libexec_dir.join("z3");
+    fs::write(&fake_verus, b"#!/bin/sh\n").expect("write fake verus");
+
+    // Without libexec/verus/z3, resolution fails closed (`None`).
+    let bin_path_str = bin_dir.to_string_lossy().into_owned();
+    assert_eq!(
+        resolve_z3_binary_with_env(None, None, None, Some(&bin_path_str)),
+        None,
+        "missing ../libexec/verus/z3 must fail closed"
+    );
+
+    // With ../libexec/verus/z3 present next to `verus` on PATH, resolution discovers it.
+    fs::write(&fake_z3, b"#!/bin/sh\n").expect("write fake z3");
+    assert_eq!(
+        resolve_z3_binary_with_env(None, None, None, Some(&bin_path_str)),
+        Some(fake_z3.clone()),
+        "verus on PATH must resolve ../libexec/verus/z3"
+    );
+
+    // Direct `z3` on PATH takes precedence over `verus` sibling.
+    let direct_z3 = bin_dir.join("z3");
+    fs::write(&direct_z3, b"#!/bin/sh\n").expect("write direct z3");
+    assert_eq!(
+        resolve_z3_binary_with_env(None, None, None, Some(&bin_path_str)),
+        Some(direct_z3),
+        "direct z3 on PATH must take precedence over verus sibling"
+    );
+
+    let _ = fs::remove_dir_all(&base);
 }

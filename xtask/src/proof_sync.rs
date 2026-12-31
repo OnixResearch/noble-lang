@@ -110,7 +110,66 @@ pub const EMBEDDED_BYTE_PROOF_PINS: &[EmbeddedByteProofPin] = &[
         expected_len: 987,
         expected_blake3: "8cbb8504e9380a7d28aacd88880b67f00e0e41f94f6ade73890927994129dced",
     },
+    EmbeddedByteProofPin {
+        label: "fleet_onix_mesh_drop_x86",
+        emitter_rel: "kernels/fleet/onix_mesh_drop_fsm.nssa",
+        emitter_blake3: "21cb9a2ad65b24fe7c3ca2df1fadb273a0424c9ec041dbe8045bed2d08f42ef3",
+        lean_rel: "verification/gpu-lower/proofs/FleetX86_64ByteProof.lean",
+        lean_marker: "def meshX86Bytes : List UInt8 :=",
+        expected_len: 488,
+        expected_blake3: "a8497d3daab0db684a4308bf5f7d742af94dd6e2702f6e48cfc61e77e5860ae9",
+    },
+    EmbeddedByteProofPin {
+        label: "fleet_rising_tide_gate_x86",
+        emitter_rel: "kernels/fleet/rising_tide_promotion_gate.nssa",
+        emitter_blake3: "ddc17e3576d96d71fcebb2fd769c712604b669df937b37d4d5ff2e76e36f06b9",
+        lean_rel: "verification/gpu-lower/proofs/FleetX86_64ByteProof.lean",
+        lean_marker: "def risingTideX86Bytes : List UInt8 :=",
+        expected_len: 246,
+        expected_blake3: "8db54e7524746e02e7081efb9c4d04a2e9abffd24c46c5591a397c39b734c819",
+    },
+    EmbeddedByteProofPin {
+        label: "fleet_onixos_rescue_guard_x86",
+        emitter_rel: "kernels/fleet/onixos_rescue_guard.nssa",
+        emitter_blake3: "8f2ce1f8efc4edd52ff9a60d952c26c3fc378948c5da412cae1d548eb20e0b82",
+        lean_rel: "verification/gpu-lower/proofs/FleetX86_64ByteProof.lean",
+        lean_marker: "def rescueGuardX86Bytes : List UInt8 :=",
+        expected_len: 363,
+        expected_blake3: "99fd914fed99937237672147f2face226db5953c668bf03ceb4221a264dd64f9",
+    },
+    EmbeddedByteProofPin {
+        label: "fleet_aspen_quorum_auth_x86",
+        emitter_rel: "kernels/fleet/aspen_quorum_auth.nssa",
+        emitter_blake3: "8e7cc28bd4079b7d371e6e61659c8bf813e8f512d18bf8ff450ef3e525828720",
+        lean_rel: "verification/gpu-lower/proofs/FleetX86_64ByteProof.lean",
+        lean_marker: "def quorumAuthX86Bytes : List UInt8 :=",
+        expected_len: 807,
+        expected_blake3: "75ecf959943d0a86abf06de96b795020a278a8b3dab77132147e9d3c67eb70a5",
+    },
+    EmbeddedByteProofPin {
+        label: "fleet_mantle_seal_verify_x86",
+        emitter_rel: "kernels/fleet/mantle_seal_verify.nssa",
+        emitter_blake3: "b14738fbc159d096ed1bf973cdc337662b59948b765a9a3cebc18ee2fed88564",
+        lean_rel: "verification/gpu-lower/proofs/FleetX86_64ByteProof.lean",
+        lean_marker: "def mantleSealX86Bytes : List UInt8 :=",
+        expected_len: 1523,
+        expected_blake3: "283e6c706a4ad4423ac4596c9fd0eafd775f39df5afec4e521a8f709e650c426",
+    },
+    EmbeddedByteProofPin {
+        label: "adler32_scalar_swar_x86",
+        emitter_rel: "kernels/crypto/adler32_swar.nssa",
+        emitter_blake3: "43c1e8032fd957e62562f0845d12e0b2fb269974fc5c0119113b6015a28b24e7",
+        lean_rel: "verification/gpu-lower/proofs/NobleAdler32ScalarSwarByteProof.lean",
+        lean_marker: "def adler32ScalarSwarBytes : List UInt8 :=",
+        expected_len: 1183,
+        expected_blake3: "027dc04f23ef1119fd3556a3971fc067ed889550f20bb4b384a8e4ee28d7ebb8",
+    },
 ];
+
+pub const STORE_WORLD_SUPEROPT_EMITTER_PIN: (&str, &str) = (
+    "crates/noble-lower/src/store_world_superopt.rs",
+    "9748b27ba4aa0377505fed2725960f6bdd5ce2ebf60715a69cf889a7c46cb7e8",
+);
 
 /// Summary returned on successful proof-sync verification (ZERO `Deserialize`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -191,6 +250,55 @@ fn parse_lean_byte_list(text: &str, marker: &str, label: &str) -> Result<Vec<u8>
     if depth != 0 || out.is_empty() {
         return Err(format!(
             "E_PROOF_SYNC_DRIFT: `{label}` unterminated or empty byte list after `{marker}`"
+        ));
+    }
+    Ok(out)
+}
+
+fn parse_lean_byte_list_or_concat(
+    text: &str,
+    marker: &str,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let start = text
+        .find(marker)
+        .ok_or_else(|| format!("E_PROOF_SYNC_DRIFT: `{label}` missing marker `{marker}`"))?;
+    let rest = text[start + marker.len()..].trim_start();
+    if rest.starts_with('[') {
+        return parse_lean_byte_list(text, marker, label);
+    }
+    // Parse chunked `ident_c0 ++ ident_c1 ++ ...` concatenation until blank line or next top-level decl.
+    let mut expr = String::new();
+    for line in rest.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("--")
+            || trimmed.starts_with("/-")
+            || trimmed.starts_with("def ")
+            || trimmed.starts_with("private ")
+            || trimmed.starts_with("theorem ")
+            || trimmed.starts_with("end ")
+        {
+            break;
+        }
+        expr.push(' ');
+        expr.push_str(trimmed);
+    }
+    let mut out = Vec::new();
+    let mut chunk_count = 0usize;
+    for raw_ident in expr.split("++") {
+        let ident = raw_ident.trim();
+        if ident.is_empty() {
+            continue;
+        }
+        let chunk_marker = format!("def {ident} : List UInt8 :=");
+        let mut chunk = parse_lean_byte_list(text, &chunk_marker, label)?;
+        out.append(&mut chunk);
+        chunk_count += 1;
+    }
+    if chunk_count == 0 || out.is_empty() {
+        return Err(format!(
+            "E_PROOF_SYNC_DRIFT: `{label}` empty chunked byte list after `{marker}`"
         ));
     }
     Ok(out)
@@ -439,7 +547,16 @@ pub fn check_proof_sync_gate(root: &Path) -> Result<ProofSyncSummary, String> {
         check_file_contains_all(root, rel, needles, &mut checked, &mut failures);
     }
 
-    // 6. Flagship embedded-byte SIMD/SWAR Lean proofs bound to Rust emitters
+    // 6. Flagship embedded-byte SIMD/SWAR/Fleet Lean proofs bound to sources & emitters
+    checked = checked.saturating_add(1);
+    let (sw_rel, sw_expected) = STORE_WORLD_SUPEROPT_EMITTER_PIN;
+    match hash_file_blake3(root, sw_rel) {
+        Ok(actual) if actual == sw_expected => {}
+        Ok(actual) => failures.push(format!(
+            "E_PROOF_SYNC_DRIFT: `{sw_rel}` BLAKE3 `{actual}` != pinned `{sw_expected}` (re-prove StoreWorld byte proofs & update pins)"
+        )),
+        Err(e) => failures.push(e),
+    }
     for pin in EMBEDDED_BYTE_PROOF_PINS {
         checked = checked.saturating_add(2);
         match hash_file_blake3(root, pin.emitter_rel) {
@@ -451,18 +568,20 @@ pub fn check_proof_sync_gate(root: &Path) -> Result<ProofSyncSummary, String> {
             Err(e) => failures.push(e),
         }
         match read_text(root, pin.lean_rel) {
-            Ok(lean_src) => match parse_lean_byte_list(&lean_src, pin.lean_marker, pin.label) {
-                Ok(b) => {
-                    let h = blake3::hash(&b).to_hex().to_string();
-                    if b.len() != pin.expected_len || h != pin.expected_blake3 {
-                        failures.push(format!(
-                            "E_PROOF_SYNC_DRIFT: `{}` in `{}` len={} blake3={h} != expected len={} blake3={}",
-                            pin.label, pin.lean_rel, b.len(), pin.expected_len, pin.expected_blake3
-                        ));
+            Ok(lean_src) => {
+                match parse_lean_byte_list_or_concat(&lean_src, pin.lean_marker, pin.label) {
+                    Ok(b) => {
+                        let h = blake3::hash(&b).to_hex().to_string();
+                        if b.len() != pin.expected_len || h != pin.expected_blake3 {
+                            failures.push(format!(
+                                "E_PROOF_SYNC_DRIFT: `{}` in `{}` len={} blake3={h} != expected len={} blake3={}",
+                                pin.label, pin.lean_rel, b.len(), pin.expected_len, pin.expected_blake3
+                            ));
+                        }
                     }
+                    Err(e) => failures.push(e),
                 }
-                Err(e) => failures.push(e),
-            },
+            }
             Err(e) => failures.push(e),
         }
     }

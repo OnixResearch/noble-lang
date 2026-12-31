@@ -57,16 +57,18 @@ use noble_store_core::local_disk::{
     E_GC_INVALID_HISTORY_LIMIT, MAX_UCM_GC_HISTORY_DEPTH,
 };
 use noble_store_core::merkle_world::{
-    commit_world_root, insert_pareto_candidate, insert_pareto_candidate_unadmitted,
-    load_world_root, AdmittedParetoCandidate, ParetoCandidate, ParetoCandidateMetrics,
-    WorldRootCommitInput, WorldRootSnapshot, E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
-    E_MERKLE_WORLD_BLOB_NOT_FOUND, E_MERKLE_WORLD_CORRUPT_PARETO, E_MERKLE_WORLD_EQUIV_CONFLICT,
-    E_MERKLE_WORLD_INVALID_BITMAP, E_MERKLE_WORLD_INVALID_CANDIDATE,
-    E_MERKLE_WORLD_INVALID_GENERATION, E_MERKLE_WORLD_INVALID_NPKG, E_MERKLE_WORLD_INVALID_PATH,
-    E_MERKLE_WORLD_KEY_MISMATCH, E_MERKLE_WORLD_KIND, E_MERKLE_WORLD_LIMIT_EXCEEDED,
-    E_MERKLE_WORLD_MAGIC, E_MERKLE_WORLD_MAX_DEPTH, E_MERKLE_WORLD_MVCC_DIVERGED,
-    E_MERKLE_WORLD_MVCC_DOWNGRADE, E_MERKLE_WORLD_TRAILING_BYTES, E_MERKLE_WORLD_TRUNCATED,
-    E_MERKLE_WORLD_UNADMITTED_CANDIDATE, MAX_PARETO_CT_LEVEL,
+    commit_world_root, insert_pareto_candidate, insert_pareto_candidate_integrity_admitted,
+    insert_pareto_candidate_unadmitted, load_pareto_frontier, load_world_root,
+    AdmittedParetoCandidate, IntegrityAdmittedParetoCandidate, ParetoCandidate,
+    ParetoCandidateMetrics, WorldRootCommitInput, WorldRootSnapshot,
+    E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH, E_MERKLE_WORLD_BLOB_NOT_FOUND,
+    E_MERKLE_WORLD_CORRUPT_PARETO, E_MERKLE_WORLD_EQUIV_CONFLICT, E_MERKLE_WORLD_INVALID_BITMAP,
+    E_MERKLE_WORLD_INVALID_CANDIDATE, E_MERKLE_WORLD_INVALID_GENERATION,
+    E_MERKLE_WORLD_INVALID_NPKG, E_MERKLE_WORLD_INVALID_PATH, E_MERKLE_WORLD_KEY_MISMATCH,
+    E_MERKLE_WORLD_KIND, E_MERKLE_WORLD_LIMIT_EXCEEDED, E_MERKLE_WORLD_MAGIC,
+    E_MERKLE_WORLD_MAX_DEPTH, E_MERKLE_WORLD_MVCC_DIVERGED, E_MERKLE_WORLD_MVCC_DOWNGRADE,
+    E_MERKLE_WORLD_TRAILING_BYTES, E_MERKLE_WORLD_TRUNCATED, E_MERKLE_WORLD_UNADMITTED_CANDIDATE,
+    MAX_PARETO_CT_LEVEL,
 };
 use noble_store_core::storage_port::{SlotStoragePort, StoreError};
 use noble_store_core::ucm_namespace::{
@@ -75,7 +77,7 @@ use noble_store_core::ucm_namespace::{
 use noble_store_core::ucm_proof_cache::{
     get_proof_cache_entry, put_proof_cache_entry, validate_cache_isa_tag, validate_checker_id,
     ProofCacheEntry, ProofCacheKey, ProofCacheKind, ProofCachePayload, E_NPC1_INVALID_NLD1,
-    E_NPC1_INVALID_NPKG, E_NPC1_KEY_MISMATCH, NANODA_STRICT_STACK_BYTES,
+    E_NPC1_INVALID_NPKG, E_NPC1_KEY_MISMATCH,
 };
 use noble_store_core::ucm_propagate::normalize_pareto_isa_tag;
 use noble_verify_core::binary_delta_export::{
@@ -153,9 +155,12 @@ Auto-compiled via untrusted noble-lower and replayed live through #![no_std] NoS
 CIC verification with keyless BLAKE3 exec_text+artifact pins, binding ONLY the exact compiled \
 machine bytes (self-contained code-binding witness, NOT full source-to-byte Lean 4.35 functional \
 refinement; supply an external Lean 4.35 --proof-nld1 + --admit-policy for full functional \
-refinement). NPC1 cache fields (nanoda_stack_bytes, con_ron_verified, leanchecker_verified) are \
-placeholder schema values keyed under checker_id=noble-ucm-auto-code-binding/v1, and live OS RX \
-sealing remains strictly gated by SpecHandle / AdmittedStoreWorldRuntime (execution_admitted=false).";
+refinement). Demoted to ParetoAdmissionTier::IntegrityAdmitted (NEVER ProofAdmitted; strictly \
+loses to genuine ProofAdmitted incumbents and is never returned by strict resolve). Independent \
+triple-kernel checks (nanoda_bin, con-ron, leanchecker-paranoid) did NOT run, so no NPC1 \
+OptionBProof entry is written (nanoda_stack_bytes=0, con_ron_verified=false, \
+leanchecker_verified=false), and live OS RX sealing remains strictly gated by \
+SpecHandle / AdmittedStoreWorldRuntime (execution_admitted=false).";
 
 /// Pinned `checker_id` recorded by `noble ucm prove --auto`.
 pub const DEFAULT_UCM_PROVE_AUTO_CHECKER_ID: &str = "noble-ucm-auto-code-binding/v1";
@@ -402,6 +407,22 @@ pub const E_NUCM_PROVE_POLICY_INVALID: &str = "E_NUCM_PROVE_POLICY_INVALID";
 
 /// Fail-closed error code: `noble ucm compile` failed projecting or lowering an NFD1 term.
 pub const E_NUCM_COMPILE_FAILED: &str = "E_NUCM_COMPILE_FAILED";
+
+/// Fail-closed error code: `--auto` compiled machine code exceeds the `NoStdLeanKernel`
+/// `max_depth = 512` byte-list nesting cap before allocating an NLD1 witness buffer.
+pub const E_NUCM_AUTO_CODE_TOO_LARGE: &str = "E_NUCM_AUTO_CODE_TOO_LARGE";
+
+/// Upfront compiled-code byte cap for `--auto` code-binding NLD1 encoding under `max_depth = 512`,
+/// enforced BEFORE allocating `code.len() * 140`.
+#[must_use]
+pub const fn auto_prove_max_code_bytes(layout: ByteListLayout) -> usize {
+    match layout {
+        ByteListLayout::FlatU8 => LIVE_ADMIT_KERNEL_LIMITS.max_depth,
+        ByteListLayout::ChunkedListU8 => {
+            LIVE_ADMIT_KERNEL_LIMITS.max_depth * AUTO_CODE_CHUNK_BYTES
+        }
+    }
+}
 
 const MAX_ADMIT_POLICY_BYTES: usize = 1_048_576;
 const MAX_LMS_PUBKEY_FILE_BYTES: usize = 4096;
@@ -1690,7 +1711,6 @@ fn verify_sibling_aliases_spec_id(
 enum LiveProveAuthMode {
     LmsProductionRelease,
     KeylessBlake3Pins,
-    AutoKeylessCodeBinding,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1698,7 +1718,7 @@ enum ProveAuthOutcome {
     StructuralUnadmitted,
     LiveAdmittedLmsProductionRelease,
     LiveAdmittedKeylessBlake3Pins,
-    LiveAdmittedAutoKeylessCodeBinding,
+    LiveIntegrityAdmittedAutoKeylessCodeBinding,
 }
 
 impl ProveAuthOutcome {
@@ -1706,7 +1726,13 @@ impl ProveAuthOutcome {
         match mode {
             LiveProveAuthMode::LmsProductionRelease => Self::LiveAdmittedLmsProductionRelease,
             LiveProveAuthMode::KeylessBlake3Pins => Self::LiveAdmittedKeylessBlake3Pins,
-            LiveProveAuthMode::AutoKeylessCodeBinding => Self::LiveAdmittedAutoKeylessCodeBinding,
+        }
+    }
+
+    const fn is_proof_admitted(self) -> bool {
+        match self {
+            Self::LiveAdmittedLmsProductionRelease | Self::LiveAdmittedKeylessBlake3Pins => true,
+            Self::StructuralUnadmitted | Self::LiveIntegrityAdmittedAutoKeylessCodeBinding => false,
         }
     }
 
@@ -1715,16 +1741,17 @@ impl ProveAuthOutcome {
             Self::StructuralUnadmitted => false,
             Self::LiveAdmittedLmsProductionRelease
             | Self::LiveAdmittedKeylessBlake3Pins
-            | Self::LiveAdmittedAutoKeylessCodeBinding => true,
+            | Self::LiveIntegrityAdmittedAutoKeylessCodeBinding => true,
         }
     }
 
     const fn pareto_tier_str(self) -> &'static str {
         match self {
             Self::StructuralUnadmitted => "structural_unadmitted",
-            Self::LiveAdmittedLmsProductionRelease
-            | Self::LiveAdmittedKeylessBlake3Pins
-            | Self::LiveAdmittedAutoKeylessCodeBinding => "proof_admitted",
+            Self::LiveIntegrityAdmittedAutoKeylessCodeBinding => "integrity_admitted",
+            Self::LiveAdmittedLmsProductionRelease | Self::LiveAdmittedKeylessBlake3Pins => {
+                "proof_admitted"
+            }
         }
     }
 
@@ -1733,7 +1760,7 @@ impl ProveAuthOutcome {
             Self::StructuralUnadmitted => "structural_unadmitted",
             Self::LiveAdmittedLmsProductionRelease => "lms_production_release",
             Self::LiveAdmittedKeylessBlake3Pins => "keyless_blake3_pins",
-            Self::LiveAdmittedAutoKeylessCodeBinding => "auto_keyless_code_binding",
+            Self::LiveIntegrityAdmittedAutoKeylessCodeBinding => "auto_keyless_code_binding",
         }
     }
 
@@ -1742,7 +1769,7 @@ impl ProveAuthOutcome {
             Self::StructuralUnadmitted => UCM_PROVE_ADMISSION_NOTE,
             Self::LiveAdmittedLmsProductionRelease => UCM_PROVE_LIVE_ADMISSION_NOTE,
             Self::LiveAdmittedKeylessBlake3Pins => UCM_PROVE_KEYLESS_ADMISSION_NOTE,
-            Self::LiveAdmittedAutoKeylessCodeBinding => UCM_PROVE_AUTO_ADMISSION_NOTE,
+            Self::LiveIntegrityAdmittedAutoKeylessCodeBinding => UCM_PROVE_AUTO_ADMISSION_NOTE,
         }
     }
 }
@@ -1755,6 +1782,13 @@ struct AutoProveTelemetry {
 
 enum ProveParetoPayload {
     StructuralUnadmitted(ParetoCandidate),
+    IntegrityAdmitted {
+        candidate: IntegrityAdmittedParetoCandidate,
+        proof_table_blob: Blake3Hex32,
+        proof_table_bytes: Vec<u8>,
+        replayed_symbol_count: usize,
+        kernel_replay_steps: u64,
+    },
     ProofAdmitted {
         candidate: AdmittedParetoCandidate,
         proof_table_blob: Blake3Hex32,
@@ -1773,7 +1807,10 @@ struct VerifiedProveInputs {
     npkg_v3_blob: Blake3Hex32,
     proof_bytes: Vec<u8>,
     proof_nld1_blob: Blake3Hex32,
-    cache_entry: ProofCacheEntry,
+    cache_entry: Option<ProofCacheEntry>,
+    nanoda_stack_bytes: u64,
+    con_ron_verified: bool,
+    leanchecker_verified: bool,
     pareto_payload: ProveParetoPayload,
     auto_telemetry: Option<AutoProveTelemetry>,
 }
@@ -2133,7 +2170,6 @@ enum PreparedLiveAuth<'a> {
     Keyless {
         exec_text_blake3: &'a Blake3Hex32,
         artifact_blake3: &'a Blake3Hex32,
-        is_auto: bool,
     },
 }
 
@@ -2150,7 +2186,6 @@ impl<'a> PreparedLiveAuth<'a> {
             } => Ok(Self::Keyless {
                 exec_text_blake3,
                 artifact_blake3,
-                is_auto: false,
             }),
         }
     }
@@ -2164,13 +2199,7 @@ impl<'a> PreparedLiveAuth<'a> {
             Self::Keyless {
                 exec_text_blake3: _,
                 artifact_blake3: _,
-                is_auto: false,
             } => LiveProveAuthMode::KeylessBlake3Pins,
-            Self::Keyless {
-                exec_text_blake3: _,
-                artifact_blake3: _,
-                is_auto: true,
-            } => LiveProveAuthMode::AutoKeylessCodeBinding,
         }
     }
 
@@ -2184,7 +2213,6 @@ impl<'a> PreparedLiveAuth<'a> {
             Self::Keyless {
                 exec_text_blake3,
                 artifact_blake3,
-                is_auto: _,
             } => NpkgV3Auth::ProofReplayWithOptionalPins {
                 expected_spec_id: Some(*spec_id.as_bytes()),
                 expected_exec_text_blake3: Some(*exec_text_blake3.as_bytes()),
@@ -2449,6 +2477,19 @@ fn encode_auto_code_binding_nld1(
     code: &[u8],
     layout: ByteListLayout,
 ) -> Result<Vec<u8>, UcmCliError> {
+    let max_bytes = auto_prove_max_code_bytes(layout);
+    if code.len() > max_bytes {
+        return Err(UcmCliError::fail(
+            E_NUCM_AUTO_CODE_TOO_LARGE,
+            format!(
+                "compiled code size ({} bytes) exceeds --auto `{}` nesting cap ({max_bytes} bytes \
+                 for max_depth={})",
+                code.len(),
+                code_layout_str(layout),
+                LIVE_ADMIT_KERNEL_LIMITS.max_depth
+            ),
+        ));
+    }
     let mut full = String::with_capacity(
         AUTO_PROVE_BASE_NDJSON
             .len()
@@ -2747,27 +2788,87 @@ fn admit_auto_prove_prepared(
 ) -> Result<ProveParetoPayload, UcmCliError> {
     let parsed_policy =
         build_auto_policy_for_symbol(&inp.isa_tag, &prep.fn_name, spec_id, code_layout, base_env);
-    let bundle = LiveAdmitBundle {
-        parsed_policy,
+    let policy = NpkgV3AdmissionPolicy {
         base_checkpoint: &base_env.checkpoint,
-        prepared_auth: PreparedLiveAuth::Keyless {
-            exec_text_blake3: &prep.exec_text_blake3,
-            artifact_blake3: &prep.artifact_blake3,
-            is_auto: true,
-        },
+        expected_symbol_spec_ids: Some(&parsed_policy.expected_symbol_spec_ids),
+        expected_statements: &parsed_policy.expected_statements,
+        symbol_bindings: &parsed_policy.symbol_bindings,
+        limits: LIVE_ADMIT_KERNEL_LIMITS,
     };
-    build_live_admitted_pareto(
-        &LiveAdmitCallParams {
-            npkg_bytes: &prep.npkg_bytes,
-            spec_id,
-            abi_id: &prep.abi_id,
-            isa_tag: &inp.isa_tag,
+    let auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+        expected_spec_id: Some(*spec_id.as_bytes()),
+        expected_exec_text_blake3: Some(*prep.exec_text_blake3.as_bytes()),
+        expected_artifact_blake3: Some(*prep.artifact_blake3.as_bytes()),
+    };
+    let (embed_binding, admitted) = verify_npkg_v3_embed_admitted(&prep.npkg_bytes, &auth, &policy)
+        .map_err(|e| UcmCliError::fail(e.code, e.message))?;
+    if embed_binding.spec_id() != spec_id.as_bytes() {
+        return Err(UcmCliError::fail(
+            E_NUCM_PROVE_SPEC_MISMATCH,
+            "auto Gate 17 admitted spec_id disagrees with resolved term spec_id",
+        ));
+    }
+    if embed_binding.abi_id() != prep.abi_id.as_bytes() {
+        return Err(UcmCliError::fail(
+            E_NUCM_PROVE_ABI_MISMATCH,
+            "auto Gate 17 admitted abi_id disagrees with resolved .npkg v3 abi_id",
+        ));
+    }
+    // Shift-left tier separation: `--auto` proves tautological code-binding (`Eq.refl`) ONLY,
+    // never functional semantic equivalence, so it MUST mint `IntegrityAdmittedParetoCandidate`
+    // (`ParetoAdmissionTier::IntegrityAdmitted`) and NEVER `AdmittedParetoCandidate` (`ProofAdmitted`).
+    let integrity_candidate = IntegrityAdmittedParetoCandidate::from_npkg_v3_admitted(
+        &admitted,
+        &prep.npkg_bytes,
+        ParetoCandidateMetrics {
             step_bound: prep.step_bound,
-            stack_bytes: prep.stack_bytes,
             ct_level: inp.ct_level,
+            dep_cut_mask: 0,
         },
-        &bundle,
     )
+    .map_err(map_prove_test_store_err)?;
+    if integrity_candidate.isa_tag() != inp.isa_tag {
+        return Err(UcmCliError::fail(
+            E_NPC1_INVALID_NPKG,
+            format!(
+                ".npkg v3 auto-admitted ISA `{}` disagrees with --isa `{}`",
+                integrity_candidate.isa_tag(),
+                inp.isa_tag
+            ),
+        ));
+    }
+    if integrity_candidate.stack_bytes() != prep.stack_bytes {
+        return Err(UcmCliError::fail(
+            E_NPC1_INVALID_NPKG,
+            format!(
+                ".npkg v3 auto-admitted stack_bytes ({}) disagrees with compiled stack_bytes ({})",
+                integrity_candidate.stack_bytes(),
+                prep.stack_bytes
+            ),
+        ));
+    }
+    let proof_table_bytes = admitted.view().structure().proof_table_slice().to_vec();
+    let proof_table_blob = Blake3Hex32::of_bytes(&proof_table_bytes);
+    if &proof_table_blob != integrity_candidate.proof_blob_blake3() {
+        return Err(UcmCliError::fail(
+            E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
+            "auto-admitted proof_table BLAKE3 disagrees with IntegrityAdmittedParetoCandidate",
+        ));
+    }
+    let kernel_replay_steps = admitted
+        .view()
+        .replayed_symbols()
+        .iter()
+        .fold(0u64, |acc, s| {
+            acc.saturating_add(s.kernel_report().steps_used())
+        });
+    Ok(ProveParetoPayload::IntegrityAdmitted {
+        candidate: integrity_candidate,
+        proof_table_blob,
+        proof_table_bytes,
+        replayed_symbol_count: embed_binding.replayed_symbol_count(),
+        kernel_replay_steps,
+    })
 }
 
 fn validate_auto_prove_artifacts(
@@ -2791,26 +2892,10 @@ fn validate_auto_prove_artifacts(
     let semantics_blake3 = Blake3Hex32::from_bytes(base_env.checkpoint.closure_blake3());
     let npkg_v3_blob = Blake3Hex32::of_bytes(&prep.npkg_bytes);
     let proof_nld1_blob = Blake3Hex32::of_bytes(&prep.proof_bytes);
-    let cache_entry = build_verified_prove_cache_entry(
-        &ProveCacheBuildInputs {
-            isa_tag: &inp.isa_tag,
-            checker_id: &inp.checker_id,
-            step_bound: prep.step_bound,
-            stack_bytes: prep.stack_bytes,
-            nanoda_stack_bytes: NANODA_STRICT_STACK_BYTES,
-            con_ron_verified: true,
-            leanchecker_verified: true,
-            dag_root: &binding.dag_root,
-            spec_id: &spec_id,
-            abi_id: &prep.abi_id,
-            semantics_blake3: &semantics_blake3,
-            npkg_v3_blob: &npkg_v3_blob,
-            proof_nld1_blob: &proof_nld1_blob,
-        },
-        &prep.npkg_bytes,
-        &prep.proof_bytes,
-    )?;
     let pareto_payload = admit_auto_prove_prepared(inp, code_layout, &spec_id, base_env, &prep)?;
+    // Honest kernel reporting: `--auto` runs `#![no_std]` `NoStdLeanKernel` ONLY — it NEVER runs
+    // `nanoda_bin`, `con-ron`, or `leanchecker-paranoid`, so it MUST NOT fabricate an `NPC1`
+    // `OptionBProof` cache entry claiming 8 MiB nanoda / con-ron / leanchecker verification.
     Ok(VerifiedProveInputs {
         spec_id,
         abi_id: prep.abi_id,
@@ -2819,7 +2904,10 @@ fn validate_auto_prove_artifacts(
         npkg_v3_blob,
         proof_bytes: prep.proof_bytes,
         proof_nld1_blob,
-        cache_entry,
+        cache_entry: None,
+        nanoda_stack_bytes: 0,
+        con_ron_verified: false,
+        leanchecker_verified: false,
         pareto_payload,
         auto_telemetry: Some(AutoProveTelemetry {
             code_layout,
@@ -3066,7 +3154,10 @@ fn validate_manual_prove_artifacts(
         npkg_v3_blob: raw.npkg_v3_blob,
         proof_bytes: raw.proof_bytes,
         proof_nld1_blob: raw.proof_nld1_blob,
-        cache_entry,
+        cache_entry: Some(cache_entry),
+        nanoda_stack_bytes: manual.nanoda_stack_bytes,
+        con_ron_verified: manual.con_ron_verified,
+        leanchecker_verified: manual.leanchecker_verified,
         pareto_payload,
         auto_telemetry: None,
     })
@@ -3091,6 +3182,7 @@ fn validate_prove_artifacts(
 struct ProveTxContext<'a> {
     resolved_store: &'a Path,
     branch: &'a BranchName,
+    isa_tag: &'a str,
     initial_head: &'a Blake3Hex32,
     term_path: &'a str,
     expected_dag_root: &'a Blake3Hex32,
@@ -3099,7 +3191,11 @@ struct ProveTxContext<'a> {
 }
 
 struct ProveTxOutcome {
-    cache_root: Blake3Hex32,
+    cache_root: Option<Blake3Hex32>,
+    npc1_option_b_cached: bool,
+    nanoda_stack_bytes: u64,
+    con_ron_verified: bool,
+    leanchecker_verified: bool,
     world_root: Blake3Hex32,
     snapshot_hash: Blake3Hex32,
     generation: u64,
@@ -3162,7 +3258,11 @@ fn prepare_branch_update(
     head_hash: Blake3Hex32,
     expected_dag_root: &Blake3Hex32,
     npkg_v3_blob: &Blake3Hex32,
+    allow_branch_overwrite: bool,
 ) -> Result<(Option<NamespaceSnapshot>, Vec<String>, u64), UcmCliError> {
+    if !allow_branch_overwrite {
+        return Ok((None, Vec::new(), current_snap.generation));
+    }
     let mut updated_paths: Vec<String> = Vec::new();
     let mut needs_write = false;
     for (path, entry) in &current_snap.terms {
@@ -3209,6 +3309,18 @@ fn stage_world_root_update(
             insert_pareto_candidate_unadmitted(sharded, existing_pareto_root.as_ref(), candidate)
                 .map_err(map_prove_test_store_err)?
         }
+        ProveParetoPayload::IntegrityAdmitted {
+            candidate,
+            proof_table_blob: _,
+            proof_table_bytes: _,
+            replayed_symbol_count: _,
+            kernel_replay_steps: _,
+        } => insert_pareto_candidate_integrity_admitted(
+            sharded,
+            existing_pareto_root.as_ref(),
+            candidate,
+        )
+        .map_err(map_prove_test_store_err)?,
         ProveParetoPayload::ProofAdmitted {
             candidate,
             proof_table_blob: _,
@@ -3259,18 +3371,27 @@ fn stage_prove_cas_blobs(
     sharded
         .put_blob_verified(&verified.proof_nld1_blob, &verified.proof_bytes)
         .map_err(map_prove_test_store_err)?;
-    if let ProveParetoPayload::ProofAdmitted {
-        candidate: _,
-        proof_table_blob,
-        proof_table_bytes,
-        replayed_symbol_count: _,
-        kernel_replay_steps: _,
-        auth_mode: _,
-    } = &verified.pareto_payload
-    {
-        sharded
-            .put_blob_verified(proof_table_blob, proof_table_bytes)
-            .map_err(map_prove_test_store_err)?;
+    match &verified.pareto_payload {
+        ProveParetoPayload::ProofAdmitted {
+            candidate: _,
+            proof_table_blob,
+            proof_table_bytes,
+            replayed_symbol_count: _,
+            kernel_replay_steps: _,
+            auth_mode: _,
+        }
+        | ProveParetoPayload::IntegrityAdmitted {
+            candidate: _,
+            proof_table_blob,
+            proof_table_bytes,
+            replayed_symbol_count: _,
+            kernel_replay_steps: _,
+        } => {
+            sharded
+                .put_blob_verified(proof_table_blob, proof_table_bytes)
+                .map_err(map_prove_test_store_err)?;
+        }
+        ProveParetoPayload::StructuralUnadmitted(_) => {}
     }
     ucm_store
         .put_blob_verified(&verified.npkg_v3_blob, &verified.npkg_bytes)
@@ -3314,7 +3435,7 @@ struct RootCommitPlan<'a> {
     cache_lock: &'a ProofCacheRootLock,
     branch_lock: &'a UcmBranchHeadLock,
     prev_cache_root: Option<&'a Blake3Hex32>,
-    new_cache_root: &'a Blake3Hex32,
+    new_cache_root: Option<&'a Blake3Hex32>,
     expected_world_root: Option<&'a Blake3Hex32>,
     prev_world_snap: Option<&'a WorldRootSnapshot>,
     world_to_commit: Option<&'a WorldRootSnapshot>,
@@ -3348,7 +3469,10 @@ fn append_cache_rollback(msg: &mut String, cache_changed: bool, plan: &RootCommi
 
 fn commit_three_roots_under_locks(plan: &RootCommitPlan<'_>) -> Result<(), UcmCliError> {
     let world_changed = plan.world_to_commit.is_some();
-    let cache_changed = plan.prev_cache_root != Some(plan.new_cache_root);
+    let cache_root_to_write = plan
+        .new_cache_root
+        .filter(|new_root| plan.prev_cache_root != Some(*new_root));
+    let cache_changed = cache_root_to_write.is_some();
 
     // Step 1 (CAS-first): if this fails, zero roots have been modified.
     if let Some(new_world_snap) = plan.world_to_commit {
@@ -3365,8 +3489,8 @@ fn commit_three_roots_under_locks(plan: &RootCommitPlan<'_>) -> Result<(), UcmCl
     }
 
     // Step 2: write proof cache root; on failure, roll back world_root if modified.
-    if cache_changed {
-        if let Err(e) = plan.cache_lock.write_root(plan.new_cache_root) {
+    if let Some(new_cache_root) = cache_root_to_write {
+        if let Err(e) = plan.cache_lock.write_root(new_cache_root) {
             let mut msg = format!("write proof cache root: {e}");
             append_world_rollback(&mut msg, world_changed, plan);
             return Err(UcmCliError::fail(E_NUCM_IO, msg));
@@ -3450,6 +3574,18 @@ fn pareto_replay_summary(
         ProveParetoPayload::StructuralUnadmitted(_) => {
             (ProveAuthOutcome::StructuralUnadmitted, 0usize, 0u64, None)
         }
+        ProveParetoPayload::IntegrityAdmitted {
+            candidate: _,
+            proof_table_blob,
+            proof_table_bytes: _,
+            replayed_symbol_count,
+            kernel_replay_steps,
+        } => (
+            ProveAuthOutcome::LiveIntegrityAdmittedAutoKeylessCodeBinding,
+            *replayed_symbol_count,
+            *kernel_replay_steps,
+            Some(proof_table_blob.clone()),
+        ),
         ProveParetoPayload::ProofAdmitted {
             candidate: _,
             proof_table_blob,
@@ -3474,14 +3610,18 @@ fn commit_prove_transaction(
 ) -> Result<ProveTxOutcome, UcmCliError> {
     let locks = acquire_prove_tx_locks(ctx.resolved_store, ctx.branch)?;
     let (head_hash, current_snap) = read_and_verify_locked_branch_head(ucm_store, ctx)?;
-    let (next_snap_opt, updated_paths, generation) = prepare_branch_update(
-        current_snap,
-        head_hash.clone(),
-        ctx.expected_dag_root,
-        &verified.npkg_v3_blob,
-    )?;
     let (world_ref, expected_world_root, existing_world) =
         load_locked_world_state(sharded, ctx.resolved_store)?;
+    let existing_has_proof_admitted = existing_world
+        .as_ref()
+        .and_then(|w| w.pareto_egraph_root())
+        .map(|root| {
+            load_pareto_frontier(sharded, Some(root), &verified.spec_id, ctx.isa_tag)
+                .map(|frontier| frontier.iter().any(|c| c.is_proof_admitted()))
+        })
+        .transpose()
+        .map_err(map_prove_test_store_err)?
+        .unwrap_or(false);
     let prev_cache_root = locks
         .cache_lock
         .read_root()
@@ -3489,13 +3629,30 @@ fn commit_prove_transaction(
 
     let (auth_outcome, replayed_symbol_count, kernel_replay_steps, proof_table_blob) =
         pareto_replay_summary(&verified.pareto_payload);
+    let nanoda_stack_bytes = verified.nanoda_stack_bytes;
+    let con_ron_verified = verified.con_ron_verified;
+    let leanchecker_verified = verified.leanchecker_verified;
     stage_prove_cas_blobs(ucm_store, sharded, &verified)?;
-    let cache_receipt =
-        put_proof_cache_entry(sharded, prev_cache_root.as_ref(), &verified.cache_entry)
-            .map_err(map_prove_test_store_err)?;
-    let new_cache_root = cache_receipt.new_cache_root().clone();
+    let (new_cache_root, npc1_option_b_cached) = match verified.cache_entry.as_ref() {
+        Some(cache_entry) => {
+            let cache_receipt =
+                put_proof_cache_entry(sharded, prev_cache_root.as_ref(), cache_entry)
+                    .map_err(map_prove_test_store_err)?;
+            (Some(cache_receipt.new_cache_root().clone()), true)
+        }
+        None => (prev_cache_root.clone(), false),
+    };
     let (world_to_commit, final_world_root, pareto_admitted_to_frontier) =
         stage_world_root_update(sharded, existing_world.as_ref(), verified.pareto_payload)?;
+    let allow_branch_overwrite = pareto_admitted_to_frontier
+        && (auth_outcome.is_proof_admitted() || !existing_has_proof_admitted);
+    let (next_snap_opt, updated_paths, generation) = prepare_branch_update(
+        current_snap,
+        head_hash.clone(),
+        ctx.expected_dag_root,
+        &verified.npkg_v3_blob,
+        allow_branch_overwrite,
+    )?;
     let (snapshot_hash, branch_head_to_write) = match next_snap_opt {
         Some(ref next_snap) => {
             let hash = put_snapshot(ucm_store, next_snap).map_err(map_prove_test_store_err)?;
@@ -3510,7 +3667,7 @@ fn commit_prove_transaction(
         cache_lock: &locks.cache_lock,
         branch_lock: &locks.branch_lock,
         prev_cache_root: prev_cache_root.as_ref(),
-        new_cache_root: &new_cache_root,
+        new_cache_root: new_cache_root.as_ref(),
         expected_world_root: expected_world_root.as_ref(),
         prev_world_snap: existing_world.as_ref(),
         world_to_commit: world_to_commit.as_ref(),
@@ -3519,6 +3676,10 @@ fn commit_prove_transaction(
 
     Ok(ProveTxOutcome {
         cache_root: new_cache_root,
+        npc1_option_b_cached,
+        nanoda_stack_bytes,
+        con_ron_verified,
+        leanchecker_verified,
         world_root: final_world_root,
         snapshot_hash,
         generation,
@@ -3572,7 +3733,12 @@ fn emit_prove_report(data: &ProveReportData<'_>) -> Result<(), UcmCliError> {
         "npkg_v3_blob": data.npkg_v3_blob.to_hex(),
         "proof_nld1_blob": data.proof_nld1_blob.to_hex(),
         "proof_table_blob": data.tx.proof_table_blob.as_ref().map(Blake3Hex32::to_hex),
-        "cache_root": data.tx.cache_root.to_hex(),
+        "cache_root": data.tx.cache_root.as_ref().map(Blake3Hex32::to_hex),
+        "npc1_option_b_cached": data.tx.npc1_option_b_cached,
+        "nanoda_stack_bytes": data.tx.nanoda_stack_bytes,
+        "con_ron_verified": data.tx.con_ron_verified,
+        "leanchecker_verified": data.tx.leanchecker_verified,
+        "code_binding_only": auto_compiled,
         "world_root": data.tx.world_root.to_hex(),
         "snapshot_hash": data.tx.snapshot_hash.to_hex(),
         "generation": data.tx.generation,
@@ -3584,6 +3750,11 @@ fn emit_prove_report(data: &ProveReportData<'_>) -> Result<(), UcmCliError> {
         "execution_admitted": false,
         "admission_note": admission_note,
     });
+    let cache_root_row = data
+        .tx
+        .cache_root
+        .as_ref()
+        .map_or_else(|| "none".to_string(), Blake3Hex32::to_hex);
     let rows = [
         ("branch", data.inp.branch.as_str().to_string()),
         ("term_path", data.term_path.to_string()),
@@ -3596,7 +3767,7 @@ fn emit_prove_report(data: &ProveReportData<'_>) -> Result<(), UcmCliError> {
         ("nld1_bytes_len", data.nld1_bytes_len.to_string()),
         ("pareto_tier", tier_str.to_string()),
         ("auth_mode", auth_outcome.auth_mode_str().to_string()),
-        ("cache_root", data.tx.cache_root.to_hex()),
+        ("cache_root", cache_root_row),
         ("world_root", data.tx.world_root.to_hex()),
         ("snapshot_hash", data.tx.snapshot_hash.to_hex()),
     ];
@@ -3662,6 +3833,7 @@ pub fn run_ucm_prove_cli(args: &[String]) -> Result<(), UcmCliError> {
         &ProveTxContext {
             resolved_store: &resolved_store,
             branch: &inp.branch,
+            isa_tag: &inp.isa_tag,
             initial_head: &initial_head,
             term_path: &term_path,
             expected_dag_root: &expected_dag_root,

@@ -3637,6 +3637,8 @@ pub fn eval_pure_store_world_prog(
     Ok((ret_val, step_count))
 }
 
+const MAX_COMPUTE_RETURN_VALUE_MEMO_ENTRIES: usize = 4096;
+
 pub(crate) struct MultiplexComputeAcceptShared {
     pub(crate) endpoint_id: EndpointId,
     pub(crate) store_dir: Arc<PathBuf>,
@@ -3646,6 +3648,7 @@ pub(crate) struct MultiplexComputeAcceptShared {
     pub(crate) served_requests: Arc<AtomicU64>,
     pub(crate) cache_hits: Arc<AtomicU64>,
     pub(crate) cache_misses: Arc<AtomicU64>,
+    pub(crate) return_value_memo: Arc<RwLock<BTreeMap<Blake3Hex32, u64>>>,
     pub(crate) rejected_unauthorized_peers: Arc<AtomicU64>,
 }
 
@@ -3736,7 +3739,30 @@ struct PureEvalExecutionContext<'a> {
     remote_id: EndpointId,
     cache_hits: &'a AtomicU64,
     cache_misses: &'a AtomicU64,
+    return_value_memo: &'a Arc<RwLock<BTreeMap<Blake3Hex32, u64>>>,
     cancelled: &'a AtomicBool,
+}
+
+fn remember_pure_eval_return_value(
+    memo: &Arc<RwLock<BTreeMap<Blake3Hex32, u64>>>,
+    output_digest: &Blake3Hex32,
+    return_value: u64,
+) {
+    if let Ok(mut guard) = memo.write() {
+        if guard.len() >= MAX_COMPUTE_RETURN_VALUE_MEMO_ENTRIES
+            && !guard.contains_key(output_digest)
+        {
+            let _ = guard.pop_first();
+        }
+        guard.insert(output_digest.clone(), return_value);
+    }
+}
+
+fn lookup_pure_eval_return_value(
+    memo: &Arc<RwLock<BTreeMap<Blake3Hex32, u64>>>,
+    output_digest: &Blake3Hex32,
+) -> Option<u64> {
+    memo.read().ok().and_then(|g| g.get(output_digest).copied())
 }
 
 fn load_and_verify_nfd1_for_selector(
@@ -3929,6 +3955,7 @@ fn eval_and_cache_pure_term_miss(
     let (return_value, step_count) = eval_pure_store_world_prog(&prog, args, ctx.cancelled)?;
     let output_digest =
         compute_pure_eval_output_digest(dag_root, &input_digest, return_value, step_count);
+    remember_pure_eval_return_value(ctx.return_value_memo, &output_digest, return_value);
     let entry = ProofCacheEntry::new(
         cache_key,
         ProofCachePayload::PureTest {
@@ -3991,13 +4018,39 @@ fn dispatch_eval_pure_term_sync(
     if let Some((output_digest, step_count, cache_root)) =
         try_lookup_pure_eval_cache(ctx.store_dir, &cache_key, &input_digest)?
     {
+        let verified_ret = match lookup_pure_eval_return_value(ctx.return_value_memo, &output_digest)
+        {
+            Some(rv)
+                if compute_pure_eval_output_digest(&dag_root, &input_digest, rv, step_count)
+                    == output_digest =>
+            {
+                rv
+            }
+            _ => {
+                // Recover `return_value` on cold process restart and verify it matches the cached
+                // `NPC1` `(output_digest, step_count)` so clients can always verify `output_digest`.
+                let prog = arena.to_store_world_prog().map_err(|e| e.to_string())?;
+                let (rv, eval_steps) = eval_pure_store_world_prog(&prog, &args, ctx.cancelled)?;
+                if eval_steps != step_count
+                    || compute_pure_eval_output_digest(&dag_root, &input_digest, rv, step_count)
+                        != output_digest
+                {
+                    return Err(format!(
+                        "{E_COMPUTE_REMOTE_TAMPER}: cached NPC1 PureTest entry disagrees with \
+                         re-evaluated pure StoreWorld output_digest"
+                    ));
+                }
+                remember_pure_eval_return_value(ctx.return_value_memo, &output_digest, rv);
+                rv
+            }
+        };
         ctx.cache_hits.fetch_add(1, Ordering::AcqRel);
         return Ok(ComputeWireResponse::EvalResult {
             ok: true,
             cache_hit: true,
             cache_written: false,
             output_digest: output_digest.to_hex(),
-            return_value: None,
+            return_value: Some(verified_ret),
             step_count,
             dag_root: dag_root.to_hex(),
             cache_root: Some(cache_root.to_hex()),
@@ -4027,6 +4080,7 @@ async fn run_eval_pure_term_blocking(
     let cache_write_rule = Arc::clone(&ctx.cache_write_rule);
     let cache_hits = Arc::clone(&ctx.cache_hits);
     let cache_misses = Arc::clone(&ctx.cache_misses);
+    let return_value_memo = Arc::clone(&ctx.return_value_memo);
     tokio::task::spawn_blocking(move || {
         let _held = permits;
         let eval_ctx = PureEvalExecutionContext {
@@ -4036,6 +4090,7 @@ async fn run_eval_pure_term_blocking(
             remote_id,
             cache_hits: &cache_hits,
             cache_misses: &cache_misses,
+            return_value_memo: &return_value_memo,
             cancelled: &cancelled,
         };
         dispatch_eval_pure_term_sync(&eval_ctx, req.branch, req.selector, req.args, req.isa_tag)
@@ -4236,17 +4291,16 @@ fn verify_eval_result_digests(chk: &EvalResultDigestCheck<'_>) -> Result<(), Str
         let _ = Blake3Hex32::parse_hex(root_hex)
             .map_err(|e| format!("{E_COMPUTE_REMOTE_TAMPER}: invalid cache_root hex: {e}"))?;
     }
-    if chk.cache_hit {
-        if chk.cache_written {
-            return Err(format!(
-                "{E_COMPUTE_REMOTE_TAMPER}: EvalPureTerm cache_hit=true cannot set cache_written=true"
-            ));
-        }
-        return Ok(());
+    if chk.cache_hit && chk.cache_written {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: EvalPureTerm cache_hit=true cannot set cache_written=true"
+        ));
     }
     let Some(ret_val) = chk.return_value else {
         return Err(format!(
-            "{E_COMPUTE_REMOTE_TAMPER}: EvalPureTerm cache miss missing return_value"
+            "{E_COMPUTE_REMOTE_TAMPER}: EvalPureTerm response missing return_value \
+             (cannot verify output_digest for cache_hit={})",
+            chk.cache_hit
         ));
     };
     let input_digest = compute_pure_eval_input_digest(chk.args);
@@ -4259,6 +4313,18 @@ fn verify_eval_result_digests(chk: &EvalResultDigestCheck<'_>) -> Result<(), Str
         ));
     }
     Ok(())
+}
+
+/// Fail-closed client verification of a [`ComputeWireResponse`] to an `EvalPureTerm` request.
+///
+/// Enforces `execution_admitted == false`, `ok == true`, `step_count > 0`, forbids
+/// `cache_hit && cache_written`, and ALWAYS requires `return_value: Some(_)` so `output_digest`
+/// is cryptographically recomputed and checked for BOTH cache misses AND cache hits.
+pub fn verify_remote_eval_response(
+    req: &ComputeEvalClientRequest,
+    resp: ComputeWireResponse,
+) -> Result<UcmComputeEvalReport, String> {
+    validate_eval_result_response(req, resp)
 }
 
 fn validate_eval_result_response(

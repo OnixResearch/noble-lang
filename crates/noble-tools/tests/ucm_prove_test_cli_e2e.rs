@@ -35,12 +35,13 @@ use noble_tools::ucm_cli::{E_NUCM_AMBIGUOUS_HASH, E_NUCM_IO, E_NUCM_STORE, E_NUC
 use noble_tools::ucm_cutoff_cli::UCM_CUTOFF_CHECK_SCHEMA_V1;
 use noble_tools::ucm_propagate_cli::UCM_RESOLVE_SCHEMA_V1;
 use noble_tools::ucm_prove_test_cli::{
-    DEFAULT_UCM_PROVE_AUTO_CHECKER_ID, DEFAULT_UCM_PROVE_CHECKER_ID, DEFAULT_UCM_TEST_CHECKER_ID,
-    DEFAULT_UCM_TEST_ISA, E_NUCM_PROVE_ABI_MISMATCH, E_NUCM_PROVE_POLICY_INVALID,
-    E_NUCM_PROVE_SPEC_MISMATCH, E_NUCM_PROVE_SYMLINK, E_NUCM_TEST_EVAL_FAILED,
-    UCM_COMPILE_ISA_X86_64_REGALLOC, UCM_COMPILE_SCHEMA_V1, UCM_GC_SCHEMA_V1,
-    UCM_PROVE_AUTO_ADMISSION_NOTE, UCM_PROVE_KEYLESS_ADMISSION_NOTE, UCM_PROVE_LIVE_ADMISSION_NOTE,
-    UCM_PROVE_SCHEMA_V1, UCM_PURE_TEST_SPEC_DOMAIN, UCM_TEST_SCHEMA_V1,
+    auto_prove_max_code_bytes, DEFAULT_UCM_PROVE_AUTO_CHECKER_ID, DEFAULT_UCM_PROVE_CHECKER_ID,
+    DEFAULT_UCM_TEST_CHECKER_ID, DEFAULT_UCM_TEST_ISA, E_NUCM_AUTO_CODE_TOO_LARGE,
+    E_NUCM_PROVE_ABI_MISMATCH, E_NUCM_PROVE_POLICY_INVALID, E_NUCM_PROVE_SPEC_MISMATCH,
+    E_NUCM_PROVE_SYMLINK, E_NUCM_TEST_EVAL_FAILED, UCM_COMPILE_ISA_X86_64_REGALLOC,
+    UCM_COMPILE_SCHEMA_V1, UCM_GC_SCHEMA_V1, UCM_PROVE_AUTO_ADMISSION_NOTE,
+    UCM_PROVE_KEYLESS_ADMISSION_NOTE, UCM_PROVE_LIVE_ADMISSION_NOTE, UCM_PROVE_SCHEMA_V1,
+    UCM_PURE_TEST_SPEC_DOMAIN, UCM_TEST_SCHEMA_V1,
 };
 use noble_verify_core::lean_kernel_nostd::{
     checkpoint_base_env, derive_delta_meaning_closure_blake3, BaseCheckpointRoots,
@@ -110,6 +111,18 @@ fn run_ucm_json_ok(args: &[&str]) -> Value {
         String::from_utf8_lossy(&out.stderr)
     );
     serde_json::from_slice(&out.stdout).expect("parse ucm JSON stdout")
+}
+
+fn run_ucm_err_stderr(args: &[&str]) -> String {
+    let out = run_ucm(args);
+    assert!(
+        !out.status.success(),
+        "expected failure for `noble ucm {:?}`\nstdout={}\nstderr={}",
+        args,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
 const NSSA_PURE_MIX: &str = "\
@@ -3899,17 +3912,32 @@ fn ucm_prove_auto_compiles_chunks_admits_and_strict_resolves_in_one_command() {
     let dag_root = added["dag_root"].as_str().expect("dag_root").to_string();
 
     // 1. ONE COMMAND `noble ucm prove math.mix --store <dir> --auto --json`!
+    //    Demoted to `integrity_admitted` (code-binding only, NEVER `proof_admitted`) with honest
+    //    zero/false triple-kernel fields and ZERO fabricated `NPC1` `OptionBProof` entries.
     let proved = run_ucm_json_ok(&["prove", "math.mix", "--store", store_s, "--auto", "--json"]);
     assert_eq!(proved["schema"], UCM_PROVE_SCHEMA_V1);
     assert_eq!(proved["ok"], true);
     assert_eq!(proved["auto_compiled"], true);
+    assert_eq!(proved["code_binding_only"], true);
     assert_eq!(proved["code_layout"], "chunked_list_u8");
-    assert_eq!(proved["pareto_admission_tier"], "proof_admitted");
+    assert_eq!(proved["pareto_admission_tier"], "integrity_admitted");
     assert_eq!(proved["pareto_admitted_to_frontier"], true);
     assert_eq!(proved["auth_mode"], "auto_keyless_code_binding");
     assert_eq!(proved["live_nostd_kernel_replayed"], true);
     assert_eq!(proved["replayed_symbol_count"], 1);
     assert_eq!(proved["execution_admitted"], false);
+    assert_eq!(proved["npc1_option_b_cached"], false);
+    assert_eq!(proved["nanoda_stack_bytes"], 0);
+    assert_eq!(proved["con_ron_verified"], false);
+    assert_eq!(proved["leanchecker_verified"], false);
+    assert!(
+        proved["cache_root"].is_null(),
+        "--auto must NEVER fabricate an NPC1 OptionBProof cache_root: {proved}"
+    );
+    assert!(
+        !store_dir.join(PROOF_CACHE_ROOT_FILENAME).exists(),
+        "--auto must NEVER create ucm-proof-cache.root with fabricated triple-kernel flags"
+    );
     assert_eq!(proved["checker_id"], DEFAULT_UCM_PROVE_AUTO_CHECKER_ID);
     assert_eq!(proved["isa_tag"], "x86_64-baseline");
     assert_eq!(proved["dag_root"], dag_root);
@@ -3919,6 +3947,10 @@ fn ucm_prove_auto_compiles_chunks_admits_and_strict_resolves_in_one_command() {
     assert!(
         note.contains("NOT full source-to-byte Lean 4.35 functional refinement"),
         "auto admission_note must honestly disclose witness scope: {note}"
+    );
+    assert!(
+        note.contains("IntegrityAdmitted"),
+        "auto admission_note must disclose IntegrityAdmitted tier: {note}"
     );
     let compiled_bytes = proved["compiled_code_bytes"]
         .as_u64()
@@ -3935,8 +3967,10 @@ fn ucm_prove_auto_compiles_chunks_admits_and_strict_resolves_in_one_command() {
         .expect("npkg_v3_blob")
         .to_string();
 
-    // 2. STRICT `noble ucm resolve` (WITHOUT `--allow-unadmitted-diagnostic`) SUCCEEDS!
-    let strict_resolve = run_ucm_json_ok(&[
+    // 2. STRICT `noble ucm resolve` (WITHOUT `--allow-unadmitted-diagnostic`) MUST REFUSE
+    //    `--auto`'s `integrity_admitted` candidate (only genuine `proof_admitted` wins strict
+    //    resolve!), while `--allow-unadmitted-diagnostic` resolves it honestly!
+    let strict_err = run_ucm_err_stderr(&[
         "resolve",
         "math.mix",
         "--store",
@@ -3945,17 +3979,36 @@ fn ucm_prove_auto_compiles_chunks_admits_and_strict_resolves_in_one_command() {
         "x86_64-baseline",
         "--json",
     ]);
-    assert_eq!(strict_resolve["schema"], UCM_RESOLVE_SCHEMA_V1);
-    assert_eq!(strict_resolve["ok"], true);
-    assert_eq!(strict_resolve["proof_admitted"], true);
-    assert_eq!(strict_resolve["admission_tier"], "proof_admitted");
-    assert_eq!(strict_resolve["execution_admitted"], false);
-    assert_eq!(strict_resolve["candidate"]["npkg_blob_blake3"], npkg_hex);
+    assert!(
+        strict_err.contains("E_UCM_PARETO_UNADMITTED"),
+        "strict resolve on --auto integrity_admitted-only term must fail closed with \
+         E_UCM_PARETO_UNADMITTED, stderr={strict_err}"
+    );
+    let diag_resolve = run_ucm_json_ok(&[
+        "resolve",
+        "math.mix",
+        "--store",
+        store_s,
+        "--isa",
+        "x86_64-baseline",
+        "--allow-unadmitted-diagnostic",
+        "--json",
+    ]);
+    assert_eq!(diag_resolve["schema"], UCM_RESOLVE_SCHEMA_V1);
+    assert_eq!(diag_resolve["ok"], true);
+    assert_eq!(diag_resolve["proof_admitted"], false);
+    assert_eq!(diag_resolve["admission_tier"], "integrity_admitted");
+    assert_eq!(diag_resolve["execution_admitted"], false);
+    assert!(diag_resolve["candidate"].is_null());
     assert_eq!(
-        strict_resolve["candidate"]["metrics"]["step_bound"],
+        diag_resolve["unadmitted_fallback"]["npkg_blob_blake3"],
+        npkg_hex
+    );
+    assert_eq!(
+        diag_resolve["unadmitted_fallback"]["metrics"]["step_bound"],
         u64::MAX
     );
-    assert_eq!(strict_resolve["candidate"]["metrics"]["ct_level"], 0);
+    assert_eq!(diag_resolve["unadmitted_fallback"]["metrics"]["ct_level"], 0);
 
     // 3. Compare `--code-layout chunked_u8` vs `--code-layout flat_u8` on multi-statement kernel.
     let _ = run_ucm_json_ok(&[
@@ -3991,16 +4044,24 @@ fn ucm_prove_auto_compiles_chunks_admits_and_strict_resolves_in_one_command() {
     ]);
     assert_eq!(chunked_out["auto_compiled"], true);
     assert_eq!(chunked_out["code_layout"], "chunked_list_u8");
-    assert_eq!(chunked_out["pareto_admission_tier"], "proof_admitted");
+    assert_eq!(chunked_out["pareto_admission_tier"], "integrity_admitted");
     assert_eq!(chunked_out["auth_mode"], "auto_keyless_code_binding");
     assert_eq!(chunked_out["live_nostd_kernel_replayed"], true);
+    assert_eq!(chunked_out["npc1_option_b_cached"], false);
+    assert_eq!(chunked_out["nanoda_stack_bytes"], 0);
+    assert_eq!(chunked_out["con_ron_verified"], false);
+    assert_eq!(chunked_out["leanchecker_verified"], false);
     assert_eq!(chunked_out["execution_admitted"], false);
 
     assert_eq!(flat_out["auto_compiled"], true);
     assert_eq!(flat_out["code_layout"], "flat_u8");
-    assert_eq!(flat_out["pareto_admission_tier"], "proof_admitted");
+    assert_eq!(flat_out["pareto_admission_tier"], "integrity_admitted");
     assert_eq!(flat_out["auth_mode"], "auto_keyless_code_binding");
     assert_eq!(flat_out["live_nostd_kernel_replayed"], true);
+    assert_eq!(flat_out["npc1_option_b_cached"], false);
+    assert_eq!(flat_out["nanoda_stack_bytes"], 0);
+    assert_eq!(flat_out["con_ron_verified"], false);
+    assert_eq!(flat_out["leanchecker_verified"], false);
     assert_eq!(flat_out["execution_admitted"], false);
 
     let chunked_code_len = chunked_out["compiled_code_bytes"]
@@ -4500,17 +4561,49 @@ fn ucm_prove_auto_does_not_evict_finite_step_bound_proof_admitted_incumbent() {
     ]);
     assert_eq!(incumbent_proved["pareto_admission_tier"], "proof_admitted");
     assert_eq!(incumbent_proved["auth_mode"], "lms_production_release");
+    assert_eq!(incumbent_proved["npc1_option_b_cached"], true);
+    let incumbent_cache_root = incumbent_proved["cache_root"]
+        .as_str()
+        .expect("incumbent cache_root")
+        .to_string();
+    let incumbent_snap_hash = incumbent_proved["snapshot_hash"]
+        .as_str()
+        .expect("incumbent snapshot_hash")
+        .to_string();
+    let incumbent_gen = incumbent_proved["generation"]
+        .as_u64()
+        .expect("incumbent generation");
 
     // 2. Run `noble ucm prove --auto` for the exact same `(spec_id, x86_64-baseline)`!
+    //    MUST stay in `integrity_admitted`, NEVER fabricate NPC1 cache entries, and NEVER clobber
+    //    the genuine LMS-signed `TermBinding.npkg_v3_blob` on the branch!
     let auto_proved =
         run_ucm_json_ok(&["prove", "math.mix", "--store", store_s, "--auto", "--json"]);
-    assert_eq!(auto_proved["pareto_admission_tier"], "proof_admitted");
+    assert_eq!(auto_proved["pareto_admission_tier"], "integrity_admitted");
     assert_eq!(auto_proved["auth_mode"], "auto_keyless_code_binding");
+    assert_eq!(auto_proved["code_binding_only"], true);
+    assert_eq!(auto_proved["npc1_option_b_cached"], false);
+    assert_eq!(auto_proved["nanoda_stack_bytes"], 0);
+    assert_eq!(auto_proved["con_ron_verified"], false);
+    assert_eq!(auto_proved["leanchecker_verified"], false);
+    assert_eq!(auto_proved["cache_root"], incumbent_cache_root);
+    assert_eq!(auto_proved["snapshot_hash"], incumbent_snap_hash);
+    assert_eq!(auto_proved["generation"], incumbent_gen);
+    assert_eq!(auto_proved["updated_paths"], serde_json::json!([]));
     assert_eq!(auto_proved["checker_id"], DEFAULT_UCM_PROVE_AUTO_CHECKER_ID);
     assert_ne!(auto_proved["npkg_v3_blob"], incumbent_npkg_hex);
 
+    // 2b. Verify branch TermBinding.npkg_v3_blob STILL points to genuine LMS-signed incumbent!
+    let find_after = run_ucm_json_ok(&[
+        "find", "--store", store_s, "--prefix", "math.mix", "--json",
+    ]);
+    assert_eq!(
+        find_after["matches"][0]["npkg_v3_blob"], incumbent_npkg_hex,
+        "--auto MUST NOT clobber genuine ProofAdmitted TermBinding.npkg_v3_blob on branch"
+    );
+
     // 3. Strict `noble ucm resolve` MUST still select the genuine finite-step-bound incumbent
-    //    (step_bound = 320), proving `--auto` (step_bound = u64::MAX, ct = 0) NEVER evicts it!
+    //    (step_bound = 320), proving `--auto` (`IntegrityAdmitted`) NEVER evicts or dominates it!
     let resolved = run_ucm_json_ok(&[
         "resolve", "math.mix", "--store", store_s, "--isa", isa_str, "--json",
     ]);
@@ -4580,5 +4673,272 @@ fn release_bundle_derives_complete_code_bound_policy_for_live_npkg_v3() {
     assert!(
         none_pol.is_none(),
         "non-code-bound .npkg v3 must return Ok(None), never fabricate a policy"
+    );
+}
+
+#[test]
+fn h2_dominated_candidate_never_clobbers_sibling_alias_branch_npkg_blob() {
+    let dir = TempDirGuard::create("h2_no_branch_clobber");
+    let store_dir = dir.path().join("store");
+    let store_s = store_dir.to_str().expect("utf8 store");
+    let nssa_path = dir.path().join("mix.nssa");
+    fs::write(&nssa_path, NSSA_PURE_MIX).expect("write mix.nssa");
+    let nssa_s = nssa_path.to_str().expect("utf8 nssa");
+
+    let spec_id = Blake3Hex32::of_bytes(b"spec:h2_branch_preserve_dominated");
+    let spec_hex = spec_id.to_hex();
+    let fix = self_contained_live_gate17_fixture();
+    let (isa_profile, e_machine) = (NpkgCoreIsaProfile::X86_64Baseline, 62u16);
+    let isa_str = isa_profile.as_str();
+    let signer = TestLmsSigner::from_seed([0x71; 16], [0x72; 32]);
+
+    // Incumbent: genuine LMS-signed ProofAdmitted with step_bound = 100, stack = 64, ct = 1.
+    let abi_good = Blake3Hex32::of_bytes(b"abi:h2_incumbent_good");
+    let good_code = [0x31u8, 0xc0u8, 0xc3u8];
+    let (good_npkg, good_nld1) = build_signed_live_gate17_npkg(
+        &fix,
+        &good_code,
+        &good_code,
+        &spec_id,
+        &abi_good,
+        isa_profile,
+        e_machine,
+        64,
+        &signer,
+    );
+    let good_npkg_hex = Blake3Hex32::of_bytes(&good_npkg).to_hex();
+
+    // Dominated challenger: strictly worse metrics (step_bound = 900, stack = 64, ct = 0, bigger code).
+    let abi_worse = Blake3Hex32::of_bytes(b"abi:h2_dominated_worse");
+    let worse_code = [0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x31u8, 0xc0u8, 0xc3u8];
+    let (worse_npkg, worse_nld1) = build_signed_live_gate17_npkg(
+        &fix,
+        &worse_code,
+        &worse_code,
+        &spec_id,
+        &abi_worse,
+        isa_profile,
+        e_machine,
+        64,
+        &signer,
+    );
+    let worse_npkg_hex = Blake3Hex32::of_bytes(&worse_npkg).to_hex();
+    assert_ne!(good_npkg_hex, worse_npkg_hex);
+
+    let good_npkg_path = dir.path().join("good.npkg");
+    let good_nld1_path = dir.path().join("good.nld1");
+    let worse_npkg_path = dir.path().join("worse.npkg");
+    let worse_nld1_path = dir.path().join("worse.nld1");
+    let policy_path = dir.path().join("policy.json");
+    let pk_path = dir.path().join("lms.pk");
+    let base_path = dir.path().join("base.ndjson");
+    fs::write(&good_npkg_path, &good_npkg).expect("write good.npkg");
+    fs::write(&good_nld1_path, &good_nld1).expect("write good.nld1");
+    fs::write(&worse_npkg_path, &worse_npkg).expect("write worse.npkg");
+    fs::write(&worse_nld1_path, &worse_nld1).expect("write worse.nld1");
+    let mut preferred = BTreeMap::new();
+    preferred.insert(
+        LIVE_PROVE_SYMBOL_NAME.to_string(),
+        LIVE_PROVE_CODE_DEF.to_string(),
+    );
+    let policy_json =
+        derive_code_bound_admission_policy_json(&good_npkg, &fix.checkpoint, &preferred)
+            .expect("derive policy")
+            .expect("code-bound policy");
+    fs::write(
+        &policy_path,
+        serde_json::to_string_pretty(&policy_json).expect("serialize policy"),
+    )
+    .expect("write policy.json");
+    fs::write(&pk_path, signer.public_key_hex()).expect("write lms.pk");
+    fs::write(&base_path, &fix.base_ndjson).expect("write base.ndjson");
+
+    let _ = run_ucm_json_ok(&["init", "--store", store_s, "--json"]);
+    for alias in ["math.sib_one", "math.sib_two"] {
+        let _ = run_ucm_json_ok(&[
+            "add",
+            nssa_s,
+            "--as",
+            alias,
+            "--store",
+            store_s,
+            "--spec-id",
+            &spec_hex,
+            "--json",
+        ]);
+    }
+
+    let admitted_good = run_ucm_json_ok(&[
+        "prove",
+        "math.sib_one",
+        "--store",
+        store_s,
+        "--npkg",
+        good_npkg_path.to_str().expect("utf8"),
+        "--proof-nld1",
+        good_nld1_path.to_str().expect("utf8"),
+        "--isa",
+        isa_str,
+        "--step-bound",
+        "100",
+        "--stack-bytes",
+        "64",
+        "--nanoda-stack",
+        "8388608",
+        "--con-ron-verified",
+        "true",
+        "--leanchecker-verified",
+        "true",
+        "--ct",
+        "1",
+        "--admit-policy",
+        policy_path.to_str().expect("utf8"),
+        "--lms-pubkey",
+        pk_path.to_str().expect("utf8"),
+        "--base-ndjson",
+        base_path.to_str().expect("utf8"),
+        "--json",
+    ]);
+    assert_eq!(admitted_good["pareto_admission_tier"], "proof_admitted");
+    assert_eq!(admitted_good["pareto_admitted_to_frontier"], true);
+    let gen_after_good = admitted_good["generation"].as_u64().expect("gen");
+    let snap_after_good = admitted_good["snapshot_hash"]
+        .as_str()
+        .expect("snap")
+        .to_string();
+
+    // Now submit strictly dominated candidate -> pareto_admitted_to_frontier == false,
+    // and BOTH sibling aliases MUST preserve `good_npkg_hex` without bumping branch generation!
+    let dominated = run_ucm_json_ok(&[
+        "prove",
+        "math.sib_one",
+        "--store",
+        store_s,
+        "--npkg",
+        worse_npkg_path.to_str().expect("utf8"),
+        "--proof-nld1",
+        worse_nld1_path.to_str().expect("utf8"),
+        "--isa",
+        isa_str,
+        "--step-bound",
+        "900",
+        "--stack-bytes",
+        "64",
+        "--nanoda-stack",
+        "8388608",
+        "--con-ron-verified",
+        "true",
+        "--leanchecker-verified",
+        "true",
+        "--ct",
+        "0",
+        "--admit-policy",
+        policy_path.to_str().expect("utf8"),
+        "--lms-pubkey",
+        pk_path.to_str().expect("utf8"),
+        "--base-ndjson",
+        base_path.to_str().expect("utf8"),
+        "--json",
+    ]);
+    assert_eq!(dominated["pareto_admitted_to_frontier"], false);
+    assert_eq!(dominated["updated_paths"], serde_json::json!([]));
+    assert_eq!(dominated["generation"].as_u64(), Some(gen_after_good));
+    assert_eq!(
+        dominated["snapshot_hash"].as_str(),
+        Some(snap_after_good.as_str())
+    );
+
+    let find_sibs = run_ucm_json_ok(&[
+        "find",
+        "--store",
+        store_s,
+        "--prefix",
+        "math.sib_",
+        "--json",
+    ]);
+    let matches = find_sibs["matches"].as_array().expect("matches");
+    assert_eq!(matches.len(), 2);
+    for m in matches {
+        assert_eq!(
+            m["npkg_v3_blob"], good_npkg_hex,
+            "dominated candidate MUST NOT clobber sibling alias npkg_v3_blob"
+        );
+    }
+}
+
+#[test]
+fn l4_auto_prove_enforces_upfront_byte_cap_before_allocation() {
+    assert_eq!(auto_prove_max_code_bytes(ByteListLayout::FlatU8), 512);
+    assert_eq!(
+        auto_prove_max_code_bytes(ByteListLayout::ChunkedListU8),
+        512 * 16
+    );
+
+    let dir = TempDirGuard::create("l4_auto_code_cap");
+    let store_dir = dir.path().join("store");
+    let store_s = store_dir.to_str().expect("utf8 store");
+    let big_path = dir.path().join("big_kernel.nssa");
+
+    // Generate a pure StoreWorld .nssa function whose compiled x86-64 text exceeds 512 bytes
+    // (`FlatU8` upfront cap) while staying well within `ChunkedListU8` (8192 bytes).
+    let mut nssa = String::from("fn big_mix(%a: i64, %b: i64) -> i64 {\n");
+    nssa.push_str("  %v0 = i64.add %a, %b\n");
+    for i in 1..=160usize {
+        let prev = i - 1;
+        let op = if i % 2 == 0 { "i64.xor" } else { "i64.add" };
+        let rhs = if i % 3 == 0 { "%a" } else { "%b" };
+        nssa.push_str(&format!("  %v{i} = {op} %v{prev}, {rhs}\n"));
+    }
+    nssa.push_str("  ret %v160\n}\n");
+    fs::write(&big_path, &nssa).expect("write big_kernel.nssa");
+
+    let spec_hex = Blake3Hex32::of_bytes(b"spec:l4_auto_code_cap").to_hex();
+    let _ = run_ucm_json_ok(&["init", "--store", store_s, "--json"]);
+    let _ = run_ucm_json_ok(&[
+        "add",
+        big_path.to_str().expect("utf8"),
+        "--as",
+        "math.big",
+        "--store",
+        store_s,
+        "--spec-id",
+        &spec_hex,
+        "--json",
+    ]);
+
+    // `--code-layout flat_u8` MUST fail closed upfront with E_NUCM_AUTO_CODE_TOO_LARGE!
+    let flat_err = run_ucm_err_stderr(&[
+        "prove",
+        "math.big",
+        "--store",
+        store_s,
+        "--auto",
+        "--code-layout",
+        "flat_u8",
+        "--json",
+    ]);
+    assert!(
+        flat_err.contains(E_NUCM_AUTO_CODE_TOO_LARGE),
+        "expected {E_NUCM_AUTO_CODE_TOO_LARGE}, got stderr={flat_err}"
+    );
+
+    // Same kernel succeeds under `--code-layout chunked_u8` (512 < compiled_code_bytes <= 8192).
+    let chunked_ok = run_ucm_json_ok(&[
+        "prove",
+        "math.big",
+        "--store",
+        store_s,
+        "--auto",
+        "--code-layout",
+        "chunked_u8",
+        "--json",
+    ]);
+    assert_eq!(chunked_ok["ok"], true);
+    assert_eq!(chunked_ok["pareto_admission_tier"], "integrity_admitted");
+    assert!(
+        chunked_ok["compiled_code_bytes"]
+            .as_u64()
+            .expect("compiled_code_bytes")
+            > 512
     );
 }

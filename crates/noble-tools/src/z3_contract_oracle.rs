@@ -71,7 +71,8 @@ pub const Z3_ORACLE_HONESTY_NOTE: &str =
     "untrusted SMT counterexample/hint oracle only; Lean 4.35 + Verus required for PCC admission";
 
 /// Search path description reported on `SolverUnavailable`.
-pub const Z3_SEARCH_ORDER_DESC: &str = "explicit -> NOBLE_Z3_BIN -> VERUS_Z3_PATH -> PATH";
+pub const Z3_SEARCH_ORDER_DESC: &str =
+    "explicit -> NOBLE_Z3_BIN -> VERUS_Z3_PATH -> PATH (z3 or verus/../libexec/verus/z3)";
 
 /// Fail-closed error code for malformed contract annotations or source headers.
 pub const E_Z3_CONTRACT_PARSE: &str = "E_Z3_CONTRACT_PARSE";
@@ -576,7 +577,11 @@ fn is_valid_var_name(name: &str) -> bool {
     }
     bytes[1..]
         .iter()
-        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.')
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn is_valid_fn_ident(name: &str) -> bool {
+    crate::nfd1_view::is_valid_ident(name)
 }
 
 fn lex_two_char_op(rest: &str) -> Option<Tok> {
@@ -665,7 +670,7 @@ fn lex_atom_token(
     out: &mut Vec<Tok>,
 ) -> Result<usize, Z3OracleError> {
     if ch == '%' {
-        let end = scan_ident_end(src, start.saturating_add(1), true);
+        let end = scan_ident_end(src, start.saturating_add(1), false);
         let raw = &src[start..end];
         if !is_valid_var_name(raw) {
             return Err(Z3OracleError::parse(format!(
@@ -1089,9 +1094,9 @@ fn parse_and_normalize_fn_header(
         )));
     }
     let fn_name = after_fn[..open].trim();
-    if fn_name.is_empty() {
+    if !is_valid_fn_ident(fn_name) {
         return Err(Z3OracleError::parse(format!(
-            "line {line_no}: empty function name"
+            "line {line_no}: invalid function name `{fn_name}`"
         )));
     }
     let (param_names, norm_params) =
@@ -1173,41 +1178,81 @@ fn parse_one_fn_param(p: &str, line_no: usize) -> Result<(String, String), Z3Ora
 
 fn intern_local_name(
     name: &str,
+    line_no: usize,
     name_to_slot: &mut BTreeMap<String, usize>,
     slot_names: &mut BTreeMap<usize, String>,
     next_slot: &mut usize,
-) {
-    if is_valid_var_name(name) && !name_to_slot.contains_key(name) {
+) -> Result<(), Z3OracleError> {
+    if !is_valid_var_name(name) {
+        return Err(Z3OracleError::parse(format!(
+            "line {line_no}: invalid SSA variable `{name}` (only `%[A-Za-z0-9_]+` is permitted)"
+        )));
+    }
+    if !name_to_slot.contains_key(name) {
         let slot = *next_slot;
         *next_slot = next_slot.saturating_add(1);
         name_to_slot.insert(name.to_string(), slot);
         slot_names.insert(slot, name.to_string());
     }
+    Ok(())
 }
 
 fn record_body_line_vars(
     trimmed: &str,
+    line_no: usize,
     name_to_slot: &mut BTreeMap<String, usize>,
     slot_names: &mut BTreeMap<usize, String>,
     next_slot: &mut usize,
-) {
+) -> Result<(), Z3OracleError> {
     if let Some(rest) = trimmed.strip_prefix("let mut ") {
         if let Some((lhs, _)) = rest.split_once('=') {
-            intern_local_name(lhs.trim(), name_to_slot, slot_names, next_slot);
+            return intern_local_name(lhs.trim(), line_no, name_to_slot, slot_names, next_slot);
         }
-        return;
+        return Ok(());
+    }
+    if let Some(rest) = trimmed.strip_prefix("let ") {
+        if let Some((lhs, _)) = rest.split_once('=') {
+            return intern_local_name(lhs.trim(), line_no, name_to_slot, slot_names, next_slot);
+        }
+        return Ok(());
+    }
+    if let Some(rest) = trimmed.strip_prefix("set ") {
+        if let Some((lhs, _)) = rest.split_once('=') {
+            return intern_local_name(lhs.trim(), line_no, name_to_slot, slot_names, next_slot);
+        }
+        return Ok(());
     }
     if let Some(rest) = trimmed.strip_prefix("for ") {
         if let Some((iter, _)) = rest.split_once(" in ") {
-            intern_local_name(iter.trim(), name_to_slot, slot_names, next_slot);
+            return intern_local_name(iter.trim(), line_no, name_to_slot, slot_names, next_slot);
         }
-        return;
+        return Ok(());
     }
     if trimmed.starts_with('%') {
         if let Some((lhs, _)) = trimmed.split_once('=') {
-            intern_local_name(lhs.trim(), name_to_slot, slot_names, next_slot);
+            return intern_local_name(lhs.trim(), line_no, name_to_slot, slot_names, next_slot);
         }
     }
+    Ok(())
+}
+
+fn normalize_immutable_let_line(line: &str, trimmed: &str) -> String {
+    if !trimmed.starts_with("let mut ") {
+        if let Some(after_let) = trimmed.strip_prefix("let ") {
+            if let Some((lhs, _)) = after_let.split_once('=') {
+                if lhs.trim().starts_with('%') {
+                    let ws_len = line.len().saturating_sub(line.trim_start().len());
+                    let rest_start = ws_len.saturating_add(4);
+                    if let (Some(prefix), Some(rest)) =
+                        (line.get(..ws_len), line.get(rest_start..))
+                    {
+                        return format!("{prefix}{rest}");
+                    }
+                }
+            }
+        }
+    }
+    line.to_string()
 }
 
 struct ScannedSource {
@@ -1264,9 +1309,17 @@ fn scan_annotated_source(src: &str) -> Result<ScannedSource, Z3OracleError> {
             continue;
         }
         if fn_name.is_some() {
-            record_body_line_vars(trimmed, &mut name_to_slot, &mut slot_names, &mut next_slot);
+            record_body_line_vars(
+                trimmed,
+                line_no,
+                &mut name_to_slot,
+                &mut slot_names,
+                &mut next_slot,
+            )?;
+            clean_lines.push(normalize_immutable_let_line(line, trimmed));
+        } else {
+            clean_lines.push(line.to_string());
         }
-        clean_lines.push(line.to_string());
     }
     let fn_name = fn_name
         .ok_or_else(|| Z3OracleError::parse("missing `fn <name>(...) -> i64|u64 {` header"))?;
@@ -1624,7 +1677,22 @@ impl SmtEmitter {
             }
             StoreWorldStmt::Pair(first, second) => {
                 self.encode_stmt(first, state)?;
-                self.encode_stmt(second, state)
+                if let Some(brk) = state.broken.clone() {
+                    let before_second = state.clone();
+                    state.broken = None;
+                    self.encode_stmt(second, state)?;
+                    let after_second = state.clone();
+                    self.join_break_guarded_state(&brk, &before_second, &after_second, state)?;
+                    state.broken = match after_second.broken {
+                        None => Some(brk),
+                        Some(after_brk) => {
+                            Some(self.define_bool(format!("(or {brk} {after_brk})"))?)
+                        }
+                    };
+                    Ok(())
+                } else {
+                    self.encode_stmt(second, state)
+                }
             }
             StoreWorldStmt::IfNz {
                 cond,
@@ -1720,6 +1788,49 @@ impl SmtEmitter {
         Ok(())
     }
 
+    fn join_break_guarded_state(
+        &mut self,
+        brk_bool: &str,
+        before_st: &SymState,
+        after_st: &SymState,
+        out: &mut SymState,
+    ) -> Result<(), Z3OracleError> {
+        let mut joined_slots = BTreeMap::new();
+        let mut joined_consts = BTreeMap::new();
+        for (&slot, before_sym) in &before_st.slots {
+            if let Some(after_sym) = after_st.slots.get(&slot) {
+                let (sym, cval) = self.join_slot_value(
+                    brk_bool,
+                    slot,
+                    before_sym,
+                    after_sym,
+                    &before_st.const_vals,
+                    &after_st.const_vals,
+                )?;
+                joined_slots.insert(slot, sym);
+                if let Some(v) = cval {
+                    joined_consts.insert(slot, v);
+                }
+            } else {
+                joined_slots.insert(slot, before_sym.clone());
+                if let Some(&v) = before_st.const_vals.get(&slot) {
+                    joined_consts.insert(slot, v);
+                }
+            }
+        }
+        for (&slot, after_sym) in &after_st.slots {
+            if !before_st.slots.contains_key(&slot) {
+                joined_slots.insert(slot, after_sym.clone());
+                if let Some(&v) = after_st.const_vals.get(&slot) {
+                    joined_consts.insert(slot, v);
+                }
+            }
+        }
+        out.slots = joined_slots;
+        out.const_vals = joined_consts;
+        Ok(())
+    }
+
     fn encode_break_if(
         &mut self,
         cond_slot: usize,
@@ -1758,19 +1869,40 @@ impl SmtEmitter {
             ));
         }
         let outer_broken = state.broken.take();
+        let zero_sym = self.define_bv(bv64_hex(0))?;
+        state.slots.insert(iter_slot, zero_sym);
+        state.const_vals.insert(iter_slot, 0);
         let mut loop_broken: Option<String> = None;
         for step in 0..trip_count {
             let before = state.clone();
             let iter_sym = self.define_bv(bv64_hex(step))?;
             state.slots.insert(iter_slot, iter_sym);
             state.const_vals.insert(iter_slot, step);
-            state.broken = loop_broken.clone();
+            state.broken = None;
             self.encode_stmt(body, state)?;
-            if let Some(ref brk) = loop_broken {
-                let after = state.clone();
-                self.join_branch_states(brk, &before, &after, state)?;
+            let iter_broken = state.broken.take();
+            let next_step = step.wrapping_add(1);
+            let next_iter_sym = self.define_bv(bv64_hex(next_step))?;
+            if let Some(ref ib) = iter_broken {
+                let cur_iter_sym = self.slot_sym(state, iter_slot)?;
+                let post_iter_sym =
+                    self.define_bv(format!("(ite {ib} {cur_iter_sym} {next_iter_sym})"))?;
+                state.slots.insert(iter_slot, post_iter_sym);
+                state.const_vals.remove(&iter_slot);
+            } else {
+                state.slots.insert(iter_slot, next_iter_sym);
+                state.const_vals.insert(iter_slot, next_step);
             }
-            loop_broken = state.broken.clone();
+            if let Some(ref prev_brk) = loop_broken {
+                let after = state.clone();
+                self.join_break_guarded_state(prev_brk, &before, &after, state)?;
+            }
+            loop_broken = match (loop_broken, iter_broken) {
+                (None, None) => None,
+                (Some(pb), None) => Some(pb),
+                (None, Some(ib)) => Some(ib),
+                (Some(pb), Some(ib)) => Some(self.define_bool(format!("(or {pb} {ib})"))?),
+            };
         }
         state.broken = outer_broken;
         Ok(())
@@ -1895,7 +2027,35 @@ fn is_executable_file(path: &Path) -> bool {
     path.is_file()
 }
 
-/// Pure deterministic `z3` path resolver (explicit -> `NOBLE_Z3_BIN` -> `VERUS_Z3_PATH` -> `PATH`).
+fn verus_sibling_z3(verus_bin: &Path) -> Option<PathBuf> {
+    if !is_executable_file(verus_bin) {
+        return None;
+    }
+    if let Some(candidate) = verus_bin
+        .parent()
+        .and_then(Path::parent)
+        .map(|root| root.join("libexec").join("verus").join("z3"))
+    {
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    if let Ok(canon) = std::fs::canonicalize(verus_bin) {
+        if let Some(candidate) = canon
+            .parent()
+            .and_then(Path::parent)
+            .map(|root| root.join("libexec").join("verus").join("z3"))
+        {
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Pure deterministic `z3` path resolver (explicit -> `NOBLE_Z3_BIN` -> `VERUS_Z3_PATH` -> `PATH`
+/// `z3` -> `PATH` `verus` -> `../libexec/verus/z3`).
 pub fn resolve_z3_binary_with_env(
     explicit: Option<&Path>,
     noble_z3_bin: Option<&str>,
@@ -1918,6 +2078,11 @@ pub fn resolve_z3_binary_with_env(
         for dir in env::split_paths(path_str) {
             let candidate = dir.join("z3");
             if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+        for dir in env::split_paths(path_str) {
+            if let Some(candidate) = verus_sibling_z3(&dir.join("verus")) {
                 return Some(candidate);
             }
         }
@@ -2133,9 +2298,29 @@ fn map_model_bindings(
     out
 }
 
+fn lean_var_ident(var_name: &str) -> String {
+    let raw = var_name.trim_start_matches('%');
+    let mut sanitized = String::with_capacity(raw.len().saturating_add(2));
+    if raw
+        .as_bytes()
+        .first()
+        .is_none_or(|b| !(b.is_ascii_alphabetic() || *b == b'_'))
+    {
+        sanitized.push_str("v_");
+    }
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            sanitized.push(ch);
+        } else {
+            sanitized.push('_');
+        }
+    }
+    sanitized
+}
+
 fn render_lean_expr(expr: &BvExpr) -> String {
     match expr {
-        BvExpr::Var(name) => name.trim_start_matches('%').to_string(),
+        BvExpr::Var(name) => lean_var_ident(name),
         BvExpr::Ret => "ret".to_string(),
         BvExpr::Imm(v) => format!("({v}#64 : BitVec 64)"),
         BvExpr::BinOp { op, lhs, rhs } => {
@@ -2192,7 +2377,7 @@ fn build_lean_hint_skeleton(spec: &ContractSpecBlock) -> String {
     let _ = writeln!(out);
     let _ = write!(out, "theorem hint_{}_contract", spec.fn_name);
     for p in &spec.param_names {
-        let ident = p.trim_start_matches('%');
+        let ident = lean_var_ident(p);
         let _ = write!(out, " ({ident} : BitVec 64)");
     }
     let _ = writeln!(out, " (ret : BitVec 64)");
@@ -2338,13 +2523,66 @@ pub fn run_z3_contract_oracle(
 // 6. Bounded Linear Loop-Invariant & Bound Hint Synthesizer
 // ============================================================================
 
+enum LoopBoundSource {
+    Const(u64),
+    Param {
+        slot: usize,
+        var_name: String,
+    },
+    PreLoopLocal {
+        var_name: String,
+        smt_sym: String,
+        pre_decls: Vec<String>,
+    },
+}
+
+impl LoopBoundSource {
+    const fn bound_const(&self) -> Option<u64> {
+        match self {
+            Self::Const(n) => Some(*n),
+            Self::Param {
+                slot: _,
+                var_name: _,
+            }
+            | Self::PreLoopLocal {
+                var_name: _,
+                smt_sym: _,
+                pre_decls: _,
+            } => None,
+        }
+    }
+
+    fn smt_expr(&self) -> String {
+        match self {
+            Self::Const(n) => bv64_hex(*n),
+            Self::Param { slot, var_name: _ } => format!("p_{slot}"),
+            Self::PreLoopLocal {
+                var_name: _,
+                smt_sym,
+                pre_decls: _,
+            } => smt_sym.clone(),
+        }
+    }
+
+    fn symbolic_var_name(&self) -> Option<&str> {
+        match self {
+            Self::Const(_) => None,
+            Self::Param { slot: _, var_name }
+            | Self::PreLoopLocal {
+                var_name,
+                smt_sym: _,
+                pre_decls: _,
+            } => Some(var_name.as_str()),
+        }
+    }
+}
+
 struct LinearLoopShape {
-    count_slot: usize,
     acc_var: String,
     iter_var: String,
     init_const: u64,
     step_const: u64,
-    bound_const: Option<u64>,
+    bound: LoopBoundSource,
 }
 
 fn flatten_top_stmts<'a>(stmt: &'a StoreWorldStmt, out: &mut Vec<&'a StoreWorldStmt>) {
@@ -2357,73 +2595,284 @@ fn flatten_top_stmts<'a>(stmt: &'a StoreWorldStmt, out: &mut Vec<&'a StoreWorldS
     }
 }
 
-enum StmtCategory<'a> {
-    SetConst(usize, u64),
-    Copy(usize, usize),
-    Add(usize, usize, usize),
-    ForLoop(usize, usize, &'a StoreWorldStmt),
-    Other,
-}
-
-fn classify_linear_stmt(stmt: &StoreWorldStmt) -> StmtCategory<'_> {
+fn invalidate_written_slots(stmt: &StoreWorldStmt, consts: &mut BTreeMap<usize, u64>) {
     match stmt {
-        StoreWorldStmt::SetConst { dst, imm } => StmtCategory::SetConst(*dst, *imm),
-        StoreWorldStmt::Copy { dst, src } => StmtCategory::Copy(*dst, *src),
-        StoreWorldStmt::BinOp {
-            op: ScalarBinOp::Add,
+        StoreWorldStmt::SetConst { dst, imm: _ }
+        | StoreWorldStmt::Copy { dst, src: _ }
+        | StoreWorldStmt::BinOp {
+            op: _,
             dst,
-            lhs,
-            rhs,
-        } => StmtCategory::Add(*dst, *lhs, *rhs),
+            lhs: _,
+            rhs: _,
+        }
+        | StoreWorldStmt::Load {
+            rc: _,
+            width: _,
+            dst,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::LoadBE {
+            rc: _,
+            width: _,
+            dst,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::Call {
+            dst,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        }
+        | StoreWorldStmt::CallSW {
+            dst,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        } => {
+            consts.remove(dst);
+        }
+        StoreWorldStmt::IfNz {
+            cond: _,
+            then_body,
+            else_body,
+        } => {
+            invalidate_written_slots(then_body, consts);
+            invalidate_written_slots(else_body, consts);
+        }
         StoreWorldStmt::ForLoop {
-            count_slot,
+            count_slot: _,
             iter_slot,
             body,
-        } => StmtCategory::ForLoop(*count_slot, *iter_slot, body),
-        other => {
-            let _ = other.stmt_count();
-            StmtCategory::Other
+        } => {
+            consts.remove(iter_slot);
+            invalidate_written_slots(body, consts);
         }
+        StoreWorldStmt::Pair(a, b) => {
+            invalidate_written_slots(a, consts);
+            invalidate_written_slots(b, consts);
+        }
+        StoreWorldStmt::Nop
+        | StoreWorldStmt::BreakIf { cond_slot: _ }
+        | StoreWorldStmt::Store {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        }
+        | StoreWorldStmt::StoreBE {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        } => {}
     }
 }
 
 fn extract_step_from_loop_body(
     body: &StoreWorldStmt,
     consts: &BTreeMap<usize, u64>,
+    count_slot: usize,
+    iter_slot: usize,
+    num_params: usize,
 ) -> Option<(usize, u64)> {
     let mut flat = Vec::new();
     flatten_top_stmts(body, &mut flat);
     let mut local_consts = consts.clone();
-    let mut pending_add: Option<(usize, usize, u64)> = None;
+    let mut body_const_defs: Vec<usize> = Vec::new();
+    let mut step_slot_used: Option<usize> = None;
+    let mut pending_add: Option<(usize, usize, usize)> = None;
+    let mut found_acc: Option<(usize, u64)> = None;
+
     for stmt in flat {
-        match classify_linear_stmt(stmt) {
-            StmtCategory::SetConst(dst, imm) => {
-                local_consts.insert(dst, imm);
+        match stmt {
+            StoreWorldStmt::Nop => {}
+            StoreWorldStmt::SetConst { dst, imm } => {
+                if found_acc.is_some()
+                    || pending_add.is_some()
+                    || *dst == count_slot
+                    || *dst == iter_slot
+                    || *dst < num_params
+                    || consts.contains_key(dst)
+                {
+                    return None;
+                }
+                body_const_defs.push(*dst);
+                local_consts.insert(*dst, *imm);
             }
-            StmtCategory::Add(dst, lhs, rhs) => {
-                if let Some(&k) = local_consts.get(&rhs) {
-                    if dst == lhs {
-                        return Some((dst, k));
-                    }
-                    pending_add = Some((dst, lhs, k));
-                } else if let Some(&k) = local_consts.get(&lhs) {
-                    if dst == rhs {
-                        return Some((dst, k));
-                    }
-                    pending_add = Some((dst, rhs, k));
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Add,
+                dst,
+                lhs,
+                rhs,
+            } => {
+                if found_acc.is_some() || pending_add.is_some() || *lhs == *rhs {
+                    return None;
+                }
+                if *dst == *lhs {
+                    let &k = local_consts.get(rhs)?;
+                    step_slot_used = Some(*rhs);
+                    found_acc = Some((*dst, k));
+                } else if *dst == *rhs {
+                    let &k = local_consts.get(lhs)?;
+                    step_slot_used = Some(*lhs);
+                    found_acc = Some((*dst, k));
+                } else {
+                    pending_add = Some((*dst, *lhs, *rhs));
                 }
             }
-            StmtCategory::Copy(dst, src) => {
-                if let Some((tmp, base, k)) = pending_add {
-                    if src == tmp && dst == base {
-                        return Some((dst, k));
-                    }
+            StoreWorldStmt::Copy { dst, src } => {
+                if found_acc.is_some() {
+                    return None;
+                }
+                let (tmp, lhs, rhs) = pending_add.take()?;
+                if *src != tmp {
+                    return None;
+                }
+                if *dst == lhs {
+                    let &k = local_consts.get(&rhs)?;
+                    step_slot_used = Some(rhs);
+                    found_acc = Some((lhs, k));
+                } else if *dst == rhs {
+                    let &k = local_consts.get(&lhs)?;
+                    step_slot_used = Some(lhs);
+                    found_acc = Some((rhs, k));
+                } else {
+                    return None;
                 }
             }
-            StmtCategory::ForLoop(_, _, _) | StmtCategory::Other => {}
+            StoreWorldStmt::BinOp {
+                op: _,
+                dst: _,
+                lhs: _,
+                rhs: _,
+            }
+            | StoreWorldStmt::IfNz {
+                cond: _,
+                then_body: _,
+                else_body: _,
+            }
+            | StoreWorldStmt::ForLoop {
+                count_slot: _,
+                iter_slot: _,
+                body: _,
+            }
+            | StoreWorldStmt::BreakIf { cond_slot: _ }
+            | StoreWorldStmt::Load {
+                rc: _,
+                width: _,
+                dst: _,
+                base: _,
+                idx: _,
+            }
+            | StoreWorldStmt::LoadBE {
+                rc: _,
+                width: _,
+                dst: _,
+                base: _,
+                idx: _,
+            }
+            | StoreWorldStmt::Store {
+                rc: _,
+                width: _,
+                base: _,
+                idx: _,
+                val: _,
+            }
+            | StoreWorldStmt::StoreBE {
+                rc: _,
+                width: _,
+                base: _,
+                idx: _,
+                val: _,
+            }
+            | StoreWorldStmt::Call {
+                dst: _,
+                callee_idx: _,
+                callee_hash: _,
+                args: _,
+            }
+            | StoreWorldStmt::CallSW {
+                dst: _,
+                callee_idx: _,
+                callee_hash: _,
+                args: _,
+            }
+            | StoreWorldStmt::Pair(_, _) => return None,
         }
     }
-    None
+
+    if pending_add.is_some() {
+        return None;
+    }
+    let (acc_slot, step_const) = found_acc?;
+    if acc_slot == iter_slot || acc_slot == count_slot {
+        return None;
+    }
+    if !body_const_defs.iter().all(|s| {
+        Some(*s) == step_slot_used
+            && *s != acc_slot
+            && *s != iter_slot
+            && *s != count_slot
+            && *s >= num_params
+    }) {
+        return None;
+    }
+    Some((acc_slot, step_const))
+}
+
+fn resolve_loop_bound_source(
+    spec: &ContractSpecBlock,
+    count_slot: usize,
+    consts: &BTreeMap<usize, u64>,
+    pre_stmts: &[&StoreWorldStmt],
+    max_loop_unroll: u64,
+) -> Result<LoopBoundSource, Z3OracleError> {
+    if let Some(&n) = consts.get(&count_slot) {
+        return Ok(LoopBoundSource::Const(n));
+    }
+    if let Some(pname) = spec.param_names.get(count_slot) {
+        return Ok(LoopBoundSource::Param {
+            slot: count_slot,
+            var_name: pname.clone(),
+        });
+    }
+    let mut emitter = SmtEmitter::new(max_loop_unroll);
+    let mut state = SymState {
+        slots: BTreeMap::new(),
+        const_vals: BTreeMap::new(),
+        broken: None,
+    };
+    for (slot, _) in spec.param_names.iter().enumerate() {
+        state.slots.insert(slot, format!("p_{slot}"));
+    }
+    for &stmt in pre_stmts {
+        emitter.encode_stmt(stmt, &mut state).map_err(|_| {
+            Z3OracleError::new(
+                E_Z3_UNSUPPORTED_STMT,
+                "non-parameter loop trip-count local cannot be resolved from pure QF_BV pre-loop state",
+            )
+        })?;
+    }
+    let smt_sym = emitter.slot_sym(&state, count_slot).map_err(|_| {
+        Z3OracleError::new(
+            E_Z3_UNSUPPORTED_STMT,
+            "non-parameter loop trip-count local has no symbolic pre-loop definition",
+        )
+    })?;
+    let var_name = spec
+        .slot_names
+        .get(&count_slot)
+        .cloned()
+        .unwrap_or_else(|| format!("%slot_{count_slot}"));
+    Ok(LoopBoundSource::PreLoopLocal {
+        var_name,
+        smt_sym,
+        pre_decls: emitter.decls,
+    })
 }
 
 fn build_linear_loop_shape(
@@ -2432,19 +2881,25 @@ fn build_linear_loop_shape(
     iter_slot: usize,
     body: &StoreWorldStmt,
     consts: &BTreeMap<usize, u64>,
+    pre_stmts: &[&StoreWorldStmt],
+    max_loop_unroll: u64,
 ) -> Result<LinearLoopShape, Z3OracleError> {
-    let (acc_slot, step_const) = extract_step_from_loop_body(body, consts).ok_or_else(|| {
-        Z3OracleError::new(
-            E_Z3_UNSUPPORTED_STMT,
-            "loop body is not a linear constant-step accumulation (`%acc = i64.add %acc, %step`)",
-        )
-    })?;
+    let (acc_slot, step_const) =
+        extract_step_from_loop_body(body, consts, count_slot, iter_slot, spec.param_names.len())
+            .ok_or_else(|| {
+                Z3OracleError::new(
+                    E_Z3_UNSUPPORTED_STMT,
+                    "loop body is not a pure linear constant-step accumulation (`%acc = i64.add %acc, %step`)",
+                )
+            })?;
     let init_const = consts.get(&acc_slot).copied().ok_or_else(|| {
         Z3OracleError::new(
             E_Z3_UNSUPPORTED_STMT,
             "linear accumulator must have a statically known constant initializer",
         )
     })?;
+    let bound =
+        resolve_loop_bound_source(spec, count_slot, consts, pre_stmts, max_loop_unroll)?;
     let acc_var = spec
         .slot_names
         .get(&acc_slot)
@@ -2456,33 +2911,66 @@ fn build_linear_loop_shape(
         .cloned()
         .unwrap_or_else(|| format!("%slot_{iter_slot}"));
     Ok(LinearLoopShape {
-        count_slot,
         acc_var,
         iter_var,
         init_const,
         step_const,
-        bound_const: consts.get(&count_slot).copied(),
+        bound,
     })
 }
 
-fn extract_linear_loop(spec: &ContractSpecBlock) -> Result<LinearLoopShape, Z3OracleError> {
+fn extract_linear_loop(
+    spec: &ContractSpecBlock,
+    max_loop_unroll: u64,
+) -> Result<LinearLoopShape, Z3OracleError> {
     let mut flat = Vec::new();
     flatten_top_stmts(spec.program.body(), &mut flat);
     let mut consts: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut pre_stmts: Vec<&StoreWorldStmt> = Vec::new();
     for stmt in flat {
-        match classify_linear_stmt(stmt) {
-            StmtCategory::SetConst(dst, imm) => {
-                consts.insert(dst, imm);
+        match stmt {
+            StoreWorldStmt::ForLoop {
+                count_slot,
+                iter_slot,
+                body,
+            } => {
+                return build_linear_loop_shape(
+                    spec,
+                    *count_slot,
+                    *iter_slot,
+                    body,
+                    &consts,
+                    &pre_stmts,
+                    max_loop_unroll,
+                );
             }
-            StmtCategory::Copy(dst, src) => {
-                if let Some(&v) = consts.get(&src) {
-                    consts.insert(dst, v);
+            StoreWorldStmt::SetConst { dst, imm } => {
+                consts.insert(*dst, *imm);
+                pre_stmts.push(stmt);
+            }
+            StoreWorldStmt::Copy { dst, src } => {
+                if let Some(&v) = consts.get(src) {
+                    consts.insert(*dst, v);
+                } else {
+                    consts.remove(dst);
                 }
+                pre_stmts.push(stmt);
             }
-            StmtCategory::ForLoop(count_slot, iter_slot, body) => {
-                return build_linear_loop_shape(spec, count_slot, iter_slot, body, &consts);
+            StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
+                match (consts.get(lhs), consts.get(rhs)) {
+                    (Some(&av), Some(&bv)) => {
+                        consts.insert(*dst, eval_const_binop(*op, av, bv));
+                    }
+                    _ => {
+                        consts.remove(dst);
+                    }
+                }
+                pre_stmts.push(stmt);
             }
-            StmtCategory::Add(_, _, _) | StmtCategory::Other => {}
+            other => {
+                invalidate_written_slots(other, &mut consts);
+                pre_stmts.push(other);
+            }
         }
     }
     Err(Z3OracleError::new(
@@ -2496,24 +2984,41 @@ fn build_loop_var_env(
     shape: &LinearLoopShape,
     acc_sym: &str,
     iter_sym: &str,
-) -> (BTreeMap<String, String>, Vec<(String, String)>) {
+) -> (
+    BTreeMap<String, String>,
+    Vec<(String, String)>,
+    Vec<(String, String)>,
+) {
     let mut env = BTreeMap::new();
-    let mut syms = Vec::new();
+    let mut param_syms = Vec::with_capacity(spec.param_names.len());
+    let mut syms = Vec::with_capacity(spec.param_names.len().saturating_add(3));
     for (slot, pname) in spec.param_names.iter().enumerate() {
         let sym = format!("p_{slot}");
         env.insert(pname.clone(), sym.clone());
+        param_syms.push((pname.clone(), sym.clone()));
         syms.push((pname.clone(), sym));
+    }
+    if let LoopBoundSource::PreLoopLocal {
+        var_name,
+        smt_sym,
+        pre_decls: _,
+    } = &shape.bound
+    {
+        env.insert(var_name.clone(), smt_sym.clone());
+        syms.push((var_name.clone(), smt_sym.clone()));
     }
     env.insert(shape.acc_var.clone(), acc_sym.to_string());
     env.insert(shape.iter_var.clone(), iter_sym.to_string());
     syms.push((shape.acc_var.clone(), acc_sym.to_string()));
     syms.push((shape.iter_var.clone(), iter_sym.to_string()));
-    (env, syms)
+    (env, param_syms, syms)
 }
 
 fn build_loop_vc_header(
     spec: &ContractSpecBlock,
+    shape: &LinearLoopShape,
     pre_env: &BTreeMap<String, String>,
+    param_syms: &[(String, String)],
 ) -> Result<String, Z3OracleError> {
     let mut header = String::with_capacity(512);
     let _ = writeln!(header, "(set-logic QF_BV)");
@@ -2521,8 +3026,19 @@ fn build_loop_vc_header(
     for (slot, _) in spec.param_names.iter().enumerate() {
         let _ = writeln!(header, "(declare-const p_{slot} (_ BitVec 64))");
     }
+    if let LoopBoundSource::PreLoopLocal {
+        var_name: _,
+        smt_sym: _,
+        pre_decls,
+    } = &shape.bound
+    {
+        for decl in pre_decls {
+            let _ = writeln!(header, "{decl}");
+        }
+    }
     let _ = writeln!(header, "(declare-const acc (_ BitVec 64))");
     let _ = writeln!(header, "(declare-const iter (_ BitVec 64))");
+    emit_entry_pre_bounds(&mut header, spec, param_syms);
     for req in &spec.requires {
         let req_smt = encode_bv_pred(&req.pred, pre_env, None)?;
         let _ = writeln!(header, "(assert {req_smt})");
@@ -2531,9 +3047,16 @@ fn build_loop_vc_header(
 }
 
 struct LoopVcBundle {
+    header: String,
+    n_expr: String,
+    get_vals: String,
     base_q: String,
     step_q: String,
+    no_wrap_q: Option<(String, String)>,
     post_q: String,
+    pre_env: BTreeMap<String, String>,
+    next_env: BTreeMap<String, String>,
+    inv_cur_smt: String,
     syms: Vec<(String, String)>,
 }
 
@@ -2543,13 +3066,10 @@ fn build_loop_vc_queries(
     inv_pred: &BvPred,
     post_pred: &BvPred,
 ) -> Result<LoopVcBundle, Z3OracleError> {
-    let (pre_env, syms) = build_loop_var_env(spec, shape, "acc", "iter");
-    let (next_env, _) = build_loop_var_env(spec, shape, "acc_next", "iter_next");
-    let n_expr = match shape.bound_const {
-        Some(n) => bv64_hex(n),
-        None => format!("p_{}", shape.count_slot),
-    };
-    let header = build_loop_vc_header(spec, &pre_env)?;
+    let (pre_env, param_syms, syms) = build_loop_var_env(spec, shape, "acc", "iter");
+    let (next_env, _, _) = build_loop_var_env(spec, shape, "acc_next", "iter_next");
+    let n_expr = shape.bound.smt_expr();
+    let header = build_loop_vc_header(spec, shape, &pre_env, &param_syms)?;
     let inv_cur = encode_bv_pred(inv_pred, &pre_env, None)?;
     let inv_next = encode_bv_pred(inv_pred, &next_env, None)?;
     let pp_smt = encode_bv_pred(post_pred, &pre_env, None)?;
@@ -2580,16 +3100,39 @@ fn build_loop_vc_queries(
     let _ = writeln!(step_q, "(assert (not {inv_next}))");
     let _ = writeln!(step_q, "(check-sat)\n(get-value ({get_vals}))");
 
-    let mut post_q = header;
+    let no_wrap_q = shape.bound.symbolic_var_name().map(|bound_var| {
+        let mut nw_q = header.clone();
+        let init_hex = bv64_hex(shape.init_const);
+        let step_hex = bv64_hex(shape.step_const);
+        let _ = writeln!(
+            nw_q,
+            "(assert (not (bvule (bvadd ((_ zero_extend 64) {init_hex}) (bvmul ((_ zero_extend 64) {step_hex}) ((_ zero_extend 64) {n_expr}))) #x0000000000000000ffffffffffffffff)))"
+        );
+        let _ = writeln!(nw_q, "(check-sat)\n(get-value ({get_vals}))");
+        let formula = format!(
+            "{} + {} * {bound_var} < 2^64",
+            shape.init_const, shape.step_const
+        );
+        (nw_q, formula)
+    });
+
+    let mut post_q = header.clone();
     let _ = writeln!(post_q, "(assert (= iter {n_expr}))");
     let _ = writeln!(post_q, "(assert {inv_cur})");
     let _ = writeln!(post_q, "(assert (not {pp_smt}))");
     let _ = writeln!(post_q, "(check-sat)\n(get-value ({get_vals}))");
 
     Ok(LoopVcBundle {
+        header,
+        n_expr,
+        get_vals,
         base_q,
         step_q,
+        no_wrap_q,
         post_q,
+        pre_env,
+        next_env,
+        inv_cur_smt: inv_cur,
         syms,
     })
 }
@@ -2614,7 +3157,7 @@ fn default_linear_invariant(
             rhs: Box::new(BvExpr::Imm(shape.init_const)),
         },
     };
-    let (post_formula, post_pred) = match shape.bound_const {
+    let (post_formula, post_pred) = match shape.bound.bound_const() {
         Some(n) => {
             let max_bound = shape
                 .step_const
@@ -2631,9 +3174,86 @@ fn default_linear_invariant(
             };
             (f, p)
         }
-        None => (inv_formula.clone(), inv_pred.clone()),
+        None => {
+            let bound_var = shape
+                .bound
+                .symbolic_var_name()
+                .unwrap_or(shape.iter_var.as_str());
+            let f = format!(
+                "{inv_formula} && ({} + {} * {bound_var} < 2^64)",
+                shape.init_const, shape.step_const
+            );
+            (f, inv_pred.clone())
+        }
     };
     Ok((inv_formula, inv_pred, post_formula, post_pred))
+}
+
+fn combine_invariant_clauses(clauses: &[ContractClause]) -> Option<(String, BvPred)> {
+    let first = clauses.first()?;
+    if clauses.len() == 1 {
+        return Some((first.raw.clone(), first.pred.clone()));
+    }
+    let formula = clauses
+        .iter()
+        .map(|c| c.raw.as_str())
+        .collect::<Vec<_>>()
+        .join(" && ");
+    let mut combined = first.pred.clone();
+    for clause in clauses.iter().skip(1) {
+        combined = BvPred::And(Box::new(combined), Box::new(clause.pred.clone()));
+    }
+    Some((formula, combined))
+}
+
+fn collect_expr_vars(expr: &BvExpr, out: &mut Vec<String>) {
+    match expr {
+        BvExpr::Var(name) => {
+            if !out.iter().any(|v| v == name) {
+                out.push(name.clone());
+            }
+        }
+        BvExpr::Ret | BvExpr::Imm(_) => {}
+        BvExpr::BinOp { op: _, lhs, rhs } => {
+            collect_expr_vars(lhs, out);
+            collect_expr_vars(rhs, out);
+        }
+    }
+}
+
+fn collect_pred_vars(pred: &BvPred, out: &mut Vec<String>) {
+    match pred {
+        BvPred::Cmp { op: _, lhs, rhs } => {
+            collect_expr_vars(lhs, out);
+            collect_expr_vars(rhs, out);
+        }
+        BvPred::And(a, b) | BvPred::Or(a, b) | BvPred::Implies(a, b) => {
+            collect_pred_vars(a, out);
+            collect_pred_vars(b, out);
+        }
+        BvPred::Not(inner) => collect_pred_vars(inner, out),
+    }
+}
+
+fn format_loop_lean_binders(shape: &LinearLoopShape, pred: &BvPred) -> String {
+    let mut vars = Vec::new();
+    collect_pred_vars(pred, &mut vars);
+    let mut extra_idents: Vec<String> = Vec::new();
+    for var in vars {
+        if var != shape.iter_var && var != shape.acc_var {
+            let ident = lean_var_ident(&var);
+            if !extra_idents.iter().any(|e| e == &ident) {
+                extra_idents.push(ident);
+            }
+        }
+    }
+    let iter = lean_var_ident(&shape.iter_var);
+    let acc = lean_var_ident(&shape.acc_var);
+    if extra_idents.is_empty() {
+        format!("({iter} {acc} : BitVec 64)")
+    } else {
+        format!("({} {iter} {acc} : BitVec 64)", extra_idents.join(" "))
+    }
 }
 
 fn render_loop_lean_hint(
@@ -2654,18 +3274,32 @@ fn render_loop_lean_hint(
     let _ = writeln!(out, "import NobleBaseDefs");
     let _ = writeln!(out, "import NobleNativeRefineExt4");
     let _ = writeln!(out);
-    let acc = shape.acc_var.trim_start_matches('%');
-    let iter = shape.iter_var.trim_start_matches('%');
+    if let Some(bound_var) = shape.bound.symbolic_var_name() {
+        let bound_ident = lean_var_ident(bound_var);
+        let _ = writeln!(
+            out,
+            "def hint_{}_no_wrap ({bound_ident} : BitVec 64) : Prop :=",
+            spec.fn_name
+        );
+        let _ = writeln!(
+            out,
+            "  ({} + {} * {bound_ident}.toNat < 2 ^ 64)",
+            shape.init_const, shape.step_const
+        );
+        let _ = writeln!(out);
+    }
+    let inv_binders = format_loop_lean_binders(shape, inv_pred);
     let _ = writeln!(
         out,
-        "def hint_{}_loop_inv ({iter} {acc} : BitVec 64) : Prop :=",
+        "def hint_{}_loop_inv {inv_binders} : Prop :=",
         spec.fn_name
     );
     let _ = writeln!(out, "  {}", render_lean_pred(inv_pred));
     let _ = writeln!(out);
+    let post_binders = format_loop_lean_binders(shape, post_pred);
     let _ = writeln!(
         out,
-        "def hint_{}_post_bound ({iter} {acc} : BitVec 64) : Prop :=",
+        "def hint_{}_post_bound {post_binders} : Prop :=",
         spec.fn_name
     );
     let _ = writeln!(out, "  {}", render_lean_pred(post_pred));
@@ -2691,29 +3325,109 @@ fn check_single_loop_vc(
     }
 }
 
+fn pinpoint_failing_invariant_clause(
+    z3_bin: &Path,
+    spec: &ContractSpecBlock,
+    shape: &LinearLoopShape,
+    vcs: &LoopVcBundle,
+    config: &Z3OracleConfig,
+    obligation: &'static str,
+    fallback: LoopInvariantVerdict,
+) -> LoopInvariantVerdict {
+    if spec.invariants.len() <= 1 {
+        return fallback;
+    }
+    for clause in &spec.invariants {
+        let query = if obligation == "base_case" {
+            let Ok(c_smt) = encode_bv_pred(&clause.pred, &vcs.pre_env, None) else {
+                continue;
+            };
+            let mut q = vcs.header.clone();
+            let _ = writeln!(q, "(assert (= iter #x0000000000000000))");
+            let _ = writeln!(q, "(assert (= acc {}))", bv64_hex(shape.init_const));
+            let _ = writeln!(q, "(assert (not {c_smt}))");
+            let _ = writeln!(q, "(check-sat)\n(get-value ({}))", vcs.get_vals);
+            q
+        } else {
+            let Ok(c_next_smt) = encode_bv_pred(&clause.pred, &vcs.next_env, None) else {
+                continue;
+            };
+            let mut q = vcs.header.clone();
+            let _ = writeln!(q, "(assert (bvult iter {}))", vcs.n_expr);
+            let _ = writeln!(q, "(assert {})", vcs.inv_cur_smt);
+            let _ = writeln!(
+                q,
+                "(define-fun acc_next () (_ BitVec 64) (bvadd acc {}))",
+                bv64_hex(shape.step_const)
+            );
+            let _ = writeln!(
+                q,
+                "(define-fun iter_next () (_ BitVec 64) (bvadd iter #x0000000000000001))"
+            );
+            let _ = writeln!(q, "(assert (not {c_next_smt}))");
+            let _ = writeln!(q, "(check-sat)\n(get-value ({}))", vcs.get_vals);
+            q
+        };
+        if let ParsedZ3Response::Sat(raw) = interpret_z3_exec(exec_z3_smt2(z3_bin, &query, config))
+        {
+            return LoopInvariantVerdict::CandidateRefuted {
+                failed_obligation: obligation,
+                candidate_formula: clause.raw.clone(),
+                counterexample: map_model_bindings(&raw, &vcs.syms),
+            };
+        }
+    }
+    fallback
+}
+
 fn run_loop_vc_sequence(
     z3_bin: &Path,
+    spec: &ContractSpecBlock,
+    shape: &LinearLoopShape,
     vcs: &LoopVcBundle,
     config: &Z3OracleConfig,
     inv_formula: &str,
     post_formula: &str,
 ) -> Result<(), LoopInvariantVerdict> {
-    check_single_loop_vc(
+    if let Err(verdict) = check_single_loop_vc(
         z3_bin,
         &vcs.base_q,
         config,
         &vcs.syms,
         "base_case",
         inv_formula,
-    )?;
-    check_single_loop_vc(
+    ) {
+        return Err(pinpoint_failing_invariant_clause(
+            z3_bin,
+            spec,
+            shape,
+            vcs,
+            config,
+            "base_case",
+            verdict,
+        ));
+    }
+    if let Err(verdict) = check_single_loop_vc(
         z3_bin,
         &vcs.step_q,
         config,
         &vcs.syms,
         "inductive_step",
         inv_formula,
-    )?;
+    ) {
+        return Err(pinpoint_failing_invariant_clause(
+            z3_bin,
+            spec,
+            shape,
+            vcs,
+            config,
+            "inductive_step",
+            verdict,
+        ));
+    }
+    if let Some((ref nw_q, ref nw_formula)) = vcs.no_wrap_q {
+        check_single_loop_vc(z3_bin, nw_q, config, &vcs.syms, "no_wrap_64", nw_formula)?;
+    }
     check_single_loop_vc(
         z3_bin,
         &vcs.post_q,
@@ -2724,32 +3438,37 @@ fn run_loop_vc_sequence(
     )
 }
 
-/// Synthesize (or verify an explicit `@invariant` candidate for) a bounded linear accumulation
-/// loop using untrusted Z3 `QF_BV` base-case + inductive-step + post-bound checks.
+/// Synthesize (or verify explicit `@invariant` candidates for) a bounded linear accumulation
+/// loop using untrusted Z3 `QF_BV` base-case + inductive-step + no-wrap + post-bound checks.
 ///
 /// Always seals `trusted: false`, `admitted: false`, and `execution_admitted: false`.
 pub fn synthesize_loop_hints_with_z3(
     spec: &ContractSpecBlock,
     config: &Z3OracleConfig,
 ) -> Result<LoopInvariantHint, Z3OracleError> {
-    let shape = extract_linear_loop(spec)?;
-    let (inv_formula, inv_pred, post_formula, post_pred) = match spec.invariants.first() {
-        Some(explicit) => {
-            let (_, _, default_post_f, default_post_p) = default_linear_invariant(&shape)?;
-            (
-                explicit.raw.clone(),
-                explicit.pred.clone(),
-                default_post_f,
-                default_post_p,
-            )
-        }
-        None => default_linear_invariant(&shape)?,
-    };
+    let shape = extract_linear_loop(spec, config.max_loop_unroll)?;
+    let (inv_formula, inv_pred, post_formula, post_pred) =
+        match combine_invariant_clauses(&spec.invariants) {
+            Some((explicit_formula, explicit_pred)) => {
+                let (_, _, default_post_f, default_post_p) = default_linear_invariant(&shape)?;
+                (
+                    explicit_formula,
+                    explicit_pred,
+                    default_post_f,
+                    default_post_p,
+                )
+            }
+            None => default_linear_invariant(&shape)?,
+        };
     let vcs = build_loop_vc_queries(spec, &shape, &inv_pred, &post_pred)?;
-    let combined = format!(
+    let mut combined = format!(
         "{}\n;;---\n{}\n;;---\n{}",
         vcs.base_q, vcs.step_q, vcs.post_q
     );
+    if let Some((ref nw_q, _)) = vcs.no_wrap_q {
+        combined.push_str("\n;;---\n");
+        combined.push_str(nw_q);
+    }
     let ssa_blake3 = spec.program.ssa_blake3().to_string();
     let query_blake3 = compute_query_blake3(&ssa_blake3, combined.as_bytes());
     let meta = LoopHintMeta {
@@ -2760,7 +3479,7 @@ pub fn synthesize_loop_hints_with_z3(
         iter_var: shape.iter_var.clone(),
         step_const: shape.step_const,
         init_const: shape.init_const,
-        bound_const: shape.bound_const,
+        bound_const: shape.bound.bound_const(),
     };
     let Some(z3_bin) = discover_z3_binary(config) else {
         return Ok(LoopInvariantHint::seal(
@@ -2770,7 +3489,15 @@ pub fn synthesize_loop_hints_with_z3(
             },
         ));
     };
-    if let Err(verdict) = run_loop_vc_sequence(&z3_bin, &vcs, config, &inv_formula, &post_formula) {
+    if let Err(verdict) = run_loop_vc_sequence(
+        &z3_bin,
+        spec,
+        &shape,
+        &vcs,
+        config,
+        &inv_formula,
+        &post_formula,
+    ) {
         return Ok(LoopInvariantHint::seal(meta, verdict));
     }
     let lean_hint_text = render_loop_lean_hint(spec, &shape, &inv_pred, &post_pred);

@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
 use noble_ssa::lexical_borrow::{
-    check_and_lower_source, parse_lexical_borrow_program, record_universe, AccessWidth, BorrowType,
-    DisjointReason, LexicalBorrowErrorCode, RecordField, Universe, LEXICAL_BORROW_DOMAIN,
+    check_and_lower_program, check_and_lower_source, parse_lexical_borrow_program, record_universe,
+    AccessWidth, BorrowType, DisjointReason, LexicalBorrowErrorCode, LexicalBorrowParam,
+    LexicalBorrowProgram, LexicalBorrowStmt, RecordField, ScalarOperand, Universe,
+    LEXICAL_BORROW_DOMAIN,
 };
 
 #[test]
@@ -493,4 +495,159 @@ extra_garbage
     let err = parse_lexical_borrow_program(trailing).expect_err("trailing source must fail");
     assert_eq!(err.code, LexicalBorrowErrorCode::TrailingSource);
     assert_eq!(err.code_str(), "E_LB_TRAILING_SOURCE");
+}
+
+#[test]
+fn empty_slice_disjointness_labeled_empty_slice() {
+    // split_mut at mid = 0 produces left=[0..0), right=[0..32) -> EmptySlice (not LeftBeforeRight).
+    let left_empty_src = r#"
+fn split_zero(buf: linear_region(32)) -> u64 {
+  split_mut(buf, 0) { |left, right|
+    store.u64 right[0] = 7;
+  }
+  consume(buf);
+  ret 0;
+}
+"#;
+    let checked_left = check_and_lower_source(left_empty_src).expect("mid=0 split must verify");
+    assert_eq!(checked_left.obligations().len(), 1);
+    assert_eq!(
+        checked_left.obligations()[0].reason(),
+        DisjointReason::EmptySlice
+    );
+    assert_eq!(
+        checked_left.disjoint_witnesses()[0].reason(),
+        DisjointReason::EmptySlice
+    );
+
+    // split_mut at mid = 32 produces left=[0..32), right=[32..32) -> EmptySlice.
+    let right_empty_src = r#"
+fn split_end(buf: linear_region(32)) -> u64 {
+  split_mut(buf, 32) { |left, right|
+    store.u64 left[0] = 9;
+  }
+  consume(buf);
+  ret 0;
+}
+"#;
+    let checked_right = check_and_lower_source(right_empty_src).expect("mid=32 split must verify");
+    assert_eq!(
+        checked_right.obligations()[0].reason(),
+        DisjointReason::EmptySlice
+    );
+
+    // Empty subrange sitting strictly inside a non-empty subrange: [16..16) vs [0..32) -> EmptySlice.
+    let interior_empty_src = r#"
+fn split_interior_empty(buf: linear_region(32)) -> u64 {
+  split_subranges_mut(buf, 16, 0, 0, 32) { |empty, full|
+    store.u64 full[0] = 11;
+  }
+  consume(buf);
+  ret 0;
+}
+"#;
+    let checked_interior =
+        check_and_lower_source(interior_empty_src).expect("interior empty subrange must verify");
+    assert_eq!(
+        checked_interior.obligations()[0].reason(),
+        DisjointReason::EmptySlice
+    );
+}
+
+#[test]
+fn direct_ast_enforces_saw_return_and_valid_identifiers() {
+    // Missing top-level return rejected on direct AST input.
+    let missing_ret_ast = LexicalBorrowProgram {
+        fn_name: "no_return".to_string(),
+        params: vec![LexicalBorrowParam {
+            name: "buf".to_string(),
+            ty: BorrowType::LinearRegion { cap_len: 16 },
+        }],
+        body: vec![LexicalBorrowStmt::Consume {
+            region: "buf".to_string(),
+        }],
+    };
+    let err_no_ret = check_and_lower_program(&missing_ret_ast)
+        .expect_err("direct AST missing Return must fail");
+    assert_eq!(err_no_ret.code, LexicalBorrowErrorCode::Syntax);
+
+    // Missing top-level return rejected via source text too.
+    let missing_ret_src = r#"
+fn no_ret_src(buf: linear_region(16)) -> u64 {
+  consume(buf);
+}
+"#;
+    let err_no_ret_src =
+        check_and_lower_source(missing_ret_src).expect_err("source missing ret must fail");
+    assert_eq!(err_no_ret_src.code, LexicalBorrowErrorCode::Syntax);
+
+    // Invalid binding identifier in direct AST LetConst.
+    let bad_let_ident = LexicalBorrowProgram {
+        fn_name: "bad_let".to_string(),
+        params: Vec::new(),
+        body: vec![
+            LexicalBorrowStmt::LetConst {
+                dst: "bad\nret 0".to_string(),
+                value: 1,
+            },
+            LexicalBorrowStmt::Return {
+                value: ScalarOperand::Const(0),
+            },
+        ],
+    };
+    let err_bad_let = check_and_lower_program(&bad_let_ident)
+        .expect_err("invalid LetConst identifier must fail");
+    assert_eq!(err_bad_let.code, LexicalBorrowErrorCode::Syntax);
+
+    // Invalid borrow_mut alias identifier in direct AST.
+    let bad_alias = LexicalBorrowProgram {
+        fn_name: "bad_alias".to_string(),
+        params: vec![LexicalBorrowParam {
+            name: "buf".to_string(),
+            ty: BorrowType::LinearRegion { cap_len: 16 },
+        }],
+        body: vec![
+            LexicalBorrowStmt::BorrowMut {
+                parent: "buf".to_string(),
+                alias: "bad-alias".to_string(),
+                body: Vec::new(),
+            },
+            LexicalBorrowStmt::Consume {
+                region: "buf".to_string(),
+            },
+            LexicalBorrowStmt::Return {
+                value: ScalarOperand::Const(0),
+            },
+        ],
+    };
+    let err_bad_alias =
+        check_and_lower_program(&bad_alias).expect_err("invalid BorrowMut alias must fail");
+    assert_eq!(err_bad_alias.code, LexicalBorrowErrorCode::Syntax);
+
+    // Invalid split_mut alias identifier in direct AST.
+    let bad_split = LexicalBorrowProgram {
+        fn_name: "bad_split".to_string(),
+        params: vec![LexicalBorrowParam {
+            name: "buf".to_string(),
+            ty: BorrowType::LinearRegion { cap_len: 16 },
+        }],
+        body: vec![
+            LexicalBorrowStmt::SplitMut {
+                parent: "buf".to_string(),
+                mid: 8,
+                left: "1invalid".to_string(),
+                right: "right".to_string(),
+                body: Vec::new(),
+            },
+            LexicalBorrowStmt::Consume {
+                region: "buf".to_string(),
+            },
+            LexicalBorrowStmt::Return {
+                value: ScalarOperand::Const(0),
+            },
+        ],
+    };
+    let err_bad_split =
+        check_and_lower_program(&bad_split).expect_err("invalid SplitMut alias must fail");
+    assert_eq!(err_bad_split.code, LexicalBorrowErrorCode::Syntax);
 }

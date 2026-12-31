@@ -9,6 +9,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -17,7 +19,8 @@ use noble_tools::stdlib_ffi_pack::{
     crosscheck_nld1_delta_with_stage0_c89, crosscheck_npkg_v3_with_stage0_c89,
     emit_dropin_keyless_ffi_manifest, reject_duplicate_json_keys,
     verify_dropin_keyless_ffi_manifest, DropinFfiPackageName, DropinKeylessFfiManifest,
-    DROPIN_KEYLESS_FFI_SCHEMA_V1, E_FFI_PACK_BLOB_DIGEST_MISMATCH, E_FFI_PACK_FORGED_ADMISSION,
+    Stage0NpkgPins, DROPIN_KEYLESS_FFI_SCHEMA_V1, E_FFI_PACK_BLOB_DIGEST_MISMATCH,
+    E_FFI_PACK_FORGED_ADMISSION, E_FFI_PACK_STAGE0_POLICY_INVALID, E_FFI_PACK_SYMLINK_FORBIDDEN,
     E_FFI_PACK_UNKNOWN_PACKAGE,
 };
 use noble_verify_core::binary_delta_export::MAX_DELTA_WIRE_BYTES;
@@ -417,14 +420,30 @@ fn test2_stage0_c89_freestanding_zero_libc_and_nostd_rust_parity() {
     let toolchain = build_and_verify_stage0_c89_verifier(&stage0_dir, tmp.path())
         .expect("build freestanding zero-libc stage0_cic.c + standalone C89 verifier");
     assert!(
-        toolchain.freestanding_zero_libc_verified,
+        toolchain.freestanding_zero_libc_verified(),
         "freestanding stage0_cic.o must have 0 undefined libc symbols"
     );
-    assert!(toolchain.freestanding_obj_path.is_file());
-    assert!(toolchain.verifier_bin_path.is_file());
+    assert!(!toolchain.compiler().is_empty());
+    assert!(toolchain.freestanding_obj_path().is_file());
+    assert!(toolchain.verifier_bin_path().is_file());
+    #[cfg(unix)]
+    {
+        let mode = fs::symlink_metadata(tmp.path())
+            .expect("stat work_dir")
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "stage0 work_dir must be hardened to 0o700, got mode 0o{:o}",
+            mode & 0o777
+        );
+    }
 
     let (checkpoint, base_ndjson) = build_base_checkpoint();
     let fixture = build_fat_multi_isa_npkg_v3(&checkpoint, &base_ndjson, "CryptoParity");
+    let pins = Stage0NpkgPins::from_npkg_v3_bytes(&fixture.npkg_bytes)
+        .expect("derive canonical Stage0NpkgPins");
     let limits = KernelCheckLimits::default_nostd();
 
     // 1. POSITIVE: Fat multi-ISA .npkg v3 (x86_64 + aarch64 + riscv64 + wasm32) with 4 embedded
@@ -434,17 +453,124 @@ fn test2_stage0_c89_freestanding_zero_libc_and_nostd_rust_parity() {
         tmp.path(),
         &fixture.npkg_bytes,
         &checkpoint,
+        &pins,
         &fixture.expected_statements,
         limits,
     )
     .expect("run positive .npkg v3 cross-check");
     assert!(
-        pos_report.verdict_parity && pos_report.rust_accepted && pos_report.c89_accepted,
+        pos_report.verdict_parity() && pos_report.rust_accepted() && pos_report.c89_accepted(),
         "positive .npkg v3 parity failed: {pos_report:?}"
     );
-    assert_eq!(pos_report.symbols_checked, 4);
-    assert!(pos_report.freestanding_zero_libc_verified);
-    assert!(!pos_report.execution_admitted);
+    assert_eq!(pos_report.symbols_checked(), 4);
+    assert!(pos_report.freestanding_zero_libc_verified());
+    assert!(!pos_report.execution_admitted());
+    assert!(!pos_report.rust_detail().is_empty());
+    assert!(!pos_report.c89_detail().is_empty());
+
+    // 1b. NEGATIVE (H5 pin parity): Wrong --pin-spec / --pin-exec / --pin-artifact -> BOTH REJECT!
+    let mut bad_spec_pins = pins.clone();
+    bad_spec_pins.spec_id[0] ^= 0x01;
+    let bad_spec_rep = crosscheck_npkg_v3_with_stage0_c89(
+        &toolchain,
+        tmp.path(),
+        &fixture.npkg_bytes,
+        &checkpoint,
+        &bad_spec_pins,
+        &fixture.expected_statements,
+        limits,
+    )
+    .expect("run bad spec pin cross-check");
+    assert!(
+        bad_spec_rep.verdict_parity()
+            && !bad_spec_rep.rust_accepted()
+            && !bad_spec_rep.c89_accepted(),
+        "mismatched --pin-spec must be rejected by BOTH kernels: {bad_spec_rep:?}"
+    );
+
+    let mut bad_exec_pins = pins.clone();
+    bad_exec_pins.exec_text_blake3[0] ^= 0x01;
+    let bad_exec_rep = crosscheck_npkg_v3_with_stage0_c89(
+        &toolchain,
+        tmp.path(),
+        &fixture.npkg_bytes,
+        &checkpoint,
+        &bad_exec_pins,
+        &fixture.expected_statements,
+        limits,
+    )
+    .expect("run bad exec pin cross-check");
+    assert!(
+        bad_exec_rep.verdict_parity()
+            && !bad_exec_rep.rust_accepted()
+            && !bad_exec_rep.c89_accepted(),
+        "mismatched --pin-exec must be rejected by BOTH kernels: {bad_exec_rep:?}"
+    );
+
+    let mut bad_art_pins = pins.clone();
+    bad_art_pins.artifact_blake3[0] ^= 0x01;
+    let bad_art_rep = crosscheck_npkg_v3_with_stage0_c89(
+        &toolchain,
+        tmp.path(),
+        &fixture.npkg_bytes,
+        &checkpoint,
+        &bad_art_pins,
+        &fixture.expected_statements,
+        limits,
+    )
+    .expect("run bad artifact pin cross-check");
+    assert!(
+        bad_art_rep.verdict_parity()
+            && !bad_art_rep.rust_accepted()
+            && !bad_art_rep.c89_accepted(),
+        "mismatched --pin-artifact must be rejected by BOTH kernels: {bad_art_rep:?}"
+    );
+
+    // 1c. NEGATIVE (H5 fail-closed policy): Empty or missing expected_statements MUST FAIL CLOSED!
+    let empty_stmts: BTreeMap<(String, String), OptionBNoStdExprAst> = BTreeMap::new();
+    let empty_rep = crosscheck_npkg_v3_with_stage0_c89(
+        &toolchain,
+        tmp.path(),
+        &fixture.npkg_bytes,
+        &checkpoint,
+        &pins,
+        &empty_stmts,
+        limits,
+    )
+    .expect("run empty expected_statements cross-check");
+    assert!(
+        !empty_rep.rust_accepted(),
+        "empty expected_statements MUST fail closed in Rust helper: {empty_rep:?}"
+    );
+    assert!(
+        empty_rep.rust_detail().contains(E_FFI_PACK_STAGE0_POLICY_INVALID),
+        "expected {E_FFI_PACK_STAGE0_POLICY_INVALID}, got: {}",
+        empty_rep.rust_detail()
+    );
+
+    let mut partial_stmts = fixture.expected_statements.clone();
+    let removed = partial_stmts.remove(&(
+        NpkgCoreIsaProfile::Wasm32.as_str().to_string(),
+        "noble_dropin_entry".to_string(),
+    ));
+    assert!(removed.is_some());
+    let partial_rep = crosscheck_npkg_v3_with_stage0_c89(
+        &toolchain,
+        tmp.path(),
+        &fixture.npkg_bytes,
+        &checkpoint,
+        &pins,
+        &partial_stmts,
+        limits,
+    )
+    .expect("run missing-symbol expected_statements cross-check");
+    assert!(
+        !partial_rep.rust_accepted(),
+        "missing expected_statement for any symbol MUST fail closed instead of defaulting to None"
+    );
+    assert!(partial_rep
+        .rust_detail()
+        .contains(E_FFI_PACK_STAGE0_POLICY_INVALID));
 
     // 2. NEGATIVE 1: 1-bit tamper in embedded NLD1 proof table inside .npkg v3 -> BOTH REJECT!
     let mut tampered_npkg = fixture.npkg_bytes.clone();
@@ -455,15 +581,16 @@ fn test2_stage0_c89_freestanding_zero_libc_and_nostd_rust_parity() {
         tmp.path(),
         &tampered_npkg,
         &checkpoint,
+        &pins,
         &fixture.expected_statements,
         limits,
     )
     .expect("run tampered .npkg v3 cross-check");
     assert!(
-        neg_npkg.verdict_parity && !neg_npkg.rust_accepted && !neg_npkg.c89_accepted,
+        neg_npkg.verdict_parity() && !neg_npkg.rust_accepted() && !neg_npkg.c89_accepted(),
         "1-bit tampered .npkg v3 must be rejected by BOTH kernels: {neg_npkg:?}"
     );
-    assert!(!neg_npkg.execution_admitted);
+    assert!(!neg_npkg.execution_admitted());
 
     // 3. POSITIVE standalone NLD1 + NEGATIVE 2 (1-bit tamper in standalone NLD1) -> BOTH PARITY!
     let policy = DeltaVerifyPolicy {
@@ -481,9 +608,32 @@ fn test2_stage0_c89_freestanding_zero_libc_and_nostd_rust_parity() {
     )
     .expect("run positive NLD1 cross-check");
     assert!(
-        pos_nld1.verdict_parity && pos_nld1.rust_accepted && pos_nld1.c89_accepted,
+        pos_nld1.verdict_parity() && pos_nld1.rust_accepted() && pos_nld1.c89_accepted(),
         "positive standalone NLD1 parity failed: {pos_nld1:?}"
     );
+
+    // 3b. NEGATIVE (H5): Missing expected_statement on NLD1 delta MUST fail closed!
+    let missing_stmt_policy = DeltaVerifyPolicy {
+        target_root: Some("Noble.Dropin.CryptoParity.X86".to_string()),
+        expected_statement: None,
+        max_wire_bytes: MAX_DELTA_WIRE_BYTES,
+        limits,
+    };
+    let missing_stmt_rep = crosscheck_nld1_delta_with_stage0_c89(
+        &toolchain,
+        tmp.path(),
+        &fixture.x86_nld1,
+        &checkpoint,
+        &missing_stmt_policy,
+    )
+    .expect("run missing-statement NLD1 cross-check");
+    assert!(
+        !missing_stmt_rep.rust_accepted(),
+        "missing expected_statement on standalone NLD1 MUST fail closed"
+    );
+    assert!(missing_stmt_rep
+        .rust_detail()
+        .contains(E_FFI_PACK_STAGE0_POLICY_INVALID));
 
     let mut tampered_nld1 = fixture.x86_nld1.clone();
     let nld1_flip_idx = tampered_nld1.len() - 1;
@@ -497,7 +647,7 @@ fn test2_stage0_c89_freestanding_zero_libc_and_nostd_rust_parity() {
     )
     .expect("run 1-bit tampered NLD1 cross-check");
     assert!(
-        neg_nld1.verdict_parity && !neg_nld1.rust_accepted && !neg_nld1.c89_accepted,
+        neg_nld1.verdict_parity() && !neg_nld1.rust_accepted() && !neg_nld1.c89_accepted(),
         "1-bit tampered NLD1 must be rejected by BOTH kernels: {neg_nld1:?}"
     );
 
@@ -525,8 +675,43 @@ fn test2_stage0_c89_freestanding_zero_libc_and_nostd_rust_parity() {
     )
     .expect("run forged ill-typed CIC cross-check");
     assert!(
-        neg_forged.verdict_parity && !neg_forged.rust_accepted && !neg_forged.c89_accepted,
+        neg_forged.verdict_parity() && !neg_forged.rust_accepted() && !neg_forged.c89_accepted(),
         "forged ill-typed CIC proof must be rejected by BOTH kernels: {neg_forged:?}"
     );
-    assert!(!neg_forged.execution_admitted);
+    assert!(!neg_forged.execution_admitted());
+
+    // 5. NEGATIVE 4 (M5): Symlink work_dir MUST be rejected fail-closed before any write!
+    #[cfg(unix)]
+    {
+        let real_target = TempDirGuard::create("symlink_target");
+        let symlink_parent = TempDirGuard::create("symlink_parent");
+        let symlink_work = symlink_parent.path().join("link_work");
+        symlink(real_target.path(), &symlink_work).expect("create symlink work_dir");
+
+        let build_err = build_and_verify_stage0_c89_verifier(&stage0_dir, &symlink_work)
+            .expect_err("symlink work_dir must fail build_and_verify_stage0_c89_verifier");
+        assert_eq!(build_err.code, E_FFI_PACK_SYMLINK_FORBIDDEN);
+
+        let npkg_err = crosscheck_npkg_v3_with_stage0_c89(
+            &toolchain,
+            &symlink_work,
+            &fixture.npkg_bytes,
+            &checkpoint,
+            &pins,
+            &fixture.expected_statements,
+            limits,
+        )
+        .expect_err("symlink work_dir must fail crosscheck_npkg_v3_with_stage0_c89");
+        assert_eq!(npkg_err.code, E_FFI_PACK_SYMLINK_FORBIDDEN);
+
+        let nld1_err = crosscheck_nld1_delta_with_stage0_c89(
+            &toolchain,
+            &symlink_work,
+            &fixture.x86_nld1,
+            &checkpoint,
+            &policy,
+        )
+        .expect_err("symlink work_dir must fail crosscheck_nld1_delta_with_stage0_c89");
+        assert_eq!(nld1_err.code, E_FFI_PACK_SYMLINK_FORBIDDEN);
+    }
 }

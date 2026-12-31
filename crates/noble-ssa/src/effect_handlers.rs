@@ -31,7 +31,13 @@ pub const EFFECT_LOWERED_NSSA_DOMAIN: &str = "noble-effect-lowered-nssa/v1";
 pub const MAX_EFFECT_IDENT_LEN: usize = 64;
 
 /// Maximum first-order scalar parameter count per effect operation.
-pub const MAX_EFFECT_OP_ARITY: u8 = 6;
+///
+/// Aligned with StoreWorld `call_sw` System V scalar ABI ceiling (`1..=4` args in
+/// `nssa_store_world_ir.rs`).
+pub const MAX_EFFECT_OP_ARITY: u8 = 4;
+
+/// Reserved compiler prefix for synthetic effect-lowering SSA identifiers (e.g., `%__eff_unit`).
+pub const RESERVED_EFFECT_VAR_PREFIX: &str = "__eff_";
 
 /// Maximum total statements permitted in an effectful function or lowered output.
 pub const MAX_EFFECT_STMTS: usize = 4096;
@@ -693,6 +699,14 @@ fn validate_ssa_var(raw: &str) -> Result<String, EffectError> {
         ));
     };
     validate_ascii_ident(stem, "SSA variable")?;
+    if stem.starts_with(RESERVED_EFFECT_VAR_PREFIX) {
+        return Err(EffectError::new(
+            E_EFF_INVALID_IDENT,
+            format!(
+                "SSA variable `{raw}` uses reserved compiler prefix `%{RESERVED_EFFECT_VAR_PREFIX}`"
+            ),
+        ));
+    }
     Ok(raw.to_string())
 }
 
@@ -1031,17 +1045,43 @@ fn parse_single_handler_binding(
     ))
 }
 
+fn split_callee_uses_clause(raw: &str) -> (&str, Option<&str>) {
+    let bytes = raw.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx].is_ascii_whitespace() {
+            let ws_start = idx;
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx = idx.saturating_add(1);
+            }
+            if let Some(after_kw) = raw[idx..].strip_prefix("uses") {
+                let boundary_ok = after_kw.is_empty()
+                    || after_kw
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|b| b.is_ascii_whitespace() || *b == b'{');
+                if boundary_ok {
+                    return (raw[..ws_start].trim(), Some(after_kw.trim()));
+                }
+            }
+        } else {
+            idx = idx.saturating_add(1);
+        }
+    }
+    (raw.trim(), None)
+}
+
 fn parse_callee_target(raw: &str, line_no: usize) -> Result<CalleeTarget, EffectError> {
-    let (target_part, purity) = match raw.split_once("uses") {
-        Some((lhs, uses_tail)) => {
-            let deps = parse_uses_braces(uses_tail.trim(), line_no)?;
+    let (target_part, purity) = match split_callee_uses_clause(raw) {
+        (lhs, Some(uses_tail)) => {
+            let deps = parse_uses_braces(uses_tail, line_no)?;
             if deps.is_empty() {
-                (lhs.trim(), CalleeEffectPurity::Pure)
+                (lhs, CalleeEffectPurity::Pure)
             } else {
-                (lhs.trim(), CalleeEffectPurity::UsesEffects(deps))
+                (lhs, CalleeEffectPurity::UsesEffects(deps))
             }
         }
-        None => (raw, CalleeEffectPurity::Pure),
+        (lhs, None) => (lhs, CalleeEffectPurity::Pure),
     };
     let after_at = target_part.strip_prefix('@').ok_or_else(|| {
         EffectError::new(
@@ -1177,6 +1217,16 @@ fn parse_fn_header(
                 format!("line {line_no}: expected `uses {{ ... }}`, got `{uses_trimmed}`"),
             )
         })?;
+        let boundary_ok = braces
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'{');
+        if !boundary_ok {
+            return Err(EffectError::new(
+                E_EFF_PARSE,
+                format!("line {line_no}: expected `uses {{ ... }}`, got `{uses_trimmed}`"),
+            ));
+        }
         parse_uses_braces(braces.trim(), line_no)?
     };
     Ok((fn_name, params, uses))
@@ -1726,6 +1776,12 @@ fn check_for_stmt(
 ) -> Result<(), EffectError> {
     check_operand_defined(count, defined)?;
     let iter_valid = validate_ssa_var(iter_var)?;
+    if defined.contains(&iter_valid) {
+        return Err(EffectError::new(
+            E_EFF_PARSE,
+            format!("`for` iterator `{iter_valid}` must not shadow an outer variable"),
+        ));
+    }
     if let EffectOperand::Var(count_var) = count {
         if count_var == &iter_valid {
             return Err(EffectError::new(
@@ -2161,6 +2217,53 @@ fn encode_stmt_alpha(
 // Zero-Cost Monomorphized Lowered IR & Sealed Witnesses
 // ============================================================================
 
+/// Explicit StoreWorld `call_sw` argument convention (`1..=4` System V scalar ABI).
+///
+/// StoreWorld `call_sw` strictly requires `1..=4` arguments (`nssa_store_world_ir.rs`).
+/// Zero-argument surface effect operations lower explicitly via [`Self::UnitAbiZeroArg`]
+/// (targeting a 1-arg StoreWorld callee `fn callee(%unit: i64) -> i64` with unit `0`),
+/// keeping source arity (`0`) and StoreWorld ABI arity (`1`) explicitly distinguished in the IR
+/// rather than silently fabricating `"0"` during text rendering.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum CallSwArgs {
+    /// Explicit 1-arg StoreWorld unit-ABI adaptation for a 0-arg surface effect operation.
+    UnitAbiZeroArg,
+    /// Direct `1..=4` scalar arguments matching both surface arity and StoreWorld ABI arity.
+    Direct(Vec<EffectOperand>),
+}
+
+impl CallSwArgs {
+    fn from_effect_args(args: &[EffectOperand]) -> Result<Self, EffectError> {
+        if args.is_empty() {
+            return Ok(Self::UnitAbiZeroArg);
+        }
+        if args.len() > usize::from(MAX_EFFECT_OP_ARITY) {
+            return Err(EffectError::new(
+                E_EFF_ARITY_MISMATCH,
+                format!(
+                    "call_sw passes {} args, exceeding StoreWorld ABI cap {MAX_EFFECT_OP_ARITY}",
+                    args.len()
+                ),
+            ));
+        }
+        Ok(Self::Direct(args.to_vec()))
+    }
+
+    pub fn source_arity(&self) -> usize {
+        match self {
+            Self::UnitAbiZeroArg => 0,
+            Self::Direct(v) => v.len(),
+        }
+    }
+
+    pub fn store_world_abi_arity(&self) -> usize {
+        match self {
+            Self::UnitAbiZeroArg => 1,
+            Self::Direct(v) => v.len(),
+        }
+    }
+}
+
 /// Effect-free lowered statement AST: `EffCall` is unrepresentable by construction.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum LoweredStmt {
@@ -2182,7 +2285,7 @@ pub enum LoweredStmt {
         dst: String,
         callee_name: String,
         callee_hash: CalleeHash,
-        args: Vec<EffectOperand>,
+        args: CallSwArgs,
     },
     IfNz {
         cond: EffectOperand,
@@ -2214,6 +2317,10 @@ pub enum LoweredStmt {
 ///         source_ast_blake3: [0u8; 32],
 ///         handled_effects: BTreeSet::new(),
 ///         bound_ops: BTreeMap::new(),
+///         bound_op_callees: BTreeMap::new(),
+///         inlined_ops: BTreeSet::new(),
+///         unit_abi_adapted_ops: BTreeSet::new(),
+///         has_synthetic_unit_param: false,
 ///         lowered_body: Vec::new(),
 ///         rendered_nssa: String::new(),
 ///         lowered_nssa_blake3: [0u8; 32],
@@ -2231,6 +2338,10 @@ pub struct MonomorphizedEffectProgram {
     source_ast_blake3: [u8; 32],
     handled_effects: BTreeSet<EffectIdent>,
     bound_ops: BTreeMap<(EffectIdent, String), CalleeHash>,
+    bound_op_callees: BTreeMap<(EffectIdent, String), String>,
+    inlined_ops: BTreeSet<(EffectIdent, String)>,
+    unit_abi_adapted_ops: BTreeSet<(EffectIdent, String)>,
+    has_synthetic_unit_param: bool,
     lowered_body: Vec<LoweredStmt>,
     rendered_nssa: String,
     lowered_nssa_blake3: [u8; 32],
@@ -2282,6 +2393,16 @@ impl MonomorphizedEffectProgram {
 
     pub fn bound_ops(&self) -> &BTreeMap<(EffectIdent, String), CalleeHash> {
         &self.bound_ops
+    }
+
+    /// 0-arg effect operations explicitly adapted to StoreWorld's 1-arg unit-parameter ABI (`call_sw @callee#<hex>(0)`).
+    pub fn unit_abi_adapted_ops(&self) -> &BTreeSet<(EffectIdent, String)> {
+        &self.unit_abi_adapted_ops
+    }
+
+    /// `true` iff the 0-param surface function received the synthetic `%__eff_unit: i64` parameter for StoreWorld ABI compliance.
+    pub const fn has_synthetic_unit_param(&self) -> bool {
+        self.has_synthetic_unit_param
     }
 
     pub fn lowered_body(&self) -> &[LoweredStmt] {
@@ -2417,13 +2538,17 @@ pub fn monomorphize_effectful_fn(
         total_stmts: 0,
         static_call_sw: 0,
         inlined_mocks: 0,
+        inlined_ops: BTreeSet::new(),
+        unit_abi_adapted_ops: BTreeSet::new(),
     };
     let lowered_body = lower_stmts(&fn_def.body, handlers, &mut counts)?;
+    let has_synthetic_unit_param = fn_def.params.is_empty();
     let rendered_nssa =
         render_store_world_nssa(&fn_def.name, &fn_def.params, &lowered_body, &fn_def.ret_var);
     let lowered_nssa_blake3 =
         blake3_domain_32(EFFECT_LOWERED_NSSA_DOMAIN, rendered_nssa.as_bytes());
     let bound_ops = collect_bound_ops(&handled_effects, handlers)?;
+    let bound_op_callees = collect_bound_op_callees(&handled_effects, handlers)?;
     let monomorph_blake3 = compute_monomorph_blake3(
         &source_ast_blake3,
         &fn_def.uses,
@@ -2438,6 +2563,10 @@ pub fn monomorphize_effectful_fn(
         source_ast_blake3,
         handled_effects,
         bound_ops,
+        bound_op_callees,
+        inlined_ops: counts.inlined_ops,
+        unit_abi_adapted_ops: counts.unit_abi_adapted_ops,
+        has_synthetic_unit_param,
         lowered_body,
         rendered_nssa,
         lowered_nssa_blake3,
@@ -2460,6 +2589,8 @@ struct LowerCounts {
     total_stmts: usize,
     static_call_sw: usize,
     inlined_mocks: usize,
+    inlined_ops: BTreeSet<(EffectIdent, String)>,
+    unit_abi_adapted_ops: BTreeSet<(EffectIdent, String)>,
 }
 
 impl LowerCounts {
@@ -2558,14 +2689,21 @@ fn lower_eff_call(
     })?;
     if let Some(mock) = target.inline_mock {
         counts.inlined_mocks = counts.inlined_mocks.saturating_add(1);
+        let _ = counts.inlined_ops.insert((effect.clone(), op.to_string()));
         return lower_inline_mock(dst, mock, args);
+    }
+    let abi_args = CallSwArgs::from_effect_args(args)?;
+    if matches!(abi_args, CallSwArgs::UnitAbiZeroArg) {
+        let _ = counts
+            .unit_abi_adapted_ops
+            .insert((effect.clone(), op.to_string()));
     }
     counts.static_call_sw = counts.static_call_sw.saturating_add(1);
     Ok(LoweredStmt::CallSw {
         dst: dst.to_string(),
         callee_name: target.callee_name.clone(),
         callee_hash: target.callee_hash,
-        args: args.to_vec(),
+        args: abi_args,
     })
 }
 
@@ -2645,6 +2783,25 @@ fn collect_bound_ops(
         }
     }
     Ok(bound)
+}
+
+fn collect_bound_op_callees(
+    handled_effects: &BTreeSet<EffectIdent>,
+    handlers: &HandlerSet,
+) -> Result<BTreeMap<(EffectIdent, String), String>, EffectError> {
+    let mut callees = BTreeMap::new();
+    for eff in handled_effects {
+        let binding = handlers.get(eff).ok_or_else(|| {
+            EffectError::new(
+                E_EFF_UNHANDLED_EFFECT,
+                format!("missing handler for `{eff}`"),
+            )
+        })?;
+        for (op_name, target) in &binding.op_impls {
+            let _ = callees.insert((eff.clone(), op_name.clone()), target.callee_name.clone());
+        }
+    }
+    Ok(callees)
 }
 
 fn compute_monomorph_blake3(
@@ -2786,13 +2943,13 @@ fn render_lowered_stmts(stmts: &[LoweredStmt], indent: usize, out: &mut String) 
                 callee_hash,
                 args,
             } => {
-                let args_rendered = if args.is_empty() {
-                    "0".to_string()
-                } else {
-                    args.iter()
+                let args_rendered = match args {
+                    CallSwArgs::UnitAbiZeroArg => "0".to_string(),
+                    CallSwArgs::Direct(operands) => operands
+                        .iter()
                         .map(render_operand)
                         .collect::<Vec<String>>()
-                        .join(", ")
+                        .join(", "),
                 };
                 out.push_str(&format!(
                     "{pad}{dst} = call_sw @{callee_name}#{}({args_rendered})\n",
@@ -3056,9 +3213,20 @@ fn eval_effect_stmts(
                 body,
             } => {
                 let trips = eval_loop_count(count, env)?;
+                let prev_iter = env.get(iter_var).copied();
+                let pre_keys: BTreeSet<String> = env.keys().cloned().collect();
                 for i in 0..trips {
                     let _ = env.insert(iter_var.clone(), i);
                     eval_effect_stmts(body, env, table, world, steps)?;
+                }
+                env.retain(|k, _| pre_keys.contains(k));
+                match prev_iter {
+                    Some(prev) => {
+                        let _ = env.insert(iter_var.clone(), prev);
+                    }
+                    None => {
+                        let _ = env.remove(iter_var);
+                    }
                 }
             }
         }
@@ -3169,9 +3337,20 @@ fn eval_lowered_stmts(
                 body,
             } => {
                 let trips = eval_loop_count(count, env)?;
+                let prev_iter = env.get(iter_var).copied();
+                let pre_keys: BTreeSet<String> = env.keys().cloned().collect();
                 for i in 0..trips {
                     let _ = env.insert(iter_var.clone(), i);
                     eval_lowered_stmts(body, env, table, world, steps)?;
+                }
+                env.retain(|k, _| pre_keys.contains(k));
+                match prev_iter {
+                    Some(prev) => {
+                        let _ = env.insert(iter_var.clone(), prev);
+                    }
+                    None => {
+                        let _ = env.remove(iter_var);
+                    }
                 }
             }
         }
@@ -3183,12 +3362,15 @@ fn eval_lowered_call_sw(
     dst: &str,
     callee_name: &str,
     callee_hash: CalleeHash,
-    args: &[EffectOperand],
+    args: &CallSwArgs,
     env: &mut BTreeMap<String, u64>,
     table: &MockHandlerTable,
     world: &mut MockWorldState,
 ) -> Result<(), EffectError> {
-    let eval_args = eval_operands(args, env)?;
+    let eval_args = match args {
+        CallSwArgs::UnitAbiZeroArg => Vec::new(),
+        CallSwArgs::Direct(operands) => eval_operands(operands, env)?,
+    };
     let behavior = table
         .by_callee_hash
         .get(&callee_hash)
@@ -3230,7 +3412,8 @@ fn eval_loop_count(count: &EffectOperand, env: &BTreeMap<String, u64>) -> Result
 }
 
 /// Evaluate BOTH the source `EffectfulFn` and its monomorphized `MonomorphizedEffectProgram`
-/// from identical initial worlds, failing closed if return value or final world state diverges.
+/// from identical initial worlds, failing closed if return value, final world state, or the
+/// observable effect call log (order, mapped callee, arguments, results) diverges.
 pub fn verify_lowered_eval_parity(
     registry: &EffectRegistry,
     fn_def: &EffectfulFn,
@@ -3239,6 +3422,7 @@ pub fn verify_lowered_eval_parity(
     table: &MockHandlerTable,
     initial_world: &MockWorldState,
 ) -> Result<(u64, MockWorldState), EffectError> {
+    let initial_log_len = initial_world.call_log.len();
     let mut src_world = initial_world.clone();
     let src_ret = eval_with_handler_table(registry, fn_def, args, table, &mut src_world)?;
     let mut lowered_world = initial_world.clone();
@@ -3255,7 +3439,70 @@ pub fn verify_lowered_eval_parity(
             "source vs lowered MockWorldState diverged",
         ));
     }
+    verify_call_log_parity(
+        prog,
+        src_world.call_log.get(initial_log_len..).unwrap_or(&[]),
+        lowered_world.call_log.get(initial_log_len..).unwrap_or(&[]),
+    )?;
     Ok((src_ret, lowered_world))
+}
+
+fn verify_call_log_parity(
+    prog: &MonomorphizedEffectProgram,
+    src_log: &[MockCallRecord],
+    lowered_log: &[MockCallRecord],
+) -> Result<(), EffectError> {
+    let inlined_labels: BTreeSet<String> = prog
+        .inlined_ops
+        .iter()
+        .map(|(eff, op)| format!("{eff}.{op}"))
+        .collect();
+    let expected_src: Vec<&MockCallRecord> = src_log
+        .iter()
+        .filter(|rec| !inlined_labels.contains(&rec.label))
+        .collect();
+    if expected_src.len() != lowered_log.len() {
+        return Err(EffectError::new(
+            E_EFF_EVAL_FAULT,
+            format!(
+                "source vs lowered call_log length mismatch: {} != {}",
+                expected_src.len(),
+                lowered_log.len()
+            ),
+        ));
+    }
+    for (idx, (src_rec, low_rec)) in expected_src.iter().zip(lowered_log.iter()).enumerate() {
+        let Some((eff_str, op_str)) = src_rec.label.split_once('.') else {
+            return Err(EffectError::new(
+                E_EFF_EVAL_FAULT,
+                format!("malformed source call_log label `{}` at index {idx}", src_rec.label),
+            ));
+        };
+        let eff_id = EffectIdent::parse(eff_str)?;
+        let expected_callee = prog
+            .bound_op_callees
+            .get(&(eff_id, op_str.to_string()))
+            .map(|c| format!("@{c}"));
+        if expected_callee.as_deref() != Some(low_rec.label.as_str()) {
+            return Err(EffectError::new(
+                E_EFF_EVAL_FAULT,
+                format!(
+                    "call_log mismatch at index {idx}: source `{}` expected callee {:?}, lowered invoked `{}`",
+                    src_rec.label, expected_callee, low_rec.label
+                ),
+            ));
+        }
+        if src_rec.args != low_rec.args || src_rec.result != low_rec.result {
+            return Err(EffectError::new(
+                E_EFF_EVAL_FAULT,
+                format!(
+                    "call_log args/result mismatch at index {idx} for `{}` vs `{}`",
+                    src_rec.label, low_rec.label
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn bump_eval_step(steps: &mut usize) -> Result<(), EffectError> {

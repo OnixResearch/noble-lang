@@ -1828,24 +1828,43 @@ pub fn lookup_subgraph_proof<S: SlotStoragePort>(
 
 /// Closed admission provenance tier persisted on every [`ParetoCandidate`].
 ///
-/// Mirrors [`StoreCasNode::is_proof_admitted`]:
-/// - [`Self::ProofAdmitted`] (`1`) is constructible ONLY via
-///   [`AdmittedParetoCandidate::from_npkg_v3_admitted`] from a live [`NpkgV3Admitted`] witness.
-/// - [`Self::StructuralUnadmitted`] (`0`) is constructible ONLY via
-///   [`ParetoCandidate::from_store_cas_node_unadmitted`] and is NEVER returned by
+/// Strict provenance lattice (`StructuralUnadmitted < IntegrityAdmitted < ProofAdmitted`):
+/// - [`Self::ProofAdmitted`] (wire tag `1`, rank `2`) is constructible ONLY via
+///   [`AdmittedParetoCandidate::from_npkg_v3_admitted`] from a live [`NpkgV3Admitted`] witness
+///   with genuine consumer-owned semantic policy.
+/// - [`Self::IntegrityAdmitted`] (wire tag `2`, rank `1`) is constructible ONLY via
+///   [`IntegrityAdmittedParetoCandidate::from_npkg_v3_admitted`] for code-binding-only witnesses
+///   (such as `noble ucm prove --auto`). It strictly loses to [`Self::ProofAdmitted`] in Pareto
+///   dominance and is NEVER returned by [`resolve_pareto_optimal`].
+/// - [`Self::StructuralUnadmitted`] (wire tag `0`, rank `0`) is constructible ONLY via
+///   [`ParetoCandidate::from_store_cas_node_unadmitted`] /
+///   [`ParetoCandidate::from_npkg_v3_entry_unadmitted`] and is NEVER returned by
 ///   [`resolve_pareto_optimal`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum ParetoAdmissionTier {
     StructuralUnadmitted = 0,
     ProofAdmitted = 1,
+    IntegrityAdmitted = 2,
 }
 
 impl ParetoAdmissionTier {
-    /// Canonical single-byte wire tag (`0 = StructuralUnadmitted`, `1 = ProofAdmitted`).
+    /// Canonical single-byte wire tag
+    /// (`0 = StructuralUnadmitted`, `1 = ProofAdmitted`, `2 = IntegrityAdmitted`).
     #[must_use]
     pub const fn tag(self) -> u8 {
         self as u8
+    }
+
+    /// Strict provenance rank used for Pareto dominance ordering:
+    /// `StructuralUnadmitted (0) < IntegrityAdmitted (1) < ProofAdmitted (2)`.
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::StructuralUnadmitted => 0,
+            Self::IntegrityAdmitted => 1,
+            Self::ProofAdmitted => 2,
+        }
     }
 
     /// Decode a canonical wire tag fail-closed.
@@ -1854,14 +1873,23 @@ impl ParetoAdmissionTier {
         match tag {
             0 => Some(Self::StructuralUnadmitted),
             1 => Some(Self::ProofAdmitted),
+            2 => Some(Self::IntegrityAdmitted),
             _ => None,
         }
     }
 
-    /// Returns `true` iff this candidate carries live [`NpkgV3Admitted`] provenance.
+    /// Returns `true` iff this candidate carries full semantic [`ParetoAdmissionTier::ProofAdmitted`]
+    /// provenance (`IntegrityAdmitted` code-binding-only entries return `false`).
     #[must_use]
     pub const fn is_proof_admitted(self) -> bool {
         matches!(self, Self::ProofAdmitted)
+    }
+
+    /// Returns `true` iff this candidate carries code-binding-only
+    /// [`ParetoAdmissionTier::IntegrityAdmitted`] provenance.
+    #[must_use]
+    pub const fn is_integrity_admitted(self) -> bool {
+        matches!(self, Self::IntegrityAdmitted)
     }
 
     /// Stable diagnostic label for receipts and CLI output.
@@ -1869,8 +1897,21 @@ impl ParetoAdmissionTier {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::StructuralUnadmitted => "structural_unadmitted",
+            Self::IntegrityAdmitted => "integrity_admitted",
             Self::ProofAdmitted => "proof_admitted",
         }
+    }
+}
+
+impl PartialOrd for ParetoAdmissionTier {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ParetoAdmissionTier {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.rank().cmp(&other.rank())
     }
 }
 
@@ -2483,12 +2524,102 @@ impl AdmittedParetoCandidate {
     }
 }
 
+/// Sealed code-binding-only Pareto candidate (`ParetoAdmissionTier::IntegrityAdmitted`, strictly
+/// weaker than [`AdmittedParetoCandidate`] / [`ParetoAdmissionTier::ProofAdmitted`]).
+///
+/// Constructible ONLY from a live [`NpkgV3Admitted`] witness; never returned by
+/// [`resolve_pareto_optimal`] and can never dominate or evict a [`ParetoAdmissionTier::ProofAdmitted`]
+/// incumbent.
+///
+/// External callers cannot forge fields (`E0451`):
+/// ```compile_fail,E0451
+/// use noble_store_core::merkle_world::{IntegrityAdmittedParetoCandidate, ParetoCandidate};
+///
+/// fn forge(candidate: ParetoCandidate) -> IntegrityAdmittedParetoCandidate {
+///     IntegrityAdmittedParetoCandidate { candidate }
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntegrityAdmittedParetoCandidate {
+    candidate: ParetoCandidate,
+}
+
+impl IntegrityAdmittedParetoCandidate {
+    /// Mint a code-binding-only [`IntegrityAdmittedParetoCandidate`] from a live [`NpkgV3Admitted`]
+    /// witness and its exact `.npkg` v3 container bytes.
+    pub fn from_npkg_v3_admitted(
+        admitted: &NpkgV3Admitted<'_>,
+        npkg_bytes: &[u8],
+        metrics: ParetoCandidateMetrics,
+    ) -> Result<Self, StoreError> {
+        let view = admitted.view();
+        if !(view.admitted() && view.spec_verified() && view.code_bound() && view.authenticated()) {
+            return Err(world_err(
+                E_MERKLE_WORLD_UNADMITTED_CANDIDATE,
+                "NpkgV3Admitted witness lacks full code-bound admission flags",
+            ));
+        }
+        let parsed = verify_npkg_v3_structural_bytes(npkg_bytes).map_err(|e| {
+            world_err(
+                E_MERKLE_WORLD_INVALID_NPKG,
+                format!("integrity-admitted .npkg v3 structural check failed: {e}"),
+            )
+        })?;
+        let expected = view.structure();
+        verify_npkg_bytes_match_admitted_view(npkg_bytes, &parsed, expected)?;
+        let attrs = derive_npkg_v3_pareto_attrs(expected)?;
+        let spec_id = Blake3Hex32::from_bytes(*expected.spec_id());
+        let npkg_blob_blake3 = Blake3Hex32::of_bytes(npkg_bytes);
+        let proof_blob_blake3 = Blake3Hex32::from_bytes(*expected.proof_table_blake3());
+        let candidate = ParetoCandidate::validated(
+            spec_id,
+            npkg_blob_blake3,
+            proof_blob_blake3,
+            attrs,
+            metrics,
+            ParetoAdmissionTier::IntegrityAdmitted,
+        )?;
+        Ok(Self { candidate })
+    }
+
+    #[must_use]
+    pub const fn candidate(&self) -> &ParetoCandidate {
+        &self.candidate
+    }
+
+    #[must_use]
+    pub fn into_candidate(self) -> ParetoCandidate {
+        self.candidate
+    }
+
+    #[must_use]
+    pub fn isa_tag(&self) -> &str {
+        self.candidate.isa_tag()
+    }
+
+    #[must_use]
+    pub const fn stack_bytes(&self) -> u64 {
+        self.candidate.stack_bytes()
+    }
+
+    #[must_use]
+    pub const fn proof_blob_blake3(&self) -> &Blake3Hex32 {
+        self.candidate.proof_blob_blake3()
+    }
+
+    #[must_use]
+    pub const fn admission_tier(&self) -> ParetoAdmissionTier {
+        self.candidate.admission_tier()
+    }
+}
+
 /// Strict Pareto dominance relation: `a` dominates `b` on the same `(spec_id, isa_tag)` iff
 /// `a` is `<=` in `(step_bound, stack_bytes, code_bytes)` and `>=` in `(ct_level, admission_tier)`
 /// with at least one strict improvement.
 ///
-/// Guarantees a [`ParetoAdmissionTier::StructuralUnadmitted`] candidate can NEVER dominate or
-/// evict a [`ParetoAdmissionTier::ProofAdmitted`] candidate.
+/// Guarantees a [`ParetoAdmissionTier::StructuralUnadmitted`] or
+/// [`ParetoAdmissionTier::IntegrityAdmitted`] candidate can NEVER dominate or evict a
+/// [`ParetoAdmissionTier::ProofAdmitted`] candidate.
 #[must_use]
 pub fn pareto_dominates(a: &ParetoCandidate, b: &ParetoCandidate) -> bool {
     if a.spec_id != b.spec_id || a.isa_tag != b.isa_tag {
@@ -3049,6 +3180,19 @@ pub fn insert_pareto_candidate<S: SlotStoragePort>(
     storage: &mut S,
     pareto_root: Option<&Blake3Hex32>,
     candidate: AdmittedParetoCandidate,
+) -> Result<ParetoCandidateReceipt, StoreError> {
+    insert_pareto_candidate_inner(storage, pareto_root, candidate.into_candidate())
+}
+
+/// Insert a code-binding-only [`IntegrityAdmittedParetoCandidate`]
+/// (`ParetoAdmissionTier::IntegrityAdmitted`) into the Pareto frontier HAMT.
+///
+/// Strictly weaker than [`ParetoAdmissionTier::ProofAdmitted`]: can NEVER dominate or evict a
+/// `ProofAdmitted` incumbent and is NEVER returned by [`resolve_pareto_optimal`].
+pub fn insert_pareto_candidate_integrity_admitted<S: SlotStoragePort>(
+    storage: &mut S,
+    pareto_root: Option<&Blake3Hex32>,
+    candidate: IntegrityAdmittedParetoCandidate,
 ) -> Result<ParetoCandidateReceipt, StoreError> {
     insert_pareto_candidate_inner(storage, pareto_root, candidate.into_candidate())
 }
@@ -3630,22 +3774,34 @@ where
                                 &npkg_bytes,
                                 &proof_bytes,
                             )?;
-                            if cand.is_proof_admitted() {
+                            if cand.is_proof_admitted()
+                                || cand.admission_tier() == ParetoAdmissionTier::IntegrityAdmitted
+                            {
                                 let admitted = verify_remote_npkg(&npkg_bytes)?;
-                                let local_admitted =
+                                let metrics = ParetoCandidateMetrics {
+                                    step_bound: cand.step_bound,
+                                    ct_level: cand.ct_level,
+                                    dep_cut_mask: cand.dep_cut_mask,
+                                };
+                                let local_candidate = if cand.is_proof_admitted() {
                                     AdmittedParetoCandidate::from_npkg_v3_admitted(
                                         &admitted,
                                         &npkg_bytes,
-                                        ParetoCandidateMetrics {
-                                            step_bound: cand.step_bound,
-                                            ct_level: cand.ct_level,
-                                            dep_cut_mask: cand.dep_cut_mask,
-                                        },
-                                    )?;
-                                if local_admitted.candidate() != &cand {
+                                        metrics,
+                                    )?
+                                    .into_candidate()
+                                } else {
+                                    IntegrityAdmittedParetoCandidate::from_npkg_v3_admitted(
+                                        &admitted,
+                                        &npkg_bytes,
+                                        metrics,
+                                    )?
+                                    .into_candidate()
+                                };
+                                if local_candidate != cand {
                                     return Err(world_err(
                                         E_MERKLE_WORLD_ADMITTED_DIGEST_MISMATCH,
-                                        "locally re-admitted AdmittedParetoCandidate disagrees with remote Pareto frontier entry",
+                                        "locally re-admitted Pareto candidate disagrees with remote Pareto frontier entry",
                                     ));
                                 }
                             }

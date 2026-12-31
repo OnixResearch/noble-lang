@@ -333,6 +333,7 @@ pub enum DisjointReason {
     DistinctRoots,
     LeftBeforeRight,
     RightBeforeLeft,
+    EmptySlice,
 }
 
 impl DisjointReason {
@@ -341,6 +342,7 @@ impl DisjointReason {
             Self::DistinctRoots => 1,
             Self::LeftBeforeRight => 2,
             Self::RightBeforeLeft => 3,
+            Self::EmptySlice => 4,
         }
     }
 }
@@ -714,6 +716,12 @@ impl CheckCtx {
     }
 
     fn insert_binding(&mut self, binding: RegionBinding) -> Result<(), LexicalBorrowError> {
+        if !is_valid_ident(&binding.name) {
+            return Err(LexicalBorrowError::new(
+                LexicalBorrowErrorCode::Syntax,
+                format!("invalid binding identifier `{}`", binding.name),
+            ));
+        }
         if self.bindings.len() >= MAX_LEXICAL_BINDINGS {
             return Err(LexicalBorrowError::new(
                 LexicalBorrowErrorCode::LimitExceeded,
@@ -731,6 +739,12 @@ impl CheckCtx {
     }
 
     fn lookup_binding(&self, name: &str) -> Result<&RegionBinding, LexicalBorrowError> {
+        if !is_valid_ident(name) {
+            return Err(LexicalBorrowError::new(
+                LexicalBorrowErrorCode::Syntax,
+                format!("invalid identifier `{name}`"),
+            ));
+        }
         if let Some(binding) = self.bindings.get(name) {
             return Ok(binding);
         }
@@ -868,7 +882,10 @@ fn prove_disjoint_reason(
             format!("slice `{}` end offset overflows u64", b.name),
         )
     })?;
-    if a.len == 0 || b.len == 0 || a_end <= b.rel_offset {
+    if a.len == 0 || b.len == 0 {
+        return Ok(DisjointReason::EmptySlice);
+    }
+    if a_end <= b.rel_offset {
         return Ok(DisjointReason::LeftBeforeRight);
     }
     if b_end <= a.rel_offset {
@@ -1203,6 +1220,12 @@ fn check_borrow_ro(
     body: &[LexicalBorrowStmt],
     depth: usize,
 ) -> Result<(), LexicalBorrowError> {
+    if !is_valid_ident(alias) {
+        return Err(LexicalBorrowError::new(
+            LexicalBorrowErrorCode::Syntax,
+            format!("invalid borrow_ro alias identifier `{alias}`"),
+        ));
+    }
     let next_depth = check_next_depth(depth)?;
     let parent_binding = ctx.lookup_binding(parent)?.clone();
     match parent_binding.ty {
@@ -1307,6 +1330,12 @@ fn check_borrow_mut(
     body: &[LexicalBorrowStmt],
     depth: usize,
 ) -> Result<(), LexicalBorrowError> {
+    if !is_valid_ident(alias) {
+        return Err(LexicalBorrowError::new(
+            LexicalBorrowErrorCode::Syntax,
+            format!("invalid borrow_mut alias identifier `{alias}`"),
+        ));
+    }
     let next_depth = check_next_depth(depth)?;
     let parent_binding = validate_exclusive_borrow_parent(ctx, parent)?;
     if let Some(entry) = ctx.bindings.get_mut(parent) {
@@ -1424,6 +1453,15 @@ fn check_split_subranges_mut(
     spec: SplitSubrangeSpec<'_>,
     depth: usize,
 ) -> Result<(), LexicalBorrowError> {
+    if !is_valid_ident(spec.left) || !is_valid_ident(spec.right) {
+        return Err(LexicalBorrowError::new(
+            LexicalBorrowErrorCode::Syntax,
+            format!(
+                "invalid split_mut alias identifiers (`{}`, `{}`)",
+                spec.left, spec.right
+            ),
+        ));
+    }
     let next_depth = check_next_depth(depth)?;
     if spec.left == spec.right {
         return Err(LexicalBorrowError::new(
@@ -1783,6 +1821,15 @@ pub fn check_and_lower_program(
     }
     check_stmts(&mut ctx, &prog.body, 0)?;
     exit_lexical_scope(&mut ctx, 0)?;
+    if !ctx.saw_return {
+        return Err(LexicalBorrowError::new(
+            LexicalBorrowErrorCode::Syntax,
+            format!(
+                "function `{}` missing required top-level `ret` statement",
+                prog.fn_name
+            ),
+        ));
+    }
     ctx.push_nssa_line("}".to_string())?;
     let lowered_nssa = ctx.nssa_lines.join("\n");
     let digest_blake3 = compute_checked_program_digest(

@@ -6,18 +6,20 @@ use noble_ssa::effect_handlers::{
     check_effectful_fn, compare_handler_swap, compute_effectful_fn_ast_blake3,
     eval_with_handler_table, monomorphize_effectful_fn, monomorphize_with_handlers,
     parse_effect_decls, parse_effect_module, parse_effectful_fn, parse_handler_set,
-    verify_lowered_eval_parity, CalleeEffectPurity, CalleeHash, CalleeTarget, EffectCapKind,
-    EffectDecl, EffectIdent, EffectOpSig, EffectOperand, EffectRegistry, EffectStmt, EffectfulFn,
-    HandlerBinding, HandlerSet, InlineMockExpr, MockHandlerTable, MockOpBehavior, MockWorldState,
-    E_EFF_ARITY_MISMATCH, E_EFF_DEAD_AFTER_RET, E_EFF_HANDLER_CYCLE, E_EFF_HANDLER_DUPLICATE,
-    E_EFF_HANDLER_EXTRA_OP, E_EFF_HANDLER_INCOMPLETE, E_EFF_INVALID_HASH, E_EFF_INVALID_IDENT,
-    E_EFF_MONOMORPH_OVERFLOW, E_EFF_PURE_BY_DEFAULT, E_EFF_TRAILING_SOURCE,
-    E_EFF_UNDECLARED_EFFECT, E_EFF_UNHANDLED_EFFECT, E_EFF_UNINIT_VAR, E_EFF_UNKNOWN_EFFECT,
-    E_EFF_UNKNOWN_OP, MAX_EFFECT_STMTS,
+    verify_lowered_eval_parity, CallSwArgs, CalleeEffectPurity, CalleeHash, CalleeTarget,
+    EffectCapKind, EffectDecl, EffectIdent, EffectOpSig, EffectOperand, EffectRegistry, EffectStmt,
+    EffectfulFn, HandlerBinding, HandlerSet, InlineMockExpr, LoweredStmt, MockHandlerTable,
+    MockOpBehavior, MockWorldState, E_EFF_ARITY_MISMATCH, E_EFF_DEAD_AFTER_RET, E_EFF_EVAL_FAULT,
+    E_EFF_HANDLER_CYCLE, E_EFF_HANDLER_DUPLICATE, E_EFF_HANDLER_EXTRA_OP, E_EFF_HANDLER_INCOMPLETE,
+    E_EFF_INVALID_HASH, E_EFF_INVALID_IDENT, E_EFF_MONOMORPH_OVERFLOW, E_EFF_PARSE,
+    E_EFF_PURE_BY_DEFAULT, E_EFF_TRAILING_SOURCE, E_EFF_UNDECLARED_EFFECT, E_EFF_UNHANDLED_EFFECT,
+    E_EFF_UNINIT_VAR, E_EFF_UNKNOWN_EFFECT, E_EFF_UNKNOWN_OP, MAX_EFFECT_OP_ARITY,
+    MAX_EFFECT_STMTS,
 };
 use noble_ssa::nssa_call_ir::{Blake3Hex, CalleeRegistry};
 use noble_ssa::nssa_store_world_ir::{
-    parse_store_world_ssa, parse_store_world_ssa_with_exact_imports, StoreWorldEntryPre,
+    eval_store_world_ssa, parse_store_world_ssa, parse_store_world_ssa_with_exact_imports,
+    StoreWorldEntryPre,
 };
 use noble_ssa::os_roles::{
     ExactImportCatalog, OwnedEffectSet, ParamContractKind, PermitProductionSpec, PortableSwContract,
@@ -933,4 +935,349 @@ with {{
     .expect("valid callee target");
     assert_eq!(pure_target.callee_name(), "telemetry_emit");
     assert_eq!(EffectOperand::Imm(7), EffectOperand::Imm(7));
+}
+
+#[test]
+fn max_effect_op_arity_aligned_with_store_world_4() {
+    assert_eq!(MAX_EFFECT_OP_ARITY, 4);
+    assert!(EffectOpSig::new("four_args", 4).is_ok());
+    assert_eq!(
+        EffectOpSig::new("five_args", 5).unwrap_err().code(),
+        E_EFF_ARITY_MISMATCH
+    );
+
+    let five_arg_decl = r#"
+effect Wide {
+  op5(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64) -> i64
+}
+"#;
+    assert_eq!(
+        parse_effect_decls(five_arg_decl).unwrap_err().code(),
+        E_EFF_ARITY_MISMATCH
+    );
+
+    let five_param_fn = r#"
+fn too_wide(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64) -> i64 {
+  ret %a
+}
+"#;
+    assert_eq!(
+        parse_effectful_fn(five_param_fn).unwrap_err().code(),
+        E_EFF_ARITY_MISMATCH
+    );
+}
+
+#[test]
+fn callee_names_containing_uses_substring_parse_cleanly() {
+    let h1 = hash_for("compute-uses-count");
+    let h2 = hash_for("abuses-nothing");
+    let h3 = hash_for("uses-with-deps");
+    let src = format!(
+        r#"
+with {{
+  Clock {{
+    now = @compute_uses_count#{}
+  }}
+  Kv {{
+    get = @abuses_nothing#{}
+    put = @compute_uses_with_clock#{} uses {{ Clock }}
+  }}
+}}
+"#,
+        h1.to_hex(),
+        h2.to_hex(),
+        h3.to_hex(),
+    );
+    let hs = parse_handler_set(&src).expect("callee names containing `uses` must parse cleanly");
+    let clock = hs
+        .get(&EffectIdent::parse("Clock").unwrap())
+        .expect("Clock binding");
+    let now_target = clock.op_impls().get("now").expect("now op");
+    assert_eq!(now_target.callee_name(), "compute_uses_count");
+    assert_eq!(now_target.purity(), &CalleeEffectPurity::Pure);
+
+    let kv = hs
+        .get(&EffectIdent::parse("Kv").unwrap())
+        .expect("Kv binding");
+    let get_target = kv.op_impls().get("get").expect("get op");
+    assert_eq!(get_target.callee_name(), "abuses_nothing");
+    assert_eq!(get_target.purity(), &CalleeEffectPurity::Pure);
+
+    let put_target = kv.op_impls().get("put").expect("put op");
+    assert_eq!(put_target.callee_name(), "compute_uses_with_clock");
+    let mut expected_deps = BTreeSet::new();
+    let _ = expected_deps.insert(EffectIdent::parse("Clock").unwrap());
+    assert_eq!(
+        put_target.purity(),
+        &CalleeEffectPurity::UsesEffects(expected_deps)
+    );
+}
+
+#[test]
+fn reserved_eff_prefix_rejected_and_zero_arg_call_sw_explicit_unit_abi() {
+    // Reserved `%__eff_` prefix rejected in params and locals (parser + direct AST).
+    let bad_param = r#"
+fn bad_p(%__eff_unit: i64) -> i64 {
+  ret %__eff_unit
+}
+"#;
+    assert_eq!(
+        parse_effectful_fn(bad_param).unwrap_err().code(),
+        E_EFF_INVALID_IDENT
+    );
+
+    let bad_local = r#"
+fn bad_l() -> i64 {
+  %__eff_unit = const 7
+  ret %__eff_unit
+}
+"#;
+    assert_eq!(
+        parse_effectful_fn(bad_local).unwrap_err().code(),
+        E_EFF_INVALID_IDENT
+    );
+
+    let direct_ast = EffectfulFn {
+        name: "bad_direct".to_string(),
+        params: Vec::new(),
+        uses: BTreeSet::new(),
+        body: vec![EffectStmt::Const {
+            dst: "%__eff_tmp".to_string(),
+            imm: 1,
+        }],
+        ret_var: "%__eff_tmp".to_string(),
+    };
+    assert_eq!(
+        check_effectful_fn(&EffectRegistry::new(), &direct_ast)
+            .unwrap_err()
+            .code(),
+        E_EFF_INVALID_IDENT
+    );
+
+    // 0-param fn calling 0-arg effect op explicitly records synthetic unit param & UnitAbiZeroArg.
+    let (reg, fn_def) = parse_effect_module(
+        r#"
+effect Clock {
+  now() -> i64
+}
+fn read_clock() uses { Clock } -> i64 {
+  %t = eff Clock.now()
+  ret %t
+}
+"#,
+    )
+    .expect("valid 0-param module");
+
+    let builtin_reg = CalleeRegistry::with_builtin_proved_kernels();
+    let clock_stub = parse_store_world_ssa(
+        "fn stub_clock(%u: i64) -> i64 {\n  %t = const 123\n  ret %t\n}\n",
+        &builtin_reg,
+    )
+    .expect("valid clock stub");
+    let mut exact_catalog = ExactImportCatalog::new();
+    let clock_import = exact_catalog
+        .register(
+            "sw_clock_now",
+            &clock_stub,
+            scalar_contract("sw_clock_now", 1),
+            OwnedEffectSet::default(),
+        )
+        .expect("register clock");
+
+    let handlers = parse_handler_set(&format!(
+        "with {{\n  Clock {{\n    now = @sw_clock_now#{}\n  }}\n}}\n",
+        clock_import.to_hex()
+    ))
+    .expect("valid handlers");
+
+    let prog = monomorphize_effectful_fn(&reg, &fn_def, &handlers).expect("monomorphize");
+    assert!(prog.has_synthetic_unit_param());
+    assert!(prog
+        .unit_abi_adapted_ops()
+        .contains(&(EffectIdent::parse("Clock").unwrap(), "now".to_string())));
+    assert!(matches!(
+        prog.lowered_body().first(),
+        Some(LoweredStmt::CallSw {
+            args: CallSwArgs::UnitAbiZeroArg,
+            ..
+        })
+    ));
+    if let Some(LoweredStmt::CallSw { args, .. }) = prog.lowered_body().first() {
+        assert_eq!(args.source_arity(), 0);
+        assert_eq!(args.store_world_abi_arity(), 1);
+    }
+    let parsed_sw = parse_store_world_ssa_with_exact_imports(
+        prog.rendered_nssa(),
+        &builtin_reg,
+        &exact_catalog,
+    )
+    .expect("0-param + 0-arg unit-ABI lowered .nssa must parse cleanly as StoreWorld SSA");
+    assert_eq!(parsed_sw.fn_name(), "read_clock");
+    assert_eq!(parsed_sw.arity(), 1);
+}
+
+#[test]
+fn for_loop_iter_shadowing_rejected_and_zero_trip_parity_matches_store_world() {
+    // Shadowing a parameter as a `for` iterator must be rejected.
+    let shadow_param = parse_effectful_fn(
+        r#"
+fn bad_shadow_param(%i: i64, %n: i64) -> i64 {
+  for %i in 0..%n {
+    %x = add %i, 1
+  }
+  ret %i
+}
+"#,
+    )
+    .expect("parses syntactically");
+    assert_eq!(
+        check_effectful_fn(&EffectRegistry::new(), &shadow_param)
+            .unwrap_err()
+            .code(),
+        E_EFF_PARSE
+    );
+
+    // Shadowing an outer local as a `for` iterator must be rejected.
+    let shadow_local = parse_effectful_fn(
+        r#"
+fn bad_shadow_local(%n: i64) -> i64 {
+  %i = const 99
+  for %i in 0..%n {
+    %x = add %i, 1
+  }
+  ret %i
+}
+"#,
+    )
+    .expect("parses syntactically");
+    assert_eq!(
+        check_effectful_fn(&EffectRegistry::new(), &shadow_local)
+            .unwrap_err()
+            .code(),
+        E_EFF_PARSE
+    );
+
+    // Valid 0-trip and N-trip loops match across surface, lowered, and StoreWorld evaluators.
+    let pure_loop = parse_effectful_fn(
+        r#"
+fn sum_loop(%init: i64, %steps: i64) -> i64 {
+  %acc = copy %init
+  for %i in 0..%steps {
+    %acc = add %acc, %i
+  }
+  ret %acc
+}
+"#,
+    )
+    .expect("valid pure loop");
+    let reg = EffectRegistry::new();
+    let hs = HandlerSet::new();
+    let prog = monomorphize_effectful_fn(&reg, &pure_loop, &hs).expect("monomorphize pure loop");
+    let table = MockHandlerTable::new();
+    let world0 = MockWorldState::new(0);
+
+    let builtin_reg = CalleeRegistry::with_builtin_proved_kernels();
+    let sw_prog =
+        parse_store_world_ssa(prog.rendered_nssa(), &builtin_reg).expect("valid StoreWorld loop");
+
+    for (init, steps, expected) in [(42u64, 0u64, 42u64), (42, 4, 48)] {
+        let (eff_ret, _) = verify_lowered_eval_parity(
+            &reg,
+            &pure_loop,
+            &prog,
+            &[init, steps],
+            &table,
+            &world0,
+        )
+        .expect("surface vs lowered loop parity");
+        assert_eq!(eff_ret, expected);
+
+        let mut mem = BTreeMap::new();
+        let sw_ret = eval_store_world_ssa(&sw_prog, [init, steps, 0, 0], &mut mem)
+            .expect("StoreWorld loop eval");
+        assert_eq!(sw_ret, expected);
+    }
+}
+
+#[test]
+fn verify_lowered_eval_parity_catches_dropped_and_reordered_effect_calls() {
+    let reg = parse_effect_decls(
+        r#"
+effect Clock {
+  now() -> i64
+}
+effect Kv {
+  get(%key: i64) -> i64
+  put(%key: i64, %val: i64) -> i64
+}
+"#,
+    )
+    .expect("valid decls");
+
+    let fn_ab = parse_effectful_fn(
+        r#"
+fn order_ab(%k: i64) uses { Clock, Kv } -> i64 {
+  %t = eff Clock.now()
+  %v = eff Kv.get(%k)
+  %s = add %t, %v
+  ret %s
+}
+"#,
+    )
+    .expect("fn_ab");
+
+    // Reorders Clock.now() and Kv.get(%k) while computing the identical return value & final world!
+    let fn_ba = parse_effectful_fn(
+        r#"
+fn order_ba(%k: i64) uses { Clock, Kv } -> i64 {
+  %v = eff Kv.get(%k)
+  %t = eff Clock.now()
+  %s = add %t, %v
+  ret %s
+}
+"#,
+    )
+    .expect("fn_ba");
+
+    // Drops Clock.now() completely and hardcodes 100 while returning the identical value!
+    let fn_dropped = parse_effectful_fn(
+        r#"
+fn dropped_clock(%k: i64) uses { Clock, Kv } -> i64 {
+  %t = const 100
+  %v = eff Kv.get(%k)
+  %s = add %t, %v
+  ret %s
+}
+"#,
+    )
+    .expect("fn_dropped");
+
+    let handlers = mock_clock_kv_handlers();
+    let prog_ab = monomorphize_effectful_fn(&reg, &fn_ab, &handlers).expect("prog_ab");
+    let prog_ba = monomorphize_effectful_fn(&reg, &fn_ba, &handlers).expect("prog_ba");
+    let prog_dropped =
+        monomorphize_effectful_fn(&reg, &fn_dropped, &handlers).expect("prog_dropped");
+
+    let mut table = MockHandlerTable::new();
+    table.bind_effect_op(EffectIdent::parse("Clock").unwrap(), "now", MockOpBehavior::ClockNow);
+    table.bind_effect_op(EffectIdent::parse("Kv").unwrap(), "get", MockOpBehavior::KvGet);
+    table.bind_effect_op(EffectIdent::parse("Kv").unwrap(), "put", MockOpBehavior::KvPut);
+    table.bind_hashes_from_handlers(&handlers);
+
+    let world = MockWorldState::new(100).with_kv_entry(7, 50);
+
+    let (ok_ret, ok_world) =
+        verify_lowered_eval_parity(&reg, &fn_ab, &prog_ab, &[7], &table, &world)
+            .expect("matching order must pass parity");
+    assert_eq!(ok_ret, 150);
+    assert_eq!(ok_world.call_log.len(), 2);
+
+    let err_reordered = verify_lowered_eval_parity(&reg, &fn_ab, &prog_ba, &[7], &table, &world)
+        .expect_err("reordered effect calls must fail call_log parity");
+    assert_eq!(err_reordered.code(), E_EFF_EVAL_FAULT);
+
+    let err_dropped =
+        verify_lowered_eval_parity(&reg, &fn_ab, &prog_dropped, &[7], &table, &world)
+            .expect_err("dropped effect call must fail call_log parity");
+    assert_eq!(err_dropped.code(), E_EFF_EVAL_FAULT);
 }

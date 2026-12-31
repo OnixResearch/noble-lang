@@ -15,21 +15,25 @@ use noble_embed::spec_hotswap::{
     E_SPEC_HOTSWAP_SPEC_ID_MISMATCH, E_SPEC_HOTSWAP_STACK_WIDENED,
 };
 use noble_iroh_store::bao_stream_verify::encode_bao_stream;
+use noble_iroh_store::iroh_transport::TransportBindProfile;
 use noble_iroh_store::ucm_remote_compute::{
     admit_and_seal_ucm_npkg_v3_via_spec_handle, cmd_ucm_remote_compute,
-    compute_teleport_ack_digest, execute_deterministic_compute_steps, parse_bao_stream_json,
-    send_raw_teleport_request_over_quic, send_raw_teleport_request_over_quic_with_key,
-    validate_loopback_peer_addr, BaseCheckpointRef, ContinuationBinding, ContinuationIsaTag,
+    compute_pure_eval_input_digest, compute_pure_eval_output_digest, compute_teleport_ack_digest,
+    execute_deterministic_compute_steps, parse_bao_stream_json, send_raw_teleport_request_over_quic,
+    send_raw_teleport_request_over_quic_with_key, ucm_compute_eval_over_quic_with_profile,
+    validate_loopback_peer_addr, verify_remote_eval_response, BaseCheckpointRef,
+    ComputeEvalClientRequest, ComputeWireResponse, ContinuationBinding, ContinuationIsaTag,
     ExpectedComputeBackend, IrohUcmComputePeer, LinearContinuationTable, LinearContinuationToken,
     OwnedRemoteComputeAuth, OwnedRemoteComputePolicy, TeleportAckDigestInputs,
     UcmComputeWireRequest, COMPUTE_REQ_KIND_TELEPORT, COMPUTE_RESP_STATUS_OK,
-    E_COMPUTE_FUEL_EXCEEDED, E_COMPUTE_NON_LOOPBACK_PEER, E_COMPUTE_PEER_UNAUTHORIZED,
-    E_COMPUTE_POLICY_MISMATCH, E_COMPUTE_WIRE_LIMIT_EXCEEDED, E_CONT_ALREADY_CONSUMED,
-    E_CONT_CAPACITY_EXCEEDED, E_CONT_STEP_REGRESSION, E_CONT_TAMPERED, LINEAR_CONT_MAGIC,
-    LINEAR_CONT_TOKEN_BYTES, MAX_CLI_PEER_ADDR_JSON_BYTES, MAX_COMPUTE_WIRE_RESP_BYTES,
-    MAX_TRACKED_CONTINUATIONS, NOBLE_UCM_COMPUTE_ALPN, REMOTE_COMPUTE_STEP_TRANSITION_KIND,
-    REMOTE_COMPUTE_WX_BACKEND,
+    DEFAULT_COMPUTE_ISA_TAG, E_COMPUTE_FUEL_EXCEEDED, E_COMPUTE_NON_LOOPBACK_PEER,
+    E_COMPUTE_PEER_UNAUTHORIZED, E_COMPUTE_POLICY_MISMATCH, E_COMPUTE_REMOTE_TAMPER,
+    E_COMPUTE_WIRE_LIMIT_EXCEEDED, E_CONT_ALREADY_CONSUMED, E_CONT_CAPACITY_EXCEEDED,
+    E_CONT_STEP_REGRESSION, E_CONT_TAMPERED, LINEAR_CONT_MAGIC, LINEAR_CONT_TOKEN_BYTES,
+    MAX_CLI_PEER_ADDR_JSON_BYTES, MAX_COMPUTE_WIRE_RESP_BYTES, MAX_TRACKED_CONTINUATIONS,
+    NOBLE_UCM_COMPUTE_ALPN, REMOTE_COMPUTE_STEP_TRANSITION_KIND, REMOTE_COMPUTE_WX_BACKEND,
 };
+use noble_store_core::core::Blake3Hex32;
 use noble_store_core::nsto_subtype_edges::parse_canonical_refined_type;
 use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
 use noble_verify_core::npkg_v3_core::{
@@ -1563,4 +1567,120 @@ async fn test7_pre_burn_regression_fuel_capacity_dup_json_bao_cap_and_non_wideni
         err_cap_resume.contains(E_CONT_CAPACITY_EXCEEDED),
         "expected {E_CONT_CAPACITY_EXCEEDED}, got: {err_cap_resume}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn l3_remote_eval_client_rejects_unverified_cache_hit_without_return_value() {
+    let dag_root = Blake3Hex32::of_bytes(b"dag:l3_forged_cache_hit");
+    let forged_digest = Blake3Hex32::of_bytes(b"forged:arbitrary_output_digest");
+    let req = ComputeEvalClientRequest {
+        branch: "main".to_string(),
+        selector: "math.add".to_string(),
+        args: vec![19, 23],
+        isa_tag: DEFAULT_COMPUTE_ISA_TAG.to_string(),
+    };
+
+    // 1. Direct verification: cache_hit=true with return_value=None and arbitrary output_digest
+    //    MUST fail closed with E_COMPUTE_REMOTE_TAMPER!
+    let forged_none_resp = ComputeWireResponse::EvalResult {
+        ok: true,
+        cache_hit: true,
+        cache_written: false,
+        output_digest: forged_digest.to_hex(),
+        return_value: None,
+        step_count: 3,
+        dag_root: dag_root.to_hex(),
+        cache_root: Some(Blake3Hex32::of_bytes(b"cache:root").to_hex()),
+        execution_admitted: false,
+    };
+    let err_none = verify_remote_eval_response(&req, forged_none_resp.clone())
+        .expect_err("cache_hit=true with return_value=None MUST fail closed");
+    assert!(
+        err_none.contains(E_COMPUTE_REMOTE_TAMPER),
+        "expected {E_COMPUTE_REMOTE_TAMPER}, got: {err_none}"
+    );
+
+    // 2. Direct verification: cache_hit=true with return_value=Some(42) but forged output_digest
+    //    MUST also fail closed with E_COMPUTE_REMOTE_TAMPER!
+    let forged_digest_resp = ComputeWireResponse::EvalResult {
+        ok: true,
+        cache_hit: true,
+        cache_written: false,
+        output_digest: forged_digest.to_hex(),
+        return_value: Some(42),
+        step_count: 3,
+        dag_root: dag_root.to_hex(),
+        cache_root: Some(Blake3Hex32::of_bytes(b"cache:root").to_hex()),
+        execution_admitted: false,
+    };
+    let err_bad_digest = verify_remote_eval_response(&req, forged_digest_resp)
+        .expect_err("cache_hit=true with mismatched output_digest MUST fail closed");
+    assert!(
+        err_bad_digest.contains(E_COMPUTE_REMOTE_TAMPER),
+        "expected {E_COMPUTE_REMOTE_TAMPER}, got: {err_bad_digest}"
+    );
+
+    // 3. Positive control: cache_hit=true with matching return_value and recomputed output_digest succeeds.
+    let input_digest = compute_pure_eval_input_digest(&req.args);
+    let valid_digest = compute_pure_eval_output_digest(&dag_root, &input_digest, 42, 3);
+    let valid_hit_resp = ComputeWireResponse::EvalResult {
+        ok: true,
+        cache_hit: true,
+        cache_written: false,
+        output_digest: valid_digest.to_hex(),
+        return_value: Some(42),
+        step_count: 3,
+        dag_root: dag_root.to_hex(),
+        cache_root: Some(Blake3Hex32::of_bytes(b"cache:root").to_hex()),
+        execution_admitted: false,
+    };
+    let ok_rep = verify_remote_eval_response(&req, valid_hit_resp)
+        .expect("verified cache_hit=true with matching return_value must succeed");
+    assert!(ok_rep.cache_hit);
+    assert_eq!(ok_rep.return_value, Some(42));
+
+    // 4. Live QUIC rogue peer sending `cache_hit: true, return_value: None, output_digest: "<forged>"`
+    //    MUST be rejected fail-closed by `ucm_compute_eval_over_quic_with_profile`!
+    let rogue_ep = Endpoint::builder(presets::Minimal)
+        .alpns(vec![NOBLE_UCM_COMPUTE_ALPN.to_vec()])
+        .clear_ip_transports()
+        .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .expect("bind rogue loopback")
+        .bind()
+        .await
+        .expect("spawn rogue endpoint");
+    let rogue_addr = rogue_ep.addr();
+    let rogue_task = tokio::spawn({
+        let ep = rogue_ep.clone();
+        async move {
+            let incoming = ep.accept().await.expect("accept rogue incoming");
+            let conn = incoming.await.expect("establish rogue conn");
+            let (mut send, mut recv) = conn.accept_bi().await.expect("accept bi stream");
+            let _ = recv.read_to_end(64 * 1024).await.expect("read request");
+            let body = serde_json::to_vec(&forged_none_resp).expect("serialize forged resp");
+            let mut frame = Vec::with_capacity(5 + body.len());
+            frame.push(COMPUTE_RESP_STATUS_OK);
+            frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&body);
+            send.write_all(&frame).await.expect("write forged frame");
+            send.finish().expect("finish send");
+            let _ = send.stopped().await;
+        }
+    });
+
+    let quic_err = ucm_compute_eval_over_quic_with_profile(
+        rogue_addr,
+        None,
+        &TransportBindProfile::LoopbackOnly,
+        req,
+    )
+    .await
+    .expect_err("live rogue peer forged cache_hit=true return_value=None MUST fail closed");
+    assert!(
+        quic_err.contains(E_COMPUTE_REMOTE_TAMPER),
+        "expected {E_COMPUTE_REMOTE_TAMPER}, got: {quic_err}"
+    );
+
+    let _ = rogue_task.await;
+    rogue_ep.close().await;
 }

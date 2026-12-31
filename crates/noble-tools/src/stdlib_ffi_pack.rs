@@ -20,11 +20,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt::{self, Write as _};
-use std::fs;
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write as _};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use noble_lower::adler32_avx512::emit_adler32_avx512_text;
 use noble_lower::blake3_superopt_x86::{
@@ -39,6 +42,9 @@ use noble_lower::literal_find_avx512::{
     LITERAL_FIND_AVX512_STACK_BOUND_BYTES,
 };
 use noble_lower::store_world_superopt::compile_store_world_ssa_superopt;
+#[cfg(unix)]
+use noble_store_core::fs_slot::o_nofollow_flag;
+use noble_store_core::fs_slot::verify_existing_dir_no_symlinks;
 use noble_verify_core::binary_delta_export::MAX_DELTA_WIRE_BYTES;
 use noble_verify_core::lean_kernel_nostd::{
     BaseEnvCheckpoint, DeltaVerifyPolicy, KernelCheckLimits,
@@ -125,6 +131,7 @@ pub const E_FFI_PACK_INVALID_NPKG_V3: &str = "E_FFI_PACK_INVALID_NPKG_V3";
 pub const E_FFI_PACK_STAGE0_BUILD_FAILED: &str = "E_FFI_PACK_STAGE0_BUILD_FAILED";
 pub const E_FFI_PACK_STAGE0_UNDEF_SYMS: &str = "E_FFI_PACK_STAGE0_UNDEF_SYMS";
 pub const E_FFI_PACK_STAGE0_NM_NOT_FOUND: &str = "E_FFI_PACK_STAGE0_NM_NOT_FOUND";
+pub const E_FFI_PACK_STAGE0_POLICY_INVALID: &str = "E_FFI_PACK_STAGE0_POLICY_INVALID";
 
 /// Typed error returned by FFI pack generation and fail-closed verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -790,20 +797,11 @@ fn build_shared_library(
     emitted: &[EmittedKernel],
 ) -> Result<(PathBuf, Vec<u8>), FfiPackError> {
     let asm_src = render_shared_object_asm(emitted);
-    let tmp_asm = out_dir.join(format!(".noble_ffi_pack_{}.S", std::process::id()));
+    let tmp_asm = write_unique_nofollow_file(out_dir, ".noble_ffi_pack", "S", asm_src.as_bytes())?;
     let so_path = out_dir.join(FFI_PACK_SO_FILENAME);
 
-    fs::write(&tmp_asm, asm_src.as_bytes()).map_err(|e| {
-        FfiPackError::new(
-            E_FFI_PACK_IO,
-            format!(
-                "failed writing temporary assembly `{}`: {e}",
-                tmp_asm.display()
-            ),
-        )
-    })?;
-
-    let link_out = Command::new(compiler)
+    let mut link_cmd = Command::new(compiler);
+    link_cmd
         .env("NIX_HARDENING_ENABLE", "")
         .args([
             "-shared",
@@ -815,9 +813,11 @@ fn build_shared_library(
             "-Wl,-soname,libnoble_verified.so",
             "-o",
         ])
-        .arg(&so_path)
-        .arg(&tmp_asm)
-        .output();
+        .arg(safe_positional_path(&so_path));
+    if compiler_is_clang(compiler) {
+        link_cmd.arg("--");
+    }
+    let link_out = link_cmd.arg(safe_positional_path(&tmp_asm)).output();
 
     let _ = fs::remove_file(&tmp_asm);
 
@@ -2317,26 +2317,357 @@ pub fn verify_dropin_keyless_ffi_manifest(
     verify_dropin_manifest_against_view(&view, manifest)
 }
 
-/// Compiled freestanding ISO C89 `stage0_cic.c` / `nld1_stage0_check` verifier bundle.
-#[derive(Clone, Debug)]
-pub struct Stage0C89Toolchain {
-    pub compiler: String,
-    pub freestanding_obj_path: PathBuf,
-    pub verifier_bin_path: PathBuf,
-    pub freestanding_zero_libc_verified: bool,
+/// Mandatory cryptographic `.npkg` v3 identity pins enforced symmetrically by BOTH Rust
+/// `NoStdLeanKernel` and freestanding ISO C89 `nld1_stage0_check npkg --pin-spec --pin-exec
+/// --pin-artifact`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stage0NpkgPins {
+    pub spec_id: [u8; 32],
+    pub exec_text_blake3: [u8; 32],
+    pub artifact_blake3: [u8; 32],
 }
 
-/// Result of 2-way cross-checking Verus-Rust `NoStdLeanKernel` vs ISO C89 `stage0_cic.c`.
+impl Stage0NpkgPins {
+    /// Derive the exact `(spec_id, exec_text_blake3, artifact_blake3)` pins from a structurally
+    /// valid `.npkg` v3 container.
+    pub fn from_npkg_v3_bytes(npkg_bytes: &[u8]) -> Result<Self, FfiPackError> {
+        let view = verify_npkg_v3_structural_bytes(npkg_bytes).map_err(|e| {
+            FfiPackError::new(
+                E_FFI_PACK_INVALID_NPKG_V3,
+                format!("cannot derive Stage0NpkgPins from invalid .npkg v3: {e}"),
+            )
+        })?;
+        Ok(Self {
+            spec_id: *view.spec_id(),
+            exec_text_blake3: *view.exec_text_blake3(),
+            artifact_blake3: *view.artifact_blake3(),
+        })
+    }
+}
+
+/// Sealed, non-forgeable handle for a compiled freestanding ISO C89 `stage0_cic.c` /
+/// `nld1_stage0_check` verifier bundle (`ZERO` `pub` fields, `ZERO` `Deserialize`, `ZERO` `Default`).
+///
+/// Constructible ONLY via [`build_and_verify_stage0_c89_verifier`].
+///
+/// External callers cannot forge struct fields (`E0451`):
+/// ```compile_fail,E0451
+/// use std::path::PathBuf;
+/// use noble_tools::stdlib_ffi_pack::Stage0C89Toolchain;
+///
+/// fn forge() -> Stage0C89Toolchain {
+///     Stage0C89Toolchain {
+///         compiler: String::from("clang"),
+///         freestanding_obj_path: PathBuf::from("/tmp/fake.o"),
+///         verifier_bin_path: PathBuf::from("/tmp/fake"),
+///         freestanding_zero_libc_verified: true,
+///     }
+/// }
+/// ```
+#[derive(Clone, Debug)]
+pub struct Stage0C89Toolchain {
+    compiler: String,
+    freestanding_obj_path: PathBuf,
+    verifier_bin_path: PathBuf,
+    freestanding_zero_libc_verified: bool,
+}
+
+impl Stage0C89Toolchain {
+    #[must_use]
+    pub fn compiler(&self) -> &str {
+        &self.compiler
+    }
+
+    #[must_use]
+    pub fn freestanding_obj_path(&self) -> &Path {
+        &self.freestanding_obj_path
+    }
+
+    #[must_use]
+    pub fn verifier_bin_path(&self) -> &Path {
+        &self.verifier_bin_path
+    }
+
+    #[must_use]
+    pub const fn freestanding_zero_libc_verified(&self) -> bool {
+        self.freestanding_zero_libc_verified
+    }
+}
+
+/// Sealed, non-forgeable result of 2-way cross-checking Verus-Rust `NoStdLeanKernel` vs ISO C89
+/// `stage0_cic.c` (`ZERO` `pub` fields, `ZERO` `Deserialize`, `ZERO` `Default`).
+///
+/// Constructible ONLY via [`crosscheck_npkg_v3_with_stage0_c89`] or
+/// [`crosscheck_nld1_delta_with_stage0_c89`].
+///
+/// External callers cannot forge struct fields (`E0451`):
+/// ```compile_fail,E0451
+/// use noble_tools::stdlib_ffi_pack::Stage0CrossCheckReport;
+///
+/// fn forge() -> Stage0CrossCheckReport {
+///     Stage0CrossCheckReport {
+///         rust_accepted: true,
+///         c89_accepted: true,
+///         verdict_parity: true,
+///         freestanding_zero_libc_verified: true,
+///         symbols_checked: 1,
+///         rust_detail: String::new(),
+///         c89_detail: String::new(),
+///         execution_admitted: false,
+///     }
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stage0CrossCheckReport {
-    pub rust_accepted: bool,
-    pub c89_accepted: bool,
-    pub verdict_parity: bool,
-    pub freestanding_zero_libc_verified: bool,
-    pub symbols_checked: usize,
-    pub rust_detail: String,
-    pub c89_detail: String,
-    pub execution_admitted: bool,
+    rust_accepted: bool,
+    c89_accepted: bool,
+    verdict_parity: bool,
+    freestanding_zero_libc_verified: bool,
+    symbols_checked: usize,
+    rust_detail: String,
+    c89_detail: String,
+    execution_admitted: bool,
+}
+
+impl Stage0CrossCheckReport {
+    #[must_use]
+    pub const fn rust_accepted(&self) -> bool {
+        self.rust_accepted
+    }
+
+    #[must_use]
+    pub const fn c89_accepted(&self) -> bool {
+        self.c89_accepted
+    }
+
+    #[must_use]
+    pub const fn verdict_parity(&self) -> bool {
+        self.verdict_parity
+    }
+
+    #[must_use]
+    pub const fn freestanding_zero_libc_verified(&self) -> bool {
+        self.freestanding_zero_libc_verified
+    }
+
+    #[must_use]
+    pub const fn symbols_checked(&self) -> usize {
+        self.symbols_checked
+    }
+
+    #[must_use]
+    pub fn rust_detail(&self) -> &str {
+        &self.rust_detail
+    }
+
+    #[must_use]
+    pub fn c89_detail(&self) -> &str {
+        &self.c89_detail
+    }
+
+    #[must_use]
+    pub const fn execution_admitted(&self) -> bool {
+        self.execution_admitted
+    }
+}
+
+fn ensure_private_stage0_work_dir(
+    work_dir: &Path,
+    create_if_missing: bool,
+) -> Result<(), FfiPackError> {
+    if work_dir.as_os_str().is_empty() {
+        return Err(FfiPackError::new(
+            E_FFI_PACK_PATH_TRAVERSAL,
+            "stage0 work_dir path must not be empty",
+        ));
+    }
+    if work_dir
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(FfiPackError::new(
+            E_FFI_PACK_PATH_TRAVERSAL,
+            format!(
+                "stage0 work_dir `{}` must not contain `..` traversal components",
+                work_dir.display()
+            ),
+        ));
+    }
+    match fs::symlink_metadata(work_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(FfiPackError::new(
+                    E_FFI_PACK_SYMLINK_FORBIDDEN,
+                    format!(
+                        "stage0 work_dir `{}` is a symlink (forbidden)",
+                        work_dir.display()
+                    ),
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(FfiPackError::new(
+                    E_FFI_PACK_SYMLINK_FORBIDDEN,
+                    format!(
+                        "stage0 work_dir `{}` is not a regular directory",
+                        work_dir.display()
+                    ),
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && create_if_missing => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                builder.mode(0o700);
+            }
+            builder.create(work_dir).map_err(|err| {
+                FfiPackError::new(
+                    E_FFI_PACK_IO,
+                    format!(
+                        "failed creating stage0 work_dir `{}`: {err}",
+                        work_dir.display()
+                    ),
+                )
+            })?;
+        }
+        Err(e) => {
+            return Err(FfiPackError::new(
+                E_FFI_PACK_IO,
+                format!(
+                    "failed inspecting stage0 work_dir `{}`: {e}",
+                    work_dir.display()
+                ),
+            ));
+        }
+    }
+    verify_existing_dir_no_symlinks(work_dir).map_err(|e| {
+        FfiPackError::new(
+            E_FFI_PACK_SYMLINK_FORBIDDEN,
+            format!(
+                "stage0 work_dir `{}` failed symlink-free directory audit: {e}",
+                work_dir.display()
+            ),
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        let meta_before = fs::symlink_metadata(work_dir).map_err(|e| {
+            FfiPackError::new(
+                E_FFI_PACK_IO,
+                format!(
+                    "failed inspecting stage0 work_dir `{}` metadata: {e}",
+                    work_dir.display()
+                ),
+            )
+        })?;
+        if meta_before.file_type().is_symlink() || !meta_before.file_type().is_dir() {
+            return Err(FfiPackError::new(
+                E_FFI_PACK_SYMLINK_FORBIDDEN,
+                format!(
+                    "stage0 work_dir `{}` changed to symlink or non-directory",
+                    work_dir.display()
+                ),
+            ));
+        }
+        if (meta_before.permissions().mode() & 0o077) != 0 {
+            fs::set_permissions(work_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                FfiPackError::new(
+                    E_FFI_PACK_IO,
+                    format!(
+                        "failed hardening stage0 work_dir `{}` to 0o700: {e}",
+                        work_dir.display()
+                    ),
+                )
+            })?;
+        }
+        let meta_after = fs::symlink_metadata(work_dir).map_err(|e| {
+            FfiPackError::new(
+                E_FFI_PACK_IO,
+                format!(
+                    "failed re-verifying stage0 work_dir `{}` permissions: {e}",
+                    work_dir.display()
+                ),
+            )
+        })?;
+        if meta_after.file_type().is_symlink()
+            || !meta_after.file_type().is_dir()
+            || (meta_after.permissions().mode() & 0o077) != 0
+        {
+            return Err(FfiPackError::new(
+                E_FFI_PACK_SYMLINK_FORBIDDEN,
+                format!(
+                    "stage0 work_dir `{}` does not satisfy non-symlink 0o700 invariant",
+                    work_dir.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn write_unique_nofollow_file(
+    dir: &Path,
+    prefix: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, FfiPackError> {
+    let payload_hash = blake3::hash(bytes);
+    let pid = std::process::id();
+    for attempt in 0u32..16u32 {
+        let seq = STAGE0_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut h = blake3::Hasher::new();
+        h.update(b"noble-stage0-tmp/v1\0");
+        h.update(&pid.to_le_bytes());
+        h.update(&seq.to_le_bytes());
+        h.update(&nanos.to_le_bytes());
+        h.update(&attempt.to_le_bytes());
+        h.update(payload_hash.as_bytes());
+        let tag = encode_hex(&h.finalize().as_bytes()[..12]);
+        let candidate = dir.join(format!("{prefix}_{tag}.{ext}"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600).custom_flags(o_nofollow_flag());
+        }
+        match opts.open(&candidate) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(bytes).and_then(|()| f.flush()) {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(FfiPackError::new(
+                        E_FFI_PACK_IO,
+                        format!(
+                            "failed writing temporary file `{}`: {e}",
+                            candidate.display()
+                        ),
+                    ));
+                }
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(FfiPackError::new(
+                    E_FFI_PACK_IO,
+                    format!(
+                        "failed creating exclusive O_NOFOLLOW temp file `{}`: {e}",
+                        candidate.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Err(FfiPackError::new(
+        E_FFI_PACK_IO,
+        format!(
+            "exhausted unique O_NOFOLLOW temp file attempts in `{}`",
+            dir.display()
+        ),
+    ))
 }
 
 fn probe_nm_tool() -> Result<String, FfiPackError> {
@@ -2351,6 +2682,25 @@ fn probe_nm_tool() -> Result<String, FfiPackError> {
     ))
 }
 
+fn compiler_is_clang(compiler: &str) -> bool {
+    Path::new(compiler)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.contains("clang"))
+}
+
+fn safe_positional_path(path: &Path) -> PathBuf {
+    let starts_with_dash = path
+        .as_os_str()
+        .to_str()
+        .is_some_and(|s| s.starts_with('-'));
+    if starts_with_dash {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 fn compile_stage0_c89_cmd(
     compiler: &str,
     args: &[&str],
@@ -2362,9 +2712,12 @@ fn compile_stage0_c89_cmd(
     cmd.env("NIX_HARDENING_ENABLE", "")
         .args(args)
         .arg("-o")
-        .arg(out_path);
+        .arg(safe_positional_path(out_path));
+    if compiler_is_clang(compiler) {
+        cmd.arg("--");
+    }
     for inp in inputs {
-        cmd.arg(inp);
+        cmd.arg(safe_positional_path(inp));
     }
     let out = cmd.output().map_err(|e| {
         FfiPackError::new(
@@ -2389,7 +2742,8 @@ fn compile_stage0_c89_cmd(
 fn verify_zero_undefined_symbols(nm_bin: &str, obj_path: &Path) -> Result<(), FfiPackError> {
     let nm_out = Command::new(nm_bin)
         .arg("-u")
-        .arg(obj_path)
+        .arg("--")
+        .arg(safe_positional_path(obj_path))
         .output()
         .map_err(|e| {
             FfiPackError::new(
@@ -2470,15 +2824,7 @@ pub fn build_and_verify_stage0_c89_verifier(
 ) -> Result<Stage0C89Toolchain, FfiPackError> {
     let compiler = probe_c_compiler()?;
     let nm_bin = probe_nm_tool()?;
-    fs::create_dir_all(work_dir).map_err(|e| {
-        FfiPackError::new(
-            E_FFI_PACK_IO,
-            format!(
-                "failed creating stage0 work_dir `{}`: {e}",
-                work_dir.display()
-            ),
-        )
-    })?;
+    ensure_private_stage0_work_dir(work_dir, true)?;
 
     let cic_c = stage0_dir.join("stage0_cic.c");
     let main_c = stage0_dir.join("nld1_stage0_check.c");
@@ -2521,23 +2867,84 @@ pub fn build_and_verify_stage0_c89_verifier(
 fn verify_npkg_v3_with_rust_nostd_kernel(
     npkg_bytes: &[u8],
     base_checkpoint: &BaseEnvCheckpoint,
+    pins: &Stage0NpkgPins,
     expected_statements: &BTreeMap<(String, String), OptionBNoStdExprAst>,
     limits: KernelCheckLimits,
 ) -> (bool, usize, String) {
+    if expected_statements.is_empty() {
+        return (
+            false,
+            0,
+            format!("{E_FFI_PACK_STAGE0_POLICY_INVALID}: expected_statements must not be empty"),
+        );
+    }
     let view = match verify_npkg_v3_structural_bytes(npkg_bytes) {
         Ok(v) => v,
         Err(e) => return (false, 0, format!("structural reject: {e}")),
     };
+    if view.spec_id() != &pins.spec_id {
+        return (
+            false,
+            0,
+            "pin reject: .npkg v3 spec_id disagrees with pinned spec_id".to_string(),
+        );
+    }
+    if view.exec_text_blake3() != &pins.exec_text_blake3 {
+        return (
+            false,
+            0,
+            "pin reject: .npkg v3 exec_text_blake3 disagrees with pinned exec_text_blake3"
+                .to_string(),
+        );
+    }
+    if view.artifact_blake3() != &pins.artifact_blake3 {
+        return (
+            false,
+            0,
+            "pin reject: .npkg v3 artifact_blake3 disagrees with pinned artifact_blake3".to_string(),
+        );
+    }
+    if view.proof_entries().is_empty() {
+        return (
+            false,
+            0,
+            format!(
+                "{E_FFI_PACK_STAGE0_POLICY_INVALID}: .npkg v3 contains 0 embedded NLD1 proof entries"
+            ),
+        );
+    }
     let kernel = NoStdLeanKernel::new();
     let mut checked = 0usize;
     for pe in view.proof_entries() {
+        let target_root = pe.target_root();
+        if target_root.is_empty() {
+            return (
+                false,
+                checked,
+                format!(
+                    "{E_FFI_PACK_STAGE0_POLICY_INVALID}: proof entry for ({}, {}) has empty target_root",
+                    pe.isa_profile().as_str(),
+                    pe.symbol_name()
+                ),
+            );
+        }
         let key = (
             pe.isa_profile().as_str().to_string(),
             pe.symbol_name().to_string(),
         );
+        let Some(expected_stmt) = expected_statements.get(&key) else {
+            return (
+                false,
+                checked,
+                format!(
+                    "{E_FFI_PACK_STAGE0_POLICY_INVALID}: missing expected_statement for ({}, {})",
+                    key.0, key.1
+                ),
+            );
+        };
         let policy = DeltaVerifyPolicy {
-            target_root: Some(pe.target_root().to_string()),
-            expected_statement: expected_statements.get(&key).cloned(),
+            target_root: Some(target_root.to_string()),
+            expected_statement: Some(expected_stmt.clone()),
             max_wire_bytes: MAX_DELTA_WIRE_BYTES,
             limits,
         };
@@ -2549,7 +2956,7 @@ fn verify_npkg_v3_with_rust_nostd_kernel(
                 return (
                     false,
                     checked,
-                    format!("NoStdLeanKernel rejected `{}`: {e}", pe.target_root()),
+                    format!("NoStdLeanKernel rejected `{target_root}`: {e}"),
                 );
             }
         }
@@ -2591,35 +2998,52 @@ fn run_stage0_c89_cli(
 
 /// Cross-check an `.npkg` v3 container and all embedded `NLD1` proof deltas using BOTH
 /// Verus-verified `#![no_std]` Rust `NoStdLeanKernel` and freestanding ISO C89 `stage0_cic.c`.
+///
+/// Enforces mandatory cryptographic pins (`--pin-spec`, `--pin-exec`, `--pin-artifact`,
+/// `--pin-base`, `--pin-base-decls`), non-empty `expected_statements` covering every proof entry,
+/// and non-symlink `0o700` staging with `create_new` + `O_NOFOLLOW`.
 pub fn crosscheck_npkg_v3_with_stage0_c89(
     toolchain: &Stage0C89Toolchain,
     work_dir: &Path,
     npkg_bytes: &[u8],
     base_checkpoint: &BaseEnvCheckpoint,
+    pins: &Stage0NpkgPins,
     expected_statements: &BTreeMap<(String, String), OptionBNoStdExprAst>,
     limits: KernelCheckLimits,
 ) -> Result<Stage0CrossCheckReport, FfiPackError> {
+    ensure_private_stage0_work_dir(work_dir, false)?;
+    let base_decl_count = u32::try_from(base_checkpoint.base_decl_names().len()).map_err(|_| {
+        FfiPackError::new(
+            E_FFI_PACK_STAGE0_POLICY_INVALID,
+            "base_checkpoint declaration count exceeds u32",
+        )
+    })?;
     let (rust_accepted, symbols_checked, rust_detail) = verify_npkg_v3_with_rust_nostd_kernel(
         npkg_bytes,
         base_checkpoint,
+        pins,
         expected_statements,
         limits,
     );
 
-    let seq = STAGE0_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_npkg = work_dir.join(format!("crosscheck_{}_{seq}.npkg", std::process::id()));
-    fs::write(&tmp_npkg, npkg_bytes).map_err(|e| {
-        FfiPackError::new(
-            E_FFI_PACK_IO,
-            format!("failed writing temp npkg `{}`: {e}", tmp_npkg.display()),
-        )
-    })?;
+    let tmp_npkg = write_unique_nofollow_file(work_dir, "crosscheck", "npkg", npkg_bytes)?;
     let base_hex = encode_hex(&base_checkpoint.closure_blake3());
+    let spec_hex = encode_hex(&pins.spec_id);
+    let exec_hex = encode_hex(&pins.exec_text_blake3);
+    let artifact_hex = encode_hex(&pins.artifact_blake3);
     let cli_args = vec![
         "npkg".to_string(),
         tmp_npkg.display().to_string(),
+        "--pin-spec".to_string(),
+        spec_hex,
+        "--pin-exec".to_string(),
+        exec_hex,
+        "--pin-artifact".to_string(),
+        artifact_hex,
         "--pin-base".to_string(),
         base_hex,
+        "--pin-base-decls".to_string(),
+        base_decl_count.to_string(),
     ];
     let c89_res = run_stage0_c89_cli(toolchain, &cli_args);
     let _ = fs::remove_file(&tmp_npkg);
@@ -2639,6 +3063,10 @@ pub fn crosscheck_npkg_v3_with_stage0_c89(
 
 /// Cross-check a standalone `NLD1` binary Merkle-delta proof using BOTH Verus-verified `#![no_std]`
 /// Rust `NoStdLeanKernel` and freestanding ISO C89 `stage0_cic.c`.
+///
+/// Fails closed if `policy.target_root` or `policy.expected_statement` is missing/empty, wires
+/// `--pin-base`, `--pin-base-decls`, and `--max-steps` to C89, and stages temp inputs exclusively
+/// via non-symlink `0o700` `work_dir` + `create_new` + `O_NOFOLLOW`.
 pub fn crosscheck_nld1_delta_with_stage0_c89(
     toolchain: &Stage0C89Toolchain,
     work_dir: &Path,
@@ -2646,8 +3074,42 @@ pub fn crosscheck_nld1_delta_with_stage0_c89(
     base_checkpoint: &BaseEnvCheckpoint,
     policy: &DeltaVerifyPolicy,
 ) -> Result<Stage0CrossCheckReport, FfiPackError> {
-    let kernel = NoStdLeanKernel::new();
-    let (rust_accepted, rust_detail) =
+    ensure_private_stage0_work_dir(work_dir, false)?;
+    let base_decl_count = u32::try_from(base_checkpoint.base_decl_names().len()).map_err(|_| {
+        FfiPackError::new(
+            E_FFI_PACK_STAGE0_POLICY_INVALID,
+            "base_checkpoint declaration count exceeds u32",
+        )
+    })?;
+    let max_steps_u32 = u32::try_from(policy.limits.max_steps).map_err(|_| {
+        FfiPackError::new(
+            E_FFI_PACK_STAGE0_POLICY_INVALID,
+            format!(
+                "DeltaVerifyPolicy limits.max_steps ({}) exceeds C89 u32 CLI cap",
+                policy.limits.max_steps
+            ),
+        )
+    })?;
+    if max_steps_u32 == 0 {
+        return Err(FfiPackError::new(
+            E_FFI_PACK_STAGE0_POLICY_INVALID,
+            "DeltaVerifyPolicy limits.max_steps must be > 0",
+        ));
+    }
+    let has_target_root = policy
+        .target_root
+        .as_deref()
+        .is_some_and(|r| !r.is_empty());
+    let (rust_accepted, rust_detail) = if !has_target_root || policy.expected_statement.is_none() {
+        (
+            false,
+            format!(
+                "{E_FFI_PACK_STAGE0_POLICY_INVALID}: DeltaVerifyPolicy requires non-empty \
+                 target_root and expected_statement"
+            ),
+        )
+    } else {
+        let kernel = NoStdLeanKernel::new();
         match kernel.verify_binary_delta_export(base_checkpoint, nld1_bytes, policy) {
             Ok(rep) => (
                 true,
@@ -2657,22 +3119,20 @@ pub fn crosscheck_nld1_delta_with_stage0_c89(
                 ),
             ),
             Err(e) => (false, format!("NoStdLeanKernel rejected: {e}")),
-        };
+        }
+    };
 
-    let seq = STAGE0_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_nld1 = work_dir.join(format!("crosscheck_{}_{seq}.nld1", std::process::id()));
-    fs::write(&tmp_nld1, nld1_bytes).map_err(|e| {
-        FfiPackError::new(
-            E_FFI_PACK_IO,
-            format!("failed writing temp nld1 `{}`: {e}", tmp_nld1.display()),
-        )
-    })?;
+    let tmp_nld1 = write_unique_nofollow_file(work_dir, "crosscheck", "nld1", nld1_bytes)?;
     let base_hex = encode_hex(&base_checkpoint.closure_blake3());
     let cli_args = vec![
         "nld1".to_string(),
         tmp_nld1.display().to_string(),
         "--pin-base".to_string(),
         base_hex,
+        "--pin-base-decls".to_string(),
+        base_decl_count.to_string(),
+        "--max-steps".to_string(),
+        max_steps_u32.to_string(),
     ];
     let c89_res = run_stage0_c89_cli(toolchain, &cli_args);
     let _ = fs::remove_file(&tmp_nld1);

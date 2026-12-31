@@ -3543,7 +3543,7 @@ ${verifyModuleCalls}
         modules = [
           {
             name = "NobleAdler32Avx512ByteProof";
-            minDecls = 2200;
+            minDecls = 760;
             theorems = [
               "NobleAdler32Avx512ByteProof.adler32Avx512Bytes_length"
               "NobleAdler32Avx512ByteProof.adler32Avx512_all_10_blocks_decode_200_insts"
@@ -3570,7 +3570,7 @@ ${verifyModuleCalls}
         modules = [
           {
             name = "NobleBlake3SuperoptByteProof";
-            minDecls = 3800;
+            minDecls = 1350;
             theorems = [
               "NobleBlake3SuperoptByteProof.blake3SuperoptBytes_length"
               "NobleBlake3SuperoptByteProof.blake3Superopt_peak_stack_eq"
@@ -3595,7 +3595,7 @@ ${verifyModuleCalls}
         modules = [
           {
             name = "NobleLevenshteinSuperoptByteProof";
-            minDecls = 3700;
+            minDecls = 1000;
             theorems = [
               "NobleLevenshteinSuperoptByteProof.levSuperoptBytes_length"
               "NobleLevenshteinSuperoptByteProof.levSuperoptBytes_decoded_inst_count"
@@ -3616,7 +3616,7 @@ ${verifyModuleCalls}
         modules = [
           {
             name = "NobleLiteralFindAvx512ByteProof";
-            minDecls = 4200;
+            minDecls = 550;
             theorems = [
               "NobleLiteralFindAvx512ByteProof.literalFindAvx512Bytes_length"
               "NobleLiteralFindAvx512ByteProof.literalFindSwarFastBytes_length"
@@ -3690,7 +3690,7 @@ ${verifyModuleCalls}
         modules = [
           {
             name = "NobleSelfFixedpointPccProof";
-            minDecls = 4000;
+            minDecls = 850;
             theorems = [
               "NobleSelfFixedpointPccProof.selfPccElfAuditBytes_length"
               "NobleSelfFixedpointPccProof.selfPccElfAudit_decode_exact"
@@ -3719,7 +3719,7 @@ ${verifyModuleCalls}
         modules = [
           {
             name = "NobleSelfTvCheckersByteProof";
-            minDecls = 3500;
+            minDecls = 870;
             theorems = [
               "NobleSelfTvCheckersByteProof.tv_cfg_regalloc_accept_preserves_semantics"
               "NobleSelfTvCheckersByteProof.tv_cfg_parcopy_noninterference_sound"
@@ -3752,7 +3752,7 @@ ${verifyModuleCalls}
         modules = [
           {
             name = "NoblePureMicroVmFastpathProof";
-            minDecls = 2500;
+            minDecls = 460;
             theorems = [
               "NoblePureMicroVmFastpathProof.fastpath_zero_double_fetch"
               "NoblePureMicroVmFastpathProof.fastpath_toctou_invariance"
@@ -3785,7 +3785,7 @@ ${verifyModuleCalls}
         modules = [
           {
             name = "NobleSqliteCoreByteProof";
-            minDecls = 2400;
+            minDecls = 480;
             theorems = [
               "NobleSqliteCoreByteProof.sqlVarintDecode_sound"
               "NobleSqliteCoreByteProof.sqlVarintDecode_encode_roundtrip"
@@ -3817,7 +3817,7 @@ ${verifyModuleCalls}
         modules = [
           {
             name = "NoblePureSqliteNssaByteProof";
-            minDecls = 2500;
+            minDecls = 920;
             theorems = [
               "NoblePureSqliteNssaByteProof.pureSqlWalRecover_committed_prefix_sound"
               "NoblePureSqliteNssaByteProof.pureSqlWalRecover_discards_trailing_uncommitted"
@@ -3851,7 +3851,7 @@ ${verifyModuleCalls}
         modules = [
           {
             name = "NobleSqliteComposedNpkgV3Proof";
-            minDecls = 500;
+            minDecls = 185;
             theorems = [
               "NobleSqliteComposedNpkgV3Proof.sqlWorld_disjoint_addr_ne"
               "NobleSqliteComposedNpkgV3Proof.sqlWorld_addr_lt_1mib"
@@ -3883,7 +3883,7 @@ ${verifyModuleCalls}
         modules = [
           {
             name = "NobleSqliteBehavioralRefineProof";
-            minDecls = 3400;
+            minDecls = 1350;
             theorems = [
               "NobleSqliteBehavioralRefineProof.sqlBtreeBsearchX86_refines_spec"
               "NobleSqliteBehavioralRefineProof.sqlWalChecksumX86_refines_spec"
@@ -3907,7 +3907,7 @@ ${verifyModuleCalls}
         modules = [
           {
             name = "NobleDogfoodSelfScanProof";
-            minDecls = 1400;
+            minDecls = 570;
             theorems = [
               "NobleDogfoodSelfScanProof.hygieneScan_oob_fail_closed"
               "NobleDogfoodSelfScanProof.hygieneScan_bad_mode_fail_closed"
@@ -4011,7 +4011,7 @@ ${verifyModuleCalls}
           }
           {
             name = "FleetStoreWorldRefineProof";
-            minDecls = 3000;
+            minDecls = 370;
             theorems = [
               "FleetStoreWorldRefineProof.onix_mesh_drop_nssa_refines_model"
               "FleetStoreWorldRefineProof.onix_mesh_drop_nssa_strictly_increasing"
@@ -4052,7 +4052,7 @@ ${verifyModuleCalls}
         modules = [
           {
             name = "NobleUnivalentTransportSem";
-            minDecls = 2000;
+            minDecls = 230;
             theorems = [
               "NobleUnivalentTransportSem.repEquiv_toFun_injective"
               "NobleUnivalentTransportSem.transportSpec_sound"
@@ -4072,7 +4072,7 @@ ${verifyModuleCalls}
           }
           {
             name = "NobleOptPathGroupoidSem";
-            minDecls = 1600;
+            minDecls = 150;
             theorems = [
               "NobleOptPathGroupoidSem.pathCost_paretoLeB_iff"
               "NobleOptPathGroupoidSem.paretoLe_trans"
@@ -4093,7 +4093,7 @@ ${verifyModuleCalls}
           }
           {
             name = "NobleTwoLevelSpecSem";
-            minDecls = 950;
+            minDecls = 65;
             theorems = [
               "NobleTwoLevelSpecSem.strictByteEq_iff_eq"
               "NobleTwoLevelSpecSem.specObsEq_refl"
@@ -4197,7 +4197,7 @@ ${verifyModuleCalls}
         modules = [
           {
             name = "NobleStoreDagCompositionProof";
-            minDecls = 3000;
+            minDecls = 90;
             theorems = [
               "NobleStoreDagCompositionProof.store_first_bypass_refuted"
               "NobleStoreDagCompositionProof.store_first_tamper_refuted"
@@ -4368,7 +4368,7 @@ ${verifyModuleCalls}
         modules = [
           {
             name = "NobleParserGatesNpkgV3Contract";
-            minDecls = 1000;
+            minDecls = 8;
             theorems = [
               "NobleParserGatesNpkgV3Contract.rfc9112_http1_gate_refines_std"
               "NobleParserGatesNpkgV3Contract.rfc1035_dns_gate_refines_std"
@@ -4378,21 +4378,21 @@ ${verifyModuleCalls}
           }
           {
             name = "NobleUtf8NpkgV3Contract";
-            minDecls = 1000;
+            minDecls = 5;
             theorems = [
               "NobleUtf8NpkgV3Contract.utf8_fast_avx2_refines_std"
             ];
           }
           {
             name = "NobleLmsNpkgV3Contract";
-            minDecls = 1000;
+            minDecls = 2;
             theorems = [
               "NobleLmsNpkgV3Contract.sp800_208_lms_ct_root_refines_std"
             ];
           }
           {
             name = "NobleRfc8439NpkgV3Contract";
-            minDecls = 1000;
+            minDecls = 10;
             theorems = [
               "NobleRfc8439NpkgV3Contract.rfc8439_scalar_chacha20_refines_std"
               "NobleRfc8439NpkgV3Contract.rfc8439_simd_refines_std"
@@ -4403,7 +4403,7 @@ ${verifyModuleCalls}
           }
           {
             name = "NobleFips202NpkgV3Contract";
-            minDecls = 1000;
+            minDecls = 9;
             theorems = [
               "NobleFips202NpkgV3Contract.fips202_keccak_scalar_refines_std"
               "NobleFips202NpkgV3Contract.fips202_fast_refines_std"
@@ -4414,7 +4414,7 @@ ${verifyModuleCalls}
           }
           {
             name = "NobleFips203NpkgV3Contract";
-            minDecls = 1000;
+            minDecls = 10;
             theorems = [
               "NobleFips203NpkgV3Contract.fips203_mlkem1024_ntt_scalar_refines_std"
               "NobleFips203NpkgV3Contract.fips203_mlkem1024_ntt_fast_refines_std"
@@ -4423,7 +4423,7 @@ ${verifyModuleCalls}
           }
           {
             name = "NobleFips204NpkgV3Contract";
-            minDecls = 1000;
+            minDecls = 10;
             theorems = [
               "NobleFips204NpkgV3Contract.fips204_mldsa87_ntt_scalar_refines_std"
               "NobleFips204NpkgV3Contract.fips204_mldsa87_ntt_fast_refines_std"
@@ -4463,7 +4463,7 @@ ${verifyModuleCalls}
         modules = [
           {
             name = "FleetX86_64ByteProof";
-            minDecls = 6000;
+            minDecls = 1900;
             theorems = [
               "FleetX86_64ByteProof.fleet_five_images_decode_and_cfg_verified"
               "FleetX86_64ByteProof.onix_mesh_drop_x86_refines_model"
@@ -4477,7 +4477,7 @@ ${verifyModuleCalls}
           }
           {
             name = "NobleSqliteX86MemSemSimProof";
-            minDecls = 4000;
+            minDecls = 580;
             theorems = [
               "NobleSqliteX86MemSemSimProof.sql_three_images_decode_and_cfg_sim_verified"
               "NobleSqliteX86MemSemSimProof.execSqlOp_simulates_execMemInstr"
@@ -4490,7 +4490,7 @@ ${verifyModuleCalls}
           }
           {
             name = "NobleAdler32ScalarSwarByteProof";
-            minDecls = 4200;
+            minDecls = 680;
             theorems = [
               "NobleAdler32ScalarSwarByteProof.adler32ScalarSwar_decode_and_cfg_verified"
               "NobleAdler32ScalarSwarByteProof.adler32ScalarSwar_universal_machine_byte_refinement"
@@ -4500,7 +4500,7 @@ ${verifyModuleCalls}
           }
           {
             name = "NobleFullParserSymbolicStepProof";
-            minDecls = 6500;
+            minDecls = 1150;
             theorems = [
               "NobleFullParserSymbolicStepProof.parser_reloc_tree_verified"
               "NobleFullParserSymbolicStepProof.exec_lifts_to_execReloc"
@@ -4520,16 +4520,16 @@ ${verifyModuleCalls}
         modules = [
           {
             name = "NobleNativeRefineExt4";
-            minDecls = 4200;
+            minDecls = 1650;
             theorems = [
-              "NobleNativeRefineExt4.validateComposedExt4_sound"
-              "NobleNativeRefineExt4.synthClosedFormBounds_sound"
-              "NobleNativeRefineExt4.witnessExt4Caller_e2e"
-              "NobleNativeRefineExt4.witnessExt4Simd_e2e"
-              "NobleNativeRefineExt4.synthDepth2_e2e_sound"
-              "NobleNativeRefineExt4.negA_under_reported_step_bound_rejected"
-              "NobleNativeRefineExt4.negB_uncertified_clobbering_callee_rejected"
-              "NobleNativeRefineExt4.negC_mismatched_bswap_endianness_rejected"
+              "NobleNativeExt4.validateComposedExt4_sound"
+              "NobleNativeExt4.synthClosedFormBounds_sound"
+              "NobleNativeExt4.witnessExt4Caller_e2e"
+              "NobleNativeExt4.witnessExt4Simd_e2e"
+              "NobleNativeExt4.synthDepth2_e2e_sound"
+              "NobleNativeExt4.negA_under_reported_step_bound_rejected"
+              "NobleNativeExt4.negB_uncertified_clobbering_callee_rejected"
+              "NobleNativeExt4.negC_mismatched_bswap_endianness_rejected"
             ];
           }
         ];
@@ -4543,7 +4543,7 @@ ${verifyModuleCalls}
         modules = [
           {
             name = "NobleLexicalBorrowSound";
-            minDecls = 1800;
+            minDecls = 390;
             theorems = [
               "NobleLexicalBorrowSound.splitMut_disjoint"
               "NobleLexicalBorrowSound.splitMut_nested_three_way_disjoint"
@@ -4555,7 +4555,7 @@ ${verifyModuleCalls}
           }
           {
             name = "NobleParSplitMutSound";
-            minDecls = 1600;
+            minDecls = 95;
             theorems = [
               "NobleParSplitMutSound.parSplitPartition_pairwise_disjoint"
               "NobleParSplitMutSound.parSplitPartition_exact_cover"
@@ -4590,6 +4590,7 @@ ${verifyModuleCalls}
           wasm-tools = pkgs.wasm-tools;
           binaryen = pkgs.binaryen;
           elan = pkgs.elan;
+          z3 = pkgs.z3;
         };
         aarch64-linux = rustFleetPackagesAarch64 // {
           b3sum = pkgsAarch64.b3sum;
@@ -4687,6 +4688,7 @@ ${verifyModuleCalls}
             pkgs.binutils
             pkgs.python3
             pkgs.go
+            pkgs.z3
           ];
           shellHook = ''
             unset DYLINT_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER

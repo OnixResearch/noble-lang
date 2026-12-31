@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::{Barrier, Mutex};
 
 use noble_ssa::par_split_mut::{
-    execute_par_split_mut, parse_and_check_par_split_mut, DisjointPartitionPlan, ParSplitError,
-    ParSplitErrorCode, ParSplitSchedule, MAX_PAR_CHUNKS, MAX_PAR_WORKERS,
+    execute_par_split_mut, parse_and_check_par_split_mut, parse_and_check_par_split_mut_with_len,
+    DisjointPartitionPlan, ParSplitError, ParSplitErrorCode, ParSplitSchedule, MAX_PAR_CHUNKS,
+    MAX_PAR_WORKERS,
 };
 
 fn deterministic_seed_buffer(len: usize) -> Vec<u8> {
@@ -327,4 +328,171 @@ fn surface_par_split_mut_positive_and_negative_controls() {
         parse_and_check_par_split_mut(trailing_src).expect_err("trailing source must be rejected");
     assert_eq!(err_trailing.code, ParSplitErrorCode::TrailingSource);
     assert_eq!(err_trailing.code_str(), "E_PAR_TRAILING_SOURCE");
+}
+
+#[test]
+fn multi_worker_simultaneous_panic_caught_without_repanic() {
+    let plan = DisjointPartitionPlan::uniform_chunks(64, 16)
+        .expect("4-chunk uniform plan must succeed");
+    let mut buf = deterministic_seed_buffer(64);
+    let barrier = Barrier::new(4);
+
+    let err = execute_par_split_mut(
+        &mut buf,
+        &plan,
+        ParSplitSchedule::ScopedThreads { max_workers: 4 },
+        |idx, _slice| {
+            let _ = barrier.wait();
+            panic!("intentional simultaneous worker panic on chunk {idx}");
+        },
+    )
+    .expect_err("all 4 simultaneous worker panics must be caught as KernelFailed");
+
+    assert_eq!(err.code, ParSplitErrorCode::KernelFailed);
+    assert_eq!(err.code_str(), "E_PAR_KERNEL_FAILED");
+}
+
+#[test]
+fn zero_length_buffer_policy_is_consistent_across_constructors() {
+    let err_uniform = DisjointPartitionPlan::uniform_chunks(0, 16)
+        .expect_err("uniform_chunks(0, 16) must fail");
+    assert_eq!(err_uniform.code, ParSplitErrorCode::EmptyPartition);
+    assert_eq!(err_uniform.code_str(), "E_PAR_EMPTY_PARTITION");
+
+    let err_single_zero = DisjointPartitionPlan::from_chunk_lengths(0, &[0])
+        .expect_err("from_chunk_lengths(0, &[0]) must fail");
+    assert_eq!(err_single_zero.code, ParSplitErrorCode::EmptyPartition);
+    assert_eq!(err_single_zero.code_str(), "E_PAR_EMPTY_PARTITION");
+
+    let err_multi_zero = DisjointPartitionPlan::from_chunk_lengths(0, &[0, 0])
+        .expect_err("from_chunk_lengths(0, &[0, 0]) must fail");
+    assert_eq!(err_multi_zero.code, ParSplitErrorCode::EmptyPartition);
+    assert_eq!(err_multi_zero.code_str(), "E_PAR_EMPTY_PARTITION");
+
+    let err_empty_slice = DisjointPartitionPlan::from_chunk_lengths(0, &[])
+        .expect_err("from_chunk_lengths(0, &[]) must fail");
+    assert_eq!(err_empty_slice.code, ParSplitErrorCode::EmptyPartition);
+}
+
+#[test]
+fn surface_par_split_mut_rejects_oob_and_overflow_offsets() {
+    // Exact boundary access succeeds when total_len is specified.
+    let valid_bounded = r#"
+        par_split_mut(frame, 16, 32) {
+            |l|
+                let a = load.u8 l[15];
+                store.u8 l[15], a;
+            ||
+            |r|
+                let b = load.u8 r[15];
+                store.u8 r[15], b;
+        }
+    "#;
+    let checked =
+        parse_and_check_par_split_mut(valid_bounded).expect("exact in-bounds [15] must pass");
+    assert_eq!(checked.split_mid(), 16);
+    assert_eq!(checked.total_len(), Some(32));
+
+    // Left branch OOB load: l[16] aliases r[0] when split_mid == 16.
+    let left_load_oob = r#"
+        par_split_mut(frame, 16) {
+            |l|
+                let a = load.u8 l[16];
+            ||
+            |r|
+                store.u8 r[0], 1;
+        }
+    "#;
+    let err_left_load = parse_and_check_par_split_mut(left_load_oob)
+        .expect_err("l[16] load on split_mid=16 must fail");
+    assert_eq!(err_left_load.code, ParSplitErrorCode::AccessOob);
+    assert_eq!(err_left_load.code_str(), "E_PAR_ACCESS_OOB");
+
+    // Left branch OOB store: l[16] aliases r[0] when split_mid == 16.
+    let left_store_oob = r#"
+        par_split_mut(frame, 16) {
+            |l|
+                store.u8 l[16], 0xFF;
+            ||
+            |r|
+                store.u8 r[0], 1;
+        }
+    "#;
+    let err_left_store = parse_and_check_par_split_mut(left_store_oob)
+        .expect_err("l[16] store on split_mid=16 must fail");
+    assert_eq!(err_left_store.code, ParSplitErrorCode::AccessOob);
+    assert_eq!(err_left_store.code_str(), "E_PAR_ACCESS_OOB");
+
+    // Right branch OOB against 3-arg total_len (right_len = 32 - 16 = 16, r[16] is OOB).
+    let right_oob_3arg = r#"
+        par_split_mut(frame, 16, 32) {
+            |l|
+                store.u8 l[0], 1;
+            ||
+            |r|
+                store.u8 r[16], 2;
+        }
+    "#;
+    let err_right_3arg = parse_and_check_par_split_mut(right_oob_3arg)
+        .expect_err("r[16] on right_len=16 must fail");
+    assert_eq!(err_right_3arg.code, ParSplitErrorCode::AccessOob);
+    assert_eq!(err_right_3arg.code_str(), "E_PAR_ACCESS_OOB");
+
+    // Right branch OOB via parse_and_check_par_split_mut_with_len on 2-arg syntax.
+    let right_oob_2arg = r#"
+        par_split_mut(frame, 16) {
+            |l|
+                store.u8 l[0], 1;
+            ||
+            |r|
+                let x = load.u8 r[16];
+        }
+    "#;
+    let err_right_with_len = parse_and_check_par_split_mut_with_len(right_oob_2arg, 32)
+        .expect_err("r[16] with explicit total_len=32 must fail");
+    assert_eq!(err_right_with_len.code, ParSplitErrorCode::AccessOob);
+    assert_eq!(err_right_with_len.code_str(), "E_PAR_ACCESS_OOB");
+
+    // Right branch overflow: split_mid + offset wraps u64.
+    let right_overflow = r#"
+        par_split_mut(frame, 16) {
+            |l|
+                store.u8 l[0], 1;
+            ||
+            |r|
+                store.u8 r[0xfffffffffffffff0], 2;
+        }
+    "#;
+    let err_right_overflow = parse_and_check_par_split_mut(right_overflow)
+        .expect_err("split_mid + offset overflow must fail");
+    assert_eq!(err_right_overflow.code, ParSplitErrorCode::Overflow);
+    assert_eq!(err_right_overflow.code_str(), "E_PAR_OVERFLOW");
+
+    // Right branch byte-end overflow: split_mid + offset == u64::MAX so +1 wraps.
+    let right_end_overflow = r#"
+        par_split_mut(frame, 16) {
+            |l|
+                store.u8 l[0], 1;
+            ||
+            |r|
+                store.u8 r[0xffffffffffffffef], 2;
+        }
+    "#;
+    let err_right_end = parse_and_check_par_split_mut(right_end_overflow)
+        .expect_err("split_mid + offset + 1 overflow must fail");
+    assert_eq!(err_right_end.code, ParSplitErrorCode::Overflow);
+
+    // split_mid > total_len fails closed with LenMismatch.
+    let bad_mid = r#"
+        par_split_mut(frame, 40, 32) {
+            |l|
+                store.u8 l[0], 1;
+            ||
+            |r|
+                store.u8 r[0], 2;
+        }
+    "#;
+    let err_bad_mid =
+        parse_and_check_par_split_mut(bad_mid).expect_err("split_mid > total_len must fail");
+    assert_eq!(err_bad_mid.code, ParSplitErrorCode::LenMismatch);
 }
