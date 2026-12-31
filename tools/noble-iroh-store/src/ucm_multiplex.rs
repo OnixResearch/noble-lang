@@ -83,7 +83,7 @@ pub struct UcmDaemonHealthSnapshot {
     pub push_policy: String,
     pub compute_cache_write_policy: String,
     pub active_alpns: Vec<String>,
-    pub admitted_npkg_count: u64,
+    pub npkg_v3_blob_count: u64,
     pub cache_hits: u64,
     pub cache_misses: u64,
     pub served_requests_total: u64,
@@ -110,7 +110,7 @@ impl UcmDaemonHealthSnapshot {
             push_policy,
             compute_cache_write_policy,
             active_alpns,
-            admitted_npkg_count,
+            npkg_v3_blob_count,
             cache_hits,
             cache_misses,
             served_requests_total,
@@ -143,7 +143,7 @@ impl UcmDaemonHealthSnapshot {
             h.update(alpn.as_bytes());
         }
         for v in [
-            *admitted_npkg_count,
+            *npkg_v3_blob_count,
             *cache_hits,
             *cache_misses,
             *served_requests_total,
@@ -552,7 +552,7 @@ impl IrohUcmMultiplexServer {
     #[must_use]
     pub fn daemon_health_snapshot_at(
         &self,
-        admitted_npkg_count: u64,
+        npkg_v3_blob_count: u64,
         uptime: Duration,
         snapshot_unix_secs: u64,
     ) -> UcmDaemonHealthSnapshot {
@@ -577,7 +577,7 @@ impl IrohUcmMultiplexServer {
                 String::from_utf8_lossy(NOBLE_UCM_CACHE_SYNC_ALPN).into_owned(),
                 String::from_utf8_lossy(UCM_COMPUTE_ALPN).into_owned(),
             ],
-            admitted_npkg_count,
+            npkg_v3_blob_count,
             cache_hits: self.compute_cache_hits.load(Ordering::Acquire),
             cache_misses: self.compute_cache_misses.load(Ordering::Acquire),
             served_requests_total,

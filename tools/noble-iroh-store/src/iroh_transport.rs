@@ -3893,15 +3893,31 @@ pub(crate) fn monotonic_now() -> Instant {
 }
 
 fn is_npkg_v3_file(path: &Path) -> bool {
-    let Ok(mut f) = fs::File::open(path) else {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(crate::fs_slot::o_nofollow_flag() | O_NONBLOCK_FLAG);
+    let Ok(mut f) = opts.open(path) else {
         return false;
     };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
     let mut magic = [0u8; 8];
     f.read_exact(&mut magic).is_ok() && magic == HEALTH_NPKG_V3_MAGIC_PREFIX
 }
 
 fn count_store_npkg_v3_blobs(store_dir: &Path) -> u64 {
     let blobs_root = store_dir.join("blobs");
+    let Ok(root_meta) = fs::symlink_metadata(&blobs_root) else {
+        return 0;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return 0;
+    }
     let Ok(shards) = fs::read_dir(&blobs_root) else {
         return 0;
     };
@@ -3989,7 +4005,8 @@ fn write_atomic_json_file(
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
-        opts.mode(0o600);
+        opts.mode(0o600)
+            .custom_flags(crate::fs_slot::o_nofollow_flag());
         let mut file = opts.open(&tmp_path).map_err(|e| {
             CoreError::Transport(format!(
                 "create temp health file `{}`: {e}",
@@ -4023,25 +4040,50 @@ fn write_atomic_json_file(
     })();
     if write_res.is_err() {
         let _ = fs::remove_file(&tmp_path);
+        return write_res;
     }
-    write_res
+    fsync_parent_dir(resolved_parent)
+}
+
+async fn refresh_health_snapshot_blocking(
+    server: &crate::ucm_multiplex::IrohUcmMultiplexServer,
+    path: &Path,
+) {
+    let srv = server.clone();
+    let target = path.to_path_buf();
+    let res = tokio::task::spawn_blocking(move || srv.write_health_snapshot_atomic(&target)).await;
+    match res {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            eprintln!(
+                "noble-iroh-store: health snapshot refresh failed for `{}`: {err}",
+                path.display()
+            );
+        }
+        Err(join_err) => {
+            eprintln!(
+                "noble-iroh-store: health snapshot refresh task panicked/cancelled for `{}`: {join_err}",
+                path.display()
+            );
+        }
+    }
 }
 
 impl crate::ucm_multiplex::IrohUcmMultiplexServer {
     /// Return a complete production `/health` status JSON snapshot covering all 3 active ALPNs,
-    /// admitted `.npkg` v3 count, cache hits/misses, peer allowlist count, uptime, and version.
+    /// store `.npkg` v3 blob count, cache hits/misses, peer allowlist count, uptime, and version.
     #[must_use]
     pub fn daemon_health_snapshot(&self) -> crate::ucm_multiplex::UcmDaemonHealthSnapshot {
         let uptime = self.started_at().elapsed();
         let snapshot_unix_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0u64, |d| d.as_secs());
-        let admitted_npkg_count = count_store_npkg_v3_blobs(self.store_dir());
-        self.daemon_health_snapshot_at(admitted_npkg_count, uptime, snapshot_unix_secs)
+        let npkg_v3_blob_count = count_store_npkg_v3_blobs(self.store_dir());
+        self.daemon_health_snapshot_at(npkg_v3_blob_count, uptime, snapshot_unix_secs)
     }
 
     /// Atomically persist [`crate::ucm_multiplex::UcmDaemonHealthSnapshot`] JSON to `path` via
-    /// sibling temp-file + `fsync` + `rename` (rejecting symlinks along parent/target fail-closed).
+    /// sibling temp-file + `fsync` + `rename` + parent-dir `fsync` (rejecting symlinks fail-closed).
     pub fn write_health_snapshot_atomic(
         &self,
         path: &Path,
@@ -4055,6 +4097,7 @@ impl crate::ucm_multiplex::IrohUcmMultiplexServer {
     }
 
     /// Spawn a background periodic atomic `/health` snapshot refresher until `stop_rx` signals true.
+    /// Runs all blocking filesystem scans and `fsync` I/O on Tokio's blocking pool and logs errors.
     pub fn spawn_health_snapshot_loop(
         &self,
         path: PathBuf,
@@ -4076,11 +4119,11 @@ impl crate::ucm_multiplex::IrohUcmMultiplexServer {
                         }
                     }
                     _ = ticker.tick() => {
-                        let _ = server.write_health_snapshot_atomic(&path);
+                        refresh_health_snapshot_blocking(&server, &path).await;
                     }
                 }
             }
-            let _ = server.write_health_snapshot_atomic(&path);
+            refresh_health_snapshot_blocking(&server, &path).await;
         })
     }
 }

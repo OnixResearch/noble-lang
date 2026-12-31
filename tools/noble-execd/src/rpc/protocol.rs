@@ -76,20 +76,105 @@ pub struct AdmitWirePayload {
     pub symbols: Vec<SymbolWireEntry>,
 }
 
+fn is_strict_lowercase_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Sealed, private-field execution session witness minted SOLELY by
+/// [`AdmitWirePayload::ensure_admitted`] after verifying authentication, execution
+/// authorization, replay consistency, and strict 64-char lowercase hex on all four
+/// canonical digests (`npkg_blake3`, `artifact_blake3`, `exec_text_blake3`, `spec_id`).
+///
+/// Intentionally implements ZERO `Deserialize`, ZERO `Default`, ZERO `Clone`/`Copy`,
+/// and ZERO `pub fn new()`.
+///
+/// ```compile_fail,E0451
+/// # use noble_execd::rpc::protocol::VerifiedExecSession;
+/// let forged = VerifiedExecSession {
+///     is_authenticated: true,
+///     is_execution_authorized: true,
+///     is_live_replayed: true,
+///     is_independent_kernel_verified: true,
+///     is_cache_hit: false,
+///     npkg_blake3: String::new(),
+///     artifact_blake3: String::new(),
+///     exec_text_blake3: String::new(),
+///     spec_id: String::new(),
+///     payload_cache_path: String::new(),
+/// };
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct VerifiedExecSession {
+    is_authenticated: bool,
+    is_execution_authorized: bool,
+    is_live_replayed: bool,
+    is_independent_kernel_verified: bool,
+    is_cache_hit: bool,
+    npkg_blake3: String,
+    artifact_blake3: String,
+    exec_text_blake3: String,
+    spec_id: String,
+    payload_cache_path: String,
+}
+
+impl VerifiedExecSession {
+    pub const fn is_authenticated(&self) -> bool {
+        self.is_authenticated
+    }
+
+    pub const fn is_execution_authorized(&self) -> bool {
+        self.is_execution_authorized
+    }
+
+    pub const fn is_live_replayed(&self) -> bool {
+        self.is_live_replayed
+    }
+
+    pub const fn is_independent_kernel_verified(&self) -> bool {
+        self.is_independent_kernel_verified
+    }
+
+    pub const fn is_cache_hit(&self) -> bool {
+        self.is_cache_hit
+    }
+
+    pub fn npkg_blake3(&self) -> &str {
+        &self.npkg_blake3
+    }
+
+    pub fn artifact_blake3(&self) -> &str {
+        &self.artifact_blake3
+    }
+
+    pub fn exec_text_blake3(&self) -> &str {
+        &self.exec_text_blake3
+    }
+
+    pub fn spec_id(&self) -> &str {
+        &self.spec_id
+    }
+
+    pub fn payload_cache_path(&self) -> &str {
+        &self.payload_cache_path
+    }
+}
+
 impl AdmitWirePayload {
-    /// Fail-closed check ensuring the daemon actually authenticated and authorized execution.
-    pub fn ensure_admitted(&self) -> Result<(), crate::error::Failure> {
+    /// Fail-closed check ensuring the daemon actually authenticated and authorized execution,
+    /// validating strict 64-char lowercase hex on all four canonical digests, and minting a
+    /// sealed [`VerifiedExecSession`] witness.
+    pub fn ensure_admitted(&self) -> Result<VerifiedExecSession, crate::error::Failure> {
         let Self {
             schema: _,
             is_authenticated,
             is_execution_authorized,
-            is_live_replayed: _,
-            is_independent_kernel_verified: _,
-            is_cache_hit: _,
+            is_live_replayed,
+            is_independent_kernel_verified,
+            is_cache_hit,
             is_fsverity_enabled: _,
             npkg_blake3,
             header_blake3: _,
-            spec_id: _,
+            spec_id,
             contract_id: _,
             abi_id: _,
             artifact_blake3,
@@ -107,31 +192,52 @@ impl AdmitWirePayload {
                 "unadmitted or unauthorized .npkg response rejected fail-closed",
             ));
         }
-        if npkg_blake3.len() != 64
-            || artifact_blake3.len() != 64
-            || exec_text_blake3.len() != 64
+        if *is_independent_kernel_verified && !*is_live_replayed {
+            return Err(crate::error::Failure::new(
+                crate::error::E_PROTOCOL,
+                "inconsistent wire payload: independent_kernel_verified requires live_replayed",
+            ));
+        }
+        if !is_strict_lowercase_hex64(npkg_blake3)
+            || !is_strict_lowercase_hex64(artifact_blake3)
+            || !is_strict_lowercase_hex64(exec_text_blake3)
+            || !is_strict_lowercase_hex64(spec_id)
             || payload_cache_path.is_empty()
         {
             return Err(crate::error::Failure::new(
                 crate::error::E_PROTOCOL,
-                "admitted wire payload missing canonical 64-hex digests or cache path",
+                "admitted wire payload missing canonical 64-char lowercase hex digests or cache path",
             ));
         }
-        Ok(())
+        Ok(VerifiedExecSession {
+            is_authenticated: *is_authenticated,
+            is_execution_authorized: *is_execution_authorized,
+            is_live_replayed: *is_live_replayed,
+            is_independent_kernel_verified: *is_independent_kernel_verified,
+            is_cache_hit: *is_cache_hit,
+            npkg_blake3: npkg_blake3.clone(),
+            artifact_blake3: artifact_blake3.clone(),
+            exec_text_blake3: exec_text_blake3.clone(),
+            spec_id: spec_id.clone(),
+            payload_cache_path: payload_cache_path.clone(),
+        })
     }
 }
 
 /// Sealed, private-field JSON execution receipt emitted by `noble-exec --json`.
 ///
 /// Intentionally implements ZERO `Deserialize`, ZERO `Default`, and ZERO `pub fn new()`.
-/// Can ONLY be minted by [`ExecJsonReceipt::from_admitted_execution`] after verifying an
-/// authenticated, execution-authorized [`AdmitWirePayload`].
+/// Can ONLY be minted by [`ExecJsonReceipt::from_verified_session`] from a sealed
+/// [`VerifiedExecSession`] witness. `admitted` is `true` strictly when live PCC replay
+/// verified the package (`session.is_live_replayed()`); signed-only `StaticUnreplayed`
+/// policy honestly reports `admitted: false` alongside `execution_authorized: true`.
 ///
 /// ```compile_fail,E0451
 /// # use noble_execd::rpc::protocol::ExecJsonReceipt;
 /// let forged = ExecJsonReceipt {
 ///     schema: String::from("noble-exec-receipt/v1"),
 ///     admitted: true,
+///     execution_authorized: true,
 ///     spec_verified: true,
 ///     independent_kernel_verified: true,
 ///     code_blake3: String::new(),
@@ -148,6 +254,7 @@ impl AdmitWirePayload {
 pub struct ExecJsonReceipt {
     schema: String,
     admitted: bool,
+    execution_authorized: bool,
     spec_verified: bool,
     independent_kernel_verified: bool,
     code_blake3: String,
@@ -161,15 +268,32 @@ pub struct ExecJsonReceipt {
 }
 
 impl ExecJsonReceipt {
-    /// Mint a sealed execution receipt strictly from an authenticated, authorized daemon response.
-    pub fn from_admitted_execution(
-        admitted: &AdmitWirePayload,
+    /// Mint a sealed execution receipt strictly from a [`VerifiedExecSession`] witness.
+    pub fn from_verified_session(
+        session: &VerifiedExecSession,
         require_spec_verified: bool,
         return_value: i64,
         elapsed_us: u64,
     ) -> Result<Self, crate::error::Failure> {
-        admitted.ensure_admitted()?;
-        let spec_verified = admitted.is_live_replayed;
+        let VerifiedExecSession {
+            is_authenticated,
+            is_execution_authorized,
+            is_live_replayed,
+            is_independent_kernel_verified,
+            is_cache_hit,
+            npkg_blake3,
+            artifact_blake3,
+            exec_text_blake3,
+            spec_id,
+            payload_cache_path: _,
+        } = session;
+        if !*is_authenticated || !*is_execution_authorized {
+            return Err(crate::error::Failure::new(
+                crate::error::E_UNADMITTED_REJECTED,
+                "unadmitted or unauthorized session rejected fail-closed",
+            ));
+        }
+        let spec_verified = *is_live_replayed;
         if require_spec_verified && !spec_verified {
             return Err(crate::error::Failure::new(
                 crate::error::E_SPEC_UNVERIFIED,
@@ -178,16 +302,17 @@ impl ExecJsonReceipt {
         }
         let mut receipt = Self {
             schema: String::from(EXEC_JSON_RECEIPT_SCHEMA),
-            admitted: true,
+            admitted: *is_live_replayed,
+            execution_authorized: *is_execution_authorized,
             spec_verified,
-            independent_kernel_verified: admitted.is_independent_kernel_verified,
-            code_blake3: admitted.exec_text_blake3.clone(),
-            artifact_blake3: admitted.artifact_blake3.clone(),
-            npkg_blake3: admitted.npkg_blake3.clone(),
-            spec_id: admitted.spec_id.clone(),
+            independent_kernel_verified: *is_independent_kernel_verified,
+            code_blake3: exec_text_blake3.clone(),
+            artifact_blake3: artifact_blake3.clone(),
+            npkg_blake3: npkg_blake3.clone(),
+            spec_id: spec_id.clone(),
             return_value,
             elapsed_us,
-            cache_hit: admitted.is_cache_hit,
+            cache_hit: *is_cache_hit,
             receipt_blake3: String::new(),
         };
         receipt.receipt_blake3 = receipt.compute_digest();
@@ -196,6 +321,10 @@ impl ExecJsonReceipt {
 
     pub const fn admitted(&self) -> bool {
         self.admitted
+    }
+
+    pub const fn execution_authorized(&self) -> bool {
+        self.execution_authorized
     }
 
     pub const fn spec_verified(&self) -> bool {
@@ -222,6 +351,7 @@ impl ExecJsonReceipt {
         let Self {
             schema,
             admitted,
+            execution_authorized,
             spec_verified,
             independent_kernel_verified,
             code_blake3,
@@ -247,6 +377,7 @@ impl ExecJsonReceipt {
         }
         h.update(&[
             u8::from(*admitted),
+            u8::from(*execution_authorized),
             u8::from(*spec_verified),
             u8::from(*independent_kernel_verified),
             u8::from(*cache_hit),

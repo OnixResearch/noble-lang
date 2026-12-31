@@ -6122,21 +6122,115 @@ const fn rbit(g: Gpr) -> u16 {
     1u16 << g.enc()
 }
 
-/// Exact `(uses_mask, defs_mask, reads_flags, writes_all_flags, pure_reg_def, reads_spill_off, writes_spill_off)`
-/// for a single [`SuperoptTypedInst`] (exhaustive, zero wildcards).
-fn superopt_inst_effect(inst: SuperoptTypedInst) -> InstEffect {
+/// Exact instruction side-effect summary for a [`SuperoptTypedInst`], explicitly separating
+/// `writes_all_flags` (overwrites all condition flags and kills live flags in backward liveness)
+/// from `clobbers_any_flag` (includes partial CF/OF clobbers from `imul`, `rol`/`ror`, shifts,
+/// and `inc` so flag-preservation peepholes never misclassify partial flag writers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SuperoptInstEffect {
+    pub uses_mask: u16,
+    pub defs_mask: u16,
+    pub reads_flags: bool,
+    pub writes_all_flags: bool,
+    pub clobbers_any_flag: bool,
+    pub pure_elim_ok: bool,
+    pub barrier: bool,
+    pub read_spill: Option<u32>,
+    pub write_spill: Option<u32>,
+}
+
+impl SuperoptInstEffect {
+    /// Returns `true` iff the instruction preserves all EFLAGS bits unmodified.
+    #[must_use]
+    pub const fn preserves_all_flags(self) -> bool {
+        !self.clobbers_any_flag
+    }
+
+    const fn to_ra_effect(self) -> InstEffect {
+        let Self {
+            uses_mask,
+            defs_mask,
+            reads_flags,
+            writes_all_flags,
+            clobbers_any_flag: _,
+            pure_elim_ok,
+            barrier,
+            read_spill,
+            write_spill,
+        } = self;
+        InstEffect {
+            uses_mask,
+            defs_mask,
+            reads_flags,
+            writes_all_flags,
+            pure_elim_ok,
+            barrier,
+            read_spill,
+            write_spill,
+        }
+    }
+}
+
+/// Exact `(uses_mask, defs_mask, reads_flags, writes_all_flags, clobbers_any_flag, pure_elim_ok,
+/// barrier, read_spill, write_spill)` for a single [`SuperoptTypedInst`] (exhaustive, zero wildcards).
+///
+/// ```
+/// use noble_lower::store_world_superopt::superopt_inst_effect;
+/// use noble_lower::x86_typed::{AluOp, DispKind, Gpr, SuperoptTypedInst};
+///
+/// let imul_eff = superopt_inst_effect(SuperoptTypedInst::ImulRRI8 {
+///     dst: Gpr::Rax,
+///     src: Gpr::Rdi,
+///     imm8: 3,
+/// });
+/// assert!(imul_eff.clobbers_any_flag);
+/// assert!(!imul_eff.writes_all_flags);
+/// assert!(!imul_eff.preserves_all_flags());
+///
+/// let rol_eff = superopt_inst_effect(SuperoptTypedInst::Rol64Imm8 {
+///     dst: Gpr::Rax,
+///     shamt: 7,
+/// });
+/// assert!(rol_eff.clobbers_any_flag);
+/// assert!(!rol_eff.writes_all_flags);
+///
+/// let ror_eff = superopt_inst_effect(SuperoptTypedInst::Ror32One(Gpr::Rax));
+/// assert!(ror_eff.clobbers_any_flag);
+/// assert!(!ror_eff.writes_all_flags);
+///
+/// let lea_eff = superopt_inst_effect(SuperoptTypedInst::LeaDisp {
+///     dst: Gpr::Rax,
+///     base: Gpr::Rdi,
+///     disp: DispKind::Disp8(8),
+/// });
+/// assert!(!lea_eff.clobbers_any_flag);
+/// assert!(!lea_eff.writes_all_flags);
+/// assert!(lea_eff.preserves_all_flags());
+///
+/// let alu_eff = superopt_inst_effect(SuperoptTypedInst::Alu32RR {
+///     op: AluOp::Add,
+///     dst: Gpr::Rax,
+///     src: Gpr::Rdi,
+/// });
+/// assert!(alu_eff.clobbers_any_flag);
+/// assert!(alu_eff.writes_all_flags);
+/// ```
+#[must_use]
+pub fn superopt_inst_effect(inst: SuperoptTypedInst) -> SuperoptInstEffect {
     let base = |uses_mask: u16,
                 defs_mask: u16,
                 reads_flags: bool,
                 writes_all_flags: bool,
+                clobbers_any_flag: bool,
                 pure_elim_ok: bool,
                 barrier: bool,
                 read_spill: Option<u32>,
-                write_spill: Option<u32>| InstEffect {
+                write_spill: Option<u32>| SuperoptInstEffect {
         uses_mask,
         defs_mask,
         reads_flags,
         writes_all_flags,
+        clobbers_any_flag: writes_all_flags || clobbers_any_flag,
         pure_elim_ok,
         barrier,
         read_spill,
@@ -6144,19 +6238,59 @@ fn superopt_inst_effect(inst: SuperoptTypedInst) -> InstEffect {
     };
 
     match inst {
-        SuperoptTypedInst::Base(ri) => regalloc_inst_effect(ri),
+        SuperoptTypedInst::Base(ri) => {
+            let ra = regalloc_inst_effect(ri);
+            let partial_flag_clobber = matches!(
+                ri,
+                RegAllocInst::ImulRR { .. }
+                    | RegAllocInst::ShiftCl { .. }
+                    | RegAllocInst::ShiftImm8 { .. }
+                    | RegAllocInst::ShiftOne { .. }
+                    | RegAllocInst::IncReg(_)
+            );
+            SuperoptInstEffect {
+                uses_mask: ra.uses_mask,
+                defs_mask: ra.defs_mask,
+                reads_flags: ra.reads_flags,
+                writes_all_flags: ra.writes_all_flags,
+                clobbers_any_flag: ra.writes_all_flags || partial_flag_clobber,
+                pure_elim_ok: ra.pure_elim_ok,
+                barrier: ra.barrier,
+                read_spill: ra.read_spill,
+                write_spill: ra.write_spill,
+            }
+        }
         SuperoptTypedInst::Mov32ZextRR { dst, src }
-        | SuperoptTypedInst::ImulRRI8 { dst, src, .. }
+        | SuperoptTypedInst::LeaDisp { dst, base: src, .. } => base(
+            rbit(src),
+            rbit(dst),
+            false,
+            false,
+            false,
+            true,
+            false,
+            None,
+            None,
+        ),
+        SuperoptTypedInst::ImulRRI8 { dst, src, .. }
         | SuperoptTypedInst::ImulRRI32 { dst, src, .. }
         | SuperoptTypedInst::Imul32RRI8 { dst, src, .. }
-        | SuperoptTypedInst::Imul32RRI32 { dst, src, .. }
-        | SuperoptTypedInst::LeaDisp { dst, base: src, .. } => {
-            base(rbit(src), rbit(dst), false, false, true, false, None, None)
-        }
+        | SuperoptTypedInst::Imul32RRI32 { dst, src, .. } => base(
+            rbit(src),
+            rbit(dst),
+            false,
+            false,
+            true,
+            true,
+            false,
+            None,
+            None,
+        ),
         SuperoptTypedInst::Alu32RR { op: _, dst, src } => base(
             rbit(dst) | rbit(src),
             rbit(dst),
             false,
+            true,
             true,
             true,
             false,
@@ -6165,22 +6299,39 @@ fn superopt_inst_effect(inst: SuperoptTypedInst) -> InstEffect {
         ),
         SuperoptTypedInst::Alu32RI8 { op: _, dst, .. }
         | SuperoptTypedInst::Alu32RI32 { op: _, dst, .. }
-        | SuperoptTypedInst::Neg64(dst) => {
-            base(rbit(dst), rbit(dst), false, true, true, false, None, None)
-        }
+        | SuperoptTypedInst::Neg64(dst) => base(
+            rbit(dst),
+            rbit(dst),
+            false,
+            true,
+            true,
+            true,
+            false,
+            None,
+            None,
+        ),
         SuperoptTypedInst::Rol64One(r)
         | SuperoptTypedInst::Ror64One(r)
         | SuperoptTypedInst::Rol64Imm8 { dst: r, .. }
         | SuperoptTypedInst::Rol32One(r)
         | SuperoptTypedInst::Ror32One(r)
-        | SuperoptTypedInst::Rol32Imm8 { dst: r, .. } => {
-            base(rbit(r), rbit(r), false, false, true, false, None, None)
-        }
+        | SuperoptTypedInst::Rol32Imm8 { dst: r, .. } => base(
+            rbit(r),
+            rbit(r),
+            false,
+            false,
+            true,
+            true,
+            false,
+            None,
+            None,
+        ),
         SuperoptTypedInst::Rol64Cl(r) => base(
             rbit(r) | rbit(Gpr::Rcx),
             rbit(r),
             false,
             false,
+            true,
             true,
             false,
             None,
@@ -6191,6 +6342,7 @@ fn superopt_inst_effect(inst: SuperoptTypedInst) -> InstEffect {
         } => base(
             rbit(b) | rbit(idx),
             rbit(dst),
+            false,
             false,
             false,
             true,
@@ -6207,6 +6359,7 @@ fn superopt_inst_effect(inst: SuperoptTypedInst) -> InstEffect {
             false,
             false,
             false,
+            false,
             None,
             None,
         ),
@@ -6219,12 +6372,13 @@ fn superopt_inst_effect(inst: SuperoptTypedInst) -> InstEffect {
             false,
             false,
             false,
+            false,
             None,
             None,
         ),
         SuperoptTypedInst::VmovdquLoad { base: b, .. }
         | SuperoptTypedInst::VmovdquStore { base: b, .. } => {
-            base(rbit(b), 0, false, false, false, false, None, None)
+            base(rbit(b), 0, false, false, false, false, false, None, None)
         }
         SuperoptTypedInst::VmovdquLoadIdx { base: b, idx, .. }
         | SuperoptTypedInst::VmovdquStoreIdx { base: b, idx, .. } => base(
@@ -6234,12 +6388,15 @@ fn superopt_inst_effect(inst: SuperoptTypedInst) -> InstEffect {
             false,
             false,
             false,
+            false,
             None,
             None,
         ),
         SuperoptTypedInst::Vpaddd { .. }
         | SuperoptTypedInst::Vpxor { .. }
-        | SuperoptTypedInst::Vzeroupper => base(0, 0, false, false, false, false, None, None),
+        | SuperoptTypedInst::Vzeroupper => {
+            base(0, 0, false, false, false, false, false, None, None)
+        }
     }
 }
 
@@ -6320,7 +6477,7 @@ impl PeepholeInst for SuperoptTypedInst {
     }
 
     fn inst_effect(self) -> InstEffect {
-        superopt_inst_effect(self)
+        superopt_inst_effect(self).to_ra_effect()
     }
 
     fn forward_read_operands(
@@ -6546,8 +6703,10 @@ fn optimize_superopt_asm(
                 }
 
                 // Redundant `test r, r` immediately after 64-bit or 32-bit flag-setting ALU
-                // on `r`, followed by `je`/`jne`.
-                if i + 2 < compact_items.len() {
+                // on `r`, followed by `je`/`jne` (strictly when flags are dead after the branch,
+                // because `test` clears CF/OF and sets 64-bit SF whereas ALU sets CF/OF and
+                // 32-bit ALU sets 32-bit SF).
+                if i + 2 < compact_items.len() && !compact_flags[i + 2] {
                     if let (
                         TypedAsmItem::Inst(alu_inst),
                         TypedAsmItem::Inst(SuperoptTypedInst::Base(RegAllocInst::TestSelf(tr))),

@@ -9,7 +9,7 @@
 
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::os::unix::io::AsRawFd as _;
-use std::os::unix::process::CommandExt as _;
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 
 const EXIT_DENIED: i32 = 126;
 
@@ -3142,8 +3142,8 @@ fn run() -> Result<(), noble_execd::error::Failure> {
     let validated_sock = validate_daemon_socket(&inv.socket_path, current_uid)?;
     let admitted =
         noble_execd::client::request_exec_admit(&validated_sock.canonical_path, &inv.npkg_path)?;
-    admitted.ensure_admitted()?;
-    if inv.require_spec_verified && !admitted.is_live_replayed {
+    let verified_session = admitted.ensure_admitted()?;
+    if inv.require_spec_verified && !verified_session.is_live_replayed() {
         return Err(noble_execd::error::Failure::new(
             noble_execd::error::E_SPEC_UNVERIFIED,
             "execution requires live spec-verified replay (--require-spec-verified)",
@@ -3165,20 +3165,33 @@ fn run() -> Result<(), noble_execd::error::Failure> {
     cmd.args(&inv.forwarded_args);
 
     if inv.json_mode {
-        let output = cmd.output().map_err(|exec_err| {
-            noble_execd::error::Failure::new(
-                noble_execd::error::E_EXEC_FAILED,
-                format!(
-                    "spawn failed for verified cached ELF `{}`: {exec_err}",
-                    verified_exec.canonical_path.display()
-                ),
-            )
-        })?;
+        // Under `--json`, child stdout/stderr are discarded; redirect directly to `/dev/null`
+        // so memory stays strictly O(1) and a noisy child cannot exhaust memory or block on pipes.
+        let status = cmd
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|exec_err| {
+                noble_execd::error::Failure::new(
+                    noble_execd::error::E_EXEC_FAILED,
+                    format!(
+                        "spawn failed for verified cached ELF `{}`: {exec_err}",
+                        verified_exec.canonical_path.display()
+                    ),
+                )
+            })?;
         drop(verified_exec);
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let return_value = output.status.code().map_or(-1i64, i64::from);
-        let receipt = noble_execd::rpc::protocol::ExecJsonReceipt::from_admitted_execution(
-            &admitted,
+        let exit_code: i32 = match status.code() {
+            Some(code) => code,
+            None => match status.signal() {
+                Some(sig) if sig > 0 => 128i32.saturating_add(sig),
+                _ => 1,
+            },
+        };
+        let return_value = i64::from(exit_code);
+        let receipt = noble_execd::rpc::protocol::ExecJsonReceipt::from_verified_session(
+            &verified_session,
             inv.require_spec_verified,
             return_value,
             elapsed_us,
@@ -3190,8 +3203,7 @@ fn run() -> Result<(), noble_execd::error::Failure> {
             )
         })?;
         println!("{rendered}");
-        if return_value != 0 {
-            let exit_code = i32::try_from(return_value).unwrap_or(1);
+        if exit_code != 0 {
             std::process::exit(exit_code);
         }
         return Ok(());

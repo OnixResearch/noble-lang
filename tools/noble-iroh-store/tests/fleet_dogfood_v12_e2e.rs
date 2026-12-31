@@ -7,7 +7,7 @@
 //!    independent `0o600` Ed25519 keys (`server.key`, `client.key`, `rogue.key`).
 //! 2. Production live `/health` status JSON snapshot via atomic temp-file + `fsync` + `rename`
 //!    (`write_health_snapshot_atomic` AND live `ucm-daemon --health-file` CLI subprocess!),
-//!    reporting active ALPNs, admitted `.npkg` v3 count, cache hits/misses, peer allowlist count,
+//!    reporting active ALPNs, `.npkg` v3 blob count, cache hits/misses, peer allowlist count,
 //!    uptime, binary version/schema, and verified canonical `snapshot_blake3` digest (plus
 //!    fail-closed symlink rejection!).
 //! 3. Real `.npkg` v3 kernel (both a Gate-17 code-bound `NLD1` proof kernel verified via
@@ -621,11 +621,28 @@ fn fleet_add(%a: i64, %b: i64) -> i64 {
             String::from_utf8_lossy(UCM_COMPUTE_ALPN).into_owned(),
         ]
     );
-    assert_eq!(snap_init.admitted_npkg_count, 2);
+    assert_eq!(snap_init.npkg_v3_blob_count, 2);
     assert_eq!(snap_init.allowed_peer_count, 1);
     assert_eq!(snap_init.cache_hits, 0);
     assert_eq!(snap_init.cache_misses, 0);
     assert!(snap_init.verify_digest());
+
+    // Symlink placed under blobs/ pointing at a real .npkg v3 file MUST NOT be counted (O_NOFOLLOW)
+    let blob_symlink = server_store.join("blobs").join("symlink-fake.npkg");
+    let first_blob_hex = exec_npkg_blob.to_hex();
+    let real_blob_path = server_store
+        .join("blobs")
+        .join(&first_blob_hex[..2])
+        .join(&first_blob_hex);
+    if real_blob_path.is_file() {
+        symlink(&real_blob_path, &blob_symlink).expect("create blob symlink");
+        let snap_after_sym = server.daemon_health_snapshot();
+        assert_eq!(
+            snap_after_sym.npkg_v3_blob_count, 2,
+            "symlink under blobs/ must not inflate npkg_v3_blob_count"
+        );
+        let _ = fs::remove_file(&blob_symlink);
+    }
 
     let health_symlink = health_dir.join("health-symlink.json");
     symlink(&health_path, &health_symlink).expect("create symlink");
@@ -877,7 +894,7 @@ fn fleet_add(%a: i64, %b: i64) -> i64 {
     assert_eq!(parsed_disk.schema, UCM_DAEMON_HEALTH_SCHEMA);
     assert_eq!(parsed_disk.binary_version, UCM_DAEMON_BINARY_VERSION);
     assert_eq!(parsed_disk.active_alpns.len(), 3);
-    assert_eq!(parsed_disk.admitted_npkg_count, 2);
+    assert_eq!(parsed_disk.npkg_v3_blob_count, 2);
     assert_eq!(parsed_disk.cache_misses, 1);
     assert_eq!(parsed_disk.cache_hits, 1);
     assert_eq!(parsed_disk.allowed_peer_count, 1);
@@ -931,7 +948,7 @@ fn fleet_add(%a: i64, %b: i64) -> i64 {
     .expect("parse cli health snapshot");
     assert!(cli_snap.verify_digest());
     assert_eq!(cli_snap.schema, UCM_DAEMON_HEALTH_SCHEMA);
-    assert_eq!(cli_snap.admitted_npkg_count, 2);
+    assert_eq!(cli_snap.npkg_v3_blob_count, 2);
     assert_eq!(cli_snap.allowed_peer_count, 1);
     assert_eq!(cli_snap.active_alpns.len(), 3);
 }

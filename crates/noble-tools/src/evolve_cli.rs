@@ -784,8 +784,17 @@ fn compute_evolve_receipt_blake3(receipt: &EvolvePromotionReceipt) -> String {
 // CLI Argument Parser & Entry Point
 // ============================================================================
 
-/// Parse `noble evolve <kernel.nssa> --store <dir> [--iterations N] [--bench-iters M] [--json]`.
-pub fn parse_evolve_cli_args(args: &[String]) -> Result<EvolveCliConfig, String> {
+/// Usage string printed by `noble evolve --help` / `-h`.
+pub const EVOLVE_CLI_USAGE: &str =
+    "usage: noble evolve <kernel.nssa> --store <dir> [--iterations N] \
+     [--bench-iters M] [--json] [--inject-mutant] [--clang-compare]";
+
+enum ParsedEvolveCli {
+    Help,
+    Run(EvolveCliConfig),
+}
+
+fn parse_evolve_cli_internal(args: &[String]) -> Result<ParsedEvolveCli, String> {
     let mut kernel_path: Option<PathBuf> = None;
     let mut store_dir: Option<PathBuf> = None;
     let mut iterations: usize = DEFAULT_EVOLVE_ITERATIONS;
@@ -855,11 +864,7 @@ pub fn parse_evolve_cli_args(args: &[String]) -> Result<EvolveCliConfig, String>
                 i += 1;
             }
             "-h" | "--help" => {
-                return Err(
-                    "usage: noble evolve <kernel.nssa> --store <dir> [--iterations N] \
-                     [--bench-iters M] [--json] [--inject-mutant] [--clang-compare]"
-                        .to_string(),
-                );
+                return Ok(ParsedEvolveCli::Help);
             }
             other if other.starts_with('-') => {
                 return Err(format!("E_EVOLVE_ARGS: unknown flag `{other}`"));
@@ -881,7 +886,7 @@ pub fn parse_evolve_cli_args(args: &[String]) -> Result<EvolveCliConfig, String>
     let store_dir = store_dir
         .ok_or_else(|| "E_EVOLVE_ARGS: missing required `--store <dir>` argument".to_string())?;
 
-    Ok(EvolveCliConfig {
+    Ok(ParsedEvolveCli::Run(EvolveCliConfig {
         kernel_path,
         store_dir,
         iterations,
@@ -889,12 +894,26 @@ pub fn parse_evolve_cli_args(args: &[String]) -> Result<EvolveCliConfig, String>
         json,
         inject_mutant,
         clang_compare,
-    })
+    }))
+}
+
+/// Parse `noble evolve <kernel.nssa> --store <dir> [--iterations N] [--bench-iters M] [--json]`.
+pub fn parse_evolve_cli_args(args: &[String]) -> Result<EvolveCliConfig, String> {
+    match parse_evolve_cli_internal(args)? {
+        ParsedEvolveCli::Help => Err(EVOLVE_CLI_USAGE.to_string()),
+        ParsedEvolveCli::Run(cfg) => Ok(cfg),
+    }
 }
 
 /// Top-level CLI entry point exported for `noble evolve ...`.
 pub fn run_evolve_command(args: &[String]) -> Result<(), String> {
-    let config = parse_evolve_cli_args(args)?;
+    let config = match parse_evolve_cli_internal(args)? {
+        ParsedEvolveCli::Help => {
+            println!("{EVOLVE_CLI_USAGE}");
+            return Ok(());
+        }
+        ParsedEvolveCli::Run(cfg) => cfg,
+    };
     let receipt = run_evolve_engine(&config)?;
     if config.json {
         println!("{}", receipt.to_json_pretty()?);
@@ -2043,6 +2062,7 @@ static uint64_t ref_kernel(uint8_t *buf0, const uint8_t *buf1, uint64_t op, uint
     );
     fs::write(&c_path, src).ok()?;
     let cc = Command::new(clang_bin)
+        .env("NIX_ENFORCE_NO_NATIVE", "0")
         .args(["-O3", "-march=native"])
         .arg(&c_path)
         .arg("-o")

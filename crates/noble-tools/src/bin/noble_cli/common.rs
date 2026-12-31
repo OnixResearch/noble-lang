@@ -290,9 +290,12 @@ pub(crate) fn print_usage() {
            dag <encode|inspect|diff|store-put|store-get> [args...]\n\
                Encode .nssa into store-native NFD1 hash-consed binary SSA DAGs, inspect/verify\n\
                NFD1 files, diff alpha-equivalence, or persist/fetch NFD1 CAS blobs (execution_admitted=false).\n\
-           ucm <init|add|update|move|alias|view|find|diff|merge|scratch|remote-pack|remote-verify> [args...]\n\
+           ucm <init|add|update|move|alias|view|find|diff|merge|scratch|prove|test|remote-pack|remote-verify> [args...]\n\
                Unison-grade store-first namespace branches, zero-cost rename/alias, reverse-dep propagation,\n\
-               3-way merge, hash-cached scratchpad, signature/hash search, and .npkg v3 remote closures (execution_admitted=false).\n\
+               3-way merge, hash-cached scratchpad, signature/hash search, prove/test, and .npkg v3 remote closures (execution_admitted=false).\n\
+           evolve <FILE.nssa> --store <DIR> [--iterations N] [--bench-iters M] [--json] [--inject-mutant] [--clang-compare]\n\
+               Closed-loop verified superoptimization & SIMD Pareto engine over the UCM store (5-lock\n\
+               spec freeze, multi-profile lowering, Zen 5 differential silicon gate, .npkg v3 Gate-17 admission).\n\
            view <FILE.nssa> [--style rust|c|nssa-annotated] [--json]\n\
                Strictly read-only, untrusted human syntax projection over canonical .nssa.\n\
            inspect <PATH(.nssa | .npkg | .unpkg | .nsto | dossier.json | .noble-cache)> [--json]\n\

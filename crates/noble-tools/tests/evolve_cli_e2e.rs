@@ -126,6 +126,39 @@ fn evolve_cli_args_and_fail_closed_unsound_candidate_rejection() {
     .unwrap_err();
     assert!(err_zero_iters.contains("E_EVOLVE_ARGS"));
 
+    // 1b. `noble evolve --help` and `-h` print usage to stdout and exit 0 (Audit2-MEDIUM-4)
+    assert!(run_evolve_command(&["--help".to_string()]).is_ok());
+    assert!(run_evolve_command(&["-h".to_string()]).is_ok());
+    let noble_bin = env!("CARGO_BIN_EXE_noble");
+    let help_out = std::process::Command::new(noble_bin)
+        .args(["evolve", "--help"])
+        .output()
+        .expect("run `noble evolve --help`");
+    assert!(
+        help_out.status.success(),
+        "`noble evolve --help` must exit 0, got {:?}",
+        help_out.status
+    );
+    let help_stdout = String::from_utf8_lossy(&help_out.stdout);
+    assert!(
+        help_stdout.contains("usage: noble evolve"),
+        "expected usage on stdout, got: {help_stdout}"
+    );
+    let top_help = std::process::Command::new(noble_bin)
+        .arg("--help")
+        .output()
+        .expect("run `noble --help`");
+    assert!(top_help.status.success());
+    let top_help_text = String::from_utf8_lossy(&top_help.stderr);
+    assert!(
+        top_help_text.contains("evolve <FILE.nssa>"),
+        "top-level help must document `evolve`"
+    );
+    assert!(
+        top_help_text.contains("|prove|test|"),
+        "top-level help must document `ucm prove`/`test`"
+    );
+
     // 2. Direct fail-closed unsound candidate rejection (`E_EVOLVE_CANDIDATE_UNSOUND`)
     let tmp = fresh_temp_dir("unsound-reject");
     let prog = parse_store_world_ssa(EVOLVE_DYN_AVX2_KERNEL_NSSA).expect("parse kernel");

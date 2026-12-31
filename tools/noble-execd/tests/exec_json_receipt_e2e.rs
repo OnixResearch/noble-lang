@@ -11,8 +11,10 @@ use noble_execd::agent_eval::{
 };
 use noble_execd::cache::{FsVerityMode, VerifyMode};
 use noble_execd::daemon::{self, Config};
-use noble_execd::error::{E_SPEC_UNVERIFIED, E_UNADMITTED_REJECTED};
-use noble_execd::rpc::protocol::{AdmitWirePayload, ExecJsonReceipt, EXEC_JSON_RECEIPT_SCHEMA};
+use noble_execd::error::{E_PROTOCOL, E_SPEC_UNVERIFIED, E_UNADMITTED_REJECTED};
+use noble_execd::rpc::protocol::{
+    AdmitWirePayload, ExecJsonReceipt, VerifiedExecSession, EXEC_JSON_RECEIPT_SCHEMA,
+};
 use noble_pcc::pqc_lms::{
     encode_hex, shake256_32, LmsPublicKey, LmsSignature, LMOTS_P, LMOTS_SHAKE_N32_W8,
     LMS_DOSSIER_APPROVAL_SIGNATURE_KIND, LMS_MAX_LEAVES, LMS_SHAKE_M32_H5, LMS_TREE_HEIGHT,
@@ -42,6 +44,22 @@ const LMS_D_INTR: [u8; 2] = [0x83, 0x83];
 
 /// Minimal freestanding x86-64 Linux ELF `_start` that exits cleanly with code 0.
 const X86_64_EXIT0_CODE: [u8; 10] = [
+    0xb8, 0xe7, 0x00, 0x00, 0x00, // mov eax, 231 (SYS_exit_group)
+    0x31, 0xff, // xor edi, edi
+    0x0f, 0x05, // syscall
+    0x90, // nop
+];
+
+/// Minimal freestanding x86-64 Linux ELF `_start` that terminates via SIGILL (4) via `ud2`.
+const X86_64_SIGILL_CODE: [u8; 4] = [0x0f, 0x0b, 0x90, 0x90];
+
+/// Minimal freestanding x86-64 Linux ELF `_start` that writes 16 bytes to stdout (fd 1) then exits 0.
+const X86_64_NOISY_STDOUT_EXIT0_CODE: [u8; 34] = [
+    0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1 (SYS_write)
+    0xbf, 0x01, 0x00, 0x00, 0x00, // mov edi, 1 (stdout)
+    0x48, 0x8d, 0x35, 0x00, 0x00, 0x00, 0x00, // lea rsi, [rip + 0]
+    0xba, 0x10, 0x00, 0x00, 0x00, // mov edx, 16
+    0x0f, 0x05, // syscall
     0xb8, 0xe7, 0x00, 0x00, 0x00, // mov eax, 231 (SYS_exit_group)
     0x31, 0xff, // xor edi, edi
     0x0f, 0x05, // syscall
@@ -304,9 +322,13 @@ fn align_up(val: usize, align: usize) -> usize {
     }
 }
 
-fn build_signed_exec_npkg(signer: &TestLmsSigner, leaf_q: u32, tag: &str) -> (Vec<u8>, String) {
+fn build_signed_exec_npkg_with_code(
+    signer: &TestLmsSigner,
+    leaf_q: u32,
+    tag: &str,
+    code_bytes: &[u8],
+) -> (Vec<u8>, String) {
     let sym_name = "_start";
-    let code_bytes = &X86_64_EXIT0_CODE;
     let elf_bytes = build_clean_et_dyn_elf(sym_name, code_bytes, 0x1000);
     let spec_id = *blake3::hash(format!("json-spec:{tag}").as_bytes()).as_bytes();
     let contract_id = *blake3::hash(format!("json-contract:{tag}").as_bytes()).as_bytes();
@@ -450,10 +472,14 @@ fn build_signed_exec_npkg(signer: &TestLmsSigner, leaf_q: u32, tag: &str) -> (Ve
     (out, encode_hex(&sym_text_b3))
 }
 
+fn build_signed_exec_npkg(signer: &TestLmsSigner, leaf_q: u32, tag: &str) -> (Vec<u8>, String) {
+    build_signed_exec_npkg_with_code(signer, leaf_q, tag, &X86_64_EXIT0_CODE)
+}
+
 #[test]
 fn exec_json_receipt_sealed_constructor_rejects_unadmitted_and_unverified() {
     let hex64 = "aa".repeat(32);
-    let mut payload = AdmitWirePayload {
+    let make_valid_payload = || AdmitWirePayload {
         schema: "noble-execd-rpc/v2".to_string(),
         is_authenticated: true,
         is_execution_authorized: true,
@@ -469,37 +495,103 @@ fn exec_json_receipt_sealed_constructor_rejects_unadmitted_and_unverified() {
         artifact_blake3: hex64.clone(),
         exec_text_off: 4096,
         exec_text_len: 10,
-        exec_text_blake3: hex64,
+        exec_text_blake3: hex64.clone(),
         payload_cache_path: "/tmp/cache/aa.elf".to_string(),
         executable_entry_vaddr: Some(0x1000),
         symtab_json: "[]".to_string(),
         symbols: Vec::new(),
     };
 
-    // Valid authenticated+authorized receipt succeeds and digest verifies
-    let rcpt = ExecJsonReceipt::from_admitted_execution(&payload, false, 0, 123)
-        .expect("admitted payload mints sealed ExecJsonReceipt");
-    assert!(rcpt.admitted());
+    // 1. StaticUnreplayed (is_live_replayed == false) mints VerifiedExecSession,
+    //    and ExecJsonReceipt honestly reports admitted == false alongside execution_authorized == true!
+    let static_payload = make_valid_payload();
+    let static_session: VerifiedExecSession = static_payload
+        .ensure_admitted()
+        .expect("authenticated+authorized payload mints sealed VerifiedExecSession");
+    assert!(static_session.is_authenticated());
+    assert!(static_session.is_execution_authorized());
+    assert!(!static_session.is_live_replayed());
+
+    let rcpt = ExecJsonReceipt::from_verified_session(&static_session, false, 0, 123)
+        .expect("verified session mints sealed ExecJsonReceipt");
+    assert!(
+        !rcpt.admitted(),
+        "StaticUnreplayed MUST report admitted: false (INV-15)"
+    );
+    assert!(rcpt.execution_authorized());
     assert!(!rcpt.spec_verified());
     assert_eq!(rcpt.return_value(), 0);
     assert_eq!(rcpt.elapsed_us(), 123);
     assert!(rcpt.verify_digest());
 
-    // require_spec_verified=true fails closed when !is_live_replayed
-    let spec_err = ExecJsonReceipt::from_admitted_execution(&payload, true, 0, 123)
-        .expect_err("require_spec_verified MUST reject non-replayed admission");
+    // 2. require_spec_verified=true fails closed when !is_live_replayed
+    let spec_err = ExecJsonReceipt::from_verified_session(&static_session, true, 0, 123)
+        .expect_err("require_spec_verified MUST reject non-replayed session");
     assert_eq!(spec_err.code(), E_SPEC_UNVERIFIED);
 
-    // Unauthenticated payload fails closed with E_EXECD_UNADMITTED_REJECTED
+    // 3. Live-replayed session honestly reports admitted == true AND spec_verified == true
+    let mut replayed_payload = make_valid_payload();
+    replayed_payload.is_live_replayed = true;
+    replayed_payload.is_independent_kernel_verified = true;
+    let replayed_session = replayed_payload
+        .ensure_admitted()
+        .expect("live-replayed payload mints VerifiedExecSession");
+    let replayed_rcpt = ExecJsonReceipt::from_verified_session(&replayed_session, true, 0, 456)
+        .expect("live-replayed session satisfies require_spec_verified");
+    assert!(replayed_rcpt.admitted());
+    assert!(replayed_rcpt.execution_authorized());
+    assert!(replayed_rcpt.spec_verified());
+    assert!(replayed_rcpt.verify_digest());
+
+    // 4. Reject inconsistent independent_kernel_verified=true without live_replayed
+    let mut inconsistent = make_valid_payload();
+    inconsistent.is_independent_kernel_verified = true;
+    let inc_err = inconsistent
+        .ensure_admitted()
+        .expect_err("independent_kernel_verified without live_replayed MUST fail closed");
+    assert_eq!(inc_err.code(), E_PROTOCOL);
+
+    // 5. Reject non-hex, uppercase hex, or wrong-length digests across ALL 4 canonical digests
+    let bad_hex_cases = [
+        "zz".repeat(32),
+        "AA".repeat(32),
+        "a".repeat(63),
+        String::new(),
+    ];
+    for bad in &bad_hex_cases {
+        for field_idx in 0..4 {
+            let mut p = make_valid_payload();
+            match field_idx {
+                0 => p.npkg_blake3 = bad.clone(),
+                1 => p.artifact_blake3 = bad.clone(),
+                2 => p.exec_text_blake3 = bad.clone(),
+                3 => p.spec_id = bad.clone(),
+                _ => unreachable!(),
+            }
+            let err = p
+                .ensure_admitted()
+                .expect_err("malformed digest MUST be rejected fail-closed");
+            assert_eq!(
+                err.code(),
+                E_PROTOCOL,
+                "field_idx={field_idx} bad=`{bad}` must return E_PROTOCOL"
+            );
+        }
+    }
+
+    // 6. Unauthenticated payload fails closed with E_EXECD_UNADMITTED_REJECTED
+    let mut payload = make_valid_payload();
     payload.is_authenticated = false;
-    let auth_err = ExecJsonReceipt::from_admitted_execution(&payload, false, 0, 123)
+    let auth_err = payload
+        .ensure_admitted()
         .expect_err("unauthenticated payload MUST fail closed");
     assert_eq!(auth_err.code(), E_UNADMITTED_REJECTED);
 
-    // Unauthorized payload fails closed with E_EXECD_UNADMITTED_REJECTED
+    // 7. Unauthorized payload fails closed with E_EXECD_UNADMITTED_REJECTED
     payload.is_authenticated = true;
     payload.is_execution_authorized = false;
-    let unauth_err = ExecJsonReceipt::from_admitted_execution(&payload, false, 0, 123)
+    let unauth_err = payload
+        .ensure_admitted()
         .expect_err("unauthorized payload MUST fail closed");
     assert_eq!(unauth_err.code(), E_UNADMITTED_REJECTED);
 }
@@ -562,12 +654,73 @@ fn live_noble_exec_json_receipt_and_fail_closed_tamper_and_dev_key() {
     let receipt: serde_json::Value =
         serde_json::from_slice(&ok_out.stdout).expect("parse noble-exec --json stdout");
     assert_eq!(receipt["schema"], EXEC_JSON_RECEIPT_SCHEMA);
-    assert_eq!(receipt["admitted"], true);
+    // Daemon runs StaticUnreplayed (live_replay: None) -> MUST honestly report admitted: false
+    // alongside execution_authorized: true (INV-15).
+    assert_eq!(receipt["admitted"], false);
+    assert_eq!(receipt["execution_authorized"], true);
     assert_eq!(receipt["spec_verified"], false);
     assert_eq!(receipt["code_blake3"], expected_code_b3);
     assert_eq!(receipt["return_value"], 0);
     assert!(receipt["elapsed_us"].is_u64());
     assert_eq!(receipt["receipt_blake3"].as_str().map(str::len), Some(64));
+
+    // 2b. Noisy child writing to stdout under --json has stdout redirected to /dev/null
+    //     (O(1) memory, never corrupts JSON receipt stdout).
+    let (noisy_npkg, noisy_code_b3) =
+        build_signed_exec_npkg_with_code(&signer, 1, "noisy", &X86_64_NOISY_STDOUT_EXIT0_CODE);
+    let noisy_path = dir.join("noisy.npkg");
+    std::fs::write(&noisy_path, &noisy_npkg).expect("write noisy.npkg");
+    let noisy_out = Command::new(exec_bin)
+        .args([
+            "--json",
+            "--socket",
+            sock_path.to_str().expect("sock utf8"),
+            "--cache-dir",
+            cache_dir.to_str().expect("cache utf8"),
+            noisy_path.to_str().expect("noisy utf8"),
+        ])
+        .output()
+        .expect("run noble-exec --json on noisy child");
+    assert!(
+        noisy_out.status.success(),
+        "noisy child failed: stderr={}",
+        String::from_utf8_lossy(&noisy_out.stderr)
+    );
+    let noisy_rcpt: serde_json::Value =
+        serde_json::from_slice(&noisy_out.stdout).expect("clean JSON receipt despite noisy child");
+    assert_eq!(noisy_rcpt["code_blake3"], noisy_code_b3);
+    assert_eq!(noisy_rcpt["admitted"], false);
+    assert_eq!(noisy_rcpt["execution_authorized"], true);
+    assert_eq!(noisy_rcpt["return_value"], 0);
+
+    // 2c. Signal-killed child (ud2 -> SIGILL = 4) exits with 128 + 4 = 132 (NOT -1/255)
+    let (sig_npkg, sig_code_b3) =
+        build_signed_exec_npkg_with_code(&signer, 2, "sigill", &X86_64_SIGILL_CODE);
+    let sig_path = dir.join("sigill.npkg");
+    std::fs::write(&sig_path, &sig_npkg).expect("write sigill.npkg");
+    let sig_out = Command::new(exec_bin)
+        .args([
+            "--json",
+            "--socket",
+            sock_path.to_str().expect("sock utf8"),
+            "--cache-dir",
+            cache_dir.to_str().expect("cache utf8"),
+            sig_path.to_str().expect("sigill utf8"),
+        ])
+        .output()
+        .expect("run noble-exec --json on SIGILL child");
+    assert_eq!(
+        sig_out.status.code(),
+        Some(132),
+        "SIGILL child must exit with 128 + 4 = 132, stderr={}",
+        String::from_utf8_lossy(&sig_out.stderr)
+    );
+    let sig_rcpt: serde_json::Value =
+        serde_json::from_slice(&sig_out.stdout).expect("parse SIGILL JSON receipt");
+    assert_eq!(sig_rcpt["code_blake3"], sig_code_b3);
+    assert_eq!(sig_rcpt["return_value"], 132);
+    assert_eq!(sig_rcpt["admitted"], false);
+    assert_eq!(sig_rcpt["execution_authorized"], true);
 
     // 3. --require-spec-verified fails closed against non-replayed daemon
     let unverified_out = Command::new(exec_bin)
