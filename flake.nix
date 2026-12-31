@@ -4455,6 +4455,119 @@ ${verifyModuleCalls}
         };
       };
 
+      lean-tk-track3-machine-byte-closure = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-track3-machine-byte-closure";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification closing all 4 remaining machine-byte proof gaps (FleetX86_64ByteProof, NobleSqliteX86MemSemSimProof, NobleAdler32ScalarSwarByteProof, NobleFullParserSymbolicStepProof)";
+        receiptName = "lean-tk-track3-machine-byte-closure.log";
+        passBanner = "TRIPLE_KERNEL_TRACK3_MACHINE_BYTE_CLOSURE_PASS";
+        modules = [
+          {
+            name = "FleetX86_64ByteProof";
+            minDecls = 6000;
+            theorems = [
+              "FleetX86_64ByteProof.fleet_five_images_decode_and_cfg_verified"
+              "FleetX86_64ByteProof.onix_mesh_drop_x86_refines_model"
+              "FleetX86_64ByteProof.rising_tide_gate_x86_refines_model"
+              "FleetX86_64ByteProof.onixos_rescue_guard_x86_refines_model"
+              "FleetX86_64ByteProof.aspen_quorum_auth_x86_refines_model"
+              "FleetX86_64ByteProof.mantle_seal_verify_x86_refines_model"
+              "FleetX86_64ByteProof.mantle_seal_verify_x86_composed_with_crypto_producers"
+              "FleetX86_64ByteProof.neg_tamper_fleet_mesh_byte_breaks_refinement"
+            ];
+          }
+          {
+            name = "NobleSqliteX86MemSemSimProof";
+            minDecls = 4000;
+            theorems = [
+              "NobleSqliteX86MemSemSimProof.sql_three_images_decode_and_cfg_sim_verified"
+              "NobleSqliteX86MemSemSimProof.execSqlOp_simulates_execMemInstr"
+              "NobleSqliteX86MemSemSimProof.execX86Sql_simulates_execX86MemAbi"
+              "NobleSqliteX86MemSemSimProof.sqlBtreeBsearch_x86_simulates_execX86MemAbi"
+              "NobleSqliteX86MemSemSimProof.sqlWalChecksum_x86_simulates_execX86MemAbi"
+              "NobleSqliteX86MemSemSimProof.sqlVarintBatch_x86_simulates_execX86MemAbi"
+              "NobleSqliteX86MemSemSimProof.neg_tampered_sql_byte_rejected"
+            ];
+          }
+          {
+            name = "NobleAdler32ScalarSwarByteProof";
+            minDecls = 4200;
+            theorems = [
+              "NobleAdler32ScalarSwarByteProof.adler32ScalarSwar_decode_and_cfg_verified"
+              "NobleAdler32ScalarSwarByteProof.adler32ScalarSwar_universal_machine_byte_refinement"
+              "NobleAdler32ScalarSwarByteProof.adler32ScalarSwar_rfc1950_machine_kats"
+              "NobleAdler32ScalarSwarByteProof.neg_tamper_swar_mult_breaks_refinement"
+            ];
+          }
+          {
+            name = "NobleFullParserSymbolicStepProof";
+            minDecls = 6500;
+            theorems = [
+              "NobleFullParserSymbolicStepProof.parser_reloc_tree_verified"
+              "NobleFullParserSymbolicStepProof.exec_lifts_to_execReloc"
+              "NobleFullParserSymbolicStepProof.http_symbolic_reloc_exec_universal"
+              "NobleFullParserSymbolicStepProof.dns_symbolic_reloc_exec_universal"
+              "NobleFullParserSymbolicStepProof.neg_aliased_out_in_corrupts_input_during_symbolic_step"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-native-refine-ext4 = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-native-refine-ext4";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleNativeRefineExt4 (non-leaf call_sw, BE, AVX2, closed-form step/stack bound synthesis)";
+        receiptName = "lean-tk-native-refine-ext4.log";
+        passBanner = "TRIPLE_KERNEL_NATIVE_REFINE_EXT4_PASS";
+        modules = [
+          {
+            name = "NobleNativeRefineExt4";
+            minDecls = 4200;
+            theorems = [
+              "NobleNativeRefineExt4.validateComposedExt4_sound"
+              "NobleNativeRefineExt4.synthClosedFormBounds_sound"
+              "NobleNativeRefineExt4.witnessExt4Caller_e2e"
+              "NobleNativeRefineExt4.witnessExt4Simd_e2e"
+              "NobleNativeRefineExt4.synthDepth2_e2e_sound"
+              "NobleNativeRefineExt4.negA_under_reported_step_bound_rejected"
+              "NobleNativeRefineExt4.negB_uncertified_clobbering_callee_rejected"
+              "NobleNativeRefineExt4.negC_mismatched_bswap_endianness_rejected"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-lexical-borrow-par-split = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-lexical-borrow-par-split";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleLexicalBorrowSound (Austral/Pure-Borrow split_mut) and NobleParSplitMutSound (N-way List.Perm fork-join schedule confluence)";
+        receiptName = "lean-tk-lexical-borrow-par-split.log";
+        passBanner = "TRIPLE_KERNEL_LEXICAL_BORROW_PAR_SPLIT_PASS";
+        modules = [
+          {
+            name = "NobleLexicalBorrowSound";
+            minDecls = 1800;
+            theorems = [
+              "NobleLexicalBorrowSound.splitMut_disjoint"
+              "NobleLexicalBorrowSound.splitMut_nested_three_way_disjoint"
+              "NobleLexicalBorrowSound.splitMut_write_left_preserves_right"
+              "NobleLexicalBorrowSound.lexicalBorrow_checker_sound"
+              "NobleLexicalBorrowSound.neg_overlapping_split_rejected"
+              "NobleLexicalBorrowSound.neg_write_through_shared_borrow_rejected"
+            ];
+          }
+          {
+            name = "NobleParSplitMutSound";
+            minDecls = 1600;
+            theorems = [
+              "NobleParSplitMutSound.parSplitPartition_pairwise_disjoint"
+              "NobleParSplitMutSound.parSplitPartition_exact_cover"
+              "NobleParSplitMutSound.parSplitMut_commutes"
+              "NobleParSplitMutSound.parSplitMutN_schedule_invariant"
+              "NobleParSplitMutSound.concrete_4way_par_split_mut_schedule_invariant"
+              "NobleParSplitMutSound.neg_overlapping_kernels_not_commutative"
+            ];
+          }
+        ];
+      };
+
       fpgaToolchainPins = builtins.fromJSON (builtins.readFile ./pins/fpga-toolchain.json);
     in
     {
@@ -4554,6 +4667,9 @@ ${verifyModuleCalls}
           lean-tk-store-dag-composition
           lean-tk-ouroboros-dag-functor
           lean-tk-standards-npkg-v3-contracts
+          lean-tk-track3-machine-byte-closure
+          lean-tk-native-refine-ext4
+          lean-tk-lexical-borrow-par-split
           ;
       };
 

@@ -2,15 +2,16 @@
 //! Single-Endpoint Multi-ALPN Multiplexed Iroh QUIC Server (`ucm_multiplex`).
 //!
 //! Binds **ONE** `iroh::Endpoint` on **ONE** `EndpointId` and **ONE** UDP socket advertising
-//! BOTH:
+//! ALL THREE Noble UCM ALPNs:
 //! - `NOBLE_UCM_SYNC_ALPN` (`noble-ucm-sync/v1`)
 //! - `NOBLE_UCM_CACHE_SYNC_ALPN` (`noble-ucm-cache-sync/v1`)
+//! - `UCM_COMPUTE_ALPN` (`noble-ucm-compute/v1`)
 //!
 //! Strictly outside Noble's Trusted Computing Base (`#![forbid(unsafe_code)]`, zero lint
 //! suppressions, zero inline unit tests, zero struct wildcards, zero copy-pasted protocol logic).
-//! Live `reload_allowed_peers` / `reload_access_policy` updates both ALPN handlers atomically and
-//! notifies active connection loops so revoked persistent connections are closed immediately with
-//! application close code `4` (`E_TRANSPORT_PEER_UNAUTHORIZED`).
+//! Live `reload_allowed_peers` / `reload_access_policy` updates all three ALPN handlers atomically
+//! and notifies active connection loops so revoked persistent connections are closed immediately
+//! with application close code `4` (`E_TRANSPORT_PEER_UNAUTHORIZED`).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -36,6 +37,14 @@ use crate::ucm_cache_sync::{
     handle_cache_bi_stream, CacheAcceptShared, CacheStreamPermits, UcmCacheServerMetricsSnapshot,
     CACHE_SYNC_CONN_IDLE_TIMEOUT, CACHE_SYNC_STREAM_TIMEOUT, MAX_CACHE_SYNC_STREAMS_PER_CONN,
     NOBLE_UCM_CACHE_SYNC_ALPN, UCM_CACHE_HEALTH_SCHEMA,
+};
+use crate::ucm_remote_compute::{
+    handle_multiplex_compute_bi_stream, MultiplexComputeAcceptShared,
+    MultiplexComputeStreamPermits, UcmComputeServerMetricsSnapshot, COMPUTE_CONN_IDLE_TIMEOUT,
+    COMPUTE_STREAM_TIMEOUT, MAX_COMPUTE_STREAMS_PER_CONN, UCM_COMPUTE_HEALTH_SCHEMA,
+};
+pub use crate::ucm_remote_compute::{
+    ComputeCacheWritePolicy, ComputeCacheWriteRule, UCM_COMPUTE_ALPN,
 };
 use crate::ucm_sync::{
     access_allowed_peer_count, access_allows_peer, access_bind_profile_snapshot,
@@ -63,6 +72,7 @@ const MAX_MULTIPLEX_TRACKED_PEERS: usize = 512;
 enum MultiplexAlpn {
     UcmSync,
     UcmCacheSync,
+    UcmCompute,
 }
 
 impl MultiplexAlpn {
@@ -71,6 +81,8 @@ impl MultiplexAlpn {
             Some(Self::UcmSync)
         } else if alpn == NOBLE_UCM_CACHE_SYNC_ALPN {
             Some(Self::UcmCacheSync)
+        } else if alpn == UCM_COMPUTE_ALPN {
+            Some(Self::UcmCompute)
         } else {
             None
         }
@@ -80,6 +92,7 @@ impl MultiplexAlpn {
         match self {
             Self::UcmSync => MAX_STREAMS_PER_CONN,
             Self::UcmCacheSync => MAX_CACHE_SYNC_STREAMS_PER_CONN,
+            Self::UcmCompute => MAX_COMPUTE_STREAMS_PER_CONN,
         }
     }
 
@@ -87,12 +100,13 @@ impl MultiplexAlpn {
         match self {
             Self::UcmSync => UCM_CONN_IDLE_TIMEOUT,
             Self::UcmCacheSync => CACHE_SYNC_CONN_IDLE_TIMEOUT,
+            Self::UcmCompute => COMPUTE_CONN_IDLE_TIMEOUT,
         }
     }
 }
 
-/// Single-endpoint multi-ALPN Iroh QUIC server serving both `noble-ucm-sync/v1` and
-/// `noble-ucm-cache-sync/v1` on one `EndpointId` and one UDP socket.
+/// Single-endpoint multi-ALPN Iroh QUIC server serving `noble-ucm-sync/v1`,
+/// `noble-ucm-cache-sync/v1`, and `noble-ucm-compute/v1` on one `EndpointId` and one UDP socket.
 #[derive(Clone)]
 pub struct IrohUcmMultiplexServer {
     endpoint: Endpoint,
@@ -100,6 +114,7 @@ pub struct IrohUcmMultiplexServer {
     bind_profile: Arc<TransportBindProfile>,
     allowed_peers: LiveAllowedPeers,
     access_policy: Arc<RwLock<UcmSyncAccessPolicy>>,
+    cache_write_rule: Arc<RwLock<ComputeCacheWriteRule>>,
     policy_rev_tx: Arc<watch::Sender<u64>>,
     ucm_served_requests: Arc<AtomicU64>,
     ucm_blobs_served: Arc<AtomicU64>,
@@ -107,6 +122,9 @@ pub struct IrohUcmMultiplexServer {
     cache_served_requests: Arc<AtomicU64>,
     cache_blobs_served: Arc<AtomicU64>,
     cache_bytes_served: Arc<AtomicU64>,
+    compute_served_requests: Arc<AtomicU64>,
+    compute_cache_hits: Arc<AtomicU64>,
+    compute_cache_misses: Arc<AtomicU64>,
     rejected_unauthorized_peers: Arc<AtomicU64>,
 }
 
@@ -131,11 +149,49 @@ impl IrohUcmMultiplexServer {
         .await
     }
 
-    /// Bind ONE `iroh::Endpoint` advertising BOTH `NOBLE_UCM_SYNC_ALPN` and
-    /// `NOBLE_UCM_CACHE_SYNC_ALPN` under an explicit [`TransportBindProfile`].
+    /// Bind ONE `iroh::Endpoint` advertising `NOBLE_UCM_SYNC_ALPN`, `NOBLE_UCM_CACHE_SYNC_ALPN`,
+    /// and `UCM_COMPUTE_ALPN` under an explicit [`TransportBindProfile`].
     pub async fn bind_with_profile(
         store_dir: PathBuf,
         push_policy: UcmPushPolicy,
+        secret_key: Option<SecretKey>,
+        profile: TransportBindProfile,
+    ) -> Result<Self, CoreError> {
+        Self::bind_with_profile_and_cache_rule(
+            store_dir,
+            push_policy,
+            ComputeCacheWriteRule::FollowPushPolicyPerPeer,
+            secret_key,
+            profile,
+        )
+        .await
+    }
+
+    /// Bind ONE `iroh::Endpoint` advertising all three Noble UCM ALPNs with an explicit
+    /// [`ComputeCacheWritePolicy`] controlling whether `EvalPureTerm` persists new `NPC1` entries.
+    pub async fn bind_with_profile_and_cache_policy(
+        store_dir: PathBuf,
+        push_policy: UcmPushPolicy,
+        cache_write_policy: ComputeCacheWritePolicy,
+        secret_key: Option<SecretKey>,
+        profile: TransportBindProfile,
+    ) -> Result<Self, CoreError> {
+        Self::bind_with_profile_and_cache_rule(
+            store_dir,
+            push_policy,
+            ComputeCacheWriteRule::from_explicit_policy(cache_write_policy),
+            secret_key,
+            profile,
+        )
+        .await
+    }
+
+    /// Bind ONE `iroh::Endpoint` advertising all three Noble UCM ALPNs with an explicit live
+    /// [`ComputeCacheWriteRule`] controlling per-peer `NPC1` cache writes in `EvalPureTerm`.
+    pub async fn bind_with_profile_and_cache_rule(
+        store_dir: PathBuf,
+        push_policy: UcmPushPolicy,
+        cache_write_rule: ComputeCacheWriteRule,
         secret_key: Option<SecretKey>,
         profile: TransportBindProfile,
     ) -> Result<Self, CoreError> {
@@ -158,6 +214,7 @@ impl IrohUcmMultiplexServer {
         let alpns = vec![
             NOBLE_UCM_SYNC_ALPN.to_vec(),
             NOBLE_UCM_CACHE_SYNC_ALPN.to_vec(),
+            UCM_COMPUTE_ALPN.to_vec(),
         ];
         let endpoint = bind_endpoint_with_profile(alpns, secret_key, &profile).await?;
         let allowed_peers = init_live_allowed_peers(&profile);
@@ -165,6 +222,7 @@ impl IrohUcmMultiplexServer {
             allowed_peers: allowed_peers.clone(),
             push_policy,
         }));
+        let cache_write_rule = Arc::new(RwLock::new(cache_write_rule));
         let (policy_rev_tx, _rx) = watch::channel(0u64);
         Ok(Self {
             endpoint,
@@ -172,6 +230,7 @@ impl IrohUcmMultiplexServer {
             bind_profile: Arc::new(profile),
             allowed_peers,
             access_policy,
+            cache_write_rule,
             policy_rev_tx: Arc::new(policy_rev_tx),
             ucm_served_requests: Arc::new(AtomicU64::new(0)),
             ucm_blobs_served: Arc::new(AtomicU64::new(0)),
@@ -179,6 +238,9 @@ impl IrohUcmMultiplexServer {
             cache_served_requests: Arc::new(AtomicU64::new(0)),
             cache_blobs_served: Arc::new(AtomicU64::new(0)),
             cache_bytes_served: Arc::new(AtomicU64::new(0)),
+            compute_served_requests: Arc::new(AtomicU64::new(0)),
+            compute_cache_hits: Arc::new(AtomicU64::new(0)),
+            compute_cache_misses: Arc::new(AtomicU64::new(0)),
             rejected_unauthorized_peers: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -188,8 +250,12 @@ impl IrohUcmMultiplexServer {
             .send_modify(|rev| *rev = rev.wrapping_add(1));
     }
 
-    /// Atomically replace BOTH the active peer allowlist and [`UcmPushPolicy`] across both ALPNs
+    /// Atomically replace BOTH the active peer allowlist and [`UcmPushPolicy`] across all three ALPNs
     /// and immediately close any revoked persistent connections with code `4`.
+    ///
+    /// When `next_push` is [`UcmPushPolicy::ReadOnly`], the live [`ComputeCacheWriteRule`] is also
+    /// atomically downgraded to [`ComputeCacheWriteRule::ForceReadOnly`] so live policy lockdown
+    /// immediately disables compute cache writes.
     pub fn reload_access_policy(
         &self,
         next_allowed: BTreeSet<EndpointId>,
@@ -206,14 +272,23 @@ impl IrohUcmMultiplexServer {
                 "{E_TRANSPORT_AUTH_REQUIRED}: access_policy lock poisoned"
             ))
         })?;
+        let mut rule_guard = self.cache_write_rule.write().map_err(|_| {
+            CoreError::Transport(format!(
+                "{E_TRANSPORT_AUTH_REQUIRED}: cache_write_rule lock poisoned"
+            ))
+        })?;
         swap_live_allowed_peers(&guard.allowed_peers, next_allowed)?;
+        if matches!(next_push, UcmPushPolicy::ReadOnly) {
+            *rule_guard = ComputeCacheWriteRule::ForceReadOnly;
+        }
         guard.push_policy = next_push;
+        drop(rule_guard);
         drop(guard);
         self.bump_policy_revision();
         Ok(())
     }
 
-    /// Atomically replace the active peer allowlist across both ALPNs and immediately close any
+    /// Atomically replace the active peer allowlist across all three ALPNs and immediately close any
     /// revoked persistent connections with code `4` (`E_TRANSPORT_PEER_UNAUTHORIZED`).
     pub fn reload_allowed_peers(&self, next: BTreeSet<EndpointId>) -> Result<(), CoreError> {
         if matches!(*self.bind_profile, TransportBindProfile::LoopbackOnly) {
@@ -256,6 +331,25 @@ impl IrohUcmMultiplexServer {
         access_push_policy_snapshot(&self.access_policy)
     }
 
+    #[must_use]
+    pub fn compute_cache_write_rule(&self) -> ComputeCacheWriteRule {
+        match self.cache_write_rule.read() {
+            Ok(guard) => *guard,
+            Err(_) => ComputeCacheWriteRule::ForceReadOnly,
+        }
+    }
+
+    #[must_use]
+    pub fn compute_cache_write_policy(&self) -> ComputeCacheWritePolicy {
+        let Ok(access_guard) = self.access_policy.read() else {
+            return ComputeCacheWritePolicy::ReadOnly;
+        };
+        let Ok(rule_guard) = self.cache_write_rule.read() else {
+            return ComputeCacheWritePolicy::ReadOnly;
+        };
+        rule_guard.effective_policy(&access_guard.push_policy)
+    }
+
     pub fn endpoint_addr(&self) -> EndpointAddr {
         self.endpoint.addr()
     }
@@ -273,6 +367,7 @@ impl IrohUcmMultiplexServer {
         self.ucm_served_requests
             .load(Ordering::Acquire)
             .saturating_add(self.cache_served_requests.load(Ordering::Acquire))
+            .saturating_add(self.compute_served_requests.load(Ordering::Acquire))
     }
 
     #[must_use]
@@ -314,7 +409,23 @@ impl IrohUcmMultiplexServer {
         }
     }
 
-    /// Spawn an unbounded background accept loop multiplexing both UCM ALPNs.
+    /// Return a live operational metrics snapshot for the `noble-ucm-compute/v1` ALPN handler.
+    #[must_use]
+    pub fn compute_metrics_snapshot(&self) -> UcmComputeServerMetricsSnapshot {
+        UcmComputeServerMetricsSnapshot {
+            schema: UCM_COMPUTE_HEALTH_SCHEMA.to_string(),
+            service: "ucm-compute".to_string(),
+            endpoint_id: self.endpoint.id().to_string(),
+            bind_mode: self.bind_profile.label().to_string(),
+            allowed_peer_count: access_allowed_peer_count(&self.access_policy),
+            served_requests: self.compute_served_requests.load(Ordering::Acquire),
+            cache_hits: self.compute_cache_hits.load(Ordering::Acquire),
+            cache_misses: self.compute_cache_misses.load(Ordering::Acquire),
+            rejected_unauthorized_peers: self.rejected_unauthorized_peers.load(Ordering::Acquire),
+        }
+    }
+
+    /// Spawn an unbounded background accept loop multiplexing all three UCM ALPNs.
     pub fn spawn_accept_loop(&self) -> JoinHandle<()> {
         self.spawn_accept_loop_bounded(None)
     }
@@ -357,9 +468,21 @@ impl IrohUcmMultiplexServer {
             peer_limiter: peer_limiter.clone(),
             max_requests,
         });
+        let compute_ctx = Arc::new(MultiplexComputeAcceptShared {
+            endpoint_id: self.endpoint.id(),
+            store_dir: Arc::clone(&self.store_dir),
+            bind_profile: Arc::clone(&self.bind_profile),
+            access_policy: Arc::clone(&self.access_policy),
+            cache_write_rule: Arc::clone(&self.cache_write_rule),
+            served_requests: Arc::clone(&self.compute_served_requests),
+            cache_hits: Arc::clone(&self.compute_cache_hits),
+            cache_misses: Arc::clone(&self.compute_cache_misses),
+            rejected_unauthorized_peers: Arc::clone(&self.rejected_unauthorized_peers),
+        });
         Arc::new(MultiplexAcceptShared {
             ucm: ucm_ctx,
             cache: cache_ctx,
+            compute: compute_ctx,
             reserved_requests,
             conn_sem: Arc::new(Semaphore::new(MAX_PEER_NODE_CONCURRENT_CONNS)),
             stream_sem,
@@ -372,7 +495,7 @@ impl IrohUcmMultiplexServer {
     }
 
     /// Spawn a background accept loop that exits cleanly after `max_requests` total bi-stream
-    /// requests across both ALPNs have been reserved and handled.
+    /// requests across all three ALPNs have been reserved and handled.
     pub fn spawn_accept_loop_bounded(&self, max_requests: Option<usize>) -> JoinHandle<()> {
         let endpoint = self.endpoint.clone();
         let shared = self.build_accept_shared(max_requests);
@@ -434,6 +557,7 @@ impl IrohUcmMultiplexServer {
 struct MultiplexAcceptShared {
     ucm: Arc<UcmAcceptShared>,
     cache: Arc<CacheAcceptShared>,
+    compute: Arc<MultiplexComputeAcceptShared>,
     reserved_requests: Arc<AtomicUsize>,
     conn_sem: Arc<Semaphore>,
     stream_sem: Arc<Semaphore>,
@@ -539,50 +663,94 @@ fn spawn_multiplex_stream_task(
         mut revoked_rx,
     } = dispatch;
     let cancelled = Arc::new(AtomicBool::new(conn_revoked.load(Ordering::Acquire)));
+    let ctx_shared = Arc::clone(ctx);
+    stream_tasks.spawn(async move {
+        let timeout = match alpn_kind {
+            MultiplexAlpn::UcmSync => UCM_STREAM_TIMEOUT,
+            MultiplexAlpn::UcmCacheSync => CACHE_SYNC_STREAM_TIMEOUT,
+            MultiplexAlpn::UcmCompute => COMPUTE_STREAM_TIMEOUT,
+        };
+        let args = MultiplexBiStreamArgs {
+            alpn_kind,
+            ctx: ctx_shared,
+            remote_id,
+            stream_permit,
+            peer_guard,
+            cancelled: Arc::clone(&cancelled),
+        };
+        let fut = dispatch_multiplex_bi_stream(args, &mut send, &mut recv);
+        run_stream_with_timeout_and_revocation(
+            timeout,
+            &cancelled,
+            &conn_revoked,
+            &mut revoked_rx,
+            fut,
+        )
+        .await;
+    });
+}
+
+struct MultiplexBiStreamArgs {
+    alpn_kind: MultiplexAlpn,
+    ctx: Arc<MultiplexAcceptShared>,
+    remote_id: EndpointId,
+    stream_permit: OwnedSemaphorePermit,
+    peer_guard: PerPeerStreamGuard,
+    cancelled: Arc<AtomicBool>,
+}
+
+async fn dispatch_multiplex_bi_stream(
+    args: MultiplexBiStreamArgs,
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+) -> Result<(), CoreError> {
+    let MultiplexBiStreamArgs {
+        alpn_kind,
+        ctx,
+        remote_id,
+        stream_permit,
+        peer_guard,
+        cancelled,
+    } = args;
     match alpn_kind {
         MultiplexAlpn::UcmSync => {
-            let ucm_ctx = Arc::clone(&ctx.ucm);
             let permits = Arc::new(UcmStreamPermits::new(stream_permit, peer_guard));
-            stream_tasks.spawn(async move {
-                let fut = handle_ucm_bi_stream(
-                    ucm_ctx,
-                    remote_id,
-                    &mut send,
-                    &mut recv,
-                    permits,
-                    Arc::clone(&cancelled),
-                );
-                run_stream_with_timeout_and_revocation(
-                    UCM_STREAM_TIMEOUT,
-                    &cancelled,
-                    &conn_revoked,
-                    &mut revoked_rx,
-                    fut,
-                )
-                .await;
-            });
+            handle_ucm_bi_stream(
+                Arc::clone(&ctx.ucm),
+                remote_id,
+                send,
+                recv,
+                permits,
+                cancelled,
+            )
+            .await
         }
         MultiplexAlpn::UcmCacheSync => {
-            let cache_ctx = Arc::clone(&ctx.cache);
             let permits = Arc::new(CacheStreamPermits::new(stream_permit, peer_guard));
-            stream_tasks.spawn(async move {
-                let fut = handle_cache_bi_stream(
-                    cache_ctx,
-                    remote_id,
-                    &mut send,
-                    &mut recv,
-                    permits,
-                    Arc::clone(&cancelled),
-                );
-                run_stream_with_timeout_and_revocation(
-                    CACHE_SYNC_STREAM_TIMEOUT,
-                    &cancelled,
-                    &conn_revoked,
-                    &mut revoked_rx,
-                    fut,
-                )
-                .await;
-            });
+            handle_cache_bi_stream(
+                Arc::clone(&ctx.cache),
+                remote_id,
+                send,
+                recv,
+                permits,
+                cancelled,
+            )
+            .await
+        }
+        MultiplexAlpn::UcmCompute => {
+            let permits = Arc::new(MultiplexComputeStreamPermits::new(
+                stream_permit,
+                peer_guard,
+            ));
+            handle_multiplex_compute_bi_stream(
+                Arc::clone(&ctx.compute),
+                remote_id,
+                send,
+                recv,
+                permits,
+                cancelled,
+            )
+            .await
         }
     }
 }

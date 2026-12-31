@@ -55,11 +55,18 @@ use noble_iroh_store::store_bridge::{export_store_bridge, StoreBridgeExportRepor
 use noble_iroh_store::ucm_cache_sync::{
     ucm_cache_health_over_quic_with_profile, NOBLE_UCM_CACHE_SYNC_ALPN,
 };
-use noble_iroh_store::ucm_multiplex::IrohUcmMultiplexServer;
+use noble_iroh_store::ucm_multiplex::{
+    ComputeCacheWriteRule, IrohUcmMultiplexServer, UCM_COMPUTE_ALPN,
+};
+use noble_iroh_store::ucm_remote_compute::{
+    ucm_compute_eval_over_quic_with_profile, ucm_compute_health_over_quic_with_profile,
+    ComputeEvalClientRequest, DEFAULT_COMPUTE_ISA_TAG, MAX_COMPUTE_EVAL_ARGS,
+};
 use noble_iroh_store::ucm_sync::{
     ucm_health_over_quic_with_profile, ucm_pull_over_quic_bao_with_profile,
-    ucm_push_over_quic_bao_with_profile, ucm_remote_exec_over_quic_bao, IrohUcmSyncServer,
-    RemoteExecMode, UcmPushPolicy, DEFAULT_UCM_BRANCH, E_UCM_REMOTE_TAMPER, NOBLE_UCM_SYNC_ALPN,
+    ucm_push_over_quic_bao_with_profile, ucm_remote_exec_over_quic_bao_with_profile,
+    IrohUcmSyncServer, RemoteExecMode, UcmPushPolicy, DEFAULT_UCM_BRANCH, E_UCM_REMOTE_TAMPER,
+    NOBLE_UCM_SYNC_ALPN,
 };
 use noble_iroh_store::witness_adapter::{
     default_witness_checker_digest, NpkgPubkeySource, NpkgWitnessConfig, SubprocessNpkgVerifier,
@@ -102,14 +109,15 @@ fn print_usage() {
            world-serve          Bind a loopback Iroh QUIC + 4 KiB Bao server (`noble-world-merkle/v1`) for --data-dir (optional --max-requests <N>)\n\
            world-reconcile      Merkle subtree set-reconciliation from --remote-store-dir or live QUIC --peer-addr-json into --local-store-dir\n\
            ucm-serve            Bind a UCM QUIC + Bao server (--store-dir [--read-only|--allow-push-peer <id>] [--bind-addr --secret-key-file --allow-peer])\n\
-           ucm-daemon           Bind ONE multiplexed UCM + proof-cache QUIC endpoint (--store-dir [--bind-addr --secret-key-file --fleet-json --allow-peer --relay-url])\n\
+           ucm-daemon           Bind ONE multiplexed UCM + proof-cache + compute QUIC endpoint (--store-dir [--bind-addr --secret-key-file --fleet-json --allow-peer --relay-url --allow-cache-write])\n\
            ucm-push             Delta-push UCM branch (--store-dir (--peer-addr-json|--fleet-json --peer-host|--peer) [--port 9441] [--relay-url] [--branch main])\n\
            ucm-pull             Delta-pull UCM branch (--store-dir (--peer-addr-json|--fleet-json --peer-host|--peer) [--port 9441] [--relay-url] [--branch main])\n\
-           ucm-remote-exec      Pull & verify a term's NFD1 + .npkg v3 closure over Iroh QUIC + 4 KiB Bao (--term <path|#hash>, execution_admitted=false)\n\
-           ucm-remote-compute   Pull & verify closure over QUIC + Bao (--verify-only [--execd-socket <PATH>]); Gate-17 RX requires policy API\n\
+           ucm-compute          Evaluate a pure StoreWorld .nssa term on a remote fleet peer over noble-ucm-compute/v1 with NPC1 O(1) cache (--term <path|#hash> [--args <a,b>] [--branch main] [--fleet-json --peer-host|--peer|--peer-addr-json] [--json])\n\
+           ucm-remote-exec      Pull & verify a term's NFD1 + .npkg v3 closure over Iroh QUIC + 4 KiB Bao (--term <path|#hash> [--fleet-json --peer-host|--peer|--peer-addr-json], execution_admitted=false)\n\
+           ucm-remote-compute   Pull & verify closure over QUIC + Bao (--verify-only [--fleet-json --peer-host|--peer|--peer-addr-json] [--execd-socket <PATH>]); Gate-17 RX requires policy API\n\
            ucm-cache-sync       Sync NPC1 proof/fuzz/test cache over QUIC + Bao (serve|pull [--fleet-json --peer-host|--peer] [--port 9441] [--relay-url])\n\
            ucm-keygen           Generate CSPRNG Ed25519 SecretKey with 0600 mode (--out <key.hex> [--force] [--json])\n\
-           ucm-health           Query live UCM sync/cache server health & metrics over QUIC (--peer-addr-json|--fleet-json --peer-host|--peer [--cache-server] [--json])\n\n\
+           ucm-health           Query live UCM sync/cache/compute server health & metrics over QUIC (--peer-addr-json|--fleet-json --peer-host|--peer [--cache-server|--compute-server] [--json])\n\n\
          Verification Modes (--verify-mode):\n\
            npkg         (DEFAULT) `noble-witness-check verify-npkg --require-replayed`\n\
            option-b     `noble-witness-check verify-option-b-export --nonvacuous-theorem ... --live-replay` (consumer-owned certification)\n",
@@ -4152,6 +4160,7 @@ struct RawUcmDaemonFlags {
     store_dir: Option<String>,
     max_requests_raw: Option<String>,
     read_only: bool,
+    allow_cache_write: bool,
     allow_push_peers: std::collections::BTreeSet<iroh::EndpointId>,
     bind_addr_raw: Option<String>,
     secret_key_raw: Option<String>,
@@ -4164,6 +4173,7 @@ struct ParsedUcmDaemonFlags {
     store_dir: PathBuf,
     max_requests: Option<usize>,
     push_policy: UcmPushPolicy,
+    cache_write_rule: ComputeCacheWriteRule,
     secret_key: Option<iroh::SecretKey>,
     bind_profile: TransportBindProfile,
 }
@@ -4240,6 +4250,12 @@ fn finalize_ucm_daemon_flags(raw: RawUcmDaemonFlags) -> Result<ParsedUcmDaemonFl
                 .to_string(),
         );
     }
+    if raw.read_only && raw.allow_cache_write {
+        return Err(
+            "conflicting flags: `--read-only` cannot be combined with `--allow-cache-write`"
+                .to_string(),
+        );
+    }
     if raw.fleet_json_raw.is_some() && (raw.bind_addr_raw.is_none() || raw.secret_key_raw.is_none())
     {
         return Err(format!(
@@ -4270,10 +4286,18 @@ fn finalize_ucm_daemon_flags(raw: RawUcmDaemonFlags) -> Result<ParsedUcmDaemonFl
     )?;
     let push_policy =
         resolve_daemon_push_policy(raw.read_only, raw.allow_push_peers, &bind_profile);
+    let cache_write_rule = if raw.read_only {
+        ComputeCacheWriteRule::ForceReadOnly
+    } else if raw.allow_cache_write {
+        ComputeCacheWriteRule::AllowAllAuthorizedPeers
+    } else {
+        ComputeCacheWriteRule::FollowPushPolicyPerPeer
+    };
     Ok(ParsedUcmDaemonFlags {
         store_dir,
         max_requests,
         push_policy,
+        cache_write_rule,
         secret_key,
         bind_profile,
     })
@@ -4284,6 +4308,7 @@ fn parse_ucm_daemon_flags(args: &[String]) -> Result<ParsedUcmDaemonFlags, Strin
         store_dir: None,
         max_requests_raw: None,
         read_only: false,
+        allow_cache_write: false,
         allow_push_peers: std::collections::BTreeSet::new(),
         bind_addr_raw: None,
         secret_key_raw: None,
@@ -4299,6 +4324,14 @@ fn parse_ucm_daemon_flags(args: &[String]) -> Result<ParsedUcmDaemonFlags, Strin
                 return Err("duplicate flag `--read-only` for `ucm-daemon`".to_string());
             }
             raw.read_only = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if arg == "--allow-cache-write" {
+            if raw.allow_cache_write {
+                return Err("duplicate flag `--allow-cache-write` for `ucm-daemon`".to_string());
+            }
+            raw.allow_cache_write = true;
             i = i.saturating_add(1);
             continue;
         }
@@ -4330,7 +4363,8 @@ async fn cmd_ucm_daemon(args: &[String]) -> Result<(), String> {
         println!(
             "Usage: noble-iroh-store ucm-daemon --store-dir <DIR> [--bind-addr <IP:PORT>] \
              [--secret-key-file <PATH>] [--fleet-json <PATH>] [--allow-peer <ID>...] \
-             [--read-only | --allow-push-peer <ID>...] [--relay-url <URL>] [--max-requests <N>]"
+             [--read-only | --allow-push-peer <ID>...] [--allow-cache-write] \
+             [--relay-url <URL>] [--max-requests <N>]"
         );
         return Ok(());
     }
@@ -4338,12 +4372,14 @@ async fn cmd_ucm_daemon(args: &[String]) -> Result<(), String> {
         store_dir,
         max_requests,
         push_policy,
+        cache_write_rule,
         secret_key,
         bind_profile,
     } = parse_ucm_daemon_flags(args)?;
-    let server = IrohUcmMultiplexServer::bind_with_profile(
+    let server = IrohUcmMultiplexServer::bind_with_profile_and_cache_rule(
         store_dir.clone(),
         push_policy,
+        cache_write_rule,
         secret_key,
         bind_profile,
     )
@@ -4358,12 +4394,14 @@ async fn cmd_ucm_daemon(args: &[String]) -> Result<(), String> {
         "alpns": [
             String::from_utf8_lossy(NOBLE_UCM_SYNC_ALPN),
             String::from_utf8_lossy(NOBLE_UCM_CACHE_SYNC_ALPN),
+            String::from_utf8_lossy(UCM_COMPUTE_ALPN),
         ],
         "endpoint_id": server.endpoint_id().to_string(),
         "endpoint_addr": endpoint_addr,
         "endpoint_addr_json": endpoint_addr_json,
         "bind_profile": server.bind_profile().label(),
         "push_policy": server.push_policy().label(),
+        "compute_cache_write_policy": server.compute_cache_write_policy().label(),
         "store_dir": store_dir.display().to_string(),
         "max_requests": max_requests,
         "execution_admitted": false,
@@ -4785,8 +4823,16 @@ fn run_optional_ucm_npkg_witness(
 }
 
 async fn cmd_ucm_remote_exec(args: &[String]) -> Result<(), String> {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        println!(
+            "Usage: noble-iroh-store ucm-remote-exec --store-dir <DIR> --term <path|#hash> \
+             (--peer-addr-json <FILE|JSON> | --fleet-json <PATH> --peer-host <HOST> | --peer <ID>) \
+             [--branch <NAME>] [--port <PORT>] [--relay-url <URL>] [--bind-addr <IP:PORT>] \
+             [--secret-key-file <PATH>] [--allow-peer <ID>...] [--dry-run] [--witness-bin <PATH> ...]"
+        );
+        return Ok(());
+    }
     let store_dir = PathBuf::from(req_flag(args, "--store-dir")?);
-    let peer_raw = req_flag(args, "--peer-addr-json")?;
     let term_selector = req_flag(args, "--term")?;
     let branch = opt_flag(args, "--branch").unwrap_or_else(|| DEFAULT_UCM_BRANCH.to_string());
     let dry_run = args.iter().any(|a| a == "--dry-run");
@@ -4801,15 +4847,55 @@ async fn cmd_ucm_remote_exec(args: &[String]) -> Result<(), String> {
         );
     }
     let _ = check_ucm_witness_flag_present(args)?;
+    let udp_port = match opt_flag(args, "--port") {
+        Some(raw) => Some(parse_udp_port_flag(&raw, "ucm-remote-exec")?),
+        None => None,
+    };
+    let secret_key_file = opt_flag(args, "--secret-key-file").map(PathBuf::from);
+    let mut allowed_peers = std::collections::BTreeSet::new();
+    for raw_peer in all_flags(args, "--allow-peer")? {
+        push_ucm_peer_id_flag(
+            &mut allowed_peers,
+            &raw_peer,
+            "--allow-peer",
+            "ucm-remote-exec",
+        )?;
+    }
+    let (peer_addr, bind_profile) = resolve_fleet_client_target(
+        FleetClientPeerInput {
+            peer_addr_json: opt_flag(args, "--peer-addr-json"),
+            peer_host: opt_flag(args, "--peer-host"),
+            peer_id_raw: opt_flag(args, "--peer"),
+            fleet_json_path: opt_flag(args, "--fleet-json").map(PathBuf::from),
+            udp_port,
+            bind_addr_raw: opt_flag(args, "--bind-addr"),
+            has_secret_key: secret_key_file.is_some(),
+            allowed_peers,
+            relay_url_raw: opt_flag(args, "--relay-url"),
+        },
+        "ucm-remote-exec",
+    )?
+    .into_parts();
+    let secret_key = match secret_key_file {
+        Some(ref key_path) => Some(load_secret_key_file(key_path)?),
+        None => None,
+    };
     let mode = if dry_run {
         RemoteExecMode::DryRun
     } else {
         RemoteExecMode::PersistVerified
     };
-    let peer_addr = parse_peer_addr(&peer_raw)?;
 
-    let report =
-        ucm_remote_exec_over_quic_bao(&store_dir, peer_addr, &branch, &term_selector, mode).await?;
+    let report = ucm_remote_exec_over_quic_bao_with_profile(
+        &store_dir,
+        peer_addr,
+        &branch,
+        &term_selector,
+        mode,
+        secret_key,
+        &bind_profile,
+    )
+    .await?;
     let witness_check = run_optional_ucm_npkg_witness(
         args,
         &store_dir,
@@ -4824,6 +4910,7 @@ async fn cmd_ucm_remote_exec(args: &[String]) -> Result<(), String> {
         .collect();
     let out = serde_json::json!({
         "status": "ucm_remote_exec_closure_verified",
+        "bind_profile": bind_profile.label(),
         "store_dir": store_dir.display().to_string(),
         "branch": report.branch,
         "snapshot_digest": report.snapshot_digest.to_hex(),
@@ -4850,6 +4937,240 @@ async fn cmd_ucm_remote_exec(args: &[String]) -> Result<(), String> {
         "{}",
         serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
     );
+    Ok(())
+}
+
+struct RawUcmComputeFlags {
+    term_selector: Option<String>,
+    args_raw: Option<String>,
+    branch: Option<String>,
+    isa_tag: Option<String>,
+    peer_raw: Option<String>,
+    peer_host: Option<String>,
+    peer_id_raw: Option<String>,
+    fleet_json_raw: Option<String>,
+    port_raw: Option<String>,
+    relay_url_raw: Option<String>,
+    bind_addr_raw: Option<String>,
+    secret_key_raw: Option<String>,
+    allowed_peers: std::collections::BTreeSet<iroh::EndpointId>,
+    json: bool,
+}
+
+struct ParsedUcmComputeFlags {
+    peer_addr: iroh::EndpointAddr,
+    bind_profile: TransportBindProfile,
+    secret_key_file: Option<PathBuf>,
+    request: ComputeEvalClientRequest,
+    json: bool,
+}
+
+fn parse_compute_u64_args(raw: Option<&str>) -> Result<Vec<u64>, String> {
+    let Some(text) = raw else {
+        return Ok(Vec::new());
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        if out.len() >= MAX_COMPUTE_EVAL_ARGS {
+            return Err(format!(
+                "ucm-compute: `--args` exceeds cap of {MAX_COMPUTE_EVAL_ARGS} arguments"
+            ));
+        }
+        let val: u64 = part
+            .trim()
+            .parse()
+            .map_err(|e| format!("ucm-compute: invalid u64 arg `{part}` in `--args`: {e}"))?;
+        out.push(val);
+    }
+    Ok(out)
+}
+
+fn apply_ucm_compute_flag_pair(
+    raw: &mut RawUcmComputeFlags,
+    flag: &str,
+    val: &str,
+) -> Result<bool, String> {
+    match flag {
+        "--term" => assign_ucm_flag_once(&mut raw.term_selector, val, flag, "ucm-compute")?,
+        "--args" => assign_ucm_flag_once(&mut raw.args_raw, val, flag, "ucm-compute")?,
+        "--branch" => assign_ucm_flag_once(&mut raw.branch, val, flag, "ucm-compute")?,
+        "--isa-tag" => assign_ucm_flag_once(&mut raw.isa_tag, val, flag, "ucm-compute")?,
+        "--peer-addr-json" => assign_ucm_flag_once(&mut raw.peer_raw, val, flag, "ucm-compute")?,
+        "--peer-host" => assign_ucm_flag_once(&mut raw.peer_host, val, flag, "ucm-compute")?,
+        "--peer" => assign_ucm_flag_once(&mut raw.peer_id_raw, val, flag, "ucm-compute")?,
+        "--fleet-json" => assign_ucm_flag_once(&mut raw.fleet_json_raw, val, flag, "ucm-compute")?,
+        "--port" => assign_ucm_flag_once(&mut raw.port_raw, val, flag, "ucm-compute")?,
+        "--relay-url" => assign_ucm_flag_once(&mut raw.relay_url_raw, val, flag, "ucm-compute")?,
+        "--bind-addr" => assign_ucm_flag_once(&mut raw.bind_addr_raw, val, flag, "ucm-compute")?,
+        "--secret-key-file" => {
+            assign_ucm_flag_once(&mut raw.secret_key_raw, val, flag, "ucm-compute")?
+        }
+        "--allow-peer" => push_ucm_peer_id_flag(&mut raw.allowed_peers, val, flag, "ucm-compute")?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn finalize_ucm_compute_flags(raw: RawUcmComputeFlags) -> Result<ParsedUcmComputeFlags, String> {
+    let selector = raw
+        .term_selector
+        .ok_or_else(|| "missing required flag `--term` for `ucm-compute`".to_string())?;
+    let args = parse_compute_u64_args(raw.args_raw.as_deref())?;
+    let branch = raw.branch.unwrap_or_else(|| DEFAULT_UCM_BRANCH.to_string());
+    let isa_tag = raw
+        .isa_tag
+        .unwrap_or_else(|| DEFAULT_COMPUTE_ISA_TAG.to_string());
+    let udp_port = match raw.port_raw.as_deref() {
+        Some(p) => Some(parse_udp_port_flag(p, "ucm-compute")?),
+        None => None,
+    };
+    let secret_key_file = raw.secret_key_raw.map(PathBuf::from);
+    let (peer_addr, bind_profile) = resolve_fleet_client_target(
+        FleetClientPeerInput {
+            peer_addr_json: raw.peer_raw,
+            peer_host: raw.peer_host,
+            peer_id_raw: raw.peer_id_raw,
+            fleet_json_path: raw.fleet_json_raw.map(PathBuf::from),
+            udp_port,
+            bind_addr_raw: raw.bind_addr_raw,
+            has_secret_key: secret_key_file.is_some(),
+            allowed_peers: raw.allowed_peers,
+            relay_url_raw: raw.relay_url_raw,
+        },
+        "ucm-compute",
+    )?
+    .into_parts();
+    Ok(ParsedUcmComputeFlags {
+        peer_addr,
+        bind_profile,
+        secret_key_file,
+        request: ComputeEvalClientRequest {
+            branch,
+            selector,
+            args,
+            isa_tag,
+        },
+        json: raw.json,
+    })
+}
+
+fn parse_ucm_compute_flags(args: &[String]) -> Result<ParsedUcmComputeFlags, String> {
+    let mut raw = RawUcmComputeFlags {
+        term_selector: None,
+        args_raw: None,
+        branch: None,
+        isa_tag: None,
+        peer_raw: None,
+        peer_host: None,
+        peer_id_raw: None,
+        fleet_json_raw: None,
+        port_raw: None,
+        relay_url_raw: None,
+        bind_addr_raw: None,
+        secret_key_raw: None,
+        allowed_peers: std::collections::BTreeSet::new(),
+        json: false,
+    };
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--json" {
+            if raw.json {
+                return Err("duplicate flag `--json` for `ucm-compute`".to_string());
+            }
+            raw.json = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if let Some((flag, val)) = arg.split_once('=') {
+            if apply_ucm_compute_flag_pair(&mut raw, flag, val)? {
+                i = i.saturating_add(1);
+                continue;
+            }
+            return Err(format!("unexpected argument `{arg}` for `ucm-compute`"));
+        }
+        let Some(val) = args.get(i.saturating_add(1)) else {
+            return match arg {
+                "--term" | "--args" | "--branch" | "--isa-tag" | "--peer-addr-json"
+                | "--peer-host" | "--peer" | "--fleet-json" | "--port" | "--relay-url"
+                | "--bind-addr" | "--secret-key-file" | "--allow-peer" => {
+                    Err(format!("flag `{arg}` requires a value for `ucm-compute`"))
+                }
+                _ => Err(format!("unexpected argument `{arg}` for `ucm-compute`")),
+            };
+        };
+        if !apply_ucm_compute_flag_pair(&mut raw, arg, val)? {
+            return Err(format!("unexpected argument `{arg}` for `ucm-compute`"));
+        }
+        i = i.saturating_add(2);
+    }
+    finalize_ucm_compute_flags(raw)
+}
+
+async fn cmd_ucm_compute(args: &[String]) -> Result<(), String> {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        println!(
+            "Usage: noble-iroh-store ucm-compute --term <path|#hash> [--args <a,b>] \
+             [--branch <main>] [--isa-tag <x86_64-baseline>] \
+             (--fleet-json <PATH> --peer-host <HOST> | --peer <ID> | --peer-addr-json <JSON>) \
+             [--port <PORT>] [--relay-url <URL>] [--bind-addr <IP:PORT>] \
+             [--allow-peer <ID>...] [--secret-key-file <PATH>] [--json]"
+        );
+        return Ok(());
+    }
+    let ParsedUcmComputeFlags {
+        peer_addr,
+        bind_profile,
+        secret_key_file,
+        request,
+        json,
+    } = parse_ucm_compute_flags(args)?;
+    let secret_key = match secret_key_file {
+        Some(ref key_path) => Some(load_secret_key_file(key_path)?),
+        None => None,
+    };
+    let report =
+        ucm_compute_eval_over_quic_with_profile(peer_addr, secret_key, &bind_profile, request)
+            .await?;
+    if json {
+        let out = serde_json::json!({
+            "status": "ucm_compute_evaluated",
+            "bind_profile": bind_profile.label(),
+            "ok": report.ok,
+            "branch": report.branch,
+            "selector": report.selector,
+            "isa_tag": report.isa_tag,
+            "cache_hit": report.cache_hit,
+            "cache_written": report.cache_written,
+            "output_digest": report.output_digest,
+            "return_value": report.return_value,
+            "step_count": report.step_count,
+            "dag_root": report.dag_root,
+            "cache_root": report.cache_root,
+            "execution_admitted": report.execution_admitted,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "ok={} cache_hit={} cache_written={} return_value={:?} step_count={} \
+             output_digest={} dag_root={} execution_admitted={}",
+            report.ok,
+            report.cache_hit,
+            report.cache_written,
+            report.return_value,
+            report.step_count,
+            report.output_digest,
+            report.dag_root,
+            report.execution_admitted,
+        );
+    }
     Ok(())
 }
 
@@ -4954,6 +5275,13 @@ fn cmd_ucm_keygen(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UcmHealthTarget {
+    Sync,
+    Cache,
+    Compute,
+}
+
 struct RawUcmHealthFlags {
     peer_raw: Option<String>,
     peer_host: Option<String>,
@@ -4962,6 +5290,7 @@ struct RawUcmHealthFlags {
     port_raw: Option<String>,
     relay_url_raw: Option<String>,
     cache_server: bool,
+    compute_server: bool,
     json: bool,
     bind_addr_raw: Option<String>,
     secret_key_raw: Option<String>,
@@ -4970,7 +5299,7 @@ struct RawUcmHealthFlags {
 
 struct ParsedUcmHealthFlags {
     peer_addr: iroh::EndpointAddr,
-    cache_server: bool,
+    target: UcmHealthTarget,
     json: bool,
     secret_key_file: Option<PathBuf>,
     bind_profile: TransportBindProfile,
@@ -4999,6 +5328,20 @@ fn apply_ucm_health_flag_pair(
 }
 
 fn finalize_ucm_health_flags(raw: RawUcmHealthFlags) -> Result<ParsedUcmHealthFlags, String> {
+    if raw.cache_server && raw.compute_server {
+        return Err(
+            "conflicting flags: `--cache-server` cannot be combined with `--compute-server` \
+             for `ucm-health`"
+                .to_string(),
+        );
+    }
+    let target = if raw.cache_server {
+        UcmHealthTarget::Cache
+    } else if raw.compute_server {
+        UcmHealthTarget::Compute
+    } else {
+        UcmHealthTarget::Sync
+    };
     let udp_port = match raw.port_raw.as_deref() {
         Some(p) => Some(parse_udp_port_flag(p, "ucm-health")?),
         None => None,
@@ -5021,7 +5364,7 @@ fn finalize_ucm_health_flags(raw: RawUcmHealthFlags) -> Result<ParsedUcmHealthFl
     .into_parts();
     Ok(ParsedUcmHealthFlags {
         peer_addr,
-        cache_server: raw.cache_server,
+        target,
         json: raw.json,
         secret_key_file,
         bind_profile,
@@ -5037,6 +5380,7 @@ fn parse_ucm_health_flags(args: &[String]) -> Result<ParsedUcmHealthFlags, Strin
         port_raw: None,
         relay_url_raw: None,
         cache_server: false,
+        compute_server: false,
         json: false,
         bind_addr_raw: None,
         secret_key_raw: None,
@@ -5050,6 +5394,14 @@ fn parse_ucm_health_flags(args: &[String]) -> Result<ParsedUcmHealthFlags, Strin
                 return Err("duplicate flag `--cache-server` for `ucm-health`".to_string());
             }
             raw.cache_server = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if arg == "--compute-server" {
+            if raw.compute_server {
+                return Err("duplicate flag `--compute-server` for `ucm-health`".to_string());
+            }
+            raw.compute_server = true;
             i = i.saturating_add(1);
             continue;
         }
@@ -5090,14 +5442,14 @@ async fn cmd_ucm_health(args: &[String]) -> Result<(), String> {
         println!(
             "Usage: noble-iroh-store ucm-health \
              (--peer-addr-json <FILE|JSON> | --fleet-json <PATH> --peer-host <HOST> | --peer <ID>) \
-             [--port <PORT>] [--relay-url <URL>] [--cache-server] \
+             [--port <PORT>] [--relay-url <URL>] [--cache-server | --compute-server] \
              [--bind-addr <IP:PORT>] [--secret-key-file <PATH>] [--allow-peer <ID>...] [--json]"
         );
         return Ok(());
     }
     let ParsedUcmHealthFlags {
         peer_addr,
-        cache_server,
+        target,
         json,
         secret_key_file,
         bind_profile,
@@ -5106,49 +5458,78 @@ async fn cmd_ucm_health(args: &[String]) -> Result<(), String> {
         Some(ref key_path) => Some(load_secret_key_file(key_path)?),
         None => None,
     };
-    if cache_server {
-        let snap =
-            ucm_cache_health_over_quic_with_profile(peer_addr, secret_key, &bind_profile).await?;
-        if json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?
-            );
-        } else {
-            println!(
-                "service={} endpoint_id={} bind_mode={} allowed_peers={} served_requests={} \
-                 rejected={} blobs_served={} bytes_served={}",
-                snap.service,
-                snap.endpoint_id,
-                snap.bind_mode,
-                snap.allowed_peer_count,
-                snap.served_requests,
-                snap.rejected_unauthorized_peers,
-                snap.blobs_served,
-                snap.bytes_served
-            );
+    match target {
+        UcmHealthTarget::Cache => {
+            let snap =
+                ucm_cache_health_over_quic_with_profile(peer_addr, secret_key, &bind_profile)
+                    .await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "service={} endpoint_id={} bind_mode={} allowed_peers={} served_requests={} \
+                     rejected={} blobs_served={} bytes_served={}",
+                    snap.service,
+                    snap.endpoint_id,
+                    snap.bind_mode,
+                    snap.allowed_peer_count,
+                    snap.served_requests,
+                    snap.rejected_unauthorized_peers,
+                    snap.blobs_served,
+                    snap.bytes_served
+                );
+            }
         }
-    } else {
-        let snap = ucm_health_over_quic_with_profile(peer_addr, secret_key, &bind_profile).await?;
-        if json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?
-            );
-        } else {
-            println!(
-                "service={} endpoint_id={} bind_mode={} push_policy={} allowed_peers={} \
-                 served_requests={} rejected={} blobs_served={} bytes_served={}",
-                snap.service,
-                snap.endpoint_id,
-                snap.bind_mode,
-                snap.push_policy,
-                snap.allowed_peer_count,
-                snap.served_requests,
-                snap.rejected_unauthorized_peers,
-                snap.blobs_served,
-                snap.bytes_served
-            );
+        UcmHealthTarget::Compute => {
+            let snap =
+                ucm_compute_health_over_quic_with_profile(peer_addr, secret_key, &bind_profile)
+                    .await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "service={} endpoint_id={} bind_mode={} allowed_peers={} served_requests={} \
+                     cache_hits={} cache_misses={} rejected={}",
+                    snap.service,
+                    snap.endpoint_id,
+                    snap.bind_mode,
+                    snap.allowed_peer_count,
+                    snap.served_requests,
+                    snap.cache_hits,
+                    snap.cache_misses,
+                    snap.rejected_unauthorized_peers
+                );
+            }
+        }
+        UcmHealthTarget::Sync => {
+            let snap =
+                ucm_health_over_quic_with_profile(peer_addr, secret_key, &bind_profile).await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "service={} endpoint_id={} bind_mode={} push_policy={} allowed_peers={} \
+                     served_requests={} rejected={} blobs_served={} bytes_served={}",
+                    snap.service,
+                    snap.endpoint_id,
+                    snap.bind_mode,
+                    snap.push_policy,
+                    snap.allowed_peer_count,
+                    snap.served_requests,
+                    snap.rejected_unauthorized_peers,
+                    snap.blobs_served,
+                    snap.bytes_served
+                );
+            }
         }
     }
     Ok(())
@@ -5197,6 +5578,7 @@ async fn main() {
         "ucm-daemon" => cmd_ucm_daemon(rest).await,
         "ucm-push" => cmd_ucm_push(rest).await,
         "ucm-pull" => cmd_ucm_pull(rest).await,
+        "ucm-compute" => cmd_ucm_compute(rest).await,
         "ucm-remote-exec" => cmd_ucm_remote_exec(rest).await,
         "ucm-remote-compute" => {
             noble_iroh_store::ucm_remote_compute::cmd_ucm_remote_compute(rest).await

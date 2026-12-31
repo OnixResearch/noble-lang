@@ -7,14 +7,17 @@
 
 pub mod affine_check;
 pub mod block_params;
+pub mod effect_handlers;
 pub mod flat_eval;
 pub mod identity;
 pub mod ir;
+pub mod lexical_borrow;
 pub mod nssa_call_ir;
 pub mod nssa_merkle;
 pub mod nssa_module;
 pub mod nssa_store_world_ir;
 pub mod os_roles;
+pub mod par_split_mut;
 pub mod pcc_ssa;
 pub mod ssa_surface;
 pub mod sw_merkle_bridge;

@@ -33,12 +33,18 @@ use noble_iroh_store::ucm_cache_sync::{
     sync_proof_cache_over_quic_bao_with_profile, ucm_cache_health_over_quic_with_profile,
     CacheSyncWireRequest, CACHE_SYNC_REQ_KIND, NOBLE_UCM_CACHE_SYNC_ALPN, UCM_CACHE_HEALTH_SCHEMA,
 };
-use noble_iroh_store::ucm_multiplex::IrohUcmMultiplexServer;
+use noble_iroh_store::ucm_multiplex::{
+    ComputeCacheWritePolicy, ComputeCacheWriteRule, IrohUcmMultiplexServer, UCM_COMPUTE_ALPN,
+};
 use noble_iroh_store::ucm_namespace::{
     add_term, put_snapshot, NamespaceSnapshot, TermBinding, UcmPath,
 };
 use noble_iroh_store::ucm_proof_cache::{
     put_proof_cache_entry, ProofCacheEntry, ProofCacheKey, ProofCacheKind, ProofCachePayload,
+};
+use noble_iroh_store::ucm_remote_compute::{
+    ucm_compute_eval_over_quic_with_profile, ComputeEvalClientRequest, ComputeWireRequest,
+    COMPUTE_EVAL_REQ_KIND, DEFAULT_COMPUTE_ISA_TAG, UCM_COMPUTE_HEALTH_SCHEMA,
 };
 use noble_iroh_store::ucm_sync::{
     read_ucm_branch_head, ucm_health_over_quic_with_profile, ucm_pull_over_quic_bao_with_profile,
@@ -540,7 +546,11 @@ async fn fleet_registry_ucm_daemon_cli_dial_by_host_and_id_plus_live_revocation(
     assert_eq!(banner["status"], "ucm_multiplex_serving");
     assert_eq!(
         banner["alpns"],
-        serde_json::json!(["noble-ucm-sync/v1", "noble-ucm-cache-sync/v1"])
+        serde_json::json!([
+            "noble-ucm-sync/v1",
+            "noble-ucm-cache-sync/v1",
+            "noble-ucm-compute/v1"
+        ])
     );
     assert_eq!(banner["endpoint_id"], daemon_id.to_string());
     assert_eq!(banner["bind_profile"], "authenticated_bind");
@@ -1509,6 +1519,932 @@ async fn m2_l4_live_revocation_cancels_inflight_and_blocks_late_push_branch_comm
     );
 
     ep_a.close().await;
+    accept_task.abort();
+    server.close().await;
+}
+
+async fn send_compute_health_probe_on_conn(conn: &iroh::endpoint::Connection) {
+    let (mut send, mut recv) = conn.open_bi().await.expect("open compute health bi-stream");
+    let payload =
+        serde_json::to_vec(&ComputeWireRequest::GetHealth).expect("encode compute health");
+    let len = u32::try_from(payload.len()).expect("len u32");
+    let mut frame = Vec::with_capacity(5 + payload.len());
+    frame.push(COMPUTE_EVAL_REQ_KIND);
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(&payload);
+    send.write_all(&frame)
+        .await
+        .expect("write compute health req");
+    send.finish().expect("finish compute health req");
+    let resp = recv
+        .read_to_end(64 * 1024)
+        .await
+        .expect("read compute health resp");
+    assert!(resp.len() > 5, "expected framed compute health response");
+    assert_eq!(resp[0], 0x00, "expected OK compute health status");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn track2_three_alpns_fleet_compute_memoized_cache_and_fleet_cli_pins() {
+    let tmp = TempDirGuard::create("track2-compute-fleet");
+    let daemon_store = tmp.path().join("daemon-store");
+    let client_a_store = tmp.path().join("client-a-store");
+    let client_b_store = tmp.path().join("client-b-store");
+    fs::create_dir_all(&daemon_store).expect("mkdir daemon store");
+    fs::create_dir_all(&client_a_store).expect("mkdir client-a store");
+    fs::create_dir_all(&client_b_store).expect("mkdir client-b store");
+
+    let (_gen1_head, snap1) = seed_ucm_branch_gen1(&daemon_store);
+    let add_binding = snap1.terms.get("mpx.add").expect("mpx.add binding");
+    let hash_prefix = format!("#{}", &add_binding.dag_root.to_hex()[..12]);
+
+    let (daemon_key_path, daemon_key) = write_key_file(tmp.path(), "daemon.key");
+    let (client_a_key_path, client_a_key) = write_key_file(tmp.path(), "client-a.key");
+    let (client_b_key_path, client_b_key) = write_key_file(tmp.path(), "client-b.key");
+    let (rogue_key_path, rogue_key) = write_key_file(tmp.path(), "rogue.key");
+
+    let daemon_id = daemon_key.public();
+    let client_a_id = client_a_key.public();
+    let client_b_id = client_b_key.public();
+    let rogue_id = rogue_key.public();
+
+    let fleet_json = serde_json::json!({
+        "schema": "onix.iroh-fleet.v1",
+        "host": "aspen3-sim",
+        "peers": [
+            { "host": "aspen3-sim", "lan_ipv4": "127.0.0.1", "endpoint_id": daemon_id.to_string() },
+            { "host": "aspen1-sim", "lan_ipv4": "127.0.0.1", "endpoint_id": client_a_id.to_string() },
+            { "host": "aspen2-sim", "lan_ipv4": "127.0.0.1", "endpoint_id": client_b_id.to_string() }
+        ]
+    });
+    let fleet_path = tmp.path().join("iroh-fleet.json");
+    fs::write(
+        &fleet_path,
+        serde_json::to_vec_pretty(&fleet_json).expect("serialize fleet"),
+    )
+    .expect("write fleet");
+
+    let bin = env!("CARGO_BIN_EXE_noble-iroh-store");
+    let mut daemon_child = ChildGuard(
+        Command::new(bin)
+            .args([
+                "ucm-daemon",
+                "--store-dir",
+                daemon_store.to_str().expect("daemon store"),
+                "--bind-addr",
+                "127.0.0.1:0",
+                "--secret-key-file",
+                daemon_key_path.to_str().expect("daemon key"),
+                "--fleet-json",
+                fleet_path.to_str().expect("fleet"),
+                "--allow-cache-write",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn ucm-daemon"),
+    );
+
+    let stdout = daemon_child.0.stdout.take().expect("daemon stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut banner_line = String::new();
+    reader
+        .read_line(&mut banner_line)
+        .expect("read banner line");
+    let banner: serde_json::Value =
+        serde_json::from_str(banner_line.trim()).expect("parse banner json");
+    assert_eq!(
+        banner["alpns"],
+        serde_json::json!([
+            "noble-ucm-sync/v1",
+            "noble-ucm-cache-sync/v1",
+            "noble-ucm-compute/v1"
+        ])
+    );
+    assert_eq!(banner["push_policy"], "read_only");
+    assert_eq!(banner["compute_cache_write_policy"], "allow_cache_write");
+    assert_eq!(banner["execution_admitted"], false);
+
+    let daemon_addr: EndpointAddr =
+        serde_json::from_value(banner["endpoint_addr"].clone()).expect("parse banner addr");
+    let port_str = daemon_addr
+        .ip_addrs()
+        .next()
+        .expect("daemon bound UDP port")
+        .port()
+        .to_string();
+
+    // 1. ALL 3 ALPN health checks hit ONE EndpointId / ONE UDP port.
+    let compute_h = Command::new(bin)
+        .args([
+            "ucm-health",
+            "--fleet-json",
+            fleet_path.to_str().expect("fleet"),
+            "--peer-host",
+            "aspen3-sim",
+            "--port",
+            &port_str,
+            "--secret-key-file",
+            client_a_key_path.to_str().expect("client-a key"),
+            "--compute-server",
+            "--json",
+        ])
+        .output()
+        .expect("run ucm-health --compute-server");
+    assert!(
+        compute_h.status.success(),
+        "ucm-health --compute-server failed: {}",
+        String::from_utf8_lossy(&compute_h.stderr)
+    );
+    let compute_h_json: serde_json::Value =
+        serde_json::from_slice(&compute_h.stdout).expect("parse compute health json");
+    assert_eq!(compute_h_json["schema"], UCM_COMPUTE_HEALTH_SCHEMA);
+    assert_eq!(compute_h_json["service"], "ucm-compute");
+    assert_eq!(compute_h_json["endpoint_id"], daemon_id.to_string());
+    assert_eq!(compute_h_json["bind_mode"], "authenticated_bind");
+    assert_eq!(compute_h_json["allowed_peer_count"], 2);
+
+    // 2. Cold `ucm-compute` call from Peer A -> cache miss + exact result + NPC1 persisted.
+    let cold_out = Command::new(bin)
+        .args([
+            "ucm-compute",
+            "--term",
+            "mpx.add",
+            "--args",
+            "19,23",
+            "--branch",
+            "main",
+            "--fleet-json",
+            fleet_path.to_str().expect("fleet"),
+            "--peer-host",
+            "aspen3-sim",
+            "--port",
+            &port_str,
+            "--secret-key-file",
+            client_a_key_path.to_str().expect("client-a key"),
+            "--json",
+        ])
+        .output()
+        .expect("run cold ucm-compute");
+    assert!(
+        cold_out.status.success(),
+        "cold ucm-compute failed: {}",
+        String::from_utf8_lossy(&cold_out.stderr)
+    );
+    let cold_json: serde_json::Value =
+        serde_json::from_slice(&cold_out.stdout).expect("parse cold compute json");
+    assert_eq!(cold_json["ok"], true);
+    assert_eq!(cold_json["cache_hit"], false);
+    assert_eq!(cold_json["cache_written"], true);
+    assert_eq!(cold_json["return_value"], 42);
+    assert_eq!(cold_json["dag_root"], add_binding.dag_root.to_hex());
+    assert_eq!(cold_json["execution_admitted"], false);
+    let cold_digest = cold_json["output_digest"]
+        .as_str()
+        .expect("cold output_digest")
+        .to_string();
+    let cold_cache_root = cold_json["cache_root"]
+        .as_str()
+        .expect("cold cache_root")
+        .to_string();
+
+    // 3. 2nd `ucm-compute` call from DIFFERENT authorized fleet peer (Peer B) -> O(1) cache_hit!
+    let warm_out = Command::new(bin)
+        .args([
+            "ucm-compute",
+            "--term",
+            "mpx.add",
+            "--args",
+            "19,23",
+            "--fleet-json",
+            fleet_path.to_str().expect("fleet"),
+            "--peer-host",
+            "aspen3-sim",
+            "--port",
+            &port_str,
+            "--secret-key-file",
+            client_b_key_path.to_str().expect("client-b key"),
+            "--json",
+        ])
+        .output()
+        .expect("run warm ucm-compute from peer B");
+    assert!(
+        warm_out.status.success(),
+        "warm ucm-compute failed: {}",
+        String::from_utf8_lossy(&warm_out.stderr)
+    );
+    let warm_json: serde_json::Value =
+        serde_json::from_slice(&warm_out.stdout).expect("parse warm compute json");
+    assert_eq!(warm_json["ok"], true);
+    assert_eq!(warm_json["cache_hit"], true);
+    assert_eq!(warm_json["cache_written"], false);
+    assert!(warm_json["return_value"].is_null());
+    assert_eq!(warm_json["output_digest"], cold_digest);
+    assert_eq!(warm_json["dag_root"], add_binding.dag_root.to_hex());
+    assert_eq!(warm_json["cache_root"], cold_cache_root);
+    assert_eq!(warm_json["execution_admitted"], false);
+
+    // 3b. `#hash` selector hits the exact same NPC1 cache entry in O(1).
+    let hash_hit_out = Command::new(bin)
+        .args([
+            "ucm-compute",
+            "--term",
+            &hash_prefix,
+            "--args",
+            "19,23",
+            "--fleet-json",
+            fleet_path.to_str().expect("fleet"),
+            "--peer-host",
+            "aspen3-sim",
+            "--port",
+            &port_str,
+            "--secret-key-file",
+            client_b_key_path.to_str().expect("client-b key"),
+            "--json",
+        ])
+        .output()
+        .expect("run #hash ucm-compute");
+    assert!(hash_hit_out.status.success());
+    let hash_hit_json: serde_json::Value =
+        serde_json::from_slice(&hash_hit_out.stdout).expect("parse #hash compute json");
+    assert_eq!(hash_hit_json["cache_hit"], true);
+    assert_eq!(hash_hit_json["output_digest"], cold_digest);
+
+    // 3c. Distinct args (100,250) compute fresh without colliding with (19,23).
+    let other_args_out = Command::new(bin)
+        .args([
+            "ucm-compute",
+            "--term",
+            "mpx.add",
+            "--args",
+            "100,250",
+            "--fleet-json",
+            fleet_path.to_str().expect("fleet"),
+            "--peer-host",
+            "aspen3-sim",
+            "--port",
+            &port_str,
+            "--secret-key-file",
+            client_b_key_path.to_str().expect("client-b key"),
+            "--json",
+        ])
+        .output()
+        .expect("run distinct args ucm-compute");
+    assert!(other_args_out.status.success());
+    let other_args_json: serde_json::Value =
+        serde_json::from_slice(&other_args_out.stdout).expect("parse distinct args json");
+    assert_eq!(other_args_json["cache_hit"], false);
+    assert_eq!(other_args_json["cache_written"], true);
+    assert_eq!(other_args_json["return_value"], 350);
+    assert_ne!(other_args_json["output_digest"], cold_digest);
+    let latest_cache_root = other_args_json["cache_root"]
+        .as_str()
+        .expect("latest cache_root")
+        .to_string();
+
+    // 3d. Health metrics confirm cache_hits=2, cache_misses=2 on noble-ucm-compute/v1.
+    let compute_h2 = Command::new(bin)
+        .args([
+            "ucm-health",
+            "--fleet-json",
+            fleet_path.to_str().expect("fleet"),
+            "--peer-host",
+            "aspen3-sim",
+            "--port",
+            &port_str,
+            "--secret-key-file",
+            client_a_key_path.to_str().expect("client-a key"),
+            "--compute-server",
+            "--json",
+        ])
+        .output()
+        .expect("run 2nd compute health");
+    assert!(compute_h2.status.success());
+    let compute_h2_json: serde_json::Value =
+        serde_json::from_slice(&compute_h2.stdout).expect("parse 2nd compute health");
+    assert_eq!(compute_h2_json["cache_hits"], 2);
+    assert_eq!(compute_h2_json["cache_misses"], 2);
+
+    // 3e. Peer B can sync the newly cached NPC1 compute entries over noble-ucm-cache-sync/v1!
+    let cache_sync_out = Command::new(bin)
+        .args([
+            "ucm-cache-sync",
+            "pull",
+            "--store-dir",
+            client_b_store.to_str().expect("client-b store"),
+            "--fleet-json",
+            fleet_path.to_str().expect("fleet"),
+            "--peer-host",
+            "aspen3-sim",
+            "--port",
+            &port_str,
+            "--secret-key-file",
+            client_b_key_path.to_str().expect("client-b key"),
+        ])
+        .output()
+        .expect("sync compute NPC1 entries via ucm-cache-sync");
+    assert!(
+        cache_sync_out.status.success(),
+        "ucm-cache-sync pull failed: {}",
+        String::from_utf8_lossy(&cache_sync_out.stderr)
+    );
+    let cache_sync_json: serde_json::Value =
+        serde_json::from_slice(&cache_sync_out.stdout).expect("parse cache sync json");
+    assert_eq!(cache_sync_json["new_cache_root"], latest_cache_root);
+
+    // 4. `ucm-remote-exec` & `ucm-remote-compute` dial cleanly via `--fleet-json --peer-host`
+    //    (ZERO `--peer-addr-json`!) AND fail closed on wrong `--allow-peer` pin!
+    let rexec_out = Command::new(bin)
+        .args([
+            "ucm-remote-exec",
+            "--store-dir",
+            client_a_store.to_str().expect("client-a store"),
+            "--term",
+            "mpx.add",
+            "--fleet-json",
+            fleet_path.to_str().expect("fleet"),
+            "--peer-host",
+            "aspen3-sim",
+            "--port",
+            &port_str,
+            "--secret-key-file",
+            client_a_key_path.to_str().expect("client-a key"),
+        ])
+        .output()
+        .expect("run fleet ucm-remote-exec");
+    assert!(
+        rexec_out.status.success(),
+        "fleet ucm-remote-exec failed: {}",
+        String::from_utf8_lossy(&rexec_out.stderr)
+    );
+    let rexec_json: serde_json::Value =
+        serde_json::from_slice(&rexec_out.stdout).expect("parse ucm-remote-exec json");
+    assert_eq!(rexec_json["bind_profile"], "authenticated_bind");
+    assert_eq!(rexec_json["closure_verified"], true);
+    assert_eq!(rexec_json["execution_admitted"], false);
+
+    let rcomp_store = tmp.path().join("client-b-rcomp-store");
+    fs::create_dir_all(&rcomp_store).expect("mkdir client-b rcomp store");
+    let rcomp_out = Command::new(bin)
+        .args([
+            "ucm-remote-compute",
+            "--store-dir",
+            rcomp_store.to_str().expect("client-b rcomp store"),
+            "--term",
+            "mpx.add",
+            "--verify-only",
+            "--fleet-json",
+            fleet_path.to_str().expect("fleet"),
+            "--peer-host",
+            "aspen3-sim",
+            "--port",
+            &port_str,
+            "--secret-key-file",
+            client_b_key_path.to_str().expect("client-b key"),
+        ])
+        .output()
+        .expect("run fleet ucm-remote-compute");
+    assert!(
+        rcomp_out.status.success(),
+        "fleet ucm-remote-compute failed: {}",
+        String::from_utf8_lossy(&rcomp_out.stderr)
+    );
+    let rcomp_json: serde_json::Value =
+        serde_json::from_slice(&rcomp_out.stdout).expect("parse ucm-remote-compute json");
+    assert_eq!(rcomp_json["bind_profile"], "authenticated_bind");
+    assert_eq!(rcomp_json["closure_verified"], true);
+    assert_eq!(rcomp_json["gate17_rx_admitted"], false);
+    assert_eq!(rcomp_json["execution_admitted"], false);
+
+    // Wrong `--allow-peer` pin MUST fail closed on BOTH `ucm-remote-exec` and `ucm-remote-compute`!
+    for sub in ["ucm-remote-exec", "ucm-remote-compute"] {
+        let bad_pin = Command::new(bin)
+            .args([
+                sub,
+                "--store-dir",
+                client_a_store.to_str().expect("client-a store"),
+                "--term",
+                "mpx.add",
+                "--fleet-json",
+                fleet_path.to_str().expect("fleet"),
+                "--peer-host",
+                "aspen3-sim",
+                "--port",
+                &port_str,
+                "--allow-peer",
+                &rogue_id.to_string(),
+                "--secret-key-file",
+                client_a_key_path.to_str().expect("client-a key"),
+            ])
+            .output()
+            .expect("run wrong-pin fleet cli");
+        assert!(!bad_pin.status.success(), "{sub} wrong pin must fail");
+        let stderr = String::from_utf8_lossy(&bad_pin.stderr);
+        assert!(
+            stderr.contains(E_TRANSPORT_PEER_UNAUTHORIZED),
+            "{sub} expected {E_TRANSPORT_PEER_UNAUTHORIZED}, got: {stderr}"
+        );
+    }
+
+    // 5. Unauthorized peer fails closed on `noble-ucm-compute/v1`!
+    let rogue_compute = Command::new(bin)
+        .args([
+            "ucm-compute",
+            "--term",
+            "mpx.add",
+            "--args",
+            "1,2",
+            "--fleet-json",
+            fleet_path.to_str().expect("fleet"),
+            "--peer-host",
+            "aspen3-sim",
+            "--port",
+            &port_str,
+            "--secret-key-file",
+            rogue_key_path.to_str().expect("rogue key"),
+            "--json",
+        ])
+        .output()
+        .expect("run rogue ucm-compute");
+    assert!(
+        !rogue_compute.status.success(),
+        "rogue peer MUST fail on noble-ucm-compute/v1"
+    );
+    let rogue_stderr = String::from_utf8_lossy(&rogue_compute.stderr);
+    assert!(
+        rogue_stderr.contains(E_TRANSPORT_PEER_UNAUTHORIZED),
+        "expected {E_TRANSPORT_PEER_UNAUTHORIZED}, got: {rogue_stderr}"
+    );
+
+    // 6. `--help` exits 0 on `ucm-compute`, `ucm-remote-exec`, `ucm-remote-compute`.
+    for sub in ["ucm-compute", "ucm-remote-exec", "ucm-remote-compute"] {
+        let out = Command::new(bin)
+            .args([sub, "--help"])
+            .output()
+            .expect("run --help");
+        assert!(
+            out.status.success(),
+            "`{sub} --help` failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains(sub));
+    }
+
+    drop(daemon_child);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn track2_read_only_daemon_no_disk_write_and_live_revocation_on_compute_alpn() {
+    let tmp = TempDirGuard::create("track2-ro-revoke");
+    let daemon_store = tmp.path().join("daemon-ro-store");
+    fs::create_dir_all(&daemon_store).expect("mkdir ro store");
+    let _ = seed_ucm_branch_gen1(&daemon_store);
+
+    let (daemon_key_path, daemon_key) = write_key_file(tmp.path(), "daemon.key");
+    let (client_a_key_path, client_a_key) = write_key_file(tmp.path(), "client-a.key");
+    let (_client_b_key_path, client_b_key) = write_key_file(tmp.path(), "client-b.key");
+
+    let daemon_id = daemon_key.public();
+    let client_a_id = client_a_key.public();
+    let client_b_id = client_b_key.public();
+
+    let fleet_json = serde_json::json!({
+        "schema": "onix.iroh-fleet.v1",
+        "peers": [
+            { "host": "aspen3-ro", "lan_ipv4": "127.0.0.1", "endpoint_id": daemon_id.to_string() },
+            { "host": "aspen1-ro", "lan_ipv4": "127.0.0.1", "endpoint_id": client_a_id.to_string() },
+            { "host": "aspen2-ro", "lan_ipv4": "127.0.0.1", "endpoint_id": client_b_id.to_string() }
+        ]
+    });
+    let fleet_path = tmp.path().join("fleet-ro.json");
+    fs::write(
+        &fleet_path,
+        serde_json::to_vec_pretty(&fleet_json).expect("serialize ro fleet"),
+    )
+    .expect("write ro fleet");
+
+    let bin = env!("CARGO_BIN_EXE_noble-iroh-store");
+
+    // Conflicting `--read-only --allow-cache-write` MUST fail closed.
+    let conflict = Command::new(bin)
+        .args([
+            "ucm-daemon",
+            "--store-dir",
+            daemon_store.to_str().expect("store"),
+            "--read-only",
+            "--allow-cache-write",
+        ])
+        .output()
+        .expect("run conflicting daemon flags");
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("conflicting flags"));
+
+    // Spawn strict `--read-only` daemon.
+    let mut daemon_child = ChildGuard(
+        Command::new(bin)
+            .args([
+                "ucm-daemon",
+                "--store-dir",
+                daemon_store.to_str().expect("store"),
+                "--bind-addr",
+                "127.0.0.1:0",
+                "--secret-key-file",
+                daemon_key_path.to_str().expect("daemon key"),
+                "--fleet-json",
+                fleet_path.to_str().expect("fleet"),
+                "--read-only",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn ro ucm-daemon"),
+    );
+
+    let stdout = daemon_child.0.stdout.take().expect("ro daemon stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut banner_line = String::new();
+    reader.read_line(&mut banner_line).expect("read ro banner");
+    let banner: serde_json::Value =
+        serde_json::from_str(banner_line.trim()).expect("parse ro banner");
+    assert_eq!(banner["push_policy"], "read_only");
+    assert_eq!(banner["compute_cache_write_policy"], "read_only");
+    let daemon_addr: EndpointAddr =
+        serde_json::from_value(banner["endpoint_addr"].clone()).expect("parse ro addr");
+    let port_str = daemon_addr
+        .ip_addrs()
+        .next()
+        .expect("ro bound port")
+        .port()
+        .to_string();
+
+    // Two consecutive calls on `--read-only` daemon both return exact value without writing disk.
+    for _ in 0..2 {
+        let out = Command::new(bin)
+            .args([
+                "ucm-compute",
+                "--term",
+                "mpx.add",
+                "--args",
+                "7,8",
+                "--fleet-json",
+                fleet_path.to_str().expect("fleet"),
+                "--peer-host",
+                "aspen3-ro",
+                "--port",
+                &port_str,
+                "--secret-key-file",
+                client_a_key_path.to_str().expect("client-a key"),
+                "--json",
+            ])
+            .output()
+            .expect("run ro ucm-compute");
+        assert!(
+            out.status.success(),
+            "ro ucm-compute failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse ro json");
+        assert_eq!(j["ok"], true);
+        assert_eq!(j["cache_hit"], false);
+        assert_eq!(j["cache_written"], false);
+        assert_eq!(j["return_value"], 15);
+        assert!(j["cache_root"].is_null());
+        assert_eq!(j["execution_admitted"], false);
+    }
+    assert!(
+        !daemon_store.join("ucm-proof-cache.root").exists(),
+        "--read-only daemon MUST NOT create ucm-proof-cache.root on disk"
+    );
+    drop(daemon_child);
+
+    // Live revocation closes persistent `noble-ucm-compute/v1` connection immediately with code 4!
+    let srv_key = SecretKey::generate();
+    let srv = IrohUcmMultiplexServer::bind_with_profile(
+        daemon_store.clone(),
+        UcmPushPolicy::ReadOnly,
+        Some(srv_key),
+        TransportBindProfile::AuthenticatedBind {
+            bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            allowed_peers: peer_set(&[client_a_id, client_b_id]),
+        },
+    )
+    .await
+    .expect("bind 3-alpn revocation server");
+    let srv_addr = srv.endpoint_addr();
+    let srv_loop = srv.spawn_accept_loop();
+
+    let ep_a = Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
+        .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .expect("ep_a bind_addr")
+        .secret_key(client_a_key)
+        .bind()
+        .await
+        .expect("ep_a bind");
+    let ep_b = Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
+        .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .expect("ep_b bind_addr")
+        .secret_key(client_b_key)
+        .bind()
+        .await
+        .expect("ep_b bind");
+
+    let conn_a_compute = ep_a
+        .connect(srv_addr.clone(), UCM_COMPUTE_ALPN)
+        .await
+        .expect("client_a compute connect");
+    let conn_b_compute = ep_b
+        .connect(srv_addr, UCM_COMPUTE_ALPN)
+        .await
+        .expect("client_b compute connect");
+
+    send_compute_health_probe_on_conn(&conn_a_compute).await;
+    send_compute_health_probe_on_conn(&conn_b_compute).await;
+
+    srv.reload_allowed_peers(peer_set(&[client_b_id]))
+        .expect("revoke client_a on 3-alpn server");
+    let closed_err = tokio::time::timeout(Duration::from_secs(2), conn_a_compute.closed())
+        .await
+        .expect("client_a compute conn must close immediately on revocation");
+    assert!(
+        closed_err
+            .to_string()
+            .contains(E_TRANSPORT_PEER_UNAUTHORIZED),
+        "expected {E_TRANSPORT_PEER_UNAUTHORIZED}, got: {closed_err}"
+    );
+    send_compute_health_probe_on_conn(&conn_b_compute).await;
+    assert_eq!(srv.compute_metrics_snapshot().allowed_peer_count, 1);
+
+    ep_a.close().await;
+    ep_b.close().await;
+    srv_loop.abort();
+    srv.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redteam_force_read_only_cache_policy_blocks_disk_writes_under_loopback_push() {
+    let tmp = TempDirGuard::create("redteam-force-ro");
+    let store_dir = tmp.path().join("store");
+    fs::create_dir_all(&store_dir).expect("mkdir store");
+    let _ = seed_ucm_branch_gen1(&store_dir);
+
+    let server = IrohUcmMultiplexServer::bind_with_profile_and_cache_policy(
+        store_dir.clone(),
+        UcmPushPolicy::AllowLoopbackFastForward,
+        ComputeCacheWritePolicy::ReadOnly,
+        None,
+        TransportBindProfile::LoopbackOnly,
+    )
+    .await
+    .expect("bind loopback server with explicit ReadOnly compute cache policy");
+    assert_eq!(
+        server.compute_cache_write_rule(),
+        ComputeCacheWriteRule::ForceReadOnly
+    );
+    assert_eq!(
+        server.compute_cache_write_policy(),
+        ComputeCacheWritePolicy::ReadOnly
+    );
+
+    let addr = server.endpoint_addr();
+    let accept_task = server.spawn_accept_loop();
+
+    let rep = ucm_compute_eval_over_quic_with_profile(
+        addr,
+        None,
+        &TransportBindProfile::LoopbackOnly,
+        ComputeEvalClientRequest {
+            branch: "main".to_string(),
+            selector: "mpx.add".to_string(),
+            args: vec![11, 31],
+            isa_tag: DEFAULT_COMPUTE_ISA_TAG.to_string(),
+        },
+    )
+    .await
+    .expect("eval under ForceReadOnly");
+
+    assert!(rep.ok);
+    assert!(!rep.cache_hit);
+    assert!(
+        !rep.cache_written,
+        "ForceReadOnly MUST suppress cache writes even under AllowLoopbackFastForward"
+    );
+    assert_eq!(rep.return_value, Some(42));
+    assert!(rep.cache_root.is_none());
+    assert!(!rep.execution_admitted);
+    assert!(
+        !store_dir.join("ucm-proof-cache.root").exists(),
+        "ForceReadOnly MUST NOT create ucm-proof-cache.root on disk"
+    );
+    assert!(
+        !store_dir.join(".ucm-proof-cache.lock").exists(),
+        "ForceReadOnly MUST NOT create .ucm-proof-cache.lock on disk"
+    );
+
+    accept_task.abort();
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redteam_follow_push_policy_per_peer_isolates_read_only_peer_from_push_peer() {
+    let tmp = TempDirGuard::create("redteam-per-peer-cache");
+    let store_dir = tmp.path().join("store");
+    fs::create_dir_all(&store_dir).expect("mkdir store");
+    let _ = seed_ucm_branch_gen1(&store_dir);
+
+    let server_key = SecretKey::generate();
+    let peer_p_key = SecretKey::generate();
+    let peer_q_key = SecretKey::generate();
+    let server_id = server_key.public();
+    let peer_p_id = peer_p_key.public();
+    let peer_q_id = peer_q_key.public();
+
+    // Default `bind_with_profile` uses `FollowPushPolicyPerPeer`:
+    // allowed_peers = {P, Q}, push_policy = AllowAuthorizedPeers({P}).
+    let server = IrohUcmMultiplexServer::bind_with_profile(
+        store_dir.clone(),
+        UcmPushPolicy::AllowAuthorizedPeers(peer_set(&[peer_p_id])),
+        Some(server_key),
+        TransportBindProfile::AuthenticatedBind {
+            bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            allowed_peers: peer_set(&[peer_p_id, peer_q_id]),
+        },
+    )
+    .await
+    .expect("bind authenticated server with AllowAuthorizedPeers({P})");
+    assert_eq!(
+        server.compute_cache_write_rule(),
+        ComputeCacheWriteRule::FollowPushPolicyPerPeer
+    );
+
+    let addr = server.endpoint_addr();
+    let accept_task = server.spawn_accept_loop();
+    let client_profile = TransportBindProfile::AuthenticatedBind {
+        bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        allowed_peers: peer_set(&[server_id]),
+    };
+
+    // Read-only peer Q MUST NOT be permitted to write NPC1 cache entries.
+    let rep_q = ucm_compute_eval_over_quic_with_profile(
+        addr.clone(),
+        Some(peer_q_key),
+        &client_profile,
+        ComputeEvalClientRequest {
+            branch: "main".to_string(),
+            selector: "mpx.add".to_string(),
+            args: vec![20, 22],
+            isa_tag: DEFAULT_COMPUTE_ISA_TAG.to_string(),
+        },
+    )
+    .await
+    .expect("read-only peer Q eval");
+    assert!(rep_q.ok);
+    assert!(!rep_q.cache_hit);
+    assert!(
+        !rep_q.cache_written,
+        "read-only peer Q MUST get cache_written=false under AllowAuthorizedPeers({{P}})"
+    );
+    assert_eq!(rep_q.return_value, Some(42));
+    assert!(rep_q.cache_root.is_none());
+    assert!(
+        !store_dir.join("ucm-proof-cache.root").exists(),
+        "read-only peer Q MUST NOT create ucm-proof-cache.root"
+    );
+
+    // Authorized push peer P MUST be permitted to write NPC1 cache entries.
+    let rep_p = ucm_compute_eval_over_quic_with_profile(
+        addr,
+        Some(peer_p_key),
+        &client_profile,
+        ComputeEvalClientRequest {
+            branch: "main".to_string(),
+            selector: "mpx.add".to_string(),
+            args: vec![20, 22],
+            isa_tag: DEFAULT_COMPUTE_ISA_TAG.to_string(),
+        },
+    )
+    .await
+    .expect("authorized push peer P eval");
+    assert!(rep_p.ok);
+    assert!(!rep_p.cache_hit);
+    assert!(
+        rep_p.cache_written,
+        "authorized push peer P MUST get cache_written=true"
+    );
+    assert_eq!(rep_p.return_value, Some(42));
+    assert!(rep_p.cache_root.is_some());
+    assert!(store_dir.join("ucm-proof-cache.root").exists());
+
+    accept_task.abort();
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redteam_reload_access_policy_read_only_immediately_disables_allow_cache_write() {
+    let tmp = TempDirGuard::create("redteam-reload-lockdown");
+    let store_dir = tmp.path().join("store");
+    fs::create_dir_all(&store_dir).expect("mkdir store");
+    let _ = seed_ucm_branch_gen1(&store_dir);
+
+    let server_key = SecretKey::generate();
+    let peer_key = SecretKey::generate();
+    let server_id = server_key.public();
+    let peer_id = peer_key.public();
+
+    // Start with explicit AllowCacheWrite under ReadOnly push policy (maps to AllowAllAuthorizedPeers).
+    let server = IrohUcmMultiplexServer::bind_with_profile_and_cache_policy(
+        store_dir.clone(),
+        UcmPushPolicy::ReadOnly,
+        ComputeCacheWritePolicy::AllowCacheWrite,
+        Some(server_key),
+        TransportBindProfile::AuthenticatedBind {
+            bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            allowed_peers: peer_set(&[peer_id]),
+        },
+    )
+    .await
+    .expect("bind server with AllowCacheWrite");
+    assert_eq!(
+        server.compute_cache_write_rule(),
+        ComputeCacheWriteRule::AllowAllAuthorizedPeers
+    );
+    assert_eq!(
+        server.compute_cache_write_policy(),
+        ComputeCacheWritePolicy::AllowCacheWrite
+    );
+
+    let addr = server.endpoint_addr();
+    let accept_task = server.spawn_accept_loop();
+    let client_profile = TransportBindProfile::AuthenticatedBind {
+        bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        allowed_peers: peer_set(&[server_id]),
+    };
+
+    // Before lockdown: peer writes cache entry cleanly.
+    let rep_before = ucm_compute_eval_over_quic_with_profile(
+        addr.clone(),
+        Some(peer_key.clone()),
+        &client_profile,
+        ComputeEvalClientRequest {
+            branch: "main".to_string(),
+            selector: "mpx.add".to_string(),
+            args: vec![3, 4],
+            isa_tag: DEFAULT_COMPUTE_ISA_TAG.to_string(),
+        },
+    )
+    .await
+    .expect("eval before lockdown");
+    assert!(rep_before.ok);
+    assert!(!rep_before.cache_hit);
+    assert!(rep_before.cache_written);
+    assert_eq!(rep_before.return_value, Some(7));
+    let root_before = rep_before
+        .cache_root
+        .clone()
+        .expect("cache_root before lockdown");
+
+    // Live lockdown via reload_access_policy(..., UcmPushPolicy::ReadOnly) MUST downgrade
+    // ComputeCacheWriteRule to ForceReadOnly immediately!
+    server
+        .reload_access_policy(peer_set(&[peer_id]), UcmPushPolicy::ReadOnly)
+        .expect("live reload_access_policy lockdown to ReadOnly");
+    assert_eq!(
+        server.compute_cache_write_rule(),
+        ComputeCacheWriteRule::ForceReadOnly
+    );
+    assert_eq!(
+        server.compute_cache_write_policy(),
+        ComputeCacheWritePolicy::ReadOnly
+    );
+
+    // After lockdown: fresh args MUST evaluate without writing to disk (cache_written = false).
+    let rep_after = ucm_compute_eval_over_quic_with_profile(
+        addr,
+        Some(peer_key),
+        &client_profile,
+        ComputeEvalClientRequest {
+            branch: "main".to_string(),
+            selector: "mpx.add".to_string(),
+            args: vec![100, 200],
+            isa_tag: DEFAULT_COMPUTE_ISA_TAG.to_string(),
+        },
+    )
+    .await
+    .expect("eval after ReadOnly lockdown");
+    assert!(rep_after.ok);
+    assert!(!rep_after.cache_hit);
+    assert!(
+        !rep_after.cache_written,
+        "reload_access_policy(..., ReadOnly) MUST immediately disable compute cache writes"
+    );
+    assert_eq!(rep_after.return_value, Some(300));
+    assert_eq!(
+        rep_after.cache_root.as_deref(),
+        Some(root_before.as_str()),
+        "cache root MUST remain unchanged after ReadOnly lockdown"
+    );
+
     accept_task.abort();
     server.close().await;
 }

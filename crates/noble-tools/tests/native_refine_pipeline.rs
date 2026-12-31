@@ -34,6 +34,16 @@ use noble_pcc::pcc_elf::{resolve_default_lean_bin, ToolchainSearchEnv, NOBLE_TOO
 use noble_pcc::pqc_lms::encode_hex;
 use noble_pcc::release::receipt::compute_proven_bound_commitment;
 use noble_ssa_ast::parse_store_world_ssa;
+use noble_tools::native_refine_cli::{
+    build_composed_ext4_validation_report, certify_native_refine_from_inputs,
+    synth_closed_form_stack_bound, synth_closed_form_step_bound, CalleeClosedFormSummary,
+    NativeRefineCertifyRequest, BOUND_SYNTHESIS_MODE_CLOSED_FORM_EXT4, COMPOSED_EXT4_REPORT_SCHEMA,
+    DEFAULT_BOUND_MAX_S, DEFAULT_MAX_EXPORT_BYTES, DEFAULT_MAX_STACK_BYTES, E_CLI_UNKNOWN_ARG,
+    E_SYNTH_CALLEE_CLOBBER, E_SYNTH_CALL_DEPTH_EXCEEDED, E_SYNTH_FRAME_ALIGNMENT,
+    E_SYNTH_NONLINEAR_LOOP, E_SYNTH_STACK_BUDGET_EXCEEDED, E_SYNTH_UNBOUNDED_LOOP,
+    E_SYNTH_UNCERTIFIED_CALLEE, NATIVE_REFINE_CERTIFIED_STATUS, NATIVE_REFINE_CLI_RECEIPT_SCHEMA,
+    NATIVE_REFINE_STATEMENT_ONLY_STATUS,
+};
 use noble_verify_core::option_b_dag::decode_hex32_strict;
 use noble_verify_ext::vcgen_refine_pipeline::{
     compiled_in_vcgen_pinned_base_decls, compute_certified_bound_commitment,
@@ -42,17 +52,11 @@ use noble_verify_ext::vcgen_refine_pipeline::{
     CALLEE_SAVED_VALID_MASK, E_VCGEN_BOUND_MISMATCH, E_VCGEN_HINT_DISPLACED,
     E_VCGEN_INV_PRESERVATION_FAILED, E_VCGEN_MEASURE_NON_DECREASING, E_VCGEN_POST_UNPROVED,
     E_VCGEN_SPEC_MISMATCH, E_VCGEN_TAMPERED_BYTES, VCGEN_DEF_ABI_ID, VCGEN_DEF_ARTIFACT_BYTES,
-    VCGEN_DEF_BOUND_A, VCGEN_DEF_BOUND_B, VCGEN_DEF_CERTIFIED_BOUND_BLAKE3,
-    VCGEN_DEF_CONTRACT_ID, VCGEN_DEF_INV_BLAKE3, VCGEN_DEF_LOOP_MEASURE_BLAKE3,
-    VCGEN_DEF_POST_BLAKE3, VCGEN_DEF_POST_SPEC, VCGEN_DEF_SOURCE_PROG, VCGEN_DEF_SPEC_ID,
-    VCGEN_OBLIGATION_CONST, VCGEN_OBLIGATION_PREAMBLE_LEAN, VCGEN_REFINE_KERNEL_LIMITS,
+    VCGEN_DEF_BOUND_A, VCGEN_DEF_BOUND_B, VCGEN_DEF_CERTIFIED_BOUND_BLAKE3, VCGEN_DEF_CONTRACT_ID,
+    VCGEN_DEF_INV_BLAKE3, VCGEN_DEF_LOOP_MEASURE_BLAKE3, VCGEN_DEF_POST_BLAKE3,
+    VCGEN_DEF_POST_SPEC, VCGEN_DEF_SOURCE_PROG, VCGEN_DEF_SPEC_ID, VCGEN_OBLIGATION_CONST,
+    VCGEN_OBLIGATION_PREAMBLE_LEAN, VCGEN_REFINE_KERNEL_LIMITS,
     VCGEN_STAGE_KERNEL_CHECKED_VC_DISCHARGE, VCGEN_STAGE_STATIC_PREFLIGHT_ONLY,
-};
-use noble_tools::native_refine_cli::{
-    certify_native_refine_from_inputs, NativeRefineCertifyRequest, DEFAULT_BOUND_MAX_S,
-    DEFAULT_MAX_EXPORT_BYTES, DEFAULT_MAX_STACK_BYTES, E_CLI_UNKNOWN_ARG,
-    NATIVE_REFINE_CERTIFIED_STATUS, NATIVE_REFINE_CLI_RECEIPT_SCHEMA,
-    NATIVE_REFINE_STATEMENT_ONLY_STATUS,
 };
 
 const MEM_FILL_ANNOTATED_NSSA: &str =
@@ -60,10 +64,9 @@ const MEM_FILL_ANNOTATED_NSSA: &str =
 
 /// Verbatim 47-byte x86-64 machine code for `NoblePilot.MemFill` (`NobleMemFillBytes.lean`).
 const MEM_FILL_MACHINE_BYTES: [u8; 47] = [
-    0x49, 0x89, 0xf3, 0x49, 0x89, 0xd1, 0x49, 0x89, 0xc8, 0x4d, 0x89, 0xc2, 0x49, 0x81, 0xe2,
-    0xff, 0x00, 0x00, 0x00, 0x45, 0x31, 0xc0, 0x4d, 0x39, 0xc8, 0x0f, 0x83, 0x0c, 0x00, 0x00,
-    0x00, 0x47, 0x88, 0x14, 0x03, 0x49, 0xff, 0xc0, 0xe9, 0xeb, 0xff, 0xff, 0xff, 0x4c, 0x89,
-    0xc8, 0xc3,
+    0x49, 0x89, 0xf3, 0x49, 0x89, 0xd1, 0x49, 0x89, 0xc8, 0x4d, 0x89, 0xc2, 0x49, 0x81, 0xe2, 0xff,
+    0x00, 0x00, 0x00, 0x45, 0x31, 0xc0, 0x4d, 0x39, 0xc8, 0x0f, 0x83, 0x0c, 0x00, 0x00, 0x00, 0x47,
+    0x88, 0x14, 0x03, 0x49, 0xff, 0xc0, 0xe9, 0xeb, 0xff, 0xff, 0xff, 0x4c, 0x89, 0xc8, 0xc3,
 ];
 
 /// Topological waves for compiling `NobleNssaVcGen`'s full 30-module dependency closure
@@ -80,7 +83,11 @@ const VCGEN_LEAN_WAVES: &[&[&str]] = &[
     // NativeRefine + RegionBridge + VcGen closure (20 modules)
     &["X86_64RegAllocSem"],
     &["X86_64ScalarSuperoptSem", "X86_64RegAllocLinkedSem"],
-    &["NobleNativeMachine", "NobleBoundedBreakSem", "X86_64FlagSafety"],
+    &[
+        "NobleNativeMachine",
+        "NobleBoundedBreakSem",
+        "X86_64FlagSafety",
+    ],
     &["NobleNativeMemory", "NobleMemFillBytes"],
     &["NobleRegionMachine"],
     &["NobleNativeSym"],
@@ -230,7 +237,8 @@ fn ensure_vcgen_olean_dir() -> &'static PathBuf {
             }
         }
         let cache_key = encode_hex(h.finalize().as_bytes());
-        let cache_dir = std::env::temp_dir().join(format!("noble-vcgen-oleans-{}", &cache_key[..16]));
+        let cache_dir =
+            std::env::temp_dir().join(format!("noble-vcgen-oleans-{}", &cache_key[..16]));
         if cache_dir.join("NobleNssaVcGen.olean").is_file() {
             return cache_dir;
         }
@@ -287,7 +295,10 @@ fn ensure_vcgen_olean_dir() -> &'static PathBuf {
             && !cache_dir.join("NobleNssaVcGen.olean").is_file()
         {
             fs::create_dir_all(&cache_dir).expect("create cache_dir");
-            for entry in fs::read_dir(stage.path()).expect("read stage").filter_map(Result::ok) {
+            for entry in fs::read_dir(stage.path())
+                .expect("read stage")
+                .filter_map(Result::ok)
+            {
                 let src = entry.path();
                 if let Some(fname) = src.file_name() {
                     let _ = fs::copy(&src, cache_dir.join(fname));
@@ -438,14 +449,18 @@ fn compile_and_export_lean_module(
         "pinned leanexport failed:\nstderr: {}",
         String::from_utf8_lossy(&export_out.stderr),
     );
-    assert!(!export_out.stdout.is_empty(), "leanexport produced empty NDJSON");
+    assert!(
+        !export_out.stdout.is_empty(),
+        "leanexport produced empty NDJSON"
+    );
     export_out.stdout
 }
 
 fn positive_mem_fill_ndjson() -> &'static [u8] {
     POSITIVE_MEM_FILL_NDJSON.get_or_init(|| {
         let olean_dir = ensure_vcgen_olean_dir();
-        let stmt = build_mem_fill_statement(MEM_FILL_ANNOTATED_NSSA, &MEM_FILL_MACHINE_BYTES, 30, 6);
+        let stmt =
+            build_mem_fill_statement(MEM_FILL_ANNOTATED_NSSA, &MEM_FILL_MACHINE_BYTES, 30, 6);
         let thm_name = stmt.theorem_name();
         let full_src = format!(
             "{VCGEN_OBLIGATION_PREAMBLE_LEAN}\n{}\n{}",
@@ -491,7 +506,10 @@ fn live_lean435_vcgen_native_refine_positive_and_cli_roundtrip() {
         &stmt.artifact_blake3(),
         stmt.spec().proven_bound(),
     );
-    assert_eq!(core_commit, pcc_commit, "certified_bound_blake3 MUST be bit-exact with noble-pcc");
+    assert_eq!(
+        core_commit, pcc_commit,
+        "certified_bound_blake3 MUST be bit-exact with noble-pcc"
+    );
     assert_eq!(core_commit, stmt.certified_bound_blake3());
 
     // Live Lean 4.35 elaboration + leanexport against REAL NobleNssaVcGen + NobleNativeRefine + NobleRegionBridge
@@ -512,7 +530,10 @@ fn live_lean435_vcgen_native_refine_positive_and_cli_roundtrip() {
     assert_eq!(receipt.spec_id(), stmt.spec().spec_id());
     assert_eq!(receipt.contract_id(), stmt.spec().contract_id());
     assert_eq!(receipt.abi_id(), stmt.spec().abi_id());
-    assert_eq!(receipt.certified_bound_blake3(), stmt.certified_bound_blake3());
+    assert_eq!(
+        receipt.certified_bound_blake3(),
+        stmt.certified_bound_blake3()
+    );
     assert!(
         receipt.checked_export().checked_decls() >= 3500,
         "expected full real NobleNssaVcGen+Refine+Bridge closure (>=3500 decls), got {}",
@@ -524,7 +545,10 @@ fn live_lean435_vcgen_native_refine_positive_and_cli_roundtrip() {
             "unexpected axiom `{ax}`"
         );
     }
-    assert_ne!(receipt.admission_capability().capability_blake3(), [0u8; 32]);
+    assert_ne!(
+        receipt.admission_capability().capability_blake3(),
+        [0u8; 32]
+    );
     assert_ne!(receipt.receipt_blake3(), [0u8; 32]);
 
     // 2. End-to-end live CLI execution: `noble-witness-check certify-native-refine`
@@ -624,6 +648,17 @@ fn live_lean435_vcgen_native_refine_positive_and_cli_roundtrip() {
     assert_eq!(stmt_only.bounded_loop_count(), 1);
     assert_eq!(stmt_only.generated_vc_count(), 4);
     assert_eq!(stmt_only.termination_measures(), &["%len - %i".to_string()]);
+    assert_eq!(
+        stmt_only.bound_synthesis_mode(),
+        BOUND_SYNTHESIS_MODE_CLOSED_FORM_EXT4
+    );
+    assert_eq!(stmt_only.synth_step_bound_a(), 4);
+    assert_eq!(stmt_only.synth_step_bound_b(), 7);
+    assert_eq!(stmt_only.synth_peak_stack_bytes(), 0);
+    assert!(stmt_only.call_sw_callees().is_empty());
+    assert_eq!(stmt_only.load_be_count(), 0);
+    assert_eq!(stmt_only.store_be_count(), 0);
+    assert_eq!(stmt_only.bswap_count(), 0);
 }
 
 #[test]
@@ -704,7 +739,8 @@ fn neg_control_tampered_post_condition_rejected() {
     fs::write(&lean_path, &full_src).expect("write bad post lean");
     let existing_path = std::env::var("PATH").unwrap_or_default();
     let merged_path = format!("{}:{existing_path}", bin_dir.display());
-    let joined_lean_path = std::env::join_paths([tmp.path(), olean_dir.as_path()]).expect("LEAN_PATH");
+    let joined_lean_path =
+        std::env::join_paths([tmp.path(), olean_dir.as_path()]).expect("LEAN_PATH");
     let out = Command::new(&lean_bin)
         .env("PATH", &merged_path)
         .env("LEAN_PATH", &joined_lean_path)
@@ -971,7 +1007,10 @@ fn neg_control_p0_pinned_base_json_cli_flag_rejected() {
     fs::write(&hints_file, mem_fill_hints_json(&MEM_FILL_MACHINE_BYTES)).expect("write hints");
     fs::write(
         &fake_pins_file,
-        format!(r#"{{"NobleNativeRefineVcObligation": "{}"}}"#, "aa".repeat(32)),
+        format!(
+            r#"{{"NobleNativeRefineVcObligation": "{}"}}"#,
+            "aa".repeat(32)
+        ),
     )
     .expect("write evil pins");
 
@@ -1024,11 +1063,9 @@ fn noble_mem_zero(buf.u8 %ro, buf.u8 %out, %len: i64, %unused: i64) -> i64 {\n\
 
 /// Real 37-byte x86-64 machine code for `noble_mem_zero` (5 fragments, verified with `llvm-mc 21.1.8`).
 const UNSEEN_MEM_ZERO_MACHINE_BYTES: [u8; 37] = [
-    0x49, 0x89, 0xf3, 0x49, 0x89, 0xd1, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0,
-    0x4d, 0x39, 0xc8, 0x0f, 0x83, 0x0c, 0x00, 0x00, 0x00,
-    0x47, 0x88, 0x14, 0x03,
-    0x49, 0xff, 0xc0, 0xe9, 0xeb, 0xff, 0xff, 0xff,
-    0x4c, 0x89, 0xc8, 0xc3,
+    0x49, 0x89, 0xf3, 0x49, 0x89, 0xd1, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x4d, 0x39, 0xc8, 0x0f,
+    0x83, 0x0c, 0x00, 0x00, 0x00, 0x47, 0x88, 0x14, 0x03, 0x49, 0xff, 0xc0, 0xe9, 0xeb, 0xff, 0xff,
+    0xff, 0x4c, 0x89, 0xc8, 0xc3,
 ];
 
 fn mem_zero_hints_json(bytes: &[u8]) -> String {
@@ -1266,7 +1303,9 @@ fn live_lean435_unseen_bounded_loop_mem_zero_certified_end_to_end() {
         max_stack_bytes: DEFAULT_MAX_STACK_BYTES,
         expected_certified_bound_blake3_hex: None,
     })
-    .expect("unseen annotated bounded-loop noble_mem_zero MUST certify via #![no_std] NoStdLeanKernel");
+    .expect(
+        "unseen annotated bounded-loop noble_mem_zero MUST certify via #![no_std] NoStdLeanKernel",
+    );
 
     assert_eq!(verdict.fn_name(), "noble_mem_zero");
     assert_eq!(verdict.status(), NATIVE_REFINE_CERTIFIED_STATUS);
@@ -1312,10 +1351,8 @@ fn neg_control_mutated_inv_violating_loop_preservation_rejected() {
     assert_eq!(err_inv.code, E_VCGEN_INV_PRESERVATION_FAILED);
 
     // 2. Mutate `@decreases %len - %i` to non-decreasing `@decreases %i`!
-    let bad_measure = UNSEEN_MEM_ZERO_ANNOTATED_NSSA.replace(
-        "@decreases %len - %i",
-        "@decreases %i",
-    );
+    let bad_measure =
+        UNSEEN_MEM_ZERO_ANNOTATED_NSSA.replace("@decreases %len - %i", "@decreases %i");
     let err_dec = certify_native_refine_from_inputs(&NativeRefineCertifyRequest {
         nssa_source: &bad_measure,
         bytes_hex: &bytes_hex,
@@ -1342,8 +1379,10 @@ fn neg_control_mutated_inv_violating_loop_preservation_rejected() {
     let bad_lean_src = format!(
         "{VCGEN_OBLIGATION_PREAMBLE_LEAN}\n{}\n{}",
         stmt.lean_statement_source(),
-        unseen_mem_zero_proof_body(stmt.theorem_name())
-            .replace("mw.mem (regs .rsi + NobleNative.w i) = 0", "mw.mem (regs .rsi + NobleNative.w i) = 1")
+        unseen_mem_zero_proof_body(stmt.theorem_name()).replace(
+            "mw.mem (regs .rsi + NobleNative.w i) = 0",
+            "mw.mem (regs .rsi + NobleNative.w i) = 1"
+        )
     );
     let (lean_bin, _) = resolve_lean_and_leanexport();
     let bin_dir = lean_bin.parent().expect("lean bin dir");
@@ -1352,7 +1391,8 @@ fn neg_control_mutated_inv_violating_loop_preservation_rejected() {
     fs::write(&lean_path, &bad_lean_src).expect("write bad inv lean");
     let existing_path = std::env::var("PATH").unwrap_or_default();
     let merged_path = format!("{}:{existing_path}", bin_dir.display());
-    let joined_lean_path = std::env::join_paths([tmp.path(), olean_dir.as_path()]).expect("LEAN_PATH");
+    let joined_lean_path =
+        std::env::join_paths([tmp.path(), olean_dir.as_path()]).expect("LEAN_PATH");
     let out = Command::new(&lean_bin)
         .env("PATH", &merged_path)
         .env("LEAN_PATH", &joined_lean_path)
@@ -1365,4 +1405,282 @@ fn neg_control_mutated_inv_violating_loop_preservation_rejected() {
         !out.status.success(),
         "Lean 4.35 MUST reject mutated @inv violating loop preservation"
     );
+}
+
+#[test]
+fn ext4_non_leaf_call_sw_big_endian_closed_form_synthesis_e2e() {
+    // Stratified depth-2 call graph matching `NobleNativeRefineExt4.lean` (`synthDepth2_closed_form_exact`):
+    //   leaf_wire_hash (depth 0, frame 0, body=6, peak_stack=0)
+    //   mid_wire_frame (depth 1, frame 24, body=16, peak_stack=32)
+    //   top_wire_batch (depth 2, frame 24, closed-form = 25*S + 9, peak_stack = 64)
+    let leaf_summary = CalleeClosedFormSummary {
+        name: "leaf_wire_hash".to_string(),
+        call_depth: 0,
+        frame_bytes: 0,
+        step_bound_a: 0,
+        step_bound_b: 6,
+        peak_stack_bytes: 0,
+        callee_saved_preserved: true,
+        frame_preserved: true,
+    };
+
+    let mid_nssa = "\
+fn mid_wire_frame(buf.u8 %in, buf.u8 %out) -> i64 {
+  %hdr = buf.load_be.u64 %in, %z
+  %h = call_sw @leaf_wire_hash#0123456789abcdef(%hdr)
+  %v = simd.vpaddq %h, %hdr
+  buf.store_be.u64 %out, %z, %v
+  ret %v
+}
+";
+    let mid_synth = synth_closed_form_step_bound(mid_nssa, &[leaf_summary.clone()], 1024)
+        .expect("mid_wire_frame closed-form synthesis succeeds");
+    assert_eq!(mid_synth.slope_a(), 0);
+    assert_eq!(mid_synth.offset_b(), 19); // body 16 + 3 prologue/epilogue/ret
+    assert_eq!(mid_synth.call_sw_callees(), &["leaf_wire_hash".to_string()]);
+    assert_eq!(mid_synth.call_sw_count(), 1);
+    assert_eq!(mid_synth.load_be_count(), 1);
+    assert_eq!(mid_synth.store_be_count(), 1);
+    assert_eq!(mid_synth.simd_op_count(), 1);
+    assert_eq!(mid_synth.max_call_depth(), 1);
+    let mid_stack =
+        synth_closed_form_stack_bound(24, &[leaf_summary.clone()], mid_synth.call_sw_callees())
+            .expect("mid_wire_frame stack bound succeeds");
+    assert_eq!(mid_stack, 32); // 24 caller frame + 8 ret slot + 0 leaf stack
+
+    let mid_summary = CalleeClosedFormSummary {
+        name: "mid_wire_frame".to_string(),
+        call_depth: 1,
+        frame_bytes: 24,
+        step_bound_a: 0,
+        step_bound_b: 16,
+        peak_stack_bytes: mid_stack,
+        callee_saved_preserved: true,
+        frame_preserved: true,
+    };
+
+    let top_nssa = "\
+@bound 25 * S + 9
+fn top_wire_batch(buf.u8 %in, buf.u8 %out, %len: i64) -> i64 {
+  %hdr = buf.load_be.u64 %in, %z
+  for %i in 0..%len {
+    %pkt = buf.load_be.u64 %in, %i
+    %res = call_sw @mid_wire_frame#fedcba9876543210(%pkt, %out)
+    buf.store_be.u64 %out, %i, %res
+  }
+  buf.store_be.u64 %out, %z, %hdr
+  ret %len
+}
+";
+    let callees = [leaf_summary.clone(), mid_summary];
+    let report = build_composed_ext4_validation_report(
+        top_nssa,
+        24,
+        &callees,
+        None,
+        None,
+        DEFAULT_BOUND_MAX_S,
+        64,
+    )
+    .expect("depth-2 non-leaf big-endian wire batch report succeeds");
+
+    assert_eq!(report.schema(), COMPOSED_EXT4_REPORT_SCHEMA);
+    assert_eq!(
+        report.verification_stage(),
+        VCGEN_STAGE_STATIC_PREFLIGHT_ONLY
+    );
+    assert!(
+        !report.admitted(),
+        "static report must never claim admitted=true"
+    );
+    assert!(
+        !report.execution_admitted(),
+        "static report must honestly set execution_admitted=false"
+    );
+    assert_eq!(
+        report.bound_synthesis_mode(),
+        BOUND_SYNTHESIS_MODE_CLOSED_FORM_EXT4
+    );
+    assert_eq!(report.fn_name(), "top_wire_batch");
+    assert_eq!(report.max_call_depth(), 2);
+    assert_eq!(report.call_sw_callees(), &["mid_wire_frame".to_string()]);
+    assert_eq!(report.call_sw_count(), 1);
+    assert_eq!(report.load_be_count(), 2);
+    assert_eq!(report.store_be_count(), 2);
+    assert_eq!(report.bswap_count(), 0);
+    assert_eq!(report.bounded_loop_count(), 1);
+    assert_eq!(report.synth_step_bound_a(), 25);
+    assert_eq!(report.synth_step_bound_b(), 9);
+    assert_eq!(report.synth_peak_stack_bytes(), 64);
+    assert!(report.bound_budget_satisfied());
+    assert!(report.stack_budget_satisfied());
+
+    let serialized: serde_json::Value =
+        serde_json::to_value(&report).expect("serialize composed ext4 report");
+    assert_eq!(serialized["execution_admitted"], false);
+    assert_eq!(serialized["bound_synthesis_mode"], "closed_form_ext4");
+    assert_eq!(serialized["synth_step_bound_a"], 25);
+    assert_eq!(serialized["synth_step_bound_b"], 9);
+    assert_eq!(serialized["synth_peak_stack_bytes"], 64);
+
+    // Also exercise explicit `bswap.u64` + `load_be`/`store_be` + `call_sw` straight-line caller
+    let bswap_caller = "\
+fn wire_frame_bswap_caller(buf.u8 %in, buf.u8 %out) -> i64 {
+  %raw = buf.load_be.u64 %in, %z
+  %swapped = bswap.u64 %raw
+  %tag = call_sw @leaf_wire_hash(%swapped)
+  %wire = bswap.u64 %tag
+  buf.store_be.u64 %out, %z, %wire
+  ret %wire
+}
+";
+    let bswap_report = build_composed_ext4_validation_report(
+        bswap_caller,
+        24,
+        &[leaf_summary],
+        Some(0),
+        Some(17),
+        DEFAULT_BOUND_MAX_S,
+        64,
+    )
+    .expect("bswap + load_be + store_be + call_sw caller report succeeds");
+    assert_eq!(bswap_report.load_be_count(), 1);
+    assert_eq!(bswap_report.store_be_count(), 1);
+    assert_eq!(bswap_report.bswap_count(), 2);
+    assert_eq!(
+        bswap_report.call_sw_callees(),
+        &["leaf_wire_hash".to_string()]
+    );
+    assert_eq!(bswap_report.synth_step_bound_a(), 0);
+    assert_eq!(bswap_report.synth_step_bound_b(), 17); // 2 + 1 + 8 + 1 + 2 + 3
+    assert_eq!(bswap_report.synth_peak_stack_bytes(), 32);
+    assert!(!bswap_report.execution_admitted());
+}
+
+#[test]
+fn neg_control_ext4_unbounded_underbudgeted_and_clobber_rejected() {
+    let certified_mid = CalleeClosedFormSummary {
+        name: "mid_wire_frame".to_string(),
+        call_depth: 1,
+        frame_bytes: 24,
+        step_bound_a: 0,
+        step_bound_b: 16,
+        peak_stack_bytes: 32,
+        callee_saved_preserved: true,
+        frame_preserved: true,
+    };
+
+    // 1. Unbounded `while` loop rejected fail-closed
+    let unbounded_while = "\
+fn bad_while(%n: i64) -> i64 {
+  while %n {
+    %n = sub %n, 1
+  }
+  ret %n
+}
+";
+    let err_while = synth_closed_form_step_bound(unbounded_while, &[], DEFAULT_BOUND_MAX_S)
+        .expect_err("unbounded while loop MUST fail closed");
+    assert_eq!(err_while.code, E_SYNTH_UNBOUNDED_LOOP);
+
+    // 2. Non-linear nested parameterized `for` loop (`S * S`) rejected fail-closed
+    let nested_quad = "\
+fn bad_quad(%len: i64) -> i64 {
+  for %i in 0..%len {
+    for %j in 0..%len {
+      %x = add %i, %j
+    }
+  }
+  ret %len
+}
+";
+    let err_quad = synth_closed_form_step_bound(nested_quad, &[], DEFAULT_BOUND_MAX_S)
+        .expect_err("quadratic nested for loop MUST fail closed");
+    assert_eq!(err_quad.code, E_SYNTH_NONLINEAR_LOOP);
+
+    // 3. Under-reported step bound (25*S + 8 < 25*S + 9, mirroring Lean negA 58 < 59 at S=2) rejected!
+    let top_nssa = "\
+fn top_under_budget(buf.u8 %in, buf.u8 %out, %len: i64) -> i64 {
+  %hdr = buf.load_be.u64 %in, %z
+  for %i in 0..%len {
+    %pkt = buf.load_be.u64 %in, %i
+    %res = call_sw @mid_wire_frame(%pkt, %out)
+    buf.store_be.u64 %out, %i, %res
+  }
+  buf.store_be.u64 %out, %z, %hdr
+  ret %len
+}
+";
+    let err_under_step = build_composed_ext4_validation_report(
+        top_nssa,
+        24,
+        &[certified_mid.clone()],
+        Some(25),
+        Some(8),
+        DEFAULT_BOUND_MAX_S,
+        64,
+    )
+    .expect_err("under-reported step bound MUST fail closed");
+    assert_eq!(err_under_step.code, E_VCGEN_BOUND_MISMATCH);
+
+    // 4. Under-budgeted stack (56 B < synthesized 64 B) rejected!
+    let err_under_stack = build_composed_ext4_validation_report(
+        top_nssa,
+        24,
+        &[certified_mid.clone()],
+        Some(25),
+        Some(9),
+        DEFAULT_BOUND_MAX_S,
+        56,
+    )
+    .expect_err("under-budgeted stack MUST fail closed");
+    assert_eq!(err_under_stack.code, E_SYNTH_STACK_BUDGET_EXCEEDED);
+
+    // 5. Uncertified / unknown callee rejected!
+    let err_unknown = build_composed_ext4_validation_report(
+        top_nssa,
+        24,
+        &[],
+        Some(25),
+        Some(9),
+        DEFAULT_BOUND_MAX_S,
+        64,
+    )
+    .expect_err("unknown call_sw callee MUST fail closed");
+    assert_eq!(err_unknown.code, E_SYNTH_UNCERTIFIED_CALLEE);
+
+    // 6. Clobbering callee (callee_saved_preserved = false, mirroring Lean negB) rejected!
+    let mut clobbering = certified_mid.clone();
+    clobbering.callee_saved_preserved = false;
+    let err_clobber = build_composed_ext4_validation_report(
+        top_nssa,
+        24,
+        &[clobbering],
+        Some(25),
+        Some(9),
+        DEFAULT_BOUND_MAX_S,
+        64,
+    )
+    .expect_err("callee violating callee-saved preservation MUST fail closed");
+    assert_eq!(err_clobber.code, E_SYNTH_CALLEE_CLOBBER);
+
+    // 7. Call depth > 2 rejected!
+    let mut too_deep = certified_mid;
+    too_deep.call_depth = 2;
+    let err_depth = build_composed_ext4_validation_report(
+        top_nssa,
+        24,
+        &[too_deep],
+        Some(25),
+        Some(9),
+        DEFAULT_BOUND_MAX_S,
+        64,
+    )
+    .expect_err("call chain exceeding depth 2 MUST fail closed");
+    assert_eq!(err_depth.code, E_SYNTH_CALL_DEPTH_EXCEEDED);
+
+    // 8. Misaligned non-leaf caller frame (16 % 16 == 0 != 8) rejected!
+    let err_align = synth_closed_form_stack_bound(16, &[], &["mid_wire_frame".to_string()])
+        .expect_err("non-leaf frame violating System V 16B alignment MUST fail closed");
+    assert_eq!(err_align.code, E_SYNTH_FRAME_ALIGNMENT);
 }

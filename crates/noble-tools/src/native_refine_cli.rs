@@ -56,6 +56,32 @@ fn decode_strict_hex_32(hex: &str, field: &str) -> Result<[u8; 32], WitnessCheck
 /// Schema identifier for receipts emitted by `noble-witness-check certify-native-refine`.
 pub const NATIVE_REFINE_CLI_RECEIPT_SCHEMA: &str = "noble-native-refine-vcgen-receipt/v1";
 
+/// Schema identifier for closed-form composed validation reports matching `NobleNativeRefineExt4.lean`.
+pub const COMPOSED_EXT4_REPORT_SCHEMA: &str = "noble-native-refine-ext4-composed-report/v1";
+
+/// Bound synthesis mode identifier reporting explicit closed-form synthesis (replacing existential fuel).
+pub const BOUND_SYNTHESIS_MODE_CLOSED_FORM_EXT4: &str = "closed_form_ext4";
+
+/// Maximum stratified `call_sw` call depth supported by `NobleNativeRefineExt4.lean` (`top -> mid -> leaf`).
+pub const MAX_SYNTH_CALL_DEPTH: u8 = 2;
+
+/// Denial code: unbounded loop (`while` / `loop`) rejected by closed-form bound synthesis.
+pub const E_SYNTH_UNBOUNDED_LOOP: &str = "E_SYNTH_UNBOUNDED_LOOP";
+/// Denial code: non-linear (`S * S`) loop nesting rejected by closed-form linear bound synthesis.
+pub const E_SYNTH_NONLINEAR_LOOP: &str = "E_SYNTH_NONLINEAR_LOOP";
+/// Denial code: `call_sw` references an uncertified or missing callee summary.
+pub const E_SYNTH_UNCERTIFIED_CALLEE: &str = "E_SYNTH_UNCERTIFIED_CALLEE";
+/// Denial code: `call_sw` callee fails callee-saved register or frame preservation contract.
+pub const E_SYNTH_CALLEE_CLOBBER: &str = "E_SYNTH_CALLEE_CLOBBER";
+/// Denial code: `call_sw` call chain exceeds stratified depth-2 ceiling.
+pub const E_SYNTH_CALL_DEPTH_EXCEEDED: &str = "E_SYNTH_CALL_DEPTH_EXCEEDED";
+/// Denial code: synthesized peak stack exceeds caller `max_stack_bytes` budget.
+pub const E_SYNTH_STACK_BUDGET_EXCEEDED: &str = "E_SYNTH_STACK_BUDGET_EXCEEDED";
+/// Denial code: caller frame violates 8-byte alignment or System V 16-byte call-site alignment.
+pub const E_SYNTH_FRAME_ALIGNMENT: &str = "E_SYNTH_FRAME_ALIGNMENT";
+/// Denial code: checked `u64` arithmetic overflow during closed-form bound synthesis.
+pub const E_SYNTH_OVERFLOW: &str = "E_SYNTH_OVERFLOW";
+
 /// Status string when an Option B export passed both C1 AST/DAG audit and `#![no_std]` CIC kernel.
 pub const NATIVE_REFINE_CERTIFIED_STATUS: &str = "certified_nostd_option_b";
 
@@ -136,6 +162,14 @@ pub struct VerifiedNativeRefineCliVerdict {
     bound_unit: &'static str,
     bound_accounting_rule: &'static str,
     bound_expr_json: String,
+    bound_synthesis_mode: &'static str,
+    call_sw_callees: Vec<String>,
+    load_be_count: usize,
+    store_be_count: usize,
+    bswap_count: usize,
+    synth_step_bound_a: u64,
+    synth_step_bound_b: u64,
+    synth_peak_stack_bytes: u64,
     spill_frame_bytes: u64,
     callee_saved_mask: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -225,6 +259,30 @@ impl VerifiedNativeRefineCliVerdict {
     pub const fn bound_b(&self) -> u64 {
         self.bound_b
     }
+    pub const fn bound_synthesis_mode(&self) -> &'static str {
+        self.bound_synthesis_mode
+    }
+    pub fn call_sw_callees(&self) -> &[String] {
+        &self.call_sw_callees
+    }
+    pub const fn load_be_count(&self) -> usize {
+        self.load_be_count
+    }
+    pub const fn store_be_count(&self) -> usize {
+        self.store_be_count
+    }
+    pub const fn bswap_count(&self) -> usize {
+        self.bswap_count
+    }
+    pub const fn synth_step_bound_a(&self) -> u64 {
+        self.synth_step_bound_a
+    }
+    pub const fn synth_step_bound_b(&self) -> u64 {
+        self.synth_step_bound_b
+    }
+    pub const fn synth_peak_stack_bytes(&self) -> u64 {
+        self.synth_peak_stack_bytes
+    }
     pub fn checked_decls(&self) -> Option<usize> {
         self.checked_decls
     }
@@ -251,6 +309,715 @@ pub struct NativeRefineCertifyRequest<'a> {
     pub bound_max_s: u64,
     pub max_stack_bytes: u64,
     pub expected_certified_bound_blake3_hex: Option<&'a str>,
+}
+
+/// Certified callee summary consumed by closed-form step/stack synthesis
+/// (mirrors `CalleeSpec4` + `SynthCallGraph` in `NobleNativeRefineExt4.lean`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CalleeClosedFormSummary {
+    pub name: String,
+    pub call_depth: u8,
+    pub frame_bytes: u64,
+    pub step_bound_a: u64,
+    pub step_bound_b: u64,
+    pub peak_stack_bytes: u64,
+    pub callee_saved_preserved: bool,
+    pub frame_preserved: bool,
+}
+
+/// Deterministic closed-form step bound `slope_a * S + offset_b` synthesized directly from
+/// `.nssa` syntax (mirrors `synthTopStepBound` in `NobleNativeRefineExt4.lean`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ClosedFormStepBound {
+    slope_a: u64,
+    offset_b: u64,
+    max_s: u64,
+    call_sw_callees: Vec<String>,
+    call_sw_count: usize,
+    load_be_count: usize,
+    store_be_count: usize,
+    bswap_count: usize,
+    simd_op_count: usize,
+    bounded_loop_count: usize,
+    max_call_depth: u8,
+}
+
+impl ClosedFormStepBound {
+    pub const fn slope_a(&self) -> u64 {
+        self.slope_a
+    }
+    pub const fn offset_b(&self) -> u64 {
+        self.offset_b
+    }
+    pub const fn max_s(&self) -> u64 {
+        self.max_s
+    }
+    pub fn eval_at(&self, s: u64) -> Option<u64> {
+        self.slope_a.checked_mul(s)?.checked_add(self.offset_b)
+    }
+    pub fn call_sw_callees(&self) -> &[String] {
+        &self.call_sw_callees
+    }
+    pub const fn call_sw_count(&self) -> usize {
+        self.call_sw_count
+    }
+    pub const fn load_be_count(&self) -> usize {
+        self.load_be_count
+    }
+    pub const fn store_be_count(&self) -> usize {
+        self.store_be_count
+    }
+    pub const fn bswap_count(&self) -> usize {
+        self.bswap_count
+    }
+    pub const fn simd_op_count(&self) -> usize {
+        self.simd_op_count
+    }
+    pub const fn bounded_loop_count(&self) -> usize {
+        self.bounded_loop_count
+    }
+    pub const fn max_call_depth(&self) -> u8 {
+        self.max_call_depth
+    }
+}
+
+/// Sealed static composed validation report (`Serialize`-only, `execution_admitted: false`)
+/// minted exclusively by [`build_composed_ext4_validation_report`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ComposedExt4ValidationReport {
+    schema: &'static str,
+    verification_stage: &'static str,
+    admitted: bool,
+    execution_admitted: bool,
+    bound_synthesis_mode: &'static str,
+    fn_name: String,
+    caller_frame_bytes: u64,
+    max_stack_bytes: u64,
+    max_call_depth: u8,
+    call_sw_callees: Vec<String>,
+    call_sw_count: usize,
+    load_be_count: usize,
+    store_be_count: usize,
+    bswap_count: usize,
+    simd_op_count: usize,
+    bounded_loop_count: usize,
+    synth_step_bound_a: u64,
+    synth_step_bound_b: u64,
+    synth_bound_max_s: u64,
+    synth_peak_stack_bytes: u64,
+    claimed_step_bound_a: u64,
+    claimed_step_bound_b: u64,
+    bound_budget_satisfied: bool,
+    stack_budget_satisfied: bool,
+}
+
+impl ComposedExt4ValidationReport {
+    pub const fn schema(&self) -> &'static str {
+        self.schema
+    }
+    pub const fn verification_stage(&self) -> &'static str {
+        self.verification_stage
+    }
+    pub const fn admitted(&self) -> bool {
+        self.admitted
+    }
+    pub const fn execution_admitted(&self) -> bool {
+        self.execution_admitted
+    }
+    pub const fn bound_synthesis_mode(&self) -> &'static str {
+        self.bound_synthesis_mode
+    }
+    pub fn fn_name(&self) -> &str {
+        &self.fn_name
+    }
+    pub const fn caller_frame_bytes(&self) -> u64 {
+        self.caller_frame_bytes
+    }
+    pub const fn max_stack_bytes(&self) -> u64 {
+        self.max_stack_bytes
+    }
+    pub const fn max_call_depth(&self) -> u8 {
+        self.max_call_depth
+    }
+    pub fn call_sw_callees(&self) -> &[String] {
+        &self.call_sw_callees
+    }
+    pub const fn call_sw_count(&self) -> usize {
+        self.call_sw_count
+    }
+    pub const fn load_be_count(&self) -> usize {
+        self.load_be_count
+    }
+    pub const fn store_be_count(&self) -> usize {
+        self.store_be_count
+    }
+    pub const fn bswap_count(&self) -> usize {
+        self.bswap_count
+    }
+    pub const fn simd_op_count(&self) -> usize {
+        self.simd_op_count
+    }
+    pub const fn bounded_loop_count(&self) -> usize {
+        self.bounded_loop_count
+    }
+    pub const fn synth_step_bound_a(&self) -> u64 {
+        self.synth_step_bound_a
+    }
+    pub const fn synth_step_bound_b(&self) -> u64 {
+        self.synth_step_bound_b
+    }
+    pub const fn synth_peak_stack_bytes(&self) -> u64 {
+        self.synth_peak_stack_bytes
+    }
+    pub const fn claimed_step_bound_a(&self) -> u64 {
+        self.claimed_step_bound_a
+    }
+    pub const fn claimed_step_bound_b(&self) -> u64 {
+        self.claimed_step_bound_b
+    }
+    pub const fn bound_budget_satisfied(&self) -> bool {
+        self.bound_budget_satisfied
+    }
+    pub const fn stack_budget_satisfied(&self) -> bool {
+        self.stack_budget_satisfied
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LinearCost {
+    a: u64,
+    b: u64,
+}
+
+impl LinearCost {
+    const ZERO: Self = Self { a: 0, b: 0 };
+
+    fn checked_add(self, rhs: Self) -> Result<Self, WitnessCheckError> {
+        let a = self
+            .a
+            .checked_add(rhs.a)
+            .ok_or_else(|| werr(E_SYNTH_OVERFLOW, "closed-form step slope overflowed u64"))?;
+        let b = self
+            .b
+            .checked_add(rhs.b)
+            .ok_or_else(|| werr(E_SYNTH_OVERFLOW, "closed-form step offset overflowed u64"))?;
+        Ok(Self { a, b })
+    }
+
+    fn max_componentwise(self, rhs: Self) -> Self {
+        Self {
+            a: self.a.max(rhs.a),
+            b: self.b.max(rhs.b),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SynthAccum {
+    callees_seen: BTreeSet<String>,
+    call_sw_count: usize,
+    load_be_count: usize,
+    store_be_count: usize,
+    bswap_count: usize,
+    simd_op_count: usize,
+    bounded_loop_count: usize,
+    max_call_depth: u8,
+}
+
+impl SynthAccum {
+    fn empty() -> Self {
+        Self {
+            callees_seen: BTreeSet::new(),
+            call_sw_count: 0,
+            load_be_count: 0,
+            store_be_count: 0,
+            bswap_count: 0,
+            simd_op_count: 0,
+            bounded_loop_count: 0,
+            max_call_depth: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ForTripSpec {
+    Const(u64),
+    ParamS,
+}
+
+fn checked_add_u64(x: u64, y: u64, label: &str) -> Result<u64, WitnessCheckError> {
+    x.checked_add(y)
+        .ok_or_else(|| werr(E_SYNTH_OVERFLOW, format!("{label} overflowed u64")))
+}
+
+fn checked_mul_u64(x: u64, y: u64, label: &str) -> Result<u64, WitnessCheckError> {
+    x.checked_mul(y)
+        .ok_or_else(|| werr(E_SYNTH_OVERFLOW, format!("{label} overflowed u64")))
+}
+
+fn strip_nssa_comment(raw: &str) -> &str {
+    raw.split_once("//")
+        .map_or(raw, |(before, _)| before)
+        .trim()
+}
+
+fn extract_fn_name_from_nssa(source: &str) -> Result<String, WitnessCheckError> {
+    for raw in source.lines() {
+        let line = strip_nssa_comment(raw);
+        if let Some(rest) = line.strip_prefix("fn ") {
+            let name = rest.split('(').next().map_or("", str::trim);
+            if !name.is_empty() {
+                return Ok(name.to_string());
+            }
+        }
+    }
+    Err(werr(
+        E_VCGEN_SPEC_MISMATCH,
+        "missing `fn <name>(...)` header in `.nssa` source",
+    ))
+}
+
+fn parse_for_trip_spec(header: &str) -> Result<ForTripSpec, WitnessCheckError> {
+    let body_trimmed = header.trim_end_matches('{').trim();
+    let Some((_, range_part)) = body_trimmed.split_once(" in ") else {
+        return Err(werr(
+            E_VCGEN_SPEC_MISMATCH,
+            format!("malformed `for` loop header `{header}` (expected `for %i in 0..<bound> {{`)"),
+        ));
+    };
+    let Some((lo_str, hi_str)) = range_part.trim().split_once("..") else {
+        return Err(werr(
+            E_VCGEN_SPEC_MISMATCH,
+            format!("malformed `for` range `{range_part}` (expected `0..<bound>`)"),
+        ));
+    };
+    let lo = lo_str.trim().parse::<u64>().map_err(|_| {
+        werr(
+            E_VCGEN_SPEC_MISMATCH,
+            format!("`for` loop lower bound `{lo_str}` must be a non-negative integer literal"),
+        )
+    })?;
+    let hi = hi_str.trim();
+    if let Ok(hi_num) = hi.parse::<u64>() {
+        return Ok(ForTripSpec::Const(hi_num.saturating_sub(lo)));
+    }
+    if hi.starts_with('%') && hi.len() > 1 {
+        if lo != 0 {
+            return Err(werr(
+                E_VCGEN_SPEC_MISMATCH,
+                format!("parameterized `for` loop must start at 0, got `{lo}`"),
+            ));
+        }
+        return Ok(ForTripSpec::ParamS);
+    }
+    Err(werr(
+        E_VCGEN_SPEC_MISMATCH,
+        format!("unsupported `for` upper bound `{hi}`"),
+    ))
+}
+
+fn extract_call_sw_target_name(rhs: &str) -> Result<String, WitnessCheckError> {
+    let after_kw = rhs
+        .strip_prefix("call_sw ")
+        .ok_or_else(|| werr(E_VCGEN_SPEC_MISMATCH, format!("malformed call_sw `{rhs}`")))?
+        .trim();
+    let target_tok = after_kw
+        .split('(')
+        .next()
+        .map_or("", str::trim)
+        .trim_start_matches('@');
+    let canonical = target_tok.split('#').next().map_or("", str::trim);
+    if canonical.is_empty() {
+        return Err(werr(
+            E_VCGEN_SPEC_MISMATCH,
+            format!("empty `call_sw` callee name in `{rhs}`"),
+        ));
+    }
+    Ok(canonical.to_string())
+}
+
+fn lookup_certified_callee<'a>(
+    name: &str,
+    callees: &'a [CalleeClosedFormSummary],
+) -> Result<&'a CalleeClosedFormSummary, WitnessCheckError> {
+    let callee = callees.iter().find(|c| c.name == name).ok_or_else(|| {
+        werr(
+            E_SYNTH_UNCERTIFIED_CALLEE,
+            format!("`call_sw` invokes uncertified/unknown callee `{name}`"),
+        )
+    })?;
+    if !callee.callee_saved_preserved || !callee.frame_preserved {
+        return Err(werr(
+            E_SYNTH_CALLEE_CLOBBER,
+            format!(
+                "callee `{name}` fails ABI contract (callee_saved_preserved={}, frame_preserved={})",
+                callee.callee_saved_preserved, callee.frame_preserved
+            ),
+        ));
+    }
+    if callee.call_depth >= MAX_SYNTH_CALL_DEPTH {
+        return Err(werr(
+            E_SYNTH_CALL_DEPTH_EXCEEDED,
+            format!(
+                "calling `{name}` (depth {}) exceeds stratified MAX_SYNTH_CALL_DEPTH={MAX_SYNTH_CALL_DEPTH}",
+                callee.call_depth
+            ),
+        ));
+    }
+    Ok(callee)
+}
+
+fn synth_simple_stmt_cost(
+    line: &str,
+    callees: &[CalleeClosedFormSummary],
+    acc: &mut SynthAccum,
+) -> Result<LinearCost, WitnessCheckError> {
+    if line.is_empty() || line.starts_with('@') || line.starts_with("ret ") || line == "ret" {
+        return Ok(LinearCost::ZERO);
+    }
+    if line.starts_with("buf.store_be.") {
+        acc.store_be_count = acc.store_be_count.saturating_add(1);
+        return Ok(LinearCost { a: 0, b: 2 });
+    }
+    if line.starts_with("buf.store.") {
+        return Ok(LinearCost { a: 0, b: 1 });
+    }
+    if line.starts_with("simd.") || line.starts_with("avx2.") || line.starts_with("vmovdqu") {
+        acc.simd_op_count = acc.simd_op_count.saturating_add(1);
+        return Ok(LinearCost { a: 0, b: 4 });
+    }
+    if let Some((_, rhs_raw)) = line.split_once('=') {
+        let rhs = rhs_raw.trim();
+        if rhs.starts_with("call_sw ") {
+            let name = extract_call_sw_target_name(rhs)?;
+            let callee = lookup_certified_callee(&name, callees)?;
+            let caller_depth = callee.call_depth.saturating_add(1);
+            acc.max_call_depth = acc.max_call_depth.max(caller_depth);
+            acc.call_sw_count = acc.call_sw_count.saturating_add(1);
+            acc.callees_seen.insert(name);
+            let b = checked_add_u64(callee.step_bound_b, 2, "call_sw overhead")?;
+            return Ok(LinearCost {
+                a: callee.step_bound_a,
+                b,
+            });
+        }
+        if rhs.starts_with("buf.load_be.") {
+            acc.load_be_count = acc.load_be_count.saturating_add(1);
+            return Ok(LinearCost { a: 0, b: 2 });
+        }
+        if rhs.starts_with("bswap.") || rhs.starts_with("bswap ") {
+            acc.bswap_count = acc.bswap_count.saturating_add(1);
+            return Ok(LinearCost { a: 0, b: 1 });
+        }
+        if rhs.starts_with("simd.")
+            || rhs.starts_with("avx2.")
+            || rhs.starts_with("vpaddq")
+            || rhs.starts_with("vmovdqu")
+        {
+            acc.simd_op_count = acc.simd_op_count.saturating_add(1);
+            return Ok(LinearCost { a: 0, b: 4 });
+        }
+    }
+    Ok(LinearCost { a: 0, b: 1 })
+}
+
+fn synth_for_loop(
+    header: &str,
+    lines: &[&str],
+    idx: &mut usize,
+    callees: &[CalleeClosedFormSummary],
+    acc: &mut SynthAccum,
+) -> Result<LinearCost, WitnessCheckError> {
+    if !header.ends_with('{') {
+        return Err(werr(
+            E_VCGEN_SPEC_MISMATCH,
+            format!("`for` loop `{header}` must open a `{{` block"),
+        ));
+    }
+    let trip = parse_for_trip_spec(header)?;
+    acc.bounded_loop_count = acc.bounded_loop_count.saturating_add(1);
+    let body = synth_block_lines(lines, idx, callees, acc)?;
+    match trip {
+        ForTripSpec::Const(k) => {
+            if body.a != 0 {
+                return Err(werr(
+                    E_SYNTH_NONLINEAR_LOOP,
+                    "nested S-dependent loop inside constant-trip `for` loop",
+                ));
+            }
+            let iter_step = checked_add_u64(body.b, 3, "const-loop iter cost")?;
+            let body_total = checked_mul_u64(k, iter_step, "const-loop total")?;
+            let b = checked_add_u64(body_total, 2, "const-loop exit overhead")?;
+            Ok(LinearCost { a: 0, b })
+        }
+        ForTripSpec::ParamS => {
+            if body.a != 0 {
+                return Err(werr(
+                    E_SYNTH_NONLINEAR_LOOP,
+                    "nested parameterized `for` loop (non-linear S*S cost) rejected",
+                ));
+            }
+            let slope = checked_add_u64(body.b, 3, "param-loop slope")?;
+            Ok(LinearCost { a: slope, b: 2 })
+        }
+    }
+}
+
+fn synth_if_branch(
+    header: &str,
+    lines: &[&str],
+    idx: &mut usize,
+    callees: &[CalleeClosedFormSummary],
+    acc: &mut SynthAccum,
+) -> Result<LinearCost, WitnessCheckError> {
+    if !header.ends_with('{') {
+        return Err(werr(
+            E_VCGEN_SPEC_MISMATCH,
+            format!("`if` branch `{header}` must open a `{{` block"),
+        ));
+    }
+    let then_cost = synth_block_lines(lines, idx, callees, acc)?;
+    let else_cost = if *idx < lines.len() && lines[*idx].starts_with("else") {
+        let else_hdr = lines[*idx];
+        *idx = idx.saturating_add(1);
+        if !else_hdr.ends_with('{') {
+            return Err(werr(
+                E_VCGEN_SPEC_MISMATCH,
+                format!("`else` branch `{else_hdr}` must open a `{{` block"),
+            ));
+        }
+        synth_block_lines(lines, idx, callees, acc)?
+    } else {
+        LinearCost::ZERO
+    };
+    then_cost
+        .max_componentwise(else_cost)
+        .checked_add(LinearCost { a: 0, b: 2 })
+}
+
+fn synth_block_lines(
+    lines: &[&str],
+    idx: &mut usize,
+    callees: &[CalleeClosedFormSummary],
+    acc: &mut SynthAccum,
+) -> Result<LinearCost, WitnessCheckError> {
+    let mut total = LinearCost::ZERO;
+    while *idx < lines.len() {
+        let line = lines[*idx];
+        *idx = idx.saturating_add(1);
+        if line == "}" {
+            return Ok(total);
+        }
+        if line.starts_with("while ") || line.starts_with("loop ") || line == "loop {" {
+            return Err(werr(
+                E_SYNTH_UNBOUNDED_LOOP,
+                format!("unbounded loop `{line}` rejected by closed-form bound synthesis"),
+            ));
+        }
+        let step_cost = if line.starts_with("for ") {
+            synth_for_loop(line, lines, idx, callees, acc)?
+        } else if line.starts_with("if ") {
+            synth_if_branch(line, lines, idx, callees, acc)?
+        } else {
+            synth_simple_stmt_cost(line, callees, acc)?
+        };
+        total = total.checked_add(step_cost)?;
+    }
+    Err(werr(
+        E_VCGEN_SPEC_MISMATCH,
+        "unclosed `{` block in `.nssa` function body",
+    ))
+}
+
+/// Synthesize an explicit deterministic closed-form linear step bound `a * S + b`
+/// directly from `.nssa` source + certified callee summaries (matching `synthTopStepBound`
+/// in `NobleNativeRefineExt4.lean`: prologue/epilogue/ret overhead `+ 3`, zero existential fuel).
+pub fn synth_closed_form_step_bound(
+    nssa_source: &str,
+    callees: &[CalleeClosedFormSummary],
+    bound_max_s: u64,
+) -> Result<ClosedFormStepBound, WitnessCheckError> {
+    let mut body_lines: Vec<&str> = Vec::new();
+    let mut in_fn = false;
+    for raw in nssa_source.lines() {
+        let line = strip_nssa_comment(raw);
+        if line.is_empty() || line.starts_with('@') {
+            continue;
+        }
+        if !in_fn {
+            if line.starts_with("fn ") && line.ends_with('{') {
+                in_fn = true;
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("} else {") {
+            body_lines.push("}");
+            body_lines.push("else {");
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                body_lines.push(trimmed);
+            }
+        } else {
+            body_lines.push(line);
+        }
+    }
+    if !in_fn {
+        return Err(werr(
+            E_VCGEN_SPEC_MISMATCH,
+            "missing `fn <name>(...) {` body in `.nssa` source",
+        ));
+    }
+    let mut idx = 0usize;
+    let mut acc = SynthAccum::empty();
+    let body_cost = synth_block_lines(&body_lines, &mut idx, callees, &mut acc)?;
+    let offset_b = checked_add_u64(body_cost.b, 3, "prologue/epilogue/ret step overhead")?;
+    let max_eval = checked_mul_u64(body_cost.a, bound_max_s, "closed-form bound at max_s")?;
+    let _ = checked_add_u64(max_eval, offset_b, "closed-form bound total at max_s")?;
+
+    Ok(ClosedFormStepBound {
+        slope_a: body_cost.a,
+        offset_b,
+        max_s: bound_max_s,
+        call_sw_callees: acc.callees_seen.into_iter().collect(),
+        call_sw_count: acc.call_sw_count,
+        load_be_count: acc.load_be_count,
+        store_be_count: acc.store_be_count,
+        bswap_count: acc.bswap_count,
+        simd_op_count: acc.simd_op_count,
+        bounded_loop_count: acc.bounded_loop_count,
+        max_call_depth: acc.max_call_depth,
+    })
+}
+
+/// Synthesize exact deterministic closed-form peak stack usage in bytes across a caller frame
+/// and all invoked certified `call_sw` callees (matching `synthTopStackBound` in
+/// `NobleNativeRefineExt4.lean`: `max(caller_frame, caller_frame + 8 + callee.peak_stack_bytes)`).
+pub fn synth_closed_form_stack_bound(
+    caller_frame_bytes: u64,
+    callees: &[CalleeClosedFormSummary],
+    invoked_callees: &[String],
+) -> Result<u64, WitnessCheckError> {
+    if caller_frame_bytes % 8 != 0 {
+        return Err(werr(
+            E_SYNTH_FRAME_ALIGNMENT,
+            format!("caller_frame_bytes={caller_frame_bytes} must be 8-byte aligned"),
+        ));
+    }
+    if !invoked_callees.is_empty() && caller_frame_bytes % 16 != 8 {
+        return Err(werr(
+            E_SYNTH_FRAME_ALIGNMENT,
+            format!(
+                "non-leaf caller_frame_bytes={caller_frame_bytes} must satisfy frame % 16 == 8 for System V 16B call-site alignment"
+            ),
+        ));
+    }
+    let mut peak = caller_frame_bytes;
+    for name in invoked_callees {
+        let callee = lookup_certified_callee(name, callees)?;
+        let with_ret_slot = checked_add_u64(caller_frame_bytes, 8, "call return slot")?;
+        let call_peak = checked_add_u64(
+            with_ret_slot,
+            callee.peak_stack_bytes,
+            "composed call peak stack",
+        )?;
+        peak = peak.max(call_peak);
+    }
+    Ok(peak)
+}
+
+fn resolve_and_check_composed_budgets(
+    nssa_source: &str,
+    synth_step: &ClosedFormStepBound,
+    synth_peak_stack: u64,
+    claimed_bound_a: Option<u64>,
+    claimed_bound_b: Option<u64>,
+    max_stack_bytes: u64,
+) -> Result<(u64, u64), WitnessCheckError> {
+    let (claimed_a, claimed_b) = match (claimed_bound_a, claimed_bound_b) {
+        (Some(a), Some(b)) => (a, b),
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(werr(
+                E_VCGEN_BOUND_MISMATCH,
+                "both `claimed_bound_a` and `claimed_bound_b` must be provided together",
+            ));
+        }
+        (None, None) => match extract_bound_directive_from_source(nssa_source)? {
+            Some(pair) => pair,
+            None => (synth_step.slope_a(), synth_step.offset_b()),
+        },
+    };
+    if claimed_a < synth_step.slope_a() || claimed_b < synth_step.offset_b() {
+        return Err(werr(
+            E_VCGEN_BOUND_MISMATCH,
+            format!(
+                "under-reported step bound ({claimed_a}*S + {claimed_b}) < synthesized closed-form bound ({}*S + {})",
+                synth_step.slope_a(),
+                synth_step.offset_b()
+            ),
+        ));
+    }
+    if max_stack_bytes < synth_peak_stack {
+        return Err(werr(
+            E_SYNTH_STACK_BUDGET_EXCEEDED,
+            format!(
+                "synthesized peak stack ({synth_peak_stack} B) exceeds max_stack_bytes ({max_stack_bytes} B)"
+            ),
+        ));
+    }
+    Ok((claimed_a, claimed_b))
+}
+
+/// Build a fail-closed static composed validation report (`execution_admitted: false`)
+/// combining closed-form step-bound synthesis, closed-form peak-stack synthesis, `call_sw`
+/// callee ABI verification, and big-endian `load_be`/`store_be`/`bswap` op accounting.
+pub fn build_composed_ext4_validation_report(
+    nssa_source: &str,
+    caller_frame_bytes: u64,
+    callees: &[CalleeClosedFormSummary],
+    claimed_bound_a: Option<u64>,
+    claimed_bound_b: Option<u64>,
+    bound_max_s: u64,
+    max_stack_bytes: u64,
+) -> Result<ComposedExt4ValidationReport, WitnessCheckError> {
+    let fn_name = extract_fn_name_from_nssa(nssa_source)?;
+    let synth_step = synth_closed_form_step_bound(nssa_source, callees, bound_max_s)?;
+    let synth_peak_stack =
+        synth_closed_form_stack_bound(caller_frame_bytes, callees, synth_step.call_sw_callees())?;
+    let (claimed_a, claimed_b) = resolve_and_check_composed_budgets(
+        nssa_source,
+        &synth_step,
+        synth_peak_stack,
+        claimed_bound_a,
+        claimed_bound_b,
+        max_stack_bytes,
+    )?;
+
+    Ok(ComposedExt4ValidationReport {
+        schema: COMPOSED_EXT4_REPORT_SCHEMA,
+        verification_stage: VCGEN_STAGE_STATIC_PREFLIGHT_ONLY,
+        admitted: false,
+        execution_admitted: false,
+        bound_synthesis_mode: BOUND_SYNTHESIS_MODE_CLOSED_FORM_EXT4,
+        fn_name,
+        caller_frame_bytes,
+        max_stack_bytes,
+        max_call_depth: synth_step.max_call_depth(),
+        call_sw_callees: synth_step.call_sw_callees().to_vec(),
+        call_sw_count: synth_step.call_sw_count(),
+        load_be_count: synth_step.load_be_count(),
+        store_be_count: synth_step.store_be_count(),
+        bswap_count: synth_step.bswap_count(),
+        simd_op_count: synth_step.simd_op_count(),
+        bounded_loop_count: synth_step.bounded_loop_count(),
+        synth_step_bound_a: synth_step.slope_a(),
+        synth_step_bound_b: synth_step.offset_b(),
+        synth_bound_max_s: bound_max_s,
+        synth_peak_stack_bytes: synth_peak_stack,
+        claimed_step_bound_a: claimed_a,
+        claimed_step_bound_b: claimed_b,
+        bound_budget_satisfied: true,
+        stack_budget_satisfied: true,
+    })
 }
 
 fn map_vcgen_err(err: VcGenRefineError) -> WitnessCheckError {
@@ -426,6 +1193,20 @@ pub fn certify_native_refine_from_inputs(
         .iter()
         .map(|p| p.termination_measure().canonical_expr().to_string())
         .collect();
+    let synth_step = synth_closed_form_step_bound(nssa_source, &[], *bound_max_s)?;
+    let synth_peak_stack_bytes = synth_closed_form_stack_bound(
+        statement.spill_frame_bytes(),
+        &[],
+        synth_step.call_sw_callees(),
+    )?;
+    if synth_peak_stack_bytes > *max_stack_bytes {
+        return Err(werr(
+            E_SYNTH_STACK_BUDGET_EXCEEDED,
+            format!(
+                "synthesized peak stack ({synth_peak_stack_bytes} B) exceeds max_stack_bytes ({max_stack_bytes} B)"
+            ),
+        ));
+    }
 
     // 6. If `--export-ndjson` is supplied, execute `#![no_std]` C1 + CIC kernel verification
     //    strictly against compiled-in Merkle-pinned Lean 4.35 `NobleNssaVcGen` + `NobleNativeRefine`
@@ -470,6 +1251,14 @@ pub fn certify_native_refine_from_inputs(
             bound_unit: pb.unit().as_str(),
             bound_accounting_rule: pb.accounting_rule().as_str(),
             bound_expr_json: pb.expr().to_canonical_json(),
+            bound_synthesis_mode: BOUND_SYNTHESIS_MODE_CLOSED_FORM_EXT4,
+            call_sw_callees: synth_step.call_sw_callees().to_vec(),
+            load_be_count: synth_step.load_be_count(),
+            store_be_count: synth_step.store_be_count(),
+            bswap_count: synth_step.bswap_count(),
+            synth_step_bound_a: synth_step.slope_a(),
+            synth_step_bound_b: synth_step.offset_b(),
+            synth_peak_stack_bytes,
             spill_frame_bytes: statement.spill_frame_bytes(),
             callee_saved_mask: statement.callee_saved_mask(),
             export_blake3: Some(encode_hex(&receipt.export_blake3())),
@@ -514,6 +1303,14 @@ pub fn certify_native_refine_from_inputs(
         bound_unit: pb.unit().as_str(),
         bound_accounting_rule: pb.accounting_rule().as_str(),
         bound_expr_json: pb.expr().to_canonical_json(),
+        bound_synthesis_mode: BOUND_SYNTHESIS_MODE_CLOSED_FORM_EXT4,
+        call_sw_callees: synth_step.call_sw_callees().to_vec(),
+        load_be_count: synth_step.load_be_count(),
+        store_be_count: synth_step.store_be_count(),
+        bswap_count: synth_step.bswap_count(),
+        synth_step_bound_a: synth_step.slope_a(),
+        synth_step_bound_b: synth_step.offset_b(),
+        synth_peak_stack_bytes,
         spill_frame_bytes: statement.spill_frame_bytes(),
         callee_saved_mask: statement.callee_saved_mask(),
         export_blake3: None,

@@ -17,13 +17,14 @@
 //! `noble-tools` is strictly out of the TCB: packaging NEVER admits execution or claims
 //! independent kernel verification (`independent_kernel_verified: false`, `admitted: false`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use noble_lower::adler32_avx512::emit_adler32_avx512_text;
 use noble_lower::blake3_superopt_x86::{
@@ -38,7 +39,14 @@ use noble_lower::literal_find_avx512::{
     LITERAL_FIND_AVX512_STACK_BOUND_BYTES,
 };
 use noble_lower::store_world_superopt::compile_store_world_ssa_superopt;
-use noble_verify_core::option_b_dag::decode_hex32_strict;
+use noble_verify_core::binary_delta_export::MAX_DELTA_WIRE_BYTES;
+use noble_verify_core::lean_kernel_nostd::{
+    BaseEnvCheckpoint, DeltaVerifyPolicy, KernelCheckLimits,
+};
+use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
+use noble_verify_core::npkg_v3_core::{verify_npkg_v3_structural_bytes, NpkgV3StructuralView};
+use noble_verify_core::option_b_dag::{decode_hex32_strict, OptionBNoStdExprAst};
+use noble_verify_core::ports::NoStdLeanKernel;
 use noble_verify_core::pqc_lms::encode_hex;
 use noble_verify_ext::recipe::compute_alpha_canonical_ssa_blake3;
 use serde::{Deserialize, Serialize};
@@ -48,8 +56,16 @@ use crate::valence_bridge::hash_length_prefixed;
 /// Frozen manifest schema identifier for the drop-in stdlib FFI pack.
 pub const FFI_PACK_SCHEMA_V1: &str = "noble-stdlib-ffi-pack/v1";
 
+/// Frozen manifest schema identifier for keyless BLAKE3-pinned multi-ISA `.npkg` v3 FFI packs.
+pub const DROPIN_KEYLESS_FFI_SCHEMA_V1: &str = "noble-dropin-ffi-pack/v1";
+
 /// Domain separator for deterministic manifest self-digesting.
 const MANIFEST_DIGEST_DOMAIN: &[u8] = b"noble-stdlib-ffi-pack-manifest/v1\0";
+
+/// Domain separator for deterministic drop-in keyless multi-ISA FFI manifest self-digesting.
+const DROPIN_MANIFEST_DIGEST_DOMAIN: &[u8] = b"noble-dropin-ffi-pack-manifest/v1\0";
+
+static STAGE0_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Producer trust role recorded in every generated manifest.
 pub const FFI_PACK_PRODUCER_TRUST_ROLE: &str = "untrusted_noble_tools_ffi_pack";
@@ -104,6 +120,11 @@ pub const E_FFI_PACK_SO_INVALID_ELF: &str = "E_FFI_PACK_SO_INVALID_ELF";
 pub const E_FFI_PACK_SO_BYTES_MISSING: &str = "E_FFI_PACK_SO_BYTES_MISSING";
 pub const E_FFI_PACK_BLOB_DIGEST_MISMATCH: &str = "E_FFI_PACK_BLOB_DIGEST_MISMATCH";
 pub const E_FFI_PACK_BINDING_DIGEST_MISMATCH: &str = "E_FFI_PACK_BINDING_DIGEST_MISMATCH";
+pub const E_FFI_PACK_UNKNOWN_PACKAGE: &str = "E_FFI_PACK_UNKNOWN_PACKAGE";
+pub const E_FFI_PACK_INVALID_NPKG_V3: &str = "E_FFI_PACK_INVALID_NPKG_V3";
+pub const E_FFI_PACK_STAGE0_BUILD_FAILED: &str = "E_FFI_PACK_STAGE0_BUILD_FAILED";
+pub const E_FFI_PACK_STAGE0_UNDEF_SYMS: &str = "E_FFI_PACK_STAGE0_UNDEF_SYMS";
+pub const E_FFI_PACK_STAGE0_NM_NOT_FOUND: &str = "E_FFI_PACK_STAGE0_NM_NOT_FOUND";
 
 /// Typed error returned by FFI pack generation and fail-closed verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1863,4 +1884,808 @@ pub fn reject_duplicate_json_keys(
         return Err(scanner.invalid("trailing bytes after JSON document"));
     }
     Ok(())
+}
+
+// ============================================================================
+// Track 6: Drop-In Keyless Multi-ISA `.npkg` v3 FFI Manifests + ISO C89
+//          `stage0_cic.c` vs Verus-Rust `NoStdLeanKernel` Cross-Check
+// ============================================================================
+
+/// Closed enum of canonical drop-in multi-ISA `.npkg` v3 FFI packages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DropinFfiPackageName {
+    NobleCrypto,
+    NobleParse,
+    NobleJson,
+    NobleSql,
+}
+
+impl DropinFfiPackageName {
+    /// Canonical ordered list of all drop-in multi-ISA FFI packages.
+    pub const ALL: [Self; 4] = [
+        Self::NobleCrypto,
+        Self::NobleParse,
+        Self::NobleJson,
+        Self::NobleSql,
+    ];
+
+    /// Canonical lowercase package slug.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NobleCrypto => "noble-crypto",
+            Self::NobleParse => "noble-parse",
+            Self::NobleJson => "noble-json",
+            Self::NobleSql => "noble-sql",
+        }
+    }
+
+    /// Parse a canonical drop-in FFI package name fail-closed.
+    pub fn parse_name(raw: &str) -> Result<Self, FfiPackError> {
+        match raw.trim() {
+            "noble-crypto" => Ok(Self::NobleCrypto),
+            "noble-parse" => Ok(Self::NobleParse),
+            "noble-json" => Ok(Self::NobleJson),
+            "noble-sql" => Ok(Self::NobleSql),
+            other => Err(FfiPackError::new(
+                E_FFI_PACK_UNKNOWN_PACKAGE,
+                format!(
+                    "unknown drop-in FFI package `{other}`; expected one of: \
+                     noble-crypto, noble-parse, noble-json, noble-sql"
+                ),
+            )),
+        }
+    }
+}
+
+/// Per-ISA slice entry in a `noble-dropin-ffi-pack/v1` manifest.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DropinKeylessFfiSliceRecord {
+    pub isa: String,
+    pub isa_profile: String,
+    pub offset: u64,
+    pub byte_len: u64,
+    pub artifact_blake3: String,
+    pub symbol_count: usize,
+}
+
+/// Per-symbol proof-table entry in a `noble-dropin-ffi-pack/v1` manifest.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DropinKeylessFfiSymbolRecord {
+    pub name: String,
+    pub isa_profile: String,
+    pub exec_offset: u32,
+    pub size_bytes: u32,
+    pub stack_bound_bytes: u32,
+    pub target_root: String,
+    pub artifact_blake3: String,
+    pub nld1_blake3: String,
+}
+
+/// Canonical keyless BLAKE3-pinned `noble-dropin-ffi-pack/v1` manifest for a fat multi-ISA
+/// `.npkg` v3 FFI bundle (`execution_admitted` is structurally pinned to `false`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DropinKeylessFfiManifest {
+    pub schema: String,
+    pub package_name: String,
+    pub npkg_v3_blake3: String,
+    pub spec_id: String,
+    pub contract_id: String,
+    pub abi_id: String,
+    pub expected_exec_text_blake3: String,
+    pub expected_artifact_blake3: String,
+    pub proof_table_blake3: String,
+    pub is_fat_multi_isa: bool,
+    pub isa_slices: Vec<DropinKeylessFfiSliceRecord>,
+    pub symbols: Vec<DropinKeylessFfiSymbolRecord>,
+    pub consumer_verify_command: String,
+    pub stage0_c89_crosscheck_supported: bool,
+    pub execution_admitted: bool,
+    pub manifest_content_blake3: String,
+}
+
+const fn short_isa_family(profile: NpkgCoreIsaProfile) -> &'static str {
+    match profile {
+        NpkgCoreIsaProfile::X86_64Avx512Vl
+        | NpkgCoreIsaProfile::X86_64Avx2
+        | NpkgCoreIsaProfile::X86_64Baseline => "x86_64",
+        NpkgCoreIsaProfile::Aarch64Neon => "aarch64",
+        NpkgCoreIsaProfile::Riscv64 => "riscv64",
+        NpkgCoreIsaProfile::Wasm32 => "wasm32",
+    }
+}
+
+fn update_hasher_dropin_slice(h: &mut blake3::Hasher, rec: &DropinKeylessFfiSliceRecord) {
+    let DropinKeylessFfiSliceRecord {
+        isa,
+        isa_profile,
+        offset,
+        byte_len,
+        artifact_blake3,
+        symbol_count,
+    } = rec;
+    hash_length_prefixed(h, isa.as_bytes());
+    hash_length_prefixed(h, isa_profile.as_bytes());
+    h.update(&offset.to_le_bytes());
+    h.update(&byte_len.to_le_bytes());
+    hash_length_prefixed(h, artifact_blake3.as_bytes());
+    h.update(&(*symbol_count as u64).to_le_bytes());
+}
+
+fn update_hasher_dropin_symbol(h: &mut blake3::Hasher, rec: &DropinKeylessFfiSymbolRecord) {
+    let DropinKeylessFfiSymbolRecord {
+        name,
+        isa_profile,
+        exec_offset,
+        size_bytes,
+        stack_bound_bytes,
+        target_root,
+        artifact_blake3,
+        nld1_blake3,
+    } = rec;
+    hash_length_prefixed(h, name.as_bytes());
+    hash_length_prefixed(h, isa_profile.as_bytes());
+    h.update(&exec_offset.to_le_bytes());
+    h.update(&size_bytes.to_le_bytes());
+    h.update(&stack_bound_bytes.to_le_bytes());
+    hash_length_prefixed(h, target_root.as_bytes());
+    hash_length_prefixed(h, artifact_blake3.as_bytes());
+    hash_length_prefixed(h, nld1_blake3.as_bytes());
+}
+
+/// Compute the deterministic domain-separated BLAKE3 digest covering every field of
+/// [`DropinKeylessFfiManifest`] except `manifest_content_blake3` itself (exhaustive destructuring,
+/// zero `..` wildcards).
+pub fn compute_dropin_manifest_content_blake3(manifest: &DropinKeylessFfiManifest) -> String {
+    let DropinKeylessFfiManifest {
+        schema,
+        package_name,
+        npkg_v3_blake3,
+        spec_id,
+        contract_id,
+        abi_id,
+        expected_exec_text_blake3,
+        expected_artifact_blake3,
+        proof_table_blake3,
+        is_fat_multi_isa,
+        isa_slices,
+        symbols,
+        consumer_verify_command,
+        stage0_c89_crosscheck_supported,
+        execution_admitted,
+        manifest_content_blake3: _self_digest,
+    } = manifest;
+
+    let mut h = blake3::Hasher::new();
+    h.update(DROPIN_MANIFEST_DIGEST_DOMAIN);
+    hash_length_prefixed(&mut h, schema.as_bytes());
+    hash_length_prefixed(&mut h, package_name.as_bytes());
+    hash_length_prefixed(&mut h, npkg_v3_blake3.as_bytes());
+    hash_length_prefixed(&mut h, spec_id.as_bytes());
+    hash_length_prefixed(&mut h, contract_id.as_bytes());
+    hash_length_prefixed(&mut h, abi_id.as_bytes());
+    hash_length_prefixed(&mut h, expected_exec_text_blake3.as_bytes());
+    hash_length_prefixed(&mut h, expected_artifact_blake3.as_bytes());
+    hash_length_prefixed(&mut h, proof_table_blake3.as_bytes());
+    h.update(&[u8::from(*is_fat_multi_isa)]);
+    h.update(&(isa_slices.len() as u64).to_le_bytes());
+    for slice in isa_slices {
+        update_hasher_dropin_slice(&mut h, slice);
+    }
+    h.update(&(symbols.len() as u64).to_le_bytes());
+    for sym in symbols {
+        update_hasher_dropin_symbol(&mut h, sym);
+    }
+    hash_length_prefixed(&mut h, consumer_verify_command.as_bytes());
+    h.update(&[u8::from(*stage0_c89_crosscheck_supported)]);
+    h.update(&[u8::from(*execution_admitted)]);
+    encode_hex(h.finalize().as_bytes())
+}
+
+fn collect_dropin_isa_slices(view: &NpkgV3StructuralView<'_>) -> Vec<DropinKeylessFfiSliceRecord> {
+    let mut sym_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for pe in view.proof_entries() {
+        let key = pe.isa_profile().as_str();
+        let entry = sym_counts.entry(key).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+    if view.is_fat_multi_isa() {
+        return view
+            .fat_slices()
+            .iter()
+            .map(|sl| {
+                let profile = sl.isa_profile();
+                let count = sym_counts.get(profile.as_str()).copied().unwrap_or(0);
+                DropinKeylessFfiSliceRecord {
+                    isa: short_isa_family(profile).to_string(),
+                    isa_profile: profile.as_str().to_string(),
+                    offset: sl.payload_offset(),
+                    byte_len: sl.payload_size_bytes(),
+                    artifact_blake3: encode_hex(sl.artifact_blake3()),
+                    symbol_count: count,
+                }
+            })
+            .collect();
+    }
+    let mut single_slices = Vec::new();
+    if let Some(first_pe) = view.proof_entries().first() {
+        let profile = first_pe.isa_profile();
+        single_slices.push(DropinKeylessFfiSliceRecord {
+            isa: short_isa_family(profile).to_string(),
+            isa_profile: profile.as_str().to_string(),
+            offset: view.payload_off(),
+            byte_len: view.payload_len(),
+            artifact_blake3: encode_hex(view.artifact_blake3()),
+            symbol_count: view.proof_entries().len(),
+        });
+    }
+    single_slices
+}
+
+fn collect_dropin_symbol_records(
+    view: &NpkgV3StructuralView<'_>,
+) -> Vec<DropinKeylessFfiSymbolRecord> {
+    let syms = view.symbols();
+    view.proof_entries()
+        .iter()
+        .enumerate()
+        .map(|(idx, pe)| {
+            let (exec_offset, size_bytes) = syms
+                .get(idx)
+                .map_or((0u32, 0u32), |s| (s.exec_offset(), s.size_bytes()));
+            DropinKeylessFfiSymbolRecord {
+                name: pe.symbol_name().to_string(),
+                isa_profile: pe.isa_profile().as_str().to_string(),
+                exec_offset,
+                size_bytes,
+                stack_bound_bytes: pe.stack_bound_bytes(),
+                target_root: pe.target_root().to_string(),
+                artifact_blake3: encode_hex(pe.artifact_blake3()),
+                nld1_blake3: encode_hex(pe.nld1_blake3()),
+            }
+        })
+        .collect()
+}
+
+/// Emit a canonical keyless BLAKE3-pinned `noble-dropin-ffi-pack/v1` manifest from a structurally
+/// verified `.npkg` v3 multi-ISA bundle (`execution_admitted: false`).
+pub fn emit_dropin_keyless_ffi_manifest(
+    package: DropinFfiPackageName,
+    npkg_bytes: &[u8],
+    npkg_filename: &str,
+    pinned_spec_manifest_path: &str,
+    admission_policy_json_path: &str,
+) -> Result<DropinKeylessFfiManifest, FfiPackError> {
+    let _ = validate_safe_rel_path(npkg_filename, "npkg_filename")?;
+    let _ = validate_safe_rel_path(pinned_spec_manifest_path, "pinned_spec_manifest_path")?;
+    let _ = validate_safe_rel_path(admission_policy_json_path, "admission_policy_json_path")?;
+
+    let view = verify_npkg_v3_structural_bytes(npkg_bytes).map_err(|e| {
+        FfiPackError::new(
+            E_FFI_PACK_INVALID_NPKG_V3,
+            format!("drop-in .npkg v3 failed structural verification: {e}"),
+        )
+    })?;
+
+    let consumer_verify_command = format!(
+        "noble-witness-check verify-npkg --release --npkg {npkg_filename} \
+         --pinned-spec-manifest {pinned_spec_manifest_path} \
+         --admission-policy-json {admission_policy_json_path}"
+    );
+    let mut manifest = DropinKeylessFfiManifest {
+        schema: DROPIN_KEYLESS_FFI_SCHEMA_V1.to_string(),
+        package_name: package.as_str().to_string(),
+        npkg_v3_blake3: encode_hex(blake3::hash(npkg_bytes).as_bytes()),
+        spec_id: encode_hex(view.spec_id()),
+        contract_id: encode_hex(view.contract_id()),
+        abi_id: encode_hex(view.abi_id()),
+        expected_exec_text_blake3: encode_hex(view.exec_text_blake3()),
+        expected_artifact_blake3: encode_hex(view.artifact_blake3()),
+        proof_table_blake3: encode_hex(view.proof_table_blake3()),
+        is_fat_multi_isa: view.is_fat_multi_isa(),
+        isa_slices: collect_dropin_isa_slices(&view),
+        symbols: collect_dropin_symbol_records(&view),
+        consumer_verify_command,
+        stage0_c89_crosscheck_supported: true,
+        execution_admitted: false,
+        manifest_content_blake3: String::new(),
+    };
+    manifest.manifest_content_blake3 = compute_dropin_manifest_content_blake3(&manifest);
+    Ok(manifest)
+}
+
+fn verify_dropin_manifest_against_view(
+    view: &NpkgV3StructuralView<'_>,
+    manifest: &DropinKeylessFfiManifest,
+) -> Result<(), FfiPackError> {
+    check_digest_eq(
+        &encode_hex(view.spec_id()),
+        &manifest.spec_id,
+        E_FFI_PACK_INVALID_MANIFEST,
+        "spec_id mismatch",
+    )?;
+    check_digest_eq(
+        &encode_hex(view.contract_id()),
+        &manifest.contract_id,
+        E_FFI_PACK_INVALID_MANIFEST,
+        "contract_id mismatch",
+    )?;
+    check_digest_eq(
+        &encode_hex(view.abi_id()),
+        &manifest.abi_id,
+        E_FFI_PACK_INVALID_MANIFEST,
+        "abi_id mismatch",
+    )?;
+    check_digest_eq(
+        &encode_hex(view.exec_text_blake3()),
+        &manifest.expected_exec_text_blake3,
+        E_FFI_PACK_BLOB_DIGEST_MISMATCH,
+        "expected_exec_text_blake3 mismatch",
+    )?;
+    check_digest_eq(
+        &encode_hex(view.artifact_blake3()),
+        &manifest.expected_artifact_blake3,
+        E_FFI_PACK_BLOB_DIGEST_MISMATCH,
+        "expected_artifact_blake3 mismatch",
+    )?;
+    check_digest_eq(
+        &encode_hex(view.proof_table_blake3()),
+        &manifest.proof_table_blake3,
+        E_FFI_PACK_BLOB_DIGEST_MISMATCH,
+        "proof_table_blake3 mismatch",
+    )?;
+    if manifest.is_fat_multi_isa != view.is_fat_multi_isa()
+        || manifest.isa_slices != collect_dropin_isa_slices(view)
+        || manifest.symbols != collect_dropin_symbol_records(view)
+    {
+        return Err(FfiPackError::new(
+            E_FFI_PACK_INVALID_MANIFEST,
+            "drop-in manifest ISA slices or symbol table disagree with .npkg v3 container",
+        ));
+    }
+    Ok(())
+}
+
+/// Fail-closed verifier for a `noble-dropin-ffi-pack/v1` manifest against its `.npkg` v3 bytes.
+pub fn verify_dropin_keyless_ffi_manifest(
+    manifest: &DropinKeylessFfiManifest,
+    npkg_bytes: &[u8],
+) -> Result<(), FfiPackError> {
+    let expected_self = compute_dropin_manifest_content_blake3(manifest);
+    let DropinKeylessFfiManifest {
+        schema,
+        package_name,
+        npkg_v3_blake3,
+        spec_id: _,
+        contract_id: _,
+        abi_id: _,
+        expected_exec_text_blake3: _,
+        expected_artifact_blake3: _,
+        proof_table_blake3: _,
+        is_fat_multi_isa: _,
+        isa_slices: _,
+        symbols: _,
+        consumer_verify_command,
+        stage0_c89_crosscheck_supported,
+        execution_admitted,
+        manifest_content_blake3,
+    } = manifest;
+
+    if schema != DROPIN_KEYLESS_FFI_SCHEMA_V1 {
+        return Err(FfiPackError::new(
+            E_FFI_PACK_SCHEMA_MISMATCH,
+            format!("expected schema `{DROPIN_KEYLESS_FFI_SCHEMA_V1}`, got `{schema}`"),
+        ));
+    }
+    let _ = DropinFfiPackageName::parse_name(package_name)?;
+    if *execution_admitted {
+        return Err(FfiPackError::new(
+            E_FFI_PACK_FORGED_ADMISSION,
+            "drop-in keyless FFI manifest must pin execution_admitted=false",
+        ));
+    }
+    if !*stage0_c89_crosscheck_supported
+        || !consumer_verify_command.contains("noble-witness-check verify-npkg --release")
+    {
+        return Err(FfiPackError::new(
+            E_FFI_PACK_INVALID_MANIFEST,
+            "drop-in manifest missing stage0_c89_crosscheck_supported or keyless verify command",
+        ));
+    }
+    check_digest_eq(
+        manifest_content_blake3,
+        &expected_self,
+        E_FFI_PACK_MANIFEST_DIGEST_MISMATCH,
+        "drop-in manifest_content_blake3 mismatch",
+    )?;
+    let actual_npkg_b3 = encode_hex(blake3::hash(npkg_bytes).as_bytes());
+    check_digest_eq(
+        &actual_npkg_b3,
+        npkg_v3_blake3,
+        E_FFI_PACK_BLOB_DIGEST_MISMATCH,
+        "drop-in npkg_v3_blake3 mismatch",
+    )?;
+    let view = verify_npkg_v3_structural_bytes(npkg_bytes).map_err(|e| {
+        FfiPackError::new(
+            E_FFI_PACK_INVALID_NPKG_V3,
+            format!("drop-in .npkg v3 failed structural verification: {e}"),
+        )
+    })?;
+    verify_dropin_manifest_against_view(&view, manifest)
+}
+
+/// Compiled freestanding ISO C89 `stage0_cic.c` / `nld1_stage0_check` verifier bundle.
+#[derive(Clone, Debug)]
+pub struct Stage0C89Toolchain {
+    pub compiler: String,
+    pub freestanding_obj_path: PathBuf,
+    pub verifier_bin_path: PathBuf,
+    pub freestanding_zero_libc_verified: bool,
+}
+
+/// Result of 2-way cross-checking Verus-Rust `NoStdLeanKernel` vs ISO C89 `stage0_cic.c`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stage0CrossCheckReport {
+    pub rust_accepted: bool,
+    pub c89_accepted: bool,
+    pub verdict_parity: bool,
+    pub freestanding_zero_libc_verified: bool,
+    pub symbols_checked: usize,
+    pub rust_detail: String,
+    pub c89_detail: String,
+    pub execution_admitted: bool,
+}
+
+fn probe_nm_tool() -> Result<String, FfiPackError> {
+    for candidate in ["nm", "llvm-nm"] {
+        if compiler_runs(candidate) {
+            return Ok(candidate.to_string());
+        }
+    }
+    Err(FfiPackError::new(
+        E_FFI_PACK_STAGE0_NM_NOT_FOUND,
+        "neither `nm` nor `llvm-nm` found on PATH to verify zero undefined libc symbols",
+    ))
+}
+
+fn compile_stage0_c89_cmd(
+    compiler: &str,
+    args: &[&str],
+    out_path: &Path,
+    inputs: &[&Path],
+    label: &str,
+) -> Result<(), FfiPackError> {
+    let mut cmd = Command::new(compiler);
+    cmd.env("NIX_HARDENING_ENABLE", "")
+        .args(args)
+        .arg("-o")
+        .arg(out_path);
+    for inp in inputs {
+        cmd.arg(inp);
+    }
+    let out = cmd.output().map_err(|e| {
+        FfiPackError::new(
+            E_FFI_PACK_STAGE0_BUILD_FAILED,
+            format!("failed running `{compiler}` for {label}: {e}"),
+        )
+    })?;
+    if !out.status.success() {
+        return Err(FfiPackError::new(
+            E_FFI_PACK_STAGE0_BUILD_FAILED,
+            format!(
+                "`{compiler}` failed building {label} ({}):\nstdout={}\nstderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_zero_undefined_symbols(nm_bin: &str, obj_path: &Path) -> Result<(), FfiPackError> {
+    let nm_out = Command::new(nm_bin)
+        .arg("-u")
+        .arg(obj_path)
+        .output()
+        .map_err(|e| {
+            FfiPackError::new(
+                E_FFI_PACK_STAGE0_BUILD_FAILED,
+                format!("failed running `{nm_bin} -u`: {e}"),
+            )
+        })?;
+    if !nm_out.status.success() {
+        return Err(FfiPackError::new(
+            E_FFI_PACK_STAGE0_BUILD_FAILED,
+            format!(
+                "`{nm_bin} -u` failed: {}",
+                String::from_utf8_lossy(&nm_out.stderr)
+            ),
+        ));
+    }
+    let undef_lines: Vec<String> = String::from_utf8_lossy(&nm_out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    if !undef_lines.is_empty() {
+        return Err(FfiPackError::new(
+            E_FFI_PACK_STAGE0_UNDEF_SYMS,
+            format!(
+                "freestanding stage0_cic.o has undefined external/libc symbols: {:?}",
+                undef_lines
+            ),
+        ));
+    }
+    Ok(())
+}
+
+const STAGE0_FREESTANDING_C89_FLAGS: &[&str] = &[
+    "-ffreestanding",
+    "-nostdlib",
+    "-fno-stack-protector",
+    "-fno-builtin",
+    "-c",
+    "-std=c89",
+    "-O2",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-pedantic",
+    "-DSTAGE0_FREESTANDING",
+];
+
+const STAGE0_HOSTED_OBJ_C89_FLAGS: &[&str] = &[
+    "-c",
+    "-std=c89",
+    "-O2",
+    "-fno-stack-protector",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-pedantic",
+];
+
+const STAGE0_HOSTED_BIN_C89_FLAGS: &[&str] = &[
+    "-std=c89",
+    "-O2",
+    "-fno-stack-protector",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-pedantic",
+    "-DSTAGE0_CIC_SEPARATE_TU",
+];
+
+/// Compile `tools/noble-stage0-check/stage0_cic.c` in freestanding zero-libc ISO C89 mode
+/// (`-std=c89 -O2 -fno-stack-protector -ffreestanding -nostdlib -fno-builtin`), verify `0`
+/// undefined libc symbols via `nm -u`, and build the standalone C89 verifier binary in `work_dir`.
+pub fn build_and_verify_stage0_c89_verifier(
+    stage0_dir: &Path,
+    work_dir: &Path,
+) -> Result<Stage0C89Toolchain, FfiPackError> {
+    let compiler = probe_c_compiler()?;
+    let nm_bin = probe_nm_tool()?;
+    fs::create_dir_all(work_dir).map_err(|e| {
+        FfiPackError::new(
+            E_FFI_PACK_IO,
+            format!(
+                "failed creating stage0 work_dir `{}`: {e}",
+                work_dir.display()
+            ),
+        )
+    })?;
+
+    let cic_c = stage0_dir.join("stage0_cic.c");
+    let main_c = stage0_dir.join("nld1_stage0_check.c");
+    let freestanding_obj = work_dir.join("stage0_cic_freestanding.o");
+    let hosted_cic_obj = work_dir.join("stage0_cic_hosted.o");
+    let verifier_bin = work_dir.join("nld1_stage0_check");
+
+    compile_stage0_c89_cmd(
+        &compiler,
+        STAGE0_FREESTANDING_C89_FLAGS,
+        &freestanding_obj,
+        &[&cic_c],
+        "freestanding stage0_cic.o",
+    )?;
+    verify_zero_undefined_symbols(&nm_bin, &freestanding_obj)?;
+
+    compile_stage0_c89_cmd(
+        &compiler,
+        STAGE0_HOSTED_OBJ_C89_FLAGS,
+        &hosted_cic_obj,
+        &[&cic_c],
+        "hosted stage0_cic.o",
+    )?;
+    compile_stage0_c89_cmd(
+        &compiler,
+        STAGE0_HOSTED_BIN_C89_FLAGS,
+        &verifier_bin,
+        &[&main_c, &hosted_cic_obj],
+        "standalone nld1_stage0_check",
+    )?;
+
+    Ok(Stage0C89Toolchain {
+        compiler,
+        freestanding_obj_path: freestanding_obj,
+        verifier_bin_path: verifier_bin,
+        freestanding_zero_libc_verified: true,
+    })
+}
+
+fn verify_npkg_v3_with_rust_nostd_kernel(
+    npkg_bytes: &[u8],
+    base_checkpoint: &BaseEnvCheckpoint,
+    expected_statements: &BTreeMap<(String, String), OptionBNoStdExprAst>,
+    limits: KernelCheckLimits,
+) -> (bool, usize, String) {
+    let view = match verify_npkg_v3_structural_bytes(npkg_bytes) {
+        Ok(v) => v,
+        Err(e) => return (false, 0, format!("structural reject: {e}")),
+    };
+    let kernel = NoStdLeanKernel::new();
+    let mut checked = 0usize;
+    for pe in view.proof_entries() {
+        let key = (
+            pe.isa_profile().as_str().to_string(),
+            pe.symbol_name().to_string(),
+        );
+        let policy = DeltaVerifyPolicy {
+            target_root: Some(pe.target_root().to_string()),
+            expected_statement: expected_statements.get(&key).cloned(),
+            max_wire_bytes: MAX_DELTA_WIRE_BYTES,
+            limits,
+        };
+        match kernel.verify_binary_delta_export(base_checkpoint, pe.nld1_slice(), &policy) {
+            Ok(_) => {
+                checked = checked.saturating_add(1);
+            }
+            Err(e) => {
+                return (
+                    false,
+                    checked,
+                    format!("NoStdLeanKernel rejected `{}`: {e}", pe.target_root()),
+                );
+            }
+        }
+    }
+    (
+        true,
+        checked,
+        format!("NoStdLeanKernel verified {checked} embedded NLD1 symbol proof(s)"),
+    )
+}
+
+fn run_stage0_c89_cli(
+    toolchain: &Stage0C89Toolchain,
+    args: &[String],
+) -> Result<(bool, String), FfiPackError> {
+    let out = Command::new(&toolchain.verifier_bin_path)
+        .args(args)
+        .output()
+        .map_err(|e| {
+            FfiPackError::new(
+                E_FFI_PACK_IO,
+                format!(
+                    "failed executing stage0 verifier `{}`: {e}",
+                    toolchain.verifier_bin_path.display()
+                ),
+            )
+        })?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let detail = if out.status.success() {
+        stdout
+    } else if !stderr.is_empty() {
+        stderr
+    } else {
+        format!("exit status {}", out.status)
+    };
+    Ok((out.status.success(), detail))
+}
+
+/// Cross-check an `.npkg` v3 container and all embedded `NLD1` proof deltas using BOTH
+/// Verus-verified `#![no_std]` Rust `NoStdLeanKernel` and freestanding ISO C89 `stage0_cic.c`.
+pub fn crosscheck_npkg_v3_with_stage0_c89(
+    toolchain: &Stage0C89Toolchain,
+    work_dir: &Path,
+    npkg_bytes: &[u8],
+    base_checkpoint: &BaseEnvCheckpoint,
+    expected_statements: &BTreeMap<(String, String), OptionBNoStdExprAst>,
+    limits: KernelCheckLimits,
+) -> Result<Stage0CrossCheckReport, FfiPackError> {
+    let (rust_accepted, symbols_checked, rust_detail) = verify_npkg_v3_with_rust_nostd_kernel(
+        npkg_bytes,
+        base_checkpoint,
+        expected_statements,
+        limits,
+    );
+
+    let seq = STAGE0_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_npkg = work_dir.join(format!("crosscheck_{}_{seq}.npkg", std::process::id()));
+    fs::write(&tmp_npkg, npkg_bytes).map_err(|e| {
+        FfiPackError::new(
+            E_FFI_PACK_IO,
+            format!("failed writing temp npkg `{}`: {e}", tmp_npkg.display()),
+        )
+    })?;
+    let base_hex = encode_hex(&base_checkpoint.closure_blake3());
+    let cli_args = vec![
+        "npkg".to_string(),
+        tmp_npkg.display().to_string(),
+        "--pin-base".to_string(),
+        base_hex,
+    ];
+    let c89_res = run_stage0_c89_cli(toolchain, &cli_args);
+    let _ = fs::remove_file(&tmp_npkg);
+    let (c89_accepted, c89_detail) = c89_res?;
+
+    Ok(Stage0CrossCheckReport {
+        rust_accepted,
+        c89_accepted,
+        verdict_parity: rust_accepted == c89_accepted,
+        freestanding_zero_libc_verified: toolchain.freestanding_zero_libc_verified,
+        symbols_checked,
+        rust_detail,
+        c89_detail,
+        execution_admitted: false,
+    })
+}
+
+/// Cross-check a standalone `NLD1` binary Merkle-delta proof using BOTH Verus-verified `#![no_std]`
+/// Rust `NoStdLeanKernel` and freestanding ISO C89 `stage0_cic.c`.
+pub fn crosscheck_nld1_delta_with_stage0_c89(
+    toolchain: &Stage0C89Toolchain,
+    work_dir: &Path,
+    nld1_bytes: &[u8],
+    base_checkpoint: &BaseEnvCheckpoint,
+    policy: &DeltaVerifyPolicy,
+) -> Result<Stage0CrossCheckReport, FfiPackError> {
+    let kernel = NoStdLeanKernel::new();
+    let (rust_accepted, rust_detail) =
+        match kernel.verify_binary_delta_export(base_checkpoint, nld1_bytes, policy) {
+            Ok(rep) => (
+                true,
+                format!(
+                    "NoStdLeanKernel OK (delta_decls={})",
+                    rep.delta_checked_decls()
+                ),
+            ),
+            Err(e) => (false, format!("NoStdLeanKernel rejected: {e}")),
+        };
+
+    let seq = STAGE0_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_nld1 = work_dir.join(format!("crosscheck_{}_{seq}.nld1", std::process::id()));
+    fs::write(&tmp_nld1, nld1_bytes).map_err(|e| {
+        FfiPackError::new(
+            E_FFI_PACK_IO,
+            format!("failed writing temp nld1 `{}`: {e}", tmp_nld1.display()),
+        )
+    })?;
+    let base_hex = encode_hex(&base_checkpoint.closure_blake3());
+    let cli_args = vec![
+        "nld1".to_string(),
+        tmp_nld1.display().to_string(),
+        "--pin-base".to_string(),
+        base_hex,
+    ];
+    let c89_res = run_stage0_c89_cli(toolchain, &cli_args);
+    let _ = fs::remove_file(&tmp_nld1);
+    let (c89_accepted, c89_detail) = c89_res?;
+
+    Ok(Stage0CrossCheckReport {
+        rust_accepted,
+        c89_accepted,
+        verdict_parity: rust_accepted == c89_accepted,
+        freestanding_zero_libc_verified: toolchain.freestanding_zero_libc_verified,
+        symbols_checked: usize::from(rust_accepted),
+        rust_detail,
+        c89_detail,
+        execution_admitted: false,
+    })
 }

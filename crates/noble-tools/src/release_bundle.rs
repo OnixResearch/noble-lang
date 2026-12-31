@@ -10,15 +10,30 @@
 //! Never fabricates receipts or theorem statements; shipping metadata declares `AUTHENTICATED_BYTES`
 //! and `semantic_admission: false`. Also provides `--blake3-file <PATH>` for `BLAKE3SUMS`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use noble_pcc_elf_core::tcb_parsers::binary_delta_table_core::DeltaLevel;
+use noble_pcc_elf_core::tcb_parsers::cic_ev_wc_core::{MAX_KL_SYMS, MAX_V3_OPS};
+use noble_pcc_elf_core::tcb_parsers::v3_delta_ev_core::CoreDeltaExpr;
+use noble_pcc_elf_core::tcb_parsers::witness_verify_core::{
+    parse_v3_admission_policy_json, V3AstOp, V3PolicySymEntry,
+};
+use noble_verify_core::binary_delta_export::{
+    decode_binary_delta_export_with_limit, BinaryDeltaExport, MAX_DELTA_WIRE_BYTES,
+};
+use noble_verify_core::lean_kernel_nostd::{
+    checkpoint_base_env, derive_delta_meaning_closure_blake3,
+    verify_binary_delta_export_with_code_binding, BaseCheckpointRoots, BaseEnvCheckpoint,
+    DeltaCodeBinding, DeltaVerifyPolicy, KernelCheckLimits, KernelEvalMode,
+};
 use noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes;
-use noble_verify_core::pqc_lms::{verify_lms_signature, LmsPublicKey, LmsSignature};
+use noble_verify_core::option_b_dag::{ByteListLayout, ExportDeclKind, OptionBNoStdExprAst};
+use noble_verify_core::pqc_lms::{encode_hex, verify_lms_signature, LmsPublicKey, LmsSignature};
 use serde_json::{json, Map, Value};
 
 use crate::valence_bridge::NPKG_MAGIC_V3;
@@ -380,12 +395,405 @@ fn verify_v3_embedded_lms_structural(
     Ok((v.clone(), v))
 }
 
-fn run_verify_npkg_cmd(
+const MAX_POLICY_AST_DEPTH: usize = 96;
+const MAX_RELEASE_BASE_NDJSON_BYTES: usize = 64 * 1024 * 1024;
+
+fn delta_level_to_u64(delta: &BinaryDeltaExport, level_idx: u32, depth: usize) -> Option<u64> {
+    if depth > MAX_POLICY_AST_DEPTH {
+        return None;
+    }
+    if level_idx == 0 {
+        return Some(0);
+    }
+    let idx = usize::try_from(level_idx.checked_sub(1)?).ok()?;
+    match delta.levels().get(idx)? {
+        DeltaLevel::Succ(inner) => delta_level_to_u64(delta, *inner, depth + 1)?.checked_add(1),
+        DeltaLevel::Max(_, _) | DeltaLevel::IMax(_, _) | DeltaLevel::Param(_) => None,
+    }
+}
+
+fn delta_bin_expr_to_stmt_ast_and_json(
+    delta: &BinaryDeltaExport,
+    tag: &str,
+    lhs: u32,
+    rhs: u32,
+    depth: usize,
+) -> Result<(OptionBNoStdExprAst, Value), String> {
+    let (l_ast, l_json) = delta_expr_to_stmt_ast_and_json(delta, lhs, depth + 1)?;
+    let (r_ast, r_json) = delta_expr_to_stmt_ast_and_json(delta, rhs, depth + 1)?;
+    let ast = match tag {
+        "app" => OptionBNoStdExprAst::app(l_ast, r_ast),
+        "lam" => OptionBNoStdExprAst::Lam {
+            ty: Box::new(l_ast),
+            body: Box::new(r_ast),
+        },
+        _ => OptionBNoStdExprAst::ForallE {
+            ty: Box::new(l_ast),
+            body: Box::new(r_ast),
+        },
+    };
+    Ok((ast, json!({ tag: [l_json, r_json] })))
+}
+
+fn delta_lit_to_stmt_ast_and_json(
+    delta: &BinaryDeltaExport,
+    s_idx: u32,
+    is_str: bool,
+) -> Result<(OptionBNoStdExprAst, Value), String> {
+    let s = delta
+        .strings()
+        .get(usize::try_from(s_idx).unwrap_or(usize::MAX))
+        .ok_or_else(|| "delta literal string index out of bounds".to_string())?;
+    if is_str {
+        Ok((OptionBNoStdExprAst::StrVal(s.clone()), json!({ "str": s })))
+    } else {
+        Ok((OptionBNoStdExprAst::NatVal(s.clone()), json!({ "nat": s })))
+    }
+}
+
+fn delta_expr_to_stmt_ast_and_json(
+    delta: &BinaryDeltaExport,
+    expr_idx: u32,
+    depth: usize,
+) -> Result<(OptionBNoStdExprAst, Value), String> {
+    if depth > MAX_POLICY_AST_DEPTH {
+        return Err("statement AST exceeds max policy depth".to_string());
+    }
+    let idx = usize::try_from(expr_idx).map_err(|_| "expr index overflow".to_string())?;
+    let expr = delta
+        .exprs()
+        .get(idx)
+        .ok_or_else(|| format!("delta expr index {expr_idx} out of bounds"))?;
+    match expr {
+        CoreDeltaExpr::BVar(v) => Ok((OptionBNoStdExprAst::BVar(*v), json!({ "bvar": *v }))),
+        CoreDeltaExpr::Sort(lvl) => {
+            let n = delta_level_to_u64(delta, *lvl, 0)
+                .ok_or_else(|| "non-ground universe level in statement Sort".to_string())?;
+            Ok((OptionBNoStdExprAst::Sort(n), json!({ "sort": n })))
+        }
+        CoreDeltaExpr::Const { name, us: _ } => {
+            let nm = delta.display_name(*name);
+            Ok((
+                OptionBNoStdExprAst::Const(nm.clone()),
+                json!({ "const": nm }),
+            ))
+        }
+        CoreDeltaExpr::App { fn_expr, arg_expr } => {
+            delta_bin_expr_to_stmt_ast_and_json(delta, "app", *fn_expr, *arg_expr, depth)
+        }
+        CoreDeltaExpr::Lam {
+            binder_name: _,
+            binder_info: _,
+            ty,
+            body,
+        } => delta_bin_expr_to_stmt_ast_and_json(delta, "lam", *ty, *body, depth),
+        CoreDeltaExpr::ForallE {
+            binder_name: _,
+            binder_info: _,
+            ty,
+            body,
+        } => delta_bin_expr_to_stmt_ast_and_json(delta, "forall", *ty, *body, depth),
+        CoreDeltaExpr::NatLit(s_idx) => delta_lit_to_stmt_ast_and_json(delta, *s_idx, false),
+        CoreDeltaExpr::StrLit(s_idx) => delta_lit_to_stmt_ast_and_json(delta, *s_idx, true),
+        CoreDeltaExpr::LetE {
+            decl_name: _,
+            ty: _,
+            val: _,
+            body: _,
+            nondep: _,
+        }
+        | CoreDeltaExpr::Proj {
+            type_name: _,
+            idx: _,
+            struct_expr: _,
+        } => Err("unsupported LetE/Proj in admission policy statement AST".to_string()),
+    }
+}
+
+fn collect_stmt_consts(ast: &OptionBNoStdExprAst, out: &mut BTreeSet<String>) {
+    match ast {
+        OptionBNoStdExprAst::Const(s) | OptionBNoStdExprAst::ConstLevels(s, _) => {
+            out.insert(s.clone());
+        }
+        OptionBNoStdExprAst::App(a, b) => {
+            collect_stmt_consts(a, out);
+            collect_stmt_consts(b, out);
+        }
+        OptionBNoStdExprAst::Lam { ty, body } | OptionBNoStdExprAst::ForallE { ty, body } => {
+            collect_stmt_consts(ty, out);
+            collect_stmt_consts(body, out);
+        }
+        OptionBNoStdExprAst::LetE { ty, val, body } => {
+            collect_stmt_consts(ty, out);
+            collect_stmt_consts(val, out);
+            collect_stmt_consts(body, out);
+        }
+        OptionBNoStdExprAst::Proj {
+            type_name: _,
+            idx: _,
+            struct_expr,
+        } => collect_stmt_consts(struct_expr, out),
+        OptionBNoStdExprAst::BVar(_)
+        | OptionBNoStdExprAst::Sort(_)
+        | OptionBNoStdExprAst::NatVal(_)
+        | OptionBNoStdExprAst::StrVal(_) => {}
+    }
+}
+
+fn check_derived_policy_parse(policy_val: &Value, expected_syms: usize) -> Result<(), String> {
+    let serialized = serde_json::to_string_pretty(policy_val)
+        .map_err(|e| format!("failed serializing derived admission policy JSON: {e}"))?;
+    let mut syms = vec![V3PolicySymEntry::empty(); MAX_KL_SYMS];
+    let mut ops = vec![V3AstOp::App; MAX_V3_OPS];
+    let parsed = parse_v3_admission_policy_json(serialized.as_bytes(), &mut syms, &mut ops)
+        .map_err(|_| {
+            "derived admission policy failed TCB parse_v3_admission_policy_json".to_string()
+        })?;
+    if parsed.sym_count != expected_syms {
+        return Err(format!(
+            "derived admission policy symbol count mismatch: {} != {expected_syms}",
+            parsed.sym_count
+        ));
+    }
+    Ok(())
+}
+
+fn detect_delta_code_layout(delta: &BinaryDeltaExport, type_expr: u32) -> Option<ByteListLayout> {
+    let expr = delta.exprs().get(usize::try_from(type_expr).ok()?)?;
+    let CoreDeltaExpr::App { fn_expr, arg_expr } = expr else {
+        return None;
+    };
+    let head = delta.exprs().get(usize::try_from(*fn_expr).ok()?)?;
+    let CoreDeltaExpr::Const { name, us: _ } = head else {
+        return None;
+    };
+    if delta.display_name(*name) != "List" {
+        return None;
+    }
+    match delta.exprs().get(usize::try_from(*arg_expr).ok()?)? {
+        CoreDeltaExpr::Const {
+            name: elem_nm,
+            us: _,
+        } if delta.display_name(*elem_nm) == "UInt8" => Some(ByteListLayout::FlatU8),
+        CoreDeltaExpr::App {
+            fn_expr: inner_fn,
+            arg_expr: inner_arg,
+        } => {
+            let CoreDeltaExpr::Const { name: i_nm, us: _ } =
+                delta.exprs().get(usize::try_from(*inner_fn).ok()?)?
+            else {
+                return None;
+            };
+            let CoreDeltaExpr::Const { name: u_nm, us: _ } =
+                delta.exprs().get(usize::try_from(*inner_arg).ok()?)?
+            else {
+                return None;
+            };
+            if delta.display_name(*i_nm) == "List" && delta.display_name(*u_nm) == "UInt8" {
+                Some(ByteListLayout::ChunkedListU8)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn find_code_def_in_delta(
+    delta: &BinaryDeltaExport,
+    stmt_consts: &BTreeSet<String>,
+    preferred_def: Option<&str>,
+) -> Option<(String, ByteListLayout)> {
+    let mut candidates: Vec<(String, ByteListLayout)> = Vec::new();
+    for decl in delta.decls() {
+        if decl.kind != ExportDeclKind::Def {
+            continue;
+        }
+        let name = delta.display_name(decl.name);
+        if !stmt_consts.contains(&name) {
+            continue;
+        }
+        if let Some(layout) = detect_delta_code_layout(delta, decl.type_expr) {
+            if preferred_def == Some(name.as_str()) {
+                return Some((name, layout));
+            }
+            candidates.push((name, layout));
+        }
+    }
+    candidates.into_iter().next()
+}
+
+fn verify_derived_code_binding_live(
+    pe: &noble_verify_core::npkg_v3_core::NpkgV3ProofEntry<'_>,
+    base_checkpoint: &BaseEnvCheckpoint,
+    stmt_ast: OptionBNoStdExprAst,
+    code_def: &str,
+    code_layout: ByteListLayout,
+    limits: KernelCheckLimits,
+) -> Option<[u8; 32]> {
+    let meaning_pin = derive_delta_meaning_closure_blake3(
+        base_checkpoint,
+        pe.nld1_slice(),
+        &stmt_ast,
+        code_def,
+        code_layout,
+        limits,
+    )
+    .ok()?;
+    let mut dpol = DeltaVerifyPolicy::for_target_root(pe.target_root());
+    dpol.expected_statement = Some(stmt_ast);
+    dpol.limits = limits;
+    let binding = DeltaCodeBinding {
+        code_def: code_def.to_string(),
+        code_layout,
+        meaning_closure_blake3: meaning_pin,
+    };
+    verify_binary_delta_export_with_code_binding(
+        base_checkpoint,
+        pe.nld1_slice(),
+        &dpol,
+        KernelEvalMode::Standard,
+        &binding,
+        pe.rx_bytes(),
+    )
+    .ok()?;
+    Some(meaning_pin)
+}
+
+fn derive_symbol_code_bound_policy_entry(
+    pe: &noble_verify_core::npkg_v3_core::NpkgV3ProofEntry<'_>,
+    base_checkpoint: &BaseEnvCheckpoint,
+    preferred_code_defs: &BTreeMap<String, String>,
+    limits: KernelCheckLimits,
+) -> Result<Option<Value>, String> {
+    let delta = decode_binary_delta_export_with_limit(pe.nld1_slice(), MAX_DELTA_WIRE_BYTES)
+        .map_err(|e| format!("failed decoding NLD1 for `{}`: {e}", pe.symbol_name()))?;
+    let Some(target_decl) = delta
+        .decls()
+        .iter()
+        .find(|d| delta.display_name(d.name) == pe.target_root())
+    else {
+        return Ok(None);
+    };
+    let Ok((stmt_ast, stmt_json)) =
+        delta_expr_to_stmt_ast_and_json(&delta, target_decl.type_expr, 0)
+    else {
+        return Ok(None);
+    };
+    let mut stmt_consts = BTreeSet::new();
+    collect_stmt_consts(&stmt_ast, &mut stmt_consts);
+    let preferred = preferred_code_defs
+        .get(pe.symbol_name())
+        .map(String::as_str);
+    let Some((code_def, code_layout)) = find_code_def_in_delta(&delta, &stmt_consts, preferred)
+    else {
+        return Ok(None);
+    };
+    let Some(meaning_pin) = verify_derived_code_binding_live(
+        pe,
+        base_checkpoint,
+        stmt_ast,
+        &code_def,
+        code_layout,
+        limits,
+    ) else {
+        return Ok(None);
+    };
+    let layout_str = match code_layout {
+        ByteListLayout::ChunkedListU8 => "chunked_list_u8",
+        ByteListLayout::FlatU8 => "flat_u8",
+    };
+    Ok(Some(json!({
+        "isa": pe.isa_profile().as_str(),
+        "symbol": pe.symbol_name(),
+        "spec_id": encode_hex(pe.spec_id()),
+        "expected_statement": stmt_json,
+        "code_def": code_def,
+        "code_layout": layout_str,
+        "meaning_closure_blake3": encode_hex(&meaning_pin),
+    })))
+}
+
+/// Derive a complete, TCB-validated `noble-npkg-v3-admission-policy/v1` JSON document from a
+/// `.npkg` v3 container + `BaseEnvCheckpoint` whenever 100% of embedded `NLD1` proofs carry
+/// live-verified code bindings (`ByteListLayout::ChunkedListU8` or `FlatU8`) matching each
+/// symbol's exact RX bytes. Returns `Ok(None)` honestly if any symbol lacks a code-bound proof.
+pub fn derive_code_bound_admission_policy_json(
+    npkg_bytes: &[u8],
+    base_checkpoint: &BaseEnvCheckpoint,
+    preferred_code_defs: &BTreeMap<String, String>,
+) -> Result<Option<Value>, String> {
+    let view = verify_npkg_v3_structural_bytes(npkg_bytes)
+        .map_err(|e| format!("invalid .npkg v3 while deriving admission policy: {e}"))?;
+    if view.proof_entries().is_empty() {
+        return Ok(None);
+    }
+    let limits = KernelCheckLimits::default_nostd();
+    let mut entries = Vec::with_capacity(view.proof_entries().len());
+    for pe in view.proof_entries() {
+        let Some(entry) = derive_symbol_code_bound_policy_entry(
+            pe,
+            base_checkpoint,
+            preferred_code_defs,
+            limits,
+        )?
+        else {
+            return Ok(None);
+        };
+        entries.push(entry);
+    }
+    let policy_val = json!({
+        "schema": "noble-npkg-v3-admission-policy/v1",
+        "symbols": entries,
+    });
+    check_derived_policy_parse(&policy_val, view.proof_entries().len())?;
+    Ok(Some(policy_val))
+}
+
+fn manifest_preferred_code_defs(manifest: &Value) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if let Some(syms) = manifest["symbols"].as_array() {
+        for sym in syms {
+            if let (Some(name), Some(def)) = (sym["name"].as_str(), sym["lean_def"].as_str()) {
+                out.insert(name.to_string(), def.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn maybe_stage_code_bound_policy(
+    npkg_bytes: &[u8],
+    manifest: &Value,
+    base_checkpoint: Option<&BaseEnvCheckpoint>,
+    out_path: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let Some(cp) = base_checkpoint else {
+        return Ok(None);
+    };
+    let preferred = manifest_preferred_code_defs(manifest);
+    let Some(policy_val) = derive_code_bound_admission_policy_json(npkg_bytes, cp, &preferred)?
+    else {
+        return Ok(None);
+    };
+    let body = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&policy_val)
+            .map_err(|e| format!("serialize policy JSON: {e}"))?
+    );
+    fs::write(out_path, body).map_err(|e| format!("failed writing {}: {e}", out_path.display()))?;
+    fs::set_permissions(out_path, fs::Permissions::from_mode(0o644))
+        .map_err(|e| format!("failed chmod {}: {e}", out_path.display()))?;
+    Ok(Some(out_path.to_path_buf()))
+}
+
+fn run_verify_npkg_cmd_with_policy(
     witness_exe: &Path,
     npkg_path: &Path,
     auth_flag: &str,
     auth_path: &Path,
     base_ndjson: Option<&Path>,
+    admission_policy: Option<&Path>,
     mode_label: &str,
 ) -> Result<Value, String> {
     let mut args = vec![
@@ -401,6 +809,12 @@ fn run_verify_npkg_cmd(
             base_p.to_string_lossy().into_owned(),
         ]);
     }
+    if let Some(pol_p) = admission_policy {
+        args.extend([
+            "--admission-policy".to_string(),
+            pol_p.to_string_lossy().into_owned(),
+        ]);
+    }
     let mut cmd = Command::new(witness_exe);
     cmd.args(&args);
     run_checked_json_command(
@@ -409,6 +823,58 @@ fn run_verify_npkg_cmd(
             "noble-witness-check verify-npkg ({mode_label}) for {}",
             npkg_path.display()
         ),
+    )
+}
+
+fn verify_code_bound_keyless_policy_replay(
+    witness_exe: &Path,
+    npkg_path: &Path,
+    spec_pins_path: &Path,
+    base_ndjson: &Path,
+    policy_path: &Path,
+    expected_blake3: &str,
+    expected_kernel_count: Option<u64>,
+) -> Result<Value, String> {
+    let verdict = run_verify_npkg_cmd_with_policy(
+        witness_exe,
+        npkg_path,
+        "--pinned-spec-manifest",
+        spec_pins_path,
+        Some(base_ndjson),
+        Some(policy_path),
+        "keyless+admission-policy",
+    )?;
+    if verdict["admitted"].as_bool() != Some(true)
+        || verdict["code_bound"].as_bool() != Some(true)
+        || verdict["live_replayed"].as_bool() != Some(true)
+        || verdict["verified"].as_bool() != Some(true)
+        || verdict["npkg_blake3"].as_str() != Some(expected_blake3)
+        || verdict["verified_symbol_count"].as_u64() != expected_kernel_count
+    {
+        return Err(format!(
+            "unexpected code-bound .npkg v3 admission verdict for {}: {verdict}",
+            npkg_path.display()
+        ));
+    }
+    Ok(verdict)
+}
+
+fn run_verify_npkg_cmd(
+    witness_exe: &Path,
+    npkg_path: &Path,
+    auth_flag: &str,
+    auth_path: &Path,
+    base_ndjson: Option<&Path>,
+    mode_label: &str,
+) -> Result<Value, String> {
+    run_verify_npkg_cmd_with_policy(
+        witness_exe,
+        npkg_path,
+        auth_flag,
+        auth_path,
+        base_ndjson,
+        None,
+        mode_label,
     )
 }
 
@@ -628,7 +1094,7 @@ pub fn prepare_bundle_artifacts(
         fs::create_dir_all(&lib_dir).map_err(|e| e.to_string())?;
         fs::create_dir_all(&pins_dir).map_err(|e| e.to_string())?;
         fs::create_dir_all(&include_dir).map_err(|e| e.to_string())?;
-        if let Some(ref base_src) = base_ndjson_path {
+        let base_checkpoint = if let Some(ref base_src) = base_ndjson_path {
             let proofs_dir = args.stage_dir.join("proofs");
             fs::create_dir_all(&proofs_dir).map_err(|e| e.to_string())?;
             let dst = proofs_dir.join("base-checkpoint.ndjson");
@@ -636,7 +1102,19 @@ pub fn prepare_bundle_artifacts(
                 .map_err(|e| format!("failed copying {}: {e}", base_src.display()))?;
             fs::set_permissions(&dst, fs::Permissions::from_mode(0o644))
                 .map_err(|e| e.to_string())?;
-        }
+            let base_bytes = fs::read(base_src)
+                .map_err(|e| format!("failed reading {}: {e}", base_src.display()))?;
+            let cp = checkpoint_base_env(
+                &base_bytes,
+                BaseCheckpointRoots::AllDeclsInDag,
+                MAX_RELEASE_BASE_NDJSON_BYTES,
+                &KernelCheckLimits::default_nostd(),
+            )
+            .map_err(|e| format!("failed checkpointing {}: {e}", base_src.display()))?;
+            Some(cp)
+        } else {
+            None
+        };
 
         for hdr in [
             "noble_npkg_core.h",
@@ -803,6 +1281,29 @@ pub fn prepare_bundle_artifacts(
             crypto_witness,
             base_ndjson_path.as_deref(),
         )?;
+        let crypto_policy_out = pins_dir.join("crypto-admission-policy.json");
+        let crypto_policy_staged = maybe_stage_code_bound_policy(
+            &packed_crypto.npkg_bytes,
+            manifest,
+            base_checkpoint.as_ref(),
+            &crypto_policy_out,
+        )?;
+        let crypto_code_bound = if let (Some(pol_p), Some(base_p)) =
+            (crypto_policy_staged.as_deref(), base_ndjson_path.as_deref())
+        {
+            let _ = verify_code_bound_keyless_policy_replay(
+                &args.witness_bin,
+                &npkg_out_path,
+                &spec_pins_path,
+                base_p,
+                pol_p,
+                &packed_crypto.npkg_blake3,
+                manifest["kernel_count"].as_u64(),
+            )?;
+            true
+        } else {
+            false
+        };
 
         // 2. Build 3-symbol libnoble_parse.npkg (UTF-8 AVX2 506 B + HTTP/1.1 + DNS)
         let lower_exe = resolve_noble_lower_bin(repo_root, args.lower_bin.as_deref())?;
@@ -1081,6 +1582,29 @@ pub fn prepare_bundle_artifacts(
             "none",
             base_ndjson_path.as_deref(),
         )?;
+        let parse_policy_out = pins_dir.join("parse-admission-policy.json");
+        let parse_policy_staged = maybe_stage_code_bound_policy(
+            &packed_parse.npkg_bytes,
+            &parse_manifest,
+            base_checkpoint.as_ref(),
+            &parse_policy_out,
+        )?;
+        let parse_code_bound = if let (Some(pol_p), Some(base_p)) =
+            (parse_policy_staged.as_deref(), base_ndjson_path.as_deref())
+        {
+            let _ = verify_code_bound_keyless_policy_replay(
+                &args.witness_bin,
+                &parse_npkg_out,
+                &parse_spec_pins_path,
+                base_p,
+                pol_p,
+                &packed_parse.npkg_blake3,
+                parse_manifest["kernel_count"].as_u64(),
+            )?;
+            true
+        } else {
+            false
+        };
 
         // 3. Build 4-ISA Multi-ISA Fat libnoble_crypto_fat.npkg
         let avx2_compat: BTreeSet<&str> = BTreeSet::from([
@@ -1460,6 +1984,8 @@ pub fn prepare_bundle_artifacts(
                 "abi_id": manifest["abi_id"],
                 "contract_id": manifest["contract_id"],
                 "spec_pins": "pins/spec-pins.json",
+                "admission_policy": crypto_policy_staged.as_ref().map(|_| "pins/crypto-admission-policy.json"),
+                "code_bound": crypto_code_bound,
             },
             "parse_npkg": {
                 "file": "lib/libnoble_parse.npkg",
@@ -1482,6 +2008,8 @@ pub fn prepare_bundle_artifacts(
                 "abi_id": parse_manifest["abi_id"],
                 "contract_id": parse_manifest["contract_id"],
                 "spec_pins": "pins/parse-spec-pins.json",
+                "admission_policy": parse_policy_staged.as_ref().map(|_| "pins/parse-admission-policy.json"),
+                "code_bound": parse_code_bound,
             },
             "crypto_fat_npkg": {
                 "file": "lib/libnoble_crypto_fat.npkg",

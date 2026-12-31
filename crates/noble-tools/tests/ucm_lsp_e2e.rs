@@ -16,9 +16,7 @@ use noble_store_core::merkle_world::{
     ParetoFrontierTable, WorldRootCommitInput,
 };
 use noble_store_core::storage_port::SlotStoragePort;
-use noble_tools::ucm_cli::{
-    run_ucm_cli, E_NUCM_AMBIGUOUS_HASH, E_NUCM_IO, E_NUCM_REMOTE_TAMPER,
-};
+use noble_tools::ucm_cli::{run_ucm_cli, E_NUCM_AMBIGUOUS_HASH, E_NUCM_IO, E_NUCM_REMOTE_TAMPER};
 use noble_tools::ucm_lsp::{
     run_lsp_session, E_NUCM_LSP_CAPACITY, E_NUCM_LSP_FRAME_TOO_LARGE, E_NUCM_LSP_PROTOCOL,
     E_NUCM_LSP_UNCLEAN_EXIT, LSP_DIAGNOSTIC_SOURCE, LSP_SERVER_NAME, MAX_LSP_CODE_ACTIONS,
@@ -341,8 +339,14 @@ fn lsp_test1_full_lifecycle_and_live_diagnostics() {
     assert_eq!(frames[0]["id"], 1);
     assert_eq!(frames[0]["result"]["serverInfo"]["name"], LSP_SERVER_NAME);
     assert_eq!(frames[0]["result"]["capabilities"]["hoverProvider"], true);
-    assert_eq!(frames[0]["result"]["capabilities"]["definitionProvider"], true);
-    assert_eq!(frames[0]["result"]["capabilities"]["workspaceSymbolProvider"], true);
+    assert_eq!(
+        frames[0]["result"]["capabilities"]["definitionProvider"],
+        true
+    );
+    assert_eq!(
+        frames[0]["result"]["capabilities"]["workspaceSymbolProvider"],
+        true
+    );
     assert_eq!(
         frames[0]["result"]["capabilities"]["textDocumentSync"]["change"],
         1
@@ -355,7 +359,13 @@ fn lsp_test1_full_lifecycle_and_live_diagnostics() {
     // 2. didOpen valid .nssa -> 0 diagnostics
     assert_eq!(frames[1]["method"], "textDocument/publishDiagnostics");
     assert_eq!(frames[1]["params"]["uri"], "file:///scratch/add.nssa");
-    assert_eq!(frames[1]["params"]["diagnostics"].as_array().expect("arr").len(), 0);
+    assert_eq!(
+        frames[1]["params"]["diagnostics"]
+            .as_array()
+            .expect("arr")
+            .len(),
+        0
+    );
 
     // 3. didChange broken .nssa -> >= 1 error diagnostic
     assert_eq!(frames[2]["method"], "textDocument/publishDiagnostics");
@@ -367,7 +377,13 @@ fn lsp_test1_full_lifecycle_and_live_diagnostics() {
 
     // 4. didSave fixed .nssa -> 0 diagnostics
     assert_eq!(frames[3]["method"], "textDocument/publishDiagnostics");
-    assert_eq!(frames[3]["params"]["diagnostics"].as_array().expect("arr").len(), 0);
+    assert_eq!(
+        frames[3]["params"]["diagnostics"]
+            .as_array()
+            .expect("arr")
+            .len(),
+        0
+    );
 
     // 5. unknown method -> -32601 MethodNotFound
     assert_eq!(frames[4]["id"], 2);
@@ -375,7 +391,13 @@ fn lsp_test1_full_lifecycle_and_live_diagnostics() {
 
     // 6. didClose -> empty diagnostics
     assert_eq!(frames[5]["method"], "textDocument/publishDiagnostics");
-    assert_eq!(frames[5]["params"]["diagnostics"].as_array().expect("arr").len(), 0);
+    assert_eq!(
+        frames[5]["params"]["diagnostics"]
+            .as_array()
+            .expect("arr")
+            .len(),
+        0
+    );
 
     // 7. shutdown -> null result
     assert_eq!(frames[6]["id"], 3);
@@ -467,9 +489,7 @@ fn lsp_test2_hover_hash_path_buffer_callers_and_pareto() {
     let world_ref = AtomicWorldRootRef::open(store_dir.clone()).expect("open world root ref");
     world_ref.swap_atomic(&world_snap).expect("swap world root");
 
-    let doc_text = format!(
-        "// ref hash #{hash_prefix12} and path math.add\n{NSSA_ADD_VALID}"
-    );
+    let doc_text = format!("// ref hash #{hash_prefix12} and path math.add\n{NSSA_ADD_VALID}");
     let mut input = Vec::new();
     input.extend(frame_json(&json!({
         "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}
@@ -527,7 +547,9 @@ fn lsp_test2_hover_hash_path_buffer_callers_and_pareto() {
             "position": { "line": 0, "character": 4 }
         }
     })));
-    input.extend(frame_json(&json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown" })));
+    input.extend(frame_json(
+        &json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown" }),
+    ));
     input.extend(frame_json(&json!({ "jsonrpc": "2.0", "method": "exit" })));
 
     let mut reader = BufReader::new(Cursor::new(input));
@@ -560,11 +582,23 @@ fn lsp_test2_hover_hash_path_buffer_callers_and_pareto() {
         let md = frame["result"]["contents"]["value"]
             .as_str()
             .expect("markdown text");
-        assert!(md.contains(&format!("#{add_dag_root}")), "{label} missing #dag_root: {md}");
-        assert!(md.contains(&add_sig), "{label} missing signature_digest: {md}");
+        assert!(
+            md.contains(&format!("#{add_dag_root}")),
+            "{label} missing #dag_root: {md}"
+        );
+        assert!(
+            md.contains(&add_sig),
+            "{label} missing signature_digest: {md}"
+        );
         assert!(md.contains(&spec_hex), "{label} missing spec_id: {md}");
-        assert!(md.contains("app.double_add"), "{label} missing reverse-dep caller: {md}");
-        assert!(md.contains("npkg_v3"), "{label} missing .npkg v3 status: {md}");
+        assert!(
+            md.contains("app.double_add"),
+            "{label} missing reverse-dep caller: {md}"
+        );
+        assert!(
+            md.contains("npkg_v3"),
+            "{label} missing .npkg v3 status: {md}"
+        );
         assert!(
             md.contains("execution_admitted**: `false`")
                 || md.contains("execution_admitted: false"),
@@ -578,8 +612,14 @@ fn lsp_test2_hover_hash_path_buffer_callers_and_pareto() {
     let buf_md = hover_buf["result"]["contents"]["value"]
         .as_str()
         .expect("buf md");
-    assert!(buf_md.contains("arity"), "buffer hover missing arity: {buf_md}");
-    assert!(buf_md.contains("dag_nodes"), "buffer hover missing dag_nodes: {buf_md}");
+    assert!(
+        buf_md.contains("arity"),
+        "buffer hover missing arity: {buf_md}"
+    );
+    assert!(
+        buf_md.contains("dag_nodes"),
+        "buffer hover missing dag_nodes: {buf_md}"
+    );
 }
 
 #[test]
@@ -646,7 +686,9 @@ fn lsp_test3_definition_resolves_hash_path_and_null_unknown() {
             "position": { "line": 0, "character": unk_col + 2 }
         }
     })));
-    input.extend(frame_json(&json!({ "jsonrpc": "2.0", "id": 5, "method": "shutdown" })));
+    input.extend(frame_json(
+        &json!({ "jsonrpc": "2.0", "id": 5, "method": "shutdown" }),
+    ));
     input.extend(frame_json(&json!({ "jsonrpc": "2.0", "method": "exit" })));
 
     let mut reader = BufReader::new(Cursor::new(input));
@@ -661,7 +703,10 @@ fn lsp_test3_definition_resolves_hash_path_and_null_unknown() {
     assert_eq!(def_path["result"]["uri"], expected_uri);
     assert_eq!(def_path["result"]["range"]["start"]["line"], 0);
     assert_eq!(def_hash["result"]["uri"], expected_uri);
-    assert!(def_unk["result"].is_null(), "unknown symbol must return null");
+    assert!(
+        def_unk["result"].is_null(),
+        "unknown symbol must return null"
+    );
 }
 
 #[test]
@@ -719,7 +764,9 @@ fn lsp_test4_workspace_symbol_prefix_hash_and_all() {
     input.extend(frame_json(&json!({
         "jsonrpc": "2.0", "id": 5, "method": "workspace/symbol", "params": { "query": "mixing" }
     })));
-    input.extend(frame_json(&json!({ "jsonrpc": "2.0", "id": 6, "method": "shutdown" })));
+    input.extend(frame_json(
+        &json!({ "jsonrpc": "2.0", "id": 6, "method": "shutdown" }),
+    ));
     input.extend(frame_json(&json!({ "jsonrpc": "2.0", "method": "exit" })));
 
     let mut reader = BufReader::new(Cursor::new(input));
@@ -727,10 +774,7 @@ fn lsp_test4_workspace_symbol_prefix_hash_and_all() {
     run_lsp_session(&mut reader, &mut output, &store_dir, "main").expect("sym session ok");
 
     let frames = parse_lsp_frames(&output);
-    let by_prefix = frames
-        .iter()
-        .find(|f| f["id"] == 2)
-        .expect("prefix")["result"]
+    let by_prefix = frames.iter().find(|f| f["id"] == 2).expect("prefix")["result"]
         .as_array()
         .expect("arr");
     assert_eq!(by_prefix.len(), 1);
@@ -742,27 +786,18 @@ fn lsp_test4_workspace_symbol_prefix_hash_and_all() {
         format!("noble-ucm:///main/math.add#{add_prefix16}")
     );
 
-    let by_hash = frames
-        .iter()
-        .find(|f| f["id"] == 3)
-        .expect("hash")["result"]
+    let by_hash = frames.iter().find(|f| f["id"] == 3).expect("hash")["result"]
         .as_array()
         .expect("arr");
     assert_eq!(by_hash.len(), 1);
     assert_eq!(by_hash[0]["name"], "crypto.xor_pair");
 
-    let all_syms = frames
-        .iter()
-        .find(|f| f["id"] == 4)
-        .expect("all")["result"]
+    let all_syms = frames.iter().find(|f| f["id"] == 4).expect("all")["result"]
         .as_array()
         .expect("arr");
     assert_eq!(all_syms.len(), 2);
 
-    let by_doc = frames
-        .iter()
-        .find(|f| f["id"] == 5)
-        .expect("doc")["result"]
+    let by_doc = frames.iter().find(|f| f["id"] == 5).expect("doc")["result"]
         .as_array()
         .expect("arr");
     assert_eq!(by_doc.len(), 1);
@@ -838,7 +873,9 @@ fn lsp_test5_adversarial_fail_closed_controls() {
             }
         })));
     }
-    input.extend(frame_json(&json!({ "jsonrpc": "2.0", "id": 50, "method": "shutdown" })));
+    input.extend(frame_json(
+        &json!({ "jsonrpc": "2.0", "id": 50, "method": "shutdown" }),
+    ));
     // Request after shutdown MUST return -32600 InvalidRequest
     input.extend(frame_json(&json!({
         "jsonrpc": "2.0", "id": 51, "method": "workspace/symbol", "params": { "query": "" }
@@ -855,8 +892,14 @@ fn lsp_test5_adversarial_fail_closed_controls() {
     assert_eq!(frames[0]["error"]["code"], -32600);
     // Unicode/OOB hovers and definitions return null without panicking
     for id in [10, 11, 12, 110, 111, 112] {
-        let f = frames.iter().find(|x| x["id"] == id).expect("unicode frame");
-        assert!(f["result"].is_null(), "expected null for id={id}, got {f:?}");
+        let f = frames
+            .iter()
+            .find(|x| x["id"] == id)
+            .expect("unicode frame");
+        assert!(
+            f["result"].is_null(),
+            "expected null for id={id}, got {f:?}"
+        );
     }
     let post_shutdown = frames
         .iter()
@@ -903,14 +946,7 @@ fn lsp_test6_e2e_run_ucm_cli_and_live_spawned_child_process() {
 
     // Fetch callee dag_root via `noble ucm find --json` to wire caller reverse-dep
     let find_j = run_ucm_json_cmd(&[
-        "find",
-        "--store",
-        store_s,
-        "--branch",
-        "dev",
-        "--prefix",
-        "core.add",
-        "--json",
+        "find", "--store", store_s, "--branch", "dev", "--prefix", "core.add", "--json",
     ]);
     let callee_root = find_j["matches"][0]["dag_root"]
         .as_str()
@@ -955,7 +991,9 @@ fn lsp_test6_e2e_run_ucm_cli_and_live_spawned_child_process() {
             "position": { "line": 0, "character": 3 }
         }
     })));
-    session_in.extend(frame_json(&json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown" })));
+    session_in.extend(frame_json(
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown" }),
+    ));
     session_in.extend(frame_json(&json!({ "jsonrpc": "2.0", "method": "exit" })));
 
     let mut reader = BufReader::new(Cursor::new(session_in.clone()));
@@ -1037,7 +1075,9 @@ fn lsp_test7_lifecycle_pre_initialize_and_duplicate_initialize() {
         "method": "initialize",
         "params": {}
     })));
-    input.extend(frame_json(&json!({ "jsonrpc": "2.0", "id": 4, "method": "shutdown" })));
+    input.extend(frame_json(
+        &json!({ "jsonrpc": "2.0", "id": 4, "method": "shutdown" }),
+    ));
     input.extend(frame_json(&json!({ "jsonrpc": "2.0", "method": "exit" })));
 
     let mut reader = BufReader::new(Cursor::new(input));
@@ -1166,7 +1206,9 @@ fn lsp_test8_tampered_snapshot_and_pareto_blobs_fail_closed() {
             "position": { "line": 0, "character": 2 }
         }
     })));
-    pareto_in.extend(frame_json(&json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown" })));
+    pareto_in.extend(frame_json(
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown" }),
+    ));
     pareto_in.extend(frame_json(&json!({ "jsonrpc": "2.0", "method": "exit" })));
 
     let mut reader = BufReader::new(Cursor::new(pareto_in));
@@ -1176,7 +1218,10 @@ fn lsp_test8_tampered_snapshot_and_pareto_blobs_fail_closed() {
     let frames = parse_lsp_frames(&output);
     let hover_err = frames.iter().find(|f| f["id"] == 2).expect("hover resp");
     assert_eq!(hover_err["error"]["code"], -32603, "got: {hover_err:?}");
-    assert_eq!(hover_err["error"]["data"]["error_code"], E_NUCM_REMOTE_TAMPER);
+    assert_eq!(
+        hover_err["error"]["data"]["error_code"],
+        E_NUCM_REMOTE_TAMPER
+    );
 
     // Restore frontier blob, then tamper snapshot blob -> hover, definition, workspace/symbol ALL fail closed!
     fs::write(&frontier_blob_path, &orig_frontier_bytes).expect("restore frontier blob");
@@ -1228,7 +1273,9 @@ fn lsp_test8_tampered_snapshot_and_pareto_blobs_fail_closed() {
         "method": "workspace/symbol",
         "params": { "query": "" }
     })));
-    snap_in.extend(frame_json(&json!({ "jsonrpc": "2.0", "id": 13, "method": "shutdown" })));
+    snap_in.extend(frame_json(
+        &json!({ "jsonrpc": "2.0", "id": 13, "method": "shutdown" }),
+    ));
     snap_in.extend(frame_json(&json!({ "jsonrpc": "2.0", "method": "exit" })));
 
     let mut reader = BufReader::new(Cursor::new(snap_in));
@@ -1293,7 +1340,9 @@ fn lsp_test9_symlink_store_and_branch_head_rejected_fail_closed() {
         "method": "workspace/symbol",
         "params": { "query": "" }
     })));
-    input.extend(frame_json(&json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown" })));
+    input.extend(frame_json(
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown" }),
+    ));
     input.extend(frame_json(&json!({ "jsonrpc": "2.0", "method": "exit" })));
 
     let mut reader = BufReader::new(Cursor::new(input));
@@ -1348,9 +1397,8 @@ fn lsp_test10_ambiguous_hash_uppercase_hash_and_double_hash_token() {
 
     // Open a valid .nssa document whose OWN dag_root starts with `nibble` (`src_a`),
     // to prove ambiguous `#{nibble}` NEVER falls through to the open buffer hover!
-    let doc_text = format!(
-        "// ambig #{nibble} upper #{upper_prefix12} dbl ##{lower_prefix12}\n{src_a}"
-    );
+    let doc_text =
+        format!("// ambig #{nibble} upper #{upper_prefix12} dbl ##{lower_prefix12}\n{src_a}");
     let ambig_col = doc_text.find(&format!("#{nibble}")).expect("ambig col") + 1;
     let upper_col = doc_text
         .find(&format!("#{upper_prefix12}"))
@@ -1416,7 +1464,9 @@ fn lsp_test10_ambiguous_hash_uppercase_hash_and_double_hash_token() {
             "position": { "line": 0, "character": dbl_col }
         }
     })));
-    input.extend(frame_json(&json!({ "jsonrpc": "2.0", "id": 14, "method": "shutdown" })));
+    input.extend(frame_json(
+        &json!({ "jsonrpc": "2.0", "id": 14, "method": "shutdown" }),
+    ));
     input.extend(frame_json(&json!({ "jsonrpc": "2.0", "method": "exit" })));
 
     let mut reader = BufReader::new(Cursor::new(input));
@@ -1425,10 +1475,8 @@ fn lsp_test10_ambiguous_hash_uppercase_hash_and_double_hash_token() {
         .expect("ambiguous/uppercase hash session ok");
     let frames = parse_lsp_frames(&output);
 
-    let ambig_md = frames
-        .iter()
-        .find(|f| f["id"] == 10)
-        .expect("ambig hover")["result"]["contents"]["value"]
+    let ambig_md = frames.iter().find(|f| f["id"] == 10).expect("ambig hover")["result"]
+        ["contents"]["value"]
         .as_str()
         .expect("ambig md");
     assert!(
@@ -1442,29 +1490,28 @@ fn lsp_test10_ambiguous_hash_uppercase_hash_and_double_hash_token() {
         "must NOT fall through to open buffer hover: {ambig_md}"
     );
 
-    let upper_md = frames
-        .iter()
-        .find(|f| f["id"] == 11)
-        .expect("upper hover")["result"]["contents"]["value"]
+    let upper_md = frames.iter().find(|f| f["id"] == 11).expect("upper hover")["result"]
+        ["contents"]["value"]
         .as_str()
         .expect("upper md");
     assert!(upper_md.contains(&path_a), "upper hover: {upper_md}");
-    assert!(upper_md.contains(&format!("#{root_a}")), "upper hover: {upper_md}");
+    assert!(
+        upper_md.contains(&format!("#{root_a}")),
+        "upper hover: {upper_md}"
+    );
 
-    let upper_def = frames
-        .iter()
-        .find(|f| f["id"] == 12)
-        .expect("upper def");
+    let upper_def = frames.iter().find(|f| f["id"] == 12).expect("upper def");
     assert_eq!(upper_def["result"]["uri"], expected_uri_a);
 
-    let dbl_md = frames
-        .iter()
-        .find(|f| f["id"] == 13)
-        .expect("dbl hover")["result"]["contents"]["value"]
+    let dbl_md = frames.iter().find(|f| f["id"] == 13).expect("dbl hover")["result"]["contents"]
+        ["value"]
         .as_str()
         .expect("dbl md");
     assert!(dbl_md.contains(&path_a), "double-hash hover: {dbl_md}");
-    assert!(dbl_md.contains(&format!("#{root_a}")), "double-hash hover: {dbl_md}");
+    assert!(
+        dbl_md.contains(&format!("#{root_a}")),
+        "double-hash hover: {dbl_md}"
+    );
 }
 
 #[test]
@@ -1560,7 +1607,9 @@ fn add_v1(%a: i64, %b: i64) -> i64 {
             "position": { "line": 0, "character": 4 }
         }
     })));
-    input.extend(frame_json(&json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown" })));
+    input.extend(frame_json(
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown" }),
+    ));
     input.extend(frame_json(&json!({ "jsonrpc": "2.0", "method": "exit" })));
 
     let mut reader = BufReader::new(Cursor::new(input));
@@ -1569,10 +1618,8 @@ fn add_v1(%a: i64, %b: i64) -> i64 {
         .expect("divergent buffer session ok");
 
     let frames = parse_lsp_frames(&output);
-    let md = frames
-        .iter()
-        .find(|f| f["id"] == 2)
-        .expect("hover resp")["result"]["contents"]["value"]
+    let md = frames.iter().find(|f| f["id"] == 2).expect("hover resp")["result"]["contents"]
+        ["value"]
         .as_str()
         .expect("md");
     assert!(
@@ -1595,7 +1642,10 @@ fn add_v1(%a: i64, %b: i64) -> i64 {
         !md.contains("x86_64-baseline"),
         "must NEVER leak stored ISA entry onto modified buffer hash: {md}"
     );
-    assert!(md.contains("- **spec_id**: `none`"), "expected spec_id none: {md}");
+    assert!(
+        md.contains("- **spec_id**: `none`"),
+        "expected spec_id none: {md}"
+    );
     assert!(
         md.contains("- **npkg_v3**: absent [execution_admitted: false]"),
         "expected npkg_v3 absent: {md}"
@@ -1670,13 +1720,14 @@ fn lsp_test12_incremental_did_change_refused_and_oversized_evicts_stale_buffer()
             "position": { "line": 0, "character": 4 }
         }
     })));
-    input.extend(frame_json(&json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown" })));
+    input.extend(frame_json(
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown" }),
+    ));
     input.extend(frame_json(&json!({ "jsonrpc": "2.0", "method": "exit" })));
 
     let mut reader = BufReader::new(Cursor::new(input));
     let mut output = Vec::new();
-    run_lsp_session(&mut reader, &mut output, &store_dir, "main")
-        .expect("doc sync session ok");
+    run_lsp_session(&mut reader, &mut output, &store_dir, "main").expect("doc sync session ok");
 
     let frames = parse_lsp_frames(&output);
     let diag_frames: Vec<&Value> = frames
@@ -1686,10 +1737,28 @@ fn lsp_test12_incremental_did_change_refused_and_oversized_evicts_stale_buffer()
     // Exactly 4 publishDiagnostics: didOpen(0), incremental refusal(1), didSave v1(0), oversized(1).
     // The 5th step (didSave after eviction) MUST emit NO diagnostics!
     assert_eq!(diag_frames.len(), 4, "diag frames: {diag_frames:?}");
-    assert_eq!(diag_frames[0]["params"]["diagnostics"].as_array().expect("arr").len(), 0);
-    assert_eq!(diag_frames[1]["params"]["diagnostics"][0]["code"], E_NUCM_LSP_PROTOCOL);
-    assert_eq!(diag_frames[2]["params"]["diagnostics"].as_array().expect("arr").len(), 0);
-    assert_eq!(diag_frames[3]["params"]["diagnostics"][0]["code"], E_NUCM_LSP_CAPACITY);
+    assert_eq!(
+        diag_frames[0]["params"]["diagnostics"]
+            .as_array()
+            .expect("arr")
+            .len(),
+        0
+    );
+    assert_eq!(
+        diag_frames[1]["params"]["diagnostics"][0]["code"],
+        E_NUCM_LSP_PROTOCOL
+    );
+    assert_eq!(
+        diag_frames[2]["params"]["diagnostics"]
+            .as_array()
+            .expect("arr")
+            .len(),
+        0
+    );
+    assert_eq!(
+        diag_frames[3]["params"]["diagnostics"][0]["code"],
+        E_NUCM_LSP_CAPACITY
+    );
 
     let hover_after_evict = frames.iter().find(|f| f["id"] == 2).expect("hover resp");
     assert!(
@@ -1713,7 +1782,10 @@ impl BufRead for EintrInjectingReader {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         if self.inject_once {
             self.inject_once = false;
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated EINTR"));
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "simulated EINTR",
+            ));
         }
         self.inner.fill_buf()
     }
@@ -1852,7 +1924,9 @@ fn lsp_test13_malformed_framing_params_uri_line_eintr_and_live_update() {
             }
         }
     })));
-    input.extend(frame_json(&json!({ "jsonrpc": "2.0", "id": 4, "method": "shutdown" })));
+    input.extend(frame_json(
+        &json!({ "jsonrpc": "2.0", "id": 4, "method": "shutdown" }),
+    ));
     input.extend(frame_json(&json!({ "jsonrpc": "2.0", "method": "exit" })));
 
     let mut eintr_reader = EintrInjectingReader {
@@ -1909,7 +1983,9 @@ fn lsp_test13_malformed_framing_params_uri_line_eintr_and_live_update() {
     part2.extend(frame_json(&json!({
         "jsonrpc": "2.0", "id": 3, "method": "workspace/symbol", "params": { "query": "" }
     })));
-    part2.extend(frame_json(&json!({ "jsonrpc": "2.0", "id": 4, "method": "shutdown" })));
+    part2.extend(frame_json(
+        &json!({ "jsonrpc": "2.0", "id": 4, "method": "shutdown" }),
+    ));
     part2.extend(frame_json(&json!({ "jsonrpc": "2.0", "method": "exit" })));
 
     let store_s_owned = store_s.to_string();
@@ -1933,16 +2009,10 @@ fn lsp_test13_malformed_framing_params_uri_line_eintr_and_live_update() {
     run_lsp_session(&mut live_reader, &mut output, &store_dir, "main")
         .expect("live mid-session snapshot update session ok");
     let frames = parse_lsp_frames(&output);
-    let syms_before = frames
-        .iter()
-        .find(|f| f["id"] == 2)
-        .expect("syms before")["result"]
+    let syms_before = frames.iter().find(|f| f["id"] == 2).expect("syms before")["result"]
         .as_array()
         .expect("arr");
-    let syms_after = frames
-        .iter()
-        .find(|f| f["id"] == 3)
-        .expect("syms after")["result"]
+    let syms_after = frames.iter().find(|f| f["id"] == 3).expect("syms after")["result"]
         .as_array()
         .expect("arr");
     assert_eq!(syms_before.len(), 1);
@@ -2010,7 +2080,10 @@ fn lsp_test14_virtual_document_projection_and_fail_closed_controls() {
         (21, "noble-ucm:///../math.add".to_string()),
         (22, format!("noble-ucm:///main/math.add#{bad_hash}")),
         (23, "noble-ucm:///main/math.add?foo=bar".to_string()),
-        (24, "noble-ucm:///main/math.add?style=rust&style=c".to_string()),
+        (
+            24,
+            "noble-ucm:///main/math.add?style=rust&style=c".to_string(),
+        ),
         (25, "noble-ucm:///main/math.add?style=python".to_string()),
         (26, "noble-ucm:///nonexistent/math.add".to_string()),
         (27, "noble-ucm:///main/does.not.exist".to_string()),
@@ -2029,7 +2102,9 @@ fn lsp_test14_virtual_document_projection_and_fail_closed_controls() {
         "method": "noble/virtualDocument",
         "params": { "uri": 123 }
     })));
-    input.extend(frame_json(&json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown" })));
+    input.extend(frame_json(
+        &json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown" }),
+    ));
     input.extend(frame_json(&json!({ "jsonrpc": "2.0", "method": "exit" })));
 
     let mut reader = BufReader::new(Cursor::new(input));
@@ -2056,7 +2131,10 @@ fn lsp_test14_virtual_document_projection_and_fail_closed_controls() {
     assert_eq!(v_nssa["nonAuthoritativeView"], true);
     assert_eq!(v_nssa["execution_admitted"], false);
     assert!(
-        v_nssa["text"].as_str().expect("nssa text").contains("i64.add"),
+        v_nssa["text"]
+            .as_str()
+            .expect("nssa text")
+            .contains("i64.add"),
         "projected nssa missing i64.add: {}",
         v_nssa["text"]
     );
@@ -2116,7 +2194,9 @@ fn lsp_test14_virtual_document_projection_and_fail_closed_controls() {
         "method": "noble/virtualDocument",
         "params": { "uri": "noble-ucm:///main/math.add?style=rust" }
     })));
-    tamper_in.extend(frame_json(&json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown" })));
+    tamper_in.extend(frame_json(
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown" }),
+    ));
     tamper_in.extend(frame_json(&json!({ "jsonrpc": "2.0", "method": "exit" })));
 
     let mut reader = BufReader::new(Cursor::new(tamper_in));
@@ -2125,7 +2205,10 @@ fn lsp_test14_virtual_document_projection_and_fail_closed_controls() {
         .expect("tamper session returns RPC error");
     let t_frames = parse_lsp_frames(&output);
     let t_resp = t_frames.iter().find(|f| f["id"] == 2).expect("tamper resp");
-    assert_eq!(t_resp["error"]["code"], -32603, "expected -32603: {t_resp:?}");
+    assert_eq!(
+        t_resp["error"]["code"], -32603,
+        "expected -32603: {t_resp:?}"
+    );
     assert_eq!(t_resp["error"]["data"]["error_code"], E_NUCM_REMOTE_TAMPER);
 }
 
@@ -2291,19 +2374,17 @@ fn add(%a: i64, %b: i64) -> i64 {
             }
         }
     })));
-    input.extend(frame_json(&json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown" })));
+    input.extend(frame_json(
+        &json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown" }),
+    ));
     input.extend(frame_json(&json!({ "jsonrpc": "2.0", "method": "exit" })));
 
     let mut reader = BufReader::new(Cursor::new(input));
     let mut output = Vec::new();
-    run_lsp_session(&mut reader, &mut output, &store_dir, "main")
-        .expect("inlayHint session ok");
+    run_lsp_session(&mut reader, &mut output, &store_dir, "main").expect("inlayHint session ok");
     let frames = parse_lsp_frames(&output);
 
-    let full_hints = frames
-        .iter()
-        .find(|f| f["id"] == 10)
-        .expect("full hints")["result"]
+    let full_hints = frames.iter().find(|f| f["id"] == 10).expect("full hints")["result"]
         .as_array()
         .expect("arr");
     assert_eq!(full_hints.len(), 3, "expected 3 hints: {full_hints:?}");
@@ -2333,37 +2414,40 @@ fn add(%a: i64, %b: i64) -> i64 {
     assert_eq!(full_hints[2]["position"]["line"], 1);
     assert_eq!(full_hints[2]["kind"], 1);
     let fn_label = full_hints[2]["label"].as_str().expect("fn label");
-    assert!(fn_label.contains(&format!("#{add_root8}")), "missing root8: {fn_label}");
+    assert!(
+        fn_label.contains(&format!("#{add_root8}")),
+        "missing root8: {fn_label}"
+    );
     assert!(fn_label.contains("arity=2"), "missing arity: {fn_label}");
     assert!(fn_label.contains("effect=PURE"), "missing PURE: {fn_label}");
-    assert!(fn_label.contains("math.add"), "missing stored path: {fn_label}");
+    assert!(
+        fn_label.contains("math.add"),
+        "missing stored path: {fn_label}"
+    );
     assert!(
         fn_label.contains("pareto=[x86_64-baseline]"),
         "missing Pareto hint on ExactHash: {fn_label}"
     );
 
     // Range-restricted (line 0 only)
-    let line0_hints = frames
-        .iter()
-        .find(|f| f["id"] == 11)
-        .expect("line0 hints")["result"]
+    let line0_hints = frames.iter().find(|f| f["id"] == 11).expect("line0 hints")["result"]
         .as_array()
         .expect("arr");
     assert_eq!(line0_hints.len(), 2, "only line 0 hints: {line0_hints:?}");
     assert!(line0_hints.iter().all(|h| h["position"]["line"] == 0));
 
     // Divergent buffer -> NO Pareto hint!
-    let div_hints = frames
-        .iter()
-        .find(|f| f["id"] == 12)
-        .expect("div hints")["result"]
+    let div_hints = frames.iter().find(|f| f["id"] == 12).expect("div hints")["result"]
         .as_array()
         .expect("arr");
     assert_eq!(div_hints.len(), 1, "expected 1 fn hint: {div_hints:?}");
     let div_lbl = div_hints[0]["label"].as_str().expect("div label");
     assert!(div_lbl.contains("arity=2"), "missing arity: {div_lbl}");
     assert!(div_lbl.contains("effect=PURE"), "missing PURE: {div_lbl}");
-    assert!(div_lbl.contains("uncommitted"), "must mark uncommitted: {div_lbl}");
+    assert!(
+        div_lbl.contains("uncommitted"),
+        "must mark uncommitted: {div_lbl}"
+    );
     assert!(
         !div_lbl.contains("pareto") && !div_lbl.contains("x86_64-baseline"),
         "must NEVER attach Pareto hint to NameMatchDivergentHash: {div_lbl}"
@@ -2457,88 +2541,174 @@ fn add_v1(%a: i64, %b: i64) -> i64 {
             }
         })));
     }
-    input.extend(frame_json(&json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown" })));
+    input.extend(frame_json(
+        &json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown" }),
+    ));
     input.extend(frame_json(&json!({ "jsonrpc": "2.0", "method": "exit" })));
 
     let mut reader = BufReader::new(Cursor::new(input));
     let mut output = Vec::new();
-    run_lsp_session(&mut reader, &mut output, &store_dir, "main")
-        .expect("codeAction session ok");
+    run_lsp_session(&mut reader, &mut output, &store_dir, "main").expect("codeAction session ok");
     let frames = parse_lsp_frames(&output);
 
-    // 1. ExactHash with 1 caller + spec_id -> 4 structured actions
-    let exact_acts = frames
-        .iter()
-        .find(|f| f["id"] == 10)
-        .expect("exact acts")["result"]
+    // 1. ExactHash with 1 caller + spec_id -> 5 structured actions (incl. zero-cost rename preview)
+    let exact_acts = frames.iter().find(|f| f["id"] == 10).expect("exact acts")["result"]
         .as_array()
         .expect("arr");
-    assert_eq!(exact_acts.len(), 4, "expected 4 exact actions: {exact_acts:?}");
+    assert_eq!(
+        exact_acts.len(),
+        5,
+        "expected 5 exact actions: {exact_acts:?}"
+    );
     assert!(exact_acts.len() <= MAX_LSP_CODE_ACTIONS);
-    assert_eq!(exact_acts[0]["title"], "Noble UCM: Open projected Rust view");
-    assert_eq!(exact_acts[0]["command"]["command"], "noble.ucm.openVirtualDocument");
+    assert_eq!(
+        exact_acts[0]["title"],
+        "Noble UCM: Open projected Rust view"
+    );
+    assert_eq!(
+        exact_acts[0]["command"]["command"],
+        "noble.ucm.openVirtualDocument"
+    );
     assert_eq!(
         exact_acts[0]["command"]["arguments"][0],
         format!("noble-ucm:///main/math.add_v1#{add_root16}?style=rust")
     );
     assert_eq!(exact_acts[1]["title"], "Noble UCM: Open projected C view");
-    assert_eq!(exact_acts[1]["command"]["command"], "noble.ucm.openVirtualDocument");
+    assert_eq!(
+        exact_acts[1]["command"]["command"],
+        "noble.ucm.openVirtualDocument"
+    );
     assert_eq!(
         exact_acts[1]["command"]["arguments"][0],
         format!("noble-ucm:///main/math.add_v1#{add_root16}?style=c")
     );
-    assert_eq!(exact_acts[2]["title"], "Noble UCM: Propagate to 1 caller(s)");
-    assert_eq!(exact_acts[2]["command"]["command"], "noble.ucm.propagateTerm");
+    assert_eq!(
+        exact_acts[2]["title"],
+        "Noble UCM: Propagate to 1 caller(s)"
+    );
+    assert_eq!(
+        exact_acts[2]["command"]["command"],
+        "noble.ucm.propagateTerm"
+    );
     assert_eq!(exact_acts[2]["command"]["arguments"][0]["branch"], "main");
-    assert_eq!(exact_acts[2]["command"]["arguments"][0]["path"], "math.add_v1");
-    assert_eq!(exact_acts[2]["command"]["arguments"][0]["dag_root"], add_root);
-    assert_eq!(exact_acts[2]["command"]["arguments"][0]["affected_callers"], 1);
-    assert_eq!(exact_acts[2]["command"]["arguments"][0]["execution_admitted"], false);
-    assert_eq!(exact_acts[3]["title"], "Noble UCM: Resolve Pareto ISA frontier");
-    assert_eq!(exact_acts[3]["command"]["command"], "noble.ucm.resolvePareto");
-    assert_eq!(exact_acts[3]["command"]["arguments"][0]["spec_id"], spec_hex);
-    assert_eq!(exact_acts[3]["command"]["arguments"][0]["execution_admitted"], false);
+    assert_eq!(
+        exact_acts[2]["command"]["arguments"][0]["path"],
+        "math.add_v1"
+    );
+    assert_eq!(
+        exact_acts[2]["command"]["arguments"][0]["dag_root"],
+        add_root
+    );
+    assert_eq!(
+        exact_acts[2]["command"]["arguments"][0]["affected_callers"],
+        1
+    );
+    assert_eq!(
+        exact_acts[2]["command"]["arguments"][0]["execution_admitted"],
+        false
+    );
+    assert_eq!(
+        exact_acts[3]["title"],
+        "Noble UCM: Resolve Pareto ISA frontier"
+    );
+    assert_eq!(
+        exact_acts[3]["command"]["command"],
+        "noble.ucm.resolvePareto"
+    );
+    assert_eq!(
+        exact_acts[3]["command"]["arguments"][0]["spec_id"],
+        spec_hex
+    );
+    assert_eq!(
+        exact_acts[3]["command"]["arguments"][0]["execution_admitted"],
+        false
+    );
+    assert_eq!(exact_acts[4]["kind"], "refactor.rewrite");
+    assert_eq!(exact_acts[4]["command"]["command"], "noble.ucm.moveTerm");
+    assert_eq!(
+        exact_acts[4]["command"]["arguments"][0]["old_path"],
+        "math.add_v1"
+    );
+    assert_eq!(
+        exact_acts[4]["command"]["arguments"][0]["zero_cost_hash_preserved"],
+        true
+    );
+    assert_eq!(
+        exact_acts[4]["command"]["arguments"][0]["proposal_only"],
+        true
+    );
+    assert_eq!(
+        exact_acts[4]["command"]["arguments"][0]["execution_admitted"],
+        false
+    );
 
-    // Filtered by context.only = ["refactor"] -> only propagateTerm
-    let filtered_acts = frames
-        .iter()
-        .find(|f| f["id"] == 11)
-        .expect("filtered")["result"]
+    // Filtered by context.only = ["refactor"] -> propagateTerm + moveTerm (refactor.rewrite)
+    let filtered_acts = frames.iter().find(|f| f["id"] == 11).expect("filtered")["result"]
         .as_array()
         .expect("arr");
-    assert_eq!(filtered_acts.len(), 1);
-    assert_eq!(filtered_acts[0]["command"]["command"], "noble.ucm.propagateTerm");
+    assert_eq!(filtered_acts.len(), 2);
+    assert_eq!(
+        filtered_acts[0]["command"]["command"],
+        "noble.ucm.propagateTerm"
+    );
+    assert_eq!(filtered_acts[1]["command"]["command"], "noble.ucm.moveTerm");
 
-    // 2. NameMatchDivergentHash -> updateTerm
-    let div_acts = frames
-        .iter()
-        .find(|f| f["id"] == 12)
-        .expect("div acts")["result"]
+    // 2. NameMatchDivergentHash -> updateTerm + patchPreview
+    let div_acts = frames.iter().find(|f| f["id"] == 12).expect("div acts")["result"]
         .as_array()
         .expect("arr");
-    assert_eq!(div_acts.len(), 1, "expected 1 divergent action: {div_acts:?}");
+    assert_eq!(
+        div_acts.len(),
+        2,
+        "expected 2 divergent actions: {div_acts:?}"
+    );
     assert_eq!(
         div_acts[0]["title"],
         "Noble UCM: Update `math.add_v1` in store (hash diverged)"
     );
     assert_eq!(div_acts[0]["command"]["command"], "noble.ucm.updateTerm");
-    assert_eq!(div_acts[0]["command"]["arguments"][0]["path"], "math.add_v1");
-    assert_eq!(div_acts[0]["command"]["arguments"][0]["old_dag_root"], add_root);
-    assert_ne!(div_acts[0]["command"]["arguments"][0]["new_dag_root"], add_root);
-    assert_eq!(div_acts[0]["command"]["arguments"][0]["execution_admitted"], false);
+    assert_eq!(
+        div_acts[0]["command"]["arguments"][0]["path"],
+        "math.add_v1"
+    );
+    assert_eq!(
+        div_acts[0]["command"]["arguments"][0]["old_dag_root"],
+        add_root
+    );
+    assert_ne!(
+        div_acts[0]["command"]["arguments"][0]["new_dag_root"],
+        add_root
+    );
+    assert_eq!(
+        div_acts[0]["command"]["arguments"][0]["execution_admitted"],
+        false
+    );
+    assert_eq!(div_acts[1]["kind"], "refactor.rewrite");
+    assert_eq!(div_acts[1]["command"]["command"], "noble.ucm.patchPreview");
+    assert_eq!(
+        div_acts[1]["command"]["arguments"][0]["proposal_only"],
+        true
+    );
+    assert_eq!(
+        div_acts[1]["command"]["arguments"][0]["execution_admitted"],
+        false
+    );
 
     // 3. Brand-new uncommitted .nssa -> addTerm
-    let new_acts = frames
-        .iter()
-        .find(|f| f["id"] == 13)
-        .expect("new acts")["result"]
+    let new_acts = frames.iter().find(|f| f["id"] == 13).expect("new acts")["result"]
         .as_array()
         .expect("arr");
     assert_eq!(new_acts.len(), 1, "expected 1 add action: {new_acts:?}");
     assert_eq!(new_acts[0]["title"], "Noble UCM: Add `xor_pair` to store");
     assert_eq!(new_acts[0]["command"]["command"], "noble.ucm.addTerm");
-    assert_eq!(new_acts[0]["command"]["arguments"][0]["suggested_path"], "xor_pair");
-    assert_eq!(new_acts[0]["command"]["arguments"][0]["execution_admitted"], false);
+    assert_eq!(
+        new_acts[0]["command"]["arguments"][0]["suggested_path"],
+        "xor_pair"
+    );
+    assert_eq!(
+        new_acts[0]["command"]["arguments"][0]["execution_admitted"],
+        false
+    );
 
     // Tamper branch snapshot blob -> codeAction MUST fail closed with -32603!
     let head_hex = fs::read_to_string(store_dir.join("ucm-branches").join("main.head"))
@@ -2571,7 +2741,9 @@ fn add_v1(%a: i64, %b: i64) -> i64 {
             "context": { "diagnostics": [] }
         }
     })));
-    tamper_in.extend(frame_json(&json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown" })));
+    tamper_in.extend(frame_json(
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown" }),
+    ));
     tamper_in.extend(frame_json(&json!({ "jsonrpc": "2.0", "method": "exit" })));
 
     let mut reader = BufReader::new(Cursor::new(tamper_in));
@@ -2580,7 +2752,10 @@ fn add_v1(%a: i64, %b: i64) -> i64 {
         .expect("tamper codeAction session handles RPC error");
     let t_frames = parse_lsp_frames(&output);
     let t_resp = t_frames.iter().find(|f| f["id"] == 2).expect("tamper resp");
-    assert_eq!(t_resp["error"]["code"], -32603, "expected -32603: {t_resp:?}");
+    assert_eq!(
+        t_resp["error"]["code"], -32603,
+        "expected -32603: {t_resp:?}"
+    );
     assert_eq!(t_resp["error"]["data"]["error_code"], E_NUCM_REMOTE_TAMPER);
 }
 
@@ -2663,7 +2838,10 @@ fn lsp_test17_lifecycle_enforcement_for_virtual_doc_inlay_hint_and_code_action()
         );
     }
     for post_id in [21, 22, 23] {
-        let resp = frames.iter().find(|f| f["id"] == post_id).expect("post resp");
+        let resp = frames
+            .iter()
+            .find(|f| f["id"] == post_id)
+            .expect("post resp");
         assert_eq!(
             resp["error"]["code"], -32600,
             "post-shutdown id={post_id} must return -32600: {resp:?}"
@@ -2752,13 +2930,14 @@ fn zero_u8(buf.u8 %dst, %n: i64) -> i64 {
             "range": range_full
         }
     })));
-    input.extend(frame_json(&json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown" })));
+    input.extend(frame_json(
+        &json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown" }),
+    ));
     input.extend(frame_json(&json!({ "jsonrpc": "2.0", "method": "exit" })));
 
     let mut reader = BufReader::new(Cursor::new(input));
     let mut output = Vec::new();
-    run_lsp_session(&mut reader, &mut output, &store_dir, "main")
-        .expect("effects session ok");
+    run_lsp_session(&mut reader, &mut output, &store_dir, "main").expect("effects session ok");
     let frames = parse_lsp_frames(&output);
 
     let r_lbl = frames.iter().find(|f| f["id"] == 10).expect("mem_r")["result"][0]["label"]
@@ -2813,11 +2992,8 @@ fn lsp_test19_inlay_hint_character_range_and_bounded_hash_scan() {
     let xor_root12 = &xor_res["dag_root"].as_str().expect("xor root")[..12];
 
     let line0 = format!("// ref #{add_root12} and #{xor_root12}");
-    let first_end = line0
-        .find(&format!("#{add_root12}"))
-        .expect("first hash")
-        + 1
-        + add_root12.len();
+    let first_end =
+        line0.find(&format!("#{add_root12}")).expect("first hash") + 1 + add_root12.len();
     let fn_line = NSSA_ADD_VALID.lines().next().expect("fn line");
     let doc_text = format!("{line0}\n{NSSA_ADD_VALID}");
 
@@ -2956,7 +3132,9 @@ fn lsp_test19_inlay_hint_character_range_and_bounded_hash_scan() {
             }
         }
     })));
-    input.extend(frame_json(&json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown" })));
+    input.extend(frame_json(
+        &json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown" }),
+    ));
     input.extend(frame_json(&json!({ "jsonrpc": "2.0", "method": "exit" })));
 
     let start = std::time::Instant::now();
@@ -2975,7 +3153,11 @@ fn lsp_test19_inlay_hint_character_range_and_bounded_hash_scan() {
     let r10 = frames.iter().find(|f| f["id"] == 10).expect("id 10")["result"]
         .as_array()
         .expect("arr");
-    assert_eq!(r10.len(), 2, "(0,0)..(1,0) must exclude line 1 fn hint: {r10:?}");
+    assert_eq!(
+        r10.len(),
+        2,
+        "(0,0)..(1,0) must exclude line 1 fn hint: {r10:?}"
+    );
     assert!(r10.iter().all(|h| h["position"]["line"] == 0));
 
     let r11 = frames.iter().find(|f| f["id"] == 11).expect("id 11")["result"]
@@ -2986,7 +3168,11 @@ fn lsp_test19_inlay_hint_character_range_and_bounded_hash_scan() {
     let r12 = frames.iter().find(|f| f["id"] == 12).expect("id 12")["result"]
         .as_array()
         .expect("arr");
-    assert_eq!(r12.len(), 1, "(0,0)..(0,first_end) must return only first hint: {r12:?}");
+    assert_eq!(
+        r12.len(),
+        1,
+        "(0,0)..(0,first_end) must return only first hint: {r12:?}"
+    );
     assert!(r12[0]["label"].as_str().expect("lbl").contains("math.add"));
 
     let r13 = frames.iter().find(|f| f["id"] == 13).expect("id 13")["result"]
@@ -3005,12 +3191,19 @@ fn lsp_test19_inlay_hint_character_range_and_bounded_hash_scan() {
     let r14 = frames.iter().find(|f| f["id"] == 14).expect("id 14")["result"]
         .as_array()
         .expect("arr");
-    assert!(r14.is_empty(), "(1,0)..(1,5) must exclude line 1 fn hint: {r14:?}");
+    assert!(
+        r14.is_empty(),
+        "(1,0)..(1,5) must exclude line 1 fn hint: {r14:?}"
+    );
 
     let r15 = frames.iter().find(|f| f["id"] == 15).expect("id 15")["result"]
         .as_array()
         .expect("arr");
-    assert_eq!(r15.len(), 1, "(1,0)..(1,fn_len) must include fn hint: {r15:?}");
+    assert_eq!(
+        r15.len(),
+        1,
+        "(1,0)..(1,fn_len) must include fn hint: {r15:?}"
+    );
     assert_eq!(r15[0]["position"]["line"], 1);
 
     let r16 = frames.iter().find(|f| f["id"] == 16).expect("id 16")["result"]
@@ -3155,7 +3348,9 @@ fn lsp_test20_code_action_only_bounds_and_virtual_doc_query_before_uppercase_has
         "method": "noble/virtualDocument",
         "params": { "uri": format!("noble-ucm:///main/math.add?style=rust#{wrong_upper}") }
     })));
-    input.extend(frame_json(&json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown" })));
+    input.extend(frame_json(
+        &json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown" }),
+    ));
     input.extend(frame_json(&json!({ "jsonrpc": "2.0", "method": "exit" })));
 
     let mut reader = BufReader::new(Cursor::new(input));
@@ -3172,7 +3367,10 @@ fn lsp_test20_code_action_only_bounds_and_virtual_doc_query_before_uppercase_has
         "64 only kinds must be accepted"
     );
     let r11 = frames.iter().find(|f| f["id"] == 11).expect("id 11");
-    assert_eq!(r11["error"]["code"], -32602, "65 only kinds must fail closed: {r11:?}");
+    assert_eq!(
+        r11["error"]["code"], -32602,
+        "65 only kinds must fail closed: {r11:?}"
+    );
     assert_eq!(r11["error"]["data"]["error_code"], E_NUCM_LSP_PROTOCOL);
 
     assert!(
@@ -3180,7 +3378,10 @@ fn lsp_test20_code_action_only_bounds_and_virtual_doc_query_before_uppercase_has
         "128-byte kind must be accepted"
     );
     let r13 = frames.iter().find(|f| f["id"] == 13).expect("id 13");
-    assert_eq!(r13["error"]["code"], -32602, "129-byte kind must fail closed: {r13:?}");
+    assert_eq!(
+        r13["error"]["code"], -32602,
+        "129-byte kind must fail closed: {r13:?}"
+    );
     assert_eq!(r13["error"]["data"]["error_code"], E_NUCM_LSP_PROTOCOL);
 
     for req_id in [20, 21] {
@@ -3203,5 +3404,543 @@ fn lsp_test20_code_action_only_bounds_and_virtual_doc_query_before_uppercase_has
     assert_eq!(
         r22["error"]["code"], -32602,
         "mismatched uppercase hash after query must fail closed: {r22:?}"
+    );
+}
+
+fn build_structural_npkg_for_isa(
+    spec_id: &Blake3Hex32,
+    isa: NpkgCoreIsaProfile,
+    tag: &str,
+) -> Vec<u8> {
+    let (e_machine, code): (u16, Vec<u8>) = match isa {
+        NpkgCoreIsaProfile::Aarch64Neon => (183, vec![0xc0, 0x03, 0x5f, 0xd6]),
+        NpkgCoreIsaProfile::Riscv64 => (243, vec![0x67, 0x80, 0x00, 0x00]),
+        _ => (62, vec![0x90, 0x90, 0x90, 0xc3]),
+    };
+    let text_off = 4096usize;
+    let mut elf = vec![0u8; text_off + code.len()];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2;
+    elf[5] = 1;
+    elf[6] = 1;
+    elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+    elf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[24..32].copy_from_slice(&(text_off as u64).to_le_bytes());
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    elf[56..58].copy_from_slice(&2u16.to_le_bytes());
+    let p0 = 64usize;
+    elf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
+    elf[p0 + 4..p0 + 8].copy_from_slice(&4u32.to_le_bytes());
+    elf[p0 + 32..p0 + 40].copy_from_slice(&176u64.to_le_bytes());
+    elf[p0 + 40..p0 + 48].copy_from_slice(&176u64.to_le_bytes());
+    elf[p0 + 48..p0 + 56].copy_from_slice(&4096u64.to_le_bytes());
+    let p1 = p0 + 56;
+    let clen = code.len() as u64;
+    elf[p1..p1 + 4].copy_from_slice(&1u32.to_le_bytes());
+    elf[p1 + 4..p1 + 8].copy_from_slice(&5u32.to_le_bytes());
+    elf[p1 + 8..p1 + 16].copy_from_slice(&(text_off as u64).to_le_bytes());
+    elf[p1 + 16..p1 + 24].copy_from_slice(&(text_off as u64).to_le_bytes());
+    elf[p1 + 24..p1 + 32].copy_from_slice(&(text_off as u64).to_le_bytes());
+    elf[p1 + 32..p1 + 40].copy_from_slice(&clen.to_le_bytes());
+    elf[p1 + 40..p1 + 48].copy_from_slice(&clen.to_le_bytes());
+    elf[p1 + 48..p1 + 56].copy_from_slice(&4096u64.to_le_bytes());
+    elf[text_off..text_off + code.len()].copy_from_slice(&code);
+
+    let contract = *Blake3Hex32::of_bytes(format!("contract:{tag}").as_bytes()).as_bytes();
+    let abi = *Blake3Hex32::of_bytes(format!("abi:{tag}").as_bytes()).as_bytes();
+    let target_root = format!("Noble.Lsp.{tag}");
+    let nld1 = build_minimal_nld1_delta(&target_root);
+    let sym = NpkgV3BuildSymbol {
+        name: "noble_lsp_fn",
+        exec_offset: 0,
+        size_bytes: code.len() as u32,
+        stack_bound_bytes: 16,
+        isa_profile: isa,
+        spec_id: *spec_id.as_bytes(),
+        target_root: &target_root,
+        nld1_bytes: &nld1,
+    };
+    build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: *spec_id.as_bytes(),
+        contract_id: contract,
+        abi_id: abi,
+        metadata_bytes: tag.as_bytes(),
+        exec_text_bytes: &code,
+        payload_bytes: &elf,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &[sym],
+    })
+    .expect("build structural .npkg v3 for isa")
+}
+
+#[test]
+fn lsp_test21_live_npc1_badge_transition_did_save_and_multi_isa_pareto() {
+    let dir = TempDirGuard::create("npc1_badge_did_save");
+    let store_dir = dir.path().join("store");
+    let store_s = store_dir.to_str().expect("utf8");
+    let add_path = dir.path().join("add.nssa");
+    fs::write(&add_path, NSSA_ADD_VALID).expect("write add");
+
+    let spec_hex = "d".repeat(64);
+    let spec_id = Blake3Hex32::parse_hex(&spec_hex).expect("spec_id");
+
+    let _ = run_ucm_json_cmd(&["init", "--store", store_s, "--json"]);
+    let add_res = run_ucm_json_cmd(&[
+        "add",
+        add_path.to_str().expect("utf8"),
+        "--as",
+        "math.add",
+        "--store",
+        store_s,
+        "--spec-id",
+        &spec_hex,
+        "--json",
+    ]);
+    let add_root = add_res["dag_root"].as_str().expect("dag_root").to_string();
+    let _ = run_ucm_json_cmd(&[
+        "alias", "math.add", "math.sum", "--store", store_s, "--json",
+    ]);
+
+    // Populate multi-ISA Pareto frontier (x86_64-baseline, aarch64-neon, riscv64)
+    let mut store = LocalOfflineStore::open(store_dir.clone()).expect("open store");
+    let mut pareto_table = ParetoFrontierTable::empty();
+    for (isa, tag, steps) in [
+        (NpkgCoreIsaProfile::X86_64Baseline, "x86_multi", 10u64),
+        (NpkgCoreIsaProfile::Aarch64Neon, "a64_multi", 12u64),
+        (NpkgCoreIsaProfile::Riscv64, "rv64_multi", 14u64),
+    ] {
+        let npkg_bytes = build_structural_npkg_for_isa(&spec_id, isa, tag);
+        let npkg_digest = Blake3Hex32::of_bytes(&npkg_bytes);
+        store
+            .put_blob_verified(&npkg_digest, &npkg_bytes)
+            .expect("put npkg");
+        let proof_view =
+            noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes(&npkg_bytes)
+                .expect("verify structural");
+        let proof_digest = Blake3Hex32::from_bytes(*proof_view.proof_table_blake3());
+        store
+            .put_blob_verified(&proof_digest, proof_view.proof_table_slice())
+            .expect("put proof table");
+        let abi_id = Blake3Hex32::from_bytes(*proof_view.abi_id());
+        let pe0 = &proof_view.proof_entries()[0];
+        let nld1_b3 = Blake3Hex32::from_bytes(*pe0.nld1_blake3());
+        store
+            .put_blob_verified(&nld1_b3, pe0.nld1_slice())
+            .expect("put nld1 proof blob");
+        let cand = ParetoCandidate::from_npkg_v3_entry_unadmitted(
+            &npkg_bytes,
+            isa,
+            &spec_id,
+            &abi_id,
+            &nld1_b3,
+            ParetoCandidateMetrics {
+                step_bound: steps,
+                ct_level: 2,
+                dep_cut_mask: 0,
+            },
+        )
+        .expect("pareto cand");
+        let _ = pareto_table
+            .insert_candidate_unadmitted(&mut store, cand)
+            .expect("insert pareto");
+    }
+    let world_snap = commit_world_root(
+        &mut store,
+        WorldRootCommitInput::genesis(None, pareto_table.root().cloned(), None, None),
+    )
+    .expect("commit world root");
+    let world_ref = AtomicWorldRootRef::open(store_dir.clone()).expect("open world root");
+    world_ref.swap_atomic(&world_snap).expect("swap world root");
+
+    let run_probe = |store_dir: &Path| -> (Value, String) {
+        let mut inp = Vec::new();
+        inp.extend(frame_json(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}
+        })));
+        inp.extend(frame_json(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": "file:///work/add.nssa",
+                    "version": 1,
+                    "text": NSSA_ADD_VALID
+                }
+            }
+        })));
+        inp.extend(frame_json(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didSave",
+            "params": {
+                "textDocument": { "uri": "file:///work/add.nssa" },
+                "text": NSSA_ADD_VALID
+            }
+        })));
+        inp.extend(frame_json(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "textDocument/hover",
+            "params": {
+                "textDocument": { "uri": "file:///work/add.nssa" },
+                "position": { "line": 0, "character": 4 }
+            }
+        })));
+        inp.extend(frame_json(
+            &json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown" }),
+        ));
+        inp.extend(frame_json(&json!({ "jsonrpc": "2.0", "method": "exit" })));
+        let mut reader = BufReader::new(Cursor::new(inp));
+        let mut out = Vec::new();
+        run_lsp_session(&mut reader, &mut out, store_dir, "main").expect("probe session ok");
+        let frames = parse_lsp_frames(&out);
+        let save_diags = frames
+            .iter()
+            .filter(|f| f["method"] == "textDocument/publishDiagnostics")
+            .nth(1)
+            .expect("didSave publishDiagnostics")["params"]["diagnostics"]
+            .clone();
+        let hover_md = frames.iter().find(|f| f["id"] == 10).expect("hover")["result"]["contents"]
+            ["value"]
+            .as_str()
+            .expect("hover md")
+            .to_string();
+        (save_diags, hover_md)
+    };
+
+    // 1. Before `noble ucm test`: both didSave diagnostic and hover report `[Unproved]`!
+    let (diags_before, hover_before) = run_probe(&store_dir);
+    assert_eq!(diags_before.as_array().expect("arr").len(), 1);
+    assert_eq!(diags_before[0]["severity"], 4);
+    assert_eq!(diags_before[0]["code"], "noble.ucm.cacheStatus");
+    let before_msg = diags_before[0]["message"].as_str().expect("msg");
+    assert!(
+        before_msg.contains("[Unproved]"),
+        "expected [Unproved]: {before_msg}"
+    );
+    assert!(
+        before_msg.contains("execution_admitted=false"),
+        "missing execution_admitted: {before_msg}"
+    );
+
+    assert!(
+        hover_before.contains("[Unproved]"),
+        "hover before: {hover_before}"
+    );
+    assert!(
+        hover_before.contains(&format!("#{add_root}")),
+        "hover dag_root: {hover_before}"
+    );
+    assert!(
+        hover_before.contains("math.sum"),
+        "hover aliases: {hover_before}"
+    );
+    assert!(
+        hover_before.contains("effects**: `pure`"),
+        "hover effects: {hover_before}"
+    );
+    assert!(
+        hover_before.contains("world_ownership=`linear-world`"),
+        "hover world ownership: {hover_before}"
+    );
+    assert!(
+        hover_before.contains("x86_64-baseline"),
+        "hover x86_64: {hover_before}"
+    );
+    assert!(
+        hover_before.contains("aarch64-neon"),
+        "hover aarch64: {hover_before}"
+    );
+    assert!(
+        hover_before.contains("riscv64-lp64"),
+        "hover riscv64-lp64: {hover_before}"
+    );
+    assert!(
+        hover_before.contains("steps=`10`"),
+        "hover step bound: {hover_before}"
+    );
+    assert!(
+        hover_before.contains("stack=`16B`"),
+        "hover stack bound: {hover_before}"
+    );
+    assert!(
+        hover_before.contains("execution_admitted**: `false`"),
+        "hover execution_admitted: {hover_before}"
+    );
+
+    // 2. Run `noble ucm test math.add --args 20,22` -> populates NPC1 PureTest cache!
+    let test_res = run_ucm_json_cmd(&[
+        "test", "math.add", "--store", store_s, "--args", "20,22", "--json",
+    ]);
+    assert_eq!(test_res["return_value"], 42);
+
+    // 3. After `noble ucm test`: didSave and hover live-refresh to `[PureTest Cached]`!
+    let (diags_after, hover_after) = run_probe(&store_dir);
+    assert_eq!(diags_after.as_array().expect("arr").len(), 1);
+    assert_eq!(diags_after[0]["severity"], 4);
+    let after_msg = diags_after[0]["message"].as_str().expect("msg");
+    assert!(
+        after_msg.contains("[PureTest Cached]"),
+        "expected [PureTest Cached] on didSave refresh: {after_msg}"
+    );
+    assert!(
+        hover_after.contains("[PureTest Cached]"),
+        "expected [PureTest Cached] on hover: {hover_after}"
+    );
+    assert!(
+        hover_after.contains("pure_tests=1"),
+        "expected pure_tests=1 on hover: {hover_after}"
+    );
+
+    // 4. Tamper NPC1 proof-cache root blob -> didSave publishes fail-closed severity=1 error!
+    let cache_root_hex = fs::read_to_string(store_dir.join("ucm-proof-cache.root"))
+        .expect("read cache root")
+        .trim()
+        .to_string();
+    let cache_blob_path = store_dir
+        .join("blobs")
+        .join(&cache_root_hex[0..2])
+        .join(&cache_root_hex[2..4])
+        .join(format!("{cache_root_hex}.blob"));
+    let mut corrupt = fs::read(&cache_blob_path).expect("read cache blob");
+    corrupt[0] ^= 0xff;
+    fs::write(&cache_blob_path, &corrupt).expect("write tampered cache blob");
+
+    let mut tamper_in = Vec::new();
+    tamper_in.extend(frame_json(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}
+    })));
+    tamper_in.extend(frame_json(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didSave",
+        "params": {
+            "textDocument": { "uri": "file:///work/add.nssa" },
+            "text": NSSA_ADD_VALID
+        }
+    })));
+    tamper_in.extend(frame_json(
+        &json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown" }),
+    ));
+    tamper_in.extend(frame_json(&json!({ "jsonrpc": "2.0", "method": "exit" })));
+    let mut reader = BufReader::new(Cursor::new(tamper_in));
+    let mut out = Vec::new();
+    run_lsp_session(&mut reader, &mut out, &store_dir, "main").expect("tamper session ok");
+    let frames = parse_lsp_frames(&out);
+    let tamper_diags = frames
+        .iter()
+        .find(|f| f["method"] == "textDocument/publishDiagnostics")
+        .expect("tamper diag")["params"]["diagnostics"]
+        .as_array()
+        .expect("arr");
+    assert_eq!(tamper_diags.len(), 1);
+    assert_eq!(
+        tamper_diags[0]["severity"], 1,
+        "tampered NPC1 must emit error: {tamper_diags:?}"
+    );
+}
+
+#[test]
+fn lsp_test22_definition_ambiguous_fail_closed_and_rename_preview() {
+    let dir = TempDirGuard::create("def_ambig_and_rename");
+    let store_dir = dir.path().join("store");
+    let store_s = store_dir.to_str().expect("utf8");
+    let _ = run_ucm_json_cmd(&["init", "--store", store_s, "--json"]);
+
+    let mut by_nibble: BTreeMap<char, (String, String)> = BTreeMap::new();
+    let mut collision: Option<(char, String, String, String)> = None;
+    for idx in 0..32u64 {
+        let src = format!(
+            "fn f_{idx}(%a: i64) -> i64 {{\n  %c = const {idx}\n  %r = i64.add %a, %c\n  ret %r\n}}\n"
+        );
+        let fpath = dir.path().join(format!("f_{idx}.nssa"));
+        fs::write(&fpath, &src).expect("write");
+        let tpath = format!("pkg.f_{idx}");
+        let res = run_ucm_json_cmd(&[
+            "add",
+            fpath.to_str().expect("utf8"),
+            "--as",
+            &tpath,
+            "--store",
+            store_s,
+            "--json",
+        ]);
+        let root = res["dag_root"].as_str().expect("root").to_string();
+        let nib = root.chars().next().expect("nibble");
+        if let Some((prev_path, prev_root)) = by_nibble.get(&nib) {
+            collision = Some((nib, prev_path.clone(), prev_root.clone(), tpath));
+            break;
+        }
+        by_nibble.insert(nib, (tpath, root));
+    }
+    let (nibble, path_a, root_a, path_b) = collision.expect("pigeonhole collision");
+    let head_before = fs::read_to_string(store_dir.join("ucm-branches").join("main.head"))
+        .expect("read head before");
+
+    let doc_text = format!("// refs: {path_a} #{root_a} #{nibble}\n");
+    let path_col = doc_text.find(&path_a).expect("path col");
+    let full_hash_col = doc_text.find(&format!("#{root_a}")).expect("full hash col");
+    let ambig_col = doc_text.rfind(&format!("#{nibble}")).expect("ambig col");
+
+    let mut input = Vec::new();
+    // Pre-init rename must return -32002
+    input.extend(frame_json(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "textDocument/rename",
+        "params": {
+            "textDocument": { "uri": "file:///r.nssa" },
+            "position": { "line": 0, "character": path_col + 1 },
+            "newName": "pkg.renamed"
+        }
+    })));
+    input.extend(frame_json(&json!({
+        "jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}
+    })));
+    input.extend(frame_json(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": { "uri": "file:///r.nssa", "version": 1, "text": doc_text }
+        }
+    })));
+    // Full 64-hex definition -> resolves canonical noble-ucm:/// URI
+    input.extend(frame_json(&json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "textDocument/definition",
+        "params": {
+            "textDocument": { "uri": "file:///r.nssa" },
+            "position": { "line": 0, "character": full_hash_col + 4 }
+        }
+    })));
+    // Ambiguous 1-hex definition -> MUST fail closed with E_NUCM_AMBIGUOUS_HASH (-32602)!
+    input.extend(frame_json(&json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "textDocument/definition",
+        "params": {
+            "textDocument": { "uri": "file:///r.nssa" },
+            "position": { "line": 0, "character": ambig_col + 1 }
+        }
+    })));
+    // prepareRename on path_a -> returns placeholder + exact range
+    input.extend(frame_json(&json!({
+        "jsonrpc": "2.0",
+        "id": 12,
+        "method": "textDocument/prepareRename",
+        "params": {
+            "textDocument": { "uri": "file:///r.nssa" },
+            "position": { "line": 0, "character": path_col + 1 }
+        }
+    })));
+    // rename preview on path_a -> pkg.moved_fn (non-mutating WorkspaceEdit + nobleUcmRenamePreview)
+    input.extend(frame_json(&json!({
+        "jsonrpc": "2.0",
+        "id": 13,
+        "method": "textDocument/rename",
+        "params": {
+            "textDocument": { "uri": "file:///r.nssa" },
+            "position": { "line": 0, "character": path_col + 1 },
+            "newName": "pkg.moved_fn"
+        }
+    })));
+    // rename collision onto existing path_b -> MUST fail closed -32602!
+    input.extend(frame_json(&json!({
+        "jsonrpc": "2.0",
+        "id": 14,
+        "method": "textDocument/rename",
+        "params": {
+            "textDocument": { "uri": "file:///r.nssa" },
+            "position": { "line": 0, "character": path_col + 1 },
+            "newName": path_b
+        }
+    })));
+    // rename on ambiguous hash -> MUST fail closed E_NUCM_AMBIGUOUS_HASH (-32602)!
+    input.extend(frame_json(&json!({
+        "jsonrpc": "2.0",
+        "id": 15,
+        "method": "textDocument/rename",
+        "params": {
+            "textDocument": { "uri": "file:///r.nssa" },
+            "position": { "line": 0, "character": ambig_col + 1 },
+            "newName": "pkg.moved_ambig"
+        }
+    })));
+    input.extend(frame_json(
+        &json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown" }),
+    ));
+    input.extend(frame_json(&json!({ "jsonrpc": "2.0", "method": "exit" })));
+
+    let mut reader = BufReader::new(Cursor::new(input));
+    let mut output = Vec::new();
+    run_lsp_session(&mut reader, &mut output, &store_dir, "main").expect("session ok");
+    let frames = parse_lsp_frames(&output);
+
+    assert_eq!(
+        frames.iter().find(|f| f["id"] == 1).expect("pre")["error"]["code"],
+        -32002
+    );
+    let init = frames.iter().find(|f| f["id"] == 2).expect("init");
+    assert_eq!(
+        init["result"]["capabilities"]["renameProvider"]["prepareProvider"],
+        true
+    );
+
+    let full_def = frames.iter().find(|f| f["id"] == 10).expect("full def");
+    assert_eq!(
+        full_def["result"]["uri"],
+        format!("noble-ucm:///main/{path_a}#{}", &root_a[..16])
+    );
+
+    let ambig_def = frames.iter().find(|f| f["id"] == 11).expect("ambig def");
+    assert_eq!(ambig_def["error"]["code"], -32602);
+    assert_eq!(
+        ambig_def["error"]["data"]["error_code"],
+        E_NUCM_AMBIGUOUS_HASH
+    );
+
+    let prep = frames.iter().find(|f| f["id"] == 12).expect("prep")["result"].clone();
+    assert_eq!(prep["placeholder"], path_a);
+    assert_eq!(prep["range"]["start"]["character"], path_col);
+
+    let ren = frames.iter().find(|f| f["id"] == 13).expect("ren")["result"].clone();
+    let edits = ren["changes"]["file:///r.nssa"].as_array().expect("edits");
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0]["newText"], "pkg.moved_fn");
+    let preview = &ren["nobleUcmRenamePreview"];
+    assert_eq!(preview["proposal_only"], true);
+    assert_eq!(preview["store_mutated"], false);
+    assert_eq!(preview["zero_cost_hash_preserved"], true);
+    assert_eq!(preview["old_path"], path_a);
+    assert_eq!(preview["new_path"], "pkg.moved_fn");
+    assert_eq!(preview["dag_root"], root_a);
+    assert_eq!(preview["execution_admitted"], false);
+    assert!(preview["cli_command"]
+        .as_str()
+        .expect("cmd")
+        .contains(&format!("noble ucm move {path_a} pkg.moved_fn")));
+
+    assert_eq!(
+        frames.iter().find(|f| f["id"] == 14).expect("collide")["error"]["code"],
+        -32602
+    );
+    let ambig_ren = frames.iter().find(|f| f["id"] == 15).expect("ambig ren");
+    assert_eq!(ambig_ren["error"]["code"], -32602);
+    assert_eq!(
+        ambig_ren["error"]["data"]["error_code"],
+        E_NUCM_AMBIGUOUS_HASH
+    );
+
+    // Store MUST remain completely unmodified by read-only rename preview!
+    let head_after = fs::read_to_string(store_dir.join("ucm-branches").join("main.head"))
+        .expect("read head after");
+    assert_eq!(
+        head_before, head_after,
+        "rename preview must NEVER mutate UCM store"
     );
 }

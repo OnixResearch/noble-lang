@@ -17,23 +17,36 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use noble_ssa_ast::ast::{MemRegionClass, StoreWorldSsaProgram, StoreWorldStmt};
+use noble_ssa_ast::ast::MemRegionClass;
 use noble_store_core::core::{reject_duplicate_json_keys, Blake3Hex32, CoreError};
-use noble_store_core::flat_dag_store::get_store_world_prog_dag;
+use noble_store_core::flat_dag_store::{get_flat_dag, get_store_world_prog_dag};
 use noble_store_core::fs_slot::{reject_symlink_in_path, resolve_out_dir_path};
-use noble_store_core::local_disk::{AtomicWorldRootRef, LocalOfflineStore};
+use noble_store_core::local_disk::{
+    read_proof_cache_root_file, AtomicWorldRootRef, LocalOfflineStore, ShardedDiskBlobStore,
+};
 use noble_store_core::merkle_world::{
     hamt_get, load_pareto_frontier, load_world_root, pareto_frontier_key, ParetoCandidate,
+    MAX_HAMT_DEPTH, MAX_HAMT_REACHABLE_BLOBS,
+};
+use noble_store_core::storage_port::SlotStoragePort;
+use noble_store_core::ucm_effects::{
+    derive_nfd1_effect_profile, EffectMask, EFFECT_CALL_SW, EFFECT_MEM_READ, EFFECT_MEM_WRITE,
+    EFFECT_WORLD_TOKEN,
 };
 use noble_store_core::ucm_namespace::{
     find_terms, preview_update_frontier, NamespaceSnapshot, TermBinding, TermMatch, TermQuery,
     UcmPath, MAX_UCM_PATH_BYTES,
 };
+use noble_store_core::ucm_proof_cache::{
+    cache_hamt_key, decode_proof_cache_hamt_node, validate_hamt_leaf_path_prefix, ProofCacheEntry,
+    ProofCacheHamtNode, ProofCachePayload,
+};
 use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
-use noble_verify_ext::flat_ssa_dag::DagDigest;
+use noble_verify_ext::flat_ssa_dag::{DagDigest, FlatDagArena, FlatDagNode};
 use serde_json::{json, Map, Value};
 
 use crate::nfd1_view::{render_store_world_prog_view, DagViewStyle};
+use crate::ucm_cache_cli::map_npc1_store_err;
 use crate::ucm_cli::{
     derive_view_fn_name, load_branch_snapshot, map_flat_err, map_store_err,
     open_existing_store_if_present, parse_and_lower_nssa_bytes, resolve_term_selector,
@@ -230,11 +243,7 @@ fn parse_lsp_cli_args(args: &[String]) -> Result<ParsedLspCliArgs, UcmCliError> 
     })
 }
 
-fn next_flag_val<'a>(
-    args: &'a [String],
-    idx: usize,
-    flag: &str,
-) -> Result<&'a str, UcmCliError> {
+fn next_flag_val<'a>(args: &'a [String], idx: usize, flag: &str) -> Result<&'a str, UcmCliError> {
     let val = args
         .get(idx.saturating_add(1))
         .ok_or_else(|| ucm_usage_err(format!("{flag} requires a value for `noble ucm lsp`")))?;
@@ -246,11 +255,7 @@ fn next_flag_val<'a>(
     Ok(val.as_str())
 }
 
-fn set_once_path(
-    slot: &mut Option<PathBuf>,
-    val: &str,
-    flag: &str,
-) -> Result<(), UcmCliError> {
+fn set_once_path(slot: &mut Option<PathBuf>, val: &str, flag: &str) -> Result<(), UcmCliError> {
     if val.is_empty() {
         return Err(ucm_usage_err(format!(
             "{flag} requires a non-empty value for `noble ucm lsp`"
@@ -585,6 +590,62 @@ impl StaticEffectTag {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProofCacheBadge {
+    ProofAdmitted,
+    OptionBProofCached,
+    PureTestCached,
+    Unproved,
+}
+
+impl ProofCacheBadge {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProofAdmitted => "[ProofAdmitted]",
+            Self::OptionBProofCached => "[OptionBProof Cached]",
+            Self::PureTestCached => "[PureTest Cached]",
+            Self::Unproved => "[Unproved]",
+        }
+    }
+}
+
+struct Npc1ProofMetric {
+    isa_tag: String,
+    proven_step_bound: u64,
+    proven_stack_bytes: u64,
+    checker_id: String,
+}
+
+struct LiveNpc1Summary {
+    option_b_proofs: Vec<Npc1ProofMetric>,
+    pure_test_passed: usize,
+    pure_test_failed: usize,
+    silicon_fuzz_count: usize,
+}
+
+impl LiveNpc1Summary {
+    const fn empty() -> Self {
+        Self {
+            option_b_proofs: Vec::new(),
+            pure_test_passed: 0,
+            pure_test_failed: 0,
+            silicon_fuzz_count: 0,
+        }
+    }
+
+    fn badge(&self, has_pareto_proof_admitted: bool) -> ProofCacheBadge {
+        if has_pareto_proof_admitted {
+            ProofCacheBadge::ProofAdmitted
+        } else if !self.option_b_proofs.is_empty() {
+            ProofCacheBadge::OptionBProofCached
+        } else if self.pure_test_passed > 0 {
+            ProofCacheBadge::PureTestCached
+        } else {
+            ProofCacheBadge::Unproved
+        }
+    }
+}
+
 struct AnalyzedDocument {
     fn_name: String,
     arity: usize,
@@ -595,6 +656,9 @@ struct AnalyzedDocument {
     ssa_blake3: String,
     static_stack_bytes: usize,
     static_effect: StaticEffectTag,
+    body_effect_mask: EffectMask,
+    has_world_token: bool,
+    static_ct_level: u8,
 }
 
 struct OpenDocument {
@@ -762,7 +826,9 @@ impl UcmLspServer {
         }
 
         match envelope.id {
-            Some(id) => self.dispatch_request(id, &envelope.method, envelope.params.as_ref(), writer),
+            Some(id) => {
+                self.dispatch_request(id, &envelope.method, envelope.params.as_ref(), writer)
+            }
             None => self.dispatch_notification(&envelope.method, envelope.params.as_ref(), writer),
         }
     }
@@ -806,6 +872,14 @@ impl UcmLspServer {
                 Err((code, err_code, msg)) => make_rpc_error(id, code, err_code, &msg),
             },
             "textDocument/codeAction" => match self.handle_code_action(params) {
+                Ok(val) => make_rpc_result(id, val),
+                Err((code, err_code, msg)) => make_rpc_error(id, code, err_code, &msg),
+            },
+            "textDocument/prepareRename" => match self.handle_prepare_rename(params) {
+                Ok(val) => make_rpc_result(id, val),
+                Err((code, err_code, msg)) => make_rpc_error(id, code, err_code, &msg),
+            },
+            "textDocument/rename" => match self.handle_rename(params) {
                 Ok(val) => make_rpc_result(id, val),
                 Err((code, err_code, msg)) => make_rpc_error(id, code, err_code, &msg),
             },
@@ -928,16 +1002,17 @@ impl UcmLspServer {
         let Some(uri) = extract_bounded_uri(td) else {
             return Ok(());
         };
-        if let Some(text) = p_obj.get("text").and_then(Value::as_str) {
-            let existing_ver = self.docs.get(&uri).and_then(|d| d.version);
-            return self.upsert_and_publish_doc(uri, existing_ver, text, writer);
-        }
-        if let Some(existing) = self.docs.get(&uri) {
-            let text_clone = existing.text.clone();
-            let ver = existing.version;
-            return self.upsert_and_publish_doc(uri, ver, &text_clone, writer);
-        }
-        Ok(())
+        let (version, text_owned) = if let Some(text) = p_obj.get("text").and_then(Value::as_str) {
+            (
+                self.docs.get(&uri).and_then(|d| d.version),
+                text.to_string(),
+            )
+        } else if let Some(existing) = self.docs.get(&uri) {
+            (existing.version, existing.text.clone())
+        } else {
+            return Ok(());
+        };
+        self.upsert_doc_and_publish_with_cache_refresh(uri, version, &text_owned, true, writer)
     }
 
     fn handle_did_close<W: Write>(
@@ -966,6 +1041,17 @@ impl UcmLspServer {
         text: &str,
         writer: &mut W,
     ) -> Result<(), UcmCliError> {
+        self.upsert_doc_and_publish_with_cache_refresh(uri, version, text, false, writer)
+    }
+
+    fn upsert_doc_and_publish_with_cache_refresh<W: Write>(
+        &mut self,
+        uri: String,
+        version: Option<i64>,
+        text: &str,
+        refresh_live_cache: bool,
+        writer: &mut W,
+    ) -> Result<(), UcmCliError> {
         if text.len() > MAX_LSP_DOC_BYTES {
             let _ = self.docs.remove(&uri);
             let diag = make_single_error_diagnostic(
@@ -990,7 +1076,20 @@ impl UcmLspServer {
             );
             return publish_diagnostics(writer, &uri, version, &[diag]);
         }
-        let (analyzed, diagnostics) = analyze_nssa_document(&uri, text);
+        let (analyzed, mut diagnostics) = analyze_nssa_document(&uri, text);
+        if refresh_live_cache && diagnostics.is_empty() {
+            if let Some(ref doc_info) = analyzed {
+                match self.refresh_saved_doc_cache_diagnostics(doc_info) {
+                    Ok(Some((_badge, hint_diag))) => {
+                        diagnostics.push(hint_diag);
+                    }
+                    Ok(None) => {}
+                    Err((_rpc, err_code, err_msg)) => {
+                        diagnostics.push(make_single_error_diagnostic(err_code, &err_msg, 0, 0, 0));
+                    }
+                }
+            }
+        }
         self.docs.insert(
             uri.clone(),
             OpenDocument {
@@ -1000,6 +1099,51 @@ impl UcmLspServer {
             },
         );
         publish_diagnostics(writer, &uri, version, &diagnostics)
+    }
+
+    fn refresh_saved_doc_cache_diagnostics(
+        &self,
+        analyzed: &AnalyzedDocument,
+    ) -> Result<Option<(ProofCacheBadge, Value)>, RpcErr> {
+        let Some((store, snap)) = self
+            .load_live_store_snapshot()
+            .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))?
+        else {
+            return Ok(None);
+        };
+        let npc1 = lookup_live_npc1_summary(&self.store_dir, &analyzed.dag_root)?;
+        let (stored_path, has_proof_admitted) = match find_matching_term_for_buffer(&snap, analyzed)
+        {
+            Some(BufferTermMatch::ExactHash { path, binding }) => {
+                let pareto = match binding.spec_id {
+                    Some(ref sid) => lookup_pareto_summaries(&store, &self.store_dir, sid)?,
+                    None => Vec::new(),
+                };
+                let admitted = pareto.iter().any(|p| p.has_proof_admitted);
+                (Some(path), admitted)
+            }
+            Some(BufferTermMatch::NameMatchDivergentHash {
+                path: _,
+                stored_dag_root: _,
+            })
+            | None => (None, false),
+        };
+        let badge = npc1.badge(has_proof_admitted);
+        let path_part = match stored_path {
+            Some(p) => format!("term `{p}` "),
+            None => String::new(),
+        };
+        let message = format!(
+            "{} {path_part}#{} | effects={} | world={} | pure_tests={} | option_b_proofs={} | execution_admitted=false",
+            badge.as_str(),
+            hex_prefix8(&analyzed.dag_root),
+            analyzed.body_effect_mask,
+            format_world_ownership(analyzed.has_world_token),
+            npc1.pure_test_passed,
+            npc1.option_b_proofs.len(),
+        );
+        let diag = make_single_hint_diagnostic("noble.ucm.cacheStatus", &message, 0, 0, 0);
+        Ok(Some((badge, diag)))
     }
 
     fn load_live_store_snapshot(
@@ -1117,12 +1261,8 @@ impl UcmLspServer {
         }
 
         if let Some(ref analyzed) = doc.analyzed {
-            let md = render_open_doc_hover(
-                live_opt.as_ref(),
-                &self.store_dir,
-                &self.branch,
-                analyzed,
-            )?;
+            let md =
+                render_open_doc_hover(live_opt.as_ref(), &self.store_dir, &self.branch, analyzed)?;
             return Ok(make_hover_response(&md));
         }
 
@@ -1153,8 +1293,12 @@ impl UcmLspServer {
             Some(hp) => format!("#{}", hp.to_ascii_lowercase()),
             None => tok,
         };
-        let Ok((path, binding, _aliases)) = resolve_term_selector(&snap, &selector) else {
-            return Ok(Value::Null);
+        let (path, binding, _aliases) = match resolve_term_selector(&snap, &selector) {
+            Ok(found) => found,
+            Err(err) if err.code == E_NUCM_AMBIGUOUS_HASH => {
+                return Err((RPC_INVALID_PARAMS, E_NUCM_AMBIGUOUS_HASH, err.message));
+            }
+            Err(_) => return Ok(Value::Null),
         };
         Ok(json!({
             "uri": make_ucm_uri(&self.branch, &path, &binding.dag_root),
@@ -1349,12 +1493,14 @@ impl UcmLspServer {
                     path,
                     stored_dag_root,
                 }) => {
-                    actions.push(build_divergent_code_action(
+                    build_divergent_code_actions(
+                        snap,
                         &self.branch,
                         &path,
                         &stored_dag_root,
                         &analyzed.dag_root,
-                    ));
+                        &mut actions,
+                    );
                 }
                 None => {
                     actions.push(build_uncommitted_code_action(&self.branch, analyzed));
@@ -1370,6 +1516,119 @@ impl UcmLspServer {
         }
         actions.truncate(MAX_LSP_CODE_ACTIONS);
         Ok(Value::Array(actions))
+    }
+
+    fn resolve_rename_target<'a>(
+        &self,
+        snap: &'a NamespaceSnapshot,
+        doc: &OpenDocument,
+        tok: &str,
+    ) -> Result<Option<(String, &'a TermBinding)>, RpcErr> {
+        if let Some(hp) = tok.strip_prefix('#') {
+            let selector = format!("#{}", hp.to_ascii_lowercase());
+            return match resolve_term_selector(snap, &selector) {
+                Ok((path, binding, _aliases)) => Ok(Some((path, binding))),
+                Err(err) if err.code == E_NUCM_AMBIGUOUS_HASH => {
+                    Err((RPC_INVALID_PARAMS, E_NUCM_AMBIGUOUS_HASH, err.message))
+                }
+                Err(_) => Ok(None),
+            };
+        }
+        if let Ok((path, binding, _aliases)) = resolve_term_selector(snap, tok) {
+            return Ok(Some((path, binding)));
+        }
+        let Some(ref analyzed) = doc.analyzed else {
+            return Ok(None);
+        };
+        if tok != analyzed.fn_name {
+            return Ok(None);
+        }
+        match find_matching_term_for_buffer(snap, analyzed) {
+            Some(BufferTermMatch::ExactHash { path, binding }) => Ok(Some((path, binding))),
+            Some(BufferTermMatch::NameMatchDivergentHash {
+                path,
+                stored_dag_root: _,
+            }) => Ok(snap.terms.get(&path).map(|b| (path, b))),
+            None => Ok(None),
+        }
+    }
+
+    fn handle_prepare_rename(&self, params: Option<&Value>) -> Result<Value, RpcErr> {
+        let (uri, line, character) = parse_text_doc_position(params)?;
+        let Some(doc) = self.docs.get(&uri) else {
+            return Ok(Value::Null);
+        };
+        let Some(line_text) = nth_line_stripped(&doc.text, line) else {
+            return Ok(Value::Null);
+        };
+        let Some((tok, start_u16, end_u16)) =
+            extract_token_with_range_at_utf16(line_text, character)
+        else {
+            return Ok(Value::Null);
+        };
+        let Some((_store, snap)) = self
+            .load_live_store_snapshot()
+            .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))?
+        else {
+            return Ok(Value::Null);
+        };
+        let Some((path, _binding)) = self.resolve_rename_target(&snap, doc, &tok)? else {
+            return Ok(Value::Null);
+        };
+        Ok(json!({
+            "range": {
+                "start": { "line": saturating_u32(line), "character": saturating_u32(start_u16) },
+                "end": { "line": saturating_u32(line), "character": saturating_u32(end_u16) },
+            },
+            "placeholder": path,
+        }))
+    }
+
+    fn handle_rename(&self, params: Option<&Value>) -> Result<Value, RpcErr> {
+        let (uri, line, character, raw_new_name) = parse_rename_params(params)?;
+        let parsed_new = UcmPath::parse(&raw_new_name)
+            .map_err(map_store_err)
+            .map_err(|e| (RPC_INVALID_PARAMS, e.code, e.message))?;
+        let new_path = parsed_new.as_str().to_string();
+        let Some(doc) = self.docs.get(&uri) else {
+            return Err(invalid_params(format!(
+                "document `{uri}` is not open for `textDocument/rename`"
+            )));
+        };
+        let Some(line_text) = nth_line_stripped(&doc.text, line) else {
+            return Err(invalid_params("rename position line out of bounds"));
+        };
+        let Some((tok, _start_u16, _end_u16)) =
+            extract_token_with_range_at_utf16(line_text, character)
+        else {
+            return Err(invalid_params(
+                "no renameable UCM symbol at cursor position",
+            ));
+        };
+        let Some((_store, snap)) = self
+            .load_live_store_snapshot()
+            .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))?
+        else {
+            return Err((
+                RPC_INVALID_PARAMS,
+                E_NUCM_BRANCH_NOT_FOUND,
+                format!("branch `{}` not initialized in store", self.branch.as_str()),
+            ));
+        };
+        let Some((old_path, binding)) = self.resolve_rename_target(&snap, doc, &tok)? else {
+            return Err(invalid_params(format!(
+                "token `{tok}` does not resolve to a stored UCM term"
+            )));
+        };
+        build_rename_preview_response(
+            &self.branch,
+            &snap,
+            &uri,
+            doc,
+            &old_path,
+            &new_path,
+            binding,
+        )
     }
 }
 
@@ -1388,6 +1647,9 @@ fn build_initialize_result() -> Value {
             "workspaceSymbolProvider": true,
             "inlayHintProvider": true,
             "codeActionProvider": true,
+            "renameProvider": {
+                "prepareProvider": true
+            },
             "experimental": {
                 "nobleVirtualDocument": true
             }
@@ -1451,13 +1713,16 @@ fn parse_text_doc_position(
             "`params.position.line` must be a non-negative integer".to_string(),
         )
     })?;
-    let char_u64 = pos.get("character").and_then(Value::as_u64).ok_or_else(|| {
-        (
-            RPC_INVALID_PARAMS,
-            E_NUCM_LSP_PROTOCOL,
-            "`params.position.character` must be a non-negative integer".to_string(),
-        )
-    })?;
+    let char_u64 = pos
+        .get("character")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            (
+                RPC_INVALID_PARAMS,
+                E_NUCM_LSP_PROTOCOL,
+                "`params.position.character` must be a non-negative integer".to_string(),
+            )
+        })?;
     let line = match usize::try_from(line_u64) {
         Ok(v) => v,
         Err(_) => usize::MAX,
@@ -1480,7 +1745,10 @@ fn publish_diagnostics<W: Write>(
     if let Some(v) = version {
         params.insert("version".to_string(), json!(v));
     }
-    params.insert("diagnostics".to_string(), Value::Array(diagnostics.to_vec()));
+    params.insert(
+        "diagnostics".to_string(),
+        Value::Array(diagnostics.to_vec()),
+    );
     let notif = json!({
         "jsonrpc": "2.0",
         "method": "textDocument/publishDiagnostics",
@@ -1508,10 +1776,38 @@ fn make_single_error_diagnostic(
     })
 }
 
+fn make_single_hint_diagnostic(
+    code: &str,
+    message: &str,
+    line: u32,
+    start_char: u32,
+    end_char: u32,
+) -> Value {
+    json!({
+        "range": {
+            "start": { "line": line, "character": start_char },
+            "end": { "line": line, "character": end_char },
+        },
+        "severity": 4,
+        "code": code,
+        "source": LSP_DIAGNOSTIC_SOURCE,
+        "message": message,
+    })
+}
+
 fn analyze_nssa_document(uri: &str, text: &str) -> (Option<AnalyzedDocument>, Vec<Value>) {
     match parse_and_lower_nssa_bytes(Path::new(uri), text.as_bytes()) {
         Ok(lowered) => {
-            let static_effect = classify_static_effect(&lowered.prog);
+            let (body_effect_mask, has_world_token, static_ct_level) =
+                match derive_arena_effect_summary(&lowered.arena) {
+                    Ok(summary) => summary,
+                    Err(err) => {
+                        let diag =
+                            make_single_error_diagnostic(E_NUCM_STORE, &err.to_string(), 0, 0, 0);
+                        return (None, vec![diag]);
+                    }
+                };
+            let static_effect = classify_static_effect_from_mask(body_effect_mask);
             let analyzed = AnalyzedDocument {
                 fn_name: lowered.prog.fn_name().to_string(),
                 arity: lowered.prog.arity(),
@@ -1522,18 +1818,16 @@ fn analyze_nssa_document(uri: &str, text: &str) -> (Option<AnalyzedDocument>, Ve
                 ssa_blake3: lowered.prog.ssa_blake3().to_string(),
                 static_stack_bytes: lowered.prog.static_stack_bound_bytes(),
                 static_effect,
+                body_effect_mask,
+                has_world_token,
+                static_ct_level,
             };
             (Some(analyzed), Vec::new())
         }
         Err(err) => {
             let (line_u32, start_u32, end_u32) = best_effort_error_range(text, &err.message);
-            let diag = make_single_error_diagnostic(
-                err.code,
-                &err.message,
-                line_u32,
-                start_u32,
-                end_u32,
-            );
+            let diag =
+                make_single_error_diagnostic(err.code, &err.message, line_u32, start_u32, end_u32);
             (None, vec![diag])
         }
     }
@@ -1550,10 +1844,7 @@ fn extract_one_based_line_from_error(msg: &str) -> Option<usize> {
         let idx = after_marker.rfind("line ")?;
         after_marker.get(idx.saturating_add(5)..)?
     };
-    let digit_len = rest
-        .bytes()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
+    let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digit_len == 0 {
         return None;
     }
@@ -1626,35 +1917,34 @@ fn is_ucm_token_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '#')
 }
 
-fn extract_token_at_utf16(line: &str, utf16_col: usize) -> Option<String> {
-    let total_utf16 = utf16_len(line);
-    if utf16_col > total_utf16 || line.is_empty() {
+fn find_ucm_token_anchor(line: &str, chars: &[(usize, char)], utf16_col: usize) -> Option<usize> {
+    if let Some(byte_pos) = utf16_col_to_char_byte(line, utf16_col) {
+        let pos = chars.iter().position(|&(b, _)| b == byte_pos)?;
+        if is_ucm_token_char(chars[pos].1) {
+            Some(pos)
+        } else if pos > 0 && is_ucm_token_char(chars[pos.saturating_sub(1)].1) {
+            Some(pos.saturating_sub(1))
+        } else {
+            None
+        }
+    } else {
+        let last_idx = chars.len().saturating_sub(1);
+        is_ucm_token_char(chars[last_idx].1).then_some(last_idx)
+    }
+}
+
+fn extract_token_with_range_at_utf16(
+    line: &str,
+    utf16_col: usize,
+) -> Option<(String, usize, usize)> {
+    if utf16_col > utf16_len(line) || line.is_empty() {
         return None;
     }
-
     let chars: Vec<(usize, char)> = line.char_indices().collect();
     if chars.is_empty() {
         return None;
     }
-
-    let anchor_idx = if let Some(byte_pos) = utf16_col_to_char_byte(line, utf16_col) {
-        let pos = chars.iter().position(|&(b, _)| b == byte_pos)?;
-        if is_ucm_token_char(chars[pos].1) {
-            pos
-        } else if pos > 0 && is_ucm_token_char(chars[pos.saturating_sub(1)].1) {
-            pos.saturating_sub(1)
-        } else {
-            return None;
-        }
-    } else {
-        let last_idx = chars.len().saturating_sub(1);
-        if is_ucm_token_char(chars[last_idx].1) {
-            last_idx
-        } else {
-            return None;
-        }
-    };
-
+    let anchor_idx = find_ucm_token_anchor(line, &chars, utf16_col)?;
     let mut left = anchor_idx;
     while left > 0 && is_ucm_token_char(chars[left.saturating_sub(1)].1) {
         left = left.saturating_sub(1);
@@ -1663,7 +1953,6 @@ fn extract_token_at_utf16(line: &str, utf16_col: usize) -> Option<String> {
     while right < chars.len() && is_ucm_token_char(chars[right].1) {
         right = right.saturating_add(1);
     }
-
     let start_byte = chars[left].0;
     let end_byte = match chars.get(right) {
         Some(&(b, _)) => b,
@@ -1671,28 +1960,34 @@ fn extract_token_at_utf16(line: &str, utf16_col: usize) -> Option<String> {
     };
     let raw = line.get(start_byte..end_byte)?;
     let anchor_rel = chars[anchor_idx].0.saturating_sub(start_byte);
-
     let prefix_end = anchor_rel.saturating_add(1).min(raw.len());
-    let left_hash = raw.get(..prefix_end).and_then(|head| head.rfind('#'));
-    let right_hash = raw
+    let scoped_start = raw
+        .get(..prefix_end)
+        .and_then(|h| h.rfind('#'))
+        .unwrap_or(0);
+    let scoped_end = raw
         .get(prefix_end..)
-        .and_then(|tail| tail.find('#'))
-        .map(|off| prefix_end.saturating_add(off));
-    let scoped_start = match left_hash {
-        Some(pos) => pos,
-        None => 0,
-    };
-    let scoped_end = match right_hash {
-        Some(pos) => pos,
-        None => raw.len(),
-    };
+        .and_then(|t| t.find('#'))
+        .map_or(raw.len(), |off| prefix_end.saturating_add(off));
     let scoped = raw.get(scoped_start..scoped_end)?;
-
+    let leading_dots = scoped.bytes().take_while(|&b| b == b'.').count();
     let trimmed = scoped.trim_matches('.');
     if trimmed.is_empty() || trimmed == "#" || trimmed.len() > MAX_LSP_TOKEN_BYTES {
         return None;
     }
-    Some(trimmed.to_string())
+    let tok_start = start_byte
+        .saturating_add(scoped_start)
+        .saturating_add(leading_dots);
+    let tok_end = tok_start.saturating_add(trimmed.len());
+    Some((
+        trimmed.to_string(),
+        utf16_len(line.get(..tok_start)?),
+        utf16_len(line.get(..tok_end)?),
+    ))
+}
+
+fn extract_token_at_utf16(line: &str, utf16_col: usize) -> Option<String> {
+    extract_token_with_range_at_utf16(line, utf16_col).map(|(tok, _, _)| tok)
 }
 
 fn search_symbols_by_hash(
@@ -1811,7 +2106,353 @@ fn compute_reverse_dep_callers(
 
 struct ParetoHoverSummary {
     isa_tag: String,
+    has_proof_admitted: bool,
     detail: String,
+}
+
+fn format_pareto_isa_display(isa_tag: &str) -> String {
+    if isa_tag == "riscv64" {
+        "`riscv64` (`riscv64-lp64`)".to_string()
+    } else {
+        format!("`{isa_tag}`")
+    }
+}
+
+fn format_world_ownership(has_world_token: bool) -> &'static str {
+    if has_world_token {
+        "linear-world"
+    } else {
+        "pure-no-world"
+    }
+}
+
+fn append_effect_signature_markdown(
+    md: &mut String,
+    body_mask: EffectMask,
+    has_world_token: bool,
+    static_ct_level: u8,
+) {
+    let world = format_world_ownership(has_world_token);
+    md.push_str(&format!(
+        "- **effects**: `{body_mask}` (world_ownership=`{world}`, static_ct=`ct{static_ct_level}`)\n"
+    ));
+}
+
+fn derive_arena_effect_summary(
+    arena: &FlatDagArena,
+) -> Result<(EffectMask, bool, u8), noble_store_core::storage_port::StoreError> {
+    let prof = derive_nfd1_effect_profile(arena)?;
+    let has_world_token = (prof.direct_effects().raw() & EFFECT_WORLD_TOKEN) != 0;
+    let mut body_bits: u32 = 0;
+    for node in arena.nodes() {
+        match node {
+            FlatDagNode::SwLoad {
+                rc,
+                width: _,
+                dst: _,
+                base: _,
+                idx: _,
+            }
+            | FlatDagNode::SwLoadBE {
+                rc,
+                width: _,
+                dst: _,
+                base: _,
+                idx: _,
+            } => {
+                body_bits |= EFFECT_MEM_READ;
+                if matches!(rc, MemRegionClass::MmioVolatile) {
+                    body_bits |= EFFECT_WORLD_TOKEN;
+                }
+            }
+            FlatDagNode::SwStore {
+                rc,
+                width: _,
+                base: _,
+                idx: _,
+                val: _,
+            }
+            | FlatDagNode::SwStoreBE {
+                rc,
+                width: _,
+                base: _,
+                idx: _,
+                val: _,
+            } => {
+                body_bits |= EFFECT_MEM_WRITE;
+                if matches!(rc, MemRegionClass::MmioVolatile) {
+                    body_bits |= EFFECT_WORLD_TOKEN;
+                }
+            }
+            FlatDagNode::SwCall {
+                dst: _,
+                callee_idx: _,
+                callee_hash: _,
+                args: _,
+            }
+            | FlatDagNode::SwCallSW {
+                dst: _,
+                callee_idx: _,
+                callee_hash: _,
+                args: _,
+            } => {
+                body_bits |= EFFECT_CALL_SW;
+            }
+            _ => {}
+        }
+    }
+    let body_mask = EffectMask::from_raw_checked(body_bits)?;
+    Ok((body_mask, has_world_token, prof.static_ct_level()))
+}
+
+fn verify_and_decode_npc1_leaf(
+    sharded: &ShardedDiskBlobStore,
+    leaf_key: &Blake3Hex32,
+    leaf_val: &Blake3Hex32,
+) -> Result<ProofCacheEntry, RpcErr> {
+    let raw = sharded
+        .get_blob(leaf_val)
+        .map_err(map_npc1_store_err)
+        .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))?
+        .ok_or_else(|| {
+            (
+                RPC_INTERNAL_ERROR,
+                E_NUCM_STORE,
+                format!("NPC1 leaf blob `{}` missing from CAS", leaf_val.to_hex()),
+            )
+        })?;
+    if Blake3Hex32::of_bytes(&raw) != *leaf_val {
+        return Err((
+            RPC_INTERNAL_ERROR,
+            crate::ucm_cli::E_NUCM_REMOTE_TAMPER,
+            format!("NPC1 leaf blob `{}` digest mismatch", leaf_val.to_hex()),
+        ));
+    }
+    let entry = ProofCacheEntry::decode_npc1(&raw)
+        .map_err(map_npc1_store_err)
+        .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))?;
+    let expected_key = cache_hamt_key(entry.key())
+        .map_err(map_npc1_store_err)
+        .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))?;
+    if &expected_key != leaf_key {
+        return Err((
+            RPC_INTERNAL_ERROR,
+            crate::ucm_cli::E_NUCM_REMOTE_TAMPER,
+            format!(
+                "NPC1 leaf key `{}` disagrees with decoded key `{}`",
+                leaf_key.to_hex(),
+                expected_key.to_hex()
+            ),
+        ));
+    }
+    Ok(entry)
+}
+
+fn record_npc1_entry_for_root(
+    entry: &ProofCacheEntry,
+    target_dag_root: &Blake3Hex32,
+    out: &mut LiveNpc1Summary,
+) {
+    if &entry.key().dag_root != target_dag_root {
+        return;
+    }
+    match entry.payload() {
+        ProofCachePayload::OptionBProof {
+            npkg_v3_blob: _,
+            proof_nld1_blob: _,
+            semantics_blake3: _,
+            nanoda_stack_bytes: _,
+            con_ron_verified: _,
+            leanchecker_verified: _,
+            proven_step_bound,
+            proven_stack_bytes,
+        } => {
+            out.option_b_proofs.push(Npc1ProofMetric {
+                isa_tag: entry.key().isa_tag.clone(),
+                proven_step_bound: *proven_step_bound,
+                proven_stack_bytes: *proven_stack_bytes,
+                checker_id: entry.key().checker_id.clone(),
+            });
+        }
+        ProofCachePayload::PureTest {
+            input_digest: _,
+            output_digest: _,
+            passed,
+            step_count: _,
+        } => {
+            if *passed {
+                out.pure_test_passed = out.pure_test_passed.saturating_add(1);
+            } else {
+                out.pure_test_failed = out.pure_test_failed.saturating_add(1);
+            }
+        }
+        ProofCachePayload::SiliconFuzz {
+            calls_executed: _,
+            guard_page_prot_none: _,
+            stack_poison_pattern: _,
+            mismatches: _,
+        } => {
+            out.silicon_fuzz_count = out.silicon_fuzz_count.saturating_add(1);
+        }
+    }
+}
+
+fn push_npc1_internal_children(
+    bitmap: u16,
+    children: &[Blake3Hex32],
+    path: [u8; MAX_HAMT_DEPTH],
+    depth: usize,
+    stack: &mut Vec<(Blake3Hex32, [u8; MAX_HAMT_DEPTH], usize)>,
+) -> Result<(), RpcErr> {
+    if depth >= MAX_HAMT_DEPTH {
+        return Err((
+            RPC_INTERNAL_ERROR,
+            E_NUCM_STORE,
+            format!("NPC1 HAMT internal node at MAX_HAMT_DEPTH ({MAX_HAMT_DEPTH})"),
+        ));
+    }
+    let mut child_idx = 0usize;
+    let mut pairs: Vec<(u8, Blake3Hex32)> = Vec::with_capacity(children.len());
+    for nib in 0u8..16u8 {
+        if (bitmap & (1u16 << u32::from(nib))) != 0 {
+            if let Some(child) = children.get(child_idx) {
+                pairs.push((nib, child.clone()));
+            }
+            child_idx = child_idx.saturating_add(1);
+        }
+    }
+    for (nib, child) in pairs.into_iter().rev() {
+        let mut next_path = path;
+        next_path[depth] = nib;
+        stack.push((child, next_path, depth.saturating_add(1)));
+    }
+    Ok(())
+}
+
+fn lookup_live_npc1_summary(
+    store_dir: &Path,
+    target_dag_root: &Blake3Hex32,
+) -> Result<LiveNpc1Summary, RpcErr> {
+    let Some(root) = read_proof_cache_root_file(store_dir)
+        .map_err(|e| (RPC_INTERNAL_ERROR, E_NUCM_STORE, e.to_string()))?
+    else {
+        return Ok(LiveNpc1Summary::empty());
+    };
+    let sharded = ShardedDiskBlobStore::open_existing(store_dir.join("blobs"))
+        .map_err(|e| (RPC_INTERNAL_ERROR, E_NUCM_STORE, e.to_string()))?;
+    let mut summary = LiveNpc1Summary::empty();
+    let mut visited: BTreeSet<Blake3Hex32> = BTreeSet::new();
+    let mut stack: Vec<(Blake3Hex32, [u8; MAX_HAMT_DEPTH], usize)> =
+        vec![(root, [0u8; MAX_HAMT_DEPTH], 0)];
+    while let Some((node_digest, path, depth)) = stack.pop() {
+        if depth > MAX_HAMT_DEPTH || visited.len() >= MAX_HAMT_REACHABLE_BLOBS {
+            return Err((
+                RPC_INTERNAL_ERROR,
+                E_NUCM_STORE,
+                "NPC1 HAMT traversal exceeded bounded depth or node limit".to_string(),
+            ));
+        }
+        if !visited.insert(node_digest.clone()) {
+            return Err((
+                RPC_INTERNAL_ERROR,
+                crate::ucm_cli::E_NUCM_REMOTE_TAMPER,
+                format!(
+                    "NPC1 HAMT diamond-DAG node `{}` forbidden",
+                    node_digest.to_hex()
+                ),
+            ));
+        }
+        let raw = sharded
+            .get_blob(&node_digest)
+            .map_err(map_npc1_store_err)
+            .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))?
+            .ok_or_else(|| {
+                (
+                    RPC_INTERNAL_ERROR,
+                    E_NUCM_STORE,
+                    format!("NPC1 HAMT node `{}` missing", node_digest.to_hex()),
+                )
+            })?;
+        if Blake3Hex32::of_bytes(&raw) != node_digest {
+            return Err((
+                RPC_INTERNAL_ERROR,
+                crate::ucm_cli::E_NUCM_REMOTE_TAMPER,
+                format!("NPC1 HAMT node `{}` digest mismatch", node_digest.to_hex()),
+            ));
+        }
+        let node = decode_proof_cache_hamt_node(&raw)
+            .map_err(map_npc1_store_err)
+            .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))?;
+        match node {
+            ProofCacheHamtNode::Leaf { key, val } => {
+                validate_hamt_leaf_path_prefix(&key, &path[..depth])
+                    .map_err(map_npc1_store_err)
+                    .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))?;
+                let entry = verify_and_decode_npc1_leaf(&sharded, &key, &val)?;
+                record_npc1_entry_for_root(&entry, target_dag_root, &mut summary);
+            }
+            ProofCacheHamtNode::Internal { bitmap, children } => {
+                push_npc1_internal_children(bitmap, &children, path, depth, &mut stack)?;
+            }
+        }
+    }
+    Ok(summary)
+}
+
+fn append_proof_cache_badge_markdown(
+    md: &mut String,
+    npc1: &LiveNpc1Summary,
+    has_pareto_proof_admitted: bool,
+) {
+    let badge = npc1.badge(has_pareto_proof_admitted);
+    let mut extras: Vec<String> = vec![
+        format!("option_b_proofs={}", npc1.option_b_proofs.len()),
+        format!("pure_tests={}", npc1.pure_test_passed),
+    ];
+    if npc1.silicon_fuzz_count > 0 {
+        extras.push(format!("silicon_fuzz={}", npc1.silicon_fuzz_count));
+    }
+    if has_pareto_proof_admitted && npc1.pure_test_passed > 0 {
+        extras.push("[PureTest Cached]".to_string());
+    }
+    md.push_str(&format!(
+        "- **proof_cache_badge**: `{}` ({})\n",
+        badge.as_str(),
+        extras.join(", ")
+    ));
+    for proof in npc1.option_b_proofs.iter().take(6) {
+        md.push_str(&format!(
+            "  - `npc1`: isa=`{}`, steps=`{}`, stack=`{}B`, checker=`{}`\n",
+            proof.isa_tag, proof.proven_step_bound, proof.proven_stack_bytes, proof.checker_id
+        ));
+    }
+}
+
+fn derive_stored_term_effects(
+    store: &LocalOfflineStore,
+    binding: &TermBinding,
+) -> Result<(EffectMask, bool, u8), RpcErr> {
+    let expected_root = DagDigest::parse_hex(&binding.dag_root.to_hex())
+        .map_err(map_flat_err)
+        .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))?;
+    let arena = get_flat_dag(store, &binding.dag_blob, expected_root)
+        .map_err(map_store_err)
+        .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))?;
+    derive_arena_effect_summary(&arena)
+        .map_err(map_store_err)
+        .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))
+}
+
+fn collect_sibling_aliases(
+    snap: &NamespaceSnapshot,
+    self_path: &str,
+    dag_root: &Blake3Hex32,
+) -> Vec<String> {
+    snap.terms
+        .iter()
+        .filter(|(p, b)| p.as_str() != self_path && &b.dag_root == dag_root)
+        .map(|(p, _)| p.clone())
+        .collect()
 }
 
 fn cmp_pareto_candidates(a: &ParetoCandidate, b: &ParetoCandidate) -> core::cmp::Ordering {
@@ -1851,27 +2492,44 @@ fn lookup_pareto_summary_for_isa(
     let frontier = load_pareto_frontier(store, Some(pareto_root), spec_id, isa_tag)
         .map_err(map_store_err)
         .map_err(|e| (RPC_INTERNAL_ERROR, e.code, e.message))?;
-    let best = frontier
+    let best_admitted = frontier
         .iter()
         .filter(|c| c.is_proof_admitted())
         .min_by(|a, b| cmp_pareto_candidates(a, b));
-    let detail = match best {
-        Some(cand) => format!(
-            "tier=`{}`, steps=`{}`, stack=`{}B`, code=`{}B`, ct=`{}`, npkg=`{}`",
-            cand.admission_tier().as_str(),
-            cand.step_bound(),
-            cand.stack_bytes(),
-            cand.code_bytes(),
-            cand.ct_level(),
-            hex_prefix16(cand.npkg_blob_blake3()),
+    let (has_proof_admitted, detail) = match best_admitted {
+        Some(cand) => (
+            true,
+            format!(
+                "tier=`{}`, steps=`{}`, stack=`{}B`, code=`{}B`, ct=`{}`, npkg=`{}`",
+                cand.admission_tier().as_str(),
+                cand.step_bound(),
+                cand.stack_bytes(),
+                cand.code_bytes(),
+                cand.ct_level(),
+                hex_prefix16(cand.npkg_blob_blake3()),
+            ),
         ),
-        None => format!(
-            "frontier_blob=`{}` (structural_unadmitted only)",
-            hex_prefix16(&frontier_blob)
-        ),
+        None => {
+            let unadmitted_note = match frontier.iter().min_by(|a, b| cmp_pareto_candidates(a, b)) {
+                Some(cand) => format!(
+                    "; best unadmitted steps=`{}`, stack=`{}B`",
+                    cand.step_bound(),
+                    cand.stack_bytes()
+                ),
+                None => String::new(),
+            };
+            (
+                false,
+                format!(
+                    "frontier_blob=`{}` (structural_unadmitted only{unadmitted_note})",
+                    hex_prefix16(&frontier_blob)
+                ),
+            )
+        }
     };
     Ok(Some(ParetoHoverSummary {
         isa_tag: isa_tag.to_string(),
+        has_proof_admitted,
         detail,
     }))
 }
@@ -1943,7 +2601,8 @@ fn append_pareto_markdown(md: &mut String, entries: &[ParetoHoverSummary]) {
     }
     md.push_str("\n### Pareto Multi-ISA Frontier\n");
     for entry in entries {
-        md.push_str(&format!("- `{}`: {}\n", entry.isa_tag, entry.detail));
+        let display_isa = format_pareto_isa_display(&entry.isa_tag);
+        md.push_str(&format!("- {display_isa}: {}\n", entry.detail));
     }
 }
 
@@ -2002,26 +2661,25 @@ fn render_ambiguous_hash_hover(
     Ok(md)
 }
 
-fn render_ucm_term_hover(
-    ctx: &HoverContext<'_>,
+fn append_ucm_term_identity_markdown(
+    md: &mut String,
+    branch: &BranchName,
     path: &str,
     binding: &TermBinding,
     aliases: &[String],
     open_analyzed: Option<&AnalyzedDocument>,
-) -> Result<String, (i64, &'static str, String)> {
+) {
     let TermBinding {
         dag_blob,
         dag_root,
         signature_digest,
         spec_id,
-        npkg_v3_blob,
+        npkg_v3_blob: _,
         callee_roots,
         doc_summary,
     } = binding;
-
-    let mut md = String::new();
     md.push_str(&format!("### Noble UCM Term `{path}`\n"));
-    md.push_str(&format!("- **branch**: `{}`\n", ctx.branch.as_str()));
+    md.push_str(&format!("- **branch**: `{}`\n", branch.as_str()));
     md.push_str(&format!("- **dag_root**: `#{}`\n", dag_root.to_hex()));
     md.push_str(&format!("- **dag_blob**: `{}`\n", dag_blob.to_hex()));
     md.push_str(&format!(
@@ -2055,18 +2713,38 @@ fn render_ucm_term_hover(
             prefixes.join("`, `#")
         ));
     }
-    let callers = compute_reverse_dep_callers(ctx.snap, Some(path), dag_root);
+}
+
+fn render_ucm_term_hover(
+    ctx: &HoverContext<'_>,
+    path: &str,
+    binding: &TermBinding,
+    aliases: &[String],
+    open_analyzed: Option<&AnalyzedDocument>,
+) -> Result<String, (i64, &'static str, String)> {
+    let mut md = String::new();
+    append_ucm_term_identity_markdown(&mut md, ctx.branch, path, binding, aliases, open_analyzed);
+
+    let (body_effect_mask, has_world_token, static_ct_level) =
+        derive_stored_term_effects(ctx.store, binding)?;
+    append_effect_signature_markdown(&mut md, body_effect_mask, has_world_token, static_ct_level);
+
+    let pareto = match &binding.spec_id {
+        Some(sid) => lookup_pareto_summaries(ctx.store, ctx.store_dir, sid)?,
+        None => Vec::new(),
+    };
+    let has_proof_admitted = pareto.iter().any(|p| p.has_proof_admitted);
+    let npc1 = lookup_live_npc1_summary(ctx.store_dir, &binding.dag_root)?;
+    append_proof_cache_badge_markdown(&mut md, &npc1, has_proof_admitted);
+
+    let callers = compute_reverse_dep_callers(ctx.snap, Some(path), &binding.dag_root);
     append_callers_markdown(&mut md, &callers);
     md.push_str(&format!(
         "- **npkg_v3**: {}\n",
-        format_npkg_status(npkg_v3_blob.as_ref())
+        format_npkg_status(binding.npkg_v3_blob.as_ref())
     ));
     md.push_str("- **execution_admitted**: `false`\n");
-
-    if let Some(sid) = spec_id {
-        let pareto = lookup_pareto_summaries(ctx.store, ctx.store_dir, sid)?;
-        append_pareto_markdown(&mut md, &pareto);
-    }
+    append_pareto_markdown(&mut md, &pareto);
     Ok(md)
 }
 
@@ -2118,11 +2796,23 @@ fn append_exact_buffer_match_hover(
         "- **ucm_path**: `{path}` (branch `{}`)\n",
         ctx.branch.as_str()
     ));
+    let aliases = collect_sibling_aliases(ctx.snap, path, &binding.dag_root);
+    if !aliases.is_empty() {
+        md.push_str(&format!("- **aliases**: `{}`\n", aliases.join("`, `")));
+    }
     let spec_display = match &binding.spec_id {
         Some(sid) => format!("`{}`", sid.to_hex()),
         None => "`none`".to_string(),
     };
     md.push_str(&format!("- **spec_id**: {spec_display}\n"));
+    let pareto = match &binding.spec_id {
+        Some(sid) => lookup_pareto_summaries(ctx.store, ctx.store_dir, sid)?,
+        None => Vec::new(),
+    };
+    let has_proof_admitted = pareto.iter().any(|p| p.has_proof_admitted);
+    let npc1 = lookup_live_npc1_summary(ctx.store_dir, &binding.dag_root)?;
+    append_proof_cache_badge_markdown(md, &npc1, has_proof_admitted);
+
     let callers = compute_reverse_dep_callers(ctx.snap, Some(path), &binding.dag_root);
     append_callers_markdown(md, &callers);
     md.push_str(&format!(
@@ -2130,11 +2820,37 @@ fn append_exact_buffer_match_hover(
         format_npkg_status(binding.npkg_v3_blob.as_ref())
     ));
     md.push_str("- **execution_admitted**: `false`\n");
-    if let Some(ref sid) = binding.spec_id {
-        let pareto = lookup_pareto_summaries(ctx.store, ctx.store_dir, sid)?;
-        append_pareto_markdown(md, &pareto);
-    }
+    append_pareto_markdown(md, &pareto);
     Ok(())
+}
+
+fn append_open_doc_header_markdown(md: &mut String, analyzed: &AnalyzedDocument) {
+    md.push_str(&format!("### Noble SSA Buffer `fn {}`\n", analyzed.fn_name));
+    md.push_str(&format!("- **arity**: `{}`\n", analyzed.arity));
+    md.push_str(&format!("- **dag_nodes**: `{}`\n", analyzed.dag_nodes));
+    md.push_str(&format!(
+        "- **static_stack_bytes**: `{}`\n",
+        analyzed.static_stack_bytes
+    ));
+    append_effect_signature_markdown(
+        md,
+        analyzed.body_effect_mask,
+        analyzed.has_world_token,
+        analyzed.static_ct_level,
+    );
+    md.push_str(&format!(
+        "- **dag_root**: `#{}`\n",
+        analyzed.dag_root.to_hex()
+    ));
+    md.push_str(&format!(
+        "- **dag_blob**: `{}`\n",
+        analyzed.dag_blob.to_hex()
+    ));
+    md.push_str(&format!(
+        "- **signature_digest**: `{}`\n",
+        analyzed.signature_digest.to_hex()
+    ));
+    md.push_str(&format!("- **ssa_blake3**: `{}`\n", analyzed.ssa_blake3));
 }
 
 fn render_open_doc_hover(
@@ -2144,23 +2860,7 @@ fn render_open_doc_hover(
     analyzed: &AnalyzedDocument,
 ) -> Result<String, (i64, &'static str, String)> {
     let mut md = String::new();
-    md.push_str(&format!("### Noble SSA Buffer `fn {}`\n", analyzed.fn_name));
-    md.push_str(&format!("- **arity**: `{}`\n", analyzed.arity));
-    md.push_str(&format!("- **dag_nodes**: `{}`\n", analyzed.dag_nodes));
-    md.push_str(&format!(
-        "- **static_stack_bytes**: `{}`\n",
-        analyzed.static_stack_bytes
-    ));
-    md.push_str(&format!(
-        "- **dag_root**: `#{}`\n",
-        analyzed.dag_root.to_hex()
-    ));
-    md.push_str(&format!("- **dag_blob**: `{}`\n", analyzed.dag_blob.to_hex()));
-    md.push_str(&format!(
-        "- **signature_digest**: `{}`\n",
-        analyzed.signature_digest.to_hex()
-    ));
-    md.push_str(&format!("- **ssa_blake3**: `{}`\n", analyzed.ssa_blake3));
+    append_open_doc_header_markdown(&mut md, analyzed);
 
     if let Some((store, snap)) = live_opt {
         match find_matching_term_for_buffer(snap, analyzed) {
@@ -2196,6 +2896,7 @@ fn render_open_doc_hover(
         }
     }
 
+    md.push_str("- **proof_cache_badge**: `[Unproved]` (uncommitted buffer)\n");
     md.push_str("- **spec_id**: `none`\n");
     md.push_str("- **npkg_v3**: absent [execution_admitted: false]\n");
     md.push_str("- **execution_admitted**: `false`\n");
@@ -2224,76 +2925,13 @@ fn saturating_u32(val: usize) -> u32 {
     }
 }
 
-struct EffectAcc {
-    has_world: bool,
-    has_mem_w: bool,
-    has_mem_r: bool,
-}
-
-fn step_stmt_effect<'a>(
-    stmt: &'a StoreWorldStmt,
-    acc: &mut EffectAcc,
-    stack: &mut Vec<&'a StoreWorldStmt>,
-) {
-    match stmt {
-        StoreWorldStmt::Nop
-        | StoreWorldStmt::SetConst { dst: _, imm: _ }
-        | StoreWorldStmt::Copy { dst: _, src: _ }
-        | StoreWorldStmt::BinOp { op: _, dst: _, lhs: _, rhs: _ }
-        | StoreWorldStmt::BreakIf { cond_slot: _ } => {}
-        StoreWorldStmt::Load { rc, width: _, dst: _, base: _, idx: _ }
-        | StoreWorldStmt::LoadBE { rc, width: _, dst: _, base: _, idx: _ } => {
-            acc.has_mem_r = true;
-            match rc {
-                MemRegionClass::Ram => {}
-                MemRegionClass::MmioVolatile => {
-                    acc.has_world = true;
-                }
-            }
-        }
-        StoreWorldStmt::Store { rc, width: _, base: _, idx: _, val: _ }
-        | StoreWorldStmt::StoreBE { rc, width: _, base: _, idx: _, val: _ } => {
-            acc.has_mem_w = true;
-            match rc {
-                MemRegionClass::Ram => {}
-                MemRegionClass::MmioVolatile => {
-                    acc.has_world = true;
-                }
-            }
-        }
-        StoreWorldStmt::Call { dst: _, callee_idx: _, callee_hash: _, args: _ }
-        | StoreWorldStmt::CallSW { dst: _, callee_idx: _, callee_hash: _, args: _ } => {
-            acc.has_world = true;
-        }
-        StoreWorldStmt::IfNz { cond: _, then_body, else_body } => {
-            stack.push(else_body);
-            stack.push(then_body);
-        }
-        StoreWorldStmt::ForLoop { count_slot: _, iter_slot: _, body } => {
-            stack.push(body);
-        }
-        StoreWorldStmt::Pair(first, second) => {
-            stack.push(second);
-            stack.push(first);
-        }
-    }
-}
-
-fn classify_static_effect(prog: &StoreWorldSsaProgram) -> StaticEffectTag {
-    let mut acc = EffectAcc {
-        has_world: false,
-        has_mem_w: false,
-        has_mem_r: false,
-    };
-    let mut stack: Vec<&StoreWorldStmt> = vec![prog.body()];
-    while let Some(stmt) = stack.pop() {
-        step_stmt_effect(stmt, &mut acc, &mut stack);
-    }
-    if acc.has_world {
+const fn classify_static_effect_from_mask(mask: EffectMask) -> StaticEffectTag {
+    let bits = mask.raw();
+    if (bits & (EFFECT_WORLD_TOKEN | EFFECT_CALL_SW)) != 0 {
         StaticEffectTag::World
-    } else if acc.has_mem_w {
+    } else if (bits & EFFECT_MEM_WRITE) != 0 {
         StaticEffectTag::MemWrite
-    } else if acc.has_mem_r {
+    } else if (bits & EFFECT_MEM_READ) != 0 {
         StaticEffectTag::MemRead
     } else {
         StaticEffectTag::Pure
@@ -2436,16 +3074,10 @@ fn split_virtual_doc_tail(tail: &str) -> Result<(&str, Option<&str>, Option<&str
         (None, None) => Ok((tail, None, None)),
         (Some(hp), None) => Ok((&tail[..hp], Some(&tail[hp + 1..]), None)),
         (None, Some(qp)) => Ok((&tail[..qp], None, Some(&tail[qp + 1..]))),
-        (Some(hp), Some(qp)) if hp < qp => Ok((
-            &tail[..hp],
-            Some(&tail[hp + 1..qp]),
-            Some(&tail[qp + 1..]),
-        )),
-        (Some(hp), Some(qp)) => Ok((
-            &tail[..qp],
-            Some(&tail[hp + 1..]),
-            Some(&tail[qp + 1..hp]),
-        )),
+        (Some(hp), Some(qp)) if hp < qp => {
+            Ok((&tail[..hp], Some(&tail[hp + 1..qp]), Some(&tail[qp + 1..])))
+        }
+        (Some(hp), Some(qp)) => Ok((&tail[..qp], Some(&tail[hp + 1..]), Some(&tail[qp + 1..hp]))),
     }
 }
 
@@ -2455,7 +3087,10 @@ fn parse_virtual_doc_uri(raw_uri: &str) -> Result<ParsedVirtualDocUri, RpcErr> {
             "`noble/virtualDocument` URI must use `noble-ucm:///` scheme",
         ));
     };
-    if rest.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\') {
+    if rest
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
+    {
         return Err(invalid_params(
             "`noble/virtualDocument` URI contains forbidden whitespace, control, or backslash characters",
         ));
@@ -2465,8 +3100,8 @@ fn parse_virtual_doc_uri(raw_uri: &str) -> Result<ParsedVirtualDocUri, RpcErr> {
             "`noble/virtualDocument` URI must have format `noble-ucm:///<branch>/<path>`",
         ));
     };
-    let branch = BranchName::parse(raw_branch)
-        .map_err(|e| (RPC_INVALID_PARAMS, e.code, e.message))?;
+    let branch =
+        BranchName::parse(raw_branch).map_err(|e| (RPC_INVALID_PARAMS, e.code, e.message))?;
 
     let (raw_path, raw_hash, raw_query) = split_virtual_doc_tail(tail)?;
     let style = match raw_query {
@@ -2526,11 +3161,14 @@ fn parse_lsp_u32_pos(obj: &Map<String, Value>, label: &str) -> Result<LspPositio
         .get("line")
         .and_then(Value::as_u64)
         .ok_or_else(|| invalid_params(format!("`{label}.line` must be a non-negative integer")))?;
-    let char_u64 = obj.get("character").and_then(Value::as_u64).ok_or_else(|| {
-        invalid_params(format!(
-            "`{label}.character` must be a non-negative integer"
-        ))
-    })?;
+    let char_u64 = obj
+        .get("character")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            invalid_params(format!(
+                "`{label}.character` must be a non-negative integer"
+            ))
+        })?;
     let line_u32 = u32::try_from(line_u64)
         .map_err(|_| invalid_params(format!("`{label}.line` exceeds u32::MAX")))?;
     let char_u32 = u32::try_from(char_u64)
@@ -2851,6 +3489,30 @@ fn make_command_code_action(
     })
 }
 
+fn make_move_term_code_action(
+    branch: &BranchName,
+    path: &str,
+    dag_root: &Blake3Hex32,
+    caller_count: usize,
+) -> Value {
+    let rename_title = format!("Noble UCM: Rename `{path}` in namespace (zero-cost move preview)");
+    make_command_code_action(
+        &rename_title,
+        "refactor.rewrite",
+        "noble.ucm.moveTerm",
+        vec![json!({
+            "branch": branch.as_str(),
+            "old_path": path,
+            "dag_root": dag_root.to_hex(),
+            "affected_callers": caller_count,
+            "zero_cost_hash_preserved": true,
+            "proposal_only": true,
+            "cli_command": format!("noble ucm move {path} <new.path> --branch {}", branch.as_str()),
+            "execution_admitted": false,
+        })],
+    )
+}
+
 fn build_exact_match_code_actions(
     snap: &NamespaceSnapshot,
     branch: &BranchName,
@@ -2904,16 +3566,25 @@ fn build_exact_match_code_actions(
             })],
         ));
     }
+
+    out.push(make_move_term_code_action(
+        branch,
+        path,
+        &binding.dag_root,
+        callers.len(),
+    ));
 }
 
-fn build_divergent_code_action(
+fn build_divergent_code_actions(
+    snap: &NamespaceSnapshot,
     branch: &BranchName,
     path: &str,
     stored_dag_root: &Blake3Hex32,
     new_dag_root: &Blake3Hex32,
-) -> Value {
+    out: &mut Vec<Value>,
+) {
     let title = format!("Noble UCM: Update `{path}` in store (hash diverged)");
-    make_command_code_action(
+    out.push(make_command_code_action(
         &title,
         "quickfix",
         "noble.ucm.updateTerm",
@@ -2924,7 +3595,130 @@ fn build_divergent_code_action(
             "new_dag_root": new_dag_root.to_hex(),
             "execution_admitted": false,
         })],
-    )
+    ));
+
+    let callers = compute_reverse_dep_callers(snap, Some(path), stored_dag_root);
+    let patch_title = format!(
+        "Noble UCM: Preview patch frontier for `{path}` ({} caller(s))",
+        callers.len()
+    );
+    out.push(make_command_code_action(
+        &patch_title,
+        "refactor.rewrite",
+        "noble.ucm.patchPreview",
+        vec![json!({
+            "branch": branch.as_str(),
+            "path": path,
+            "old_dag_root": stored_dag_root.to_hex(),
+            "new_dag_root": new_dag_root.to_hex(),
+            "affected_callers": callers,
+            "proposal_only": true,
+            "cli_command": format!("noble ucm update <file.nssa> --as {path} --branch {}", branch.as_str()),
+            "execution_admitted": false,
+        })],
+    ));
+}
+
+fn parse_rename_params(params: Option<&Value>) -> Result<(String, usize, usize, String), RpcErr> {
+    let (uri, line, character) = parse_text_doc_position(params)?;
+    let new_name = params
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("newName"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            invalid_params("missing string `params.newName` for `textDocument/rename`")
+        })?;
+    if new_name.is_empty() || new_name.len() > MAX_UCM_PATH_BYTES {
+        return Err(invalid_params(format!(
+            "`params.newName` length outside 1..={MAX_UCM_PATH_BYTES}"
+        )));
+    }
+    Ok((uri, line, character, new_name.to_string()))
+}
+
+fn is_path_boundary_byte(b: Option<u8>) -> bool {
+    match b {
+        None => true,
+        Some(ch) => !is_ucm_token_char(char::from(ch)),
+    }
+}
+
+fn collect_path_text_edits(doc_text: &str, old_path: &str, new_path: &str) -> Vec<Value> {
+    let mut edits: Vec<Value> = Vec::new();
+    let old_len = old_path.len();
+    if old_len == 0 {
+        return edits;
+    }
+    for (line_idx, raw_line) in doc_text.split('\n').enumerate() {
+        let line = strip_trailing_cr(raw_line);
+        let bytes = line.as_bytes();
+        let mut search_from = 0usize;
+        while let Some(rel) = line.get(search_from..).and_then(|s| s.find(old_path)) {
+            let start = search_from.saturating_add(rel);
+            let end = start.saturating_add(old_len);
+            let prev_b = start.checked_sub(1).and_then(|i| bytes.get(i).copied());
+            let next_b = bytes.get(end).copied();
+            if is_path_boundary_byte(prev_b) && is_path_boundary_byte(next_b) {
+                let start_u16 = line.get(..start).map_or(0, utf16_len);
+                let end_u16 = line.get(..end).map_or(start_u16, utf16_len);
+                edits.push(json!({
+                    "range": {
+                        "start": { "line": saturating_u32(line_idx), "character": saturating_u32(start_u16) },
+                        "end": { "line": saturating_u32(line_idx), "character": saturating_u32(end_u16) },
+                    },
+                    "newText": new_path,
+                }));
+            }
+            search_from = end;
+            if edits.len() >= MAX_LSP_INLAY_HINTS {
+                return edits;
+            }
+        }
+    }
+    edits
+}
+
+fn build_rename_preview_response(
+    branch: &BranchName,
+    snap: &NamespaceSnapshot,
+    uri: &str,
+    doc: &OpenDocument,
+    old_path: &str,
+    new_path: &str,
+    binding: &TermBinding,
+) -> Result<Value, RpcErr> {
+    if new_path == old_path {
+        return Err(invalid_params(format!(
+            "`newName` `{new_path}` equals current UCM path `{old_path}`"
+        )));
+    }
+    if snap.terms.contains_key(new_path) {
+        return Err(invalid_params(format!(
+            "target UCM path `{new_path}` already exists on branch `{}`",
+            branch.as_str()
+        )));
+    }
+    let callers = compute_reverse_dep_callers(snap, Some(old_path), &binding.dag_root);
+    let edits = collect_path_text_edits(&doc.text, old_path, new_path);
+    let mut changes = Map::new();
+    if !edits.is_empty() {
+        changes.insert(uri.to_string(), Value::Array(edits));
+    }
+    Ok(json!({
+        "changes": Value::Object(changes),
+        "nobleUcmRenamePreview": {
+            "proposal_only": true,
+            "store_mutated": false,
+            "zero_cost_hash_preserved": true,
+            "branch": branch.as_str(),
+            "old_path": old_path,
+            "new_path": new_path,
+            "dag_root": binding.dag_root.to_hex(),
+            "affected_callers": callers,
+            "cli_command": format!("noble ucm move {old_path} {new_path} --branch {}", branch.as_str()),
+            "execution_admitted": false,
+        }
+    }))
 }
 
 fn build_uncommitted_code_action(branch: &BranchName, analyzed: &AnalyzedDocument) -> Value {

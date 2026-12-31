@@ -39,3 +39,4 @@ pub mod valence_bridge;
 pub mod view;
 pub mod wasm_uleb_check;
 pub mod workflow_cli;
+pub mod z3_contract_oracle;

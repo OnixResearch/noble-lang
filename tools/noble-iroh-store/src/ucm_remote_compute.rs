@@ -11,7 +11,7 @@
 //!   connections, streams, per-peer quotas, idle/stream timeouts, and fail-closed JSON decoding.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -26,8 +26,19 @@ use noble_embed::spec_hotswap::{
 use noble_store_core::core::{
     reject_duplicate_json_keys, Blake3Hex32, CoreError, MAX_BUNDLE_BYTES,
 };
-use noble_store_core::local_disk::UcmBranchName;
-use noble_store_core::ucm_namespace::UcmPath;
+use noble_store_core::flat_dag_store::E_FLAT_DAG_ROOT_MISMATCH;
+use noble_store_core::local_disk::{
+    open_existing_local_store_if_present, read_proof_cache_root_file, read_ucm_branch_head,
+    ProofCacheRootLock, ShardedDiskBlobStore, UcmBranchName,
+};
+use noble_store_core::storage_port::SlotStoragePort;
+use noble_store_core::ucm_namespace::{
+    get_snapshot, UcmPath, E_UCM_CLOSURE_BLOB_MISSING, E_UCM_SNAPSHOT_NOT_FOUND,
+};
+use noble_store_core::ucm_proof_cache::{
+    get_proof_cache_entry, put_proof_cache_entry, validate_cache_isa_tag, ProofCacheEntry,
+    ProofCacheKey, ProofCacheKind, ProofCachePayload,
+};
 use noble_verify_core::lean_kernel_nostd::{
     BaseEnvCheckpoint, DeltaCodeBinding, KernelCheckLimits,
 };
@@ -38,24 +49,69 @@ use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
 use noble_verify_core::pqc_lms::{
     ct_root_eq, HssPublicKey, HssSignature, LmsPublicKey, LmsSignature,
 };
+use noble_verify_ext::flat_ssa_dag::{DagDigest, FlatDagArena, ReconstructedStoreWorldProg};
+use noble_verify_ext::noble_ssa_ast::{
+    ScalarBinOp, StoreWorldStmt, MAX_SW_NESTING_DEPTH, MAX_SW_SLOTS,
+};
 use noble_verify_ext::vcgen_refine_pipeline::refinements::RefinementCalleeContract;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::bao_stream_verify::{chunk_count_for_len, BaoEncodedStream};
+use crate::fleet_registry::{
+    parse_udp_port_flag, resolve_fleet_client_target, FleetClientPeerInput,
+};
 use crate::iroh_transport::{
     bind_endpoint_with_profile, ensure_stream_eof, format_error_chain, init_live_allowed_peers,
-    live_allows_peer, live_bind_profile_snapshot, query_execd_health, read_bounded_payload,
-    read_exact_chunked, truncate_utf8_bytes, validate_peer_addr_for_profile, write_frame,
-    LiveAllowedPeers, PerPeerStreamGuard, PerPeerStreamLimiter, TransportBindProfile,
-    E_TRANSPORT_AUTH_REQUIRED, E_TRANSPORT_PEER_UNAUTHORIZED, MAX_CONCURRENT_CONNS_PER_PEER,
-    MAX_PEER_NODE_CONCURRENT_CONNS, MAX_PEER_NODE_CONCURRENT_STREAMS, MAX_STREAMS_PER_PEER,
+    live_allows_peer, live_bind_profile_snapshot, load_secret_key_file, query_execd_health,
+    read_bounded_payload, read_exact_chunked, truncate_utf8_bytes, validate_peer_addr_for_profile,
+    write_frame, LiveAllowedPeers, PerPeerStreamGuard, PerPeerStreamLimiter, TransportBindProfile,
+    E_TRANSPORT_ADDR_FORBIDDEN, E_TRANSPORT_AUTH_REQUIRED, E_TRANSPORT_PEER_UNAUTHORIZED,
+    MAX_CONCURRENT_CONNS_PER_PEER, MAX_PEER_NODE_CONCURRENT_CONNS,
+    MAX_PEER_NODE_CONCURRENT_STREAMS, MAX_STREAMS_PER_PEER,
 };
-use crate::ucm_sync::{ucm_remote_exec_over_quic_bao, RemoteExecMode, DEFAULT_UCM_BRANCH};
+use crate::ucm_sync::{
+    access_allowed_peer_count, access_allows_peer, resolve_term_selector,
+    ucm_remote_exec_over_quic_bao_with_profile, RemoteExecMode, UcmPushPolicy, UcmSyncAccessPolicy,
+    DEFAULT_UCM_BRANCH,
+};
 
 /// ALPN protocol identifier for live Gate-17 verified remote compute & continuation teleport.
 pub const NOBLE_UCM_COMPUTE_ALPN: &[u8] = b"noble-ucm-compute/v1";
+
+/// Canonical alias for the 3rd multiplexed fleet compute ALPN (`noble-ucm-compute/v1`).
+pub const UCM_COMPUTE_ALPN: &[u8] = NOBLE_UCM_COMPUTE_ALPN;
+
+/// Canonical health schema string for [`UcmComputeServerMetricsSnapshot`].
+pub const UCM_COMPUTE_HEALTH_SCHEMA: &str = "noble.ucm-health.v1";
+
+/// Wire frame kind byte for multiplexed `ComputeWireRequest` (`GetHealth` / `EvalPureTerm`).
+pub const COMPUTE_EVAL_REQ_KIND: u8 = 0x02;
+
+/// Hard wire cap on inbound `ComputeWireRequest` payloads (`128 KiB`).
+pub const MAX_COMPUTE_EVAL_REQ_BYTES: usize = 128 * 1024;
+
+/// Hard cap on argument count accepted by `ComputeWireRequest::EvalPureTerm`.
+pub const MAX_COMPUTE_EVAL_ARGS: usize = 16;
+
+/// Hard cap on loop iterations in deterministic StoreWorld pure evaluation.
+pub const MAX_EVAL_FOR_ITERS: u64 = 1 << 20;
+
+/// Hard cap on total executed statements in deterministic StoreWorld pure evaluation.
+pub const MAX_EVAL_TOTAL_STEPS: u64 = 4_000_000;
+
+/// Canonical `checker_id` recorded in `NPC1` `PureTest` entries written by fleet compute.
+pub const UCM_COMPUTE_CHECKER_ID: &str = "noble-ucm-compute/store-world-v1";
+
+/// Default canonical `isa_tag` used by `ucm-compute` CLI when `--isa-tag` is omitted.
+pub const DEFAULT_COMPUTE_ISA_TAG: &str = "x86_64-baseline";
+
+/// Fail-closed error code: pure StoreWorld term evaluation failed (arity, bounds, fuel, or format).
+pub const E_COMPUTE_EVAL_FAILED: &str = "E_COMPUTE_EVAL_FAILED";
+
+/// Fail-closed error code: term attempted impure memory or external call during `EvalPureTerm`.
+pub const E_COMPUTE_EVAL_IMPURE: &str = "E_COMPUTE_EVAL_IMPURE";
 
 /// Exact wire byte length of a 64-byte POD linear continuation token.
 pub const LINEAR_CONT_TOKEN_BYTES: usize = 64;
@@ -3101,25 +3157,1234 @@ fn process_teleport_request_sync(
 }
 
 // ---------------------------------------------------------------------------
+// Multiplexed Fleet Pure Compute Protocol (`noble-ucm-compute/v1` 3rd ALPN)
+// ---------------------------------------------------------------------------
+
+const COMPUTE_PURE_INPUT_DOMAIN: &[u8] = b"noble-ucm-compute-input/v1\0";
+const COMPUTE_PURE_ARGS_ABI_DOMAIN: &[u8] = b"noble-ucm-compute-pure-args/v1\0";
+const COMPUTE_PURE_OUTPUT_DOMAIN: &[u8] = b"noble-ucm-compute-output/v1\0";
+
+/// Explicit persistence policy for `NPC1` `PureTest` entries computed by `EvalPureTerm`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComputeCacheWritePolicy {
+    /// Compute deterministically without mutating local disk (`cache_written = false`).
+    ReadOnly,
+    /// Persist verified `NPC1` `PureTest` entries into CAS and update `ucm-proof-cache.root`.
+    AllowCacheWrite,
+}
+
+impl ComputeCacheWritePolicy {
+    /// Derive default compute cache-write policy from a server's [`UcmPushPolicy`].
+    #[must_use]
+    pub const fn from_push_policy(policy: &UcmPushPolicy) -> Self {
+        match policy {
+            UcmPushPolicy::ReadOnly => Self::ReadOnly,
+            UcmPushPolicy::AllowLoopbackFastForward | UcmPushPolicy::AllowAuthorizedPeers(_) => {
+                Self::AllowCacheWrite
+            }
+        }
+    }
+
+    /// Stable machine-readable label for CLI banners and logs.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::AllowCacheWrite => "allow_cache_write",
+        }
+    }
+}
+
+/// Closed live per-peer authorization rule controlling `NPC1` cache writes in `EvalPureTerm`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComputeCacheWriteRule {
+    /// Always suppress disk persistence (`cache_written = false`), even if `UcmPushPolicy` allows
+    /// pushes.
+    ForceReadOnly,
+    /// Authorize compute cache writes strictly for peers authorized by the live `UcmPushPolicy`.
+    FollowPushPolicyPerPeer,
+    /// Authorize compute cache writes for any peer permitted by the live transport allowlist.
+    AllowAllAuthorizedPeers,
+}
+
+impl ComputeCacheWriteRule {
+    /// Map an explicit [`ComputeCacheWritePolicy`] to its corresponding live authorization rule.
+    #[must_use]
+    pub const fn from_explicit_policy(policy: ComputeCacheWritePolicy) -> Self {
+        match policy {
+            ComputeCacheWritePolicy::ReadOnly => Self::ForceReadOnly,
+            ComputeCacheWritePolicy::AllowCacheWrite => Self::AllowAllAuthorizedPeers,
+        }
+    }
+
+    /// Project this live rule alongside the live [`UcmPushPolicy`] to [`ComputeCacheWritePolicy`].
+    #[must_use]
+    pub const fn effective_policy(self, push_policy: &UcmPushPolicy) -> ComputeCacheWritePolicy {
+        match self {
+            Self::ForceReadOnly => ComputeCacheWritePolicy::ReadOnly,
+            Self::AllowAllAuthorizedPeers => ComputeCacheWritePolicy::AllowCacheWrite,
+            Self::FollowPushPolicyPerPeer => ComputeCacheWritePolicy::from_push_policy(push_policy),
+        }
+    }
+}
+
+/// Live operational health & metrics snapshot returned by `ComputeWireRequest::GetHealth`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UcmComputeServerMetricsSnapshot {
+    pub schema: String,
+    pub service: String,
+    pub endpoint_id: String,
+    pub bind_mode: String,
+    pub allowed_peer_count: usize,
+    pub served_requests: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub rejected_unauthorized_peers: u64,
+}
+
+/// Bounded request envelope sent over the multiplexed `noble-ucm-compute/v1` ALPN.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ComputeWireRequest {
+    GetHealth,
+    EvalPureTerm {
+        branch: String,
+        selector: String,
+        args: Vec<u64>,
+        isa_tag: String,
+    },
+}
+
+/// Bounded response envelope returned over the multiplexed `noble-ucm-compute/v1` ALPN.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ComputeWireResponse {
+    Health(UcmComputeServerMetricsSnapshot),
+    EvalResult {
+        ok: bool,
+        cache_hit: bool,
+        cache_written: bool,
+        output_digest: String,
+        return_value: Option<u64>,
+        step_count: u64,
+        dag_root: String,
+        cache_root: Option<String>,
+        execution_admitted: bool,
+    },
+}
+
+/// Client request parameters for [`ucm_compute_eval_over_quic_with_profile`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComputeEvalClientRequest {
+    pub branch: String,
+    pub selector: String,
+    pub args: Vec<u64>,
+    pub isa_tag: String,
+}
+
+/// Client-verified report returned by [`ucm_compute_eval_over_quic_with_profile`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UcmComputeEvalReport {
+    pub ok: bool,
+    pub branch: String,
+    pub selector: String,
+    pub isa_tag: String,
+    pub cache_hit: bool,
+    pub cache_written: bool,
+    pub output_digest: String,
+    pub return_value: Option<u64>,
+    pub step_count: u64,
+    pub dag_root: String,
+    pub cache_root: Option<String>,
+    pub execution_admitted: bool,
+}
+
+/// Compute canonical domain-separated BLAKE3 digest of `EvalPureTerm` input arguments.
+#[must_use]
+pub fn compute_pure_eval_input_digest(args: &[u64]) -> Blake3Hex32 {
+    let mut h = blake3::Hasher::new();
+    h.update(COMPUTE_PURE_INPUT_DOMAIN);
+    h.update(&(args.len() as u64).to_le_bytes());
+    for &arg in args {
+        h.update(&arg.to_le_bytes());
+    }
+    Blake3Hex32::from_bytes(*h.finalize().as_bytes())
+}
+
+/// Compute canonical domain-separated BLAKE3 `output_digest` for a pure StoreWorld evaluation.
+#[must_use]
+pub fn compute_pure_eval_output_digest(
+    dag_root: &Blake3Hex32,
+    input_digest: &Blake3Hex32,
+    return_value: u64,
+    step_count: u64,
+) -> Blake3Hex32 {
+    let mut h = blake3::Hasher::new();
+    h.update(COMPUTE_PURE_OUTPUT_DOMAIN);
+    h.update(dag_root.as_bytes());
+    h.update(input_digest.as_bytes());
+    h.update(&return_value.to_le_bytes());
+    h.update(&step_count.to_le_bytes());
+    Blake3Hex32::from_bytes(*h.finalize().as_bytes())
+}
+
+fn derive_pure_eval_abi_id(
+    signature_digest: &Blake3Hex32,
+    input_digest: &Blake3Hex32,
+) -> Blake3Hex32 {
+    let mut h = blake3::Hasher::new();
+    h.update(COMPUTE_PURE_ARGS_ABI_DOMAIN);
+    h.update(signature_digest.as_bytes());
+    h.update(input_digest.as_bytes());
+    Blake3Hex32::from_bytes(*h.finalize().as_bytes())
+}
+
+fn eval_scalar_binop(op: ScalarBinOp, a: u64, b: u64) -> u64 {
+    let shift = u32::from(b.to_le_bytes()[0] & 63);
+    match op {
+        ScalarBinOp::Add => a.wrapping_add(b),
+        ScalarBinOp::Sub => a.wrapping_sub(b),
+        ScalarBinOp::Mul => a.wrapping_mul(b),
+        ScalarBinOp::Band => a & b,
+        ScalarBinOp::Bor => a | b,
+        ScalarBinOp::Bxor => a ^ b,
+        ScalarBinOp::Shl => a.wrapping_shl(shift),
+        ScalarBinOp::Shr => a.wrapping_shr(shift),
+        ScalarBinOp::Eq => u64::from(a == b),
+        ScalarBinOp::Ne => u64::from(a != b),
+        ScalarBinOp::Ult => u64::from(a < b),
+        ScalarBinOp::Ule => u64::from(a <= b),
+        ScalarBinOp::Slt => {
+            u64::from(i64::from_le_bytes(a.to_le_bytes()) < i64::from_le_bytes(b.to_le_bytes()))
+        }
+        ScalarBinOp::Sle => {
+            u64::from(i64::from_le_bytes(a.to_le_bytes()) <= i64::from_le_bytes(b.to_le_bytes()))
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PureEvalFlow {
+    Continue,
+    Break,
+}
+
+struct PureEvalState<'a> {
+    slots: Vec<u64>,
+    steps: u64,
+    cancelled: &'a AtomicBool,
+}
+
+impl PureEvalState<'_> {
+    fn tick(&mut self) -> Result<(), String> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(format!(
+                "{E_COMPUTE_EVAL_FAILED}: evaluation cancelled after stream timeout or revocation"
+            ));
+        }
+        self.steps = self.steps.saturating_add(1);
+        if self.steps > MAX_EVAL_TOTAL_STEPS {
+            return Err(format!(
+                "{E_COMPUTE_EVAL_FAILED}: step count exceeded MAX_EVAL_TOTAL_STEPS \
+                 ({MAX_EVAL_TOTAL_STEPS})"
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_slot(&self, idx: usize) -> Result<u64, String> {
+        self.slots
+            .get(idx)
+            .copied()
+            .ok_or_else(|| format!("{E_COMPUTE_EVAL_FAILED}: slot index {idx} out of bounds"))
+    }
+
+    fn write_slot(&mut self, idx: usize, val: u64) -> Result<(), String> {
+        let Some(slot) = self.slots.get_mut(idx) else {
+            return Err(format!(
+                "{E_COMPUTE_EVAL_FAILED}: destination slot index {idx} out of bounds"
+            ));
+        };
+        *slot = val;
+        Ok(())
+    }
+}
+
+fn reject_impure_or_internal_stmt(stmt: &StoreWorldStmt) -> Result<PureEvalFlow, String> {
+    match stmt {
+        StoreWorldStmt::Load {
+            rc: _,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::LoadBE {
+            rc: _,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::Store {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        }
+        | StoreWorldStmt::StoreBE {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        } => Err(format!(
+            "{E_COMPUTE_EVAL_IMPURE}: memory load/store operations are forbidden in EvalPureTerm"
+        )),
+        StoreWorldStmt::Call {
+            dst: _,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        }
+        | StoreWorldStmt::CallSW {
+            dst: _,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        } => Err(format!(
+            "{E_COMPUTE_EVAL_IMPURE}: external/callee calls are forbidden in standalone EvalPureTerm"
+        )),
+        StoreWorldStmt::IfNz {
+            cond: _,
+            then_body: _,
+            else_body: _,
+        }
+        | StoreWorldStmt::ForLoop {
+            count_slot: _,
+            iter_slot: _,
+            body: _,
+        }
+        | StoreWorldStmt::Pair(_, _)
+        | StoreWorldStmt::Nop
+        | StoreWorldStmt::SetConst { dst: _, imm: _ }
+        | StoreWorldStmt::Copy { dst: _, src: _ }
+        | StoreWorldStmt::BinOp {
+            op: _,
+            dst: _,
+            lhs: _,
+            rhs: _,
+        }
+        | StoreWorldStmt::BreakIf { cond_slot: _ } => Err(format!(
+            "{E_COMPUTE_EVAL_FAILED}: internal control-flow dispatch mismatch"
+        )),
+    }
+}
+
+fn eval_pure_stmt_leaf(
+    stmt: &StoreWorldStmt,
+    state: &mut PureEvalState<'_>,
+) -> Result<PureEvalFlow, String> {
+    state.tick()?;
+    match stmt {
+        StoreWorldStmt::Nop => Ok(PureEvalFlow::Continue),
+        StoreWorldStmt::SetConst { dst, imm } => {
+            state.write_slot(*dst, *imm)?;
+            Ok(PureEvalFlow::Continue)
+        }
+        StoreWorldStmt::Copy { dst, src } => {
+            let v = state.read_slot(*src)?;
+            state.write_slot(*dst, v)?;
+            Ok(PureEvalFlow::Continue)
+        }
+        StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
+            let lv = state.read_slot(*lhs)?;
+            let rv = state.read_slot(*rhs)?;
+            state.write_slot(*dst, eval_scalar_binop(*op, lv, rv))?;
+            Ok(PureEvalFlow::Continue)
+        }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            if state.read_slot(*cond_slot)? != 0 {
+                Ok(PureEvalFlow::Break)
+            } else {
+                Ok(PureEvalFlow::Continue)
+            }
+        }
+        other => reject_impure_or_internal_stmt(other),
+    }
+}
+
+fn eval_pure_stmt(
+    root_stmt: &StoreWorldStmt,
+    state: &mut PureEvalState<'_>,
+    cf_depth: usize,
+) -> Result<PureEvalFlow, String> {
+    if cf_depth > MAX_SW_NESTING_DEPTH {
+        return Err(format!(
+            "{E_COMPUTE_EVAL_FAILED}: control-flow depth exceeded {MAX_SW_NESTING_DEPTH}"
+        ));
+    }
+    let mut work: Vec<&StoreWorldStmt> = vec![root_stmt];
+    while let Some(stmt) = work.pop() {
+        match stmt {
+            StoreWorldStmt::Pair(first, second) => {
+                work.push(second.as_ref());
+                work.push(first.as_ref());
+            }
+            StoreWorldStmt::IfNz {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                state.tick()?;
+                let branch_stmt = if state.read_slot(*cond)? != 0 {
+                    then_body.as_ref()
+                } else {
+                    else_body.as_ref()
+                };
+                if eval_pure_stmt(branch_stmt, state, cf_depth.saturating_add(1))?
+                    == PureEvalFlow::Break
+                {
+                    return Ok(PureEvalFlow::Break);
+                }
+            }
+            StoreWorldStmt::ForLoop {
+                count_slot,
+                iter_slot,
+                body,
+            } => {
+                state.tick()?;
+                let cnt = state.read_slot(*count_slot)?;
+                if cnt > MAX_EVAL_FOR_ITERS {
+                    return Err(format!(
+                        "{E_COMPUTE_EVAL_FAILED}: loop trip count {cnt} exceeds \
+                         MAX_EVAL_FOR_ITERS ({MAX_EVAL_FOR_ITERS})"
+                    ));
+                }
+                state.write_slot(*iter_slot, 0)?;
+                for iter in 0..cnt {
+                    match eval_pure_stmt(body.as_ref(), state, cf_depth.saturating_add(1))? {
+                        PureEvalFlow::Continue => {
+                            state.write_slot(*iter_slot, iter.wrapping_add(1))?;
+                        }
+                        PureEvalFlow::Break => break,
+                    }
+                }
+            }
+            leaf => {
+                if eval_pure_stmt_leaf(leaf, state)? == PureEvalFlow::Break {
+                    return Ok(PureEvalFlow::Break);
+                }
+            }
+        }
+    }
+    Ok(PureEvalFlow::Continue)
+}
+
+/// Deterministically evaluate a pure [`ReconstructedStoreWorldProg`] with zero side effects and
+/// bounded loop/step budgets (`MAX_EVAL_FOR_ITERS`, `MAX_EVAL_TOTAL_STEPS`).
+pub fn eval_pure_store_world_prog(
+    prog: &ReconstructedStoreWorldProg,
+    args: &[u64],
+    cancelled: &AtomicBool,
+) -> Result<(u64, u64), String> {
+    if args.len() > MAX_COMPUTE_EVAL_ARGS {
+        return Err(format!(
+            "{E_COMPUTE_EVAL_FAILED}: arg count {} exceeds cap {MAX_COMPUTE_EVAL_ARGS}",
+            args.len()
+        ));
+    }
+    if args.len() != prog.arity {
+        return Err(format!(
+            "{E_COMPUTE_EVAL_FAILED}: expected {} argument(s), got {}",
+            prog.arity,
+            args.len()
+        ));
+    }
+    if prog.num_slots == 0 || prog.num_slots > MAX_SW_SLOTS {
+        return Err(format!(
+            "{E_COMPUTE_EVAL_FAILED}: num_slots {} outside 1..={MAX_SW_SLOTS}",
+            prog.num_slots
+        ));
+    }
+    if prog.arity > prog.num_slots || prog.ret_slot >= prog.num_slots {
+        return Err(format!(
+            "{E_COMPUTE_EVAL_FAILED}: invalid arity/ret_slot for num_slots {}",
+            prog.num_slots
+        ));
+    }
+    if !prog.callees.is_empty() || !prog.sw_callees.is_empty() || !prog.sw_imports.is_empty() {
+        return Err(format!(
+            "{E_COMPUTE_EVAL_IMPURE}: pure EvalPureTerm rejects terms declaring external callees \
+             or imports"
+        ));
+    }
+    let mut slots = vec![0u64; prog.num_slots];
+    for (idx, &arg) in args.iter().enumerate() {
+        slots[idx] = arg;
+    }
+    let mut state = PureEvalState {
+        slots,
+        steps: 0,
+        cancelled,
+    };
+    let _ = eval_pure_stmt(&prog.body, &mut state, 0)?;
+    let ret_val = state.read_slot(prog.ret_slot)?;
+    let step_count = state.steps.max(1);
+    Ok((ret_val, step_count))
+}
+
+pub(crate) struct MultiplexComputeAcceptShared {
+    pub(crate) endpoint_id: EndpointId,
+    pub(crate) store_dir: Arc<PathBuf>,
+    pub(crate) bind_profile: Arc<TransportBindProfile>,
+    pub(crate) access_policy: Arc<RwLock<UcmSyncAccessPolicy>>,
+    pub(crate) cache_write_rule: Arc<RwLock<ComputeCacheWriteRule>>,
+    pub(crate) served_requests: Arc<AtomicU64>,
+    pub(crate) cache_hits: Arc<AtomicU64>,
+    pub(crate) cache_misses: Arc<AtomicU64>,
+    pub(crate) rejected_unauthorized_peers: Arc<AtomicU64>,
+}
+
+impl MultiplexComputeAcceptShared {
+    fn metrics_snapshot(&self) -> UcmComputeServerMetricsSnapshot {
+        UcmComputeServerMetricsSnapshot {
+            schema: UCM_COMPUTE_HEALTH_SCHEMA.to_string(),
+            service: "ucm-compute".to_string(),
+            endpoint_id: self.endpoint_id.to_string(),
+            bind_mode: self.bind_profile.label().to_string(),
+            allowed_peer_count: access_allowed_peer_count(&self.access_policy),
+            served_requests: self.served_requests.load(Ordering::Acquire),
+            cache_hits: self.cache_hits.load(Ordering::Acquire),
+            cache_misses: self.cache_misses.load(Ordering::Acquire),
+            rejected_unauthorized_peers: self.rejected_unauthorized_peers.load(Ordering::Acquire),
+        }
+    }
+}
+
+pub(crate) struct MultiplexComputeStreamPermits {
+    _stream_permit: OwnedSemaphorePermit,
+    _peer_guard: PerPeerStreamGuard,
+}
+
+impl MultiplexComputeStreamPermits {
+    pub(crate) fn new(stream_permit: OwnedSemaphorePermit, peer_guard: PerPeerStreamGuard) -> Self {
+        Self {
+            _stream_permit: stream_permit,
+            _peer_guard: peer_guard,
+        }
+    }
+}
+
+async fn read_multiplex_compute_request(
+    recv: &mut iroh::endpoint::RecvStream,
+) -> Result<ComputeWireRequest, String> {
+    let mut header = [0u8; 5];
+    recv.read_exact(&mut header)
+        .await
+        .map_err(|e| format!("read compute request header failed: {e}"))?;
+    let kind = header[0];
+    if kind != COMPUTE_EVAL_REQ_KIND {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: unknown multiplex compute frame kind 0x{kind:02x}"
+        ));
+    }
+    let len_u32 = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+    let len = usize::try_from(len_u32)
+        .map_err(|_| format!("{E_COMPUTE_WIRE_LIMIT_EXCEEDED}: request length overflows usize"))?;
+    if len > MAX_COMPUTE_EVAL_REQ_BYTES {
+        return Err(format!(
+            "{E_COMPUTE_WIRE_LIMIT_EXCEEDED}: request {len} bytes exceeds cap \
+             {MAX_COMPUTE_EVAL_REQ_BYTES}"
+        ));
+    }
+    let payload = read_exact_chunked(recv, len)
+        .await
+        .map_err(|e| e.to_string())?;
+    ensure_stream_eof(recv).await.map_err(|e| e.to_string())?;
+    reject_duplicate_json_keys(&payload).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&payload)
+        .map_err(|e| format!("{E_COMPUTE_REMOTE_TAMPER}: malformed compute request JSON: {e}"))
+}
+
+async fn ensure_multiplex_compute_peer_authorized(
+    ctx: &MultiplexComputeAcceptShared,
+    remote_id: &EndpointId,
+    cancelled: &AtomicBool,
+    send: &mut iroh::endpoint::SendStream,
+) -> Result<bool, CoreError> {
+    if !cancelled.load(Ordering::Acquire) && access_allows_peer(&ctx.access_policy, remote_id) {
+        return Ok(true);
+    }
+    ctx.rejected_unauthorized_peers
+        .fetch_add(1, Ordering::AcqRel);
+    let msg = format!(
+        "{E_TRANSPORT_PEER_UNAUTHORIZED}: remote peer `{remote_id}` is not in allowed_peers"
+    );
+    let capped = truncate_utf8_bytes(&msg, MAX_COMPUTE_ERR_PAYLOAD_BYTES);
+    write_frame(send, COMPUTE_RESP_STATUS_ERR, capped.as_bytes()).await?;
+    Ok(false)
+}
+
+struct PureEvalExecutionContext<'a> {
+    store_dir: &'a Path,
+    access_policy: &'a Arc<RwLock<UcmSyncAccessPolicy>>,
+    cache_write_rule: &'a Arc<RwLock<ComputeCacheWriteRule>>,
+    remote_id: EndpointId,
+    cache_hits: &'a AtomicU64,
+    cache_misses: &'a AtomicU64,
+    cancelled: &'a AtomicBool,
+}
+
+fn load_and_verify_nfd1_for_selector(
+    store_dir: &Path,
+    branch_raw: &str,
+    selector: &str,
+) -> Result<(FlatDagArena, Blake3Hex32, Blake3Hex32, Option<Blake3Hex32>), String> {
+    let branch = UcmBranchName::parse(branch_raw).map_err(|e| e.to_string())?;
+    let Some(head) = read_ucm_branch_head(store_dir, &branch).map_err(|e| e.to_string())? else {
+        return Err(format!(
+            "{E_UCM_SNAPSHOT_NOT_FOUND}: branch `{}` has no committed head",
+            branch.as_str()
+        ));
+    };
+    let Some(store) = open_existing_local_store_if_present(store_dir).map_err(|e| e.to_string())?
+    else {
+        return Err(format!(
+            "{E_UCM_SNAPSHOT_NOT_FOUND}: branch `{}` head `{}` exists without store",
+            branch.as_str(),
+            head.to_hex()
+        ));
+    };
+    let snap = get_snapshot(&store, &head).map_err(|e| e.to_string())?;
+    let (_term_path, binding) = resolve_term_selector(&snap, selector)?;
+    let Some(dag_raw) = store
+        .get_blob(&binding.dag_blob)
+        .map_err(|e| e.to_string())?
+    else {
+        return Err(format!(
+            "{E_UCM_CLOSURE_BLOB_MISSING}: NFD1 blob `{}` missing from store",
+            binding.dag_blob.to_hex()
+        ));
+    };
+    let actual_blob = Blake3Hex32::of_bytes(&dag_raw);
+    if actual_blob != binding.dag_blob {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: NFD1 blob `{}` BLAKE3 integrity mismatch",
+            binding.dag_blob.to_hex()
+        ));
+    }
+    let arena = FlatDagArena::decode_nfd1(&dag_raw).map_err(|e| e.to_string())?;
+    let expected_root =
+        DagDigest::parse_hex(&binding.dag_root.to_hex()).map_err(|e| e.to_string())?;
+    if arena.root_digest() != expected_root {
+        return Err(format!(
+            "{E_FLAT_DAG_ROOT_MISMATCH}: NFD1 root `{}` disagrees with binding `{}`",
+            arena.root_digest().to_hex(),
+            binding.dag_root.to_hex()
+        ));
+    }
+    Ok((
+        arena,
+        binding.dag_root.clone(),
+        binding.signature_digest.clone(),
+        binding.spec_id.clone(),
+    ))
+}
+
+fn try_lookup_pure_eval_cache(
+    store_dir: &Path,
+    key: &ProofCacheKey,
+    input_digest: &Blake3Hex32,
+) -> Result<Option<(Blake3Hex32, u64, Blake3Hex32)>, String> {
+    let Some(cache_root) = read_proof_cache_root_file(store_dir).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let blobs_dir = store_dir.join("blobs");
+    let store = ShardedDiskBlobStore::open_existing(blobs_dir).map_err(|e| e.to_string())?;
+    let Some(entry) =
+        get_proof_cache_entry(&store, Some(&cache_root), key).map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    if entry.execution_admitted() {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: cached NPC1 entry asserted execution_admitted=true"
+        ));
+    }
+    match entry.payload() {
+        ProofCachePayload::PureTest {
+            input_digest: cached_input,
+            output_digest,
+            passed: true,
+            step_count,
+        } if cached_input == input_digest => {
+            Ok(Some((output_digest.clone(), *step_count, cache_root)))
+        }
+        ProofCachePayload::PureTest {
+            input_digest: _,
+            output_digest: _,
+            passed: _,
+            step_count: _,
+        }
+        | ProofCachePayload::OptionBProof {
+            npkg_v3_blob: _,
+            proof_nld1_blob: _,
+            semantics_blake3: _,
+            nanoda_stack_bytes: _,
+            con_ron_verified: _,
+            leanchecker_verified: _,
+            proven_step_bound: _,
+            proven_stack_bytes: _,
+        }
+        | ProofCachePayload::SiliconFuzz {
+            calls_executed: _,
+            guard_page_prot_none: _,
+            stack_poison_pattern: _,
+            mismatches: _,
+        } => Ok(None),
+    }
+}
+
+fn peer_authorized_for_compute_cache_write(
+    access_policy: &Arc<RwLock<UcmSyncAccessPolicy>>,
+    cache_write_rule: &Arc<RwLock<ComputeCacheWriteRule>>,
+    remote_id: &EndpointId,
+) -> bool {
+    let Ok(access_guard) = access_policy.read() else {
+        return false;
+    };
+    if !live_allows_peer(&access_guard.allowed_peers, remote_id) {
+        return false;
+    }
+    let Ok(rule_guard) = cache_write_rule.read() else {
+        return false;
+    };
+    match *rule_guard {
+        ComputeCacheWriteRule::ForceReadOnly => false,
+        ComputeCacheWriteRule::AllowAllAuthorizedPeers => true,
+        ComputeCacheWriteRule::FollowPushPolicyPerPeer => {
+            access_guard.push_policy.authorizes_peer(remote_id)
+        }
+    }
+}
+
+fn persist_pure_eval_cache_entry(
+    ctx: &PureEvalExecutionContext<'_>,
+    entry: &ProofCacheEntry,
+) -> Result<(bool, Option<String>), String> {
+    check_not_cancelled(ctx.cancelled)?;
+    if !access_allows_peer(ctx.access_policy, &ctx.remote_id) {
+        return Err(format!(
+            "{E_TRANSPORT_PEER_UNAUTHORIZED}: peer `{}` revoked before cache write",
+            ctx.remote_id
+        ));
+    }
+    if !peer_authorized_for_compute_cache_write(
+        ctx.access_policy,
+        ctx.cache_write_rule,
+        &ctx.remote_id,
+    ) {
+        let existing = read_proof_cache_root_file(ctx.store_dir).map_err(|e| e.to_string())?;
+        return Ok((false, existing.map(|r| r.to_hex())));
+    }
+    let lock = ProofCacheRootLock::acquire_existing(ctx.store_dir).map_err(|e| e.to_string())?;
+    check_not_cancelled(ctx.cancelled)?;
+    if !access_allows_peer(ctx.access_policy, &ctx.remote_id) {
+        return Err(format!(
+            "{E_TRANSPORT_PEER_UNAUTHORIZED}: peer `{}` revoked under cache lock",
+            ctx.remote_id
+        ));
+    }
+    if !peer_authorized_for_compute_cache_write(
+        ctx.access_policy,
+        ctx.cache_write_rule,
+        &ctx.remote_id,
+    ) {
+        let existing = read_proof_cache_root_file(ctx.store_dir).map_err(|e| e.to_string())?;
+        return Ok((false, existing.map(|r| r.to_hex())));
+    }
+    let current_root = read_proof_cache_root_file(ctx.store_dir).map_err(|e| e.to_string())?;
+    let mut blobs = ShardedDiskBlobStore::open_existing(ctx.store_dir.join("blobs"))
+        .map_err(|e| e.to_string())?;
+    let receipt = put_proof_cache_entry(&mut blobs, current_root.as_ref(), entry)
+        .map_err(|e| e.to_string())?;
+    lock.write_root(receipt.new_cache_root())
+        .map_err(|e| e.to_string())?;
+    Ok((true, Some(receipt.new_cache_root().to_hex())))
+}
+
+fn eval_and_cache_pure_term_miss(
+    ctx: &PureEvalExecutionContext<'_>,
+    arena: &FlatDagArena,
+    dag_root: &Blake3Hex32,
+    input_digest: Blake3Hex32,
+    cache_key: ProofCacheKey,
+    args: &[u64],
+) -> Result<ComputeWireResponse, String> {
+    let prog = arena.to_store_world_prog().map_err(|e| e.to_string())?;
+    let (return_value, step_count) = eval_pure_store_world_prog(&prog, args, ctx.cancelled)?;
+    let output_digest =
+        compute_pure_eval_output_digest(dag_root, &input_digest, return_value, step_count);
+    let entry = ProofCacheEntry::new(
+        cache_key,
+        ProofCachePayload::PureTest {
+            input_digest,
+            output_digest: output_digest.clone(),
+            passed: true,
+            step_count,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    ctx.cache_misses.fetch_add(1, Ordering::AcqRel);
+    let (cache_written, cache_root) = persist_pure_eval_cache_entry(ctx, &entry)?;
+    Ok(ComputeWireResponse::EvalResult {
+        ok: true,
+        cache_hit: false,
+        cache_written,
+        output_digest: output_digest.to_hex(),
+        return_value: Some(return_value),
+        step_count,
+        dag_root: dag_root.to_hex(),
+        cache_root,
+        execution_admitted: false,
+    })
+}
+
+fn dispatch_eval_pure_term_sync(
+    ctx: &PureEvalExecutionContext<'_>,
+    branch: String,
+    selector: String,
+    args: Vec<u64>,
+    isa_tag: String,
+) -> Result<ComputeWireResponse, String> {
+    check_not_cancelled(ctx.cancelled)?;
+    if !access_allows_peer(ctx.access_policy, &ctx.remote_id) {
+        return Err(format!(
+            "{E_TRANSPORT_PEER_UNAUTHORIZED}: remote peer `{}` is not in allowed_peers",
+            ctx.remote_id
+        ));
+    }
+    if args.len() > MAX_COMPUTE_EVAL_ARGS {
+        return Err(format!(
+            "{E_COMPUTE_EVAL_FAILED}: argument count {} exceeds cap {MAX_COMPUTE_EVAL_ARGS}",
+            args.len()
+        ));
+    }
+    validate_cache_isa_tag(&isa_tag).map_err(|e| e.to_string())?;
+
+    let (arena, dag_root, signature_digest, spec_id_opt) =
+        load_and_verify_nfd1_for_selector(ctx.store_dir, &branch, &selector)?;
+    let input_digest = compute_pure_eval_input_digest(&args);
+    let cache_key = ProofCacheKey {
+        dag_root: dag_root.clone(),
+        spec_id: spec_id_opt.unwrap_or_else(|| dag_root.clone()),
+        abi_id: derive_pure_eval_abi_id(&signature_digest, &input_digest),
+        checker_id: UCM_COMPUTE_CHECKER_ID.to_string(),
+        isa_tag,
+        kind: ProofCacheKind::PureTest,
+    };
+
+    if let Some((output_digest, step_count, cache_root)) =
+        try_lookup_pure_eval_cache(ctx.store_dir, &cache_key, &input_digest)?
+    {
+        ctx.cache_hits.fetch_add(1, Ordering::AcqRel);
+        return Ok(ComputeWireResponse::EvalResult {
+            ok: true,
+            cache_hit: true,
+            cache_written: false,
+            output_digest: output_digest.to_hex(),
+            return_value: None,
+            step_count,
+            dag_root: dag_root.to_hex(),
+            cache_root: Some(cache_root.to_hex()),
+            execution_admitted: false,
+        });
+    }
+    eval_and_cache_pure_term_miss(ctx, &arena, &dag_root, input_digest, cache_key, &args)
+}
+
+async fn write_multiplex_compute_err(
+    send: &mut iroh::endpoint::SendStream,
+    msg: &str,
+) -> Result<(), CoreError> {
+    let capped = truncate_utf8_bytes(msg, MAX_COMPUTE_ERR_PAYLOAD_BYTES);
+    write_frame(send, COMPUTE_RESP_STATUS_ERR, capped.as_bytes()).await
+}
+
+async fn run_eval_pure_term_blocking(
+    ctx: &MultiplexComputeAcceptShared,
+    remote_id: EndpointId,
+    permits: Arc<MultiplexComputeStreamPermits>,
+    cancelled: Arc<AtomicBool>,
+    req: ComputeEvalClientRequest,
+) -> Result<Result<ComputeWireResponse, String>, CoreError> {
+    let store_dir = (*ctx.store_dir).clone();
+    let access_policy = Arc::clone(&ctx.access_policy);
+    let cache_write_rule = Arc::clone(&ctx.cache_write_rule);
+    let cache_hits = Arc::clone(&ctx.cache_hits);
+    let cache_misses = Arc::clone(&ctx.cache_misses);
+    tokio::task::spawn_blocking(move || {
+        let _held = permits;
+        let eval_ctx = PureEvalExecutionContext {
+            store_dir: &store_dir,
+            access_policy: &access_policy,
+            cache_write_rule: &cache_write_rule,
+            remote_id,
+            cache_hits: &cache_hits,
+            cache_misses: &cache_misses,
+            cancelled: &cancelled,
+        };
+        dispatch_eval_pure_term_sync(&eval_ctx, req.branch, req.selector, req.args, req.isa_tag)
+    })
+    .await
+    .map_err(|e| CoreError::Transport(format!("compute eval worker join failed: {e}")))
+}
+
+pub(crate) async fn handle_multiplex_compute_bi_stream(
+    ctx: Arc<MultiplexComputeAcceptShared>,
+    remote_id: EndpointId,
+    send: &mut iroh::endpoint::SendStream,
+    recv: &mut iroh::endpoint::RecvStream,
+    permits: Arc<MultiplexComputeStreamPermits>,
+    cancelled: Arc<AtomicBool>,
+) -> Result<(), CoreError> {
+    if !ensure_multiplex_compute_peer_authorized(&ctx, &remote_id, &cancelled, send).await? {
+        return Ok(());
+    }
+    ctx.served_requests.fetch_add(1, Ordering::AcqRel);
+    let req = match read_multiplex_compute_request(recv).await {
+        Ok(r) => r,
+        Err(msg) => return write_multiplex_compute_err(send, &msg).await,
+    };
+    if !ensure_multiplex_compute_peer_authorized(&ctx, &remote_id, &cancelled, send).await? {
+        return Ok(());
+    }
+    let resp = match req {
+        ComputeWireRequest::GetHealth => ComputeWireResponse::Health(ctx.metrics_snapshot()),
+        ComputeWireRequest::EvalPureTerm {
+            branch,
+            selector,
+            args,
+            isa_tag,
+        } => {
+            let client_req = ComputeEvalClientRequest {
+                branch,
+                selector,
+                args,
+                isa_tag,
+            };
+            match run_eval_pure_term_blocking(&ctx, remote_id, permits, cancelled, client_req)
+                .await?
+            {
+                Ok(r) => r,
+                Err(msg) => return write_multiplex_compute_err(send, &msg).await,
+            }
+        }
+    };
+    let resp_bytes = serde_json::to_vec(&resp)
+        .map_err(|e| CoreError::Transport(format!("encode compute response failed: {e}")))?;
+    if resp_bytes.len() > MAX_COMPUTE_WIRE_RESP_BYTES {
+        let msg = format!(
+            "{E_COMPUTE_WIRE_LIMIT_EXCEEDED}: response {} bytes exceeds \
+             {MAX_COMPUTE_WIRE_RESP_BYTES}",
+            resp_bytes.len()
+        );
+        return write_multiplex_compute_err(send, &msg).await;
+    }
+    write_frame(send, COMPUTE_RESP_STATUS_OK, &resp_bytes).await
+}
+
+async fn send_multiplex_compute_rpc(
+    peer_addr: EndpointAddr,
+    secret_key: Option<SecretKey>,
+    profile: &TransportBindProfile,
+    req: &ComputeWireRequest,
+) -> Result<ComputeWireResponse, String> {
+    validate_target_peer_for_compute_profile(&peer_addr, profile)?;
+    let req_bytes =
+        serde_json::to_vec(req).map_err(|e| format!("encode compute request failed: {e}"))?;
+    if req_bytes.len() > MAX_COMPUTE_EVAL_REQ_BYTES {
+        return Err(format!(
+            "{E_COMPUTE_WIRE_LIMIT_EXCEEDED}: outbound compute request {} bytes exceeds cap \
+             {MAX_COMPUTE_EVAL_REQ_BYTES}",
+            req_bytes.len()
+        ));
+    }
+    let endpoint = bind_endpoint_with_profile(Vec::new(), secret_key, profile)
+        .await
+        .map_err(|e| e.to_string())?;
+    let rpc_fut = async {
+        let conn = endpoint
+            .connect(peer_addr, UCM_COMPUTE_ALPN)
+            .await
+            .map_err(|e| format!("iroh compute connect failed: {}", format_error_chain(&e)))?;
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| format!("iroh compute open_bi failed: {}", format_error_chain(&e)))?;
+        write_frame(&mut send, COMPUTE_EVAL_REQ_KIND, &req_bytes)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (status, payload) = read_bounded_payload(&mut recv, MAX_COMPUTE_WIRE_RESP_BYTES)
+            .await
+            .map_err(|e| e.to_string())?;
+        conn.close(0u32.into(), b"done");
+        if status != COMPUTE_RESP_STATUS_OK {
+            let msg = String::from_utf8_lossy(&payload).into_owned();
+            return Err(format!("remote compute peer rejected request: {msg}"));
+        }
+        reject_duplicate_json_keys(&payload).map_err(|e| e.to_string())?;
+        serde_json::from_slice(&payload)
+            .map_err(|e| format!("{E_COMPUTE_REMOTE_TAMPER}: malformed compute response JSON: {e}"))
+    };
+    let outcome = tokio::time::timeout(COMPUTE_STREAM_TIMEOUT, rpc_fut)
+        .await
+        .map_err(|_| "remote compute QUIC RPC timed out".to_string())?;
+    endpoint.close().await;
+    outcome
+}
+
+fn validate_compute_health_snapshot(
+    snap: &UcmComputeServerMetricsSnapshot,
+    expected_peer_id: &EndpointId,
+) -> Result<(), String> {
+    if snap.schema != UCM_COMPUTE_HEALTH_SCHEMA {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: GetHealth schema `{}` != `{UCM_COMPUTE_HEALTH_SCHEMA}`",
+            snap.schema
+        ));
+    }
+    if snap.service != "ucm-compute" {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: GetHealth service `{}` != `ucm-compute`",
+            snap.service
+        ));
+    }
+    if snap.endpoint_id != expected_peer_id.to_string() {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: GetHealth endpoint_id `{}` disagrees with dialed peer \
+             `{expected_peer_id}`",
+            snap.endpoint_id
+        ));
+    }
+    if !TransportBindProfile::is_valid_label(&snap.bind_mode) {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: GetHealth unknown bind_mode `{}`",
+            snap.bind_mode
+        ));
+    }
+    Ok(())
+}
+
+/// Query a live [`crate::ucm_multiplex::IrohUcmMultiplexServer`]'s `noble-ucm-compute/v1` health
+/// & metrics snapshot over QUIC using an explicit [`TransportBindProfile`].
+pub async fn ucm_compute_health_over_quic_with_profile(
+    peer_addr: EndpointAddr,
+    secret_key: Option<SecretKey>,
+    profile: &TransportBindProfile,
+) -> Result<UcmComputeServerMetricsSnapshot, String> {
+    let expected_peer = peer_addr.id;
+    let resp = send_multiplex_compute_rpc(
+        peer_addr,
+        secret_key,
+        profile,
+        &ComputeWireRequest::GetHealth,
+    )
+    .await?;
+    match resp {
+        ComputeWireResponse::Health(snap) => {
+            validate_compute_health_snapshot(&snap, &expected_peer)?;
+            Ok(snap)
+        }
+        ComputeWireResponse::EvalResult {
+            ok: _,
+            cache_hit: _,
+            cache_written: _,
+            output_digest: _,
+            return_value: _,
+            step_count: _,
+            dag_root: _,
+            cache_root: _,
+            execution_admitted: _,
+        } => Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: unexpected EvalResult response to GetHealth"
+        )),
+    }
+}
+
+struct EvalResultDigestCheck<'a> {
+    args: &'a [u64],
+    cache_hit: bool,
+    cache_written: bool,
+    output_digest: &'a str,
+    return_value: Option<u64>,
+    step_count: u64,
+    dag_root: &'a str,
+    cache_root: Option<&'a str>,
+}
+
+fn verify_eval_result_digests(chk: &EvalResultDigestCheck<'_>) -> Result<(), String> {
+    let parsed_output = Blake3Hex32::parse_hex(chk.output_digest)
+        .map_err(|e| format!("{E_COMPUTE_REMOTE_TAMPER}: invalid output_digest hex: {e}"))?;
+    let parsed_dag_root = Blake3Hex32::parse_hex(chk.dag_root)
+        .map_err(|e| format!("{E_COMPUTE_REMOTE_TAMPER}: invalid dag_root hex: {e}"))?;
+    if let Some(root_hex) = chk.cache_root {
+        let _ = Blake3Hex32::parse_hex(root_hex)
+            .map_err(|e| format!("{E_COMPUTE_REMOTE_TAMPER}: invalid cache_root hex: {e}"))?;
+    }
+    if chk.cache_hit {
+        if chk.cache_written {
+            return Err(format!(
+                "{E_COMPUTE_REMOTE_TAMPER}: EvalPureTerm cache_hit=true cannot set cache_written=true"
+            ));
+        }
+        return Ok(());
+    }
+    let Some(ret_val) = chk.return_value else {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: EvalPureTerm cache miss missing return_value"
+        ));
+    };
+    let input_digest = compute_pure_eval_input_digest(chk.args);
+    let expected_output =
+        compute_pure_eval_output_digest(&parsed_dag_root, &input_digest, ret_val, chk.step_count);
+    if parsed_output != expected_output {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: EvalPureTerm output_digest disagrees with \
+             (dag_root, input_digest, return_value, step_count)"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_eval_result_response(
+    req: &ComputeEvalClientRequest,
+    resp: ComputeWireResponse,
+) -> Result<UcmComputeEvalReport, String> {
+    let ComputeWireResponse::EvalResult {
+        ok,
+        cache_hit,
+        cache_written,
+        output_digest,
+        return_value,
+        step_count,
+        dag_root,
+        cache_root,
+        execution_admitted,
+    } = resp
+    else {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: unexpected Health response to EvalPureTerm"
+        ));
+    };
+    if execution_admitted {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: EvalPureTerm response forged execution_admitted=true"
+        ));
+    }
+    if !ok || step_count == 0 {
+        return Err(format!(
+            "{E_COMPUTE_REMOTE_TAMPER}: EvalPureTerm response invalid (ok={ok}, step_count={step_count})"
+        ));
+    }
+    verify_eval_result_digests(&EvalResultDigestCheck {
+        args: &req.args,
+        cache_hit,
+        cache_written,
+        output_digest: &output_digest,
+        return_value,
+        step_count,
+        dag_root: &dag_root,
+        cache_root: cache_root.as_deref(),
+    })?;
+    Ok(UcmComputeEvalReport {
+        ok,
+        branch: req.branch.clone(),
+        selector: req.selector.clone(),
+        isa_tag: req.isa_tag.clone(),
+        cache_hit,
+        cache_written,
+        output_digest,
+        return_value,
+        step_count,
+        dag_root,
+        cache_root,
+        execution_admitted: false,
+    })
+}
+
+/// Evaluate a pure StoreWorld `.nssa` term on a remote fleet peer over `noble-ucm-compute/v1`
+/// with O(1) server-side `NPC1` memoization and honest `execution_admitted: false`.
+pub async fn ucm_compute_eval_over_quic_with_profile(
+    peer_addr: EndpointAddr,
+    secret_key: Option<SecretKey>,
+    profile: &TransportBindProfile,
+    req: ComputeEvalClientRequest,
+) -> Result<UcmComputeEvalReport, String> {
+    let _ = UcmBranchName::parse(&req.branch).map_err(|e| e.to_string())?;
+    validate_cache_isa_tag(&req.isa_tag).map_err(|e| e.to_string())?;
+    if req.args.len() > MAX_COMPUTE_EVAL_ARGS {
+        return Err(format!(
+            "{E_COMPUTE_EVAL_FAILED}: argument count {} exceeds cap {MAX_COMPUTE_EVAL_ARGS}",
+            req.args.len()
+        ));
+    }
+    let wire_req = ComputeWireRequest::EvalPureTerm {
+        branch: req.branch.clone(),
+        selector: req.selector.clone(),
+        args: req.args.clone(),
+        isa_tag: req.isa_tag.clone(),
+    };
+    let resp = send_multiplex_compute_rpc(peer_addr, secret_key, profile, &wire_req).await?;
+    validate_eval_result_response(&req, resp)
+}
+
+// ---------------------------------------------------------------------------
 // CLI Handler (`noble-iroh-store ucm-remote-compute`)
 // ---------------------------------------------------------------------------
 
 fn print_cli_usage() {
     println!(
-        "Usage: noble-iroh-store ucm-remote-compute --store-dir <DIR> --peer-addr-json <JSON> \
-         --term <path|#hash> [--branch <main>] [--verify-only] [--execd-socket <PATH>]\n\n\
-         Pulls and verifies a term's NFD1 + .npkg v3 closure over live loopback Iroh QUIC + 4 KiB Bao.\n\
+        "Usage: noble-iroh-store ucm-remote-compute --store-dir <DIR> \
+         (--peer-addr-json <FILE|JSON> | --fleet-json <PATH> --peer-host <HOST> | --peer <ID>) \
+         --term <path|#hash> [--branch <main>] [--port <PORT>] [--relay-url <URL>] \
+         [--bind-addr <IP:PORT>] [--secret-key-file <PATH>] [--allow-peer <ID>...] \
+         [--verify-only] [--execd-socket <PATH>]\n\n\
+         Pulls and verifies a term's NFD1 + .npkg v3 closure over live Iroh QUIC + 4 KiB Bao.\n\
          Optional `--execd-socket <PATH>` runs a fail-closed `noble-execd-rpc/v2` Health preflight.\n\
          Gate-17 executable RX admission and 64-byte linear continuation teleport require a \
          consumer-owned NpkgV3AdmissionPolicy + noble-embed SpecHandle."
     );
 }
 
+struct RawRemoteComputeCliFlags {
+    store_dir: Option<String>,
+    peer_raw: Option<String>,
+    peer_host: Option<String>,
+    peer_id_raw: Option<String>,
+    fleet_json_raw: Option<String>,
+    port_raw: Option<String>,
+    relay_url_raw: Option<String>,
+    bind_addr_raw: Option<String>,
+    secret_key_raw: Option<String>,
+    allowed_peers: BTreeSet<EndpointId>,
+    term_selector: Option<String>,
+    branch: Option<String>,
+    execd_socket: Option<String>,
+    verify_only: bool,
+}
+
 enum ParsedCliAction {
     Help,
     Run {
         store_dir: PathBuf,
-        peer_raw: String,
+        peer_addr: EndpointAddr,
+        bind_profile: TransportBindProfile,
+        secret_key_file: Option<PathBuf>,
         term_selector: String,
         branch: String,
         verify_only: bool,
@@ -3127,92 +4392,194 @@ enum ParsedCliAction {
     },
 }
 
-fn take_cli_flag_value(
-    args: &[String],
-    idx: usize,
-    flag: &str,
+fn assign_remote_compute_flag_once(
     slot: &mut Option<String>,
-) -> Result<usize, String> {
+    val: &str,
+    flag: &str,
+) -> Result<(), String> {
     if slot.is_some() {
         return Err(format!("ucm-remote-compute: duplicate flag `{flag}`"));
     }
-    let val = args
-        .get(idx.saturating_add(1))
-        .ok_or_else(|| format!("ucm-remote-compute: flag `{flag}` requires a value"))?;
     if val.is_empty() || val.starts_with('-') {
         return Err(format!(
             "ucm-remote-compute: flag `{flag}` received missing or flag-like value `{val}`"
         ));
     }
-    *slot = Some(val.clone());
-    Ok(idx.saturating_add(2))
+    *slot = Some(val.to_string());
+    Ok(())
+}
+
+fn push_remote_compute_allow_peer(
+    peers: &mut BTreeSet<EndpointId>,
+    val: &str,
+) -> Result<(), String> {
+    if val.is_empty() || val.starts_with('-') {
+        return Err(format!(
+            "ucm-remote-compute: flag `--allow-peer` received missing or flag-like value `{val}`"
+        ));
+    }
+    let id: EndpointId = val
+        .trim()
+        .parse()
+        .map_err(|e| format!("ucm-remote-compute: invalid --allow-peer `{val}`: {e}"))?;
+    let _ = peers.insert(id);
+    Ok(())
+}
+
+fn apply_remote_compute_flag_pair(
+    raw: &mut RawRemoteComputeCliFlags,
+    flag: &str,
+    val: &str,
+) -> Result<bool, String> {
+    match flag {
+        "--store-dir" => assign_remote_compute_flag_once(&mut raw.store_dir, val, flag)?,
+        "--peer-addr-json" => assign_remote_compute_flag_once(&mut raw.peer_raw, val, flag)?,
+        "--peer-host" => assign_remote_compute_flag_once(&mut raw.peer_host, val, flag)?,
+        "--peer" => assign_remote_compute_flag_once(&mut raw.peer_id_raw, val, flag)?,
+        "--fleet-json" => assign_remote_compute_flag_once(&mut raw.fleet_json_raw, val, flag)?,
+        "--port" => assign_remote_compute_flag_once(&mut raw.port_raw, val, flag)?,
+        "--relay-url" => assign_remote_compute_flag_once(&mut raw.relay_url_raw, val, flag)?,
+        "--bind-addr" => assign_remote_compute_flag_once(&mut raw.bind_addr_raw, val, flag)?,
+        "--secret-key-file" => assign_remote_compute_flag_once(&mut raw.secret_key_raw, val, flag)?,
+        "--allow-peer" => push_remote_compute_allow_peer(&mut raw.allowed_peers, val)?,
+        "--term" => assign_remote_compute_flag_once(&mut raw.term_selector, val, flag)?,
+        "--branch" => assign_remote_compute_flag_once(&mut raw.branch, val, flag)?,
+        "--execd-socket" => assign_remote_compute_flag_once(&mut raw.execd_socket, val, flag)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn finalize_remote_compute_cli_flags(
+    raw: RawRemoteComputeCliFlags,
+) -> Result<ParsedCliAction, String> {
+    let store_dir = raw
+        .store_dir
+        .ok_or_else(|| "ucm-remote-compute: missing required flag `--store-dir`".to_string())?;
+    let term_selector = raw
+        .term_selector
+        .ok_or_else(|| "ucm-remote-compute: missing required flag `--term`".to_string())?;
+    if let Some(ref peer_raw) = raw.peer_raw {
+        if peer_raw.len() > MAX_CLI_PEER_ADDR_JSON_BYTES {
+            return Err(format!(
+                "{E_COMPUTE_WIRE_LIMIT_EXCEEDED}: --peer-addr-json {} bytes exceeds cap \
+                 {MAX_CLI_PEER_ADDR_JSON_BYTES}",
+                peer_raw.len()
+            ));
+        }
+    }
+    let udp_port = match raw.port_raw.as_deref() {
+        Some(p) => Some(parse_udp_port_flag(p, "ucm-remote-compute")?),
+        None => None,
+    };
+    let is_loopback_peer_json_only = raw.peer_raw.is_some()
+        && raw.fleet_json_raw.is_none()
+        && raw.relay_url_raw.is_none()
+        && raw.bind_addr_raw.is_none();
+    let secret_key_file = raw.secret_key_raw.map(PathBuf::from);
+    let (peer_addr, bind_profile) = resolve_fleet_client_target(
+        FleetClientPeerInput {
+            peer_addr_json: raw.peer_raw,
+            peer_host: raw.peer_host,
+            peer_id_raw: raw.peer_id_raw,
+            fleet_json_path: raw.fleet_json_raw.map(PathBuf::from),
+            udp_port,
+            bind_addr_raw: raw.bind_addr_raw,
+            has_secret_key: secret_key_file.is_some(),
+            allowed_peers: raw.allowed_peers,
+            relay_url_raw: raw.relay_url_raw,
+        },
+        "ucm-remote-compute",
+    )
+    .map_err(|err| {
+        if is_loopback_peer_json_only && err.contains(E_TRANSPORT_ADDR_FORBIDDEN) {
+            format!("{E_COMPUTE_NON_LOOPBACK_PEER}: {err}")
+        } else {
+            err
+        }
+    })?
+    .into_parts();
+    if matches!(bind_profile, TransportBindProfile::LoopbackOnly) {
+        validate_loopback_peer_addr(&peer_addr)?;
+    }
+
+    Ok(ParsedCliAction::Run {
+        store_dir: PathBuf::from(store_dir),
+        peer_addr,
+        bind_profile,
+        secret_key_file,
+        term_selector,
+        branch: raw.branch.unwrap_or_else(|| DEFAULT_UCM_BRANCH.to_string()),
+        verify_only: raw.verify_only,
+        execd_socket: raw.execd_socket.map(PathBuf::from),
+    })
 }
 
 fn parse_cli_args(args: &[String]) -> Result<ParsedCliAction, String> {
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
         return Ok(ParsedCliAction::Help);
     }
-    let mut store_dir: Option<String> = None;
-    let mut peer_raw: Option<String> = None;
-    let mut term_selector: Option<String> = None;
-    let mut branch: Option<String> = None;
-    let mut execd_socket: Option<String> = None;
-    let mut verify_only = false;
+    let mut raw = RawRemoteComputeCliFlags {
+        store_dir: None,
+        peer_raw: None,
+        peer_host: None,
+        peer_id_raw: None,
+        fleet_json_raw: None,
+        port_raw: None,
+        relay_url_raw: None,
+        bind_addr_raw: None,
+        secret_key_raw: None,
+        allowed_peers: BTreeSet::new(),
+        term_selector: None,
+        branch: None,
+        execd_socket: None,
+        verify_only: false,
+    };
     let mut idx = 0usize;
-
     while idx < args.len() {
-        match args[idx].as_str() {
-            "--store-dir" => idx = take_cli_flag_value(args, idx, "--store-dir", &mut store_dir)?,
-            "--peer-addr-json" => {
-                idx = take_cli_flag_value(args, idx, "--peer-addr-json", &mut peer_raw)?;
+        let arg = args[idx].as_str();
+        if arg == "--verify-only" {
+            if raw.verify_only {
+                return Err("ucm-remote-compute: duplicate flag `--verify-only`".to_string());
             }
-            "--term" => idx = take_cli_flag_value(args, idx, "--term", &mut term_selector)?,
-            "--branch" => idx = take_cli_flag_value(args, idx, "--branch", &mut branch)?,
-            "--execd-socket" => {
-                idx = take_cli_flag_value(args, idx, "--execd-socket", &mut execd_socket)?;
-            }
-            "--verify-only" => {
-                if verify_only {
-                    return Err("ucm-remote-compute: duplicate flag `--verify-only`".to_string());
-                }
-                verify_only = true;
-                idx = idx.saturating_add(1);
-            }
-            other => {
-                return Err(format!(
-                    "ucm-remote-compute: unknown or unexpected argument `{other}`"
-                ));
-            }
+            raw.verify_only = true;
+            idx = idx.saturating_add(1);
+            continue;
         }
+        if let Some((flag, val)) = arg.split_once('=') {
+            if apply_remote_compute_flag_pair(&mut raw, flag, val)? {
+                idx = idx.saturating_add(1);
+                continue;
+            }
+            return Err(format!(
+                "ucm-remote-compute: unknown or unexpected argument `{arg}`"
+            ));
+        }
+        let Some(val) = args.get(idx.saturating_add(1)) else {
+            return match arg {
+                "--store-dir" | "--peer-addr-json" | "--peer-host" | "--peer" | "--fleet-json"
+                | "--port" | "--relay-url" | "--bind-addr" | "--secret-key-file"
+                | "--allow-peer" | "--term" | "--branch" | "--execd-socket" => {
+                    Err(format!("ucm-remote-compute: flag `{arg}` requires a value"))
+                }
+                _ => Err(format!(
+                    "ucm-remote-compute: unknown or unexpected argument `{arg}`"
+                )),
+            };
+        };
+        if !apply_remote_compute_flag_pair(&mut raw, arg, val)? {
+            return Err(format!(
+                "ucm-remote-compute: unknown or unexpected argument `{arg}`"
+            ));
+        }
+        idx = idx.saturating_add(2);
     }
-
-    let store_dir = store_dir
-        .ok_or_else(|| "ucm-remote-compute: missing required flag `--store-dir`".to_string())?;
-    let peer_raw = peer_raw.ok_or_else(|| {
-        "ucm-remote-compute: missing required flag `--peer-addr-json`".to_string()
-    })?;
-    if peer_raw.len() > MAX_CLI_PEER_ADDR_JSON_BYTES {
-        return Err(format!(
-            "{E_COMPUTE_WIRE_LIMIT_EXCEEDED}: --peer-addr-json {} bytes exceeds cap \
-             {MAX_CLI_PEER_ADDR_JSON_BYTES}",
-            peer_raw.len()
-        ));
-    }
-    let term_selector = term_selector
-        .ok_or_else(|| "ucm-remote-compute: missing required flag `--term`".to_string())?;
-
-    Ok(ParsedCliAction::Run {
-        store_dir: PathBuf::from(store_dir),
-        peer_raw,
-        term_selector,
-        branch: branch.unwrap_or_else(|| DEFAULT_UCM_BRANCH.to_string()),
-        verify_only,
-        execd_socket: execd_socket.map(PathBuf::from),
-    })
+    finalize_remote_compute_cli_flags(raw)
 }
 
 fn build_remote_compute_cli_json(
     store_dir: &std::path::Path,
+    bind_profile: &TransportBindProfile,
     report: &crate::ucm_sync::UcmRemoteExecReport,
     verify_only: bool,
     execd_health: Option<serde_json::Value>,
@@ -3224,6 +4591,7 @@ fn build_remote_compute_cli_json(
         .collect();
     serde_json::json!({
         "status": "ucm_remote_compute_closure_verified_policy_required_for_rx",
+        "bind_profile": bind_profile.label(),
         "store_dir": store_dir.display().to_string(),
         "branch": report.branch,
         "snapshot_digest": report.snapshot_digest.to_hex(),
@@ -3251,33 +4619,24 @@ fn build_remote_compute_cli_json(
 
 /// CLI entrypoint for `noble-iroh-store ucm-remote-compute`.
 pub async fn cmd_ucm_remote_compute(args: &[String]) -> Result<(), String> {
-    let (store_dir, peer_raw, term_selector, branch, verify_only, execd_socket) =
-        match parse_cli_args(args)? {
-            ParsedCliAction::Help => {
-                print_cli_usage();
-                return Ok(());
-            }
-            ParsedCliAction::Run {
-                store_dir,
-                peer_raw,
-                term_selector,
-                branch,
-                verify_only,
-                execd_socket,
-            } => (
-                store_dir,
-                peer_raw,
-                term_selector,
-                branch,
-                verify_only,
-                execd_socket,
-            ),
-        };
-
-    reject_duplicate_json_keys(peer_raw.as_bytes()).map_err(|e| e.to_string())?;
-    let peer_addr: EndpointAddr = serde_json::from_str(&peer_raw)
-        .map_err(|e| format!("ucm-remote-compute: invalid --peer-addr-json: {e}"))?;
-    validate_loopback_peer_addr(&peer_addr)?;
+    let ParsedCliAction::Run {
+        store_dir,
+        peer_addr,
+        bind_profile,
+        secret_key_file,
+        term_selector,
+        branch,
+        verify_only,
+        execd_socket,
+    } = parse_cli_args(args)?
+    else {
+        print_cli_usage();
+        return Ok(());
+    };
+    let secret_key = match secret_key_file {
+        Some(ref key_path) => Some(load_secret_key_file(key_path)?),
+        None => None,
+    };
 
     let execd_health = match execd_socket {
         Some(sock_path) => {
@@ -3296,10 +4655,24 @@ pub async fn cmd_ucm_remote_compute(args: &[String]) -> Result<(), String> {
         RemoteExecMode::PersistVerified
     };
 
-    let report =
-        ucm_remote_exec_over_quic_bao(&store_dir, peer_addr, &branch, &term_selector, mode).await?;
+    let report = ucm_remote_exec_over_quic_bao_with_profile(
+        &store_dir,
+        peer_addr,
+        &branch,
+        &term_selector,
+        mode,
+        secret_key,
+        &bind_profile,
+    )
+    .await?;
 
-    let out = build_remote_compute_cli_json(&store_dir, &report, verify_only, execd_health);
+    let out = build_remote_compute_cli_json(
+        &store_dir,
+        &bind_profile,
+        &report,
+        verify_only,
+        execd_health,
+    );
     println!(
         "{}",
         serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?

@@ -345,6 +345,13 @@ const REQUIRED_LEAN_FILES: &[&str] = &[
     "verification/gpu-lower/proofs/FleetStoreWorldRefineProof.lean",
     "verification/gpu-lower/proofs/NobleAdler32SwarProof.lean",
     "verification/gpu-lower/proofs/NobleFullParserUniversalRelocProof.lean",
+    "verification/gpu-lower/proofs/FleetX86_64ByteProof.lean",
+    "verification/gpu-lower/proofs/NobleSqliteX86MemSemSimProof.lean",
+    "verification/gpu-lower/proofs/NobleAdler32ScalarSwarByteProof.lean",
+    "verification/gpu-lower/proofs/NobleFullParserSymbolicStepProof.lean",
+    "verification/gpu-lower/proofs/NobleNativeRefineExt4.lean",
+    "verification/gpu-lower/proofs/NobleLexicalBorrowSound.lean",
+    "verification/gpu-lower/proofs/NobleParSplitMutSound.lean",
 ];
 
 const ZERO_POSIX_RUST_DIRS: &[&str] = &[

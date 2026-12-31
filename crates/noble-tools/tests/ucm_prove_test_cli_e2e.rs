@@ -24,8 +24,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use noble_store_core::core::Blake3Hex32;
-use noble_store_core::local_disk::E_GC_INVALID_HISTORY_LIMIT;
+use noble_store_core::local_disk::{ShardedDiskBlobStore, E_GC_INVALID_HISTORY_LIMIT};
+use noble_store_core::storage_port::SlotStoragePort;
 use noble_tools::lms_signer::{decode_hex, encode_hex, TestLmsSigner};
+use noble_tools::release_bundle::derive_code_bound_admission_policy_json;
 use noble_tools::ucm_cache_cli::{
     PROOF_CACHE_ROOT_FILENAME, UCM_CACHE_GET_SCHEMA_V1, UCM_CACHE_STATS_SCHEMA_V1,
 };
@@ -33,12 +35,12 @@ use noble_tools::ucm_cli::{E_NUCM_AMBIGUOUS_HASH, E_NUCM_IO, E_NUCM_STORE, E_NUC
 use noble_tools::ucm_cutoff_cli::UCM_CUTOFF_CHECK_SCHEMA_V1;
 use noble_tools::ucm_propagate_cli::UCM_RESOLVE_SCHEMA_V1;
 use noble_tools::ucm_prove_test_cli::{
-    DEFAULT_UCM_PROVE_CHECKER_ID, DEFAULT_UCM_TEST_CHECKER_ID, DEFAULT_UCM_TEST_ISA,
-    E_NUCM_PROVE_ABI_MISMATCH, E_NUCM_PROVE_POLICY_INVALID, E_NUCM_PROVE_SPEC_MISMATCH,
-    E_NUCM_PROVE_SYMLINK, E_NUCM_TEST_EVAL_FAILED, UCM_COMPILE_ISA_X86_64_REGALLOC,
-    UCM_COMPILE_SCHEMA_V1, UCM_GC_SCHEMA_V1, UCM_PROVE_KEYLESS_ADMISSION_NOTE,
-    UCM_PROVE_LIVE_ADMISSION_NOTE, UCM_PROVE_SCHEMA_V1,
-    UCM_PURE_TEST_SPEC_DOMAIN, UCM_TEST_SCHEMA_V1,
+    DEFAULT_UCM_PROVE_AUTO_CHECKER_ID, DEFAULT_UCM_PROVE_CHECKER_ID, DEFAULT_UCM_TEST_CHECKER_ID,
+    DEFAULT_UCM_TEST_ISA, E_NUCM_PROVE_ABI_MISMATCH, E_NUCM_PROVE_POLICY_INVALID,
+    E_NUCM_PROVE_SPEC_MISMATCH, E_NUCM_PROVE_SYMLINK, E_NUCM_TEST_EVAL_FAILED,
+    UCM_COMPILE_ISA_X86_64_REGALLOC, UCM_COMPILE_SCHEMA_V1, UCM_GC_SCHEMA_V1,
+    UCM_PROVE_AUTO_ADMISSION_NOTE, UCM_PROVE_KEYLESS_ADMISSION_NOTE, UCM_PROVE_LIVE_ADMISSION_NOTE,
+    UCM_PROVE_SCHEMA_V1, UCM_PURE_TEST_SPEC_DOMAIN, UCM_TEST_SCHEMA_V1,
 };
 use noble_verify_core::lean_kernel_nostd::{
     checkpoint_base_env, derive_delta_meaning_closure_blake3, BaseCheckpointRoots,
@@ -3830,4 +3832,753 @@ fn ucm_prove_live_gate17_admit_policy_promotes_to_proof_admitted_and_strict_reso
     assert_eq!(strict_keyless_resolve["ok"], true);
     assert_eq!(strict_keyless_resolve["proof_admitted"], true);
     assert_eq!(strict_keyless_resolve["admission_tier"], "proof_admitted");
+}
+
+// ---------------------------------------------------------------------------
+// Track 1 E2E: One-Command `noble ucm prove --auto`, Chunked vs Flat NLD1,
+//              and Code-Bound Release Bundle Policy Derivation
+// ---------------------------------------------------------------------------
+
+const NSSA_MULTI_STMT_KERNEL: &str = "\
+fn multi_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
+  %k1 = const 0x9e3779b9
+  %k2 = const 0x85ebca6b
+  %k3 = const 0xc2b2ae35
+  %k4 = const 0x27d4eb2f
+  %s1 = i64.add %a, %k1
+  %s2 = i64.xor %s1, %b
+  %s3 = i64.mul %s2, %k2
+  %s4 = i64.add %s3, %c
+  %s5 = i64.xor %s4, %d
+  %s6 = i64.mul %s5, %k3
+  %s7 = i64.add %s6, %s1
+  %s8 = i64.xor %s7, %s3
+  %s9 = i64.mul %s8, %k4
+  %s10 = i64.add %s9, %s5
+  %s11 = i64.xor %s10, %s7
+  %s12 = i64.add %s11, %a
+  %s13 = i64.mul %s12, %k1
+  %s14 = i64.xor %s13, %b
+  %s15 = i64.add %s14, %c
+  %s16 = i64.xor %s15, %d
+  ret %s16
+}
+";
+
+#[test]
+fn ucm_prove_auto_compiles_chunks_admits_and_strict_resolves_in_one_command() {
+    let dir = TempDirGuard::create("ucm_prove_auto");
+    let store_dir = dir.path().join("store");
+    let store_s = store_dir.to_str().expect("utf8 store");
+    let mix_path = dir.path().join("mix.nssa");
+    let multi_path = dir.path().join("multi.nssa");
+    let unfrozen_path = dir.path().join("unfrozen.nssa");
+    fs::write(&mix_path, NSSA_PURE_MIX).expect("write mix.nssa");
+    fs::write(&multi_path, NSSA_MULTI_STMT_KERNEL).expect("write multi.nssa");
+    fs::write(
+        &unfrozen_path,
+        "fn unfrozen_add(%x: i64, %y: i64) -> i64 {\n  %z = i64.add %x, %y\n  ret %z\n}\n",
+    )
+    .expect("write unfrozen.nssa");
+
+    let spec_mix_hex = Blake3Hex32::of_bytes(b"spec:ucm_prove_auto_mix").to_hex();
+    let spec_multi_hex = Blake3Hex32::of_bytes(b"spec:ucm_prove_auto_multi").to_hex();
+
+    let _ = run_ucm_json_ok(&["init", "--store", store_s, "--json"]);
+    let added = run_ucm_json_ok(&[
+        "add",
+        mix_path.to_str().expect("utf8"),
+        "--as",
+        "math.mix",
+        "--store",
+        store_s,
+        "--spec-id",
+        &spec_mix_hex,
+        "--json",
+    ]);
+    let dag_root = added["dag_root"].as_str().expect("dag_root").to_string();
+
+    // 1. ONE COMMAND `noble ucm prove math.mix --store <dir> --auto --json`!
+    let proved = run_ucm_json_ok(&["prove", "math.mix", "--store", store_s, "--auto", "--json"]);
+    assert_eq!(proved["schema"], UCM_PROVE_SCHEMA_V1);
+    assert_eq!(proved["ok"], true);
+    assert_eq!(proved["auto_compiled"], true);
+    assert_eq!(proved["code_layout"], "chunked_list_u8");
+    assert_eq!(proved["pareto_admission_tier"], "proof_admitted");
+    assert_eq!(proved["pareto_admitted_to_frontier"], true);
+    assert_eq!(proved["auth_mode"], "auto_keyless_code_binding");
+    assert_eq!(proved["live_nostd_kernel_replayed"], true);
+    assert_eq!(proved["replayed_symbol_count"], 1);
+    assert_eq!(proved["execution_admitted"], false);
+    assert_eq!(proved["checker_id"], DEFAULT_UCM_PROVE_AUTO_CHECKER_ID);
+    assert_eq!(proved["isa_tag"], "x86_64-baseline");
+    assert_eq!(proved["dag_root"], dag_root);
+    assert_eq!(proved["spec_id"], spec_mix_hex);
+    assert_eq!(proved["admission_note"], UCM_PROVE_AUTO_ADMISSION_NOTE);
+    let note = proved["admission_note"].as_str().expect("admission_note");
+    assert!(
+        note.contains("NOT full source-to-byte Lean 4.35 functional refinement"),
+        "auto admission_note must honestly disclose witness scope: {note}"
+    );
+    let compiled_bytes = proved["compiled_code_bytes"]
+        .as_u64()
+        .expect("compiled_code_bytes");
+    let nld1_len = proved["nld1_bytes_len"].as_u64().expect("nld1_bytes_len");
+    let replay_steps = proved["kernel_replay_steps"]
+        .as_u64()
+        .expect("kernel_replay_steps");
+    assert!(compiled_bytes > 0, "compiled_code_bytes must be > 0");
+    assert!(nld1_len > 0, "nld1_bytes_len must be > 0");
+    assert!(replay_steps > 0, "kernel_replay_steps must be > 0");
+    let npkg_hex = proved["npkg_v3_blob"]
+        .as_str()
+        .expect("npkg_v3_blob")
+        .to_string();
+
+    // 2. STRICT `noble ucm resolve` (WITHOUT `--allow-unadmitted-diagnostic`) SUCCEEDS!
+    let strict_resolve = run_ucm_json_ok(&[
+        "resolve",
+        "math.mix",
+        "--store",
+        store_s,
+        "--isa",
+        "x86_64-baseline",
+        "--json",
+    ]);
+    assert_eq!(strict_resolve["schema"], UCM_RESOLVE_SCHEMA_V1);
+    assert_eq!(strict_resolve["ok"], true);
+    assert_eq!(strict_resolve["proof_admitted"], true);
+    assert_eq!(strict_resolve["admission_tier"], "proof_admitted");
+    assert_eq!(strict_resolve["execution_admitted"], false);
+    assert_eq!(strict_resolve["candidate"]["npkg_blob_blake3"], npkg_hex);
+    assert_eq!(
+        strict_resolve["candidate"]["metrics"]["step_bound"],
+        u64::MAX
+    );
+    assert_eq!(strict_resolve["candidate"]["metrics"]["ct_level"], 0);
+
+    // 3. Compare `--code-layout chunked_u8` vs `--code-layout flat_u8` on multi-statement kernel.
+    let _ = run_ucm_json_ok(&[
+        "add",
+        multi_path.to_str().expect("utf8"),
+        "--as",
+        "math.multi",
+        "--store",
+        store_s,
+        "--spec-id",
+        &spec_multi_hex,
+        "--json",
+    ]);
+    let chunked_out = run_ucm_json_ok(&[
+        "prove",
+        "math.multi",
+        "--store",
+        store_s,
+        "--auto",
+        "--code-layout",
+        "chunked_u8",
+        "--json",
+    ]);
+    let flat_out = run_ucm_json_ok(&[
+        "prove",
+        "math.multi",
+        "--store",
+        store_s,
+        "--auto",
+        "--code-layout",
+        "flat_u8",
+        "--json",
+    ]);
+    assert_eq!(chunked_out["auto_compiled"], true);
+    assert_eq!(chunked_out["code_layout"], "chunked_list_u8");
+    assert_eq!(chunked_out["pareto_admission_tier"], "proof_admitted");
+    assert_eq!(chunked_out["auth_mode"], "auto_keyless_code_binding");
+    assert_eq!(chunked_out["live_nostd_kernel_replayed"], true);
+    assert_eq!(chunked_out["execution_admitted"], false);
+
+    assert_eq!(flat_out["auto_compiled"], true);
+    assert_eq!(flat_out["code_layout"], "flat_u8");
+    assert_eq!(flat_out["pareto_admission_tier"], "proof_admitted");
+    assert_eq!(flat_out["auth_mode"], "auto_keyless_code_binding");
+    assert_eq!(flat_out["live_nostd_kernel_replayed"], true);
+    assert_eq!(flat_out["execution_admitted"], false);
+
+    let chunked_code_len = chunked_out["compiled_code_bytes"]
+        .as_u64()
+        .expect("chunked compiled_code_bytes");
+    let flat_code_len = flat_out["compiled_code_bytes"]
+        .as_u64()
+        .expect("flat compiled_code_bytes");
+    assert!(
+        chunked_code_len >= 64,
+        "multi-statement kernel should compile to >= 64 bytes, got {chunked_code_len}"
+    );
+    assert_eq!(chunked_code_len, flat_code_len);
+    let chunked_nld1_len = chunked_out["nld1_bytes_len"]
+        .as_u64()
+        .expect("chunked nld1_bytes_len");
+    let flat_nld1_len = flat_out["nld1_bytes_len"]
+        .as_u64()
+        .expect("flat nld1_bytes_len");
+    assert!(
+        chunked_nld1_len > 0 && chunked_nld1_len < 65_536,
+        "chunked NLD1 delta must be compact, got {chunked_nld1_len} bytes"
+    );
+    assert!(flat_nld1_len > 0);
+    let chunked_steps = chunked_out["kernel_replay_steps"]
+        .as_u64()
+        .expect("chunked kernel_replay_steps");
+    let flat_steps = flat_out["kernel_replay_steps"]
+        .as_u64()
+        .expect("flat kernel_replay_steps");
+    assert!(chunked_steps > 0);
+    assert!(flat_steps > 0);
+    eprintln!(
+        "[ucm_prove_auto] multi_mix compiled={chunked_code_len}B | \
+         chunked_u8: nld1={chunked_nld1_len}B steps={chunked_steps} | \
+         flat_u8: nld1={flat_nld1_len}B steps={flat_steps}"
+    );
+
+    // 4. Negative control: `--auto` on term WITHOUT frozen `spec_id` fails closed.
+    let _ = run_ucm_json_ok(&[
+        "add",
+        unfrozen_path.to_str().expect("utf8"),
+        "--as",
+        "math.unfrozen",
+        "--store",
+        store_s,
+        "--json",
+    ]);
+    let unfrozen_out = run_ucm(&[
+        "prove",
+        "math.unfrozen",
+        "--store",
+        store_s,
+        "--auto",
+        "--json",
+    ]);
+    assert!(!unfrozen_out.status.success());
+    let unfrozen_err = String::from_utf8_lossy(&unfrozen_out.stderr);
+    assert!(
+        unfrozen_err.contains(E_NUCM_PROVE_SPEC_MISMATCH),
+        "expected {E_NUCM_PROVE_SPEC_MISMATCH}, stderr={unfrozen_err}"
+    );
+
+    // 5. Negative controls: `--auto` combined with manual flags fails closed with `E_NUCM_USAGE`.
+    let dummy_file = dir.path().join("dummy.bin");
+    fs::write(&dummy_file, b"dummy").expect("write dummy");
+    let dummy_s = dummy_file.to_str().expect("utf8");
+    for bad_args in [
+        vec![
+            "prove", "math.mix", "--store", store_s, "--auto", "--npkg", dummy_s,
+        ],
+        vec![
+            "prove",
+            "math.mix",
+            "--store",
+            store_s,
+            "--auto",
+            "--proof-nld1",
+            dummy_s,
+        ],
+        vec![
+            "prove",
+            "math.mix",
+            "--store",
+            store_s,
+            "--auto",
+            "--admit-policy",
+            dummy_s,
+        ],
+        vec![
+            "prove",
+            "math.mix",
+            "--store",
+            store_s,
+            "--auto",
+            "--lms-pubkey",
+            dummy_s,
+        ],
+        vec![
+            "prove",
+            "math.mix",
+            "--store",
+            store_s,
+            "--auto",
+            "--base-ndjson",
+            dummy_s,
+        ],
+        vec![
+            "prove",
+            "math.mix",
+            "--store",
+            store_s,
+            "--auto",
+            "--isa",
+            "aarch64-neon",
+        ],
+        vec![
+            "prove",
+            "math.mix",
+            "--store",
+            store_s,
+            "--auto",
+            "--code-layout",
+            "bogus",
+        ],
+        vec![
+            "prove",
+            "math.mix",
+            "--store",
+            store_s,
+            "--auto",
+            "--checker-id",
+            "noble-pcc/4.35",
+        ],
+        vec![
+            "prove", "math.mix", "--store", store_s, "--auto", "--ct", "2",
+        ],
+    ] {
+        let out = run_ucm(&bad_args);
+        assert!(!out.status.success(), "expected failure for {bad_args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(E_NUCM_USAGE),
+            "expected {E_NUCM_USAGE} for {bad_args:?}, stderr={stderr}"
+        );
+    }
+
+    // 6. Negative control: tampering 1 bit in the stored `.npkg` v3 blob is caught fail-closed!
+    let npkg_digest = Blake3Hex32::parse_hex(&npkg_hex).expect("parse npkg digest");
+    let sharded = ShardedDiskBlobStore::open_existing(store_dir.join("blobs")).expect("open blobs");
+    let orig_npkg_bytes = sharded
+        .get_blob(&npkg_digest)
+        .expect("read clean stored .npkg v3")
+        .expect("stored .npkg v3 must exist");
+    assert!(verify_npkg_v3_structural_bytes(&orig_npkg_bytes).is_ok());
+
+    let blob_path = store_dir
+        .join("blobs")
+        .join(&npkg_hex[0..2])
+        .join(&npkg_hex[2..4])
+        .join(format!("{npkg_hex}.blob"));
+    assert!(
+        blob_path.is_file(),
+        "expected sharded blob at {}",
+        blob_path.display()
+    );
+    let mut tampered_bytes = orig_npkg_bytes.clone();
+    let flip_idx = tampered_bytes.len() / 2;
+    tampered_bytes[flip_idx] ^= 0x01;
+    fs::write(&blob_path, &tampered_bytes).expect("overwrite stored .npkg blob with 1-bit flip");
+
+    assert!(
+        sharded.get_blob(&npkg_digest).is_err(),
+        "CAS get_blob MUST reject 1-bit tampered stored .npkg v3 blob"
+    );
+    assert!(
+        verify_npkg_v3_structural_bytes(&tampered_bytes).is_err(),
+        "structural .npkg v3 verifier MUST reject 1-bit tampered bytes"
+    );
+    let tamper_pack = run_ucm(&[
+        "remote-pack",
+        "math.mix",
+        "--npkg",
+        blob_path.to_str().expect("utf8"),
+        "--store",
+        store_s,
+        "--out",
+        dir.path()
+            .join("tampered_bundle.json")
+            .to_str()
+            .expect("utf8"),
+        "--json",
+    ]);
+    assert!(
+        !tamper_pack.status.success(),
+        "remote-pack MUST reject 1-bit tampered .npkg v3 blob"
+    );
+}
+
+const SELF_CONTAINED_LIVE_PROVE_BASE_NDJSON: &str = concat!(
+    "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+    "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Nat\"}}\n",
+    "{\"il\":1,\"succ\":0}\n",
+    "{\"ie\":0,\"sort\":1}\n",
+    "{\"in\":2,\"str\":{\"pre\":1,\"str\":\"zero\"}}\n",
+    "{\"in\":3,\"str\":{\"pre\":1,\"str\":\"succ\"}}\n",
+    "{\"const\":{\"name\":1,\"us\":[]},\"ie\":1}\n",
+    "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"n\"}}\n",
+    "{\"forallE\":{\"binderInfo\":\"default\",\"body\":1,\"name\":4,\"type\":1},\"ie\":2}\n",
+    "{\"in\":5,\"str\":{\"pre\":1,\"str\":\"rec\"}}\n",
+    "{\"in\":6,\"str\":{\"pre\":0,\"str\":\"u\"}}\n",
+    "{\"il\":2,\"param\":6}\n",
+    "{\"in\":7,\"str\":{\"pre\":0,\"str\":\"motive\"}}\n",
+    "{\"in\":8,\"str\":{\"pre\":0,\"str\":\"t\"}}\n",
+    "{\"ie\":3,\"sort\":2}\n",
+    "{\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":8,\"type\":1},\"ie\":4}\n",
+    "{\"in\":9,\"str\":{\"pre\":0,\"str\":\"zero\"}}\n",
+    "{\"bvar\":0,\"ie\":5}\n",
+    "{\"const\":{\"name\":2,\"us\":[]},\"ie\":6}\n",
+    "{\"app\":{\"arg\":6,\"fn\":5},\"ie\":7}\n",
+    "{\"in\":10,\"str\":{\"pre\":0,\"str\":\"succ\"}}\n",
+    "{\"in\":11,\"str\":{\"pre\":0,\"str\":\"n_ih\"}}\n",
+    "{\"bvar\":2,\"ie\":8}\n",
+    "{\"app\":{\"arg\":5,\"fn\":8},\"ie\":9}\n",
+    "{\"bvar\":3,\"ie\":10}\n",
+    "{\"const\":{\"name\":3,\"us\":[]},\"ie\":11}\n",
+    "{\"bvar\":1,\"ie\":12}\n",
+    "{\"app\":{\"arg\":12,\"fn\":11},\"ie\":13}\n",
+    "{\"app\":{\"arg\":13,\"fn\":10},\"ie\":14}\n",
+    "{\"forallE\":{\"binderInfo\":\"default\",\"body\":14,\"name\":11,\"type\":9},\"ie\":15}\n",
+    "{\"forallE\":{\"binderInfo\":\"default\",\"body\":15,\"name\":4,\"type\":1},\"ie\":16}\n",
+    "{\"app\":{\"arg\":5,\"fn\":10},\"ie\":17}\n",
+    "{\"forallE\":{\"binderInfo\":\"default\",\"body\":17,\"name\":8,\"type\":1},\"ie\":18}\n",
+    "{\"forallE\":{\"binderInfo\":\"default\",\"body\":18,\"name\":10,\"type\":16},\"ie\":19}\n",
+    "{\"forallE\":{\"binderInfo\":\"default\",\"body\":19,\"name\":9,\"type\":7},\"ie\":20}\n",
+    "{\"forallE\":{\"binderInfo\":\"implicit\",\"body\":20,\"name\":7,\"type\":4},\"ie\":21}\n",
+    "{\"ie\":22,\"lam\":{\"binderInfo\":\"default\",\"body\":12,\"name\":10,\"type\":16}}\n",
+    "{\"ie\":23,\"lam\":{\"binderInfo\":\"default\",\"body\":22,\"name\":9,\"type\":7}}\n",
+    "{\"ie\":24,\"lam\":{\"binderInfo\":\"default\",\"body\":23,\"name\":7,\"type\":4}}\n",
+    "{\"app\":{\"arg\":5,\"fn\":12},\"ie\":25}\n",
+    "{\"const\":{\"name\":5,\"us\":[2]},\"ie\":26}\n",
+    "{\"app\":{\"arg\":10,\"fn\":26},\"ie\":27}\n",
+    "{\"app\":{\"arg\":8,\"fn\":27},\"ie\":28}\n",
+    "{\"app\":{\"arg\":12,\"fn\":28},\"ie\":29}\n",
+    "{\"app\":{\"arg\":5,\"fn\":29},\"ie\":30}\n",
+    "{\"app\":{\"arg\":30,\"fn\":25},\"ie\":31}\n",
+    "{\"ie\":32,\"lam\":{\"binderInfo\":\"default\",\"body\":31,\"name\":4,\"type\":1}}\n",
+    "{\"ie\":33,\"lam\":{\"binderInfo\":\"default\",\"body\":32,\"name\":10,\"type\":16}}\n",
+    "{\"ie\":34,\"lam\":{\"binderInfo\":\"default\",\"body\":33,\"name\":9,\"type\":7}}\n",
+    "{\"ie\":35,\"lam\":{\"binderInfo\":\"default\",\"body\":34,\"name\":7,\"type\":4}}\n",
+    "{\"inductive\":{\"ctors\":[{\"cidx\":0,\"induct\":1,\"isUnsafe\":false,\"levelParams\":[],\"name\":2,\"numFields\":0,\"numParams\":0,\"type\":1},{\"cidx\":1,\"induct\":1,\"isUnsafe\":false,\"levelParams\":[],\"name\":3,\"numFields\":1,\"numParams\":0,\"type\":2}],\"recs\":[{\"all\":[1],\"isUnsafe\":false,\"k\":false,\"levelParams\":[6],\"name\":5,\"numIndices\":0,\"numMinors\":2,\"numMotives\":1,\"numParams\":0,\"rules\":[{\"ctor\":2,\"nfields\":0,\"rhs\":24},{\"ctor\":3,\"nfields\":1,\"rhs\":35}],\"type\":21}],\"types\":[{\"all\":[1],\"ctors\":[2,3],\"isRec\":true,\"isReflexive\":false,\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"numIndices\":0,\"numNested\":0,\"numParams\":0,\"type\":0}]}}\n",
+    "{\"in\":12,\"str\":{\"pre\":0,\"str\":\"a\"}}\n",
+    "{\"in\":13,\"str\":{\"pre\":0,\"str\":\"b\"}}\n",
+    "{\"in\":14,\"str\":{\"pre\":0,\"str\":\"x\"}}\n",
+    "{\"in\":15,\"str\":{\"pre\":0,\"str\":\"xs\"}}\n",
+    "{\"in\":16,\"str\":{\"pre\":0,\"str\":\"inst\"}}\n",
+    "{\"in\":17,\"str\":{\"pre\":0,\"str\":\"UInt8\"}}\n",
+    "{\"in\":18,\"str\":{\"pre\":17,\"str\":\"mk\"}}\n",
+    "{\"in\":19,\"str\":{\"pre\":0,\"str\":\"List\"}}\n",
+    "{\"in\":20,\"str\":{\"pre\":19,\"str\":\"nil\"}}\n",
+    "{\"in\":21,\"str\":{\"pre\":19,\"str\":\"cons\"}}\n",
+    "{\"in\":22,\"str\":{\"pre\":0,\"str\":\"OfNat\"}}\n",
+    "{\"in\":23,\"str\":{\"pre\":22,\"str\":\"mk\"}}\n",
+    "{\"in\":24,\"str\":{\"pre\":22,\"str\":\"ofNat\"}}\n",
+    "{\"in\":25,\"str\":{\"pre\":17,\"str\":\"instOfNat\"}}\n",
+    "{\"in\":26,\"str\":{\"pre\":0,\"str\":\"Eq\"}}\n",
+    "{\"in\":27,\"str\":{\"pre\":26,\"str\":\"refl\"}}\n",
+    "{\"in\":28,\"str\":{\"pre\":0,\"str\":\"ucmLiveSem\"}}\n",
+    "{\"in\":29,\"str\":{\"pre\":0,\"str\":\"ucmLiveSem_ok\"}}\n",
+    "{\"il\":3,\"succ\":2}\n",
+    "{\"ie\":36,\"sort\":0}\n",
+    "{\"ie\":37,\"sort\":3}\n",
+    "{\"ie\":38,\"const\":{\"name\":17,\"us\":[]}}\n",
+    "{\"ie\":39,\"forallE\":{\"binderInfo\":\"default\",\"body\":38,\"name\":4,\"type\":1}}\n",
+    "{\"ie\":40,\"const\":{\"name\":18,\"us\":[]}}\n",
+    "{\"inductive\":{\"types\":[{\"name\":17,\"levelParams\":[],\"type\":0,\"numParams\":0,\"numIndices\":0,\"all\":[17],\"ctors\":[18],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":18,\"levelParams\":[],\"type\":39,\"induct\":17,\"cidx\":0,\"numParams\":0,\"numFields\":1,\"isUnsafe\":false}],\"recs\":[]}}\n",
+    "{\"ie\":41,\"forallE\":{\"binderInfo\":\"default\",\"body\":37,\"name\":12,\"type\":37}}\n",
+    "{\"ie\":42,\"const\":{\"name\":19,\"us\":[2]}}\n",
+    "{\"ie\":43,\"app\":{\"arg\":5,\"fn\":42}}\n",
+    "{\"ie\":44,\"forallE\":{\"binderInfo\":\"default\",\"body\":43,\"name\":12,\"type\":37}}\n",
+    "{\"ie\":45,\"app\":{\"arg\":12,\"fn\":42}}\n",
+    "{\"ie\":46,\"app\":{\"arg\":8,\"fn\":42}}\n",
+    "{\"ie\":47,\"forallE\":{\"binderInfo\":\"default\",\"body\":46,\"name\":15,\"type\":45}}\n",
+    "{\"ie\":48,\"forallE\":{\"binderInfo\":\"default\",\"body\":47,\"name\":14,\"type\":5}}\n",
+    "{\"ie\":49,\"forallE\":{\"binderInfo\":\"default\",\"body\":48,\"name\":12,\"type\":37}}\n",
+    "{\"inductive\":{\"types\":[{\"name\":19,\"levelParams\":[6],\"type\":41,\"numParams\":1,\"numIndices\":0,\"all\":[19],\"ctors\":[20,21],\"numNested\":0,\"isRec\":true,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":20,\"levelParams\":[6],\"type\":44,\"induct\":19,\"cidx\":0,\"numParams\":1,\"numFields\":0,\"isUnsafe\":false},{\"name\":21,\"levelParams\":[6],\"type\":49,\"induct\":19,\"cidx\":1,\"numParams\":1,\"numFields\":2,\"isUnsafe\":false}],\"recs\":[]}}\n",
+    "{\"ie\":50,\"forallE\":{\"binderInfo\":\"default\",\"body\":37,\"name\":4,\"type\":1}}\n",
+    "{\"ie\":51,\"forallE\":{\"binderInfo\":\"default\",\"body\":50,\"name\":12,\"type\":37}}\n",
+    "{\"ie\":52,\"const\":{\"name\":22,\"us\":[2]}}\n",
+    "{\"ie\":53,\"app\":{\"arg\":8,\"fn\":52}}\n",
+    "{\"ie\":54,\"app\":{\"arg\":12,\"fn\":53}}\n",
+    "{\"ie\":55,\"forallE\":{\"binderInfo\":\"default\",\"body\":54,\"name\":14,\"type\":12}}\n",
+    "{\"ie\":56,\"forallE\":{\"binderInfo\":\"default\",\"body\":55,\"name\":4,\"type\":1}}\n",
+    "{\"ie\":57,\"forallE\":{\"binderInfo\":\"default\",\"body\":56,\"name\":12,\"type\":37}}\n",
+    "{\"inductive\":{\"types\":[{\"name\":22,\"levelParams\":[6],\"type\":51,\"numParams\":2,\"numIndices\":0,\"all\":[22],\"ctors\":[23],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":23,\"levelParams\":[6],\"type\":57,\"induct\":22,\"cidx\":0,\"numParams\":2,\"numFields\":1,\"isUnsafe\":false}],\"recs\":[]}}\n",
+    "{\"ie\":58,\"app\":{\"arg\":12,\"fn\":52}}\n",
+    "{\"ie\":59,\"app\":{\"arg\":5,\"fn\":58}}\n",
+    "{\"ie\":60,\"forallE\":{\"binderInfo\":\"default\",\"body\":8,\"name\":16,\"type\":59}}\n",
+    "{\"ie\":61,\"forallE\":{\"binderInfo\":\"default\",\"body\":60,\"name\":4,\"type\":1}}\n",
+    "{\"ie\":62,\"forallE\":{\"binderInfo\":\"default\",\"body\":61,\"name\":12,\"type\":37}}\n",
+    "{\"ie\":63,\"proj\":{\"idx\":0,\"struct\":5,\"typeName\":22}}\n",
+    "{\"ie\":64,\"lam\":{\"binderInfo\":\"default\",\"body\":63,\"name\":16,\"type\":59}}\n",
+    "{\"ie\":65,\"lam\":{\"binderInfo\":\"default\",\"body\":64,\"name\":4,\"type\":1}}\n",
+    "{\"ie\":66,\"lam\":{\"binderInfo\":\"default\",\"body\":65,\"name\":12,\"type\":37}}\n",
+    "{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[6],\"name\":24,\"safety\":\"safe\",\"type\":62,\"value\":66}}\n",
+    "{\"ie\":67,\"const\":{\"name\":22,\"us\":[0]}}\n",
+    "{\"ie\":68,\"app\":{\"arg\":38,\"fn\":67}}\n",
+    "{\"ie\":69,\"app\":{\"arg\":5,\"fn\":68}}\n",
+    "{\"ie\":70,\"forallE\":{\"binderInfo\":\"default\",\"body\":69,\"name\":4,\"type\":1}}\n",
+    "{\"ie\":71,\"const\":{\"name\":23,\"us\":[0]}}\n",
+    "{\"ie\":72,\"app\":{\"arg\":38,\"fn\":71}}\n",
+    "{\"ie\":73,\"app\":{\"arg\":5,\"fn\":72}}\n",
+    "{\"ie\":74,\"app\":{\"arg\":5,\"fn\":40}}\n",
+    "{\"ie\":75,\"app\":{\"arg\":74,\"fn\":73}}\n",
+    "{\"ie\":76,\"lam\":{\"binderInfo\":\"default\",\"body\":75,\"name\":4,\"type\":1}}\n",
+    "{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":25,\"safety\":\"safe\",\"type\":70,\"value\":76}}\n",
+    "{\"ie\":77,\"forallE\":{\"binderInfo\":\"default\",\"body\":36,\"name\":13,\"type\":12}}\n",
+    "{\"ie\":78,\"forallE\":{\"binderInfo\":\"default\",\"body\":77,\"name\":14,\"type\":5}}\n",
+    "{\"ie\":79,\"forallE\":{\"binderInfo\":\"default\",\"body\":78,\"name\":12,\"type\":3}}\n",
+    "{\"ie\":80,\"const\":{\"name\":26,\"us\":[2]}}\n",
+    "{\"ie\":81,\"app\":{\"arg\":12,\"fn\":80}}\n",
+    "{\"ie\":82,\"app\":{\"arg\":5,\"fn\":81}}\n",
+    "{\"ie\":83,\"app\":{\"arg\":5,\"fn\":82}}\n",
+    "{\"ie\":84,\"forallE\":{\"binderInfo\":\"default\",\"body\":83,\"name\":14,\"type\":5}}\n",
+    "{\"ie\":85,\"forallE\":{\"binderInfo\":\"default\",\"body\":84,\"name\":12,\"type\":3}}\n",
+    "{\"inductive\":{\"types\":[{\"name\":26,\"levelParams\":[6],\"type\":79,\"numParams\":2,\"numIndices\":1,\"all\":[26],\"ctors\":[27],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":27,\"levelParams\":[6],\"type\":85,\"induct\":26,\"cidx\":0,\"numParams\":2,\"numFields\":0,\"isUnsafe\":false}],\"recs\":[]}}\n",
+    "{\"ie\":86,\"const\":{\"name\":19,\"us\":[0]}}\n",
+    "{\"ie\":87,\"app\":{\"arg\":38,\"fn\":86}}\n",
+    "{\"ie\":88,\"const\":{\"name\":26,\"us\":[1]}}\n",
+    "{\"ie\":89,\"const\":{\"name\":27,\"us\":[1]}}\n",
+    "{\"ie\":90,\"app\":{\"arg\":87,\"fn\":88}}\n",
+    "{\"ie\":91,\"app\":{\"arg\":5,\"fn\":90}}\n",
+    "{\"ie\":92,\"app\":{\"arg\":5,\"fn\":91}}\n",
+    "{\"ie\":93,\"forallE\":{\"binderInfo\":\"default\",\"body\":36,\"name\":15,\"type\":87}}\n",
+    "{\"ie\":94,\"lam\":{\"binderInfo\":\"default\",\"body\":92,\"name\":15,\"type\":87}}\n",
+    "{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":28,\"safety\":\"safe\",\"type\":93,\"value\":94}}\n",
+    "{\"ie\":95,\"const\":{\"name\":28,\"us\":[]}}\n",
+    "{\"ie\":96,\"app\":{\"arg\":5,\"fn\":95}}\n",
+    "{\"ie\":97,\"forallE\":{\"binderInfo\":\"default\",\"body\":96,\"name\":15,\"type\":87}}\n",
+    "{\"ie\":98,\"app\":{\"arg\":87,\"fn\":89}}\n",
+    "{\"ie\":99,\"app\":{\"arg\":5,\"fn\":98}}\n",
+    "{\"ie\":100,\"lam\":{\"binderInfo\":\"default\",\"body\":99,\"name\":15,\"type\":87}}\n",
+    "{\"thm\":{\"levelParams\":[],\"name\":29,\"type\":97,\"value\":100}}\n",
+    "{\"ie\":101,\"const\":{\"name\":20,\"us\":[0]}}\n",
+    "{\"ie\":102,\"app\":{\"arg\":38,\"fn\":101}}\n",
+    "{\"ie\":103,\"const\":{\"name\":21,\"us\":[0]}}\n",
+    "{\"ie\":104,\"app\":{\"arg\":38,\"fn\":103}}\n",
+    "{\"ie\":105,\"const\":{\"name\":24,\"us\":[0]}}\n",
+    "{\"ie\":106,\"app\":{\"arg\":38,\"fn\":105}}\n",
+    "{\"ie\":107,\"const\":{\"name\":25,\"us\":[]}}\n",
+    "{\"ie\":108,\"const\":{\"name\":29,\"us\":[]}}\n"
+);
+
+fn self_contained_live_gate17_fixture() -> LiveGate17Fixture {
+    let limits = KernelCheckLimits {
+        max_steps: 20_000_000,
+        max_depth: 512,
+        max_expr_nodes: 1_000_000,
+        max_decls: 100_000,
+    };
+    let checkpoint = checkpoint_base_env(
+        SELF_CONTAINED_LIVE_PROVE_BASE_NDJSON.as_bytes(),
+        BaseCheckpointRoots::AllDeclsInDag,
+        64 * 1024 * 1024,
+        &limits,
+    )
+    .expect("checkpoint self-contained base env");
+    let mut fix = LiveGate17Fixture {
+        base_ndjson: SELF_CONTAINED_LIVE_PROVE_BASE_NDJSON.to_string(),
+        checkpoint,
+        meaning_pin: [0u8; 32],
+        next_in: 30,
+        next_ie: 109,
+        list_u8_ty_ie: 87,
+        list_nil_u8_ie: 102,
+        list_cons_u8_ie: 104,
+        ofnat_u8_ie: 106,
+        uint8_inst_ofnat_ie: 107,
+        sem_ie: 95,
+        sem_ok_ie: 108,
+    };
+    let spec_nld1 = live_gate17_encode_nld1(&fix, &[]);
+    fix.meaning_pin = derive_delta_meaning_closure_blake3(
+        &fix.checkpoint,
+        &spec_nld1,
+        &live_gate17_expected_stmt(),
+        LIVE_PROVE_CODE_DEF,
+        ByteListLayout::FlatU8,
+        limits,
+    )
+    .expect("meaning pin");
+    fix
+}
+
+#[test]
+fn ucm_prove_auto_does_not_evict_finite_step_bound_proof_admitted_incumbent() {
+    let dir = TempDirGuard::create("ucm_prove_auto_no_evict");
+    let store_dir = dir.path().join("store");
+    let store_s = store_dir.to_str().expect("utf8 store");
+    let mix_path = dir.path().join("mix.nssa");
+    fs::write(&mix_path, NSSA_PURE_MIX).expect("write mix.nssa");
+
+    let fix = self_contained_live_gate17_fixture();
+    let (isa_profile, e_machine) = (NpkgCoreIsaProfile::X86_64Baseline, 62u16);
+    let isa_str = isa_profile.as_str();
+    let spec_id = Blake3Hex32::of_bytes(b"spec:ucm_prove_auto_no_evict");
+    let abi_id = Blake3Hex32::of_bytes(b"abi:ucm_prove_auto_no_evict");
+    let spec_hex = spec_id.to_hex();
+    let signer = TestLmsSigner::from_seed([0x71; 16], [0x72; 32]);
+    let mut honest_code = [0x90u8; 64];
+    honest_code[63] = 0xc3;
+    // Give the genuinely proved incumbent a larger stack_bound_bytes (64 > auto's 0), larger
+    // code_bytes (64 > auto's ~20), and ct_level = 0, so a bogus small step_bound on `--auto`
+    // WOULD have strictly dominated and evicted it from the Pareto frontier.
+    let (signed_npkg, nld1_bytes) = build_signed_live_gate17_npkg(
+        &fix,
+        &honest_code,
+        &honest_code,
+        &spec_id,
+        &abi_id,
+        isa_profile,
+        e_machine,
+        64,
+        &signer,
+    );
+    let incumbent_npkg_hex = Blake3Hex32::of_bytes(&signed_npkg).to_hex();
+
+    let npkg_path = dir.path().join("incumbent.npkg");
+    let nld1_path = dir.path().join("incumbent.nld1");
+    let pk_path = dir.path().join("release.pk");
+    let base_path = dir.path().join("base.ndjson");
+    let policy_path = dir.path().join("policy.json");
+    fs::write(&npkg_path, &signed_npkg).expect("write incumbent npkg");
+    fs::write(&nld1_path, &nld1_bytes).expect("write incumbent nld1");
+    fs::write(&pk_path, signer.public_key_hex()).expect("write pubkey");
+    fs::write(&base_path, &fix.base_ndjson).expect("write base ndjson");
+
+    let mut preferred = BTreeMap::new();
+    preferred.insert(
+        LIVE_PROVE_SYMBOL_NAME.to_string(),
+        LIVE_PROVE_CODE_DEF.to_string(),
+    );
+    let policy_json =
+        derive_code_bound_admission_policy_json(&signed_npkg, &fix.checkpoint, &preferred)
+            .expect("derive policy")
+            .expect("code-bound policy");
+    fs::write(
+        &policy_path,
+        serde_json::to_string_pretty(&policy_json).expect("serialize policy"),
+    )
+    .expect("write policy");
+
+    let _ = run_ucm_json_ok(&["init", "--store", store_s, "--json"]);
+    let _ = run_ucm_json_ok(&[
+        "add",
+        mix_path.to_str().expect("utf8"),
+        "--as",
+        "math.mix",
+        "--store",
+        store_s,
+        "--spec-id",
+        &spec_hex,
+        "--json",
+    ]);
+
+    // 1. Admit genuine finite-step-bound ProofAdmitted incumbent first (`step_bound = 320`, `ct = 0`).
+    let incumbent_proved = run_ucm_json_ok(&[
+        "prove",
+        "math.mix",
+        "--store",
+        store_s,
+        "--npkg",
+        npkg_path.to_str().expect("utf8"),
+        "--proof-nld1",
+        nld1_path.to_str().expect("utf8"),
+        "--isa",
+        isa_str,
+        "--step-bound",
+        "320",
+        "--stack-bytes",
+        "64",
+        "--nanoda-stack",
+        "8388608",
+        "--con-ron-verified",
+        "true",
+        "--leanchecker-verified",
+        "true",
+        "--ct",
+        "0",
+        "--admit-policy",
+        policy_path.to_str().expect("utf8"),
+        "--lms-pubkey",
+        pk_path.to_str().expect("utf8"),
+        "--base-ndjson",
+        base_path.to_str().expect("utf8"),
+        "--json",
+    ]);
+    assert_eq!(incumbent_proved["pareto_admission_tier"], "proof_admitted");
+    assert_eq!(incumbent_proved["auth_mode"], "lms_production_release");
+
+    // 2. Run `noble ucm prove --auto` for the exact same `(spec_id, x86_64-baseline)`!
+    let auto_proved =
+        run_ucm_json_ok(&["prove", "math.mix", "--store", store_s, "--auto", "--json"]);
+    assert_eq!(auto_proved["pareto_admission_tier"], "proof_admitted");
+    assert_eq!(auto_proved["auth_mode"], "auto_keyless_code_binding");
+    assert_eq!(auto_proved["checker_id"], DEFAULT_UCM_PROVE_AUTO_CHECKER_ID);
+    assert_ne!(auto_proved["npkg_v3_blob"], incumbent_npkg_hex);
+
+    // 3. Strict `noble ucm resolve` MUST still select the genuine finite-step-bound incumbent
+    //    (step_bound = 320), proving `--auto` (step_bound = u64::MAX, ct = 0) NEVER evicts it!
+    let resolved = run_ucm_json_ok(&[
+        "resolve", "math.mix", "--store", store_s, "--isa", isa_str, "--json",
+    ]);
+    assert_eq!(resolved["ok"], true);
+    assert_eq!(resolved["proof_admitted"], true);
+    assert_eq!(resolved["admission_tier"], "proof_admitted");
+    assert_eq!(resolved["execution_admitted"], false);
+    assert_eq!(
+        resolved["candidate"]["npkg_blob_blake3"],
+        incumbent_npkg_hex
+    );
+    assert_eq!(resolved["candidate"]["metrics"]["step_bound"], 320);
+    assert_eq!(resolved["candidate"]["metrics"]["stack_bytes"], 64);
+    assert_eq!(resolved["candidate"]["metrics"]["ct_level"], 0);
+}
+
+#[test]
+fn release_bundle_derives_complete_code_bound_policy_for_live_npkg_v3() {
+    let fix = live_gate17_fixture();
+    let (isa_profile, e_machine) = (NpkgCoreIsaProfile::X86_64Baseline, 62u16);
+    let spec_id = Blake3Hex32::of_bytes(b"spec:release_bundle_policy_derive");
+    let abi_id = Blake3Hex32::of_bytes(b"abi:release_bundle_policy_derive");
+    let signer = TestLmsSigner::from_seed([0x61; 16], [0x62; 32]);
+    let code = [0x31u8, 0xc0u8, 0xc3u8];
+    let (signed_npkg, _nld1) = build_signed_live_gate17_npkg(
+        fix,
+        &code,
+        &code,
+        &spec_id,
+        &abi_id,
+        isa_profile,
+        e_machine,
+        64,
+        &signer,
+    );
+
+    let mut preferred = BTreeMap::new();
+    preferred.insert(
+        LIVE_PROVE_SYMBOL_NAME.to_string(),
+        LIVE_PROVE_CODE_DEF.to_string(),
+    );
+    let derived =
+        derive_code_bound_admission_policy_json(&signed_npkg, &fix.checkpoint, &preferred)
+            .expect("derive policy")
+            .expect("code-bound .npkg v3 must yield complete admission policy");
+    assert_eq!(derived["schema"], "noble-npkg-v3-admission-policy/v1");
+    let syms = derived["symbols"].as_array().expect("symbols array");
+    assert_eq!(syms.len(), 1);
+    assert_eq!(syms[0]["isa"], isa_profile.as_str());
+    assert_eq!(syms[0]["symbol"], LIVE_PROVE_SYMBOL_NAME);
+    assert_eq!(syms[0]["spec_id"], spec_id.to_hex());
+    assert_eq!(syms[0]["code_def"], LIVE_PROVE_CODE_DEF);
+    assert_eq!(syms[0]["code_layout"], "flat_u8");
+    assert_eq!(
+        syms[0]["meaning_closure_blake3"],
+        encode_hex(&fix.meaning_pin)
+    );
+
+    // Non-code-bound structural fixture MUST honestly return Ok(None) (zero fabricated bindings).
+    let non_code_bound = build_structural_npkg_fixture("non_code_bound", 64);
+    let none_pol = derive_code_bound_admission_policy_json(
+        &non_code_bound.npkg_bytes,
+        &fix.checkpoint,
+        &BTreeMap::new(),
+    )
+    .expect("non-code-bound check should not error");
+    assert!(
+        none_pol.is_none(),
+        "non-code-bound .npkg v3 must return Ok(None), never fabricate a policy"
+    );
 }

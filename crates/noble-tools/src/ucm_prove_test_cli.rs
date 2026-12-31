@@ -28,10 +28,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use noble_embed::npkg_v3::verify_npkg_v3_embed_admitted;
 use noble_lower::flat_eval::eval_store_world_ast_flat_regions;
-use noble_lower::store_world_regalloc::compile_store_world_ssa_regalloc;
+use noble_lower::store_world_regalloc::{
+    compile_store_world_ssa_regalloc, RegallocStoreWorldArtifact,
+};
 use noble_pcc_elf_core::tcb_parsers::cic_ev_wc_core::{
     cic_verify_v3_ast_ops_stack, wc_v3_sym_binding, MAX_KL_SYMS, MAX_V3_OPS,
 };
@@ -72,25 +75,31 @@ use noble_store_core::ucm_namespace::{
 use noble_store_core::ucm_proof_cache::{
     get_proof_cache_entry, put_proof_cache_entry, validate_cache_isa_tag, validate_checker_id,
     ProofCacheEntry, ProofCacheKey, ProofCacheKind, ProofCachePayload, E_NPC1_INVALID_NLD1,
-    E_NPC1_INVALID_NPKG, E_NPC1_KEY_MISMATCH,
+    E_NPC1_INVALID_NPKG, E_NPC1_KEY_MISMATCH, NANODA_STRICT_STACK_BYTES,
 };
 use noble_store_core::ucm_propagate::normalize_pareto_isa_tag;
 use noble_verify_core::binary_delta_export::{
     decode_binary_delta_export_with_limit, MAX_DELTA_WIRE_BYTES,
 };
 use noble_verify_core::lean_kernel_nostd::{
-    checkpoint_base_env, BaseCheckpointRoots, DeltaCodeBinding, KernelCheckLimits,
+    checkpoint_base_env, derive_delta_meaning_closure_blake3, BaseCheckpointRoots,
+    BaseEnvCheckpoint, DeltaCodeBinding, KernelCheckLimits,
 };
-use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
+use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
 use noble_verify_core::npkg_v3_core::{
     verify_npkg_v3_structural_bytes, NpkgV3AdmissionPolicy, NpkgV3Auth, ReleaseKeyCustodyProfile,
     E_NPKG_V3_UNAUTHENTICATED,
 };
 use noble_verify_core::option_b_dag::{ByteListLayout, OptionBNoStdExprAst};
 use noble_verify_core::pqc_lms::{LmsPublicKey, LmsSignature, LMS_PUBKEY_BYTES};
-use noble_verify_ext::flat_ssa_dag::DagDigest;
+use noble_verify_ext::encode_delta_from_text_export;
+use noble_verify_ext::flat_ssa_dag::{DagDigest, ReconstructedStoreWorldProg};
+use noble_verify_ext::npkg_v3_builder::{
+    build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol,
+};
 use serde_json::json;
 
+use crate::crypto_so::{build_elf64_shared_object, ElfKernelInput};
 use crate::nfd1_view::{render_store_world_prog_view, DagViewStyle};
 use crate::self_dogfood_gate::MAX_EVAL_FOR_ITERS;
 use crate::ucm_cache_cli::map_npc1_store_err;
@@ -137,6 +146,213 @@ Live #![no_std] NoStdLeanKernel CIC replay and exact keyless BLAKE3 exec_text+ar
 verified the .npkg v3 and promoted it to ProofAdmitted in the Pareto frontier (zero signature key \
 ceremony; caller-supplied metadata in NPC1/Pareto remains informational, and live OS RX sealing \
 remains strictly gated by SpecHandle / AdmittedStoreWorldRuntime (execution_admitted=false)).";
+
+/// Honest boundary admission note emitted by `noble ucm prove --auto`.
+pub const UCM_PROVE_AUTO_ADMISSION_NOTE: &str = "\
+Auto-compiled via untrusted noble-lower and replayed live through #![no_std] NoStdLeanKernel \
+CIC verification with keyless BLAKE3 exec_text+artifact pins, binding ONLY the exact compiled \
+machine bytes (self-contained code-binding witness, NOT full source-to-byte Lean 4.35 functional \
+refinement; supply an external Lean 4.35 --proof-nld1 + --admit-policy for full functional \
+refinement). NPC1 cache fields (nanoda_stack_bytes, con_ron_verified, leanchecker_verified) are \
+placeholder schema values keyed under checker_id=noble-ucm-auto-code-binding/v1, and live OS RX \
+sealing remains strictly gated by SpecHandle / AdmittedStoreWorldRuntime (execution_admitted=false).";
+
+/// Pinned `checker_id` recorded by `noble ucm prove --auto`.
+pub const DEFAULT_UCM_PROVE_AUTO_CHECKER_ID: &str = "noble-ucm-auto-code-binding/v1";
+
+/// Default canonical ISA tag for `noble ucm prove --auto`.
+pub const DEFAULT_UCM_PROVE_AUTO_ISA: &str = "x86_64-baseline";
+
+const AUTO_CODE_CHUNK_BYTES: usize = 16;
+const AUTO_PROVE_CODE_DEF: &str = "NobleUcmAutoCode";
+const AUTO_PROVE_TARGET_ROOT: &str = "NobleUcmAuto.code_ok";
+const AUTO_PROVE_BASE_MAX_IN: u32 = 31;
+const AUTO_PROVE_BASE_MAX_IE: u32 = 123;
+const AUTO_IE_LIST_U8_TY: u32 = 87;
+const AUTO_IE_CHUNKED_U8_TY: u32 = 88;
+const AUTO_IE_PRED_FLAT: u32 = 96;
+const AUTO_IE_PRED_CHUNKED: u32 = 107;
+const AUTO_IE_LIST_NIL_U8: u32 = 114;
+const AUTO_IE_LIST_NIL_CHUNK: u32 = 115;
+const AUTO_IE_LIST_CONS_U8: u32 = 117;
+const AUTO_IE_LIST_CONS_CHUNK: u32 = 118;
+const AUTO_IE_OFNAT_U8: u32 = 120;
+const AUTO_IE_UINT8_INST_OFNAT: u32 = 121;
+const AUTO_IE_PRED_FLAT_OK: u32 = 122;
+const AUTO_IE_PRED_CHUNKED_OK: u32 = 123;
+
+const AUTO_PROVE_BASE_NDJSON: &str = concat!(
+    "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+    "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Nat\"}}\n",
+    "{\"il\":1,\"succ\":0}\n",
+    "{\"ie\":0,\"sort\":1}\n",
+    "{\"in\":2,\"str\":{\"pre\":1,\"str\":\"zero\"}}\n",
+    "{\"in\":3,\"str\":{\"pre\":1,\"str\":\"succ\"}}\n",
+    "{\"const\":{\"name\":1,\"us\":[]},\"ie\":1}\n",
+    "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"n\"}}\n",
+    "{\"forallE\":{\"binderInfo\":\"default\",\"body\":1,\"name\":4,\"type\":1},\"ie\":2}\n",
+    "{\"in\":5,\"str\":{\"pre\":1,\"str\":\"rec\"}}\n",
+    "{\"in\":6,\"str\":{\"pre\":0,\"str\":\"u\"}}\n",
+    "{\"il\":2,\"param\":6}\n",
+    "{\"in\":7,\"str\":{\"pre\":0,\"str\":\"motive\"}}\n",
+    "{\"in\":8,\"str\":{\"pre\":0,\"str\":\"t\"}}\n",
+    "{\"ie\":3,\"sort\":2}\n",
+    "{\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":8,\"type\":1},\"ie\":4}\n",
+    "{\"in\":9,\"str\":{\"pre\":0,\"str\":\"zero\"}}\n",
+    "{\"bvar\":0,\"ie\":5}\n",
+    "{\"const\":{\"name\":2,\"us\":[]},\"ie\":6}\n",
+    "{\"app\":{\"arg\":6,\"fn\":5},\"ie\":7}\n",
+    "{\"in\":10,\"str\":{\"pre\":0,\"str\":\"succ\"}}\n",
+    "{\"in\":11,\"str\":{\"pre\":0,\"str\":\"n_ih\"}}\n",
+    "{\"bvar\":2,\"ie\":8}\n",
+    "{\"app\":{\"arg\":5,\"fn\":8},\"ie\":9}\n",
+    "{\"bvar\":3,\"ie\":10}\n",
+    "{\"const\":{\"name\":3,\"us\":[]},\"ie\":11}\n",
+    "{\"bvar\":1,\"ie\":12}\n",
+    "{\"app\":{\"arg\":12,\"fn\":11},\"ie\":13}\n",
+    "{\"app\":{\"arg\":13,\"fn\":10},\"ie\":14}\n",
+    "{\"forallE\":{\"binderInfo\":\"default\",\"body\":14,\"name\":11,\"type\":9},\"ie\":15}\n",
+    "{\"forallE\":{\"binderInfo\":\"default\",\"body\":15,\"name\":4,\"type\":1},\"ie\":16}\n",
+    "{\"app\":{\"arg\":5,\"fn\":10},\"ie\":17}\n",
+    "{\"forallE\":{\"binderInfo\":\"default\",\"body\":17,\"name\":8,\"type\":1},\"ie\":18}\n",
+    "{\"forallE\":{\"binderInfo\":\"default\",\"body\":18,\"name\":10,\"type\":16},\"ie\":19}\n",
+    "{\"forallE\":{\"binderInfo\":\"default\",\"body\":19,\"name\":9,\"type\":7},\"ie\":20}\n",
+    "{\"forallE\":{\"binderInfo\":\"implicit\",\"body\":20,\"name\":7,\"type\":4},\"ie\":21}\n",
+    "{\"ie\":22,\"lam\":{\"binderInfo\":\"default\",\"body\":12,\"name\":10,\"type\":16}}\n",
+    "{\"ie\":23,\"lam\":{\"binderInfo\":\"default\",\"body\":22,\"name\":9,\"type\":7}}\n",
+    "{\"ie\":24,\"lam\":{\"binderInfo\":\"default\",\"body\":23,\"name\":7,\"type\":4}}\n",
+    "{\"app\":{\"arg\":5,\"fn\":12},\"ie\":25}\n",
+    "{\"const\":{\"name\":5,\"us\":[2]},\"ie\":26}\n",
+    "{\"app\":{\"arg\":10,\"fn\":26},\"ie\":27}\n",
+    "{\"app\":{\"arg\":8,\"fn\":27},\"ie\":28}\n",
+    "{\"app\":{\"arg\":12,\"fn\":28},\"ie\":29}\n",
+    "{\"app\":{\"arg\":5,\"fn\":29},\"ie\":30}\n",
+    "{\"app\":{\"arg\":30,\"fn\":25},\"ie\":31}\n",
+    "{\"ie\":32,\"lam\":{\"binderInfo\":\"default\",\"body\":31,\"name\":4,\"type\":1}}\n",
+    "{\"ie\":33,\"lam\":{\"binderInfo\":\"default\",\"body\":32,\"name\":10,\"type\":16}}\n",
+    "{\"ie\":34,\"lam\":{\"binderInfo\":\"default\",\"body\":33,\"name\":9,\"type\":7}}\n",
+    "{\"ie\":35,\"lam\":{\"binderInfo\":\"default\",\"body\":34,\"name\":7,\"type\":4}}\n",
+    "{\"inductive\":{\"ctors\":[{\"cidx\":0,\"induct\":1,\"isUnsafe\":false,\"levelParams\":[],\"name\":2,\"numFields\":0,\"numParams\":0,\"type\":1},{\"cidx\":1,\"induct\":1,\"isUnsafe\":false,\"levelParams\":[],\"name\":3,\"numFields\":1,\"numParams\":0,\"type\":2}],\"recs\":[{\"all\":[1],\"isUnsafe\":false,\"k\":false,\"levelParams\":[6],\"name\":5,\"numIndices\":0,\"numMinors\":2,\"numMotives\":1,\"numParams\":0,\"rules\":[{\"ctor\":2,\"nfields\":0,\"rhs\":24},{\"ctor\":3,\"nfields\":1,\"rhs\":35}],\"type\":21}],\"types\":[{\"all\":[1],\"ctors\":[2,3],\"isRec\":true,\"isReflexive\":false,\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"numIndices\":0,\"numNested\":0,\"numParams\":0,\"type\":0}]}}\n",
+    "{\"in\":12,\"str\":{\"pre\":0,\"str\":\"a\"}}\n",
+    "{\"in\":13,\"str\":{\"pre\":0,\"str\":\"b\"}}\n",
+    "{\"in\":14,\"str\":{\"pre\":0,\"str\":\"x\"}}\n",
+    "{\"in\":15,\"str\":{\"pre\":0,\"str\":\"xs\"}}\n",
+    "{\"in\":16,\"str\":{\"pre\":0,\"str\":\"inst\"}}\n",
+    "{\"in\":17,\"str\":{\"pre\":0,\"str\":\"UInt8\"}}\n",
+    "{\"in\":18,\"str\":{\"pre\":17,\"str\":\"mk\"}}\n",
+    "{\"in\":19,\"str\":{\"pre\":0,\"str\":\"List\"}}\n",
+    "{\"in\":20,\"str\":{\"pre\":19,\"str\":\"nil\"}}\n",
+    "{\"in\":21,\"str\":{\"pre\":19,\"str\":\"cons\"}}\n",
+    "{\"in\":22,\"str\":{\"pre\":0,\"str\":\"OfNat\"}}\n",
+    "{\"in\":23,\"str\":{\"pre\":22,\"str\":\"mk\"}}\n",
+    "{\"in\":24,\"str\":{\"pre\":22,\"str\":\"ofNat\"}}\n",
+    "{\"in\":25,\"str\":{\"pre\":17,\"str\":\"instOfNat\"}}\n",
+    "{\"in\":26,\"str\":{\"pre\":0,\"str\":\"Eq\"}}\n",
+    "{\"in\":27,\"str\":{\"pre\":26,\"str\":\"refl\"}}\n",
+    "{\"in\":28,\"str\":{\"pre\":0,\"str\":\"NobleUcmAutoCodeBoundFlat\"}}\n",
+    "{\"in\":29,\"str\":{\"pre\":0,\"str\":\"NobleUcmAutoCodeBoundFlat_ok\"}}\n",
+    "{\"in\":30,\"str\":{\"pre\":0,\"str\":\"NobleUcmAutoCodeBoundChunked\"}}\n",
+    "{\"in\":31,\"str\":{\"pre\":0,\"str\":\"NobleUcmAutoCodeBoundChunked_ok\"}}\n",
+    "{\"il\":3,\"succ\":2}\n",
+    "{\"ie\":36,\"sort\":0}\n",
+    "{\"ie\":37,\"sort\":3}\n",
+    "{\"ie\":38,\"const\":{\"name\":17,\"us\":[]}}\n",
+    "{\"ie\":39,\"forallE\":{\"binderInfo\":\"default\",\"body\":38,\"name\":4,\"type\":1}}\n",
+    "{\"ie\":40,\"const\":{\"name\":18,\"us\":[]}}\n",
+    "{\"inductive\":{\"types\":[{\"name\":17,\"levelParams\":[],\"type\":0,\"numParams\":0,\"numIndices\":0,\"all\":[17],\"ctors\":[18],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":18,\"levelParams\":[],\"type\":39,\"induct\":17,\"cidx\":0,\"numParams\":0,\"numFields\":1,\"isUnsafe\":false}],\"recs\":[]}}\n",
+    "{\"ie\":41,\"forallE\":{\"binderInfo\":\"default\",\"body\":37,\"name\":12,\"type\":37}}\n",
+    "{\"ie\":42,\"const\":{\"name\":19,\"us\":[2]}}\n",
+    "{\"ie\":43,\"app\":{\"arg\":5,\"fn\":42}}\n",
+    "{\"ie\":44,\"forallE\":{\"binderInfo\":\"default\",\"body\":43,\"name\":12,\"type\":37}}\n",
+    "{\"ie\":45,\"app\":{\"arg\":12,\"fn\":42}}\n",
+    "{\"ie\":46,\"app\":{\"arg\":8,\"fn\":42}}\n",
+    "{\"ie\":47,\"forallE\":{\"binderInfo\":\"default\",\"body\":46,\"name\":15,\"type\":45}}\n",
+    "{\"ie\":48,\"forallE\":{\"binderInfo\":\"default\",\"body\":47,\"name\":14,\"type\":5}}\n",
+    "{\"ie\":49,\"forallE\":{\"binderInfo\":\"default\",\"body\":48,\"name\":12,\"type\":37}}\n",
+    "{\"inductive\":{\"types\":[{\"name\":19,\"levelParams\":[6],\"type\":41,\"numParams\":1,\"numIndices\":0,\"all\":[19],\"ctors\":[20,21],\"numNested\":0,\"isRec\":true,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":20,\"levelParams\":[6],\"type\":44,\"induct\":19,\"cidx\":0,\"numParams\":1,\"numFields\":0,\"isUnsafe\":false},{\"name\":21,\"levelParams\":[6],\"type\":49,\"induct\":19,\"cidx\":1,\"numParams\":1,\"numFields\":2,\"isUnsafe\":false}],\"recs\":[]}}\n",
+    "{\"ie\":50,\"forallE\":{\"binderInfo\":\"default\",\"body\":37,\"name\":4,\"type\":1}}\n",
+    "{\"ie\":51,\"forallE\":{\"binderInfo\":\"default\",\"body\":50,\"name\":12,\"type\":37}}\n",
+    "{\"ie\":52,\"const\":{\"name\":22,\"us\":[2]}}\n",
+    "{\"ie\":53,\"app\":{\"arg\":8,\"fn\":52}}\n",
+    "{\"ie\":54,\"app\":{\"arg\":12,\"fn\":53}}\n",
+    "{\"ie\":55,\"forallE\":{\"binderInfo\":\"default\",\"body\":54,\"name\":14,\"type\":12}}\n",
+    "{\"ie\":56,\"forallE\":{\"binderInfo\":\"default\",\"body\":55,\"name\":4,\"type\":1}}\n",
+    "{\"ie\":57,\"forallE\":{\"binderInfo\":\"default\",\"body\":56,\"name\":12,\"type\":37}}\n",
+    "{\"inductive\":{\"types\":[{\"name\":22,\"levelParams\":[6],\"type\":51,\"numParams\":2,\"numIndices\":0,\"all\":[22],\"ctors\":[23],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":23,\"levelParams\":[6],\"type\":57,\"induct\":22,\"cidx\":0,\"numParams\":2,\"numFields\":1,\"isUnsafe\":false}],\"recs\":[]}}\n",
+    "{\"ie\":58,\"app\":{\"arg\":12,\"fn\":52}}\n",
+    "{\"ie\":59,\"app\":{\"arg\":5,\"fn\":58}}\n",
+    "{\"ie\":60,\"forallE\":{\"binderInfo\":\"default\",\"body\":8,\"name\":16,\"type\":59}}\n",
+    "{\"ie\":61,\"forallE\":{\"binderInfo\":\"default\",\"body\":60,\"name\":4,\"type\":1}}\n",
+    "{\"ie\":62,\"forallE\":{\"binderInfo\":\"default\",\"body\":61,\"name\":12,\"type\":37}}\n",
+    "{\"ie\":63,\"proj\":{\"idx\":0,\"struct\":5,\"typeName\":22}}\n",
+    "{\"ie\":64,\"lam\":{\"binderInfo\":\"default\",\"body\":63,\"name\":16,\"type\":59}}\n",
+    "{\"ie\":65,\"lam\":{\"binderInfo\":\"default\",\"body\":64,\"name\":4,\"type\":1}}\n",
+    "{\"ie\":66,\"lam\":{\"binderInfo\":\"default\",\"body\":65,\"name\":12,\"type\":37}}\n",
+    "{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[6],\"name\":24,\"safety\":\"safe\",\"type\":62,\"value\":66}}\n",
+    "{\"ie\":67,\"const\":{\"name\":22,\"us\":[0]}}\n",
+    "{\"ie\":68,\"app\":{\"arg\":38,\"fn\":67}}\n",
+    "{\"ie\":69,\"app\":{\"arg\":5,\"fn\":68}}\n",
+    "{\"ie\":70,\"forallE\":{\"binderInfo\":\"default\",\"body\":69,\"name\":4,\"type\":1}}\n",
+    "{\"ie\":71,\"const\":{\"name\":23,\"us\":[0]}}\n",
+    "{\"ie\":72,\"app\":{\"arg\":38,\"fn\":71}}\n",
+    "{\"ie\":73,\"app\":{\"arg\":5,\"fn\":72}}\n",
+    "{\"ie\":74,\"app\":{\"arg\":5,\"fn\":40}}\n",
+    "{\"ie\":75,\"app\":{\"arg\":74,\"fn\":73}}\n",
+    "{\"ie\":76,\"lam\":{\"binderInfo\":\"default\",\"body\":75,\"name\":4,\"type\":1}}\n",
+    "{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":25,\"safety\":\"safe\",\"type\":70,\"value\":76}}\n",
+    "{\"ie\":77,\"forallE\":{\"binderInfo\":\"default\",\"body\":36,\"name\":13,\"type\":12}}\n",
+    "{\"ie\":78,\"forallE\":{\"binderInfo\":\"default\",\"body\":77,\"name\":14,\"type\":5}}\n",
+    "{\"ie\":79,\"forallE\":{\"binderInfo\":\"default\",\"body\":78,\"name\":12,\"type\":3}}\n",
+    "{\"ie\":80,\"const\":{\"name\":26,\"us\":[2]}}\n",
+    "{\"ie\":81,\"app\":{\"arg\":12,\"fn\":80}}\n",
+    "{\"ie\":82,\"app\":{\"arg\":5,\"fn\":81}}\n",
+    "{\"ie\":83,\"app\":{\"arg\":5,\"fn\":82}}\n",
+    "{\"ie\":84,\"forallE\":{\"binderInfo\":\"default\",\"body\":83,\"name\":14,\"type\":5}}\n",
+    "{\"ie\":85,\"forallE\":{\"binderInfo\":\"default\",\"body\":84,\"name\":12,\"type\":3}}\n",
+    "{\"inductive\":{\"types\":[{\"name\":26,\"levelParams\":[6],\"type\":79,\"numParams\":2,\"numIndices\":1,\"all\":[26],\"ctors\":[27],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":27,\"levelParams\":[6],\"type\":85,\"induct\":26,\"cidx\":0,\"numParams\":2,\"numFields\":0,\"isUnsafe\":false}],\"recs\":[]}}\n",
+    "{\"ie\":86,\"const\":{\"name\":19,\"us\":[0]}}\n",
+    "{\"ie\":87,\"app\":{\"arg\":38,\"fn\":86}}\n",
+    "{\"ie\":88,\"app\":{\"arg\":87,\"fn\":86}}\n",
+    "{\"ie\":89,\"const\":{\"name\":26,\"us\":[1]}}\n",
+    "{\"ie\":90,\"const\":{\"name\":27,\"us\":[1]}}\n",
+    "{\"ie\":91,\"app\":{\"arg\":87,\"fn\":89}}\n",
+    "{\"ie\":92,\"app\":{\"arg\":5,\"fn\":91}}\n",
+    "{\"ie\":93,\"app\":{\"arg\":5,\"fn\":92}}\n",
+    "{\"ie\":94,\"forallE\":{\"binderInfo\":\"default\",\"body\":36,\"name\":15,\"type\":87}}\n",
+    "{\"ie\":95,\"lam\":{\"binderInfo\":\"default\",\"body\":93,\"name\":15,\"type\":87}}\n",
+    "{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":28,\"safety\":\"safe\",\"type\":94,\"value\":95}}\n",
+    "{\"ie\":96,\"const\":{\"name\":28,\"us\":[]}}\n",
+    "{\"ie\":97,\"app\":{\"arg\":5,\"fn\":96}}\n",
+    "{\"ie\":98,\"forallE\":{\"binderInfo\":\"default\",\"body\":97,\"name\":15,\"type\":87}}\n",
+    "{\"ie\":99,\"app\":{\"arg\":87,\"fn\":90}}\n",
+    "{\"ie\":100,\"app\":{\"arg\":5,\"fn\":99}}\n",
+    "{\"ie\":101,\"lam\":{\"binderInfo\":\"default\",\"body\":100,\"name\":15,\"type\":87}}\n",
+    "{\"thm\":{\"levelParams\":[],\"name\":29,\"type\":98,\"value\":101}}\n",
+    "{\"ie\":102,\"app\":{\"arg\":88,\"fn\":89}}\n",
+    "{\"ie\":103,\"app\":{\"arg\":5,\"fn\":102}}\n",
+    "{\"ie\":104,\"app\":{\"arg\":5,\"fn\":103}}\n",
+    "{\"ie\":105,\"forallE\":{\"binderInfo\":\"default\",\"body\":36,\"name\":15,\"type\":88}}\n",
+    "{\"ie\":106,\"lam\":{\"binderInfo\":\"default\",\"body\":104,\"name\":15,\"type\":88}}\n",
+    "{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":30,\"safety\":\"safe\",\"type\":105,\"value\":106}}\n",
+    "{\"ie\":107,\"const\":{\"name\":30,\"us\":[]}}\n",
+    "{\"ie\":108,\"app\":{\"arg\":5,\"fn\":107}}\n",
+    "{\"ie\":109,\"forallE\":{\"binderInfo\":\"default\",\"body\":108,\"name\":15,\"type\":88}}\n",
+    "{\"ie\":110,\"app\":{\"arg\":88,\"fn\":90}}\n",
+    "{\"ie\":111,\"app\":{\"arg\":5,\"fn\":110}}\n",
+    "{\"ie\":112,\"lam\":{\"binderInfo\":\"default\",\"body\":111,\"name\":15,\"type\":88}}\n",
+    "{\"thm\":{\"levelParams\":[],\"name\":31,\"type\":109,\"value\":112}}\n",
+    "{\"ie\":113,\"const\":{\"name\":20,\"us\":[0]}}\n",
+    "{\"ie\":114,\"app\":{\"arg\":38,\"fn\":113}}\n",
+    "{\"ie\":115,\"app\":{\"arg\":87,\"fn\":113}}\n",
+    "{\"ie\":116,\"const\":{\"name\":21,\"us\":[0]}}\n",
+    "{\"ie\":117,\"app\":{\"arg\":38,\"fn\":116}}\n",
+    "{\"ie\":118,\"app\":{\"arg\":87,\"fn\":116}}\n",
+    "{\"ie\":119,\"const\":{\"name\":24,\"us\":[0]}}\n",
+    "{\"ie\":120,\"app\":{\"arg\":38,\"fn\":119}}\n",
+    "{\"ie\":121,\"const\":{\"name\":25,\"us\":[]}}\n",
+    "{\"ie\":122,\"const\":{\"name\":29,\"us\":[]}}\n",
+    "{\"ie\":123,\"const\":{\"name\":31,\"us\":[]}}\n"
+);
 
 /// Pinned `checker_id` recorded by `noble ucm test`.
 pub const DEFAULT_UCM_TEST_CHECKER_ID: &str = "noble-ucm-flat-eval/v1";
@@ -203,11 +419,12 @@ usage: noble ucm test <path|#hash> --store <dir> [--args <u64,...>] \
 [--branch main] [--no-cache] [--json]";
 
 const UCM_PROVE_USAGE: &str = "\
-usage: noble ucm prove <path|#hash> --store <dir> --npkg <file.npkg> \
---proof-nld1 <file.nld1> --isa <isa> --step-bound <N> --stack-bytes <B> \
+usage: noble ucm prove <path|#hash> --store <dir> \
+(--auto [--isa x86_64-baseline] [--code-layout chunked_u8|flat_u8] [--spec-id <hex64>] | \
+--npkg <file.npkg> --proof-nld1 <file.nld1> --isa <isa> --step-bound <N> --stack-bytes <B> \
 --nanoda-stack <B> --con-ron-verified <bool> --leanchecker-verified <bool> \
 [--checker-id <id>] [--spec-id <hex64>] [--abi-id <hex64>] [--ct <0..2>] \
-[--admit-policy <policy.json> (--lms-pubkey <pubkey.bin|hex> | --keyless-exec-blake3 <hex64> --keyless-artifact-blake3 <hex64>) --base-ndjson <base.ndjson>] \
+[--admit-policy <policy.json> (--lms-pubkey <pubkey.bin|hex> | --keyless-exec-blake3 <hex64> --keyless-artifact-blake3 <hex64>) --base-ndjson <base.ndjson>]) \
 [--branch main] [--json]";
 
 const UCM_GC_USAGE: &str =
@@ -223,6 +440,7 @@ const PROVE_VALUE_FLAGS: &[&str] = &[
     "--npkg",
     "--proof-nld1",
     "--isa",
+    "--code-layout",
     "--step-bound",
     "--stack-bytes",
     "--nanoda-stack",
@@ -967,22 +1185,31 @@ struct LiveAdmitCliArgs {
     base_ndjson_path: PathBuf,
 }
 
-struct ProveCliArgs {
-    selector: String,
-    store_dir: PathBuf,
+enum ProveModeCli {
+    Manual(ManualProveCliArgs),
+    Auto { code_layout: ByteListLayout },
+}
+
+struct ManualProveCliArgs {
     npkg_path: PathBuf,
     proof_nld1_path: PathBuf,
-    isa_tag: String,
     step_bound: u64,
     stack_bytes: u64,
     nanoda_stack_bytes: u64,
     con_ron_verified: bool,
     leanchecker_verified: bool,
+    abi_id_opt: Option<Blake3Hex32>,
+    live_admit: Option<LiveAdmitCliArgs>,
+}
+
+struct ProveCliArgs {
+    selector: String,
+    store_dir: PathBuf,
+    isa_tag: String,
     checker_id: String,
     spec_id_opt: Option<Blake3Hex32>,
-    abi_id_opt: Option<Blake3Hex32>,
     ct_level: u8,
-    live_admit: Option<LiveAdmitCliArgs>,
+    mode: ProveModeCli,
     branch: BranchName,
     format: UcmOutputFormat,
 }
@@ -992,6 +1219,7 @@ struct ProveFlagAcc {
     npkg: Option<PathBuf>,
     proof_nld1: Option<PathBuf>,
     isa: Option<String>,
+    code_layout: Option<String>,
     step_bound: Option<String>,
     stack_bytes: Option<String>,
     nanoda_stack: Option<String>,
@@ -1016,6 +1244,7 @@ impl ProveFlagAcc {
             npkg: None,
             proof_nld1: None,
             isa: None,
+            code_layout: None,
             step_bound: None,
             stack_bytes: None,
             nanoda_stack: None,
@@ -1047,6 +1276,7 @@ fn assign_prove_flag(
         "--npkg" => assign_once_path(&mut acc.npkg, val, flag, cmd),
         "--proof-nld1" => assign_once_path(&mut acc.proof_nld1, val, flag, cmd),
         "--isa" => assign_once_str(&mut acc.isa, val, flag, cmd),
+        "--code-layout" => assign_once_str(&mut acc.code_layout, val, flag, cmd),
         "--step-bound" => assign_once_str(&mut acc.step_bound, val, flag, cmd),
         "--stack-bytes" => assign_once_str(&mut acc.stack_bytes, val, flag, cmd),
         "--nanoda-stack" => assign_once_str(&mut acc.nanoda_stack, val, flag, cmd),
@@ -1203,9 +1433,106 @@ fn parse_live_admit_cli_args(
     }
 }
 
+fn parse_code_layout_opt(raw_opt: Option<&str>) -> Result<ByteListLayout, UcmCliError> {
+    match raw_opt {
+        None | Some("chunked_u8") | Some("chunked_list_u8") => Ok(ByteListLayout::ChunkedListU8),
+        Some("flat_u8") => Ok(ByteListLayout::FlatU8),
+        Some(other) => Err(ucm_usage_err(format!(
+            "invalid --code-layout `{other}` (expected chunked_u8|flat_u8)"
+        ))),
+    }
+}
+
+const fn code_layout_str(layout: ByteListLayout) -> &'static str {
+    match layout {
+        ByteListLayout::ChunkedListU8 => "chunked_list_u8",
+        ByteListLayout::FlatU8 => "flat_u8",
+    }
+}
+
+fn reject_auto_manual_conflicts(acc: &ProveFlagAcc) -> Result<(), UcmCliError> {
+    let conflict: Option<&str> = if acc.npkg.is_some() {
+        Some("--npkg")
+    } else if acc.proof_nld1.is_some() {
+        Some("--proof-nld1")
+    } else if acc.admit_policy.is_some() {
+        Some("--admit-policy")
+    } else if acc.lms_pubkey.is_some() {
+        Some("--lms-pubkey")
+    } else if acc.keyless_exec_blake3.is_some() {
+        Some("--keyless-exec-blake3")
+    } else if acc.keyless_artifact_blake3.is_some() {
+        Some("--keyless-artifact-blake3")
+    } else if acc.base_ndjson.is_some() {
+        Some("--base-ndjson")
+    } else if acc.abi_id.is_some() {
+        Some("--abi-id")
+    } else if acc.step_bound.is_some() {
+        Some("--step-bound")
+    } else if acc.stack_bytes.is_some() {
+        Some("--stack-bytes")
+    } else if acc.nanoda_stack.is_some() {
+        Some("--nanoda-stack")
+    } else if acc.con_ron_verified.is_some() {
+        Some("--con-ron-verified")
+    } else if acc.leanchecker_verified.is_some() {
+        Some("--leanchecker-verified")
+    } else if acc.checker_id.is_some() {
+        Some("--checker-id")
+    } else if acc.ct.is_some() {
+        Some("--ct")
+    } else {
+        None
+    };
+    if let Some(flag) = conflict {
+        return Err(ucm_usage_err(format!(
+            "--auto cannot be combined with manual flag `{flag}` for `noble ucm prove`"
+        )));
+    }
+    Ok(())
+}
+
+fn finish_auto_prove_cli_args(
+    selector: String,
+    store_dir: PathBuf,
+    acc: ProveFlagAcc,
+    format: UcmOutputFormat,
+) -> Result<ProveCliArgs, UcmCliError> {
+    reject_auto_manual_conflicts(&acc)?;
+    let isa_raw = acc.isa.as_deref().unwrap_or(DEFAULT_UCM_PROVE_AUTO_ISA);
+    let isa_tag = normalize_pareto_isa_tag(isa_raw)
+        .map_err(map_prove_test_store_err)?
+        .to_string();
+    validate_cache_isa_tag(&isa_tag).map_err(map_prove_test_store_err)?;
+    if isa_tag != DEFAULT_UCM_PROVE_AUTO_ISA {
+        return Err(ucm_usage_err(format!(
+            "--auto only supports x86-64 regalloc target `{DEFAULT_UCM_PROVE_AUTO_ISA}`, \
+             got `--isa {isa_tag}`"
+        )));
+    }
+    let code_layout = parse_code_layout_opt(acc.code_layout.as_deref())?;
+    let checker_id = DEFAULT_UCM_PROVE_AUTO_CHECKER_ID.to_string();
+    validate_checker_id(&checker_id).map_err(map_prove_test_store_err)?;
+    let spec_id_opt = parse_optional_hex32(acc.spec_id.as_deref(), "--spec-id")?;
+    let ct_level = 0u8;
+    let branch = parse_branch_opt(acc.branch.as_deref())?;
+    Ok(ProveCliArgs {
+        selector,
+        store_dir,
+        isa_tag,
+        checker_id,
+        spec_id_opt,
+        ct_level,
+        mode: ProveModeCli::Auto { code_layout },
+        branch,
+        format,
+    })
+}
+
 fn finish_prove_cli_args(
     mut positionals: Vec<String>,
     acc: ProveFlagAcc,
+    auto_mode: bool,
     format: UcmOutputFormat,
 ) -> Result<ProveCliArgs, UcmCliError> {
     let cmd = "noble ucm prove";
@@ -1213,6 +1540,15 @@ fn finish_prove_cli_args(
         return Err(ucm_usage_err(UCM_PROVE_USAGE));
     }
     let store_dir = require_path_opt(&acc.store, "--store <dir>", cmd)?;
+    let selector = positionals.remove(0);
+    if auto_mode {
+        return finish_auto_prove_cli_args(selector, store_dir, acc, format);
+    }
+    if acc.code_layout.is_some() {
+        return Err(ucm_usage_err(
+            "--code-layout is only valid with `--auto` for `noble ucm prove`",
+        ));
+    }
     let npkg_path = require_path_opt(&acc.npkg, "--npkg <file.npkg>", cmd)?;
     let proof_nld1_path = require_path_opt(&acc.proof_nld1, "--proof-nld1 <file.nld1>", cmd)?;
     let vf = parse_prove_verify_flags(&acc, cmd)?;
@@ -1236,21 +1572,23 @@ fn finish_prove_cli_args(
     let branch = parse_branch_opt(acc.branch.as_deref())?;
 
     Ok(ProveCliArgs {
-        selector: positionals.remove(0),
+        selector,
         store_dir,
-        npkg_path,
-        proof_nld1_path,
         isa_tag: vf.isa_tag,
-        step_bound: vf.step_bound,
-        stack_bytes: vf.stack_bytes,
-        nanoda_stack_bytes: vf.nanoda_stack_bytes,
-        con_ron_verified: vf.con_ron_verified,
-        leanchecker_verified: vf.leanchecker_verified,
         checker_id,
         spec_id_opt,
-        abi_id_opt,
         ct_level,
-        live_admit,
+        mode: ProveModeCli::Manual(ManualProveCliArgs {
+            npkg_path,
+            proof_nld1_path,
+            step_bound: vf.step_bound,
+            stack_bytes: vf.stack_bytes,
+            nanoda_stack_bytes: vf.nanoda_stack_bytes,
+            con_ron_verified: vf.con_ron_verified,
+            leanchecker_verified: vf.leanchecker_verified,
+            abi_id_opt,
+            live_admit,
+        }),
         branch,
         format,
     })
@@ -1259,18 +1597,28 @@ fn finish_prove_cli_args(
 fn parse_prove_cli_args(args: &[String]) -> Result<Option<ProveCliArgs>, UcmCliError> {
     let cmd = "noble ucm prove";
     let mut acc = ProveFlagAcc::new();
+    let mut auto_mode = false;
     let spec = FlagScanSpec {
         cmd,
         usage: UCM_PROVE_USAGE,
         value_flags: PROVE_VALUE_FLAGS,
-        bool_flags: &[],
+        bool_flags: &["--auto"],
         max_positionals: 2,
     };
     let Some(scanned) = scan_cli_flags(
         args,
         &spec,
         |flag, val| assign_prove_flag(&mut acc, flag, val, cmd),
-        |other| Err(ucm_usage_err(format!("unknown flag `{other}` for `{cmd}`"))),
+        |flag| match flag {
+            "--auto" => {
+                if auto_mode {
+                    return Err(ucm_usage_err(format!("duplicate --auto for `{cmd}`")));
+                }
+                auto_mode = true;
+                Ok(())
+            }
+            other => Err(ucm_usage_err(format!("unknown flag `{other}` for `{cmd}`"))),
+        },
     )?
     else {
         return Ok(None);
@@ -1278,6 +1626,7 @@ fn parse_prove_cli_args(args: &[String]) -> Result<Option<ProveCliArgs>, UcmCliE
     Ok(Some(finish_prove_cli_args(
         scanned.positionals,
         acc,
+        auto_mode,
         scanned.format,
     )?))
 }
@@ -1341,6 +1690,7 @@ fn verify_sibling_aliases_spec_id(
 enum LiveProveAuthMode {
     LmsProductionRelease,
     KeylessBlake3Pins,
+    AutoKeylessCodeBinding,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1348,6 +1698,7 @@ enum ProveAuthOutcome {
     StructuralUnadmitted,
     LiveAdmittedLmsProductionRelease,
     LiveAdmittedKeylessBlake3Pins,
+    LiveAdmittedAutoKeylessCodeBinding,
 }
 
 impl ProveAuthOutcome {
@@ -1355,22 +1706,25 @@ impl ProveAuthOutcome {
         match mode {
             LiveProveAuthMode::LmsProductionRelease => Self::LiveAdmittedLmsProductionRelease,
             LiveProveAuthMode::KeylessBlake3Pins => Self::LiveAdmittedKeylessBlake3Pins,
+            LiveProveAuthMode::AutoKeylessCodeBinding => Self::LiveAdmittedAutoKeylessCodeBinding,
         }
     }
 
     const fn live_nostd_kernel_replayed(self) -> bool {
         match self {
             Self::StructuralUnadmitted => false,
-            Self::LiveAdmittedLmsProductionRelease | Self::LiveAdmittedKeylessBlake3Pins => true,
+            Self::LiveAdmittedLmsProductionRelease
+            | Self::LiveAdmittedKeylessBlake3Pins
+            | Self::LiveAdmittedAutoKeylessCodeBinding => true,
         }
     }
 
     const fn pareto_tier_str(self) -> &'static str {
         match self {
             Self::StructuralUnadmitted => "structural_unadmitted",
-            Self::LiveAdmittedLmsProductionRelease | Self::LiveAdmittedKeylessBlake3Pins => {
-                "proof_admitted"
-            }
+            Self::LiveAdmittedLmsProductionRelease
+            | Self::LiveAdmittedKeylessBlake3Pins
+            | Self::LiveAdmittedAutoKeylessCodeBinding => "proof_admitted",
         }
     }
 
@@ -1379,6 +1733,7 @@ impl ProveAuthOutcome {
             Self::StructuralUnadmitted => "structural_unadmitted",
             Self::LiveAdmittedLmsProductionRelease => "lms_production_release",
             Self::LiveAdmittedKeylessBlake3Pins => "keyless_blake3_pins",
+            Self::LiveAdmittedAutoKeylessCodeBinding => "auto_keyless_code_binding",
         }
     }
 
@@ -1387,8 +1742,15 @@ impl ProveAuthOutcome {
             Self::StructuralUnadmitted => UCM_PROVE_ADMISSION_NOTE,
             Self::LiveAdmittedLmsProductionRelease => UCM_PROVE_LIVE_ADMISSION_NOTE,
             Self::LiveAdmittedKeylessBlake3Pins => UCM_PROVE_KEYLESS_ADMISSION_NOTE,
+            Self::LiveAdmittedAutoKeylessCodeBinding => UCM_PROVE_AUTO_ADMISSION_NOTE,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AutoProveTelemetry {
+    code_layout: ByteListLayout,
+    compiled_code_bytes: usize,
 }
 
 enum ProveParetoPayload {
@@ -1398,6 +1760,7 @@ enum ProveParetoPayload {
         proof_table_blob: Blake3Hex32,
         proof_table_bytes: Vec<u8>,
         replayed_symbol_count: usize,
+        kernel_replay_steps: u64,
         auth_mode: LiveProveAuthMode,
     },
 }
@@ -1412,6 +1775,7 @@ struct VerifiedProveInputs {
     proof_nld1_blob: Blake3Hex32,
     cache_entry: ProofCacheEntry,
     pareto_payload: ProveParetoPayload,
+    auto_telemetry: Option<AutoProveTelemetry>,
 }
 
 struct ParsedV3AdmitPolicy {
@@ -1661,9 +2025,12 @@ struct LiveAdmitMatchCtx<'a> {
     npkg_bytes: &'a [u8],
     spec_id: &'a Blake3Hex32,
     abi_id: &'a Blake3Hex32,
+    isa_tag: &'a str,
+    step_bound: u64,
+    stack_bytes: u64,
+    ct_level: u8,
     certified_steps_const: Option<u64>,
     auth_mode: LiveProveAuthMode,
-    inp: &'a ProveCliArgs,
 }
 
 fn verify_live_admit_identities_and_bound(
@@ -1683,13 +2050,13 @@ fn verify_live_admit_identities_and_bound(
         ));
     }
     if let Some(bound_steps) = ctx.certified_steps_const {
-        if ctx.inp.step_bound < bound_steps {
+        if ctx.step_bound < bound_steps {
             return Err(UcmCliError::fail(
                 E_NUCM_PROVE_POLICY_INVALID,
                 format!(
                     "--step-bound ({}) is below admission policy certified_bound.steps_const \
                      ({bound_steps})",
-                    ctx.inp.step_bound
+                    ctx.step_bound
                 ),
             ));
         }
@@ -1707,29 +2074,29 @@ fn verify_admitted_candidate_matches_cli(
         admitted,
         ctx.npkg_bytes,
         ParetoCandidateMetrics {
-            step_bound: ctx.inp.step_bound,
-            ct_level: ctx.inp.ct_level,
+            step_bound: ctx.step_bound,
+            ct_level: ctx.ct_level,
             dep_cut_mask: 0,
         },
     )
     .map_err(map_prove_test_store_err)?;
-    if admitted_candidate.isa_tag() != ctx.inp.isa_tag {
+    if admitted_candidate.isa_tag() != ctx.isa_tag {
         return Err(UcmCliError::fail(
             E_NPC1_INVALID_NPKG,
             format!(
                 ".npkg v3 admitted ISA `{}` disagrees with --isa `{}`",
                 admitted_candidate.isa_tag(),
-                ctx.inp.isa_tag
+                ctx.isa_tag
             ),
         ));
     }
-    if admitted_candidate.stack_bytes() != ctx.inp.stack_bytes {
+    if admitted_candidate.stack_bytes() != ctx.stack_bytes {
         return Err(UcmCliError::fail(
             E_NPC1_INVALID_NPKG,
             format!(
                 ".npkg v3 admitted stack_bytes ({}) disagrees with --stack-bytes ({})",
                 admitted_candidate.stack_bytes(),
-                ctx.inp.stack_bytes
+                ctx.stack_bytes
             ),
         ));
     }
@@ -1741,11 +2108,19 @@ fn verify_admitted_candidate_matches_cli(
             "admitted proof_table BLAKE3 disagrees with AdmittedParetoCandidate proof_blob_blake3",
         ));
     }
+    let kernel_replay_steps = admitted
+        .view()
+        .replayed_symbols()
+        .iter()
+        .fold(0u64, |acc, s| {
+            acc.saturating_add(s.kernel_report().steps_used())
+        });
     Ok(ProveParetoPayload::ProofAdmitted {
         candidate: admitted_candidate,
         proof_table_blob,
         proof_table_bytes,
         replayed_symbol_count: embed_binding.replayed_symbol_count(),
+        kernel_replay_steps,
         auth_mode: ctx.auth_mode,
     })
 }
@@ -1758,6 +2133,7 @@ enum PreparedLiveAuth<'a> {
     Keyless {
         exec_text_blake3: &'a Blake3Hex32,
         artifact_blake3: &'a Blake3Hex32,
+        is_auto: bool,
     },
 }
 
@@ -1774,6 +2150,7 @@ impl<'a> PreparedLiveAuth<'a> {
             } => Ok(Self::Keyless {
                 exec_text_blake3,
                 artifact_blake3,
+                is_auto: false,
             }),
         }
     }
@@ -1787,7 +2164,13 @@ impl<'a> PreparedLiveAuth<'a> {
             Self::Keyless {
                 exec_text_blake3: _,
                 artifact_blake3: _,
+                is_auto: false,
             } => LiveProveAuthMode::KeylessBlake3Pins,
+            Self::Keyless {
+                exec_text_blake3: _,
+                artifact_blake3: _,
+                is_auto: true,
+            } => LiveProveAuthMode::AutoKeylessCodeBinding,
         }
     }
 
@@ -1801,6 +2184,7 @@ impl<'a> PreparedLiveAuth<'a> {
             Self::Keyless {
                 exec_text_blake3,
                 artifact_blake3,
+                is_auto: _,
             } => NpkgV3Auth::ProofReplayWithOptionalPins {
                 expected_spec_id: Some(*spec_id.as_bytes()),
                 expected_exec_text_blake3: Some(*exec_text_blake3.as_bytes()),
@@ -1810,12 +2194,58 @@ impl<'a> PreparedLiveAuth<'a> {
     }
 }
 
+struct LiveAdmitBundle<'a> {
+    parsed_policy: ParsedV3AdmitPolicy,
+    base_checkpoint: &'a BaseEnvCheckpoint,
+    prepared_auth: PreparedLiveAuth<'a>,
+}
+
+struct LiveAdmitCallParams<'a> {
+    npkg_bytes: &'a [u8],
+    spec_id: &'a Blake3Hex32,
+    abi_id: &'a Blake3Hex32,
+    isa_tag: &'a str,
+    step_bound: u64,
+    stack_bytes: u64,
+    ct_level: u8,
+}
+
 fn build_live_admitted_pareto(
-    npkg_bytes: &[u8],
+    params: &LiveAdmitCallParams<'_>,
+    bundle: &LiveAdmitBundle<'_>,
+) -> Result<ProveParetoPayload, UcmCliError> {
+    let policy = NpkgV3AdmissionPolicy {
+        base_checkpoint: bundle.base_checkpoint,
+        expected_symbol_spec_ids: Some(&bundle.parsed_policy.expected_symbol_spec_ids),
+        expected_statements: &bundle.parsed_policy.expected_statements,
+        symbol_bindings: &bundle.parsed_policy.symbol_bindings,
+        limits: LIVE_ADMIT_KERNEL_LIMITS,
+    };
+    let auth_mode = bundle.prepared_auth.auth_mode();
+    let auth = bundle.prepared_auth.as_npkg_auth(params.spec_id);
+    let (embed_binding, admitted) =
+        verify_npkg_v3_embed_admitted(params.npkg_bytes, &auth, &policy)
+            .map_err(|e| UcmCliError::fail(e.code, e.message))?;
+    verify_admitted_candidate_matches_cli(
+        &admitted,
+        &embed_binding,
+        &LiveAdmitMatchCtx {
+            npkg_bytes: params.npkg_bytes,
+            spec_id: params.spec_id,
+            abi_id: params.abi_id,
+            isa_tag: params.isa_tag,
+            step_bound: params.step_bound,
+            stack_bytes: params.stack_bytes,
+            ct_level: params.ct_level,
+            certified_steps_const: bundle.parsed_policy.certified_steps_const,
+            auth_mode,
+        },
+    )
+}
+
+fn build_live_admitted_pareto_from_cli(
+    params: &LiveAdmitCallParams<'_>,
     approval_slice: &[u8],
-    spec_id: &Blake3Hex32,
-    abi_id: &Blake3Hex32,
-    inp: &ProveCliArgs,
     live: &LiveAdmitCliArgs,
 ) -> Result<ProveParetoPayload, UcmCliError> {
     let parsed_policy = load_v3_admit_policy(&live.policy_path)?;
@@ -1836,30 +2266,13 @@ fn build_live_admitted_pareto(
             format!("failed checkpointing --base-ndjson: {}", e.message),
         )
     })?;
-    let policy = NpkgV3AdmissionPolicy {
-        base_checkpoint: &base_checkpoint,
-        expected_symbol_spec_ids: Some(&parsed_policy.expected_symbol_spec_ids),
-        expected_statements: &parsed_policy.expected_statements,
-        symbol_bindings: &parsed_policy.symbol_bindings,
-        limits: LIVE_ADMIT_KERNEL_LIMITS,
-    };
     let prepared_auth = PreparedLiveAuth::from_cli(&live.auth, approval_slice)?;
-    let auth_mode = prepared_auth.auth_mode();
-    let auth = prepared_auth.as_npkg_auth(spec_id);
-    let (embed_binding, admitted) = verify_npkg_v3_embed_admitted(npkg_bytes, &auth, &policy)
-        .map_err(|e| UcmCliError::fail(e.code, e.message))?;
-    verify_admitted_candidate_matches_cli(
-        &admitted,
-        &embed_binding,
-        &LiveAdmitMatchCtx {
-            npkg_bytes,
-            spec_id,
-            abi_id,
-            certified_steps_const: parsed_policy.certified_steps_const,
-            auth_mode,
-            inp,
-        },
-    )
+    let bundle = LiveAdmitBundle {
+        parsed_policy,
+        base_checkpoint: &base_checkpoint,
+        prepared_auth,
+    };
+    build_live_admitted_pareto(params, &bundle)
 }
 
 fn verify_npkg_header_identities(
@@ -1927,12 +2340,501 @@ fn verify_npkg_exact_stack_entry(
     Ok(())
 }
 
+struct AutoProveBaseEnv {
+    checkpoint: BaseEnvCheckpoint,
+    flat_meaning_pin: [u8; 32],
+    chunked_meaning_pin: [u8; 32],
+}
+
+fn auto_prove_expected_stmt(layout: ByteListLayout) -> OptionBNoStdExprAst {
+    let pred_name = match layout {
+        ByteListLayout::FlatU8 => "NobleUcmAutoCodeBoundFlat",
+        ByteListLayout::ChunkedListU8 => "NobleUcmAutoCodeBoundChunked",
+    };
+    OptionBNoStdExprAst::app(
+        OptionBNoStdExprAst::Const(pred_name.to_string()),
+        OptionBNoStdExprAst::Const(AUTO_PROVE_CODE_DEF.to_string()),
+    )
+}
+
+fn encode_auto_byte_expr(
+    full: &mut String,
+    next_ie: &mut u32,
+    cache: &mut [Option<u32>; 256],
+    byte: u8,
+) -> u32 {
+    if let Some(existing) = cache[usize::from(byte)] {
+        return existing;
+    }
+    let lit_ie = *next_ie;
+    *next_ie = next_ie.saturating_add(1);
+    full.push_str(&format!("{{\"ie\":{lit_ie},\"natVal\":\"{byte}\"}}\n"));
+    let ofnat_lit = *next_ie;
+    *next_ie = next_ie.saturating_add(1);
+    full.push_str(&format!(
+        "{{\"ie\":{ofnat_lit},\"app\":{{\"fn\":{AUTO_IE_OFNAT_U8},\"arg\":{lit_ie}}}}}\n"
+    ));
+    let inst_lit = *next_ie;
+    *next_ie = next_ie.saturating_add(1);
+    full.push_str(&format!(
+        "{{\"ie\":{inst_lit},\"app\":{{\"fn\":{AUTO_IE_UINT8_INST_OFNAT},\"arg\":{lit_ie}}}}}\n"
+    ));
+    let elem_ie = *next_ie;
+    *next_ie = next_ie.saturating_add(1);
+    full.push_str(&format!(
+        "{{\"ie\":{elem_ie},\"app\":{{\"fn\":{ofnat_lit},\"arg\":{inst_lit}}}}}\n"
+    ));
+    cache[usize::from(byte)] = Some(elem_ie);
+    elem_ie
+}
+
+fn encode_auto_flat_list_expr(
+    full: &mut String,
+    next_ie: &mut u32,
+    cache: &mut [Option<u32>; 256],
+    bytes: &[u8],
+) -> u32 {
+    let mut tail_ie = AUTO_IE_LIST_NIL_U8;
+    for &b in bytes.iter().rev() {
+        let elem_ie = encode_auto_byte_expr(full, next_ie, cache, b);
+        let cons_elem = *next_ie;
+        *next_ie = next_ie.saturating_add(1);
+        full.push_str(&format!(
+            "{{\"ie\":{cons_elem},\"app\":{{\"fn\":{AUTO_IE_LIST_CONS_U8},\"arg\":{elem_ie}}}}}\n"
+        ));
+        let cons_full = *next_ie;
+        *next_ie = next_ie.saturating_add(1);
+        full.push_str(&format!(
+            "{{\"ie\":{cons_full},\"app\":{{\"fn\":{cons_elem},\"arg\":{tail_ie}}}}}\n"
+        ));
+        tail_ie = cons_full;
+    }
+    tail_ie
+}
+
+fn encode_auto_chunked_list_expr(
+    full: &mut String,
+    next_ie: &mut u32,
+    byte_cache: &mut [Option<u32>; 256],
+    bytes: &[u8],
+) -> u32 {
+    let mut chunk_cache: BTreeMap<&[u8], u32> = BTreeMap::new();
+    let chunks: Vec<&[u8]> = bytes.chunks(AUTO_CODE_CHUNK_BYTES).collect();
+    let mut outer_tail = AUTO_IE_LIST_NIL_CHUNK;
+    for chunk in chunks.into_iter().rev() {
+        let chunk_ie = if let Some(&cached) = chunk_cache.get(chunk) {
+            cached
+        } else {
+            let built = encode_auto_flat_list_expr(full, next_ie, byte_cache, chunk);
+            chunk_cache.insert(chunk, built);
+            built
+        };
+        let cons_chunk = *next_ie;
+        *next_ie = next_ie.saturating_add(1);
+        full.push_str(&format!(
+            "{{\"ie\":{cons_chunk},\"app\":{{\"fn\":{AUTO_IE_LIST_CONS_CHUNK},\"arg\":{chunk_ie}}}}}\n"
+        ));
+        let cons_full = *next_ie;
+        *next_ie = next_ie.saturating_add(1);
+        full.push_str(&format!(
+            "{{\"ie\":{cons_full},\"app\":{{\"fn\":{cons_chunk},\"arg\":{outer_tail}}}}}\n"
+        ));
+        outer_tail = cons_full;
+    }
+    outer_tail
+}
+
+fn encode_auto_code_binding_nld1(
+    checkpoint: &BaseEnvCheckpoint,
+    code: &[u8],
+    layout: ByteListLayout,
+) -> Result<Vec<u8>, UcmCliError> {
+    let mut full = String::with_capacity(
+        AUTO_PROVE_BASE_NDJSON
+            .len()
+            .saturating_add(code.len().saturating_mul(140)),
+    );
+    full.push_str(AUTO_PROVE_BASE_NDJSON);
+    let code_in = AUTO_PROVE_BASE_MAX_IN.saturating_add(1);
+    let ns_in = AUTO_PROVE_BASE_MAX_IN.saturating_add(2);
+    let thm_in = AUTO_PROVE_BASE_MAX_IN.saturating_add(3);
+    full.push_str(&format!(
+        "{{\"in\":{code_in},\"str\":{{\"pre\":0,\"str\":\"{AUTO_PROVE_CODE_DEF}\"}}}}\n\
+         {{\"in\":{ns_in},\"str\":{{\"pre\":0,\"str\":\"NobleUcmAuto\"}}}}\n\
+         {{\"in\":{thm_in},\"str\":{{\"pre\":{ns_in},\"str\":\"code_ok\"}}}}\n"
+    ));
+
+    let mut next_ie = AUTO_PROVE_BASE_MAX_IE.saturating_add(1);
+    let mut byte_cache = [None; 256];
+    let (code_ty_ie, code_val_ie, pred_ie, pred_ok_ie) = match layout {
+        ByteListLayout::FlatU8 => (
+            AUTO_IE_LIST_U8_TY,
+            encode_auto_flat_list_expr(&mut full, &mut next_ie, &mut byte_cache, code),
+            AUTO_IE_PRED_FLAT,
+            AUTO_IE_PRED_FLAT_OK,
+        ),
+        ByteListLayout::ChunkedListU8 => (
+            AUTO_IE_CHUNKED_U8_TY,
+            encode_auto_chunked_list_expr(&mut full, &mut next_ie, &mut byte_cache, code),
+            AUTO_IE_PRED_CHUNKED,
+            AUTO_IE_PRED_CHUNKED_OK,
+        ),
+    };
+    let code_const_ie = next_ie;
+    let thm_ty_ie = next_ie.saturating_add(1);
+    let thm_val_ie = next_ie.saturating_add(2);
+    full.push_str(&format!(
+        "{{\"ie\":{code_const_ie},\"const\":{{\"name\":{code_in},\"us\":[]}}}}\n\
+         {{\"ie\":{thm_ty_ie},\"app\":{{\"fn\":{pred_ie},\"arg\":{code_const_ie}}}}}\n\
+         {{\"ie\":{thm_val_ie},\"app\":{{\"fn\":{pred_ok_ie},\"arg\":{code_const_ie}}}}}\n\
+         {{\"def\":{{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":{code_in},\"safety\":\"safe\",\"type\":{code_ty_ie},\"value\":{code_val_ie}}}}}\n\
+         {{\"thm\":{{\"levelParams\":[],\"name\":{thm_in},\"type\":{thm_ty_ie},\"value\":{thm_val_ie}}}}}\n"
+    ));
+    encode_delta_from_text_export(
+        &full,
+        checkpoint.base_decl_names(),
+        checkpoint.closure_blake3(),
+    )
+    .map_err(|e| {
+        UcmCliError::fail(
+            E_NPC1_INVALID_NLD1,
+            format!("failed encoding auto code-binding NLD1 delta: {e}"),
+        )
+    })
+}
+
+fn init_auto_prove_base_env() -> Result<AutoProveBaseEnv, String> {
+    let checkpoint = checkpoint_base_env(
+        AUTO_PROVE_BASE_NDJSON.as_bytes(),
+        BaseCheckpointRoots::AllDeclsInDag,
+        MAX_PROVE_BASE_NDJSON_BYTES,
+        &LIVE_ADMIT_KERNEL_LIMITS,
+    )
+    .map_err(|e| format!("auto base checkpoint failed: {}", e.message))?;
+    let empty_flat = encode_auto_code_binding_nld1(&checkpoint, &[], ByteListLayout::FlatU8)
+        .map_err(|e| e.message)?;
+    let empty_chunked =
+        encode_auto_code_binding_nld1(&checkpoint, &[], ByteListLayout::ChunkedListU8)
+            .map_err(|e| e.message)?;
+    let flat_meaning_pin = derive_delta_meaning_closure_blake3(
+        &checkpoint,
+        &empty_flat,
+        &auto_prove_expected_stmt(ByteListLayout::FlatU8),
+        AUTO_PROVE_CODE_DEF,
+        ByteListLayout::FlatU8,
+        LIVE_ADMIT_KERNEL_LIMITS,
+    )
+    .map_err(|e| format!("auto flat meaning closure failed: {}", e.message))?;
+    let chunked_meaning_pin = derive_delta_meaning_closure_blake3(
+        &checkpoint,
+        &empty_chunked,
+        &auto_prove_expected_stmt(ByteListLayout::ChunkedListU8),
+        AUTO_PROVE_CODE_DEF,
+        ByteListLayout::ChunkedListU8,
+        LIVE_ADMIT_KERNEL_LIMITS,
+    )
+    .map_err(|e| format!("auto chunked meaning closure failed: {}", e.message))?;
+    Ok(AutoProveBaseEnv {
+        checkpoint,
+        flat_meaning_pin,
+        chunked_meaning_pin,
+    })
+}
+
+fn auto_prove_base_env() -> Result<&'static AutoProveBaseEnv, UcmCliError> {
+    static BASE: OnceLock<Result<AutoProveBaseEnv, String>> = OnceLock::new();
+    match BASE.get_or_init(init_auto_prove_base_env) {
+        Ok(env) => Ok(env),
+        Err(msg) => Err(UcmCliError::fail(E_NUCM_PROVE_POLICY_INVALID, msg.clone())),
+    }
+}
+
+fn derive_auto_contract_and_abi_ids(
+    spec_id: &Blake3Hex32,
+    dag_root: &Blake3Hex32,
+    isa_tag: &str,
+    stack_bytes: u64,
+) -> (Blake3Hex32, Blake3Hex32) {
+    let mut ch = blake3::Hasher::new();
+    ch.update(b"noble-contract/v1\0");
+    ch.update(spec_id.as_bytes());
+    ch.update(b"ucm-auto-storeworld\0");
+    ch.update(dag_root.as_bytes());
+    let contract_id = Blake3Hex32::from_bytes(*ch.finalize().as_bytes());
+
+    let mut ah = blake3::Hasher::new();
+    ah.update(b"noble-abi/v1\0");
+    ah.update(contract_id.as_bytes());
+    ah.update(isa_tag.as_bytes());
+    ah.update(&[0u8]);
+    ah.update(&stack_bytes.to_le_bytes());
+    let abi_id = Blake3Hex32::from_bytes(*ah.finalize().as_bytes());
+    (contract_id, abi_id)
+}
+
+fn compile_term_for_auto_prove(
+    reconstructed: &ReconstructedStoreWorldProg,
+    term_path: &str,
+) -> Result<(String, RegallocStoreWorldArtifact), UcmCliError> {
+    let fn_name = derive_view_fn_name(term_path);
+    let rendered = render_store_world_prog_view(reconstructed, DagViewStyle::Nssa, &fn_name)
+        .map_err(|e| {
+            UcmCliError::fail(
+                E_NUCM_COMPILE_FAILED,
+                format!("failed projecting NFD1 term `{term_path}` for auto prove: {e}"),
+            )
+        })?;
+    let artifact = compile_store_world_ssa_regalloc(&rendered, Some(&fn_name)).map_err(|e| {
+        UcmCliError::fail(
+            E_NUCM_COMPILE_FAILED,
+            format!("noble-lower compile failed for `{term_path}`: {e}"),
+        )
+    })?;
+    Ok((fn_name, artifact))
+}
+
+fn build_auto_policy_for_symbol(
+    isa_tag: &str,
+    symbol_name: &str,
+    spec_id: &Blake3Hex32,
+    code_layout: ByteListLayout,
+    base_env: &AutoProveBaseEnv,
+) -> ParsedV3AdmitPolicy {
+    let key = (isa_tag.to_string(), symbol_name.to_string());
+    let meaning_pin = match code_layout {
+        ByteListLayout::FlatU8 => base_env.flat_meaning_pin,
+        ByteListLayout::ChunkedListU8 => base_env.chunked_meaning_pin,
+    };
+    let mut expected_statements = BTreeMap::new();
+    expected_statements.insert(key.clone(), auto_prove_expected_stmt(code_layout));
+    let mut symbol_bindings = BTreeMap::new();
+    symbol_bindings.insert(
+        key.clone(),
+        DeltaCodeBinding {
+            code_def: AUTO_PROVE_CODE_DEF.to_string(),
+            code_layout,
+            meaning_closure_blake3: meaning_pin,
+        },
+    );
+    let mut expected_symbol_spec_ids = BTreeMap::new();
+    expected_symbol_spec_ids.insert(key, *spec_id.as_bytes());
+    ParsedV3AdmitPolicy {
+        expected_statements,
+        symbol_bindings,
+        expected_symbol_spec_ids,
+        certified_steps_const: None,
+    }
+}
+
+fn build_auto_npkg_v3(
+    fn_name: &str,
+    artifact: &RegallocStoreWorldArtifact,
+    spec_id: &Blake3Hex32,
+    contract_id: &Blake3Hex32,
+    abi_id: &Blake3Hex32,
+    nld1_bytes: &[u8],
+) -> Result<(Vec<u8>, Blake3Hex32, Blake3Hex32), UcmCliError> {
+    let stack_u32 = u32::try_from(artifact.static_stack_bound_bytes).map_err(|_| {
+        UcmCliError::fail(
+            E_NUCM_COMPILE_FAILED,
+            "compiled static_stack_bound_bytes exceeds u32",
+        )
+    })?;
+    let size_u32 = u32::try_from(artifact.text_bytes.len()).map_err(|_| {
+        UcmCliError::fail(E_NUCM_COMPILE_FAILED, "compiled code length exceeds u32")
+    })?;
+    let built_elf = build_elf64_shared_object(
+        &[ElfKernelInput {
+            symbol: fn_name.to_string(),
+            bytes: artifact.text_bytes.clone(),
+            stack_bound_bytes: u64::from(stack_u32),
+        }],
+        62,
+    )
+    .map_err(|e| UcmCliError::fail(E_NUCM_COMPILE_FAILED, format!("ELF64 build failed: {e}")))?;
+    let sym = NpkgV3BuildSymbol {
+        name: fn_name,
+        exec_offset: 0,
+        size_bytes: size_u32,
+        stack_bound_bytes: stack_u32,
+        isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
+        spec_id: *spec_id.as_bytes(),
+        target_root: AUTO_PROVE_TARGET_ROOT,
+        nld1_bytes,
+    };
+    let npkg_bytes = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: *spec_id.as_bytes(),
+        contract_id: *contract_id.as_bytes(),
+        abi_id: *abi_id.as_bytes(),
+        metadata_bytes: b"noble-ucm-prove-auto/v1",
+        exec_text_bytes: &artifact.text_bytes,
+        payload_bytes: &built_elf.elf,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &[sym],
+    })
+    .map_err(|e| {
+        UcmCliError::fail(
+            E_NPC1_INVALID_NPKG,
+            format!("failed building auto .npkg v3 container: {e}"),
+        )
+    })?;
+    let exec_text_blake3 = Blake3Hex32::of_bytes(&artifact.text_bytes);
+    let artifact_blake3 = Blake3Hex32::of_bytes(&built_elf.elf);
+    Ok((npkg_bytes, exec_text_blake3, artifact_blake3))
+}
+
+struct AutoProvePrepared {
+    fn_name: String,
+    compiled_code_bytes: usize,
+    stack_bytes: u64,
+    step_bound: u64,
+    abi_id: Blake3Hex32,
+    npkg_bytes: Vec<u8>,
+    proof_bytes: Vec<u8>,
+    exec_text_blake3: Blake3Hex32,
+    artifact_blake3: Blake3Hex32,
+}
+
+fn prepare_auto_prove_container(
+    inp: &ProveCliArgs,
+    code_layout: ByteListLayout,
+    binding: &TermBinding,
+    reconstructed: &ReconstructedStoreWorldProg,
+    spec_id: &Blake3Hex32,
+    base_env: &AutoProveBaseEnv,
+    term_path: &str,
+) -> Result<AutoProvePrepared, UcmCliError> {
+    let (fn_name, artifact) = compile_term_for_auto_prove(reconstructed, term_path)?;
+    let compiled_code_bytes = artifact.text_bytes.len();
+    let stack_bytes = artifact.static_stack_bound_bytes as u64;
+    // Code-binding-only `--auto` does NOT prove a finite runtime step budget; pin to `u64::MAX`
+    // so it never misreports static AST length or evicts a genuinely proved finite-bound incumbent.
+    let step_bound = u64::MAX;
+    let (contract_id, abi_id) =
+        derive_auto_contract_and_abi_ids(spec_id, &binding.dag_root, &inp.isa_tag, stack_bytes);
+    let proof_bytes =
+        encode_auto_code_binding_nld1(&base_env.checkpoint, &artifact.text_bytes, code_layout)?;
+    let (npkg_bytes, exec_text_blake3, artifact_blake3) = build_auto_npkg_v3(
+        &fn_name,
+        &artifact,
+        spec_id,
+        &contract_id,
+        &abi_id,
+        &proof_bytes,
+    )?;
+    Ok(AutoProvePrepared {
+        fn_name,
+        compiled_code_bytes,
+        stack_bytes,
+        step_bound,
+        abi_id,
+        npkg_bytes,
+        proof_bytes,
+        exec_text_blake3,
+        artifact_blake3,
+    })
+}
+
+fn admit_auto_prove_prepared(
+    inp: &ProveCliArgs,
+    code_layout: ByteListLayout,
+    spec_id: &Blake3Hex32,
+    base_env: &AutoProveBaseEnv,
+    prep: &AutoProvePrepared,
+) -> Result<ProveParetoPayload, UcmCliError> {
+    let parsed_policy =
+        build_auto_policy_for_symbol(&inp.isa_tag, &prep.fn_name, spec_id, code_layout, base_env);
+    let bundle = LiveAdmitBundle {
+        parsed_policy,
+        base_checkpoint: &base_env.checkpoint,
+        prepared_auth: PreparedLiveAuth::Keyless {
+            exec_text_blake3: &prep.exec_text_blake3,
+            artifact_blake3: &prep.artifact_blake3,
+            is_auto: true,
+        },
+    };
+    build_live_admitted_pareto(
+        &LiveAdmitCallParams {
+            npkg_bytes: &prep.npkg_bytes,
+            spec_id,
+            abi_id: &prep.abi_id,
+            isa_tag: &inp.isa_tag,
+            step_bound: prep.step_bound,
+            stack_bytes: prep.stack_bytes,
+            ct_level: inp.ct_level,
+        },
+        &bundle,
+    )
+}
+
+fn validate_auto_prove_artifacts(
+    inp: &ProveCliArgs,
+    code_layout: ByteListLayout,
+    binding: &TermBinding,
+    reconstructed: &ReconstructedStoreWorldProg,
+    term_path: &str,
+) -> Result<VerifiedProveInputs, UcmCliError> {
+    let spec_id = resolve_prove_spec_id(binding, inp.spec_id_opt.as_ref(), term_path)?;
+    let base_env = auto_prove_base_env()?;
+    let prep = prepare_auto_prove_container(
+        inp,
+        code_layout,
+        binding,
+        reconstructed,
+        &spec_id,
+        base_env,
+        term_path,
+    )?;
+    let semantics_blake3 = Blake3Hex32::from_bytes(base_env.checkpoint.closure_blake3());
+    let npkg_v3_blob = Blake3Hex32::of_bytes(&prep.npkg_bytes);
+    let proof_nld1_blob = Blake3Hex32::of_bytes(&prep.proof_bytes);
+    let cache_entry = build_verified_prove_cache_entry(
+        &ProveCacheBuildInputs {
+            isa_tag: &inp.isa_tag,
+            checker_id: &inp.checker_id,
+            step_bound: prep.step_bound,
+            stack_bytes: prep.stack_bytes,
+            nanoda_stack_bytes: NANODA_STRICT_STACK_BYTES,
+            con_ron_verified: true,
+            leanchecker_verified: true,
+            dag_root: &binding.dag_root,
+            spec_id: &spec_id,
+            abi_id: &prep.abi_id,
+            semantics_blake3: &semantics_blake3,
+            npkg_v3_blob: &npkg_v3_blob,
+            proof_nld1_blob: &proof_nld1_blob,
+        },
+        &prep.npkg_bytes,
+        &prep.proof_bytes,
+    )?;
+    let pareto_payload = admit_auto_prove_prepared(inp, code_layout, &spec_id, base_env, &prep)?;
+    Ok(VerifiedProveInputs {
+        spec_id,
+        abi_id: prep.abi_id,
+        semantics_blake3,
+        npkg_bytes: prep.npkg_bytes,
+        npkg_v3_blob,
+        proof_bytes: prep.proof_bytes,
+        proof_nld1_blob,
+        cache_entry,
+        pareto_payload,
+        auto_telemetry: Some(AutoProveTelemetry {
+            code_layout,
+            compiled_code_bytes: prep.compiled_code_bytes,
+        }),
+    })
+}
+
 fn build_structural_pareto_candidate(
     npkg_bytes: &[u8],
     spec_id: &Blake3Hex32,
     abi_id: &Blake3Hex32,
     proof_nld1_blob: &Blake3Hex32,
     inp: &ProveCliArgs,
+    manual: &ManualProveCliArgs,
 ) -> Result<ParetoCandidate, UcmCliError> {
     let target_isa = NpkgCoreIsaProfile::parse_strict(&inp.isa_tag).ok_or_else(|| {
         UcmCliError::fail(
@@ -1950,7 +2852,7 @@ fn build_structural_pareto_candidate(
         abi_id,
         proof_nld1_blob,
         ParetoCandidateMetrics {
-            step_bound: inp.step_bound,
+            step_bound: manual.step_bound,
             ct_level: inp.ct_level,
             dep_cut_mask: 0,
         },
@@ -1966,13 +2868,13 @@ fn build_structural_pareto_candidate(
             ),
         ));
     }
-    if pareto_candidate.stack_bytes() != inp.stack_bytes {
+    if pareto_candidate.stack_bytes() != manual.stack_bytes {
         return Err(UcmCliError::fail(
             E_NPC1_INVALID_NPKG,
             format!(
                 ".npkg v3 derived stack_bytes ({}) disagrees with --stack-bytes ({})",
                 pareto_candidate.stack_bytes(),
-                inp.stack_bytes
+                manual.stack_bytes
             ),
         ));
     }
@@ -1980,7 +2882,13 @@ fn build_structural_pareto_candidate(
 }
 
 struct ProveCacheBuildInputs<'a> {
-    inp: &'a ProveCliArgs,
+    isa_tag: &'a str,
+    checker_id: &'a str,
+    step_bound: u64,
+    stack_bytes: u64,
+    nanoda_stack_bytes: u64,
+    con_ron_verified: bool,
+    leanchecker_verified: bool,
     dag_root: &'a Blake3Hex32,
     spec_id: &'a Blake3Hex32,
     abi_id: &'a Blake3Hex32,
@@ -1998,19 +2906,19 @@ fn build_verified_prove_cache_entry(
         dag_root: info.dag_root.clone(),
         spec_id: info.spec_id.clone(),
         abi_id: info.abi_id.clone(),
-        checker_id: info.inp.checker_id.clone(),
-        isa_tag: info.inp.isa_tag.clone(),
+        checker_id: info.checker_id.to_string(),
+        isa_tag: info.isa_tag.to_string(),
         kind: ProofCacheKind::OptionBProof,
     };
     let payload = ProofCachePayload::OptionBProof {
         npkg_v3_blob: info.npkg_v3_blob.clone(),
         proof_nld1_blob: info.proof_nld1_blob.clone(),
         semantics_blake3: info.semantics_blake3.clone(),
-        nanoda_stack_bytes: info.inp.nanoda_stack_bytes,
-        con_ron_verified: info.inp.con_ron_verified,
-        leanchecker_verified: info.inp.leanchecker_verified,
-        proven_step_bound: info.inp.step_bound,
-        proven_stack_bytes: info.inp.stack_bytes,
+        nanoda_stack_bytes: info.nanoda_stack_bytes,
+        con_ron_verified: info.con_ron_verified,
+        leanchecker_verified: info.leanchecker_verified,
+        proven_step_bound: info.step_bound,
+        proven_stack_bytes: info.stack_bytes,
     };
     let cache_entry = ProofCacheEntry::new(key, payload).map_err(map_prove_test_store_err)?;
     cache_entry
@@ -2026,37 +2934,64 @@ fn build_prove_pareto_payload(
     abi_id: &Blake3Hex32,
     proof_nld1_blob: &Blake3Hex32,
     inp: &ProveCliArgs,
+    manual: &ManualProveCliArgs,
 ) -> Result<ProveParetoPayload, UcmCliError> {
-    match &inp.live_admit {
-        Some(live) => {
-            build_live_admitted_pareto(npkg_bytes, approval_slice, spec_id, abi_id, inp, live)
-        }
+    match &manual.live_admit {
+        Some(live) => build_live_admitted_pareto_from_cli(
+            &LiveAdmitCallParams {
+                npkg_bytes,
+                spec_id,
+                abi_id,
+                isa_tag: &inp.isa_tag,
+                step_bound: manual.step_bound,
+                stack_bytes: manual.stack_bytes,
+                ct_level: inp.ct_level,
+            },
+            approval_slice,
+            live,
+        ),
         None => Ok(ProveParetoPayload::StructuralUnadmitted(
-            build_structural_pareto_candidate(npkg_bytes, spec_id, abi_id, proof_nld1_blob, inp)?,
+            build_structural_pareto_candidate(
+                npkg_bytes,
+                spec_id,
+                abi_id,
+                proof_nld1_blob,
+                inp,
+                manual,
+            )?,
         )),
     }
 }
 
-fn validate_prove_artifacts(
+struct ManualProveRawArtifacts {
+    npkg_bytes: Vec<u8>,
+    proof_bytes: Vec<u8>,
+    abi_id: Blake3Hex32,
+    semantics_blake3: Blake3Hex32,
+    npkg_v3_blob: Blake3Hex32,
+    proof_nld1_blob: Blake3Hex32,
+    approval_slice: Vec<u8>,
+}
+
+fn load_and_verify_manual_raw_artifacts(
     inp: &ProveCliArgs,
-    binding: &TermBinding,
-    term_path: &str,
-) -> Result<VerifiedProveInputs, UcmCliError> {
-    let spec_id = resolve_prove_spec_id(binding, inp.spec_id_opt.as_ref(), term_path)?;
-    let npkg_bytes = read_input_file_nofollow(&inp.npkg_path, MAX_BUNDLE_BYTES, ".npkg v3 input")?;
+    manual: &ManualProveCliArgs,
+    spec_id: &Blake3Hex32,
+) -> Result<ManualProveRawArtifacts, UcmCliError> {
+    let npkg_bytes =
+        read_input_file_nofollow(&manual.npkg_path, MAX_BUNDLE_BYTES, ".npkg v3 input")?;
     let proof_bytes = read_input_file_nofollow(
-        &inp.proof_nld1_path,
+        &manual.proof_nld1_path,
         MAX_DELTA_WIRE_BYTES,
         "NLD1 proof input",
     )?;
-
     let npkg_view = verify_npkg_v3_structural_bytes(&npkg_bytes).map_err(|e| {
         UcmCliError::fail(
             E_NPC1_INVALID_NPKG,
             format!(".npkg v3 structural verification failed: {e}"),
         )
     })?;
-    let abi_id = verify_npkg_header_identities(&npkg_view, &spec_id, inp.abi_id_opt.as_ref())?;
+    let abi_id = verify_npkg_header_identities(&npkg_view, spec_id, manual.abi_id_opt.as_ref())?;
     let decoded_nld1 = decode_binary_delta_export_with_limit(&proof_bytes, MAX_DELTA_WIRE_BYTES)
         .map_err(|e| {
             UcmCliError::fail(
@@ -2067,48 +3002,90 @@ fn validate_prove_artifacts(
     let semantics_blake3 = Blake3Hex32::from_bytes(decoded_nld1.base_closure_blake3());
     let npkg_v3_blob = Blake3Hex32::of_bytes(&npkg_bytes);
     let proof_nld1_blob = Blake3Hex32::of_bytes(&proof_bytes);
-
-    let cache_entry = build_verified_prove_cache_entry(
-        &ProveCacheBuildInputs {
-            inp,
-            dag_root: &binding.dag_root,
-            spec_id: &spec_id,
-            abi_id: &abi_id,
-            semantics_blake3: &semantics_blake3,
-            npkg_v3_blob: &npkg_v3_blob,
-            proof_nld1_blob: &proof_nld1_blob,
-        },
-        &npkg_bytes,
-        &proof_bytes,
-    )?;
     verify_npkg_exact_stack_entry(
         &npkg_view,
-        &spec_id,
+        spec_id,
         &abi_id,
         &proof_nld1_blob,
         &inp.isa_tag,
-        inp.stack_bytes,
+        manual.stack_bytes,
     )?;
-    let pareto_payload = build_prove_pareto_payload(
-        &npkg_bytes,
-        npkg_view.approval_slice(),
-        &spec_id,
-        &abi_id,
-        &proof_nld1_blob,
-        inp,
-    )?;
-
-    Ok(VerifiedProveInputs {
-        spec_id,
+    let approval_slice = npkg_view.approval_slice().to_vec();
+    Ok(ManualProveRawArtifacts {
+        npkg_bytes,
+        proof_bytes,
         abi_id,
         semantics_blake3,
-        npkg_bytes,
         npkg_v3_blob,
-        proof_bytes,
         proof_nld1_blob,
+        approval_slice,
+    })
+}
+
+fn validate_manual_prove_artifacts(
+    inp: &ProveCliArgs,
+    manual: &ManualProveCliArgs,
+    binding: &TermBinding,
+    term_path: &str,
+) -> Result<VerifiedProveInputs, UcmCliError> {
+    let spec_id = resolve_prove_spec_id(binding, inp.spec_id_opt.as_ref(), term_path)?;
+    let raw = load_and_verify_manual_raw_artifacts(inp, manual, &spec_id)?;
+    let cache_entry = build_verified_prove_cache_entry(
+        &ProveCacheBuildInputs {
+            isa_tag: &inp.isa_tag,
+            checker_id: &inp.checker_id,
+            step_bound: manual.step_bound,
+            stack_bytes: manual.stack_bytes,
+            nanoda_stack_bytes: manual.nanoda_stack_bytes,
+            con_ron_verified: manual.con_ron_verified,
+            leanchecker_verified: manual.leanchecker_verified,
+            dag_root: &binding.dag_root,
+            spec_id: &spec_id,
+            abi_id: &raw.abi_id,
+            semantics_blake3: &raw.semantics_blake3,
+            npkg_v3_blob: &raw.npkg_v3_blob,
+            proof_nld1_blob: &raw.proof_nld1_blob,
+        },
+        &raw.npkg_bytes,
+        &raw.proof_bytes,
+    )?;
+    let pareto_payload = build_prove_pareto_payload(
+        &raw.npkg_bytes,
+        &raw.approval_slice,
+        &spec_id,
+        &raw.abi_id,
+        &raw.proof_nld1_blob,
+        inp,
+        manual,
+    )?;
+    Ok(VerifiedProveInputs {
+        spec_id,
+        abi_id: raw.abi_id,
+        semantics_blake3: raw.semantics_blake3,
+        npkg_bytes: raw.npkg_bytes,
+        npkg_v3_blob: raw.npkg_v3_blob,
+        proof_bytes: raw.proof_bytes,
+        proof_nld1_blob: raw.proof_nld1_blob,
         cache_entry,
         pareto_payload,
+        auto_telemetry: None,
     })
+}
+
+fn validate_prove_artifacts(
+    inp: &ProveCliArgs,
+    binding: &TermBinding,
+    reconstructed: &ReconstructedStoreWorldProg,
+    term_path: &str,
+) -> Result<VerifiedProveInputs, UcmCliError> {
+    match &inp.mode {
+        ProveModeCli::Manual(manual) => {
+            validate_manual_prove_artifacts(inp, manual, binding, term_path)
+        }
+        ProveModeCli::Auto { code_layout } => {
+            validate_auto_prove_artifacts(inp, *code_layout, binding, reconstructed, term_path)
+        }
+    }
 }
 
 struct ProveTxContext<'a> {
@@ -2129,6 +3106,7 @@ struct ProveTxOutcome {
     pareto_admitted_to_frontier: bool,
     auth_outcome: ProveAuthOutcome,
     replayed_symbol_count: usize,
+    kernel_replay_steps: u64,
     proof_table_blob: Option<Blake3Hex32>,
     updated_paths: Vec<String>,
 }
@@ -2236,6 +3214,7 @@ fn stage_world_root_update(
             proof_table_blob: _,
             proof_table_bytes: _,
             replayed_symbol_count: _,
+            kernel_replay_steps: _,
             auth_mode: _,
         } => insert_pareto_candidate(sharded, existing_pareto_root.as_ref(), candidate)
             .map_err(map_prove_test_store_err)?,
@@ -2285,6 +3264,7 @@ fn stage_prove_cas_blobs(
         proof_table_blob,
         proof_table_bytes,
         replayed_symbol_count: _,
+        kernel_replay_steps: _,
         auth_mode: _,
     } = &verified.pareto_payload
     {
@@ -2465,20 +3445,22 @@ fn load_locked_world_state(
 
 fn pareto_replay_summary(
     payload: &ProveParetoPayload,
-) -> (ProveAuthOutcome, usize, Option<Blake3Hex32>) {
+) -> (ProveAuthOutcome, usize, u64, Option<Blake3Hex32>) {
     match payload {
         ProveParetoPayload::StructuralUnadmitted(_) => {
-            (ProveAuthOutcome::StructuralUnadmitted, 0usize, None)
+            (ProveAuthOutcome::StructuralUnadmitted, 0usize, 0u64, None)
         }
         ProveParetoPayload::ProofAdmitted {
             candidate: _,
             proof_table_blob,
             proof_table_bytes: _,
             replayed_symbol_count,
+            kernel_replay_steps,
             auth_mode,
         } => (
             ProveAuthOutcome::from_live_mode(*auth_mode),
             *replayed_symbol_count,
+            *kernel_replay_steps,
             Some(proof_table_blob.clone()),
         ),
     }
@@ -2505,7 +3487,7 @@ fn commit_prove_transaction(
         .read_root()
         .map_err(|e| UcmCliError::fail(E_NUCM_STORE, format!("read proof cache root: {e}")))?;
 
-    let (auth_outcome, replayed_symbol_count, proof_table_blob) =
+    let (auth_outcome, replayed_symbol_count, kernel_replay_steps, proof_table_blob) =
         pareto_replay_summary(&verified.pareto_payload);
     stage_prove_cas_blobs(ucm_store, sharded, &verified)?;
     let cache_receipt =
@@ -2543,6 +3525,7 @@ fn commit_prove_transaction(
         pareto_admitted_to_frontier,
         auth_outcome,
         replayed_symbol_count,
+        kernel_replay_steps,
         proof_table_blob,
         updated_paths,
     })
@@ -2557,6 +3540,8 @@ struct ProveReportData<'a> {
     semantics_blake3: &'a Blake3Hex32,
     npkg_v3_blob: &'a Blake3Hex32,
     proof_nld1_blob: &'a Blake3Hex32,
+    nld1_bytes_len: usize,
+    auto_telemetry: Option<AutoProveTelemetry>,
     tx: &'a ProveTxOutcome,
 }
 
@@ -2564,9 +3549,17 @@ fn emit_prove_report(data: &ProveReportData<'_>) -> Result<(), UcmCliError> {
     let auth_outcome = data.tx.auth_outcome;
     let tier_str = auth_outcome.pareto_tier_str();
     let admission_note = auth_outcome.admission_note();
+    let auto_compiled = data.auto_telemetry.is_some();
+    let code_layout = data.auto_telemetry.map(|t| code_layout_str(t.code_layout));
+    let compiled_code_bytes = data.auto_telemetry.map(|t| t.compiled_code_bytes);
     let json_val = json!({
         "schema": UCM_PROVE_SCHEMA_V1,
         "ok": true,
+        "auto_compiled": auto_compiled,
+        "code_layout": code_layout,
+        "compiled_code_bytes": compiled_code_bytes,
+        "nld1_bytes_len": data.nld1_bytes_len,
+        "kernel_replay_steps": data.tx.kernel_replay_steps,
         "term_path": data.term_path,
         "updated_paths": data.tx.updated_paths,
         "branch": data.inp.branch.as_str(),
@@ -2594,11 +3587,13 @@ fn emit_prove_report(data: &ProveReportData<'_>) -> Result<(), UcmCliError> {
     let rows = [
         ("branch", data.inp.branch.as_str().to_string()),
         ("term_path", data.term_path.to_string()),
+        ("auto_compiled", auto_compiled.to_string()),
         ("spec_id", data.spec_id.to_hex()),
         ("abi_id", data.abi_id.to_hex()),
         ("isa_tag", data.inp.isa_tag.clone()),
         ("npkg_v3_blob", data.npkg_v3_blob.to_hex()),
         ("proof_nld1_blob", data.proof_nld1_blob.to_hex()),
+        ("nld1_bytes_len", data.nld1_bytes_len.to_string()),
         ("pareto_tier", tier_str.to_string()),
         ("auth_mode", auth_outcome.auth_mode_str().to_string()),
         ("cache_root", data.tx.cache_root.to_hex()),
@@ -2643,10 +3638,10 @@ pub fn run_ucm_prove_cli(args: &[String]) -> Result<(), UcmCliError> {
     let expected_dag_blob = initial_binding.dag_blob.clone();
     let expected_digest =
         DagDigest::parse_hex(&expected_dag_root.to_hex()).map_err(map_flat_err)?;
-    let _verified_prog = get_store_world_prog_dag(&sharded, &expected_dag_blob, expected_digest)
+    let verified_prog = get_store_world_prog_dag(&sharded, &expected_dag_blob, expected_digest)
         .map_err(map_prove_test_store_err)?;
 
-    let verified = validate_prove_artifacts(&inp, initial_binding, &term_path)?;
+    let verified = validate_prove_artifacts(&inp, initial_binding, &verified_prog, &term_path)?;
     verify_sibling_aliases_spec_id(
         &initial_snap,
         &expected_dag_root,
@@ -2659,6 +3654,8 @@ pub fn run_ucm_prove_cli(args: &[String]) -> Result<(), UcmCliError> {
     let semantics_blake3 = verified.semantics_blake3.clone();
     let npkg_v3_blob = verified.npkg_v3_blob.clone();
     let proof_nld1_blob = verified.proof_nld1_blob.clone();
+    let nld1_bytes_len = verified.proof_bytes.len();
+    let auto_telemetry = verified.auto_telemetry;
     let tx = commit_prove_transaction(
         &mut ucm_store,
         &mut sharded,
@@ -2682,6 +3679,8 @@ pub fn run_ucm_prove_cli(args: &[String]) -> Result<(), UcmCliError> {
         semantics_blake3: &semantics_blake3,
         npkg_v3_blob: &npkg_v3_blob,
         proof_nld1_blob: &proof_nld1_blob,
+        nld1_bytes_len,
+        auto_telemetry,
         tx: &tx,
     })
 }

@@ -888,7 +888,7 @@ where
     ))
 }
 
-fn resolve_term_selector<'a>(
+pub(crate) fn resolve_term_selector<'a>(
     snap: &'a NamespaceSnapshot,
     selector: &str,
 ) -> Result<(UcmPath, &'a TermBinding), String> {
@@ -2467,10 +2467,6 @@ struct IrohUcmSyncClient {
 }
 
 impl IrohUcmSyncClient {
-    async fn bind_loopback(peer_addr: EndpointAddr) -> Result<Self, String> {
-        Self::bind_with_profile(peer_addr, None, &TransportBindProfile::LoopbackOnly).await
-    }
-
     async fn bind_with_profile(
         peer_addr: EndpointAddr,
         secret_key: Option<SecretKey>,
@@ -3551,8 +3547,32 @@ pub async fn ucm_remote_exec_over_quic_bao(
     term_selector: &str,
     mode: RemoteExecMode,
 ) -> Result<UcmRemoteExecReport, String> {
+    ucm_remote_exec_over_quic_bao_with_profile(
+        local_store_dir,
+        peer_addr,
+        branch_raw,
+        term_selector,
+        mode,
+        None,
+        &TransportBindProfile::LoopbackOnly,
+    )
+    .await
+}
+
+/// Pull a term's transitive `NUCM` + `NFD1` + optional `.npkg` v3 closure over live Iroh QUIC +
+/// 4 KiB Bao using an explicit [`TransportBindProfile`] and optional persisted Ed25519
+/// `SecretKey`, always reporting honest `execution_admitted: false`.
+pub async fn ucm_remote_exec_over_quic_bao_with_profile(
+    local_store_dir: &Path,
+    peer_addr: EndpointAddr,
+    branch_raw: &str,
+    term_selector: &str,
+    mode: RemoteExecMode,
+    secret_key: Option<SecretKey>,
+    profile: &TransportBindProfile,
+) -> Result<UcmRemoteExecReport, String> {
     let branch = UcmBranchName::parse(branch_raw).map_err(|e| e.to_string())?;
-    let client = IrohUcmSyncClient::bind_loopback(peer_addr).await?;
+    let client = IrohUcmSyncClient::bind_with_profile(peer_addr, secret_key, profile).await?;
     let outcome =
         ucm_remote_exec_with_client(&client, local_store_dir, &branch, term_selector, mode).await;
     client.close().await;
