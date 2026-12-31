@@ -6,10 +6,12 @@ use std::time::Instant;
 
 use noble_pcc_elf_core::blake3_core::{blake3_hash_256, Blake3CoreHasher};
 use noble_pcc_elf_core::tcb_parsers::bytearray_reflect_core::{
+    is_bytearray_ref_ctor_name_bytes, is_bytearray_ref_type_name_bytes,
     parse_bytearray_ref_decimal_u64, parse_bytearray_ref_hex32, verify_bytearray_ref_binding,
     verify_bytearray_ref_binding_from_slice, verify_bytearray_ref_from_literals,
-    CoreByteArrayReflectError, ReflectiveCodeLayout, BYTEARRAY_REF_MAX_CIC_STEPS,
-    BYTEARRAY_REF_MAX_CODE_BYTES,
+    CoreByteArrayReflectError, ReflectiveCodeLayout, BYTEARRAY_REF_CTOR_NAME,
+    BYTEARRAY_REF_CTOR_NAME_BYTES, BYTEARRAY_REF_MAX_CIC_STEPS, BYTEARRAY_REF_MAX_CODE_BYTES,
+    BYTEARRAY_REF_TYPE_NAME, BYTEARRAY_REF_TYPE_NAME_BYTES,
 };
 use noble_verify_core::lean_kernel_nostd::{
     checkpoint_base_env, derive_delta_meaning_closure_blake3_reflective,
@@ -24,20 +26,12 @@ use noble_verify_core::ports::NoStdLeanKernel;
 
 const NLD1_PAYLOAD_DOMAIN: &str = "noble-lean-delta-export/v1";
 
-const LEAN_BASE_SRC: &str = r#"
-namespace NobleByteArrayReflect
-
-structure ByteArrayRef where
-  len : Nat
-  digestHex : String
-
-end NobleByteArrayReflect
-
-def byteArrayRefBaseAnchor : NobleByteArrayReflect.ByteArrayRef :=
-  NobleByteArrayReflect.ByteArrayRef.mk 0 ""
-
-theorem byteArrayRefBaseAnchor_eq : byteArrayRefBaseAnchor = byteArrayRefBaseAnchor := rfl
-"#;
+fn repo_proofs_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../verification/gpu-lower/proofs")
+        .canonicalize()
+        .expect("canonicalize verification/gpu-lower/proofs")
+}
 
 fn lower_hex32(d: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -107,45 +101,241 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn export_real_lean435_bytearray_ref_base(bin: &str) -> String {
-    let tmp = TempDirGuard::create("base");
-    let src_path = tmp.0.join("ByteArrayRefBase.lean");
-    let olean_path = tmp.0.join("ByteArrayRefBase.olean");
-    std::fs::write(&src_path, LEAN_BASE_SRC).expect("write ByteArrayRefBase.lean");
+fn export_real_lean435_from_noble_bytearray_reflect_sem(
+    bin: &str,
+    tag: &str,
+    export_roots: &[&str],
+) -> String {
+    let tmp = TempDirGuard::create(tag);
+    let proofs_dir = repo_proofs_dir();
+    let src_path = proofs_dir.join("NobleByteArrayReflectSem.lean");
+    assert!(
+        src_path.is_file(),
+        "real NobleByteArrayReflectSem.lean missing at {}",
+        src_path.display()
+    );
+    let olean_path = tmp.0.join("NobleByteArrayReflectSem.olean");
 
     let path_env = format!("{bin}:{}", std::env::var("PATH").unwrap_or_default());
     let c_out = Command::new(format!("{bin}/lean"))
         .env("PATH", &path_env)
         .env("LEAN_PATH", &tmp.0)
         .arg("-R")
-        .arg(&tmp.0)
+        .arg(&proofs_dir)
         .arg("-o")
         .arg(&olean_path)
         .arg(&src_path)
         .output()
-        .expect("run lean 4.35");
+        .expect("run lean 4.35 on real NobleByteArrayReflectSem.lean");
     assert!(
         c_out.status.success(),
-        "lean 4.35 compile failed:\n{}\n{}",
+        "lean 4.35 compile of NobleByteArrayReflectSem.lean failed:\n{}\n{}",
         String::from_utf8_lossy(&c_out.stdout),
         String::from_utf8_lossy(&c_out.stderr)
     );
 
-    let e_out = Command::new(format!("{bin}/leanexport"))
-        .env("PATH", &path_env)
+    let mut cmd = Command::new(format!("{bin}/leanexport"));
+    cmd.env("PATH", &path_env)
         .env("LEAN_PATH", &tmp.0)
-        .arg("ByteArrayRefBase")
-        .arg("--")
-        .arg("byteArrayRefBaseAnchor")
-        .arg("byteArrayRefBaseAnchor_eq")
-        .output()
-        .expect("run leanexport 4.35");
+        .arg("NobleByteArrayReflectSem")
+        .arg("--");
+    for root in export_roots {
+        cmd.arg(root);
+    }
+    let e_out = cmd.output().expect("run leanexport 4.35");
     assert!(
         e_out.status.success(),
         "leanexport 4.35 failed:\n{}",
         String::from_utf8_lossy(&e_out.stderr)
     );
     String::from_utf8(e_out.stdout).expect("leanexport UTF-8")
+}
+
+fn export_real_lean435_bytearray_ref_base(bin: &str) -> String {
+    export_real_lean435_from_noble_bytearray_reflect_sem(
+        bin,
+        "base",
+        &[
+            "NobleByteArrayReflect.byteArrayRefWireAnchor",
+            "NobleByteArrayReflect.byteArrayRefWireAnchor_eq",
+        ],
+    )
+}
+
+/// Build an adversarial NLD1 delta that redeclares `NobleByteArrayReflect.ByteArrayRef`
+/// and `NobleByteArrayReflect.ByteArrayRef.mk` inside the untrusted delta (against a base
+/// checkpoint containing only `Eq`/`Nat`/`String` without `ByteArrayRef`).
+fn build_delta_redeclared_bytearray_ref_nld1(
+    cp: &BaseEnvCheckpoint,
+    len_str: &str,
+    hex_str: &str,
+) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    let strs = [
+        "Eq",                    // 0
+        "refl",                  // 1
+        "Nat",                   // 2
+        "String",                // 3
+        "NobleByteArrayReflect", // 4
+        "ByteArrayRef",          // 5
+        "mk",                    // 6
+        "NobleReflectTest",      // 7
+        "kernelCodeRef",         // 8
+        "kernel_bound",          // 9
+        "a",                     // 10
+        "b",                     // 11
+        len_str,                 // 12
+        hex_str,                 // 13
+    ];
+    for s in strs {
+        push_str(&mut body, s);
+    }
+
+    let name_entries: [(u32, u32); 12] = [
+        (0, 0),  // 1: Eq
+        (1, 1),  // 2: Eq.refl
+        (0, 2),  // 3: Nat
+        (0, 3),  // 4: String
+        (0, 4),  // 5: NobleByteArrayReflect
+        (5, 5),  // 6: NobleByteArrayReflect.ByteArrayRef
+        (6, 6),  // 7: NobleByteArrayReflect.ByteArrayRef.mk
+        (0, 7),  // 8: NobleReflectTest
+        (8, 8),  // 9: NobleReflectTest.kernelCodeRef
+        (8, 9),  // 10: NobleReflectTest.kernel_bound
+        (0, 10), // 11: a
+        (0, 11), // 12: b
+    ];
+    for (p, si) in name_entries {
+        body.push(1u8);
+        push_var_u32(&mut body, p);
+        push_var_u32(&mut body, si);
+    }
+
+    // Levels: 1 = Succ(0)
+    body.push(1u8);
+    push_var_u32(&mut body, 0);
+
+    // Exprs 0..20
+    body.push(1);
+    push_var_u32(&mut body, 1); // 0: Type 0 (Sort 1)
+    body.push(2);
+    push_var_u32(&mut body, 3);
+    push_var_u32(&mut body, 0); // 1: Const Nat []
+    body.push(2);
+    push_var_u32(&mut body, 4);
+    push_var_u32(&mut body, 0); // 2: Const String []
+    body.push(2);
+    push_var_u32(&mut body, 6);
+    push_var_u32(&mut body, 0); // 3: Const ByteArrayRef []
+    body.push(2);
+    push_var_u32(&mut body, 7);
+    push_var_u32(&mut body, 0); // 4: Const ByteArrayRef.mk []
+    body.push(5);
+    push_var_u32(&mut body, 12);
+    body.push(0);
+    push_var_u32(&mut body, 2);
+    push_var_u32(&mut body, 3); // 5: String -> ByteArrayRef
+    body.push(5);
+    push_var_u32(&mut body, 11);
+    body.push(0);
+    push_var_u32(&mut body, 1);
+    push_var_u32(&mut body, 5); // 6: Nat -> String -> ByteArrayRef
+    body.push(7);
+    push_var_u32(&mut body, 12); // 7: NatLit(len_str)
+    body.push(8);
+    push_var_u32(&mut body, 13); // 8: StrLit(hex_str)
+    body.push(3);
+    push_var_u32(&mut body, 4);
+    push_var_u32(&mut body, 7); // 9: ByteArrayRef.mk len
+    body.push(3);
+    push_var_u32(&mut body, 9);
+    push_var_u32(&mut body, 8); // 10: ByteArrayRef.mk len hex
+    body.push(2);
+    push_var_u32(&mut body, 1);
+    push_var_u32(&mut body, 1);
+    push_var_u32(&mut body, 1); // 11: Const Eq [1]
+    body.push(2);
+    push_var_u32(&mut body, 2);
+    push_var_u32(&mut body, 1);
+    push_var_u32(&mut body, 1); // 12: Const Eq.refl [1]
+    body.push(2);
+    push_var_u32(&mut body, 9);
+    push_var_u32(&mut body, 0); // 13: Const kernelCodeRef []
+    body.push(3);
+    push_var_u32(&mut body, 11);
+    push_var_u32(&mut body, 3); // 14: Eq ByteArrayRef
+    body.push(3);
+    push_var_u32(&mut body, 14);
+    push_var_u32(&mut body, 13); // 15: Eq ByteArrayRef kernelCodeRef
+    body.push(3);
+    push_var_u32(&mut body, 15);
+    push_var_u32(&mut body, 13); // 16: Eq ByteArrayRef kernelCodeRef kernelCodeRef
+    body.push(3);
+    push_var_u32(&mut body, 12);
+    push_var_u32(&mut body, 3); // 17: Eq.refl ByteArrayRef
+    body.push(3);
+    push_var_u32(&mut body, 17);
+    push_var_u32(&mut body, 13); // 18: Eq.refl ByteArrayRef kernelCodeRef
+
+    // Decl 0: Ind NobleByteArrayReflect.ByteArrayRef (forged inside delta!)
+    body.push(5);
+    push_var_u32(&mut body, 6); // name
+    push_var_u32(&mut body, 0); // 0 level params
+    push_var_u32(&mut body, 0); // Type 0
+    push_var_u32(&mut body, 0); // num_params
+    push_var_u32(&mut body, 0); // num_indices
+    push_var_u32(&mut body, 1); // all_len = 1
+    push_var_u32(&mut body, 6); // all[0] = ByteArrayRef
+    push_var_u32(&mut body, 1); // ctors_len = 1
+    push_var_u32(&mut body, 7); // ctors[0] = ByteArrayRef.mk
+    body.push(0); // is_rec = false
+    push_var_u32(&mut body, 0); // num_nested = 0
+
+    // Decl 1: Ctor NobleByteArrayReflect.ByteArrayRef.mk (forged inside delta!)
+    body.push(6);
+    push_var_u32(&mut body, 7); // name
+    push_var_u32(&mut body, 0); // 0 level params
+    push_var_u32(&mut body, 6); // Nat -> String -> ByteArrayRef
+    push_var_u32(&mut body, 6); // induct = ByteArrayRef
+    push_var_u32(&mut body, 0); // cidx = 0
+    push_var_u32(&mut body, 0); // num_params = 0
+    push_var_u32(&mut body, 2); // num_fields = 2
+
+    // Decl 2: Def NobleReflectTest.kernelCodeRef
+    body.push(1);
+    push_var_u32(&mut body, 9);
+    push_var_u32(&mut body, 0);
+    push_var_u32(&mut body, 3);
+    push_var_u32(&mut body, 10);
+    body.push(1);
+
+    // Decl 3: Thm NobleReflectTest.kernel_bound
+    body.push(2);
+    push_var_u32(&mut body, 10);
+    push_var_u32(&mut body, 0);
+    push_var_u32(&mut body, 16);
+    push_var_u32(&mut body, 18);
+
+    let mut wire = Vec::with_capacity(96 + body.len());
+    wire.extend_from_slice(b"NLD1");
+    wire.extend_from_slice(&1u16.to_le_bytes());
+    wire.extend_from_slice(&0u16.to_le_bytes());
+    wire.extend_from_slice(&cp.closure_blake3());
+    wire.extend_from_slice(&(cp.base_decl_count() as u32).to_le_bytes());
+    wire.extend_from_slice(&4u32.to_le_bytes());
+    wire.extend_from_slice(&(strs.len() as u32).to_le_bytes());
+    wire.extend_from_slice(&(name_entries.len() as u32).to_le_bytes());
+    wire.extend_from_slice(&1u32.to_le_bytes());
+    wire.extend_from_slice(&19u32.to_le_bytes());
+    let mut h = Blake3CoreHasher::new();
+    h.update(NLD1_PAYLOAD_DOMAIN.as_bytes());
+    h.update_byte(0u8);
+    h.update(&wire);
+    h.update(&body);
+    let payload_digest = h.finalize();
+    wire.extend_from_slice(&payload_digest);
+    wire.extend_from_slice(&body);
+    wire
 }
 
 /// Encode an O(1) NLD1 delta declaring:
@@ -439,6 +629,22 @@ fn verus_bytearray_ref_core_offline_controls_16k_64k_128k() {
         Some(ReflectiveCodeLayout::Blake3ByteArrayRef)
     );
     assert_eq!(ReflectiveCodeLayout::from_wire_tag(3), None);
+    assert_eq!(
+        BYTEARRAY_REF_TYPE_NAME.as_bytes(),
+        &BYTEARRAY_REF_TYPE_NAME_BYTES
+    );
+    assert_eq!(
+        BYTEARRAY_REF_CTOR_NAME.as_bytes(),
+        &BYTEARRAY_REF_CTOR_NAME_BYTES
+    );
+    assert!(is_bytearray_ref_type_name_bytes(
+        BYTEARRAY_REF_TYPE_NAME.as_bytes()
+    ));
+    assert!(!is_bytearray_ref_type_name_bytes(b"Fake.ByteArrayRef"));
+    assert!(is_bytearray_ref_ctor_name_bytes(
+        BYTEARRAY_REF_CTOR_NAME.as_bytes()
+    ));
+    assert!(!is_bytearray_ref_ctor_name_bytes(b"Fake.ByteArrayRef.mk"));
 }
 
 #[test]
@@ -727,4 +933,71 @@ fn bytearray_ref_fail_closed_negative_controls() {
     )
     .expect_err("wrong statement MUST be rejected");
     assert_eq!(err_stmt.code, E_NOSTD_OPTB_STMT_MISMATCH);
+
+    // 8. Audit1-HIGH-5: Delta-redeclared `NobleByteArrayReflect.ByteArrayRef` / `.mk`
+    // against a base checkpoint lacking `ByteArrayRef` MUST be rejected fail-closed.
+    let base_no_bref_ndjson = export_real_lean435_from_noble_bytearray_reflect_sem(
+        &bin,
+        "base-no-bref",
+        &["Eq.refl", "Nat.succ", "String.ofByteArray"],
+    );
+    let cp_no_bref = checkpoint_base_env(
+        base_no_bref_ndjson.as_bytes(),
+        BaseCheckpointRoots::AllDeclsInDag,
+        64 * 1024 * 1024,
+        &limits(),
+    )
+    .expect("checkpoint base without ByteArrayRef");
+    let forged_delta = build_delta_redeclared_bytearray_ref_nld1(&cp_no_bref, "65536", &hex);
+    let forged_stmt = OptionBNoStdExprAst::App(
+        Box::new(OptionBNoStdExprAst::App(
+            Box::new(OptionBNoStdExprAst::App(
+                Box::new(OptionBNoStdExprAst::ConstLevels(
+                    "Eq".to_string(),
+                    vec![OptionBNoStdLevelAst::Succ(Box::new(
+                        OptionBNoStdLevelAst::Zero,
+                    ))],
+                )),
+                Box::new(OptionBNoStdExprAst::Const(
+                    BYTEARRAY_REF_TYPE_NAME.to_string(),
+                )),
+            )),
+            Box::new(OptionBNoStdExprAst::Const(
+                "NobleReflectTest.kernelCodeRef".to_string(),
+            )),
+        )),
+        Box::new(OptionBNoStdExprAst::Const(
+            "NobleReflectTest.kernelCodeRef".to_string(),
+        )),
+    );
+    let err_derive_forged = derive_delta_meaning_closure_blake3_reflective(
+        &cp_no_bref,
+        &forged_delta,
+        &forged_stmt,
+        "NobleReflectTest.kernelCodeRef",
+        ReflectiveCodeLayout::Blake3ByteArrayRef,
+        limits(),
+    )
+    .expect_err("delta-redeclared ByteArrayRef MUST be rejected in derive_mc");
+    assert_eq!(err_derive_forged.code, E_DELTA_CODE_BINDING_MISMATCH);
+
+    let mut pol_forged = DeltaVerifyPolicy::default_nostd();
+    pol_forged.limits = limits();
+    pol_forged.target_root = Some("NobleReflectTest.kernel_bound".to_string());
+    pol_forged.expected_statement = Some(forged_stmt);
+    let forged_binding = ReflectiveCodeBinding {
+        code_def: "NobleReflectTest.kernelCodeRef".to_string(),
+        code_layout: ReflectiveCodeLayout::Blake3ByteArrayRef,
+        meaning_closure_blake3: [0x33u8; 32],
+    };
+    let err_verify_forged = verify_binary_delta_export_with_reflective_code_binding(
+        &cp_no_bref,
+        &forged_delta,
+        &pol_forged,
+        KernelEvalMode::Standard,
+        &forged_binding,
+        &code,
+    )
+    .expect_err("delta-redeclared ByteArrayRef MUST be rejected in verify");
+    assert_eq!(err_verify_forged.code, E_DELTA_CODE_BINDING_MISMATCH);
 }

@@ -313,10 +313,13 @@ fn expect_lit_str<'a>(env: &'a Kes<'a>, id: u64, want_str: bool) -> R<&'a str> {
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-fn validate_bytearray_ref_type_expr(env: &Kes<'_>, type_expr: u64) -> R<u32> {
+fn validate_bytearray_ref_type_expr(env: &Kes<'_>, ov: &Deo, type_expr: u64) -> R<u32> {
     let nm = expect_zero_lvl_const(env, type_expr)?;
     let disp = env.dp(nm);
     if !brc::is_bytearray_ref_type_name_bytes(disp.as_str().as_bytes()) {
+        return Err(Ne::ke(EB));
+    }
+    if ov.4.contains_key(&nm) {
         return Err(Ne::ke(EB));
     }
     let decl = match env.gd(nm) {
@@ -335,6 +338,7 @@ fn validate_bytearray_ref_type_expr(env: &Kes<'_>, type_expr: u64) -> R<u32> {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 fn validate_bytearray_ref_value_expr(
     env: &Kes<'_>,
+    ov: &Deo,
     expected_ind: u32,
     value_expr: u64,
     code_bytes: &[u8],
@@ -344,6 +348,9 @@ fn validate_bytearray_ref_value_expr(
     let ctor_nm = expect_zero_lvl_const(env, f0_id)?;
     let ctor_disp = env.dp(ctor_nm);
     if !brc::is_bytearray_ref_ctor_name_bytes(ctor_disp.as_str().as_bytes()) {
+        return Err(Ne::ke(EB));
+    }
+    if ov.4.contains_key(&ctor_nm) {
         return Err(Ne::ke(EB));
     }
     let ctor_decl = match env.gd(ctor_nm) {
@@ -535,10 +542,11 @@ impl<Ob: Uo> de::RunH<Rr, V3, Ne> for RunH<'_, '_, Ob> {
                 Ok(())
             }
             brc::ReflectiveCodeLayout::Blake3ByteArrayRef => {
-                let ind_nm = validate_bytearray_ref_type_expr(&self.env, cd.type_expr)?;
+                let ind_nm = validate_bytearray_ref_type_expr(&self.env, self.ov, cd.type_expr)?;
                 if let Some(exp) = exact {
                     let vid = cd.value_expr.ek::<Ne>(EB)?;
-                    let _w = validate_bytearray_ref_value_expr(&self.env, ind_nm, vid, exp)?;
+                    let _w =
+                        validate_bytearray_ref_value_expr(&self.env, self.ov, ind_nm, vid, exp)?;
                 }
                 Ok(())
             }

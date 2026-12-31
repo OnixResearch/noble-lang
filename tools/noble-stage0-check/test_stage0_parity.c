@@ -3477,6 +3477,76 @@ static void test_stage0_bytearray_ref_suite(void) {
         g_bref_code_128k, 65536u, 0, &g_test_arena.cic, 0, 0
     );
     check_eq_int(rc, S0_ERR_CIC_CODE_REF_INVALID, "bref_neg_wrong_type_expr");
+
+    /* Neg 9: NULL and empty target_thm_name fail closed (cannot skip reachability check) */
+    build_bytearray_ref_nld1(&b, base_hash, "65536", hex_64k, 0, 0);
+    memset(&rep, 0xaa, sizeof(rep));
+    memset(&out_ref, 0xbb, sizeof(out_ref));
+    rc = s0_cic_verify_nld1_bytearray_ref(
+        b.buf, b.len, "NobleByteArrayReflect.kernelCodeRef",
+        0,
+        g_bref_code_128k, 65536u, 0, &g_test_arena.cic, &rep, &out_ref
+    );
+    check_eq_int(rc, S0_ERR_CIC_CODE_REF_INVALID, "bref_neg_null_target_thm_rejected");
+    check_cond(rep.checked_decls == 0u && rep.steps_used == 0u && out_ref.code_len.lo == 0u,
+               "bref_neg_null_target_thm_zeroes_outputs");
+
+    memset(&rep, 0xaa, sizeof(rep));
+    rc = s0_cic_verify_nld1_bytearray_ref(
+        b.buf, b.len, "NobleByteArrayReflect.kernelCodeRef",
+        "",
+        g_bref_code_128k, 65536u, 0, &g_test_arena.cic, &rep, 0
+    );
+    check_eq_int(rc, S0_ERR_CIC_CODE_REF_INVALID, "bref_neg_empty_target_thm_rejected");
+    check_cond(rep.checked_decls == 0u && rep.steps_used == 0u,
+               "bref_neg_empty_target_thm_zeroes_report");
+
+    /* Neg 10: Failing after CIC pass (unreferenced code_def or 1-bit tamper) MUST leave out_report zeroed */
+    memset(&rep, 0x55, sizeof(rep));
+    memset(&out_ref, 0x66, sizeof(out_ref));
+    rc = s0_cic_verify_nld1_bytearray_ref(
+        b.buf, b.len, "NobleByteArrayReflect.kernelCodeRef",
+        "NobleByteArrayReflect.kernel_bound",
+        g_bref_code_128k, 65536u, 0, &g_test_arena.cic, &rep, &out_ref
+    );
+    check_eq_int(rc, S0_ERR_CIC_CODE_NOT_REFERENCED, "bref_neg_unref_with_report");
+    check_cond(rep.checked_decls == 0u && rep.steps_used == 0u && rep.exprs_allocated == 0u
+               && out_ref.code_len.lo == 0u,
+               "bref_neg_unref_leaves_report_strictly_zeroed");
+
+    build_bytearray_ref_nld1(&b, base_hash, "65536", hex_64k, 1, 0);
+    g_bref_code_128k[17u] ^= 0x02u;
+    memset(&rep, 0x77, sizeof(rep));
+    rc = s0_cic_verify_nld1_bytearray_ref(
+        b.buf, b.len, "NobleByteArrayReflect.kernelCodeRef",
+        "NobleByteArrayReflect.kernel_bound",
+        g_bref_code_128k, 65536u, 0, &g_test_arena.cic, &rep, 0
+    );
+    g_bref_code_128k[17u] ^= 0x02u;
+    check_eq_int(rc, S0_ERR_CIC_CODE_DIGEST_MISMATCH, "bref_neg_tamper_with_report");
+    check_cond(rep.checked_decls == 0u && rep.steps_used == 0u && rep.exprs_allocated == 0u,
+               "bref_neg_tamper_leaves_report_strictly_zeroed");
+
+    /* Neg 11: Oversized declared_len > 16 MiB returns S0_ERR_CIC_CODE_TOO_LARGE (Rust parity) */
+    build_bytearray_ref_nld1(&b, base_hash, "16777217", hex_64k, 1, 0);
+    memset(&rep, 0x88, sizeof(rep));
+    rc = s0_cic_verify_nld1_bytearray_ref(
+        b.buf, b.len, "NobleByteArrayReflect.kernelCodeRef",
+        "NobleByteArrayReflect.kernel_bound",
+        g_bref_code_128k, 65536u, 0, &g_test_arena.cic, &rep, 0
+    );
+    check_eq_int(rc, S0_ERR_CIC_CODE_TOO_LARGE, "bref_neg_oversized_nld1_code_too_large");
+    check_cond(rep.checked_decls == 0u && rep.steps_used == 0u,
+               "bref_neg_oversized_zeroes_report");
+    check_cond(strcmp(s0_cic_err_str(S0_ERR_CIC_CODE_TOO_LARGE),
+                      "E_BYTEARRAY_REF_CODE_TOO_LARGE") == 0,
+               "bref_err_str_code_too_large_parity");
+
+    out_ref.code_len.lo = S0_CIC_BYTEARRAY_REF_MAX_CODE_BYTES + 1u;
+    out_ref.code_len.hi = 0u;
+    memcpy(out_ref.blake3_digest, digest_64k, 32u);
+    rc = s0_cic_verify_bytearray_ref_bytes(&out_ref, g_bref_code_128k, 65536u);
+    check_eq_int(rc, S0_ERR_CIC_CODE_TOO_LARGE, "bref_neg_direct_oversized_code_too_large");
 }
 
 int main(int argc, char **argv) {

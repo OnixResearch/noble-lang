@@ -110,6 +110,7 @@ const char *s0_cic_err_str(int err) {
         case S0_ERR_CIC_CODE_ZERO_DIGEST: return "E_BYTEARRAY_REF_ZERO_DIGEST";
         case S0_ERR_CIC_CODE_REF_INVALID: return "E_BYTEARRAY_REF_INVALID_VALUE_EXPR";
         case S0_ERR_CIC_CODE_NOT_REFERENCED: return "E_DELTA_CODE_NOT_REFERENCED";
+        case S0_ERR_CIC_CODE_TOO_LARGE: return "E_BYTEARRAY_REF_CODE_TOO_LARGE";
         default: return "E_CIC_UNKNOWN";
     }
 }
@@ -7036,15 +7037,29 @@ static int s0_cic_parse_lower_hex32(const s0_u8 *s, s0_u32 len, s0_u8 out[32]) {
     return 1;
 }
 
-static int s0_cic_parse_canon_u32_bounded(const s0_u8 *s, s0_u32 len, s0_u32 max_v, s0_u32 *out) {
+static int s0_cic_parse_canon_u32_bounded(
+    const s0_u8 *s,
+    s0_u32 len,
+    s0_u32 max_v,
+    s0_u32 *out,
+    int *out_too_large
+) {
     s0_u32 acc = 0u;
     s0_u32 i;
-    if (!s0_cic_is_canon_decimal(s, len) || len > 10u) {
+    if (out_too_large != 0) {
+        *out_too_large = 0;
+    }
+    if (!s0_cic_is_canon_decimal(s, len) || len > 20u) {
         return 0;
     }
     for (i = 0u; i < len; i++) {
         s0_u32 d = (s0_u32)(s[i] - (s0_u8)'0');
+        if (d > max_v) {
+            if (out_too_large != 0) { *out_too_large = 1; }
+            return 0;
+        }
         if (acc > (max_v - d) / 10u) {
+            if (out_too_large != 0) { *out_too_large = 1; }
             return 0;
         }
         acc = acc * 10u + d;
@@ -7188,7 +7203,7 @@ int s0_cic_verify_bytearray_ref_bytes(
         return S0_ERR_CIC_CODE_ZERO_DIGEST;
     }
     if (ref->code_len.hi != 0u || ref->code_len.lo > S0_CIC_BYTEARRAY_REF_MAX_CODE_BYTES) {
-        return S0_ERR_CIC_CODE_LEN_MISMATCH;
+        return S0_ERR_CIC_CODE_TOO_LARGE;
     }
     if ((s0_usize)ref->code_len.lo != code_len) {
         return S0_ERR_CIC_CODE_LEN_MISMATCH;
@@ -7221,14 +7236,26 @@ int s0_cic_verify_nld1_bytearray_ref(
     const s0_cic_lit *len_lit;
     const s0_cic_lit *dig_lit;
     s0_u32 declared_len32 = 0u;
+    int len_too_large = 0;
+    s0_u32 tgt_idx;
+    s0_cic_report local_rep;
     s0_cic_bytearray_ref ref;
 
-    if (wire == 0 || ctx == 0 || code_def_name == 0) {
+    if (out_report != 0) {
+        s0_cic_memset((s0_u8 *)out_report, 0u, sizeof(*out_report));
+    }
+    if (out_ref != 0) {
+        s0_cic_memset((s0_u8 *)out_ref, 0u, sizeof(*out_ref));
+    }
+    if (wire == 0 || ctx == 0
+        || code_def_name == 0 || code_def_name[0] == '\0'
+        || target_thm_name == 0 || target_thm_name[0] == '\0') {
         return S0_ERR_CIC_CODE_REF_INVALID;
     }
 
     /* 1. Full iterative CIC verification over the entire NLD1 delta payload. */
-    rc = s0_cic_verify_nld1(wire, wire_len, limits, ctx, out_report);
+    s0_cic_memset((s0_u8 *)&local_rep, 0u, sizeof(local_rep));
+    rc = s0_cic_verify_nld1(wire, wire_len, limits, ctx, &local_rep);
     if (rc != S0_CIC_OK) {
         return rc;
     }
@@ -7302,8 +7329,8 @@ int s0_cic_verify_nld1_bytearray_ref(
     dig_lit = &ctx->lits[ctx->exprs[dig_e].c0];
     if (!s0_cic_parse_canon_u32_bounded(
             ctx->lit_buf + len_lit->off, len_lit->len,
-            S0_CIC_BYTEARRAY_REF_MAX_CODE_BYTES, &declared_len32)) {
-        return S0_ERR_CIC_CODE_REF_INVALID;
+            S0_CIC_BYTEARRAY_REF_MAX_CODE_BYTES, &declared_len32, &len_too_large)) {
+        return len_too_large ? S0_ERR_CIC_CODE_TOO_LARGE : S0_ERR_CIC_CODE_REF_INVALID;
     }
     if (!s0_cic_parse_lower_hex32(
             ctx->lit_buf + dig_lit->off, dig_lit->len, ref.blake3_digest)) {
@@ -7312,21 +7339,22 @@ int s0_cic_verify_nld1_bytearray_ref(
     ref.code_len.lo = declared_len32;
     ref.code_len.hi = 0u;
 
-    /* 6. If target theorem is specified, prove it is a verified Thm referencing `code_def`. */
-    if (target_thm_name != 0) {
-        s0_u32 tgt_idx = s0_cic_find_decl_by_dotted(ctx, target_thm_name);
-        if (tgt_idx == S0_CIC_NONE || ctx->decls[tgt_idx].kind != 2u) {
-            return S0_ERR_CIC_CODE_BINDING_MISMATCH;
-        }
-        if (!s0_cic_thm_references_const(ctx, tgt_idx, cd->name)) {
-            return S0_ERR_CIC_CODE_NOT_REFERENCED;
-        }
+    /* 6. Require target theorem to be a verified Thm transitively referencing `code_def`. */
+    tgt_idx = s0_cic_find_decl_by_dotted(ctx, target_thm_name);
+    if (tgt_idx == S0_CIC_NONE || ctx->decls[tgt_idx].kind != 2u) {
+        return S0_ERR_CIC_CODE_BINDING_MISMATCH;
+    }
+    if (!s0_cic_thm_references_const(ctx, tgt_idx, cd->name)) {
+        return S0_ERR_CIC_CODE_NOT_REFERENCED;
     }
 
     /* 7. O(1) cryptographic code-binding check against actual executable bytes. */
     rc = s0_cic_verify_bytearray_ref_bytes(&ref, code_bytes, code_len);
     if (rc != S0_CIC_OK) {
         return rc;
+    }
+    if (out_report != 0) {
+        s0_cic_memcpy((s0_u8 *)out_report, (const s0_u8 *)&local_rep, sizeof(local_rep));
     }
     if (out_ref != 0) {
         s0_cic_memcpy((s0_u8 *)out_ref, (const s0_u8 *)&ref, sizeof(ref));

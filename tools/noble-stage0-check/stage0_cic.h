@@ -52,7 +52,7 @@ typedef char s0_cic_assert_u32_size[sizeof(s0_u32) == 4 ? 1 : -1];
 #endif
 
 /* =========================================================================
- * 1. Deterministic CIC Kernel Error Codes (100..124)
+ * 1. Deterministic CIC Kernel Error Codes (100..128)
  * ========================================================================= */
 
 #define S0_CIC_OK                              0
@@ -84,6 +84,7 @@ typedef char s0_cic_assert_u32_size[sizeof(s0_u32) == 4 ? 1 : -1];
 #define S0_ERR_CIC_CODE_ZERO_DIGEST            125
 #define S0_ERR_CIC_CODE_REF_INVALID            126
 #define S0_ERR_CIC_CODE_NOT_REFERENCED         127
+#define S0_ERR_CIC_CODE_TOO_LARGE              128
 
 #define S0_CIC_BYTEARRAY_REF_MAX_CODE_BYTES    (16u * 1024u * 1024u)
 

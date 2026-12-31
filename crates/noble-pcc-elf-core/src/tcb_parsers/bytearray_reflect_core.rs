@@ -44,9 +44,25 @@ pub const BYTEARRAY_REF_MAX_CODE_BYTES: u64 = 16u64 * 1024u64 * 1024u64;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const BYTEARRAY_REF_TYPE_NAME: &'static str = "NobleByteArrayReflect.ByteArrayRef";
 
+/// Exact UTF-8 bytes of [`BYTEARRAY_REF_TYPE_NAME`] (`34` bytes).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const BYTEARRAY_REF_TYPE_NAME_BYTES: [u8; 34] = [
+    78u8, 111u8, 98u8, 108u8, 101u8, 66u8, 121u8, 116u8, 101u8, 65u8, 114u8, 114u8, 97u8, 121u8,
+    82u8, 101u8, 102u8, 108u8, 101u8, 99u8, 116u8, 46u8, 66u8, 121u8, 116u8, 101u8, 65u8, 114u8,
+    114u8, 97u8, 121u8, 82u8, 101u8, 102u8,
+];
+
 /// Canonical Lean 4.35 constructor name for content-addressed `ByteArrayRef` descriptors.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const BYTEARRAY_REF_CTOR_NAME: &'static str = "NobleByteArrayReflect.ByteArrayRef.mk";
+
+/// Exact UTF-8 bytes of [`BYTEARRAY_REF_CTOR_NAME`] (`37` bytes).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const BYTEARRAY_REF_CTOR_NAME_BYTES: [u8; 37] = [
+    78u8, 111u8, 98u8, 108u8, 101u8, 66u8, 121u8, 116u8, 101u8, 65u8, 114u8, 114u8, 97u8, 121u8,
+    82u8, 101u8, 102u8, 108u8, 101u8, 99u8, 116u8, 46u8, 66u8, 121u8, 116u8, 101u8, 65u8, 114u8,
+    114u8, 97u8, 121u8, 82u8, 101u8, 102u8, 46u8, 109u8, 107u8,
+];
 
 /// Strict O(1) CIC step budget ceiling for verifying a `ByteArrayRef` code-binding delta.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -409,6 +425,17 @@ pub open spec fn spec_is_canonical_decimal(s: Seq<u8>) -> bool {
         && forall|i: int| 0 <= i < s.len() ==> (48u8 <= #[trigger] s[i] && s[i] <= 57u8)
 }
 
+/// Pure mathematical base-10 integer value of a decimal ASCII byte sequence.
+pub open spec fn spec_decimal_value(s: Seq<u8>) -> int
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        0int
+    } else {
+        spec_decimal_value(s.drop_last()) * 10int + (s.last() as int - 48int)
+    }
+}
+
 /// Pure specification of a valid content-addressed `ByteArrayRef` code binding:
 /// 1. `declared_digest` is 32 bytes and non-zero,
 /// 2. `declared_len <= BYTEARRAY_REF_MAX_CODE_BYTES`,
@@ -677,7 +704,11 @@ pub fn parse_bytearray_ref_hex32(hex: &[u8]) -> Result<[u8; 32], CoreByteArrayRe
     verus_spec(res =>
         ensures
             match res {
-                Ok(v) => spec_is_canonical_decimal(digits@) && v <= BYTEARRAY_REF_MAX_CODE_BYTES,
+                Ok(v) => {
+                    spec_is_canonical_decimal(digits@)
+                        && v <= BYTEARRAY_REF_MAX_CODE_BYTES
+                        && v as int == spec_decimal_value(digits@)
+                },
                 Err(err) => {
                     err == CoreByteArrayReflectError::InvalidDecimalLength
                         || err == CoreByteArrayReflectError::CodeTooLarge
@@ -702,6 +733,7 @@ pub fn parse_bytearray_ref_decimal_u64(digits: &[u8]) -> Result<u64, CoreByteArr
                 digits@.len() == 1 || digits@[0] != 48u8,
                 0 <= i <= digits@.len(),
                 acc <= BYTEARRAY_REF_MAX_CODE_BYTES,
+                acc as int == spec_decimal_value(digits@.subrange(0, i as int)),
                 forall|k: int| 0 <= k < i ==> (48u8 <= #[trigger] digits@[k] && digits@[k] <= 57u8),
             decreases digits@.len() - i,
         )
@@ -715,8 +747,24 @@ pub fn parse_bytearray_ref_decimal_u64(digits: &[u8]) -> Result<u64, CoreByteArr
         if acc > (BYTEARRAY_REF_MAX_CODE_BYTES - d) / 10u64 {
             return Err(CoreByteArrayReflectError::CodeTooLarge);
         }
-        acc = acc * 10u64 + d;
+        let next_acc = acc * 10u64 + d;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let prev_sub = digits@.subrange(0, i as int);
+            let next_sub = digits@.subrange(0, (i + 1) as int);
+            assert(next_sub.len() == i + 1);
+            assert(next_sub.drop_last() =~= prev_sub);
+            assert(next_sub.last() == digits@[i as int]);
+            assert(spec_decimal_value(next_sub)
+                == spec_decimal_value(prev_sub) * 10int + (b as int - 48int));
+            assert(next_acc as int == spec_decimal_value(next_sub));
+        }
+        acc = next_acc;
         i = i + 1usize;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(digits@.subrange(0, digits@.len() as int) =~= digits@);
     }
     Ok(acc)
 }
@@ -859,6 +907,11 @@ pub fn verify_bytearray_ref_binding(
                     declared_digest_slice@.len() == BYTEARRAY_REF_DIGEST_LEN as int
                         && spec_witness_code_len(w) == declared_len
                         && spec_witness_code_len(w) == actual_code@.len() as u64
+                        && spec_witness_code_len(w) <= BYTEARRAY_REF_MAX_CODE_BYTES
+                        && spec_digest32_nonzero(spec_witness_blake3_digest(w)@)
+                        && (forall|j: int|
+                            0 <= j < 32 ==> #[trigger] spec_witness_blake3_digest(w)@[j]
+                                == declared_digest_slice@[j])
                         && spec_witness_digest_nonzero(w)
                         && spec_witness_length_matched(w)
                         && spec_witness_digest_matched(w)
@@ -904,8 +957,13 @@ pub fn verify_bytearray_ref_binding_from_slice(
                 Ok(w) => {
                     spec_is_canonical_decimal(len_digits@)
                         && spec_is_valid_hex64(digest_hex@)
+                        && spec_witness_code_len(w) as int == spec_decimal_value(len_digits@)
                         && spec_witness_code_len(w) == actual_code@.len() as u64
                         && spec_witness_code_len(w) <= BYTEARRAY_REF_MAX_CODE_BYTES
+                        && spec_digest32_nonzero(spec_witness_blake3_digest(w)@)
+                        && (forall|j: int|
+                            0 <= j < 32 ==> #[trigger] spec_witness_blake3_digest(w)@[j]
+                                == spec_hex_pair_byte(digest_hex@[2 * j], digest_hex@[2 * j + 1]))
                         && spec_witness_digest_nonzero(w)
                         && spec_witness_length_matched(w)
                         && spec_witness_digest_matched(w)
@@ -960,16 +1018,28 @@ fn bytes_eq_exact(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
-/// Return `true` iff `name_bytes` equals [`BYTEARRAY_REF_TYPE_NAME`].
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+/// Return `true` iff `name_bytes` equals [`BYTEARRAY_REF_TYPE_NAME_BYTES`].
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res <==> (name_bytes@ == BYTEARRAY_REF_TYPE_NAME_BYTES@),
+    )
+)]
 #[must_use]
 pub fn is_bytearray_ref_type_name_bytes(name_bytes: &[u8]) -> bool {
-    bytes_eq_exact(name_bytes, BYTEARRAY_REF_TYPE_NAME.as_bytes())
+    bytes_eq_exact(name_bytes, &BYTEARRAY_REF_TYPE_NAME_BYTES)
 }
 
-/// Return `true` iff `name_bytes` equals [`BYTEARRAY_REF_CTOR_NAME`].
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+/// Return `true` iff `name_bytes` equals [`BYTEARRAY_REF_CTOR_NAME_BYTES`].
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res <==> (name_bytes@ == BYTEARRAY_REF_CTOR_NAME_BYTES@),
+    )
+)]
 #[must_use]
 pub fn is_bytearray_ref_ctor_name_bytes(name_bytes: &[u8]) -> bool {
-    bytes_eq_exact(name_bytes, BYTEARRAY_REF_CTOR_NAME.as_bytes())
+    bytes_eq_exact(name_bytes, &BYTEARRAY_REF_CTOR_NAME_BYTES)
 }
