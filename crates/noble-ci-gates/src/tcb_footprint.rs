@@ -476,6 +476,226 @@ pub struct MinimalDefinitionTcbTier {
     pub live_cutover_reduction: LiveCutoverReduction,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum VerusTcbCategory {
+    ElfAndMemoryGeometry,
+    NpkgV3AndDeltaBinding,
+    CryptoBlake3AndLms,
+    CicProofCheckerKernel,
+    AdmissionAndStatementBinding,
+    CliAndReportOrchestration,
+    SandboxStagingAndToolchain,
+    RolesRecipesAndPromotion,
+    WasmAndPilotPorts,
+}
+
+impl VerusTcbCategory {
+    pub const ALL: [Self; 9] = [
+        Self::ElfAndMemoryGeometry,
+        Self::NpkgV3AndDeltaBinding,
+        Self::CryptoBlake3AndLms,
+        Self::CicProofCheckerKernel,
+        Self::AdmissionAndStatementBinding,
+        Self::CliAndReportOrchestration,
+        Self::SandboxStagingAndToolchain,
+        Self::RolesRecipesAndPromotion,
+        Self::WasmAndPilotPorts,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::ElfAndMemoryGeometry => "elf_and_memory_geometry",
+            Self::NpkgV3AndDeltaBinding => "npkg_v3_and_delta_binding",
+            Self::CryptoBlake3AndLms => "crypto_blake3_and_lms",
+            Self::CicProofCheckerKernel => "cic_proof_checker_kernel",
+            Self::AdmissionAndStatementBinding => "admission_and_statement_binding",
+            Self::CliAndReportOrchestration => "cli_and_report_orchestration",
+            Self::SandboxStagingAndToolchain => "sandbox_staging_and_toolchain",
+            Self::RolesRecipesAndPromotion => "roles_recipes_and_promotion",
+            Self::WasmAndPilotPorts => "wasm_and_pilot_ports",
+        }
+    }
+
+    pub const fn is_minimal_bedrock(self) -> bool {
+        match self {
+            Self::ElfAndMemoryGeometry
+            | Self::NpkgV3AndDeltaBinding
+            | Self::CryptoBlake3AndLms
+            | Self::CicProofCheckerKernel
+            | Self::AdmissionAndStatementBinding => true,
+            Self::CliAndReportOrchestration
+            | Self::SandboxStagingAndToolchain
+            | Self::RolesRecipesAndPromotion
+            | Self::WasmAndPilotPorts => false,
+        }
+    }
+
+    pub const fn tier_label(self) -> &'static str {
+        if self.is_minimal_bedrock() {
+            "minimal_admission_bedrock"
+        } else {
+            "orchestration_and_cli_verus"
+        }
+    }
+}
+
+/// Classify every Rust source file under `crates/noble-pcc-elf-core/src/` into an exhaustive
+/// Verus TCB category (fail-closed on any unrecognized file so burn-down accounting never drifts).
+pub fn classify_pcc_elf_core_file(rel_under_src: &str) -> Result<VerusTcbCategory, String> {
+    match rel_under_src {
+        "lib.rs"
+        | "tcb_parsers/mod.rs"
+        | "elf64_loader.rs"
+        | "elf64_loader/riscv64.rs"
+        | "extent_math.rs"
+        | "interval_math.rs"
+        | "wx_hotswap_core.rs"
+        | "npkg_v3_seal_core.rs"
+        | "tcb_parsers/elf_so_audit_core.rs"
+        | "tcb_parsers/elf_view_core.rs"
+        | "tcb_parsers/stage1_boot_core.rs"
+        | "tcb_parsers/cap_trampoline_core.rs" => Ok(VerusTcbCategory::ElfAndMemoryGeometry),
+
+        "binary_delta_core.rs"
+        | "nld1_nfat_core.rs"
+        | "npkg_header_core.rs"
+        | "npkg_header_core/v3.rs"
+        | "npkg_v3_manifest_core.rs"
+        | "ouroboros_binding_core.rs"
+        | "store_link_core.rs"
+        | "tcb_parsers/binary_delta_table_core.rs"
+        | "tcb_parsers/npkg_v3_parse_core.rs"
+        | "tcb_parsers/v3_delta_ev_core.rs"
+        | "tcb_parsers/store_lms_delta_core.rs" => Ok(VerusTcbCategory::NpkgV3AndDeltaBinding),
+
+        "blake3_core.rs" | "pqc_lms_core.rs" => Ok(VerusTcbCategory::CryptoBlake3AndLms),
+
+        "dag_scc_core.rs"
+        | "lean_kernel_arena_core.rs"
+        | "lean_kernel_driver_core.rs"
+        | "lean_kernel_ind_core.rs"
+        | "lean_kernel_level_core.rs"
+        | "lean_kernel_whnf_core.rs"
+        | "vc_cert_checker_core.rs"
+        | "tcb_parsers/export_dag_parse_core.rs"
+        | "tcb_parsers/lean_kernel_policy_core.rs"
+        | "tcb_parsers/cic_ev_wc_core.rs"
+        | "tcb_parsers/cic_kernel_exec_core.rs"
+        | "tcb_parsers/cic_typecheck_core.rs"
+        | "tcb_parsers/dag_cic_env_core.rs"
+        | "tcb_parsers/dag_cic_link_core.rs"
+        | "tcb_parsers/pcc_self_cic_core.rs" => Ok(VerusTcbCategory::CicProofCheckerKernel),
+
+        "admission_core.rs"
+        | "bound_dominance_core.rs"
+        | "linked_window_core.rs"
+        | "nssa_merkle_core.rs"
+        | "optb_stmt_core.rs"
+        | "receipt_admit_core.rs"
+        | "ssa_definit_core.rs"
+        | "text_early_cutoff.rs"
+        | "tcb_parsers/evidence_admit_core.rs"
+        | "tcb_parsers/linked_admission_core.rs"
+        | "tcb_parsers/optb_dag_env_core.rs"
+        | "tcb_parsers/option_b_dag_core.rs"
+        | "tcb_parsers/stmt_stage_core.rs"
+        | "tcb_parsers/nssa_parser_core.rs"
+        | "tcb_parsers/strict_json_core.rs" => Ok(VerusTcbCategory::AdmissionAndStatementBinding),
+
+        "meta_audit_core.rs"
+        | "option_b_receipt_core.rs"
+        | "tcb_parsers/npkg_res_cli_core.rs"
+        | "tcb_parsers/option_b_custody_core.rs"
+        | "tcb_parsers/pcc_claim_spec_core.rs"
+        | "tcb_parsers/pcc_elf_cli_core.rs"
+        | "tcb_parsers/pcc_receipt_ledger_core.rs"
+        | "tcb_parsers/pcc_report_custody_core.rs"
+        | "tcb_parsers/release_checker_core.rs"
+        | "tcb_parsers/witness_backstop_core.rs"
+        | "tcb_parsers/witness_verify_core.rs" => Ok(VerusTcbCategory::CliAndReportOrchestration),
+
+        "option_b_base_stage_core.rs"
+        | "option_b_ndjson_core.rs"
+        | "option_b_sandbox_policy_core.rs"
+        | "tcb_parsers/base_olean_stage_core.rs"
+        | "tcb_parsers/sandbox_preflight_core.rs"
+        | "tcb_parsers/seccomp_cbpf_core.rs"
+        | "tcb_parsers/toolchain_loader_core.rs" => {
+            Ok(VerusTcbCategory::SandboxStagingAndToolchain)
+        }
+
+        "tcb_parsers/reflective_promotion_core.rs"
+        | "tcb_parsers/roles_ast_wc_core.rs"
+        | "tcb_parsers/ssa_ast_recipe_core.rs"
+        | "tcb_parsers/ssa_merkle_roles_core.rs"
+        | "tcb_parsers/wc_pin_ssa_core.rs" => Ok(VerusTcbCategory::RolesRecipesAndPromotion),
+
+        "tcb_parsers/pilot_port_res_core.rs"
+        | "tcb_parsers/wasm_interp_core.rs"
+        | "tcb_parsers/wasm_t2_admit_core.rs" => Ok(VerusTcbCategory::WasmAndPilotPorts),
+
+        other => Err(format!(
+            "E_TCB_FOOTPRINT_UNCATEGORIZED_VERUS_FILE: `crates/noble-pcc-elf-core/src/{other}` is not classified in VerusTcbCategory"
+        )),
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct VerusTcbCategorySummary {
+    pub category: String,
+    pub tier: String,
+    pub is_minimal_bedrock: bool,
+    pub file_count: usize,
+    pub prod_loc: usize,
+    pub total_loc: usize,
+    pub tcb_parsers_file_count: usize,
+    pub tcb_parsers_prod_loc: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct VerusTcbFileEntry {
+    pub path: String,
+    pub category: String,
+    pub tier: String,
+    pub is_minimal_bedrock: bool,
+    pub prod_loc: usize,
+    pub total_loc: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TcbParsersBreakdown {
+    pub file_count: usize,
+    pub prod_loc: usize,
+    pub total_loc: usize,
+    pub bedrock_file_count: usize,
+    pub bedrock_prod_loc: usize,
+    pub orchestration_and_cli_file_count: usize,
+    pub orchestration_and_cli_prod_loc: usize,
+    pub files: Vec<VerusTcbFileEntry>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LeanBaseClosureLoc {
+    pub minimal_base_defs_loc: usize,
+    pub core_7_modules_loc: usize,
+    pub full_transitive_closure_loc: usize,
+    pub canonical_x86_sem_loc: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct HonestTcbCompressionBreakdown {
+    pub total_verus_tcb_loc: usize,
+    pub userland_verus_tcb_loc: usize,
+    pub pvh_os_verus_tcb_loc: usize,
+    pub minimal_admission_bedrock_loc: usize,
+    pub orchestration_and_cli_verus_loc: usize,
+    pub effective_minimal_admission_tcb_loc: usize,
+    pub lean_base_closure_loc: LeanBaseClosureLoc,
+    pub noble_pcc_elf_core_categories: Vec<VerusTcbCategorySummary>,
+    pub tcb_parsers_breakdown: TcbParsersBreakdown,
+    pub accounting_invariants_ok: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct TcbFootprintReport {
     pub schema: String,
@@ -483,6 +703,7 @@ pub struct TcbFootprintReport {
     pub option_b_receipt_dependencies: OptionBReceiptDependencies,
     pub separate_disclosure_outside_option_b_admission: SeparateDisclosure,
     pub minimal_definition_tcb_tier: MinimalDefinitionTcbTier,
+    pub honest_tcb_compression_breakdown: HonestTcbCompressionBreakdown,
 }
 
 fn summarize_rust_crate(repo_root: &Path, dir_rel: &str) -> Result<CrateSummary, String> {
@@ -573,6 +794,113 @@ pub fn build_tcb_footprint_report(repo_root: &Path) -> Result<TcbFootprintReport
     let total_live_rust_and_transitive_lean =
         live_rust_tcb_prod_loc + lean_transitive_closure.total_loc;
     let pre_cutover_total_full = pre_cutover_rust_with_full_ssa + lean_transitive_closure.total_loc;
+
+    let pcc_elf_core_paths = walk_files(repo_root, "crates/noble-pcc-elf-core/src", ".rs")?;
+    let mut category_accum: std::collections::BTreeMap<
+        VerusTcbCategory,
+        (usize, usize, usize, usize, usize),
+    > = std::collections::BTreeMap::new();
+    for cat in VerusTcbCategory::ALL {
+        category_accum.insert(cat, (0, 0, 0, 0, 0));
+    }
+    let mut tcb_parser_files = Vec::new();
+    let mut tcb_parsers_prod_loc = 0usize;
+    let mut tcb_parsers_total_loc = 0usize;
+    let mut tcb_parsers_bedrock_files = 0usize;
+    let mut tcb_parsers_bedrock_prod_loc = 0usize;
+    let mut tcb_parsers_orch_files = 0usize;
+    let mut tcb_parsers_orch_prod_loc = 0usize;
+
+    for rel in &pcc_elf_core_paths {
+        let rel_under_src = rel
+            .strip_prefix("crates/noble-pcc-elf-core/src/")
+            .ok_or_else(|| format!("unexpected noble-pcc-elf-core path `{rel}`"))?;
+        let cat = classify_pcc_elf_core_file(rel_under_src)?;
+        let abs = repo_root.join(rel);
+        let src = fs::read_to_string(&abs)
+            .map_err(|e| format!("failed reading {}: {e}", abs.display()))?;
+        let counts = count_rust_loc(&src);
+        let is_parser = rel_under_src.starts_with("tcb_parsers/");
+        if let Some(acc) = category_accum.get_mut(&cat) {
+            acc.0 += 1;
+            acc.1 += counts.prod_loc;
+            acc.2 += counts.total_loc;
+            if is_parser {
+                acc.3 += 1;
+                acc.4 += counts.prod_loc;
+            }
+        }
+        if is_parser {
+            tcb_parsers_prod_loc += counts.prod_loc;
+            tcb_parsers_total_loc += counts.total_loc;
+            if cat.is_minimal_bedrock() {
+                tcb_parsers_bedrock_files += 1;
+                tcb_parsers_bedrock_prod_loc += counts.prod_loc;
+            } else {
+                tcb_parsers_orch_files += 1;
+                tcb_parsers_orch_prod_loc += counts.prod_loc;
+            }
+            tcb_parser_files.push(VerusTcbFileEntry {
+                path: rel.clone(),
+                category: cat.id().to_string(),
+                tier: cat.tier_label().to_string(),
+                is_minimal_bedrock: cat.is_minimal_bedrock(),
+                prod_loc: counts.prod_loc,
+                total_loc: counts.total_loc,
+            });
+        }
+    }
+
+    let mut noble_pcc_elf_core_categories = Vec::with_capacity(VerusTcbCategory::ALL.len());
+    let mut minimal_admission_bedrock_loc = 0usize;
+    let mut orchestration_and_cli_verus_loc = 0usize;
+    for cat in VerusTcbCategory::ALL {
+        let (fc, pl, tl, pfc, ppl) = category_accum.get(&cat).copied().unwrap_or((0, 0, 0, 0, 0));
+        if cat.is_minimal_bedrock() {
+            minimal_admission_bedrock_loc += pl;
+        } else {
+            orchestration_and_cli_verus_loc += pl;
+        }
+        noble_pcc_elf_core_categories.push(VerusTcbCategorySummary {
+            category: cat.id().to_string(),
+            tier: cat.tier_label().to_string(),
+            is_minimal_bedrock: cat.is_minimal_bedrock(),
+            file_count: fc,
+            prod_loc: pl,
+            total_loc: tl,
+            tcb_parsers_file_count: pfc,
+            tcb_parsers_prod_loc: ppl,
+        });
+    }
+
+    let total_verus_tcb_loc = pcc_elf_core.prod_loc + pcc_core.prod_loc;
+    let effective_minimal_admission_tcb_loc = minimal_admission_bedrock_loc
+        + ssa_ast.prod_loc
+        + verify_core.prod_loc
+        + witness_check.prod_loc
+        + lean_minimal_base.total_loc;
+    let canonical_x86_sem_rel = "verification/gpu-lower/proofs/NobleCanonicalX86Sem.lean";
+    let canonical_x86_sem_loc = if repo_root.join(canonical_x86_sem_rel).is_file() {
+        Some(count_lean_file(repo_root, canonical_x86_sem_rel)?.loc)
+    } else {
+        None
+    };
+
+    let cat_sum_loc: usize = noble_pcc_elf_core_categories
+        .iter()
+        .map(|c| c.prod_loc)
+        .sum();
+    let accounting_invariants_ok = minimal_admission_bedrock_loc + orchestration_and_cli_verus_loc
+        == pcc_elf_core.prod_loc
+        && cat_sum_loc == pcc_elf_core.prod_loc
+        && tcb_parsers_bedrock_prod_loc + tcb_parsers_orch_prod_loc == tcb_parsers_prod_loc
+        && pcc_elf_core.prod_loc + pcc_core.prod_loc == total_verus_tcb_loc;
+    if !accounting_invariants_ok {
+        return Err(
+            "E_TCB_FOOTPRINT_ACCOUNTING_INVARIANT: Verus TCB category breakdown does not sum to crate total"
+                .to_string(),
+        );
+    }
 
     Ok(TcbFootprintReport {
         schema: "noble-tcb-footprint-report/v2".to_string(),
@@ -717,6 +1045,32 @@ pub fn build_tcb_footprint_report(repo_root: &Path) -> Result<TcbFootprintReport
                     total_live_rust_and_minimal_lean,
                 ),
             },
+        },
+        honest_tcb_compression_breakdown: HonestTcbCompressionBreakdown {
+            total_verus_tcb_loc,
+            userland_verus_tcb_loc: pcc_elf_core.prod_loc,
+            pvh_os_verus_tcb_loc: pcc_core.prod_loc,
+            minimal_admission_bedrock_loc,
+            orchestration_and_cli_verus_loc,
+            effective_minimal_admission_tcb_loc,
+            lean_base_closure_loc: LeanBaseClosureLoc {
+                minimal_base_defs_loc: lean_minimal_base.total_loc,
+                core_7_modules_loc: lean_core_seed_total,
+                full_transitive_closure_loc: lean_transitive_closure.total_loc,
+                canonical_x86_sem_loc,
+            },
+            noble_pcc_elf_core_categories,
+            tcb_parsers_breakdown: TcbParsersBreakdown {
+                file_count: tcb_parser_files.len(),
+                prod_loc: tcb_parsers_prod_loc,
+                total_loc: tcb_parsers_total_loc,
+                bedrock_file_count: tcb_parsers_bedrock_files,
+                bedrock_prod_loc: tcb_parsers_bedrock_prod_loc,
+                orchestration_and_cli_file_count: tcb_parsers_orch_files,
+                orchestration_and_cli_prod_loc: tcb_parsers_orch_prod_loc,
+                files: tcb_parser_files,
+            },
+            accounting_invariants_ok,
         },
     })
 }
@@ -892,6 +1246,64 @@ pub fn format_tcb_footprint_markdown(report: &TcbFootprintReport) -> String {
         format_commas(tier.live_cutover_reduction.ssa_and_lean_after_loc),
         format_js_float(tier.live_cutover_reduction.ssa_and_lean_reduction_vs_full_x)
     ));
+
+    let br = &report.honest_tcb_compression_breakdown;
+    lines.push(String::new());
+    lines.push("## Honest Total TCB & Semantic Closure Breakdown".to_string());
+    lines.push(String::new());
+    lines.push("| Metric | Prod LOC | Notes |".to_string());
+    lines.push("|---|---:|---|".to_string());
+    lines.push(format!(
+        "| `total_verus_tcb_loc` | **{}** | `noble-pcc-elf-core` ({}) + `noble-pcc-core` PVH/OS ({}) |",
+        format_commas(br.total_verus_tcb_loc),
+        format_commas(br.userland_verus_tcb_loc),
+        format_commas(br.pvh_os_verus_tcb_loc)
+    ));
+    lines.push(format!(
+        "| `minimal_admission_bedrock_loc` | **{}** | ELF / `.npkg` v3 / BLAKE3 / LMS / CIC / DeltaCodeBinding / W^X inside `noble-pcc-elf-core` |",
+        format_commas(br.minimal_admission_bedrock_loc)
+    ));
+    lines.push(format!(
+        "| `orchestration_and_cli_verus_loc` | **{}** | CLI / report / custody / roles / recipes / sandbox / WASM cores in `noble-pcc-elf-core` (subtractive burn-down targets) |",
+        format_commas(br.orchestration_and_cli_verus_loc)
+    ));
+    lines.push(format!(
+        "| `effective_minimal_admission_tcb_loc` | **{}** | Minimal bedrock + `noble-ssa-ast` + `noble-verify-core` + `noble-witness-check` + `NobleBaseDefs.lean` |",
+        format_commas(br.effective_minimal_admission_tcb_loc)
+    ));
+    lines.push(format!(
+        "| `lean_base_closure_loc` | **{}** / **{}** / **{}** | `NobleBaseDefs.lean` / core-7 / full transitive closure (canonical x86 sem: {}) |",
+        format_commas(br.lean_base_closure_loc.minimal_base_defs_loc),
+        format_commas(br.lean_base_closure_loc.core_7_modules_loc),
+        format_commas(br.lean_base_closure_loc.full_transitive_closure_loc),
+        br.lean_base_closure_loc
+            .canonical_x86_sem_loc
+            .map(format_commas)
+            .unwrap_or_else(|| "absent".to_string())
+    ));
+    lines.push(String::new());
+    lines.push(format!(
+        "### `noble-pcc-elf-core` Category Breakdown (`tcb_parsers/*`: {} files, {} prod LOC)",
+        br.tcb_parsers_breakdown.file_count,
+        format_commas(br.tcb_parsers_breakdown.prod_loc)
+    ));
+    lines.push(String::new());
+    lines.push(
+        "| Category | Tier | Files | Prod LOC | `tcb_parsers` Files | `tcb_parsers` Prod LOC |"
+            .to_string(),
+    );
+    lines.push("|---|---|---:|---:|---:|---:|".to_string());
+    for cat in &br.noble_pcc_elf_core_categories {
+        lines.push(format!(
+            "| `{}` | `{}` | {} | {} | {} | {} |",
+            cat.category,
+            cat.tier,
+            cat.file_count,
+            format_commas(cat.prod_loc),
+            cat.tcb_parsers_file_count,
+            format_commas(cat.tcb_parsers_prod_loc)
+        ));
+    }
 
     lines.join("\n")
 }

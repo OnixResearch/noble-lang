@@ -131,6 +131,77 @@ fn tcb_footprint_report_live_repo_and_cli_modes() {
             > 0
     );
 
+    let br = &report.honest_tcb_compression_breakdown;
+    assert!(br.accounting_invariants_ok);
+    assert_eq!(
+        br.minimal_admission_bedrock_loc + br.orchestration_and_cli_verus_loc,
+        br.userland_verus_tcb_loc
+    );
+    assert_eq!(
+        br.userland_verus_tcb_loc + br.pvh_os_verus_tcb_loc,
+        br.total_verus_tcb_loc
+    );
+    assert_eq!(
+        br.userland_verus_tcb_loc,
+        report
+            .option_b_receipt_dependencies
+            .rust_crates
+            .noble_pcc_elf_core
+            .prod_loc
+    );
+    assert_eq!(
+        br.pvh_os_verus_tcb_loc,
+        report
+            .separate_disclosure_outside_option_b_admission
+            .noble_pcc_core_pvh_os
+            .prod_loc
+    );
+    assert!(br.minimal_admission_bedrock_loc > 0);
+    assert!(br.orchestration_and_cli_verus_loc > 0);
+    assert_eq!(br.noble_pcc_elf_core_categories.len(), 9);
+    let cat_sum: usize = br
+        .noble_pcc_elf_core_categories
+        .iter()
+        .map(|c| c.prod_loc)
+        .sum();
+    assert_eq!(cat_sum, br.userland_verus_tcb_loc);
+    let parser_sum: usize = br
+        .tcb_parsers_breakdown
+        .files
+        .iter()
+        .map(|f| f.prod_loc)
+        .sum();
+    assert_eq!(parser_sum, br.tcb_parsers_breakdown.prod_loc);
+    assert_eq!(
+        br.tcb_parsers_breakdown.bedrock_prod_loc
+            + br.tcb_parsers_breakdown.orchestration_and_cli_prod_loc,
+        br.tcb_parsers_breakdown.prod_loc
+    );
+    assert_eq!(
+        br.effective_minimal_admission_tcb_loc,
+        br.minimal_admission_bedrock_loc
+            + report
+                .option_b_receipt_dependencies
+                .rust_crates
+                .noble_ssa_ast
+                .prod_loc
+            + report
+                .option_b_receipt_dependencies
+                .rust_crates
+                .noble_verify_core
+                .prod_loc
+            + report
+                .option_b_receipt_dependencies
+                .rust_crates
+                .noble_witness_check
+                .prod_loc
+            + br.lean_base_closure_loc.minimal_base_defs_loc
+    );
+    assert!(br.lean_base_closure_loc.minimal_base_defs_loc > 0);
+    assert!(br.lean_base_closure_loc.core_7_modules_loc > 0);
+    assert!(br.lean_base_closure_loc.full_transitive_closure_loc > 0);
+    assert!(br.lean_base_closure_loc.canonical_x86_sem_loc.is_some());
+
     let out_json = run_gates(&["tcb-footprint-report", "--json"]);
     assert!(
         out_json.status.success(),
@@ -139,15 +210,41 @@ fn tcb_footprint_report_live_repo_and_cli_modes() {
     );
     let parsed: Value = serde_json::from_slice(&out_json.stdout).expect("valid JSON");
     assert_eq!(parsed["schema"], "noble-tcb-footprint-report/v2");
+    assert_eq!(
+        parsed["honest_tcb_compression_breakdown"]["accounting_invariants_ok"],
+        true
+    );
+    assert!(
+        parsed["honest_tcb_compression_breakdown"]["total_verus_tcb_loc"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
 
     let out_md = run_gates(&["tcb-footprint-report", "--markdown"]);
     assert!(out_md.status.success());
     let md = String::from_utf8_lossy(&out_md.stdout);
     assert!(md.contains("Noble Total Option B Receipt-Dependency TCB Footprint"));
+    assert!(md.contains("Honest Total TCB & Semantic Closure Breakdown"));
+    assert!(md.contains("minimal_admission_bedrock_loc"));
+    assert!(md.contains("orchestration_and_cli_verus_loc"));
+    assert!(md.contains("effective_minimal_admission_tcb_loc"));
     assert!(!md.contains("## Machine-Readable JSON"));
 
     let out_bad_flag = run_gates(&["tcb-footprint-report", "--no-such-flag"]);
     assert!(!out_bad_flag.status.success());
+}
+
+#[test]
+fn tcb_footprint_report_rejects_uncategorized_verus_file_fail_closed() {
+    let err = noble_ci_gates::tcb_footprint::classify_pcc_elf_core_file(
+        "tcb_parsers/unregistered_mystery_core.rs",
+    )
+    .expect_err("uncategorized Verus TCB file must fail closed");
+    assert!(
+        err.contains("E_TCB_FOOTPRINT_UNCATEGORIZED_VERUS_FILE"),
+        "unexpected err: {err}"
+    );
 }
 
 #[test]
