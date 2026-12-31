@@ -15,8 +15,9 @@ use std::ptr;
 
 use noble_code_bind_fixture::CodeBindFixture;
 use noble_verify_abi::admit_minimal_bridge::{
-    noble_npkg_admitted_call_scalar6_v3, noble_npkg_admitted_close_v3,
-    noble_npkg_admitted_lookup_v3, noble_npkg_open_admitted_v3, NobleAdmittedHandle,
+    noble_npkg_admitted_call_ro0_v3, noble_npkg_admitted_call_scalar6_v3,
+    noble_npkg_admitted_close_v3, noble_npkg_admitted_lookup_v3, noble_npkg_open_admitted_v3,
+    NobleAdmittedHandle, NOBLE_ADMITTED_HANDLE_INVALID,
 };
 use noble_verify_abi::stdlib_cabi::NobleStdlibExpectedStmtDesc;
 use noble_verify_abi::{AbiStatus, NobleNpkgNld1VerifyOut};
@@ -246,7 +247,7 @@ fn open_admitted_v3_executes_verified_code_and_refuses_all_attacks() {
         .collect();
 
     // 1. Positive live open + lookup + native execution + RX revocation close!
-    let mut handle: *mut NobleAdmittedHandle = ptr::null_mut();
+    let mut handle: NobleAdmittedHandle = NOBLE_ADMITTED_HANDLE_INVALID;
     let mut summary = NobleNpkgNld1VerifyOut::zeroed();
     let rc = unsafe {
         noble_npkg_open_admitted_v3(
@@ -269,10 +270,16 @@ fn open_admitted_v3_executes_verified_code_and_refuses_all_attacks() {
         AbiStatus::Ok.as_i32(),
         "honest .npkg v3 must open admitted"
     );
-    assert!(!handle.is_null());
+    assert_ne!(handle, NOBLE_ADMITTED_HANDLE_INVALID);
+    assert_ne!(handle >> 32, 0, "handle must carry nonzero generation");
     assert_eq!(summary.admitted, 1);
     assert_eq!(summary.npkg_version, 3);
     assert_eq!(summary.sym_count, 2);
+    // LOW-2: replay counts must reflect actual verified kernel telemetry, never hardcoded 0.
+    assert!(summary.delta_checked_decls > 0);
+    assert!(summary.delta_checked_theorems > 0);
+    assert!(summary.delta_checked_defs > 0);
+    assert!(summary.steps_used > 0);
 
     let sym_name = b"zero_fn";
     let mut off = 999usize;
@@ -313,6 +320,27 @@ fn open_admitted_v3_executes_verified_code_and_refuses_all_attacks() {
     );
     assert_eq!(ret_val, 0);
 
+    // Scalar6 symbol MUST fail closed when called via StoreWorldRo0 entrypoint.
+    let ro0_in = [0u8; 16];
+    let mut ro0_out = [0u8; 16];
+    assert_eq!(
+        unsafe {
+            noble_npkg_admitted_call_ro0_v3(
+                handle,
+                sym_name.as_ptr(),
+                sym_name.len(),
+                ro0_in.as_ptr(),
+                ro0_in.len(),
+                ro0_out.as_mut_ptr(),
+                ro0_out.len(),
+                0,
+                0,
+                &mut ret_val,
+            )
+        },
+        AbiStatus::InvalidArg.as_i32()
+    );
+
     // Unknown symbol fails closed.
     let bad_sym = b"nonexistent_fn";
     assert_eq!(
@@ -334,8 +362,85 @@ fn open_admitted_v3_executes_verified_code_and_refuses_all_attacks() {
         AbiStatus::Ok.as_i32()
     );
 
+    // Double-close, post-close lookup/call, and forged handles MUST fail closed (HIGH-1).
+    assert_eq!(
+        unsafe { noble_npkg_admitted_close_v3(handle) },
+        AbiStatus::InvalidArg.as_i32()
+    );
+    assert_eq!(
+        unsafe {
+            noble_npkg_admitted_lookup_v3(
+                handle,
+                sym_name.as_ptr(),
+                sym_name.len(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        },
+        AbiStatus::InvalidArg.as_i32()
+    );
+    assert_eq!(
+        unsafe {
+            noble_npkg_admitted_call_scalar6_v3(
+                handle,
+                sym_name.as_ptr(),
+                sym_name.len(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                &mut ret_val,
+            )
+        },
+        AbiStatus::InvalidArg.as_i32()
+    );
+    for forged in [
+        NOBLE_ADMITTED_HANDLE_INVALID,
+        0xDEAD_BEEF_CAFE_BABEu64,
+        0x0000_0000_0000_0001u64,
+        0xFFFF_FFFF_0000_0000u64,
+    ] {
+        assert_eq!(
+            unsafe { noble_npkg_admitted_close_v3(forged) },
+            AbiStatus::InvalidArg.as_i32()
+        );
+        assert_eq!(
+            unsafe {
+                noble_npkg_admitted_lookup_v3(
+                    forged,
+                    sym_name.as_ptr(),
+                    sym_name.len(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            },
+            AbiStatus::InvalidArg.as_i32()
+        );
+        assert_eq!(
+            unsafe {
+                noble_npkg_admitted_call_scalar6_v3(
+                    forged,
+                    sym_name.as_ptr(),
+                    sym_name.len(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    &mut ret_val,
+                )
+            },
+            AbiStatus::InvalidArg.as_i32()
+        );
+    }
+
     // 2. DEV_CI_LMS_PUBKEY_BLAKE3 must fail closed with ReleaseDevKeyForbidden!
-    let mut h_dev: *mut NobleAdmittedHandle = ptr::null_mut();
+    let mut h_dev: NobleAdmittedHandle = NOBLE_ADMITTED_HANDLE_INVALID;
     let mut out_dev = NobleNpkgNld1VerifyOut::zeroed();
     assert_eq!(
         unsafe {
@@ -356,11 +461,11 @@ fn open_admitted_v3_executes_verified_code_and_refuses_all_attacks() {
         },
         AbiStatus::ReleaseDevKeyForbidden.as_i32()
     );
-    assert!(h_dev.is_null());
+    assert_eq!(h_dev, NOBLE_ADMITTED_HANDLE_INVALID);
     assert_eq!(out_dev.admitted, 0);
 
     // 3. Keyless (NULL, 0) must fail closed with NpkgV3Unauthenticated!
-    let mut h_keyless: *mut NobleAdmittedHandle = ptr::null_mut();
+    let mut h_keyless: NobleAdmittedHandle = NOBLE_ADMITTED_HANDLE_INVALID;
     assert_eq!(
         unsafe {
             noble_npkg_open_admitted_v3(
@@ -380,10 +485,10 @@ fn open_admitted_v3_executes_verified_code_and_refuses_all_attacks() {
         },
         AbiStatus::NpkgV3Unauthenticated.as_i32()
     );
-    assert!(h_keyless.is_null());
+    assert_eq!(h_keyless, NOBLE_ADMITTED_HANDLE_INVALID);
 
     // 4. Empty expected statements must fail closed with NpkgV3UnboundStatement!
-    let mut h_empty: *mut NobleAdmittedHandle = ptr::null_mut();
+    let mut h_empty: NobleAdmittedHandle = NOBLE_ADMITTED_HANDLE_INVALID;
     assert_eq!(
         unsafe {
             noble_npkg_open_admitted_v3(
@@ -403,14 +508,14 @@ fn open_admitted_v3_executes_verified_code_and_refuses_all_attacks() {
         },
         AbiStatus::NpkgV3UnboundStatement.as_i32()
     );
-    assert!(h_empty.is_null());
+    assert_eq!(h_empty, NOBLE_ADMITTED_HANDLE_INVALID);
 
     // 5. Missing code binding in descriptor must fail closed with NpkgV3BindingRequired!
     let mut no_bind_descs = descs.clone();
     no_bind_descs[0].code_def_ptr = ptr::null();
     no_bind_descs[0].code_def_len = 0;
     no_bind_descs[0].meaning_closure_blake3_32 = ptr::null();
-    let mut h_nobind: *mut NobleAdmittedHandle = ptr::null_mut();
+    let mut h_nobind: NobleAdmittedHandle = NOBLE_ADMITTED_HANDLE_INVALID;
     assert_eq!(
         unsafe {
             noble_npkg_open_admitted_v3(
@@ -430,14 +535,14 @@ fn open_admitted_v3_executes_verified_code_and_refuses_all_attacks() {
         },
         AbiStatus::NpkgV3BindingRequired.as_i32()
     );
-    assert!(h_nobind.is_null());
+    assert_eq!(h_nobind, NOBLE_ADMITTED_HANDLE_INVALID);
 
     // 6. Wrong meaning-closure pin must fail closed with NpkgV3MeaningClosureMismatch!
     let mut wrong_pin = owned_fields[0].4;
     wrong_pin[0] ^= 0xff;
     let mut bad_meaning_descs = descs.clone();
     bad_meaning_descs[0].meaning_closure_blake3_32 = wrong_pin.as_ptr();
-    let mut h_meaning: *mut NobleAdmittedHandle = ptr::null_mut();
+    let mut h_meaning: NobleAdmittedHandle = NOBLE_ADMITTED_HANDLE_INVALID;
     assert_eq!(
         unsafe {
             noble_npkg_open_admitted_v3(
@@ -457,13 +562,13 @@ fn open_admitted_v3_executes_verified_code_and_refuses_all_attacks() {
         },
         AbiStatus::NpkgV3MeaningClosureMismatch.as_i32()
     );
-    assert!(h_meaning.is_null());
+    assert_eq!(h_meaning, NOBLE_ADMITTED_HANDLE_INVALID);
 
     // 7. Legacy v2 container must fail closed with NpkgLegacyUnreplayedRetired!
     let mut v2_magic = fat.bytes.clone();
     v2_magic[4] = 2;
     v2_magic[8..12].copy_from_slice(&2u32.to_le_bytes());
-    let mut h_v2: *mut NobleAdmittedHandle = ptr::null_mut();
+    let mut h_v2: NobleAdmittedHandle = NOBLE_ADMITTED_HANDLE_INVALID;
     assert_eq!(
         unsafe {
             noble_npkg_open_admitted_v3(
@@ -483,7 +588,7 @@ fn open_admitted_v3_executes_verified_code_and_refuses_all_attacks() {
         },
         AbiStatus::NpkgLegacyUnreplayedRetired.as_i32()
     );
-    assert!(h_v2.is_null());
+    assert_eq!(h_v2, NOBLE_ADMITTED_HANDLE_INVALID);
 
     // 8. Swapped code bytes with valid production signature must fail closed with NpkgV3CodeBindingMismatch!
     let swapped_code = noble_code_bind_fixture::X86_ZERO_RET_FORMS[1];
@@ -540,7 +645,7 @@ fn open_admitted_v3_executes_verified_code_and_refuses_all_attacks() {
         .iter()
         .position(|(isa, _, _, _, _, _)| isa.as_slice() == b"x86_64-baseline")
         .expect("x86 desc");
-    let mut h_swap: *mut NobleAdmittedHandle = ptr::null_mut();
+    let mut h_swap: NobleAdmittedHandle = NOBLE_ADMITTED_HANDLE_INVALID;
     assert_eq!(
         unsafe {
             noble_npkg_open_admitted_v3(
@@ -560,5 +665,236 @@ fn open_admitted_v3_executes_verified_code_and_refuses_all_attacks() {
         },
         AbiStatus::NpkgV3CodeBindingMismatch.as_i32()
     );
-    assert!(h_swap.is_null());
+    assert_eq!(h_swap, NOBLE_ADMITTED_HANDLE_INVALID);
+
+    // 9. StoreWorldRo0 per-symbol ABI, non-overlap, and `@pre` buffer bounds enforcement (HIGH-1).
+    let mut ro0_elf = vec![0u8; 0x1000 + x86_code.len()];
+    ro0_elf[0..4].copy_from_slice(b"\x7fELF");
+    ro0_elf[4] = 2;
+    ro0_elf[5] = 1;
+    ro0_elf[6] = 1;
+    ro0_elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+    ro0_elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+    ro0_elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    ro0_elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    ro0_elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    ro0_elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    ro0_elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+    ro0_elf[64..68].copy_from_slice(&1u32.to_le_bytes());
+    ro0_elf[68..72].copy_from_slice(&5u32.to_le_bytes());
+    ro0_elf[72..80].copy_from_slice(&0x1000u64.to_le_bytes());
+    ro0_elf[80..88].copy_from_slice(&0x1000u64.to_le_bytes());
+    ro0_elf[88..96].copy_from_slice(&0x1000u64.to_le_bytes());
+    ro0_elf[96..104].copy_from_slice(&(x86_code.len() as u64).to_le_bytes());
+    ro0_elf[104..112].copy_from_slice(&(x86_code.len() as u64).to_le_bytes());
+    ro0_elf[112..120].copy_from_slice(&0x1000u64.to_le_bytes());
+    ro0_elf[0x1000..0x1000 + x86_code.len()].copy_from_slice(x86_code);
+
+    let ro0_pkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: *blake3::hash(b"admit-open-ro0-spec").as_bytes(),
+        contract_id: *blake3::hash(b"admit-open-ro0-contract").as_bytes(),
+        abi_id: *blake3::hash(b"admit-open-ro0-abi").as_bytes(),
+        metadata_bytes: br#"{"schema":"admit-ro0-test/v1","symbol_abis":{"ro0_fn":{"abi":"store_world_ro0","min_buf0_len":16,"min_buf1_len":32}}}"#,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        payload_bytes: &ro0_elf,
+        exec_text_bytes: x86_code,
+        symbols: &[NpkgV3BuildSymbol {
+            name: "ro0_fn",
+            isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
+            exec_offset: 0,
+            size_bytes: x86_code.len() as u32,
+            stack_bound_bytes: 0,
+            spec_id: *blake3::hash(b"admit-open-ro0-sym").as_bytes(),
+            target_root: noble_code_bind_fixture::X86_ROOT,
+            nld1_bytes: honest_nld1,
+        }],
+    })
+    .expect("build ro0 pkg");
+
+    let ro0_st = verify_npkg_v3_structural_bytes(&ro0_pkg).expect("ro0 structural");
+    let ro0_sig = prod_signer.sign_bytes(2, [0x46; 32], &ro0_st.canonical_lms_signing_message_v3());
+    let ro0_sym_name = b"ro0_fn";
+    let mut ro0_desc = descs[x86_desc_idx];
+    ro0_desc.symbol_ptr = ro0_sym_name.as_ptr();
+    ro0_desc.symbol_len = ro0_sym_name.len();
+
+    let mut h_ro0: NobleAdmittedHandle = NOBLE_ADMITTED_HANDLE_INVALID;
+    let mut ro0_summary = NobleNpkgNld1VerifyOut::zeroed();
+    assert_eq!(
+        unsafe {
+            noble_npkg_open_admitted_v3(
+                ro0_pkg.as_ptr(),
+                ro0_pkg.len(),
+                fx.base_ndjson.as_ptr(),
+                fx.base_ndjson.len(),
+                &ro0_desc,
+                1,
+                prod_pk.as_ptr(),
+                prod_pk.len(),
+                ro0_sig.as_ptr(),
+                ro0_sig.len(),
+                &mut h_ro0,
+                &mut ro0_summary,
+            )
+        },
+        AbiStatus::Ok.as_i32()
+    );
+    assert_ne!(h_ro0, NOBLE_ADMITTED_HANDLE_INVALID);
+    // Stale handle from slot 0 (generation 1) MUST remain invalid even after slot reuse (generation 2)!
+    assert_ne!(h_ro0, handle);
+    assert_eq!(
+        unsafe { noble_npkg_admitted_close_v3(handle) },
+        AbiStatus::InvalidArg.as_i32()
+    );
+
+    // StoreWorldRo0 symbol MUST fail closed on scalar6 entrypoint!
+    assert_eq!(
+        unsafe {
+            noble_npkg_admitted_call_scalar6_v3(
+                h_ro0,
+                ro0_sym_name.as_ptr(),
+                ro0_sym_name.len(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                &mut ret_val,
+            )
+        },
+        AbiStatus::InvalidArg.as_i32()
+    );
+
+    // Undersized buf0 (< 16) and undersized buf1 (< 32) MUST fail closed!
+    let small_b0 = [0u8; 15];
+    let ok_b0 = [0u8; 16];
+    let mut small_b1 = [0u8; 31];
+    let mut ok_b1 = [0u8; 32];
+    assert_eq!(
+        unsafe {
+            noble_npkg_admitted_call_ro0_v3(
+                h_ro0,
+                ro0_sym_name.as_ptr(),
+                ro0_sym_name.len(),
+                small_b0.as_ptr(),
+                small_b0.len(),
+                ok_b1.as_mut_ptr(),
+                ok_b1.len(),
+                0,
+                0,
+                &mut ret_val,
+            )
+        },
+        AbiStatus::InvalidArg.as_i32()
+    );
+    assert_eq!(
+        unsafe {
+            noble_npkg_admitted_call_ro0_v3(
+                h_ro0,
+                ro0_sym_name.as_ptr(),
+                ro0_sym_name.len(),
+                ok_b0.as_ptr(),
+                ok_b0.len(),
+                small_b1.as_mut_ptr(),
+                small_b1.len(),
+                0,
+                0,
+                &mut ret_val,
+            )
+        },
+        AbiStatus::InvalidArg.as_i32()
+    );
+
+    // Overlapping buffers (exact alias AND partial overlap) MUST fail closed with NpkgOverlap!
+    let mut shared_buf = [0u8; 64];
+    let shared_ptr = shared_buf.as_mut_ptr();
+    assert_eq!(
+        unsafe {
+            noble_npkg_admitted_call_ro0_v3(
+                h_ro0,
+                ro0_sym_name.as_ptr(),
+                ro0_sym_name.len(),
+                shared_ptr as *const u8,
+                32,
+                shared_ptr,
+                32,
+                0,
+                0,
+                &mut ret_val,
+            )
+        },
+        AbiStatus::NpkgOverlap.as_i32()
+    );
+    assert_eq!(
+        unsafe {
+            noble_npkg_admitted_call_ro0_v3(
+                h_ro0,
+                ro0_sym_name.as_ptr(),
+                ro0_sym_name.len(),
+                shared_ptr as *const u8,
+                24,
+                shared_ptr.add(16),
+                32,
+                0,
+                0,
+                &mut ret_val,
+            )
+        },
+        AbiStatus::NpkgOverlap.as_i32()
+    );
+
+    // Valid disjoint buffers meeting `@pre` bounds succeed!
+    ret_val = 777;
+    assert_eq!(
+        unsafe {
+            noble_npkg_admitted_call_ro0_v3(
+                h_ro0,
+                ro0_sym_name.as_ptr(),
+                ro0_sym_name.len(),
+                ok_b0.as_ptr(),
+                ok_b0.len(),
+                ok_b1.as_mut_ptr(),
+                ok_b1.len(),
+                0,
+                0,
+                &mut ret_val,
+            )
+        },
+        AbiStatus::Ok.as_i32()
+    );
+    assert_eq!(ret_val, 0);
+
+    // Adjacent non-overlapping slices within one allocation succeed!
+    ret_val = 888;
+    assert_eq!(
+        unsafe {
+            noble_npkg_admitted_call_ro0_v3(
+                h_ro0,
+                ro0_sym_name.as_ptr(),
+                ro0_sym_name.len(),
+                shared_ptr as *const u8,
+                16,
+                shared_ptr.add(16),
+                32,
+                0,
+                0,
+                &mut ret_val,
+            )
+        },
+        AbiStatus::Ok.as_i32()
+    );
+    assert_eq!(ret_val, 0);
+
+    assert_eq!(
+        unsafe { noble_npkg_admitted_close_v3(h_ro0) },
+        AbiStatus::Ok.as_i32()
+    );
+    assert_eq!(
+        unsafe { noble_npkg_admitted_close_v3(h_ro0) },
+        AbiStatus::InvalidArg.as_i32()
+    );
 }

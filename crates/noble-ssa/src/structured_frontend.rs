@@ -1883,9 +1883,13 @@ impl Parser {
         let cond = self.parse_expr()?;
         let then_body = self.parse_block()?;
         let else_body = if self.is_ident("else") {
-            self.bump();
+            let else_tok = self.bump();
             if self.is_ident("if") {
-                vec![self.parse_if_stmt()?]
+                let (el, ec) = else_tok.map(|t| (t.line, t.col)).unwrap_or((l, c));
+                self.enter_depth(el, ec)?;
+                let nested = self.parse_if_stmt();
+                self.leave_depth();
+                vec![nested?]
             } else {
                 self.parse_block()?
             }
@@ -2215,32 +2219,42 @@ impl Parser {
                     && matches!(self.peek().map(|t| &t.kind), Some(TokKind::LParen))
                 {
                     self.bump();
-                    let lhs = self.parse_expr()?;
-                    self.expect(&TokKind::Comma, "`,`")?;
-                    let rhs = self.parse_expr()?;
-                    self.expect(&TokKind::RParen, "`)`")?;
-                    return Ok(Expr::SignedCmp {
-                        is_le: name == "sle",
-                        lhs: Box::new(lhs),
-                        rhs: Box::new(rhs),
-                        line: tok.line,
-                        col: tok.col,
-                    });
+                    self.enter_depth(tok.line, tok.col)?;
+                    let res = (|| -> Result<Expr, StructuredError> {
+                        let lhs = self.parse_expr()?;
+                        self.expect(&TokKind::Comma, "`,`")?;
+                        let rhs = self.parse_expr()?;
+                        self.expect(&TokKind::RParen, "`)`")?;
+                        Ok(Expr::SignedCmp {
+                            is_le: name == "sle",
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(rhs),
+                            line: tok.line,
+                            col: tok.col,
+                        })
+                    })();
+                    self.leave_depth();
+                    return res;
                 }
                 if matches!(self.peek().map(|t| &t.kind), Some(TokKind::Dot)) {
                     self.bump();
                     let (member, ml, mc) = self.expect_ident("field or load method")?;
                     if let Some(load_ty) = parse_buf_load_method(&member) {
                         self.expect(&TokKind::LParen, "`(`")?;
-                        let offset = self.parse_expr()?;
-                        self.expect(&TokKind::RParen, "`)`")?;
-                        return Ok(Expr::BufLoad {
-                            buf: name,
-                            ty: load_ty,
-                            offset: Box::new(offset),
-                            line: ml,
-                            col: mc,
-                        });
+                        self.enter_depth(ml, mc)?;
+                        let res = (|| -> Result<Expr, StructuredError> {
+                            let offset = self.parse_expr()?;
+                            self.expect(&TokKind::RParen, "`)`")?;
+                            Ok(Expr::BufLoad {
+                                buf: name,
+                                ty: load_ty,
+                                offset: Box::new(offset),
+                                line: ml,
+                                col: mc,
+                            })
+                        })();
+                        self.leave_depth();
+                        return res;
                     }
                     return Ok(Expr::FieldRead {
                         view: name,
@@ -2251,15 +2265,20 @@ impl Parser {
                 }
                 if matches!(self.peek().map(|t| &t.kind), Some(TokKind::LBracket)) {
                     self.bump();
-                    let offset = self.parse_expr()?;
-                    self.expect(&TokKind::RBracket, "`]`")?;
-                    return Ok(Expr::BufLoad {
-                        buf: name,
-                        ty: WireFieldType::U8,
-                        offset: Box::new(offset),
-                        line: tok.line,
-                        col: tok.col,
-                    });
+                    self.enter_depth(tok.line, tok.col)?;
+                    let res = (|| -> Result<Expr, StructuredError> {
+                        let offset = self.parse_expr()?;
+                        self.expect(&TokKind::RBracket, "`]`")?;
+                        Ok(Expr::BufLoad {
+                            buf: name,
+                            ty: WireFieldType::U8,
+                            offset: Box::new(offset),
+                            line: tok.line,
+                            col: tok.col,
+                        })
+                    })();
+                    self.leave_depth();
+                    return res;
                 }
                 Ok(Expr::Var(name, tok.line, tok.col))
             }
@@ -2365,6 +2384,7 @@ enum VarBinding {
         static_len: Option<u64>,
         writable: bool,
         frozen: bool,
+        parent_bufs: Vec<String>,
     },
     StructView {
         struct_name: String,
@@ -2372,6 +2392,7 @@ enum VarBinding {
         base_offset: ViewBaseOffset,
         static_buf_len: Option<u64>,
         writable: bool,
+        parent_bufs: Vec<String>,
     },
 }
 
@@ -2531,13 +2552,45 @@ impl Lowerer {
         Ok((sum_reg, None))
     }
 
+    fn check_ancestors_not_frozen(
+        &self,
+        view: &str,
+        parent_bufs: &[String],
+        line: usize,
+        col: usize,
+    ) -> Result<(), StructuredError> {
+        for anc in parent_bufs {
+            if let Some(VarBinding::Buffer {
+                base_reg: _,
+                base_offset: _,
+                static_len: _,
+                writable: _,
+                frozen,
+                parent_bufs: _,
+            }) = self.vars.get(anc)
+            {
+                if *frozen {
+                    return Err(StructuredError::new(
+                        E_STRUCTURED_PARENT_FROZEN,
+                        format!(
+                            "struct view `{view}` cannot access frozen ancestor buffer `{anc}` while split"
+                        ),
+                        line,
+                        col,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn lookup_buffer(
         &self,
         name: &str,
         need_write: bool,
         line: usize,
         col: usize,
-    ) -> Result<(String, u64, Option<u64>), StructuredError> {
+    ) -> Result<(String, u64, Option<u64>, Vec<String>), StructuredError> {
         match self.vars.get(name) {
             Some(VarBinding::Buffer {
                 base_reg,
@@ -2545,6 +2598,7 @@ impl Lowerer {
                 static_len,
                 writable,
                 frozen,
+                parent_bufs,
             }) => {
                 if *frozen {
                     return Err(StructuredError::new(
@@ -2564,7 +2618,12 @@ impl Lowerer {
                         col,
                     ));
                 }
-                Ok((base_reg.clone(), *base_offset, *static_len))
+                Ok((
+                    base_reg.clone(),
+                    *base_offset,
+                    *static_len,
+                    parent_bufs.clone(),
+                ))
             }
             Some(_) => Err(StructuredError::new(
                 E_STRUCTURED_PARSE,
@@ -2642,37 +2701,40 @@ impl Lowerer {
                 line,
                 col,
             } => {
-                let (struct_name, base_reg, base_offset, static_buf_len) = match self.vars.get(view)
-                {
-                    Some(VarBinding::StructView {
-                        struct_name,
-                        base_reg,
-                        base_offset,
-                        static_buf_len,
-                        writable: _,
-                    }) => (
-                        struct_name.clone(),
-                        base_reg.clone(),
-                        base_offset.clone(),
-                        *static_buf_len,
-                    ),
-                    Some(_) => {
-                        return Err(StructuredError::new(
-                            E_STRUCTURED_PARSE,
-                            format!("`{view}` is not a packed struct view"),
-                            *line,
-                            *col,
-                        ));
-                    }
-                    None => {
-                        return Err(StructuredError::new(
-                            E_STRUCTURED_UNINIT_VAR,
-                            format!("use of undeclared struct view `{view}`"),
-                            *line,
-                            *col,
-                        ));
-                    }
-                };
+                let (struct_name, base_reg, base_offset, static_buf_len, parent_bufs) =
+                    match self.vars.get(view) {
+                        Some(VarBinding::StructView {
+                            struct_name,
+                            base_reg,
+                            base_offset,
+                            static_buf_len,
+                            writable: _,
+                            parent_bufs,
+                        }) => (
+                            struct_name.clone(),
+                            base_reg.clone(),
+                            base_offset.clone(),
+                            *static_buf_len,
+                            parent_bufs.clone(),
+                        ),
+                        Some(_) => {
+                            return Err(StructuredError::new(
+                                E_STRUCTURED_PARSE,
+                                format!("`{view}` is not a packed struct view"),
+                                *line,
+                                *col,
+                            ));
+                        }
+                        None => {
+                            return Err(StructuredError::new(
+                                E_STRUCTURED_UNINIT_VAR,
+                                format!("use of undeclared struct view `{view}`"),
+                                *line,
+                                *col,
+                            ));
+                        }
+                    };
+                self.check_ancestors_not_frozen(view, &parent_bufs, *line, *col)?;
                 let def = self.structs.get(&struct_name).cloned().ok_or_else(|| {
                     StructuredError::new(
                         E_STRUCTURED_UNKNOWN_STRUCT,
@@ -2741,7 +2803,7 @@ impl Lowerer {
                 line,
                 col,
             } => {
-                let (base_reg, base_off, static_len) =
+                let (base_reg, base_off, static_len, _) =
                     self.lookup_buffer(buf, false, *line, *col)?;
                 let (off_op, static_off) = self.lower_offset_with_base(indent, base_off, offset)?;
                 if let Some(abs_off) = static_off {
@@ -2913,8 +2975,9 @@ impl Lowerer {
                             *col,
                         )
                     })?;
-                    let (base_reg, base_off, static_len) =
+                    let (base_reg, base_off, static_len, mut parent_bufs) =
                         self.lookup_buffer(buf_name, *mutable, *line, *col)?;
+                    parent_bufs.push(buf_name.clone());
                     let (off_op, static_off) =
                         self.lower_offset_with_base(indent, base_off, offset)?;
                     let view_offset = if let Some(abs_off) = static_off {
@@ -2939,6 +3002,7 @@ impl Lowerer {
                             base_offset: view_offset,
                             static_buf_len: static_len.map(|l| l.saturating_add(base_off)),
                             writable: *mutable,
+                            parent_bufs,
                         },
                     );
                     self.defined.insert(name.clone());
@@ -2996,7 +3060,7 @@ impl Lowerer {
                     line,
                     col,
                 } => {
-                    let (struct_name, base_reg, base_offset, static_buf_len, writable) =
+                    let (struct_name, base_reg, base_offset, static_buf_len, writable, parent_bufs) =
                         match self.vars.get(view) {
                             Some(VarBinding::StructView {
                                 struct_name,
@@ -3004,12 +3068,14 @@ impl Lowerer {
                                 base_offset,
                                 static_buf_len,
                                 writable,
+                                parent_bufs,
                             }) => (
                                 struct_name.clone(),
                                 base_reg.clone(),
                                 base_offset.clone(),
                                 *static_buf_len,
                                 *writable,
+                                parent_bufs.clone(),
                             ),
                             Some(_) => {
                                 return Err(StructuredError::new(
@@ -3028,6 +3094,7 @@ impl Lowerer {
                                 ));
                             }
                         };
+                    self.check_ancestors_not_frozen(view, &parent_bufs, *line, *col)?;
                     if !writable {
                         return Err(StructuredError::new(
                             E_STRUCTURED_RO_WRITE,
@@ -3105,7 +3172,7 @@ impl Lowerer {
                     line,
                     col,
                 } => {
-                    let (base_reg, base_off, static_len) =
+                    let (base_reg, base_off, static_len, _) =
                         self.lookup_buffer(buf, true, *line, *col)?;
                     let (off_op, static_off) =
                         self.lower_offset_with_base(indent, base_off, offset)?;
@@ -3253,8 +3320,9 @@ impl Lowerer {
                             *col,
                         ));
                     }
-                    let (base_reg, base_off, static_len) =
+                    let (base_reg, base_off, static_len, mut child_parents) =
                         self.lookup_buffer(parent_buf, true, *line, *col)?;
+                    child_parents.push(parent_buf.clone());
                     let total_len = static_len.ok_or_else(|| {
                         StructuredError::new(
                             E_STRUCTURED_BOUNDS_OOB,
@@ -3317,6 +3385,7 @@ impl Lowerer {
                         static_len: _,
                         writable: _,
                         frozen,
+                        parent_bufs: _,
                     }) = self.vars.get_mut(parent_buf)
                     {
                         *frozen = true;
@@ -3329,6 +3398,7 @@ impl Lowerer {
                             static_len: Some(*split_offset),
                             writable: true,
                             frozen: false,
+                            parent_bufs: child_parents.clone(),
                         },
                     );
                     self.vars.insert(
@@ -3339,6 +3409,7 @@ impl Lowerer {
                             static_len: Some(right_len),
                             writable: true,
                             frozen: false,
+                            parent_bufs: child_parents,
                         },
                     );
                     let res = self.lower_block(body, indent, false);
@@ -3350,6 +3421,7 @@ impl Lowerer {
                         static_len: _,
                         writable: _,
                         frozen,
+                        parent_bufs: _,
                     }) = self.vars.get_mut(parent_buf)
                     {
                         *frozen = false;
@@ -3489,6 +3561,7 @@ pub fn lower_structured_to_nssa(src: &str) -> Result<LoweredStructuredProgram, S
     // Resolve `@pre` clauses and record static buffer extents per parameter index.
     let mut readable_extents: BTreeMap<usize, u64> = BTreeMap::new();
     let mut writable_extents: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut writable_tables: BTreeSet<usize> = BTreeSet::new();
     for pre in &unit.pre_clauses {
         match pre {
             PreClause::ReadableConst {
@@ -3551,6 +3624,7 @@ pub fn lower_structured_to_nssa(src: &str) -> Result<LoweredStructuredProgram, S
             } => {
                 let p = Lowerer::resolve_arg_ref(&unit.params, ptr_arg, *line, *col)?;
                 let c = Lowerer::resolve_arg_ref(&unit.params, cap_arg, *line, *col)?;
+                writable_tables.insert(p);
                 lowerer.emit(
                     0,
                     format!("@pre writable_table {p} {c} {stride} {max_cap}"),
@@ -3612,22 +3686,33 @@ pub fn lower_structured_to_nssa(src: &str) -> Result<LoweredStructuredProgram, S
                         static_len: readable_extents.get(&idx).copied(),
                         writable: false,
                         frozen: false,
+                        parent_bufs: Vec::new(),
                     },
                 );
             }
             ParamKind::BufMut => {
+                let static_len = writable_extents.get(&idx).copied();
+                if static_len.is_none() && !writable_tables.contains(&idx) {
+                    return Err(StructuredError::new(
+                        E_STRUCTURED_RO_WRITE,
+                        format!(
+                            "mutable buffer parameter `{}` requires an explicit writable `@pre` (`writable_const` or `writable_table`)",
+                            p.name
+                        ),
+                        p.line,
+                        1,
+                    ));
+                }
                 param_strs.push(format!("buf.u8 {reg}"));
                 lowerer.vars.insert(
                     p.name.clone(),
                     VarBinding::Buffer {
                         base_reg: reg,
                         base_offset: 0,
-                        static_len: writable_extents
-                            .get(&idx)
-                            .copied()
-                            .or_else(|| readable_extents.get(&idx).copied()),
+                        static_len,
                         writable: true,
                         frozen: false,
+                        parent_bufs: Vec::new(),
                     },
                 );
             }

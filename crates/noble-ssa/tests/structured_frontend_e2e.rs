@@ -8,10 +8,10 @@ use noble_ssa::nssa_store_world_ir::parse_store_world_ssa;
 use noble_ssa::structured_frontend::{
     lower_structured_to_nssa, SplitAnnotationKind, WireFieldType, E_STRUCTURED_BOUNDS_OOB,
     E_STRUCTURED_BREAK_OUTSIDE_LOOP, E_STRUCTURED_IMMUTABLE_ASSIGN, E_STRUCTURED_INVALID_EFFECT,
-    E_STRUCTURED_LOOP_MUTATION, E_STRUCTURED_NONTERMINAL_RETURN, E_STRUCTURED_PARENT_FROZEN,
-    E_STRUCTURED_RAW_POINTER_FORBIDDEN, E_STRUCTURED_RO_WRITE, E_STRUCTURED_SHADOWING,
-    E_STRUCTURED_TRAILING_SOURCE, E_STRUCTURED_UNBOUNDED_LOOP_FORBIDDEN, E_STRUCTURED_UNINIT_VAR,
-    E_STRUCTURED_UNREACHABLE_AFTER_RETURN, E_STRUCTURED_UNSAFE_FORBIDDEN,
+    E_STRUCTURED_LOOP_MUTATION, E_STRUCTURED_NESTING_TOO_DEEP, E_STRUCTURED_NONTERMINAL_RETURN,
+    E_STRUCTURED_PARENT_FROZEN, E_STRUCTURED_RAW_POINTER_FORBIDDEN, E_STRUCTURED_RO_WRITE,
+    E_STRUCTURED_SHADOWING, E_STRUCTURED_TRAILING_SOURCE, E_STRUCTURED_UNBOUNDED_LOOP_FORBIDDEN,
+    E_STRUCTURED_UNINIT_VAR, E_STRUCTURED_UNREACHABLE_AFTER_RETURN, E_STRUCTURED_UNSAFE_FORBIDDEN,
 };
 use noble_ssa::sw_merkle_bridge::hash_store_world_as_merkle_v2;
 
@@ -404,6 +404,41 @@ fn negative_controls_fail_closed_with_exact_error_codes() {
             "fn bad(x: u64) uses { RootShell } -> i64 { return x; }",
             E_STRUCTURED_INVALID_EFFECT,
         ),
+        (
+            "struct_view_read_in_split_mut",
+            "#[repr(packed)] struct H { a: u64be } @pre writable_const(buf, 16) fn bad(buf: &mut [u8]) -> i64 { let v = H::view(buf, 0); let mut out = 0; split_mut(buf, 8) { |l, r| out = v.a; } return out; }",
+            E_STRUCTURED_PARENT_FROZEN,
+        ),
+        (
+            "struct_view_write_in_split_mut",
+            "#[repr(packed)] struct H { a: u64be } @pre writable_const(buf, 16) fn bad(buf: &mut [u8]) -> i64 { let mut v = H::view_mut(buf, 0); split_mut(buf, 8) { |l, r| v.a = 1; } return 0; }",
+            E_STRUCTURED_PARENT_FROZEN,
+        ),
+        (
+            "struct_view_read_in_par_split_mut",
+            "#[repr(packed)] struct H { a: u64be } @pre writable_const(buf, 16) fn bad(buf: &mut [u8]) -> i64 { let v = H::view(buf, 0); let mut out = 0; par_split_mut(buf, 8) { |l, r| out = v.a; } return out; }",
+            E_STRUCTURED_PARENT_FROZEN,
+        ),
+        (
+            "struct_view_write_in_par_split_mut",
+            "#[repr(packed)] struct H { a: u64be } @pre writable_const(buf, 16) fn bad(buf: &mut [u8]) -> i64 { let mut v = H::view_mut(buf, 0); par_split_mut(buf, 8) { |l, r| v.a = 2; } return 0; }",
+            E_STRUCTURED_PARENT_FROZEN,
+        ),
+        (
+            "struct_view_nested_split_ancestor_frozen",
+            "#[repr(packed)] struct H { a: u64be } @pre writable_const(buf, 32) fn bad(buf: &mut [u8]) -> i64 { split_mut(buf, 16) { |l, r| let mut v = H::view_mut(l, 0); split_mut(l, 8) { |ll, lr| v.a = 3; } } return 0; }",
+            E_STRUCTURED_PARENT_FROZEN,
+        ),
+        (
+            "buf_mut_only_readable_const_pre",
+            "@pre readable_const(out, 16) fn bad(out: &mut [u8]) -> i64 { out[0] = 1; return 0; }",
+            E_STRUCTURED_RO_WRITE,
+        ),
+        (
+            "buf_mut_missing_writable_pre",
+            "fn bad(out: &mut [u8]) -> i64 { return 0; }",
+            E_STRUCTURED_RO_WRITE,
+        ),
     ];
 
     for (label, src, expected_code) in cases {
@@ -417,6 +452,46 @@ fn negative_controls_fail_closed_with_exact_error_codes() {
             err.message()
         );
     }
+}
+
+#[test]
+fn deeply_nested_primary_expressions_fail_closed_with_depth_limit() {
+    let mut slt_expr = String::from("x");
+    for _ in 0..70 {
+        slt_expr = format!("slt({slt_expr}, 1)");
+    }
+    let slt_src = format!("fn deep_slt(x: u64) -> i64 {{ return {slt_expr}; }}");
+    let err_slt = lower_structured_to_nssa(&slt_src).expect_err("deep slt must fail closed");
+    assert_eq!(err_slt.code(), E_STRUCTURED_NESTING_TOO_DEEP);
+
+    let mut sle_expr = String::from("x");
+    for _ in 0..70 {
+        sle_expr = format!("sle({sle_expr}, 1)");
+    }
+    let sle_src = format!("fn deep_sle(x: u64) -> i64 {{ return {sle_expr}; }}");
+    let err_sle = lower_structured_to_nssa(&sle_src).expect_err("deep sle must fail closed");
+    assert_eq!(err_sle.code(), E_STRUCTURED_NESTING_TOO_DEEP);
+
+    let mut idx_expr = String::from("0");
+    for _ in 0..70 {
+        idx_expr = format!("buf[{idx_expr}]");
+    }
+    let idx_src = format!(
+        "@pre readable_const(buf, 256) fn deep_idx(buf: &[u8]) -> i64 {{ return {idx_expr}; }}"
+    );
+    let err_idx = lower_structured_to_nssa(&idx_src).expect_err("deep buf[] must fail closed");
+    assert_eq!(err_idx.code(), E_STRUCTURED_NESTING_TOO_DEEP);
+
+    let mut load_expr = String::from("0");
+    for _ in 0..70 {
+        load_expr = format!("buf.load_u8({load_expr})");
+    }
+    let load_src = format!(
+        "@pre readable_const(buf, 256) fn deep_load(buf: &[u8]) -> i64 {{ return {load_expr}; }}"
+    );
+    let err_load =
+        lower_structured_to_nssa(&load_src).expect_err("deep buf.load_u8 must fail closed");
+    assert_eq!(err_load.code(), E_STRUCTURED_NESTING_TOO_DEEP);
 }
 
 #[test]

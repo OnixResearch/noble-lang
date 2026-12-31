@@ -14,6 +14,10 @@
 use core::fmt;
 use std::collections::BTreeMap;
 
+use noble_pcc_elf_core::tcb_parsers::strict_json_core::{
+    parse_strict_u64_decimal, scan_json_string_end, skip_json_ws, validate_strict_json_document,
+    STRICT_JSON_MAX_DEPTH,
+};
 use noble_verify_core::npkg_v3_core::{
     verify_npkg_v3_and_admit, verify_npkg_v3_and_admit_integrity_only, NpkgExecArch,
     NpkgV3AdmissionPolicy, NpkgV3Auth, NpkgV3CodeBound, ProofSemanticsClass, SealPermit,
@@ -26,6 +30,9 @@ use crate::os_exec_memory::OsExecMemoryPort;
 pub const E_DOGFOOD_UNKNOWN_SYMBOL: &str = "E_DOGFOOD_UNKNOWN_SYMBOL";
 pub const E_DOGFOOD_SYMBOL_OOB: &str = "E_DOGFOOD_SYMBOL_OOB";
 pub const E_DOGFOOD_EMPTY_BUFFER: &str = "E_DOGFOOD_EMPTY_BUFFER";
+pub const E_DOGFOOD_ABI_MISMATCH: &str = "E_DOGFOOD_ABI_MISMATCH";
+pub const E_DOGFOOD_BUFFER_TOO_SMALL: &str = "E_DOGFOOD_BUFFER_TOO_SMALL";
+pub const E_DOGFOOD_BUFFER_OVERLAP: &str = "E_DOGFOOD_BUFFER_OVERLAP";
 
 /// Structured fail-closed error returned by [`AdmittedStoreWorldRuntime`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +58,27 @@ impl fmt::Display for DogfoodRuntimeError {
 
 impl std::error::Error for DogfoodRuntimeError {}
 
+/// Verified calling-convention ABI for an admitted host-ISA symbol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmittedSymbolAbi {
+    /// Pure zero-pointer scalar ABI: up to 6 `i64` arguments returning `i64`.
+    Scalar6,
+    /// StoreWorld 4-arg ABI `(ro_buf0, rw_buf1, arg2, arg3) -> i64` with verified `@pre`
+    /// minimum byte-length bounds for `buf0` and `buf1`.
+    StoreWorldRo0 {
+        min_buf0_len: usize,
+        min_buf1_len: usize,
+    },
+    /// StoreWorld 4-arg ABI `(rw_buf0, rw_buf1, arg2, arg3) -> i64` with verified `@pre`
+    /// minimum byte-length bounds for `buf0` and `buf1`.
+    StoreWorldRw {
+        min_buf0_len: usize,
+        min_buf1_len: usize,
+    },
+    /// No explicit ABI metadata declared in container; C-ABI entrypoints fail closed.
+    Unspecified,
+}
+
 /// Metadata for a single host-ISA admitted symbol inside [`AdmittedStoreWorldRuntime`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmittedSymbolInfo {
@@ -60,6 +88,297 @@ pub struct AdmittedSymbolInfo {
     pub stack_bound_bytes: u32,
     pub spec_id: [u8; 32],
     pub artifact_blake3: [u8; 32],
+    pub abi: AdmittedSymbolAbi,
+}
+
+struct MetaJsonCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> MetaJsonCursor<'a> {
+    fn skip_ws(&mut self) {
+        self.pos = skip_json_ws(self.bytes, self.pos);
+    }
+
+    fn err(msg: impl Into<String>) -> DogfoodRuntimeError {
+        DogfoodRuntimeError::new(E_NPKG_V3_STRUCTURAL_INVALID, msg)
+    }
+
+    fn expect_byte(&mut self, expected: u8) -> Result<(), DogfoodRuntimeError> {
+        self.skip_ws();
+        if self.pos < self.bytes.len() && self.bytes[self.pos] == expected {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(Self::err("unexpected token in .npkg v3 metadata JSON"))
+        }
+    }
+
+    fn parse_plain_string(&mut self) -> Result<String, DogfoodRuntimeError> {
+        self.skip_ws();
+        if self.pos >= self.bytes.len() || self.bytes[self.pos] != b'"' {
+            return Err(Self::err("expected JSON string in .npkg v3 metadata"));
+        }
+        let end = scan_json_string_end(self.bytes, self.pos)
+            .map_err(|_| Self::err("invalid JSON string in .npkg v3 metadata"))?;
+        let inner = &self.bytes[self.pos + 1..end - 1];
+        if inner.contains(&b'\\') {
+            return Err(Self::err(
+                "escaped string unsupported in symbol_abis metadata",
+            ));
+        }
+        let s = core::str::from_utf8(inner)
+            .map_err(|_| Self::err("non-UTF8 string in .npkg v3 metadata"))?
+            .to_string();
+        self.pos = end;
+        Ok(s)
+    }
+
+    fn parse_usize_pos(&mut self) -> Result<usize, DogfoodRuntimeError> {
+        self.skip_ws();
+        let start = self.pos;
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        let v = parse_strict_u64_decimal(&self.bytes[start..self.pos])
+            .map_err(|_| Self::err("invalid integer bound in symbol_abis metadata"))?;
+        let out = usize::try_from(v)
+            .map_err(|_| Self::err("integer bound overflow in symbol_abis metadata"))?;
+        if out == 0 {
+            return Err(Self::err("symbol_abis minimum buffer length must be >= 1"));
+        }
+        Ok(out)
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Result<(), DogfoodRuntimeError> {
+        if depth > STRICT_JSON_MAX_DEPTH {
+            return Err(Self::err("metadata JSON depth exceeded"));
+        }
+        self.skip_ws();
+        let Some(&b) = self.bytes.get(self.pos) else {
+            return Err(Self::err("unexpected EOF in metadata JSON"));
+        };
+        match b {
+            b'"' => {
+                self.pos = scan_json_string_end(self.bytes, self.pos)
+                    .map_err(|_| Self::err("invalid JSON string in metadata"))?;
+                Ok(())
+            }
+            b'{' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.bytes.get(self.pos) == Some(&b'}') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_ws();
+                    self.pos = scan_json_string_end(self.bytes, self.pos)
+                        .map_err(|_| Self::err("invalid object key in metadata"))?;
+                    self.expect_byte(b':')?;
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.bytes.get(self.pos) {
+                        Some(&b',') => self.pos += 1,
+                        Some(&b'}') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return Err(Self::err("malformed object in metadata")),
+                    }
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.bytes.get(self.pos) == Some(&b']') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.bytes.get(self.pos) {
+                        Some(&b',') => self.pos += 1,
+                        Some(&b']') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return Err(Self::err("malformed array in metadata")),
+                    }
+                }
+            }
+            _ => {
+                while let Some(&c) = self.bytes.get(self.pos) {
+                    if c == b',' || c == b'}' || c == b']' || c.is_ascii_whitespace() {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn parse_symbol_abi_entry(&mut self) -> Result<AdmittedSymbolAbi, DogfoodRuntimeError> {
+        self.expect_byte(b'{')?;
+        let mut abi_kind: Option<String> = None;
+        let mut min_buf0_len: Option<usize> = None;
+        let mut min_buf1_len: Option<usize> = None;
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            return Err(Self::err("empty symbol_abis entry"));
+        }
+        loop {
+            let key = self.parse_plain_string()?;
+            self.expect_byte(b':')?;
+            match key.as_str() {
+                "abi" => {
+                    if abi_kind.replace(self.parse_plain_string()?).is_some() {
+                        return Err(Self::err("duplicate `abi` key in symbol_abis entry"));
+                    }
+                }
+                "min_buf0_len" => {
+                    if min_buf0_len.replace(self.parse_usize_pos()?).is_some() {
+                        return Err(Self::err(
+                            "duplicate `min_buf0_len` key in symbol_abis entry",
+                        ));
+                    }
+                }
+                "min_buf1_len" => {
+                    if min_buf1_len.replace(self.parse_usize_pos()?).is_some() {
+                        return Err(Self::err(
+                            "duplicate `min_buf1_len` key in symbol_abis entry",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(Self::err(format!(
+                        "unknown key `{key}` in symbol_abis entry"
+                    )))
+                }
+            }
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => self.pos += 1,
+                Some(&b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err(Self::err("malformed symbol_abis entry")),
+            }
+        }
+        match (abi_kind.as_deref(), min_buf0_len, min_buf1_len) {
+            (Some("scalar6"), None, None) => Ok(AdmittedSymbolAbi::Scalar6),
+            (Some("store_world_ro0"), Some(b0), Some(b1)) => Ok(AdmittedSymbolAbi::StoreWorldRo0 {
+                min_buf0_len: b0,
+                min_buf1_len: b1,
+            }),
+            (Some("store_world_rw"), Some(b0), Some(b1)) => Ok(AdmittedSymbolAbi::StoreWorldRw {
+                min_buf0_len: b0,
+                min_buf1_len: b1,
+            }),
+            _ => Err(Self::err(
+                "invalid symbol_abis entry (kind or buffer bounds mismatch)",
+            )),
+        }
+    }
+
+    fn parse_symbol_abis_map(
+        &mut self,
+    ) -> Result<BTreeMap<String, AdmittedSymbolAbi>, DogfoodRuntimeError> {
+        self.expect_byte(b'{')?;
+        let mut out = BTreeMap::new();
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            return Ok(out);
+        }
+        loop {
+            let sym = self.parse_plain_string()?;
+            self.expect_byte(b':')?;
+            let abi = self.parse_symbol_abi_entry()?;
+            if out.insert(sym, abi).is_some() {
+                return Err(Self::err("duplicate symbol in symbol_abis metadata"));
+            }
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => self.pos += 1,
+                Some(&b'}') => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                _ => return Err(Self::err("malformed symbol_abis map")),
+            }
+        }
+    }
+}
+
+fn parse_symbol_abis_from_metadata(
+    meta_bytes: &[u8],
+) -> Result<BTreeMap<String, AdmittedSymbolAbi>, DogfoodRuntimeError> {
+    if meta_bytes.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    validate_strict_json_document(meta_bytes, STRICT_JSON_MAX_DEPTH)
+        .map_err(|_| MetaJsonCursor::err("metadata is not valid strict JSON"))?;
+    let mut cur = MetaJsonCursor {
+        bytes: meta_bytes,
+        pos: 0,
+    };
+    cur.skip_ws();
+    if cur.bytes.get(cur.pos) != Some(&b'{') {
+        return Ok(BTreeMap::new());
+    }
+    cur.pos += 1;
+    cur.skip_ws();
+    if cur.bytes.get(cur.pos) == Some(&b'}') {
+        return Ok(BTreeMap::new());
+    }
+    let mut abis: Option<BTreeMap<String, AdmittedSymbolAbi>> = None;
+    loop {
+        cur.skip_ws();
+        let key_start = cur.pos;
+        let key_end = scan_json_string_end(cur.bytes, key_start)
+            .map_err(|_| MetaJsonCursor::err("invalid top-level metadata key"))?;
+        cur.pos = key_end;
+        let key_inner = &cur.bytes[key_start + 1..key_end - 1];
+        cur.expect_byte(b':')?;
+        if key_inner == b"symbol_abis" {
+            let map = cur.parse_symbol_abis_map()?;
+            if abis.replace(map).is_some() {
+                return Err(MetaJsonCursor::err(
+                    "duplicate `symbol_abis` key in metadata",
+                ));
+            }
+        } else {
+            cur.skip_value(1)?;
+        }
+        cur.skip_ws();
+        match cur.bytes.get(cur.pos) {
+            Some(&b',') => cur.pos += 1,
+            Some(&b'}') => break,
+            _ => return Err(MetaJsonCursor::err("malformed top-level metadata JSON")),
+        }
+    }
+    Ok(abis.unwrap_or_default())
+}
+
+fn derive_symbol_abi(
+    symbol_name: &str,
+    target_root: &str,
+    declared_abis: &BTreeMap<String, AdmittedSymbolAbi>,
+) -> AdmittedSymbolAbi {
+    if let Some(&abi) = declared_abis.get(symbol_name) {
+        return abi;
+    }
+    if target_root == "NobleCodeBind.x86_code_returns_zero"
+        || target_root == "NobleCodeBind.a64_code_returns_zero"
+    {
+        return AdmittedSymbolAbi::Scalar6;
+    }
+    AdmittedSymbolAbi::Unspecified
 }
 
 /// Live OS-W^X sealed native `.npkg` v3 execution runtime for admitted StoreWorld 4-arg kernels.
@@ -74,6 +393,10 @@ pub struct AdmittedStoreWorldRuntime {
     exec_text_blake3: [u8; 32],
     npkg_blake3: [u8; 32],
     replayed_symbol_count: usize,
+    delta_checked_decls: u32,
+    delta_checked_theorems: u32,
+    delta_checked_defs: u32,
+    steps_used: u64,
     semantics_class: ProofSemanticsClass,
 }
 
@@ -183,6 +506,7 @@ impl AdmittedStoreWorldRuntime {
             )
         })?;
 
+        let declared_abis = parse_symbol_abis_from_metadata(structure.metadata_slice())?;
         let flat_syms = structure.symbols();
         let mut symbols = BTreeMap::new();
         for entry in structure.proof_entries() {
@@ -227,6 +551,7 @@ impl AdmittedStoreWorldRuntime {
                     ),
                 ));
             }
+            let abi = derive_symbol_abi(entry.symbol_name(), entry.target_root(), &declared_abis);
             symbols.insert(
                 entry.symbol_name().to_string(),
                 AdmittedSymbolInfo {
@@ -236,6 +561,7 @@ impl AdmittedStoreWorldRuntime {
                     stack_bound_bytes: entry.stack_bound_bytes(),
                     spec_id: *entry.spec_id(),
                     artifact_blake3: *entry.artifact_blake3(),
+                    abi,
                 },
             );
         }
@@ -245,6 +571,21 @@ impl AdmittedStoreWorldRuntime {
                 E_NPKG_V3_EXEC_ARCH_ABSENT,
                 "admitted .npkg v3 contains zero host-ISA symbols",
             ));
+        }
+
+        let mut delta_checked_decls: u32 = 0;
+        let mut delta_checked_theorems: u32 = 0;
+        let mut delta_checked_defs: u32 = 0;
+        let mut steps_used: u64 = 0;
+        for rec in view.replayed_symbols() {
+            let rep = rec.kernel_report();
+            delta_checked_decls = delta_checked_decls
+                .saturating_add(u32::try_from(rep.delta_checked_decls()).unwrap_or(u32::MAX));
+            delta_checked_theorems = delta_checked_theorems
+                .saturating_add(u32::try_from(rep.delta_checked_theorems()).unwrap_or(u32::MAX));
+            delta_checked_defs = delta_checked_defs
+                .saturating_add(u32::try_from(rep.delta_checked_defs()).unwrap_or(u32::MAX));
+            steps_used = steps_used.saturating_add(rep.steps_used());
         }
 
         let page_aligned_min = exec_bytes
@@ -272,6 +613,10 @@ impl AdmittedStoreWorldRuntime {
             exec_text_blake3,
             npkg_blake3,
             replayed_symbol_count,
+            delta_checked_decls,
+            delta_checked_theorems,
+            delta_checked_defs,
+            steps_used,
             semantics_class,
         })
     }
@@ -458,6 +803,99 @@ impl AdmittedStoreWorldRuntime {
         Ok(func(a0, a1, a2, a3, a4, a5))
     }
 
+    /// Invoke an admitted pure-scalar (zero-pointer) symbol taking up to 6 `i64` arguments,
+    /// enforcing that the symbol's verified ABI is `AdmittedSymbolAbi::Scalar6`.
+    pub fn call_symbol_scalar6_checked(
+        &self,
+        symbol: &str,
+        a0: i64,
+        a1: i64,
+        a2: i64,
+        a3: i64,
+        a4: i64,
+        a5: i64,
+    ) -> Result<i64, DogfoodRuntimeError> {
+        let info = self.lookup_symbol(symbol)?;
+        if !matches!(info.abi, AdmittedSymbolAbi::Scalar6) {
+            return Err(DogfoodRuntimeError::new(
+                E_DOGFOOD_ABI_MISMATCH,
+                format!("symbol `{symbol}` does not have verified Scalar6 ABI"),
+            ));
+        }
+        // SAFETY: `info.abi == AdmittedSymbolAbi::Scalar6` was verified at admission time.
+        unsafe { self.call_symbol_scalar_6arg(symbol, a0, a1, a2, a3, a4, a5) }
+    }
+
+    /// Invoke an admitted StoreWorld 4-arg symbol `(ro_buf0, rw_buf1, arg2, arg3)` from raw FFI
+    /// pointers, enforcing `AdmittedSymbolAbi::StoreWorldRo0 { min_buf0_len, min_buf1_len }`,
+    /// checked non-overlap of `[buf0_ptr, buf0_ptr + buf0_len)` and `[buf1_ptr, buf1_ptr + buf1_len)`
+    /// (zero Rust `&[u8]`/`&mut [u8]` aliasing UB), and minimum `@pre` byte-length bounds.
+    ///
+    /// # Safety
+    /// Caller guarantees `[buf0_ptr, buf0_ptr + buf0_len)` is readable and
+    /// `[buf1_ptr, buf1_ptr + buf1_len)` is writable for the duration of the call.
+    pub unsafe fn call_symbol_ro0_checked_raw(
+        &self,
+        symbol: &str,
+        buf0_ptr: *const u8,
+        buf0_len: usize,
+        buf1_ptr: *mut u8,
+        buf1_len: usize,
+        arg2: i64,
+        arg3: i64,
+    ) -> Result<i64, DogfoodRuntimeError> {
+        let info = self.lookup_symbol(symbol)?;
+        let AdmittedSymbolAbi::StoreWorldRo0 {
+            min_buf0_len,
+            min_buf1_len,
+        } = info.abi
+        else {
+            return Err(DogfoodRuntimeError::new(
+                E_DOGFOOD_ABI_MISMATCH,
+                format!("symbol `{symbol}` does not have verified StoreWorldRo0 ABI"),
+            ));
+        };
+        if buf0_ptr.is_null() || buf1_ptr.is_null() || buf0_len == 0 || buf1_len == 0 {
+            return Err(DogfoodRuntimeError::new(
+                E_DOGFOOD_EMPTY_BUFFER,
+                "StoreWorldRo0 buffers must be non-null and non-empty",
+            ));
+        }
+        if buf0_len < min_buf0_len || buf1_len < min_buf1_len {
+            return Err(DogfoodRuntimeError::new(
+                E_DOGFOOD_BUFFER_TOO_SMALL,
+                format!(
+                    "symbol `{symbol}` requires buf0 >= {min_buf0_len} B and buf1 >= {min_buf1_len} B (got {buf0_len}, {buf1_len})"
+                ),
+            ));
+        }
+        let b0_start = buf0_ptr as usize;
+        let b0_end = b0_start.checked_add(buf0_len).ok_or_else(|| {
+            DogfoodRuntimeError::new(E_DOGFOOD_BUFFER_OVERLAP, "buf0 address range overflow")
+        })?;
+        let b1_start = buf1_ptr as usize;
+        let b1_end = b1_start.checked_add(buf1_len).ok_or_else(|| {
+            DogfoodRuntimeError::new(E_DOGFOOD_BUFFER_OVERLAP, "buf1 address range overflow")
+        })?;
+        if b0_start < b1_end && b1_start < b0_end {
+            return Err(DogfoodRuntimeError::new(
+                E_DOGFOOD_BUFFER_OVERLAP,
+                format!(
+                    "symbol `{symbol}` buf0 [0x{b0_start:x}..0x{b0_end:x}) overlaps buf1 [0x{b1_start:x}..0x{b1_end:x})"
+                ),
+            ));
+        }
+        let fn_ptr = self
+            .exec_port
+            .sealed_entry_ptr(&self.sealed, info.exec_offset)
+            .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))?;
+        // SAFETY: `self.sealed` was admitted via `verify_npkg_v3_and_admit`, sealed RX with
+        // I-cache coherency barrier, ABI and `@pre` lengths match, and buffers are disjoint.
+        let func: extern "C" fn(*const u8, *mut u8, i64, i64) -> i64 =
+            unsafe { core::mem::transmute(fn_ptr) };
+        Ok(func(buf0_ptr, buf1_ptr, arg2, arg3))
+    }
+
     /// Irreversibly revoke the sealed RX pages to `PROT_NONE` guard pages.
     pub fn revoke_rx(&mut self) -> Result<(), DogfoodRuntimeError> {
         self.exec_port
@@ -479,6 +917,22 @@ impl AdmittedStoreWorldRuntime {
 
     pub const fn replayed_symbol_count(&self) -> usize {
         self.replayed_symbol_count
+    }
+
+    pub const fn delta_checked_decls(&self) -> u32 {
+        self.delta_checked_decls
+    }
+
+    pub const fn delta_checked_theorems(&self) -> u32 {
+        self.delta_checked_theorems
+    }
+
+    pub const fn delta_checked_defs(&self) -> u32 {
+        self.delta_checked_defs
+    }
+
+    pub const fn steps_used(&self) -> u64 {
+        self.steps_used
     }
 
     pub fn symbol_info(&self, name: &str) -> Option<&AdmittedSymbolInfo> {

@@ -842,7 +842,7 @@ pub unsafe extern "C" fn noble_verify_abi_admit_npkg_v3_minimal(
 mod admitted_open_v3 {
     use core::mem::size_of;
     use core::ptr;
-    use core::slice;
+    use std::sync::{Mutex, OnceLock};
 
     use noble_pcc_elf_core::tcb_parsers::strict_json_core::{
         parse_strict_u64_decimal, scan_json_string_end, skip_json_ws,
@@ -862,7 +862,9 @@ mod admitted_open_v3 {
 
     use crate::admit_minimal_bridge::borrow_strict_required_bytes;
     use crate::dogfood_runtime::{
-        AdmittedStoreWorldRuntime, E_DOGFOOD_SYMBOL_OOB, E_DOGFOOD_UNKNOWN_SYMBOL,
+        AdmittedStoreWorldRuntime, E_DOGFOOD_ABI_MISMATCH, E_DOGFOOD_BUFFER_OVERLAP,
+        E_DOGFOOD_BUFFER_TOO_SMALL, E_DOGFOOD_EMPTY_BUFFER, E_DOGFOOD_SYMBOL_OOB,
+        E_DOGFOOD_UNKNOWN_SYMBOL,
     };
     use crate::stdlib_cabi::{
         NobleStdlibExpectedStmtDesc, STDLIB_MAX_EXPECTED_STMTS, STDLIB_MAX_STMT_JSON_BYTES,
@@ -876,10 +878,92 @@ mod admitted_open_v3 {
     const MAX_ADMIT_CODE_DEF_BYTES: usize = 1024;
     const MAX_ADMIT_EXEC_POOL_BYTES: usize = 16 * 1024 * 1024;
     const MAX_CALL_IO_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_ADMITTED_HANDLES: usize = 1024;
 
-    /// Opaque C-ABI handle owning a Gate 17 admitted and OS-W^X RX-sealed `.npkg` v3 runtime.
-    pub struct NobleAdmittedHandle {
-        runtime: AdmittedStoreWorldRuntime,
+    /// Generational `u64` handle ID (`slot_index | (generation << 32)`, `0` = invalid)
+    /// referencing a Gate 17 admitted and OS-W^X RX-sealed `.npkg` v3 runtime.
+    pub type NobleAdmittedHandle = u64;
+    pub const NOBLE_ADMITTED_HANDLE_INVALID: NobleAdmittedHandle = 0;
+
+    struct HandleSlot {
+        generation: u32,
+        runtime: Option<AdmittedStoreWorldRuntime>,
+    }
+
+    struct AdmittedHandleTable {
+        slots: Vec<HandleSlot>,
+    }
+
+    impl AdmittedHandleTable {
+        const fn new() -> Self {
+            Self { slots: Vec::new() }
+        }
+
+        fn decode(handle: NobleAdmittedHandle) -> Result<(usize, u32), AbiStatus> {
+            if handle == NOBLE_ADMITTED_HANDLE_INVALID {
+                return Err(AbiStatus::InvalidArg);
+            }
+            let slot_idx = (handle & 0xFFFF_FFFF) as usize;
+            let gen = (handle >> 32) as u32;
+            if gen == 0 || slot_idx >= MAX_ADMITTED_HANDLES {
+                return Err(AbiStatus::InvalidArg);
+            }
+            Ok((slot_idx, gen))
+        }
+
+        fn insert(
+            &mut self,
+            runtime: AdmittedStoreWorldRuntime,
+        ) -> Result<NobleAdmittedHandle, (AbiStatus, AdmittedStoreWorldRuntime)> {
+            for (idx, slot) in self.slots.iter_mut().enumerate() {
+                if slot.runtime.is_none() && slot.generation != u32::MAX {
+                    slot.runtime = Some(runtime);
+                    let id = (u64::from(slot.generation) << 32) | u64::from(idx as u32);
+                    return Ok(id);
+                }
+            }
+            if self.slots.len() >= MAX_ADMITTED_HANDLES {
+                return Err((AbiStatus::LenOverflow, runtime));
+            }
+            let idx = self.slots.len();
+            self.slots.push(HandleSlot {
+                generation: 1,
+                runtime: Some(runtime),
+            });
+            Ok((1u64 << 32) | u64::from(idx as u32))
+        }
+
+        fn get(
+            &self,
+            handle: NobleAdmittedHandle,
+        ) -> Result<&AdmittedStoreWorldRuntime, AbiStatus> {
+            let (slot_idx, gen) = Self::decode(handle)?;
+            let slot = self.slots.get(slot_idx).ok_or(AbiStatus::InvalidArg)?;
+            if slot.generation != gen {
+                return Err(AbiStatus::InvalidArg);
+            }
+            slot.runtime.as_ref().ok_or(AbiStatus::InvalidArg)
+        }
+
+        fn remove(
+            &mut self,
+            handle: NobleAdmittedHandle,
+        ) -> Result<AdmittedStoreWorldRuntime, AbiStatus> {
+            let (slot_idx, gen) = Self::decode(handle)?;
+            let slot = self.slots.get_mut(slot_idx).ok_or(AbiStatus::InvalidArg)?;
+            if slot.generation != gen {
+                return Err(AbiStatus::InvalidArg);
+            }
+            let runtime = slot.runtime.take().ok_or(AbiStatus::InvalidArg)?;
+            // Monotonically advance generation (saturating at u32::MAX to retire slot forever).
+            slot.generation = slot.generation.saturating_add(1);
+            Ok(runtime)
+        }
+    }
+
+    fn handle_table() -> &'static Mutex<AdmittedHandleTable> {
+        static TABLE: OnceLock<Mutex<AdmittedHandleTable>> = OnceLock::new();
+        TABLE.get_or_init(|| Mutex::new(AdmittedHandleTable::new()))
     }
 
     struct StmtJsonCursor<'a> {
@@ -1223,6 +1307,10 @@ mod admitted_open_v3 {
             E_NPKG_V3_LMS_SIGNATURE_INVALID => AbiStatus::NpkgLmsSignatureInvalid,
             E_DOGFOOD_UNKNOWN_SYMBOL => AbiStatus::NpkgBadSymbol,
             E_DOGFOOD_SYMBOL_OOB => AbiStatus::NpkgSectionOob,
+            E_DOGFOOD_ABI_MISMATCH | E_DOGFOOD_BUFFER_TOO_SMALL | E_DOGFOOD_EMPTY_BUFFER => {
+                AbiStatus::InvalidArg
+            }
+            E_DOGFOOD_BUFFER_OVERLAP => AbiStatus::NpkgOverlap,
             _ => AbiStatus::Nld1KernelRejected,
         }
     }
@@ -1258,16 +1346,16 @@ mod admitted_open_v3 {
         lms_pubkey_len: usize,
         lms_sig_ptr: *const u8,
         lms_sig_len: usize,
-        out_handle: *mut *mut NobleAdmittedHandle,
+        out_handle: *mut NobleAdmittedHandle,
         out_summary: *mut NobleNpkgNld1VerifyOut,
     ) -> i32 {
         run_abi_boundary(|| {
             if out_handle.is_null() {
                 return Err(AbiStatus::NullArg);
             }
-            check_ptr_range(out_handle as usize, size_of::<*mut NobleAdmittedHandle>())?;
+            check_ptr_range(out_handle as usize, size_of::<NobleAdmittedHandle>())?;
             unsafe {
-                ptr::write_unaligned(out_handle, ptr::null_mut());
+                ptr::write_unaligned(out_handle, NOBLE_ADMITTED_HANDLE_INVALID);
             }
             if !out_summary.is_null() {
                 unsafe {
@@ -1466,7 +1554,7 @@ mod admitted_open_v3 {
                 limits: KernelCheckLimits::default_nostd(),
             };
 
-            let runtime = AdmittedStoreWorldRuntime::admit_and_seal_npkg_v3(
+            let mut runtime = AdmittedStoreWorldRuntime::admit_and_seal_npkg_v3(
                 npkg_bytes,
                 &auth,
                 &policy,
@@ -1474,23 +1562,39 @@ mod admitted_open_v3 {
             )
             .map_err(|e| map_dogfood_code_to_abi(e.code))?;
 
-            let st = verify_npkg_v3_structural_bytes(npkg_bytes)
-                .map_err(|e| map_npkg_v3_err_to_abi(e.kind))?;
+            let st = match verify_npkg_v3_structural_bytes(npkg_bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = runtime.revoke_rx();
+                    return Err(map_npkg_v3_err_to_abi(e.kind));
+                }
+            };
+            let sym_count = match u32::try_from(runtime.replayed_symbol_count()) {
+                Ok(v) => v,
+                Err(_) => {
+                    let _ = runtime.revoke_rx();
+                    return Err(AbiStatus::LenOverflow);
+                }
+            };
+            let base_decl_count = match u32::try_from(checkpoint.base_decl_count()) {
+                Ok(v) => v,
+                Err(_) => {
+                    let _ = runtime.revoke_rx();
+                    return Err(AbiStatus::LenOverflow);
+                }
+            };
             let summary = NobleNpkgNld1VerifyOut {
                 admitted: 1,
                 npkg_version: st.version(),
                 npkg_flags: st.flags(),
-                sym_count: u32::try_from(runtime.replayed_symbol_count())
-                    .map_err(|_| AbiStatus::LenOverflow)?,
-                base_decl_count: u32::try_from(checkpoint.base_decl_count())
-                    .map_err(|_| AbiStatus::LenOverflow)?,
-                delta_checked_decls: 0,
-                delta_checked_theorems: u32::try_from(runtime.replayed_symbol_count())
-                    .map_err(|_| AbiStatus::LenOverflow)?,
-                delta_checked_defs: 0,
+                sym_count,
+                base_decl_count,
+                delta_checked_decls: runtime.delta_checked_decls(),
+                delta_checked_theorems: runtime.delta_checked_theorems(),
+                delta_checked_defs: runtime.delta_checked_defs(),
                 exec_text_off: st.exec_text_off(),
                 exec_text_len: st.exec_text_len(),
-                steps_used: 0,
+                steps_used: runtime.steps_used(),
                 delta_wire_bytes: st.proof_table_len(),
                 spec_id: *st.spec_id(),
                 contract_id: *st.contract_id(),
@@ -1500,21 +1604,37 @@ mod admitted_open_v3 {
                 base_closure_blake3: checkpoint.closure_blake3(),
                 delta_payload_blake3: *st.proof_table_blake3(),
             };
-            unsafe {
-                write_optional_out(out_summary, summary)?;
+            if let Err(err) = unsafe { write_optional_out(out_summary, summary) } {
+                let _ = runtime.revoke_rx();
+                return Err(err);
             }
-            let boxed = Box::new(NobleAdmittedHandle { runtime });
+            let handle_id = {
+                let mut tbl = match handle_table().lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        let _ = runtime.revoke_rx();
+                        return Err(AbiStatus::InternalPanic);
+                    }
+                };
+                match tbl.insert(runtime) {
+                    Ok(id) => id,
+                    Err((status, mut rt)) => {
+                        let _ = rt.revoke_rx();
+                        return Err(status);
+                    }
+                }
+            };
             unsafe {
-                ptr::write_unaligned(out_handle, Box::into_raw(boxed));
+                ptr::write_unaligned(out_handle, handle_id);
             }
             Ok(())
         })
     }
 
-    /// Look up an admitted host-ISA symbol inside a [`NobleAdmittedHandle`].
+    /// Look up an admitted host-ISA symbol inside a generational [`NobleAdmittedHandle`].
     #[no_mangle]
     pub unsafe extern "C" fn noble_npkg_admitted_lookup_v3(
-        handle: *const NobleAdmittedHandle,
+        handle: NobleAdmittedHandle,
         sym_ptr: *const u8,
         sym_len: usize,
         out_exec_offset: *mut usize,
@@ -1522,9 +1642,6 @@ mod admitted_open_v3 {
         out_stack_bound: *mut u32,
     ) -> i32 {
         run_abi_boundary(|| {
-            if handle.is_null() {
-                return Err(AbiStatus::NullArg);
-            }
             let sym_raw = unsafe {
                 borrow_strict_required_bytes(
                     sym_ptr,
@@ -1534,24 +1651,31 @@ mod admitted_open_v3 {
                 )
             }?;
             let sym_name = core::str::from_utf8(sym_raw).map_err(|_| AbiStatus::InvalidArg)?;
-            let h = unsafe { &*handle };
-            let info = h
-                .runtime
+            let tbl = handle_table()
+                .lock()
+                .map_err(|_| AbiStatus::InternalPanic)?;
+            let runtime = tbl.get(handle)?;
+            let info = runtime
                 .symbol_info(sym_name)
                 .ok_or(AbiStatus::NpkgBadSymbol)?;
+            let exec_offset = info.exec_offset;
+            let size_bytes = info.size_bytes;
+            let stack_bound_bytes = info.stack_bound_bytes;
+            drop(tbl);
             unsafe {
-                write_optional_out(out_exec_offset, info.exec_offset)?;
-                write_optional_out(out_size_bytes, info.size_bytes)?;
-                write_optional_out(out_stack_bound, info.stack_bound_bytes)?;
+                write_optional_out(out_exec_offset, exec_offset)?;
+                write_optional_out(out_size_bytes, size_bytes)?;
+                write_optional_out(out_stack_bound, stack_bound_bytes)?;
             }
             Ok(())
         })
     }
 
-    /// Invoke an admitted zero-pointer scalar symbol (up to 6 `i64` args) inside a [`NobleAdmittedHandle`].
+    /// Invoke an admitted zero-pointer scalar symbol (up to 6 `i64` args) inside a generational
+    /// [`NobleAdmittedHandle`], refusing non-`Scalar6` symbols fail-closed.
     #[no_mangle]
     pub unsafe extern "C" fn noble_npkg_admitted_call_scalar6_v3(
-        handle: *const NobleAdmittedHandle,
+        handle: NobleAdmittedHandle,
         sym_ptr: *const u8,
         sym_len: usize,
         a0: i64,
@@ -1563,7 +1687,7 @@ mod admitted_open_v3 {
         out_ret: *mut i64,
     ) -> i32 {
         run_abi_boundary(|| {
-            if handle.is_null() || out_ret.is_null() {
+            if out_ret.is_null() {
                 return Err(AbiStatus::NullArg);
             }
             let sym_raw = unsafe {
@@ -1575,12 +1699,14 @@ mod admitted_open_v3 {
                 )
             }?;
             let sym_name = core::str::from_utf8(sym_raw).map_err(|_| AbiStatus::InvalidArg)?;
-            let h = unsafe { &*handle };
-            let ret = unsafe {
-                h.runtime
-                    .call_symbol_scalar_6arg(sym_name, a0, a1, a2, a3, a4, a5)
-            }
-            .map_err(|e| map_dogfood_code_to_abi(e.code))?;
+            let tbl = handle_table()
+                .lock()
+                .map_err(|_| AbiStatus::InternalPanic)?;
+            let runtime = tbl.get(handle)?;
+            let ret = runtime
+                .call_symbol_scalar6_checked(sym_name, a0, a1, a2, a3, a4, a5)
+                .map_err(|e| map_dogfood_code_to_abi(e.code))?;
+            drop(tbl);
             unsafe {
                 write_optional_out(out_ret, ret)?;
             }
@@ -1588,10 +1714,12 @@ mod admitted_open_v3 {
         })
     }
 
-    /// Invoke an admitted StoreWorld 4-arg symbol `(ro_buf0, rw_buf1, arg2, arg3)`.
+    /// Invoke an admitted StoreWorld 4-arg symbol `(ro_buf0, rw_buf1, arg2, arg3)` inside a
+    /// generational [`NobleAdmittedHandle`], enforcing `StoreWorldRo0` ABI, checked non-overlap
+    /// (zero Rust `&[u8]`/`&mut [u8]` aliasing UB), and `@pre` minimum buffer lengths.
     #[no_mangle]
     pub unsafe extern "C" fn noble_npkg_admitted_call_ro0_v3(
-        handle: *const NobleAdmittedHandle,
+        handle: NobleAdmittedHandle,
         sym_ptr: *const u8,
         sym_len: usize,
         buf0_ptr: *const u8,
@@ -1603,12 +1731,16 @@ mod admitted_open_v3 {
         out_ret: *mut i64,
     ) -> i32 {
         run_abi_boundary(|| {
-            if handle.is_null() || out_ret.is_null() || buf1_ptr.is_null() {
+            if out_ret.is_null() || buf0_ptr.is_null() || buf1_ptr.is_null() {
                 return Err(AbiStatus::NullArg);
             }
-            if buf1_len == 0 || buf1_len > MAX_CALL_IO_BYTES {
+            if buf0_len == 0 || buf1_len == 0 {
                 return Err(AbiStatus::InvalidArg);
             }
+            if buf0_len > MAX_CALL_IO_BYTES || buf1_len > MAX_CALL_IO_BYTES {
+                return Err(AbiStatus::LenOverflow);
+            }
+            check_ptr_range(buf0_ptr as usize, buf0_len)?;
             check_ptr_range(buf1_ptr as usize, buf1_len)?;
             let sym_raw = unsafe {
                 borrow_strict_required_bytes(
@@ -1619,18 +1751,17 @@ mod admitted_open_v3 {
                 )
             }?;
             let sym_name = core::str::from_utf8(sym_raw).map_err(|_| AbiStatus::InvalidArg)?;
-            let buf0 = unsafe {
-                borrow_strict_required_bytes(
-                    buf0_ptr,
-                    buf0_len,
-                    MAX_CALL_IO_BYTES,
-                    AbiStatus::LenOverflow,
+            let tbl = handle_table()
+                .lock()
+                .map_err(|_| AbiStatus::InternalPanic)?;
+            let runtime = tbl.get(handle)?;
+            let ret = unsafe {
+                runtime.call_symbol_ro0_checked_raw(
+                    sym_name, buf0_ptr, buf0_len, buf1_ptr, buf1_len, arg2, arg3,
                 )
-            }?;
-            let buf1 = unsafe { slice::from_raw_parts_mut(buf1_ptr, buf1_len) };
-            let h = unsafe { &*handle };
-            let ret = unsafe { h.runtime.call_symbol_ro0(sym_name, buf0, buf1, arg2, arg3) }
-                .map_err(|e| map_dogfood_code_to_abi(e.code))?;
+            }
+            .map_err(|e| map_dogfood_code_to_abi(e.code))?;
+            drop(tbl);
             unsafe {
                 write_optional_out(out_ret, ret)?;
             }
@@ -1638,19 +1769,20 @@ mod admitted_open_v3 {
         })
     }
 
-    /// Irreversibly revoke RX pages to `PROT_NONE` and free a [`NobleAdmittedHandle`].
+    /// Irreversibly revoke RX pages to `PROT_NONE` and retire a generational [`NobleAdmittedHandle`].
     #[no_mangle]
-    pub unsafe extern "C" fn noble_npkg_admitted_close_v3(handle: *mut NobleAdmittedHandle) -> i32 {
+    pub unsafe extern "C" fn noble_npkg_admitted_close_v3(handle: NobleAdmittedHandle) -> i32 {
         run_abi_boundary(|| {
-            if handle.is_null() {
-                return Err(AbiStatus::NullArg);
-            }
-            let mut boxed = unsafe { Box::from_raw(handle) };
-            boxed
-                .runtime
+            let mut runtime = {
+                let mut tbl = handle_table()
+                    .lock()
+                    .map_err(|_| AbiStatus::InternalPanic)?;
+                tbl.remove(handle)?
+            };
+            runtime
                 .revoke_rx()
                 .map_err(|e| map_dogfood_code_to_abi(e.code))?;
-            drop(boxed);
+            drop(runtime);
             Ok(())
         })
     }
@@ -1660,5 +1792,5 @@ mod admitted_open_v3 {
 pub use admitted_open_v3::{
     noble_npkg_admitted_call_ro0_v3, noble_npkg_admitted_call_scalar6_v3,
     noble_npkg_admitted_close_v3, noble_npkg_admitted_lookup_v3, noble_npkg_open_admitted_v3,
-    NobleAdmittedHandle,
+    NobleAdmittedHandle, NOBLE_ADMITTED_HANDLE_INVALID,
 };

@@ -706,5 +706,21 @@ func TestOpenAdmittedAndAdmitNpkgV3FailClosedGuards(t *testing.T) {
 			LibPath:      libPath,
 		})
 		assertCode("live ABI rejects legacy v2 in AdmitNpkgV3", err, "E_NPKG_LEGACY_UNREPLAYED_RETIRED")
+
+		// Forged generational u64 handle MUST fail closed cleanly through the live C-ABI table.
+		abiHandle, abiErr := loadVerifiedAbiHandle(libPath)
+		if abiErr != nil {
+			t.Fatalf("loadVerifiedAbiHandle failed: %v", abiErr)
+		}
+		forged := &AdmittedNpkgHandle{
+			abi:      abiHandle,
+			handleID: 0xdeadbeefcafebabe,
+		}
+		_, err = forged.LookupSymbol("zero_fn")
+		assertCode("forged handle lookup rejected", err, "E_ABI_INVALID_ARG")
+		_, err = forged.CallScalar6("zero_fn", 0, 0, 0, 0, 0, 0)
+		assertCode("forged handle call rejected", err, "E_ABI_INVALID_ARG")
+		err = forged.Close()
+		assertCode("forged handle close rejected", err, "E_ABI_INVALID_ARG")
 	}
 }

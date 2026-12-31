@@ -2208,7 +2208,7 @@ function openVerifiedAbiLib(libPath: string) {
     },
     noble_npkg_admitted_lookup_v3: {
       args: [
-        FFIType.ptr,
+        FFIType.u64,
         FFIType.ptr,
         FFIType.u64,
         FFIType.ptr,
@@ -2219,7 +2219,7 @@ function openVerifiedAbiLib(libPath: string) {
     },
     noble_npkg_admitted_call_scalar6_v3: {
       args: [
-        FFIType.ptr,
+        FFIType.u64,
         FFIType.ptr,
         FFIType.u64,
         FFIType.i64,
@@ -2233,7 +2233,7 @@ function openVerifiedAbiLib(libPath: string) {
       returns: FFIType.i32,
     },
     noble_npkg_admitted_close_v3: {
-      args: [FFIType.ptr],
+      args: [FFIType.u64],
       returns: FFIType.i32,
     },
     noble_verify_single_container_magic_abi: {
@@ -2674,28 +2674,43 @@ export interface AdmittedSymbolMetadata {
   stackBoundBytes: number;
 }
 
+const HANDLE_TOKEN = Symbol("AdmittedNpkgHandle");
+
 /**
  * Live OS-W^X RX-sealed `.npkg` v3 handle managed exclusively inside `libnoble_verify_abi`
  * (`noble_npkg_open_admitted_v3`). Zero executable memory mapping occurs in TypeScript.
  */
 export class AdmittedNpkgHandle {
   private readonly lib: ReturnType<typeof getVerifiedAbiLib>;
-  private handlePtr: bigint;
+  private handleId: bigint;
   private closed = false;
   readonly summary: VerifiedAbiNpkgNld1Summary;
 
   constructor(
+    token: symbol,
     lib: ReturnType<typeof getVerifiedAbiLib>,
-    handlePtr: bigint,
+    handleId: bigint,
     summary: VerifiedAbiNpkgNld1Summary
   ) {
+    if (token !== HANDLE_TOKEN) {
+      throw new NpkgError(
+        "E_ADMITTED_HANDLE_FORGED",
+        "AdmittedNpkgHandle can only be constructed by openAdmittedNpkg"
+      );
+    }
+    if (handleId === 0n) {
+      throw new NpkgError(
+        "E_ABI_INVALID_ARG",
+        "AdmittedNpkgHandle requires a non-zero generational handle ID"
+      );
+    }
     this.lib = lib;
-    this.handlePtr = handlePtr;
+    this.handleId = handleId;
     this.summary = summary;
   }
 
   lookupSymbol(symbolName: string): AdmittedSymbolMetadata {
-    if (this.closed || this.handlePtr === 0n) {
+    if (this.closed || this.handleId === 0n) {
       throw new NpkgError("E_ADMITTED_HANDLE_CLOSED", "admitted handle is closed");
     }
     if (!symbolName) {
@@ -2706,7 +2721,7 @@ export class AdmittedNpkgHandle {
     const sizeBuf = new BigUint64Array(1);
     const stackBuf = new Uint32Array(1);
     const rc = this.lib.symbols.noble_npkg_admitted_lookup_v3(
-      Number(this.handlePtr),
+      this.handleId,
       ptr(symBuf),
       BigInt(symBuf.length),
       ptr(offBuf),
@@ -2735,7 +2750,7 @@ export class AdmittedNpkgHandle {
     a4 = 0n,
     a5 = 0n
   ): bigint {
-    if (this.closed || this.handlePtr === 0n) {
+    if (this.closed || this.handleId === 0n) {
       throw new NpkgError("E_ADMITTED_HANDLE_CLOSED", "admitted handle is closed");
     }
     if (!symbolName) {
@@ -2744,7 +2759,7 @@ export class AdmittedNpkgHandle {
     const symBuf = new TextEncoder().encode(symbolName);
     const outRet = new BigInt64Array(1);
     const rc = this.lib.symbols.noble_npkg_admitted_call_scalar6_v3(
-      Number(this.handlePtr),
+      this.handleId,
       ptr(symBuf),
       BigInt(symBuf.length),
       a0,
@@ -2765,11 +2780,11 @@ export class AdmittedNpkgHandle {
   }
 
   close(): void {
-    if (this.closed || this.handlePtr === 0n) {
+    if (this.closed || this.handleId === 0n) {
       return;
     }
-    const rc = this.lib.symbols.noble_npkg_admitted_close_v3(Number(this.handlePtr)) as number;
-    this.handlePtr = 0n;
+    const rc = this.lib.symbols.noble_npkg_admitted_close_v3(this.handleId) as number;
+    this.handleId = 0n;
     this.closed = true;
     if (rc !== 0) {
       throw new NpkgError(
@@ -2886,7 +2901,11 @@ export function openAdmittedNpkg(
   const dv = new DataView(outBuf.buffer, outBuf.byteOffset, outBuf.byteLength);
   const admitted = dv.getUint32(0, true);
   const ver = dv.getUint32(4, true);
-  if (rc !== 0 || admitted !== 1 || ver !== 3 || handleOut[0] === 0n) {
+  const handleId = handleOut[0];
+  if (rc !== 0 || admitted !== 1 || ver !== 3 || handleId === 0n) {
+    if (rc === 0 && handleId !== 0n) {
+      lib.symbols.noble_npkg_admitted_close_v3(handleId);
+    }
     const code = rc !== 0 ? abiStatusCodeString(lib, rc) : "E_NPKG_V3_UNBOUND_STATEMENT";
     throw new NpkgError(code, `noble_npkg_open_admitted_v3 rejected .npkg v3 (status=${rc})`);
   }
@@ -2913,5 +2932,5 @@ export function openAdmittedNpkg(
     trustLevel: "spec_verified_nld1",
     leanProofReplayed: true,
   };
-  return new AdmittedNpkgHandle(lib, handleOut[0], summary);
+  return new AdmittedNpkgHandle(HANDLE_TOKEN, lib, handleId, summary);
 }

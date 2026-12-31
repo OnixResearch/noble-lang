@@ -59,13 +59,13 @@ typedef int32_t (*noble_abi_open_admitted_v3_fn)(
     const uint8_t *, size_t, const uint8_t *, size_t,
     const noble_go_expected_stmt_desc_t *, size_t,
     const uint8_t *, size_t, const uint8_t *, size_t,
-    void **, noble_npkg_nld1_verify_out_t *);
+    uint64_t *, noble_npkg_nld1_verify_out_t *);
 typedef int32_t (*noble_abi_admitted_lookup_v3_fn)(
-    const void *, const uint8_t *, size_t, size_t *, size_t *, uint32_t *);
+    uint64_t, const uint8_t *, size_t, size_t *, size_t *, uint32_t *);
 typedef int32_t (*noble_abi_admitted_call_scalar6_v3_fn)(
-    const void *, const uint8_t *, size_t,
+    uint64_t, const uint8_t *, size_t,
     int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t *);
-typedef int32_t (*noble_abi_admitted_close_v3_fn)(void *);
+typedef int32_t (*noble_abi_admitted_close_v3_fn)(uint64_t);
 
 typedef struct {
     void *handle;
@@ -135,7 +135,7 @@ static int32_t noble_go_abi_call_open_admitted_v3(
     const noble_go_expected_stmt_desc_t *descs, size_t count,
     const uint8_t *pk_ptr, size_t pk_len,
     const uint8_t *sig_ptr, size_t sig_len,
-    void **out_handle, noble_npkg_nld1_verify_out_t *out) {
+    uint64_t *out_handle, noble_npkg_nld1_verify_out_t *out) {
     if (!h->open_admitted_v3_fn) return -3;
     return h->open_admitted_v3_fn(
         npkg_ptr, npkg_len, base_ptr, base_len, descs, count,
@@ -144,7 +144,7 @@ static int32_t noble_go_abi_call_open_admitted_v3(
 
 static int32_t noble_go_abi_call_admitted_lookup_v3(
     const noble_go_abi_handle_t *h,
-    const void *admitted_handle,
+    uint64_t admitted_handle,
     const uint8_t *sym_ptr, size_t sym_len,
     size_t *out_off, size_t *out_sz, uint32_t *out_stack) {
     if (!h->admitted_lookup_v3_fn) return -3;
@@ -153,7 +153,7 @@ static int32_t noble_go_abi_call_admitted_lookup_v3(
 
 static int32_t noble_go_abi_call_admitted_scalar6_v3(
     const noble_go_abi_handle_t *h,
-    const void *admitted_handle,
+    uint64_t admitted_handle,
     const uint8_t *sym_ptr, size_t sym_len,
     int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5,
     int64_t *out_ret) {
@@ -164,7 +164,7 @@ static int32_t noble_go_abi_call_admitted_scalar6_v3(
 
 static int32_t noble_go_abi_call_admitted_close_v3(
     const noble_go_abi_handle_t *h,
-    void *admitted_handle) {
+    uint64_t admitted_handle) {
     if (!h->admitted_close_v3_fn) return -3;
     return h->admitted_close_v3_fn(admitted_handle);
 }
@@ -2679,10 +2679,10 @@ type AdmittedSymbolMetadata struct {
 // AdmittedNpkgHandle owns a live OS-W^X RX-sealed `.npkg` v3 handle managed exclusively by
 // `libnoble_verify_abi` (`noble_npkg_open_admitted_v3`). Zero executable mapping occurs in Go.
 type AdmittedNpkgHandle struct {
-	abi     *C.noble_go_abi_handle_t
-	handle  unsafe.Pointer
-	summary VerifiedAbiNpkgNld1Summary
-	closed  bool
+	abi      *C.noble_go_abi_handle_t
+	handleID uint64
+	summary  VerifiedAbiNpkgNld1Summary
+	closed   bool
 }
 
 func (h *AdmittedNpkgHandle) Summary() VerifiedAbiNpkgNld1Summary {
@@ -2690,7 +2690,7 @@ func (h *AdmittedNpkgHandle) Summary() VerifiedAbiNpkgNld1Summary {
 }
 
 func (h *AdmittedNpkgHandle) LookupSymbol(name string) (AdmittedSymbolMetadata, error) {
-	if h == nil || h.closed || h.handle == nil {
+	if h == nil || h.closed || h.handleID == 0 || h.abi == nil {
 		return AdmittedSymbolMetadata{}, newErr("E_ADMITTED_HANDLE_CLOSED", "admitted handle is closed")
 	}
 	if len(name) == 0 {
@@ -2702,7 +2702,7 @@ func (h *AdmittedNpkgHandle) LookupSymbol(name string) (AdmittedSymbolMetadata, 
 	var stack C.uint32_t
 	rc := C.noble_go_abi_call_admitted_lookup_v3(
 		h.abi,
-		h.handle,
+		C.uint64_t(h.handleID),
 		cBytesPtr(symBytes, &dummy),
 		C.size_t(len(symBytes)),
 		&off,
@@ -2720,7 +2720,7 @@ func (h *AdmittedNpkgHandle) LookupSymbol(name string) (AdmittedSymbolMetadata, 
 }
 
 func (h *AdmittedNpkgHandle) CallScalar6(name string, a0, a1, a2, a3, a4, a5 int64) (int64, error) {
-	if h == nil || h.closed || h.handle == nil {
+	if h == nil || h.closed || h.handleID == 0 || h.abi == nil {
 		return 0, newErr("E_ADMITTED_HANDLE_CLOSED", "admitted handle is closed")
 	}
 	if len(name) == 0 {
@@ -2731,7 +2731,7 @@ func (h *AdmittedNpkgHandle) CallScalar6(name string, a0, a1, a2, a3, a4, a5 int
 	var outRet C.int64_t
 	rc := C.noble_go_abi_call_admitted_scalar6_v3(
 		h.abi,
-		h.handle,
+		C.uint64_t(h.handleID),
 		cBytesPtr(symBytes, &dummy),
 		C.size_t(len(symBytes)),
 		C.int64_t(a0),
@@ -2748,13 +2748,13 @@ func (h *AdmittedNpkgHandle) CallScalar6(name string, a0, a1, a2, a3, a4, a5 int
 	return int64(outRet), nil
 }
 
-// Close irreversibly revokes the sealed RX pages and frees the native runtime handle.
+// Close irreversibly revokes the sealed RX pages and retires the generational runtime handle.
 func (h *AdmittedNpkgHandle) Close() error {
-	if h == nil || h.closed || h.handle == nil {
+	if h == nil || h.closed || h.handleID == 0 || h.abi == nil {
 		return nil
 	}
-	rc := C.noble_go_abi_call_admitted_close_v3(h.abi, h.handle)
-	h.handle = nil
+	rc := C.noble_go_abi_call_admitted_close_v3(h.abi, C.uint64_t(h.handleID))
+	h.handleID = 0
 	h.closed = true
 	if rc != 0 {
 		return newErr(abiStatusCode(h.abi, rc), fmt.Sprintf("noble_npkg_admitted_close_v3 failed (status=%d)", int(rc)))
@@ -2913,7 +2913,7 @@ func OpenAdmitted(
 	defer freeDescs()
 
 	var dummyNpkg, dummyBase, dummyPk, dummySig byte
-	var rawHandle unsafe.Pointer
+	var rawHandle C.uint64_t
 	var out C.noble_npkg_nld1_verify_out_t
 	rc := C.noble_go_abi_call_open_admitted_v3(
 		h,
@@ -2930,7 +2930,10 @@ func OpenAdmitted(
 		&rawHandle,
 		&out,
 	)
-	if rc != 0 || out.admitted != 1 || out.npkg_version != 3 || rawHandle == nil {
+	if rc != 0 || out.admitted != 1 || out.npkg_version != 3 || rawHandle == 0 {
+		if rc == 0 && rawHandle != 0 {
+			_ = C.noble_go_abi_call_admitted_close_v3(h, rawHandle)
+		}
 		code := "E_NPKG_V3_UNBOUND_STATEMENT"
 		if rc != 0 {
 			code = abiStatusCode(h, rc)
@@ -2938,8 +2941,8 @@ func OpenAdmitted(
 		return nil, newErr(code, fmt.Sprintf("noble_npkg_open_admitted_v3 rejected .npkg v3 (status=%d)", int(rc)))
 	}
 	return &AdmittedNpkgHandle{
-		abi:    h,
-		handle: rawHandle,
+		abi:      h,
+		handleID: uint64(rawHandle),
 		summary: VerifiedAbiNpkgNld1Summary{
 			Admitted:             true,
 			NpkgVersion:          uint32(out.npkg_version),

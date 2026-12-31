@@ -27,7 +27,8 @@
  * First-Class Admitted `.npkg` v3 C99 Wrapper (backed by libnoble_verify_abi)
  * ========================================================================= */
 
-typedef struct noble_admitted_handle noble_admitted_handle_t;
+typedef uint64_t noble_admitted_handle_t;
+#define NOBLE_ADMITTED_HANDLE_INVALID ((noble_admitted_handle_t)0u)
 
 typedef struct {
     const uint8_t *isa_ptr;
@@ -78,17 +79,17 @@ extern int32_t noble_npkg_open_admitted_v3(
     size_t lms_pubkey_len,
     const uint8_t *lms_sig_ptr,
     size_t lms_sig_len,
-    noble_admitted_handle_t **out_handle,
+    noble_admitted_handle_t *out_handle,
     noble_admitted_open_out_t *out_summary);
 extern int32_t noble_npkg_admitted_lookup_v3(
-    const noble_admitted_handle_t *handle,
+    noble_admitted_handle_t handle,
     const uint8_t *sym_ptr,
     size_t sym_len,
     size_t *out_exec_offset,
     size_t *out_size_bytes,
     uint32_t *out_stack_bound);
 extern int32_t noble_npkg_admitted_call_scalar6_v3(
-    const noble_admitted_handle_t *handle,
+    noble_admitted_handle_t handle,
     const uint8_t *sym_ptr,
     size_t sym_len,
     int64_t a0,
@@ -98,7 +99,7 @@ extern int32_t noble_npkg_admitted_call_scalar6_v3(
     int64_t a4,
     int64_t a5,
     int64_t *out_ret);
-extern int32_t noble_npkg_admitted_close_v3(noble_admitted_handle_t *handle);
+extern int32_t noble_npkg_admitted_close_v3(noble_admitted_handle_t handle);
 #endif
 
 static int noble_npkg_open_admitted(
@@ -112,11 +113,11 @@ static int noble_npkg_open_admitted(
     size_t lms_pubkey_len,
     const uint8_t *lms_sig,
     size_t lms_sig_len,
-    noble_admitted_handle_t **out_handle,
+    noble_admitted_handle_t *out_handle,
     noble_admitted_open_out_t *out_summary,
     const char **err_out) {
     if (out_handle) {
-        *out_handle = NULL;
+        *out_handle = NOBLE_ADMITTED_HANDLE_INVALID;
     }
     if (out_summary) {
         memset(out_summary, 0, sizeof(*out_summary));
@@ -134,6 +135,7 @@ static int noble_npkg_open_admitted(
         return 0;
     }
 #ifdef NOBLE_WITH_VERIFY_ABI
+    noble_admitted_handle_t local_handle = NOBLE_ADMITTED_HANDLE_INVALID;
     noble_admitted_open_out_t local_summary;
     memset(&local_summary, 0, sizeof(local_summary));
     int32_t rc = noble_npkg_open_admitted_v3(
@@ -142,13 +144,18 @@ static int noble_npkg_open_admitted(
         expected_stmts, expected_stmts_count,
         lms_pubkey, lms_pubkey_len,
         lms_sig, lms_sig_len,
-        out_handle, &local_summary);
-    if (rc != 0 || local_summary.admitted != 1u || *out_handle == NULL) {
+        &local_handle, &local_summary);
+    if (rc != 0 || local_summary.admitted != 1u || local_summary.npkg_version != 3u ||
+        local_handle == NOBLE_ADMITTED_HANDLE_INVALID) {
+        if (rc == 0 && local_handle != NOBLE_ADMITTED_HANDLE_INVALID) {
+            (void)noble_npkg_admitted_close_v3(local_handle);
+        }
         if (err_out) {
             *err_out = (rc != 0) ? noble_verify_abi_status_code(rc) : "E_NPKG_V3_UNBOUND_STATEMENT";
         }
         return 0;
     }
+    *out_handle = local_handle;
     if (out_summary) {
         *out_summary = local_summary;
     }
@@ -169,14 +176,14 @@ static int noble_npkg_open_admitted(
 static int verify_admitted_fail_closed_guard(void) {
     static const uint8_t dummy_npkg[8] = { 'N', 'P', 'K', 'G', 2, 0, 0, 0 };
     static const uint8_t dummy_base[2] = { '{', '}' };
-    noble_admitted_handle_t *h = NULL;
+    noble_admitted_handle_t h = NOBLE_ADMITTED_HANDLE_INVALID;
     noble_admitted_open_out_t out;
     const char *err = NULL;
 
     /* Empty expected statements MUST fail closed with E_NPKG_V3_UNBOUND_STATEMENT. */
     if (noble_npkg_open_admitted(dummy_npkg, sizeof(dummy_npkg), dummy_base, sizeof(dummy_base),
                                  NULL, 0, NULL, 0, NULL, 0, &h, &out, &err) ||
-        h != NULL || out.admitted != 0u || err == NULL ||
+        h != NOBLE_ADMITTED_HANDLE_INVALID || out.admitted != 0u || err == NULL ||
         strcmp(err, "E_NPKG_V3_UNBOUND_STATEMENT") != 0) {
         fprintf(stderr, "[FAIL] noble_npkg_open_admitted failed empty-statement guard: %s\n",
                 err ? err : "(null)");
@@ -200,7 +207,7 @@ static int verify_admitted_fail_closed_guard(void) {
     err = NULL;
     if (noble_npkg_open_admitted(dummy_npkg, sizeof(dummy_npkg), dummy_base, sizeof(dummy_base),
                                  &desc, 1, NULL, 0, NULL, 0, &h, &out, &err) ||
-        h != NULL || out.admitted != 0u || err == NULL ||
+        h != NOBLE_ADMITTED_HANDLE_INVALID || out.admitted != 0u || err == NULL ||
         strcmp(err, "E_NPKG_V3_UNAUTHENTICATED") != 0) {
         fprintf(stderr, "[FAIL] noble_npkg_open_admitted failed keyless auth guard: %s\n",
                 err ? err : "(null)");
@@ -214,10 +221,18 @@ static int verify_admitted_fail_closed_guard(void) {
     if (noble_npkg_open_admitted(dummy_npkg, sizeof(dummy_npkg), dummy_base, sizeof(dummy_base),
                                  &desc, 1, dummy_pk, sizeof(dummy_pk), dummy_sig, sizeof(dummy_sig),
                                  &h, &out, &err) ||
-        h != NULL || out.admitted != 0u || err == NULL) {
+        h != NOBLE_ADMITTED_HANDLE_INVALID || out.admitted != 0u || err == NULL) {
         fprintf(stderr, "[FAIL] noble_npkg_open_admitted unexpectedly accepted legacy v2 bytes\n");
         return 0;
     }
+#ifdef NOBLE_WITH_VERIFY_ABI
+    /* Invalid/forged generational handle IDs MUST fail closed cleanly. */
+    if (noble_npkg_admitted_close_v3(NOBLE_ADMITTED_HANDLE_INVALID) == 0 ||
+        noble_npkg_admitted_close_v3(0xDEADBEEFCAFEBABEULL) == 0) {
+        fprintf(stderr, "[FAIL] noble_npkg_admitted_close_v3 unexpectedly accepted forged handle\n");
+        return 0;
+    }
+#endif
     return 1;
 }
 

@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
+  AdmittedNpkgHandle,
   admitNpkgV3,
+  abiStatusCodeString,
+  getVerifiedAbiLib,
   openAdmittedNpkg,
   blake3_256,
   blake3_256Hex,
@@ -769,6 +772,18 @@ describe("Noble .npkg Bun TypeScript SDK", () => {
       "E_ABI_INVALID_ARG"
     );
 
+    // External callers MUST NOT be able to forge an AdmittedNpkgHandle (Audit1-HIGH-2).
+    expectCode(
+      () =>
+        new AdmittedNpkgHandle(
+          Symbol("AdmittedNpkgHandle"),
+          null as unknown as ReturnType<typeof getVerifiedAbiLib>,
+          0xdeadbeefcafebaben,
+          null as never
+        ),
+      "E_ADMITTED_HANDLE_FORGED"
+    );
+
     const libPath = discoverVerifiedAbiLib();
     if (libPath) {
       expectCode(
@@ -780,6 +795,15 @@ describe("Noble .npkg Bun TypeScript SDK", () => {
           }),
         "E_NPKG_LEGACY_UNREPLAYED_RETIRED"
       );
+
+      // Direct 64-bit bigint FFI call with >53-bit forged handle ID must fail closed cleanly.
+      const lib = getVerifiedAbiLib(libPath);
+      const rcZero = lib.symbols.noble_npkg_admitted_close_v3(0n) as number;
+      expect(rcZero).not.toBe(0);
+      expect(abiStatusCodeString(lib, rcZero)).toBe("E_ABI_INVALID_ARG");
+      const rcForged = lib.symbols.noble_npkg_admitted_close_v3(0xdeadbeefcafebaben) as number;
+      expect(rcForged).not.toBe(0);
+      expect(abiStatusCodeString(lib, rcForged)).toBe("E_ABI_INVALID_ARG");
     }
   });
 });
