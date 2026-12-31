@@ -36,15 +36,17 @@ use noble_pcc::release::receipt::compute_proven_bound_commitment;
 use noble_ssa_ast::parse_store_world_ssa;
 use noble_tools::native_refine_cli::{
     build_composed_ext4_validation_report, certify_native_refine_from_inputs,
-    elaborate_and_export_ext5_behavioral_nld1, generate_ext5_behavioral_certificate,
-    synth_closed_form_stack_bound, synth_closed_form_step_bound, CalleeClosedFormSummary,
-    Ext5BehavioralCertKind, NativeRefineCertifyRequest, BOUND_SYNTHESIS_MODE_CLOSED_FORM_EXT4,
-    COMPOSED_EXT4_REPORT_SCHEMA, DEFAULT_BOUND_MAX_S, DEFAULT_MAX_EXPORT_BYTES,
-    DEFAULT_MAX_STACK_BYTES, EXT5_BEHAVIORAL_CERT_PLAN_SCHEMA, E_CLI_UNKNOWN_ARG,
+    count_decoded_scalar_x86_insns, elaborate_and_export_ext5_behavioral_nld1,
+    generate_ext5_behavioral_certificate, synth_closed_form_stack_bound,
+    synth_closed_form_step_bound, CalleeClosedFormSummary, Ext5BehavioralCertKind,
+    NativeRefineCertifyRequest, BOUND_SYNTHESIS_MODE_CLOSED_FORM_EXT4, COMPOSED_EXT4_REPORT_SCHEMA,
+    DEFAULT_BOUND_MAX_S, DEFAULT_MAX_EXPORT_BYTES, DEFAULT_MAX_STACK_BYTES,
+    EXT5_BEHAVIORAL_CERT_PLAN_SCHEMA, E_CLI_UNKNOWN_ARG, E_EXT5_BASE_PIN_MISMATCH,
     E_SYNTH_CALLEE_CLOBBER, E_SYNTH_CALL_DEPTH_EXCEEDED, E_SYNTH_FRAME_ALIGNMENT,
     E_SYNTH_NONLINEAR_LOOP, E_SYNTH_STACK_BUDGET_EXCEEDED, E_SYNTH_UNBOUNDED_LOOP,
     E_SYNTH_UNCERTIFIED_CALLEE, NATIVE_REFINE_CERTIFIED_STATUS, NATIVE_REFINE_CLI_RECEIPT_SCHEMA,
     NATIVE_REFINE_STATEMENT_ONLY_STATUS, NOBLE_LEAN_OLEAN_DIR_ENV,
+    PINNED_EXT5_SCALAR_CERT_MEANING_BLAKE3,
 };
 use noble_verify_core::option_b_dag::decode_hex32_strict;
 use noble_verify_ext::vcgen_refine_pipeline::{
@@ -1708,7 +1710,28 @@ fn ext5_add_xor(%a: i64, %b: i64) -> i64 {
     assert_eq!(scalar_plan.schema(), EXT5_BEHAVIORAL_CERT_PLAN_SCHEMA);
     assert!(!scalar_plan.admitted());
     assert!(!scalar_plan.execution_admitted());
-    assert!(scalar_plan.step_bound() > 0 && scalar_plan.step_bound() < u64::MAX);
+    assert!(scalar_plan.refines_exact_machine_bytes());
+    let decoded_insns = count_decoded_scalar_x86_insns(&compiled_scalar.text_bytes)
+        .expect("compiled scalar bytes must decode cleanly");
+    assert_eq!(scalar_plan.step_bound(), decoded_insns);
+    assert!(
+        scalar_plan.step_bound() > 0
+            && scalar_plan.step_bound() < compiled_scalar.text_bytes.len() as u64,
+        "scalar step_bound must equal exact decoded instruction count, not byte length"
+    );
+    // Audit2-LOW-1 parity: trailing bytes after `ret` (`0xC3`) MUST be rejected by decoder.
+    assert_eq!(
+        count_decoded_scalar_x86_insns(&[0x48, 0x89, 0xF8, 0xC3]),
+        Some(2)
+    );
+    assert_eq!(
+        count_decoded_scalar_x86_insns(&[0x48, 0x89, 0xF8, 0xC3, 0x90]),
+        None
+    );
+    assert_eq!(
+        count_decoded_scalar_x86_insns(&[0x48, 0x89, 0xF8, 0xC3, 0x0F, 0x0B]),
+        None
+    );
     assert!(matches!(
         scalar_plan.cert_kind(),
         Ext5BehavioralCertKind::StraightLineExt5 { .. }
@@ -1736,7 +1759,15 @@ fn ext5_loop_sum(%unused: i64) -> i64 {
             .expect("bounded linear loop must produce Z3-guided Ext5 plan");
     assert!(!loop_plan.admitted());
     assert!(!loop_plan.execution_admitted());
-    assert_eq!(loop_plan.step_bound(), 2 + 8 * 7 + 2 + 3);
+    assert!(
+        !loop_plan.refines_exact_machine_bytes(),
+        "Audit2-CRITICAL-1: BehavioralHintLoopCert MUST NOT claim machine-code refinement"
+    );
+    assert_eq!(
+        loop_plan.step_bound(),
+        u64::MAX,
+        "Audit2-CRITICAL-1: BehavioralHintLoopCert MUST NOT fabricate finite machine step_bound"
+    );
     assert!(matches!(
         loop_plan.cert_kind(),
         Ext5BehavioralCertKind::HintGuidedBoundedLoop {
@@ -1776,10 +1807,19 @@ fn ext5_mem_load(buf.u8 %ptr) -> i64 {
                 .expect("live Lean 4.35 NLD1 export for StraightLineExt5");
         assert!(!scalar_bundle.nld1_bytes().is_empty());
         assert_eq!(scalar_bundle.step_bound(), scalar_plan.step_bound());
+        assert!(scalar_bundle.refines_exact_machine_bytes());
+        assert_eq!(
+            encode_hex(&scalar_bundle.base_checkpoint().closure_blake3()),
+            PINNED_EXT5_SCALAR_CERT_MEANING_BLAKE3
+        );
+        assert_eq!(scalar_bundle.lean_binary_blake3().len(), 64);
+        assert_eq!(scalar_bundle.leanexport_binary_blake3().len(), 64);
 
         let loop_bundle = elaborate_and_export_ext5_behavioral_nld1(&loop_plan, Some(&olean_dir))
             .expect("live Lean 4.35 NLD1 export for HintGuidedBoundedLoop");
         assert!(!loop_bundle.nld1_bytes().is_empty());
-        assert_eq!(loop_bundle.step_bound(), loop_plan.step_bound());
+        assert_eq!(loop_bundle.step_bound(), u64::MAX);
+        assert!(!loop_bundle.refines_exact_machine_bytes());
     }
+    let _ = E_EXT5_BASE_PIN_MISMATCH;
 }

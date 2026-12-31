@@ -789,15 +789,25 @@ pub fn derive_code_bound_admission_policy_json(
     )
 }
 
-/// Schema identifier for sealed code-bound release bundle admission receipts.
+/// Schema identifier for sealed code-bound release bundle receipts.
 pub const CODE_BOUND_RELEASE_BUNDLE_SCHEMA: &str = "noble-code-bound-release-bundle/v1";
+
+/// Honest evidence tier when code-binding statements were derived from the untrusted `.npkg`
+/// itself rather than pinned independently by a consumer (`spec_verified: false`).
+pub const CODE_BOUND_ONLY_TIER: &str = "CODE_BOUND_ONLY";
+
+/// Evidence tier minted ONLY after verifying an `.npkg` v3 against an externally supplied
+/// consumer-owned `NpkgV3AdmissionPolicy` (consumer statements + pinned meaning closure).
+pub const SPEC_VERIFIED_TIER: &str = "SPEC_VERIFIED";
 
 /// Error code: `.npkg` v3 lacks a live-verified code-bound NLD1 proof for one or more symbols.
 pub const E_RELEASE_BUNDLE_NOT_CODE_BOUND: &str = "E_RELEASE_BUNDLE_NOT_CODE_BOUND";
 
-/// Sealed, non-forgeable consumer bundle receipt minted ONLY after deriving a complete
-/// code-bound `noble-npkg-v3-admission-policy/v1` AND passing live Gate-17 replay via
-/// `verify_npkg_v3_embed_admitted` with `admitted: true, spec_verified: true`.
+/// Sealed, non-forgeable consumer bundle receipt minted by
+/// [`build_and_verify_code_bound_npkg_bundle`] (`evidence_tier == "CODE_BOUND_ONLY"`,
+/// `spec_verified == false`, `semantic_admission == false`, `admitted == false`) OR
+/// [`verify_code_bound_npkg_bundle_with_consumer_policy`] (`evidence_tier == "SPEC_VERIFIED"`,
+/// `spec_verified == true`, `semantic_admission == true`, `admitted == true`).
 ///
 /// ```compile_fail,E0451
 /// use noble_tools::release_bundle::VerifiedCodeBoundBundle;
@@ -805,6 +815,8 @@ pub const E_RELEASE_BUNDLE_NOT_CODE_BOUND: &str = "E_RELEASE_BUNDLE_NOT_CODE_BOU
 /// fn forge() -> VerifiedCodeBoundBundle {
 ///     VerifiedCodeBoundBundle {
 ///         schema: "noble-code-bound-release-bundle/v1",
+///         evidence_tier: "SPEC_VERIFIED",
+///         semantic_admission: true,
 ///         admitted: true,
 ///         spec_verified: true,
 ///         code_bound: true,
@@ -820,6 +832,8 @@ pub const E_RELEASE_BUNDLE_NOT_CODE_BOUND: &str = "E_RELEASE_BUNDLE_NOT_CODE_BOU
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedCodeBoundBundle {
     schema: &'static str,
+    evidence_tier: &'static str,
+    semantic_admission: bool,
     admitted: bool,
     spec_verified: bool,
     code_bound: bool,
@@ -834,6 +848,12 @@ pub struct VerifiedCodeBoundBundle {
 impl VerifiedCodeBoundBundle {
     pub const fn schema(&self) -> &'static str {
         self.schema
+    }
+    pub const fn evidence_tier(&self) -> &'static str {
+        self.evidence_tier
+    }
+    pub const fn semantic_admission(&self) -> bool {
+        self.semantic_admission
     }
     pub const fn admitted(&self) -> bool {
         self.admitted
@@ -864,10 +884,16 @@ impl VerifiedCodeBoundBundle {
     }
 }
 
-/// Derive a complete code-bound `noble-npkg-v3-admission-policy/v1` for an `.npkg` v3 container
-/// and live-verify it through the Gate-17 choke point (`verify_npkg_v3_embed_admitted`),
-/// returning a sealed [`VerifiedCodeBoundBundle`] with `admitted: true, spec_verified: true`.
-/// Fails closed if ANY symbol lacks a live-verified code-bound proof or fails Gate-17 replay.
+/// Derive a self-contained code-binding policy from an `.npkg` v3 container and live-verify
+/// code-binding replay through Gate 17 (`verify_npkg_v3_embed_admitted`).
+///
+/// Honest boundary (`Audit2-HIGH-2`): because the statements and meaning closures are extracted
+/// from the untrusted `.npkg` itself rather than supplied independently by a consumer, this
+/// function NEVER sets `spec_verified: true`, `admitted: true`, `semantic_admission: true`, or
+/// `evidence_tier: "SPEC_VERIFIED"`. It always reports `code_bound: true, spec_verified: false,
+/// semantic_admission: false, admitted: false, evidence_tier: "CODE_BOUND_ONLY"`. Use
+/// [`verify_code_bound_npkg_bundle_with_consumer_policy`] with a consumer-owned
+/// [`NpkgV3AdmissionPolicy`] for genuine `SPEC_VERIFIED` semantic admission.
 pub fn build_and_verify_code_bound_npkg_bundle(
     npkg_bytes: &[u8],
     base_checkpoint: &BaseEnvCheckpoint,
@@ -913,9 +939,9 @@ pub fn build_and_verify_code_bound_npkg_bundle(
     let (embed_binding, admitted) = verify_npkg_v3_embed_admitted(npkg_bytes, &auth, &policy)
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
     let inner = admitted.view();
-    if !inner.admitted() || !inner.spec_verified() || !inner.code_bound() {
+    if !inner.code_bound() {
         return Err(
-            "E_RELEASE_BUNDLE_NOT_SPEC_VERIFIED: Gate-17 replay did not yield admitted=true, spec_verified=true, code_bound=true"
+            "E_RELEASE_BUNDLE_NOT_CODE_BOUND: Gate-17 replay did not yield code_bound=true"
                 .to_string(),
         );
     }
@@ -923,6 +949,57 @@ pub fn build_and_verify_code_bound_npkg_bundle(
         .map_err(|e| format!("failed serializing derived policy JSON: {e}"))?;
     Ok(VerifiedCodeBoundBundle {
         schema: CODE_BOUND_RELEASE_BUNDLE_SCHEMA,
+        evidence_tier: CODE_BOUND_ONLY_TIER,
+        semantic_admission: false,
+        admitted: false,
+        spec_verified: false,
+        code_bound: true,
+        npkg_blake3: blake3_hex(npkg_bytes),
+        policy_blake3: blake3_hex(&policy_bytes),
+        spec_id: encode_hex(embed_binding.spec_id()),
+        abi_id: encode_hex(embed_binding.abi_id()),
+        replayed_symbol_count: embed_binding.replayed_symbol_count(),
+        policy_json: policy_val,
+    })
+}
+
+/// Verify an `.npkg` v3 container against an externally supplied, consumer-owned
+/// [`NpkgV3AdmissionPolicy`] (consumer-owned `expected_statements` + consumer-pinned
+/// `meaning_closure_blake3` bindings) through Gate 17 (`verify_npkg_v3_embed_admitted`).
+///
+/// This is the SOLE function in `release_bundle` that may mint `spec_verified: true`,
+/// `evidence_tier: "SPEC_VERIFIED"`, `semantic_admission: true`, and `admitted: true`.
+pub fn verify_code_bound_npkg_bundle_with_consumer_policy(
+    npkg_bytes: &[u8],
+    auth: &NpkgV3Auth<'_>,
+    consumer_policy: &NpkgV3AdmissionPolicy<'_>,
+    policy_json: Value,
+) -> Result<VerifiedCodeBoundBundle, String> {
+    if consumer_policy.expected_statements.is_empty() || consumer_policy.symbol_bindings.is_empty()
+    {
+        return Err(
+            "E_RELEASE_BUNDLE_CONSUMER_POLICY_REQUIRED: consumer-supplied expected_statements and \
+             symbol_bindings must be non-empty"
+                .to_string(),
+        );
+    }
+    let (embed_binding, admitted) =
+        verify_npkg_v3_embed_admitted(npkg_bytes, auth, consumer_policy)
+            .map_err(|e| format!("{}: {}", e.code, e.message))?;
+    let inner = admitted.view();
+    if !inner.admitted() || !inner.spec_verified() || !inner.code_bound() {
+        return Err(
+            "E_RELEASE_BUNDLE_NOT_SPEC_VERIFIED: Gate-17 replay did not yield admitted=true, \
+             spec_verified=true, code_bound=true"
+                .to_string(),
+        );
+    }
+    let policy_bytes = serde_json::to_vec(&policy_json)
+        .map_err(|e| format!("failed serializing consumer policy JSON: {e}"))?;
+    Ok(VerifiedCodeBoundBundle {
+        schema: CODE_BOUND_RELEASE_BUNDLE_SCHEMA,
+        evidence_tier: SPEC_VERIFIED_TIER,
+        semantic_admission: true,
         admitted: true,
         spec_verified: true,
         code_bound: true,
@@ -931,7 +1008,7 @@ pub fn build_and_verify_code_bound_npkg_bundle(
         spec_id: encode_hex(embed_binding.spec_id()),
         abi_id: encode_hex(embed_binding.abi_id()),
         replayed_symbol_count: embed_binding.replayed_symbol_count(),
-        policy_json: policy_val,
+        policy_json,
     })
 }
 
@@ -2154,18 +2231,21 @@ pub fn prepare_bundle_artifacts(
         let host_insp_json =
             run_checked_json_command(&mut host_insp_cmd, "inspect-isa --detect-host")?;
 
-        let semantic_admission_verified = crypto_code_bound && parse_code_bound;
+        // Audit2-HIGH-2: self-derived policies from untrusted `.npkg` proofs prove code-binding
+        // ONLY (`CODE_BOUND_ONLY`), NEVER independent consumer-pinned semantic verification!
+        let both_code_bound = crypto_code_bound && parse_code_bound;
         Ok(json!({
-            "evidence_tier": if semantic_admission_verified {
-                "SPEC_VERIFIED"
+            "evidence_tier": if both_code_bound {
+                CODE_BOUND_ONLY_TIER
             } else if crypto_evidence.is_some() {
                 "STATEMENT_CHECKED"
             } else {
                 AUTHENTICATED_BYTES_TIER
             },
-            "semantic_admission": semantic_admission_verified,
-            "admitted": semantic_admission_verified,
-            "spec_verified": semantic_admission_verified,
+            "semantic_admission": false,
+            "admitted": false,
+            "spec_verified": false,
+            "code_bound": both_code_bound,
             "crypto_npkg": {
                 "file": "lib/libnoble_crypto.npkg",
                 "size_bytes": packed_crypto.npkg_bytes.len(),
@@ -2180,9 +2260,11 @@ pub fn prepare_bundle_artifacts(
                 "contract_id": manifest["contract_id"],
                 "spec_pins": "pins/spec-pins.json",
                 "admission_policy": crypto_policy_staged.as_ref().map(|_| "pins/crypto-admission-policy.json"),
+                "evidence_tier": if crypto_code_bound { CODE_BOUND_ONLY_TIER } else { AUTHENTICATED_BYTES_TIER },
+                "semantic_admission": false,
                 "code_bound": crypto_code_bound,
-                "admitted": crypto_code_bound,
-                "spec_verified": crypto_code_bound,
+                "admitted": false,
+                "spec_verified": false,
             },
             "parse_npkg": {
                 "file": "lib/libnoble_parse.npkg",
@@ -2206,9 +2288,11 @@ pub fn prepare_bundle_artifacts(
                 "contract_id": parse_manifest["contract_id"],
                 "spec_pins": "pins/parse-spec-pins.json",
                 "admission_policy": parse_policy_staged.as_ref().map(|_| "pins/parse-admission-policy.json"),
+                "evidence_tier": if parse_code_bound { CODE_BOUND_ONLY_TIER } else { AUTHENTICATED_BYTES_TIER },
+                "semantic_admission": false,
                 "code_bound": parse_code_bound,
-                "admitted": parse_code_bound,
-                "spec_verified": parse_code_bound,
+                "admitted": false,
+                "spec_verified": false,
             },
             "crypto_fat_npkg": {
                 "file": "lib/libnoble_crypto_fat.npkg",

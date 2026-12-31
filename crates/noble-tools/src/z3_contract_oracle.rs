@@ -2598,83 +2598,6 @@ fn flatten_top_stmts<'a>(stmt: &'a StoreWorldStmt, out: &mut Vec<&'a StoreWorldS
     }
 }
 
-fn invalidate_written_slots(stmt: &StoreWorldStmt, consts: &mut BTreeMap<usize, u64>) {
-    match stmt {
-        StoreWorldStmt::SetConst { dst, imm: _ }
-        | StoreWorldStmt::Copy { dst, src: _ }
-        | StoreWorldStmt::BinOp {
-            op: _,
-            dst,
-            lhs: _,
-            rhs: _,
-        }
-        | StoreWorldStmt::Load {
-            rc: _,
-            width: _,
-            dst,
-            base: _,
-            idx: _,
-        }
-        | StoreWorldStmt::LoadBE {
-            rc: _,
-            width: _,
-            dst,
-            base: _,
-            idx: _,
-        }
-        | StoreWorldStmt::Call {
-            dst,
-            callee_idx: _,
-            callee_hash: _,
-            args: _,
-        }
-        | StoreWorldStmt::CallSW {
-            dst,
-            callee_idx: _,
-            callee_hash: _,
-            args: _,
-        } => {
-            consts.remove(dst);
-        }
-        StoreWorldStmt::IfNz {
-            cond: _,
-            then_body,
-            else_body,
-        } => {
-            invalidate_written_slots(then_body, consts);
-            invalidate_written_slots(else_body, consts);
-        }
-        StoreWorldStmt::ForLoop {
-            count_slot: _,
-            iter_slot,
-            body,
-        } => {
-            consts.remove(iter_slot);
-            invalidate_written_slots(body, consts);
-        }
-        StoreWorldStmt::Pair(a, b) => {
-            invalidate_written_slots(a, consts);
-            invalidate_written_slots(b, consts);
-        }
-        StoreWorldStmt::Nop
-        | StoreWorldStmt::BreakIf { cond_slot: _ }
-        | StoreWorldStmt::Store {
-            rc: _,
-            width: _,
-            base: _,
-            idx: _,
-            val: _,
-        }
-        | StoreWorldStmt::StoreBE {
-            rc: _,
-            width: _,
-            base: _,
-            idx: _,
-            val: _,
-        } => {}
-    }
-}
-
 fn extract_step_from_loop_body(
     body: &StoreWorldStmt,
     consts: &BTreeMap<usize, u64>,
@@ -2895,6 +2818,15 @@ fn build_linear_loop_shape(
                     "loop body is not a pure linear constant-step accumulation (`%acc = i64.add %acc, %step`)",
                 )
             })?;
+    if spec.program.ret_slot() != acc_slot {
+        return Err(Z3OracleError::new(
+            E_Z3_UNSUPPORTED_STMT,
+            format!(
+                "function return slot ({}) must match linear loop accumulator slot ({acc_slot})",
+                spec.program.ret_slot()
+            ),
+        ));
+    }
     let init_const = consts.get(&acc_slot).copied().ok_or_else(|| {
         Z3OracleError::new(
             E_Z3_UNSUPPORTED_STMT,
@@ -2929,22 +2861,91 @@ fn extract_linear_loop(
     flatten_top_stmts(spec.program.body(), &mut flat);
     let mut consts: BTreeMap<usize, u64> = BTreeMap::new();
     let mut pre_stmts: Vec<&StoreWorldStmt> = Vec::new();
+    let mut found_loop: Option<(usize, usize, &StoreWorldStmt)> = None;
     for stmt in flat {
+        if found_loop.is_some() {
+            match stmt {
+                StoreWorldStmt::Nop => continue,
+                StoreWorldStmt::ForLoop {
+                    count_slot: _,
+                    iter_slot: _,
+                    body: _,
+                } => {
+                    return Err(Z3OracleError::new(
+                        E_Z3_UNSUPPORTED_STMT,
+                        "multiple `for` loops are not supported by linear loop extractor",
+                    ));
+                }
+                StoreWorldStmt::SetConst { dst: _, imm: _ }
+                | StoreWorldStmt::Copy { dst: _, src: _ }
+                | StoreWorldStmt::BinOp {
+                    op: _,
+                    dst: _,
+                    lhs: _,
+                    rhs: _,
+                }
+                | StoreWorldStmt::Load {
+                    rc: _,
+                    width: _,
+                    dst: _,
+                    base: _,
+                    idx: _,
+                }
+                | StoreWorldStmt::LoadBE {
+                    rc: _,
+                    width: _,
+                    dst: _,
+                    base: _,
+                    idx: _,
+                }
+                | StoreWorldStmt::Store {
+                    rc: _,
+                    width: _,
+                    base: _,
+                    idx: _,
+                    val: _,
+                }
+                | StoreWorldStmt::StoreBE {
+                    rc: _,
+                    width: _,
+                    base: _,
+                    idx: _,
+                    val: _,
+                }
+                | StoreWorldStmt::Call {
+                    dst: _,
+                    callee_idx: _,
+                    callee_hash: _,
+                    args: _,
+                }
+                | StoreWorldStmt::CallSW {
+                    dst: _,
+                    callee_idx: _,
+                    callee_hash: _,
+                    args: _,
+                }
+                | StoreWorldStmt::IfNz {
+                    cond: _,
+                    then_body: _,
+                    else_body: _,
+                }
+                | StoreWorldStmt::BreakIf { cond_slot: _ }
+                | StoreWorldStmt::Pair(_, _) => {
+                    return Err(Z3OracleError::new(
+                        E_Z3_UNSUPPORTED_STMT,
+                        "post-loop statements are not supported by linear loop extractor",
+                    ));
+                }
+            }
+        }
         match stmt {
+            StoreWorldStmt::Nop => {}
             StoreWorldStmt::ForLoop {
                 count_slot,
                 iter_slot,
                 body,
             } => {
-                return build_linear_loop_shape(
-                    spec,
-                    *count_slot,
-                    *iter_slot,
-                    body,
-                    &consts,
-                    &pre_stmts,
-                    max_loop_unroll,
-                );
+                found_loop = Some((*count_slot, *iter_slot, body));
             }
             StoreWorldStmt::SetConst { dst, imm } => {
                 consts.insert(*dst, *imm);
@@ -2969,16 +2970,75 @@ fn extract_linear_loop(
                 }
                 pre_stmts.push(stmt);
             }
-            other => {
-                invalidate_written_slots(other, &mut consts);
-                pre_stmts.push(other);
+            StoreWorldStmt::IfNz {
+                cond: _,
+                then_body: _,
+                else_body: _,
+            }
+            | StoreWorldStmt::BreakIf { cond_slot: _ }
+            | StoreWorldStmt::Load {
+                rc: _,
+                width: _,
+                dst: _,
+                base: _,
+                idx: _,
+            }
+            | StoreWorldStmt::LoadBE {
+                rc: _,
+                width: _,
+                dst: _,
+                base: _,
+                idx: _,
+            }
+            | StoreWorldStmt::Store {
+                rc: _,
+                width: _,
+                base: _,
+                idx: _,
+                val: _,
+            }
+            | StoreWorldStmt::StoreBE {
+                rc: _,
+                width: _,
+                base: _,
+                idx: _,
+                val: _,
+            }
+            | StoreWorldStmt::Call {
+                dst: _,
+                callee_idx: _,
+                callee_hash: _,
+                args: _,
+            }
+            | StoreWorldStmt::CallSW {
+                dst: _,
+                callee_idx: _,
+                callee_hash: _,
+                args: _,
+            }
+            | StoreWorldStmt::Pair(_, _) => {
+                return Err(Z3OracleError::new(
+                    E_Z3_UNSUPPORTED_STMT,
+                    "unmodeled pre-loop statement is not supported by linear loop extractor",
+                ));
             }
         }
     }
-    Err(Z3OracleError::new(
-        E_Z3_UNSUPPORTED_STMT,
-        "no bounded `for` loop found in function body",
-    ))
+    let Some((count_slot, iter_slot, body)) = found_loop else {
+        return Err(Z3OracleError::new(
+            E_Z3_UNSUPPORTED_STMT,
+            "no bounded `for` loop found in function body",
+        ));
+    };
+    build_linear_loop_shape(
+        spec,
+        count_slot,
+        iter_slot,
+        body,
+        &consts,
+        &pre_stmts,
+        max_loop_unroll,
+    )
 }
 
 fn build_loop_var_env(

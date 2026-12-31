@@ -104,7 +104,8 @@ use serde_json::json;
 use crate::crypto_so::{build_elf64_shared_object, ElfKernelInput};
 use crate::native_refine_cli::{
     elaborate_and_export_ext5_behavioral_nld1, generate_ext5_behavioral_certificate,
-    Ext5BehavioralCertKind, Ext5ElaboratedNld1Bundle, EXT5_KERNEL_LIMITS,
+    Ext5BehavioralCertKind, Ext5ElaboratedNld1Bundle, EXT5_KERNEL_LIMITS, E_EXT5_BASE_PIN_MISMATCH,
+    PINNED_EXT5_SCALAR_CERT_MEANING_BLAKE3,
 };
 use crate::nfd1_view::{render_store_world_prog_view, DagViewStyle};
 use crate::self_dogfood_gate::MAX_EVAL_FOR_ITERS;
@@ -179,26 +180,30 @@ pub const DEFAULT_UCM_PROVE_BEHAVIORAL_AUTO_CHECKER_ID: &str = "noble-ucm-behavi
 /// demote to `IntegrityAdmitted`).
 pub const E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED: &str = "E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED";
 
-/// Honest boundary admission note emitted by `noble ucm prove --auto` when full behavioral
-/// Lean 4.35 (`NobleNativeRefineExt5`) refinement + Gate 17 replay succeeds.
+/// Honest boundary admission note emitted by `noble ucm prove --auto` when full machine-code
+/// behavioral Lean 4.35 (`NobleNativeRefineExt5.BehavioralScalarKernelCert`) refinement + Gate 17
+/// replay succeeds.
 pub const UCM_PROVE_BEHAVIORAL_AUTO_ADMISSION_NOTE: &str = "\
-Auto-compiled via untrusted noble-lower, discharged by real Lean 4.35 NobleNativeRefineExt5 \
-behavioral refinement (with Z3 loop-invariant hints where applicable) into an NLD1 proof delta, \
-and replayed live through #![no_std] NoStdLeanKernel via Gate 17 (verify_npkg_v3_embed_admitted) \
-with keyless BLAKE3 exec_text+artifact pins and a finite proved step_bound. Promoted to genuine \
-ParetoAdmissionTier::ProofAdmitted (checker_id=noble-ucm-behavioral-auto/v1). Independent \
-triple-kernel checks (nanoda_bin, con-ron, leanchecker-paranoid) did NOT run inline, so no NPC1 \
-OptionBProof entry is written (nanoda_stack_bytes=0, con_ron_verified=false, \
-leanchecker_verified=false), and live OS RX sealing remains strictly gated by \
-SpecHandle / AdmittedStoreWorldRuntime (execution_admitted=false).";
+Auto-compiled via untrusted noble-lower, discharged by real Lean 4.35 \
+NobleNativeRefineExt5.BehavioralScalarKernelCert (decoding and refining exact x86-64 machine \
+bytes against the compiled-in pinned base meaning closure) into an NLD1 proof delta, and \
+replayed live through #![no_std] NoStdLeanKernel via Gate 17 (verify_npkg_v3_embed_admitted) \
+with keyless BLAKE3 exec_text+artifact pins and an exact decoded-instruction-count step_bound. \
+Promoted to genuine ParetoAdmissionTier::ProofAdmitted \
+(checker_id=noble-ucm-behavioral-auto/v1). Hint-loop-only certificates NEVER promote to \
+ProofAdmitted; independent triple-kernel checks (nanoda_bin, con-ron, leanchecker-paranoid) \
+did NOT run inline, so no NPC1 OptionBProof entry is written (nanoda_stack_bytes=0, \
+con_ron_verified=false, leanchecker_verified=false), toolchain_pinned is recorded honestly, \
+and live OS RX sealing remains strictly gated by SpecHandle / AdmittedStoreWorldRuntime \
+(execution_admitted=false).";
 
 /// Sealed linear witness minted ONLY after real Lean 4.35 `NobleNativeRefineExt5` behavioral
 /// `NLD1` elaboration AND live Gate 17 replay via `verify_npkg_v3_embed_admitted` with
 /// `admitted=true`, `spec_verified=true`, `code_bound=true`, and a finite `step_bound < u64::MAX`.
 ///
-/// Private fields prevent external forgery (`compile_fail,E0451`):
+/// Private fields prevent external forgery (`compile_fail,E0616` / `compile_fail,E0451`):
 ///
-/// ```compile_fail,E0451
+/// ```compile_fail,E0616
 /// use noble_tools::ucm_prove_test_cli::BehavioralAutoProofWitness;
 /// fn forge_field(w: BehavioralAutoProofWitness) -> u64 {
 ///     w.step_bound
@@ -219,6 +224,7 @@ SpecHandle / AdmittedStoreWorldRuntime (execution_admitted=false).";
 ///             stmt_count: 1,
 ///             code_len_bytes: 1,
 ///         },
+///         toolchain_pinned: false,
 ///     }
 /// }
 /// ```
@@ -229,6 +235,7 @@ pub struct BehavioralAutoProofWitness {
     replayed_symbol_count: usize,
     kernel_replay_steps: u64,
     cert_kind: Ext5BehavioralCertKind,
+    toolchain_pinned: bool,
 }
 
 impl BehavioralAutoProofWitness {
@@ -246,6 +253,9 @@ impl BehavioralAutoProofWitness {
     }
     pub fn cert_kind(&self) -> &Ext5BehavioralCertKind {
         &self.cert_kind
+    }
+    pub const fn toolchain_pinned(&self) -> bool {
+        self.toolchain_pinned
     }
 }
 
@@ -1916,6 +1926,7 @@ struct AutoProveTelemetry {
     behavioral_proof_discharged: bool,
     step_bound: u64,
     cert_kind: Option<Ext5BehavioralCertKind>,
+    toolchain_pinned: Option<bool>,
 }
 
 enum ProveParetoPayload {
@@ -3031,6 +3042,34 @@ fn admit_auto_prove_prepared(
     })
 }
 
+fn expected_stmt_head_const(expr: &OptionBNoStdExprAst) -> Option<&str> {
+    let mut cur = expr;
+    loop {
+        match cur {
+            OptionBNoStdExprAst::App(fn_expr, _) => cur = fn_expr.as_ref(),
+            OptionBNoStdExprAst::Const(name) | OptionBNoStdExprAst::ConstLevels(name, _) => {
+                return Some(name.as_str());
+            }
+            OptionBNoStdExprAst::BVar(_)
+            | OptionBNoStdExprAst::Sort(_)
+            | OptionBNoStdExprAst::Lam { ty: _, body: _ }
+            | OptionBNoStdExprAst::ForallE { ty: _, body: _ }
+            | OptionBNoStdExprAst::LetE {
+                ty: _,
+                val: _,
+                body: _,
+            }
+            | OptionBNoStdExprAst::Proj {
+                type_name: _,
+                idx: _,
+                struct_expr: _,
+            }
+            | OptionBNoStdExprAst::NatVal(_)
+            | OptionBNoStdExprAst::StrVal(_) => return None,
+        }
+    }
+}
+
 fn replay_behavioral_auto_through_gate17(
     inp: &ProveCliArgs,
     spec_id: &Blake3Hex32,
@@ -3042,6 +3081,26 @@ fn replay_behavioral_auto_through_gate17(
     artifact_blake3: &Blake3Hex32,
     bundle: &Ext5ElaboratedNld1Bundle,
 ) -> Result<(BehavioralAutoProofWitness, ProveParetoPayload), UcmCliError> {
+    if !bundle.refines_exact_machine_bytes()
+        || expected_stmt_head_const(bundle.expected_statement())
+            != Some("NobleNativeExt5.BehavioralScalarKernelCert")
+    {
+        return Err(UcmCliError::fail(
+            E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED,
+            "only machine-code-refining BehavioralScalarKernelCert may mint ProofAdmitted \
+             (BehavioralHintLoopCert is permanently blocked from ProofAdmitted)",
+        ));
+    }
+    let base_pin_hex = Blake3Hex32::from_bytes(bundle.base_checkpoint().closure_blake3()).to_hex();
+    if base_pin_hex != PINNED_EXT5_SCALAR_CERT_MEANING_BLAKE3 {
+        return Err(UcmCliError::fail(
+            E_EXT5_BASE_PIN_MISMATCH,
+            format!(
+                "Ext5 base checkpoint closure `{base_pin_hex}` != compiled-in pin \
+                 `{PINNED_EXT5_SCALAR_CERT_MEANING_BLAKE3}`"
+            ),
+        ));
+    }
     if bundle.step_bound() == 0 || bundle.step_bound() == u64::MAX {
         return Err(UcmCliError::fail(
             E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED,
@@ -3128,6 +3187,7 @@ fn replay_behavioral_auto_through_gate17(
         replayed_symbol_count,
         kernel_replay_steps,
         cert_kind: bundle.cert_kind().clone(),
+        toolchain_pinned: bundle.toolchain_pinned(),
     };
     Ok((witness, payload))
 }
@@ -3145,13 +3205,24 @@ fn try_behavioral_auto_prove(
         .map_err(|e| UcmCliError::fail(e.code, e.message))?;
     let Some(plan) = plan_opt else {
         return Ok(Err(
-            "term falls outside the automated NobleNativeRefineExt5 behavioral fragment \
-             (straight-line scalar or Z3-verified linear bounded loop)"
+            "term falls outside the automated NobleNativeRefineExt5 machine-code-refining \
+             fragment (straight-line scalar BehavioralScalarKernelCert)"
                 .to_string(),
         ));
     };
+    if !plan.refines_exact_machine_bytes() {
+        return Ok(Err(
+            "BehavioralHintLoopCert verifies only an abstract Z3-guided loop model and does not \
+             decode or refine x86-64 machine bytes; routing honestly to IntegrityAdmitted \
+             (step_bound=u64::MAX)"
+                .to_string(),
+        ));
+    }
     let bundle = match elaborate_and_export_ext5_behavioral_nld1(&plan, lean_olean_dir) {
         Ok(b) => b,
+        Err(e) if e.code == E_EXT5_BASE_PIN_MISMATCH => {
+            return Err(UcmCliError::fail(e.code, e.message));
+        }
         Err(e) => {
             return Ok(Err(format!("{}: {}", e.code, e.message)));
         }
@@ -3207,6 +3278,7 @@ fn try_behavioral_auto_prove(
             behavioral_proof_discharged: true,
             step_bound: proven_step_bound,
             cert_kind: Some(cert_kind),
+            toolchain_pinned: Some(witness.toolchain_pinned()),
         }),
     }))
 }
@@ -3280,6 +3352,7 @@ fn validate_auto_prove_artifacts(
             behavioral_proof_discharged: false,
             step_bound: prep.step_bound,
             cert_kind: None,
+            toolchain_pinned: None,
         }),
     })
 }
@@ -4106,6 +4179,10 @@ fn emit_prove_report(data: &ProveReportData<'_>) -> Result<(), UcmCliError> {
         .auto_telemetry
         .as_ref()
         .and_then(|t| t.cert_kind.as_ref());
+    let toolchain_pinned = data
+        .auto_telemetry
+        .as_ref()
+        .and_then(|t| t.toolchain_pinned);
     let json_val = json!({
         "schema": UCM_PROVE_SCHEMA_V1,
         "ok": true,
@@ -4135,6 +4212,7 @@ fn emit_prove_report(data: &ProveReportData<'_>) -> Result<(), UcmCliError> {
         "behavioral_proof_discharged": behavioral_proof_discharged,
         "step_bound": auto_step_bound,
         "behavioral_cert_kind": behavioral_cert_kind,
+        "toolchain_pinned": toolchain_pinned,
         "world_root": data.tx.world_root.to_hex(),
         "snapshot_hash": data.tx.snapshot_hash.to_hex(),
         "generation": data.tx.generation,

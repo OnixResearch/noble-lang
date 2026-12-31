@@ -19,7 +19,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use noble_pcc::cli::{cli_arg_val_checked, parse_opt_u64_checked};
-use noble_pcc::pcc_elf::toolchain::PINNED_LEAN_435_STORE_PREFIX;
+use noble_pcc::pcc_elf::toolchain::{
+    PINNED_LEANEXPORT_435_BLAKE3, PINNED_LEAN_435_BINARY_BLAKE3, PINNED_LEAN_435_STORE_PREFIX,
+    PINNED_LIBLEANSHARED_435_BLAKE3,
+};
 use noble_pcc::pcc_elf::NOBLE_TOOLCHAIN_DIR_ENV;
 use noble_pcc::pqc_lms::{decode_hex, encode_hex};
 use noble_ssa_ast::{parse_store_world_ssa, ScalarBinOp, StoreWorldStmt};
@@ -1531,6 +1534,28 @@ pub const E_EXT5_LEAN_UNAVAILABLE: &str = "E_EXT5_LEAN_UNAVAILABLE";
 /// Error code: Lean 4.35 certificate elaboration or `leanexport` failed closed.
 pub const E_EXT5_LEAN_ELAB_FAILED: &str = "E_EXT5_LEAN_ELAB_FAILED";
 
+/// Error code: resolved `NobleNativeRefineExt5.olean` base checkpoint meaning closure disagrees
+/// with the compiled-in canonical pin (`PINNED_EXT5_SCALAR_CERT_MEANING_BLAKE3` /
+/// `PINNED_EXT5_HINT_LOOP_CERT_MEANING_BLAKE3`).
+pub const E_EXT5_BASE_PIN_MISMATCH: &str = "E_EXT5_BASE_PIN_MISMATCH";
+
+/// Compiled-in BLAKE3 digest of `verification/gpu-lower/proofs/NobleNativeRefineExt5.lean`.
+pub const PINNED_EXT5_SOURCE_BLAKE3: &str =
+    "6021dd0865c9ffd2bc33e2102ce0700811f1712c9a19cbf366e67fcd14e41425";
+
+/// Compiled-in canonical `BaseEnvCheckpoint` meaning-closure BLAKE3 for
+/// `NobleNativeExt5.BehavioralScalarKernelCert` (plus `behavioralScalarKernelCert_of_validate`,
+/// `Decidable.decide`, `UInt8.instOfNat`, `BitVec.instOfNat`) compiled from
+/// `NobleNativeRefineExt5.lean` (`PINNED_EXT5_SOURCE_BLAKE3`).
+pub const PINNED_EXT5_SCALAR_CERT_MEANING_BLAKE3: &str =
+    "64a79c99c9725c75475faeccf1fda902bc7aae33cdab701a76c8e02bad0f95e2";
+
+/// Compiled-in canonical `BaseEnvCheckpoint` meaning-closure BLAKE3 for
+/// `NobleNativeExt5.BehavioralHintLoopCert` (abstract hint-loop model; never eligible for
+/// `ProofAdmitted`).
+pub const PINNED_EXT5_HINT_LOOP_CERT_MEANING_BLAKE3: &str =
+    "63ecd69a1e0629f322eb04e43acb4ed9149aa35e34538e9f14e58d492b2db357";
+
 const EXT5_MAX_BASE_NDJSON_BYTES: usize = 64 * 1024 * 1024;
 /// Kernel check limits sized for `NobleNativeRefineExt5` base + behavioral delta replay
 /// (matching `VCGEN_REFINE_KERNEL_LIMITS`).
@@ -1563,6 +1588,34 @@ pub enum Ext5BehavioralCertKind {
         ranking_fn_formula: String,
         no_wrap_64_formula: String,
     },
+}
+
+impl Ext5BehavioralCertKind {
+    /// True ONLY for certificates that decode and semantically refine the exact compiled x86-64
+    /// machine bytes (`BehavioralScalarKernelCert`). `HintGuidedBoundedLoop` proves only an
+    /// abstract loop model and NEVER refines compiled machine bytes.
+    pub const fn refines_exact_machine_bytes(&self) -> bool {
+        match self {
+            Self::StraightLineExt5 {
+                ret_slot: _,
+                stmt_count: _,
+                code_len_bytes: _,
+            } => true,
+            Self::HintGuidedBoundedLoop {
+                init_const: _,
+                step_const: _,
+                trip_count: _,
+                body_insns: _,
+                prologue_insns: _,
+                epilogue_insns: _,
+                post_target: _,
+                claimed_bound_a: _,
+                claimed_bound_b: _,
+                ranking_fn_formula: _,
+                no_wrap_64_formula: _,
+            } => false,
+        }
+    }
 }
 
 /// Sealed untrusted `NobleNativeRefineExt5` behavioral certificate plan produced by
@@ -1644,6 +1697,9 @@ impl Ext5BehavioralCertPlan {
     pub fn expected_statement(&self) -> &OptionBNoStdExprAst {
         &self.expected_statement
     }
+    pub const fn refines_exact_machine_bytes(&self) -> bool {
+        self.cert_kind.refines_exact_machine_bytes()
+    }
 }
 
 /// Sealed bundle holding a real Lean 4.35-elaborated `NobleNativeRefineExt5` `NLD1` proof delta
@@ -1651,7 +1707,7 @@ impl Ext5BehavioralCertPlan {
 ///
 /// Still unadmitted until replayed through Gate 17 (`verify_npkg_v3_embed_admitted`)!
 ///
-/// ```compile_fail,E0451
+/// ```compile_fail,E0616
 /// use noble_tools::native_refine_cli::Ext5ElaboratedNld1Bundle;
 /// fn forge(b: Ext5ElaboratedNld1Bundle) -> u64 {
 ///     b.step_bound
@@ -1668,6 +1724,9 @@ pub struct Ext5ElaboratedNld1Bundle {
     code_layout: ByteListLayout,
     step_bound: u64,
     cert_kind: Ext5BehavioralCertKind,
+    toolchain_pinned: bool,
+    lean_binary_blake3: String,
+    leanexport_binary_blake3: String,
 }
 
 impl std::fmt::Debug for Ext5ElaboratedNld1Bundle {
@@ -1683,6 +1742,9 @@ impl std::fmt::Debug for Ext5ElaboratedNld1Bundle {
             .field("code_layout", &self.code_layout)
             .field("step_bound", &self.step_bound)
             .field("cert_kind", &self.cert_kind)
+            .field("toolchain_pinned", &self.toolchain_pinned)
+            .field("lean_binary_blake3", &self.lean_binary_blake3)
+            .field("leanexport_binary_blake3", &self.leanexport_binary_blake3)
             .finish()
     }
 }
@@ -1714,6 +1776,18 @@ impl Ext5ElaboratedNld1Bundle {
     }
     pub fn cert_kind(&self) -> &Ext5BehavioralCertKind {
         &self.cert_kind
+    }
+    pub const fn refines_exact_machine_bytes(&self) -> bool {
+        self.cert_kind.refines_exact_machine_bytes()
+    }
+    pub const fn toolchain_pinned(&self) -> bool {
+        self.toolchain_pinned
+    }
+    pub fn lean_binary_blake3(&self) -> &str {
+        self.lean_binary_blake3.as_str()
+    }
+    pub fn leanexport_binary_blake3(&self) -> &str {
+        self.leanexport_binary_blake3.as_str()
     }
 }
 
@@ -1914,6 +1988,172 @@ fn expected_stmt_app3(head: &str, a: &str, b: &str, c: &str) -> OptionBNoStdExpr
     OptionBNoStdExprAst::app(ab, OptionBNoStdExprAst::Const(c.to_string()))
 }
 
+fn scalar_is_sysv_callee_saved(reg: u8) -> bool {
+    matches!(reg, 3 | 4 | 5 | 12 | 13 | 14 | 15)
+}
+
+fn scalar_mk_reg(hi_bit: bool, lo3: u8) -> u8 {
+    ((if hi_bit { 8 } else { 0 }) + (lo3 & 7)) & 15
+}
+
+fn decode_scalar_x86_rex_one(code: &[u8], pc: usize, b0: u8) -> Option<(u8, usize)> {
+    let rex_r = ((b0 >> 2) & 1) == 1;
+    let rex_b = (b0 & 1) == 1;
+    let op = *code.get(pc + 1)?;
+    match op {
+        0x89 => {
+            let modrm = *code.get(pc + 2)?;
+            if modrm >> 6 == 3 {
+                Some((scalar_mk_reg(rex_b, modrm & 7), pc + 3))
+            } else {
+                None
+            }
+        }
+        0x8B => {
+            let modrm = *code.get(pc + 2)?;
+            if modrm >> 6 == 3 {
+                Some((scalar_mk_reg(rex_r, (modrm >> 3) & 7), pc + 3))
+            } else {
+                None
+            }
+        }
+        0xB8..=0xBF if !rex_r => {
+            code.get(pc + 2..pc + 10)?;
+            Some((scalar_mk_reg(rex_b, op - 0xB8), pc + 10))
+        }
+        0xC7 if !rex_r => {
+            let modrm = *code.get(pc + 2)?;
+            if modrm >> 6 == 3 && ((modrm >> 3) & 7) == 0 {
+                code.get(pc + 3..pc + 7)?;
+                Some((scalar_mk_reg(rex_b, modrm & 7), pc + 7))
+            } else {
+                None
+            }
+        }
+        0x0F => {
+            let op2 = *code.get(pc + 2)?;
+            let modrm = *code.get(pc + 3)?;
+            if op2 == 0xAF && modrm >> 6 == 3 {
+                Some((scalar_mk_reg(rex_r, (modrm >> 3) & 7), pc + 4))
+            } else {
+                None
+            }
+        }
+        0x69 => {
+            let modrm = *code.get(pc + 2)?;
+            if modrm >> 6 == 3 {
+                code.get(pc + 3..pc + 7)?;
+                Some((scalar_mk_reg(rex_r, (modrm >> 3) & 7), pc + 7))
+            } else {
+                None
+            }
+        }
+        0x83 if !rex_r => {
+            let modrm = *code.get(pc + 2)?;
+            let _imm8 = *code.get(pc + 3)?;
+            if modrm >> 6 == 3 && matches!((modrm >> 3) & 7, 0 | 1 | 4 | 5 | 6) {
+                Some((scalar_mk_reg(rex_b, modrm & 7), pc + 4))
+            } else {
+                None
+            }
+        }
+        0x81 if !rex_r => {
+            let modrm = *code.get(pc + 2)?;
+            if modrm >> 6 == 3 && matches!((modrm >> 3) & 7, 0 | 1 | 4 | 5 | 6) {
+                code.get(pc + 3..pc + 7)?;
+                Some((scalar_mk_reg(rex_b, modrm & 7), pc + 7))
+            } else {
+                None
+            }
+        }
+        0xC1 if !rex_r => {
+            let modrm = *code.get(pc + 2)?;
+            let _imm8 = *code.get(pc + 3)?;
+            if modrm >> 6 == 3 && matches!((modrm >> 3) & 7, 0 | 4 | 5) {
+                Some((scalar_mk_reg(rex_b, modrm & 7), pc + 4))
+            } else {
+                None
+            }
+        }
+        0xD3 if !rex_r => {
+            let modrm = *code.get(pc + 2)?;
+            if modrm >> 6 == 3 && matches!((modrm >> 3) & 7, 0 | 4 | 5) {
+                Some((scalar_mk_reg(rex_b, modrm & 7), pc + 3))
+            } else {
+                None
+            }
+        }
+        0x01 | 0x29 | 0x21 | 0x09 | 0x31 => {
+            let modrm = *code.get(pc + 2)?;
+            if modrm >> 6 == 3 {
+                Some((scalar_mk_reg(rex_b, modrm & 7), pc + 3))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Decode compiled straight-line scalar x86-64 bytes using the exact `decodeScalarX86One`
+/// grammar from `NobleNativeRefineExt5.lean`, requiring zero callee-saved writes and exact
+/// `next_pc == code.len()` at `0xC3` (`ret`), returning the exact decoded instruction count.
+pub fn count_decoded_scalar_x86_insns(code: &[u8]) -> Option<u64> {
+    let mut pc = 0usize;
+    let mut steps = 0u64;
+    while pc < code.len() {
+        let b0 = *code.get(pc)?;
+        if b0 == 0xC3 {
+            return if pc + 1 == code.len() {
+                steps.checked_add(1)
+            } else {
+                None
+            };
+        }
+        let (dst, next_pc) = if (0xB8..=0xBF).contains(&b0) {
+            code.get(pc + 1..pc + 5)?;
+            (scalar_mk_reg(false, b0 - 0xB8), pc + 5)
+        } else if b0 == 0x41 {
+            let op = *code.get(pc + 1)?;
+            if (0xB8..=0xBF).contains(&op) {
+                code.get(pc + 2..pc + 6)?;
+                (scalar_mk_reg(true, op - 0xB8), pc + 6)
+            } else {
+                return None;
+            }
+        } else if b0 == 0x31 {
+            let modrm = *code.get(pc + 1)?;
+            let r1 = (modrm >> 3) & 7;
+            let r2 = modrm & 7;
+            if modrm >> 6 == 3 && r1 == r2 {
+                (scalar_mk_reg(false, r2), pc + 2)
+            } else {
+                return None;
+            }
+        } else if b0 == 0x45 {
+            let op = *code.get(pc + 1)?;
+            let modrm = *code.get(pc + 2)?;
+            let r1 = (modrm >> 3) & 7;
+            let r2 = modrm & 7;
+            if op == 0x31 && modrm >> 6 == 3 && r1 == r2 {
+                (scalar_mk_reg(true, r2), pc + 3)
+            } else {
+                return None;
+            }
+        } else if matches!(b0, 0x48 | 0x49 | 0x4C | 0x4D) {
+            decode_scalar_x86_rex_one(code, pc, b0)?
+        } else {
+            return None;
+        };
+        if scalar_is_sysv_callee_saved(dst) {
+            return None;
+        }
+        pc = next_pc;
+        steps = steps.checked_add(1)?;
+    }
+    None
+}
+
 fn build_straight_line_ext5_plan(
     prog: &noble_ssa_ast::StoreWorldSsaProgram,
     compiled_text_bytes: &[u8],
@@ -1922,7 +2162,7 @@ fn build_straight_line_ext5_plan(
     if compiled_text_bytes.is_empty() || prog.arity() > 4 {
         return None;
     }
-    let step_bound = u64::try_from(compiled_text_bytes.len()).ok()?;
+    let step_bound = count_decoded_scalar_x86_insns(compiled_text_bytes)?;
     if step_bound == 0 || step_bound == u64::MAX {
         return None;
     }
@@ -1983,16 +2223,13 @@ fn build_hint_loop_ext5_plan(
     let prologue_insns = 2u64;
     let epilogue_insns = 3u64;
     let per_iter = body_insns.checked_add(3)?;
-    let loop_steps = trip_count.checked_mul(per_iter)?;
-    let step_bound = prologue_insns
-        .checked_add(loop_steps)?
-        .checked_add(2)?
-        .checked_add(epilogue_insns)?;
-    if step_bound == u64::MAX {
-        return None;
-    }
+    let _loop_steps = trip_count.checked_mul(per_iter)?;
     let claimed_bound_a = per_iter;
     let claimed_bound_b = prologue_insns.checked_add(epilogue_insns)?.checked_add(2)?;
+    // Audit2-CRITICAL-1: `BehavioralHintLoopCert` proves only an abstract Z3-guided loop model
+    // and does NOT decode or refine compiled x86-64 machine bytes. Never claim a finite machine
+    // `step_bound` (`u64::MAX` prevents any fabricated bound or `ProofAdmitted` promotion).
+    let step_bound = u64::MAX;
 
     let chunks_lean = render_lean_chunked_bytes(compiled_text_bytes, EXT5_AUTO_CHUNK_BYTES);
     let lean_module_source = format!(
@@ -2177,18 +2414,82 @@ fn prepend_path_env(bin_dir: &Path) -> String {
     }
 }
 
+fn expected_ext5_base_pin(is_loop_cert: bool) -> &'static str {
+    if is_loop_cert {
+        PINNED_EXT5_HINT_LOOP_CERT_MEANING_BLAKE3
+    } else {
+        PINNED_EXT5_SCALAR_CERT_MEANING_BLAKE3
+    }
+}
+
+fn check_lean435_toolchain_digests(
+    lean_bin_dir: &Path,
+) -> Result<(bool, String, String), WitnessCheckError> {
+    let lean_path = lean_bin_dir.join("lean");
+    let export_path = lean_bin_dir.join("leanexport");
+    let lean_bytes = fs::read(&lean_path).map_err(|e| {
+        werr(
+            E_EXT5_LEAN_UNAVAILABLE,
+            format!("failed reading `{}`: {e}", lean_path.display()),
+        )
+    })?;
+    let export_bytes = fs::read(&export_path).map_err(|e| {
+        werr(
+            E_EXT5_LEAN_UNAVAILABLE,
+            format!("failed reading `{}`: {e}", export_path.display()),
+        )
+    })?;
+    let lean_b3 = blake3::hash(&lean_bytes).to_hex().to_string();
+    let export_b3 = blake3::hash(&export_bytes).to_hex().to_string();
+    let lib_ok = lean_bin_dir
+        .parent()
+        .map(|root| root.join("lib/lean/libleanshared.so"))
+        .filter(|p| p.is_file())
+        .map(|p| {
+            fs::read(&p).ok().is_some_and(|b| {
+                blake3::hash(&b).to_hex().as_str() == PINNED_LIBLEANSHARED_435_BLAKE3
+            })
+        })
+        .unwrap_or(false);
+    let toolchain_pinned = lean_b3 == PINNED_LEAN_435_BINARY_BLAKE3
+        && export_b3 == PINNED_LEANEXPORT_435_BLAKE3
+        && lib_ok;
+    Ok((toolchain_pinned, lean_b3, export_b3))
+}
+
 fn get_or_build_ext5_base_checkpoint(
     lean_bin_dir: &Path,
     olean_dir: &Path,
     is_loop_cert: bool,
 ) -> Result<Arc<BaseEnvCheckpoint>, WitnessCheckError> {
-    static CACHE: OnceLock<Mutex<BTreeMap<(PathBuf, bool), Arc<BaseEnvCheckpoint>>>> =
+    static CACHE: OnceLock<Mutex<BTreeMap<(PathBuf, [u8; 32], bool), Arc<BaseEnvCheckpoint>>>> =
         OnceLock::new();
     let canon_olean = fs::canonicalize(olean_dir).unwrap_or_else(|_| olean_dir.to_path_buf());
-    let key = (canon_olean.clone(), is_loop_cert);
+    let olean_file_bytes =
+        fs::read(canon_olean.join("NobleNativeRefineExt5.olean")).map_err(|e| {
+            werr(
+                E_EXT5_LEAN_UNAVAILABLE,
+                format!(
+                    "failed reading NobleNativeRefineExt5.olean in `{}`: {e}",
+                    canon_olean.display()
+                ),
+            )
+        })?;
+    let olean_file_b3 = *blake3::hash(&olean_file_bytes).as_bytes();
+    let expected_pin = expected_ext5_base_pin(is_loop_cert);
+    let key = (canon_olean.clone(), olean_file_b3, is_loop_cert);
     let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
     if let Ok(guard) = cache.lock() {
         if let Some(hit) = guard.get(&key) {
+            let cached_hex = encode_hex(&hit.closure_blake3());
+            if cached_hex != expected_pin {
+                return Err(werr(
+                    E_EXT5_BASE_PIN_MISMATCH,
+                    format!(
+                        "cached NobleNativeRefineExt5 base closure `{cached_hex}` != pinned `{expected_pin}`"
+                    ),
+                ));
+            }
             return Ok(Arc::clone(hit));
         }
     }
@@ -2230,7 +2531,7 @@ fn get_or_build_ext5_base_checkpoint(
     }
     let cp = checkpoint_base_env(
         &out.stdout,
-        BaseCheckpointRoots::AllDeclsInDag,
+        BaseCheckpointRoots::ReachableFrom(base_roots),
         EXT5_MAX_BASE_NDJSON_BYTES,
         &EXT5_KERNEL_LIMITS,
     )
@@ -2243,6 +2544,17 @@ fn get_or_build_ext5_base_checkpoint(
             ),
         )
     })?;
+    let actual_pin = encode_hex(&cp.closure_blake3());
+    if actual_pin != expected_pin {
+        return Err(werr(
+            E_EXT5_BASE_PIN_MISMATCH,
+            format!(
+                "resolved NobleNativeRefineExt5.olean base meaning-closure `{actual_pin}` != \
+                 compiled-in pin `{expected_pin}` (refusing unpinned or tampered .olean dir `{}`)",
+                canon_olean.display()
+            ),
+        ));
+    }
     let arc = Arc::new(cp);
     if let Ok(mut guard) = cache.lock() {
         guard.insert(key, Arc::clone(&arc));
@@ -2251,8 +2563,9 @@ fn get_or_build_ext5_base_checkpoint(
 }
 
 /// Elaborate an [`Ext5BehavioralCertPlan`] with real Lean 4.35 (`lean` + `leanexport`), encode a
-/// genuine `NLD1` proof delta against the `NobleNativeRefineExt5` base checkpoint, and derive its
-/// consumer-owned `meaning_closure_blake3` pin ready for Gate 17 (`verify_npkg_v3_embed_admitted`).
+/// genuine `NLD1` proof delta against the pinned `NobleNativeRefineExt5` base checkpoint, and
+/// derive its consumer-owned `meaning_closure_blake3` pin ready for Gate 17
+/// (`verify_npkg_v3_embed_admitted`).
 pub fn elaborate_and_export_ext5_behavioral_nld1(
     plan: &Ext5BehavioralCertPlan,
     lean_olean_dir_override: Option<&Path>,
@@ -2263,30 +2576,28 @@ pub fn elaborate_and_export_ext5_behavioral_nld1(
             "Lean 4.35 (lean + leanexport) not found in NOBLE_LEAN_BIN_DIR, NOBLE_TOOLCHAIN_DIR, PATH, or pins/verifier-toolchain.json",
         )
     })?;
+    let (toolchain_pinned, lean_binary_blake3, leanexport_binary_blake3) =
+        check_lean435_toolchain_digests(&lean_bin_dir)?;
     let olean_dir = resolve_ext5_olean_dir(lean_olean_dir_override).ok_or_else(|| {
         werr(
             E_EXT5_LEAN_UNAVAILABLE,
             "NobleNativeRefineExt5.olean not found in --lean-olean-dir or NOBLE_LEAN_OLEAN_DIR",
         )
     })?;
-    let is_loop_cert = matches!(
-        plan.cert_kind(),
-        Ext5BehavioralCertKind::HintGuidedBoundedLoop {
-            init_const: _,
-            step_const: _,
-            trip_count: _,
-            body_insns: _,
-            prologue_insns: _,
-            epilogue_insns: _,
-            post_target: _,
-            claimed_bound_a: _,
-            claimed_bound_b: _,
-            ranking_fn_formula: _,
-            no_wrap_64_formula: _,
-        }
-    );
+    let canon_olean_dir = fs::canonicalize(&olean_dir).unwrap_or(olean_dir);
+    let is_loop_cert = !plan.refines_exact_machine_bytes();
     let base_checkpoint =
-        get_or_build_ext5_base_checkpoint(&lean_bin_dir, &olean_dir, is_loop_cert)?;
+        get_or_build_ext5_base_checkpoint(&lean_bin_dir, &canon_olean_dir, is_loop_cert)?;
+    let expected_pin = expected_ext5_base_pin(is_loop_cert);
+    let actual_pin = encode_hex(&base_checkpoint.closure_blake3());
+    if actual_pin != expected_pin {
+        return Err(werr(
+            E_EXT5_BASE_PIN_MISMATCH,
+            format!(
+                "NobleNativeRefineExt5 base checkpoint closure `{actual_pin}` != pinned `{expected_pin}`"
+            ),
+        ));
+    }
 
     let tmp = Ext5TempDirGuard::create("ext5-auto-cert")?;
     let cert_lean_path = tmp.path().join("NobleUcmAutoCert.lean");
@@ -2298,8 +2609,8 @@ pub fn elaborate_and_export_ext5_behavioral_nld1(
         )
     })?;
 
-    // Invariant #3: staged LEAN_PATH order strictly [out_olean, staged_base].
-    let lean_path_val = format!("{}:{}", tmp.path().display(), olean_dir.display());
+    // Invariant #3 + #4: canonicalized olean dir, LEAN_PATH strictly [out_olean, base_olean].
+    let lean_path_val = format!("{}:{}", tmp.path().display(), canon_olean_dir.display());
     let path_env = prepend_path_env(&lean_bin_dir);
     let lean_out = Command::new(lean_bin_dir.join("lean"))
         .arg("-R")
@@ -2394,5 +2705,8 @@ pub fn elaborate_and_export_ext5_behavioral_nld1(
         code_layout,
         step_bound: plan.step_bound(),
         cert_kind: plan.cert_kind().clone(),
+        toolchain_pinned,
+        lean_binary_blake3,
+        leanexport_binary_blake3,
     })
 }

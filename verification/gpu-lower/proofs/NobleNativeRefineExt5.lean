@@ -3254,7 +3254,8 @@ def execScalarX86Aux (code : List UInt8) (pc : Nat) (rf : ScalarRegFile)
   | fuel' + 1 =>
     match decodeScalarX86One code pc with
     | none => none
-    | some (.ret, _) => some (rf, steps + 1)
+    | some (.ret, nextPc) =>
+      if nextPc == code.length then some (rf, steps + 1) else none
     | some (inst, nextPc) =>
       execScalarX86Aux code nextPc (execScalarInst inst rf) fuel' (steps + 1)
 
@@ -3293,7 +3294,8 @@ def symExecScalarX86Aux (code : List UInt8) (pc : Nat) (srf : ScalarSymFile)
   | fuel' + 1 =>
     match decodeScalarX86One code pc with
     | none => none
-    | some (.ret, _) => some (srf ⟨0, by omega⟩, steps + 1)
+    | some (.ret, nextPc) =>
+      if nextPc == code.length then some (srf ⟨0, by omega⟩, steps + 1) else none
     | some (inst, nextPc) =>
       if scalarInstWritesCalleeSaved inst then none
       else
@@ -3335,12 +3337,14 @@ private theorem symExecScalarX86Aux_sound
       rw [hdec] at h
       cases inst with
       | ret =>
-        simp only [] at h
-        injection h with hpair
-        injection hpair with hret hsteps
-        refine ⟨rf, ?_, ?_, hcs⟩
-        · rw [← hsteps]
-        · rw [← hret]; exact hmatch ⟨0, by omega⟩
+        cases hlen : (nextPc == code.length) with
+        | false =>
+          simp [hlen] at h
+        | true =>
+          simp [hlen] at h ⊢
+          rcases h with ⟨hret, hsteps⟩
+          refine ⟨rf, ⟨rfl, hsteps⟩, ?_, hcs⟩
+          rw [← hret]; exact hmatch ⟨0, by omega⟩
       | movRR dst src =>
         simp only [scalarInstWritesCalleeSaved] at h
         cases hcsb : scalarIsSysVCalleeSaved dst with
@@ -3730,5 +3734,17 @@ theorem negC_bad_avx2_lane_step_rejected :
       avx2LaneStep_lane64_eq .vpaddq _ _ 0 (by decide)]
   simp only [evalAvx2LaneScalar, getLane64_ofLane64Fn (fun _ => 1#64) 0 (by decide)]
   decide
+
+/-- **Negative Control (d) — Trailing Bytes After `ret` Rejected Fail-Closed (`Audit2-LOW-1`):**
+    Appending unverified trailing bytes (`0x0F 0x0B` / `0x90`) after `0xC3` (`ret`) is rejected
+    by both `validateScalarExt5` and `execScalarX86`, while the exact `ret`-terminated sequence
+    with `nextPc == code.length` validates cleanly. -/
+theorem negD_scalar_trailing_bytes_after_ret_rejected :
+    validateScalarExt5 [[0x48, 0x89, 0xF8, 0xC3, 0x0F, 0x0B]] ⟨0, .nop⟩ 10 = false ∧
+    validateScalarExt5 [[0x48, 0x89, 0xF8, 0xC3, 0x90]] ⟨0, .nop⟩ 10 = false ∧
+    (∀ rf0 : ScalarRegFile, execScalarX86 [0x48, 0x89, 0xF8, 0xC3, 0x0F, 0x0B] rf0 = none) ∧
+    validateScalarExt5 [[0x48, 0x89, 0xF8, 0xC3]] ⟨0, .nop⟩ 2 = true := by
+  refine ⟨by decide, by decide, fun _ => ?_, by decide⟩
+  rfl
 
 end NobleNativeExt5

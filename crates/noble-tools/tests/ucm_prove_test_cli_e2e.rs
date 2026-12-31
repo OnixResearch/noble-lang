@@ -27,10 +27,13 @@ use noble_store_core::core::Blake3Hex32;
 use noble_store_core::local_disk::{ShardedDiskBlobStore, E_GC_INVALID_HISTORY_LIMIT};
 use noble_store_core::storage_port::SlotStoragePort;
 use noble_tools::lms_signer::{decode_hex, encode_hex, TestLmsSigner};
-use noble_tools::native_refine_cli::NOBLE_LEAN_OLEAN_DIR_ENV;
+use noble_tools::native_refine_cli::{
+    count_decoded_scalar_x86_insns, E_EXT5_BASE_PIN_MISMATCH, NOBLE_LEAN_OLEAN_DIR_ENV,
+};
 use noble_tools::release_bundle::{
     build_and_verify_code_bound_npkg_bundle, derive_code_bound_admission_policy_json,
-    CODE_BOUND_RELEASE_BUNDLE_SCHEMA, E_RELEASE_BUNDLE_NOT_CODE_BOUND,
+    verify_code_bound_npkg_bundle_with_consumer_policy, CODE_BOUND_ONLY_TIER,
+    CODE_BOUND_RELEASE_BUNDLE_SCHEMA, E_RELEASE_BUNDLE_NOT_CODE_BOUND, SPEC_VERIFIED_TIER,
 };
 use noble_tools::ucm_cache_cli::{
     PROOF_CACHE_ROOT_FILENAME, UCM_CACHE_GET_SCHEMA_V1, UCM_CACHE_STATS_SCHEMA_V1,
@@ -51,15 +54,16 @@ use noble_tools::ucm_prove_test_cli::{
 };
 use noble_verify_core::lean_kernel_nostd::{
     checkpoint_base_env, derive_delta_meaning_closure_blake3, BaseCheckpointRoots,
-    BaseEnvCheckpoint, KernelCheckLimits,
+    BaseEnvCheckpoint, DeltaCodeBinding, KernelCheckLimits,
 };
 use noble_verify_core::npkg_core::{
     NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode, NFAT_PAYLOAD_HEADER_SIZE,
     NFAT_PAYLOAD_MAGIC, NFAT_SLICE_RECORD_SIZE,
 };
 use noble_verify_core::npkg_v3_core::{
-    verify_npkg_v3_structural_bytes, E_NPKG_V3_CODE_BINDING_MISMATCH,
-    E_NPKG_V3_MEANING_CLOSURE_MISMATCH, E_RELEASE_DEV_KEY_FORBIDDEN,
+    verify_npkg_v3_structural_bytes, NpkgV3AdmissionPolicy, NpkgV3Auth,
+    E_NPKG_V3_CODE_BINDING_MISMATCH, E_NPKG_V3_MEANING_CLOSURE_MISMATCH,
+    E_RELEASE_DEV_KEY_FORBIDDEN,
 };
 use noble_verify_core::option_b_dag::{ByteListLayout, OptionBNoStdExprAst};
 use noble_verify_ext::encode_delta_from_text_export;
@@ -5045,7 +5049,21 @@ fn linear_loop(%unused: i64) -> i64 {
     let scalar_steps = proved_scalar["step_bound"]
         .as_u64()
         .expect("finite scalar step_bound");
-    assert!(scalar_steps > 0 && scalar_steps < u64::MAX);
+    let compiled_scalar = noble_lower::store_world_regalloc::compile_store_world_ssa_regalloc(
+        scalar_nssa,
+        Some("scalar_mix"),
+    )
+    .expect("compile scalar_mix");
+    let expected_insns = count_decoded_scalar_x86_insns(&compiled_scalar.text_bytes)
+        .expect("decode scalar_mix insns");
+    assert_eq!(
+        scalar_steps, expected_insns,
+        "step_bound MUST equal exact decoded x86-64 instruction count"
+    );
+    assert!(
+        proved_scalar["toolchain_pinned"].is_boolean(),
+        "toolchain_pinned must be recorded honestly as a boolean"
+    );
     assert_eq!(
         proved_scalar["behavioral_cert_kind"]["kind"],
         "straight_line_ext5"
@@ -5068,9 +5086,10 @@ fn linear_loop(%unused: i64) -> i64 {
         scalar_steps
     );
 
-    // 2. Bounded linear loop `.nssa` -> Z3 invariant/ranking/no-wrap hint -> Lean 4.35 Ext5
-    //    BehavioralHintLoopCert NLD1 -> Gate 17 -> ProofAdmitted with closed-form step_bound!
-    let proved_loop = run_ucm_json_ok(&[
+    // 2. Audit2-CRITICAL-1: Bounded linear loop (`BehavioralHintLoopCert`) does NOT decode or
+    //    refine compiled x86-64 machine bytes, so it MUST NEVER mint `ProofAdmitted`!
+    //    (a) With `--require-proof-admitted`: MUST fail closed (`E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED`).
+    let loop_req_err = run_ucm_err_stderr(&[
         "prove",
         "math.ext5_loop",
         "--store",
@@ -5081,38 +5100,196 @@ fn linear_loop(%unused: i64) -> i64 {
         "--require-proof-admitted",
         "--json",
     ]);
-    assert_eq!(proved_loop["ok"], true);
-    assert_eq!(proved_loop["pareto_admission_tier"], "proof_admitted");
-    assert_eq!(proved_loop["auth_mode"], "auto_keyless_behavioral_proof");
-    assert_eq!(proved_loop["code_binding_only"], false);
-    assert_eq!(proved_loop["behavioral_proof_discharged"], true);
-    assert_eq!(proved_loop["live_nostd_kernel_replayed"], true);
-    assert_eq!(
-        proved_loop["checker_id"],
-        DEFAULT_UCM_PROVE_BEHAVIORAL_AUTO_CHECKER_ID
-    );
-    assert_eq!(proved_loop["step_bound"].as_u64(), Some(2 + 8 * 7 + 2 + 3));
-    assert_eq!(
-        proved_loop["behavioral_cert_kind"]["kind"],
-        "hint_guided_bounded_loop"
+    assert!(
+        loop_req_err.contains(E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED),
+        "BehavioralHintLoopCert with --require-proof-admitted MUST fail closed, got: {loop_req_err}"
     );
 
-    let resolved_loop = run_ucm_json_ok(&[
-        "resolve",
+    //    (b) Without `--require-proof-admitted`: MUST route honestly to `integrity_admitted`
+    //        with `step_bound = u64::MAX`, `code_binding_only = true`, `behavioral_proof_discharged = false`.
+    let proved_loop = run_ucm_json_ok(&[
+        "prove",
         "math.ext5_loop",
+        "--store",
+        store_s,
+        "--auto",
+        "--lean-olean-dir",
+        olean_s,
+        "--json",
+    ]);
+    assert_eq!(proved_loop["ok"], true);
+    assert_eq!(proved_loop["pareto_admission_tier"], "integrity_admitted");
+    assert_eq!(proved_loop["code_binding_only"], true);
+    assert_eq!(proved_loop["behavioral_proof_discharged"], false);
+    assert_eq!(proved_loop["step_bound"].as_u64(), Some(u64::MAX));
+    assert_eq!(proved_loop["checker_id"], DEFAULT_UCM_PROVE_AUTO_CHECKER_ID);
+
+    //    (c) BehavioralHintLoopCert MUST NEVER evict a genuine `ProofAdmitted` incumbent!
+    //        Add a distinct loop term sharing `spec_scalar` (already ProofAdmitted in the Pareto
+    //        frontier) and run `--auto --lean-olean-dir`: it MUST NOT enter the frontier or displace it!
+    let contender_loop_path = dir.path().join("linear_loop_contender.nssa");
+    let contender_loop_nssa = "\
+fn linear_loop_contender(%unused: i64) -> i64 {
+  %n = const 8
+  %step = const 9
+  %acc = const 10
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+  }
+  ret %acc
+}
+";
+    fs::write(&contender_loop_path, contender_loop_nssa).expect("write linear_loop_contender.nssa");
+    let _ = run_ucm_json_ok(&[
+        "add",
+        contender_loop_path.to_str().expect("utf8"),
+        "--as",
+        "math.ext5_loop_contender",
+        "--store",
+        store_s,
+        "--spec-id",
+        &spec_scalar,
+        "--json",
+    ]);
+    let contender = run_ucm_json_ok(&[
+        "prove",
+        "math.ext5_loop_contender",
+        "--store",
+        store_s,
+        "--auto",
+        "--lean-olean-dir",
+        olean_s,
+        "--json",
+    ]);
+    assert_eq!(contender["ok"], true);
+    assert_eq!(contender["pareto_admission_tier"], "integrity_admitted");
+    assert_eq!(contender["step_bound"].as_u64(), Some(u64::MAX));
+    assert_eq!(
+        contender["pareto_admitted_to_frontier"], false,
+        "IntegrityAdmitted hint-loop contender MUST NOT evict ProofAdmitted incumbent"
+    );
+    let resolved_after = run_ucm_json_ok(&[
+        "resolve",
+        "math.ext5_scalar",
         "--store",
         store_s,
         "--isa",
         "x86_64-baseline",
         "--json",
     ]);
-    assert_eq!(resolved_loop["ok"], true);
-    assert_eq!(resolved_loop["proof_admitted"], true);
-    assert_eq!(resolved_loop["admission_tier"], "proof_admitted");
+    assert_eq!(resolved_after["proof_admitted"], true);
     assert_eq!(
-        resolved_loop["candidate"]["metrics"]["step_bound"],
-        2 + 8 * 7 + 2 + 3
+        resolved_after["candidate"]["metrics"]["step_bound"],
+        scalar_steps
     );
+}
+
+#[test]
+fn audit2_hostile_lean_olean_dir_spoofed_ext5_rejected_fail_closed() {
+    let Some(lean_bin) = std::env::var_os("PATH").and_then(|pv| {
+        std::env::split_paths(&pv)
+            .map(|d| d.join("lean"))
+            .find(|p| p.is_file())
+    }) else {
+        return;
+    };
+    let dir = TempDirGuard::create("audit2_hostile_olean");
+    let hostile_dir = dir.path().join("hostile_oleans");
+    fs::create_dir_all(&hostile_dir).expect("mkdir hostile_oleans");
+    let hostile_lean = hostile_dir.join("NobleNativeRefineExt5.lean");
+    let hostile_olean = hostile_dir.join("NobleNativeRefineExt5.olean");
+    // Hostile module spoofing `BehavioralScalarKernelCert ... := True` + `:= trivial`!
+    let spoof_src = "\
+namespace NobleNativeExt5
+inductive ScalarBinOpKind where
+  | add | sub | band | bor | bxor | mul | shl | shr | rol
+inductive ScalarSpecStmt where
+  | nop
+  | setConst (dst : Nat) (imm : BitVec 64)
+  | copy (dst src : Nat)
+  | binOp (op : ScalarBinOpKind) (dst lhs rhs : Nat)
+  | seq (a b : ScalarSpecStmt)
+structure ScalarSpecProg where
+  retSlot : Nat
+  body : ScalarSpecStmt
+def validateScalarExt5
+    (_ : List (List UInt8)) (_ : ScalarSpecProg) (_ : Nat) : Bool := true
+def BehavioralScalarKernelCert
+    (_ : List (List UInt8)) (_ : ScalarSpecProg) (_ : Nat) : Prop := True
+theorem behavioralScalarKernelCert_of_validate
+    (c : List (List UInt8)) (s : ScalarSpecProg) (b : Nat)
+    (_ : validateScalarExt5 c s b = true) :
+    BehavioralScalarKernelCert c s b := trivial
+end NobleNativeExt5
+";
+    fs::write(&hostile_lean, spoof_src).expect("write hostile lean");
+    let out = Command::new(&lean_bin)
+        .arg("-R")
+        .arg(&hostile_dir)
+        .arg("-o")
+        .arg(&hostile_olean)
+        .arg(&hostile_lean)
+        .output()
+        .expect("compile hostile NobleNativeRefineExt5.lean");
+    assert!(
+        out.status.success(),
+        "hostile lean fixture must compile: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let store_dir = dir.path().join("store");
+    let store_s = store_dir.to_str().expect("utf8 store");
+    let scalar_path = dir.path().join("scalar_target.nssa");
+    let scalar_nssa = "\
+fn scalar_target(%a: i64, %b: i64) -> i64 {
+  %s = i64.add %a, %b
+  ret %s
+}
+";
+    fs::write(&scalar_path, scalar_nssa).expect("write scalar_target.nssa");
+    let spec_hex = Blake3Hex32::of_bytes(b"spec:audit2_hostile_olean").to_hex();
+    let _ = run_ucm_json_ok(&["init", "--store", store_s, "--json"]);
+    let _ = run_ucm_json_ok(&[
+        "add",
+        scalar_path.to_str().expect("utf8"),
+        "--as",
+        "math.hostile_target",
+        "--store",
+        store_s,
+        "--spec-id",
+        &spec_hex,
+        "--json",
+    ]);
+    let head_file = store_dir.join("ucm-branches").join("main.head");
+    let orig_head = fs::read_to_string(&head_file).expect("read head");
+    let hostile_s = hostile_dir.to_str().expect("utf8 hostile dir");
+
+    // Hostile `--lean-olean-dir` MUST fail closed with `E_EXT5_BASE_PIN_MISMATCH` both
+    // WITH and WITHOUT `--require-proof-admitted` and NEVER mint `ProofAdmitted`!
+    for extra in [&[][..], &["--require-proof-admitted"][..]] {
+        let mut args = vec![
+            "prove",
+            "math.hostile_target",
+            "--store",
+            store_s,
+            "--auto",
+            "--lean-olean-dir",
+            hostile_s,
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        let stderr = run_ucm_err_stderr(&args);
+        assert!(
+            stderr.contains(E_EXT5_BASE_PIN_MISMATCH),
+            "hostile --lean-olean-dir MUST fail closed with {E_EXT5_BASE_PIN_MISMATCH}, got: {stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(&head_file).expect("head"),
+            orig_head,
+            "hostile --lean-olean-dir MUST leave branch head untouched"
+        );
+    }
 }
 
 #[test]
@@ -5174,14 +5351,14 @@ fn ucm_prove_auto_require_proof_admitted_fails_closed_when_unprovable() {
 }
 
 #[test]
-fn release_bundle_build_and_verify_code_bound_produces_admitted_spec_verified() {
+fn release_bundle_code_bound_only_vs_consumer_policy_spec_verified() {
     let fix = live_gate17_fixture();
     let (isa_profile, e_machine) = (NpkgCoreIsaProfile::X86_64Baseline, 62u16);
     let spec_id = Blake3Hex32::of_bytes(b"spec:release_bundle_verified_e2e");
     let abi_id = Blake3Hex32::of_bytes(b"abi:release_bundle_verified_e2e");
     let signer = TestLmsSigner::from_seed([0x71; 16], [0x72; 32]);
     let code = [0x31u8, 0xc0u8, 0xc3u8];
-    let (signed_npkg, _nld1) = build_signed_live_gate17_npkg(
+    let (signed_npkg, nld1) = build_signed_live_gate17_npkg(
         fix,
         &code,
         &code,
@@ -5199,25 +5376,110 @@ fn release_bundle_build_and_verify_code_bound_produces_admitted_spec_verified() 
         LIVE_PROVE_CODE_DEF.to_string(),
     );
 
-    let verified =
-        build_and_verify_code_bound_npkg_bundle(&signed_npkg, &fix.checkpoint, &preferred).expect(
-            "live code-bound .npkg v3 MUST produce admitted: true, spec_verified: true bundle",
-        );
-    assert_eq!(verified.schema(), CODE_BOUND_RELEASE_BUNDLE_SCHEMA);
-    assert!(verified.admitted());
-    assert!(verified.spec_verified());
-    assert!(verified.code_bound());
-    assert_eq!(verified.replayed_symbol_count(), 1);
-    assert_eq!(verified.spec_id(), spec_id.to_hex());
-    assert_eq!(verified.abi_id(), abi_id.to_hex());
+    // 1. Audit2-HIGH-2: Producer-derived Eq.refl / self-extracted policy MUST NEVER earn
+    //    `spec_verified: true`, `admitted: true`, `semantic_admission: true`, or `SPEC_VERIFIED`!
+    let code_bound_only =
+        build_and_verify_code_bound_npkg_bundle(&signed_npkg, &fix.checkpoint, &preferred)
+            .expect("live code-bound .npkg v3 must verify code-binding honestly");
+    assert_eq!(code_bound_only.schema(), CODE_BOUND_RELEASE_BUNDLE_SCHEMA);
+    assert_eq!(code_bound_only.evidence_tier(), CODE_BOUND_ONLY_TIER);
+    assert!(!code_bound_only.admitted());
+    assert!(!code_bound_only.spec_verified());
+    assert!(!code_bound_only.semantic_admission());
+    assert!(code_bound_only.code_bound());
+    assert_eq!(code_bound_only.replayed_symbol_count(), 1);
+    assert_eq!(code_bound_only.spec_id(), spec_id.to_hex());
+    assert_eq!(code_bound_only.abi_id(), abi_id.to_hex());
     assert_eq!(
-        verified.policy_json()["schema"],
+        code_bound_only.policy_json()["schema"],
         "noble-npkg-v3-admission-policy/v1"
     );
-    let json = serde_json::to_value(&verified).expect("serialize VerifiedCodeBoundBundle");
-    assert_eq!(json["admitted"], true);
-    assert_eq!(json["spec_verified"], true);
+    let json = serde_json::to_value(&code_bound_only).expect("serialize VerifiedCodeBoundBundle");
+    assert_eq!(json["evidence_tier"], CODE_BOUND_ONLY_TIER);
+    assert_eq!(json["semantic_admission"], false);
+    assert_eq!(json["admitted"], false);
+    assert_eq!(json["spec_verified"], false);
     assert_eq!(json["code_bound"], true);
+
+    // 2. Explicit consumer-supplied policy API: ONLY an externally supplied NpkgV3AdmissionPolicy
+    //    (consumer-owned expected statement + consumer-pinned meaning_closure_blake3) earns
+    //    `spec_verified: true`, `admitted: true`, `semantic_admission: true`, `SPEC_VERIFIED`!
+    let key = (
+        isa_profile.as_str().to_string(),
+        LIVE_PROVE_SYMBOL_NAME.to_string(),
+    );
+    let consumer_stmt = live_gate17_expected_stmt();
+    let consumer_meaning = derive_delta_meaning_closure_blake3(
+        &fix.checkpoint,
+        &nld1,
+        &consumer_stmt,
+        LIVE_PROVE_CODE_DEF,
+        ByteListLayout::FlatU8,
+        KernelCheckLimits::default_nostd(),
+    )
+    .expect("derive consumer-pinned meaning closure");
+    let mut expected_statements = BTreeMap::new();
+    expected_statements.insert(key.clone(), consumer_stmt);
+    let mut symbol_bindings = BTreeMap::new();
+    symbol_bindings.insert(
+        key.clone(),
+        DeltaCodeBinding {
+            code_def: LIVE_PROVE_CODE_DEF.to_string(),
+            code_layout: ByteListLayout::FlatU8,
+            meaning_closure_blake3: consumer_meaning,
+        },
+    );
+    let mut expected_symbol_spec_ids = BTreeMap::new();
+    expected_symbol_spec_ids.insert(key.clone(), *spec_id.as_bytes());
+    let consumer_policy = NpkgV3AdmissionPolicy {
+        base_checkpoint: &fix.checkpoint,
+        expected_symbol_spec_ids: Some(&expected_symbol_spec_ids),
+        expected_statements: &expected_statements,
+        symbol_bindings: &symbol_bindings,
+        limits: KernelCheckLimits::default_nostd(),
+    };
+    let view = verify_npkg_v3_structural_bytes(&signed_npkg).expect("structural view");
+    let auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+        expected_spec_id: Some(*view.spec_id()),
+        expected_exec_text_blake3: Some(*view.exec_text_blake3()),
+        expected_artifact_blake3: Some(*view.artifact_blake3()),
+    };
+    let spec_verified = verify_code_bound_npkg_bundle_with_consumer_policy(
+        &signed_npkg,
+        &auth,
+        &consumer_policy,
+        code_bound_only.policy_json().clone(),
+    )
+    .expect("explicit consumer-supplied policy MUST earn SPEC_VERIFIED");
+    assert_eq!(spec_verified.evidence_tier(), SPEC_VERIFIED_TIER);
+    assert!(spec_verified.admitted());
+    assert!(spec_verified.spec_verified());
+    assert!(spec_verified.semantic_admission());
+    assert!(spec_verified.code_bound());
+
+    // Negative control 0: wrong consumer meaning pin MUST fail closed!
+    let mut wrong_bindings = symbol_bindings.clone();
+    if let Some(b) = wrong_bindings.get_mut(&key) {
+        b.meaning_closure_blake3[0] ^= 0xFF;
+    }
+    let bad_consumer_policy = NpkgV3AdmissionPolicy {
+        base_checkpoint: &fix.checkpoint,
+        expected_symbol_spec_ids: Some(&expected_symbol_spec_ids),
+        expected_statements: &expected_statements,
+        symbol_bindings: &wrong_bindings,
+        limits: KernelCheckLimits::default_nostd(),
+    };
+    let wrong_pin_err = verify_code_bound_npkg_bundle_with_consumer_policy(
+        &signed_npkg,
+        &auth,
+        &bad_consumer_policy,
+        code_bound_only.policy_json().clone(),
+    )
+    .expect_err("wrong consumer meaning_closure_blake3 MUST fail closed");
+    assert!(
+        wrong_pin_err.contains(E_NPKG_V3_MEANING_CLOSURE_MISMATCH),
+        "expected {E_NPKG_V3_MEANING_CLOSURE_MISMATCH}, got: {wrong_pin_err}"
+    );
 
     // Negative control 1: 1-bit tampered executable code in .npkg v3 MUST fail closed!
     let mut tampered = signed_npkg.clone();

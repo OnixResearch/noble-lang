@@ -1249,3 +1249,96 @@ fn wrap_sym_sum(%n: u64) -> u64 {
     assert!(!sym_wrap_hint.is_all_obligations_unsat());
     assert!(sym_wrap_hint.ext5_hint_lean_expr().is_none());
 }
+
+#[test]
+fn audit2_extract_linear_loop_rejects_post_loop_multi_loop_unmodeled_pre_and_wrong_ret_slot() {
+    let cfg = live_z3_config();
+    let cases: &[(&str, &str)] = &[
+        (
+            "post_loop_mutation",
+            r#"
+fn post_loop_mut(%unused: u64) -> u64 {
+  %n = const 4
+  %step = const 3
+  %one = const 1
+  let mut %acc = 10
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+  }
+  %acc = i64.add %acc, %one
+  ret %acc
+}
+"#,
+        ),
+        (
+            "multiple_loops",
+            r#"
+fn two_loops(%unused: u64) -> u64 {
+  %n = const 4
+  %step = const 3
+  let mut %acc = 10
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+  }
+  for %j in 0..%n {
+    %acc = i64.add %acc, %step
+  }
+  ret %acc
+}
+"#,
+        ),
+        (
+            "unmodeled_pre_loop_if_unrelated_slot",
+            r#"
+fn pre_if_unrelated(%cond: u64) -> u64 {
+  %n = const 4
+  %step = const 3
+  let mut %acc = 10
+  let mut %other = 0
+  if %cond {
+    %other = const 1
+  } else {
+    %other = const 2
+  }
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+  }
+  ret %acc
+}
+"#,
+        ),
+        (
+            "wrong_ret_slot",
+            r#"
+fn wrong_ret(%unused: u64) -> u64 {
+  %n = const 4
+  %step = const 3
+  %other = const 999
+  let mut %acc = 10
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+  }
+  ret %other
+}
+"#,
+        ),
+    ];
+
+    for &(label, src) in cases {
+        let spec = parse_contract_spec_block(src).expect(label);
+        let err1 = synthesize_loop_hints_with_z3(&spec, &cfg).expect_err(&format!(
+            "synthesize_loop_hints_with_z3 must reject `{label}`"
+        ));
+        assert_eq!(
+            err1.code, E_Z3_UNSUPPORTED_STMT,
+            "case `{label}` expected {E_Z3_UNSUPPORTED_STMT}, got {err1}"
+        );
+        let err2 = synthesize_behavioral_loop_hint_with_z3(&spec, &cfg).expect_err(&format!(
+            "synthesize_behavioral_loop_hint_with_z3 must reject `{label}`"
+        ));
+        assert_eq!(
+            err2.code, E_Z3_UNSUPPORTED_STMT,
+            "behavioral case `{label}` expected {E_Z3_UNSUPPORTED_STMT}, got {err2}"
+        );
+    }
+}
