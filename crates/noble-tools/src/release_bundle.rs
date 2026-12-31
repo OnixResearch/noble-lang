@@ -17,6 +17,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use noble_embed::npkg_v3::verify_npkg_v3_embed_admitted;
 use noble_pcc_elf_core::tcb_parsers::binary_delta_table_core::DeltaLevel;
 use noble_pcc_elf_core::tcb_parsers::cic_ev_wc_core::{MAX_KL_SYMS, MAX_V3_OPS};
 use noble_pcc_elf_core::tcb_parsers::v3_delta_ev_core::CoreDeltaExpr;
@@ -31,9 +32,12 @@ use noble_verify_core::lean_kernel_nostd::{
     verify_binary_delta_export_with_code_binding, BaseCheckpointRoots, BaseEnvCheckpoint,
     DeltaCodeBinding, DeltaVerifyPolicy, KernelCheckLimits, KernelEvalMode,
 };
-use noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes;
+use noble_verify_core::npkg_v3_core::{
+    verify_npkg_v3_structural_bytes, NpkgV3AdmissionPolicy, NpkgV3Auth,
+};
 use noble_verify_core::option_b_dag::{ByteListLayout, ExportDeclKind, OptionBNoStdExprAst};
 use noble_verify_core::pqc_lms::{encode_hex, verify_lms_signature, LmsPublicKey, LmsSignature};
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::valence_bridge::NPKG_MAGIC_V3;
@@ -660,12 +664,20 @@ fn verify_derived_code_binding_live(
     Some(meaning_pin)
 }
 
+struct DerivedSymbolPolicy {
+    key: (String, String),
+    spec_id: [u8; 32],
+    stmt_ast: OptionBNoStdExprAst,
+    binding: DeltaCodeBinding,
+    json_entry: Value,
+}
+
 fn derive_symbol_code_bound_policy_entry(
     pe: &noble_verify_core::npkg_v3_core::NpkgV3ProofEntry<'_>,
     base_checkpoint: &BaseEnvCheckpoint,
     preferred_code_defs: &BTreeMap<String, String>,
     limits: KernelCheckLimits,
-) -> Result<Option<Value>, String> {
+) -> Result<Option<DerivedSymbolPolicy>, String> {
     let delta = decode_binary_delta_export_with_limit(pe.nld1_slice(), MAX_DELTA_WIRE_BYTES)
         .map_err(|e| format!("failed decoding NLD1 for `{}`: {e}", pe.symbol_name()))?;
     let Some(target_decl) = delta
@@ -692,7 +704,7 @@ fn derive_symbol_code_bound_policy_entry(
     let Some(meaning_pin) = verify_derived_code_binding_live(
         pe,
         base_checkpoint,
-        stmt_ast,
+        stmt_ast.clone(),
         &code_def,
         code_layout,
         limits,
@@ -703,7 +715,7 @@ fn derive_symbol_code_bound_policy_entry(
         ByteListLayout::ChunkedListU8 => "chunked_list_u8",
         ByteListLayout::FlatU8 => "flat_u8",
     };
-    Ok(Some(json!({
+    let json_entry = json!({
         "isa": pe.isa_profile().as_str(),
         "symbol": pe.symbol_name(),
         "spec_id": encode_hex(pe.spec_id()),
@@ -711,7 +723,55 @@ fn derive_symbol_code_bound_policy_entry(
         "code_def": code_def,
         "code_layout": layout_str,
         "meaning_closure_blake3": encode_hex(&meaning_pin),
-    })))
+    });
+    Ok(Some(DerivedSymbolPolicy {
+        key: (
+            pe.isa_profile().as_str().to_string(),
+            pe.symbol_name().to_string(),
+        ),
+        spec_id: *pe.spec_id(),
+        stmt_ast,
+        binding: DeltaCodeBinding {
+            code_def,
+            code_layout,
+            meaning_closure_blake3: meaning_pin,
+        },
+        json_entry,
+    }))
+}
+
+fn derive_code_bound_policy_parts(
+    npkg_bytes: &[u8],
+    base_checkpoint: &BaseEnvCheckpoint,
+    preferred_code_defs: &BTreeMap<String, String>,
+) -> Result<Option<(Value, Vec<DerivedSymbolPolicy>)>, String> {
+    let view = verify_npkg_v3_structural_bytes(npkg_bytes)
+        .map_err(|e| format!("invalid .npkg v3 while deriving admission policy: {e}"))?;
+    if view.proof_entries().is_empty() {
+        return Ok(None);
+    }
+    let limits = KernelCheckLimits::default_nostd();
+    let mut parts = Vec::with_capacity(view.proof_entries().len());
+    let mut entries = Vec::with_capacity(view.proof_entries().len());
+    for pe in view.proof_entries() {
+        let Some(derived) = derive_symbol_code_bound_policy_entry(
+            pe,
+            base_checkpoint,
+            preferred_code_defs,
+            limits,
+        )?
+        else {
+            return Ok(None);
+        };
+        entries.push(derived.json_entry.clone());
+        parts.push(derived);
+    }
+    let policy_val = json!({
+        "schema": "noble-npkg-v3-admission-policy/v1",
+        "symbols": entries,
+    });
+    check_derived_policy_parse(&policy_val, view.proof_entries().len())?;
+    Ok(Some((policy_val, parts)))
 }
 
 /// Derive a complete, TCB-validated `noble-npkg-v3-admission-policy/v1` JSON document from a
@@ -723,31 +783,156 @@ pub fn derive_code_bound_admission_policy_json(
     base_checkpoint: &BaseEnvCheckpoint,
     preferred_code_defs: &BTreeMap<String, String>,
 ) -> Result<Option<Value>, String> {
+    Ok(
+        derive_code_bound_policy_parts(npkg_bytes, base_checkpoint, preferred_code_defs)?
+            .map(|(policy_val, _)| policy_val),
+    )
+}
+
+/// Schema identifier for sealed code-bound release bundle admission receipts.
+pub const CODE_BOUND_RELEASE_BUNDLE_SCHEMA: &str = "noble-code-bound-release-bundle/v1";
+
+/// Error code: `.npkg` v3 lacks a live-verified code-bound NLD1 proof for one or more symbols.
+pub const E_RELEASE_BUNDLE_NOT_CODE_BOUND: &str = "E_RELEASE_BUNDLE_NOT_CODE_BOUND";
+
+/// Sealed, non-forgeable consumer bundle receipt minted ONLY after deriving a complete
+/// code-bound `noble-npkg-v3-admission-policy/v1` AND passing live Gate-17 replay via
+/// `verify_npkg_v3_embed_admitted` with `admitted: true, spec_verified: true`.
+///
+/// ```compile_fail,E0451
+/// use noble_tools::release_bundle::VerifiedCodeBoundBundle;
+/// use serde_json::json;
+/// fn forge() -> VerifiedCodeBoundBundle {
+///     VerifiedCodeBoundBundle {
+///         schema: "noble-code-bound-release-bundle/v1",
+///         admitted: true,
+///         spec_verified: true,
+///         code_bound: true,
+///         npkg_blake3: String::new(),
+///         policy_blake3: String::new(),
+///         spec_id: String::new(),
+///         abi_id: String::new(),
+///         replayed_symbol_count: 1,
+///         policy_json: json!({}),
+///     }
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VerifiedCodeBoundBundle {
+    schema: &'static str,
+    admitted: bool,
+    spec_verified: bool,
+    code_bound: bool,
+    npkg_blake3: String,
+    policy_blake3: String,
+    spec_id: String,
+    abi_id: String,
+    replayed_symbol_count: usize,
+    policy_json: Value,
+}
+
+impl VerifiedCodeBoundBundle {
+    pub const fn schema(&self) -> &'static str {
+        self.schema
+    }
+    pub const fn admitted(&self) -> bool {
+        self.admitted
+    }
+    pub const fn spec_verified(&self) -> bool {
+        self.spec_verified
+    }
+    pub const fn code_bound(&self) -> bool {
+        self.code_bound
+    }
+    pub fn npkg_blake3(&self) -> &str {
+        self.npkg_blake3.as_str()
+    }
+    pub fn policy_blake3(&self) -> &str {
+        self.policy_blake3.as_str()
+    }
+    pub fn spec_id(&self) -> &str {
+        self.spec_id.as_str()
+    }
+    pub fn abi_id(&self) -> &str {
+        self.abi_id.as_str()
+    }
+    pub const fn replayed_symbol_count(&self) -> usize {
+        self.replayed_symbol_count
+    }
+    pub fn policy_json(&self) -> &Value {
+        &self.policy_json
+    }
+}
+
+/// Derive a complete code-bound `noble-npkg-v3-admission-policy/v1` for an `.npkg` v3 container
+/// and live-verify it through the Gate-17 choke point (`verify_npkg_v3_embed_admitted`),
+/// returning a sealed [`VerifiedCodeBoundBundle`] with `admitted: true, spec_verified: true`.
+/// Fails closed if ANY symbol lacks a live-verified code-bound proof or fails Gate-17 replay.
+pub fn build_and_verify_code_bound_npkg_bundle(
+    npkg_bytes: &[u8],
+    base_checkpoint: &BaseEnvCheckpoint,
+    preferred_code_defs: &BTreeMap<String, String>,
+) -> Result<VerifiedCodeBoundBundle, String> {
     let view = verify_npkg_v3_structural_bytes(npkg_bytes)
-        .map_err(|e| format!("invalid .npkg v3 while deriving admission policy: {e}"))?;
-    if view.proof_entries().is_empty() {
-        return Ok(None);
+        .map_err(|e| format!("E_RELEASE_BUNDLE_INVALID_NPKG: {e}"))?;
+    let Some((policy_val, parts)) =
+        derive_code_bound_policy_parts(npkg_bytes, base_checkpoint, preferred_code_defs)?
+    else {
+        return Err(
+            "E_RELEASE_BUNDLE_NOT_CODE_BOUND: one or more symbols lack a live-verified code-bound NLD1 proof"
+                .to_string(),
+        );
+    };
+    let mut expected_symbol_spec_ids = BTreeMap::new();
+    let mut expected_statements = BTreeMap::new();
+    let mut symbol_bindings = BTreeMap::new();
+    for part in parts {
+        let DerivedSymbolPolicy {
+            key,
+            spec_id,
+            stmt_ast,
+            binding,
+            json_entry: _,
+        } = part;
+        expected_symbol_spec_ids.insert(key.clone(), spec_id);
+        expected_statements.insert(key.clone(), stmt_ast);
+        symbol_bindings.insert(key, binding);
     }
-    let limits = KernelCheckLimits::default_nostd();
-    let mut entries = Vec::with_capacity(view.proof_entries().len());
-    for pe in view.proof_entries() {
-        let Some(entry) = derive_symbol_code_bound_policy_entry(
-            pe,
-            base_checkpoint,
-            preferred_code_defs,
-            limits,
-        )?
-        else {
-            return Ok(None);
-        };
-        entries.push(entry);
+    let policy = NpkgV3AdmissionPolicy {
+        base_checkpoint,
+        expected_symbol_spec_ids: Some(&expected_symbol_spec_ids),
+        expected_statements: &expected_statements,
+        symbol_bindings: &symbol_bindings,
+        limits: KernelCheckLimits::default_nostd(),
+    };
+    let auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+        expected_spec_id: Some(*view.spec_id()),
+        expected_exec_text_blake3: Some(*view.exec_text_blake3()),
+        expected_artifact_blake3: Some(*view.artifact_blake3()),
+    };
+    let (embed_binding, admitted) = verify_npkg_v3_embed_admitted(npkg_bytes, &auth, &policy)
+        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+    let inner = admitted.view();
+    if !inner.admitted() || !inner.spec_verified() || !inner.code_bound() {
+        return Err(
+            "E_RELEASE_BUNDLE_NOT_SPEC_VERIFIED: Gate-17 replay did not yield admitted=true, spec_verified=true, code_bound=true"
+                .to_string(),
+        );
     }
-    let policy_val = json!({
-        "schema": "noble-npkg-v3-admission-policy/v1",
-        "symbols": entries,
-    });
-    check_derived_policy_parse(&policy_val, view.proof_entries().len())?;
-    Ok(Some(policy_val))
+    let policy_bytes = serde_json::to_vec(&policy_val)
+        .map_err(|e| format!("failed serializing derived policy JSON: {e}"))?;
+    Ok(VerifiedCodeBoundBundle {
+        schema: CODE_BOUND_RELEASE_BUNDLE_SCHEMA,
+        admitted: true,
+        spec_verified: true,
+        code_bound: true,
+        npkg_blake3: blake3_hex(npkg_bytes),
+        policy_blake3: blake3_hex(&policy_bytes),
+        spec_id: encode_hex(embed_binding.spec_id()),
+        abi_id: encode_hex(embed_binding.abi_id()),
+        replayed_symbol_count: embed_binding.replayed_symbol_count(),
+        policy_json: policy_val,
+    })
 }
 
 fn manifest_preferred_code_defs(manifest: &Value) -> BTreeMap<String, String> {
@@ -845,6 +1030,7 @@ fn verify_code_bound_keyless_policy_replay(
         "keyless+admission-policy",
     )?;
     if verdict["admitted"].as_bool() != Some(true)
+        || verdict["spec_verified"].as_bool() != Some(true)
         || verdict["code_bound"].as_bool() != Some(true)
         || verdict["live_replayed"].as_bool() != Some(true)
         || verdict["verified"].as_bool() != Some(true)
@@ -1968,9 +2154,18 @@ pub fn prepare_bundle_artifacts(
         let host_insp_json =
             run_checked_json_command(&mut host_insp_cmd, "inspect-isa --detect-host")?;
 
+        let semantic_admission_verified = crypto_code_bound && parse_code_bound;
         Ok(json!({
-            "evidence_tier": if crypto_evidence.is_some() { "STATEMENT_CHECKED" } else { AUTHENTICATED_BYTES_TIER },
-            "semantic_admission": false,
+            "evidence_tier": if semantic_admission_verified {
+                "SPEC_VERIFIED"
+            } else if crypto_evidence.is_some() {
+                "STATEMENT_CHECKED"
+            } else {
+                AUTHENTICATED_BYTES_TIER
+            },
+            "semantic_admission": semantic_admission_verified,
+            "admitted": semantic_admission_verified,
+            "spec_verified": semantic_admission_verified,
             "crypto_npkg": {
                 "file": "lib/libnoble_crypto.npkg",
                 "size_bytes": packed_crypto.npkg_bytes.len(),
@@ -1986,6 +2181,8 @@ pub fn prepare_bundle_artifacts(
                 "spec_pins": "pins/spec-pins.json",
                 "admission_policy": crypto_policy_staged.as_ref().map(|_| "pins/crypto-admission-policy.json"),
                 "code_bound": crypto_code_bound,
+                "admitted": crypto_code_bound,
+                "spec_verified": crypto_code_bound,
             },
             "parse_npkg": {
                 "file": "lib/libnoble_parse.npkg",
@@ -2010,6 +2207,8 @@ pub fn prepare_bundle_artifacts(
                 "spec_pins": "pins/parse-spec-pins.json",
                 "admission_policy": parse_policy_staged.as_ref().map(|_| "pins/parse-admission-policy.json"),
                 "code_bound": parse_code_bound,
+                "admitted": parse_code_bound,
+                "spec_verified": parse_code_bound,
             },
             "crypto_fat_npkg": {
                 "file": "lib/libnoble_crypto_fat.npkg",

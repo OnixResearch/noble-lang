@@ -27,7 +27,11 @@ use noble_store_core::core::Blake3Hex32;
 use noble_store_core::local_disk::{ShardedDiskBlobStore, E_GC_INVALID_HISTORY_LIMIT};
 use noble_store_core::storage_port::SlotStoragePort;
 use noble_tools::lms_signer::{decode_hex, encode_hex, TestLmsSigner};
-use noble_tools::release_bundle::derive_code_bound_admission_policy_json;
+use noble_tools::native_refine_cli::NOBLE_LEAN_OLEAN_DIR_ENV;
+use noble_tools::release_bundle::{
+    build_and_verify_code_bound_npkg_bundle, derive_code_bound_admission_policy_json,
+    CODE_BOUND_RELEASE_BUNDLE_SCHEMA, E_RELEASE_BUNDLE_NOT_CODE_BOUND,
+};
 use noble_tools::ucm_cache_cli::{
     PROOF_CACHE_ROOT_FILENAME, UCM_CACHE_GET_SCHEMA_V1, UCM_CACHE_STATS_SCHEMA_V1,
 };
@@ -35,11 +39,13 @@ use noble_tools::ucm_cli::{E_NUCM_AMBIGUOUS_HASH, E_NUCM_IO, E_NUCM_STORE, E_NUC
 use noble_tools::ucm_cutoff_cli::UCM_CUTOFF_CHECK_SCHEMA_V1;
 use noble_tools::ucm_propagate_cli::UCM_RESOLVE_SCHEMA_V1;
 use noble_tools::ucm_prove_test_cli::{
-    auto_prove_max_code_bytes, DEFAULT_UCM_PROVE_AUTO_CHECKER_ID, DEFAULT_UCM_PROVE_CHECKER_ID,
+    auto_prove_max_code_bytes, DEFAULT_UCM_PROVE_AUTO_CHECKER_ID,
+    DEFAULT_UCM_PROVE_BEHAVIORAL_AUTO_CHECKER_ID, DEFAULT_UCM_PROVE_CHECKER_ID,
     DEFAULT_UCM_TEST_CHECKER_ID, DEFAULT_UCM_TEST_ISA, E_NUCM_AUTO_CODE_TOO_LARGE,
-    E_NUCM_PROVE_ABI_MISMATCH, E_NUCM_PROVE_POLICY_INVALID, E_NUCM_PROVE_SPEC_MISMATCH,
-    E_NUCM_PROVE_SYMLINK, E_NUCM_TEST_EVAL_FAILED, UCM_COMPILE_ISA_X86_64_REGALLOC,
-    UCM_COMPILE_SCHEMA_V1, UCM_GC_SCHEMA_V1, UCM_PROVE_AUTO_ADMISSION_NOTE,
+    E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED, E_NUCM_PROVE_ABI_MISMATCH, E_NUCM_PROVE_POLICY_INVALID,
+    E_NUCM_PROVE_SPEC_MISMATCH, E_NUCM_PROVE_SYMLINK, E_NUCM_TEST_EVAL_FAILED,
+    UCM_COMPILE_ISA_X86_64_REGALLOC, UCM_COMPILE_SCHEMA_V1, UCM_GC_SCHEMA_V1,
+    UCM_PROVE_AUTO_ADMISSION_NOTE, UCM_PROVE_BEHAVIORAL_AUTO_ADMISSION_NOTE,
     UCM_PROVE_KEYLESS_ADMISSION_NOTE, UCM_PROVE_LIVE_ADMISSION_NOTE, UCM_PROVE_SCHEMA_V1,
     UCM_PURE_TEST_SPEC_DOMAIN, UCM_TEST_SCHEMA_V1,
 };
@@ -4008,7 +4014,10 @@ fn ucm_prove_auto_compiles_chunks_admits_and_strict_resolves_in_one_command() {
         diag_resolve["unadmitted_fallback"]["metrics"]["step_bound"],
         u64::MAX
     );
-    assert_eq!(diag_resolve["unadmitted_fallback"]["metrics"]["ct_level"], 0);
+    assert_eq!(
+        diag_resolve["unadmitted_fallback"]["metrics"]["ct_level"],
+        0
+    );
 
     // 3. Compare `--code-layout chunked_u8` vs `--code-layout flat_u8` on multi-statement kernel.
     let _ = run_ucm_json_ok(&[
@@ -4594,9 +4603,8 @@ fn ucm_prove_auto_does_not_evict_finite_step_bound_proof_admitted_incumbent() {
     assert_ne!(auto_proved["npkg_v3_blob"], incumbent_npkg_hex);
 
     // 2b. Verify branch TermBinding.npkg_v3_blob STILL points to genuine LMS-signed incumbent!
-    let find_after = run_ucm_json_ok(&[
-        "find", "--store", store_s, "--prefix", "math.mix", "--json",
-    ]);
+    let find_after =
+        run_ucm_json_ok(&["find", "--store", store_s, "--prefix", "math.mix", "--json"]);
     assert_eq!(
         find_after["matches"][0]["npkg_v3_blob"], incumbent_npkg_hex,
         "--auto MUST NOT clobber genuine ProofAdmitted TermBinding.npkg_v3_blob on branch"
@@ -4940,5 +4948,320 @@ fn l4_auto_prove_enforces_upfront_byte_cap_before_allocation() {
             .as_u64()
             .expect("compiled_code_bytes")
             > 512
+    );
+}
+
+#[test]
+fn ucm_prove_auto_promotes_straight_line_and_loop_to_proof_admitted_live_ext5() {
+    let Some(olean_dir) = std::env::var_os("NOBLE_EXT5_TEST_OLEAN_DIR")
+        .or_else(|| std::env::var_os(NOBLE_LEAN_OLEAN_DIR_ENV))
+        .map(PathBuf::from)
+        .filter(|p| p.join("NobleNativeRefineExt5.olean").is_file())
+    else {
+        return;
+    };
+    let olean_s = olean_dir.to_str().expect("utf8 olean_dir");
+    let dir = TempDirGuard::create("auto_behavioral_ext5");
+    let store_dir = dir.path().join("store");
+    let store_s = store_dir.to_str().expect("utf8 store");
+    let scalar_path = dir.path().join("scalar_mix.nssa");
+    let loop_path = dir.path().join("linear_loop.nssa");
+
+    let scalar_nssa = "\
+fn scalar_mix(%a: i64, %b: i64) -> i64 {
+  %s = i64.add %a, %b
+  %x = i64.xor %s, %b
+  ret %x
+}
+";
+    let loop_nssa = "\
+fn linear_loop(%unused: i64) -> i64 {
+  %n = const 8
+  %step = const 7
+  %acc = const 10
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+  }
+  ret %acc
+}
+";
+    fs::write(&scalar_path, scalar_nssa).expect("write scalar_mix.nssa");
+    fs::write(&loop_path, loop_nssa).expect("write linear_loop.nssa");
+
+    let spec_scalar = Blake3Hex32::of_bytes(b"spec:ext5_auto_scalar_mix").to_hex();
+    let spec_loop = Blake3Hex32::of_bytes(b"spec:ext5_auto_linear_loop").to_hex();
+    let _ = run_ucm_json_ok(&["init", "--store", store_s, "--json"]);
+    let _ = run_ucm_json_ok(&[
+        "add",
+        scalar_path.to_str().expect("utf8"),
+        "--as",
+        "math.ext5_scalar",
+        "--store",
+        store_s,
+        "--spec-id",
+        &spec_scalar,
+        "--json",
+    ]);
+    let _ = run_ucm_json_ok(&[
+        "add",
+        loop_path.to_str().expect("utf8"),
+        "--as",
+        "math.ext5_loop",
+        "--store",
+        store_s,
+        "--spec-id",
+        &spec_loop,
+        "--json",
+    ]);
+
+    // 1. Straight-line scalar `.nssa` -> live Lean 4.35 Ext5 NLD1 -> Gate 17 -> ProofAdmitted!
+    let proved_scalar = run_ucm_json_ok(&[
+        "prove",
+        "math.ext5_scalar",
+        "--store",
+        store_s,
+        "--auto",
+        "--lean-olean-dir",
+        olean_s,
+        "--require-proof-admitted",
+        "--json",
+    ]);
+    assert_eq!(proved_scalar["ok"], true);
+    assert_eq!(proved_scalar["schema"], UCM_PROVE_SCHEMA_V1);
+    assert_eq!(proved_scalar["pareto_admission_tier"], "proof_admitted");
+    assert_eq!(proved_scalar["auth_mode"], "auto_keyless_behavioral_proof");
+    assert_eq!(proved_scalar["code_binding_only"], false);
+    assert_eq!(proved_scalar["behavioral_proof_discharged"], true);
+    assert_eq!(proved_scalar["live_nostd_kernel_replayed"], true);
+    assert_eq!(proved_scalar["pareto_admitted_to_frontier"], true);
+    assert_eq!(
+        proved_scalar["checker_id"],
+        DEFAULT_UCM_PROVE_BEHAVIORAL_AUTO_CHECKER_ID
+    );
+    assert_eq!(
+        proved_scalar["admission_note"],
+        UCM_PROVE_BEHAVIORAL_AUTO_ADMISSION_NOTE
+    );
+    let scalar_steps = proved_scalar["step_bound"]
+        .as_u64()
+        .expect("finite scalar step_bound");
+    assert!(scalar_steps > 0 && scalar_steps < u64::MAX);
+    assert_eq!(
+        proved_scalar["behavioral_cert_kind"]["kind"],
+        "straight_line_ext5"
+    );
+
+    let resolved_scalar = run_ucm_json_ok(&[
+        "resolve",
+        "math.ext5_scalar",
+        "--store",
+        store_s,
+        "--isa",
+        "x86_64-baseline",
+        "--json",
+    ]);
+    assert_eq!(resolved_scalar["ok"], true);
+    assert_eq!(resolved_scalar["proof_admitted"], true);
+    assert_eq!(resolved_scalar["admission_tier"], "proof_admitted");
+    assert_eq!(
+        resolved_scalar["candidate"]["metrics"]["step_bound"],
+        scalar_steps
+    );
+
+    // 2. Bounded linear loop `.nssa` -> Z3 invariant/ranking/no-wrap hint -> Lean 4.35 Ext5
+    //    BehavioralHintLoopCert NLD1 -> Gate 17 -> ProofAdmitted with closed-form step_bound!
+    let proved_loop = run_ucm_json_ok(&[
+        "prove",
+        "math.ext5_loop",
+        "--store",
+        store_s,
+        "--auto",
+        "--lean-olean-dir",
+        olean_s,
+        "--require-proof-admitted",
+        "--json",
+    ]);
+    assert_eq!(proved_loop["ok"], true);
+    assert_eq!(proved_loop["pareto_admission_tier"], "proof_admitted");
+    assert_eq!(proved_loop["auth_mode"], "auto_keyless_behavioral_proof");
+    assert_eq!(proved_loop["code_binding_only"], false);
+    assert_eq!(proved_loop["behavioral_proof_discharged"], true);
+    assert_eq!(proved_loop["live_nostd_kernel_replayed"], true);
+    assert_eq!(
+        proved_loop["checker_id"],
+        DEFAULT_UCM_PROVE_BEHAVIORAL_AUTO_CHECKER_ID
+    );
+    assert_eq!(proved_loop["step_bound"].as_u64(), Some(2 + 8 * 7 + 2 + 3));
+    assert_eq!(
+        proved_loop["behavioral_cert_kind"]["kind"],
+        "hint_guided_bounded_loop"
+    );
+
+    let resolved_loop = run_ucm_json_ok(&[
+        "resolve",
+        "math.ext5_loop",
+        "--store",
+        store_s,
+        "--isa",
+        "x86_64-baseline",
+        "--json",
+    ]);
+    assert_eq!(resolved_loop["ok"], true);
+    assert_eq!(resolved_loop["proof_admitted"], true);
+    assert_eq!(resolved_loop["admission_tier"], "proof_admitted");
+    assert_eq!(
+        resolved_loop["candidate"]["metrics"]["step_bound"],
+        2 + 8 * 7 + 2 + 3
+    );
+}
+
+#[test]
+fn ucm_prove_auto_require_proof_admitted_fails_closed_when_unprovable() {
+    let dir = TempDirGuard::create("auto_require_proof_fail_closed");
+    let store_dir = dir.path().join("store");
+    let store_s = store_dir.to_str().expect("utf8 store");
+    let mem_path = dir.path().join("needs_mem.nssa");
+    fs::write(&mem_path, NSSA_NEEDS_MEM).expect("write needs_mem.nssa");
+
+    let spec_hex = Blake3Hex32::of_bytes(b"spec:auto_require_proof_fail").to_hex();
+    let _ = run_ucm_json_ok(&["init", "--store", store_s, "--json"]);
+    let _ = run_ucm_json_ok(&[
+        "add",
+        mem_path.to_str().expect("utf8"),
+        "--as",
+        "math.mem_only",
+        "--store",
+        store_s,
+        "--spec-id",
+        &spec_hex,
+        "--json",
+    ]);
+    let head_file = store_dir.join("ucm-branches").join("main.head");
+    let orig_head = fs::read_to_string(&head_file).expect("read head");
+
+    // 1. `--auto --require-proof-admitted` on unsupported fragment MUST fail closed!
+    let stderr = run_ucm_err_stderr(&[
+        "prove",
+        "math.mem_only",
+        "--store",
+        store_s,
+        "--auto",
+        "--require-proof-admitted",
+        "--json",
+    ]);
+    assert!(
+        stderr.contains(E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED),
+        "expected {E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED}, got stderr={stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&head_file).expect("head"),
+        orig_head,
+        "failed --require-proof-admitted MUST leave branch head untouched"
+    );
+
+    // 2. `--require-proof-admitted` without `--auto` is rejected as a usage error.
+    let bad_usage = run_ucm_err_stderr(&[
+        "prove",
+        "math.mem_only",
+        "--store",
+        store_s,
+        "--require-proof-admitted",
+    ]);
+    assert!(
+        bad_usage.contains(E_NUCM_USAGE),
+        "expected {E_NUCM_USAGE}, got stderr={bad_usage}"
+    );
+}
+
+#[test]
+fn release_bundle_build_and_verify_code_bound_produces_admitted_spec_verified() {
+    let fix = live_gate17_fixture();
+    let (isa_profile, e_machine) = (NpkgCoreIsaProfile::X86_64Baseline, 62u16);
+    let spec_id = Blake3Hex32::of_bytes(b"spec:release_bundle_verified_e2e");
+    let abi_id = Blake3Hex32::of_bytes(b"abi:release_bundle_verified_e2e");
+    let signer = TestLmsSigner::from_seed([0x71; 16], [0x72; 32]);
+    let code = [0x31u8, 0xc0u8, 0xc3u8];
+    let (signed_npkg, _nld1) = build_signed_live_gate17_npkg(
+        fix,
+        &code,
+        &code,
+        &spec_id,
+        &abi_id,
+        isa_profile,
+        e_machine,
+        64,
+        &signer,
+    );
+
+    let mut preferred = BTreeMap::new();
+    preferred.insert(
+        LIVE_PROVE_SYMBOL_NAME.to_string(),
+        LIVE_PROVE_CODE_DEF.to_string(),
+    );
+
+    let verified =
+        build_and_verify_code_bound_npkg_bundle(&signed_npkg, &fix.checkpoint, &preferred).expect(
+            "live code-bound .npkg v3 MUST produce admitted: true, spec_verified: true bundle",
+        );
+    assert_eq!(verified.schema(), CODE_BOUND_RELEASE_BUNDLE_SCHEMA);
+    assert!(verified.admitted());
+    assert!(verified.spec_verified());
+    assert!(verified.code_bound());
+    assert_eq!(verified.replayed_symbol_count(), 1);
+    assert_eq!(verified.spec_id(), spec_id.to_hex());
+    assert_eq!(verified.abi_id(), abi_id.to_hex());
+    assert_eq!(
+        verified.policy_json()["schema"],
+        "noble-npkg-v3-admission-policy/v1"
+    );
+    let json = serde_json::to_value(&verified).expect("serialize VerifiedCodeBoundBundle");
+    assert_eq!(json["admitted"], true);
+    assert_eq!(json["spec_verified"], true);
+    assert_eq!(json["code_bound"], true);
+
+    // Negative control 1: 1-bit tampered executable code in .npkg v3 MUST fail closed!
+    let mut tampered = signed_npkg.clone();
+    let code_pos = tampered
+        .windows(code.len())
+        .rposition(|w| w == code)
+        .expect("locate code bytes in signed_npkg");
+    tampered[code_pos] ^= 0x01;
+    assert!(
+        build_and_verify_code_bound_npkg_bundle(&tampered, &fix.checkpoint, &preferred).is_err(),
+        "1-bit tampered .npkg v3 MUST fail closed in build_and_verify_code_bound_npkg_bundle"
+    );
+
+    // Negative control 2: .npkg v3 with wrong/non-code-bound NLD1 MUST fail closed!
+    let unbound_nld1 = build_minimal_nld1_delta("Noble.Unbound.NoCode");
+    let unbound_elf = build_mock_elf64(e_machine, &code);
+    let unbound_syms = [NpkgV3BuildSymbol {
+        name: LIVE_PROVE_SYMBOL_NAME,
+        exec_offset: 0,
+        size_bytes: code.len() as u32,
+        stack_bound_bytes: 64,
+        isa_profile,
+        spec_id: *spec_id.as_bytes(),
+        target_root: "Noble.Unbound.NoCode",
+        nld1_bytes: &unbound_nld1,
+    }];
+    let unbound_npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: *spec_id.as_bytes(),
+        contract_id: *Blake3Hex32::of_bytes(b"contract:unbound").as_bytes(),
+        abi_id: *abi_id.as_bytes(),
+        metadata_bytes: b"unbound-test",
+        exec_text_bytes: &code,
+        payload_bytes: &unbound_elf,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &unbound_syms,
+    })
+    .expect("build unbound npkg");
+    let err = build_and_verify_code_bound_npkg_bundle(&unbound_npkg, &fix.checkpoint, &preferred)
+        .expect_err("non-code-bound .npkg v3 MUST fail closed");
+    assert!(
+        err.contains(E_RELEASE_BUNDLE_NOT_CODE_BOUND) || err.contains("E_"),
+        "expected structured rejection error, got: {err}"
     );
 }

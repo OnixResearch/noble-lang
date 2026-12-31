@@ -10,9 +10,10 @@ use std::path::PathBuf;
 use noble_tools::z3_contract_oracle::{
     compute_query_blake3, discover_z3_binary, encode_contract_check_smt2,
     parse_contract_spec_block, resolve_z3_binary_with_env, run_z3_contract_oracle,
-    synthesize_loop_hints_with_z3, LoopInvariantVerdict, Z3OracleConfig, Z3OracleVerdict,
-    E_Z3_CONTRACT_PARSE, E_Z3_UNSUPPORTED_STMT, MAX_PRED_DEPTH, Z3_LOOP_HINT_SCHEMA,
-    Z3_ORACLE_HONESTY_NOTE, Z3_ORACLE_REPORT_SCHEMA,
+    synthesize_behavioral_loop_hint_with_z3, synthesize_loop_hints_with_z3, LoopInvariantVerdict,
+    Z3OracleConfig, Z3OracleVerdict, E_Z3_CONTRACT_PARSE, E_Z3_UNSUPPORTED_STMT, MAX_PRED_DEPTH,
+    Z3_BEHAVIORAL_LOOP_HINT_SCHEMA, Z3_LOOP_HINT_SCHEMA, Z3_ORACLE_HONESTY_NOTE,
+    Z3_ORACLE_REPORT_SCHEMA,
 };
 
 fn live_z3_config() -> Z3OracleConfig {
@@ -932,9 +933,9 @@ fn local_masked_bound(%x: u64) -> u64 {
         LoopInvariantVerdict::VerifiedHintOnly { lean_hint_text, .. } => {
             assert!(lean_hint_text.contains("def hint_local_masked_bound_no_wrap (n : BitVec 64)"));
         }
-        other => panic!(
-            "expected VerifiedHintOnly for masked non-param local count_slot, got {other:?}"
-        ),
+        other => {
+            panic!("expected VerifiedHintOnly for masked non-param local count_slot, got {other:?}")
+        }
     }
 
     // Non-param local `count_slot` that CAN wrap: caught by `no_wrap_64` (never `Unknown`/undeclared).
@@ -1127,10 +1128,7 @@ fn second_inv_bad_step(%unused: u64) -> u64 {
 
 #[test]
 fn h1_z3_discovery_resolves_verus_sibling_libexec_z3_via_path_and_fails_closed() {
-    let base = std::env::temp_dir().join(format!(
-        "noble_z3_verus_discover_{}",
-        std::process::id()
-    ));
+    let base = std::env::temp_dir().join(format!("noble_z3_verus_discover_{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     let bin_dir = base.join("bin");
     let libexec_dir = base.join("libexec").join("verus");
@@ -1167,4 +1165,87 @@ fn h1_z3_discovery_resolves_verus_sibling_libexec_z3_via_path_and_fails_closed()
     );
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn behavioral_loop_hint_bundle_synthesizes_ranking_nowrap_and_refutes_wraparound() {
+    let cfg = live_z3_config();
+
+    let safe_loop_src = r#"
+fn safe_linear_sum(%unused: u64) -> u64 {
+  %n = const 8
+  %step = const 7
+  let mut %acc = 10
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+  }
+  ret %acc
+}
+"#;
+    let safe_spec = parse_contract_spec_block(safe_loop_src).expect("parse safe_linear_sum");
+    let safe_hint = synthesize_behavioral_loop_hint_with_z3(&safe_spec, &cfg)
+        .expect("synthesize behavioral loop hint");
+    assert_eq!(safe_hint.schema(), Z3_BEHAVIORAL_LOOP_HINT_SCHEMA);
+    assert!(!safe_hint.trusted());
+    assert!(!safe_hint.admitted());
+    assert!(!safe_hint.execution_admitted());
+    assert_eq!(safe_hint.init_const(), 10);
+    assert_eq!(safe_hint.step_const(), 7);
+    assert_eq!(safe_hint.bound_const(), Some(8));
+    assert!(matches!(
+        safe_hint.invariant_verdict(),
+        LoopInvariantVerdict::VerifiedHintOnly {
+            base_case_unsat: true,
+            inductive_step_unsat: true,
+            post_bound_unsat: true,
+            ..
+        }
+    ));
+    assert!(safe_hint.ranking_strictly_decreasing_unsat());
+    assert!(safe_hint.no_wrap_64_unsat());
+    assert!(safe_hint.is_all_obligations_unsat());
+    let lean_expr = safe_hint
+        .ext5_hint_lean_expr()
+        .expect("sound hint must produce NobleNativeExt5.Z3LoopInvHint Lean expression");
+    assert!(lean_expr.contains("initConst := 10#64"));
+    assert!(lean_expr.contains("stepConst := 7#64"));
+    assert!(lean_expr.contains("maxTrips := 8"));
+    assert!(lean_expr.contains("NobleNativeExt5.Z3LoopInvHint"));
+
+    // Negative control 1: constant-bound 64-bit wraparound fails closed before Z3!
+    let const_wrap_src = r#"
+fn wrap_const_sum(%unused: u64) -> u64 {
+  %n = const 10
+  %step = const 3
+  let mut %acc = 18446744073709551610
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+  }
+  ret %acc
+}
+"#;
+    let const_wrap_spec = parse_contract_spec_block(const_wrap_src).expect("parse wrap_const_sum");
+    let const_wrap_err = synthesize_behavioral_loop_hint_with_z3(&const_wrap_spec, &cfg)
+        .expect_err("constant 64-bit wraparound must fail closed");
+    assert_eq!(const_wrap_err.code, E_Z3_CONTRACT_PARSE);
+
+    // Negative control 2: symbolic-bound wraparound MUST fail Z3 `no_wrap_64_unsat` and emit no hint!
+    let sym_wrap_src = r#"
+fn wrap_sym_sum(%n: u64) -> u64 {
+  %step = const 3
+  let mut %acc = 10
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+  }
+  ret %acc
+}
+"#;
+    let sym_wrap_spec = parse_contract_spec_block(sym_wrap_src).expect("parse wrap_sym_sum");
+    let sym_wrap_hint = synthesize_behavioral_loop_hint_with_z3(&sym_wrap_spec, &cfg)
+        .expect("synthesize wrap_sym_sum hint");
+    assert!(!sym_wrap_hint.trusted());
+    assert!(!sym_wrap_hint.admitted());
+    assert!(!sym_wrap_hint.no_wrap_64_unsat());
+    assert!(!sym_wrap_hint.is_all_obligations_unsat());
+    assert!(sym_wrap_hint.ext5_hint_lean_expr().is_none());
 }

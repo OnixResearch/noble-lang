@@ -66,6 +66,10 @@ pub const Z3_ORACLE_REPORT_SCHEMA: &str = "noble.z3-contract-oracle.v1";
 /// Schema identifier for sealed loop-invariant hint reports.
 pub const Z3_LOOP_HINT_SCHEMA: &str = "noble.z3-loop-invariant-hint.v1";
 
+/// Schema identifier for sealed behavioral loop-invariant + ranking + no-wrap hint bundles
+/// consumed as untrusted data by `NobleNativeRefineExt5.validateHintGuidedLoop`.
+pub const Z3_BEHAVIORAL_LOOP_HINT_SCHEMA: &str = "noble.z3-behavioral-loop-hint.v1";
+
 /// Mandatory honesty disclaimer pinned on every oracle report and hint.
 pub const Z3_ORACLE_HONESTY_NOTE: &str =
     "untrusted SMT counterexample/hint oracle only; Lean 4.35 + Verus required for PCC admission";
@@ -1243,8 +1247,7 @@ fn normalize_immutable_let_line(line: &str, trimmed: &str) -> String {
                 if lhs.trim().starts_with('%') {
                     let ws_len = line.len().saturating_sub(line.trim_start().len());
                     let rest_start = ws_len.saturating_add(4);
-                    if let (Some(prefix), Some(rest)) =
-                        (line.get(..ws_len), line.get(rest_start..))
+                    if let (Some(prefix), Some(rest)) = (line.get(..ws_len), line.get(rest_start..))
                     {
                         return format!("{prefix}{rest}");
                     }
@@ -2898,8 +2901,7 @@ fn build_linear_loop_shape(
             "linear accumulator must have a statically known constant initializer",
         )
     })?;
-    let bound =
-        resolve_loop_bound_source(spec, count_slot, consts, pre_stmts, max_loop_unroll)?;
+    let bound = resolve_loop_bound_source(spec, count_slot, consts, pre_stmts, max_loop_unroll)?;
     let acc_var = spec
         .slot_names
         .get(&acc_slot)
@@ -3512,4 +3514,396 @@ pub fn synthesize_loop_hints_with_z3(
             lean_hint_text,
         },
     ))
+}
+
+/// Sealed untrusted behavioral loop hint bundle (linear invariant + strict ranking function +
+/// 64-bit no-wrap side condition) targeting `NobleNativeRefineExt5.validateHintGuidedLoop`.
+///
+/// Strictly outside Noble's TCB: `trusted`, `admitted`, and `execution_admitted` are private
+/// fields permanently pinned to `false` inside `BehavioralLoopHintBundle::seal`.
+///
+/// ```compile_fail,E0451
+/// use noble_tools::z3_contract_oracle::{BehavioralLoopHintBundle, LoopInvariantVerdict};
+/// fn forge_behavioral_hint(v: LoopInvariantVerdict) -> BehavioralLoopHintBundle {
+///     BehavioralLoopHintBundle {
+///         schema: "forged",
+///         trusted: true,
+///         admitted: true,
+///         execution_admitted: true,
+///         honesty_note: "",
+///         fn_name: String::new(),
+///         ssa_blake3: String::new(),
+///         query_blake3: String::new(),
+///         acc_var: String::new(),
+///         iter_var: String::new(),
+///         init_const: 0,
+///         step_const: 1,
+///         bound_const: Some(10),
+///         ranking_fn_formula: String::new(),
+///         no_wrap_64_formula: String::new(),
+///         ranking_strictly_decreasing_unsat: true,
+///         no_wrap_64_unsat: true,
+///         invariant_verdict: v,
+///         ext5_hint_lean_expr: None,
+///     }
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BehavioralLoopHintBundle {
+    schema: &'static str,
+    trusted: bool,
+    admitted: bool,
+    execution_admitted: bool,
+    honesty_note: &'static str,
+    fn_name: String,
+    ssa_blake3: String,
+    query_blake3: String,
+    acc_var: String,
+    iter_var: String,
+    init_const: u64,
+    step_const: u64,
+    bound_const: Option<u64>,
+    ranking_fn_formula: String,
+    no_wrap_64_formula: String,
+    ranking_strictly_decreasing_unsat: bool,
+    no_wrap_64_unsat: bool,
+    invariant_verdict: LoopInvariantVerdict,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ext5_hint_lean_expr: Option<String>,
+}
+
+struct BehavioralLoopBundleInput {
+    meta: LoopHintMeta,
+    ranking_fn_formula: String,
+    no_wrap_64_formula: String,
+    ranking_strictly_decreasing_unsat: bool,
+    no_wrap_64_unsat: bool,
+    invariant_verdict: LoopInvariantVerdict,
+    ext5_hint_lean_expr: Option<String>,
+}
+
+impl BehavioralLoopHintBundle {
+    fn seal(inp: BehavioralLoopBundleInput) -> Self {
+        let BehavioralLoopBundleInput {
+            meta,
+            ranking_fn_formula,
+            no_wrap_64_formula,
+            ranking_strictly_decreasing_unsat,
+            no_wrap_64_unsat,
+            invariant_verdict,
+            ext5_hint_lean_expr,
+        } = inp;
+        let LoopHintMeta {
+            fn_name,
+            ssa_blake3,
+            query_blake3,
+            acc_var,
+            iter_var,
+            step_const,
+            init_const,
+            bound_const,
+        } = meta;
+        Self {
+            schema: Z3_BEHAVIORAL_LOOP_HINT_SCHEMA,
+            trusted: false,
+            admitted: false,
+            execution_admitted: false,
+            honesty_note: Z3_ORACLE_HONESTY_NOTE,
+            fn_name,
+            ssa_blake3,
+            query_blake3,
+            acc_var,
+            iter_var,
+            init_const,
+            step_const,
+            bound_const,
+            ranking_fn_formula,
+            no_wrap_64_formula,
+            ranking_strictly_decreasing_unsat,
+            no_wrap_64_unsat,
+            invariant_verdict,
+            ext5_hint_lean_expr,
+        }
+    }
+
+    pub const fn schema(&self) -> &'static str {
+        self.schema
+    }
+
+    pub const fn trusted(&self) -> bool {
+        self.trusted
+    }
+
+    pub const fn admitted(&self) -> bool {
+        self.admitted
+    }
+
+    pub const fn execution_admitted(&self) -> bool {
+        self.execution_admitted
+    }
+
+    pub const fn honesty_note(&self) -> &'static str {
+        self.honesty_note
+    }
+
+    pub fn fn_name(&self) -> &str {
+        self.fn_name.as_str()
+    }
+
+    pub fn ssa_blake3(&self) -> &str {
+        self.ssa_blake3.as_str()
+    }
+
+    pub fn query_blake3(&self) -> &str {
+        self.query_blake3.as_str()
+    }
+
+    pub fn acc_var(&self) -> &str {
+        self.acc_var.as_str()
+    }
+
+    pub fn iter_var(&self) -> &str {
+        self.iter_var.as_str()
+    }
+
+    pub const fn init_const(&self) -> u64 {
+        self.init_const
+    }
+
+    pub const fn step_const(&self) -> u64 {
+        self.step_const
+    }
+
+    pub const fn bound_const(&self) -> Option<u64> {
+        self.bound_const
+    }
+
+    pub fn ranking_fn_formula(&self) -> &str {
+        self.ranking_fn_formula.as_str()
+    }
+
+    pub fn no_wrap_64_formula(&self) -> &str {
+        self.no_wrap_64_formula.as_str()
+    }
+
+    pub const fn ranking_strictly_decreasing_unsat(&self) -> bool {
+        self.ranking_strictly_decreasing_unsat
+    }
+
+    pub const fn no_wrap_64_unsat(&self) -> bool {
+        self.no_wrap_64_unsat
+    }
+
+    pub fn invariant_verdict(&self) -> &LoopInvariantVerdict {
+        &self.invariant_verdict
+    }
+
+    pub fn ext5_hint_lean_expr(&self) -> Option<&str> {
+        self.ext5_hint_lean_expr.as_deref()
+    }
+
+    /// True iff Z3 returned `unsat` on all obligations (base, inductive step, strict ranking
+    /// descent, 64-bit no-wrap, and post bound) — still UNTRUSTED (`trusted() == false`) until
+    /// independently discharged by Lean 4.35 + Gate 17 replay!
+    pub fn is_all_obligations_unsat(&self) -> bool {
+        self.ranking_strictly_decreasing_unsat
+            && self.no_wrap_64_unsat
+            && matches!(
+                self.invariant_verdict,
+                LoopInvariantVerdict::VerifiedHintOnly {
+                    base_case_unsat: true,
+                    inductive_step_unsat: true,
+                    post_bound_unsat: true,
+                    invariant_formula: _,
+                    post_bound_formula: _,
+                    lean_hint_text: _,
+                }
+            )
+    }
+}
+
+fn build_ranking_and_nowrap_queries(
+    shape: &LinearLoopShape,
+    vcs: &LoopVcBundle,
+) -> (String, String, String, String) {
+    let bound_label = match shape.bound.bound_const() {
+        Some(n) => n.to_string(),
+        None => shape
+            .bound
+            .symbolic_var_name()
+            .unwrap_or(shape.iter_var.as_str())
+            .to_string(),
+    };
+    let ranking_formula = format!("{bound_label} - {}", shape.iter_var);
+    let mut rank_q = vcs.header.clone();
+    let _ = writeln!(rank_q, "(assert (bvult iter {}))", vcs.n_expr);
+    let _ = writeln!(
+        rank_q,
+        "(define-fun r_cur () (_ BitVec 64) (bvsub {} iter))",
+        vcs.n_expr
+    );
+    let _ = writeln!(
+        rank_q,
+        "(define-fun r_next () (_ BitVec 64) (bvsub {} (bvadd iter #x0000000000000001)))",
+        vcs.n_expr
+    );
+    let _ = writeln!(rank_q, "(assert (not (bvult r_next r_cur)))");
+    let _ = writeln!(rank_q, "(check-sat)\n(get-value ({}))", vcs.get_vals);
+
+    let no_wrap_formula = format!(
+        "{} + {} * {bound_label} < 2^64",
+        shape.init_const, shape.step_const
+    );
+    let mut nw_q = vcs.header.clone();
+    let init_hex = bv64_hex(shape.init_const);
+    let step_hex = bv64_hex(shape.step_const);
+    let _ = writeln!(
+        nw_q,
+        "(assert (not (bvule (bvadd ((_ zero_extend 64) {init_hex}) \
+         (bvmul ((_ zero_extend 64) {step_hex}) ((_ zero_extend 64) {}))) \
+         #x0000000000000000ffffffffffffffff)))",
+        vcs.n_expr
+    );
+    let _ = writeln!(nw_q, "(check-sat)\n(get-value ({}))", vcs.get_vals);
+    (ranking_formula, rank_q, no_wrap_formula, nw_q)
+}
+
+fn render_ext5_hint_lean_expr(shape: &LinearLoopShape) -> Option<String> {
+    let max_trips = shape.bound.bound_const()?;
+    Some(format!(
+        "({{ initConst := {}#64, stepConst := {}#64, maxTrips := {max_trips}, \
+         claimedBoundA := 7, claimedBoundB := 16, noWrapFlag := true, rankingFlag := true }} : \
+         NobleNativeExt5.Z3LoopInvHint)",
+        shape.init_const, shape.step_const
+    ))
+}
+
+/// Synthesize a complete untrusted behavioral loop hint bundle (linear invariant + strict
+/// ranking function `bound - iter` + 64-bit unsigned no-wrap side condition + post bound)
+/// using Z3 `QF_BV`, targeting `NobleNativeRefineExt5.validateHintGuidedLoop`.
+///
+/// Always seals `trusted: false`, `admitted: false`, and `execution_admitted: false`.
+pub fn synthesize_behavioral_loop_hint_with_z3(
+    spec: &ContractSpecBlock,
+    config: &Z3OracleConfig,
+) -> Result<BehavioralLoopHintBundle, Z3OracleError> {
+    let shape = extract_linear_loop(spec, config.max_loop_unroll)?;
+    let (inv_formula, inv_pred, post_formula, post_pred) =
+        match combine_invariant_clauses(&spec.invariants) {
+            Some((explicit_formula, explicit_pred)) => {
+                let (_, _, default_post_f, default_post_p) = default_linear_invariant(&shape)?;
+                (
+                    explicit_formula,
+                    explicit_pred,
+                    default_post_f,
+                    default_post_p,
+                )
+            }
+            None => default_linear_invariant(&shape)?,
+        };
+    let vcs = build_loop_vc_queries(spec, &shape, &inv_pred, &post_pred)?;
+    let (ranking_fn_formula, rank_q, no_wrap_64_formula, nw_q) =
+        build_ranking_and_nowrap_queries(&shape, &vcs);
+    let combined = format!(
+        "{}\n;;---\n{}\n;;---\n{}\n;;---\n{}\n;;---\n{}",
+        vcs.base_q, vcs.step_q, rank_q, nw_q, vcs.post_q
+    );
+    let ssa_blake3 = spec.program.ssa_blake3().to_string();
+    let query_blake3 = compute_query_blake3(&ssa_blake3, combined.as_bytes());
+    let meta = LoopHintMeta {
+        fn_name: spec.fn_name.clone(),
+        ssa_blake3,
+        query_blake3,
+        acc_var: shape.acc_var.clone(),
+        iter_var: shape.iter_var.clone(),
+        step_const: shape.step_const,
+        init_const: shape.init_const,
+        bound_const: shape.bound.bound_const(),
+    };
+    let Some(z3_bin) = discover_z3_binary(config) else {
+        return Ok(BehavioralLoopHintBundle::seal(BehavioralLoopBundleInput {
+            meta,
+            ranking_fn_formula,
+            no_wrap_64_formula,
+            ranking_strictly_decreasing_unsat: false,
+            no_wrap_64_unsat: false,
+            invariant_verdict: LoopInvariantVerdict::SolverUnavailable {
+                searched: Z3_SEARCH_ORDER_DESC,
+            },
+            ext5_hint_lean_expr: None,
+        }));
+    };
+    if let Err(verdict) = check_single_loop_vc(
+        &z3_bin,
+        &rank_q,
+        config,
+        &vcs.syms,
+        "ranking_descent",
+        &ranking_fn_formula,
+    ) {
+        return Ok(BehavioralLoopHintBundle::seal(BehavioralLoopBundleInput {
+            meta,
+            ranking_fn_formula,
+            no_wrap_64_formula,
+            ranking_strictly_decreasing_unsat: false,
+            no_wrap_64_unsat: false,
+            invariant_verdict: verdict,
+            ext5_hint_lean_expr: None,
+        }));
+    }
+    if let Err(verdict) = check_single_loop_vc(
+        &z3_bin,
+        &nw_q,
+        config,
+        &vcs.syms,
+        "no_wrap_64",
+        &no_wrap_64_formula,
+    ) {
+        return Ok(BehavioralLoopHintBundle::seal(BehavioralLoopBundleInput {
+            meta,
+            ranking_fn_formula,
+            no_wrap_64_formula,
+            ranking_strictly_decreasing_unsat: true,
+            no_wrap_64_unsat: false,
+            invariant_verdict: verdict,
+            ext5_hint_lean_expr: None,
+        }));
+    }
+    if let Err(verdict) = run_loop_vc_sequence(
+        &z3_bin,
+        spec,
+        &shape,
+        &vcs,
+        config,
+        &inv_formula,
+        &post_formula,
+    ) {
+        return Ok(BehavioralLoopHintBundle::seal(BehavioralLoopBundleInput {
+            meta,
+            ranking_fn_formula,
+            no_wrap_64_formula,
+            ranking_strictly_decreasing_unsat: true,
+            no_wrap_64_unsat: true,
+            invariant_verdict: verdict,
+            ext5_hint_lean_expr: None,
+        }));
+    }
+    let lean_hint_text = render_loop_lean_hint(spec, &shape, &inv_pred, &post_pred);
+    let ext5_hint_lean_expr = render_ext5_hint_lean_expr(&shape);
+    Ok(BehavioralLoopHintBundle::seal(BehavioralLoopBundleInput {
+        meta,
+        ranking_fn_formula,
+        no_wrap_64_formula,
+        ranking_strictly_decreasing_unsat: true,
+        no_wrap_64_unsat: true,
+        invariant_verdict: LoopInvariantVerdict::VerifiedHintOnly {
+            invariant_formula: inv_formula,
+            post_bound_formula: post_formula,
+            base_case_unsat: true,
+            inductive_step_unsat: true,
+            post_bound_unsat: true,
+            lean_hint_text,
+        },
+        ext5_hint_lean_expr,
+    }))
 }

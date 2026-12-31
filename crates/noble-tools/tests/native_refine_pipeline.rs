@@ -36,13 +36,15 @@ use noble_pcc::release::receipt::compute_proven_bound_commitment;
 use noble_ssa_ast::parse_store_world_ssa;
 use noble_tools::native_refine_cli::{
     build_composed_ext4_validation_report, certify_native_refine_from_inputs,
+    elaborate_and_export_ext5_behavioral_nld1, generate_ext5_behavioral_certificate,
     synth_closed_form_stack_bound, synth_closed_form_step_bound, CalleeClosedFormSummary,
-    NativeRefineCertifyRequest, BOUND_SYNTHESIS_MODE_CLOSED_FORM_EXT4, COMPOSED_EXT4_REPORT_SCHEMA,
-    DEFAULT_BOUND_MAX_S, DEFAULT_MAX_EXPORT_BYTES, DEFAULT_MAX_STACK_BYTES, E_CLI_UNKNOWN_ARG,
+    Ext5BehavioralCertKind, NativeRefineCertifyRequest, BOUND_SYNTHESIS_MODE_CLOSED_FORM_EXT4,
+    COMPOSED_EXT4_REPORT_SCHEMA, DEFAULT_BOUND_MAX_S, DEFAULT_MAX_EXPORT_BYTES,
+    DEFAULT_MAX_STACK_BYTES, EXT5_BEHAVIORAL_CERT_PLAN_SCHEMA, E_CLI_UNKNOWN_ARG,
     E_SYNTH_CALLEE_CLOBBER, E_SYNTH_CALL_DEPTH_EXCEEDED, E_SYNTH_FRAME_ALIGNMENT,
     E_SYNTH_NONLINEAR_LOOP, E_SYNTH_STACK_BUDGET_EXCEEDED, E_SYNTH_UNBOUNDED_LOOP,
     E_SYNTH_UNCERTIFIED_CALLEE, NATIVE_REFINE_CERTIFIED_STATUS, NATIVE_REFINE_CLI_RECEIPT_SCHEMA,
-    NATIVE_REFINE_STATEMENT_ONLY_STATUS,
+    NATIVE_REFINE_STATEMENT_ONLY_STATUS, NOBLE_LEAN_OLEAN_DIR_ENV,
 };
 use noble_verify_core::option_b_dag::decode_hex32_strict;
 use noble_verify_ext::vcgen_refine_pipeline::{
@@ -1683,4 +1685,101 @@ fn top_under_budget(buf.u8 %in, buf.u8 %out, %len: i64) -> i64 {
     let err_align = synth_closed_form_stack_bound(16, &[], &["mid_wire_frame".to_string()])
         .expect_err("non-leaf frame violating System V 16B alignment MUST fail closed");
     assert_eq!(err_align.code, E_SYNTH_FRAME_ALIGNMENT);
+}
+
+#[test]
+fn ext5_behavioral_cert_planner_and_live_lean_nld1_export() {
+    let scalar_nssa = "\
+fn ext5_add_xor(%a: i64, %b: i64) -> i64 {
+  %s = i64.add %a, %b
+  %x = i64.xor %s, %b
+  ret %x
+}
+";
+    let compiled_scalar = noble_lower::store_world_regalloc::compile_store_world_ssa_regalloc(
+        scalar_nssa,
+        Some("ext5_add_xor"),
+    )
+    .expect("compile scalar");
+    let scalar_plan =
+        generate_ext5_behavioral_certificate(scalar_nssa, &compiled_scalar.text_bytes, None)
+            .expect("plan scalar")
+            .expect("straight-line scalar must produce Ext5 plan");
+    assert_eq!(scalar_plan.schema(), EXT5_BEHAVIORAL_CERT_PLAN_SCHEMA);
+    assert!(!scalar_plan.admitted());
+    assert!(!scalar_plan.execution_admitted());
+    assert!(scalar_plan.step_bound() > 0 && scalar_plan.step_bound() < u64::MAX);
+    assert!(matches!(
+        scalar_plan.cert_kind(),
+        Ext5BehavioralCertKind::StraightLineExt5 { .. }
+    ));
+
+    let loop_nssa = "\
+fn ext5_loop_sum(%unused: i64) -> i64 {
+  %n = const 8
+  %step = const 7
+  %acc = const 10
+  for %i in 0..%n {
+    %acc = i64.add %acc, %step
+  }
+  ret %acc
+}
+";
+    let compiled_loop = noble_lower::store_world_regalloc::compile_store_world_ssa_regalloc(
+        loop_nssa,
+        Some("ext5_loop_sum"),
+    )
+    .expect("compile loop");
+    let loop_plan =
+        generate_ext5_behavioral_certificate(loop_nssa, &compiled_loop.text_bytes, None)
+            .expect("plan loop")
+            .expect("bounded linear loop must produce Z3-guided Ext5 plan");
+    assert!(!loop_plan.admitted());
+    assert!(!loop_plan.execution_admitted());
+    assert_eq!(loop_plan.step_bound(), 2 + 8 * 7 + 2 + 3);
+    assert!(matches!(
+        loop_plan.cert_kind(),
+        Ext5BehavioralCertKind::HintGuidedBoundedLoop {
+            trip_count: 8,
+            step_const: 7,
+            post_target: 66,
+            ..
+        }
+    ));
+
+    let mem_nssa = "\
+fn ext5_mem_load(buf.u8 %ptr) -> i64 {
+  %i = const 0
+  %v = buf.load.u8 %ptr, %i
+  ret %v
+}
+";
+    let compiled_mem = noble_lower::store_world_regalloc::compile_store_world_ssa_regalloc(
+        mem_nssa,
+        Some("ext5_mem_load"),
+    )
+    .expect("compile mem");
+    assert!(
+        generate_ext5_behavioral_certificate(mem_nssa, &compiled_mem.text_bytes, None)
+            .expect("mem plan")
+            .is_none(),
+        "unsupported memory-load fragment must honestly return Ok(None)"
+    );
+
+    if let Some(olean_dir) = std::env::var_os("NOBLE_EXT5_TEST_OLEAN_DIR")
+        .or_else(|| std::env::var_os(NOBLE_LEAN_OLEAN_DIR_ENV))
+        .map(PathBuf::from)
+        .filter(|p| p.join("NobleNativeRefineExt5.olean").is_file())
+    {
+        let scalar_bundle =
+            elaborate_and_export_ext5_behavioral_nld1(&scalar_plan, Some(&olean_dir))
+                .expect("live Lean 4.35 NLD1 export for StraightLineExt5");
+        assert!(!scalar_bundle.nld1_bytes().is_empty());
+        assert_eq!(scalar_bundle.step_bound(), scalar_plan.step_bound());
+
+        let loop_bundle = elaborate_and_export_ext5_behavioral_nld1(&loop_plan, Some(&olean_dir))
+            .expect("live Lean 4.35 NLD1 export for HintGuidedBoundedLoop");
+        assert!(!loop_bundle.nld1_bytes().is_empty());
+        assert_eq!(loop_bundle.step_bound(), loop_plan.step_bound());
+    }
 }

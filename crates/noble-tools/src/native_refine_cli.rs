@@ -9,14 +9,26 @@
 //! `noble_verify_ext::vcgen_refine_pipeline`, augmented with `noble_ssa_ast`
 //! alpha-normalized `ssa_blake3` parsing (ZERO compiler dependency).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use noble_pcc::cli::{cli_arg_val_checked, parse_opt_u64_checked};
+use noble_pcc::pcc_elf::toolchain::PINNED_LEAN_435_STORE_PREFIX;
+use noble_pcc::pcc_elf::NOBLE_TOOLCHAIN_DIR_ENV;
 use noble_pcc::pqc_lms::{decode_hex, encode_hex};
-use noble_ssa_ast::parse_store_world_ssa;
-use noble_verify_core::option_b_dag::decode_hex32_strict;
+use noble_ssa_ast::{parse_store_world_ssa, ScalarBinOp, StoreWorldStmt};
+use noble_verify_core::lean_kernel_nostd::{
+    checkpoint_base_env, derive_delta_meaning_closure_blake3, BaseCheckpointRoots,
+    BaseEnvCheckpoint, KernelCheckLimits,
+};
+use noble_verify_core::option_b_dag::{decode_hex32_strict, ByteListLayout, OptionBNoStdExprAst};
+use noble_verify_ext::encode_delta_from_text_export;
 use noble_verify_ext::vcgen_refine_pipeline::{
     compiled_in_vcgen_pinned_base_decls, verify_native_refine_export_nostd, AnnotatedNssaSpec,
     AnnotatedSpecConfig, ConsumerNativeRefineStatement, LinearInsnBound, UntrustedLocationHints,
@@ -26,6 +38,11 @@ use noble_verify_ext::vcgen_refine_pipeline::{
 };
 use noble_witness_check::WitnessCheckError;
 use serde::Serialize;
+
+use crate::z3_contract_oracle::{
+    parse_contract_spec_block, synthesize_behavioral_loop_hint_with_z3, BehavioralLoopHintBundle,
+    Z3OracleConfig,
+};
 
 pub(crate) fn werr(code: &'static str, msg: impl Into<String>) -> WitnessCheckError {
     WitnessCheckError::new(code, msg)
@@ -1468,4 +1485,914 @@ pub fn run_certify_native_refine_cli(
     }
 
     Ok(verdict)
+}
+
+// ============================================================================
+// Automated Ext5 Behavioral Certificate Generation & Live Lean 4.35 NLD1 Export
+// (z3_contract_oracle -> native_refine_cli Ext5 -> Lean 4.35 -> NLD1 -> Gate 17)
+// ============================================================================
+
+/// Schema identifier for untrusted `NobleNativeRefineExt5` behavioral certificate plans.
+pub const EXT5_BEHAVIORAL_CERT_PLAN_SCHEMA: &str = "noble-ext5-behavioral-cert-plan/v1";
+
+/// Lean 4.35 code-chunks definition name emitted in automated behavioral certificates.
+pub const EXT5_AUTO_CODE_DEF: &str = "NobleUcmAutoCode";
+
+/// Lean 4.35 straight-line `Ext5SpecProg` definition name.
+pub const EXT5_AUTO_SPEC_DEF: &str = "NobleUcmAutoSpec";
+
+/// Lean 4.35 finite `step_bound` definition name for straight-line kernels.
+pub const EXT5_AUTO_STEP_BOUND_DEF: &str = "NobleUcmAutoStepBound";
+
+/// Lean 4.35 `HintLoopProg` definition name for Z3-hint-guided bounded loops.
+pub const EXT5_AUTO_LOOP_DEF: &str = "NobleUcmAutoLoop";
+
+/// Lean 4.35 `Z3LoopInvHint` definition name for Z3-hint-guided bounded loops.
+pub const EXT5_AUTO_HINT_DEF: &str = "NobleUcmAutoHint";
+
+/// Lean 4.35 behavioral certificate theorem target root exported to `NLD1`.
+pub const EXT5_AUTO_TARGET_ROOT: &str = "NobleUcmAuto.behavioral_ok";
+
+/// Chunk width (bytes per `List UInt8` chunk) for `Ext5` behavioral code definitions.
+pub const EXT5_AUTO_CHUNK_BYTES: usize = 32;
+
+/// Environment variable pointing to a directory containing compiled `NobleNativeRefineExt5.olean`.
+pub const NOBLE_LEAN_OLEAN_DIR_ENV: &str = "NOBLE_LEAN_OLEAN_DIR";
+
+/// Environment variable pointing to the Lean 4.35 bin directory (`lean` + `leanexport`).
+pub const NOBLE_LEAN_BIN_DIR_ENV: &str = "NOBLE_LEAN_BIN_DIR";
+
+/// Error code: `.nssa` program falls outside the automated `Ext5` behavioral fragment.
+pub const E_EXT5_BEHAVIORAL_UNSUPPORTED: &str = "E_EXT5_BEHAVIORAL_UNSUPPORTED";
+
+/// Error code: Lean 4.35 toolchain or `NobleNativeRefineExt5.olean` directory unavailable.
+pub const E_EXT5_LEAN_UNAVAILABLE: &str = "E_EXT5_LEAN_UNAVAILABLE";
+
+/// Error code: Lean 4.35 certificate elaboration or `leanexport` failed closed.
+pub const E_EXT5_LEAN_ELAB_FAILED: &str = "E_EXT5_LEAN_ELAB_FAILED";
+
+const EXT5_MAX_BASE_NDJSON_BYTES: usize = 64 * 1024 * 1024;
+/// Kernel check limits sized for `NobleNativeRefineExt5` base + behavioral delta replay
+/// (matching `VCGEN_REFINE_KERNEL_LIMITS`).
+pub const EXT5_KERNEL_LIMITS: KernelCheckLimits = KernelCheckLimits {
+    max_steps: 100_000_000,
+    max_depth: 512,
+    max_expr_nodes: 10_000_000,
+    max_decls: 100_000,
+};
+
+/// Closed enum classifying which proved-sound `NobleNativeRefineExt5` discharge path applies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Ext5BehavioralCertKind {
+    StraightLineExt5 {
+        ret_slot: usize,
+        stmt_count: usize,
+        code_len_bytes: usize,
+    },
+    HintGuidedBoundedLoop {
+        init_const: u64,
+        step_const: u64,
+        trip_count: u64,
+        body_insns: u64,
+        prologue_insns: u64,
+        epilogue_insns: u64,
+        post_target: u64,
+        claimed_bound_a: u64,
+        claimed_bound_b: u64,
+        ranking_fn_formula: String,
+        no_wrap_64_formula: String,
+    },
+}
+
+/// Sealed untrusted `NobleNativeRefineExt5` behavioral certificate plan produced by
+/// [`generate_ext5_behavioral_certificate`] (`Serialize` only — ZERO `Deserialize`, ZERO `Default`).
+///
+/// Always carries `admitted: false, execution_admitted: false` until independently elaborated by
+/// Lean 4.35 and replayed through Gate 17 (`verify_npkg_v3_embed_admitted`).
+///
+/// ```compile_fail,E0451
+/// use noble_tools::native_refine_cli::{Ext5BehavioralCertKind, Ext5BehavioralCertPlan};
+/// use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
+/// fn forge() -> Ext5BehavioralCertPlan {
+///     Ext5BehavioralCertPlan {
+///         schema: "noble-ext5-behavioral-cert-plan/v1",
+///         admitted: true,
+///         execution_admitted: true,
+///         fn_name: String::new(),
+///         ssa_blake3: String::new(),
+///         code_def: String::new(),
+///         target_root: String::new(),
+///         step_bound: 1,
+///         cert_kind: Ext5BehavioralCertKind::StraightLineExt5 {
+///             ret_slot: 0,
+///             stmt_count: 1,
+///             code_len_bytes: 1,
+///         },
+///         lean_module_source: String::new(),
+///         expected_statement: OptionBNoStdExprAst::Const(String::new()),
+///     }
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Ext5BehavioralCertPlan {
+    schema: &'static str,
+    admitted: bool,
+    execution_admitted: bool,
+    fn_name: String,
+    ssa_blake3: String,
+    code_def: String,
+    target_root: String,
+    step_bound: u64,
+    cert_kind: Ext5BehavioralCertKind,
+    lean_module_source: String,
+    #[serde(skip_serializing)]
+    expected_statement: OptionBNoStdExprAst,
+}
+
+impl Ext5BehavioralCertPlan {
+    pub const fn schema(&self) -> &'static str {
+        self.schema
+    }
+    pub const fn admitted(&self) -> bool {
+        self.admitted
+    }
+    pub const fn execution_admitted(&self) -> bool {
+        self.execution_admitted
+    }
+    pub fn fn_name(&self) -> &str {
+        self.fn_name.as_str()
+    }
+    pub fn ssa_blake3(&self) -> &str {
+        self.ssa_blake3.as_str()
+    }
+    pub fn code_def(&self) -> &str {
+        self.code_def.as_str()
+    }
+    pub fn target_root(&self) -> &str {
+        self.target_root.as_str()
+    }
+    pub const fn step_bound(&self) -> u64 {
+        self.step_bound
+    }
+    pub fn cert_kind(&self) -> &Ext5BehavioralCertKind {
+        &self.cert_kind
+    }
+    pub fn lean_module_source(&self) -> &str {
+        self.lean_module_source.as_str()
+    }
+    pub fn expected_statement(&self) -> &OptionBNoStdExprAst {
+        &self.expected_statement
+    }
+}
+
+/// Sealed bundle holding a real Lean 4.35-elaborated `NobleNativeRefineExt5` `NLD1` proof delta
+/// plus its verified `BaseEnvCheckpoint` and consumer-owned statement / meaning-closure pin.
+///
+/// Still unadmitted until replayed through Gate 17 (`verify_npkg_v3_embed_admitted`)!
+///
+/// ```compile_fail,E0451
+/// use noble_tools::native_refine_cli::Ext5ElaboratedNld1Bundle;
+/// fn forge(b: Ext5ElaboratedNld1Bundle) -> u64 {
+///     b.step_bound
+/// }
+/// ```
+#[derive(Clone)]
+pub struct Ext5ElaboratedNld1Bundle {
+    base_checkpoint: Arc<BaseEnvCheckpoint>,
+    nld1_bytes: Vec<u8>,
+    expected_statement: OptionBNoStdExprAst,
+    meaning_closure_blake3: [u8; 32],
+    code_def: String,
+    target_root: String,
+    code_layout: ByteListLayout,
+    step_bound: u64,
+    cert_kind: Ext5BehavioralCertKind,
+}
+
+impl std::fmt::Debug for Ext5ElaboratedNld1Bundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ext5ElaboratedNld1Bundle")
+            .field("nld1_bytes_len", &self.nld1_bytes.len())
+            .field(
+                "meaning_closure_blake3",
+                &encode_hex(&self.meaning_closure_blake3),
+            )
+            .field("code_def", &self.code_def)
+            .field("target_root", &self.target_root)
+            .field("code_layout", &self.code_layout)
+            .field("step_bound", &self.step_bound)
+            .field("cert_kind", &self.cert_kind)
+            .finish()
+    }
+}
+
+impl Ext5ElaboratedNld1Bundle {
+    pub fn base_checkpoint(&self) -> &BaseEnvCheckpoint {
+        self.base_checkpoint.as_ref()
+    }
+    pub fn nld1_bytes(&self) -> &[u8] {
+        self.nld1_bytes.as_slice()
+    }
+    pub fn expected_statement(&self) -> &OptionBNoStdExprAst {
+        &self.expected_statement
+    }
+    pub const fn meaning_closure_blake3(&self) -> [u8; 32] {
+        self.meaning_closure_blake3
+    }
+    pub fn code_def(&self) -> &str {
+        self.code_def.as_str()
+    }
+    pub fn target_root(&self) -> &str {
+        self.target_root.as_str()
+    }
+    pub const fn code_layout(&self) -> ByteListLayout {
+        self.code_layout
+    }
+    pub const fn step_bound(&self) -> u64 {
+        self.step_bound
+    }
+    pub fn cert_kind(&self) -> &Ext5BehavioralCertKind {
+        &self.cert_kind
+    }
+}
+
+fn render_lean_chunked_bytes(bytes: &[u8], chunk_size: usize) -> String {
+    let mut out = String::with_capacity(bytes.len().saturating_mul(6).saturating_add(16));
+    out.push('[');
+    for (ci, chunk) in bytes.chunks(chunk_size).enumerate() {
+        if ci > 0 {
+            out.push_str(", ");
+        }
+        out.push('[');
+        for (bi, &b) in chunk.iter().enumerate() {
+            if bi > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "0x{b:02X}");
+        }
+        out.push(']');
+    }
+    out.push(']');
+    out
+}
+
+fn translate_stmt_to_ext5_spec_lean(stmt: &StoreWorldStmt) -> Option<String> {
+    match stmt {
+        StoreWorldStmt::Nop => Some("NobleNativeExt5.ScalarSpecStmt.nop".to_string()),
+        StoreWorldStmt::SetConst { dst, imm } => Some(format!(
+            "(NobleNativeExt5.ScalarSpecStmt.setConst {dst} (BitVec.ofNat 64 {imm}))"
+        )),
+        StoreWorldStmt::Copy { dst, src } => {
+            Some(format!("(NobleNativeExt5.ScalarSpecStmt.copy {dst} {src})"))
+        }
+        StoreWorldStmt::BinOp { op, dst, lhs, rhs } => match op {
+            ScalarBinOp::Add => Some(format!(
+                "(NobleNativeExt5.ScalarSpecStmt.binOp NobleNativeExt5.ScalarBinOpKind.add {dst} {lhs} {rhs})"
+            )),
+            ScalarBinOp::Sub => Some(format!(
+                "(NobleNativeExt5.ScalarSpecStmt.binOp NobleNativeExt5.ScalarBinOpKind.sub {dst} {lhs} {rhs})"
+            )),
+            ScalarBinOp::Band => Some(format!(
+                "(NobleNativeExt5.ScalarSpecStmt.binOp NobleNativeExt5.ScalarBinOpKind.band {dst} {lhs} {rhs})"
+            )),
+            ScalarBinOp::Bor => Some(format!(
+                "(NobleNativeExt5.ScalarSpecStmt.binOp NobleNativeExt5.ScalarBinOpKind.bor {dst} {lhs} {rhs})"
+            )),
+            ScalarBinOp::Bxor => Some(format!(
+                "(NobleNativeExt5.ScalarSpecStmt.binOp NobleNativeExt5.ScalarBinOpKind.bxor {dst} {lhs} {rhs})"
+            )),
+            ScalarBinOp::Mul => Some(format!(
+                "(NobleNativeExt5.ScalarSpecStmt.binOp NobleNativeExt5.ScalarBinOpKind.mul {dst} {lhs} {rhs})"
+            )),
+            ScalarBinOp::Shl => Some(format!(
+                "(NobleNativeExt5.ScalarSpecStmt.binOp NobleNativeExt5.ScalarBinOpKind.shl {dst} {lhs} {rhs})"
+            )),
+            ScalarBinOp::Shr => Some(format!(
+                "(NobleNativeExt5.ScalarSpecStmt.binOp NobleNativeExt5.ScalarBinOpKind.shr {dst} {lhs} {rhs})"
+            )),
+            ScalarBinOp::Eq
+            | ScalarBinOp::Ne
+            | ScalarBinOp::Ult
+            | ScalarBinOp::Ule
+            | ScalarBinOp::Slt
+            | ScalarBinOp::Sle => None,
+        },
+        StoreWorldStmt::Pair(first, second) => {
+            let a = translate_stmt_to_ext5_spec_lean(first)?;
+            let b = translate_stmt_to_ext5_spec_lean(second)?;
+            Some(format!("(NobleNativeExt5.ScalarSpecStmt.seq {a} {b})"))
+        }
+        StoreWorldStmt::Load {
+            rc: _,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::LoadBE {
+            rc: _,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::Store {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        }
+        | StoreWorldStmt::StoreBE {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        }
+        | StoreWorldStmt::Call {
+            dst: _,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        }
+        | StoreWorldStmt::CallSW {
+            dst: _,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        }
+        | StoreWorldStmt::IfNz {
+            cond: _,
+            then_body: _,
+            else_body: _,
+        }
+        | StoreWorldStmt::ForLoop {
+            count_slot: _,
+            iter_slot: _,
+            body: _,
+        }
+        | StoreWorldStmt::BreakIf { cond_slot: _ } => None,
+    }
+}
+
+fn stmt_contains_for_loop(stmt: &StoreWorldStmt) -> bool {
+    match stmt {
+        StoreWorldStmt::ForLoop {
+            count_slot: _,
+            iter_slot: _,
+            body: _,
+        } => true,
+        StoreWorldStmt::Pair(a, b) => stmt_contains_for_loop(a) || stmt_contains_for_loop(b),
+        StoreWorldStmt::IfNz {
+            cond: _,
+            then_body,
+            else_body,
+        } => stmt_contains_for_loop(then_body) || stmt_contains_for_loop(else_body),
+        StoreWorldStmt::Nop
+        | StoreWorldStmt::SetConst { dst: _, imm: _ }
+        | StoreWorldStmt::Copy { dst: _, src: _ }
+        | StoreWorldStmt::BinOp {
+            op: _,
+            dst: _,
+            lhs: _,
+            rhs: _,
+        }
+        | StoreWorldStmt::Load {
+            rc: _,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::LoadBE {
+            rc: _,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::Store {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        }
+        | StoreWorldStmt::StoreBE {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        }
+        | StoreWorldStmt::Call {
+            dst: _,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        }
+        | StoreWorldStmt::CallSW {
+            dst: _,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        }
+        | StoreWorldStmt::BreakIf { cond_slot: _ } => false,
+    }
+}
+
+fn expected_stmt_app3(head: &str, a: &str, b: &str, c: &str) -> OptionBNoStdExprAst {
+    let ab = OptionBNoStdExprAst::app(
+        OptionBNoStdExprAst::app(
+            OptionBNoStdExprAst::Const(head.to_string()),
+            OptionBNoStdExprAst::Const(a.to_string()),
+        ),
+        OptionBNoStdExprAst::Const(b.to_string()),
+    );
+    OptionBNoStdExprAst::app(ab, OptionBNoStdExprAst::Const(c.to_string()))
+}
+
+fn build_straight_line_ext5_plan(
+    prog: &noble_ssa_ast::StoreWorldSsaProgram,
+    compiled_text_bytes: &[u8],
+    body_lean: &str,
+) -> Option<Ext5BehavioralCertPlan> {
+    if compiled_text_bytes.is_empty() || prog.arity() > 4 {
+        return None;
+    }
+    let step_bound = u64::try_from(compiled_text_bytes.len()).ok()?;
+    if step_bound == 0 || step_bound == u64::MAX {
+        return None;
+    }
+    let chunks_lean = render_lean_chunked_bytes(compiled_text_bytes, EXT5_AUTO_CHUNK_BYTES);
+    let lean_module_source = format!(
+        "import NobleNativeRefineExt5\n\n\
+         def {EXT5_AUTO_CODE_DEF} : List (List UInt8) :=\n  {chunks_lean}\n\n\
+         def {EXT5_AUTO_SPEC_DEF} : NobleNativeExt5.ScalarSpecProg :=\n  \
+         {{ retSlot := {}, body := {body_lean} }}\n\n\
+         def {EXT5_AUTO_STEP_BOUND_DEF} : Nat := {step_bound}\n\n\
+         theorem {EXT5_AUTO_TARGET_ROOT} : NobleNativeExt5.BehavioralScalarKernelCert \
+         {EXT5_AUTO_CODE_DEF} {EXT5_AUTO_SPEC_DEF} {EXT5_AUTO_STEP_BOUND_DEF} :=\n  \
+         NobleNativeExt5.behavioralScalarKernelCert_of_validate \
+         {EXT5_AUTO_CODE_DEF} {EXT5_AUTO_SPEC_DEF} {EXT5_AUTO_STEP_BOUND_DEF} (by decide)\n",
+        prog.ret_slot()
+    );
+    let expected_statement = expected_stmt_app3(
+        "NobleNativeExt5.BehavioralScalarKernelCert",
+        EXT5_AUTO_CODE_DEF,
+        EXT5_AUTO_SPEC_DEF,
+        EXT5_AUTO_STEP_BOUND_DEF,
+    );
+    Some(Ext5BehavioralCertPlan {
+        schema: EXT5_BEHAVIORAL_CERT_PLAN_SCHEMA,
+        admitted: false,
+        execution_admitted: false,
+        fn_name: prog.fn_name().to_string(),
+        ssa_blake3: prog.ssa_blake3().to_string(),
+        code_def: EXT5_AUTO_CODE_DEF.to_string(),
+        target_root: EXT5_AUTO_TARGET_ROOT.to_string(),
+        step_bound,
+        cert_kind: Ext5BehavioralCertKind::StraightLineExt5 {
+            ret_slot: prog.ret_slot(),
+            stmt_count: prog.body().stmt_count(),
+            code_len_bytes: compiled_text_bytes.len(),
+        },
+        lean_module_source,
+        expected_statement,
+    })
+}
+
+fn build_hint_loop_ext5_plan(
+    prog: &noble_ssa_ast::StoreWorldSsaProgram,
+    compiled_text_bytes: &[u8],
+    bundle: &BehavioralLoopHintBundle,
+) -> Option<Ext5BehavioralCertPlan> {
+    if compiled_text_bytes.is_empty() || !bundle.is_all_obligations_unsat() {
+        return None;
+    }
+    let trip_count = bundle.bound_const()?;
+    let init_const = bundle.init_const();
+    let step_const = bundle.step_const();
+    let delta_u128 = u128::from(step_const).checked_mul(u128::from(trip_count))?;
+    let total_u128 = u128::from(init_const).checked_add(delta_u128)?;
+    let post_target = u64::try_from(total_u128).ok()?;
+
+    let body_insns = 4u64;
+    let prologue_insns = 2u64;
+    let epilogue_insns = 3u64;
+    let per_iter = body_insns.checked_add(3)?;
+    let loop_steps = trip_count.checked_mul(per_iter)?;
+    let step_bound = prologue_insns
+        .checked_add(loop_steps)?
+        .checked_add(2)?
+        .checked_add(epilogue_insns)?;
+    if step_bound == u64::MAX {
+        return None;
+    }
+    let claimed_bound_a = per_iter;
+    let claimed_bound_b = prologue_insns.checked_add(epilogue_insns)?.checked_add(2)?;
+
+    let chunks_lean = render_lean_chunked_bytes(compiled_text_bytes, EXT5_AUTO_CHUNK_BYTES);
+    let lean_module_source = format!(
+        "import NobleNativeRefineExt5\n\n\
+         def {EXT5_AUTO_CODE_DEF} : List (List UInt8) :=\n  {chunks_lean}\n\n\
+         def {EXT5_AUTO_LOOP_DEF} : NobleNativeExt5.HintLoopProg := {{\n  \
+         initAcc := BitVec.ofNat 64 {init_const},\n  \
+         stepVal := BitVec.ofNat 64 {step_const},\n  \
+         tripCount := {trip_count},\n  \
+         bodyInsns := {body_insns},\n  \
+         prologueInsns := {prologue_insns},\n  \
+         epilogueInsns := {epilogue_insns},\n  \
+         postTarget := BitVec.ofNat 64 {post_target}\n}}\n\n\
+         def {EXT5_AUTO_HINT_DEF} : NobleNativeExt5.Z3LoopInvHint := {{\n  \
+         initConst := BitVec.ofNat 64 {init_const},\n  \
+         stepConst := BitVec.ofNat 64 {step_const},\n  \
+         maxTrips := {trip_count},\n  \
+         claimedBoundA := {claimed_bound_a},\n  \
+         claimedBoundB := {claimed_bound_b},\n  \
+         noWrapFlag := true,\n  \
+         rankingFlag := true\n}}\n\n\
+         theorem {EXT5_AUTO_TARGET_ROOT} : NobleNativeExt5.BehavioralHintLoopCert \
+         {EXT5_AUTO_CODE_DEF} {EXT5_AUTO_LOOP_DEF} {EXT5_AUTO_HINT_DEF} :=\n  \
+         NobleNativeExt5.behavioralHintLoopCert_of_validate \
+         {EXT5_AUTO_CODE_DEF} {EXT5_AUTO_LOOP_DEF} {EXT5_AUTO_HINT_DEF} \
+         (by decide) (by decide)\n"
+    );
+    let expected_statement = expected_stmt_app3(
+        "NobleNativeExt5.BehavioralHintLoopCert",
+        EXT5_AUTO_CODE_DEF,
+        EXT5_AUTO_LOOP_DEF,
+        EXT5_AUTO_HINT_DEF,
+    );
+    Some(Ext5BehavioralCertPlan {
+        schema: EXT5_BEHAVIORAL_CERT_PLAN_SCHEMA,
+        admitted: false,
+        execution_admitted: false,
+        fn_name: prog.fn_name().to_string(),
+        ssa_blake3: prog.ssa_blake3().to_string(),
+        code_def: EXT5_AUTO_CODE_DEF.to_string(),
+        target_root: EXT5_AUTO_TARGET_ROOT.to_string(),
+        step_bound,
+        cert_kind: Ext5BehavioralCertKind::HintGuidedBoundedLoop {
+            init_const,
+            step_const,
+            trip_count,
+            body_insns,
+            prologue_insns,
+            epilogue_insns,
+            post_target,
+            claimed_bound_a,
+            claimed_bound_b,
+            ranking_fn_formula: bundle.ranking_fn_formula().to_string(),
+            no_wrap_64_formula: bundle.no_wrap_64_formula().to_string(),
+        },
+        lean_module_source,
+        expected_statement,
+    })
+}
+
+/// Generate an untrusted `NobleNativeRefineExt5` behavioral certificate plan from `.nssa` source,
+/// compiled x86-64 machine bytes, and an optional Z3 [`BehavioralLoopHintBundle`].
+///
+/// - For straight-line scalar `.nssa` (`arity <= 4`), emits a `BehavioralNativeKernelCert` plan.
+/// - For linear bounded loops (`for`), queries Z3 via [`synthesize_behavioral_loop_hint_with_z3`]
+///   (unless `z3_hint` is already supplied) and emits a `BehavioralHintLoopCert` plan when all 5
+///   `QF_BV` obligations return `unsat`.
+/// - Returns `Ok(None)` honestly when the term falls outside the automated `Ext5` fragment.
+pub fn generate_ext5_behavioral_certificate(
+    nssa_source: &str,
+    compiled_text_bytes: &[u8],
+    z3_hint: Option<&BehavioralLoopHintBundle>,
+) -> Result<Option<Ext5BehavioralCertPlan>, WitnessCheckError> {
+    if compiled_text_bytes.is_empty() {
+        return Ok(None);
+    }
+    let exec_nssa = AnnotatedNssaSpec::extract_executable_nssa(nssa_source);
+    let prog = parse_store_world_ssa(&exec_nssa).map_err(|e| {
+        werr(
+            E_VCGEN_SPEC_MISMATCH,
+            format!("trusted noble-ssa-ast parse failed during Ext5 cert planning: {e}"),
+        )
+    })?;
+    if let Some(body_lean) = translate_stmt_to_ext5_spec_lean(prog.body()) {
+        return Ok(build_straight_line_ext5_plan(
+            &prog,
+            compiled_text_bytes,
+            &body_lean,
+        ));
+    }
+    if stmt_contains_for_loop(prog.body()) {
+        let owned_hint = match z3_hint {
+            Some(h) => Some(h.clone()),
+            None => match parse_contract_spec_block(nssa_source) {
+                Ok(spec) => {
+                    synthesize_behavioral_loop_hint_with_z3(&spec, &Z3OracleConfig::new()).ok()
+                }
+                Err(_) => None,
+            },
+        };
+        if let Some(ref hint) = owned_hint {
+            return Ok(build_hint_loop_ext5_plan(&prog, compiled_text_bytes, hint));
+        }
+    }
+    Ok(None)
+}
+
+fn discover_lean435_bin_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var(NOBLE_LEAN_BIN_DIR_ENV) {
+        let p = PathBuf::from(dir);
+        if p.join("lean").is_file() && p.join("leanexport").is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(tc) = std::env::var(NOBLE_TOOLCHAIN_DIR_ENV) {
+        let p = PathBuf::from(tc).join("bin");
+        if p.join("lean").is_file() && p.join("leanexport").is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for entry in std::env::split_paths(&path_var) {
+            if entry.join("lean").is_file() && entry.join("leanexport").is_file() {
+                return Some(entry);
+            }
+        }
+    }
+    let pinned_bin = PathBuf::from(PINNED_LEAN_435_STORE_PREFIX).join("bin");
+    if pinned_bin.join("lean").is_file() && pinned_bin.join("leanexport").is_file() {
+        return Some(pinned_bin);
+    }
+    None
+}
+
+fn resolve_ext5_olean_dir(override_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = override_dir {
+        if dir.join("NobleNativeRefineExt5.olean").is_file() {
+            return Some(dir.to_path_buf());
+        }
+        return None;
+    }
+    if let Ok(dir) = std::env::var(NOBLE_LEAN_OLEAN_DIR_ENV) {
+        let p = PathBuf::from(dir);
+        if p.join("NobleNativeRefineExt5.olean").is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+struct Ext5TempDirGuard(PathBuf);
+
+impl Ext5TempDirGuard {
+    fn create(prefix: &str) -> Result<Self, WitnessCheckError> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("noble-{prefix}-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&dir).map_err(|e| {
+            werr(
+                "E_IO",
+                format!("failed creating temp dir `{}`: {e}", dir.display()),
+            )
+        })?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_path()
+    }
+}
+
+impl Drop for Ext5TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn prepend_path_env(bin_dir: &Path) -> String {
+    match std::env::var("PATH") {
+        Ok(cur) if !cur.is_empty() => format!("{}:{cur}", bin_dir.display()),
+        _ => bin_dir.display().to_string(),
+    }
+}
+
+fn get_or_build_ext5_base_checkpoint(
+    lean_bin_dir: &Path,
+    olean_dir: &Path,
+    is_loop_cert: bool,
+) -> Result<Arc<BaseEnvCheckpoint>, WitnessCheckError> {
+    static CACHE: OnceLock<Mutex<BTreeMap<(PathBuf, bool), Arc<BaseEnvCheckpoint>>>> =
+        OnceLock::new();
+    let canon_olean = fs::canonicalize(olean_dir).unwrap_or_else(|_| olean_dir.to_path_buf());
+    let key = (canon_olean.clone(), is_loop_cert);
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&key) {
+            return Ok(Arc::clone(hit));
+        }
+    }
+    let base_roots: &[&str] = if is_loop_cert {
+        &[
+            "NobleNativeExt5.behavioralHintLoopCert_of_validate",
+            "Decidable.decide",
+            "UInt8.instOfNat",
+            "BitVec.instOfNat",
+        ]
+    } else {
+        &[
+            "NobleNativeExt5.behavioralScalarKernelCert_of_validate",
+            "Decidable.decide",
+            "UInt8.instOfNat",
+            "BitVec.instOfNat",
+        ]
+    };
+    let mut cmd = Command::new(lean_bin_dir.join("leanexport"));
+    cmd.arg("NobleNativeRefineExt5")
+        .arg("--")
+        .args(base_roots)
+        .env("LEAN_PATH", &canon_olean)
+        .env("PATH", prepend_path_env(lean_bin_dir));
+    let out = cmd.output().map_err(|e| {
+        werr(
+            E_EXT5_LEAN_ELAB_FAILED,
+            format!("failed running leanexport for Ext5 base checkpoint: {e}"),
+        )
+    })?;
+    if !out.status.success() {
+        return Err(werr(
+            E_EXT5_LEAN_ELAB_FAILED,
+            format!(
+                "leanexport failed for NobleNativeRefineExt5 base checkpoint: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        ));
+    }
+    let cp = checkpoint_base_env(
+        &out.stdout,
+        BaseCheckpointRoots::AllDeclsInDag,
+        EXT5_MAX_BASE_NDJSON_BYTES,
+        &EXT5_KERNEL_LIMITS,
+    )
+    .map_err(|e| {
+        werr(
+            E_EXT5_LEAN_ELAB_FAILED,
+            format!(
+                "failed checkpointing NobleNativeRefineExt5 base env ({}): {}",
+                e.code, e.message
+            ),
+        )
+    })?;
+    let arc = Arc::new(cp);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, Arc::clone(&arc));
+    }
+    Ok(arc)
+}
+
+/// Elaborate an [`Ext5BehavioralCertPlan`] with real Lean 4.35 (`lean` + `leanexport`), encode a
+/// genuine `NLD1` proof delta against the `NobleNativeRefineExt5` base checkpoint, and derive its
+/// consumer-owned `meaning_closure_blake3` pin ready for Gate 17 (`verify_npkg_v3_embed_admitted`).
+pub fn elaborate_and_export_ext5_behavioral_nld1(
+    plan: &Ext5BehavioralCertPlan,
+    lean_olean_dir_override: Option<&Path>,
+) -> Result<Ext5ElaboratedNld1Bundle, WitnessCheckError> {
+    let lean_bin_dir = discover_lean435_bin_dir().ok_or_else(|| {
+        werr(
+            E_EXT5_LEAN_UNAVAILABLE,
+            "Lean 4.35 (lean + leanexport) not found in NOBLE_LEAN_BIN_DIR, NOBLE_TOOLCHAIN_DIR, PATH, or pins/verifier-toolchain.json",
+        )
+    })?;
+    let olean_dir = resolve_ext5_olean_dir(lean_olean_dir_override).ok_or_else(|| {
+        werr(
+            E_EXT5_LEAN_UNAVAILABLE,
+            "NobleNativeRefineExt5.olean not found in --lean-olean-dir or NOBLE_LEAN_OLEAN_DIR",
+        )
+    })?;
+    let is_loop_cert = matches!(
+        plan.cert_kind(),
+        Ext5BehavioralCertKind::HintGuidedBoundedLoop {
+            init_const: _,
+            step_const: _,
+            trip_count: _,
+            body_insns: _,
+            prologue_insns: _,
+            epilogue_insns: _,
+            post_target: _,
+            claimed_bound_a: _,
+            claimed_bound_b: _,
+            ranking_fn_formula: _,
+            no_wrap_64_formula: _,
+        }
+    );
+    let base_checkpoint =
+        get_or_build_ext5_base_checkpoint(&lean_bin_dir, &olean_dir, is_loop_cert)?;
+
+    let tmp = Ext5TempDirGuard::create("ext5-auto-cert")?;
+    let cert_lean_path = tmp.path().join("NobleUcmAutoCert.lean");
+    let cert_olean_path = tmp.path().join("NobleUcmAutoCert.olean");
+    fs::write(&cert_lean_path, plan.lean_module_source()).map_err(|e| {
+        werr(
+            "E_IO",
+            format!("failed writing `{}`: {e}", cert_lean_path.display()),
+        )
+    })?;
+
+    // Invariant #3: staged LEAN_PATH order strictly [out_olean, staged_base].
+    let lean_path_val = format!("{}:{}", tmp.path().display(), olean_dir.display());
+    let path_env = prepend_path_env(&lean_bin_dir);
+    let lean_out = Command::new(lean_bin_dir.join("lean"))
+        .arg("-R")
+        .arg(tmp.path())
+        .arg("-o")
+        .arg(&cert_olean_path)
+        .arg(&cert_lean_path)
+        .env("LEAN_PATH", &lean_path_val)
+        .env("PATH", &path_env)
+        .output()
+        .map_err(|e| {
+            werr(
+                E_EXT5_LEAN_ELAB_FAILED,
+                format!("failed spawning Lean 4.35 for behavioral cert: {e}"),
+            )
+        })?;
+    if !lean_out.status.success() {
+        return Err(werr(
+            E_EXT5_LEAN_ELAB_FAILED,
+            format!(
+                "Lean 4.35 behavioral certificate discharge failed: {}{}",
+                String::from_utf8_lossy(&lean_out.stdout),
+                String::from_utf8_lossy(&lean_out.stderr)
+            ),
+        ));
+    }
+
+    let export_out = Command::new(lean_bin_dir.join("leanexport"))
+        .arg("NobleUcmAutoCert")
+        .arg("--")
+        .arg(plan.target_root())
+        .env("LEAN_PATH", &lean_path_val)
+        .env("PATH", &path_env)
+        .output()
+        .map_err(|e| {
+            werr(
+                E_EXT5_LEAN_ELAB_FAILED,
+                format!("failed spawning leanexport for behavioral cert: {e}"),
+            )
+        })?;
+    if !export_out.status.success() {
+        return Err(werr(
+            E_EXT5_LEAN_ELAB_FAILED,
+            format!(
+                "leanexport failed for behavioral cert: {}",
+                String::from_utf8_lossy(&export_out.stderr)
+            ),
+        ));
+    }
+    let full_ndjson = String::from_utf8(export_out.stdout).map_err(|e| {
+        werr(
+            E_EXT5_LEAN_ELAB_FAILED,
+            format!("leanexport output is not valid UTF-8: {e}"),
+        )
+    })?;
+    let nld1_bytes = encode_delta_from_text_export(
+        &full_ndjson,
+        base_checkpoint.base_decl_names(),
+        base_checkpoint.closure_blake3(),
+    )
+    .map_err(|e| {
+        werr(
+            E_EXT5_LEAN_ELAB_FAILED,
+            format!("failed encoding Ext5 behavioral NLD1 delta: {e}"),
+        )
+    })?;
+    let code_layout = ByteListLayout::ChunkedListU8;
+    let meaning_closure_blake3 = derive_delta_meaning_closure_blake3(
+        base_checkpoint.as_ref(),
+        &nld1_bytes,
+        plan.expected_statement(),
+        plan.code_def(),
+        code_layout,
+        EXT5_KERNEL_LIMITS,
+    )
+    .map_err(|e| {
+        werr(
+            E_EXT5_LEAN_ELAB_FAILED,
+            format!(
+                "failed deriving Ext5 behavioral meaning_closure_blake3: {}",
+                e.message
+            ),
+        )
+    })?;
+    Ok(Ext5ElaboratedNld1Bundle {
+        base_checkpoint,
+        nld1_bytes,
+        expected_statement: plan.expected_statement().clone(),
+        meaning_closure_blake3,
+        code_def: plan.code_def().to_string(),
+        target_root: plan.target_root().to_string(),
+        code_layout,
+        step_bound: plan.step_bound(),
+        cert_kind: plan.cert_kind().clone(),
+    })
 }

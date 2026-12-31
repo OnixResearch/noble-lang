@@ -102,6 +102,10 @@ use noble_verify_ext::npkg_v3_builder::{
 use serde_json::json;
 
 use crate::crypto_so::{build_elf64_shared_object, ElfKernelInput};
+use crate::native_refine_cli::{
+    elaborate_and_export_ext5_behavioral_nld1, generate_ext5_behavioral_certificate,
+    Ext5BehavioralCertKind, Ext5ElaboratedNld1Bundle, EXT5_KERNEL_LIMITS,
+};
 use crate::nfd1_view::{render_store_world_prog_view, DagViewStyle};
 use crate::self_dogfood_gate::MAX_EVAL_FOR_ITERS;
 use crate::ucm_cache_cli::map_npc1_store_err;
@@ -162,8 +166,88 @@ OptionBProof entry is written (nanoda_stack_bytes=0, con_ron_verified=false, \
 leanchecker_verified=false), and live OS RX sealing remains strictly gated by \
 SpecHandle / AdmittedStoreWorldRuntime (execution_admitted=false).";
 
-/// Pinned `checker_id` recorded by `noble ucm prove --auto`.
+/// Pinned `checker_id` recorded by `noble ucm prove --auto` when only code-binding applies.
 pub const DEFAULT_UCM_PROVE_AUTO_CHECKER_ID: &str = "noble-ucm-auto-code-binding/v1";
+
+/// Pinned `checker_id` recorded by `noble ucm prove --auto` when real Lean 4.35 behavioral
+/// refinement (`NobleNativeRefineExt5`) + Gate 17 replay discharges a finite `step_bound` and
+/// genuinely promotes the term to `ParetoAdmissionTier::ProofAdmitted`.
+pub const DEFAULT_UCM_PROVE_BEHAVIORAL_AUTO_CHECKER_ID: &str = "noble-ucm-behavioral-auto/v1";
+
+/// Error code: `--require-proof-admitted` was requested under `noble ucm prove --auto`, but
+/// automated behavioral Lean 4.35 proof discharge could not be completed (refusing to silently
+/// demote to `IntegrityAdmitted`).
+pub const E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED: &str = "E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED";
+
+/// Honest boundary admission note emitted by `noble ucm prove --auto` when full behavioral
+/// Lean 4.35 (`NobleNativeRefineExt5`) refinement + Gate 17 replay succeeds.
+pub const UCM_PROVE_BEHAVIORAL_AUTO_ADMISSION_NOTE: &str = "\
+Auto-compiled via untrusted noble-lower, discharged by real Lean 4.35 NobleNativeRefineExt5 \
+behavioral refinement (with Z3 loop-invariant hints where applicable) into an NLD1 proof delta, \
+and replayed live through #![no_std] NoStdLeanKernel via Gate 17 (verify_npkg_v3_embed_admitted) \
+with keyless BLAKE3 exec_text+artifact pins and a finite proved step_bound. Promoted to genuine \
+ParetoAdmissionTier::ProofAdmitted (checker_id=noble-ucm-behavioral-auto/v1). Independent \
+triple-kernel checks (nanoda_bin, con-ron, leanchecker-paranoid) did NOT run inline, so no NPC1 \
+OptionBProof entry is written (nanoda_stack_bytes=0, con_ron_verified=false, \
+leanchecker_verified=false), and live OS RX sealing remains strictly gated by \
+SpecHandle / AdmittedStoreWorldRuntime (execution_admitted=false).";
+
+/// Sealed linear witness minted ONLY after real Lean 4.35 `NobleNativeRefineExt5` behavioral
+/// `NLD1` elaboration AND live Gate 17 replay via `verify_npkg_v3_embed_admitted` with
+/// `admitted=true`, `spec_verified=true`, `code_bound=true`, and a finite `step_bound < u64::MAX`.
+///
+/// Private fields prevent external forgery (`compile_fail,E0451`):
+///
+/// ```compile_fail,E0451
+/// use noble_tools::ucm_prove_test_cli::BehavioralAutoProofWitness;
+/// fn forge_field(w: BehavioralAutoProofWitness) -> u64 {
+///     w.step_bound
+/// }
+/// ```
+///
+/// ```compile_fail,E0451
+/// use noble_tools::native_refine_cli::Ext5BehavioralCertKind;
+/// use noble_tools::ucm_prove_test_cli::BehavioralAutoProofWitness;
+/// fn forge_literal() -> BehavioralAutoProofWitness {
+///     BehavioralAutoProofWitness {
+///         checker_id: "noble-ucm-behavioral-auto/v1",
+///         step_bound: 1,
+///         replayed_symbol_count: 1,
+///         kernel_replay_steps: 1,
+///         cert_kind: Ext5BehavioralCertKind::StraightLineExt5 {
+///             ret_slot: 0,
+///             stmt_count: 1,
+///             code_len_bytes: 1,
+///         },
+///     }
+/// }
+/// ```
+#[derive(Debug)]
+pub struct BehavioralAutoProofWitness {
+    checker_id: &'static str,
+    step_bound: u64,
+    replayed_symbol_count: usize,
+    kernel_replay_steps: u64,
+    cert_kind: Ext5BehavioralCertKind,
+}
+
+impl BehavioralAutoProofWitness {
+    pub const fn checker_id(&self) -> &'static str {
+        self.checker_id
+    }
+    pub const fn step_bound(&self) -> u64 {
+        self.step_bound
+    }
+    pub const fn replayed_symbol_count(&self) -> usize {
+        self.replayed_symbol_count
+    }
+    pub const fn kernel_replay_steps(&self) -> u64 {
+        self.kernel_replay_steps
+    }
+    pub fn cert_kind(&self) -> &Ext5BehavioralCertKind {
+        &self.cert_kind
+    }
+}
 
 /// Default canonical ISA tag for `noble ucm prove --auto`.
 pub const DEFAULT_UCM_PROVE_AUTO_ISA: &str = "x86_64-baseline";
@@ -418,9 +502,7 @@ pub const E_NUCM_AUTO_CODE_TOO_LARGE: &str = "E_NUCM_AUTO_CODE_TOO_LARGE";
 pub const fn auto_prove_max_code_bytes(layout: ByteListLayout) -> usize {
     match layout {
         ByteListLayout::FlatU8 => LIVE_ADMIT_KERNEL_LIMITS.max_depth,
-        ByteListLayout::ChunkedListU8 => {
-            LIVE_ADMIT_KERNEL_LIMITS.max_depth * AUTO_CODE_CHUNK_BYTES
-        }
+        ByteListLayout::ChunkedListU8 => LIVE_ADMIT_KERNEL_LIMITS.max_depth * AUTO_CODE_CHUNK_BYTES,
     }
 }
 
@@ -441,7 +523,7 @@ usage: noble ucm test <path|#hash> --store <dir> [--args <u64,...>] \
 
 const UCM_PROVE_USAGE: &str = "\
 usage: noble ucm prove <path|#hash> --store <dir> \
-(--auto [--isa x86_64-baseline] [--code-layout chunked_u8|flat_u8] [--spec-id <hex64>] | \
+(--auto [--isa x86_64-baseline] [--code-layout chunked_u8|flat_u8] [--lean-olean-dir <dir>] [--require-proof-admitted] [--spec-id <hex64>] | \
 --npkg <file.npkg> --proof-nld1 <file.nld1> --isa <isa> --step-bound <N> --stack-bytes <B> \
 --nanoda-stack <B> --con-ron-verified <bool> --leanchecker-verified <bool> \
 [--checker-id <id>] [--spec-id <hex64>] [--abi-id <hex64>] [--ct <0..2>] \
@@ -476,6 +558,7 @@ const PROVE_VALUE_FLAGS: &[&str] = &[
     "--keyless-exec-blake3",
     "--keyless-artifact-blake3",
     "--base-ndjson",
+    "--lean-olean-dir",
     "--branch",
 ];
 
@@ -1208,7 +1291,11 @@ struct LiveAdmitCliArgs {
 
 enum ProveModeCli {
     Manual(ManualProveCliArgs),
-    Auto { code_layout: ByteListLayout },
+    Auto {
+        code_layout: ByteListLayout,
+        require_proof_admitted: bool,
+        lean_olean_dir: Option<PathBuf>,
+    },
 }
 
 struct ManualProveCliArgs {
@@ -1255,6 +1342,7 @@ struct ProveFlagAcc {
     keyless_exec_blake3: Option<String>,
     keyless_artifact_blake3: Option<String>,
     base_ndjson: Option<PathBuf>,
+    lean_olean_dir: Option<PathBuf>,
     branch: Option<String>,
 }
 
@@ -1280,6 +1368,7 @@ impl ProveFlagAcc {
             keyless_exec_blake3: None,
             keyless_artifact_blake3: None,
             base_ndjson: None,
+            lean_olean_dir: None,
             branch: None,
         }
     }
@@ -1314,6 +1403,7 @@ fn assign_prove_flag(
             assign_once_str(&mut acc.keyless_artifact_blake3, val, flag, cmd)
         }
         "--base-ndjson" => assign_once_path(&mut acc.base_ndjson, val, flag, cmd),
+        "--lean-olean-dir" => assign_once_path(&mut acc.lean_olean_dir, val, flag, cmd),
         "--branch" => assign_once_str(&mut acc.branch, val, flag, cmd),
         other => Err(ucm_usage_err(format!("unknown flag `{other}` for `{cmd}`"))),
     }
@@ -1517,6 +1607,7 @@ fn finish_auto_prove_cli_args(
     selector: String,
     store_dir: PathBuf,
     acc: ProveFlagAcc,
+    require_proof_admitted: bool,
     format: UcmOutputFormat,
 ) -> Result<ProveCliArgs, UcmCliError> {
     reject_auto_manual_conflicts(&acc)?;
@@ -1544,7 +1635,11 @@ fn finish_auto_prove_cli_args(
         checker_id,
         spec_id_opt,
         ct_level,
-        mode: ProveModeCli::Auto { code_layout },
+        mode: ProveModeCli::Auto {
+            code_layout,
+            require_proof_admitted,
+            lean_olean_dir: acc.lean_olean_dir,
+        },
         branch,
         format,
     })
@@ -1554,6 +1649,7 @@ fn finish_prove_cli_args(
     mut positionals: Vec<String>,
     acc: ProveFlagAcc,
     auto_mode: bool,
+    require_proof_admitted: bool,
     format: UcmOutputFormat,
 ) -> Result<ProveCliArgs, UcmCliError> {
     let cmd = "noble ucm prove";
@@ -1563,11 +1659,27 @@ fn finish_prove_cli_args(
     let store_dir = require_path_opt(&acc.store, "--store <dir>", cmd)?;
     let selector = positionals.remove(0);
     if auto_mode {
-        return finish_auto_prove_cli_args(selector, store_dir, acc, format);
+        return finish_auto_prove_cli_args(
+            selector,
+            store_dir,
+            acc,
+            require_proof_admitted,
+            format,
+        );
     }
     if acc.code_layout.is_some() {
         return Err(ucm_usage_err(
             "--code-layout is only valid with `--auto` for `noble ucm prove`",
+        ));
+    }
+    if acc.lean_olean_dir.is_some() {
+        return Err(ucm_usage_err(
+            "--lean-olean-dir is only valid with `--auto` for `noble ucm prove`",
+        ));
+    }
+    if require_proof_admitted {
+        return Err(ucm_usage_err(
+            "--require-proof-admitted is only valid with `--auto` for `noble ucm prove`",
         ));
     }
     let npkg_path = require_path_opt(&acc.npkg, "--npkg <file.npkg>", cmd)?;
@@ -1619,11 +1731,12 @@ fn parse_prove_cli_args(args: &[String]) -> Result<Option<ProveCliArgs>, UcmCliE
     let cmd = "noble ucm prove";
     let mut acc = ProveFlagAcc::new();
     let mut auto_mode = false;
+    let mut require_proof_admitted = false;
     let spec = FlagScanSpec {
         cmd,
         usage: UCM_PROVE_USAGE,
         value_flags: PROVE_VALUE_FLAGS,
-        bool_flags: &["--auto"],
+        bool_flags: &["--auto", "--require-proof-admitted"],
         max_positionals: 2,
     };
     let Some(scanned) = scan_cli_flags(
@@ -1638,6 +1751,15 @@ fn parse_prove_cli_args(args: &[String]) -> Result<Option<ProveCliArgs>, UcmCliE
                 auto_mode = true;
                 Ok(())
             }
+            "--require-proof-admitted" => {
+                if require_proof_admitted {
+                    return Err(ucm_usage_err(format!(
+                        "duplicate --require-proof-admitted for `{cmd}`"
+                    )));
+                }
+                require_proof_admitted = true;
+                Ok(())
+            }
             other => Err(ucm_usage_err(format!("unknown flag `{other}` for `{cmd}`"))),
         },
     )?
@@ -1648,6 +1770,7 @@ fn parse_prove_cli_args(args: &[String]) -> Result<Option<ProveCliArgs>, UcmCliE
         scanned.positionals,
         acc,
         auto_mode,
+        require_proof_admitted,
         scanned.format,
     )?))
 }
@@ -1711,6 +1834,7 @@ fn verify_sibling_aliases_spec_id(
 enum LiveProveAuthMode {
     LmsProductionRelease,
     KeylessBlake3Pins,
+    AutoKeylessBehavioralProof,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1718,6 +1842,7 @@ enum ProveAuthOutcome {
     StructuralUnadmitted,
     LiveAdmittedLmsProductionRelease,
     LiveAdmittedKeylessBlake3Pins,
+    LiveAdmittedAutoKeylessBehavioralProof,
     LiveIntegrityAdmittedAutoKeylessCodeBinding,
 }
 
@@ -1726,12 +1851,17 @@ impl ProveAuthOutcome {
         match mode {
             LiveProveAuthMode::LmsProductionRelease => Self::LiveAdmittedLmsProductionRelease,
             LiveProveAuthMode::KeylessBlake3Pins => Self::LiveAdmittedKeylessBlake3Pins,
+            LiveProveAuthMode::AutoKeylessBehavioralProof => {
+                Self::LiveAdmittedAutoKeylessBehavioralProof
+            }
         }
     }
 
     const fn is_proof_admitted(self) -> bool {
         match self {
-            Self::LiveAdmittedLmsProductionRelease | Self::LiveAdmittedKeylessBlake3Pins => true,
+            Self::LiveAdmittedLmsProductionRelease
+            | Self::LiveAdmittedKeylessBlake3Pins
+            | Self::LiveAdmittedAutoKeylessBehavioralProof => true,
             Self::StructuralUnadmitted | Self::LiveIntegrityAdmittedAutoKeylessCodeBinding => false,
         }
     }
@@ -1741,6 +1871,7 @@ impl ProveAuthOutcome {
             Self::StructuralUnadmitted => false,
             Self::LiveAdmittedLmsProductionRelease
             | Self::LiveAdmittedKeylessBlake3Pins
+            | Self::LiveAdmittedAutoKeylessBehavioralProof
             | Self::LiveIntegrityAdmittedAutoKeylessCodeBinding => true,
         }
     }
@@ -1749,9 +1880,9 @@ impl ProveAuthOutcome {
         match self {
             Self::StructuralUnadmitted => "structural_unadmitted",
             Self::LiveIntegrityAdmittedAutoKeylessCodeBinding => "integrity_admitted",
-            Self::LiveAdmittedLmsProductionRelease | Self::LiveAdmittedKeylessBlake3Pins => {
-                "proof_admitted"
-            }
+            Self::LiveAdmittedLmsProductionRelease
+            | Self::LiveAdmittedKeylessBlake3Pins
+            | Self::LiveAdmittedAutoKeylessBehavioralProof => "proof_admitted",
         }
     }
 
@@ -1760,6 +1891,7 @@ impl ProveAuthOutcome {
             Self::StructuralUnadmitted => "structural_unadmitted",
             Self::LiveAdmittedLmsProductionRelease => "lms_production_release",
             Self::LiveAdmittedKeylessBlake3Pins => "keyless_blake3_pins",
+            Self::LiveAdmittedAutoKeylessBehavioralProof => "auto_keyless_behavioral_proof",
             Self::LiveIntegrityAdmittedAutoKeylessCodeBinding => "auto_keyless_code_binding",
         }
     }
@@ -1769,15 +1901,21 @@ impl ProveAuthOutcome {
             Self::StructuralUnadmitted => UCM_PROVE_ADMISSION_NOTE,
             Self::LiveAdmittedLmsProductionRelease => UCM_PROVE_LIVE_ADMISSION_NOTE,
             Self::LiveAdmittedKeylessBlake3Pins => UCM_PROVE_KEYLESS_ADMISSION_NOTE,
+            Self::LiveAdmittedAutoKeylessBehavioralProof => {
+                UCM_PROVE_BEHAVIORAL_AUTO_ADMISSION_NOTE
+            }
             Self::LiveIntegrityAdmittedAutoKeylessCodeBinding => UCM_PROVE_AUTO_ADMISSION_NOTE,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct AutoProveTelemetry {
     code_layout: ByteListLayout,
     compiled_code_bytes: usize,
+    behavioral_proof_discharged: bool,
+    step_bound: u64,
+    cert_kind: Option<Ext5BehavioralCertKind>,
 }
 
 enum ProveParetoPayload {
@@ -1802,6 +1940,7 @@ enum ProveParetoPayload {
 struct VerifiedProveInputs {
     spec_id: Blake3Hex32,
     abi_id: Blake3Hex32,
+    effective_checker_id: String,
     semantics_blake3: Blake3Hex32,
     npkg_bytes: Vec<u8>,
     npkg_v3_blob: Blake3Hex32,
@@ -2616,7 +2755,7 @@ fn derive_auto_contract_and_abi_ids(
 fn compile_term_for_auto_prove(
     reconstructed: &ReconstructedStoreWorldProg,
     term_path: &str,
-) -> Result<(String, RegallocStoreWorldArtifact), UcmCliError> {
+) -> Result<(String, String, RegallocStoreWorldArtifact), UcmCliError> {
     let fn_name = derive_view_fn_name(term_path);
     let rendered = render_store_world_prog_view(reconstructed, DagViewStyle::Nssa, &fn_name)
         .map_err(|e| {
@@ -2631,7 +2770,7 @@ fn compile_term_for_auto_prove(
             format!("noble-lower compile failed for `{term_path}`: {e}"),
         )
     })?;
-    Ok((fn_name, artifact))
+    Ok((fn_name, rendered, artifact))
 }
 
 fn build_auto_policy_for_symbol(
@@ -2667,12 +2806,14 @@ fn build_auto_policy_for_symbol(
     }
 }
 
-fn build_auto_npkg_v3(
+fn build_auto_npkg_v3_with_target(
     fn_name: &str,
     artifact: &RegallocStoreWorldArtifact,
     spec_id: &Blake3Hex32,
     contract_id: &Blake3Hex32,
     abi_id: &Blake3Hex32,
+    target_root: &str,
+    metadata_bytes: &[u8],
     nld1_bytes: &[u8],
 ) -> Result<(Vec<u8>, Blake3Hex32, Blake3Hex32), UcmCliError> {
     let stack_u32 = u32::try_from(artifact.static_stack_bound_bytes).map_err(|_| {
@@ -2700,7 +2841,7 @@ fn build_auto_npkg_v3(
         stack_bound_bytes: stack_u32,
         isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
         spec_id: *spec_id.as_bytes(),
-        target_root: AUTO_PROVE_TARGET_ROOT,
+        target_root,
         nld1_bytes,
     };
     let npkg_bytes = build_npkg_v3_bytes(&NpkgV3BuildInputs {
@@ -2709,7 +2850,7 @@ fn build_auto_npkg_v3(
         spec_id: *spec_id.as_bytes(),
         contract_id: *contract_id.as_bytes(),
         abi_id: *abi_id.as_bytes(),
-        metadata_bytes: b"noble-ucm-prove-auto/v1",
+        metadata_bytes,
         exec_text_bytes: &artifact.text_bytes,
         payload_bytes: &built_elf.elf,
         witness_bytes: &[],
@@ -2725,6 +2866,26 @@ fn build_auto_npkg_v3(
     let exec_text_blake3 = Blake3Hex32::of_bytes(&artifact.text_bytes);
     let artifact_blake3 = Blake3Hex32::of_bytes(&built_elf.elf);
     Ok((npkg_bytes, exec_text_blake3, artifact_blake3))
+}
+
+fn build_auto_npkg_v3(
+    fn_name: &str,
+    artifact: &RegallocStoreWorldArtifact,
+    spec_id: &Blake3Hex32,
+    contract_id: &Blake3Hex32,
+    abi_id: &Blake3Hex32,
+    nld1_bytes: &[u8],
+) -> Result<(Vec<u8>, Blake3Hex32, Blake3Hex32), UcmCliError> {
+    build_auto_npkg_v3_with_target(
+        fn_name,
+        artifact,
+        spec_id,
+        contract_id,
+        abi_id,
+        AUTO_PROVE_TARGET_ROOT,
+        b"noble-ucm-prove-auto/v1",
+        nld1_bytes,
+    )
 }
 
 struct AutoProvePrepared {
@@ -2743,12 +2904,11 @@ fn prepare_auto_prove_container(
     inp: &ProveCliArgs,
     code_layout: ByteListLayout,
     binding: &TermBinding,
-    reconstructed: &ReconstructedStoreWorldProg,
     spec_id: &Blake3Hex32,
     base_env: &AutoProveBaseEnv,
-    term_path: &str,
+    fn_name: String,
+    artifact: &RegallocStoreWorldArtifact,
 ) -> Result<AutoProvePrepared, UcmCliError> {
-    let (fn_name, artifact) = compile_term_for_auto_prove(reconstructed, term_path)?;
     let compiled_code_bytes = artifact.text_bytes.len();
     let stack_bytes = artifact.static_stack_bound_bytes as u64;
     // Code-binding-only `--auto` does NOT prove a finite runtime step budget; pin to `u64::MAX`
@@ -2760,7 +2920,7 @@ fn prepare_auto_prove_container(
         encode_auto_code_binding_nld1(&base_env.checkpoint, &artifact.text_bytes, code_layout)?;
     let (npkg_bytes, exec_text_blake3, artifact_blake3) = build_auto_npkg_v3(
         &fn_name,
-        &artifact,
+        artifact,
         spec_id,
         &contract_id,
         &abi_id,
@@ -2871,23 +3031,227 @@ fn admit_auto_prove_prepared(
     })
 }
 
+fn replay_behavioral_auto_through_gate17(
+    inp: &ProveCliArgs,
+    spec_id: &Blake3Hex32,
+    abi_id: &Blake3Hex32,
+    fn_name: &str,
+    stack_bytes: u64,
+    npkg_bytes: &[u8],
+    exec_text_blake3: &Blake3Hex32,
+    artifact_blake3: &Blake3Hex32,
+    bundle: &Ext5ElaboratedNld1Bundle,
+) -> Result<(BehavioralAutoProofWitness, ProveParetoPayload), UcmCliError> {
+    if bundle.step_bound() == 0 || bundle.step_bound() == u64::MAX {
+        return Err(UcmCliError::fail(
+            E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED,
+            "behavioral auto proof must carry a finite non-zero step_bound (< u64::MAX)",
+        ));
+    }
+    let key = (inp.isa_tag.clone(), fn_name.to_string());
+    let mut expected_statements = BTreeMap::new();
+    expected_statements.insert(key.clone(), bundle.expected_statement().clone());
+    let mut symbol_bindings = BTreeMap::new();
+    symbol_bindings.insert(
+        key.clone(),
+        DeltaCodeBinding {
+            code_def: bundle.code_def().to_string(),
+            code_layout: bundle.code_layout(),
+            meaning_closure_blake3: bundle.meaning_closure_blake3(),
+        },
+    );
+    let mut expected_symbol_spec_ids = BTreeMap::new();
+    expected_symbol_spec_ids.insert(key, *spec_id.as_bytes());
+    let policy = NpkgV3AdmissionPolicy {
+        base_checkpoint: bundle.base_checkpoint(),
+        expected_symbol_spec_ids: Some(&expected_symbol_spec_ids),
+        expected_statements: &expected_statements,
+        symbol_bindings: &symbol_bindings,
+        limits: EXT5_KERNEL_LIMITS,
+    };
+    let auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+        expected_spec_id: Some(*spec_id.as_bytes()),
+        expected_exec_text_blake3: Some(*exec_text_blake3.as_bytes()),
+        expected_artifact_blake3: Some(*artifact_blake3.as_bytes()),
+    };
+    // Gate 17 choke point: reuse existing `verify_npkg_v3_embed_admitted` exclusively.
+    let (embed_binding, admitted) = verify_npkg_v3_embed_admitted(npkg_bytes, &auth, &policy)
+        .map_err(|e| UcmCliError::fail(e.code, e.message))?;
+    let inner = admitted.view();
+    if !inner.admitted() || !inner.spec_verified() || !inner.code_bound() {
+        return Err(UcmCliError::fail(
+            E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED,
+            "Gate 17 replay did not yield admitted=true, spec_verified=true, code_bound=true",
+        ));
+    }
+    let payload = verify_admitted_candidate_matches_cli(
+        &admitted,
+        &embed_binding,
+        &LiveAdmitMatchCtx {
+            npkg_bytes,
+            spec_id,
+            abi_id,
+            isa_tag: &inp.isa_tag,
+            step_bound: bundle.step_bound(),
+            stack_bytes,
+            ct_level: inp.ct_level,
+            certified_steps_const: Some(bundle.step_bound()),
+            auth_mode: LiveProveAuthMode::AutoKeylessBehavioralProof,
+        },
+    )?;
+    let (replayed_symbol_count, kernel_replay_steps) = match &payload {
+        ProveParetoPayload::ProofAdmitted {
+            candidate: _,
+            proof_table_blob: _,
+            proof_table_bytes: _,
+            replayed_symbol_count,
+            kernel_replay_steps,
+            auth_mode: _,
+        } => (*replayed_symbol_count, *kernel_replay_steps),
+        ProveParetoPayload::StructuralUnadmitted(_)
+        | ProveParetoPayload::IntegrityAdmitted {
+            candidate: _,
+            proof_table_blob: _,
+            proof_table_bytes: _,
+            replayed_symbol_count: _,
+            kernel_replay_steps: _,
+        } => {
+            return Err(UcmCliError::fail(
+                E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED,
+                "internal invariant: expected ProofAdmitted payload after behavioral Gate 17 replay",
+            ));
+        }
+    };
+    let witness = BehavioralAutoProofWitness {
+        checker_id: DEFAULT_UCM_PROVE_BEHAVIORAL_AUTO_CHECKER_ID,
+        step_bound: bundle.step_bound(),
+        replayed_symbol_count,
+        kernel_replay_steps,
+        cert_kind: bundle.cert_kind().clone(),
+    };
+    Ok((witness, payload))
+}
+
+fn try_behavioral_auto_prove(
+    inp: &ProveCliArgs,
+    binding: &TermBinding,
+    spec_id: &Blake3Hex32,
+    fn_name: &str,
+    rendered_nssa: &str,
+    artifact: &RegallocStoreWorldArtifact,
+    lean_olean_dir: Option<&Path>,
+) -> Result<Result<VerifiedProveInputs, String>, UcmCliError> {
+    let plan_opt = generate_ext5_behavioral_certificate(rendered_nssa, &artifact.text_bytes, None)
+        .map_err(|e| UcmCliError::fail(e.code, e.message))?;
+    let Some(plan) = plan_opt else {
+        return Ok(Err(
+            "term falls outside the automated NobleNativeRefineExt5 behavioral fragment \
+             (straight-line scalar or Z3-verified linear bounded loop)"
+                .to_string(),
+        ));
+    };
+    let bundle = match elaborate_and_export_ext5_behavioral_nld1(&plan, lean_olean_dir) {
+        Ok(b) => b,
+        Err(e) => {
+            return Ok(Err(format!("{}: {}", e.code, e.message)));
+        }
+    };
+    let stack_bytes = artifact.static_stack_bound_bytes as u64;
+    let (contract_id, abi_id) =
+        derive_auto_contract_and_abi_ids(spec_id, &binding.dag_root, &inp.isa_tag, stack_bytes);
+    let (npkg_bytes, exec_text_blake3, artifact_blake3) = build_auto_npkg_v3_with_target(
+        fn_name,
+        artifact,
+        spec_id,
+        &contract_id,
+        &abi_id,
+        bundle.target_root(),
+        b"noble-ucm-prove-behavioral-auto/v1",
+        bundle.nld1_bytes(),
+    )?;
+    let (witness, pareto_payload) = replay_behavioral_auto_through_gate17(
+        inp,
+        spec_id,
+        &abi_id,
+        fn_name,
+        stack_bytes,
+        &npkg_bytes,
+        &exec_text_blake3,
+        &artifact_blake3,
+        &bundle,
+    )?;
+    let semantics_blake3 = Blake3Hex32::from_bytes(bundle.base_checkpoint().closure_blake3());
+    let proof_bytes = bundle.nld1_bytes().to_vec();
+    let npkg_v3_blob = Blake3Hex32::of_bytes(&npkg_bytes);
+    let proof_nld1_blob = Blake3Hex32::of_bytes(&proof_bytes);
+    let effective_checker_id = witness.checker_id().to_string();
+    let proven_step_bound = witness.step_bound();
+    let cert_kind = witness.cert_kind().clone();
+    Ok(Ok(VerifiedProveInputs {
+        spec_id: spec_id.clone(),
+        abi_id,
+        effective_checker_id,
+        semantics_blake3,
+        npkg_bytes,
+        npkg_v3_blob,
+        proof_bytes,
+        proof_nld1_blob,
+        cache_entry: None,
+        nanoda_stack_bytes: 0,
+        con_ron_verified: false,
+        leanchecker_verified: false,
+        pareto_payload,
+        auto_telemetry: Some(AutoProveTelemetry {
+            code_layout: bundle.code_layout(),
+            compiled_code_bytes: artifact.text_bytes.len(),
+            behavioral_proof_discharged: true,
+            step_bound: proven_step_bound,
+            cert_kind: Some(cert_kind),
+        }),
+    }))
+}
+
 fn validate_auto_prove_artifacts(
     inp: &ProveCliArgs,
     code_layout: ByteListLayout,
+    require_proof_admitted: bool,
+    lean_olean_dir: Option<&Path>,
     binding: &TermBinding,
     reconstructed: &ReconstructedStoreWorldProg,
     term_path: &str,
 ) -> Result<VerifiedProveInputs, UcmCliError> {
     let spec_id = resolve_prove_spec_id(binding, inp.spec_id_opt.as_ref(), term_path)?;
+    let (fn_name, rendered_nssa, artifact) = compile_term_for_auto_prove(reconstructed, term_path)?;
+
+    match try_behavioral_auto_prove(
+        inp,
+        binding,
+        &spec_id,
+        &fn_name,
+        &rendered_nssa,
+        &artifact,
+        lean_olean_dir,
+    )? {
+        Ok(behavioral_verified) => return Ok(behavioral_verified),
+        Err(reason) => {
+            if require_proof_admitted {
+                return Err(UcmCliError::fail(
+                    E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED,
+                    format!("--require-proof-admitted failed closed for `{term_path}`: {reason}"),
+                ));
+            }
+        }
+    }
+
     let base_env = auto_prove_base_env()?;
     let prep = prepare_auto_prove_container(
         inp,
         code_layout,
         binding,
-        reconstructed,
         &spec_id,
         base_env,
-        term_path,
+        fn_name,
+        &artifact,
     )?;
     let semantics_blake3 = Blake3Hex32::from_bytes(base_env.checkpoint.closure_blake3());
     let npkg_v3_blob = Blake3Hex32::of_bytes(&prep.npkg_bytes);
@@ -2899,6 +3263,7 @@ fn validate_auto_prove_artifacts(
     Ok(VerifiedProveInputs {
         spec_id,
         abi_id: prep.abi_id,
+        effective_checker_id: inp.checker_id.clone(),
         semantics_blake3,
         npkg_bytes: prep.npkg_bytes,
         npkg_v3_blob,
@@ -2912,6 +3277,9 @@ fn validate_auto_prove_artifacts(
         auto_telemetry: Some(AutoProveTelemetry {
             code_layout,
             compiled_code_bytes: prep.compiled_code_bytes,
+            behavioral_proof_discharged: false,
+            step_bound: prep.step_bound,
+            cert_kind: None,
         }),
     })
 }
@@ -3149,6 +3517,7 @@ fn validate_manual_prove_artifacts(
     Ok(VerifiedProveInputs {
         spec_id,
         abi_id: raw.abi_id,
+        effective_checker_id: inp.checker_id.clone(),
         semantics_blake3: raw.semantics_blake3,
         npkg_bytes: raw.npkg_bytes,
         npkg_v3_blob: raw.npkg_v3_blob,
@@ -3173,9 +3542,19 @@ fn validate_prove_artifacts(
         ProveModeCli::Manual(manual) => {
             validate_manual_prove_artifacts(inp, manual, binding, term_path)
         }
-        ProveModeCli::Auto { code_layout } => {
-            validate_auto_prove_artifacts(inp, *code_layout, binding, reconstructed, term_path)
-        }
+        ProveModeCli::Auto {
+            code_layout,
+            require_proof_admitted,
+            lean_olean_dir,
+        } => validate_auto_prove_artifacts(
+            inp,
+            *code_layout,
+            *require_proof_admitted,
+            lean_olean_dir.as_deref(),
+            binding,
+            reconstructed,
+            term_path,
+        ),
     }
 }
 
@@ -3694,6 +4073,7 @@ fn commit_prove_transaction(
 
 struct ProveReportData<'a> {
     inp: &'a ProveCliArgs,
+    effective_checker_id: &'a str,
     term_path: &'a str,
     dag_root: &'a Blake3Hex32,
     spec_id: &'a Blake3Hex32,
@@ -3711,8 +4091,21 @@ fn emit_prove_report(data: &ProveReportData<'_>) -> Result<(), UcmCliError> {
     let tier_str = auth_outcome.pareto_tier_str();
     let admission_note = auth_outcome.admission_note();
     let auto_compiled = data.auto_telemetry.is_some();
-    let code_layout = data.auto_telemetry.map(|t| code_layout_str(t.code_layout));
-    let compiled_code_bytes = data.auto_telemetry.map(|t| t.compiled_code_bytes);
+    let behavioral_proof_discharged = data
+        .auto_telemetry
+        .as_ref()
+        .is_some_and(|t| t.behavioral_proof_discharged);
+    let code_binding_only = auto_compiled && !behavioral_proof_discharged;
+    let code_layout = data
+        .auto_telemetry
+        .as_ref()
+        .map(|t| code_layout_str(t.code_layout));
+    let compiled_code_bytes = data.auto_telemetry.as_ref().map(|t| t.compiled_code_bytes);
+    let auto_step_bound = data.auto_telemetry.as_ref().map(|t| t.step_bound);
+    let behavioral_cert_kind = data
+        .auto_telemetry
+        .as_ref()
+        .and_then(|t| t.cert_kind.as_ref());
     let json_val = json!({
         "schema": UCM_PROVE_SCHEMA_V1,
         "ok": true,
@@ -3728,7 +4121,7 @@ fn emit_prove_report(data: &ProveReportData<'_>) -> Result<(), UcmCliError> {
         "spec_id": data.spec_id.to_hex(),
         "abi_id": data.abi_id.to_hex(),
         "isa_tag": data.inp.isa_tag,
-        "checker_id": data.inp.checker_id,
+        "checker_id": data.effective_checker_id,
         "semantics_blake3": data.semantics_blake3.to_hex(),
         "npkg_v3_blob": data.npkg_v3_blob.to_hex(),
         "proof_nld1_blob": data.proof_nld1_blob.to_hex(),
@@ -3738,7 +4131,10 @@ fn emit_prove_report(data: &ProveReportData<'_>) -> Result<(), UcmCliError> {
         "nanoda_stack_bytes": data.tx.nanoda_stack_bytes,
         "con_ron_verified": data.tx.con_ron_verified,
         "leanchecker_verified": data.tx.leanchecker_verified,
-        "code_binding_only": auto_compiled,
+        "code_binding_only": code_binding_only,
+        "behavioral_proof_discharged": behavioral_proof_discharged,
+        "step_bound": auto_step_bound,
+        "behavioral_cert_kind": behavioral_cert_kind,
         "world_root": data.tx.world_root.to_hex(),
         "snapshot_hash": data.tx.snapshot_hash.to_hex(),
         "generation": data.tx.generation,
@@ -3822,11 +4218,12 @@ pub fn run_ucm_prove_cli(args: &[String]) -> Result<(), UcmCliError> {
 
     let spec_id = verified.spec_id.clone();
     let abi_id = verified.abi_id.clone();
+    let effective_checker_id = verified.effective_checker_id.clone();
     let semantics_blake3 = verified.semantics_blake3.clone();
     let npkg_v3_blob = verified.npkg_v3_blob.clone();
     let proof_nld1_blob = verified.proof_nld1_blob.clone();
     let nld1_bytes_len = verified.proof_bytes.len();
-    let auto_telemetry = verified.auto_telemetry;
+    let auto_telemetry = verified.auto_telemetry.clone();
     let tx = commit_prove_transaction(
         &mut ucm_store,
         &mut sharded,
@@ -3844,6 +4241,7 @@ pub fn run_ucm_prove_cli(args: &[String]) -> Result<(), UcmCliError> {
     )?;
     emit_prove_report(&ProveReportData {
         inp: &inp,
+        effective_checker_id: &effective_checker_id,
         term_path: &term_path,
         dag_root: &expected_dag_root,
         spec_id: &spec_id,
