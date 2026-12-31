@@ -54,6 +54,7 @@ use crate::tcb_parsers::cic_kernel_exec_core::{
     cic_scc_kind_rank, CicExecCoreError, KernelCheckLimits, E_KERNEL_CYCLIC_DECL,
     E_KERNEL_INVALID_IND, E_KERNEL_UNKNOWN_CONST,
 };
+use crate::tcb_parsers::cic_soundness_core::VerifiedCicByteArrayAdmissionWitness;
 use crate::tcb_parsers::cic_typecheck_core::{
     cic_delta_check_base_header, cic_delta_check_code_def_decl,
     cic_delta_require_binding_target_and_stmt, cic_delta_tag_id, cic_delta_target_ax_step,
@@ -1780,7 +1781,7 @@ pub trait CoreDeltaRunHost<Rr64, V3, E> {
         cid: u32,
         lay: ByteListLayout,
         exact: Option<&[u8]>,
-    ) -> Result<(), E>;
+    ) -> Result<Option<VerifiedCicByteArrayAdmissionWitness>, E>;
     fn dr_mc_hash(&self, cid: u32, ord: &mut V3) -> Result<[u8; 32], E>;
     fn dr_steps_nodes(&self) -> (u64, usize);
     fn dr_err(&self, code: &'static str) -> E;
@@ -1971,9 +1972,10 @@ where
     if let Err(e) = cic_delta_check_code_def_decl(cd_kind, cd_lp_len, cd_has_val) {
         return Err(host.dr_err(e.error_code()));
     }
-    if let Err(e) = host.dr_validate_code_list(cid, lay, exact) {
-        return Err(e);
-    }
+    let bref_w = match host.dr_validate_code_list(cid, lay, exact) {
+        Ok(bw) => bw,
+        Err(e) => return Err(e),
+    };
     let mut cref = false;
     ops.v_truncate(&mut sc.v6, 0usize);
     let mut fuel: usize = V3_DELTA_EV_MAX_DFS_STEPS;
@@ -2023,7 +2025,32 @@ where
         Ok(d) => d,
         Err(e) => return Err(e),
     };
-    match delta_seal_mc_witness_core(w, cd_kind, cd_lp_len, cd_has_val, cref, dig) {
+    let exact_len = match exact {
+        Some(bs) => Some(bs.len() as u64),
+        None => None,
+    };
+    let exact_dig = match exact {
+        Some(bs) => {
+            if matches!(lay, ByteListLayout::Blake3ByteArrayRef) {
+                Some(blake3_hash_256(bs))
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    match delta_seal_mc_witness_core(
+        w,
+        cd_kind,
+        cd_lp_len,
+        cd_has_val,
+        cref,
+        dig,
+        lay,
+        exact_len,
+        exact_dig.as_ref(),
+        bref_w.as_ref(),
+    ) {
         Ok(res) => Ok(res),
         Err(e) => Err(host.dr_err(e.error_code())),
     }

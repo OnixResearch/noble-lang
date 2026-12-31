@@ -45,7 +45,9 @@ use noble_lower::literal_find_avx512::{
 use noble_lower::multi_target_npkg::{lower_nssa_to_multi_target_npkg_v3, MultiTargetSliceKind};
 use noble_lower::nssa_call_ir::CalleeRegistry;
 use noble_lower::store_world_emit::parse_store_world_ssa as parse_lower_store_world_ssa;
-use noble_lower::store_world_regalloc::compile_store_world_regalloc;
+use noble_lower::store_world_regalloc::{
+    compile_store_world_regalloc, compile_store_world_ssa_regalloc,
+};
 use noble_lower::store_world_superopt::compile_store_world_ssa_superopt;
 use noble_pcc::loader_image::{DynamicCarrier, LoaderImage};
 use noble_pcc_elf_core::elf64_loader::{
@@ -58,11 +60,12 @@ use noble_pcc_elf_core::tcb_parsers::elf_view_core::{
 #[cfg(unix)]
 use noble_store_core::fs_slot::o_nofollow_flag;
 use noble_store_core::fs_slot::{reject_symlink_in_path, verify_existing_dir_no_symlinks};
-use noble_verify_core::binary_delta_export::MAX_DELTA_WIRE_BYTES;
+use noble_verify_core::binary_delta_export::{
+    decode_binary_delta_export_with_limit, MAX_DELTA_WIRE_BYTES,
+};
 use noble_verify_core::lean_kernel_nostd::{
-    checkpoint_base_env, derive_delta_meaning_closure_blake3,
-    derive_delta_meaning_closure_blake3_reflective, BaseCheckpointRoots, BaseEnvCheckpoint,
-    DeltaCodeBinding, DeltaVerifyPolicy, KernelCheckLimits, ReflectiveCodeLayout,
+    checkpoint_base_env, derive_delta_meaning_closure_blake3, BaseCheckpointRoots,
+    BaseEnvCheckpoint, DeltaCodeBinding, DeltaVerifyPolicy, KernelCheckLimits,
     BYTEARRAY_REF_MAX_CIC_STEPS,
 };
 use noble_verify_core::npkg_core::{
@@ -70,7 +73,8 @@ use noble_verify_core::npkg_core::{
     NFAT_PAYLOAD_MAGIC, NFAT_SLICE_RECORD_SIZE,
 };
 use noble_verify_core::npkg_v3_core::{
-    verify_npkg_v3_structural_bytes, NpkgV3AdmissionPolicy, NpkgV3Auth, NpkgV3StructuralView,
+    verify_npkg_v3_and_admit_integrity_only, verify_npkg_v3_structural_bytes,
+    NpkgV3AdmissionPolicy, NpkgV3Auth, NpkgV3StructuralView, ProofSemanticsClass,
 };
 use noble_verify_core::option_b_dag::{
     decode_hex32_strict, ByteListLayout, OptionBNoStdExprAst, OptionBNoStdLevelAst,
@@ -82,11 +86,16 @@ use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::native_refine_cli::{
+    elaborate_and_export_ext6_behavioral_nld1, generate_ext6_behavioral_certificate,
+    resolve_ext6_olean_dir, Ext6ElaboratedNld1Bundle, EXT6_KERNEL_LIMITS,
+    PINNED_EXT5_SCALAR_CERT_MEANING_BLAKE3, PINNED_EXT6_BUF_CERT_MEANING_BLAKE3,
+    PINNED_EXT6_MEANING_BLAKE3,
+};
 use crate::valence_bridge::hash_length_prefixed;
 use crate::wasm_playground::{
     build_app_const_stmt_ast, bytearray_ref_kernel_limits, cached_bytearray_ref_base_env,
-    encode_bytearray_ref_nld1, finalize_nld1_wire, push_nld1_str, push_nld1_var_u32,
-    stmt_ast_to_policy_json,
+    encode_bytearray_ref_nld1, stmt_ast_to_policy_json,
 };
 
 /// Frozen manifest schema identifier for the drop-in stdlib FFI pack.
@@ -239,7 +248,9 @@ impl StdlibFfiKernelId {
             other => Err(FfiPackError::new(
                 E_FFI_PACK_UNKNOWN_KERNEL,
                 format!(
-                    "unknown stdlib FFI kernel `{other}`; expected one of: adler32, blake3, levenshtein, literal_find, utf8_validate, lz4_decompress, sha256_compress, json_scan_validate"
+                    "unknown stdlib FFI kernel `{other}`; expected one of: \
+                     adler32, blake3, levenshtein, literal_find, utf8_validate, \
+                     lz4_decompress, sha256_compress, json_scan_validate"
                 ),
             )),
         }
@@ -1725,7 +1736,13 @@ pub fn export_ffi_pack(config: &FfiPackConfig) -> Result<FfiPackExportResult, Ff
         producer_trust_role: FFI_PACK_PRODUCER_TRUST_ROLE.to_string(),
         independent_kernel_verified: false,
         admitted: false,
-        notice: "Drop-in FFI bundle emitted by untrusted noble-tools. T1_NATIVE_BYTES leaves have pure Lean 4.35 byte proofs in verification/gpu-lower/proofs/; COMPILED_STDLIB_UNPROVED kernels are compiled from pure .nssa without standalone Lean byte proofs. Packaging does NOT replay proofs or admit execution.".to_string(),
+        notice: concat!(
+            "Drop-in FFI bundle emitted by untrusted noble-tools. T1_NATIVE_BYTES leaves ",
+            "have pure Lean 4.35 byte proofs in verification/gpu-lower/proofs/; ",
+            "COMPILED_STDLIB_UNPROVED kernels are compiled from pure .nssa without ",
+            "standalone Lean byte proofs. Packaging does NOT replay proofs or admit execution."
+        )
+        .to_string(),
         so_filename: FFI_PACK_SO_FILENAME.to_string(),
         so_byte_len: so_bytes.len() as u64,
         so_blake3,
@@ -3725,6 +3742,12 @@ pub const DROPIN_PACK_ADMISSION_REPORT_SCHEMA_V1: &str = "noble-dropin-pack-admi
 /// Honest evidence tier for `Eq c c` code-binding / `ByteArrayRef` digest-binding drop-in packs.
 pub const DROPIN_EVIDENCE_TIER_CODE_DIGEST_BOUND_ONLY: &str = "CODE_DIGEST_BOUND_ONLY";
 
+/// Evidence tier minted SOLELY by [`verify_behavioral_dropin_pack_with_out_of_band_policy`]
+/// after Gate-17 `verify_npkg_v3_embed_admitted` replays genuine compiled-in-pinned `Ext5`/`Ext6`
+/// machine-byte-decoding behavioral refinement theorems against out-of-band consumer policy + pins.
+pub const DROPIN_EVIDENCE_TIER_SPEC_VERIFIED_BEHAVIORAL_EXT6: &str =
+    "SPEC_VERIFIED_BEHAVIORAL_EXT6";
+
 /// Schema identifier for consumer `.npkg` v3 admission policies emitted by drop-in packs.
 pub const DROPIN_ADMISSION_POLICY_SCHEMA_V1: &str = "noble-npkg-v3-admission-policy/v1";
 
@@ -3735,6 +3758,8 @@ pub const E_DROPIN_PACK_SUITE_UNKNOWN: &str = "E_DROPIN_PACK_SUITE_UNKNOWN";
 pub const E_DROPIN_PACK_ADMISSION_FAILED: &str = "E_DROPIN_PACK_ADMISSION_FAILED";
 pub const E_DROPIN_PACK_BYTEARRAY_REF_FAILED: &str = "E_DROPIN_PACK_BYTEARRAY_REF_FAILED";
 pub const E_DROPIN_PACK_PIN_MISMATCH: &str = "E_DROPIN_PACK_PIN_MISMATCH";
+pub const E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN: &str = "E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN";
+pub const E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED: &str = "E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED";
 
 const RFC8439_CT_VERIFY_NSSA: &str = include_str!("../../../kernels/crypto/rfc8439_ct_verify.nssa");
 const HTTP1_REQ_PARSE_NSSA: &str = include_str!("../../../kernels/parse/http1_req_parse.nssa");
@@ -3748,23 +3773,12 @@ const SQL_WAL_CHECKSUM_NSSA: &str = include_str!("../../../kernels/sqlite/sql_wa
 const SQL_FILTER_AGG_NSSA: &str = include_str!("../../../kernels/sqlite/sql_filter_agg.nssa");
 
 const DROPIN_PROOF_NS: &str = "NobleDropInPack";
-const DROPIN_CHUNKED_SPEC: &str = "codeSpecChunked";
-const DROPIN_CHUNKED_CODE_DEF: &str = "kernelCodeChunked";
-const DROPIN_CHUNKED_THM: &str = "kernel_chunked_bound";
 const DROPIN_BREF_SPEC: &str = "codeSpecByteArrayRef";
 const DROPIN_BREF_CODE_DEF: &str = "kernelCodeRef";
 const DROPIN_BREF_THM: &str = "kernel_bref_bound";
-const DROPIN_CHUNKED_CODE_DEF_QUAL: &str = "NobleDropInPack.kernelCodeChunked";
-const DROPIN_CHUNKED_THM_QUAL: &str = "NobleDropInPack.kernel_chunked_bound";
 const DROPIN_BREF_CODE_DEF_QUAL: &str = "NobleDropInPack.kernelCodeRef";
 const DROPIN_BREF_THM_QUAL: &str = "NobleDropInPack.kernel_bref_bound";
-fn balanced_chunk_size(len: usize) -> usize {
-    let mut r: usize = 16;
-    while r.saturating_mul(r) < len {
-        r = r.saturating_add(1);
-    }
-    r
-}
+const MAX_BEHAVIORAL_BASE_NDJSON_BYTES: u64 = 32 * 1024 * 1024;
 
 const ELF_EM_X86_64: u16 = 62;
 const ELF_EM_AARCH64: u16 = 183;
@@ -4017,13 +4031,17 @@ pub struct DropInPackBuildResult {
     pub execution_admitted: bool,
 }
 
-/// Sealed, non-forgeable Gate-17 + O(1) `ByteArrayRef` verification report minted SOLELY by
-/// [`verify_dropin_pack_suite_with_out_of_band_pins`] or [`verify_dropin_pack_suite_admitted`]
+/// Sealed, non-forgeable Gate-17 verification report minted SOLELY by
+/// [`verify_dropin_pack_suite_with_out_of_band_pins`], [`verify_dropin_pack_suite_admitted`],
+/// or [`verify_behavioral_dropin_pack_with_out_of_band_policy`]
 /// (`ZERO` `pub` fields, `ZERO` `Deserialize`, `ZERO` `Default`).
 ///
-/// For `Eq c c` code-binding / `ByteArrayRef` digest-binding packs, `admitted` and
-/// `spec_verified` are ALWAYS `false`, `integrity_bound` and `bytearray_ref_digest_bound` are
-/// `true`, and `evidence_tier` is `"CODE_DIGEST_BOUND_ONLY"`.
+/// - For `Eq c c` / `ByteArrayRef` digest-binding packs, `admitted` and `spec_verified` are ALWAYS
+///   `false`, `integrity_bound` and `bytearray_ref_digest_bound` are `true`, and `evidence_tier`
+///   is `"CODE_DIGEST_BOUND_ONLY"`.
+/// - ONLY [`verify_behavioral_dropin_pack_with_out_of_band_policy`] over genuine compiled-in-pinned
+///   `Ext5`/`Ext6` behavioral machine-byte refinement theorems against out-of-band consumer policy
+///   + pins may mint `admitted: true, spec_verified: true, evidence_tier: "SPEC_VERIFIED_BEHAVIORAL_EXT6"`.
 ///
 /// External callers cannot forge struct fields (`E0451`):
 /// ```compile_fail,E0451
@@ -4251,306 +4269,6 @@ fn build_nfat_payload(slices: &[(NpkgCoreIsaProfile, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
-/// Directly encode a compact binary `NLD1` delta for `List (List UInt8)` (`ByteListLayout::ChunkedListU8`)
-/// against a real Lean 4.35 base checkpoint containing `Eq`, `List`, `UInt8`, `OfNat`, `UInt8.instOfNat`.
-fn encode_chunked_list_u8_nld1(
-    cp: &BaseEnvCheckpoint,
-    ns: &str,
-    spec_name: &str,
-    code_def: &str,
-    thm_name: &str,
-    bytes: &[u8],
-) -> Result<Vec<u8>, String> {
-    let mut byte_str_idx: [Option<u32>; 256] = [None; 256];
-    let mut strs: Vec<String> = vec![
-        "Eq".to_string(),        // 0
-        "refl".to_string(),      // 1
-        "List".to_string(),      // 2
-        "nil".to_string(),       // 3
-        "cons".to_string(),      // 4
-        "UInt8".to_string(),     // 5
-        "OfNat".to_string(),     // 6
-        "ofNat".to_string(),     // 7
-        "instOfNat".to_string(), // 8
-        ns.to_string(),          // 9
-        spec_name.to_string(),   // 10
-        code_def.to_string(),    // 11
-        thm_name.to_string(),    // 12
-        "c".to_string(),         // 13
-    ];
-    for &b in bytes {
-        let slot = usize::from(b);
-        if byte_str_idx[slot].is_none() {
-            let idx =
-                u32::try_from(strs.len()).map_err(|_| "string table index overflow".to_string())?;
-            strs.push(b.to_string());
-            byte_str_idx[slot] = Some(idx);
-        }
-    }
-
-    let mut body: Vec<u8> =
-        Vec::with_capacity(512usize.saturating_add(bytes.len().saturating_mul(16)));
-    for s in &strs {
-        push_nld1_str(&mut body, s);
-    }
-
-    let name_entries: [(u32, u32); 14] = [
-        (0, 0),   // 1: Eq
-        (1, 1),   // 2: Eq.refl
-        (0, 2),   // 3: List
-        (3, 3),   // 4: List.nil
-        (3, 4),   // 5: List.cons
-        (0, 5),   // 6: UInt8
-        (0, 6),   // 7: OfNat
-        (7, 7),   // 8: OfNat.ofNat
-        (6, 8),   // 9: UInt8.instOfNat
-        (0, 9),   // 10: <ns>
-        (10, 10), // 11: <ns>.<spec_name>
-        (10, 11), // 12: <ns>.<code_def>
-        (10, 12), // 13: <ns>.<thm_name>
-        (0, 13),  // 14: c
-    ];
-    for (pre, s_idx) in name_entries {
-        body.push(1u8);
-        push_nld1_var_u32(&mut body, pre);
-        push_nld1_var_u32(&mut body, s_idx);
-    }
-
-    // Levels: 1 = Succ(0)
-    body.push(1u8);
-    push_nld1_var_u32(&mut body, 0);
-
-    // Fixed exprs 0..=23
-    let mut expr_count: u32 = 24;
-    // 0: Sort 0 (Prop)
-    body.push(1);
-    push_nld1_var_u32(&mut body, 0);
-    // 1: BVar 0
-    body.push(0);
-    push_nld1_var_u32(&mut body, 0);
-    // 2: Const UInt8 []
-    body.push(2);
-    push_nld1_var_u32(&mut body, 6);
-    push_nld1_var_u32(&mut body, 0);
-    // 3: Const List [0]
-    body.push(2);
-    push_nld1_var_u32(&mut body, 3);
-    push_nld1_var_u32(&mut body, 1);
-    push_nld1_var_u32(&mut body, 0);
-    // 4: App List UInt8
-    body.push(3);
-    push_nld1_var_u32(&mut body, 3);
-    push_nld1_var_u32(&mut body, 2);
-    // 5: App List (List UInt8)
-    body.push(3);
-    push_nld1_var_u32(&mut body, 3);
-    push_nld1_var_u32(&mut body, 4);
-    // 6: Const List.nil [0]
-    body.push(2);
-    push_nld1_var_u32(&mut body, 4);
-    push_nld1_var_u32(&mut body, 1);
-    push_nld1_var_u32(&mut body, 0);
-    // 7: List.nil UInt8
-    body.push(3);
-    push_nld1_var_u32(&mut body, 6);
-    push_nld1_var_u32(&mut body, 2);
-    // 8: List.nil (List UInt8)
-    body.push(3);
-    push_nld1_var_u32(&mut body, 6);
-    push_nld1_var_u32(&mut body, 4);
-    // 9: Const List.cons [0]
-    body.push(2);
-    push_nld1_var_u32(&mut body, 5);
-    push_nld1_var_u32(&mut body, 1);
-    push_nld1_var_u32(&mut body, 0);
-    // 10: List.cons UInt8
-    body.push(3);
-    push_nld1_var_u32(&mut body, 9);
-    push_nld1_var_u32(&mut body, 2);
-    // 11: List.cons (List UInt8)
-    body.push(3);
-    push_nld1_var_u32(&mut body, 9);
-    push_nld1_var_u32(&mut body, 4);
-    // 12: Const OfNat.ofNat [0]
-    body.push(2);
-    push_nld1_var_u32(&mut body, 8);
-    push_nld1_var_u32(&mut body, 1);
-    push_nld1_var_u32(&mut body, 0);
-    // 13: OfNat.ofNat UInt8
-    body.push(3);
-    push_nld1_var_u32(&mut body, 12);
-    push_nld1_var_u32(&mut body, 2);
-    // 14: Const UInt8.instOfNat []
-    body.push(2);
-    push_nld1_var_u32(&mut body, 9);
-    push_nld1_var_u32(&mut body, 0);
-    // 15: Const Eq [1]
-    body.push(2);
-    push_nld1_var_u32(&mut body, 1);
-    push_nld1_var_u32(&mut body, 1);
-    push_nld1_var_u32(&mut body, 1);
-    // 16: Const Eq.refl [1]
-    body.push(2);
-    push_nld1_var_u32(&mut body, 2);
-    push_nld1_var_u32(&mut body, 1);
-    push_nld1_var_u32(&mut body, 1);
-    // 17: ForallE c : List (List UInt8), Prop
-    body.push(5);
-    push_nld1_var_u32(&mut body, 14);
-    body.push(0);
-    push_nld1_var_u32(&mut body, 5);
-    push_nld1_var_u32(&mut body, 0);
-    // 18: Eq (List (List UInt8))
-    body.push(3);
-    push_nld1_var_u32(&mut body, 15);
-    push_nld1_var_u32(&mut body, 5);
-    // 19: Eq (List (List UInt8)) c
-    body.push(3);
-    push_nld1_var_u32(&mut body, 18);
-    push_nld1_var_u32(&mut body, 1);
-    // 20: Eq (List (List UInt8)) c c
-    body.push(3);
-    push_nld1_var_u32(&mut body, 19);
-    push_nld1_var_u32(&mut body, 1);
-    // 21: Lam c : List (List UInt8), Eq (List (List UInt8)) c c
-    body.push(4);
-    push_nld1_var_u32(&mut body, 14);
-    body.push(0);
-    push_nld1_var_u32(&mut body, 5);
-    push_nld1_var_u32(&mut body, 20);
-    // 22: Const <ns>.<spec_name> []
-    body.push(2);
-    push_nld1_var_u32(&mut body, 11);
-    push_nld1_var_u32(&mut body, 0);
-    // 23: Const <ns>.<code_def> []
-    body.push(2);
-    push_nld1_var_u32(&mut body, 12);
-    push_nld1_var_u32(&mut body, 0);
-
-    let mut byte_expr_cache: [Option<u32>; 256] = [None; 256];
-    let mut chunk_expr_cache: BTreeMap<&[u8], u32> = BTreeMap::new();
-    let chunk_size = balanced_chunk_size(bytes.len());
-    let chunks: Vec<&[u8]> = bytes.chunks(chunk_size).collect();
-    let mut outer_tail: u32 = 8; // List.nil (List UInt8)
-    for chunk in chunks.into_iter().rev() {
-        let chunk_ie = if let Some(&cached) = chunk_expr_cache.get(chunk) {
-            cached
-        } else {
-            let mut inner_tail: u32 = 7; // List.nil UInt8
-            for &b in chunk.iter().rev() {
-                let slot = usize::from(b);
-                let elem_ie = if let Some(cached_b) = byte_expr_cache[slot] {
-                    cached_b
-                } else {
-                    let s_idx = byte_str_idx[slot]
-                        .ok_or_else(|| "missing byte string table entry".to_string())?;
-                    let lit_ie = expr_count;
-                    expr_count = expr_count.saturating_add(1);
-                    body.push(7);
-                    push_nld1_var_u32(&mut body, s_idx);
-
-                    let ofn_ie = expr_count;
-                    expr_count = expr_count.saturating_add(1);
-                    body.push(3);
-                    push_nld1_var_u32(&mut body, 13);
-                    push_nld1_var_u32(&mut body, lit_ie);
-
-                    let inst_ie = expr_count;
-                    expr_count = expr_count.saturating_add(1);
-                    body.push(3);
-                    push_nld1_var_u32(&mut body, 14);
-                    push_nld1_var_u32(&mut body, lit_ie);
-
-                    let val_ie = expr_count;
-                    expr_count = expr_count.saturating_add(1);
-                    body.push(3);
-                    push_nld1_var_u32(&mut body, ofn_ie);
-                    push_nld1_var_u32(&mut body, inst_ie);
-                    byte_expr_cache[slot] = Some(val_ie);
-                    val_ie
-                };
-                let cons_elem = expr_count;
-                expr_count = expr_count.saturating_add(1);
-                body.push(3);
-                push_nld1_var_u32(&mut body, 10);
-                push_nld1_var_u32(&mut body, elem_ie);
-
-                let cons_full = expr_count;
-                expr_count = expr_count.saturating_add(1);
-                body.push(3);
-                push_nld1_var_u32(&mut body, cons_elem);
-                push_nld1_var_u32(&mut body, inner_tail);
-                inner_tail = cons_full;
-            }
-            chunk_expr_cache.insert(chunk, inner_tail);
-            inner_tail
-        };
-        let cons_chunk = expr_count;
-        expr_count = expr_count.saturating_add(1);
-        body.push(3);
-        push_nld1_var_u32(&mut body, 11);
-        push_nld1_var_u32(&mut body, chunk_ie);
-
-        let cons_outer = expr_count;
-        expr_count = expr_count.saturating_add(1);
-        body.push(3);
-        push_nld1_var_u32(&mut body, cons_chunk);
-        push_nld1_var_u32(&mut body, outer_tail);
-        outer_tail = cons_outer;
-    }
-
-    let thm_ty_ie = expr_count;
-    expr_count = expr_count.saturating_add(1);
-    body.push(3);
-    push_nld1_var_u32(&mut body, 22);
-    push_nld1_var_u32(&mut body, 23);
-
-    let refl_ty_ie = expr_count;
-    expr_count = expr_count.saturating_add(1);
-    body.push(3);
-    push_nld1_var_u32(&mut body, 16);
-    push_nld1_var_u32(&mut body, 5);
-
-    let thm_val_ie = expr_count;
-    expr_count = expr_count.saturating_add(1);
-    body.push(3);
-    push_nld1_var_u32(&mut body, refl_ty_ie);
-    push_nld1_var_u32(&mut body, 23);
-
-    // Decl 0: Def <ns>.<spec_name>
-    body.push(1);
-    push_nld1_var_u32(&mut body, 11);
-    push_nld1_var_u32(&mut body, 0);
-    push_nld1_var_u32(&mut body, 17);
-    push_nld1_var_u32(&mut body, 21);
-    body.push(1);
-
-    // Decl 1: Def <ns>.<code_def>
-    body.push(1);
-    push_nld1_var_u32(&mut body, 12);
-    push_nld1_var_u32(&mut body, 0);
-    push_nld1_var_u32(&mut body, 5);
-    push_nld1_var_u32(&mut body, outer_tail);
-    body.push(1);
-
-    // Decl 2: Thm <ns>.<thm_name>
-    body.push(2);
-    push_nld1_var_u32(&mut body, 13);
-    push_nld1_var_u32(&mut body, 0);
-    push_nld1_var_u32(&mut body, thm_ty_ie);
-    push_nld1_var_u32(&mut body, thm_val_ie);
-
-    finalize_nld1_wire(
-        cp,
-        3,
-        u32::try_from(strs.len()).map_err(|_| "str_count overflow".to_string())?,
-        name_entries.len() as u32,
-        1,
-        expr_count,
-        &body,
-    )
-}
-
 struct CompiledDropInSlice {
     symbol: &'static str,
     isa_profile: NpkgCoreIsaProfile,
@@ -4655,9 +4373,70 @@ fn compile_dropin_suite_slices(
     Ok(out)
 }
 
-fn render_dropin_c_header(suite: DropInPackSuite) -> String {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropInBindingMode {
+    FullIsaAdmitted,
+    IntegrityOnly,
+}
+
+impl DropInBindingMode {
+    const fn c_open_fn(self) -> &'static str {
+        match self {
+            Self::FullIsaAdmitted => "noble_npkg_open_admitted_v3",
+            Self::IntegrityOnly => "noble_npkg_open_integrity_v3",
+        }
+    }
+
+    const fn rust_admit_fn(self) -> &'static str {
+        match self {
+            Self::FullIsaAdmitted => "noble_embed::npkg_v3::verify_npkg_v3_embed_admitted",
+            Self::IntegrityOnly => {
+                "noble_verify_core::npkg_v3_core::verify_npkg_v3_and_admit_integrity_only"
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DropInBindingSymbol {
+    symbol: &'static str,
+    source_rel_path: &'static str,
+    c_prototype: &'static str,
+    doc: &'static str,
+}
+
+fn digest_only_binding_symbols(suite: DropInPackSuite) -> Vec<DropInBindingSymbol> {
+    dropin_suite_kernel_specs(suite)
+        .iter()
+        .map(|spec| DropInBindingSymbol {
+            symbol: spec.symbol,
+            source_rel_path: spec.source_rel_path,
+            c_prototype: spec.c_prototype,
+            doc: spec.doc,
+        })
+        .collect()
+}
+
+fn behavioral_binding_symbols(suite: DropInPackSuite) -> Vec<DropInBindingSymbol> {
+    behavioral_suite_kernel_specs(suite)
+        .iter()
+        .map(|spec| DropInBindingSymbol {
+            symbol: spec.symbol,
+            source_rel_path: spec.source_rel_path,
+            c_prototype: spec.c_prototype,
+            doc: spec.doc,
+        })
+        .collect()
+}
+
+fn render_dropin_c_header(
+    suite: DropInPackSuite,
+    specs: &[DropInBindingSymbol],
+    mode: DropInBindingMode,
+) -> String {
     let slug = suite.as_str();
     let guard = slug.to_ascii_uppercase().replace('-', "_");
+    let open_fn = mode.c_open_fn();
     let mut s = String::new();
     let _ = writeln!(
         s,
@@ -4665,7 +4444,7 @@ fn render_dropin_c_header(suite: DropInPackSuite) -> String {
     );
     let _ = writeln!(
         s,
-        "/* Routes exclusively through audited `noble_npkg_open_admitted_v3` (zero raw RX mapping). */"
+        "/* Routes exclusively through audited `{open_fn}` (zero raw RX mapping). */"
     );
     let _ = writeln!(s, "#ifndef NOBLE_DROPIN_{guard}_H");
     let _ = writeln!(s, "#define NOBLE_DROPIN_{guard}_H");
@@ -4673,7 +4452,7 @@ fn render_dropin_c_header(suite: DropInPackSuite) -> String {
     let _ = writeln!(s, "#include <stdint.h>");
     let _ = writeln!(s);
     let _ = writeln!(s, "typedef uint64_t noble_admitted_handle_t;");
-    let _ = writeln!(s, "extern int32_t noble_npkg_open_admitted_v3(");
+    let _ = writeln!(s, "extern int32_t {open_fn}(");
     let _ = writeln!(s, "    const uint8_t *npkg_ptr, size_t npkg_len,");
     let _ = writeln!(
         s,
@@ -4697,7 +4476,7 @@ fn render_dropin_c_header(suite: DropInPackSuite) -> String {
         "extern int32_t noble_npkg_admitted_close_v3(noble_admitted_handle_t handle);"
     );
     let _ = writeln!(s);
-    for spec in dropin_suite_kernel_specs(suite) {
+    for spec in specs {
         let _ = writeln!(s, "/* {} ({}) */", spec.doc, spec.source_rel_path);
         let _ = writeln!(s, "/* {} */", spec.c_prototype);
     }
@@ -4705,15 +4484,18 @@ fn render_dropin_c_header(suite: DropInPackSuite) -> String {
     s
 }
 
-fn render_dropin_rust_binding(suite: DropInPackSuite) -> String {
+fn render_dropin_rust_binding(
+    suite: DropInPackSuite,
+    specs: &[DropInBindingSymbol],
+    mode: DropInBindingMode,
+) -> String {
     let slug = suite.as_str();
+    let open_fn = mode.c_open_fn();
+    let rust_fn = mode.rust_admit_fn();
     let mut s = String::new();
     let _ = writeln!(s, "//! Auto-generated Rust drop-in binding for `{slug}`.");
-    let _ = writeln!(
-        s,
-        "//! Admit strictly via `noble_embed::npkg_v3::verify_npkg_v3_embed_admitted`"
-    );
-    let _ = writeln!(s, "//! or C-ABI `noble_npkg_open_admitted_v3`.");
+    let _ = writeln!(s, "//! Admit strictly via `{rust_fn}`");
+    let _ = writeln!(s, "//! or C-ABI `{open_fn}`.");
     let _ = writeln!(s, "pub const DROPIN_PACK_SLUG: &str = \"{slug}\";");
     let _ = writeln!(
         s,
@@ -4721,22 +4503,24 @@ fn render_dropin_rust_binding(suite: DropInPackSuite) -> String {
         suite.npkg_filename()
     );
     let _ = writeln!(s, "pub const DROPIN_SYMBOLS: &[&str] = &[");
-    for spec in dropin_suite_kernel_specs(suite) {
+    for spec in specs {
         let _ = writeln!(s, "    \"{}\",", spec.symbol);
     }
     let _ = writeln!(s, "];");
     s
 }
 
-fn render_dropin_go_binding(suite: DropInPackSuite) -> String {
+fn render_dropin_go_binding(
+    suite: DropInPackSuite,
+    specs: &[DropInBindingSymbol],
+    mode: DropInBindingMode,
+) -> String {
     let slug = suite.as_str();
     let pkg = slug.replace('-', "");
+    let open_fn = mode.c_open_fn();
     let mut s = String::new();
     let _ = writeln!(s, "// Auto-generated Go cgo binding for `{slug}`.");
-    let _ = writeln!(
-        s,
-        "// Links against libnoble_verify_abi (`noble_npkg_open_admitted_v3`)."
-    );
+    let _ = writeln!(s, "// Links against libnoble_verify_abi (`{open_fn}`).");
     let _ = writeln!(s, "package {pkg}");
     let _ = writeln!(s);
     let _ = writeln!(s, "// #cgo LDFLAGS: -lnoble_verify_abi");
@@ -4746,15 +4530,20 @@ fn render_dropin_go_binding(suite: DropInPackSuite) -> String {
     let _ = writeln!(s, "const PackSlug = \"{slug}\"");
     let _ = writeln!(s, "const NpkgFilename = \"{}\"", suite.npkg_filename());
     let _ = writeln!(s, "var ExportedSymbols = []string{{");
-    for spec in dropin_suite_kernel_specs(suite) {
+    for spec in specs {
         let _ = writeln!(s, "\t\"{}\",", spec.symbol);
     }
     let _ = writeln!(s, "}}");
     s
 }
 
-fn render_dropin_bun_ts_binding(suite: DropInPackSuite) -> String {
+fn render_dropin_bun_ts_binding(
+    suite: DropInPackSuite,
+    specs: &[DropInBindingSymbol],
+    mode: DropInBindingMode,
+) -> String {
     let slug = suite.as_str();
+    let open_fn = mode.c_open_fn();
     let mut s = String::new();
     let _ = writeln!(
         s,
@@ -4762,7 +4551,7 @@ fn render_dropin_bun_ts_binding(suite: DropInPackSuite) -> String {
     );
     let _ = writeln!(
         s,
-        "// Routes exclusively through `libnoble_verify_abi` (`noble_npkg_open_admitted_v3`)."
+        "// Routes exclusively through `libnoble_verify_abi` (`{open_fn}`)."
     );
     let _ = writeln!(s, "import {{ dlopen, FFIType }} from \"bun:ffi\";");
     let _ = writeln!(s);
@@ -4773,14 +4562,14 @@ fn render_dropin_bun_ts_binding(suite: DropInPackSuite) -> String {
         suite.npkg_filename()
     );
     let _ = writeln!(s, "export const DROPIN_SYMBOLS = [");
-    for spec in dropin_suite_kernel_specs(suite) {
+    for spec in specs {
         let _ = writeln!(s, "  \"{}\",", spec.symbol);
     }
     let _ = writeln!(s, "] as const;");
     let _ = writeln!(s);
     let _ = writeln!(s, "export function openVerifyAbi(libPath: string) {{");
     let _ = writeln!(s, "  return dlopen(libPath, {{");
-    let _ = writeln!(s, "    noble_npkg_open_admitted_v3: {{");
+    let _ = writeln!(s, "    {open_fn}: {{");
     let _ = writeln!(
         s,
         concat!(
@@ -4877,9 +4666,7 @@ pub fn build_canonical_dropin_pack_suite_with_base(
         size_bytes: u32,
         stack_bound_bytes: u32,
         spec_id: [u8; 32],
-        chunked_nld1: Vec<u8>,
         bref_nld1: Vec<u8>,
-        bref_rel_path: String,
     }
     let mut prepared: Vec<PreparedSymbol> = Vec::new();
     let mut isa_profile_names: Vec<String> = Vec::new();
@@ -4894,15 +4681,6 @@ pub fn build_canonical_dropin_pack_suite_with_base(
         for item in group {
             let sym_off = exec_text.len();
             exec_text.extend_from_slice(&item.code_bytes);
-            let chunked_nld1 = encode_chunked_list_u8_nld1(
-                base_checkpoint,
-                DROPIN_PROOF_NS,
-                DROPIN_CHUNKED_SPEC,
-                DROPIN_CHUNKED_CODE_DEF,
-                DROPIN_CHUNKED_THM,
-                &item.code_bytes,
-            )
-            .map_err(|e| FfiPackError::new(E_FFI_PACK_EMIT_FAILED, e))?;
             let bref_nld1 = encode_bytearray_ref_nld1(
                 base_checkpoint,
                 DROPIN_PROOF_NS,
@@ -4912,11 +4690,6 @@ pub fn build_canonical_dropin_pack_suite_with_base(
                 &item.code_bytes,
             )
             .map_err(|e| FfiPackError::new(E_FFI_PACK_EMIT_FAILED, e))?;
-            let bref_rel_path = format!(
-                "proofs/bytearray-ref/{}__{}.nld1",
-                profile.as_str(),
-                item.symbol
-            );
             prepared.push(PreparedSymbol {
                 symbol: item.symbol,
                 isa_profile: *profile,
@@ -4928,9 +4701,7 @@ pub fn build_canonical_dropin_pack_suite_with_base(
                 })?,
                 stack_bound_bytes: item.stack_bound_bytes,
                 spec_id: item.spec_id,
-                chunked_nld1,
                 bref_nld1,
-                bref_rel_path,
             });
         }
         let slice_bytes = &exec_text[slice_start..];
@@ -5003,8 +4774,8 @@ pub fn build_canonical_dropin_pack_suite_with_base(
             stack_bound_bytes: p.stack_bound_bytes,
             isa_profile: p.isa_profile,
             spec_id: p.spec_id,
-            target_root: DROPIN_CHUNKED_THM_QUAL,
-            nld1_bytes: &p.chunked_nld1,
+            target_root: DROPIN_BREF_THM_QUAL,
+            nld1_bytes: &p.bref_nld1,
         })
         .collect();
 
@@ -5035,38 +4806,16 @@ pub fn build_canonical_dropin_pack_suite_with_base(
         )
     })?;
 
-    // Derive canonical meaning-closure pins ONCE for both ChunkedListU8 and O(1) ByteArrayRef.
+    // Derive canonical meaning-closure pin ONCE for native single-payload ByteArrayRef.
     let limits = bytearray_ref_kernel_limits();
-    let chunked_stmt = build_app_const_stmt_ast(
-        DROPIN_PROOF_NS,
-        DROPIN_CHUNKED_SPEC,
-        DROPIN_CHUNKED_CODE_DEF,
-    );
     let bref_stmt =
         build_app_const_stmt_ast(DROPIN_PROOF_NS, DROPIN_BREF_SPEC, DROPIN_BREF_CODE_DEF);
-    let chunked_mc_pin = derive_delta_meaning_closure_blake3(
-        base_checkpoint,
-        &prepared[0].chunked_nld1,
-        &chunked_stmt,
-        DROPIN_CHUNKED_CODE_DEF_QUAL,
-        ByteListLayout::ChunkedListU8,
-        limits,
-    )
-    .map_err(|e| {
-        FfiPackError::new(
-            E_FFI_PACK_EMIT_FAILED,
-            format!(
-                "failed deriving chunked meaning closure: {}: {}",
-                e.code, e.message
-            ),
-        )
-    })?;
-    let bref_mc_pin = derive_delta_meaning_closure_blake3_reflective(
+    let bref_mc_pin = derive_delta_meaning_closure_blake3(
         base_checkpoint,
         &prepared[0].bref_nld1,
         &bref_stmt,
         DROPIN_BREF_CODE_DEF_QUAL,
-        ReflectiveCodeLayout::Blake3ByteArrayRef,
+        ByteListLayout::Blake3ByteArrayRef,
         limits,
     )
     .map_err(|e| {
@@ -5079,7 +4828,7 @@ pub fn build_canonical_dropin_pack_suite_with_base(
         )
     })?;
 
-    // Write pack files into out_dir.
+    // Write single-payload pack files into out_dir (zero sidecar .nld1 duplication).
     let npkg_filename = suite.npkg_filename();
     let npkg_path = out_dir.join(npkg_filename);
     write_pack_file(&npkg_path, &npkg_bytes)?;
@@ -5088,30 +4837,21 @@ pub fn build_canonical_dropin_pack_suite_with_base(
         base_ndjson.as_bytes(),
     )?;
 
-    let chunked_stmt_json = stmt_ast_to_policy_json(&chunked_stmt);
     let bref_stmt_json = stmt_ast_to_policy_json(&bref_stmt);
-    let chunked_mc_hex = encode_hex(&chunked_mc_pin);
     let bref_mc_hex = encode_hex(&bref_mc_pin);
 
     let mut policy_syms = Vec::with_capacity(prepared.len());
     let mut pinned_syms = Vec::with_capacity(prepared.len());
     for p in &prepared {
-        write_pack_file(&out_dir.join(&p.bref_rel_path), &p.bref_nld1)?;
+        let embedded_nld1_b3 = encode_hex(blake3::hash(&p.bref_nld1).as_bytes());
         policy_syms.push(json!({
             "isa_profile": p.isa_profile.as_str(),
             "symbol": p.symbol,
-            "target_root": DROPIN_CHUNKED_THM_QUAL,
-            "code_def": DROPIN_CHUNKED_CODE_DEF_QUAL,
-            "code_layout": "chunked_list_u8",
-            "meaning_closure_blake3": chunked_mc_hex,
-            "expected_statement": chunked_stmt_json,
-            "bytearray_ref": {
-                "nld1_rel_path": p.bref_rel_path,
-                "target_root": DROPIN_BREF_THM_QUAL,
-                "code_def": DROPIN_BREF_CODE_DEF_QUAL,
-                "meaning_closure_blake3": bref_mc_hex,
-                "expected_statement": bref_stmt_json,
-            }
+            "target_root": DROPIN_BREF_THM_QUAL,
+            "code_def": DROPIN_BREF_CODE_DEF_QUAL,
+            "code_layout": "blake3_bytearray_ref",
+            "meaning_closure_blake3": bref_mc_hex,
+            "expected_statement": bref_stmt_json,
         }));
         pinned_syms.push(json!({
             "isa_profile": p.isa_profile.as_str(),
@@ -5119,7 +4859,8 @@ pub fn build_canonical_dropin_pack_suite_with_base(
             "spec_id": encode_hex(&p.spec_id),
             "size_bytes": p.size_bytes,
             "stack_bound_bytes": p.stack_bound_bytes,
-            "bytearray_ref_nld1_blake3": encode_hex(blake3::hash(&p.bref_nld1).as_bytes()),
+            "embedded_nld1_blake3": embedded_nld1_b3,
+            "bytearray_ref_nld1_blake3": embedded_nld1_b3,
         }));
     }
 
@@ -5162,21 +4903,24 @@ pub fn build_canonical_dropin_pack_suite_with_base(
 
     // Emit C / Rust / Go / Bun TypeScript bindings (zero .mjs files!).
     let slug = suite.as_str();
+    let binding_syms = digest_only_binding_symbols(suite);
     write_pack_file(
         &out_dir.join(format!("include/{slug}.h")),
-        render_dropin_c_header(suite).as_bytes(),
+        render_dropin_c_header(suite, &binding_syms, DropInBindingMode::IntegrityOnly).as_bytes(),
     )?;
     write_pack_file(
         &out_dir.join(format!("bindings/{slug}.rs")),
-        render_dropin_rust_binding(suite).as_bytes(),
+        render_dropin_rust_binding(suite, &binding_syms, DropInBindingMode::IntegrityOnly)
+            .as_bytes(),
     )?;
     write_pack_file(
         &out_dir.join(format!("bindings/{slug}.go")),
-        render_dropin_go_binding(suite).as_bytes(),
+        render_dropin_go_binding(suite, &binding_syms, DropInBindingMode::IntegrityOnly).as_bytes(),
     )?;
     write_pack_file(
         &out_dir.join(format!("bindings/{slug}.bun.ts")),
-        render_dropin_bun_ts_binding(suite).as_bytes(),
+        render_dropin_bun_ts_binding(suite, &binding_syms, DropInBindingMode::IntegrityOnly)
+            .as_bytes(),
     )?;
 
     let manifest_val = json!({
@@ -5799,17 +5543,22 @@ fn verify_dropin_pack_suite_inner(
             )
         })?;
     validate_lower_hex32(expected_base_closure, "base_closure_blake3")?;
-    if let Some(pol_base) = policy_val
+    let pol_base = policy_val
         .get("base_closure_blake3")
         .and_then(Value::as_str)
-    {
-        check_digest_eq(
-            pol_base,
-            expected_base_closure,
-            E_DROPIN_PACK_PIN_MISMATCH,
-            "admission-policy base_closure_blake3 disagrees with pinned-spec-manifest",
-        )?;
-    }
+        .ok_or_else(|| {
+            FfiPackError::new(
+                E_FFI_PACK_INVALID_MANIFEST,
+                "admission-policy missing base_closure_blake3",
+            )
+        })?;
+    validate_lower_hex32(pol_base, "admission-policy base_closure_blake3")?;
+    check_digest_eq(
+        pol_base,
+        expected_base_closure,
+        E_DROPIN_PACK_PIN_MISMATCH,
+        "admission-policy base_closure_blake3 disagrees with pinned-spec-manifest",
+    )?;
     if let Some(oob_base) = oob_base_closure_blake3 {
         check_digest_eq(
             expected_base_closure,
@@ -5893,26 +5642,19 @@ fn verify_dropin_pack_suite_inner(
             ));
         }
         if let Some(bref_hex) = entry
-            .get("bytearray_ref_nld1_blake3")
+            .get("embedded_nld1_blake3")
+            .or_else(|| entry.get("bytearray_ref_nld1_blake3"))
             .and_then(Value::as_str)
         {
-            validate_lower_hex32(bref_hex, "bytearray_ref_nld1_blake3")?;
+            validate_lower_hex32(bref_hex, "embedded_nld1_blake3")?;
             expected_bref_digests.insert(key, bref_hex.to_string());
         }
     }
 
-    // Parse consumer statements, Gate-17 code bindings, and ByteArrayRef specs from policy JSON
+    // Parse consumer statements and native Gate-17 code bindings from policy JSON
     // (fail-closed on duplicate (isa, sym) entries!).
     let mut expected_statements: BTreeMap<(String, String), OptionBNoStdExprAst> = BTreeMap::new();
     let mut symbol_bindings: BTreeMap<(String, String), DeltaCodeBinding> = BTreeMap::new();
-    struct BrefEntry {
-        nld1_rel_path: String,
-        target_root: String,
-        code_def: String,
-        stmt_ast: OptionBNoStdExprAst,
-        meaning_closure_blake3: [u8; 32],
-    }
-    let mut bref_entries: BTreeMap<(String, String), BrefEntry> = BTreeMap::new();
     let policy_sym_arr = policy_val
         .get("symbols")
         .and_then(Value::as_array)
@@ -5954,6 +5696,7 @@ fn verify_dropin_pack_suite_inner(
         let code_layout = match layout_str {
             "flat_u8" => ByteListLayout::FlatU8,
             "chunked_list_u8" => ByteListLayout::ChunkedListU8,
+            "blake3_bytearray_ref" => ByteListLayout::Blake3ByteArrayRef,
             other => {
                 return Err(FfiPackError::new(
                     E_FFI_PACK_INVALID_MANIFEST,
@@ -5961,6 +5704,15 @@ fn verify_dropin_pack_suite_inner(
                 ));
             }
         };
+        if code_layout != ByteListLayout::Blake3ByteArrayRef {
+            return Err(FfiPackError::new(
+                E_DROPIN_PACK_BYTEARRAY_REF_FAILED,
+                format!(
+                    "canonical drop-in pack requires single-payload blake3_bytearray_ref layout \
+                     for ({isa}, {sym}), got `{layout_str}`"
+                ),
+            ));
+        }
         let mc_b3 = decode_policy_hex32(
             entry
                 .get("meaning_closure_blake3")
@@ -5983,75 +5735,17 @@ fn verify_dropin_pack_suite_inner(
             ));
         }
         symbol_bindings.insert(
-            key.clone(),
+            key,
             DeltaCodeBinding {
                 code_def: code_def.to_string(),
                 code_layout,
                 meaning_closure_blake3: mc_b3,
             },
         );
-
-        let br = entry
-            .get("bytearray_ref")
-            .and_then(Value::as_object)
-            .ok_or_else(|| {
-                FfiPackError::new(
-                    E_DROPIN_PACK_BYTEARRAY_REF_FAILED,
-                    format!("policy entry ({isa}, {sym}) missing mandatory bytearray_ref block"),
-                )
-            })?;
-        let br_rel = br
-            .get("nld1_rel_path")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                FfiPackError::new(
-                    E_DROPIN_PACK_BYTEARRAY_REF_FAILED,
-                    "bytearray_ref missing nld1_rel_path",
-                )
-            })?;
-        let br_root = br
-            .get("target_root")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                FfiPackError::new(
-                    E_DROPIN_PACK_BYTEARRAY_REF_FAILED,
-                    "bytearray_ref missing target_root",
-                )
-            })?;
-        let br_cdef = br.get("code_def").and_then(Value::as_str).ok_or_else(|| {
-            FfiPackError::new(
-                E_DROPIN_PACK_BYTEARRAY_REF_FAILED,
-                "bytearray_ref missing code_def",
-            )
-        })?;
-        let br_mc = decode_policy_hex32(
-            br.get("meaning_closure_blake3")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-            "bytearray_ref.meaning_closure_blake3",
-        )?;
-        let br_stmt = parse_policy_stmt_value(
-            br.get("expected_statement").ok_or_else(|| {
-                FfiPackError::new(
-                    E_DROPIN_PACK_BYTEARRAY_REF_FAILED,
-                    "bytearray_ref missing expected_statement",
-                )
-            })?,
-            0,
-        )?;
-        bref_entries.insert(
-            key,
-            BrefEntry {
-                nld1_rel_path: br_rel.to_string(),
-                target_root: br_root.to_string(),
-                code_def: br_cdef.to_string(),
-                stmt_ast: br_stmt,
-                meaning_closure_blake3: br_mc,
-            },
-        );
     }
 
-    // 1. Run REAL Gate-17 `verify_npkg_v3_embed_admitted` over the `.npkg` v3 container!
+    // Run single-payload REAL Gate-17 `verify_npkg_v3_embed_admitted` over native
+    // `ByteListLayout::Blake3ByteArrayRef` embedded NPTB proofs (< 500 CIC steps/symbol)!
     let auth = NpkgV3Auth::ProofReplayWithOptionalPins {
         expected_spec_id: Some(expected_spec_id),
         expected_exec_text_blake3: Some(expected_exec_b3),
@@ -6064,20 +5758,27 @@ fn verify_dropin_pack_suite_inner(
         symbol_bindings: &symbol_bindings,
         limits,
     };
-    let (embed_binding, admitted) = verify_npkg_v3_embed_admitted(&npkg_bytes, &auth, &policy)
-        .map_err(|e| {
+    let t_bref = Instant::now();
+    let admitted = verify_npkg_v3_and_admit_integrity_only(&npkg_bytes, &auth, &policy).map_err(
+        |e| {
             FfiPackError::new(
                 E_DROPIN_PACK_ADMISSION_FAILED,
                 format!(
-                    "Gate-17 verify_npkg_v3_embed_admitted rejected pack: {}: {}",
+                    "Gate-17 verify_npkg_v3_and_admit_integrity_only rejected pack: {}: {}",
                     e.code, e.message
                 ),
             )
-        })?;
-    if !embed_binding.code_bound() || !embed_binding.authenticated() {
+        },
+    )?;
+    let bref_us = u64::try_from(t_bref.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let inner = admitted.view();
+    if admitted.semantics_class() != ProofSemanticsClass::IntegrityByteBindingOnly
+        || !inner.code_bound()
+        || !inner.authenticated()
+    {
         return Err(FfiPackError::new(
             E_DROPIN_PACK_ADMISSION_FAILED,
-            "Gate-17 replay did not yield code_bound=true && authenticated=true",
+            "Gate-17 integrity replay did not yield code_bound=true && authenticated=true",
         ));
     }
 
@@ -6113,74 +5814,35 @@ fn verify_dropin_pack_suite_inner(
         ));
     }
 
-    // 2. Run REAL O(1) ByteArrayRef digest-binding replay over 100% of symbols (< 500 CIC steps)!
-    let kernel = NoStdLeanKernel::new();
+    // Audit O(1) ByteArrayRef CIC step budget + embedded NLD1 pins directly from Gate-17 receipts.
     let mut max_bref_steps: u64 = 0;
     let mut bref_count: usize = 0;
     let mut isa_set: BTreeSet<String> = BTreeSet::new();
-    let t_bref = Instant::now();
-    for pe in view.proof_entries() {
-        let isa_name = pe.isa_profile().as_str().to_string();
+    for rep in admitted.view().replayed_symbols() {
+        let isa_name = rep.isa_profile().as_str().to_string();
         isa_set.insert(isa_name.clone());
-        let key = (isa_name, pe.symbol_name().to_string());
-        let Some(br) = bref_entries.get(&key) else {
-            return Err(FfiPackError::new(
-                E_DROPIN_PACK_BYTEARRAY_REF_FAILED,
-                format!("missing ByteArrayRef entry for ({}, {})", key.0, key.1),
-            ));
-        };
-        let br_safe = validate_safe_rel_path(&br.nld1_rel_path, "bytearray_ref.nld1_rel_path")?;
-        let br_nld1 = read_regular_file_bounded(
-            &pack_dir.join(br_safe),
-            MAX_MANIFEST_BYTES,
-            &br.nld1_rel_path,
-        )?;
+        let key = (isa_name, rep.symbol_name().to_string());
         if let Some(expected_br_hex) = expected_bref_digests.get(&key) {
-            let actual_br_hex = encode_hex(blake3::hash(&br_nld1).as_bytes());
+            let actual_br_hex = encode_hex(rep.nld1_blake3());
             check_digest_eq(
                 &actual_br_hex,
                 expected_br_hex,
                 E_DROPIN_PACK_PIN_MISMATCH,
-                &format!(
-                    "bytearray_ref_nld1_blake3 mismatch for ({}, {})",
-                    key.0, key.1
-                ),
+                &format!("embedded_nld1_blake3 mismatch for ({}, {})", key.0, key.1),
             )?;
         }
-        let mut br_pol = DeltaVerifyPolicy::for_target_root(br.target_root.as_str());
-        br_pol.expected_statement = Some(br.stmt_ast.clone());
-        br_pol.limits = limits;
-        let br_rep = kernel
-            .verify_binary_delta_export_with_bytearray_ref(
-                &base_cp,
-                &br_nld1,
-                &br_pol,
-                br.code_def.clone(),
-                br.meaning_closure_blake3,
-                pe.rx_bytes(),
-            )
-            .map_err(|e| {
-                FfiPackError::new(
-                    E_DROPIN_PACK_BYTEARRAY_REF_FAILED,
-                    format!(
-                        "O(1) ByteArrayRef replay failed for ({}, {}): {}: {}",
-                        key.0, key.1, e.code, e.message
-                    ),
-                )
-            })?;
-        if br_rep.steps_used() >= BYTEARRAY_REF_MAX_CIC_STEPS {
+        let steps = rep.kernel_report().steps_used();
+        if steps == 0 || steps >= BYTEARRAY_REF_MAX_CIC_STEPS {
             return Err(FfiPackError::new(
                 E_DROPIN_PACK_BYTEARRAY_REF_FAILED,
                 format!(
-                    "O(1) ByteArrayRef CIC steps {} >= limit {BYTEARRAY_REF_MAX_CIC_STEPS}",
-                    br_rep.steps_used()
+                    "O(1) ByteArrayRef CIC steps {steps} outside 1..{BYTEARRAY_REF_MAX_CIC_STEPS}"
                 ),
             ));
         }
-        max_bref_steps = max_bref_steps.max(br_rep.steps_used());
+        max_bref_steps = max_bref_steps.max(steps);
         bref_count = bref_count.saturating_add(1);
     }
-    let bref_us = u64::try_from(t_bref.elapsed().as_micros()).unwrap_or(u64::MAX);
     if bref_count != view.proof_entries().len() {
         return Err(FfiPackError::new(
             E_DROPIN_PACK_BYTEARRAY_REF_FAILED,
@@ -6195,7 +5857,7 @@ fn verify_dropin_pack_suite_inner(
         suite,
         npkg_filename: npkg_filename.to_string(),
         npkg_blake3: actual_npkg_b3,
-        spec_id: encode_hex(embed_binding.spec_id()),
+        spec_id: encode_hex(view.spec_id()),
         contract_id: actual_contract_id_hex,
         abi_id: actual_abi_id_hex,
         base_closure_blake3: actual_base_closure,
@@ -6209,10 +5871,1469 @@ fn verify_dropin_pack_suite_inner(
         authenticated: !self_attested_in_bundle_only,
         independent_kernel_verified: false,
         symbol_count: view.symbols().len(),
-        replayed_symbol_count: embed_binding.replayed_symbol_count(),
+        replayed_symbol_count: inner.replayed_symbol_count(),
         isa_profiles: isa_set.into_iter().collect(),
         bytearray_ref_verified_count: bref_count,
         max_bytearray_ref_cic_steps: max_bref_steps,
         bytearray_ref_replay_us: bref_us,
+    })
+}
+
+// ============================================================================
+// Track V14-SPEC-PACKS: Genuine Behavioral `SPEC_VERIFIED_BEHAVIORAL_EXT6` Tier
+//   (`build_behavioral_spec_verified_dropin_pack` +
+//    `verify_behavioral_dropin_pack_with_out_of_band_policy`)
+// ============================================================================
+
+struct BehavioralDropInKernelSpec {
+    symbol: &'static str,
+    source_rel_path: &'static str,
+    c_prototype: &'static str,
+    doc: &'static str,
+    nssa_src: &'static str,
+}
+
+const BEHAVIORAL_CRYPTO_KERNELS: &[BehavioralDropInKernelSpec] = &[
+    BehavioralDropInKernelSpec {
+        symbol: "noble_ext6_round_accum",
+        source_rel_path: "kernels/ext6/noble_ext6_round_accum.nssa",
+        c_prototype: "int64_t noble_ext6_round_accum(int64_t unused);",
+        doc: "Ext6 machine-byte-refined bounded round accumulator.",
+        nssa_src: concat!(
+            "fn noble_ext6_round_accum(%unused: i64) -> i64 {\n",
+            "  %n = const 8\n",
+            "  %step = const 7\n",
+            "  %acc = const 10\n",
+            "  for %i in 0..%n {\n",
+            "    %acc = i64.add %acc, %step\n",
+            "  }\n",
+            "  ret %acc\n",
+            "}\n",
+        ),
+    },
+    BehavioralDropInKernelSpec {
+        symbol: "noble_ext6_counter_stride",
+        source_rel_path: "kernels/ext6/noble_ext6_counter_stride.nssa",
+        c_prototype: "int64_t noble_ext6_counter_stride(int64_t unused);",
+        doc: "Ext6 machine-byte-refined bounded counter stride.",
+        nssa_src: concat!(
+            "fn noble_ext6_counter_stride(%unused: i64) -> i64 {\n",
+            "  %n = const 16\n",
+            "  %step = const 13\n",
+            "  %acc = const 3\n",
+            "  for %i in 0..%n {\n",
+            "    %acc = i64.add %acc, %step\n",
+            "  }\n",
+            "  ret %acc\n",
+            "}\n",
+        ),
+    },
+];
+
+const BEHAVIORAL_PARSE_KERNELS: &[BehavioralDropInKernelSpec] = &[
+    BehavioralDropInKernelSpec {
+        symbol: "noble_ext6_buf_copy_u64",
+        source_rel_path: "kernels/ext6/noble_ext6_buf_copy_u64.nssa",
+        c_prototype: "int64_t noble_ext6_buf_copy_u64(const uint8_t *src, uint8_t *dst);",
+        doc: "Ext6 machine-byte-refined disjoint-buffer u64 copy at offset 0.",
+        nssa_src: concat!(
+            "@pre readable_const 0 64\n",
+            "@pre writable_const 1 64\n",
+            "fn noble_ext6_buf_copy_u64(buf.u8 %src, buf.u8 %dst) -> i64 {\n",
+            "  %z = const 0\n",
+            "  %v = buf.load.u64 %src, %z\n",
+            "  buf.store.u64 %dst, %z, %v\n",
+            "  ret %v\n",
+            "}\n",
+        ),
+    },
+    BehavioralDropInKernelSpec {
+        symbol: "noble_ext6_buf_copy_u64_off8",
+        source_rel_path: "kernels/ext6/noble_ext6_buf_copy_u64_off8.nssa",
+        c_prototype: "int64_t noble_ext6_buf_copy_u64_off8(const uint8_t *src, uint8_t *dst);",
+        doc: "Ext6 machine-byte-refined disjoint-buffer u64 copy at offset 8.",
+        nssa_src: concat!(
+            "@pre readable_const 0 64\n",
+            "@pre writable_const 1 64\n",
+            "fn noble_ext6_buf_copy_u64_off8(buf.u8 %src, buf.u8 %dst) -> i64 {\n",
+            "  %off = const 8\n",
+            "  %v = buf.load.u64 %src, %off\n",
+            "  buf.store.u64 %dst, %off, %v\n",
+            "  ret %v\n",
+            "}\n",
+        ),
+    },
+];
+
+const BEHAVIORAL_DB_KERNELS: &[BehavioralDropInKernelSpec] = &[
+    BehavioralDropInKernelSpec {
+        symbol: "noble_ext6_page_scan_accum",
+        source_rel_path: "kernels/ext6/noble_ext6_page_scan_accum.nssa",
+        c_prototype: "int64_t noble_ext6_page_scan_accum(int64_t unused);",
+        doc: "Ext6 machine-byte-refined bounded page scan accumulator.",
+        nssa_src: concat!(
+            "fn noble_ext6_page_scan_accum(%unused: i64) -> i64 {\n",
+            "  %n = const 12\n",
+            "  %step = const 5\n",
+            "  %acc = const 1\n",
+            "  for %i in 0..%n {\n",
+            "    %acc = i64.add %acc, %step\n",
+            "  }\n",
+            "  ret %acc\n",
+            "}\n",
+        ),
+    },
+    BehavioralDropInKernelSpec {
+        symbol: "noble_ext6_wal_stride_accum",
+        source_rel_path: "kernels/ext6/noble_ext6_wal_stride_accum.nssa",
+        c_prototype: "int64_t noble_ext6_wal_stride_accum(int64_t unused);",
+        doc: "Ext6 machine-byte-refined bounded WAL stride accumulator.",
+        nssa_src: concat!(
+            "fn noble_ext6_wal_stride_accum(%unused: i64) -> i64 {\n",
+            "  %n = const 8\n",
+            "  %step = const 9\n",
+            "  %acc = const 16\n",
+            "  for %i in 0..%n {\n",
+            "    %acc = i64.add %acc, %step\n",
+            "  }\n",
+            "  ret %acc\n",
+            "}\n",
+        ),
+    },
+];
+
+fn behavioral_suite_kernel_specs(suite: DropInPackSuite) -> &'static [BehavioralDropInKernelSpec] {
+    match suite {
+        DropInPackSuite::NobleCrypto => BEHAVIORAL_CRYPTO_KERNELS,
+        DropInPackSuite::NobleParse => BEHAVIORAL_PARSE_KERNELS,
+        DropInPackSuite::NobleDbKernels => BEHAVIORAL_DB_KERNELS,
+    }
+}
+
+/// Sealed summary returned by [`build_behavioral_spec_verified_dropin_pack`]
+/// (`execution_admitted` is always `false` on the producer side; `ZERO` `pub` fields,
+/// `ZERO` `Deserialize`, `ZERO` `Default`).
+///
+/// External callers cannot construct private fields (`E0451`) or read them directly (`E0616`):
+/// ```compile_fail,E0451
+/// use std::collections::BTreeMap;
+/// use noble_tools::native_refine_cli::Ext6ElaboratedNld1Bundle;
+/// use noble_tools::stdlib_ffi_pack::{BehavioralDropInPackBuildResult, DropInPackBuildResult};
+///
+/// fn forge(
+///     build: DropInPackBuildResult,
+///     anchor_bundle: Ext6ElaboratedNld1Bundle,
+/// ) -> BehavioralDropInPackBuildResult {
+///     BehavioralDropInPackBuildResult {
+///         build,
+///         base_closure_blake3: String::new(),
+///         step_bounds: BTreeMap::new(),
+///         anchor_bundle,
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use noble_tools::stdlib_ffi_pack::BehavioralDropInPackBuildResult;
+///
+/// fn leak(r: BehavioralDropInPackBuildResult) -> bool {
+///     r.build.execution_admitted
+/// }
+/// ```
+#[derive(Clone)]
+pub struct BehavioralDropInPackBuildResult {
+    build: DropInPackBuildResult,
+    base_closure_blake3: String,
+    step_bounds: BTreeMap<String, u64>,
+    anchor_bundle: Ext6ElaboratedNld1Bundle,
+}
+
+impl BehavioralDropInPackBuildResult {
+    #[must_use]
+    pub fn build(&self) -> &DropInPackBuildResult {
+        &self.build
+    }
+
+    #[must_use]
+    pub const fn suite(&self) -> DropInPackSuite {
+        self.build.suite
+    }
+
+    #[must_use]
+    pub fn out_dir(&self) -> &Path {
+        &self.build.out_dir
+    }
+
+    #[must_use]
+    pub fn npkg_path(&self) -> &Path {
+        &self.build.npkg_path
+    }
+
+    #[must_use]
+    pub fn admission_policy_path(&self) -> &Path {
+        &self.build.admission_policy_path
+    }
+
+    #[must_use]
+    pub fn pinned_spec_manifest_path(&self) -> &Path {
+        &self.build.pinned_spec_manifest_path
+    }
+
+    #[must_use]
+    pub fn manifest_path(&self) -> &Path {
+        &self.build.manifest_path
+    }
+
+    #[must_use]
+    pub fn npkg_blake3(&self) -> &str {
+        &self.build.npkg_blake3
+    }
+
+    #[must_use]
+    pub fn base_closure_blake3(&self) -> &str {
+        &self.base_closure_blake3
+    }
+
+    #[must_use]
+    pub fn base_checkpoint(&self) -> &BaseEnvCheckpoint {
+        self.anchor_bundle.base_checkpoint()
+    }
+
+    #[must_use]
+    pub fn step_bounds(&self) -> &BTreeMap<String, u64> {
+        &self.step_bounds
+    }
+
+    #[must_use]
+    pub const fn execution_admitted(&self) -> bool {
+        self.build.execution_admitted
+    }
+
+    #[must_use]
+    pub const fn symbol_count(&self) -> usize {
+        self.build.symbol_count
+    }
+}
+
+fn find_behavioral_lean_bin_dir() -> Option<PathBuf> {
+    for var in ["NOBLE_LEAN_BIN_DIR", "NOBLE_TOOLCHAIN_DIR"] {
+        if let Some(dir) = env::var_os(var).filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(dir);
+            if p.join("lean").is_file() && p.join("leanexport").is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(paths) = env::var_os("PATH") {
+        for dir in env::split_paths(&paths) {
+            if dir.join("lean").is_file() && dir.join("leanexport").is_file() {
+                return Some(dir);
+            }
+        }
+    }
+    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(home).join(".local/share/noble-lean-4.35.0/bin");
+        if candidate.join("lean").is_file() && candidate.join("leanexport").is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BehavioralBaseKind {
+    Ext6DecodedLoop,
+    Ext6DecodedBuf,
+    Ext5Scalar,
+}
+
+impl BehavioralBaseKind {
+    fn from_pinned_closure(hex: &str) -> Option<Self> {
+        if hex == PINNED_EXT6_MEANING_BLAKE3 {
+            Some(Self::Ext6DecodedLoop)
+        } else if hex == PINNED_EXT6_BUF_CERT_MEANING_BLAKE3 {
+            Some(Self::Ext6DecodedBuf)
+        } else if hex == PINNED_EXT5_SCALAR_CERT_MEANING_BLAKE3 {
+            Some(Self::Ext5Scalar)
+        } else {
+            None
+        }
+    }
+
+    const fn lean_module(self) -> &'static str {
+        match self {
+            Self::Ext6DecodedLoop | Self::Ext6DecodedBuf => "NobleNativeRefineExt6",
+            Self::Ext5Scalar => "NobleNativeRefineExt5",
+        }
+    }
+
+    const fn base_roots(self) -> &'static [&'static str] {
+        match self {
+            Self::Ext6DecodedLoop => &[
+                "NobleNativeExt6.ext6DecodedLoopCert_of_validate",
+                "Decidable.decide",
+                "UInt8.instOfNat",
+                "BitVec.instOfNat",
+            ],
+            Self::Ext6DecodedBuf => &[
+                "NobleNativeExt6.ext6BufKernelCert_of_validate",
+                "Decidable.decide",
+                "UInt8.instOfNat",
+                "BitVec.instOfNat",
+            ],
+            Self::Ext5Scalar => &[
+                "NobleNativeExt5.behavioralScalarKernelCert_of_validate",
+                "Decidable.decide",
+                "UInt8.instOfNat",
+                "BitVec.instOfNat",
+            ],
+        }
+    }
+
+    const fn required_head_predicate(self) -> &'static str {
+        match self {
+            Self::Ext6DecodedLoop => "NobleNativeExt6.Ext6DecodedLoopCert",
+            Self::Ext6DecodedBuf => "NobleNativeExt6.Ext6BufKernelCert",
+            Self::Ext5Scalar => "NobleNativeExt5.BehavioralScalarKernelCert",
+        }
+    }
+
+    const fn required_arity(self) -> usize {
+        match self {
+            Self::Ext6DecodedLoop => 2,
+            Self::Ext6DecodedBuf | Self::Ext5Scalar => 3,
+        }
+    }
+}
+
+fn export_pinned_behavioral_base_ndjson(
+    olean_dir: &Path,
+    kind: BehavioralBaseKind,
+) -> Result<Vec<u8>, FfiPackError> {
+    let lean_bin = find_behavioral_lean_bin_dir().ok_or_else(|| {
+        FfiPackError::new(
+            E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
+            "Lean 4.35 (`lean` + `leanexport`) not found via NOBLE_LEAN_BIN_DIR/PATH",
+        )
+    })?;
+    let canon_olean = fs::canonicalize(olean_dir).unwrap_or_else(|_| olean_dir.to_path_buf());
+    let path_env = match env::var("PATH") {
+        Ok(cur) if !cur.is_empty() => format!("{}:{cur}", lean_bin.display()),
+        _ => lean_bin.display().to_string(),
+    };
+    let out = Command::new(lean_bin.join("leanexport"))
+        .arg(kind.lean_module())
+        .arg("--")
+        .args(kind.base_roots())
+        .env("LEAN_PATH", &canon_olean)
+        .env("PATH", &path_env)
+        .output()
+        .map_err(|e| {
+            FfiPackError::new(
+                E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
+                format!("failed running leanexport for behavioral base checkpoint: {e}"),
+            )
+        })?;
+    if !out.status.success() {
+        return Err(FfiPackError::new(
+            E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
+            format!(
+                "leanexport failed for {}: {}",
+                kind.lean_module(),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        ));
+    }
+    Ok(out.stdout)
+}
+
+fn is_forbidden_reflexivity_name(name: &str) -> bool {
+    name == "Eq"
+        || name == "Eq.refl"
+        || name.starts_with("NobleDropInPack")
+        || name.starts_with("NobleEvolveAuto")
+        || name.contains("CodeBoundChunked")
+        || name.contains("CodeBoundFlat")
+        || name.contains("codeSpecByteArrayRef")
+        || name.contains("codeSpecChunked")
+        || name.contains("Ext6ByteArrayRefO1Cert")
+        || name.contains("BehavioralHintLoopCert")
+}
+
+fn collect_dropin_stmt_consts(ast: &OptionBNoStdExprAst, out: &mut BTreeSet<String>) {
+    match ast {
+        OptionBNoStdExprAst::Const(s) | OptionBNoStdExprAst::ConstLevels(s, _) => {
+            out.insert(s.clone());
+        }
+        OptionBNoStdExprAst::App(f, a) => {
+            collect_dropin_stmt_consts(f, out);
+            collect_dropin_stmt_consts(a, out);
+        }
+        OptionBNoStdExprAst::Lam { ty, body } | OptionBNoStdExprAst::ForallE { ty, body } => {
+            collect_dropin_stmt_consts(ty, out);
+            collect_dropin_stmt_consts(body, out);
+        }
+        OptionBNoStdExprAst::LetE { ty, val, body } => {
+            collect_dropin_stmt_consts(ty, out);
+            collect_dropin_stmt_consts(val, out);
+            collect_dropin_stmt_consts(body, out);
+        }
+        OptionBNoStdExprAst::Proj {
+            type_name,
+            idx: _,
+            struct_expr,
+        } => {
+            out.insert(type_name.clone());
+            collect_dropin_stmt_consts(struct_expr, out);
+        }
+        OptionBNoStdExprAst::BVar(_)
+        | OptionBNoStdExprAst::Sort(_)
+        | OptionBNoStdExprAst::NatVal(_)
+        | OptionBNoStdExprAst::StrVal(_) => {}
+    }
+}
+
+fn decompose_app_spine(mut expr: &OptionBNoStdExprAst) -> Option<(&str, Vec<&OptionBNoStdExprAst>)> {
+    let mut rev_args: Vec<&OptionBNoStdExprAst> = Vec::new();
+    let mut hops = 0usize;
+    while hops < 64 {
+        match expr {
+            OptionBNoStdExprAst::App(f, a) => {
+                rev_args.push(a.as_ref());
+                expr = f.as_ref();
+                hops = hops.saturating_add(1);
+            }
+            OptionBNoStdExprAst::Const(s) | OptionBNoStdExprAst::ConstLevels(s, _) => {
+                rev_args.reverse();
+                return Some((s.as_str(), rev_args));
+            }
+            OptionBNoStdExprAst::ForallE { ty: _, body: _ }
+            | OptionBNoStdExprAst::Lam { ty: _, body: _ }
+            | OptionBNoStdExprAst::LetE {
+                ty: _,
+                val: _,
+                body: _,
+            }
+            | OptionBNoStdExprAst::Proj {
+                type_name: _,
+                idx: _,
+                struct_expr: _,
+            }
+            | OptionBNoStdExprAst::BVar(_)
+            | OptionBNoStdExprAst::Sort(_)
+            | OptionBNoStdExprAst::NatVal(_)
+            | OptionBNoStdExprAst::StrVal(_) => return None,
+        }
+    }
+    None
+}
+
+fn validate_behavioral_statement_not_reflexive(
+    stmt: &OptionBNoStdExprAst,
+    target_root: &str,
+    code_def: &str,
+    code_layout: ByteListLayout,
+    base_kind: BehavioralBaseKind,
+) -> Result<(), FfiPackError> {
+    if is_forbidden_reflexivity_name(target_root) || is_forbidden_reflexivity_name(code_def) {
+        return Err(FfiPackError::new(
+            E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN,
+            format!(
+                "reflexivity/digest-only identifier (`{target_root}` / `{code_def}`) \
+                 is permanently forbidden from {DROPIN_EVIDENCE_TIER_SPEC_VERIFIED_BEHAVIORAL_EXT6}"
+            ),
+        ));
+    }
+    if code_layout == ByteListLayout::Blake3ByteArrayRef {
+        return Err(FfiPackError::new(
+            E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN,
+            format!(
+                "digest-only blake3_bytearray_ref layout cannot mint \
+                 {DROPIN_EVIDENCE_TIER_SPEC_VERIFIED_BEHAVIORAL_EXT6}; requires decoded \
+                 Ext5/Ext6 machine-byte refinement"
+            ),
+        ));
+    }
+    let mut consts = BTreeSet::new();
+    collect_dropin_stmt_consts(stmt, &mut consts);
+    if let Some(bad) = consts.iter().find(|c| is_forbidden_reflexivity_name(c)) {
+        return Err(FfiPackError::new(
+            E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN,
+            format!(
+                "expected_statement references forbidden reflexivity/digest-only constant `{bad}`"
+            ),
+        ));
+    }
+    let required_head = base_kind.required_head_predicate();
+    let required_arity = base_kind.required_arity();
+    let Some((actual_head, args)) = decompose_app_spine(stmt) else {
+        return Err(FfiPackError::new(
+            E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN,
+            format!(
+                "expected_statement MUST be a direct App spine rooted at `{required_head}` \
+                 (ForallE/Lam/LetE/non-App roots are forbidden)"
+            ),
+        ));
+    };
+    if actual_head != required_head {
+        return Err(FfiPackError::new(
+            E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN,
+            format!(
+                "expected_statement head predicate `{actual_head}` != required compiled-in \
+                 behavioral refinement predicate `{required_head}`"
+            ),
+        ));
+    }
+    if args.len() != required_arity {
+        return Err(FfiPackError::new(
+            E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN,
+            format!(
+                "expected_statement arity {} != required arity {required_arity} for `{required_head}`",
+                args.len()
+            ),
+        ));
+    }
+    let arg0_matches_code_def = matches!(
+        args.first(),
+        Some(OptionBNoStdExprAst::Const(name) | OptionBNoStdExprAst::ConstLevels(name, _))
+            if name == code_def
+    );
+    if !arg0_matches_code_def {
+        return Err(FfiPackError::new(
+            E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN,
+            format!(
+                "expected_statement argument 0 MUST be exact Const(`{code_def}`), \
+                 not an arbitrary nested/displaced reference"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Build a genuine behavioral `Ext6` drop-in pack whose embedded `.npkg` v3 `NPTB` proofs are
+/// real Lean 4.35-elaborated, compiled-in-pinned machine-byte refinement theorems
+/// (`Ext6DecodedLoopCert` / `Ext6BufKernelCert` — ZERO `Eq c c` reflexivity!).
+///
+/// Producer side ALWAYS emits `execution_admitted: false`. Genuine `admitted: true,
+/// spec_verified: true, evidence_tier: "SPEC_VERIFIED_BEHAVIORAL_EXT6"` is minted SOLELY by
+/// [`verify_behavioral_dropin_pack_with_out_of_band_policy`] against consumer-owned out-of-band
+/// policy + pins + base-closure digest.
+pub fn build_behavioral_spec_verified_dropin_pack(
+    suite: DropInPackSuite,
+    out_dir: &Path,
+    lean_olean_dir: Option<&Path>,
+) -> Result<BehavioralDropInPackBuildResult, FfiPackError> {
+    ensure_private_stage0_work_dir(out_dir, true)?;
+    let olean_dir = resolve_ext6_olean_dir(lean_olean_dir).ok_or_else(|| {
+        FfiPackError::new(
+            E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
+            "NobleNativeRefineExt6.olean not found via lean_olean_dir or NOBLE_LEAN_OLEAN_DIR",
+        )
+    })?;
+    let specs = behavioral_suite_kernel_specs(suite);
+
+    struct PreparedBehavioralSymbol {
+        symbol: &'static str,
+        exec_offset: u32,
+        size_bytes: u32,
+        stack_bound_bytes: u32,
+        spec_id: [u8; 32],
+        nld1_bytes: Vec<u8>,
+        target_root: String,
+        code_def: String,
+        code_layout: ByteListLayout,
+        expected_statement: OptionBNoStdExprAst,
+        meaning_closure_blake3: [u8; 32],
+        step_bound: u64,
+    }
+
+    let mut exec_text: Vec<u8> = Vec::new();
+    let mut prepared: Vec<PreparedBehavioralSymbol> = Vec::with_capacity(specs.len());
+    let mut anchor_bundle: Option<Ext6ElaboratedNld1Bundle> = None;
+    let mut step_bounds: BTreeMap<String, u64> = BTreeMap::new();
+
+    for spec in specs {
+        let compiled =
+            compile_store_world_ssa_regalloc(spec.nssa_src, Some(spec.symbol)).map_err(|e| {
+                FfiPackError::new(
+                    E_FFI_PACK_EMIT_FAILED,
+                    format!("regalloc compile failed for {}: {e}", spec.symbol),
+                )
+            })?;
+        let plan = generate_ext6_behavioral_certificate(spec.nssa_src, &compiled.text_bytes, None)
+            .map_err(|e| {
+                FfiPackError::new(
+                    E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
+                    format!(
+                        "Ext6 plan generation failed for {}: {}: {}",
+                        spec.symbol, e.code, e.message
+                    ),
+                )
+            })?
+            .ok_or_else(|| {
+                FfiPackError::new(
+                    E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
+                    format!("{} fell outside Ext6 behavioral fragment", spec.symbol),
+                )
+            })?;
+        if !plan.refines_exact_machine_bytes() {
+            return Err(FfiPackError::new(
+                E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN,
+                format!("{} plan does not refine exact machine bytes", spec.symbol),
+            ));
+        }
+        let bundle =
+            elaborate_and_export_ext6_behavioral_nld1(&plan, Some(&olean_dir)).map_err(|e| {
+                FfiPackError::new(
+                    E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
+                    format!(
+                        "Ext6 Lean 4.35 elaboration failed for {}: {}: {}",
+                        spec.symbol, e.code, e.message
+                    ),
+                )
+            })?;
+        let cp_b3 = bundle.base_checkpoint().closure_blake3();
+        match &anchor_bundle {
+            Some(existing) => {
+                if existing.base_checkpoint().closure_blake3() != cp_b3 {
+                    return Err(FfiPackError::new(
+                        E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
+                        "behavioral pack symbols disagree on base checkpoint closure",
+                    ));
+                }
+            }
+            None => {
+                anchor_bundle = Some(bundle.clone());
+            }
+        }
+        let sym_off = exec_text.len();
+        exec_text.extend_from_slice(&compiled.text_bytes);
+        let ssa_b3 = compute_alpha_canonical_ssa_blake3(spec.nssa_src);
+        let mut sh = blake3::Hasher::new();
+        sh.update(b"noble-behavioral-dropin-sym-spec/v1\0");
+        sh.update(spec.symbol.as_bytes());
+        sh.update(&[0u8]);
+        sh.update(ssa_b3.as_bytes());
+        let sym_spec_id = *sh.finalize().as_bytes();
+
+        step_bounds.insert(spec.symbol.to_string(), bundle.step_bound());
+        prepared.push(PreparedBehavioralSymbol {
+            symbol: spec.symbol,
+            exec_offset: u32::try_from(sym_off).map_err(|_| {
+                FfiPackError::new(E_FFI_PACK_EMIT_FAILED, "behavioral exec_offset overflow")
+            })?,
+            size_bytes: u32::try_from(compiled.text_bytes.len()).map_err(|_| {
+                FfiPackError::new(E_FFI_PACK_EMIT_FAILED, "behavioral size_bytes overflow")
+            })?,
+            stack_bound_bytes: u32::try_from(compiled.static_stack_bound_bytes).unwrap_or(0),
+            spec_id: sym_spec_id,
+            nld1_bytes: bundle.nld1_bytes().to_vec(),
+            target_root: bundle.target_root().to_string(),
+            code_def: bundle.code_def().to_string(),
+            code_layout: bundle.code_layout(),
+            expected_statement: bundle.expected_statement().clone(),
+            meaning_closure_blake3: bundle.meaning_closure_blake3(),
+            step_bound: bundle.step_bound(),
+        });
+    }
+
+    let anchor_bundle = anchor_bundle.ok_or_else(|| {
+        FfiPackError::new(
+            E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
+            "behavioral pack produced zero symbols",
+        )
+    })?;
+    let base_closure_hex = encode_hex(&anchor_bundle.base_checkpoint().closure_blake3());
+    let base_kind =
+        BehavioralBaseKind::from_pinned_closure(&base_closure_hex).ok_or_else(|| {
+            FfiPackError::new(
+                E_DROPIN_PACK_PIN_MISMATCH,
+                format!(
+                    "elaborated base closure `{base_closure_hex}` is not a compiled-in \
+                 Ext5/Ext6 behavioral refinement pin"
+                ),
+            )
+        })?;
+
+    let payload_bytes = build_wx_clean_elf64(ELF_EM_X86_64, &exec_text);
+    let isa_profile = NpkgCoreIsaProfile::X86_64Baseline;
+    let isa_profile_names = vec![isa_profile.as_str().to_string()];
+
+    let mut spec_h = blake3::Hasher::new();
+    spec_h.update(b"noble-behavioral-dropin-suite-spec/v1\0");
+    spec_h.update(suite.as_str().as_bytes());
+    for p in &prepared {
+        spec_h.update(&p.spec_id);
+    }
+    let bundle_spec_id = *spec_h.finalize().as_bytes();
+
+    let mut contract_h = blake3::Hasher::new();
+    contract_h.update(b"noble-behavioral-dropin-suite-contract/v1\0");
+    contract_h.update(&bundle_spec_id);
+    for p in &prepared {
+        contract_h.update(p.symbol.as_bytes());
+        contract_h.update(&[0u8]);
+    }
+    let bundle_contract_id = *contract_h.finalize().as_bytes();
+
+    let mut abi_h = blake3::Hasher::new();
+    abi_h.update(b"noble-behavioral-dropin-suite-abi/v1\0");
+    abi_h.update(&bundle_contract_id);
+    abi_h.update(isa_profile.as_str().as_bytes());
+    let bundle_abi_id = *abi_h.finalize().as_bytes();
+
+    let meta_json = json!({
+        "schema": DROPIN_KEYLESS_FFI_SCHEMA_V1,
+        "suite": suite.as_str(),
+        "isa_profiles": isa_profile_names,
+        "symbol_count": prepared.len(),
+        "behavioral_refinement_kind": base_kind.required_head_predicate(),
+        "execution_admitted": false,
+    });
+    let meta_bytes = serde_json::to_vec(&meta_json)
+        .map_err(|e| FfiPackError::new(E_FFI_PACK_IO, format!("serialize meta JSON: {e}")))?;
+
+    let build_syms: Vec<NpkgV3BuildSymbol<'_>> = prepared
+        .iter()
+        .map(|p| NpkgV3BuildSymbol {
+            name: p.symbol,
+            exec_offset: p.exec_offset,
+            size_bytes: p.size_bytes,
+            stack_bound_bytes: p.stack_bound_bytes,
+            isa_profile,
+            spec_id: p.spec_id,
+            target_root: p.target_root.as_str(),
+            nld1_bytes: p.nld1_bytes.as_slice(),
+        })
+        .collect();
+
+    let npkg_bytes = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: bundle_spec_id,
+        contract_id: bundle_contract_id,
+        abi_id: bundle_abi_id,
+        metadata_bytes: &meta_bytes,
+        exec_text_bytes: &exec_text,
+        payload_bytes: &payload_bytes,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &build_syms,
+    })
+    .map_err(|e| {
+        FfiPackError::new(
+            E_FFI_PACK_INVALID_NPKG_V3,
+            format!("build_npkg_v3_bytes failed for behavioral pack: {e}"),
+        )
+    })?;
+
+    let view = verify_npkg_v3_structural_bytes(&npkg_bytes).map_err(|e| {
+        FfiPackError::new(
+            E_FFI_PACK_INVALID_NPKG_V3,
+            format!("structural verification failed for behavioral pack: {e}"),
+        )
+    })?;
+
+    let base_ndjson_bytes = export_pinned_behavioral_base_ndjson(&olean_dir, base_kind)?;
+    let npkg_filename = suite.npkg_filename();
+    let npkg_path = out_dir.join(npkg_filename);
+    write_pack_file(&npkg_path, &npkg_bytes)?;
+    write_pack_file(
+        &out_dir.join("proofs/base-checkpoint.ndjson"),
+        &base_ndjson_bytes,
+    )?;
+
+    let mut policy_syms = Vec::with_capacity(prepared.len());
+    let mut pinned_syms = Vec::with_capacity(prepared.len());
+    for p in &prepared {
+        let layout_str = match p.code_layout {
+            ByteListLayout::FlatU8 => "flat_u8",
+            ByteListLayout::ChunkedListU8 => "chunked_list_u8",
+            ByteListLayout::Blake3ByteArrayRef => "blake3_bytearray_ref",
+        };
+        let embedded_nld1_b3 = encode_hex(blake3::hash(&p.nld1_bytes).as_bytes());
+        policy_syms.push(json!({
+            "isa_profile": isa_profile.as_str(),
+            "symbol": p.symbol,
+            "target_root": p.target_root,
+            "code_def": p.code_def,
+            "code_layout": layout_str,
+            "meaning_closure_blake3": encode_hex(&p.meaning_closure_blake3),
+            "expected_statement": stmt_ast_to_policy_json(&p.expected_statement),
+            "step_bound": p.step_bound,
+        }));
+        pinned_syms.push(json!({
+            "isa_profile": isa_profile.as_str(),
+            "symbol": p.symbol,
+            "spec_id": encode_hex(&p.spec_id),
+            "size_bytes": p.size_bytes,
+            "stack_bound_bytes": p.stack_bound_bytes,
+            "embedded_nld1_blake3": embedded_nld1_b3,
+            "step_bound": p.step_bound,
+        }));
+    }
+
+    let admission_policy_val = json!({
+        "schema": DROPIN_ADMISSION_POLICY_SCHEMA_V1,
+        "suite": suite.as_str(),
+        "npkg_filename": npkg_filename,
+        "base_closure_blake3": base_closure_hex,
+        "symbols": policy_syms,
+    });
+    let admission_policy_path = out_dir.join("pins/admission-policy.json");
+    let admission_policy_bytes = serde_json::to_vec_pretty(&admission_policy_val).map_err(|e| {
+        FfiPackError::new(E_FFI_PACK_IO, format!("serialize admission policy: {e}"))
+    })?;
+    write_pack_file(&admission_policy_path, &admission_policy_bytes)?;
+
+    let npkg_blake3 = encode_hex(blake3::hash(&npkg_bytes).as_bytes());
+    let pinned_spec_val = json!({
+        "schema": DROPIN_PINNED_SPEC_SCHEMA_V2,
+        "suite": suite.as_str(),
+        "npkg_filename": npkg_filename,
+        "expected_npkg_blake3": npkg_blake3,
+        "expected_spec_id": encode_hex(view.spec_id()),
+        "expected_contract_id": encode_hex(view.contract_id()),
+        "expected_abi_id": encode_hex(view.abi_id()),
+        "expected_exec_text_blake3": encode_hex(view.exec_text_blake3()),
+        "expected_artifact_blake3": encode_hex(view.artifact_blake3()),
+        "expected_proof_table_blake3": encode_hex(view.proof_table_blake3()),
+        "base_closure_blake3": base_closure_hex,
+        "symbols": pinned_syms,
+    });
+    let pinned_spec_manifest_path = out_dir.join("pins/pinned-spec-manifest.json");
+    let pinned_spec_bytes = serde_json::to_vec_pretty(&pinned_spec_val).map_err(|e| {
+        FfiPackError::new(
+            E_FFI_PACK_IO,
+            format!("serialize pinned spec manifest: {e}"),
+        )
+    })?;
+    write_pack_file(&pinned_spec_manifest_path, &pinned_spec_bytes)?;
+
+    let slug = suite.as_str();
+    let binding_syms = behavioral_binding_symbols(suite);
+    write_pack_file(
+        &out_dir.join(format!("include/{slug}.h")),
+        render_dropin_c_header(suite, &binding_syms, DropInBindingMode::FullIsaAdmitted).as_bytes(),
+    )?;
+    write_pack_file(
+        &out_dir.join(format!("bindings/{slug}.rs")),
+        render_dropin_rust_binding(suite, &binding_syms, DropInBindingMode::FullIsaAdmitted)
+            .as_bytes(),
+    )?;
+    write_pack_file(
+        &out_dir.join(format!("bindings/{slug}.go")),
+        render_dropin_go_binding(suite, &binding_syms, DropInBindingMode::FullIsaAdmitted)
+            .as_bytes(),
+    )?;
+    write_pack_file(
+        &out_dir.join(format!("bindings/{slug}.bun.ts")),
+        render_dropin_bun_ts_binding(suite, &binding_syms, DropInBindingMode::FullIsaAdmitted)
+            .as_bytes(),
+    )?;
+
+    let manifest_val = json!({
+        "schema": DROPIN_KEYLESS_FFI_SCHEMA_V1,
+        "package_name": slug,
+        "npkg_filename": npkg_filename,
+        "npkg_v3_blake3": npkg_blake3,
+        "spec_id": encode_hex(view.spec_id()),
+        "contract_id": encode_hex(view.contract_id()),
+        "abi_id": encode_hex(view.abi_id()),
+        "expected_exec_text_blake3": encode_hex(view.exec_text_blake3()),
+        "expected_artifact_blake3": encode_hex(view.artifact_blake3()),
+        "proof_table_blake3": encode_hex(view.proof_table_blake3()),
+        "is_fat_multi_isa": view.is_fat_multi_isa(),
+        "isa_profiles": isa_profile_names,
+        "symbol_count": prepared.len(),
+        "admission_policy_rel_path": "pins/admission-policy.json",
+        "pinned_spec_manifest_rel_path": "pins/pinned-spec-manifest.json",
+        "execution_admitted": false,
+    });
+    let manifest_path = out_dir.join("manifest.json");
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest_val)
+        .map_err(|e| FfiPackError::new(E_FFI_PACK_IO, format!("serialize pack manifest: {e}")))?;
+    write_pack_file(&manifest_path, &manifest_bytes)?;
+
+    let build = DropInPackBuildResult {
+        suite,
+        out_dir: out_dir.to_path_buf(),
+        npkg_path,
+        admission_policy_path,
+        pinned_spec_manifest_path,
+        manifest_path,
+        npkg_blake3,
+        spec_id: encode_hex(view.spec_id()),
+        contract_id: encode_hex(view.contract_id()),
+        abi_id: encode_hex(view.abi_id()),
+        symbol_count: prepared.len(),
+        isa_profiles: isa_profile_names,
+        execution_admitted: false,
+    };
+    Ok(BehavioralDropInPackBuildResult {
+        build,
+        base_closure_blake3: base_closure_hex,
+        step_bounds,
+        anchor_bundle,
+    })
+}
+
+/// Fail-closed Gate-17 behavioral verifier for genuine compiled-in-pinned `Ext5`/`Ext6` drop-in
+/// packs using **out-of-band** consumer-supplied trust anchors (`oob_pins_path`,
+/// `oob_policy_path`, and `expected_base_closure_blake3`).
+///
+/// Enforces:
+/// 1. `oob_pins_path` and `oob_policy_path` reside outside `pack_dir` and are symlink-free.
+/// 2. `expected_base_closure_blake3` MUST match a compiled-in `Ext5`/`Ext6` machine-byte-decoding
+///    behavioral refinement pin (`PINNED_EXT6_MEANING_BLAKE3`,
+///    `PINNED_EXT6_BUF_CERT_MEANING_BLAKE3`, or `PINNED_EXT5_SCALAR_CERT_MEANING_BLAKE3`).
+/// 3. Zero `Eq c c` / reflexivity / digest-only statements: every symbol's `expected_statement`,
+///    `target_root`, `code_layout`, and decoded `NLD1` declarations are verified against the
+///    required compiled-in behavioral predicate (`E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN` otherwise).
+/// 4. Real Gate-17 `verify_npkg_v3_embed_admitted` replay over 100% of embedded `NLD1` proofs.
+///
+/// This is the SOLE function in `stdlib_ffi_pack` that may mint a sealed
+/// [`DropInPackAdmissionReport`] with `admitted: true, spec_verified: true,
+/// evidence_tier: "SPEC_VERIFIED_BEHAVIORAL_EXT6"`.
+pub fn verify_behavioral_dropin_pack_with_out_of_band_policy(
+    pack_dir: &Path,
+    oob_pins_path: &Path,
+    oob_policy_path: &Path,
+    expected_base_closure_blake3: &str,
+    base_checkpoint: Option<&BaseEnvCheckpoint>,
+) -> Result<DropInPackAdmissionReport, FfiPackError> {
+    validate_lower_hex32(expected_base_closure_blake3, "expected_base_closure_blake3")?;
+    let base_kind = BehavioralBaseKind::from_pinned_closure(expected_base_closure_blake3)
+        .ok_or_else(|| {
+            FfiPackError::new(
+                E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN,
+                format!(
+                    "expected_base_closure_blake3 `{expected_base_closure_blake3}` is not a \
+                     compiled-in Ext5/Ext6 machine-byte behavioral refinement pin; refusing \
+                     {DROPIN_EVIDENCE_TIER_SPEC_VERIFIED_BEHAVIORAL_EXT6}"
+                ),
+            )
+        })?;
+    verify_existing_dir_no_symlinks(pack_dir).map_err(|e| {
+        FfiPackError::new(
+            E_FFI_PACK_SYMLINK_FORBIDDEN,
+            format!("behavioral drop-in pack dir failed symlink audit: {e}"),
+        )
+    })?;
+    require_path_outside_pack_dir(pack_dir, oob_pins_path, "oob_pins_path")?;
+    require_path_outside_pack_dir(pack_dir, oob_policy_path, "oob_policy_path")?;
+
+    let manifest_val = read_json_file_checked(&pack_dir.join("manifest.json"), "manifest.json")?;
+    let pins_val = read_json_file_checked(oob_pins_path, "pinned-spec-manifest.json")?;
+    let policy_val = read_json_file_checked(oob_policy_path, "admission-policy.json")?;
+
+    if manifest_val.get("schema").and_then(Value::as_str) != Some(DROPIN_KEYLESS_FFI_SCHEMA_V1) {
+        return Err(FfiPackError::new(
+            E_FFI_PACK_SCHEMA_MISMATCH,
+            "manifest.json schema mismatch",
+        ));
+    }
+    if manifest_val
+        .get("execution_admitted")
+        .and_then(Value::as_bool)
+        != Some(false)
+    {
+        return Err(FfiPackError::new(
+            E_FFI_PACK_FORGED_ADMISSION,
+            "manifest.json must pin execution_admitted=false",
+        ));
+    }
+    if pins_val.get("schema").and_then(Value::as_str) != Some(DROPIN_PINNED_SPEC_SCHEMA_V2) {
+        return Err(FfiPackError::new(
+            E_FFI_PACK_SCHEMA_MISMATCH,
+            "pinned-spec-manifest.json schema mismatch",
+        ));
+    }
+    if policy_val.get("schema").and_then(Value::as_str) != Some(DROPIN_ADMISSION_POLICY_SCHEMA_V1) {
+        return Err(FfiPackError::new(
+            E_FFI_PACK_SCHEMA_MISMATCH,
+            "admission-policy.json schema mismatch",
+        ));
+    }
+
+    let suite_str = pins_val
+        .get("suite")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            FfiPackError::new(
+                E_FFI_PACK_INVALID_MANIFEST,
+                "pinned-spec-manifest missing suite",
+            )
+        })?;
+    let suite = DropInPackSuite::parse_name(suite_str)?;
+    let npkg_filename = pins_val
+        .get("npkg_filename")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            FfiPackError::new(
+                E_FFI_PACK_INVALID_MANIFEST,
+                "pinned-spec-manifest missing npkg_filename",
+            )
+        })?;
+    if manifest_val.get("package_name").and_then(Value::as_str) != Some(suite.as_str())
+        || manifest_val.get("npkg_filename").and_then(Value::as_str) != Some(npkg_filename)
+    {
+        return Err(FfiPackError::new(
+            E_DROPIN_PACK_PIN_MISMATCH,
+            "manifest.json package_name/npkg_filename disagrees with pinned-spec-manifest",
+        ));
+    }
+    let npkg_rel = validate_safe_rel_path(npkg_filename, "npkg_filename")?;
+    let npkg_bytes =
+        read_regular_file_bounded(&pack_dir.join(npkg_rel), MAX_PACK_FILE_BYTES, npkg_filename)?;
+    let actual_npkg_b3 = encode_hex(blake3::hash(&npkg_bytes).as_bytes());
+    let expected_npkg_b3 = pins_val
+        .get("expected_npkg_blake3")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            FfiPackError::new(
+                E_FFI_PACK_INVALID_MANIFEST,
+                "pinned-spec-manifest missing expected_npkg_blake3",
+            )
+        })?;
+    check_digest_eq(
+        &actual_npkg_b3,
+        expected_npkg_b3,
+        E_DROPIN_PACK_PIN_MISMATCH,
+        "expected_npkg_blake3 mismatch",
+    )?;
+
+    let expected_spec_id = decode_policy_hex32(
+        pins_val
+            .get("expected_spec_id")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        "expected_spec_id",
+    )?;
+    let expected_contract_id_hex = pins_val
+        .get("expected_contract_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            FfiPackError::new(
+                E_FFI_PACK_INVALID_MANIFEST,
+                "pinned-spec-manifest missing expected_contract_id",
+            )
+        })?;
+    let _ = decode_policy_hex32(expected_contract_id_hex, "expected_contract_id")?;
+    let expected_abi_id_hex = pins_val
+        .get("expected_abi_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            FfiPackError::new(
+                E_FFI_PACK_INVALID_MANIFEST,
+                "pinned-spec-manifest missing expected_abi_id",
+            )
+        })?;
+    let _ = decode_policy_hex32(expected_abi_id_hex, "expected_abi_id")?;
+    let expected_exec_b3 = decode_policy_hex32(
+        pins_val
+            .get("expected_exec_text_blake3")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        "expected_exec_text_blake3",
+    )?;
+    let expected_art_b3 = decode_policy_hex32(
+        pins_val
+            .get("expected_artifact_blake3")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        "expected_artifact_blake3",
+    )?;
+    let expected_proof_table_b3_hex = pins_val
+        .get("expected_proof_table_blake3")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            FfiPackError::new(
+                E_FFI_PACK_INVALID_MANIFEST,
+                "pinned-spec-manifest missing expected_proof_table_blake3",
+            )
+        })?;
+    let _ = decode_policy_hex32(expected_proof_table_b3_hex, "expected_proof_table_blake3")?;
+
+    let pins_base = pins_val
+        .get("base_closure_blake3")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            FfiPackError::new(
+                E_FFI_PACK_INVALID_MANIFEST,
+                "pinned-spec-manifest missing base_closure_blake3",
+            )
+        })?;
+    check_digest_eq(
+        pins_base,
+        expected_base_closure_blake3,
+        E_DROPIN_PACK_PIN_MISMATCH,
+        "pinned-spec-manifest base_closure_blake3 disagrees with out-of-band pin",
+    )?;
+    let pol_base = policy_val
+        .get("base_closure_blake3")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            FfiPackError::new(
+                E_FFI_PACK_INVALID_MANIFEST,
+                "admission-policy missing base_closure_blake3",
+            )
+        })?;
+    check_digest_eq(
+        pol_base,
+        expected_base_closure_blake3,
+        E_DROPIN_PACK_PIN_MISMATCH,
+        "admission-policy base_closure_blake3 disagrees with out-of-band pin",
+    )?;
+
+    let owned_cp: Option<BaseEnvCheckpoint> = if let Some(cp) = base_checkpoint {
+        let cp_hex = encode_hex(&cp.closure_blake3());
+        check_digest_eq(
+            &cp_hex,
+            expected_base_closure_blake3,
+            E_DROPIN_PACK_PIN_MISMATCH,
+            "supplied BaseEnvCheckpoint closure disagrees with out-of-band pin",
+        )?;
+        None
+    } else {
+        let base_bytes = read_regular_file_bounded(
+            &pack_dir.join("proofs/base-checkpoint.ndjson"),
+            MAX_BEHAVIORAL_BASE_NDJSON_BYTES,
+            "proofs/base-checkpoint.ndjson",
+        )?;
+        let roots = base_kind.base_roots();
+        let cp = std::thread::Builder::new()
+            .name("noble-dropin-beh-cp".to_string())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                checkpoint_base_env(
+                    &base_bytes,
+                    BaseCheckpointRoots::ReachableFrom(roots),
+                    64 * 1024 * 1024,
+                    &EXT6_KERNEL_LIMITS,
+                )
+            })
+            .map_err(|e| {
+                FfiPackError::new(
+                    E_DROPIN_PACK_ADMISSION_FAILED,
+                    format!("failed spawning behavioral base checkpoint thread: {e}"),
+                )
+            })?
+            .join()
+            .map_err(|_| {
+                FfiPackError::new(
+                    E_DROPIN_PACK_ADMISSION_FAILED,
+                    "behavioral base checkpoint worker thread panicked",
+                )
+            })?
+            .map_err(|e| {
+                FfiPackError::new(
+                    E_DROPIN_PACK_ADMISSION_FAILED,
+                    format!(
+                        "behavioral base checkpoint invalid: {}: {}",
+                        e.code, e.message
+                    ),
+                )
+            })?;
+        let actual_hex = encode_hex(&cp.closure_blake3());
+        check_digest_eq(
+            &actual_hex,
+            expected_base_closure_blake3,
+            E_DROPIN_PACK_PIN_MISMATCH,
+            "base-checkpoint.ndjson closure disagrees with out-of-band pin",
+        )?;
+        Some(cp)
+    };
+    let active_cp = match (base_checkpoint, owned_cp.as_ref()) {
+        (Some(cp), _) => cp,
+        (None, Some(cp)) => cp,
+        (None, None) => {
+            return Err(FfiPackError::new(
+                E_DROPIN_PACK_ADMISSION_FAILED,
+                "missing active BaseEnvCheckpoint",
+            ));
+        }
+    };
+
+    let mut expected_symbol_spec_ids: BTreeMap<(String, String), [u8; 32]> = BTreeMap::new();
+    let mut expected_nld1_digests: BTreeMap<(String, String), String> = BTreeMap::new();
+    let pinned_sym_arr = pins_val
+        .get("symbols")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| {
+            FfiPackError::new(
+                E_FFI_PACK_INVALID_MANIFEST,
+                "pinned-spec-manifest symbols empty",
+            )
+        })?;
+    for entry in pinned_sym_arr {
+        let isa = entry
+            .get("isa_profile")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                FfiPackError::new(
+                    E_FFI_PACK_INVALID_MANIFEST,
+                    "pinned symbol missing isa_profile",
+                )
+            })?;
+        let sym = entry.get("symbol").and_then(Value::as_str).ok_or_else(|| {
+            FfiPackError::new(E_FFI_PACK_INVALID_MANIFEST, "pinned symbol missing symbol")
+        })?;
+        let sid = decode_policy_hex32(
+            entry.get("spec_id").and_then(Value::as_str).unwrap_or(""),
+            "symbol.spec_id",
+        )?;
+        let key = (isa.to_string(), sym.to_string());
+        if expected_symbol_spec_ids.insert(key.clone(), sid).is_some() {
+            return Err(FfiPackError::new(
+                E_FFI_PACK_DUPLICATE_KERNEL,
+                format!("duplicate pinned symbol entry ({isa}, {sym})"),
+            ));
+        }
+        if let Some(nld1_hex) = entry.get("embedded_nld1_blake3").and_then(Value::as_str) {
+            validate_lower_hex32(nld1_hex, "embedded_nld1_blake3")?;
+            expected_nld1_digests.insert(key, nld1_hex.to_string());
+        }
+    }
+
+    let mut expected_statements: BTreeMap<(String, String), OptionBNoStdExprAst> = BTreeMap::new();
+    let mut symbol_bindings: BTreeMap<(String, String), DeltaCodeBinding> = BTreeMap::new();
+    let mut expected_target_roots: BTreeMap<(String, String), String> = BTreeMap::new();
+    let policy_sym_arr = policy_val
+        .get("symbols")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| {
+            FfiPackError::new(
+                E_FFI_PACK_INVALID_MANIFEST,
+                "admission-policy symbols empty",
+            )
+        })?;
+    for entry in policy_sym_arr {
+        let isa = entry
+            .get("isa_profile")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                FfiPackError::new(
+                    E_FFI_PACK_INVALID_MANIFEST,
+                    "policy entry missing isa_profile",
+                )
+            })?;
+        let sym = entry.get("symbol").and_then(Value::as_str).ok_or_else(|| {
+            FfiPackError::new(E_FFI_PACK_INVALID_MANIFEST, "policy entry missing symbol")
+        })?;
+        let target_root = entry
+            .get("target_root")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                FfiPackError::new(
+                    E_FFI_PACK_INVALID_MANIFEST,
+                    "policy entry missing target_root",
+                )
+            })?;
+        let code_def = entry
+            .get("code_def")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                FfiPackError::new(E_FFI_PACK_INVALID_MANIFEST, "policy entry missing code_def")
+            })?;
+        let layout_str = entry
+            .get("code_layout")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                FfiPackError::new(
+                    E_FFI_PACK_INVALID_MANIFEST,
+                    "policy entry missing code_layout",
+                )
+            })?;
+        let code_layout = match layout_str {
+            "flat_u8" => ByteListLayout::FlatU8,
+            "chunked_list_u8" => ByteListLayout::ChunkedListU8,
+            "blake3_bytearray_ref" => ByteListLayout::Blake3ByteArrayRef,
+            other => {
+                return Err(FfiPackError::new(
+                    E_FFI_PACK_INVALID_MANIFEST,
+                    format!("unsupported code_layout `{other}`"),
+                ));
+            }
+        };
+        let mc_b3 = decode_policy_hex32(
+            entry
+                .get("meaning_closure_blake3")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            "meaning_closure_blake3",
+        )?;
+        let stmt_val = entry.get("expected_statement").ok_or_else(|| {
+            FfiPackError::new(
+                E_FFI_PACK_INVALID_MANIFEST,
+                "policy entry missing expected_statement",
+            )
+        })?;
+        let stmt_ast = parse_policy_stmt_value(stmt_val, 0)?;
+        validate_behavioral_statement_not_reflexive(
+            &stmt_ast,
+            target_root,
+            code_def,
+            code_layout,
+            base_kind,
+        )?;
+        let key = (isa.to_string(), sym.to_string());
+        if expected_statements.insert(key.clone(), stmt_ast).is_some() {
+            return Err(FfiPackError::new(
+                E_FFI_PACK_DUPLICATE_KERNEL,
+                format!("duplicate admission-policy symbol entry ({isa}, {sym})"),
+            ));
+        }
+        expected_target_roots.insert(key.clone(), target_root.to_string());
+        symbol_bindings.insert(
+            key,
+            DeltaCodeBinding {
+                code_def: code_def.to_string(),
+                code_layout,
+                meaning_closure_blake3: mc_b3,
+            },
+        );
+    }
+
+    let auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+        expected_spec_id: Some(expected_spec_id),
+        expected_exec_text_blake3: Some(expected_exec_b3),
+        expected_artifact_blake3: Some(expected_art_b3),
+    };
+    let policy = NpkgV3AdmissionPolicy {
+        base_checkpoint: active_cp,
+        expected_symbol_spec_ids: Some(&expected_symbol_spec_ids),
+        expected_statements: &expected_statements,
+        symbol_bindings: &symbol_bindings,
+        limits: EXT6_KERNEL_LIMITS,
+    };
+    let t0 = Instant::now();
+    let (embed_binding, admitted) = verify_npkg_v3_embed_admitted(&npkg_bytes, &auth, &policy)
+        .map_err(|e| {
+            FfiPackError::new(
+                E_DROPIN_PACK_ADMISSION_FAILED,
+                format!(
+                    "Gate-17 verify_npkg_v3_embed_admitted rejected behavioral pack: {}: {}",
+                    e.code, e.message
+                ),
+            )
+        })?;
+    let replay_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let inner = admitted.view();
+    if !inner.admitted()
+        || !inner.spec_verified()
+        || !inner.code_bound()
+        || !inner.authenticated()
+        || !embed_binding.code_bound()
+        || !embed_binding.authenticated()
+    {
+        return Err(FfiPackError::new(
+            E_DROPIN_PACK_ADMISSION_FAILED,
+            "Gate-17 replay did not yield admitted && spec_verified && code_bound && authenticated",
+        ));
+    }
+
+    let view = inner.structure();
+    let actual_contract_id_hex = encode_hex(view.contract_id());
+    let actual_abi_id_hex = encode_hex(view.abi_id());
+    let actual_proof_table_b3_hex = encode_hex(view.proof_table_blake3());
+    check_digest_eq(
+        &actual_contract_id_hex,
+        expected_contract_id_hex,
+        E_DROPIN_PACK_PIN_MISMATCH,
+        "expected_contract_id mismatch",
+    )?;
+    check_digest_eq(
+        &actual_abi_id_hex,
+        expected_abi_id_hex,
+        E_DROPIN_PACK_PIN_MISMATCH,
+        "expected_abi_id mismatch",
+    )?;
+    check_digest_eq(
+        &actual_proof_table_b3_hex,
+        expected_proof_table_b3_hex,
+        E_DROPIN_PACK_PIN_MISMATCH,
+        "expected_proof_table_blake3 mismatch",
+    )?;
+    if expected_symbol_spec_ids.len() != view.proof_entries().len()
+        || expected_statements.len() != view.proof_entries().len()
+    {
+        return Err(FfiPackError::new(
+            E_DROPIN_PACK_PIN_MISMATCH,
+            "pinned/policy symbol count disagrees with .npkg v3 proof_entries count",
+        ));
+    }
+
+    let mut isa_set: BTreeSet<String> = BTreeSet::new();
+    for pe in view.proof_entries() {
+        let isa_name = pe.isa_profile().as_str().to_string();
+        isa_set.insert(isa_name.clone());
+        let key = (isa_name, pe.symbol_name().to_string());
+        if let Some(exp_tr) = expected_target_roots.get(&key) {
+            if pe.target_root() != exp_tr {
+                return Err(FfiPackError::new(
+                    E_DROPIN_PACK_PIN_MISMATCH,
+                    format!(
+                        "target_root mismatch for ({}, {}): expected `{exp_tr}`, got `{}`",
+                        key.0,
+                        key.1,
+                        pe.target_root()
+                    ),
+                ));
+            }
+        }
+        if let Some(exp_nld1) = expected_nld1_digests.get(&key) {
+            let actual_nld1 = encode_hex(pe.nld1_blake3());
+            check_digest_eq(
+                &actual_nld1,
+                exp_nld1,
+                E_DROPIN_PACK_PIN_MISMATCH,
+                &format!("embedded_nld1_blake3 mismatch for ({}, {})", key.0, key.1),
+            )?;
+        }
+        let delta = decode_binary_delta_export_with_limit(pe.nld1_slice(), MAX_DELTA_WIRE_BYTES)
+            .map_err(|e| {
+                FfiPackError::new(
+                    E_DROPIN_PACK_ADMISSION_FAILED,
+                    format!("failed decoding embedded NLD1 delta: {e}"),
+                )
+            })?;
+        for decl in delta.decls() {
+            let nm = delta.display_name(decl.name);
+            if is_forbidden_reflexivity_name(&nm) {
+                return Err(FfiPackError::new(
+                    E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN,
+                    format!("embedded NLD1 contains forbidden reflexivity declaration `{nm}`"),
+                ));
+            }
+        }
+    }
+
+    Ok(DropInPackAdmissionReport {
+        schema: DROPIN_PACK_ADMISSION_REPORT_SCHEMA_V1,
+        suite,
+        npkg_filename: npkg_filename.to_string(),
+        npkg_blake3: actual_npkg_b3,
+        spec_id: encode_hex(embed_binding.spec_id()),
+        contract_id: actual_contract_id_hex,
+        abi_id: actual_abi_id_hex,
+        base_closure_blake3: expected_base_closure_blake3.to_string(),
+        admitted: true,
+        spec_verified: true,
+        integrity_bound: true,
+        bytearray_ref_digest_bound: false,
+        evidence_tier: DROPIN_EVIDENCE_TIER_SPEC_VERIFIED_BEHAVIORAL_EXT6,
+        self_attested_in_bundle_only: false,
+        code_bound: true,
+        authenticated: true,
+        independent_kernel_verified: false,
+        symbol_count: view.symbols().len(),
+        replayed_symbol_count: embed_binding.replayed_symbol_count(),
+        isa_profiles: isa_set.into_iter().collect(),
+        bytearray_ref_verified_count: 0,
+        max_bytearray_ref_cic_steps: 0,
+        bytearray_ref_replay_us: replay_us,
     })
 }

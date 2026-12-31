@@ -77,7 +77,7 @@ pub enum ReflectiveCodeLayout {
     Blake3ByteArrayRef,
 }
 
-/// Lift a legacy [`ByteListLayout`] into [`ReflectiveCodeLayout`].
+/// Lift a [`ByteListLayout`] into [`ReflectiveCodeLayout`].
 #[cfg_attr(
     verus_keep_ghost,
     verus_spec(res =>
@@ -85,12 +85,15 @@ pub enum ReflectiveCodeLayout {
             (lay == ByteListLayout::FlatU8) ==> (res == ReflectiveCodeLayout::FlatU8),
             (lay == ByteListLayout::ChunkedListU8)
                 ==> (res == ReflectiveCodeLayout::ChunkedListU8),
+            (lay == ByteListLayout::Blake3ByteArrayRef)
+                ==> (res == ReflectiveCodeLayout::Blake3ByteArrayRef),
     )
 )]
 pub const fn reflective_layout_from_legacy(lay: ByteListLayout) -> ReflectiveCodeLayout {
     match lay {
         ByteListLayout::FlatU8 => ReflectiveCodeLayout::FlatU8,
         ByteListLayout::ChunkedListU8 => ReflectiveCodeLayout::ChunkedListU8,
+        ByteListLayout::Blake3ByteArrayRef => ReflectiveCodeLayout::Blake3ByteArrayRef,
     }
 }
 
@@ -122,22 +125,23 @@ impl ReflectiveCodeLayout {
         reflective_layout_from_legacy(lay)
     }
 
-    /// Lower to a legacy [`ByteListLayout`], returning `None` for `Blake3ByteArrayRef`.
+    /// Convert to [`ByteListLayout`] bijectively (`FlatU8`, `ChunkedListU8`, `Blake3ByteArrayRef`).
     #[cfg_attr(
         verus_keep_ghost,
         verus_spec(res =>
             ensures
-                (self == ReflectiveCodeLayout::FlatU8) ==> (res == Some(ByteListLayout::FlatU8)),
+                (self == ReflectiveCodeLayout::FlatU8) ==> (res == ByteListLayout::FlatU8),
                 (self == ReflectiveCodeLayout::ChunkedListU8)
-                    ==> (res == Some(ByteListLayout::ChunkedListU8)),
-                (self == ReflectiveCodeLayout::Blake3ByteArrayRef) ==> (res is None),
+                    ==> (res == ByteListLayout::ChunkedListU8),
+                (self == ReflectiveCodeLayout::Blake3ByteArrayRef)
+                    ==> (res == ByteListLayout::Blake3ByteArrayRef),
         )
     )]
-    pub const fn to_legacy_layout(self) -> Option<ByteListLayout> {
+    pub const fn to_legacy_layout(self) -> ByteListLayout {
         match self {
-            ReflectiveCodeLayout::FlatU8 => Some(ByteListLayout::FlatU8),
-            ReflectiveCodeLayout::ChunkedListU8 => Some(ByteListLayout::ChunkedListU8),
-            ReflectiveCodeLayout::Blake3ByteArrayRef => None,
+            ReflectiveCodeLayout::FlatU8 => ByteListLayout::FlatU8,
+            ReflectiveCodeLayout::ChunkedListU8 => ByteListLayout::ChunkedListU8,
+            ReflectiveCodeLayout::Blake3ByteArrayRef => ByteListLayout::Blake3ByteArrayRef,
         }
     }
 
@@ -190,8 +194,6 @@ pub enum CoreByteArrayReflectError {
     InvalidDigestLength,
     InvalidHexDigest,
     InvalidDecimalLength,
-    InvalidTypeExpr,
-    InvalidValueExpr,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -209,8 +211,6 @@ impl CoreByteArrayReflectError {
             CoreByteArrayReflectError::InvalidDecimalLength => {
                 "E_BYTEARRAY_REF_INVALID_DECIMAL_LEN"
             }
-            CoreByteArrayReflectError::InvalidTypeExpr => "E_BYTEARRAY_REF_INVALID_TYPE_EXPR",
-            CoreByteArrayReflectError::InvalidValueExpr => "E_BYTEARRAY_REF_INVALID_VALUE_EXPR",
         }
     }
 }
@@ -471,6 +471,13 @@ proof fn lemma_or_nonzero_iff(acc: u8, x: u8)
         ((acc | x) != 0u8) <==> (acc != 0u8 || x != 0u8),
 {
     assert(((acc | x) != 0u8) <==> (acc != 0u8 || x != 0u8)) by (bit_vector);
+}
+
+proof fn lemma_xor_eq_iff(x: u8, y: u8)
+    ensures
+        ((x ^ y) == 0u8) <==> (x == y),
+{
+    assert(((x ^ y) == 0u8) <==> (x == y)) by (bit_vector);
 }
 
 /// Soundness lemma: valid `ByteArrayRef` implies exact length match, bounded size,
@@ -982,7 +989,8 @@ pub fn verify_bytearray_ref_from_literals(
     verify_bytearray_ref_binding(declared_len, &declared_digest, actual_code)
 }
 
-/// Constant-time exact byte-slice equality helper for canonical `ByteArrayRef` symbol names.
+/// Constant-time exact byte-slice equality helper for canonical `ByteArrayRef` symbol names
+/// (XOR-fold without short-circuiting over equal-length slices).
 #[cfg_attr(
     verus_keep_ghost,
     verus_spec(res =>
@@ -994,6 +1002,7 @@ fn bytes_eq_exact(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
+    let mut diff: u8 = 0u8;
     let mut i: usize = 0usize;
     #[cfg_attr(
         verus_keep_ghost,
@@ -1001,21 +1010,28 @@ fn bytes_eq_exact(a: &[u8], b: &[u8]) -> bool {
             invariant
                 a@.len() == b@.len(),
                 0 <= i <= a@.len(),
-                forall|k: int| 0 <= k < i ==> #[trigger] a@[k] == b@[k],
+                (diff == 0u8) <==> (forall|k: int| 0 <= k < i ==> #[trigger] a@[k] == b@[k]),
             decreases a@.len() - i,
         )
     )]
     while i < a.len() {
-        if a[i] != b[i] {
-            return false;
+        let x = a[i] ^ b[i];
+        let next = diff | x;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_xor_eq_iff(a@[i as int], b@[i as int]);
+            lemma_or_nonzero_iff(diff, x);
         }
+        diff = next;
         i = i + 1usize;
     }
     #[cfg(verus_keep_ghost)]
     proof! {
-        assert(a@ =~= b@);
+        if diff == 0u8 {
+            assert(a@ =~= b@);
+        }
     }
-    true
+    diff == 0u8
 }
 
 /// Return `true` iff `name_bytes` equals [`BYTEARRAY_REF_TYPE_NAME_BYTES`].

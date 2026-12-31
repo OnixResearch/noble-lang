@@ -31,6 +31,7 @@ use crate::tcb_parsers::npkg_v3_parse_core::{
     reject_legacy_v1_v2_npkg, E_NPKG_LEGACY_UNREPLAYED_RETIRED,
     E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT,
 };
+use crate::tcb_parsers::option_b_dag_core::ByteListLayout;
 use crate::tcb_parsers::strict_json_core::{
     parse_strict_u64_decimal, scan_json_int_token, scan_json_string_end, skip_json_ws,
     validate_strict_json_document, StrictJsonCoreError, STRICT_JSON_MAX_DEPTH,
@@ -115,14 +116,6 @@ pub const V3_AUTH_VERDICT_UNAUTH_OR_KEYLESS_PIN: u8 = 2u8;
 /// `.npkg` v3 auth verdict discriminant: other / unsupported (`0`).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const V3_AUTH_VERDICT_OTHER: u8 = 0u8;
-
-/// `.npkg` v3 admission-policy code layout tag: `flat_u8` (`1`).
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-pub const V3_CODE_LAYOUT_FLAT_U8: u8 = 1u8;
-
-/// `.npkg` v3 admission-policy code layout tag: `chunked_list_u8` (`2`).
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-pub const V3_CODE_LAYOUT_CHUNKED_LIST_U8: u8 = 2u8;
 
 /// `.npkg` v3 JSON AST node tag: `const` (`1`).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -504,7 +497,7 @@ pub struct V3PolicySymEntry {
     pub stmt_ops: Option<(usize, usize)>,
     pub spec_id: Option<[u8; 32]>,
     pub code_def: Option<(usize, usize)>,
-    pub code_layout: u8,
+    pub code_layout: Option<ByteListLayout>,
     pub meaning_closure: Option<[u8; 32]>,
 }
 
@@ -519,7 +512,7 @@ impl V3PolicySymEntry {
             stmt_ops: None,
             spec_id: None,
             code_def: None,
-            code_layout: 0u8,
+            code_layout: None,
             meaning_closure: None,
         }
     }
@@ -2416,10 +2409,10 @@ fn parse_v3_policy_symbol_obj(
                     };
                     let (_, t) = raw.split_at(a);
                     let (ls, _) = t.split_at(b - a);
-                    ent.code_layout = match classify_v3_code_layout(ls) {
+                    ent.code_layout = Some(match classify_v3_code_layout(ls) {
                         Ok(c) => c,
                         Err(e) => return Err(e),
-                    };
+                    });
                 }
             } else if slices_equal(
                 key,
@@ -5366,14 +5359,16 @@ pub fn classify_v3_policy_schema(schema: &[u8]) -> Result<(), CoreWitnessVerifyE
     verus_spec(res =>
         ensures
             match res {
-                Ok(v) => v == V3_CODE_LAYOUT_FLAT_U8 || v == V3_CODE_LAYOUT_CHUNKED_LIST_U8,
+                Ok(v) => v == ByteListLayout::FlatU8
+                    || v == ByteListLayout::ChunkedListU8
+                    || v == ByteListLayout::Blake3ByteArrayRef,
                 Err(e) => e == CoreWitnessVerifyError::PolicyInvalid,
             },
     )
 )]
-pub fn classify_v3_code_layout(layout: &[u8]) -> Result<u8, CoreWitnessVerifyError> {
+pub fn classify_v3_code_layout(layout: &[u8]) -> Result<ByteListLayout, CoreWitnessVerifyError> {
     if slices_equal(layout, &[0x66u8, 0x6cu8, 0x61u8, 0x74u8, 0x5fu8, 0x75u8, 0x38u8]) {
-        return Ok(V3_CODE_LAYOUT_FLAT_U8);
+        return Ok(ByteListLayout::FlatU8);
     }
     if slices_equal(
         layout,
@@ -5382,7 +5377,16 @@ pub fn classify_v3_code_layout(layout: &[u8]) -> Result<u8, CoreWitnessVerifyErr
             0x74u8, 0x5fu8, 0x75u8, 0x38u8,
         ],
     ) {
-        return Ok(V3_CODE_LAYOUT_CHUNKED_LIST_U8);
+        return Ok(ByteListLayout::ChunkedListU8);
+    }
+    if slices_equal(
+        layout,
+        &[
+            0x62u8, 0x6cu8, 0x61u8, 0x6bu8, 0x65u8, 0x33u8, 0x5fu8, 0x62u8, 0x79u8, 0x74u8, 0x65u8,
+            0x61u8, 0x72u8, 0x72u8, 0x61u8, 0x79u8, 0x5fu8, 0x72u8, 0x65u8, 0x66u8,
+        ],
+    ) {
+        return Ok(ByteListLayout::Blake3ByteArrayRef);
     }
     Err(CoreWitnessVerifyError::PolicyInvalid)
 }

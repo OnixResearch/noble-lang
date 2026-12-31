@@ -16560,22 +16560,6 @@
       "sha256": "270f3a0787b448f24300fe4d63ee47474befc13aa93e6b63eb08ee1a5474aea2",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/witness_verify_core.rs"
     },
-    "lib::tcb_parsers::witness_verify_core::V3_CODE_LAYOUT_CHUNKED_LIST_U8": {
-      "attributes": [
-        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
-      ],
-      "declaration": "pub const V3_CODE_LAYOUT_CHUNKED_LIST_U8: u8 = 2u8;",
-      "sha256": "5ac4230ded71f95b226c74e72f72e40e9ca662c11fb1793b16aa662d4ddb3992",
-      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/witness_verify_core.rs"
-    },
-    "lib::tcb_parsers::witness_verify_core::V3_CODE_LAYOUT_FLAT_U8": {
-      "attributes": [
-        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
-      ],
-      "declaration": "pub const V3_CODE_LAYOUT_FLAT_U8: u8 = 1u8;",
-      "sha256": "86c4a582d590fff3ec9984a509ea09dbb27f2421068221aa6656ec0aaa390df1",
-      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/witness_verify_core.rs"
-    },
     "lib::tcb_parsers::witness_verify_core::WITNESS_BUNDLE_DOMAIN_BYTES": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
@@ -27824,15 +27808,15 @@
     },
     "lib::tcb_parsers::bytearray_reflect_core::ReflectiveCodeLayout::to_legacy_layout": {
       "attributes": [
-        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures (self == ReflectiveCodeLayout::FlatU8) ==> (res == Some(ByteListLayout::FlatU8)), (self == ReflectiveCodeLayout::ChunkedListU8) ==> (res == Some(ByteListLayout::ChunkedListU8)), (self == ReflectiveCodeLayout::Blake3ByteArrayRef) ==> (res is None), ) )]"
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures (self == ReflectiveCodeLayout::FlatU8) ==> (res == ByteListLayout::FlatU8), (self == ReflectiveCodeLayout::ChunkedListU8) ==> (res == ByteListLayout::ChunkedListU8), (self == ReflectiveCodeLayout::Blake3ByteArrayRef) ==> (res == ByteListLayout::Blake3ByteArrayRef), ) )]"
       ],
       "decreases": [],
       "ensures": [],
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "889468a6580c5b6da2eea62c0a31a2f62fa0951396890887da3c28c011516825",
-      "signature": "pub const fn to_legacy_layout(self) -> Option<ByteListLayout>",
+      "sha256": "9dce63ab928de22f142cd3fb9999aa78612afec18dcfbc9f2c9639d1834a4c2d",
+      "signature": "pub const fn to_legacy_layout(self) -> ByteListLayout",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
     },
     "lib::tcb_parsers::bytearray_reflect_core::ReflectiveCodeLayout::wire_tag": {
@@ -27993,14 +27977,14 @@
     },
     "lib::tcb_parsers::bytearray_reflect_core::reflective_layout_from_legacy": {
       "attributes": [
-        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures (lay == ByteListLayout::FlatU8) ==> (res == ReflectiveCodeLayout::FlatU8), (lay == ByteListLayout::ChunkedListU8) ==> (res == ReflectiveCodeLayout::ChunkedListU8), ) )]"
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures (lay == ByteListLayout::FlatU8) ==> (res == ReflectiveCodeLayout::FlatU8), (lay == ByteListLayout::ChunkedListU8) ==> (res == ReflectiveCodeLayout::ChunkedListU8), (lay == ByteListLayout::Blake3ByteArrayRef) ==> (res == ReflectiveCodeLayout::Blake3ByteArrayRef), ) )]"
       ],
       "decreases": [],
       "ensures": [],
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "22adc2630c843c815b8701b5452fbf6d8de78a94f79cda376a70acbd9fe78bcd",
+      "sha256": "c446f3b8af72e1b04f6fd154a19f6476f792c13fa0c90ed9ad14ea302c9967a8",
       "signature": "pub const fn reflective_layout_from_legacy(lay: ByteListLayout) -> ReflectiveCodeLayout",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/bytearray_reflect_core.rs"
     },
@@ -29823,15 +29807,15 @@
     },
     "lib::tcb_parsers::cic_ev_wc_core::cic_classify_v3_policy_layout": {
       "attributes": [
-        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures ((!has_code_def || !has_mc || code_layout == 0u8) ==> res == CicV3CodeLayoutChoice::Skip) && ((has_code_def && has_mc && code_layout == 1u8) ==> res == CicV3CodeLayoutChoice::FlatU8) && ((has_code_def && has_mc && code_layout > 1u8) ==> res == CicV3CodeLayoutChoice::ChunkedListU8), ))]"
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures ((!has_code_def || !has_mc || code_layout is None) ==> res == CicV3CodeLayoutChoice::Skip) && ((has_code_def && has_mc && code_layout == Some(ByteListLayout::FlatU8)) ==> res == CicV3CodeLayoutChoice::FlatU8) && ((has_code_def && has_mc && code_layout == Some(ByteListLayout::ChunkedListU8)) ==> res == CicV3CodeLayoutChoice::ChunkedListU8) && ((has_code_def && has_mc && code_layout == Some(ByteListLayout::Blake3ByteArrayRef)) ==> res == CicV3CodeLayoutChoice::Blake3ByteArrayRef), ))]"
       ],
       "decreases": [],
       "ensures": [],
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "98f80db44cde394a86a49421a3dbd26a1c0d293710869ffea5709ffc0813e84d",
-      "signature": "pub const fn cic_classify_v3_policy_layout( code_layout: u8, has_code_def: bool, has_mc: bool, ) -> CicV3CodeLayoutChoice",
+      "sha256": "1f14a04b1133c3723d7efdcd718bf9ee439ce6bd87e18ef8d6bbcdf0d32946c7",
+      "signature": "pub const fn cic_classify_v3_policy_layout( code_layout: Option<ByteListLayout>, has_code_def: bool, has_mc: bool, ) -> CicV3CodeLayoutChoice",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_ev_wc_core.rs"
     },
     "lib::tcb_parsers::cic_ev_wc_core::cic_convert_bvar_u64": {
@@ -32478,15 +32462,15 @@
     },
     "lib::tcb_parsers::cic_ev_wc_core::wc_v3_lay": {
       "attributes": [
-        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures ((!has_code_def || !has_mc || code_layout == 0u8) ==> res.is_none()) && ((has_code_def && has_mc && code_layout == 1u8) ==> res == Some(false)) && ((has_code_def && has_mc && code_layout > 1u8) ==> res == Some(true)), ))]"
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures ((!has_code_def || !has_mc || code_layout is None) ==> res.is_none()) && ((has_code_def && has_mc && code_layout == Some(ByteListLayout::FlatU8)) ==> res == Some(ByteListLayout::FlatU8)) && ((has_code_def && has_mc && code_layout == Some(ByteListLayout::ChunkedListU8)) ==> res == Some(ByteListLayout::ChunkedListU8)) && ((has_code_def && has_mc && code_layout == Some(ByteListLayout::Blake3ByteArrayRef)) ==> res == Some(ByteListLayout::Blake3ByteArrayRef)), ))]"
       ],
       "decreases": [],
       "ensures": [],
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "39bbc6c25f178c2fec0e2d7020caa771e49c4839f96a8b272ccadb582ffe865a",
-      "signature": "pub const fn wc_v3_lay(code_layout: u8, has_code_def: bool, has_mc: bool) -> Option<bool>",
+      "sha256": "aa504e44bc6ba5356cedc34e0267d89c1c9fc99cb3163a2bd4631389a27366d0",
+      "signature": "pub const fn wc_v3_lay( code_layout: Option<ByteListLayout>, has_code_def: bool, has_mc: bool, ) -> Option<ByteListLayout>",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_ev_wc_core.rs"
     },
     "lib::tcb_parsers::cic_ev_wc_core::wc_v3_nostd_v": {
@@ -32511,8 +32495,8 @@
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "49d091bcedd6c666bceab610e3133e87cc46a009af66819d1f5f8ec62b8905ce",
-      "signature": "pub fn wc_v3_policy_entry_plan( ops: Option<&[V3AstOp]>, code_layout: u8, has_cd: bool, has_mc: bool, ) -> Result<CicV3PolSymPlan, CoreWitnessVerifyError>",
+      "sha256": "7307db9e6eeae2844cc5abbe8a27f21eb35df5bb7e82965d2e1d7dc6593db31b",
+      "signature": "pub fn wc_v3_policy_entry_plan( ops: Option<&[V3AstOp]>, code_layout: Option<ByteListLayout>, has_cd: bool, has_mc: bool, ) -> Result<CicV3PolSymPlan, CoreWitnessVerifyError>",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_ev_wc_core.rs"
     },
     "lib::tcb_parsers::cic_ev_wc_core::wc_v3_sym_binding": {
@@ -36817,8 +36801,8 @@
       "requires": [
         "spec_env_ids_unique(env), spec_env_fresh_id(env, fresh_decl.decl_id), spec_closed_term_typed_in_env(env, decl_idx, expected_decl_id, expected_ty_id), spec_closed_refs_in_env(env, ref_indices),"
       ],
-      "sha256": "0463d4de0a693e2e96f637cfd28720afc48cdb17da015493f7ea929c95062cf4",
-      "signature": "pub proof fn lemma_env_extension_preserves_typing( env: Seq<CicTypingDecl>, fresh_decl: CicTypingDecl, decl_idx: int, expected_decl_id: u32, expected_ty_id: u32, ref_indices: Seq<int>, )",
+      "sha256": "7f33c9bfd70fd6229e085159fa85c3eb8a41d661f7a4d463e9a256879566ed1b",
+      "signature": "pub proof fn lemma_env_extension_preserves_typing( env: Seq<CicTypingDecl>, fresh_decl: CicTypingDecl, decl_idx: int, expected_decl_id: u32, expected_ty_id: u64, ref_indices: Seq<int>, )",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
     },
     "lib::tcb_parsers::cic_soundness_core::lemma_imax_sound": {
@@ -77518,15 +77502,15 @@
     },
     "lib::tcb_parsers::pilot_port_res_core::delta_seal_mc_witness_core": {
       "attributes": [
-        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok((dig, out)) => dig == mc_digest && spec_delta_w_base_b3(out) == spec_delta_w_base_b3(w) && spec_delta_w_topo_ok(out) == spec_delta_w_topo_ok(w) && spec_delta_w_mc_b3(out) == mc_digest && spec_delta_w_code_ref(out) && spec_delta_w_has_mc(out), Err(_) => true, } ))]"
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok((dig, out)) => dig == mc_digest && spec_delta_w_base_b3(out) == spec_delta_w_base_b3(w) && spec_delta_w_topo_ok(out) == spec_delta_w_topo_ok(w) && spec_delta_w_mc_b3(out) == mc_digest && spec_delta_w_code_ref(out) && spec_delta_w_has_mc(out) && (lay == ByteListLayout::Blake3ByteArrayRef ==> match exact_code_len { Some(exp_len) => match (bref_witness, expected_code_digest) { (Some(bw), Some(exp_dig)) => spec_ba_admit_witness_bound(*bw) && spec_ba_admit_witness_mono_thm(*bw) && spec_ba_admit_witness_code_len(*bw) == exp_len && spec_digest_eq( spec_ba_admit_witness_code_digest(*bw)@, exp_dig@, ), _ => false, }, None => true, }), Err(_) => true, } ))]"
       ],
       "decreases": [],
       "ensures": [],
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "ce5d6c2f4188230492de4597043e0224a66479fd1410df147974b2dea2cfb8d7",
-      "signature": "pub fn delta_seal_mc_witness_core( w: VerifiedDeltaOverlayWitness, code_kind: ExportDeclKind, code_lp_len: usize, code_has_val: bool, code_referenced: bool, mc_digest: [u8; 32], ) -> Result<DeltaMcRes, CicDeltaCheckError>",
+      "sha256": "7866d69674e018ac78eeef3bbec255be2acdcb423013910c54bda0a0a3b05f4f",
+      "signature": "pub fn delta_seal_mc_witness_core( w: VerifiedDeltaOverlayWitness, code_kind: ExportDeclKind, code_lp_len: usize, code_has_val: bool, code_referenced: bool, mc_digest: [u8; 32], lay: ByteListLayout, exact_code_len: Option<u64>, expected_code_digest: Option<&[u8; 32]>, bref_witness: Option<&VerifiedCicByteArrayAdmissionWitness>, ) -> Result<DeltaMcRes, CicDeltaCheckError>",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pilot_port_res_core.rs"
     },
     "lib::tcb_parsers::pilot_port_res_core::delta_validate_witness_and_target_core": {
@@ -114519,15 +114503,15 @@
     },
     "lib::tcb_parsers::witness_verify_core::classify_v3_code_layout": {
       "attributes": [
-        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures match res { Ok(v) => v == V3_CODE_LAYOUT_FLAT_U8 || v == V3_CODE_LAYOUT_CHUNKED_LIST_U8, Err(e) => e == CoreWitnessVerifyError::PolicyInvalid, }, ) )]"
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures match res { Ok(v) => v == ByteListLayout::FlatU8 || v == ByteListLayout::ChunkedListU8 || v == ByteListLayout::Blake3ByteArrayRef, Err(e) => e == CoreWitnessVerifyError::PolicyInvalid, }, ) )]"
       ],
       "decreases": [],
       "ensures": [],
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "eb3124ef23aa3f6d20f93ff6da26b052ca32331eda9e2fbdc915ceb652782441",
-      "signature": "pub fn classify_v3_code_layout(layout: &[u8]) -> Result<u8, CoreWitnessVerifyError>",
+      "sha256": "ca3324feb6a4587a011f11692c3f0909f1cc5f78f181e3d14b34a70a6dd3a6c0",
+      "signature": "pub fn classify_v3_code_layout(layout: &[u8]) -> Result<ByteListLayout, CoreWitnessVerifyError>",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/witness_verify_core.rs"
     },
     "lib::tcb_parsers::witness_verify_core::classify_v3_execution_model": {
@@ -121521,8 +121505,8 @@
     },
     "lib::tcb_parsers::cic_soundness_core::spec_closed_term_typed_in_env": {
       "attributes": [],
-      "definition": "pub open spec fn spec_closed_term_typed_in_env( env: Seq<CicTypingDecl>, decl_idx: int, expected_decl_id: u32, expected_ty_id: u32, ) -> bool { 0 <= decl_idx < env.len() && env[decl_idx].decl_id == expected_decl_id && env[decl_idx].type_expr_id == expected_ty_id }",
-      "sha256": "9cecee5e292f221ecf5ec35c485104175c3680fbf5e32cabfb5dfc5ea008919d",
+      "definition": "pub open spec fn spec_closed_term_typed_in_env( env: Seq<CicTypingDecl>, decl_idx: int, expected_decl_id: u32, expected_ty_id: u64, ) -> bool { 0 <= decl_idx < env.len() && env[decl_idx].decl_id == expected_decl_id && env[decl_idx].type_expr_id == expected_ty_id }",
+      "sha256": "fd0f17925e9d860184a9c6e85f2b7aa1b21b47d7eb67b50052bcab7be82699c4",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cic_soundness_core.rs"
     },
     "lib::tcb_parsers::cic_soundness_core::spec_const_id_referenced": {

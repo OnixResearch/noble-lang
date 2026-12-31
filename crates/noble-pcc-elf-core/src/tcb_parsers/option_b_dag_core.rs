@@ -314,6 +314,7 @@ impl QuotKind {
 pub enum ByteListLayout {
     FlatU8,
     ChunkedListU8,
+    Blake3ByteArrayRef,
 }
 
 /// Closed fail-closed error enum for Option B `ExportDag` Verus core checks.
@@ -1983,6 +1984,7 @@ pub fn classify_byte_list_step(
     let is_flat = match layout {
         ByteListLayout::FlatU8 => true,
         ByteListLayout::ChunkedListU8 => false,
+        ByteListLayout::Blake3ByteArrayRef => return ByteListStepOp::Reject,
     };
     if arity == 1usize && optb_bytes_eq(name, &[0x4cu8, 0x69u8, 0x73u8, 0x74u8, 0x2eu8, 0x6eu8, 0x69u8, 0x6cu8]) {
         ByteListStepOp::Nil
@@ -5663,6 +5665,9 @@ impl BeEvalMachine {
                     };
                     (id, env, lets, true)
                 }
+                ByteListLayout::Blake3ByteArrayRef => {
+                    return Err(OptionBDagCoreError::ArtifactHashMismatch);
+                }
             },
             BeTask::CheckConst { id, env, tag: _, arity: _, lets } => (id, env, lets, true),
             BeTask::CheckHAppendInst { id, env, layout: _ } => (id, env, true, true),
@@ -5793,6 +5798,9 @@ impl BeEvalMachine {
                 let is_flat = match layout {
                     ByteListLayout::FlatU8 => true,
                     ByteListLayout::ChunkedListU8 => false,
+                    ByteListLayout::Blake3ByteArrayRef => {
+                        return Err(OptionBDagCoreError::ArtifactHashMismatch);
+                    }
                 };
                 if be_tag_eq(tag, BeConstTag::ListNil) && argc == 1usize {
                     be_push_task(tasks, tlen, BeTask::CheckElem { id: ar_id[0], env: ar_env[0], layout, lets: lets_default })?;

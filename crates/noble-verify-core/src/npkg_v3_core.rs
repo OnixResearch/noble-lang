@@ -3,7 +3,7 @@ use crate::{
     binary_delta_export::*,
     lean_kernel_nostd::*,
     npkg_core::*,
-    option_b_dag::{Ops, OptionBNoStdExprAst as Ast},
+    option_b_dag::{ByteListLayout, Ops, OptionBNoStdExprAst as Ast},
     ports::*,
     pqc_lms::{hss_vd, lms_vd, *},
     recipe::*,
@@ -1107,6 +1107,22 @@ fn any_stmt_has_code_non_empty<'a, I: Iterator<Item = &'a Ast>>(it: &mut I, mut 
     false
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+fn any_binding_is_bytearray_ref<'a, I: Iterator<Item = &'a Dcb>>(it: &mut I, mut rem: U) -> B {
+    #[cfg_attr(verus_keep_ghost, verus_spec(decreases rem))]
+    while rem > 0 {
+        match next_item(it) {
+            Some(b) => {
+                if matches!(b.code_layout, ByteListLayout::Blake3ByteArrayRef) {
+                    return true;
+                }
+                rem = rem - 1;
+            }
+            None => return false,
+        }
+    }
+    false
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn verify_npkg_v3_and_admit<'a>(
     b: &'a [u8],
     a: &A<'_>,
@@ -1114,7 +1130,9 @@ pub fn verify_npkg_v3_and_admit<'a>(
 ) -> Result<NpkgV3Admitted<'a>, NpkgV3Error> {
     let mut vals = policy.expected_statements.values();
     let hi = any_stmt_has_code_non_empty(&mut vals, policy.expected_statements.len());
-    vc::pre_admit(npkg_v3_auth_is_unauthenticated(a), hi, true)?;
+    let mut bvals = policy.symbol_bindings.values();
+    let has_bref = any_binding_is_bytearray_ref(&mut bvals, policy.symbol_bindings.len());
+    vc::pre_admit(npkg_v3_auth_is_unauthenticated(a), hi || has_bref, true)?;
     let cb = verify_npkg_v3_and_replay_code_bound(b, a, policy)?;
     Ok(NpkgV3Admitted {
         code_bound: fin_cb(cb, policy, Pm::FullIsaAdmit)?,

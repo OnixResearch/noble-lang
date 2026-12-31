@@ -197,6 +197,30 @@ pub const fn map_minimal_admit_error_kind(kind: AdmitErrorKind) -> AbiStatus {
     }
 }
 
+/// Shared bare-metal Verus-backed `.npkg` v3 PQC envelope parity cross-check so C-ABI,
+/// bare-metal, and Rust share ONE canonical structural + LMS/HSS + dev-key-firewall semantics.
+#[cfg(feature = "std")]
+pub(crate) fn verify_pqc_envelope_parity(
+    npkg_bytes: &[u8],
+    pk_bytes: &[u8],
+    sig_bytes: &[u8],
+) -> Result<(), AbiStatus> {
+    let self_auth = if pk_bytes.len() == noble_verify_core::pqc_lms::HSS_PUBKEY_BYTES {
+        AdmitAuth::HssL2V3 {
+            pubkey_bytes: pk_bytes,
+            sig_bytes,
+        }
+    } else {
+        AdmitAuth::LmsV3 {
+            pubkey_bytes: pk_bytes,
+            sig_bytes,
+        }
+    };
+    noble_pcc_self::canonical_verify_v3_envelope(npkg_bytes, &self_auth)
+        .map_err(|e| map_minimal_admit_error_kind(e.kind))?;
+    Ok(())
+}
+
 /// Strict NULL/length hygiene helper for required byte slices:
 /// - `(NULL, _)` -> `NullArg`
 /// - `(non-NULL, 0)` -> `InvalidArg`
@@ -853,14 +877,15 @@ mod admitted_open_v3 {
         NpkgV3Auth, ReleaseKeyCustodyProfile, E_NPKG_LEGACY_UNREPLAYED_RETIRED,
         E_NPKG_V3_ARTIFACT_BINDING_MISMATCH, E_NPKG_V3_BINDING_REQUIRED,
         E_NPKG_V3_CODE_BINDING_MISMATCH, E_NPKG_V3_CODE_NOT_REFERENCED,
-        E_NPKG_V3_LMS_SIGNATURE_INVALID, E_NPKG_V3_MEANING_CLOSURE_MISMATCH,
-        E_NPKG_V3_MISSING_EMBEDDED_NLD1, E_NPKG_V3_PROOF_TAMPERED, E_NPKG_V3_UNAUTHENTICATED,
-        E_NPKG_V3_UNBOUND_STATEMENT, E_NPKG_V3_UNVERIFIED_FORBIDDEN, E_RELEASE_DEV_KEY_FORBIDDEN,
+        E_NPKG_V3_INTEGRITY_ONLY_NOT_ISA_REFINEMENT, E_NPKG_V3_LMS_SIGNATURE_INVALID,
+        E_NPKG_V3_MEANING_CLOSURE_MISMATCH, E_NPKG_V3_MISSING_EMBEDDED_NLD1,
+        E_NPKG_V3_PROOF_TAMPERED, E_NPKG_V3_UNAUTHENTICATED, E_NPKG_V3_UNBOUND_STATEMENT,
+        E_NPKG_V3_UNVERIFIED_FORBIDDEN, E_RELEASE_DEV_KEY_FORBIDDEN,
     };
     use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
     use noble_verify_core::{ByteListLayout, DeltaCodeBinding, KernelCheckLimits};
 
-    use crate::admit_minimal_bridge::borrow_strict_required_bytes;
+    use crate::admit_minimal_bridge::{borrow_strict_required_bytes, verify_pqc_envelope_parity};
     use crate::dogfood_runtime::{
         AdmittedStoreWorldRuntime, E_DOGFOOD_ABI_MISMATCH, E_DOGFOOD_BUFFER_OVERLAP,
         E_DOGFOOD_BUFFER_TOO_SMALL, E_DOGFOOD_EMPTY_BUFFER, E_DOGFOOD_SYMBOL_OOB,
@@ -1303,6 +1328,9 @@ mod admitted_open_v3 {
             E_NPKG_V3_CODE_NOT_REFERENCED => AbiStatus::NpkgV3CodeNotReferenced,
             E_NPKG_V3_MEANING_CLOSURE_MISMATCH => AbiStatus::NpkgV3MeaningClosureMismatch,
             E_NPKG_V3_UNAUTHENTICATED => AbiStatus::NpkgV3Unauthenticated,
+            E_NPKG_V3_INTEGRITY_ONLY_NOT_ISA_REFINEMENT => {
+                AbiStatus::NpkgV3IntegrityOnlyNotIsaRefinement
+            }
             E_RELEASE_DEV_KEY_FORBIDDEN => AbiStatus::ReleaseDevKeyForbidden,
             E_NPKG_V3_LMS_SIGNATURE_INVALID => AbiStatus::NpkgLmsSignatureInvalid,
             E_DOGFOOD_UNKNOWN_SYMBOL => AbiStatus::NpkgBadSymbol,
@@ -1326,16 +1354,7 @@ mod admitted_open_v3 {
         ),
     }
 
-    /// First-class admitted `.npkg` v3 open + OS-W^X RX seal C-ABI entry point.
-    ///
-    /// Routes exclusively through the single Gate 17 registered choke point
-    /// `AdmittedStoreWorldRuntime::admit_and_seal_npkg_v3` (embedded `#![no_std]` `NoStdLeanKernel`
-    /// replay + consumer statement & exact code-byte binding + meaning-closure pin + production
-    /// SP 800-208 LMS/HSS authentication + `DEV_CI_LMS_PUBKEY_BLAKE3` firewall + linear `SealPermit`
-    /// + `OsExecMemoryPort`). Fails closed on any unadmitted, tampered, legacy, or dev-key package
-    /// before any executable page is mapped.
-    #[no_mangle]
-    pub unsafe extern "C" fn noble_npkg_open_admitted_v3(
+    struct OpenNpkgV3Args {
         npkg_ptr: *const u8,
         npkg_len: usize,
         base_ndjson_ptr: *const u8,
@@ -1348,7 +1367,25 @@ mod admitted_open_v3 {
         lms_sig_len: usize,
         out_handle: *mut NobleAdmittedHandle,
         out_summary: *mut NobleNpkgNld1VerifyOut,
-    ) -> i32 {
+        integrity_only: bool,
+    }
+
+    unsafe fn open_npkg_v3_impl(args: OpenNpkgV3Args) -> i32 {
+        let OpenNpkgV3Args {
+            npkg_ptr,
+            npkg_len,
+            base_ndjson_ptr,
+            base_ndjson_len,
+            expected_stmts_ptr,
+            expected_stmts_count,
+            lms_pubkey_ptr,
+            lms_pubkey_len,
+            lms_sig_ptr,
+            lms_sig_len,
+            out_handle,
+            out_summary,
+            integrity_only,
+        } = args;
         run_abi_boundary(|| {
             if out_handle.is_null() {
                 return Err(AbiStatus::NullArg);
@@ -1461,6 +1498,7 @@ mod admitted_open_v3 {
                 let layout = match code_layout {
                     0 => ByteListLayout::FlatU8,
                     1 => ByteListLayout::ChunkedListU8,
+                    2 => ByteListLayout::Blake3ByteArrayRef,
                     _ => return Err(AbiStatus::InvalidArg),
                 };
                 let pin_raw = unsafe {
@@ -1517,6 +1555,7 @@ mod admitted_open_v3 {
                             AbiStatus::InvalidArg,
                         )
                     }?;
+                    verify_pqc_envelope_parity(npkg_bytes, pk_bytes, sig_bytes)?;
                     if pk_bytes.len() == noble_verify_core::pqc_lms::HSS_PUBKEY_BYTES {
                         let pk = noble_verify_core::pqc_lms::HssPublicKey::from_bytes(pk_bytes)
                             .map_err(|_| AbiStatus::NpkgLmsSignatureInvalid)?;
@@ -1554,12 +1593,21 @@ mod admitted_open_v3 {
                 limits: KernelCheckLimits::default_nostd(),
             };
 
-            let mut runtime = AdmittedStoreWorldRuntime::admit_and_seal_npkg_v3(
-                npkg_bytes,
-                &auth,
-                &policy,
-                MAX_ADMIT_EXEC_POOL_BYTES,
-            )
+            let mut runtime = if integrity_only {
+                AdmittedStoreWorldRuntime::admit_and_seal_npkg_v3_integrity_only(
+                    npkg_bytes,
+                    &auth,
+                    &policy,
+                    MAX_ADMIT_EXEC_POOL_BYTES,
+                )
+            } else {
+                AdmittedStoreWorldRuntime::admit_and_seal_npkg_v3(
+                    npkg_bytes,
+                    &auth,
+                    &policy,
+                    MAX_ADMIT_EXEC_POOL_BYTES,
+                )
+            }
             .map_err(|e| map_dogfood_code_to_abi(e.code))?;
 
             let st = match verify_npkg_v3_structural_bytes(npkg_bytes) {
@@ -1629,6 +1677,89 @@ mod admitted_open_v3 {
             }
             Ok(())
         })
+    }
+
+    /// First-class admitted `.npkg` v3 open + OS-W^X RX seal C-ABI entry point (`FullIsaAdmit`,
+    /// `ProofSemanticsClass::IsaRefinement`).
+    ///
+    /// Routes exclusively through the single Gate 17 registered choke point
+    /// `AdmittedStoreWorldRuntime::admit_and_seal_npkg_v3` (embedded `#![no_std]` `NoStdLeanKernel`
+    /// replay + consumer statement & exact code-byte binding + meaning-closure pin + production
+    /// SP 800-208 LMS/HSS authentication + `DEV_CI_LMS_PUBKEY_BLAKE3` firewall + linear `SealPermit`
+    /// + `OsExecMemoryPort`). Rejects `code_layout = 2` (`Blake3ByteArrayRef`) and integrity-only
+    /// predicates fail-closed with `NpkgV3IntegrityOnlyNotIsaRefinement` (`-140`).
+    #[no_mangle]
+    pub unsafe extern "C" fn noble_npkg_open_admitted_v3(
+        npkg_ptr: *const u8,
+        npkg_len: usize,
+        base_ndjson_ptr: *const u8,
+        base_ndjson_len: usize,
+        expected_stmts_ptr: *const NobleStdlibExpectedStmtDesc,
+        expected_stmts_count: usize,
+        lms_pubkey_ptr: *const u8,
+        lms_pubkey_len: usize,
+        lms_sig_ptr: *const u8,
+        lms_sig_len: usize,
+        out_handle: *mut NobleAdmittedHandle,
+        out_summary: *mut NobleNpkgNld1VerifyOut,
+    ) -> i32 {
+        unsafe {
+            open_npkg_v3_impl(OpenNpkgV3Args {
+                npkg_ptr,
+                npkg_len,
+                base_ndjson_ptr,
+                base_ndjson_len,
+                expected_stmts_ptr,
+                expected_stmts_count,
+                lms_pubkey_ptr,
+                lms_pubkey_len,
+                lms_sig_ptr,
+                lms_sig_len,
+                out_handle,
+                out_summary,
+                integrity_only: false,
+            })
+        }
+    }
+
+    /// Integrity-only `.npkg` v3 open + OS-W^X RX seal C-ABI entry point
+    /// (`ProofSemanticsClass::IntegrityByteBindingOnly`).
+    ///
+    /// Routes exclusively through `AdmittedStoreWorldRuntime::admit_and_seal_npkg_v3_integrity_only`,
+    /// admitting O(1) `code_layout = 2` (`Blake3ByteArrayRef`) containers and integrity-only
+    /// byte-binding proofs honestly without misclaiming `IsaRefinement`.
+    #[no_mangle]
+    pub unsafe extern "C" fn noble_npkg_open_integrity_v3(
+        npkg_ptr: *const u8,
+        npkg_len: usize,
+        base_ndjson_ptr: *const u8,
+        base_ndjson_len: usize,
+        expected_stmts_ptr: *const NobleStdlibExpectedStmtDesc,
+        expected_stmts_count: usize,
+        lms_pubkey_ptr: *const u8,
+        lms_pubkey_len: usize,
+        lms_sig_ptr: *const u8,
+        lms_sig_len: usize,
+        out_handle: *mut NobleAdmittedHandle,
+        out_summary: *mut NobleNpkgNld1VerifyOut,
+    ) -> i32 {
+        unsafe {
+            open_npkg_v3_impl(OpenNpkgV3Args {
+                npkg_ptr,
+                npkg_len,
+                base_ndjson_ptr,
+                base_ndjson_len,
+                expected_stmts_ptr,
+                expected_stmts_count,
+                lms_pubkey_ptr,
+                lms_pubkey_len,
+                lms_sig_ptr,
+                lms_sig_len,
+                out_handle,
+                out_summary,
+                integrity_only: true,
+            })
+        }
     }
 
     /// Look up an admitted host-ISA symbol inside a generational [`NobleAdmittedHandle`].
@@ -1792,5 +1923,5 @@ mod admitted_open_v3 {
 pub use admitted_open_v3::{
     noble_npkg_admitted_call_ro0_v3, noble_npkg_admitted_call_scalar6_v3,
     noble_npkg_admitted_close_v3, noble_npkg_admitted_lookup_v3, noble_npkg_open_admitted_v3,
-    NobleAdmittedHandle, NOBLE_ADMITTED_HANDLE_INVALID,
+    noble_npkg_open_integrity_v3, NobleAdmittedHandle, NOBLE_ADMITTED_HANDLE_INVALID,
 };

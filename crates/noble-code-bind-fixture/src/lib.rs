@@ -203,6 +203,7 @@ impl CodeBindFixture {
             (NpkgCoreIsaProfile::X86_64Baseline, &mock_elf64(EM_X86_64, x86_code)),
             (NpkgCoreIsaProfile::Aarch64Neon, &mock_elf64(EM_AARCH64, &A64_ZERO_RET)),
         ]);
+        let fat_spec_id = *blake3::hash(b"noble-code-bind-fat-spec").as_bytes();
         let symbols = [
             NpkgV3BuildSymbol {
                 name: symbol,
@@ -210,7 +211,7 @@ impl CodeBindFixture {
                 size_bytes: u32::try_from(x86_code.len()).expect("fixture code fits u32"),
                 stack_bound_bytes: 0,
                 isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
-                spec_id: *blake3::hash(b"noble-code-bind-fat-x86").as_bytes(),
+                spec_id: fat_spec_id,
                 target_root: X86_ROOT,
                 nld1_bytes: nld1,
             },
@@ -220,7 +221,7 @@ impl CodeBindFixture {
                 size_bytes: A64_ZERO_RET.len() as u32,
                 stack_bound_bytes: 0,
                 isa_profile: NpkgCoreIsaProfile::Aarch64Neon,
-                spec_id: *blake3::hash(b"noble-code-bind-fat-a64").as_bytes(),
+                spec_id: fat_spec_id,
                 target_root: A64_ROOT,
                 nld1_bytes: nld1,
             },
@@ -228,7 +229,7 @@ impl CodeBindFixture {
         let bytes = build_npkg_v3_bytes(&NpkgV3BuildInputs {
             layout: NpkgFatLayoutMode::FatMultiIsa,
             elf_kind: NpkgElfKind::Dyn,
-            spec_id: *blake3::hash(b"noble-code-bind-fat-spec").as_bytes(),
+            spec_id: fat_spec_id,
             contract_id: *blake3::hash(b"noble-code-bind-fat-contract").as_bytes(),
             abi_id: *blake3::hash(b"noble-code-bind-fat-abi").as_bytes(),
             metadata_bytes: br#"{"schema":"npkg-v3-code-bind-fixture-fat/v1"}"#,

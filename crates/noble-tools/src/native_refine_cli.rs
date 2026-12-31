@@ -11,8 +11,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Read as _;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,6 +29,9 @@ use noble_pcc::pcc_elf::NOBLE_TOOLCHAIN_DIR_ENV;
 use noble_pcc::pqc_lms::{decode_hex, encode_hex};
 use noble_pcc_elf_core::tcb_parsers::bytearray_reflect_core::ReflectiveCodeLayout;
 use noble_ssa_ast::{parse_store_world_ssa, LoadWidth, ScalarBinOp, StoreWidth, StoreWorldStmt};
+#[cfg(unix)]
+use noble_store_core::fs_slot::o_nofollow_flag;
+use noble_store_core::fs_slot::{reject_symlink_in_path, verify_existing_dir_no_symlinks};
 use noble_verify_core::lean_kernel_nostd::{
     checkpoint_base_env, derive_delta_meaning_closure_blake3,
     derive_delta_meaning_closure_blake3_reflective, BaseCheckpointRoots, BaseEnvCheckpoint,
@@ -5221,5 +5226,277 @@ pub fn verify_ext6_bytearray_ref_nld1_o1(
         meaning_closure_blake3: encode_hex(&meaning_closure),
         profile_tag,
         step_bound: plan.step_bound(),
+    })
+}
+
+// ============================================================================
+// Compiled-In `NobleCanonicalIsaBase` Pin & Compact Base Closure Guard
+// ============================================================================
+
+/// Schema identifier for sealed [`CanonicalIsaBasePinReport`] verification outputs.
+pub const CANONICAL_ISA_BASE_PIN_REPORT_SCHEMA: &str = "noble-canonical-isa-base-pin-report/v1";
+
+/// Fail-closed error code when any file in the compact `NobleCanonicalIsaBase` transitive
+/// closure is missing, unreadable, non-regular, or differs by even 1 byte from its compiled-in
+/// BLAKE3 source pin.
+pub const E_CANONICAL_ISA_BASE_PIN_MISMATCH: &str = "E_CANONICAL_ISA_BASE_PIN_MISMATCH";
+
+/// Compiled-in BLAKE3 digest of `verification/gpu-lower/proofs/NobleCanonicalIsaBase.lean`.
+pub const PINNED_CANONICAL_ISA_BASE_SOURCE_BLAKE3: &str =
+    "e77da022ef364d44ca62e53e47efb4a643703467b7132fa7be501319ca63a0d4";
+
+/// Compiled-in BLAKE3 digest of `verification/gpu-lower/proofs/NobleCanonicalX86Sem.lean`.
+pub const PINNED_CANONICAL_X86_SEM_SOURCE_BLAKE3: &str =
+    "aa829c6756854e999e8f629679a41e84e540630d5c7e40f6b65247751d156762";
+
+/// Compiled-in BLAKE3 digest of `verification/gpu-lower/proofs/NobleByteArrayReflectSem.lean`.
+pub const PINNED_BYTEARRAY_REFLECT_SEM_SOURCE_BLAKE3: &str =
+    "d076c2fd48eca6803e6a3ce6a7a2dccd619d8fdb0cc73f05bae0047f69af476b";
+
+/// Compiled-in BLAKE3 digest of `verification/gpu-lower/proofs/NobleMemSem.lean`.
+pub const PINNED_NOBLE_MEM_SEM_SOURCE_BLAKE3: &str =
+    "8c8745f8283009171e80b8926a4d80b31d27d22ae0439bc268aedf972e4d0a9e";
+
+/// Compiled-in BLAKE3 digest of `verification/gpu-lower/proofs/X86_64MemSem.lean`.
+pub const PINNED_X86_64_MEM_SEM_SOURCE_BLAKE3: &str =
+    "2944c149709f93f791702f32c3ba8d2eba5fa64b1a58cc45ab56e13a462e1298";
+
+/// Ordered 5-module compact canonical base closure pinned by [`verify_canonical_isa_base_source_pin`].
+pub const CANONICAL_ISA_BASE_CLOSURE_PINS: &[(&str, &str)] = &[
+    (
+        "NobleCanonicalIsaBase.lean",
+        PINNED_CANONICAL_ISA_BASE_SOURCE_BLAKE3,
+    ),
+    (
+        "NobleCanonicalX86Sem.lean",
+        PINNED_CANONICAL_X86_SEM_SOURCE_BLAKE3,
+    ),
+    (
+        "NobleByteArrayReflectSem.lean",
+        PINNED_BYTEARRAY_REFLECT_SEM_SOURCE_BLAKE3,
+    ),
+    ("NobleMemSem.lean", PINNED_NOBLE_MEM_SEM_SOURCE_BLAKE3),
+    ("X86_64MemSem.lean", PINNED_X86_64_MEM_SEM_SOURCE_BLAKE3),
+];
+
+const CANONICAL_ISA_BASE_CLOSURE_DOMAIN: &[u8] = b"noble-canonical-isa-base-closure/v1\0";
+const MAX_CANONICAL_ISA_BASE_FILE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Sealed verification report minted EXCLUSIVELY by [`verify_canonical_isa_base_source_pin`]
+/// (`Serialize` ONLY — ZERO `Deserialize`, ZERO `Default`, ZERO `pub fn new`).
+///
+/// Private fields prevent external forgery (`compile_fail,E0451` / `compile_fail,E0616`):
+///
+/// ```compile_fail,E0451
+/// use std::collections::BTreeMap;
+/// use noble_tools::native_refine_cli::CanonicalIsaBasePinReport;
+/// fn forge() -> CanonicalIsaBasePinReport {
+///     CanonicalIsaBasePinReport {
+///         schema: "noble-canonical-isa-base-pin-report/v1",
+///         admitted: true,
+///         execution_admitted: true,
+///         canonical_isa_base_blake3: String::new(),
+///         closure_blake3: String::new(),
+///         module_count: 5,
+///         total_loc: 0,
+///         module_digests: BTreeMap::new(),
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use noble_tools::native_refine_cli::CanonicalIsaBasePinReport;
+/// fn leak(r: CanonicalIsaBasePinReport) -> usize {
+///     r.total_loc
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CanonicalIsaBasePinReport {
+    schema: &'static str,
+    admitted: bool,
+    execution_admitted: bool,
+    canonical_isa_base_blake3: String,
+    closure_blake3: String,
+    module_count: usize,
+    total_loc: usize,
+    module_digests: BTreeMap<String, String>,
+}
+
+impl CanonicalIsaBasePinReport {
+    pub const fn schema(&self) -> &'static str {
+        self.schema
+    }
+    pub const fn admitted(&self) -> bool {
+        self.admitted
+    }
+    pub const fn execution_admitted(&self) -> bool {
+        self.execution_admitted
+    }
+    pub fn canonical_isa_base_blake3(&self) -> &str {
+        self.canonical_isa_base_blake3.as_str()
+    }
+    pub fn closure_blake3(&self) -> &str {
+        self.closure_blake3.as_str()
+    }
+    pub const fn module_count(&self) -> usize {
+        self.module_count
+    }
+    pub const fn total_loc(&self) -> usize {
+        self.total_loc
+    }
+    pub fn module_digests(&self) -> &BTreeMap<String, String> {
+        &self.module_digests
+    }
+}
+
+fn read_canonical_base_file_nofollow(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, WitnessCheckError> {
+    reject_symlink_in_path(path, false).map_err(|e| {
+        werr(
+            E_CANONICAL_ISA_BASE_PIN_MISMATCH,
+            format!("symlink forbidden for canonical base module `{label}`: {e}"),
+        )
+    })?;
+    let lmeta = fs::symlink_metadata(path).map_err(|e| {
+        werr(
+            E_CANONICAL_ISA_BASE_PIN_MISMATCH,
+            format!("failed lstat for canonical base module `{label}`: {e}"),
+        )
+    })?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+        return Err(werr(
+            E_CANONICAL_ISA_BASE_PIN_MISMATCH,
+            format!("canonical base module `{label}` must be a non-symlink regular file"),
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(o_nofollow_flag());
+    }
+    let file = opts.open(path).map_err(|e| {
+        werr(
+            E_CANONICAL_ISA_BASE_PIN_MISMATCH,
+            format!("failed opening canonical base module `{label}` with O_NOFOLLOW: {e}"),
+        )
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        werr(
+            E_CANONICAL_ISA_BASE_PIN_MISMATCH,
+            format!("fstat failed for canonical base module `{label}`: {e}"),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(werr(
+            E_CANONICAL_ISA_BASE_PIN_MISMATCH,
+            format!("canonical base module `{label}` is not a regular file"),
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(werr(
+            E_CANONICAL_ISA_BASE_PIN_MISMATCH,
+            format!("canonical base module `{label}` exceeds {max_bytes}-byte cap"),
+        ));
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit).read_to_end(&mut buf).map_err(|e| {
+        werr(
+            E_CANONICAL_ISA_BASE_PIN_MISMATCH,
+            format!("failed reading canonical base module `{label}`: {e}"),
+        )
+    })?;
+    if buf.len() > max_bytes {
+        return Err(werr(
+            E_CANONICAL_ISA_BASE_PIN_MISMATCH,
+            format!("canonical base module `{label}` exceeds {max_bytes}-byte cap"),
+        ));
+    }
+    Ok(buf)
+}
+
+/// Verify the exact compiled-in BLAKE3 source pins across all 5 modules of the compact
+/// `NobleCanonicalIsaBase` transitive closure (`NobleCanonicalIsaBase.lean`,
+/// `NobleCanonicalX86Sem.lean`, `NobleByteArrayReflectSem.lean`, `NobleMemSem.lean`,
+/// `X86_64MemSem.lean`) under `proofs_dir`.
+///
+/// Fails closed with [`E_CANONICAL_ISA_BASE_PIN_MISMATCH`] on any missing file, symlink component,
+/// non-regular path, size overflow, invalid UTF-8, or 1-byte source tamper. Always reports
+/// `admitted: false, execution_admitted: false`.
+pub fn verify_canonical_isa_base_source_pin(
+    proofs_dir: &Path,
+) -> Result<CanonicalIsaBasePinReport, WitnessCheckError> {
+    verify_existing_dir_no_symlinks(proofs_dir).map_err(|e| {
+        werr(
+            E_CANONICAL_ISA_BASE_PIN_MISMATCH,
+            format!(
+                "canonical base proofs_dir `{}` rejected (symlink/non-dir): {e}",
+                proofs_dir.display()
+            ),
+        )
+    })?;
+    let dir_lmeta = fs::symlink_metadata(proofs_dir).map_err(|e| {
+        werr(
+            E_CANONICAL_ISA_BASE_PIN_MISMATCH,
+            format!("failed lstat for proofs_dir `{}`: {e}", proofs_dir.display()),
+        )
+    })?;
+    if dir_lmeta.file_type().is_symlink() || !dir_lmeta.is_dir() {
+        return Err(werr(
+            E_CANONICAL_ISA_BASE_PIN_MISMATCH,
+            format!("proofs_dir `{}` must be a non-symlink directory", proofs_dir.display()),
+        ));
+    }
+
+    let mut closure_hasher = blake3::Hasher::new();
+    closure_hasher.update(CANONICAL_ISA_BASE_CLOSURE_DOMAIN);
+    let mut module_digests: BTreeMap<String, String> = BTreeMap::new();
+    let mut total_loc: usize = 0;
+
+    for &(module_file, expected_blake3) in CANONICAL_ISA_BASE_CLOSURE_PINS {
+        let full_path = proofs_dir.join(module_file);
+        let bytes = read_canonical_base_file_nofollow(
+            &full_path,
+            MAX_CANONICAL_ISA_BASE_FILE_BYTES,
+            module_file,
+        )?;
+        let actual_blake3 = encode_hex(blake3::hash(&bytes).as_bytes());
+        if actual_blake3 != expected_blake3 {
+            return Err(werr(
+                E_CANONICAL_ISA_BASE_PIN_MISMATCH,
+                format!(
+                    "canonical base module `{module_file}` BLAKE3 `{actual_blake3}` != \
+                     compiled-in pin `{expected_blake3}`"
+                ),
+            ));
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|e| {
+            werr(
+                E_CANONICAL_ISA_BASE_PIN_MISMATCH,
+                format!("canonical base module `{module_file}` is not valid UTF-8: {e}"),
+            )
+        })?;
+        total_loc = total_loc.saturating_add(text.lines().count());
+        closure_hasher.update(module_file.as_bytes());
+        closure_hasher.update(&[0u8]);
+        closure_hasher.update(actual_blake3.as_bytes());
+        closure_hasher.update(&[0u8]);
+        module_digests.insert(module_file.to_string(), actual_blake3);
+    }
+
+    let closure_blake3 = encode_hex(closure_hasher.finalize().as_bytes());
+    Ok(CanonicalIsaBasePinReport {
+        schema: CANONICAL_ISA_BASE_PIN_REPORT_SCHEMA,
+        admitted: false,
+        execution_admitted: false,
+        canonical_isa_base_blake3: PINNED_CANONICAL_ISA_BASE_SOURCE_BLAKE3.to_string(),
+        closure_blake3,
+        module_count: CANONICAL_ISA_BASE_CLOSURE_PINS.len(),
+        total_loc,
+        module_digests,
     })
 }

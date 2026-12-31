@@ -655,6 +655,7 @@ impl FrozenFoundrySpec {
             h.update(&[match code_layout {
                 ByteListLayout::FlatU8 => 0u8,
                 ByteListLayout::ChunkedListU8 => 1u8,
+                ByteListLayout::Blake3ByteArrayRef => 2u8,
             }]);
             h.update(meaning_closure_blake3);
         }

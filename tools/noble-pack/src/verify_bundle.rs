@@ -2903,6 +2903,7 @@ fn parse_policy_code_layout(raw: &str) -> Result<ByteListLayout, String> {
     match raw {
         "flat_u8" => Ok(ByteListLayout::FlatU8),
         "chunked_list_u8" => Ok(ByteListLayout::ChunkedListU8),
+        "blake3_bytearray_ref" => Ok(ByteListLayout::Blake3ByteArrayRef),
         other => Err(format!(
             "[FAIL] E_BUNDLE_POLICY_LAYOUT: unsupported code_layout `{other}`"
         )),

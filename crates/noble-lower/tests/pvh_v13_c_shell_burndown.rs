@@ -17,10 +17,17 @@
 //!    v1.2.0 13-slot -> v1.3.0 3-slot (`run_build_unikernel_v13_burndown`), proving strict
 //!    monotonic drops in `unverified_c_text_bytes` and `pf_x_non_nssa_text_bytes` with ZERO
 //!    dead legacy kernels in `.text.noble_verified` and honest separation of
-//!    `pcc_verified_text_bytes` (`0` for `embedded_default()`) vs `nssa_lowered_text_bytes`.
-//! 3. Proves fail-closed negative controls & live C-shell backpressure:
-//!    - Wrong BLAKE3 on explicit `.so` -> `E_UNIKERNEL_TEXT_HASH_MISMATCH`
-//!    - Invalid/forged Option B PCC receipt -> `E_UNIKERNEL_PCC_RECEIPT_INVALID`
+//!    `pcc_verified_text_bytes` (`0` unconditionally in untrusted `noble-lower`) vs
+//!    `nssa_lowered_text_bytes`.
+//! 3. Programmatically parses `verification/gpu-lower/proofs/NoblePvhV13ByteProof.lean` chunks
+//!    (`virtio_c0..c39`, `net_proto_c0..c74`, `kv_resp_exec_c0..c101`) and `ByteArrayRef`
+//!    commitments directly from `.lean` source and verifies 100% byte-for-byte equality with
+//!    compiled `.text` (`25,740 B` total). Note the honest Lean proof scope: machine-byte decode
+//!    + partial-correctness stack/frame ABI across all 5,773 instructions + 8 concrete early-exit
+//!    and layout behavioral traces (not full `.nssa`-to-bytes functional refinement).
+//! 4. Proves fail-closed negative controls & live C-shell backpressure:
+//!    - Wrong BLAKE3 / 1-bit `.text` tamper on explicit `.so` -> `E_UNIKERNEL_TEXT_HASH_MISMATCH`
+//!    - 1-byte mutation of parsed Lean bytes -> byte + `PCC_TEXT_DOMAIN` + raw BLAKE3 mismatch
 //!    - `TamperV13NetProto` / `TamperV13VirtioDispatch` / `TamperV13KvRespExec` RX tamper checks
 //!    - `StubV13Kernels` live stub ablation + `llvm-nm`/`llvm-objdump` symbol & call audit proving
 //!      ZERO replaced C fallback symbols remain and 100% of symbols in `.text.noble_verified` are
@@ -1952,7 +1959,14 @@ fn pvh_v13_burndown_shrinks_equal_o2_unverified_text_and_eliminates_c_fallbacks(
         let ref_count = dis_text.matches(&needle).count();
         assert!(
             ref_count >= 2,
-            "DEAD KERNEL VIOLATION: `.text.noble_verified` symbol `{name}` ({needle}) referenced only {ref_count} time(s) in `.text` (expected >= 2: BLAKE3 check + live kernel registration)!"
+            concat!(
+                "DEAD KERNEL VIOLATION: `.text.noble_verified` symbol `{name}` ({needle}) ",
+                "referenced only {ref_count} time(s) in `.text` ",
+                "(expected >= 2: BLAKE3 check + live kernel registration)!"
+            ),
+            name = name,
+            needle = needle,
+            ref_count = ref_count,
         );
     }
 
@@ -1986,28 +2000,6 @@ fn pvh_v13_burndown_shrinks_equal_o2_unverified_text_and_eliminates_c_fallbacks(
     )
     .expect_err("wrong BLAKE3 MUST fail closed");
     assert_eq!(bad_err.code, "E_UNIKERNEL_TEXT_HASH_MISMATCH");
-
-    // 3b. Fail-closed negative control: unverified/mismatched Option B PCC receipt rejected
-    let fake_receipt = dir.join("forged_pcc_receipt.json");
-    std::fs::write(
-        &fake_receipt,
-        r#"{"status":"unverified","independent_kernel_verified":false,"text_blake3":"0000"}"#,
-    )
-    .expect("write forged receipt");
-    let mut bad_rec_spec = PvhV13BurndownBuildSpec::embedded_default();
-    bad_rec_spec.os_pvh_net_proto_pcc_receipt_path = Some(fake_receipt);
-    let bad_rec_err = run_build_unikernel_v13_burndown(
-        &build_base_args(
-            &dir,
-            dir.join("pvh_v13_bad_receipt.elf"),
-            UnikernelDiagnosticMode::Normal,
-            clang.clone(),
-            lld.clone(),
-        ),
-        &bad_rec_spec,
-    )
-    .expect_err("forged Option B PCC receipt MUST fail closed");
-    assert_eq!(bad_rec_err.code, "E_UNIKERNEL_PCC_RECEIPT_INVALID");
 
     // 4. Fail-closed tamper negative control 2: RX page tamper modes mutate exact 3-slot RX bytes
     for (tag, mode) in [
@@ -2131,6 +2123,414 @@ fn pvh_v13_burndown_shrinks_equal_o2_unverified_text_and_eliminates_c_fallbacks(
             !found,
             "ZERO-FALLBACK VIOLATION: replaced C symbol `{sym}` still present in v1.3.0 ELF!"
         );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const NOBLE_PVH_V13_BYTE_PROOF_BLAKE3: &str =
+    "e2269dc2efde609e35e6229d528671a1277556281846203c9ef155a1f0d1e07e";
+const EXPECTED_VIRTIO_DISPATCH_PCC_TEXT_BLAKE3: &str =
+    "e16eef6a11eb485a6a4c0ac463e0677425fa7134c8db2ae31a07f66c1e3476a9";
+const EXPECTED_NET_PROTO_PCC_TEXT_BLAKE3: &str =
+    "3b10d8900f891b7481c8f82505174d92dabd2505bf0b27fc69884e7c9778afc5";
+const EXPECTED_KV_RESP_EXEC_PCC_TEXT_BLAKE3: &str =
+    "a5e34da0bdc4189ceba11d342c9caf9fd12034d7704844201dfd2526e7cf4745";
+
+#[derive(Clone, Copy)]
+enum V13KernelSlot {
+    VirtioDispatch,
+    NetProto,
+    KvRespExec,
+}
+
+fn parse_lean_chunk_bytes(lean_src: &str, prefix: &str, chunk_count: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for idx in 0..chunk_count {
+        let header = format!("private def {prefix}_c{idx} : List UInt8 := [");
+        let mut matches = lean_src.match_indices(&header);
+        let (start, _) = matches
+            .next()
+            .unwrap_or_else(|| panic!("missing Lean chunk header `{header}`"));
+        assert!(
+            matches.next().is_none(),
+            "duplicate Lean chunk header `{header}`"
+        );
+        let body_start = start + header.len();
+        let body_end = lean_src[body_start..]
+            .find(']')
+            .unwrap_or_else(|| panic!("unterminated Lean chunk `{prefix}_c{idx}`"))
+            + body_start;
+        let body = &lean_src[body_start..body_end];
+        let mut chunk_bytes = 0usize;
+        for raw_tok in body.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+            let tok = raw_tok.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            let hex = tok.strip_prefix("0x").unwrap_or_else(|| {
+                panic!("unexpected non-hex token `{tok}` in Lean chunk `{prefix}_c{idx}`")
+            });
+            assert_eq!(
+                hex.len(),
+                2,
+                "expected 2-digit hex byte literal `{tok}` in `{prefix}_c{idx}`"
+            );
+            let b = u8::from_str_radix(hex, 16)
+                .unwrap_or_else(|e| panic!("invalid hex byte `{tok}` in `{prefix}_c{idx}`: {e}"));
+            out.push(b);
+            chunk_bytes += 1;
+        }
+        assert!(chunk_bytes > 0, "empty Lean chunk `{prefix}_c{idx}`");
+    }
+    let extra_header = format!("private def {prefix}_c{chunk_count} : List UInt8 := [");
+    assert!(
+        !lean_src.contains(&extra_header),
+        "unexpected extra Lean chunk `{extra_header}` beyond expected count {chunk_count}"
+    );
+    out
+}
+
+fn parse_lean_byte_array_ref(lean_src: &str, def_name: &str) -> (usize, String) {
+    let header = format!("def {def_name} : ByteArrayRef :=");
+    let mut matches = lean_src.match_indices(&header);
+    let (start, _) = matches
+        .next()
+        .unwrap_or_else(|| panic!("missing Lean ByteArrayRef `{header}`"));
+    assert!(
+        matches.next().is_none(),
+        "duplicate Lean ByteArrayRef `{header}`"
+    );
+    let tail = &lean_src[start + header.len()..];
+    let mk_pos = tail
+        .find("ByteArrayRef.mk ")
+        .unwrap_or_else(|| panic!("missing `ByteArrayRef.mk` in `{def_name}`"));
+    let after_mk = tail[mk_pos + "ByteArrayRef.mk ".len()..].trim_start();
+    let quote_pos = after_mk
+        .find('"')
+        .unwrap_or_else(|| panic!("missing opening quote in `{def_name}`"));
+    let len_str = after_mk[..quote_pos].trim();
+    let len = len_str
+        .parse::<usize>()
+        .unwrap_or_else(|e| panic!("invalid ByteArrayRef len `{len_str}` in `{def_name}`: {e}"));
+    let rest = &after_mk[quote_pos + 1..];
+    let end_quote = rest
+        .find('"')
+        .unwrap_or_else(|| panic!("missing closing quote in `{def_name}`"));
+    let digest = rest[..end_quote].to_string();
+    assert_eq!(
+        digest.len(),
+        64,
+        "expected 64-char BLAKE3 hex in `{def_name}`, got `{digest}`"
+    );
+    (len, digest)
+}
+
+/// Programmatically parses `NoblePvhV13ByteProof.lean` chunks (`virtio_c0..c39`,
+/// `net_proto_c0..c74`, `kv_resp_exec_c0..c101`) and `ByteArrayRef` commitments directly
+/// from the `.lean` source and verifies 100% byte-for-byte equality against compiled
+/// `noble-lower` `.text` (`25,740 B` total), honest `pcc_verified_text_bytes == 0` reporting
+/// in untrusted `noble-lower`, and fail-closed 1-bit tamper rejection.
+///
+/// Honest Lean proof scope of `NoblePvhV13ByteProof.lean`: machine-byte decode +
+/// partial-correctness System V stack/frame ABI (`rsp`, `retPc`, `peakStack`,
+/// `memFramePreserved`) across all 5,773 instructions (`25,740 B`) + 8 concrete early-exit
+/// and layout behavioral traces (with callee-saved `rbx..r15` preservation proved on those
+/// 8 traces) — NOT full `.nssa`-to-bytes functional refinement.
+#[test]
+fn pvh_v13_lean_byte_chunks_match_compiled_text_and_reject_tamper() {
+    let (clang, lld) = find_clang_and_lld();
+    let proof_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../verification/gpu-lower/proofs/NoblePvhV13ByteProof.lean");
+    let proof_bytes = std::fs::read(&proof_path).expect("read NoblePvhV13ByteProof.lean");
+    let proof_b3 = blake3::hash(&proof_bytes).to_hex().to_string();
+    assert_eq!(
+        proof_b3, NOBLE_PVH_V13_BYTE_PROOF_BLAKE3,
+        "NoblePvhV13ByteProof.lean BLAKE3 must match triple-kernel-verified proof digest"
+    );
+    let lean_src =
+        String::from_utf8(proof_bytes).expect("NoblePvhV13ByteProof.lean must be valid UTF-8");
+
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let virtio_art = compile_store_world_regalloc(
+        &parse_store_world_ssa(
+            include_str!("../../../kernels/os/os_pvh_virtio_dispatch.nssa"),
+            &reg,
+        )
+        .expect("parse os_pvh_virtio_dispatch"),
+    )
+    .expect("compile os_pvh_virtio_dispatch");
+    let net_art = compile_store_world_regalloc(
+        &parse_store_world_ssa(
+            include_str!("../../../kernels/os/os_pvh_net_proto.nssa"),
+            &reg,
+        )
+        .expect("parse os_pvh_net_proto"),
+    )
+    .expect("compile os_pvh_net_proto");
+    let kv_art = compile_store_world_regalloc(
+        &parse_store_world_ssa(
+            include_str!("../../../kernels/os/os_pvh_kv_resp_exec.nssa"),
+            &reg,
+        )
+        .expect("parse os_pvh_kv_resp_exec"),
+    )
+    .expect("compile os_pvh_kv_resp_exec");
+
+    assert_eq!(virtio_art.text_bytes.len(), 4_617);
+    assert_eq!(net_art.text_bytes.len(), 8_952);
+    assert_eq!(kv_art.text_bytes.len(), 12_171);
+    assert_eq!(
+        virtio_art.text_bytes.len() + net_art.text_bytes.len() + kv_art.text_bytes.len(),
+        25_740
+    );
+
+    // 1. Programmatically parse all 3 kernels' chunks & ByteArrayRef commitments from .lean source
+    //    and assert 100% byte-for-byte equality + exact PCC_TEXT_DOMAIN & raw BLAKE3 equality!
+    let parsed_virtio = parse_lean_chunk_bytes(&lean_src, "virtio", 40);
+    let parsed_net = parse_lean_chunk_bytes(&lean_src, "net_proto", 75);
+    let parsed_kv = parse_lean_chunk_bytes(&lean_src, "kv_resp_exec", 102);
+
+    assert_eq!(
+        parsed_virtio, virtio_art.text_bytes,
+        "parsed Lean virtio_c0..c39 must match compiled os_pvh_virtio_dispatch .text byte-for-byte"
+    );
+    assert_eq!(
+        parsed_net, net_art.text_bytes,
+        "parsed Lean net_proto_c0..c74 must match compiled os_pvh_net_proto .text byte-for-byte"
+    );
+    assert_eq!(
+        parsed_kv, kv_art.text_bytes,
+        "parsed Lean kv_resp_exec_c0..c101 must match compiled os_pvh_kv_resp_exec .text"
+    );
+    assert_eq!(
+        parsed_virtio.len() + parsed_net.len() + parsed_kv.len(),
+        25_740
+    );
+
+    let (virtio_pcc_ref_len, virtio_pcc_ref_hex) =
+        parse_lean_byte_array_ref(&lean_src, "virtio_pcc_text_ref");
+    let (virtio_raw_ref_len, virtio_raw_ref_hex) =
+        parse_lean_byte_array_ref(&lean_src, "virtio_raw_ref");
+    let (net_pcc_ref_len, net_pcc_ref_hex) =
+        parse_lean_byte_array_ref(&lean_src, "net_proto_pcc_text_ref");
+    let (net_raw_ref_len, net_raw_ref_hex) =
+        parse_lean_byte_array_ref(&lean_src, "net_proto_raw_ref");
+    let (kv_pcc_ref_len, kv_pcc_ref_hex) =
+        parse_lean_byte_array_ref(&lean_src, "kv_resp_exec_pcc_text_ref");
+    let (kv_raw_ref_len, kv_raw_ref_hex) =
+        parse_lean_byte_array_ref(&lean_src, "kv_resp_exec_raw_ref");
+
+    let virtio_b3 = blake3_domain(PCC_TEXT_DOMAIN, &virtio_art.text_bytes);
+    let net_b3 = blake3_domain(PCC_TEXT_DOMAIN, &net_art.text_bytes);
+    let kv_b3 = blake3_domain(PCC_TEXT_DOMAIN, &kv_art.text_bytes);
+    let virtio_raw_b3 = blake3::hash(&virtio_art.text_bytes).to_hex().to_string();
+    let net_raw_b3 = blake3::hash(&net_art.text_bytes).to_hex().to_string();
+    let kv_raw_b3 = blake3::hash(&kv_art.text_bytes).to_hex().to_string();
+
+    assert_eq!(virtio_b3, EXPECTED_VIRTIO_DISPATCH_PCC_TEXT_BLAKE3);
+    assert_eq!(net_b3, EXPECTED_NET_PROTO_PCC_TEXT_BLAKE3);
+    assert_eq!(kv_b3, EXPECTED_KV_RESP_EXEC_PCC_TEXT_BLAKE3);
+
+    assert_eq!(virtio_pcc_ref_len, 4_617);
+    assert_eq!(virtio_pcc_ref_hex, virtio_b3);
+    assert_eq!(virtio_raw_ref_len, 4_617);
+    assert_eq!(virtio_raw_ref_hex, virtio_raw_b3);
+
+    assert_eq!(net_pcc_ref_len, 8_952);
+    assert_eq!(net_pcc_ref_hex, net_b3);
+    assert_eq!(net_raw_ref_len, 8_952);
+    assert_eq!(net_raw_ref_hex, net_raw_b3);
+
+    assert_eq!(kv_pcc_ref_len, 12_171);
+    assert_eq!(kv_pcc_ref_hex, kv_b3);
+    assert_eq!(kv_raw_ref_len, 12_171);
+    assert_eq!(kv_raw_ref_hex, kv_raw_b3);
+
+    // 2. Mutating 1 byte in any kernel's parsed Lean bytes triggers byte + hash mismatch!
+    for (label, parsed, compiled, pcc_ref, raw_ref) in [
+        (
+            "virtio_dispatch",
+            &parsed_virtio,
+            &virtio_art.text_bytes,
+            &virtio_pcc_ref_hex,
+            &virtio_raw_ref_hex,
+        ),
+        (
+            "net_proto",
+            &parsed_net,
+            &net_art.text_bytes,
+            &net_pcc_ref_hex,
+            &net_raw_ref_hex,
+        ),
+        (
+            "kv_resp_exec",
+            &parsed_kv,
+            &kv_art.text_bytes,
+            &kv_pcc_ref_hex,
+            &kv_raw_ref_hex,
+        ),
+    ] {
+        let mut mutated = parsed.clone();
+        mutated[0] ^= 0x01;
+        assert_ne!(
+            mutated.as_slice(),
+            compiled.as_slice(),
+            "{label}: 1-bit mutated Lean bytes must not match compiled .text"
+        );
+        assert_ne!(
+            blake3_domain(PCC_TEXT_DOMAIN, &mutated),
+            *pcc_ref,
+            "{label}: 1-bit mutated Lean bytes must fail PCC_TEXT_DOMAIN ref"
+        );
+        assert_ne!(
+            blake3::hash(&mutated).to_hex().to_string(),
+            *raw_ref,
+            "{label}: 1-bit mutated Lean bytes must fail raw BLAKE3 ref"
+        );
+    }
+
+    let dir =
+        std::env::temp_dir().join(format!("noble_pvh_v14_lean_chunks_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir temp dir");
+
+    let virtio_so_path = dir.join("os_pvh_virtio_dispatch.so");
+    let net_so_path = dir.join("os_pvh_net_proto.so");
+    let kv_so_path = dir.join("os_pvh_kv_resp_exec.so");
+    std::fs::write(
+        &virtio_so_path,
+        package_linked_pic_elf64_so(
+            DEFAULT_OS_PVH_VIRTIO_DISPATCH_FN,
+            &virtio_art.text_bytes,
+            &[],
+        )
+        .expect("package virtio .so"),
+    )
+    .expect("write virtio .so");
+    std::fs::write(
+        &net_so_path,
+        package_linked_pic_elf64_so(DEFAULT_OS_PVH_NET_PROTO_FN, &net_art.text_bytes, &[])
+            .expect("package net_proto .so"),
+    )
+    .expect("write net_proto .so");
+    std::fs::write(
+        &kv_so_path,
+        package_linked_pic_elf64_so(DEFAULT_OS_PVH_KV_RESP_EXEC_FN, &kv_art.text_bytes, &[])
+            .expect("package kv_resp_exec .so"),
+    )
+    .expect("write kv_resp_exec .so");
+
+    // 3. Honest accounting in untrusted `noble-lower`: BOTH embedded_default() AND caller-pinned
+    //    `.so` builds unconditionally report `pcc_verified_text_bytes == 0` (with
+    //    `nssa_lowered_text_bytes == 25_740` and `wx_segments_count == 0`).
+    let embedded = run_build_unikernel_v13_burndown(
+        &build_base_args(
+            &dir,
+            dir.join("pvh_v14_embedded.elf"),
+            UnikernelDiagnosticMode::Normal,
+            clang.clone(),
+            lld.clone(),
+        ),
+        &PvhV13BurndownBuildSpec::embedded_default(),
+    )
+    .expect("embedded baseline build");
+    assert_eq!(embedded.pcc_verified_text_bytes, 0);
+    assert_eq!(embedded.nssa_lowered_text_bytes, 25_740);
+    assert_eq!(
+        embedded.pf_x_unproved_text_bytes,
+        embedded.pf_x_total_filesz_bytes
+    );
+    assert_eq!(embedded.base.elf_audit.wx_segments_count, 0);
+
+    let pinned_spec = PvhV13BurndownBuildSpec {
+        os_pvh_net_proto_pcc_path: Some(net_so_path.clone()),
+        os_pvh_net_proto_expected_blake3: Some(net_b3.clone()),
+        os_pvh_net_proto_fn_name: DEFAULT_OS_PVH_NET_PROTO_FN.to_string(),
+        os_pvh_virtio_dispatch_pcc_path: Some(virtio_so_path.clone()),
+        os_pvh_virtio_dispatch_expected_blake3: Some(virtio_b3.clone()),
+        os_pvh_virtio_dispatch_fn_name: DEFAULT_OS_PVH_VIRTIO_DISPATCH_FN.to_string(),
+        os_pvh_kv_resp_exec_pcc_path: Some(kv_so_path.clone()),
+        os_pvh_kv_resp_exec_expected_blake3: Some(kv_b3.clone()),
+        os_pvh_kv_resp_exec_fn_name: DEFAULT_OS_PVH_KV_RESP_EXEC_FN.to_string(),
+    };
+    let pinned = run_build_unikernel_v13_burndown(
+        &build_base_args(
+            &dir,
+            dir.join("pvh_v14_pinned.elf"),
+            UnikernelDiagnosticMode::Normal,
+            clang.clone(),
+            lld.clone(),
+        ),
+        &pinned_spec,
+    )
+    .expect("caller-pinned .so build must succeed");
+
+    assert_eq!(pinned.nssa_lowered_text_bytes, 25_740);
+    assert_eq!(
+        pinned.pcc_verified_text_bytes, 0,
+        "untrusted noble-lower MUST unconditionally report pcc_verified_text_bytes == 0"
+    );
+    assert_eq!(pinned.os_pvh_virtio_dispatch_text_len, 4_617);
+    assert_eq!(pinned.os_pvh_net_proto_text_len, 8_952);
+    assert_eq!(pinned.os_pvh_kv_resp_exec_text_len, 12_171);
+    assert_eq!(
+        pinned.pf_x_unproved_text_bytes,
+        pinned.pf_x_total_filesz_bytes
+    );
+    assert_eq!(pinned.base.elf_audit.wx_segments_count, 0);
+
+    // 4. Fail-closed negative controls: 1-bit tamper in ANY of the 3 kernel `.so` payloads ->
+    //    E_UNIKERNEL_TEXT_HASH_MISMATCH.
+    for (slot, label, fn_name, orig_bytes) in [
+        (
+            V13KernelSlot::VirtioDispatch,
+            "virtio_dispatch",
+            DEFAULT_OS_PVH_VIRTIO_DISPATCH_FN,
+            &virtio_art.text_bytes,
+        ),
+        (
+            V13KernelSlot::NetProto,
+            "net_proto",
+            DEFAULT_OS_PVH_NET_PROTO_FN,
+            &net_art.text_bytes,
+        ),
+        (
+            V13KernelSlot::KvRespExec,
+            "kv_resp_exec",
+            DEFAULT_OS_PVH_KV_RESP_EXEC_FN,
+            &kv_art.text_bytes,
+        ),
+    ] {
+        let mut tampered_bytes = orig_bytes.clone();
+        tampered_bytes[0] ^= 0x01;
+        let bad_so = dir.join(format!("tampered_{label}.so"));
+        std::fs::write(
+            &bad_so,
+            package_linked_pic_elf64_so(fn_name, &tampered_bytes, &[])
+                .expect("package tampered .so"),
+        )
+        .expect("write tampered .so");
+        let mut bad_spec = pinned_spec.clone();
+        match slot {
+            V13KernelSlot::VirtioDispatch => {
+                bad_spec.os_pvh_virtio_dispatch_pcc_path = Some(bad_so)
+            }
+            V13KernelSlot::NetProto => bad_spec.os_pvh_net_proto_pcc_path = Some(bad_so),
+            V13KernelSlot::KvRespExec => bad_spec.os_pvh_kv_resp_exec_pcc_path = Some(bad_so),
+        }
+        let err = run_build_unikernel_v13_burndown(
+            &build_base_args(
+                &dir,
+                dir.join(format!("pvh_v14_bad_so_{label}.elf")),
+                UnikernelDiagnosticMode::Normal,
+                clang.clone(),
+                lld.clone(),
+            ),
+            &bad_spec,
+        )
+        .expect_err("1-bit tampered kernel payload MUST fail closed");
+        assert_eq!(err.code, "E_UNIKERNEL_TEXT_HASH_MISMATCH");
     }
 
     let _ = std::fs::remove_dir_all(&dir);

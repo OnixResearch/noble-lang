@@ -68,7 +68,10 @@ use noble_verify_core::lean_kernel_nostd::{
     DeltaCodeBinding, DeltaVerifyPolicy, KernelCheckLimits,
 };
 use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
-use noble_verify_core::npkg_v3_core::{NpkgV3AdmissionPolicy, NpkgV3Admitted, NpkgV3Auth};
+use noble_verify_core::npkg_v3_core::{
+    verify_npkg_v3_and_admit_integrity_only, NpkgV3AdmissionPolicy, NpkgV3Admitted, NpkgV3Auth,
+    ProofSemanticsClass,
+};
 use noble_verify_core::option_b_dag::{ByteListLayout, OptionBNoStdExprAst};
 use noble_verify_core::ports::NoStdLeanKernel;
 use noble_verify_core::pqc_lms::encode_hex;
@@ -150,7 +153,6 @@ const NLD1_PAYLOAD_DOMAIN: &str = "noble-lean-delta-export/v1";
 
 const EVOLVE_CODE_CHUNK_BYTES: usize = 16;
 const EVOLVE_CODE_DEF: &str = EVOLVE_CHUNKED_CODE_DEF;
-const EVOLVE_TARGET_ROOT: &str = EVOLVE_CHUNKED_TARGET_ROOT;
 const EVOLVE_BASE_MAX_IN: u32 = 31;
 const EVOLVE_BASE_MAX_IE: u32 = 123;
 const EVOLVE_IE_CHUNKED_U8_TY: u32 = 88;
@@ -3508,7 +3510,7 @@ struct CandidateAdmissionParams<'a> {
     spec_id: [u8; 32],
     contract_id: [u8; 32],
     abi_id: [u8; 32],
-    base_env: &'a EvolveCodeBindBaseEnv,
+    bref_base_env: &'a EvolveByteArrayRefBaseEnv,
     isa_profile: NpkgCoreIsaProfile,
     latency_ns_per_call: f64,
     prove_admitted: bool,
@@ -3742,7 +3744,7 @@ fn package_and_admit_candidate_npkg_v3(
         spec_id,
         contract_id,
         abi_id,
-        base_env,
+        bref_base_env,
         isa_profile,
         latency_ns_per_call,
         prove_admitted,
@@ -3755,7 +3757,7 @@ fn package_and_admit_candidate_npkg_v3(
 
     // 1. Universal O(1) ByteArrayRef code-binding delta generation & live NoStdLeanKernel replay
     //    (< 500 CIC steps, < 0.3 ms regardless of binary size up to 16 MiB!).
-    let (_bref_nld1, bytearray_ref_report) = verify_code_bytes_bytearray_ref_o1(text_bytes)?;
+    let (bref_nld1, bytearray_ref_report) = verify_code_bytes_bytearray_ref_o1(text_bytes)?;
 
     let built_elf = build_elf64_shared_object(
         &[ElfKernelInput {
@@ -3782,8 +3784,8 @@ fn package_and_admit_candidate_npkg_v3(
     // 2. When `--prove-admitted` is requested, ONLY a genuine compiled-in-pinned Lean 4.35
     //    behavioral refinement proof (`Ext6` / `Ext5`) with a Lean-proved static `step_bound`
     //    replayed through Gate 17 may construct `AdmittedParetoCandidate` (`ProofAdmitted`).
-    //    `NobleEvolveAutoCodeBoundChunked` (`Eq xs xs`) is PERMANENTLY FORBIDDEN from ever
-    //    constructing `ProofAdmitted`!
+    //    `NobleEvolveAuto.*` (`Eq xs xs` / `ByteArrayRef` reflexivity) is PERMANENTLY FORBIDDEN
+    //    from ever constructing `ProofAdmitted`!
     if *prove_admitted {
         if let Some(proof_admitted) = try_behavioral_proof_admitted_candidate(
             params,
@@ -3797,11 +3799,11 @@ fn package_and_admit_candidate_npkg_v3(
         }
     }
 
-    // 3. Honest IntegrityAdmitted fallback (`NobleEvolveAutoCodeBoundChunked` code binding ONLY):
+    // 3. Honest IntegrityAdmitted single-payload native `ByteListLayout::Blake3ByteArrayRef`
+    //    Gate-17 packaging (no 8 KiB ChunkedListU8 cap; 148 CIC steps up to 16 MiB!).
     //    NEVER constructs `AdmittedParetoCandidate`, ALWAYS sets `step_bound = u64::MAX` (never
     //    substituting wall-clock `measured_ps` for a proved static bound), and NEVER evicts any
     //    `ProofAdmitted` incumbent.
-    let nld1_bytes = encode_chunked_code_binding_nld1(&base_env.checkpoint, text_bytes)?;
     let sym = NpkgV3BuildSymbol {
         name: &cand.artifact.fn_name,
         exec_offset: 0,
@@ -3809,8 +3811,8 @@ fn package_and_admit_candidate_npkg_v3(
         stack_bound_bytes: stack_u32,
         isa_profile: *isa_profile,
         spec_id: *spec_id,
-        target_root: EVOLVE_TARGET_ROOT,
-        nld1_bytes: &nld1_bytes,
+        target_root: EVOLVE_BYTEARRAY_REF_TARGET_ROOT,
+        nld1_bytes: &bref_nld1,
     };
     let npkg_bytes = build_npkg_v3_bytes(&NpkgV3BuildInputs {
         layout: NpkgFatLayoutMode::SingleIsa,
@@ -3832,14 +3834,14 @@ fn package_and_admit_candidate_npkg_v3(
         cand.artifact.fn_name.clone(),
     );
     let mut expected_statements = BTreeMap::new();
-    expected_statements.insert(sym_key.clone(), evolve_expected_stmt());
+    expected_statements.insert(sym_key.clone(), evolve_bytearray_ref_expected_stmt());
     let mut symbol_bindings = BTreeMap::new();
     symbol_bindings.insert(
         sym_key.clone(),
         DeltaCodeBinding {
-            code_def: EVOLVE_CODE_DEF.to_string(),
-            code_layout: ByteListLayout::ChunkedListU8,
-            meaning_closure_blake3: base_env.chunked_meaning_pin,
+            code_def: EVOLVE_BYTEARRAY_REF_CODE_DEF.to_string(),
+            code_layout: ByteListLayout::Blake3ByteArrayRef,
+            meaning_closure_blake3: bref_base_env.bytearray_ref_meaning_pin,
         },
     );
     let mut expected_symbol_spec_ids = BTreeMap::new();
@@ -3851,17 +3853,28 @@ fn package_and_admit_candidate_npkg_v3(
         expected_artifact_blake3: Some(*blake3::hash(&built_elf.elf).as_bytes()),
     };
     let policy = NpkgV3AdmissionPolicy {
-        base_checkpoint: &base_env.checkpoint,
+        base_checkpoint: &bref_base_env.checkpoint,
         expected_symbol_spec_ids: Some(&expected_symbol_spec_ids),
         expected_statements: &expected_statements,
         symbol_bindings: &symbol_bindings,
-        limits: EVOLVE_KERNEL_LIMITS,
+        limits: EVOLVE_BYTEARRAY_REF_KERNEL_LIMITS,
     };
 
-    let (embed_binding, admitted) = verify_npkg_v3_embed_admitted(&npkg_bytes, &auth, &policy)
+    let admitted = verify_npkg_v3_and_admit_integrity_only(&npkg_bytes, &auth, &policy)
         .map_err(|e| format!("E_EVOLVE_GATE17_ADMIT: {}: {}", e.code, e.message))?;
-    if embed_binding.spec_id() != spec_id {
+    if admitted.semantics_class() != ProofSemanticsClass::IntegrityByteBindingOnly {
+        return Err("E_EVOLVE_GATE17_ADMIT: unexpected proof semantics class".to_string());
+    }
+    if admitted.view().structure().spec_id() != spec_id {
         return Err("E_EVOLVE_SPEC_DRIFT: Gate-17 admitted spec_id mismatch".to_string());
+    }
+    for rep in admitted.view().replayed_symbols() {
+        let steps = rep.kernel_report().steps_used();
+        if steps == 0 || steps >= BYTEARRAY_REF_MAX_CIC_STEPS {
+            return Err(format!(
+                "E_EVOLVE_BYTEARRAY_REF_BUDGET: Gate-17 CIC steps {steps} outside 1..{BYTEARRAY_REF_MAX_CIC_STEPS}"
+            ));
+        }
     }
 
     let metrics = ParetoCandidateMetrics {
@@ -3869,9 +3882,12 @@ fn package_and_admit_candidate_npkg_v3(
         ct_level: 0,
         dep_cut_mask: 0,
     };
-    let integrity_cand =
-        IntegrityAdmittedParetoCandidate::from_npkg_v3_admitted(&admitted, &npkg_bytes, metrics)
-            .map_err(|e| format!("E_EVOLVE_PARETO_MINT: {e}"))?;
+    let integrity_cand = IntegrityAdmittedParetoCandidate::from_npkg_v3_integrity_admitted(
+        &admitted,
+        &npkg_bytes,
+        metrics,
+    )
+    .map_err(|e| format!("E_EVOLVE_PARETO_MINT: {e}"))?;
     let pareto_handle = EvolveParetoCandidateHandle::IntegrityAdmitted(integrity_cand);
 
     let npkg_blob = Blake3Hex32::of_bytes(&npkg_bytes);
@@ -3969,7 +3985,7 @@ pub fn run_evolve_engine(config: &EvolveCliConfig) -> Result<EvolvePromotionRece
         bench_vec.arg = bench_len as i64;
     }
 
-    let base_env = evolve_code_bind_base_env()?;
+    let bref_base_env = evolve_bytearray_ref_base_env()?;
     let target_isa_profile = NpkgCoreIsaProfile::X86_64Avx2;
     let target_isa_tag = target_isa_profile.as_str();
 
@@ -4146,14 +4162,14 @@ pub fn run_evolve_engine(config: &EvolveCliConfig) -> Result<EvolvePromotionRece
                 best_profile = label.to_string();
             }
 
-            // Lock 4: O(1) ByteArrayRef + `.npkg` v3 Gate-17 admission
+            // Lock 4: Single-payload O(1) ByteArrayRef `.npkg` v3 Gate-17 admission
             let admitted = package_and_admit_candidate_npkg_v3(&CandidateAdmissionParams {
                 cand,
                 nssa_source: &source,
                 spec_id: spec_id_bytes,
                 contract_id,
                 abi_id,
-                base_env,
+                bref_base_env,
                 isa_profile: target_isa_profile,
                 latency_ns_per_call: latency_ns,
                 prove_admitted: *prove_admitted,
@@ -4673,7 +4689,7 @@ pub fn run_autonomous_synthesis_foundry(
         bench_vec.arg = bench_len as i64;
     }
 
-    let base_env = evolve_code_bind_base_env()?;
+    let bref_base_env = evolve_bytearray_ref_base_env()?;
     let target_isa_profile = NpkgCoreIsaProfile::X86_64Avx2;
     let target_isa_tag = target_isa_profile.as_str();
 
@@ -4848,6 +4864,7 @@ pub fn run_autonomous_synthesis_foundry(
         }
 
         for (src_label, src_nssa, is_external) in &round_sources {
+            let mut candidate_matches_frozen_spec = !*is_external;
             if *is_external {
                 external_candidates_evaluated = external_candidates_evaluated.saturating_add(1);
                 let cand_prog = match parse_store_world_ssa(src_nssa) {
@@ -4903,6 +4920,8 @@ pub fn run_autonomous_synthesis_foundry(
                         continue;
                     }
                 };
+                candidate_matches_frozen_spec =
+                    cand_prog.ssa_blake3() == frozen_prog.ssa_blake3();
                 if let Err(mut cex) = triage_candidate_ast_differential(
                     src_label,
                     &cand_prog,
@@ -5042,16 +5061,21 @@ pub fn run_autonomous_synthesis_foundry(
                     best_profile = full_label.clone();
                 }
 
+                // P1-2 (Audit #2B): External candidates whose canonical alpha-normalized SSA
+                // differs from `frozen_prog` MUST NOT mint `ProofAdmitted` under `frozen_prog`'s
+                // `spec_id` without a relational equivalence proof (`src_nssa ≡ frozen_prog`).
+                // Restrict altered external candidates strictly to `IntegrityAdmitted`.
+                let effective_prove_admitted = *prove_admitted && candidate_matches_frozen_spec;
                 let admitted = package_and_admit_candidate_npkg_v3(&CandidateAdmissionParams {
                     cand,
                     nssa_source: src_nssa,
                     spec_id: spec_id_bytes,
                     contract_id,
                     abi_id,
-                    base_env,
+                    bref_base_env,
                     isa_profile: target_isa_profile,
                     latency_ns_per_call: latency_ns,
-                    prove_admitted: *prove_admitted,
+                    prove_admitted: effective_prove_admitted,
                 })?;
                 max_bytearray_ref_cic_steps =
                     max_bytearray_ref_cic_steps.max(admitted.bytearray_ref_report.cic_steps());

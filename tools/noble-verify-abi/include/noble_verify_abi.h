@@ -91,6 +91,7 @@ typedef enum {
     NOBLE_ABI_ERR_NPKG_V3_CODE_NOT_REFERENCED    = -137,
     NOBLE_ABI_ERR_NPKG_V3_MEANING_CLOSURE        = -138,
     NOBLE_ABI_ERR_NPKG_V3_UNAUTHENTICATED        = -139,
+    NOBLE_ABI_ERR_NPKG_V3_INTEGRITY_ONLY         = -140,
 
     /* `.npkg` hosted pinned-spec-manifest/v2, metadata, witness & ELF64 binding errors */
     NOBLE_ABI_ERR_NPKG_PINNED_SPEC_V1_REJECTED   = -150,

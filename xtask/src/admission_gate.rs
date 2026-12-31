@@ -203,6 +203,25 @@ pub const ADMISSION_ENTRY_POINTS: &[AdmissionEntryPoint] = &[
     },
     AdmissionEntryPoint {
         file: "tools/noble-verify-abi/src/dogfood_runtime.rs",
+        function: "admit_and_seal_npkg_v3_integrity_only",
+        tests: &[tests_in(
+            "tools/noble-verify-abi/tests/dogfood_d3_self_quine_e2e.rs",
+            &["E_NPKG_V3_INTEGRITY_ONLY_NOT_ISA_REFINEMENT"],
+        )],
+    },
+    AdmissionEntryPoint {
+        file: "tools/noble-verify-abi/src/admit_minimal_bridge.rs",
+        function: "noble_npkg_open_integrity_v3",
+        tests: &[tests_in(
+            "tools/noble-verify-abi/tests/admit_open_v3_e2e.rs",
+            &[
+                "AbiStatus::NpkgV3IntegrityOnlyNotIsaRefinement",
+                "AbiStatus::NpkgV3CodeBindingMismatch",
+            ],
+        )],
+    },
+    AdmissionEntryPoint {
+        file: "tools/noble-verify-abi/src/dogfood_runtime.rs",
         function: "admit_and_seal_npkg_v3",
         tests: &[tests_in(
             "tools/noble-verify-abi/tests/dogfood_d1_native_e2e.rs",
@@ -1866,6 +1885,28 @@ pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
         must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
         why: "FfiPackVerifyReport must stay sealed against Deserialize, Default, pub fn new(, and public fields",
     },
+    TypeTripwire {
+        file: "crates/noble-tools/src/stdlib_ffi_pack.rs",
+        item: "pub struct BehavioralDropInPackBuildResult",
+        must_contain: &[
+            "build: DropInPackBuildResult,",
+            "base_closure_blake3: String,",
+            "anchor_bundle: Ext6ElaboratedNld1Bundle,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "BehavioralDropInPackBuildResult must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: "crates/noble-tools/src/native_refine_cli.rs",
+        item: "pub struct CanonicalIsaBasePinReport",
+        must_contain: &[
+            "admitted: bool,",
+            "execution_admitted: bool,",
+            "closure_blake3: String,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "CanonicalIsaBasePinReport must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
 ];
 
 pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
@@ -2377,7 +2418,22 @@ pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
     CompileFailProof {
         file: "crates/noble-tools/src/stdlib_ffi_pack.rs",
         code: "E0451",
-        min: 4,
+        min: 5,
+    },
+    CompileFailProof {
+        file: "crates/noble-tools/src/stdlib_ffi_pack.rs",
+        code: "E0616",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "crates/noble-tools/src/native_refine_cli.rs",
+        code: "E0451",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "crates/noble-tools/src/native_refine_cli.rs",
+        code: "E0616",
+        min: 1,
     },
     CompileFailProof {
         file: "tools/noble-pack/src/verify_bundle.rs",
@@ -2434,6 +2490,11 @@ const MINTS: &[(&str, &str, &[&str])] = &[
         MERKLE_WORLD_FILE,
         "AdmittedParetoCandidate",
         &["from_npkg_v3_admitted"],
+    ),
+    (
+        MERKLE_WORLD_FILE,
+        "IntegrityAdmittedParetoCandidate",
+        &["from_verified_view"],
     ),
     (
         MERKLE_WORLD_FILE,

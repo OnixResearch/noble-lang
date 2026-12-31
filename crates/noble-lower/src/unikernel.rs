@@ -1320,7 +1320,15 @@ pub fn load_and_verify_proved_extra_kernel(
         return Err(PccElfError::new(
             "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
             format!(
-                "{label}: extracted `.text` bytes/BLAKE3 do not match canonical proved `{canonical_proof_theorem}` (expected canonical BLAKE3 `{canonical_blake3}`, got `{actual_text_blake3}`)"
+                concat!(
+                    "{label}: extracted `.text` bytes/BLAKE3 do not match canonical proved ",
+                    "`{canonical_proof_theorem}` (expected canonical BLAKE3 ",
+                    "`{canonical_blake3}`, got `{actual_text_blake3}`)"
+                ),
+                label = label,
+                canonical_proof_theorem = canonical_proof_theorem,
+                canonical_blake3 = canonical_blake3,
+                actual_text_blake3 = actual_text_blake3,
             ),
         ));
     }
@@ -4786,24 +4794,43 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
     const char *match_field;
   } rx_slot_desc_t;
   const rx_slot_desc_t rx_slots[18] = {
-    { noble_resp_index_verified_rx,                                      NOBLE_RESP_INDEX_TEXT_LEN,          NOBLE_RESP_INDEX_EXPECTED_BLAKE3,          "resp_index_hash_match"          },
-    { noble_fnv1a_verified_rx,                                           NOBLE_FNV1A_TEXT_LEN,               NOBLE_FNV1A_EXPECTED_BLAKE3,               "fnv1a_hash_match"               },
-    { noble_bytes_eq_verified_rx,                                        NOBLE_BYTES_EQ_TEXT_LEN,            NOBLE_BYTES_EQ_EXPECTED_BLAKE3,            "bytes_eq_hash_match"            },
-    { noble_cksum_verified_rx,                                           NOBLE_CKSUM_TEXT_LEN,               NOBLE_CKSUM_EXPECTED_BLAKE3,               "cksum_hash_match"               },
-    { noble_virtio_consume_verified_rx,                                  NOBLE_VIRTIO_CONSUME_TEXT_LEN,      NOBLE_VIRTIO_CONSUME_EXPECTED_BLAKE3,      "virtio_consume_hash_match"      },
-    { noble_virtio_recycle_verified_rx,                                  NOBLE_VIRTIO_RECYCLE_TEXT_LEN,      NOBLE_VIRTIO_RECYCLE_EXPECTED_BLAKE3,      "virtio_recycle_hash_match"      },
-    { noble_virtio_tx_reclaim_verified_rx,                               NOBLE_VIRTIO_TX_RECLAIM_TEXT_LEN,   NOBLE_VIRTIO_TX_RECLAIM_EXPECTED_BLAKE3,   "virtio_tx_reclaim_hash_match"   },
-    { noble_virtio_tx_submit_verified_rx,                                NOBLE_VIRTIO_TX_SUBMIT_TEXT_LEN,    NOBLE_VIRTIO_TX_SUBMIT_EXPECTED_BLAKE3,    "virtio_tx_submit_hash_match"    },
-    { noble_resp_cmd_router_verified_rx,                                 NOBLE_RESP_CMD_ROUTER_TEXT_LEN,     NOBLE_RESP_CMD_ROUTER_EXPECTED_BLAKE3,     "resp_cmd_router_hash_match"     },
-    { (const uint8_t *)(uintptr_t)noble_os_cap_arena_verified_rx,        NOBLE_OS_CAP_ARENA_TEXT_LEN,        NOBLE_OS_CAP_ARENA_EXPECTED_BLAKE3,        "os_cap_arena_hash_match"        },
-    { (const uint8_t *)(uintptr_t)noble_os_linear_ring_verified_rx,      NOBLE_OS_LINEAR_RING_TEXT_LEN,      NOBLE_OS_LINEAR_RING_EXPECTED_BLAKE3,      "os_linear_ring_hash_match"      },
-    { (const uint8_t *)(uintptr_t)noble_os_cafs_engine_verified_rx,      NOBLE_OS_CAFS_ENGINE_TEXT_LEN,      NOBLE_OS_CAFS_ENGINE_EXPECTED_BLAKE3,      "os_cafs_engine_hash_match"      },
-    { (const uint8_t *)(uintptr_t)noble_os_sip_exec_verified_rx,         NOBLE_OS_SIP_EXEC_TEXT_LEN,         NOBLE_OS_SIP_EXEC_EXPECTED_BLAKE3,         "os_sip_exec_hash_match"         },
-    { (const uint8_t *)(uintptr_t)noble_os_mesh_proto_verified_rx,       NOBLE_OS_MESH_PROTO_TEXT_LEN,       NOBLE_OS_MESH_PROTO_EXPECTED_BLAKE3,       "os_mesh_proto_hash_match"       },
-    { (const uint8_t *)(uintptr_t)noble_os_net_frame_verified_rx,        NOBLE_OS_NET_FRAME_TEXT_LEN,        NOBLE_OS_NET_FRAME_EXPECTED_BLAKE3,        "os_net_frame_hash_match"        },
-    { (const uint8_t *)(uintptr_t)noble_os_kv_engine_verified_rx,        NOBLE_OS_KV_ENGINE_TEXT_LEN,        NOBLE_OS_KV_ENGINE_EXPECTED_BLAKE3,        "os_kv_engine_hash_match"        },
-    { (const uint8_t *)(uintptr_t)noble_os_virtio_blk_ring_verified_rx,  NOBLE_OS_VIRTIO_BLK_RING_TEXT_LEN,  NOBLE_OS_VIRTIO_BLK_RING_EXPECTED_BLAKE3,  "os_virtio_blk_ring_hash_match"  },
-    { (const uint8_t *)(uintptr_t)noble_os_shell_parse_verified_rx,      NOBLE_OS_SHELL_PARSE_TEXT_LEN,      NOBLE_OS_SHELL_PARSE_EXPECTED_BLAKE3,      "os_shell_parse_hash_match"      },
+    { noble_resp_index_verified_rx, NOBLE_RESP_INDEX_TEXT_LEN,
+      NOBLE_RESP_INDEX_EXPECTED_BLAKE3, "resp_index_hash_match" },
+    { noble_fnv1a_verified_rx, NOBLE_FNV1A_TEXT_LEN,
+      NOBLE_FNV1A_EXPECTED_BLAKE3, "fnv1a_hash_match" },
+    { noble_bytes_eq_verified_rx, NOBLE_BYTES_EQ_TEXT_LEN,
+      NOBLE_BYTES_EQ_EXPECTED_BLAKE3, "bytes_eq_hash_match" },
+    { noble_cksum_verified_rx, NOBLE_CKSUM_TEXT_LEN,
+      NOBLE_CKSUM_EXPECTED_BLAKE3, "cksum_hash_match" },
+    { noble_virtio_consume_verified_rx, NOBLE_VIRTIO_CONSUME_TEXT_LEN,
+      NOBLE_VIRTIO_CONSUME_EXPECTED_BLAKE3, "virtio_consume_hash_match" },
+    { noble_virtio_recycle_verified_rx, NOBLE_VIRTIO_RECYCLE_TEXT_LEN,
+      NOBLE_VIRTIO_RECYCLE_EXPECTED_BLAKE3, "virtio_recycle_hash_match" },
+    { noble_virtio_tx_reclaim_verified_rx, NOBLE_VIRTIO_TX_RECLAIM_TEXT_LEN,
+      NOBLE_VIRTIO_TX_RECLAIM_EXPECTED_BLAKE3, "virtio_tx_reclaim_hash_match" },
+    { noble_virtio_tx_submit_verified_rx, NOBLE_VIRTIO_TX_SUBMIT_TEXT_LEN,
+      NOBLE_VIRTIO_TX_SUBMIT_EXPECTED_BLAKE3, "virtio_tx_submit_hash_match" },
+    { noble_resp_cmd_router_verified_rx, NOBLE_RESP_CMD_ROUTER_TEXT_LEN,
+      NOBLE_RESP_CMD_ROUTER_EXPECTED_BLAKE3, "resp_cmd_router_hash_match" },
+    { (const uint8_t *)(uintptr_t)noble_os_cap_arena_verified_rx, NOBLE_OS_CAP_ARENA_TEXT_LEN,
+      NOBLE_OS_CAP_ARENA_EXPECTED_BLAKE3, "os_cap_arena_hash_match" },
+    { (const uint8_t *)(uintptr_t)noble_os_linear_ring_verified_rx, NOBLE_OS_LINEAR_RING_TEXT_LEN,
+      NOBLE_OS_LINEAR_RING_EXPECTED_BLAKE3, "os_linear_ring_hash_match" },
+    { (const uint8_t *)(uintptr_t)noble_os_cafs_engine_verified_rx, NOBLE_OS_CAFS_ENGINE_TEXT_LEN,
+      NOBLE_OS_CAFS_ENGINE_EXPECTED_BLAKE3, "os_cafs_engine_hash_match" },
+    { (const uint8_t *)(uintptr_t)noble_os_sip_exec_verified_rx, NOBLE_OS_SIP_EXEC_TEXT_LEN,
+      NOBLE_OS_SIP_EXEC_EXPECTED_BLAKE3, "os_sip_exec_hash_match" },
+    { (const uint8_t *)(uintptr_t)noble_os_mesh_proto_verified_rx, NOBLE_OS_MESH_PROTO_TEXT_LEN,
+      NOBLE_OS_MESH_PROTO_EXPECTED_BLAKE3, "os_mesh_proto_hash_match" },
+    { (const uint8_t *)(uintptr_t)noble_os_net_frame_verified_rx, NOBLE_OS_NET_FRAME_TEXT_LEN,
+      NOBLE_OS_NET_FRAME_EXPECTED_BLAKE3, "os_net_frame_hash_match" },
+    { (const uint8_t *)(uintptr_t)noble_os_kv_engine_verified_rx, NOBLE_OS_KV_ENGINE_TEXT_LEN,
+      NOBLE_OS_KV_ENGINE_EXPECTED_BLAKE3, "os_kv_engine_hash_match" },
+    { (const uint8_t *)(uintptr_t)noble_os_virtio_blk_ring_verified_rx,
+      NOBLE_OS_VIRTIO_BLK_RING_TEXT_LEN,
+      NOBLE_OS_VIRTIO_BLK_RING_EXPECTED_BLAKE3, "os_virtio_blk_ring_hash_match" },
+    { (const uint8_t *)(uintptr_t)noble_os_shell_parse_verified_rx, NOBLE_OS_SHELL_PARSE_TEXT_LEN,
+      NOBLE_OS_SHELL_PARSE_EXPECTED_BLAKE3, "os_shell_parse_hash_match" },
   };
   uint8_t actual_rx_b3[18][32];
   int rx_b3_ok[18];
@@ -4834,9 +4861,12 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
     const char *match_field;
   } rx_slot_desc_t;
   const rx_slot_desc_t rx_slots[3] = {
-    { noble_os_pvh_net_proto_verified_rx,       NOBLE_OS_PVH_NET_PROTO_TEXT_LEN,       NOBLE_OS_PVH_NET_PROTO_EXPECTED_BLAKE3,       "os_pvh_net_proto_hash_match"       },
-    { noble_os_pvh_virtio_dispatch_verified_rx, NOBLE_OS_PVH_VIRTIO_DISPATCH_TEXT_LEN, NOBLE_OS_PVH_VIRTIO_DISPATCH_EXPECTED_BLAKE3, "os_pvh_virtio_dispatch_hash_match" },
-    { noble_os_pvh_kv_resp_exec_verified_rx,    NOBLE_OS_PVH_KV_RESP_EXEC_TEXT_LEN,    NOBLE_OS_PVH_KV_RESP_EXEC_EXPECTED_BLAKE3,    "os_pvh_kv_resp_exec_hash_match"    },
+    { noble_os_pvh_net_proto_verified_rx, NOBLE_OS_PVH_NET_PROTO_TEXT_LEN,
+      NOBLE_OS_PVH_NET_PROTO_EXPECTED_BLAKE3, "os_pvh_net_proto_hash_match" },
+    { noble_os_pvh_virtio_dispatch_verified_rx, NOBLE_OS_PVH_VIRTIO_DISPATCH_TEXT_LEN,
+      NOBLE_OS_PVH_VIRTIO_DISPATCH_EXPECTED_BLAKE3, "os_pvh_virtio_dispatch_hash_match" },
+    { noble_os_pvh_kv_resp_exec_verified_rx, NOBLE_OS_PVH_KV_RESP_EXEC_TEXT_LEN,
+      NOBLE_OS_PVH_KV_RESP_EXEC_EXPECTED_BLAKE3, "os_pvh_kv_resp_exec_hash_match" },
   };
   uint8_t actual_rx_b3[3][32];
   int rx_b3_ok[3];
@@ -5400,7 +5430,10 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
       com1_puts("\"");
     }
     com1_puts(",\"verified_kernel\":\"nanoda_avx512_resp_index_lf\",\"verified_kernels_count\":9");
-    com1_puts(",\"verified_kernels\":[\"resp_index_lf_avx512\",\"fnv1a_hash_u8\",\"bytes_eq_avx512\",\"rfc1071_cksum_u8\",\"virtio_rx_consume_validate\",\"virtio_rx_recycle_avail\",\"virtio_tx_reclaim_used\",\"virtio_tx_submit_avail\",\"resp_cmd_router\"]");
+    com1_puts(",\"verified_kernels\":[\"resp_index_lf_avx512\",\"fnv1a_hash_u8\","
+      "\"bytes_eq_avx512\",\"rfc1071_cksum_u8\",\"virtio_rx_consume_validate\","
+      "\"virtio_rx_recycle_avail\",\"virtio_tx_reclaim_used\",\"virtio_tx_submit_avail\","
+      "\"resp_cmd_router\"]");
     com1_puts(",\"in_guest_9slot_rx_blake3_verified\":true,\"in_guest_7slot_rx_blake3_verified\":true,\"in_guest_6slot_rx_blake3_verified\":true");
   }
 #elif NOBLE_HAS_7KERNELS
@@ -5423,7 +5456,9 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
       com1_puts("\"");
     }
     com1_puts(",\"verified_kernel\":\"nanoda_avx512_resp_index_lf\",\"verified_kernels_count\":7");
-    com1_puts(",\"verified_kernels\":[\"resp_index_lf_avx512\",\"fnv1a_hash_u8\",\"bytes_eq_avx512\",\"rfc1071_cksum_u8\",\"virtio_rx_consume_validate\",\"virtio_rx_recycle_avail\",\"resp_cmd_router\"]");
+    com1_puts(",\"verified_kernels\":[\"resp_index_lf_avx512\",\"fnv1a_hash_u8\","
+      "\"bytes_eq_avx512\",\"rfc1071_cksum_u8\",\"virtio_rx_consume_validate\","
+      "\"virtio_rx_recycle_avail\",\"resp_cmd_router\"]");
     com1_puts(",\"in_guest_7slot_rx_blake3_verified\":true,\"in_guest_6slot_rx_blake3_verified\":true");
   }
 #elif NOBLE_HAS_6KERNELS
@@ -5445,7 +5480,9 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
       com1_puts("\"");
     }
     com1_puts(",\"verified_kernel\":\"nanoda_avx512_resp_index_lf\",\"verified_kernels_count\":6");
-    com1_puts(",\"verified_kernels\":[\"resp_index_lf_avx512\",\"fnv1a_hash_u8\",\"bytes_eq_avx512\",\"rfc1071_cksum_u8\",\"virtio_rx_consume_validate\",\"virtio_rx_recycle_avail\"]");
+    com1_puts(",\"verified_kernels\":[\"resp_index_lf_avx512\",\"fnv1a_hash_u8\","
+      "\"bytes_eq_avx512\",\"rfc1071_cksum_u8\",\"virtio_rx_consume_validate\","
+      "\"virtio_rx_recycle_avail\"]");
     com1_puts(",\"in_guest_6slot_rx_blake3_verified\":true");
   }
 #elif NOBLE_HAS_4KERNELS
@@ -6849,25 +6886,26 @@ pub fn run_build_unikernel_v12_burndown(
     })
 }
 
-/// Optional caller-pinned Option-B ELF `.so` + PCC receipt or embedded StoreWorld `.nssa`
-/// specification for the v1.3.0 3-kernel PVH C-shell burn-down build profile (packing ONLY the
-/// 3 active kernels `os_pvh_net_proto.nssa`, `os_pvh_virtio_dispatch.nssa`, and
+/// Optional caller-pinned ELF `.so` payloads or embedded StoreWorld `.nssa` specification
+/// for the v1.3.0 3-kernel PVH C-shell burn-down build profile (packing ONLY the 3 active
+/// kernels `os_pvh_net_proto.nssa`, `os_pvh_virtio_dispatch.nssa`, and
 /// `os_pvh_kv_resp_exec.nssa` at unconditional equal `UNIKERNEL_C_OPT_FLAG = "-O2"` with
 /// `-DNOBLE_USE_VERIFIED_V13_KERNELS`, ZERO dead legacy kernels).
+///
+/// Note: untrusted `noble-lower` NEVER accepts unauthenticated JSON PCC receipts or
+/// self-certifies functional PCC proofs; cryptographic Option B admission belongs strictly
+/// to trusted `noble-pcc` / `noble-witness-check` / `verify_npkg_v3_and_admit`.
 #[derive(Clone, Debug)]
 pub struct PvhV13BurndownBuildSpec {
     pub os_pvh_net_proto_pcc_path: Option<PathBuf>,
     pub os_pvh_net_proto_expected_blake3: Option<String>,
     pub os_pvh_net_proto_fn_name: String,
-    pub os_pvh_net_proto_pcc_receipt_path: Option<PathBuf>,
     pub os_pvh_virtio_dispatch_pcc_path: Option<PathBuf>,
     pub os_pvh_virtio_dispatch_expected_blake3: Option<String>,
     pub os_pvh_virtio_dispatch_fn_name: String,
-    pub os_pvh_virtio_dispatch_pcc_receipt_path: Option<PathBuf>,
     pub os_pvh_kv_resp_exec_pcc_path: Option<PathBuf>,
     pub os_pvh_kv_resp_exec_expected_blake3: Option<String>,
     pub os_pvh_kv_resp_exec_fn_name: String,
-    pub os_pvh_kv_resp_exec_pcc_receipt_path: Option<PathBuf>,
 }
 
 impl PvhV13BurndownBuildSpec {
@@ -6876,24 +6914,22 @@ impl PvhV13BurndownBuildSpec {
             os_pvh_net_proto_pcc_path: None,
             os_pvh_net_proto_expected_blake3: None,
             os_pvh_net_proto_fn_name: DEFAULT_OS_PVH_NET_PROTO_FN.to_string(),
-            os_pvh_net_proto_pcc_receipt_path: None,
             os_pvh_virtio_dispatch_pcc_path: None,
             os_pvh_virtio_dispatch_expected_blake3: None,
             os_pvh_virtio_dispatch_fn_name: DEFAULT_OS_PVH_VIRTIO_DISPATCH_FN.to_string(),
-            os_pvh_virtio_dispatch_pcc_receipt_path: None,
             os_pvh_kv_resp_exec_pcc_path: None,
             os_pvh_kv_resp_exec_expected_blake3: None,
             os_pvh_kv_resp_exec_fn_name: DEFAULT_OS_PVH_KV_RESP_EXEC_FN.to_string(),
-            os_pvh_kv_resp_exec_pcc_receipt_path: None,
         }
     }
 }
 
 /// Build receipt for the v1.3.0 3-kernel PVH C-shell burn-down profile at equal `-O2`.
-/// Honestly separates Lean 4.35 Option B `pcc_verified_text_bytes` (`0` for unproved
-/// `embedded_default()` lowers!) from untrusted `noble-lower` `nssa_lowered_text_bytes`,
-/// reports authoritative `PF_X` layout and `unverified_c_text_bytes`, and discloses
-/// bounded KV store capacity.
+/// Unconditionally reports `pcc_verified_text_bytes == 0` because untrusted `noble-lower`
+/// never self-certifies functional PCC proofs or accepts unauthenticated JSON receipts;
+/// functional PCC verification belongs strictly to trusted `noble-pcc` / `noble-witness-check` /
+/// `verify_npkg_v3_and_admit`. Reports `nssa_lowered_text_bytes`, authoritative `PF_X` layout,
+/// `unverified_c_text_bytes`, and disclosed bounded KV store capacity.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PvhV13BurndownBuildReceipt {
     pub base: BuildUnikernelReceipt,
@@ -6917,47 +6953,6 @@ pub struct PvhV13BurndownBuildReceipt {
     pub os_pvh_kv_resp_exec_text_len: usize,
     pub os_pvh_kv_resp_exec_text_blake3: String,
     pub v13_c_fallbacks_compiled_out: bool,
-}
-
-fn check_optional_option_b_pcc_receipt(
-    receipt_path: Option<&Path>,
-    expected_text_blake3: &str,
-    label: &str,
-) -> Result<bool, PccElfError> {
-    let Some(path) = receipt_path else {
-        return Ok(false);
-    };
-    let raw = std::fs::read_to_string(path).map_err(|e| {
-        PccElfError::new(
-            "E_UNIKERNEL_IO",
-            format!("failed reading {label} PCC receipt {}: {e}", path.display()),
-        )
-    })?;
-    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-        PccElfError::new(
-            "E_UNIKERNEL_PCC_RECEIPT_INVALID",
-            format!(
-                "invalid JSON in {label} PCC receipt {}: {e}",
-                path.display()
-            ),
-        )
-    })?;
-    let status_ok = val.get("status").and_then(|v| v.as_str()) == Some("verified");
-    let ind_ok = val
-        .get("independent_kernel_verified")
-        .and_then(|v| v.as_bool())
-        == Some(true);
-    let b3_ok = val.get("text_blake3").and_then(|v| v.as_str()) == Some(expected_text_blake3);
-    if !status_ok || !ind_ok || !b3_ok {
-        return Err(PccElfError::new(
-            "E_UNIKERNEL_PCC_RECEIPT_INVALID",
-            format!(
-                "{label} PCC receipt {} failed binding (status_ok={status_ok}, ind_ok={ind_ok}, b3_ok={b3_ok})",
-                path.display()
-            ),
-        ));
-    }
-    Ok(true)
 }
 
 fn sum_elf64_pf_x_filesz(elf_bytes: &[u8]) -> Result<u64, PccElfError> {
@@ -7065,22 +7060,6 @@ pub fn run_build_unikernel_v13_burndown(
         "OS_PVH_KV_RESP_EXEC",
     )?;
 
-    let net_proto_pcc_ok = check_optional_option_b_pcc_receipt(
-        spec.os_pvh_net_proto_pcc_receipt_path.as_deref(),
-        &os_pvh_net_proto.text_blake3,
-        "OS_PVH_NET_PROTO",
-    )?;
-    let virtio_disp_pcc_ok = check_optional_option_b_pcc_receipt(
-        spec.os_pvh_virtio_dispatch_pcc_receipt_path.as_deref(),
-        &os_pvh_virtio_dispatch.text_blake3,
-        "OS_PVH_VIRTIO_DISPATCH",
-    )?;
-    let kv_resp_pcc_ok = check_optional_option_b_pcc_receipt(
-        spec.os_pvh_kv_resp_exec_pcc_receipt_path.as_deref(),
-        &os_pvh_kv_resp_exec.text_blake3,
-        "OS_PVH_KV_RESP_EXEC",
-    )?;
-
     let os_pvh_net_proto_fn_name = os_pvh_net_proto.fn_name.clone();
     let os_pvh_net_proto_text_len = os_pvh_net_proto.text_bytes.len();
     let os_pvh_net_proto_text_blake3 = os_pvh_net_proto.text_blake3.clone();
@@ -7093,9 +7072,10 @@ pub fn run_build_unikernel_v13_burndown(
 
     let nssa_lowered_text_bytes =
         os_pvh_net_proto_text_len + os_pvh_virtio_dispatch_text_len + os_pvh_kv_resp_exec_text_len;
-    let pcc_verified_text_bytes = usize::from(net_proto_pcc_ok) * os_pvh_net_proto_text_len
-        + usize::from(virtio_disp_pcc_ok) * os_pvh_virtio_dispatch_text_len
-        + usize::from(kv_resp_pcc_ok) * os_pvh_kv_resp_exec_text_len;
+    // Untrusted `noble-lower` NEVER self-certifies receipts or accepts unauthenticated JSON
+    // files; functional PCC verification belongs strictly to trusted `noble-pcc` /
+    // `noble-witness-check` / `verify_npkg_v3_and_admit`.
+    let pcc_verified_text_bytes = 0usize;
 
     let payloads = UnikernelBuildPayloads {
         k1: None,

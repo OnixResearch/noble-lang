@@ -31,7 +31,8 @@ use core::cmp::Reverse;
 
 use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
 use noble_verify_core::npkg_v3_core::{
-    verify_npkg_v3_structural_bytes, NpkgV3Admitted, NpkgV3ProofEntry, NpkgV3StructuralView,
+    verify_npkg_v3_structural_bytes, NpkgV3Admitted, NpkgV3IntegrityAdmitted, NpkgV3ProofEntry,
+    NpkgV3SpecVerifiedView, NpkgV3StructuralView,
 };
 use noble_verify_core::store_linked::StoreCasNode;
 use noble_verify_ext::flat_ssa_dag::{DagDigest, DagNodeId, FlatDagArena, FlatDagNode};
@@ -2527,7 +2528,8 @@ impl AdmittedParetoCandidate {
 /// Sealed code-binding-only Pareto candidate (`ParetoAdmissionTier::IntegrityAdmitted`, strictly
 /// weaker than [`AdmittedParetoCandidate`] / [`ParetoAdmissionTier::ProofAdmitted`]).
 ///
-/// Constructible ONLY from a live [`NpkgV3Admitted`] witness; never returned by
+/// Constructible ONLY from a live [`NpkgV3Admitted`] (`from_npkg_v3_admitted`) or
+/// [`NpkgV3IntegrityAdmitted`] (`from_npkg_v3_integrity_admitted`) witness; never returned by
 /// [`resolve_pareto_optimal`] and can never dominate or evict a [`ParetoAdmissionTier::ProofAdmitted`]
 /// incumbent.
 ///
@@ -2545,18 +2547,15 @@ pub struct IntegrityAdmittedParetoCandidate {
 }
 
 impl IntegrityAdmittedParetoCandidate {
-    /// Mint a code-binding-only [`IntegrityAdmittedParetoCandidate`] from a live [`NpkgV3Admitted`]
-    /// witness and its exact `.npkg` v3 container bytes.
-    pub fn from_npkg_v3_admitted(
-        admitted: &NpkgV3Admitted<'_>,
+    fn from_verified_view(
+        view: &NpkgV3SpecVerifiedView<'_>,
         npkg_bytes: &[u8],
         metrics: ParetoCandidateMetrics,
     ) -> Result<Self, StoreError> {
-        let view = admitted.view();
         if !(view.admitted() && view.spec_verified() && view.code_bound() && view.authenticated()) {
             return Err(world_err(
                 E_MERKLE_WORLD_UNADMITTED_CANDIDATE,
-                "NpkgV3Admitted witness lacks full code-bound admission flags",
+                "admitted witness lacks full code-bound admission flags",
             ));
         }
         let parsed = verify_npkg_v3_structural_bytes(npkg_bytes).map_err(|e| {
@@ -2580,6 +2579,27 @@ impl IntegrityAdmittedParetoCandidate {
             ParetoAdmissionTier::IntegrityAdmitted,
         )?;
         Ok(Self { candidate })
+    }
+
+    /// Mint a code-binding-only [`IntegrityAdmittedParetoCandidate`] from a live [`NpkgV3Admitted`]
+    /// witness and its exact `.npkg` v3 container bytes.
+    pub fn from_npkg_v3_admitted(
+        admitted: &NpkgV3Admitted<'_>,
+        npkg_bytes: &[u8],
+        metrics: ParetoCandidateMetrics,
+    ) -> Result<Self, StoreError> {
+        Self::from_verified_view(admitted.view(), npkg_bytes, metrics)
+    }
+
+    /// Mint a code-binding-only [`IntegrityAdmittedParetoCandidate`] from a live
+    /// [`NpkgV3IntegrityAdmitted`] (`ProofSemanticsClass::IntegrityByteBindingOnly`) witness and
+    /// its exact `.npkg` v3 container bytes.
+    pub fn from_npkg_v3_integrity_admitted(
+        admitted: &NpkgV3IntegrityAdmitted<'_>,
+        npkg_bytes: &[u8],
+        metrics: ParetoCandidateMetrics,
+    ) -> Result<Self, StoreError> {
+        Self::from_verified_view(admitted.view(), npkg_bytes, metrics)
     }
 
     #[must_use]

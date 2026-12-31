@@ -190,7 +190,8 @@ impl NobleStdlibMcpPolicyOut {
 
 /// Consumer policy for one `(isa, symbol)`: the expected theorem statement AND the code binding
 /// (audit C1/C2). `code_def` names the `NLD1` definition that must hold the symbol's exact bytes
-/// (`code_layout` 0 = `List UInt8`, 1 = `List (List UInt8)`), and `meaning_closure_blake3_32`
+/// (`code_layout` 0 = `List UInt8`, 1 = `List (List UInt8)`,
+/// 2 = `NobleByteArrayReflect.ByteArrayRef`), and `meaning_closure_blake3_32`
 /// points at the consumer's 32-byte pin over every definition behind the statement.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1541,6 +1542,7 @@ pub unsafe extern "C" fn noble_stdlib_admit_npkg_v3(
             let code_layout = match desc.code_layout {
                 0 => noble_verify_core::ByteListLayout::FlatU8,
                 1 => noble_verify_core::ByteListLayout::ChunkedListU8,
+                2 => noble_verify_core::ByteListLayout::Blake3ByteArrayRef,
                 _ => return Err(AbiStatus::InvalidArg),
             };
             let pin_raw = unsafe {
@@ -1619,19 +1621,9 @@ pub unsafe extern "C" fn noble_stdlib_admit_npkg_v3(
             let sig_bytes = unsafe {
                 borrow_required_bytes(lms_sig_ptr, lms_sig_len, 16_384, AbiStatus::InvalidArg)
             }?;
-            let self_auth = if pk_bytes.len() == noble_verify_core::pqc_lms::HSS_PUBKEY_BYTES {
-                noble_pcc_self::types::AdmitAuth::HssL2V3 {
-                    pubkey_bytes: pk_bytes,
-                    sig_bytes,
-                }
-            } else {
-                noble_pcc_self::types::AdmitAuth::LmsV3 {
-                    pubkey_bytes: pk_bytes,
-                    sig_bytes,
-                }
-            };
-            noble_pcc_self::canonical_verify_v3_envelope(npkg_bytes, &self_auth)
-                .map_err(|e| crate::admit_minimal_bridge::map_minimal_admit_error_kind(e.kind))?;
+            crate::admit_minimal_bridge::verify_pqc_envelope_parity(
+                npkg_bytes, pk_bytes, sig_bytes,
+            )?;
         }
 
         let checkpoint = cached_base_checkpoint(base_ndjson)?;

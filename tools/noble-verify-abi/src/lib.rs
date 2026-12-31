@@ -219,6 +219,8 @@ pub enum AbiStatus {
     NpkgV3MeaningClosureMismatch = -138,
     /// Keyless replay with no exec-text or artifact pin authenticates nothing (audit H1).
     NpkgV3Unauthenticated = -139,
+    /// Integrity-only predicate or `Blake3ByteArrayRef` layout cannot satisfy full ISA refinement.
+    NpkgV3IntegrityOnlyNotIsaRefinement = -140,
 
     // `.npkg` hosted manifest, metadata, witness & ELF64 binding errors
     NpkgPinnedSpecV1Rejected = -150,
@@ -472,6 +474,7 @@ impl AbiStatus {
             -137 => b"E_NPKG_V3_CODE_NOT_REFERENCED\0",
             -138 => b"E_NPKG_V3_MEANING_CLOSURE_MISMATCH\0",
             -139 => b"E_NPKG_V3_UNAUTHENTICATED\0",
+            -140 => b"E_NPKG_V3_INTEGRITY_ONLY_NOT_ISA_REFINEMENT\0",
             -150 => b"E_NPKG_PINNED_SPEC_V1_REJECTED\0",
             -151 => b"E_NPKG_PINNED_SPEC_INVALID\0",
             -152 => b"E_NPKG_PINNED_SPEC_MISSING\0",
@@ -1428,8 +1431,10 @@ fn map_npkg_v3_err_to_abi(kind: noble_verify_core::npkg_v3_core::NpkgV3ErrorKind
         NpkgV3ErrorKind::StructuralInvalid => AbiStatus::NpkgBadVersion,
         // No exported symbol for the requested machine architecture (audit F5).
         NpkgV3ErrorKind::ExecArchAbsent => AbiStatus::NpkgIsaSliceNotFound,
-        // Integrity-only `*CodeNonEmpty` predicate cannot satisfy ISA-refinement admission (audit P1-2).
-        NpkgV3ErrorKind::IntegrityOnlyNotIsaRefinement => AbiStatus::NpkgV3UnboundStatement,
+        // Integrity-only `*CodeNonEmpty` or `Blake3ByteArrayRef` cannot satisfy ISA refinement.
+        NpkgV3ErrorKind::IntegrityOnlyNotIsaRefinement => {
+            AbiStatus::NpkgV3IntegrityOnlyNotIsaRefinement
+        }
     }
 }
 

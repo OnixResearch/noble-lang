@@ -27,6 +27,8 @@ use crate::admission_core::{
     checked_bound_add_u64, checked_bound_eval_affine, checked_bound_mul_u64,
 };
 use crate::blake3_core::{blake3_digest_eq, blake3_hash_256};
+#[cfg(verus_keep_ghost)]
+use crate::blake3_core::spec_digest_eq;
 use crate::bound_dominance_core::prove_nested_siblings_non_overlapping;
 use crate::elf64_loader::{
     find_containing_pt_load, parse_elf64_header, read_u32_le, read_u64_le,
@@ -44,6 +46,12 @@ use crate::tcb_parsers::cic_ev_wc_core::{
     CoreDeclaredCallSite, CoreExecutionModel, CoreLinkedCalleeBindingSpec,
 };
 use crate::tcb_parsers::cic_kernel_exec_core::CicExecCoreError;
+use crate::tcb_parsers::cic_soundness_core::VerifiedCicByteArrayAdmissionWitness;
+#[cfg(verus_keep_ghost)]
+use crate::tcb_parsers::cic_soundness_core::{
+    spec_ba_admit_witness_bound, spec_ba_admit_witness_code_digest, spec_ba_admit_witness_code_len,
+    spec_ba_admit_witness_mono_thm,
+};
 use crate::tcb_parsers::cic_typecheck_core::{
     cic_delta_alloc_local_name_id, cic_delta_check_base_header, cic_delta_check_code_def_decl,
     cic_delta_check_exact_code_bytes, cic_delta_check_ord_post_push, cic_delta_check_topo_budget,
@@ -4829,7 +4837,8 @@ pub fn delta_validate_witness_and_target_core(
 }
 
 /// Seal a verified meaning-closure digest into [`VerifiedDeltaOverlayWitness`] after checking
-/// code-def declaration shape and code-def reachability (`cref == true`).
+/// code-def declaration shape, code-def reachability (`cref == true`), and (for exact-byte
+/// `Blake3ByteArrayRef` verification) a live [`VerifiedCicByteArrayAdmissionWitness`].
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
     ensures
         match res {
@@ -4839,7 +4848,21 @@ pub fn delta_validate_witness_and_target_core(
                 && spec_delta_w_topo_ok(out) == spec_delta_w_topo_ok(w)
                 && spec_delta_w_mc_b3(out) == mc_digest
                 && spec_delta_w_code_ref(out)
-                && spec_delta_w_has_mc(out),
+                && spec_delta_w_has_mc(out)
+                && (lay == ByteListLayout::Blake3ByteArrayRef
+                    ==> match exact_code_len {
+                        Some(exp_len) => match (bref_witness, expected_code_digest) {
+                            (Some(bw), Some(exp_dig)) => spec_ba_admit_witness_bound(*bw)
+                                && spec_ba_admit_witness_mono_thm(*bw)
+                                && spec_ba_admit_witness_code_len(*bw) == exp_len
+                                && spec_digest_eq(
+                                    spec_ba_admit_witness_code_digest(*bw)@,
+                                    exp_dig@,
+                                ),
+                            _ => false,
+                        },
+                        None => true,
+                    }),
             Err(_) => true,
         }
 ))]
@@ -4850,9 +4873,33 @@ pub fn delta_seal_mc_witness_core(
     code_has_val: bool,
     code_referenced: bool,
     mc_digest: [u8; 32],
+    lay: ByteListLayout,
+    exact_code_len: Option<u64>,
+    expected_code_digest: Option<&[u8; 32]>,
+    bref_witness: Option<&VerifiedCicByteArrayAdmissionWitness>,
 ) -> Result<DeltaMcRes, CicDeltaCheckError> {
     cic_delta_check_code_def_decl(code_kind, code_lp_len, code_has_val)?;
     cic_delta_require_code_referenced(code_referenced)?;
+    if matches!(lay, ByteListLayout::Blake3ByteArrayRef) {
+        if let Some(exp_len) = exact_code_len {
+            let bw = match bref_witness {
+                Some(v) => v,
+                None => return Err(CicDeltaCheckError::CodeBindingMismatch),
+            };
+            let exp_dig = match expected_code_digest {
+                Some(d) => d,
+                None => return Err(CicDeltaCheckError::CodeBindingMismatch),
+            };
+            let bw_dig = bw.code_digest();
+            if !bw.bytearray_ref_bound()
+                || !bw.root_is_monomorphic_thm()
+                || bw.code_len() != exp_len
+                || !blake3_digest_eq(&bw_dig, exp_dig)
+            {
+                return Err(CicDeltaCheckError::CodeBindingMismatch);
+            }
+        }
+    }
     let out = VerifiedDeltaOverlayWitness {
         base_closure_blake3: w.base_closure_blake3,
         base_decl_count: w.base_decl_count,

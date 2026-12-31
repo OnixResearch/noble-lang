@@ -89,7 +89,8 @@ use noble_verify_core::lean_kernel_nostd::{
 };
 use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
 use noble_verify_core::npkg_v3_core::{
-    verify_npkg_v3_structural_bytes, NpkgV3AdmissionPolicy, NpkgV3Auth, ReleaseKeyCustodyProfile,
+    verify_npkg_v3_and_admit_integrity_only, verify_npkg_v3_structural_bytes,
+    NpkgV3AdmissionPolicy, NpkgV3Auth, ProofSemanticsClass, ReleaseKeyCustodyProfile,
     E_NPKG_V3_UNAUTHENTICATED,
 };
 use noble_verify_core::option_b_dag::{ByteListLayout, OptionBNoStdExprAst};
@@ -102,6 +103,11 @@ use noble_verify_ext::npkg_v3_builder::{
 use serde_json::json;
 
 use crate::crypto_so::{build_elf64_shared_object, ElfKernelInput};
+use crate::evolve_cli::{
+    encode_evolve_bytearray_ref_nld1, evolve_bytearray_ref_base_checkpoint,
+    evolve_bytearray_ref_expected_stmt, evolve_bytearray_ref_meaning_pin,
+    EVOLVE_BYTEARRAY_REF_CODE_DEF, EVOLVE_BYTEARRAY_REF_TARGET_ROOT,
+};
 use crate::native_refine_cli::{
     elaborate_and_export_ext5_behavioral_nld1, elaborate_and_export_ext6_behavioral_nld1,
     generate_ext5_behavioral_certificate, generate_ext6_behavioral_certificate,
@@ -556,6 +562,7 @@ pub const fn auto_prove_max_code_bytes(layout: ByteListLayout) -> usize {
     match layout {
         ByteListLayout::FlatU8 => LIVE_ADMIT_KERNEL_LIMITS.max_depth,
         ByteListLayout::ChunkedListU8 => LIVE_ADMIT_KERNEL_LIMITS.max_depth * AUTO_CODE_CHUNK_BYTES,
+        ByteListLayout::Blake3ByteArrayRef => 16 * 1024 * 1024,
     }
 }
 
@@ -576,11 +583,13 @@ usage: noble ucm test <path|#hash> --store <dir> [--args <u64,...>] \
 
 const UCM_PROVE_USAGE: &str = "\
 usage: noble ucm prove <path|#hash> --store <dir> \
-(--auto [--isa x86_64-baseline] [--code-layout chunked_u8|flat_u8] [--lean-olean-dir <dir>] [--bytearray-ref] [--require-proof-admitted] [--spec-id <hex64>] | \
+(--auto [--isa x86_64-baseline] [--code-layout chunked_u8|flat_u8|blake3_bytearray_ref] \
+[--lean-olean-dir <dir>] [--bytearray-ref] [--require-proof-admitted] [--spec-id <hex64>] | \
 --npkg <file.npkg> --proof-nld1 <file.nld1> --isa <isa> --step-bound <N> --stack-bytes <B> \
 --nanoda-stack <B> --con-ron-verified <bool> --leanchecker-verified <bool> \
 [--checker-id <id>] [--spec-id <hex64>] [--abi-id <hex64>] [--ct <0..2>] \
-[--admit-policy <policy.json> (--lms-pubkey <pubkey.bin|hex> | --keyless-exec-blake3 <hex64> --keyless-artifact-blake3 <hex64>) --base-ndjson <base.ndjson>]) \
+[--admit-policy <policy.json> (--lms-pubkey <pubkey.bin|hex> | \
+--keyless-exec-blake3 <hex64> --keyless-artifact-blake3 <hex64>) --base-ndjson <base.ndjson>]) \
 [--branch main] [--json]";
 
 const UCM_GC_USAGE: &str =
@@ -1602,8 +1611,11 @@ fn parse_code_layout_opt(raw_opt: Option<&str>) -> Result<ByteListLayout, UcmCli
     match raw_opt {
         None | Some("chunked_u8") | Some("chunked_list_u8") => Ok(ByteListLayout::ChunkedListU8),
         Some("flat_u8") => Ok(ByteListLayout::FlatU8),
+        Some("blake3_bytearray_ref") | Some("bytearray_ref") => {
+            Ok(ByteListLayout::Blake3ByteArrayRef)
+        }
         Some(other) => Err(ucm_usage_err(format!(
-            "invalid --code-layout `{other}` (expected chunked_u8|flat_u8)"
+            "invalid --code-layout `{other}` (expected chunked_u8|flat_u8|blake3_bytearray_ref)"
         ))),
     }
 }
@@ -1612,6 +1624,7 @@ const fn code_layout_str(layout: ByteListLayout) -> &'static str {
     match layout {
         ByteListLayout::ChunkedListU8 => "chunked_list_u8",
         ByteListLayout::FlatU8 => "flat_u8",
+        ByteListLayout::Blake3ByteArrayRef => "blake3_bytearray_ref",
     }
 }
 
@@ -1677,7 +1690,13 @@ fn finish_auto_prove_cli_args(
              got `--isa {isa_tag}`"
         )));
     }
-    let code_layout = parse_code_layout_opt(acc.code_layout.as_deref())?;
+    let code_layout = match (acc.code_layout.as_deref(), bytearray_ref) {
+        (Some(raw), _) => parse_code_layout_opt(Some(raw))?,
+        (None, true) => ByteListLayout::Blake3ByteArrayRef,
+        (None, false) => ByteListLayout::ChunkedListU8,
+    };
+    let effective_bytearray_ref =
+        bytearray_ref || code_layout == ByteListLayout::Blake3ByteArrayRef;
     let checker_id = DEFAULT_UCM_PROVE_AUTO_CHECKER_ID.to_string();
     validate_checker_id(&checker_id).map_err(map_prove_test_store_err)?;
     let spec_id_opt = parse_optional_hex32(acc.spec_id.as_deref(), "--spec-id")?;
@@ -1693,7 +1712,7 @@ fn finish_auto_prove_cli_args(
         mode: ProveModeCli::Auto {
             code_layout,
             require_proof_admitted,
-            bytearray_ref,
+            bytearray_ref: effective_bytearray_ref,
             lean_olean_dir: acc.lean_olean_dir,
         },
         branch,
@@ -2158,13 +2177,8 @@ fn ingest_policy_symbol_entry(
         let ast = eval_policy_ast_ops(raw_str, op_slice)?;
         acc.expected_statements.insert(key.clone(), ast);
     }
-    if let Some((is_chunked, code_span, meaning_closure_blake3)) = wc_v3_sym_binding(entry) {
+    if let Some((code_layout, code_span, meaning_closure_blake3)) = wc_v3_sym_binding(entry) {
         let code_def = slice_policy_span(raw_str, code_span)?.to_string();
-        let code_layout = if is_chunked {
-            ByteListLayout::ChunkedListU8
-        } else {
-            ByteListLayout::FlatU8
-        };
         acc.symbol_bindings.insert(
             key,
             DeltaCodeBinding {
@@ -2591,10 +2605,25 @@ struct AutoProveBaseEnv {
     chunked_meaning_pin: [u8; 32],
 }
 
-fn auto_prove_expected_stmt(layout: ByteListLayout) -> OptionBNoStdExprAst {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyntheticAutoLayout {
+    FlatU8,
+    ChunkedListU8,
+}
+
+impl SyntheticAutoLayout {
+    const fn as_byte_list_layout(self) -> ByteListLayout {
+        match self {
+            SyntheticAutoLayout::FlatU8 => ByteListLayout::FlatU8,
+            SyntheticAutoLayout::ChunkedListU8 => ByteListLayout::ChunkedListU8,
+        }
+    }
+}
+
+fn auto_prove_expected_stmt(layout: SyntheticAutoLayout) -> OptionBNoStdExprAst {
     let pred_name = match layout {
-        ByteListLayout::FlatU8 => "NobleUcmAutoCodeBoundFlat",
-        ByteListLayout::ChunkedListU8 => "NobleUcmAutoCodeBoundChunked",
+        SyntheticAutoLayout::FlatU8 => "NobleUcmAutoCodeBoundFlat",
+        SyntheticAutoLayout::ChunkedListU8 => "NobleUcmAutoCodeBoundChunked",
     };
     OptionBNoStdExprAst::app(
         OptionBNoStdExprAst::Const(pred_name.to_string()),
@@ -2692,9 +2721,10 @@ fn encode_auto_chunked_list_expr(
 fn encode_auto_code_binding_nld1(
     checkpoint: &BaseEnvCheckpoint,
     code: &[u8],
-    layout: ByteListLayout,
+    layout: SyntheticAutoLayout,
 ) -> Result<Vec<u8>, UcmCliError> {
-    let max_bytes = auto_prove_max_code_bytes(layout);
+    let wire_layout = layout.as_byte_list_layout();
+    let max_bytes = auto_prove_max_code_bytes(wire_layout);
     if code.len() > max_bytes {
         return Err(UcmCliError::fail(
             E_NUCM_AUTO_CODE_TOO_LARGE,
@@ -2702,7 +2732,7 @@ fn encode_auto_code_binding_nld1(
                 "compiled code size ({} bytes) exceeds --auto `{}` nesting cap ({max_bytes} bytes \
                  for max_depth={})",
                 code.len(),
-                code_layout_str(layout),
+                code_layout_str(wire_layout),
                 LIVE_ADMIT_KERNEL_LIMITS.max_depth
             ),
         ));
@@ -2725,13 +2755,13 @@ fn encode_auto_code_binding_nld1(
     let mut next_ie = AUTO_PROVE_BASE_MAX_IE.saturating_add(1);
     let mut byte_cache = [None; 256];
     let (code_ty_ie, code_val_ie, pred_ie, pred_ok_ie) = match layout {
-        ByteListLayout::FlatU8 => (
+        SyntheticAutoLayout::FlatU8 => (
             AUTO_IE_LIST_U8_TY,
             encode_auto_flat_list_expr(&mut full, &mut next_ie, &mut byte_cache, code),
             AUTO_IE_PRED_FLAT,
             AUTO_IE_PRED_FLAT_OK,
         ),
-        ByteListLayout::ChunkedListU8 => (
+        SyntheticAutoLayout::ChunkedListU8 => (
             AUTO_IE_CHUNKED_U8_TY,
             encode_auto_chunked_list_expr(&mut full, &mut next_ie, &mut byte_cache, code),
             AUTO_IE_PRED_CHUNKED,
@@ -2769,15 +2799,16 @@ fn init_auto_prove_base_env() -> Result<AutoProveBaseEnv, String> {
         &LIVE_ADMIT_KERNEL_LIMITS,
     )
     .map_err(|e| format!("auto base checkpoint failed: {}", e.message))?;
-    let empty_flat = encode_auto_code_binding_nld1(&checkpoint, &[], ByteListLayout::FlatU8)
-        .map_err(|e| e.message)?;
+    let empty_flat =
+        encode_auto_code_binding_nld1(&checkpoint, &[], SyntheticAutoLayout::FlatU8)
+            .map_err(|e| e.message)?;
     let empty_chunked =
-        encode_auto_code_binding_nld1(&checkpoint, &[], ByteListLayout::ChunkedListU8)
+        encode_auto_code_binding_nld1(&checkpoint, &[], SyntheticAutoLayout::ChunkedListU8)
             .map_err(|e| e.message)?;
     let flat_meaning_pin = derive_delta_meaning_closure_blake3(
         &checkpoint,
         &empty_flat,
-        &auto_prove_expected_stmt(ByteListLayout::FlatU8),
+        &auto_prove_expected_stmt(SyntheticAutoLayout::FlatU8),
         AUTO_PROVE_CODE_DEF,
         ByteListLayout::FlatU8,
         LIVE_ADMIT_KERNEL_LIMITS,
@@ -2786,7 +2817,7 @@ fn init_auto_prove_base_env() -> Result<AutoProveBaseEnv, String> {
     let chunked_meaning_pin = derive_delta_meaning_closure_blake3(
         &checkpoint,
         &empty_chunked,
-        &auto_prove_expected_stmt(ByteListLayout::ChunkedListU8),
+        &auto_prove_expected_stmt(SyntheticAutoLayout::ChunkedListU8),
         AUTO_PROVE_CODE_DEF,
         ByteListLayout::ChunkedListU8,
         LIVE_ADMIT_KERNEL_LIMITS,
@@ -2855,13 +2886,13 @@ fn build_auto_policy_for_symbol(
     isa_tag: &str,
     symbol_name: &str,
     spec_id: &Blake3Hex32,
-    code_layout: ByteListLayout,
+    code_layout: SyntheticAutoLayout,
     base_env: &AutoProveBaseEnv,
 ) -> ParsedV3AdmitPolicy {
     let key = (isa_tag.to_string(), symbol_name.to_string());
     let meaning_pin = match code_layout {
-        ByteListLayout::FlatU8 => base_env.flat_meaning_pin,
-        ByteListLayout::ChunkedListU8 => base_env.chunked_meaning_pin,
+        SyntheticAutoLayout::FlatU8 => base_env.flat_meaning_pin,
+        SyntheticAutoLayout::ChunkedListU8 => base_env.chunked_meaning_pin,
     };
     let mut expected_statements = BTreeMap::new();
     expected_statements.insert(key.clone(), auto_prove_expected_stmt(code_layout));
@@ -2870,7 +2901,7 @@ fn build_auto_policy_for_symbol(
         key.clone(),
         DeltaCodeBinding {
             code_def: AUTO_PROVE_CODE_DEF.to_string(),
-            code_layout,
+            code_layout: code_layout.as_byte_list_layout(),
             meaning_closure_blake3: meaning_pin,
         },
     );
@@ -2980,7 +3011,7 @@ struct AutoProvePrepared {
 
 fn prepare_auto_prove_container(
     inp: &ProveCliArgs,
-    code_layout: ByteListLayout,
+    code_layout: SyntheticAutoLayout,
     binding: &TermBinding,
     spec_id: &Blake3Hex32,
     base_env: &AutoProveBaseEnv,
@@ -3017,17 +3048,95 @@ fn prepare_auto_prove_container(
     })
 }
 
+fn build_auto_bytearray_ref_policy_for_symbol(
+    isa_tag: &str,
+    symbol_name: &str,
+    spec_id: &Blake3Hex32,
+    meaning_pin: [u8; 32],
+) -> ParsedV3AdmitPolicy {
+    let key = (isa_tag.to_string(), symbol_name.to_string());
+    let mut expected_statements = BTreeMap::new();
+    expected_statements.insert(key.clone(), evolve_bytearray_ref_expected_stmt());
+    let mut symbol_bindings = BTreeMap::new();
+    symbol_bindings.insert(
+        key.clone(),
+        DeltaCodeBinding {
+            code_def: EVOLVE_BYTEARRAY_REF_CODE_DEF.to_string(),
+            code_layout: ByteListLayout::Blake3ByteArrayRef,
+            meaning_closure_blake3: meaning_pin,
+        },
+    );
+    let mut expected_symbol_spec_ids = BTreeMap::new();
+    expected_symbol_spec_ids.insert(key, *spec_id.as_bytes());
+    ParsedV3AdmitPolicy {
+        expected_statements,
+        symbol_bindings,
+        expected_symbol_spec_ids,
+        certified_steps_const: None,
+    }
+}
+
+fn prepare_auto_prove_bytearray_ref_container(
+    inp: &ProveCliArgs,
+    binding: &TermBinding,
+    spec_id: &Blake3Hex32,
+    fn_name: String,
+    artifact: &RegallocStoreWorldArtifact,
+) -> Result<AutoProvePrepared, UcmCliError> {
+    let compiled_code_bytes = artifact.text_bytes.len();
+    let max_bytes = auto_prove_max_code_bytes(ByteListLayout::Blake3ByteArrayRef);
+    if compiled_code_bytes > max_bytes {
+        return Err(UcmCliError::fail(
+            E_NUCM_AUTO_CODE_TOO_LARGE,
+            format!(
+                "compiled code size ({compiled_code_bytes} bytes) exceeds --auto \
+                 `blake3_bytearray_ref` cap ({max_bytes} bytes)"
+            ),
+        ));
+    }
+    let stack_bytes = artifact.static_stack_bound_bytes as u64;
+    // Integrity code-binding ONLY (NEVER behavioral proof): pin `step_bound = u64::MAX`.
+    let step_bound = u64::MAX;
+    let (contract_id, abi_id) =
+        derive_auto_contract_and_abi_ids(spec_id, &binding.dag_root, &inp.isa_tag, stack_bytes);
+    let proof_bytes = encode_evolve_bytearray_ref_nld1(&artifact.text_bytes).map_err(|e| {
+        UcmCliError::fail(
+            E_NPC1_INVALID_NLD1,
+            format!("failed encoding native single-payload ByteArrayRef NLD1 delta: {e}"),
+        )
+    })?;
+    let (npkg_bytes, exec_text_blake3, artifact_blake3) = build_auto_npkg_v3_with_target(
+        &fn_name,
+        artifact,
+        spec_id,
+        &contract_id,
+        &abi_id,
+        EVOLVE_BYTEARRAY_REF_TARGET_ROOT,
+        b"noble-ucm-prove-auto-bytearray-ref/v1",
+        &proof_bytes,
+    )?;
+    Ok(AutoProvePrepared {
+        fn_name,
+        compiled_code_bytes,
+        stack_bytes,
+        step_bound,
+        abi_id,
+        npkg_bytes,
+        proof_bytes,
+        exec_text_blake3,
+        artifact_blake3,
+    })
+}
+
 fn admit_auto_prove_prepared(
     inp: &ProveCliArgs,
-    code_layout: ByteListLayout,
     spec_id: &Blake3Hex32,
-    base_env: &AutoProveBaseEnv,
+    base_checkpoint: &BaseEnvCheckpoint,
+    parsed_policy: &ParsedV3AdmitPolicy,
     prep: &AutoProvePrepared,
 ) -> Result<ProveParetoPayload, UcmCliError> {
-    let parsed_policy =
-        build_auto_policy_for_symbol(&inp.isa_tag, &prep.fn_name, spec_id, code_layout, base_env);
     let policy = NpkgV3AdmissionPolicy {
-        base_checkpoint: &base_env.checkpoint,
+        base_checkpoint,
         expected_symbol_spec_ids: Some(&parsed_policy.expected_symbol_spec_ids),
         expected_statements: &parsed_policy.expected_statements,
         symbol_bindings: &parsed_policy.symbol_bindings,
@@ -3038,24 +3147,32 @@ fn admit_auto_prove_prepared(
         expected_exec_text_blake3: Some(*prep.exec_text_blake3.as_bytes()),
         expected_artifact_blake3: Some(*prep.artifact_blake3.as_bytes()),
     };
-    let (embed_binding, admitted) = verify_npkg_v3_embed_admitted(&prep.npkg_bytes, &auth, &policy)
+    // Shift-left tier separation: `--auto` proves tautological code-binding (`Eq.refl`) ONLY,
+    // never functional semantic equivalence, so it routes through `verify_npkg_v3_and_admit_integrity_only`
+    // (`ProofSemanticsClass::IntegrityByteBindingOnly`) and mints `IntegrityAdmittedParetoCandidate`
+    // (`ParetoAdmissionTier::IntegrityAdmitted`), NEVER `AdmittedParetoCandidate` (`ProofAdmitted`).
+    let admitted = verify_npkg_v3_and_admit_integrity_only(&prep.npkg_bytes, &auth, &policy)
         .map_err(|e| UcmCliError::fail(e.code, e.message))?;
-    if embed_binding.spec_id() != spec_id.as_bytes() {
+    if admitted.semantics_class() != ProofSemanticsClass::IntegrityByteBindingOnly {
+        return Err(UcmCliError::fail(
+            E_NPC1_INVALID_NPKG,
+            "unexpected proof semantics class from integrity-only admission",
+        ));
+    }
+    let st = admitted.view().structure();
+    if st.spec_id() != spec_id.as_bytes() {
         return Err(UcmCliError::fail(
             E_NUCM_PROVE_SPEC_MISMATCH,
             "auto Gate 17 admitted spec_id disagrees with resolved term spec_id",
         ));
     }
-    if embed_binding.abi_id() != prep.abi_id.as_bytes() {
+    if st.abi_id() != prep.abi_id.as_bytes() {
         return Err(UcmCliError::fail(
             E_NUCM_PROVE_ABI_MISMATCH,
             "auto Gate 17 admitted abi_id disagrees with resolved .npkg v3 abi_id",
         ));
     }
-    // Shift-left tier separation: `--auto` proves tautological code-binding (`Eq.refl`) ONLY,
-    // never functional semantic equivalence, so it MUST mint `IntegrityAdmittedParetoCandidate`
-    // (`ParetoAdmissionTier::IntegrityAdmitted`) and NEVER `AdmittedParetoCandidate` (`ProofAdmitted`).
-    let integrity_candidate = IntegrityAdmittedParetoCandidate::from_npkg_v3_admitted(
+    let integrity_candidate = IntegrityAdmittedParetoCandidate::from_npkg_v3_integrity_admitted(
         &admitted,
         &prep.npkg_bytes,
         ParetoCandidateMetrics {
@@ -3085,7 +3202,7 @@ fn admit_auto_prove_prepared(
             ),
         ));
     }
-    let proof_table_bytes = admitted.view().structure().proof_table_slice().to_vec();
+    let proof_table_bytes = st.proof_table_slice().to_vec();
     let proof_table_blob = Blake3Hex32::of_bytes(&proof_table_bytes);
     if &proof_table_blob != integrity_candidate.proof_blob_blake3() {
         return Err(UcmCliError::fail(
@@ -3104,7 +3221,7 @@ fn admit_auto_prove_prepared(
         candidate: integrity_candidate,
         proof_table_blob,
         proof_table_bytes,
-        replayed_symbol_count: embed_binding.replayed_symbol_count(),
+        replayed_symbol_count: admitted.view().replayed_symbol_count(),
         kernel_replay_steps,
     })
 }
@@ -3664,20 +3781,97 @@ fn validate_auto_prove_artifacts(
         }
     }
 
+    if code_layout == ByteListLayout::Blake3ByteArrayRef {
+        let base_checkpoint = evolve_bytearray_ref_base_checkpoint()
+            .map_err(|e| UcmCliError::fail(E_NUCM_PROVE_POLICY_INVALID, e))?;
+        let meaning_pin = evolve_bytearray_ref_meaning_pin()
+            .map_err(|e| UcmCliError::fail(E_NUCM_PROVE_POLICY_INVALID, e))?;
+        let prep =
+            prepare_auto_prove_bytearray_ref_container(inp, binding, &spec_id, fn_name, &artifact)?;
+        let parsed_policy = build_auto_bytearray_ref_policy_for_symbol(
+            &inp.isa_tag,
+            &prep.fn_name,
+            &spec_id,
+            meaning_pin,
+        );
+        let semantics_blake3 = Blake3Hex32::from_bytes(base_checkpoint.closure_blake3());
+        let npkg_v3_blob = Blake3Hex32::of_bytes(&prep.npkg_bytes);
+        let proof_nld1_blob = Blake3Hex32::of_bytes(&prep.proof_bytes);
+        let pareto_payload =
+            admit_auto_prove_prepared(inp, &spec_id, base_checkpoint, &parsed_policy, &prep)?;
+        let replay_steps = match &pareto_payload {
+            ProveParetoPayload::IntegrityAdmitted {
+                candidate: _,
+                proof_table_blob: _,
+                proof_table_bytes: _,
+                replayed_symbol_count: _,
+                kernel_replay_steps,
+            } => *kernel_replay_steps,
+            ProveParetoPayload::StructuralUnadmitted(_)
+            | ProveParetoPayload::ProofAdmitted {
+                candidate: _,
+                proof_table_blob: _,
+                proof_table_bytes: _,
+                replayed_symbol_count: _,
+                kernel_replay_steps: _,
+                auth_mode: _,
+            } => 0,
+        };
+        let nld1_len = prep.proof_bytes.len();
+        return Ok(VerifiedProveInputs {
+            spec_id,
+            abi_id: prep.abi_id,
+            effective_checker_id: inp.checker_id.clone(),
+            semantics_blake3,
+            npkg_bytes: prep.npkg_bytes,
+            npkg_v3_blob,
+            proof_bytes: prep.proof_bytes,
+            proof_nld1_blob,
+            cache_entry: None,
+            nanoda_stack_bytes: 0,
+            con_ron_verified: false,
+            leanchecker_verified: false,
+            pareto_payload,
+            auto_telemetry: Some(AutoProveTelemetry {
+                code_layout: ByteListLayout::Blake3ByteArrayRef,
+                compiled_code_bytes: prep.compiled_code_bytes,
+                behavioral_proof_discharged: false,
+                step_bound: prep.step_bound,
+                cert_kind: None,
+                toolchain_pinned: None,
+                bytearray_ref_o1_verified: true,
+                bytearray_ref_cic_steps: Some(replay_steps),
+                bytearray_ref_nld1_bytes_len: Some(nld1_len),
+            }),
+        });
+    }
+
+    let synth_layout = match code_layout {
+        ByteListLayout::FlatU8 => SyntheticAutoLayout::FlatU8,
+        ByteListLayout::ChunkedListU8 => SyntheticAutoLayout::ChunkedListU8,
+        ByteListLayout::Blake3ByteArrayRef => {
+            return Err(ucm_usage_err(
+                "internal invariant: Blake3ByteArrayRef handled above",
+            ));
+        }
+    };
     let base_env = auto_prove_base_env()?;
     let prep = prepare_auto_prove_container(
         inp,
-        code_layout,
+        synth_layout,
         binding,
         &spec_id,
         base_env,
         fn_name,
         &artifact,
     )?;
+    let parsed_policy =
+        build_auto_policy_for_symbol(&inp.isa_tag, &prep.fn_name, &spec_id, synth_layout, base_env);
     let semantics_blake3 = Blake3Hex32::from_bytes(base_env.checkpoint.closure_blake3());
     let npkg_v3_blob = Blake3Hex32::of_bytes(&prep.npkg_bytes);
     let proof_nld1_blob = Blake3Hex32::of_bytes(&prep.proof_bytes);
-    let pareto_payload = admit_auto_prove_prepared(inp, code_layout, &spec_id, base_env, &prep)?;
+    let pareto_payload =
+        admit_auto_prove_prepared(inp, &spec_id, &base_env.checkpoint, &parsed_policy, &prep)?;
     // Honest kernel reporting: `--auto` runs `#![no_std]` `NoStdLeanKernel` ONLY — it NEVER runs
     // `nanoda_bin`, `con-ron`, or `leanchecker-paranoid`, so it MUST NOT fabricate an `NPC1`
     // `OptionBProof` cache entry claiming 8 MiB nanoda / con-ron / leanchecker verification.

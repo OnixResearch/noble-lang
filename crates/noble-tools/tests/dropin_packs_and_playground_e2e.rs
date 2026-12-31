@@ -5,13 +5,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use noble_tools::native_refine_cli::{
+    NOBLE_LEAN_OLEAN_DIR_ENV, PINNED_EXT6_BUF_CERT_MEANING_BLAKE3, PINNED_EXT6_MEANING_BLAKE3,
+};
 use noble_tools::stdlib_ffi_pack::{
-    build_canonical_dropin_pack_suite, export_ffi_pack, verify_dropin_pack_suite_admitted,
+    build_behavioral_spec_verified_dropin_pack, build_canonical_dropin_pack_suite, export_ffi_pack,
+    verify_behavioral_dropin_pack_with_out_of_band_policy, verify_dropin_pack_suite_admitted,
     verify_dropin_pack_suite_with_out_of_band_pins, verify_ffi_pack, DropInPackSuite,
     FfiPackConfig, StdlibFfiKernelId, DROPIN_EVIDENCE_TIER_CODE_DIGEST_BOUND_ONLY,
-    DROPIN_PACK_ADMISSION_REPORT_SCHEMA_V1, E_DROPIN_PACK_PIN_MISMATCH,
-    E_FFI_PACK_DUPLICATE_KERNEL, E_FFI_PACK_FORGED_ADMISSION, E_FFI_PACK_INVALID_MANIFEST,
-    E_FFI_PACK_SYMLINK_FORBIDDEN,
+    DROPIN_EVIDENCE_TIER_SPEC_VERIFIED_BEHAVIORAL_EXT6, DROPIN_PACK_ADMISSION_REPORT_SCHEMA_V1,
+    E_DROPIN_PACK_ADMISSION_FAILED, E_DROPIN_PACK_PIN_MISMATCH,
+    E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN, E_FFI_PACK_DUPLICATE_KERNEL, E_FFI_PACK_FORGED_ADMISSION,
+    E_FFI_PACK_INVALID_MANIFEST, E_FFI_PACK_SYMLINK_FORBIDDEN,
 };
 use noble_tools::wasm_playground::{
     cached_bytearray_ref_base_env, render_playground_html_page,
@@ -96,10 +101,12 @@ fn dropin_pack_suites_build_admit_and_reject_1bit_tamper() {
             .expect("read Go binding");
         let bun_bind = fs::read_to_string(tmp.path().join(format!("bindings/{slug}.bun.ts")))
             .expect("read Bun TS binding");
-        assert!(c_header.contains("noble_npkg_open_admitted_v3"));
-        assert!(rs_bind.contains("verify_npkg_v3_embed_admitted"));
-        assert!(go_bind.contains("noble_npkg_open_admitted_v3"));
-        assert!(bun_bind.contains("noble_npkg_open_admitted_v3"));
+        assert!(c_header.contains("noble_npkg_open_integrity_v3"));
+        assert!(!c_header.contains("noble_npkg_open_admitted_v3"));
+        assert!(rs_bind.contains("verify_npkg_v3_and_admit_integrity_only"));
+        assert!(rs_bind.contains("noble_npkg_open_integrity_v3"));
+        assert!(go_bind.contains("noble_npkg_open_integrity_v3"));
+        assert!(bun_bind.contains("noble_npkg_open_integrity_v3"));
 
         let mut all_files = Vec::new();
         walk_files(tmp.path(), &mut all_files);
@@ -110,6 +117,12 @@ fn dropin_pack_suites_build_admit_and_reject_1bit_tamper() {
                 "Gate 22 forbids .{ext} file in pack: {}",
                 f.display()
             );
+            assert_ne!(
+                ext,
+                "nld1",
+                "single-payload ByteArrayRef pack must not emit duplicate sidecar .nld1 file: {}",
+                f.display()
+            );
             if matches!(ext, "h" | "rs" | "go" | "ts" | "json") {
                 let txt = fs::read_to_string(f).expect("read text artifact");
                 assert!(
@@ -118,6 +131,17 @@ fn dropin_pack_suites_build_admit_and_reject_1bit_tamper() {
                     f.display()
                 );
             }
+        }
+        let policy_doc: serde_json::Value = serde_json::from_slice(
+            &fs::read(&built.admission_policy_path).expect("read admission policy"),
+        )
+        .expect("parse admission policy");
+        for sym in policy_doc["symbols"].as_array().expect("policy symbols") {
+            assert_eq!(sym["code_layout"], "blake3_bytearray_ref");
+            assert!(
+                sym.get("bytearray_ref").is_none(),
+                "single-payload ByteArrayRef policy must not carry duplicate sidecar block"
+            );
         }
 
         // Copy pins and policy to an out-of-band consumer directory and verify with explicit base pin.
@@ -163,14 +187,47 @@ fn dropin_pack_suites_build_admit_and_reject_1bit_tamper() {
         assert!(!report.independent_kernel_verified());
         assert_eq!(report.replayed_symbol_count(), report.symbol_count());
         assert_eq!(report.bytearray_ref_verified_count(), report.symbol_count());
-        assert!(
-            report.max_bytearray_ref_cic_steps() > 0
-                && report.max_bytearray_ref_cic_steps() < BYTEARRAY_REF_MAX_CIC_STEPS,
-            "suite {} ByteArrayRef CIC steps {} must be in 1..{}",
-            suite.as_str(),
+        assert_eq!(
             report.max_bytearray_ref_cic_steps(),
+            148,
+            "suite {} single-payload ByteArrayRef CIC steps must be exactly 148 (< {})",
+            suite.as_str(),
             BYTEARRAY_REF_MAX_CIC_STEPS
         );
+
+        // Digest-bound Eq c c pack MUST be rejected from SPEC_VERIFIED_BEHAVIORAL_EXT6!
+        let err_digest_as_beh = verify_behavioral_dropin_pack_with_out_of_band_policy(
+            tmp.path(),
+            &oob_pins,
+            &oob_policy,
+            &base_closure_hex,
+            Some(&base_env.checkpoint),
+        )
+        .expect_err("digest-bound Eq c c pack MUST NOT earn SPEC_VERIFIED_BEHAVIORAL_EXT6");
+        assert_eq!(err_digest_as_beh.code, E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN);
+
+        // Audit #2B P3-6.3: Omitting `base_closure_blake3` in `admission-policy.json` MUST fail closed!
+        let orig_oob_pol_str = fs::read_to_string(&oob_policy).expect("read oob policy");
+        let mut missing_base_pol: serde_json::Value =
+            serde_json::from_str(&orig_oob_pol_str).expect("parse oob policy");
+        missing_base_pol
+            .as_object_mut()
+            .expect("policy obj")
+            .remove("base_closure_blake3");
+        fs::write(
+            &oob_policy,
+            serde_json::to_vec_pretty(&missing_base_pol).unwrap(),
+        )
+        .expect("write policy missing base_closure_blake3");
+        let err_missing_base = verify_dropin_pack_suite_with_out_of_band_pins(
+            tmp.path(),
+            &oob_pins,
+            &oob_policy,
+            &base_closure_hex,
+        )
+        .expect_err("admission-policy missing base_closure_blake3 MUST fail closed");
+        assert_eq!(err_missing_base.code, E_FFI_PACK_INVALID_MANIFEST);
+        fs::write(&oob_policy, &orig_oob_pol_str).expect("restore oob policy");
 
         // Self-attested in-bundle wrapper must honestly flag self_attested_in_bundle_only=true,
         // authenticated=false, admitted=false, spec_verified=false!
@@ -248,8 +305,8 @@ fn dropin_pack_suites_build_admit_and_reject_1bit_tamper() {
                 "noble-pack verify-bundle missing honest CODE_DIGEST_BOUND_ONLY verdict:\n{stdout}"
             );
             assert!(
-                stdout.contains(&format!("bytearray_ref_verified={}", report.symbol_count())),
-                "noble-pack verify-bundle missing bytearray_ref_verified count:\n{stdout}"
+                stdout.contains(&format!("symbols={}", report.symbol_count())),
+                "noble-pack verify-bundle missing symbols count:\n{stdout}"
             );
         }
 
@@ -269,26 +326,20 @@ fn dropin_pack_suites_build_admit_and_reject_1bit_tamper() {
         assert!(!err_npkg.code.is_empty());
         fs::write(&built.npkg_path, &orig_npkg).expect("restore orig npkg");
 
-        // Negative control 2: 1-bit tamper in a ByteArrayRef `.nld1` file MUST fail closed.
-        let bref_file = all_files
-            .iter()
-            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("nld1"))
-            .expect("pack must contain ByteArrayRef .nld1 proofs")
-            .clone();
-        let orig_bref = fs::read(&bref_file).expect("read orig nld1");
-        let mut bad_bref = orig_bref.clone();
-        let bmid = bad_bref.len() / 2;
-        bad_bref[bmid] ^= 0x01;
-        fs::write(&bref_file, &bad_bref).expect("write tampered nld1");
+        // Negative control 2: 1-bit tamper in embedded NPTB proof region of `.npkg` MUST fail closed.
+        let mut bad_nptb = orig_npkg.clone();
+        let nptb_idx = bad_nptb.len().saturating_sub(32);
+        bad_nptb[nptb_idx] ^= 0x01;
+        fs::write(&built.npkg_path, &bad_nptb).expect("write NPTB-tampered npkg");
         let err_bref = verify_dropin_pack_suite_with_out_of_band_pins(
             tmp.path(),
             &oob_pins,
             &oob_policy,
             &base_closure_hex,
         )
-        .expect_err("1-bit tampered ByteArrayRef .nld1 must fail verification");
+        .expect_err("1-bit tampered embedded NPTB ByteArrayRef proof must fail verification");
         assert!(!err_bref.code.is_empty());
-        fs::write(&bref_file, &orig_bref).expect("restore orig nld1");
+        fs::write(&built.npkg_path, &orig_npkg).expect("restore orig npkg");
 
         // Negative control 3: Forging execution_admitted=true in manifest.json MUST fail closed.
         let orig_manifest = fs::read_to_string(&built.manifest_path).expect("read manifest");
@@ -690,4 +741,440 @@ fn wasm_playground_negative_controls_and_self_contained_html() {
     assert!(html.contains("execution_admitted"));
     assert!(html.contains("digest-binding ONLY"));
     assert!(!html.contains(".mjs"));
+}
+
+fn resolve_ext6_test_olean_dir() -> PathBuf {
+    if let Some(p) = env::var_os("NOBLE_EXT6_TEST_OLEAN_DIR")
+        .or_else(|| env::var_os(NOBLE_LEAN_OLEAN_DIR_ENV))
+        .map(PathBuf::from)
+        .filter(|p| p.join("NobleNativeRefineExt6.olean").is_file())
+    {
+        return p;
+    }
+    for sub in ["noble-ext6-audit2-oleans", "noble-ext6-combined-oleans"] {
+        let cand = env::temp_dir().join(sub);
+        if cand.join("NobleNativeRefineExt6.olean").is_file() {
+            return cand;
+        }
+    }
+    panic!(
+        "NobleNativeRefineExt6.olean required for behavioral drop-in pack E2E \
+         (set {NOBLE_LEAN_OLEAN_DIR_ENV} or NOBLE_EXT6_TEST_OLEAN_DIR)"
+    );
+}
+
+#[test]
+fn behavioral_spec_verified_ext6_dropin_pack_and_negative_controls() {
+    let olean_dir = resolve_ext6_test_olean_dir();
+
+    // Test BOTH compiled-in-pinned Ext6 machine-byte refinement classes:
+    // - NobleCrypto -> Ext6DecodedLoopCert (PINNED_EXT6_MEANING_BLAKE3)
+    // - NobleParse  -> Ext6BufKernelCert   (PINNED_EXT6_BUF_CERT_MEANING_BLAKE3)
+    let cases = [
+        (DropInPackSuite::NobleCrypto, PINNED_EXT6_MEANING_BLAKE3),
+        (
+            DropInPackSuite::NobleParse,
+            PINNED_EXT6_BUF_CERT_MEANING_BLAKE3,
+        ),
+    ];
+
+    for (idx, (suite, expected_pin)) in cases.iter().enumerate() {
+        let pack_tmp = TempDirGuard::new(&format!("beh-ext6-{}", suite.as_str()));
+        let built =
+            build_behavioral_spec_verified_dropin_pack(*suite, pack_tmp.path(), Some(&olean_dir))
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "build_behavioral_spec_verified_dropin_pack({}) failed: {e}",
+                        suite.as_str()
+                    )
+                });
+        assert!(!built.execution_admitted());
+        assert_eq!(built.base_closure_blake3(), *expected_pin);
+        assert_eq!(built.symbol_count(), 2);
+        assert!(built.npkg_path().is_file());
+        assert!(pack_tmp
+            .path()
+            .join("proofs/base-checkpoint.ndjson")
+            .is_file());
+
+        // Check emitted C / Rust / Go / Bun bindings carry exact behavioral symbols + FullIsaAdmitted API!
+        let slug = suite.as_str();
+        let c_header = fs::read_to_string(pack_tmp.path().join(format!("include/{slug}.h")))
+            .expect("read behavioral C header");
+        let rs_bind = fs::read_to_string(pack_tmp.path().join(format!("bindings/{slug}.rs")))
+            .expect("read behavioral Rust binding");
+        let go_bind = fs::read_to_string(pack_tmp.path().join(format!("bindings/{slug}.go")))
+            .expect("read behavioral Go binding");
+        let bun_bind = fs::read_to_string(pack_tmp.path().join(format!("bindings/{slug}.bun.ts")))
+            .expect("read behavioral Bun TS binding");
+        assert!(c_header.contains("noble_npkg_open_admitted_v3"));
+        assert!(!c_header.contains("noble_npkg_open_integrity_v3"));
+        assert!(rs_bind.contains("verify_npkg_v3_embed_admitted"));
+        assert!(rs_bind.contains("noble_npkg_open_admitted_v3"));
+        assert!(go_bind.contains("noble_npkg_open_admitted_v3"));
+        assert!(bun_bind.contains("noble_npkg_open_admitted_v3"));
+        let expected_beh_syms: &[&str] = match suite {
+            DropInPackSuite::NobleCrypto => {
+                &["noble_ext6_round_accum", "noble_ext6_counter_stride"]
+            }
+            DropInPackSuite::NobleParse => {
+                &["noble_ext6_buf_copy_u64", "noble_ext6_buf_copy_u64_off8"]
+            }
+            DropInPackSuite::NobleDbKernels => {
+                &["noble_ext6_page_scan_accum", "noble_ext6_wal_stride_accum"]
+            }
+        };
+        for sym in expected_beh_syms {
+            assert!(
+                c_header.contains(sym),
+                "behavioral C header missing {sym}"
+            );
+            assert!(
+                rs_bind.contains(sym),
+                "behavioral Rust binding missing {sym}"
+            );
+            assert!(go_bind.contains(sym), "behavioral Go binding missing {sym}");
+            assert!(
+                bun_bind.contains(sym),
+                "behavioral Bun binding missing {sym}"
+            );
+        }
+        assert!(!rs_bind.contains("noble_blake3_compress"));
+
+        // Stage out-of-band consumer pins + policy strictly outside pack_dir.
+        let oob_tmp = TempDirGuard::new(&format!("beh-ext6-oob-{}", suite.as_str()));
+        let oob_pins = oob_tmp.path().join("pinned-spec-manifest.json");
+        let oob_policy = oob_tmp.path().join("admission-policy.json");
+        fs::copy(built.pinned_spec_manifest_path(), &oob_pins).expect("copy oob pins");
+        fs::copy(built.admission_policy_path(), &oob_policy).expect("copy oob policy");
+
+        // 1. Genuine behavioral Gate-17 verification -> admitted=true, spec_verified=true,
+        //    evidence_tier="SPEC_VERIFIED_BEHAVIORAL_EXT6"!
+        let report = verify_behavioral_dropin_pack_with_out_of_band_policy(
+            pack_tmp.path(),
+            &oob_pins,
+            &oob_policy,
+            expected_pin,
+            Some(built.base_checkpoint()),
+        )
+        .unwrap_or_else(|e| {
+            panic!(
+                "verify_behavioral_dropin_pack_with_out_of_band_policy({}) failed: {e}",
+                suite.as_str()
+            )
+        });
+        assert_eq!(report.schema(), DROPIN_PACK_ADMISSION_REPORT_SCHEMA_V1);
+        assert_eq!(report.suite(), *suite);
+        assert!(report.admitted());
+        assert!(report.spec_verified());
+        assert!(report.integrity_bound());
+        assert!(!report.bytearray_ref_digest_bound());
+        assert_eq!(
+            report.evidence_tier(),
+            DROPIN_EVIDENCE_TIER_SPEC_VERIFIED_BEHAVIORAL_EXT6
+        );
+        assert!(!report.self_attested_in_bundle_only());
+        assert!(report.code_bound());
+        assert!(report.authenticated());
+        assert!(!report.independent_kernel_verified());
+        assert_eq!(report.replayed_symbol_count(), 2);
+
+        // Also verify standalone cold load from `proofs/base-checkpoint.ndjson` (`None`) on first suite.
+        if idx == 0 {
+            let cold_report = verify_behavioral_dropin_pack_with_out_of_band_policy(
+                pack_tmp.path(),
+                &oob_pins,
+                &oob_policy,
+                expected_pin,
+                None,
+            )
+            .expect("standalone cold verification from proofs/base-checkpoint.ndjson must pass");
+            assert!(cold_report.admitted());
+            assert!(cold_report.spec_verified());
+            assert_eq!(
+                cold_report.evidence_tier(),
+                DROPIN_EVIDENCE_TIER_SPEC_VERIFIED_BEHAVIORAL_EXT6
+            );
+        }
+
+        // Negative control 1: In-bundle policy OR in-bundle pins MUST fail closed!
+        let err_in_bundle_pol = verify_behavioral_dropin_pack_with_out_of_band_policy(
+            pack_tmp.path(),
+            &oob_pins,
+            built.admission_policy_path(),
+            expected_pin,
+            Some(built.base_checkpoint()),
+        )
+        .expect_err("in-bundle policy MUST be rejected");
+        assert_eq!(err_in_bundle_pol.code, E_DROPIN_PACK_PIN_MISMATCH);
+
+        let err_in_bundle_pins = verify_behavioral_dropin_pack_with_out_of_band_policy(
+            pack_tmp.path(),
+            built.pinned_spec_manifest_path(),
+            &oob_policy,
+            expected_pin,
+            Some(built.base_checkpoint()),
+        )
+        .expect_err("in-bundle pins MUST be rejected");
+        assert_eq!(err_in_bundle_pins.code, E_DROPIN_PACK_PIN_MISMATCH);
+
+        // Negative control 2: 1-bit tamper in `.npkg` MUST fail closed (pin check AND Gate-17 replay)!
+        let orig_npkg = fs::read(built.npkg_path()).expect("read behavioral npkg");
+        let mut bad_npkg = orig_npkg.clone();
+        let flip_idx = bad_npkg.len() / 2;
+        bad_npkg[flip_idx] ^= 0x01;
+        fs::write(built.npkg_path(), &bad_npkg).expect("write tampered behavioral npkg");
+        let err_tamper_pin = verify_behavioral_dropin_pack_with_out_of_band_policy(
+            pack_tmp.path(),
+            &oob_pins,
+            &oob_policy,
+            expected_pin,
+            Some(built.base_checkpoint()),
+        )
+        .expect_err("1-bit tampered .npkg MUST fail closed");
+        assert_eq!(err_tamper_pin.code, E_DROPIN_PACK_PIN_MISMATCH);
+
+        // Even if out-of-band expected_npkg_blake3 is updated to the tampered bytes, Gate-17 MUST reject!
+        let orig_pins_str = fs::read_to_string(&oob_pins).expect("read oob pins");
+        let mut rehashed_pins: serde_json::Value =
+            serde_json::from_str(&orig_pins_str).expect("parse oob pins");
+        rehashed_pins["expected_npkg_blake3"] =
+            serde_json::Value::String(encode_hex(blake3::hash(&bad_npkg).as_bytes()));
+        fs::write(
+            &oob_pins,
+            serde_json::to_vec_pretty(&rehashed_pins).unwrap(),
+        )
+        .expect("write rehashed pins");
+        let err_tamper_g17 = verify_behavioral_dropin_pack_with_out_of_band_policy(
+            pack_tmp.path(),
+            &oob_pins,
+            &oob_policy,
+            expected_pin,
+            Some(built.base_checkpoint()),
+        )
+        .expect_err("1-bit tampered .npkg with updated pin MUST still fail Gate-17");
+        assert_eq!(err_tamper_g17.code, E_DROPIN_PACK_ADMISSION_FAILED);
+        fs::write(&oob_pins, &orig_pins_str).expect("restore oob pins");
+        fs::write(built.npkg_path(), &orig_npkg).expect("restore behavioral npkg");
+
+        // Negative control 3: `Eq c c` reflexivity statement MUST be rejected from SPEC_VERIFIED_BEHAVIORAL_EXT6!
+        let orig_pol_str = fs::read_to_string(&oob_policy).expect("read oob policy");
+        let mut eq_pol: serde_json::Value =
+            serde_json::from_str(&orig_pol_str).expect("parse oob policy");
+        eq_pol["symbols"][0]["expected_statement"] = serde_json::json!({
+            "app": {
+                "fn": {
+                    "app": {
+                        "fn": { "const": "Eq" },
+                        "arg": { "const": "NobleAutoCode" }
+                    }
+                },
+                "arg": { "const": "NobleAutoCode" }
+            }
+        });
+        fs::write(&oob_policy, serde_json::to_vec_pretty(&eq_pol).unwrap())
+            .expect("write Eq c c policy");
+        let err_eq = verify_behavioral_dropin_pack_with_out_of_band_policy(
+            pack_tmp.path(),
+            &oob_pins,
+            &oob_policy,
+            expected_pin,
+            Some(built.base_checkpoint()),
+        )
+        .expect_err(
+            "Eq c c reflexivity statement MUST be rejected from SPEC_VERIFIED_BEHAVIORAL_EXT6",
+        );
+        assert_eq!(err_eq.code, E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN);
+
+        // Negative control 4: Digest-only `blake3_bytearray_ref` layout MUST be rejected from SPEC_VERIFIED_BEHAVIORAL_EXT6!
+        let mut bref_pol: serde_json::Value =
+            serde_json::from_str(&orig_pol_str).expect("parse oob policy");
+        bref_pol["symbols"][0]["code_layout"] = serde_json::json!("blake3_bytearray_ref");
+        fs::write(&oob_policy, serde_json::to_vec_pretty(&bref_pol).unwrap())
+            .expect("write bref layout policy");
+        let err_bref_lay = verify_behavioral_dropin_pack_with_out_of_band_policy(
+            pack_tmp.path(),
+            &oob_pins,
+            &oob_policy,
+            expected_pin,
+            Some(built.base_checkpoint()),
+        )
+        .expect_err(
+            "blake3_bytearray_ref layout MUST be rejected from SPEC_VERIFIED_BEHAVIORAL_EXT6",
+        );
+        assert_eq!(err_bref_lay.code, E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN);
+        fs::write(&oob_policy, &orig_pol_str).expect("restore oob policy");
+
+        // Negative control 5: Forged `execution_admitted: true` in manifest.json MUST fail closed!
+        let orig_man = fs::read_to_string(built.manifest_path()).expect("read manifest");
+        let forged_man = orig_man.replace(
+            "\"execution_admitted\": false",
+            "\"execution_admitted\": true",
+        );
+        fs::write(built.manifest_path(), &forged_man).expect("write forged manifest");
+        let err_forged = verify_behavioral_dropin_pack_with_out_of_band_policy(
+            pack_tmp.path(),
+            &oob_pins,
+            &oob_policy,
+            expected_pin,
+            Some(built.base_checkpoint()),
+        )
+        .expect_err("forged execution_admitted=true manifest MUST fail closed");
+        assert_eq!(err_forged.code, E_FFI_PACK_FORGED_ADMISSION);
+        fs::write(built.manifest_path(), &orig_man).expect("restore manifest");
+
+        // Negative control 6 (Audit #2B P1 #1): Vacuous `ForallE` wrappers and displaced
+        // `code_def` positions MUST fail closed with `E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN`!
+        let orig_pol_doc: serde_json::Value =
+            serde_json::from_str(&orig_pol_str).expect("parse oob policy");
+        let orig_stmt = orig_pol_doc["symbols"][0]["expected_statement"].clone();
+        let code_def_name = orig_pol_doc["symbols"][0]["code_def"]
+            .as_str()
+            .expect("symbol code_def")
+            .to_string();
+        let head_pred = match suite {
+            DropInPackSuite::NobleCrypto | DropInPackSuite::NobleDbKernels => {
+                "NobleNativeExt6.Ext6DecodedLoopCert"
+            }
+            DropInPackSuite::NobleParse => "NobleNativeExt6.Ext6BufKernelCert",
+        };
+
+        // 6a: `∀ (_ : False), Ext6*Cert malicious_code ...`
+        let mut vacuous_false_pol = orig_pol_doc.clone();
+        vacuous_false_pol["symbols"][0]["expected_statement"] = serde_json::json!({
+            "forall": {
+                "ty": { "const": "False" },
+                "body": orig_stmt
+            }
+        });
+        fs::write(
+            &oob_policy,
+            serde_json::to_vec_pretty(&vacuous_false_pol).unwrap(),
+        )
+        .expect("write vacuous False forall policy");
+        let err_vacuous_false = verify_behavioral_dropin_pack_with_out_of_band_policy(
+            pack_tmp.path(),
+            &oob_pins,
+            &oob_policy,
+            expected_pin,
+            Some(built.base_checkpoint()),
+        )
+        .expect_err("vacuous `∀ (_ : False), Ext6*Cert ...` MUST be rejected fail-closed");
+        assert_eq!(err_vacuous_false.code, E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN);
+
+        // 6b: `∀ (_ : Dummy malicious_code), Ext6*Cert benign_code ...`
+        let benign_body = match suite {
+            DropInPackSuite::NobleCrypto | DropInPackSuite::NobleDbKernels => serde_json::json!({
+                "app": {
+                    "fn": {
+                        "app": {
+                            "fn": { "const": head_pred },
+                            "arg": { "const": "BenignCode" }
+                        }
+                    },
+                    "arg": { "const": "BenignSpec" }
+                }
+            }),
+            DropInPackSuite::NobleParse => serde_json::json!({
+                "app": {
+                    "fn": {
+                        "app": {
+                            "fn": {
+                                "app": {
+                                    "fn": { "const": head_pred },
+                                    "arg": { "const": "BenignCode" }
+                                }
+                            },
+                            "arg": { "const": "BenignSpec" }
+                        }
+                    },
+                    "arg": { "const": "BenignBound" }
+                }
+            }),
+        };
+        let mut dummy_binder_pol = orig_pol_doc.clone();
+        dummy_binder_pol["symbols"][0]["expected_statement"] = serde_json::json!({
+            "forall": {
+                "ty": {
+                    "app": {
+                        "fn": { "const": "Dummy" },
+                        "arg": { "const": code_def_name }
+                    }
+                },
+                "body": benign_body
+            }
+        });
+        fs::write(
+            &oob_policy,
+            serde_json::to_vec_pretty(&dummy_binder_pol).unwrap(),
+        )
+        .expect("write dummy binder forall policy");
+        let err_dummy_binder = verify_behavioral_dropin_pack_with_out_of_band_policy(
+            pack_tmp.path(),
+            &oob_pins,
+            &oob_policy,
+            expected_pin,
+            Some(built.base_checkpoint()),
+        )
+        .expect_err("`∀ (_ : Dummy code_def), Ext6*Cert benign_code ...` MUST be rejected");
+        assert_eq!(err_dummy_binder.code, E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN);
+
+        // 6c: Displaced `code_def` at arg1 instead of arg0 (`Ext6*Cert BenignCode code_def ...`)
+        let displaced_stmt = match suite {
+            DropInPackSuite::NobleCrypto | DropInPackSuite::NobleDbKernels => serde_json::json!({
+                "app": {
+                    "fn": {
+                        "app": {
+                            "fn": { "const": head_pred },
+                            "arg": { "const": "BenignCode" }
+                        }
+                    },
+                    "arg": { "const": code_def_name }
+                }
+            }),
+            DropInPackSuite::NobleParse => serde_json::json!({
+                "app": {
+                    "fn": {
+                        "app": {
+                            "fn": {
+                                "app": {
+                                    "fn": { "const": head_pred },
+                                    "arg": { "const": "BenignCode" }
+                                }
+                            },
+                            "arg": { "const": code_def_name }
+                        }
+                    },
+                    "arg": { "const": "BenignBound" }
+                }
+            }),
+        };
+        let mut displaced_pol = orig_pol_doc.clone();
+        displaced_pol["symbols"][0]["expected_statement"] = displaced_stmt;
+        fs::write(
+            &oob_policy,
+            serde_json::to_vec_pretty(&displaced_pol).unwrap(),
+        )
+        .expect("write displaced code_def policy");
+        let err_displaced = verify_behavioral_dropin_pack_with_out_of_band_policy(
+            pack_tmp.path(),
+            &oob_pins,
+            &oob_policy,
+            expected_pin,
+            Some(built.base_checkpoint()),
+        )
+        .expect_err("displaced non-arg0 code_def MUST be rejected fail-closed");
+        assert_eq!(err_displaced.code, E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN);
+        fs::write(&oob_policy, &orig_pol_str).expect("restore oob policy");
+
+        println!(
+            "[V14-SPEC-PACKS Behavioral] suite={} symbols={} tier={} admitted={} spec_verified={} replay_us={}",
+            suite.as_str(),
+            report.symbol_count(),
+            report.evidence_tier(),
+            report.admitted(),
+            report.spec_verified(),
+            report.bytearray_ref_replay_us(),
+        );
+    }
 }

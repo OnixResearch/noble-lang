@@ -125,6 +125,7 @@ fn hash_v3_admission_policy(
         let layout_tag = match binding.code_layout {
             noble_verify_core::option_b_dag::ByteListLayout::FlatU8 => 0u8,
             noble_verify_core::option_b_dag::ByteListLayout::ChunkedListU8 => 1u8,
+            noble_verify_core::option_b_dag::ByteListLayout::Blake3ByteArrayRef => 2u8,
         };
         h.update(&[layout_tag]);
         h.update(&binding.meaning_closure_blake3);

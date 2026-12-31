@@ -183,7 +183,7 @@ pub enum CicDeclKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CicTypingDecl {
     pub decl_id: u32,
-    pub type_expr_id: u32,
+    pub type_expr_id: u64,
     pub level_param_count: u32,
     pub kind: CicDeclKind,
 }
@@ -931,7 +931,7 @@ pub open spec fn spec_closed_term_typed_in_env(
     env: Seq<CicTypingDecl>,
     decl_idx: int,
     expected_decl_id: u32,
-    expected_ty_id: u32,
+    expected_ty_id: u64,
 ) -> bool {
     0 <= decl_idx < env.len()
         && env[decl_idx].decl_id == expected_decl_id
@@ -957,7 +957,7 @@ pub proof fn lemma_env_extension_preserves_typing(
     fresh_decl: CicTypingDecl,
     decl_idx: int,
     expected_decl_id: u32,
-    expected_ty_id: u32,
+    expected_ty_id: u64,
     ref_indices: Seq<int>,
 )
     requires
@@ -1878,9 +1878,7 @@ pub fn verify_cic_bytearray_ref_admission(
                 CoreByteArrayReflectError::DigestMismatch
                 | CoreByteArrayReflectError::InvalidDigestLength
                 | CoreByteArrayReflectError::InvalidHexDigest
-                | CoreByteArrayReflectError::InvalidDecimalLength
-                | CoreByteArrayReflectError::InvalidTypeExpr
-                | CoreByteArrayReflectError::InvalidValueExpr,
+                | CoreByteArrayReflectError::InvalidDecimalLength,
             ) => {
                 return Err(CicSoundnessError::CodeDigestMismatch);
             }

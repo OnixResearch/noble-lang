@@ -653,6 +653,7 @@ pub fn compute_expected_statements_blake3(
         hasher.update(&[match code_layout {
             noble_verify_core::option_b_dag::ByteListLayout::FlatU8 => 0u8,
             noble_verify_core::option_b_dag::ByteListLayout::ChunkedListU8 => 1u8,
+            noble_verify_core::option_b_dag::ByteListLayout::Blake3ByteArrayRef => 2u8,
         }]);
         hasher.update(meaning_closure_blake3);
     }

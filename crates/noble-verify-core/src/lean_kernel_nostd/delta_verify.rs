@@ -9,6 +9,8 @@ pub use noble_pcc_elf_core::tcb_parsers::bytearray_reflect_core::{
     BYTEARRAY_REF_CTOR_NAME, BYTEARRAY_REF_DIGEST_LEN, BYTEARRAY_REF_HEX_LEN,
     BYTEARRAY_REF_MAX_CIC_STEPS, BYTEARRAY_REF_MAX_CODE_BYTES, BYTEARRAY_REF_TYPE_NAME,
 };
+use noble_pcc_elf_core::tcb_parsers::cic_soundness_core as csc;
+pub use noble_pcc_elf_core::tcb_parsers::cic_soundness_core::VerifiedCicByteArrayAdmissionWitness;
 use noble_pcc_elf_core::tcb_parsers::optb_dag_env_core::dag_ast_step;
 use noble_pcc_elf_core::tcb_parsers::v3_delta_ev_core::delta_ops as de;
 pub use noble_pcc_elf_core::tcb_parsers::v3_delta_ev_core::VerifiedDeltaReportWitness;
@@ -336,13 +338,160 @@ fn validate_bytearray_ref_type_expr(env: &Kes<'_>, ov: &Deo, type_expr: u64) -> 
     Ok(nm)
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+fn map_ek_to_cic_decl_kind(k: Ek) -> csc::CicDeclKind {
+    match k {
+        Ek::Thm => csc::CicDeclKind::Theorem,
+        Ek::Def | Ek::Opaque => csc::CicDeclKind::Definition,
+        Ek::Axiom | Ek::Quot => csc::CicDeclKind::Axiom,
+        Ek::Ind | Ek::Ctor | Ek::Rec => csc::CicDeclKind::Inductive,
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn map_cic_soundness_err(e: csc::CicSoundnessError) -> Ne {
+    match e {
+        csc::CicSoundnessError::ByteArrayRefNotReferenced => Ne::ke(E_DELTA_CODE_NOT_REFERENCED),
+        csc::CicSoundnessError::ForbiddenSorryAxiom
+        | csc::CicSoundnessError::ForbiddenNativeAxiom
+        | csc::CicSoundnessError::UnpermittedAxiomMask => Ne::ke(EF),
+        csc::CicSoundnessError::InvalidUniverseNode
+        | csc::CicSoundnessError::UniverseDepthExceeded
+        | csc::CicSoundnessError::NotPiType
+        | csc::CicSoundnessError::PiDomainMismatch
+        | csc::CicSoundnessError::CodomainSubstInvalid
+        | csc::CicSoundnessError::CodomainSortInvalid
+        | csc::CicSoundnessError::EnvTooLarge
+        | csc::CicSoundnessError::EnvShadowsExistingDecl
+        | csc::CicSoundnessError::NonMonomorphicRoot
+        | csc::CicSoundnessError::ZeroCodeDigest
+        | csc::CicSoundnessError::CodeLengthExceeded
+        | csc::CicSoundnessError::CodeLengthMismatch
+        | csc::CicSoundnessError::CodeDigestMismatch => Ne::ke(EB),
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn push_u32_slice(src: &[u32], dst: &mut V3) {
+    let mut i: U = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= src@.len(), decreases src@.len() - i))]
+    while i < src.len() {
+        dst.push(src[i]);
+        i = i + 1;
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn collect_root_ref_const_ids(env: &Kes<'_>, ov: &Deo, root_ty: u64) -> R<V3> {
+    let mut visited: S3 = S::new();
+    let mut pending: V3 = V::new();
+    let mut direct: S3 = S::new();
+    env.deps(root_ty, &mut direct)?;
+    let mut dit = direct.iter();
+    drain_copy(&mut dit, &mut pending);
+    let mut out: V3 = V::new();
+    let mut fuel: U = CIC_MAX_DELTA_CLOSURE;
+    #[cfg_attr(verus_keep_ghost, verus_spec(decreases fuel))]
+    while fuel > 0 {
+        let id = match pending.pop() {
+            Some(x) => x,
+            None => return Ok(out),
+        };
+        fuel = fuel - 1;
+        if !visited.insert(id) {
+            continue;
+        }
+        out.push(id);
+        if let Some(d) = ov.4.get(&id) {
+            let mut sub: S3 = S::new();
+            env.deps(d.type_expr, &mut sub)?;
+            if let Some(ve) = mc_val_expr(d.kind, d.value_expr) {
+                env.deps(ve, &mut sub)?;
+            }
+            match &d.detail {
+                DD::Ind {
+                    num_params: _,
+                    num_indices: _,
+                    all,
+                    ctors,
+                    is_rec: _,
+                    is_reflexive: _,
+                    num_nested: _,
+                } => {
+                    push_u32_slice(all.as_slice(), &mut pending);
+                    push_u32_slice(ctors.as_slice(), &mut pending);
+                }
+                DD::Ctor {
+                    induct,
+                    cidx: _,
+                    num_params: _,
+                    num_fields: _,
+                } => {
+                    pending.push(*induct);
+                }
+                DD::Rec {
+                    all,
+                    num_params: _,
+                    num_indices: _,
+                    num_motives: _,
+                    num_minors: _,
+                    rules,
+                    k: _,
+                } => {
+                    push_u32_slice(all.as_slice(), &mut pending);
+                    let mut ri: U = 0;
+                    #[cfg_attr(
+                        verus_keep_ghost,
+                        verus_spec(invariant ri <= rules@.len(), decreases rules@.len() - ri)
+                    )]
+                    while ri < rules.len() {
+                        let (ctor, rhs) = rr_parts(&rules[ri]);
+                        pending.push(ctor);
+                        env.deps(rhs, &mut sub)?;
+                        ri = ri + 1;
+                    }
+                }
+                DD::Axiom
+                | DD::Def { hints: _ }
+                | DD::Thm
+                | DD::Opaque
+                | DD::Quot { quot_kind: _ } => {}
+            }
+            let mut sit = sub.iter();
+            drain_copy(&mut sit, &mut pending);
+        }
+    }
+    Err(Ne::ke(E_KERNEL_DEPTH_EXCEEDED))
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn collect_observed_axiom_names(env: &Kes<'_>, cp: &Bcp, ov: &Deo) -> V<String> {
+    let mut names = ax_mask(cp.4);
+    let mut i: U = 0;
+    #[cfg_attr(
+        verus_keep_ghost,
+        verus_spec(
+            invariant
+                i <= ov.5@.len(),
+            decreases ov.5@.len() - i,
+        )
+    )]
+    while i < ov.5.len() {
+        let id = ov.5[i];
+        if let Some(d) = ov.4.get(&id) {
+            if matches!(d.kind, Ek::Axiom) {
+                names.push(env.dp(id));
+            }
+        }
+        i = i + 1;
+    }
+    names
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 fn validate_bytearray_ref_value_expr(
     env: &Kes<'_>,
     ov: &Deo,
+    pol: &Dvp,
+    cid: u32,
     expected_ind: u32,
     value_expr: u64,
     code_bytes: &[u8],
-) -> R<brc::ByteArrayRefBindingWitness> {
+) -> R<csc::VerifiedCicByteArrayAdmissionWitness> {
     let (f1_id, digest_id) = expect_app_expr(env, value_expr)?;
     let (f0_id, len_id) = expect_app_expr(env, f1_id)?;
     let ctor_nm = expect_zero_lvl_const(env, f0_id)?;
@@ -393,14 +542,71 @@ fn validate_bytearray_ref_value_expr(
     }
     let len_str = expect_lit_str(env, len_id, false)?;
     let dig_str = expect_lit_str(env, digest_id, true)?;
-    match brc::verify_bytearray_ref_from_literals(
-        len_str.as_bytes(),
+    let declared_len = match brc::parse_bytearray_ref_decimal_u64(len_str.as_bytes()) {
+        Ok(n) => n,
+        Err(_) => return Err(Ne::ke(EB)),
+    };
+    let (cp, _) = match env.delta() {
+        Some(p) => p,
+        None => return Err(Ne::ke(EB)),
+    };
+    let root_name = match &pol.target_root {
+        Some(s) => s.as_str(),
+        None => return Err(Ne::ke(EB)),
+    };
+    let rid = match env.lk(root_name) {
+        Some(id) => id,
+        None => return Err(Ne::ke(QU)),
+    };
+    let rd = match env.gd(rid) {
+        Some(d) => d,
+        None => return Err(Ne::ke(QU)),
+    };
+    let lp_len = lp(rd).len();
+    let level_param_count = if lp_len > (u32::MAX as U) {
+        u32::MAX
+    } else {
+        lp_len as u32
+    };
+    let root_decl = csc::CicTypingDecl {
+        decl_id: rid,
+        type_expr_id: rd.type_expr,
+        level_param_count,
+        kind: map_ek_to_cic_decl_kind(rd.kind),
+    };
+    let ref_ids = collect_root_ref_const_ids(env, ov, rd.type_expr)?;
+    let ax_names = collect_observed_axiom_names(env, cp, ov);
+    let mut ax_slices: V<&[u8]> = V::with_capacity(ax_names.len());
+    let mut ai: U = 0;
+    #[cfg_attr(
+        verus_keep_ghost,
+        verus_spec(
+            invariant
+                ai <= ax_names@.len(),
+            decreases ax_names@.len() - ai,
+        )
+    )]
+    while ai < ax_names.len() {
+        ax_slices.push(ax_names[ai].as_str().as_bytes());
+        ai = ai + 1;
+    }
+    let admit_w = match csc::verify_cic_bytearray_ref_admission(
+        cp.3.as_slice(),
+        root_decl,
+        ref_ids.as_slice(),
+        cid,
+        ax_slices.as_slice(),
+        declared_len,
         dig_str.as_bytes(),
         code_bytes,
     ) {
-        Ok(w) => Ok(w),
-        Err(_) => Err(Ne::ke(EB)),
+        Ok(w) => w,
+        Err(e) => return Err(map_cic_soundness_err(e)),
+    };
+    if !admit_w.root_is_monomorphic_thm() || !admit_w.bytearray_ref_bound() {
+        return Err(Ne::ke(EB));
     }
+    Ok(admit_w)
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 struct RunH<'a, 'b, Ob: Uo> {
@@ -480,7 +686,12 @@ impl<Ob: Uo> de::RunH<Rr, V3, Ne> for RunH<'_, '_, Ob> {
         }
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    fn dr_validate_code_list(&self, cid: u32, lay: Bl, exact: O<&[u8]>) -> R {
+    fn dr_validate_code_list(
+        &self,
+        cid: u32,
+        lay: Bl,
+        exact: O<&[u8]>,
+    ) -> R<O<csc::VerifiedCicByteArrayAdmissionWitness>> {
         let eff = match self.refl_layout {
             Some(r) => r,
             None => brc::ReflectiveCodeLayout::from_legacy_layout(lay),
@@ -512,7 +723,7 @@ impl<Ob: Uo> de::RunH<Rr, V3, Ne> for RunH<'_, '_, Ob> {
                     .ek::<Ne>(EB)?;
                     de::chk_bytes(actual.as_slice(), exp)?;
                 }
-                Ok(())
+                Ok(None)
             }
             brc::ReflectiveCodeLayout::ChunkedListU8 => {
                 let auth = DeltaCodeAuth(&self.env, self.ov);
@@ -539,16 +750,20 @@ impl<Ob: Uo> de::RunH<Rr, V3, Ne> for RunH<'_, '_, Ob> {
                     .ek::<Ne>(EB)?;
                     de::chk_bytes(actual.as_slice(), exp)?;
                 }
-                Ok(())
+                Ok(None)
             }
             brc::ReflectiveCodeLayout::Blake3ByteArrayRef => {
                 let ind_nm = validate_bytearray_ref_type_expr(&self.env, self.ov, cd.type_expr)?;
-                if let Some(exp) = exact {
-                    let vid = cd.value_expr.ek::<Ne>(EB)?;
-                    let _w =
-                        validate_bytearray_ref_value_expr(&self.env, self.ov, ind_nm, vid, exp)?;
-                }
-                Ok(())
+                let wit = match exact {
+                    Some(exp) => {
+                        let vid = cd.value_expr.ek::<Ne>(EB)?;
+                        Some(validate_bytearray_ref_value_expr(
+                            &self.env, self.ov, self.pol, cid, ind_nm, vid, exp,
+                        )?)
+                    }
+                    None => None,
+                };
+                Ok(wit)
             }
         }
     }
@@ -781,13 +996,9 @@ pub fn verify_binary_delta_export_with_reflective_code_binding(
     b: &ReflectiveCodeBinding,
     c: &[u8],
 ) -> R<Bdr> {
-    let legacy_lay = match b.code_layout.to_legacy_layout() {
-        Some(l) => l,
-        None => Bl::FlatU8,
-    };
     let dcb = DeltaCodeBinding {
         code_def: b.code_def.clone(),
-        code_layout: legacy_lay,
+        code_layout: b.code_layout.to_legacy_layout(),
         meaning_closure_blake3: b.meaning_closure_blake3,
     };
     verify_inner_reflective(
@@ -810,10 +1021,7 @@ pub fn derive_delta_meaning_closure_blake3_reflective(
     l: brc::ReflectiveCodeLayout,
     lim: Kl,
 ) -> R<B3> {
-    let legacy_lay = match l.to_legacy_layout() {
-        Some(x) => x,
-        None => Bl::FlatU8,
-    };
+    let legacy_lay = l.to_legacy_layout();
     let mut pol = Dvp::default_nostd();
     pol.limits = lim;
     let mut noop = NoOp;

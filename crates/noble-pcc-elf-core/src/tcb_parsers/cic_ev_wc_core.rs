@@ -63,6 +63,7 @@ use crate::lean_kernel_ind_core::{
 use crate::lean_kernel_whnf_core::guard_delta_unfold;
 use crate::linked_window_core::check_inclusive_step_sum;
 use crate::pqc_lms_core::ct_eq_32;
+use crate::tcb_parsers::option_b_dag_core::ByteListLayout;
 use crate::tcb_parsers::binary_delta_table_core::MAX_DELTA_WIRE_BYTES;
 use crate::tcb_parsers::cic_kernel_exec_core::{
     cic_axiom_admission_flags, cic_check_base_decl_ids_and_count, cic_check_base_id_no_delta_bit,
@@ -256,14 +257,14 @@ pub type CicBaseProbeRes = ([bool; 2], [bool; 8], VerifiedCicWhnfStepWitness);
 /// Single-line alias for `cic_kc_run_export_decls` error `(failed_decl_name, err)`.
 pub type CicExportDeclErr = (u32, CicExecCoreError);
 
-/// Single-line alias for `wc_v3_policy_entry_plan` `(opt_ast_stack_cap, opt_is_chunked)`.
-pub type CicV3PolSymPlan = (Option<usize>, Option<bool>);
+/// Single-line alias for `wc_v3_policy_entry_plan` `(opt_ast_stack_cap, opt_code_layout)`.
+pub type CicV3PolSymPlan = (Option<usize>, Option<ByteListLayout>);
 
 /// Single-line alias for `cic_kc_run_base_decls` `(checked_theorems, checked_defs, axiom_mask)`.
 pub type CicBaseDeclAcc = (usize, usize, u8);
 
-/// Single-line alias for `wc_v3_sym_binding` `(is_chunked, code_def_span, meaning_closure_b3)`.
-pub type CicV3SymBinding = (bool, (usize, usize), [u8; 32]);
+/// Single-line alias for `wc_v3_sym_binding` `(code_layout, code_def_span, meaning_closure_b3)`.
+pub type CicV3SymBinding = (ByteListLayout, (usize, usize), [u8; 32]);
 
 /// Single-line alias for CIC raw-expression intern view.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -308,13 +309,14 @@ pub enum CicTopoDfsStep {
     PushNode,
 }
 
-/// Closed 3-way classification for `.npkg` v3 policy code-binding layout entries.
+/// Closed 4-way classification for `.npkg` v3 policy code-binding layout entries.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CicV3CodeLayoutChoice {
     Skip,
     FlatU8,
     ChunkedListU8,
+    Blake3ByteArrayRef,
 }
 
 /// POD bundle of scalar arguments for [`cic_prepare_evidence_authorize_input`].
@@ -4209,7 +4211,7 @@ pub fn cic_kc_run_export_decls<'a, H: CicKcAux<'a>>(
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn wc_v3_policy_entry_plan(
     ops: Option<&[V3AstOp]>,
-    code_layout: u8,
+    code_layout: Option<ByteListLayout>,
     has_cd: bool,
     has_mc: bool,
 ) -> Result<CicV3PolSymPlan, CoreWitnessVerifyError> {
@@ -6199,25 +6201,33 @@ pub fn cic_verify_v3_ast_ops_stack(ops: &[V3AstOp]) -> Result<usize, CoreWitness
     Ok(peak)
 }
 
-/// Classify a `.npkg` v3 policy symbol entry's code-binding layout (`0 => Skip`, `1 => FlatU8`,
-/// `_ => ChunkedListU8`) when both `code_def` and `meaning_closure` are present.
+/// Classify a `.npkg` v3 policy symbol entry's typed `Option<ByteListLayout>` when both
+/// `code_def` and `meaning_closure` are present.
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
     ensures
-        ((!has_code_def || !has_mc || code_layout == 0u8) ==> res == CicV3CodeLayoutChoice::Skip)
-        && ((has_code_def && has_mc && code_layout == 1u8) ==> res == CicV3CodeLayoutChoice::FlatU8)
-        && ((has_code_def && has_mc && code_layout > 1u8) ==> res == CicV3CodeLayoutChoice::ChunkedListU8),
+        ((!has_code_def || !has_mc || code_layout is None)
+            ==> res == CicV3CodeLayoutChoice::Skip)
+        && ((has_code_def && has_mc && code_layout == Some(ByteListLayout::FlatU8))
+            ==> res == CicV3CodeLayoutChoice::FlatU8)
+        && ((has_code_def && has_mc && code_layout == Some(ByteListLayout::ChunkedListU8))
+            ==> res == CicV3CodeLayoutChoice::ChunkedListU8)
+        && ((has_code_def && has_mc && code_layout == Some(ByteListLayout::Blake3ByteArrayRef))
+            ==> res == CicV3CodeLayoutChoice::Blake3ByteArrayRef),
 ))]
 pub const fn cic_classify_v3_policy_layout(
-    code_layout: u8,
+    code_layout: Option<ByteListLayout>,
     has_code_def: bool,
     has_mc: bool,
 ) -> CicV3CodeLayoutChoice {
-    if !has_code_def || !has_mc || code_layout == 0u8 {
+    if !has_code_def || !has_mc {
         CicV3CodeLayoutChoice::Skip
-    } else if code_layout == 1u8 {
-        CicV3CodeLayoutChoice::FlatU8
     } else {
-        CicV3CodeLayoutChoice::ChunkedListU8
+        match code_layout {
+            None => CicV3CodeLayoutChoice::Skip,
+            Some(ByteListLayout::FlatU8) => CicV3CodeLayoutChoice::FlatU8,
+            Some(ByteListLayout::ChunkedListU8) => CicV3CodeLayoutChoice::ChunkedListU8,
+            Some(ByteListLayout::Blake3ByteArrayRef) => CicV3CodeLayoutChoice::Blake3ByteArrayRef,
+        }
     }
 }
 
@@ -6513,27 +6523,36 @@ pub const fn cic_cache_get_mode(kind: MemoCacheKind, cl_only: bool) -> (bool, u8
     }
 }
 
-/// Classify `.npkg` v3 policy code layout directly into `Option<bool>` (`None` = skip, `Some(false)` = FlatU8, `Some(true)` = ChunkedListU8).
+/// Classify `.npkg` v3 policy code layout directly into `Option<ByteListLayout>`.
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
     ensures
-        ((!has_code_def || !has_mc || code_layout == 0u8) ==> res.is_none())
-        && ((has_code_def && has_mc && code_layout == 1u8) ==> res == Some(false))
-        && ((has_code_def && has_mc && code_layout > 1u8) ==> res == Some(true)),
+        ((!has_code_def || !has_mc || code_layout is None) ==> res.is_none())
+        && ((has_code_def && has_mc && code_layout == Some(ByteListLayout::FlatU8))
+            ==> res == Some(ByteListLayout::FlatU8))
+        && ((has_code_def && has_mc && code_layout == Some(ByteListLayout::ChunkedListU8))
+            ==> res == Some(ByteListLayout::ChunkedListU8))
+        && ((has_code_def && has_mc && code_layout == Some(ByteListLayout::Blake3ByteArrayRef))
+            ==> res == Some(ByteListLayout::Blake3ByteArrayRef)),
 ))]
-pub const fn wc_v3_lay(code_layout: u8, has_code_def: bool, has_mc: bool) -> Option<bool> {
+pub const fn wc_v3_lay(
+    code_layout: Option<ByteListLayout>,
+    has_code_def: bool,
+    has_mc: bool,
+) -> Option<ByteListLayout> {
     match cic_classify_v3_policy_layout(code_layout, has_code_def, has_mc) {
         CicV3CodeLayoutChoice::Skip => None,
-        CicV3CodeLayoutChoice::FlatU8 => Some(false),
-        CicV3CodeLayoutChoice::ChunkedListU8 => Some(true),
+        CicV3CodeLayoutChoice::FlatU8 => Some(ByteListLayout::FlatU8),
+        CicV3CodeLayoutChoice::ChunkedListU8 => Some(ByteListLayout::ChunkedListU8),
+        CicV3CodeLayoutChoice::Blake3ByteArrayRef => Some(ByteListLayout::Blake3ByteArrayRef),
     }
 }
 
-/// Extract `.npkg` v3 policy code binding `(is_chunked, code_def_span, meaning_closure_b3)` directly from a [`V3PolicySymEntry`].
+/// Extract `.npkg` v3 policy code binding `(code_layout, code_def_span, meaning_closure_b3)` directly from a [`V3PolicySymEntry`].
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const fn wc_v3_sym_binding(e: &V3PolicySymEntry) -> Option<CicV3SymBinding> {
     match (e.code_def, e.meaning_closure) {
         (Some(cd), Some(mc)) => match wc_v3_lay(e.code_layout, true, true) {
-            Some(ch) => Some((ch, cd, mc)),
+            Some(lay) => Some((lay, cd, mc)),
             None => None,
         },
         _ => None,

@@ -4731,6 +4731,41 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-pvh-v13-byte-proof = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-pvh-v13-byte-proof";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NoblePvhV13ByteProof (25,740 B machine-byte decode, partial-correctness stack/frame ABI across all 5,773 insns, and 8 concrete behavioral traces for os_pvh_virtio_dispatch, os_pvh_net_proto, os_pvh_kv_resp_exec)";
+        receiptName = "lean-tk-pvh-v13-byte-proof.log";
+        passBanner = "TRIPLE_KERNEL_PVH_V13_BYTE_PROOF_PASS";
+        modules = [
+          {
+            name = "NoblePvhV13ByteProof";
+            minDecls = 6500;
+            theorems = [
+              "NoblePvhV13ByteProof.pvh_v13_all_three_kernels_length_and_ref_verified"
+              "NoblePvhV13ByteProof.pvh_v13_bytearray_ref_binding_sound"
+              "NoblePvhV13ByteProof.virtio_dispatch_decode_and_abi_verified"
+              "NoblePvhV13ByteProof.virtio_dispatch_zero_bswap_canonical_x86_equiv"
+              "NoblePvhV13ByteProof.net_proto_decode_and_abi_verified"
+              "NoblePvhV13ByteProof.kv_resp_exec_decode_and_abi_verified"
+              "NoblePvhV13ByteProof.pvh_v13_all_three_kernels_universal_abi_sound"
+              "NoblePvhV13ByteProof.virtio_dispatch_exec_invalid_op_returns_neg7"
+              "NoblePvhV13ByteProof.virtio_dispatch_exec_ring_layout_modern_300"
+              "NoblePvhV13ByteProof.virtio_dispatch_exec_init_queues_bad_hdr_rejected"
+              "NoblePvhV13ByteProof.net_proto_exec_invalid_op_returns_neg2"
+              "NoblePvhV13ByteProof.net_proto_exec_short_frame_rejected"
+              "NoblePvhV13ByteProof.kv_resp_exec_invalid_op_returns_neg2"
+              "NoblePvhV13ByteProof.kv_resp_exec_uninit_state_returns_neg3"
+              "NoblePvhV13ByteProof.kv_resp_exec_ping_tx_cap_zero_enospc"
+              "NoblePvhV13ByteProof.neg_forbidden_privileged_opcodes_rejected"
+              "NoblePvhV13ByteProof.neg_virtio_dispatch_1bit_tamper_rejected"
+              "NoblePvhV13ByteProof.neg_net_proto_1bit_tamper_rejected"
+              "NoblePvhV13ByteProof.neg_kv_resp_exec_1bit_tamper_rejected"
+              "NoblePvhV13ByteProof.neg_unbalanced_epilogue_stack_tamper_rejected"
+            ];
+          }
+        ];
+      };
+
       fpgaToolchainPins = builtins.fromJSON (builtins.readFile ./pins/fpga-toolchain.json);
     in
     {
@@ -4839,6 +4874,7 @@ ${verifyModuleCalls}
           lean-tk-canonical-x86-sem
           lean-tk-canonical-isa-base
           lean-tk-lexical-borrow-par-split
+          lean-tk-pvh-v13-byte-proof
           ;
       };
 

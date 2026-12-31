@@ -10,7 +10,7 @@ use noble_verify_core::{
     option_b_dag::decode_utf8_string,
     ports::HostIoPort,
     pqc_lms::{LmsPublicKey as Pk, LmsSignature as Sig},
-    ByteListLayout as Bl, OptionBNoStdExprAst as Ast,
+    OptionBNoStdExprAst as Ast,
 };
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -126,8 +126,7 @@ fn load_policy<P: HostIoPort>(
         if let Some(d) = e.spec_id {
             let _old = sp.insert((k0.clone(), k1.clone()), d);
         }
-        if let Some((ch, cd, mc)) = wc_v3_sym_binding(e) {
-            let code_layout = if ch { Bl::ChunkedListU8 } else { Bl::FlatU8 };
+        if let Some((code_layout, cd, mc)) = wc_v3_sym_binding(e) {
             let _old = bd.insert(
                 (k0, k1),
                 Dcb {

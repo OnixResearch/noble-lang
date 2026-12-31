@@ -467,6 +467,7 @@ fn derive_placeholder_meaning_pin(
     let ty_str = match spec.layout {
         ByteListLayout::FlatU8 => "List UInt8",
         ByteListLayout::ChunkedListU8 => "List (List UInt8)",
+        ByteListLayout::Blake3ByteArrayRef => "NobleByteArrayReflect.ByteArrayRef",
     };
     let tag = format!(
         "NobleStdPin_{}_{}",

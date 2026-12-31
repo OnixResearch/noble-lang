@@ -30,14 +30,15 @@ use noble_store_core::merkle_world::{
 use noble_store_core::storage_port::SlotStoragePort;
 use noble_tools::crypto_so::{build_elf64_shared_object, ElfKernelInput};
 use noble_tools::evolve_cli::{
-    encode_evolve_chunked_code_binding_nld1, evolve_base_checkpoint,
-    evolve_bytearray_ref_base_checkpoint, evolve_chunked_expected_stmt, evolve_chunked_meaning_pin,
-    parse_evolve_cli_args, promote_evolve_candidate_proof_admitted,
-    run_autonomous_synthesis_foundry, run_evolve_command, run_evolve_engine,
-    verify_code_bytes_bytearray_ref_o1, verify_nld1_bytearray_ref_o1, EvolveCliConfig,
-    BYTEARRAY_REF_CODE_LAYOUT_TAG, EVOLVE_BYTEARRAY_REF_TARGET_ROOT, EVOLVE_CHUNKED_CODE_DEF,
-    EVOLVE_CHUNKED_TARGET_ROOT, E_EVOLVE_CANDIDATE_UNSOUND, E_EVOLVE_TAUTOLOGY_FORBIDDEN,
-    SYNTHESIS_FOUNDRY_RECEIPT_SCHEMA_V1,
+    encode_evolve_bytearray_ref_nld1, encode_evolve_chunked_code_binding_nld1,
+    evolve_base_checkpoint, evolve_bytearray_ref_base_checkpoint,
+    evolve_bytearray_ref_expected_stmt, evolve_bytearray_ref_meaning_pin,
+    evolve_chunked_expected_stmt, evolve_chunked_meaning_pin, parse_evolve_cli_args,
+    promote_evolve_candidate_proof_admitted, run_autonomous_synthesis_foundry, run_evolve_command,
+    run_evolve_engine, verify_code_bytes_bytearray_ref_o1, verify_nld1_bytearray_ref_o1,
+    EvolveCliConfig, BYTEARRAY_REF_CODE_LAYOUT_TAG, EVOLVE_BYTEARRAY_REF_CODE_DEF,
+    EVOLVE_BYTEARRAY_REF_TARGET_ROOT, EVOLVE_CHUNKED_CODE_DEF, EVOLVE_CHUNKED_TARGET_ROOT,
+    E_EVOLVE_CANDIDATE_UNSOUND, E_EVOLVE_TAUTOLOGY_FORBIDDEN, SYNTHESIS_FOUNDRY_RECEIPT_SCHEMA_V1,
 };
 use noble_tools::release_bundle::{
     build_admitted_bytearray_ref_bundle_policy, build_and_verify_code_bound_npkg_bundle,
@@ -45,7 +46,7 @@ use noble_tools::release_bundle::{
     verify_code_bound_npkg_bundle_with_consumer_policy, ByteArrayRefBundleSymbolInput,
     ADMISSION_POLICY_SCHEMA_V1, BYTEARRAY_REF_BUNDLE_SCHEMA_V1, CODE_BOUND_ONLY_TIER,
     E_RELEASE_BUNDLE_BYTEARRAY_REF_INVALID, E_RELEASE_BUNDLE_POLICY_MISMATCH,
-    E_RELEASE_BUNDLE_TAUTOLOGY_STATEMENT, PINNED_SPEC_MANIFEST_SCHEMA_V2, SPEC_VERIFIED_TIER,
+    PINNED_SPEC_MANIFEST_SCHEMA_V2, SPEC_VERIFIED_TIER,
 };
 use noble_tools::rsi_store_loop::compute_store_world_4layer_identities;
 use noble_verify_core::lean_kernel_nostd::{
@@ -53,7 +54,10 @@ use noble_verify_core::lean_kernel_nostd::{
     DeltaCodeBinding, KernelCheckLimits,
 };
 use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
-use noble_verify_core::npkg_v3_core::{NpkgV3AdmissionPolicy, NpkgV3Auth};
+use noble_verify_core::npkg_v3_core::{
+    verify_npkg_v3_and_admit_integrity_only, NpkgV3AdmissionPolicy, NpkgV3Auth,
+    ProofSemanticsClass, E_NPKG_V3_INTEGRITY_ONLY_NOT_ISA_REFINEMENT,
+};
 use noble_verify_core::option_b_dag::{ByteListLayout, OptionBNoStdExprAst};
 use noble_verify_core::pqc_lms::encode_hex;
 use noble_verify_ext::{
@@ -429,7 +433,6 @@ fn test2_autonomous_synthesis_foundry_counterexample_triage_and_proof_admitted_p
 
 #[test]
 fn test3_release_bundle_bytearray_ref_consumer_policy_admitted_and_tamper_rejection() {
-    let checkpoint = evolve_base_checkpoint().expect("cached Gate-17 checkpoint");
     let bref_checkpoint =
         evolve_bytearray_ref_base_checkpoint().expect("cached Lean 4.35 ByteArrayRef checkpoint");
     let spec_id = *blake3::hash(b"noble-v1.3.0-release-bundle-spec").as_bytes();
@@ -474,21 +477,32 @@ fn test3_release_bundle_bytearray_ref_consumer_policy_admitted_and_tamper_reject
         artifacts.pinned_spec_manifest_v2["code_layout"],
         BYTEARRAY_REF_CODE_LAYOUT_TAG
     );
+    assert_eq!(
+        artifacts.npkg_bytes, artifacts.bytearray_ref_npkg_bytes,
+        "single-payload ByteArrayRef bundle must have zero dual-payload ChunkedListU8 fallback"
+    );
+    assert_eq!(artifacts.expected_statements.len(), 2);
+    assert_eq!(artifacts.symbol_bindings.len(), 2);
+    assert!(artifacts
+        .symbol_bindings
+        .values()
+        .all(|b| b.code_layout == ByteListLayout::Blake3ByteArrayRef));
 
-    // 1. Audit2-C2: Auto-generated `NobleEvolveAutoCodeBoundChunked` (`Eq xs xs`) MUST NEVER earn
-    //    `SPEC_VERIFIED`, `spec_verified: true`, or `semantic_admission: true`!
+    // 1. Audit2-C2 + v1.4 P1: Auto-generated `NobleEvolveAuto.codeSpec` (`Blake3ByteArrayRef`)
+    //    MUST NEVER earn `SPEC_VERIFIED`, `spec_verified: true`, or `semantic_admission: true`
+    //    (rejected fail-closed directly at TCB `verify_npkg_v3_and_admit`)!
     let auth = artifacts.pinned_auth();
-    let consumer_policy = artifacts.consumer_admission_policy(checkpoint);
+    let consumer_policy = artifacts.consumer_admission_policy(bref_checkpoint);
     let taut_err = verify_code_bound_npkg_bundle_with_consumer_policy(
         &artifacts.npkg_bytes,
         &auth,
         &consumer_policy,
         artifacts.policy_json.clone(),
     )
-    .expect_err("NobleEvolveAutoCodeBoundChunked (Eq xs xs) MUST be rejected from SPEC_VERIFIED");
+    .expect_err("NobleEvolveAuto.codeSpec (Blake3ByteArrayRef) MUST be rejected from SPEC_VERIFIED");
     assert!(
-        taut_err.contains(E_RELEASE_BUNDLE_TAUTOLOGY_STATEMENT),
-        "expected {E_RELEASE_BUNDLE_TAUTOLOGY_STATEMENT}, got: {taut_err}"
+        taut_err.contains(E_NPKG_V3_INTEGRITY_ONLY_NOT_ISA_REFINEMENT),
+        "expected {E_NPKG_V3_INTEGRITY_ONLY_NOT_ISA_REFINEMENT}, got: {taut_err}"
     );
 
     // 1b. Genuine non-reflexive consumer behavioral predicate earns SPEC_VERIFIED, while forged
@@ -564,7 +578,7 @@ fn test3_release_bundle_bytearray_ref_consumer_policy_admitted_and_tamper_reject
     // 2. Honest CODE_BOUND_ONLY path without consumer policy MUST still report admitted=false!
     let code_bound_only = build_and_verify_code_bound_npkg_bundle(
         &artifacts.npkg_bytes,
-        checkpoint,
+        bref_checkpoint,
         &std::collections::BTreeMap::new(),
     )
     .expect("self-derived code-bound check");
@@ -573,59 +587,121 @@ fn test3_release_bundle_bytearray_ref_consumer_policy_admitted_and_tamper_reject
     assert!(!code_bound_only.spec_verified());
     assert!(code_bound_only.code_bound());
 
-    // 3. O(1) ByteArrayRef bundle verification on a 64 KiB binary (< 500 CIC steps, < 1 ms!)
-    //    Audit2-C2: > 8192 B symbols MUST stay 100% consistent on Blake3ByteArrayRef (zero
-    //    mismatched ChunkedListU8 policy or target_root!).
-    let mut big_code = vec![0x90u8; 65_536];
-    big_code[65_535] = 0xC3;
-    let big_artifacts = build_admitted_bytearray_ref_bundle_policy(
-        &[ByteArrayRefBundleSymbolInput {
-            symbol: "noble_large_64k_kernel",
-            isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
-            code_bytes: &big_code,
-            stack_bound_bytes: 16,
-            spec_id: sym0_spec,
-        }],
-        spec_id,
-        contract_id,
-        abi_id,
-    )
-    .expect("build 64 KiB ByteArrayRef bundle");
-    assert!(
-        big_artifacts.expected_statements.is_empty() && big_artifacts.symbol_bindings.is_empty(),
-        "> 8192 B bundle must not emit mismatched ChunkedListU8 Gate-17 bindings"
-    );
-    assert_eq!(
-        big_artifacts.npkg_bytes, big_artifacts.bytearray_ref_npkg_bytes,
-        "> 8192 B bundle npkg_bytes must match consistent ByteArrayRef container"
-    );
-    assert_eq!(
-        big_artifacts.policy_json["symbols"][0]["code_layout"],
-        BYTEARRAY_REF_CODE_LAYOUT_TAG
-    );
-    assert_eq!(
-        big_artifacts.policy_json["symbols"][0]["target_root"],
-        EVOLVE_BYTEARRAY_REF_TARGET_ROOT
-    );
+    // 3. Single-payload native `ByteListLayout::Blake3ByteArrayRef` Gate-17 admission on
+    //    BOTH 64 KiB and 128 KiB binaries (`148` CIC steps, `< 1 ms`, ZERO 8 KiB cap!).
+    let mut big_artifacts_64k = None;
+    for (sz, sym_name) in [
+        (65_536usize, "noble_large_64k_kernel"),
+        (131_072usize, "noble_large_128k_kernel"),
+    ] {
+        let mut big_code = vec![0x90u8; sz];
+        big_code[sz - 1] = 0xC3;
+        let big_artifacts = build_admitted_bytearray_ref_bundle_policy(
+            &[ByteArrayRefBundleSymbolInput {
+                symbol: sym_name,
+                isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
+                code_bytes: &big_code,
+                stack_bound_bytes: 16,
+                spec_id: sym0_spec,
+            }],
+            spec_id,
+            contract_id,
+            abi_id,
+        )
+        .unwrap_or_else(|e| panic!("build {sz} B single-payload ByteArrayRef bundle failed: {e}"));
+        assert_eq!(big_artifacts.expected_statements.len(), 1);
+        assert_eq!(big_artifacts.symbol_bindings.len(), 1);
+        assert!(big_artifacts
+            .symbol_bindings
+            .values()
+            .all(|b| b.code_layout == ByteListLayout::Blake3ByteArrayRef));
+        assert_eq!(
+            big_artifacts.npkg_bytes, big_artifacts.bytearray_ref_npkg_bytes,
+            "single-payload {sz} B bundle npkg_bytes must match ByteArrayRef container"
+        );
+        assert_eq!(
+            big_artifacts.policy_json["symbols"][0]["code_layout"],
+            BYTEARRAY_REF_CODE_LAYOUT_TAG
+        );
+        assert_eq!(
+            big_artifacts.policy_json["symbols"][0]["target_root"],
+            EVOLVE_BYTEARRAY_REF_TARGET_ROOT
+        );
+
+        // Direct FullIsaAdmit (`verify_npkg_v3_embed_admitted`) MUST reject `Blake3ByteArrayRef`
+        // fail-closed (`E_NPKG_V3_INTEGRITY_ONLY_NOT_ISA_REFINEMENT`), while
+        // `verify_npkg_v3_and_admit_integrity_only` admits 64 KiB / 128 KiB in exact 148 steps!
+        let big_auth = big_artifacts.pinned_auth();
+        let big_g17_pol = big_artifacts.consumer_admission_policy(bref_checkpoint);
+        let isa_err =
+            verify_npkg_v3_embed_admitted(&big_artifacts.npkg_bytes, &big_auth, &big_g17_pol)
+                .expect_err("FullIsaAdmit verify_npkg_v3_embed_admitted MUST reject Blake3ByteArrayRef");
+        assert_eq!(isa_err.code, E_NPKG_V3_INTEGRITY_ONLY_NOT_ISA_REFINEMENT);
+        let big_admitted = verify_npkg_v3_and_admit_integrity_only(
+            &big_artifacts.npkg_bytes,
+            &big_auth,
+            &big_g17_pol,
+        )
+        .unwrap_or_else(|e| {
+            panic!("direct Gate-17 integrity ByteArrayRef admission failed at {sz} B: {e}")
+        });
+        assert_eq!(
+            big_admitted.semantics_class(),
+            ProofSemanticsClass::IntegrityByteBindingOnly
+        );
+        assert!(big_admitted.view().code_bound());
+        assert!(big_admitted.view().authenticated());
+        assert_eq!(big_admitted.view().replayed_symbols().len(), 1);
+        assert_eq!(
+            big_admitted.view().replayed_symbols()[0]
+                .kernel_report()
+                .steps_used(),
+            148
+        );
+
+        // Honest CODE_BOUND_ONLY self-derived verification also works on 64 KiB / 128 KiB!
+        let big_cbo = build_and_verify_code_bound_npkg_bundle(
+            &big_artifacts.npkg_bytes,
+            bref_checkpoint,
+            &BTreeMap::new(),
+        )
+        .unwrap_or_else(|e| panic!("CODE_BOUND_ONLY verify failed at {sz} B: {e}"));
+        assert_eq!(big_cbo.evidence_tier(), CODE_BOUND_ONLY_TIER);
+        assert!(!big_cbo.admitted());
+        assert!(!big_cbo.spec_verified());
+        assert!(big_cbo.code_bound());
+
+        let bref_verified = verify_bytearray_ref_npkg_bundle_with_consumer_policy(
+            &big_artifacts.npkg_bytes,
+            &big_auth,
+            bref_checkpoint,
+            &big_artifacts.expected_symbol_spec_ids,
+            &big_artifacts.reflective_statements,
+            &big_artifacts.reflective_bindings,
+        )
+        .unwrap_or_else(|e| panic!("{sz} B ByteArrayRef bundle must verify via Gate-17: {e}"));
+        assert_eq!(bref_verified.schema(), BYTEARRAY_REF_BUNDLE_SCHEMA_V1);
+        assert!(bref_verified.bytearray_ref_verified());
+        assert!(bref_verified.code_bound());
+        assert!(bref_verified.gate17_admitted());
+        assert_eq!(
+            bref_verified.max_cic_steps(),
+            148,
+            "expected exact 148 O(1) CIC steps for {sz} B Gate-17 bundle"
+        );
+        eprintln!(
+            "RELEASE_BUNDLE_VERIFY size={:>6}B gate17_1sym_us={} bref_cic_steps={} bref_verify_us={}",
+            sz,
+            gate17_us,
+            bref_verified.max_cic_steps(),
+            bref_verified.total_verify_us(),
+        );
+        if sz == 65_536 {
+            big_artifacts_64k = Some(big_artifacts);
+        }
+    }
+    let big_artifacts = big_artifacts_64k.expect("64 KiB artifacts");
     let big_auth = big_artifacts.pinned_auth();
-    let bref_verified = verify_bytearray_ref_npkg_bundle_with_consumer_policy(
-        &big_artifacts.bytearray_ref_npkg_bytes,
-        &big_auth,
-        bref_checkpoint,
-        &big_artifacts.expected_symbol_spec_ids,
-        &big_artifacts.reflective_statements,
-        &big_artifacts.reflective_bindings,
-    )
-    .expect("64 KiB ByteArrayRef bundle must verify in O(1)");
-    assert_eq!(bref_verified.schema(), BYTEARRAY_REF_BUNDLE_SCHEMA_V1);
-    assert!(bref_verified.bytearray_ref_verified());
-    assert!(bref_verified.code_bound());
-    assert!(!bref_verified.gate17_admitted());
-    assert!(
-        bref_verified.max_cic_steps() > 0 && bref_verified.max_cic_steps() < 500,
-        "expected O(1) cic_steps < 500 for 64 KiB bundle, got {}",
-        bref_verified.max_cic_steps()
-    );
 
     // 3b. Audit2-M3: 1-symbol `.npkg` MUST be REJECTED against a 2-symbol consumer policy!
     let single_sym_artifacts = build_admitted_bytearray_ref_bundle_policy(
@@ -654,13 +730,6 @@ fn test3_release_bundle_bytearray_ref_consumer_policy_admitted_and_tamper_reject
     assert!(
         err_missing_sym.contains(E_RELEASE_BUNDLE_BYTEARRAY_REF_INVALID),
         "expected {E_RELEASE_BUNDLE_BYTEARRAY_REF_INVALID}, got: {err_missing_sym}"
-    );
-
-    eprintln!(
-        "RELEASE_BUNDLE_VERIFY gate17_1sym_us={} bref_64k_cic_steps={} bref_64k_verify_us={}",
-        gate17_us,
-        bref_verified.max_cic_steps(),
-        bref_verified.total_verify_us(),
     );
 
     // 4. Negative controls: 1-bit tamper in Gate-17 `.npkg` v3 MUST fail closed!
@@ -1219,6 +1288,95 @@ fn test4_audit2_c1_prove_admitted_cannot_launder_tautology_or_evict_proof_incumb
         assert!(
             taut_err.contains(E_EVOLVE_TAUTOLOGY_FORBIDDEN),
             "expected {E_EVOLVE_TAUTOLOGY_FORBIDDEN}, got: {taut_err}"
+        );
+
+        // 1b. Native single-payload ByteArrayRef Gate-17 `NpkgV3Admitted` (64 KiB, 148 CIC steps)
+        //     MUST ALSO be rejected from `ProofAdmitted` by `promote_evolve_candidate_proof_admitted`!
+        let mut large_code = vec![0x90u8; 65_536];
+        large_code[65_535] = 0xC3;
+        let large_elf = build_elf64_shared_object(
+            &[ElfKernelInput {
+                symbol: prog.fn_name().to_string(),
+                bytes: large_code.clone(),
+                stack_bound_bytes: 0,
+            }],
+            62,
+        )
+        .expect("build 64k elf64");
+        let bref_nld1 = encode_evolve_bytearray_ref_nld1(&large_code).expect("64k bref nld1");
+        let bref_npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+            layout: NpkgFatLayoutMode::SingleIsa,
+            elf_kind: NpkgElfKind::Dyn,
+            spec_id: spec_id_bytes,
+            contract_id,
+            abi_id,
+            metadata_bytes: b"bref-tautology-attack",
+            exec_text_bytes: &large_code,
+            payload_bytes: &large_elf.elf,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &[NpkgV3BuildSymbol {
+                name: prog.fn_name(),
+                exec_offset: 0,
+                size_bytes: large_code.len() as u32,
+                stack_bound_bytes: 0,
+                isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
+                spec_id: spec_id_bytes,
+                target_root: EVOLVE_BYTEARRAY_REF_TARGET_ROOT,
+                nld1_bytes: &bref_nld1,
+            }],
+        })
+        .expect("build 64k bref npkg");
+        let bref_cp = evolve_bytearray_ref_base_checkpoint().expect("bref cp");
+        let bref_pin = evolve_bytearray_ref_meaning_pin().expect("bref pin");
+        let mut bref_stmts = BTreeMap::new();
+        bref_stmts.insert(key.clone(), evolve_bytearray_ref_expected_stmt());
+        let mut bref_bindings = BTreeMap::new();
+        bref_bindings.insert(
+            key.clone(),
+            DeltaCodeBinding {
+                code_def: EVOLVE_BYTEARRAY_REF_CODE_DEF.to_string(),
+                code_layout: ByteListLayout::Blake3ByteArrayRef,
+                meaning_closure_blake3: bref_pin,
+            },
+        );
+        let bref_auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+            expected_spec_id: Some(spec_id_bytes),
+            expected_exec_text_blake3: Some(*blake3::hash(&large_code).as_bytes()),
+            expected_artifact_blake3: Some(*blake3::hash(&large_elf.elf).as_bytes()),
+        };
+        let bref_policy = NpkgV3AdmissionPolicy {
+            base_checkpoint: bref_cp,
+            expected_symbol_spec_ids: Some(&taut_specs),
+            expected_statements: &bref_stmts,
+            symbol_bindings: &bref_bindings,
+            limits: KernelCheckLimits {
+                max_steps: 20_000_000,
+                max_depth: 512,
+                max_expr_nodes: 1_000_000,
+                max_decls: 100_000,
+            },
+        };
+        // FullIsaAdmit (`verify_npkg_v3_embed_admitted`) MUST reject `Blake3ByteArrayRef` at the
+        // TCB boundary so `NpkgV3Admitted` (and thus `ProofAdmitted`) can NEVER be minted from it!
+        let bref_isa_err =
+            verify_npkg_v3_embed_admitted(&bref_npkg, &bref_auth, &bref_policy)
+                .expect_err("64k ByteArrayRef MUST be rejected from FullIsaAdmit");
+        assert_eq!(bref_isa_err.code, E_NPKG_V3_INTEGRITY_ONLY_NOT_ISA_REFINEMENT);
+        // IntegrityOnlyAdmit succeeds in exact 148 CIC steps and yields `NpkgV3IntegrityAdmitted`
+        // (`ProofSemanticsClass::IntegrityByteBindingOnly`), which cannot satisfy `ProofAdmitted`.
+        let bref_admitted =
+            verify_npkg_v3_and_admit_integrity_only(&bref_npkg, &bref_auth, &bref_policy)
+                .expect("64k ByteArrayRef integrity-only Gate-17 admit");
+        assert_eq!(
+            bref_admitted.semantics_class(),
+            ProofSemanticsClass::IntegrityByteBindingOnly
+        );
+        assert_eq!(
+            bref_admitted.view().replayed_symbols()[0]
+                .kernel_report()
+                .steps_used(),
+            148
         );
     }
 

@@ -1528,7 +1528,7 @@ fn parse_auth_policy_json(
 }
 
 /// Parse operator `symbol_bindings`:
-/// `[{"isa","symbol","code_def","code_layout":"flat_u8"|"chunked_list_u8","meaning_closure_blake3"}]`.
+/// `[{"isa","symbol","code_def","code_layout":"flat_u8"|"chunked_list_u8"|"blake3_bytearray_ref","meaning_closure_blake3"}]`.
 fn parse_symbol_bindings_json(
     val: &serde_json::Value,
 ) -> Result<BTreeMap<(String, String), DeltaCodeBinding>, crate::error::Failure> {
@@ -1579,11 +1579,14 @@ fn parse_symbol_bindings_json(
         let code_layout = match field("code_layout")? {
             "flat_u8" => noble_verify_core::option_b_dag::ByteListLayout::FlatU8,
             "chunked_list_u8" => noble_verify_core::option_b_dag::ByteListLayout::ChunkedListU8,
+            "blake3_bytearray_ref" => {
+                noble_verify_core::option_b_dag::ByteListLayout::Blake3ByteArrayRef
+            }
             other => {
                 return Err(crate::error::Failure::new(
                     E_EVAL_UNBOUND_STATEMENT,
                     format!(
-                        "unknown code_layout `{other}` (expected `flat_u8` or `chunked_list_u8`)"
+                        "unknown code_layout `{other}` (expected `flat_u8`, `chunked_list_u8`, or `blake3_bytearray_ref`)"
                     ),
                 ))
             }
