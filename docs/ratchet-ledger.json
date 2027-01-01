@@ -18,7 +18,8 @@
     "workflows_nested_ncl": 1,
     "mjs_files": 0,
     "shell_python_scripts": 0,
-    "tcb_line_packing_violations": 0
+    "tcb_line_packing_violations": 0,
+    "nix_files_ceiling": 3
   },
   "loc_ceilings": {
     "noble_pcc_prod_loc": {
@@ -43,8 +44,8 @@
     }
   },
   "proof_floors": {
-    "compile_fail_proofs_min": 377,
-    "type_tripwires_min": 202,
+    "compile_fail_proofs_min": 399,
+    "type_tripwires_min": 213,
     "ouroboros_store_tcb_nodes_min": 64
   }
 }

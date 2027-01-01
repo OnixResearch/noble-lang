@@ -1887,14 +1887,25 @@ pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
     },
     TypeTripwire {
         file: "crates/noble-tools/src/stdlib_ffi_pack.rs",
-        item: "pub struct BehavioralDropInPackBuildResult",
+        item: "pub struct CanonicalDropInSourcePinReport",
+        must_contain: &[
+            "admitted: bool,",
+            "execution_admitted: bool,",
+            "dropin_packs_source_blake3: String,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "CanonicalDropInSourcePinReport must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: "crates/noble-tools/src/stdlib_ffi_pack.rs",
+        item: "pub struct CanonicalDropInPackBuildResult",
         must_contain: &[
             "build: DropInPackBuildResult,",
             "base_closure_blake3: String,",
-            "anchor_bundle: Ext6ElaboratedNld1Bundle,",
+            "toolchain_pinned: bool,",
         ],
         must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
-        why: "BehavioralDropInPackBuildResult must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+        why: "CanonicalDropInPackBuildResult must stay sealed against Deserialize, Default, pub fn new(, and public fields",
     },
     TypeTripwire {
         file: "crates/noble-tools/src/native_refine_cli.rs",
@@ -1906,6 +1917,116 @@ pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
         ],
         must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
         why: "CanonicalIsaBasePinReport must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: "crates/noble-tools/src/native_refine_cli.rs",
+        item: "pub struct RelEquivElaboratedNld1Bundle",
+        must_contain: &[
+            "nld1_bytes: Vec<u8>,",
+            "meaning_closure_blake3: [u8; 32],",
+            "toolchain_pinned: bool,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "RelEquivElaboratedNld1Bundle must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: "crates/noble-tools/src/native_refine_cli.rs",
+        item: "pub struct MultiIsaFatProofReport",
+        must_contain: &[
+            "base_closure_blake3: String,",
+            "toolchain_pinned: bool,",
+            "all_three_isas_verified: bool,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "MultiIsaFatProofReport must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: "crates/noble-store-core/src/mantle_compat.rs",
+        item: "pub struct MantleStoreEntryPath",
+        must_contain: &[
+            "hash_tag: String,",
+            "package_name: String,",
+            "hash_kind: MantleStoreHashKind,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "MantleStoreEntryPath must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: "crates/noble-store-core/src/mantle_compat.rs",
+        item: "pub struct MantleProvV1StructuralRecord",
+        must_contain: &[
+            "version: u32,",
+            "artifact_blake3: [u8; 32],",
+            "hw_root_of_trust: MantleHwRootOfTrust,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "MantleProvV1StructuralRecord must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: "crates/noble-store-core/src/mantle_compat.rs",
+        item: "pub struct MantleIrohBlobTicketRef",
+        must_contain: &[
+            "ticket_str: String,",
+            "endpoint_id: [u8; 32],",
+            "npkg_blake3: [u8; 32],",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "MantleIrohBlobTicketRef must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: "crates/noble-store-core/src/mantle_compat.rs",
+        item: "pub struct MantleRepoManifestSummary",
+        must_contain: &[
+            "schema: String,",
+            "devshell_nix_invocations_allowed: u64,",
+            "manifest_blake3: Blake3Hex32,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "MantleRepoManifestSummary must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: "crates/noble-store-core/src/mantle_adapter.rs",
+        item: "pub struct MantlePublishedNpkgV3",
+        must_contain: &[
+            "entry_dir: PathBuf,",
+            "entry_name: String,",
+            "npkg_blake3: Blake3Hex32,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "MantlePublishedNpkgV3 must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: "tools/noble-iroh-store/src/mantle_native_bridge.rs",
+        item: "pub struct MantleAdoptedArtifactReport",
+        must_contain: &[
+            "schema: String,",
+            "store_entry_path: PathBuf,",
+            "origin_relocatable: bool,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "MantleAdoptedArtifactReport must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: "tools/noble-iroh-store/src/mantle_native_bridge.rs",
+        item: "pub struct MantleTestCachedOutcome",
+        must_contain: &[
+            "test_name: String,",
+            "key_digest: String,",
+            "cache_hits: u64,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "MantleTestCachedOutcome must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: "tools/noble-iroh-store/src/mantle_native_bridge.rs",
+        item: "pub struct MantleSbomReport",
+        must_contain: &[
+            "output_path: PathBuf,",
+            "spec_version: String,",
+            "sbom_blake3: Blake3Hex32,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "MantleSbomReport must stay sealed against Deserialize, Default, pub fn new(, and public fields",
     },
 ];
 
@@ -2418,22 +2539,22 @@ pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
     CompileFailProof {
         file: "crates/noble-tools/src/stdlib_ffi_pack.rs",
         code: "E0451",
-        min: 5,
+        min: 6,
     },
     CompileFailProof {
         file: "crates/noble-tools/src/stdlib_ffi_pack.rs",
         code: "E0616",
-        min: 1,
+        min: 2,
     },
     CompileFailProof {
         file: "crates/noble-tools/src/native_refine_cli.rs",
         code: "E0451",
-        min: 1,
+        min: 3,
     },
     CompileFailProof {
         file: "crates/noble-tools/src/native_refine_cli.rs",
         code: "E0616",
-        min: 1,
+        min: 3,
     },
     CompileFailProof {
         file: "tools/noble-pack/src/verify_bundle.rs",
@@ -2449,6 +2570,36 @@ pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
         file: "tools/noble-iroh-store/src/ucm_remote_compute.rs",
         code: "E0451",
         min: 4,
+    },
+    CompileFailProof {
+        file: "crates/noble-store-core/src/mantle_compat.rs",
+        code: "E0451",
+        min: 4,
+    },
+    CompileFailProof {
+        file: "crates/noble-store-core/src/mantle_compat.rs",
+        code: "E0616",
+        min: 4,
+    },
+    CompileFailProof {
+        file: "crates/noble-store-core/src/mantle_adapter.rs",
+        code: "E0451",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "crates/noble-store-core/src/mantle_adapter.rs",
+        code: "E0616",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "tools/noble-iroh-store/src/mantle_native_bridge.rs",
+        code: "E0451",
+        min: 3,
+    },
+    CompileFailProof {
+        file: "tools/noble-iroh-store/src/mantle_native_bridge.rs",
+        code: "E0616",
+        min: 3,
     },
 ];
 

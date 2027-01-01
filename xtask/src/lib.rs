@@ -10,6 +10,7 @@ pub mod admission_gate;
 pub mod dev_check;
 pub mod hooks;
 pub mod hygiene;
+pub mod mantle_native;
 pub mod mneme_vault;
 pub mod noble_cli;
 pub mod ouroboros_gate;

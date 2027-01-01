@@ -29,6 +29,7 @@ pub mod fleet_registry;
 pub mod foundry_daemon;
 pub mod gossip_mesh;
 pub mod iroh_transport;
+pub mod mantle_native_bridge;
 pub mod microvm_teleport;
 pub mod rsi_market_loop;
 pub mod spec_resolver;

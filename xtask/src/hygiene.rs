@@ -358,6 +358,9 @@ const REQUIRED_LEAN_FILES: &[&str] = &[
     "verification/gpu-lower/proofs/NobleLexicalBorrowSound.lean",
     "verification/gpu-lower/proofs/NobleParSplitMutSound.lean",
     "verification/gpu-lower/proofs/NoblePvhV13ByteProof.lean",
+    "verification/gpu-lower/proofs/NobleRelEquivMultiIsa.lean",
+    "verification/gpu-lower/proofs/NobleCanonicalDropInPacks.lean",
+    "verification/gpu-lower/proofs/NoblePvhV13FunctionalRefineProof.lean",
 ];
 
 const ZERO_POSIX_RUST_DIRS: &[&str] = &[

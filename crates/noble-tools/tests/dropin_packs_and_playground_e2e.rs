@@ -5,18 +5,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use noble_tools::native_refine_cli::{
-    NOBLE_LEAN_OLEAN_DIR_ENV, PINNED_EXT6_BUF_CERT_MEANING_BLAKE3, PINNED_EXT6_MEANING_BLAKE3,
-};
+use noble_tools::native_refine_cli::NOBLE_LEAN_OLEAN_DIR_ENV;
 use noble_tools::stdlib_ffi_pack::{
     build_behavioral_spec_verified_dropin_pack, build_canonical_dropin_pack_suite, export_ffi_pack,
-    verify_behavioral_dropin_pack_with_out_of_band_policy, verify_dropin_pack_suite_admitted,
+    resolve_canonical_dropin_olean_dir, verify_behavioral_dropin_pack_with_out_of_band_policy,
+    verify_canonical_dropin_packs_source_pin, verify_dropin_pack_suite_admitted,
     verify_dropin_pack_suite_with_out_of_band_pins, verify_ffi_pack, DropInPackSuite,
-    FfiPackConfig, StdlibFfiKernelId, DROPIN_EVIDENCE_TIER_CODE_DIGEST_BOUND_ONLY,
-    DROPIN_EVIDENCE_TIER_SPEC_VERIFIED_BEHAVIORAL_EXT6, DROPIN_PACK_ADMISSION_REPORT_SCHEMA_V1,
-    E_DROPIN_PACK_ADMISSION_FAILED, E_DROPIN_PACK_PIN_MISMATCH,
-    E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN, E_FFI_PACK_DUPLICATE_KERNEL, E_FFI_PACK_FORGED_ADMISSION,
-    E_FFI_PACK_INVALID_MANIFEST, E_FFI_PACK_SYMLINK_FORBIDDEN,
+    FfiPackConfig, StdlibFfiKernelId, CANONICAL_DROPIN_SOURCE_PIN_REPORT_SCHEMA,
+    DROPIN_EVIDENCE_TIER_CODE_DIGEST_BOUND_ONLY,
+    DROPIN_EVIDENCE_TIER_SPEC_VERIFIED_BEHAVIORAL_CANONICAL_ISA,
+    DROPIN_PACK_ADMISSION_REPORT_SCHEMA_V1, E_DROPIN_PACK_ADMISSION_FAILED,
+    E_DROPIN_PACK_PIN_MISMATCH, E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN, E_FFI_PACK_DUPLICATE_KERNEL,
+    E_FFI_PACK_FORGED_ADMISSION, E_FFI_PACK_INVALID_MANIFEST, E_FFI_PACK_SYMLINK_FORBIDDEN,
+    NOBLE_CANONICAL_DROPIN_OLEAN_DIR_ENV, PINNED_CANONICAL_DROPIN_PACKS_MEANING_BLAKE3,
+    PINNED_CANONICAL_DROPIN_PACKS_SOURCE_BLAKE3,
 };
 use noble_tools::wasm_playground::{
     cached_bytearray_ref_base_env, render_playground_html_page,
@@ -25,6 +27,7 @@ use noble_tools::wasm_playground::{
     PLAYGROUND_HONESTY_NOTE, PLAYGROUND_RESPONSE_SCHEMA_V1, PLAYGROUND_TIER_T2,
 };
 use noble_verify_core::lean_kernel_nostd::BYTEARRAY_REF_MAX_CIC_STEPS;
+use noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes;
 use noble_verify_core::pqc_lms::encode_hex;
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -743,43 +746,463 @@ fn wasm_playground_negative_controls_and_self_contained_html() {
     assert!(!html.contains(".mjs"));
 }
 
-fn resolve_ext6_test_olean_dir() -> PathBuf {
-    if let Some(p) = env::var_os("NOBLE_EXT6_TEST_OLEAN_DIR")
-        .or_else(|| env::var_os(NOBLE_LEAN_OLEAN_DIR_ENV))
-        .map(PathBuf::from)
-        .filter(|p| p.join("NobleNativeRefineExt6.olean").is_file())
-    {
+fn resolve_canonical_dropin_test_olean_dir() -> PathBuf {
+    if let Some(p) = resolve_canonical_dropin_olean_dir(None) {
         return p;
     }
-    for sub in ["noble-ext6-audit2-oleans", "noble-ext6-combined-oleans"] {
-        let cand = env::temp_dir().join(sub);
-        if cand.join("NobleNativeRefineExt6.olean").is_file() {
-            return cand;
-        }
-    }
     panic!(
-        "NobleNativeRefineExt6.olean required for behavioral drop-in pack E2E \
-         (set {NOBLE_LEAN_OLEAN_DIR_ENV} or NOBLE_EXT6_TEST_OLEAN_DIR)"
+        "NobleCanonicalDropInPacks.olean required for behavioral drop-in pack E2E \
+         (set {NOBLE_CANONICAL_DROPIN_OLEAN_DIR_ENV} or {NOBLE_LEAN_OLEAN_DIR_ENV})"
     );
 }
 
-#[test]
-fn behavioral_spec_verified_ext6_dropin_pack_and_negative_controls() {
-    let olean_dir = resolve_ext6_test_olean_dir();
+fn rust_ref_canonical_dropin_spec(symbol: &str, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
+    match symbol {
+        // Suite 1: noble-crypto
+        "noble_blake3_g_mix_step" => {
+            let x = ((a2 ^ a0.wrapping_add(a1).wrapping_add(a3)) & 0xffff_ffff) as u32;
+            u64::from(x.rotate_right(16))
+        }
+        "noble_chacha20_qr_mix" => {
+            let d0 = ((a3 ^ a0.wrapping_add(a1)) & 0xffff_ffff) as u32;
+            let d1 = u64::from(d0.rotate_left(16));
+            let b0 = ((a1 ^ a2.wrapping_add(d1)) & 0xffff_ffff) as u32;
+            u64::from(b0.rotate_left(12))
+        }
+        "noble_fnv1a_step_u64" => (a0 ^ (a1 & 0xff)).wrapping_mul(0x0000_0100_0000_01b3),
+        "noble_ct_eq_mask_u64" => {
+            if a0 == a1 {
+                u64::MAX
+            } else {
+                0
+            }
+        }
+        "noble_poly1305_clamp_r" => {
+            if a1 == 0 {
+                a0 & 0x0fff_fffc_0fff_ffff
+            } else {
+                a0 & 0x0fff_fffc_0fff_fffc
+            }
+        }
+        // Suite 2: noble-parse
+        "noble_http1_crlf_tag" => u64::from((a0 & 0xffff) == 0x0a0d),
+        "noble_http1_is_tchar_mask" => {
+            let b = (a0 & 0xff) as u8;
+            let ok = b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                );
+            u64::from(ok)
+        }
+        "noble_dns_label_header_check" => {
+            let b = a0 & 0xff;
+            if b == 0 {
+                0
+            } else if b <= 63 {
+                1
+            } else if (b & 0xc0) == 0xc0 {
+                2
+            } else {
+                3
+            }
+        }
+        "noble_utf8_is_ascii_word" => u64::from((a0 & 0x8080_8080_8080_8080) == 0),
+        "noble_resp2_prefix_classify" => match (a0 & 0xff) as u8 {
+            b'+' => 1,
+            b'-' => 2,
+            b':' => 3,
+            b'$' => 4,
+            b'*' => 5,
+            _ => 0,
+        },
+        // Suite 3: noble-db-kernels
+        "noble_varint_u64_class" => {
+            let b = a0 & 0xff;
+            let cont = u64::from((b & 0x80) != 0);
+            (cont << 8) | (b & 0x7f)
+        }
+        "noble_adler32_word_mix" => {
+            let s1 = a0.wrapping_add(a2 & 0xff) & 0xffff_ffff;
+            let s2 = a1.wrapping_add(s1) & 0xffff_ffff;
+            (s2 << 32) | s1
+        }
+        "noble_btree_key_cmp_u64" => match a0.cmp(&a1) {
+            std::cmp::Ordering::Less => u64::MAX,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        },
+        "noble_crc32_xor_mix_u64" => {
+            let x = (a0 ^ a1) & 0xffff_ffff;
+            let mask = 0u64.wrapping_sub(x & 1);
+            (x >> 1) ^ (mask & 0x82f6_3b78)
+        }
+        "noble_page_slot_bounds_ok" => u64::from(a0 <= a2 && a1 <= (a2 - a0)),
+        other => panic!("unexpected canonical drop-in symbol `{other}`"),
+    }
+}
 
-    // Test BOTH compiled-in-pinned Ext6 machine-byte refinement classes:
-    // - NobleCrypto -> Ext6DecodedLoopCert (PINNED_EXT6_MEANING_BLAKE3)
-    // - NobleParse  -> Ext6BufKernelCert   (PINNED_EXT6_BUF_CERT_MEANING_BLAKE3)
-    let cases = [
-        (DropInPackSuite::NobleCrypto, PINNED_EXT6_MEANING_BLAKE3),
-        (
-            DropInPackSuite::NobleParse,
-            PINNED_EXT6_BUF_CERT_MEANING_BLAKE3,
-        ),
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn exec_admitted_x86_64_4arg_silicon(
+    work_dir: &Path,
+    tag: &str,
+    admitted_code: &[u8],
+    vectors: &[(u64, u64, u64, u64)],
+) -> Vec<u64> {
+    use std::os::unix::fs::PermissionsExt;
+
+    const EHDR_LEN: usize = 64;
+    const PHENT_LEN: usize = 56;
+    const PH_COUNT: usize = 4;
+    const ENTRY_OFF: usize = 0x1000;
+    const VADDR_CODE: u64 = 0x0040_0000;
+
+    fn align_up(v: usize, a: usize) -> usize {
+        (v + (a - 1)) & !(a - 1)
+    }
+
+    let n = vectors.len() as u64;
+    let out_seg_len = vectors.len() * 16;
+    let in_seg_len = vectors.len() * 32;
+
+    // Build pure-register x86-64 harness stub:
+    //   r12 = in_ptr, r13 = out_ptr, r14 = count,
+    //   rbx/rbp/r15 = fixed canaries verified against stack-saved copies after every call.
+    //   Caller-saved scratch regs (rax, r8, r9, r10, r11) are poisoned before every call!
+    let mut stub: Vec<u8> = Vec::with_capacity(256);
+    // mov r12, VADDR_IN (patched below)
+    stub.extend_from_slice(&[0x49, 0xBC]);
+    let in_imm_off = stub.len();
+    stub.extend_from_slice(&0u64.to_le_bytes());
+    // mov r13, VADDR_OUT (patched below)
+    stub.extend_from_slice(&[0x49, 0xBD]);
+    let out_imm1_off = stub.len();
+    stub.extend_from_slice(&0u64.to_le_bytes());
+    // mov r14, n
+    stub.extend_from_slice(&[0x49, 0xBE]);
+    stub.extend_from_slice(&n.to_le_bytes());
+    // mov rbx, 0x1122334455667788
+    stub.extend_from_slice(&[0x48, 0xBB]);
+    stub.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    // mov rbp, 0x2233445566778899
+    stub.extend_from_slice(&[0x48, 0xBD]);
+    stub.extend_from_slice(&0x2233_4455_6677_8899u64.to_le_bytes());
+    // mov r15, 0x33445566778899aa
+    stub.extend_from_slice(&[0x49, 0xBF]);
+    stub.extend_from_slice(&0x3344_5566_7788_99aau64.to_le_bytes());
+
+    let loop_off = stub.len();
+    // Save all 6 callee-saved regs on stack to detect any clobber after kernel returns.
+    // push rbx; push rbp; push r12; push r13; push r14; push r15 (6*8=48 -> 16B aligned)
+    stub.extend_from_slice(&[0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]);
+    // Load System V AMD64 4 args from [r12 + 0/8/16/24]
+    stub.extend_from_slice(&[0x49, 0x8B, 0x3C, 0x24]); // mov rdi, [r12]
+    stub.extend_from_slice(&[0x49, 0x8B, 0x74, 0x24, 0x08]); // mov rsi, [r12 + 8]
+    stub.extend_from_slice(&[0x49, 0x8B, 0x54, 0x24, 0x10]); // mov rdx, [r12 + 16]
+    stub.extend_from_slice(&[0x49, 0x8B, 0x4C, 0x24, 0x18]); // mov rcx, [r12 + 24]
+                                                             // Pre-fill a 128-byte poisoned stack frame below rsp ([rsp-128..rsp]) with 0xA5A5A5A5DEADBEEF
+                                                             // before every kernel call (aligned with AGENTS.md §4 #3 / Invariant #17).
+    stub.extend_from_slice(&[0x48, 0xB8]);
+    stub.extend_from_slice(&0xa5a5_a5a5_dead_beefu64.to_le_bytes()); // mov rax, poison
+    stub.extend_from_slice(&[0x49, 0xC7, 0xC0, 0x10, 0x00, 0x00, 0x00]); // mov r8, 16
+    stub.extend_from_slice(&[0x4C, 0x8D, 0x4C, 0x24, 0x80]); // lea r9, [rsp - 128]
+    stub.extend_from_slice(&[0x49, 0x89, 0x01]); // mov [r9], rax
+    stub.extend_from_slice(&[0x49, 0x83, 0xC1, 0x08]); // add r9, 8
+    stub.extend_from_slice(&[0x49, 0xFF, 0xC8]); // dec r8
+    stub.extend_from_slice(&[0x75, 0xF4]); // jnz -12
+                                           // Poison caller-saved scratch registers (rax, r8, r9, r10, r11) with non-zero garbage!
+    stub.extend_from_slice(&[0x48, 0xB8]);
+    stub.extend_from_slice(&0xdead_beef_cafe_babeu64.to_le_bytes()); // mov rax, ...
+    stub.extend_from_slice(&[0x49, 0xB8]);
+    stub.extend_from_slice(&0xfeed_face_1234_5678u64.to_le_bytes()); // mov r8, ...
+    stub.extend_from_slice(&[0x49, 0xB9]);
+    stub.extend_from_slice(&0x8765_4321_abcd_ef01u64.to_le_bytes()); // mov r9, ...
+    stub.extend_from_slice(&[0x49, 0xBA]);
+    stub.extend_from_slice(&0x0f0e_0d0c_0b0a_0908u64.to_le_bytes()); // mov r10, ...
+    stub.extend_from_slice(&[0x49, 0xBB]);
+    stub.extend_from_slice(&0xf0e0_d0c0_b0a0_9080u64.to_le_bytes()); // mov r11, ...
+                                                                     // call rel32 (patched below)
+    stub.push(0xE8);
+    let call_rel_off = stub.len();
+    stub.extend_from_slice(&0i32.to_le_bytes());
+
+    // Compute clobber_mask across all 6 callee-saved regs into r8:
+    // Stack layout: [rsp+0]=r15, [rsp+8]=r14, [rsp+16]=r13, [rsp+24]=r12, [rsp+32]=rbp, [rsp+40]=rbx
+    stub.extend_from_slice(&[0x4D, 0x31, 0xC0]); // xor r8, r8
+    stub.extend_from_slice(&[0x4C, 0x89, 0xF9, 0x48, 0x33, 0x0C, 0x24, 0x49, 0x09, 0xC8]); // r15
+    stub.extend_from_slice(&[
+        0x4C, 0x89, 0xF1, 0x48, 0x33, 0x4C, 0x24, 0x08, 0x49, 0x09, 0xC8,
+    ]); // r14
+    stub.extend_from_slice(&[
+        0x4C, 0x89, 0xE9, 0x48, 0x33, 0x4C, 0x24, 0x10, 0x49, 0x09, 0xC8,
+    ]); // r13
+    stub.extend_from_slice(&[
+        0x4C, 0x89, 0xE1, 0x48, 0x33, 0x4C, 0x24, 0x18, 0x49, 0x09, 0xC8,
+    ]); // r12
+    stub.extend_from_slice(&[
+        0x48, 0x89, 0xE9, 0x48, 0x33, 0x4C, 0x24, 0x20, 0x49, 0x09, 0xC8,
+    ]); // rbp
+    stub.extend_from_slice(&[
+        0x48, 0x89, 0xD9, 0x48, 0x33, 0x4C, 0x24, 0x28, 0x49, 0x09, 0xC8,
+    ]); // rbx
+        // Restore all 6 callee-saved regs from stack
+    stub.extend_from_slice(&[0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B]);
+    // Store [r13 + 0] = rax (retVal), [r13 + 8] = r8 (clobber_mask)
+    stub.extend_from_slice(&[0x49, 0x89, 0x45, 0x00]); // mov [r13 + 0], rax
+    stub.extend_from_slice(&[0x4D, 0x89, 0x45, 0x08]); // mov [r13 + 8], r8
+                                                       // Advance pointers and loop
+    stub.extend_from_slice(&[0x49, 0x83, 0xC4, 0x20]); // add r12, 32
+    stub.extend_from_slice(&[0x49, 0x83, 0xC5, 0x10]); // add r13, 16
+    stub.extend_from_slice(&[0x49, 0xFF, 0xCE]); // dec r14
+                                                 // jnz loop_off
+    stub.extend_from_slice(&[0x0F, 0x85]);
+    let jnz_rel_off = stub.len();
+    stub.extend_from_slice(&0i32.to_le_bytes());
+    let jnz_rel = (loop_off as isize - (stub.len() as isize)) as i32;
+    stub[jnz_rel_off..jnz_rel_off + 4].copy_from_slice(&jnz_rel.to_le_bytes());
+
+    // sys_write(1, VADDR_OUT, out_seg_len)
+    stub.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
+    stub.extend_from_slice(&[0xBF, 0x01, 0x00, 0x00, 0x00]); // mov edi, 1
+    stub.extend_from_slice(&[0x48, 0xBE]); // mov rsi, VADDR_OUT
+    let out_imm2_off = stub.len();
+    stub.extend_from_slice(&0u64.to_le_bytes());
+    stub.extend_from_slice(&[0x48, 0xBA]); // mov rdx, out_seg_len
+    stub.extend_from_slice(&(out_seg_len as u64).to_le_bytes());
+    stub.extend_from_slice(&[0x0F, 0x05]); // syscall
+                                           // sys_exit(0)
+    stub.extend_from_slice(&[0xB8, 0x3C, 0x00, 0x00, 0x00]); // mov eax, 60
+    stub.extend_from_slice(&[0x31, 0xFF]); // xor edi, edi
+    stub.extend_from_slice(&[0x0F, 0x05]); // syscall
+
+    let kernel_off = ENTRY_OFF + align_up(stub.len(), 16);
+    let call_rel = (kernel_off as isize - ((ENTRY_OFF + call_rel_off + 4) as isize)) as i32;
+    stub[call_rel_off..call_rel_off + 4].copy_from_slice(&call_rel.to_le_bytes());
+
+    let code_seg_len = kernel_off + admitted_code.len();
+    let out_file_off = align_up(code_seg_len, 4096);
+    let in_file_off = align_up(out_file_off + out_seg_len.max(1), 4096);
+    let total_file_len = in_file_off + in_seg_len;
+
+    let vaddr_out = VADDR_CODE + align_up(code_seg_len, 0x10000) as u64 + 0x10000;
+    let vaddr_in = vaddr_out + align_up(out_seg_len.max(1), 0x10000) as u64 + 0x10000;
+
+    stub[in_imm_off..in_imm_off + 8].copy_from_slice(&vaddr_in.to_le_bytes());
+    stub[out_imm1_off..out_imm1_off + 8].copy_from_slice(&vaddr_out.to_le_bytes());
+    stub[out_imm2_off..out_imm2_off + 8].copy_from_slice(&vaddr_out.to_le_bytes());
+
+    let mut elf = vec![0u8; total_file_len];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2;
+    elf[5] = 1;
+    elf[6] = 1;
+    elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[24..32].copy_from_slice(&(VADDR_CODE + ENTRY_OFF as u64).to_le_bytes());
+    elf[32..40].copy_from_slice(&(EHDR_LEN as u64).to_le_bytes());
+    elf[52..54].copy_from_slice(&(EHDR_LEN as u16).to_le_bytes());
+    elf[54..56].copy_from_slice(&(PHENT_LEN as u16).to_le_bytes());
+    elf[56..58].copy_from_slice(&(PH_COUNT as u16).to_le_bytes());
+
+    let write_ph = |buf: &mut [u8], idx: usize, pt: u32, fl: u32, off: u64, va: u64, sz: u64| {
+        let b = EHDR_LEN + idx * PHENT_LEN;
+        buf[b..b + 4].copy_from_slice(&pt.to_le_bytes());
+        buf[b + 4..b + 8].copy_from_slice(&fl.to_le_bytes());
+        buf[b + 8..b + 16].copy_from_slice(&off.to_le_bytes());
+        buf[b + 16..b + 24].copy_from_slice(&va.to_le_bytes());
+        buf[b + 24..b + 32].copy_from_slice(&va.to_le_bytes());
+        buf[b + 32..b + 40].copy_from_slice(&sz.to_le_bytes());
+        buf[b + 40..b + 48].copy_from_slice(&sz.to_le_bytes());
+        buf[b + 48..b + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+    };
+    write_ph(&mut elf, 0, 1, 5, 0, VADDR_CODE, code_seg_len as u64);
+    write_ph(
+        &mut elf,
+        1,
+        1,
+        6,
+        out_file_off as u64,
+        vaddr_out,
+        out_seg_len.max(1) as u64,
+    );
+    write_ph(
+        &mut elf,
+        2,
+        1,
+        4,
+        in_file_off as u64,
+        vaddr_in,
+        in_seg_len as u64,
+    );
+    write_ph(&mut elf, 3, 0x6474_e551, 6, 0, 0, 0);
+
+    elf[ENTRY_OFF..ENTRY_OFF + stub.len()].copy_from_slice(&stub);
+    elf[kernel_off..kernel_off + admitted_code.len()].copy_from_slice(admitted_code);
+    for (i, &(a0, a1, a2, a3)) in vectors.iter().enumerate() {
+        let base = in_file_off + i * 32;
+        elf[base..base + 8].copy_from_slice(&a0.to_le_bytes());
+        elf[base + 8..base + 16].copy_from_slice(&a1.to_le_bytes());
+        elf[base + 16..base + 24].copy_from_slice(&a2.to_le_bytes());
+        elf[base + 24..base + 32].copy_from_slice(&a3.to_le_bytes());
+    }
+
+    let elf_path = work_dir.join(format!("silicon-{tag}.elf"));
+    fs::write(&elf_path, &elf).expect("write silicon runner elf");
+    fs::set_permissions(&elf_path, fs::Permissions::from_mode(0o700)).expect("chmod 0700 elf");
+    let out = std::process::Command::new(&elf_path)
+        .output()
+        .expect("run live x86-64 silicon runner");
+    let _ = fs::remove_file(&elf_path);
+    assert!(
+        out.status.success(),
+        "live x86-64 silicon runner failed for {tag}: status={:?}",
+        out.status
+    );
+    assert_eq!(out.stdout.len(), out_seg_len);
+
+    let mut results = Vec::with_capacity(vectors.len());
+    for i in 0..vectors.len() {
+        let base = i * 16;
+        let ret_val = u64::from_le_bytes(out.stdout[base..base + 8].try_into().unwrap());
+        let clobber = u64::from_le_bytes(out.stdout[base + 8..base + 16].try_into().unwrap());
+        assert_eq!(
+            clobber, 0,
+            "symbol {tag} vector {i} clobbered System V callee-saved reg (mask=0x{clobber:016x})"
+        );
+        results.push(ret_val);
+    }
+    results
+}
+
+fn generate_domain_test_vectors() -> Vec<(u64, u64, u64, u64)> {
+    let mut vecs = vec![
+        (0, 0, 0, 0),
+        (1, 0, 0, 0),
+        (0, 1, 0, 0),
+        (u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+        (u64::MAX, 0, u64::MAX, 1),
+        (0x0a0d, 0, 0, 0),
+        (0x1234_0a0d, 0, 0, 0),
+        (0x0d0a, 0, 0, 0),
+        (0x7f7f_7f7f_7f7f_7f7f, 0, 0, 0),
+        (0x8000_0000_0000_0000, 0, 0, 0),
+        (0x0000_0000_0000_0080, 0, 0, 0),
+        (0xdead_beef_cafe_babe, 0xdead_beef_cafe_babe, 0, 0),
+        (0xdead_beef_cafe_babe, 0xdead_beef_cafe_babf, 1, 0),
+        (100, 200, 300, 0),
+        (100, 201, 300, 0),
+        (301, 0, 300, 0),
+        (u64::MAX - 5, 10, u64::MAX, 0),
     ];
+    // Cover ALL 256 byte values (0..=255) for byte-level parsers/varint/tchar/DNS/RESP2!
+    for b in 0u64..=255 {
+        vecs.push((
+            b,
+            b ^ 0xa5,
+            (b.wrapping_mul(37)) & 0xffff,
+            b.wrapping_mul(13),
+        ));
+    }
+    // Add 64 deterministic pseudo-random 4-arg 64-bit vectors (splitmix64).
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_u64 = || {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    for _ in 0..64 {
+        vecs.push((next_u64(), next_u64(), next_u64(), next_u64()));
+    }
+    vecs
+}
 
-    for (idx, (suite, expected_pin)) in cases.iter().enumerate() {
-        let pack_tmp = TempDirGuard::new(&format!("beh-ext6-{}", suite.as_str()));
+#[test]
+fn canonical_dropin_source_pin_verifies_live_repo_and_rejects_tamper() {
+    let proofs_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates/")
+        .parent()
+        .expect("repo root")
+        .join("verification/gpu-lower/proofs");
+    let report = verify_canonical_dropin_packs_source_pin(&proofs_dir)
+        .expect("live NobleCanonicalIsaBase + NobleCanonicalDropInPacks source pin must verify");
+    assert_eq!(report.schema(), CANONICAL_DROPIN_SOURCE_PIN_REPORT_SCHEMA);
+    assert!(!report.admitted());
+    assert!(!report.execution_admitted());
+    assert_eq!(report.base_pin().module_count(), 5);
+    assert_eq!(report.base_pin().total_loc(), 9877);
+    assert_eq!(
+        report.dropin_packs_source_blake3(),
+        PINNED_CANONICAL_DROPIN_PACKS_SOURCE_BLAKE3
+    );
+    assert!(report.dropin_packs_loc() > 500);
+    assert_eq!(report.total_closure_loc(), 9877 + report.dropin_packs_loc());
+
+    // 1-byte tamper on NobleCanonicalDropInPacks.lean MUST fail closed!
+    let tmp = TempDirGuard::new("canon-dropin-src-tamper");
+    for name in [
+        "NobleCanonicalIsaBase.lean",
+        "NobleCanonicalX86Sem.lean",
+        "NobleByteArrayReflectSem.lean",
+        "NobleMemSem.lean",
+        "X86_64MemSem.lean",
+        "NobleCanonicalDropInPacks.lean",
+    ] {
+        fs::copy(proofs_dir.join(name), tmp.path().join(name)).expect("copy proof module");
+    }
+    verify_canonical_dropin_packs_source_pin(tmp.path()).expect("intact copy verifies");
+    let mut bad = fs::read(tmp.path().join("NobleCanonicalDropInPacks.lean")).unwrap();
+    bad.push(b' ');
+    fs::write(tmp.path().join("NobleCanonicalDropInPacks.lean"), &bad).unwrap();
+    let err = verify_canonical_dropin_packs_source_pin(tmp.path())
+        .expect_err("1-byte tampered NobleCanonicalDropInPacks.lean must fail closed");
+    assert_eq!(err.code, E_DROPIN_PACK_PIN_MISMATCH);
+
+    // Symlinked olean_dir MUST fail closed (`E_FFI_PACK_SYMLINK_FORBIDDEN`)!
+    #[cfg(unix)]
+    {
+        let olean_real = resolve_canonical_dropin_test_olean_dir();
+        let sym_tmp = TempDirGuard::new("canon-dropin-olean-sym");
+        let sym_link = sym_tmp.path().join("oleans-link");
+        std::os::unix::fs::symlink(&olean_real, &sym_link).expect("create olean_dir symlink");
+        let out_tmp = TempDirGuard::new("canon-dropin-olean-sym-out");
+        let err_sym = match build_behavioral_spec_verified_dropin_pack(
+            DropInPackSuite::NobleCrypto,
+            out_tmp.path(),
+            Some(&sym_link),
+        ) {
+            Ok(_) => panic!("symlinked olean_dir MUST fail closed"),
+            Err(e) => e,
+        };
+        assert_eq!(err_sym.code, E_FFI_PACK_SYMLINK_FORBIDDEN);
+    }
+}
+
+#[test]
+fn behavioral_spec_verified_canonical_isa_dropin_packs_all_15_and_negative_controls() {
+    let olean_dir = resolve_canonical_dropin_test_olean_dir();
+    let expected_pin = PINNED_CANONICAL_DROPIN_PACKS_MEANING_BLAKE3;
+    let test_vectors = generate_domain_test_vectors();
+    let mut total_verified_symbols = 0usize;
+
+    for (idx, suite) in DropInPackSuite::ALL.iter().enumerate() {
+        let pack_tmp = TempDirGuard::new(&format!("beh-canon-{}", suite.as_str()));
         let built =
             build_behavioral_spec_verified_dropin_pack(*suite, pack_tmp.path(), Some(&olean_dir))
                 .unwrap_or_else(|e| {
@@ -789,15 +1212,21 @@ fn behavioral_spec_verified_ext6_dropin_pack_and_negative_controls() {
                     )
                 });
         assert!(!built.execution_admitted());
-        assert_eq!(built.base_closure_blake3(), *expected_pin);
-        assert_eq!(built.symbol_count(), 2);
+        let _toolchain_pinned: bool = built.toolchain_pinned();
+        assert_eq!(built.base_closure_blake3(), expected_pin);
+        assert_eq!(
+            built.symbol_count(),
+            5,
+            "suite {} must contain 5 real domain kernels",
+            suite.as_str()
+        );
         assert!(built.npkg_path().is_file());
         assert!(pack_tmp
             .path()
             .join("proofs/base-checkpoint.ndjson")
             .is_file());
 
-        // Check emitted C / Rust / Go / Bun bindings carry exact behavioral symbols + FullIsaAdmitted API!
+        // Check emitted C / Rust / Go / Bun bindings carry all 5 real domain symbols + FullIsaAdmitted API!
         let slug = suite.as_str();
         let c_header = fs::read_to_string(pack_tmp.path().join(format!("include/{slug}.h")))
             .expect("read behavioral C header");
@@ -813,43 +1242,46 @@ fn behavioral_spec_verified_ext6_dropin_pack_and_negative_controls() {
         assert!(rs_bind.contains("noble_npkg_open_admitted_v3"));
         assert!(go_bind.contains("noble_npkg_open_admitted_v3"));
         assert!(bun_bind.contains("noble_npkg_open_admitted_v3"));
+
         let expected_beh_syms: &[&str] = match suite {
-            DropInPackSuite::NobleCrypto => {
-                &["noble_ext6_round_accum", "noble_ext6_counter_stride"]
-            }
-            DropInPackSuite::NobleParse => {
-                &["noble_ext6_buf_copy_u64", "noble_ext6_buf_copy_u64_off8"]
-            }
-            DropInPackSuite::NobleDbKernels => {
-                &["noble_ext6_page_scan_accum", "noble_ext6_wal_stride_accum"]
-            }
+            DropInPackSuite::NobleCrypto => &[
+                "noble_blake3_g_mix_step",
+                "noble_chacha20_qr_mix",
+                "noble_fnv1a_step_u64",
+                "noble_ct_eq_mask_u64",
+                "noble_poly1305_clamp_r",
+            ],
+            DropInPackSuite::NobleParse => &[
+                "noble_http1_crlf_tag",
+                "noble_http1_is_tchar_mask",
+                "noble_dns_label_header_check",
+                "noble_utf8_is_ascii_word",
+                "noble_resp2_prefix_classify",
+            ],
+            DropInPackSuite::NobleDbKernels => &[
+                "noble_varint_u64_class",
+                "noble_adler32_word_mix",
+                "noble_btree_key_cmp_u64",
+                "noble_crc32_xor_mix_u64",
+                "noble_page_slot_bounds_ok",
+            ],
         };
         for sym in expected_beh_syms {
-            assert!(
-                c_header.contains(sym),
-                "behavioral C header missing {sym}"
-            );
-            assert!(
-                rs_bind.contains(sym),
-                "behavioral Rust binding missing {sym}"
-            );
-            assert!(go_bind.contains(sym), "behavioral Go binding missing {sym}");
-            assert!(
-                bun_bind.contains(sym),
-                "behavioral Bun binding missing {sym}"
-            );
+            assert!(c_header.contains(sym), "C header missing {sym}");
+            assert!(rs_bind.contains(sym), "Rust binding missing {sym}");
+            assert!(go_bind.contains(sym), "Go binding missing {sym}");
+            assert!(bun_bind.contains(sym), "Bun binding missing {sym}");
         }
-        assert!(!rs_bind.contains("noble_blake3_compress"));
 
         // Stage out-of-band consumer pins + policy strictly outside pack_dir.
-        let oob_tmp = TempDirGuard::new(&format!("beh-ext6-oob-{}", suite.as_str()));
+        let oob_tmp = TempDirGuard::new(&format!("beh-canon-oob-{}", suite.as_str()));
         let oob_pins = oob_tmp.path().join("pinned-spec-manifest.json");
         let oob_policy = oob_tmp.path().join("admission-policy.json");
         fs::copy(built.pinned_spec_manifest_path(), &oob_pins).expect("copy oob pins");
         fs::copy(built.admission_policy_path(), &oob_policy).expect("copy oob policy");
 
-        // 1. Genuine behavioral Gate-17 verification -> admitted=true, spec_verified=true,
-        //    evidence_tier="SPEC_VERIFIED_BEHAVIORAL_EXT6"!
+        // 1. Genuine Gate-17 FullIsaAdmit verification -> admitted=true, spec_verified=true,
+        //    evidence_tier="SPEC_VERIFIED_BEHAVIORAL_CANONICAL_ISA"!
         let report = verify_behavioral_dropin_pack_with_out_of_band_policy(
             pack_tmp.path(),
             &oob_pins,
@@ -871,13 +1303,47 @@ fn behavioral_spec_verified_ext6_dropin_pack_and_negative_controls() {
         assert!(!report.bytearray_ref_digest_bound());
         assert_eq!(
             report.evidence_tier(),
-            DROPIN_EVIDENCE_TIER_SPEC_VERIFIED_BEHAVIORAL_EXT6
+            DROPIN_EVIDENCE_TIER_SPEC_VERIFIED_BEHAVIORAL_CANONICAL_ISA
         );
         assert!(!report.self_attested_in_bundle_only());
         assert!(report.code_bound());
         assert!(report.authenticated());
         assert!(!report.independent_kernel_verified());
-        assert_eq!(report.replayed_symbol_count(), 2);
+        assert_eq!(report.symbol_count(), 5);
+        assert_eq!(report.replayed_symbol_count(), 5);
+        total_verified_symbols += report.replayed_symbol_count();
+
+        // 2. LIVE host x86-64 silicon execution parity across all 5 admitted symbols in this suite!
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let npkg_bytes = fs::read(built.npkg_path()).expect("read admitted npkg");
+            let view = verify_npkg_v3_structural_bytes(&npkg_bytes).expect("parse admitted npkg");
+            let exec_text = view.exec_text_slice();
+            let silicon_tmp = TempDirGuard::new(&format!("silicon-{}", suite.as_str()));
+            for sym in view.symbols() {
+                let start = sym.exec_offset() as usize;
+                let end = start + sym.size_bytes() as usize;
+                let code_slice = &exec_text[start..end];
+                let got = exec_admitted_x86_64_4arg_silicon(
+                    silicon_tmp.path(),
+                    sym.name(),
+                    code_slice,
+                    &test_vectors,
+                );
+                for (vi, (&(a0, a1, a2, a3), &actual)) in
+                    test_vectors.iter().zip(got.iter()).enumerate()
+                {
+                    let expected = rust_ref_canonical_dropin_spec(sym.name(), a0, a1, a2, a3);
+                    assert_eq!(
+                        actual,
+                        expected,
+                        "LIVE x86-64 silicon mismatch on {} vec#{vi} \
+                         (a0=0x{a0:016x}, a1=0x{a1:016x}, a2=0x{a2:016x}, a3=0x{a3:016x})",
+                        sym.name()
+                    );
+                }
+            }
+        }
 
         // Also verify standalone cold load from `proofs/base-checkpoint.ndjson` (`None`) on first suite.
         if idx == 0 {
@@ -893,7 +1359,7 @@ fn behavioral_spec_verified_ext6_dropin_pack_and_negative_controls() {
             assert!(cold_report.spec_verified());
             assert_eq!(
                 cold_report.evidence_tier(),
-                DROPIN_EVIDENCE_TIER_SPEC_VERIFIED_BEHAVIORAL_EXT6
+                DROPIN_EVIDENCE_TIER_SPEC_VERIFIED_BEHAVIORAL_CANONICAL_ISA
             );
         }
 
@@ -934,7 +1400,6 @@ fn behavioral_spec_verified_ext6_dropin_pack_and_negative_controls() {
         .expect_err("1-bit tampered .npkg MUST fail closed");
         assert_eq!(err_tamper_pin.code, E_DROPIN_PACK_PIN_MISMATCH);
 
-        // Even if out-of-band expected_npkg_blake3 is updated to the tampered bytes, Gate-17 MUST reject!
         let orig_pins_str = fs::read_to_string(&oob_pins).expect("read oob pins");
         let mut rehashed_pins: serde_json::Value =
             serde_json::from_str(&orig_pins_str).expect("parse oob pins");
@@ -957,10 +1422,158 @@ fn behavioral_spec_verified_ext6_dropin_pack_and_negative_controls() {
         fs::write(&oob_pins, &orig_pins_str).expect("restore oob pins");
         fs::write(built.npkg_path(), &orig_npkg).expect("restore behavioral npkg");
 
-        // Negative control 3: `Eq c c` reflexivity statement MUST be rejected from SPEC_VERIFIED_BEHAVIORAL_EXT6!
+        // Negative control 3: Cross-spec swap (binding symbol[0] to a different
+        // CanonicalDropInSpecId ctor, e.g. noble_blake3_g_mix_step -> utf8IsAsciiWord) MUST fail
+        // closed at policy symbol-to-specId binding!
         let orig_pol_str = fs::read_to_string(&oob_policy).expect("read oob policy");
-        let mut eq_pol: serde_json::Value =
+        let orig_pol_doc: serde_json::Value =
             serde_json::from_str(&orig_pol_str).expect("parse oob policy");
+        let head_pred = "NobleCanonicalDropInPacks.CanonicalDropInBehavioralCert";
+        let code_def_name = orig_pol_doc["symbols"][0]["code_def"]
+            .as_str()
+            .expect("symbol code_def")
+            .to_string();
+        let wrong_spec_ctor = match suite {
+            DropInPackSuite::NobleCrypto => {
+                "NobleCanonicalDropInPacks.CanonicalDropInSpecId.utf8IsAsciiWord"
+            }
+            DropInPackSuite::NobleParse => {
+                "NobleCanonicalDropInPacks.CanonicalDropInSpecId.poly1305ClampR"
+            }
+            DropInPackSuite::NobleDbKernels => {
+                "NobleCanonicalDropInPacks.CanonicalDropInSpecId.blake3GMixStep"
+            }
+        };
+        let mut wrong_spec_pol = orig_pol_doc.clone();
+        wrong_spec_pol["symbols"][0]["expected_statement"] = serde_json::json!({
+            "app": {
+                "fn": {
+                    "app": {
+                        "fn": { "const": head_pred },
+                        "arg": { "const": code_def_name }
+                    }
+                },
+                "arg": { "const": wrong_spec_ctor }
+            }
+        });
+        fs::write(
+            &oob_policy,
+            serde_json::to_vec_pretty(&wrong_spec_pol).unwrap(),
+        )
+        .expect("write wrong specId policy");
+        let err_wrong_spec = verify_behavioral_dropin_pack_with_out_of_band_policy(
+            pack_tmp.path(),
+            &oob_pins,
+            &oob_policy,
+            expected_pin,
+            Some(built.base_checkpoint()),
+        )
+        .expect_err("cross-spec swap MUST be rejected fail-closed");
+        assert_eq!(err_wrong_spec.code, E_DROPIN_PACK_PIN_MISMATCH);
+        fs::write(&oob_policy, &orig_pol_str).expect("restore oob policy");
+
+        // Negative control 3b: Missing `embedded_nld1_blake3` in `pinned-spec-manifest.json`
+        // MUST fail closed (`E_FFI_PACK_INVALID_MANIFEST`)!
+        let mut missing_nld1_pins: serde_json::Value =
+            serde_json::from_str(&orig_pins_str).expect("parse oob pins");
+        missing_nld1_pins["symbols"][0]
+            .as_object_mut()
+            .expect("pinned symbol obj")
+            .remove("embedded_nld1_blake3");
+        fs::write(
+            &oob_pins,
+            serde_json::to_vec_pretty(&missing_nld1_pins).unwrap(),
+        )
+        .expect("write missing embedded_nld1_blake3 pins");
+        let err_missing_nld1 = verify_behavioral_dropin_pack_with_out_of_band_policy(
+            pack_tmp.path(),
+            &oob_pins,
+            &oob_policy,
+            expected_pin,
+            Some(built.base_checkpoint()),
+        )
+        .expect_err("missing embedded_nld1_blake3 in pinned-spec-manifest MUST fail closed");
+        assert_eq!(err_missing_nld1.code, E_FFI_PACK_INVALID_MANIFEST);
+        fs::write(&oob_pins, &orig_pins_str).expect("restore oob pins");
+
+        // Negative control 3c: Mismatched `policy["suite"]` MUST fail closed!
+        let other_suite = match suite {
+            DropInPackSuite::NobleCrypto => "noble-parse",
+            DropInPackSuite::NobleParse => "noble-db-kernels",
+            DropInPackSuite::NobleDbKernels => "noble-crypto",
+        };
+        let mut mismatched_suite_pol = orig_pol_doc.clone();
+        mismatched_suite_pol["suite"] = serde_json::json!(other_suite);
+        fs::write(
+            &oob_policy,
+            serde_json::to_vec_pretty(&mismatched_suite_pol).unwrap(),
+        )
+        .expect("write mismatched suite policy");
+        let err_mismatched_suite = verify_behavioral_dropin_pack_with_out_of_band_policy(
+            pack_tmp.path(),
+            &oob_pins,
+            &oob_policy,
+            expected_pin,
+            Some(built.base_checkpoint()),
+        )
+        .expect_err("mismatched policy[suite] MUST fail closed");
+        assert_eq!(err_mismatched_suite.code, E_DROPIN_PACK_PIN_MISMATCH);
+        fs::write(&oob_policy, &orig_pol_str).expect("restore oob policy");
+
+        // Negative control 3d: Partial suite (only 4/5 symbols in policy & pins) MUST fail closed!
+        let mut partial_pol = orig_pol_doc.clone();
+        partial_pol["symbols"]
+            .as_array_mut()
+            .expect("policy symbols arr")
+            .pop();
+        let mut partial_pins: serde_json::Value =
+            serde_json::from_str(&orig_pins_str).expect("parse oob pins");
+        partial_pins["symbols"]
+            .as_array_mut()
+            .expect("pins symbols arr")
+            .pop();
+        fs::write(
+            &oob_policy,
+            serde_json::to_vec_pretty(&partial_pol).unwrap(),
+        )
+        .expect("write partial policy");
+        fs::write(&oob_pins, serde_json::to_vec_pretty(&partial_pins).unwrap())
+            .expect("write partial pins");
+        let err_partial = verify_behavioral_dropin_pack_with_out_of_band_policy(
+            pack_tmp.path(),
+            &oob_pins,
+            &oob_policy,
+            expected_pin,
+            Some(built.base_checkpoint()),
+        )
+        .expect_err("partial 4/5 canonical drop-in suite MUST fail closed");
+        assert_eq!(err_partial.code, E_DROPIN_PACK_PIN_MISMATCH);
+        fs::write(&oob_policy, &orig_pol_str).expect("restore oob policy");
+        fs::write(&oob_pins, &orig_pins_str).expect("restore oob pins");
+
+        // Negative control 4: Missing `base_closure_blake3` in `admission-policy.json` MUST fail closed!
+        let mut missing_base_pol = orig_pol_doc.clone();
+        missing_base_pol
+            .as_object_mut()
+            .expect("policy obj")
+            .remove("base_closure_blake3");
+        fs::write(
+            &oob_policy,
+            serde_json::to_vec_pretty(&missing_base_pol).unwrap(),
+        )
+        .expect("write missing base policy");
+        let err_missing_base = verify_behavioral_dropin_pack_with_out_of_band_policy(
+            pack_tmp.path(),
+            &oob_pins,
+            &oob_policy,
+            expected_pin,
+            Some(built.base_checkpoint()),
+        )
+        .expect_err("missing base_closure_blake3 in admission-policy.json MUST fail closed");
+        assert_eq!(err_missing_base.code, E_FFI_PACK_INVALID_MANIFEST);
+
+        // Negative control 5: `Eq c c` reflexivity statement MUST be rejected!
+        let mut eq_pol = orig_pol_doc.clone();
         eq_pol["symbols"][0]["expected_statement"] = serde_json::json!({
             "app": {
                 "fn": {
@@ -981,14 +1594,11 @@ fn behavioral_spec_verified_ext6_dropin_pack_and_negative_controls() {
             expected_pin,
             Some(built.base_checkpoint()),
         )
-        .expect_err(
-            "Eq c c reflexivity statement MUST be rejected from SPEC_VERIFIED_BEHAVIORAL_EXT6",
-        );
+        .expect_err("Eq c c reflexivity statement MUST be rejected");
         assert_eq!(err_eq.code, E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN);
 
-        // Negative control 4: Digest-only `blake3_bytearray_ref` layout MUST be rejected from SPEC_VERIFIED_BEHAVIORAL_EXT6!
-        let mut bref_pol: serde_json::Value =
-            serde_json::from_str(&orig_pol_str).expect("parse oob policy");
+        // Negative control 6: Digest-only `blake3_bytearray_ref` layout MUST be rejected!
+        let mut bref_pol = orig_pol_doc.clone();
         bref_pol["symbols"][0]["code_layout"] = serde_json::json!("blake3_bytearray_ref");
         fs::write(&oob_policy, serde_json::to_vec_pretty(&bref_pol).unwrap())
             .expect("write bref layout policy");
@@ -999,47 +1609,11 @@ fn behavioral_spec_verified_ext6_dropin_pack_and_negative_controls() {
             expected_pin,
             Some(built.base_checkpoint()),
         )
-        .expect_err(
-            "blake3_bytearray_ref layout MUST be rejected from SPEC_VERIFIED_BEHAVIORAL_EXT6",
-        );
+        .expect_err("blake3_bytearray_ref layout MUST be rejected");
         assert_eq!(err_bref_lay.code, E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN);
-        fs::write(&oob_policy, &orig_pol_str).expect("restore oob policy");
 
-        // Negative control 5: Forged `execution_admitted: true` in manifest.json MUST fail closed!
-        let orig_man = fs::read_to_string(built.manifest_path()).expect("read manifest");
-        let forged_man = orig_man.replace(
-            "\"execution_admitted\": false",
-            "\"execution_admitted\": true",
-        );
-        fs::write(built.manifest_path(), &forged_man).expect("write forged manifest");
-        let err_forged = verify_behavioral_dropin_pack_with_out_of_band_policy(
-            pack_tmp.path(),
-            &oob_pins,
-            &oob_policy,
-            expected_pin,
-            Some(built.base_checkpoint()),
-        )
-        .expect_err("forged execution_admitted=true manifest MUST fail closed");
-        assert_eq!(err_forged.code, E_FFI_PACK_FORGED_ADMISSION);
-        fs::write(built.manifest_path(), &orig_man).expect("restore manifest");
-
-        // Negative control 6 (Audit #2B P1 #1): Vacuous `ForallE` wrappers and displaced
-        // `code_def` positions MUST fail closed with `E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN`!
-        let orig_pol_doc: serde_json::Value =
-            serde_json::from_str(&orig_pol_str).expect("parse oob policy");
+        // Negative control 7: Vacuous `ForallE` wrappers and displaced `code_def` MUST fail closed!
         let orig_stmt = orig_pol_doc["symbols"][0]["expected_statement"].clone();
-        let code_def_name = orig_pol_doc["symbols"][0]["code_def"]
-            .as_str()
-            .expect("symbol code_def")
-            .to_string();
-        let head_pred = match suite {
-            DropInPackSuite::NobleCrypto | DropInPackSuite::NobleDbKernels => {
-                "NobleNativeExt6.Ext6DecodedLoopCert"
-            }
-            DropInPackSuite::NobleParse => "NobleNativeExt6.Ext6BufKernelCert",
-        };
-
-        // 6a: `∀ (_ : False), Ext6*Cert malicious_code ...`
         let mut vacuous_false_pol = orig_pol_doc.clone();
         vacuous_false_pol["symbols"][0]["expected_statement"] = serde_json::json!({
             "forall": {
@@ -1059,98 +1633,21 @@ fn behavioral_spec_verified_ext6_dropin_pack_and_negative_controls() {
             expected_pin,
             Some(built.base_checkpoint()),
         )
-        .expect_err("vacuous `∀ (_ : False), Ext6*Cert ...` MUST be rejected fail-closed");
+        .expect_err("vacuous `∀ (_ : False), CanonicalDropInBehavioralCert ...` MUST be rejected");
         assert_eq!(err_vacuous_false.code, E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN);
 
-        // 6b: `∀ (_ : Dummy malicious_code), Ext6*Cert benign_code ...`
-        let benign_body = match suite {
-            DropInPackSuite::NobleCrypto | DropInPackSuite::NobleDbKernels => serde_json::json!({
-                "app": {
-                    "fn": {
-                        "app": {
-                            "fn": { "const": head_pred },
-                            "arg": { "const": "BenignCode" }
-                        }
-                    },
-                    "arg": { "const": "BenignSpec" }
-                }
-            }),
-            DropInPackSuite::NobleParse => serde_json::json!({
-                "app": {
-                    "fn": {
-                        "app": {
-                            "fn": {
-                                "app": {
-                                    "fn": { "const": head_pred },
-                                    "arg": { "const": "BenignCode" }
-                                }
-                            },
-                            "arg": { "const": "BenignSpec" }
-                        }
-                    },
-                    "arg": { "const": "BenignBound" }
-                }
-            }),
-        };
-        let mut dummy_binder_pol = orig_pol_doc.clone();
-        dummy_binder_pol["symbols"][0]["expected_statement"] = serde_json::json!({
-            "forall": {
-                "ty": {
+        let mut displaced_pol = orig_pol_doc.clone();
+        displaced_pol["symbols"][0]["expected_statement"] = serde_json::json!({
+            "app": {
+                "fn": {
                     "app": {
-                        "fn": { "const": "Dummy" },
-                        "arg": { "const": code_def_name }
+                        "fn": { "const": head_pred },
+                        "arg": { "const": "BenignCode" }
                     }
                 },
-                "body": benign_body
+                "arg": { "const": code_def_name }
             }
         });
-        fs::write(
-            &oob_policy,
-            serde_json::to_vec_pretty(&dummy_binder_pol).unwrap(),
-        )
-        .expect("write dummy binder forall policy");
-        let err_dummy_binder = verify_behavioral_dropin_pack_with_out_of_band_policy(
-            pack_tmp.path(),
-            &oob_pins,
-            &oob_policy,
-            expected_pin,
-            Some(built.base_checkpoint()),
-        )
-        .expect_err("`∀ (_ : Dummy code_def), Ext6*Cert benign_code ...` MUST be rejected");
-        assert_eq!(err_dummy_binder.code, E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN);
-
-        // 6c: Displaced `code_def` at arg1 instead of arg0 (`Ext6*Cert BenignCode code_def ...`)
-        let displaced_stmt = match suite {
-            DropInPackSuite::NobleCrypto | DropInPackSuite::NobleDbKernels => serde_json::json!({
-                "app": {
-                    "fn": {
-                        "app": {
-                            "fn": { "const": head_pred },
-                            "arg": { "const": "BenignCode" }
-                        }
-                    },
-                    "arg": { "const": code_def_name }
-                }
-            }),
-            DropInPackSuite::NobleParse => serde_json::json!({
-                "app": {
-                    "fn": {
-                        "app": {
-                            "fn": {
-                                "app": {
-                                    "fn": { "const": head_pred },
-                                    "arg": { "const": "BenignCode" }
-                                }
-                            },
-                            "arg": { "const": code_def_name }
-                        }
-                    },
-                    "arg": { "const": "BenignBound" }
-                }
-            }),
-        };
-        let mut displaced_pol = orig_pol_doc.clone();
-        displaced_pol["symbols"][0]["expected_statement"] = displaced_stmt;
         fs::write(
             &oob_policy,
             serde_json::to_vec_pretty(&displaced_pol).unwrap(),
@@ -1167,14 +1664,38 @@ fn behavioral_spec_verified_ext6_dropin_pack_and_negative_controls() {
         assert_eq!(err_displaced.code, E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN);
         fs::write(&oob_policy, &orig_pol_str).expect("restore oob policy");
 
+        // Negative control 8: Forged `execution_admitted: true` in manifest.json MUST fail closed!
+        let orig_man = fs::read_to_string(built.manifest_path()).expect("read manifest");
+        let forged_man = orig_man.replace(
+            "\"execution_admitted\": false",
+            "\"execution_admitted\": true",
+        );
+        fs::write(built.manifest_path(), &forged_man).expect("write forged manifest");
+        let err_forged = verify_behavioral_dropin_pack_with_out_of_band_policy(
+            pack_tmp.path(),
+            &oob_pins,
+            &oob_policy,
+            expected_pin,
+            Some(built.base_checkpoint()),
+        )
+        .expect_err("forged execution_admitted=true manifest MUST fail closed");
+        assert_eq!(err_forged.code, E_FFI_PACK_FORGED_ADMISSION);
+        fs::write(built.manifest_path(), &orig_man).expect("restore manifest");
+
         println!(
-            "[V14-SPEC-PACKS Behavioral] suite={} symbols={} tier={} admitted={} spec_verified={} replay_us={}",
+            "[V15-P2 Canonical ISA Drop-In] suite={} symbols={} vectors_per_sym={} tier={} admitted={} spec_verified={} replay_us={}",
             suite.as_str(),
             report.symbol_count(),
+            test_vectors.len(),
             report.evidence_tier(),
             report.admitted(),
             report.spec_verified(),
             report.bytearray_ref_replay_us(),
         );
     }
+
+    assert_eq!(
+        total_verified_symbols, 15,
+        "all 3 flagship suites must verify 15 real domain symbols total"
+    );
 }

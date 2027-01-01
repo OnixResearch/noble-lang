@@ -83,9 +83,10 @@ use serde::Serialize;
 use crate::crypto_so::{build_elf64_shared_object, ElfKernelInput};
 use crate::native_refine_cli::{
     elaborate_and_export_ext5_behavioral_nld1, elaborate_and_export_ext6_behavioral_nld1,
-    generate_ext5_behavioral_certificate, generate_ext6_behavioral_certificate,
-    resolve_ext6_olean_dir, EXT5_KERNEL_LIMITS, EXT6_KERNEL_LIMITS, E_EXT5_BASE_PIN_MISMATCH,
-    E_EXT6_BASE_PIN_MISMATCH,
+    elaborate_rel_equiv_x86_nld1, generate_ext5_behavioral_certificate,
+    generate_ext6_behavioral_certificate, resolve_ext6_olean_dir, resolve_rel_equiv_olean_dir,
+    EXT5_KERNEL_LIMITS, EXT6_KERNEL_LIMITS, E_EXT5_BASE_PIN_MISMATCH, E_EXT6_BASE_PIN_MISMATCH,
+    E_REL_EQUIV_BASE_PIN_MISMATCH, REL_EQUIV_KERNEL_LIMITS,
 };
 use crate::rsi_store_loop::{
     compute_store_world_4layer_identities, reject_symlink_if_exists_tagged,
@@ -2157,13 +2158,26 @@ fn evolve_bytearray_ref_base_env() -> Result<&'static EvolveByteArrayRefBaseEnv,
     static BREF_BASE: OnceLock<Result<EvolveByteArrayRefBaseEnv, String>> = OnceLock::new();
     match BREF_BASE.get_or_init(|| {
         let base_ndjson = export_real_lean435_evolve_bytearray_ref_base_ndjson()?;
-        let checkpoint = checkpoint_base_env(
-            base_ndjson.as_bytes(),
-            BaseCheckpointRoots::AllDeclsInDag,
-            64 * 1024 * 1024,
-            &EVOLVE_BYTEARRAY_REF_KERNEL_LIMITS,
-        )
-        .map_err(|e| format!("E_EVOLVE_BYTEARRAY_REF_CHECKPOINT: {}", e.message))?;
+        let checkpoint = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("noble-evolve-bref-cp".to_string())
+                .stack_size(16 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    checkpoint_base_env(
+                        base_ndjson.as_bytes(),
+                        BaseCheckpointRoots::AllDeclsInDag,
+                        64 * 1024 * 1024,
+                        &EVOLVE_BYTEARRAY_REF_KERNEL_LIMITS,
+                    )
+                })
+                .map_err(|e| format!("E_EVOLVE_BYTEARRAY_REF_CHECKPOINT: spawn failed: {e}"))?
+                .join()
+                .map_err(|_| {
+                    "E_EVOLVE_BYTEARRAY_REF_CHECKPOINT: 16 MiB checkpoint thread panicked"
+                        .to_string()
+                })?
+                .map_err(|e| format!("E_EVOLVE_BYTEARRAY_REF_CHECKPOINT: {}", e.message))
+        })?;
         let placeholder_bref =
             encode_bytearray_ref_delta_from_literals(&checkpoint, "0", &encode_hex(&[0x11u8; 32]))?;
         let bytearray_ref_meaning_pin = derive_delta_meaning_closure_blake3_reflective(
@@ -3507,6 +3521,8 @@ fn insert_evolve_pareto_handle<S: SlotStoragePort>(
 struct CandidateAdmissionParams<'a> {
     cand: &'a PortfolioCandidateArtifact,
     nssa_source: &'a str,
+    frozen_nssa_source: &'a str,
+    candidate_matches_frozen_spec: bool,
     spec_id: [u8; 32],
     contract_id: [u8; 32],
     abi_id: [u8; 32],
@@ -3605,8 +3621,18 @@ fn replay_behavioral_bundle_through_gate17(
         limits: inp.limits,
     };
 
-    let (embed_binding, admitted) = verify_npkg_v3_embed_admitted(&npkg_bytes, &auth, &policy)
-        .map_err(|e| format!("E_EVOLVE_GATE17_ADMIT: {}: {}", e.code, e.message))?;
+    let (embed_binding, admitted) = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("noble-evolve-gate17".to_string())
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                verify_npkg_v3_embed_admitted(&npkg_bytes, &auth, &policy)
+            })
+            .map_err(|e| format!("E_EVOLVE_GATE17_ADMIT: failed spawning 16 MiB thread: {e}"))?
+            .join()
+            .map_err(|_| "E_EVOLVE_GATE17_ADMIT: 16 MiB replay thread panicked".to_string())?
+            .map_err(|e| format!("E_EVOLVE_GATE17_ADMIT: {}: {}", e.code, e.message))
+    })?;
     if embed_binding.spec_id() != &inp.spec_id {
         return Err("E_EVOLVE_SPEC_DRIFT: Gate-17 admitted spec_id mismatch".to_string());
     }
@@ -3633,6 +3659,60 @@ fn replay_behavioral_bundle_through_gate17(
     })
 }
 
+fn try_rel_equiv_proof_admitted_candidate(
+    params: &CandidateAdmissionParams<'_>,
+    elf_bytes: &[u8],
+    size_u32: u32,
+    stack_u32: u32,
+    meta: &[u8],
+    bytearray_ref_report: &ByteArrayRefVerifyReport,
+) -> Result<Option<AdmittedEvolveCandidate>, String> {
+    if resolve_rel_equiv_olean_dir(None).is_none() {
+        return Ok(None);
+    }
+    let text_bytes = &params.cand.artifact.text_bytes;
+    match elaborate_rel_equiv_x86_nld1(
+        params.nssa_source,
+        params.frozen_nssa_source,
+        text_bytes,
+        None,
+    ) {
+        Ok(bundle) => {
+            let gate_inp = BehavioralGate17Inputs {
+                fn_name: &params.cand.artifact.fn_name,
+                text_bytes,
+                elf_bytes,
+                size_u32,
+                stack_u32,
+                spec_id: params.spec_id,
+                contract_id: params.contract_id,
+                abi_id: params.abi_id,
+                isa_profile: params.isa_profile,
+                meta,
+                base_checkpoint: bundle.base_checkpoint(),
+                nld1_bytes: bundle.nld1_bytes(),
+                target_root: bundle.target_root(),
+                expected_statement: bundle.expected_statement(),
+                code_def: bundle.code_def(),
+                code_layout: bundle.code_layout(),
+                meaning_closure_blake3: bundle.meaning_closure_blake3(),
+                limits: REL_EQUIV_KERNEL_LIMITS,
+                step_bound: bundle.step_bound(),
+            };
+            if let Ok(admitted) =
+                replay_behavioral_bundle_through_gate17(&gate_inp, bytearray_ref_report.clone())
+            {
+                return Ok(Some(admitted));
+            }
+            Ok(None)
+        }
+        Err(e) if e.code == E_REL_EQUIV_BASE_PIN_MISMATCH => {
+            Err(format!("{}: {}", e.code, e.message))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
 fn try_behavioral_proof_admitted_candidate(
     params: &CandidateAdmissionParams<'_>,
     elf_bytes: &[u8],
@@ -3641,6 +3721,21 @@ fn try_behavioral_proof_admitted_candidate(
     meta: &[u8],
     bytearray_ref_report: &ByteArrayRefVerifyReport,
 ) -> Result<Option<AdmittedEvolveCandidate>, String> {
+    // When an external candidate's canonical alpha-normalized SSA differs from `frozen_prog`,
+    // ONLY a Lean 4.35 relational-equivalence proof (`RelEquivIsaCert: cand ≡ frozen` + x86 bytes
+    // refine `cand` -> therefore refine `frozen`) may mint `ProofAdmitted` under `frozen_prog`'s
+    // `spec_id`. Never fall through to Ext5/Ext6 on `params.nssa_source` alone!
+    if !params.candidate_matches_frozen_spec {
+        return try_rel_equiv_proof_admitted_candidate(
+            params,
+            elf_bytes,
+            size_u32,
+            stack_u32,
+            meta,
+            bytearray_ref_report,
+        );
+    }
+
     let text_bytes = &params.cand.artifact.text_bytes;
     // 1. Try Ext6 (decoded bounded linear loops & disjoint-slice buffer kernels) with
     //    compiled-in-pinned Lean 4.35 `NobleNativeRefineExt6.olean`.
@@ -3732,7 +3827,17 @@ fn try_behavioral_proof_admitted_candidate(
         }
     }
 
-    Ok(None)
+    // 3. Try `NobleRelEquivMultiIsa.RelEquivIsaCert` on identical-SSA leaf scalar/loop code
+    //    when Ext6/Ext5 `.olean`s are absent or the leaf code uses shift/imm/lea forms covered
+    //    directly by `validateX86RelProg`.
+    try_rel_equiv_proof_admitted_candidate(
+        params,
+        elf_bytes,
+        size_u32,
+        stack_u32,
+        meta,
+        bytearray_ref_report,
+    )
 }
 
 fn package_and_admit_candidate_npkg_v3(
@@ -3741,6 +3846,8 @@ fn package_and_admit_candidate_npkg_v3(
     let CandidateAdmissionParams {
         cand,
         nssa_source: _,
+        frozen_nssa_source: _,
+        candidate_matches_frozen_spec: _,
         spec_id,
         contract_id,
         abi_id,
@@ -4166,6 +4273,8 @@ pub fn run_evolve_engine(config: &EvolveCliConfig) -> Result<EvolvePromotionRece
             let admitted = package_and_admit_candidate_npkg_v3(&CandidateAdmissionParams {
                 cand,
                 nssa_source: &source,
+                frozen_nssa_source: &source,
+                candidate_matches_frozen_spec: true,
                 spec_id: spec_id_bytes,
                 contract_id,
                 abi_id,
@@ -4920,8 +5029,7 @@ pub fn run_autonomous_synthesis_foundry(
                         continue;
                     }
                 };
-                candidate_matches_frozen_spec =
-                    cand_prog.ssa_blake3() == frozen_prog.ssa_blake3();
+                candidate_matches_frozen_spec = cand_prog.ssa_blake3() == frozen_prog.ssa_blake3();
                 if let Err(mut cex) = triage_candidate_ast_differential(
                     src_label,
                     &cand_prog,
@@ -5061,21 +5169,25 @@ pub fn run_autonomous_synthesis_foundry(
                     best_profile = full_label.clone();
                 }
 
-                // P1-2 (Audit #2B): External candidates whose canonical alpha-normalized SSA
-                // differs from `frozen_prog` MUST NOT mint `ProofAdmitted` under `frozen_prog`'s
-                // `spec_id` without a relational equivalence proof (`src_nssa ≡ frozen_prog`).
-                // Restrict altered external candidates strictly to `IntegrityAdmitted`.
-                let effective_prove_admitted = *prove_admitted && candidate_matches_frozen_spec;
+                // Track V15-P1: External candidates whose canonical alpha-normalized SSA differs
+                // from `frozen_prog` may mint `ProofAdmitted` under `frozen_prog`'s `spec_id`
+                // ONLY by discharging a Lean 4.35 `RelEquivIsaCert` proof (`cand ≡ frozen` AND
+                // x86-64 machine bytes refine `cand` -> therefore refine `frozen`) replayed
+                // through Gate-17 `FullIsaAdmit`. Any candidate failing relational equivalence
+                // stays strictly `IntegrityAdmitted` (`step_bound = u64::MAX`, unable to evict
+                // `ProofAdmitted` incumbents).
                 let admitted = package_and_admit_candidate_npkg_v3(&CandidateAdmissionParams {
                     cand,
                     nssa_source: src_nssa,
+                    frozen_nssa_source: &source,
+                    candidate_matches_frozen_spec,
                     spec_id: spec_id_bytes,
                     contract_id,
                     abi_id,
                     bref_base_env,
                     isa_profile: target_isa_profile,
                     latency_ns_per_call: latency_ns,
-                    prove_admitted: effective_prove_admitted,
+                    prove_admitted: *prove_admitted,
                 })?;
                 max_bytearray_ref_cic_steps =
                     max_bytearray_ref_cic_steps.max(admitted.bytearray_ref_report.cic_steps());

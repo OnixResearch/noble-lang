@@ -164,6 +164,14 @@ pub enum MantleError {
     RetentionInterestInvalid(String),
     /// Chunked blob splitting or reassembly verification failure.
     ChunkingInvalid(String),
+    /// Native `/mantle/store/<hash>-<name>` path or entry validation failure.
+    StorePathInvalid(String),
+    /// `MANTLEPROV01` provenance header or binding validation failure.
+    ProvenanceInvalid(String),
+    /// Iroh `BlobTicket` syntax or `.npkg` v3 BLAKE3 binding failure.
+    BlobTicketInvalid(String),
+    /// `mantle.repo.v1` repository manifest validation failure.
+    RepoManifestInvalid(String),
     /// Underlying `noble-store-core` validation error.
     Core(CoreError),
 }
@@ -211,6 +219,10 @@ impl fmt::Display for MantleError {
                 write!(f, "retention-interest-invalid: {msg}")
             }
             Self::ChunkingInvalid(msg) => write!(f, "castore-chunk-invalid: {msg}"),
+            Self::StorePathInvalid(msg) => write!(f, "mantle-store-path-invalid: {msg}"),
+            Self::ProvenanceInvalid(msg) => write!(f, "mantle-provenance-invalid: {msg}"),
+            Self::BlobTicketInvalid(msg) => write!(f, "mantle-blob-ticket-invalid: {msg}"),
+            Self::RepoManifestInvalid(msg) => write!(f, "mantle-repo-manifest-invalid: {msg}"),
             Self::Core(err) => write!(f, "{err}"),
         }
     }
@@ -2730,4 +2742,1129 @@ fn hash_len_prefixed_bytes(h: &mut blake3::Hasher, bytes: &[u8]) -> Result<(), M
 
 fn hash_len_prefixed_str(h: &mut blake3::Hasher, s: &str) -> Result<(), MantleError> {
     hash_len_prefixed_bytes(h, s.as_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// 10. Native `/mantle/store`, `MANTLEPROV01`, Iroh `BlobTicket` & `mantle.repo.v1`
+// ---------------------------------------------------------------------------
+
+/// Canonical native Mantle store entry path prefix (`/mantle/store/`).
+pub const MANTLE_NATIVE_STORE_PREFIX: &str = "/mantle/store/";
+/// Maximum allowed package name length in `/mantle/store/<hash>-<name>`.
+pub const MAX_MANTLE_PACKAGE_NAME_BYTES: usize = 128;
+/// Fixed 12-byte magic prefix for `MANTLEPROV01` provenance records.
+pub const MANTLE_PROV_V1_MAGIC: [u8; 12] = *b"MANTLEPROV01";
+/// Canonical `MANTLEPROV01` record version (`1`).
+pub const MANTLE_PROV_V1_VERSION: u32 = 1;
+/// Exact encoded byte length of a canonical `MANTLEPROV01` sidecar record (`160` bytes).
+pub const MANTLE_PROV_V1_ENCODED_LEN: usize = 12 + 4 + 32 + 16 + 32 + 64;
+/// Canonical Iroh `BlobTicket` prefix (`blob`).
+pub const MANTLE_BLOB_TICKET_PREFIX: &str = "blob";
+/// Hard upper bound on serialized Iroh `BlobTicket` string length (4 KiB).
+pub const MAX_MANTLE_BLOB_TICKET_BYTES: usize = 4_096;
+/// Canonical schema tag for zero-Nix unified repository manifests (`mantle.repo.v1`).
+pub const MANTLE_REPO_MANIFEST_SCHEMA_V1: &str = "mantle.repo.v1";
+/// Canonical schema tag for zero-Nix `devShell` blocks (`mantle.devshell.v1`).
+pub const MANTLE_DEVSHELL_SCHEMA_V1: &str = "mantle.devshell.v1";
+/// Hard upper bound on serialized `mantle.repo.v1` JSON manifest bytes (256 KiB).
+pub const MAX_MANTLE_REPO_MANIFEST_BYTES: usize = 256 * 1024;
+/// Hard upper bound on declared checks inside one `mantle.repo.v1` manifest.
+pub const MAX_MANTLE_REPO_CHECKS: usize = 256;
+/// Hard upper bound on declared packages inside one `mantle.repo.v1` manifest.
+pub const MAX_MANTLE_REPO_PACKAGES: usize = 256;
+/// Hard upper bound on `relay_url` length inside a postcard `BlobTicket` `NodeAddr`.
+pub const MAX_MANTLE_BLOB_TICKET_RELAY_URL_BYTES: usize = 512;
+/// Hard upper bound on `direct_addresses` count inside a postcard `BlobTicket` `NodeAddr`.
+pub const MAX_MANTLE_BLOB_TICKET_DIRECT_ADDRS: usize = 64;
+
+const HW_ROOT_PADDED_TPM2: [u8; 16] = *b"tpm2\0\0\0\0\0\0\0\0\0\0\0\0";
+const HW_ROOT_PADDED_APPLE_M1N1: [u8; 16] = *b"apple_m1n1\0\0\0\0\0\0";
+const HW_ROOT_PADDED_SW_EPHEMERAL: [u8; 16] = *b"sw_ephemeral\0\0\0\0";
+const BASE32_LOWER_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+const FORBIDDEN_NIX_COMMANDS: [&str; 7] = [
+    "nix",
+    "nix-build",
+    "nix-shell",
+    "nix-develop",
+    "nix-instantiate",
+    "nix-store",
+    "nix-env",
+];
+
+fn ct_eq_bytes_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff: u8 = 0;
+    for idx in 0..32 {
+        diff |= a[idx] ^ b[idx];
+    }
+    diff == 0
+}
+
+fn is_all_zero(bytes: &[u8]) -> bool {
+    let mut acc: u8 = 0;
+    for &b in bytes {
+        acc |= b;
+    }
+    acc == 0
+}
+
+fn is_lower_hex_ascii(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_nixbase32_ascii(s: &str) -> bool {
+    s.bytes().all(|b| {
+        b.is_ascii_digit()
+            || matches!(
+                b,
+                b'a'..=b'd' | b'f'..=b'n' | b'p'..=b's' | b'v'..=b'z'
+            )
+    })
+}
+
+/// Validate a Mantle package name (`1..=128` safe ASCII `[A-Za-z0-9._+-]`, starting with
+/// `[A-Za-z0-9]`, zero `..` or control chars).
+pub fn validate_mantle_package_name(name: &str) -> Result<(), MantleError> {
+    if !(1..=MAX_MANTLE_PACKAGE_NAME_BYTES).contains(&name.len()) {
+        return Err(MantleError::StorePathInvalid(format!(
+            "package name length {} must be in 1..={MAX_MANTLE_PACKAGE_NAME_BYTES}",
+            name.len()
+        )));
+    }
+    reject_control_chars(name, "package_name", MantleError::StorePathInvalid)?;
+    if !name.as_bytes()[0].is_ascii_alphanumeric() {
+        return Err(MantleError::StorePathInvalid(format!(
+            "package name `{name}` must start with an ASCII alphanumeric character [A-Za-z0-9]"
+        )));
+    }
+    if name == "." || name == ".." || name.contains("..") {
+        return Err(MantleError::StorePathInvalid(format!(
+            "package name `{name}` contains forbidden traversal sequence"
+        )));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+    {
+        return Err(MantleError::StorePathInvalid(format!(
+            "package name `{name}` contains forbidden character (allowed: [A-Za-z0-9._+-])"
+        )));
+    }
+    Ok(())
+}
+
+/// Closed hash tag classification for a validated `/mantle/store/<hash>-<name>` path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord, Hash)]
+pub enum MantleStoreHashKind {
+    /// 32-character lowercase BLAKE3 hex prefix (`[0-9a-f]{32}`).
+    Blake3Hex32Prefix,
+    /// 64-character full lowercase BLAKE3 hex digest (`[0-9a-f]{64}`).
+    Blake3Hex64,
+    /// 32-character lowercase nixbase32 digest (`[0-9a-df-np-sv-z]{32}`).
+    NixBase32,
+}
+
+/// Validated canonical `/mantle/store/<hash>-<name>` store entry path.
+///
+/// Private fields prevent external callers from forging unvalidated store paths
+/// (zero `Deserialize`, zero `Default`, zero `pub fn new`).
+///
+/// ```compile_fail,E0451
+/// use noble_store_core::mantle_compat::{MantleStoreEntryPath, MantleStoreHashKind};
+/// let _forged = MantleStoreEntryPath {
+///     hash_tag: String::from("00000000000000000000000000000000"),
+///     package_name: String::from("evil"),
+///     hash_kind: MantleStoreHashKind::Blake3Hex32Prefix,
+/// };
+/// ```
+///
+/// ```compile_fail,E0616
+/// use noble_store_core::mantle_compat::MantleStoreEntryPath;
+/// fn leak(entry: MantleStoreEntryPath) -> String {
+///     entry.hash_tag
+/// }
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq, PartialOrd, Ord, Hash)]
+pub struct MantleStoreEntryPath {
+    hash_tag: String,
+    package_name: String,
+    hash_kind: MantleStoreHashKind,
+}
+
+impl MantleStoreEntryPath {
+    /// Canonical `<hash>` component (32-char nixbase32 or 32/64-char lowercase hex BLAKE3).
+    #[must_use]
+    pub fn hash_tag(&self) -> &str {
+        &self.hash_tag
+    }
+
+    /// Validated safe package name (`[A-Za-z0-9._+-]`, `1..=128` bytes).
+    #[must_use]
+    pub fn package_name(&self) -> &str {
+        &self.package_name
+    }
+
+    /// Classified digest encoding kind.
+    #[must_use]
+    pub const fn hash_kind(&self) -> MantleStoreHashKind {
+        self.hash_kind
+    }
+
+    /// Canonical `<hash>-<name>` entry directory basename.
+    #[must_use]
+    pub fn entry_dir_name(&self) -> String {
+        format!("{}-{}", self.hash_tag, self.package_name)
+    }
+
+    /// Format back into canonical `/mantle/store/<hash>-<name>` (exact roundtrip bijection).
+    #[must_use]
+    pub fn format_mantle_store_entry_path(&self) -> String {
+        format!(
+            "{MANTLE_NATIVE_STORE_PREFIX}{}-{}",
+            self.hash_tag, self.package_name
+        )
+    }
+}
+
+/// Strictly parse and validate a canonical `/mantle/store/<hash>-<name>` path.
+///
+/// Rejects any non-`/mantle/store/` prefix, `..` traversal, embedded NUL/control characters,
+/// embedded slashes, invalid/uppercase hashes, and unsafe package names.
+pub fn parse_mantle_store_entry_path(path: &str) -> Result<MantleStoreEntryPath, MantleError> {
+    reject_control_chars(
+        path,
+        "mantle_store_entry_path",
+        MantleError::StorePathInvalid,
+    )?;
+    let rest = path
+        .strip_prefix(MANTLE_NATIVE_STORE_PREFIX)
+        .ok_or_else(|| {
+            MantleError::StorePathInvalid(format!(
+                "store entry path `{path}` must start with `{MANTLE_NATIVE_STORE_PREFIX}`"
+            ))
+        })?;
+    if rest.is_empty() || rest.contains('/') || rest.contains('\\') || rest.contains("..") {
+        return Err(MantleError::StorePathInvalid(format!(
+            "store entry `{path}` contains forbidden path separator or traversal"
+        )));
+    }
+    let Some((hash_tag, package_name)) = rest.split_once('-') else {
+        return Err(MantleError::StorePathInvalid(format!(
+            "store entry `{path}` missing `-` separator between hash and package name"
+        )));
+    };
+    let hash_kind = if hash_tag.len() == 64 && is_lower_hex_ascii(hash_tag) {
+        MantleStoreHashKind::Blake3Hex64
+    } else if hash_tag.len() == 32 && is_lower_hex_ascii(hash_tag) {
+        MantleStoreHashKind::Blake3Hex32Prefix
+    } else if hash_tag.len() == 32 && is_nixbase32_ascii(hash_tag) {
+        MantleStoreHashKind::NixBase32
+    } else {
+        return Err(MantleError::StorePathInvalid(format!(
+            "store entry `{path}` hash tag `{hash_tag}` must be 32-char nixbase32 or 32/64-char lowercase hex BLAKE3"
+        )));
+    };
+    validate_mantle_package_name(package_name)?;
+    Ok(MantleStoreEntryPath {
+        hash_tag: hash_tag.to_string(),
+        package_name: package_name.to_string(),
+        hash_kind,
+    })
+}
+
+/// Closed hardware root-of-trust attestation tag bound inside `MANTLEPROV01`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord, Hash)]
+pub enum MantleHwRootOfTrust {
+    /// Discrete or firmware TPM 2.0 root of trust (`tpm2`).
+    Tpm2,
+    /// Apple Silicon m1n1 / Secure Enclave boot-chain attestation (`apple_m1n1`).
+    AppleM1n1,
+    /// Software-ephemeral host attestation (`sw_ephemeral`).
+    SwEphemeral,
+}
+
+impl MantleHwRootOfTrust {
+    /// Canonical lowercase ASCII identifier matching `OnixResearch/mantle`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tpm2 => "tpm2",
+            Self::AppleM1n1 => "apple_m1n1",
+            Self::SwEphemeral => "sw_ephemeral",
+        }
+    }
+
+    /// Fixed 16-byte NUL-padded encoding matching Mantle's BPF-LSM trailer layout.
+    #[must_use]
+    pub const fn to_padded_16(self) -> [u8; 16] {
+        match self {
+            Self::Tpm2 => HW_ROOT_PADDED_TPM2,
+            Self::AppleM1n1 => HW_ROOT_PADDED_APPLE_M1N1,
+            Self::SwEphemeral => HW_ROOT_PADDED_SW_EPHEMERAL,
+        }
+    }
+
+    /// Strictly decode the 16-byte NUL-padded hardware root-of-trust tag.
+    pub fn from_padded_16(raw: &[u8; 16]) -> Result<Self, MantleError> {
+        if raw == &HW_ROOT_PADDED_TPM2 {
+            Ok(Self::Tpm2)
+        } else if raw == &HW_ROOT_PADDED_APPLE_M1N1 {
+            Ok(Self::AppleM1n1)
+        } else if raw == &HW_ROOT_PADDED_SW_EPHEMERAL {
+            Ok(Self::SwEphemeral)
+        } else {
+            Err(MantleError::ProvenanceInvalid(
+                "unrecognized or non-canonical MANTLEPROV01 hw_root_of_trust tag".to_string(),
+            ))
+        }
+    }
+
+    /// Strictly parse from canonical ASCII tag string.
+    pub fn parse_str(value: &str) -> Result<Self, MantleError> {
+        match value {
+            "tpm2" => Ok(Self::Tpm2),
+            "apple_m1n1" => Ok(Self::AppleM1n1),
+            "sw_ephemeral" => Ok(Self::SwEphemeral),
+            other => Err(MantleError::ProvenanceInvalid(format!(
+                "unsupported MANTLEPROV01 hw_root_of_trust `{other}`"
+            ))),
+        }
+    }
+}
+
+/// Canonical `MANTLEPROV01` ELF note / sidecar provenance header (160 bytes wire format).
+///
+/// Wire layout (little-endian, exact 160 bytes):
+/// - `[0..12]`:   magic `"MANTLEPROV01"` (12 bytes)
+/// - `[12..16]`:  `version` (`u32` LE, must be `1`)
+/// - `[16..48]`:  `artifact_blake3` (`[u8; 32]`)
+/// - `[48..64]`:  16-byte NUL-padded `hw_root_of_trust` (`tpm2` | `apple_m1n1` | `sw_ephemeral`)
+/// - `[64..96]`:  32-byte Ed25519 verifying key (must be non-zero)
+/// - `[96..160]`: 64-byte Ed25519 signature (must be non-zero)
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MantleProvV1Header {
+    pub version: u32,
+    pub artifact_blake3: [u8; 32],
+    pub hw_root_of_trust: MantleHwRootOfTrust,
+    pub ed25519_pubkey: [u8; 32],
+    pub ed25519_signature: [u8; 64],
+}
+
+impl MantleProvV1Header {
+    /// Encode canonically into exact 160-byte `MANTLEPROV01` wire bytes (zero `..` wildcards).
+    pub fn encode_canonical_bytes(&self) -> Result<[u8; MANTLE_PROV_V1_ENCODED_LEN], MantleError> {
+        let Self {
+            version,
+            artifact_blake3,
+            hw_root_of_trust,
+            ed25519_pubkey,
+            ed25519_signature,
+        } = self;
+        if *version != MANTLE_PROV_V1_VERSION {
+            return Err(MantleError::ProvenanceInvalid(format!(
+                "unsupported MANTLEPROV01 version {version} (expected {MANTLE_PROV_V1_VERSION})"
+            )));
+        }
+        if is_all_zero(ed25519_pubkey) {
+            return Err(MantleError::ProvenanceInvalid(
+                "MANTLEPROV01 ed25519_pubkey must be non-zero".to_string(),
+            ));
+        }
+        if is_all_zero(ed25519_signature) {
+            return Err(MantleError::ProvenanceInvalid(
+                "MANTLEPROV01 ed25519_signature must be non-zero".to_string(),
+            ));
+        }
+        let mut out = [0u8; MANTLE_PROV_V1_ENCODED_LEN];
+        out[0..12].copy_from_slice(&MANTLE_PROV_V1_MAGIC);
+        out[12..16].copy_from_slice(&version.to_le_bytes());
+        out[16..48].copy_from_slice(artifact_blake3);
+        out[48..64].copy_from_slice(&hw_root_of_trust.to_padded_16());
+        out[64..96].copy_from_slice(ed25519_pubkey);
+        out[96..160].copy_from_slice(ed25519_signature);
+        Ok(out)
+    }
+}
+
+/// Sealed `#![no_std]` structural witness proving a `MANTLEPROV01` sidecar/note record matched
+/// its exact magic, version `1`, constant-time artifact BLAKE3 digest, hardware root-of-trust
+/// tag, and non-zero Ed25519 pubkey/signature fields.
+///
+/// SECURITY BOUNDARY (Noble Never-Regress #1/#16):
+/// **Structural + artifact-digest binding only; Ed25519 signature NOT verified.**
+/// Cryptographic Ed25519 signature verification is performed by Mantle's host verifier
+/// (`mantle verify` / `crunch-store`). `MantleProvV1StructuralRecord` NEVER grants Noble
+/// execution admission (`NpkgV3Admitted` / `AdmissionReceipt` required).
+///
+/// ```compile_fail,E0451
+/// use noble_store_core::core::Blake3Hex32;
+/// use noble_store_core::mantle_compat::{MantleHwRootOfTrust, MantleProvV1StructuralRecord};
+/// let _forged = MantleProvV1StructuralRecord {
+///     version: 1,
+///     artifact_blake3: [0x11; 32],
+///     hw_root_of_trust: MantleHwRootOfTrust::Tpm2,
+///     ed25519_pubkey: [0x22; 32],
+///     ed25519_signature: [0x33; 64],
+///     record_blake3: Blake3Hex32::from_bytes([0x44; 32]),
+/// };
+/// ```
+///
+/// ```compile_fail,E0616
+/// use noble_store_core::mantle_compat::MantleProvV1StructuralRecord;
+/// fn leak(v: MantleProvV1StructuralRecord) -> [u8; 32] {
+///     v.artifact_blake3
+/// }
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MantleProvV1StructuralRecord {
+    version: u32,
+    artifact_blake3: [u8; 32],
+    hw_root_of_trust: MantleHwRootOfTrust,
+    ed25519_pubkey: [u8; 32],
+    ed25519_signature: [u8; 64],
+    record_blake3: Blake3Hex32,
+}
+
+impl MantleProvV1StructuralRecord {
+    /// Verified wire version (always `1`).
+    #[must_use]
+    pub const fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// Verified 32-byte artifact BLAKE3 digest bound into this provenance record.
+    #[must_use]
+    pub const fn artifact_blake3(&self) -> &[u8; 32] {
+        &self.artifact_blake3
+    }
+
+    /// Verified hardware root-of-trust attestation tag.
+    #[must_use]
+    pub const fn hw_root_of_trust(&self) -> MantleHwRootOfTrust {
+        self.hw_root_of_trust
+    }
+
+    /// Non-zero 32-byte Ed25519 verifying key carried in the record (not cryptographically verified).
+    #[must_use]
+    pub const fn ed25519_pubkey(&self) -> &[u8; 32] {
+        &self.ed25519_pubkey
+    }
+
+    /// Non-zero 64-byte Ed25519 signature carried in the record (not cryptographically verified).
+    #[must_use]
+    pub const fn ed25519_signature(&self) -> &[u8; 64] {
+        &self.ed25519_signature
+    }
+
+    /// Canonical BLAKE3 digest over the full 160-byte `MANTLEPROV01` wire record.
+    #[must_use]
+    pub const fn record_blake3(&self) -> &Blake3Hex32 {
+        &self.record_blake3
+    }
+}
+
+/// Strictly parse a 160-byte `MANTLEPROV01` record and check constant-time binding against
+/// `expected_artifact_blake3` (pure `#![no_std]`, zero ambient I/O).
+///
+/// SECURITY BOUNDARY: structural + artifact-digest binding only; Ed25519 signature NOT verified.
+pub fn parse_mantle_prov_v1_structural(
+    bytes: &[u8],
+    expected_artifact_blake3: &[u8; 32],
+) -> Result<MantleProvV1StructuralRecord, MantleError> {
+    if bytes.len() != MANTLE_PROV_V1_ENCODED_LEN {
+        return Err(MantleError::ProvenanceInvalid(format!(
+            "MANTLEPROV01 record must be exactly {MANTLE_PROV_V1_ENCODED_LEN} bytes, got {}",
+            bytes.len()
+        )));
+    }
+    if bytes[0..12] != MANTLE_PROV_V1_MAGIC {
+        return Err(MantleError::ProvenanceInvalid(
+            "MANTLEPROV01 magic mismatch".to_string(),
+        ));
+    }
+    let mut ver_le = [0u8; 4];
+    ver_le.copy_from_slice(&bytes[12..16]);
+    let version = u32::from_le_bytes(ver_le);
+    if version != MANTLE_PROV_V1_VERSION {
+        return Err(MantleError::ProvenanceInvalid(format!(
+            "unsupported MANTLEPROV01 version {version} (expected {MANTLE_PROV_V1_VERSION})"
+        )));
+    }
+    let mut artifact_blake3 = [0u8; 32];
+    artifact_blake3.copy_from_slice(&bytes[16..48]);
+    if !ct_eq_bytes_32(&artifact_blake3, expected_artifact_blake3) {
+        return Err(MantleError::ProvenanceInvalid(
+            "MANTLEPROV01 artifact BLAKE3 mismatch".to_string(),
+        ));
+    }
+    let mut hw_raw = [0u8; 16];
+    hw_raw.copy_from_slice(&bytes[48..64]);
+    let hw_root_of_trust = MantleHwRootOfTrust::from_padded_16(&hw_raw)?;
+
+    let mut ed25519_pubkey = [0u8; 32];
+    ed25519_pubkey.copy_from_slice(&bytes[64..96]);
+    if is_all_zero(&ed25519_pubkey) {
+        return Err(MantleError::ProvenanceInvalid(
+            "MANTLEPROV01 ed25519_pubkey is all-zero".to_string(),
+        ));
+    }
+    let mut ed25519_signature = [0u8; 64];
+    ed25519_signature.copy_from_slice(&bytes[96..160]);
+    if is_all_zero(&ed25519_signature) {
+        return Err(MantleError::ProvenanceInvalid(
+            "MANTLEPROV01 ed25519_signature is all-zero".to_string(),
+        ));
+    }
+
+    Ok(MantleProvV1StructuralRecord {
+        version,
+        artifact_blake3,
+        hw_root_of_trust,
+        ed25519_pubkey,
+        ed25519_signature,
+        record_blake3: Blake3Hex32::of_bytes(bytes),
+    })
+}
+
+fn decode_base32_lower_char(b: u8) -> Option<u8> {
+    match b {
+        b'a'..=b'z' => Some(b - b'a'),
+        b'2'..=b'7' => Some(b - b'2' + 26),
+        _ => None,
+    }
+}
+
+fn decode_base32_lower_nopad(input: &str) -> Result<Vec<u8>, MantleError> {
+    if input.is_empty() {
+        return Err(MantleError::BlobTicketInvalid(
+            "BlobTicket base32 payload is empty".to_string(),
+        ));
+    }
+    if matches!(input.len() % 8, 1 | 3 | 6) {
+        return Err(MantleError::BlobTicketInvalid(format!(
+            "BlobTicket base32 payload length {} is invalid",
+            input.len()
+        )));
+    }
+    let mut out = Vec::with_capacity((input.len() * 5) / 8);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = decode_base32_lower_char(b).ok_or_else(|| {
+            MantleError::BlobTicketInvalid(
+                "BlobTicket payload must use lowercase RFC 4648 base32 without padding".to_string(),
+            )
+        })?;
+        buf = (buf << 5) | u32::from(val);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+            buf &= (1u32 << bits) - 1;
+        }
+    }
+    if bits > 0 && buf != 0 {
+        return Err(MantleError::BlobTicketInvalid(
+            "BlobTicket base32 payload has non-zero trailing padding bits".to_string(),
+        ));
+    }
+    Ok(out)
+}
+
+fn encode_base32_lower_nopad(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity((bytes.len() * 8).div_ceil(5));
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for &b in bytes {
+        buf = (buf << 8) | u32::from(b);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            let idx = ((buf >> bits) & 0x1f) as usize;
+            out.push(BASE32_LOWER_ALPHABET[idx] as char);
+        }
+    }
+    if bits > 0 {
+        let idx = ((buf << (5 - bits)) & 0x1f) as usize;
+        out.push(BASE32_LOWER_ALPHABET[idx] as char);
+    }
+    out
+}
+
+/// Encode a minimal canonical `iroh-blobs` v0 raw `BlobTicket` (`blob<base32>`) binding
+/// `endpoint_id` and `npkg_blake3` with zero ambient I/O.
+///
+/// Wire-layout note: targets the `iroh-blobs` v0 `NodeAddr` postcard framing (`relay_url:
+/// Option<String>` + `direct_addresses: BTreeSet<SocketAddr>`). Newer `iroh` 1.5+ `EndpointAddr`
+/// transport variants use a distinct postcard framing and would require a separate codec version.
+pub fn encode_mantle_blob_ticket_v0_raw(
+    endpoint_id: &[u8; 32],
+    npkg_blake3: &[u8; 32],
+) -> Result<String, MantleError> {
+    if is_all_zero(endpoint_id) {
+        return Err(MantleError::BlobTicketInvalid(
+            "BlobTicket endpoint_id must be non-zero".to_string(),
+        ));
+    }
+    let mut wire = Vec::with_capacity(68);
+    wire.push(0x00); // TicketWireFormat::Variant0
+    wire.extend_from_slice(endpoint_id);
+    wire.push(0x00); // relay_url = None
+    wire.push(0x00); // direct_addresses len = 0
+    wire.push(0x00); // BlobFormat::Raw
+    wire.extend_from_slice(npkg_blake3);
+    Ok(format!(
+        "{MANTLE_BLOB_TICKET_PREFIX}{}",
+        encode_base32_lower_nopad(&wire)
+    ))
+}
+
+/// Sealed `#![no_std]` digest-bound Iroh `BlobTicket` reference bound to a specific `.npkg` v3
+/// BLAKE3 digest (zero ambient I/O, zero `Deserialize`, zero `Default`).
+///
+/// SECURITY BOUNDARY: Strictly a digest-bound transport/content-address reference — NEVER grants
+/// Noble execution admission (`NpkgV3Admitted` required).
+///
+/// ```compile_fail,E0451
+/// use noble_store_core::core::Blake3Hex32;
+/// use noble_store_core::mantle_compat::MantleIrohBlobTicketRef;
+/// let _forged = MantleIrohBlobTicketRef {
+///     ticket_str: String::from("blobaaaa"),
+///     endpoint_id: [0x11; 32],
+///     npkg_blake3: [0x22; 32],
+///     ticket_blake3: Blake3Hex32::from_bytes([0x33; 32]),
+/// };
+/// ```
+///
+/// ```compile_fail,E0616
+/// use noble_store_core::mantle_compat::MantleIrohBlobTicketRef;
+/// fn leak(t: MantleIrohBlobTicketRef) -> [u8; 32] {
+///     t.npkg_blake3
+/// }
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MantleIrohBlobTicketRef {
+    ticket_str: String,
+    endpoint_id: [u8; 32],
+    npkg_blake3: [u8; 32],
+    ticket_blake3: Blake3Hex32,
+}
+
+impl MantleIrohBlobTicketRef {
+    /// Canonical `blob...` Iroh `BlobTicket` string.
+    #[must_use]
+    pub fn ticket_str(&self) -> &str {
+        &self.ticket_str
+    }
+
+    /// 32-byte Iroh provider `EndpointId` decoded from the ticket header.
+    #[must_use]
+    pub const fn endpoint_id(&self) -> &[u8; 32] {
+        &self.endpoint_id
+    }
+
+    /// Verified 32-byte `.npkg` v3 BLAKE3 digest bound to this `BlobTicket`.
+    #[must_use]
+    pub const fn npkg_blake3(&self) -> &[u8; 32] {
+        &self.npkg_blake3
+    }
+
+    /// Canonical BLAKE3 digest of the ticket string itself.
+    #[must_use]
+    pub const fn ticket_blake3(&self) -> &Blake3Hex32 {
+        &self.ticket_blake3
+    }
+}
+
+fn read_wire_byte(wire: &[u8], cursor: &mut usize, label: &str) -> Result<u8, MantleError> {
+    let b = *wire.get(*cursor).ok_or_else(|| {
+        MantleError::BlobTicketInvalid(format!("BlobTicket truncated reading {label}"))
+    })?;
+    *cursor += 1;
+    Ok(b)
+}
+
+fn decode_postcard_varint_u64(
+    wire: &[u8],
+    cursor: &mut usize,
+    max_bits: u32,
+    label: &str,
+) -> Result<u64, MantleError> {
+    let mut out: u64 = 0;
+    let mut shift: u32 = 0;
+    loop {
+        let byte = read_wire_byte(wire, cursor, label)?;
+        if shift >= max_bits {
+            return Err(MantleError::BlobTicketInvalid(format!(
+                "BlobTicket postcard varint overflow in {label}"
+            )));
+        }
+        let low = u64::from(byte & 0x7f);
+        let remaining_bits = max_bits - shift;
+        if remaining_bits < 7 && (low >> remaining_bits) != 0 {
+            return Err(MantleError::BlobTicketInvalid(format!(
+                "BlobTicket postcard varint exceeds {max_bits}-bit range in {label}"
+            )));
+        }
+        if shift > 0 && byte == 0x00 {
+            return Err(MantleError::BlobTicketInvalid(format!(
+                "BlobTicket non-canonical overlong varint in {label}"
+            )));
+        }
+        out |= low << shift;
+        if (byte & 0x80) == 0 {
+            return Ok(out);
+        }
+        shift += 7;
+    }
+}
+
+fn parse_postcard_node_addr_info(wire: &[u8], cursor: &mut usize) -> Result<(), MantleError> {
+    // `relay_url: Option<RelayUrl>`
+    match read_wire_byte(wire, cursor, "relay_url option tag")? {
+        0x00 => {}
+        0x01 => {
+            let url_len_u64 = decode_postcard_varint_u64(wire, cursor, 32, "relay_url length")?;
+            let url_len = usize::try_from(url_len_u64).map_err(|_| {
+                MantleError::BlobTicketInvalid("BlobTicket relay_url length overflow".to_string())
+            })?;
+            if url_len == 0 || url_len > MAX_MANTLE_BLOB_TICKET_RELAY_URL_BYTES {
+                return Err(MantleError::BlobTicketInvalid(format!(
+                    "BlobTicket relay_url length {url_len} outside 1..={MAX_MANTLE_BLOB_TICKET_RELAY_URL_BYTES}"
+                )));
+            }
+            let end = cursor.checked_add(url_len).ok_or_else(|| {
+                MantleError::BlobTicketInvalid("BlobTicket relay_url offset overflow".to_string())
+            })?;
+            let url_bytes = wire.get(*cursor..end).ok_or_else(|| {
+                MantleError::BlobTicketInvalid("BlobTicket truncated inside relay_url".to_string())
+            })?;
+            let url_str = core::str::from_utf8(url_bytes).map_err(|_| {
+                MantleError::BlobTicketInvalid(
+                    "BlobTicket relay_url is not valid UTF-8".to_string(),
+                )
+            })?;
+            reject_control_chars(url_str, "relay_url", MantleError::BlobTicketInvalid)?;
+            *cursor = end;
+        }
+        other => {
+            return Err(MantleError::BlobTicketInvalid(format!(
+                "invalid BlobTicket relay_url option tag {other}"
+            )));
+        }
+    }
+
+    // `direct_addresses: BTreeSet<SocketAddr>`
+    let addr_count_u64 = decode_postcard_varint_u64(wire, cursor, 32, "direct_addresses count")?;
+    let addr_count = usize::try_from(addr_count_u64).map_err(|_| {
+        MantleError::BlobTicketInvalid("BlobTicket direct_addresses count overflow".to_string())
+    })?;
+    if addr_count > MAX_MANTLE_BLOB_TICKET_DIRECT_ADDRS {
+        return Err(MantleError::BlobTicketInvalid(format!(
+            "BlobTicket direct_addresses count {addr_count} exceeds limit {MAX_MANTLE_BLOB_TICKET_DIRECT_ADDRS}"
+        )));
+    }
+    for _ in 0..addr_count {
+        let ip_len = match read_wire_byte(wire, cursor, "SocketAddr variant tag")? {
+            0x00 => 4usize,
+            0x01 => 16usize,
+            other => {
+                return Err(MantleError::BlobTicketInvalid(format!(
+                    "invalid BlobTicket SocketAddr variant tag {other}"
+                )));
+            }
+        };
+        let ip_end = cursor.checked_add(ip_len).ok_or_else(|| {
+            MantleError::BlobTicketInvalid("BlobTicket SocketAddr IP offset overflow".to_string())
+        })?;
+        if ip_end > wire.len() {
+            return Err(MantleError::BlobTicketInvalid(
+                "BlobTicket truncated inside SocketAddr IP bytes".to_string(),
+            ));
+        }
+        *cursor = ip_end;
+        let _port = decode_postcard_varint_u64(wire, cursor, 16, "SocketAddr port")?;
+    }
+    Ok(())
+}
+
+/// Strictly parse a canonical `iroh-blobs` v0 raw `BlobTicket` (`blob<base32>`), sequentially
+/// decoding its v0 postcard `NodeAddr` (`relay_url` + `direct_addresses`), enforcing exact EOF
+/// with zero trailing/smuggled bytes, and verifying in constant time that its embedded 32-byte
+/// BLAKE3 hash equals `expected_npkg_blake3`.
+///
+/// Wire-layout note: targets `iroh-blobs` v0 `NodeAddr` framing (distinct from `iroh` 1.5+
+/// `EndpointAddr` transport variants).
+pub fn parse_mantle_blob_ticket_ref(
+    ticket_str: &str,
+    expected_npkg_blake3: &[u8; 32],
+) -> Result<MantleIrohBlobTicketRef, MantleError> {
+    if ticket_str.is_empty() || ticket_str.len() > MAX_MANTLE_BLOB_TICKET_BYTES {
+        return Err(MantleError::BlobTicketInvalid(format!(
+            "BlobTicket length {} must be in 1..={MAX_MANTLE_BLOB_TICKET_BYTES}",
+            ticket_str.len()
+        )));
+    }
+    reject_control_chars(ticket_str, "blob_ticket", MantleError::BlobTicketInvalid)?;
+    let rest = ticket_str
+        .strip_prefix(MANTLE_BLOB_TICKET_PREFIX)
+        .ok_or_else(|| {
+            MantleError::BlobTicketInvalid(format!(
+                "BlobTicket must start with `{MANTLE_BLOB_TICKET_PREFIX}`"
+            ))
+        })?;
+    let wire = decode_base32_lower_nopad(rest)?;
+    if wire.len() < 68 {
+        return Err(MantleError::BlobTicketInvalid(format!(
+            "decoded BlobTicket wire length {} < minimum 68 bytes",
+            wire.len()
+        )));
+    }
+    let mut cursor = 0usize;
+    let variant = read_wire_byte(&wire, &mut cursor, "ticket variant")?;
+    if variant != 0x00 {
+        return Err(MantleError::BlobTicketInvalid(format!(
+            "unsupported BlobTicket wire variant {variant} (expected 0)"
+        )));
+    }
+    let mut endpoint_id = [0u8; 32];
+    endpoint_id.copy_from_slice(&wire[cursor..cursor + 32]);
+    cursor += 32;
+    if is_all_zero(&endpoint_id) {
+        return Err(MantleError::BlobTicketInvalid(
+            "BlobTicket endpoint_id is all-zero".to_string(),
+        ));
+    }
+
+    parse_postcard_node_addr_info(&wire, &mut cursor)?;
+
+    if cursor.checked_add(33) != Some(wire.len()) {
+        return Err(MantleError::BlobTicketInvalid(format!(
+            "BlobTicket postcard cursor landed at {cursor} instead of exact tail {} (trailing/smuggled bytes rejected)",
+            wire.len().saturating_sub(33)
+        )));
+    }
+    let format_tag = read_wire_byte(&wire, &mut cursor, "BlobFormat tag")?;
+    if format_tag != 0x00 {
+        return Err(MantleError::BlobTicketInvalid(format!(
+            "unsupported BlobTicket format tag {format_tag} (expected 0 for Raw blob)"
+        )));
+    }
+    let mut npkg_blake3 = [0u8; 32];
+    npkg_blake3.copy_from_slice(&wire[cursor..cursor + 32]);
+    if !ct_eq_bytes_32(&npkg_blake3, expected_npkg_blake3) {
+        return Err(MantleError::BlobTicketInvalid(
+            "BlobTicket embedded BLAKE3 digest does not match expected .npkg v3 digest".to_string(),
+        ));
+    }
+
+    Ok(MantleIrohBlobTicketRef {
+        ticket_str: ticket_str.to_string(),
+        endpoint_id,
+        npkg_blake3,
+        ticket_blake3: Blake3Hex32::of_bytes(ticket_str.as_bytes()),
+    })
+}
+
+fn is_forbidden_nix_token(token: &str) -> bool {
+    let trimmed = token.trim();
+    let basename = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    FORBIDDEN_NIX_COMMANDS.contains(&basename)
+}
+
+fn is_shell_cmd_flag(arg: &str) -> bool {
+    if matches!(arg, "-c" | "--command" | "--commands") {
+        return true;
+    }
+    if let Some(short) = arg.strip_prefix('-') {
+        return !short.is_empty()
+            && !short.starts_with('-')
+            && short.bytes().all(|b| b.is_ascii_alphabetic())
+            && short.contains('c');
+    }
+    false
+}
+
+fn contains_forbidden_nix_shell_token(script: &str) -> bool {
+    for tok in script.split(|c: char| {
+        c.is_ascii_whitespace()
+            || matches!(
+                c,
+                ';' | '|' | '&' | '(' | ')' | '`' | '$' | '\'' | '"' | '=' | '<' | '>'
+            )
+    }) {
+        if !tok.is_empty() && is_forbidden_nix_token(tok) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Sealed `#![no_std]` summary of a validated zero-Nix `mantle.repo.v1` JSON manifest.
+///
+/// Proves:
+/// - `schema == "mantle.repo.v1"`
+/// - `devShell.nix_invocations_allowed == 0`
+/// - Every `checks.<name>.nix_invocations_cap == 0`
+/// - Zero `nix` / `nix-build` / `nix-shell` / `nix-develop` / `nix-instantiate` / `nix-store` /
+///   `nix-env` commands in any check's `command[0]`
+///
+/// ```compile_fail,E0451
+/// use noble_store_core::core::Blake3Hex32;
+/// use noble_store_core::mantle_compat::MantleRepoManifestSummary;
+/// let _forged = MantleRepoManifestSummary {
+///     schema: String::from("mantle.repo.v1"),
+///     repo_name: Some(String::from("noble")),
+///     devshell_nix_invocations_allowed: 0,
+///     check_names: Vec::new(),
+///     package_names: Vec::new(),
+///     manifest_blake3: Blake3Hex32::from_bytes([0x11; 32]),
+/// };
+/// ```
+///
+/// ```compile_fail,E0616
+/// use noble_store_core::mantle_compat::MantleRepoManifestSummary;
+/// fn leak(m: MantleRepoManifestSummary) -> u64 {
+///     m.devshell_nix_invocations_allowed
+/// }
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MantleRepoManifestSummary {
+    schema: String,
+    repo_name: Option<String>,
+    devshell_nix_invocations_allowed: u64,
+    check_names: Vec<String>,
+    package_names: Vec<String>,
+    manifest_blake3: Blake3Hex32,
+}
+
+impl MantleRepoManifestSummary {
+    /// Verified schema tag (`"mantle.repo.v1"`).
+    #[must_use]
+    pub fn schema(&self) -> &str {
+        &self.schema
+    }
+
+    /// Optional repository name extracted from `repo.name`.
+    #[must_use]
+    pub fn repo_name(&self) -> Option<&str> {
+        self.repo_name.as_deref()
+    }
+
+    /// Verified `devShell.nix_invocations_allowed` ceiling (always `0`).
+    #[must_use]
+    pub const fn devshell_nix_invocations_allowed(&self) -> u64 {
+        self.devshell_nix_invocations_allowed
+    }
+
+    /// Sorted validated check names declared under `checks`.
+    #[must_use]
+    pub fn check_names(&self) -> &[String] {
+        &self.check_names
+    }
+
+    /// Sorted package names declared under `packages` (empty if omitted).
+    #[must_use]
+    pub fn package_names(&self) -> &[String] {
+        &self.package_names
+    }
+
+    /// Canonical BLAKE3 digest of the validated manifest JSON bytes.
+    #[must_use]
+    pub const fn manifest_blake3(&self) -> &Blake3Hex32 {
+        &self.manifest_blake3
+    }
+
+    /// Validate a parsed `serde_json::Value` representing a `mantle.repo.v1` manifest.
+    pub fn from_json_value(value: &serde_json::Value) -> Result<Self, MantleError> {
+        let canon = serde_json::to_vec(value).map_err(|err| {
+            MantleError::RepoManifestInvalid(format!("serialize manifest value: {err}"))
+        })?;
+        if canon.is_empty() || canon.len() > MAX_MANTLE_REPO_MANIFEST_BYTES {
+            return Err(MantleError::RepoManifestInvalid(format!(
+                "manifest JSON length {} must be in 1..={MAX_MANTLE_REPO_MANIFEST_BYTES}",
+                canon.len()
+            )));
+        }
+        validate_mantle_repo_manifest_value(value, Blake3Hex32::of_bytes(&canon))
+    }
+}
+
+/// Strictly parse and validate `mantle.repo.v1` JSON bytes (duplicate-key rejection + zero-Nix
+/// invariant verification, pure `#![no_std]`).
+pub fn parse_and_validate_mantle_repo_manifest_json(
+    raw: &[u8],
+) -> Result<MantleRepoManifestSummary, MantleError> {
+    if raw.is_empty() || raw.len() > MAX_MANTLE_REPO_MANIFEST_BYTES {
+        return Err(MantleError::RepoManifestInvalid(format!(
+            "manifest JSON length {} must be in 1..={MAX_MANTLE_REPO_MANIFEST_BYTES}",
+            raw.len()
+        )));
+    }
+    reject_duplicate_json_keys(raw)
+        .map_err(|err| MantleError::RepoManifestInvalid(err.to_string()))?;
+    let value: serde_json::Value = serde_json::from_slice(raw)
+        .map_err(|err| MantleError::RepoManifestInvalid(format!("malformed json: {err}")))?;
+    validate_mantle_repo_manifest_value(&value, Blake3Hex32::of_bytes(raw))
+}
+
+fn validate_mantle_repo_manifest_value(
+    value: &serde_json::Value,
+    manifest_blake3: Blake3Hex32,
+) -> Result<MantleRepoManifestSummary, MantleError> {
+    let root = value.as_object().ok_or_else(|| {
+        MantleError::RepoManifestInvalid("mantle.repo.v1 root must be a JSON object".to_string())
+    })?;
+    let schema = root.get("schema").and_then(|v| v.as_str()).ok_or_else(|| {
+        MantleError::RepoManifestInvalid("missing string field `schema`".to_string())
+    })?;
+    if schema != MANTLE_REPO_MANIFEST_SCHEMA_V1 {
+        return Err(MantleError::RepoManifestInvalid(format!(
+            "unexpected manifest schema `{schema}` (expected `{MANTLE_REPO_MANIFEST_SCHEMA_V1}`)"
+        )));
+    }
+    let repo_name = root
+        .get("repo")
+        .and_then(|v| v.as_object())
+        .and_then(|obj| obj.get("name"))
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+
+    let devshell = root
+        .get("devShell")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| {
+            MantleError::RepoManifestInvalid("missing object field `devShell`".to_string())
+        })?;
+    let devshell_schema = devshell
+        .get("schema")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            MantleError::RepoManifestInvalid("missing string field `devShell.schema`".to_string())
+        })?;
+    if devshell_schema != MANTLE_DEVSHELL_SCHEMA_V1 {
+        return Err(MantleError::RepoManifestInvalid(format!(
+            "unexpected devShell.schema `{devshell_schema}` (expected `{MANTLE_DEVSHELL_SCHEMA_V1}`)"
+        )));
+    }
+    let nix_allowed = devshell
+        .get("nix_invocations_allowed")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| {
+            MantleError::RepoManifestInvalid(
+                "devShell.nix_invocations_allowed must be a non-negative integer".to_string(),
+            )
+        })?;
+    if nix_allowed != 0 {
+        return Err(MantleError::RepoManifestInvalid(format!(
+            "devShell.nix_invocations_allowed must be 0, got {nix_allowed}"
+        )));
+    }
+
+    let checks = root
+        .get("checks")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| {
+            MantleError::RepoManifestInvalid("missing object field `checks`".to_string())
+        })?;
+    if checks.is_empty() {
+        return Err(MantleError::RepoManifestInvalid(
+            "mantle.repo.v1 `checks` map must be non-empty".to_string(),
+        ));
+    }
+    if checks.len() > MAX_MANTLE_REPO_CHECKS {
+        return Err(MantleError::RepoManifestInvalid(format!(
+            "checks count {} exceeds maximum {MAX_MANTLE_REPO_CHECKS}",
+            checks.len()
+        )));
+    }
+    let mut check_names: Vec<String> = Vec::with_capacity(checks.len());
+    for (chk_name, chk_val) in checks {
+        reject_control_chars(chk_name, "check name", MantleError::RepoManifestInvalid)?;
+        let chk_obj = chk_val.as_object().ok_or_else(|| {
+            MantleError::RepoManifestInvalid(format!("checks.{chk_name} must be a JSON object"))
+        })?;
+        let nix_cap = chk_obj
+            .get("nix_invocations_cap")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| {
+                MantleError::RepoManifestInvalid(format!(
+                    "checks.{chk_name}.nix_invocations_cap must be a non-negative integer"
+                ))
+            })?;
+        if nix_cap != 0 {
+            return Err(MantleError::RepoManifestInvalid(format!(
+                "checks.{chk_name}.nix_invocations_cap must be 0, got {nix_cap}"
+            )));
+        }
+        let cmd_arr = chk_obj
+            .get("command")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| {
+                MantleError::RepoManifestInvalid(format!(
+                    "checks.{chk_name}.command must be a non-empty string array"
+                ))
+            })?;
+        if cmd_arr.is_empty() {
+            return Err(MantleError::RepoManifestInvalid(format!(
+                "checks.{chk_name}.command must be non-empty"
+            )));
+        }
+        let mut saw_shell_cmd_flag = false;
+        for (idx, arg) in cmd_arr.iter().enumerate() {
+            let arg_s = arg.as_str().ok_or_else(|| {
+                MantleError::RepoManifestInvalid(format!(
+                    "checks.{chk_name}.command[{idx}] must be a string"
+                ))
+            })?;
+            reject_control_chars(arg_s, "check command arg", MantleError::RepoManifestInvalid)?;
+            if idx == 0 && arg_s.trim().is_empty() {
+                return Err(MantleError::RepoManifestInvalid(format!(
+                    "checks.{chk_name}.command[0] must be non-empty"
+                )));
+            }
+            let inline_shell_nix = arg_s
+                .strip_prefix("--command=")
+                .or_else(|| arg_s.strip_prefix("--commands="))
+                .is_some_and(contains_forbidden_nix_shell_token);
+            if is_forbidden_nix_token(arg_s)
+                || inline_shell_nix
+                || (saw_shell_cmd_flag && contains_forbidden_nix_shell_token(arg_s))
+            {
+                return Err(MantleError::RepoManifestInvalid(format!(
+                    "checks.{chk_name}.command[{idx}] `{arg_s}` is forbidden (zero-Nix policy)"
+                )));
+            }
+            saw_shell_cmd_flag = is_shell_cmd_flag(arg_s);
+        }
+        check_names.push(chk_name.clone());
+    }
+    check_names.sort();
+
+    let mut package_names: Vec<String> = Vec::new();
+    if let Some(pkgs_val) = root.get("packages") {
+        let pkgs = pkgs_val.as_object().ok_or_else(|| {
+            MantleError::RepoManifestInvalid("`packages` field must be a JSON object".to_string())
+        })?;
+        if pkgs.len() > MAX_MANTLE_REPO_PACKAGES {
+            return Err(MantleError::RepoManifestInvalid(format!(
+                "packages count {} exceeds maximum {MAX_MANTLE_REPO_PACKAGES}",
+                pkgs.len()
+            )));
+        }
+        for pkg_name in pkgs.keys() {
+            reject_control_chars(pkg_name, "package name", MantleError::RepoManifestInvalid)?;
+            package_names.push(pkg_name.clone());
+        }
+        package_names.sort();
+    }
+
+    Ok(MantleRepoManifestSummary {
+        schema: schema.to_string(),
+        repo_name,
+        devshell_nix_invocations_allowed: nix_allowed,
+        check_names,
+        package_names,
+        manifest_blake3,
+    })
 }

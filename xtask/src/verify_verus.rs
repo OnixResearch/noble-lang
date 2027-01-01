@@ -17,6 +17,15 @@ use crate::verus_pins::{
     self, find_matching_delim, is_ident_cont, is_ident_start, normalize_path, DEFAULT_PINS_REL_PATH,
 };
 
+pub const PINNED_MANTLE_VERUS_ROOT: &str =
+    "/mantle/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce";
+pub const PINNED_MANTLE_RUST_SYSROOT: &str =
+    "/mantle/store/ksynhkxwbvcw2mq1sshj3q6h0zylwnb3-rust-default-1.95.0";
+pub const PINNED_MANTLE_VERUS_BIN: &str =
+    "/mantle/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/bin/verus";
+pub const PINNED_MANTLE_VERUS_LIBEXEC: &str =
+    "/mantle/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
+
 pub const PINNED_VERUS_ROOT: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce";
 pub const PINNED_RUST_SYSROOT: &str =
@@ -34,8 +43,63 @@ pub const MIN_VERIFIED_VERIFY_CORE_OS_PORT_COUNT: u64 = 1646;
 pub const MIN_VERIFIED_PCC_COUNT: u64 = 869;
 pub const MIN_VERIFIED_WITNESS_CHECK_COUNT: u64 = 224;
 
-/// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
-/// vstd/builtin libraries, macro shared objects, and pinned Rust 1.95.0 compiler closure.
+/// Exact SHA-256 digests of the `/mantle/store`-first Verus + Rust 1.95.0 compiler closure.
+pub const PINNED_MANTLE_CLOSURE_SHA256: &[(&str, &str)] = &[
+    (
+        "/mantle/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/bin/verus",
+        "071b0a828e867b83fd288744e215b252b8dd143e91b64cda61ff844eb3834862",
+    ),
+    (
+        "/mantle/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/verus",
+        "8c42844f982965b2ad1a29a610ea14e1025d32b7f0bb28f5dc65c153234707bb",
+    ),
+    (
+        "/mantle/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/rust_verify",
+        "a280de768a42ffd74adc5ee91a4a4e658d5c70f10624a8ecca32ba12c63e2673",
+    ),
+    (
+        "/mantle/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/z3",
+        "c5318c1da56df2db32cf2fdd001de815d6ac949e1cf1b7b21e7810c55da9e06c",
+    ),
+    (
+        "/mantle/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/rustup",
+        "3e74e7d69914cea4dbe5daf3eca3fbe1c10649b2e5b205c0804c8659541d7cc5",
+    ),
+    (
+        "/mantle/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/libvstd.rlib",
+        "dccbec88914b1805769454cf52e90eef7f0620dcaa795adce61f0ff6b7216835",
+    ),
+    (
+        "/mantle/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/vstd.vir",
+        "49cedee5b952c796a9291967b5a0e23544456e8efd2edb1b4d1af08a28b1cc68",
+    ),
+    (
+        "/mantle/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/libverus_builtin.rlib",
+        "e2d25264f811e6cc72d874480844b86b69f69bc69d5918fb90feaee4e08ec2e0",
+    ),
+    (
+        "/mantle/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/libverus_builtin_macros.so",
+        "2a86d8291fda13bcd849a61ca59df6ea2bf1b4e321bca73000c389b7bcc0521d",
+    ),
+    (
+        "/mantle/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/libverus_state_machines_macros.so",
+        "6b48035e09a7e7e096b789937ad87d6683208990e9cf934c1e4192f51d657be9",
+    ),
+    (
+        "/mantle/store/ksynhkxwbvcw2mq1sshj3q6h0zylwnb3-rust-default-1.95.0/bin/rustc",
+        "40f43a44498e26aabbb9ced2a04fbc0dddd1d0dbbab411bac7171630cb54d484",
+    ),
+    (
+        "/mantle/store/ksynhkxwbvcw2mq1sshj3q6h0zylwnb3-rust-default-1.95.0/lib/librustc_driver-6108105cd7e839cf.so",
+        "51c0fceaf46817a3b7e4b89813847cdec06beb25465371796913d5aaa4e5c4c7",
+    ),
+    (
+        "/mantle/store/ksynhkxwbvcw2mq1sshj3q6h0zylwnb3-rust-default-1.95.0/lib/libLLVM.so.22.1-rust-1.95.0-stable",
+        "44566405c1cc70027861a0e88cf30d5ea3bc8dd224873756dcc6c231ac56aa0f",
+    ),
+];
+
+/// Exact SHA-256 digests of the legacy `/nix/store` fallback Verus + Rust 1.95.0 compiler closure.
 pub const PINNED_CLOSURE_SHA256: &[(&str, &str)] = &[
     (
         "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/bin/verus",
@@ -7563,7 +7627,43 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::unit_proofs_pvh::witness_r5_composed_boot_layout_is_valid_and_audits_exact_pvh_elf",
 ];
 
-fn verify_pinned_closure() -> Result<(), String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedVerusClosure {
+    pub store_prefix: &'static str,
+    pub verus_root: &'static str,
+    pub rust_sysroot: &'static str,
+    pub verus_bin: &'static str,
+    pub verus_libexec: &'static str,
+    pub closure_sha256: &'static [(&'static str, &'static str)],
+}
+
+/// Resolve the pinned Verus + Rust 1.95.0 closure with `/mantle/store` priority and
+/// `/nix/store` fallback only when the `/mantle/store` closure roots are absent.
+pub fn resolve_pinned_verus_closure() -> ResolvedVerusClosure {
+    if Path::new(PINNED_MANTLE_VERUS_ROOT).is_dir()
+        && Path::new(PINNED_MANTLE_RUST_SYSROOT).is_dir()
+    {
+        ResolvedVerusClosure {
+            store_prefix: "/mantle/store/",
+            verus_root: PINNED_MANTLE_VERUS_ROOT,
+            rust_sysroot: PINNED_MANTLE_RUST_SYSROOT,
+            verus_bin: PINNED_MANTLE_VERUS_BIN,
+            verus_libexec: PINNED_MANTLE_VERUS_LIBEXEC,
+            closure_sha256: PINNED_MANTLE_CLOSURE_SHA256,
+        }
+    } else {
+        ResolvedVerusClosure {
+            store_prefix: "/nix/store/",
+            verus_root: PINNED_VERUS_ROOT,
+            rust_sysroot: PINNED_RUST_SYSROOT,
+            verus_bin: PINNED_VERUS_BIN,
+            verus_libexec: PINNED_VERUS_LIBEXEC,
+            closure_sha256: PINNED_CLOSURE_SHA256,
+        }
+    }
+}
+
+pub fn verify_pinned_closure() -> Result<ResolvedVerusClosure, String> {
     if env::var_os("VERUS_BIN").is_some() {
         return Err(
             "ERROR [E_VERUS_UNPINNED_OVERRIDE_FORBIDDEN]: VERUS_BIN env override is forbidden in \
@@ -7579,7 +7679,9 @@ fn verify_pinned_closure() -> Result<(), String> {
         );
     }
 
-    for &(artifact, expected_sha) in PINNED_CLOSURE_SHA256 {
+    let closure = resolve_pinned_verus_closure();
+
+    for &(artifact, expected_sha) in closure.closure_sha256 {
         let p = Path::new(artifact);
         if fs::File::open(p).is_err() {
             return Err(format!(
@@ -7590,9 +7692,10 @@ fn verify_pinned_closure() -> Result<(), String> {
             format!("ERROR [E_VERUS_CLOSURE_UNANCHORED]: failed to resolve '{artifact}': {e}")
         })?;
         let resolved_str = resolved.to_string_lossy();
-        if !resolved_str.starts_with("/nix/store/") || !resolved.is_file() {
+        if !resolved_str.starts_with(closure.store_prefix) || !resolved.is_file() {
             return Err(format!(
-                "ERROR [E_VERUS_CLOSURE_UNANCHORED]: closure artifact '{artifact}' resolved outside /nix/store/ ('{resolved_str}')"
+                "ERROR [E_VERUS_CLOSURE_UNANCHORED]: closure artifact '{artifact}' resolved outside {} ('{resolved_str}')",
+                closure.store_prefix
             ));
         }
         let actual_sha = util::sha256_file_hex(&resolved)?;
@@ -7604,10 +7707,10 @@ fn verify_pinned_closure() -> Result<(), String> {
     }
 
     let exec_bins = [
-        PathBuf::from(PINNED_VERUS_BIN),
-        Path::new(PINNED_VERUS_LIBEXEC).join("verus"),
-        Path::new(PINNED_VERUS_LIBEXEC).join("rust_verify"),
-        Path::new(PINNED_VERUS_LIBEXEC).join("z3"),
+        PathBuf::from(closure.verus_bin),
+        Path::new(closure.verus_libexec).join("verus"),
+        Path::new(closure.verus_libexec).join("rust_verify"),
+        Path::new(closure.verus_libexec).join("z3"),
     ];
     if !exec_bins.iter().all(|b| util::is_executable_file(b)) {
         return Err(
@@ -7615,7 +7718,7 @@ fn verify_pinned_closure() -> Result<(), String> {
                 .to_string(),
         );
     }
-    Ok(())
+    Ok(closure)
 }
 
 // ---------------------------------------------------------------------------
@@ -7735,17 +7838,22 @@ fn collect_nonempty_rs_files(
     })
 }
 
-fn build_verus_command(active_verus_bin: &Path, allow_unpinned: bool, out_dir: &Path) -> Command {
+fn build_verus_command(
+    active_verus_bin: &Path,
+    closure: &ResolvedVerusClosure,
+    allow_unpinned: bool,
+    out_dir: &Path,
+) -> Command {
     let mut cmd = Command::new(active_verus_bin);
     if !allow_unpinned {
         // Scrubbed environment: strips ambient PATH, LD_PRELOAD, LD_LIBRARY_PATH, RUSTFLAGS, VERUS_*.
         cmd.env_clear()
             .env(
                 "PATH",
-                format!("{PINNED_VERUS_LIBEXEC}:{PINNED_RUST_SYSROOT}/bin"),
+                format!("{}:{}/bin", closure.verus_libexec, closure.rust_sysroot),
             )
-            .env("LD_LIBRARY_PATH", format!("{PINNED_RUST_SYSROOT}/lib"))
-            .env("VERUS_Z3_PATH", format!("{PINNED_VERUS_LIBEXEC}/z3"))
+            .env("LD_LIBRARY_PATH", format!("{}/lib", closure.rust_sysroot))
+            .env("VERUS_Z3_PATH", format!("{}/z3", closure.verus_libexec))
             .env("HOME", out_dir)
             .env("TMPDIR", out_dir);
     }
@@ -8865,22 +8973,23 @@ fn execute_verify_verus(opts: &VerifyVerusOptions) -> Result<String, String> {
 
     util::require_file(&core_lib_rs, "ERROR: missing noble-pcc-core crate root")?;
 
-    let active_verus_bin: PathBuf = if !opts.allow_unpinned {
-        verify_pinned_closure()?;
-        PathBuf::from(PINNED_VERUS_BIN)
+    let (active_verus_bin, closure): (PathBuf, ResolvedVerusClosure) = if !opts.allow_unpinned {
+        let verified_closure = verify_pinned_closure()?;
+        (PathBuf::from(verified_closure.verus_bin), verified_closure)
     } else {
+        let default_closure = resolve_pinned_verus_closure();
         let bin = match &opts.verus_bin_override {
             Some(p) => p.clone(),
             None => env::var("VERUS_BIN")
                 .map(PathBuf::from)
-                .unwrap_or_else(|_| PathBuf::from(PINNED_VERUS_BIN)),
+                .unwrap_or_else(|_| PathBuf::from(default_closure.verus_bin)),
         };
         eprintln!(
             "[UNPINNED-DIAGNOSTIC] Running with --allow-unpinned-verus ({}) — NOT RELEASE ELIGIBLE",
             bin.display()
         );
         util::require_executable_file(&bin, "ERROR: unpinned Verus binary not executable")?;
-        bin
+        (bin, default_closure)
     };
 
     // Collect all *.rs files under crates/noble-pcc-core/src and crates/noble-pcc-elf-core/src
@@ -8905,7 +9014,7 @@ fn execute_verify_verus(opts: &VerifyVerusOptions) -> Result<String, String> {
     let out_guard = util::TempDirGuard::new("noble-verus-out")?;
     let out_dir = out_guard.path();
 
-    let mut cmd = build_verus_command(&active_verus_bin, opts.allow_unpinned, out_dir);
+    let mut cmd = build_verus_command(&active_verus_bin, &closure, opts.allow_unpinned, out_dir);
     cmd.args([
         "--no-cheating",
         "--output-json",
@@ -8966,10 +9075,18 @@ fn execute_verify_verus(opts: &VerifyVerusOptions) -> Result<String, String> {
     // closure + static anti-cheat scan on `crates/noble-verified-cores`, `crates/noble-ssa-ast`,
     // `crates/noble-verify-core` (default & `audited-os-exec-port`), `crates/noble-pcc`, and
     // `crates/noble-witness-check` (100% of all 6 TCB crates!).
-    let verified_cores_count =
-        verify_noble_verified_cores_crate(&opts.repo_root, &active_verus_bin, opts.allow_unpinned)?;
-    let dependent_counts =
-        verify_dependent_tcb_verus_crates(&opts.repo_root, &active_verus_bin, opts.allow_unpinned)?;
+    let verified_cores_count = verify_noble_verified_cores_crate(
+        &opts.repo_root,
+        &active_verus_bin,
+        &closure,
+        opts.allow_unpinned,
+    )?;
+    let dependent_counts = verify_dependent_tcb_verus_crates(
+        &opts.repo_root,
+        &active_verus_bin,
+        &closure,
+        opts.allow_unpinned,
+    )?;
 
     let vc_suffix = match (verified_cores_count, dependent_counts) {
         (Some(n), Some((ssa_n, vc_n, vc_os_n, pcc_n, wc_n))) => format!(
@@ -8992,8 +9109,12 @@ fn execute_verify_verus(opts: &VerifyVerusOptions) -> Result<String, String> {
         )
     } else {
         format!(
-            "PASS [PINNED-CLOSURE]: Verus verified {verified} items (0 errors){vc_suffix}, {} pinned closure artifacts, all {} named production obligations, {} independent reviewed-property pins + {} spec_fns + {} consts, and strict verus-ast-audit (0 truncated pins).",
-            PINNED_CLOSURE_SHA256.len(),
+            "PASS [PINNED-CLOSURE]: Verus verified {verified} items (0 errors){vc_suffix}, \
+             {} pinned closure artifacts ({}), all {} named production obligations, \
+             {} independent reviewed-property pins + {} spec_fns + {} consts, \
+             and strict verus-ast-audit (0 truncated pins).",
+            closure.closure_sha256.len(),
+            closure.store_prefix,
             opts.required_funcs.len(),
             opts.required_funcs.len(),
             pin_match.reviewed_spec_fns,
@@ -9009,6 +9130,7 @@ fn execute_verify_verus(opts: &VerifyVerusOptions) -> Result<String, String> {
 fn verify_noble_verified_cores_crate(
     repo_root: &Path,
     active_verus_bin: &Path,
+    closure: &ResolvedVerusClosure,
     allow_unpinned: bool,
 ) -> Result<Option<u64>, String> {
     let vc_src_dir = repo_root
@@ -9033,7 +9155,7 @@ fn verify_noble_verified_cores_crate(
     let out_guard = util::TempDirGuard::new("noble-verus-cores-out")?;
     let out_dir = out_guard.path();
 
-    let mut cmd = build_verus_command(active_verus_bin, allow_unpinned, out_dir);
+    let mut cmd = build_verus_command(active_verus_bin, closure, allow_unpinned, out_dir);
     cmd.env("CARGO_PKG_VERSION", "0.1.0")
         .args([
             "--no-cheating",
@@ -9151,13 +9273,14 @@ fn run_pinned_verus_crate(
     crate_name: &str,
     lib_rs: &Path,
     active_verus_bin: &Path,
+    closure: &ResolvedVerusClosure,
     allow_unpinned: bool,
     out_dir: &Path,
     extra_args: &[String],
     extra_env: &[(String, String)],
     min_verified: u64,
 ) -> Result<u64, String> {
-    let mut cmd = build_verus_command(active_verus_bin, allow_unpinned, out_dir);
+    let mut cmd = build_verus_command(active_verus_bin, closure, allow_unpinned, out_dir);
     cmd.env("CARGO_PKG_VERSION", "0.1.0");
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -9187,6 +9310,7 @@ fn run_pinned_verus_crate(
 fn verify_dependent_tcb_verus_crates(
     repo_root: &Path,
     active_verus_bin: &Path,
+    closure: &ResolvedVerusClosure,
     allow_unpinned: bool,
 ) -> Result<Option<(u64, u64, u64, u64, u64)>, String> {
     let elf_lib_rs = normalize_path(
@@ -9247,6 +9371,7 @@ fn verify_dependent_tcb_verus_crates(
         "noble_pcc_elf_core",
         &elf_lib_rs,
         active_verus_bin,
+        closure,
         allow_unpinned,
         out_dir,
         &[
@@ -9271,6 +9396,7 @@ fn verify_dependent_tcb_verus_crates(
         "noble_ssa_ast",
         &ssa_lib_rs,
         active_verus_bin,
+        closure,
         allow_unpinned,
         out_dir,
         &[
@@ -9295,6 +9421,7 @@ fn verify_dependent_tcb_verus_crates(
         "noble_verify_core",
         &vc_lib_rs,
         active_verus_bin,
+        closure,
         allow_unpinned,
         out_dir,
         &[
@@ -9317,6 +9444,7 @@ fn verify_dependent_tcb_verus_crates(
         "noble_verify_core",
         &vc_lib_rs,
         active_verus_bin,
+        closure,
         allow_unpinned,
         out_dir,
         &[
@@ -9346,6 +9474,7 @@ fn verify_dependent_tcb_verus_crates(
         "noble_pcc",
         &pcc_lib_rs,
         active_verus_bin,
+        closure,
         allow_unpinned,
         out_dir,
         &[
@@ -9381,6 +9510,7 @@ fn verify_dependent_tcb_verus_crates(
         "noble_witness_check",
         &wc_lib_rs,
         active_verus_bin,
+        closure,
         allow_unpinned,
         out_dir,
         &[
@@ -9420,15 +9550,15 @@ fn verify_dependent_tcb_verus_crates(
 
 fn usage() -> &'static str {
     "\
-Usage: cargo xtask verify-verus [--allow-unpinned-verus] [--repo-root <dir>] [-h|--help]
+Usage: cargo xtask verify-verus [--allow-unpinned-verus] [--check-closure-only] [--repo-root <dir>] [-h|--help]
 
 Runs the pinned Verus verification closure on crates/noble-pcc-core and crates/noble-pcc-elf-core:
-  1. Verifies all 13 immutable /nix/store/ Verus + Rust 1.95.0 closure SHA-256 digests
-     (fails closed on VERUS_BIN / VERUS_Z3_PATH env overrides unless --allow-unpinned-verus).
+  1. Verifies all 13 immutable /mantle/store/ (preferred) or /nix/store/ fallback Verus + Rust 1.95.0
+     closure SHA-256 digests (fails closed on VERUS_BIN / VERUS_Z3_PATH overrides unless --allow-unpinned-verus).
   2. Runs static Verus anti-cheat token scan, module-list parity check, #[path] redirect ban,
      and recursive boolean #[cfg(...)] Verus-bypass audit.
   3. Runs Verus with --no-cheating --output-json in a scrubbed environment and verifies
-     entire_crate=true, success=true, errors=0, verified>=2242, and all 690 named obligations.
+     entire_crate=true, success=true, errors=0, verified>=13406, and all named obligations.
   4. Calls verus_pins::verify_pins_match in-process against scripts/verus-reviewed-properties.json.
   5. Runs `noble-ci-gates verus-ast-audit --strict-pin-tokens` (fail closed).
 "
@@ -9436,6 +9566,7 @@ Runs the pinned Verus verification closure on crates/noble-pcc-core and crates/n
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut allow_unpinned = false;
+    let mut check_closure_only = false;
     let mut repo_root_arg: Option<PathBuf> = None;
 
     let mut i = 0usize;
@@ -9449,6 +9580,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 allow_unpinned = true;
                 i += 1;
             }
+            "--check-closure-only" => {
+                check_closure_only = true;
+                i += 1;
+            }
             "--repo-root" => {
                 let val = util::next_flag_value(args, &mut i, || {
                     "--repo-root requires a path argument".to_string()
@@ -9457,10 +9592,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             other => {
                 return Err(format!(
-                    "ERROR: unknown argument '{other}' (supported: --allow-unpinned-verus, --repo-root <dir>, --help)"
+                    "ERROR: unknown argument '{other}' (supported: --allow-unpinned-verus, --check-closure-only, --repo-root <dir>, --help)"
                 ));
             }
         }
+    }
+
+    if check_closure_only {
+        let closure = verify_pinned_closure()?;
+        println!(
+            "PASS [PINNED-CLOSURE-ONLY]: verified {} artifacts under {} (verus_bin={})",
+            closure.closure_sha256.len(),
+            closure.store_prefix,
+            closure.verus_bin
+        );
+        return Ok(());
     }
 
     let repo_root = match repo_root_arg {

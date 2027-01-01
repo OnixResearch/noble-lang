@@ -115,7 +115,8 @@ fn ideal_target(metric: &str) -> usize {
         | "embed_legacy_npkg_sites"
         | "non_rust_exec_map_files"
         | "shell_python_scripts"
-        | "tcb_line_packing_violations" => 0,
+        | "tcb_line_packing_violations"
+        | "nix_files_ceiling" => 0,
         "mint_authority_sites" | "cfg_gated_items" => 2,
         "tools_dirs" => 15,
         "tools_crate_manifests" => 10,
@@ -139,6 +140,7 @@ fn target_priority(metric: &str) -> u32 {
         "tcb_line_packing_violations" => 120,
         "wx_seal_sites" | "wx_unwitnessed_flush_sites" | "embed_legacy_npkg_sites" => 110,
         "tools_dirs" | "tools_crate_manifests" => 50,
+        "nix_files_ceiling" => 45,
         "workflows_ncl" | "workflows_nested_ncl" => 40,
         "mjs_files" | "shell_python_scripts" => 35,
         _ => 10,
@@ -153,6 +155,7 @@ pub fn measure_live_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Stri
     let (tools_dirs, tools_crate_manifests, workflows_ncl, workflows_nested_ncl) =
         measure_tools_and_workflow_counts(root)?;
     let (mjs_files, shell_python_scripts) = measure_tracked_mjs_and_scripts(root)?;
+    let nix_files_count = crate::mantle_native::list_tracked_nix_files(root)?.len();
     let compile_fail_total: usize = admission_gate::COMPILE_FAIL_PROOFS
         .iter()
         .map(|p| p.min)
@@ -205,6 +208,7 @@ pub fn measure_live_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Stri
     m.insert("workflows_nested_ncl".to_string(), workflows_nested_ncl);
     m.insert("mjs_files".to_string(), mjs_files);
     m.insert("shell_python_scripts".to_string(), shell_python_scripts);
+    m.insert("nix_files_ceiling".to_string(), nix_files_count);
     m.insert(
         "tcb_line_packing_violations".to_string(),
         tcb_line_packing_violations,

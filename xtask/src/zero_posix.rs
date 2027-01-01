@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use crate::util::{ensure, is_executable_file, repo_root, run_capture, run_status};
 
+pub const DEFAULT_MANTLE_FREESTANDING_CLANG: &str =
+    "/mantle/store/jmgw1yz3xm3bpgrk9r84jkcynskdbd40-clang-21.1.8/bin/clang";
 pub const DEFAULT_FREESTANDING_CLANG: &str =
     "/nix/store/0skhb15j2szcq05929gs9m1dbpiydhb7-clang-21.1.8/bin/clang";
 
@@ -300,7 +302,14 @@ fn line_has_forbidden_posix_crate(line: &str) -> bool {
 pub fn resolve_freestanding_clang() -> PathBuf {
     match env::var("NOBLE_FREESTANDING_CLANG") {
         Ok(val) if !val.is_empty() => PathBuf::from(val),
-        _ => PathBuf::from(DEFAULT_FREESTANDING_CLANG),
+        _ => {
+            let mantle_clang = PathBuf::from(DEFAULT_MANTLE_FREESTANDING_CLANG);
+            if is_executable_file(&mantle_clang) {
+                mantle_clang
+            } else {
+                PathBuf::from(DEFAULT_FREESTANDING_CLANG)
+            }
+        }
     }
 }
 

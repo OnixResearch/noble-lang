@@ -1,0 +1,140 @@
+{
+  "actions": [
+    {
+      "id": "eval_devshell",
+      "language": "nickel",
+      "argv": [
+        "nu",
+        "-c",
+        "mkdir target/mantle-dag; mantle eval mantle.devshell.ncl | save --force target/mantle-dag/devshell.eval.json"
+      ],
+      "env": {},
+      "inputs": [
+        "mantle.devshell.ncl"
+      ],
+      "outputs": [
+        "target/mantle-dag/devshell.eval.json"
+      ],
+      "interface_files": [
+        "target/mantle-dag/devshell.eval.json"
+      ],
+      "deps": [],
+      "interface_mode": "normalized_text"
+    },
+    {
+      "id": "eval_repo_manifest",
+      "language": "nickel",
+      "argv": [
+        "nu",
+        "-c",
+        "mkdir target/mantle-dag; mantle eval mantle.ncl | save --force target/mantle-dag/mantle.eval.json"
+      ],
+      "env": {},
+      "inputs": [
+        "mantle.ncl",
+        "mantle.devshell.ncl"
+      ],
+      "outputs": [
+        "target/mantle-dag/mantle.eval.json"
+      ],
+      "interface_files": [
+        "target/mantle-dag/mantle.eval.json"
+      ],
+      "deps": [
+        "eval_devshell"
+      ],
+      "interface_mode": "normalized_text"
+    },
+    {
+      "id": "cyclonedx_sbom",
+      "language": "rust",
+      "argv": [
+        "mantle",
+        "sbom",
+        "--format",
+        "cyclonedx",
+        "--lock",
+        "Cargo.lock",
+        "--name",
+        "noble-lang",
+        "--output",
+        "target/mantle-dag/noble-sbom.cdx.json"
+      ],
+      "env": {},
+      "inputs": [
+        "Cargo.lock"
+      ],
+      "outputs": [
+        "target/mantle-dag/noble-sbom.cdx.json"
+      ],
+      "interface_files": [
+        "target/mantle-dag/noble-sbom.cdx.json"
+      ],
+      "deps": [
+        "eval_repo_manifest"
+      ],
+      "interface_mode": "output_bytes"
+    },
+    {
+      "id": "lean_core_uniqueness",
+      "language": "lean4",
+      "argv": [
+        "nu",
+        "-c",
+        "mkdir target/mantle-dag; cargo run --quiet --offline -p noble-ci-gates -- lean-core-uniqueness | save --force target/mantle-dag/lean-core-uniqueness.txt"
+      ],
+      "env": {
+        "RUSTC_WRAPPER": "",
+        "CARGO_INCREMENTAL": "0"
+      },
+      "inputs": [
+        "Cargo.lock",
+        "pins/verifier-toolchain.json",
+        "pins/mantle-toolchain.json"
+      ],
+      "outputs": [
+        "target/mantle-dag/lean-core-uniqueness.txt"
+      ],
+      "interface_files": [
+        "target/mantle-dag/lean-core-uniqueness.txt"
+      ],
+      "deps": [
+        "eval_repo_manifest"
+      ],
+      "interface_mode": "normalized_text"
+    },
+    {
+      "id": "ratchet_scorecard",
+      "language": "rust",
+      "argv": [
+        "nu",
+        "-c",
+        "mkdir target/mantle-dag; cargo --quiet --offline xtask ratchet-scorecard --json | save --force target/mantle-dag/ratchet-scorecard.json"
+      ],
+      "env": {
+        "RUSTC_WRAPPER": "",
+        "CARGO_INCREMENTAL": "0"
+      },
+      "inputs": [
+        "Cargo.lock",
+        "docs/ratchet-ledger.json",
+        "xtask/src/ratchet.rs",
+        "xtask/src/mantle_native.rs",
+        "mantle.ncl",
+        "pins/mantle-toolchain.json"
+      ],
+      "outputs": [
+        "target/mantle-dag/ratchet-scorecard.json"
+      ],
+      "interface_files": [
+        "target/mantle-dag/ratchet-scorecard.json"
+      ],
+      "deps": [
+        "eval_repo_manifest",
+        "cyclonedx_sbom",
+        "lean_core_uniqueness"
+      ],
+      "interface_mode": "output_bytes"
+    }
+  ]
+}

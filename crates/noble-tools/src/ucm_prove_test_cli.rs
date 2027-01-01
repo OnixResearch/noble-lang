@@ -87,7 +87,10 @@ use noble_verify_core::lean_kernel_nostd::{
     checkpoint_base_env, derive_delta_meaning_closure_blake3, BaseCheckpointRoots,
     BaseEnvCheckpoint, DeltaCodeBinding, KernelCheckLimits,
 };
-use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
+use noble_verify_core::npkg_core::{
+    NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode, NFAT_PAYLOAD_HEADER_SIZE,
+    NFAT_PAYLOAD_MAGIC, NFAT_SLICE_RECORD_SIZE,
+};
 use noble_verify_core::npkg_v3_core::{
     verify_npkg_v3_and_admit_integrity_only, verify_npkg_v3_structural_bytes,
     NpkgV3AdmissionPolicy, NpkgV3Auth, ProofSemanticsClass, ReleaseKeyCustodyProfile,
@@ -110,12 +113,14 @@ use crate::evolve_cli::{
 };
 use crate::native_refine_cli::{
     elaborate_and_export_ext5_behavioral_nld1, elaborate_and_export_ext6_behavioral_nld1,
-    generate_ext5_behavioral_certificate, generate_ext6_behavioral_certificate,
-    generate_ext6_bytearray_ref_certificate, resolve_ext6_olean_dir,
-    verify_ext6_bytearray_ref_nld1_o1, Ext5BehavioralCertKind, Ext5ElaboratedNld1Bundle,
-    Ext6BehavioralCertKind, Ext6ElaboratedNld1Bundle, EXT5_KERNEL_LIMITS, EXT6_KERNEL_LIMITS,
+    elaborate_multi_isa_behavioral_nld1, generate_ext5_behavioral_certificate,
+    generate_ext6_behavioral_certificate, generate_ext6_bytearray_ref_certificate,
+    resolve_ext6_olean_dir, verify_ext6_bytearray_ref_nld1_o1, Ext5BehavioralCertKind,
+    Ext5ElaboratedNld1Bundle, Ext6BehavioralCertKind, Ext6ElaboratedNld1Bundle,
+    MultiIsaFatProofReport, RelIsaArch, EXT5_KERNEL_LIMITS, EXT6_KERNEL_LIMITS,
     E_EXT5_BASE_PIN_MISMATCH, E_EXT6_BASE_PIN_MISMATCH, PINNED_EXT5_SCALAR_CERT_MEANING_BLAKE3,
     PINNED_EXT6_BUF_CERT_MEANING_BLAKE3, PINNED_EXT6_MEANING_BLAKE3,
+    PINNED_REL_EQUIV_MULTI_ISA_MEANING_BLAKE3, REL_EQUIV_KERNEL_LIMITS,
 };
 use crate::nfd1_view::{render_store_world_prog_view, DagViewStyle};
 use crate::self_dogfood_gate::MAX_EVAL_FOR_ITERS;
@@ -212,13 +217,21 @@ con_ron_verified=false, leanchecker_verified=false), toolchain_pinned is recorde
 and live OS RX sealing remains strictly gated by SpecHandle / AdmittedStoreWorldRuntime \
 (execution_admitted=false).";
 
+/// Pinned `checker_id` recorded by `noble ucm prove --auto --multi-isa` when all 3 ISAs
+/// (`x86_64`, `aarch64`, `riscv64`) pass Lean 4.35 `MultiIsaBehavioralCert` + Gate-17 replay.
+pub const DEFAULT_UCM_PROVE_MULTI_ISA_CHECKER_ID: &str = "noble-ucm-behavioral-multi-isa/v1";
+
 /// Closed union of machine-code-refining behavioral certificate kinds recorded by
-/// `noble ucm prove --auto` (`Ext5` straight-line or `Ext6` decoded loop / buffer).
+/// `noble ucm prove --auto` (`Ext5` straight-line, `Ext6` decoded loop/buffer, or 3-ISA fat).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(untagged)]
 pub enum BehavioralAutoCertKind {
     Ext5(Ext5BehavioralCertKind),
     Ext6(Ext6BehavioralCertKind),
+    MultiIsaFat {
+        isa_count: usize,
+        archs: Vec<String>,
+    },
 }
 
 /// Sealed linear witness minted ONLY after real Lean 4.35 `NobleNativeRefineExt5`/`Ext6`
@@ -584,7 +597,8 @@ usage: noble ucm test <path|#hash> --store <dir> [--args <u64,...>] \
 const UCM_PROVE_USAGE: &str = "\
 usage: noble ucm prove <path|#hash> --store <dir> \
 (--auto [--isa x86_64-baseline] [--code-layout chunked_u8|flat_u8|blake3_bytearray_ref] \
-[--lean-olean-dir <dir>] [--bytearray-ref] [--require-proof-admitted] [--spec-id <hex64>] | \
+[--lean-olean-dir <dir>] [--bytearray-ref] [--multi-isa] [--require-proof-admitted] \
+[--spec-id <hex64>] | \
 --npkg <file.npkg> --proof-nld1 <file.nld1> --isa <isa> --step-bound <N> --stack-bytes <B> \
 --nanoda-stack <B> --con-ron-verified <bool> --leanchecker-verified <bool> \
 [--checker-id <id>] [--spec-id <hex64>] [--abi-id <hex64>] [--ct <0..2>] \
@@ -1357,6 +1371,7 @@ enum ProveModeCli {
         code_layout: ByteListLayout,
         require_proof_admitted: bool,
         bytearray_ref: bool,
+        multi_isa: bool,
         lean_olean_dir: Option<PathBuf>,
     },
 }
@@ -1676,6 +1691,7 @@ fn finish_auto_prove_cli_args(
     acc: ProveFlagAcc,
     require_proof_admitted: bool,
     bytearray_ref: bool,
+    multi_isa: bool,
     format: UcmOutputFormat,
 ) -> Result<ProveCliArgs, UcmCliError> {
     reject_auto_manual_conflicts(&acc)?;
@@ -1713,6 +1729,7 @@ fn finish_auto_prove_cli_args(
             code_layout,
             require_proof_admitted,
             bytearray_ref: effective_bytearray_ref,
+            multi_isa,
             lean_olean_dir: acc.lean_olean_dir,
         },
         branch,
@@ -1726,6 +1743,7 @@ fn finish_prove_cli_args(
     auto_mode: bool,
     require_proof_admitted: bool,
     bytearray_ref: bool,
+    multi_isa: bool,
     format: UcmOutputFormat,
 ) -> Result<ProveCliArgs, UcmCliError> {
     let cmd = "noble ucm prove";
@@ -1741,6 +1759,7 @@ fn finish_prove_cli_args(
             acc,
             require_proof_admitted,
             bytearray_ref,
+            multi_isa,
             format,
         );
     }
@@ -1762,6 +1781,11 @@ fn finish_prove_cli_args(
     if bytearray_ref {
         return Err(ucm_usage_err(
             "--bytearray-ref is only valid with `--auto` for `noble ucm prove`",
+        ));
+    }
+    if multi_isa {
+        return Err(ucm_usage_err(
+            "--multi-isa is only valid with `--auto` for `noble ucm prove`",
         ));
     }
     let npkg_path = require_path_opt(&acc.npkg, "--npkg <file.npkg>", cmd)?;
@@ -1815,11 +1839,17 @@ fn parse_prove_cli_args(args: &[String]) -> Result<Option<ProveCliArgs>, UcmCliE
     let mut auto_mode = false;
     let mut require_proof_admitted = false;
     let mut bytearray_ref = false;
+    let mut multi_isa = false;
     let spec = FlagScanSpec {
         cmd,
         usage: UCM_PROVE_USAGE,
         value_flags: PROVE_VALUE_FLAGS,
-        bool_flags: &["--auto", "--require-proof-admitted", "--bytearray-ref"],
+        bool_flags: &[
+            "--auto",
+            "--require-proof-admitted",
+            "--bytearray-ref",
+            "--multi-isa",
+        ],
         max_positionals: 2,
     };
     let Some(scanned) = scan_cli_flags(
@@ -1852,6 +1882,13 @@ fn parse_prove_cli_args(args: &[String]) -> Result<Option<ProveCliArgs>, UcmCliE
                 bytearray_ref = true;
                 Ok(())
             }
+            "--multi-isa" => {
+                if multi_isa {
+                    return Err(ucm_usage_err(format!("duplicate --multi-isa for `{cmd}`")));
+                }
+                multi_isa = true;
+                Ok(())
+            }
             other => Err(ucm_usage_err(format!("unknown flag `{other}` for `{cmd}`"))),
         },
     )?
@@ -1864,6 +1901,7 @@ fn parse_prove_cli_args(args: &[String]) -> Result<Option<ProveCliArgs>, UcmCliE
         auto_mode,
         require_proof_admitted,
         bytearray_ref,
+        multi_isa,
         scanned.format,
     )?))
 }
@@ -2002,7 +2040,7 @@ impl ProveAuthOutcome {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 struct AutoProveTelemetry {
     code_layout: ByteListLayout,
     compiled_code_bytes: usize,
@@ -2013,6 +2051,14 @@ struct AutoProveTelemetry {
     bytearray_ref_o1_verified: bool,
     bytearray_ref_cic_steps: Option<u64>,
     bytearray_ref_nld1_bytes_len: Option<usize>,
+    multi_isa_verified: bool,
+    multi_isa_fat_npkg_v3_blob: Option<Blake3Hex32>,
+    pareto_x86_npkg_v3_blob: Option<Blake3Hex32>,
+    compiled_x86_code_bytes: Option<usize>,
+    compiled_fat_multi_isa_code_bytes: Option<usize>,
+    multi_isa_profiles: Option<Vec<String>>,
+    multi_isa_replayed_symbol_count: Option<usize>,
+    multi_isa_report: Option<MultiIsaFatProofReport>,
 }
 
 enum ProveParetoPayload {
@@ -2041,6 +2087,7 @@ struct VerifiedProveInputs {
     semantics_blake3: Blake3Hex32,
     npkg_bytes: Vec<u8>,
     npkg_v3_blob: Blake3Hex32,
+    extra_cas_blobs: Vec<(Blake3Hex32, Vec<u8>)>,
     proof_bytes: Vec<u8>,
     proof_nld1_blob: Blake3Hex32,
     cache_entry: Option<ProofCacheEntry>,
@@ -2799,9 +2846,8 @@ fn init_auto_prove_base_env() -> Result<AutoProveBaseEnv, String> {
         &LIVE_ADMIT_KERNEL_LIMITS,
     )
     .map_err(|e| format!("auto base checkpoint failed: {}", e.message))?;
-    let empty_flat =
-        encode_auto_code_binding_nld1(&checkpoint, &[], SyntheticAutoLayout::FlatU8)
-            .map_err(|e| e.message)?;
+    let empty_flat = encode_auto_code_binding_nld1(&checkpoint, &[], SyntheticAutoLayout::FlatU8)
+        .map_err(|e| e.message)?;
     let empty_chunked =
         encode_auto_code_binding_nld1(&checkpoint, &[], SyntheticAutoLayout::ChunkedListU8)
             .map_err(|e| e.message)?;
@@ -3590,6 +3636,7 @@ fn try_ext6_behavioral_auto_prove(
         semantics_blake3,
         npkg_bytes,
         npkg_v3_blob,
+        extra_cas_blobs: Vec::new(),
         proof_bytes,
         proof_nld1_blob,
         cache_entry: None,
@@ -3607,8 +3654,440 @@ fn try_ext6_behavioral_auto_prove(
             bytearray_ref_o1_verified: true,
             bytearray_ref_cic_steps: Some(baref_report.cic_steps()),
             bytearray_ref_nld1_bytes_len: Some(baref_report.nld1_bytes_len()),
+            multi_isa_verified: false,
+            multi_isa_fat_npkg_v3_blob: None,
+            pareto_x86_npkg_v3_blob: None,
+            compiled_x86_code_bytes: None,
+            compiled_fat_multi_isa_code_bytes: None,
+            multi_isa_profiles: None,
+            multi_isa_replayed_symbol_count: None,
+            multi_isa_report: None,
         }),
     })))
+}
+
+fn build_wx_clean_elf64_multi_isa(e_machine: u16, code: &[u8]) -> Vec<u8> {
+    let text_off = 0x1000usize;
+    let total = text_off.saturating_add(code.len());
+    let mut buf = vec![0u8; total];
+    buf[0..4].copy_from_slice(b"\x7fELF");
+    buf[4] = 2; // ELFCLASS64
+    buf[5] = 1; // ELFDATA2LSB
+    buf[6] = 1; // EV_CURRENT
+    buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    buf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    buf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+
+    let ph = 64usize;
+    let clen = code.len() as u64;
+    buf[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    buf[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+    buf[ph + 8..ph + 16].copy_from_slice(&(text_off as u64).to_le_bytes());
+    buf[ph + 16..ph + 24].copy_from_slice(&(text_off as u64).to_le_bytes());
+    buf[ph + 24..ph + 32].copy_from_slice(&(text_off as u64).to_le_bytes());
+    buf[ph + 32..ph + 40].copy_from_slice(&clen.to_le_bytes());
+    buf[ph + 40..ph + 48].copy_from_slice(&clen.to_le_bytes());
+    buf[ph + 48..ph + 56].copy_from_slice(&4096u64.to_le_bytes());
+    buf[text_off..text_off + code.len()].copy_from_slice(code);
+    buf
+}
+
+fn build_nfat_payload_multi_isa(slices: &[(NpkgCoreIsaProfile, Vec<u8>)]) -> Vec<u8> {
+    let dir_end = NFAT_PAYLOAD_HEADER_SIZE
+        .saturating_add(slices.len().saturating_mul(NFAT_SLICE_RECORD_SIZE));
+    let mut out = vec![0u8; dir_end];
+    out[0..8].copy_from_slice(&NFAT_PAYLOAD_MAGIC);
+    out[8..12].copy_from_slice(&(slices.len() as u32).to_le_bytes());
+    for (idx, (profile, bytes)) in slices.iter().enumerate() {
+        let off = out.len().div_ceil(16).saturating_mul(16);
+        out.resize(off, 0);
+        out.extend_from_slice(bytes);
+        let rec =
+            NFAT_PAYLOAD_HEADER_SIZE.saturating_add(idx.saturating_mul(NFAT_SLICE_RECORD_SIZE));
+        out[rec..rec + 4].copy_from_slice(&profile.wire_id().to_le_bytes());
+        out[rec + 8..rec + 16].copy_from_slice(&(off as u64).to_le_bytes());
+        out[rec + 16..rec + 24].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+        out[rec + 32..rec + 64].copy_from_slice(blake3::hash(bytes).as_bytes());
+    }
+    out
+}
+
+/// Deterministic fat 3-ISA `.npkg` v3 container + consumer policy pieces built from a verified
+/// [`MultiIsaFatProofReport`].
+pub struct FatMultiIsaNpkgV3Bundle {
+    pub fat_npkg_bytes: Vec<u8>,
+    pub exec_text_blake3: Blake3Hex32,
+    pub artifact_blake3: Blake3Hex32,
+    pub expected_statements: BTreeMap<(String, String), OptionBNoStdExprAst>,
+    pub symbol_bindings: BTreeMap<(String, String), DeltaCodeBinding>,
+    pub expected_symbol_spec_ids: BTreeMap<(String, String), [u8; 32]>,
+    pub isa_offsets: BTreeMap<String, (usize, usize)>,
+}
+
+/// Pack all 3 ISA artifacts (`x86_64-baseline`, `aarch64-neon`, `riscv64`) from a
+/// [`MultiIsaFatProofReport`] into ONE fat `.npkg` v3 (`NpkgFatLayoutMode::FatMultiIsa`).
+pub fn build_fat_three_isa_npkg_v3_from_report(
+    fn_name: &str,
+    spec_id: &Blake3Hex32,
+    contract_id: &Blake3Hex32,
+    abi_id: &Blake3Hex32,
+    report: &MultiIsaFatProofReport,
+) -> Result<FatMultiIsaNpkgV3Bundle, UcmCliError> {
+    if report.artifacts().len() != 3 {
+        return Err(UcmCliError::fail(
+            E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED,
+            format!(
+                "expected 3 ISA artifacts for fat multi-ISA .npkg v3, got {}",
+                report.artifacts().len()
+            ),
+        ));
+    }
+    let mut exec_text = Vec::new();
+    let mut nfat_slices: Vec<(NpkgCoreIsaProfile, Vec<u8>)> = Vec::with_capacity(3);
+    let mut build_syms: Vec<NpkgV3BuildSymbol<'_>> = Vec::with_capacity(3);
+    let mut expected_statements = BTreeMap::new();
+    let mut symbol_bindings = BTreeMap::new();
+    let mut expected_symbol_spec_ids = BTreeMap::new();
+    let mut isa_offsets = BTreeMap::new();
+
+    for art in report.artifacts() {
+        let aligned = exec_text.len().div_ceil(16).saturating_mul(16);
+        exec_text.resize(aligned, 0);
+        let slice_start = exec_text.len();
+        exec_text.extend_from_slice(art.code_bytes());
+        let profile = art.arch().isa_profile();
+        let e_machine: u16 = match art.arch() {
+            RelIsaArch::X86_64 => 62,
+            RelIsaArch::Aarch64 => 183,
+            RelIsaArch::Riscv64 => 243,
+        };
+        let elf_slice = build_wx_clean_elf64_multi_isa(e_machine, art.code_bytes());
+        nfat_slices.push((profile, elf_slice));
+
+        let exec_offset = u32::try_from(slice_start).map_err(|_| {
+            UcmCliError::fail(
+                E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED,
+                "fat exec_offset overflow",
+            )
+        })?;
+        let size_bytes = u32::try_from(art.code_bytes().len()).map_err(|_| {
+            UcmCliError::fail(
+                E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED,
+                "fat size_bytes overflow",
+            )
+        })?;
+        build_syms.push(NpkgV3BuildSymbol {
+            name: fn_name,
+            exec_offset,
+            size_bytes,
+            stack_bound_bytes: 0,
+            isa_profile: profile,
+            spec_id: *spec_id.as_bytes(),
+            target_root: art.target_root(),
+            nld1_bytes: art.nld1_bytes(),
+        });
+        let key = (profile.as_str().to_string(), fn_name.to_string());
+        expected_statements.insert(key.clone(), art.expected_statement().clone());
+        symbol_bindings.insert(
+            key.clone(),
+            DeltaCodeBinding {
+                code_def: art.code_def().to_string(),
+                code_layout: art.code_layout(),
+                meaning_closure_blake3: art.meaning_closure_blake3(),
+            },
+        );
+        expected_symbol_spec_ids.insert(key, *spec_id.as_bytes());
+        isa_offsets.insert(
+            profile.as_str().to_string(),
+            (slice_start, art.code_bytes().len()),
+        );
+    }
+
+    let payload_bytes = build_nfat_payload_multi_isa(&nfat_slices);
+    let fat_npkg_bytes = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::FatMultiIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: *spec_id.as_bytes(),
+        contract_id: *contract_id.as_bytes(),
+        abi_id: *abi_id.as_bytes(),
+        metadata_bytes: b"noble-ucm-prove-multi-isa-fat-behavioral/v1",
+        exec_text_bytes: &exec_text,
+        payload_bytes: &payload_bytes,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &build_syms,
+    })
+    .map_err(|e| UcmCliError::fail(e.code, e.message))?;
+
+    let exec_text_blake3 = Blake3Hex32::of_bytes(&exec_text);
+    let artifact_blake3 = Blake3Hex32::of_bytes(&payload_bytes);
+    Ok(FatMultiIsaNpkgV3Bundle {
+        fat_npkg_bytes,
+        exec_text_blake3,
+        artifact_blake3,
+        expected_statements,
+        symbol_bindings,
+        expected_symbol_spec_ids,
+        isa_offsets,
+    })
+}
+
+fn try_multi_isa_behavioral_auto_prove(
+    inp: &ProveCliArgs,
+    binding: &TermBinding,
+    spec_id: &Blake3Hex32,
+    fn_name: &str,
+    rendered_nssa: &str,
+    artifact: &RegallocStoreWorldArtifact,
+    lean_olean_dir: Option<&Path>,
+) -> Result<VerifiedProveInputs, UcmCliError> {
+    let report = elaborate_multi_isa_behavioral_nld1(
+        rendered_nssa,
+        Some(&artifact.text_bytes),
+        lean_olean_dir,
+    )
+    .map_err(|e| UcmCliError::fail(e.code, e.message))?;
+    let base_pin_hex = Blake3Hex32::from_bytes(report.base_checkpoint().closure_blake3()).to_hex();
+    if base_pin_hex != PINNED_REL_EQUIV_MULTI_ISA_MEANING_BLAKE3 {
+        return Err(UcmCliError::fail(
+            "E_REL_EQUIV_BASE_PIN_MISMATCH",
+            format!(
+                "MultiIsa base checkpoint closure `{base_pin_hex}` != compiled-in pin \
+                 `{PINNED_REL_EQUIV_MULTI_ISA_MEANING_BLAKE3}`"
+            ),
+        ));
+    }
+
+    let (contract_id, abi_id) =
+        derive_auto_contract_and_abi_ids(spec_id, &binding.dag_root, &inp.isa_tag, 0);
+    let fat_bundle =
+        build_fat_three_isa_npkg_v3_from_report(fn_name, spec_id, &contract_id, &abi_id, &report)?;
+
+    let fat_policy = NpkgV3AdmissionPolicy {
+        base_checkpoint: report.base_checkpoint(),
+        expected_symbol_spec_ids: Some(&fat_bundle.expected_symbol_spec_ids),
+        expected_statements: &fat_bundle.expected_statements,
+        symbol_bindings: &fat_bundle.symbol_bindings,
+        limits: REL_EQUIV_KERNEL_LIMITS,
+    };
+    let fat_auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+        expected_spec_id: Some(*spec_id.as_bytes()),
+        expected_exec_text_blake3: Some(*fat_bundle.exec_text_blake3.as_bytes()),
+        expected_artifact_blake3: Some(*fat_bundle.artifact_blake3.as_bytes()),
+    };
+    let (_fat_embed_binding, fat_admitted) = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("noble-ucm-fat-gate17".to_string())
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                verify_npkg_v3_embed_admitted(&fat_bundle.fat_npkg_bytes, &fat_auth, &fat_policy)
+            })
+            .map_err(|e| {
+                UcmCliError::fail(
+                    E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED,
+                    format!("failed spawning 16 MiB fat Gate-17 thread: {e}"),
+                )
+            })?
+            .join()
+            .map_err(|_| {
+                UcmCliError::fail(
+                    E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED,
+                    "16 MiB fat Gate-17 replay thread panicked",
+                )
+            })?
+            .map_err(|e| UcmCliError::fail(e.code, e.message))
+    })?;
+    let fat_view = fat_admitted.view();
+    if !fat_view.admitted()
+        || !fat_view.spec_verified()
+        || !fat_view.code_bound()
+        || fat_view.replayed_symbol_count() != 3
+    {
+        return Err(UcmCliError::fail(
+            E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED,
+            format!(
+                "fat 3-ISA Gate-17 replay failed completeness check (admitted={}, \
+                 spec_verified={}, code_bound={}, replayed_symbol_count={})",
+                fat_view.admitted(),
+                fat_view.spec_verified(),
+                fat_view.code_bound(),
+                fat_view.replayed_symbol_count()
+            ),
+        ));
+    }
+
+    let x86_art = report
+        .artifacts()
+        .iter()
+        .find(|a| a.arch() == RelIsaArch::X86_64)
+        .ok_or_else(|| {
+            UcmCliError::fail(
+                E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED,
+                "missing x86_64 artifact in MultiIsaFatProofReport",
+            )
+        })?;
+    let x86_elf = build_wx_clean_elf64_multi_isa(62, x86_art.code_bytes());
+    let x86_size_u32 = u32::try_from(x86_art.code_bytes().len()).map_err(|_| {
+        UcmCliError::fail(
+            E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED,
+            "x86 code size overflow",
+        )
+    })?;
+    let x86_sym = NpkgV3BuildSymbol {
+        name: fn_name,
+        exec_offset: 0,
+        size_bytes: x86_size_u32,
+        stack_bound_bytes: 0,
+        isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
+        spec_id: *spec_id.as_bytes(),
+        target_root: x86_art.target_root(),
+        nld1_bytes: x86_art.nld1_bytes(),
+    };
+    let x86_npkg_bytes = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: *spec_id.as_bytes(),
+        contract_id: *contract_id.as_bytes(),
+        abi_id: *abi_id.as_bytes(),
+        metadata_bytes: b"noble-ucm-prove-multi-isa-x86-frontier/v1",
+        exec_text_bytes: x86_art.code_bytes(),
+        payload_bytes: &x86_elf,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &[x86_sym],
+    })
+    .map_err(|e| UcmCliError::fail(e.code, e.message))?;
+
+    let x86_key = (inp.isa_tag.clone(), fn_name.to_string());
+    let mut x86_stmts = BTreeMap::new();
+    x86_stmts.insert(x86_key.clone(), x86_art.expected_statement().clone());
+    let mut x86_bindings = BTreeMap::new();
+    x86_bindings.insert(
+        x86_key.clone(),
+        DeltaCodeBinding {
+            code_def: x86_art.code_def().to_string(),
+            code_layout: x86_art.code_layout(),
+            meaning_closure_blake3: x86_art.meaning_closure_blake3(),
+        },
+    );
+    let mut x86_spec_ids = BTreeMap::new();
+    x86_spec_ids.insert(x86_key, *spec_id.as_bytes());
+    let x86_policy = NpkgV3AdmissionPolicy {
+        base_checkpoint: report.base_checkpoint(),
+        expected_symbol_spec_ids: Some(&x86_spec_ids),
+        expected_statements: &x86_stmts,
+        symbol_bindings: &x86_bindings,
+        limits: REL_EQUIV_KERNEL_LIMITS,
+    };
+    let x86_auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+        expected_spec_id: Some(*spec_id.as_bytes()),
+        expected_exec_text_blake3: Some(*blake3::hash(x86_art.code_bytes()).as_bytes()),
+        expected_artifact_blake3: Some(*blake3::hash(&x86_elf).as_bytes()),
+    };
+    let (x86_embed_binding, x86_admitted) = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("noble-ucm-x86-gate17".to_string())
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                verify_npkg_v3_embed_admitted(&x86_npkg_bytes, &x86_auth, &x86_policy)
+            })
+            .map_err(|e| {
+                UcmCliError::fail(
+                    E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED,
+                    format!("failed spawning 16 MiB x86 Gate-17 thread: {e}"),
+                )
+            })?
+            .join()
+            .map_err(|_| {
+                UcmCliError::fail(
+                    E_NUCM_AUTO_PROOF_ADMITTED_REQUIRED,
+                    "16 MiB x86 Gate-17 replay thread panicked",
+                )
+            })?
+            .map_err(|e| UcmCliError::fail(e.code, e.message))
+    })?;
+    let pareto_payload = verify_admitted_candidate_matches_cli(
+        &x86_admitted,
+        &x86_embed_binding,
+        &LiveAdmitMatchCtx {
+            npkg_bytes: &x86_npkg_bytes,
+            spec_id,
+            abi_id: &abi_id,
+            isa_tag: &inp.isa_tag,
+            step_bound: x86_art.step_bound(),
+            stack_bytes: 0,
+            ct_level: inp.ct_level,
+            certified_steps_const: Some(x86_art.step_bound()),
+            auth_mode: LiveProveAuthMode::AutoKeylessBehavioralProof,
+        },
+    )?;
+
+    let fat_npkg_v3_blob = Blake3Hex32::of_bytes(&fat_bundle.fat_npkg_bytes);
+    let x86_npkg_v3_blob = Blake3Hex32::of_bytes(&x86_npkg_bytes);
+    let proof_bytes = x86_art.nld1_bytes().to_vec();
+    let proof_nld1_blob = Blake3Hex32::of_bytes(&proof_bytes);
+    let semantics_blake3 = Blake3Hex32::from_bytes(report.base_checkpoint().closure_blake3());
+    let profiles: Vec<String> = report
+        .isa_summaries()
+        .iter()
+        .map(|s| s.isa_profile().to_string())
+        .collect();
+    let archs: Vec<String> = report
+        .isa_summaries()
+        .iter()
+        .map(|s| s.arch().as_str().to_string())
+        .collect();
+    let replayed_count = fat_view.replayed_symbol_count();
+    let x86_code_bytes_len = x86_art.code_bytes().len();
+    let total_code_bytes: usize = report
+        .artifacts()
+        .iter()
+        .map(|a| a.code_bytes().len())
+        .sum();
+    let toolchain_pinned = report.toolchain_pinned();
+
+    Ok(VerifiedProveInputs {
+        spec_id: spec_id.clone(),
+        abi_id,
+        effective_checker_id: DEFAULT_UCM_PROVE_MULTI_ISA_CHECKER_ID.to_string(),
+        semantics_blake3,
+        npkg_bytes: fat_bundle.fat_npkg_bytes,
+        npkg_v3_blob: fat_npkg_v3_blob.clone(),
+        extra_cas_blobs: vec![(x86_npkg_v3_blob.clone(), x86_npkg_bytes)],
+        proof_bytes,
+        proof_nld1_blob,
+        cache_entry: None,
+        nanoda_stack_bytes: 0,
+        con_ron_verified: false,
+        leanchecker_verified: false,
+        pareto_payload,
+        auto_telemetry: Some(AutoProveTelemetry {
+            code_layout: ByteListLayout::FlatU8,
+            compiled_code_bytes: x86_code_bytes_len,
+            behavioral_proof_discharged: true,
+            step_bound: x86_art.step_bound(),
+            cert_kind: Some(BehavioralAutoCertKind::MultiIsaFat {
+                isa_count: 3,
+                archs,
+            }),
+            toolchain_pinned: Some(toolchain_pinned),
+            bytearray_ref_o1_verified: false,
+            bytearray_ref_cic_steps: None,
+            bytearray_ref_nld1_bytes_len: None,
+            multi_isa_verified: true,
+            multi_isa_fat_npkg_v3_blob: Some(fat_npkg_v3_blob),
+            pareto_x86_npkg_v3_blob: Some(x86_npkg_v3_blob),
+            compiled_x86_code_bytes: Some(x86_code_bytes_len),
+            compiled_fat_multi_isa_code_bytes: Some(total_code_bytes),
+            multi_isa_profiles: Some(profiles),
+            multi_isa_replayed_symbol_count: Some(replayed_count),
+            multi_isa_report: Some(report),
+        }),
+    })
 }
 
 fn try_behavioral_auto_prove(
@@ -3726,6 +4205,7 @@ fn try_behavioral_auto_prove(
         semantics_blake3,
         npkg_bytes,
         npkg_v3_blob,
+        extra_cas_blobs: Vec::new(),
         proof_bytes,
         proof_nld1_blob,
         cache_entry: None,
@@ -3743,6 +4223,14 @@ fn try_behavioral_auto_prove(
             bytearray_ref_o1_verified,
             bytearray_ref_cic_steps,
             bytearray_ref_nld1_bytes_len,
+            multi_isa_verified: false,
+            multi_isa_fat_npkg_v3_blob: None,
+            pareto_x86_npkg_v3_blob: None,
+            compiled_x86_code_bytes: None,
+            compiled_fat_multi_isa_code_bytes: None,
+            multi_isa_profiles: None,
+            multi_isa_replayed_symbol_count: None,
+            multi_isa_report: None,
         }),
     }))
 }
@@ -3752,6 +4240,7 @@ fn validate_auto_prove_artifacts(
     code_layout: ByteListLayout,
     require_proof_admitted: bool,
     bytearray_ref: bool,
+    multi_isa: bool,
     lean_olean_dir: Option<&Path>,
     binding: &TermBinding,
     reconstructed: &ReconstructedStoreWorldProg,
@@ -3759,6 +4248,18 @@ fn validate_auto_prove_artifacts(
 ) -> Result<VerifiedProveInputs, UcmCliError> {
     let spec_id = resolve_prove_spec_id(binding, inp.spec_id_opt.as_ref(), term_path)?;
     let (fn_name, rendered_nssa, artifact) = compile_term_for_auto_prove(reconstructed, term_path)?;
+
+    if multi_isa {
+        return try_multi_isa_behavioral_auto_prove(
+            inp,
+            binding,
+            &spec_id,
+            &fn_name,
+            &rendered_nssa,
+            &artifact,
+            lean_olean_dir,
+        );
+    }
 
     match try_behavioral_auto_prove(
         inp,
@@ -3825,6 +4326,7 @@ fn validate_auto_prove_artifacts(
             semantics_blake3,
             npkg_bytes: prep.npkg_bytes,
             npkg_v3_blob,
+            extra_cas_blobs: Vec::new(),
             proof_bytes: prep.proof_bytes,
             proof_nld1_blob,
             cache_entry: None,
@@ -3842,6 +4344,14 @@ fn validate_auto_prove_artifacts(
                 bytearray_ref_o1_verified: true,
                 bytearray_ref_cic_steps: Some(replay_steps),
                 bytearray_ref_nld1_bytes_len: Some(nld1_len),
+                multi_isa_verified: false,
+                multi_isa_fat_npkg_v3_blob: None,
+                pareto_x86_npkg_v3_blob: None,
+                compiled_x86_code_bytes: None,
+                compiled_fat_multi_isa_code_bytes: None,
+                multi_isa_profiles: None,
+                multi_isa_replayed_symbol_count: None,
+                multi_isa_report: None,
             }),
         });
     }
@@ -3865,8 +4375,13 @@ fn validate_auto_prove_artifacts(
         fn_name,
         &artifact,
     )?;
-    let parsed_policy =
-        build_auto_policy_for_symbol(&inp.isa_tag, &prep.fn_name, &spec_id, synth_layout, base_env);
+    let parsed_policy = build_auto_policy_for_symbol(
+        &inp.isa_tag,
+        &prep.fn_name,
+        &spec_id,
+        synth_layout,
+        base_env,
+    );
     let semantics_blake3 = Blake3Hex32::from_bytes(base_env.checkpoint.closure_blake3());
     let npkg_v3_blob = Blake3Hex32::of_bytes(&prep.npkg_bytes);
     let proof_nld1_blob = Blake3Hex32::of_bytes(&prep.proof_bytes);
@@ -3882,6 +4397,7 @@ fn validate_auto_prove_artifacts(
         semantics_blake3,
         npkg_bytes: prep.npkg_bytes,
         npkg_v3_blob,
+        extra_cas_blobs: Vec::new(),
         proof_bytes: prep.proof_bytes,
         proof_nld1_blob,
         cache_entry: None,
@@ -3899,6 +4415,14 @@ fn validate_auto_prove_artifacts(
             bytearray_ref_o1_verified: false,
             bytearray_ref_cic_steps: None,
             bytearray_ref_nld1_bytes_len: None,
+            multi_isa_verified: false,
+            multi_isa_fat_npkg_v3_blob: None,
+            pareto_x86_npkg_v3_blob: None,
+            compiled_x86_code_bytes: None,
+            compiled_fat_multi_isa_code_bytes: None,
+            multi_isa_profiles: None,
+            multi_isa_replayed_symbol_count: None,
+            multi_isa_report: None,
         }),
     })
 }
@@ -4140,6 +4664,7 @@ fn validate_manual_prove_artifacts(
         semantics_blake3: raw.semantics_blake3,
         npkg_bytes: raw.npkg_bytes,
         npkg_v3_blob: raw.npkg_v3_blob,
+        extra_cas_blobs: Vec::new(),
         proof_bytes: raw.proof_bytes,
         proof_nld1_blob: raw.proof_nld1_blob,
         cache_entry: Some(cache_entry),
@@ -4165,12 +4690,14 @@ fn validate_prove_artifacts(
             code_layout,
             require_proof_admitted,
             bytearray_ref,
+            multi_isa,
             lean_olean_dir,
         } => validate_auto_prove_artifacts(
             inp,
             *code_layout,
             *require_proof_admitted,
             *bytearray_ref,
+            *multi_isa,
             lean_olean_dir.as_deref(),
             binding,
             reconstructed,
@@ -4368,6 +4895,11 @@ fn stage_prove_cas_blobs(
     sharded
         .put_blob_verified(&verified.npkg_v3_blob, &verified.npkg_bytes)
         .map_err(map_prove_test_store_err)?;
+    for (extra_hash, extra_bytes) in &verified.extra_cas_blobs {
+        sharded
+            .put_blob_verified(extra_hash, extra_bytes)
+            .map_err(map_prove_test_store_err)?;
+    }
     sharded
         .put_blob_verified(&verified.proof_nld1_blob, &verified.proof_bytes)
         .map_err(map_prove_test_store_err)?;
@@ -4797,6 +5329,63 @@ fn emit_prove_report(data: &ProveReportData<'_>) -> Result<(), UcmCliError> {
             "bytearray_ref_nld1_bytes_len".to_string(),
             json!(bytearray_ref_nld1_bytes_len),
         );
+        let multi_isa_verified = data
+            .auto_telemetry
+            .as_ref()
+            .is_some_and(|t| t.multi_isa_verified);
+        let multi_isa_fat_npkg_v3_blob = data
+            .auto_telemetry
+            .as_ref()
+            .and_then(|t| t.multi_isa_fat_npkg_v3_blob.as_ref())
+            .map(Blake3Hex32::to_hex);
+        let pareto_x86_npkg_v3_blob = data
+            .auto_telemetry
+            .as_ref()
+            .and_then(|t| t.pareto_x86_npkg_v3_blob.as_ref())
+            .map(Blake3Hex32::to_hex);
+        let compiled_x86_code_bytes = data
+            .auto_telemetry
+            .as_ref()
+            .and_then(|t| t.compiled_x86_code_bytes);
+        let compiled_fat_multi_isa_code_bytes = data
+            .auto_telemetry
+            .as_ref()
+            .and_then(|t| t.compiled_fat_multi_isa_code_bytes);
+        let multi_isa_profiles = data
+            .auto_telemetry
+            .as_ref()
+            .and_then(|t| t.multi_isa_profiles.as_ref());
+        let multi_isa_replayed_symbol_count = data
+            .auto_telemetry
+            .as_ref()
+            .and_then(|t| t.multi_isa_replayed_symbol_count);
+        let multi_isa_report = data
+            .auto_telemetry
+            .as_ref()
+            .and_then(|t| t.multi_isa_report.as_ref());
+        obj.insert("multi_isa_verified".to_string(), json!(multi_isa_verified));
+        obj.insert(
+            "multi_isa_fat_npkg_v3_blob".to_string(),
+            json!(multi_isa_fat_npkg_v3_blob),
+        );
+        obj.insert(
+            "pareto_x86_npkg_v3_blob".to_string(),
+            json!(pareto_x86_npkg_v3_blob),
+        );
+        obj.insert(
+            "compiled_x86_code_bytes".to_string(),
+            json!(compiled_x86_code_bytes),
+        );
+        obj.insert(
+            "compiled_fat_multi_isa_code_bytes".to_string(),
+            json!(compiled_fat_multi_isa_code_bytes),
+        );
+        obj.insert("multi_isa_profiles".to_string(), json!(multi_isa_profiles));
+        obj.insert(
+            "multi_isa_replayed_symbol_count".to_string(),
+            json!(multi_isa_replayed_symbol_count),
+        );
+        obj.insert("multi_isa_report".to_string(), json!(multi_isa_report));
     }
     let cache_root_row = data
         .tx

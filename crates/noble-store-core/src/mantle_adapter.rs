@@ -31,6 +31,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use noble_verify_core::npkg_core::{
@@ -57,22 +59,26 @@ use crate::fs_slot::{
 use crate::local_disk::{ensure_hardened_dir, reject_symlink_dest, write_file_atomic_nofollow};
 use crate::mantle_compat::{
     decode_mantle_json, encode_mantle_json, mantle_castore_root_name, mantle_output_root_name,
-    parse_mantle_castore_root_name, parse_mantle_output_root_name, parse_mantle_trust_policy_bytes,
+    parse_mantle_castore_root_name, parse_mantle_output_root_name, parse_mantle_prov_v1_structural,
+    parse_mantle_store_entry_path, parse_mantle_trust_policy_bytes,
     plan_casita_publication_batches, reassemble_castore_chunks, reject_control_chars,
-    split_into_castore_chunks_with_kind, validate_mantle_store_identity,
-    validate_single_atomic_batch, MantleActiveSlotMetadata, MantleCastoreIndexEntry,
-    MantleCastoreNode, MantleChunkedBlobManifest, MantleCrunchBridgeExport, MantleDiscoveryPort,
-    MantleDiscoveryView, MantleError, MantleIdentityValidationDecision, MantleJsonCodec,
-    MantleOutputLookup, MantleOutputPathInfo, MantlePayloadKind, MantleRecipeCachePointer,
+    split_into_castore_chunks_with_kind, validate_mantle_package_name,
+    validate_mantle_store_identity, validate_single_atomic_batch, MantleActiveSlotMetadata,
+    MantleCastoreIndexEntry, MantleCastoreNode, MantleChunkedBlobManifest,
+    MantleCrunchBridgeExport, MantleDiscoveryPort, MantleDiscoveryView, MantleError,
+    MantleIdentityValidationDecision, MantleJsonCodec, MantleOutputLookup, MantleOutputPathInfo,
+    MantlePayloadKind, MantleProvV1StructuralRecord, MantleRecipeCachePointer,
     MantleRetentionInterest, MantleRetentionPort, MantleRootChange, MantleRootRegistry,
     MantleStoreBackend, MantleStoreIdentityRecord, MantleTrustPolicy, DEFAULT_CASTORE_CHUNK_BYTES,
     MANTLE_CASTORE_ROOT_PREFIX, MANTLE_INTEREST_SCHEMA_VERSION, MANTLE_MAX_TRUST_FILE_BYTES,
-    MANTLE_OUTPUT_ROOT_PREFIX, MANTLE_RECIPE_CACHE_POINTER_SCHEMA, MANTLE_RETENTION_INTERESTS_DIR,
+    MANTLE_NATIVE_STORE_PREFIX, MANTLE_OUTPUT_ROOT_PREFIX, MANTLE_PROV_V1_ENCODED_LEN,
+    MANTLE_RECIPE_CACHE_POINTER_SCHEMA, MANTLE_RETENTION_INTERESTS_DIR,
     MANTLE_STORE_IDENTITY_FILE_NAME, MANTLE_TRUST_FILE_NAME, MAX_ACTIVE_SLOT_META_BYTES,
     MAX_BRIDGE_EXPORT_ROOTS, MAX_BRIDGE_EXPORT_SLOTS, MAX_CASTORE_NODE_BYTES,
     MAX_MANTLE_IDENTITY_BYTES, MAX_RECIPE_CACHE_POINTER_BYTES, MAX_RETENTION_INTEREST_BYTES,
     MAX_RETENTION_OWNER_BYTES, MAX_RETENTION_PINNED_ROOTS,
 };
+use crate::merkle_world::NPKG_V3_MAGIC;
 use crate::storage_port::{
     check_bundle_max_bytes, verify_blob_digest, ContractStoreEntry, SlotStoragePort, StoreError,
 };
@@ -3129,4 +3135,689 @@ impl SlotStoragePort for MantleFsStore {
         self.active_slots.insert(abi_id, slot);
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Native `/mantle/store` Entry Resolution & Content-Addressed `.npkg` v3 Publish
+// ---------------------------------------------------------------------------
+
+/// Canonical schema tag for `mantle-pathinfo.json` inside published `.npkg` v3 Mantle entries.
+pub const MANTLE_NPKG_V3_PATHINFO_SCHEMA: &str = "noble-mantle-npkg-v3-pathinfo/v1";
+/// Canonical `.npkg` v3 artifact filename inside a published Mantle store entry directory.
+pub const MANTLE_NPKG_V3_ARTIFACT_FILE: &str = "artifact.npkg";
+/// Canonical metadata filename inside a published Mantle store entry directory.
+pub const MANTLE_NPKG_V3_PATHINFO_FILE: &str = "mantle-pathinfo.json";
+/// Canonical optional `MANTLEPROV01` sidecar filename inside a published Mantle store entry.
+pub const MANTLE_NPKG_V3_PROVENANCE_FILE: &str = "artifact.npkg.mantleprov01";
+
+const MAX_HOST_MANTLE_STORE_SCAN: usize = 262_144;
+const MAX_PUBLISHED_NPKG_PATHINFO_BYTES: usize = 16 * 1024;
+const MAX_PUBLISHED_NPKG_DIR_ENTRIES: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MantleNpkgV3PathInfo {
+    schema: String,
+    entry_name: String,
+    package_name: String,
+    npkg_blake3: String,
+    npkg_bytes: u64,
+    has_provenance: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provenance_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provenance_hw_root: Option<String>,
+}
+
+/// Sealed witness proving a `.npkg` v3 artifact (and optional `MANTLEPROV01` sidecar) was
+/// atomically published to or re-verified from a symlink-free content-addressed Mantle store
+/// directory `<store_root>/<blake3_hex[..32]>-<pkg_name>`.
+///
+/// SECURITY BOUNDARY (Noble Never-Regress #1/#16/#19/#20):
+/// Strictly a content-addressed `.npkg` v3 storage integrity witness — NEVER grants Noble
+/// execution admission (`NpkgV3Admitted` / `SealPermit` required for RX sealing).
+///
+/// ```compile_fail,E0451
+/// use std::path::PathBuf;
+/// use noble_store_core::core::Blake3Hex32;
+/// use noble_store_core::mantle_adapter::MantlePublishedNpkgV3;
+/// let _forged = MantlePublishedNpkgV3 {
+///     entry_dir: PathBuf::from("/mantle/store/00000000000000000000000000000000-evil"),
+///     entry_name: String::from("00000000000000000000000000000000-evil"),
+///     package_name: String::from("evil"),
+///     npkg_blake3: Blake3Hex32::from_bytes([0u8; 32]),
+///     npkg_byte_len: 8,
+///     provenance: None,
+/// };
+/// ```
+///
+/// ```compile_fail,E0616
+/// use noble_store_core::mantle_adapter::MantlePublishedNpkgV3;
+/// fn leak(p: MantlePublishedNpkgV3) -> String {
+///     p.entry_name
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MantlePublishedNpkgV3 {
+    entry_dir: PathBuf,
+    entry_name: String,
+    package_name: String,
+    npkg_blake3: Blake3Hex32,
+    npkg_byte_len: u64,
+    provenance: Option<MantleProvV1StructuralRecord>,
+}
+
+impl MantlePublishedNpkgV3 {
+    /// Filesystem path to the published content-addressed store entry directory.
+    #[must_use]
+    pub fn entry_dir(&self) -> &Path {
+        &self.entry_dir
+    }
+
+    /// Canonical `<blake3_hex[..32]>-<pkg_name>` directory basename.
+    #[must_use]
+    pub fn entry_name(&self) -> &str {
+        &self.entry_name
+    }
+
+    /// Validated package name component.
+    #[must_use]
+    pub fn package_name(&self) -> &str {
+        &self.package_name
+    }
+
+    /// Verified full 32-byte BLAKE3 digest of `artifact.npkg`.
+    #[must_use]
+    pub const fn npkg_blake3(&self) -> &Blake3Hex32 {
+        &self.npkg_blake3
+    }
+
+    /// Verified exact byte length of `artifact.npkg`.
+    #[must_use]
+    pub const fn npkg_byte_len(&self) -> u64 {
+        self.npkg_byte_len
+    }
+
+    /// Optional `MANTLEPROV01` sidecar record bound to `npkg_blake3`
+    /// (structural + artifact-digest binding only; Ed25519 signature NOT verified).
+    #[must_use]
+    pub fn provenance(&self) -> Option<&MantleProvV1StructuralRecord> {
+        self.provenance.as_ref()
+    }
+
+    /// Canonical `/mantle/store/<blake3_hex[..32]>-<pkg_name>` logical path string.
+    #[must_use]
+    pub fn canonical_store_path(&self) -> String {
+        format!("{MANTLE_NATIVE_STORE_PREFIX}{}", self.entry_name)
+    }
+}
+
+fn ensure_dir_owner_only_mode(meta: &fs::Metadata, path: &Path) -> Result<(), MantleError> {
+    #[cfg(unix)]
+    {
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(MantleError::StorePathInvalid(format!(
+                "directory `{}` has insecure permissions 0o{:o} (group/other bits must be 0, require 0o700)",
+                path.display(),
+                mode
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (meta, path);
+    }
+    Ok(())
+}
+
+fn ensure_private_0700_dir(dir: &Path) -> Result<PathBuf, MantleError> {
+    let resolved =
+        resolve_out_dir_path(dir).map_err(|err| MantleError::StorePathInvalid(err.to_string()))?;
+    reject_symlink_in_path(&resolved, true)
+        .map_err(|err| MantleError::StorePathInvalid(err.to_string()))?;
+    match fs::symlink_metadata(&resolved) {
+        Ok(meta) => {
+            ensure_non_symlink_directory(
+                &meta,
+                || {
+                    format!(
+                        "store directory `{}` must be a regular non-symlink directory",
+                        resolved.display()
+                    )
+                },
+                MantleError::StorePathInvalid,
+            )?;
+            ensure_dir_owner_only_mode(&meta, &resolved)?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            builder.mode(0o700);
+            builder.create(&resolved).map_err(|e| {
+                MantleError::StorePathInvalid(format!("create dir `{}`: {e}", resolved.display()))
+            })?;
+            #[cfg(unix)]
+            fs::set_permissions(&resolved, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                MantleError::StorePathInvalid(format!("chmod 0700 `{}`: {e}", resolved.display()))
+            })?;
+            let created_meta = fs::symlink_metadata(&resolved).map_err(|e| {
+                MantleError::StorePathInvalid(format!(
+                    "stat created dir `{}`: {e}",
+                    resolved.display()
+                ))
+            })?;
+            ensure_non_symlink_directory(
+                &created_meta,
+                || {
+                    format!(
+                        "created store directory `{}` must be a regular non-symlink directory",
+                        resolved.display()
+                    )
+                },
+                MantleError::StorePathInvalid,
+            )?;
+            ensure_dir_owner_only_mode(&created_meta, &resolved)?;
+        }
+        Err(err) => {
+            return Err(MantleError::StorePathInvalid(format!(
+                "stat store directory `{}`: {err}",
+                resolved.display()
+            )));
+        }
+    }
+    verify_existing_dir_no_symlinks(&resolved)
+        .map_err(|err| MantleError::StorePathInvalid(err.to_string()))?;
+    Ok(resolved)
+}
+
+/// Storage-layer `.npkg` v3 magic + size framing guard ONLY (NOT cryptographic `.npkg` v3 proof
+/// admission; use `noble_verify_core::npkg_v3_core::verify_npkg_v3_and_admit` for execution
+/// admission and RX sealing).
+fn validate_npkg_v3_magic_and_len(npkg_bytes: &[u8]) -> Result<u64, MantleError> {
+    if npkg_bytes.len() < NPKG_V3_MAGIC.len() {
+        return Err(MantleError::CasitaEnvelopeInvalid(format!(
+            ".npkg v3 artifact truncated ({} < {} bytes)",
+            npkg_bytes.len(),
+            NPKG_V3_MAGIC.len()
+        )));
+    }
+    if npkg_bytes.len() > MAX_BUNDLE_BYTES {
+        return Err(MantleError::CasitaEnvelopeInvalid(format!(
+            ".npkg v3 artifact size {} exceeds maximum {MAX_BUNDLE_BYTES}",
+            npkg_bytes.len()
+        )));
+    }
+    if npkg_bytes[0..8] != NPKG_V3_MAGIC {
+        return Err(MantleError::CasitaEnvelopeInvalid(
+            "non-.npkg-v3 executable container rejected fail-closed (Gate 21: NPKG\\x03\\x00\\x00\\x00 only)".to_string(),
+        ));
+    }
+    u64::try_from(npkg_bytes.len()).map_err(|_| {
+        MantleError::CasitaEnvelopeInvalid(".npkg v3 artifact length exceeds u64".to_string())
+    })
+}
+
+fn is_excluded_mantle_store_suffix(name: &str) -> bool {
+    name.ends_with(".drv")
+        || name.ends_with("-doc")
+        || name.ends_with("-man")
+        || name.ends_with("-nls")
+}
+
+fn matches_mantle_name_prefix(pkg_name: &str, name_prefix: &str) -> bool {
+    if pkg_name == name_prefix {
+        return true;
+    }
+    let Some(rest) = pkg_name.strip_prefix(name_prefix) else {
+        return false;
+    };
+    rest.starts_with('-') || rest.starts_with('.')
+}
+
+/// Scan `store_root` (e.g., `/mantle/store` or a user Mantle store) cleanly with
+/// `symlink_metadata`, rejecting symlinks & path traversal, excluding `.drv`/`-doc`/`-man`/`-nls`,
+/// and preferring exact package-name matches before prefix matches.
+pub fn resolve_host_mantle_store_entry(
+    store_root: &Path,
+    name_prefix: &str,
+) -> Result<Option<PathBuf>, MantleError> {
+    validate_mantle_package_name(name_prefix)?;
+    let resolved_root = resolve_out_dir_path(store_root)
+        .map_err(|err| MantleError::StorePathInvalid(err.to_string()))?;
+    reject_symlink_in_path(&resolved_root, true)
+        .map_err(|err| MantleError::StorePathInvalid(err.to_string()))?;
+
+    let root_meta = match fs::symlink_metadata(&resolved_root) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(MantleError::StorePathInvalid(format!(
+                "stat store_root `{}`: {err}",
+                resolved_root.display()
+            )));
+        }
+    };
+    ensure_non_symlink_directory(
+        &root_meta,
+        || {
+            format!(
+                "store_root `{}` must be a regular non-symlink directory",
+                resolved_root.display()
+            )
+        },
+        MantleError::StorePathInvalid,
+    )?;
+
+    let read_dir = fs::read_dir(&resolved_root).map_err(|err| {
+        MantleError::StorePathInvalid(format!(
+            "read_dir store_root `{}`: {err}",
+            resolved_root.display()
+        ))
+    })?;
+
+    let mut matches: Vec<(bool, usize, String, PathBuf)> = Vec::new();
+    let mut scanned = 0usize;
+    for entry_res in read_dir {
+        if scanned >= MAX_HOST_MANTLE_STORE_SCAN {
+            return Err(MantleError::StorePathInvalid(format!(
+                "store_root `{}` exceeds scan limit {MAX_HOST_MANTLE_STORE_SCAN}",
+                resolved_root.display()
+            )));
+        }
+        scanned += 1;
+        let entry = entry_res.map_err(|err| {
+            MantleError::StorePathInvalid(format!(
+                "readdir entry in `{}`: {err}",
+                resolved_root.display()
+            ))
+        })?;
+        let name_os = entry.file_name();
+        let Some(file_name) = name_os.to_str() else {
+            continue;
+        };
+        if file_name.starts_with('.') || is_excluded_mantle_store_suffix(file_name) {
+            continue;
+        }
+        let logical = format!("{MANTLE_NATIVE_STORE_PREFIX}{file_name}");
+        let Ok(parsed) = parse_mantle_store_entry_path(&logical) else {
+            continue;
+        };
+        let pkg_name = parsed.package_name();
+        if !matches_mantle_name_prefix(pkg_name, name_prefix) {
+            continue;
+        }
+        let candidate_path = resolved_root.join(file_name);
+        let meta = fs::symlink_metadata(&candidate_path).map_err(|err| {
+            MantleError::StorePathInvalid(format!(
+                "stat candidate `{}`: {err}",
+                candidate_path.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(MantleError::StorePathInvalid(format!(
+                "matching store entry `{}` is a symlink (rejected fail-closed)",
+                candidate_path.display()
+            )));
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        matches.push((
+            pkg_name != name_prefix,
+            pkg_name.len(),
+            file_name.to_string(),
+            candidate_path,
+        ));
+    }
+
+    matches.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    Ok(matches.into_iter().next().map(|(_, _, _, p)| p))
+}
+
+/// Atomically publish a `.npkg` v3 artifact (and optional verified `MANTLEPROV01` sidecar) into
+/// `<store_root>/<blake3_hex[..32]>-<pkg_name>` inside a `0o700` directory with `O_NOFOLLOW`
+/// and symlink rejection.
+pub fn publish_npkg_v3_to_mantle_store(
+    store_root: &Path,
+    pkg_name: &str,
+    npkg_bytes: &[u8],
+    prov_bytes: Option<&[u8]>,
+) -> Result<MantlePublishedNpkgV3, MantleError> {
+    validate_mantle_package_name(pkg_name)?;
+    let npkg_byte_len = validate_npkg_v3_magic_and_len(npkg_bytes)?;
+    let npkg_blake3 = Blake3Hex32::of_bytes(npkg_bytes);
+    let verified_prov = match prov_bytes {
+        Some(raw) => Some(parse_mantle_prov_v1_structural(
+            raw,
+            npkg_blake3.as_bytes(),
+        )?),
+        None => None,
+    };
+
+    let resolved_root = ensure_private_0700_dir(store_root)?;
+    let npkg_hex = npkg_blake3.to_hex();
+    let entry_name = format!("{}-{pkg_name}", &npkg_hex[..32]);
+    let logical = format!("{MANTLE_NATIVE_STORE_PREFIX}{entry_name}");
+    let _ = parse_mantle_store_entry_path(&logical)?;
+    let entry_dir = resolved_root.join(&entry_name);
+
+    let pathinfo = MantleNpkgV3PathInfo {
+        schema: MANTLE_NPKG_V3_PATHINFO_SCHEMA.to_string(),
+        entry_name: entry_name.clone(),
+        package_name: pkg_name.to_string(),
+        npkg_blake3: npkg_hex,
+        npkg_bytes: npkg_byte_len,
+        has_provenance: verified_prov.is_some(),
+        provenance_blake3: verified_prov.as_ref().map(|p| p.record_blake3().to_hex()),
+        provenance_hw_root: verified_prov
+            .as_ref()
+            .map(|p| p.hw_root_of_trust().as_str().to_string()),
+    };
+    let pathinfo_bytes = serde_json::to_vec_pretty(&pathinfo).map_err(|err| {
+        MantleError::CasitaEnvelopeInvalid(format!(
+            "serialize {MANTLE_NPKG_V3_PATHINFO_FILE}: {err}"
+        ))
+    })?;
+    if pathinfo_bytes.len() > MAX_PUBLISHED_NPKG_PATHINFO_BYTES {
+        return Err(MantleError::CasitaEnvelopeInvalid(format!(
+            "{MANTLE_NPKG_V3_PATHINFO_FILE} size {} exceeds max {MAX_PUBLISHED_NPKG_PATHINFO_BYTES}",
+            pathinfo_bytes.len()
+        )));
+    }
+
+    if fs::symlink_metadata(&entry_dir).is_ok() {
+        let existing = verify_published_mantle_npkg_v3(&entry_dir, npkg_blake3.as_bytes())?;
+        if existing.provenance != verified_prov {
+            return Err(MantleError::CasitaRootConflict(format!(
+                "existing Mantle entry `{entry_name}` has differing provenance sidecar"
+            )));
+        }
+        return Ok(existing);
+    }
+
+    let seq = next_atomic_write_seq();
+    let tmp_dir = resolved_root.join(format!(".tmp.npkgv3.{}.{seq}", std::process::id()));
+    fs::create_dir(&tmp_dir).map_err(|err| {
+        MantleError::CasitaEnvelopeInvalid(format!(
+            "create staging dir `{}`: {err}",
+            tmp_dir.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    if let Err(err) = fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o700)) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(MantleError::CasitaEnvelopeInvalid(format!(
+            "chmod 0700 staging dir `{}`: {err}",
+            tmp_dir.display()
+        )));
+    }
+
+    let stage_res: Result<(), MantleError> = (|| {
+        write_new_nofollow_temp_mode(
+            &tmp_dir.join(MANTLE_NPKG_V3_ARTIFACT_FILE),
+            npkg_bytes,
+            Some(0o600),
+        )
+        .map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!(
+                "stage `{MANTLE_NPKG_V3_ARTIFACT_FILE}`: {err}"
+            ))
+        })?;
+        write_new_nofollow_temp_mode(
+            &tmp_dir.join(MANTLE_NPKG_V3_PATHINFO_FILE),
+            &pathinfo_bytes,
+            Some(0o600),
+        )
+        .map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!(
+                "stage `{MANTLE_NPKG_V3_PATHINFO_FILE}`: {err}"
+            ))
+        })?;
+        if let Some(raw_prov) = prov_bytes {
+            write_new_nofollow_temp_mode(
+                &tmp_dir.join(MANTLE_NPKG_V3_PROVENANCE_FILE),
+                raw_prov,
+                Some(0o600),
+            )
+            .map_err(|err| {
+                MantleError::CasitaEnvelopeInvalid(format!(
+                    "stage `{MANTLE_NPKG_V3_PROVENANCE_FILE}`: {err}"
+                ))
+            })?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = stage_res {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(err);
+    }
+
+    if let Err(rename_err) = fs::rename(&tmp_dir, &entry_dir) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        if fs::symlink_metadata(&entry_dir).is_ok() {
+            let existing = verify_published_mantle_npkg_v3(&entry_dir, npkg_blake3.as_bytes())?;
+            if existing.provenance != verified_prov {
+                return Err(MantleError::CasitaRootConflict(format!(
+                    "concurrent Mantle entry `{entry_name}` has differing provenance sidecar"
+                )));
+            }
+            return Ok(existing);
+        }
+        return Err(MantleError::CasitaEnvelopeInvalid(format!(
+            "publish Mantle entry `{entry_name}`: {rename_err}"
+        )));
+    }
+
+    let verified = verify_published_mantle_npkg_v3(&entry_dir, npkg_blake3.as_bytes())?;
+    if verified.provenance != verified_prov {
+        return Err(MantleError::CasitaRootConflict(format!(
+            "published Mantle entry `{entry_name}` provenance sidecar drifted after publish"
+        )));
+    }
+    Ok(verified)
+}
+
+/// Re-read and verify a published Mantle `.npkg` v3 store entry directory with `O_NOFOLLOW`,
+/// checking directory `0o700` owner-only permissions, hash prefix == `expected_npkg_blake3[..32]`,
+/// `.npkg` v3 magic, exact `artifact.npkg` BLAKE3 match, canonical `mantle-pathinfo.json`, and
+/// optional `MANTLEPROV01` structural sidecar (rejecting any 1-bit tamper, unexpected file, or
+/// symlink swap fail-closed).
+pub fn verify_published_mantle_npkg_v3(
+    entry_dir: &Path,
+    expected_npkg_blake3: &[u8; 32],
+) -> Result<MantlePublishedNpkgV3, MantleError> {
+    let resolved_dir = resolve_out_dir_path(entry_dir)
+        .map_err(|err| MantleError::StorePathInvalid(err.to_string()))?;
+    reject_symlink_in_path(&resolved_dir, false)
+        .map_err(|err| MantleError::StorePathInvalid(err.to_string()))?;
+    let dir_meta = fs::symlink_metadata(&resolved_dir).map_err(|err| {
+        MantleError::StorePathInvalid(format!("stat `{}`: {err}", resolved_dir.display()))
+    })?;
+    ensure_non_symlink_directory(
+        &dir_meta,
+        || {
+            format!(
+                "published Mantle entry `{}` must be a regular non-symlink directory",
+                resolved_dir.display()
+            )
+        },
+        MantleError::StorePathInvalid,
+    )?;
+    ensure_dir_owner_only_mode(&dir_meta, &resolved_dir)?;
+
+    let entry_name = resolved_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            MantleError::StorePathInvalid(format!(
+                "published Mantle entry `{}` has missing or non-UTF8 basename",
+                resolved_dir.display()
+            ))
+        })?
+        .to_string();
+    let parsed_path =
+        parse_mantle_store_entry_path(&format!("{MANTLE_NATIVE_STORE_PREFIX}{entry_name}"))?;
+    let expected_digest = Blake3Hex32::from_bytes(*expected_npkg_blake3);
+    let expected_hex = expected_digest.to_hex();
+    if parsed_path.hash_tag() != &expected_hex[..32] {
+        return Err(MantleError::StorePathInvalid(format!(
+            "entry dir `{entry_name}` hash prefix `{}` != expected `{}`",
+            parsed_path.hash_tag(),
+            &expected_hex[..32]
+        )));
+    }
+
+    let mut observed_files: BTreeSet<String> = BTreeSet::new();
+    let read_dir = fs::read_dir(&resolved_dir).map_err(|err| {
+        MantleError::CasitaEnvelopeInvalid(format!("read_dir `{}`: {err}", resolved_dir.display()))
+    })?;
+    for entry_res in read_dir {
+        if observed_files.len() >= MAX_PUBLISHED_NPKG_DIR_ENTRIES {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "published entry `{entry_name}` has too many directory entries"
+            )));
+        }
+        let ent = entry_res.map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("readdir `{entry_name}`: {err}"))
+        })?;
+        let fname = ent
+            .file_name()
+            .to_str()
+            .map(ToString::to_string)
+            .ok_or_else(|| {
+                MantleError::CasitaEnvelopeInvalid(format!(
+                    "non-UTF8 filename inside published entry `{entry_name}`"
+                ))
+            })?;
+        let allowed = fname == MANTLE_NPKG_V3_ARTIFACT_FILE
+            || fname == MANTLE_NPKG_V3_PATHINFO_FILE
+            || fname == MANTLE_NPKG_V3_PROVENANCE_FILE;
+        if !allowed {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "unexpected entry `{fname}` inside published Mantle entry `{entry_name}`"
+            )));
+        }
+        let fmeta = fs::symlink_metadata(ent.path()).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("stat `{entry_name}/{fname}`: {err}"))
+        })?;
+        ensure_non_symlink_regular_file(
+            &fmeta,
+            &format!("`{entry_name}/{fname}`"),
+            MantleError::CasitaEnvelopeInvalid,
+        )?;
+        observed_files.insert(fname);
+    }
+
+    if !observed_files.contains(MANTLE_NPKG_V3_ARTIFACT_FILE)
+        || !observed_files.contains(MANTLE_NPKG_V3_PATHINFO_FILE)
+    {
+        return Err(MantleError::CasitaEnvelopeInvalid(format!(
+            "published entry `{entry_name}` missing required `{MANTLE_NPKG_V3_ARTIFACT_FILE}` or `{MANTLE_NPKG_V3_PATHINFO_FILE}`"
+        )));
+    }
+
+    let artifact_path = resolved_dir.join(MANTLE_NPKG_V3_ARTIFACT_FILE);
+    let npkg_bytes = read_regular_file_mapped(
+        &artifact_path,
+        MAX_BUNDLE_BYTES,
+        MANTLE_NPKG_V3_ARTIFACT_FILE,
+        MantleError::CasitaEnvelopeInvalid,
+    )?;
+    let npkg_byte_len = validate_npkg_v3_magic_and_len(&npkg_bytes)?;
+    let actual_digest = Blake3Hex32::of_bytes(&npkg_bytes);
+    if actual_digest != expected_digest {
+        return Err(MantleError::CasitaEnvelopeInvalid(format!(
+            "published `{entry_name}/{MANTLE_NPKG_V3_ARTIFACT_FILE}` BLAKE3 `{}` != expected `{expected_hex}`",
+            actual_digest.to_hex()
+        )));
+    }
+
+    let pathinfo_path = resolved_dir.join(MANTLE_NPKG_V3_PATHINFO_FILE);
+    let pathinfo_raw = read_regular_file_mapped(
+        &pathinfo_path,
+        MAX_PUBLISHED_NPKG_PATHINFO_BYTES,
+        MANTLE_NPKG_V3_PATHINFO_FILE,
+        MantleError::CasitaEnvelopeInvalid,
+    )?;
+    reject_duplicate_json_keys(&pathinfo_raw)
+        .map_err(|err| MantleError::CasitaEnvelopeInvalid(err.to_string()))?;
+    let pathinfo: MantleNpkgV3PathInfo = serde_json::from_slice(&pathinfo_raw).map_err(|err| {
+        MantleError::CasitaEnvelopeInvalid(format!("parse `{MANTLE_NPKG_V3_PATHINFO_FILE}`: {err}"))
+    })?;
+    let MantleNpkgV3PathInfo {
+        schema,
+        entry_name: pi_entry_name,
+        package_name: pi_pkg_name,
+        npkg_blake3: pi_npkg_blake3,
+        npkg_bytes: pi_npkg_bytes,
+        has_provenance,
+        provenance_blake3,
+        provenance_hw_root,
+    } = pathinfo;
+    ensure_envelope(schema == MANTLE_NPKG_V3_PATHINFO_SCHEMA, || {
+        format!("unexpected pathinfo schema `{schema}`")
+    })?;
+    ensure_envelope(pi_entry_name == entry_name, || {
+        format!("pathinfo entry_name `{pi_entry_name}` != `{entry_name}`")
+    })?;
+    ensure_envelope(pi_pkg_name == parsed_path.package_name(), || {
+        format!(
+            "pathinfo package_name `{pi_pkg_name}` != `{}`",
+            parsed_path.package_name()
+        )
+    })?;
+    ensure_envelope(pi_npkg_blake3 == expected_hex, || {
+        format!("pathinfo npkg_blake3 `{pi_npkg_blake3}` != `{expected_hex}`")
+    })?;
+    ensure_envelope(pi_npkg_bytes == npkg_byte_len, || {
+        format!("pathinfo npkg_bytes {pi_npkg_bytes} != {npkg_byte_len}")
+    })?;
+
+    let prov_present = observed_files.contains(MANTLE_NPKG_V3_PROVENANCE_FILE);
+    if prov_present != has_provenance {
+        return Err(MantleError::ProvenanceInvalid(format!(
+            "pathinfo has_provenance={has_provenance} disagrees with sidecar presence={prov_present}"
+        )));
+    }
+    let provenance = if prov_present {
+        let prov_path = resolved_dir.join(MANTLE_NPKG_V3_PROVENANCE_FILE);
+        let prov_raw = read_regular_file_mapped(
+            &prov_path,
+            MANTLE_PROV_V1_ENCODED_LEN,
+            MANTLE_NPKG_V3_PROVENANCE_FILE,
+            MantleError::ProvenanceInvalid,
+        )?;
+        let verified = parse_mantle_prov_v1_structural(&prov_raw, expected_npkg_blake3)?;
+        let expected_prov_hex = verified.record_blake3().to_hex();
+        let expected_hw = verified.hw_root_of_trust().as_str();
+        if provenance_blake3.as_deref() != Some(expected_prov_hex.as_str()) {
+            return Err(MantleError::ProvenanceInvalid(
+                "pathinfo provenance_blake3 disagrees with MANTLEPROV01 sidecar".to_string(),
+            ));
+        }
+        if provenance_hw_root.as_deref() != Some(expected_hw) {
+            return Err(MantleError::ProvenanceInvalid(
+                "pathinfo provenance_hw_root disagrees with MANTLEPROV01 sidecar".to_string(),
+            ));
+        }
+        Some(verified)
+    } else {
+        if provenance_blake3.is_some() || provenance_hw_root.is_some() {
+            return Err(MantleError::ProvenanceInvalid(
+                "pathinfo declares provenance fields while has_provenance=false".to_string(),
+            ));
+        }
+        None
+    };
+
+    Ok(MantlePublishedNpkgV3 {
+        entry_dir: resolved_dir,
+        entry_name,
+        package_name: pi_pkg_name,
+        npkg_blake3: actual_digest,
+        npkg_byte_len,
+        provenance,
+    })
 }

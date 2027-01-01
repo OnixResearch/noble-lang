@@ -27,6 +27,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use noble_embed::npkg_v3::verify_npkg_v3_embed_admitted;
@@ -44,12 +45,15 @@ use noble_lower::literal_find_avx512::{
 };
 use noble_lower::multi_target_npkg::{lower_nssa_to_multi_target_npkg_v3, MultiTargetSliceKind};
 use noble_lower::nssa_call_ir::CalleeRegistry;
+use noble_lower::nssa_fast_codegen::compile_store_world_ssa_fast;
 use noble_lower::store_world_emit::parse_store_world_ssa as parse_lower_store_world_ssa;
-use noble_lower::store_world_regalloc::{
-    compile_store_world_regalloc, compile_store_world_ssa_regalloc,
-};
+use noble_lower::store_world_regalloc::compile_store_world_regalloc;
 use noble_lower::store_world_superopt::compile_store_world_ssa_superopt;
 use noble_pcc::loader_image::{DynamicCarrier, LoaderImage};
+use noble_pcc::pcc_elf::{
+    PINNED_LEANEXPORT_435_BLAKE3, PINNED_LEAN_435_BINARY_BLAKE3, PINNED_LIBINIT_SHARED_435_BLAKE3,
+    PINNED_LIBLEANSHARED_435_BLAKE3,
+};
 use noble_pcc_elf_core::elf64_loader::{
     find_containing_pt_load, parse_elf64_header, read_u32_le, read_u64_le, PtLoadEntry,
     ELF64_PHENTSIZE, PF_R, PF_X, PT_DYNAMIC,
@@ -82,13 +86,14 @@ use noble_verify_core::option_b_dag::{
 use noble_verify_core::ports::NoStdLeanKernel;
 use noble_verify_core::pqc_lms::encode_hex;
 use noble_verify_ext::recipe::compute_alpha_canonical_ssa_blake3;
-use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
+use noble_verify_ext::{
+    build_npkg_v3_bytes, encode_delta_from_text_export, NpkgV3BuildInputs, NpkgV3BuildSymbol,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::native_refine_cli::{
-    elaborate_and_export_ext6_behavioral_nld1, generate_ext6_behavioral_certificate,
-    resolve_ext6_olean_dir, Ext6ElaboratedNld1Bundle, EXT6_KERNEL_LIMITS,
+    verify_canonical_isa_base_source_pin, CanonicalIsaBasePinReport, EXT6_KERNEL_LIMITS,
     PINNED_EXT5_SCALAR_CERT_MEANING_BLAKE3, PINNED_EXT6_BUF_CERT_MEANING_BLAKE3,
     PINNED_EXT6_MEANING_BLAKE3,
 };
@@ -3748,6 +3753,31 @@ pub const DROPIN_EVIDENCE_TIER_CODE_DIGEST_BOUND_ONLY: &str = "CODE_DIGEST_BOUND
 pub const DROPIN_EVIDENCE_TIER_SPEC_VERIFIED_BEHAVIORAL_EXT6: &str =
     "SPEC_VERIFIED_BEHAVIORAL_EXT6";
 
+/// Evidence tier minted SOLELY by [`verify_behavioral_dropin_pack_with_out_of_band_policy`]
+/// after Gate-17 `verify_npkg_v3_embed_admitted` replays genuine compiled-in-pinned
+/// `NobleCanonicalDropInPacks` machine-byte behavioral certificates unified directly over
+/// the compact 9,877-LOC `NobleCanonicalIsaBase` 5-module closure.
+pub const DROPIN_EVIDENCE_TIER_SPEC_VERIFIED_BEHAVIORAL_CANONICAL_ISA: &str =
+    "SPEC_VERIFIED_BEHAVIORAL_CANONICAL_ISA";
+
+/// Compiled-in BLAKE3 source digest of
+/// `verification/gpu-lower/proofs/NobleCanonicalDropInPacks.lean`.
+pub const PINNED_CANONICAL_DROPIN_PACKS_SOURCE_BLAKE3: &str =
+    "5388f433f38e546cac1ebbc58025fe2e658b42052cb2dca9824c921349ceafb2";
+
+/// Compiled-in `NoStdLeanKernel` `BaseEnvCheckpoint` meaning-closure BLAKE3 of
+/// `NobleCanonicalDropInPacks` rooted at
+/// `["NobleCanonicalDropInPacks.canonicalDropInBehavioralCert_of_validate", "UInt8.instOfNat"]`.
+pub const PINNED_CANONICAL_DROPIN_PACKS_MEANING_BLAKE3: &str =
+    "968f8a09d3e221341b325f04f2e763ca9810947d9b2de318c510f98ac8d70472";
+
+/// Environment variable overriding the directory holding `NobleCanonicalDropInPacks.olean`.
+pub const NOBLE_CANONICAL_DROPIN_OLEAN_DIR_ENV: &str = "NOBLE_CANONICAL_DROPIN_OLEAN_DIR";
+
+/// Schema identifier for sealed [`CanonicalDropInSourcePinReport`] outputs.
+pub const CANONICAL_DROPIN_SOURCE_PIN_REPORT_SCHEMA: &str =
+    "noble-canonical-dropin-source-pin-report/v1";
+
 /// Schema identifier for consumer `.npkg` v3 admission policies emitted by drop-in packs.
 pub const DROPIN_ADMISSION_POLICY_SCHEMA_V1: &str = "noble-npkg-v3-admission-policy/v1";
 
@@ -4040,8 +4070,10 @@ pub struct DropInPackBuildResult {
 ///   `false`, `integrity_bound` and `bytearray_ref_digest_bound` are `true`, and `evidence_tier`
 ///   is `"CODE_DIGEST_BOUND_ONLY"`.
 /// - ONLY [`verify_behavioral_dropin_pack_with_out_of_band_policy`] over genuine compiled-in-pinned
-///   `Ext5`/`Ext6` behavioral machine-byte refinement theorems against out-of-band consumer policy
-///   + pins may mint `admitted: true, spec_verified: true, evidence_tier: "SPEC_VERIFIED_BEHAVIORAL_EXT6"`.
+///   `NobleCanonicalDropInPacks` (compact `NobleCanonicalIsaBase` closure) or `Ext5`/`Ext6`
+///   behavioral machine-byte refinement theorems against out-of-band consumer policy + pins may
+///   mint `admitted: true, spec_verified: true` (`SPEC_VERIFIED_BEHAVIORAL_CANONICAL_ISA` or
+///   `SPEC_VERIFIED_BEHAVIORAL_EXT6`).
 ///
 /// External callers cannot forge struct fields (`E0451`):
 /// ```compile_fail,E0451
@@ -4418,7 +4450,7 @@ fn digest_only_binding_symbols(suite: DropInPackSuite) -> Vec<DropInBindingSymbo
 }
 
 fn behavioral_binding_symbols(suite: DropInPackSuite) -> Vec<DropInBindingSymbol> {
-    behavioral_suite_kernel_specs(suite)
+    canonical_dropin_suite_kernel_specs(suite)
         .iter()
         .map(|spec| DropInBindingSymbol {
             symbol: spec.symbol,
@@ -5462,6 +5494,14 @@ fn verify_dropin_pack_suite_inner(
             "manifest.json package_name/npkg_filename disagrees with pinned-spec-manifest",
         ));
     }
+    if policy_val.get("suite").and_then(Value::as_str) != Some(suite.as_str())
+        || policy_val.get("npkg_filename").and_then(Value::as_str) != Some(npkg_filename)
+    {
+        return Err(FfiPackError::new(
+            E_DROPIN_PACK_PIN_MISMATCH,
+            "admission-policy.json suite/npkg_filename disagrees with pinned-spec-manifest",
+        ));
+    }
     let npkg_rel = validate_safe_rel_path(npkg_filename, "npkg_filename")?;
     let npkg_bytes =
         read_regular_file_bounded(&pack_dir.join(npkg_rel), MAX_PACK_FILE_BYTES, npkg_filename)?;
@@ -5759,8 +5799,8 @@ fn verify_dropin_pack_suite_inner(
         limits,
     };
     let t_bref = Instant::now();
-    let admitted = verify_npkg_v3_and_admit_integrity_only(&npkg_bytes, &auth, &policy).map_err(
-        |e| {
+    let admitted =
+        verify_npkg_v3_and_admit_integrity_only(&npkg_bytes, &auth, &policy).map_err(|e| {
             FfiPackError::new(
                 E_DROPIN_PACK_ADMISSION_FAILED,
                 format!(
@@ -5768,8 +5808,7 @@ fn verify_dropin_pack_suite_inner(
                     e.code, e.message
                 ),
             )
-        },
-    )?;
+        })?;
     let bref_us = u64::try_from(t_bref.elapsed().as_micros()).unwrap_or(u64::MAX);
     let inner = admitted.view();
     if admitted.semantics_class() != ProofSemanticsClass::IntegrityByteBindingOnly
@@ -5880,239 +5919,240 @@ fn verify_dropin_pack_suite_inner(
 }
 
 // ============================================================================
-// Track V14-SPEC-PACKS: Genuine Behavioral `SPEC_VERIFIED_BEHAVIORAL_EXT6` Tier
+// Track V15-P2: Genuine Behavioral `SPEC_VERIFIED_BEHAVIORAL_CANONICAL_ISA` Tier
 //   (`build_behavioral_spec_verified_dropin_pack` +
 //    `verify_behavioral_dropin_pack_with_out_of_band_policy`)
 // ============================================================================
 
-struct BehavioralDropInKernelSpec {
-    symbol: &'static str,
-    source_rel_path: &'static str,
-    c_prototype: &'static str,
-    doc: &'static str,
-    nssa_src: &'static str,
-}
+const MAX_LEAN_TOOLCHAIN_FILE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_OLEAN_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
-const BEHAVIORAL_CRYPTO_KERNELS: &[BehavioralDropInKernelSpec] = &[
-    BehavioralDropInKernelSpec {
-        symbol: "noble_ext6_round_accum",
-        source_rel_path: "kernels/ext6/noble_ext6_round_accum.nssa",
-        c_prototype: "int64_t noble_ext6_round_accum(int64_t unused);",
-        doc: "Ext6 machine-byte-refined bounded round accumulator.",
-        nssa_src: concat!(
-            "fn noble_ext6_round_accum(%unused: i64) -> i64 {\n",
-            "  %n = const 8\n",
-            "  %step = const 7\n",
-            "  %acc = const 10\n",
-            "  for %i in 0..%n {\n",
-            "    %acc = i64.add %acc, %step\n",
-            "  }\n",
-            "  ret %acc\n",
-            "}\n",
-        ),
-    },
-    BehavioralDropInKernelSpec {
-        symbol: "noble_ext6_counter_stride",
-        source_rel_path: "kernels/ext6/noble_ext6_counter_stride.nssa",
-        c_prototype: "int64_t noble_ext6_counter_stride(int64_t unused);",
-        doc: "Ext6 machine-byte-refined bounded counter stride.",
-        nssa_src: concat!(
-            "fn noble_ext6_counter_stride(%unused: i64) -> i64 {\n",
-            "  %n = const 16\n",
-            "  %step = const 13\n",
-            "  %acc = const 3\n",
-            "  for %i in 0..%n {\n",
-            "    %acc = i64.add %acc, %step\n",
-            "  }\n",
-            "  ret %acc\n",
-            "}\n",
-        ),
-    },
+const CANONICAL_DROPIN_CLOSURE_OLEANS: &[&str] = &[
+    "NobleMemSem.olean",
+    "X86_64MemSem.olean",
+    "NobleCanonicalX86Sem.olean",
+    "NobleByteArrayReflectSem.olean",
+    "NobleCanonicalIsaBase.olean",
+    "NobleCanonicalDropInPacks.olean",
 ];
 
-const BEHAVIORAL_PARSE_KERNELS: &[BehavioralDropInKernelSpec] = &[
-    BehavioralDropInKernelSpec {
-        symbol: "noble_ext6_buf_copy_u64",
-        source_rel_path: "kernels/ext6/noble_ext6_buf_copy_u64.nssa",
-        c_prototype: "int64_t noble_ext6_buf_copy_u64(const uint8_t *src, uint8_t *dst);",
-        doc: "Ext6 machine-byte-refined disjoint-buffer u64 copy at offset 0.",
-        nssa_src: concat!(
-            "@pre readable_const 0 64\n",
-            "@pre writable_const 1 64\n",
-            "fn noble_ext6_buf_copy_u64(buf.u8 %src, buf.u8 %dst) -> i64 {\n",
-            "  %z = const 0\n",
-            "  %v = buf.load.u64 %src, %z\n",
-            "  buf.store.u64 %dst, %z, %v\n",
-            "  ret %v\n",
-            "}\n",
-        ),
-    },
-    BehavioralDropInKernelSpec {
-        symbol: "noble_ext6_buf_copy_u64_off8",
-        source_rel_path: "kernels/ext6/noble_ext6_buf_copy_u64_off8.nssa",
-        c_prototype: "int64_t noble_ext6_buf_copy_u64_off8(const uint8_t *src, uint8_t *dst);",
-        doc: "Ext6 machine-byte-refined disjoint-buffer u64 copy at offset 8.",
-        nssa_src: concat!(
-            "@pre readable_const 0 64\n",
-            "@pre writable_const 1 64\n",
-            "fn noble_ext6_buf_copy_u64_off8(buf.u8 %src, buf.u8 %dst) -> i64 {\n",
-            "  %off = const 8\n",
-            "  %v = buf.load.u64 %src, %off\n",
-            "  buf.store.u64 %dst, %off, %v\n",
-            "  ret %v\n",
-            "}\n",
-        ),
-    },
-];
+struct VerifiedLean435Toolchain {
+    lean_bin_dir: PathBuf,
+    toolchain_pinned: bool,
+}
 
-const BEHAVIORAL_DB_KERNELS: &[BehavioralDropInKernelSpec] = &[
-    BehavioralDropInKernelSpec {
-        symbol: "noble_ext6_page_scan_accum",
-        source_rel_path: "kernels/ext6/noble_ext6_page_scan_accum.nssa",
-        c_prototype: "int64_t noble_ext6_page_scan_accum(int64_t unused);",
-        doc: "Ext6 machine-byte-refined bounded page scan accumulator.",
-        nssa_src: concat!(
-            "fn noble_ext6_page_scan_accum(%unused: i64) -> i64 {\n",
-            "  %n = const 12\n",
-            "  %step = const 5\n",
-            "  %acc = const 1\n",
-            "  for %i in 0..%n {\n",
-            "    %acc = i64.add %acc, %step\n",
-            "  }\n",
-            "  ret %acc\n",
-            "}\n",
-        ),
-    },
-    BehavioralDropInKernelSpec {
-        symbol: "noble_ext6_wal_stride_accum",
-        source_rel_path: "kernels/ext6/noble_ext6_wal_stride_accum.nssa",
-        c_prototype: "int64_t noble_ext6_wal_stride_accum(int64_t unused);",
-        doc: "Ext6 machine-byte-refined bounded WAL stride accumulator.",
-        nssa_src: concat!(
-            "fn noble_ext6_wal_stride_accum(%unused: i64) -> i64 {\n",
-            "  %n = const 8\n",
-            "  %step = const 9\n",
-            "  %acc = const 16\n",
-            "  for %i in 0..%n {\n",
-            "    %acc = i64.add %acc, %step\n",
-            "  }\n",
-            "  ret %acc\n",
-            "}\n",
-        ),
-    },
-];
+/// Verify the Lean 4.35 toolchain directory (`lean`, `leanexport`, `libleanshared.so`, and
+/// `libInit_shared.so`) strictly via `O_NOFOLLOW` + symlink-free path audit against compiled-in
+/// `noble-pcc` BLAKE3 pins. Fails closed (`E_DROPIN_PACK_PIN_MISMATCH`) if the core Lean 4.35
+/// shared libraries (`libleanshared.so` / `libInit_shared.so`) disagree with compiled-in pins,
+/// and records exact full-4-binary match in `toolchain_pinned`.
+fn verify_pinned_lean435_toolchain_nofollow(
+    lean_bin: &Path,
+) -> Result<VerifiedLean435Toolchain, FfiPackError> {
+    verify_existing_dir_no_symlinks(lean_bin).map_err(|e| {
+        FfiPackError::new(
+            E_FFI_PACK_SYMLINK_FORBIDDEN,
+            format!(
+                "Lean 4.35 bin dir `{}` symlink forbidden: {e}",
+                lean_bin.display()
+            ),
+        )
+    })?;
+    let canon_bin = fs::canonicalize(lean_bin).map_err(|e| {
+        FfiPackError::new(
+            E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
+            format!(
+                "failed canonicalizing Lean 4.35 bin dir `{}`: {e}",
+                lean_bin.display()
+            ),
+        )
+    })?;
+    verify_existing_dir_no_symlinks(&canon_bin).map_err(|e| {
+        FfiPackError::new(
+            E_FFI_PACK_SYMLINK_FORBIDDEN,
+            format!(
+                "canonical Lean 4.35 bin dir `{}` symlink forbidden: {e}",
+                canon_bin.display()
+            ),
+        )
+    })?;
+    let lean_bytes = read_regular_file_bounded(
+        &canon_bin.join("lean"),
+        MAX_LEAN_TOOLCHAIN_FILE_BYTES,
+        "lean",
+    )?;
+    let export_bytes = read_regular_file_bounded(
+        &canon_bin.join("leanexport"),
+        MAX_LEAN_TOOLCHAIN_FILE_BYTES,
+        "leanexport",
+    )?;
+    let lean_root = canon_bin.parent().ok_or_else(|| {
+        FfiPackError::new(
+            E_DROPIN_PACK_PIN_MISMATCH,
+            "Lean 4.35 bin dir has no parent directory for lib/lean/libleanshared.so",
+        )
+    })?;
+    let lib_lean_dir = lean_root.join("lib/lean");
+    verify_existing_dir_no_symlinks(&lib_lean_dir).map_err(|e| {
+        FfiPackError::new(
+            E_FFI_PACK_SYMLINK_FORBIDDEN,
+            format!(
+                "Lean 4.35 lib dir `{}` symlink forbidden: {e}",
+                lib_lean_dir.display()
+            ),
+        )
+    })?;
+    let lib_bytes = read_regular_file_bounded(
+        &lib_lean_dir.join("libleanshared.so"),
+        MAX_LEAN_TOOLCHAIN_FILE_BYTES,
+        "libleanshared.so",
+    )?;
+    let init_bytes = read_regular_file_bounded(
+        &lib_lean_dir.join("libInit_shared.so"),
+        MAX_LEAN_TOOLCHAIN_FILE_BYTES,
+        "libInit_shared.so",
+    )?;
+    let lib_b3 = encode_hex(blake3::hash(&lib_bytes).as_bytes());
+    check_digest_eq(
+        &lib_b3,
+        PINNED_LIBLEANSHARED_435_BLAKE3,
+        E_DROPIN_PACK_PIN_MISMATCH,
+        "Lean 4.35 libleanshared.so disagrees with compiled-in noble-pcc pin",
+    )?;
+    let init_b3 = encode_hex(blake3::hash(&init_bytes).as_bytes());
+    check_digest_eq(
+        &init_b3,
+        PINNED_LIBINIT_SHARED_435_BLAKE3,
+        E_DROPIN_PACK_PIN_MISMATCH,
+        "Lean 4.35 libInit_shared.so disagrees with compiled-in noble-pcc pin",
+    )?;
+    let lean_b3 = encode_hex(blake3::hash(&lean_bytes).as_bytes());
+    let export_b3 = encode_hex(blake3::hash(&export_bytes).as_bytes());
+    let toolchain_pinned =
+        lean_b3 == PINNED_LEAN_435_BINARY_BLAKE3 && export_b3 == PINNED_LEANEXPORT_435_BLAKE3;
+    Ok(VerifiedLean435Toolchain {
+        lean_bin_dir: canon_bin,
+        toolchain_pinned,
+    })
+}
 
-fn behavioral_suite_kernel_specs(suite: DropInPackSuite) -> &'static [BehavioralDropInKernelSpec] {
-    match suite {
-        DropInPackSuite::NobleCrypto => BEHAVIORAL_CRYPTO_KERNELS,
-        DropInPackSuite::NobleParse => BEHAVIORAL_PARSE_KERNELS,
-        DropInPackSuite::NobleDbKernels => BEHAVIORAL_DB_KERNELS,
+struct PrivateWorkDirGuard {
+    root: PathBuf,
+    readonly_subdirs: Vec<PathBuf>,
+}
+
+impl PrivateWorkDirGuard {
+    fn create(prefix: &str) -> Result<Self, FfiPackError> {
+        let seq = STAGE0_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let root = env::temp_dir().join(format!("{prefix}-{pid}-{seq}"));
+        ensure_private_stage0_work_dir(&root, true)?;
+        Ok(Self {
+            root,
+            readonly_subdirs: Vec::new(),
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.root
+    }
+
+    fn register_readonly_subdir(&mut self, dir: PathBuf) {
+        self.readonly_subdirs.push(dir);
     }
 }
 
-/// Sealed summary returned by [`build_behavioral_spec_verified_dropin_pack`]
-/// (`execution_admitted` is always `false` on the producer side; `ZERO` `pub` fields,
-/// `ZERO` `Deserialize`, `ZERO` `Default`).
-///
-/// External callers cannot construct private fields (`E0451`) or read them directly (`E0616`):
-/// ```compile_fail,E0451
-/// use std::collections::BTreeMap;
-/// use noble_tools::native_refine_cli::Ext6ElaboratedNld1Bundle;
-/// use noble_tools::stdlib_ffi_pack::{BehavioralDropInPackBuildResult, DropInPackBuildResult};
-///
-/// fn forge(
-///     build: DropInPackBuildResult,
-///     anchor_bundle: Ext6ElaboratedNld1Bundle,
-/// ) -> BehavioralDropInPackBuildResult {
-///     BehavioralDropInPackBuildResult {
-///         build,
-///         base_closure_blake3: String::new(),
-///         step_bounds: BTreeMap::new(),
-///         anchor_bundle,
-///     }
-/// }
-/// ```
-///
-/// ```compile_fail,E0616
-/// use noble_tools::stdlib_ffi_pack::BehavioralDropInPackBuildResult;
-///
-/// fn leak(r: BehavioralDropInPackBuildResult) -> bool {
-///     r.build.execution_admitted
-/// }
-/// ```
-#[derive(Clone)]
-pub struct BehavioralDropInPackBuildResult {
-    build: DropInPackBuildResult,
-    base_closure_blake3: String,
-    step_bounds: BTreeMap<String, u64>,
-    anchor_bundle: Ext6ElaboratedNld1Bundle,
+impl Drop for PrivateWorkDirGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        for dir in &self.readonly_subdirs {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
 }
 
-impl BehavioralDropInPackBuildResult {
-    #[must_use]
-    pub fn build(&self) -> &DropInPackBuildResult {
-        &self.build
-    }
+struct VerifiedCanonicalDropInOleans {
+    canon_dir: PathBuf,
+    combined_blake3: [u8; 32],
+    files: Vec<(&'static str, Vec<u8>)>,
+}
 
-    #[must_use]
-    pub const fn suite(&self) -> DropInPackSuite {
-        self.build.suite
+fn load_verified_canonical_dropin_oleans(
+    olean_dir: &Path,
+) -> Result<VerifiedCanonicalDropInOleans, FfiPackError> {
+    verify_existing_dir_no_symlinks(olean_dir).map_err(|e| {
+        FfiPackError::new(
+            E_FFI_PACK_SYMLINK_FORBIDDEN,
+            format!(
+                "canonical drop-in olean_dir `{}` symlink forbidden: {e}",
+                olean_dir.display()
+            ),
+        )
+    })?;
+    let canon_dir = fs::canonicalize(olean_dir).map_err(|e| {
+        FfiPackError::new(
+            E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
+            format!(
+                "failed canonicalizing olean_dir `{}`: {e}",
+                olean_dir.display()
+            ),
+        )
+    })?;
+    verify_existing_dir_no_symlinks(&canon_dir).map_err(|e| {
+        FfiPackError::new(
+            E_FFI_PACK_SYMLINK_FORBIDDEN,
+            format!(
+                "canonical olean_dir `{}` symlink forbidden: {e}",
+                canon_dir.display()
+            ),
+        )
+    })?;
+    let mut files = Vec::with_capacity(CANONICAL_DROPIN_CLOSURE_OLEANS.len());
+    let mut h = blake3::Hasher::new();
+    h.update(b"noble-canonical-dropin-closure-oleans/v1\0");
+    for &name in CANONICAL_DROPIN_CLOSURE_OLEANS {
+        let bytes = read_regular_file_bounded(&canon_dir.join(name), MAX_OLEAN_FILE_BYTES, name)?;
+        hash_length_prefixed(&mut h, name.as_bytes());
+        hash_length_prefixed(&mut h, &bytes);
+        files.push((name, bytes));
     }
+    Ok(VerifiedCanonicalDropInOleans {
+        canon_dir,
+        combined_blake3: *h.finalize().as_bytes(),
+        files,
+    })
+}
 
-    #[must_use]
-    pub fn out_dir(&self) -> &Path {
-        &self.build.out_dir
+fn stage_canonical_dropin_oleans_readonly(
+    guard: &mut PrivateWorkDirGuard,
+    oleans: &VerifiedCanonicalDropInOleans,
+) -> Result<PathBuf, FfiPackError> {
+    let staged_dir = guard.path().join("staged-oleans");
+    ensure_private_stage0_work_dir(&staged_dir, true)?;
+    for (name, bytes) in &oleans.files {
+        let dest = staged_dir.join(name);
+        write_regular_file_atomic_nofollow(&dest, bytes)?;
+        #[cfg(unix)]
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o400)).map_err(|e| {
+            FfiPackError::new(
+                E_FFI_PACK_IO,
+                format!("failed setting 0o400 on staged `{}`: {e}", dest.display()),
+            )
+        })?;
     }
-
-    #[must_use]
-    pub fn npkg_path(&self) -> &Path {
-        &self.build.npkg_path
-    }
-
-    #[must_use]
-    pub fn admission_policy_path(&self) -> &Path {
-        &self.build.admission_policy_path
-    }
-
-    #[must_use]
-    pub fn pinned_spec_manifest_path(&self) -> &Path {
-        &self.build.pinned_spec_manifest_path
-    }
-
-    #[must_use]
-    pub fn manifest_path(&self) -> &Path {
-        &self.build.manifest_path
-    }
-
-    #[must_use]
-    pub fn npkg_blake3(&self) -> &str {
-        &self.build.npkg_blake3
-    }
-
-    #[must_use]
-    pub fn base_closure_blake3(&self) -> &str {
-        &self.base_closure_blake3
-    }
-
-    #[must_use]
-    pub fn base_checkpoint(&self) -> &BaseEnvCheckpoint {
-        self.anchor_bundle.base_checkpoint()
-    }
-
-    #[must_use]
-    pub fn step_bounds(&self) -> &BTreeMap<String, u64> {
-        &self.step_bounds
-    }
-
-    #[must_use]
-    pub const fn execution_admitted(&self) -> bool {
-        self.build.execution_admitted
-    }
-
-    #[must_use]
-    pub const fn symbol_count(&self) -> usize {
-        self.build.symbol_count
-    }
+    #[cfg(unix)]
+    fs::set_permissions(&staged_dir, fs::Permissions::from_mode(0o500)).map_err(|e| {
+        FfiPackError::new(
+            E_FFI_PACK_IO,
+            format!(
+                "failed setting 0o500 on staged olean dir `{}`: {e}",
+                staged_dir.display()
+            ),
+        )
+    })?;
+    guard.register_readonly_subdir(staged_dir.clone());
+    Ok(staged_dir)
 }
 
 fn find_behavioral_lean_bin_dir() -> Option<PathBuf> {
@@ -6142,6 +6182,7 @@ fn find_behavioral_lean_bin_dir() -> Option<PathBuf> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BehavioralBaseKind {
+    CanonicalDropIn,
     Ext6DecodedLoop,
     Ext6DecodedBuf,
     Ext5Scalar,
@@ -6149,7 +6190,9 @@ enum BehavioralBaseKind {
 
 impl BehavioralBaseKind {
     fn from_pinned_closure(hex: &str) -> Option<Self> {
-        if hex == PINNED_EXT6_MEANING_BLAKE3 {
+        if hex == PINNED_CANONICAL_DROPIN_PACKS_MEANING_BLAKE3 {
+            Some(Self::CanonicalDropIn)
+        } else if hex == PINNED_EXT6_MEANING_BLAKE3 {
             Some(Self::Ext6DecodedLoop)
         } else if hex == PINNED_EXT6_BUF_CERT_MEANING_BLAKE3 {
             Some(Self::Ext6DecodedBuf)
@@ -6162,6 +6205,7 @@ impl BehavioralBaseKind {
 
     const fn lean_module(self) -> &'static str {
         match self {
+            Self::CanonicalDropIn => "NobleCanonicalDropInPacks",
             Self::Ext6DecodedLoop | Self::Ext6DecodedBuf => "NobleNativeRefineExt6",
             Self::Ext5Scalar => "NobleNativeRefineExt5",
         }
@@ -6169,6 +6213,10 @@ impl BehavioralBaseKind {
 
     const fn base_roots(self) -> &'static [&'static str] {
         match self {
+            Self::CanonicalDropIn => &[
+                "NobleCanonicalDropInPacks.canonicalDropInBehavioralCert_of_validate",
+                "UInt8.instOfNat",
+            ],
             Self::Ext6DecodedLoop => &[
                 "NobleNativeExt6.ext6DecodedLoopCert_of_validate",
                 "Decidable.decide",
@@ -6192,6 +6240,7 @@ impl BehavioralBaseKind {
 
     const fn required_head_predicate(self) -> &'static str {
         match self {
+            Self::CanonicalDropIn => "NobleCanonicalDropInPacks.CanonicalDropInBehavioralCert",
             Self::Ext6DecodedLoop => "NobleNativeExt6.Ext6DecodedLoopCert",
             Self::Ext6DecodedBuf => "NobleNativeExt6.Ext6BufKernelCert",
             Self::Ext5Scalar => "NobleNativeExt5.BehavioralScalarKernelCert",
@@ -6200,33 +6249,66 @@ impl BehavioralBaseKind {
 
     const fn required_arity(self) -> usize {
         match self {
-            Self::Ext6DecodedLoop => 2,
+            Self::CanonicalDropIn | Self::Ext6DecodedLoop => 2,
             Self::Ext6DecodedBuf | Self::Ext5Scalar => 3,
+        }
+    }
+
+    const fn evidence_tier(self) -> &'static str {
+        match self {
+            Self::CanonicalDropIn => DROPIN_EVIDENCE_TIER_SPEC_VERIFIED_BEHAVIORAL_CANONICAL_ISA,
+            Self::Ext6DecodedLoop | Self::Ext6DecodedBuf | Self::Ext5Scalar => {
+                DROPIN_EVIDENCE_TIER_SPEC_VERIFIED_BEHAVIORAL_EXT6
+            }
         }
     }
 }
 
+const CANONICAL_DROPIN_SPEC_CTOR_PREFIX: &str = "NobleCanonicalDropInPacks.CanonicalDropInSpecId.";
+
+const CANONICAL_DROPIN_SPEC_CTORS: &[&str] = &[
+    "blake3GMixStep",
+    "chacha20QrMix",
+    "fnv1aStepU64",
+    "ctEqMaskU64",
+    "poly1305ClampR",
+    "http1CrlfTag",
+    "http1IsTcharMask",
+    "dnsLabelHeaderCheck",
+    "utf8IsAsciiWord",
+    "resp2PrefixClassify",
+    "varintU64Class",
+    "adler32WordMix",
+    "btreeKeyCmpU64",
+    "crc32XorMixU64",
+    "pageSlotBoundsOk",
+];
+
+fn is_valid_canonical_dropin_spec_ctor(full_const_name: &str) -> bool {
+    let Some(suffix) = full_const_name.strip_prefix(CANONICAL_DROPIN_SPEC_CTOR_PREFIX) else {
+        return false;
+    };
+    CANONICAL_DROPIN_SPEC_CTORS.contains(&suffix)
+}
+
 fn export_pinned_behavioral_base_ndjson(
-    olean_dir: &Path,
+    staged_olean_dir: &Path,
     kind: BehavioralBaseKind,
-) -> Result<Vec<u8>, FfiPackError> {
+) -> Result<(Vec<u8>, bool), FfiPackError> {
     let lean_bin = find_behavioral_lean_bin_dir().ok_or_else(|| {
         FfiPackError::new(
             E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
             "Lean 4.35 (`lean` + `leanexport`) not found via NOBLE_LEAN_BIN_DIR/PATH",
         )
     })?;
-    let canon_olean = fs::canonicalize(olean_dir).unwrap_or_else(|_| olean_dir.to_path_buf());
-    let path_env = match env::var("PATH") {
-        Ok(cur) if !cur.is_empty() => format!("{}:{cur}", lean_bin.display()),
-        _ => lean_bin.display().to_string(),
-    };
-    let out = Command::new(lean_bin.join("leanexport"))
+    let tc = verify_pinned_lean435_toolchain_nofollow(&lean_bin)?;
+    let out = Command::new(tc.lean_bin_dir.join("leanexport"))
+        .env_clear()
         .arg(kind.lean_module())
         .arg("--")
         .args(kind.base_roots())
-        .env("LEAN_PATH", &canon_olean)
-        .env("PATH", &path_env)
+        .env("LEAN_PATH", staged_olean_dir)
+        .env("PATH", &tc.lean_bin_dir)
         .output()
         .map_err(|e| {
             FfiPackError::new(
@@ -6244,7 +6326,7 @@ fn export_pinned_behavioral_base_ndjson(
             ),
         ));
     }
-    Ok(out.stdout)
+    Ok((out.stdout, tc.toolchain_pinned))
 }
 
 fn is_forbidden_reflexivity_name(name: &str) -> bool {
@@ -6293,7 +6375,9 @@ fn collect_dropin_stmt_consts(ast: &OptionBNoStdExprAst, out: &mut BTreeSet<Stri
     }
 }
 
-fn decompose_app_spine(mut expr: &OptionBNoStdExprAst) -> Option<(&str, Vec<&OptionBNoStdExprAst>)> {
+fn decompose_app_spine(
+    mut expr: &OptionBNoStdExprAst,
+) -> Option<(&str, Vec<&OptionBNoStdExprAst>)> {
     let mut rev_args: Vec<&OptionBNoStdExprAst> = Vec::new();
     let mut hops = 0usize;
     while hops < 64 {
@@ -6334,13 +6418,15 @@ fn validate_behavioral_statement_not_reflexive(
     code_def: &str,
     code_layout: ByteListLayout,
     base_kind: BehavioralBaseKind,
+    expected_canonical_ctor: Option<&str>,
 ) -> Result<(), FfiPackError> {
+    let tier = base_kind.evidence_tier();
     if is_forbidden_reflexivity_name(target_root) || is_forbidden_reflexivity_name(code_def) {
         return Err(FfiPackError::new(
             E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN,
             format!(
                 "reflexivity/digest-only identifier (`{target_root}` / `{code_def}`) \
-                 is permanently forbidden from {DROPIN_EVIDENCE_TIER_SPEC_VERIFIED_BEHAVIORAL_EXT6}"
+                 is permanently forbidden from {tier}"
             ),
         ));
     }
@@ -6348,9 +6434,8 @@ fn validate_behavioral_statement_not_reflexive(
         return Err(FfiPackError::new(
             E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN,
             format!(
-                "digest-only blake3_bytearray_ref layout cannot mint \
-                 {DROPIN_EVIDENCE_TIER_SPEC_VERIFIED_BEHAVIORAL_EXT6}; requires decoded \
-                 Ext5/Ext6 machine-byte refinement"
+                "digest-only blake3_bytearray_ref layout cannot mint {tier}; \
+                 requires decoded machine-byte behavioral refinement"
             ),
         ));
     }
@@ -6407,32 +6492,982 @@ fn validate_behavioral_statement_not_reflexive(
             ),
         ));
     }
+    if base_kind == BehavioralBaseKind::CanonicalDropIn {
+        if code_layout != ByteListLayout::FlatU8 {
+            return Err(FfiPackError::new(
+                E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN,
+                "CanonicalDropInBehavioralCert requires FlatU8 code layout",
+            ));
+        }
+        let arg1_name = match args.get(1) {
+            Some(OptionBNoStdExprAst::Const(name) | OptionBNoStdExprAst::ConstLevels(name, _)) => {
+                name.as_str()
+            }
+            _ => {
+                return Err(FfiPackError::new(
+                    E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN,
+                    "expected_statement argument 1 MUST be an exact closed \
+                     NobleCanonicalDropInPacks.CanonicalDropInSpecId constructor",
+                ));
+            }
+        };
+        if !is_valid_canonical_dropin_spec_ctor(arg1_name) {
+            return Err(FfiPackError::new(
+                E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN,
+                format!(
+                    "expected_statement argument 1 `{arg1_name}` is not a valid closed \
+                     NobleCanonicalDropInPacks.CanonicalDropInSpecId constructor"
+                ),
+            ));
+        }
+        if let Some(exp_ctor) = expected_canonical_ctor {
+            let expected_full = format!("{CANONICAL_DROPIN_SPEC_CTOR_PREFIX}{exp_ctor}");
+            if arg1_name != expected_full {
+                return Err(FfiPackError::new(
+                    E_DROPIN_PACK_PIN_MISMATCH,
+                    format!(
+                        "expected_statement argument 1 `{arg1_name}` disagrees with required \
+                         symbol-bound spec constructor `{expected_full}`"
+                    ),
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
-/// Build a genuine behavioral `Ext6` drop-in pack whose embedded `.npkg` v3 `NPTB` proofs are
-/// real Lean 4.35-elaborated, compiled-in-pinned machine-byte refinement theorems
-/// (`Ext6DecodedLoopCert` / `Ext6BufKernelCert` — ZERO `Eq c c` reflexivity!).
+/// Untrusted `noble-lower` backend selected per canonical drop-in kernel (all emitted bytes
+/// are strictly verified fail-closed by `NobleCanonicalDropInPacks.validateCanonicalDropIn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CanonicalDropInBackend {
+    FastCodegen,
+    Superopt,
+}
+
+/// Real domain kernel specification verified on `NobleCanonicalIsaBase` + `NobleCanonicalDropInPacks`.
+struct CanonicalDropInKernelSpec {
+    symbol: &'static str,
+    lean_spec_ctor: &'static str,
+    backend: CanonicalDropInBackend,
+    source_rel_path: &'static str,
+    c_prototype: &'static str,
+    doc: &'static str,
+    nssa_src: &'static str,
+}
+
+const CANONICAL_CRYPTO_KERNELS: &[CanonicalDropInKernelSpec] = &[
+    CanonicalDropInKernelSpec {
+        symbol: "noble_blake3_g_mix_step",
+        lean_spec_ctor: "blake3GMixStep",
+        backend: CanonicalDropInBackend::FastCodegen,
+        source_rel_path: "kernels/canonical_dropin/noble_blake3_g_mix_step.nssa",
+        c_prototype:
+            "uint64_t noble_blake3_g_mix_step(uint64_t a, uint64_t b, uint64_t d, uint64_t m);",
+        doc: "BLAKE3 32-bit ARX quarter-mix step: rotr32(d ^ (a + b + m), 16).",
+        nssa_src: concat!(
+            "fn noble_blake3_g_mix_step(%a: i64, %b: i64, %d: i64, %m: i64) -> i64 {\n",
+            "  %mask32 = const 0xffffffff\n",
+            "  %c16 = const 16\n",
+            "  %t0 = i64.add %a, %b\n",
+            "  %t1 = i64.add %t0, %m\n",
+            "  %t2 = i64.xor %d, %t1\n",
+            "  %x = i64.and %t2, %mask32\n",
+            "  %lo = i64.shr %x, %c16\n",
+            "  %hi0 = i64.shl %x, %c16\n",
+            "  %hi = i64.and %hi0, %mask32\n",
+            "  %out = i64.or %lo, %hi\n",
+            "  ret %out\n",
+            "}\n",
+        ),
+    },
+    CanonicalDropInKernelSpec {
+        symbol: "noble_chacha20_qr_mix",
+        lean_spec_ctor: "chacha20QrMix",
+        backend: CanonicalDropInBackend::FastCodegen,
+        source_rel_path: "kernels/canonical_dropin/noble_chacha20_qr_mix.nssa",
+        c_prototype:
+            "uint64_t noble_chacha20_qr_mix(uint64_t a, uint64_t b, uint64_t c, uint64_t d);",
+        doc: "RFC 8439 ChaCha20 chained ARX quarter-round mix step (rotl16 + rotl12).",
+        nssa_src: concat!(
+            "fn noble_chacha20_qr_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n",
+            "  %mask32 = const 0xffffffff\n",
+            "  %c16 = const 16\n",
+            "  %c12 = const 12\n",
+            "  %c20 = const 20\n",
+            "  %a1 = i64.add %a, %b\n",
+            "  %dx = i64.xor %d, %a1\n",
+            "  %d0 = i64.and %dx, %mask32\n",
+            "  %d_lo = i64.shr %d0, %c16\n",
+            "  %d_hi0 = i64.shl %d0, %c16\n",
+            "  %d_hi = i64.and %d_hi0, %mask32\n",
+            "  %d1 = i64.or %d_lo, %d_hi\n",
+            "  %c1 = i64.add %c, %d1\n",
+            "  %bx = i64.xor %b, %c1\n",
+            "  %b0 = i64.and %bx, %mask32\n",
+            "  %b_hi0 = i64.shl %b0, %c12\n",
+            "  %b_hi = i64.and %b_hi0, %mask32\n",
+            "  %b_lo = i64.shr %b0, %c20\n",
+            "  %b1 = i64.or %b_hi, %b_lo\n",
+            "  ret %b1\n",
+            "}\n",
+        ),
+    },
+    CanonicalDropInKernelSpec {
+        symbol: "noble_fnv1a_step_u64",
+        lean_spec_ctor: "fnv1aStepU64",
+        backend: CanonicalDropInBackend::FastCodegen,
+        source_rel_path: "kernels/canonical_dropin/noble_fnv1a_step_u64.nssa",
+        c_prototype: "uint64_t noble_fnv1a_step_u64(uint64_t hash, uint64_t byte_val);",
+        doc: "Exact 64-bit FNV-1a hash step: (h ^ (b & 0xff)) * 0x100000001b3.",
+        nssa_src: concat!(
+            "fn noble_fnv1a_step_u64(%h: i64, %b: i64) -> i64 {\n",
+            "  %mff = const 0xff\n",
+            "  %prime = const 0x100000001b3\n",
+            "  %lo = i64.and %b, %mff\n",
+            "  %x = i64.xor %h, %lo\n",
+            "  %out = i64.mul %x, %prime\n",
+            "  ret %out\n",
+            "}\n",
+        ),
+    },
+    CanonicalDropInKernelSpec {
+        symbol: "noble_ct_eq_mask_u64",
+        lean_spec_ctor: "ctEqMaskU64",
+        backend: CanonicalDropInBackend::FastCodegen,
+        source_rel_path: "kernels/canonical_dropin/noble_ct_eq_mask_u64.nssa",
+        c_prototype: "uint64_t noble_ct_eq_mask_u64(uint64_t a, uint64_t b);",
+        doc: "Branchless constant-time equality bitmask (0xffffffffffffffff if a == b else 0).",
+        nssa_src: concat!(
+            "fn noble_ct_eq_mask_u64(%a: i64, %b: i64) -> i64 {\n",
+            "  %z = const 0\n",
+            "  %diff = i64.xor %a, %b\n",
+            "  %eq = i64.eq %diff, %z\n",
+            "  %mask = i64.sub %z, %eq\n",
+            "  ret %mask\n",
+            "}\n",
+        ),
+    },
+    CanonicalDropInKernelSpec {
+        symbol: "noble_poly1305_clamp_r",
+        lean_spec_ctor: "poly1305ClampR",
+        backend: CanonicalDropInBackend::FastCodegen,
+        source_rel_path: "kernels/canonical_dropin/noble_poly1305_clamp_r.nssa",
+        c_prototype: "uint64_t noble_poly1305_clamp_r(uint64_t r_word, uint64_t is_high);",
+        doc: "Exact RFC 8439 Poly1305 r low/high 64-bit clamp.",
+        nssa_src: concat!(
+            "fn noble_poly1305_clamp_r(%r: i64, %is_high: i64) -> i64 {\n",
+            "  %z = const 0\n",
+            "  %c1 = const 1\n",
+            "  %base_mask = const 0x0ffffffc0fffffff\n",
+            "  %nz = i64.ne %is_high, %z\n",
+            "  %sh = i64.shl %nz, %c1\n",
+            "  %clr = i64.or %sh, %nz\n",
+            "  %mask = i64.xor %base_mask, %clr\n",
+            "  %out = i64.and %r, %mask\n",
+            "  ret %out\n",
+            "}\n",
+        ),
+    },
+];
+
+const CANONICAL_PARSE_KERNELS: &[CanonicalDropInKernelSpec] = &[
+    CanonicalDropInKernelSpec {
+        symbol: "noble_http1_crlf_tag",
+        lean_spec_ctor: "http1CrlfTag",
+        backend: CanonicalDropInBackend::FastCodegen,
+        source_rel_path: "kernels/canonical_dropin/noble_http1_crlf_tag.nssa",
+        c_prototype: "uint64_t noble_http1_crlf_tag(uint64_t word16_le);",
+        doc: "Exact HTTP/1.1 CRLF (0x0a0d LE) wire delimiter detector.",
+        nssa_src: concat!(
+            "fn noble_http1_crlf_tag(%w: i64) -> i64 {\n",
+            "  %m16 = const 0xffff\n",
+            "  %crlf = const 0x0a0d\n",
+            "  %lo = i64.and %w, %m16\n",
+            "  %eq = i64.eq %lo, %crlf\n",
+            "  ret %eq\n",
+            "}\n",
+        ),
+    },
+    CanonicalDropInKernelSpec {
+        symbol: "noble_http1_is_tchar_mask",
+        lean_spec_ctor: "http1IsTcharMask",
+        backend: CanonicalDropInBackend::Superopt,
+        source_rel_path: "kernels/canonical_dropin/noble_http1_is_tchar_mask.nssa",
+        c_prototype: "uint64_t noble_http1_is_tchar_mask(uint64_t byte_val);",
+        doc: "Exact RFC 9110 section 5.6.2 HTTP token byte (tchar) branchless classifier.",
+        nssa_src: concat!(
+            "fn noble_http1_is_tchar_mask(%raw: i64) -> i64 {\n",
+            "  %mff = const 0xff\n",
+            "  %c64 = const 64\n",
+            "  %c128 = const 128\n",
+            "  %c1 = const 1\n",
+            "  %lo_mask = const 0x03ff6cfa00000000\n",
+            "  %hi_mask = const 0x57ffffffc7fffffe\n",
+            "  %b = i64.and %raw, %mff\n",
+            "  %in_lo = i64.ult %b, %c64\n",
+            "  %lo_bit0 = i64.shr %lo_mask, %b\n",
+            "  %lo_bit = i64.and %lo_bit0, %c1\n",
+            "  %lo_ok = i64.and %lo_bit, %in_lo\n",
+            "  %in_hi_lt = i64.ult %b, %c128\n",
+            "  %is_hi = i64.xor %in_hi_lt, %in_lo\n",
+            "  %b_hi = i64.sub %b, %c64\n",
+            "  %hi_bit0 = i64.shr %hi_mask, %b_hi\n",
+            "  %hi_bit = i64.and %hi_bit0, %c1\n",
+            "  %hi_ok = i64.and %hi_bit, %is_hi\n",
+            "  %out = i64.or %lo_ok, %hi_ok\n",
+            "  ret %out\n",
+            "}\n",
+        ),
+    },
+    CanonicalDropInKernelSpec {
+        symbol: "noble_dns_label_header_check",
+        lean_spec_ctor: "dnsLabelHeaderCheck",
+        backend: CanonicalDropInBackend::FastCodegen,
+        source_rel_path: "kernels/canonical_dropin/noble_dns_label_header_check.nssa",
+        c_prototype: "uint64_t noble_dns_label_header_check(uint64_t byte_val);",
+        doc: "RFC 1035 DNS label header classifier (0=root, 1=label 1..63, 2=ptr, 3=reserved).",
+        nssa_src: concat!(
+            "fn noble_dns_label_header_check(%raw: i64) -> i64 {\n",
+            "  %mff = const 0xff\n",
+            "  %z = const 0\n",
+            "  %c63 = const 63\n",
+            "  %c64 = const 64\n",
+            "  %mc0 = const 0xc0\n",
+            "  %c1 = const 1\n",
+            "  %c3 = const 3\n",
+            "  %b = i64.and %raw, %mff\n",
+            "  %gt0 = i64.ult %z, %b\n",
+            "  %le63 = i64.ule %b, %c63\n",
+            "  %is_lbl = i64.and %gt0, %le63\n",
+            "  %ge64 = i64.ule %c64, %b\n",
+            "  %top2 = i64.and %b, %mc0\n",
+            "  %is_ptr = i64.eq %top2, %mc0\n",
+            "  %ptr_tag = i64.shl %is_ptr, %c1\n",
+            "  %t1 = i64.or %is_lbl, %ptr_tag\n",
+            "  %not_ptr = i64.ne %top2, %mc0\n",
+            "  %is_res = i64.and %ge64, %not_ptr\n",
+            "  %res_tag = i64.mul %is_res, %c3\n",
+            "  %out = i64.or %t1, %res_tag\n",
+            "  ret %out\n",
+            "}\n",
+        ),
+    },
+    CanonicalDropInKernelSpec {
+        symbol: "noble_utf8_is_ascii_word",
+        lean_spec_ctor: "utf8IsAsciiWord",
+        backend: CanonicalDropInBackend::FastCodegen,
+        source_rel_path: "kernels/canonical_dropin/noble_utf8_is_ascii_word.nssa",
+        c_prototype: "uint64_t noble_utf8_is_ascii_word(uint64_t word64);",
+        doc: "SWAR 8-byte UTF-8 ASCII fast-path detector ((w & 0x8080808080808080) == 0).",
+        nssa_src: concat!(
+            "fn noble_utf8_is_ascii_word(%w: i64) -> i64 {\n",
+            "  %mask = const 0x8080808080808080\n",
+            "  %z = const 0\n",
+            "  %hi = i64.and %w, %mask\n",
+            "  %ok = i64.eq %hi, %z\n",
+            "  ret %ok\n",
+            "}\n",
+        ),
+    },
+    CanonicalDropInKernelSpec {
+        symbol: "noble_resp2_prefix_classify",
+        lean_spec_ctor: "resp2PrefixClassify",
+        backend: CanonicalDropInBackend::FastCodegen,
+        source_rel_path: "kernels/canonical_dropin/noble_resp2_prefix_classify.nssa",
+        c_prototype: "uint64_t noble_resp2_prefix_classify(uint64_t byte_val);",
+        doc: "RESP2 wire type-prefix byte classifier (+=1, -=2, :=3, $=4, *=5, else 0).",
+        nssa_src: concat!(
+            "fn noble_resp2_prefix_classify(%raw: i64) -> i64 {\n",
+            "  %mff = const 0xff\n",
+            "  %c_plus = const 0x2b\n",
+            "  %c_minus = const 0x2d\n",
+            "  %c_colon = const 0x3a\n",
+            "  %c_dollar = const 0x24\n",
+            "  %c_star = const 0x2a\n",
+            "  %c1 = const 1\n",
+            "  %c2 = const 2\n",
+            "  %c3 = const 3\n",
+            "  %c5 = const 5\n",
+            "  %b = i64.and %raw, %mff\n",
+            "  %t1 = i64.eq %b, %c_plus\n",
+            "  %e2 = i64.eq %b, %c_minus\n",
+            "  %s2 = i64.shl %e2, %c1\n",
+            "  %t2 = i64.or %t1, %s2\n",
+            "  %e3 = i64.eq %b, %c_colon\n",
+            "  %s3 = i64.mul %e3, %c3\n",
+            "  %t3 = i64.or %t2, %s3\n",
+            "  %e4 = i64.eq %b, %c_dollar\n",
+            "  %s4 = i64.shl %e4, %c2\n",
+            "  %t4 = i64.or %t3, %s4\n",
+            "  %e5 = i64.eq %b, %c_star\n",
+            "  %s5 = i64.mul %e5, %c5\n",
+            "  %out = i64.or %t4, %s5\n",
+            "  ret %out\n",
+            "}\n",
+        ),
+    },
+];
+
+const CANONICAL_DB_KERNELS: &[CanonicalDropInKernelSpec] = &[
+    CanonicalDropInKernelSpec {
+        symbol: "noble_varint_u64_class",
+        lean_spec_ctor: "varintU64Class",
+        backend: CanonicalDropInBackend::FastCodegen,
+        source_rel_path: "kernels/canonical_dropin/noble_varint_u64_class.nssa",
+        c_prototype: "uint64_t noble_varint_u64_class(uint64_t byte_val);",
+        doc: "7-bit varint continuation-bit & payload extractor ((cont << 8) | (b & 0x7f)).",
+        nssa_src: concat!(
+            "fn noble_varint_u64_class(%raw: i64) -> i64 {\n",
+            "  %mff = const 0xff\n",
+            "  %m80 = const 0x80\n",
+            "  %m7f = const 0x7f\n",
+            "  %z = const 0\n",
+            "  %c8 = const 8\n",
+            "  %b = i64.and %raw, %mff\n",
+            "  %hi = i64.and %b, %m80\n",
+            "  %cont = i64.ne %hi, %z\n",
+            "  %cont_sh = i64.shl %cont, %c8\n",
+            "  %pay = i64.and %b, %m7f\n",
+            "  %out = i64.or %cont_sh, %pay\n",
+            "  ret %out\n",
+            "}\n",
+        ),
+    },
+    CanonicalDropInKernelSpec {
+        symbol: "noble_adler32_word_mix",
+        lean_spec_ctor: "adler32WordMix",
+        backend: CanonicalDropInBackend::FastCodegen,
+        source_rel_path: "kernels/canonical_dropin/noble_adler32_word_mix.nssa",
+        c_prototype:
+            "uint64_t noble_adler32_word_mix(uint64_t s1, uint64_t s2, uint64_t byte_val);",
+        doc: "RFC 1950 Adler-32 accumulator step returning ((s2' << 32) | s1').",
+        nssa_src: concat!(
+            "fn noble_adler32_word_mix(%s1: i64, %s2: i64, %byte: i64) -> i64 {\n",
+            "  %mff = const 0xff\n",
+            "  %m32 = const 0xffffffff\n",
+            "  %c32 = const 32\n",
+            "  %b = i64.and %byte, %mff\n",
+            "  %s1a = i64.add %s1, %b\n",
+            "  %s1n = i64.and %s1a, %m32\n",
+            "  %s2a = i64.add %s2, %s1n\n",
+            "  %s2n = i64.and %s2a, %m32\n",
+            "  %s2_hi = i64.shl %s2n, %c32\n",
+            "  %out = i64.or %s2_hi, %s1n\n",
+            "  ret %out\n",
+            "}\n",
+        ),
+    },
+    CanonicalDropInKernelSpec {
+        symbol: "noble_btree_key_cmp_u64",
+        lean_spec_ctor: "btreeKeyCmpU64",
+        backend: CanonicalDropInBackend::FastCodegen,
+        source_rel_path: "kernels/canonical_dropin/noble_btree_key_cmp_u64.nssa",
+        c_prototype: "int64_t noble_btree_key_cmp_u64(uint64_t a, uint64_t b);",
+        doc: "Unsigned 64-bit B-tree key comparator (-1 if a < b, 0 if a == b, 1 if a > b).",
+        nssa_src: concat!(
+            "fn noble_btree_key_cmp_u64(%a: i64, %b: i64) -> i64 {\n",
+            "  %gt = i64.ult %b, %a\n",
+            "  %lt = i64.ult %a, %b\n",
+            "  %out = i64.sub %gt, %lt\n",
+            "  ret %out\n",
+            "}\n",
+        ),
+    },
+    CanonicalDropInKernelSpec {
+        symbol: "noble_crc32_xor_mix_u64",
+        lean_spec_ctor: "crc32XorMixU64",
+        backend: CanonicalDropInBackend::FastCodegen,
+        source_rel_path: "kernels/canonical_dropin/noble_crc32_xor_mix_u64.nssa",
+        c_prototype: "uint64_t noble_crc32_xor_mix_u64(uint64_t crc, uint64_t word);",
+        doc: "Branchless Castagnoli CRC-32C (0x82f63b78) storage checksum fold step.",
+        nssa_src: concat!(
+            "fn noble_crc32_xor_mix_u64(%crc: i64, %word: i64) -> i64 {\n",
+            "  %m32 = const 0xffffffff\n",
+            "  %c1 = const 1\n",
+            "  %z = const 0\n",
+            "  %poly_c = const 0x82f63b78\n",
+            "  %x0 = i64.xor %crc, %word\n",
+            "  %x = i64.and %x0, %m32\n",
+            "  %lsb = i64.and %x, %c1\n",
+            "  %mask = i64.sub %z, %lsb\n",
+            "  %poly = i64.and %mask, %poly_c\n",
+            "  %shr = i64.shr %x, %c1\n",
+            "  %out = i64.xor %shr, %poly\n",
+            "  ret %out\n",
+            "}\n",
+        ),
+    },
+    CanonicalDropInKernelSpec {
+        symbol: "noble_page_slot_bounds_ok",
+        lean_spec_ctor: "pageSlotBoundsOk",
+        backend: CanonicalDropInBackend::FastCodegen,
+        source_rel_path: "kernels/canonical_dropin/noble_page_slot_bounds_ok.nssa",
+        c_prototype:
+            "uint64_t noble_page_slot_bounds_ok(uint64_t off, uint64_t len, uint64_t page_cap);",
+        doc: "Overflow-safe slotted-page extent check (off <= cap && len <= cap - off).",
+        nssa_src: concat!(
+            "fn noble_page_slot_bounds_ok(%off: i64, %len: i64, %cap: i64) -> i64 {\n",
+            "  %rem = i64.sub %cap, %off\n",
+            "  %ok1 = i64.ule %off, %cap\n",
+            "  %ok2 = i64.ule %len, %rem\n",
+            "  %ok = i64.and %ok1, %ok2\n",
+            "  ret %ok\n",
+            "}\n",
+        ),
+    },
+];
+
+fn canonical_dropin_suite_kernel_specs(
+    suite: DropInPackSuite,
+) -> &'static [CanonicalDropInKernelSpec] {
+    match suite {
+        DropInPackSuite::NobleCrypto => CANONICAL_CRYPTO_KERNELS,
+        DropInPackSuite::NobleParse => CANONICAL_PARSE_KERNELS,
+        DropInPackSuite::NobleDbKernels => CANONICAL_DB_KERNELS,
+    }
+}
+
+/// Sealed source-pin report minted EXCLUSIVELY by [`verify_canonical_dropin_packs_source_pin`]
+/// (`ZERO` `pub` fields, `ZERO` `Deserialize`, `ZERO` `Default`).
+///
+/// External callers cannot construct private fields (`E0451`) or read them directly (`E0616`):
+/// ```compile_fail,E0451
+/// use noble_tools::native_refine_cli::CanonicalIsaBasePinReport;
+/// use noble_tools::stdlib_ffi_pack::CanonicalDropInSourcePinReport;
+///
+/// fn forge(base_pin: CanonicalIsaBasePinReport) -> CanonicalDropInSourcePinReport {
+///     CanonicalDropInSourcePinReport {
+///         schema: "noble-canonical-dropin-source-pin-report/v1",
+///         admitted: true,
+///         execution_admitted: true,
+///         base_pin,
+///         dropin_packs_source_blake3: String::new(),
+///         dropin_packs_loc: 0,
+///         total_closure_loc: 0,
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use noble_tools::stdlib_ffi_pack::CanonicalDropInSourcePinReport;
+///
+/// fn leak(r: CanonicalDropInSourcePinReport) -> usize {
+///     r.total_closure_loc
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CanonicalDropInSourcePinReport {
+    schema: &'static str,
+    admitted: bool,
+    execution_admitted: bool,
+    base_pin: CanonicalIsaBasePinReport,
+    dropin_packs_source_blake3: String,
+    dropin_packs_loc: usize,
+    total_closure_loc: usize,
+}
+
+impl CanonicalDropInSourcePinReport {
+    #[must_use]
+    pub const fn schema(&self) -> &'static str {
+        self.schema
+    }
+
+    #[must_use]
+    pub const fn admitted(&self) -> bool {
+        self.admitted
+    }
+
+    #[must_use]
+    pub const fn execution_admitted(&self) -> bool {
+        self.execution_admitted
+    }
+
+    #[must_use]
+    pub fn base_pin(&self) -> &CanonicalIsaBasePinReport {
+        &self.base_pin
+    }
+
+    #[must_use]
+    pub fn dropin_packs_source_blake3(&self) -> &str {
+        self.dropin_packs_source_blake3.as_str()
+    }
+
+    #[must_use]
+    pub const fn dropin_packs_loc(&self) -> usize {
+        self.dropin_packs_loc
+    }
+
+    #[must_use]
+    pub const fn total_closure_loc(&self) -> usize {
+        self.total_closure_loc
+    }
+}
+
+/// Verify both the compact 5-module `NobleCanonicalIsaBase` closure (via
+/// `verify_canonical_isa_base_source_pin`) AND `NobleCanonicalDropInPacks.lean` (via `O_NOFOLLOW`
+/// symlink-free read + compiled-in BLAKE3 pin). Always emits `admitted: false`.
+pub fn verify_canonical_dropin_packs_source_pin(
+    proofs_dir: &Path,
+) -> Result<CanonicalDropInSourcePinReport, FfiPackError> {
+    let base_pin = verify_canonical_isa_base_source_pin(proofs_dir).map_err(|e| {
+        FfiPackError::new(
+            E_DROPIN_PACK_PIN_MISMATCH,
+            format!(
+                "NobleCanonicalIsaBase source pin check failed: {}: {}",
+                e.code, e.message
+            ),
+        )
+    })?;
+    let dropin_path = proofs_dir.join("NobleCanonicalDropInPacks.lean");
+    let bytes = read_regular_file_bounded(
+        &dropin_path,
+        MAX_PACK_FILE_BYTES,
+        "NobleCanonicalDropInPacks.lean",
+    )?;
+    let actual_b3 = encode_hex(blake3::hash(&bytes).as_bytes());
+    check_digest_eq(
+        &actual_b3,
+        PINNED_CANONICAL_DROPIN_PACKS_SOURCE_BLAKE3,
+        E_DROPIN_PACK_PIN_MISMATCH,
+        "NobleCanonicalDropInPacks.lean source BLAKE3 mismatch",
+    )?;
+    let text = std::str::from_utf8(&bytes).map_err(|e| {
+        FfiPackError::new(
+            E_DROPIN_PACK_PIN_MISMATCH,
+            format!("NobleCanonicalDropInPacks.lean is not valid UTF-8: {e}"),
+        )
+    })?;
+    let dropin_packs_loc = text.lines().count();
+    let total_closure_loc = base_pin.total_loc().saturating_add(dropin_packs_loc);
+    Ok(CanonicalDropInSourcePinReport {
+        schema: CANONICAL_DROPIN_SOURCE_PIN_REPORT_SCHEMA,
+        admitted: false,
+        execution_admitted: false,
+        base_pin,
+        dropin_packs_source_blake3: actual_b3,
+        dropin_packs_loc,
+        total_closure_loc,
+    })
+}
+
+/// Sealed summary returned by [`build_behavioral_spec_verified_dropin_pack`] on the compact
+/// `NobleCanonicalIsaBase` + `NobleCanonicalDropInPacks` closure (`execution_admitted` is ALWAYS
+/// `false` on the producer side; `ZERO` `pub` fields, `ZERO` `Deserialize`, `ZERO` `Default`).
+///
+/// External callers cannot construct private fields (`E0451`) or read them directly (`E0616`):
+/// ```compile_fail,E0451
+/// use std::collections::BTreeMap;
+/// use std::sync::Arc;
+/// use noble_tools::stdlib_ffi_pack::{CanonicalDropInPackBuildResult, DropInPackBuildResult};
+/// use noble_verify_core::lean_kernel_nostd::BaseEnvCheckpoint;
+///
+/// fn forge(
+///     build: DropInPackBuildResult,
+///     base_checkpoint: Arc<BaseEnvCheckpoint>,
+/// ) -> CanonicalDropInPackBuildResult {
+///     CanonicalDropInPackBuildResult {
+///         build,
+///         base_closure_blake3: String::new(),
+///         step_bounds: BTreeMap::new(),
+///         base_checkpoint,
+///         toolchain_pinned: true,
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use noble_tools::stdlib_ffi_pack::CanonicalDropInPackBuildResult;
+///
+/// fn leak(r: CanonicalDropInPackBuildResult) -> bool {
+///     r.build.execution_admitted
+/// }
+/// ```
+#[derive(Clone)]
+pub struct CanonicalDropInPackBuildResult {
+    build: DropInPackBuildResult,
+    base_closure_blake3: String,
+    step_bounds: BTreeMap<String, u64>,
+    base_checkpoint: Arc<BaseEnvCheckpoint>,
+    toolchain_pinned: bool,
+}
+
+impl CanonicalDropInPackBuildResult {
+    #[must_use]
+    pub fn build(&self) -> &DropInPackBuildResult {
+        &self.build
+    }
+
+    #[must_use]
+    pub const fn suite(&self) -> DropInPackSuite {
+        self.build.suite
+    }
+
+    #[must_use]
+    pub fn out_dir(&self) -> &Path {
+        &self.build.out_dir
+    }
+
+    #[must_use]
+    pub fn npkg_path(&self) -> &Path {
+        &self.build.npkg_path
+    }
+
+    #[must_use]
+    pub fn admission_policy_path(&self) -> &Path {
+        &self.build.admission_policy_path
+    }
+
+    #[must_use]
+    pub fn pinned_spec_manifest_path(&self) -> &Path {
+        &self.build.pinned_spec_manifest_path
+    }
+
+    #[must_use]
+    pub fn manifest_path(&self) -> &Path {
+        &self.build.manifest_path
+    }
+
+    #[must_use]
+    pub fn npkg_blake3(&self) -> &str {
+        &self.build.npkg_blake3
+    }
+
+    #[must_use]
+    pub fn base_closure_blake3(&self) -> &str {
+        &self.base_closure_blake3
+    }
+
+    #[must_use]
+    pub fn base_checkpoint(&self) -> &BaseEnvCheckpoint {
+        self.base_checkpoint.as_ref()
+    }
+
+    #[must_use]
+    pub fn step_bounds(&self) -> &BTreeMap<String, u64> {
+        &self.step_bounds
+    }
+
+    #[must_use]
+    pub const fn execution_admitted(&self) -> bool {
+        self.build.execution_admitted
+    }
+
+    #[must_use]
+    pub const fn symbol_count(&self) -> usize {
+        self.build.symbol_count
+    }
+
+    #[must_use]
+    pub const fn toolchain_pinned(&self) -> bool {
+        self.toolchain_pinned
+    }
+}
+
+/// Resolve directory containing compiled `NobleCanonicalDropInPacks.olean` from explicit override
+/// or environment variables only (never falls back to predictable `/tmp` paths).
+pub fn resolve_canonical_dropin_olean_dir(override_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = override_dir {
+        if p.join("NobleCanonicalDropInPacks.olean").is_file() {
+            return Some(p.to_path_buf());
+        }
+        return None;
+    }
+    for var in [
+        NOBLE_CANONICAL_DROPIN_OLEAN_DIR_ENV,
+        "NOBLE_LEAN_OLEAN_DIR",
+        "NOBLE_EXT6_TEST_OLEAN_DIR",
+    ] {
+        if let Some(v) = env::var_os(var).filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(v);
+            if p.join("NobleCanonicalDropInPacks.olean").is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+type CanonicalDropInBaseCache =
+    BTreeMap<(PathBuf, [u8; 32]), (Arc<BaseEnvCheckpoint>, Vec<u8>, bool)>;
+static CANONICAL_DROPIN_BASE_CACHE: OnceLock<Mutex<CanonicalDropInBaseCache>> = OnceLock::new();
+
+fn cached_canonical_dropin_base_env(
+    oleans: &VerifiedCanonicalDropInOleans,
+    staged_olean_dir: &Path,
+) -> Result<(Arc<BaseEnvCheckpoint>, Vec<u8>, bool), FfiPackError> {
+    let key = (oleans.canon_dir.clone(), oleans.combined_blake3);
+    let cache = CANONICAL_DROPIN_BASE_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((cp, ndjson, tc_pinned)) = guard.get(&key) {
+            return Ok((Arc::clone(cp), ndjson.clone(), *tc_pinned));
+        }
+    }
+    let (ndjson_bytes, tc_pinned) = export_pinned_behavioral_base_ndjson(
+        staged_olean_dir,
+        BehavioralBaseKind::CanonicalDropIn,
+    )?;
+    let ndjson_clone = ndjson_bytes.clone();
+    let roots = BehavioralBaseKind::CanonicalDropIn.base_roots();
+    let cp = std::thread::Builder::new()
+        .name("noble-dropin-canon-cp".to_string())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            checkpoint_base_env(
+                &ndjson_clone,
+                BaseCheckpointRoots::ReachableFrom(roots),
+                64 * 1024 * 1024,
+                &EXT6_KERNEL_LIMITS,
+            )
+        })
+        .map_err(|e| {
+            FfiPackError::new(
+                E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
+                format!("failed spawning canonical drop-in base checkpoint thread: {e}"),
+            )
+        })?
+        .join()
+        .map_err(|_| {
+            FfiPackError::new(
+                E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
+                "canonical drop-in base checkpoint thread panicked",
+            )
+        })?
+        .map_err(|e| {
+            FfiPackError::new(
+                E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
+                format!(
+                    "canonical drop-in base checkpoint invalid: {}: {}",
+                    e.code, e.message
+                ),
+            )
+        })?;
+    let arc_cp = Arc::new(cp);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, (Arc::clone(&arc_cp), ndjson_bytes.clone(), tc_pinned));
+    }
+    Ok((arc_cp, ndjson_bytes, tc_pinned))
+}
+
+fn format_lean_flat_u8_list(bytes: &[u8]) -> String {
+    let mut s = String::from("[");
+    for (idx, &b) in bytes.iter().enumerate() {
+        if idx > 0 {
+            s.push_str(", ");
+        }
+        let _ = write!(s, "0x{b:02x}");
+    }
+    s.push(']');
+    s
+}
+
+fn build_canonical_dropin_stmt_ast(code_def: &str, lean_spec_ctor: &str) -> OptionBNoStdExprAst {
+    let head = OptionBNoStdExprAst::Const(
+        BehavioralBaseKind::CanonicalDropIn
+            .required_head_predicate()
+            .to_string(),
+    );
+    let arg0 = OptionBNoStdExprAst::Const(code_def.to_string());
+    let arg1 = OptionBNoStdExprAst::Const(format!(
+        "{CANONICAL_DROPIN_SPEC_CTOR_PREFIX}{lean_spec_ctor}"
+    ));
+    OptionBNoStdExprAst::App(
+        Box::new(OptionBNoStdExprAst::App(Box::new(head), Box::new(arg0))),
+        Box::new(arg1),
+    )
+}
+
+fn elaborate_canonical_dropin_kernel_nld1(
+    tc: &VerifiedLean435Toolchain,
+    staged_olean_dir: &Path,
+    base_cp: &BaseEnvCheckpoint,
+    code_bytes: &[u8],
+    lean_spec_ctor: &str,
+) -> Result<(Vec<u8>, String, String, OptionBNoStdExprAst, [u8; 32]), FfiPackError> {
+    let out_guard = PrivateWorkDirGuard::create("noble-dropin-canon-out")?;
+    let out_dir = out_guard.path();
+
+    let code_def = "NobleDropInAutoCert.kernelCode";
+    let target_root = "NobleDropInAutoCert.kernel_behavioral_cert";
+    let lean_src = format!(
+        "import NobleCanonicalDropInPacks\n\
+         namespace NobleDropInAutoCert\n\
+         def kernelCode : List UInt8 := {}\n\
+         theorem kernel_behavioral_cert :\n    \
+           NobleCanonicalDropInPacks.CanonicalDropInBehavioralCert \
+           kernelCode {CANONICAL_DROPIN_SPEC_CTOR_PREFIX}{lean_spec_ctor} :=\n  \
+           NobleCanonicalDropInPacks.canonicalDropInBehavioralCert_of_validate \
+           kernelCode {CANONICAL_DROPIN_SPEC_CTOR_PREFIX}{lean_spec_ctor} (by decide)\n\
+         end NobleDropInAutoCert\n",
+        format_lean_flat_u8_list(code_bytes),
+    );
+    let lean_file = out_dir.join("NobleDropInAutoCert.lean");
+    let olean_file = out_dir.join("NobleDropInAutoCert.olean");
+    write_regular_file_atomic_nofollow(&lean_file, lean_src.as_bytes())?;
+    let lean_path_val = format!("{}:{}", out_dir.display(), staged_olean_dir.display());
+    let lean_out = Command::new(tc.lean_bin_dir.join("lean"))
+        .env_clear()
+        .arg("-R")
+        .arg(out_dir)
+        .arg("-o")
+        .arg(&olean_file)
+        .arg(&lean_file)
+        .env("LEAN_PATH", &lean_path_val)
+        .env("PATH", &tc.lean_bin_dir)
+        .output()
+        .map_err(|e| {
+            FfiPackError::new(
+                E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
+                format!("failed spawning Lean 4.35 for canonical drop-in cert: {e}"),
+            )
+        })?;
+    if !lean_out.status.success() {
+        return Err(FfiPackError::new(
+            E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
+            format!(
+                "Lean 4.35 canonical drop-in cert failed for {lean_spec_ctor} \
+                 (bytes={}): {}{}",
+                encode_hex(code_bytes),
+                String::from_utf8_lossy(&lean_out.stdout),
+                String::from_utf8_lossy(&lean_out.stderr)
+            ),
+        ));
+    }
+    let export_out = Command::new(tc.lean_bin_dir.join("leanexport"))
+        .env_clear()
+        .arg("NobleDropInAutoCert")
+        .arg("--")
+        .arg(target_root)
+        .env("LEAN_PATH", &lean_path_val)
+        .env("PATH", &tc.lean_bin_dir)
+        .output()
+        .map_err(|e| {
+            FfiPackError::new(
+                E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
+                format!("failed spawning leanexport for canonical drop-in cert: {e}"),
+            )
+        })?;
+    if !export_out.status.success() {
+        return Err(FfiPackError::new(
+            E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
+            format!(
+                "leanexport failed for canonical drop-in cert {lean_spec_ctor}: {}",
+                String::from_utf8_lossy(&export_out.stderr)
+            ),
+        ));
+    }
+    let full_ndjson = String::from_utf8(export_out.stdout).map_err(|e| {
+        FfiPackError::new(
+            E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
+            format!("leanexport output is not valid UTF-8: {e}"),
+        )
+    })?;
+    let nld1_bytes = encode_delta_from_text_export(
+        &full_ndjson,
+        base_cp.base_decl_names(),
+        base_cp.closure_blake3(),
+    )
+    .map_err(|e| {
+        FfiPackError::new(
+            E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
+            format!("failed encoding canonical drop-in NLD1 delta: {e}"),
+        )
+    })?;
+    let expected_stmt = build_canonical_dropin_stmt_ast(code_def, lean_spec_ctor);
+    let meaning_closure = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("noble-dropin-canon-mc".to_string())
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                derive_delta_meaning_closure_blake3(
+                    base_cp,
+                    &nld1_bytes,
+                    &expected_stmt,
+                    code_def,
+                    ByteListLayout::FlatU8,
+                    EXT6_KERNEL_LIMITS,
+                )
+            })
+            .map_err(|e| {
+                FfiPackError::new(
+                    E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
+                    format!("failed spawning meaning-closure thread: {e}"),
+                )
+            })?
+            .join()
+            .map_err(|_| {
+                FfiPackError::new(
+                    E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
+                    "meaning-closure thread panicked",
+                )
+            })?
+            .map_err(|e| {
+                FfiPackError::new(
+                    E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
+                    format!(
+                        "failed deriving canonical drop-in meaning_closure_blake3 ({}): {}",
+                        e.code, e.message
+                    ),
+                )
+            })
+    })?;
+    Ok((
+        nld1_bytes,
+        target_root.to_string(),
+        code_def.to_string(),
+        expected_stmt,
+        meaning_closure,
+    ))
+}
+
+/// Build a genuine behavioral drop-in pack across ALL 3 flagship suites (`noble-crypto`,
+/// `noble-parse`, `noble-db-kernels` — 5 real domain kernels per suite = 15 real symbols total)
+/// unified directly on the compact 9,877-LOC `NobleCanonicalIsaBase` +
+/// `NobleCanonicalDropInPacks` closure.
 ///
 /// Producer side ALWAYS emits `execution_admitted: false`. Genuine `admitted: true,
-/// spec_verified: true, evidence_tier: "SPEC_VERIFIED_BEHAVIORAL_EXT6"` is minted SOLELY by
-/// [`verify_behavioral_dropin_pack_with_out_of_band_policy`] against consumer-owned out-of-band
+/// spec_verified: true, evidence_tier: "SPEC_VERIFIED_BEHAVIORAL_CANONICAL_ISA"` is minted SOLELY
+/// by [`verify_behavioral_dropin_pack_with_out_of_band_policy`] against consumer-owned out-of-band
 /// policy + pins + base-closure digest.
 pub fn build_behavioral_spec_verified_dropin_pack(
     suite: DropInPackSuite,
     out_dir: &Path,
     lean_olean_dir: Option<&Path>,
-) -> Result<BehavioralDropInPackBuildResult, FfiPackError> {
+) -> Result<CanonicalDropInPackBuildResult, FfiPackError> {
     ensure_private_stage0_work_dir(out_dir, true)?;
-    let olean_dir = resolve_ext6_olean_dir(lean_olean_dir).ok_or_else(|| {
+    let olean_dir = resolve_canonical_dropin_olean_dir(lean_olean_dir).ok_or_else(|| {
         FfiPackError::new(
             E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
-            "NobleNativeRefineExt6.olean not found via lean_olean_dir or NOBLE_LEAN_OLEAN_DIR",
+            format!(
+                "NobleCanonicalDropInPacks.olean not found via lean_olean_dir or \
+                 {NOBLE_CANONICAL_DROPIN_OLEAN_DIR_ENV}"
+            ),
         )
     })?;
-    let specs = behavioral_suite_kernel_specs(suite);
+    let lean_bin = find_behavioral_lean_bin_dir().ok_or_else(|| {
+        FfiPackError::new(
+            E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
+            "Lean 4.35 (`lean` + `leanexport`) not found via NOBLE_LEAN_BIN_DIR/PATH",
+        )
+    })?;
+    let tc = verify_pinned_lean435_toolchain_nofollow(&lean_bin)?;
+    let verified_oleans = load_verified_canonical_dropin_oleans(&olean_dir)?;
+    let mut stage_guard = PrivateWorkDirGuard::create("noble-dropin-canon-stage")?;
+    let staged_olean_dir =
+        stage_canonical_dropin_oleans_readonly(&mut stage_guard, &verified_oleans)?;
+    let (base_cp, base_ndjson_bytes, cache_tc_pinned) =
+        cached_canonical_dropin_base_env(&verified_oleans, &staged_olean_dir)?;
+    let toolchain_pinned = tc.toolchain_pinned && cache_tc_pinned;
+    let base_closure_hex = encode_hex(&base_cp.closure_blake3());
+    check_digest_eq(
+        &base_closure_hex,
+        PINNED_CANONICAL_DROPIN_PACKS_MEANING_BLAKE3,
+        E_DROPIN_PACK_PIN_MISMATCH,
+        "NobleCanonicalDropInPacks base closure disagrees with compiled-in pin",
+    )?;
+    let specs = canonical_dropin_suite_kernel_specs(suite);
+    let callee_registry = CalleeRegistry::with_builtin_proved_kernels();
 
-    struct PreparedBehavioralSymbol {
+    struct PreparedCanonicalSymbol {
         symbol: &'static str,
         exec_offset: u32,
         size_bytes: u32,
@@ -6441,126 +7476,114 @@ pub fn build_behavioral_spec_verified_dropin_pack(
         nld1_bytes: Vec<u8>,
         target_root: String,
         code_def: String,
-        code_layout: ByteListLayout,
         expected_statement: OptionBNoStdExprAst,
         meaning_closure_blake3: [u8; 32],
         step_bound: u64,
     }
 
     let mut exec_text: Vec<u8> = Vec::new();
-    let mut prepared: Vec<PreparedBehavioralSymbol> = Vec::with_capacity(specs.len());
-    let mut anchor_bundle: Option<Ext6ElaboratedNld1Bundle> = None;
+    let mut prepared: Vec<PreparedCanonicalSymbol> = Vec::with_capacity(specs.len());
     let mut step_bounds: BTreeMap<String, u64> = BTreeMap::new();
 
     for spec in specs {
-        let compiled =
-            compile_store_world_ssa_regalloc(spec.nssa_src, Some(spec.symbol)).map_err(|e| {
-                FfiPackError::new(
-                    E_FFI_PACK_EMIT_FAILED,
-                    format!("regalloc compile failed for {}: {e}", spec.symbol),
-                )
-            })?;
-        let plan = generate_ext6_behavioral_certificate(spec.nssa_src, &compiled.text_bytes, None)
-            .map_err(|e| {
-                FfiPackError::new(
-                    E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
-                    format!(
-                        "Ext6 plan generation failed for {}: {}: {}",
-                        spec.symbol, e.code, e.message
-                    ),
-                )
-            })?
-            .ok_or_else(|| {
-                FfiPackError::new(
-                    E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
-                    format!("{} fell outside Ext6 behavioral fragment", spec.symbol),
-                )
-            })?;
-        if !plan.refines_exact_machine_bytes() {
-            return Err(FfiPackError::new(
-                E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN,
-                format!("{} plan does not refine exact machine bytes", spec.symbol),
-            ));
-        }
-        let bundle =
-            elaborate_and_export_ext6_behavioral_nld1(&plan, Some(&olean_dir)).map_err(|e| {
-                FfiPackError::new(
-                    E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
-                    format!(
-                        "Ext6 Lean 4.35 elaboration failed for {}: {}: {}",
-                        spec.symbol, e.code, e.message
-                    ),
-                )
-            })?;
-        let cp_b3 = bundle.base_checkpoint().closure_blake3();
-        match &anchor_bundle {
-            Some(existing) => {
-                if existing.base_checkpoint().closure_blake3() != cp_b3 {
-                    return Err(FfiPackError::new(
-                        E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
-                        "behavioral pack symbols disagree on base checkpoint closure",
-                    ));
-                }
+        let (text_bytes, stack_bound_bytes) = match spec.backend {
+            CanonicalDropInBackend::FastCodegen => {
+                let compiled = compile_store_world_ssa_fast(spec.nssa_src, &callee_registry)
+                    .map_err(|e| {
+                        FfiPackError::new(
+                            E_FFI_PACK_EMIT_FAILED,
+                            format!("fast codegen compile failed for {}: {e}", spec.symbol),
+                        )
+                    })?;
+                let frame = u32::try_from(compiled.frame_bytes).map_err(|_| {
+                    FfiPackError::new(
+                        E_FFI_PACK_EMIT_FAILED,
+                        format!("frame_bytes overflow for {}", spec.symbol),
+                    )
+                })?;
+                (compiled.text_bytes, frame)
             }
-            None => {
-                anchor_bundle = Some(bundle.clone());
+            CanonicalDropInBackend::Superopt => {
+                let compiled = compile_store_world_ssa_superopt(spec.nssa_src, Some(spec.symbol))
+                    .map_err(|e| {
+                    FfiPackError::new(
+                        E_FFI_PACK_EMIT_FAILED,
+                        format!("superopt compile failed for {}: {e}", spec.symbol),
+                    )
+                })?;
+                let stack = u32::try_from(compiled.static_stack_bound_bytes).map_err(|_| {
+                    FfiPackError::new(
+                        E_FFI_PACK_EMIT_FAILED,
+                        format!("static_stack_bound_bytes overflow for {}", spec.symbol),
+                    )
+                })?;
+                (compiled.text_bytes, stack)
             }
-        }
+        };
+        let (nld1_bytes, target_root, code_def, expected_statement, meaning_closure_blake3) =
+            elaborate_canonical_dropin_kernel_nld1(
+                &tc,
+                &staged_olean_dir,
+                base_cp.as_ref(),
+                &text_bytes,
+                spec.lean_spec_ctor,
+            )?;
         let sym_off = exec_text.len();
-        exec_text.extend_from_slice(&compiled.text_bytes);
+        exec_text.extend_from_slice(&text_bytes);
         let ssa_b3 = compute_alpha_canonical_ssa_blake3(spec.nssa_src);
         let mut sh = blake3::Hasher::new();
-        sh.update(b"noble-behavioral-dropin-sym-spec/v1\0");
+        sh.update(b"noble-canonical-dropin-sym-spec/v1\0");
         sh.update(spec.symbol.as_bytes());
+        sh.update(&[0u8]);
+        sh.update(spec.lean_spec_ctor.as_bytes());
         sh.update(&[0u8]);
         sh.update(ssa_b3.as_bytes());
         let sym_spec_id = *sh.finalize().as_bytes();
-
-        step_bounds.insert(spec.symbol.to_string(), bundle.step_bound());
-        prepared.push(PreparedBehavioralSymbol {
-            symbol: spec.symbol,
-            exec_offset: u32::try_from(sym_off).map_err(|_| {
-                FfiPackError::new(E_FFI_PACK_EMIT_FAILED, "behavioral exec_offset overflow")
-            })?,
-            size_bytes: u32::try_from(compiled.text_bytes.len()).map_err(|_| {
-                FfiPackError::new(E_FFI_PACK_EMIT_FAILED, "behavioral size_bytes overflow")
-            })?,
-            stack_bound_bytes: u32::try_from(compiled.static_stack_bound_bytes).unwrap_or(0),
-            spec_id: sym_spec_id,
-            nld1_bytes: bundle.nld1_bytes().to_vec(),
-            target_root: bundle.target_root().to_string(),
-            code_def: bundle.code_def().to_string(),
-            code_layout: bundle.code_layout(),
-            expected_statement: bundle.expected_statement().clone(),
-            meaning_closure_blake3: bundle.meaning_closure_blake3(),
-            step_bound: bundle.step_bound(),
-        });
-    }
-
-    let anchor_bundle = anchor_bundle.ok_or_else(|| {
-        FfiPackError::new(
-            E_DROPIN_PACK_BEHAVIORAL_PROOF_FAILED,
-            "behavioral pack produced zero symbols",
-        )
-    })?;
-    let base_closure_hex = encode_hex(&anchor_bundle.base_checkpoint().closure_blake3());
-    let base_kind =
-        BehavioralBaseKind::from_pinned_closure(&base_closure_hex).ok_or_else(|| {
+        let step_bound_usize = text_bytes.len().checked_add(1).ok_or_else(|| {
             FfiPackError::new(
-                E_DROPIN_PACK_PIN_MISMATCH,
-                format!(
-                    "elaborated base closure `{base_closure_hex}` is not a compiled-in \
-                 Ext5/Ext6 behavioral refinement pin"
-                ),
+                E_FFI_PACK_EMIT_FAILED,
+                format!("step_bound overflow for {}", spec.symbol),
             )
         })?;
+        let step_bound = u64::try_from(step_bound_usize).map_err(|_| {
+            FfiPackError::new(
+                E_FFI_PACK_EMIT_FAILED,
+                format!("step_bound u64 overflow for {}", spec.symbol),
+            )
+        })?;
+
+        step_bounds.insert(spec.symbol.to_string(), step_bound);
+        prepared.push(PreparedCanonicalSymbol {
+            symbol: spec.symbol,
+            exec_offset: u32::try_from(sym_off).map_err(|_| {
+                FfiPackError::new(
+                    E_FFI_PACK_EMIT_FAILED,
+                    "canonical drop-in exec_offset overflow",
+                )
+            })?,
+            size_bytes: u32::try_from(text_bytes.len()).map_err(|_| {
+                FfiPackError::new(
+                    E_FFI_PACK_EMIT_FAILED,
+                    "canonical drop-in size_bytes overflow",
+                )
+            })?,
+            stack_bound_bytes,
+            spec_id: sym_spec_id,
+            nld1_bytes,
+            target_root,
+            code_def,
+            expected_statement,
+            meaning_closure_blake3,
+            step_bound,
+        });
+    }
 
     let payload_bytes = build_wx_clean_elf64(ELF_EM_X86_64, &exec_text);
     let isa_profile = NpkgCoreIsaProfile::X86_64Baseline;
     let isa_profile_names = vec![isa_profile.as_str().to_string()];
 
     let mut spec_h = blake3::Hasher::new();
-    spec_h.update(b"noble-behavioral-dropin-suite-spec/v1\0");
+    spec_h.update(b"noble-canonical-dropin-suite-spec/v1\0");
     spec_h.update(suite.as_str().as_bytes());
     for p in &prepared {
         spec_h.update(&p.spec_id);
@@ -6568,7 +7591,7 @@ pub fn build_behavioral_spec_verified_dropin_pack(
     let bundle_spec_id = *spec_h.finalize().as_bytes();
 
     let mut contract_h = blake3::Hasher::new();
-    contract_h.update(b"noble-behavioral-dropin-suite-contract/v1\0");
+    contract_h.update(b"noble-canonical-dropin-suite-contract/v1\0");
     contract_h.update(&bundle_spec_id);
     for p in &prepared {
         contract_h.update(p.symbol.as_bytes());
@@ -6577,7 +7600,7 @@ pub fn build_behavioral_spec_verified_dropin_pack(
     let bundle_contract_id = *contract_h.finalize().as_bytes();
 
     let mut abi_h = blake3::Hasher::new();
-    abi_h.update(b"noble-behavioral-dropin-suite-abi/v1\0");
+    abi_h.update(b"noble-canonical-dropin-suite-abi/v1\0");
     abi_h.update(&bundle_contract_id);
     abi_h.update(isa_profile.as_str().as_bytes());
     let bundle_abi_id = *abi_h.finalize().as_bytes();
@@ -6587,7 +7610,7 @@ pub fn build_behavioral_spec_verified_dropin_pack(
         "suite": suite.as_str(),
         "isa_profiles": isa_profile_names,
         "symbol_count": prepared.len(),
-        "behavioral_refinement_kind": base_kind.required_head_predicate(),
+        "behavioral_refinement_kind": BehavioralBaseKind::CanonicalDropIn.required_head_predicate(),
         "execution_admitted": false,
     });
     let meta_bytes = serde_json::to_vec(&meta_json)
@@ -6623,18 +7646,17 @@ pub fn build_behavioral_spec_verified_dropin_pack(
     .map_err(|e| {
         FfiPackError::new(
             E_FFI_PACK_INVALID_NPKG_V3,
-            format!("build_npkg_v3_bytes failed for behavioral pack: {e}"),
+            format!("build_npkg_v3_bytes failed for canonical drop-in pack: {e}"),
         )
     })?;
 
     let view = verify_npkg_v3_structural_bytes(&npkg_bytes).map_err(|e| {
         FfiPackError::new(
             E_FFI_PACK_INVALID_NPKG_V3,
-            format!("structural verification failed for behavioral pack: {e}"),
+            format!("structural verification failed for canonical drop-in pack: {e}"),
         )
     })?;
 
-    let base_ndjson_bytes = export_pinned_behavioral_base_ndjson(&olean_dir, base_kind)?;
     let npkg_filename = suite.npkg_filename();
     let npkg_path = out_dir.join(npkg_filename);
     write_pack_file(&npkg_path, &npkg_bytes)?;
@@ -6646,18 +7668,13 @@ pub fn build_behavioral_spec_verified_dropin_pack(
     let mut policy_syms = Vec::with_capacity(prepared.len());
     let mut pinned_syms = Vec::with_capacity(prepared.len());
     for p in &prepared {
-        let layout_str = match p.code_layout {
-            ByteListLayout::FlatU8 => "flat_u8",
-            ByteListLayout::ChunkedListU8 => "chunked_list_u8",
-            ByteListLayout::Blake3ByteArrayRef => "blake3_bytearray_ref",
-        };
         let embedded_nld1_b3 = encode_hex(blake3::hash(&p.nld1_bytes).as_bytes());
         policy_syms.push(json!({
             "isa_profile": isa_profile.as_str(),
             "symbol": p.symbol,
             "target_root": p.target_root,
             "code_def": p.code_def,
-            "code_layout": layout_str,
+            "code_layout": "flat_u8",
             "meaning_closure_blake3": encode_hex(&p.meaning_closure_blake3),
             "expected_statement": stmt_ast_to_policy_json(&p.expected_statement),
             "step_bound": p.step_bound,
@@ -6770,31 +7787,36 @@ pub fn build_behavioral_spec_verified_dropin_pack(
         isa_profiles: isa_profile_names,
         execution_admitted: false,
     };
-    Ok(BehavioralDropInPackBuildResult {
+    Ok(CanonicalDropInPackBuildResult {
         build,
         base_closure_blake3: base_closure_hex,
         step_bounds,
-        anchor_bundle,
+        base_checkpoint: base_cp,
+        toolchain_pinned,
     })
 }
 
-/// Fail-closed Gate-17 behavioral verifier for genuine compiled-in-pinned `Ext5`/`Ext6` drop-in
-/// packs using **out-of-band** consumer-supplied trust anchors (`oob_pins_path`,
-/// `oob_policy_path`, and `expected_base_closure_blake3`).
+/// Fail-closed Gate-17 behavioral verifier for genuine compiled-in-pinned
+/// `NobleCanonicalDropInPacks` (compact 9,877-LOC `NobleCanonicalIsaBase` closure) and
+/// `Ext5`/`Ext6` drop-in packs using **out-of-band** consumer-supplied trust anchors
+/// (`oob_pins_path`, `oob_policy_path`, and `expected_base_closure_blake3`).
 ///
 /// Enforces:
 /// 1. `oob_pins_path` and `oob_policy_path` reside outside `pack_dir` and are symlink-free.
-/// 2. `expected_base_closure_blake3` MUST match a compiled-in `Ext5`/`Ext6` machine-byte-decoding
-///    behavioral refinement pin (`PINNED_EXT6_MEANING_BLAKE3`,
+/// 2. `expected_base_closure_blake3` MUST match a compiled-in machine-byte-decoding behavioral
+///    refinement pin (`PINNED_CANONICAL_DROPIN_PACKS_MEANING_BLAKE3`, `PINNED_EXT6_MEANING_BLAKE3`,
 ///    `PINNED_EXT6_BUF_CERT_MEANING_BLAKE3`, or `PINNED_EXT5_SCALAR_CERT_MEANING_BLAKE3`).
-/// 3. Zero `Eq c c` / reflexivity / digest-only statements: every symbol's `expected_statement`,
-///    `target_root`, `code_layout`, and decoded `NLD1` declarations are verified against the
-///    required compiled-in behavioral predicate (`E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN` otherwise).
-/// 4. Real Gate-17 `verify_npkg_v3_embed_admitted` replay over 100% of embedded `NLD1` proofs.
+/// 3. Policy/pin cross-validation (`suite`, `npkg_filename`, mandatory `embedded_nld1_blake3`, and
+///    for `CanonicalDropIn` exact 5-symbol suite membership + exact symbol-to-`CanonicalDropInSpecId`
+///    constructor binding).
+/// 4. Zero `Eq c c` / reflexivity / digest-only / `ForallE` statements: every symbol's
+///    `expected_statement`, `target_root`, `code_layout`, and decoded `NLD1` declarations are
+///    verified against the required compiled-in behavioral predicate.
+/// 5. Real Gate-17 `verify_npkg_v3_embed_admitted` replay over 100% of embedded `NLD1` proofs.
 ///
 /// This is the SOLE function in `stdlib_ffi_pack` that may mint a sealed
-/// [`DropInPackAdmissionReport`] with `admitted: true, spec_verified: true,
-/// evidence_tier: "SPEC_VERIFIED_BEHAVIORAL_EXT6"`.
+/// [`DropInPackAdmissionReport`] with `admitted: true, spec_verified: true`
+/// (`SPEC_VERIFIED_BEHAVIORAL_CANONICAL_ISA` or `SPEC_VERIFIED_BEHAVIORAL_EXT6`).
 pub fn verify_behavioral_dropin_pack_with_out_of_band_policy(
     pack_dir: &Path,
     oob_pins_path: &Path,
@@ -6809,8 +7831,8 @@ pub fn verify_behavioral_dropin_pack_with_out_of_band_policy(
                 E_DROPIN_PACK_REFLEXIVITY_FORBIDDEN,
                 format!(
                     "expected_base_closure_blake3 `{expected_base_closure_blake3}` is not a \
-                     compiled-in Ext5/Ext6 machine-byte behavioral refinement pin; refusing \
-                     {DROPIN_EVIDENCE_TIER_SPEC_VERIFIED_BEHAVIORAL_EXT6}"
+                     compiled-in CanonicalDropIn/Ext5/Ext6 machine-byte behavioral refinement pin; \
+                     refusing {DROPIN_EVIDENCE_TIER_SPEC_VERIFIED_BEHAVIORAL_CANONICAL_ISA}"
                 ),
             )
         })?;
@@ -6881,6 +7903,14 @@ pub fn verify_behavioral_dropin_pack_with_out_of_band_policy(
         return Err(FfiPackError::new(
             E_DROPIN_PACK_PIN_MISMATCH,
             "manifest.json package_name/npkg_filename disagrees with pinned-spec-manifest",
+        ));
+    }
+    if policy_val.get("suite").and_then(Value::as_str) != Some(suite.as_str())
+        || policy_val.get("npkg_filename").and_then(Value::as_str) != Some(npkg_filename)
+    {
+        return Err(FfiPackError::new(
+            E_DROPIN_PACK_PIN_MISMATCH,
+            "admission-policy.json suite/npkg_filename disagrees with pinned-spec-manifest",
         ));
     }
     let npkg_rel = validate_safe_rel_path(npkg_filename, "npkg_filename")?;
@@ -7091,11 +8121,29 @@ pub fn verify_behavioral_dropin_pack_with_out_of_band_policy(
                 format!("duplicate pinned symbol entry ({isa}, {sym})"),
             ));
         }
-        if let Some(nld1_hex) = entry.get("embedded_nld1_blake3").and_then(Value::as_str) {
-            validate_lower_hex32(nld1_hex, "embedded_nld1_blake3")?;
-            expected_nld1_digests.insert(key, nld1_hex.to_string());
-        }
+        let nld1_hex = entry
+            .get("embedded_nld1_blake3")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                FfiPackError::new(
+                    E_FFI_PACK_INVALID_MANIFEST,
+                    format!("pinned symbol ({isa}, {sym}) missing embedded_nld1_blake3"),
+                )
+            })?;
+        validate_lower_hex32(nld1_hex, "embedded_nld1_blake3")?;
+        expected_nld1_digests.insert(key, nld1_hex.to_string());
     }
+
+    let canonical_suite_ctor_map: BTreeMap<&'static str, &'static str> =
+        if base_kind == BehavioralBaseKind::CanonicalDropIn {
+            canonical_dropin_suite_kernel_specs(suite)
+                .iter()
+                .map(|spec| (spec.symbol, spec.lean_spec_ctor))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
 
     let mut expected_statements: BTreeMap<(String, String), OptionBNoStdExprAst> = BTreeMap::new();
     let mut symbol_bindings: BTreeMap<(String, String), DeltaCodeBinding> = BTreeMap::new();
@@ -7172,12 +8220,27 @@ pub fn verify_behavioral_dropin_pack_with_out_of_band_policy(
             )
         })?;
         let stmt_ast = parse_policy_stmt_value(stmt_val, 0)?;
+        let expected_canonical_ctor = if base_kind == BehavioralBaseKind::CanonicalDropIn {
+            let ctor = canonical_suite_ctor_map.get(sym).copied().ok_or_else(|| {
+                FfiPackError::new(
+                    E_DROPIN_PACK_PIN_MISMATCH,
+                    format!(
+                        "policy symbol `{sym}` is not in canonical suite `{}` 5-symbol set",
+                        suite.as_str()
+                    ),
+                )
+            })?;
+            Some(ctor)
+        } else {
+            None
+        };
         validate_behavioral_statement_not_reflexive(
             &stmt_ast,
             target_root,
             code_def,
             code_layout,
             base_kind,
+            expected_canonical_ctor,
         )?;
         let key = (isa.to_string(), sym.to_string());
         if expected_statements.insert(key.clone(), stmt_ast).is_some() {
@@ -7197,6 +8260,30 @@ pub fn verify_behavioral_dropin_pack_with_out_of_band_policy(
         );
     }
 
+    if base_kind == BehavioralBaseKind::CanonicalDropIn {
+        let expected_syms: BTreeSet<&str> = canonical_suite_ctor_map.keys().copied().collect();
+        let policy_syms: BTreeSet<&str> = expected_statements
+            .keys()
+            .map(|(_, s)| s.as_str())
+            .collect();
+        let pinned_syms: BTreeSet<&str> = expected_symbol_spec_ids
+            .keys()
+            .map(|(_, s)| s.as_str())
+            .collect();
+        if policy_syms != expected_syms || pinned_syms != expected_syms {
+            return Err(FfiPackError::new(
+                E_DROPIN_PACK_PIN_MISMATCH,
+                format!(
+                    "canonical suite `{}` requires exact 5-symbol set ({:?}); got policy={:?}, pins={:?}",
+                    suite.as_str(),
+                    expected_syms,
+                    policy_syms,
+                    pinned_syms
+                ),
+            ));
+        }
+    }
+
     let auth = NpkgV3Auth::ProofReplayWithOptionalPins {
         expected_spec_id: Some(expected_spec_id),
         expected_exec_text_blake3: Some(expected_exec_b3),
@@ -7210,16 +8297,36 @@ pub fn verify_behavioral_dropin_pack_with_out_of_band_policy(
         limits: EXT6_KERNEL_LIMITS,
     };
     let t0 = Instant::now();
-    let (embed_binding, admitted) = verify_npkg_v3_embed_admitted(&npkg_bytes, &auth, &policy)
-        .map_err(|e| {
-            FfiPackError::new(
-                E_DROPIN_PACK_ADMISSION_FAILED,
-                format!(
-                    "Gate-17 verify_npkg_v3_embed_admitted rejected behavioral pack: {}: {}",
-                    e.code, e.message
-                ),
-            )
-        })?;
+    let (embed_binding, admitted) = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("noble-dropin-gate17".to_string())
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                verify_npkg_v3_embed_admitted(&npkg_bytes, &auth, &policy)
+            })
+            .map_err(|e| {
+                FfiPackError::new(
+                    E_DROPIN_PACK_ADMISSION_FAILED,
+                    format!("failed spawning Gate-17 replay thread: {e}"),
+                )
+            })?
+            .join()
+            .map_err(|_| {
+                FfiPackError::new(
+                    E_DROPIN_PACK_ADMISSION_FAILED,
+                    "Gate-17 replay thread panicked",
+                )
+            })?
+            .map_err(|e| {
+                FfiPackError::new(
+                    E_DROPIN_PACK_ADMISSION_FAILED,
+                    format!(
+                        "Gate-17 verify_npkg_v3_embed_admitted rejected behavioral pack: {}: {}",
+                        e.code, e.message
+                    ),
+                )
+            })
+    })?;
     let replay_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
     let inner = admitted.view();
     if !inner.admitted()
@@ -7284,15 +8391,22 @@ pub fn verify_behavioral_dropin_pack_with_out_of_band_policy(
                 ));
             }
         }
-        if let Some(exp_nld1) = expected_nld1_digests.get(&key) {
-            let actual_nld1 = encode_hex(pe.nld1_blake3());
-            check_digest_eq(
-                &actual_nld1,
-                exp_nld1,
+        let exp_nld1 = expected_nld1_digests.get(&key).ok_or_else(|| {
+            FfiPackError::new(
                 E_DROPIN_PACK_PIN_MISMATCH,
-                &format!("embedded_nld1_blake3 mismatch for ({}, {})", key.0, key.1),
-            )?;
-        }
+                format!(
+                    "missing pinned embedded_nld1_blake3 for ({}, {})",
+                    key.0, key.1
+                ),
+            )
+        })?;
+        let actual_nld1 = encode_hex(pe.nld1_blake3());
+        check_digest_eq(
+            &actual_nld1,
+            exp_nld1,
+            E_DROPIN_PACK_PIN_MISMATCH,
+            &format!("embedded_nld1_blake3 mismatch for ({}, {})", key.0, key.1),
+        )?;
         let delta = decode_binary_delta_export_with_limit(pe.nld1_slice(), MAX_DELTA_WIRE_BYTES)
             .map_err(|e| {
                 FfiPackError::new(
@@ -7324,7 +8438,7 @@ pub fn verify_behavioral_dropin_pack_with_out_of_band_policy(
         spec_verified: true,
         integrity_bound: true,
         bytearray_ref_digest_bound: false,
-        evidence_tier: DROPIN_EVIDENCE_TIER_SPEC_VERIFIED_BEHAVIORAL_EXT6,
+        evidence_tier: base_kind.evidence_tier(),
         self_attested_in_bundle_only: false,
         code_bound: true,
         authenticated: true,

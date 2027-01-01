@@ -11,19 +11,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
-use std::io::Read as _;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{Read as _, Write as _};
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use noble_lower::store_world_regalloc::compile_store_world_ssa_regalloc;
 use noble_pcc::cli::{cli_arg_val_checked, parse_opt_u64_checked};
 use noble_pcc::pcc_elf::toolchain::{
     PINNED_LEANEXPORT_435_BLAKE3, PINNED_LEAN_435_BINARY_BLAKE3, PINNED_LEAN_435_STORE_PREFIX,
-    PINNED_LIBLEANSHARED_435_BLAKE3,
+    PINNED_LIBINIT_SHARED_435_BLAKE3, PINNED_LIBLEANSHARED_435_BLAKE3,
 };
 use noble_pcc::pcc_elf::NOBLE_TOOLCHAIN_DIR_ENV;
 use noble_pcc::pqc_lms::{decode_hex, encode_hex};
@@ -35,8 +37,9 @@ use noble_store_core::fs_slot::{reject_symlink_in_path, verify_existing_dir_no_s
 use noble_verify_core::lean_kernel_nostd::{
     checkpoint_base_env, derive_delta_meaning_closure_blake3,
     derive_delta_meaning_closure_blake3_reflective, BaseCheckpointRoots, BaseEnvCheckpoint,
-    DeltaVerifyPolicy, KernelCheckLimits,
+    DeltaCodeBinding, DeltaVerifyPolicy, KernelCheckLimits,
 };
+use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
 use noble_verify_core::option_b_dag::{decode_hex32_strict, ByteListLayout, OptionBNoStdExprAst};
 use noble_verify_core::ports::NoStdLeanKernel;
 use noble_verify_ext::encode_delta_from_text_export;
@@ -2410,30 +2413,72 @@ fn resolve_ext5_olean_dir(override_dir: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-struct Ext5TempDirGuard(PathBuf);
+struct Ext5TempDirGuard {
+    root: PathBuf,
+    readonly_subdirs: Vec<PathBuf>,
+}
 
 impl Ext5TempDirGuard {
     fn create(prefix: &str) -> Result<Self, WitnessCheckError> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("noble-{prefix}-{}-{seq}", std::process::id()));
-        fs::create_dir_all(&dir).map_err(|e| {
-            werr(
-                "E_IO",
-                format!("failed creating temp dir `{}`: {e}", dir.display()),
-            )
-        })?;
-        Ok(Self(dir))
+        let base_tmp = std::env::temp_dir();
+        let pid = std::process::id();
+        for _attempt in 0..16u32 {
+            let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0u128, |d| d.as_nanos());
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"noble-temp-dir/v1");
+            hasher.update(prefix.as_bytes());
+            hasher.update(&pid.to_le_bytes());
+            hasher.update(&seq.to_le_bytes());
+            hasher.update(&nanos.to_le_bytes());
+            let tag = encode_hex(&hasher.finalize().as_bytes()[..12]);
+            let dir = base_tmp.join(format!("noble-{prefix}-{pid}-{tag}"));
+            let mut builder = DirBuilder::new();
+            #[cfg(unix)]
+            {
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => {
+                    return Ok(Self {
+                        root: dir,
+                        readonly_subdirs: Vec::new(),
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(werr(
+                        "E_IO",
+                        format!("failed creating private temp dir `{}`: {e}", dir.display()),
+                    ));
+                }
+            }
+        }
+        Err(werr(
+            "E_IO",
+            format!("exhausted retries creating unique temp dir for `{prefix}`"),
+        ))
     }
 
     fn path(&self) -> &Path {
-        self.0.as_path()
+        self.root.as_path()
+    }
+
+    fn register_readonly_subdir(&mut self, dir: PathBuf) {
+        self.readonly_subdirs.push(dir);
     }
 }
 
 impl Drop for Ext5TempDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        #[cfg(unix)]
+        for dir in &self.readonly_subdirs {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -5442,13 +5487,19 @@ pub fn verify_canonical_isa_base_source_pin(
     let dir_lmeta = fs::symlink_metadata(proofs_dir).map_err(|e| {
         werr(
             E_CANONICAL_ISA_BASE_PIN_MISMATCH,
-            format!("failed lstat for proofs_dir `{}`: {e}", proofs_dir.display()),
+            format!(
+                "failed lstat for proofs_dir `{}`: {e}",
+                proofs_dir.display()
+            ),
         )
     })?;
     if dir_lmeta.file_type().is_symlink() || !dir_lmeta.is_dir() {
         return Err(werr(
             E_CANONICAL_ISA_BASE_PIN_MISMATCH,
-            format!("proofs_dir `{}` must be a non-symlink directory", proofs_dir.display()),
+            format!(
+                "proofs_dir `{}` must be a non-symlink directory",
+                proofs_dir.display()
+            ),
         ));
     }
 
@@ -5498,5 +5549,2656 @@ pub fn verify_canonical_isa_base_source_pin(
         module_count: CANONICAL_ISA_BASE_CLOSURE_PINS.len(),
         total_loc,
         module_digests,
+    })
+}
+
+// ============================================================================
+// Track V15-P1: Relational Equivalence (`src_nssa' ≡ frozen_prog`) +
+// Unified 3-ISA (`x86_64` / `aarch64` / `riscv64`) Behavioral Auto-Prover
+// ============================================================================
+
+/// Environment variable locating prebuilt `NobleRelEquivMultiIsa.olean`.
+pub const NOBLE_REL_EQUIV_OLEAN_DIR_ENV: &str = "NOBLE_REL_EQUIV_OLEAN_DIR";
+
+/// Compiled-in BLAKE3 digest of `verification/gpu-lower/proofs/NobleRelEquivMultiIsa.lean`.
+pub const PINNED_REL_EQUIV_MULTI_ISA_SOURCE_BLAKE3: &str =
+    "f8a71ce165b18f172b439154513f708f14d89ef16f86e4bc86ccd99fa0522b6c";
+
+/// Compiled-in canonical `BaseEnvCheckpoint` meaning-closure BLAKE3 for
+/// `NobleRelEquivMultiIsa` (`relEquivIsaCert_of_validate` + `multiIsaBehavioralCert_of_validate`).
+pub const PINNED_REL_EQUIV_MULTI_ISA_MEANING_BLAKE3: &str =
+    "01028ca88ab369658685db6ba86bd6cf4e1add636a5f9bc9022f992cf6201def";
+
+/// Schema identifier for sealed 3-ISA fat behavioral proof reports.
+pub const MULTI_ISA_FAT_PROOF_REPORT_SCHEMA: &str = "noble-multi-isa-fat-proof-report/v1";
+
+/// Schema identifier for sealed relational-equivalence elaborated bundles.
+pub const REL_EQUIV_BUNDLE_SCHEMA: &str = "noble-rel-equiv-isa-nld1-bundle/v1";
+
+/// Error code: Lean 4.35 or `NobleRelEquivMultiIsa.olean` is unavailable.
+pub const E_REL_EQUIV_UNAVAILABLE: &str = "E_REL_EQUIV_UNAVAILABLE";
+/// Error code: resolved `NobleRelEquivMultiIsa.olean` base closure differs from compiled-in pin.
+pub const E_REL_EQUIV_BASE_PIN_MISMATCH: &str = "E_REL_EQUIV_BASE_PIN_MISMATCH";
+/// Error code: `.nssa` program uses an operation outside the sound `RelProg` fragment.
+pub const E_REL_EQUIV_UNSUPPORTED_OP: &str = "E_REL_EQUIV_UNSUPPORTED_OP";
+/// Error code: Lean 4.35 elaboration, `leanexport`, or `NoStdLeanKernel` check failed.
+pub const E_REL_EQUIV_ELAB_FAILED: &str = "E_REL_EQUIV_ELAB_FAILED";
+/// Error code: multi-ISA native leaf encoder could not encode the `RelProg` expression.
+pub const E_MULTI_ISA_ENCODE_FAILED: &str = "E_MULTI_ISA_ENCODE_FAILED";
+
+/// Deterministic `#![no_std]` CIC kernel limits for `NobleRelEquivMultiIsa` (`FlatU8` code lists).
+pub const REL_EQUIV_KERNEL_LIMITS: KernelCheckLimits = KernelCheckLimits {
+    max_steps: 100_000_000,
+    max_depth: 1024,
+    max_expr_nodes: 10_000_000,
+    max_decls: 100_000,
+};
+
+const REL_EQUIV_MAX_BASE_NDJSON_BYTES: usize = 64 * 1024 * 1024;
+const REL_EQUIV_MAX_LOOP_BOUND: u64 = 65_536;
+/// Maximum `RelExprAst` node budget to prevent exponential DAG-to-tree expansion in `.nssa` lowering.
+pub const REL_EQUIV_MAX_EXPR_NODES: usize = 4_096;
+const REL_EQUIV_MAX_OLEAN_BYTES: usize = 64 * 1024 * 1024;
+const REL_EQUIV_CODE_DEF: &str = "nobleRelEquivCodeBytes";
+const REL_EQUIV_TARGET_ROOT: &str = "nobleRelEquivIsaCert";
+
+const MULTI_ISA_X86_CODE_DEF: &str = "nobleMultiIsaX86Bytes";
+const MULTI_ISA_ARM_CODE_DEF: &str = "nobleMultiIsaArm64Bytes";
+const MULTI_ISA_RV_CODE_DEF: &str = "nobleMultiIsaRv64Bytes";
+const MULTI_ISA_X86_TARGET_ROOT: &str = "nobleMultiIsaX86Cert";
+const MULTI_ISA_ARM_TARGET_ROOT: &str = "nobleMultiIsaArm64Cert";
+const MULTI_ISA_RV_TARGET_ROOT: &str = "nobleMultiIsaRv64Cert";
+
+const REL_EQUIV_BASE_ROOTS: &[&str] = &[
+    "NobleRelEquivMultiIsa.relEquivIsaCert_of_validate",
+    "NobleRelEquivMultiIsa.multiIsaBehavioralCert_of_validate",
+    "Decidable.decide",
+    "UInt8.instOfNat",
+    "BitVec.instOfNat",
+];
+
+/// Binary operators supported in `NobleRelEquivMultiIsa.RelBinOp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum RelBinOpAst {
+    Add,
+    Sub,
+    Mul,
+    Band,
+    Bor,
+    Bxor,
+    Shl,
+    Shr,
+}
+
+impl RelBinOpAst {
+    fn lean_ctor(self) -> &'static str {
+        match self {
+            Self::Add => "NobleRelEquivMultiIsa.RelBinOp.add",
+            Self::Sub => "NobleRelEquivMultiIsa.RelBinOp.sub",
+            Self::Mul => "NobleRelEquivMultiIsa.RelBinOp.mul",
+            Self::Band => "NobleRelEquivMultiIsa.RelBinOp.band",
+            Self::Bor => "NobleRelEquivMultiIsa.RelBinOp.bor",
+            Self::Bxor => "NobleRelEquivMultiIsa.RelBinOp.bxor",
+            Self::Shl => "NobleRelEquivMultiIsa.RelBinOp.shl",
+            Self::Shr => "NobleRelEquivMultiIsa.RelBinOp.shr",
+        }
+    }
+}
+
+/// Pure scalar + bounded-loop expression AST matching `NobleRelEquivMultiIsa.RelExpr`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum RelExprAst {
+    Arg(usize),
+    LocalVar(usize),
+    Const64(u64),
+    Bin {
+        op: RelBinOpAst,
+        lhs: Box<RelExprAst>,
+        rhs: Box<RelExprAst>,
+    },
+    LetBind {
+        val: Box<RelExprAst>,
+        body: Box<RelExprAst>,
+    },
+    BoundedLoop {
+        count: usize,
+        init: Box<RelExprAst>,
+        step: Box<RelExprAst>,
+    },
+}
+
+/// Pure 4-argument `.nssa` program lowered faithfully to `NobleRelEquivMultiIsa.RelProg`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RelProgAst {
+    pub fn_name: String,
+    pub ssa_blake3: String,
+    pub arity: usize,
+    pub body: RelExprAst,
+}
+
+/// Closed 3-ISA enum matching `NobleCanonicalIsaBase.IsaArch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum RelIsaArch {
+    X86_64,
+    Aarch64,
+    Riscv64,
+}
+
+impl RelIsaArch {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+            Self::Riscv64 => "riscv64",
+        }
+    }
+
+    pub const fn isa_profile(self) -> NpkgCoreIsaProfile {
+        match self {
+            Self::X86_64 => NpkgCoreIsaProfile::X86_64Baseline,
+            Self::Aarch64 => NpkgCoreIsaProfile::Aarch64Neon,
+            Self::Riscv64 => NpkgCoreIsaProfile::Riscv64,
+        }
+    }
+
+    pub const fn lean_ctor(self) -> &'static str {
+        match self {
+            Self::X86_64 => "NobleCanonicalIsaBase.IsaArch.x86_64",
+            Self::Aarch64 => "NobleCanonicalIsaBase.IsaArch.aarch64",
+            Self::Riscv64 => "NobleCanonicalIsaBase.IsaArch.riscv64",
+        }
+    }
+
+    pub const fn code_def_name(self) -> &'static str {
+        match self {
+            Self::X86_64 => MULTI_ISA_X86_CODE_DEF,
+            Self::Aarch64 => MULTI_ISA_ARM_CODE_DEF,
+            Self::Riscv64 => MULTI_ISA_RV_CODE_DEF,
+        }
+    }
+
+    pub const fn target_root_name(self) -> &'static str {
+        match self {
+            Self::X86_64 => MULTI_ISA_X86_TARGET_ROOT,
+            Self::Aarch64 => MULTI_ISA_ARM_TARGET_ROOT,
+            Self::Riscv64 => MULTI_ISA_RV_TARGET_ROOT,
+        }
+    }
+}
+
+fn shift_up_rel_expr(expr: &RelExprAst, cutoff: usize) -> RelExprAst {
+    match expr {
+        RelExprAst::Arg(i) => RelExprAst::Arg(*i),
+        RelExprAst::Const64(v) => RelExprAst::Const64(*v),
+        RelExprAst::LocalVar(k) => {
+            if *k >= cutoff {
+                RelExprAst::LocalVar(k.saturating_add(1))
+            } else {
+                RelExprAst::LocalVar(*k)
+            }
+        }
+        RelExprAst::Bin { op, lhs, rhs } => RelExprAst::Bin {
+            op: *op,
+            lhs: Box::new(shift_up_rel_expr(lhs, cutoff)),
+            rhs: Box::new(shift_up_rel_expr(rhs, cutoff)),
+        },
+        RelExprAst::LetBind { val, body } => RelExprAst::LetBind {
+            val: Box::new(shift_up_rel_expr(val, cutoff)),
+            body: Box::new(shift_up_rel_expr(body, cutoff.saturating_add(1))),
+        },
+        RelExprAst::BoundedLoop { count, init, step } => RelExprAst::BoundedLoop {
+            count: *count,
+            init: Box::new(shift_up_rel_expr(init, cutoff)),
+            step: Box::new(shift_up_rel_expr(step, cutoff.saturating_add(1))),
+        },
+    }
+}
+
+fn collect_written_slots(
+    stmt: &StoreWorldStmt,
+    out: &mut BTreeSet<usize>,
+) -> Result<(), WitnessCheckError> {
+    match stmt {
+        StoreWorldStmt::Nop => Ok(()),
+        StoreWorldStmt::SetConst { dst, imm: _ } => {
+            out.insert(*dst);
+            Ok(())
+        }
+        StoreWorldStmt::Copy { dst, src: _ } => {
+            out.insert(*dst);
+            Ok(())
+        }
+        StoreWorldStmt::BinOp {
+            op,
+            dst,
+            lhs: _,
+            rhs: _,
+        } => {
+            let _ = map_scalar_binop_to_rel(*op)?;
+            out.insert(*dst);
+            Ok(())
+        }
+        StoreWorldStmt::Pair(a, b) => {
+            collect_written_slots(a, out)?;
+            collect_written_slots(b, out)
+        }
+        StoreWorldStmt::ForLoop {
+            count_slot: _,
+            iter_slot: _,
+            body,
+        } => collect_written_slots(body, out),
+        StoreWorldStmt::Load {
+            rc: _,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::LoadBE {
+            rc: _,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::Store {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        }
+        | StoreWorldStmt::StoreBE {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        }
+        | StoreWorldStmt::Call {
+            dst: _,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        }
+        | StoreWorldStmt::CallSW {
+            dst: _,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        }
+        | StoreWorldStmt::IfNz {
+            cond: _,
+            then_body: _,
+            else_body: _,
+        }
+        | StoreWorldStmt::BreakIf { cond_slot: _ } => Err(werr(
+            E_REL_EQUIV_UNSUPPORTED_OP,
+            "statement kind is outside the pure scalar/bounded-loop RelProg fragment",
+        )),
+    }
+}
+
+fn stmt_reads_slot(stmt: &StoreWorldStmt, target: usize) -> bool {
+    match stmt {
+        StoreWorldStmt::Nop | StoreWorldStmt::SetConst { dst: _, imm: _ } => false,
+        StoreWorldStmt::Copy { dst: _, src } => *src == target,
+        StoreWorldStmt::BinOp {
+            op: _,
+            dst: _,
+            lhs,
+            rhs,
+        } => *lhs == target || *rhs == target,
+        StoreWorldStmt::Pair(a, b) => stmt_reads_slot(a, target) || stmt_reads_slot(b, target),
+        StoreWorldStmt::ForLoop {
+            count_slot,
+            iter_slot: _,
+            body,
+        } => *count_slot == target || stmt_reads_slot(body, target),
+        StoreWorldStmt::Load {
+            rc: _,
+            width: _,
+            dst: _,
+            base,
+            idx,
+        }
+        | StoreWorldStmt::LoadBE {
+            rc: _,
+            width: _,
+            dst: _,
+            base,
+            idx,
+        } => *base == target || *idx == target,
+        StoreWorldStmt::Store {
+            rc: _,
+            width: _,
+            base,
+            idx,
+            val,
+        }
+        | StoreWorldStmt::StoreBE {
+            rc: _,
+            width: _,
+            base,
+            idx,
+            val,
+        } => *base == target || *idx == target || *val == target,
+        StoreWorldStmt::Call {
+            dst: _,
+            callee_idx: _,
+            callee_hash: _,
+            args,
+        }
+        | StoreWorldStmt::CallSW {
+            dst: _,
+            callee_idx: _,
+            callee_hash: _,
+            args,
+        } => args.contains(&target),
+        StoreWorldStmt::IfNz {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            *cond == target
+                || stmt_reads_slot(then_body, target)
+                || stmt_reads_slot(else_body, target)
+        }
+        StoreWorldStmt::BreakIf { cond_slot } => *cond_slot == target,
+    }
+}
+
+fn map_scalar_binop_to_rel(op: ScalarBinOp) -> Result<RelBinOpAst, WitnessCheckError> {
+    match op {
+        ScalarBinOp::Add => Ok(RelBinOpAst::Add),
+        ScalarBinOp::Sub => Ok(RelBinOpAst::Sub),
+        ScalarBinOp::Mul => Ok(RelBinOpAst::Mul),
+        ScalarBinOp::Band => Ok(RelBinOpAst::Band),
+        ScalarBinOp::Bor => Ok(RelBinOpAst::Bor),
+        ScalarBinOp::Bxor => Ok(RelBinOpAst::Bxor),
+        ScalarBinOp::Shl => Ok(RelBinOpAst::Shl),
+        ScalarBinOp::Shr => Ok(RelBinOpAst::Shr),
+        ScalarBinOp::Eq
+        | ScalarBinOp::Ne
+        | ScalarBinOp::Ult
+        | ScalarBinOp::Ule
+        | ScalarBinOp::Slt
+        | ScalarBinOp::Sle => Err(werr(
+            E_REL_EQUIV_UNSUPPORTED_OP,
+            format!("comparison binop `{op:?}` is outside the RelProg fragment"),
+        )),
+    }
+}
+
+fn rel_expr_node_count(expr: &RelExprAst) -> usize {
+    match expr {
+        RelExprAst::Arg(_) | RelExprAst::LocalVar(_) | RelExprAst::Const64(_) => 1,
+        RelExprAst::Bin { op: _, lhs, rhs } => 1usize
+            .saturating_add(rel_expr_node_count(lhs))
+            .saturating_add(rel_expr_node_count(rhs)),
+        RelExprAst::LetBind { val, body } => 1usize
+            .saturating_add(rel_expr_node_count(val))
+            .saturating_add(rel_expr_node_count(body)),
+        RelExprAst::BoundedLoop {
+            count: _,
+            init,
+            step,
+        } => 1usize
+            .saturating_add(rel_expr_node_count(init))
+            .saturating_add(rel_expr_node_count(step)),
+    }
+}
+
+fn rel_expr_contains_bounded_loop(expr: &RelExprAst) -> bool {
+    match expr {
+        RelExprAst::Arg(_) | RelExprAst::LocalVar(_) | RelExprAst::Const64(_) => false,
+        RelExprAst::Bin { op: _, lhs, rhs } => {
+            rel_expr_contains_bounded_loop(lhs) || rel_expr_contains_bounded_loop(rhs)
+        }
+        RelExprAst::LetBind { val, body } => {
+            rel_expr_contains_bounded_loop(val) || rel_expr_contains_bounded_loop(body)
+        }
+        RelExprAst::BoundedLoop {
+            count: _,
+            init: _,
+            step: _,
+        } => true,
+    }
+}
+
+fn check_rel_expr_node_budget(nodes: usize) -> Result<(), WitnessCheckError> {
+    if nodes > REL_EQUIV_MAX_EXPR_NODES {
+        return Err(werr(
+            E_REL_EQUIV_UNSUPPORTED_OP,
+            format!("RelExpr AST expansion ({nodes} nodes) exceeds cap {REL_EQUIV_MAX_EXPR_NODES}"),
+        ));
+    }
+    Ok(())
+}
+
+fn lower_stmt_into_slots(
+    stmt: &StoreWorldStmt,
+    slots: &mut [Option<RelExprAst>],
+) -> Result<(), WitnessCheckError> {
+    match stmt {
+        StoreWorldStmt::Nop => Ok(()),
+        StoreWorldStmt::SetConst { dst, imm } => {
+            let slot = slots.get_mut(*dst).ok_or_else(|| {
+                werr(
+                    E_REL_EQUIV_UNSUPPORTED_OP,
+                    format!("slot {dst} out of bounds"),
+                )
+            })?;
+            *slot = Some(RelExprAst::Const64(*imm));
+            Ok(())
+        }
+        StoreWorldStmt::Copy { dst, src } => {
+            let val = slots.get(*src).and_then(|s| s.clone()).ok_or_else(|| {
+                werr(
+                    E_REL_EQUIV_UNSUPPORTED_OP,
+                    format!("copy reads unassigned slot {src}"),
+                )
+            })?;
+            check_rel_expr_node_budget(rel_expr_node_count(&val))?;
+            let slot = slots.get_mut(*dst).ok_or_else(|| {
+                werr(
+                    E_REL_EQUIV_UNSUPPORTED_OP,
+                    format!("slot {dst} out of bounds"),
+                )
+            })?;
+            *slot = Some(val);
+            Ok(())
+        }
+        StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
+            let rel_op = map_scalar_binop_to_rel(*op)?;
+            let lhs_e = slots.get(*lhs).and_then(|s| s.clone()).ok_or_else(|| {
+                werr(
+                    E_REL_EQUIV_UNSUPPORTED_OP,
+                    format!("binop reads unassigned lhs slot {lhs}"),
+                )
+            })?;
+            let rhs_e = slots.get(*rhs).and_then(|s| s.clone()).ok_or_else(|| {
+                werr(
+                    E_REL_EQUIV_UNSUPPORTED_OP,
+                    format!("binop reads unassigned rhs slot {rhs}"),
+                )
+            })?;
+            let combined_nodes = 1usize
+                .saturating_add(rel_expr_node_count(&lhs_e))
+                .saturating_add(rel_expr_node_count(&rhs_e));
+            check_rel_expr_node_budget(combined_nodes)?;
+            let slot = slots.get_mut(*dst).ok_or_else(|| {
+                werr(
+                    E_REL_EQUIV_UNSUPPORTED_OP,
+                    format!("slot {dst} out of bounds"),
+                )
+            })?;
+            *slot = Some(RelExprAst::Bin {
+                op: rel_op,
+                lhs: Box::new(lhs_e),
+                rhs: Box::new(rhs_e),
+            });
+            Ok(())
+        }
+        StoreWorldStmt::Pair(a, b) => {
+            lower_stmt_into_slots(a, slots)?;
+            lower_stmt_into_slots(b, slots)
+        }
+        StoreWorldStmt::ForLoop {
+            count_slot,
+            iter_slot,
+            body,
+        } => {
+            if *iter_slot >= slots.len() {
+                return Err(werr(
+                    E_REL_EQUIV_UNSUPPORTED_OP,
+                    format!("for-loop iter_slot {iter_slot} out of bounds"),
+                ));
+            }
+            if slots[*iter_slot].is_some() {
+                return Err(werr(
+                    E_REL_EQUIV_UNSUPPORTED_OP,
+                    format!(
+                        "for-loop iter_slot {iter_slot} aliases an already-live outer slot \
+                         (clobbering live state is rejected fail-closed)"
+                    ),
+                ));
+            }
+            let count_u64 = match slots.get(*count_slot).and_then(|s| s.as_ref()) {
+                Some(RelExprAst::Const64(n)) if *n <= REL_EQUIV_MAX_LOOP_BOUND => *n,
+                _ => {
+                    return Err(werr(
+                        E_REL_EQUIV_UNSUPPORTED_OP,
+                        "for-loop trip count must be a compile-time constant <= 65536 for RelProg",
+                    ));
+                }
+            };
+            if stmt_reads_slot(body, *iter_slot) {
+                return Err(werr(
+                    E_REL_EQUIV_UNSUPPORTED_OP,
+                    "for-loop body reading iter_slot is outside constant-step RelProg fragment",
+                ));
+            }
+            let mut written = BTreeSet::new();
+            collect_written_slots(body, &mut written)?;
+            if written.contains(iter_slot) {
+                return Err(werr(
+                    E_REL_EQUIV_UNSUPPORTED_OP,
+                    "for-loop body must not overwrite iter_slot",
+                ));
+            }
+            if written.contains(count_slot) {
+                return Err(werr(
+                    E_REL_EQUIV_UNSUPPORTED_OP,
+                    "for-loop body must not overwrite count_slot",
+                ));
+            }
+            // Identify live outer slots written by the loop body (slots initialized before the loop).
+            let mut live_written: Vec<usize> = written
+                .iter()
+                .copied()
+                .filter(|&s| slots.get(s).and_then(|v| v.as_ref()).is_some())
+                .collect();
+            if live_written.is_empty() {
+                // Pure dead writes or empty body: evaluate once to ensure well-formedness.
+                let mut scratch = slots.to_vec();
+                lower_stmt_into_slots(body, &mut scratch)?;
+                slots[*iter_slot] = Some(RelExprAst::Const64(count_u64));
+                return Ok(());
+            }
+            if live_written.len() != 1 {
+                return Err(werr(
+                    E_REL_EQUIV_UNSUPPORTED_OP,
+                    format!(
+                        "for-loop mutates {} live accumulator slots; RelProg supports 1",
+                        live_written.len()
+                    ),
+                ));
+            }
+            let acc_slot = live_written.remove(0);
+            if acc_slot == *iter_slot {
+                return Err(werr(
+                    E_REL_EQUIV_UNSUPPORTED_OP,
+                    "for-loop accumulator slot must not alias iter_slot",
+                ));
+            }
+            let init_expr = slots.get(acc_slot).and_then(|s| s.clone()).ok_or_else(|| {
+                werr(
+                    E_REL_EQUIV_UNSUPPORTED_OP,
+                    "for-loop accumulator slot unassigned",
+                )
+            })?;
+            let mut body_slots: Vec<Option<RelExprAst>> = slots
+                .iter()
+                .map(|opt| opt.as_ref().map(|e| shift_up_rel_expr(e, 0)))
+                .collect();
+            body_slots[acc_slot] = Some(RelExprAst::LocalVar(0));
+            lower_stmt_into_slots(body, &mut body_slots)?;
+            let step_expr = body_slots[acc_slot].clone().ok_or_else(|| {
+                werr(
+                    E_REL_EQUIV_UNSUPPORTED_OP,
+                    "for-loop accumulator missing after body lowering",
+                )
+            })?;
+            let loop_nodes = 1usize
+                .saturating_add(rel_expr_node_count(&init_expr))
+                .saturating_add(rel_expr_node_count(&step_expr));
+            check_rel_expr_node_budget(loop_nodes)?;
+            let count = usize::try_from(count_u64)
+                .map_err(|_| werr(E_REL_EQUIV_UNSUPPORTED_OP, "for-loop count overflows usize"))?;
+            slots[acc_slot] = Some(RelExprAst::BoundedLoop {
+                count,
+                init: Box::new(init_expr),
+                step: Box::new(step_expr),
+            });
+            slots[*iter_slot] = Some(RelExprAst::Const64(count_u64));
+            Ok(())
+        }
+        StoreWorldStmt::Load {
+            rc: _,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::LoadBE {
+            rc: _,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::Store {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        }
+        | StoreWorldStmt::StoreBE {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        }
+        | StoreWorldStmt::Call {
+            dst: _,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        }
+        | StoreWorldStmt::CallSW {
+            dst: _,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        }
+        | StoreWorldStmt::IfNz {
+            cond: _,
+            then_body: _,
+            else_body: _,
+        }
+        | StoreWorldStmt::BreakIf { cond_slot: _ } => Err(werr(
+            E_REL_EQUIV_UNSUPPORTED_OP,
+            "statement kind is outside the pure scalar/bounded-loop RelProg fragment",
+        )),
+    }
+}
+
+/// Faithfully lower a `.nssa` source program into `NobleRelEquivMultiIsa.RelProg` AST.
+///
+/// Fails closed with [`E_REL_EQUIV_UNSUPPORTED_OP`] on any memory op, call, branch, comparison,
+/// stack frame, arity > 4, or non-constant-trip loop — NEVER silently drops AST nodes.
+pub fn lower_nssa_to_rel_prog(nssa_source: &str) -> Result<RelProgAst, WitnessCheckError> {
+    let exec_nssa = AnnotatedNssaSpec::extract_executable_nssa(nssa_source);
+    let prog = parse_store_world_ssa(&exec_nssa).map_err(|e| {
+        werr(
+            E_REL_EQUIV_UNSUPPORTED_OP,
+            format!("trusted noble-ssa-ast parse failed: {e}"),
+        )
+    })?;
+    if prog.arity() > 4 {
+        return Err(werr(
+            E_REL_EQUIV_UNSUPPORTED_OP,
+            format!("RelProg supports arity <= 4, got {}", prog.arity()),
+        ));
+    }
+    if !prog.callees().is_empty() || !prog.sw_callees().is_empty() || !prog.sw_imports().is_empty()
+    {
+        return Err(werr(
+            E_REL_EQUIV_UNSUPPORTED_OP,
+            "RelProg requires leaf scalar/bounded-loop .nssa with zero callees",
+        ));
+    }
+    let mut slots: Vec<Option<RelExprAst>> = vec![None; prog.num_slots()];
+    for (i, slot) in slots.iter_mut().enumerate().take(prog.arity()) {
+        *slot = Some(RelExprAst::Arg(i));
+    }
+    lower_stmt_into_slots(prog.body(), &mut slots)?;
+    let body = slots
+        .get(prog.ret_slot())
+        .and_then(|s| s.clone())
+        .ok_or_else(|| {
+            werr(
+                E_REL_EQUIV_UNSUPPORTED_OP,
+                format!("return slot {} unassigned", prog.ret_slot()),
+            )
+        })?;
+    Ok(RelProgAst {
+        fn_name: prog.fn_name().to_string(),
+        ssa_blake3: prog.ssa_blake3().to_string(),
+        arity: prog.arity(),
+        body,
+    })
+}
+
+fn render_rel_expr_lean(expr: &RelExprAst) -> String {
+    match expr {
+        RelExprAst::Arg(i) => format!("(NobleRelEquivMultiIsa.RelExpr.arg {i})"),
+        RelExprAst::LocalVar(k) => format!("(NobleRelEquivMultiIsa.RelExpr.localVar {k})"),
+        RelExprAst::Const64(v) => {
+            format!("(NobleRelEquivMultiIsa.RelExpr.const64 (BitVec.ofNat 64 {v}))")
+        }
+        RelExprAst::Bin { op, lhs, rhs } => format!(
+            "(NobleRelEquivMultiIsa.RelExpr.bin {} {} {})",
+            op.lean_ctor(),
+            render_rel_expr_lean(lhs),
+            render_rel_expr_lean(rhs),
+        ),
+        RelExprAst::LetBind { val, body } => format!(
+            "(NobleRelEquivMultiIsa.RelExpr.letBind {} {})",
+            render_rel_expr_lean(val),
+            render_rel_expr_lean(body),
+        ),
+        RelExprAst::BoundedLoop { count, init, step } => format!(
+            "(NobleRelEquivMultiIsa.RelExpr.boundedLoop {count} {} {})",
+            render_rel_expr_lean(init),
+            render_rel_expr_lean(step),
+        ),
+    }
+}
+
+fn render_rel_prog_lean(prog: &RelProgAst) -> String {
+    format!(
+        "(NobleRelEquivMultiIsa.RelProg.mk {} {})",
+        prog.arity,
+        render_rel_expr_lean(&prog.body),
+    )
+}
+
+fn rel_nat_lit_ast(n: u64) -> OptionBNoStdExprAst {
+    let s = n.to_string();
+    OptionBNoStdExprAst::app_chain(
+        OptionBNoStdExprAst::Const("OfNat.ofNat".to_string()),
+        vec![
+            OptionBNoStdExprAst::Const("Nat".to_string()),
+            OptionBNoStdExprAst::NatVal(s.clone()),
+            OptionBNoStdExprAst::App(
+                Box::new(OptionBNoStdExprAst::Const("instOfNatNat".to_string())),
+                Box::new(OptionBNoStdExprAst::NatVal(s)),
+            ),
+        ],
+    )
+}
+
+fn rel_expr_to_nostd_expr_ast(expr: &RelExprAst) -> OptionBNoStdExprAst {
+    match expr {
+        RelExprAst::Arg(i) => OptionBNoStdExprAst::App(
+            Box::new(OptionBNoStdExprAst::Const(
+                "NobleRelEquivMultiIsa.RelExpr.arg".to_string(),
+            )),
+            Box::new(rel_nat_lit_ast(*i as u64)),
+        ),
+        RelExprAst::LocalVar(k) => OptionBNoStdExprAst::App(
+            Box::new(OptionBNoStdExprAst::Const(
+                "NobleRelEquivMultiIsa.RelExpr.localVar".to_string(),
+            )),
+            Box::new(rel_nat_lit_ast(*k as u64)),
+        ),
+        RelExprAst::Const64(v) => OptionBNoStdExprAst::App(
+            Box::new(OptionBNoStdExprAst::Const(
+                "NobleRelEquivMultiIsa.RelExpr.const64".to_string(),
+            )),
+            Box::new(OptionBNoStdExprAst::app_chain(
+                OptionBNoStdExprAst::Const("BitVec.ofNat".to_string()),
+                vec![rel_nat_lit_ast(64), rel_nat_lit_ast(*v)],
+            )),
+        ),
+        RelExprAst::Bin { op, lhs, rhs } => OptionBNoStdExprAst::app_chain(
+            OptionBNoStdExprAst::Const("NobleRelEquivMultiIsa.RelExpr.bin".to_string()),
+            vec![
+                OptionBNoStdExprAst::Const(op.lean_ctor().to_string()),
+                rel_expr_to_nostd_expr_ast(lhs),
+                rel_expr_to_nostd_expr_ast(rhs),
+            ],
+        ),
+        RelExprAst::LetBind { val, body } => OptionBNoStdExprAst::app_chain(
+            OptionBNoStdExprAst::Const("NobleRelEquivMultiIsa.RelExpr.letBind".to_string()),
+            vec![
+                rel_expr_to_nostd_expr_ast(val),
+                rel_expr_to_nostd_expr_ast(body),
+            ],
+        ),
+        RelExprAst::BoundedLoop { count, init, step } => OptionBNoStdExprAst::app_chain(
+            OptionBNoStdExprAst::Const("NobleRelEquivMultiIsa.RelExpr.boundedLoop".to_string()),
+            vec![
+                rel_nat_lit_ast(*count as u64),
+                rel_expr_to_nostd_expr_ast(init),
+                rel_expr_to_nostd_expr_ast(step),
+            ],
+        ),
+    }
+}
+
+/// Build the exact consumer-owned `OptionBNoStdExprAst` for a `RelProgAst` (`RelProg.mk`).
+pub fn rel_prog_to_nostd_expr_ast(prog: &RelProgAst) -> OptionBNoStdExprAst {
+    OptionBNoStdExprAst::app_chain(
+        OptionBNoStdExprAst::Const("NobleRelEquivMultiIsa.RelProg.mk".to_string()),
+        vec![
+            rel_nat_lit_ast(prog.arity as u64),
+            rel_expr_to_nostd_expr_ast(&prog.body),
+        ],
+    )
+}
+
+fn expected_rel_equiv_stmt(cand: &RelProgAst, frozen: &RelProgAst) -> OptionBNoStdExprAst {
+    OptionBNoStdExprAst::app_chain(
+        OptionBNoStdExprAst::Const("NobleRelEquivMultiIsa.RelEquivIsaCert".to_string()),
+        vec![
+            OptionBNoStdExprAst::Const(REL_EQUIV_CODE_DEF.to_string()),
+            rel_prog_to_nostd_expr_ast(cand),
+            rel_prog_to_nostd_expr_ast(frozen),
+        ],
+    )
+}
+
+fn expected_multi_isa_stmt(
+    code_def: &str,
+    arch: RelIsaArch,
+    prog: &RelProgAst,
+) -> OptionBNoStdExprAst {
+    OptionBNoStdExprAst::app_chain(
+        OptionBNoStdExprAst::Const("NobleRelEquivMultiIsa.MultiIsaBehavioralCert".to_string()),
+        vec![
+            OptionBNoStdExprAst::Const(code_def.to_string()),
+            OptionBNoStdExprAst::Const(arch.lean_ctor().to_string()),
+            rel_prog_to_nostd_expr_ast(prog),
+        ],
+    )
+}
+
+fn render_lean_flat_u8_list(bytes: &[u8]) -> String {
+    let mut out = String::from("[");
+    for (idx, b) in bytes.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "0x{b:02X}");
+    }
+    out.push(']');
+    out
+}
+
+fn uses_local_rel_expr(expr: &RelExprAst, target: usize) -> bool {
+    match expr {
+        RelExprAst::Arg(_) | RelExprAst::Const64(_) => false,
+        RelExprAst::LocalVar(k) => *k == target,
+        RelExprAst::Bin { op: _, lhs, rhs } => {
+            uses_local_rel_expr(lhs, target) || uses_local_rel_expr(rhs, target)
+        }
+        RelExprAst::LetBind { val, body } => {
+            uses_local_rel_expr(val, target) || uses_local_rel_expr(body, target.saturating_add(1))
+        }
+        RelExprAst::BoundedLoop {
+            count: _,
+            init,
+            step,
+        } => {
+            uses_local_rel_expr(init, target) || uses_local_rel_expr(step, target.saturating_add(1))
+        }
+    }
+}
+
+fn shift_down_rel_expr(expr: &RelExprAst, cutoff: usize) -> RelExprAst {
+    match expr {
+        RelExprAst::Arg(i) => RelExprAst::Arg(*i),
+        RelExprAst::Const64(v) => RelExprAst::Const64(*v),
+        RelExprAst::LocalVar(k) => {
+            if *k > cutoff {
+                RelExprAst::LocalVar(k - 1)
+            } else {
+                RelExprAst::LocalVar(*k)
+            }
+        }
+        RelExprAst::Bin { op, lhs, rhs } => RelExprAst::Bin {
+            op: *op,
+            lhs: Box::new(shift_down_rel_expr(lhs, cutoff)),
+            rhs: Box::new(shift_down_rel_expr(rhs, cutoff)),
+        },
+        RelExprAst::LetBind { val, body } => RelExprAst::LetBind {
+            val: Box::new(shift_down_rel_expr(val, cutoff)),
+            body: Box::new(shift_down_rel_expr(body, cutoff.saturating_add(1))),
+        },
+        RelExprAst::BoundedLoop { count, init, step } => RelExprAst::BoundedLoop {
+            count: *count,
+            init: Box::new(shift_down_rel_expr(init, cutoff)),
+            step: Box::new(shift_down_rel_expr(step, cutoff.saturating_add(1))),
+        },
+    }
+}
+
+fn fold_rel_expr_for_leaf_codegen(expr: &RelExprAst) -> Result<RelExprAst, WitnessCheckError> {
+    match expr {
+        RelExprAst::Arg(i) => Ok(RelExprAst::Arg(*i)),
+        RelExprAst::Const64(v) => Ok(RelExprAst::Const64(*v)),
+        RelExprAst::LocalVar(_) => Err(werr(
+            E_MULTI_ISA_ENCODE_FAILED,
+            "free localVar cannot be emitted directly to leaf multi-ISA code",
+        )),
+        RelExprAst::Bin { op, lhs, rhs } => Ok(RelExprAst::Bin {
+            op: *op,
+            lhs: Box::new(fold_rel_expr_for_leaf_codegen(lhs)?),
+            rhs: Box::new(fold_rel_expr_for_leaf_codegen(rhs)?),
+        }),
+        RelExprAst::LetBind { val: _, body } => {
+            if !uses_local_rel_expr(body, 0) {
+                fold_rel_expr_for_leaf_codegen(&shift_down_rel_expr(body, 0))
+            } else {
+                Err(werr(
+                    E_MULTI_ISA_ENCODE_FAILED,
+                    "live letBind outside leaf codegen fragment",
+                ))
+            }
+        }
+        RelExprAst::BoundedLoop { count, init, step } => {
+            let init_f = fold_rel_expr_for_leaf_codegen(init)?;
+            if *count == 0 {
+                return Ok(init_f);
+            }
+            if !uses_local_rel_expr(step, 0) {
+                return fold_rel_expr_for_leaf_codegen(&shift_down_rel_expr(step, 0));
+            }
+            match step.as_ref() {
+                RelExprAst::Bin {
+                    op: RelBinOpAst::Add,
+                    lhs,
+                    rhs,
+                } if **lhs == RelExprAst::LocalVar(0) && !uses_local_rel_expr(rhs, 0) => {
+                    let delta = fold_rel_expr_for_leaf_codegen(&shift_down_rel_expr(rhs, 0))?;
+                    Ok(RelExprAst::Bin {
+                        op: RelBinOpAst::Add,
+                        lhs: Box::new(init_f),
+                        rhs: Box::new(RelExprAst::Bin {
+                            op: RelBinOpAst::Mul,
+                            lhs: Box::new(RelExprAst::Const64(*count as u64)),
+                            rhs: Box::new(delta),
+                        }),
+                    })
+                }
+                RelExprAst::Bin {
+                    op: RelBinOpAst::Add,
+                    lhs,
+                    rhs,
+                } if **rhs == RelExprAst::LocalVar(0) && !uses_local_rel_expr(lhs, 0) => {
+                    let delta = fold_rel_expr_for_leaf_codegen(&shift_down_rel_expr(lhs, 0))?;
+                    Ok(RelExprAst::Bin {
+                        op: RelBinOpAst::Add,
+                        lhs: Box::new(init_f),
+                        rhs: Box::new(RelExprAst::Bin {
+                            op: RelBinOpAst::Mul,
+                            lhs: Box::new(RelExprAst::Const64(*count as u64)),
+                            rhs: Box::new(delta),
+                        }),
+                    })
+                }
+                RelExprAst::Bin {
+                    op: RelBinOpAst::Sub,
+                    lhs,
+                    rhs,
+                } if **lhs == RelExprAst::LocalVar(0) && !uses_local_rel_expr(rhs, 0) => {
+                    let delta = fold_rel_expr_for_leaf_codegen(&shift_down_rel_expr(rhs, 0))?;
+                    Ok(RelExprAst::Bin {
+                        op: RelBinOpAst::Sub,
+                        lhs: Box::new(init_f),
+                        rhs: Box::new(RelExprAst::Bin {
+                            op: RelBinOpAst::Mul,
+                            lhs: Box::new(RelExprAst::Const64(*count as u64)),
+                            rhs: Box::new(delta),
+                        }),
+                    })
+                }
+                _ => Err(werr(
+                    E_MULTI_ISA_ENCODE_FAILED,
+                    "non-affine boundedLoop cannot be closed-form encoded to leaf multi-ISA code",
+                )),
+            }
+        }
+    }
+}
+
+// --- Exact Leaf AArch64 Emitter (32-bit LE ARMv8-A) ---
+
+fn push_le32(out: &mut Vec<u8>, word: u32) {
+    out.extend_from_slice(&word.to_le_bytes());
+}
+
+fn emit_a64_mov_const(out: &mut Vec<u8>, rd: u32, imm: u64) {
+    let h0 = (imm & 0xFFFF) as u32;
+    let h1 = ((imm >> 16) & 0xFFFF) as u32;
+    let h2 = ((imm >> 32) & 0xFFFF) as u32;
+    let h3 = ((imm >> 48) & 0xFFFF) as u32;
+    push_le32(out, 0xD280_0000 | (h0 << 5) | (rd & 31)); // MOVZ Xd, h0, LSL #0
+    if h1 != 0 {
+        push_le32(out, 0xF280_0000 | (1 << 21) | (h1 << 5) | (rd & 31));
+    }
+    if h2 != 0 {
+        push_le32(out, 0xF280_0000 | (2 << 21) | (h2 << 5) | (rd & 31));
+    }
+    if h3 != 0 {
+        push_le32(out, 0xF280_0000 | (3 << 21) | (h3 << 5) | (rd & 31));
+    }
+}
+
+fn emit_a64_expr(
+    expr: &RelExprAst,
+    depth: usize,
+    out: &mut Vec<u8>,
+) -> Result<u32, WitnessCheckError> {
+    const A64_POOL: [u32; 9] = [9, 10, 11, 12, 13, 14, 15, 16, 17];
+    let rd = *A64_POOL.get(depth).ok_or_else(|| {
+        werr(
+            E_MULTI_ISA_ENCODE_FAILED,
+            "AArch64 leaf expression depth exceeds 9 caller-saved temporaries",
+        )
+    })?;
+    match expr {
+        RelExprAst::Arg(i) => {
+            if *i >= 4 {
+                return Err(werr(E_MULTI_ISA_ENCODE_FAILED, "AArch64 arg index >= 4"));
+            }
+            let src = *i as u32;
+            // ORR Xd, XZR(31), Xsrc
+            push_le32(out, 0xAA00_0000 | (src << 16) | (31 << 5) | rd);
+            Ok(rd)
+        }
+        RelExprAst::Const64(v) => {
+            emit_a64_mov_const(out, rd, *v);
+            Ok(rd)
+        }
+        RelExprAst::Bin { op, lhs, rhs } => {
+            if let RelExprAst::Const64(k) = rhs.as_ref() {
+                match op {
+                    RelBinOpAst::Shl | RelBinOpAst::Shr => {
+                        let sh = (*k % 64) as u32;
+                        let rn = emit_a64_expr(lhs, depth, out)?;
+                        if sh == 0 {
+                            if rn != rd {
+                                push_le32(out, 0xAA00_0000 | (rn << 16) | (31 << 5) | rd);
+                            }
+                            return Ok(rd);
+                        }
+                        let word = if matches!(op, RelBinOpAst::Shl) {
+                            let imms = 63 - sh;
+                            let immr = imms + 1;
+                            0xD340_0000 | (immr << 16) | (imms << 10) | (rn << 5) | rd
+                        } else {
+                            0xD340_0000 | (sh << 16) | (63 << 10) | (rn << 5) | rd
+                        };
+                        push_le32(out, word);
+                        return Ok(rd);
+                    }
+                    RelBinOpAst::Add
+                    | RelBinOpAst::Sub
+                    | RelBinOpAst::Mul
+                    | RelBinOpAst::Band
+                    | RelBinOpAst::Bor
+                    | RelBinOpAst::Bxor => {}
+                }
+            }
+            let rn = emit_a64_expr(lhs, depth, out)?;
+            let rm = emit_a64_expr(rhs, depth + 1, out)?;
+            let word = match op {
+                RelBinOpAst::Add => 0x8B00_0000 | (rm << 16) | (rn << 5) | rd,
+                RelBinOpAst::Sub => 0xCB00_0000 | (rm << 16) | (rn << 5) | rd,
+                RelBinOpAst::Mul => 0x9B00_7C00 | (rm << 16) | (rn << 5) | rd,
+                RelBinOpAst::Band => 0x8A00_0000 | (rm << 16) | (rn << 5) | rd,
+                RelBinOpAst::Bor => 0xAA00_0000 | (rm << 16) | (rn << 5) | rd,
+                RelBinOpAst::Bxor => 0xCA00_0000 | (rm << 16) | (rn << 5) | rd,
+                RelBinOpAst::Shl => 0x9AC0_2000 | (rm << 16) | (rn << 5) | rd,
+                RelBinOpAst::Shr => 0x9AC0_2400 | (rm << 16) | (rn << 5) | rd,
+            };
+            push_le32(out, word);
+            Ok(rd)
+        }
+        RelExprAst::LocalVar(_)
+        | RelExprAst::LetBind { val: _, body: _ }
+        | RelExprAst::BoundedLoop {
+            count: _,
+            init: _,
+            step: _,
+        } => Err(werr(
+            E_MULTI_ISA_ENCODE_FAILED,
+            "unfolded control node reached AArch64 leaf emitter",
+        )),
+    }
+}
+
+/// Emit real 32-bit LE ARMv8-A (AArch64) leaf machine bytes for `prog`.
+pub fn compile_rel_prog_aarch64(prog: &RelProgAst) -> Result<Vec<u8>, WitnessCheckError> {
+    let folded = fold_rel_expr_for_leaf_codegen(&prog.body)?;
+    let mut out = Vec::new();
+    let res = emit_a64_expr(&folded, 0, &mut out)?;
+    // ORR X0, XZR(31), Xres
+    push_le32(&mut out, 0xAA00_0000 | (res << 16) | (31 << 5));
+    // RET
+    push_le32(&mut out, 0xD65F_03C0);
+    Ok(out)
+}
+
+// --- Exact Leaf RV64IM Emitter (32-bit LE RISC-V 64) ---
+
+fn rv_r_type(funct7: u32, rs2: u32, rs1: u32, funct3: u32, rd: u32) -> u32 {
+    (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | 0x33
+}
+
+fn rv_i_type(imm12: u32, rs1: u32, funct3: u32, rd: u32) -> u32 {
+    ((imm12 & 0xFFF) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | 0x13
+}
+
+fn emit_rv64_const(out: &mut Vec<u8>, rd: u32, imm: u64) {
+    if imm <= 0x7FF {
+        push_le32(out, rv_i_type(imm as u32, 0, 0, rd)); // ADDI rd, x0, imm
+        return;
+    }
+    // Split 64 bits into unsigned 11-bit chunks (always < 2048 so sign-extension is a no-op).
+    let shifts: [u32; 6] = [55, 44, 33, 22, 11, 0];
+    let mut started = false;
+    for &sh in &shifts {
+        let mask: u64 = if sh == 55 { 0x1FF } else { 0x7FF };
+        let chunk = ((imm >> sh) & mask) as u32;
+        if !started {
+            if chunk != 0 {
+                push_le32(out, rv_i_type(chunk, 0, 0, rd)); // ADDI rd, x0, chunk
+                started = true;
+            }
+        } else {
+            push_le32(out, rv_i_type(11, rd, 1, rd)); // SLLI rd, rd, 11
+            if chunk != 0 {
+                push_le32(out, rv_i_type(chunk, rd, 6, rd)); // ORI rd, rd, chunk
+            }
+        }
+    }
+}
+
+fn emit_rv64_expr(
+    expr: &RelExprAst,
+    depth: usize,
+    out: &mut Vec<u8>,
+) -> Result<u32, WitnessCheckError> {
+    const RV_POOL: [u32; 11] = [5, 6, 7, 14, 15, 16, 17, 28, 29, 30, 31];
+    let rd = *RV_POOL.get(depth).ok_or_else(|| {
+        werr(
+            E_MULTI_ISA_ENCODE_FAILED,
+            "RV64IM leaf expression depth exceeds 11 caller-saved temporaries",
+        )
+    })?;
+    match expr {
+        RelExprAst::Arg(i) => {
+            if *i >= 4 {
+                return Err(werr(E_MULTI_ISA_ENCODE_FAILED, "RV64IM arg index >= 4"));
+            }
+            let src = 10 + (*i as u32); // a0..a3 = x10..x13
+            push_le32(out, rv_i_type(0, src, 0, rd)); // ADDI rd, src, 0
+            Ok(rd)
+        }
+        RelExprAst::Const64(v) => {
+            emit_rv64_const(out, rd, *v);
+            Ok(rd)
+        }
+        RelExprAst::Bin { op, lhs, rhs } => {
+            if matches!(op, RelBinOpAst::Shl | RelBinOpAst::Shr) {
+                if let RelExprAst::Const64(k) = rhs.as_ref() {
+                    let sh = (*k % 64) as u32;
+                    let rs1 = emit_rv64_expr(lhs, depth, out)?;
+                    let funct3 = if matches!(op, RelBinOpAst::Shl) { 1 } else { 5 };
+                    push_le32(out, rv_i_type(sh, rs1, funct3, rd));
+                    return Ok(rd);
+                }
+            }
+            let rs1 = emit_rv64_expr(lhs, depth, out)?;
+            let rs2 = emit_rv64_expr(rhs, depth + 1, out)?;
+            let word = match op {
+                RelBinOpAst::Add => rv_r_type(0x00, rs2, rs1, 0, rd),
+                RelBinOpAst::Sub => rv_r_type(0x20, rs2, rs1, 0, rd),
+                RelBinOpAst::Mul => rv_r_type(0x01, rs2, rs1, 0, rd),
+                RelBinOpAst::Band => rv_r_type(0x00, rs2, rs1, 7, rd),
+                RelBinOpAst::Bor => rv_r_type(0x00, rs2, rs1, 6, rd),
+                RelBinOpAst::Bxor => rv_r_type(0x00, rs2, rs1, 4, rd),
+                RelBinOpAst::Shl => rv_r_type(0x00, rs2, rs1, 1, rd),
+                RelBinOpAst::Shr => rv_r_type(0x00, rs2, rs1, 5, rd),
+            };
+            push_le32(out, word);
+            Ok(rd)
+        }
+        RelExprAst::LocalVar(_)
+        | RelExprAst::LetBind { val: _, body: _ }
+        | RelExprAst::BoundedLoop {
+            count: _,
+            init: _,
+            step: _,
+        } => Err(werr(
+            E_MULTI_ISA_ENCODE_FAILED,
+            "unfolded control node reached RV64IM leaf emitter",
+        )),
+    }
+}
+
+/// Emit real 32-bit LE RV64IM leaf machine bytes for `prog`.
+pub fn compile_rel_prog_riscv64(prog: &RelProgAst) -> Result<Vec<u8>, WitnessCheckError> {
+    let folded = fold_rel_expr_for_leaf_codegen(&prog.body)?;
+    let mut out = Vec::new();
+    let res = emit_rv64_expr(&folded, 0, &mut out)?;
+    // ADDI a0(x10), res, 0
+    push_le32(&mut out, rv_i_type(0, res, 0, 10));
+    // JALR x0, x1, 0 (RET)
+    push_le32(&mut out, 0x0000_8067);
+    Ok(out)
+}
+
+// --- Exact Leaf x86-64 Fallback Emitter (used only if `noble-lower` emits a loop branch) ---
+
+fn x86_rex(w: bool, r: u8, b: u8) -> u8 {
+    0x40 | (if w { 8 } else { 0 }) | (((r >> 3) & 1) << 2) | ((b >> 3) & 1)
+}
+
+fn emit_x86_mov_rr(out: &mut Vec<u8>, dst: u8, src: u8) {
+    if dst == src {
+        return;
+    }
+    out.push(x86_rex(true, src, dst));
+    out.push(0x89);
+    out.push(0xC0 | ((src & 7) << 3) | (dst & 7));
+}
+
+fn emit_x86_mov_imm64(out: &mut Vec<u8>, dst: u8, imm: u64) {
+    out.push(x86_rex(true, 0, dst));
+    out.push(0xB8 | (dst & 7));
+    out.extend_from_slice(&imm.to_le_bytes());
+}
+
+fn emit_x86_expr(
+    expr: &RelExprAst,
+    depth: usize,
+    out: &mut Vec<u8>,
+) -> Result<u8, WitnessCheckError> {
+    // Caller-saved pool excluding rdi(7), rsi(6), rdx(2), rcx(1) until copied; rax(0), r8..r11.
+    const X86_POOL: [u8; 5] = [0, 8, 9, 10, 11];
+    let dst = *X86_POOL.get(depth).ok_or_else(|| {
+        werr(
+            E_MULTI_ISA_ENCODE_FAILED,
+            "x86-64 leaf expression depth exceeds 5 caller-saved temporaries",
+        )
+    })?;
+    match expr {
+        RelExprAst::Arg(i) => {
+            const ARG_REGS: [u8; 4] = [7, 6, 2, 1]; // rdi, rsi, rdx, rcx
+            let src = *ARG_REGS
+                .get(*i)
+                .ok_or_else(|| werr(E_MULTI_ISA_ENCODE_FAILED, "x86-64 arg index >= 4"))?;
+            emit_x86_mov_rr(out, dst, src);
+            Ok(dst)
+        }
+        RelExprAst::Const64(v) => {
+            emit_x86_mov_imm64(out, dst, *v);
+            Ok(dst)
+        }
+        RelExprAst::Bin { op, lhs, rhs } => {
+            if matches!(op, RelBinOpAst::Shl | RelBinOpAst::Shr) {
+                if let RelExprAst::Const64(k) = rhs.as_ref() {
+                    let sh = (*k % 64) as u8;
+                    let d = emit_x86_expr(lhs, depth, out)?;
+                    let ext = if matches!(op, RelBinOpAst::Shl) { 4 } else { 5 };
+                    out.push(x86_rex(true, 0, d));
+                    out.push(0xC1);
+                    out.push(0xC0 | (ext << 3) | (d & 7));
+                    out.push(sh);
+                    return Ok(d);
+                }
+                return Err(werr(
+                    E_MULTI_ISA_ENCODE_FAILED,
+                    "variable x86-64 shift requires regalloc path",
+                ));
+            }
+            let d = emit_x86_expr(lhs, depth, out)?;
+            let s = emit_x86_expr(rhs, depth + 1, out)?;
+            match op {
+                RelBinOpAst::Add => {
+                    out.push(x86_rex(true, s, d));
+                    out.push(0x01);
+                    out.push(0xC0 | ((s & 7) << 3) | (d & 7));
+                }
+                RelBinOpAst::Sub => {
+                    out.push(x86_rex(true, s, d));
+                    out.push(0x29);
+                    out.push(0xC0 | ((s & 7) << 3) | (d & 7));
+                }
+                RelBinOpAst::Band => {
+                    out.push(x86_rex(true, s, d));
+                    out.push(0x21);
+                    out.push(0xC0 | ((s & 7) << 3) | (d & 7));
+                }
+                RelBinOpAst::Bor => {
+                    out.push(x86_rex(true, s, d));
+                    out.push(0x09);
+                    out.push(0xC0 | ((s & 7) << 3) | (d & 7));
+                }
+                RelBinOpAst::Bxor => {
+                    out.push(x86_rex(true, s, d));
+                    out.push(0x31);
+                    out.push(0xC0 | ((s & 7) << 3) | (d & 7));
+                }
+                RelBinOpAst::Mul => {
+                    out.push(x86_rex(true, d, s));
+                    out.push(0x0F);
+                    out.push(0xAF);
+                    out.push(0xC0 | ((d & 7) << 3) | (s & 7));
+                }
+                RelBinOpAst::Shl | RelBinOpAst::Shr => {
+                    return Err(werr(
+                        E_MULTI_ISA_ENCODE_FAILED,
+                        "shift op must be handled via immediate or regalloc path",
+                    ));
+                }
+            }
+            Ok(d)
+        }
+        RelExprAst::LocalVar(_)
+        | RelExprAst::LetBind { val: _, body: _ }
+        | RelExprAst::BoundedLoop {
+            count: _,
+            init: _,
+            step: _,
+        } => Err(werr(
+            E_MULTI_ISA_ENCODE_FAILED,
+            "unfolded control node reached x86-64 leaf emitter",
+        )),
+    }
+}
+
+/// Emit real leaf x86-64 machine bytes for `prog`.
+pub fn compile_rel_prog_x86_64(prog: &RelProgAst) -> Result<Vec<u8>, WitnessCheckError> {
+    let folded = fold_rel_expr_for_leaf_codegen(&prog.body)?;
+    let mut out = Vec::new();
+    let res = emit_x86_expr(&folded, 0, &mut out)?;
+    emit_x86_mov_rr(&mut out, 0, res);
+    out.push(0xC3); // ret
+    Ok(out)
+}
+
+/// Locate prebuilt `NobleRelEquivMultiIsa.olean` from override dir or env vars
+/// (`NOBLE_REL_EQUIV_OLEAN_DIR`, `NOBLE_LEAN_OLEAN_DIR`, `NOBLE_EXT6_TEST_OLEAN_DIR`).
+pub fn resolve_rel_equiv_olean_dir(override_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = override_dir {
+        if dir.join("NobleRelEquivMultiIsa.olean").is_file() {
+            return Some(dir.to_path_buf());
+        }
+        return None;
+    }
+    for env_key in [
+        NOBLE_REL_EQUIV_OLEAN_DIR_ENV,
+        NOBLE_LEAN_OLEAN_DIR_ENV,
+        "NOBLE_EXT6_TEST_OLEAN_DIR",
+    ] {
+        if let Ok(dir) = std::env::var(env_key) {
+            let p = PathBuf::from(dir);
+            if p.join("NobleRelEquivMultiIsa.olean").is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Verify the exact compiled-in BLAKE3 source pins across all 6 canonical modules of the
+/// `NobleRelEquivMultiIsa` transitive closure (all 5 `NobleCanonicalIsaBase` files PLUS
+/// `NobleRelEquivMultiIsa.lean`) under `proofs_dir`, rejecting symlinks (`O_NOFOLLOW`) and any
+/// 1-byte tamper.
+pub fn verify_rel_equiv_multi_isa_source_pin(
+    proofs_dir: &Path,
+) -> Result<CanonicalIsaBasePinReport, WitnessCheckError> {
+    let base_report = verify_canonical_isa_base_source_pin(proofs_dir)?;
+    let rel_path = proofs_dir.join("NobleRelEquivMultiIsa.lean");
+    let rel_bytes = read_canonical_base_file_nofollow(
+        &rel_path,
+        MAX_CANONICAL_ISA_BASE_FILE_BYTES,
+        "NobleRelEquivMultiIsa.lean",
+    )?;
+    let actual_blake3 = encode_hex(blake3::hash(&rel_bytes).as_bytes());
+    if actual_blake3 != PINNED_REL_EQUIV_MULTI_ISA_SOURCE_BLAKE3 {
+        return Err(werr(
+            E_CANONICAL_ISA_BASE_PIN_MISMATCH,
+            format!(
+                "canonical module `NobleRelEquivMultiIsa.lean` BLAKE3 `{actual_blake3}` != \
+                 compiled-in pin `{PINNED_REL_EQUIV_MULTI_ISA_SOURCE_BLAKE3}`"
+            ),
+        ));
+    }
+    let text = std::str::from_utf8(&rel_bytes).map_err(|e| {
+        werr(
+            E_CANONICAL_ISA_BASE_PIN_MISMATCH,
+            format!("canonical module `NobleRelEquivMultiIsa.lean` is not valid UTF-8: {e}"),
+        )
+    })?;
+    let mut module_digests = base_report.module_digests;
+    module_digests.insert("NobleRelEquivMultiIsa.lean".to_string(), actual_blake3);
+    let mut closure_hasher = blake3::Hasher::new();
+    closure_hasher.update(b"noble-rel-equiv-multi-isa-closure/v1");
+    for (k, v) in &module_digests {
+        closure_hasher.update(k.as_bytes());
+        closure_hasher.update(&[0u8]);
+        closure_hasher.update(v.as_bytes());
+        closure_hasher.update(&[0u8]);
+    }
+    let closure_blake3 = encode_hex(closure_hasher.finalize().as_bytes());
+    Ok(CanonicalIsaBasePinReport {
+        schema: CANONICAL_ISA_BASE_PIN_REPORT_SCHEMA,
+        admitted: false,
+        execution_admitted: false,
+        canonical_isa_base_blake3: base_report.canonical_isa_base_blake3,
+        closure_blake3,
+        module_count: module_digests.len(),
+        total_loc: base_report.total_loc.saturating_add(text.lines().count()),
+        module_digests,
+    })
+}
+
+const REL_EQUIV_MAX_LEAN_LIB_BYTES: usize = 512 * 1024 * 1024;
+
+const REL_EQUIV_CLOSURE_OLEANS: &[&str] = &[
+    "NobleMemSem.olean",
+    "X86_64MemSem.olean",
+    "NobleCanonicalX86Sem.olean",
+    "NobleByteArrayReflectSem.olean",
+    "NobleCanonicalIsaBase.olean",
+    "NobleRelEquivMultiIsa.olean",
+];
+
+struct VerifiedRelEquivToolchain {
+    canon_bin_dir: PathBuf,
+    toolchain_pinned: bool,
+}
+
+struct VerifiedRelEquivOleans {
+    canon_dir: PathBuf,
+    combined_blake3: [u8; 32],
+    files: Vec<(&'static str, Vec<u8>)>,
+}
+
+fn verify_rel_equiv_lean435_toolchain_nofollow(
+    lean_bin_dir: &Path,
+) -> Result<VerifiedRelEquivToolchain, WitnessCheckError> {
+    verify_existing_dir_no_symlinks(lean_bin_dir).map_err(|e| {
+        werr(
+            E_REL_EQUIV_BASE_PIN_MISMATCH,
+            format!(
+                "Lean 4.35 bin dir `{}` rejected (symlink/non-dir): {e}",
+                lean_bin_dir.display()
+            ),
+        )
+    })?;
+    let canon_bin_dir = fs::canonicalize(lean_bin_dir).map_err(|e| {
+        werr(
+            E_REL_EQUIV_UNAVAILABLE,
+            format!(
+                "failed canonicalizing Lean 4.35 bin dir `{}`: {e}",
+                lean_bin_dir.display()
+            ),
+        )
+    })?;
+    verify_existing_dir_no_symlinks(&canon_bin_dir).map_err(|e| {
+        werr(
+            E_REL_EQUIV_BASE_PIN_MISMATCH,
+            format!(
+                "canonical Lean 4.35 bin dir `{}` rejected (symlink/non-dir): {e}",
+                canon_bin_dir.display()
+            ),
+        )
+    })?;
+    let lean_bytes = read_canonical_base_file_nofollow(
+        &canon_bin_dir.join("lean"),
+        REL_EQUIV_MAX_LEAN_LIB_BYTES,
+        "lean",
+    )
+    .map_err(|e| {
+        werr(
+            E_REL_EQUIV_UNAVAILABLE,
+            format!("failed reading Lean 4.35 `lean` with O_NOFOLLOW: {}", e.message),
+        )
+    })?;
+    let export_bytes = read_canonical_base_file_nofollow(
+        &canon_bin_dir.join("leanexport"),
+        REL_EQUIV_MAX_LEAN_LIB_BYTES,
+        "leanexport",
+    )
+    .map_err(|e| {
+        werr(
+            E_REL_EQUIV_UNAVAILABLE,
+            format!(
+                "failed reading Lean 4.35 `leanexport` with O_NOFOLLOW: {}",
+                e.message
+            ),
+        )
+    })?;
+    let lib_lean_dir = canon_bin_dir
+        .parent()
+        .map(|root| root.join("lib").join("lean"))
+        .ok_or_else(|| {
+            werr(
+                E_REL_EQUIV_UNAVAILABLE,
+                format!(
+                    "Lean 4.35 bin dir `{}` has no parent lib/lean directory",
+                    canon_bin_dir.display()
+                ),
+            )
+        })?;
+    verify_existing_dir_no_symlinks(&lib_lean_dir).map_err(|e| {
+        werr(
+            E_REL_EQUIV_BASE_PIN_MISMATCH,
+            format!(
+                "Lean 4.35 lib/lean dir `{}` rejected (symlink/non-dir): {e}",
+                lib_lean_dir.display()
+            ),
+        )
+    })?;
+    let lib_bytes = read_canonical_base_file_nofollow(
+        &lib_lean_dir.join("libleanshared.so"),
+        REL_EQUIV_MAX_LEAN_LIB_BYTES,
+        "libleanshared.so",
+    )
+    .map_err(|e| {
+        werr(
+            E_REL_EQUIV_BASE_PIN_MISMATCH,
+            format!("failed reading Lean 4.35 libleanshared.so: {}", e.message),
+        )
+    })?;
+    let init_bytes = read_canonical_base_file_nofollow(
+        &lib_lean_dir.join("libInit_shared.so"),
+        REL_EQUIV_MAX_LEAN_LIB_BYTES,
+        "libInit_shared.so",
+    )
+    .map_err(|e| {
+        werr(
+            E_REL_EQUIV_BASE_PIN_MISMATCH,
+            format!("failed reading Lean 4.35 libInit_shared.so: {}", e.message),
+        )
+    })?;
+    let lib_b3 = encode_hex(blake3::hash(&lib_bytes).as_bytes());
+    if lib_b3 != PINNED_LIBLEANSHARED_435_BLAKE3 {
+        return Err(werr(
+            E_REL_EQUIV_BASE_PIN_MISMATCH,
+            format!(
+                "Lean 4.35 libleanshared.so BLAKE3 `{lib_b3}` != compiled-in pin \
+                 `{PINNED_LIBLEANSHARED_435_BLAKE3}`"
+            ),
+        ));
+    }
+    let init_b3 = encode_hex(blake3::hash(&init_bytes).as_bytes());
+    if init_b3 != PINNED_LIBINIT_SHARED_435_BLAKE3 {
+        return Err(werr(
+            E_REL_EQUIV_BASE_PIN_MISMATCH,
+            format!(
+                "Lean 4.35 libInit_shared.so BLAKE3 `{init_b3}` != compiled-in pin \
+                 `{PINNED_LIBINIT_SHARED_435_BLAKE3}`"
+            ),
+        ));
+    }
+    let lean_b3 = encode_hex(blake3::hash(&lean_bytes).as_bytes());
+    let export_b3 = encode_hex(blake3::hash(&export_bytes).as_bytes());
+    let toolchain_pinned =
+        lean_b3 == PINNED_LEAN_435_BINARY_BLAKE3 && export_b3 == PINNED_LEANEXPORT_435_BLAKE3;
+    Ok(VerifiedRelEquivToolchain {
+        canon_bin_dir,
+        toolchain_pinned,
+    })
+}
+
+fn load_verified_rel_equiv_oleans(
+    olean_dir: &Path,
+) -> Result<VerifiedRelEquivOleans, WitnessCheckError> {
+    verify_existing_dir_no_symlinks(olean_dir).map_err(|e| {
+        werr(
+            E_REL_EQUIV_UNAVAILABLE,
+            format!(
+                "NobleRelEquivMultiIsa olean dir `{}` rejected (symlink/non-dir): {e}",
+                olean_dir.display()
+            ),
+        )
+    })?;
+    let canon_dir = fs::canonicalize(olean_dir).map_err(|e| {
+        werr(
+            E_REL_EQUIV_UNAVAILABLE,
+            format!(
+                "failed canonicalizing olean dir `{}`: {e}",
+                olean_dir.display()
+            ),
+        )
+    })?;
+    verify_existing_dir_no_symlinks(&canon_dir).map_err(|e| {
+        werr(
+            E_REL_EQUIV_UNAVAILABLE,
+            format!(
+                "canonical NobleRelEquivMultiIsa olean dir `{}` rejected (symlink/non-dir): {e}",
+                canon_dir.display()
+            ),
+        )
+    })?;
+    let mut files = Vec::with_capacity(REL_EQUIV_CLOSURE_OLEANS.len());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"noble-rel-equiv-closure-oleans/v1\0");
+    for &name in REL_EQUIV_CLOSURE_OLEANS {
+        let bytes = read_canonical_base_file_nofollow(
+            &canon_dir.join(name),
+            REL_EQUIV_MAX_OLEAN_BYTES,
+            name,
+        )
+        .map_err(|e| {
+            werr(
+                E_REL_EQUIV_UNAVAILABLE,
+                format!(
+                    "failed reading `{name}` in `{}` with O_NOFOLLOW: {}",
+                    canon_dir.display(),
+                    e.message
+                ),
+            )
+        })?;
+        hasher.update(&(name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+        files.push((name, bytes));
+    }
+    Ok(VerifiedRelEquivOleans {
+        canon_dir,
+        combined_blake3: *hasher.finalize().as_bytes(),
+        files,
+    })
+}
+
+fn write_rel_equiv_file_nofollow(path: &Path, bytes: &[u8]) -> Result<(), WitnessCheckError> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(o_nofollow_flag()).mode(0o600);
+    }
+    let mut f = opts.open(path).map_err(|e| {
+        werr(
+            "E_IO",
+            format!("failed creating `{}` with O_NOFOLLOW: {e}", path.display()),
+        )
+    })?;
+    f.write_all(bytes).map_err(|e| {
+        werr(
+            "E_IO",
+            format!("failed writing `{}`: {e}", path.display()),
+        )
+    })?;
+    Ok(())
+}
+
+fn stage_rel_equiv_oleans_readonly(
+    guard: &mut Ext5TempDirGuard,
+    oleans: &VerifiedRelEquivOleans,
+) -> Result<PathBuf, WitnessCheckError> {
+    let staged_dir = guard.path().join("staged-oleans");
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    {
+        builder.mode(0o700);
+    }
+    builder.create(&staged_dir).map_err(|e| {
+        werr(
+            "E_IO",
+            format!(
+                "failed creating staged olean dir `{}`: {e}",
+                staged_dir.display()
+            ),
+        )
+    })?;
+    for (name, bytes) in &oleans.files {
+        let dest = staged_dir.join(name);
+        write_rel_equiv_file_nofollow(&dest, bytes)?;
+        #[cfg(unix)]
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o400)).map_err(|e| {
+            werr(
+                "E_IO",
+                format!("failed setting 0o400 on staged `{}`: {e}", dest.display()),
+            )
+        })?;
+    }
+    #[cfg(unix)]
+    fs::set_permissions(&staged_dir, fs::Permissions::from_mode(0o500)).map_err(|e| {
+        werr(
+            "E_IO",
+            format!(
+                "failed setting 0o500 on staged olean dir `{}`: {e}",
+                staged_dir.display()
+            ),
+        )
+    })?;
+    guard.register_readonly_subdir(staged_dir.clone());
+    Ok(staged_dir)
+}
+
+fn collect_stmt_consts(ast: &OptionBNoStdExprAst, out: &mut BTreeSet<String>) {
+    match ast {
+        OptionBNoStdExprAst::Const(s) | OptionBNoStdExprAst::ConstLevels(s, _) => {
+            out.insert(s.clone());
+        }
+        OptionBNoStdExprAst::App(f, a) => {
+            collect_stmt_consts(f, out);
+            collect_stmt_consts(a, out);
+        }
+        OptionBNoStdExprAst::Lam { ty, body } | OptionBNoStdExprAst::ForallE { ty, body } => {
+            collect_stmt_consts(ty, out);
+            collect_stmt_consts(body, out);
+        }
+        OptionBNoStdExprAst::LetE { ty, val, body } => {
+            collect_stmt_consts(ty, out);
+            collect_stmt_consts(val, out);
+            collect_stmt_consts(body, out);
+        }
+        OptionBNoStdExprAst::Proj {
+            type_name,
+            idx: _,
+            struct_expr,
+        } => {
+            out.insert(type_name.clone());
+            collect_stmt_consts(struct_expr, out);
+        }
+        OptionBNoStdExprAst::BVar(_)
+        | OptionBNoStdExprAst::Sort(_)
+        | OptionBNoStdExprAst::NatVal(_)
+        | OptionBNoStdExprAst::StrVal(_) => {}
+    }
+}
+
+fn assert_stmt_uses_only_base_consts_except_code_def(
+    stmt: &OptionBNoStdExprAst,
+    code_def: &str,
+    base_checkpoint: &BaseEnvCheckpoint,
+) -> Result<(), WitnessCheckError> {
+    let mut consts = BTreeSet::new();
+    collect_stmt_consts(stmt, &mut consts);
+    let base_names = base_checkpoint.base_decl_names();
+    for c in consts {
+        if c != code_def && !base_names.contains(&c) {
+            return Err(werr(
+                E_REL_EQUIV_BASE_PIN_MISMATCH,
+                format!(
+                    "expected_statement constant `{c}` is outside pinned base checkpoint \
+                     (refusing untrusted overlay meaning-closure dependency)"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn discover_canonical_proofs_dir_if_present() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("NOBLE_PROOFS_DIR") {
+        let p = PathBuf::from(dir);
+        if p.join("NobleRelEquivMultiIsa.lean").is_file() {
+            return Some(p);
+        }
+    }
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)?;
+    let proofs_dir = repo_root
+        .join("verification")
+        .join("gpu-lower")
+        .join("proofs");
+    if proofs_dir.join("NobleRelEquivMultiIsa.lean").is_file() {
+        return Some(proofs_dir);
+    }
+    None
+}
+
+fn get_or_build_rel_equiv_base_checkpoint(
+    tc: &VerifiedRelEquivToolchain,
+    oleans: &VerifiedRelEquivOleans,
+) -> Result<Arc<BaseEnvCheckpoint>, WitnessCheckError> {
+    static CACHE: OnceLock<Mutex<BTreeMap<(PathBuf, [u8; 32]), Arc<BaseEnvCheckpoint>>>> =
+        OnceLock::new();
+    if let Some(proofs_dir) = discover_canonical_proofs_dir_if_present() {
+        let _ = verify_rel_equiv_multi_isa_source_pin(&proofs_dir)?;
+    }
+    let key = (oleans.canon_dir.clone(), oleans.combined_blake3);
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&key) {
+            let cached_hex = encode_hex(&hit.closure_blake3());
+            if cached_hex != PINNED_REL_EQUIV_MULTI_ISA_MEANING_BLAKE3 {
+                return Err(werr(
+                    E_REL_EQUIV_BASE_PIN_MISMATCH,
+                    format!(
+                        "cached NobleRelEquivMultiIsa base closure `{cached_hex}` != pinned \
+                         `{PINNED_REL_EQUIV_MULTI_ISA_MEANING_BLAKE3}`"
+                    ),
+                ));
+            }
+            return Ok(Arc::clone(hit));
+        }
+    }
+    let mut stage_guard = Ext5TempDirGuard::create("rel-equiv-base-stage")?;
+    let staged_olean_dir = stage_rel_equiv_oleans_readonly(&mut stage_guard, oleans)?;
+    let out = Command::new(tc.canon_bin_dir.join("leanexport"))
+        .env_clear()
+        .arg("NobleRelEquivMultiIsa")
+        .arg("--")
+        .args(REL_EQUIV_BASE_ROOTS)
+        .env("LEAN_PATH", &staged_olean_dir)
+        .env("PATH", &tc.canon_bin_dir)
+        .output()
+        .map_err(|e| {
+            werr(
+                E_REL_EQUIV_ELAB_FAILED,
+                format!("failed running leanexport for NobleRelEquivMultiIsa base checkpoint: {e}"),
+            )
+        })?;
+    if !out.status.success() {
+        return Err(werr(
+            E_REL_EQUIV_ELAB_FAILED,
+            format!(
+                "leanexport failed for NobleRelEquivMultiIsa base checkpoint: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        ));
+    }
+    let stdout_bytes = out.stdout;
+    let cp = std::thread::Builder::new()
+        .name("noble-rel-equiv-base-cp".to_string())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            checkpoint_base_env(
+                &stdout_bytes,
+                BaseCheckpointRoots::ReachableFrom(REL_EQUIV_BASE_ROOTS),
+                REL_EQUIV_MAX_BASE_NDJSON_BYTES,
+                &REL_EQUIV_KERNEL_LIMITS,
+            )
+        })
+        .map_err(|e| {
+            werr(
+                E_REL_EQUIV_ELAB_FAILED,
+                format!("failed spawning NobleRelEquivMultiIsa base checkpoint thread: {e}"),
+            )
+        })?
+        .join()
+        .map_err(|_| {
+            werr(
+                E_REL_EQUIV_ELAB_FAILED,
+                "NobleRelEquivMultiIsa base checkpoint worker thread panicked",
+            )
+        })?
+        .map_err(|e| {
+            werr(
+                E_REL_EQUIV_ELAB_FAILED,
+                format!(
+                    "failed checkpointing NobleRelEquivMultiIsa base env ({}): {}",
+                    e.code, e.message
+                ),
+            )
+        })?;
+    let actual_pin = encode_hex(&cp.closure_blake3());
+    if actual_pin != PINNED_REL_EQUIV_MULTI_ISA_MEANING_BLAKE3 {
+        return Err(werr(
+            E_REL_EQUIV_BASE_PIN_MISMATCH,
+            format!(
+                "resolved NobleRelEquivMultiIsa.olean base meaning-closure `{actual_pin}` != \
+                 compiled-in pin `{PINNED_REL_EQUIV_MULTI_ISA_MEANING_BLAKE3}` (refusing \
+                 unpinned or tampered .olean dir `{}`)",
+                oleans.canon_dir.display()
+            ),
+        ));
+    }
+    let arc = Arc::new(cp);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, Arc::clone(&arc));
+    }
+    Ok(arc)
+}
+
+/// Sealed elaborated relational-equivalence `NLD1` proof bundle minted EXCLUSIVELY by
+/// [`elaborate_rel_equiv_x86_nld1`] (`Serialize` ONLY — ZERO `Deserialize`, ZERO `Default`).
+///
+/// ```compile_fail,E0451
+/// use noble_tools::native_refine_cli::RelEquivElaboratedNld1Bundle;
+/// fn forge() -> RelEquivElaboratedNld1Bundle {
+///     RelEquivElaboratedNld1Bundle {
+///         schema: "noble-rel-equiv-isa-nld1-bundle/v1",
+///         cand_ssa_blake3: String::new(),
+///         frozen_ssa_blake3: String::new(),
+///         target_root: String::new(),
+///         code_def: String::new(),
+///         step_bound: 1,
+///         cic_steps: 1,
+///         toolchain_pinned: true,
+///         meaning_closure_blake3: [0u8; 32],
+///         nld1_bytes: Vec::new(),
+///         expected_statement: noble_verify_core::option_b_dag::OptionBNoStdExprAst::Const(String::new()),
+///         base_checkpoint: todo!(),
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use noble_tools::native_refine_cli::RelEquivElaboratedNld1Bundle;
+/// fn leak(b: RelEquivElaboratedNld1Bundle) -> u64 {
+///     b.step_bound
+/// }
+/// ```
+#[derive(Clone)]
+pub struct RelEquivElaboratedNld1Bundle {
+    schema: &'static str,
+    base_checkpoint: Arc<BaseEnvCheckpoint>,
+    nld1_bytes: Vec<u8>,
+    target_root: String,
+    code_def: String,
+    expected_statement: OptionBNoStdExprAst,
+    meaning_closure_blake3: [u8; 32],
+    cand_ssa_blake3: String,
+    frozen_ssa_blake3: String,
+    step_bound: u64,
+    cic_steps: u64,
+    toolchain_pinned: bool,
+}
+
+impl RelEquivElaboratedNld1Bundle {
+    pub const fn schema(&self) -> &'static str {
+        self.schema
+    }
+    pub fn base_checkpoint(&self) -> &BaseEnvCheckpoint {
+        self.base_checkpoint.as_ref()
+    }
+    pub fn nld1_bytes(&self) -> &[u8] {
+        &self.nld1_bytes
+    }
+    pub fn target_root(&self) -> &str {
+        self.target_root.as_str()
+    }
+    pub fn code_def(&self) -> &str {
+        self.code_def.as_str()
+    }
+    pub const fn code_layout(&self) -> ByteListLayout {
+        ByteListLayout::FlatU8
+    }
+    pub fn expected_statement(&self) -> &OptionBNoStdExprAst {
+        &self.expected_statement
+    }
+    pub const fn meaning_closure_blake3(&self) -> [u8; 32] {
+        self.meaning_closure_blake3
+    }
+    pub fn cand_ssa_blake3(&self) -> &str {
+        self.cand_ssa_blake3.as_str()
+    }
+    pub fn frozen_ssa_blake3(&self) -> &str {
+        self.frozen_ssa_blake3.as_str()
+    }
+    pub const fn step_bound(&self) -> u64 {
+        self.step_bound
+    }
+    pub const fn cic_steps(&self) -> u64 {
+        self.cic_steps
+    }
+    pub const fn toolchain_pinned(&self) -> bool {
+        self.toolchain_pinned
+    }
+}
+
+/// Elaborate and live-verify a Lean 4.35 `NobleRelEquivMultiIsa.RelEquivIsaCert` `NLD1` proof
+/// certifying BOTH `cand_nssa ≡ frozen_nssa` AND that `x86_bytes` refines `frozen_nssa`
+/// universally over all 64-bit inputs, arbitrary `stackMem0`, and arbitrary `scratch0..2`.
+pub fn elaborate_rel_equiv_x86_nld1(
+    cand_nssa: &str,
+    frozen_nssa: &str,
+    x86_bytes: &[u8],
+    lean_olean_dir_override: Option<&Path>,
+) -> Result<RelEquivElaboratedNld1Bundle, WitnessCheckError> {
+    if x86_bytes.is_empty() {
+        return Err(werr(
+            E_REL_EQUIV_ELAB_FAILED,
+            "cannot prove RelEquivIsaCert over empty machine-code slice",
+        ));
+    }
+    let cand_prog = lower_nssa_to_rel_prog(cand_nssa)?;
+    let frozen_prog = lower_nssa_to_rel_prog(frozen_nssa)?;
+    if cand_prog.arity != frozen_prog.arity {
+        return Err(werr(
+            E_REL_EQUIV_ELAB_FAILED,
+            format!(
+                "candidate arity ({}) != frozen spec arity ({})",
+                cand_prog.arity, frozen_prog.arity
+            ),
+        ));
+    }
+    let lean_bin_dir = discover_lean435_bin_dir().ok_or_else(|| {
+        werr(
+            E_REL_EQUIV_UNAVAILABLE,
+            "Lean 4.35 (lean + leanexport) unavailable for RelEquivIsaCert elaboration",
+        )
+    })?;
+    let tc = verify_rel_equiv_lean435_toolchain_nofollow(&lean_bin_dir)?;
+    let toolchain_pinned = tc.toolchain_pinned;
+    let olean_dir = resolve_rel_equiv_olean_dir(lean_olean_dir_override).ok_or_else(|| {
+        werr(
+            E_REL_EQUIV_UNAVAILABLE,
+            "NobleRelEquivMultiIsa.olean not found in --lean-olean-dir or NOBLE_REL_EQUIV_OLEAN_DIR",
+        )
+    })?;
+    let oleans = load_verified_rel_equiv_oleans(&olean_dir)?;
+    let base_checkpoint = get_or_build_rel_equiv_base_checkpoint(&tc, &oleans)?;
+
+    let lean_src = format!(
+        "import NobleRelEquivMultiIsa\n\n\
+         def {REL_EQUIV_CODE_DEF} : List UInt8 :=\n  {}\n\n\
+         theorem {REL_EQUIV_TARGET_ROOT} :\n  \
+           NobleRelEquivMultiIsa.RelEquivIsaCert {REL_EQUIV_CODE_DEF}\n    \
+           {}\n    \
+           {} :=\n  \
+           NobleRelEquivMultiIsa.relEquivIsaCert_of_validate _ _ _ (by decide)\n",
+        render_lean_flat_u8_list(x86_bytes),
+        render_rel_prog_lean(&cand_prog),
+        render_rel_prog_lean(&frozen_prog),
+    );
+
+    let mut tmp = Ext5TempDirGuard::create("rel-equiv-cert")?;
+    let staged_olean_dir = stage_rel_equiv_oleans_readonly(&mut tmp, &oleans)?;
+    let cert_lean = tmp.path().join("NobleRelEquivCert.lean");
+    let cert_olean = tmp.path().join("NobleRelEquivCert.olean");
+    write_rel_equiv_file_nofollow(&cert_lean, lean_src.as_bytes())?;
+    let lean_path_val = format!("{}:{}", tmp.path().display(), staged_olean_dir.display());
+    let lean_out = Command::new(tc.canon_bin_dir.join("lean"))
+        .env_clear()
+        .arg("-R")
+        .arg(tmp.path())
+        .arg("-o")
+        .arg(&cert_olean)
+        .arg(&cert_lean)
+        .env("LEAN_PATH", &lean_path_val)
+        .env("PATH", &tc.canon_bin_dir)
+        .output()
+        .map_err(|e| {
+            werr(
+                E_REL_EQUIV_ELAB_FAILED,
+                format!("failed spawning Lean 4.35 for RelEquivIsaCert: {e}"),
+            )
+        })?;
+    if !lean_out.status.success() {
+        return Err(werr(
+            E_REL_EQUIV_ELAB_FAILED,
+            format!(
+                "Lean 4.35 rejected RelEquivIsaCert: {}{}",
+                String::from_utf8_lossy(&lean_out.stdout),
+                String::from_utf8_lossy(&lean_out.stderr)
+            ),
+        ));
+    }
+    let exp_out = Command::new(tc.canon_bin_dir.join("leanexport"))
+        .env_clear()
+        .arg("NobleRelEquivCert")
+        .arg("--")
+        .arg(REL_EQUIV_TARGET_ROOT)
+        .env("LEAN_PATH", &lean_path_val)
+        .env("PATH", &tc.canon_bin_dir)
+        .output()
+        .map_err(|e| {
+            werr(
+                E_REL_EQUIV_ELAB_FAILED,
+                format!("failed spawning leanexport for RelEquivIsaCert: {e}"),
+            )
+        })?;
+    if !exp_out.status.success() {
+        return Err(werr(
+            E_REL_EQUIV_ELAB_FAILED,
+            format!(
+                "leanexport failed for RelEquivIsaCert: {}",
+                String::from_utf8_lossy(&exp_out.stderr)
+            ),
+        ));
+    }
+    let full_ndjson = String::from_utf8(exp_out.stdout).map_err(|e| {
+        werr(
+            E_REL_EQUIV_ELAB_FAILED,
+            format!("RelEquivIsaCert export is not valid UTF-8: {e}"),
+        )
+    })?;
+    let nld1_bytes = encode_delta_from_text_export(
+        &full_ndjson,
+        base_checkpoint.base_decl_names(),
+        base_checkpoint.closure_blake3(),
+    )
+    .map_err(|e| {
+        werr(
+            E_REL_EQUIV_ELAB_FAILED,
+            format!("failed encoding RelEquivIsaCert NLD1 delta: {e}"),
+        )
+    })?;
+    let expected_statement = expected_rel_equiv_stmt(&cand_prog, &frozen_prog);
+    assert_stmt_uses_only_base_consts_except_code_def(
+        &expected_statement,
+        REL_EQUIV_CODE_DEF,
+        base_checkpoint.as_ref(),
+    )?;
+    let cp_for_verify = Arc::clone(&base_checkpoint);
+    let nld1_for_verify = nld1_bytes.clone();
+    let stmt_for_verify = expected_statement.clone();
+    let code_for_verify = x86_bytes.to_vec();
+    let (meaning_closure_blake3, cic_steps) = std::thread::Builder::new()
+        .name("noble-rel-equiv-verify".to_string())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || -> Result<([u8; 32], u64), WitnessCheckError> {
+            let meaning = derive_delta_meaning_closure_blake3(
+                cp_for_verify.as_ref(),
+                &nld1_for_verify,
+                &stmt_for_verify,
+                REL_EQUIV_CODE_DEF,
+                ByteListLayout::FlatU8,
+                REL_EQUIV_KERNEL_LIMITS,
+            )
+            .map_err(|e| {
+                werr(
+                    E_REL_EQUIV_ELAB_FAILED,
+                    format!(
+                        "failed deriving RelEquivIsaCert meaning closure: {}",
+                        e.message
+                    ),
+                )
+            })?;
+            let mut verify_policy = DeltaVerifyPolicy::default_nostd();
+            verify_policy.limits = REL_EQUIV_KERNEL_LIMITS;
+            verify_policy.target_root = Some(REL_EQUIV_TARGET_ROOT.to_string());
+            verify_policy.expected_statement = Some(stmt_for_verify);
+            let code_binding = DeltaCodeBinding {
+                code_def: REL_EQUIV_CODE_DEF.to_string(),
+                code_layout: ByteListLayout::FlatU8,
+                meaning_closure_blake3: meaning,
+            };
+            let kernel = NoStdLeanKernel::default();
+            let kernel_res = kernel
+                .verify_binary_delta_export_with_code_binding(
+                    cp_for_verify.as_ref(),
+                    &nld1_for_verify,
+                    &verify_policy,
+                    &code_binding,
+                    &code_for_verify,
+                )
+                .map_err(|e| {
+                    werr(
+                        E_REL_EQUIV_ELAB_FAILED,
+                        format!(
+                            "NoStdLeanKernel rejected RelEquivIsaCert ({}): {}",
+                            e.code, e.message
+                        ),
+                    )
+                })?;
+            Ok((meaning, kernel_res.steps_used()))
+        })
+        .map_err(|e| {
+            werr(
+                E_REL_EQUIV_ELAB_FAILED,
+                format!("failed spawning RelEquivIsaCert verify thread: {e}"),
+            )
+        })?
+        .join()
+        .map_err(|_| {
+            werr(
+                E_REL_EQUIV_ELAB_FAILED,
+                "RelEquivIsaCert verify worker thread panicked",
+            )
+        })??;
+    let step_bound = (x86_bytes.len() as u64).saturating_add(2);
+    Ok(RelEquivElaboratedNld1Bundle {
+        schema: REL_EQUIV_BUNDLE_SCHEMA,
+        base_checkpoint,
+        nld1_bytes,
+        target_root: REL_EQUIV_TARGET_ROOT.to_string(),
+        code_def: REL_EQUIV_CODE_DEF.to_string(),
+        expected_statement,
+        meaning_closure_blake3,
+        cand_ssa_blake3: cand_prog.ssa_blake3,
+        frozen_ssa_blake3: frozen_prog.ssa_blake3,
+        step_bound,
+        cic_steps,
+        toolchain_pinned,
+    })
+}
+
+/// Sealed per-ISA entry inside [`MultiIsaFatProofReport`] (`Serialize` ONLY — ZERO `Deserialize`).
+#[derive(Clone, Debug, Serialize)]
+pub struct MultiIsaArchProofSummary {
+    arch: RelIsaArch,
+    isa_profile: String,
+    target_root: String,
+    code_def: String,
+    code_len_bytes: usize,
+    code_blake3: String,
+    nld1_len_bytes: usize,
+    nld1_blake3: String,
+    meaning_closure_blake3_hex: String,
+    step_bound: u64,
+    cic_steps: u64,
+}
+
+impl MultiIsaArchProofSummary {
+    pub const fn arch(&self) -> RelIsaArch {
+        self.arch
+    }
+    pub fn isa_profile(&self) -> &str {
+        self.isa_profile.as_str()
+    }
+    pub fn target_root(&self) -> &str {
+        self.target_root.as_str()
+    }
+    pub fn code_def(&self) -> &str {
+        self.code_def.as_str()
+    }
+    pub const fn code_len_bytes(&self) -> usize {
+        self.code_len_bytes
+    }
+    pub fn code_blake3(&self) -> &str {
+        self.code_blake3.as_str()
+    }
+    pub const fn nld1_len_bytes(&self) -> usize {
+        self.nld1_len_bytes
+    }
+    pub fn nld1_blake3(&self) -> &str {
+        self.nld1_blake3.as_str()
+    }
+    pub fn meaning_closure_blake3_hex(&self) -> &str {
+        self.meaning_closure_blake3_hex.as_str()
+    }
+    pub const fn step_bound(&self) -> u64 {
+        self.step_bound
+    }
+    pub const fn cic_steps(&self) -> u64 {
+        self.cic_steps
+    }
+}
+
+/// Internal per-ISA proof artifact carried inside [`MultiIsaFatProofReport`].
+#[derive(Clone, Debug)]
+pub struct MultiIsaArchArtifact {
+    arch: RelIsaArch,
+    code_bytes: Vec<u8>,
+    nld1_bytes: Vec<u8>,
+    target_root: String,
+    code_def: String,
+    expected_statement: OptionBNoStdExprAst,
+    meaning_closure_blake3: [u8; 32],
+    step_bound: u64,
+    cic_steps: u64,
+}
+
+impl MultiIsaArchArtifact {
+    pub const fn arch(&self) -> RelIsaArch {
+        self.arch
+    }
+    pub fn code_bytes(&self) -> &[u8] {
+        &self.code_bytes
+    }
+    pub fn nld1_bytes(&self) -> &[u8] {
+        &self.nld1_bytes
+    }
+    pub fn target_root(&self) -> &str {
+        self.target_root.as_str()
+    }
+    pub fn code_def(&self) -> &str {
+        self.code_def.as_str()
+    }
+    pub const fn code_layout(&self) -> ByteListLayout {
+        ByteListLayout::FlatU8
+    }
+    pub fn expected_statement(&self) -> &OptionBNoStdExprAst {
+        &self.expected_statement
+    }
+    pub const fn meaning_closure_blake3(&self) -> [u8; 32] {
+        self.meaning_closure_blake3
+    }
+    pub const fn step_bound(&self) -> u64 {
+        self.step_bound
+    }
+    pub const fn cic_steps(&self) -> u64 {
+        self.cic_steps
+    }
+}
+
+/// Sealed 3-ISA (`x86_64` + `aarch64` + `riscv64`) behavioral proof report minted EXCLUSIVELY by
+/// [`elaborate_multi_isa_behavioral_nld1`] (`Serialize` ONLY — ZERO `Deserialize`, ZERO `Default`).
+///
+/// Private fields prevent external forgery (`compile_fail,E0451` / `compile_fail,E0616`):
+///
+/// ```compile_fail,E0451
+/// use noble_tools::native_refine_cli::MultiIsaFatProofReport;
+/// fn forge() -> MultiIsaFatProofReport {
+///     MultiIsaFatProofReport {
+///         schema: "noble-multi-isa-fat-proof-report/v1",
+///         fn_name: String::new(),
+///         ssa_blake3: String::new(),
+///         base_closure_blake3: String::new(),
+///         toolchain_pinned: true,
+///         all_three_isas_verified: true,
+///         isa_summaries: Vec::new(),
+///         base_checkpoint: todo!(),
+///         artifacts: Vec::new(),
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use noble_tools::native_refine_cli::MultiIsaFatProofReport;
+/// fn leak(r: MultiIsaFatProofReport) -> bool {
+///     r.all_three_isas_verified
+/// }
+/// ```
+#[derive(Clone, Serialize)]
+pub struct MultiIsaFatProofReport {
+    schema: &'static str,
+    fn_name: String,
+    ssa_blake3: String,
+    base_closure_blake3: String,
+    toolchain_pinned: bool,
+    all_three_isas_verified: bool,
+    isa_summaries: Vec<MultiIsaArchProofSummary>,
+    #[serde(skip)]
+    base_checkpoint: Arc<BaseEnvCheckpoint>,
+    #[serde(skip)]
+    artifacts: Vec<MultiIsaArchArtifact>,
+}
+
+impl MultiIsaFatProofReport {
+    pub const fn schema(&self) -> &'static str {
+        self.schema
+    }
+    pub fn fn_name(&self) -> &str {
+        self.fn_name.as_str()
+    }
+    pub fn ssa_blake3(&self) -> &str {
+        self.ssa_blake3.as_str()
+    }
+    pub fn base_closure_blake3(&self) -> &str {
+        self.base_closure_blake3.as_str()
+    }
+    pub const fn toolchain_pinned(&self) -> bool {
+        self.toolchain_pinned
+    }
+    pub const fn all_three_isas_verified(&self) -> bool {
+        self.all_three_isas_verified
+    }
+    pub fn isa_summaries(&self) -> &[MultiIsaArchProofSummary] {
+        &self.isa_summaries
+    }
+    pub fn base_checkpoint(&self) -> &BaseEnvCheckpoint {
+        self.base_checkpoint.as_ref()
+    }
+    pub fn artifacts(&self) -> &[MultiIsaArchArtifact] {
+        &self.artifacts
+    }
+}
+
+fn build_single_multi_isa_lean_and_verify(
+    tc: &VerifiedRelEquivToolchain,
+    oleans: &VerifiedRelEquivOleans,
+    base_checkpoint: &Arc<BaseEnvCheckpoint>,
+    prog: &RelProgAst,
+    x86_bytes: &[u8],
+    arm_bytes: &[u8],
+    rv_bytes: &[u8],
+) -> Result<Vec<MultiIsaArchArtifact>, WitnessCheckError> {
+    let rendered_prog = render_rel_prog_lean(prog);
+    let lean_src = format!(
+        "import NobleRelEquivMultiIsa\n\n\
+         def {MULTI_ISA_X86_CODE_DEF} : List UInt8 :=\n  {}\n\n\
+         def {MULTI_ISA_ARM_CODE_DEF} : List UInt8 :=\n  {}\n\n\
+         def {MULTI_ISA_RV_CODE_DEF} : List UInt8 :=\n  {}\n\n\
+         theorem {MULTI_ISA_X86_TARGET_ROOT} :\n  \
+           NobleRelEquivMultiIsa.MultiIsaBehavioralCert {MULTI_ISA_X86_CODE_DEF} \
+           NobleCanonicalIsaBase.IsaArch.x86_64\n    \
+           {rendered_prog} :=\n  \
+           NobleRelEquivMultiIsa.multiIsaBehavioralCert_of_validate _ _ _ (by decide)\n\n\
+         theorem {MULTI_ISA_ARM_TARGET_ROOT} :\n  \
+           NobleRelEquivMultiIsa.MultiIsaBehavioralCert {MULTI_ISA_ARM_CODE_DEF} \
+           NobleCanonicalIsaBase.IsaArch.aarch64\n    \
+           {rendered_prog} :=\n  \
+           NobleRelEquivMultiIsa.multiIsaBehavioralCert_of_validate _ _ _ (by decide)\n\n\
+         theorem {MULTI_ISA_RV_TARGET_ROOT} :\n  \
+           NobleRelEquivMultiIsa.MultiIsaBehavioralCert {MULTI_ISA_RV_CODE_DEF} \
+           NobleCanonicalIsaBase.IsaArch.riscv64\n    \
+           {rendered_prog} :=\n  \
+           NobleRelEquivMultiIsa.multiIsaBehavioralCert_of_validate _ _ _ (by decide)\n",
+        render_lean_flat_u8_list(x86_bytes),
+        render_lean_flat_u8_list(arm_bytes),
+        render_lean_flat_u8_list(rv_bytes),
+    );
+    let mut tmp = Ext5TempDirGuard::create("multi-isa-cert")?;
+    let staged_olean_dir = stage_rel_equiv_oleans_readonly(&mut tmp, oleans)?;
+    let cert_lean = tmp.path().join("NobleMultiIsaCert.lean");
+    let cert_olean = tmp.path().join("NobleMultiIsaCert.olean");
+    write_rel_equiv_file_nofollow(&cert_lean, lean_src.as_bytes())?;
+    let lean_path_val = format!("{}:{}", tmp.path().display(), staged_olean_dir.display());
+    let lean_out = Command::new(tc.canon_bin_dir.join("lean"))
+        .env_clear()
+        .arg("-R")
+        .arg(tmp.path())
+        .arg("-o")
+        .arg(&cert_olean)
+        .arg(&cert_lean)
+        .env("LEAN_PATH", &lean_path_val)
+        .env("PATH", &tc.canon_bin_dir)
+        .output()
+        .map_err(|e| {
+            werr(
+                E_REL_EQUIV_ELAB_FAILED,
+                format!("failed spawning Lean 4.35 for MultiIsaBehavioralCert: {e}"),
+            )
+        })?;
+    if !lean_out.status.success() {
+        return Err(werr(
+            E_REL_EQUIV_ELAB_FAILED,
+            format!(
+                "Lean 4.35 rejected MultiIsaBehavioralCert: {}{}",
+                String::from_utf8_lossy(&lean_out.stdout),
+                String::from_utf8_lossy(&lean_out.stderr)
+            ),
+        ));
+    }
+
+    let specs: [(RelIsaArch, &[u8]); 3] = [
+        (RelIsaArch::X86_64, x86_bytes),
+        (RelIsaArch::Aarch64, arm_bytes),
+        (RelIsaArch::Riscv64, rv_bytes),
+    ];
+    let mut artifacts = Vec::with_capacity(3);
+    for (arch, code_bytes) in specs {
+        let target_root = arch.target_root_name();
+        let code_def = arch.code_def_name();
+        let exp_out = Command::new(tc.canon_bin_dir.join("leanexport"))
+            .env_clear()
+            .arg("NobleMultiIsaCert")
+            .arg("--")
+            .arg(target_root)
+            .env("LEAN_PATH", &lean_path_val)
+            .env("PATH", &tc.canon_bin_dir)
+            .output()
+            .map_err(|e| {
+                werr(
+                    E_REL_EQUIV_ELAB_FAILED,
+                    format!("failed spawning leanexport for {target_root}: {e}"),
+                )
+            })?;
+        if !exp_out.status.success() {
+            return Err(werr(
+                E_REL_EQUIV_ELAB_FAILED,
+                format!(
+                    "leanexport failed for {target_root}: {}",
+                    String::from_utf8_lossy(&exp_out.stderr)
+                ),
+            ));
+        }
+        let full_ndjson = String::from_utf8(exp_out.stdout).map_err(|e| {
+            werr(
+                E_REL_EQUIV_ELAB_FAILED,
+                format!("leanexport for {target_root} is not valid UTF-8: {e}"),
+            )
+        })?;
+        let nld1_bytes = encode_delta_from_text_export(
+            &full_ndjson,
+            base_checkpoint.base_decl_names(),
+            base_checkpoint.closure_blake3(),
+        )
+        .map_err(|e| {
+            werr(
+                E_REL_EQUIV_ELAB_FAILED,
+                format!("failed encoding {target_root} NLD1 delta: {e}"),
+            )
+        })?;
+        let expected_statement = expected_multi_isa_stmt(code_def, arch, prog);
+        assert_stmt_uses_only_base_consts_except_code_def(
+            &expected_statement,
+            code_def,
+            base_checkpoint.as_ref(),
+        )?;
+        let cp_v = Arc::clone(base_checkpoint);
+        let nld1_v = nld1_bytes.clone();
+        let stmt_v = expected_statement.clone();
+        let code_v = code_bytes.to_vec();
+        let target_v = target_root.to_string();
+        let code_def_v = code_def.to_string();
+        let (meaning_closure_blake3, cic_steps) = std::thread::Builder::new()
+            .name("noble-multi-isa-verify".to_string())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || -> Result<([u8; 32], u64), WitnessCheckError> {
+                let meaning = derive_delta_meaning_closure_blake3(
+                    cp_v.as_ref(),
+                    &nld1_v,
+                    &stmt_v,
+                    &code_def_v,
+                    ByteListLayout::FlatU8,
+                    REL_EQUIV_KERNEL_LIMITS,
+                )
+                .map_err(|e| {
+                    werr(
+                        E_REL_EQUIV_ELAB_FAILED,
+                        format!("failed deriving {target_v} meaning closure: {}", e.message),
+                    )
+                })?;
+                let mut verify_policy = DeltaVerifyPolicy::default_nostd();
+                verify_policy.limits = REL_EQUIV_KERNEL_LIMITS;
+                verify_policy.target_root = Some(target_v.clone());
+                verify_policy.expected_statement = Some(stmt_v);
+                let code_binding = DeltaCodeBinding {
+                    code_def: code_def_v,
+                    code_layout: ByteListLayout::FlatU8,
+                    meaning_closure_blake3: meaning,
+                };
+                let kernel = NoStdLeanKernel::default();
+                let kernel_res = kernel
+                    .verify_binary_delta_export_with_code_binding(
+                        cp_v.as_ref(),
+                        &nld1_v,
+                        &verify_policy,
+                        &code_binding,
+                        &code_v,
+                    )
+                    .map_err(|e| {
+                        werr(
+                            E_REL_EQUIV_ELAB_FAILED,
+                            format!(
+                                "NoStdLeanKernel rejected {target_v} ({}): {}",
+                                e.code, e.message
+                            ),
+                        )
+                    })?;
+                Ok((meaning, kernel_res.steps_used()))
+            })
+            .map_err(|e| {
+                werr(
+                    E_REL_EQUIV_ELAB_FAILED,
+                    format!("failed spawning MultiIsa verify thread: {e}"),
+                )
+            })?
+            .join()
+            .map_err(|_| {
+                werr(
+                    E_REL_EQUIV_ELAB_FAILED,
+                    "MultiIsa verify worker thread panicked",
+                )
+            })??;
+        artifacts.push(MultiIsaArchArtifact {
+            arch,
+            code_bytes: code_bytes.to_vec(),
+            nld1_bytes,
+            target_root: target_root.to_string(),
+            code_def: code_def.to_string(),
+            expected_statement,
+            meaning_closure_blake3,
+            step_bound: (code_bytes.len() as u64).saturating_add(2),
+            cic_steps,
+        });
+    }
+    Ok(artifacts)
+}
+
+/// Compile `.nssa` to real native `x86_64`, `aarch64`, and `riscv64` machine bytes, elaborate
+/// Lean 4.35 `NobleRelEquivMultiIsa.MultiIsaBehavioralCert` `NLD1` proof deltas for ALL 3 ISAs,
+/// and live-verify all 3 in `#![no_std]` `NoStdLeanKernel` against the pinned base checkpoint.
+pub fn elaborate_multi_isa_behavioral_nld1(
+    nssa_source: &str,
+    x86_override_bytes: Option<&[u8]>,
+    lean_olean_dir_override: Option<&Path>,
+) -> Result<MultiIsaFatProofReport, WitnessCheckError> {
+    let prog = lower_nssa_to_rel_prog(nssa_source)?;
+    let arm_bytes = compile_rel_prog_aarch64(&prog)?;
+    let rv_bytes = compile_rel_prog_riscv64(&prog)?;
+    let x86_bytes: Vec<u8> = match x86_override_bytes {
+        Some(b) => {
+            if b.is_empty() {
+                return Err(werr(
+                    E_REL_EQUIV_ELAB_FAILED,
+                    "explicit x86_override_bytes must be non-empty",
+                ));
+            }
+            b.to_vec()
+        }
+        None => {
+            if rel_expr_contains_bounded_loop(&prog.body) {
+                compile_rel_prog_x86_64(&prog)?
+            } else {
+                let ra = compile_store_world_ssa_regalloc(nssa_source, None).map_err(|e| {
+                    werr(
+                        E_MULTI_ISA_ENCODE_FAILED,
+                        format!("regalloc x86-64 compilation failed: {e}"),
+                    )
+                })?;
+                ra.text_bytes
+            }
+        }
+    };
+
+    let lean_bin_dir = discover_lean435_bin_dir().ok_or_else(|| {
+        werr(
+            E_REL_EQUIV_UNAVAILABLE,
+            "Lean 4.35 (lean + leanexport) unavailable for MultiIsaBehavioralCert elaboration",
+        )
+    })?;
+    let tc = verify_rel_equiv_lean435_toolchain_nofollow(&lean_bin_dir)?;
+    let toolchain_pinned = tc.toolchain_pinned;
+    let olean_dir = resolve_rel_equiv_olean_dir(lean_olean_dir_override).ok_or_else(|| {
+        werr(
+            E_REL_EQUIV_UNAVAILABLE,
+            "NobleRelEquivMultiIsa.olean not found in --lean-olean-dir or NOBLE_REL_EQUIV_OLEAN_DIR",
+        )
+    })?;
+    let oleans = load_verified_rel_equiv_oleans(&olean_dir)?;
+    let base_checkpoint = get_or_build_rel_equiv_base_checkpoint(&tc, &oleans)?;
+
+    let artifacts = build_single_multi_isa_lean_and_verify(
+        &tc,
+        &oleans,
+        &base_checkpoint,
+        &prog,
+        &x86_bytes,
+        &arm_bytes,
+        &rv_bytes,
+    )?;
+
+    let isa_summaries = artifacts
+        .iter()
+        .map(|a| MultiIsaArchProofSummary {
+            arch: a.arch,
+            isa_profile: a.arch.isa_profile().as_str().to_string(),
+            target_root: a.target_root.clone(),
+            code_def: a.code_def.clone(),
+            code_len_bytes: a.code_bytes.len(),
+            code_blake3: encode_hex(blake3::hash(&a.code_bytes).as_bytes()),
+            nld1_len_bytes: a.nld1_bytes.len(),
+            nld1_blake3: encode_hex(blake3::hash(&a.nld1_bytes).as_bytes()),
+            meaning_closure_blake3_hex: encode_hex(&a.meaning_closure_blake3),
+            step_bound: a.step_bound,
+            cic_steps: a.cic_steps,
+        })
+        .collect();
+    let base_closure_blake3 = encode_hex(&base_checkpoint.closure_blake3());
+    Ok(MultiIsaFatProofReport {
+        schema: MULTI_ISA_FAT_PROOF_REPORT_SCHEMA,
+        fn_name: prog.fn_name,
+        ssa_blake3: prog.ssa_blake3,
+        base_closure_blake3,
+        toolchain_pinned,
+        all_three_isas_verified: artifacts.len() == 3,
+        isa_summaries,
+        base_checkpoint,
+        artifacts,
     })
 }

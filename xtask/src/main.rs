@@ -19,6 +19,7 @@ Hygiene, TCB & CLI:
   install-hooks                Idempotently install/check Lattice pre-commit hook (workflows/pre-commit.ncl)
   pre-commit-vein-fixpoint     Staged-safe fixpoint Vein convergence + anti-line-packing scorecard gate
   check-public-release         Public-release governance, license, private-leak scan & 17/17 hygiene gate
+  check-mantle-native          Canonical zero-Nix Mantle manifest, toolchain pins, polyglot DAG, SBOM & Nix-elimination ratchet gate
   check-zero-posix             Zero-POSIX #![no_std] & 3-target freestanding C99 verification (7/7)
   readme                       Render tree-derived facts into README.md's generated regions (--check, --list)
   sync-mneme-vault             Audit/sync docs/vault/*.adoc into Mneme (--check-hygiene-only, --dry-run)
@@ -65,6 +66,7 @@ fn dispatch(cmd: &str, args: &[String]) -> Result<(), String> {
         "install-hooks" => xtask::hooks::run_install_hooks(args),
         "pre-commit-vein-fixpoint" => xtask::hooks::run_pre_commit_vein_fixpoint(args),
         "check-public-release" => xtask::public_release::run(args),
+        "check-mantle-native" => xtask::mantle_native::run(args),
         "test-gate-coverage-controls" => xtask::hygiene::run_test_gate_coverage_controls(args),
         "check-zero-posix" => xtask::zero_posix::run(args),
         "readme" => xtask::readme::run(args),
@@ -80,7 +82,9 @@ fn dispatch(cmd: &str, args: &[String]) -> Result<(), String> {
         "verify-gpu-npkg" => xtask::gpu_npkg::run(args),
         "verify-pqc-ci" => xtask::verify_pqc::run(args),
         "verify-mean-bean-4th-kernel" => xtask::lean_checks::run_verify_mean_bean(args),
-        "lean-diagnostic-module-check" => xtask::lean_checks::run_lean_diagnostic_module_check(args),
+        "lean-diagnostic-module-check" => {
+            xtask::lean_checks::run_lean_diagnostic_module_check(args)
+        }
         "step3-check-cross-ab" => xtask::lean_checks::run_step3_check_cross_ab(args),
 
         // Worker 4 (xt-conformance)
@@ -101,10 +105,7 @@ fn dispatch(cmd: &str, args: &[String]) -> Result<(), String> {
             print!("{}", usage());
             Ok(())
         }
-        other => Err(format!(
-            "unknown xtask command `{other}`\n\n{}",
-            usage()
-        )),
+        other => Err(format!("unknown xtask command `{other}`\n\n{}", usage())),
     }
 }
 

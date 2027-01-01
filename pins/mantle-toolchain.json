@@ -1,0 +1,196 @@
+{
+  "schema": "noble-mantle-toolchain-pins/v1",
+  "description": "Content-addressed /mantle/store-first toolchain pins and live pure-Rust mantle adopt ($ORIGIN + MANTLEPROV01) proofs for OnixResearch/noble-lang (zero host-local paths).",
+  "store_roots_priority": [
+    "/mantle/store",
+    "/nix/store"
+  ],
+  "store_entries": {
+    "verus": {
+      "store_path": "/mantle/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce",
+      "rel_bin": "bin/verus",
+      "blake3": "f63596d9163349fe33a83cb2ca00af3266e396b44534c8a0f366214c1cdc649c",
+      "sha256": "071b0a828e867b83fd288744e215b252b8dd143e91b64cda61ff844eb3834862"
+    },
+    "rust_stable_1_95": {
+      "store_path": "/mantle/store/ksynhkxwbvcw2mq1sshj3q6h0zylwnb3-rust-default-1.95.0",
+      "rel_bin": "bin/rustc",
+      "blake3": "f29b1a5cfc3231e5d2359f8c7045b776c7009fb7346e145cef1033d028a87039",
+      "sha256": "40f43a44498e26aabbb9ced2a04fbc0dddd1d0dbbab411bac7171630cb54d484"
+    },
+    "rust_nightly_1_96": {
+      "store_path": "/mantle/store/zs89x63sd9q0rvrlb9f4bwg4v0ka7jfw-rust-default-1.96.0-nightly-2026-03-21",
+      "rel_bin": "bin/rustc",
+      "blake3": "e7b48c9383b367064992793bb0294bf64a60b098c197e989f79299f49b79f3fa",
+      "sha256": "d81927adcef4248ee40117938056c6643d2b338296aea516f9b77cbb960f39ab"
+    },
+    "clang_freestanding": {
+      "store_path": "/mantle/store/jmgw1yz3xm3bpgrk9r84jkcynskdbd40-clang-21.1.8",
+      "rel_bin": "bin/clang",
+      "blake3": "1ed7aead8e870fdef9ff9480448348b5e8b193456447434aca4d62a2c3ec7703",
+      "sha256": "74dcd0bbf5852ff67b88a59de1b85a937dfe63c3d02f03c4b56f9c14da539ce3"
+    },
+    "clang_wrapper": {
+      "store_path": "/mantle/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8",
+      "rel_bin": "bin/clang",
+      "blake3": "b553c16dde58155fb98f628c54475b9e02002348edc4613cc8121cdeb4ceffa3",
+      "sha256": "6f5c75198b38053c4e95ddcd860204b6cd2d6dfc6947479438a89377c19212f9"
+    },
+    "mold": {
+      "store_path": "/mantle/store/1nlnb8sahkixcfy6v3wcmg7yir8a0npr-mold-unwrapped-wrapper-3.0.0",
+      "rel_bin": "bin/mold",
+      "blake3": "d827a1fb04976fead1584379a64c57c1998172d2b6b2d1e35d0d87761083055e",
+      "sha256": "db2173308ccf81a4cba2ead17eec276d6fe4539905faa85bf081aa2c0a2d5f40"
+    },
+    "b3sum": {
+      "store_path": "/mantle/store/0by3mqkn4gk970s8h0ns546jcm8hfl7w-b3sum-1.8.7",
+      "rel_bin": "bin/b3sum",
+      "blake3": "f828ccd71dd97ae23024daf95a80d54c7840e4ed06ca5719f4b9d5a7921e2e4e",
+      "sha256": "ac3b35ba61794ea7de0d267fa8a4e89577c0d381ccb5aebabc9076cb07325ca1"
+    },
+    "nickel": {
+      "store_path": "/mantle/store/pac5iqpjwzikq5gagg3vp3bcr6fj6ahh-nickel-1.18.0",
+      "rel_bin": "bin/nickel",
+      "blake3": "157f1ba20537468178d19e489c2e5d15471efdf05c2781e21e109c287365bee3",
+      "sha256": "3f412871a542449fc6f452039fab035fd4d877d1d4c34ebbcece84670e725e23"
+    },
+    "nu": {
+      "store_path": "/mantle/store/6b4d726srsg3qf769lvs5dls80ll4fa7-nushell-0.116.1",
+      "rel_bin": "bin/nu",
+      "blake3": "fad5f5d9b4414f2d510d98e8045789097a1a3f7f61b812d42861dc4a2a6ce439",
+      "sha256": "899e9dc7da4df9ca3190ce62f26ea1b6c2ab205c1ae890c87b6150d2b95210fa"
+    },
+    "bun": {
+      "store_path": "/mantle/store/7py3q3rn0qbcyzwqk6mdbyd8r1m9x54r-bun-1.4.4",
+      "rel_bin": "bin/bun",
+      "blake3": "3ecb73eb09a079214b448fac665e57aca6500cdbc2bbc4208eb68738de66edd1",
+      "sha256": "3f388873be5389761b3379b9d339d367e0bd0d49bd102d66349fd5485d4dc4ca"
+    }
+  },
+  "verus_closure_artifacts": [
+    {
+      "store_path": "/mantle/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/bin/verus",
+      "blake3": "f63596d9163349fe33a83cb2ca00af3266e396b44534c8a0f366214c1cdc649c",
+      "sha256": "071b0a828e867b83fd288744e215b252b8dd143e91b64cda61ff844eb3834862"
+    },
+    {
+      "store_path": "/mantle/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/verus",
+      "blake3": "b58beb24009d56bbe9bb394f6cce5d5154386b1908f151784faecf82475d354d",
+      "sha256": "8c42844f982965b2ad1a29a610ea14e1025d32b7f0bb28f5dc65c153234707bb"
+    },
+    {
+      "store_path": "/mantle/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/rust_verify",
+      "blake3": "1008717f805832690d8988b4ce1c79273bce9ba84a001d17b98f311e1e871161",
+      "sha256": "a280de768a42ffd74adc5ee91a4a4e658d5c70f10624a8ecca32ba12c63e2673"
+    },
+    {
+      "store_path": "/mantle/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/z3",
+      "blake3": "a180c1da59df81dddc9cb8c898bb06ac63b28add985c321e47f52e69ec45003e",
+      "sha256": "c5318c1da56df2db32cf2fdd001de815d6ac949e1cf1b7b21e7810c55da9e06c"
+    },
+    {
+      "store_path": "/mantle/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/rustup",
+      "blake3": "33a066260cf7dfde5251b91cdda6f9d28c08b9bb24be32b3e250591072af2aa6",
+      "sha256": "3e74e7d69914cea4dbe5daf3eca3fbe1c10649b2e5b205c0804c8659541d7cc5"
+    },
+    {
+      "store_path": "/mantle/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/libvstd.rlib",
+      "blake3": "001b57c960fd1cdb3aa70bfd8317c2a4ba7bfd99884951c40e45e41ea498deb6",
+      "sha256": "dccbec88914b1805769454cf52e90eef7f0620dcaa795adce61f0ff6b7216835"
+    },
+    {
+      "store_path": "/mantle/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/vstd.vir",
+      "blake3": "232f589b4991de54013762c3b471eb1858ad4feef0834a935d4d696d94f44d96",
+      "sha256": "49cedee5b952c796a9291967b5a0e23544456e8efd2edb1b4d1af08a28b1cc68"
+    },
+    {
+      "store_path": "/mantle/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/libverus_builtin.rlib",
+      "blake3": "6bf7f73582ad18934a09d7a0cfd8e298341413095de6c0aa1fe7c603aa3dbc6a",
+      "sha256": "e2d25264f811e6cc72d874480844b86b69f69bc69d5918fb90feaee4e08ec2e0"
+    },
+    {
+      "store_path": "/mantle/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/libverus_builtin_macros.so",
+      "blake3": "092fb7c2751539ed14e1804c2c89fe9ce6d7082f8843f4d63c77561d97113342",
+      "sha256": "2a86d8291fda13bcd849a61ca59df6ea2bf1b4e321bca73000c389b7bcc0521d"
+    },
+    {
+      "store_path": "/mantle/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/libverus_state_machines_macros.so",
+      "blake3": "26cdc28a7a4ecdf580fc50889bcc9fc989d04341e45983b017e9a4060ce920d5",
+      "sha256": "6b48035e09a7e7e096b789937ad87d6683208990e9cf934c1e4192f51d657be9"
+    },
+    {
+      "store_path": "/mantle/store/ksynhkxwbvcw2mq1sshj3q6h0zylwnb3-rust-default-1.95.0/bin/rustc",
+      "blake3": "f29b1a5cfc3231e5d2359f8c7045b776c7009fb7346e145cef1033d028a87039",
+      "sha256": "40f43a44498e26aabbb9ced2a04fbc0dddd1d0dbbab411bac7171630cb54d484"
+    },
+    {
+      "store_path": "/mantle/store/ksynhkxwbvcw2mq1sshj3q6h0zylwnb3-rust-default-1.95.0/lib/librustc_driver-6108105cd7e839cf.so",
+      "blake3": "9a7a2902658225f33fc85471757b36cea72eedc85085e344d6ad436392e77571",
+      "sha256": "51c0fceaf46817a3b7e4b89813847cdec06beb25465371796913d5aaa4e5c4c7"
+    },
+    {
+      "store_path": "/mantle/store/ksynhkxwbvcw2mq1sshj3q6h0zylwnb3-rust-default-1.95.0/lib/libLLVM.so.22.1-rust-1.95.0-stable",
+      "blake3": "1cf7d542fae59b0249bd5f87c88044d74965c7f8344133b5bfe3e7abf482a220",
+      "sha256": "44566405c1cc70027861a0e88cf30d5ea3bc8dd224873756dcc6c231ac56aa0f"
+    }
+  ],
+  "lean_435_adopt_proofs": {
+    "lean_version": "4.35.0",
+    "provenance_tag": "MANTLEPROV01",
+    "patchelf_invocations": 0,
+    "readelf_invocations": 0,
+    "nix_store_elf_refs_remaining": 0,
+    "binaries": {
+      "lean": {
+        "rel_path": "bin/lean",
+        "adopted_entry_name": "1d40cbc3d323b3469423a1240f4a2ea8-lean",
+        "content_blake3": "1d40cbc3d323b3469423a1240f4a2ea80e431948929ddd5290f00da5623d3aa3",
+        "sealed_blake3": "41e8fc31c3dc950c903ac29bc37885eb6a6d4bf67e2d9a1f9a1185541bf792d6",
+        "final_blake3": "e3ff80777723e993507517c3d3c457cf2ee6b59e0fcce25fda8c7707ad5ef0d1",
+        "runpath": "$ORIGIN/../lib:$ORIGIN/../lib/lean",
+        "origin_relocatable": true,
+        "provenance_stamped": true
+      },
+      "leanexport": {
+        "rel_path": "bin/leanexport",
+        "adopted_entry_name": "f621dc0e1f09da6dbbf65f8f3bff7874-leanexport",
+        "content_blake3": "f621dc0e1f09da6dbbf65f8f3bff7874b808e0ee9f72eba2ae4e1cbf13bccd49",
+        "sealed_blake3": "2d29eb2bf4ae3abbe3ea55964ec1c64f3c1f134ba21c8e8b515fa713f745b47e",
+        "final_blake3": "bd4ae94a17307d4d23c60d763e10a72888fd7b69bbcdddb4baa0fdfe3d872e7e",
+        "runpath": "$ORIGIN/../lib:$ORIGIN/../lib/lean",
+        "origin_relocatable": true,
+        "provenance_stamped": true
+      },
+      "nanoda_bin": {
+        "rel_path": "bin/nanoda_bin",
+        "adopted_entry_name": "8d1d33ef8a8249ffe3903702b1495bf9-nanoda_bin",
+        "content_blake3": "8d1d33ef8a8249ffe3903702b1495bf93520ce5fa465c537963b00197570ef05",
+        "sealed_blake3": "89f563479484596068c14ea6a751b9381a43967f960b315e96b5b4a0f17bb315",
+        "final_blake3": "dc92cdfd201d1060fea4c11cecccfbf5d03c83360d0de84e1ff1f38eabca3f96",
+        "runpath": null,
+        "origin_relocatable": true,
+        "provenance_stamped": true
+      },
+      "con_ron": {
+        "rel_path": "bin/con-ron",
+        "adopted_entry_name": "e9e4a946aa2aeb35c1e7c98ea52fbd33-con-ron",
+        "content_blake3": "e9e4a946aa2aeb35c1e7c98ea52fbd33f1eb793b7e7d8ff160ae51d7bbb24f02",
+        "sealed_blake3": "9dd2f550f62f4fa7a49354a606748e40f74190afb3fb0f5fc4f7ffd716070b95",
+        "final_blake3": "4d3c668cd932549282e6b3dc93823bd64ffd2a9ac94bbc875efcffba02a83395",
+        "runpath": null,
+        "origin_relocatable": true,
+        "provenance_stamped": true
+      },
+      "leanchecker_paranoid": {
+        "rel_path": "bin/leanchecker-paranoid",
+        "adopted_entry_name": "e567fadc818ddd946f07347c284ede9a-leanchecker-paranoid",
+        "content_blake3": "e567fadc818ddd946f07347c284ede9a2975404489a76cdd71c4df5ab7df54a0",
+        "sealed_blake3": "85d54ac501e01dc6c4e8b0876a9126cc703ffb3eecc591e81d029c4153097c27",
+        "final_blake3": "93d3c0eca63d0b9015c1e139812aea63ed16f99ebefdf4fa38b08502a46167fb",
+        "runpath": "$ORIGIN/../lib:$ORIGIN/../lib/lean",
+        "origin_relocatable": true,
+        "provenance_stamped": true
+      }
+    }
+  }
+}

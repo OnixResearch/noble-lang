@@ -4766,6 +4766,116 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-rel-equiv-multi-isa = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-rel-equiv-multi-isa";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleRelEquivMultiIsa (verified relational equivalence + unified x86-64/AArch64/RV64 behavioral auto-prover on NobleCanonicalIsaBase)";
+        receiptName = "lean-tk-rel-equiv-multi-isa.log";
+        passBanner = "TRIPLE_KERNEL_REL_EQUIV_MULTI_ISA_PASS";
+        modules = [
+          {
+            name = "NobleRelEquivMultiIsa";
+            minDecls = 3800;
+            theorems = [
+              "NobleRelEquivMultiIsa.normRelExpr_sound"
+              "NobleRelEquivMultiIsa.checkRelProgEquiv_sound"
+              "NobleRelEquivMultiIsa.rel_equiv_lifts_isa_refinement"
+              "NobleRelEquivMultiIsa.validateAarch64RelProg_sound"
+              "NobleRelEquivMultiIsa.validateRiscv64RelProg_sound"
+              "NobleRelEquivMultiIsa.validateX86RelProg_sound"
+              "NobleRelEquivMultiIsa.relEquivIsaCert_of_validate"
+              "NobleRelEquivMultiIsa.relEquivIsaCert_sound"
+              "NobleRelEquivMultiIsa.multiIsaBehavioralCert_of_validate"
+              "NobleRelEquivMultiIsa.multiIsaBehavioralCert_sound"
+              "NobleRelEquivMultiIsa.multi_isa_fat_refinement_bit_identical"
+              "NobleRelEquivMultiIsa.pos_rel_equiv_strength_reduce_and_xor_cancel"
+              "NobleRelEquivMultiIsa.pos_rel_equiv_bounded_loop_closed_form"
+              "NobleRelEquivMultiIsa.pos_fat_three_isa_bit_identical_witness"
+              "NobleRelEquivMultiIsa.neg_rel_equiv_ret66_vs_dynamic_rejected"
+              "NobleRelEquivMultiIsa.neg_rel_equiv_mul3_vs_shl1_rejected"
+              "NobleRelEquivMultiIsa.neg_rel_equiv_wrong_loop_bound_rejected"
+              "NobleRelEquivMultiIsa.neg_x86_1bit_tamper_rejected"
+              "NobleRelEquivMultiIsa.neg_aarch64_1bit_tamper_rejected"
+              "NobleRelEquivMultiIsa.neg_riscv64_1bit_tamper_rejected"
+              "NobleRelEquivMultiIsa.neg_a64_sp_imm_clobber_and_leak_rejected"
+              "NobleRelEquivMultiIsa.neg_uninit_reg_read_and_x18_rejected"
+              "NobleRelEquivMultiIsa.neg_rel_equiv_arity_mismatch_rejected"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-canonical-dropin-packs = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-canonical-dropin-packs";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleCanonicalDropInPacks (15 real domain drop-in specs across noble-crypto, noble-parse, noble-db-kernels on NobleCanonicalIsaBase)";
+        receiptName = "lean-tk-canonical-dropin-packs.log";
+        passBanner = "TRIPLE_KERNEL_CANONICAL_DROPIN_PACKS_PASS";
+        modules = [
+          {
+            name = "NobleCanonicalDropInPacks";
+            minDecls = 3000;
+            theorems = [
+              "NobleCanonicalDropInPacks.evalSymExpr_normSymExpr"
+              "NobleCanonicalDropInPacks.evalSymExpr_canonicalSpecExpr"
+              "NobleCanonicalDropInPacks.validateCanonicalDropIn_sound"
+              "NobleCanonicalDropInPacks.canonicalDropInBehavioralCert_of_validate"
+              "NobleCanonicalDropInPacks.canonicalDropInBehavioralCert_implies_spec_and_abi"
+              "NobleCanonicalDropInPacks.pos_dropin_crypto_fnv1a_verified"
+              "NobleCanonicalDropInPacks.pos_dropin_parse_utf8_ascii_verified"
+              "NobleCanonicalDropInPacks.pos_dropin_db_page_bounds_verified"
+              "NobleCanonicalDropInPacks.neg_dropin_1bit_tamper_rejected"
+              "NobleCanonicalDropInPacks.neg_dropin_wrong_spec_rejected"
+              "NobleCanonicalDropInPacks.neg_dropin_uninit_scratch_rejected"
+              "NobleCanonicalDropInPacks.neg_dropin_callee_saved_clobber_rejected"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-pvh-v13-functional-refine = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-pvh-v13-functional-refine";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NoblePvhV13FunctionalRefineProof (full .nssa-to-bytes StoreWorld functional refinement + Hoare memory safety across all 3 active v1.3 PVH kernels: 41,719 B CanonicalLinkedPcc)";
+        receiptName = "lean-tk-pvh-v13-functional-refine.log";
+        passBanner = "TRIPLE_KERNEL_PVH_V13_FUNCTIONAL_REFINE_PASS";
+        modules = [
+          {
+            name = "NoblePvhV13FunctionalRefineProof";
+            minDecls = 6000;
+            theorems = [
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_virtio_dispatch_validated"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_net_proto_validated"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_kv_resp_exec_validated"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_virtio_dispatch_len"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_net_proto_len"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_kv_resp_exec_len"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_total_canonical_bytes"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_virtio_dispatch_static_stack"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_net_proto_static_stack"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_kv_resp_exec_static_stack"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_virtio_dispatch_entryPre_sat"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_net_proto_entryPre_sat"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_kv_resp_exec_entryPre_sat"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_virtio_dispatch_defInit"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_net_proto_defInit"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_kv_resp_exec_defInit"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_virtio_dispatch_sw_safe"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_net_proto_sw_safe"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_kv_resp_exec_sw_safe"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_virtio_dispatch_functional_refinement"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_net_proto_functional_refinement"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_kv_resp_exec_functional_refinement"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_all_three_kernels_functional_pcc_sound"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_virtio_dispatch_entry_nonvacuous"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_net_proto_entry_nonvacuous"
+              "NoblePvhV13FunctionalRefineProof.pvh_v13_kv_resp_exec_entry_nonvacuous"
+              "NoblePvhV13FunctionalRefineProof.neg_virtio_dispatch_1bit_tamper_rejected"
+              "NoblePvhV13FunctionalRefineProof.neg_net_proto_1bit_tamper_rejected"
+              "NoblePvhV13FunctionalRefineProof.neg_kv_resp_exec_1bit_tamper_rejected"
+              "NoblePvhV13FunctionalRefineProof.neg_pvh_missing_callee_saved_rejected"
+            ];
+          }
+        ];
+      };
+
       fpgaToolchainPins = builtins.fromJSON (builtins.readFile ./pins/fpga-toolchain.json);
     in
     {
@@ -4875,6 +4985,9 @@ ${verifyModuleCalls}
           lean-tk-canonical-isa-base
           lean-tk-lexical-borrow-par-split
           lean-tk-pvh-v13-byte-proof
+          lean-tk-rel-equiv-multi-isa
+          lean-tk-canonical-dropin-packs
+          lean-tk-pvh-v13-functional-refine
           ;
       };
 

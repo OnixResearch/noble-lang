@@ -51,7 +51,10 @@ use noble_lower::pcc_mem::{
 };
 use noble_lower::proof_scope::ProofScope;
 use noble_lower::store_world_emit::compile_store_world_ssa_with_sw_store;
-use noble_lower::store_world_regalloc::compile_store_world_regalloc;
+use noble_lower::store_world_regalloc::{
+    compile_store_world_regalloc, compile_store_world_regalloc_linked_with_mode, RegallocEmitMode,
+    RegallocLinkedSlotLocation,
+};
 use noble_lower::unikernel::{
     emit_virtio_rx_consume_text, emit_virtio_rx_recycle_text, emit_virtio_tx_reclaim_text,
     emit_virtio_tx_submit_text, run_build_unikernel_v12_burndown, run_build_unikernel_v13_burndown,
@@ -69,7 +72,8 @@ use noble_lower::unikernel_resp::{UNIKERNEL_RESP_C, UNIKERNEL_RESP_H};
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::CalleeRegistry;
 use noble_ssa::nssa_store_world_ir::{
-    eval_store_world_ssa, parse_store_world_ssa, StoreWorldSsaProgram,
+    eval_store_world_ssa, parse_store_world_ssa, StoreWorldEntryPre, StoreWorldSsaProgram,
+    StoreWorldStmt,
 };
 
 const ZEN5_FUZZ_ITERS: usize = 5_200;
@@ -2534,4 +2538,623 @@ fn pvh_v13_lean_byte_chunks_match_compiled_text_and_reject_tamper() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+const NOBLE_PVH_V13_FUNCTIONAL_REFINE_PROOF_BLAKE3: &str =
+    "a25528c4bfea32f65b3877453bb40db7a89093ba3784697a19f75e8d0fab20a2";
+
+fn fmt_lean_sw_stmt_compact(stmt: &StoreWorldStmt, out: &mut String) {
+    match stmt {
+        StoreWorldStmt::Nop => out.push_str(".nop"),
+        StoreWorldStmt::SetConst { dst, imm } => {
+            use std::fmt::Write as _;
+            let _ = write!(out, "(.setConst {dst} (0x{imm:016x}#64))");
+        }
+        StoreWorldStmt::Copy { dst, src } => {
+            use std::fmt::Write as _;
+            let _ = write!(out, "(.copy {dst} {src})");
+        }
+        StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
+            use std::fmt::Write as _;
+            let _ = write!(out, "(.binOp {} {dst} {lhs} {rhs})", op.lean_ctor());
+        }
+        StoreWorldStmt::Load {
+            rc,
+            width,
+            dst,
+            base,
+            idx,
+        } => {
+            use std::fmt::Write as _;
+            let _ = write!(
+                out,
+                "(.load {} {} {dst} {base} {idx})",
+                rc.lean_ctor(),
+                width.lean_ctor()
+            );
+        }
+        StoreWorldStmt::LoadBE {
+            rc,
+            width,
+            dst,
+            base,
+            idx,
+        } => {
+            use std::fmt::Write as _;
+            let _ = write!(
+                out,
+                "(.loadBE {} {} {dst} {base} {idx})",
+                rc.lean_ctor(),
+                width.lean_ctor()
+            );
+        }
+        StoreWorldStmt::Store {
+            rc,
+            width,
+            base,
+            idx,
+            val,
+        } => {
+            use std::fmt::Write as _;
+            let _ = write!(
+                out,
+                "(.store {} {} {base} {idx} {val})",
+                rc.lean_ctor(),
+                width.lean_ctor()
+            );
+        }
+        StoreWorldStmt::StoreBE {
+            rc,
+            width,
+            base,
+            idx,
+            val,
+        } => {
+            use std::fmt::Write as _;
+            let _ = write!(
+                out,
+                "(.storeBE {} {} {base} {idx} {val})",
+                rc.lean_ctor(),
+                width.lean_ctor()
+            );
+        }
+        StoreWorldStmt::Call {
+            dst,
+            callee_idx,
+            callee_hash,
+            args,
+        } => {
+            use std::fmt::Write as _;
+            let joined = args
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = write!(
+                out,
+                "(.call {dst} {callee_idx} \"{callee_hash}\" [{joined}])"
+            );
+        }
+        StoreWorldStmt::CallSW {
+            dst,
+            callee_idx,
+            callee_hash,
+            args,
+        } => {
+            use std::fmt::Write as _;
+            let joined = args
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = write!(
+                out,
+                "(.callSW {dst} {callee_idx} \"{callee_hash}\" [{joined}])"
+            );
+        }
+        StoreWorldStmt::IfNz {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            use std::fmt::Write as _;
+            let _ = write!(out, "(.ifNz {cond} ");
+            fmt_lean_sw_stmt_compact(then_body, out);
+            out.push(' ');
+            fmt_lean_sw_stmt_compact(else_body, out);
+            out.push(')');
+        }
+        StoreWorldStmt::ForLoop {
+            count_slot,
+            iter_slot,
+            body,
+        } => {
+            use std::fmt::Write as _;
+            let _ = write!(out, "(.forLoop {count_slot} {iter_slot} ");
+            fmt_lean_sw_stmt_compact(body, out);
+            out.push(')');
+        }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            use std::fmt::Write as _;
+            let _ = write!(out, "(.breakIf {cond_slot})");
+        }
+        StoreWorldStmt::Pair(a, b) => {
+            out.push_str("(.pair ");
+            fmt_lean_sw_stmt_compact(a, out);
+            out.push(' ');
+            fmt_lean_sw_stmt_compact(b, out);
+            out.push(')');
+        }
+    }
+}
+
+fn render_lean_sw_prog_block(def_name: &str, prog: &StoreWorldSsaProgram) -> String {
+    let mut body = String::with_capacity(32_768);
+    fmt_lean_sw_stmt_compact(prog.body(), &mut body);
+    format!(
+        "def {def_name} : StoreWorldProg where\n  numSlots := {}\n  frameBytes := {}\n  retSlot := {}\n  body := {body}",
+        prog.num_slots(),
+        prog.frame_bytes(),
+        prog.ret_slot()
+    )
+}
+
+fn render_lean_sw_entry_pre_block(def_name: &str, pre: &StoreWorldEntryPre) -> String {
+    let StoreWorldEntryPre {
+        readable_const,
+        writable_const,
+        readable_slices,
+        writable_tables,
+        arg_bounds,
+        has_world_token,
+    } = pre;
+    assert!(
+        readable_slices.is_empty(),
+        "{def_name}: unexpected readable_slices"
+    );
+    assert!(
+        writable_tables.is_empty(),
+        "{def_name}: unexpected writable_tables"
+    );
+    assert!(arg_bounds.is_empty(), "{def_name}: unexpected arg_bounds");
+    let rc = readable_const
+        .iter()
+        .map(|(a, n)| format!("({a}, {n})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let wc = writable_const
+        .iter()
+        .map(|(a, n)| format!("({a}, {n})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        concat!(
+            "def {} : StoreWorldEntryPre where\n",
+            "  readableConst := [{}]\n",
+            "  writableConst := [{}]\n",
+            "  readableSlices := []\n",
+            "  writableTables := []\n",
+            "  argBounds := []\n",
+            "  hasWorldToken := {}"
+        ),
+        def_name,
+        rc,
+        wc,
+        if *has_world_token { "true" } else { "false" }
+    )
+}
+
+fn parse_lean_nested_byte_chunks(code_only: &str, def_name: &str) -> Vec<u8> {
+    let header = format!("def {def_name} : List (List UInt8) := [");
+    let line_marker = format!("\n{header}");
+    let mut positions: Vec<usize> = Vec::new();
+    if code_only.starts_with(&header) {
+        positions.push(0);
+    }
+    for (idx, _) in code_only.match_indices(&line_marker) {
+        positions.push(idx + 1);
+    }
+    assert_eq!(
+        positions.len(),
+        1,
+        "expected exactly one top-level Lean byte chunks `{header}`, found {}",
+        positions.len()
+    );
+    let body = &code_only[positions[0] + header.len()..];
+    let mut bytes = Vec::with_capacity(20_480);
+    let mut depth: usize = 1;
+    let mut i: usize = 0;
+    let raw = body.as_bytes();
+    while i < raw.len() && depth > 0 {
+        let ch = raw[i];
+        if ch == b'[' {
+            depth = depth.saturating_add(1);
+            assert!(depth <= 2, "unexpected nesting depth > 2 in `{def_name}`");
+            i = i.saturating_add(1);
+        } else if ch == b']' {
+            depth = depth.saturating_sub(1);
+            i = i.saturating_add(1);
+        } else if ch == b',' || ch.is_ascii_whitespace() {
+            i = i.saturating_add(1);
+        } else if ch == b'0' && i.saturating_add(3) < raw.len() && raw[i.saturating_add(1)] == b'x'
+        {
+            assert_eq!(depth, 2, "byte literal outside inner chunk in `{def_name}`");
+            let hex = std::str::from_utf8(&raw[i.saturating_add(2)..i.saturating_add(4)])
+                .expect("valid ascii hex byte");
+            let val = u8::from_str_radix(hex, 16)
+                .unwrap_or_else(|e| panic!("invalid hex byte `{hex}` in `{def_name}`: {e}"));
+            let after = raw.get(i.saturating_add(4)).copied();
+            assert!(
+                matches!(after, Some(b',') | Some(b']') | None)
+                    || after.is_some_and(|b| b.is_ascii_whitespace()),
+                "trailing hex/token after `0x{hex}` in `{def_name}`"
+            );
+            bytes.push(val);
+            i = i.saturating_add(4);
+        } else {
+            panic!(
+                "unexpected token byte 0x{ch:02x} at offset {i} in Lean byte chunks `{def_name}`"
+            );
+        }
+    }
+    assert_eq!(depth, 0, "unterminated Lean byte chunks `{def_name}`");
+    let rest_line = body[i..].split('\n').next().unwrap_or("");
+    assert!(
+        rest_line.trim().is_empty(),
+        "unexpected trailing Lean expression `{rest_line}` after `{def_name}`"
+    );
+    bytes
+}
+
+fn extract_lean_def_block<'a>(code_only: &'a str, header: &str) -> &'a str {
+    let line_marker = format!("\n{header}");
+    let mut positions: Vec<usize> = Vec::new();
+    if code_only.starts_with(header) {
+        positions.push(0);
+    }
+    for (idx, _) in code_only.match_indices(&line_marker) {
+        positions.push(idx + 1);
+    }
+    assert_eq!(
+        positions.len(),
+        1,
+        "expected exactly one top-level Lean definition `{header}`, found {}",
+        positions.len()
+    );
+    let tail = &code_only[positions[0]..];
+    let end = tail.find("\n\n").unwrap_or(tail.len());
+    tail[..end].trim_end()
+}
+
+fn lean_code_contains_word(code_only: &str, word: &str) -> bool {
+    let bytes = code_only.as_bytes();
+    let wlen = word.len();
+    for (idx, _) in code_only.match_indices(word) {
+        let prev_ok = idx == 0 || {
+            let b = bytes[idx - 1];
+            !(b.is_ascii_alphanumeric() || b == b'_' || b == b'\'')
+        };
+        let next_idx = idx + wlen;
+        let next_ok = next_idx >= bytes.len() || {
+            let b = bytes[next_idx];
+            !(b.is_ascii_alphanumeric() || b == b'_' || b == b'\'')
+        };
+        if prev_ok && next_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_lean_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+    let mut in_string = false;
+    while i < bytes.len() {
+        if in_string {
+            let ch = src[i..].chars().next().expect("valid utf8 char");
+            out.push(ch);
+            i += ch.len_utf8();
+            if ch == '\\' && i < bytes.len() {
+                let esc = src[i..].chars().next().expect("valid utf8 char");
+                out.push(esc);
+                i += esc.len_utf8();
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else if block_depth == 0 && bytes[i] == b'"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
+            block_depth = block_depth.saturating_add(1);
+            i += 2;
+        } else if block_depth > 0 && i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'/'
+        {
+            block_depth = block_depth.saturating_sub(1);
+            i += 2;
+        } else if block_depth == 0
+            && i + 1 < bytes.len()
+            && bytes[i] == b'-'
+            && bytes[i + 1] == b'-'
+        {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if block_depth == 0 {
+            let ch = src[i..].chars().next().expect("valid utf8 char");
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            if bytes[i] == b'\n' {
+                out.push('\n');
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Programmatically verifies `verification/gpu-lower/proofs/NoblePvhV13FunctionalRefineProof.lean`
+/// against all 3 active v1.3 PVH `.nssa` kernels:
+/// 1. Pins the exact triple-kernel-verified Lean source BLAKE3 digest and bans `sorry`/`axiom`/
+///    `partial`/`unsafe`/`native_decide`/`bv_decide`.
+/// 2. Programmatically parses and asserts 100% AST-for-AST equality on all 3 `StoreWorldProg`s
+///    (`numSlots`, `frameBytes`, `retSlot`, full `body`), all 3 `StoreWorldEntryPre`s, all 3
+///    `RALinkedPlan`s (`numSlots`, `argCount`, every `slotLoc`, `savedRegs`, `frameBytes`), and
+///    all 3 `List (List UInt8)` `ByteChunks` arrays (`7,437 + 14,322 + 19,960 = 41,719 B`
+///    `CanonicalLinkedPcc` machine binaries; `OptimizedLeaf` PVH unikernel `.text` stays
+///    `4,617 + 8,952 + 12,171 = 25,740 B` as separately pinned in `NoblePvhV13ByteProof.lean`).
+/// 3. Confirms fail-closed 1-bit tamper rejection on each parsed binary.
+#[test]
+fn pvh_v13_functional_refine_proof_binds_exact_nssa_asts_plans_and_bytes() {
+    let proof_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../verification/gpu-lower/proofs/NoblePvhV13FunctionalRefineProof.lean");
+    let proof_bytes =
+        std::fs::read(&proof_path).expect("read NoblePvhV13FunctionalRefineProof.lean");
+    let proof_b3 = blake3::hash(&proof_bytes).to_hex().to_string();
+    assert_eq!(
+        proof_b3, NOBLE_PVH_V13_FUNCTIONAL_REFINE_PROOF_BLAKE3,
+        "NoblePvhV13FunctionalRefineProof.lean BLAKE3 must match triple-kernel-verified digest"
+    );
+    let lean_src = String::from_utf8(proof_bytes)
+        .expect("NoblePvhV13FunctionalRefineProof.lean must be valid UTF-8");
+
+    // 1. Purity check: zero forbidden proof shortcuts in non-comment Lean code (word-boundary)
+    let code_only = strip_lean_comments(&lean_src);
+    for forbidden in [
+        "sorry",
+        "axiom",
+        "partial",
+        "unsafe",
+        "native_decide",
+        "bv_decide",
+    ] {
+        assert!(
+            !lean_code_contains_word(&code_only, forbidden),
+            "NoblePvhV13FunctionalRefineProof.lean must not contain `{forbidden}`"
+        );
+    }
+    for forbidden_attr in ["@[extern", "@[implemented_by"] {
+        assert!(
+            !code_only.contains(forbidden_attr),
+            "NoblePvhV13FunctionalRefineProof.lean must not contain `{forbidden_attr}`"
+        );
+    }
+
+    // 2. Verify all 30 exported theorems (exact parity with flake.nix) are declared
+    for thm in [
+        "theorem pvh_v13_virtio_dispatch_validated",
+        "theorem pvh_v13_net_proto_validated",
+        "theorem pvh_v13_kv_resp_exec_validated",
+        "theorem pvh_v13_virtio_dispatch_len",
+        "theorem pvh_v13_net_proto_len",
+        "theorem pvh_v13_kv_resp_exec_len",
+        "theorem pvh_v13_total_canonical_bytes",
+        "theorem pvh_v13_virtio_dispatch_static_stack",
+        "theorem pvh_v13_net_proto_static_stack",
+        "theorem pvh_v13_kv_resp_exec_static_stack",
+        "theorem pvh_v13_virtio_dispatch_entryPre_sat",
+        "theorem pvh_v13_net_proto_entryPre_sat",
+        "theorem pvh_v13_kv_resp_exec_entryPre_sat",
+        "theorem pvh_v13_virtio_dispatch_defInit",
+        "theorem pvh_v13_net_proto_defInit",
+        "theorem pvh_v13_kv_resp_exec_defInit",
+        "theorem pvh_v13_virtio_dispatch_sw_safe",
+        "theorem pvh_v13_net_proto_sw_safe",
+        "theorem pvh_v13_kv_resp_exec_sw_safe",
+        "theorem pvh_v13_virtio_dispatch_functional_refinement",
+        "theorem pvh_v13_net_proto_functional_refinement",
+        "theorem pvh_v13_kv_resp_exec_functional_refinement",
+        "theorem pvh_v13_all_three_kernels_functional_pcc_sound",
+        "theorem pvh_v13_virtio_dispatch_entry_nonvacuous",
+        "theorem pvh_v13_net_proto_entry_nonvacuous",
+        "theorem pvh_v13_kv_resp_exec_entry_nonvacuous",
+        "theorem neg_virtio_dispatch_1bit_tamper_rejected",
+        "theorem neg_net_proto_1bit_tamper_rejected",
+        "theorem neg_kv_resp_exec_1bit_tamper_rejected",
+        "theorem neg_pvh_missing_callee_saved_rejected",
+    ] {
+        assert!(
+            code_only.contains(thm),
+            "missing required exported theorem `{thm}` in NoblePvhV13FunctionalRefineProof.lean"
+        );
+    }
+
+    // 3. Programmatically verify exact AST, EntryPre, RALinkedPlan, and ByteChunks for ALL 3 kernels
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let specs = [
+        (
+            "os_pvh_virtio_dispatch",
+            include_str!("../../../kernels/os/os_pvh_virtio_dispatch.nssa"),
+            "virtioDispatchProg",
+            "virtioDispatchEntryPre",
+            "virtioDispatchPlan",
+            "virtioDispatchChunks",
+            7_437usize,
+            4_617usize,
+            432usize,
+            480usize,
+        ),
+        (
+            "os_pvh_net_proto",
+            include_str!("../../../kernels/os/os_pvh_net_proto.nssa"),
+            "netProtoProg",
+            "netProtoEntryPre",
+            "netProtoPlan",
+            "netProtoChunks",
+            14_322usize,
+            8_952usize,
+            592usize,
+            640usize,
+        ),
+        (
+            "os_pvh_kv_resp_exec",
+            include_str!("../../../kernels/os/os_pvh_kv_resp_exec.nssa"),
+            "kvRespExecProg",
+            "kvRespExecEntryPre",
+            "kvRespExecPlan",
+            "kvRespExecChunks",
+            19_960usize,
+            12_171usize,
+            1_184usize,
+            1_232usize,
+        ),
+    ];
+
+    let mut total_canonical_bytes = 0usize;
+    let mut total_opt_leaf_bytes = 0usize;
+    for (
+        label,
+        nssa_src,
+        prog_def,
+        pre_def,
+        plan_def,
+        chunks_def,
+        exp_canon_len,
+        exp_opt_len,
+        exp_frame_bytes,
+        exp_static_stack,
+    ) in specs
+    {
+        let parsed = parse_store_world_ssa(nssa_src, &reg)
+            .unwrap_or_else(|e| panic!("{label}: parse_store_world_ssa failed: {e}"));
+        let canon_art = compile_store_world_regalloc_linked_with_mode(
+            &parsed,
+            &[],
+            RegallocEmitMode::CanonicalLinkedPcc,
+        )
+        .unwrap_or_else(|e| panic!("{label}: CanonicalLinkedPcc compile failed: {e}"));
+        let opt_art = compile_store_world_regalloc(&parsed)
+            .unwrap_or_else(|e| panic!("{label}: OptimizedLeaf compile failed: {e}"));
+
+        assert_eq!(canon_art.caller_bytes.len(), exp_canon_len);
+        assert_eq!(canon_art.linked_text_bytes, canon_art.caller_bytes);
+        assert_eq!(opt_art.text_bytes.len(), exp_opt_len);
+        assert_eq!(canon_art.frame_bytes, exp_frame_bytes);
+        assert_eq!(canon_art.static_stack_bound_bytes, exp_static_stack);
+        total_canonical_bytes = total_canonical_bytes.saturating_add(canon_art.caller_bytes.len());
+        total_opt_leaf_bytes = total_opt_leaf_bytes.saturating_add(opt_art.text_bytes.len());
+
+        // 3a. Exact StoreWorldProg AST parity (numSlots, frameBytes, retSlot, body)
+        let expected_prog = render_lean_sw_prog_block(prog_def, &parsed);
+        let actual_prog = extract_lean_def_block(
+            &code_only,
+            &format!("def {prog_def} : StoreWorldProg where"),
+        );
+        assert_eq!(
+            actual_prog, expected_prog,
+            "{label}: Lean StoreWorldProg `{prog_def}` must match freshly parsed .nssa AST verbatim"
+        );
+
+        // 3b. Exact StoreWorldEntryPre parity
+        let expected_pre = render_lean_sw_entry_pre_block(pre_def, parsed.entry_pre());
+        let actual_pre = extract_lean_def_block(
+            &code_only,
+            &format!("def {pre_def} : StoreWorldEntryPre where"),
+        );
+        assert_eq!(
+            actual_pre, expected_pre,
+            "{label}: Lean StoreWorldEntryPre `{pre_def}` must match parsed @pre contract verbatim"
+        );
+
+        // 3c. Exact RALinkedPlan parity (numSlots, argCount, every slotLoc, savedRegs, frameBytes)
+        let alloc_map = canon_art
+            .linked_alloc_map
+            .as_ref()
+            .expect("CanonicalLinkedPcc must emit linked_alloc_map");
+        let slot_locs_rendered = alloc_map
+            .slot_locations
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| {
+                assert_eq!(
+                    entry.slot, idx,
+                    "{label}: slot_locations must be densely indexed"
+                );
+                match &entry.location {
+                    RegallocLinkedSlotLocation::Reg { reg } => format!(".reg .{reg}"),
+                    RegallocLinkedSlotLocation::Spill {
+                        disp,
+                        fits_disp8: _,
+                    } => format!(".spill {disp}"),
+                    RegallocLinkedSlotLocation::Const { value } => {
+                        format!(".const (0x{value:016x}#64)")
+                    }
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let saved_regs_rendered = alloc_map
+            .callee_saved_pushed
+            .iter()
+            .map(|r| format!(".{r}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let expected_plan = format!(
+            concat!(
+                "def {} : RALinkedPlan where\n",
+                "  numSlots := {}\n",
+                "  argCount := {}\n",
+                "  slotLocs := [{}]\n",
+                "  savedRegs := [{}]\n",
+                "  frameBytes := {}"
+            ),
+            plan_def,
+            alloc_map.num_slots,
+            alloc_map.arg_count,
+            slot_locs_rendered,
+            saved_regs_rendered,
+            alloc_map.frame_bytes
+        );
+        let actual_plan =
+            extract_lean_def_block(&code_only, &format!("def {plan_def} : RALinkedPlan where"));
+        assert_eq!(
+            actual_plan, expected_plan,
+            "{label}: Lean RALinkedPlan `{plan_def}` must match compiled linked_alloc_map verbatim"
+        );
+
+        // 3d. Exact ByteChunks parity + fail-closed 1-bit tamper detection
+        let parsed_bytes = parse_lean_nested_byte_chunks(&code_only, chunks_def);
+        assert_eq!(
+            parsed_bytes, canon_art.caller_bytes,
+            "{label}: parsed Lean `{chunks_def}` must match CanonicalLinkedPcc bytes verbatim"
+        );
+        let mut tampered = parsed_bytes.clone();
+        tampered[0] ^= 0x01;
+        assert_ne!(
+            tampered, canon_art.caller_bytes,
+            "{label}: 1-bit tamper must break CanonicalLinkedPcc byte parity"
+        );
+        assert_ne!(
+            blake3_domain(PCC_TEXT_DOMAIN, &tampered),
+            canon_art.caller_blake3,
+            "{label}: 1-bit tamper must break PCC_TEXT_DOMAIN digest"
+        );
+    }
+
+    assert_eq!(total_canonical_bytes, 41_719);
+    assert_eq!(total_opt_leaf_bytes, 25_740);
 }

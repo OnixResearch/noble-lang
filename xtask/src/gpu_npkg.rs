@@ -24,8 +24,7 @@ fn find_lean435_bin() -> Option<PathBuf> {
         }
     }
     if let Ok(home) = env::var("HOME") {
-        let pinned = Path::new(&home)
-            .join(".elan/toolchains/leanprover--lean4---v4.35.0/bin/lean");
+        let pinned = Path::new(&home).join(".elan/toolchains/leanprover--lean4---v4.35.0/bin/lean");
         if pinned.is_file() {
             return Some(pinned);
         }
